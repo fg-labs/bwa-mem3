@@ -3314,6 +3314,9 @@ TEST_CASE("aln_known_snvs: incomplete meth window discovery cannot become a conf
     ba::ks_sites_t sites; const auto vcf = write_vcf(dir + "/s.vcf", rows);
     REQUIRE(ba::ks_load(vcf.c_str(), mr.bns, mr.pac, &sites) == 0);
     ba::ks_windows_t windows; REQUIRE(ba::ks_windows_build(&sites, mr.bns, mr.pac, 1, 1, &windows) == 0);
+    // the ALT-window search takes no stock cuts, so it does not try the no-hit proof
+    REQUIRE(windows.mref != nullptr);
+    CHECK(windows.mref->no_cut == 1);
     mr.known_snvs = &sites;
     ba::aln_opt_t o; ba::aln_opt_init(&o); o.gap.fnr = -1; o.gap.max_diff = 0;
     ba::aln_meth_opt_t mo; mo.m.meth_mode = 1; mo.p_best = 1; mo.p_second = 0; ba::aln_meth_opt_finish(&mo);

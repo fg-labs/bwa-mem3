@@ -701,6 +701,22 @@ MAPQ 0. While the best stratum is open, later conversion ties can increase the b
 lower-conversion locus can decrease it, so the provisional `X0` and `X1` are not claimed even as
 lower bounds.
 
+**No-hit proof.** Under the stock cuts above (the default; not with `-N`, a negative penalty or
+`--known-snvs` with at least one SNV allele, whose searches run as without the proof), and unless
+`-e` is given a positive value (which stops counting gap extensions as differences), a read allowed
+at least three differences, with no hit in its exact stratum and a difference to spare over its
+absent-substring bound, is checked for any hit at all as its search enters the next score stratum.
+It is cut into consecutive
+pieces that allow one edit each, plus one exact piece when `-n` is even, so that the allowances
+plus one sum to `-n` + 1: any alignment within `-n` differences aligns some piece within its
+allowance. Every occurrence of each piece within its allowance is found on the converted index, and
+the read's alignments around each are bounded by a banded edit distance on the index text. When
+none can be within `-n`, the search ends with no hit, where the full search would also end with
+none; otherwise, or past 4,096 candidate rows, it searches as usual. The output can change: a
+no-hit read whose search used to stop at the `-m` work bound, incomplete, is now proven complete;
+for paired-end input such an end can then be placed by mate rescue
+([#787](https://github.com/fg-labs/bwa-mem3/pull/787)).
+
 **Path cost.** Each row is scored on the original reference along the search path that
 found it, as stock aln scores a hit by its path: the path's alignment (its gaps where the
 search placed them) is the row's alignment, and its cost is
