@@ -1946,6 +1946,32 @@ void aln_meth_slot_finish(aln_meth_slot_t *x)
     // A dropped candidate that could be a best or retained worse locus leaves X0/X1 unknown.
     if (r->n_unrepresentable && x->unrep_cost <= cut) r->flags |= ALN_METH_BIND_UNREP;
     meth_blind_cap(x, r, cut, ceiling);
+    // The retained loci in (rid, hyp, strand, pos) order. On x86-64 their keys are sorted with their
+    // indexes and each locus is moved once. No two retained loci share a key (occ holds one row per
+    // locus of x->loci, keyed by the same rid, hyp, strand and start, and pos is that start), so the
+    // order is the one sorting the loci themselves gives, whatever the sort does with ties.
+    // Other targets sort the loci themselves. slot_finish is inlined into the search kernel, and on
+    // arm64 (clang 19, LTO, Graviton4) the key sort, inline or in a noinline helper, recompiled the
+    // kernel's search loop to run 1.7-2.6% more instructions, against about 0.1% the sort saves.
+#if defined(__x86_64__) || defined(_M_X64)
+    struct order_t { int rid, hyp, strand; bwtint_t pos; uint32_t i; };
+    std::vector<order_t> order;
+    order.reserve(r->occ.size());
+    for (size_t i = 0; i < r->occ.size(); ++i) {
+        const aln_meth_occ_t &o = r->occ[i];
+        if (o.cost > cut || diffs(o) > ceiling) continue;
+        if (o.drawn) {} // a drawn primary is placed, not counted: X0 stays the verified count
+        else if (o.cost == best) ++r->c1;
+        else ++r->c2; // stock c2 counts every retained worse cost, not only the next distinct one
+        order.push_back(order_t{o.rid, o.hyp, o.strand, o.pos, (uint32_t)i});
+    }
+    std::sort(order.begin(), order.end(), [](const order_t &a, const order_t &b) {
+        return std::make_tuple(a.rid, a.hyp, a.strand, a.pos) < std::make_tuple(b.rid, b.hyp, b.strand, b.pos);
+    });
+    std::vector<aln_meth_occ_t> keep;
+    keep.reserve(order.size());
+    for (const order_t &k : order) keep.push_back(std::move(r->occ[k.i]));
+#else
     std::vector<aln_meth_occ_t> keep;
     for (auto &o : r->occ) {
         if (o.cost > cut || diffs(o) > ceiling) continue;
@@ -1957,6 +1983,7 @@ void aln_meth_slot_finish(aln_meth_slot_t *x)
     std::sort(keep.begin(), keep.end(), [](const aln_meth_occ_t &a, const aln_meth_occ_t &b) {
         return std::make_tuple(a.rid, a.hyp, a.strand, a.pos) < std::make_tuple(b.rid, b.hyp, b.strand, b.pos);
     });
+#endif
     r->occ.swap(keep); r->main = 0;
     if (conv_tiebreak(x->grp->mo) && !r->flags) {
         int fewest = INT_MAX, gap = INT_MAX;
