@@ -291,6 +291,25 @@ stride-8 index and is the recommended speed-per-GB operating point; `-u 1`
 
 `/dev/shm` backs a staged index with 2 MB pages at best. `bwa-mem3 shm --huge-pages <idxbase>` stages it on 1 GB pages instead: the index goes into a System V shared memory segment from the host's reserved 1 GB pool, and `mem`, `shm -l` and `shm -d` are used as for any staged index. It is Linux-only and opt-in. The stage fails, staging nothing, when the pages cannot be had (there is no fallback to `/dev/shm`), and it is refused on AMD x86 hosts, where it measured no gain. Alignment records are byte-identical to every other way of loading the index, by construction (the segment holds the same packed bytes). On hg38 with 5M read pairs of WGS at `-t 16` (clang 19, five interleaved runs per arm) against the same index in `/dev/shm` on 2 MB pages, wall time fell 1.7 % on Intel Sapphire Rapids (AVX-512BW) and 0.7 % on Graviton4 (NEON), and did not fall on AMD Zen 4 (AVX-512BW; +0.4 to +0.6 %). These figures are for the default checkpoint layout; the `--compact-occ` and `--low-memory` layouts, which can also be staged on 1 GB pages, have not been measured there. See [CLI → shm `--huge-pages`](../cli/shm.md#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in).
 
+## Backtracking aligner: `bwa-mem3 aln` (PR #689)
+
+`bwa-mem3 aln` ports bwa's backtracking aligner for ultrashort, ancient and degraded DNA: it runs
+`bwa aln` followed by `bwa samse` (one read file) or `bwa sampe` (two) in one command, with no
+`.sai` files, on the index `bwa-mem3 index` writes. Its SAM records are byte-identical to stock
+bwa 0.7.19's (the `@PG` line differs) on the generated reads the parity checks use, at one and
+four threads, in CI on Linux x86-64 (AVX2 build) and Linux arm64 (NEON), against a stock bwa built
+without floating-point contraction (a stock build with its default flags on arm64 can differ at rare
+rounding boundaries). `--bam` and
+`--bam-level` are new; the long options `--max-xa-hits`, `--max-occ` and
+`--max-xa-hits-discordant` stand in for samse/sampe `-n`, sampe `-o` and sampe `-N`. Option values
+on which stock crashes or drops every read (for example a negative `-l` or `-B`) are refused. See
+[CLI Reference → aln](../cli/aln.md).
+
+```bash
+bwa-mem3 aln -l 1024 -n 0.04 -o 2 -t 8 ref.fa reads.fq.gz > out.sam
+bwa-mem3 aln -l 1024 -n 0.04 -o 2 --bam ref.fa r1.fq.gz r2.fq.gz > out.bam
+```
+
 ## `HN:i` hit count tag (PR #42)
 
 Every primary and supplementary SAM/BAM record now carries an `HN:i:<n>` tag
@@ -942,6 +961,7 @@ Alignment output is unchanged. Details: [`mem` → Read inputs](../cli/mem.md#re
 | `bwa-mem3 shm` shared-memory index | [#65](https://github.com/fg-labs/bwa-mem3/pull/65) | — | fork-only |
 | `shm --meth` symmetry | [#67](https://github.com/fg-labs/bwa-mem3/pull/67) | — | fork-only |
 | `shm --huge-pages` staged index on 1 GB pages | [#814](https://github.com/fg-labs/bwa-mem3/pull/814) | — | fork-only (Linux, opt-in; refused on AMD x86; alignment records byte-identical by construction; hg38 WGS (5M pairs), `-t 16`, clang 19, against shm on 2 MB pages: −1.7 % wall on Sapphire Rapids (AVX-512BW), −0.7 % on Graviton4 (NEON), no gain on Zen 4 (AVX-512BW)) |
+| `bwa-mem3 aln` backtracking aligner (bwa 0.7.19 `aln` + `samse`/`sampe`) | [#689](https://github.com/fg-labs/bwa-mem3/pull/689) | — | fork-only (records byte-identical to stock bwa 0.7.19 built without FP contraction, `@PG` excluded, on the parity checks' generated reads; CI runners: Linux x86-64 AVX2 build, Linux arm64 NEON; scope in [aln](../cli/aln.md)) |
 | `HN:i` hit count tag | [#42](https://github.com/fg-labs/bwa-mem3/pull/42) | [lh3/bwa#438](https://github.com/lh3/bwa/pull/438) | fork-only (analogous to bwa aln) |
 | `--bam=LEVEL` direct BAM output | [#12](https://github.com/fg-labs/bwa-mem3/pull/12) | — | fork-only |
 | `--smem-dedup` SMEM deduplication | [#187](https://github.com/fg-labs/bwa-mem3/pull/187) | — | fork-only (opt-in, not byte-identical) |
