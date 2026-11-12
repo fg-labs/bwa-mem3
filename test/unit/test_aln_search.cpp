@@ -21,6 +21,7 @@
 #include <cerrno>
 #include <initializer_list>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1333,6 +1334,19 @@ TEST_CASE("aln_search: ALN_GROUP is 12 on every arm64 target and 8 elsewhere"
 #else
     CHECK(ba::ALN_GROUP == 8);
 #endif
+}
+
+// The search steps through gap_slot_core_t, whose first member is the job: plain aln's no-hit proof
+// keeps only gap_job_t::probe_entry there, in the job's tail padding, and its probe times in a
+// per-thread table, so the job stays 256 bytes and the slot 368 (64-bit targets), with the slot's
+// other members at the offsets they had before the proof. Moving the times back into the job made
+// it 272 bytes and moved ww, sw and state by 16.
+TEST_CASE("aln_search: the plain proof leaves gap_job_t and gap_slot_core_t at their sizes"
+          * doctest::test_suite("unit/aln_search")) {
+    REQUIRE(sizeof(void *) == 8); // the sizes below are for 64-bit targets
+    CHECK(sizeof(ba::gap_job_t) == 256);
+    CHECK(sizeof(ba::gap_slot_core_t) == 368);
+    CHECK(offsetof(ba::gap_slot_core_t, ww) == 256);
 }
 
 // gap_slots_run's slot states: batches smaller than, equal to and just over the group size

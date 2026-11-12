@@ -206,6 +206,11 @@ typedef struct {
 	// results
 	bwt_aln1_t *aln;
 	int n_aln;
+	// plain aln's no-hit proof (aln_plain_prove_nohit): 1 + the probe's entry in its thread's table
+	// (where its start time is kept), else 0. Read when the job ends. It sits in the struct's tail
+	// padding: the job is the first member of gap_slot_core_t, so a larger job would move the
+	// slot's other members and its stride, which the stock search steps through.
+	int probe_entry;
 } gap_job_t;
 int gap_job_start(gap_job_t *j, const bwt_t *bwt);
 int gap_job_run(gap_job_t *j, const bwt_t *bwt);
