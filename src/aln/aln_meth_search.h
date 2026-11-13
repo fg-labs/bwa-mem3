@@ -263,6 +263,13 @@ struct aln_meth_slot_t {
     // already scored (aln_meth_score_extras), kept apart from windows so that they do not claim
     // their window. Cleared per read.
     aln_flat_index_t<aln_meth_win_key_t> blind_keys;
+    // cap_best: the --known-snvs ALT-window generator's seed, an upper bound on the read's final best
+    // known before its search (INT64_MAX: none). The generator's best starts there, so its score
+    // cut, K(B), -R, mirror-table cut and horizon (aln_meth_boundary_gen, store_mirror_row,
+    // meth_gen_finish) use min(cap_best, its own best) from the first entry, before it has a row.
+    // Unset (INT64_MAX) on any other search. Read only at a read's start and finish, so it is kept
+    // after the members the search loop reads.
+    int64_t cap_best = INT64_MAX;
 };
 struct aln_meth_group_t {
     const bwt_t *bwt = nullptr;
@@ -341,7 +348,9 @@ static inline void aln_meth_hit(void *, const gap_entry_t *, bwtint_t, bwtint_t)
 // longer (ext), or plus the new gap w. Returns the list's index.
 int aln_meth_gap_arena(aln_meth_slot_t *, const gap_entry_t &p, bool ext, uint32_t w);
 // has_copy: the read has duplicate copies that will redraw over its loci.
-const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *, bwa_seq_t *, aln_meth_read_t *, int64_t, int, int has_copy);
+// cap_best: the ALT-window generator's seed (aln_meth_slot_t::cap_best); ignored by other searches.
+const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *, bwa_seq_t *, aln_meth_read_t *, int64_t, int, int has_copy,
+                                   int64_t cap_best = INT64_MAX);
 void aln_meth_slot_finish(aln_meth_slot_t *);
 /* Whether row a is a better row for its locus than b: lower stock cost; then fewer stock
  * differences (mismatches and gap opens, and gap extensions under gape), so that the locus keeps,
@@ -426,10 +435,14 @@ struct aln_meth_window_batch_t {
 // window_source set, ref must be an ALT-window reference: only representatives own row vectors,
 // window_source receives their original indexes, and each result's main indexes its owner's hits.
 // The caller owns the entire result array until it has exported every representative's candidates.
+// caps (ref must then be an ALT-window reference): per original read, an upper bound on its final
+// best (INT64_MAX: none), the seed its generator search starts from (aln_meth_slot_t::cap_best), or
+// null.
 int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln_meth_opt_t *mo,
     int n_seqs, bwa_seq_t *seqs, const gap_opt_t *opt, int n_threads, int read_no, int64_t ord0,
     int keep_strata, int max_xa_hits, struct aln_dup_state_t *dup, aln_meth_read_t *res,
-    const aln_meth_extra_t *extra, const int *extra_source, int *window_source);
+    const aln_meth_extra_t *extra, const int *extra_source, int *window_source,
+    const int64_t *caps = nullptr);
 // Runs the actual ALT-window search and exports its candidates; no main search is run here.
 int ks_meth_window_search(const struct aln_opt_t *o, int n, bwa_seq_t *seqs, int read_no, int64_t ord,
                           struct aln_dup_state_t *dup, aln_meth_window_batch_t *out);

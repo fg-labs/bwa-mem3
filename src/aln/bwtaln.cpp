@@ -198,9 +198,11 @@ template <> struct gap_group<AlnMeth> {
 		aln_meth_read_t *res;    // per read of the (possibly compacted) batch
 		// src maps compacted positions to original reads (null: identity); extra_source then
 		// maps original reads to candidate owners independently of the main search's compaction.
+		// caps is per original read (indexed like extra_source).
 		const int *src;
 		const aln_meth_extra_t *extra; // --known-snvs candidates, or null
 		const int *extra_source; // original read -> window candidate owner, or null for one per read
+		const int64_t *caps;     // per original read: the ALT-window generator's seed (aln_meth_slot_t::cap_best), or null
 		const std::vector<std::vector<int64_t>> *copies; // per read: its duplicate copies' ordinals, or null
 	};
 
@@ -230,8 +232,9 @@ template <> struct gap_group<AlnMeth> {
 	{
 		const gap_opt_t *opt = group->opt;
 		const int max_diff = opt->fnr > 0.0 ? bwa_cal_maxdiff(p->len, BWA_AVG_ERR, opt->fnr) : opt->max_diff;
-		aln_meth_slot_start(slot(c), p, ctx->res + r, ctx->ord[r], max_diff, ctx->keep ? ctx->keep[r] : 0);
 		const int s = ctx->src ? ctx->src[r] : r;
+		aln_meth_slot_start(slot(c), p, ctx->res + r, ctx->ord[r], max_diff, ctx->keep ? ctx->keep[r] : 0,
+							ctx->caps ? ctx->caps[s] : INT64_MAX);
 		const int e = ctx->extra_source ? ctx->extra_source[s] : s;
 		slot(c)->extra = ctx->extra ? ctx->extra + e : nullptr;
 		// --meth-mapq conversion-blind: the ALT-window search's mirror table outgrew its budget, so the
@@ -783,7 +786,8 @@ static void meth_copy_window_dup(aln_meth_read_t *dst, aln_meth_read_t *src, uin
 int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln_meth_opt_t *mo, int n_seqs,
 						  bwa_seq_t *seqs, const gap_opt_t *opt, int n_threads, int read_no, int64_t ord0,
 						  int keep_strata, int max_xa_hits, aln_dup_state_t *dup, aln_meth_read_t *res,
-						  const aln_meth_extra_t *extra, const int *extra_source, int *window_source)
+						  const aln_meth_extra_t *extra, const int *extra_source, int *window_source,
+						  const int64_t *caps)
 {
 	xassert(!window_source || ref->ks_window, "shared generator rows require an ALT-window reference");
 	xassert(!extra_source || extra, "candidate owner map requires candidates");
@@ -794,6 +798,7 @@ int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, co
 	mc.fit_opt = opt; // fit eligibility uses requested limits, not batch_opt's discovery clamp
 	mc.keep = nullptr; mc.src = nullptr;
 	mc.extra = extra; mc.extra_source = extra_source;
+	mc.caps = caps;
 	mc.copies = nullptr;
 	std::vector<int64_t> ord(n_seqs);
 	std::vector<uint8_t> has_copy(n_seqs, 0);
@@ -837,8 +842,9 @@ int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, co
 		},
 		// --known-snvs: a copy shares only with the same candidate windows and paths (blind ones
 		// included), horizon, flags and blind_partial (one window reached along two paths scores
-		// differently)
+		// differently), and (the ALT-window search) the same seed
 		[&](int i, int first) {
+			if (caps && caps[i] != caps[first]) return false;
 			if (!extra) return true;
 			const aln_meth_extra_t &a = extra[extra_source ? extra_source[i] : i];
 			const aln_meth_extra_t &b = extra[extra_source ? extra_source[first] : first];

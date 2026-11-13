@@ -29,6 +29,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -7646,6 +7647,106 @@ TEST_CASE("aln_meth: the ALT-window generator takes only the cuts a lower final 
     CHECK(result.flags == 0);
     slot.unrep_cost = INT64_MAX;
     free(opt);
+}
+
+TEST_CASE("aln_meth: an ALT-window generator seeded with an upper bound takes its cuts from the seed")
+{
+    // The seed is an upper bound on the read's final best known before the generator's search
+    // (aln_meth_slot_t::cap_best). The generator starts from it as from a row of its own: its score
+    // cut, K(B) and horizon use min(seed, own best), and its boundary runs before it has a row.
+    namespace ba = bwa_aln;
+    bwa_tests::TempDir tmp{"aln_meth_gen_seed"};
+    const std::string fq = write_fq_in(tmp.path(), "gen-seed.fq", {conv(ref().c1.substr(500, 50), 'C', 'T')});
+    // Scoped owners, so that a failing REQUIRE still releases the FASTQ handle, the reads, the
+    // original reference and the options (each release is null-safe).
+    struct input_owner_t { ba::bwa_seqio_t *p; ~input_owner_t() { if (p) ba::bwa_seq_close(p); } } input_owner{ba::bwa_seq_open(fq.c_str())};
+    ba::bwa_seqio_t *input = input_owner.p;
+    REQUIRE(input != nullptr);
+    int n = 0;
+    struct reads_owner_t { ba::bwa_seq_t *p; const int &n; ~reads_owner_t() { ba::bwa_free_read_seq(n, p); } } reads_owner{ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0), n};
+    ba::bwa_seq_t *reads = reads_owner.p;
+    REQUIRE(n == 1);
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    ba::aln_meth_ref_t mr;
+    struct ref_owner_t { ba::aln_meth_ref_t *p; ~ref_owner_t() { ba::aln_meth_ref_free(p); } } ref_owner{&mr};
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    std::unique_ptr<ba::gap_opt_t, decltype(&free)> opt_owner(ba::gap_init_opt(), &free);
+    auto *opt = opt_owner.get(); // M 3, O 11, E 4, gap extensions count as differences
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::gap_job_t job = ba::gap_job_t();
+    job.opt = *opt;
+    ba::aln_meth_slot_t slot;
+    slot.grp = &group; slot.job = &job;
+    ba::aln_meth_read_t result;
+    // Only a generator takes the seed; any other search starts with no best.
+    mr.ks_window = 0;
+    ba::aln_meth_slot_start(&slot, reads, &result, 0, 5, 0, 6);
+    CHECK(slot.cap_best == INT64_MAX);
+    CHECK(slot.best == INT64_MAX);
+    mr.ks_window = 1;
+    ba::aln_meth_slot_start(&slot, reads, &result, 0, 5, 0);
+    CHECK(slot.cap_best == INT64_MAX); // no seed: as before
+    CHECK(slot.best == INT64_MAX);
+    // A row of 50 bases at offset at of contig 0, reverse strand, its CIGAR 50M (a deletion of
+    // `at` bases after the first `at % 7 + 1` matches, so every row's CIGAR is its own).
+    const auto cigar_of = [](int at) {
+        const uint32_t m1 = (uint32_t)(at % 7 + 1);
+        return std::vector<uint32_t>{m1 << 4, (uint32_t)at << 4 | 2, (50 - m1) << 4};
+    };
+    auto row = [&](int64_t cost, int at) {
+        ba::aln_meth_occ_t o{};
+        o.rid = 0; o.hyp = 1; o.strand = 1; o.cost = cost; o.n_mm = (int)(cost / 3);
+        o.alignment.rb = o.pos = mr.bns->anns[0].offset + at;
+        o.alignment.re = o.alignment.rb + 50 + at;
+        o.alignment.raw_cigar = o.alignment.cigar = cigar_of(at);
+        result.occ.push_back(o);
+    };
+    for (int own : {0, 1}) { // a seed below the generator's own best; then an own best below the seed
+        CAPTURE(own);
+        ba::aln_meth_slot_start(&slot, reads, &result, 0, 5, 0, 6);
+        CHECK(slot.cap_best == 6);
+        CHECK(slot.best == 6);
+        job.max_diff = 5; job.score_cut = ba::GAP_SCORE_LIMIT - 1;
+        // The first entry is a boundary: the cuts apply before any row, from the seed.
+        CHECK(ba::aln_meth_needs_flush(&slot, 0) == 0);
+        CHECK(job.score_cut == 9);
+        CHECK(job.max_diff == 3); // K(6) = (6 + 3) / 3
+        // Two rows at the cheapest kept cost, out of position order, then rows past the cut.
+        std::vector<int> kept;
+        if (own) { // as store_row records rows below the seed
+            slot.best = 3; row(3, 150); row(3, 100); kept = {100, 150};
+            row(9, 200);
+        } else {
+            row(9, 250); row(9, 200); kept = {200, 250};
+        }
+        row(12, 300);
+        ba::aln_meth_slot_finish(&slot);
+        // Rows within min(seed, own best) + M are kept, and are complete below one past it.
+        const int64_t b = own ? 3 : 6;
+        CHECK(result.horizon == b + 3 + 1);
+        // 9 is past 3 + 3; 12 is past 6 + 3. Each kept row is its own planted locus, in position
+        // order, with its own CIGAR.
+        REQUIRE(result.hits.size() == kept.size());
+        // c1 counts rows at min(seed, own best): none when the seed is below every row
+        CHECK(result.c1 == (own ? (int)kept.size() : 0)); CHECK(result.c2 == (own ? 0 : (int)kept.size()));
+        for (size_t i = 0; i < kept.size(); ++i) {
+            CAPTURE(i);
+            const auto &h = result.hits[i];
+            CHECK(h.cost == (own ? 3 : 9));
+            CHECK(h.rid == 0);
+            CHECK(h.strand == 1);
+            CHECK(h.hyp == 1);
+            CHECK(h.pos == mr.bns->anns[0].offset + kept[i]);
+            const uint32_t *c = ba::aln_meth_hit_cigar(result, h);
+            CHECK(std::vector<uint32_t>(c, c + h.n_cig) == cigar_of(kept[i]));
+        }
+    }
+    input_owner.p = nullptr;
+    CHECK(ba::bwa_seq_close(input) == 0);
 }
 
 TEST_CASE("aln_meth: the CIGAR byte cap retains an incomplete placement and the next read still maps")

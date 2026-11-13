@@ -3634,14 +3634,16 @@ TEST_CASE("aln_known_snvs: the generator ALT-window search gives the conversion-
         // row lives in blind_alt, not blind_rows, once the locus keeps a genomic hit.
         std::vector<std::tuple<int, bwtint_t, int64_t>> hit_blind;
     };
-    auto run_one = [&](bool generator) {
+    // seed: the generator's starting best (aln_meth_search_batch_mapped's caps; INT64_MAX: none)
+    auto run_one = [&](bool generator, int64_t seed = INT64_MAX) {
         auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
         auto *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
         ba::bwa_seq_close(input); REQUIRE(n == 1);
         const ba::gap_opt_t discovery = ba::ks_discovery_opt(*gap);
         ba::aln_meth_read_t wres;
-        ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads, generator ? gap : &discovery, 1, 1, 0,
-                                  1, 1000, nullptr, &wres);
+        ba::aln_meth_search_batch_mapped(windows.bwt, windows.mref, &mo, 1, reads, generator ? gap : &discovery, 1,
+                                         1, 0, 1, 1000, nullptr, &wres, nullptr, nullptr, nullptr,
+                                         seed == INT64_MAX ? nullptr : &seed);
         ba::aln_meth_extra_t extra;
         ba::ks_meth_candidates(&windows, mr.bns, wres, &extra);
         out_t o;
@@ -3696,6 +3698,32 @@ TEST_CASE("aln_known_snvs: the generator ALT-window search gives the conversion-
             CHECK(std::get<2>(*d1) == 14);
         }
         CHECK(g.mapq == x.mapq); CHECK(g.yq == x.yq);
+        // A seeded generator (the --known-snvs cap, ks_meth_window_seed) at the tightest seed the
+        // cap uses, U + M with U the final best (B, 15): the strata need window rows up to
+        // B_mf + M = 17 mirror-free, which its cut (U + 2M = 21) and its mirror table keep, and its
+        // horizon is past them, so it gives the exhaustive search's result and strata.
+        REQUIRE(!x.hits.empty());
+        int final_best = INT_MAX;
+        for (const auto &h : x.hits) final_best = std::min(final_best, std::get<2>(h));
+        CHECK(final_best == 15);
+        const out_t s = run_one(true, 15 + 3);
+        CHECK(s.horizon != INT64_MAX); // the seed's cut bounds it
+        CHECK(s.hits == x.hits); CHECK(s.hit_blind == x.hit_blind);
+        CHECK(s.flags == 0); CHECK(s.audit == 0);
+        CHECK(s.c1 == x.c1); CHECK(s.c2 == x.c2);
+        CHECK(s.blind_best == 14);
+        CHECK(s.blind_c1 == x.blind_c1); CHECK(s.blind_c2 == x.blind_c2);
+        CHECK(s.blind_incomplete == 0); CHECK(s.blind_partial == x.blind_partial);
+        CHECK(s.blind_rows == x.blind_rows);
+        CHECK(s.mapq == x.mapq); CHECK(s.yq == x.yq);
+        // A seed below the final best (9 + M, cut 15) is no bound: the generator drops D1 (17) and
+        // stops at 15, under B + M (18) and B_mf + M (17). Its horizon (16) says so, so the audit
+        // leaves the read incomplete and the strata unknown (cap 0) instead of trusting the rows.
+        const out_t t = run_one(true, 9 + 3);
+        CHECK(t.horizon == 9 + 3 + 3 + 1);
+        CHECK(t.audit != 0); CHECK(t.flags != 0);
+        CHECK(t.blind_incomplete == 1);
+        CHECK(t.mapq == 0);
     }
     free(gap);
     mr.known_snvs = nullptr;

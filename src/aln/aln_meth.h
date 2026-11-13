@@ -316,9 +316,9 @@ struct aln_meth_group_t;
  * strata (paired-end pairs on them; an incomplete read, which never pairs, keeps only its main
  * hit); otherwise a read keeps its main hit, and the other loci only when they will be printed as
  * XA (at most max_xa_hits + 1 occurrences). extra (--known-snvs, or null): per read, the ALT-window
- * search's candidates (aln_meth_extra_t), windows the search did not have to propose, resolved (as
- * the reference and with each site allele in place) before the read finishes; identical reads share
- * a search only with equal extras. */
+ * search's candidates (aln_meth_extra_t), windows the search did not have to propose, scored (as
+ * the reference and with each site allele in place) before the read's search starts
+ * (aln_meth_score_extras); identical reads share a search only with equal extras. */
 struct aln_meth_extra_t;
 int aln_meth_search_batch(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln_meth_opt_t *mo, int n_seqs,
 						  bwa_seq_t *seqs, const gap_opt_t *opt, int n_threads, int read_no, int64_t ord0,
