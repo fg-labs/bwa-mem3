@@ -85,8 +85,20 @@ void aln_meth_fetch_window(const aln_meth_ref_t &ref, const aln_meth_opt_t &mo,
         target[aln_site_key_pos(site) - rb] = (uint8_t)aln_site_key_alt(site);
     ambiguity_window_t window{target.data(), rb};
     bns_iter_ambi(ref.bns, rb, len, mask_ambiguity, &window);
-    if (mo.m.meth_context == METH_CTX_CPG && len)
+    if (mo.m.meth_context == METH_CTX_CPG && len) {
         meth_label_cpg(target.data(), len, rb, rid, ref.bns, ref.pac);
+        // A synthetic contig ends before the genome does. Restore only its endpoint's
+        // original CpG context, so window costs match genomic costs before any cut or filter.
+        // Missing/ambiguous flanks are 4, and masked target bases cannot acquire a label.
+        if (ref.ks_win && rid >= 0 && rid < ref.bns->n_seqs) {
+            const bntann1_t &ann = ref.bns->anns[rid];
+            const ks_window_t &w = ref.ks_win[rid];
+            if (rb == ann.offset && target.front() == METH_G && w.left_flank == METH_C)
+                target.front() = METH_G6;
+            if (rb + len == ann.offset + ann.len && target.back() == METH_C && w.right_flank == METH_G)
+                target.back() = METH_C5;
+        }
+    }
 }
 
 aln_meth_eval_status aln_meth_realign_window(const aln_meth_ref_t &ref, const aln_meth_opt_t &mo,
