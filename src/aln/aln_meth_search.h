@@ -254,6 +254,13 @@ struct aln_meth_slot_t {
     // shift those members' offsets.
     int prove = 0;
     aln_meth_ph_scratch_t ph;
+    // cap_best: the --known-snvs ALT-window generator's seed, an upper bound on the read's final best
+    // known before its search (INT64_MAX: none). The generator's best starts there, so its score
+    // cut, K(B), -R, mirror-table cut and horizon (aln_meth_boundary_gen, store_mirror_row,
+    // meth_gen_finish) use min(cap_best, its own best) from the first entry, before it has a row.
+    // Unset (INT64_MAX) on any other search. Read only at a read's start and finish, so it is kept
+    // after the members the search loop reads.
+    int64_t cap_best = INT64_MAX;
 };
 struct aln_meth_group_t {
     const bwt_t *bwt = nullptr;
@@ -328,7 +335,9 @@ static inline void aln_meth_hit(void *, const gap_entry_t *, bwtint_t, bwtint_t)
 // longer (ext), or plus the new gap w. Returns the list's index.
 int aln_meth_gap_arena(aln_meth_slot_t *, const gap_entry_t &p, bool ext, uint32_t w);
 // has_copy: the read has duplicate copies that will redraw over its loci.
-const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *, bwa_seq_t *, aln_meth_read_t *, int64_t, int, int has_copy);
+// cap_best: the ALT-window generator's seed (aln_meth_slot_t::cap_best); ignored by other searches.
+const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *, bwa_seq_t *, aln_meth_read_t *, int64_t, int, int has_copy,
+                                   int64_t cap_best = INT64_MAX);
 void aln_meth_slot_finish(aln_meth_slot_t *);
 /* Whether row a is a better row for its locus than b: lower stock cost; then fewer stock
  * differences (mismatches and gap opens, and gap extensions under gape), so that the locus keeps,
