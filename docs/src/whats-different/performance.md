@@ -469,8 +469,8 @@ four times the table, would hold mostly strings the reference does not contain.
 That is 12 on hg38 (99.8% of its 12-base strings occur), 11 on chr21 (92% of the
 11-base strings; 70% at 12), 10 on E. coli K-12 (93%; 70% at 11) and 5 on phiX
 (99%; 84% at 6). The table holds (4^(D+1) − 4) / 3 entries of 16 bytes: 358 MB
-at 12, 89.5 MB at 11, 22.4 MB at 10, 22 KB at 5. Each process builds its own
-table, with the index-load threads, unless its index is staged in shared memory
+at 12, 89.5 MB at 11, 22.4 MB at 10, 22 KB at 5. Each `mem` process builds its own
+table, with the index-load threads (`aln`, which never reads it, skips it), unless its index is staged in shared memory
 (`bwa-mem3 shm`): the segment carries the table, built at staging, and an
 attached run reads that copy in place when it can tell that the segment is on
 huge pages; on a segment on 4 KB pages, or one whose page backing it cannot
