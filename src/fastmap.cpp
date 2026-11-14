@@ -56,6 +56,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "bam_threads_default.h"
 #include "meth_bam.h"
 #include "meth_opts.h"
+#include "meth_ref.h"
 #include "meth_xm.h"   /* meth_chem_t for --meth=emseq|taps|5base */
 #include "stage_prof.h"
 #include "seed_order.h"
@@ -438,11 +439,11 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
      * Under cross-item extension pooling (XBATCH_MAX in macro.h) an align item
      * is up to xbatch_ext blocks of BATCH_SIZE reads, each seeded into its own
      * BATCH_SIZE seed window, so each thread owns xbatch_ext windows. */
-    w.xbatch_ext = mem_xbatch_ext((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0);
-    w.xbatch_sam = mem_xbatch_sam_default((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0);
+    w.xbatch_ext = mem_xbatch_ext((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth.meth_mode != 0);
+    w.xbatch_sam = mem_xbatch_sam_default((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth.meth_mode != 0);
     /* The process-wide batch purge: a run's worker only (memoryAlloc; l_pac 0 is library worker_alloc). */
 #if defined(__aarch64__) && defined(__linux__)
-    if (l_pac > 0) mem_batch_purge_setup(w.xbatch_ext > 1 && mem_xbatch_arm_smallref((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0));
+    if (l_pac > 0) mem_batch_purge_setup(w.xbatch_ext > 1 && mem_xbatch_arm_smallref((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth.meth_mode != 0));
 #else
     if (l_pac > 0) mem_batch_purge_setup(false);
 #endif
@@ -1542,7 +1543,7 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          *     matches the previous unmatched read's name, it is R2;
          *     otherwise it starts a new pair as R1.
          *   - SE: always R1. */
-        if (aux->opt->meth_mode) {
+        if (aux->opt->meth.meth_mode) {
             int is_pe    = (aux->opt->flag & MEM_F_PE) != 0;
             int is_smart = (aux->opt->flag & MEM_F_SMARTPE) != 0;
             int prev_is_r1 = 0;
@@ -2338,13 +2339,13 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         long sp_wbytes = 0;
 
         /* L17: hoist the chunk-constant writer/mode selectors out of the
-         * per-record loop. opt->meth_mode and opt->flag never change within a
+         * per-record loop. opt->meth.meth_mode and opt->flag never change within a
          * chunk, and neither writer pointer is reassigned during output; the
          * loop body only calls bam_writer_write/free, which touch records, not
-         * these. Without this the compiler must reload aux->opt->meth_mode (a
+         * these. Without this the compiler must reload aux->opt->meth.meth_mode (a
          * two-level deref) and the g_meth_bam_writer global after every external
          * write call. Byte-identical (same control flow, same values). */
-        const int   out_meth_mode = aux->opt->meth_mode;
+        const int   out_meth_mode = aux->opt->meth.meth_mode;
         const int   out_flag_pe   = (aux->opt->flag & MEM_F_PE);
         meth_bam_writer_t *const out_meth_bw = g_meth_bam_writer;
         struct bam_writer_s *const out_bam_bw = aux->bam_writer;
@@ -2636,7 +2637,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
         aux->stream_output = 0;
 #else
         aux->stream_output = !so_off && p_nt > 1 && aux->bam_writer == NULL
-                             && !opt->meth_mode && !(opt->flag & MEM_F_SMARTPE);
+                             && !opt->meth.meth_mode && !(opt->flag & MEM_F_SMARTPE);
 #endif
         /* --bam: the last item only (stream_bam_last); earlier items' writes
          * already overlap the next item's compute. Level 0 only (the level,
@@ -2646,7 +2647,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
          * involuntary context switches). */
         aux->stream_bam_last = !so_off && p_nt > 1 && aux->bam_writer != NULL
                                && opt->bam_level == 0
-                               && !opt->meth_mode && !(opt->flag & MEM_F_SMARTPE);
+                               && !opt->meth.meth_mode && !(opt->flag & MEM_F_SMARTPE);
         (void) so_off;
         const char *ss_env = getenv("BWA_MEM3_STREAM_STATS");
         aux->stream_stats = ss_env && *ss_env && strcmp(ss_env, "0") != 0;
@@ -2673,12 +2674,12 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
                 fprintf(stderr, "WARNING: BWA_MEM3_METH_PREFORMAT='%s' is not 0 or 1; "
                                 "ignoring it and keeping the default (%d)\n", mp_env, mp_dflt);
         }
-        aux->meth_preformat = mp_on && opt->meth_mode && g_meth_bam_writer != NULL
+        aux->meth_preformat = mp_on && opt->meth.meth_mode && g_meth_bam_writer != NULL
                               && meth_bam_writer_preformat_ok(g_meth_bam_writer);
         /* Which path the run took, not only what was asked: =1 also needs SAM text that
          * meth_bam_writer_preformat_ok accepts, and meth_sam_output.sh checks this line so
          * its 0-vs-1 comparison cannot pass with both legs on the write-step path. */
-        if (opt->meth_mode && bwa_verbose >= 3)
+        if (opt->meth.meth_mode && bwa_verbose >= 3)
             fprintf(stderr, "[M::%s] --meth record formatting: %s\n", __func__,
                     aux->meth_preformat ? "worker pool" : "write step");
     }
@@ -2698,7 +2699,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
     w.meth_orig_bns        = aux->meth_orig_bns;
     w.meth_orig_pac        = aux->meth_orig_pac;
     w.meth_orig_ref_string = aux->meth_orig_ref_string;
-    if (aux->opt->meth_mode && aux->meth_orig_ref_string != NULL)
+    if (aux->opt->meth.meth_mode && aux->meth_orig_ref_string != NULL)
         w.mmc.ref_string = aux->meth_orig_ref_string;
     w.nreads  = nreads;
     // w.memSize = nreads;
@@ -3172,69 +3173,14 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "Note: Please read the man page for detailed description of the command line and options.\n");
 }
 
-/* D3 (--meth) only: load the ORIGINAL reference's bns + pac (un-converted, real
- * chrom names) from `prefix` as resident handles for the future extension/scoring
- * phase, distinct from the seed FM-index. Mirrors indexEle::bwa_idx_load_ele's
- * disk path (restore metadata, validate, then slurp .pac and build the lookup).
- * On a bns_restore or pac-allocation failure, or a .pac whose size does not
- * match the .ann (bns_pac_fp_size_ok: inconsistent packed-reference length),
- * frees any partial allocation, leaves the out-params NULL, and returns -1.
- * An I/O error or short read during the .pac slurp itself is fatal —
- * pac_slurp_and_close aborts the process, matching the seed-index loader.
- * `pread_workers` is the already-resolved worker count for the parallel .pac
- * slurp (as from index_load_threads); 1 reads serially. */
-static int meth_orig_ref_load_handles(const char *prefix, const char *seed_prefix,
-                                      const bntseq_t *seed_bns, bool staged,
-                                      bntseq_t **bns_out, uint8_t **pac_out,
-                                      int pread_workers)
-{
-    *bns_out = NULL;
-    *pac_out = NULL;
-    bntseq_t *bns = bns_restore_metadata(prefix);
-    if (bns == NULL) {
-        fprintf(stderr,
-                "ERROR: --meth could not load the original reference bns from "
-                "'%s.{amb,ann,pac}'\n", prefix);
-        return -1;
-    }
-    const char *why = bns_meth_seed_mismatch(seed_bns, bns);
-    if (why != NULL) {
-        fprintf(stderr, "[E::load_index] the --meth seed index %s.* and original reference %s.* "
-                "have inconsistent %s. Rebuild both from the original FASTA with "
-                "`bwa-mem3 index --meth --force`. %s\n", seed_prefix, prefix, why,
-                staged ? "The seed is staged: first run `bwa-mem3 shm -d`, then rebuild and stage again." : "");
-        bns_destroy(bns);
-        return -1;
-    }
-    char pac_path[PATH_MAX];
-    bns_pac_path(pac_path, sizeof(pac_path), prefix);
-    if (!bns_pac_fp_size_ok("load_index", pac_path, bns->fp_pac, bns->l_pac)) {
-        bns_destroy(bns);
-        return -1;
-    }
-    const int64_t pac_bytes = bns->l_pac / 4 + 1;
-    uint8_t *pac = (uint8_t*)calloc(pac_bytes, 1);
-    if (pac == NULL) {
-        fprintf(stderr, "ERROR: --meth failed to allocate %lld bytes for the original reference pac\n",
-                (long long)pac_bytes);
-        bns_destroy(bns);
-        return -1;
-    }
-    pac_slurp_and_close(&bns->fp_pac, pac_path, pac, pac_bytes, pread_workers);
-    bns_build_pos2rid(bns);
-
-    *bns_out = bns;
-    *pac_out = pac;
-    return 0;
-}
-
-/* Free the original-reference handles loaded by meth_orig_ref_load_handles and
+/* D3 (--meth) only: the ORIGINAL reference's bns + pac, loaded by the shared
+ * module (meth_ref.h) so `aln --meth` loads them the same way. */
+/* Free the original-reference handles loaded by meth_orig_ref_load and
  * NULL them. Idempotent (NULL-safe) so it can sit on every exit path the seed
  * index is freed on without double-free risk. */
 static void meth_orig_ref_free_handles(ktp_aux_t *aux)
 {
-    if (aux->meth_orig_pac != NULL) { free(aux->meth_orig_pac); aux->meth_orig_pac = NULL; }
-    if (aux->meth_orig_bns != NULL) { bns_destroy(aux->meth_orig_bns); aux->meth_orig_bns = NULL; }
+    meth_orig_ref_free(&aux->meth_orig_bns, &aux->meth_orig_pac);
     /* D3 (--meth): meth_orig_ref_string is NULL under pac-fetch (the only path
      * now — the original reference is unpacked from `.pac` on demand, never
      * materialized). This NULL-safe free is retained defensively; if it is ever
@@ -4486,7 +4432,7 @@ int main_mem(int argc, char *argv[])
     const char *meth_orig_ref_prefix = NULL;
     const char *ref_prefix = argv[optind];
     const auto resolve_ref_prefix = [&]() {
-        if (opt->meth_mode) {
+        if (opt->meth.meth_mode) {
             const char *suffix = ".meth";
             size_t slen = strlen(suffix);
             size_t alen = strlen(argv[optind]);
@@ -4532,7 +4478,7 @@ int main_mem(int argc, char *argv[])
     mem_alt_primary_demoted_reset();
     if (alt_project) {
         // Projection and extension share the original namespace, never the doubled seed BNS.
-        const char *alt_prefix = opt->meth_mode ? meth_orig_ref_prefix : ref_prefix;
+        const char *alt_prefix = opt->meth.meth_mode ? meth_orig_ref_prefix : ref_prefix;
         if (alt_prefix == NULL) {
             fprintf(stderr, "[E::%s] --alt-project requires the original reference prefix\n", __func__);
             free(opt);
@@ -4679,7 +4625,7 @@ int main_mem(int argc, char *argv[])
      * so "byte-identical" is undefined under --meth, which also emits
      * meth-specific tags that no target models. Reject the combination rather
      * than silently half-suppress. */
-    if (opt->meth_mode && compat_on) {
+    if (opt->meth.meth_mode && compat_on) {
         fprintf(stderr, "[E::%s] --compat is not supported with --meth: "
                 "--compat reproduces %s output, which has no methylation mode\n",
                 __func__, opt->compat->name);
@@ -4894,7 +4840,7 @@ int main_mem(int argc, char *argv[])
          * confident (MAPQ>=1) mis-placement tail 3.8x on sim-wgs-place (3,626 ->
          * 13,921 vs uncapped); cap 20 + mate-concordant lands within +827 of that
          * floor (verified --fast) while keeping ~-20% aligner CPU. */
-        if (!opt0.max_extend_chains) opt->max_extend_chains = opt->meth_mode ? 10 : 20;
+        if (!opt0.max_extend_chains) opt->max_extend_chains = opt->meth.meth_mode ? 10 : 20;
         opt->smem_dedup = 1;                             /* --smem-dedup (plain on/off) */
         opt->alnreg_sort_fast = 1;                       /* strict-total-order + pdqsort dedup sort
                                                           * (~35-55% faster for n>=9; diverges from
@@ -4929,7 +4875,7 @@ int main_mem(int argc, char *argv[])
          * insert bound so only genuine pair anchors are retained. */
         if (!opt0.mate_concordant_window)
             opt->mate_concordant_window = -1;
-        if (opt->meth_mode && !opt0.split_width)
+        if (opt->meth.meth_mode && !opt0.split_width)
             opt->split_width = 2;                        /* -s 2 (meth only): light Pass-2 reseed.
                                                           * -s 0 (no reseed) inflates MAPQ on bisulfite
                                                           * reads (interior-repeat competitors go unfound);
@@ -4977,7 +4923,7 @@ int main_mem(int argc, char *argv[])
      * spec30 seed pruning); runs before the scored defaults below read the
      * resolved scoring mode. */
     meth_opts_finalize(opt, &meth_cli);
-    if (opt->meth_mode) {
+    if (opt->meth.meth_mode) {
         /* Scored defaults live in mem_opt_apply_meth_defaults so they scale with
          * -A (bwameth's constants assume a==1) and can be unit-tested. */
         mem_opt_apply_meth_defaults(opt, &opt0);
@@ -4994,7 +4940,7 @@ int main_mem(int argc, char *argv[])
     /* The --meth defaults just applied scale -B (--meth-scoring collapsed: 2 * -A, so -A 65
      * gives 130) and -U by -A as well, so check the effective scoring again
      * now that every score-derived default is final. */
-    if (opt->meth_mode && check_effective_scoring(opt) != 0) {
+    if (opt->meth.meth_mode && check_effective_scoring(opt) != 0) {
         free(opt);
         if (out_opened) fclose(aux.fp);
         return 1;
@@ -5011,7 +4957,7 @@ int main_mem(int argc, char *argv[])
      * which hides real variants at least as thoroughly as -B 0 does).
      * The message reports the EFFECTIVE penalty, like the other scoring checks.
      * The non-meth path keeps the literal comparison and is unaffected. */
-    if (opt->meth_mode && opt->b <= 0) {
+    if (opt->meth.meth_mode && opt->b <= 0) {
         fprintf(stderr, "ERROR: --meth requires a positive mismatch penalty, but the "
                         "effective penalty is %d; a non-positive penalty makes every "
                         "substitution free or rewarded, which collapses NM to zero "
@@ -5074,7 +5020,7 @@ int main_mem(int argc, char *argv[])
          * --fast lever, so it is not on the audit line (which records only the
          * output-changing levers --fast turns on). --adaptive-band applies under
          * --meth as well, so it stays on both branches (unless opted out). */
-        if (opt->meth_mode)
+        if (opt->meth.meth_mode)
             fprintf(stderr, "[M::%s] --fast: -m %d -y %ld --min-ext-len %d --smem-dedup --max-extend-chains %d %s -s %d --extend-mate-concordant --extend-tie-frac %g --extend-tie-floor %d%s --rescue-kmer=%d%s alnreg-sort=fast\n",
                     __func__, opt->max_matesw, (long)opt->max_mem_intv, opt->min_ext_len, opt->max_extend_chains, adaptive_band_label, opt->split_width, opt->extend_tie_frac, opt->extend_tie_floor, opt->extend_csub ? " --extend-csub" : "", opt->rescue_kmer, opt->rescue_skip ? " --rescue-skip" : "");
         else
@@ -5152,7 +5098,7 @@ int main_mem(int argc, char *argv[])
      * index (the format changed; the user must re-run `index --meth`). It runs
      * after the input check above, so a missing input is reported before a
      * missing seed index, as it is before any other index error. */
-    if (opt->meth_mode) {
+    if (opt->meth.meth_mode) {
         char probe[PATH_MAX];
         snprintf(probe, sizeof(probe), "%s%s", ref_prefix, ".bwt.2bit.64");
         if (access(probe, F_OK) != 0) {
@@ -5456,7 +5402,7 @@ int main_mem(int argc, char *argv[])
      * from the host's hugetlb pool (the SA samples stay on the default
      * allocation), falling back to the default allocation when it cannot. See
      * bwa_hugepages.{h,cpp}, issue #402. */
-    aux.fmi->load_index(/*load_pac=*/!opt->meth_mode, /*n_threads=*/opt->n_threads,
+    aux.fmi->load_index(/*load_pac=*/!opt->meth.meth_mode, /*n_threads=*/opt->n_threads,
                         /*build_seed_jump=*/true,
                         want_huge_pages ? BWAMEM_HUGETLB_ON : BWAMEM_HUGETLB_OFF);
     preread_go();   /* a first-slice read held for the load starts here */
@@ -5539,8 +5485,8 @@ int main_mem(int argc, char *argv[])
      * (real chrom names, N contigs) that extension will score against. No
      * consumer yet (extension is behind the meth-mode checkpoint below); this is
      * a load-only building block. Freed on every exit path the seed index is. */
-    if (opt->meth_mode && meth_orig_ref_prefix != NULL) {
-        if (meth_orig_ref_load_handles(meth_orig_ref_prefix, ref_prefix,
+    if (opt->meth.meth_mode && meth_orig_ref_prefix != NULL) {
+        if (meth_orig_ref_load_checked(meth_orig_ref_prefix, ref_prefix,
                                        aux.fmi->idx->bns, aux.shm_base != NULL,
                                        &aux.meth_orig_bns, &aux.meth_orig_pac,
                                        index_load_threads(opt->n_threads)) != 0) {
@@ -5586,7 +5532,7 @@ int main_mem(int argc, char *argv[])
      * `.0123` (~6.4 GB on hg38). This is the only reference path: `index` no
      * longer builds `.0123` and `mem` never reads it (byte-identical to the
      * historical `.0123` load, verified on plain + --meth incl. batched rescue). */
-    if (opt->meth_mode && meth_orig_ref_prefix != NULL) {
+    if (opt->meth.meth_mode && meth_orig_ref_prefix != NULL) {
         fprintf(stderr,
                 "[bwa-mem3:--meth] pac-fetch: original reference unpacked from "
                 ".pac on demand (.0123 not loaded).\n");
@@ -5595,7 +5541,7 @@ int main_mem(int argc, char *argv[])
     // reference bases are pac-fetched from .pac on demand; no .0123 is loaded
     tim = __rdtsc();
     uint64_t timer;
-    if (opt->meth_mode) {
+    if (opt->meth.meth_mode) {
         /* D3 --meth: the SEED `.0123` is dead weight (~13 GB on hg38). Every
          * downstream consumer reads the ORIGINAL unpacked reference via
          * mem_aln_ref_string()/mmc.ref_string (= meth_orig_ref_string, loaded
@@ -5634,7 +5580,7 @@ int main_mem(int argc, char *argv[])
      * opt->alt_lift only points at it. */
     std::unique_ptr<alt_lift_t, decltype(&alt_lift_destroy)> alt_lift(nullptr, alt_lift_destroy);
     if (alt_project) {
-        const bntseq_t *alt_bns = opt->meth_mode ? aux.meth_orig_bns : aux.fmi->idx->bns;
+        const bntseq_t *alt_bns = opt->meth.meth_mode ? aux.meth_orig_bns : aux.fmi->idx->bns;
         if (alt_bns == NULL) {
             fprintf(stderr, "[E::%s] --alt-project requires the original reference metadata\n", __func__);
             mem_drop_preread_or_exit(aux, in);
@@ -5719,7 +5665,7 @@ int main_mem(int argc, char *argv[])
      * (aux.meth_orig_bns) — mirror the clear there so --ignore-alt takes effect
      * in --meth. (Original genome indexes rarely carry ALT contigs, but keep the
      * two views consistent.) */
-    if (ignore_alt && opt->meth_mode && aux.meth_orig_bns != NULL)
+    if (ignore_alt && opt->meth.meth_mode && aux.meth_orig_bns != NULL)
         for (i = 0; i < aux.meth_orig_bns->n_seqs; ++i)
             aux.meth_orig_bns->anns[i].is_alt = 0;
 
@@ -5777,7 +5723,7 @@ int main_mem(int argc, char *argv[])
      * compat target: idx_hdr_lines is NULL there and @SQ is regenerated from
      * bns, AH included. Skipped under --alt-project primary, whose header
      * leaves the ALT @SQ out, so their AH does not matter. */
-    if (idx_hdr_lines != NULL && !opt->meth_mode && !bwa_hdr_primary_only)
+    if (idx_hdr_lines != NULL && !opt->meth.meth_mode && !bwa_hdr_primary_only)
         bwa_warn_sidecar_missing_AH(aux.fmi->idx->bns, idx_hdr_lines, ref_prefix);
     /* --meth only: the original (pre-c2t) reference's .hdr/.dict sidecar, for
      * @SQ M5/UR enrichment and @CO/@PG/@RG pass-through in meth_bam_writer_open
@@ -5810,7 +5756,7 @@ int main_mem(int argc, char *argv[])
      * (or read-only fs) doesn't fail before compute begins. */
     aux.bam_writer = NULL;
     g_meth_bam_writer = NULL;
-    if (opt->meth_mode) {
+    if (opt->meth.meth_mode) {
         /* D3 (PR-5): output is native original-alphabet. RNAME/POS/XM/XG all
          * derive from the ORIGINAL bns/pac (loaded into aux.meth_orig_bns/pac
          * by PR-1) and the per-alignment hypothesis — no f/r chrom map, no
@@ -5837,7 +5783,7 @@ int main_mem(int argc, char *argv[])
     (void)meth_orig_hdr_lines;
     (void)out_path;
 #else
-    if (opt->meth_mode) {
+    if (opt->meth.meth_mode) {
         /* D3 (PR-5): native original-alphabet output. The @SQ header is built
          * straight from the ORIGINAL (un-converted) bns (aux.meth_orig_bns),
          * and the per-record path consults the original pac (g_meth_orig_pac)
@@ -5992,8 +5938,8 @@ int main_mem(int argc, char *argv[])
         sp_finish(sp_wall() - sp_t0, 0.0, rss_mb);
     }
 
-    /* Close meth BAM writer BEFORE free(opt) — opt->meth_mode is checked here. */
-    int meth_mode_local = opt->meth_mode;
+    /* Close meth BAM writer BEFORE free(opt) — opt->meth.meth_mode is checked here. */
+    int meth_mode_local = opt->meth.meth_mode;
 
     // free memory
     int32_t nt = aux.opt->n_threads;

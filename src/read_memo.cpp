@@ -304,7 +304,7 @@ static uint64_t g_last_compares = 0;
 
 static inline bool readmemo_meth_auto(const mem_opt_t *opt)
 {
-    return opt != NULL && opt->meth_mode && readmemo_cfg().mode == READMEMO_AUTO;
+    return opt != NULL && opt->meth.meth_mode && readmemo_cfg().mode == READMEMO_AUTO;
 }
 
 int read_memo_meth_should_arm(const read_memo_result &r)

@@ -42,9 +42,9 @@ TEST_CASE("meth_opts: 5base + no context -> METH_CTX_ALL, scoring NEUTRAL") {
     Fixture f;
     f.parse(OPT_METH, "5base");
     meth_opts_finalize(f.opt, &f.cli);
-    CHECK(f.opt->meth_mode == 1);
-    CHECK(f.opt->meth_context == METH_CTX_ALL);
-    CHECK(f.opt->meth_scoring == MEM_METH_SCORING_NEUTRAL);
+    CHECK(f.opt->meth.meth_mode == 1);
+    CHECK(f.opt->meth.meth_context == METH_CTX_ALL);
+    CHECK(f.opt->meth.meth_scoring == MEM_METH_SCORING_NEUTRAL);
     CHECK(f.opt->meth_seed_prune == MEM_METH_PRUNE_SPEC30);
 }
 
@@ -54,8 +54,8 @@ TEST_CASE("meth_opts: taps + cpg -> METH_CTX_CPG") {
     f.parse(OPT_METH_CONTEXT, "cpg");
     meth_opts_finalize(f.opt, &f.cli);
     CHECK(f.cli.set_context == 1);
-    CHECK(f.opt->meth_context == METH_CTX_CPG);
-    CHECK(f.opt->meth_scoring == MEM_METH_SCORING_NEUTRAL);
+    CHECK(f.opt->meth.meth_context == METH_CTX_CPG);
+    CHECK(f.opt->meth.meth_scoring == MEM_METH_SCORING_NEUTRAL);
 }
 
 TEST_CASE("meth_opts: 5base + cpg + genomic -> METH_CTX_CPG, scoring GENOMIC") {
@@ -64,8 +64,8 @@ TEST_CASE("meth_opts: 5base + cpg + genomic -> METH_CTX_CPG, scoring GENOMIC") {
     f.parse(OPT_METH_CONTEXT, "cpg");
     f.parse(OPT_METH_SCORING, "genomic");
     meth_opts_finalize(f.opt, &f.cli);
-    CHECK(f.opt->meth_context == METH_CTX_CPG);
-    CHECK(f.opt->meth_scoring == MEM_METH_SCORING_GENOMIC);
+    CHECK(f.opt->meth.meth_context == METH_CTX_CPG);
+    CHECK(f.opt->meth.meth_scoring == MEM_METH_SCORING_GENOMIC);
 }
 
 TEST_CASE("meth_opts: bare --meth + context all stays emseq/genomic") {
@@ -73,8 +73,8 @@ TEST_CASE("meth_opts: bare --meth + context all stays emseq/genomic") {
     f.parse(OPT_METH, nullptr);
     f.parse(OPT_METH_CONTEXT, "all");
     meth_opts_finalize(f.opt, &f.cli);
-    CHECK(f.opt->meth_context == METH_CTX_ALL);
-    CHECK(f.opt->meth_scoring == MEM_METH_SCORING_GENOMIC);
+    CHECK(f.opt->meth.meth_context == METH_CTX_ALL);
+    CHECK(f.opt->meth.meth_scoring == MEM_METH_SCORING_GENOMIC);
 }
 
 TEST_CASE("meth_opts: em-seq with neutral scoring is flagged, every other pairing is not") {
@@ -97,13 +97,13 @@ TEST_CASE("meth_opts: em-seq with neutral scoring is flagged, every other pairin
         f.parse(OPT_METH, c.chem);
         if (c.scoring) f.parse(OPT_METH_SCORING, c.scoring);
         meth_opts_finalize(f.opt, &f.cli);
-        CHECK(meth_opts_emseq_neutral(f.opt) == c.want);
+        CHECK(meth_opts_emseq_neutral(&f.opt->meth) == c.want);
     }
     Fixture off;  // neutral scoring without --meth: the meth_mode term decides
     off.parse(OPT_METH_SCORING, "neutral");
     meth_opts_finalize(off.opt, &off.cli);
-    REQUIRE(off.opt->meth_scoring == MEM_METH_SCORING_NEUTRAL);
-    CHECK(meth_opts_emseq_neutral(off.opt) == 0);
+    REQUIRE(off.opt->meth.meth_scoring == MEM_METH_SCORING_NEUTRAL);
+    CHECK(meth_opts_emseq_neutral(&off.opt->meth) == 0);
 }
 
 TEST_CASE("meth_opts: check names each cross-option error and accepts what finalize accepts") {
@@ -165,10 +165,10 @@ TEST_CASE("meth_opts: check judges the scoring finalize resolves, not the scorin
     Fixture f;
     f.parse(OPT_METH, "taps");
     f.parse(OPT_METH_CONTEXT, "cpg");
-    f.opt->meth_scoring = MEM_METH_SCORING_COLLAPSED;
+    f.opt->meth.meth_scoring = MEM_METH_SCORING_COLLAPSED;
     CHECK(meth_opts_check(f.opt, &f.cli) == nullptr);
     meth_opts_finalize(f.opt, &f.cli);
-    CHECK(f.opt->meth_scoring == MEM_METH_SCORING_NEUTRAL);
+    CHECK(f.opt->meth.meth_scoring == MEM_METH_SCORING_NEUTRAL);
 }
 
 TEST_CASE("meth_opts: check judges the options alone when the parser's flags are unset") {
@@ -176,7 +176,7 @@ TEST_CASE("meth_opts: check judges the options alone when the parser's flags are
     const meth_cli_t none{};
 
     Fixture cpg_without_meth;
-    cpg_without_meth.opt->meth_context = METH_CTX_CPG;
+    cpg_without_meth.opt->meth.meth_context = METH_CTX_CPG;
     const char *err = meth_opts_check(cpg_without_meth.opt, &none);
     CHECK(err != nullptr);
     if (err != nullptr) CHECK(std::string(err) == "--meth-context requires --meth");
@@ -191,10 +191,10 @@ TEST_CASE("meth_opts: check judges the options alone when the parser's flags are
     for (const Bad &b : bad) {
         CAPTURE(b.want);
         Fixture f;
-        f.opt->meth_mode = 1;
-        f.opt->meth_context = b.context;
-        f.opt->meth_chem = b.chem;
-        f.opt->meth_scoring = b.scoring;
+        f.opt->meth.meth_mode = 1;
+        f.opt->meth.meth_context = b.context;
+        f.opt->meth.meth_chem = b.chem;
+        f.opt->meth.meth_scoring = b.scoring;
         err = meth_opts_check(f.opt, &none);
         CHECK(err != nullptr);
         if (err != nullptr) CHECK(std::string(err) == b.want);
@@ -207,7 +207,7 @@ TEST_CASE("meth_opts: check range-checks the stored values, and only under --met
     // still rejected.
     Fixture taps;
     taps.parse(OPT_METH, "taps");
-    taps.opt->meth_scoring = -1;
+    taps.opt->meth.meth_scoring = -1;
     const char *err = meth_opts_check(taps.opt, &taps.cli);
     CHECK(err != nullptr);
     if (err != nullptr)
@@ -217,8 +217,8 @@ TEST_CASE("meth_opts: check range-checks the stored values, and only under --met
     // chemistry and scoring values are not judged.
     const meth_cli_t none{};
     Fixture off;
-    off.opt->meth_chem = 9;
-    off.opt->meth_scoring = -1;
+    off.opt->meth.meth_chem = 9;
+    off.opt->meth.meth_scoring = -1;
     CHECK(meth_opts_check(off.opt, &none) == nullptr);
 }
 
@@ -322,7 +322,7 @@ const char *resolved_mapq(std::initializer_list<std::pair<int, const char *>> ar
     const char *err = meth_opts_check(f.opt, &f.cli);
     if (err != NULL) return err;
     meth_opts_finalize(f.opt, &f.cli);
-    *out = meth_mapq_conversion_blind(f.opt) ? MEM_METH_MAPQ_CONVERSION_BLIND : f.opt->meth_mapq;
+    *out = meth_mapq_conversion_blind(f.opt) ? MEM_METH_MAPQ_CONVERSION_BLIND : f.opt->meth.meth_mapq;
     return NULL;
 }
 int mapq_of(std::initializer_list<std::pair<int, const char *>> args, bool supported = true) {
@@ -367,11 +367,11 @@ TEST_CASE("meth_opts: check refuses --meth-mapq without --meth and conversion-bl
 
 TEST_CASE("meth_opts: the conversion-blind cap applies only under --meth") {
     Fixture f;
-    f.opt->meth_mapq = MEM_METH_MAPQ_CONVERSION_BLIND;
+    f.opt->meth.meth_mapq = MEM_METH_MAPQ_CONVERSION_BLIND;
     CHECK(!meth_mapq_conversion_blind(f.opt)); // meth_mode unset
-    f.opt->meth_mode = 1;
+    f.opt->meth.meth_mode = 1;
     CHECK(meth_mapq_conversion_blind(f.opt));
-    f.opt->meth_mapq = MEM_METH_MAPQ_SCORING;
+    f.opt->meth.meth_mapq = MEM_METH_MAPQ_SCORING;
     CHECK(!meth_mapq_conversion_blind(f.opt));
 }
 

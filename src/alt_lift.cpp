@@ -741,7 +741,7 @@ int mem_alt_project(const mem_opt_t *opt, const bntseq_t *bns, int n, mem_alnreg
         if (is_rev ^ iv.rev) { p->rb = (l_pac << 1) - (toff + iv.pe); p->re = (l_pac << 1) - (toff + iv.ps); }
         else                 { p->rb = toff + iv.ps;                 p->re = toff + iv.pe; }
         // Keep h XOR strand (meth_strand_hyp) invariant across a reverse lift.
-        if (opt->meth_mode && p->meth_hypothesis >= 0 && iv.rev) p->meth_hypothesis ^= 1;
+        if (opt->meth.meth_mode && p->meth_hypothesis >= 0 && iv.rev) p->meth_hypothesis ^= 1;
         p->alt_source_rid = p->rid;
         p->rid = iv.trid;
         p->is_alt = 0;

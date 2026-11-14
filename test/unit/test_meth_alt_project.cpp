@@ -111,7 +111,7 @@ TEST_CASE("meth projection: generated dictionaries and original-reference record
     Ref ref;
     Read read;
     bwa_tests::OptGuard opt;
-    opt.opt->meth_tags = MEM_METH_TAG_XM | MEM_METH_TAG_XG;
+    opt.opt->meth.meth_tags = MEM_METH_TAG_XM | MEM_METH_TAG_XG;
     opt.opt->meth_chimera_qc = 0;
     bwa_tests::RecordAlns alns;
     mem_aln_t a = mapped(alns), unm = unmapped();
@@ -322,7 +322,7 @@ TEST_CASE("meth projection: reverse bottom-strand XM and generic annotation use 
     Read read(meth_test::revcomp("CACAGCAATG"));
     read.s.meth_base_ot = 0;
     bwa_tests::OptGuard opt;
-    opt.opt->meth_tags = MEM_METH_TAG_XM | MEM_METH_TAG_XG;
+    opt.opt->meth.meth_tags = MEM_METH_TAG_XM | MEM_METH_TAG_XG;
     opt.opt->flag |= MEM_F_REF_HDR;
     bwa_tests::RecordAlns alns;
     mem_aln_t a = mapped(alns);

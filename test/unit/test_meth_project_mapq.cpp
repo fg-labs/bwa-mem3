@@ -104,7 +104,10 @@ struct ProjectFixture {
         cli.mapq_supported = 1;
         REQUIRE(meth_opts_parse(OPT_METH, nullptr, opt, &cli) == 1);
         meth_opts_finalize(opt, &cli);
-        meth_model_fill_mats(opt);
+        {   // the 7-code matrices only, as before the builder was shared: the 5x5 ones stay unset
+            int8_t ot5[25], ob5[25];
+            meth_fill_mats(opt->mat, opt->a, &opt->meth, ot5, ob5, opt->mat7_ot, opt->mat7_ob);
+        }
         opt->alt_lift = lift.get();
         read.name = const_cast<char *>("meth-project");
         read.l_seq = 150;
@@ -898,7 +901,7 @@ void pe_alt_supplementary_cap_case(bool hard) {
     const int64_t yq = aux_int(supp, "YQ");
     ProjectPairFixture g;
     setup_pe_alt_supplementary(g);
-    g.opt->meth_mapq = MEM_METH_MAPQ_SCORING;
+    g.opt->meth.meth_mapq = MEM_METH_MAPQ_SCORING;
     g.emit();
     REQUIRE(g.reads[0].n_bams == 2);
     const auto *scored = (bam1_t *)g.reads[0].bams[1];
@@ -935,7 +938,7 @@ TEST_CASE("PE no snapshots is byte-identical to projection-off under the same in
     f.source[0] = {f.region(0, 0, 150), f.region(0, 400, 145)};
     f.source[1] = {f.region(0, 300, 150), f.region(0, 700, 150)};
     for (bool scoring : {true, false}) {
-        f.opt->meth_mapq = scoring ? MEM_METH_MAPQ_SCORING : MEM_METH_MAPQ_CONVERSION_BLIND;
+        f.opt->meth.meth_mapq = scoring ? MEM_METH_MAPQ_SCORING : MEM_METH_MAPQ_CONVERSION_BLIND;
         std::vector<bam1_core_t> cores;
         std::vector<std::vector<uint8_t>> payloads;
         for (int projection = 0; projection < 2; ++projection) {
@@ -983,7 +986,7 @@ TEST_CASE("PE worker emission consumes adjacent snapshots and releases both pair
         f.source[0] = {f.region(1, 0, 150), f.region(0, 400, 145)};
         f.setup();
         f.opt->flag |= MEM_F_PE | MEM_F_NOPAIRING;
-        f.opt->meth_mapq = policy;
+        f.opt->meth.meth_mapq = policy;
         bwa_tests::QuietStderr quiet;
         OwnedWorker w(f.opt, 2, 1);
         if (policy == MEM_METH_MAPQ_CONVERSION_BLIND) REQUIRE(w->alt_src != nullptr);
@@ -1088,7 +1091,7 @@ TEST_CASE("PE shadow preserves complete real selection and all nonconfidence BAM
     std::vector<bam1_core_t> cores;
     std::vector<std::vector<uint8_t>> payloads;
     for (int scoring = 0; scoring < 2; ++scoring) {
-        f.opt->meth_mapq = scoring ? MEM_METH_MAPQ_SCORING : MEM_METH_MAPQ_CONVERSION_BLIND;
+        f.opt->meth.meth_mapq = scoring ? MEM_METH_MAPQ_SCORING : MEM_METH_MAPQ_CONVERSION_BLIND;
         f.setup(); f.emit();
         CHECK(memcmp(f.pes, model.data(), sizeof(f.pes)) == 0);
         CHECK(f.gcnt == 0);
@@ -1540,7 +1543,7 @@ TEST_CASE("SE emission uses the source shadow, preserves scores and conditionall
     const int64_t yq = aux_int(b, "YQ");
     CHECK(memcmp(real.data(), before.data(), real.size() * sizeof(real[0])) == 0);
     f.clear_records();
-    f.opt->meth_mapq = MEM_METH_MAPQ_SCORING;
+    f.opt->meth.meth_mapq = MEM_METH_MAPQ_SCORING;
     mem_reg2sam(f.opt, &f.ref.bns, f.ref.pac.data(), &f.read, &v, 0, nullptr, nullptr, 17, &snapshot);
     REQUIRE(f.read.n_bams == 1);
     const auto *scored = (bam1_t *) f.read.bams[0];
@@ -1587,7 +1590,7 @@ TEST_CASE("no ALT candidate retains the ordinary SE conversion-blind cap") {
     ProjectFixture f;
     f.base(75, 'C'); // primary is 150; the mirror-T competitor is 145, then blind 150.
     for (bool scoring : {true, false}) {
-        f.opt->meth_mapq = scoring ? MEM_METH_MAPQ_SCORING : MEM_METH_MAPQ_CONVERSION_BLIND;
+        f.opt->meth.meth_mapq = scoring ? MEM_METH_MAPQ_SCORING : MEM_METH_MAPQ_CONVERSION_BLIND;
         bam1_core_t core{};
         std::vector<uint8_t> payload;
         for (int projection = 0; projection < 2; ++projection) {
@@ -1834,8 +1837,8 @@ TEST_CASE("worker source slots allocate only for effective projection-blind and 
     bwa_tests::QuietStderr quiet;
     for (int mode = 0; mode < 4; ++mode) {
         CAPTURE(mode);
-        f.opt->meth_mode = mode != 1;
-        f.opt->meth_mapq = mode == 2 ? MEM_METH_MAPQ_SCORING : MEM_METH_MAPQ_CONVERSION_BLIND;
+        f.opt->meth.meth_mode = mode != 1;
+        f.opt->meth.meth_mapq = mode == 2 ? MEM_METH_MAPQ_SCORING : MEM_METH_MAPQ_CONVERSION_BLIND;
         f.opt->alt_lift = mode == 3 ? nullptr : f.lift.get();
         OwnedWorker w(f.opt, 3, 1);
         REQUIRE(w->nreads == 3);
@@ -2023,7 +2026,7 @@ TEST_CASE("PRIMARY5 supplementary emission keeps placement caps and SA MAPQ cons
     CHECK(memcmp(real.data(), before.data(), real.size() * sizeof(real[0])) == 0);
     // YQ carries the MAPQ the scoring policy emits for the same supplementary.
     f.clear_records();
-    f.opt->meth_mapq = MEM_METH_MAPQ_SCORING;
+    f.opt->meth.meth_mapq = MEM_METH_MAPQ_SCORING;
     mem_reg2sam(f.opt, &f.ref.bns, f.ref.pac.data(), &f.read, &v, 0, nullptr, nullptr, 17, &snapshot);
     REQUIRE(f.read.n_bams == 2);
     const bam1_t *scored = (bam1_t *) f.read.bams[1];
@@ -2220,7 +2223,7 @@ TEST_CASE("SE conversion-blind cap uses the MAPQ the shadow writes for a supplem
     // Oracle: the ordinary emitter on the mirror-free scores (F at 80, sorted first) writes P's
     // record at the same MAPQ.
     f.clear_records();
-    f.opt->meth_mapq = MEM_METH_MAPQ_SCORING;
+    f.opt->meth.meth_mapq = MEM_METH_MAPQ_SCORING;
     auto freed = x;
     freed.score = freed.truesc = 80;
     std::vector<mem_alnreg_t> blind = {freed, p};

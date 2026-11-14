@@ -86,7 +86,7 @@ TEST_CASE("mem_pe_lazy_on is off at insertion gap open 0")
 TEST_CASE("mem_pe_lazy_begin: --meth never arms")
 {
     Opt opt;
-    opt.o->meth_mode = 1;
+    opt.o->meth.meth_mode = 1;
     CHECK_FALSE(mem_pe_lazy_on(opt.o));
     CHECK(mem_pe_lazy_begin(opt.o) == NULL);
     CHECK_FALSE(mem_pe_lazy_armed());

@@ -367,7 +367,7 @@ TEST_CASE("mem_alt_project: methylation hypotheses follow the lifted strand" * d
     REQUIRE(lift.l != nullptr);
     OptGuard o;
     o.o->alt_lift = lift.l;
-    o.o->meth_mode = 1;
+    o.o->meth.meth_mode = 1;
     const int64_t l2 = 2 * fb.bns.l_pac;
     // Source [20,170) maps to local [1020,1170) or [1030,1180),
     // plus chr1's 700-base offset in the ORIGINAL reference.
@@ -414,7 +414,7 @@ TEST_CASE("mem_alt_project: nonmeth and invalid hypotheses are not toggled" * do
     for (int meth : {0, 1}) for (int h : {-2, -1, 0, 1}) for (int s : {0, 1}) for (int v : {0, 1}) {
         if (meth && h >= 0) continue; // Valid methylation hypotheses are covered above.
         CAPTURE(meth); CAPTURE(h); CAPTURE(s); CAPTURE(v);
-        o.o->meth_mode = meth;
+        o.o->meth.meth_mode = meth;
         auto a = reg(fb, v ? ALT_REV : ALT_FWD, 100, 250, s, 137, 1, 7, 157);
         a.meth_hypothesis = h;
         a.meth_strand_hyp = h < 0 ? -1 : h ^ s;
@@ -435,7 +435,7 @@ TEST_CASE("mem_alt_project: methylation geometry refusals preserve the entire re
     REQUIRE(lift.l != nullptr);
     OptGuard o;
     o.o->alt_lift = lift.l;
-    o.o->meth_mode = 1;
+    o.o->meth.meth_mode = 1;
     struct Case { int rid, begin, end; };
     const Case cases[] = {{ALT_REV, 1900, 2000}, {ALT_CLIP, 0, 100},
                           {ALT_BAL, 102, 232}, {ALT_B40, 50, 200}, {ALT_BIGDEL, 25, 175}};
@@ -457,7 +457,7 @@ TEST_CASE("mem_alt_project: methylation gap refusal restores the entire reverse-
     REQUIRE(lift.l != nullptr);
     OptGuard o;
     o.o->alt_lift = lift.l;
-    o.o->meth_mode = 1;
+    o.o->meth.meth_mode = 1;
     for (int s : {0, 1}) for (int h : {0, 1}) for (int order : {0, 1}) {
         CAPTURE(s); CAPTURE(h); CAPTURE(order);
         auto source = reg(fb, ALT_REV, 400, 550, s, 137, 1, 7, 157);
@@ -498,8 +498,8 @@ TEST_CASE("mem_alt_project: the band gate match equals every supported methylati
     for (const auto &model : models) for (int match : {1, 2, 3}) {
         CAPTURE(model.chem); CAPTURE(model.context); CAPTURE(model.scoring); CAPTURE(match);
         OptGuard o;
-        o.o->meth_mode = 1; o.o->meth_chem = model.chem;
-        o.o->meth_context = model.context; o.o->meth_scoring = model.scoring;
+        o.o->meth.meth_mode = 1; o.o->meth.meth_chem = model.chem;
+        o.o->meth.meth_context = model.context; o.o->meth.meth_scoring = model.scoring;
         meth_cli_t cli = {};
         cli.set_scoring = 1;
         REQUIRE(meth_opts_check(o.o, &cli) == nullptr);

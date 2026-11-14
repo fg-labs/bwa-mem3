@@ -410,9 +410,9 @@ TEST_CASE("pre-pass eligibility: PE (--meth included), even n > 0, dedup not off
     CHECK(mem_read_memo_prepass_eligible(opt, 7) == 0);
     mem_dedup_reads_configure("auto");
     CHECK(mem_read_memo_prepass_eligible(opt, 2) == 1);
-    opt->meth_mode = 1;   // --meth keys on the original bases (see the --meth case)
+    opt->meth.meth_mode = 1;   // --meth keys on the original bases (see the --meth case)
     CHECK(mem_read_memo_prepass_eligible(opt, 2) == 1);
-    opt->meth_mode = 0;
+    opt->meth.meth_mode = 0;
     opt->flag &= ~MEM_F_PE;
     CHECK(mem_read_memo_prepass_eligible(opt, 2) == 0);
     opt->flag |= MEM_F_PE;
@@ -537,7 +537,7 @@ TEST_CASE("--meth auto: arm on a 2% duplicate rate; skip the pre-pass after a ne
     mem_opt_t *opt = mem_opt_init();
     REQUIRE(opt != NULL);
     opt->flag |= MEM_F_PE;
-    opt->meth_mode = 1;
+    opt->meth.meth_mode = 1;
     mem_dedup_reads_configure("auto");
     read_memo_reset_for_testing();
     CHECK(read_memo_meth_auto(opt) == 1);
@@ -581,7 +581,7 @@ TEST_CASE("--meth auto: arm on a 2% duplicate rate; skip the pre-pass after a ne
     read_memo_reset_for_testing();
     CHECK(run_meth(dups, &c.st).dup_pairs == 150);
     // Non-meth input never takes the --meth rule.
-    opt->meth_mode = 0;
+    opt->meth.meth_mode = 0;
     CHECK(read_memo_meth_auto(opt) == 0);
     read_memo_reset_for_testing();
     free(opt);

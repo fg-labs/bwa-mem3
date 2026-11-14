@@ -71,9 +71,8 @@ TEST_CASE("make_kswv: --meth-context cpg matrices are batched on every freed-cel
         CAPTURE(sc); CAPTURE(hyp);
         mem_opt_t *o = mem_opt_init();
         bwa_fill_scmat(o->a, o->b, o->mat);
-        o->meth_scoring = sc;
-        mem_opt_fill_meth_mat(o);
-        meth_model_fill_mats(o);
+        o->meth.meth_scoring = sc;
+        mem_opt_fill_meth_mat(o);   // the 5x5 and the 7-code matrices
         // The caller's matrix is a temporary that is gone before the narrow kernel is built,
         // as the factory allows (it copies the matrix).
         int8_t *mat7 = static_cast<int8_t *>(std::malloc(METH_M * METH_M));
