@@ -1546,6 +1546,12 @@ char *bwa_dict_path(const char *prefix)
     return result;
 }
 
+// bwa_dict_path for a caller that may hold no prefix: NULL for a NULL prefix.
+char *bwa_index_dict_path(const char *prefix)
+{
+    return prefix != NULL ? bwa_dict_path(prefix) : NULL;
+}
+
 FILE *bwa_open_index_header(const char *prefix, int strict, char **path, int *error)
 {
     *error = 0;

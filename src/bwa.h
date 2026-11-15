@@ -299,6 +299,10 @@ extern "C" {
 	 * error is nonzero only for a strict inspection/open failure. */
 	FILE *bwa_open_index_header(const char *prefix, int strict, char **path, int *error);
 	char *bwa_load_hdr_from_index(const char *prefix);
+	/* The `.dict` path bwa_load_hdr_from_index falls back to for index
+	 * `prefix` (bwa_dict_path; malloc'd, the caller frees it), or NULL for a
+	 * NULL prefix. */
+	char *bwa_index_dict_path(const char *prefix);
 	/* Warn (at bwa_verbose >= 2) when the index marks contigs ALT but the
 	 * sidecar's @SQ block carries no AH for them. The sidecar is authoritative
 	 * and is never modified; this only reports the gap and its remedy. */
