@@ -2233,6 +2233,13 @@ jobs:
           CONTIG_EDGE_PYTHON_REQUIRED=1 \
           bash test/regression/contig_edge_placement.sh
 
+      - name: byte-identity staged extension == two-wave == --keep-contained-ext
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          STAGED_EXT_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          STAGED_EXT_WORK_DIR=/tmp/staged-ext-bytes \
+          bash test/regression/staged_ext_byte_identity.sh
+
       - name: byte-identity --compat with and without --keep-contained-ext (contained-seed skip)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
@@ -2860,6 +2867,18 @@ jobs:
           env -u BWA3_BWTSEED_JUMP ./shm_stage_test test/fixtures/phix.fa
           env -u BWA3_BWTSEED_JUMP ./shm_seed_jump_test test/fixtures/phix.fa
           ./shm_fallback_layout_test
+
+      - name: Run the staged extension byte-identity regression
+        # The staged and two-wave extension drivers in src/bwamem.cpp run only inside
+        # `bwa-mem3 mem`, which the unit and integration binaries never call. This
+        # regression aligns its generated fixtures through each extension driver it
+        # compares with the instrumented binary, so their counters land in libbwa.a's
+        # .gcda files.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          STAGED_EXT_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          STAGED_EXT_WORK_DIR=/tmp/staged-ext-coverage \
+          bash test/regression/staged_ext_byte_identity.sh
 
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a
