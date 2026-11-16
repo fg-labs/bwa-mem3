@@ -317,8 +317,7 @@ RescueBandBatch *rescue_band_batch_new();
 void rescue_band_batch_free(RescueBandBatch *b);
 bool rescue_band_enabled();
 /* The default of the pass-0 cost gate (BWA3_RESCUE_BAND_COST) when kswv runs at SIMD tier `tier`
- * (simd_dispatch.h): 0 (no pass-0 banding) at BWAMEM3_TIER_AVX512BW, where kswv sweeps 64 lanes
- * against the band kernel's 32, 100 at BWAMEM3_TIER_NEON, and 85 at every other tier. See
+ * (simd_dispatch.h): 100 at BWAMEM3_TIER_NEON and 60 at every other tier, AVX-512BW included. See
  * rescue_band_cost_pct_default and rb_cost_pct in rescue_band.cpp. */
 int rescue_band_cost_pct_default(int tier);
 /* Whether this process bands pruned pass-0 parents: banding on (rescue_band_enabled) and the

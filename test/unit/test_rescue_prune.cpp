@@ -965,16 +965,13 @@ TEST_CASE("rescue prune: the SIMD filter's repeat memo and component list match 
 
 TEST_CASE("rescue band: the pass-0 cost gate's default follows the kswv tier"
           * doctest::test_suite("unit/pair")) {
-    // Where kswv sweeps 64 lanes (the AVX-512BW tier) the 32-lane band kernel cannot undercut the
-    // hull, so the default bands no pass-0 parent there; NEON bands at a 100 % margin, and every
-    // other tier keeps 85 % (rescue_band.cpp, rescue_band_cost_pct_default). BWA3_RESCUE_BAND_COST
-    // overrides any of them.
-    CHECK(rescue_band_cost_pct_default(BWAMEM3_TIER_AVX512BW) == 0);
+    // NEON bands at a 100 % margin and every other tier, AVX-512BW included, at 60 %
+    // (rescue_band.cpp, rescue_band_cost_pct_default). BWA3_RESCUE_BAND_COST overrides any of them.
     CHECK(rescue_band_cost_pct_default(BWAMEM3_TIER_NEON) == 100);
     for (const int tier : {BWAMEM3_TIER_NONE, BWAMEM3_TIER_SSE41, BWAMEM3_TIER_SSE42, BWAMEM3_TIER_AVX,
-                           BWAMEM3_TIER_AVX2}) {
+                           BWAMEM3_TIER_AVX2, BWAMEM3_TIER_AVX512BW}) {
         CAPTURE(tier);
-        CHECK(rescue_band_cost_pct_default(tier) == 85);
+        CHECK(rescue_band_cost_pct_default(tier) == 60);
     }
 }
 
@@ -1023,8 +1020,7 @@ TEST_CASE("rescue prune: the cost gate per architecture, --meth chemistry and ks
 // The default hit gate (rescue_prune_max_hits_default): like the cost gate, every value gives the
 // same output, so it is pinned here. 1000 only where the pruned pass-0 parents are banded (banding
 // on with a pass-0 cost gate above 0, and not a --meth run that leaves its pruned windows
-// unbanded); 400 everywhere else, the AVX-512BW tier's hull path included. The same on every
-// architecture.
+// unbanded); 400 everywhere else. The same on every architecture and tier.
 TEST_CASE("rescue prune: the default hit gate by pass-0 banding and --meth"
           * doctest::test_suite("unit/pair")) {
     for (const bool banded : {false, true})

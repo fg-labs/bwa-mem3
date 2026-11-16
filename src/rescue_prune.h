@@ -472,15 +472,17 @@ static inline uint64_t rescue_prune_memo_hits()
  *
  * The gate trades the filter's work on dense windows against the DP rows it saves. Where the
  * pruned windows run as bands, more of them turn into savings, which pays for the filter on the
- * denser windows; where they run on the hull (the AVX-512BW tier, whose pass-0 cost gate is 0, and
- * --meth runs that do not band), 400 stays best. Measured, -t 16, wgs-5M, interleaved, output
+ * denser windows; where they run on the hull (a pass-0 cost gate of 0, and --meth runs that do not
+ * band), 400 stays best. Measured, -t 16, wgs-5M, interleaved, output
  * identical at every value:
  *   aarch64 (Graviton 4): best of {400, 1000, 3000, 10^4, 10^9} at minsc 19 is 1000.
  *   x86 AVX2, with lazy score2 (round 1 at the ungapped floor, which makes a banded parent much
  *   cheaper than when 400 was chosen there): Zen 3 400 / 1000 / 2000 CPU 730.1 / 676.3 / 680.0 s
  *   (-7.4 % at 1000); Zen 4 forced to AVX2 415.5 / 397.1 / 395.9 s (-4.4 %); full-window jobs
  *   9.65 M -> 1.67 M of 13.46 M.
- *   x86 AVX-512BW (hull, no pass-0 banding): Zen 4 400 / 1000 CPU 395.3 / 402.0 s, so 400.
+ *   x86 AVX-512BW on the hull (pass-0 cost gate 0): Zen 4 400 / 1000 CPU 395.3 / 402.0 s, so
+ *   400 on the hull; banded with the 1000 gate (at a cost gate of 85 then; 60 now,
+ *   rescue_band_cost_pct_default) the same host takes 383.3 s.
  * --meth: a pruning run on converted copies (EM-seq) does not band its pruned windows by default
  * (rescue_band_meth_on), so it takes 400 (Graviton 4, EM-seq panel 5 M pairs, wall, 400 vs 1000:
  * genomic -3.3 %, collapsed -B 4 flat); a relation run (TAPS) bands them and takes 1000 (Graviton

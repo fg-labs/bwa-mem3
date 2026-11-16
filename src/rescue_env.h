@@ -29,9 +29,9 @@
  *                                   AVX-512BW builds; scope: rescue-pruning.md); 0 also turns
  *                                   the banded passes off
  * BWA3_RESCUE_PRUNE_MAX_HITS  auto  keep the full window above this many K-mer hits; auto is 1000
- *                                   where pruned pass-0 parents are banded (aarch64 and x86 AVX2
- *                                   with banding on), unless a --meth run leaves its pruned
- *                                   windows unbanded (EM-seq by default); else 400 (AVX-512BW)
+ *                                   where pruned pass-0 parents are banded (banding on and a
+ *                                   pass-0 cost gate above 0), unless a --meth run leaves its
+ *                                   pruned windows unbanded (EM-seq by default); else 400
  * BWA3_RESCUE_PRUNE_KMAX      auto  the longest K-mer the filter may use where the scoring admits
  *                                   it (5 to 8); auto is 8 on aarch64 and the x86 AVX2 /
  *                                   AVX-512BW builds, else 5; --meth included
@@ -78,9 +78,7 @@
  *                                   (0: first to last with a found mask)
  * BWA3_RESCUE_BAND            1     run rescue jobs as diagonal bands (NEON or AVX2 kernel)
  * BWA3_RESCUE_BAND_COST       auto  band a pass-0 parent iff its band cells cost less than this %
- *                                   of the hull's; auto is 0 (no pass-0 banding) where kswv runs
- *                                   at the AVX-512BW tier, whose 64-lane hull undercuts the
- *                                   32-lane band kernel, 100 on aarch64 (NEON), else 85
+ *                                   of the hull's; auto is 100 on aarch64 (NEON), else 60
  * BWA3_RESCUE_BAND_R2         1     run round 2 banded (0: kswv on the hull)
  * BWA3_RESCUE_BAND_TIGHT      8     threshold offset of the tight top band (0: off)
  * BWA3_RESCUE_LAZY            1     lazy score2: band at the ungapped floor, score2 where emit reads it (0: off)
