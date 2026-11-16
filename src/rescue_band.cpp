@@ -110,6 +110,10 @@ static int rb_cost_pct()
     }();
     return v;
 }
+bool rescue_band_pass0_on()
+{
+    return rescue_band_enabled() && rb_cost_pct() > 0;
+}
 static const int RB_OVH = 8;          // per-row fixed cost of a band lane, in cell units
 static const int RB_COMP_CAP = 64;    // more components than this: keep the hull (kswv)
 

@@ -1021,20 +1021,17 @@ TEST_CASE("rescue prune: the cost gate per architecture, --meth chemistry and ks
 }
 
 // The default hit gate (rescue_prune_max_hits_default): like the cost gate, every value gives the
-// same output, so it is pinned here. aarch64 takes 1000 only where banding can turn the pruned
-// windows into savings (banding on, and not a --meth run that leaves its pruned windows unbanded);
-// everything else, and all of x86, takes 400.
-TEST_CASE("rescue prune: the default hit gate per architecture, banding and --meth"
+// same output, so it is pinned here. 1000 only where the pruned pass-0 parents are banded (banding
+// on with a pass-0 cost gate above 0, and not a --meth run that leaves its pruned windows
+// unbanded); 400 everywhere else, the AVX-512BW tier's hull path included. The same on every
+// architecture.
+TEST_CASE("rescue prune: the default hit gate by pass-0 banding and --meth"
           * doctest::test_suite("unit/pair")) {
-    for (const bool banding : {false, true})
+    for (const bool banded : {false, true})
         for (const bool meth : {false, true}) {
-            CAPTURE(banding);
+            CAPTURE(banded);
             CAPTURE(meth);
-#if defined(__aarch64__)
-            CHECK(rescue_prune_max_hits_default(banding, meth) == (banding && !meth ? 1000 : kDefaultMaxHits));
-#else
-            CHECK(rescue_prune_max_hits_default(banding, meth) == kDefaultMaxHits);
-#endif
+            CHECK(rescue_prune_max_hits_default(banded, meth) == (banded && !meth ? 1000 : kDefaultMaxHits));
         }
 }
 

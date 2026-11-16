@@ -1164,7 +1164,7 @@ int main(int argc, char **argv)
     }
     /* The production default (rescue_prune_max_hits in bwamem_pair.cpp). */
     const int max_hits = rescue_env_int("BWA3_RESCUE_PRUNE_MAX_HITS",
-                                        rescue_prune_max_hits_default(rescue_band_enabled(),
+                                        rescue_prune_max_hits_default(rescue_band_pass0_on(),
                                                                       g_meth != METH_NONE && !g_meth_rel));
     std::vector<Job> jobs;
     if (argc < 4) {

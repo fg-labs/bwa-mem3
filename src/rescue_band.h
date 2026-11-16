@@ -321,5 +321,9 @@ bool rescue_band_enabled();
  * against the band kernel's 32, 100 at BWAMEM3_TIER_NEON, and 85 at every other tier. See
  * rescue_band_cost_pct_default and rb_cost_pct in rescue_band.cpp. */
 int rescue_band_cost_pct_default(int tier);
+/* Whether this process bands pruned pass-0 parents: banding on (rescue_band_enabled) and the
+ * pass-0 cost gate (BWA3_RESCUE_BAND_COST, else rescue_band_cost_pct_default for the running
+ * tier) above 0. Read once. */
+bool rescue_band_pass0_on();
 
 #endif

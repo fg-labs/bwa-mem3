@@ -29,8 +29,9 @@
  *                                   AVX-512BW builds; scope: rescue-pruning.md); 0 also turns
  *                                   the banded passes off
  * BWA3_RESCUE_PRUNE_MAX_HITS  auto  keep the full window above this many K-mer hits; auto is 1000
- *                                   on aarch64 with banding on, unless a --meth run leaves its
- *                                   pruned windows unbanded (EM-seq by default); else 400
+ *                                   where pruned pass-0 parents are banded (aarch64 and x86 AVX2
+ *                                   with banding on), unless a --meth run leaves its pruned
+ *                                   windows unbanded (EM-seq by default); else 400 (AVX-512BW)
  * BWA3_RESCUE_PRUNE_KMAX      auto  the longest K-mer the filter may use where the scoring admits
  *                                   it (5 to 8); auto is 8 on aarch64 and the x86 AVX2 /
  *                                   AVX-512BW builds, else 5; --meth included

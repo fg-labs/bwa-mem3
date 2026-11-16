@@ -414,7 +414,7 @@ static int rescue_prune_max_hits(const mem_opt_t *opt, bool band_parents)
 {
     static const int env = rescue_env_int("BWA3_RESCUE_PRUNE_MAX_HITS", -1);
     if (env >= 0) return env;
-    return rescue_prune_max_hits_default(rescue_band_enabled(), opt->meth_mode && !band_parents);
+    return rescue_prune_max_hits_default(rescue_band_pass0_on(), opt->meth_mode && !band_parents);
 }
 /* Whether the exact rescue shortcuts are built and enabled at all: they need a SIMD filter (NEON on
  * aarch64, its SSE4.1 / SSSE3 port on the AVX2 and AVX-512 builds; RESCUE_PRUNE_HAVE_SIMD), since

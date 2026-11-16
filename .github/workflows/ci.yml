@@ -1754,7 +1754,8 @@ jobs:
       # matrices. Runs 17-19 (RB_16BIT) send every job through kswv's 16-bit
       # kernels, pruned but never banded as in production, with mates up to
       # 1024 bp: at the default scoring, and with the hit gate opened (x86's
-      # default gate of 400 sends most mates over 250 bp to the full window) at a
+      # default gate, 400 where pass-0 banding is off, sends most mates over 250 bp
+      # to the full window) at a
       # random scoring per batch and at random --meth matrices. Runs 20-21
       # (RB_METH_REL=expand) filter the genomic and neutral --meth batches under
       # the exact relation (TAPS, where production bands pass 0 on top of
