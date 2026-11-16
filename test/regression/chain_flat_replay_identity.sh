@@ -179,7 +179,13 @@ same "flat index != second-chain replay (cap 1)" def.sam cap1.sam
 same "flat index != mid-read replay (cap 3)" def.sam cap3.sam
 same "malformed cap changed the output" def.sam bad.sam
 # Cap at exactly the ceiling: accepted unclamped, applied, output unchanged.
-align ceil ref.fa reads.fq -- BWA3_CHAIN_FLAT_CAP=1048576 BWA3_CHAIN_STATS=1
+# BWA3_EXT_STAGED=0 also takes the two-wave extension path, whose seed deferral
+# never queries the Pass-3 index: on the default (staged) path the extension's
+# own containment queries share the p3_linear_scans counter, so only this run's
+# count shows that Pass 3 itself took the full scan.
+align ceil ref.fa reads.fq -- BWA3_CHAIN_FLAT_CAP=1048576 BWA3_CHAIN_STATS=1 BWA3_EXT_STAGED=0
+[ "$(stat_of p3_linear_scans ceil.err)" -gt 0 ] \
+    || fail "Pass 3's own index never took its full scan (p3_linear_scans=0 with BWA3_EXT_STAGED=0)"
 if grep -q 'BWA3_CHAIN_FLAT_CAP' ceil.err; then
     fail "BWA3_CHAIN_FLAT_CAP=1048576 (exactly the 2^20 ceiling) was reported as malformed or clamped"
 fi

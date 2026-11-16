@@ -42,6 +42,9 @@
 #   SKIP_CONTAINED_WORK_DIR     — private scratch directory for this script
 
 set -euo pipefail
+# This script pins the two-wave deferral, which the staged extension
+# (test/regression/staged_ext_byte_identity.sh) replaces by default: run with it off.
+export BWA3_EXT_STAGED=0
 # Checked explicitly rather than with ${VAR:?}, which exits with a bare shell
 # error (and before any ERR trap runs), so the failure would carry no FAIL: line.
 for v in BWA_MEM3 SKIP_CONTAINED_PHIX_FA SKIP_CONTAINED_WORK_DIR; do

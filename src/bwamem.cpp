@@ -640,8 +640,8 @@ static inline bool chain_stats_on(void)
 enum ChainStat {
     CHS_P3_READS,          /* reads whose Pass 3 started on the kept-set index */
     CHS_P3_FALLBACK_READS, /* ... and fell back to the original scan mid-read */
-    CHS_P3_BUCKET_WALKS,   /* index queries answered by walking hash buckets */
-    CHS_P3_LINEAR_SCANS,   /* index queries answered by scanning every member */
+    CHS_P3_BUCKET_WALKS,   /* index queries (Pass 3's and the staged judge's) walking buckets */
+    CHS_P3_LINEAR_SCANS,   /* index queries (Pass 3's and the staged judge's) scanning all */
     CHS_P3_HEAD_DUPS,      /* buckets skipped because their head slot was walked */
     CHS_FLAT_READS,        /* reads chained entirely on the flat index */
     CHS_FLAT_DECLINED_TIE, /* reads the flat index handed to the kbtree: equal key */
@@ -650,6 +650,9 @@ enum ChainStat {
     CHS_CONTAINED_DEFERRED, /* seeds the contained-seed skip deferred past the main batch */
     CHS_CONTAINED_PURGED,   /* ... of which the containment test purged (SW skipped) */
     CHS_CONTAINED_EXTENDED, /* ... of which it did not, so they ran in the second batch */
+    CHS_STAGED_PURGED,      /* seeds the staged extension purged without extending them */
+    CHS_STAGED_BATCHES,     /* extension batches the staged waves ran */
+    CHS_STAGED_FULL_READS,  /* reads it extended in full (a kept alnreg had no bounds) */
     CHS_N
 };
 static std::atomic<uint64_t> g_chain_stats[CHS_N];
@@ -666,7 +669,8 @@ static struct ChainStatsDumper {
         fprintf(stderr, "[chain-stats] p3_reads=%llu p3_fallback_reads=%llu p3_bucket_walks=%llu "
                 "p3_linear_scans=%llu p3_head_dups=%llu flat_reads=%llu flat_declined_tie=%llu "
                 "flat_declined_cap=%llu contained_deferred=%llu contained_purged=%llu "
-                "contained_extended=%llu flat_cap=%d\n",
+                "contained_extended=%llu staged_purged=%llu staged_batches=%llu "
+                "staged_full_reads=%llu flat_cap=%d\n",
                 (unsigned long long)g_chain_stats[CHS_P3_READS].load(),
                 (unsigned long long)g_chain_stats[CHS_P3_FALLBACK_READS].load(),
                 (unsigned long long)g_chain_stats[CHS_P3_BUCKET_WALKS].load(),
@@ -678,6 +682,9 @@ static struct ChainStatsDumper {
                 (unsigned long long)g_chain_stats[CHS_CONTAINED_DEFERRED].load(),
                 (unsigned long long)g_chain_stats[CHS_CONTAINED_PURGED].load(),
                 (unsigned long long)g_chain_stats[CHS_CONTAINED_EXTENDED].load(),
+                (unsigned long long)g_chain_stats[CHS_STAGED_PURGED].load(),
+                (unsigned long long)g_chain_stats[CHS_STAGED_BATCHES].load(),
+                (unsigned long long)g_chain_stats[CHS_STAGED_FULL_READS].load(),
                 g_chain_flat_cap.load());
     }
 } g_chain_stats_dumper;
@@ -8258,8 +8265,9 @@ struct P3KeptIndex {
         recs.push_back(r);
     }
     /* true iff some member satisfies pe18_seed_in_container(s, member) == CONTAINED */
+    /* `before` (optional): consider only members whose slot is below it. */
     inline bool contains(const mem_seed_t *s, const mem_alnreg_t *av_a,
-                         int l_query, const mem_opt_t *opt) const {
+                         int l_query, const mem_opt_t *opt, int before = INT32_MAX) const {
         if (recs.empty()) return false;
         const int64_t S = s->rbeg, E = s->rbeg + s->len;
         const int qS = s->qbeg, qE = s->qbeg + s->len;
@@ -8267,7 +8275,7 @@ struct P3KeptIndex {
         if (lo > S) return false;                    /* no member can reach E */
         const P3KeptReg *R = recs.data();
         auto hit = [&](const P3KeptReg &r) -> bool {
-            return r.rb <= S && r.re >= E && r.qb <= qS && r.qe >= qE &&
+            return r.slot < before && r.rb <= S && r.re >= E && r.qb <= qS && r.qe >= qE &&
                    pe18_seed_in_container(s, &av_a[r.slot], l_query, opt) == PE18_CONTAINED;
         };
         const int64_t b_lo = lo >> P3_BUCKET_SHIFT, b_hi = S >> P3_BUCKET_SHIFT;
@@ -8287,6 +8295,102 @@ struct P3KeptIndex {
             if (dup) { chain_stat(CHS_P3_HEAD_DUPS); continue; }
             seen[n_seen++] = h;
             for (int32_t t = head[h]; t >= 0; t = R[t].next) if (hit(R[t])) return true;
+        }
+        return false;
+    }
+};
+
+/* Staged extension (default on; BWA3_EXT_STAGED=0 turns it off).
+ *
+ * Pass 3 purges a seed when an earlier kept alnreg PE18-contains it and no
+ * comparably long, earlier, unpurged seed of its chain overlaps it on another
+ * diagonal. That decision reads the seed, the earlier kept alnregs and the fates
+ * of the chain's earlier seeds -- never the seed's own extension. So instead of
+ * extending every seed and purging afterwards, the driver extends in waves and
+ * skips the seeds Pass 3 is certain to purge:
+ *
+ *  - A slot is judged, in Pass 3's visit order, once nothing undecided can change
+ *    its fate. It is PURGED at once when a KEPT (extended, judged-kept) earlier
+ *    alnreg contains it, every earlier slot of its chain is decided and none of
+ *    the unpurged ones interferes -- exactly Pass 3's test on the same kept set.
+ *  - It WAITS while an earlier undecided or extending slot's window (its chain's
+ *    reference window, widened to its seed; every alnreg lies inside its window)
+ *    spans the seed, or while an earlier slot of its chain is undecided.
+ *  - Otherwise Pass 3 keeps it: it is extended in this wave.
+ *  - After BWA3_EXT_WAVES waves (default 3) the rest of a read is extended.
+ *
+ * Pass 3 then runs unchanged over every slot and makes the same decisions; the
+ * skipped slots' alnregs are never read, because they are never kept and no
+ * kept alnreg can be one of them. The one exception is Pass 3's fallback scan
+ * (taken once a kept alnreg has no bounds, qb == qe == -1), which can read any
+ * slot; a read with an extended slot like that has all of its slots extended. */
+enum ExtSlotState : uint8_t { XS_UNDECIDED = 0, XS_PENDING, XS_KEPT, XS_PURGED, XS_EXTENDED };
+enum ExtReadMode : uint8_t { XM_STAGED = 0, XM_FINISH, XM_FULL };
+struct ExtSlot {
+    const mem_chain_t *c;
+    const mem_seed_t *s;
+    int32_t chain_first;   /* the read's slot index of this chain's first slot */
+    int32_t lj, rj;        /* this slot's left/right job in the staged arrays, or -1 */
+    int64_t w0, w1;        /* reference window [w0, w1) its alnreg lies in */
+};
+
+static int ext_staged_waves()
+{
+    static const int waves = [] {
+        const char *on = getenv("BWA3_EXT_STAGED");
+        if (on && on[0] == '0' && on[1] == '\0') return -1;
+        const char *e = getenv("BWA3_EXT_WAVES");
+        if (!e || !*e) return 3;
+        const int v = atoi(e);
+        return v < 0 ? 0 : v;
+    }();
+    return waves;
+}
+
+/* Windows of the undecided and extending slots of one read: "does some member
+ * span [S, E)?" Bucketed like P3KeptIndex (a member spanning [S, E) has
+ * rb <= S and rb >= E - maxspan). */
+struct ExtWinIndex {
+    static constexpr int HBITS = 10;
+    static constexpr int SHIFT = 10;
+    static constexpr int64_t MAX_BUCKET_WALK = 32;
+    struct Rec { int64_t rb, re; int32_t next; };
+    std::vector<Rec> recs;
+    std::vector<int32_t> head;
+    int64_t maxspan = 0;
+    static inline uint32_t hslot(int64_t b) {
+        return (uint32_t)(((uint64_t)b * 0x9E3779B97F4A7C15ULL) >> (64 - HBITS));
+    }
+    inline void clear() {
+        if (head.empty()) head.assign((size_t)1 << HBITS, -1);
+        for (const Rec &r : recs) head[hslot(r.rb >> SHIFT)] = -1;
+        recs.clear();
+        maxspan = 0;
+    }
+    inline void insert(int64_t rb, int64_t re) {
+        const uint32_t h = hslot(rb >> SHIFT);
+        if (recs.empty() || re - rb > maxspan) maxspan = re - rb;
+        recs.push_back(Rec{rb, re, head[h]});
+        head[h] = (int32_t)recs.size() - 1;
+    }
+    inline bool any_spanning(int64_t S, int64_t E) const {
+        if (recs.empty()) return false;
+        const int64_t lo = E - maxspan;
+        if (lo > S) return false;
+        const int64_t b_lo = lo >> SHIFT, b_hi = S >> SHIFT;
+        if (b_hi - b_lo >= MAX_BUCKET_WALK) {
+            for (const Rec &r : recs) if (r.rb <= S && r.re >= E) return true;
+            return false;
+        }
+        uint32_t seen[MAX_BUCKET_WALK]; int n_seen = 0;
+        for (int64_t b = b_lo; b <= b_hi; ++b) {
+            const uint32_t h = hslot(b);
+            bool dup = false;
+            for (int u = 0; u < n_seen; ++u) if (seen[u] == h) { dup = true; break; }
+            if (dup) continue;
+            seen[n_seen++] = h;
+            for (int32_t t = head[h]; t >= 0; t = recs[t].next)
+                if (recs[t].rb <= S && recs[t].re >= E) return true;
         }
         return false;
     }
@@ -9148,7 +9252,15 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
      * two_wave is the flag AND the proof envelope (mem_skip_contained_ext_sound):
      * the driver never runs the deferral on a scoring where its byte-identity
      * argument does not hold, whatever the flag says. */
-    const int two_wave = opt->skip_contained_ext && mem_skip_contained_ext_sound(opt);
+    /* Staged extension (ExtSlot) skips every seed Pass 3 purges, the deferred
+     * ones included, so the two-wave deferral is off under it. */
+    const int ext_waves = ext_staged_waves();
+    const bool staged = ext_waves >= 0 && opt->skip_contained_ext;
+    static thread_local std::vector<ExtSlot> xslots;
+    static thread_local std::vector<int32_t> xbase;
+    static thread_local std::vector<uint8_t> xst;   /* ExtSlotState per slot */
+    if (staged) { xslots.clear(); xbase.assign((size_t)nseq + 1, 0); }
+    const int two_wave = !staged && opt->skip_contained_ext && mem_skip_contained_ext_sound(opt);
     static thread_local std::vector<PendingSeed> ks_pending;
     ks_pending.clear();
 
@@ -9298,6 +9410,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         av->a = (mem_alnreg_t*)calloc(av->m, sizeof(mem_alnreg_t));
 
         // aln mem allocation ends
+        if (staged) xbase[l] = (int32_t)xslots.size();
 
         for (int j=0; j<chn->n; j++)
         {
@@ -9313,6 +9426,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 
             int chain_max_n_hits = 1;
             int chain_band = derive_chain_window(c, l_query, rseq, chain_max_n_hits);
+            const int32_t chain_first_slot = (int32_t)av->n;
 
             _mm_prefetch((const char*) rseq, _MM_HINT_NTA);
             // _mm_prefetch((const char*) rseq + 64, _MM_HINT_NTA);
@@ -9365,6 +9479,12 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                  * zero on first write — the per-slot memset was redundant. */
 
                 s->aln = av->n-1;
+                if (staged) {
+                    const int64_t se = s->rbeg + s->len;
+                    xslots.push_back(ExtSlot{ c, s, chain_first_slot, -1, -1,
+                                              rmax[0] < s->rbeg ? rmax[0] : s->rbeg,
+                                              rmax[1] > se ? rmax[1] : se });
+                }
 
                 a->w = opt->w;
                 a->score = a->truesc = -1;
@@ -10193,7 +10313,132 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 
     _mm_free(hist);
     };  /* end run_extension_batch lambda */
-    run_extension_batch();
+    if (!staged) {
+        run_extension_batch();
+    } else {
+        /* Staged extension waves (see ExtSlot). Every slot's jobs were staged in
+         * Pass 1; keep them aside and hand each wave only its kept slots' jobs. */
+        static thread_local std::vector<SeqPair> xhl, xhr;
+        static thread_local std::vector<uint8_t> xmode;
+        static thread_local std::vector<int32_t> xfirst, xtodo;
+        static thread_local std::vector<std::pair<int32_t, int32_t>> xpend;   /* (read, slot) */
+        static thread_local std::vector<uint8_t> xin_todo;
+        static thread_local P3KeptIndex xix;
+        static thread_local ExtWinIndex xblk;
+        xhl.assign(seqPairArrayLeft128, seqPairArrayLeft128 + numPairsLeft);
+        xhr.assign(seqPairArrayRight128, seqPairArrayRight128 + numPairsRight);
+        for (int i = 0; i < (int)xhl.size(); ++i) xslots[xbase[xhl[i].seqid] + xhl[i].regid].lj = i;
+        for (int i = 0; i < (int)xhr.size(); ++i) xslots[xbase[xhr[i].seqid] + xhr[i].regid].rj = i;
+        xst.assign(xslots.size(), XS_UNDECIDED);
+        xmode.assign((size_t)nseq, XM_STAGED);
+        xfirst.assign((size_t)nseq, 0);
+        xin_todo.assign((size_t)nseq, 0);
+        xtodo.clear();
+        for (int l = 0; l < nseq; ++l)
+            if (av_v[l].n > 0) { xtodo.push_back(l); xin_todo[l] = 1; }
+
+        /* Pass 3's interference test for slot i of read r, on the decided fates
+         * of the chain's earlier slots (all decided when this is called). */
+        auto interferes = [&](int base, int i) -> bool {
+            const ExtSlot &e = xslots[base + i];
+            const mem_seed_t *sd = e.s;
+            for (int q = e.chain_first; q < i; ++q) {
+                if (xst[base + q] == XS_PURGED) continue;
+                const mem_seed_t *t = xslots[base + q].s;
+                if (t->len < sd->len * .95) continue;
+                if (sd->qbeg <= t->qbeg && sd->qbeg + sd->len - t->qbeg >= sd->len>>2 &&
+                    t->qbeg - sd->qbeg != t->rbeg - sd->rbeg) return true;
+                if (t->qbeg <= sd->qbeg && t->qbeg + t->len - sd->qbeg >= sd->len>>2 &&
+                    sd->qbeg - t->qbeg != sd->rbeg - t->rbeg) return true;
+            }
+            return false;
+        };
+        /* One read's judgement: purge or keep every undecided slot nothing
+         * undecided or extending can still change; returns whether a slot is
+         * left undecided. */
+        auto judge = [&](int r) -> bool {
+            const int base = xbase[r], n = (int)av_v[r].n;
+            const mem_alnreg_t *A = av_v[r].a;
+            const int lq = seq_[r].l_seq;
+            const int start = xfirst[r];
+            xix.clear();
+            for (int i = 0; i < n; ++i)
+                if (xst[base + i] == XS_KEPT) xix.insert(&A[i], i);
+            xblk.clear();
+            int64_t lw0 = INT64_MIN, lw1 = INT64_MIN;
+            auto block = [&](int i) {
+                const ExtSlot &e = xslots[base + i];
+                if (e.w0 != lw0 || e.w1 != lw1) { lw0 = e.w0; lw1 = e.w1; xblk.insert(e.w0, e.w1); }
+            };
+            const mem_chain_t *chain = NULL;
+            bool chain_open = false;
+            xfirst[r] = n;
+            for (int i = start; i < n; ++i) {
+                const ExtSlot &e = xslots[base + i];
+                if (e.c != chain) { chain = e.c; chain_open = false; }
+                if (xst[base + i] != XS_UNDECIDED) continue;
+                const int64_t S = e.s->rbeg, E = e.s->rbeg + e.s->len;
+                if (!chain_open && xix.contains(e.s, A, lq, opt, i)) {
+                    if (!interferes(base, i)) { xst[base + i] = XS_PURGED; continue; }
+                } else if (chain_open || xblk.any_spanning(S, E)) {
+                    if (xfirst[r] == n) xfirst[r] = i;
+                    chain_open = true;
+                    block(i);
+                    continue;
+                }
+                xst[base + i] = XS_PENDING;
+                xpend.push_back({r, i});
+                block(i);
+            }
+            return xfirst[r] < n;
+        };
+
+        for (int wave = 0; !xtodo.empty(); ++wave) {
+            xpend.clear();
+            size_t w = 0;
+            for (size_t t = 0; t < xtodo.size(); ++t) {
+                const int r = xtodo[t];
+                const int base = xbase[r], n = (int)av_v[r].n;
+                if (xmode[r] == XM_STAGED && wave >= ext_waves) xmode[r] = XM_FINISH;
+                bool open = false;
+                if (xmode[r] == XM_STAGED) {
+                    open = judge(r);
+                } else {
+                    for (int i = 0; i < n; ++i) {
+                        const uint8_t st = xst[base + i];
+                        if (st == XS_UNDECIDED || (xmode[r] == XM_FULL && st == XS_PURGED)) {
+                            xst[base + i] = XS_PENDING;
+                            xpend.push_back({r, i});
+                        }
+                    }
+                }
+                if (open) xtodo[w++] = r;
+                else xin_todo[r] = 0;
+            }
+            xtodo.resize(w);
+            if (xpend.empty()) break;
+            numPairsLeft = numPairsRight = 0;
+            for (const auto &pr : xpend) {
+                const ExtSlot &e = xslots[xbase[pr.first] + pr.second];
+                if (e.lj >= 0) seqPairArrayLeft128[numPairsLeft++] = xhl[e.lj];
+                if (e.rj >= 0) seqPairArrayRight128[numPairsRight++] = xhr[e.rj];
+            }
+            if (numPairsLeft > 0 || numPairsRight > 0) run_extension_batch();
+            chain_stat(CHS_STAGED_BATCHES);
+            for (const auto &pr : xpend) {
+                const int r = pr.first;
+                xst[xbase[r] + pr.second] = xmode[r] == XM_STAGED ? XS_KEPT : XS_EXTENDED;
+                const mem_alnreg_t *g = &av_v[r].a[pr.second];
+                if (g->qb == -1 && g->qe == -1 && xmode[r] != XM_FULL) {
+                    xmode[r] = XM_FULL;
+                    chain_stat(CHS_STAGED_FULL_READS);
+                    if (!xin_todo[r]) { xin_todo[r] = 1; xtodo.push_back(r); }
+                }
+            }
+        }
+        if (chain_stats_on())
+            for (uint8_t st : xst) if (st == XS_PURGED) chain_stat(CHS_STAGED_PURGED);
+    }
 
     /* ---- Two-wave second pass, inert unless --skip-contained-ext. Every
      * root/container alnreg now has real post-Pass-2 coords. For each deferred
@@ -10461,6 +10706,11 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                     xassert(!(_kar->qb == H0_ || _kar->qe == H0_),
                             "two-wave: Pass 3 kept a seed whose alnreg was never resolved");
                 }
+                /* Staged-extension invariant: the waves skip only seeds Pass 3
+                 * purges, so a seed it keeps was extended. Fires under -DNDEBUG. */
+                if (staged)
+                    xassert(xst[xbase[l] + s->aln] != XS_PURGED && xst[xbase[l] + s->aln] != XS_UNDECIDED,
+                            "staged extension: Pass 3 kept a seed the waves did not extend");
                 if (!p3_fallback) {
                     const mem_alnreg_t *_kr = &av_v[l].a[s->aln];
                     if (_kr->qb == -1 && _kr->qe == -1) { p3_fallback = true; chain_stat(CHS_P3_FALLBACK_READS); }

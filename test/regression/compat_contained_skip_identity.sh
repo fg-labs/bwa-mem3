@@ -54,6 +54,9 @@
 #   COMPAT_CONTAINED_WORK_DIR — private scratch directory for this script
 
 set -euo pipefail
+# This script pins the two-wave deferral, which the staged extension
+# (test/regression/staged_ext_byte_identity.sh) replaces by default: run with it off.
+export BWA3_EXT_STAGED=0
 # shellcheck source=test/framework/dna.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../framework" && pwd)/dna.sh"
 # Checked explicitly rather than with ${VAR:?}, which exits with a bare shell
