@@ -94,6 +94,11 @@ static thread_local xa6_stats_t xa6_stats;
 // hit counts (cnt[r]) so callers can emit the HN:i tag; caller owns the buffer.
 char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, const mem_alnreg_v *a, int l_query, const char *query, int **out_hn, const char *meth_orig_query, int want0, int want1, bool emitted_only) // ONLY work after mem_mark_primary_se()
 {
+	/* XA hits never use a hit's sub (mem_reg2aln's max(sub, csub)): a pending csub read here
+	 * needs no score2 (mem_csub). XB (-u) does: each entry prints the hit's MAPQ, which for a hit
+	 * with secondary < 0 (a non-ALT hit listed under an ALT record) reads csub. So under -u a
+	 * pending csub read here is noted like any other and the pair is redone with its score2. */
+	const mem_csub_quiet_scope csub_quiet(!(opt->flag & MEM_F_XB));
 	int i, k, r, *cnt, tot;
 	kstring_t *aln = 0, str = {0,0,0};
 	char **XA = 0, *has_alt;

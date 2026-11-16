@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include "bwamem.h"
+#include "ksw.h"          /* KSW_XSTART, KSW_XSUBO */
 #include "meth_model.h"   /* meth_cpg_on, METH_M */
 
 /* ------------------------------------------------------------------------- *
@@ -102,6 +103,17 @@ static inline int matesw_use_u8(int l_ms, int a, int shift) {
     return (prod + shift <= 254)                      /* no u8 saturation / early break */
         && (prod < 250                                /* historical admissions keep routing */
             || l_ms % 16 == 0 || (l_ms % 16) >= 9);   /* new admissions: pad geometry equal */
+}
+
+/* Whether mate-rescue pass 1 skips a pass-0 job staged with h0 that scored `score`: ksw_align2's
+ * own gate for its reverse pass (a job staged without KSW_XSTART, or whose score is below its
+ * KSW_XSUBO threshold). A job it does not skip has its staged prefixes [0, te] and [0, qe]
+ * reversed in place first. Pass 1 (mem_sam_pe_batch), the lazy score2 restore that undoes the
+ * reversal and the band harness all key on it. Pass 1's two loops and mem_pe_lazy_score2_one
+ * write the test out (so their release code stays as it was), each tagged `matesw_pass1_skips`:
+ * keep those copies in step with this one. */
+static inline bool matesw_pass1_skips(int h0, int score) {
+    return (h0 & KSW_XSTART) == 0 || ((h0 & KSW_XSUBO) && score < (h0 & 0xffff));
 }
 
 #endif

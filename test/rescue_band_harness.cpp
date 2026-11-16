@@ -4,9 +4,10 @@
  *   rescue_band_harness eq   <gen-jobs> <seed> [dump files...]   exactness (exit 1 on any mismatch)
  *   rescue_band_harness time <reps> <stride> <dump files...>     single-thread pass-0 timing
  *
- * time runs the default scoring's 8-bit pipeline only (kswv getScores8 plus the band), so it
- * refuses the eq-only knobs that would change the job mix or the scoring (RB_16BIT, RB_METH,
- * RB_METH_REL, RB_SCORING, RB_KMAX) rather than time something other than what they ask for.
+ * time runs the default scoring's eager 8-bit pipeline only (kswv getScores8 plus the band), so it
+ * refuses the eq-only knobs that would change the job mix, the scoring or the plan (RB_16BIT,
+ * RB_METH, RB_METH_REL, RB_SCORING, RB_KMAX, RB_LAZY) rather than time something other than what
+ * they ask for.
  *
  * eq: for every job, the PRODUCTION pipeline -- rescue_prune_window, RescueBandBatch::plan/commit,
  * the length sort, partition, kswv phase 0 on the non-banded pairs, run_pass0 on the banded ones,
@@ -47,9 +48,15 @@
  * job was narrowed at K > 5, or under RB_METH_REL=expand no relation view was checked at K > 5).
  * The truth kswv runs with the batch's scoring and matrix; pass 0 is banded at every scoring the
  * filter admits and pass 1 at every scoring the band kernels take (rb_scoring::valid), under --meth
- * with the batch's matrix (rb_scoring::set_matrix). RB_NEGATIVE_CONTROL=1 (harness-only) shifts
- * the production te of the first banded passing job by one, so a working comparison must report a
- * MISMATCH and exit 1 (CI runs it first).
+ * with the batch's matrix (rb_scoring::set_matrix). RB_LAZY=1 (harness-only) plans with lazy
+ * score2 (RescueBandBatch::set_lazy, outside --meth): a lazy parent reports its score2 pending, and
+ * the check scores it as production later does (ksw_align2's forward pass on the staged window,
+ * mem_pe_lazy_score2) and compares that with kswv's; a run that leaves no score2 pending fails.
+ * RB_NEGATIVE_CONTROL=1 (harness-only) shifts the production te of the first banded passing job
+ * by one (under RB_16BIT, the first narrowed one), or under RB_LAZY the first pending job's
+ * computed score2, so a working comparison must report a MISMATCH and exit 1 (CI runs it first).
+ * A control that finds no job to shift fails too, and RB_LAZY with RB_16BIT or RB_METH, which
+ * leave no score2 pending, is refused (exit 2).
  *
  * Dump files: one record per prune-eligible rescue job, as the aligner saw it (full window and
  * oriented mate): int32 len1, int32 len2, len1 reference bytes, len2 query bytes (2-bit codes,
@@ -157,6 +164,10 @@ static int scalar_score2(const std::vector<int> &R, int S, int te, int minsc)
 /* ---------------------------------------------------------------------------------------- */
 static std::mt19937_64 rng;
 static bool g_16 = false;   // RB_16BIT
+/* RB_LAZY: plan with lazy score2 (RescueBandBatch::set_lazy, outside --meth). A lazy parent's
+ * score2 is RB_SCORE2_PENDING (te2 -1); every other field must still be kswv's, and the score2
+ * production computes later must be too (run_eq). */
+static bool g_lazy = false;
 static int rnd(int n) { return n <= 1 ? 0 : (int)(rng() % (uint64_t)n); }
 static int rndr(int a, int b) { return a + rnd(b - a + 1); }
 static double unif() { return (rng() >> 11) * (1.0 / 9007199254740992.0); }
@@ -479,7 +490,7 @@ static void run_batch(Ikswv *k, Batch &b, int nb, bool p1_any)
         SeqPair sp = pairs[i];
         const kswr_t r = aln[sp.regid];
         const int xtra = sp.h0;
-        if ((xtra & KSW_XSTART) == 0 || ((xtra & KSW_XSUBO) && r.score < (xtra & 0xffff))) continue;
+        if (matesw_pass1_skips(xtra, r.score)) continue;
         sp.h0 = KSW_XSTOP | r.score;
         sp.len2 = r.qe + 1;
         revseq(r.qe + 1, b.qer.data() + sp.idq);
@@ -646,7 +657,7 @@ static rescue_prune_params draw_params(int k_default)
 /* ---------------------------------------------------------------------------------------- */
 static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int scalar_stride)
 {
-    long mism = 0, n = 0, npass = 0, nfull = 0, nb1 = 0, nb2 = 0, nb2_long = 0, nband = 0, scal_mm = 0, te2_diff = 0;
+    long mism = 0, n = 0, npass = 0, nfull = 0, nb1 = 0, nb2 = 0, nb2_long = 0, nband = 0, scal_mm = 0, te2_diff = 0, npend = 0;
     long nbatch = 0, nvalid = 0, nbandable = 0, np1able = 0, ntrunc = 0, nk[rescue_prune_scratch_kmax + 1] = {0}, n12_band = 0, nmeth[4] = {0};
     long nview = 0, view_mm = 0, r2 = 0, ccap = 0, nrel_b2 = 0, nrel_view = 0, nmeth_klong_b2 = 0, nrel_klong_view = 0;
     std::unique_ptr<rescue_prune_scratch> sscratch(new rescue_prune_scratch());
@@ -678,7 +689,10 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int s
         if (meth) bsc.set_matrix(mat);
         const bool band = !g_16 && rescue_band_enabled() && pp.valid;
         const bool p1_any = !g_16 && rescue_band_enabled() && bsc.valid();
-        if (rescue_band_enabled()) rescue_band_batch().set_scoring(bsc);
+        if (rescue_band_enabled()) {
+            rescue_band_batch().set_scoring(bsc);
+            rescue_band_batch().set_lazy(g_lazy && !meth);
+        }
         nbatch++; nvalid += pp.valid; nbandable += band; np1able += p1_any;
         if (pp.valid) nk[pp.K]++;
         /* This batch's jobs: a mate too long for the 8-bit kernels at this a is cut to a random
@@ -724,7 +738,7 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int s
         run_batch(k.get(), T, 0, false);
         // --- production pruned + banded pipeline ---
         Batch P;
-        std::vector<int> kind(m), off(m, 0), idx(m, -1);
+        std::vector<int> kind(m), off(m, 0), idx(m, -1), wlen(m, 0);   // wlen: the staged window's length
         for (int t = 0; t < m; t++) {
             const Job &J = jobs[t];
             const int len1 = (int)J.ref.size(), len2 = (int)J.q.size();
@@ -779,11 +793,13 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int s
                 nb2_long += len2 > 250;
                 nrel_b2 += pp.relx >= 0;
                 nmeth_klong_b2 += meth && pp.K > 5;
-                if (band) rescue_band_batch().plan(view, pp, len1, len2, hb, he);
+                if (band) rescue_band_batch().plan(view, pp, len1, len2, hb, he, J.ref.data(), J.q.data());
                 off[t] = hb;
+                wlen[t] = he - hb + 1;
                 idx[t] = P.add(J.ref.data() + hb, he - hb + 1, J.q.data(), len2, minsc);
             } else {
                 nfull++;
+                wlen[t] = len1;
                 idx[t] = P.add(J.ref.data(), len1, J.q.data(), len2, minsc);
             }
             if (band) rescue_band_batch().commit(idx[t]);
@@ -823,16 +839,41 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int s
             } else if (kind[t] == RESCUE_PRUNE_B1) ok = !pass;
             else {
                 kswr_t b = P.aln[idx[t]];
-                /* Under RB_16BIT nothing is banded, so the control hits the first narrowed passing job. */
-                if (negative_control && !injected && pass && (g_16 ? kind[t] == RESCUE_PRUNE_B2 : banded[t])) {
-                    b.te++;
+                const bool pend = pass && b.score2 == RB_SCORE2_PENDING;
+                /* Under RB_16BIT nothing is banded, so the control hits the first narrowed passing job.
+                 * Under RB_LAZY it hits the first pending job's deferred score2 (lazy_s2 below), so the
+                 * pending branch's comparison is the one shown to fail. */
+                bool shift_s2 = false;
+                if (negative_control && !injected && pass
+                    && (g_lazy ? pend : g_16 ? kind[t] == RESCUE_PRUNE_B2 : banded[t])) {
+                    if (g_lazy) shift_s2 = true;
+                    else b.te++;
                     injected = true;
                 }
                 if (!pass) ok = b.score < minsc;
                 else {
-                    ok = a.score == b.score && a.te == b.te + off[t] && a.qe == b.qe && a.score2 == b.score2
+                    /* Pending only from a lazy banded parent above minsc (its floor exceeds minsc). Its
+                     * score2 is the one production computes later: ksw_align2's forward pass on the
+                     * staged window (mem_pe_lazy_score2), which must give kswv's full-window score2
+                     * (and the same score, te and qe, which production asserts). */
+                    bool lazy_ok = true;
+                    if (pend) {
+                        std::vector<uint8_t> wr(J.ref.begin() + off[t], J.ref.begin() + off[t] + wlen[t]), wq = J.q;
+                        const kswr_t o = ksw_align2((int)wq.size(), wq.data(), wlen[t], wr.data(), 5, mat, pp.o_del,
+                                                    pp.e_del, pp.o_ins, pp.e_ins, KSW_XSUBO | KSW_XBYTE | minsc, 0);
+                        const int lazy_s2 = o.score2 + (shift_s2 ? 1 : 0);
+                        lazy_ok = g_lazy && banded[t] && b.te2 == -1 && b.score > minsc && o.score == b.score
+                                  && o.te == b.te && o.qe == b.qe && lazy_s2 == a.score2;
+                        if (!lazy_ok && mism < 10)
+                            fprintf(stderr, "LAZY job=%zu: forward pass{s=%d te=%d qe=%d s2=%d} banded{s=%d te=%d qe=%d "
+                                            "te2=%d} truth s2=%d\n", base + t, o.score, o.te + off[t], o.qe, lazy_s2,
+                                    b.score, b.te + off[t], b.qe, b.te2, a.score2);
+                    }
+                    npend += pend;
+                    ok = a.score == b.score && a.te == b.te + off[t] && a.qe == b.qe
+                         && (pend ? lazy_ok : a.score2 == b.score2)
                          && a.tb == b.tb + off[t] && a.qb == b.qb;
-                    if (ok && a.score2 >= 0 && a.te2 != b.te2 + off[t]) te2_diff++;
+                    if (ok && !pend && a.score2 >= 0 && a.te2 != b.te2 + off[t]) te2_diff++;
                 }
                 if (!ok && mism < 10) {
                     fprintf(stderr, "scoring a=%d b=%d o=%d,%d e=%d,%d minsc=%d K=%d c=%d valid=%d\n", pp.a, pp.b,
@@ -879,9 +920,9 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int s
     }
     printf("eq: jobs=%ld pass=%ld full=%ld b1=%ld b2=%ld banded_parents=%ld banded_s241=%ld pass1_banded=%ld "
            "pass1_guard=%ld round2=%ld comp_cap=%ld views_checked=%ld MISMATCHES=%ld view_mismatch=%ld "
-           "scalar_vs_kswv_mismatch=%ld (te2 differs, unconsumed: %ld)\n",
+           "scalar_vs_kswv_mismatch=%ld (te2 differs, unconsumed: %ld) lazy_pending=%ld\n",
            n, npass, nfull, nb1, nb2, nband, band_hi, p1_band, p1_guard, r2, ccap, nview, mism, view_mm, scal_mm,
-           te2_diff);
+           te2_diff, npend);
     if (rescue_band_enabled())
         printf("  pass1 grouping: cells_padded=%llu width_pad=%llu pass0_cells_padded=%llu (BWA3_RESCUE_PRUNE_STATS=1 "
                "only)\n", (unsigned long long)p1_cells, (unsigned long long)p1_wpad, (unsigned long long)p0_cells);
@@ -936,8 +977,15 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int s
     if (vacuous_meth_k)
         fprintf(stderr, "FAIL: RB_KMAX=%d under RB_METH narrowed no --meth job at K > 5, or checked no relation "
                         "view at K > 5 (b2=%ld, relation views=%ld)\n", g_kmax, nmeth_klong_b2, nrel_klong_view);
+    /* RB_LAZY outside --meth must have left some parent's score2 pending. */
+    const bool vacuous_lazy = g_lazy && g_meth == METH_NONE && !g_16 && npend == 0;
+    if (vacuous_lazy) fprintf(stderr, "FAIL: RB_LAZY left no score2 pending\n");
+    /* A requested negative control that found no job to shift tested nothing. */
+    const bool control_missed = negative_control && !injected;
+    if (control_missed) fprintf(stderr, "FAIL: RB_NEGATIVE_CONTROL found no job to shift\n");
     return mism || scal_mm || view_mm || vacuous || vacuous16 || vacuous_rel || ceiling_vacuous || p1_guard
-                   || g_admitted_bad || modes_missing || vacuous_k || vacuous_meth_k
+                   || g_admitted_bad || modes_missing || vacuous_k || vacuous_meth_k || vacuous_lazy
+                   || control_missed
                ? 1 : 0;
 }
 
@@ -1056,6 +1104,7 @@ int main(int argc, char **argv)
     printf("kswv tier: %s\n", bwamem3_simd_tier_name(bwamem3_simd_tier()));
     const int minsc = rescue_env_int("RB_MINSC", MINSC_DEFAULT);
     g_16 = rescue_env_int("RB_16BIT", 0) != 0;
+    g_lazy = rescue_env_int("RB_LAZY", 0) != 0;
     g_kmax = rescue_env_int("RB_KMAX", 5);
     if (g_kmax != 0 && (g_kmax < 5 || g_kmax > rescue_prune_scratch_kmax)) {
         fprintf(stderr, "RB_KMAX: want 0 (a draw per batch) or 5 to %d\n", rescue_prune_scratch_kmax);
@@ -1065,6 +1114,12 @@ int main(int argc, char **argv)
         g_meth = !strcmp(m, "genomic") ? METH_GENOMIC : !strcmp(m, "neutral") ? METH_NEUTRAL
                : !strcmp(m, "collapsed") ? METH_COLLAPSED : !strcmp(m, "random") ? METH_RANDOM : -1;
         if (g_meth < 0) { fprintf(stderr, "RB_METH: want genomic, neutral, collapsed or random\n"); return 2; }
+    }
+    /* The lazy negative control shifts a pending score2, which RB_16BIT (nothing banded) and RB_METH
+     * (no lazy plan under --meth) never leave: the control would have nothing to shift. */
+    if (g_lazy && rescue_env_opt_in("RB_NEGATIVE_CONTROL") && (g_16 || g_meth != METH_NONE)) {
+        fprintf(stderr, "RB_NEGATIVE_CONTROL under RB_LAZY needs pending score2: not with RB_16BIT or RB_METH\n");
+        return 2;
     }
     if (const char *m = getenv("RB_METH_REL")) {
         if (strcmp(m, "conv") && strcmp(m, "expand")) {
@@ -1103,9 +1158,9 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "time")) {
         /* run_time times the default scoring's 8-bit pipeline (getScores8, then the band); it has no
-         * 16-bit, --meth or general-scoring dispatch, so those eq knobs are refused here instead of
-         * aborting in the 8-bit saturation guard or timing the default path under another name. */
-        for (const char *knob : {"RB_16BIT", "RB_METH", "RB_METH_REL", "RB_SCORING", "RB_KMAX"}) {
+         * 16-bit, --meth, general-scoring or lazy dispatch, so those eq knobs are refused here instead
+         * of aborting in the 8-bit saturation guard or timing the default path under another name. */
+        for (const char *knob : {"RB_16BIT", "RB_METH", "RB_METH_REL", "RB_SCORING", "RB_KMAX", "RB_LAZY"}) {
             const char *v = getenv(knob);
             if (v && *v && strcmp(v, "0") != 0) {
                 fprintf(stderr, "%s: eq only; time runs the default scoring's 8-bit kernels and the band\n", knob);

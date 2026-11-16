@@ -1746,7 +1746,8 @@ jobs:
       # On x86 the kswv reference runs at the runner's tier,
       # which the harness prints ("kswv tier:"). Longer runs and real dumps are
       # manual. As above, a negative control (one banded job's te shifted) must
-      # fail first, and a 16-bit one (one narrowed job's te shifted) too.
+      # fail first, a 16-bit one (one narrowed job's te shifted) too, and under
+      # RB_LAZY one whose shifted pending score2 the lazy check must report.
       - name: Banded rescue == kswv (rescue_band_harness, generated jobs)
         env:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
@@ -1764,6 +1765,11 @@ jobs:
             cat rb_nc16.log; echo "::error::16-bit negative control exited 0: the check missed an injected disagreement"; exit 1
           fi
           grep -q 'MISMATCHES=[1-9]' rb_nc16.log || { cat rb_nc16.log; echo "::error::16-bit negative control failed without reporting a MISMATCH"; exit 1; }
+          if BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_NEGATIVE_CONTROL=1 ./rescue_band_harness eq 3000 1 > rb_nclz.log 2>&1; then
+            cat rb_nclz.log; echo "::error::lazy negative control exited 0: the check missed an injected disagreement"; exit 1
+          fi
+          grep -q 'MISMATCHES=[1-9]' rb_nclz.log || { cat rb_nclz.log; echo "::error::lazy negative control failed without reporting a MISMATCH"; exit 1; }
+          grep -q '^LAZY job=' rb_nclz.log || { cat rb_nclz.log; echo "::error::lazy negative control did not trip the pending score2 check"; exit 1; }
           # The pass-1 grouping knob leaves every output unchanged, so the eq runs cannot tell
           # whether run_jobs honours it. The grouping counters can: chunking jobs sorted by exact
           # width minimises the sum of the groups' widths, so on the same jobs pass 1 must widen its
@@ -1824,6 +1830,9 @@ jobs:
           BWA3_RESCUE_BAND_COST=100000000 RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 23
           BWA3_RESCUE_BAND_COST=100000000 RB_KMAX=6 RB_SCORING=1,8,6,1,6,1 ./rescue_band_harness eq 10000 26
           BWA3_RESCUE_BAND_COST=100000000 RB_METH=random RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 27
+          BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCALAR_STRIDE=7 ./rescue_band_harness eq 30000 32
+          BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCORING=random ./rescue_band_harness eq 30000 33
+          BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_MINSC=30 ./rescue_band_harness eq 10000 34
           EOF
           # Without the full kernel sweep, each run keeps its configuration and
           # seed and takes a fifth of its jobs, at least two batches, or three

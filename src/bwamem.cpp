@@ -5055,6 +5055,9 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
          * runs (see mem_prefetch_rescue_pac). */
         const int RESCUE_PF_DIST = 2;
         const int rescue_pf = !(w->opt->flag & MEM_F_NO_RESCUE);
+        /* Lazy rescue score2: _pre plans banded parents lazily only inside a lazy chunk; pairs
+         * whose emit read a pending score2 are redone by mem_pe_lazy_flush below. */
+        mem_pe_lazy_t *lazy = mem_pe_lazy_begin(w->opt);
         for (int i=start; i< end; i+=2)
         {
             if (rescue_pf && i + 2 * RESCUE_PF_DIST < end)
@@ -5113,12 +5116,16 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
                                   &w->mmc,
                                   gcnt,
                                   tid,
-                                  w->alt_oa ? &w->alt_oa[i] : NULL);
+                                  w->alt_oa ? &w->alt_oa[i] : NULL,
+                                  lazy);
 
             free(w->regs[i].a);
             free(w->regs[i+1].a);
         }
         //tprof[SAM3][tid] += __rdtsc() - tim;
+        if (lazy)
+            mem_pe_lazy_flush(lazy, w->opt, mem_aln_bns(w), mem_aln_pac(w), w->pes, &w->mmc, tid,
+                              aln, pcnt, maxRefLen, maxQerLen);
         _mm_free(aln);  // kswr_t
     }
     else
@@ -5717,7 +5724,7 @@ int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a)
 {
     int mapq, l, sub = a->sub? a->sub : opt->min_seed_len * opt->a;
     double identity;
-    sub = a->csub > sub? a->csub : sub;
+    { const int cs = mem_csub(a); sub = cs > sub? cs : sub; }
     if (sub >= a->score) return 0;
     l = a->qe - a->qb > a->re - a->rb? a->qe - a->qb : a->re - a->rb;
     identity = 1. - (double)((int64_t)l * opt->a - a->score) / (opt->a + opt->b) / l;
@@ -5782,7 +5789,7 @@ static int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
     const int64_t pos = anchor->pos + bns->anns[p->rid].offset;
     return anchor->is_rev == (uint32_t)is_rev && pos >= start && pos < start + (p->re - p->rb) &&
            anchor->flag == flag && anchor->mapq == (uint32_t)mapq &&
-           anchor->score == p->score && anchor->sub == (p->sub > p->csub ? p->sub : p->csub) &&
+           anchor->score == p->score && anchor->sub == std::max(p->sub, mem_csub(p)) &&
            anchor->is_alt == (uint32_t)p->is_alt && anchor->alt_sc == p->alt_sc &&
            anchor->alt_source_rid_plus1 == (opt->alt_lift && p->alt_bw ? p->alt_source_rid + 1 : 0) &&
            anchor->meth_hypothesis == p->meth_hypothesis;
@@ -6518,7 +6525,7 @@ mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *
     assert(a.rid == bns_pos2rid(bns, pos));
 #endif
     a.pos = pos - bns->anns[a.rid].offset;
-    a.score = ar->score; a.sub = ar->sub > ar->csub? ar->sub : ar->csub;
+    a.score = ar->score; { const int cs = mem_csub(ar); a.sub = ar->sub > cs? ar->sub : cs; }
     a.is_alt = ar->is_alt; a.alt_sc = ar->alt_sc;
     if (opt->alt_lift && ar->alt_bw) a.alt_source_rid_plus1 = ar->alt_source_rid + 1;
     return a;
