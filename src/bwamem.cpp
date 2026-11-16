@@ -2066,6 +2066,167 @@ int mem_dedup_only_insert1(const mem_opt_t *opt, int n, mem_alnreg_t *a, int pos
 }
 
 
+/* ---- mem_dedup_only_insert1 through an index of the list (mate rescue on long lists) ----
+ *
+ * mem_dedup_only_insert1's checks visit every record of Z, which on a repeat's mate list (often
+ * hundreds of regions, and one insert per rescued anchor) is most of the rescue apply. Each check
+ * only asks about records near b or with b's key, so an index of Z answers it without the scan:
+ *  - re == b.re for some record: a lookup in the `re`-sorted entries;
+ *  - a same-rid record evaluated against b by the window pass and found redundant: only records
+ *    whose re lies in (b.rb - max_chain_gap, b.re) (before b) or (b.re, b.re + max_chain_gap +
+ *    the longest region) (after b, whose rb < b.re + max_chain_gap) can be evaluated, so the
+ *    entries in those re ranges are tested with the same predicate;
+ *  - a record tied with b on (score, rb, qb): Z is sorted by that key, so a tied record sits right
+ *    before b's by-score slot, which the insert finds by binary search anyway;
+ *  - an adjacent tie inside Z: checked once, when the index is built (and impossible after a fast
+ *    insert, the tie_free argument of mem_dedup_only_insert1);
+ *  - r, the records with re < b.re: the lookup's position.
+ * Same checks, same decisions, same record moves. The one difference is dedup_re_rank, the
+ * perf-only starting order of the next dedup's `re` sort: a fast insert through the index does
+ * not restamp the other records' ranks (that was the scan's only write). They are restamped, to
+ * exactly the values the scans would have left, by mem_rescue_reg_index_finish when the list
+ * leaves indexed mode, and a full dedup call restamps every rank itself, so every array is the
+ * same as the scanning path's wherever a rank could be read. */
+namespace {
+struct RegIxEntry { int64_t re, rb; int32_t rid, qb, qe, score; };
+static inline bool regix_re_lt(const RegIxEntry &x, const RegIxEntry &y) { return x.re < y.re; }
+}  // namespace
+
+struct mem_rescue_reg_index {
+    std::vector<RegIxEntry> s;     /* sorted by re: s[0, n_sorted) */
+    std::vector<RegIxEntry> tail;  /* entries added since the last merge, unsorted */
+    int64_t max_len = 0;
+    int live = 0;
+    void drop() { live = 0; s.clear(); tail.clear(); max_len = 0; }
+    void add(const mem_alnreg_t &q) {
+        tail.push_back(RegIxEntry{ q.re, q.rb, q.rid, q.qb, q.qe, q.score });
+        if (q.re - q.rb > max_len) max_len = q.re - q.rb;
+        if (tail.size() > 16) {
+            std::sort(tail.begin(), tail.end(), regix_re_lt);
+            const size_t m = s.size();
+            s.insert(s.end(), tail.begin(), tail.end());
+            std::inplace_merge(s.begin(), s.begin() + (std::ptrdiff_t)m, s.end(), regix_re_lt);
+            tail.clear();
+        }
+    }
+};
+
+mem_rescue_reg_index *mem_rescue_reg_index_tls(void)
+{
+    static thread_local mem_rescue_reg_index ix;
+    return &ix;
+}
+
+/* Build the index of Z = a[0, n) minus a[pos]. Returns 0 (index not live) when Z has an adjacent
+ * (score, rb, qb) tie and the caller did not assert tie-freeness: the scan would refuse the fast
+ * path then, so the indexed one must too. */
+static int regix_build(mem_rescue_reg_index *ix, int n, const mem_alnreg_t *a, int pos, int z_tie_free)
+{
+    ix->drop();
+    ix->s.reserve((size_t)n);
+    const mem_alnreg_t *prev = NULL;
+    for (int i = 0; i < n; ++i) {
+        if (i == pos) continue;
+        const mem_alnreg_t &q = a[i];
+        if (!z_tie_free && prev != NULL && prev->score == q.score && prev->rb == q.rb && prev->qb == q.qb)
+            { ix->drop(); return 0; }
+        prev = &q;
+        ix->s.push_back(RegIxEntry{ q.re, q.rb, q.rid, q.qb, q.qe, q.score });
+        if (q.re - q.rb > ix->max_len) ix->max_len = q.re - q.rb;
+    }
+    std::sort(ix->s.begin(), ix->s.end(), regix_re_lt);
+    ix->live = 1;
+    return 1;
+}
+
+/* The window pass's redundancy test between Z entry q and b, as insert1_visit runs it (rid equal,
+ * re different, lo/hi by re). */
+static inline int regix_redundant(const mem_opt_t *opt, const mem_alnreg_t &b, const RegIxEntry &e)
+{
+    if (e.rid != b.rid) return 0;
+    mem_alnreg_t q;
+    q.rb = e.rb; q.re = e.re; q.qb = e.qb; q.qe = e.qe;
+    const int lt = q.re < b.re;
+    const mem_alnreg_t *lo = lt ? &q : &b, *hi = lt ? &b : &q;
+    return hi->rb < lo->re + opt->max_chain_gap && dedup_redundant(opt, lo, hi);
+}
+
+int mem_dedup_only_insert1_ix(const mem_opt_t *opt, int n, mem_alnreg_t *a, int pos,
+                              mem_rescue_reg_index *ix, int *tie_free, int *fixpoint_out, int *fast_out)
+{
+    const int z_tie_free = tie_free != NULL && *tie_free;
+    const mem_alnreg_t b = a[pos];
+    if (!(n - 1 >= 2 && b.qe > b.qb) || (!ix->live && !regix_build(ix, n, a, pos, z_tie_free))) {
+        ix->drop();
+        return mem_dedup_only_insert1(opt, n, a, pos, tie_free, fixpoint_out, fast_out);
+    }
+    if (tie_free) *tie_free = 0;
+    int fail = 0;
+    /* re == b.re, the rank count r, and the redundancy windows, in the sorted entries ... */
+    const auto &s = ix->s;
+    const size_t lb = (size_t)(std::lower_bound(s.begin(), s.end(), RegIxEntry{ b.re, 0, 0, 0, 0, 0 }, regix_re_lt) - s.begin());
+    if (lb < s.size() && s[lb].re == b.re) fail = 1;
+    int r = (int)lb;
+    for (size_t i = lb; !fail && i-- > 0;) {          /* before b: re in (b.rb - gap, b.re) */
+        if (!(s[i].re > b.rb - opt->max_chain_gap)) break;
+        if (regix_redundant(opt, b, s[i])) fail = 1;
+    }
+    for (size_t i = lb; !fail && i < s.size(); ++i) { /* after b: rb < b.re + gap, rb >= re - max_len */
+        if (s[i].re - ix->max_len >= b.re + opt->max_chain_gap) break;
+        if (regix_redundant(opt, b, s[i])) fail = 1;
+    }
+    /* ... and in the unsorted tail */
+    for (size_t i = 0; !fail && i < ix->tail.size(); ++i) {
+        const RegIxEntry &e = ix->tail[i];
+        if (e.re == b.re || regix_redundant(opt, b, e)) fail = 1;
+        else r += e.re < b.re;
+    }
+    /* b's by-score slot among Z, and a (score, rb, qb) tie with b, which would sit just before it */
+    int k = 0;
+    if (!fail) {
+        int k_lo = 0, k_hi = n - 1;
+        while (k_lo < k_hi) {
+            const int mid = k_lo + ((k_hi - k_lo) >> 1);
+            const mem_alnreg_t &q = a[mid < pos ? mid : mid + 1];
+            if (alnreg_slt(b, q)) k_hi = mid;
+            else k_lo = mid + 1;
+        }
+        k = k_lo;
+        if (k > 0) {
+            const mem_alnreg_t &q = a[k - 1 < pos ? k - 1 : k];
+            if (q.score == b.score && q.rb == b.rb && q.qb == b.qb) fail = 1;
+        }
+    }
+    if (fail) {
+        /* The scan would have refused too: the full call, which restamps every rank. */
+        ix->drop();
+        if (fast_out) *fast_out = 0;
+        return mem_dedup_only_fixpoint(opt, n, a, fixpoint_out);
+    }
+    if (fast_out) *fast_out = 1;
+    if (tie_free) *tie_free = 1;
+    if (k < pos) memmove(&a[k + 1], &a[k], (size_t)(pos - k) * sizeof(*a));
+    else if (k > pos) memmove(&a[pos], &a[pos + 1], (size_t)(k - pos) * sizeof(*a));
+    a[k] = b;
+    a[k].n_comp = 1;
+    a[k].dedup_re_rank = r + 1;   /* the others' ranks: mem_rescue_reg_index_finish */
+    ix->add(a[k]);
+    if (fixpoint_out) *fixpoint_out = 1;
+    return n;
+}
+
+void mem_rescue_reg_index_finish(mem_rescue_reg_index *ix, int n, mem_alnreg_t *a)
+{
+    if (!ix->live) return;
+    ix->drop();
+    /* Every record's rank is its 1-based position in `re` order (all re distinct: each fast
+     * insert checked b against every record), which is what the scanning inserts maintain. */
+    std::vector<std::pair<int64_t, int>> by_re((size_t)n);
+    for (int i = 0; i < n; ++i) by_re[(size_t)i] = std::make_pair(a[i].re, i);
+    std::sort(by_re.begin(), by_re.end());
+    for (int k = 0; k < n; ++k) a[by_re[(size_t)k].second].dedup_re_rank = k + 1;
+}
+
 // return 1 if the seed is merged into the chain
 static int test_and_merge(const mem_opt_t *opt, int64_t l_pac, mem_chain_t *c,
                           ChainSeedPool &pool, const mem_seed_t *p, int seed_rid)

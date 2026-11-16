@@ -1326,6 +1326,11 @@ typedef struct {
     int fixpoint;
     int pushed;
     int tie_free;
+    /* Single inserts since the last full dedup, and the list's index once it has one
+     * (mem_dedup_only_insert1_ix; NULL: none). The owner calls mem_rescue_reg_index_finish
+     * when done with the list. */
+    int n_insert;
+    struct mem_rescue_reg_index *ix;
 } mem_rescue_dedup_state_t;
 
 /* The rb values of the regions one mem_matesw_batch_post call pushed into `ma` (at most one per
@@ -1350,6 +1355,18 @@ int mem_dedup_only_fixpoint(const mem_opt_t *opt, int n, mem_alnreg_t *a, int *f
  * the fast path. */
 int mem_dedup_only_insert1(const mem_opt_t *opt, int n, mem_alnreg_t *a, int pos,
                            int *tie_free, int *fixpoint_out, int *fast_out);
+/* mem_dedup_only_insert1 through an index of the list (bwamem.cpp): the same decision and
+ * records, in O(log n) per insert once the index is built, for a list that takes many single
+ * inserts. While the index is live the other records' dedup_re_rank (perf-only) are not
+ * restamped; mem_rescue_reg_index_finish restamps them to the scanning path's values and drops
+ * the index, and must run before anything reads them or edits the list another way. A full dedup
+ * restamps them itself (and the insert drops the index when it falls back to one). One index per
+ * thread (mem_rescue_reg_index_tls), for one list at a time. */
+struct mem_rescue_reg_index;
+mem_rescue_reg_index *mem_rescue_reg_index_tls(void);
+int mem_dedup_only_insert1_ix(const mem_opt_t *opt, int n, mem_alnreg_t *a, int pos,
+                              mem_rescue_reg_index *ix, int *tie_free, int *fixpoint_out, int *fast_out);
+void mem_rescue_reg_index_finish(mem_rescue_reg_index *ix, int n, mem_alnreg_t *a);
 
 /* Where mem_matesw_batch_post inserts a rescued region into the mate's
  * by-score list a[0, n): before the first record with a strictly lower score,
@@ -1359,6 +1376,19 @@ static inline int mem_rescue_insert_pos(const mem_alnreg_t *a, int n, int score)
     int i = 0;
     while (i < n && !(a[i].score < score)) ++i;
     return i;
+}
+
+/* mem_rescue_insert_pos on a list whose scores do not increase (a dedup's by-score output), by
+ * binary search: the same first index with a strictly lower score. */
+static inline int mem_rescue_insert_pos_sorted(const mem_alnreg_t *a, int n, int score)
+{
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        if (a[mid].score < score) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
 }
 
 /* `dedup_state`, if non-NULL, tracks `ma` across calls (see
