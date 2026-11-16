@@ -142,16 +142,12 @@ static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
 #endif
 
 // BSW8_SKEW: software-pipelined 8-bit DP column loops (see BSW8_SK_RANGE, next to
-// DP_CELL_BODY8_128_FAST). On by default on aarch64 except Apple silicon (not measured there);
-// always 0 elsewhere. BSW8_ROW_LEAN_INVERT flips it too, so the unit binary's rowalt copy runs
+// DP_CELL_BODY8_128_FAST). On by default on aarch64, Apple silicon included (M3 Ultra, with the
+// lean row: a further -1.7% user CPU paired-end, -1.9% single-end); always 0 elsewhere. BSW8_ROW_LEAN_INVERT flips it too, so the unit binary's rowalt copy runs
 // the plain loops wherever libbwa.a runs the pipelined ones, and vice versa.
 #if defined(__aarch64__)
 #ifndef BSW8_SKEW
-#if defined(__APPLE__)
-#define BSW8_SKEW 0
-#else
 #define BSW8_SKEW 1
-#endif
 #endif
 #if defined(BSW8_ROW_LEAN_INVERT) && BSW8_ROW_LEAN_INVERT
 #if BSW8_SKEW
