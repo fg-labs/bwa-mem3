@@ -5,9 +5,10 @@
 // equal-length sequences at kc == 0 the result must be the ungapped alignment.
 // That is what lets bwa_gen_cigar3 run the CIGAR DP at min(w, kc) (or skip it at
 // 0), and, for unequal lengths, at min(w, max(kc, |tlen - qlen| + 3)). The first
-// three cases below cover equal lengths; the last four cover unequal ones (band
+// three cases below cover equal lengths; the next four cover unequal ones (band
 // equivalence, the bwa_gen_cigar3 integration on both strands, exact values, and
-// the int32 wavefront kernel at a narrowed band).
+// the int32 wavefront kernel at a narrowed band); the last four cover the
+// certified diagonal (bwa_global_diag_certified, below).
 //
 // Pairs are equal-length targets and queries built from a random target with
 // substitutions, N bases and balanced indel pairs (a deletion and an insertion
@@ -37,16 +38,37 @@
 // including, through its -v 4 trace, that it really ran at the narrowed band.
 // Exact values cover asymmetric gap opens and gaps at either end, and a case
 // with a large match score drives the int32 wavefront kernel at a narrowed band.
+//
+// The certified diagonal: at equal lengths and kc > 0, bwa_gen_cigar3 (and
+// bwa_gen_cigar4 at m = 7) still emits the ungapped alignment with no DP when
+// bwa_global_diag_certified proves no path beats the diagonal (the tie bound, or
+// the excursion scan for kc <= 16). Its cases check every certified pair against
+// ksw_global2 and the scalar reference at bands of 1, a random width and the full
+// length, on the 5-letter alphabet and on CpG-labelled references with the
+// 7-letter matrices (conversion cells at, and above, the match score), with
+// floors on how many pairs only the scan certified; pin a gapped path that only
+// ties the diagonal (certified, and ksw_global2 keeps the diagonal at the scalar
+// banded path, the int16 wavefront and the full width) and one that beats it by a
+// point per gap open (not certified); pin the scan's own boundary (a scan-decided
+// pair a gapped path beats by exactly 1 is declined, an exact tie is certified)
+// and check short scan-decided pairs against an exhaustive gapped DP; pin the
+// 2^20 gap-cost guard and the scan's cut-over at a band of 16. The second case
+// above observes, from the -v 4 trace, that bwa_gen_cigar3 skips the DP for
+// certified diagonals, and floors that path on both strands.
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <initializer_list>
 #include <unistd.h>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "doctest/doctest.h"
+#include "cigar_band_trace.h"
 #include "stderr_capture.h"
 #include "temp_dir.h"
 
@@ -55,6 +77,8 @@
 #include "ksw.h"
 
 namespace {
+
+using bwa_tests::BandTrace;
 
 struct G2 {
     int score = 0, n_cigar = 0;
@@ -68,11 +92,11 @@ using Ksw2Fn = int (*)(int, const uint8_t *, int, const uint8_t *, int, const in
 }
 
 G2 run(Ksw2Fn fn, const std::vector<uint8_t> &q, const std::vector<uint8_t> &t, const int8_t *mat,
-       int o_del, int e_del, int o_ins, int e_ins, int w)
+       int o_del, int e_del, int o_ins, int e_ins, int w, int m = 5)
 {
     G2 r;
     uint32_t *cig = nullptr;
-    r.score = fn((int) q.size(), q.data(), (int) t.size(), t.data(), 5, mat, o_del, e_del, o_ins, e_ins,
+    r.score = fn((int) q.size(), q.data(), (int) t.size(), t.data(), m, mat, o_del, e_del, o_ins, e_ins,
                  w, &r.n_cigar, &cig);
     r.cigar.assign(cig, cig + r.n_cigar);
     free(cig);
@@ -214,17 +238,19 @@ TEST_CASE("bwa_global_cert_band: ksw_global2 at the certified band equals the wi
 TEST_CASE("bwa_global_cert_band: bwa_gen_cigar3 matches ksw_global2 at its uncertified band"
           * doctest::test_suite("unit/cigar")) {
     // The integration: bwa_gen_cigar3 fetches the region from a packed reference (both
-    // strands), applies the certificate (or the no-DP path at kc == 0) and must return the
+    // strands), applies the certificate (or the no-DP path at kc == 0, or at a band above 0
+    // when bwa_global_diag_certified holds; each path is floored below) and must return the
     // score and CIGAR ksw_global2 gives at the band bwa_gen_cigar3 used before the
     // certificate, and the NM and MD those imply. Also exercised: --meth-like asymmetric
     // matrices with nm_from_mat, N bases in the read, a zero band (w_ == 0) and the
     // score-only call (n_cigar == NULL) the hit-merge test makes.
     std::mt19937_64 g(0x5EEDC16ull);
+    BandTrace trace;
     auto below = [&](int n) { return (int) (g() % (uint64_t) n); };
     const int L = 20000;
     std::vector<uint8_t> ref(L), pac(L / 4 + 64, 0);
     for (int i = 0; i < L; ++i) { ref[i] = (uint8_t) below(4); _set_pac(pac.data(), i, ref[i]); }
-    long checked = 0, k0[2] = {0, 0}, narrowed[2] = {0, 0};
+    long checked = 0, k0[2] = {0, 0}, narrowed[2] = {0, 0}, diag_kc[2] = {0, 0};
     for (int it = 0; it < 2000; ++it) {
         int a = 1, b = 4, o_del = 6, e_del = 1, o_ins = 6, e_ins = 1;
         const int mode = it % 3;
@@ -283,9 +309,26 @@ TEST_CASE("bwa_global_cert_band: bwa_gen_cigar3 matches ksw_global2 at its uncer
 
         int score = 0, n_cigar = 0, NM = 0;
         const int64_t qrb = rev ? 2 * (int64_t) L - (rb + n) : rb;
-        uint32_t *cig = bwa_gen_cigar3(mat, o_del, e_del, o_ins, e_ins, w_, L, pac.data(), n, qb.data(),
-                                       qrb, qrb + n, &score, &n_cigar, &NM, nm_from_mat);
+        // the path bwa_gen_cigar3 should take: no DP at a zero band, a zero certified band or a
+        // certified diagonal, else the DP at the certified band when narrower. (Recomputed with
+        // the functions under test; got == want below, with want from the wider pre-certificate
+        // band, is the independent check.)
+        const int kc = bwa_global_cert_band(mat, o_del, e_del, o_ins, e_ins, n, qw.data(), n, tw.data());
+        const bool diag = w_ > 0 && kc > 0 && bwa_global_diag_certified(mat, 5, o_del, e_del, o_ins, e_ins, n, qw.data(), tw.data());
+        const bool no_dp = w_ == 0 || kc == 0 || diag;
+        uint32_t *cig = nullptr;
+        auto call = [&] {
+            cig = bwa_gen_cigar3(mat, o_del, e_del, o_ins, e_ins, w_, L, pac.data(), n, qb.data(),
+                                 qrb, qrb + n, &score, &n_cigar, &NM, nm_from_mat);
+        };
+        // the path it took, from its -v 4 trace: every certified diagonal and one call in four
+        // otherwise (the trace costs file I/O per call)
+        const bool observe = diag || it % 4 == 0;
+        int used = -2;
+        if (observe) used = trace.band(call); else call();
+        CAPTURE(it); CAPTURE(rev); CAPTURE(kc); CAPTURE(w);
         REQUIRE(cig != nullptr);
+        if (observe) CHECK(used == (no_dp ? -1 : kc > 0 && kc < w ? kc : w));
         G2 got;
         got.score = score; got.n_cigar = n_cigar; got.cigar.assign(cig, cig + n_cigar);
         const std::string got_md((const char *) (cig + n_cigar));
@@ -302,17 +345,17 @@ TEST_CASE("bwa_global_cert_band: bwa_gen_cigar3 matches ksw_global2 at its uncer
         CHECK(none == nullptr);
         CHECK(score_only == want.score);
 
-        // which path the input mix reaches (recomputed here; the checks above are what prove
-        // bwa_gen_cigar3 took it correctly)
-        const int kc = bwa_global_cert_band(mat, o_del, e_del, o_ins, e_ins, n, qw.data(), n, tw.data());
         ++checked;
         if (w_ > 0) { if (kc == 0) ++k0[rev]; else if (kc > 0 && kc < w) ++narrowed[rev]; }
+        if (w_ > 0 && kc > 0 && used == -1) ++diag_kc[rev];   // what bwa_gen_cigar3 did, not the hook
     }
     MESSAGE("checked=" << checked << " k0(fwd,rev)=" << k0[0] << "," << k0[1]
-            << " narrowed(fwd,rev)=" << narrowed[0] << "," << narrowed[1]);
+            << " narrowed(fwd,rev)=" << narrowed[0] << "," << narrowed[1]
+            << " diag_certified_kc>0(fwd,rev)=" << diag_kc[0] << "," << diag_kc[1]);
     for (int s = 0; s < 2; ++s) {   // both strands reach the zero and the narrowed band
         CHECK(k0[s] > 50);
         CHECK(narrowed[s] > 50);
+        CHECK(diag_kc[s] > 100);    // and the certified diagonal at a band above 0
     }
 }
 
@@ -390,51 +433,6 @@ std::vector<uint8_t> edit_unequal(std::mt19937_64 &g, const std::vector<uint8_t>
     }
     return q;
 }
-
-// Captures bwa_gen_cigar3's -v 4 trace: band(fn) runs fn with bwa_verbose at 4 and stderr
-// redirected to one already-unlinked temporary file (anon_temp_fd, under TMPDIR),
-// and returns the band from its "* Global bandwidth: <w>" line, or -1 when it printed none
-// (no DP ran). A guard restores stderr and bwa_verbose even if fn throws.
-class BandTrace {
-  public:
-    BandTrace()
-    {
-        fd_ = bwa_tests::anon_temp_fd("cert_band_trace");
-        REQUIRE(fd_ >= 0);
-    }
-    ~BandTrace() { if (fd_ >= 0) close(fd_); }
-
-    template <class F>
-    int band(F fn)
-    {
-        REQUIRE(ftruncate(fd_, 0) == 0);
-        REQUIRE(lseek(fd_, 0, SEEK_SET) == 0);   // the redirected stderr shares this offset
-        fflush(stderr);
-        {
-            Redirect r(fd_);
-            fn();
-            fflush(stderr);
-        }
-        std::string out;
-        char buf[4096];
-        ssize_t got;
-        for (off_t off = 0; (got = pread(fd_, buf, sizeof buf, off)) > 0; off += got) out.append(buf, (size_t) got);
-        int band = -1;
-        const std::string key = "* Global bandwidth: ";
-        const size_t at = out.find(key);
-        if (at != std::string::npos) band = atoi(out.c_str() + at + key.size());
-        return band;
-    }
-
-  private:
-    struct Redirect {   // stderr -> fd and bwa_verbose 4 for its lifetime
-        bwa_tests::StderrRedirect redirect;
-        int saved_verbose;
-        explicit Redirect(int fd) : redirect(fd), saved_verbose(bwa_verbose) { bwa_verbose = 4; }
-        ~Redirect() { bwa_verbose = saved_verbose; }
-    };
-    int fd_ = -1;
-};
 
 // Largest excursion of a CIGAR's path beyond the corridor between the diagonal and the end
 // diagonal (offsets query - reference in [min(0,-dl), max(0,-dl)], dl = tlen - qlen).
@@ -704,4 +702,343 @@ TEST_CASE("bwa_global_cert_band: unequal lengths, the int32 wavefront kernel at 
     }
     MESSAGE("narrowed=" << narrowed << " wave32_at_narrowed_band=" << wave32_narrow);
     if (ksw_g2_wave_wmin() > 0) CHECK(wave32_narrow == (unsigned long) narrowed);
+}
+
+namespace {
+
+// The certified-diagonal cases' query edits: up to 15 substitutions (N included), then, one time
+// in four, a balanced indel pair so that some pairs really are gapped. Draws in a fixed order.
+template <class Below> void substitute_and_indel(Below &below, std::vector<uint8_t> &q)
+{
+    const int n = (int) q.size();
+    for (int k = 0, mm = below(16); k < mm; ++k) {
+        const int at = below(n);
+        q[at] = (uint8_t) below(5);
+    }
+    if (below(4) == 0) {
+        const int len = 1 + below(3), p = below(n - len), s2 = below(n - len);
+        q.erase(q.begin() + p, q.begin() + p + len);
+        for (int x = 0; x < len; ++x) q.insert(q.begin() + s2, (uint8_t) below(4));
+    }
+}
+
+// The oracle for a certified diagonal: at every band in ws, ksw_global2 and the scalar reference
+// return the ungapped score su and one M run.
+void expect_diagonal(const std::vector<uint8_t> &q, const std::vector<uint8_t> &t, const int8_t *mat, int o_del,
+                     int e_del, int o_ins, int e_ins, int m, int su, std::initializer_list<int> ws)
+{
+    const int n = (int) q.size();
+    for (int w : ws) {
+        for (Ksw2Fn fn : {(Ksw2Fn) ksw_global2, (Ksw2Fn) ksw_global2_scalar_ref}) {
+            CAPTURE(w);
+            const G2 r = run(fn, q, t, mat, o_del, e_del, o_ins, e_ins, w, m);
+            CHECK(r.score == su);
+            REQUIRE(r.n_cigar == 1);
+            CHECK(r.cigar[0] == ((uint32_t) n << 4 | 0));
+        }
+    }
+}
+
+// The best score of a global alignment of q against t (equal lengths) that uses at least one gap:
+// an exhaustive affine DP (a gap of length l costs o + e * l; I and D may be adjacent), with the
+// gap-free paths, which only the main diagonal holds, kept in a layer of their own. Independent
+// of ksw_global2 and of the certificate.
+int best_gapped(const std::vector<uint8_t> &q, const std::vector<uint8_t> &t, const int8_t *mat, int m, int o_del,
+                int e_del, int o_ins, int e_ins)
+{
+    const int n = (int) q.size(), NEG = INT32_MIN / 4;
+    std::vector<int> h0(n + 1, NEG), h1((n + 1) * (n + 1), NEG), e((n + 1) * (n + 1), NEG), f((n + 1) * (n + 1), NEG);
+    auto at = [n](int i, int j) { return i * (n + 1) + j; };
+    h0[0] = 0;
+    for (int i = 0; i <= n; ++i) {
+        for (int j = 0; j <= n; ++j) {
+            if (i == 0 && j == 0) continue;
+            auto h = [&](int a, int b) { return std::max(a == b ? h0[a] : NEG, h1[at(a, b)]); };
+            if (j > 0) e[at(i, j)] = std::max(h(i, j - 1) - o_del - e_del, e[at(i, j - 1)] - e_del);   // deletion
+            if (i > 0) f[at(i, j)] = std::max(h(i - 1, j) - o_ins - e_ins, f[at(i - 1, j)] - e_ins);   // insertion
+            int best = std::max(e[at(i, j)], f[at(i, j)]);
+            if (i > 0 && j > 0) {
+                const int s = mat[t[j - 1] * m + q[i - 1]];
+                if (i == j) h0[i] = h0[i - 1] + s;
+                if (h1[at(i - 1, j - 1)] > NEG) best = std::max(best, h1[at(i - 1, j - 1)] + s);
+            }
+            h1[at(i, j)] = best;
+        }
+    }
+    return h1[at(n, n)];
+}
+
+// Bases written as ACGT, as codes 0-3.
+std::vector<uint8_t> codes(const char *s)
+{
+    static const char *const B = "ACGT";
+    std::vector<uint8_t> v;
+    for (; *s; ++s) v.push_back((uint8_t) (strchr(B, *s) - B));
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("bwa_global_diag_certified: a certified diagonal is ksw_global2's result at every band"
+          * doctest::test_suite("unit/cigar")) {
+    // Equal lengths, mismatch-heavy and repetitive (periodic) sequences, where a shifted path can
+    // gain or tie: whenever the diagonal is certified, ksw_global2 at any band >= 1 must return the
+    // ungapped score and a single M run, as must the scalar reference.
+    std::mt19937_64 g(0xD1A6C3ull);
+    auto below = [&](int n) { return (int) (g() % (uint64_t) n); };
+    long certified = 0, declined = 0, beyond_tie = 0;
+    // 2000 cases certify about 1200 and leave every floor below with margin, inside the unit
+    // budget on slower x86 runners (3000 ran near it, for no case the floors need).
+    for (int it = 0; it < 2000; ++it) {
+        int a = 1, b = 4, o_del = 6, e_del = 1, o_ins = 6, e_ins = 1;
+        if (it % 2) { a = 1 + below(3); b = 1 + below(6); o_del = below(9); e_del = 1 + below(3); o_ins = below(9); e_ins = 1 + below(3); }
+        int8_t mat[25];
+        bwa_fill_scmat(a, b, mat);
+        const int n = 20 + below(160);
+        std::vector<uint8_t> t(n), q;
+        const int period = below(3) == 0 ? 1 + below(6) : 0;   // tandem repeats: shifts align
+        for (int i = 0; i < n; ++i) t[i] = period && i >= period ? t[i - period] : (uint8_t) below(4);
+        q = t;
+        substitute_and_indel(below, q);
+        const int kc = bwa_global_cert_band(mat, o_del, e_del, o_ins, e_ins, n, q.data(), n, t.data());
+        if (!bwa_global_diag_certified(mat, 5, o_del, e_del, o_ins, e_ins, n, q.data(), t.data())) { ++declined; continue; }
+        ++certified;
+        if (kc > 1) ++beyond_tie;
+        const int su = ungapped_score(mat, q, t);
+        expect_diagonal(q, t, mat, o_del, e_del, o_ins, e_ins, 5, su, {1, 1 + below(16), n});
+    }
+    MESSAGE("certified=" << certified << " declined=" << declined << " beyond_tie=" << beyond_tie);
+    CHECK(certified > 800);
+    CHECK(declined > 500);
+    CHECK(beyond_tie > 300);   // the excursion scan, not just the tie bound, certified these
+}
+
+TEST_CASE("bwa_global_diag_certified: a certified diagonal on the m = 7 CpG alphabet is ksw_global2's result"
+          * doctest::test_suite("unit/cigar")) {
+    // --meth-context cpg certifies its CIGARs through the same code over a 7-letter alphabet: the
+    // reference carries CpG labels (C before G -> 5, G after C -> 6), the query codes 0-4, and the
+    // matrix (built like meth_model_fill_mats) copies C/G into rows and columns 5/6 and sets the OT
+    // (ref C5 / read T) or OB (ref G6 / read A) conversion cell to 0 or the match score. A variant
+    // raises that cell above the match score, so the bound must use the matrix's largest entry.
+    // Whenever the diagonal is certified, ksw_global2 (m = 7) and its scalar reference must return
+    // the ungapped score and one M run at every band, an oracle independent of the certificate.
+    constexpr int M = 7;
+    std::mt19937_64 g(0xC9D1A7ull);
+    auto below = [&](int n) { return (int) (g() % (uint64_t) n); };
+    auto code_base = [](int c) { return c == 5 ? 1 : c == 6 ? 2 : c; };
+    long certified = 0, declined = 0, beyond_tie = 0, conv_cells = 0;
+    for (int it = 0; it < 2000; ++it) {   // 2000 keep the floors below with margin in the unit budget
+        int a = 1, b = 4, o_del = 6, e_del = 1, o_ins = 6, e_ins = 1;
+        if (it % 2) { a = 1 + below(3); b = 1 + below(6); o_del = below(9); e_del = 1 + below(3); o_ins = below(9); e_ins = 1 + below(3); }
+        int8_t m5[25];
+        bwa_fill_scmat(a, b, m5);
+        const bool ot = below(2);
+        const int8_t conv = (int8_t) (it % 4 == 3 ? a + 1 + below(2) : below(2) ? a : 0);
+        int8_t mat[M * M];
+        for (int r = 0; r < M; ++r)
+            for (int c = 0; c < M; ++c) mat[r * M + c] = m5[code_base(r) * 5 + code_base(c)];
+        if (ot) mat[5 * M + 3] = conv; else mat[6 * M + 0] = conv;
+        int amax = mat[0];   // the oracle's own maximum, independent of the certificate's
+        for (int k = 1; k < M * M; ++k) amax = std::max(amax, (int) mat[k]);
+
+        const int n = 20 + below(160);
+        std::vector<uint8_t> t(n), q;
+        const int period = below(3) == 0 ? 1 + below(6) : 0;   // tandem repeats: shifts align
+        const bool cpg_rich = below(2);
+        for (int i = 0; i < n; ++i) {
+            if (period && i >= period) t[i] = t[i - period];
+            else if (cpg_rich && i + 1 < n && below(3) == 0) { t[i] = 1; t[++i] = 2; }
+            else t[i] = (uint8_t) below(4);
+        }
+        q.resize(n);
+        for (int i = 0; i < n; ++i) {
+            uint8_t c = t[i];
+            if (ot && c == 1 && below(2)) c = 3;        // a converted C reads as T
+            if (!ot && c == 2 && below(2)) c = 0;       // a converted G reads as A
+            q[i] = c;
+        }
+        for (int i = 0; i < n; ++i) {                   // label the reference's CpGs
+            if (t[i] == 1 && i + 1 < n && t[i + 1] == 2) t[i] = 5;
+            else if (t[i] == 2 && i > 0 && (t[i - 1] == 1 || t[i - 1] == 5)) t[i] = 6;
+        }
+        substitute_and_indel(below, q);
+        if (!bwa_global_diag_certified(mat, M, o_del, e_del, o_ins, e_ins, n, q.data(), t.data())) { ++declined; continue; }
+        ++certified;
+        int su = 0;
+        for (int i = 0; i < n; ++i) {
+            su += mat[t[i] * M + q[i]];
+            if ((t[i] == 5 && q[i] == 3) || (t[i] == 6 && q[i] == 0)) ++conv_cells;
+        }
+        // the band bound (equivalence.md): a band above 1 means the excursion scan, not the tie
+        // bound, certified the diagonal
+        const long num = (long) amax * n - su - o_ins - o_del;
+        if (num > 0 && num / (amax + e_ins + e_del) > 1) ++beyond_tie;
+        CAPTURE(it);
+        expect_diagonal(q, t, mat, o_del, e_del, o_ins, e_ins, M, su, {1, 1 + below(16), n});
+    }
+    MESSAGE("certified=" << certified << " declined=" << declined << " beyond_tie=" << beyond_tie
+                         << " conversion_cells=" << conv_cells);
+    CHECK(certified > 400);
+    CHECK(declined > 900);
+    CHECK(beyond_tie > 300);   // the excursion scan, not just the tie bound, certified these
+    CHECK(conv_cells > 2000);  // certified pairs read the CpG conversion cells
+}
+
+TEST_CASE("bwa_global_diag_certified: a gapped path that only ties the diagonal, and one that beats it"
+          * doctest::test_suite("unit/cigar")) {
+    // Shifting the middle by one turns its 3 mismatches into matches and pays exactly the 14 of
+    // the two gaps, so a gapped path ties the diagonal's score of 2; ksw_global2 still walks the
+    // diagonal. One less per gap open and the gapped path wins: no certificate then.
+    const std::vector<uint8_t> q = codes("TTAAACCCCGGGGTTCA"), t = codes("TTAAAACCCCGGGGTCA");
+    const int n = (int) q.size();
+    int8_t mat[25];
+    bwa_fill_scmat(1, 4, mat);
+    CHECK(bwa_global_cert_band(mat, 6, 1, 6, 1, n, q.data(), n, t.data()) == 1);   // band bound alone: tie not excluded
+    CHECK(bwa_global_diag_certified(mat, 5, 6, 1, 6, 1, n, q.data(), t.data()) == 1);
+    CHECK(best_gapped(q, t, mat, 5, 6, 1, 6, 1) == 2);   // a gapped path does tie it
+    // the tie resolves to the diagonal on the kernels this host runs at these bands: the scalar
+    // banded path (w < 4), the int16 wavefront (from w = 5) and the full width, dispatched and
+    // the scalar reference
+    expect_diagonal(q, t, mat, 6, 1, 6, 1, 5, 2, {1, 3, 5, 9, n});
+    CHECK(bwa_global_diag_certified(mat, 5, 5, 1, 5, 1, n, q.data(), t.data()) == 0);
+    for (int w : {1, 3, 5, 9, n}) {
+        for (Ksw2Fn fn : {(Ksw2Fn) ksw_global2, (Ksw2Fn) ksw_global2_scalar_ref}) {
+            CAPTURE(w);
+            const G2 r = run(fn, q, t, mat, 5, 1, 5, 1, w);
+            CHECK(r.score == 4);
+            CHECK(r.n_cigar > 1);   // the gapped path wins
+        }
+    }
+}
+
+TEST_CASE("bwa_global_diag_certified: the excursion scan's boundary, a gapped path one point better or tying"
+          * doctest::test_suite("unit/cigar")) {
+    // Pairs the band bound leaves to the scan (num > slope, so kc >= 1 without the tie case).
+    // num = amax * n - S - o_ins - o_del, slope = amax + e_ins + e_del: the band bound's terms.
+    auto num_of = [](const std::vector<uint8_t> &q, const std::vector<uint8_t> &t, const int8_t *mat, int o) {
+        return (int) q.size() - ungapped_score(mat, q, t) - 2 * o;   // amax 1
+    };
+    int8_t mat[25];
+    {   // a gapped path beats the diagonal by exactly 1: declined
+        bwa_fill_scmat(1, 3, mat);
+        const std::vector<uint8_t> t = codes("CGCGCCCCT"), q = codes("CGCGCCTCC");
+        const int n = (int) q.size(), S = ungapped_score(mat, q, t);
+        CHECK(num_of(q, t, mat, 2) > 1 + 2);
+        CHECK(bwa_global_cert_band(mat, 2, 1, 2, 1, n, q.data(), n, t.data()) == 1);
+        CHECK(best_gapped(q, t, mat, 5, 2, 1, 2, 1) == S + 1);
+        CHECK(bwa_global_diag_certified(mat, 5, 2, 1, 2, 1, n, q.data(), t.data()) == 0);
+        const G2 r = run(ksw_global2, q, t, mat, 2, 1, 2, 1, n);
+        CHECK(r.score == S + 1);
+        CHECK(r.n_cigar > 1);
+    }
+    {   // a gapped path ties the diagonal exactly: certified, and ksw_global2 keeps the diagonal
+        bwa_fill_scmat(1, 3, mat);
+        const std::vector<uint8_t> t = codes("CACACCCCCACACACACA"), q = codes("CACACCCACACACAGCCA");
+        const int n = (int) q.size(), S = ungapped_score(mat, q, t);
+        CHECK(num_of(q, t, mat, 3) > 1 + 2);
+        CHECK(bwa_global_cert_band(mat, 3, 1, 3, 1, n, q.data(), n, t.data()) == 2);
+        CHECK(best_gapped(q, t, mat, 5, 3, 1, 3, 1) == S);
+        CHECK(bwa_global_diag_certified(mat, 5, 3, 1, 3, 1, n, q.data(), t.data()) == 1);
+        expect_diagonal(q, t, mat, 3, 1, 3, 1, 5, S, {1, 3, 5, 9, n});
+    }
+    // Short pairs near the boundary, against the exhaustive DP: a certified diagonal must have
+    // no gapped path above it. Short tandem-repeat references with 1-3 substitutions and gap opens
+    // 0-3 put many scan-decided pairs within a point of a gapped path, on both sides.
+    std::mt19937_64 g(0xB0DA27ull);
+    auto below = [&](int n) { return (int) (g() % (uint64_t) n); };
+    long scanned = 0, beat1 = 0, tie_cert = 0, cert = 0;
+    for (int it = 0; it < 6000; ++it) {
+        const int n = 8 + below(17), b = 2 + below(3), o = below(4);
+        bwa_fill_scmat(1, b, mat);
+        std::vector<uint8_t> t(n), q;
+        const int per = 1 + below(3);
+        for (int i = 0; i < n; ++i) {
+            const bool rep = i >= per && below(4) != 0;
+            t[i] = rep ? t[i - per] : (uint8_t) below(4);
+        }
+        q = t;
+        for (int k = 0, mm = 1 + below(3); k < mm; ++k) {
+            const int at = below(n);
+            q[at] = (uint8_t) below(4);
+        }
+        const int kc = bwa_global_cert_band(mat, o, 1, o, 1, n, q.data(), n, t.data());
+        if (kc <= 0 || kc > 16 || num_of(q, t, mat, o) <= 1 + 2) continue;   // only the scan decides
+        ++scanned;
+        const int S = ungapped_score(mat, q, t), B = best_gapped(q, t, mat, 5, o, 1, o, 1);
+        const bool c = bwa_global_diag_certified(mat, 5, o, 1, o, 1, n, q.data(), t.data());
+        CAPTURE(it);
+        if (c) {   // no gapped path above it, and a tie still resolves to the diagonal
+            CHECK(B <= S);
+            expect_diagonal(q, t, mat, o, 1, o, 1, 5, S, {1, 3, 5, 9, n});
+        }
+        cert += c;
+        beat1 += B == S + 1;
+        tie_cert += c && B == S;
+    }
+    MESSAGE("scan_decided=" << scanned << " certified=" << cert << " gapped_by_one=" << beat1
+                            << " ties_certified=" << tie_cert);
+    CHECK(beat1 > 200);      // gapped paths one point above the diagonal, all declined
+    CHECK(tie_cert > 50);    // exact ties the scan certifies
+}
+
+TEST_CASE("bwa_global_diag_certified: gap costs above 2^20 keep the DP"
+          * doctest::test_suite("unit/cigar")) {
+    // The scan runs only while o_min and e_ins + e_del are at most 2^20 (its int arithmetic stays
+    // far from overflow there). A read of N against a reference, scmat(127, 1): every base scores
+    // -1 and no shifted pair gains (an N scores -1 against every base), so the scan certifies
+    // whenever it runs. The extension side: 9000 bases, gap opens 0, num = 128 * 9000 = 1152000
+    // exceeds the slope (about 2^20), so the tie case does not apply and kc = 1; the scan certifies
+    // at e_ins = e_del = 2^19 and the guard declines at 2^19 + 1. The open side: 20000 bases,
+    // e = 150000, num = 2560000 - 2 * o_min against a slope of 300127, so kc = 1; the scan
+    // certifies at o_min = 2^20 and the guard declines at 2^20 + 1.
+    int8_t mat[25];
+    bwa_fill_scmat(127, 1, mat);
+    const int n = 9000;
+    std::mt19937 rng(20261217);
+    std::vector<uint8_t> t(n), q(n, 4);
+    for (auto &c : t) c = (uint8_t) (rng() % 4);
+    for (int e : {1 << 19, (1 << 19) + 1}) {
+        CAPTURE(e);
+        CHECK(bwa_global_cert_band(mat, 0, e, 0, e, n, q.data(), n, t.data()) == 1);
+        CHECK(bwa_global_diag_certified(mat, 5, 0, e, 0, e, n, q.data(), t.data()) == (e == 1 << 19 ? 1 : 0));
+    }
+    const int n2 = 20000;
+    std::vector<uint8_t> t2(n2), q2(n2, 4);
+    for (auto &c : t2) c = (uint8_t) (rng() % 4);
+    for (int o : {1 << 20, (1 << 20) + 1}) {
+        CAPTURE(o);
+        CHECK(bwa_global_cert_band(mat, o, 150000, o, 150000, n2, q2.data(), n2, t2.data()) == 1);
+        CHECK(bwa_global_diag_certified(mat, 5, o, 150000, o, 150000, n2, q2.data(), t2.data()) == (o == 1 << 20 ? 1 : 0));
+    }
+}
+
+TEST_CASE("bwa_global_diag_certified: the excursion scan runs up to a band of 16 and no further"
+          * doctest::test_suite("unit/cigar")) {
+    // The scan keeps one lane per diagonal for bands up to 16 (BWA_EXC_MAX_V), so a pair whose
+    // band bound is 16 is scanned and one whose bound is 17 is declined, even when no gapped path
+    // could gain. Isolated mismatches 25 bases apart cannot pay for a gap pair (scmat(1, 4),
+    // gaps 6+1): each costs 5 against the diagonal, so 12 of them give num = 60 - 12 = 48 and a
+    // bound of 48 / 3 = 16, and 13 give 53 and 17. ksw_global2 at the full width walks the
+    // diagonal in both cases, so only the cut-over separates them.
+    int8_t mat[25];
+    bwa_fill_scmat(1, 4, mat);
+    const int n = 400;
+    std::mt19937 rng(20261205);
+    std::vector<uint8_t> t(n);
+    for (auto &c : t) c = (uint8_t) (rng() % 4);
+    for (int mm : {12, 13}) {
+        CAPTURE(mm);
+        std::vector<uint8_t> q = t;
+        for (int i = 0; i < mm; ++i) {
+            const int p = 15 + 25 * i;
+            q[p] = (uint8_t) ((t[p] + 1 + i % 3) % 4);
+        }
+        const int kc = bwa_global_cert_band(mat, 6, 1, 6, 1, n, q.data(), n, t.data());
+        CHECK(kc == (mm == 12 ? 16 : 17));
+        CHECK(bwa_global_diag_certified(mat, 5, 6, 1, 6, 1, n, q.data(), t.data()) == (mm == 12 ? 1 : 0));
+        const G2 r = run(ksw_global2, q, t, mat, 6, 1, 6, 1, n);
+        CHECK(r.score == n - mm - 4 * mm);
+        REQUIRE(r.n_cigar == 1);
+        CHECK(r.cigar[0] == ((uint32_t) n << 4 | 0));
+    }
 }

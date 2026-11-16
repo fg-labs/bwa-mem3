@@ -207,6 +207,7 @@ Framework helpers available in `test/framework/`:
 - `bwa_tests::kswr_{score,coords,score2}_eq` (kswr_cmp.h)
 - `bwa_tests::TempDir` (temp_dir.h)
 - `bwa_tests::StderrCapture`, `QuietStderr` (stderr_capture.h)
+- `bwa_tests::BandTrace` (cigar_band_trace.h)
 - `bwa_tests::TempIndex`, `Contig`, `nt4`, `revcomp` (temp_index.h)
 
 The file is picked up automatically by the wildcard rule in `test/Makefile` — no Makefile edits needed when adding a new `test_*.cpp`.
@@ -284,6 +285,7 @@ For a test using `std::mt19937(seed)`, reproduce locally by editing the seed and
 | `framework/temp_dir.h`           | `TempDir`: scratch directory, removed on destruction or earlier with `remove()`; `anon_temp_fd`: an already-unlinked scratch file |
 | `framework/temp_path.h`          | C99 scratch files and directories under `$TMPDIR` (`bwa_test_mkstemp`, `bwa_test_mkdtemp`, `bwa_test_temp_template`), for the standalone C tests and any test that wants a plain path in a buffer; `temp_dir.h` builds on it |
 | `framework/stderr_capture.h`     | `StderrCapture`, `QuietStderr`: scoped stderr redirection |
+| `framework/cigar_band_trace.h`   | `BandTrace`: the band `bwa_gen_cigar3` / `bwa_gen_cigar4` ran the global DP at, from their `-v 4` trace, or -1 when no DP ran |
 | `framework/temp_index.h`         | `TempIndex`: a real index of test contigs, built and loaded in a `TempDir` (`drop_files()` deletes the files and keeps the loaded index); `nt4`, `revcomp` |
 | `framework/mem_record_fixture.h` | Hand-built inputs for the record writers (`mem_aln2sam`, `mem_aln_to_bam`): a two-contig reference, a read and alignments, with no index |
 | `framework/simd_tiers.sh`        | `simd_sweep_tiers`: the SIMD tiers a regression script sweeps; `simd_detect_tier`, `simd_tier_rank`: the tier a binary dispatches to, and tier order |

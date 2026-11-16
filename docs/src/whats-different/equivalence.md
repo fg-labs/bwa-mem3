@@ -642,6 +642,44 @@ ungapped. On 5M-pair slices (HG00096 WGS and HG00100 WES, hg38) the band cells o
 drop from 22.2G to 10.8G (WGS) and from 9.4G to 2.5G (WES); these counts are deterministic and
 do not depend on the host or SIMD tier ([#575](https://github.com/fg-labs/bwa-mem3/pull/575)).
 
+When the certified band is above 0 at equal lengths, the ungapped CIGAR is still emitted with no
+DP if the diagonal is certified as the traceback itself (`bwa_global_cert_band_m` in
+`src/bwa.cpp`). A path that leaves the diagonal does so in excursions, each holding at least one
+inserted and one deleted run, so it cannot beat the ungapped score when that score falls short of
+`amax*len - (o_ins + o_del)` by at most `amax + e_ins + e_del` (the tie the band bound alone
+leaves at a band of 1). Otherwise, when the certified band is at most 16 diagonals
+(`BWA_EXC_MAX_V`), a scan bounds every excursion within it (`bwa_diag_excursions_cannot_gain`):
+an off-diagonal pair gains its matrix cell minus the diagonal cell of its query base, an inserted
+base costs that diagonal cell plus `e_ins + e_del` (an excursion deletes as many bases as it
+inserts), and every gap run opens at `min(o_ins, o_del)` or more. The scan maximises over a
+superset of the real excursions, so when none of them ends above 0 no path scores above the
+ungapped alignment; the DP's best score along the diagonal is then the diagonal's prefix score,
+`ksw_global2` prefers M on a tie, and its result is the one M run that is emitted. Wider bands,
+unequal lengths and the scorings the bound declines keep the DP, as does a pair past the tie case
+whose `min(o_ins, o_del)` or `e_ins + e_del` exceeds 2^20. It applies to the 5-letter and the
+7-letter (`--meth-context cpg`) matrices alike, with `amax` covering the CpG conversion cells. Score, CIGAR, `NM` and `MD` are unchanged for every input; the `-v 4` trace
+prints nothing for such a region ([#1037](https://github.com/fg-labs/bwa-mem3/pull/1037)).
+
+`test/unit/test_global_cert_band.cpp` checks every certified pair against `ksw_global2` and the
+scalar reference `ksw_global2_scalar_ref` at bands of 1, a random width and the full length, on
+both alphabets and on CpG-labelled references, with floors on how many pairs only the scan
+certified; checks short scan-decided pairs against an exhaustive gapped DP, and that each one
+certified keeps the diagonal at bands of 1, 3, 5, 9 and the full length; pins a gapped path that
+ties the diagonal (certified) and its counterpart one point cheaper per gap open (not) at the
+scalar banded path, the int16 wavefront and the full width; and pins the scan's own boundary, a
+gapped path one point better than the diagonal (declined, checked at the full width) and an exact
+tie (certified). The integration cases observe, from the `-v 4` trace, that `bwa_gen_cigar3` and
+`bwa_gen_cigar4` (m = 7) skip the DP for certified diagonals.
+
+Whole-aligner check, SAM records (`@PG` aside) against the build without the certificate, clang
+19.1.7, `-t 16`, hg38 index: md5-identical on 5M-pair slices of HG00096 WGS (2x150 bp:
+paired-end, single-end on read 1, and paired-end under `--compat=bwa-mem2`) and of a Twist EM-seq
+library under `--meth`, on AMD EPYC 7R13 (Zen 3, AVX2), AMD EPYC 9R14 (Zen 4, AVX-512BW), Intel
+Xeon Platinum 8488C (Sapphire Rapids, AVX-512BW) and AWS Graviton4 (NEON). On Apple silicon
+(NEON, Apple clang 21) the same held on chr21 for 200k simulated 2x150 bp pairs (paired-end at
+`-t 8` and `-t 1`, single-end, `--compat=bwa-mem2`, `-a`, and `-A 2 -B 2 -O 3 -E 2`) and 1M real
+WGS pairs (paired and single-end).
+
 ### Certified CIGAR band for unequal-length regions (default, byte-identical)
 
 The same certificate covers regions whose query and reference spans differ in length by

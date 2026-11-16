@@ -158,6 +158,12 @@ extern "C" {
 	 * reference of any lengths (see bwa.cpp), or -1. Used by bwa_gen_cigar3. */
 	int bwa_global_cert_band(const int8_t mat[25], int o_del, int e_del, int o_ins, int e_ins,
 	                         int qlen, const uint8_t *query, int tlen, const uint8_t *rseq);
+	/* Test hook. Equal lengths: 1 when ksw_global2's result is provably the ungapped
+	 * alignment (one M run scoring the diagonal) for an M x M matrix, M = 5 or 7 (the
+	 * --meth-context cpg alphabet, whose CIGARs bwa_gen_cigar4_m<7> certifies through the
+	 * same code); aborts on any other M. */
+	int bwa_global_diag_certified(const int8_t *mat, int M, int o_del, int e_del, int o_ins, int e_ins,
+	                              int len, const uint8_t *query, const uint8_t *rseq);
 	/* The band bwa_gen_cigar4 uses for a gapped region of l_query query and rlen
 	 * reference bases given the caller's band w_ (`match` = mat[0]), before the
 	 * certified-band narrowing, which keeps the score and CIGAR (see bwa.cpp). */

@@ -8,9 +8,11 @@
 # other threads' messages landed in the middle of a ref or query line. Every
 # debug message must start on its own line, as it does at -t 1.
 #
-# One random 60 kb contig and 2,000 reads of 100 bp with three substitutions
-# each are generated here; the substitutions send most reads through the global
-# alignment, so the run prints thousands of dumps. Under each SIMD tier this
+# One random 60 kb contig and 2,000 reads of 99 bp, each a 100 bp window with
+# three substitutions and one base deleted from its middle, are generated here.
+# The deletion sends most reads through the global alignment, so the run prints
+# thousands of dumps (an equal-length window whose diagonal is certified is
+# emitted ungapped and prints none). Under each SIMD tier this
 # host can run (mem_cli_tiers), the check fails when any "* " debug message
 # ("* Global ...", "* Final alignment", "* Band width", "* score=", ...) starts
 # anywhere but at the start of a line, and requires that the dump was printed
@@ -50,8 +52,12 @@ awk 'BEGIN { srand(1655); split("A C G T", b, " ") }
                 x = int(rand() * 100) + 1
                 s = substr(s, 1, x - 1) b[int(rand() * 4) + 1] substr(s, x + 1)
             }
+            # delete one base from the middle (positions 40-60): an indel there makes the read
+            # 99 bp against a 100 bp region, so its CIGAR runs the banded DP, which prints the dump
+            x = int(rand() * 21) + 40
+            s = substr(s, 1, x - 1) substr(s, x + 1)
             q = ""
-            for (k = 0; k < 100; k++) q = q "I"
+            for (k = 0; k < 99; k++) q = q "I"
             printf "@r%d\n%s\n+\n%s\n", r, s, q
         }
     }' "$ref" > "$reads"

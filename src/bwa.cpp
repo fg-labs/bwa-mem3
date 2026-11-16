@@ -386,13 +386,117 @@ int bwa_gen_cigar_band(int match, int o_del, int e_del, int o_ins, int e_ins, in
     return w;
 }
 
-/* bwa_global_cert_band over a matrix of alphabet size M (row stride M). */
-template <int M>
-static int bwa_global_cert_band_m(const int8_t *mat, int o_del, int e_del, int o_ins, int e_ins,
-                                  int qlen, const uint8_t *query, int tlen, const uint8_t *rseq)
+/* Equal lengths only: whether no global alignment of query and rseq (both of length L) scores
+ * above the ungapped one, S, given that every path scoring S or more lies within kc diagonals of
+ * the main one (bwa_global_cert_band_m). When it holds, the traceback walks the diagonal: no path
+ * beats S, so H(k,k) equals the diagonal's prefix score for every k (a better prefix completed down
+ * the diagonal would beat S), M(k,k) reaches it, and ksw_global2 prefers M on ties. The CIGAR is
+ * then one M run with score S, which is what the no-DP path emits.
+ *
+ * Two tests, cheapest first. (1) A path leaving the diagonal does so in excursions, each holding at
+ * least one I and one D run and aligning at least one pair fewer than the query bases it spans (as
+ * many fewer as it inserts), so it gains
+ * at most sum(amax - s_k) - amax - (o_ins + e_ins) - (o_del + e_del) over its span, s_k the diagonal
+ * cells; summed over the whole diagonal that is num - slope (the caller's terms), so num <= slope
+ * settles it, ties included. (2) Otherwise bound every excursion within kc diagonals directly: a
+ * pair (k, k + d) gains cell(q_k, t_{k+d}) - s_k against the diagonal, an I base -s_k - e_ins - e_del
+ * (its own extension and one D base's: an excursion has as many D bases as I bases), and every gap
+ * run opens at o_min = min(o_ins, o_del) or more. The scan maximises over a superset of those walks
+ * (a pair may follow the previous base's pair on its diagonal or an I base at no cost, or anything
+ * for o_min; an I base may follow an I base at no cost, or anything for o_min; an excursion opens
+ * for o_min and closes for o_min after a pair, or for nothing after an I run, whose open it already
+ * paid). Each real excursion is one of these walks at no more than its real cost, so if no walk
+ * closes above 0, no path scores above S. A base whose diagonal cell is amax, met from a fresh
+ * state, cannot start a gaining walk, so the scan jumps over those. */
+// The scan's helpers are local to this TU.
+namespace {
+
+enum { BWA_EXC_MAX_V = 16, BWA_EXC_COST_MAX = 1 << 20 };
+
+/* The largest of a matrix's n entries (amax). */
+inline int bwa_mat_max(const int8_t *mat, int n)
 {
     int amax = mat[0];
-    for (int k = 1; k < M * M; ++k) amax = mat[k] > amax ? mat[k] : amax;
+    for (int k = 1; k < n; ++k) amax = mat[k] > amax ? mat[k] : amax;
+    return amax;
+}
+
+/* The scan's per-base state outside the pair walks: the I walk gi, best = max(gmax, gi, 0) after
+ * the last scanned base, and whether the state is fresh (every walk at -o_min or below, so a new
+ * excursion dominates them). enter() gives base k's entry
+ * value, max(best - o_min, gi); close() takes base k's diagonal cell s and best pair walk gmax,
+ * returns false when a walk closes above 0, and resets gi when the state turns fresh (the caller
+ * then resets its pair walks). The resets do not change the answer: once fresh, best is 0 and
+ * every walk sits at or below -o_min, which is the next entry, so max(walk, enter) is enter either
+ * way; they keep a stale walk from ever being read. */
+struct bwa_exc_state {
+    int gi = INT32_MIN / 4, best = 0, from = 0;
+    bool fresh = true;
+    inline int enter(int o_min)
+    {
+        from = best - o_min;
+        return from > gi ? from : gi;
+    }
+    inline bool close(int s, int gmax, int o_min, int e_pair)
+    {
+        gi = (-s - e_pair) + (gi > from ? gi : from);
+        if (gmax > o_min || gi > 0) return false;
+        best = gmax > gi ? gmax : gi;
+        best = best > 0 ? best : 0;
+        fresh = gmax <= -o_min && gi <= -o_min;
+        if (fresh) gi = INT32_MIN / 4;
+        return true;
+    }
+};
+
+template <int M>
+static bool bwa_diag_excursions_cannot_gain(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                            int L, const uint8_t *query, const uint8_t *rseq)
+{
+    const int NEG = INT32_MIN / 4, W = BWA_EXC_MAX_V;
+    int g[2 * BWA_EXC_MAX_V + 1];
+    for (int i = 0; i < 2 * W + 1; ++i) g[i] = NEG;
+    bwa_exc_state st;
+    for (int k = 0; k < L; ++k) {
+        const int qk = query[k], s = mat[rseq[k] * M + qk];
+        if (st.fresh && s == amax) continue;
+        const int enter = st.enter(o_min);
+        int gmax = NEG;
+        for (int d = 1; d <= v; ++d) {
+            // diagonal -d pairs query base k with rseq k - d, diagonal d with rseq k + d
+            int x = NEG;
+            if (k - d >= 0) {
+                const int prev = g[W - d] > enter ? g[W - d] : enter;
+                x = mat[rseq[k - d] * M + qk] - s + prev;
+            }
+            g[W - d] = x;
+            gmax = x > gmax ? x : gmax;
+            x = NEG;
+            if (k + d < L) {
+                const int prev = g[W + d] > enter ? g[W + d] : enter;
+                x = mat[rseq[k + d] * M + qk] - s + prev;
+            }
+            g[W + d] = x;
+            gmax = x > gmax ? x : gmax;
+        }
+        if (!st.close(s, gmax, o_min, e_pair)) return false;
+        if (st.fresh) for (int i = 0; i < 2 * W + 1; ++i) g[i] = NEG;
+    }
+    return true;
+}
+
+}  // namespace
+
+/* bwa_global_cert_band over a matrix of alphabet size M (row stride M). diag_ok (optional): set to
+ * whether the diagonal is provably the traceback even though kc > 0 (equal lengths only; see
+ * bwa_diag_excursions_cannot_gain). */
+template <int M>
+static int bwa_global_cert_band_m(const int8_t *mat, int o_del, int e_del, int o_ins, int e_ins,
+                                  int qlen, const uint8_t *query, int tlen, const uint8_t *rseq,
+                                  bool *diag_ok = nullptr)
+{
+    if (diag_ok) *diag_ok = false;
+    const int amax = bwa_mat_max(mat, M * M);
     const int64_t slope = (int64_t) amax + e_ins + e_del;
     if (slope <= 0 || o_ins < 0 || o_del < 0 || qlen <= 0 || tlen <= 0) return -1;
     const int64_t d = (int64_t) tlen - qlen, ad = d < 0 ? -d : d;
@@ -418,6 +522,16 @@ static int bwa_global_cert_band_m(const int8_t *mat, int o_del, int e_del, int o
     const int64_t o_other = d > 0 ? o_ins : d < 0 ? o_del : (int64_t) o_ins + o_del;
     const int64_t num = (int64_t) amax * L - cols - o_other;
     const int64_t kc = ad + (num < 0 ? 0 : num / slope);
+    if (diag_ok && d == 0 && kc > 0) {
+        // the diagonal may still be the traceback when no path beats it (see above)
+        // (the scan's int arithmetic stays far from overflow with o_min and e_ins + e_del at most
+        // BWA_EXC_COST_MAX; larger, unrealistic costs keep the DP)
+        const int o_min = o_ins < o_del ? o_ins : o_del;
+        const int64_t e_pair = (int64_t) e_ins + e_del;
+        *diag_ok = num <= slope ||
+                   (kc <= BWA_EXC_MAX_V && o_min <= BWA_EXC_COST_MAX && e_pair <= BWA_EXC_COST_MAX &&
+                    bwa_diag_excursions_cannot_gain<M>(mat, amax, o_min, (int) e_pair, (int) kc, L, query, rseq));
+    }
     return kc > INT32_MAX ? INT32_MAX : (int) kc;
 }
 
@@ -425,6 +539,17 @@ int bwa_global_cert_band(const int8_t mat[25], int o_del, int e_del, int o_ins, 
                          int qlen, const uint8_t *query, int tlen, const uint8_t *rseq)
 {
     return bwa_global_cert_band_m<5>(mat, o_del, e_del, o_ins, e_ins, qlen, query, tlen, rseq);
+}
+
+int bwa_global_diag_certified(const int8_t *mat, int M, int o_del, int e_del, int o_ins, int e_ins,
+                              int len, const uint8_t *query, const uint8_t *rseq)
+{
+    xassert(M == 5 || M == 7, "bwa_global_diag_certified: M must be 5 or 7");
+    bool ok = false;
+    const int kc = M == 5
+        ? bwa_global_cert_band_m<5>(mat, o_del, e_del, o_ins, e_ins, len, query, len, rseq, &ok)
+        : bwa_global_cert_band_m<7>(mat, o_del, e_del, o_ins, e_ins, len, query, len, rseq, &ok);
+    return kc == 0 || ok;
 }
 
 #if defined(__AVX2__)
@@ -750,9 +875,11 @@ static uint32_t *bwa_gen_cigar4_m(const int8_t *mat, const bntseq_t *bns, int o_
         seq_reverse_inplace(query, l_query);
         seq_reverse_inplace(rseq, (int)rlen);
     }
-    /* No gap, so no DP: an equal-length region whose band is 0 (below), or one whose
+    /* No gap, so no DP: an equal-length region whose band is 0 (below), one whose
      * certified band is 0 (bwa_global_cert_band: every gapped path scores below the
-     * ungapped one). Braced so that the `goto ret_gen_cigar` above does not jump over the
+     * ungapped one), or one whose band is above 0 but whose diagonal is certified (diag_ok:
+     * no gapped path scores above the ungapped one, and ksw_global2 keeps the diagonal on a
+     * tie). Braced so that the `goto ret_gen_cigar` above does not jump over the
      * initialisation of its locals. */
     {
         int ungapped = (l_query == re - rb && w_ == 0);
@@ -765,8 +892,9 @@ static uint32_t *bwa_gen_cigar4_m(const int8_t *mat, const bntseq_t *bns, int o_
             // there the certificate can only help when w is above it. kc is at least
             // |rlen - l_query|, so kc == 0 (no DP) only happens at equal lengths.
             if (rlen == l_query || w > min_w) {
-                const int kc = bwa_global_cert_band_m<M>(mat, o_del, e_del, o_ins, e_ins, l_query, query, (int)rlen, rseq);
-                if (kc == 0) ungapped = 1;
+                bool diag_ok = false;
+                const int kc = bwa_global_cert_band_m<M>(mat, o_del, e_del, o_ins, e_ins, l_query, query, (int)rlen, rseq, &diag_ok);
+                if (kc == 0 || diag_ok) ungapped = 1;
                 else if (kc > 0 && kc < w) w = rlen == l_query || kc > min_w? kc : min_w;
             }
         }
@@ -777,7 +905,8 @@ static uint32_t *bwa_gen_cigar4_m(const int8_t *mat, const bntseq_t *bns, int o_
             // improve the score, so the optimal alignment is gap-free. A zero band lands here
             // and emits the single <len>M CIGAR directly, with no ksw_global2 fill or traceback.
             // (An earlier FIXME here claimed this block was unreachable; that was stale.)
-            // bwa_global_cert_band's zero band lands here too, for the same reason.
+            // bwa_global_cert_band's zero band lands here too, for the same reason, and so does
+            // a certified diagonal at a band above 0 (diag_ok), whose DP would return this CIGAR.
             if (n_cigar) {
                 cigar = (uint32_t*) malloc(4);
                 xassert(cigar != NULL, "out of memory: cigar");

@@ -18,7 +18,9 @@
 #include "meth_orig_ref_fixture.h"
 #include "matesw_u8.h"
 #include "ksw.h"
+#include "cigar_band_trace.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <random>
 #include <string>
@@ -639,6 +641,142 @@ TEST_CASE("bwa_gen_cigar4 m=7: a CpG straddling the window's last base is freed"
     CHECK(cr.score == 8);
     CHECK(cr.nm == 0);
     free(o);
+}
+
+TEST_CASE("bwa_gen_cigar4 m=7 matches ksw_global2 at its uncertified band"
+          * doctest::test_suite("unit/meth_model"))
+{
+    // The m = 7 integration of the certificate: bwa_gen_cigar4 fetches and labels the window
+    // (both strands), applies the certificate (no DP at a band of 0, or at a band above 0 when
+    // the diagonal is certified, or a narrowed band) and must return the score and CIGAR that
+    // ksw_global2 (m = 7) gives on the labelled window at the band it used before the
+    // certificate, with the NM (from the matrix, at the labelled code) and literal MD those
+    // imply. Reads are copies of CpG-rich windows with conversions, substitutions and sometimes
+    // a balanced indel pair, so the lengths stay equal; floors require every path on both strands.
+    const int L = 4000;
+    std::mt19937_64 g(0x7C16A9ull);
+    auto below = [&](int n) { return (int)(g() % (uint64_t)n); };
+    std::string genome;
+    while ((int)genome.size() < L) genome += below(4) == 0 ? std::string("CG") : std::string(1, "ACGT"[below(4)]);
+    genome.resize(L);
+    OrigRefFixture f(genome);
+    bwa_tests::BandTrace trace;
+    long checked = 0, k0[2] = {0, 0}, diag_kc[2] = {0, 0}, narrowed[2] = {0, 0}, gapped[2] = {0, 0};
+    for (int it = 0; it < 1200; ++it) {
+        const int a = 1 + below(2), b = 2 + below(4);
+        mem_opt_t *o = opt_for(it % 2 ? MEM_METH_SCORING_NEUTRAL : MEM_METH_SCORING_GENOMIC, a, b);
+        const int o_del = below(9), e_del = 1 + below(3), o_ins = below(9), e_ins = 1 + below(3);
+        const bool ot = below(2), rev = it % 2 == (it / 2) % 2;
+        const int8_t *mat = ot ? o->mat7_ot : o->mat7_ob;
+        const int n = 30 + below(120), fb = below(L - n);
+        const int64_t rb = rev ? 2 * (int64_t)L - (fb + n) : fb;
+        std::vector<uint8_t> t = fetch_label(f.orig_bns, f.orig_pac, rb, n, 0);   // fetch frame
+        std::vector<uint8_t> q(n);
+        for (int i = 0; i < n; ++i) {
+            uint8_t c = meth_code_base(t[i]);
+            if (ot && c == 1 && below(2)) c = 3;   // a converted C reads as T
+            if (!ot && c == 2 && below(2)) c = 0;  // a converted G reads as A
+            q[i] = c;
+        }
+        for (int k = 0, mm = below(6); k < mm; ++k) {
+            const int at = below(n);   // draws in a fixed order
+            q[at] = (uint8_t)below(4);
+        }
+        if (below(3) == 0) {   // a balanced indel pair
+            const int len = 1 + below(3), p = below(n - len), s2 = below(n - len);
+            q.erase(q.begin() + p, q.begin() + p + len);
+            for (int x = 0; x < len; ++x) q.insert(q.begin() + s2, (uint8_t)below(4));
+        }
+        const int w_ = it % 40 == 7 ? 0 : 1 + below(100);
+        // what bwa_gen_cigar4 aligns: both reversed on the reverse strand
+        std::vector<uint8_t> tw = t, qw = q;
+        if (rev) { std::reverse(tw.begin(), tw.end()); std::reverse(qw.begin(), qw.end()); }
+        int su = 0, amax = mat[0];
+        for (int i = 0; i < n; ++i) su += mat[tw[i] * 7 + qw[i]];
+        for (int k = 1; k < 49; ++k) amax = mat[k] > amax ? mat[k] : amax;
+        int want_score = su, want_n = 1;
+        std::vector<uint32_t> want_cig(1, (uint32_t)n << 4);
+        if (w_ > 0) {
+            const int w = bwa_gen_cigar_band(mat[0], o_del, e_del, o_ins, e_ins, w_, n, n);
+            uint32_t *c = nullptr;
+            want_score = ksw_global2(n, qw.data(), n, tw.data(), 7, mat, o_del, e_del, o_ins, e_ins, w, &want_n, &c);
+            want_cig.assign(c, c + want_n);
+            free(c);
+        }
+        // NM and literal MD of the expected CIGAR (bwa_gen_cigar4's contract: MD compares and
+        // prints plain bases, NM counts the mismatches the matrix penalises at the labelled
+        // code plus the gaps, and a deletion at either end is neither listed nor counted)
+        const char *base = rev ? "TGCAN" : "ACGTN";
+        int x = 0, y = 0, u = 0, want_nm = 0;
+        std::string want_md;
+        for (int k = 0; k < want_n; ++k) {
+            const int op = want_cig[k] & 0xf, len = (int)(want_cig[k] >> 4);
+            if (op == 0) {
+                for (int i = 0; i < len; ++i, ++x, ++y) {
+                    const int tb = meth_code_base(tw[y]);
+                    if (qw[x] != tb) { want_md += std::to_string(u) + base[tb]; u = 0; } else ++u;
+                    want_nm += mat[tw[y] * 7 + qw[x]] < 0;
+                }
+            } else if (op == 2) {
+                if (k > 0 && k < want_n - 1) {
+                    want_md += std::to_string(u) + "^";
+                    for (int i = 0; i < len; ++i) want_md += base[meth_code_base(tw[y + i])];
+                    u = 0; want_nm += len;
+                }
+                y += len;
+            } else if (op == 1) { x += len; want_nm += len; }
+        }
+        want_md += std::to_string(u);
+
+        int score = 0, n_cigar = 0, nm = -1;
+        std::vector<uint8_t> qb = q;
+        // the path bwa_gen_cigar4 should take: no DP at a zero band, a zero certified band or a
+        // certified diagonal (the hook's answer), else the DP at min(kc, w)
+        const long num = (long)amax * n - su - o_ins - o_del, slope = amax + e_ins + e_del;
+        const long kc = num < 0 ? 0 : num / slope;
+        const int w = bwa_gen_cigar_band(mat[0], o_del, e_del, o_ins, e_ins, w_, n, n);
+        const bool diag = w_ > 0 && kc > 0 && bwa_global_diag_certified(mat, 7, o_del, e_del, o_ins, e_ins, n, qw.data(), tw.data());
+        const bool no_dp = w_ == 0 || kc == 0 || diag;
+        uint32_t *cig = NULL;
+        auto call = [&] {
+            cig = bwa_gen_cigar4(mat, 7, f.orig_bns, o_del, e_del, o_ins, e_ins, w_, f.bns.l_pac,
+                                 f.orig_pac, n, qb.data(), rb, rb + n, &score, &n_cigar, &nm, 1, 1);
+        };
+        // the path it took, from its -v 4 trace: every certified diagonal and one call in four
+        // otherwise (the trace costs file I/O per call)
+        const bool observe = diag || it % 4 == 0;
+        int used = -2;
+        if (observe) used = trace.band(call); else call();
+        CAPTURE(it); CAPTURE(rev); CAPTURE(w_); CAPTURE(n); CAPTURE(kc); CAPTURE(w);
+        REQUIRE(cig != NULL);
+        if (observe) CHECK(used == (no_dp ? -1 : kc < w ? (int)kc : w));
+        CHECK(score == want_score);
+        REQUIRE(n_cigar == want_n);
+        CHECK(std::vector<uint32_t>(cig, cig + n_cigar) == want_cig);
+        CHECK(nm == want_nm);
+        CHECK(std::string((const char *)(cig + n_cigar)) == want_md);
+        free(cig);
+        CHECK(qb == q);   // the read is restored after the reverse-strand reversal
+
+        ++checked;
+        if (w_ > 0) {
+            if (kc == 0) ++k0[rev];
+            else if (used == -1) ++diag_kc[rev];   // what bwa_gen_cigar4 did, not the hook
+            else if (kc < w) ++narrowed[rev];      // the DP at the certified band, narrower than w
+            if (want_n > 1) ++gapped[rev];
+        }
+        free(o);
+    }
+    MESSAGE("checked=" << checked << " k0(fwd,rev)=" << k0[0] << "," << k0[1]
+            << " diag_certified_kc>0(fwd,rev)=" << diag_kc[0] << "," << diag_kc[1]
+            << " narrowed(fwd,rev)=" << narrowed[0] << "," << narrowed[1]
+            << " gapped(fwd,rev)=" << gapped[0] << "," << gapped[1]);
+    for (int s = 0; s < 2; ++s) {
+        CHECK(k0[s] > 15);
+        CHECK(diag_kc[s] > 60);   // the diagonal certified at a band above 0, emitted with no DP
+        CHECK(narrowed[s] > 100);  // the DP at a certified band narrower than w
+        CHECK(gapped[s] > 100);
+    }
 }
 
 TEST_CASE("scalarBandedSWA at m=7 equals ksw_extend2 at m=7 on labelled targets"

@@ -524,6 +524,9 @@ Controls stderr diagnostic output: `1` = errors only, `2` = warnings,
 `3` = informational messages (default), `4+` = debugging.
 At `-v 1` the [transparent huge page warning](#transparent-huge-page-fallback-warning-linux)
 is also suppressed; at `-v 4` each of its samples is logged as a `[D::]` line.
+The `-v 4` global-alignment trace (`* Global bandwidth` and the reference and query lines)
+appears only for regions whose CIGAR runs the banded DP: a region emitted ungapped without it
+(a band of 0, or a certified diagonal) prints none.
 
 At `-v 4` and above, `[M::load_index] phases (s):` reports wall seconds for
 the disk-load or shared-memory-attach phases, their total, and their worker
