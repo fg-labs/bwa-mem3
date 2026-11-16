@@ -103,9 +103,10 @@ static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
 //   - the four band-narrowing scans become each lane's first and last nonzero column, recorded by
 //     the cell loops as they store the row (BSW8_NF_TRACK); all four scan results are functions
 //     of those two offsets.
-// On by default on aarch64 except Apple silicon, which keeps its own epilogue gate (a measured
-// win there; on Neoverse that gate is open on most rows) and the original scans. Settable
-// either way on aarch64 (-DBSW8_ROW_LEAN=0 / =1). On aarch64 the unit binary links a second
+// On by default on aarch64, Apple silicon included: there the lean row, with the lane-compaction
+// driver it enables, replaces the Apple-only epilogue gate below (M3 Ultra, 1M WGS pairs, -t 8:
+// -12% user CPU paired-end, -11% single-end, identical output). Settable either way on aarch64
+// (-DBSW8_ROW_LEAN=0 / =1); =0 keeps the Apple epilogue gate on Apple silicon. On aarch64 the unit binary links a second
 // copy of this file built with the opposite setting (src/bandedSWA.rowalt.o: KERNEL_VARIANT
 // _rowalt, BSW8_ROW_LEAN_INVERT, which flips BSW8_SKEW below too), and
 // test/unit/test_bandedswa_row_lean.cpp compares the two on every result field, so both
@@ -117,11 +118,7 @@ static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
 // BSW8_COMPACT_GROUPS_TIER below).
 #if defined(__aarch64__)
 #ifndef BSW8_ROW_LEAN
-#if defined(__APPLE__)
-#define BSW8_ROW_LEAN 0
-#else
 #define BSW8_ROW_LEAN 1
-#endif
 #endif
 // Test-only: BSW8_ROW_LEAN_INVERT=1 builds the opposite of the setting above
 // (the Makefile's src/bandedSWA.rowalt.o), whether that setting is the default
@@ -176,8 +173,8 @@ static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
 // Same-row lane compaction (getScores8; bandedSWA_compact.inc / bandedSWA_compact256.inc /
 // bandedSWA_compact512.inc, set_lane_compaction): the tier's default group count. The NEON
 // driver always runs the lean row, so it is on by default only where that is the plain kernel's
-// own row (BSW8_ROW_LEAN): Apple silicon, which keeps its own measured epilogue, and
-// -DBSW8_ROW_LEAN=0 builds run the plain wrapper unless a caller turns compaction on. The
+// own row (BSW8_ROW_LEAN): -DBSW8_ROW_LEAN=0 builds run the plain wrapper unless a caller
+// turns compaction on. The
 // x86 128-bit tiers (SSE4.1 to AVX) have no driver.
 #if defined(__aarch64__) && BSW8_ROW_LEAN
 #define BSW8_COMPACT_GROUPS_TIER BSW_COMPACT_GROUPS_NEON
@@ -7656,8 +7653,8 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         // row (ierow), and the z-drop test — all done in wide scalars so row
         // distances that exceed int8 for long reads are handled exactly.
         //
-        // On Apple silicon, run the block only on rows where some lane can
-        // actually change:
+        // Apple, -DBSW8_ROW_LEAN=0: run the block only on rows where some lane
+        // can actually change:
         //   * xrow / best_abs change only where cmp is set (the lane's max
         //     advanced this row; both updates are masked by cmp);
         //   * gbest_abs / ierow change only where qfire128 is set;
@@ -7674,14 +7671,14 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         // was roughly a third of it.
         // Byte-identical: when the gate is clear every store below is a no-op.
         //
-        // Apple silicon only. The gate is a win there (+1 to +2.5% on the
-        // isolated kernel) but a loss on Neoverse V2 (-0.5 to -1.5%): on the
-        // extension batches of 100K real WGS pairs (HG00096, hg38; Graviton 4,
-        // band w = 100) it is open on ~89% of rows,
+        // Apple silicon built with -DBSW8_ROW_LEAN=0 only. The gate is a win
+        // there (+1 to +2.5% on the isolated kernel) but a loss on Neoverse V2
+        // (-0.5 to -1.5%): on the extension batches of 100K real WGS pairs
+        // (HG00096, hg38; Graviton 4, w = 100) it is open on ~89% of rows,
         // because among 16 lanes some lane's max almost always advanced or
         // reached its query end, so it skips little and adds a reduction and a
-        // poorly predicted branch. Other aarch64 targets use the BSW8_ROW_LEAN
-        // epilogue above; x86 runs this block on every row, as before.
+        // poorly predicted branch. Default aarch64 builds (Apple included) use
+        // the BSW8_ROW_LEAN epilogue above; x86 runs this block on every row.
         // NOTE: do not gate on APPLE_SILICON here -- simd_compat.h defines
         // it as 1 for EVERY aarch64/NEON build (it is the codebase-wide NEON
         // synonym), so it is true on Graviton too and cannot express "Apple only".

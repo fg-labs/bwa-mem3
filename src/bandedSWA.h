@@ -502,9 +502,9 @@ public:
      * lane independence; see bandedSWA_compact.inc). `groups` <= 0 runs the plain wrapper;
      * larger values are capped at BSW_COMPACT_GROUPS_MAX. Only bands w >= `min_w` compact, and
      * only batches of more than one lane group. The defaults are the measured production
-     * setting: on AVX-512BW 4 groups, on AVX2 6, on NEON 8 groups where the plain kernel's
-     * own row is the lean one (BSW8_ROW_LEAN; the compaction driver always runs that row), off
-     * otherwise (Apple silicon), all at w >= 31. Other values exist for the unit tests, which
+     * setting: on AVX-512BW 4 groups, on AVX2 6, on NEON 8 groups on every aarch64 build, Apple
+     * silicon included (BSW8_ROW_LEAN; the compaction driver always runs that row), off only in
+     * -DBSW8_ROW_LEAN=0 builds, all at w >= 31. Other values exist for the unit tests, which
      * compare the two paths on the same build. Set at setup, before getScores; like the rest
      * of this object's state it is not for concurrent use. */
     virtual void set_lane_compaction(int groups, int min_w) = 0;

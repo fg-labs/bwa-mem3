@@ -478,7 +478,7 @@ TEST_CASE("lane compaction: the default setting, the band and batch-size gates a
             return k->lane_compaction_counts();
         };
 #if defined(__aarch64__)
-        const bool on_by_default = bsw8_row_lean_enabled() != 0;   // off on Apple silicon
+        const bool on_by_default = bsw8_row_lean_enabled() != 0;   // off only with -DBSW8_ROW_LEAN=0
         const int default_groups = on_by_default ? BSW_COMPACT_GROUPS_NEON : 0;
 #else
         const bool on_by_default = true;
