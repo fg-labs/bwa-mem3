@@ -51,6 +51,10 @@
  *                                   up to date across the calls (16 or more anchors left, 64 or
  *                                   more mate regions) instead of scanning the list; needs
  *                                   BWA3_RESCUE_SKIP_REUSE=1
+ * BWA3_RESCUE_REG_INDEX       1     mem_rescue_list_insert's settled-list overlap check: from the
+ *                                   second check on a list of 32 or more regions, answer it from
+ *                                   an index of the list sorted by re instead of scanning the list
+ *                                   (0: always scan)
  * BWA3_RESCUE_REPEAT          1     a rescue job repeating one of the last eight filtered jobs byte
  *                                   for byte reads that job's result instead of being enqueued again
  * BWA3_RESCUE_FSCAN           1     the 11-op kswv rescue cell in every SIMD body; 0 also selects

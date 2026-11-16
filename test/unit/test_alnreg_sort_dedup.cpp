@@ -1279,3 +1279,96 @@ TEST_CASE("each fast-sort order agrees with the comparator it stands in for"
     }
     CHECK(n == 20000);
 }
+
+namespace {
+// A rescue hit on a repeat's mate list: mostly fresh loci spread over two contigs (so long lists
+// take many fast inserts), sometimes one of rescue_like's near-copies (redundant, same re, same
+// key), which must take the full dedup on both paths.
+mem_alnreg_t spread_like(Rng &rng, const std::vector<mem_alnreg_t> &have, int *kind_out) {
+    if (!have.empty() && rng.in(0, 9) == 0) return rescue_like(rng, have, kind_out);
+    if (kind_out) *kind_out = 0;
+    const int len = rng.in(20, 150);
+    const int qb = rng.in(0, 150 - len);
+    const int64_t end = 1000 + static_cast<int64_t>(rng.in(0, 400000)) * 7;
+    return reg(end - len, end, qb, qb + len, rng.in(1, 60), rng.in(0, 1));
+}
+
+// Every field but dedup_re_rank (which the indexed insert restamps only at finish).
+bool same_but_rank(const std::vector<mem_alnreg_t> &x, const std::vector<mem_alnreg_t> &y) {
+    if (x.size() != y.size()) return false;
+    for (size_t i = 0; i < x.size(); ++i) {
+        mem_alnreg_t p = x[i], q = y[i];
+        p.dedup_re_rank = q.dedup_re_rank = 0;
+        if (memcmp(&p, &q, sizeof(mem_alnreg_t)) != 0) return false;
+    }
+    return true;
+}
+}  // namespace
+
+TEST_CASE("the indexed single insert matches the scanning one on long rescue lists"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // Drive two copies of a long mate list through the same rescue sequence: one with
+    // mem_dedup_only_insert1 (scan), one with mem_dedup_only_insert1_ix (index, built on the first
+    // insert here). After every insert: same decision (fast or full), same records apart from the
+    // deferred ranks, byte-identical whenever a full dedup ran; after finish, byte-identical.
+    Rng rng(0x1d3f00c5ULL);
+    unsigned long fast = 0, full = 0, finishes = 0, windows_hit = 0;
+    // Configs: both dedup sorts at the default mask level, and a negative mask level, where regions
+    // up to max_chain_gap apart without overlapping can be redundant (so the index's windows must
+    // reach exactly as far as the window pass does).
+    for (int cfg = 0; cfg < 3; ++cfg) {
+        mem_opt_t *opt = mem_opt_init();
+        opt->alnreg_sort_fast = cfg == 1;
+        if (cfg == 2) { opt->mask_level_redun = -40.0f; opt->max_chain_gap = 3000; }
+        mem_rescue_reg_index *ix = mem_rescue_reg_index_tls();
+        for (int t = 0; t < 300; ++t) {
+            std::vector<mem_alnreg_t> a;
+            const int n0 = rng.in(3, 140);
+            for (int i = 0; i < n0; ++i) a.push_back(spread_like(rng, a, nullptr));
+            int fp = 0;
+            a.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(a.size()), a.data(), &fp)));
+            std::vector<mem_alnreg_t> s(a), x(a);   // scanning copy, indexed copy
+            int fp_s = fp, fp_x = fp, tf_s = 0, tf_x = 0;
+            bool live = false;
+            for (int round = 0; round < 40; ++round) {
+                if (!fp_s) {
+                    REQUIRE(!fp_x);
+                    if (live) { mem_rescue_reg_index_finish(ix, 0, NULL); live = false; }
+                    s.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(s.size()), s.data(), &fp_s)));
+                    x.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(x.size()), x.data(), &fp_x)));
+                    REQUIRE(same_records(s, x));
+                    tf_s = tf_x = 0;
+                    continue;
+                }
+                int kind = -1;
+                const mem_alnreg_t b = spread_like(rng, s, &kind);
+                if (kind >= 7) ++windows_hit;
+                const int pos = mem_rescue_insert_pos_sorted(s.data(), static_cast<int>(s.size()), b.score);
+                CHECK(pos == rescue_insert_pos(s, b));   // the binary search on a fixed-point list
+                s.insert(s.begin() + pos, b);
+                x.insert(x.begin() + pos, b);
+                int took_s = -1, took_x = -1;
+                s.resize(static_cast<size_t>(mem_dedup_only_insert1(opt, static_cast<int>(s.size()), s.data(), pos,
+                                                                    &tf_s, &fp_s, &took_s)));
+                x.resize(static_cast<size_t>(mem_dedup_only_insert1_ix(opt, static_cast<int>(x.size()), x.data(), pos,
+                                                                       ix, &tf_x, &fp_x, &took_x)));
+                live = took_x != 0;
+                REQUIRE(took_s == took_x);
+                CHECK(fp_s == fp_x);
+                CHECK(tf_s == tf_x);
+                if (took_x) { ++fast; REQUIRE(same_but_rank(s, x)); }
+                else { ++full; REQUIRE(same_records(s, x)); }
+            }
+            if (live) {
+                mem_rescue_reg_index_finish(ix, static_cast<int>(x.size()), x.data());
+                ++finishes;
+            }
+            REQUIRE(same_records(s, x));
+        }
+        free(opt);
+    }
+    MESSAGE("fast=" << fast << " full=" << full << " finishes=" << finishes << " near_copies=" << windows_hit);
+    CHECK(fast > 2000);
+    CHECK(full > 200);
+    CHECK(finishes > 100);
+}
