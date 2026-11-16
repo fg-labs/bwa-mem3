@@ -718,6 +718,14 @@ mapping.
   that host's round-to-round noise of about 1 %, over 5 interleaved rounds with record md5
   identical. The gain is therefore an AMD one. ARM is unchanged.
 
+## Extension switches
+
+Off switches for byte-identical extension shortcuts that have no section of their own above.
+
+| Variable | Effect |
+|---|---|
+| `BWA3_BSW_EXACT_STOP=0` | In the 8-bit banded-extension lane-compaction drivers (NEON, AVX2 and AVX-512BW), run each lane until z-drop, an all-zero row, an empty band or the end of its target, instead of stopping it as soon as no later cell can change any of its six result fields (score, `tle`, `qle`, `gscore`, `gtle`, `max_off`) and handing its slot to the next pair. Default on; a value starting with `0` turns it off, and any other value (or none) leaves it on. It only chooses between exact paths, so output is the same either way by design; the unit tests `exact lane stop: every field equals the plain wrapper and the pair alone, and lanes stop` and `exact lane stop: N bases and non-default matrices leave every field unchanged` compare every result field with the plain wrapper, which never stops a lane, on every compacting tier the host has. Measured when it was added, against the same binary with the stop off (clang 19, `--compat=bwa-mem2 -t 16`, median total CPU of interleaved runs, SAM identical): Graviton 4 (NEON) hg38 5M paired-end −1.03% (3 runs; 5M single-end −1.51%, chr21 simulated −2.08%); Zen 4 at AVX-512BW +0.53% (5 runs, within noise; kept so every compacting tier stops lanes the same way). |
+
 ## Mate rescue
 
 Byte-identical changes to mate rescue, the batched Smith-Waterman of a read's
