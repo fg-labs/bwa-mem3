@@ -298,6 +298,16 @@ extern "C" {
 	 * metadata instead of falling back. path is allocated even on absence;
 	 * error is nonzero only for a strict inspection/open failure. */
 	FILE *bwa_open_index_header(const char *prefix, int strict, char **path, int *error);
+	/* The first @HD record of header text `lines`, or NULL if it has none or
+	 * `lines` is NULL; its length, without the newline, in *len. With bwa_hdr_append_without_HD, the
+	 * header builders use it to write a user's @HD first, as the SAM spec
+	 * requires, wherever it sat in the user's text. */
+	const char *bwa_hdr_first_HD(const char *lines, size_t *len);
+	/* Append every record of `lines` (NULL for none) except @HD records, empty
+	 * lines and each @RG/@PG whose ID `user_hdr` redeclares (NULL for none;
+	 * bwa_hdr_record_overridden) to `out`, each newline-terminated. Returns 0,
+	 * or -1 if `out` could not be grown. */
+	int bwa_hdr_append_without_HD(kstring_t *out, const char *lines, const char *user_hdr);
 	char *bwa_load_hdr_from_index(const char *prefix);
 	/* The `.dict` path bwa_load_hdr_from_index falls back to for index
 	 * `prefix` (bwa_dict_path; malloc'd, the caller frees it), or NULL for a
