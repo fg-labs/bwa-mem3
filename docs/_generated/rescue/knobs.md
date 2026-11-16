@@ -24,6 +24,7 @@
 | `BWA3_RESCUE_BAND_COST` | `auto` | `src/rescue_band.cpp` | band a pass-0 parent iff its band cells cost less than this % of the hull's; auto is 0 (no pass-0 banding) where kswv runs at the AVX-512BW tier, whose 64-lane hull undercuts the 32-lane band kernel, 100 on aarch64 (NEON), else 85 |
 | `BWA3_RESCUE_BAND_R2` | `1` | `src/rescue_band.cpp` | run round 2 banded (0: kswv on the hull) |
 | `BWA3_RESCUE_BAND_TIGHT` | `8` | `src/rescue_band.cpp` | threshold offset of the tight top band (0: off) |
+| `BWA3_RESCUE_LAZY` | `1` | `src/bwamem_pair.cpp` | lazy score2: band at the ungapped floor, score2 where emit reads it (0: off) |
 | `BWA3_RESCUE_BAND_P1` | `2` | `src/rescue_band.cpp` | pass-1 banding: 0 none, 1 banded parents only, 2 every eligible 8-bit job |
 | `BWA3_RESCUE_BAND_P1_COST` | `130` | `src/rescue_band.cpp` | band a pass-1 job iff its per-row cells cost less than this % of kswv's |
 | `BWA3_RESCUE_BAND_KERNEL` | `2` | `src/rescue_band.cpp` | banded-DP kernel while BWA3_RESCUE_FSCAN is on: 0 original cell, 1 fused cell, 2 fused cell on two rows per step |

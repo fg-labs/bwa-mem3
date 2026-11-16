@@ -579,6 +579,32 @@ static inline int mem_alnreg_score_lt(const mem_alnreg_t *a, const mem_alnreg_t 
 }
 
 typedef struct { size_t n, m; mem_alnreg_t *a; int capped_w; } mem_alnreg_v;
+
+/* Lazy rescue score2. A mate-rescue region whose banded pass 0 left score2 pending
+ * (RB_SCORE2_PENDING) stores csub = MEM_CSUB_PENDING(regid): <= -2, which no computed csub is
+ * (those are -1 or a score). Every csub read goes through mem_csub(): a pending value is noted
+ * (mem_csub_note) and reads as -1, and the paired-end emit (mem_sam_pe_batch_post) then redoes
+ * the pair once the noted score2 values are computed (mem_pe_lazy_flush). */
+#define MEM_CSUB_PENDING(regid) (-2 - (int)(regid))
+static inline int mem_csub_regid(int csub) { return -2 - csub; }
+void mem_csub_note(int csub);
+/* > 0 while a reader whose result ignores csub runs (mem_gen_alt's XA hits without -u, whose XB
+ * entries print a MAPQ that reads csub): a pending csub read there is not noted. */
+extern thread_local int g_mem_csub_quiet;
+/* Holds g_mem_csub_quiet up for its scope (when on), so no exit from a quiet reader leaves it set. */
+struct mem_csub_quiet_scope {
+    const bool on;
+    explicit mem_csub_quiet_scope(bool q = true) : on(q) { if (on) g_mem_csub_quiet++; }
+    ~mem_csub_quiet_scope() { if (on) g_mem_csub_quiet--; }
+    mem_csub_quiet_scope(const mem_csub_quiet_scope &) = delete;
+    mem_csub_quiet_scope &operator=(const mem_csub_quiet_scope &) = delete;
+};
+static inline int mem_csub(const mem_alnreg_t *a)
+{
+    const int c = a->csub;
+    if (c <= -2) { mem_csub_note(c); return -1; }
+    return c;
+}
 /* One slot per read in a batch (worker_t::regs), so every byte here is paid per
  * read in every mode: keep it at 32 bytes. Per-mode extras (the --alt-project
  * primary OA:Z candidate, say) go in a side array allocated only in that mode. */
@@ -696,8 +722,8 @@ typedef struct
 
     // Per-tid rescue skip sets (the orientations an anchor needs no rescue SW for; unrelated to
     // the --rescue-skip option), indexed by anchor (gcnt / 4): mem_matesw_batch_pre records each
-    // anchor's 4-bit set (scanned, or probed from a sorted copy of the mate list) and
-    // mem_pair_resolve_batch_post hands it back to mem_matesw_batch_post while the mate list is
+    // anchor's 4-bit set (scanned, or probed from a sorted copy of the mate list) and the rescue
+    // half (mem_pe_rescue_apply) hands it back to mem_matesw_batch_post while the mate list is
     // still the one _pre scanned. Same lifetime and growth as rescue_narrow.
     uint8_t *rescue_skip_set[MAX_THREADS];
     int64_t  rescue_skip_set_cap[MAX_THREADS];
@@ -1267,13 +1293,44 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           int32_t &gcnt, int tid,
                           /* --alt-project primary: the pair's two OA:Z
                            * candidates (see mem_reg2sam); NULL otherwise. */
-                          const mem_alnreg_t *oa = NULL);
+                          const mem_alnreg_t *oa = NULL,
+                          /* The chunk's deferred pairs (mem_pe_lazy_begin); NULL outside a
+                           * lazy chunk, where no region can hold a pending csub. */
+                          struct mem_pe_lazy_t *lazy = NULL);
+
+/* Lazy rescue score2 (rescue_band.h, RescueBandBatch::set_lazy): on unless --meth, --alt-project
+ * or BWA3_RESCUE_LAZY=0. */
+bool mem_pe_lazy_on(const mem_opt_t *opt);
+/* The pairs of one worker_sam chunk whose emit read a pending csub: their regions as they were
+ * before primary marking, and the regids read. Owned by the calling thread. */
+struct mem_pe_lazy_t;
+/* Begin a lazy chunk on this thread: returns the thread's mem_pe_lazy_t, which the chunk's
+ * mem_sam_pe_batch_post calls take, or NULL when mem_pe_lazy_on is false (then nothing is armed).
+ * Call it before the chunk's first mem_sam_pe_batch_pre, and mem_pe_lazy_flush after its last
+ * mem_sam_pe_batch_post (that disarms). */
+struct mem_pe_lazy_t *mem_pe_lazy_begin(const mem_opt_t *opt);
+/* Whether this thread is inside a lazy chunk (mem_pe_lazy_begin .. mem_pe_lazy_flush). */
+bool mem_pe_lazy_armed();
+/* Test hook: the regids of the pending csub reads this thread has noted (mem_csub_note) since its
+ * last mem_pe_lazy_flush, *n of them, in note order. Valid until the next note or flush. */
+const int32_t *mem_pe_lazy_noted(size_t *n);
+/* Compute the noted score2 values (kswv pass 0 on the staged rescue windows, which the chunk's
+ * buffers still hold), then redo every deferred pair's pairing and emit with them. Call after the
+ * chunk's last mem_sam_pe_batch_post, with the chunk's aln (pcnt jobs) and staging buffers still
+ * live. Ends the lazy chunk mem_pe_lazy_begin began. */
+void mem_pe_lazy_flush(struct mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *bns,
+                       const uint8_t *pac, const mem_pestat_t pes[4], mem_cache *mmc, int tid,
+                       const kswr_t *aln, int64_t pcnt, int32_t maxRefLen, int32_t maxQerLen);
 
 /* The resolve half of mem_sam_pe_batch_post (rescue via mem_matesw_batch_post
  * over the kswv results, mem_mark_primary_se, PRIMARY5, mem_seed_capped_sub,
  * mem_pair, is_multi, q_pe/q_se, secondary_all switch) with emission left to the
- * caller. mem_sam_pe_batch_post itself calls this for its resolve half, so this
- * is the shipped path -- not a separate copy. Byte-identical to the former
+ * caller. mem_sam_pe_batch_post runs the same two halves (mem_pe_rescue_apply,
+ * mem_pe_pair_finish) directly, with its lazy score2 snapshot between them, so
+ * this is the shipped code -- not a separate copy -- but it has no lazy emit.
+ * Outside a lazy chunk (mem_pe_lazy_begin), which is how an external caller
+ * runs it, every rescue score2 is computed eagerly; inside one it aborts if the
+ * rescue half leaves a score2 pending. Byte-identical to the former
  * scalar mem_pair_resolve in non-meth mode; under --meth the PE MAPQ follows the
  * current hardened path (folds each end's second-best SE hit into the pair
  * MAPQ), so it differs from the removed scalar resolver there. Call after
@@ -1282,7 +1339,7 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
  * unchanged since mem_sam_pe_batch_pre: like the gar slots, the per-anchor
  * rescue skip sets _pre recorded (mem_cache::rescue_skip_set) are read back
  * here, and they are those of the mate lists _pre saw. The same holds for
- * mem_sam_pe_batch_post, which calls this.
+ * mem_sam_pe_batch_post.
  *
  * Out-param contract: n_pri[] is ALWAYS set. q_se[] is written ONLY when
  * *paired_out == 1. z[] is valid ONLY when *paired_out == 1; mem_pair may
