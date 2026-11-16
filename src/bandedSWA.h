@@ -336,9 +336,11 @@ typedef struct {
 
 /* Running totals of one kernel object's compaction work (lane_compaction_counts()):
  * superblocks run, lanes moved, and groups retired by evacuation (a group whose lanes all
- * finished is not counted). Never reset. */
+ * finished is not counted), and lanes stopped early by the exact lane stop (xstops; see
+ * bsw_exact_stop_enabled; a lane stopped on its last row, which would have ended there anyway,
+ * is not counted: bsw_early_stops). Never reset. */
 struct BswCompactCounts {
-    uint64_t superblocks = 0, moves = 0, retired = 0;
+    uint64_t superblocks = 0, moves = 0, retired = 0, xstops = 0;
 };
 
 /* Running totals of the 8-bit extension batches one kernel object ran in each score domain
