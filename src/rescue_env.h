@@ -1,4 +1,7 @@
-/* Shared readers for the BWA3_RESCUE_* knobs (kswv.cpp, rescue_prune.h, rescue_band.h).
+/* Shared readers for the BWA3_RESCUE_* knobs (kswv.cpp, rescue_prune.h, rescue_band.h), also used
+ * for other env knobs (the staged extension's BWA3_EXT_STAGED / BWA3_EXT_WAVES /
+ * BWA3_P3_FORCE_FALLBACK in bwamem.cpp). Only BWA3_RESCUE_* names belong in the lint-checked
+ * knob list below.
  *
  * rescue_env_int: an integer tuning knob, read once per process into a function-local static by
  * its caller. It must be a non-negative decimal integer. An unset or empty knob silently takes the

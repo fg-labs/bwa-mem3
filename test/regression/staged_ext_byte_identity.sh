@@ -1,18 +1,33 @@
 #!/usr/bin/env bash
 # test/regression/staged_ext_byte_identity.sh
 #
-# Regression: the staged extension (default on) extends seeds in waves and skips
-# the ones the post-extension containment purge (Pass 3) would discard. Its output
-# must be byte-identical to the reference path, which extends every seed and then
-# purges (`--keep-contained-ext`), and to the two-wave contained-seed deferral it
-# replaces (BWA3_EXT_STAGED=0), whatever the wave cap (BWA3_EXT_WAVES: 0 judges no
-# wave and extends everything; larger caps skip more).
+# Regression: the staged extension (default on) holds back the seeds that lie on
+# the diagonal of an earlier seed of their chain. The post-extension containment
+# purge (Pass 3) discards most of them unextended; once it is about to keep one,
+# the read's remaining held-back seeds are extended in a second batch (Pass 3 may
+# still discard some of those). Its output must be byte-identical to the reference
+# path, which extends every seed and then purges (`--keep-contained-ext`), to the
+# two-wave contained-seed deferral it replaces (BWA3_EXT_STAGED=0), and to itself
+# with nothing held back (BWA3_EXT_WAVES=0).
 #
 # Every comparison runs at -t 1 and -t 4, in the default mode and under
-# --compat=bwa-mem2, on a dup-rich and a low-dup PE fixture and on 2-3 kb SE reads
-# with scattered errors. The fixtures must really exercise the skip: with
-# BWA3_CHAIN_STATS=1 the default runs must report staged_purged > 0 in total, and
-# the reference runs must purge nothing.
+# --compat=bwa-mem2, on a dup-rich and a low-dup PE fixture, on 2-3 kb SE reads
+# with scattered errors and on SE reads whose middle block is substituted. The
+# fixtures must really exercise both outcomes: with BWA3_CHAIN_STATS=1 the default
+# runs must report staged_purged > 0 (seeds never extended) and staged_late > 0
+# (held-back seeds of paused reads, extended in the second batch) in total, the
+# reference and BWA3_EXT_WAVES=0 runs must hold back nothing, no staged run may
+# take the two-wave deferral (contained_deferred == 0), and the two-wave runs must
+# defer seeds (contained_deferred > 0 in total) and hold none back; every staged
+# run must account for its held-back seeds (deferred == purged + late). A chain
+# that reaches 16 distinct seed diagonals answers the held-back test from a hash
+# set: 12 reads with a 1 bp deletion every 60 bp must reach it
+# (staged_hash_chains > 0), match the reference, and hold back exactly the seeds
+# the two-wave path defers there (staged_deferred == contained_deferred > 0: on
+# these reads every repeated diagonal is a re-seeded copy inside a longer seed on
+# it), so a hash set that answers wrong either way fails. A malformed BWA3_EXT_WAVES (x, -1) must be reported
+# and keep the default. Every run scrubs the caller's BWA3_EXT_STAGED,
+# BWA3_EXT_WAVES and BWA3_P3_FORCE_FALLBACK before its own settings.
 #
 # Fixtures are generated here, not committed (repo convention).
 #
@@ -49,55 +64,131 @@ contig=$(awk '/^>/{print substr($1, 2); exit}' "$W/phix.fa")
 awk -v NAME="$contig" -v SEED=7 -v NREADS=20 -v LMIN=2000 -v LMAX=3000 \
     -f "$HERE/../fixtures/make_long_reads.awk" "$W/phix.fa" > "$W/long.fq" \
     || fail "generate long-read fixture" # 20 SE reads, 2-3 kb
+awk -v NAME="$contig" -v SEED=11 -v NREADS=400 -v LEN=150 -v BLK=30 \
+    -f "$HERE/../fixtures/make_split_reads.awk" "$W/phix.fa" > "$W/split.fq" \
+    || fail "generate split-read fixture" # 400 SE reads, middle 30 bp substituted
 
-run() { # run <tag> <threads> <input: dup|uniq|long> <env assignment or -> [extra flags...]
+# The staged-extension knobs every run clears from the caller's environment before its own settings.
+scrub=(-u BWA3_EXT_STAGED -u BWA3_EXT_WAVES -u BWA3_P3_FORCE_FALLBACK)
+run() { # run <tag> <threads> <input: dup|uniq|long|split|drift> <env assignment or -> [extra flags...]
     local tag=$1 t=$2 in=$3 envs=$4
     shift 4
     local -a reads
-    if [[ $in == long ]]; then
-        reads=("$W/long.fq")
+    if [[ $in == long || $in == split || $in == drift ]]; then
+        reads=("$W/$in.fq")
     else
         reads=("$W/${in}_1.fq" "$W/${in}_2.fq")
     fi
     local -a e=(BWA3_CHAIN_STATS=1)
     [[ $envs == - ]] || e+=("$envs")
-    env "${e[@]}" "$BWA_MEM3" mem -t "$t" "$@" "$W/phix.fa" "${reads[@]}" \
+    env "${scrub[@]}" "${e[@]}" "$BWA_MEM3" mem -t "$t" "$@" "$W/phix.fa" "${reads[@]}" \
         2> "$W/$tag.err" | grep -v '^@PG' > "$W/$tag.sam" \
         || fail "$tag: mem run failed"
     [[ -s "$W/$tag.sam" ]] || fail "$tag: empty output"
 }
-# staged <err-file> <name>  -> the value of staged_<name> on the [chain-stats] line
-staged() {
+# counter <err-file> <name>  -> the value of <name> on the [chain-stats] line
+counter() {
     local v
-    v=$(sed -n 's/.*staged_'"$2"'=\([0-9]*\).*/\1/p' "$1" | tail -n 1)
-    [[ -n $v ]] || fail "$1: no staged_$2 counter on the [chain-stats] line"
+    v=$(sed -n 's/.*[[:space:]]'"$2"'=\([0-9][0-9]*\).*/\1/p' "$1" | tail -n 1)
+    [[ -n $v ]] || fail "$1: no $2 counter on the [chain-stats] line"
     echo "$v"
 }
+# A malformed BWA3_EXT_WAVES is reported and keeps the default (seeds held back);
+# it must not read as 0, which holds nothing back.
+for bad in x -1; do
+    run "wbad$bad" 1 split "BWA3_EXT_WAVES=$bad"
+    grep -q "BWA3_EXT_WAVES=\"$bad\" is not a non-negative integer" "$W/wbad$bad.err" \
+        || fail "a malformed BWA3_EXT_WAVES ($bad) was not reported"
+    wbd=$(counter "$W/wbad$bad.err" staged_deferred)
+    wbc=$(counter "$W/wbad$bad.err" contained_deferred)
+    [[ $wbc -eq 0 ]] || fail "wbad$bad: the two-wave deferral ran on a staged run (contained_deferred=$wbc)"
+    [[ $wbd -gt 0 ]] || fail "a malformed BWA3_EXT_WAVES ($bad) did not keep the default (staged_deferred=$wbd)"
+    ok "malformed BWA3_EXT_WAVES=$bad reported, default kept (staged_deferred=$wbd)"
+done
+# Drifting deletions: a 1 bp deletion every 60 bp moves each exact piece of a read
+# to the next diagonal, so its chain reaches 16 distinct diagonals and the
+# held-back test moves from the scan to the hash set (staged_hash_chains).
+awk -v NAME="$contig" '/^>/ { cur = substr($1, 2); next }
+    cur == NAME { seq = seq toupper($0) }
+    END {
+        for (k = 0; k < 12; k++) {
+            s = substr(seq, 1 + k * 280, 1830); o = ""
+            for (i = 1; i <= length(s); i++) if (i % 61 != 0) o = o substr(s, i, 1)
+            q = ""; for (i = 1; i <= length(o); i++) q = q "I"
+            printf "@drift_%d\n%s\n+\n%s\n", k, o, q
+        }
+    }' "$W/phix.fa" > "$W/drift.fq" || fail "generate drifting-deletion fixture"
+hash=0
+drdef=0
+for t in 1 4; do
+    run "ref_drift_t$t" "$t" drift - --keep-contained-ext
+    run "def_drift_t$t" "$t" drift -
+    run "two_drift_t$t" "$t" drift BWA3_EXT_STAGED=0
+    cmp "$W/def_drift_t$t.sam" "$W/ref_drift_t$t.sam" || fail "staged != --keep-contained-ext (drift, -t $t)"
+    cmp "$W/two_drift_t$t.sam" "$W/ref_drift_t$t.sam" || fail "two-wave != --keep-contained-ext (drift, -t $t)"
+    hc=$(counter "$W/def_drift_t$t.err" staged_hash_chains)
+    hash=$((hash + hc))
+    rd=$(counter "$W/ref_drift_t$t.err" staged_deferred)
+    [[ $rd -eq 0 ]] || fail "ref_drift_t$t: --keep-contained-ext held seeds back (staged_deferred=$rd)"
+    td=$(counter "$W/two_drift_t$t.err" staged_deferred)
+    [[ $td -eq 0 ]] || fail "two_drift_t$t: the staged extension held seeds back under BWA3_EXT_STAGED=0 (staged_deferred=$td)"
+    dd=$(counter "$W/def_drift_t$t.err" staged_deferred)
+    dp=$(counter "$W/def_drift_t$t.err" staged_purged)
+    dl=$(counter "$W/def_drift_t$t.err" staged_late)
+    dc=$(counter "$W/def_drift_t$t.err" contained_deferred)
+    tc=$(counter "$W/two_drift_t$t.err" contained_deferred)
+    [[ $dc -eq 0 ]] || fail "def_drift_t$t: the two-wave deferral ran on a staged run (contained_deferred=$dc)"
+    [[ $dd -eq $((dp + dl)) ]] || fail "def_drift_t$t: held back $dd != purged $dp + second batch $dl"
+    # Every repeated diagonal on these reads is a re-seeded copy inside a longer seed on it, so the
+    # hash set must hold back exactly the seeds the two-wave path defers: a set that misses a seen
+    # diagonal holds back too few, one that reports an unseen one too many.
+    [[ $dd -eq $tc ]] || fail "def_drift_t$t: the hash set held back $dd seeds, the two-wave path deferred $tc"
+    drdef=$((drdef + dd))
+done
+[[ $hash -gt 0 ]] || fail "no chain reached the staged extension's hash set -- the drift fixture does not exercise it"
+[[ $drdef -gt 0 ]] || fail "the drift fixture held no seed back -- the hash set's answers are not exercised"
+ok "byte-identity staged == two-wave == --keep-contained-ext (drifting deletions); staged_hash_chains=$hash staged_deferred=$drdef"
+# staged <err-file> <name>  -> the value of staged_<name> on the [chain-stats] line
+staged() { counter "$1" "staged_$2"; }
 
 total=0
+late=0
+twodef=0
 for t in 1 4; do
-    for p in dup uniq long; do
+    for p in dup uniq long split; do
         for mode in default compat; do
             flags=()
             [[ $mode == compat ]] && flags=(--compat=bwa-mem2)
             tag="${p}_t${t}_${mode}"
-            run "ref_$tag" "$t" "$p" - "${flags[@]}" --keep-contained-ext
-            run "def_$tag" "$t" "$p" - "${flags[@]}"
-            run "two_$tag" "$t" "$p" BWA3_EXT_STAGED=0 "${flags[@]}"
+            run "ref_$tag" "$t" "$p" - ${flags[@]+"${flags[@]}"} --keep-contained-ext
+            run "def_$tag" "$t" "$p" - ${flags[@]+"${flags[@]}"}
+            run "two_$tag" "$t" "$p" BWA3_EXT_STAGED=0 ${flags[@]+"${flags[@]}"}
             cmp "$W/def_$tag.sam" "$W/ref_$tag.sam" || fail "staged != --keep-contained-ext ($tag)"
             cmp "$W/two_$tag.sam" "$W/ref_$tag.sam" || fail "two-wave != --keep-contained-ext ($tag)"
-            for wv in 0 1 2 6; do
-                run "w${wv}_$tag" "$t" "$p" "BWA3_EXT_WAVES=$wv" "${flags[@]}"
-                cmp "$W/w${wv}_$tag.sam" "$W/ref_$tag.sam" \
-                    || fail "staged (BWA3_EXT_WAVES=$wv) != --keep-contained-ext ($tag)"
-            done
+            run "w0_$tag" "$t" "$p" BWA3_EXT_WAVES=0 ${flags[@]+"${flags[@]}"}
+            cmp "$W/w0_$tag.sam" "$W/ref_$tag.sam" \
+                || fail "staged (BWA3_EXT_WAVES=0) != --keep-contained-ext ($tag)"
             sp=$(staged "$W/def_$tag.err" purged)
-            rp=$(staged "$W/ref_$tag.err" purged)
-            [[ $rp -eq 0 ]] || fail "ref_$tag: --keep-contained-ext ran the staged extension (purged=$rp)"
+            sl=$(staged "$W/def_$tag.err" late)
+            sd=$(staged "$W/def_$tag.err" deferred)
+            [[ $sd -eq $((sp + sl)) ]] || fail "def_$tag: held back $sd != purged $sp + second batch $sl"
+            for o in ref w0 two; do
+                od=$(staged "$W/${o}_$tag.err" deferred)
+                [[ $od -eq 0 ]] || fail "${o}_$tag: the staged extension held seeds back (deferred=$od)"
+            done
+            for o in def w0; do
+                oc=$(counter "$W/${o}_$tag.err" contained_deferred)
+                [[ $oc -eq 0 ]] || fail "${o}_$tag: the two-wave deferral ran on a staged run (contained_deferred=$oc)"
+            done
+            tc=$(counter "$W/two_$tag.err" contained_deferred)
+            twodef=$((twodef + tc))
             total=$((total + sp))
-            ok "byte-identity staged == two-wave == --keep-contained-ext at every wave cap ($tag); staged_purged=$sp"
+            late=$((late + sl))
+            ok "byte-identity staged == two-wave == --keep-contained-ext ($tag); staged_purged=$sp staged_late=$sl"
         done
     done
 done
 [[ $total -gt 0 ]] || fail "the staged extension never purged a seed -- the fixtures do not exercise it"
-ok "staged extension exercised: staged_purged=$total"
+[[ $late -gt 0 ]] || fail "the staged extension never ran its second batch -- the fixtures do not exercise it"
+[[ $twodef -gt 0 ]] || fail "BWA3_EXT_STAGED=0 never deferred a seed -- the two-wave legs do not exercise it"
+ok "staged extension exercised: staged_purged=$total staged_late=$late"

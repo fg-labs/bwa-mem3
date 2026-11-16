@@ -202,10 +202,11 @@ fi
 # the read's longest, so it is extended and kept, and its 142-189 bp extension
 # through the other end's two substitutions reaches the rung with a probe band:
 # a right extension for the left-end seeds, a left extension for the right-end
-# ones. The shorter seeds between the substitutions lie inside its alignment, so
-# the staged extension driver purges them without extending them. Long probe-band
-# extensions must come from a seed that is kept: one Pass 3 would discard is
-# never extended.
+# ones. The shorter seeds between the substitutions lie on its diagonal and inside
+# its alignment, so the staged extension holds them back and Pass 3 purges them
+# without their being extended. Long probe-band extensions must come from a seed
+# that is kept: a held-back seed Pass 3 purges before its read pauses is never
+# extended.
 #
 # The other three read1s of five carry a 6 bp deletion and two substitutions
 # near the ends. Their long extension gets probe band 0 (no band within -w is
@@ -418,8 +419,8 @@ fi
 # NEON tier; extension results, and so this count, are byte-identical across
 # tiers); the floor of 160 leaves headroom but rejects a per-name count (17 here: one mate's records absorb
 # the other mate's surplus) and a fixture whose regions all reach the SAM. Regions
-# the staged extension driver purges are never extended or finalized, so they do
-# not count; the deletion-bearing long pairs supply 192 of the 217.
+# of held-back seeds the staged extension never extends are never finalized, so
+# they do not count; the deletion-bearing long pairs supply 192 of the 217.
 absent_regions="$(mawk -F '\t' '
     FNR == NR {
         if ($1 == "[band-cert-trace]" && $2 == "ladder") {

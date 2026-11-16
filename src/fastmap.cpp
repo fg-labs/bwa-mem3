@@ -3645,9 +3645,10 @@ int main_mem(int argc, char *argv[])
      * -A is now held to 1..127 at parse, so this cannot fire from the command
      * line; it stays as a cheap report should that bound ever loosen. */
     if (opt->skip_contained_ext && !mem_skip_contained_ext_sound(opt))
-        fprintf(stderr, "[W::%s] contained-seed extension skip disabled: -A %d is negative, "
-                "outside the scoring its byte-identity proof covers; running the "
-                "reference extension path (output is unaffected)\n", __func__, opt->a);
+        fprintf(stderr, "[W::%s] -A %d is negative, outside the scoring the two-wave "
+                "contained-seed deferral's byte-identity proof covers: under BWA3_EXT_STAGED=0 "
+                "that deferral is off and the reference extension path runs (the default staged "
+                "extension does not depend on the scoring; output is unaffected)\n", __func__, opt->a);
     /* --compat with an @HD in -H: WARN, do not reject. Emitted only after every
      * rejection above (--fast, --meth, and the centralized divergence guard), so
      * a run that is about to be refused does not also collect a warning about how its
