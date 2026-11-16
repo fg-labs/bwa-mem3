@@ -7992,6 +7992,7 @@ static inline void ugp_record_right_outcome(const SeqPair *sp, int tid)
  * max-length (rather than the first-found) container does NOT change the
  * boolean result -- a container exists iff the longest one does. */
 static inline int mem_seed_ext_redundant(const mem_chain_t *c, int si,
+                                         const uint64_t *srt, int k,
                                          int *container_si)
 {
     const mem_seed_t *s = &c->seeds[si];
@@ -8016,10 +8017,15 @@ static inline int mem_seed_ext_redundant(const mem_chain_t *c, int si,
     if (!has_container) return 0;
     if (container_si != NULL) *container_si = best_j;
     /* interference guard: mirror PE18 (a seed >= .95*len overlapping s on a
-     * different diagonal by >= s->len/4 means s could lead to a distinct aln). */
-    for (j = 0; j < c->n; ++j) {
-        if (j == si) continue;
-        const mem_seed_t *u = &c->seeds[j];
+     * different diagonal by >= s->len/4 means s could lead to a distinct aln).
+     * Pass 3 consults only the seeds that precede s in the chain's extension
+     * order (srt[k+1..], the same order it walks as srt2[k+1..]), skipping the
+     * ones it has purged. Scanning exactly srt[k+1..] -- purged or not, since
+     * purges are unknown here -- is still a superset of Pass 3's set, so a seed
+     * this guard passes is one Pass 3 also finds no interferer for; scanning the
+     * later (lower-priority) seeds too only declined deferrals Pass 3 purges. */
+    for (int v = k + 1; v < c->n; ++v) {
+        const mem_seed_t *u = &c->seeds[(uint32_t)srt[v]];
         if (u->len < s->len * .95) continue;
         if (s->qbeg <= u->qbeg && s->qbeg + s->len - u->qbeg >= s->len >> 2 &&
             u->qbeg - s->qbeg != u->rbeg - s->rbeg) return 0;
@@ -9397,7 +9403,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                  * is already in place at this point. */
                 if (two_wave) {
                     int _container_si = -1;
-                    if (mem_seed_ext_redundant(c, (uint32_t)srt[k], &_container_si)) {
+                    if (mem_seed_ext_redundant(c, (uint32_t)srt[k], srt, k, &_container_si)) {
                         ks_pending.push_back(
                             PendingSeed{ l, j, (int)(uint32_t)srt[k], _container_si,
                                          rmax[0], rmax[1], chain_band });
