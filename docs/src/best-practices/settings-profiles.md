@@ -302,35 +302,38 @@ defaults are unchanged.
 
 ## Contained-seed extension skip (on by default; opt-out `--keep-contained-ext`)
 
-By default `bwa-mem3 mem` skips banded Smith–Waterman extension of a seed that is **strictly
-contained** (same diagonal, query subinterval) in a longer seed of the same chain. The longest seed
-on a diagonal is always extended, and its alignment usually covers the contained seed's region, in
-which case the contained seed's own alignment is purged after extension anyway (the post-extension
-containment purge). Rather than predicting that outcome before extension, the aligner **defers** the
-contained seed past the main extension batch: once its container has real post-extension
-coordinates, the same containment test the purge uses is run against them, and only a seed it
-confirms has its banded-SW pair skipped. A seed it does not confirm is extended in a second batch.
-The seed set is unchanged either way (the seed stays in the chain, so seed coverage and MAPQ are
-untouched).
+By default `bwa-mem3 mem` skips banded Smith–Waterman extension of a seed whose alignment the
+post-extension containment purge would discard anyway. A seed on the diagonal of an earlier seed of
+its chain (the pieces of one alignment split by mismatches, and the shorter re-seeded copies inside a
+long seed) is usually covered by that earlier seed's alignment, so rather than predicting the purge's
+outcome before extension, the aligner **holds such seeds back** past the main extension batch. The
+purge then runs unchanged and discards most held-back seeds without their ever being extended; when
+it is about to keep one, it pauses that read, and the read's remaining held-back seeds are extended
+in one second batch (the purge may still discard some of them). The seed set is unchanged either way
+(the seed stays in the chain, so seed coverage and MAPQ are untouched).
 
 **Zero accuracy cost: it is byte-identical to the reference extension path on all read lengths,
-`--meth` included.** Because the skip decision is made on real post-extension coordinates and the
-test is scoring-independent, the output is bit-for-bit identical to a run with the skip disabled —
-verified (records + header + count) on WGS 5M PE, WES 5M PE, a 5M-pair targeted panel, a 5M-pair
+`--meth` included.** Because a seed is skipped only when the purge's own test, on the alignments it
+has kept, discards it, the output is bit-for-bit identical to a run with the skip disabled. The
+two-wave deferral this default replaced (still selectable with `BWA3_EXT_STAGED=0`) was verified
+(records + header + count) on WGS 5M PE, WES 5M PE, a 5M-pair targeted panel, a 5M-pair
 `--meth` (EM-seq) slice, and kilobase-scale PacBio HiFi reads (where a pre-extension prediction
 demonstrably is not identical: it drops supplementary alignments and occasionally degrades a
 primary). That is why it is the default rather than a recommended lever.
 
-**Alignment CPU drops ~1–3% relative to the reference path** (measured on AWS Graviton4
-(`c8g.8xlarge`, arm64, NEON SIMD tier), clang-19: −2.9% user-CPU on a 5M-pair WGS slice, −1.4% on a
-5M-pair WES slice, and −1.6% on a 5M-pair `--meth` slice, all byte-identical; the win tracks how many
-contained seeds a dataset produces).
+**The two-wave deferral this default replaced cut alignment CPU ~1–3% relative to the reference
+path** (AWS Graviton4 (`c8g.8xlarge`, arm64, NEON SIMD tier), clang-19: −2.9% user-CPU on a 5M-pair
+WGS slice, −1.4% on a 5M-pair WES slice, and −1.6% on a 5M-pair `--meth` slice, all byte-identical;
+the win tracks how many contained seeds a dataset produces). The staged extension was timed only
+against the two-wave deferral; its numbers, with the workload, hosts, tiers and run conditions, are in
+the [`mem` reference](../cli/mem.md#--keep-contained-ext--opt-out-of-the-contained-seed-extension-skip).
 
 `--keep-contained-ext` opts out and runs the reference extension path (every seed extended in the
-main batch, no deferral). Output is unchanged; the run is only slower. It exists as an escape hatch
+main batch, no deferral). Output is unchanged; it only adds extension work. It exists as an escape hatch
 and as a bit-exact A/B handle against binaries that predate the default. It also works under
-`--compat`, which otherwise keeps the skip (the byte-identity is proven, and the extension driver
-enforces the proof's envelope, a non-negative `-A`; see the `mem` reference).
+`--compat`, which otherwise keeps the skip (the staged extension is byte-identical by construction;
+the two-wave deferral under `BWA3_EXT_STAGED=0` is proven, and the extension driver enforces that
+proof's envelope, a non-negative `-A`; see the `mem` reference).
 
 The former opt-in spelling `--skip-contained-ext` is deprecated: it still parses, is a no-op, and
 prints a one-line notice pointing at `--keep-contained-ext`.
