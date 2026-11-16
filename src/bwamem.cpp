@@ -4431,45 +4431,6 @@ int mem_kernel2_core(FMI_search *fmi,
     printf_(VER, "9. Done mem_chain2aln...\n\n");
     tprof[MEM_ALN2][tid] += __rdtsc() - tim;
 
-    // tim = __rdtsc();
-    for (int l=0; l<nseq; l++) {
-        mem_chain_v *chain = &chain_ar[l];
-        for (int i = 0; i < chain->n; ++i)
-        {
-            mem_chain_t chn = chain->a[i];
-            // CHN-16: dead tprof[PE11]/[PE12] false-sharing counters removed
-            if (chn.m > SEEDS_PER_CHAIN)
-                free(chn.seeds);
-        }
-        free(chain_ar[l].a);
-
-        /* mem_chain2aln_across_reads_V2 parks a back-pointer to the originating
-         * chain on every alnreg (a->c) and walks a->c->seeds to compute
-         * a->seedcov. Every one of those reads happens above, inside that
-         * function; nothing downstream of this point touches a->c. The chain it
-         * points at has just been freed, and its seeds lived in this thread's
-         * seed_scratch window -- which the very next work item on this thread
-         * will overwrite. Clear the pointer so a future reader gets a null
-         * dereference instead of silently-recycled seeds. The seedcov walk itself
-         * runs only when mem_want_seedcov(opt) holds (the legacy MAPQ model,
-         * -Q 0 or negative). */
-        for (int i2 = 0; i2 < (int) regs[l].n; ++i2)
-            regs[l].a[i2].c = NULL;
-    }
-
-    int m = 0;
-    for (int l=0; l<nseq; l++)
-    {
-        mem_alnreg_t *a = regs[l].a;
-        int n = regs[l].n;
-        for (i = 0, m = 0; i < n; ++i) // exclude identical hits
-            if (a[i].qe > a[i].qb) {
-                if (m != i) a[m++] = a[i];
-                else ++m;
-            }
-        regs[l].n = m;
-    }
-
     /* D3 (--meth, PR-4): the colinear alnreg merge in mem_sort_dedup_patch
      * recomputes p->score/p->truesc (feeds selection + MAPQ), so it must use the
      * ORIGINAL read + per-read OT/OB matrix like extension. Under directional
@@ -4479,7 +4440,46 @@ int mem_kernel2_core(FMI_search *fmi,
      * reusable scratch buffer (same orientation as seq, per bwa.h). */
     uint8_t *dd_qbuf = NULL;
     int      dd_qbuf_cap = 0;
+    /* One pass per read: free its chains, clear the alnregs' chain back-pointers, drop the
+     * empty (purged) alnregs, then dedup/patch, ALT flags and the PE shrink below. Every step
+     * reads and writes only read l's own chains and alnregs, so doing them read by read gives
+     * the same arrays as doing each step over the whole batch, with each read's alnregs still in
+     * cache from one step to the next. */
     for (int l=0; l<nseq; l++) {
+        {
+            mem_chain_v *chain = &chain_ar[l];
+            for (int i = 0; i < chain->n; ++i)
+            {
+                mem_chain_t chn = chain->a[i];
+                // CHN-16: dead tprof[PE11]/[PE12] false-sharing counters removed
+                if (chn.m > SEEDS_PER_CHAIN)
+                    free(chn.seeds);
+            }
+            free(chain_ar[l].a);
+
+            /* mem_chain2aln_across_reads_V2 parks a back-pointer to the originating
+             * chain on every alnreg (a->c) and walks a->c->seeds to compute
+             * a->seedcov. Every one of those reads happens above, inside that
+             * function; nothing downstream of this point touches a->c. The chain it
+             * points at has just been freed, and its seeds lived in this thread's
+             * seed_scratch window -- which the very next work item on this thread
+             * will overwrite. Clear the pointer so a future reader gets a null
+             * dereference instead of silently-recycled seeds. The seedcov walk itself
+             * runs only when mem_want_seedcov(opt) holds (the legacy MAPQ model,
+             * -Q 0 or negative). Cleared in the same pass that drops the empty
+             * (identical, purged) alnregs. */
+            mem_alnreg_t *ea = regs[l].a;
+            const int en = (int) regs[l].n;
+            int em = 0;
+            for (int i2 = 0; i2 < en; ++i2) { // exclude identical hits
+                ea[i2].c = NULL;
+                if (ea[i2].qe > ea[i2].qb) {
+                    if (em != i2) ea[em++] = ea[i2];
+                    else ++em;
+                }
+            }
+            regs[l].n = em;
+        }
         uint8_t      *dd_query = (uint8_t*) seq_[l].seq;
         const int8_t *dd_mat   = opt->mat;
         if (opt->meth_mode && seq_[l].meth_orig_seq != NULL) {
