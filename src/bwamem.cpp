@@ -9419,7 +9419,12 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 
             if (c->n == 0) continue;
 
-            /* The next chain's window, while this one is built. */
+            /* The next chain's window, while this one is built. Reading the next
+             * chain's first seed to place that hint is itself a load, so the
+             * seed line of the chain after it is hinted here too: by the time
+             * the window hint for that chain is placed, its seed is cached. */
+            if (j + 2 < chn->n && chn->a[j + 2].n > 0)
+                __builtin_prefetch((const void *) chn->a[j + 2].seeds, 0, 3);
             if (j + 1 < chn->n) prefetch_chain_window(&chn->a[j + 1], l_query);
             _mm_prefetch((const char*) (srtgg + spos + 64), _MM_HINT_NTA);
             _mm_prefetch((const char*) (lim_g), _MM_HINT_NTA);
@@ -10484,6 +10489,15 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
             /* Resolve every pending seed of this (l,j) group. */
             for (; pi < ks_pending.size()
                    && ks_pending[pi].l == gl && ks_pending[pi].j == gj; ++pi) {
+                /* Pass 2 has run since these seeds were last read, so hint the
+                 * next pending seed's lines (its seed and its container seed, in
+                 * whichever group) while this one is judged. Hints only. */
+                if (pi + 1 < ks_pending.size()) {
+                    const PendingSeed &nx = ks_pending[pi + 1];
+                    const mem_chain_t *nc = &chain_ar[nx.l].a[nx.j];
+                    __builtin_prefetch((const void *) &nc->seeds[nx.seed_idx], 0, 3);
+                    __builtin_prefetch((const void *) &nc->seeds[nx.container_si], 0, 3);
+                }
                 const mem_seed_t *ps = &gc->seeds[ks_pending[pi].seed_idx];
                 mem_alnreg_t *pa = &gav->a[ps->aln];
                 const mem_seed_t *pc = &gc->seeds[ks_pending[pi].container_si];
