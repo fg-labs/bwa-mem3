@@ -10,6 +10,8 @@
  * test/unit/test_bandedswa_compact.cpp compares the two field by field. */
 #if ((!__AVX512BW__) && (__AVX2__))
 
+#include <algorithm>
+
 #include "bsw_compact.h"
 
 static_assert(SIMD_WIDTH8 == 32, "bandedSWA_compact256.inc: Bsw8CVec256 holds 32 lanes");
@@ -108,6 +110,15 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
     const int o_del8 = (uint8_t) (int8_t) this->o_del, e_del8 = (uint8_t) (int8_t) this->e_del;
     /* band-edge write: byte penalties, as the seed row's set1_epi8 / subs_epu8 uses them */
     const int oe_ins8 = (uint8_t) (this->o_ins + this->e_ins), e_ins8 = (uint8_t) this->e_ins;
+
+    /* The exact lane stop (see bsw8_exact_stop_neon in bandedSWA_compact.inc for the bound): the
+     * largest cell score any of the kernel's tables can add. */
+    bool xs_on = bsw_exact_stop_enabled();
+    int xmaxsc = std::max((int) this->w_match, (int) this->w_ambig);
+    for (int q = 0; q < 16; q++) xmaxsc = std::max(xmaxsc, std::max((int) bsw_pmat_bytes_[q], (int) bsw_amat_bytes_[q]));
+    if (CPG) xmaxsc = std::max(xmaxsc, (int) this->cpg_val_);
+    if (xmaxsc < 0) xmaxsc = 0;
+    if (xmaxsc > 127) xs_on = false;
 
     uint64_t live[BSW_COMPACT_GROUPS_MAX];
     uint8_t active[BSW_COMPACT_GROUPS_MAX];
@@ -483,6 +494,71 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                 }
                 index256 = _mm256_add_epi8(index256, two256);
                 tail256 = _mm256_min_epi8(index256, qlen_off256);
+            }
+            /* The exact lane stop, in int32 lanes (the bound of bsw8_exact_stop_neon in
+             * bandedSWA_compact.inc). The narrowed head is at most the lane's first nonzero
+             * column, so c0 = i + head is a valid lower bound for it. Candidates: live lanes whose
+             * row max is below their running max (B >= the row max, and B <= max is needed). */
+            if (xs_on) {
+                const __m256i cand8 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_max_epu8(maxRS1, maxScore256), maxRS1),
+                                                          exit0);
+                if (!_mm256_testz_si256(cand8, cand8)) {
+                    int8_t c_a[SIMD_WIDTH8] __attribute((aligned(32))), rm_a[SIMD_WIDTH8] __attribute((aligned(32)));
+                    int8_t ms_a[SIMD_WIDTH8] __attribute((aligned(32))), hd_a[SIMD_WIDTH8] __attribute((aligned(32)));
+                    int8_t me_a[SIMD_WIDTH8] __attribute((aligned(32)));
+                    _mm256_store_si256((__m256i *) c_a, cand8);
+                    _mm256_store_si256((__m256i *) rm_a, maxRS1);
+                    _mm256_store_si256((__m256i *) ms_a, maxScore256);
+                    _mm256_store_si256((__m256i *) hd_a, head256);
+                    _mm256_store_si256((__m256i *) me_a, maxend256);
+                    long sub = (long) o_del8 + (long) (i + 1) * e_del8;
+                    if (sub > 255) sub = 255;
+                    const __m256i z = _mm256_setzero_si256(), one = _mm256_set1_epi32(1);
+                    const __m256i vi = _mm256_set1_epi32(i), vip1 = _mm256_set1_epi32(i + 1);
+                    const __m256i sc = _mm256_set1_epi32(xmaxsc), subv = _mm256_set1_epi32((int) sub);
+                    const __m256i oev = _mm256_set1_epi32(oe_ins8), ev = _mm256_set1_epi32(e_ins8);
+                    uint32_t stop_bits = 0;
+                    for (int g = 0; g < SIMD_WIDTH8 / 8; g++) {
+                        const int base = g * 8;
+                        const __m256i cg  = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(c_a + base)));
+                        if (_mm256_testz_si256(cg, cg)) continue;
+                        const __m256i rm  = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(rm_a + base)));
+                        const __m256i ms  = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(ms_a + base)));
+                        const __m256i hd  = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(hd_a + base)));
+                        const __m256i me  = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(me_a + base)));
+                        const __m256i h0v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(V.h0 + base)));
+                        const __m256i tl  = _mm256_loadu_si256((const __m256i *)(V.tlenw + base));
+                        const __m256i ql  = _mm256_loadu_si256((const __m256i *)(V.qlenw + base));
+                        const __m256i gb  = _mm256_loadu_si256((const __m256i *)(gbest_abs + base));
+                        const __m256i rows = _mm256_sub_epi32(tl, vip1);
+                        /* nonzero cells of row i, from column c0 on */
+                        const __m256i c0 = _mm256_add_epi32(hd, vi);
+                        __m256i st = _mm256_max_epi32(_mm256_min_epi32(rows, _mm256_sub_epi32(ql, c0)), z);
+                        __m256i B = _mm256_add_epi32(rm, _mm256_mullo_epi32(st, sc));
+                        /* the column -1 seed */
+                        const __m256i s1 = _mm256_max_epi32(_mm256_sub_epi32(h0v, subv), z);
+                        st = _mm256_max_epi32(_mm256_min_epi32(rows, ql), z);
+                        B = _mm256_blendv_epi8(B, _mm256_max_epi32(B, _mm256_add_epi32(s1, _mm256_mullo_epi32(st, sc))),
+                                               _mm256_cmpgt_epi32(s1, z));
+                        /* the never-computed seed row, from column clo = i + maxend - 1 on */
+                        const __m256i clo = _mm256_max_epi32(_mm256_add_epi32(me, _mm256_sub_epi32(vi, one)), one);
+                        const __m256i s2 = _mm256_max_epi32(_mm256_sub_epi32(_mm256_sub_epi32(h0v, oev),
+                                                            _mm256_mullo_epi32(_mm256_sub_epi32(clo, one), ev)), z);
+                        st = _mm256_max_epi32(_mm256_min_epi32(rows, _mm256_add_epi32(_mm256_sub_epi32(ql, clo), one)), z);
+                        B = _mm256_blendv_epi8(B, _mm256_max_epi32(B, _mm256_add_epi32(s2, _mm256_mullo_epi32(st, sc))),
+                                               _mm256_cmpgt_epi32(s2, z));
+                        const __m256i stop = _mm256_and_si256(_mm256_and_si256(cg, _mm256_cmpgt_epi32(gb, B)),
+                                                              _mm256_xor_si256(_mm256_cmpgt_epi32(B, ms),
+                                                                               _mm256_set1_epi32(-1)));
+                        stop_bits |= (uint32_t) _mm256_movemask_ps(_mm256_castsi256_ps(stop)) << base;
+                    }
+                    if (stop_bits) {
+                        int8_t s_a[SIMD_WIDTH8] __attribute((aligned(32)));
+                        for (int l = 0; l < SIMD_WIDTH8; l++) s_a[l] = (stop_bits >> l) & 1 ? (int8_t) 0xFF : 0;
+                        exit0 = _mm256_andnot_si256(_mm256_load_si256((const __m256i *) s_a), exit0);
+                        compact_counts_.xstops += (uint64_t) __builtin_popcount(stop_bits);
+                    }
+                }
             }
             maxend256 = _mm256_subs_epi8(maxend256, one256);   /* frame shift, saturating */
             head256 = _mm256_sub_epi8(head256, one256);

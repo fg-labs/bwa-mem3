@@ -60,6 +60,72 @@ struct Bsw8CBuf {
  * be allocated and faulted in again each time. */
 static thread_local Bsw8CBuf g_bsw8c_buf;
 
+/* Exact lane stop. At the end of row i every cell of a later row descends, through match /
+ * mismatch steps worth at most xmaxsc each and gap steps that only cost (zero cells are dead
+ * ends: extension never restarts), from one of:
+ *   - a nonzero cell of row i, at most the row max rm, from column c0 = i + first on, so with at
+ *     most min(tlen - 1 - i, qlen - c0) diagonal steps left;
+ *   - the column -1 seed, at most h0 - o_del - (i + 1) e_del from row i on, with at most
+ *     min(tlen - 1 - i, qlen) diagonal steps;
+ *   - the never-computed seed row (h0 - oe_ins - (c - 1) e_ins at column c), right of the lane's
+ *     furthest computed column, so at column c_lo = i + maxend - 1 or beyond (two columns of
+ *     slack), with at most min(tlen - 1 - i, qlen - c_lo + 1) diagonal steps.
+ * (Computed cells right of the band are zero: the band only leaves zero cells behind.) So every
+ * later cell scores at most B, the largest of those three bounds. maxScore moves only on a strict
+ * increase and the query-end capture (gscore, gtle) on >=, so once B <= maxScore and B < gscore
+ * none of the six result fields can change again, and the lane can stop: the same fields, fewer
+ * rows. Returns 0xFF on the candidate lanes (cand) that may stop. All terms in int16: steps are
+ * clamped to [0, 255] and xmaxsc to <= 127 (the caller disables the stop otherwise), so B stays
+ * under 255 + 255 * 127. The step clamp is not exact (an 8-bit query can be up to 1087 bases long,
+ * so a lane can have more than 255 diagonal steps left) and it is still safe, because it can only
+ * bite where the stop cannot fire: there the bound is at least 255 * xmaxsc >= 255 (with xmaxsc
+ * 0 the steps do not enter B at all), and gscore is at most 255 (an 8-bit score), so B < gscore
+ * fails and the lane runs on. The other clamps (sub and the seed row's gap count, to 255) only
+ * raise B. */
+struct Bsw8XStop { int on, maxsc, o_del8, e_del8, oe_ins8, e_ins8; };
+static inline uint8x16_t bsw8_exact_stop_neon(uint8x16_t cand, uint8x16_t rm, uint8x16_t ms,
+                                              uint8x16_t gb, int8x16_t first_rel, int8x16_t maxend_rel,
+                                              uint8x16_t h0, const int32_t *tlen, const int32_t *qlen,
+                                              int i, const Bsw8XStop &k)
+{
+    long sub = (long) k.o_del8 + (long) (i + 1) * k.e_del8;
+    if (sub > 255) sub = 255;
+    const int16x8_t zero = vdupq_n_s16(0), c255 = vdupq_n_s16(255), one = vdupq_n_s16(1);
+    const int16x8_t ip1 = vdupq_n_s16((int16_t) (i + 1)), iv = vdupq_n_s16((int16_t) i);
+    const int16x8_t sc = vdupq_n_s16((int16_t) k.maxsc), subv = vdupq_n_s16((int16_t) sub);
+    const uint16x8_t oe_ins = vdupq_n_u16((uint16_t) k.oe_ins8), e_ins = vdupq_n_u16((uint16_t) k.e_ins8);
+    uint16x8_t res[2];
+    for (int h = 0; h < 2; h++) {
+        const int16x8_t tl = vcombine_s16(vmovn_s32(vld1q_s32(tlen + 8 * h)), vmovn_s32(vld1q_s32(tlen + 8 * h + 4)));
+        const int16x8_t ql = vcombine_s16(vmovn_s32(vld1q_s32(qlen + 8 * h)), vmovn_s32(vld1q_s32(qlen + 8 * h + 4)));
+        const uint8x8_t rm8 = h ? vget_high_u8(rm) : vget_low_u8(rm);
+        const uint8x8_t ms8 = h ? vget_high_u8(ms) : vget_low_u8(ms);
+        const uint8x8_t gb8 = h ? vget_high_u8(gb) : vget_low_u8(gb);
+        const uint8x8_t h08 = h ? vget_high_u8(h0) : vget_low_u8(h0);
+        const int8x8_t fr8 = h ? vget_high_s8(first_rel) : vget_low_s8(first_rel);
+        const int8x8_t me8 = h ? vget_high_s8(maxend_rel) : vget_low_s8(maxend_rel);
+        const int16x8_t rows = vsubq_s16(tl, ip1);
+        const int16x8_t h0s = vreinterpretq_s16_u16(vmovl_u8(h08));
+        /* nonzero cells of row i */
+        const int16x8_t c0 = vaddq_s16(vmovl_s8(fr8), iv);
+        int16x8_t st = vminq_s16(vmaxq_s16(vminq_s16(rows, vsubq_s16(ql, c0)), zero), c255);
+        int16x8_t B = vmlaq_s16(vreinterpretq_s16_u16(vmovl_u8(rm8)), st, sc);
+        /* the column -1 seed */
+        const int16x8_t s1 = vmaxq_s16(vsubq_s16(h0s, subv), zero);
+        st = vminq_s16(vmaxq_s16(vminq_s16(rows, ql), zero), c255);
+        B = vbslq_s16(vcgtzq_s16(s1), vmaxq_s16(B, vmlaq_s16(s1, st, sc)), B);
+        /* the never-computed seed row */
+        const int16x8_t clo = vmaxq_s16(vaddq_s16(vmovl_s8(me8), vsubq_s16(iv, one)), one);
+        const uint16x8_t kk = vreinterpretq_u16_s16(vminq_s16(vsubq_s16(clo, one), c255));
+        const int16x8_t s2 = vreinterpretq_s16_u16(vqsubq_u16(vqsubq_u16(vmovl_u8(h08), oe_ins), vmulq_u16(kk, e_ins)));
+        st = vminq_s16(vmaxq_s16(vminq_s16(rows, vaddq_s16(vsubq_s16(ql, clo), one)), zero), c255);
+        B = vbslq_s16(vcgtzq_s16(s2), vmaxq_s16(B, vmlaq_s16(s2, st, sc)), B);
+        res[h] = vandq_u16(vcleq_s16(B, vreinterpretq_s16_u16(vmovl_u8(ms8))),
+                           vcltq_s16(B, vreinterpretq_s16_u16(vmovl_u8(gb8))));
+    }
+    return vandq_u8(cand, vcombine_u8(vmovn_u16(res[0]), vmovn_u16(res[1])));
+}
+
 static inline uint32_t bsw8c_lane_mask(__m128i m)
 {
     static const uint8_t bits[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
@@ -145,6 +211,16 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
     const __m128i zgate128 = _mm_set1_epi8((int8_t) (zdrop < 255 ? zdrop : 255));
     /* band-edge write: byte penalties, as the seed row's set1_epi8 / subs_epu8 uses them */
     const int oe_ins8 = (uint8_t) (this->o_ins + this->e_ins), e_ins8 = (uint8_t) this->e_ins;
+
+    /* the exact lane stop (bsw8_exact_stop_neon): the largest cell score any table can add */
+    Bsw8XStop xs = {bsw_exact_stop_enabled() ? 1 : 0, 0, o_del8, e_del8, oe_ins8, e_ins8};
+    {
+        int mx = std::max((int) this->w_match, (int) this->w_ambig);
+        for (int q = 0; q < 16; q++) mx = std::max(mx, std::max((int) bsw_pmat_bytes_[q], (int) bsw_amat_bytes_[q]));
+        if (CPG) mx = std::max(mx, (int) this->cpg_val_);
+        xs.maxsc = mx < 0 ? 0 : mx;
+        if (xs.maxsc > 127) xs.on = 0;
+    }
 
     uint64_t live[BSW_COMPACT_GROUPS_MAX];
     uint8_t active[BSW_COMPACT_GROUPS_MAX];
@@ -443,6 +519,21 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                  * cell loops (BSW8_NF_TRACK) */
                 const __m128i first128 = _mm_add_epi8(_mm_set1_epi8(end - i), nf_acc128);
                 const __m128i last128  = nf_last128;
+                if (xs.on) {   /* the exact lane stop: candidates have a gscore above the row max */
+                    const uint8x16_t gb = vld1q_u8(gbest8);
+                    const uint8x16_t rm = vreinterpretq_u8_m128i(maxRS1);
+                    const uint8x16_t cand = vandq_u8(vandq_u8(vreinterpretq_u8_m128i(exit0), vld1q_u8(gset8)),
+                                                     vcltq_u8(rm, gb));
+                    if (vmaxvq_u8(cand)) {
+                        const uint8x16_t stop = bsw8_exact_stop_neon(
+                            cand, rm, vreinterpretq_u8_m128i(maxScore128), gb,
+                            vreinterpretq_s8_m128i(first128), vreinterpretq_s8_m128i(maxend128),
+                            vld1q_u8(V.h0), V.tlenw, V.qlenw, i, xs);
+                        exit0 = _mm_andnot_si128(vreinterpretq_m128i_u8(stop), exit0);
+                        compact_counts_.xstops += bsw_early_stops(bsw8c_lane_mask(vreinterpretq_m128i_u8(stop)),
+                                                                  V.mlenw, i);
+                    }
+                }
                 const int minfirst = hmin_epi8(first128);
                 if (minfirst > beg - i) V.nbeg = i + minfirst - 1;
                 const int l = i + hmax_epi8(last128);

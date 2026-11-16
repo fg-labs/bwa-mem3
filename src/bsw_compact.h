@@ -73,4 +73,32 @@ static inline int bsw_compact_plan(uint64_t *live, uint8_t *active, int nv, int 
     return nm;
 }
 
+/* Whether the 8-bit lane-compaction drivers stop a lane as soon as none of its six result fields
+ * can change again (the exact lane stop; results are unchanged either way). On unless the
+ * environment sets BWA3_BSW_EXACT_STOP to a value starting with '0' (rescue_env_on). Read once
+ * per kernel tier: static inline, since bandedSWA.cpp is compiled once per tier with that tier's
+ * ISA flags, and a shared (external) inline copy would be one arbitrary tier's code for all of
+ * them. Every copy reads the same environment. Here rather than in bandedSWA.h so the rescue
+ * knob readers stay out of the kernel interface header; only the drivers and their test use it. */
+#include "rescue_env.h"   /* rescue_env_on: the env knob reader */
+
+static inline bool bsw_exact_stop_enabled()
+{
+    static const bool on = rescue_env_on("BWA3_BSW_EXACT_STOP");
+    return on;
+}
+
+/* How many of the lanes the exact lane stop clears at row i (bit l of stop_bits: lane l of the
+ * vector) count as early stops (BswCompactCounts::xstops): those with a target row still to run.
+ * A lane's last row is mlen - 1 (mlenw[l], min(qlen + band, tlen)), after which its length exit
+ * fires; a lane stopped there would have ended anyway, so the drivers clear it like any other
+ * stopped lane but do not count it. */
+static inline uint64_t bsw_early_stops(uint64_t stop_bits, const int32_t *mlenw, int i)
+{
+    uint64_t n = 0;
+    for (; stop_bits; stop_bits &= stop_bits - 1)
+        n += i + 1 < mlenw[__builtin_ctzll(stop_bits)];
+    return n;
+}
+
 #endif
