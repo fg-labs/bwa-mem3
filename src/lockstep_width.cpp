@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <mutex>
 #include "lockstep_width_internal.h"
+#include "rescue_env.h"   /* bwa3_env_pin01_parse */
 #include "simd_dispatch.h"  /* bwa3_host_cpu_identity */
 
 /* ---- host-tuned default widths (policy and measurements: lockstep_width.h) - */
@@ -333,10 +334,7 @@ void bwa3_init_bwtseed_lockstep_width(void) {
 }
 
 int32_t bwa3_bwtseed_lockstep_parse_env(const char *env) {
-    if (env == NULL || env[0] == '\0') return -1;  /* unset/empty: the compiled default */
-    if (strcmp(env, "0") == 0) return 0;
-    if (strcmp(env, "1") == 0) return 1;
-    return -2;                                     /* invalid: report, then the default */
+    return bwa3_env_pin01_parse(env);   /* -1 unset/empty: the compiled default; -2 invalid: report */
 }
 
 void bwa3_init_bwtseed_lockstep(void) {
@@ -363,17 +361,11 @@ int32_t g_bwtseed_bwd_start = 0;
 static int s_bwtseed_bwd_start_pinned = 0;
 
 int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env) {
-    if (env == NULL || env[0] == '\0') return -1;  /* unset/empty: the host default */
-    if (strcmp(env, "0") == 0) return 0;
-    if (strcmp(env, "1") == 0) return 1;
-    return -2;                                     /* invalid: report, then the host default */
+    return bwa3_env_pin01_parse(env);   /* -1 unset/empty: the host default; -2 invalid: report */
 }
 
 int32_t bwa3_meth_s1_text_parse_env(const char *env) {
-    if (env == NULL || env[0] == '\0') return -1;  /* unset/empty: the default (on) */
-    if (strcmp(env, "0") == 0) return 0;
-    if (strcmp(env, "1") == 0) return 1;
-    return -2;                                     /* invalid: report, then the default */
+    return bwa3_env_pin01_parse(env);   /* -1 unset/empty: the default (on); -2 invalid: report */
 }
 
 int32_t bwa3_bwtseed_bwd_start_host_default(int is_apple, int is_intel, int is_amd,

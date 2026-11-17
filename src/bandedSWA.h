@@ -389,9 +389,27 @@ struct BswScoreDomainCounts {
  * overrides for these pure-virtual methods. If that build is ever needed,
  * either tighten the guards on these decls to match the cpp side, or
  * provide scalar wrappers. */
+/* A kernel object's DP scratch slab: `bytes` bytes at `base` (64-byte aligned), or {NULL, 0} for
+ * an object that has none to lend. */
+struct BswScratch {
+    void *base;
+    size_t bytes;
+    BswScratch() : base(nullptr), bytes(0) {}
+    BswScratch(void *base_, size_t bytes_) : base(base_), bytes(bytes_) {}
+};
+
 class IBandedPairWiseSW {
 public:
     virtual ~IBandedPairWiseSW() = default;
+
+    /* The scratch slab this object runs its getScores8 / getScores16 calls in, for a second
+     * kernel object to run in too (make_bsw_kernel_m_scratch; BswSmallNarrow does this for the
+     * AVX2 kernel in the AVX-512BW one's slab, the only pair that shares). No result of a call
+     * depends on what the slab held when the call started: it comes from the allocator
+     * uninitialised, and test_bsw_small_narrow.cpp overwrites it between calls of that pair. Two
+     * objects may use one slab only if their calls never overlap in time and the lender outlives
+     * the borrower. {NULL, 0} (the default) when the object has no slab to lend. */
+    virtual BswScratch scratch() const { return BswScratch(); }
 
     virtual int scalarBandedSWA(int qlen, const uint8_t *query, int tlen,
                                 const uint8_t *target, int32_t w,
@@ -573,6 +591,12 @@ extern "C" IBandedPairWiseSW *make_bsw_kernel_m_avx2(int, int, int, int, int, in
                                                      const int8_t*, int8_t, int8_t, int, int);
 extern "C" IBandedPairWiseSW *make_bsw_kernel_m_avx512bw(int, int, int, int, int, int,
                                                          const int8_t*, int8_t, int8_t, int, int);
+/* As make_bsw_kernel_m_avx2, run in a borrowed scratch slab when it is large enough (see
+ * BandedPairWiseSW's constructor). Only the AVX2 tier has a caller (BswSmallNarrow at the
+ * AVX-512BW tier); the symbol exists for every tier because the kernel TU is compiled per tier. */
+extern "C" IBandedPairWiseSW *make_bsw_kernel_m_scratch_avx2(int, int, int, int, int, int,
+                                                             const int8_t*, int8_t, int8_t, int, int,
+                                                             void*, size_t);
 extern "C" IBandedPairWiseSW *make_bsw_kernel_sse41(int, int, int, int, int, int,
                                                     const int8_t*, int8_t, int8_t, int);
 extern "C" IBandedPairWiseSW *make_bsw_kernel_sse42(int, int, int, int, int, int,
@@ -591,15 +615,23 @@ class BandedPairWiseSW final : public IBandedPairWiseSW {
 public:
     uint64_t SW_cells;
 
-    /* `m_` is the alphabet size of `mat_` (see make_banded_pair_wise_sw). */
+    /* `m_` is the alphabet size of `mat_` (see make_banded_pair_wise_sw).
+     *
+     * `borrowed` is another kernel object's scratch slab (IBandedPairWiseSW::scratch) to run
+     * in instead of allocating one. It is used only when it is 64-byte aligned and at least as
+     * large as the slab this object would allocate for `numThreads`; otherwise (and for the
+     * default {NULL, 0}) the object allocates and owns its own. The caller keeps a borrowed slab
+     * alive for this object's lifetime and never runs the two objects' calls at the same time. */
     BandedPairWiseSW(const int o_del, const int e_del, const int o_ins,
                      const int e_ins, const int zdrop,
                      const int end_bonus, const int8_t *mat_,
                      const int8_t w_match, const int8_t w_mismatch, int numThreads,
-                     int m_ = 5);
+                     int m_ = 5, BswScratch borrowed = BswScratch());
     ~BandedPairWiseSW();
 
-    // Owns dp_slab_ via raw pointer; copying or moving would alias the
+    BswScratch scratch() const override { return BswScratch(dp_slab_, dp_slab_bytes_); }
+
+    // Owns dp_slab_ via raw pointer (unless borrowed); copying or moving would alias the
     // allocation and double-free on destruction. Disable both.
     BandedPairWiseSW(const BandedPairWiseSW&)            = delete;
     BandedPairWiseSW& operator=(const BandedPairWiseSW&) = delete;
@@ -996,12 +1028,16 @@ private:
     // Single 64-byte-aligned slab backing F8_/H8_/H8__/F16_/H16_/H16__
     // and the per-thread SBT pre-pass scratch (sbt8_/sbt16_). The eight
     // member pointers above/below are views into this slab; the destructor
-    // frees only `dp_slab_`. sbt8_ / sbt16_ moved off the stack — the
+    // frees only `dp_slab_`, and only when this object allocated it
+    // (dp_slab_owned_; a borrowed slab belongs to the object that lent it).
+    // sbt8_ / sbt16_ moved off the stack — the
     // 16-bit variant (MAX_SEQ_LEN16 * SIMD_WIDTH16 * 2 bytes) is multi-MB
     // and was a stack-overflow risk on small-stack threads.
     int8_t  *sbt8_;
     int16_t *sbt16_;
     void *dp_slab_;
+    size_t dp_slab_bytes_;
+    bool dp_slab_owned_;
 
     // The CpG arm (set_meth_cpg): when cpg_ is set the wrappers run the kernels'
     // CPG = true instantiations, which score the one gated cell
