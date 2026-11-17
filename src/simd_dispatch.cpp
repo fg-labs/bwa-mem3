@@ -1,11 +1,14 @@
 // src/simd_dispatch.cpp
 #include "simd_dispatch.h"
+#include "kswv_small_narrow.h"
 #include "bsw_small_narrow.h"
 #include "rescue_env.h"   /* bwa3_env_pin01_parse */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <memory>
 #include <mutex>
+#include <array>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
 #define BWA3_HAVE_CPUID_H 1
@@ -561,6 +564,10 @@ std::unique_ptr<IBandedPairWiseSW> make_banded_pair_wise_sw(
     return std::unique_ptr<IBandedPairWiseSW>(raw);
 }
 
+/* KswvSmallNarrow (kswv_small_narrow.h): the AVX-512BW tier's kswv, with calls that fit one AVX2
+ * lane group sent to the AVX2 kernel; BWA3_RESCUE_KSWV_NARROW=0 keeps every call on the AVX-512BW
+ * kernel (bwa3_kswv_small_narrow_enabled). */
+
 /* Mat-aware factory (issue 173): routes through the per-tier _mat overloads so
  * the chosen tier's concrete kswv runs freed-cell detection in its ctor. */
 std::unique_ptr<Ikswv> make_kswv(
@@ -573,8 +580,31 @@ std::unique_ptr<Ikswv> make_kswv(
     Ikswv *raw;
     switch (g_tier) {
       case BWAMEM3_TIER_AVX512BW:
-        raw = make_kswv_kernel_avx512bw_mat(o_del, e_del, o_ins, e_ins, w_match, w_mismatch,
-                                            numThreads, maxRefLen, maxQerLen, mat25, meth_cpg); break;
+    {
+        if (!bwa3_kswv_small_narrow_enabled()) {
+            raw = make_kswv_kernel_avx512bw_mat(o_del, e_del, o_ins, e_ins, w_match, w_mismatch,
+                                                numThreads, maxRefLen, maxQerLen, mat25, meth_cpg);
+            break;
+        }
+        /* The AVX2 kernel is built on the first call small enough for it (KswvSmallNarrow). mat25
+         * is copied into the factory: the caller's matrix need not outlive this call. Under
+         * meth_cpg it is the 7-code matrix (stride KSWV_NARROW_MAT_M = METH_M, meth_model.h), so
+         * the whole 7x7 is copied: a 5x5 copy would hand the narrow kernel's cpg check bytes past
+         * the end of the copy. */
+        std::array<int8_t, KSWV_NARROW_MAT_M * KSWV_NARROW_MAT_M> m{};
+        const bool has_m = mat25 != nullptr;
+        if (has_m) memcpy(m.data(), mat25, meth_cpg ? m.size() : 5 * 5);
+        raw = new KswvSmallNarrow(
+            make_kswv_kernel_avx512bw_mat(o_del, e_del, o_ins, e_ins, w_match, w_mismatch,
+                                          numThreads, maxRefLen, maxQerLen, mat25, meth_cpg),
+            [=]() {
+                return make_kswv_kernel_avx2_mat(o_del, e_del, o_ins, e_ins, w_match, w_mismatch,
+                                                 numThreads, maxRefLen, maxQerLen,
+                                                 has_m ? m.data() : nullptr, meth_cpg);
+            },
+            KswvSmallNarrow::gaps16_fit(o_del, e_del, o_ins, e_ins));
+        break;
+    }
       case BWAMEM3_TIER_AVX2:
         raw = make_kswv_kernel_avx2_mat(o_del, e_del, o_ins, e_ins, w_match, w_mismatch,
                                         numThreads, maxRefLen, maxQerLen, mat25, meth_cpg); break;
@@ -953,6 +983,12 @@ extern "C" int bwa3_cpu_splits_512(int is_amd, uint32_t family)
 extern "C" int bwa3_bsw_small_narrow_parse_env(const char *env)
 {
     return bwa3_env_pin01_parse(env);
+}
+
+extern "C" int bwa3_kswv_small_narrow_enabled(void)
+{
+    static const int on = rescue_env_toggle(rescue_env_raw("BWA3_RESCUE_KSWV_NARROW"), 1);
+    return on;
 }
 
 extern "C" int bwa3_bsw_small_narrow_enabled(void)

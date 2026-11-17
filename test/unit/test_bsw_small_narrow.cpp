@@ -21,6 +21,7 @@
 #include "doctest/doctest.h"
 #include "bsw_small_narrow.h"
 #include "simd_dispatch.h"
+#include "rescue_env.h"   /* rescue_env_toggle */
 
 #include <cstring>
 #include <memory>
@@ -328,6 +329,15 @@ TEST_CASE("BandedPairWiseSW: a kernel borrows a scratch slab only when it fits a
     CHECK((reinterpret_cast<uintptr_t>(misaligned->scratch().base) & 63) == 0);
     /* A size without an address, or neither: it allocates its own. */
     CHECK(kernel_in(nullptr, need)->scratch().base != nullptr);
+}
+
+TEST_CASE("BWA3_RESCUE_KSWV_NARROW's grammar: on unless it starts with '0'"
+          * doctest::test_suite("unit/kswv")) {
+    /* bwa3_kswv_small_narrow_enabled reads it once as rescue_env_toggle(value, 1). */
+    CHECK(rescue_env_toggle(nullptr, 1) == 1);   // unset: on
+    CHECK(rescue_env_toggle("", 1) == 1);        // empty: on
+    for (const char *on : {"1", "2", "off", "no", " 0"}) CHECK(rescue_env_toggle(on, 1) == 1);
+    for (const char *off : {"0", "00", "0x"}) CHECK(rescue_env_toggle(off, 1) == 0);
 }
 
 #if HAVE_BSW_VECTOR_8_16 && (defined(__x86_64__) || defined(__i386__))

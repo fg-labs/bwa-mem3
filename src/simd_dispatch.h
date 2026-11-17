@@ -166,6 +166,18 @@ int bwa3_bsw_small_narrow_parse_env(const char *env);
  * consults it. */
 int bwa3_bsw_small_narrow_enabled(void);
 
+/* ---- AVX-512BW rescue small-call routing (KswvSmallNarrow) -------------------
+ *
+ * At the AVX-512BW tier make_kswv wraps the kswv kernel in KswvSmallNarrow, which
+ * sends a call of at most 32 8-bit (16 16-bit) pairs to the AVX2 kernel
+ * (kswv_small_narrow.h). Default on for every AVX-512BW host;
+ * BWA3_RESCUE_KSWV_NARROW=0 keeps every call on the AVX-512BW kernel. Results are
+ * identical either way; only the time differs. */
+
+/* BWA3_RESCUE_KSWV_NARROW, resolved once: off if it starts with '0', else on (unset
+ * or empty included; rescue_env_toggle). Only the AVX-512BW kswv factory consults it. */
+int bwa3_kswv_small_narrow_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif

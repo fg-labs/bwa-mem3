@@ -1508,7 +1508,21 @@ jobs:
               exit 1
             fi
             echo "::group::kernel suites at the $tier tier"
-            BWAMEM3_FORCE_TIER="$tier" ./test/bwa_mem3_tests_unit -ts=unit/kswv,unit/ksw_global2,unit/cigar
+            # BWA_REQUIRE_KSWV_AVX512=1: the AVX2-vs-AVX-512BW kswv agreement cases and the
+            # KswvSmallNarrow kernel cases (test_kswv_tier_agreement.cpp) must run here, not
+            # skip. unit/kswv_cpg runs the --meth-context cpg kswv cases: at the avx512bw tier
+            # make_kswv returns a KswvSmallNarrow, whose AVX2 kernel the other steps never
+            # build from a cpg matrix.
+            BWA_REQUIRE_KSWV_AVX512=1 BWAMEM3_FORCE_TIER="$tier" \
+              ./test/bwa_mem3_tests_unit -ts=unit/kswv,unit/kswv_cpg,unit/ksw_global2,unit/cigar
+            # BWA3_RESCUE_KSWV_NARROW=0: at the avx512bw tier make_kswv otherwise sends every
+            # call of at most 32 8-bit (16 16-bit) pairs to the AVX2 kernel, so the kswv
+            # cases' small calls (the capacity guard's included) would never reach the
+            # AVX-512BW kernel. Inert at the avx2 tier.
+            if [ "$tier" = avx512bw ]; then
+              BWAMEM3_FORCE_TIER="$tier" BWA3_RESCUE_KSWV_NARROW=0 \
+                ./test/bwa_mem3_tests_unit -ts=unit/kswv,unit/kswv_cpg
+            fi
             # BWA3_BSW_SMALL_NARROW=0: on AMD family 0x19 (Zen 4) the AVX-512BW
             # factory otherwise sends the case's 1- and 64-pair calls to the AVX2
             # kernel; pinned off, every call runs the forced tier's own kernel.

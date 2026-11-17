@@ -15,9 +15,14 @@
 // present in all six rescue wrappers -- NEON/AVX2/AVX-512BW x 8-bit/16-bit).
 // It constructs a kswv with a deliberately tiny capacity and a pair far larger
 // than it, drives getScores16, and requires the process to die on SIGABRT
-// rather than run into the pack. A positive control with adequate capacity
-// must instead complete cleanly, proving the death is the guard and not the
-// harness setup.
+// with the guard's message on stderr rather than run into the pack. A
+// positive control with adequate capacity must instead complete cleanly,
+// proving the death is the guard and not the harness setup.
+//
+// At the AVX-512BW tier make_kswv returns a KswvSmallNarrow, which sends this
+// one-pair call to the AVX2 wrapper. CI's forced-tier kernel suites therefore
+// also run at the avx512bw tier with BWA3_RESCUE_KSWV_NARROW=0, which keeps the
+// call on the AVX-512BW wrapper, so its guard is exercised too.
 //
 // Forked like test/unit/test_xassert_macro.cpp: the child restores the default
 // SIGABRT disposition and silences stderr/core dumps, so the parent can read
@@ -26,6 +31,7 @@
 #include <csignal>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -38,6 +44,7 @@
 #include "scoring.h"
 #include "seqpair.h"
 #include "seqpair_batch.h"
+#include "temp_dir.h"
 
 #if BWA_TESTS_HAVE_KSWV
 
@@ -108,11 +115,18 @@ TEST_CASE("kswv rescue wrapper aborts when a pair exceeds SoA capacity"
         MESSAGE("tier has no batched kswv kernel (SSE exit-stub); skipping");
         return;
     }
-    const int status = run_in_child(trip_guard);
+    bwa_tests::TempDir dir{"kswv-capguard"};
+    const std::string err = dir.file("err");
+    const int status = run_in_child(trip_guard, err.c_str());
     // The guard must abort the process (SIGABRT via _err_fatal_simple_core ->
     // abort()); a clean exit, a plain nonzero exit, or a SIGSEGV overrun all fail.
     REQUIRE(WIFSIGNALED(status));
     CHECK(WTERMSIG(status) == SIGABRT);
+    // And it must be the guard that aborted: an unguarded pack can also end in
+    // SIGABRT (the allocator detecting the overrun), so require its message.
+    const std::string msg = dir.read("err");
+    INFO("child stderr: " << msg);
+    CHECK(msg.find("exceeds SoA capacity") != std::string::npos);
 }
 
 TEST_CASE("kswv rescue wrapper runs when the pair fits within SoA capacity"

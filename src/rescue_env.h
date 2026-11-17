@@ -1,5 +1,5 @@
-/* Shared readers for the BWA3_RESCUE_* knobs (kswv.cpp, rescue_prune.h, rescue_band.h), also used
- * for other env knobs (the staged extension's BWA3_EXT_STAGED / BWA3_EXT_WAVES /
+/* Shared readers for the BWA3_RESCUE_* knobs (kswv.cpp, rescue_prune.h, rescue_band.h,
+ * simd_dispatch.cpp), also used for other env knobs (the staged extension's BWA3_EXT_STAGED / BWA3_EXT_WAVES /
  * BWA3_EXT_WIDE_MINLEN / BWA3_P3_FORCE_FALLBACK, the probe rung's BWA3_PROBE_RUNG_MIN_GROUPS /
  * BWA3_PROBE_RUNG_LANE_BAND / BWA3_BSW16_PROBE_MAXLEN in bwamem.cpp; bwa3_env_pin01_parse, at
  * the end, for the 0/1 pins in lockstep_width.cpp and simd_dispatch.cpp; bwa3_env_int_strict for the
@@ -19,6 +19,12 @@
  * callers that want the value once wrap it in a function-local static.
  *
  * rescue_env_opt_in: a diagnostic switch, default off; only a value starting with '1' turns it on.
+ *
+ * rescue_env_raw: the knob's raw value (NULL when unset), for a caller whose default is computed
+ * at run time (e.g. per CPU) and that parses the value itself. Not reported and not cached.
+ *
+ * rescue_env_toggle: rescue_env_on's grammar for such a raw value, with the caller's default for
+ * an unset or empty knob: a value starting with '0' turns it off and any other value on.
  *
  * The knobs, one per line between the markers: name, default, meaning (continuation lines are
  * indented past the name column). scripts/rescue_knobs.sh renders this list as
@@ -81,6 +87,10 @@
  * BWA3_RESCUE_QE_REVSCAN      1     kswv lazy query-end rescan (NEON 8- and 16-bit, AVX-512BW u8,
  *                                   AVX2 8- and 16-bit): rescan a query-end block last to first
  *                                   (0: first to last with a found mask)
+ * BWA3_RESCUE_KSWV_NARROW     1     at the AVX-512BW tier, run a kswv call of at most 32 8-bit (16
+ *                                   16-bit) pairs on the AVX2 kernel (KswvSmallNarrow; 0: every
+ *                                   call on the AVX-512BW kernel; 16-bit calls mixing stop targets,
+ *                                   or past the int16 gap bound, always run on the AVX-512BW one)
  * BWA3_RESCUE_BAND            1     run rescue jobs as diagonal bands (NEON, AVX2 or 64-lane
  *                                   AVX-512BW kernel)
  * BWA3_RESCUE_BAND_COST       auto  band a pass-0 parent iff its band cells cost less than this %
@@ -183,6 +193,14 @@ static inline int bwa3_env_pin01_parse(const char *env)
     if (strcmp(env, "0") == 0) return 0;
     if (strcmp(env, "1") == 0) return 1;
     return -2;
+}
+
+static inline const char *rescue_env_raw(const char *name) { return getenv(name); }
+
+static inline int rescue_env_toggle(const char *raw, int dflt)
+{
+    if (raw == NULL || raw[0] == '\0') return dflt != 0;
+    return raw[0] != '0';
 }
 
 #endif

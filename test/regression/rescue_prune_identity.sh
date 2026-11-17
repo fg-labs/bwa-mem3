@@ -317,7 +317,8 @@ if simd_detect_tier "$BIN" 2> simd_tier.err; then host_tier="$SIMD_HOST_TIER"; f
 # body and the AVX2 and AVX-512BW FScan bodies, so the reference's USQADD=0
 # checks each tier's signed-domain body end to end; BWA3_RESCUE_ROWPAIR reaches
 # the NEON kswv bodies and the AVX-512BW u8 FScan bodies, so ROWPAIR=0 checks
-# their two-row sweeps the same way.
+# their two-row sweeps the same way. BWA3_RESCUE_KSWV_NARROW=0 keeps every call
+# of the AVX-512BW tier on the AVX-512BW kernel (KswvSmallNarrow off).
 # BWA3_RESCUE_PADCOLS reaches only the u8 FScan bodies with USQADD on (NEON, and
 # the AVX2 and AVX-512BW signed-domain bodies), which the reference does not run,
 # so there the default legs compare any all-pad columns the fixture's lane groups
@@ -327,7 +328,7 @@ if simd_detect_tier "$BIN" 2> simd_tier.err; then host_tier="$SIMD_HOST_TIER"; f
 REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RESCUE_SKIP_REUSE=0
     BWA3_RESCUE_POST_RB_INDEX=0 BWA3_RESCUE_REPEAT=0 BWA3_RESCUE_FSCAN=0 BWA3_RESCUE_USQADD=0 BWA3_RESCUE_ROWPAIR=0
     BWA3_RESCUE_LAZYQE=0 BWA3_RESCUE_SCORE2_BITS=0 BWA3_RESCUE_PADCOLS=0
-    BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0)
+    BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0)
 
 # The one-band legs (aarch64; BWA3_RESCUE_BAND_SINGLE): a hit gate of 1 leaves most windows FULL,
 # and the N-free ones run as one band; a cost gate of 1 declines every hull, which then runs as one
