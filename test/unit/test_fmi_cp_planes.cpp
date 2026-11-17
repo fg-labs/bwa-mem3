@@ -542,6 +542,52 @@ TEST_CASE("CP_OCC_PLANES: the compact load refuses counts that are not running t
     CHECK_FALSE(load(last, &empty_row));
 }
 
+TEST_CASE("CP_OCC_PLANES: the compact conversion returns a read failure to its caller"
+          * doctest::test_suite("unit/fmi")) {
+    // shm --compact-occ converts through cp_compact_convert after registering
+    // its stage, so a short read (here, a .bwt.2bit.64 cut inside its records)
+    // must come back as false with the diagnostic in io_err, not exit the
+    // process, for the stager to roll back. Both count forms: the narrow one
+    // reads only the records; the span-relative one reads the span bases first,
+    // and with a one-block span the cut stops those reads too.
+    std::mt19937 rng(20261128);
+    bwa_tests::TempIndex t({{"x4", bwa_tests::random_acgt(rng, 4001)}});
+    const std::string tb = t.prefix() + ".bwt.2bit.64";
+    int64_t hdr[6];
+    {
+        FILE *fp = fopen(tb.c_str(), "rb");
+        REQUIRE(fp != NULL);
+        REQUIRE(fread(hdr, sizeof(int64_t), 6, fp) == 6);
+        fclose(fp);
+    }
+    const int64_t L = hdr[0];
+    const int64_t *raw_count = hdr + 1;
+    const int64_t n = (L >> CP_SHIFT) + 1;
+    REQUIRE(n > 8);
+    REQUIRE(truncate(tb.c_str(), (off_t)FMI_BWT2BIT_HDR_BYTES + 3 * (off_t)sizeof(CP_OCC) + 10) == 0);
+    struct MmFree { void operator()(void *p) const { _mm_free(p); } };
+    std::unique_ptr<CP_OCC_PLANES, MmFree> dst(
+        (CP_OCC_PLANES *)_mm_malloc((size_t)n * sizeof(CP_OCC_PLANES), 64));
+    REQUIRE(dst != nullptr);
+    for (const bool wide : {false, true}) {
+        CAPTURE(wide);
+        const FMI_search::CpCompactForm form{wide ? CP_SHIFT : 32, wide};
+        FILE *in = fopen(tb.c_str(), "rb");
+        REQUIRE(in != NULL);
+        int64_t (*base)[4] = (int64_t (*)[4])1;   // must come back NULL
+        int64_t n_spans = -1;
+        char io_err[256] = "untouched";
+        const bool ok = FMI_search::cp_compact_convert(fileno(in), tb.c_str(), L, raw_count,
+                                                       /*sentinel_index=*/0, form, dst.get(), &base,
+                                                       &n_spans, /*nthreads=*/2, io_err, sizeof io_err);
+        fclose(in);
+        CHECK_FALSE(ok);
+        CHECK(base == NULL);
+        CHECK(n_spans == 0);
+        CHECK(std::string(io_err).find("unexpected EOF during index load") != std::string::npos);
+    }
+}
+
 TEST_CASE("TempIndex: seed-jump construction is enabled by default and can be skipped"
           * doctest::test_suite("unit/fmi")) {
     bwa_tests::ScopedEnv env("BWA3_BWTSEED_JUMP", "2");
