@@ -2471,8 +2471,7 @@ void FMI_search::ls_advance_forward_step(BatchSlot *s, const uint8_t *enc_qdb,
 }
 
 // Prefetch what the next call_one_step on row p reads: the SA sample lines
-// for a sampled row, else the row's checkpoint block (the same selection as
-// get_sa_entries_prefetch's prefetch_row). A hint only.
+// for a sampled row, else the row's checkpoint block. A hint only.
 template <bool PL>
 inline void FMI_search::ls_prefetch_sa_row(int64_t p) const
 {
@@ -4411,8 +4410,9 @@ void FMI_search::get_sa_entries_t(SMEM *smemArray, int64_t *coordArray, int32_t 
     }
 }
 
-/* call_one_step's LF step: false at the sentinel row, else sp <- LF(sp). The default layout's
- * is branch-free on the base (below), unlike the walk's plane-at-a-time test. */
+/* The LF step of call_one_step and of get_sa_entries_prefetch's lanes: false at the sentinel
+ * row, else sp <- LF(sp). The default layout's is branch-free on the base (below), unlike the
+ * walk's plane-at-a-time test. */
 template <bool PL>
 __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_one(int64_t &sp) const
 {
@@ -4522,12 +4522,14 @@ int64_t FMI_search::call_one_step(int64_t pos, int64_t &sa_entry, int64_t &offse
 /* Lane count of the pipelined compressed-SA resolver (get_sa_entries_prefetch);
  * see the BWA3_SA_LANES note there. The count only sets how many
  * checkpoint-block and SA-sample fetches are in flight; results are stored by
- * position and are byte-identical at every width.
+ * slot and are byte-identical at every width.
  *
  * x86_64: 40. A 20-vs-40 A/B on a 5M-pair WGS slice (3 interleaved reps, user
  * CPU) measured -0.30% on AMD Zen3 (every rep faster) and no change on Intel
  * Sapphire Rapids. x86_64 has not been re-swept since call_one_step began
- * deferring the sampled-row read (below).
+ * deferring the sampled-row read (below), nor since x86 moved to the refilling
+ * lane schedule (BWA3_SA_LANE_REFILL), which does not use call_one_step; 40
+ * was tuned for the earlier schedule.
  *
  * Elsewhere: 48. Since call_one_step defers a sampled row's SA read to the
  * lane's next visit (prefetched), each visit keeps one more fetch in flight
@@ -4547,7 +4549,24 @@ int64_t FMI_search::call_one_step(int64_t pos, int64_t &sa_entry, int64_t &offse
 #define SA_RESOLVE_LANES_DEFAULT 48
 #endif
 #define SA_RESOLVE_LANES_MAX 64
-/* The resolver's lane arrays (working_set/map_pos/offset) are sized to
+/* The resolver's lane schedule. 1: a walk that reaches a sampled row leaves
+ * its lane at once (its sample read waits in a prefetched queue) and the
+ * lane takes the next row; a lane with no row left is retired. 0: a walk
+ * keeps its lane for one more visit to read the prefetched sample, and an
+ * idle lane stays in the loop until the last walk ends. Results are stored
+ * by slot, so both are byte-identical. Default 1 on x86_64 and 0 elsewhere
+ * (the same architecture test as SA_RESOLVE_LANES_DEFAULT above). The default
+ * is a per-architecture choice that still needs a same-host A/B on each
+ * shipped x86_64 tier and on NEON (whole-aligner CPU on an hg38 WGS slice);
+ * build with -DBWA3_SA_LANE_REFILL=0 or =1 to compare the two schedules. */
+#ifndef BWA3_SA_LANE_REFILL
+#if defined(__x86_64__) || defined(_M_X64)
+#define BWA3_SA_LANE_REFILL 1
+#else
+#define BWA3_SA_LANE_REFILL 0
+#endif
+#endif
+/* The resolver's lane arrays (lane_sp/lane_off/lane_dst) are sized to
  * SA_RESOLVE_LANES_MAX and indexed by sa_batch_size, which is clamped into
  * [1, SA_RESOLVE_LANES_MAX] for env overrides but defaults to
  * SA_RESOLVE_LANES_DEFAULT unclamped -- guard the default against silently
@@ -5111,9 +5130,9 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
     id_ += totalCoordCount;
 
     /* Number of SA rows walked concurrently. Each lane's next checkpoint block
-     * is prefetched when the lane is (re)staged, so the lane count sets how
-     * many block fetches are in flight; it does not affect results, which are
-     * stored by position. BWA3_SA_LANES overrides the default for tuning; out
+     * is prefetched when the lane moves, so the lane count sets how many block
+     * fetches are in flight; it does not affect results, which are stored by
+     * slot. BWA3_SA_LANES overrides the default for tuning; out
      * of range values (below 1 or above SA_RESOLVE_LANES_MAX) are ignored. */
     static const int32_t sa_batch_size = []() {
         int32_t lanes = SA_RESOLVE_LANES_DEFAULT;
@@ -5138,6 +5157,103 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
         }
         return lanes;
     }();
+#if BWA3_SA_LANE_REFILL
+    /* Lane state: the row each lane is walking, the LF steps it has taken, and
+     * the coordArray slot its result goes to. Lanes [0, nact) are walking. */
+    int64_t lane_sp[SA_RESOLVE_LANES_MAX], lane_off[SA_RESOLVE_LANES_MAX], lane_dst[SA_RESOLVE_LANES_MAX];
+
+    /* A walk that reaches a sampled row leaves its lane at once: the row's
+     * sample lines are prefetched and the row waits here, as (slot, sample
+     * index, steps walked), until the queue fills, when the oldest half is
+     * read out (their lines have had SA_PENDING_MAX / 2 queue entries' worth
+     * of work to arrive), or until the walks run out. The lane meanwhile
+     * takes the next row, so every lane is always doing an LF step. A row
+     * staged on a sampled row queues the same way with 0 steps and never
+     * takes a lane. Results are stored by slot, so the order they are read
+     * out in does not matter. */
+    enum { SA_PENDING_MAX = 64 };
+    struct SaPending { int64_t dst, idx, steps; };
+    SaPending pending[SA_PENDING_MAX];
+    int n_pending = 0;
+    /* sa_sample_value's decode, taken on the sample index the queue keeps
+     * (sa_sample_value takes the row); the two must stay in step. */
+    auto sample_at = [&](int64_t idx) -> int64_t {
+        return (sa_hi_at(idx) << 32) + sa_ls_word[idx];
+    };
+    auto queue_sample = [&](int64_t dst, int64_t row, int64_t steps) {
+        const int64_t idx = row >> sa_compx;
+        _mm_prefetch(sa_hi_addr(idx), _MM_HINT_T0);
+        _mm_prefetch(&sa_ls_word[idx], _MM_HINT_T0);
+        if (n_pending == SA_PENDING_MAX) {
+            for (int h = 0; h < SA_PENDING_MAX / 2; h++)
+                coordArray[pending[h].dst] = sample_at(pending[h].idx) + pending[h].steps;
+            memmove(pending, pending + SA_PENDING_MAX / 2, sizeof(SaPending) * (SA_PENDING_MAX / 2));
+            n_pending = SA_PENDING_MAX / 2;
+        }
+        pending[n_pending++] = SaPending{dst, idx, steps};
+    };
+    /* Give lane `a` the next staged row that needs a walk, queueing any
+     * sampled rows met on the way. False once the staged rows run out. */
+    int64_t next = 0;
+    auto admit = [&](int a) -> bool {
+        while (next < id) {
+            const int64_t pos = pos_ar[next];
+            const int64_t dst = remap ? ks_dst[next] : next;   // dedup or a tag remaps to the slot
+            next++;
+            if ((pos & sa_compx_mask) == 0) {
+                queue_sample(dst, pos, 0);
+            } else {
+                lane_sp[a] = pos;
+                lane_off[a] = 0;
+                lane_dst[a] = dst;
+                _mm_prefetch(cp_line<PL>(pos), _MM_HINT_T0);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (ks_measure) ks_t_kern0 = std::chrono::steady_clock::now();
+    int nact = 0;
+    while (nact < sa_batch_size && admit(nact)) nact++;
+    /* Each pass takes one LF step on every walking lane, whose block was
+     * prefetched when the lane last moved. A lane whose walk ends (a sampled
+     * row or the sentinel) takes the next row; when there is none it is
+     * retired by moving the last lane into its place, and that lane is
+     * stepped in this same pass, so finished lanes are never revisited. */
+    while (nact > 0) {
+        int a = 0;
+        while (a < nact) {
+            int64_t sp = lane_sp[a];
+            bool ended;
+            if (!sa_lf_step_one<PL>(sp)) {
+                // Sentinel ($) row: sa 0 + the steps walked (see call_one_step_walk).
+                coordArray[lane_dst[a]] = drop_sentinel_offset ? 0 : lane_off[a];
+                ended = true;
+            } else {
+                lane_off[a]++;
+                if ((sp & sa_compx_mask) == 0) {
+                    queue_sample(lane_dst[a], sp, lane_off[a]);
+                    ended = true;
+                } else {
+                    lane_sp[a] = sp;
+                    _mm_prefetch(cp_line<PL>(sp), _MM_HINT_T0);
+                    ended = false;
+                }
+            }
+            if (!ended || admit(a)) {
+                a++;
+            } else {
+                nact--;
+                lane_sp[a] = lane_sp[nact];
+                lane_off[a] = lane_off[nact];
+                lane_dst[a] = lane_dst[nact];
+            }
+        }
+    }
+    for (int h = 0; h < n_pending; h++)
+        coordArray[pending[h].dst] = sample_at(pending[h].idx) + pending[h].steps;
+#else
     int64_t working_set[SA_RESOLVE_LANES_MAX], map_pos[SA_RESOLVE_LANES_MAX];
     int64_t offset[SA_RESOLVE_LANES_MAX] = {-1};
 
@@ -5207,6 +5323,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
         }
     }
 
+#endif
     if (ks_measure)
         ks_kernel_ns = std::chrono::duration<double, std::nano>(
                            std::chrono::steady_clock::now() - ks_t_kern0).count();

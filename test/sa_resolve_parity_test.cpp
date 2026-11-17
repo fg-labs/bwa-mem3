@@ -176,6 +176,23 @@ int main(int argc, char *argv[]) {
         check_batch(fmi, none, 500, checked, mismatches, sentinel_walks, sym_steps);
     }
 
+    /* 3b. With the refilling lane schedule (BWA3_SA_LANE_REFILL, the x86
+     * default): only sampled rows, so no row takes a lane and every result goes
+     * through the pending sample queue, which overflows (and is read out a
+     * half at a time) many times over. Then only the unsampled rows: every
+     * row takes a lane, and the lanes retire one by one at the end while the
+     * queue still holds rows to read out. The other schedule (the arm64
+     * default) has no queue; there these are two more batches of rows. */
+    {
+        std::vector<SMEM> sampled, unsampled;
+        for (int64_t k = 0; k < ref_len; k++) {
+            SMEM m = {}; m.k = k; m.s = 1;
+            ((k & fmi->sa_compx_mask) == 0 ? sampled : unsampled).push_back(m);
+        }
+        check_batch(fmi, sampled, 500, checked, mismatches, sentinel_walks, sym_steps);
+        check_batch(fmi, unsampled, 500, checked, mismatches, sentinel_walks, sym_steps);
+    }
+
     /* 4. Cross-read (k,s) duplicates: the same interval appears several times in
      * one batch, so the dedup path resolves it once (the "rep") and replicates
      * the resolved slot-run into every duplicate via memcpy. Interleave exact
