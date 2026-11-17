@@ -922,6 +922,16 @@ jobs:
           UNIT_JUNIT_PREFIX="unit-results-${JOB_INDEX}" \
             bash test/run_unit_shards.sh ./test/bwa_mem3_tests_unit
 
+      - name: Exact lane stop turned off (BWA3_BSW_EXACT_STOP=0) leaves every extension field unchanged
+        # The stop is read once per process, so its off position needs a run of
+        # its own: the same cases then require that the compacting drivers stop
+        # no lane and still return every field the plain wrapper does. The AVX-512BW
+        # tier step below runs it at that tier too.
+        env:
+          BWA_REQUIRE_COMPACTION_TIER: ${{ runner.arch == 'X64' && 'avx2' || 'neon' }}
+          BWA3_BSW_EXACT_STOP: "0"
+        run: ./test/bwa_mem3_tests_unit -tc='exact lane stop*'
+
       - name: Run unit tests under the compact checkpoint layout (BWA3_COMPACT_OCC=1)
         # The whole unit suite again with the occurrence checkpoints in the
         # 32-byte compact layout (mem --compact-occ): the test fixtures pick each
@@ -939,7 +949,7 @@ jobs:
           JOB_INDEX: ${{ strategy.job-index }}
           BWA3_COMPACT_OCC: "1"
         run: |
-          UNIT_JUNIT_PREFIX="unit-compact-results-${JOB_INDEX}" \
+          UNIT_JUNIT_PREFIX="unit-results-compact-${JOB_INDEX}" \
             bash test/run_unit_shards.sh ./test/bwa_mem3_tests_unit
 
       - name: Real 1 GB hugetlb mapping (unit/huge_pages with a reserved page)
@@ -993,7 +1003,6 @@ jobs:
           name: unit-results-${{ matrix.artifact_slug }}
           path: |
             unit-results-*.xml
-            unit-compact-results-*.xml
 
       - name: Zero-sequence index loads when calloc(0) returns NULL
         # A standalone binary, not a doctest case: it interposes calloc so a
@@ -1343,10 +1352,9 @@ jobs:
             --out="integration-results-${JOB_INDEX}.xml"
 
       - name: Run integration tests under the compact checkpoint layout (BWA3_COMPACT_OCC=1)
-        # main_mem reads BWA3_COMPACT_OCC, so every mem run in the suite holds the
-        # checkpoints in the compact layout. Gated like the compact unit step:
-        # one row per architecture (the layout has a NEON and a scalar arm, not
-        # one per SIMD tier).
+        # As the unit rerun above: one row per architecture is enough, since the
+        # layout's code has a NEON and a scalar arm, not one per SIMD tier. Its
+        # JUnit file matches the upload step's integration-results-*.xml glob.
         if: matrix.run_integration == true && (matrix.canonical == true || runner.arch == 'ARM64')
         env:
           BWA_MEM3_TEST_MATRIX_ROW: ${{ matrix.name }}
@@ -1355,7 +1363,7 @@ jobs:
         run: |
           ./test/bwa_mem3_tests_integration \
             --reporters=junit \
-            --out="integration-compact-results-${JOB_INDEX}.xml"
+            --out="integration-results-compact-${JOB_INDEX}.xml"
 
       - name: Upload integration-test results
         if: always() && matrix.run_integration == true
@@ -1364,7 +1372,6 @@ jobs:
           name: integration-results-${{ matrix.artifact_slug }}
           path: |
             integration-results-*.xml
-            integration-compact-results-*.xml
 
       - name: Verify mimalloc is linked (when enabled)
         if: matrix.use_mimalloc == '1'
@@ -1477,6 +1484,11 @@ jobs:
           # missing avx512bw tier into a hard failure, so these cannot pass with
           # the AVX-512BW driver or the signed instantiation unexercised.
           BWA_REQUIRE_COMPACTION_TIER=avx512bw ./test/bwa_mem3_tests_unit -tc='lane compaction*'
+          # The AVX-512BW driver's exact lane stop, on and off, required by name
+          # for the same reason: the main unit step requires only avx2 here.
+          BWA_REQUIRE_COMPACTION_TIER=avx512bw ./test/bwa_mem3_tests_unit -tc='exact lane stop*'
+          BWA_REQUIRE_COMPACTION_TIER=avx512bw BWA3_BSW_EXACT_STOP=0 \
+            ./test/bwa_mem3_tests_unit -tc='exact lane stop*'
           BWA_REQUIRE_SIGNED8=1 ./test/bwa_mem3_tests_unit -ts=unit/bandedswa-signed8
           rm -rf "$RUNNER_TEMP/avx512bw"
           # No build outputs: objects, archives, the binary, and the CMake build trees of the
