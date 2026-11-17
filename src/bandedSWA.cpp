@@ -1605,6 +1605,12 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
                 hqe256   = _mm256_blendv_epi8(hqe256, h11, cmp); \
                 qfire256 = _mm256_or_si256(qfire256, cmp); \
             }
+        // First / last nonzero column tracking hook (the lean row's narrowing fold; see the note in
+        // bandedSWA_compact256.inc). Off here: the AVX2 lane-compaction driver turns it on around
+        // its own cell loops, so this kernel's code is unchanged.
+#ifndef BSW8_NF_TRACK256
+#define BSW8_NF_TRACK256(hs_, fs_, pj_)
+#endif
         // Masked body: the pre-EXT-13 inline loop, with the F store zeroing from column
         // tail on (see the lane-independence note at the top of the file).
 #define EXT13_CELL8_256_MASKED(QE) { \
@@ -1623,6 +1629,7 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
             maxRS1 = _mm256_blendv_epi8(maxRS1, bmaxRS, cmp1); \
             _mm256_store_si256((__m256i *)(F + j * SIMD_WIDTH8), f21); \
             _mm256_store_si256((__m256i *)(H_h + j * SIMD_WIDTH8), h10); \
+            BSW8_NF_TRACK256(h10, f21, pj256) \
             h10 = h11; \
             EXT13_CELL8_256_GSCORE(QE) \
         }
@@ -1649,6 +1656,7 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
             y1_256 = _mm256_blendv_epi8(y1_256, j256, cmpA); \
             _mm256_store_si256((__m256i *)(F + j * SIMD_WIDTH8), f21); \
             _mm256_store_si256((__m256i *)(H_h + j * SIMD_WIDTH8), h10); \
+            BSW8_NF_TRACK256(h10, f21, pj256) \
             h10 = h11; \
             EXT13_CELL8_256_GSCORE(QE) \
         }
@@ -1997,7 +2005,7 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
 #undef EXT13_CELL8_256_FAST
 #undef EXT13_RUN8_256
 #undef BSW8_ASSERT_FAST8_256
-
+#undef BSW8_NF_TRACK256
 // ------------------------- AVX2 - 16 bit SIMD_LANES ---------------------------
 #define PFD 2
 void BandedPairWiseSW::getScores16(SeqPair *pairArray,
