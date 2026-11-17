@@ -71,13 +71,6 @@ for v in BWA_MEM3 BAND_CERT_PHIX_FA BAND_CERT_WORK_DIR; do
     fi
 done
 
-# The non-vacuity deletion-width scan below needs mawk; if it is unavailable,
-# skip (per the regression-suite SKIP convention) rather than trip the ERR trap.
-if ! command -v mawk > /dev/null 2>&1; then
-    echo "SKIP: mawk not on PATH — band_cert byte-identity regression skipped"
-    exit 0
-fi
-
 mkdir -p "$BAND_CERT_WORK_DIR"
 
 ref="$BAND_CERT_WORK_DIR/phix.fa"
@@ -354,7 +347,7 @@ BWA3_EXT_WIDE_MINLEN=1000000 BWA3_BAND_CERT_TRACE=1 "$BWA_MEM3" mem --no-band-ce
 # modest headroom, but reject losing most of the probe work. They are extension
 # counts, not fixture pair totals: deletion-bearing long pairs deliberately skip
 # the rung.
-mawk -F '\t' '
+awk -F '\t' '
     BEGIN { min_long = 60; min_marker = 120 }
     $1 != "[band-cert-trace]" { next }
     NF != 16 {
@@ -449,7 +442,7 @@ fi
 # the other mate's surplus) and a fixture whose regions all reach the SAM. Regions
 # of held-back seeds the staged extension never extends are never finalized, so
 # they do not count; the deletion-bearing long pairs supply 192 of the 217.
-absent_regions="$(mawk -F '\t' '
+absent_regions="$(awk -F '\t' '
     FNR == NR {
         if ($1 == "[band-cert-trace]" && $2 == "ladder") {
             k = $3 ":" $4
@@ -487,7 +480,7 @@ echo "PASS: SAM-text default (certified band) is byte-identical to --no-band-cer
 # narrow probe (where the certificate must decline). If no CIGAR carries a deletion
 # larger than the probe width, the deletion pairs did not align as intended and the
 # A/B above degenerates to the exact-match pairs only.
-widest_del="$(mawk '!/^@/ {
+widest_del="$(awk '!/^@/ {
     cig = $6
     while (match(cig, /[0-9]+D/)) {
         n = substr(cig, RSTART, RLENGTH - 1) + 0
