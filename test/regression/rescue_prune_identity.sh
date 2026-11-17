@@ -318,10 +318,12 @@ if simd_detect_tier "$BIN" 2> simd_tier.err; then host_tier="$SIMD_HOST_TIER"; f
 # checks each tier's signed-domain body end to end; BWA3_RESCUE_ROWPAIR reaches
 # the NEON kswv bodies and the AVX-512BW u8 FScan bodies, so ROWPAIR=0 checks
 # their two-row sweeps the same way.
-# BWA3_RESCUE_PADCOLS reaches only the NEON u8 FScan body with USQADD on, which
-# the reference does not run, so there the default legs compare any all-pad
-# columns the fixture's lane groups have against the original body's gathered
-# score; test_kswv_pad_columns.cpp checks those columns directly.
+# BWA3_RESCUE_PADCOLS reaches only the u8 FScan bodies with USQADD on (NEON, and
+# the AVX2 and AVX-512BW signed-domain bodies), which the reference does not run,
+# so there the default legs compare any all-pad columns the fixture's lane groups
+# have against the original body's gathered score; test_kswv_pad_columns.cpp
+# checks those columns directly. BWA3_RESCUE_QE_REVSCAN reaches the lazy query-end
+# rescan of the NEON kernels, the AVX-512BW u8 kernel and both AVX2 kernels.
 REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RESCUE_SKIP_REUSE=0
     BWA3_RESCUE_POST_RB_INDEX=0 BWA3_RESCUE_REPEAT=0 BWA3_RESCUE_FSCAN=0 BWA3_RESCUE_USQADD=0 BWA3_RESCUE_ROWPAIR=0
     BWA3_RESCUE_LAZYQE=0 BWA3_RESCUE_SCORE2_BITS=0 BWA3_RESCUE_PADCOLS=0

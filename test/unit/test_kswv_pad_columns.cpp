@@ -1,7 +1,7 @@
 // test/unit/test_kswv_pad_columns.cpp
 //
 // Two kswv rescue-kernel cuts, each behind its own switch (NEON u8 and 16-bit,
-// and the AVX-512BW u8 kernel):
+// the AVX-512BW u8 kernel, and the AVX2 u8 and 16-bit kernels):
 //   BWA3_RESCUE_PADCOLS    the u8 FScan bodies run [jzero, jsplit), the columns
 //                          past the group's longest query and short of its
 //                          narrowest quantum, with no score gather (the score is
@@ -12,7 +12,7 @@
 // the same result fields as both switches off, and that reference must match
 // scalar ksw_align2 (ksw_u8 for the 8-bit kernel, ksw_i16 for the 16-bit one).
 // The batch is laid out as explicit lane groups of the kernel's width, 16 on
-// NEON and 64 on AVX-512BW (kgroup(); the runner keeps input
+// NEON, 32 on AVX2 and 64 on AVX-512BW (kgroup(); the runner keeps input
 // order), so the zero range is non-empty (uniform lengths that are not a multiple
 // of 16, and ragged lengths inside one quantum), empty (a lane whose length is a
 // multiple of 16, mixed quanta), or absent (a partial final group). The rescan
@@ -21,6 +21,7 @@
 // periodic, puts the last row's max at every column from the first hit on,
 // inside the first hit's QE_BLK block and in every block after it.
 
+#include <algorithm>
 #include <random>
 #include <string>
 #include <vector>
@@ -28,6 +29,7 @@
 #include "doctest/doctest.h"
 
 #include "kswr_cmp.h"
+#include "kswv_quantum.h"
 #include "scoped_env.h"
 #include "ksw_runner.h"
 #include "kswv_runner.h"
@@ -43,7 +45,11 @@ using bwa_tests::ScopedEnv;   // scoped_env.h
 // Lanes per u8 kernel group: a group's zero range is [max len2, min quantum), so
 // the groups below are laid out at the width of the kernel that runs them (the
 // one run_kswv_batch binds, bwa_tests::kswv_batch_tier()).
-int kgroup() { return bwa_tests::kswv_batch_tier() == BWAMEM3_TIER_AVX512BW ? 64 : 16; }
+int kgroup()
+{
+    const int tier = bwa_tests::kswv_batch_tier();
+    return tier == BWAMEM3_TIER_AVX512BW ? 64 : tier == BWAMEM3_TIER_AVX2 ? 32 : 16;
+}
 
 // A query of period `period` (random bases) against a reference holding copies
 // of it with a few substitutions, so a row's max recurs at columns `period` apart.
@@ -149,6 +155,25 @@ std::vector<bwa_tests::TestPair> build_groups(bool short_only)
 
 struct Arm { const char *padcols, *revscan, *rowpair; };
 
+// Full lane groups (at kgroup()) whose zero range [max len2, min quantum) is non-empty: the
+// columns BWA3_RESCUE_PADCOLS runs without a score gather. Computed from the inputs, so the arms'
+// agreement cannot pass on a layout where the range never opens.
+int nonempty_zero_ranges(const std::vector<bwa_tests::TestPair> &pairs)
+{
+    const size_t g = static_cast<size_t>(kgroup());
+    int n = 0;
+    for (size_t b = 0; b + g <= pairs.size(); b += g) {
+        int jzero = 0, jsplit = 1 << 30;
+        for (size_t l = b; l < b + g; l++) {
+            const int len2 = static_cast<int>(pairs[l].qry.size());
+            jzero = std::max(jzero, len2);
+            jsplit = std::min(jsplit, kswv_query_quantum8(len2));
+        }
+        n += jzero < jsplit;
+    }
+    return n;
+}
+
 void check_arms(const std::vector<bwa_tests::TestPair> &pairs, bool use16)
 {
     // The zero range needs the FScan body with USQADD on, and the two-row sweep
@@ -166,6 +191,12 @@ void check_arms(const std::vector<bwa_tests::TestPair> &pairs, bool use16)
     for (const auto &p : pairs)
         scalar.push_back(bwa_tests::run_scalar_ksw(p, mat, bwa_tests::DEFAULT_GAP_OPEN,
                                                    bwa_tests::DEFAULT_GAP_EXTEND, xtra));
+
+    if (!use16) {
+        const int nz = nonempty_zero_ranges(pairs);
+        MESSAGE("lane groups of " << kgroup() << " with a non-empty zero range: " << nz);
+        REQUIRE(nz >= 4);   // build_groups lays out at least four (150, 100, 23 and 101 bp)
+    }
 
     std::vector<kswr_t> ref;
     {
@@ -230,8 +261,8 @@ void check_arms(const std::vector<bwa_tests::TestPair> &pairs, bool use16)
 TEST_CASE("kswv u8 rescue: BWA3_RESCUE_PADCOLS and BWA3_RESCUE_QE_REVSCAN on == off, in both sweeps"
           * doctest::test_suite("unit/kswv")) {
 #if !defined(__ARM_NEON) && !defined(__aarch64__)
-    if (bwa_tests::kswv_batch_tier() != BWAMEM3_TIER_AVX512BW) {
-        MESSAGE("skipped: both switches affect the NEON and AVX-512BW u8 rescue kernels only, and "
+    if (bwa_tests::kswv_batch_tier() != BWAMEM3_TIER_AVX512BW && bwa_tests::kswv_batch_tier() != BWAMEM3_TIER_AVX2) {
+        MESSAGE("skipped: both switches affect the NEON, AVX2 and AVX-512BW u8 rescue kernels only, and "
                 "run_kswv_batch binds " << std::string(bwa_tests::kswv_batch_tier_name()));
         return;
     }
@@ -242,10 +273,13 @@ TEST_CASE("kswv u8 rescue: BWA3_RESCUE_PADCOLS and BWA3_RESCUE_QE_REVSCAN on == 
 TEST_CASE("kswv u16 rescue: BWA3_RESCUE_QE_REVSCAN on == off, in both sweeps"
           * doctest::test_suite("unit/kswv")) {
 #if !defined(__ARM_NEON) && !defined(__aarch64__)
-    MESSAGE("skipped: the switch affects the NEON 16-bit rescue kernel only");
-#else
-    check_arms(build_groups(false), true);
+    if (bwa_tests::kswv_batch_tier() != BWAMEM3_TIER_AVX2) {
+        MESSAGE("skipped: the switch affects the NEON and AVX2 16-bit rescue kernels only, and "
+                "run_kswv_batch binds " << std::string(bwa_tests::kswv_batch_tier_name()));
+        return;
+    }
 #endif
+    check_arms(build_groups(false), true);
 }
 
 #endif  // BWA_TESTS_HAVE_KSWV

@@ -762,12 +762,13 @@ static bool rescue_score2_bits_enabled() { return rescue_env_on("BWA3_RESCUE_SCO
 __attribute__((unused))   // read by the NEON and AVX-512BW kernels only
 static bool rescue_rowpair_enabled() { return rescue_env_on("BWA3_RESCUE_ROWPAIR"); }
 /* BWA3_RESCUE_QE_REVSCAN and BWA3_RESCUE_PADCOLS (default ON): the lazy query-end
- * rescan's backward order and the all-pad query columns. Read by the NEON kernels
- * and the AVX-512BW u8 kernel; each one's note is in the NEON section, under its
- * name. */
-__attribute__((unused))   // read by the NEON and AVX-512BW kernels only
+ * rescan's backward order and the all-pad query columns. QE_REVSCAN is read by the
+ * NEON kernels, the AVX-512BW u8 kernel and both AVX2 kernels (avx2_lazy_qe);
+ * PADCOLS by the NEON u8 kernel and the AVX-512BW and AVX2 u8 signed-domain FScan
+ * bodies. Each one's note is in the NEON section, under its name. */
+__attribute__((unused))   // read by the NEON, AVX2 and AVX-512BW kernels only
 static bool rescue_qe_revscan_enabled() { return rescue_env_on("BWA3_RESCUE_QE_REVSCAN"); }
-__attribute__((unused))   // read by the NEON and AVX-512BW u8 kernels only
+__attribute__((unused))   // read by the NEON, AVX2 and AVX-512BW u8 kernels only
 static bool rescue_padcols_enabled() { return rescue_env_on("BWA3_RESCUE_PADCOLS"); }
 /* Whether the x86 u8 dispatchers (kswv256_u8, kswv512_u8) take the signed-domain FScan body
  * (kswv256_u8_impl): the FScan body is on (fscan: BWA3_RESCUE_FSCAN and fscan_scoring_ok),
@@ -967,8 +968,9 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
  * BWA3_RESCUE_LAZYQE=0 restores the inline argmax. */
 static bool rescue_lazyqe_enabled() { return rescue_env_on("BWA3_RESCUE_LAZYQE"); }
 
-/* Lazy query-end rescan order (BWA3_RESCUE_QE_REVSCAN, NEON 8- and 16-bit, and
- * the AVX-512BW u8 kernel's KSWV512_U8_EPILOGUE). The
+/* Lazy query-end rescan order (BWA3_RESCUE_QE_REVSCAN, NEON 8- and 16-bit, the
+ * AVX-512BW u8 kernel's KSWV512_U8_EPILOGUE and the AVX2 8- and 16-bit kernels'
+ * avx2_lazy_qe). The
  * rescan wants, per improved lane, the first column of the row whose H equals the
  * row max, and it only scans the QE_BLK block where that lane's running max first
  * reaches it (the checkpoints are prefix maxima). The forward scan keeps a found
@@ -983,7 +985,8 @@ static bool rescue_lazyqe_enabled() { return rescue_env_on("BWA3_RESCUE_LAZYQE")
  * rescue_qe_revscan_enabled, is with the shared toggles above. */
 
 /* BWA3_RESCUE_PADCOLS (default ON): the u8 NEON FScan bodies (and the AVX-512BW
- * u8 signed-domain FScan bodies; see jzero in kswv512_u8_impl) run the group's
+ * and AVX2 u8 signed-domain FScan bodies; see jzero in kswv512_u8_impl and
+ * kswv256_u8_impl) run the group's
  * all-pad query columns, [jzero, jsplit), with a cell that takes the diagonal as
  * m11 instead of gathering a score that is provably 0 there. See jzero in
  * kswv_neon_u8_impl; 0 leaves that range empty. */
@@ -3309,7 +3312,7 @@ static inline __m256i avx2_cpg_decode_16(__m256i s1)
  * column the inline strict-greater argmax picked. */
 template<bool I16>
 static inline __m256i avx2_lazy_qe(const void *blockMax, const void *H1, const void *colIdx, int ncol,
-                                   __m256i imax, __m256i active, int active_msk)
+                                   __m256i imax, __m256i active, int active_msk, bool rev)
 {
     const __m256i *bm = (const __m256i *)blockMax, *h = (const __m256i *)H1, *ci = (const __m256i *)colIdx;
     auto eqv = [](__m256i a, __m256i b) { return I16 ? _mm256_cmpeq_epi16(a, b) : _mm256_cmpeq_epi8(a, b); };
@@ -3321,11 +3324,22 @@ static inline __m256i avx2_lazy_qe(const void *blockMax, const void *H1, const v
         found = _mm256_or_si256(found, reached);
         if (_mm256_movemask_epi8(newly)) {
             const int j0 = b * QE_BLK, j1 = (j0 + QE_BLK < ncol) ? (j0 + QE_BLK) : ncol;
-            __m256i got = _mm256_setzero_si256();
-            for (int j2 = j0; j2 < j1; j2++) {
-                const __m256i eq = _mm256_and_si256(eqv(_mm256_loadu_si256(h + j2 + 1), imax), newly);
-                iqe = avx2_blendv_u8(_mm256_andnot_si256(got, eq), _mm256_loadu_si256(ci + j2), iqe);
-                got = _mm256_or_si256(got, eq);
+            if (rev) {
+                /* Backward block rescan (BWA3_RESCUE_QE_REVSCAN; see the note above
+                 * rescue_qe_revscan_enabled): last to first with an unconditional select under
+                 * `newly`, so the last write leaves each such lane at its first column holding
+                 * imax, the forward scan's first hit, without its `got` mask. */
+                for (int j2 = j1 - 1; j2 >= j0; j2--) {
+                    const __m256i eq = _mm256_and_si256(eqv(_mm256_loadu_si256(h + j2 + 1), imax), newly);
+                    iqe = avx2_blendv_u8(eq, _mm256_loadu_si256(ci + j2), iqe);
+                }
+            } else {
+                __m256i got = _mm256_setzero_si256();
+                for (int j2 = j0; j2 < j1; j2++) {
+                    const __m256i eq = _mm256_and_si256(eqv(_mm256_loadu_si256(h + j2 + 1), imax), newly);
+                    iqe = avx2_blendv_u8(_mm256_andnot_si256(got, eq), _mm256_loadu_si256(ci + j2), iqe);
+                    got = _mm256_or_si256(got, eq);
+                }
             }
         }
         if ((_mm256_movemask_epi8(found) & active_msk) == active_msk) break;
@@ -3497,6 +3511,28 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
     const int nreal = kswv_real_lanes(po_ind, numPairs, SIMD_WIDTH8);
     const int jsplit = compute_jsplit(p, nreal, ncol, false);
     const int jdummy_fs = compute_jdummy(p, nreal, ncol, jsplit);
+    /* All-pad columns (BWA3_RESCUE_PADCOLS, signed-domain FScan body only), as
+     * in kswv512_u8_impl and kswv_neon_u8_impl. From the group's longest query
+     * up to jsplit, every real lane's query byte is X86_QPAD8 (past its len2,
+     * short of its quantum): the NEED_DUMMY andnot zeroes the score there and
+     * _mm256_adds_epi8(h00, 0) == h00, so [jzero, jsplit) takes m11 = h00 with
+     * no query load, xor, shuffle, pad compare or add. The freed-cell override
+     * never fires there (it compares s2 with a base code or FREED_INACTIVE8,
+     * never X86_QPAD8), and no boundary mask applies below jsplit. jsplit is
+     * taken over the real lanes; a dummy lane starts frozen and is never read
+     * (gmax, te, qe and the results skip it). The biased (!Sgn) body is
+     * excluded: its pad cell is subs(adds(h, shift), shift), which is not h
+     * when h + shift saturates. 0 leaves the range empty. */
+    int jzero = jsplit;
+    if (Sgn && FScan && rescue_padcols_enabled()) {
+        int maxLen2 = 0;
+        for (int l = 0; l < nreal; l++)
+            if (p[l].len2 > maxLen2) maxLen2 = p[l].len2;
+        jzero = maxLen2 < jsplit ? maxLen2 : jsplit;
+        if (jzero < jdummy_fs) jzero = jdummy_fs;
+    }
+    /* The lazy query-end rescan's order (BWA3_RESCUE_QE_REVSCAN; avx2_lazy_qe). */
+    const bool qe_revscan = rescue_qe_revscan_enabled();
     const __m256i cmax_vec   = _mm256_set1_epi8((char)255);
 
     __m256i gmax_vec   = zero_vec;
@@ -3665,11 +3701,15 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
          * (bit 7 set), so m11 = sat(h00 - shift) <= h00, or h00 under the
          * X86_QPAD8 blend. The query half needs no compare: blendv keys on bit 7
          * of each mask byte, and bit 7 of s2 is set exactly on the 0xFF pad. */
-#define KSWV_AVX2_U8_CELL_FS(NEED_DUMMY, APPLY_BND) \
+#define KSWV_AVX2_U8_CELL_FS(NEED_DUMMY, APPLY_BND, PADC) \
 { \
             __m256i h00 = _mm256_loadu_si256((const __m256i*)(H0 + j * SIMD_WIDTH8)); \
-            __m256i s2  = _mm256_loadu_si256((const __m256i*)(seq2SoA + j * SIMD_WIDTH8)); \
             __m256i f11 = _mm256_loadu_si256((const __m256i*)(F + (j + 1) * SIMD_WIDTH8)); \
+            __m256i m11; \
+            if ((PADC) && Sgn) { \
+                m11 = h00;   /* an all-pad column: see jzero above */ \
+            } else { \
+            __m256i s2  = _mm256_loadu_si256((const __m256i*)(seq2SoA + j * SIMD_WIDTH8)); \
             __m256i sbt = _mm256_shuffle_epi8(Sgn ? permS : permSft, _mm256_xor_si256(s1, s2)); \
             if (NEED_DUMMY) { \
                 const __m256i qp = _mm256_cmpeq_epi8(s2, qpad_vec); \
@@ -3678,7 +3718,6 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
             if (HasFreed) \
                 sbt = _mm256_blendv_epi8(sbt, freedval256, \
                                          _mm256_cmpeq_epi8(s2, active_frread)); \
-            __m256i m11; \
             if (Sgn) { \
                 m11 = _mm256_adds_epi8(h00, sbt); \
                 if (APPLY_BND) m11 = _mm256_blendv_epi8(m11, sb_vec, s2); \
@@ -3686,6 +3725,7 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
                 m11 = _mm256_adds_epu8(h00, sbt); \
                 if (APPLY_BND) m11 = _mm256_blendv_epi8(m11, zero_vec, s2); \
                 m11 = _mm256_subs_epu8(m11, sft_vec); \
+            } \
             } \
             const __m256i g = Sgn ? _mm256_max_epi8(m11, f11) : _mm256_max_epu8(m11, f11); \
             const __m256i t = Sgn ? _mm256_subs_epi8(g, oe_vec) : _mm256_subs_epu8(g, oe_vec); \
@@ -3705,9 +3745,10 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
         int qeNext = QE_BLK - 1, qeBlk = 0;
         int j = 0;
         if (FScan) {
-            for (; j < jdummy_fs; j++) KSWV_AVX2_U8_CELL_FS(false, false)
-            for (; j < jsplit; j++)    KSWV_AVX2_U8_CELL_FS(true, false)
-            for (; j < ncol; j++)      KSWV_AVX2_U8_CELL_FS(true, true)
+            for (; j < jdummy_fs; j++) KSWV_AVX2_U8_CELL_FS(false, false, false)
+            for (; j < jzero; j++)     KSWV_AVX2_U8_CELL_FS(true, false, false)
+            for (; j < jsplit; j++)    KSWV_AVX2_U8_CELL_FS(true, false, true)
+            for (; j < ncol; j++)      KSWV_AVX2_U8_CELL_FS(true, true, false)
         } else {
             for (; j < jdummy_a2; j++) KSWV_AVX2_U8_CELL(false)
             for (; j < ncol; j++)      KSWV_AVX2_U8_CELL(true)
@@ -3767,7 +3808,7 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
         if (active_msk)
             qe_vec = avx2_blendv_u8(cmp0_active,
                                     avx2_lazy_qe<false>(blockMax, H1, this->colIdx8, ncol, imax_h, cmp0_active,
-                                                        active_msk),
+                                                        active_msk, qe_revscan),
                                     qe_vec);
 
         /* End-score check + freeze update. */
@@ -4089,6 +4130,8 @@ int kswv::kswv256_16_impl(int16_t seq1SoA[],
      * pads with the 0xFFFF query sentinel, the query half of the boundary mask
      * -- the only half FScan keeps -- is dead. */
     const int jsplit = compute_jsplit(p, SIMD_WIDTH16, ncol, true);
+    /* The lazy query-end rescan's order (BWA3_RESCUE_QE_REVSCAN; avx2_lazy_qe). */
+    const bool qe_revscan = rescue_qe_revscan_enabled();
 
     __m256i gmax_vec   = zero_vec;
     __m256i te_vec     = _mm256_set1_epi16(-1);
@@ -4297,7 +4340,7 @@ int kswv::kswv256_16_impl(int16_t seq1SoA[],
         const int active_msk = _mm256_movemask_epi8(cmp0_active);
         if (active_msk)
             qe_vec = avx2_blendv_u8(cmp0_active,
-                                    avx2_lazy_qe<true>(blockMax, H1, colIdx, ncol, imax_vec, cmp0_active, active_msk),
+                                    avx2_lazy_qe<true>(blockMax, H1, colIdx, ncol, imax_vec, cmp0_active, active_msk, qe_revscan),
                                     qe_vec);
 
         /* Freeze newly endsc-qualifying lanes (has_endsc gate). */

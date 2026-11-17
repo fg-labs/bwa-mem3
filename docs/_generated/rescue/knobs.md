@@ -18,8 +18,8 @@
 | `BWA3_RESCUE_ROWPAIR` | `1` | `src/kswv.cpp` | NEON kswv (8- and 16-bit) and the AVX-512BW u8 kswv FScan body: sweep two target rows per pass |
 | `BWA3_RESCUE_LAZYQE` | `1` | `src/kswv.cpp` | NEON kswv two-row sweep: recover the query end after the row instead of inline |
 | `BWA3_RESCUE_SCORE2_BITS` | `1` | `src/kswv.cpp` | u8 kswv score2/te2 scan: visit only each lane's rows at or above minsc (0: walk every row) |
-| `BWA3_RESCUE_PADCOLS` | `1` | `src/kswv.cpp` | NEON u8 kswv: take the diagonal as is in a lane group's all-pad query columns, where the score is provably 0 (0: gather it) |
-| `BWA3_RESCUE_QE_REVSCAN` | `1` | `src/kswv.cpp` | NEON kswv (8- and 16-bit): rescan a query-end block last to first (0: first to last with a found mask) |
+| `BWA3_RESCUE_PADCOLS` | `1` | `src/kswv.cpp` | u8 kswv (the NEON body and the AVX2 and AVX-512BW signed-domain FScan bodies): take the diagonal as is in a lane group's all-pad query columns, where the score is provably 0 (0: gather it) |
+| `BWA3_RESCUE_QE_REVSCAN` | `1` | `src/kswv.cpp` | kswv lazy query-end rescan (NEON 8- and 16-bit, AVX-512BW u8, AVX2 8- and 16-bit): rescan a query-end block last to first (0: first to last with a found mask) |
 | `BWA3_RESCUE_BAND` | `1` | `src/rescue_band.cpp` | run rescue jobs as diagonal bands (NEON, AVX2 or 64-lane AVX-512BW kernel) |
 | `BWA3_RESCUE_BAND_COST` | `auto` | `src/rescue_band.cpp` | band a pass-0 parent iff its band cells cost less than this % of the hull's; auto is 100 on aarch64 (NEON), else 60 |
 | `BWA3_RESCUE_BAND_R2` | `1` | `src/rescue_band.cpp` | run round 2 banded (0: kswv on the hull) |

@@ -75,9 +75,11 @@
  *                                   instead of inline
  * BWA3_RESCUE_SCORE2_BITS     1     u8 kswv score2/te2 scan: visit only each lane's rows at or above
  *                                   minsc (0: walk every row)
- * BWA3_RESCUE_PADCOLS         1     NEON u8 kswv: take the diagonal as is in a lane group's all-pad
+ * BWA3_RESCUE_PADCOLS         1     u8 kswv (the NEON body and the AVX2 and AVX-512BW signed-domain
+ *                                   FScan bodies): take the diagonal as is in a lane group's all-pad
  *                                   query columns, where the score is provably 0 (0: gather it)
- * BWA3_RESCUE_QE_REVSCAN      1     NEON kswv (8- and 16-bit): rescan a query-end block last to first
+ * BWA3_RESCUE_QE_REVSCAN      1     kswv lazy query-end rescan (NEON 8- and 16-bit, AVX-512BW u8,
+ *                                   AVX2 8- and 16-bit): rescan a query-end block last to first
  *                                   (0: first to last with a found mask)
  * BWA3_RESCUE_BAND            1     run rescue jobs as diagonal bands (NEON, AVX2 or 64-lane
  *                                   AVX-512BW kernel)
