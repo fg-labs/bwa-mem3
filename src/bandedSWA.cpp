@@ -374,7 +374,7 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
                                    const int e_ins, const int zdrop,
                                    const int end_bonus, const int8_t *mat_,
                                    const int8_t w_match, const int8_t w_mismatch, int numThreads,
-                                   int m_)
+                                   int m_, BswScratch borrowed)
 {
     compact_groups_ = BSW8_COMPACT_GROUPS_TIER;
     mat = mat_;
@@ -406,6 +406,8 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
     this->sbt8_ = NULL;
     this->sbt16_ = NULL;
     this->dp_slab_ = NULL;
+    this->dp_slab_bytes_ = 0;
+    this->dp_slab_owned_ = false;
 
     // Fold all per-thread scratch into one 64B-aligned slab:
     //   3 × sz8  : F8_, H8_, H8__       (8-bit DP rails)
@@ -426,11 +428,19 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
     size_t sz8  = (size_t)MAX_SEQ_LEN8  * SIMD_WIDTH8  * numThreads * sizeof(int8_t);
     size_t sz16 = (size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t);
     size_t total = 4 * sz8 + 4 * sz16;
-    dp_slab_ = _mm_malloc(total, 64);
-    if (UNLIKELY(dp_slab_ == NULL)) {
-        fprintf(stderr, "BSW DP-scratch slab allocation failed (%zu bytes)\n", total);
-        exit(EXIT_FAILURE);
+    // Run in the lender's slab when it holds this object's whole layout; every view below then
+    // lies inside it. A slab that is too small or misaligned is not used at all.
+    if (borrowed.base != NULL && borrowed.bytes >= total && ((uintptr_t)borrowed.base & 63) == 0) {
+        dp_slab_ = borrowed.base;
+    } else {
+        dp_slab_ = _mm_malloc(total, 64);
+        if (UNLIKELY(dp_slab_ == NULL)) {
+            fprintf(stderr, "BSW DP-scratch slab allocation failed (%zu bytes)\n", total);
+            exit(EXIT_FAILURE);
+        }
+        dp_slab_owned_ = true;
     }
+    dp_slab_bytes_ = total;
 
     char *base = (char *)dp_slab_;
     F8_   = (int8_t  *)(base + 0       );
@@ -501,7 +511,7 @@ void BandedPairWiseSW::set_meth_cpg(int fr_ref_base, int fr_read, int fr_val)
 
 // destructor
 BandedPairWiseSW::~BandedPairWiseSW() {
-    _mm_free(dp_slab_);
+    if (dp_slab_owned_) _mm_free(dp_slab_);
     F8_ = H8_ = H8__ = NULL;
     F16_ = H16_ = H16__ = NULL;
     sbt8_ = NULL;
@@ -8107,6 +8117,19 @@ extern "C" IBandedPairWiseSW *make_bsw_kernel_m(
 {
     return new BandedPairWiseSW(o_del, e_del, o_ins, e_ins, zdrop, end_bonus,
                                 mat, w_match, w_mismatch, numThreads, m);
+}
+
+/* As make_bsw_kernel_m, run in the scratch slab `scratch` of `scratch_bytes` bytes when the
+ * constructor accepts it (mangled to make_bsw_kernel_m_scratch_<tier>). */
+extern "C" IBandedPairWiseSW *make_bsw_kernel_m_scratch(
+    int o_del, int e_del, int o_ins, int e_ins, int zdrop,
+    int end_bonus, const int8_t *mat,
+    int8_t w_match, int8_t w_mismatch, int numThreads, int m,
+    void *scratch, size_t scratch_bytes)
+{
+    return new BandedPairWiseSW(o_del, e_del, o_ins, e_ins, zdrop, end_bonus,
+                                mat, w_match, w_mismatch, numThreads, m,
+                                BswScratch(scratch, scratch_bytes));
 }
 
 /* Test-only hook: the BSW8_ROW_LEAN setting this copy of the TU was built with,

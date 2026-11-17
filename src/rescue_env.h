@@ -1,6 +1,7 @@
 /* Shared readers for the BWA3_RESCUE_* knobs (kswv.cpp, rescue_prune.h, rescue_band.h), also used
  * for other env knobs (the staged extension's BWA3_EXT_STAGED / BWA3_EXT_WAVES /
- * BWA3_EXT_WIDE_MINLEN / BWA3_P3_FORCE_FALLBACK in bwamem.cpp). Only BWA3_RESCUE_* names belong
+ * BWA3_EXT_WIDE_MINLEN / BWA3_P3_FORCE_FALLBACK in bwamem.cpp; bwa3_env_pin01_parse, at the end,
+ * for the 0/1 pins in lockstep_width.cpp and simd_dispatch.cpp). Only BWA3_RESCUE_* names belong
  * in the lint-checked knob list below.
  *
  * rescue_env_int: an integer tuning knob, read once per process into a function-local static by
@@ -94,6 +95,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static inline int rescue_env_int(const char *name, int dflt)
 {
@@ -120,6 +122,17 @@ static inline bool rescue_env_opt_in(const char *name)
 {
     const char *e = getenv(name);
     return e && e[0] == '1';
+}
+
+/* A 0/1 pin of a per-host default: -1 for unset or empty (take the default), 0 or 1 for exactly
+ * "0" / "1", -2 for anything else (the caller reports it, then takes the default). Shared by the
+ * named *_parse_env functions of such knobs (lockstep_width.cpp, simd_dispatch.cpp). */
+static inline int bwa3_env_pin01_parse(const char *env)
+{
+    if (env == NULL || env[0] == '\0') return -1;
+    if (strcmp(env, "0") == 0) return 0;
+    if (strcmp(env, "1") == 0) return 1;
+    return -2;
 }
 
 #endif
