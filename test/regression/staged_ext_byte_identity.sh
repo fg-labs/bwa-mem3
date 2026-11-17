@@ -42,6 +42,17 @@
 # and keep the default. Every run scrubs the caller's BWA3_EXT_STAGED,
 # BWA3_EXT_WAVES and BWA3_P3_FORCE_FALLBACK before its own settings.
 #
+# Under --meth the second batch re-derives the extension query and the seed's
+# extension score from the converted read, so staged == --keep-contained-ext also
+# runs on a --meth index of phix, with the
+# dup-rich PE fixture, the long reads and the split reads converted as
+# directional bisulfite reads (read 1 and SE C->T, read 2 G->A), at -t 1 and
+# -t 4. Every SE --meth run must hold seeds back (the PE pairs, whose only gap
+# is one deletion, give none), and the staged runs must run the second batch in
+# total. The two-wave path is not compared under --meth: these converted fixtures
+# give it no strictly contained seed (contained_deferred = 0), so that comparison
+# would only set the reference against itself.
+#
 # Fixtures are generated here, not committed (repo convention).
 #
 # Inputs (env vars):
@@ -240,3 +251,54 @@ done
 [[ $fftwodef -gt 0 ]] || fail "BWA3_EXT_STAGED=0 never deferred a seed under BWA3_P3_FORCE_FALLBACK=1"
 [[ $ffull -gt 0 ]] || fail "BWA3_P3_FORCE_FALLBACK=1 never paused a read for the fallback scan -- the fallback pause is not exercised"
 ok "staged extension exercised: staged_purged=$total staged_late=$late staged_full_reads(forced)=$ffull"
+
+# --- --meth: the second batch on converted reads. ---------------------------------
+cp "$W/phix.fa" "$W/mphix.fa" || fail "copy reference for --meth"
+"$BWA_MEM3" index --meth "$W/mphix.fa" > /dev/null 2>&1 || fail "index --meth"
+conv() { # conv <in.fq> <out.fq> <from> <to>: convert the sequence lines only
+    awk -v f="$3" -v t="$4" 'NR % 4 == 2 { gsub(f, t) } { print }' "$1" > "$2" || fail "convert $1"
+}
+conv "$W/dup_1.fq" "$W/mdup_1.fq" C T
+conv "$W/dup_2.fq" "$W/mdup_2.fq" G A
+conv "$W/split.fq" "$W/msplit.fq" C T
+conv "$W/long.fq" "$W/mlong.fq" C T
+mrun() { # mrun <tag> <threads> <input: dup|long|split> <space-separated env assignments or -> [extra flags...]
+    local tag=$1 t=$2 in=$3 envs=$4
+    shift 4
+    local -a reads e=(BWA3_CHAIN_STATS=1)
+    if [[ $in == dup ]]; then reads=("$W/mdup_1.fq" "$W/mdup_2.fq"); else reads=("$W/m$in.fq"); fi
+    if [[ $envs != - ]]; then
+        local -a more
+        read -ra more <<< "$envs"
+        e+=("${more[@]}")
+    fi
+    env "${scrub[@]}" "${e[@]}" "$BWA_MEM3" mem --meth -t "$t" "$@" "$W/mphix.fa" "${reads[@]}" \
+        2> "$W/$tag.err" | grep -v '^@PG' > "$W/$tag.sam" \
+        || fail "$tag: mem --meth run failed"
+    [[ "$(grep -cv '^@' "$W/$tag.sam" || true)" -gt 0 ]] || fail "$tag: no alignment records"
+}
+mtotal=0
+mlate=0
+for t in 1 4; do
+    for p in dup long split; do
+        tag="meth_${p}_t${t}"
+        mrun "ref_$tag" "$t" "$p" - --keep-contained-ext
+        mrun "def_$tag" "$t" "$p" -
+        cmp "$W/def_$tag.sam" "$W/ref_$tag.sam" || fail "staged != --keep-contained-ext ($tag)"
+        od=$(staged "$W/ref_$tag.err" deferred)
+        [[ $od -eq 0 ]] || fail "ref_$tag: the staged extension held seeds back (deferred=$od)"
+        sd=$(staged "$W/def_$tag.err" deferred)
+        sp=$(staged "$W/def_$tag.err" purged)
+        sl=$(staged "$W/def_$tag.err" late)
+        [[ $p == dup || $sd -gt 0 ]] || fail "def_$tag: no seed held back under --meth"
+        [[ $sd -eq $((sp + sl)) ]] || fail "def_$tag: held back $sd != purged $sp + second batch $sl"
+        mc=$(counter "$W/def_$tag.err" contained_deferred)
+        [[ $mc -eq 0 ]] || fail "def_$tag: the two-wave deferral ran on a staged run (contained_deferred=$mc)"
+        mtotal=$((mtotal + sp))
+        mlate=$((mlate + sl))
+        ok "byte-identity staged == --keep-contained-ext ($tag); staged_purged=$sp staged_late=$sl"
+    done
+done
+[[ $mtotal -gt 0 ]] || fail "the staged extension never purged a seed under --meth"
+[[ $mlate -gt 0 ]] || fail "the staged extension never ran its second batch under --meth"
+ok "staged extension exercised under --meth: staged_purged=$mtotal staged_late=$mlate"
