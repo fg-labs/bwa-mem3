@@ -145,6 +145,14 @@ printf 'static int g() { return rescue_env_int("BWA3_RESCUE_GAMMA", 3); }\n' > "
 printf '/* docs/src/developer-guide/rescue.md */\n' >> "$d/src/rescue_y.cpp"
 check "src/ reads an unlisted knob" FAIL "$d" "reads BWA3_RESCUE_GAMMA, which is not in the knob list"
 
+# An unlisted integer knob has no listed default to compare; the lint must go on to
+# report the drift after it, not stop at the first failure.
+d="$(build_fixture)"
+printf 'static int g() { return rescue_env_int("BWA3_RESCUE_GAMMA", 3); }\n' > "$d/src/rescue_y.cpp"
+printf '/* docs/src/developer-guide/rescue.md */\n' >> "$d/src/rescue_y.cpp"
+edit "$d/docs/src/whats-different/performance.md" '| `BWA3_RESCUE_BETA=<n>` | threshold |' ''
+check "an unlisted knob does not hide a later failure" FAIL "$d" "has no row for BWA3_RESCUE_BETA"
+
 d="$(build_fixture)"
 edit "$d/src/rescue_x.cpp" 'rescue_env_int("BWA3_RESCUE_BETA", 7)' '7'
 bash "$gen" "$d" > "$d/docs/_generated/rescue/knobs.md"

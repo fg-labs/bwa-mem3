@@ -88,7 +88,9 @@ if [[ -z $knob_rows ]]; then
     exit 1
 fi
 listed="$(cut -d'`' -f2 <<< "$knob_rows" | sort)"
-listed_default() { grep -F "| \`$1\` |" <<< "$knob_rows" | cut -d'`' -f4; }
+# Empty for a knob the list lacks (already a failure below), so the lint goes on to report the
+# rest rather than stopping there under pipefail.
+listed_default() { { grep -F "| \`$1\` |" <<< "$knob_rows" || true; } | cut -d'`' -f4; }
 
 if [[ ! -f $generated ]]; then
     fail "$generated is missing; run \`make docs-rescue-knobs\` and commit it"
