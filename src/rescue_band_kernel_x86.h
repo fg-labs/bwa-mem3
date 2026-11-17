@@ -5,10 +5,10 @@
  * anonymous namespace, the run_jobs helpers as file-scope statics). Same band
  * coordinates, SoA layout (one byte per lane, RB_L = 32 lanes per position / row), kernels
  * (rb_dp_core<FScan, SC>, rb_dp_wave2<SC>), qe scan and row bookkeeping; every value the caller reads
- * (gmax, te, qe, the row maxima R) is the NEON kernel's for the same lanes. The NEON section has
- * since trimmed its qe scan (a select per cell, no live mask), its te (bytes, written at run ends in
- * pass 0) and its pass dispatch (rb_dp_wave2_pass<SC, EARLY>); this file keeps the earlier forms,
- * which compute the same values. Two encodings differ, because x86 has no NEON TBL / SQADD:
+ * (gmax, te, qe, the row maxima R) is the NEON kernel's for the same lanes, as are rb_dp_wave2's
+ * trims (the qe scan's select per cell with no live mask, te as bytes written at run ends in pass 0,
+ * and the per-pass copies rb_dp_wave2_pass<SC, EARLY>). Two encodings differ, because x86 has no
+ * NEON TBL / SQADD:
  *
  *  - Query pad code 0x80 (RB_QPAD) instead of 0x40. PSHUFB returns 0 only when bit 7 of the index
  *    is set (and otherwise reads its low nibble), so the pad and the nonexistent code 0xC0 must both
@@ -266,29 +266,30 @@ static long rb_dp_core(rb_work &w, int W, int NR, int omax, int ominq, int omask
     return computed;
 }
 
-/* rb_qe_scan as the NEON section first had it (match & kv under the live mask, a max per slot), 32
- * lanes; the NEON scan now keeps the last match with a select and no mask, for the same result. */
+/* rb_qe_scan of the NEON section, 32 lanes: each lane's last matching band index is kept with one
+ * select per cell, scanning k upward, with no live mask (see there for why the largest matching k
+ * is live either way: every dead cell of a lane lies below its live ones, and a lane in msk has a
+ * live cell holding gmax), two cells sharing one position vector (m1 keeps the odd slot's position
+ * less one, at most 254). */
 static inline void rb_qe_scan(rb_work &w, const uint8_t *Hrow, int row, int W, int omax, int ominq,
                               __m256i msk, __m256i gmax)
 {
     const int khi = std::min(W - 1, row + omax), klo = std::max(0, row + ominq);
-    const __m256i v1 = _mm256_set1_epi8(1), v2 = _mm256_set1_epi8(2), zero = _mm256_setzero_si256();
+    const __m256i v2 = _mm256_set1_epi8(2), zero = _mm256_setzero_si256(), ones = _mm256_set1_epi8(-1);
     __m256i chunk = rb_ld(w.kb_chunk), off = rb_ld(w.kb_off);
-    const uint8_t *QL = w.QL.data();
     for (int k0 = klo, c = klo / 255; k0 <= khi; k0 = (c + 1) * 255, c++) {
         const int k1 = std::min(khi, c * 255 + 254);
         __m256i m0 = zero, m1 = zero;
         __m256i kv = _mm256_set1_epi8((char)(uint8_t)(k0 - c * 255 + 1));
-        const uint8_t *hp = Hrow + (size_t)k0 * 32, *qp = QL + (size_t)(row + W - 1 - k0) * 32;   // p = row + W-1-k
+        const uint8_t *hp = Hrow + (size_t)k0 * 32;
         int k = k0;
-        for (; k + 1 <= k1; k += 2, hp += 64, qp -= 64, kv = _mm256_add_epi8(kv, v2)) {
-            const __m256i e0 = _mm256_and_si256(_mm256_cmpeq_epi8(rb_ld(hp), gmax), rb_ld(qp));
-            const __m256i e1 = _mm256_and_si256(_mm256_cmpeq_epi8(rb_ld(hp + 32), gmax), rb_ld(qp - 32));
-            m0 = _mm256_max_epu8(m0, _mm256_and_si256(e0, kv));
-            m1 = _mm256_max_epu8(m1, _mm256_and_si256(e1, _mm256_add_epi8(kv, v1)));
+        for (; k + 1 <= k1; k += 2, hp += 64, kv = _mm256_add_epi8(kv, v2)) {
+            m0 = _mm256_blendv_epi8(m0, kv, _mm256_cmpeq_epi8(rb_ld(hp), gmax));
+            m1 = _mm256_blendv_epi8(m1, kv, _mm256_cmpeq_epi8(rb_ld(hp + 32), gmax));
         }
-        if (k <= k1) m0 = _mm256_max_epu8(m0, _mm256_and_si256(_mm256_and_si256(_mm256_cmpeq_epi8(rb_ld(hp), gmax), rb_ld(qp)), kv));
-        const __m256i mm = _mm256_max_epu8(m0, m1);
+        if (k <= k1) m0 = _mm256_blendv_epi8(m0, kv, _mm256_cmpeq_epi8(rb_ld(hp), gmax));
+        // m1 holds an odd-slot position less one (at most 254): add the one back where set
+        const __m256i mm = _mm256_max_epu8(m0, _mm256_sub_epi8(m1, _mm256_xor_si256(_mm256_cmpeq_epi8(m1, zero), ones)));
         const __m256i none = _mm256_cmpeq_epi8(mm, zero);
         off = _mm256_blendv_epi8(mm, off, none);
         chunk = _mm256_blendv_epi8(_mm256_set1_epi8((char)(uint8_t)c), chunk, none);
@@ -297,13 +298,15 @@ static inline void rb_qe_scan(rb_work &w, const uint8_t *Hrow, int row, int W, i
     rb_st(w.kb_off, _mm256_blendv_epi8(rb_ld(w.kb_off), off, msk));
 }
 
-/* rb_dp_wave2 of the NEON section (the default kernel: the fused cell on two rows per step with
- * the direct qe scan), 32 lanes; see there for the pairing argument. te is written on every
- * improving row here, and the pass is a runtime argument (the NEON kernel's earlier form). The
- * pair (r, k), (r + 1, k + 1) shares the query slot p, so one A / QL / BI load serves both. */
-template <int SC>
-static long rb_dp_wave2(rb_work &w, int W, int NR, int omax, int ominq, int omaskq, bool early)
+/* rb_dp_wave2_pass of the NEON section (the default kernel: the fused cell on two rows per step
+ * with the direct qe scan), 32 lanes; see there for the pairing argument and for te (pass 0 writes
+ * it where each run of improving rows ends, pass 1 on every improving row). EARLY (pass 1) is a
+ * template parameter, so each pass gets its own copy without the other's tests. The pair (r, k),
+ * (r + 1, k + 1) shares the query slot p, so one A / QL / BI load serves both. */
+template <int SC, bool EARLY>
+static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int omaskq)
 {
+    constexpr bool early = EARLY;
     constexpr bool Sym = SC != RB_SC_GEN;
     long computed = 0;
     const rb_consts<SC> K(w);
@@ -318,14 +321,26 @@ static long rb_dp_wave2(rb_work &w, int W, int NR, int omax, int ominq, int omas
     __m256i gmax = _mm256_setzero_si256(), pend = _mm256_setzero_si256();
     const __m256i tgt = rb_ld(w.target);
     int rlast = NR - 1;
-    __m256i te_lo = _mm256_setzero_si256(), te_hi = _mm256_setzero_si256();
+    /* te, the last row a lane improved on, as its low and high bytes (see the NEON section). Rows
+     * only grow, so the high byte stays 0 until the first write at a row >= 256. */
+    __m256i te_lo8 = _mm256_setzero_si256(), te_hi8 = _mm256_setzero_si256();
+    auto set_te = [&](__m256i m, int row) {
+        te_lo8 = _mm256_blendv_epi8(te_lo8, _mm256_set1_epi8((char)(uint8_t)row), m);
+        if (row >= 256) te_hi8 = _mm256_blendv_epi8(te_hi8, _mm256_set1_epi8((char)(uint8_t)(row >> 8)), m);
+    };
+    /* The lanes in m whose improving run ended at `row` (H in Hrow, best g): their te (pass 0) and
+     * qe. Every flush goes through here, so the te write cannot be left out of one. */
+    auto flush_run = [&](__m256i m, int row, const uint8_t *Hrow, __m256i g) {
+        if (!early) set_te(m, row);
+        rb_qe_scan(w, Hrow, row, W, omax, ominq, m, g);
+    };
     auto row_update = [&](int row, __m256i rmax, __m256i rref) -> __m256i {
         rb_st(Rout + (size_t)row * 32, rmax);
         const __m256i imp = _mm256_and_si256(rb_gt_u8(rmax, gmax), _mm256_cmpgt_epi8(rref, m1));
         __m256i flush = _mm256_andnot_si256(imp, pend);
         if (early) flush = _mm256_and_si256(flush, _mm256_cmpeq_epi8(gmax, tgt));
         gmax = _mm256_blendv_epi8(gmax, rmax, imp);
-        rb_te_update(te_lo, te_hi, imp, row);
+        if (early) set_te(imp, row);
         pend = imp;
         rlast = row;
         return flush;
@@ -351,7 +366,7 @@ static long rb_dp_wave2(rb_work &w, int W, int NR, int omax, int ominq, int omas
             f = _mm256_max_epu8(h07, _mm256_subs_epu8(f, vEI));
         }
         const __m256i flush = row_update(r, rmax, rref);
-        if (rb_mask32(flush)) rb_qe_scan(w, Hp, r - 1, W, omax, ominq, flush, gmax);
+        if (rb_mask32(flush)) flush_run(flush, r - 1, Hp, gmax);
         std::swap(Hp, Ha);
         return early && rb_all_ge(gmax, tgt);
     };
@@ -419,7 +434,7 @@ static long rb_dp_wave2(rb_work &w, int W, int NR, int omax, int ominq, int omas
         const __m256i flush_a = row_update(r, rmax_a, rref_a);
         const __m256i gmax_a = gmax;
         if (early && rb_all_ge(gmax_a, tgt)) {
-            if (rb_mask32(flush_a)) rb_qe_scan(w, Hp, r - 1, W, omax, ominq, flush_a, gmax_a);
+            if (rb_mask32(flush_a)) flush_run(flush_a, r - 1, Hp, gmax_a);
             std::swap(Hp, Ha);
             stop = true;
             break;
@@ -427,19 +442,30 @@ static long rb_dp_wave2(rb_work &w, int W, int NR, int omax, int ominq, int omas
         computed += khi_b - klo_b + 1;
         const __m256i flush_b = row_update(r + 1, rmax_b, rref_b);
         if (rb_mask32(_mm256_or_si256(flush_a, flush_b))) {
-            if (rb_mask32(flush_a)) rb_qe_scan(w, Hp, r - 1, W, omax, ominq, flush_a, gmax_a);
-            if (rb_mask32(flush_b)) rb_qe_scan(w, Ha, r, W, omax, ominq, flush_b, gmax);
+            // disjoint: a lane in flush_a did not improve at row r, so it is not pending at r + 1
+            if (rb_mask32(flush_a)) flush_run(flush_a, r - 1, Hp, gmax_a);
+            if (rb_mask32(flush_b)) flush_run(flush_b, r, Ha, gmax);
         }
         uint8_t *t = Hp; Hp = Hb; Hb = Ha; Ha = t;
         stop = early && rb_all_ge(gmax, tgt);
     }
     if (!stop && r < NR) single_row(r);
-    __m256i fin = pend;
+    __m256i fin = pend;   // the runs still open at the last row (pass 0: all of them)
     if (early) fin = _mm256_and_si256(fin, _mm256_cmpeq_epi8(gmax, tgt));
-    if (rb_mask32(fin)) rb_qe_scan(w, Hp, rlast, W, omax, ominq, fin, gmax);
-    rb_te_store(w, te_lo, te_hi);
+    if (rb_mask32(fin)) flush_run(fin, rlast, Hp, gmax);
+    // te bytes to u16 lanes 0-15 / 16-31 (the unpacks interleave within each 128-bit half)
+    const __m256i tl = _mm256_unpacklo_epi8(te_lo8, te_hi8), th = _mm256_unpackhi_epi8(te_lo8, te_hi8);
+    _mm256_store_si256((__m256i *)w.te, _mm256_permute2x128_si256(tl, th, 0x20));
+    _mm256_store_si256((__m256i *)(w.te + 16), _mm256_permute2x128_si256(tl, th, 0x31));
     rb_st(w.gmax, gmax);
     return computed;
+}
+
+template <int SC>
+static long rb_dp_wave2(rb_work &w, int W, int NR, int omax, int ominq, int omaskq, bool early)
+{
+    return early ? rb_dp_wave2_pass<SC, true>(w, W, NR, omax, ominq, omaskq)
+                 : rb_dp_wave2_pass<SC, false>(w, W, NR, omax, ominq, omaskq);
 }
 
 }  // namespace

@@ -1375,9 +1375,11 @@ rescue_band_harness: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE
 test/rescue_band_harness.o: test/rescue_band_harness.cpp $(FLAGS_STAMP)
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
-# Kernel-level differential of the NEON banded rescue kernels (rb_dp_wave2 vs rb_dp_core<true>,
-# every row maximum, gmax and te). It #includes src/rescue_band.cpp to reach the static kernels;
-# libbwa.a supplies everything else. On x86 it builds to a SKIP.
+# Kernel-level differential of the banded rescue kernels (rb_dp_wave2 vs rb_dp_core<true>, every
+# row maximum, gmax, te and query end): the NEON kernels on aarch64 and the AVX2 kernels on x86
+# with an avx2 or avx512bw floor. It #includes src/rescue_band.cpp to reach the static kernels;
+# libbwa.a supplies everything else. It builds to a SKIP only on an x86 floor without the AVX2
+# band kernel.
 .PHONY: rescue-band-kernel-eq
 rescue-band-kernel-eq: rescue_band_kernel_eq
 rescue_band_kernel_eq: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) test/rescue_band_kernel_eq.o
