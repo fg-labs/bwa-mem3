@@ -8820,16 +8820,33 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
      * before bucket b's end and no pair runs below its w_need, and a pair that certifies at
      * its own ceiling certifies at a wider one (same in-band optimum S, and band_cert_ok's
      * w >= d_max only gets easier as w grows). */
+    /* Small buckets. A bucket call has a fixed cost (the length sort, the dedup wrapper, the
+     * kernel's setup and SoA packing) and pays for whole lane groups, so a call of a few dozen
+     * pairs costs more per pair than the ladder's opt->w rung, where the same pairs would ride in
+     * the partial groups of a much larger call. Real reads hit this: their batches yield few
+     * eligible pairs per bucket (chr21 real PE on Zen 3: 20-40 pairs per bucket call against
+     * hundreds on simulated reads), and the rung then cost more than it saved. So a bucket with
+     * fewer than min_n pairs carries ALL of them up a ceiling, and a top bucket still below
+     * min_n is not run: its pairs go to the ladder with the ineligible ones. Byte-identical
+     * either way, by the argument below: a pair certified in any bucket gets the full ladder's
+     * fields, and a pair the rung does not run is scored by the ladder itself. */
+    /* A non-negative integer (rescue_env_int): a malformed or negative value is reported and
+     * takes the default, rather than becoming 0 (every bucket to the rung) through atoi. */
+    static const int min_groups = rescue_env_int("BWA3_PROBE_RUNG_MIN_GROUPS", 4);
+    int skip_top = 0;
     {
       const int group_lanes = bsw_rung_group_lanes(tier);
+      /* 64-bit: min_groups is any non-negative int, and floor * lanes must not wrap */
+      const int64_t min_n = (int64_t)min_groups * group_lanes;
       const int b_top = bucket_of(w_cap);
       int carry = 0;
       for (int b = 0; b < NBUCK; b++) {
         const int tot = cnt[b] + carry;
-        carry = (b < b_top) ? tot % group_lanes : 0;
+        carry = (b < b_top) ? (tot < min_n ? tot : tot % group_lanes) : 0;
         cnt[b] = tot - carry;
       }
       for (int b = 1; b < NBUCK; b++) off[b] = off[b - 1] + cnt[b - 1];
+      skip_top = cnt[b_top] > 0 && cnt[b_top] < min_n;
     }
 
     /* Score each non-empty bucket at its ceiling, capped at w_cap, and certify there;
@@ -8840,18 +8857,28 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
       if (cnt[b] <= 0) continue;
       const int32_t Wb = min_(BUCKET_CEIL[b], (int32_t)w_cap);
       SeqPair *bkt = elig + off[b];
-      sym->set_guard_overshoot(true);
-      bsw_run_tier(tier, opt, av_v, sym, ot, ob,
-                   bkt, ref, qer, cnt[b], nthreads, Wb, scratch, scratch, hist);
-      sym->set_guard_overshoot(false);
+      const bool to_ladder = skip_top && b == bucket_of(w_cap);
+      /* One line per non-empty bucket, run or handed to the ladder (ladder=1: count is the
+       * pairs the ladder scores instead; width is the one the rung would have run). */
       if (report_routing) {
           int incoming = 0;
           for (int j = 0; j < b; j++) incoming += raw_cnt[j] - cnt[j];
           const int outgoing = incoming + raw_cnt[b] - cnt[b];
-          fprintf(stderr, "[probe-rung] cap=%d width=%d lanes=%d top=%d raw=%d incoming=%d outgoing=%d count=%d\n",
+          fprintf(stderr, "[probe-rung] cap=%d width=%d lanes=%d top=%d raw=%d incoming=%d outgoing=%d count=%d "
+                  "ladder=%d\n",
                   w_cap, Wb, bsw_rung_group_lanes(tier), b == bucket_of(w_cap),
-                  raw_cnt[b], incoming, outgoing, cnt[b]);
+                  raw_cnt[b], incoming, outgoing, cnt[b], (int)to_ladder);
       }
+      if (to_ladder) {
+        /* Too few to run (see min_groups): the ladder scores them. off[b] >= n_fail, so the
+         * compaction never overwrites a pair it has yet to read. */
+        for (int l = 0; l < cnt[b]; l++) elig[n_fail++] = bkt[l];
+        continue;
+      }
+      sym->set_guard_overshoot(true);
+      bsw_run_tier(tier, opt, av_v, sym, ot, ob,
+                   bkt, ref, qer, cnt[b], nthreads, Wb, scratch, scratch, hist);
+      sym->set_guard_overshoot(false);
       for (int l = 0; l < cnt[b]; l++) {
         ext_prefetch_region_ahead(av_v, bkt, l, cnt[b]);
         SeqPair *sp = &bkt[l];

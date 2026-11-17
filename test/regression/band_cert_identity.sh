@@ -41,8 +41,19 @@
 #   BWA_MEM3          — path to the bwa-mem3 binary under test
 #   BAND_CERT_PHIX_FA — path to test/fixtures/phix.fa (the reference source)
 #   BAND_CERT_WORK_DIR — directory for fixture-private intermediates
+#   BAND_CERT_ROUTING_REQUIRED — optional; when non-empty, a small-bucket floor leg whose
+#                      routing this fixture cannot reach at the host's lane count (x86: 32 or 64
+#                      8-bit lanes) FAILs instead of reporting SKIP:. Set where the fixture reaches
+#                      every leg (16 lanes: NEON).
 
 set -euo pipefail
+# The knobs this script sets per run; an exported value must not leak into the runs
+# that leave them at their defaults (the default-floor leg checks the default of 4).
+unset BWA3_PROBE_RUNG_MIN_GROUPS BWA3_PROBE_RUNG_LANE_BAND BWA3_BSW16_PROBE_MAXLEN \
+    BWA3_PROBE_RUNG_STATS BWA3_BAND_CERT_TRACE
+# One block of reads per align item on every host: the small-bucket routing legs expect
+# bucket sizes from this fixture that a host's wider pooling default would change.
+export BWA3_XBATCH_EXT=1
 # shellcheck source=test/framework/dna.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../framework" && pwd)/dna.sh"
 # Any command that fails unexpectedly (index/aligner/diff/conversion) exits via
@@ -323,7 +334,10 @@ def_sam="$BAND_CERT_WORK_DIR/default.sam"
 raw_sam="$BAND_CERT_WORK_DIR/no_band_cert.sam"
 def_trace="$BAND_CERT_WORK_DIR/default.trace"
 raw_trace="$BAND_CERT_WORK_DIR/no_band_cert.trace"
-BWA3_EXT_WIDE_MINLEN=1000000 BWA3_BAND_CERT_TRACE=1 "$BWA_MEM3" mem "$ref" "$r1" "$r2" > "$def_sam" 2> "$def_trace"
+# BWA3_PROBE_RUNG_MIN_GROUPS=0 runs every non-empty rung bucket: at the default, this small
+# fixture's buckets fall below the lane-group floor and go to the ladder, which would leave the
+# certificate unexercised. The default floor is checked for parity further down.
+BWA3_PROBE_RUNG_MIN_GROUPS=0 BWA3_EXT_WIDE_MINLEN=1000000 BWA3_BAND_CERT_TRACE=1 "$BWA_MEM3" mem "$ref" "$r1" "$r2" > "$def_sam" 2> "$def_trace"
 BWA3_EXT_WIDE_MINLEN=1000000 BWA3_BAND_CERT_TRACE=1 "$BWA_MEM3" mem --no-band-cert "$ref" "$r1" "$r2" > "$raw_sam" 2> "$raw_trace"
 
 # Observe the stored band at the real selector, then compare the real finalized
@@ -595,7 +609,10 @@ ab_identical "combined (-d 15 -L 10)" -d 15 -L 10
 # Routing records also reject calls above the cap and non-top buckets at the
 # cap; output parity alone cannot detect this unnecessary work.
 ab_identical_certified() { # <label> <mem args...>: ab_identical, band_cert kept on
-    BWA3_PROBE_RUNG_STATS=1 ab_identical "$@"
+    # BWA3_PROBE_RUNG_MIN_GROUPS=0 runs every non-empty bucket, so the carry checked below is the
+    # plain partial-group carry. At the default, buckets too small to fill min-groups lane groups
+    # go up whole and a small top bucket goes to the ladder, which these few pairs would hit.
+    BWA3_PROBE_RUNG_MIN_GROUPS=0 BWA3_PROBE_RUNG_STATS=1 ab_identical "$@"
     if grep -q 'outside the certified-band safety envelope' "$BAND_CERT_WORK_DIR/ab_def.err"; then
         echo "FAIL: band_cert fell back to the full-width ladder under '$1', so the A/B compared --no-band-cert with itself" >&2
         exit 1
@@ -603,10 +620,12 @@ ab_identical_certified() { # <label> <mem args...>: ab_identical, band_cert kept
     # Each record describes an actual bucket call, before dedup or meth partitioning.
     # Recompute the carry from the raw count and incoming remainder; checking only
     # total eligible pairs would not detect a deleted carry or an over-cap call.
-    if ! mawk '
+    # At a floor of 0 no bucket is too small, so every record must be a run (ladder=0).
+    if ! awk '
         /^\[probe-rung\]/ {
-            delete f
+            for (k in f) delete f[k]
             for (i = 2; i <= NF; i++) { split($i, kv, "="); f[kv[1]] = kv[2] + 0 }
+            if (!("ladder" in f) || f["ladder"] != 0) { bad = 1; next }
             n += f["count"] > 0
             total = f["raw"] + f["incoming"]
             if (f["lanes"] <= 0) { bad = 1; next }
@@ -626,6 +645,96 @@ ab_identical_certified() { # <label> <mem args...>: ab_identical, band_cert kept
 }
 ab_identical_certified "rung cap 20 (-d 70)" -d 70
 ab_identical_certified "rung cap 20 (-w 30)" -w 30
+# Small-bucket routing. A bucket with fewer than min_n = floor * lanes pairs (the floor is
+# BWA3_PROBE_RUNG_MIN_GROUPS, default 4) carries ALL of them up a ceiling, and a top bucket still
+# below min_n is not run: its pairs go to the ladder with the ineligible ones. Output parity holds
+# by construction (a pair the rung does not run is scored by the ladder), so it cannot show the
+# routing; the [probe-rung] records can. Recompute each call's carry under the floor: a non-top
+# record keeps tot - carry with carry = tot below min_n and tot % lanes otherwise; a top record
+# keeps everything; every record that ran (ladder=0) holds at least min_n pairs. A top bucket
+# still below min_n is not run and prints ladder=1: it must be the top record, keep all its
+# pairs (count = raw + incoming, no carry out) and hold more than 0 but fewer than min_n. A carry
+# of a whole bucket shows up only on the record after it, as incoming >= lanes, which the
+# partial-group carry (always below lanes) cannot produce: at a floor of 2 or more it must show
+# one wherever a non-top bucket holds at least lanes but fewer than min_n pairs, and a run
+# (ladder=0) must show wherever a bucket reaches min_n. Which of these the fixture's buckets
+# allow depends on the lane count (16 on NEON, 32 or 64 on x86 at the 8-bit width): where they
+# allow neither, the per-record checks still apply and the leg reports SKIP: for the rest.
+ab_rung_floor() { # <label> <floor, or "" for the default> <mem args...>
+    local label="$1" floor="$2"
+    shift 2
+    if [ -n "$floor" ]; then
+        BWA3_PROBE_RUNG_MIN_GROUPS="$floor" BWA3_PROBE_RUNG_STATS=1 ab_identical "$label" "$@"
+    else
+        BWA3_PROBE_RUNG_STATS=1 ab_identical "$label" "$@"
+    fi
+    local rc=0
+    awk -v g="${floor:-4}" '
+        /^\[probe-rung\]/ {
+            for (k in f) delete f[k]
+            for (i = 2; i <= NF; i++) { split($i, kv, "="); f[kv[1]] = kv[2] + 0 }
+            if (!("ladder" in f)) { bad = 1; next }
+            tot = f["raw"] + f["incoming"]
+            min_n = g * f["lanes"]
+            if (f["lanes"] <= 0) { bad = 1; next }
+            if (f["lanes"] > maxl) maxl = f["lanes"]
+            if (f["incoming"] >= f["lanes"]) whole++
+            if (tot >= min_n) can_run = 1
+            if (!f["top"] && tot >= f["lanes"] && tot < min_n) can_whole = 1
+            if (f["ladder"] == 1) {
+                if (!f["top"] || f["outgoing"] != 0 || f["count"] != tot ||
+                    f["count"] >= min_n || f["count"] <= 0)
+                    bad = 1
+                next
+            }
+            if (f["ladder"] != 0) { bad = 1; next }
+            n++
+            carry = f["top"] ? 0 : (tot < min_n ? tot : tot % f["lanes"])
+            if (f["outgoing"] != carry || f["count"] != tot - carry || f["count"] < min_n || f["count"] <= 0)
+                bad = 1
+        }
+        END {
+            if (bad || (n == 0 && can_run) || (g >= 2 && whole == 0 && can_whole)) exit 1
+            if (n == 0 || (g >= 2 && whole == 0)) {
+                print maxl " " (n == 0 ? "no bucket reaches the floor, so none runs" : "no bucket below the floor holds a whole lane group")
+                exit 3
+            }
+        }
+    ' "$BAND_CERT_WORK_DIR/ab_def.err" > "$BAND_CERT_WORK_DIR/floor_why.txt" || rc=$?
+    if [ "$rc" -eq 3 ]; then
+        local lanes why
+        read -r lanes why < "$BAND_CERT_WORK_DIR/floor_why.txt"
+        local msg="probe-rung routing at a floor of ${floor:-the default} lane groups under '$label' at $lanes lanes (tier ${BWAMEM3_FORCE_TIER:-default}): $why with this fixture; the per-record checks passed"
+        if [[ -n ${BAND_CERT_ROUTING_REQUIRED:-} ]]; then
+            echo "FAIL: BAND_CERT_ROUTING_REQUIRED is set: $msg" >&2
+            exit 1
+        fi
+        echo "SKIP: $msg"
+    elif [ "$rc" -ne 0 ]; then
+        echo "FAIL: probe-rung small-bucket routing at a floor of ${floor:-the default} lane groups was not observed correctly under '$label'" >&2
+        grep '^\[probe-rung\]' "$BAND_CERT_WORK_DIR/ab_def.err" | head -10 >&2 || true
+        exit 1
+    fi
+}
+ab_rung_floor "rung min one lane group (-d 70)" 1 -d 70
+ab_rung_floor "rung min three lane groups (-d 70)" 3 -d 70
+ab_rung_floor "rung at the default floor (-d 70)" "" -d 70
+# A floor no bucket reaches carries every bucket up whole to the top one, which is then too
+# small to run: every pair goes to the ladder, so no record may show a run (ladder=0) and the
+# top bucket's hand-off must print (ladder=1). The cap legs above show this fixture and these
+# options do run the rung at a floor of 0. The largest floor (INT_MAX) times the lane count
+# must not wrap to a small or negative pair count either.
+for floor in 100000 2147483647; do
+    BWA3_PROBE_RUNG_MIN_GROUPS=$floor BWA3_PROBE_RUNG_STATS=1 ab_identical "rung floor $floor above every bucket (-d 70)" -d 70
+    if grep -q '^\[probe-rung\].* ladder=0$' "$BAND_CERT_WORK_DIR/ab_def.err"; then
+        echo "FAIL: a probe-rung bucket ran although no bucket reaches a floor of $floor lane groups" >&2
+        exit 1
+    fi
+    if ! grep -q '^\[probe-rung\].* ladder=1$' "$BAND_CERT_WORK_DIR/ab_def.err"; then
+        echo "FAIL: no probe-rung record shows the top bucket handed to the ladder at a floor of $floor lane groups" >&2
+        exit 1
+    fi
+done
 echo "PASS: default == --no-band-cert across non-default -d/-w/-L/-O/-E/-A/-B"
 
 # --- BAM path: same assertion, if samtools is available. ---
