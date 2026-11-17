@@ -344,6 +344,44 @@ static uint8_t *matesw_skip_slot(mem_cache *mmc, int32_t tid, int64_t anchor)
     return &mmc->rescue_skip_set[tid][anchor];
 }
 
+/* Grow this tid's three pair arrays (seqPairArrayAux, seqPairArrayLeft128, seqPairArrayRight128,
+ * which share mem_cache::wsize) to new_wsize pairs plus the MAX_LINE_LEN pad. They move, so a
+ * caller reloads every pointer it holds into them. */
+static void matesw_pair_arrays_grow(mem_cache *mmc, int32_t tid, int64_t new_wsize)
+{
+    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating seqPairs in %s\n", tid, __func__);
+    mmc->wsize[tid] = new_wsize;
+    const size_t bytes = (size_t)(new_wsize + MAX_LINE_LEN) * sizeof(SeqPair);
+    // realloc into a temp + xassert: a failed grow must not leak
+    // the old block and leave a NULL slot that later writes deref.
+    SeqPair *tmp_aux = (SeqPair *) realloc(mmc->seqPairArrayAux[tid], bytes);
+    xassert(tmp_aux != NULL, "out of memory: seqPairArrayAux");
+    mmc->seqPairArrayAux[tid] = tmp_aux;
+    SeqPair *tmp_left = (SeqPair *) realloc(mmc->seqPairArrayLeft128[tid], bytes);
+    xassert(tmp_left != NULL, "out of memory: seqPairArrayLeft128");
+    mmc->seqPairArrayLeft128[tid] = tmp_left;
+    SeqPair *tmp_right = (SeqPair *) realloc(mmc->seqPairArrayRight128[tid], bytes);
+    xassert(tmp_right != NULL, "out of memory: seqPairArrayRight128");
+    mmc->seqPairArrayRight128[tid] = tmp_right;
+}
+
+/* The anchor at gcnt owns gar[gcnt .. gcnt + 3] (one slot per orientation), and gar is this tid's
+ * seqPairArrayAux read as int32_t. The pcnt check in mem_matesw_batch_pre grows the pair arrays
+ * only for the SW jobs it queues, but every anchor takes its four slots, including one that queues
+ * no job (skipped, declined or proven to fail). gcnt restarts at each rescue round, and a round
+ * spans blocks until it holds enough jobs, so a round of job-less anchors can span a whole
+ * multi-block SAM item (or, at a large -m, one block) and need more slots than the arrays hold.
+ * Grow the pair arrays until gar holds the anchor's slots, and return gar, which a grow moves. */
+static int32_t *matesw_gar_reserve(mem_cache *mmc, int32_t tid, int32_t gcnt)
+{
+    xassert(gcnt >= 0, "mate-rescue slot count overflowed");
+    const int64_t need = (int64_t)gcnt + 4;
+    const int64_t per_pair = (int64_t)(sizeof(SeqPair) / sizeof(int32_t));
+    if ((mmc->wsize[tid] + MAX_LINE_LEN) * per_pair < need)
+        matesw_pair_arrays_grow(mmc, tid, (need + per_pair - 1) / per_pair - MAX_LINE_LEN + 1024);
+    return (int32_t *) mmc->seqPairArrayAux[tid];
+}
+
 /* This tid's banded-rescue batch (mem_cache::rescue_band), created on first use. */
 static RescueBandBatch &matesw_band(mem_cache *mmc, int32_t tid)
 {
@@ -3124,8 +3162,8 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
 
     uint8_t *seqBufRef = mmc->seqBufLeftRef[tid*CACHE_LINE];
     uint8_t *seqBufQer = mmc->seqBufLeftQer[tid*CACHE_LINE];
+    int32_t *gar = matesw_gar_reserve(mmc, tid, gcnt);   // before seqPairArray: a grow moves it
     SeqPair *seqPairArray = mmc->seqPairArrayLeft128[tid];
-    int32_t *gar = (int32_t*) (mmc->seqPairArrayAux[tid]);
 
     int64_t *wsize_pair = &(mmc->wsize[tid]);
     int64_t *wsize_buf_ref = &(mmc->wsize_buf_ref[tid*CACHE_LINE]);
@@ -3470,22 +3508,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
             
                 if (pcnt >= *wsize_pair)
                 {
-                    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating seqPairs in %s\n", tid, __func__);
-                    *wsize_pair += 1024;
-                    // realloc into a temp + xassert: a failed grow must not leak
-                    // the old block and leave a NULL slot that later writes deref.
-                    SeqPair *tmp_aux = (SeqPair *) realloc(mmc->seqPairArrayAux[tid],
-                                                        (*wsize_pair + MAX_LINE_LEN) * sizeof(SeqPair));
-                    xassert(tmp_aux != NULL, "out of memory: seqPairArrayAux");
-                    mmc->seqPairArrayAux[tid] = tmp_aux;
-                    SeqPair *tmp_left = (SeqPair *) realloc(mmc->seqPairArrayLeft128[tid],
-                                                        (*wsize_pair + MAX_LINE_LEN) * sizeof(SeqPair));
-                    xassert(tmp_left != NULL, "out of memory: seqPairArrayLeft128");
-                    mmc->seqPairArrayLeft128[tid] = tmp_left;
-                    SeqPair *tmp_right = (SeqPair *) realloc(mmc->seqPairArrayRight128[tid],
-                                                        (*wsize_pair + MAX_LINE_LEN) * sizeof(SeqPair));
-                    xassert(tmp_right != NULL, "out of memory: seqPairArrayRight128");
-                    mmc->seqPairArrayRight128[tid] = tmp_right;
+                    matesw_pair_arrays_grow(mmc, tid, *wsize_pair + 1024);
                     seqPairArray = mmc->seqPairArrayLeft128[tid];
                     gar = (int32_t*) (mmc->seqPairArrayAux[tid]);
                 }

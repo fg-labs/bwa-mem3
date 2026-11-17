@@ -2294,6 +2294,18 @@ jobs:
           LOW_MEMORY_WORK_DIR=/tmp/low-memory-bytes \
           bash test/regression/low_memory_byte_identity.sh
 
+      - name: byte-identity one block per item == pooled (mate-rescue pooling)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          XBATCH_SYN_FA="$GITHUB_WORKSPACE/test/fixtures/synthetic_1mb.fa" \
+          XBATCH_WORK_DIR=/tmp/xbatch-bytes \
+          bash test/regression/xbatch_identity.sh
+
+      - name: rescue orientation slots hold every anchor of a pooled item
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/rescue_gar_capacity.sh
+
       - name: byte-identity default==--keep-contained-ext (contained-seed skip)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
@@ -2782,6 +2794,11 @@ jobs:
           # reads.
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/chain_flat_replay_identity.sh
+          # Mate rescue keeps four orientation slots per anchor; an item whose
+          # anchors queue no rescue job used to write past the pair arrays, which
+          # a plain build can survive, so asan checks it on the 8-block item.
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/rescue_gar_capacity.sh
           # Re-run the CLI-input safety test against the SAME asan binary. Its
           # bwa_escape trailing-backslash cases are a heap over-read inside
           # libbwa; on the plain (non-asan) build on the canonical row the read

@@ -193,3 +193,59 @@ TEST_CASE("kt_for: every read is handed to exactly one callback, in legal items"
     kt_pool_destroy();
     free(w);
 }
+
+// ---- kt_for_b(): items of a caller-chosen size ------------------------------
+
+namespace {
+
+long g_item_cap;   // the batch the pass was run with
+int  g_full_items; // items of exactly g_item_cap reads
+
+void mark_item_b(void *data, int st, int len, int tid)
+{
+    worker_t *w = (worker_t *) data;
+    if (st < 0 || st % 2 != 0 || len <= 0 || len > g_item_cap || tid < 0 || tid >= w->nthreads
+        || (size_t)st + (size_t)len > g_hits.size()) {
+        __sync_fetch_and_add(&g_bad_items, 1);
+        return;
+    }
+    if (len == g_item_cap) __sync_fetch_and_add(&g_full_items, 1);
+    for (int i = st; i < st + len; ++i) __sync_fetch_and_add(&g_hits[i], 1);
+}
+
+} // namespace
+
+TEST_CASE("kt_for_b: items of several BATCH_SIZE blocks tile the pass"
+          * doctest::test_suite("unit/kt_for")) {
+    // Mate-rescue pooling (XBATCH_MAX in macro.h) runs the paired-end SAM pass
+    // with items of up to XBATCH_MAX * BATCH_SIZE reads: every read must still be
+    // handed out exactly once, no item may exceed the requested size, and a pass
+    // long enough to have a head must actually use full-size items.
+    worker_t *w = (worker_t *) calloc(1, sizeof(worker_t));
+    REQUIRE(w != NULL);
+    const int threads[] = { 1, 4 };
+    const long mults[] = { 1, 3, 4, XBATCH_MAX };
+    for (int nt : threads) {
+        w->nthreads = nt;
+        for (long m : mults) {
+            g_item_cap = m * BATCH_SIZE;
+            const long round = (long)nt * g_item_cap;
+            const int ns[] = { 0, 2, (int)(g_item_cap - 2), (int)(round + 1),
+                               (int)(3 * round + g_item_cap / 2 + 6) };
+            for (int n : ns) {
+                CAPTURE(nt); CAPTURE(m); CAPTURE(n);
+                g_hits.assign((size_t)n, 0);
+                g_bad_items = 0;
+                g_full_items = 0;
+                kt_for_b(mark_item_b, w, n, g_item_cap);
+                CHECK(g_bad_items == 0);
+                int wrong = 0;
+                for (int i = 0; i < n; ++i) wrong += g_hits[i] != 1;
+                CHECK(wrong == 0);
+                if (n > round + g_item_cap) CHECK(g_full_items > 0);
+            }
+        }
+    }
+    kt_pool_destroy();
+    free(w);
+}

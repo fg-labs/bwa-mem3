@@ -374,6 +374,13 @@ void kt_for(void (*func)(void*, int, int, int), void *data, int n)
 	kt_for_nt(func, data, n, ((worker_t*) data)->nthreads);
 }
 
+static void kt_for_nt_b(void (*func)(void*, int, int, int), void *data, int n, int n_threads, long batch);
+
+void kt_for_b(void (*func)(void*, int, int, int), void *data, int n, long batch)
+{
+	kt_for_nt_b(func, data, n, ((worker_t*) data)->nthreads, batch);
+}
+
 /* Create the pool on first use, or rebuild it for a new size. kt_for() is only
  * ever called from the serialized step-1 of kt_pipeline (one chunk in flight at
  * a time), so lazy init here is race-free, and n_threads (= opt->n_threads) is
@@ -428,11 +435,17 @@ static void kt_pool_harvest(int n_threads)
 
 void kt_for_nt(void (*func)(void*, int, int, int), void *data, int n, int n_threads)
 {
+	kt_for_nt_b(func, data, n, n_threads, BATCH_SIZE);
+}
+
+/* kt_for_nt with full items of `batch` reads (kt_for_b's body; kt_for_nt passes BATCH_SIZE). */
+static void kt_for_nt_b(void (*func)(void*, int, int, int), void *data, int n, int n_threads, long batch)
+{
 	if (n_threads < 1) n_threads = 1;  /* nthreads is int16_t; never spin up a 0/negative pool */
 	kt_pool_ensure(n_threads);
 
 	kt_item_layout_t L;
-	kt_item_layout(n, n_threads, BATCH_SIZE, &L);
+	kt_item_layout(n, n_threads, batch, &L);
 	pthread_mutex_lock(&g_kt_pool.mtx);
 	kt_pool_post(func, data, &L, n_threads, NULL);
 	while (g_kt_pool.n_left > 0)
@@ -445,11 +458,17 @@ void kt_for_nt(void (*func)(void*, int, int, int), void *data, int n, int n_thre
 void kt_for_prefix(void (*func)(void*, int, int, int), void *data, int n, int n_threads,
                    kt_prefix_f on_prefix, void *ctx)
 {
+	kt_for_prefix_b(func, data, n, n_threads, BATCH_SIZE, on_prefix, ctx);
+}
+
+void kt_for_prefix_b(void (*func)(void*, int, int, int), void *data, int n, int n_threads,
+                     long batch, kt_prefix_f on_prefix, void *ctx)
+{
 	if (n_threads < 1) n_threads = 1;
 	kt_pool_ensure(n_threads);
 
 	kt_item_layout_t L;
-	kt_item_layout(n, n_threads, BATCH_SIZE, &L);
+	kt_item_layout(n, n_threads, batch, &L);
 	uint8_t *done = (uint8_t*) calloc(L.n_items > 0 ? L.n_items : 1, 1);
 	xassert(done != NULL, "out of memory: kt_for_prefix done flags");
 
