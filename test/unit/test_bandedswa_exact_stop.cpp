@@ -30,6 +30,7 @@
 #include "bandedSWA.h"
 #include "bsw_compact.h"   // bsw_exact_stop_enabled
 #include "bsw_batch.h"
+#include "bsw_compact_tiers.h"
 
 #if HAVE_BSW_VECTOR_8_16
 
@@ -39,55 +40,8 @@ using bwa_tests::ExtPair;
 using bwa_tests::ExtResult;
 using bwa_tests::ExtScoring;
 
-ExtScoring scoring(int a, int b, int o_del, int e_del, int o_ins, int e_ins, int zdrop, int end_bonus)
-{
-    ExtScoring sc;
-    sc.a = a; sc.b = b; sc.o_del = o_del; sc.e_del = e_del; sc.o_ins = o_ins; sc.e_ins = e_ins;
-    sc.zdrop = zdrop; sc.pen_clip = end_bonus;
-    sc.fill_mat();
-    return sc;
-}
-
-using Factory = IBandedPairWiseSW *(*)(int, int, int, int, int, int, const int8_t *, int8_t, int8_t, int);
-
 /// A tier whose 8-bit driver compacts lanes (and so runs the stop), with its lane count.
-struct Tier {
-    std::string name;
-    Factory make;
-    int lanes;
-};
-
-#if defined(__aarch64__)
-IBandedPairWiseSW *make_neon(int o_del, int e_del, int o_ins, int e_ins, int zdrop, int end_bonus,
-                             const int8_t *mat, int8_t a, int8_t b, int nthreads)
-{
-    return new BandedPairWiseSW(o_del, e_del, o_ins, e_ins, zdrop, end_bonus, mat, a, b, nthreads);
-}
-#endif
-
-std::vector<Tier> stop_tiers()
-{
-    std::vector<Tier> ts;
-#if defined(__aarch64__)
-    ts.push_back({"neon", make_neon, 16});
-#elif defined(__x86_64__) || defined(__i386__)
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2")) ts.push_back({"avx2", make_bsw_kernel_avx2, 32});
-    if (__builtin_cpu_supports("avx512bw")) ts.push_back({"avx512bw", make_bsw_kernel_avx512bw, 64});
-#endif
-    /* As test_bandedswa_compact.cpp: a host with no compacting tier is a visible skip, and
-     * BWA_REQUIRE_COMPACTION_TIER (1, or a tier name) makes a missing tier a failure. */
-    const char *req = std::getenv("BWA_REQUIRE_COMPACTION_TIER");
-    if (req != nullptr && req[0] != '\0' && std::string(req) != "0") {
-        const std::string want(req);
-        bool found = want == "1" ? !ts.empty() : false;
-        for (const Tier &t : ts) found = found || t.name == want;
-        if (!found) FAIL("exact lane stop: BWA_REQUIRE_COMPACTION_TIER=" << want << " but this host lacks it");
-    } else if (ts.empty()) {
-        WARN_MESSAGE(false, "exact lane stop: this host has no compacting SIMD tier; skipped");
-    }
-    return ts;
-}
+using Tier = BswCompactTier;
 
 std::unique_ptr<IBandedPairWiseSW> make(const Tier &tier, const ExtScoring &sc, int groups)
 {
@@ -211,7 +165,7 @@ TEST_CASE("exact lane stop: every field equals the plain wrapper and the pair al
         scoring(3, 2, 1, 1, 2, 1, 30, 20),    // cheap gaps: the bound stays loose longer
         scoring(1, 1, 0, 1, 0, 1, 100, 5),    // zero gap opens
     };
-    for (const Tier &tier : stop_tiers()) check_stop(tier, scs, rng, 0);
+    for (const Tier &tier : bsw_compacting_tiers("exact lane stop")) check_stop(tier, scs, rng, 0);
 }
 
 TEST_CASE("exact lane stop: N bases and non-default matrices leave every field unchanged"
@@ -232,7 +186,7 @@ TEST_CASE("exact lane stop: N bases and non-default matrices leave every field u
         with_cell(dflt, 1, 3, 3),                                  // a cell above the match score
         with_n(dflt, 2),                                           // N cells above the match score
     };
-    for (const Tier &tier : stop_tiers())
+    for (const Tier &tier : bsw_compacting_tiers("exact lane stop"))
         for (int n_pct : {2, 10}) check_stop(tier, scs, rng, n_pct);
 }
 

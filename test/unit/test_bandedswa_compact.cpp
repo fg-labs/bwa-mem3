@@ -47,6 +47,7 @@
 #include "bandedSWA.h"
 #include "bsw_batch.h"
 #include "bsw_compact.h"
+#include "bsw_compact_tiers.h"
 #include "ext_ladder.h"
 #include "x86_tier_caps.h"
 
@@ -58,59 +59,19 @@ using bwa_tests::ExtPair;
 using bwa_tests::ExtResult;
 using bwa_tests::ExtScoring;
 
-using Factory = IBandedPairWiseSW *(*)(int, int, int, int, int, int, const int8_t *, int8_t, int8_t, int);
-
 /// A tier that compacts, with its getScores8 lane count.
-struct Tier {
-    std::string name;
-    Factory make;
-    int lanes;
-};
+using Tier = BswCompactTier;
 
 #if defined(__aarch64__)
 /* Defined by libbwa.a's bandedSWA.o: the BSW8_ROW_LEAN setting it was built with. */
 extern "C" int bsw8_row_lean_enabled(void);
-
-IBandedPairWiseSW *make_neon(int o_del, int e_del, int o_ins, int e_ins, int zdrop, int end_bonus,
-                             const int8_t *mat, int8_t a, int8_t b, int nthreads)
-{
-    return new BandedPairWiseSW(o_del, e_del, o_ins, e_ins, zdrop, end_bonus, mat, a, b, nthreads);
-}
 #endif
 
+/// The compacting tiers this host runs (bsw_compact_tiers.h: a tier this host cannot run is
+/// skipped visibly, and BWA_REQUIRE_COMPACTION_TIER makes a missing one a failure).
 std::vector<Tier> compacting_tiers()
 {
-    std::vector<Tier> ts;
-#if defined(__aarch64__)
-    ts.push_back({"neon", make_neon, 16});
-#elif defined(__x86_64__) || defined(__i386__)
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2")) ts.push_back({"avx2", make_bsw_kernel_avx2, 32});
-    if (bwa_tests::host_runs_avx512bw_kernels()) ts.push_back({"avx512bw", make_bsw_kernel_avx512bw, 64});
-#endif
-    // A tier this host cannot run is skipped, and an empty list would make every
-    // equivalence test loop over zero tiers and pass vacuously, so the skip must be
-    // visible in the test outcome rather than a silent MESSAGE: an empty list records
-    // a WARN (counted by doctest). BWA_REQUIRE_COMPACTION_TIER turns a missing tier
-    // into a hard failure, so a driver's field-by-field equivalence cannot go
-    // unchecked where it must run: set to 1 it requires some compacting tier; set
-    // to a tier name (the AVX-512 CI job sets avx512bw) it requires that tier, so a
-    // misspelled name fails rather than passing. Unset, empty or 0: no requirement.
-    const char *req = std::getenv("BWA_REQUIRE_COMPACTION_TIER");
-    if (req != nullptr && req[0] != '\0' && std::string(req) != "0") {
-        const std::string want(req);
-        const bool named = want != "1";
-        const bool found = named ? std::any_of(ts.begin(), ts.end(), [&](const Tier &t) { return t.name == want; })
-                                 : !ts.empty();
-        if (!found)
-            FAIL("lane compaction: BWA_REQUIRE_COMPACTION_TIER=" << want << " but this host has "
-                 << (named ? "no such compacting SIMD tier" : "no compacting SIMD tier")
-                 << "; the equivalence tests cannot run");
-    } else if (ts.empty()) {
-        WARN_MESSAGE(false, "lane compaction: this host has no compacting SIMD tier (needs avx2 or "
-                            "avx512bw on x86); the compacting-tier equivalence tests are skipped here");
-    }
-    return ts;
+    return bsw_compacting_tiers("lane compaction");
 }
 
 std::unique_ptr<IBandedPairWiseSW> make(Factory f, const ExtScoring &sc, int groups, int min_w)
@@ -119,15 +80,6 @@ std::unique_ptr<IBandedPairWiseSW> make(Factory f, const ExtScoring &sc, int gro
         f(sc.o_del, sc.e_del, sc.o_ins, sc.e_ins, sc.zdrop, sc.pen_clip, sc.mat, (int8_t)sc.a, (int8_t)sc.b, 1));
     k->set_lane_compaction(groups, min_w);
     return k;
-}
-
-ExtScoring scoring(int a, int b, int o_del, int e_del, int o_ins, int e_ins, int zdrop, int end_bonus)
-{
-    ExtScoring sc;
-    sc.a = a; sc.b = b; sc.o_del = o_del; sc.e_del = e_del; sc.o_ins = o_ins; sc.e_ins = e_ins;
-    sc.zdrop = zdrop; sc.pen_clip = end_bonus;
-    sc.fill_mat();
-    return sc;
 }
 
 /// `sc` with an asymmetric --meth-style matrix: kind 1 scores reference C against read T
