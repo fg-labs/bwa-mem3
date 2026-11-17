@@ -15,8 +15,15 @@
 // from the default -1, and asymmetric bisulfite-style matrices with a freed C->T or G->A cell (the
 // generic-matrix path), and cells scored above the match score, since the stop's bound takes its
 // per-step maximum from the whole matrix, not from -A.
-// The plain wrapper never compacts, so it never stops a lane: it is the stop-off reference
-// (BWA3_BSW_EXACT_STOP=0 is read once per process and so cannot be toggled within one test).
+// Production sends only pairs inside the 8-bit routing envelope (bsw8_envelope_ok) to these
+// kernels, so every pair is fitted into it (lower h0, then a shorter query) for the scoring's
+// largest cell score, and the case checks that none is left outside. One scoring has gap costs
+// above 127, which the AVX-512BW driver runs in its unsigned score domain.
+// The plain wrapper never compacts, so it never stops a lane: it is the stop-off reference. Every
+// pair is checked against it, and every fourth pair also against the pair scored alone.
+// BWA3_BSW_EXACT_STOP=0 is read once per process and so cannot be toggled within one test: run
+// under it (as `make test` and CI do), the same cases check that the compacting drivers stop no
+// lane and still give every field unchanged.
 // Runs on every compacting tier this host has: NEON on aarch64; AVX2 and AVX-512BW on x86.
 
 #include <cstdint>
@@ -31,6 +38,7 @@
 #include "bsw_compact.h"   // bsw_exact_stop_enabled
 #include "bsw_batch.h"
 #include "bsw_compact_tiers.h"
+#include "bwamem.h"        // bsw8_envelope_ok
 
 #if HAVE_BSW_VECTOR_8_16
 
@@ -42,6 +50,15 @@ using bwa_tests::ExtScoring;
 
 /// A tier whose 8-bit driver compacts lanes (and so runs the stop), with its lane count.
 using Tier = BswCompactTier;
+
+/// Whether this process runs with the stop turned off (BWA3_BSW_EXACT_STOP=0): the off leg
+/// `make test` and CI run. The stop is read once per process, so it cannot be toggled in-process.
+/// Like the kernels' reader (rescue_env_on), any value starting with '0' turns it off.
+bool stop_off_requested()
+{
+    const char *e = std::getenv("BWA3_BSW_EXACT_STOP");
+    return e != nullptr && e[0] == '0';
+}
 
 std::unique_ptr<IBandedPairWiseSW> make(const Tier &tier, const ExtScoring &sc, int groups)
 {
@@ -101,28 +118,63 @@ std::vector<ExtPair> tail_batch(std::mt19937_64 &rng, int n)
     return v;
 }
 
-/// Every pair of tail batches under each scoring, compacted with the stop against the plain
-/// wrapper and against the pair alone; `n_pct` percent of bases are N. Checks no field differs
-/// and that most lanes stopped.
-void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt19937_64 &rng, int n_pct)
+/// The largest score one cell of `sc` can add (at least 1): the envelope's per-step bound.
+int max_step(const ExtScoring &sc)
 {
-    uint64_t stops = 0;
+    int m = sc.a > 1 ? sc.a : 1;
+    for (int k = 0; k < 25; k++) m = sc.mat[k] > m ? sc.mat[k] : m;
+    return m;
+}
+
+/// `p` moved inside the 8-bit routing envelope (h0 + shorter length * step < 255 - step): h0
+/// lowered, and when even h0 = 1 does not fit, the query (the shorter sequence) cut short.
+void fit_envelope(ExtPair &p, int step)
+{
+    const int limit = 255 - step;
+    int len = (int) p.query.size();
+    if (1 + len * step >= limit) {
+        len = (limit - 2) / step;
+        p.query.resize(len);
+    }
+    if (p.h0 + len * step >= limit) p.h0 = limit - 1 - len * step;
+}
+
+/// Tail batches under each scoring and band width, compacted with the stop against the plain
+/// wrapper and against the pair alone; in scoring k, `n_pcts[k % size]` percent of bases are N.
+/// Checks no field differs and that most lanes stopped (none, with the stop turned off).
+void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt19937_64 &rng,
+                const std::vector<int> &n_pcts, const std::vector<int> &widths)
+{
+    uint64_t stops = 0, unsigned_batches = 0;
     long checked = 0;
-    int bad = 0;
-    for (const ExtScoring &sc : scs) {
-        for (int w : {31, 50, 100}) {
+    int bad = 0, outside = 0;
+    bool wide_gaps = false;   // a scoring the AVX-512BW driver runs in its unsigned domain
+    for (size_t k = 0; k < scs.size(); k++) {
+        const ExtScoring &sc = scs[k];
+        const int n_pct = n_pcts[k % n_pcts.size()];
+        wide_gaps = wide_gaps || !bsw8_gap_bytes_fit_int8(sc.o_del, sc.e_del, sc.o_ins, sc.e_ins);
+        for (int w : widths) {
             for (int groups : {2, 8}) {
                 std::vector<ExtPair> batch = tail_batch(rng, tier.lanes * groups * 3 + 7);
                 if (n_pct > 0) add_ns(rng, batch, n_pct);
+                const int step = max_step(sc);
                 std::vector<const ExtPair *> ptrs;
-                for (const ExtPair &p : batch) ptrs.push_back(&p);
+                for (ExtPair &p : batch) {
+                    fit_envelope(p, step);
+                    outside += !bsw8_envelope_ok((int) p.target.size(), (int) p.query.size(), w, step, sc.zdrop, p.h0);
+                    ptrs.push_back(&p);
+                }
                 const auto cmp = make(tier, sc, groups), plain = make(tier, sc, 0);
                 const std::vector<ExtResult> got = bwa_tests::score_bsw_batch(*cmp, ptrs, 8, w);
                 const std::vector<ExtResult> ref = bwa_tests::score_bsw_batch(*plain, ptrs, 8, w);
                 stops += cmp->lane_compaction_counts().xstops;
+                unsigned_batches += cmp->bsw8_score_domain_counts().unsigned_batches;
                 for (size_t q = 0; q < batch.size(); q++) {
-                    const ExtResult alone = bwa_tests::score_bsw_batch(*plain, {ptrs[q]}, 8, w)[0];
                     ++checked;
+                    /* Every pair against the plain wrapper; every fourth one also scored alone,
+                     * which costs a whole kernel call per pair. */
+                    const bool solo = q % 4 == 0;
+                    const ExtResult alone = solo ? bwa_tests::score_bsw_batch(*plain, {ptrs[q]}, 8, w)[0] : ref[q];
                     if (got[q] == ref[q] && got[q] == alone) continue;
                     if (bad++ < 6)
                         MESSAGE(tier.name << " w=" << w << " K=" << groups << " pair " << q << ": stop " << show(got[q])
@@ -133,9 +185,15 @@ void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt199
             }
         }
     }
-    MESSAGE(tier.name << " (N " << n_pct << "%): checked=" << checked << " stopped lanes=" << stops);
+    MESSAGE(tier.name << ": checked=" << checked << " stopped lanes=" << stops);
+    CHECK(outside == 0);   // every pair is one production could send to the 8-bit kernels
+    if (tier.name == "avx512bw" && wide_gaps)
+        CHECK(unsigned_batches > 0);   // the stop ran in the unsigned domain too
     CHECK(bad == 0);
-    CHECK(stops > (uint64_t) checked / 4);   // the stop fires on most of these pairs
+    if (bsw_exact_stop_enabled())
+        CHECK(stops > (uint64_t) checked / 4);   // the stop fires on most of these pairs
+    else
+        CHECK(stops == 0);                       // turned off: no lane stops early
 }
 
 /// `sc` with one cell of its matrix (target base t, query base q; codes 0-4) set to v.
@@ -156,7 +214,7 @@ ExtScoring with_n(ExtScoring sc, int v)
 
 TEST_CASE("exact lane stop: every field equals the plain wrapper and the pair alone, and lanes stop"
           * doctest::test_suite("unit/bsw")) {
-    REQUIRE(bsw_exact_stop_enabled());
+    REQUIRE(bsw_exact_stop_enabled() == !stop_off_requested());
     std::mt19937_64 rng(0xE2E2C0DEull);
     const std::vector<ExtScoring> scs = {
         scoring(1, 4, 6, 1, 6, 1, 100, 5),
@@ -165,12 +223,12 @@ TEST_CASE("exact lane stop: every field equals the plain wrapper and the pair al
         scoring(3, 2, 1, 1, 2, 1, 30, 20),    // cheap gaps: the bound stays loose longer
         scoring(1, 1, 0, 1, 0, 1, 100, 5),    // zero gap opens
     };
-    for (const Tier &tier : bsw_compacting_tiers("exact lane stop")) check_stop(tier, scs, rng, 0);
+    for (const Tier &tier : bsw_compacting_tiers("exact lane stop")) check_stop(tier, scs, rng, {0}, {31, 50, 100});
 }
 
 TEST_CASE("exact lane stop: N bases and non-default matrices leave every field unchanged"
           * doctest::test_suite("unit/bsw")) {
-    REQUIRE(bsw_exact_stop_enabled());
+    REQUIRE(bsw_exact_stop_enabled() == !stop_off_requested());
     std::mt19937_64 rng(0xE2E2C0DFull);
     const ExtScoring dflt = scoring(1, 4, 6, 1, 6, 1, 100, 5);
     const ExtScoring steep = scoring(2, 6, 6, 1, 6, 1, 100, 5);   // -A 2 -B 6
@@ -185,9 +243,12 @@ TEST_CASE("exact lane stop: N bases and non-default matrices leave every field u
         with_cell(with_n(steep, -3), 1, 3, 2),                     // freed C->T and steeper N
         with_cell(dflt, 1, 3, 3),                                  // a cell above the match score
         with_n(dflt, 2),                                           // N cells above the match score
+        scoring(1, 4, 130, 1, 129, 2, 100, 5),                     // gap bytes past 127: unsigned on AVX-512BW
     };
+    /* Every matrix at both N rates and every band: the pairs that tell a bound taken from -A
+     * alone from one taken from the whole matrix are rare, so this case keeps its full sweep. */
     for (const Tier &tier : bsw_compacting_tiers("exact lane stop"))
-        for (int n_pct : {2, 10}) check_stop(tier, scs, rng, n_pct);
+        for (int n_pct : {2, 10}) check_stop(tier, scs, rng, {n_pct}, {31, 50, 100});
 }
 
 #endif
