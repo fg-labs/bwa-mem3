@@ -1298,8 +1298,15 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                            * lazy chunk, where no region can hold a pending csub. */
                           struct mem_pe_lazy_t *lazy = NULL);
 
-/* Lazy rescue score2 (rescue_band.h, RescueBandBatch::set_lazy): on unless --meth, --alt-project
- * or BWA3_RESCUE_LAZY=0. */
+/* Lazy rescue score2 (rescue_band.h, RescueBandBatch::set_lazy): on for a chunk run between
+ * mem_pe_lazy_begin and mem_pe_lazy_flush (worker_sam's), unless --meth, --alt-project or
+ * BWA3_RESCUE_LAZY=0. Any other caller of mem_sam_pe_batch_pre / mem_sam_pe_batch /
+ * mem_sam_pe_batch_post or mem_pair_resolve_batch_post gets eager score2: no region it sees holds
+ * a pending csub, and it need not pass a lazy object. --meth must stay off: mem_pe_lazy_flush
+ * recomputes score2 with kswv at the run's scoring, not the conversion matrix a --meth parent was
+ * banded under, and its score/te/qe cross-check aborts on the mismatch once --meth parents are
+ * banded. --alt-project is off conservatively (no mismatch is known).
+ * test/regression/rescue_lazy_identity.sh pins both. */
 bool mem_pe_lazy_on(const mem_opt_t *opt);
 /* The pairs of one worker_sam chunk whose emit read a pending csub: their regions as they were
  * before primary marking, and the regids read. Owned by the calling thread. */
