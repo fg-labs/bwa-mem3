@@ -40,8 +40,8 @@
  * BWA3_RESCUE_PRUNE_STATS     0     1 prints the RESCUE_PRUNE and RESCUE_BAND counters and stage
  *                                   times at exit (counted per thread: no shared-counter
  *                                   contention in an instrumented run)
- * BWA3_RESCUE_DEDUP_SKIP      1     skip a post-rescue dedup proven to be a no-op, and add a
- *                                   single new region in one pass where that is provably exact
+ * BWA3_RESCUE_DEDUP_SKIP      1     skip a post-rescue dedup proven to be a no-op, and append a
+ *                                   new region without one where that is provably exact
  * BWA3_RESCUE_SKIP_REUSE      1     reuse a rescue skip set instead of scanning the mate list: the
  *                                   set the pre step recorded, after the kernels while the list is
  *                                   unchanged, and binary searches of a sorted list many anchors

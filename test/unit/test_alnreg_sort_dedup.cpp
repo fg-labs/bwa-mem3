@@ -39,8 +39,15 @@
 #include <set>
 #include <vector>
 
+#include <csignal>
+#include <cstdio>
+#include <string>
+#include <sys/wait.h>
+
 #include "doctest/doctest.h"
 #include "bwamem.h"
+#include "run_in_child.h"   // forked death test
+#include "temp_dir.h"
 
 // Defined in src/bwamem.cpp. `mat` defaults to NULL there via a declaration in
 // src/bwamem_pair.cpp; spell it out here so this TU introduces no new default.
@@ -927,29 +934,43 @@ TEST_CASE("the incremental `re` sort takes the introsort fallback on equal-`re` 
 
 namespace {
 
-// One mate-rescue-like record: usually a fresh random locus (two rids, a few
-// clusters, so windows hold several records), sometimes a near-copy of an
-// existing record, which makes it redundant with it, or a copy of its `re` or
-// its (score, rb, qb) key -- the three things mem_dedup_only_insert1 must
-// refuse to shortcut. The key copy moves to the other rid, so it is neither
-// redundant with its source nor on its `re`: only the key check can refuse it.
-// `kind_out`, if non-NULL, gets which of these it is (9: the key copy).
+// One mate-rescue-like record: usually a fresh random locus (a few clusters, so
+// windows hold several records, the cluster naming the rid except now and then:
+// real regions never share coordinates across rids, but the check against it
+// must be exercised too), sometimes
+// a variant of an existing record: a near-copy (redundant with it), a copy of its
+// `re` with a disjoint query span (not redundant, `re` tied), a copy of its
+// (score, rb, qb) key moved to the other rid, an exact duplicate, or a copy
+// shifted along the reference that overlaps it without being redundant.
+// `kind_out`, if non-NULL, gets which (0: fresh; 7..11 as below).
 mem_alnreg_t rescue_like(Rng &rng, const std::vector<mem_alnreg_t> &have, int *kind_out = nullptr) {
-    const int kind = have.empty() ? 0 : rng.in(0, 9);
-    if (kind_out) *kind_out = kind;
+    int kind = have.empty() ? 0 : rng.in(0, 11);
+    if (kind == 9 && rng.in(0, 3) != 0) kind = 0;   // rarer: it leaves the list unsettled
+    if (kind_out) *kind_out = kind >= 7 ? kind : 0;
     if (kind >= 7) {
         mem_alnreg_t b = have[static_cast<size_t>(rng.in(0, static_cast<int>(have.size()) - 1))];
         b.n_comp = 0;
         b.dedup_re_rank = 0;
         if (kind == 7) { b.rb += rng.in(0, 3); b.qb += rng.in(0, 2); b.score = rng.in(1, 12); }  // redundant
-        else if (kind == 8) { b.rb -= rng.in(1, 40); b.qb = 0; b.qe = 150; b.score = rng.in(1, 12); }  // same re
-        else { b.rid ^= 1; b.re += rng.in(1, 40); b.qe = b.qb + rng.in(1, 20); }   // same (score, rb, qb)
+        else if (kind == 8) { b.rb -= rng.in(1, 40); b.qb = b.qe + 1; b.qe = b.qb + rng.in(1, 20); b.score = rng.in(1, 12); }  // same re
+        else if (kind == 9) { b.rid ^= 1; b.re += rng.in(1, 40); b.qe = b.qb + rng.in(1, 20); }   // same (score, rb, qb)
+        else if (kind == 10) { /* exact duplicate */ }
+        else {   // overlapping on the reference by a few bases, query disjoint: not redundant
+            const int64_t len = b.re - b.rb;
+            b.rb = b.re - 5;
+            b.re = b.rb + len;
+            b.qb = b.qe < 150 ? b.qe : 0;
+            b.qe = b.qb + 1 + rng.in(0, 20);
+            b.score = rng.in(1, 12);
+        }
         return b;
     }
     const int len = rng.in(20, 150);
     const int qb = rng.in(0, 150 - len);
-    const int64_t end = 1000 + 20000 * rng.in(0, 3) + rng.in(0, 3000);
-    return reg(end - len, end, qb, qb + len, rng.in(1, 12), rng.in(0, 1));
+    const int cluster = rng.in(0, 3);
+    const int64_t end = 1000 + 20000 * cluster + rng.in(0, 3000);
+    // The cluster names the rid, as a contig would, except now and then.
+    return reg(end - len, end, qb, qb + len, rng.in(1, 12), rng.in(0, 299) == 0 ? rng.in(0, 1) : cluster & 1);
 }
 
 // Where mem_matesw_batch_post's insertion puts `b` (the shared helper).
@@ -957,190 +978,209 @@ int rescue_insert_pos(const std::vector<mem_alnreg_t> &a, const mem_alnreg_t &b)
     return mem_rescue_insert_pos(a.data(), static_cast<int>(a.size()), b.score);
 }
 
+// Every field but dedup_re_rank, which an append leaves unstamped (perf-only).
+bool same_but_rank(const std::vector<mem_alnreg_t> &x, const std::vector<mem_alnreg_t> &y) {
+    if (x.size() != y.size()) return false;
+    for (size_t i = 0; i < x.size(); ++i) {
+        mem_alnreg_t p = x[i], q = y[i];
+        p.dedup_re_rank = q.dedup_re_rank = 0;
+        if (memcmp(&p, &q, sizeof(mem_alnreg_t)) != 0) return false;
+    }
+    return true;
+}
+
+// A mate list as mem_matesw_batch_post holds it (a malloc'd kvec), driven through the
+// production steps, next to the reference: every hit inserted at mem_rescue_insert_pos
+// and mem_sort_dedup_patch after every orientation.
+struct RescueList {
+    mem_alnreg_v v;
+    mem_rescue_dedup_state_t ds;
+    bool with_state;
+    int index_min;
+    std::vector<mem_alnreg_t> ref;
+    RescueList(const std::vector<mem_alnreg_t> &init, bool state, int index_min_regs)
+        : with_state(state), index_min(index_min_regs), ref(init) {
+        v.n = v.m = init.size();
+        v.capped_w = 0;
+        v.a = static_cast<mem_alnreg_t *>(malloc(sizeof(mem_alnreg_t) * (init.size() + 1)));
+        if (!init.empty()) memcpy(v.a, init.data(), sizeof(mem_alnreg_t) * init.size());
+        const mem_rescue_dedup_state_t s0 = MEM_RESCUE_DEDUP_STATE_INIT;
+        ds = s0;
+    }
+    ~RescueList() {
+        if (with_state) mem_rescue_list_finish(&v, &ds);
+        free(v.a);
+    }
+    RescueList(const RescueList &) = delete;
+    RescueList &operator=(const RescueList &) = delete;
+    mem_rescue_dedup_state_t *state() { return with_state ? &ds : nullptr; }
+    int insert(const mem_opt_t *opt, const mem_alnreg_t &b) {
+        ref.insert(ref.begin() + rescue_insert_pos(ref, b), b);
+        return mem_rescue_list_insert(opt, &v, &b, state(), index_min);
+    }
+    int dedup(const mem_opt_t *opt) {
+        ref.resize(static_cast<size_t>(mem_sort_dedup_patch(opt, NULL, NULL, NULL, static_cast<int>(ref.size()),
+                                                            ref.data(), NULL)));
+        return mem_rescue_list_dedup(opt, &v, state());
+    }
+    // The list as the reader would see it: pending hits placed (on a copy).
+    std::vector<mem_alnreg_t> placed() const {
+        std::vector<mem_alnreg_t> c(v.a, v.a + v.n);
+        mem_rescue_settle_order(static_cast<int>(c.size()), c.data(), with_state ? ds.pending : 0);
+        return c;
+    }
+    std::vector<mem_alnreg_t> finish() {
+        mem_rescue_list_finish(&v, state());
+        return std::vector<mem_alnreg_t>(v.a, v.a + v.n);
+    }
+};
+
 }  // namespace
 
-TEST_CASE("the mate-rescue dedup's fixed-point skip and single-insert path are byte-identical to the full dedup"
+TEST_CASE("the dedup-only pass's fixed-point report is exact"
           * doctest::test_suite("unit/alnreg_sort_dedup")) {
-    // Emulate mem_matesw_batch_post's use: dedup, remember the fixed-point flag,
-    // insert one record, dedup again. At every step check the two claims the
-    // production shortcuts rest on, against mem_sort_dedup_patch itself:
-    //  (1) mem_dedup_only_fixpoint == mem_sort_dedup_patch, and when it reports
-    //      a fixed point, repeating mem_sort_dedup_patch changes no byte;
-    //  (2) from a fixed point, mem_dedup_only_insert1 == mem_dedup_only_fixpoint
-    //      (records, count and flag), whichever of its paths it takes.
+    // mem_dedup_only_fixpoint == mem_sort_dedup_patch, and when it reports a
+    // fixed point, repeating mem_sort_dedup_patch changes no byte.
     Rng rng(0x9e3700d1ULL);
-    unsigned long fixpoints = 0, not_fixpoints = 0, fast = 0, fallback = 0, key_tie_refused = 0;
-    unsigned long tie_free_calls = 0;
-    bwamem3_dedup_incr_re_stats(NULL, NULL, NULL, NULL, NULL, 1);
+    unsigned long fixpoints = 0, not_fixpoints = 0;
     for (int sort_fast = 0; sort_fast < 2; ++sort_fast) {
         mem_opt_t *opt = mem_opt_init();
         opt->alnreg_sort_fast = sort_fast;
-        for (int t = 0; t < 400; ++t) {
+        for (int t = 0; t < 2000; ++t) {
             std::vector<mem_alnreg_t> a;
             const int n0 = rng.in(0, 40);
             for (int i = 0; i < n0; ++i) a.push_back(rescue_like(rng, a));
-            int fp = 0, tie_free = 0;   // tie_free tracks the state as mem_matesw_batch_post does
-            for (int round = 0; round < 12; ++round) {
-                if (round == 0 || !fp) {
-                    std::vector<mem_alnreg_t> full(a), c(a);
-                    const int nf = mem_sort_dedup_patch(opt, NULL, NULL, NULL,
-                                                        static_cast<int>(full.size()), full.data(), NULL);
-                    const int nc = mem_dedup_only_fixpoint(opt, static_cast<int>(c.size()), c.data(), &fp);
-                    full.resize(static_cast<size_t>(nf));
-                    c.resize(static_cast<size_t>(nc));
-                    REQUIRE(same_records(full, c));
-                    a = c;
-                    tie_free = 0;
-                }
-                if (fp) {
-                    ++fixpoints;
-                    std::vector<mem_alnreg_t> rep(a);
-                    const int nr = mem_sort_dedup_patch(opt, NULL, NULL, NULL,
-                                                        static_cast<int>(rep.size()), rep.data(), NULL);
-                    rep.resize(static_cast<size_t>(nr));
-                    CHECK(same_records(rep, a));
-                } else ++not_fixpoints;
-
-                int kind = -1;
-                const mem_alnreg_t b = rescue_like(rng, a, &kind);
-                const int pos = rescue_insert_pos(a, b);
-                a.insert(a.begin() + pos, b);
-                std::vector<mem_alnreg_t> e(a);
-                int fpe = 0;
-                const int ne = mem_dedup_only_fixpoint(opt, static_cast<int>(e.size()), e.data(), &fpe);
-                e.resize(static_cast<size_t>(ne));
-                if (fp) {
-                    // Without the tie-free hint: the check runs in full.
-                    std::vector<mem_alnreg_t> ins(a);
-                    int fpi = -1, took = -1, tf_out = 0;
-                    const int ni = mem_dedup_only_insert1(opt, static_cast<int>(ins.size()), ins.data(),
-                                                          pos, &tf_out, &fpi, &took);
-                    ins.resize(static_cast<size_t>(ni));
-                    REQUIRE(same_records(ins, e));
-                    CHECK(fpi == fpe);
-                    CHECK(tf_out == took);
-                    if (took) ++fast; else ++fallback;
-                    // With the hint, passed exactly when the state allows it (the previous
-                    // insert into this list was fast): same path, same result.
-                    if (tie_free) {
-                        std::vector<mem_alnreg_t> tf(a);
-                        int fpt = -1, tookt = -1, tf_io = 1;
-                        const int nt = mem_dedup_only_insert1(opt, static_cast<int>(tf.size()), tf.data(),
-                                                              pos, &tf_io, &fpt, &tookt);
-                        tf.resize(static_cast<size_t>(nt));
-                        REQUIRE(same_records(tf, e));
-                        CHECK(fpt == fpe);
-                        CHECK(tookt == took);
-                        CHECK(tf_io == took);
-                        ++tie_free_calls;
-                    }
-                    // A fast insert leaves no two records tied on (score, rb, qb), which is
-                    // what lets the next insert pass tie_free = 1.
-                    if (took)
-                        for (size_t i = 1; i < ins.size(); ++i)
-                            CHECK_FALSE((ins[i - 1].score == ins[i].score && ins[i - 1].rb == ins[i].rb &&
-                                         ins[i - 1].qb == ins[i].qb));
-                    tie_free = took;
-                    // A key copy ties an existing record's (score, rb, qb): the by-score order
-                    // is then not unique, so the O(n) path must refuse it.
-                    if (kind == 9) {
-                        CHECK(took == 0);
-                        key_tie_refused += !took;
-                    }
-                }
-                if (!fp) tie_free = 0;
-                a = e;
-                fp = fpe;
-            }
+            std::vector<mem_alnreg_t> full(a), c(a);
+            int fp = 0;
+            full.resize(static_cast<size_t>(mem_sort_dedup_patch(opt, NULL, NULL, NULL,
+                                                                 static_cast<int>(full.size()), full.data(), NULL)));
+            c.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(c.size()), c.data(), &fp)));
+            REQUIRE(same_records(full, c));
+            if (fp) {
+                ++fixpoints;
+                std::vector<mem_alnreg_t> rep(c);
+                rep.resize(static_cast<size_t>(mem_sort_dedup_patch(opt, NULL, NULL, NULL,
+                                                                    static_cast<int>(rep.size()), rep.data(), NULL)));
+                CHECK(same_records(rep, c));
+            } else ++not_fixpoints;
         }
         free(opt);
     }
-    // Non-vacuity: both flag values, both insert paths.
     CHECK(fixpoints > 100);
     CHECK(not_fixpoints > 100);
-    CHECK(fast > 100);
-    CHECK(fallback > 100);
-    CHECK(key_tie_refused > 20);
-    CHECK(tie_free_calls > 100);
-    // A fallback undoes the ranks the one pass restamped, so the full call's
-    // incremental `re` sort always gets the previous pass's ranks as its hint.
-    // The output would not change if it did not, but a half-restamped hint can
-    // collide, and the sort would then reject it and take the slow path.
-    unsigned long re_calls = 0, re_rejected = 0;
-    bwamem3_dedup_incr_re_stats(&re_calls, NULL, NULL, &re_rejected, NULL, 1);
-    CHECK(re_calls > 0);
-    CHECK(re_rejected == 0);
-
-    // A new record with qe <= qb (dropped by the compaction, so never a fixed-point
-    // member) must also go to the full call. No rescue produces one; the guard is
-    // defensive, and this pins it.
-    mem_opt_t *opt = mem_opt_init();
-    std::vector<mem_alnreg_t> z = {reg(1000, 1100, 0, 100, 9, 0), reg(5000, 5100, 0, 100, 7, 0),
-                                   reg(9000, 9100, 0, 100, 5, 1)};
-    int fp = 0;
-    z.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(z.size()), z.data(), &fp)));
-    REQUIRE(fp == 1);
-    mem_alnreg_t empty = reg(20000, 20050, 40, 40, 3, 0);
-    const int pos = rescue_insert_pos(z, empty);
-    z.insert(z.begin() + pos, empty);
-    std::vector<mem_alnreg_t> e(z), ins(z);
-    int fpe = 0, fpi = -1, took = -1;
-    e.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(e.size()), e.data(), &fpe)));
-    ins.resize(static_cast<size_t>(mem_dedup_only_insert1(opt, static_cast<int>(ins.size()), ins.data(), pos,
-                                                          NULL, &fpi, &took)));
-    CHECK(took == 0);
-    CHECK(same_records(ins, e));
-    CHECK(fpi == fpe);
-    free(opt);
 }
 
-TEST_CASE("the single-insert dedup is exact for the new record at any position"
+TEST_CASE("the mate-rescue list steps are byte-identical to inserting by score and deduping every orientation"
           * doctest::test_suite("unit/alnreg_sort_dedup")) {
-    // The rescue push places the new record after every record of its score, so
-    // its by-score slot k is at or before it; the in-place move must also be
-    // right when k lies after it (a caller may pass any pos).
-    Rng rng(0x9e3700d2ULL);
-    mem_opt_t *opt = mem_opt_init();
-    unsigned long k_after = 0, k_before = 0, k_same = 0;   // b's final index k vs its pos
-    for (int t = 0; t < 12000; ++t) {
-        std::vector<mem_alnreg_t> z;
-        const int n0 = rng.in(2, 40);
-        for (int i = 0; i < n0; ++i) z.push_back(rescue_like(rng, z));
-        int fp = 0;
-        z.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(z.size()), z.data(), &fp)));
-        if (!fp || z.size() < 2) continue;
-        const mem_alnreg_t b = rescue_like(rng, z);
-        const int pos = rng.in(0, static_cast<int>(z.size()));
-        std::vector<mem_alnreg_t> a(z);
-        a.insert(a.begin() + pos, b);
-        std::vector<mem_alnreg_t> e(a), ins(a);
-        int fpe = 0, fpi = -1, took = -1, tf = 0;
-        e.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(e.size()), e.data(), &fpe)));
-        ins.resize(static_cast<size_t>(mem_dedup_only_insert1(opt, static_cast<int>(ins.size()), ins.data(), pos,
-                                                              &tf, &fpi, &took)));
-        REQUIRE(same_records(ins, e));
-        CHECK(fpi == fpe);
-        if (took) {
-            int k = -1;   // re is unique on the fast path, so it finds b
-            for (size_t i = 0; i < ins.size(); ++i)
-                if (ins[i].re == b.re) { k = static_cast<int>(i); break; }
-            REQUIRE(k >= 0);
-            if (k > pos) ++k_after; else if (k < pos) ++k_before; else ++k_same;
+    // Drive the production steps (mem_rescue_list_insert / _dedup / _finish) through
+    // random rescue sequences, three ways: without state (the BWA3_RESCUE_DEDUP_SKIP=0
+    // path), with state scanning, and with state through the index from the second check.
+    // Each round is one orientation that ran: maybe a hit, then the dedup. After every
+    // round the list, its appended hits placed, must equal the reference apart from
+    // dedup_re_rank (a skipped pass does not restamp it either), the two stateful lists
+    // must take the same decisions, and after finish all three must agree. 200 sequences per
+    // config keep every non-vacuity floor below with margin, at about a third of the cost of 600.
+    Rng rng(0x5e771ed1ULL);
+    // An append leaves dedup_re_rank unstamped on the new records, a hint the next pass's
+    // incremental re sort must validate and accept: count its calls and rejections.
+    bwamem3_dedup_incr_re_stats(NULL, NULL, NULL, NULL, NULL, 1);
+    unsigned long appended = 0, refused = 0, unchecked = 0, skipped = 0, ran = 0;
+    unsigned long settled_on_tied_re = 0, appended_by_kind[12] = {0}, refused_by_kind[12] = {0};
+    unsigned long appended_with_pending = 0, max_pending = 0;
+    // Configs: both dedup sorts at the default mask level; a negative mask level, where the
+    // settled-insert argument does not hold and every hit must take the full pass.
+    for (int cfg = 0; cfg < 3; ++cfg) {
+        mem_opt_t *opt = mem_opt_init();
+        opt->alnreg_sort_fast = cfg == 1;
+        if (cfg == 2) { opt->mask_level_redun = -40.0f; opt->max_chain_gap = 3000; }
+        for (int t = 0; t < 200; ++t) {
+            std::vector<mem_alnreg_t> init;
+            const int n0 = rng.in(0, t % 3 == 0 ? 120 : 30);
+            for (int i = 0; i < n0; ++i) init.push_back(rescue_like(rng, init));
+            RescueList none(init, false, INT_MAX), scan(init, true, INT_MAX), ixd(init, true, 0);
+            for (int round = 0; round < 30; ++round) {
+                CAPTURE(cfg); CAPTURE(t); CAPTURE(round);
+                if (round == 0 || rng.in(0, 3) != 0) {
+                    int kind = 0;
+                    const mem_alnreg_t b = rescue_like(rng, scan.ref, &kind);
+                    none.insert(opt, b);
+                    const int pending = scan.ds.pending;
+                    const int how = scan.insert(opt, b);
+                    REQUIRE(ixd.insert(opt, b) == how);
+                    if (how == 2) {
+                        ++appended; ++appended_by_kind[kind];
+                        appended_with_pending += pending > 0;
+                        CHECK(cfg != 2);
+                    } else if (how == 1) { ++refused; ++refused_by_kind[kind]; }
+                    else ++unchecked;
+                    max_pending = std::max(max_pending, static_cast<unsigned long>(scan.ds.pending));
+                }
+                CHECK(none.dedup(opt) == 1);
+                const int r = scan.dedup(opt);
+                REQUIRE(ixd.dedup(opt) == r);
+                if (r) ++ran; else ++skipped;
+                if (r && scan.ds.settled) {
+                    // A list settled although it holds a tied re (no fixed-point report).
+                    std::vector<int64_t> res;
+                    for (const mem_alnreg_t &x : scan.ref) res.push_back(x.re);
+                    std::sort(res.begin(), res.end());
+                    settled_on_tied_re += std::adjacent_find(res.begin(), res.end()) != res.end();
+                }
+                REQUIRE(same_records(none.placed(), none.ref));
+                REQUIRE(same_but_rank(scan.placed(), scan.ref));
+                REQUIRE(same_but_rank(ixd.placed(), ixd.ref));
+                REQUIRE(ixd.ds.pending == scan.ds.pending);
+            }
+            const std::vector<mem_alnreg_t> f0 = none.finish(), f1 = scan.finish(), f2 = ixd.finish();
+            REQUIRE(same_records(f0, none.ref));
+            REQUIRE(same_but_rank(f1, f0));
+            REQUIRE(same_but_rank(f2, f0));
+            REQUIRE(scan.ds.pending == 0);
+            REQUIRE(scan.ds.ix == nullptr);
+            REQUIRE(ixd.ds.ix == nullptr);
         }
+        free(opt);
     }
-    // Non-vacuity: fast inserts that move the record later, earlier, or not at all.
-    CHECK(k_after > 100);
-    CHECK(k_before > 100);
-    CHECK(k_same > 50);
-    free(opt);
+    unsigned long re_calls = 0, re_rejected = 0;
+    bwamem3_dedup_incr_re_stats(&re_calls, NULL, NULL, &re_rejected, NULL, 1);
+    MESSAGE("appended=" << appended << " refused=" << refused << " unchecked=" << unchecked << " ran=" << ran
+            << " skipped=" << skipped << " settled_on_tied_re=" << settled_on_tied_re
+            << " appended_with_pending=" << appended_with_pending << " max_pending=" << max_pending
+            << " re_calls=" << re_calls << " re_rejected=" << re_rejected
+            << " kinds appended/refused 7:" << appended_by_kind[7] << "/" << refused_by_kind[7]
+            << " 8:" << appended_by_kind[8] << "/" << refused_by_kind[8]
+            << " 9:" << appended_by_kind[9] << "/" << refused_by_kind[9]
+            << " 10:" << appended_by_kind[10] << "/" << refused_by_kind[10]
+            << " 11:" << appended_by_kind[11] << "/" << refused_by_kind[11]);
+    // The incremental re sort ran on these lists and never rejected the rank hint an append
+    // leaves (a rejection is a silent fall back to input order: perf only, so only this sees it).
+    CHECK(re_calls > 0);
+    CHECK(re_rejected == 0);
+    // Non-vacuity: both decisions, both dedup outcomes, lists that settle with a tied re,
+    // runs of appends, and each kind of near-copy seen on the side it must take.
+    CHECK(appended > 2000);
+    CHECK(refused > 500);
+    CHECK(unchecked > 500);
+    CHECK(skipped > 2000);
+    CHECK(ran > 2000);
+    CHECK(settled_on_tied_re > 50);
+    CHECK(appended_with_pending > 500);
+    CHECK(max_pending >= 8);
+    CHECK(appended_by_kind[7] == 0);    // a near-copy is redundant: always the full pass
+    CHECK(refused_by_kind[7] > 50);
+    CHECK(appended_by_kind[10] == 0);   // so is an exact duplicate
+    CHECK(refused_by_kind[10] > 50);
+    CHECK(appended_by_kind[9] == 0);    // a (score, rb, qb) copy overlaps its source on another rid
+    CHECK(refused_by_kind[9] > 50);
+    CHECK(appended_by_kind[8] > 50);    // a tied re that is not redundant is appended
+    CHECK(appended_by_kind[11] > 50);   // and so is an overlapping hit that is not redundant
 }
 
 namespace {
 
 // m reference-separated records (distinct re, no pair redundant) at query
-// [qb, qe), scores 100, 90, ..., as the full dedup leaves them (sorted, ranks
-// stamped), so the single-insert precondition holds.
-std::vector<mem_alnreg_t> insert1_z(const mem_opt_t *opt, int m, int qb = 0, int qe = 100)
+// [qb, qe), scores 100, 90, ..., as the full dedup leaves them.
+std::vector<mem_alnreg_t> settled_z(const mem_opt_t *opt, int m, int qb = 0, int qe = 100)
 {
     std::vector<mem_alnreg_t> z;
     for (int i = 0; i < m; ++i)
@@ -1152,107 +1192,282 @@ std::vector<mem_alnreg_t> insert1_z(const mem_opt_t *opt, int m, int qb = 0, int
     return z;
 }
 
-// Insert b into z at pos and run both the full dedup and the single insert;
-// the records and the fixed-point flag must agree. Returns whether the single
-// insert took its fast path; *out (if given) gets its records.
-int insert1_vs_full(const mem_opt_t *opt, const std::vector<mem_alnreg_t> &z, const mem_alnreg_t &b, int pos,
-                    std::vector<mem_alnreg_t> *out = nullptr)
+// Run z (settled by one dedup) then the hits through the list steps and the reference, one
+// orientation each; returns the decisions and checks the final list against the reference.
+std::vector<int> run_hits(const mem_opt_t *opt, const std::vector<mem_alnreg_t> &z,
+                          const std::vector<mem_alnreg_t> &hits, std::vector<mem_alnreg_t> *out = nullptr)
 {
-    std::vector<mem_alnreg_t> a(z);
-    a.insert(a.begin() + pos, b);
-    std::vector<mem_alnreg_t> e(a), ins(a);
-    int fpe = 0, fpi = -1, took = -1, tf = 0;
-    e.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(e.size()), e.data(), &fpe)));
-    ins.resize(static_cast<size_t>(mem_dedup_only_insert1(opt, static_cast<int>(ins.size()), ins.data(),
-                                                          pos, &tf, &fpi, &took)));
-    REQUIRE(same_records(ins, e));
-    CHECK(fpi == fpe);
-    if (out) *out = ins;
-    return took;
+    RescueList l(z, true, INT_MAX);
+    REQUIRE(l.dedup(opt) == 1);
+    std::vector<int> how;
+    for (const mem_alnreg_t &b : hits) {
+        how.push_back(l.insert(opt, b));
+        l.dedup(opt);
+    }
+    const std::vector<mem_alnreg_t> f = l.finish();
+    REQUIRE(same_but_rank(f, l.ref));
+    if (out) *out = f;
+    return how;
 }
 
 }  // namespace
 
-TEST_CASE("the single-insert dedup places b at every by-score slot from every position"
+TEST_CASE("settled appends land at every by-score slot, score ties broken by rb then qb"
           * doctest::test_suite("unit/alnreg_sort_dedup")) {
-    // b's score puts its slot k at each of 0 .. m (first, middle, last), and b
-    // is inserted at every pos 0 .. m, so the scan's halves a[0, pos) and
-    // a[pos + 1, n) take every size, empty ones included. The fast path must
-    // take each case and land b at k, byte for byte as the full call. Then b
-    // copies one Z record's re, so a check fails in the first half (that record
-    // before pos) or the second (after), and the fallback's output must match
-    // the full call. (That the fallback undoes its rank restamps is checked by
-    // the randomized test's re_rejected count, which sees the rank hint; these
-    // short lists never reach the incremental re sort that reads it.)
+    // One hit per slot 0 .. m, then hits taking exactly Z[s]'s score so that rb, or with rb
+    // tied too, qb decides the side of Z[s] they land on; then several hits appended in one
+    // run before the order is read, in an order unrelated to their slots, so the one merge
+    // has to interleave them.
     mem_opt_t *opt = mem_opt_init();
-    unsigned long fast = 0, first_half_fail = 0, second_half_fail = 0;
     for (int m = 2; m <= 6; ++m) {
-        const std::vector<mem_alnreg_t> z = insert1_z(opt, m);
-        for (int slot = 0; slot <= m; ++slot)
-            for (int pos = 0; pos <= m; ++pos) {
-                CAPTURE(m); CAPTURE(slot); CAPTURE(pos);
-                // re between Z records' on the reference, score between theirs by slot.
-                const mem_alnreg_t b = reg(21000 + 40000 * pos, 21100 + 40000 * pos, 0, 100, 105 - 10 * slot, 0);
-                std::vector<mem_alnreg_t> ins;
-                REQUIRE(insert1_vs_full(opt, z, b, pos, &ins) == 1);
-                CHECK(ins[static_cast<size_t>(slot)].re == b.re);
-                ++fast;
-            }
-        for (int pos = 0; pos <= m; ++pos)
-            for (int f = 0; f < m; ++f) {
-                CAPTURE(m); CAPTURE(pos); CAPTURE(f);
-                // Same re as Z[f] (and a disjoint query span, so only the re check trips).
-                const mem_alnreg_t b = reg(z[static_cast<size_t>(f)].re - 50, z[static_cast<size_t>(f)].re, 120, 140, 85, 1);
-                REQUIRE(insert1_vs_full(opt, z, b, pos) == 0);
-                if (f < pos) ++first_half_fail; else ++second_half_fail;
-            }
-    }
-    CHECK(fast == 135);              // sum of (m + 1)^2 over m = 2 .. 6
-    CHECK(first_half_fail == 55);    // pairs f < pos, f < m, pos <= m
-    CHECK(second_half_fail == 55);
-    free(opt);
-}
-
-TEST_CASE("the single-insert dedup breaks a score tie with b by rb, then qb, when placing it"
-          * doctest::test_suite("unit/alnreg_sort_dedup")) {
-    // b takes exactly the score of Z[s], so alnreg_slt's tie-break decides
-    // whether b lands just before Z[s] (slot s) or just after (slot s + 1).
-    // A slot search on fewer keys would put b on the wrong side of Z[s].
-    mem_opt_t *opt = mem_opt_init();
-    unsigned long by_rb = 0, by_qb = 0;
-    for (int m = 2; m <= 6; ++m) {
-        // rb decides: Z[i].rb = 1000 + 40000 i, b.rb = 21000 + 40000 pos, so
-        // b.rb < Z[s].rb exactly when pos < s.
-        const std::vector<mem_alnreg_t> z = insert1_z(opt, m);
+        const std::vector<mem_alnreg_t> z = settled_z(opt, m);
+        for (int slot = 0; slot <= m; ++slot) {
+            CAPTURE(m); CAPTURE(slot);
+            std::vector<mem_alnreg_t> f;
+            const mem_alnreg_t b = reg(21000 + 40000 * slot, 21100 + 40000 * slot, 0, 100, 105 - 10 * slot, 0);
+            REQUIRE(run_hits(opt, z, {b}, &f) == std::vector<int>{2});
+            CHECK(f[static_cast<size_t>(slot)].re == b.re);
+        }
         for (int s = 0; s < m; ++s)
             for (int pos = 0; pos <= m; ++pos) {
                 CAPTURE(m); CAPTURE(s); CAPTURE(pos);
-                const mem_alnreg_t b = reg(21000 + 40000 * pos, 21100 + 40000 * pos, 0, 100, 100 - 10 * s, 0);
-                std::vector<mem_alnreg_t> ins;
-                REQUIRE(insert1_vs_full(opt, z, b, pos, &ins) == 1);
-                CHECK(ins[static_cast<size_t>(pos < s ? s : s + 1)].re == b.re);
-                ++by_rb;
+                // b.rb < Z[s].rb exactly when pos <= s.
+                std::vector<mem_alnreg_t> f;
+                const mem_alnreg_t b = reg(-19000 + 40000 * pos, -18900 + 40000 * pos, 0, 100, 100 - 10 * s, 0);
+                if (b.rb < 0) continue;
+                REQUIRE(run_hits(opt, z, {b}, &f) == std::vector<int>{2});
+                CHECK(f[static_cast<size_t>(pos <= s ? s : s + 1)].re == b.re);
             }
-        // qb decides: b has Z[s]'s score and rb, a distinct re and a disjoint
-        // query span ([0, 100) or [300, 400) against Z's [150, 250)), so it is
-        // not redundant with Z[s] and lands before it exactly when its qb is lower.
-        const std::vector<mem_alnreg_t> zq = insert1_z(opt, m, 150, 250);
+        const std::vector<mem_alnreg_t> zq = settled_z(opt, m, 150, 250);
         for (int s = 0; s < m; ++s)
-            for (int lower = 0; lower <= 1; ++lower)
-                for (int pos = 0; pos <= m; ++pos) {
-                    CAPTURE(m); CAPTURE(s); CAPTURE(lower); CAPTURE(pos);
-                    const int qb = lower ? 0 : 300;
-                    const mem_alnreg_t b = reg(zq[static_cast<size_t>(s)].rb, zq[static_cast<size_t>(s)].re + 7,
-                                               qb, qb + 100, 100 - 10 * s, 0);
-                    std::vector<mem_alnreg_t> ins;
-                    REQUIRE(insert1_vs_full(opt, zq, b, pos, &ins) == 1);
-                    CHECK(ins[static_cast<size_t>(lower ? s : s + 1)].re == b.re);
-                    ++by_qb;
-                }
+            for (int lower = 0; lower <= 1; ++lower) {
+                CAPTURE(m); CAPTURE(s); CAPTURE(lower);
+                // Z[s]'s score and rb, a later re, a disjoint query span: overlapping, not redundant.
+                const int qb = lower ? 0 : 300;
+                const mem_alnreg_t b = reg(zq[static_cast<size_t>(s)].rb, zq[static_cast<size_t>(s)].re + 7,
+                                           qb, qb + 100, 100 - 10 * s, 0);
+                std::vector<mem_alnreg_t> f;
+                REQUIRE(run_hits(opt, zq, {b}, &f) == std::vector<int>{2});
+                CHECK(f[static_cast<size_t>(lower ? s : s + 1)].re == b.re);
+            }
+        // All slots at once, appended in reverse and interleaved with equal-score hits.
+        std::vector<mem_alnreg_t> hits;
+        for (int slot = m; slot >= 0; --slot) {
+            hits.push_back(reg(21000 + 40000 * slot, 21100 + 40000 * slot, 0, 100, 105 - 10 * slot, 0));
+            if (slot < m) hits.push_back(reg(23000 + 40000 * slot, 23100 + 40000 * slot, 0, 100, 100 - 10 * slot, 1));
+        }
+        std::vector<mem_alnreg_t> f;
+        const std::vector<int> how = run_hits(opt, z, hits, &f);
+        CHECK(std::count(how.begin(), how.end(), 2) == static_cast<long>(hits.size()));
+        CHECK(f.size() == z.size() + hits.size());
+        CHECK(ordered_by_score(f));
     }
-    CHECK(by_rb == 110);   // sum of m * (m + 1) over m = 2 .. 6
-    CHECK(by_qb == 220);
     free(opt);
+}
+
+TEST_CASE("settled appends refuse what the full pass must decide"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    mem_opt_t *opt = mem_opt_init();
+    const std::vector<mem_alnreg_t> z = settled_z(opt, 4);   // re 1100, 41100, 81100, 121100
+    std::vector<mem_alnreg_t> f;
+    SUBCASE("an exact duplicate") {
+        mem_alnreg_t b = z[1];
+        b.dedup_re_rank = 0;
+        CHECK(run_hits(opt, z, {b}, &f) == std::vector<int>{1});
+        CHECK(f.size() == z.size());
+    }
+    SUBCASE("a redundant overlap with a higher score replaces the record") {
+        const mem_alnreg_t b = reg(z[2].rb + 1, z[2].re + 1, 0, 100, 95, 0);
+        CHECK(run_hits(opt, z, {b}, &f) == std::vector<int>{1});
+        CHECK(f.size() == z.size());
+        CHECK(f[0].score == 100);
+        CHECK(f[1].score == 95);
+    }
+    SUBCASE("a redundant overlap with a lower score is dropped") {
+        const mem_alnreg_t b = reg(z[2].rb - 2, z[2].re - 1, 0, 100, 5, 0);
+        CHECK(run_hits(opt, z, {b}, &f) == std::vector<int>{1});
+        CHECK(f.size() == z.size());
+    }
+    SUBCASE("an equal-score redundant overlap keeps the later re") {
+        const mem_alnreg_t b = reg(z[2].rb + 3, z[2].re + 3, 2, 100, z[2].score, 0);
+        CHECK(run_hits(opt, z, {b}, &f) == std::vector<int>{1});
+        CHECK(f.size() == z.size());
+    }
+    SUBCASE("an overlap on another rid") {
+        const mem_alnreg_t b = reg(z[1].rb + 50, z[1].re + 50, 0, 100, 50, 1);
+        CHECK(run_hits(opt, z, {b}, &f) == std::vector<int>{1});
+    }
+    SUBCASE("an empty query span, and a record off every contig") {
+        CHECK(run_hits(opt, z, {reg(20000, 20050, 40, 40, 3, 0)}, &f) == std::vector<int>{1});
+        CHECK(run_hits(opt, z, {reg(20000, 20050, 0, 40, 3, -1)}, &f) == std::vector<int>{1});
+    }
+    SUBCASE("a tied re that is not redundant is appended, and the hit after it too") {
+        const mem_alnreg_t b = reg(z[1].re - 20, z[1].re, 110, 130, 50, 0);
+        const mem_alnreg_t c = reg(z[3].re - 30, z[3].re, 105, 135, 50, 0);
+        CHECK(run_hits(opt, z, {b, c}, &f) == std::vector<int>{2, 2});
+        CHECK(f.size() == z.size() + 2);
+    }
+    SUBCASE("a list holding a tied re settles, and a later redundant hit still takes the pass") {
+        // Z itself has a tied re (no fixed-point report): the dedup after a hit-less
+        // orientation is skipped all the same, and a redundant hit is refused.
+        std::vector<mem_alnreg_t> zt(z);
+        zt.push_back(reg(z[1].re - 20, z[1].re, 110, 130, 50, 0));
+        RescueList l(zt, true, INT_MAX);
+        REQUIRE(l.dedup(opt) == 1);
+        CHECK(l.ds.settled == 1);
+        CHECK(l.ds.ins_ok == 1);
+        CHECK(l.dedup(opt) == 0);
+        CHECK(l.insert(opt, reg(z[3].rb, z[3].re + 2, 0, 100, 99, 0)) == 1);
+        CHECK(l.dedup(opt) == 1);
+        CHECK(same_but_rank(l.finish(), l.ref));
+    }
+    free(opt);
+}
+
+namespace {
+
+// Settle l (one dedup) and give it two hits that are appended: for a list with index_min_regs 0
+// the second check builds the thread's settled-list index, which l then holds.
+void hold_index(const mem_opt_t *opt, RescueList &l, int64_t at)
+{
+    REQUIRE(l.dedup(opt) == 1);
+    REQUIRE(l.insert(opt, reg(at, at + 100, 0, 100, 40, 0)) == 2);
+    REQUIRE(l.insert(opt, reg(at + 20000, at + 20100, 0, 100, 40, 0)) == 2);
+    REQUIRE((l.ds.ix != nullptr) == (l.index_min == 0));
+}
+
+}  // namespace
+
+TEST_CASE("the settled-list index is released by finish and a refused insert"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // The index is one object per thread; each way a list lets go of it must drop it, or the
+    // next list's build aborts (a list still holding it). Then the next list's decisions must be
+    // the scan's. A full pass cannot find the index held: only a settled list builds it, and a
+    // settled list's pass runs only after a refused insert, which already dropped it.
+    mem_opt_t *opt = mem_opt_init();
+    const std::vector<mem_alnreg_t> z = settled_z(opt, 4);
+    for (int how = 0; how < 3; ++how) {
+        CAPTURE(how);
+        {
+            RescueList a(z, true, 0);
+            hold_index(opt, a, 5000);
+            if (how == 0) a.finish();
+            else if (how == 1) {
+                REQUIRE(a.insert(opt, z[1]) == 1);   // an exact duplicate: refused, placed by score
+                REQUIRE(a.ds.ix == nullptr);
+                a.finish();
+            } else {
+                REQUIRE(a.insert(opt, z[1]) == 1);   // refused, then the full pass it leads to
+                REQUIRE(a.dedup(opt) == 1);
+                a.finish();
+            }
+            REQUIRE(a.ds.ix == nullptr);
+        }
+        RescueList b(z, true, 0), scan(z, true, INT_MAX);
+        hold_index(opt, b, 7000);
+        hold_index(opt, scan, 7000);
+        const mem_alnreg_t hits[] = {reg(z[2].rb + 1, z[2].re + 1, 0, 100, 95, 0),
+                                     reg(60000, 60100, 0, 100, 30, 0)};
+        for (const mem_alnreg_t &h : hits) CHECK(b.insert(opt, h) == scan.insert(opt, h));
+        CHECK(same_records(b.finish(), scan.finish()));
+    }
+    free(opt);
+}
+
+TEST_CASE("a second list building the settled-list index while another holds it aborts"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // Two lists on one thread share the index object: had the second build gone on, the first
+    // list's next check would read the second list's spans and could append a redundant hit.
+    mem_opt_t *opt = mem_opt_init();
+    const std::vector<mem_alnreg_t> z = settled_z(opt, 4);
+    const bwa_tests::TempDir dir("settled_ix_death");
+    const std::string err = dir.path() + "/child.err";
+    const int status = bwa_tests::run_in_child([&] {
+        RescueList a(z, true, 0), b(z, true, 0);
+        hold_index(opt, a, 5000);
+        hold_index(opt, b, 7000);   // aborts in the build
+    }, err.c_str());
+    CHECK(WIFSIGNALED(status));
+    CHECK(WTERMSIG(status) == SIGABRT);
+    FILE *f = fopen(err.c_str(), "r");
+    REQUIRE(f != nullptr);
+    char buf[512] = {0};
+    const size_t got = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    CHECK(std::string(buf, got).find("still holds this thread's settled-list index") != std::string::npos);
+    free(opt);
+}
+
+TEST_CASE("the settled-list index merges its appended tail and answers from the merged entries"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // The index (index_min 0: built at the second check, from the list as it then stands)
+    // keeps later appends in an unsorted tail and merges the tail into its sorted part once
+    // it holds 17. Twenty appends, one orientation each, run that merge with appends left in
+    // the tail after it; then a hit redundant with an append that went through the merge, and
+    // one redundant with an append still in the tail, must each be refused, as the scanning
+    // list refuses them, and both lists must finish as the reference does. An index that lost
+    // the merged entries, or the tail, would append the redundant hit instead.
+    mem_opt_t *opt = mem_opt_init();
+    const std::vector<mem_alnreg_t> z = settled_z(opt, 40);   // rb 1000 + 40000 i, score 100 - 10 i
+    for (int probe = 0; probe < 2; ++probe) {
+        CAPTURE(probe);
+        RescueList ixd(z, true, 0), scan(z, true, INT_MAX);
+        REQUIRE(ixd.dedup(opt) == 1);
+        REQUIRE(scan.dedup(opt) == 1);
+        std::vector<mem_alnreg_t> hits;
+        for (int i = 0; i < 20; ++i)   // between the settled records, never overlapping them
+            hits.push_back(reg(20000 + 40000 * i, 20100 + 40000 * i, 0, 100, 60 - i, 0));
+        for (const mem_alnreg_t &b : hits) {
+            REQUIRE(ixd.insert(opt, b) == 2);
+            REQUIRE(scan.insert(opt, b) == 2);
+            ixd.dedup(opt);
+            scan.dedup(opt);
+        }
+        CHECK(ixd.ds.ix != nullptr);
+        CHECK(ixd.ds.pending == 20);
+        // hits[1] is the index's first tail entry (hits[0] was in the list it was built from),
+        // so it went through the merge; hits[19] arrived after it and is still in the tail.
+        const mem_alnreg_t &src = hits[probe == 0 ? 1 : 19];
+        const mem_alnreg_t dup = reg(src.rb + 1, src.re + 1, 0, 100, src.score - 1, 0);
+        CHECK(scan.insert(opt, dup) == 1);
+        CHECK(ixd.insert(opt, dup) == 1);
+        scan.dedup(opt);
+        ixd.dedup(opt);
+        const std::vector<mem_alnreg_t> f_scan = scan.finish(), f_ixd = ixd.finish();
+        CHECK(same_but_rank(f_scan, scan.ref));
+        CHECK(same_but_rank(f_ixd, ixd.ref));
+        CHECK(f_ixd.size() == z.size() + hits.size());
+    }
+    free(opt);
+}
+
+TEST_CASE("mem_rescue_settle_order puts pending records in by-score order with one merge"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // A sorted prefix with distinct keys plus pending records in random order, keys distinct
+    // from it and from each other: the result is the sorted whole, prefix records and pending
+    // ones alike, including runs at the front, between, and at the end.
+    Rng rng(0x5e7700ddULL);
+    for (int t = 0; t < 3000; ++t) {
+        std::set<std::vector<int64_t>> keys;
+        std::vector<mem_alnreg_t> all;
+        const int n = rng.in(0, 40), p = n == 0 ? 0 : rng.in(0, n);
+        while (static_cast<int>(all.size()) < n) {
+            mem_alnreg_t r = reg(rng.in(0, 20) * 100, rng.in(0, 20) * 100 + 50, rng.in(0, 3), 140, rng.in(1, 6),
+                                 rng.in(0, 1));
+            r.seedcov = static_cast<int>(all.size());   // identity, so a misplaced record shows
+            if (keys.insert({r.score, r.rb, r.qb}).second) all.push_back(r);
+        }
+        std::vector<mem_alnreg_t> prefix(all.begin(), all.begin() + (n - p)), pend(all.begin() + (n - p), all.end());
+        std::sort(prefix.begin(), prefix.end(),
+                  [](const mem_alnreg_t &x, const mem_alnreg_t &y) { return mem_alnreg_score_lt(&x, &y); });
+        std::vector<mem_alnreg_t> a(prefix);
+        a.insert(a.end(), pend.begin(), pend.end());
+        std::vector<mem_alnreg_t> e(all);
+        std::sort(e.begin(), e.end(),
+                  [](const mem_alnreg_t &x, const mem_alnreg_t &y) { return mem_alnreg_score_lt(&x, &y); });
+        mem_rescue_settle_order(static_cast<int>(a.size()), a.data(), p);
+        REQUIRE(same_records(a, e));
+    }
 }
 
 TEST_CASE("each fast-sort order agrees with the comparator it stands in for"
@@ -1278,97 +1493,4 @@ TEST_CASE("each fast-sort order agrees with the comparator it stands in for"
         ++n;
     }
     CHECK(n == 20000);
-}
-
-namespace {
-// A rescue hit on a repeat's mate list: mostly fresh loci spread over two contigs (so long lists
-// take many fast inserts), sometimes one of rescue_like's near-copies (redundant, same re, same
-// key), which must take the full dedup on both paths.
-mem_alnreg_t spread_like(Rng &rng, const std::vector<mem_alnreg_t> &have, int *kind_out) {
-    if (!have.empty() && rng.in(0, 9) == 0) return rescue_like(rng, have, kind_out);
-    if (kind_out) *kind_out = 0;
-    const int len = rng.in(20, 150);
-    const int qb = rng.in(0, 150 - len);
-    const int64_t end = 1000 + static_cast<int64_t>(rng.in(0, 400000)) * 7;
-    return reg(end - len, end, qb, qb + len, rng.in(1, 60), rng.in(0, 1));
-}
-
-// Every field but dedup_re_rank (which the indexed insert restamps only at finish).
-bool same_but_rank(const std::vector<mem_alnreg_t> &x, const std::vector<mem_alnreg_t> &y) {
-    if (x.size() != y.size()) return false;
-    for (size_t i = 0; i < x.size(); ++i) {
-        mem_alnreg_t p = x[i], q = y[i];
-        p.dedup_re_rank = q.dedup_re_rank = 0;
-        if (memcmp(&p, &q, sizeof(mem_alnreg_t)) != 0) return false;
-    }
-    return true;
-}
-}  // namespace
-
-TEST_CASE("the indexed single insert matches the scanning one on long rescue lists"
-          * doctest::test_suite("unit/alnreg_sort_dedup")) {
-    // Drive two copies of a long mate list through the same rescue sequence: one with
-    // mem_dedup_only_insert1 (scan), one with mem_dedup_only_insert1_ix (index, built on the first
-    // insert here). After every insert: same decision (fast or full), same records apart from the
-    // deferred ranks, byte-identical whenever a full dedup ran; after finish, byte-identical.
-    Rng rng(0x1d3f00c5ULL);
-    unsigned long fast = 0, full = 0, finishes = 0, windows_hit = 0;
-    // Configs: both dedup sorts at the default mask level, and a negative mask level, where regions
-    // up to max_chain_gap apart without overlapping can be redundant (so the index's windows must
-    // reach exactly as far as the window pass does).
-    for (int cfg = 0; cfg < 3; ++cfg) {
-        mem_opt_t *opt = mem_opt_init();
-        opt->alnreg_sort_fast = cfg == 1;
-        if (cfg == 2) { opt->mask_level_redun = -40.0f; opt->max_chain_gap = 3000; }
-        mem_rescue_reg_index *ix = mem_rescue_reg_index_tls();
-        for (int t = 0; t < 300; ++t) {
-            std::vector<mem_alnreg_t> a;
-            const int n0 = rng.in(3, 140);
-            for (int i = 0; i < n0; ++i) a.push_back(spread_like(rng, a, nullptr));
-            int fp = 0;
-            a.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(a.size()), a.data(), &fp)));
-            std::vector<mem_alnreg_t> s(a), x(a);   // scanning copy, indexed copy
-            int fp_s = fp, fp_x = fp, tf_s = 0, tf_x = 0;
-            bool live = false;
-            for (int round = 0; round < 40; ++round) {
-                if (!fp_s) {
-                    REQUIRE(!fp_x);
-                    if (live) { mem_rescue_reg_index_finish(ix, 0, NULL); live = false; }
-                    s.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(s.size()), s.data(), &fp_s)));
-                    x.resize(static_cast<size_t>(mem_dedup_only_fixpoint(opt, static_cast<int>(x.size()), x.data(), &fp_x)));
-                    REQUIRE(same_records(s, x));
-                    tf_s = tf_x = 0;
-                    continue;
-                }
-                int kind = -1;
-                const mem_alnreg_t b = spread_like(rng, s, &kind);
-                if (kind >= 7) ++windows_hit;
-                const int pos = mem_rescue_insert_pos_sorted(s.data(), static_cast<int>(s.size()), b.score);
-                CHECK(pos == rescue_insert_pos(s, b));   // the binary search on a fixed-point list
-                s.insert(s.begin() + pos, b);
-                x.insert(x.begin() + pos, b);
-                int took_s = -1, took_x = -1;
-                s.resize(static_cast<size_t>(mem_dedup_only_insert1(opt, static_cast<int>(s.size()), s.data(), pos,
-                                                                    &tf_s, &fp_s, &took_s)));
-                x.resize(static_cast<size_t>(mem_dedup_only_insert1_ix(opt, static_cast<int>(x.size()), x.data(), pos,
-                                                                       ix, &tf_x, &fp_x, &took_x)));
-                live = took_x != 0;
-                REQUIRE(took_s == took_x);
-                CHECK(fp_s == fp_x);
-                CHECK(tf_s == tf_x);
-                if (took_x) { ++fast; REQUIRE(same_but_rank(s, x)); }
-                else { ++full; REQUIRE(same_records(s, x)); }
-            }
-            if (live) {
-                mem_rescue_reg_index_finish(ix, static_cast<int>(x.size()), x.data());
-                ++finishes;
-            }
-            REQUIRE(same_records(s, x));
-        }
-        free(opt);
-    }
-    MESSAGE("fast=" << fast << " full=" << full << " finishes=" << finishes << " near_copies=" << windows_hit);
-    CHECK(fast > 2000);
-    CHECK(full > 200);
-    CHECK(finishes > 100);
 }
