@@ -29,6 +29,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 *****************************************************************************************/
 
 #include "bwamem.h"
+#include "log_int.h"
 #include "meth_opts.h"   /* METH_CTX_ALL */
 #include "meth_model.h"  /* meth_model_fill_mats */
 #include "chain_seed_pool.h"
@@ -74,6 +75,17 @@ namespace { struct SpEncodeScope {
     SpEncodeScope() : t0(0.0), on(sp_enabled()) { if (on) t0 = sp_thread_cpu(); }
     ~SpEncodeScope() { if (on) sp_encode_add(sp_thread_cpu() - t0); }
 }; }
+
+/* The small-integer log table (log_int.h): one object, filled before main. Its constructor runs
+ * during static initialisation, before main's SIMD host-floor check, so on x86 it is built
+ * without AVX (and kept out of line, so no AVX caller inlines it): a CPU below the build's floor
+ * reaches main and is rejected there instead of faulting here. log() is the same libm call, so
+ * every value is unchanged. */
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("no-avx"), noinline))
+#endif
+bwa_log_int_tab_t::bwa_log_int_tab_t() { for (int i = 0; i < BWA_LOG_INT_N; ++i) v[i] = log((double) i); }
+const bwa_log_int_tab_t bwa_log_int_table;
 
 /* D3 (--meth, PR-5): original-reference pac for XM:Z, set in fastmap.cpp.
  * The meth output path is gated on opt->meth_mode (the chrom map that used to
@@ -6416,18 +6428,18 @@ int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a)
     if (a->score == 0) {
         mapq = 0;
     } else if (mem_want_seedcov(opt)) {  /* legacy model: the only seedcov reader */
-        mapq = (int)(MEM_MAPQ_COEF * (1. - (double)sub / a->score) * log(a->seedcov) + .499);
+        mapq = (int)(MEM_MAPQ_COEF * (1. - (double)sub / a->score) * bwa_log_int(a->seedcov) + .499);
         mapq = identity < 0.95? (int)(mapq * identity * identity + .499) : mapq;
     } else {
         double tmp;
-        tmp = l < opt->mapQ_coef_len? 1. : opt->mapQ_coef_fac / log(l);
+        tmp = l < opt->mapQ_coef_len? 1. : opt->mapQ_coef_fac / bwa_log_int(l);
         tmp *= identity * identity;
         const double q = 6.02 * ((int64_t)a->score - sub) / opt->a * tmp * tmp + .499;
         // Keep the multiplicity correction before final clipping, even when a
         // synthetic high-score region exceeds the intermediate integer range.
         mapq = q >= INT32_MAX ? INT32_MAX : (int)q;
     }
-    if (a->sub_n > 0) mapq -= (int)(4.343 * log((double)a->sub_n + 1.) + .499);
+    if (a->sub_n > 0) mapq -= (int)(4.343 * bwa_log_int((int64_t)a->sub_n + 1) + .499);  /* = log((double)a->sub_n + 1.) */
     if (mapq > 60) mapq = 60;
     if (mapq < 0) mapq = 0;
     mapq = (int)(mapq * (1. - a->frac_rep) + .499);
@@ -9133,6 +9145,7 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
 #define PFD 2
 
 #include "ungapped_ext.h"
+
 
 /* Q2 helper: bin an extension's final alignment score into one of 8 buckets.
  * Bins: {0-10, 11-25, 26-50, 51-75, 76-100, 101-125, 126-150, 151+}. */
