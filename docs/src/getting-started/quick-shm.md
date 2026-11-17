@@ -11,6 +11,17 @@ in sequence on the same machine, this per-invocation overhead accumulates.
 attach to the in-memory segment instead of reading from disk, reducing per-sample startup time
 to near zero.
 
+> **Important — on Linux, mount `/dev/shm` with `huge=advise` first.** On the stock mount the
+> segment sits on base pages (typically 4 KB or 64 KB) and alignment uses more CPU than a disk
+> load (measured below and in the page linked at the end of this note). `shm` and `mem` usually
+> print a `[W::]` warning when this happens, but not at `-v 1` or lower, when `/proc/self/smaps`
+> cannot be read, or where the segment cannot be on huge pages; see the conditions at the top of
+> [`shm`](../cli/shm.md). Run
+> `sudo mount -o remount,huge=advise /dev/shm` (and add `huge=advise` to the `/dev/shm` options in
+> `/etc/fstab` to keep it), then stage. An index staged before the remount must be dropped and
+> restaged; `bwa-mem3 shm -d` drops **every** staged index, not just that one, so restage each index
+> later runs need. See [`shm` → Huge pages](../cli/shm.md#huge-pages-mount-devshm-with-hugeadvise-or-hugewithin_size).
+
 ## Stage the index
 
 ```bash
