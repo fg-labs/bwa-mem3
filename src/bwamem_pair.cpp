@@ -382,7 +382,7 @@ static bool rescue_prune_on()
 /* BWA3_RESCUE_PRUNE_STATS=1 prints the rescue shortcuts' counters to stderr at exit as one line,
  * "[RESCUE_PRUNE] jobs=.. full=.. b1=.. b2=.. rows_in=.. rows_kept=.. jobs16=.. b1_16=.. b2_16=..
  * kmer_jobs=.. memo_hits=.. reused=.. <stage times> dedup_run=.. dedup_skip=.. dedup_run_regs=..
- * dedup_skip_regs=.. dedup_insert1=.. dedup_insert1_fast=.. dedup_insert1_tf=.. dedup_s=..
+ * dedup_skip_regs=.. dedup_settled_checks=.. dedup_appended=.. dedup_checks_with_appended=.. dedup_s=..
  * post_rb_builds=.. post_rb_probes=.. post_rb_drops=..". The first fields are the
  * filter's: jobs filtered, and of them how many kept the full window, were proven to fail (b1, not
  * enqueued) or were narrowed to a hull (b2), with the reference rows before and after, the calls the
@@ -407,10 +407,11 @@ struct rescue_prune_stats_t {
      * when stats are on. */
     std::atomic<uint64_t> ns_filter{0}, ns_k0{0}, ns_band{0}, ns_k1{0}, ns_b1{0};
     /* Mate-rescue dedups (BWA3_RESCUE_DEDUP_SKIP): run (with the records they saw), skipped as
-     * provable no-ops, taken by the one-insert path, of those done in O(n), and of those entered
-     * with the list known tie-free (the adjacent-tie check skipped), and their time. */
+     * provable no-ops, the hits checked against a settled list (mem_rescue_list_insert), how many
+     * of those were appended without a dedup, how many of the checked hits (appended or not) met a
+     * list already holding appended hits, and the dedups' time. */
     std::atomic<uint64_t> dedup_run{0}, dedup_skip{0}, dedup_run_regs{0}, dedup_skip_regs{0},
-        dedup_insert1{0}, dedup_insert1_fast{0}, dedup_insert1_tf{0}, ns_dedup{0};
+        dedup_settled_checks{0}, dedup_appended{0}, dedup_checks_with_appended{0}, ns_dedup{0};
     /* The sorted mate-rb copy mem_pair_resolve_batch_post keeps once a rescue has changed the list
      * (BWA3_RESCUE_POST_RB_INDEX): copies built, skip sets answered from one, copies discarded
      * after a dedup dropped a region. */
@@ -421,7 +422,7 @@ struct rescue_prune_stats_t {
                         "jobs16=%llu b1_16=%llu b2_16=%llu kmer_jobs=%llu memo_hits=%llu reused=%llu filter_s=%.3f "
                         "kswv_pass0_s=%.3f band_pass0_s=%.3f kswv_pass1_s=%.3f band_pass1_s=%.3f dedup_run=%llu "
                         "dedup_skip=%llu dedup_run_regs=%llu "
-                        "dedup_skip_regs=%llu dedup_insert1=%llu dedup_insert1_fast=%llu dedup_insert1_tf=%llu "
+                        "dedup_skip_regs=%llu dedup_settled_checks=%llu dedup_appended=%llu dedup_checks_with_appended=%llu "
                         "dedup_s=%.3f post_rb_builds=%llu post_rb_probes=%llu post_rb_drops=%llu\n",
                         (unsigned long long)jobs, (unsigned long long)full, (unsigned long long)b1,
                         (unsigned long long)b2, (unsigned long long)rows_in, (unsigned long long)rows_kept,
@@ -431,8 +432,8 @@ struct rescue_prune_stats_t {
                         ns_filter * 1e-9, ns_k0 * 1e-9, ns_band * 1e-9,
                         ns_k1 * 1e-9, ns_b1 * 1e-9, (unsigned long long)dedup_run,
                         (unsigned long long)dedup_skip, (unsigned long long)dedup_run_regs,
-                        (unsigned long long)dedup_skip_regs, (unsigned long long)dedup_insert1,
-                        (unsigned long long)dedup_insert1_fast, (unsigned long long)dedup_insert1_tf,
+                        (unsigned long long)dedup_skip_regs, (unsigned long long)dedup_settled_checks,
+                        (unsigned long long)dedup_appended, (unsigned long long)dedup_checks_with_appended,
                         ns_dedup * 1e-9, (unsigned long long)post_rb_builds,
                         (unsigned long long)post_rb_probes, (unsigned long long)post_rb_drops);
     }
@@ -455,8 +456,8 @@ struct rescue_prune_tstats_t {
     uint64_t jobs = 0, full = 0, b1 = 0, b2 = 0, rows_in = 0, rows_kept = 0, jobs16 = 0, b1_16 = 0,
         b2_16 = 0, kmer_jobs = 0, memo_hits = 0, reused = 0;
     uint64_t ns_filter = 0, ns_k0 = 0, ns_band = 0, ns_k1 = 0, ns_b1 = 0;
-    uint64_t dedup_run = 0, dedup_skip = 0, dedup_run_regs = 0, dedup_skip_regs = 0, dedup_insert1 = 0,
-        dedup_insert1_fast = 0, dedup_insert1_tf = 0, ns_dedup = 0;
+    uint64_t dedup_run = 0, dedup_skip = 0, dedup_run_regs = 0, dedup_skip_regs = 0, dedup_settled_checks = 0,
+        dedup_appended = 0, dedup_checks_with_appended = 0, ns_dedup = 0;
     uint64_t post_rb_builds = 0, post_rb_probes = 0, post_rb_drops = 0;
     ~rescue_prune_tstats_t() {
         rescue_prune_stats_t &g = g_rescue_prune_stats;
@@ -465,8 +466,8 @@ struct rescue_prune_tstats_t {
         g.kmer_jobs += kmer_jobs; g.memo_hits += memo_hits; g.reused += reused;
         g.ns_filter += ns_filter; g.ns_k0 += ns_k0; g.ns_band += ns_band; g.ns_k1 += ns_k1; g.ns_b1 += ns_b1;
         g.dedup_run += dedup_run; g.dedup_skip += dedup_skip; g.dedup_run_regs += dedup_run_regs;
-        g.dedup_skip_regs += dedup_skip_regs; g.dedup_insert1 += dedup_insert1;
-        g.dedup_insert1_fast += dedup_insert1_fast; g.dedup_insert1_tf += dedup_insert1_tf;
+        g.dedup_skip_regs += dedup_skip_regs; g.dedup_settled_checks += dedup_settled_checks;
+        g.dedup_appended += dedup_appended; g.dedup_checks_with_appended += dedup_checks_with_appended;
         g.ns_dedup += ns_dedup;
         g.post_rb_builds += post_rb_builds; g.post_rb_probes += post_rb_probes;
         g.post_rb_drops += post_rb_drops;
@@ -494,18 +495,20 @@ static bool rescue_skip_reuse_enabled()
  * a sorted copy of its rb values kept across the calls (rescue_rb_index.h, see
  * mem_pair_resolve_batch_post). Default ON; BWA3_RESCUE_POST_RB_INDEX=0 scans the list for every
  * such anchor, which is how the byte-identity A/B is run. */
-/* Lists shorter than this keep the scanning single insert: the index costs a pass and a sort to
- * build. BWA3_RESCUE_REG_INDEX=0 always scans. */
-#define RESCUE_REG_INDEX_MIN_REGS 32
-static bool rescue_reg_index_enabled()
-{
-    static const bool on = rescue_env_int("BWA3_RESCUE_REG_INDEX", 1) != 0;
-    return on;
-}
-
 static bool post_rb_index_enabled()
 {
     static const bool on = rescue_env_on("BWA3_RESCUE_POST_RB_INDEX");
+    return on;
+}
+
+/* Answer mem_rescue_list_insert's settled-list overlap check from an index of the list sorted by
+ * re, from the second check on a list of at least RESCUE_REG_INDEX_MIN_REGS regions; shorter lists
+ * keep scanning (the index costs a pass and a sort to build). Default ON;
+ * BWA3_RESCUE_REG_INDEX=0 always scans. */
+#define RESCUE_REG_INDEX_MIN_REGS 32
+static bool rescue_reg_index_enabled()
+{
+    static const bool on = rescue_env_on("BWA3_RESCUE_REG_INDEX");
     return on;
 }
 /* Answer a rescue job that repeats one of the last filtered jobs byte for byte from that job's
@@ -2171,7 +2174,7 @@ int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             /* a[!i] is modified only by the calls below, so one state tracks it
              * across them (see mem_matesw_batch_post). It starts unknown: the
              * array as the extension stage left it is not known to be a fixed point. */
-            mem_rescue_dedup_state_t ma_dedup_state = {0, -1, 0, 0, NULL};
+            mem_rescue_dedup_state_t ma_dedup_state = MEM_RESCUE_DEDUP_STATE_INIT;
             /* a[!i] is still the list mem_sam_pe_batch_pre scanned (nothing between the halves
              * touches a[], and b[] and the loop bounds are the same, so anchor gcnt / 4 is the
              * same anchor) until a call returns nonzero: only such a call inserts into or dedups
@@ -2226,9 +2229,8 @@ int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 n += val;
                 gcnt += 4;
             }
-            /* Restamp the ranks an indexed insert left unstamped (see mem_dedup_only_insert1_ix). */
-            if (ma_dedup_state.ix)
-                mem_rescue_reg_index_finish(ma_dedup_state.ix, (int)a[!i].n, a[!i].a);
+            /* Put the hits appended without a dedup in by-score order (mem_rescue_list_insert). */
+            mem_rescue_list_finish(&a[!i], &ma_dedup_state);
         }
         #endif
         free(b[0].a); free(b[1].a);
@@ -3109,6 +3111,9 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     int64_t l_pac = bns->l_pac;
     int i, r, skip[4], n = 0, rid = -1;
     if (pushed_rb) pushed_rb->n = 0;
+    /* BWA3_RESCUE_DEDUP_SKIP=0 ignores the state: every hit placed by score, every dedup in full. */
+    mem_rescue_dedup_state_t *ds = rescue_dedup_skip_enabled() ? dedup_state : NULL;
+    (void)ds;
 
     /* D3 (--meth): point the mate query at the ORIGINAL bases (ASCII
      * meth_orig_seq, same orientation as `ms`/seq); the per-orientation RC below
@@ -3184,7 +3189,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             int meth_won_hyp = -1;
             int u8_shift = matesw_u8_shift_for(opt, opt->mat);
             int u8_qmax = matesw_u8_qmax_for(opt, opt->mat);
-            int tmp, xtra = KSW_XSUBO | KSW_XSTART | (matesw_use_u8(l_ms, u8_qmax, u8_shift)? KSW_XBYTE : 0) | (opt->min_seed_len * opt->a);
+            int xtra = KSW_XSUBO | KSW_XSTART | (matesw_use_u8(l_ms, u8_qmax, u8_shift)? KSW_XBYTE : 0) | (opt->min_seed_len * opt->a);
 
             //aln = **myaln;
             //(*myaln)++;
@@ -3322,34 +3327,31 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 b.seedcov = (b.re - b.rb < b.qe - b.qb? b.re - b.rb : b.qe - b.qb) >> 1;
                 b.chain_n_hits = 1; // mate-rescue has no SMEM evidence; treat as unique anchor
 
+                #if !MATE_SORT
+                {
+                    /* b goes into ma: appended when it provably only adds a record, else put in
+                     * by-score order for the dedup below (mem_rescue_list_insert). */
+                    const bool st = g_rescue_prune_stats.on;
+                    const int pending = ds ? ds->pending : 0;
+                    const int how = mem_rescue_list_insert(opt, ma, &b, ds,
+                                                           rescue_reg_index_enabled() ? RESCUE_REG_INDEX_MIN_REGS : INT_MAX);
+                    if (st && how) {
+                        ++t_rescue_prune_stats.dedup_settled_checks;
+                        t_rescue_prune_stats.dedup_appended += how == 2;
+                        t_rescue_prune_stats.dedup_checks_with_appended += pending > 0;
+                    }
+                }
+                if (pushed_rb) {
+                    xassert(pushed_rb->n < 4, "mate rescue pushed more than one region per orientation");
+                    pushed_rb->rb[pushed_rb->n++] = b.rb;
+                }
+                #else
+                int tmp;
                 kv_push(mem_alnreg_t, *ma, b); // make room for a new element
                 if (pushed_rb) {
                     xassert(pushed_rb->n < 4, "mate rescue pushed more than one region per orientation");
                     pushed_rb->rb[pushed_rb->n++] = b.rb;
                 }
-
-                #if !MATE_SORT
-
-                // move b s.t. ma is sorted. A list that is a dedup's fixed-point output is
-                // by-score sorted, so its slot is a binary search away.
-                const bool ma_sorted = dedup_state && dedup_state->fixpoint && dedup_state->pushed < 0;
-                tmp = ma_sorted ? mem_rescue_insert_pos_sorted(ma->a, (int)ma->n - 1, b.score)
-                                : mem_rescue_insert_pos(ma->a, (int)ma->n - 1, b.score);
-                i = (int)ma->n - 1;
-                if (i > tmp) { memmove(&ma->a[tmp + 1], &ma->a[tmp], (size_t)(i - tmp) * sizeof(*ma->a)); i = tmp; }
-                ma->a[i] = b;
-                /* Record the one new record for the dedup below; a second push
-                 * before a dedup (not a path this loop takes) forfeits the state
-                 * (and the list's index: the full dedup that follows restamps the ranks). */
-                if (dedup_state) {
-                    if (dedup_state->fixpoint && dedup_state->pushed < 0) dedup_state->pushed = i;
-                    else {
-                        dedup_state->fixpoint = 0, dedup_state->pushed = -1, dedup_state->tie_free = 0;
-                        if (dedup_state->ix) mem_rescue_reg_index_finish(dedup_state->ix, 0, NULL), dedup_state->ix = NULL;
-                    }
-                }
-
-                #else
                 int resort = 0;
                 // move b s.t. ma is sorted
                 for (i = 0; i < ma->n - 1; ++i) { // find the insertion point
@@ -3390,48 +3392,23 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
          * dedup also runs for every orientation that added nothing -- a failed or
          * proven-failed (MATESW_GAR_PROVEN_FAIL) SW, a declined one, or a later
          * orientation after any earlier attempt -- and, via the caller's state, on
-         * the next anchor's orientations too. With the state (both exact, see
-         * src/bwamem.cpp): nothing pushed since a dedup that reported a fixed
-         * point -> repeating it is a byte-for-byte no-op, skip it
-         * (mem_dedup_only_fixpoint); one record pushed -> mem_dedup_only_insert1,
-         * O(n) when it can prove the result, and after a fast insert it skips a
-         * check the state's tie_free proves cannot fail. Without state, dedup as before. */
+         * the next anchor's orientations too. With the state (exact, see
+         * mem_rescue_list_insert in src/bwamem.cpp) it is skipped where it would
+         * change nothing: on a settled list, nothing placed for it since. Without
+         * state, dedup as before. */
         if (n) {
             const bool st = g_rescue_prune_stats.on;
-            /* BWA3_RESCUE_DEDUP_SKIP=0 ignores the state: every dedup runs in full. */
-            mem_rescue_dedup_state_t *ds = rescue_dedup_skip_enabled() ? dedup_state : NULL;
-            if (ds && ds->fixpoint && ds->pushed < 0) {
-                if (st) { ++t_rescue_prune_stats.dedup_skip; t_rescue_prune_stats.dedup_skip_regs += ma->n; }
-            } else {
-                const uint64_t t0 = st ? rescue_now_ns() : 0;
-                if (st) { ++t_rescue_prune_stats.dedup_run; t_rescue_prune_stats.dedup_run_regs += ma->n; }
-                if (ds == NULL)
-                    ma->n = mem_sort_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
-                else if (ds->fixpoint) {
-                    int fast = 0;
-                    if (st && ds->tie_free) ++t_rescue_prune_stats.dedup_insert1_tf;
-                    /* From the second single insert into a long list on, check through an index
-                     * of the list instead of scanning it (mem_dedup_only_insert1_ix). */
-                    if (ds->ix == NULL && ds->n_insert >= 1 && ma->n >= RESCUE_REG_INDEX_MIN_REGS
-                        && rescue_reg_index_enabled())
-                        ds->ix = mem_rescue_reg_index_tls();
-                    if (ds->ix) {
-                        ma->n = mem_dedup_only_insert1_ix(opt, ma->n, ma->a, ds->pushed, ds->ix,
-                                                          &ds->tie_free, &ds->fixpoint, &fast);
-                        if (!fast) ds->ix = NULL, ds->n_insert = 0;   /* a full dedup ran; index dropped */
-                    } else {
-                        ma->n = mem_dedup_only_insert1(opt, ma->n, ma->a, ds->pushed, &ds->tie_free,
-                                                       &ds->fixpoint, &fast);
-                        ds->n_insert = fast ? ds->n_insert + 1 : 0;
-                    }
-                    if (st) { ++t_rescue_prune_stats.dedup_insert1; t_rescue_prune_stats.dedup_insert1_fast += fast; }
-                } else {
-                    ma->n = mem_dedup_only_fixpoint(opt, ma->n, ma->a, &ds->fixpoint);
-                    ds->tie_free = 0;
-                    ds->n_insert = 0;
+            const uint64_t t0 = st ? rescue_now_ns() : 0;
+            const size_t n_regs = ma->n;
+            if (mem_rescue_list_dedup(opt, ma, ds)) {
+                if (st) {
+                    ++t_rescue_prune_stats.dedup_run;
+                    t_rescue_prune_stats.dedup_run_regs += n_regs;
+                    t_rescue_prune_stats.ns_dedup += rescue_now_ns() - t0;
                 }
-                if (ds) ds->pushed = -1;
-                if (st) t_rescue_prune_stats.ns_dedup += rescue_now_ns() - t0;
+            } else if (st) {
+                ++t_rescue_prune_stats.dedup_skip;
+                t_rescue_prune_stats.dedup_skip_regs += n_regs;
             }
         }
         #else

@@ -1314,24 +1314,37 @@ int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                                 int *extra_flag_out, int *paired_out,
                                 mem_meth_blind_pe_t *blind = NULL);
 
-/* Caller-owned state of one mate-rescue alnreg vector across
- * mem_matesw_batch_post calls: `fixpoint` = 1 when the vector, apart from
- * `pushed`, is exactly the output of a dedup that reported a fixed point
- * (mem_dedup_only_fixpoint); `pushed` = index of the one record added since,
- * or -1 for none; `tie_free` = 1 when the vector, apart from `pushed`, is the
- * output of a fast mem_dedup_only_insert1 (so no two records tie on
- * (score, rb, qb)), which that function maintains itself. Start at {0, -1, 0};
- * reset it if the vector is modified elsewhere. */
+/* Caller-owned state of one mate-rescue alnreg vector `ma` across mem_matesw_batch_post calls,
+ * kept by mem_rescue_list_insert / mem_rescue_list_dedup / mem_rescue_list_finish (bwamem.cpp has
+ * the argument). Start at MEM_RESCUE_DEDUP_STATE_INIT; run mem_rescue_list_finish before anything
+ * else reads or edits the vector.
+ *  - `settled`: repeating the dedup-only pass on ma, with its `pending` hits put in by-score order,
+ *    would change nothing but the perf-only dedup_re_rank, so the pass may be skipped;
+ *  - `ins_ok`: also every record of ma is clean and no two are redundant, so a hit that is
+ *    redundant with none of them may be appended without a pass;
+ *  - `dirty`: a hit was placed that only a full pass can settle;
+ *  - `pending`: hits appended at the tail of ma since it was last in by-score order;
+ *  - `n_check`: hits checked against ma since its last full pass (its index is built from the
+ *    second on), and `ix` that index (NULL: none).
+ *
+ * The index is one object per thread (bwamem.cpp, mem_rescue_settled_ix_tls), not per state: a
+ * state holds it from its first build (a second settled check) until a refused insert (which any
+ * full pass on that list follows; the pass's own drop is defensive) or mem_rescue_list_finish,
+ * which drop it. So only one state per thread may be between a build and that drop at a time: a
+ * second state that built the index then would overwrite the first's, which would then answer its
+ * overlap checks from the other list. Drive one list to
+ * mem_rescue_list_finish before starting the next, as mem_matesw_batch_post's caller does; a build
+ * while another state holds the index aborts. */
+struct mem_rescue_settled_ix;
 typedef struct {
-    int fixpoint;
-    int pushed;
-    int tie_free;
-    /* Single inserts since the last full dedup, and the list's index once it has one
-     * (mem_dedup_only_insert1_ix; NULL: none). The owner calls mem_rescue_reg_index_finish
-     * when done with the list. */
-    int n_insert;
-    struct mem_rescue_reg_index *ix;
+    int settled;
+    int ins_ok;
+    int dirty;
+    int pending;
+    int n_check;
+    struct mem_rescue_settled_ix *ix;
 } mem_rescue_dedup_state_t;
+#define MEM_RESCUE_DEDUP_STATE_INIT {0, 0, 0, 0, 0, NULL}
 
 /* The rb values of the regions one mem_matesw_batch_post call pushed into `ma` (at most one per
  * orientation), for a caller that keeps a sorted copy of ma's rb values across calls
@@ -1347,26 +1360,28 @@ typedef struct {
  * that also reports whether its output is a fixed point (src/bwamem.cpp has
  * the argument). */
 int mem_dedup_only_fixpoint(const mem_opt_t *opt, int n, mem_alnreg_t *a, int *fixpoint_out);
-/* mem_dedup_only_fixpoint when a[0, n) is a fixed-point output plus the one new
- * record a[pos], in O(n) where that is provably exact (src/bwamem.cpp). */
-/* `tie_free` (in/out, may be NULL) carries "the list without a[pos] is this
- * function's fast-path output" across calls. Precondition: pass *tie_free = 1
- * only for exactly such a list. It is set to 1 on return iff this call took
- * the fast path. */
-int mem_dedup_only_insert1(const mem_opt_t *opt, int n, mem_alnreg_t *a, int pos,
-                           int *tie_free, int *fixpoint_out, int *fast_out);
-/* mem_dedup_only_insert1 through an index of the list (bwamem.cpp): the same decision and
- * records, in O(log n) per insert once the index is built, for a list that takes many single
- * inserts. While the index is live the other records' dedup_re_rank (perf-only) are not
- * restamped; mem_rescue_reg_index_finish restamps them to the scanning path's values and drops
- * the index, and must run before anything reads them or edits the list another way. A full dedup
- * restamps them itself (and the insert drops the index when it falls back to one). One index per
- * thread (mem_rescue_reg_index_tls), for one list at a time. */
-struct mem_rescue_reg_index;
-mem_rescue_reg_index *mem_rescue_reg_index_tls(void);
-int mem_dedup_only_insert1_ix(const mem_opt_t *opt, int n, mem_alnreg_t *a, int pos,
-                              mem_rescue_reg_index *ix, int *tie_free, int *fixpoint_out, int *fast_out);
-void mem_rescue_reg_index_finish(mem_rescue_reg_index *ix, int n, mem_alnreg_t *a);
+/* The mate-rescue list steps of mem_matesw_batch_post on `ma` under state `ds` (NULL: no state,
+ * every insert placed by score and every dedup run in full). Together they leave ma, after
+ * mem_rescue_list_finish, byte-identical to inserting each hit at mem_rescue_insert_pos and running
+ * mem_sort_dedup_patch(opt, 0, 0, 0, ...) after each orientation, apart from the perf-only
+ * dedup_re_rank (bwamem.cpp has the argument).
+ *
+ * mem_rescue_list_insert adds rescued region b: appended at the tail when ds->ins_ok and
+ * mem_rescue_settled_check proves the next full pass would only place it (2), else put in by-score
+ * order and placed by score for that pass (1 when a check refused it, 0 when none ran). The check
+ * goes through an index of ma from the second check on a list of at least `index_min_regs`
+ * regions (INT_MAX: always scan). */
+int mem_rescue_list_insert(const mem_opt_t *opt, mem_alnreg_v *ma, const mem_alnreg_t *b,
+                           mem_rescue_dedup_state_t *ds, int index_min_regs);
+/* The dedup after an orientation that ran: skipped when ds says it is a no-op (returns 0), else the
+ * full dedup-only pass (returns 1). */
+int mem_rescue_list_dedup(const mem_opt_t *opt, mem_alnreg_v *ma, mem_rescue_dedup_state_t *ds);
+/* Put the pending hits in by-score order and drop the index. */
+void mem_rescue_list_finish(mem_alnreg_v *ma, mem_rescue_dedup_state_t *ds);
+
+/* Move the `pending` records at the tail of a[0, n) into the by-score order (alnreg_slt) of the
+ * sorted records before them. All (score, rb, qb) keys must be distinct. */
+void mem_rescue_settle_order(int n, mem_alnreg_t *a, int pending);
 
 /* Where mem_matesw_batch_post inserts a rescued region into the mate's
  * by-score list a[0, n): before the first record with a strictly lower score,
@@ -1378,23 +1393,11 @@ static inline int mem_rescue_insert_pos(const mem_alnreg_t *a, int n, int score)
     return i;
 }
 
-/* mem_rescue_insert_pos on a list whose scores do not increase (a dedup's by-score output), by
- * binary search: the same first index with a strictly lower score. */
-static inline int mem_rescue_insert_pos_sorted(const mem_alnreg_t *a, int n, int score)
-{
-    int lo = 0, hi = n;
-    while (lo < hi) {
-        const int mid = lo + ((hi - lo) >> 1);
-        if (a[mid].score < score) hi = mid;
-        else lo = mid + 1;
-    }
-    return lo;
-}
-
 /* `dedup_state`, if non-NULL, tracks `ma` across calls (see
  * mem_rescue_dedup_state_t) so the post-rescue dedup can be skipped when it is
- * provably a no-op, or done in O(n) for a single new record. NULL dedups
- * unconditionally. Output is byte-identical either way. */
+ * provably a no-op, and a hit that provably only adds a record is appended
+ * without one (mem_rescue_list_insert). NULL dedups unconditionally. Output is
+ * byte-identical either way once the caller runs mem_rescue_list_finish. */
 int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           const uint8_t *pac, const mem_pestat_t pes[4],
                           const mem_alnreg_t *a, int l_ms, const uint8_t *ms,

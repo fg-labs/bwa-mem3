@@ -112,6 +112,8 @@
 #                  equal the reference and build no copy (the reference leg's REF_ENV turns the
 #                  skip-set reuse off too, which alone keeps the copy from being built).
 #                  The reference leg must build no copy either way.
+#   RESCUE_PRUNE_PYTHON_REQUIRED — optional; when non-empty, a missing python3 is a FAIL
+#                  instead of a SKIP. CI sets it, so the step cannot go green unchecked.
 set -euo pipefail
 # Checked explicitly rather than with ${VAR:?}, which exits with a bare shell
 # error (and before any ERR trap runs), so the failure would carry no FAIL: line.
@@ -119,10 +121,14 @@ if [[ -z ${BWA_MEM3:-} ]]; then
     echo "FAIL: BWA_MEM3 must be set" >&2
     exit 1
 fi
-command -v python3 > /dev/null 2>&1 || {
+if ! command -v python3 > /dev/null 2>&1; then
+    if [[ -n ${RESCUE_PRUNE_PYTHON_REQUIRED:-} ]]; then
+        echo "FAIL: RESCUE_PRUNE_PYTHON_REQUIRED is set but python3 is not on PATH" >&2
+        exit 1
+    fi
     echo "SKIP: python3 not on PATH (it generates the fixture)"
     exit 0
-}
+fi
 
 case "$BWA_MEM3" in
     /*) BIN="$BWA_MEM3" ;;
@@ -615,7 +621,7 @@ field() { printf '%s\n' "$stats" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 stats="$(grep '^\[RESCUE_PRUNE\]' full.t1.err || true)"
 [ -n "$stats" ] || fail "BWA3_RESCUE_PRUNE_STATS=1 printed no [RESCUE_PRUNE] line (reference leg)"
 [ "$(field jobs)" -eq 0 ] || fail "the reference leg filtered rescue jobs (BWA3_RESCUE_PRUNE=0 ignored): $stats"
-[ "$(field dedup_skip)" -eq 0 ] && [ "$(field dedup_insert1)" -eq 0 ] \
+[ "$(field dedup_skip)" -eq 0 ] && [ "$(field dedup_settled_checks)" -eq 0 ] \
     || fail "the reference leg took a dedup shortcut (BWA3_RESCUE_DEDUP_SKIP=0 ignored): $stats"
 [ "$(field post_rb_builds)" -eq 0 ] \
     || fail "the reference leg built a _post mate-rb copy, though REF_ENV turns the skip-set reuse and the copy off: $stats"
@@ -625,13 +631,13 @@ stats="$(grep '^\[RESCUE_PRUNE\]' dedup.t1.err || true)"
 [ "$(field jobs)" -eq 0 ] || fail "the dedup leg filtered rescue jobs (BWA3_RESCUE_PRUNE=0 ignored): $stats"
 jobs16=$(field jobs16)
 [ "${jobs16:-0}" -gt 0 ] || fail "no 16-bit rescue job in the fixture (the 300 bp mates stopped reaching it): $stats"
-dedup_skip=$(field dedup_skip) dedup_insert1=$(field dedup_insert1) dedup_fast=$(field dedup_insert1_fast)
-dedup_tf=$(field dedup_insert1_tf)
+dedup_skip=$(field dedup_skip) dedup_checks=$(field dedup_settled_checks) dedup_app=$(field dedup_appended)
+dedup_chk_app=$(field dedup_checks_with_appended)
 [ "${dedup_skip:-0}" -gt 0 ] || fail "no post-rescue dedup was skipped as a no-op: $stats"
-[ "${dedup_insert1:-0}" -gt 0 ] || fail "no post-rescue dedup took the one-record insert: $stats"
-[ "${dedup_fast:-0}" -gt 0 ] || fail "no one-record insert was done in O(n): $stats"
-[ "${dedup_tf:-0}" -gt 0 ] || fail "no one-record insert was entered with a tie-free list: $stats"
-dstats="dedup_skip=$dedup_skip dedup_insert1=$dedup_insert1 dedup_insert1_fast=$dedup_fast dedup_insert1_tf=$dedup_tf jobs16=$jobs16"
+[ "${dedup_checks:-0}" -gt 0 ] || fail "no rescued region was checked against a settled list: $stats"
+[ "${dedup_app:-0}" -gt 0 ] || fail "no rescued region was appended without a dedup: $stats"
+[ "${dedup_chk_app:-0}" -gt 0 ] || fail "no rescued region was checked against a list holding appended regions: $stats"
+dstats="dedup_skip=$dedup_skip dedup_settled_checks=$dedup_checks dedup_appended=$dedup_app dedup_checks_with_appended=$dedup_chk_app jobs16=$jobs16"
 
 stats="$(grep '^\[RESCUE_PRUNE\]' prune.t1.err || true)"
 [ -n "$stats" ] || fail "BWA3_RESCUE_PRUNE_STATS=1 printed no [RESCUE_PRUNE] line"
