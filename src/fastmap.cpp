@@ -1854,7 +1854,7 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "    --huge-pages  put the FM-index occurrence table on 1 GB huge pages from the host's reserved 1 GB pool (6 pages for hg38, about twice that for a --meth index); cuts dTLB page walks in seeding on hosts whose 1 GB pages reach the TLB; Linux 5.14+ only, alignment records byte-identical (only @PG CL differs, recording the flag), falls back to default pages when the pool is missing or too small; a table of 512 MiB or less (a small genome) stays on default pages; no effect on an index attached from shared memory (stage it with `shm --huge-pages` instead) [off]\n");
     fprintf(stderr, "    --low-memory  the smallest-memory index: --compact-occ plus a text-sampled suffix array read from <prefix>.tsa16 (built by `bwa-mem3 tsa16 <prefix>` or `index --low-memory`) in place of the index file's row samples; suffix-array samples of 1.8 GB rather than 3.3 GB on hg38, for more CPU than --compact-occ (a memory/runtime trade-off: measure it on your workload); alignment records byte-identical at the same suffix-array sampling (only @PG CL differs, since it records the flag; BWA3_LOW_MEMORY=1 leaves @PG unchanged; under --compat=bwa-mem2 a denser table staged with `shm -u` can change coordinates); exits with an error if <prefix>.tsa16 is missing or stale; refused for an index where a base occurs 2^32 times or more, which includes a human-scale --meth seed index (otherwise --meth needs its own <prefix>.meth.tsa16); an index staged in shared memory is attached in the layout it was staged with (`shm --low-memory` stages this one; a [W::] line says so when it differs); also set by BWA3_LOW_MEMORY=1, which takes precedence over --compact-occ [off]\n");
     fprintf(stderr, "    --compact-occ  hold the FM-index occurrence checkpoints in a 32-byte compact layout instead of the index file's 64-byte one: half the table's memory (about 3 GB less on hg38), converted while the index loads; alignment records byte-identical for the same suffix-array sampling (only @PG CL differs, since it records the flag; BWA3_COMPACT_OCC=1 leaves @PG unchanged); seeding may be a little slower; an index staged in shared memory is attached in the layout it was staged with (`shm --compact-occ` stages this one; a [W::] line says so when it differs); also set by BWA3_COMPACT_OCC=1 [off]\n");
-    fprintf(stderr, "    --keep-contained-ext  opt out of the default contained-seed extension skip and run the reference extension path instead. By default a seed contained (same diagonal) in a longer in-chain seed has its banded-SW extension skipped once the post-extension containment purge confirms it; the skip is byte-identical to the reference path on all read lengths, including under --meth and --compat, so this flag only removes the speedup. Escape hatch / bit-exact A-B handle against older binaries [%s]\n", opt->skip_contained_ext? "off":"on");
+    fprintf(stderr, "    --keep-contained-ext  opt out of the default contained-seed extension skip and run the reference extension path instead. By default (the staged extension) a seed on the diagonal of an earlier seed of its chain is held back: the post-extension containment purge discards most of them unextended, and once it is about to keep one, that read's remaining held-back seeds are extended first; the skip is byte-identical to the reference path on all read lengths and scorings, including under --meth and --compat, so this flag only adds extension work. Escape hatch / bit-exact A-B handle against older binaries [%s]\n", opt->skip_contained_ext? "off":"on");
     fprintf(stderr, "    --skip-contained-ext  DEPRECATED, accepted no-op: contained-seed skipping is now the default; pass --keep-contained-ext to opt out\n");
     fprintf(stderr, "    --max-extend-chains INT  cap chains extended per read to the top-INT by weight; ~23%% less alignment CPU, high-confidence placement unaffected; ignored for reads with >4096 chains; opt-in, NOT byte-identical (0 = off) [%d]\n", opt->max_extend_chains);
     fprintf(stderr, "    --adaptive-band  adaptive banded-SW: start tight and expand each pair to its chain-geometry band on long-extension reads; ~1.3x on medium reads (SBX ~240bp), no-op on short reads; kilobase-scale HiFi/ONT are not practical at default settings; opt-in, NOT byte-identical [%s]\n", opt->band_start? "on":"off");
@@ -3526,8 +3526,8 @@ int main_mem(int argc, char *argv[])
      *
      * The contained-seed extension skip (skip_contained_ext, on by default) is
      * deliberately NOT a row: it is byte-identical to the reference extension
-     * path by proof (mem_skip_contained_ext_sound states the envelope, and the
-     * extension driver enforces it), so --compat keeps it like every other
+     * path by construction (the default staged extension) or, under
+     * BWA3_EXT_STAGED=0, by proof inside mem_skip_contained_ext_sound's envelope, so --compat keeps it like every other
      * byte-identical optimization -- there is nothing to refuse and nothing for
      * --compat-allow-divergent to allow. --keep-contained-ext remains the opt-out
      * under --compat too.
@@ -3635,12 +3635,14 @@ int main_mem(int argc, char *argv[])
      * forced off here ("pin the reference extension path"), but the compat
      * policy is proof-based: a target keeps every optimization that is
      * byte-identical by construction or proven inside a code-enforced envelope,
-     * and drops only output shaping. The skip is proven (see
-     * mem_skip_contained_ext_sound in bwamem.cpp), and the extension driver
-     * itself falls back to the reference path outside the envelope, so the flag
+     * and drops only output shaping. The default staged extension
+     * (ext_staged_mode in bwamem.cpp) is byte-identical whatever the scoring.
+     * The older two-wave deferral, which runs only under BWA3_EXT_STAGED=0, is
+     * proven inside an envelope (mem_skip_contained_ext_sound), and the
+     * extension driver falls back to the reference path outside it, so the flag
      * is never load-bearing for soundness. Report that fallback once, so a run
-     * record explains why the skip is not in force. The flag is left set: the
-     * driver's own guard (two_wave) is what disables it. Read after every
+     * record explains why the skip is not in force there. The flag is left set:
+     * the driver's own guard (two_wave) is what disables it. Read after every
      * rejection above and before the --fast preset, like the audit lines.
      * -A is now held to 1..127 at parse, so this cannot fire from the command
      * line; it stays as a cheap report should that bound ever loosen. */
