@@ -2293,6 +2293,13 @@ jobs:
           LOW_MEMORY_WORK_DIR=/tmp/low-memory-bytes \
           bash test/regression/low_memory_byte_identity.sh
 
+      - name: byte-identity one block per item == pooled (mate-rescue pooling)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          XBATCH_SYN_FA="$GITHUB_WORKSPACE/test/fixtures/synthetic_1mb.fa" \
+          XBATCH_WORK_DIR=/tmp/xbatch-bytes \
+          bash test/regression/xbatch_identity.sh
+
       - name: byte-identity default==--keep-contained-ext (contained-seed skip)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \

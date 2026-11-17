@@ -134,6 +134,12 @@ typedef int (*kt_prefix_f)(void *ctx, int st, int ed);
  * offered. Items still run in any order. */
 void kt_for_prefix(void (*func)(void*,int,int,int), void *data, int n, int n_threads,
                    kt_prefix_f on_prefix, void *ctx);
+/* kt_for and kt_for_prefix with full items of `batch` reads instead of
+ * BATCH_SIZE (a positive multiple of 2 * 4, as kt_item_layout requires). A
+ * callback that borrows per-tid scratch must size it for `batch` reads. */
+void kt_for_b(void (*func)(void*,int,int,int), void *data, int n, long batch);
+void kt_for_prefix_b(void (*func)(void*,int,int,int), void *data, int n, int n_threads,
+                     long batch, kt_prefix_f on_prefix, void *ctx);
 /* Tear down the persistent kt_for() worker pool (joins the worker threads).
  * Call once after the last kt_for()/kt_pipeline() of a run; a no-op if the pool
  * was never created. */

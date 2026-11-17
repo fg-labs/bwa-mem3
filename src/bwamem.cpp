@@ -4712,6 +4712,23 @@ int mem_kernel2_core(FMI_search *fmi,
     return 1;
 }
 
+/* Blocks of BATCH_SIZE reads per paired-end SAM work item (XBATCH_SAM_DEFAULT in
+ * macro.h). BWA3_XBATCH_SAM overrides the per-arch default for A/B runs; a value
+ * outside 1..XBATCH_MAX is an error rather than a silent clamp. */
+static int mem_xbatch_sam(void)
+{
+    static const int v = [] {
+        const char *e = getenv("BWA3_XBATCH_SAM");
+        if (e == NULL || *e == '\0') return XBATCH_SAM_DEFAULT;
+        char *end = NULL;
+        const long x = strtol(e, &end, 10);
+        if (*end != '\0' || x < 1 || x > XBATCH_MAX)
+            err_fatal(__func__, "BWA3_XBATCH_SAM must be an integer in 1..%d, got '%s'", XBATCH_MAX, e);
+        return (int) x;
+    }();
+    return v;
+}
+
 static void worker_aln(void *data, int seq_id, int batch_size, int tid)
 {
     worker_t *w = (worker_t*) data;
@@ -5034,101 +5051,170 @@ static inline void mem_prefetch_cigar_ref(const bntseq_t *bns, const uint8_t *pa
     __builtin_prefetch(&pac[pf], 0, 0);
 }
 
+/* Rescue rounds: a paired-end SAM item of several BATCH_SIZE blocks (mem_xbatch_sam)
+ * runs its mate rescue in rounds, each a run of consecutive pairs whose rescue
+ * jobs share one batched kswv run. A round closes at a block boundary once it
+ * holds at least BWA3_RESCUE_ROUND_JOBS jobs (RESCUE_ROUND_JOBS_DEFAULT), or at
+ * the end of the item. So blocks are merged only while they are underfilled:
+ * reads that give a block few rescue jobs (real short reads whose mates mostly
+ * pair without rescue) get fuller kernel calls, and reads that already give a
+ * block many keep one block per round, and the rescue memory of one block. 0
+ * merges every block of the item. Output does not depend on the rounds: every
+ * pair's rescue and emit are independent of which pairs share its round, as
+ * for kt_for items. */
+static int64_t mem_rescue_round_jobs(void)
+{
+    static_assert(RESCUE_ROUND_JOBS_DEFAULT == 256, "keep the rescue_env.h knob list default in step");
+    static const int64_t v = rescue_env_int("BWA3_RESCUE_ROUND_JOBS", 256);
+    return v;
+}
+
+/* Opt-in counters (BWA3_RESCUE_ROUND_STATS=1), printed at exit. */
+static std::atomic<int64_t> g_rr_rounds{0}, g_rr_pairs{0}, g_rr_jobs{0}, g_rr_bytes{0}, g_rr_max_bytes{0};
+static bool mem_rescue_round_stats(void)
+{
+    static const bool on = [] {
+        if (!rescue_env_opt_in("BWA3_RESCUE_ROUND_STATS")) return false;
+        atexit([] {
+            const int64_t r = g_rr_rounds.load();
+            fprintf(stderr, "[rescue-rounds] rounds=%lld pairs=%lld jobs=%lld ref_bytes=%lld "
+                    "jobs/round=%.1f bytes/round=%.0f max_bytes=%lld\n",
+                    (long long) r, (long long) g_rr_pairs.load(), (long long) g_rr_jobs.load(),
+                    (long long) g_rr_bytes.load(), r ? (double) g_rr_jobs.load() / r : 0.0,
+                    r ? (double) g_rr_bytes.load() / r : 0.0, (long long) g_rr_max_bytes.load());
+        });
+        return true;
+    }();
+    return on;
+}
+
+/* One rescue round of a paired-end SAM item: pairs from round_start up to the
+ * round's close (see mem_rescue_round_jobs), pre, batched kswv run, post and
+ * lazy score2 flush. Returns the first read after the round. seqid is the
+ * item's first read (block boundaries are counted from it). Kept out of line:
+ * inlined into worker_sam's round loop, the batched kswv run measured about 7%
+ * slower on one x86 host (Zen 3) at every item size, a code-layout effect; out
+ * of line it runs as fast as the single-round code did. */
+static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid, int round_start,
+                                                          int item_end, int tid,
+                                                          int64_t round_jobs, bool rr_stats)
+{
+    int64_t pcnt = 0;
+    int start = round_start;
+    int end = item_end;
+    int pos = start >> 1;
+
+    // Batched mate-rescue SW (mem_sam_pe_batch_pre/run/post -> kswv). The
+    // legacy scalar mem_sam_pe path was removed with the pre-AVX2 tiers.
+    // pre-processing
+    // uint64_t tim = __rdtsc();
+    int32_t maxRefLen = 0, maxQerLen = 0;
+    int32_t gcnt = 0;
+    /* Rescue windows of pair i + RESCUE_PF_DIST are hinted while pair i
+     * runs (see mem_prefetch_rescue_pac). */
+    const int RESCUE_PF_DIST = 2;
+    const int rescue_pf = !(w->opt->flag & MEM_F_NO_RESCUE);
+    /* Lazy rescue score2: _pre plans banded parents lazily only inside a lazy chunk. From
+     * mem_pe_lazy_post_begin on, a pending score2 is computed where the emit reads it; only
+     * with BWA3_RESCUE_LAZY_INLINE=0 are those pairs redone by mem_pe_lazy_flush below. Each
+     * round is its own lazy chunk. */
+    mem_pe_lazy_t *lazy = mem_pe_lazy_begin(w->opt);
+    for (int i=start; i< end; i+=2)
+    {
+        if (rescue_pf && i + 2 * RESCUE_PF_DIST < end)
+            mem_prefetch_rescue_pac(mem_aln_bns(w), mem_aln_pac(w), w->pes,
+                                    &w->seqs[i + 2 * RESCUE_PF_DIST],
+                                    &w->regs[i + 2 * RESCUE_PF_DIST]);
+        mem_sam_pe_batch_pre(w->opt, mem_aln_bns(w),
+                             mem_aln_pac(w), w->pes,
+                             mem_tie_break_id(w->opt, w->seqs[i].name,
+                                              (w->n_processed >> 1) + pos++),
+                             &w->seqs[i],
+                             &w->regs[i],
+                             &w->mmc,
+                             pcnt, gcnt,
+                             maxRefLen,
+                             maxQerLen,
+                             tid);
+        /* At a block boundary, close the round once it holds enough jobs
+         * (see mem_rescue_round_jobs). */
+        if (round_jobs > 0 && pcnt >= round_jobs && i + 2 < end
+                && (i + 2 - seqid) % BATCH_SIZE == 0) { end = i + 2; break; }
+    }
+    if (rr_stats) {
+        const int64_t b = pcnt > 0 ? (int64_t) w->mmc.seqPairArrayLeft128[tid][pcnt - 1].idr
+                                     + w->mmc.seqPairArrayLeft128[tid][pcnt - 1].len1 : 0;
+        g_rr_rounds++; g_rr_pairs += (end - start) / 2; g_rr_jobs += pcnt; g_rr_bytes += b;
+        int64_t m = g_rr_max_bytes.load();
+        while (b > m && !g_rr_max_bytes.compare_exchange_weak(m, b)) {}
+    }
+
+    // tprof[SAM1][tid] += __rdtsc() - tim;
+    int64_t pcnt8 = sort_classify(&w->mmc, pcnt, tid);
+
+    kswr_t *aln = (kswr_t *) _mm_malloc ((pcnt + SIMD_WIDTH8) * sizeof(kswr_t), 64);
+    xassert(aln != NULL, "out of memory: aln");
+
+    // processing
+    mem_sam_pe_batch(w->opt, &w->mmc, pcnt, pcnt8, aln, maxRefLen, maxQerLen, tid);
+
+    // post-processing
+    // tim = __rdtsc();
+    gcnt = 0;
+    pos = start >> 1;
+    kswr_t *myaln = aln;
+    if (lazy) mem_pe_lazy_post_begin(lazy, w->opt, &w->mmc, tid, aln, pcnt);
+    for (int i=start; i< end; i+=2)
+    {
+        /* Look-ahead: prefetch the next pair's two emit windows (both mates)
+         * while this pair's emit (rescue readback + pairing + 2x CIGAR gen +
+         * SAM formatting) hides the ~DRAM-latency loads on the next pair's
+         * scattered loci. a[0].rb is a best-effort guess of the emitted window:
+         * mem_pair() may emit a non-top region (a[z[i]], z[i]!=0) for multi-
+         * mappers, so the guess holds for concordant unique pairs and degrades
+         * -- harmlessly, still a hint -- for repeats. Pure hint -> byte-identical. */
+        if (i + 3 < end) { // next pair (i+2,i+3); i+3 is the highest index touched
+            const bntseq_t *nbns = mem_aln_bns(w);
+            const uint8_t  *npac = mem_aln_pac(w);
+            if (w->regs[i+2].n > 0) mem_prefetch_cigar_ref(nbns, npac, w->regs[i+2].a[0].rb);
+            if (w->regs[i+3].n > 0) mem_prefetch_cigar_ref(nbns, npac, w->regs[i+3].a[0].rb);
+        }
+        mem_sam_pe_batch_post(w->opt, mem_aln_bns(w),
+                              mem_aln_pac(w), w->pes,
+                              mem_tie_break_id(w->opt, w->seqs[i].name,
+                                               (w->n_processed >> 1) + pos++),
+                              &w->seqs[i],
+                              &w->regs[i],
+                              &myaln,
+                              &w->mmc,
+                              gcnt,
+                              tid,
+                              w->alt_oa ? &w->alt_oa[i] : NULL,
+                              lazy);
+
+        free(w->regs[i].a);
+        free(w->regs[i+1].a);
+    }
+    //tprof[SAM3][tid] += __rdtsc() - tim;
+    if (lazy)
+        mem_pe_lazy_flush(lazy, w->opt, mem_aln_bns(w), mem_aln_pac(w), w->pes, &w->mmc, tid,
+                          aln, pcnt, maxRefLen, maxQerLen);
+    _mm_free(aln);  // kswr_t
+    return end;
+}
+
 static void worker_sam(void *data, int seqid, int batch_size, int tid)
 {
     worker_t *w = (worker_t*) data;
 
     if (w->opt->flag & MEM_F_PE)
     {
-        int64_t pcnt = 0;
-        int start = seqid;
-        int end = seqid + batch_size;
-        int pos = start >> 1;
-
-        // Batched mate-rescue SW (mem_sam_pe_batch_pre/run/post -> kswv). The
-        // legacy scalar mem_sam_pe path was removed with the pre-AVX2 tiers.
-        // pre-processing
-        // uint64_t tim = __rdtsc();
-        int32_t maxRefLen = 0, maxQerLen = 0;
-        int32_t gcnt = 0;
-        /* Rescue windows of pair i + RESCUE_PF_DIST are hinted while pair i
-         * runs (see mem_prefetch_rescue_pac). */
-        const int RESCUE_PF_DIST = 2;
-        const int rescue_pf = !(w->opt->flag & MEM_F_NO_RESCUE);
-        /* Lazy rescue score2: _pre plans banded parents lazily only inside a lazy chunk. From
-         * mem_pe_lazy_post_begin on, a pending score2 is computed where the emit reads it; only
-         * with BWA3_RESCUE_LAZY_INLINE=0 are those pairs redone by mem_pe_lazy_flush below. */
-        mem_pe_lazy_t *lazy = mem_pe_lazy_begin(w->opt);
-        for (int i=start; i< end; i+=2)
-        {
-            if (rescue_pf && i + 2 * RESCUE_PF_DIST < end)
-                mem_prefetch_rescue_pac(mem_aln_bns(w), mem_aln_pac(w), w->pes,
-                                        &w->seqs[i + 2 * RESCUE_PF_DIST],
-                                        &w->regs[i + 2 * RESCUE_PF_DIST]);
-            mem_sam_pe_batch_pre(w->opt, mem_aln_bns(w),
-                                 mem_aln_pac(w), w->pes,
-                                 mem_tie_break_id(w->opt, w->seqs[i].name,
-                                                  (w->n_processed >> 1) + pos++),
-                                 &w->seqs[i],
-                                 &w->regs[i],
-                                 &w->mmc,
-                                 pcnt, gcnt,
-                                 maxRefLen,
-                                 maxQerLen,
-                                 tid);
-        }
-
-        // tprof[SAM1][tid] += __rdtsc() - tim;
-        int64_t pcnt8 = sort_classify(&w->mmc, pcnt, tid);
-
-        kswr_t *aln = (kswr_t *) _mm_malloc ((pcnt + SIMD_WIDTH8) * sizeof(kswr_t), 64);
-        xassert(aln != NULL, "out of memory: aln");
-
-        // processing
-        mem_sam_pe_batch(w->opt, &w->mmc, pcnt, pcnt8, aln, maxRefLen, maxQerLen, tid);
-
-        // post-processing
-        // tim = __rdtsc();
-        gcnt = 0;
-        pos = start >> 1;
-        kswr_t *myaln = aln;
-        if (lazy) mem_pe_lazy_post_begin(lazy, w->opt, &w->mmc, tid, aln, pcnt);
-        for (int i=start; i< end; i+=2)
-        {
-            /* Look-ahead: prefetch the next pair's two emit windows (both mates)
-             * while this pair's emit (rescue readback + pairing + 2x CIGAR gen +
-             * SAM formatting) hides the ~DRAM-latency loads on the next pair's
-             * scattered loci. a[0].rb is a best-effort guess of the emitted window:
-             * mem_pair() may emit a non-top region (a[z[i]], z[i]!=0) for multi-
-             * mappers, so the guess holds for concordant unique pairs and degrades
-             * -- harmlessly, still a hint -- for repeats. Pure hint -> byte-identical. */
-            if (i + 3 < end) { // next pair (i+2,i+3); i+3 is the highest index touched
-                const bntseq_t *nbns = mem_aln_bns(w);
-                const uint8_t  *npac = mem_aln_pac(w);
-                if (w->regs[i+2].n > 0) mem_prefetch_cigar_ref(nbns, npac, w->regs[i+2].a[0].rb);
-                if (w->regs[i+3].n > 0) mem_prefetch_cigar_ref(nbns, npac, w->regs[i+3].a[0].rb);
-            }
-            mem_sam_pe_batch_post(w->opt, mem_aln_bns(w),
-                                  mem_aln_pac(w), w->pes,
-                                  mem_tie_break_id(w->opt, w->seqs[i].name,
-                                                   (w->n_processed >> 1) + pos++),
-                                  &w->seqs[i],
-                                  &w->regs[i],
-                                  &myaln,
-                                  &w->mmc,
-                                  gcnt,
-                                  tid,
-                                  w->alt_oa ? &w->alt_oa[i] : NULL,
-                                  lazy);
-
-            free(w->regs[i].a);
-            free(w->regs[i+1].a);
-        }
-        //tprof[SAM3][tid] += __rdtsc() - tim;
-        if (lazy)
-            mem_pe_lazy_flush(lazy, w->opt, mem_aln_bns(w), mem_aln_pac(w), w->pes, &w->mmc, tid,
-                              aln, pcnt, maxRefLen, maxQerLen);
-        _mm_free(aln);  // kswr_t
+        const int item_end = seqid + batch_size;
+        const int64_t round_jobs = mem_rescue_round_jobs();
+        const bool rr_stats = mem_rescue_round_stats();
+        for (int round_start = seqid; round_start < item_end; )
+            round_start = worker_sam_pe_round(w, seqid, round_start, item_end, tid,
+                                              round_jobs, rr_stats);
     }
     else
     {
@@ -5175,12 +5261,12 @@ static void worker_bwt_aln_sam_se(void *data, int seq_id, int batch_size, int ti
 /* Run a per-item pass that writes SAM records, through kt_for_prefix when the
  * pipeline asked to stream (w.emit_prefix) so finished records can be written
  * while the pass runs. */
-static void mem_kt_for_emit(void (*func)(void*,int,int,int), worker_t &w, int n)
+static void mem_kt_for_emit(void (*func)(void*,int,int,int), worker_t &w, int n, long batch)
 {
     if (w.emit_prefix)
-        kt_for_prefix(func, &w, n, w.nthreads, w.emit_prefix, w.emit_prefix_ctx);
+        kt_for_prefix_b(func, &w, n, w.nthreads, batch, w.emit_prefix, w.emit_prefix_ctx);
     else
-        kt_for(func, &w, n);
+        kt_for_b(func, &w, n, batch);
 }
 
 /* The worker_sam pass over [0, n). When the pipeline asked to stream (w.emit_prefix),
@@ -5189,7 +5275,11 @@ static void mem_kt_for_emit(void (*func)(void*,int,int,int), worker_t &w, int n)
  * the read, so a record is final once its item has returned. */
 static void mem_kt_for_sam(worker_t &w, int n)
 {
-    mem_kt_for_emit(worker_sam, w, n);
+    /* Paired-end: an item's mate-rescue jobs share one batched kswv run, so a
+     * larger item fills its lane groups better. worker_sam borrows no per-tid
+     * scratch sized by the item (its rescue buffers grow on demand). */
+    const long batch = (w.opt->flag & MEM_F_PE) ? (long) BATCH_SIZE * mem_xbatch_sam() : BATCH_SIZE;
+    mem_kt_for_emit(worker_sam, w, n, batch);
 }
 
 /* When -I supplied the insert-size distribution (pes0), publish its FR high
@@ -5462,7 +5552,7 @@ void mem_process_seqs(mem_opt_t *opt,
     if (pe_known) memcpy(pes, pes0, 4 * sizeof(mem_pestat_t));
     const bool se_fused = !(opt->flag & MEM_F_PE) || pe_known;
     xassert(!se_fused || !rm_arm, "read memo armed on a fused align+SAM chunk");
-    if (se_fused) mem_kt_for_emit(worker_bwt_aln_sam_se, w, n_);
+    if (se_fused) mem_kt_for_emit(worker_bwt_aln_sam_se, w, n_, BATCH_SIZE);
     else          kt_for(worker_bwt_aln, &w, n_); // SMEMs (+SAL) then BSW, fused
     tprof[WORKER10][0] += __rdtsc() - tim;
     const uint64_t rm_align_ns = rm_measure

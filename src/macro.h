@@ -107,6 +107,30 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define BATCH_MUL 20
 #endif /* APPLE_SILICON batch size */
 
+/* Mate-rescue pooling. A paired-end SAM work item (worker_sam) holds
+ * XBATCH_SAM_DEFAULT blocks of BATCH_SIZE reads, and its mate rescue runs in
+ * rounds that merge consecutive blocks while they hold few rescue jobs, so a
+ * batched kswv run gets the jobs of several blocks where one block would leave
+ * its lane groups mostly empty (see mem_rescue_round_jobs in bwamem.cpp).
+ * BWA3_XBATCH_SAM overrides the default (1..XBATCH_MAX). Output does not depend
+ * on it: every pair's result is independent of which pairs share an item or a
+ * round (see kt_item_layout). x86 takes 4 blocks of its 512-read BATCH_SIZE;
+ * arm64, whose blocks are already 1024 reads, keeps 1 (larger SAM items cost
+ * Graviton 4 wall time through coarser load balance). */
+#define XBATCH_MAX 8
+#ifndef XBATCH_SAM_DEFAULT
+#if defined(APPLE_SILICON) || defined(__aarch64__) || defined(__ARM_NEON)
+#define XBATCH_SAM_DEFAULT 1
+#else
+#define XBATCH_SAM_DEFAULT 4
+#endif
+#endif
+/* A rescue round closes at a block boundary once it holds this many jobs
+ * (BWA3_RESCUE_ROUND_JOBS overrides it; 0 merges every block of the item). */
+#ifndef RESCUE_ROUND_JOBS_DEFAULT
+#define RESCUE_ROUND_JOBS_DEFAULT 256
+#endif
+
 /* A drained chain's ownership marker for its seed array (mem_chain_t::m): m ==
  * SEEDS_PER_CHAIN when the array is in the per-thread seed window, m >
  * SEEDS_PER_CHAIN when it is a heap array to free. Not a per-chain capacity. */

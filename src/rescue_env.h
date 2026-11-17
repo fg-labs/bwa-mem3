@@ -97,6 +97,10 @@
  *                                   as pass 0)
  * BWA3_RESCUE_BAND_METH       1     --meth banding (both passes, the group's matrix): 1 except on top
  *                                   of converted-copy pruning (EM-seq), 0 never, 2 or more always
+ * BWA3_RESCUE_ROUND_JOBS     256   a paired-end SAM item's mate rescue runs in rounds of whole
+ *                                   blocks; a round closes once it holds this many jobs (0: one
+ *                                   round per item)
+ * BWA3_RESCUE_ROUND_STATS     0     1 prints the rescue-round counters at exit
  * rescue-knobs:end */
 #ifndef BWA_MEM3_RESCUE_ENV_H
 #define BWA_MEM3_RESCUE_ENV_H
