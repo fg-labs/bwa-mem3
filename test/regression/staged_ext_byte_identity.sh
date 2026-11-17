@@ -10,6 +10,19 @@
 # two-wave contained-seed deferral it replaces (BWA3_EXT_STAGED=0), and to itself
 # with nothing held back (BWA3_EXT_WAVES=0).
 #
+# The staged extension's fallback pause -- a read whose Pass 3 keeps an alnreg
+# with no bounds drops to the original scan, which can read later slots, so the
+# deferred seeds ahead are extended first -- is unreachable on real input (a
+# kept alnreg always has bounds). BWA3_P3_FORCE_FALLBACK=1 forces it: Pass 3
+# treats the first seed it keeps in each read as such an alnreg. That alnreg keeps
+# its bounds, so the fallback scan never reads past it into held-back slots: the
+# leg checks the pause and resume (byte identity after the resume, the counters),
+# not that the pause is needed, which only a truly unbounded kept alnreg would
+# show. Under it the staged and the two-wave paths must still match the
+# reference; the staged runs must report p3_fallback_reads > 0, staged_full_reads
+# > 0 in total, contained_deferred == 0 and staged_deferred == staged_purged +
+# staged_late; the two-wave runs must hold nothing back and defer seeds in total.
+#
 # Every comparison runs at -t 1 and -t 4, in the default mode and under
 # --compat=bwa-mem2, on a dup-rich and a low-dup PE fixture, on 2-3 kb SE reads
 # with scattered errors and on SE reads whose middle block is substituted. The
@@ -70,7 +83,7 @@ awk -v NAME="$contig" -v SEED=11 -v NREADS=400 -v LEN=150 -v BLK=30 \
 
 # The staged-extension knobs every run clears from the caller's environment before its own settings.
 scrub=(-u BWA3_EXT_STAGED -u BWA3_EXT_WAVES -u BWA3_P3_FORCE_FALLBACK)
-run() { # run <tag> <threads> <input: dup|uniq|long|split|drift> <env assignment or -> [extra flags...]
+run() { # run <tag> <threads> <input: dup|uniq|long|split|drift> <space-separated env assignments or -> [extra flags...]
     local tag=$1 t=$2 in=$3 envs=$4
     shift 4
     local -a reads
@@ -80,7 +93,11 @@ run() { # run <tag> <threads> <input: dup|uniq|long|split|drift> <env assignment
         reads=("$W/${in}_1.fq" "$W/${in}_2.fq")
     fi
     local -a e=(BWA3_CHAIN_STATS=1)
-    [[ $envs == - ]] || e+=("$envs")
+    if [[ $envs != - ]]; then
+        local -a more
+        read -ra more <<< "$envs"
+        e+=("${more[@]}")
+    fi
     env "${scrub[@]}" "${e[@]}" "$BWA_MEM3" mem -t "$t" "$@" "$W/phix.fa" "${reads[@]}" \
         2> "$W/$tag.err" | grep -v '^@PG' > "$W/$tag.sam" \
         || fail "$tag: mem run failed"
@@ -151,9 +168,14 @@ ok "byte-identity staged == two-wave == --keep-contained-ext (drifting deletions
 # staged <err-file> <name>  -> the value of staged_<name> on the [chain-stats] line
 staged() { counter "$1" "staged_$2"; }
 
+# fallback <err-file>  -> the value of p3_fallback_reads on the [chain-stats] line
+fallback() { counter "$1" p3_fallback_reads; }
+
 total=0
 late=0
 twodef=0
+ffull=0
+fftwodef=0
 for t in 1 4; do
     for p in dup uniq long split; do
         for mode in default compat; do
@@ -168,6 +190,30 @@ for t in 1 4; do
             run "w0_$tag" "$t" "$p" BWA3_EXT_WAVES=0 ${flags[@]+"${flags[@]}"}
             cmp "$W/w0_$tag.sam" "$W/ref_$tag.sam" \
                 || fail "staged (BWA3_EXT_WAVES=0) != --keep-contained-ext ($tag)"
+            run "ff_$tag" "$t" "$p" BWA3_P3_FORCE_FALLBACK=1 ${flags[@]+"${flags[@]}"}
+            cmp "$W/ff_$tag.sam" "$W/ref_$tag.sam" \
+                || fail "staged with Pass 3 forced into its fallback scan != --keep-contained-ext ($tag)"
+            run "fftwo_$tag" "$t" "$p" "BWA3_P3_FORCE_FALLBACK=1 BWA3_EXT_STAGED=0" ${flags[@]+"${flags[@]}"}
+            cmp "$W/fftwo_$tag.sam" "$W/ref_$tag.sam" \
+                || fail "two-wave with Pass 3 forced into its fallback scan != --keep-contained-ext ($tag)"
+            [[ $(fallback "$W/fftwo_$tag.err") -gt 0 ]] \
+                || fail "fftwo_$tag: BWA3_P3_FORCE_FALLBACK=1 sent no read to the fallback scan"
+            ffr=$(fallback "$W/ff_$tag.err")
+            [[ $ffr -gt 0 ]] || fail "ff_$tag: BWA3_P3_FORCE_FALLBACK=1 sent no read to the fallback scan"
+            fff=$(staged "$W/ff_$tag.err" full_reads)
+            ffd=$(staged "$W/ff_$tag.err" deferred)
+            ffp=$(staged "$W/ff_$tag.err" purged)
+            ffl=$(staged "$W/ff_$tag.err" late)
+            [[ $ffd -eq $((ffp + ffl)) ]] || fail "ff_$tag: held back $ffd != purged $ffp + second batch $ffl"
+            ffc=$(counter "$W/ff_$tag.err" contained_deferred)
+            [[ $ffc -eq 0 ]] || fail "ff_$tag: the two-wave deferral ran on a staged run (contained_deferred=$ffc)"
+            ftd=$(staged "$W/fftwo_$tag.err" deferred)
+            [[ $ftd -eq 0 ]] || fail "fftwo_$tag: the staged extension held seeds back under BWA3_EXT_STAGED=0 (deferred=$ftd)"
+            ftc=$(counter "$W/fftwo_$tag.err" contained_deferred)
+            fftwodef=$((fftwodef + ftc))
+            ffull=$((ffull + fff))
+            dfull=$(staged "$W/def_$tag.err" full_reads)
+            [[ $dfull -eq 0 ]] || fail "def_$tag: a read entered the fallback pause without the knob (staged_full_reads=$dfull)"
             sp=$(staged "$W/def_$tag.err" purged)
             sl=$(staged "$W/def_$tag.err" late)
             sd=$(staged "$W/def_$tag.err" deferred)
@@ -191,4 +237,6 @@ done
 [[ $total -gt 0 ]] || fail "the staged extension never purged a seed -- the fixtures do not exercise it"
 [[ $late -gt 0 ]] || fail "the staged extension never ran its second batch -- the fixtures do not exercise it"
 [[ $twodef -gt 0 ]] || fail "BWA3_EXT_STAGED=0 never deferred a seed -- the two-wave legs do not exercise it"
-ok "staged extension exercised: staged_purged=$total staged_late=$late"
+[[ $fftwodef -gt 0 ]] || fail "BWA3_EXT_STAGED=0 never deferred a seed under BWA3_P3_FORCE_FALLBACK=1"
+[[ $ffull -gt 0 ]] || fail "BWA3_P3_FORCE_FALLBACK=1 never paused a read for the fallback scan -- the fallback pause is not exercised"
+ok "staged extension exercised: staged_purged=$total staged_late=$late staged_full_reads(forced)=$ffull"

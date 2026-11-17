@@ -8382,6 +8382,18 @@ static int ext_staged_mode()   /* -1: off (two-wave path); 0: on, defer nothing;
     return mode;
 }
 
+/* BWA3_P3_FORCE_FALLBACK=1 (test only; default off) makes Pass 3 treat the first seed it keeps
+ * in each read as a kept alnreg with no bounds, so the rest of the read takes the original
+ * lim-bounded fallback scan and, under the staged extension, pauses there to have the deferred
+ * seeds ahead extended (staged_full_reads). On real input a kept alnreg never has
+ * qb == qe == -1, so nothing else reaches that pause; the fallback scan answers exactly as the
+ * kept-set index does, so the output must not change. */
+static bool p3_force_fallback()
+{
+    static const bool on = rescue_env_opt_in("BWA3_P3_FORCE_FALLBACK");
+    return on;
+}
+
 /* Mutable per-thread extension-staging state, threaded through
  * stage_seed_extension() by reference. These pointers/offsets/counters live for
  * the whole mem_chain2aln_across_reads_V2 call and mutate across every seed and
@@ -10513,6 +10525,12 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         p3_kept.clear();
         bool p3_fallback = false;
         if (resume == 0) chain_stat(CHS_P3_READS);
+        /* A kept alnreg with no bounds puts the read in the fallback scan
+         * (BWA3_P3_FORCE_FALLBACK: every kept alnreg counts as one). */
+        const bool force_fallback = p3_force_fallback();
+        auto p3_dead = [force_fallback](const mem_alnreg_t *r) {
+            return force_fallback || (r->qb == -1 && r->qe == -1);
+        };
 
         int l_query = seq_[l].l_seq;
         mem_chain_v *chn = &chain_ar[l];
@@ -10538,7 +10556,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                     if (s->aln < resume) {                /* kept before the pause */
                         const mem_alnreg_t *_kr = &av->a[s->aln];
                         if (!p3_fallback) {
-                            if (_kr->qb == -1 && _kr->qe == -1) p3_fallback = true;
+                            if (p3_dead(_kr)) p3_fallback = true;
                             else p3_kept.insert(_kr, s->aln);
                         }
                         continue;
@@ -10627,7 +10645,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                 bool entered_fallback = false;
                 if (!p3_fallback) {
                     const mem_alnreg_t *_kr = &av_v[l].a[s->aln];
-                    if (_kr->qb == -1 && _kr->qe == -1) {
+                    if (p3_dead(_kr)) {
                         p3_fallback = entered_fallback = true;
                         chain_stat(CHS_P3_FALLBACK_READS);
                     }
