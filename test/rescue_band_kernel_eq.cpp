@@ -1,6 +1,7 @@
 /* Kernel-level differential test for the banded rescue kernels (src/rescue_band.cpp).
  *
- *   rescue_band_kernel_eq <nconfigs> <seed>     exit 1 on any mismatch
+ *   rescue_band_kernel_eq <nconfigs> <seed>         exit 1 on any mismatch
+ *   rescue_band_kernel_eq time <nconfigs> <seed>    x86: AVX2 vs AVX-512BW kernel throughput
  *
  * RB_NEGATIVE_CONTROL=1 shifts kernel 2's te in lane 0 of the first config after it runs, and
  * RB_NEGATIVE_CONTROL_QE=1 shifts kernel 2's query end in the first lane the query-end check compares,
@@ -26,14 +27,34 @@
  * in all three scoring forms
  * (RB_SC_DFLT, RB_SC_SYM, RB_SC_GEN with random tables and gap costs). rescue_band_harness checks
  * end results against kswv; this checks the kernels' intermediate per-row output against each
- * other, which the end results do not always expose. */
+ * other, which the end results do not always expose.
+ *
+ * On x86, when the process runs at the AVX-512BW tier, it also checks the 64-lane AVX-512BW kernel
+ * (rescue_band_avx512.cpp, rb_dp_wave2 at 64 lanes) against the AVX2 one: each 64-lane group, one
+ * in four with only its first nl lanes live (the rest empty, as run_jobs leaves a short last
+ * group), runs once at 64 lanes and once as two 32-lane AVX2 groups with the 64-lane group's row
+ * range, and every lane's gmax, te, query end (as above) and, without the early exit, every row
+ * maximum must agree. Early targets are the lane's best score for 7 lanes in 8 and above it for the
+ * rest (never reached, as a lane that fails run_pass1's guard): a target below the best would let
+ * the two widths stop at different rows, which production cannot do (a pass-1 lane's best is at
+ * most its target). RB_NEGATIVE_CONTROL_512=1 shifts the AVX-512BW te of lane 0 in the first
+ * group, and RB_NEGATIVE_CONTROL_QE_512=1 its query end in the first lane compared, so this check
+ * must then fail; it also fails if it compared no query end or drew no partial group. Under
+ * BWAMEM3_FORCE_TIER=avx2, or on a host without
+ * AVX-512BW, it is a SKIP. `time` runs the same groups through both kernels (no early exit) and
+ * prints their cell rates. */
 #include "../src/rescue_band.cpp"
 
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <random>
+#if defined(RB_X86)
+#include "../src/rescue_band_avx512.h"
+#endif
 
 #if defined(__aarch64__) || defined(RB_X86)
 namespace {
@@ -61,11 +82,60 @@ struct group_cfg {
     int o[L], quanta[L], len2[L];
 };
 
-/* Fill w's inputs for one group: a random reference per lane and a query copied from it with
- * mutpct % substitutions, N bases, and the pad / out-of-band sentinel codes the planner writes. */
+/* One group's shape at `lanes` lanes: the band width W (1-96, one in 16 at 200-600), the row count
+ * NR (1-260, one in 8 at 256-855, half of those with the query near the last rows), and each lane's
+ * query offset o, quantum and length. mid() runs between the group-wide draws and the per-lane
+ * ones (the 64-lane check draws its live-lane count there), so each caller keeps its draw order. */
+template <class Mid>
+void draw_shape(std::mt19937 &rng, int lanes, int &W, int &NR, int *o, int *quanta, int *len2, Mid mid)
+{
+    W = rng() % 16 == 0 ? 200 + rng() % 401 : 1 + rng() % 96;
+    const bool long_rows = rng() % 8 == 0;
+    NR = long_rows ? 256 + rng() % 600 : 1 + rng() % 260;
+    const int q0 = 16 * (1 + rng() % 12);
+    /* fill_soa() copies query column j to row j + W/2 - o, so the alignment ends near row
+     * len2 + W/2 - o: half of the long configs take o so that it lands in the last rows. */
+    const int o0 = long_rows && (rng() & 1) ? W / 2 + q0 - NR + (int)(rng() % 16) : (int)(rng() % (W + 8)) - 4;
+    mid();
+    for (int l = 0; l < lanes; l++) {
+        quanta[l] = std::max(16, q0 - 16 * (int)(rng() % 2));
+        len2[l] = quanta[l] - (int)(rng() % 16);
+        o[l] = o0 - (int)(rng() % std::min(4, W));
+    }
+}
+
+/* One group's SoA inputs at `lanes` lanes (A: Pp positions, REF: NRp rows, both lane-major), of
+ * which the first nl are live: a random reference per lane and a query copied from it with mutpct %
+ * substitutions, N bases, and the pad / out-of-band sentinel codes the planner writes. A dead lane
+ * keeps the query pad 0xC0 and inactive reference rows (0x80), as run_jobs leaves a short last group. */
+void fill_soa(uint8_t *A, uint8_t *REF, int lanes, int nl, int W, int NR, const int *o, const int *quanta,
+              const int *len2, std::mt19937 &rng, int mutpct)
+{
+    const int C = W - 1, P = NR + W - 1;
+    const int Pp = (P + 15) & ~15, NRp = (NR + 15) & ~15;
+    std::vector<uint8_t> ref((size_t)NRp * lanes);
+    for (auto &x : ref) x = rng() & 3;
+    for (int r = 0; r < NRp; r++)
+        for (int l = 0; l < lanes; l++) REF[(size_t)r * lanes + l] = r < NR && l < nl ? ref[(size_t)r * lanes + l] : 0x80;
+    for (int p = 0; p < Pp; p++)
+        for (int l = 0; l < lanes; l++) {
+            const int j = p - C + o[l];
+            uint8_t v = 0xC0;
+            if (l < nl && j >= 0 && j < len2[l]) {
+                const int r = j + W / 2 - o[l];
+                v = (r >= 0 && r < NR && (int)(rng() % 100) >= mutpct) ? ref[(size_t)r * lanes + l] : (rng() & 3);
+                if (rng() % 200 == 0) v = 8;   // N
+            } else if (l < nl && j >= len2[l] && j < quanta[l]) {
+                v = RB_QPAD;
+            }
+            A[(size_t)p * lanes + l] = v;
+        }
+}
+
+/* Fill w's inputs for one group (fill_soa at L lanes, all live) and its query-code row QL. */
 void build(rb_work &w, const group_cfg &c, std::mt19937 &rng, int mutpct)
 {
-    const int W = c.W, NR = c.NR, C = W - 1, P = NR + W - 1;
+    const int W = c.W, NR = c.NR, P = NR + W - 1;
     const int Pp = (P + 15) & ~15, NRp = (NR + 15) & ~15;
     rb_work::fit(w.A, (size_t)Pp * L);
     rb_work::fit(w.QL, (size_t)Pp * L);
@@ -74,23 +144,7 @@ void build(rb_work &w, const group_cfg &c, std::mt19937 &rng, int mutpct)
     rb_work::fit(w.E, (size_t)(W + 2) * L);
     rb_work::fit(w.R, (size_t)NRp * L);
     rb_work::fit(w.SNAP, (size_t)W * L);
-    std::vector<uint8_t> ref((size_t)NRp * L);
-    for (auto &x : ref) x = rng() & 3;
-    for (int r = 0; r < NRp; r++)
-        for (int l = 0; l < L; l++) w.REF[r * L + l] = r < NR ? ref[r * L + l] : 0x80;
-    for (int p = 0; p < Pp; p++)
-        for (int l = 0; l < L; l++) {
-            const int j = p - C + c.o[l];
-            uint8_t v = 0xC0;
-            if (j >= 0 && j < c.len2[l]) {
-                const int r = j + W / 2 - c.o[l];
-                v = (r >= 0 && r < NR && (int)(rng() % 100) >= mutpct) ? ref[r * L + l] : (rng() & 3);
-                if (rng() % 200 == 0) v = 8;   // N
-            } else if (j >= c.len2[l] && j < c.quanta[l]) {
-                v = RB_QPAD;
-            }
-            w.A[p * L + l] = v;
-        }
+    fill_soa(w.A.data(), w.REF.data(), L, L, W, NR, c.o, c.quanta, c.len2, rng, mutpct);
     rb_build_ql(w.A.data(), w.QL.data(), Pp);
 }
 
@@ -124,6 +178,208 @@ void run_form(int form, int kern, rb_work &w, const group_cfg &c, bool early)
 
 #endif
 
+#if defined(RB_X86)
+namespace {
+
+constexpr int L5 = RB512_L;
+
+/* One 64-lane group: its shape, scoring and SoA inputs (A: P positions, REF: NRp rows). */
+struct group512 {
+    int W, NR, nl, form, mutpct, omax, ominq, omaskq;
+    int o[L5], quanta[L5], len2[L5];
+    int8_t tbl[16];
+    uint8_t oe_del, e_del, oe_ins, e_ins;
+    std::vector<uint8_t> A, REF;
+};
+
+/* Draw a group as main() draws one (draw_shape, fill_soa), at 64 lanes; lanes past nl are empty
+ * (query 0xC0, reference rows inactive). */
+void draw512(group512 &c, std::mt19937 &rng, long t)
+{
+    draw_shape(rng, L5, c.W, c.NR, c.o, c.quanta, c.len2,
+               [&] { c.nl = rng() % 4 == 0 ? 1 + (int)(rng() % L5) : L5; });
+    c.form = (int)(t % 3);
+    c.mutpct = (int)(rng() % 30);
+    memset(c.tbl, 0, sizeof c.tbl);
+    c.oe_del = c.oe_ins = 7; c.e_del = c.e_ins = 1;
+    if (c.form != 0) {
+        for (int i = 0; i < 16; i++) c.tbl[i] = (int8_t)((int)(rng() % 13) - 8);
+        c.tbl[0] = (int8_t)(1 + rng() % 6);
+        c.oe_del = (uint8_t)(2 + rng() % 12); c.e_del = (uint8_t)(1 + rng() % 4);
+        c.oe_ins = (uint8_t)(2 + rng() % 12); c.e_ins = (uint8_t)(1 + rng() % 4);
+        if (c.form == 1) { c.oe_del = c.oe_ins; c.e_del = c.e_ins; }
+    }
+    const int P = c.NR + c.W - 1;
+    const int Pp = (P + 15) & ~15, NRp = (c.NR + 15) & ~15;
+    c.A.resize((size_t)Pp * L5);
+    c.REF.resize((size_t)NRp * L5);
+    fill_soa(c.A.data(), c.REF.data(), L5, c.nl, c.W, c.NR, c.o, c.quanta, c.len2, rng, c.mutpct);
+    /* run_jobs' row range: over the live lanes */
+    c.omax = INT_MIN; c.ominq = INT_MAX; c.omaskq = INT_MIN;
+    for (int l = 0; l < c.nl; l++) {
+        c.omax = std::max(c.omax, c.o[l]);
+        c.ominq = std::min(c.ominq, c.o[l] - c.quanta[l] + 1);
+        c.omaskq = std::max(c.omaskq, c.o[l] - c.quanta[l] + 1);
+    }
+}
+
+/* Half h (lanes 32h .. 32h + 31) of the group as an AVX2 rb_work. */
+void half_work(rb_work &w, const group512 &c, int h)
+{
+    const int W = c.W, NR = c.NR, P = NR + W - 1;
+    const int Pp = (P + 15) & ~15, NRp = (NR + 15) & ~15;
+    rb_work::fit(w.A, (size_t)Pp * L); rb_work::fit(w.QL, (size_t)Pp * L);
+    rb_work::fit(w.REF, (size_t)NRp * L); rb_work::fit(w.H, (size_t)W * 3 * L);
+    rb_work::fit(w.E, (size_t)(W + 2) * L); rb_work::fit(w.R, (size_t)NRp * L);
+    rb_work::fit(w.SNAP, (size_t)W * L);
+    for (int p = 0; p < Pp; p++) memcpy(&w.A[(size_t)p * L], &c.A[(size_t)p * L5 + h * L], L);
+    for (int r = 0; r < NRp; r++) memcpy(&w.REF[(size_t)r * L], &c.REF[(size_t)r * L5 + h * L], L);
+    rb_build_ql(w.A.data(), w.QL.data(), Pp);
+    static const int8_t dflt[16] = {1, -4, -4, -4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    set_table(w, c.form != 0 ? c.tbl : dflt);   // RB_SC_DFLT reads neither; set for io_init's copy
+    w.oe_del = c.oe_del; w.e_del = c.e_del; w.oe_ins = c.oe_ins; w.e_ins = c.e_ins;
+    memset(w.kb_chunk, 0, sizeof w.kb_chunk); memset(w.kb_off, 0, sizeof w.kb_off);
+}
+
+long avx2_run(rb_work &w, const group512 &c, bool early)
+{
+    if (c.form == 0) return rb_dp_wave2<RB_SC_DFLT>(w, c.W, c.NR, c.omax, c.ominq, c.omaskq, early);
+    if (c.form == 1) return rb_dp_wave2<RB_SC_SYM>(w, c.W, c.NR, c.omax, c.ominq, c.omaskq, early);
+    return rb_dp_wave2<RB_SC_GEN>(w, c.W, c.NR, c.omax, c.ominq, c.omaskq, early);
+}
+
+void io_init(rb512_kernel_io &io, const group512 &c, const rb_work &w, uint8_t *R, bool early)
+{
+    io.A = c.A.data(); io.REF = c.REF.data();
+    io.W = c.W; io.NR = c.NR; io.omax = c.omax; io.ominq = c.ominq; io.omaskq = c.omaskq;
+    io.early = early;
+    memcpy(io.sc.tblb, w.tblb, 16);
+    io.sc.shift = w.shift; io.sc.oe_del = w.oe_del; io.sc.e_del = w.e_del; io.sc.oe_ins = w.oe_ins; io.sc.e_ins = w.e_ins;
+    io.sc.form = c.form;
+    io.R = R;
+}
+
+bool have512()
+{
+    bwamem3_simd_init();
+    return bwamem3_simd_tier() == BWAMEM3_TIER_AVX512BW;
+}
+
+/* The 64-lane kernel against the AVX2 one on n groups; returns the mismatching groups. */
+long check512(long n, uint32_t seed, long *qe_lanes, long *partial)
+{
+    std::mt19937 rng(seed);
+    const bool nc = rescue_env_opt_in("RB_NEGATIVE_CONTROL_512");
+    bool qe_control = rescue_env_opt_in("RB_NEGATIVE_CONTROL_QE_512");   // cleared once injected
+    long bad = 0;
+    group512 c;
+    rb_work h[2];
+    std::vector<uint8_t> R5;
+    alignas(64) static rb512_kernel_io io;
+    for (long t = 0; t < n; t++) {
+        draw512(c, rng, t);
+        if (c.nl < L5) (*partial)++;
+        const bool early = rng() & 1;
+        for (int k = 0; k < 2; k++) {
+            half_work(h[k], c, k);
+            memset(h[k].target, 0, sizeof h[k].target);
+        }
+        uint8_t tgt[L5] = {0};
+        if (early) {   // the lane's best without the early exit (7 in 8), or above it
+            for (int k = 0; k < 2; k++) avx2_run(h[k], c, false);
+            for (int l = 0; l < c.nl; l++) {
+                const int best = h[l / L].gmax[l % L];
+                tgt[l] = (uint8_t)(rng() % 8 ? best : std::min(255, best + 1 + (int)(rng() % 8)));
+            }
+            for (int k = 0; k < 2; k++) {
+                half_work(h[k], c, k);
+                memcpy(h[k].target, tgt + k * L, L);
+            }
+        }
+        for (int k = 0; k < 2; k++) avx2_run(h[k], c, early);
+        R5.assign((size_t)c.NR * L5, 0);
+        io_init(io, c, h[0], R5.data(), early);
+        memcpy(io.target, tgt, L5);
+        rescue_band_kernel512(io);
+        if (nc && t == 0) io.te[0]++;   // injected disagreement
+        bool g_ok = true, te_ok = true, r_ok = true;
+        int qe_bad = -1;
+        for (int l = 0; l < L5; l++) {
+            const rb_work &w = h[l / L];
+            const int m = l % L;
+            if (io.gmax[l] != w.gmax[m]) g_ok = false;
+            if (io.te[l] != w.te[m]) te_ok = false;
+            if (w.gmax[m] == 0 || (early && w.gmax[m] != w.target[m])) continue;
+            (*qe_lanes)++;
+            if (qe_control) { io.kq[l]++; qe_control = false; }   // injected disagreement
+            if (qe_bad < 0 && io.kq[l] != (int)w.kb_chunk[m] * 255 + (int)w.kb_off[m] - 1) qe_bad = l;
+        }
+        if (!early)
+            for (int r = 0; r < c.NR && r_ok; r++)
+                for (int k = 0; k < 2; k++)
+                    if (memcmp(&R5[(size_t)r * L5 + k * L], &h[k].R[(size_t)r * L], L)) r_ok = false;
+        if (!(g_ok && te_ok && r_ok && qe_bad < 0)) {
+            if (bad < 5)
+                fprintf(stderr, "MISMATCH 512 group %ld form %d W=%d NR=%d nl=%d early=%d:%s%s%s%s (qe lane %d)\n", t,
+                        c.form, c.W, c.NR, c.nl, early, g_ok ? "" : " gmax", te_ok ? "" : " te", r_ok ? "" : " R",
+                        qe_bad < 0 ? "" : " qe", qe_bad);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/* `time`: the same groups through both kernels without the early exit, reps times each. */
+int time512(long n, uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    std::vector<group512> gs((size_t)n);
+    for (long t = 0; t < n; t++) draw512(gs[(size_t)t], rng, t);
+    rb_work h[2];
+    std::vector<uint8_t> R5;
+    alignas(64) static rb512_kernel_io io;
+    double t2 = 0, t5 = 0;
+    long cells = 0;
+    using clk = std::chrono::steady_clock;
+    for (int rep = 0; rep < 3; rep++)
+        for (long t = 0; t < n; t++) {
+            const group512 &c = gs[(size_t)t];
+            for (int k = 0; k < 2; k++) { half_work(h[k], c, k); memset(h[k].target, 0, sizeof h[k].target); }
+            R5.assign((size_t)c.NR * L5, 0);
+            io_init(io, c, h[0], R5.data(), false);
+            memset(io.target, 0, L5);
+            const auto a = clk::now();
+            const long cp = avx2_run(h[0], c, false) + avx2_run(h[1], c, false);
+            const auto b = clk::now();
+            const long c5 = rescue_band_kernel512(io);
+            const auto d = clk::now();
+            t2 += std::chrono::duration<double>(b - a).count();
+            t5 += std::chrono::duration<double>(d - b).count();
+            cells += (long)L5 * c5;
+            if (cp != 2 * c5) { fprintf(stderr, "time: computed cells differ (%ld vs %ld)\n", cp, 2 * c5); return 1; }
+        }
+    printf("rescue_band_kernel_eq time: %ld groups x 3, %.0f Mcells (64 lanes x cells per lane)\n", n, cells / 1e6);
+    printf("  AVX2 2x32 lanes: %.3f s, %.1f Mc/s\n  AVX-512BW 64 lanes: %.3f s, %.1f Mc/s (%.2fx)\n", t2, cells / t2 / 1e6, t5,
+           cells / t5 / 1e6, t2 / t5);
+    return 0;
+}
+
+}   // namespace
+#endif
+
+/* A positive count (configurations to draw): the whole argument must be a decimal number in
+ * 1..LONG_MAX, else 0 (refused by the caller: a count of 0 times nothing and prints no rate, and a
+ * negative one would size a vector). */
+#if defined(__aarch64__) || defined(RB_X86)
+static long parse_count(const char *arg)
+{
+    char *end = nullptr;
+    errno = 0;
+    const long n = strtol(arg, &end, 10);
+    return (end == arg || *end != '\0' || errno == ERANGE || n <= 0) ? 0 : n;
+}
+#endif
+
 int main(int argc, char **argv)
 {
 #if !defined(__aarch64__) && !defined(RB_X86)
@@ -131,30 +387,39 @@ int main(int argc, char **argv)
     printf("SKIP: rescue_band_kernel_eq compares the NEON and AVX2 band kernels; this build has neither\n");
     return 0;
 #else
+    if (argc == 4 && !strcmp(argv[1], "time")) {
+#if defined(RB_X86)
+        if (!have512()) {
+            printf("SKIP: time compares the AVX2 and AVX-512BW band kernels; this process is not at the AVX-512BW tier\n");
+            return 0;
+        }
+        const long n = parse_count(argv[2]);
+        if (n == 0) {
+            fprintf(stderr, "time: <nconfigs> must be a positive integer, not '%s'\n", argv[2]);
+            return 2;
+        }
+        return time512(n, (uint32_t)strtoul(argv[3], nullptr, 10));
+#else
+        printf("SKIP: time compares the x86 band kernels\n");
+        return 0;
+#endif
+    }
     if (argc != 3) {
-        fprintf(stderr, "usage: %s <nconfigs> <seed>\n", argv[0]);
+        fprintf(stderr, "usage: %s <nconfigs> <seed> | time <nconfigs> <seed>\n", argv[0]);
         return 2;
     }
-    const long n = atol(argv[1]);
+    const long n = parse_count(argv[1]);
+    if (n == 0) {
+        fprintf(stderr, "<nconfigs> must be a positive integer, not '%s'\n", argv[1]);
+        return 2;
+    }
     std::mt19937 rng((uint32_t)strtoul(argv[2], nullptr, 10));
     const bool negative_control = rescue_env_opt_in("RB_NEGATIVE_CONTROL");
     bool qe_control = rescue_env_opt_in("RB_NEGATIVE_CONTROL_QE");   // cleared once injected
     long bad = 0, per_form[3] = {0, 0, 0}, qe_lanes = 0;
     for (long t = 0; t < n; t++) {
         group_cfg c;
-        c.W = rng() % 16 == 0 ? 200 + rng() % 401 : 1 + rng() % 96;
-        const bool long_rows = rng() % 8 == 0;
-        c.NR = long_rows ? 256 + rng() % 600 : 1 + rng() % 260;
-        const int q0 = 16 * (1 + rng() % 12);
-        /* build() copies query column j to row j + W/2 - o, so the alignment ends near row
-         * len2 + W/2 - o: half of the long configs take o so that it lands in the last rows. */
-        const int o0 = long_rows && (rng() & 1) ? c.W / 2 + q0 - c.NR + (int)(rng() % 16)
-                                                 : (int)(rng() % (c.W + 8)) - 4;
-        for (int l = 0; l < L; l++) {
-            c.quanta[l] = std::max(16, q0 - 16 * (int)(rng() % 2));
-            c.len2[l] = c.quanta[l] - (int)(rng() % 16);
-            c.o[l] = o0 - (int)(rng() % std::min(4, c.W));
-        }
+        draw_shape(rng, L, c.W, c.NR, c.o, c.quanta, c.len2, [] {});
         const bool early = rng() & 1;
         const int form = (int)(t % 3);
         const uint32_t seed = rng();
@@ -222,6 +487,22 @@ int main(int argc, char **argv)
     }
     printf("rescue_band_kernel_eq: %ld configs, MISMATCHES=%ld (DFLT %ld, SYM %ld, GEN %ld), query ends compared %ld\n",
            n, bad, per_form[0], per_form[1], per_form[2], qe_lanes);
+#if defined(RB_X86)
+    if (have512()) {
+        long qe5 = 0, part = 0;
+        const long bad5 = check512(n, (uint32_t)strtoul(argv[2], nullptr, 10) ^ 0x5125u, &qe5, &part);
+        printf("rescue_band_kernel_eq 512: %ld groups (%ld partial), MISMATCHES=%ld, query ends compared %ld\n", n, part,
+               bad5, qe5);
+        bad += bad5;
+        /* A run that compared no query end, or drew no partial group, checked less than it names. */
+        if (n > 0 && (qe5 == 0 || part == 0)) {
+            fprintf(stderr, "FAIL 512: %s\n", qe5 == 0 ? "no query end compared" : "no partial group drawn");
+            bad++;
+        }
+    } else {
+        printf("SKIP 512: this process is not at the AVX-512BW tier\n");
+    }
+#endif
     return bad != 0;
 #endif
 }

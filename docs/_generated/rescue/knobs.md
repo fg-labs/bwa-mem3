@@ -20,7 +20,7 @@
 | `BWA3_RESCUE_SCORE2_BITS` | `1` | `src/kswv.cpp` | u8 kswv score2/te2 scan: visit only each lane's rows at or above minsc (0: walk every row) |
 | `BWA3_RESCUE_PADCOLS` | `1` | `src/kswv.cpp` | NEON u8 kswv: take the diagonal as is in a lane group's all-pad query columns, where the score is provably 0 (0: gather it) |
 | `BWA3_RESCUE_QE_REVSCAN` | `1` | `src/kswv.cpp` | NEON kswv (8- and 16-bit): rescan a query-end block last to first (0: first to last with a found mask) |
-| `BWA3_RESCUE_BAND` | `1` | `src/rescue_band.cpp` | run rescue jobs as diagonal bands (NEON or AVX2 kernel) |
+| `BWA3_RESCUE_BAND` | `1` | `src/rescue_band.cpp` | run rescue jobs as diagonal bands (NEON, AVX2 or 64-lane AVX-512BW kernel) |
 | `BWA3_RESCUE_BAND_COST` | `auto` | `src/rescue_band.cpp` | band a pass-0 parent iff its band cells cost less than this % of the hull's; auto is 100 on aarch64 (NEON), else 60 |
 | `BWA3_RESCUE_BAND_R2` | `1` | `src/rescue_band.cpp` | run round 2 banded (0: kswv on the hull) |
 | `BWA3_RESCUE_BAND_TIGHT` | `8` | `src/rescue_band.cpp` | threshold offset of the tight top band (0: off) |
@@ -31,6 +31,7 @@
 | `BWA3_RESCUE_BAND_P1_COST` | `130` | `src/rescue_band.cpp` | band a pass-1 job iff its per-row cells cost less than this % of kswv's |
 | `BWA3_RESCUE_BAND_KERNEL` | `2` | `src/rescue_band.cpp` | banded-DP kernel while BWA3_RESCUE_FSCAN is on: 0 original cell, 1 fused cell, 2 fused cell on two rows per step |
 | `BWA3_RESCUE_BAND_SHIFT` | `1` | `src/rescue_band.cpp` | shift each lane's band so a lane group's query offsets align |
+| `BWA3_RESCUE_BAND_512` | `auto` | `src/rescue_band.cpp` | at the AVX-512BW tier, run a band group of 64 lanes iff 100 x its cells <= this x the two 32-lane groups' (0: always 32); auto 82, or 0 on Zen 4 (AMD family 0x19) |
 | `BWA3_RESCUE_BAND_P1_EXACT` | `1` | `src/rescue_band.cpp` | group pass-1 band lanes by exact band width (0: by width class, as pass 0) |
 | `BWA3_RESCUE_BAND_METH` | `1` | `src/bwamem_pair.cpp` | --meth banding (both passes, the group's matrix): 1 except on top of converted-copy pruning (EM-seq), 0 never, 2 or more always |
 | `BWA3_RESCUE_ROUND_JOBS` | `256` | `src/bwamem.cpp` | a paired-end SAM item's mate rescue runs in rounds of whole blocks; a round closes once it holds this many jobs (0: one round per item) |

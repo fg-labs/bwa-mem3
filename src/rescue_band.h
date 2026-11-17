@@ -274,6 +274,11 @@ public:
      * BWA3_RESCUE_PRUNE_STATS=1). */
     const rescue_band_stats &stats() const { return stats_; }
 
+    RescueBandBatch() = default;
+    ~RescueBandBatch();
+    RescueBandBatch(const RescueBandBatch &) = delete;
+    RescueBandBatch &operator=(const RescueBandBatch &) = delete;
+
 private:
     rescue_band_stats stats_;
     struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy; };   // the batch's scoring is sc_
@@ -309,6 +314,13 @@ private:
     int pending_ = -1;
     bool lazy_ = false;
     rb_scoring sc_;
+    /* The 64-lane AVX-512BW kernel's scratch and group (x86; rescue_band_avx512.h), made on this
+     * batch's first 64-lane group. A member rather than a thread_local: run_jobs' AVX2 scratch is
+     * thread-local, but adding this one to the TLS block moved every thread-local the rescue filter
+     * reads (rescue_prune_window's cref / cq) and cost the pre-rescue stage 6 % on Zen 5. */
+#if defined(__x86_64__) || defined(__i386__)
+    struct rb512_state *s512_ = nullptr;
+#endif
 };
 
 /* Free a batch made by rescue_band_batch_new (NULL is a no-op). The aligner keeps one per tid in

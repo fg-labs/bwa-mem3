@@ -50,6 +50,17 @@ static const uint8_t RB_QPAD = 0x40;   // query pad code (see the NEON kernel se
 #elif defined(__AVX2__)
 #define RB_KERNEL_X86_FROM_RESCUE_BAND_CPP 1
 #include "rescue_band_kernel_x86.h"   // RB_L = 32, the AVX2 kernel and run_jobs helpers
+#include "rescue_band_avx512.h"       // the 64-lane AVX-512BW group (its own TU)
+static_assert(RB512_SC_DFLT == RB_SC_DFLT && RB512_SC_SYM == RB_SC_SYM && RB512_SC_GEN == RB_SC_GEN,
+              "rescue_band_avx512.h's scoring forms must be rescue_band.h's");
+#endif
+#if RB_HAVE_SIMD
+/* The most lanes a group of run_jobs can hold: RB_L, or the AVX-512BW group's 64 on x86. */
+#if defined(RB_X86)
+static const int RB_LMAX = RB512_L;
+#else
+static const int RB_LMAX = RB_L;
+#endif
 #endif
 
 /* ------------------------------------------------------------------------------------------ */
@@ -199,6 +210,34 @@ static bool rb_p1_exact_on()
     return on;
 }
 
+#if defined(RB_X86)
+/* The 64-lane AVX-512BW kernel's cost gate (rescue_band_avx512.h; run_jobs): 0 when run_jobs runs
+ * every group on the 32-lane AVX2 kernel, else pct, and a 64-lane group runs when 100 * its cells
+ * <= pct * the cells of the two 32-lane groups it replaces. pct is 50 x the 64-lane kernel's
+ * speedup per lane cell over the AVX2 one (rescue_band_kernel_eq time: 1.64x on Zen 5, 1.13x on
+ * Sapphire Rapids, 1.23x on Zen 4). The gate is 0 unless the process runs at the AVX-512BW tier
+ * (so not under BWAMEM3_FORCE_TIER=avx2) and the band kernel is rb_dp_wave2 (kernels 0 and 1 have
+ * no 64-lane form). BWA3_RESCUE_BAND_512 sets pct (0: off). Unset, it is 82 except on a host that
+ * splits 512-bit operations in two (bwa3_cpu_splits_512: Zen 4), where it is 0: there the 64-lane
+ * kernel cut no rescue time at gates 82 or 61, while Zen 5 and Sapphire Rapids cut the banded
+ * rescue stage 7 % and 4 %. Every value gives the same output. */
+static int rb_band512_pct()
+{
+    static const int v = [] {
+        if (rb_kernel() < 2) return 0;
+        bwamem3_simd_init();
+        if (bwamem3_simd_tier() != BWAMEM3_TIER_AVX512BW) return 0;
+        const int e = rescue_env_int("BWA3_RESCUE_BAND_512", -1);   // -1: the host default below
+        if (e >= 0) return e;
+        int is_amd = 0;
+        uint32_t family = 0, model = 0;
+        bwa3_host_cpu_identity(&is_amd, &family, &model);
+        return bwa3_cpu_splits_512(is_amd, family) ? 0 : 82;
+    }();
+    return v;
+}
+#endif
+
 static bool rb_stats_on()
 {
     static const bool on = rescue_env_opt_in("BWA3_RESCUE_PRUNE_STATS");
@@ -230,6 +269,13 @@ struct rb_global_stats {
 };
 rb_global_stats g_rb_stats;
 }  // namespace
+
+RescueBandBatch::~RescueBandBatch()
+{
+#if defined(RB_X86)
+    rescue_band_state512_free(s512_);
+#endif
+}
 
 RescueBandBatch *rescue_band_batch_new() { return new RescueBandBatch(); }
 void rescue_band_batch_free(RescueBandBatch *b) { delete b; }
@@ -1392,10 +1438,10 @@ static long __attribute__((noinline)) rb_kernel_run_general(int form, int kern, 
 }
 #endif
 
-/* Run jobs_ in groups of RB_L lanes. Pass 0 (pass1 == false) merges each lane into its parent
- * (ps_[parent]); pass 1 only needs each lane's gmax / first row / first column, stored in
- * p1res_[parent], and skips the row-max transpose. Stage counters cover pass 0, except pass 1's
- * computed cells and lane widening (p1_cells_pad, p1_wpad). */
+/* Run jobs_ in groups of RB_L lanes (or 64 on the AVX-512BW kernel, rb_band512_pct). Pass 0
+ * (pass1 == false) merges each lane into its parent (ps_[parent]); pass 1 only needs each lane's
+ * gmax / first row / first column, stored in p1res_[parent], and skips the row-max transpose. Stage
+ * counters cover pass 0, except pass 1's computed cells and lane widening (p1_cells_pad, p1_wpad). */
 void RescueBandBatch::run_jobs(bool pass1)
 {
 #if RB_HAVE_SIMD
@@ -1413,9 +1459,59 @@ void RescueBandBatch::run_jobs(bool pass1)
     }
     std::sort(order_.begin(), order_.end(), [this](int a, int b) { return jobs_[a].key < jobs_[b].key; });
     const bool st = rb_stats_on() && !pass1, st1 = rb_stats_on() && pass1;
-    for (int g = 0; g < n; g += RB_L) {
-        const int nl = std::min(RB_L, n - g);
-        const job *L[RB_L];
+#if defined(RB_X86)
+    const int pct512 = rb_band512_pct();
+    if (pct512 > 0 && !s512_) s512_ = rescue_band_state512_new();
+    rb512_group *const G512 = s512_ ? &rescue_band_state512_group(s512_) : nullptr;
+    /* The cells per lane a group of the m jobs from order_[g0] computes (the kernels' per-row
+     * range, as the group body below derives it: W, NR, the band shift, omax and ominq). */
+    auto group_cells = [&](int g0, int m) -> long {
+        int W = 1, NR = 1, om = INT_MIN;
+        for (int l = 0; l < m; l++) {
+            const job &J = jobs_[order_[g0 + l]];
+            W = std::max(W, J.w);
+            NR = std::max(NR, J.nrows);
+            om = std::max(om, J.r0 - J.dlo);
+        }
+        int omax = INT_MIN, ominq = INT_MAX;
+        for (int l = 0; l < m; l++) {
+            const job &J = jobs_[order_[g0 + l]];
+            const int o = J.r0 - J.dlo, e = rb_shift_on() ? o + std::min(om - o, W - J.w) : o;
+            omax = std::max(omax, e);
+            ominq = std::min(ominq, e - J.quanta + 1);
+        }
+        long c = 0;
+        for (int r = 0; r < NR; r++) {
+            const int khi = std::min(W - 1, r + omax), klo = std::max(0, r + ominq);
+            if (khi >= klo) c += khi - klo + 1;
+        }
+        return c;
+    };
+#endif
+    int nl = 0;
+    for (int g = 0; g < n; g += nl) {
+        nl = std::min(RB_L, n - g);
+#if defined(RB_X86)
+        /* A 64-lane group computes its lanes' union range for all 64; two 32-lane groups each
+         * compute their own, which is narrower when the two halves differ (they are sorted by
+         * rb_group_key, but 64 jobs span more width classes and row counts than 32). So take the
+         * next 64 jobs as one AVX-512BW group only when its cells, at the 64-lane kernel's cost
+         * per lane cell, undercut the 32-lane groups': 100 * c64 <= pct512 * (c0 + c1), pct512 =
+         * 50 x the per-cell speedup (rb_band512_pct). Otherwise the next 32 run on the AVX2
+         * kernel and the choice is made again from the job after them. A short tail (<= 32 jobs)
+         * always runs at 32. Every choice gives the same output (a lane's results do not depend
+         * on its group). */
+        bool g512 = false;
+        if (pct512 > 0 && n - g > RB_L) {
+            const int m = std::min(RB512_L, n - g);
+            const long c64 = group_cells(g, m), c0 = group_cells(g, RB_L), c1 = group_cells(g + RB_L, m - RB_L);
+            if (100 * c64 <= (long)pct512 * (c0 + c1)) { g512 = true; nl = m; }
+        }
+        const int GL = g512 ? RB512_L : RB_L;
+#else
+        const int GL = RB_L;
+#endif
+        const job *L[RB_LMAX];
         int W = 1, NR = 1;
         for (int l = 0; l < nl; l++) {
             L[l] = &jobs_[order_[g + l]];
@@ -1428,14 +1524,6 @@ void RescueBandBatch::run_jobs(bool pass1)
             stats_.groups++;
             for (int l = 0; l < nl; l++) stats_.cells_req += (uint64_t)std::min(L[l]->w, L[l]->quanta) * L[l]->nrows;
         }
-        /* ---- SoA build ---- */
-        const int C = W - 1, P = NR + W - 1;
-        const int Pp = (P + RB_PAD - 1) & ~(RB_PAD - 1), NRp = (NR + RB_PAD - 1) & ~(RB_PAD - 1);
-        const int stride = std::max(Pp, NRp);
-        rb_work::fit(w.A, (size_t)Pp * RB_L); rb_work::fit(w.QL, (size_t)Pp * RB_L);
-        rb_work::fit(w.REF, (size_t)NRp * RB_L); rb_work::fit(w.H, (size_t)W * 3 * RB_L);
-        rb_work::fit(w.E, (size_t)(W + 2) * RB_L); rb_work::fit(w.R, (size_t)NRp * RB_L);
-        rb_work::fit(w.SNAP, (size_t)W * RB_L); rb_work::fit(w.ST, (size_t)stride * RB_L);
         /* Band shift: a lane narrower than the group is widened to W anyway; put the spare
          * diagonals BELOW its band (dlo - delta) rather than above whenever that moves its query
          * offset o = r0 - dlo up toward the group's largest, so the lanes' live column ranges
@@ -1443,7 +1531,7 @@ void RescueBandBatch::run_jobs(bool pass1)
          * pass-0 cells on real jobs. Exact: the lane's cells are a superset of its band's, which
          * rescue_band.h shows keeps every property the merge relies on, and the pass-1 band
          * [-Imax, Dmax] only gets more insertion diagonals. oe[l] replaces o everywhere below. */
-        int oe[RB_L];
+        int oe[RB_LMAX];
         {
             int om = INT_MIN;
             for (int l = 0; l < nl; l++) om = std::max(om, L[l]->r0 - L[l]->dlo);
@@ -1452,44 +1540,16 @@ void RescueBandBatch::run_jobs(bool pass1)
                 oe[l] = rb_shift_on() ? o + std::min(om - o, W - L[l]->w) : o;
             }
         }
-        uint8_t *ST = w.ST.data();
-        for (int l = 0; l < RB_L; l++) {
-            uint8_t *row = ST + (size_t)l * stride;
-            memset(row, 0xC0, Pp);
-            if (l >= nl) continue;
-            const job &J = *L[l];
-            const int pq0 = C - oe[l];   // p where j = 0
-            const int a = std::max(0, pq0), b = std::min(P, pq0 + J.len2);
-            const uint8_t *q = J.qry - pq0;
-            for (int p = a; p < b; p++) { const uint8_t c = q[p]; row[p] = c < 4 ? c : 8; }
-            const int c0 = std::max(0, pq0 + J.len2), c1 = std::min(P, pq0 + J.quanta);
-            if (c1 > c0) memset(row + c0, RB_QPAD, c1 - c0);
-        }
-        rb_transpose_to(ST, stride, P, w.A.data());
-        rb_build_ql(w.A.data(), w.QL.data(), P);
-        for (int l = 0; l < RB_L; l++) {
-            uint8_t *row = ST + (size_t)l * stride;
-            int rows = 0;
-            if (l < nl) {
-                const job &J = *L[l];
-                rows = J.nrows;
-                const uint8_t *src = J.ref + J.r0;
-                /* Asymmetric (--meth) table: REF holds r << 2, so the kernels' q ^ REF indexes it
-                 * (rb_scoring::asym); no N can reach here. */
-                if (sc_.asym) for (int r = 0; r < rows; r++) row[r] = (uint8_t)(src[r] << 2);
-                else for (int r = 0; r < rows; r++) row[r] = src[r] < 4 ? src[r] : 4;
+        /* Prefetch the next group's reference windows (staged by _pre, possibly out of L1/L2);
+         * each path calls it once its own SoA build is done. */
+        auto prefetch_next = [&] {
+            for (int l = 0; l < GL && g + GL + l < n; l++) {
+                const job &J = jobs_[order_[g + GL + l]];
+                for (int r = 0; r < J.nrows; r += 64) __builtin_prefetch(J.ref + J.r0 + r, 0, 1);
+                __builtin_prefetch(J.qry, 0, 1);
+                __builtin_prefetch(J.qry + 64, 0, 1);
             }
-            if (NRp > rows) memset(row + rows, 0x80, NRp - rows);
-        }
-        rb_transpose_to(ST, stride, NR, w.REF.data());
-        /* Prefetch the next group's reference windows (staged by _pre, possibly out of L1/L2). */
-        for (int l = 0; l < RB_L && g + RB_L + l < n; l++) {
-            const job &J = jobs_[order_[g + RB_L + l]];
-            for (int r = 0; r < J.nrows; r += 64) __builtin_prefetch(J.ref + J.r0 + r, 0, 1);
-            __builtin_prefetch(J.qry, 0, 1);
-            __builtin_prefetch(J.qry + 64, 0, 1);
-        }
-        /* ---- DP ---- */
+        };
         int omax = INT_MIN, ominq = INT_MAX, omaskq = INT_MIN;
         for (int l = 0; l < nl; l++) {
             const int o = oe[l];
@@ -1497,15 +1557,87 @@ void RescueBandBatch::run_jobs(bool pass1)
             ominq = std::min(ominq, o - L[l]->quanta + 1);
             omaskq = std::max(omaskq, o - L[l]->quanta + 1);
         }
-        for (int l = 0; l < RB_L; l++) w.target[l] = pass1 && l < nl ? (uint8_t)L[l]->target : 0;
         const int kern = rb_kernel();
-        const long computed = form == RB_SC_DFLT ? rb_kernel_run<RB_SC_DFLT>(kern, w, W, NR, omax, ominq, omaskq, pass1)
-                                                 : rb_kernel_run_general(form, kern, w, W, NR, omax, ominq, omaskq, pass1);
-        if (st) stats_.cells_pad += (uint64_t)RB_L * computed;
-        if (st1) stats_.p1_cells_pad += (uint64_t)RB_L * computed;
+        const int NRp = (NR + RB_PAD - 1) & ~(RB_PAD - 1);
+        long computed;
+#if defined(RB_X86)
+        if (g512) {   // SoA build, DP and the row-max transpose in the AVX-512BW TU
+            rb512_group &G = *G512;
+            G.nl = nl; G.W = W; G.NR = NR; G.omax = omax; G.ominq = ominq; G.omaskq = omaskq;
+            G.early = pass1; G.asym = sc_.asym; G.rows = !pass1;
+            memcpy(G.sc.tblb, w.tblb, 16);
+            G.sc.shift = w.shift; G.sc.oe_del = w.oe_del; G.sc.e_del = w.e_del; G.sc.oe_ins = w.oe_ins; G.sc.e_ins = w.e_ins;
+            G.sc.form = form;
+            for (int l = 0; l < nl; l++) {
+                const job &J = *L[l];
+                G.lane[l] = rb512_lane{J.qry, J.ref + J.r0, J.len2, J.quanta, J.nrows, oe[l],
+                                       (uint8_t)(pass1 ? J.target : 0)};
+            }
+            prefetch_next();   // the SoA build reads this group's sequences first
+            computed = rescue_band_group512(s512_);
+        } else
+#endif
+        {
+            /* ---- SoA build ---- */
+            const int C = W - 1, P = NR + W - 1;
+            const int Pp = (P + RB_PAD - 1) & ~(RB_PAD - 1);
+            const int stride = std::max(Pp, NRp);
+            rb_work::fit(w.A, (size_t)Pp * RB_L); rb_work::fit(w.QL, (size_t)Pp * RB_L);
+            rb_work::fit(w.REF, (size_t)NRp * RB_L); rb_work::fit(w.H, (size_t)W * 3 * RB_L);
+            rb_work::fit(w.E, (size_t)(W + 2) * RB_L); rb_work::fit(w.R, (size_t)NRp * RB_L);
+            rb_work::fit(w.SNAP, (size_t)W * RB_L); rb_work::fit(w.ST, (size_t)stride * RB_L);
+            uint8_t *ST = w.ST.data();
+            for (int l = 0; l < RB_L; l++) {
+                uint8_t *row = ST + (size_t)l * stride;
+                memset(row, 0xC0, Pp);
+                if (l >= nl) continue;
+                const job &J = *L[l];
+                const int pq0 = C - oe[l];   // p where j = 0
+                const int a = std::max(0, pq0), b = std::min(P, pq0 + J.len2);
+                const uint8_t *q = J.qry - pq0;
+                for (int p = a; p < b; p++) { const uint8_t c = q[p]; row[p] = c < 4 ? c : 8; }
+                const int c0 = std::max(0, pq0 + J.len2), c1 = std::min(P, pq0 + J.quanta);
+                if (c1 > c0) memset(row + c0, RB_QPAD, c1 - c0);
+            }
+            rb_transpose_to(ST, stride, P, w.A.data());
+            rb_build_ql(w.A.data(), w.QL.data(), P);
+            for (int l = 0; l < RB_L; l++) {
+                uint8_t *row = ST + (size_t)l * stride;
+                int rows = 0;
+                if (l < nl) {
+                    const job &J = *L[l];
+                    rows = J.nrows;
+                    const uint8_t *src = J.ref + J.r0;
+                    /* Asymmetric (--meth) table: REF holds r << 2, so the kernels' q ^ REF indexes it
+                     * (rb_scoring::asym); no N can reach here. */
+                    if (sc_.asym) for (int r = 0; r < rows; r++) row[r] = (uint8_t)(src[r] << 2);
+                    else for (int r = 0; r < rows; r++) row[r] = src[r] < 4 ? src[r] : 4;
+                }
+                if (NRp > rows) memset(row + rows, 0x80, NRp - rows);
+            }
+            rb_transpose_to(ST, stride, NR, w.REF.data());
+            prefetch_next();
+            /* ---- DP ---- */
+            for (int l = 0; l < RB_L; l++) w.target[l] = pass1 && l < nl ? (uint8_t)L[l]->target : 0;
+            computed = form == RB_SC_DFLT ? rb_kernel_run<RB_SC_DFLT>(kern, w, W, NR, omax, ominq, omaskq, pass1)
+                                          : rb_kernel_run_general(form, kern, w, W, NR, omax, ominq, omaskq, pass1);
+        }
+        if (st) stats_.cells_pad += (uint64_t)GL * computed;
+        if (st1) stats_.p1_cells_pad += (uint64_t)GL * computed;
         /* Lane l's gmax, the first row reaching it and the first column holding it there. */
         auto lane_result = [&](int l) {
             const job &J = *L[l];
+#if defined(RB_X86)
+            if (g512) {
+                const rb512_group &G = *G512;
+                lane_res x{G.gmax[l], -1, 0};
+                if (x.g > 0) {
+                    x.te = J.r0 + G.te[l];
+                    x.qe = G.te[l] - G.kq[l] + oe[l];
+                }
+                return x;
+            }
+#endif
             lane_res x{w.gmax[l], -1, 0};
             if (x.g > 0) {
                 const int rt = w.te[l];
@@ -1524,19 +1656,27 @@ void RescueBandBatch::run_jobs(bool pass1)
         /* ---- merge into the parents ---- */
         /* R back to lane-major, each lane's rows past its range zeroed, so per-lane work below is
          * contiguous vector code. */
-        const int rls = NRp + 32;
-        rb_work::fit(w.RL, (size_t)rls * RB_L);
+        int rls = NRp + 32;
+        const uint8_t *RL;
+#if defined(RB_X86)
+        if (g512) {   // rescue_band_group512 transposed them (G.rows)
+            RL = G512->RL;
+            rls = G512->rls;
+        } else
+#endif
         {
+            rb_work::fit(w.RL, (size_t)rls * RB_L);
             int nrows[RB_L];
             for (int l = 0; l < nl; l++) nrows[l] = L[l]->nrows;
             rb_rows_to_lane_major(w.R.data(), NR, nl, nrows, w.RL.data(), rls);
+            RL = w.RL.data();
         }
         for (int l = 0; l < nl; l++) {
             const job &J = *L[l];
             pstate &p = ps_[J.parent];
             const lane_res x = lane_result(l);
             const int g8 = x.g, te = x.te, qe = x.qe;
-            const uint8_t *Rl = w.RL.data() + (size_t)l * rls;
+            const uint8_t *Rl = RL + (size_t)l * rls;
             if (p.lazy) {   // no row maxima: S / te / qe by the merge rule below, score2 left pending
                 if (g8 > p.S || (g8 == p.S && g8 > 0 && (te < p.te || (te == p.te && qe < p.qe)))) {
                     p.S = g8; p.te = te; p.qe = qe;

@@ -9,7 +9,9 @@
  * rescue_env_int: an integer tuning knob, read once per process into a function-local static by
  * its caller. It must be a non-negative decimal integer. An unset or empty knob silently takes the
  * default; anything else (a sign, leading or trailing characters, overflow) is reported to stderr
- * and the default used, so a typo cannot silently set a knob.
+ * and the default used, so a typo cannot silently set a knob. A caller whose default is computed
+ * at run time passes a negative default as its "not set" sentinel; the report then says the
+ * default is used rather than naming the sentinel.
  *
  * rescue_env_on: an on/off toggle, default on; a value starting with '0' turns it off and
  * anything else leaves it on. Not reported and not cached: kswv reads its toggles on every call so
@@ -76,7 +78,8 @@
  *                                   query columns, where the score is provably 0 (0: gather it)
  * BWA3_RESCUE_QE_REVSCAN      1     NEON kswv (8- and 16-bit): rescan a query-end block last to first
  *                                   (0: first to last with a found mask)
- * BWA3_RESCUE_BAND            1     run rescue jobs as diagonal bands (NEON or AVX2 kernel)
+ * BWA3_RESCUE_BAND            1     run rescue jobs as diagonal bands (NEON, AVX2 or 64-lane
+ *                                   AVX-512BW kernel)
  * BWA3_RESCUE_BAND_COST       auto  band a pass-0 parent iff its band cells cost less than this %
  *                                   of the hull's; auto is 100 on aarch64 (NEON), else 60
  * BWA3_RESCUE_BAND_R2         1     run round 2 banded (0: kswv on the hull)
@@ -94,6 +97,9 @@
  * BWA3_RESCUE_BAND_KERNEL     2     banded-DP kernel while BWA3_RESCUE_FSCAN is on: 0 original
  *                                   cell, 1 fused cell, 2 fused cell on two rows per step
  * BWA3_RESCUE_BAND_SHIFT      1     shift each lane's band so a lane group's query offsets align
+ * BWA3_RESCUE_BAND_512        auto  at the AVX-512BW tier, run a band group of 64 lanes iff 100 x its
+ *                                   cells <= this x the two 32-lane groups' (0: always 32); auto 82,
+ *                                   or 0 on Zen 4 (AMD family 0x19)
  * BWA3_RESCUE_BAND_P1_EXACT   1     group pass-1 band lanes by exact band width (0: by width class,
  *                                   as pass 0)
  * BWA3_RESCUE_BAND_METH       1     --meth banding (both passes, the group's matrix): 1 except on top
@@ -121,7 +127,10 @@ static inline int rescue_env_int(const char *name, int dflt)
     /* strtol skips leading whitespace and takes a sign, so require a digit first. */
     const long x = (e[0] >= '0' && e[0] <= '9') ? strtol(e, &end, 10) : -1;
     if (x < 0 || errno || *end || x > INT_MAX) {
-        fprintf(stderr, "ERROR: %s=\"%s\" is not a non-negative integer; using %d.\n", name, e, dflt);
+        /* A negative dflt is the caller's "not set" sentinel for a default it computes at run time
+         * (per tier or CPU), so name that instead of the sentinel. */
+        if (dflt < 0) fprintf(stderr, "ERROR: %s=\"%s\" is not a non-negative integer; using the default.\n", name, e);
+        else fprintf(stderr, "ERROR: %s=\"%s\" is not a non-negative integer; using %d.\n", name, e, dflt);
         return dflt;
     }
     return (int)x;

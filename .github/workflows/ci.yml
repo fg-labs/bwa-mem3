@@ -1941,6 +1941,19 @@ jobs:
             cat rbk_ncqe.log; echo "::error::query-end negative control exited 0: the check missed an injected disagreement"; exit 1
           fi
           grep -q 'MISMATCHES=[1-9]' rbk_ncqe.log || { cat rbk_ncqe.log; echo "::error::query-end negative control failed without reporting a MISMATCH"; exit 1; }
+          # The 64-lane AVX-512BW kernel's check runs only where the runner is at the AVX-512BW tier
+          # (elsewhere it prints a SKIP 512 line); there its own negative controls (te and query end)
+          # must fail too. The probe's exit status is not used: one group may compare no query end,
+          # which fails the run.
+          ./rescue_band_kernel_eq 1 1 > rbk_512probe.log 2>&1 || true
+          if grep -q '^rescue_band_kernel_eq 512:' rbk_512probe.log; then
+            for nc in RB_NEGATIVE_CONTROL_512 RB_NEGATIVE_CONTROL_QE_512; do
+              if env "$nc=1" ./rescue_band_kernel_eq 2000 1 > rbk_nc512.log 2>&1; then
+                cat rbk_nc512.log; echo "::error::AVX-512BW negative control $nc exited 0: the check missed an injected disagreement"; exit 1
+              fi
+              grep -q '^rescue_band_kernel_eq 512: .*MISMATCHES=[1-9]' rbk_nc512.log || { cat rbk_nc512.log; echo "::error::AVX-512BW negative control $nc failed without reporting a MISMATCH"; exit 1; }
+            done
+          fi
           ./rescue_band_kernel_eq 20000 1
           ./rescue_band_kernel_eq 20000 2
 
