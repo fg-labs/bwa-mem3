@@ -2217,6 +2217,12 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/index_set_consistency.sh
 
+      - name: Reads at contig starts and ends placed in bounds (generated small reference)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CONTIG_EDGE_PYTHON_REQUIRED=1 \
+          bash test/regression/contig_edge_placement.sh
+
       - name: byte-identity --compat with and without --keep-contained-ext (contained-seed skip)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
