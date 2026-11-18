@@ -532,7 +532,9 @@ class FMI_search: public indexEle
      * which must equal the rid the SMEM pass recorded it under, and any
      * record with x > 0 is trusted as this batch's. A seed taken from a
      * record may carry a stale l (frozen at the SMEM walk's unique-match
-     * step), so it matches the scalar driver's seed in (rid, m, n, k, s). */
+     * step), and so may a seed exactly minSeedLen long, which a walk can find
+     * right to left with k-only steps (bsd_plan_jump); each matches the scalar
+     * driver's seed in (rid, m, n, k, s). */
     int64_t bwtSeedStrategyAllPosOneThread_lockstep(uint8_t *enc_qdb,
                                                     int32_t *max_intv_array,
                                                     int32_t numReads,
@@ -1437,6 +1439,22 @@ private:
             return newSmem;
         }
 
+        /* One k-only backward step (backwardExt_konly's contract: k is left
+         * stale on the s'->0 exit) for a single interval, the bwtSeed walk's
+         * right-to-left start. The compact layout picks between two copies, for
+         * A (the only base whose count tests the sentinel) and the other three,
+         * as arm64's cp_step_dispatch does: the base is the read's, so a four-way
+         * pick would mispredict on most steps. */
+        template <bool PL> __attribute__((always_inline)) inline
+        SMEM bwd_step_konly_t(SMEM smem, uint8_t a) const
+        {
+            if (!PL) return backwardExt_konly_cp(cp_occ, count[a], smem, a);
+            const CpView v = cp_view();
+            if (__builtin_expect(v.wide, 0)) return cp_step_dispatch<SMEM>(true, a, KonlyStep{v, count[a], smem});
+            return a == 0 ? backwardExt_konly_ab<0, false>(v, count[0], smem, 0)
+                          : backwardExt_konly_ab<CP_CGT_RUNTIME, false>(v, count[a], smem, a);
+        }
+
         /* The same three steps on this object's layout, tested per call: for the
          * tests (the seed jump table build dispatches once, seed_jump_children_t),
          * never a hot loop. */
@@ -1521,7 +1539,7 @@ private:
     // ----- Lockstep bwtSeed batching internals -----
     struct BwtSeedSlot;
 
-    void bsd_init_slot(BwtSeedSlot *s, int32_t input_idx,
+    template <bool BWD> void bsd_init_slot(BwtSeedSlot *s, int32_t input_idx,
                        const int32_t *max_intv_array,
                        const bseq1_t *seq_,
                        const int32_t *query_cum_len_ar,
@@ -1530,11 +1548,14 @@ private:
                        int32_t minSeedLen,
                        const BsdFirstWalkHint *bsd_hint);
     template <bool PL> void bsd_prefetch_cp_occ(const BwtSeedSlot *s);
-    void bsd_plan_jump(BwtSeedSlot *s, const uint8_t *enc_qdb,
-                       const SeedJumpEntry *jlev, int32_t jd);
-    template <bool PL> bool bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
-                                           const SeedJumpEntry *jlev, int32_t jd);
-    template <bool PL> void bsd_advance_step(BwtSeedSlot *s,
+    template <bool BWD> void bsd_plan_jump(BwtSeedSlot *s, const uint8_t *enc_qdb,
+                                           const SeedJumpEntry *jlev, int32_t jd, int32_t minSeedLen);
+    template <bool PL, bool BWD> bool bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
+                                           const SeedJumpEntry *jlev, int32_t jd, int32_t minSeedLen);
+    template <bool PL> void bsd_prefetch_cp_occ_k(const BwtSeedSlot *s);
+    template <bool PL> void bsd_end_bwd(BwtSeedSlot *s, const uint8_t *enc_qdb, int32_t minSeedLen,
+                                        const SeedJumpEntry *jlev, int32_t jd);
+    template <bool PL, bool BWD> void bsd_advance_step(BwtSeedSlot *s,
                           const uint8_t *enc_qdb,
                           int32_t minSeedLen,
                           const SeedJumpEntry *jlev, int32_t jd);
@@ -1557,7 +1578,7 @@ private:
     int64_t bwtSeedStrategyAllPosOneThread_t(uint8_t *enc_qdb, int32_t *max_intv_array, int32_t numReads,
                                              const bseq1_t *seq_, int32_t *query_cum_len_ar,
                                              int32_t minSeedLen, SMEM *matchArray);
-    template <bool PL>
+    template <bool PL, bool BWD>
     int64_t bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb, int32_t *max_intv_array,
                                                       int32_t numReads, const bseq1_t *seq_,
                                                       int32_t *query_cum_len_ar, int32_t minSeedLen,

@@ -192,6 +192,63 @@ TEST_CASE("bwtseed lockstep: init resolves default from the compile-time default
     g_bwtseed_lockstep = saved_global;
 }
 
+// --- BWA3_BWTSEED_BWD_START: the third-pass walks' right-to-left start ---
+
+TEST_CASE("bwtseed right-to-left start: parse classifies unset, 0/1 and invalid"
+          * doctest::test_suite("unit/smem")) {
+    CHECK(bwa3_bwtseed_bwd_start_parse_env(NULL) == -1);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("")   == -1);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("0")  == 0);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("1")  == 1);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("2")   == -2);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("on")  == -2);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("01")  == -2);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env(" 1")  == -2);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("1 ")  == -2);
+}
+
+TEST_CASE("bwtseed right-to-left start: host default is on only on Intel"
+          * doctest::test_suite("unit/smem")) {
+    CHECK(bwa3_bwtseed_bwd_start_host_default(1) == 1);
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0) == 0);
+}
+
+TEST_CASE("bwtseed right-to-left start: init takes a pin alone and falls back to the host default"
+          * doctest::test_suite("unit/smem")) {
+    const int32_t saved_global = g_bwtseed_bwd_start;
+    const char *saved_env = getenv("BWA3_BWTSEED_BWD_START");
+    const bool had_env = saved_env != NULL;
+    const std::string saved_env_val = had_env ? saved_env : "";
+    const int32_t host = bwa3_bwtseed_bwd_start_host_default(bwa3_host_cpu_is_intel());
+
+    setenv("BWA3_BWTSEED_BWD_START", "1", 1);
+    bwa3_init_bwtseed_bwd_start();
+    CHECK(g_bwtseed_bwd_start == 1);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 1);
+
+    setenv("BWA3_BWTSEED_BWD_START", "0", 1);
+    bwa3_init_bwtseed_bwd_start();
+    CHECK(g_bwtseed_bwd_start == 0);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 1);
+
+    unsetenv("BWA3_BWTSEED_BWD_START");   // a later unset run gets the host default, not the pin
+    bwa3_init_bwtseed_bwd_start();
+    CHECK(g_bwtseed_bwd_start == host);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 0);
+
+    setenv("BWA3_BWTSEED_BWD_START", host ? "0" : "1", 1);
+    bwa3_init_bwtseed_bwd_start();
+    REQUIRE(g_bwtseed_bwd_start == !host);
+    setenv("BWA3_BWTSEED_BWD_START", "yes", 1);   // invalid: reported, then the host default
+    bwa3_init_bwtseed_bwd_start();
+    CHECK(g_bwtseed_bwd_start == host);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 0);
+
+    if (had_env) setenv("BWA3_BWTSEED_BWD_START", saved_env_val.c_str(), 1);
+    else unsetenv("BWA3_BWTSEED_BWD_START");
+    g_bwtseed_bwd_start = saved_global;
+}
+
 // --- bwa3_bwtseed_width_parse_env: classify the BWA3_BWTSEED_LOCKSTEP_N override ---
 //
 // The third-pass lockstep WIDTH override (distinct from the 0/1 on/off pin above).
@@ -297,6 +354,18 @@ TEST_CASE("host width: x86 vendor check matches only AuthenticAMD in EBX/EDX/ECX
     // Swapped ECX/EDX (the string read in EBX, ECX, EDX order) is rejected.
     CHECK(bwa3_x86_vendor_is_amd(reg4("Auth"), reg4("enti"), reg4("cAMD")) == 0);
     CHECK(bwa3_x86_vendor_is_amd(0, 0, 0) == 0);
+}
+
+TEST_CASE("host width: x86 vendor check matches only GenuineIntel in EBX/EDX/ECX order"
+          * doctest::test_suite("unit/smem")) {
+    // "GenuineIntel" = EBX "Genu", EDX "ineI", ECX "ntel".
+    CHECK(bwa3_x86_vendor_is_intel(reg4("Genu"), reg4("ntel"), reg4("ineI")) != 0);
+    CHECK(bwa3_x86_vendor_is_intel(0x756e6547u, 0x6c65746eu, 0x49656e69u) != 0);
+    CHECK(bwa3_x86_vendor_is_intel(reg4("Auth"), reg4("cAMD"), reg4("enti")) == 0);
+    CHECK(bwa3_x86_vendor_is_intel(reg4("Hygo"), reg4("uine"), reg4("nGen")) == 0);
+    // Swapped ECX/EDX is rejected.
+    CHECK(bwa3_x86_vendor_is_intel(reg4("Genu"), reg4("ineI"), reg4("ntel")) == 0);
+    CHECK(bwa3_x86_vendor_is_intel(0, 0, 0) == 0);
 }
 
 TEST_CASE("host width: x86 family and model decode"

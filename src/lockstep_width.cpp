@@ -354,3 +354,32 @@ void bwa3_init_bwtseed_lockstep(void) {
                 "(resolving as if unset).\n", env);
     g_bwtseed_lockstep = (pinned == 0 || pinned == 1) ? pinned : BWA3_BWTSEED_LOCKSTEP_DEFAULT;
 }
+
+/* ---- third-pass bwtseed walks: right-to-left start (see lockstep_width.h) -- */
+
+int32_t g_bwtseed_bwd_start = 0;
+static int s_bwtseed_bwd_start_pinned = 0;
+
+int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env) {
+    if (env == NULL || env[0] == '\0') return -1;  /* unset/empty: the host default */
+    if (strcmp(env, "0") == 0) return 0;
+    if (strcmp(env, "1") == 0) return 1;
+    return -2;                                     /* invalid: report, then the host default */
+}
+
+int32_t bwa3_bwtseed_bwd_start_host_default(int is_intel) {
+    return is_intel ? 1 : 0;
+}
+
+int bwa3_bwtseed_bwd_start_pinned(void) { return s_bwtseed_bwd_start_pinned; }
+
+void bwa3_init_bwtseed_bwd_start(void) {
+    const char *env = getenv("BWA3_BWTSEED_BWD_START");
+    const int32_t pinned = bwa3_bwtseed_bwd_start_parse_env(env);
+    if (pinned == -2)
+        fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_BWTSEED_BWD_START=%s (expected 0 or 1)\n",
+                env);
+    s_bwtseed_bwd_start_pinned = pinned == 0 || pinned == 1;
+    g_bwtseed_bwd_start = s_bwtseed_bwd_start_pinned
+        ? pinned : bwa3_bwtseed_bwd_start_host_default(bwa3_host_cpu_is_intel());
+}

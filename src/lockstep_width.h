@@ -319,6 +319,49 @@ int32_t bwa3_bwtseed_lockstep_parse_env(const char *env);
  * stderr). Call on the main thread before the seeding workers spawn. */
 void bwa3_init_bwtseed_lockstep(void);
 
+/* ---- third-pass bwtseed walks: right-to-left start --------------------------
+ *
+ * A third-pass walk whose first minSeedLen bases are ACGT can find their
+ * interval right to left (the jump-table entry of the last jd bases, then
+ * minSeedLen - jd k-only backward steps) instead of forward, and walks forward
+ * only when that interval still has max_intv rows or more (bsd_plan_jump in
+ * FMI_search.cpp). Same seeds in (rid, m, n, k, s) either way; a seed it ends
+ * with carries a stale l, which nothing after seeding reads. Lockstep driver
+ * only; the scalar driver always walks forward.
+ *
+ * On by default only on Intel CPUs: measured against the forward start (clang
+ * 19, hg38 5M-read WGS slice PE and SE at -t 16, chr21 simulated and real PE at
+ * -t 8, 4 reps), Intel saved 0.6-1.2% wall on the compact layout, and on the
+ * default one 0.5-0.9% on the chr21 reads and within 0.3% on the WGS slice,
+ * while Graviton 4 spent up to 2% more seeding time, AMD Zen 4 up to 1.5% more
+ * wall on the WGS slice, and AMD Zen 3 gained only on the chr21 reads. */
+
+/* Runtime switch read by bwtSeedStrategyAllPosOneThread_lockstep: nonzero
+ * selects the driver instantiation with the right-to-left start. Initialized
+ * off, so a binary or test that never runs bwa3_init_bwtseed_bwd_start walks
+ * forward only. Read (not written) on the seeding path. */
+extern int32_t g_bwtseed_bwd_start;
+
+/* Classify a BWA3_BWTSEED_BWD_START override (env may be NULL/empty) without
+ * touching global state: 1 = pin on, 0 = pin off, -1 = unset/empty (use the
+ * host default), -2 = set but not "0"/"1" (the caller reports it and uses the
+ * host default). Pure, so it is unit-testable. */
+int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env);
+
+/* The host default: on iff the CPU is Intel (is_intel nonzero). Pure. */
+int32_t bwa3_bwtseed_bwd_start_host_default(int is_intel);
+
+/* Where g_bwtseed_bwd_start came from on the last bwa3_init_bwtseed_bwd_start:
+ * 1 = the BWA3_BWTSEED_BWD_START pin, 0 = the host default. */
+int bwa3_bwtseed_bwd_start_pinned(void);
+
+/* Resolve and install g_bwtseed_bwd_start, re-resolving on every call (as
+ * bwa3_init_bwtseed_lockstep does, so a library caller's later run never keeps
+ * an earlier pin): a 0/1 pin is taken alone; unset and invalid both install the
+ * host default, and an invalid value is reported to stderr. Call on the main
+ * thread before the seeding workers spawn. */
+void bwa3_init_bwtseed_bwd_start(void);
+
 #ifdef __cplusplus
 }
 #endif

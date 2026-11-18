@@ -4087,14 +4087,19 @@ int main_mem(int argc, char *argv[])
          * or a BWA3_BWTSEED_LOCKSTEP_N pin): how many reads' cp_occ misses the driver
          * overlaps. Scheduling only. */
         bwa3_init_bwtseed_lockstep_width();
+        /* Whether the lockstep walks find their first minSeedLen bases right to
+         * left (Intel by default, or a BWA3_BWTSEED_BWD_START pin). Same seeds. */
+        bwa3_init_bwtseed_bwd_start();
         if (bwa_verbose >= 3) {
             const int32_t pin = bwa3_bwtseed_lockstep_parse_env(getenv("BWA3_BWTSEED_LOCKSTEP"));
-            fprintf(stderr, "[M::%s] third-pass bwtseed lockstep: %s (%s), width %d (width source: %s), threads %d\n",
+            fprintf(stderr, "[M::%s] third-pass bwtseed lockstep: %s (%s), width %d (width source: %s), threads %d, "
+                    "right-to-left start: %s (%s)\n",
                     __func__, g_bwtseed_lockstep ? "on" : "off",
                     (pin == 0 || pin == 1) ? "BWA3_BWTSEED_LOCKSTEP" : "default",
                     g_bwtseed_lockstep_n,
                     bwa3_lockstep_width_source_name(bwa3_bwtseed_lockstep_n_source()),
-                    opt->n_threads);
+                    opt->n_threads, g_bwtseed_bwd_start ? "on" : "off",
+                    bwa3_bwtseed_bwd_start_pinned() ? "BWA3_BWTSEED_BWD_START" : "host default");
         }
     }
 #endif

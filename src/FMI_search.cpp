@@ -3114,6 +3114,16 @@ struct LockstepBwtSeedCache {
     }
 };
 
+// The calling thread's lockstep bwtSeed cache for checkpoint layout PL, shared
+// by the forward and right-to-left drivers (both BWD instantiations), so a
+// thread that runs both keeps one match buffer per layout, not two.
+template <bool PL>
+static LockstepBwtSeedCache &lockstep_bwtseed_cache()
+{
+    static thread_local LockstepBwtSeedCache cache;
+    return cache;
+}
+
 struct FMI_search::BwtSeedSlot {
     int32_t input_idx;     // index into the caller's input arrays; doubles as smem.rid
     int32_t max_intv;      // max_intv_array[input_idx] cached at init
@@ -3129,10 +3139,19 @@ struct FMI_search::BwtSeedSlot {
     int32_t match_count;
     bool    ready;
 
+    // The walk finds the interval of its first minSeedLen bases right to left
+    // (bsd_plan_jump, BWD drivers only): smem.k and smem.s are the interval of
+    // read[j .. x + minSeedLen), and each visit takes one k-only backward step
+    // to j - 1, down to x. smem.l is not kept up to date meanwhile. Sits in
+    // ready's padding, so the slot is the same size with or without it.
+    bool    bwd;
+
     SMEM   *match_buf;     // -> thread-local cache slice, sized = max_readlength
 
     // Jump-table entry for read[x .. x + jd), planned (and prefetched) when the
-    // walk started at x and taken on the slot's next visit; NULL = step.
+    // walk started at x and taken on the slot's next visit; NULL = step. With
+    // bwd set it is instead the entry for the walk's last jd bases up to
+    // length minSeedLen, read[x + minSeedLen - jd .. x + minSeedLen).
     const SeedJumpEntry *jump;
 };
 
@@ -3166,19 +3185,48 @@ void FMI_search::bsd_prefetch_cp_occ(const BwtSeedSlot *s)
 }
 
 // Plan the jump for a walk that starts at s->x (smem already the 1-base
-// interval, j = x + 1): when read[x .. x + jd) is jd ACGT bases, point s->jump
-// at that string's entry in the level-jd table jlev and prefetch it; the next
-// visit (bsd_advance_step) takes it. Otherwise s->jump stays NULL and the walk
-// steps from x as before, reaching the N or the read end exactly as it did.
-// The read-end check cannot fire for a walk that starts before x_end
-// (bsd_init_slot), since jd <= minSeedLen - 1 (clamped in
-// bwtSeedStrategyAllPosOneThread_lockstep); it keeps the read in bounds anyway.
+// interval, j = x + 1), and prefetch the entry the slot's next visit reads.
+//
+// The walk cannot end before it is minSeedLen long except at an N or the read
+// end, and it ends at that length unless the interval there still has
+// max_intv rows or more. So when read[x .. x + minSeedLen) is all ACGT, the
+// walk first finds that interval right to left (s->bwd): the entry for its
+// last jd bases, then minSeedLen - jd k-only backward steps (bsd_advance_step),
+// each cheaper than a forward step (no l, no counts of the other bases). An
+// empty interval on the way, or fewer than max_intv rows at x, ends the walk
+// exactly where the forward walk would end it: at base x + minSeedLen - 1,
+// with the same seed (rid, m, n, k, s) when s > 0. Only a walk whose interval
+// is still max_intv rows or more walks forward, from the jump below.
+// max_intv <= 0 never takes the backward search: no interval is below it, so
+// such a walk never ends at minSeedLen. Only the BWD instantiation does any of
+// this (g_bwtseed_bwd_start, lockstep_width.h); BWD = false is the forward walk
+// alone.
+//
+// Otherwise, when read[x .. x + jd) is jd ACGT bases, point s->jump at that
+// string's entry in the level-jd table jlev (the walk's state after jd - 1
+// forward steps). Otherwise s->jump stays NULL and the walk steps from x as
+// before, reaching the N or the read end exactly as it did. The read-end
+// checks cannot fire for a walk that starts before x_end (bsd_init_slot),
+// since jd <= minSeedLen - 1 (clamped in bwtSeedStrategyAllPosOneThread_lockstep);
+// they keep the read in bounds anyway.
+template <bool BWD>
 void FMI_search::bsd_plan_jump(BwtSeedSlot *s, const uint8_t *enc_qdb,
-                               const SeedJumpEntry *jlev, int32_t jd)
+                               const SeedJumpEntry *jlev, int32_t jd, int32_t minSeedLen)
 {
-    if (s->x + jd > s->readlength) return;
     const uint8_t *q = enc_qdb + s->offset + s->x;
     uint32_t any;
+    if (BWD && s->max_intv > 0 && s->x + minSeedLen <= s->readlength) {
+        uint32_t head = 0;
+        for (int32_t i = 1; i < minSeedLen - jd; i++) head |= q[i];
+        const uint32_t code = seed_jump_pack(q + minSeedLen - jd, jd, &any);
+        if ((head | any) < 4) {
+            s->jump = jlev + code;
+            s->bwd  = true;
+            seed_jump_prefetch(s->jump);
+            return;
+        }
+    }
+    if (s->x + jd > s->readlength) return;
     const uint32_t code = seed_jump_pack(q, jd, &any);
     if (any >= 4) return;   // some base >= 4 (N): the walk stops there
     s->jump = jlev + code;
@@ -3196,6 +3244,7 @@ void FMI_search::bsd_plan_jump(BwtSeedSlot *s, const uint8_t *enc_qdb,
 // or the read end. The slot retires as soon as its cursor reaches x_end (here,
 // at the outer seek, or where a walk ends in bsd_advance_step) instead of
 // walking there.
+template <bool BWD>
 void FMI_search::bsd_init_slot(BwtSeedSlot *s,
                                int32_t input_idx,
                                const int32_t *max_intv_array,
@@ -3213,6 +3262,7 @@ void FMI_search::bsd_init_slot(BwtSeedSlot *s,
     s->match_count = 0;
     s->ready       = false;
     s->jump        = nullptr;
+    if (BWD) s->bwd = false;
     s->x_end       = bwtseed_x_end(s->readlength, minSeedLen);
 
     int32_t x = 0;
@@ -3251,7 +3301,7 @@ void FMI_search::bsd_init_slot(BwtSeedSlot *s,
     s->smem.s   = count[a + 1] - count[a];
     s->j        = x + 1;
     s->phase    = BSD_FWD;
-    if (jd > 0) bsd_plan_jump(s, enc_qdb, jlev, jd);
+    if (jd > 0) bsd_plan_jump<BWD>(s, enc_qdb, jlev, jd, minSeedLen);
 }
 
 // Start a slot's next walk, from the first ACGT base at or after s->x (N runs
@@ -3264,9 +3314,9 @@ void FMI_search::bsd_init_slot(BwtSeedSlot *s,
 // to do (retired, or a jump planned for the next visit) and false when the
 // walk's first inner-j step may run; its blocks are hinted then, as
 // bsd_init_slot's caller does.
-template <bool PL>
+template <bool PL, bool BWD>
 bool FMI_search::bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
-                                const SeedJumpEntry *jlev, int32_t jd)
+                                const SeedJumpEntry *jlev, int32_t jd, int32_t minSeedLen)
 {
     while (s->x < s->x_end && enc_qdb[s->offset + s->x] >= 4) s->x++;
     if (s->x >= s->x_end) {
@@ -3284,11 +3334,34 @@ bool FMI_search::bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
     s->smem.s   = count[a + 1] - count[a];
     s->j        = s->x + 1;
     if (jd > 0) {
-        bsd_plan_jump(s, enc_qdb, jlev, jd);
+        bsd_plan_jump<BWD>(s, enc_qdb, jlev, jd, minSeedLen);
         if (s->jump != nullptr) return true;   // jump on the next visit
     }
     bsd_prefetch_cp_occ<PL>(s);
     return false;
+}
+
+// The cp_occ lines of the k-only backward step from smem: rows k and k + s.
+template <bool PL>
+void FMI_search::bsd_prefetch_cp_occ_k(const BwtSeedSlot *s)
+{
+#ifdef ENABLE_PREFETCH
+    _mm_prefetch(cp_line<PL>(s->smem.k), _MM_HINT_T0);
+    _mm_prefetch(cp_line<PL>(s->smem.k + s->smem.s), _MM_HINT_T0);
+#else
+    (void)s;
+#endif
+}
+
+// End a walk's right-to-left start where the forward walk would have ended:
+// at its base x + minSeedLen - 1 (bsd_plan_jump), and start the next walk.
+template <bool PL>
+void FMI_search::bsd_end_bwd(BwtSeedSlot *s, const uint8_t *enc_qdb, int32_t minSeedLen,
+                             const SeedJumpEntry *jlev, int32_t jd)
+{
+    s->bwd = false;
+    s->x += minSeedLen;
+    bsd_start_walk<PL, true>(s, enc_qdb, jlev, jd, minSeedLen);
 }
 
 // Advance one slot by one unit of work. Does one cp_occ access per call when
@@ -3314,7 +3387,7 @@ bool FMI_search::bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
 //       } else { break; }
 //   }
 //   x = next_x;
-template <bool PL>
+template <bool PL, bool BWD>
 void FMI_search::bsd_advance_step(BwtSeedSlot *s,
                                   const uint8_t *enc_qdb,
                                   int32_t minSeedLen,
@@ -3326,6 +3399,19 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
     if (s->jump != nullptr) {
         const SeedJumpEntry e = *s->jump;
         s->jump   = nullptr;
+        if (BWD && s->bwd) {
+            // The interval of the walk's last jd bases up to minSeedLen,
+            // read[j .. x + minSeedLen); the backward steps below find the rest.
+            s->smem.k = e.k;
+            s->smem.s = e.s;
+            s->j      = s->x + minSeedLen - jd;
+            if (e.s == 0) {
+                bsd_end_bwd<PL>(s, enc_qdb, minSeedLen, jlev, jd);
+                return;
+            }
+            bsd_prefetch_cp_occ_k<PL>(s);
+            return;
+        }
         s->smem.k = e.k;
         s->smem.l = e.l;
         s->smem.s = e.s;
@@ -3335,11 +3421,42 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
         return;
     }
 
+    // One k-only backward step of a walk's right-to-left start (bsd_plan_jump):
+    // the interval of read[j - 1 .. x + minSeedLen). An empty interval stays
+    // empty, so the walk ends at x + minSeedLen - 1 unemitted, as the forward
+    // walk would. At j == x it is the interval the forward walk tests first:
+    // fewer than max_intv rows ends the walk there with that seed (k and s are
+    // the forward walk's; l is stale, which nothing after seeding reads), and
+    // otherwise the walk goes forward from its jump at x.
+    if (BWD && s->bwd) {
+        const int32_t j = --s->j;
+        s->smem = bwd_step_konly_t<PL>(s->smem, enc_qdb[s->offset + j]);
+        if (s->smem.s == 0) {   // k is stale here: never read
+            bsd_end_bwd<PL>(s, enc_qdb, minSeedLen, jlev, jd);
+            return;
+        }
+        if (j > s->x) {
+            bsd_prefetch_cp_occ_k<PL>(s);
+            return;
+        }
+        if (s->smem.s < s->max_intv) {
+            s->smem.n = s->x + minSeedLen - 1;
+            s->match_buf[s->match_count++] = s->smem;
+            bsd_end_bwd<PL>(s, enc_qdb, minSeedLen, jlev, jd);
+            return;
+        }
+        s->bwd = false;
+        uint32_t any;
+        s->jump = jlev + seed_jump_pack(enc_qdb + s->offset + s->x, jd, &any);
+        seed_jump_prefetch(s->jump);
+        return;
+    }
+
     // Outer seek: a walk that ended starts the next one at once
     // (bsd_start_walk), so j < 0 is not seen here today; kept so a slot left
     // between walks still starts its next one. Falls through to one inner-j
     // step when no jump is planned.
-    if (s->j < 0 && bsd_start_walk<PL>(s, enc_qdb, jlev, jd)) return;
+    if (s->j < 0 && bsd_start_walk<PL, BWD>(s, enc_qdb, jlev, jd, minSeedLen)) return;
 
     // An empty interval stays empty: every later forward step gives s == 0, which is below
     // max_intv and never emitted, so the walk's end depends only on the read. Find it by
@@ -3355,7 +3472,7 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
         } else {
             s->x = j + 1;   // an N at j, or the walk reached minSeedLen at j without a match
         }
-        bsd_start_walk<PL>(s, enc_qdb, jlev, jd);
+        bsd_start_walk<PL, BWD>(s, enc_qdb, jlev, jd, minSeedLen);
         return;
     }
 
@@ -3375,7 +3492,7 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
         // Scalar: non-ACGT in inner-j sets next_x = j+1 and breaks. A walk
         // ending at x_end or past it is the read's last (bsd_init_slot).
         s->x = s->j + 1;
-        bsd_start_walk<PL>(s, enc_qdb, jlev, jd);
+        bsd_start_walk<PL, BWD>(s, enc_qdb, jlev, jd, minSeedLen);
         return;
     }
 
@@ -3389,7 +3506,7 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
             s->match_buf[s->match_count++] = newSmem;
         }
         s->x = s->j + 1;
-        bsd_start_walk<PL>(s, enc_qdb, jlev, jd);
+        bsd_start_walk<PL, BWD>(s, enc_qdb, jlev, jd, minSeedLen);
         return;
     }
 
@@ -3775,7 +3892,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_t(uint8_t *enc_qdb,
 // rationale. Prefetch model: same-slot T0 only, at the end of each step
 // (bsd_advance_step) and at slot init; as in the SMEM driver, there is no
 // cross-slot T1 lookahead (see the stepping pass below).
-template <bool PL>
+template <bool PL, bool BWD>
 int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
                                                             int32_t *max_intv_array,
                                                             int32_t numReads,
@@ -3806,7 +3923,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
     // scalar's worst-case emit is one SMEM per x ∈ [0, readlength) so the
     // bound holds. Grown monotonically across calls.
     BwtSeedSlot slots[BWTSEED_LOCKSTEP_N_MAX] = {};
-    static thread_local LockstepBwtSeedCache cache;
+    LockstepBwtSeedCache &cache = lockstep_bwtseed_cache<PL>();
     const size_t per_slot_smems = (size_t)max_readlength;
     if (per_slot_smems > cache.per_slot || N > cache.n_slots) {
         if (cache.match != nullptr) _mm_free(cache.match);
@@ -3841,7 +3958,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
     // Seed the first min(N, numReads) slots.
     const int32_t initial = (numReads < N) ? numReads : N;
     for (int32_t s = 0; s < initial; s++) {
-        bsd_init_slot(&slots[s], s, max_intv_array, seq_, query_cum_len_ar, enc_qdb, jlev, jd,
+        bsd_init_slot<BWD>(&slots[s], s, max_intv_array, seq_, query_cum_len_ar, enc_qdb, jlev, jd,
                       minSeedLen, bsd_hint);
         if (slots[s].phase == BSD_FWD && slots[s].jump == nullptr) bsd_prefetch_cp_occ<PL>(&slots[s]);
     }
@@ -3861,7 +3978,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
         // Stepping pass: advance each active slot by one unit of work.
         for (int32_t s = 0; s < N; s++) {
             if (slots[s].phase == BSD_FWD) {
-                bsd_advance_step<PL>(&slots[s], enc_qdb, minSeedLen, jlev, jd);
+                bsd_advance_step<PL, BWD>(&slots[s], enc_qdb, minSeedLen, jlev, jd);
             }
             // No cross-slot prefetch for another slot's next visit: a slot that
             // steps next already hinted its two cp_occ lines (smem.l and
@@ -3887,7 +4004,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
             if (++flush_slot == N) flush_slot = 0;
 
             if (next_input < numReads) {
-                bsd_init_slot(&slots[s], next_input,
+                bsd_init_slot<BWD>(&slots[s], next_input,
                               max_intv_array, seq_, query_cum_len_ar, enc_qdb, jlev, jd,
                               minSeedLen, bsd_hint);
                 if (slots[s].phase == BSD_FWD && slots[s].jump == nullptr)
@@ -5237,13 +5354,17 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep(uint8_t *enc_qdb, in
                                                             SMEM *matchArray, int32_t max_readlength,
                                                             const BsdFirstWalkHint *bsd_hint)
 {
-    return cp_compact
-        ? bwtSeedStrategyAllPosOneThread_lockstep_t<true>(enc_qdb, max_intv_array, numReads, seq_,
-                                                          query_cum_len_ar, minSeedLen, matchArray,
-                                                          max_readlength, bsd_hint)
-        : bwtSeedStrategyAllPosOneThread_lockstep_t<false>(enc_qdb, max_intv_array, numReads, seq_,
-                                                           query_cum_len_ar, minSeedLen, matchArray,
-                                                           max_readlength, bsd_hint);
+    /* g_bwtseed_bwd_start picks the instantiation with the walks' right-to-left
+     * start (bsd_plan_jump); without it the driver is the forward walk alone.
+     * Same seeds either way in (rid, m, n, k, s). */
+#define BSD_LOCKSTEP_CALL(PL_, BWD_)                                                         \
+    bwtSeedStrategyAllPosOneThread_lockstep_t<PL_, BWD_>(enc_qdb, max_intv_array, numReads, seq_, \
+                                                         query_cum_len_ar, minSeedLen, matchArray, \
+                                                         max_readlength, bsd_hint)
+    if (g_bwtseed_bwd_start)
+        return cp_compact ? BSD_LOCKSTEP_CALL(true, true) : BSD_LOCKSTEP_CALL(false, true);
+    return cp_compact ? BSD_LOCKSTEP_CALL(true, false) : BSD_LOCKSTEP_CALL(false, false);
+#undef BSD_LOCKSTEP_CALL
 }
 
 void FMI_search::get_sa_entries(SMEM *smemArray, int64_t *coordArray, int32_t *coordCountArray, uint32_t count,

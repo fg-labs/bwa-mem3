@@ -627,8 +627,10 @@ and only when the record's `min_len` and `max_intv` match the call's. With
 
 Every emitted seed has the same `(rid, m, n, k, s)` as the scalar driver's, in the same order.
 A seed taken from a record whose SMEM walk ended in the unique-match text compare can keep a
-stale `l` (the walk's last forward-step `l`). Nothing reads `l` after seeding: SA lookup uses
-`k` and `s`, the per-read sort keys on `(m, n)`, and the opt-in SMEM dedup compares
+stale `l` (the walk's last forward-step `l`). So can a seed exactly minSeedLen long that the
+lockstep walk finds right to left with k-only backward steps (`BWA3_BWTSEED_BWD_START`,
+performance.md, [#839](https://github.com/fg-labs/bwa-mem3/pull/839)): it keeps the `l` of its walk's first base. Nothing reads `l` after seeding:
+SA lookup uses `k` and `s`, the per-read sort keys on `(m, n)`, and the opt-in SMEM dedup compares
 `(rid, m, n, k, s)`. `test/bwtseed_lockstep_parity_test` checks this field by field on phiX
 windows. SAM output (excluding `@PG`) was identical to the base on an arm64 build (NEON tier) and
 an x86-64 build at the AVX2 tier, clang 21, with the lockstep and the scalar driver, on a 10.6 Mb
@@ -638,6 +640,11 @@ under `-d 70`, `-w 30` and `--compat=bwa-mem2`, and PE runs under `-k 10`, `-k 3
 `-y 5` and `--ks-dedup=on`/`off`. It was also identical on a 5M-pair WGS slice (HG00096,
 hg38) on Sapphire Rapids (AVX-512BW), Zen 3 (AVX2) and Graviton4 (NEON), clang 19.1.7
 ([#674](https://github.com/fg-labs/bwa-mem3/pull/674)).
+That end-to-end evidence predates the right-to-left start. The start is checked by
+`test/bwtseed_lockstep_parity_test` (with it on and off, against the scalar driver and the
+reference walk), by the brute-force seeding oracle (`test/unit/test_mem_seed_oracle.cpp`, round 3
+and `mem_collect_smem`) and by `test/regression/bwtseed_lockstep_driver_identity.sh` (whole chr22
+runs with the start at the host's setting and pinned to the other one).
 
 ## What differs
 

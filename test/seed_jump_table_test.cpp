@@ -944,6 +944,7 @@ static Reads make_reads(const TextOracle &o)
     return R;
 }
 
+/* Seeds equal in every field the drivers set (rid, m, n, k, l, s, info). */
 static bool same_smems(const std::vector<SMEM> &a, const std::vector<SMEM> &b)
 {
     if (a.size() != b.size()) return false;
@@ -953,6 +954,33 @@ static bool same_smems(const std::vector<SMEM> &a, const std::vector<SMEM> &b)
             || a[i].info != b[i].info)
             return false;
     return true;
+}
+
+/* same_smems against a run with the bwtSeed walks' right-to-left start: a seed
+ * exactly min_len long may come from its k-only steps and keep a stale l (its
+ * walk's first base's), so l is skipped for those seeds only; every other field,
+ * and l for every other seed, must match. */
+static bool same_smems_bwd(const std::vector<SMEM> &a, const std::vector<SMEM> &b, int32_t min_len)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        const bool exact = (int64_t)b[i].n - (int64_t)b[i].m + 1 == min_len;
+        if (a[i].rid != b[i].rid || a[i].m != b[i].m || a[i].n != b[i].n
+            || a[i].k != b[i].k || (!exact && a[i].l != b[i].l) || a[i].s != b[i].s
+            || a[i].info != b[i].info)
+            return false;
+    }
+    return true;
+}
+
+/* Whether the right-to-left start ended some walk of `bwd`: a seed exactly
+ * min_len long whose l differs from the forward run's (same seeds otherwise). */
+static bool bwd_start_ran(const std::vector<SMEM> &fwd, const std::vector<SMEM> &bwd, int32_t min_len)
+{
+    if (fwd.size() != bwd.size()) return false;
+    for (size_t i = 0; i < fwd.size(); i++)
+        if ((int64_t)bwd[i].n - (int64_t)bwd[i].m + 1 == min_len && bwd[i].l != fwd[i].l) return true;
+    return false;
 }
 
 /* The SMEM lockstep driver's output: one forward walk from x = 0 per read. */
@@ -971,13 +999,15 @@ static std::vector<SMEM> run_smem_lockstep(FMI_search *fmi, Reads &R, int32_t mi
 }
 
 /* The bwtSeed lockstep driver's output at the default minSeedLen. */
+static const int32_t BWTSEED_TEST_MIN_LEN = 19;   /* run_bwtseed_lockstep's minSeedLen */
+
 static std::vector<SMEM> run_bwtseed_lockstep(FMI_search *fmi, Reads &R, int32_t max_intv)
 {
     const int32_t n = (int32_t)R.seq.size();
     std::vector<int32_t> mia((size_t)n, max_intv);
     std::vector<SMEM> out((size_t)n * (size_t)R.max_len);
     const int64_t n_out = fmi->bwtSeedStrategyAllPosOneThread_lockstep(
-        R.enc.data(), mia.data(), n, R.seq.data(), R.cum.data(), /*minSeedLen=*/19,
+        R.enc.data(), mia.data(), n, R.seq.data(), R.cum.data(), BWTSEED_TEST_MIN_LEN,
         out.data(), R.max_len);
     out.resize((size_t)n_out);
     return out;
@@ -1125,26 +1155,47 @@ static int fixture_workload(const char *prefix, bool portable_checks)
     /* The lockstep drivers read the table at the default depth: replacing its
      * entries with other valid intervals must change their output. Without the
      * table both drivers step every walk, and the output is the same either
-     * way. */
+     * way. The bwtSeed driver runs walking forward only and with its walks'
+     * right-to-left start (g_bwtseed_bwd_start), which also reads the table. */
     if (have_text) {
         set_jump_env(NULL);
         Reads R = make_reads(text);
         fmi->build_seed_jump_table(2);
         const std::vector<SMEM> smem_ok = run_smem_lockstep(fmi, R, 1);
+        const int32_t saved_bwd = g_bwtseed_bwd_start;
+        g_bwtseed_bwd_start = 0;
         const std::vector<SMEM> seed_ok = run_bwtseed_lockstep(fmi, R, 1000);
+        g_bwtseed_bwd_start = 1;
+        const std::vector<SMEM> seed_ok_bwd = run_bwtseed_lockstep(fmi, R, 1000);
         poison_table(fmi);
         const std::vector<SMEM> smem_bad = run_smem_lockstep(fmi, R, 1);
+        const std::vector<SMEM> seed_bad_bwd = run_bwtseed_lockstep(fmi, R, 1000);
+        g_bwtseed_bwd_start = 0;
         const std::vector<SMEM> seed_bad = run_bwtseed_lockstep(fmi, R, 1000);
         report(fmi->seed_jump_depth == 10 && !smem_ok.empty() && !same_smems(smem_ok, smem_bad),
                "SMEM lockstep driver takes its walks' first steps from the depth-10 table");
         report(fmi->seed_jump_depth == 10 && !seed_ok.empty() && !same_smems(seed_ok, seed_bad),
                "bwtSeed lockstep driver takes its walks' first steps from the depth-10 table");
+        /* The right-to-left start must actually run here (the poisoned-table
+         * check alone also passes on the forward walk, which reads the same
+         * table): some walk it ends keeps a stale l. */
+        report(bwd_start_ran(seed_ok, seed_ok_bwd, BWTSEED_TEST_MIN_LEN),
+               "bwtSeed lockstep driver's right-to-left start ends some walks (a minSeedLen seed with a stale l)");
+        report(fmi->seed_jump_depth == 10 && !seed_ok_bwd.empty()
+                   && !same_smems_bwd(seed_bad_bwd, seed_ok_bwd, BWTSEED_TEST_MIN_LEN),
+               "bwtSeed lockstep driver's right-to-left start reads the depth-10 table");
+        report(same_smems_bwd(seed_ok, seed_ok_bwd, BWTSEED_TEST_MIN_LEN),
+               "bwtSeed lockstep driver: the right-to-left start gives the forward walk's seeds");
 
         set_jump_env("0");
         fmi->build_seed_jump_table(2);
         report(fmi->seed_jump == NULL && same_smems(run_smem_lockstep(fmi, R, 1), smem_ok)
                    && same_smems(run_bwtseed_lockstep(fmi, R, 1000), seed_ok),
                "BWA3_BWTSEED_JUMP=0: both lockstep drivers' output equals the table's");
+        g_bwtseed_bwd_start = 1;
+        report(same_smems(run_bwtseed_lockstep(fmi, R, 1000), seed_ok),
+               "BWA3_BWTSEED_JUMP=0: the right-to-left start (no table, so forward walks) equals the table's");
+        g_bwtseed_bwd_start = saved_bwd;
     } else {
         report(false, "lockstep drivers read the table: no index text");
     }

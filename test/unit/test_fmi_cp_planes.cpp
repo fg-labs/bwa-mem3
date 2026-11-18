@@ -734,9 +734,13 @@ char mutate_base(std::mt19937 &rng, char c) {
 // The lockstep widths and switch are process-wide: restored on every exit,
 // a failed REQUIRE's throw included.
 struct LockstepGlobals {
-    const int32_t smem = g_smem_lockstep_n, bwt = g_bwtseed_lockstep_n, on = g_bwtseed_lockstep;
+    const int32_t smem = g_smem_lockstep_n, bwt = g_bwtseed_lockstep_n, on = g_bwtseed_lockstep,
+                  bwd = g_bwtseed_bwd_start;
     LockstepGlobals() = default;
-    ~LockstepGlobals() { g_smem_lockstep_n = smem; g_bwtseed_lockstep_n = bwt; g_bwtseed_lockstep = on; }
+    ~LockstepGlobals() {
+        g_smem_lockstep_n = smem; g_bwtseed_lockstep_n = bwt; g_bwtseed_lockstep = on;
+        g_bwtseed_bwd_start = bwd;
+    }
     LockstepGlobals(const LockstepGlobals &) = delete;
     LockstepGlobals &operator=(const LockstepGlobals &) = delete;
 };
@@ -810,6 +814,9 @@ TEST_CASE("CP_OCC_PLANES: the seeding drivers give the same seeds on narrow and 
     // default layout's on the same index. The reference repeats a block with a
     // few diverged copies so that intervals hold many rows (the numPrev > 1
     // loops), and the reads are drawn from both strands with mismatches and Ns.
+    // The bwtSeed round runs walking forward only and with its walks'
+    // right-to-left start (g_bwtseed_bwd_start), whose k-only step has its
+    // own span-relative branch.
     std::mt19937 rng(20261121);
     const std::string block = bwa_tests::random_acgt(rng, 700);
     std::vector<bwa_tests::Contig> ref;
@@ -851,11 +858,14 @@ TEST_CASE("CP_OCC_PLANES: the seeding drivers give the same seeds on narrow and 
     SeedBatch b(reads);
     size_t n_seeds = 0;
     bool multi = false;
+    for (int32_t bwd : {0, 1})
     for (int32_t width : {1, 5, 16}) {
+        g_bwtseed_bwd_start = bwd;
         g_smem_lockstep_n = width;
         g_bwtseed_lockstep_n = width;
         g_bwtseed_lockstep = 1;
         for (int min_len : {1, 8, 19}) {
+            CAPTURE(bwd);
             CAPTURE(width);
             CAPTURE(min_len);
             const auto want = seed_rounds(*dflt, b, min_len, /*t=*/3, /*max_intv=*/20);

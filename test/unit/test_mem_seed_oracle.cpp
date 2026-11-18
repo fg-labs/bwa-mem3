@@ -465,13 +465,16 @@ struct Batch {
     int32_t size() const { return (int32_t)seqs.size(); }
 };
 
-// Restores the lockstep widths and the third-round switch on scope exit.
+// Restores the lockstep widths, the third-round switch and its walks'
+// right-to-left start on scope exit.
 struct LockstepGuard {
-    int32_t smem_n = g_smem_lockstep_n, bwt_n = g_bwtseed_lockstep_n, bwt_on = g_bwtseed_lockstep;
+    int32_t smem_n = g_smem_lockstep_n, bwt_n = g_bwtseed_lockstep_n, bwt_on = g_bwtseed_lockstep,
+            bwd = g_bwtseed_bwd_start;
     ~LockstepGuard() {
         g_smem_lockstep_n = smem_n;
         g_bwtseed_lockstep_n = bwt_n;
         g_bwtseed_lockstep = bwt_on;
+        g_bwtseed_bwd_start = bwd;
     }
 };
 
@@ -895,15 +898,40 @@ TEST_CASE("bwtSeedStrategyAllPosOneThread: round-3 seeds are the forward walk's 
         CAPTURE(c.max_intv);
         CAPTURE(c.min_len);
         CHECK(first_diff(run_round3(fmi, b, c.max_intv, c.min_len, false), want) == "");
-        for (int32_t w : widths(BWTSEED_LOCKSTEP_N_MAX)) {
-            CAPTURE(w);
-            g_bwtseed_lockstep_n = w;
-            const std::vector<Smem> got = run_round3(fmi, b, c.max_intv, c.min_len, true);
-            if (got != want) {
-                CHECK(first_diff(got, want) == "");
-                break;
+        // The lockstep driver walking forward only and with its walks'
+        // right-to-left start (g_bwtseed_bwd_start; the scalar driver ignores it).
+        for (int32_t bwd : {0, 1}) {
+            CAPTURE(bwd);
+            g_bwtseed_bwd_start = bwd;
+            for (int32_t w : widths(BWTSEED_LOCKSTEP_N_MAX)) {
+                CAPTURE(w);
+                g_bwtseed_lockstep_n = w;
+                const std::vector<Smem> got = run_round3(fmi, b, c.max_intv, c.min_len, true);
+                if (got != want) {
+                    CHECK(first_diff(got, want) == "");
+                    break;
+                }
             }
         }
+    }
+    // The right-to-left start ran (the fixture's index has a seed jump table): a
+    // walk it ends keeps its first base's l, so some minSeedLen seed's l differs
+    // from the forward walk's. Otherwise the bwd = 1 leg checked forward walks.
+    {
+        const int32_t nr = b.size(), min_len = 20;
+        std::vector<int32_t> mi((size_t)nr, 20);
+        std::vector<SMEM> fwd((size_t)nr * (size_t)b.max_len + 1), bwd(fwd.size());
+        g_bwtseed_bwd_start = 0;
+        const int64_t nf = fmi->bwtSeedStrategyAllPosOneThread_lockstep(b.enc.data(), mi.data(), nr, b.seqs.data(),
+                                                                        b.cum.data(), min_len, fwd.data(), b.max_len);
+        g_bwtseed_bwd_start = 1;
+        const int64_t nb = fmi->bwtSeedStrategyAllPosOneThread_lockstep(b.enc.data(), mi.data(), nr, b.seqs.data(),
+                                                                        b.cum.data(), min_len, bwd.data(), b.max_len);
+        REQUIRE(nf == nb);
+        int64_t stale = 0;
+        for (int64_t i = 0; i < nf; ++i)
+            stale += bwd[(size_t)i].n - bwd[(size_t)i].m + 1 == (uint32_t)min_len && bwd[(size_t)i].l != fwd[(size_t)i].l;
+        CHECK(stale > 0);
     }
 }
 
@@ -961,7 +989,11 @@ TEST_CASE("mem_collect_smem: the three rounds sorted equal the oracle under -k -
         g_smem_lockstep_n = guard.smem_n;
         g_bwtseed_lockstep_n = guard.bwt_n;
         g_bwtseed_lockstep = 1;
-        CHECK(first_diff(run_collect(fmi, b, opt.get()), want) == "");
+        for (int32_t bwd : {0, 1}) {   // the lockstep round 3 with and without its right-to-left start
+            CAPTURE(bwd);
+            g_bwtseed_bwd_start = bwd;
+            CHECK(first_diff(run_collect(fmi, b, opt.get()), want) == "");
+        }
         g_bwtseed_lockstep = 0;
         CHECK(first_diff(run_collect(fmi, b, opt.get()), want) == "");
     }

@@ -6,10 +6,10 @@
 # test/tools/mem_synth_ref.c lists its contigs and planted repeats), and of the
 # seeding knobs that promise identical output reaching the code they tune. The
 # seeding functions themselves are checked against a brute-force suffix array
-# in test/unit/test_mem_seed_oracle.cpp; --ks-dedup, BWA3_KS_DEDUP and
-# BWA3_BWTSEED_LOCKSTEP are covered by ks_dedup_byte_identity.sh and
-# bwtseed_lockstep_driver_identity.sh, re-sa by test/resa_byte_identity_test.sh,
-# and -t by thread_determinism.sh.
+# in test/unit/test_mem_seed_oracle.cpp; --ks-dedup, BWA3_KS_DEDUP,
+# BWA3_BWTSEED_LOCKSTEP and BWA3_BWTSEED_BWD_START are covered by
+# ks_dedup_byte_identity.sh and bwtseed_lockstep_driver_identity.sh, re-sa by
+# test/resa_byte_identity_test.sh, and -t by thread_determinism.sh.
 #
 # Checks under each SIMD tier this host can run (mem_cli_tiers), whose SAM of
 # the hand reads must also be byte-identical across tiers:
