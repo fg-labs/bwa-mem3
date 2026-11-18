@@ -13,7 +13,8 @@
 // ownership contract (the caller's anchor, which the pair path still reads as
 // the other end's mate, is left untouched) and the guard: an anchor that is
 // not the conversion of its region, such as the mate's or a tied region's,
-// must be a fatal error instead of being emitted.
+// must be rejected by mem_aln_is_conversion_of, and is a fatal error instead
+// of being emitted in a BWA_MEM3_DEBUG_ANCHOR_CHECK build.
 
 #include "doctest/doctest.h"
 #include "run_in_child.h"
@@ -164,6 +165,18 @@ mem_aln_t make_mate(uint32_t *cigar) {
 
 using bwa_tests::run_in_child;   // forked death-test harness (run_in_child.h)
 
+/* mem_reg2sam_anchored runs the anchor check only in a BWA_MEM3_DEBUG_ANCHOR_CHECK
+ * build. Elsewhere, fail here the way that check would, so the death tests below
+ * pin mem_aln_is_conversion_of in every build and the guard itself in that one. */
+void anchored_or_reject(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                        bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
+                        int anchor_k, const mem_aln_t *anchor) {
+#ifndef BWA_MEM3_DEBUG_ANCHOR_CHECK
+    if (!mem_aln_is_conversion_of(opt, bns, anchor, &a->a[anchor_k])) exit(EXIT_FAILURE);
+#endif
+    mem_reg2sam_anchored(opt, bns, pac, s, a, extra_flag, m, anchor_k, anchor);
+}
+
 /* The guard fails through err_fatal, which exits with EXIT_FAILURE; a signal
  * (a crash or a failed assert) is not the guard firing. */
 bool exited_via_err_fatal(int status) {
@@ -190,7 +203,7 @@ void emit_tied_regions(int anchor_k, int converted_k) {
     a.n = a.m = 2;
     a.a = regs;
     mem_aln_t anchor = convert(opt, fx, read, &a.a[converted_k]);
-    mem_reg2sam_anchored(opt, fx.orig_bns, fx.orig_pac, &read.s, &a, 0, NULL, anchor_k, &anchor);
+    anchored_or_reject(opt, fx.orig_bns, fx.orig_pac, &read.s, &a, 0, NULL, anchor_k, &anchor);
     free(read.s.sam);
     free(anchor.cigar);
     free(opt);
@@ -212,7 +225,7 @@ void anchor_wrong_source() {
     a.a = &reg;
     auto anchor = convert(opt, fx, read, &reg);
     anchor.alt_source_rid_plus1 = 1; // the region was not lifted
-    mem_reg2sam_anchored(opt, fx.orig_bns, fx.orig_pac, &read.s, &a, 0, NULL, 0, &anchor);
+    anchored_or_reject(opt, fx.orig_bns, fx.orig_pac, &read.s, &a, 0, NULL, 0, &anchor);
     free(read.s.sam);
     free(anchor.cigar);
     free(opt);
@@ -235,7 +248,7 @@ void anchor_the_mate() {
     a0.n = a0.m = 1;
     a0.a = &reg0;
     mem_aln_t mate = convert(opt, fx, end1, &reg1);
-    mem_reg2sam_anchored(opt, fx.orig_bns, fx.orig_pac, &end0.s, &a0, 0x41, &mate, 0, &mate);
+    anchored_or_reject(opt, fx.orig_bns, fx.orig_pac, &end0.s, &a0, 0x41, &mate, 0, &mate);
     free(end0.s.sam);
     free(mate.cigar);
     free(opt);

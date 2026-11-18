@@ -6700,8 +6700,10 @@ void mem_reorder_primary5(int T, mem_alnreg_v *a)
  * Every field mem_reg2aln copies or derives from the region alone must match,
  * and the position must fall inside the region's reference span (mem_reg2aln
  * moves it past a leading deletion, which stays inside that span). Only the
- * CIGAR, NM and MD, which need the alignment itself, go unchecked. */
-static int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
+ * CIGAR, NM and MD, which need the alignment itself, go unchecked.
+ * mem_reg2sam_anchored calls it only under BWA_MEM3_DEBUG_ANCHOR_CHECK; it is
+ * built in every configuration so the unit tests can check it directly. */
+int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
                                     const mem_aln_t *anchor, const mem_alnreg_t *p)
 {
     int is_rev;
@@ -6824,8 +6826,9 @@ void mem_reg2sam(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
  * emitted (anchor NULL or anchor_k < 0: none). mem_reg2aln is deterministic,
  * so the output is unchanged. The record borrows the anchor's CIGAR buffer rather than copying
  * it: the caller still owns `anchor` (and may keep reading it), so that entry
- * is not freed here. An anchor that fails mem_aln_is_conversion_of is a fatal
- * error (err_fatal) rather than emitting another region's alignment. */
+ * is not freed here. Under BWA_MEM3_DEBUG_ANCHOR_CHECK an anchor that fails
+ * mem_aln_is_conversion_of is a fatal error (err_fatal) rather than emitting
+ * another region's alignment. */
 void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                           bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
                           int anchor_k, const mem_aln_t *anchor,
@@ -6852,6 +6855,12 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
         q = kv_pushp(mem_aln_t, aa);
 
         if (anchor && k == anchor_k) {
+#ifdef BWA_MEM3_DEBUG_ANCHOR_CHECK
+            /* Every caller passes the conversion of a->a[anchor_k] it has just made
+             * (mem_pe_emit's no-pair block), so this holds by construction. The check
+             * recomputes the region's depos and MAPQ for every anchored record, so it
+             * is opt-in, like the other BWA_MEM3_DEBUG_* cross-checks; CI's debug-macro
+             * build keeps it running over the test suite. */
             /* Quiet: a pending csub read here is not one the emit makes (the anchor's own
              * conversion already noted it), so it must not add to the lazy redo set. */
             g_mem_csub_quiet++;
@@ -6862,6 +6871,7 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
                           "the conversion of region %d (rid %d, rb %ld, re %ld, score %d) of read \"%s\"",
                           anchor->rid, (long)anchor->pos, anchor->is_rev ? "reverse" : "forward",
                           anchor->score, k, p->rid, (long)p->rb, (long)p->re, p->score, s->name);
+#endif
             *q = *anchor;
             borrowed = aa.n - 1;
         } else {

@@ -1017,12 +1017,22 @@ void mem_reg2sam(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                  bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
                  const mem_alnreg_t *oa = NULL, int64_t id = -1,
                  const mem_alnreg_v *alt_src = NULL);
+/* Whether `anchor` can be mem_reg2aln's unmodified conversion of region `p`
+ * (the anchored-record check; see bwamem.cpp). Exported for the unit tests: the
+ * aligner calls it only under BWA_MEM3_DEBUG_ANCHOR_CHECK. */
+int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
+                             const mem_aln_t *anchor, const mem_alnreg_t *p);
 /* mem_reg2sam that reuses `anchor`, the caller's unmodified mem_reg2aln of
  * a->a[anchor_k], instead of converting that region again (anchor NULL or
  * anchor_k < 0: none). The caller keeps ownership of `anchor`, whose CIGAR
- * buffer must stay valid for the call. If region anchor_k is emitted, an anchor
- * whose contig, position, strand, flag, MAPQ, scores, ALT fields or methylation
- * hypothesis disagree with that region is a fatal error (err_fatal).
+ * buffer must stay valid for the call. The caller must pass mem_reg2aln's
+ * unmodified conversion of a->a[anchor_k]: under BWA_MEM3_DEBUG_ANCHOR_CHECK,
+ * if region anchor_k is emitted, an anchor whose contig, position, strand, flag,
+ * MAPQ, scores, ALT fields or methylation hypothesis disagree with that region
+ * is a fatal error (err_fatal); other builds do not check, and a wrong anchor
+ * there emits another region's alignment without a diagnostic. So every new
+ * caller of the anchored path must be covered by the BWA_MEM3_DEBUG_ANCHOR_CHECK
+ * build (CI's debug-macro job runs the test suite with it).
  * placement_matched, when supplied, is parallel to a: count unmatched emitted
  * nonsecondary records only after uncapped MAPQ passes the existing ceilings.
  * Selection helpers never count emissions; other callers leave it NULL. */

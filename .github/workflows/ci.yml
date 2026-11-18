@@ -64,7 +64,7 @@ env:
   # inline in the step so warm-caches compiles the identical configuration for
   # the compiler cache; test/regression/debug_macro_flag_lint.sh keeps this one
   # list and the macros in src/ in step.
-  DEBUG_MACRO_EXTRA_CXXFLAGS: "-DBWA_MEM3_DEBUG_CHN_FLT_XCHECK -DBWA_MEM3_DEBUG_RID_CHECK -DBWA_MEM3_DEBUG_UNGAPPED_XCHECK -DBSW8_ASSERT_ENVELOPE -DBWA_MEM3_DEBUG_POISON -DBWAMEM3_UGP_PROFILE=1 -DBWA_MEM3_DEBUG_RESCUE_STATS -DBWA_MEM3_DEBUG_SRTGG_TINY -DBWA_MEM3_DEBUG_P3_XCHECK -DBWA_MEM3_DEBUG_RESCUE_SKIP_XCHECK -DBWA_MEM3_DEBUG_RIGHT_H0_XCHECK -DBWA_MEM3_DEBUG_CP_CGT_RUNTIME -DBWA_MEM3_DEBUG_S1_EXIT_STATS"
+  DEBUG_MACRO_EXTRA_CXXFLAGS: "-DBWA_MEM3_DEBUG_CHN_FLT_XCHECK -DBWA_MEM3_DEBUG_RID_CHECK -DBWA_MEM3_DEBUG_UNGAPPED_XCHECK -DBSW8_ASSERT_ENVELOPE -DBWA_MEM3_DEBUG_POISON -DBWAMEM3_UGP_PROFILE=1 -DBWA_MEM3_DEBUG_RESCUE_STATS -DBWA_MEM3_DEBUG_SRTGG_TINY -DBWA_MEM3_DEBUG_P3_XCHECK -DBWA_MEM3_DEBUG_RESCUE_SKIP_XCHECK -DBWA_MEM3_DEBUG_RIGHT_H0_XCHECK -DBWA_MEM3_DEBUG_ANCHOR_CHECK -DBWA_MEM3_DEBUG_CP_CGT_RUNTIME -DBWA_MEM3_DEBUG_S1_EXIT_STATS"
 
 jobs:
   # Source-only lint; no toolchain, no build. Kept as its own job so the
@@ -2881,6 +2881,15 @@ jobs:
           (cd test && ./bwtseed_lockstep_parity_test "$s1_ref")
           rm -f test/smem_lockstep_parity_test test/smem_lockstep_parity_test.o \
             test/bwtseed_lockstep_parity_test test/bwtseed_lockstep_parity_test.o
+          # BWA_MEM3_DEBUG_ANCHOR_CHECK turns on mem_reg2sam_anchored's own check
+          # of its anchor. Build the unit tests against this libbwa.a with the
+          # same flags and run the anchored-record cases, so the death test that
+          # a mismatched anchor is fatal fails through that check (other builds
+          # stand in for it in the test). Cleaned afterwards, as above.
+          CXXFLAGS="-std=c++11 -O2 -fopenmp -mavx2 $DEBUG_MACRO_EXTRA_CXXFLAGS" \
+            make -C test -j"$(nproc)" CXX=clang++-19 unit
+          ./test/bwa_mem3_tests_unit -tc='reg2sam_anchored*'
+          make -C test clean
 
       - name: SIMD floor enforcement (TESTING_BUILD, injected below-floor tier)
         # What happens when the binary lands on a host older than the floor it
