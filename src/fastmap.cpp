@@ -343,9 +343,9 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
      * in the item before returning, so both buffers are dead the moment a work
      * item ends and a thread can reuse its own window for the next item.
      *
-     * kt_for dispatches items of at most BATCH_SIZE reads and never hands the
-     * same tid to two concurrent invocations, so nthreads windows of BATCH_SIZE
-     * entries each is exactly sufficient.
+     * kt_for dispatches align items of at most xbatch_ext * BATCH_SIZE reads and
+     * never hands the same tid to two concurrent invocations, so nthreads windows
+     * of xbatch_ext * BATCH_SIZE entries each are exactly sufficient (see below).
      *
      * At -t 64 and the default -K this takes seed_scratch from 13.1 GB to 67 MB
      * and chain_scratch from 204.8 MB to 1.0 MB. The old sizing came off the
@@ -361,8 +361,13 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
      * apply to them: that exists so an nreads-shaped buffer is not sized before
      * the read count is known, and neither of these is nreads-shaped any more.
      * They are allocated unconditionally, and the reallocation in kt_pipeline
-     * step 1 correspondingly regrows only regs. */
-    const int64_t scratch_reads = (int64_t) nthreads * BATCH_SIZE;
+     * step 1 correspondingly regrows only regs.
+     *
+     * Under cross-item extension pooling (XBATCH_MAX in macro.h) an align item
+     * is up to xbatch_ext blocks of BATCH_SIZE reads, each seeded into its own
+     * BATCH_SIZE seed window, so each thread owns xbatch_ext windows. */
+    w.xbatch_ext = mem_xbatch_ext();
+    const int64_t scratch_reads = (int64_t) nthreads * BATCH_SIZE * w.xbatch_ext;
     w.chain_scratch = (mem_chain_v*) malloc (scratch_reads * sizeof(mem_chain_v));
     w.seed_scratch  = (mem_seed_t *) calloc(scratch_reads * AVG_SEEDS_PER_READ,
                                             sizeof(mem_seed_t));
@@ -370,7 +375,7 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
     xassert(w.seed_scratch  != NULL, "out of memory: w.seed_scratch");
     xassert(w.chain_scratch != NULL, "out of memory: w.chain_scratch");
 
-    /* Size of ONE thread's seed window. */
+    /* Size of ONE seed window (one block of BATCH_SIZE reads). */
     w.seed_scratch_size = BATCH_SIZE * AVG_SEEDS_PER_READ;
 
     /*** printing ***/
@@ -452,8 +457,8 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
     // SMEM buffers (matchArray / min_intv_ar / query_pos_ar / enc_qdb / rid)
     // and the lockstep-batch slot buffers are sized from the observed max
     // read length on each batch in mem_collect_smem; they're NULL here and
-    // grow on first use. `lim` is still a fixed BATCH_SIZE+32 allocation
-    // because its size does not depend on read length.
+    // grow on first use. `lim` is still a fixed allocation (BATCH_SIZE *
+    // xbatch_ext + 32) because its size does not depend on read length.
     for (int l=0; l<nthreads; l++)
     {
         w.mmc.wsize_mem[l]     = 0;
@@ -465,8 +470,9 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
         w.mmc.query_pos_ar[l]  = NULL;
         w.mmc.enc_qdb[l]       = NULL;
         w.mmc.rid[l]           = NULL;
-        w.mmc.lim[l]           = (int32_t *) _mm_malloc((BATCH_SIZE + 32) * sizeof(int32_t), 64);
-
+        /* Indexed by the extension's read slot, so sized for a whole align item. */
+        w.mmc.lim[l]           = (int32_t *) _mm_malloc(((int64_t) BATCH_SIZE * w.xbatch_ext + 32) * sizeof(int32_t), 64);
+        xassert(w.mmc.lim[l] != NULL, "out of memory: w.mmc.lim[l]");
         w.mmc.lockstep_prev[l]      = NULL;
         w.mmc.lockstep_match_buf[l] = NULL;
         w.mmc.lockstep_buf_cap[l]   = 0;
@@ -479,9 +485,9 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
         w.mmc.smem_sort_scratch[l].pairsCap = 0;
     }
 
-    allocMem = nthreads * (BATCH_SIZE + 32) * sizeof(int32_t);
+    allocMem = nthreads * ((int64_t) BATCH_SIZE * w.xbatch_ext + 32) * sizeof(int32_t);
     fprintf(stderr, "3. Memory pre-allocation for BWT (lazy SMEM buffers, %ld B fixed): %0.4lf MB\n",
-            (long)(nthreads * (BATCH_SIZE + 32) * sizeof(int32_t)), allocMem/1e6);
+            (long) allocMem, allocMem/1e6);
     fprintf(stderr, "------------------------------------------\n");
 }
 
@@ -1059,7 +1065,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * zeroing, and why dropping the whole-array calloc is output-neutral.
          *
          * Only regs is sized by the read count. chain_scratch/seed_scratch are
-         * per-thread windows sized by nthreads * BATCH_SIZE and are unaffected
+         * per-thread windows sized by nthreads * BATCH_SIZE * xbatch_ext, unaffected
          * by how many reads a chunk turns out to hold. */
         int32_t regs_want = aux->cohort_n + ret->n_seqs;
         if (w.nreads < regs_want)
@@ -1091,7 +1097,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         }
 
         /* The per-thread chaining scratch must never be resized per chunk: it is
-         * sized from nthreads * BATCH_SIZE in worker_alloc and indexed by tid, so
+         * sized from nthreads * BATCH_SIZE * xbatch_ext (worker_alloc), indexed by tid, so
          * an nreads-shaped reallocation here would give back the memory this
          * sizing reclaimed, and a SMALLER one would hand two threads overlapping
          * windows.
