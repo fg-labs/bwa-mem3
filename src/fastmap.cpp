@@ -3279,7 +3279,7 @@ int main_mem(int argc, char *argv[])
                 __func__, opt->n_threads, MAX_THREADS, MAX_THREADS);
         opt->n_threads = MAX_THREADS;
     }
-    mem_dedup_configure(dedup_mode_arg);   /* --dedup CLI > env BWAMEM3_DEDUP > default 'auto'; fatal on bad value */
+    mem_dedup_configure(dedup_mode_arg);   /* --dedup CLI (fatal on bad value) > env BWAMEM3_DEDUP (warns on bad value) > default 'auto' */
     mem_dedup_reads_configure(dedup_reads_mode_arg); /* --dedup-reads CLI > env BWAMEM3_DEDUP_READS > default 'auto'; fatal on bad value */
     ks_dedup_configure(ks_dedup_mode_arg);           /* --ks-dedup CLI > env BWA3_KS_DEDUP > default 'auto'; fatal on bad value */
     /* A stray word on the command line slides silently into a positional slot.

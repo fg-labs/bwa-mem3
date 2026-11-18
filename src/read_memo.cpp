@@ -68,7 +68,7 @@ void mem_dedup_reads_configure(const char *mode_arg)
 {
     /* A non-empty --dedup-reads wins outright; otherwise consult the env,
      * distinguishing "unset" (default) from "set but empty" (fatal). An empty CLI
-     * value is rejected by the getopt handler. Mirrors mem_dedup_configure. */
+     * value is rejected by the getopt handler. Unlike BWAMEM3_DEDUP, which warns. */
     if (mode_arg && *mode_arg) {
         const int v = readmemo_parse_mode(mode_arg);
         if (v < 0) { fprintf(stderr, "ERROR: --dedup-reads: expected off|on|auto, got '%s'\n", mode_arg); exit(1); }

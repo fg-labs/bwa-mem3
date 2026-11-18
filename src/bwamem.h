@@ -917,7 +917,8 @@ void mem_opt_apply_meth_defaults(mem_opt_t *opt, const mem_opt_t *opt0);
  * and reprobe are expert-only, resolved from env (BWAMEM3_DEDUP_Z default 2.0,
  * BWAMEM3_DEDUP_REPROBE default 12000000) -- no CLI flag, matching the house
  * style for BWAMEM3_* tuning knobs. Must be called before the first alignment
- * batch; invalid values are fatal. CLI(mode) > env > default. */
+ * batch. A bad --dedup, BWAMEM3_DEDUP_Z or BWAMEM3_DEDUP_REPROBE is fatal; a bad
+ * or empty BWAMEM3_DEDUP warns and the default applies. CLI(mode) > env > default. */
 void mem_dedup_configure(const char *mode_arg);
 
 // Skip-short-seed extension filter: drop seeds shorter than min_ext_len from a
