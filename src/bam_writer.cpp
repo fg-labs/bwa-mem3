@@ -454,13 +454,13 @@ int mem_aln_to_bam(struct bam1_t *b,
             size_t max_sa_len = 0;
             for (int i = 0; i < n_alns; ++i) {
                 if (i == which || (list[i].flag & 0x100)) continue;
-                max_sa_len += strlen(bns->anns[list[i].rid].name) + (size_t)list[i].n_cigar * 12 + 64;
+                max_sa_len += bns_name_len(bns, list[i].rid) + (size_t)list[i].n_cigar * 12 + 64;
             }
             if (ks_resize(sa, max_sa_len + 1) < 0) return -1;
             for (int i = 0; i < n_alns; ++i) {
                 const mem_aln_t *r = &list[i];
                 if (i == which || (r->flag & 0x100)) continue;
-                kputs(bns->anns[r->rid].name, sa); kputc(',', sa);
+                kputsn(bns->anns[r->rid].name, (int)bns_name_len(bns, r->rid), sa); kputc(',', sa);
                 kputl(r->pos + 1, sa); kputc(',', sa);
                 kputc("+-"[r->is_rev], sa); kputc(',', sa);
                 for (int k = 0; k < r->n_cigar; ++k) {
@@ -485,7 +485,7 @@ int mem_aln_to_bam(struct bam1_t *b,
     }
     if (p.alt_source_rid_plus1 > 0 && !(flag16 & BAM_FUNMAP)) {
         const char *source = bns->anns[p.alt_source_rid_plus1 - 1].name;
-        if (bam_aux_append(b, "XL", 'Z', (int) strlen(source) + 1, (const uint8_t *) source) < 0) return -1;
+        if (bam_aux_append(b, "XL", 'Z', (int) bns_name_len(bns, p.alt_source_rid_plus1 - 1) + 1, (const uint8_t *) source) < 0) return -1;
     }
     if (p.OA != NULL) {   /* --alt-project primary: a demoted read's ALT hit */
         if (bam_aux_append(b, "OA", 'Z', (int) strlen(p.OA) + 1, (const uint8_t *) p.OA) < 0) return -1;

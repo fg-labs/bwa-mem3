@@ -6759,7 +6759,7 @@ void mem_aln_oa_string(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t 
      * 10 digits and its letter), or '*', plus the NUL and one more byte, since
      * an append grows when the result would exactly fill the buffer. The appends
      * below then never grow. */
-    const size_t name_len = strlen(bns->anns[o.rid].name);
+    const size_t name_len = bns_name_len(bns, o.rid);
     const size_t need = out->l + name_len + 6 + 20 + 1 + 11 + 11 + (size_t) o.n_cigar * 11 + 1 + 2;
     if (need > out->m) {
         char *grown = (char *) realloc(out->s, need);
@@ -7026,16 +7026,16 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
         md_len = strlen((const char*)(p->cigar + p->n_cigar));
     /* RNAME/RNEXT contig names can be very long (T2T-style assemblies).
      * Mate CIGAR (MC:Z) under V17 is also written via add_cigar(). */
-    size_t rname_len = (p->rid >= 0) ? strlen(bns->anns[p->rid].name) : 1;
+    size_t rname_len = (p->rid >= 0) ? bns_name_len(bns, p->rid) : 1;
     size_t rnext_len = (m && m->rid >= 0 && m->rid != p->rid)
-                       ? strlen(bns->anns[m->rid].name) : 1;
+                       ? bns_name_len(bns, m->rid) : 1;
     {
         size_t comm_len = s->comment ? strlen(s->comment) : 0;
         size_t anno_len = ((opt->flag & MEM_F_REF_HDR) && p->rid >= 0
                            && bns->anns[p->rid].anno && bns->anns[p->rid].anno[0])
                           ? strlen(bns->anns[p->rid].anno) : 0;
         size_t xl_len = p->alt_source_rid_plus1 > 0 && !(p->flag & 4)
-                      ? strlen(bns->anns[p->alt_source_rid_plus1 - 1].name) + 6 : 0;
+                      ? bns_name_len(bns, p->alt_source_rid_plus1 - 1) + 6 : 0;
         size_t oa_len = p->OA ? strlen(p->OA) + 6 : 0;
         size_t xa_len   = p->XA ? strlen(p->XA) : 0;
         size_t rg_len   = bwa_rg_id[0] ? strlen(bwa_rg_id) : 0;
@@ -7047,7 +7047,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
         size_t sa_need = 16;
         for (int j = 0; j < n; ++j) {
             if (j == which || (list[j].flag&0x100)) continue;
-            sa_need += strlen(bns->anns[list[j].rid].name) + 32 + list[j].n_cigar * 16;
+            sa_need += bns_name_len(bns, list[j].rid) + 32 + list[j].n_cigar * 16;
         }
         size_t need = (size_t)l_name
                     + (size_t)s->l_seq * 2     /* SEQ + QUAL */
@@ -7157,7 +7157,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
                 const mem_aln_t *r = &list[i];
                 int k;
                 if (i == which || (r->flag&0x100)) continue;
-                kputs_u(bns->anns[r->rid].name, str); kputc_u(',', str);
+                kputsn_u(bns->anns[r->rid].name, (int)bns_name_len(bns, r->rid), str); kputc_u(',', str);
                 kputl_u(r->pos+1, str); kputc_u(',', str);
                 kputc_u("+-"[r->is_rev], str); kputc_u(',', str);
                 for (k = 0; k < r->n_cigar; ++k) {
@@ -7182,7 +7182,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
     /* -u adds each hit's score and MAPQ to the list and, as in bwa, names it XB. */
     if (p->alt_source_rid_plus1 > 0 && !(p->flag & 4)) {
         kputsn_u("\tXL:Z:", 6, str);
-        kputs_u(bns->anns[p->alt_source_rid_plus1 - 1].name, str);
+        kputsn_u(bns->anns[p->alt_source_rid_plus1 - 1].name, (int)bns_name_len(bns, p->alt_source_rid_plus1 - 1), str);
     }
     if (p->OA) { kputsn_u("\tOA:Z:", 6, str); kputs_u(p->OA, str); }
     if (p->XA) { kputsn_u((opt->flag & MEM_F_XB)? "\tXB:Z:" : "\tXA:Z:", 6, str); kputs_u(p->XA, str); }

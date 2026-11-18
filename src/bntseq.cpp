@@ -551,7 +551,12 @@ int bwa_fa2pac(int argc, char *argv[])
  *
  * The table carries one extra trailing entry past the last in-range bucket so
  * that bns_pos2rid can always read bucket[b + 1]; that pair brackets the answer
- * and is what bounds the lookup (see bns_pos2rid). */
+ * and is what bounds the lookup (see bns_pos2rid).
+ *
+ * The same allocation then holds each contig's name length (bns_name_len), so
+ * the emitters copy a name with its known length instead of measuring it per
+ * record. It shares the table's lifetime: never staged into shm, rebuilt on
+ * attach once anns[] names are in place. */
 void bns_build_pos2rid(bntseq_t *bns)
 {
 	int64_t n_buckets, b;
@@ -559,13 +564,21 @@ void bns_build_pos2rid(bntseq_t *bns)
 	if (bns == NULL || bns->pos2rid_bucket != NULL) return; // NULL or already built
 	if (bns->l_pac <= 0 || bns->n_seqs <= 0) return;        // leave NULL: fall back to binary search
 	n_buckets = (bns->l_pac >> BNS_POS2RID_SHIFT) + 1;
-	bns->pos2rid_bucket = (int32_t*)calloc((size_t)n_buckets + 1, sizeof(int32_t));
+	bns->pos2rid_bucket = (int32_t*)calloc((size_t)n_buckets + 1 + (size_t)bns->n_seqs, sizeof(int32_t));
 	if (bns->pos2rid_bucket == NULL) return;                // OOM: fall back to binary search
 	rid = 0;
 	for (b = 0; b <= n_buckets; ++b) { // <=: fill the trailing bracket entry too
 		int64_t pos = b << BNS_POS2RID_SHIFT;
 		while (rid + 1 < bns->n_seqs && bns->anns[rid + 1].offset <= pos) ++rid;
 		bns->pos2rid_bucket[b] = rid;
+	}
+	{ // the name lengths, after the bucket table (bns_name_len)
+		int32_t *name_len = bns->pos2rid_bucket + n_buckets + 1;
+		for (rid = 0; rid < bns->n_seqs; ++rid) {
+			const char *name = bns->anns[rid].name; // NULL only in table-only test fakes
+			const size_t l = name != NULL ? strlen(name) : (size_t)INT32_MAX + 1;
+			name_len[rid] = l <= (size_t)INT32_MAX ? (int32_t)l : -1; // -1: measure at the call
+		}
 	}
 }
 

@@ -190,7 +190,7 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
 			} else t = mem_reg2aln(opt, bns, pac, l_query, query, p, meth_orig_query, /*want_md=*/0);
 		}
 		str.l = 0;
-		kputs(bns->anns[t.rid].name, &str);
+		kputsn(bns->anns[t.rid].name, (int)bns_name_len(bns, t.rid), &str);
 		kputc(',', &str); kputc("+-"[t.is_rev], &str); kputl(t.pos + 1, &str);
 		kputc(',', &str);
 		//{ //deb block

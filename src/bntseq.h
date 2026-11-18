@@ -31,6 +31,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <zlib.h>
 
 #ifndef BWA_UBYTE
@@ -177,6 +178,16 @@ extern "C" {
 	 * transparently falls back to the exact binary search). */
 	void bns_build_pos2rid(bntseq_t *bns);
 	int bns_cnt_ambi(const bntseq_t *bns, int64_t pos_f, int len, int *ref_id);
+	/* strlen(bns->anns[rid].name), read from the copy bns_build_pos2rid keeps
+	 * after its bucket table; measured here when that table was not built. */
+	static inline size_t bns_name_len(const bntseq_t *bns, int rid)
+	{
+		if (bns->pos2rid_bucket != NULL) {
+			const int32_t l = bns->pos2rid_bucket[(bns->l_pac >> BNS_POS2RID_SHIFT) + 2 + rid];
+			if (l >= 0) return (size_t)l;
+		}
+		return strlen(bns->anns[rid].name);
+	}
 	/* Iterate over the bns->ambs intervals overlapping [pos_f, pos_f + len),
 	 * in sorted (offset) order. `fn` receives the half-open interval
 	 * [amb_st, amb_en) clipped to [pos_f, pos_f + len) plus the caller
