@@ -461,6 +461,53 @@ peak RSS rose by 26 MB to 44 MB (paired median), in line with the table's size.
 |---|---|
 | `BWA3_BWTSEED_JUMP=<n>` | Table depth, for all three seeding passes (the first- and second-pass SMEM walks and the third-pass bwtSeed walks): `0` builds no table (every walk steps from its first base), `2`–`12` sets the depth (2 MB at 8, 33.6 MB at 10, 134 MB at 11, 537 MB at 12; default 10). An unset or empty value (`BWA3_BWTSEED_JUMP=`) silently keeps the default; any other value is reported to stderr and the default used. The depth cannot change output by design: the table only replaces a walk's first steps with a lookup of the interval those same steps reach (each entry is built with the walk's own forward step), so the walk resumes from the same interval and takes the same exits. Whole-aligner output was measured byte-identical only between the default depth and no table (the WGS runs above). At every accepted value (`0` and each of `2`–`12`), `test/run_unit_tests.sh` runs the two lockstep parity tests (`smem_lockstep_parity_test`, `bwtseed_lockstep_parity_test`) on the checked-in reference fixture and requires every case, each comparing the table-reading lockstep driver with the scalar driver field by field, to pass with the same per-case seed and SMEM counts as at the default depth; `seed_jump_table_test` checks every table entry against the stepped walk at depths 2–5 and 10. CI runs that harness on Linux x86-64 (AVX2 build), Linux arm64 and macOS arm64 (NEON). |
 
+## Unique-match text compare under `--meth` ([PR #842](https://github.com/fg-labs/bwa-mem3/pull/842))
+
+When an SMEM forward walk is left with a single match (an interval of size 1),
+the lockstep driver finds the match's text position and compares the rest of the
+read with the reference text directly, instead of stepping the FM index one base
+at a time. That compare reads the index's packed reference (pac). `--meth`
+seeds against the converted seed index (`<prefix>.meth.*`) but does not load
+the seed pac (about 1.6 GB on hg38), so until now every `--meth` walk stepped
+the FM index to its end.
+
+`--meth` now reads the seed text through the original reference's pac, which it
+loads for extension anyway: seed contig 2i (`r`) is original contig i with every
+G as A, and contig 2i + 1 (`f`) the same contig with every C as T, at the same
+offsets. A compare uses a 4-bases-per-byte table with the conversion applied,
+and on the reverse-complement half the complement in reverse order. The seed
+index's ambiguous runs (N and other IUPAC codes) hold random bases that differ
+from the original pac's, so a compare that reaches one goes back to stepping the
+FM index from where the walk left off. The added memory is a table of the seed
+text's segments (one per contig copy, split at its ambiguous runs; on hg38's
+3,366 contigs and 1,186 ambiguous runs, at most about 11,500 segments of 17
+bytes, under 0.4 MB with the vectors' spare capacity). The walks end where they
+ended before and keep the same matches, so output is expected to be
+byte-identical.
+
+This needs the original reference and the seed index to describe the same
+sequence, as `index --meth` builds them from one FASTA. At load, the contigs
+(names, lengths, offsets) and the ambiguous runs of the two must line up: the
+seed index's runs, mapped back onto each original contig from both copies, must
+cover exactly the positions of the original's. Otherwise the compare stays off
+and `mem` says why at the default verbosity
+(`[W::main_mem] --meth seed text compare off: …`), with the same output. This
+catches an original rebuilt with its N runs moved, and a contig that starts
+with a NUL byte, which the `.amb` bookkeeping does not record as an ambiguous
+base; it does not detect base edits outside the ambiguous runs.
+
+[PENDING: `mem --meth` CPU, wall and peak RSS on a 5M-pair EM-seq slice against
+the hg38 `--meth` index, paired and single-end, compare on and off, on each
+measured host.]
+
+Without `--meth` the walk's code is unchanged: the `--meth` path runs its own
+instantiation of the lockstep driver, and the plain path only gains a check,
+once per driver call, of whether that table is set.
+
+| Variable | Effect |
+|---|---|
+| `BWA3_METH_S1_TEXT=0\|1` | Under `--meth`, `1` (default) lets the unique-match text compare read the seed text through the original reference's pac; `0` steps every walk through the FM index, as before. An unset or empty value keeps the default silently; any other value is reported (`[W::bwa-mem3] ignoring BWA3_METH_S1_TEXT=… (expected 0 or 1)`) and the default applies. It only chooses between exact paths, so output is the same either way by design; `test/regression/meth_s1_text_identity.sh` compares the two byte for byte (also with a stale original, where the compare must turn itself off), and `test/unit/test_meth_s1_text.cpp` checks that the `--meth` compare's SMEMs and bwtSeed first-walk records equal the stepped walk's and, SA tags included, those of the compare on the seed index's own pac, and that mismatched pairs are refused. Without `--meth` it has no effect. |
+
 ## Thread idle tail ([PR #590](https://github.com/fg-labs/bwa-mem3/pull/590))
 
 A timeline trace of each `kt_for` pass and pipeline step, on top of

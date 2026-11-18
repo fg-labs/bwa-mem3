@@ -2170,6 +2170,20 @@ static void mem_close_input_readers(ktp_aux_t &aux, gzFile fp, gzFile fp2,
     }
 }
 
+/* BWA3_METH_S1_TEXT: 1 (default) lets --meth seeding compare unique matches
+ * with the seed text read through the original pac; 0 steps every walk, as
+ * before. Unset or empty keeps the default silently; any other value is
+ * reported and the default kept (bwa3_meth_s1_text_parse_env). Both paths
+ * give the same seeds. */
+static bool meth_s1_text_enabled()
+{
+    const char *e = getenv("BWA3_METH_S1_TEXT");
+    const int32_t v = bwa3_meth_s1_text_parse_env(e);
+    if (v == -2)
+        fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_METH_S1_TEXT=%s (expected 0 or 1)\n", e);
+    return v != 0;
+}
+
 int main_mem(int argc, char *argv[])
 {
     const double wall_main0 = realtime();   /* for the -v 4 wall line at the end */
@@ -4135,6 +4149,19 @@ int main_mem(int argc, char *argv[])
         fprintf(stderr,
                 "[bwa-mem3:--meth] original reference bns/pac loaded for "
                 "extension (%d contig(s)).\n", aux.meth_orig_bns->n_seqs);
+        /* Seeding's unique-match text compare reads the seed text through the
+         * original pac (FMI_search::set_meth_s1_text), so the seed pac stays
+         * unloaded. BWA3_METH_S1_TEXT=0 steps every walk instead. */
+        if (meth_s1_text_enabled()) {
+            const char *why = nullptr;
+            if (aux.fmi->set_meth_s1_text(aux.meth_orig_bns, aux.meth_orig_pac, &why)) {
+                if (bwa_verbose >= 4)
+                    fprintf(stderr, "[M::%s] --meth seed text compare: on (original pac)\n", __func__);
+            } else if (bwa_verbose >= 2) {
+                fprintf(stderr, "[W::%s] --meth seed text compare off: %s; every seed walk "
+                        "steps the FM index (same output, slower)\n", __func__, why);
+            }
+        }
     }
 
     /* D3 (--meth, PR-3): the early-return seeding checkpoint is REMOVED — the

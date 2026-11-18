@@ -367,6 +367,13 @@ int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env) {
     return -2;                                     /* invalid: report, then the host default */
 }
 
+int32_t bwa3_meth_s1_text_parse_env(const char *env) {
+    if (env == NULL || env[0] == '\0') return -1;  /* unset/empty: the default (on) */
+    if (strcmp(env, "0") == 0) return 0;
+    if (strcmp(env, "1") == 0) return 1;
+    return -2;                                     /* invalid: report, then the default */
+}
+
 int32_t bwa3_bwtseed_bwd_start_host_default(int is_apple, int is_intel, int is_amd,
                                             int tier, int compact) {
     /* macOS: on for Apple silicon (M5 Ultra, M3 Ultra), both layouts; off on
