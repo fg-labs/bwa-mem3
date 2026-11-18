@@ -2258,12 +2258,28 @@ jobs:
 
       - name: A missing input is reported before the index load
         # A typo in a read path must fail before a multi-GB index load, not
-        # after it -- but only through an existence check: stdin, `<cmd` and a
-        # slow FIFO producer must not be opened (or block) before the load.
+        # after it -- but only through an existence check: a slow FIFO or stdin
+        # must not hold up the load (the first-slice read-ahead opens and reads
+        # them on its own thread while the load runs), and a `<cmd` producer
+        # must not be started before it.
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
           bash test/regression/input_fail_fast.sh
+
+      - name: First-slice input errors and warnings are reported as before the read-ahead
+        # mem reads the first slice of a local or stdin input on a helper
+        # thread while the index loads. Its reader warnings and a malformed
+        # record must still surface where the pipeline takes the slice, with
+        # the same message and exit status -- never as an empty run that
+        # exits 0 -- an output or index that cannot be opened must not wait
+        # for a held-open stdin, and a `<cmd` producer must not be started
+        # before the load.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          INPUT_ERR_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          INPUT_ERR_WORK_DIR=/tmp/input-error-reporting \
+          bash test/regression/input_error_reporting.sh
 
       - name: A plain index rejected for its memory budget leaves the prefix intact
         # A rebuild over an existing index that fails the --max-memory check
@@ -2930,6 +2946,13 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
           bash test/regression/input_fail_fast.sh
+          # The first-slice read-ahead frees a read it abandons, or the held
+          # slice, on the early error returns and on a malformed record; run
+          # its regression against the asan binary too.
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          INPUT_ERR_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          INPUT_ERR_WORK_DIR=/tmp/input-error-reporting-asan \
+          bash test/regression/input_error_reporting.sh
 
       - name: Unit suite (ASAN)
         # Every unit test against an asan libbwa.a. A test that writes past the

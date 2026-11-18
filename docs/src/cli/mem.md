@@ -57,10 +57,25 @@ though the file can still be opened and read. A non-searchable parent
 preflight.
 A mistyped path then fails at once rather than after a multi-gigabyte index
 load. The check opens nothing. `-`, `<cmd`, URLs, and the second input under
-`-p` (which ignores it) are not checked. The inputs are still opened and read
-after the load, so stdin, a `<cmd` producer or a FIFO that is slow to start
-never delays the load. A file that exists but cannot be opened (for example,
-no read permission) is still reported after the load.
+`-p` (which ignores it) are not checked. A file that exists but cannot be
+opened (for example, no read permission) is still reported after the load.
+
+With the default reader, when every input is a local file or `-` (stdin), the
+inputs are opened and the first slice of reads is parsed on a separate thread
+while the index loads, so that work no longer waits for the load. This
+read-ahead is not used with `--legacy-reader`, `--profile` or `--huge-pages`,
+when an input is a `<cmd` producer or a URL, or if the thread cannot be
+started; the inputs are then opened after the load, as in bwa-mem2. Alignment
+output is unchanged. Warnings and errors from reading the first slice (a
+malformed record, mates with different read counts) are printed at the same
+point as before, with the same exit status. With the read-ahead:
+
+- A local input is opened when the load starts, and stdin or a FIFO may be read
+  up to one slice, even if the load then fails.
+- The first slice is held in memory while the index loads: about 16 Mbases
+  by default (`--cohort-ramp-first`; a slice ends at the first record boundary
+  at or past that request), or a whole batch when cohort slicing is off (`-p`,
+  `--cohort-slices 0`).
 
 Because the check runs earlier, which error appears first can differ from
 bwa-mem2 ([#645](https://github.com/fg-labs/bwa-mem3/pull/645)):
@@ -72,9 +87,10 @@ bwa-mem2 ([#645](https://github.com/fg-labs/bwa-mem3/pull/645)):
   second is reported first.
 - An input confirmed missing before the index load is rejected, even if it is
   created while the index loads.
-- The check only looks at the path, so a local input that changes while the
-  index loads is handled by the open after the load: a removed input fails
-  there, and a replaced one is read as it is at that open.
+- The check only looks at the path, so a local input that changes after the
+  check is handled by the real open, which runs as the index load starts (after
+  it without the read-ahead): a removed input fails there, and a replaced one is
+  read as it is at that open.
 - A directory input now gets `fail to open file` (`failed to open file` in the
   second input position) before the load. It used to fail after the load with
   the reader's error: `read failed`, or `[gzread] Is a directory` under

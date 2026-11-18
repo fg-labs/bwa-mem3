@@ -860,7 +860,11 @@ under `--legacy-reader`). It now fails before the load with `fail to open file`
 (`failed to open file` for the second input), exit status 1.
 
 `-`, `<cmd` producers, URLs and the second input under `-p` are not checked.
-Inputs are still opened after the load, so a slow producer never delays it.
+With the default reader (not `--legacy-reader`, `--profile` or `--huge-pages`)
+and only local files or stdin as inputs, the inputs are opened and the first
+slice is read on a separate thread while the index loads; stdin may then be
+read even if the load fails. A `<cmd` producer or a URL is still opened after
+the load.
 Alignment output is unchanged. Details: [`mem` → Read inputs](../cli/mem.md#read-inputs).
 
 ## Changes catalog
@@ -902,6 +906,7 @@ Alignment output is unchanged. Details: [`mem` → Read inputs](../cli/mem.md#re
 | Transparent huge page fallback warning (stderr) | [#587](https://github.com/fg-labs/bwa-mem3/pull/587) | — | fork-only (Linux, stderr-only; at most one two-line `[W::]` warning per run, suppressed at `-v 1`; alignment records byte-identical, `@PG` `CL:` excepted, on 5M-pair WGS and WES slices (hg38), default and both `--compat` targets, on AWS Graviton 4 (arm64, NEON tier) and AMD Zen 5 (x86-64, AVX-512BW tier); CI's phiX smoke test also compares the records at `-v 3` and `-v 4` on the Linux x86-64 AVX2 row) |
 | Missing read inputs reported before the index load | [#645](https://github.com/fg-labs/bwa-mem3/pull/645) | — | fork-only (confirmed missing paths, `ENOENT`/`ENOTDIR`, retain their message and exit status but fail before the load; other metadata errors defer to open/read after the load; a directory input now gets `fail to open file` before the load instead of the reader's error after it; stdin, producers, URLs and the second input under `-p` remain exempt; alignment output unchanged) |
 | Certified adaptive extension band (`--no-band-cert` to disable) | [#420](https://github.com/fg-labs/bwa-mem3/pull/420) | — | fork-only (**default on**, alignment records byte-identical by a per-pair certificate — `@PG` `CL:` excepted; throughput measured on a 5M-read WGS slice, Apple M2 Max / arm64 NEON tier — see [the measurement](#certified-adaptive-extension-band-default-on---no-band-cert-to-disable) for full scope) |
+| First input slice read while the index loads | _pending_ | — | fork-only (default reader with only local-file or stdin inputs; not under `--legacy-reader`, `--profile` or `--huge-pages`, and a `<cmd` producer or URL is still opened after the load; the slice's input errors and reader warnings are held back and printed where they were before; alignment output unchanged; see [`mem` → Read inputs](../cli/mem.md#read-inputs)) |
 
 ---
 
