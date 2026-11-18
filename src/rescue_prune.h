@@ -517,7 +517,8 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
  * preconditions, p.valid among them, which the caller checks), for a run under --meth (meth) or not,
  * where meth_fits says the run's --meth filter fits its reads (EM-seq / bisulfite chemistry on
  * converted copies, or any run filtering under the relation, set_meth_rel), whose kswv runs at the
- * AVX-512BW tier (avx512) or not.
+ * AVX-512BW tier (avx512) or not, and meth_x86 is x86's --meth switch (BWA3_RESCUE_PRUNE_METH_X86;
+ * aarch64 ignores it).
  * On aarch64 everywhere but --meth with other chemistry on converted copies, the scalar filter
  * included (Graviton 4, prune on vs off, wall, 5M-pair WES slice / 5M-pair WGS slice: -B 6 -13.9 / -5.7 %, -O 8 -E 2
  * -6.9 / -2.9 %, -x intractg -6.4 / -1.1 %). The converted-copy filter (set_meth) fits reads whose
@@ -525,9 +526,15 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
  * letters leaves little to prune (EM-seq panel, 5 M pairs: genomic -9.0 %, collapsed -B 4 -10.1 %;
  * TAPS -0.1 %), while the relation keeps 72 % of TAPS rescue rows where converted copies keep 96 %
  * and pays with banding (TAPS, 1 M pairs, prune + band vs neither: neutral -3.8 %, genomic -4.2 %).
- * On x86 no --meth, where the cheaper kswv leaves nothing to win (Zen 5, EM-seq genomic
- * +0.1 %, collapsed -B 4 +1.6 %, TAPS +5.0 %; the relation filter, single thread over 5.57 M TAPS
- * rescue jobs, costs 8.0 s to save about 5 thread-s of kswv), and only where the SIMD filter runs
+ * On x86 --meth where its filter fits (meth_fits, as on aarch64) and the SIMD filter runs, unless
+ * BWA3_RESCUE_PRUNE_METH_X86=0, at any seed length (the AVX-512BW seed-length gate below was
+ * measured on runs without --meth and does not apply). The x86 --meth figures: EM-seq, 5.18 M
+ * pairs on hg38, genomic scoring, -t 16, CPU (user + sys), prune on vs off, same binary, 2-3 reps:
+ * Zen 3 AVX2 -3.8 %, Zen 4 AVX-512BW -2.9 %, Zen 4 forced AVX2 -2.4 %, Sapphire Rapids AVX-512BW
+ * -1.2 %. Earlier x86 --meth runs, measured before the later AVX2 and AVX-512BW kswv changes,
+ * gained nothing (Zen 5, EM-seq genomic +0.1 %, collapsed -B 4 +1.6 %, TAPS +5.0 %; the relation
+ * filter, single thread over 5.57 M TAPS rescue jobs, cost 8.0 s to save about 5 thread-s of kswv)
+ * and kept x86 --meth unpruned until then. Without --meth, x86 prunes only where the SIMD filter runs
  * (simd_ok: K = 5 to 8, a <= 16): the scalar filter costs more than it
  * saves against the cheaper x86 kswv (Zen 5 AVX-512, prune on vs off, scalar-filtered: -O 8 -E 2 +13.3 / +4.7 %, -x intractg
  * +14.6 / +4.9 %), while the SIMD filter at those scorings wins or breaks even (Zen 3 AVX2: -O 8
@@ -545,14 +552,15 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
  * them, and the kswv they save is the 16-bit kernel, which has half the lanes. The Zen 5 AVX-512BW
  * figures were measured on the one-row u8 kswv body; its two-row sweep (BWA3_RESCUE_ROWPAIR) makes
  * each kswv cell cheaper, which moves both break-evens, so re-measure against it before retuning. */
-static inline bool rescue_prune_cost_ok(const rescue_prune_params &p, bool meth, bool meth_fits, bool avx512)
+static inline bool rescue_prune_cost_ok(const rescue_prune_params &p, bool meth, bool meth_fits, bool avx512,
+                                        bool meth_x86)
 {
 #if defined(__aarch64__)
-    (void)p; (void)avx512;
+    (void)p; (void)avx512; (void)meth_x86;
     return !meth || meth_fits;
 #else
-    (void)meth_fits;
-    return !meth && p.simd_ok() && !(avx512 && p.minsc >= 25 * p.a);
+    if (meth) return meth_x86 && meth_fits && p.simd_ok();
+    return p.simd_ok() && !(avx512 && p.minsc >= 25 * p.a);
 #endif
 }
 

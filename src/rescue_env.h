@@ -44,11 +44,15 @@
  * BWA3_RESCUE_PRUNE_KMAX      auto  the longest K-mer the filter may use where the scoring admits
  *                                   it (5 to 8); auto is 8 on aarch64 and the x86 AVX2 /
  *                                   AVX-512BW builds, else 5; --meth included
- * BWA3_RESCUE_PRUNE_REL       1     --meth genomic / neutral scoring, aarch64 (x86 --meth is not
- *                                   pruned): 1 filter TAPS under the exact relation (EM-seq and
- *                                   collapsed scoring match converted copies), 0 converted copies
- *                                   only (TAPS not pruned), 2 or more the relation for every
- *                                   genomic / neutral run
+ * BWA3_RESCUE_PRUNE_REL       1     --meth genomic / neutral scoring: 1 filter TAPS under the
+ *                                   exact relation (EM-seq and collapsed scoring match converted
+ *                                   copies), 0 converted copies only (TAPS not pruned), 2 or more
+ *                                   the relation for every genomic / neutral run
+ * BWA3_RESCUE_PRUNE_METH_X86  1     x86 --meth pruning where its filter fits (EM-seq on converted
+ *                                   copies, or the relation) and the SIMD filter runs, at any -k;
+ *                                   0 keeps x86 --meth unpruned (and so banded by
+ *                                   BWA3_RESCUE_BAND_METH=1, as before); values other than 0 or 1
+ *                                   are reported, the default used; aarch64 ignores it
  * BWA3_RESCUE_PRUNE_STATS     0     1 prints the RESCUE_PRUNE and RESCUE_BAND counters and stage
  *                                   times at exit (counted per thread: no shared-counter
  *                                   contention in an instrumented run)

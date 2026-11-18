@@ -651,13 +651,34 @@ static bool rescue_meth_rel(const mem_opt_t *opt)
            && rescue_meth_rel_matrix_ok(opt->mat_ob, 0, opt->a, opt->b);
 }
 
+/* x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86, default 1): 0 keeps x86 --meth on the unpruned
+ * rescue path it took before, 1 lets it prune where the filter fits (rescue_prune_cost_ok). It
+ * couples more than the filter: with pruning on, an EM-seq run on converted copies stops banding
+ * (rescue_band_meth_on), a relation run bands its pruned parents at pass 0 (band_parents), the
+ * OT / OB groups are length-sorted (meth_sort) and the hit gate is the unbanded one where parents
+ * are not banded (rescue_prune_max_hits). Every one of those chooses between exact paths. A value
+ * other than 0 or 1 is reported and the default used. Read once; aarch64 does not read it. */
+static bool rescue_prune_meth_x86()
+{
+    static const bool on = [] {
+        const int v = rescue_env_int("BWA3_RESCUE_PRUNE_METH_X86", 1);
+        if (v > 1) {
+            fprintf(stderr, "ERROR: BWA3_RESCUE_PRUNE_METH_X86=%d is not 0 or 1; using 1.\n", v);
+            return true;
+        }
+        return v != 0;
+    }();
+    return on;
+}
+
 /* Whether pruning can narrow any rescue window in this run, under p = rescue_prune_params_for(opt)
  * (the per-job caller passes the p it computed): the shortcuts are on (rescue_prune_on),
  * a scoring the lemma holds for (rescue_prune_params::valid; under --meth the collapsed
- * scoring is refused there), and the cost gate (rescue_prune_cost_ok in rescue_prune.h: --meth on
- * aarch64 with EM-seq chemistry or under the relation (rescue_meth_rel), and on x86 no --meth,
- * only where the SIMD filter runs, and not at the AVX-512BW tier from seed length 25, -k 25 and up
- * at any -A). Keys the length sort
+ * scoring is refused there), and the cost gate (rescue_prune_cost_ok in rescue_prune.h: --meth
+ * with EM-seq chemistry or under the relation (rescue_meth_rel), on x86 only where the SIMD filter
+ * runs and BWA3_RESCUE_PRUNE_METH_X86 is on; without --meth on aarch64 always, and on x86 only
+ * where the SIMD filter runs and not at the AVX-512BW tier from seed length 25, -k 25 and up at
+ * any -A). Keys the length sort
  * (both the non-meth and the per-OT/OB meth batch) and the narrow-offset record / read (each OR'd
  * with --rescue-kmer, which narrows on its own), so a run that cannot prune runs the pre-pruning
  * rescue path, apart from banded pass 1 where rescue_band_runs allows it. */
@@ -672,9 +693,14 @@ static bool rescue_prune_runs(const mem_opt_t *opt, const rescue_prune_params &p
      * repeat reuse compares the unlabelled window with a staged, CpG-labelled one. (The cost
      * gate refuses every cpg run anyway: cpg excludes EM-seq and the relation.) */
     if (meth_cpg_on(opt)) return false;
+#if defined(__aarch64__)
+    const bool meth_x86 = false;
+#else
+    const bool meth_x86 = opt->meth_mode && rescue_prune_meth_x86();
+#endif
     return rescue_prune_on() && p.valid
         && rescue_prune_cost_ok(p, opt->meth_mode != 0,
-                                opt->meth_chem == METH_CHEM_EMSEQ || rescue_meth_rel(opt), avx512);
+                                opt->meth_chem == METH_CHEM_EMSEQ || rescue_meth_rel(opt), avx512, meth_x86);
 }
 
 /* --meth banding (both passes, the group's matrix) where --meth pruning is off or filters under the
@@ -683,7 +709,7 @@ static bool rescue_prune_runs(const mem_opt_t *opt, const rescue_prune_params &p
  * case (mode 2 also bands converted-copy pruned parents). Wall, 5 reps,
  * -t 16, band vs no band: m8g (Graviton 4, NEON) EM-seq 5 M genomic +1.1 %, -B 4 +1.5 % (a pass-0
  * band forced on for the measurement and pass 1 alone both lose), collapsed -0.7 %, TAPS 1 M
- * unpruned -3.3 %; m8a (Zen 5, AVX-512BW; x86 --meth never prunes) EM-seq genomic -3.5 %, collapsed
+ * unpruned -3.3 %; m8a (Zen 5, AVX-512BW; x86 --meth unpruned then) EM-seq genomic -3.5 %, collapsed
  * -2.9 %, -B 4 and TAPS flat; TAPS 1 M on m8g under relation pruning, with vs without banding:
  * neutral -3.4 % (pass 1 only -3.5 %), genomic -3.8 % (pass 1 only -3.2 %). BWA3_RESCUE_BAND_METH
  * makes the choice A/B-able: 1 as above, 0 never, 2 or more always (as far as the BAND_* knobs

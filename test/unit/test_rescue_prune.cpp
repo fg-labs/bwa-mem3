@@ -1004,10 +1004,11 @@ TEST_CASE("rescue band: the pass-0 cost gate's default follows the kswv tier"
 
 // The run-level cost gate (rescue_prune_cost_ok): every outcome gives the same output, so no identity
 // check can see a wrong one; pinned here per architecture. aarch64 prunes everywhere but --meth with
-// chemistry other than EM-seq (TAPS) on converted copies, which prunes under the relation; x86 never
-// under --meth, relation or not, only where the SIMD filter takes the
-// weights (K = 5, a <= 16), and not at the AVX-512BW tier from seed length 25 (minsc >= 25 a), so
-// -A 2 at the default -k 19 (minsc 38) still prunes there and -A 2 -k 25 (minsc 50) does not.
+// chemistry other than EM-seq (TAPS) on converted copies, which prunes under the relation, and
+// ignores x86's --meth switch (meth_x86, BWA3_RESCUE_PRUNE_METH_X86). x86 prunes only where the SIMD
+// filter takes the weights (K = 5, a <= 16); under --meth where the filter fits and meth_x86 is on,
+// at any seed length; without --meth not at the AVX-512BW tier from seed length 25 (minsc >= 25 a),
+// so -A 2 at the default -k 19 (minsc 38) still prunes there and -A 2 -k 25 (minsc 50) does not.
 TEST_CASE("rescue prune: the cost gate per architecture, --meth chemistry and kswv tier"
           * doctest::test_suite("unit/pair")) {
     const rescue_prune_params dflt = rescue_prune_params::defaults(19);
@@ -1023,24 +1024,33 @@ TEST_CASE("rescue prune: the cost gate per architecture, --meth chemistry and ks
     REQUIRE(a2k25.simd_ok());
     // meth_fits: the run's --meth filter fits its reads (EM-seq on converted copies, or the relation).
     for (const bool avx512 : {false, true}) {
-        CAPTURE(avx512);
+        for (const bool mx : {false, true}) {
+            CAPTURE(avx512);
+            CAPTURE(mx);
 #if defined(__aarch64__)
-        CHECK(rescue_prune_cost_ok(dflt, false, false, avx512));
-        CHECK(rescue_prune_cost_ok(dflt, true, true, avx512));    // --meth: EM-seq, or TAPS under the relation
-        CHECK(!rescue_prune_cost_ok(dflt, true, false, avx512));  // --meth=taps on converted copies
-        CHECK(rescue_prune_cost_ok(k25, false, false, avx512));
-        CHECK(rescue_prune_cost_ok(a17, false, false, avx512));   // the scalar filter pays here
-        CHECK(rescue_prune_cost_ok(a2k25, false, false, avx512));
+            CHECK(rescue_prune_cost_ok(dflt, false, false, avx512, mx));
+            CHECK(rescue_prune_cost_ok(dflt, true, true, avx512, mx));    // --meth: EM-seq, or TAPS under the relation
+            CHECK(!rescue_prune_cost_ok(dflt, true, false, avx512, mx));  // --meth=taps on converted copies
+            CHECK(rescue_prune_cost_ok(k25, true, true, avx512, mx));
+            CHECK(rescue_prune_cost_ok(k25, false, false, avx512, mx));
+            CHECK(rescue_prune_cost_ok(a17, false, false, avx512, mx));   // the scalar filter pays here
+            CHECK(rescue_prune_cost_ok(a17, true, true, avx512, mx));
+            CHECK(rescue_prune_cost_ok(a2k25, false, false, avx512, mx));
 #else
-        CHECK(rescue_prune_cost_ok(dflt, false, false, avx512));
-        CHECK(!rescue_prune_cost_ok(dflt, true, true, avx512));   // no --meth pruning on x86, fitting or not
-        CHECK(!rescue_prune_cost_ok(dflt, true, false, avx512));
-        CHECK(rescue_prune_cost_ok(k25, false, false, avx512) == !avx512);
-        CHECK(rescue_prune_cost_ok(rescue_prune_params::defaults(24), false, false, avx512));
-        CHECK(!rescue_prune_cost_ok(a17, false, false, avx512));  // the scalar filter would decide
-        CHECK(rescue_prune_cost_ok(a2, false, false, avx512));    // -A 2 -k 19: the seed length gates
-        CHECK(rescue_prune_cost_ok(a2k25, false, false, avx512) == !avx512);
+            CHECK(rescue_prune_cost_ok(dflt, false, false, avx512, mx));
+            // --meth: where the filter fits and the switch is on, at any seed length and tier
+            CHECK(rescue_prune_cost_ok(dflt, true, true, avx512, mx) == mx);
+            CHECK(!rescue_prune_cost_ok(dflt, true, false, avx512, mx));  // --meth=taps on converted copies
+            CHECK(rescue_prune_cost_ok(k25, true, true, avx512, mx) == mx);
+            CHECK(rescue_prune_cost_ok(a2k25, true, true, avx512, mx) == mx);
+            CHECK(!rescue_prune_cost_ok(a17, true, true, avx512, mx));    // the scalar filter would decide
+            CHECK(rescue_prune_cost_ok(k25, false, false, avx512, mx) == !avx512);
+            CHECK(rescue_prune_cost_ok(rescue_prune_params::defaults(24), false, false, avx512, mx));
+            CHECK(!rescue_prune_cost_ok(a17, false, false, avx512, mx));  // the scalar filter would decide
+            CHECK(rescue_prune_cost_ok(a2, false, false, avx512, mx));    // -A 2 -k 19: the seed length gates
+            CHECK(rescue_prune_cost_ok(a2k25, false, false, avx512, mx) == !avx512);
 #endif
+        }
     }
 }
 

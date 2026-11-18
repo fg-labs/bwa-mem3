@@ -16,9 +16,10 @@
  *    K-mer the query holds are selected 8 at a time with an AVX2 gather over the K-mer presence
  *    bitmap, instead of a scalar loop over the prefiltered rows.
  * The --meth relation (Rel, relx >= 0) is lean_neon's, through the same shared entry-table helpers
- * (filter_rel_table, filter_rel_kmer_table at K > 5, filter_ent4) and cap. Production does not reach it today (x86 does not prune
- * --meth, rescue_prune_cost_ok); the unit tests, rescue_prune_eq and the band harness do, so the
- * dispatch stays one SIMD filter for every relx on both architectures. The threshold minsc (min_seed_len * a, 19 at defaults) is
+ * (filter_rel_table, filter_rel_kmer_table at K > 5, filter_ent4) and cap. Production reaches it under --meth=taps (and
+ * BWA3_RESCUE_PRUNE_REL=2) unless BWA3_RESCUE_PRUNE_METH_X86=0 (rescue_prune_cost_ok); the unit
+ * tests, rescue_prune_eq and the band harness also do, so the dispatch stays one SIMD filter for
+ * every relx on both architectures. The threshold minsc (min_seed_len * a, 19 at defaults) is
  * a runtime argument.
  *
  * Overview and gates: docs/src/developer-guide/rescue-pruning.md. */
