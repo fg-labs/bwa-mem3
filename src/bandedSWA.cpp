@@ -696,6 +696,37 @@ static inline __m256i bsw8_qsent256(__m256i qlen_off, __m256i qlen_valid, __m256
     return _mm256_blendv_epi8(_mm256_set1_epi8(-128), qlen_off, gate);
 }
 
+// A row's per-lane query-end offset, its validity and the length-bound exit, from the wide
+// side channels: qoff = qlen - i saturated to a byte, qvalid = (qlen - i in [-w, w + 1]) and
+// cmpim = (i + 1 > mlen), the two predicates as byte masks (0xFF / 0). The scalar form wrote
+// three byte arrays lane by lane and reloaded them as vectors, which stalls the row on failed
+// store forwarding. Here each group of 8 int32 lanes is formed in a vector and narrowed by two
+// signed-saturating packs (the [-128, 127] clamp; a 0 / -1 mask stays 0 / -1) and one dword
+// permute, which undoes the packs' per-128-bit-lane interleave. Same bytes in every lane.
+static inline void bsw8_row_lanes256(const int32_t *qlenw, const int32_t *mlenw, int i, int w,
+                                     __m256i &qoff, __m256i &qvalid, __m256i &cmpim)
+{
+    static_assert(SIMD_WIDTH8 == 32, "bsw8_row_lanes256: four groups of 8 int32 lanes");
+    const __m256i vi = _mm256_set1_epi32(i), vip1 = _mm256_set1_epi32(i + 1);
+    const __m256i lo = _mm256_set1_epi32(-w), hi = _mm256_set1_epi32(w + 1);
+    __m256i off[4], inv[4], cim[4];
+    for (int g = 0; g < 4; g++) {
+        const __m256i q = _mm256_loadu_si256((const __m256i *) (qlenw + 8 * g));
+        const __m256i m = _mm256_loadu_si256((const __m256i *) (mlenw + 8 * g));
+        off[g] = _mm256_sub_epi32(q, vi);
+        inv[g] = _mm256_or_si256(_mm256_cmpgt_epi32(lo, off[g]), _mm256_cmpgt_epi32(off[g], hi));
+        cim[g] = _mm256_cmpgt_epi32(vip1, m);
+    }
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    auto narrow = [&](const __m256i *v) {
+        return _mm256_permutevar8x32_epi32(
+            _mm256_packs_epi16(_mm256_packs_epi32(v[0], v[1]), _mm256_packs_epi32(v[2], v[3])), order);
+    };
+    qoff   = narrow(off);
+    qvalid = _mm256_xor_si256(narrow(inv), _mm256_set1_epi8(-1));
+    cmpim  = narrow(cim);
+}
+
 
 
 // ------------------------ vec 16 --------------------------------------------------
@@ -1431,22 +1462,10 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
         // wide then saturated to int8, with a validity mask so an out-of-band
         // qlen-i (which would wrap and spuriously alias an in-band col offset)
         // never triggers a false gscore/clamp. qlen_off_valid is true only when
-        // qlen-i lies within the representable band window [-w, w+1].
-        int8_t qlen_off_a[SIMD_WIDTH8]   __attribute((aligned(32)));
-        int8_t qlen_valid_a[SIMD_WIDTH8] __attribute((aligned(32)));
-        int8_t cmpim_a[SIMD_WIDTH8]      __attribute((aligned(32)));
-        for (int l=0; l<SIMD_WIDTH8; l++) {
-            int qoff = qlenw[l] - i;                 // wide
-            int qoff_sat = qoff;                     // saturate to int8 range
-            if (qoff_sat >  127) qoff_sat =  127;
-            if (qoff_sat < -128) qoff_sat = -128;
-            qlen_off_a[l]   = (int8_t) qoff_sat;
-            qlen_valid_a[l] = (qoff >= -w && qoff <= w + 1) ? (int8_t)0xFF : 0;
-            // exit when row i+1 has passed the per-lane effective length bound.
-            cmpim_a[l]      = ((i + 1) > mlenw[l]) ? (int8_t)0xFF : 0;
-        }
-        __m256i qlen_off256   = _mm256_load_si256((__m256i *) qlen_off_a);
-        __m256i qlen_valid256 = _mm256_load_si256((__m256i *) qlen_valid_a);
+        // qlen-i lies within the representable band window [-w, w+1]. cmpim_len: row i+1 has
+        // passed the per-lane effective length bound.
+        __m256i qlen_off256, qlen_valid256, cmpim_len256;
+        bsw8_row_lanes256(qlenw, mlenw, i, w, qlen_off256, qlen_valid256, cmpim_len256);
 
 #if RDT
         uint64_t tim1 = __rdtsc();
@@ -1510,8 +1529,8 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
 #endif
 
         // cmpim: lane exits if row i+1 passed its effective length (precomputed
-        // wide into cmpim_a) OR the band collapsed (tail<=head, offset frame).
-        __m256i cmpim = _mm256_load_si256((__m256i *) cmpim_a);
+        // wide into cmpim_len256) OR the band collapsed (tail<=head, offset frame).
+        __m256i cmpim = cmpim_len256;
         __m256i cmpht = _mm256_cmpeq_epi8(tail256, head256);
         cmpim = _mm256_or_si256(cmpim, cmpht);
         // NEW

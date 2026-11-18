@@ -332,20 +332,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
             __m256i y1_256 = zero256;
             __m256i hqe256 = zero256, qfire256 = zero256;
 
-            int8_t qlen_off_a[SIMD_WIDTH8]   __attribute((aligned(32)));
-            int8_t qlen_valid_a[SIMD_WIDTH8] __attribute((aligned(32)));
-            int8_t cmpim_a[SIMD_WIDTH8]      __attribute((aligned(32)));
-            for (int l = 0; l < SIMD_WIDTH8; l++) {
-                int qoff = V.qlenw[l] - i;
-                int qoff_sat = qoff;
-                if (qoff_sat >  127) qoff_sat =  127;
-                if (qoff_sat < -128) qoff_sat = -128;
-                qlen_off_a[l]   = (int8_t) qoff_sat;
-                qlen_valid_a[l] = (qoff >= -w && qoff <= w + 1) ? (int8_t) 0xFF : 0;
-                cmpim_a[l]      = ((i + 1) > V.mlenw[l]) ? (int8_t) 0xFF : 0;
-            }
-            __m256i qlen_off256   = _mm256_load_si256((__m256i *) qlen_off_a);
-            __m256i qlen_valid256 = _mm256_load_si256((__m256i *) qlen_valid_a);
+            __m256i qlen_off256, qlen_valid256, cmpim_len256;
+            bsw8_row_lanes256(V.qlenw, V.mlenw, i, w, qlen_off256, qlen_valid256, cmpim_len256);
 
             __m256i phead256 = head256, ptail256 = tail256;
             head256 = _mm256_max_epi8(head256, _mm256_sub_epi8(zero256, myband256));
@@ -384,7 +372,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                 }
             }
             {
-                __m256i cmpim = _mm256_load_si256((__m256i *) cmpim_a);
+                __m256i cmpim = cmpim_len256;
                 cmpim = _mm256_or_si256(cmpim, _mm256_cmpeq_epi8(tail256, head256));
                 cmpim = _mm256_or_si256(cmpim, _mm256_cmpgt_epi8(head256, tail256));
                 exit0 = _mm256_andnot_si256(cmpim, exit0);
