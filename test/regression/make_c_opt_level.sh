@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # test/regression/make_c_opt_level.sh
 #
-# Regression: the optimization level on the aligner's compile and link lines.
+# Regression: the optimization level on the aligner's compile and link lines,
+# and (item 7) the x86 function-alignment flag on the compile lines. The
+# alignment check lives here because it needs the same dry-run compile lines.
 #
 # Was (1): the .c.o rule passed only $(CFLAGS), which the Makefile never gave an
 # optimization level, so a default build compiled the FASTQ reader's C TUs
@@ -34,6 +36,9 @@
 #      opt-out (EXTRA_CXXFLAGS=-DNDEBUG / EXTRA_CFLAGS=-DNDEBUG) still reaches
 #      the line, and pgo-generate / pgo-use (EXTRA_CXXFLAGS) and lto-build
 #      (EXTRA_CFLAGS) forward it to their sub-makes.
+#   7. x86 builds (UNAME_M=x86_64) put -falign-functions=64 on the reader's C
+#      line, a C++ TU's and a per-tier kernel TU's, and CODE_ALIGN_FLAGS= (the
+#      documented off switch) removes it; arm64 builds put it on none.
 #
 # Dry-run checks use `make -n -B` on objects and links, holding libraries old.
 # Native checks also compile/run the differential reader, profiling off/on:
@@ -199,6 +204,34 @@ OBJ=src/bandedSWA.avx2.o SRC=src/bandedSWA.cpp
 check "kernel TU (avx2 tier), environment CPPFLAGS with -O2" -O3 "CPPFLAGS=$CONDA_CPPFLAGS" --
 check_keeps "kernel TU (avx2 tier), environment CPPFLAGS with -O2"
 check_no_ndebug "kernel TU (avx2 tier), environment CPPFLAGS with -O2"
+
+# x86 builds start every function of bwa-mem3's own TUs on a 64-byte boundary:
+# -falign-functions=64 must be on the reader's C line (SRC_CFLAGS), a C++ TU's
+# (CXXFLAGS) and a per-tier kernel TU's (BASE_CXXFLAGS), and on none of them on
+# arm64. Dropping it from one changes no output, only speed, so nothing else
+# would notice. UNAME_M selects the branch (with an arch= that branch accepts,
+# overriding the one in MAKE_ARGS), so both run on every host.
+for pair in src/fr_fastq.o:src/fr_fastq.c src/bwamem.o:src/bwamem.cpp src/bandedSWA.avx2.o:src/bandedSWA.cpp; do
+    OBJ=${pair%%:*} SRC=${pair##*:}
+    compile_line -- UNAME_M=x86_64 UNAME_S=Linux arch=avx2 ARM_TUNE= LTO=off
+    if ! grep -qE -- '(^| )-falign-functions=64( |$)' <<< "$LINE"; then
+        echo "FAIL: x86: no -falign-functions=64 on the compile line for $SRC ($OBJ)"
+        echo "  $LINE"
+        exit 1
+    fi
+    compile_line -- UNAME_M=x86_64 UNAME_S=Linux arch=avx2 ARM_TUNE= LTO=off CODE_ALIGN_FLAGS=
+    if grep -qE -- '(^| )-falign-functions' <<< "$LINE"; then
+        echo "FAIL: x86, CODE_ALIGN_FLAGS= (empty): -falign-functions still on the compile line for $SRC ($OBJ)"
+        echo "  $LINE"
+        exit 1
+    fi
+    compile_line -- UNAME_M=aarch64 UNAME_S=Linux arch=arm64 ARM_TUNE= LTO=off
+    if grep -qE -- '(^| )-falign-functions' <<< "$LINE"; then
+        echo "FAIL: arm64: -falign-functions on the compile line for $SRC ($OBJ)"
+        echo "  $LINE"
+        exit 1
+    fi
+done
 
 OBJ=bwa-mem3 SRC=bwa-mem3 KIND=link
 check "bwa-mem3 link, BWA_LTO_MODE=full, environment CPPFLAGS with -O2" -O3 "CPPFLAGS=$CONDA_CPPFLAGS" -- BWA_LTO_MODE=full

@@ -53,6 +53,17 @@ at runtime via `__builtin_cpu_supports`. Non-kernel TUs compile once at
 `BASELINE_ARCH` (default `avx2` since PR #84). See
 [Single-binary SIMD dispatch (x86)](launcher.md) for the full design.
 
+Every x86 build (multi-tier or single-tier) also compiles bwa-mem3's own
+C and C++ sources, and the test objects built with the same flags, with
+`-falign-functions=64` (`CODE_ALIGN_FLAGS`, see [Build knobs](#build-knobs)).
+Each function the compiler emits for that source then starts on a 64-byte
+boundary, so the position of a kernel's loops within a 64-byte block no
+longer depends on the size of unrelated code. The few functions the
+compiler makes itself (static-initializer, TLS-init and OpenMP reduction
+thunks) keep the default alignment, as do libsais, the vendored libraries
+and every arm64 build. In the default multi-tier binary (Linux x86-64,
+clang 19.1.7, full LTO) the padding costs about 16 KB (+0.6% `.text`).
+
 ### Single-tier x86 builds
 
 Pass `arch=<target>` to compile the non-kernel code for one tier (useful
@@ -173,6 +184,7 @@ make profile-clean
 | `COVERAGE` | _(unset)_ | Set to enable `--coverage` at `COVERAGE_OPT` for gcov line-level coverage |
 | `COVERAGE_OPT` | `-O0` | Optimization level of a `COVERAGE=1` build. `-O0` maps gcov lines 1:1 to source; CI's coverage job uses `-O1`, which runs the tests faster but reports some inlined lines and small functions under their caller |
 | `LTO` | `auto` | Link-time optimization: `auto`, `thin`, `full` or `off` (see [Link-Time Optimization](#link-time-optimization-lto)) |
+| `CODE_ALIGN_FLAGS` | `-falign-functions=64` on x86, empty on arm64 | Function alignment for bwa-mem3's own C and C++ sources (see [the x86 build](#single-multi-tier-x86-build-default-on-x86)). `make CODE_ALIGN_FLAGS=` builds with the compiler's default alignment; set it on the `make` command line, since a value in the environment is ignored. A command-line `CXXFLAGS` replaces it for the non-kernel C++ sources, as it does their `-O3` |
 | `EXTRA_CXXFLAGS` | _(empty)_ | Appended to `CXXFLAGS`; forwarded through the PGO targets (`pgo-generate`, `pgo-use`), `profile-build` and `lto-build`, ahead of the flags each of those adds |
 | `EXTRA_CFLAGS` | _(empty)_ | Appended last to the FASTQ reader's C flags (`-g -O3` plus the arch flags), e.g. `EXTRA_CFLAGS=-O0` to debug it; forwarded through the PGO targets and `lto-build` |
 | `CPPFLAGS` | _(environment)_ | Preprocessor flags from the environment, e.g. a packager's `-D_FORTIFY_SOURCE=2`; the Makefile appends its own defines to them. Any `-O` level in an environment `CPPFLAGS` (conda-forge's compiler activation exports `-O2` there) is stripped, so the Makefile's per-target levels win: `-O3` for the aligner, `-O1` under `ASAN`/`MSAN`, and `COVERAGE_OPT` under `COVERAGE=1`. Set the optimization level with `EXTRA_CXXFLAGS` / `EXTRA_CFLAGS` instead. A `-DNDEBUG` in `CPPFLAGS` (conda's has one) is stripped too (the single-token spellings `-DNDEBUG` and `-DNDEBUG=<v>` only), so plain `assert()` calls stay live in packaged builds as in every other build of this repository without an explicit opt-out; to build bwa-mem3's own sources without them on purpose, pass `EXTRA_CXXFLAGS=-DNDEBUG` (plus `EXTRA_CFLAGS=-DNDEBUG` for the C reader), which is not filtered (`xassert()` stays live either way). The opt-out does not reach the bundled htslib, which is configured with the filtered `CPPFLAGS` and so keeps its own asserts; a package that links a system htslib (Bioconda uses conda-forge's) is unaffected. Pass it in the environment, not as `make CPPFLAGS=...`: a command-line value replaces every define the Makefile adds itself (`-DV17=1`, `-DMATE_SORT=0`, `-DENABLE_PREFETCH`, `-DUSE_MIMALLOC=1`, the sse2neon `-D__SSE*__` shims, `-DCACHE_LINE_BYTES`, ...), and reaches `test/Makefile` unfiltered |
