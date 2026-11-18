@@ -949,6 +949,91 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    /* Case 14f: walks that go on past minSeedLen bases. With the right-to-left
+     * start, a walk whose interval still has max_intv rows or more at
+     * minSeedLen bases is walked again forward, and the read's next walk then
+     * starts forward, until a forward walk ends at minSeedLen bases. Seed
+     * lengths of 5-8 bases over phiX (such a string occurs between about one
+     * and ten times) give reads in which the two kinds of walk alternate, and a
+     * depth-2 table gives each right-to-left start 3-6 k-only steps where the
+     * default depth would leave one. Every sixth read has an N, which ends
+     * walks of either kind early. The scalar driver's seeds must show the mix
+     * in at least one run: seeds exactly minSeedLen long, longer ones, and a
+     * read with a seed after a longer one. */
+    {
+        const char *saved_env = getenv("BWA3_BWTSEED_JUMP");
+        const std::string saved_jump = saved_env != nullptr ? saved_env : "";
+        setenv("BWA3_BWTSEED_JUMP", "2", 1);
+        fmi->build_seed_jump_table(2);
+        enum { NR14 = 96, MAXL14 = 60 };
+        const char *src =
+            "GAGTTTTATCGCTTCCATGACGCAGAAGTTAACACTTTCGGATATTTCTGATGAGTCGAAAA"
+            "ATTATCTTGATAAAGCAGGAATTACTACTGCTTGTTTACGAATTAAATCGAAGTGGACTGCT";
+        static char buf[NR14][MAXL14 + 1];
+        const char *reads[NR14];
+        for (int i = 0; i < NR14; i++) {
+            const int len = 30 + (i * 7) % (MAXL14 - 29);   /* 30..60 */
+            const int off = (i * 5) % (122 - MAXL14);        /* window stays in src */
+            memcpy(buf[i], src + off, len);
+            buf[i][len] = '\0';
+            if (i % 6 == 5) buf[i][(i * 11) % len] = 'N';
+            reads[i] = buf[i];
+        }
+        uint8_t *enc_qdb; bseq1_t *seq_; int32_t *cum_len;
+        encode_reads(reads, NR14, &enc_qdb, &seq_, &cum_len);
+        bool mix = false, bwd_ended = false;
+        const int32_t min_seeds[] = {5, 6, 7, 8};
+        const int32_t max_intvs[] = {2, 5, 40};
+        for (const int32_t msl : min_seeds) {
+            for (const int32_t mi : max_intvs) {
+                char name[112];
+                snprintf(name, sizeof name, "Case 14f: walks past minSeedLen, depth-2 table, "
+                         "minSeedLen %d, max_intv %d", (int)msl, (int)mi);
+                run_case(fmi, name, NR14, MAXL14, msl, mi, enc_qdb, seq_, cum_len);
+                std::vector<SMEM> out((size_t)NR14 * MAXL14 + 1);
+                std::vector<int32_t> mia((size_t)NR14, mi);
+                const int64_t n = fmi->bwtSeedStrategyAllPosOneThread(enc_qdb, mia.data(), NR14, seq_,
+                                                                      cum_len, msl, out.data());
+                /* Parity alone also passes if the right-to-left start never
+                 * runs. A seed it ends with keeps its walk's first-base l, unlike
+                 * the scalar's, so some exact-length seed's l must differ here. */
+                {
+                    std::vector<SMEM> bo((size_t)NR14 * MAXL14 + 1);
+                    std::vector<int32_t> mib((size_t)NR14, mi);
+                    const int32_t saved_bwd = g_bwtseed_bwd_start;
+                    g_bwtseed_bwd_start = 1;
+                    const int64_t nb = fmi->bwtSeedStrategyAllPosOneThread_lockstep(
+                            enc_qdb, mib.data(), NR14, seq_, cum_len, msl, bo.data(), MAXL14,
+                            /*bsd_hint=*/nullptr);
+                    g_bwtseed_bwd_start = saved_bwd;
+                    for (int64_t i = 0; nb == n && i < n; i++)
+                        if (bo[(size_t)i].n - bo[(size_t)i].m + 1 == (uint32_t)msl &&
+                            bo[(size_t)i].l != out[(size_t)i].l)
+                            bwd_ended = true;
+                }
+                bool exact = false, longer = false, after = false;
+                for (int64_t i = 0; i < n; i++) {
+                    const int32_t len = (int32_t)(out[(size_t)i].n - out[(size_t)i].m + 1);
+                    if (len == msl) exact = true;
+                    else longer = true;
+                    if (i > 0 && out[(size_t)i - 1].rid == out[(size_t)i].rid &&
+                        (int32_t)(out[(size_t)i - 1].n - out[(size_t)i - 1].m + 1) > msl)
+                        after = true;
+                }
+                mix = mix || (exact && longer && after);
+            }
+        }
+        total_cases++;
+        if (mix && bwd_ended) passed_cases++;
+        fprintf(stderr, "[%s] Case 14f: some run has seeds of minSeedLen bases, longer seeds, and a "
+                "seed after a longer one in its read%s\n", mix && bwd_ended ? "PASS" : "FAIL",
+                bwd_ended ? "" : "; no walk ended by the right-to-left start");
+        free(enc_qdb); free(seq_); free(cum_len);
+        if (saved_env != nullptr) setenv("BWA3_BWTSEED_JUMP", saved_jump.c_str(), 1);
+        else unsetenv("BWA3_BWTSEED_JUMP");
+        fmi->build_seed_jump_table(2);
+    }
+
     /* Case 10: long reads (1000bp, 1500bp) — exercises the heap-allocated
      * match_buf scaling on the lockstep path. The scalar writes directly
      * into matchArray; lockstep buffers per slot then flushes. */

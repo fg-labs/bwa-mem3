@@ -1582,12 +1582,10 @@ private:
                        const BsdFirstWalkHint *bsd_hint);
     template <bool PL> void bsd_prefetch_cp_occ(const BwtSeedSlot *s);
     template <bool BWD> void bsd_plan_jump(BwtSeedSlot *s, const uint8_t *enc_qdb,
-                                           const SeedJumpEntry *jlev, int32_t jd, int32_t minSeedLen);
+                                           const SeedJumpEntry *jlev, int32_t jd);
     template <bool PL, bool BWD> bool bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
-                                           const SeedJumpEntry *jlev, int32_t jd, int32_t minSeedLen);
+                                           const SeedJumpEntry *jlev, int32_t jd);
     template <bool PL> void bsd_prefetch_cp_occ_k(const BwtSeedSlot *s);
-    template <bool PL> void bsd_end_bwd(BwtSeedSlot *s, const uint8_t *enc_qdb, int32_t minSeedLen,
-                                        const SeedJumpEntry *jlev, int32_t jd);
     template <bool PL, bool BWD> void bsd_advance_step(BwtSeedSlot *s,
                           const uint8_t *enc_qdb,
                           int32_t minSeedLen,
@@ -1617,6 +1615,11 @@ private:
                                                       int32_t *query_cum_len_ar, int32_t minSeedLen,
                                                       SMEM *matchArray, int32_t max_readlength,
                                                       const BsdFirstWalkHint *bsd_hint);
+    int64_t bwtSeedStrategyAllPosOneThread_lockstep_bwd(uint8_t *enc_qdb, int32_t *max_intv_array,
+                                                        int32_t numReads, const bseq1_t *seq_,
+                                                        int32_t *query_cum_len_ar, int32_t minSeedLen,
+                                                        SMEM *matchArray, int32_t max_readlength,
+                                                        const BsdFirstWalkHint *bsd_hint);
     template <bool PL>
     void get_sa_entries_t(SMEM *smemArray, int64_t *coordArray, int32_t *coordCountArray,
                           uint32_t count, int32_t max_occ, int tid);
