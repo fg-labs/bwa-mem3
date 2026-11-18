@@ -619,6 +619,10 @@ class FMI_search: public indexEle
      * reference text and so can tag SMEMs (the index's pac is loaded and
      * matches the BWT text length). When false no SMEM carries a tag. */
     bool s1_text_available() const;
+    /* True when load_index built the seed jump table (false under
+     * BWA3_BWTSEED_JUMP=0 or build_seed_jump=false). The bwtSeed walks' jumps
+     * and their right-to-left start read it; without it every walk steps. */
+    bool seed_jump_built() const { return seed_jump != NULL; }
 
     int64_t reference_seq_len;
     int64_t sentinel_index;
@@ -1439,20 +1443,49 @@ private:
             return newSmem;
         }
 
-        /* One k-only backward step (backwardExt_konly's contract: k is left
-         * stale on the s'->0 exit) for a single interval, the bwtSeed walk's
-         * right-to-left start. The compact layout picks between two copies, for
-         * A (the only base whose count tests the sentinel) and the other three,
-         * as arm64's cp_step_dispatch does: the base is the read's, so a four-way
-         * pick would mispredict on most steps. */
+        /* One k-only backward step for a single interval, the bwtSeed walk's
+         * right-to-left start: the new k and s from base a's count at both ends
+         * of the interval, which is right for every s >= 1 (a one-row interval
+         * gives s' of 0 or 1; the sentinel row holds no base in either layout's
+         * counts). backwardExt_konly's contract: the caller must not read k
+         * when s' is 0 (only the span-relative compact layout's step, cp_wide,
+         * leaves it stale).
+         *
+         * Nothing here branches on the interval or on the base. The lockstep
+         * driver interleaves many reads' walks, so a test on this walk's s or
+         * on the read's base sees an unrelated value on each visit and
+         * mispredicts: backwardExt_konly's one-row case (one block instead of
+         * two, but the second block is nearly always the same cache line) and a
+         * pick between per-base copies (cp_step_dispatch) both pay in a
+         * backward SMEM round, which extends many intervals by one base, and
+         * both cost more than they save here. The compact layout takes the
+         * base's plane masks from the base (cp_occ_v), whose only branch is the
+         * sentinel's range test. The span-relative compact layout (cp_wide)
+         * takes the tested step out of line. */
         template <bool PL> __attribute__((always_inline)) inline
         SMEM bwd_step_konly_t(SMEM smem, uint8_t a) const
         {
-            if (!PL) return backwardExt_konly_cp(cp_occ, count[a], smem, a);
-            const CpView v = cp_view();
-            if (__builtin_expect(v.wide, 0)) return cp_step_dispatch<SMEM>(true, a, KonlyStep{v, count[a], smem});
-            return a == 0 ? backwardExt_konly_ab<0, false>(v, count[0], smem, 0)
-                          : backwardExt_konly_ab<CP_CGT_RUNTIME, false>(v, count[a], smem, a);
+            const int64_t sp = (int64_t)smem.k;
+            const int64_t ep = sp + (int64_t)smem.s;
+            int64_t occ_s, occ_e;
+            if (!PL) {
+                const CP_OCC &blk_sp = cp_occ[sp >> CP_SHIFT];
+                const CP_OCC &blk_ep = cp_occ[ep >> CP_SHIFT];
+                occ_s = blk_sp.cp_count[a] +
+                    occ_popcount64(&blk_sp.one_hot_bwt_str[a], &one_hot_mask_array[sp & CP_MASK]);
+                occ_e = blk_ep.cp_count[a] +
+                    occ_popcount64(&blk_ep.one_hot_bwt_str[a], &one_hot_mask_array[ep & CP_MASK]);
+            } else {
+                if (__builtin_expect(cp_wide, 0)) return backwardExt_konly_planes(smem, a);
+                CpView v = cp_view();
+                v.wide = false;
+                const uint64_t hx = cp_hx(a), lx = cp_lx(a);
+                occ_s = cp_occ_v(v, v.cp[sp >> CP_SHIFT], sp, a, hx, lx);
+                occ_e = cp_occ_v(v, v.cp[ep >> CP_SHIFT], ep, a, hx, lx);
+            }
+            smem.k = count[a] + occ_s;
+            smem.s = occ_e - occ_s;
+            return smem;
         }
 
         /* The same three steps on this object's layout, tested per call: for the

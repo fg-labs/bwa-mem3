@@ -3393,62 +3393,62 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
                                   int32_t minSeedLen,
                                   const SeedJumpEntry *jlev, int32_t jd)
 {
+    // A walk's right-to-left start (bsd_plan_jump), one visit: first the jump
+    // entry of its last jd bases, read[j .. x + minSeedLen); then one k-only
+    // backward step per visit, to the interval of read[j - 1 .. x + minSeedLen).
+    // An empty interval stays empty, so the walk ends at x + minSeedLen - 1
+    // unemitted, as the forward walk would. At j == x it is the interval the
+    // forward walk tests first: fewer than max_intv rows ends the walk there
+    // with that seed (k and s are the forward walk's; l is stale, which nothing
+    // after seeding reads), and otherwise the walk goes forward from its jump
+    // at x. The three exits that end the walk share one copy of the next
+    // walk's start.
+    if (BWD && s->bwd) {
+        if (s->jump != nullptr) {
+            const SeedJumpEntry e = *s->jump;
+            s->jump   = nullptr;
+            s->smem.k = e.k;
+            s->smem.s = e.s;
+            s->j      = s->x + minSeedLen - jd;
+            if (e.s != 0) {
+                bsd_prefetch_cp_occ_k<PL>(s);
+                return;
+            }
+        } else {
+            const int32_t j = --s->j;
+            s->smem = bwd_step_konly_t<PL>(s->smem, enc_qdb[s->offset + j]);
+            if (s->smem.s != 0) {   // on s == 0, k is stale: never read
+                if (j > s->x) {
+                    bsd_prefetch_cp_occ_k<PL>(s);
+                    return;
+                }
+                if (s->smem.s >= s->max_intv) {
+                    s->bwd = false;
+                    uint32_t any;
+                    s->jump = jlev + seed_jump_pack(enc_qdb + s->offset + s->x, jd, &any);
+                    seed_jump_prefetch(s->jump);
+                    return;
+                }
+                s->smem.n = s->x + minSeedLen - 1;
+                s->match_buf[s->match_count++] = s->smem;
+            }
+        }
+        bsd_end_bwd<PL>(s, enc_qdb, minSeedLen, jlev, jd);
+        return;
+    }
+
     // Jump planned when this walk started at x (prefetched then): the interval
     // of read[x .. x + jd), the state the walk reaches after jd - 1 steps, none
     // of which can exit (length < minSeedLen, no N, inside the read).
     if (s->jump != nullptr) {
         const SeedJumpEntry e = *s->jump;
         s->jump   = nullptr;
-        if (BWD && s->bwd) {
-            // The interval of the walk's last jd bases up to minSeedLen,
-            // read[j .. x + minSeedLen); the backward steps below find the rest.
-            s->smem.k = e.k;
-            s->smem.s = e.s;
-            s->j      = s->x + minSeedLen - jd;
-            if (e.s == 0) {
-                bsd_end_bwd<PL>(s, enc_qdb, minSeedLen, jlev, jd);
-                return;
-            }
-            bsd_prefetch_cp_occ_k<PL>(s);
-            return;
-        }
         s->smem.k = e.k;
         s->smem.l = e.l;
         s->smem.s = e.s;
         s->smem.n = s->x + jd - 1;
         s->j      = s->x + jd;
         bsd_prefetch_cp_occ<PL>(s);
-        return;
-    }
-
-    // One k-only backward step of a walk's right-to-left start (bsd_plan_jump):
-    // the interval of read[j - 1 .. x + minSeedLen). An empty interval stays
-    // empty, so the walk ends at x + minSeedLen - 1 unemitted, as the forward
-    // walk would. At j == x it is the interval the forward walk tests first:
-    // fewer than max_intv rows ends the walk there with that seed (k and s are
-    // the forward walk's; l is stale, which nothing after seeding reads), and
-    // otherwise the walk goes forward from its jump at x.
-    if (BWD && s->bwd) {
-        const int32_t j = --s->j;
-        s->smem = bwd_step_konly_t<PL>(s->smem, enc_qdb[s->offset + j]);
-        if (s->smem.s == 0) {   // k is stale here: never read
-            bsd_end_bwd<PL>(s, enc_qdb, minSeedLen, jlev, jd);
-            return;
-        }
-        if (j > s->x) {
-            bsd_prefetch_cp_occ_k<PL>(s);
-            return;
-        }
-        if (s->smem.s < s->max_intv) {
-            s->smem.n = s->x + minSeedLen - 1;
-            s->match_buf[s->match_count++] = s->smem;
-            bsd_end_bwd<PL>(s, enc_qdb, minSeedLen, jlev, jd);
-            return;
-        }
-        s->bwd = false;
-        uint32_t any;
-        s->jump = jlev + seed_jump_pack(enc_qdb + s->offset + s->x, jd, &any);
-        seed_jump_prefetch(s->jump);
         return;
     }
 
