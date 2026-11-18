@@ -57,6 +57,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <cmath>           /* std::isfinite: reject nan/inf BWAMEM3_DEDUP_Z */
 #include <mutex>           /* BWAMEM3_DUMP_PAIRS append lock; net-cycles Welford state */
 #include <string>          /* BWAMEM3_DUMP_PAIRS per-batch row buffer */
+#include <vector>          /* per-thread extension lim buffer, sized per align item */
 
 #include "sam_encode.h"
 #include "stage_prof.h"
@@ -4712,21 +4713,62 @@ int mem_kernel2_core(FMI_search *fmi,
     return 1;
 }
 
-/* Blocks of BATCH_SIZE reads per paired-end SAM work item (XBATCH_SAM_DEFAULT in
- * macro.h). BWA3_XBATCH_SAM overrides the per-arch default for A/B runs; a value
- * outside 1..XBATCH_MAX is an error rather than a silent clamp. */
+/* Blocks of BATCH_SIZE reads per align work item (XBATCH_EXT_DEFAULT) and per
+ * paired-end SAM work item (XBATCH_SAM_DEFAULT), see macro.h. BWA3_XBATCH_EXT /
+ * BWA3_XBATCH_SAM override the defaults for A/B runs; a value outside
+ * 1..XBATCH_MAX is an error rather than a silent clamp. */
+static int mem_xbatch_env(const char *name, int dflt)
+{
+    const char *e = getenv(name);
+    bool bad = false;
+    /* strict (rescue_env.h): a digit first, the whole string, in range */
+    const long long v = bwa3_env_int_strict(e, 1, XBATCH_MAX, dflt, &bad);
+    if (bad)
+        err_fatal(__func__, "%s must be an integer in 1..%d, got '%s'", name, XBATCH_MAX, e);
+    return (int) v;
+}
+
+/* The build's XBATCH_EXT_DEFAULT, except one block per item on AMD Zen 3, where
+ * pooling the extension measured slower on whole-genome reads (macro.h). */
+static int mem_xbatch_ext_host_default(void)
+{
+    if (XBATCH_EXT_DEFAULT > 1) {
+        int is_amd = 0;
+        uint32_t family = 0, model = 0;
+        bwa3_host_cpu_identity(&is_amd, &family, &model);
+        if (bwa3_cpu_is_zen3(is_amd, family, model)) return 1;
+    }
+    return XBATCH_EXT_DEFAULT;
+}
+
+int mem_xbatch_ext(void)
+{
+    static const int v = mem_xbatch_env("BWA3_XBATCH_EXT", mem_xbatch_ext_host_default());
+    return v;
+}
+
 static int mem_xbatch_sam(void)
 {
-    static const int v = [] {
-        const char *e = getenv("BWA3_XBATCH_SAM");
-        if (e == NULL || *e == '\0') return XBATCH_SAM_DEFAULT;
-        char *end = NULL;
-        const long x = strtol(e, &end, 10);
-        if (*end != '\0' || x < 1 || x > XBATCH_MAX)
-            err_fatal(__func__, "BWA3_XBATCH_SAM must be an integer in 1..%d, got '%s'", XBATCH_MAX, e);
-        return (int) x;
-    }();
+    static const int v = mem_xbatch_env("BWA3_XBATCH_SAM", XBATCH_SAM_DEFAULT);
     return v;
+}
+
+static inline int worker_xbatch_ext(const worker_t *w)
+{
+    return w->xbatch_ext > 0 ? w->xbatch_ext : 1;
+}
+
+/* Thread tid's chain window: one entry per read slot of an align item. */
+static inline mem_chain_v *worker_chain_window(const worker_t *w, int tid)
+{
+    return w->chain_scratch + (size_t) tid * BATCH_SIZE * worker_xbatch_ext(w);
+}
+
+/* Thread tid's seed window for block `blk` of an align item. */
+static inline mem_seed_t *worker_seed_window(const worker_t *w, int tid, int blk)
+{
+    return w->seed_scratch
+         + ((size_t) tid * worker_xbatch_ext(w) + blk) * BATCH_SIZE * AVG_SEEDS_PER_READ;
 }
 
 static void worker_aln(void *data, int seq_id, int batch_size, int tid)
@@ -4741,10 +4783,11 @@ static void worker_aln(void *data, int seq_id, int batch_size, int tid)
                      w->seqs + seq_id,
                      w->regs + seq_id,
                      batch_size,
-                     /* This thread's chain window -- the SAME one worker_bwt
-                      * just filled for this work item. Per-tid, not per-seq_id;
-                      * see worker_alloc. */
-                     w->chain_scratch + (size_t) tid * BATCH_SIZE,
+                     /* This thread's chain window -- the SAME one
+                      * worker_bwt_aln just filled for these reads (one
+                      * extension round of its work item). Per-tid, not
+                      * per-seq_id; see worker_alloc. */
+                     worker_chain_window(w, tid),
                      &w->mmc,
                      mem_aln_ref_string(w),
                      tid,
@@ -4763,11 +4806,11 @@ static void worker_aln(void *data, int seq_id, int batch_size, int tid)
  * [seq_id, seq_id+batch_size) is pair-aligned (kt_for items start and end on
  * even reads, see kt_item_layout), so whole pairs move as a unit and
  * kernel1's l^1 mate-concordant cap still pairs mates correctly. */
-static void worker_bwt_memo(worker_t *w, int seq_id, int batch_size, int tid)
+static void worker_bwt_memo(worker_t *w, int seq_id, int batch_size, int tid,
+                            mem_chain_v *cw, mem_seed_t *seed_win)
 {
     const read_memo_state *memo = w->memo;
     bseq1_t     *seqs = w->seqs + seq_id;
-    mem_chain_v *cw   = w->chain_scratch + (size_t) tid * BATCH_SIZE;
 
     /* D1: kernel1 converts bases ASCII->2-bit in place, but DUP reads skip
      * kernel1 -- so convert the DUP reads here, so worker_sam sees 2-bit bases
@@ -4787,7 +4830,7 @@ static void worker_bwt_memo(worker_t *w, int seq_id, int batch_size, int tid)
 
     if (n_rep > 0)
         mem_kernel1_core(w->fmi, w->opt, compact, n_rep, cw,
-                         w->seed_scratch + (size_t) tid * BATCH_SIZE * AVG_SEEDS_PER_READ,
+                         seed_win,
                          w->seed_scratch_size, &(w->mmc), tid,
                          w->meth_orig_bns, w->meth_orig_pac);
 
@@ -4811,13 +4854,14 @@ static void worker_bwt_memo(worker_t *w, int seq_id, int batch_size, int tid)
     xassert(j == -1, "read_memo: REP scatter cursor mismatch");
 }
 
-/* Kernel, called by threads */
-static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
+/* Seed and chain one block of at most BATCH_SIZE reads into the chain window
+ * cw (one entry per read of the block) and the seed window seed_win. */
+static void worker_bwt_block(worker_t *w, int seq_id, int batch_size, int tid,
+                             mem_chain_v *cw, mem_seed_t *seed_win)
 {
-    worker_t *w = (worker_t*) data;
     /* Armed: compact to REP-only. VERIFY suppresses the compaction so DUP pairs
      * align normally and worker_copy_regs can compare instead of copy. */
-    if (w->memo && !read_memo_verify()) { worker_bwt_memo(w, seq_id, batch_size, tid); return; }
+    if (w->memo && !read_memo_verify()) { worker_bwt_memo(w, seq_id, batch_size, tid, cw, seed_win); return; }
     printf_(VER, "4. Calling mem_kernel1_core..%d %d\n", seq_id, tid);
 
     /* One fixed-size window per thread. The old code additionally granted the
@@ -4838,14 +4882,97 @@ static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
     mem_kernel1_core(w->fmi, w->opt,
                      w->seqs + seq_id,
                      batch_size,
-                     w->chain_scratch + (size_t) tid * BATCH_SIZE,
-                     w->seed_scratch + (size_t) tid * BATCH_SIZE * AVG_SEEDS_PER_READ,
+                     cw,
+                     seed_win,
                      seedBufSz,
                      &(w->mmc),
                      tid,
                      /* D3 (--meth) remap target; NULL outside --meth */
                      w->meth_orig_bns, w->meth_orig_pac);
     printf_(VER, "4. Done mem_kernel1_core....\n");
+}
+
+/* Seeds a round may hold before it closes (EXT_ROUND_SEEDS_DEFAULT in macro.h;
+ * BWA3_EXT_ROUND_SEEDS overrides it for A/B runs). 0: the whole item is one
+ * round. A value that is not a non-negative integer is an error. */
+static int64_t mem_ext_round_seeds(void)
+{
+    static const int64_t v = [] {
+        const char *e = getenv("BWA3_EXT_ROUND_SEEDS");
+        bool bad = false;
+        /* strict (rescue_env.h): a digit first (no sign or whitespace), the whole string, no
+         * overflow; unset or empty takes the default */
+        const long long x = bwa3_env_int_strict(e, 0, LLONG_MAX, EXT_ROUND_SEEDS_DEFAULT, &bad);
+        if (bad)
+            err_fatal(__func__, "BWA3_EXT_ROUND_SEEDS must be a non-negative integer, got '%s'", e);
+        return (int64_t) x;
+    }();
+    return v;
+}
+
+/* Kernel, called by threads: seed, chain and extend one align work item.
+ *
+ * The item is seeded and chained block by block: each block of BATCH_SIZE reads
+ * runs mem_kernel1_core on its own, with its own seed window, exactly as a
+ * BATCH_SIZE item would, so the seeding stage's batch (and the buffers sized
+ * from it) does not grow with the item.
+ *
+ * The extension runs in rounds of consecutive whole blocks. A round closes at a
+ * block boundary once its chains hold mem_ext_round_seeds() seeds (0: never),
+ * and at the end of the item, and mem_kernel2_core then extends the round's
+ * reads together. The extension's in-flight memory grows with the seeds it
+ * holds (one region slot and up to two banded-SW jobs per seed), so the seed
+ * count bounds it: blocks with few seeds are pooled, which fills the kernel
+ * calls, and blocks with many are extended nearly on their own. Seeding and
+ * extending the same reads back to back also keeps them hot in this thread's
+ * cache (no barrier or DRAM round-trip of the chains between two passes).
+ *
+ * A round's chains and seeds live in this thread's chain window and seed
+ * windows, from their start: kernel2 frees every chain of a round before it
+ * returns, so the next round reuses them. A block's chains are stamped with
+ * their read's index in the block; kernel2 expects the index in the round, so
+ * the blocks after a round's first are re-stamped.
+ *
+ * Byte-identical: chaining is per read, the chains and seeds are the same
+ * whichever window holds them, and every read's extension is independent of
+ * which reads share its round. */
+static void worker_bwt_aln(void *data, int seq_id, int batch_size, int tid)
+{
+    worker_t *w = (worker_t*) data;
+    xassert(batch_size <= BATCH_SIZE * worker_xbatch_ext(w),
+            "align item exceeds the per-thread chain window (BATCH_SIZE * xbatch_ext)");
+    const int64_t budget = mem_ext_round_seeds();
+    mem_chain_v *cw = worker_chain_window(w, tid);
+    int rstart = 0;      /* first read of the open round, as an offset in the item */
+    int rblk = 0;        /* first block of the open round */
+    int rounds = 0;
+    int64_t seeds = 0;   /* seeds in the open round's chains */
+    for (int off = 0, blk = 0; off < batch_size; off += BATCH_SIZE, ++blk) {
+        const int n = batch_size - off < BATCH_SIZE ? batch_size - off : BATCH_SIZE;
+        const int roff = off - rstart;
+        worker_bwt_block(w, seq_id + off, n, tid, cw + roff, worker_seed_window(w, tid, blk - rblk));
+        for (int l = roff; l < roff + n; ++l)
+            for (size_t k = 0; k < cw[l].n; ++k) {
+                cw[l].a[k].seqid += roff;
+                seeds += cw[l].a[k].n;
+            }
+        if (off + n < batch_size && (budget == 0 || seeds < budget)) continue;
+        worker_aln(w, seq_id + rstart, off + n - rstart, tid);
+        rstart = off + n;
+        rblk = blk + 1;
+        seeds = 0;
+        ++rounds;
+    }
+    /* Opt-in observation for test/regression/xbatch_identity.sh, which must see
+     * multi-block items and their rounds to know the pooled path ran (output
+     * cannot tell). */
+    static const bool xb_stats = [] {
+        const char *e = getenv("BWA3_XBATCH_STATS");
+        return e && strcmp(e, "1") == 0;
+    }();
+    if (xb_stats && batch_size > BATCH_SIZE)
+        fprintf(stderr, "[xbatch] align item of %d reads in %d blocks, %d rounds\n",
+                batch_size, (batch_size + BATCH_SIZE - 1) / BATCH_SIZE, rounds);
 }
 
 int64_t sort_classify(mem_cache *mmc, int64_t pcnt, int tid)
@@ -4876,18 +5003,6 @@ int64_t sort_classify(mem_cache *mmc, int64_t pcnt, int tid)
     }
 
     return pos8;
-}
-
-/* Fused seed+extend work item: runs mem_kernel1_core then mem_kernel2_core on the
- * SAME reads while they are still hot in this thread's cache, instead of paying a
- * global barrier and a full DRAM round-trip of chain_ar/seedBuf between two
- * separate kt_for passes. Both halves are per-read independent, so this is
- * byte-identical; worker_bwt's seedBufSz tail adjustment is preserved verbatim by
- * delegating rather than inlining. */
-static void worker_bwt_aln(void *data, int seq_id, int batch_size, int tid)
-{
-    worker_bwt(data, seq_id, batch_size, tid);
-    worker_aln(data, seq_id, batch_size, tid);
 }
 
 /* [dedup-reads] Phase 2: deep-copy one read's regs from its representative.
@@ -5269,6 +5384,12 @@ static void mem_kt_for_emit(void (*func)(void*,int,int,int), worker_t &w, int n,
         kt_for_b(func, &w, n, batch);
 }
 
+/* Full align work item: xbatch_ext blocks of BATCH_SIZE reads (see worker_bwt_aln). */
+static inline long mem_align_item_reads(const worker_t &w)
+{
+    return (long) BATCH_SIZE * worker_xbatch_ext(&w);
+}
+
 /* The worker_sam pass over [0, n). When the pipeline asked to stream (w.emit_prefix),
  * the calling thread hands finished items' records to it in read order while
  * the pass runs; worker_sam writes each read's sam only from the item that owns
@@ -5372,9 +5493,9 @@ void mem_align_cohort_slice(mem_opt_t *opt,
      * cohort, in read order. */
     if (mem_cohort_emits_in_align(opt, pes0)) {
         if (pes0) { memcpy(pes, pes0, 4 * sizeof(mem_pestat_t)); w.pes = pes; }
-        kt_for(worker_bwt_aln_sam_se, &w, n);
+        kt_for_b(worker_bwt_aln_sam_se, &w, n, mem_align_item_reads(w));
     } else {
-        kt_for(worker_bwt_aln, &w, n);
+        kt_for_b(worker_bwt_aln, &w, n, mem_align_item_reads(w));
     }
     tprof[WORKER10][0] += __rdtsc() - tim;
 
@@ -5552,8 +5673,8 @@ void mem_process_seqs(mem_opt_t *opt,
     if (pe_known) memcpy(pes, pes0, 4 * sizeof(mem_pestat_t));
     const bool se_fused = !(opt->flag & MEM_F_PE) || pe_known;
     xassert(!se_fused || !rm_arm, "read memo armed on a fused align+SAM chunk");
-    if (se_fused) mem_kt_for_emit(worker_bwt_aln_sam_se, w, n_, BATCH_SIZE);
-    else          kt_for(worker_bwt_aln, &w, n_); // SMEMs (+SAL) then BSW, fused
+    if (se_fused) mem_kt_for_emit(worker_bwt_aln_sam_se, w, n_, mem_align_item_reads(w));
+    else          kt_for_b(worker_bwt_aln, &w, n_, mem_align_item_reads(w)); // SMEMs (+SAL) then BSW, fused
     tprof[WORKER10][0] += __rdtsc() - tim;
     const uint64_t rm_align_ns = rm_measure
         ? (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -10873,13 +10994,13 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         lim_g[l] += lim_g[l-1];
 
     // uint64_t tim = __rdtsc();
-    // BATCH_SIZE is a compile-time constant (1024 on arm64, 512 elsewhere);
-    // sizeof(int)*BATCH_SIZE = 4096/2048 bytes — safe on stack, skips an
-    // allocator round-trip per call to this function. nseq is bounded by
-    // kt_for's BATCH_SIZE-chunked work distribution (worker_bwt at the
-    // call site) — assert it for future-proofing.
-    xassert(nseq <= BATCH_SIZE, "extension: batch read count exceeds the stack lim[BATCH_SIZE] array");
-    int lim[BATCH_SIZE] = {0};
+    // One counter per read of the item. An align item is up to XBATCH_MAX
+    // blocks of BATCH_SIZE reads (cross-item extension pooling), too many for
+    // the stack, so a per-thread buffer that only grows: no allocator
+    // round-trip per call once it has reached the item size.
+    static thread_local std::vector<int> lim_buf;
+    lim_buf.assign((size_t) nseq, 0);
+    int *lim = lim_buf.data();
 
     /* Pass-3 kept-set index (byte-identical; see P3KeptIndex). */
     static thread_local P3KeptIndex p3_kept;

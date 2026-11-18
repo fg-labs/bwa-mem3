@@ -5,7 +5,7 @@
 // are cut into quarter-size items so the workers reach the end-of-pass barrier
 // closer together. That is output-neutral only if the items still tile the
 // pass exactly: every read in exactly one item, in order, no item larger than
-// BATCH_SIZE (per-thread scratch is sized for one), and no item starting on an
+// its item size (per-thread scratch is sized for one), and no item starting on an
 // odd read (a read pair must never straddle two items -- the paired-end
 // callbacks index pairs as seq_id >> 1).
 //

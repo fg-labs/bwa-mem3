@@ -770,8 +770,8 @@ typedef struct worker_t {
     bseq1_t          *seqs;
     mem_alnreg_v     *regs;
     int64_t           n_processed;
-    /* Per-THREAD chaining scratch: nthreads * BATCH_SIZE entries, indexed by
-     * tid (see worker_alloc). Renamed from chain_ar/seedBuf when they stopped
+    /* Per-THREAD chaining scratch: nthreads * BATCH_SIZE * xbatch_ext entries,
+     * indexed by tid (see worker_alloc). Renamed from chain_ar/seedBuf when they stopped
      * being nreads-sized seq_id-indexed arrays, so that any out-of-tree code
      * still doing `w.chain_ar + seq_id` fails to compile rather than silently
      * running off the end of a much smaller allocation. */
@@ -812,7 +812,15 @@ typedef struct worker_t {
      * its record if it ends up unmapped; rid < 0 when there is none. NULL in
      * every other mode, so they carry no per-read memory or writes for it. */
     mem_alnreg_t     *alt_oa;
+    /* Blocks of BATCH_SIZE reads per align work item (mem_xbatch_ext() at
+     * worker_alloc): chain_scratch holds xbatch_ext * BATCH_SIZE entries per
+     * thread and seed_scratch xbatch_ext seed windows. 0 is read as 1. */
+    int32_t           xbatch_ext;
 } worker_t;
+
+/* Blocks of BATCH_SIZE reads per align work item (XBATCH_EXT_DEFAULT in
+ * macro.h, BWA3_XBATCH_EXT). Read once; constant for the run. */
+int mem_xbatch_ext(void);
 
 /* D3 (--meth, PR-3) helpers. In --meth, this returns the ORIGINAL bns/pac/
  * ref_string the chaining/extension/pairing/output layers must use; outside

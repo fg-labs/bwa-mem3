@@ -118,6 +118,39 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * arm64, whose blocks are already 1024 reads, keeps 1 (larger SAM items cost
  * Graviton 4 wall time through coarser load balance). */
 #define XBATCH_MAX 8
+/* Extension pooling. An align work item (worker_bwt_aln) holds
+ * XBATCH_EXT_DEFAULT blocks of BATCH_SIZE reads: each block is seeded and
+ * chained on its own, exactly as a BATCH_SIZE item would be, and the extension
+ * then runs over several blocks' chains at once, so each banded-SW kernel call
+ * gets the jobs of several blocks. Seeding buffers stay BATCH_SIZE-shaped; the
+ * per-thread chain and seed windows hold the whole item, and the extension job
+ * buffers (which grow on demand) hold the jobs of every block extended
+ * together, which costs per-thread memory (EXT_ROUND_SEEDS_DEFAULT below
+ * bounds it). BWA3_XBATCH_EXT overrides the default (1..XBATCH_MAX). Output
+ * does not depend on it: every read's result is independent of which reads
+ * share an item (see kt_item_layout).
+ *
+ * x86 takes 4 blocks of its 512-read BATCH_SIZE, except AMD Zen 3, which keeps
+ * 1 at run time (mem_xbatch_ext in bwamem.cpp): pooling measured slower there
+ * on whole-genome reads. arm64, whose blocks are already 1024 reads, keeps 1. */
+#ifndef XBATCH_EXT_DEFAULT
+#if defined(APPLE_SILICON) || defined(__aarch64__) || defined(__ARM_NEON)
+#define XBATCH_EXT_DEFAULT 1
+#else
+#define XBATCH_EXT_DEFAULT 4
+#endif
+#endif
+/* Within an align work item of several blocks the extension runs in rounds of
+ * consecutive whole blocks, and a round closes at a block boundary once its
+ * chains hold this many seeds, so blocks are pooled only while they hold few
+ * (see worker_bwt_aln in bwamem.cpp): 8000 pools all 4 blocks of reads with a
+ * few seeds each and about 2 blocks of whole-genome reads (about 6000 seeds a
+ * block), which is where the extension's memory would otherwise grow. 0
+ * extends the whole item as one round. BWA3_EXT_ROUND_SEEDS overrides it.
+ * Output does not depend on it. */
+#ifndef EXT_ROUND_SEEDS_DEFAULT
+#define EXT_ROUND_SEEDS_DEFAULT 8000
+#endif
 #ifndef XBATCH_SAM_DEFAULT
 #if defined(APPLE_SILICON) || defined(__aarch64__) || defined(__ARM_NEON)
 #define XBATCH_SAM_DEFAULT 1
