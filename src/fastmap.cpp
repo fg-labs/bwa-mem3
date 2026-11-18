@@ -667,6 +667,50 @@ static void write_sam_text(FILE *fp, bseq1_t *s)
         bam_writer_free((struct bam1_t *)s->bams[j]);
 }
 
+/* SAM text output buffer. Records go out one fputs per read, from the stream
+ * (stream_emit_prefix, on the process-step thread) and from the write step.
+ * With the C library's default buffer (st_blksize, 4 KiB for a file or pipe)
+ * every 4 KiB is a write(2), and the streamer, a single thread, falls behind
+ * the worker_sam pass: the records it has not written by the end of the pass
+ * stay in memory until the next write step, which is what sets peak RSS on a
+ * short-read run. A larger buffer makes the streamer write the same bytes in
+ * fewer system calls, so it keeps up with more of the pass.
+ *
+ * MEM_SAM_OUT_BUFFER_DEFAULT bytes, or BWA_MEM3_OUT_BUFFER: 0 keeps the C
+ * library's buffer, otherwise MEM_SAM_OUT_BUFFER_MIN..MEM_SAM_OUT_BUFFER_MAX
+ * bytes. Anything else is reported on stderr and the default kept, as for
+ * BWA_MEM3_STREAM_OUTPUT (never a silent clamp). A terminal keeps
+ * its line buffering. Output is byte-identical: the same bytes in the same order
+ * to the same FILE; only the size of each write(2) changes. Must run before the
+ * first write to fp (setvbuf); the buffer lives for the rest of the process,
+ * past the fclose of an -o file and the exit-time flush of stdout. */
+#ifndef DISABLE_OUTPUT
+#define MEM_SAM_OUT_BUFFER_DEFAULT (1L << 20)
+#define MEM_SAM_OUT_BUFFER_MIN     4096L
+#define MEM_SAM_OUT_BUFFER_MAX     (1L << 28)
+
+static void mem_set_sam_out_buffer(FILE *fp)
+{
+    static char *buf = NULL;   /* reachable for the life of the process */
+    long n = MEM_SAM_OUT_BUFFER_DEFAULT;
+    const char *e = getenv("BWA_MEM3_OUT_BUFFER");
+    if (e && *e) {
+        int64_t v = 0;
+        if (parse_bounded_i64(e, 0, MEM_SAM_OUT_BUFFER_MAX, &v) != 0
+            || (v != 0 && v < MEM_SAM_OUT_BUFFER_MIN))
+            fprintf(stderr, "WARNING: BWA_MEM3_OUT_BUFFER='%s' is not 0 or a byte count in %ld..%ld; "
+                            "ignoring it and using %ld\n",
+                    e, MEM_SAM_OUT_BUFFER_MIN, MEM_SAM_OUT_BUFFER_MAX, MEM_SAM_OUT_BUFFER_DEFAULT);
+        else
+            n = (long) v;
+    }
+    if (n == 0 || buf != NULL || isatty(fileno(fp))) return;
+    buf = (char *) malloc((size_t) n);
+    if (buf == NULL) return;                /* keep the default buffer */
+    if (setvbuf(fp, buf, _IOFBF, (size_t) n) != 0) { free(buf); buf = NULL; }
+}
+#endif
+
 /* The write step's per-record calls for (non---meth) --bam output, shared with
  * stream_emit_prefix so an early-written record goes through exactly the same
  * calls. */
@@ -5633,6 +5677,7 @@ int main_mem(int argc, char *argv[])
             }
             out_opened = true;
         }
+        mem_set_sam_out_buffer(aux.fp);
         bwa_print_sam_hdr2(aux.fmi->idx->bns, idx_hdr_lines, hdr_line, aux.fp,
                            opt->compat);
     }

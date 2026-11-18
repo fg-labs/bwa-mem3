@@ -1737,6 +1737,21 @@ for each batch that streams (every batch for SAM text, the last batch at
 `--bam=0`), how many of its reads were written early (`[0000] stream_output: N
 of M reads written early`); measurement only, the output is unchanged.
 
+SAM text goes out through a 1 MiB output buffer instead of the C library's
+default (4 KiB for a file or a pipe), so each `write(2)` carries up to 1 MiB.
+Streaming runs on one thread, and with 4 KiB writes it fell behind the faster
+SAM pass, so a larger share of each batch's records stayed in memory until the
+batch's write step. On a 2x150 bp chr21 sample at `-t 8` (clang 19, each host's
+default SIMD tier: AVX-512BW on Zen 4 and Sapphire Rapids, AVX2 on Zen 3, NEON on
+Graviton4) the larger buffer
+raised the share of reads written early from 44% to 66% (Zen 4), 65% to 71%
+(Sapphire Rapids), 38% to 59% (Zen 3) and 87% to 96% (Graviton4), cut peak RSS
+by 0.07 GB (Zen 4) and 0.11 GB (Zen 3), and cut CPU time by 0.3–2.7% on all four
+(about 1.2 s less system time on x86). `BWA_MEM3_OUT_BUFFER` sets the size in
+bytes, from 4096 to 268435456, or `0` for the C library's buffer; any other
+value is reported on stderr and the default kept. Output to a terminal keeps its line buffering. The output is
+byte-identical at any size.
+
 ### Memory
 
 #### `--huge-pages` — put the index on 1 GB huge pages (Linux, opt-in)
