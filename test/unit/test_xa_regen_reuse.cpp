@@ -6,10 +6,11 @@
 //    string compare, including windows at and near the end of the pac and
 //    windows that span a contig boundary, on a pac that ends right before an
 //    unreadable page so that any read past its last byte faults.
-// 2. mem_reg2aln with `reuse` takes the given CIGAR ops and NM verbatim and still
-//    squeezes end deletions, shifts the position and adds the clips; with `made`
-//    it hands out the ops before that step. A made/reuse round trip equals a
-//    plain mem_reg2aln.
+// 2. mem_reg2aln_core hands out a region's global-alignment ops (before the
+//    end-deletion squeeze and the clips) and NM, and mem_reg2xa_append writes
+//    the XA entry from given ops and NM, squeezing end deletions, shifting the
+//    position and adding the clips: the pair gives the entry written out from
+//    a plain mem_reg2aln.
 // 3. mem_gen_alt reuses the CIGAR ops and NM of an earlier hit with an equal key.
 //    Its XA string must be byte-identical to one written out from a fresh
 //    mem_reg2aln of every hit. Besides exact, reverse, one-base-off and gapped
@@ -195,23 +196,6 @@ std::string fresh_entry(const mem_opt_t *opt, const Reads &rd, const mem_alnreg_
                     std::to_string(t.pos + 1) + "," + cigar_str(t) + "," + std::to_string(t.NM) + ";";
     free(t.cigar);
     return s;
-}
-
-// Every field of a mem_aln_t that mem_reg2aln sets, the CIGAR ops included.
-void check_same_aln(const mem_aln_t &x, const mem_aln_t &y) {
-    CHECK(x.rid == y.rid);
-    CHECK(x.pos == y.pos);
-    CHECK(x.is_rev == y.is_rev);
-    CHECK(x.flag == y.flag);
-    CHECK(x.mapq == y.mapq);
-    CHECK(x.NM == y.NM);
-    CHECK(x.score == y.score);
-    CHECK(x.sub == y.sub);
-    CHECK(x.is_alt == y.is_alt);
-    CHECK(x.alt_sc == y.alt_sc);
-    CHECK(x.HN == y.HN);
-    CHECK(x.meth_hypothesis == y.meth_hypothesis);
-    CHECK(cigar_str(x) == cigar_str(y));
 }
 
 // mem_gen_alt over `regs` (regs[0] the primary, the rest its hits) must give the
@@ -519,7 +503,7 @@ TEST_CASE("mem_gen_alt: -u gives each reused duplicate its own score and MAPQ" *
     }
 }
 
-TEST_CASE("mem_reg2aln: `made` hands out the global alignment and `reuse` takes it verbatim" *
+TEST_CASE("mem_reg2xa_append: an XA entry from the global alignment's ops, as mem_reg2aln writes it" *
           doctest::test_suite("unit/xa_regen")) {
     Dups d;
     const int kRef = Dups::kRef, seg_len = Dups::seg_len;
@@ -532,7 +516,15 @@ TEST_CASE("mem_reg2aln: `made` hands out the global alignment and `reuse` takes 
     const int l = (int)rd.seq.size();
     const char *q = rd.seq.data();
 
-    SUBCASE("a made/reuse round trip equals a plain regeneration") {
+    // The entry mem_reg2xa_append writes from ops and NM, as a string.
+    auto entry = [&](const mem_alnreg_t &r, const std::vector<uint32_t> &ops, int nm) {
+        kstring_t xs = {0, 0, NULL};
+        mem_reg2xa_append(opt, bns, l, &r, ops.data(), (int)ops.size(), nm, &xs);
+        std::string e(xs.s != NULL ? xs.s : "", xs.l);
+        free(xs.s);
+        return e;
+    };
+    SUBCASE("mem_reg2aln_core's ops give mem_reg2aln's entry, and an equal-key hit's ops its own") {
         // clipped at either end and on either strand: the global alignment starts or
         // ends in a 10-base deletion that the squeeze removes
         struct Win { int qb, qe; bool rev; };
@@ -546,49 +538,32 @@ TEST_CASE("mem_reg2aln: `made` hands out the global alignment and `reuse` takes 
             REQUIRE(mem_core_key(bns, &miss, &k0));
             REQUIRE(mem_core_key(bns, &dup, &k1));
             CHECK(mem_core_key_equal(bns, pac, &k0, &k1));
-            std::vector<uint32_t> ops = {0xdeadbeef};  // `made` appends after what is there
-            int nm = -1;
-            mem_aln_t made = mem_reg2aln(opt, bns, pac, l, q, &miss, NULL, 0, NULL, &ops, &nm);
-            mem_aln_t plain = mem_reg2aln(opt, bns, pac, l, q, &miss, NULL, 0);
-            check_same_aln(made, plain);
+            std::vector<uint32_t> ops = {0xdeadbeef};  // mem_reg2aln_core appends after what is there
+            const int nm = mem_reg2aln_core(opt, bns, pac, l, q, &miss, NULL, &ops);
             REQUIRE(ops.size() >= 2);
             CHECK(ops[0] == 0xdeadbeef);
-            CHECK(nm == (int)plain.NM);
+            ops.erase(ops.begin());
             // the ops are those before the squeeze: a clipped window's start in a deletion
-            const bool end_d = (ops[1] & 0xf) == 2 || (ops.back() & 0xf) == 2;
+            const bool end_d = (ops[0] & 0xf) == 2 || (ops.back() & 0xf) == 2;
             CHECK(end_d == (win.qb != 0 || win.qe != seg_len));
-            const mem_cigar_core_t core = {ops.data() + 1, (int)ops.size() - 1, nm};
-            mem_aln_t reused = mem_reg2aln(opt, bns, pac, l, q, &dup, NULL, 0, &core);
-            mem_aln_t fresh = mem_reg2aln(opt, bns, pac, l, q, &dup, NULL, 0);
-            check_same_aln(reused, fresh);
-            CHECK(reused.pos == plain.pos + 500);
-            free(made.cigar); free(plain.cigar); free(reused.cigar); free(fresh.cigar);
+            CHECK(entry(miss, ops, nm) == fresh_entry(opt, rd, miss, NULL));
+            // the duplicate's entry from the first hit's ops and NM (mem_gen_alt's reuse)
+            CHECK(entry(dup, ops, nm) == fresh_entry(opt, rd, dup, NULL));
         }
     }
-    SUBCASE("a reused core is taken verbatim, then squeezed and clipped") {
-        // a core no DP would produce for these bases, so only `reuse` can explain it
-        const uint32_t lead_d[] = {3u << 4 | 2, 140u << 4 | 0};
-        const uint32_t trail_d[] = {140u << 4 | 0, 2u << 4 | 2};
+    SUBCASE("given ops are taken verbatim, then squeezed and clipped") {
+        // ops no DP would produce for these bases, so only the arguments can explain them
+        const std::vector<uint32_t> lead_d = {3u << 4 | 2, 140u << 4 | 0};
+        const std::vector<uint32_t> trail_d = {140u << 4 | 0, 2u << 4 | 2};
         const mem_alnreg_t fwd = region(kRef, 1300, 1300 + seg_len, false, 10, seg_len, 130, 130, opt->w, 0, -1);
         const mem_alnreg_t rev = region(kRef, 1300, 1300 + seg_len, true, 10, seg_len, 130, 130, opt->w, 0, -1);
-        const mem_cigar_core_t c_lead = {lead_d, 2, 77}, c_trail = {trail_d, 2, 66};
-        mem_aln_t t = mem_reg2aln(opt, bns, pac, l, q, &fwd, NULL, 0, &c_lead);
-        CHECK((int)t.NM == 77);
-        CHECK((int)t.is_rev == 0);
-        CHECK(t.pos == 1300 + 3);  // the leading deletion moves the start
-        CHECK(cigar_str(t) == "10S140M");
-        free(t.cigar);
-        t = mem_reg2aln(opt, bns, pac, l, q, &fwd, NULL, 0, &c_trail);
-        CHECK((int)t.NM == 66);
-        CHECK(t.pos == 1300);
-        CHECK(cigar_str(t) == "10S140M");
-        free(t.cigar);
-        t = mem_reg2aln(opt, bns, pac, l, q, &rev, NULL, 0, &c_lead);
-        CHECK((int)t.NM == 77);
-        CHECK((int)t.is_rev == 1);
-        CHECK(t.pos == 1300 + 3);
-        CHECK(cigar_str(t) == "140M10S");  // a reverse hit's query start is clipped at its 3' end
-        free(t.cigar);
+        const std::string name = bns->anns[0].name;
+        const int64_t base = 1300 - bns->anns[0].offset;  // 0-based contig position of the window
+        // the leading deletion moves the start
+        CHECK(entry(fwd, lead_d, 77) == name + ",+" + std::to_string(base + 3 + 1) + ",10S140M,77;");
+        CHECK(entry(fwd, trail_d, 66) == name + ",+" + std::to_string(base + 1) + ",10S140M,66;");
+        // a reverse hit's query start is clipped at its 3' end
+        CHECK(entry(rev, lead_d, 77) == name + ",-" + std::to_string(base + 3 + 1) + ",140M10S,77;");
     }
     free(opt);
 }

@@ -2717,7 +2717,7 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
         // write SAM
         for (i = 0; i < 2; ++i) {
             h[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, &a[i].a[z[i]],
-                               s[i].meth_orig_seq, 1, NULL, NULL, NULL, q_se[i]);
+                               s[i].meth_orig_seq, 1, q_se[i]);
             uint8_t matched = 0;
             const int unc = (int)h[i].mapq;
             if (blind) { // --meth-mapq conversion-blind

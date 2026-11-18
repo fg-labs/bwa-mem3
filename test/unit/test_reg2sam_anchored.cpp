@@ -279,7 +279,7 @@ TEST_CASE("mem_reg2aln: a supplied final MAPQ changes only MAPQ"
                 CAPTURE(secondary);
                 CAPTURE(final_mapq);
                 mem_aln_t overridden = mem_reg2aln(opt, fx.orig_bns, fx.orig_pac,
-                    read.s.l_seq, read.s.seq, &reg, NULL, 1, NULL, NULL, NULL, final_mapq);
+                    read.s.l_seq, read.s.seq, &reg, NULL, 1, final_mapq);
                 CHECK((int)overridden.mapq == final_mapq);
                 CHECK(cigar_bytes(overridden) == cigar_bytes(normal));
                 // mem_reg2aln zero-initializes the record, including padding.
@@ -295,7 +295,7 @@ TEST_CASE("mem_reg2aln: a supplied final MAPQ changes only MAPQ"
     }
     // An override must not turn an unmapped record into a confident mapping.
     mem_aln_t unmapped = mem_reg2aln(opt, fx.orig_bns, fx.orig_pac,
-        read.s.l_seq, read.s.seq, NULL, NULL, 1, NULL, NULL, NULL, 37);
+        read.s.l_seq, read.s.seq, NULL, NULL, 1, 37);
     CHECK((int)unmapped.mapq == 0);
     CHECK((unmapped.flag & 4) != 0);
     free(unmapped.cigar);

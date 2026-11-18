@@ -1260,8 +1260,8 @@ static inline int mem_reg2sam_emits_region(const mem_opt_t *opt, const mem_alnre
 }
 
 /* ONLY work after mem_mark_primary_se(); out_hn may be NULL.
- * `meth_orig_query` is forwarded to mem_reg2aln for each XA sub-entry so they
- * regenerate under the same NM/MD policy as the primary record (see
+ * `meth_orig_query` is forwarded to mem_reg2aln_core for each XA sub-entry so
+ * they regenerate under the same NM policy as the primary record (see
  * mem_reg2aln). NULL (the default) keeps the legacy literal regen.
  * `want0`/`want1`: when want0 >= 0, only the XA strings of primaries want0 and
  * want1 are built (the others stay NULL); the hit counts in *out_hn still cover
@@ -1791,30 +1791,21 @@ void mem_pair_and_emit_cohort(mem_opt_t *opt, int64_t n_processed,
  *
  * `want_md` 0 builds no MD string: the returned cigar holds only the n_cigar
  * ops, so the result must not be passed to anything that reads MD after them
- * (mem_aln2sam). NM, the CIGAR and everything else are unchanged. Used for the
- * XA hits in mem_gen_alt, which read only the CIGAR and NM. `want_md` 1 (the
+ * (mem_aln2sam). NM, the CIGAR and everything else are unchanged. Only the unit
+ * tests pass 0 (the XA entries take mem_reg2aln_core's ops instead); the
+ * parameter stays because dropping it changes this function's code. `want_md` 1 (the
  * default) asks for the MD that `opt->md_mode` selects, which under --md none
  * is no MD at all: whether MD bytes follow the ops is recorded nowhere in the
  * returned aln, so a writer must test the same `opt->md_mode != MEM_MD_NONE`
  * before reading them, as mem_aln2sam, mem_aln_to_bam and meth_mem_aln_to_bam
  * do.
  *
- * `reuse` and `made` (want_md 0 only) let mem_gen_alt compute the global alignment
- * of duplicate hits once: the CIGAR ops and NM before the end-deletion squeeze and
- * the clips, keyed by mem_core_key. With `reuse` they are taken from it instead of
- * computed; it must be what this region computes (an equal key). With `made` the
- * computed ops are appended to *made and the NM stored in *made_NM. Everything after
- * that step runs as usual.
- *
  * `mapq_override` supplies the final MAPQ for a mapped record when nonnegative,
  * avoiding the SE estimate when the caller already resolved paired MAPQ.
  * The default (-1) computes MAPQ normally; unmapped records retain MAPQ 0. */
-typedef struct { const uint32_t *cigar; int n_cigar, NM; } mem_cigar_core_t;
 mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                       int l_seq, const char *seq, const mem_alnreg_t *ar,
                       const char *meth_orig_query = NULL, int want_md = 1,
-                      const mem_cigar_core_t *reuse = NULL,
-                      std::vector<uint32_t> *made = NULL, int *made_NM = NULL,
                       int mapq_override = -1);
 
 /* What the global alignment of a region (its CIGAR ops and NM, see mem_reg2aln)
@@ -1825,6 +1816,18 @@ typedef struct { int qb, qe, rev, truesc, w, hyp, alt_bw; int64_t rlen, fb; } me
 int mem_core_key(const bntseq_t *bns, const mem_alnreg_t *ar, mem_core_key_t *k);
 int mem_core_key_equal(const bntseq_t *bns, const uint8_t *pac, const mem_core_key_t *x,
                        const mem_core_key_t *y);
+/* The global alignment step of mem_reg2aln alone, with no MD: appends region ar's
+ * CIGAR ops (before the end-deletion squeeze and the clips) to *ops and returns
+ * its NM. mem_gen_alt computes it once per mem_core_key for the XA hits
+ * (mem_reg2xa_append). */
+int mem_reg2aln_core(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query,
+                     const char *query, const mem_alnreg_t *ar, const char *meth_orig_query,
+                     std::vector<uint32_t> *ops);
+/* Append region ar's XA (or, under -u, XB) entry to *xs from its global-alignment
+ * ops and NM (mem_reg2aln_core, or a reused equal-key result): the bytes
+ * mem_gen_alt used to write from mem_reg2aln's mem_aln_t, without building one. */
+void mem_reg2xa_append(const mem_opt_t *opt, const bntseq_t *bns, int l_query, const mem_alnreg_t *ar,
+                       const uint32_t *ops, int n_ops, int NM, kstring_t *xs);
 
 
 /**

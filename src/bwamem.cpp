@@ -7421,19 +7421,16 @@ static void mem_reg2aln_global(const mem_opt_t *opt, const bntseq_t *bns, const 
     /* query is the reused thread-local nt4 scratch -- no free here. */
 }
 
-mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query, const char *query_, const mem_alnreg_t *ar, const char *meth_orig_query, int want_md, const mem_cigar_core_t *reuse, std::vector<uint32_t> *made, int *made_NM, int mapq_override)
+mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query, const char *query_, const mem_alnreg_t *ar, const char *meth_orig_query, int want_md, int mapq_override)
 {
     mem_aln_t a;
     int qb, qe, NM, is_rev, l_MD;
     int64_t pos, rb, re;
 
-    xassert(!(reuse || made) || !want_md, "mem_reg2aln: reuse/made need want_md 0");
     /* --md: a caller's want_md 1 asks for the record's MD, whose form opt->md_mode
      * picks (mem_md_mode is numbered as want_md): none builds none, and the
      * writers, which test the same opt->md_mode, then emit no MD:Z. */
     if (want_md) want_md = opt->md_mode;
-    xassert(!made == !made_NM, "mem_reg2aln: made and made_NM go together");
-    xassert(!(reuse && made), "mem_reg2aln: reuse and made are exclusive");
     memset(&a, 0, sizeof(mem_aln_t));
     a.HN = -1; // sentinel: HN not computed unless caller fills from mem_gen_alt out_hn
     a.meth_hypothesis = -1; // non-meth default; overwritten below from ar
@@ -7447,19 +7444,15 @@ mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *
     a.mapq = mapq_override >= 0 ? mapq_override
         : (ar->secondary < 0 ? mem_approx_mapq_se(opt, ar) : 0);
     if (ar->secondary >= 0) a.flag |= 0x100; // secondary alignment
-    if (reuse) { // the caller's earlier result for an equal mem_core_key
-        a.n_cigar = reuse->n_cigar; NM = reuse->NM;
-        a.cigar = (uint32_t*) malloc(4 * (a.n_cigar > 0 ? a.n_cigar : 1));
-        xassert(a.cigar != NULL, "out of memory: a.cigar");
-        memcpy(a.cigar, reuse->cigar, 4 * a.n_cigar);
-    } else {
-        mem_reg2aln_global(opt, bns, pac, l_query, query_, ar, meth_orig_query, want_md, &a, &NM);
-        if (made) made->insert(made->end(), a.cigar, a.cigar + a.n_cigar), *made_NM = NM;
-    }
+    mem_reg2aln_global(opt, bns, pac, l_query, query_, ar, meth_orig_query, want_md, &a, &NM);
     l_MD = want_md? strlen((char*)(a.cigar + a.n_cigar)) + 1 : 0; // no MD: the moves below carry only the CIGAR
     a.NM = NM;
     pos = bns_depos(bns, rb < bns->l_pac? rb : re - 1, &is_rev);
     a.is_rev = is_rev;
+    /* mem_reg2xa_append repeats the squeeze and the clips below on the XA entries'
+     * ops, without building a mem_aln_t: a change to either must be made there too
+     * (test_xa_regen_reuse.cpp compares the two). They are not shared through a
+     * helper because every form tried changed this function's code. */
     if (a.n_cigar > 0) { // squeeze out leading or trailing deletions
         if ((a.cigar[0]&0xf) == 2) {
             pos += a.cigar[0]>>4;
@@ -7507,6 +7500,68 @@ mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *
     a.is_alt = ar->is_alt; a.alt_sc = ar->alt_sc;
     if (opt->alt_lift && ar->alt_bw) a.alt_source_rid_plus1 = ar->alt_source_rid + 1;
     return a;
+}
+
+int mem_reg2aln_core(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query,
+                     const char *query, const mem_alnreg_t *ar, const char *meth_orig_query,
+                     std::vector<uint32_t> *ops)
+{
+    mem_aln_t a;
+    int NM;
+    a.cigar = 0; a.n_cigar = 0;
+    mem_reg2aln_global(opt, bns, pac, l_query, query, ar, meth_orig_query, /*want_md=*/0, &a, &NM);
+    ops->insert(ops->end(), a.cigar, a.cigar + a.n_cigar);
+    free(a.cigar);
+    return NM;
+}
+
+void mem_reg2xa_append(const mem_opt_t *opt, const bntseq_t *bns, int l_query, const mem_alnreg_t *ar,
+                       const uint32_t *ops, int n_ops, int NM, kstring_t *xs)
+{
+    /* mem_reg2aln's steps after the global alignment, on the ops in place: the
+     * end-deletion squeeze (a leading D moves the position), the 5'/3' soft clips
+     * in output order, and the position on the contig. A copy of mem_reg2aln's:
+     * keep the two in step. */
+    int is_rev, k;
+    int64_t pos = bns_depos(bns, ar->rb < bns->l_pac ? ar->rb : ar->re - 1, &is_rev);
+    if (n_ops > 0) {
+        if ((ops[0] & 0xf) == 2) pos += ops[0] >> 4, ++ops, --n_ops;
+        else if ((ops[n_ops - 1] & 0xf) == 2) --n_ops;
+    }
+    int clip5 = 0, clip3 = 0;
+    if (ar->qb != 0 || ar->qe != l_query) {
+        clip5 = is_rev ? l_query - ar->qe : ar->qb;
+        clip3 = is_rev ? ar->qb : l_query - ar->qe;
+    }
+    const int rid = ar->rid;
+    pos -= bns->anns[rid].offset;
+    /* Reserve the entry's worst case once (the name; ",", strand, a signed
+     * 20-digit POS and ","; then per op, clips included, 10 digits and a letter;
+     * ",", an 11-char NM; under -u two more ",<11 chars>"; ";" and the NUL), then
+     * write without bound checks. */
+    const size_t name_len = bns_name_len(bns, rid);
+    ks_resize(xs, xs->l + name_len + 24 + (size_t)(n_ops + 2) * 11 + 12 + 24 + 2);
+    xassert(xs->s != NULL, "out of memory: XA tag"); /* ks_resize does not report a failed realloc */
+    kputsn_u(bns->anns[rid].name, (int)name_len, xs);
+    kputc_u(',', xs); kputc_u("+-"[is_rev], xs); kputl_u(pos + 1, xs);
+    kputc_u(',', xs);
+    if (clip5) { kputw_u(clip5, xs); kputc_u('S', xs); }
+    for (k = 0; k < n_ops; ++k) {
+        kputw_u(ops[k] >> 4, xs);
+        kputc_u("MIDSHN"[ops[k] & 0xf], xs);
+    }
+    if (clip3) { kputw_u(clip3, xs); kputc_u('S', xs); }
+    kputc_u(',', xs); kputw_u(NM & 0x3fffff, xs); /* as mem_aln_t's 22-bit NM field held it */
+    if (opt->flag & MEM_F_XB) {
+        /* mem_reg2aln's MAPQ, and its read of the region's csub for `sub`: under -u a
+         * pending csub read here is noted, as it was through mem_reg2aln. */
+        const int mapq = ar->secondary < 0 ? mem_approx_mapq_se(opt, ar) : 0;
+        (void)mem_csub(ar);
+        kputc_u(',', xs); kputw_u(ar->score, xs);
+        kputc_u(',', xs); kputw_u(mapq, xs);
+    }
+    kputc_u(';', xs);
+    xs->s[xs->l] = 0;
 }
 
 /*****************************
