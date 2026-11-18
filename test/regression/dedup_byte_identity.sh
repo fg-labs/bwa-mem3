@@ -44,6 +44,19 @@ for t in 1 4; do
         ok "byte-identity off==on==auto ($p, -t $t)"
     done
 done
+# Extension pooling (BWA3_XBATCH_EXT): a work item of several blocks hands each
+# banded-SW call the jobs of several blocks, so the dedup groups (and the repeats
+# moved out of and back into the pair array) span blocks. Every pooling width must
+# give the same output with dedup on and off.
+for x in 1 4; do
+    for mode in off on; do
+        BWA3_XBATCH_EXT="$x" BWAMEM3_DEDUP="$mode" "$BWA_MEM3" mem -t 4 "$W/phix.fa" \
+            "$W/dup_1.fq" "$W/dup_2.fq" 2> "$W/xb${x}_${mode}.err" \
+            | grep -v '^@PG' > "$W/xb${x}_${mode}.sam" || fail "xbatch $x dedup $mode: mem run failed"
+        cmp "$W/off_dup_t4.sam" "$W/xb${x}_${mode}.sam" || fail "xbatch $x dedup $mode != off"
+    done
+done
+ok "byte-identity with extension pooling (BWA3_XBATCH_EXT 1 and 4, dedup off and on)"
 # line-count sanity: every input pair produced >=2 alignment records.
 # grep -vc returns 1 for zero non-header lines (header-only SAM) and >1 on a real
 # read error; under `set -e` the bare assignment would abort before fail() could
