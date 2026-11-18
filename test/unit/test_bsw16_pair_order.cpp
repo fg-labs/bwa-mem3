@@ -216,6 +216,8 @@ public:
     }
     uint64_t sw_cells() const override { return 0; }
     void set_guard_overshoot(bool) override {}
+    void set_lane_band_slack(int) override {}
+    int lane_band_slack() const override { return -1; }
     void set_meth_cpg(int, int, int) override {}
     void set_lane_compaction(int, int) override {}
     BswCompactCounts lane_compaction_counts() const override { return {}; }

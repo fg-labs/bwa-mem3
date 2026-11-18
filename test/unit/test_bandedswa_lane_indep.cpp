@@ -552,6 +552,8 @@ public:
     }
     uint64_t sw_cells() const override { return inner_->sw_cells(); }
     void set_guard_overshoot(bool on) override { inner_->set_guard_overshoot(on); }
+    void set_lane_band_slack(int s) override { inner_->set_lane_band_slack(s); }
+    int lane_band_slack() const override { return inner_->lane_band_slack(); }
     void set_meth_cpg(int a, int b, int c) override { inner_->set_meth_cpg(a, b, c); }
     void set_lane_compaction(int g, int m) override { inner_->set_lane_compaction(g, m); }
     BswCompactCounts lane_compaction_counts() const override { return inner_->lane_compaction_counts(); }
@@ -898,6 +900,120 @@ TEST_CASE("bandedSWA tier call: dedup keeps jobs apart that differ only in the m
         }
     }
     MESSAGE("dedup middle-only differences: " << checked << " pair results");
+}
+
+/// Per-lane bands (set_lane_band_slack), the certified probe rung's lane widths. With a slack
+/// set, every pair whose probe_band is nonzero must score exactly as it does alone at its own
+/// width bsw_lane_band(w, pair, slack) = min(w, max(probe_band, 0) + slack), and a pair with
+/// probe_band 0 as it does alone at w; with the slack cleared, every pair at w whatever its
+/// probe_band. Checked on every kernel copy (the compacting variants included, at bucket widths
+/// and past the 8-bit compaction floor), both widths, through scalarBandedSWAWrapper, and
+/// through the tier call with extension dedup on, where two copies of one job that differ only
+/// in probe_band must not share a result.
+TEST_CASE("bandedSWA per-lane bands: each lane scores as it does alone at its own width"
+          * doctest::test_suite("unit/bandedswa")) {
+    const std::vector<Kernel> kernels = host_kernels();
+    REQUIRE(!kernels.empty());
+    const ExtScoring sc = scoring(1, 4, 6, 1, 6, 1, 100, 5, false);
+    std::mt19937_64 rng(0xE4A11CE5ull);
+    long checked = 0, narrowed = 0;
+    for (const Kernel &k : kernels) {
+        const std::unique_ptr<IBandedPairWiseSW> bsw = k.make(sc);
+        REQUIRE(bsw->lane_band_slack() == -1);   // off by default
+        int bad = 0;
+        for (int width : {8, 16}) {
+            for (int w : {8, 16, 24, 30, 60}) {
+                for (int slack : {0, 3, 5}) {
+                    const std::vector<ExtPair> jobs = make_batch(rng, sc, false, width, 70);
+                    std::vector<const ExtPair *> batch;
+                    for (const ExtPair &p : jobs) batch.push_back(&p);
+                    bwa_tests::BswBatch b(batch);
+                    for (size_t q = 0; q < jobs.size(); q++) {
+                        const unsigned r = (unsigned)(rng() % 8);
+                        b.sp[q].probe_band = (int16_t)(r == 0 ? 0 : r == 1 ? -1 : 1 + (int)(rng() % (w + 6)));
+                    }
+                    const int n = (int)jobs.size();
+                    for (int on : {1, 0}) {
+                        bwa_tests::BswBatch c = b;
+                        bsw->set_lane_band_slack(on ? slack : -1);
+                        if (width == 8) bsw->getScores8(c.sp.data(), c.ref.data(), c.qer.data(), n, 1, w);
+                        else            bsw->getScores16(c.sp.data(), c.ref.data(), c.qer.data(), n, 1, w);
+                        bsw->set_lane_band_slack(-1);
+                        const std::vector<ExtResult> got = bwa_tests::read_bsw_results(
+                            c.sp, batch, "getScores", [](const SeqPair &p) { return p.id; });
+                        for (int q = 0; q < n; q++) {
+                            const int wl = bsw_lane_band(w, b.sp[q], on ? slack : -1);
+                            narrowed += wl < w;
+                            const ExtResult want = bwa_tests::score_bsw_batch(*bsw, {batch[q]}, width, wl)[0];
+                            checked++;
+                            if (got[q] == want) continue;
+                            if (bad++ < 3)
+                                MESSAGE(k.name << " getScores" << width << " w=" << w << " slack=" << (on ? slack : -1)
+                                               << " probe_band=" << b.sp[q].probe_band << " lane w=" << wl << ": "
+                                               << show(got[q]) << " vs alone " << show(want));
+                        }
+                    }
+                }
+            }
+        }
+        /* scalarBandedSWAWrapper honours the slack too. */
+        {
+            const std::vector<ExtPair> jobs = make_batch(rng, sc, false, 16, 40);
+            std::vector<const ExtPair *> batch;
+            for (const ExtPair &p : jobs) batch.push_back(&p);
+            bwa_tests::BswBatch c(batch);
+            for (size_t q = 0; q < jobs.size(); q++) c.sp[q].probe_band = (int16_t)(rng() % 20);
+            bsw->set_lane_band_slack(4);
+            bsw->scalarBandedSWAWrapper(c.sp.data(), c.ref.data(), c.qer.data(), (int)jobs.size(), 1, 30);
+            bsw->set_lane_band_slack(-1);
+            for (size_t q = 0; q < jobs.size(); q++) {
+                const ExtResult want = bwa_tests::run_mem3_scalar(sc, jobs[q], bsw_lane_band(30, c.sp[q], 4));
+                ExtResult o;
+                o.score = c.sp[q].score; o.qle = c.sp[q].qle; o.tle = c.sp[q].tle;
+                o.gtle = c.sp[q].gtle; o.gscore = c.sp[q].gscore; o.max_off = c.sp[q].max_off;
+                checked++;
+                if (!(o == want) && bad++ < 3)
+                    MESSAGE(k.name << " scalarBandedSWAWrapper pair " << q << ": " << show(o) << " vs " << show(want));
+            }
+        }
+        INFO("kernel " << k.name);
+        CHECK(bad == 0);
+    }
+    MESSAGE("per-lane bands: " << checked << " pair results, " << narrowed << " run below the call's w");
+    CHECK(narrowed > 0);
+
+    /* Dedup: one job twice, at probe bands 1 and 20 (lane widths 6 and 25 at slack 5), its query
+     * missing 8 target bases, so the two widths give different results and must not share one. */
+    ExtPair p;
+    p.h0 = 30;
+    p.target.resize(90);
+    for (auto &c : p.target) c = (uint8_t)(rng() % 4);
+    p.query.assign(p.target.begin(), p.target.begin() + 30);
+    p.query.insert(p.query.end(), p.target.begin() + 38, p.target.begin() + 70);
+    const std::vector<const ExtPair *> two = {&p, &p};
+    for (const Kernel &k : kernels) {
+        const bwa_tests::ScopedDedupMode dedup_mode("on");
+        CountingBsw bsw(k.make(sc));
+        bwa_tests::BswBatch b(two);
+        b.sp[0].probe_band = 1;
+        b.sp[1].probe_band = 20;
+        std::vector<SeqPair> scratch(b.sp.size());
+        std::vector<int32_t> hist(MAX_SEQ_LEN16 + 1, 0);
+        bsw.set_lane_band_slack(5);
+        bsw_extend_tier_call(BSW_EXT_CALL_16, &bsw, b.sp.data(), b.ref.data(), b.qer.data(), 2, 30,
+                             scratch.data(), hist.data());
+        bsw.set_lane_band_slack(-1);
+        const std::vector<ExtResult> got = bwa_tests::read_bsw_results(b.sp, two, "bsw_extend_tier_call",
+            [](const SeqPair &q) { const int i = q.seqid - 1000; return q.regid == 7 * i + 3 ? i : -1; });
+        const ExtResult narrow = bwa_tests::run_mem3_scalar(sc, p, 6);
+        const ExtResult wide = bwa_tests::run_mem3_scalar(sc, p, 25);
+        INFO("kernel " << k.name << ": " << show(got[0]) << " / " << show(got[1]) << " vs "
+                       << show(narrow) << " / " << show(wide));
+        REQUIRE(!(narrow == wide));   // non-vacuity: the two widths differ on this job
+        CHECK(bsw.scored == 2);       // the two copies are scored separately
+        CHECK(got[0] == narrow);
+        CHECK(got[1] == wide);
+    }
 }
 
 #endif // HAVE_BSW_VECTOR_8_16

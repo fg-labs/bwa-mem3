@@ -284,6 +284,25 @@ typedef struct dnaSeqPair
     int16_t probe_band = 0;
 }SeqPair;
 
+/* The certified probe rung's band need for a pair: its probe band (a negative
+ * FP_PROBE_BAND_NUM0 marker counts as 0) plus the clip slack the rung certifies with.
+ * bsw_tb_probe_rung keys its buckets on it and the kernels' per-lane band clamp reads it
+ * (bsw_lane_band), so the two always agree on a lane's width. */
+static inline int bsw_probe_w_need(int probe_band, int slack)
+{
+    return (probe_band < 0 ? 0 : probe_band) + slack;
+}
+
+/* A lane's band under set_lane_band_slack: with a slack >= 0, a pair with a nonzero
+ * probe_band runs at min(w, its w_need) instead of the call's w; otherwise at w. The
+ * kernels then apply their usual max_ins / max_del clamp on top, as for w. */
+static inline int bsw_lane_band(int w, const SeqPair &sp, int slack)
+{
+    if (slack < 0 || sp.probe_band == 0) return w;
+    const int need = bsw_probe_w_need(sp.probe_band, slack);
+    return need < w ? need : w;
+}
+
 
 typedef struct dnaOutScore
 {
@@ -501,6 +520,15 @@ public:
      * before any (possibly multi-threaded) getScores call. */
     virtual void set_guard_overshoot(bool on) = 0;
 
+    /* Per-lane bands for the certified probe rung. With slack >= 0, every getScores8/16 and
+     * scalarBandedSWAWrapper call runs each pair whose probe_band is nonzero at
+     * bsw_lane_band(w, pair, slack) <= w, the width the rung certifies that pair at; slack < 0
+     * (the default) runs every pair at w. Only the rung sets it, around its own bucket calls:
+     * the ladder's pairs carry probe bands too and must run at the ladder's w. Not for
+     * concurrent use. */
+    virtual void set_lane_band_slack(int slack) = 0;
+    virtual int lane_band_slack() const = 0;
+
     /* --meth-context cpg: switch getScores8/16 to the CpG arm. The object must
      * be built on a 7-code matrix (m = 7, meth_model.h) whose ACGT block is the
      * plain symmetric matrix and whose only other difference from it is one
@@ -645,6 +673,11 @@ public:
     // Read-only during scoring; set once at setup via set_guard_overshoot.
     bool guard_overshoot_ = false;
     void set_guard_overshoot(bool on) override { guard_overshoot_ = on; }
+
+    // Per-lane band slack for the certified probe rung (see set_lane_band_slack); -1 = off.
+    int lane_band_slack_ = -1;
+    void set_lane_band_slack(int slack) override { lane_band_slack_ = slack < 0 ? -1 : slack; }
+    int lane_band_slack() const override { return lane_band_slack_; }
 
     void set_meth_cpg(int fr_ref_base, int fr_read, int fr_val) override;
 
