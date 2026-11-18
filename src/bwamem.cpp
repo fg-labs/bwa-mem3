@@ -7491,27 +7491,38 @@ static int bsw_parse_dedup_mode(const char *e)
  * goes through bsw_dedup_cfg(), which lazily resolves via mem_dedup_configure
  * if some entry point (unit binaries, library use) never called it. */
 struct BswDedupCfg { int mode; double z; int64_t reprobe_jobs; };
+/* Default mode: `auto` on every architecture. The controller runs dedup while it
+ * measures the bookkeeping cost against the kernel time saved, then latches on
+ * or off. On Arm (NEON), forced on versus off on 5M-pair WGS (hg38, -t 16), dedup
+ * cuts extension-kernel time ~14% and wall ~1.6%. On x86 (SSE4.1/AVX2/AVX-512),
+ * with the every-byte fingerprint and the open table, `auto` latches on for WGS
+ * and on low-dup inputs (chr21 real reads) it latches off within the first 24
+ * batches, where forcing dedup on costs ~1%. `off` and `on` stay available. */
+static const int BSW_DEDUP_DEFAULT = BSW_DEDUP_AUTO;
 static BswDedupCfg g_dedup_cfg = { -1, 2.0, 12000000 };   /* mode -1 = unresolved */
 
 void mem_dedup_configure(const char *mode_arg)
 {
-    /* A non-empty --dedup wins outright (and overrides even an explicitly-empty
-     * BWAMEM3_DEDUP); otherwise consult the env, distinguishing "unset" (use the
-     * default) from "set but empty" (an explicit misconfiguration -> fatal, so a
-     * cleared BWAMEM3_DEDUP= cannot silently fall back to the default). An empty
-     * CLI value is rejected earlier by the getopt handler. */
+    /* A non-empty --dedup wins outright (a bad flag value is fatal; an empty
+     * one is rejected earlier by the getopt handler). Otherwise BWAMEM3_DEDUP
+     * overrides the default (auto); an unrecognized or empty value
+     * warns and the default applies. */
     if (mode_arg && *mode_arg) {
         const int v = bsw_parse_dedup_mode(mode_arg);
         if (v < 0) { fprintf(stderr, "ERROR: --dedup: expected off|on|auto, got '%s'\n", mode_arg); exit(1); }
         g_dedup_cfg.mode = v;
     } else {
         const char *m = getenv("BWAMEM3_DEDUP");
-        if (m == NULL) g_dedup_cfg.mode = BSW_DEDUP_AUTO;   /* unset -> default */
-        else {
-            const int v = bsw_parse_dedup_mode(m);          /* "" -> -1 -> fatal */
-            if (v < 0) { fprintf(stderr, "ERROR: BWAMEM3_DEDUP: expected off|on|auto, got '%s'\n", m); exit(1); }
-            g_dedup_cfg.mode = v;
+        const int v = m ? bsw_parse_dedup_mode(m) : BSW_DEDUP_DEFAULT;   /* "" -> -1 */
+        if (v < 0) {
+            /* Report once: entry points that never configured the mode resolve it
+             * again on scope exit (tests), and a library caller may re-resolve. */
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                fprintf(stderr, "[W::%s] BWAMEM3_DEDUP: expected off|on|auto, got '%s'; using the default (auto)\n",
+                        __func__, m);
         }
+        g_dedup_cfg.mode = v < 0 ? BSW_DEDUP_DEFAULT : v;
     }
     const char *z = getenv("BWAMEM3_DEDUP_Z");            /* expert knob, env-only */
     if (z) {                                             /* set (empty -> rejected by the full-string parse) */

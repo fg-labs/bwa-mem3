@@ -27,9 +27,11 @@ cp "$DEDUP_PHIX_FA" "$W/phix.fa" || fail "copy reference"
     || fail "generate duplicate fixture" # dup-rich (4800 pairs)
 "$HERE/../fixtures/make_dedup_reads.sh" "$W/phix.fa" "$W/uniq" 4800 1 \
     || fail "generate unique fixture" # low-dup  (4800 pairs)
-run() {                               # run <tag> <mode-env> <threads> <prefix>
+run() {                               # run <tag> <mode-env|""=unset> <threads> <prefix>
     local tag=$1 mode=$2 t=$3 p=$4
-    BWAMEM3_DEDUP=$mode "$BWA_MEM3" mem -t "$t" "$W/phix.fa" \
+    local -a env_args=(-u BWAMEM3_DEDUP)
+    [[ -n "$mode" ]] && env_args=(BWAMEM3_DEDUP="$mode")
+    env "${env_args[@]}" "$BWA_MEM3" mem -t "$t" "$W/phix.fa" \
         "${p}_1.fq" "${p}_2.fq" 2> "$W/$tag.err" | grep -v '^@PG' > "$W/$tag.sam" \
         || fail "$tag: mem run failed"
     [[ -s "$W/$tag.sam" ]] || fail "$tag: empty output"
@@ -39,9 +41,11 @@ for t in 1 4; do
         run "off_${p}_t${t}" off "$t" "$W/$p"
         run "on_${p}_t${t}" on "$t" "$W/$p"
         run "auto_${p}_t${t}" auto "$t" "$W/$p"
+        run "dflt_${p}_t${t}" "" "$t" "$W/$p"
         cmp "$W/off_${p}_t${t}.sam" "$W/on_${p}_t${t}.sam" || fail "on!=off  ($p, -t $t)"
         cmp "$W/off_${p}_t${t}.sam" "$W/auto_${p}_t${t}.sam" || fail "auto!=off ($p, -t $t)"
-        ok "byte-identity off==on==auto ($p, -t $t)"
+        cmp "$W/off_${p}_t${t}.sam" "$W/dflt_${p}_t${t}.sam" || fail "default!=off ($p, -t $t)"
+        ok "byte-identity off==on==auto==default ($p, -t $t)"
     done
 done
 # Extension pooling (BWA3_XBATCH_EXT): a work item of several blocks hands each
@@ -121,6 +125,20 @@ fi
 [[ "${tj:-0}" -gt 0 ]] || fail "dedup path not exercised (total_jobs=${tj:-0}); fixture is vacuous"
 ok "dedup path exercised (${tj} banded-SW jobs deduped)"
 
+# The default mode is auto on every architecture. Stats are emitted only from the
+# dedup path (off -> total_jobs=0), and only auto prints a `[dedup-auto]` latch line;
+# a tiny BWAMEM3_DEDUP_Z makes it latch at the first look (24 batches). One block per
+# extension work item (BWA3_XBATCH_EXT=1) gives this small fixture those 24 batches on
+# every host: the wider x86 default pools it into fewer.
+if ! env -u BWAMEM3_DEDUP BWA3_XBATCH_EXT=1 BWAMEM3_DEDUP_STATS=1 BWAMEM3_DEDUP_Z=0.000001 "$BWA_MEM3" mem -t 1 \
+    "$W/phix.fa" "$W/dup_1.fq" "$W/dup_2.fq" 2> "$W/dflt.err" > /dev/null; then
+    fail "default-mode run failed"
+fi
+dj=$(awk -F'total_jobs=' '/dedup-stats/{split($2,a," "); print a[1]}' "$W/dflt.err")
+grep -q '^\[dedup-auto\]' "$W/dflt.err" || fail "default should be auto (no [dedup-auto] line)"
+[[ "${dj:-0}" -gt 0 ]] || fail "default should be auto (total_jobs=${dj:-0})"
+ok "default is auto ($(uname -m))"
+
 # CLI flags: --dedup must mirror the env, flag wins over env, bad values fatal
 "$BWA_MEM3" mem -t 1 --dedup on "$W/phix.fa" "$W/dup_1.fq" "$W/dup_2.fq" 2> /dev/null \
     | grep -v '^@PG' > "$W/cli_on.sam" || fail "--dedup on run failed"
@@ -164,14 +182,23 @@ if BWAMEM3_DEDUP_REPROBE=12M "$BWA_MEM3" mem "$W/phix.fa" "$W/dup_1.fq" "$W/dup_
     fail "BWAMEM3_DEDUP_REPROBE=12M should be fatal"
 fi
 grep -q "BWAMEM3_DEDUP_REPROBE" "$W/rp.err" || fail "BWAMEM3_DEDUP_REPROBE=12M: wrong error"
-# Explicit-but-empty env values must be fatal, NOT silently inherit the default.
-# `BWAMEM3_DEDUP=`/`BWAMEM3_DEDUP_Z=`/`BWAMEM3_DEDUP_REPROBE=` are set-but-empty:
-# a bare `if (getenv(x) && *x)` guard treats them as absent and uses the default,
-# hiding a cleared/misconfigured variable. Each empty form must exit non-zero.
-if BWAMEM3_DEDUP='' "$BWA_MEM3" mem "$W/phix.fa" "$W/dup_1.fq" "$W/dup_2.fq" > /dev/null 2> "$W/me.err"; then
-    fail "BWAMEM3_DEDUP= (empty) should be fatal"
-fi
-grep -q "expected off|on|auto" "$W/me.err" || fail "BWAMEM3_DEDUP= empty: wrong error"
+# An unrecognized or empty BWAMEM3_DEDUP warns and the default applies (output
+# unchanged). The SAM cannot tell the modes apart, so the run also takes the
+# default-mode check's stats: auto, and only auto, prints a `[dedup-auto]` line and
+# runs dedup jobs. The expert knobs below stay fatal on an empty value: a bare
+# `if (getenv(x) && *x)` guard would treat them as absent and hide a cleared variable.
+for bad in bogus ''; do
+    BWAMEM3_DEDUP="$bad" BWA3_XBATCH_EXT=1 BWAMEM3_DEDUP_STATS=1 BWAMEM3_DEDUP_Z=0.000001 \
+        "$BWA_MEM3" mem -t 1 "$W/phix.fa" "$W/dup_1.fq" "$W/dup_2.fq" \
+        2> "$W/me.err" | grep -v '^@PG' > "$W/me.sam" || fail "BWAMEM3_DEDUP='$bad' run failed"
+    grep -q "BWAMEM3_DEDUP: expected off|on|auto.*using the default" "$W/me.err" \
+        || fail "BWAMEM3_DEDUP='$bad': no warning"
+    cmp "$W/off_dup_t1.sam" "$W/me.sam" || fail "BWAMEM3_DEDUP='$bad': output mismatch"
+    bj=$(awk -F'total_jobs=' '/dedup-stats/{split($2,a," "); print a[1]}' "$W/me.err")
+    grep -q '^\[dedup-auto\]' "$W/me.err" && [[ "${bj:-0}" -gt 0 ]] \
+        || fail "BWAMEM3_DEDUP='$bad': the default (auto) did not apply (total_jobs=${bj:-0})"
+done
+ok "bad or empty BWAMEM3_DEDUP warns and uses the default"
 if BWAMEM3_DEDUP_Z='' "$BWA_MEM3" mem "$W/phix.fa" "$W/dup_1.fq" "$W/dup_2.fq" > /dev/null 2> "$W/ze.err"; then
     fail "BWAMEM3_DEDUP_Z= (empty) should be fatal"
 fi
