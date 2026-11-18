@@ -103,7 +103,7 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
 	 * read is quiet (hit_quiet below). */
 	const mem_csub_quiet_scope csub_quiet(!(opt->flag & MEM_F_XB));
 	int i, k, r, *cnt, tot;
-	kstring_t *aln = 0, str = {0,0,0};
+	kstring_t *aln = 0;
 	char **XA = 0, *has_alt;
 	/* mem_gen_alt runs once per read (twice per pair) and, for the common
 	 * unique-mapper case, exits early at `tot == 0` after only allocating these
@@ -189,37 +189,41 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
 				t_memo.push_back(e);
 			} else t = mem_reg2aln(opt, bns, pac, l_query, query, p, meth_orig_query, /*want_md=*/0);
 		}
-		str.l = 0;
-		kputsn(bns->anns[t.rid].name, (int)bns_name_len(bns, t.rid), &str);
-		kputc(',', &str); kputc("+-"[t.is_rev], &str); kputl(t.pos + 1, &str);
-		kputc(',', &str);
-		//{ //deb block
-		//	char *tt = strstr(str.s, "-161728"); // delete,debug
-		//	if (tt) {
-		//		printf("Before %s, ncigar: %d\n", str.s, t.n_cigar);
-		//		for (k = 0; k < t.n_cigar; ++k) printf("%d\n", t.cigar[k]>>4);
-		//	}
-		//}
-		for (k = 0; k < t.n_cigar; ++k) {
-			kputw(t.cigar[k]>>4, &str);
-			kputc("MIDSHN"[t.cigar[k]&0xf], &str);
-		}
-		kputc(',', &str); kputw(t.NM, &str);
-		if (opt->flag & MEM_F_XB) {
-			kputc(',', &str); kputw(t.score, &str);
-			kputc(',', &str); kputw(t.mapq, &str);
-		}
-		kputc(';', &str);
-		free(t.cigar);
+		{
+			/* Append the entry straight to aln[r]: reserve its worst case once (the
+			 * name; ",", strand, a signed 20-digit POS and ","; then per op 10 digits and a
+			 * letter; ",", an 11-char NM; under -u two more ",<11 chars>"; ";" and
+			 * the NUL), then write without bound checks. */
+			kstring_t *xs = &aln[r];
+			const size_t entry0 = xs->l;
+			const size_t name_len = bns_name_len(bns, t.rid);
+			ks_resize(xs, xs->l + name_len + 24 + (size_t)t.n_cigar * 11 + 12 + 24 + 2);
+			kputsn_u(bns->anns[t.rid].name, (int)name_len, xs);
+			kputc_u(',', xs); kputc_u("+-"[t.is_rev], xs); kputl_u(t.pos + 1, xs);
+			kputc_u(',', xs);
+			for (k = 0; k < t.n_cigar; ++k) {
+				kputw_u(t.cigar[k]>>4, xs);
+				kputc_u("MIDSHN"[t.cigar[k]&0xf], xs);
+			}
+			kputc_u(',', xs); kputw_u(t.NM, xs);
+			if (opt->flag & MEM_F_XB) {
+				kputc_u(',', xs); kputw_u(t.score, xs);
+				kputc_u(',', xs); kputw_u(t.mapq, xs);
+			}
+			kputc_u(';', xs);
+			xs->s[xs->l] = 0;
+			free(t.cigar);
 #ifdef BWA_XA6_STATS
-        if (stats_on) {
-            const int discard = !mem_reg2sam_emits_region(opt, a, r);
-            ++xa6_stats.entries[stats_pe][discard];
-            xa6_stats.bytes[stats_pe][discard] += str.l;
-            if (aln[r].l == 0) ++xa6_stats.tags[stats_pe][discard];
-        }
+			if (stats_on) {
+				const int discard = !mem_reg2sam_emits_region(opt, a, r);
+				++xa6_stats.entries[stats_pe][discard];
+				xa6_stats.bytes[stats_pe][discard] += xs->l - entry0;
+				if (entry0 == 0) ++xa6_stats.tags[stats_pe][discard];
+			}
+#else
+			(void)entry0;
 #endif
-		kputsn(str.s, str.l, &aln[r]);
+		}
 	}
 	XA = (char**) calloc(a->n, sizeof(char*));
     xassert(XA != NULL, "out of memory: XA");
@@ -229,6 +233,6 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
 end_gen_alt:
 	if (has_alt != has_alt_stack) free(has_alt);
 	if (!out_hn) free(cnt); // else cnt was handed to *out_hn; caller frees it
-	free(aln); free(str.s);
+	free(aln);
 	return XA;
 }
