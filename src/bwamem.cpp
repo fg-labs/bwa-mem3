@@ -4713,10 +4713,11 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                  * otherwise miss on a random line of the ~0.75 MB table. The
                  * look-ahead runs across SMEMs (and reads of the same chunk);
                  * in the !SA_COMPRESSION build sa_coord holds one SMEM, so it
-                 * only fires on SMEMs with more hits than the distance. The
-                 * --meth path remaps coordinates first and was not measured,
-                 * so it is left alone. */
-                if (!meth_remap && cur + CHAIN_RID_PREFETCH_AHEAD < sa_n)
+                 * only fires on SMEMs with more hits than the distance. Under
+                 * --meth, bns is the seed index's and meth_seed_to_orig's
+                 * bns_pos2rid reads the same bucket of its (twice as large)
+                 * table first, so the same hint serves its remap. */
+                if (cur + CHAIN_RID_PREFETCH_AHEAD < sa_n)
                     bns_prefetch_rid_bucket(bns, sa_coord[cur + CHAIN_RID_PREFETCH_AHEAD]);
 
                 s.qbeg = p->m;
