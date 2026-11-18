@@ -1775,7 +1775,9 @@ jobs:
       # (BWA3_RESCUE_BAND_P1_EXACT=0), instead of by exact width. The
       # trailing argument is the job generator's seed. Run 1 is 100000 jobs,
       # runs 2-11 30000, runs 12-16 10000, run 17 30000, runs 18-29 10000 and
-      # run 30 30000 with the full kernel sweep (KERNEL_SWEEP: a kernel_sweep
+      # run 30 30000, runs 35-38 (the 64-lane AVX-512BW group forced on,
+      # plain, under --meth and under the relation, checked below) 30000 and
+      # 10000, with the full kernel sweep (KERNEL_SWEEP: a kernel_sweep
       # "full" row on a full-depth run); every other row, and every row on a
       # light PR run, runs the same thirty at a fifth of those counts, but at
       # least two of the harness's 2048-job batches
@@ -1874,6 +1876,10 @@ jobs:
           BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCALAR_STRIDE=7 ./rescue_band_harness eq 30000 32
           BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCORING=random ./rescue_band_harness eq 30000 33
           BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_MINSC=30 ./rescue_band_harness eq 10000 34
+          BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 ./rescue_band_harness eq 30000 35
+          BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random ./rescue_band_harness eq 10000 36
+          BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random RB_METH_REL=expand ./rescue_band_harness eq 10000 37
+          BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random RB_METH_REL=expand RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 38
           EOF
           # Without the full kernel sweep, each run keeps its configuration and
           # seed and takes a fifth of its jobs, at least two batches, or three
@@ -1908,6 +1914,20 @@ jobs:
               status=1
             fi
           done < rb_runs.txt
+          # Runs 35-38 take the 64-lane AVX-512BW band group whenever more than 32 jobs are left
+          # (BWA3_RESCUE_BAND_512=100000000), plain and under --meth (converted copies and the
+          # relation): where the harness ran at the AVX-512BW tier they must have run 64-lane groups;
+          # elsewhere that kernel does not exist and they repeat 32-lane rows, reported SKIP.
+          for seed in 35 36 37 38; do
+            log="rb_run_$seed.log"
+            [ -f "$log" ] || continue
+            if grep -q '^kswv tier: avx512bw' "$log"; then
+              grep -q 'groups512=[1-9]' "$log" \
+                || { echo "::error::rescue_band_harness run $seed ran no 64-lane band group at the AVX-512BW tier"; status=1; }
+            else
+              echo "SKIP: rescue_band_harness run $seed ran at the $(sed -n 's/^kswv tier: //p' "$log" | head -1) tier, which has no 64-lane band kernel"
+            fi
+          done
           exit "$status"
 
       # The banded rescue kernels against each other below the end results, the NEON kernels on

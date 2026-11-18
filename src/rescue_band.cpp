@@ -249,7 +249,7 @@ namespace {
 struct rb_global_stats {
     std::atomic<uint64_t> parents{0}, bands1{0}, bands2{0}, r2_band{0}, r2_kswv{0}, single{0};
     std::atomic<uint64_t> cells_req{0}, cells_pad{0}, hull_cells{0}, groups{0}, planned_no{0}, comp_cap{0}, tight{0}, lazy{0};
-    std::atomic<uint64_t> p1_band{0}, p1_kswv{0}, p1_guard{0}, p1_cells_pad{0}, p1_wpad{0};
+    std::atomic<uint64_t> p1_band{0}, p1_kswv{0}, p1_guard{0}, p1_cells_pad{0}, p1_wpad{0}, groups512{0};
     ~rb_global_stats()
     {
         if (!rb_stats_on()) return;
@@ -257,14 +257,15 @@ struct rb_global_stats {
                         "bands_r1=%llu single_band=%llu round2_banded=%llu round2_kswv=%llu bands_r2=%llu "
                         "groups=%llu cells_req=%llu cells_padded=%llu hull_cells_replaced=%llu "
                         "pass1_banded=%llu pass1_kswv=%llu pass1_guard_fallback=%llu pass1_cells_padded=%llu "
-                        "pass1_width_pad=%llu lazy_floor_planned=%llu\n",
+                        "pass1_width_pad=%llu lazy_floor_planned=%llu groups512=%llu\n",
                 (unsigned long long)parents, (unsigned long long)tight, (unsigned long long)planned_no,
                 (unsigned long long)comp_cap, (unsigned long long)bands1, (unsigned long long)single,
                 (unsigned long long)r2_band, (unsigned long long)r2_kswv, (unsigned long long)bands2,
                 (unsigned long long)groups, (unsigned long long)cells_req,
                 (unsigned long long)cells_pad, (unsigned long long)hull_cells,
                 (unsigned long long)p1_band, (unsigned long long)p1_kswv, (unsigned long long)p1_guard,
-                (unsigned long long)p1_cells_pad, (unsigned long long)p1_wpad, (unsigned long long)lazy);
+                (unsigned long long)p1_cells_pad, (unsigned long long)p1_wpad, (unsigned long long)lazy,
+                (unsigned long long)groups512);
     }
 };
 rb_global_stats g_rb_stats;
@@ -787,6 +788,7 @@ void RescueBandBatch::reset()
         g_rb_stats.p1_band += stats_.p1_band; g_rb_stats.p1_kswv += stats_.p1_kswv;
         g_rb_stats.p1_guard += stats_.p1_guard;
         g_rb_stats.p1_cells_pad += stats_.p1_cells_pad; g_rb_stats.p1_wpad += stats_.p1_wpad;
+        g_rb_stats.groups512 += stats_.groups512;
         stats_ = rescue_band_stats();
     }
     /* regid2parent_ entries are rewritten by commit() for every regid of the next batch. */
@@ -1441,7 +1443,8 @@ static long __attribute__((noinline)) rb_kernel_run_general(int form, int kern, 
 /* Run jobs_ in groups of RB_L lanes (or 64 on the AVX-512BW kernel, rb_band512_pct). Pass 0
  * (pass1 == false) merges each lane into its parent (ps_[parent]); pass 1 only needs each lane's
  * gmax / first row / first column, stored in p1res_[parent], and skips the row-max transpose. Stage
- * counters cover pass 0, except pass 1's computed cells and lane widening (p1_cells_pad, p1_wpad). */
+ * counters cover pass 0, except pass 1's computed cells and lane widening (p1_cells_pad, p1_wpad)
+ * and the 64-lane groups of both passes (groups512). */
 void RescueBandBatch::run_jobs(bool pass1)
 {
 #if RB_HAVE_SIMD
@@ -1506,6 +1509,7 @@ void RescueBandBatch::run_jobs(bool pass1)
             const int m = std::min(RB512_L, n - g);
             const long c64 = group_cells(g, m), c0 = group_cells(g, RB_L), c1 = group_cells(g + RB_L, m - RB_L);
             if (100 * c64 <= (long)pct512 * (c0 + c1)) { g512 = true; nl = m; }
+            if (g512 && (st || st1)) stats_.groups512++;
         }
         const int GL = g512 ? RB512_L : RB_L;
 #else

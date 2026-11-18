@@ -208,6 +208,7 @@ struct rescue_band_stats {
      * over lanes of the group's width minus the lane's own (rb_group_key). */
     uint64_t p1_cells_pad = 0, p1_wpad = 0;
     uint64_t lazy = 0;   // parents whose T1 was raised to the ungapped floor (set_lazy), before any decline
+    uint64_t groups512 = 0;   // lane groups (either pass) run on the 64-lane AVX-512BW kernel
 };
 
 /* Per-batch banding state, one per tid (mem_cache::rescue_band). mem_matesw_batch_pre plans (plan +
