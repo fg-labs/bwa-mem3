@@ -758,6 +758,73 @@ for floor in 100000 2147483647; do
         exit 1
     fi
 done
+# Per-lane bands. BWA3_PROBE_RUNG_LANE_BAND=1 runs each pair of a bucket call at its own band
+# need (never above the bucket's width) and certifies it there; 0 runs the whole call at the
+# bucket's width. The default differs by architecture (1 on aarch64, 0 on x86), so both are
+# forced here and each must match --no-band-cert, at the default parameters and at cap 20. The
+# [probe-rung-lanes] records show the setting reached the calls that ran, and with it on, that
+# some pair needed less than its bucket's width (the hist entries are need:pairs).
+ab_lane_band() { # <label> <0|1> <mem args...>
+    local label="$1" lb="$2"
+    shift 2
+    BWA3_PROBE_RUNG_LANE_BAND="$lb" BWA3_PROBE_RUNG_MIN_GROUPS=0 BWA3_PROBE_RUNG_STATS=1 ab_identical "$label" "$@"
+    if ! awk -v lb="$lb" '
+        /^\[probe-rung-lanes\]/ {
+            for (k in f) delete f[k]
+            for (i = 2; i <= NF; i++) { j = index($i, "="); f[substr($i, 1, j - 1)] = substr($i, j + 1) }
+            if (f["lane_band"] + 0 != lb + 0 || f["count"] + 0 <= 0 || f["failed"] + 0 > f["count"] + 0) bad = 1
+            n++
+            m = split(f["hist"], h, ",")
+            tot = 0
+            for (i = 1; i <= m; i++) {
+                split(h[i], kv, ":")
+                tot += kv[2]
+                if (kv[1] + 0 > f["width"] + 0) bad = 1
+                if (kv[1] + 0 < f["width"] + 0) narrow++
+            }
+            if (tot != f["count"] + 0) bad = 1
+        }
+        END { if (n == 0 || bad || narrow == 0) exit 1 }
+    ' "$BAND_CERT_WORK_DIR/ab_def.err"; then
+        echo "FAIL: [probe-rung-lanes] records missing or inconsistent under '$label'" >&2
+        grep '^\[probe-rung-lanes\]' "$BAND_CERT_WORK_DIR/ab_def.err" | head -10 >&2 || true
+        exit 1
+    fi
+}
+ab_lane_band "per-lane bands on" 1
+ab_lane_band "per-lane bands off" 0
+ab_lane_band "per-lane bands on, rung cap 20 (-d 70)" 1 -d 70
+# A negative clipping penalty (-L -20) makes the clip slack, and with it a pair's band need,
+# negative: the rung still runs, per-lane bands turn off (lane_band=0, a negative slack), and
+# the [probe-rung-lanes] records report such a need as 0. Each record's histogram must sum to
+# its pairs, hold no need below 0 or past the width, sum to its need_sum, and (non-vacuity)
+# show some pair at need 0.
+BWA3_PROBE_RUNG_LANE_BAND=1 BWA3_PROBE_RUNG_MIN_GROUPS=0 BWA3_PROBE_RUNG_STATS=1 \
+    ab_identical "negative clipping penalty (-L -20)" -L -20
+if ! awk '
+    /^\[probe-rung-lanes\]/ {
+        for (k in f) delete f[k]
+        for (i = 2; i <= NF; i++) { j = index($i, "="); f[substr($i, 1, j - 1)] = substr($i, j + 1) }
+        if (f["lane_band"] + 0 != 0 || f["count"] + 0 <= 0) bad = 1
+        n++
+        m = split(f["hist"], h, ",")
+        tot = 0
+        sum = 0
+        for (i = 1; i <= m; i++) {
+            split(h[i], kv, ":")
+            if (kv[1] !~ /^[0-9]+$/ || kv[1] + 0 > f["width"] + 0) bad = 1
+            tot += kv[2]
+            sum += kv[1] * kv[2]
+            if (kv[1] + 0 == 0) zero += kv[2]
+        }
+        if (tot != f["count"] + 0 || sum != f["need_sum"] + 0) bad = 1
+    }
+    END { if (n == 0 || bad || zero == 0) exit 1 }
+' "$BAND_CERT_WORK_DIR/ab_def.err"; then
+    echo "FAIL: [probe-rung-lanes] records missing or inconsistent under a negative clipping penalty (-L -20)" >&2
+    grep '^\[probe-rung-lanes\]' "$BAND_CERT_WORK_DIR/ab_def.err" | head -10 >&2 || true
+    exit 1
+fi
 echo "PASS: default == --no-band-cert across non-default -d/-w/-L/-O/-E/-A/-B"
 
 # --- BAM path: same assertion, if samtools is available. ---

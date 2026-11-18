@@ -93,6 +93,13 @@ public:
         wide_->set_guard_overshoot(on);
         if (narrow_) narrow_->set_guard_overshoot(on);
     }
+    void set_lane_band_slack(int slack) override
+    {
+        lane_slack_ = slack < 0 ? -1 : slack;
+        wide_->set_lane_band_slack(lane_slack_);
+        if (narrow_) narrow_->set_lane_band_slack(lane_slack_);
+    }
+    int lane_band_slack() const override { return lane_slack_; }
     void set_meth_cpg(int fr_ref_base, int fr_read, int fr_val) override
     {
         cpg_set_ = true;
@@ -153,6 +160,7 @@ private:
         if (!narrow_) {
             narrow_.reset(make_narrow_(wide_->scratch()));
             if (guard_) narrow_->set_guard_overshoot(true);
+            if (lane_slack_ >= 0) narrow_->set_lane_band_slack(lane_slack_);
             if (cpg_set_) narrow_->set_meth_cpg(cpg_ref_, cpg_read_, cpg_val_);
             if (lc_set_) narrow_->set_lane_compaction(lc_groups_, lc_min_w_);
             if (lc16_set_) narrow_->set_lane_compaction16(lc16_groups_, lc16_rows_);
@@ -165,6 +173,7 @@ private:
     Factory make_narrow_;
     int32_t max8_, max16_;
     bool guard_ = false, cpg_set_ = false, lc_set_ = false, lc16_set_ = false;
+    int lane_slack_ = -1;
     int cpg_ref_ = 0, cpg_read_ = 0, cpg_val_ = 0;
     int lc_groups_ = 0, lc_min_w_ = 0, lc16_groups_ = 0, lc16_rows_ = 0;
 };
