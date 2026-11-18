@@ -608,8 +608,14 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
             D.pair[dl] = Sv.pair[sl];
             int ha = r + (int8_t) Sv.head[sl];
             if (ha < 0) ha = 0;
-            /* As in bandedSWA_compact.inc: the slot from the head on, target rows r to tlen - 1. */
-            for (int c = ha; c <= ncol; c++) {
+            /* As in bandedSWA_compact.inc: the slot from the head on, target rows r to tlen - 1.
+             * The columns stop at the lane's query length, not the superblock's ncol: the lane's
+             * tail never passes qlen - i, so no in-band cell of it reads a later column (its H, F
+             * or query byte), and an out-of-band cell's value is masked before any store, max or
+             * capture. */
+            int cend = Sv.qlenw[sl];
+            if (cend > ncol) cend = ncol;
+            for (int c = ha; c <= cend; c++) {
                 D.H[c * SIMD_WIDTH8 + dl]    = Sv.H[c * SIMD_WIDTH8 + sl];
                 D.F[c * SIMD_WIDTH8 + dl]    = Sv.F[c * SIMD_WIDTH8 + sl];
                 D.seq2[c * SIMD_WIDTH8 + dl] = Sv.seq2[c * SIMD_WIDTH8 + sl];
