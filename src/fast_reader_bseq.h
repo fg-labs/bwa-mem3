@@ -53,6 +53,16 @@ void  fast_kseq_destroy(void *p);
 bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
                         read_arena_t **arena_out, int copy_comment);
 
+/* bseq_read_fast, plus pack_seq: when nonzero, a read whose bases are all
+ * uppercase A/C/G/T is returned two bits a base (seq_packed ==
+ * BSEQ_SEQ_PACKED, see bwa.h); every other read is returned as ASCII,
+ * exactly as bseq_read_fast returns it. Only mem's pipeline passes 1: it
+ * unpacks a batch's reads before aligning them. A packed read must not reach
+ * any other consumer of bseq1_t.seq: mem_process_seqs and the rest of libbwa
+ * read seq as ASCII and do not unpack it. bseq_read_fast is pack_seq 0. */
+bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
+                           read_arena_t **arena_out, int copy_comment, int pack_seq);
+
 /* Held-back stderr, a per-thread sink that is not reader-specific: it was made
  * for a read that runs ahead of its turn (mem's first slice, read while the
  * index loads: preread_main in fastmap.cpp), and main_mem also holds its own

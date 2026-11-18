@@ -116,6 +116,7 @@ static inline void mem_batch_purge(void)
 #include "bwa_shm.h"
 #include "bwa_hugepages.h"
 #include "fast_reader_bseq.h"
+#include "read_pack.h"   /* reads held two bits a base (BWA3_READS_2BIT) */
 #include "rescue_band.h"
 #include "simd_dispatch.h" /* bwa3_kswv_set_ref_len: the AVX2 kswv two-row default */
 #include "alt_lift.h"   /* --alt-project */
@@ -941,6 +942,102 @@ typedef struct {
     int           release;
 } preread_t;
 
+/* ---- Reads held two bits a base (read_pack.h) ------------------------------
+ * The reader packs every read of only uppercase A/C/G/T; step 1 unpacks a
+ * slice's packed reads into aux->seq_unpack_arena before anything reads their
+ * bases, and frees that arena once the cohort's records are built. So a batch
+ * waiting for step 1, and one being written, hold a quarter of a byte a base
+ * for those reads instead of a byte.
+ *
+ * The unpack runs on the step-1 pool in two passes over groups of reads: count
+ * each group's bytes, prefix-sum the groups (serial, one entry per group), then
+ * unpack each group into its own range of one buffer. */
+enum { SEQ_UNPACK_GROUP = 256 };
+
+typedef struct {
+    bseq1_t *seqs;
+    int      n;
+    int64_t *off;     /* per group: bytes, then (after the prefix sum) offset */
+    char    *buf;
+} seq_unpack_ctx_t;
+
+static void seq_unpack_count(void *data, int g0, int ng, int /*tid*/)
+{
+    seq_unpack_ctx_t *c = (seq_unpack_ctx_t *) data;
+    for (int g = g0; g < g0 + ng; ++g) {
+        const int e = (g + 1) * SEQ_UNPACK_GROUP < c->n ? (g + 1) * SEQ_UNPACK_GROUP : c->n;
+        int64_t bytes = 0;
+        for (int i = g * SEQ_UNPACK_GROUP; i < e; ++i)
+            if (c->seqs[i].seq_packed == BSEQ_SEQ_PACKED) bytes += (int64_t) c->seqs[i].l_seq + 1;
+        c->off[g] = bytes;
+    }
+}
+
+static void seq_unpack_fill(void *data, int g0, int ng, int /*tid*/)
+{
+    seq_unpack_ctx_t *c = (seq_unpack_ctx_t *) data;
+    for (int g = g0; g < g0 + ng; ++g) {
+        const int e = (g + 1) * SEQ_UNPACK_GROUP < c->n ? (g + 1) * SEQ_UNPACK_GROUP : c->n;
+        char *dst = c->buf + c->off[g];
+        for (int i = g * SEQ_UNPACK_GROUP; i < e; ++i) {
+            bseq1_t *s = &c->seqs[i];
+            if (s->seq_packed != BSEQ_SEQ_PACKED) continue;
+            read_unpack_acgt((const uint8_t *) s->seq, (size_t) s->l_seq, dst);
+            s->seq = dst;
+            s->seq_packed = BSEQ_SEQ_UNPACKED;
+            dst += (size_t) s->l_seq + 1;
+        }
+    }
+}
+
+/* n_threads: the step-1 pool's size (worker_t.nthreads), so these passes reuse
+ * the pool kt_for runs mem_process_seqs on rather than resizing it. */
+static void seq_unpack_slice(ktp_aux_t *aux, bseq1_t *seqs, int n, int n_threads)
+{
+    if (!aux->pack_reads || aux->legacy_reader || n <= 0) return;
+    const int ng = (n + SEQ_UNPACK_GROUP - 1) / SEQ_UNPACK_GROUP;
+    seq_unpack_ctx_t c = { seqs, n, NULL, NULL };
+    c.off = (int64_t *) malloc((size_t) ng * sizeof(int64_t));
+    if (c.off == NULL) err_fatal(__func__, "failed to allocate %d unpack offsets", ng);
+    kt_for_nt_b(seq_unpack_count, &c, ng, n_threads, 8);
+    int64_t total = 0;
+    for (int g = 0; g < ng; ++g) {
+        const int64_t b = c.off[g];
+        c.off[g] = total;
+        total += b;
+    }
+    if (total > 0) {
+        if (aux->seq_unpack_arena == NULL) aux->seq_unpack_arena = read_arena_create();
+        c.buf = (char *) read_arena_alloc(aux->seq_unpack_arena, (size_t) total);
+        kt_for_nt_b(seq_unpack_fill, &c, ng, n_threads, 8);
+    }
+    free(c.off);
+}
+
+/* Free the cohort's unpacked bases once its records are built. A read marked
+ * BSEQ_SEQ_UNPACKED keeps a dangling seq from here on; nothing reads it (the
+ * write step reads only sam/bams, see its read_arena_destroy). Not walked to
+ * NULL the pointers: that would be one more pass over the cohort, and a pool
+ * pass here would also replace mem_process_seqs' as the one --profile's
+ * balance stats describe. */
+static void seq_unpack_release(ktp_aux_t *aux)
+{
+    read_arena_destroy(aux->seq_unpack_arena);
+    aux->seq_unpack_arena = NULL;
+}
+
+/* BWA3_READS_2BIT: unset, empty or 1 packs (the default); 0 holds every read
+ * as ASCII. Any other value is reported and the default kept, so a typo
+ * cannot silently pick a path. */
+static int mem_reads_2bit_enabled(void)
+{
+    const char *e = getenv("BWA3_READS_2BIT");
+    if (e == NULL || e[0] == '\0' || strcmp(e, "1") == 0) return 1;
+    if (strcmp(e, "0") == 0) return 0;
+    fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_READS_2BIT=%s (expected 0 or 1)\n", e);
+    return 1;
+}
+
 /* The pipeline's read step (step 0): read the next slice, or the next whole
  * cohort, into a new item. With pr (the first-slice prefetch, on its thread,
  * with pr->diag installed), a held-back input error abandons the read (NULL)
@@ -1078,7 +1175,8 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
         ret->read_arena = aux->cohort_arena;
         ret->seqs = aux->legacy_reader
             ? bseq_read_orig(slice_target, &ret->n_seqs, aux->ks, aux->ks2, &sz, &ret->read_arena)
-            : bseq_read_fast(slice_target, &ret->n_seqs, aux->frks, aux->frks2, &sz, &ret->read_arena, aux->copy_comment);
+            : bseq_read_fast_ex(slice_target, &ret->n_seqs, aux->frks, aux->frks2, &sz, &ret->read_arena, aux->copy_comment,
+                                aux->pack_reads);
         if (pr != NULL && pr->diag.fatal) {
             /* A malformed record, held back: preread_take raises it. */
             free(ret);
@@ -1235,6 +1333,23 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
                 char from_lo = is_r2 ? 'g' : 'c';
                 char to   = is_r2 ? 'A' : 'T';
                 int l = s->l_seq;
+                if (s->seq_packed == BSEQ_SEQ_PACKED) {
+                    /* A packed read (read_pack.h) holds only uppercase
+                     * A/C/G/T, so the ASCII path below would change no
+                     * control byte and touch no lowercase base: it would copy
+                     * the bases to meth_orig_seq and replace `from` by `to`.
+                     * Do exactly that on the packed form -- unpacking gives
+                     * the same ASCII copy, and the projected read is still
+                     * all A/C/G/T, so it stays packed and unpacks in step 1
+                     * to the bytes the ASCII projection writes. */
+                    read_arena_t *orig_arena = ret->read_arena ? ret->read_arena : aux->cohort_arena;
+                    xassert(orig_arena != NULL, "--meth: no read arena for meth_orig_seq");
+                    s->meth_orig_seq = (char *)read_arena_alloc(orig_arena, (size_t)l + 1);
+                    read_unpack_acgt((const uint8_t *)s->seq, (size_t)l, s->meth_orig_seq);
+                    s->meth_base_ot = is_r2 ? 0 : 1;
+                    read_pack_replace((uint8_t *)s->seq, (size_t)l, is_r2 ? 2u : 1u, is_r2 ? 0u : 3u);
+                    continue;
+                }
                 /* The fast FASTQ reader keeps a sequence line's full parsed
                  * length even when it holds a control byte (0, TAB, CR, ...).
                  * Everything below treats s->seq as l_seq ASCII bases, and such
@@ -1274,6 +1389,13 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
                     if (c == from || c == from_lo) s->seq[j] = to;
                 }
             }
+        }
+        /* -v 4 only, like cohort_reserve: lets a test tell that the reader
+         * packed reads (and kept others as ASCII), which output never shows. */
+        if (bwa_verbose >= 4 && aux->pack_reads && !aux->legacy_reader) {
+            int n_packed = 0;
+            for (int i = 0; i < ret->n_seqs; ++i) n_packed += ret->seqs[i].seq_packed == BSEQ_SEQ_PACKED;
+            bseq_diag_printf("[0000] reads_2bit: %d of %d reads packed\n", n_packed, ret->n_seqs);
         }
         {
             /* The fast reader's sz is this sum already (it adds each record's
@@ -1490,6 +1612,19 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
     {
         static int task = 0;
         ret->seq = aux->items_processed++;   /* step 1 runs items in pipeline order */
+        /* --profile: the process step's wall and CPU start here, so they
+         * include the unpack below (its two pool passes add to proc_cpu); the
+         * balance stats are the last pool pass's, mem_process_seqs'. */
+        double sp_p0 = 0.0;
+        if (sp_enabled()) {
+            sp_chunk_init(&g_ktfor);          /* reset balance + encode accumulator */
+            g_ktfor.encode = 0.0;             /* accumulate (sp_chunk_init left it NaN) */
+            sp_p0 = sp_wall();
+        }
+        /* Before anything reads this slice's bases (the smart-pair split, the
+         * cohort accumulator and mem_process_seqs all copy or read seq): give
+         * every packed read its ASCII bytes back. */
+        seq_unpack_slice(aux, ret->seqs, ret->n_seqs, w.nthreads);
         stream_ctx_t stream_ctx;
         /* regs must hold the whole COHORT, not just the reads this item carries.
          * A sliced cohort aligns each slice as it arrives and keeps the results
@@ -1571,13 +1706,6 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         }
 
         fprintf(stderr, "[0000] Calling mem_process_seqs.., task: %d\n", task++);
-
-        double sp_p0 = 0.0;
-        if (sp_enabled()) {
-            sp_chunk_init(&g_ktfor);          /* reset balance + encode accumulator */
-            g_ktfor.encode = 0.0;             /* accumulate (sp_chunk_init left it NaN) */
-            sp_p0 = sp_wall();
-        }
 
         uint64_t tim = __rdtsc();
         if (opt->flag & MEM_F_SMARTPE)
@@ -1787,6 +1915,9 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
             ret->n_seqs = aux->cohort_n;
             aux->cohort_seqs = NULL; aux->cohort_n = 0; aux->cohort_cap = 0;
         }
+        /* The cohort is complete and every record is built: its unpacked
+         * bases are dead (the write step reads only sam/bams). */
+        seq_unpack_release(aux);
         tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
 
         /* Release step 0's pre-pass now that mem_process_seqs has finished with
@@ -4577,6 +4708,12 @@ int main_mem(int argc, char *argv[])
             return 1;
         }
     }
+
+    /* BWA3_READS_2BIT is read once the options are parsed, so a bad value is
+     * reported only where it applies (--legacy-reader never packs, and a usage
+     * error stops first), and before the first-slice prefetch below, whose
+     * read step packs. */
+    if (!aux.legacy_reader) aux.pack_reads = mem_reads_2bit_enabled();
 
     /* READS file operations: the inputs are opened by mem_open_inputs, on the
      * first-slice prefetch thread while the index loads (preread_main), or on

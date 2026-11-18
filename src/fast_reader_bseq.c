@@ -11,6 +11,7 @@
 #include "utils.h"   /* err_fatal */
 #include "stage_prof.h"
 #include "read_arena.h"
+#include "read_pack.h"
 
 /* This adapter turns fr_fastq record slices into the bseq1_t array the pipeline
  * consumes. fr_fastq replaced the kseq layer (see fr_fastq.c): records are now
@@ -53,7 +54,7 @@ static inline char *fr_dup_field(const char *src, size_t len)
  * sam/bams/n_bams/cap_bams) stays correct if a field is ever added to bseq1_t.
  * id is overwritten by the caller. */
 static inline void fr_rec_to_bseq1(const fr_fastq_rec_t *r, bseq1_t *s, read_arena_t *arena,
-                                   int copy_comment)
+                                   int copy_comment, int pack_seq)
 {
     memset(s, 0, sizeof(*s));
     /* Honor the bseq1_t.meth_base_ot -1 sentinel ("non-meth") from bwa.h: the
@@ -76,7 +77,30 @@ static inline void fr_rec_to_bseq1(const fr_fastq_rec_t *r, bseq1_t *s, read_are
     s->comment = (copy_comment && r->comment_l) ? fr_dup_field(r->comment, r->comment_l) : 0;
     if (r->seq_l > (size_t)INT_MAX)
         err_fatal(__func__, "sequence of %zu bases exceeds the supported read length (%d)", r->seq_l, INT_MAX);
-    s->seq     = read_arena_dup(arena, r->seq, r->seq_l);
+    /* pack_seq (mem's pipeline, read_pack.h): a read of only uppercase
+     * A/C/G/T is held two bits a base. The pack is tried straight into the
+     * arena; a read with any other byte gives those bytes back (they are the
+     * newest allocation) and is copied as ASCII exactly as before. Nothing is
+     * carved between the two, so the arena ends up as if only the ASCII copy
+     * had been made, with one exception: when the pack needed a new arena
+     * block and the ASCII copy does not fit in that block either (a read of
+     * over about 1 MiB with a base two bits cannot store), the copy grows
+     * another block and the first stays unused for the arena's life. That
+     * costs memory only, once per such read; the bytes are the same.
+     * seq_packed was zeroed by the memset (BSEQ_SEQ_ASCII). */
+    if (pack_seq && r->seq_l > 0) {
+        const size_t pb = read_pack_bytes(r->seq_l);
+        uint8_t *p = (uint8_t *)read_arena_alloc(arena, pb);
+        if (read_pack_acgt(r->seq, r->seq_l, p)) {
+            s->seq = (char *)p;
+            s->seq_packed = BSEQ_SEQ_PACKED;
+        } else {
+            read_arena_unalloc_last(arena, p, pb);
+            s->seq = read_arena_dup(arena, r->seq, r->seq_l);
+        }
+    } else {
+        s->seq = read_arena_dup(arena, r->seq, r->seq_l);
+    }
     s->qual    = r->qual_l ? read_arena_dup(arena, r->qual, r->qual_l) : 0;
     /* seq_l is validated (<= INT_MAX) by the caller before this runs, so the
      * narrowing is safe -- see the guard in bseq_read_fast. */
@@ -151,8 +175,8 @@ void bseq_diag_free(bseq_diag_t *d)
  * unless the thread holds its diagnostics back; then record it and abandon
  * the read (label `held_fatal`). */
 #define BSEQ_FATAL(...) do {                                           \
-        if (tl_diag == NULL) err_fatal(__func__, __VA_ARGS__);         \
-        diag_hold_fatal(__func__, __VA_ARGS__);                        \
+        if (tl_diag == NULL) err_fatal(bseq_fn, __VA_ARGS__);          \
+        diag_hold_fatal(bseq_fn, __VA_ARGS__);                         \
         goto held_fatal;                                               \
     } while (0)
 
@@ -163,6 +187,14 @@ void fast_kseq_destroy(void *p) { fr_fastq_destroy((fr_fastq_t *)p); }
 bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
                         read_arena_t **arena_out, int copy_comment)
 {
+    return bseq_read_fast_ex(chunk_size, n_, ks1_, ks2_, s, arena_out, copy_comment, 0);
+}
+
+bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
+                           read_arena_t **arena_out, int copy_comment, int pack_seq)
+{
+    /* Messages keep the name bseq_read_fast had before pack_seq was added. */
+    static const char bseq_fn[] = "bseq_read_fast";
     fr_fastq_t *p1 = (fr_fastq_t *)ks1_, *p2 = (fr_fastq_t *)ks2_;
     int64_t size = 0, m, n;
     bseq1_t *seqs;
@@ -197,7 +229,7 @@ bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
         if (p2 && g2 == -2)
             BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
         if (p2 && g2 != 1) {                             /* 2nd file has fewer (g2 == 0) */
-            bseq_diag_printf("[W::%s] the 2nd file has fewer sequences.\n", __func__);
+            bseq_diag_printf("[W::%s] the 2nd file has fewer sequences.\n", bseq_fn);
             break;
         }
         /* Reject a >=2 GiB record before it is copied or narrowed: l_seq is an
@@ -250,15 +282,15 @@ bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
              * house style of aborting on allocation failure. */
             bseq1_t *tmp = (bseq1_t *)realloc(seqs, m * sizeof(bseq1_t));
             if (tmp == NULL)
-                err_fatal(__func__, "failed to grow read buffer to %ld records", (long)m);
+                err_fatal(bseq_fn, "failed to grow read buffer to %ld records", (long)m);
             seqs = tmp;
         }
         double _tp = sp_enabled() ? sp_wall() : 0.0;
-        fr_rec_to_bseq1(&r1, &seqs[n], arena, copy_comment);
+        fr_rec_to_bseq1(&r1, &seqs[n], arena, copy_comment, pack_seq);
         seqs[n].id = n;
         size += seqs[n++].l_seq;
         if (p2) {
-            fr_rec_to_bseq1(&r2, &seqs[n], arena, copy_comment);
+            fr_rec_to_bseq1(&r2, &seqs[n], arena, copy_comment, pack_seq);
             seqs[n].id = n;
             size += seqs[n++].l_seq;
         }
@@ -271,7 +303,7 @@ bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
         if (gp == -2)
             BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended");
         if (gp == 1)
-            bseq_diag_printf("[W::%s] the 1st file has fewer sequences.\n", __func__);
+            bseq_diag_printf("[W::%s] the 1st file has fewer sequences.\n", bseq_fn);
     }
     /* PIPE-F6: hand the arena (backing every read's name/seq/qual) to the caller,
      * which destroys it in the write stage once everything it backs is consumed.

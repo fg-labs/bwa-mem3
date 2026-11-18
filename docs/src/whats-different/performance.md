@@ -663,6 +663,30 @@ The Zen 5 timings were taken before PR #588 raised the Zen 5 lockstep widths to
 output identity was re-checked after #588, but the Zen 5 gain was not re-measured
 at 32/32.
 
+## Reads held two bits a base
+
+`mem` keeps more than one batch of reads in memory at once: the batch being
+aligned, the one the reader has ready, and, while it is written, the one before.
+Each read's bases took one byte a base for that whole time. The reader now
+stores a read whose bases are all uppercase `A`, `C`, `G` or `T` at two bits a
+base, a quarter of the bytes. Any other read (one with an `N`, an IUPAC code, a
+lowercase base, a `-` or a control byte) keeps the bytes it was read with. Just
+before a batch is aligned, its packed reads are unpacked in parallel back to the
+exact ASCII the reader saw, and that copy is freed once the batch's records are
+built. The batch waiting to be aligned and the one being written therefore hold
+a quarter of a byte a base for their packed reads, while the batch being aligned
+holds a quarter more than before. Every consumer of a read's bases sees the
+same bytes as before, so output is byte-identical by construction. The two
+read-step consumers that run before the unpack handle the packed form exactly:
+the `--meth` C→T / G→A projection, and the `--dedup-reads` pre-pass, which
+groups the same pairs because packing is a bijection on those four bytes.
+`--legacy-reader` never packs. `test/regression/reads_2bit_identity.sh`
+compares it with `BWA3_READS_2BIT=0` on N-rich reads in every mode.
+
+| Variable | Effect |
+|---|---|
+| `BWA3_READS_2BIT=0\|1` | `1` (default) holds a read of only uppercase `A`/`C`/`G`/`T` two bits a base until its batch is aligned; `0` holds every read's bases as the ASCII it was read with, one byte a base, as before. Any other value is reported (`[W::bwa-mem3] ignoring BWA3_READS_2BIT=… (expected 0 or 1)`) and the default applies. Output is the same either way by design; `test/regression/reads_2bit_identity.sh` compares the two byte for byte and checks the warning. |
+
 ## One batch of read-ahead for paired-end input
 
 `mem` runs three pipeline threads when it has more than two worker threads:

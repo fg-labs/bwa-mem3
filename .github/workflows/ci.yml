@@ -2378,6 +2378,13 @@ jobs:
           DASH_WORK_DIR=/tmp/dash-read-as-n \
           bash test/regression/dash_read_as_n.sh
 
+      - name: reads held two bits a base are byte-identical (N-rich reads, every mode)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          R2B_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          R2B_WORK_DIR=/tmp/reads-2bit \
+          bash test/regression/reads_2bit_identity.sh
+
       - name: byte-identity off==on==auto (cross-read SA-interval dedup)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \

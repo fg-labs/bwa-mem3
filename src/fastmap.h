@@ -108,6 +108,15 @@ typedef struct {
 	int      cohort_n;          /* reads accumulated so far */
 	int      cohort_cap;        /* capacity of cohort_seqs, in reads */
 	int64_t  cohort_first_id;   /* global id of the cohort's first read */
+	/* Reads held two bits a base between ingest and the process step
+	 * (read_pack.h; BWA3_READS_2BIT=0 turns it off). Set once before the
+	 * pipeline starts; the fast reader only (--legacy-reader never packs). */
+	int      pack_reads;
+	/* The process step's unpacked bases for the cohort in flight: every packed
+	 * read of a slice is unpacked here at the top of step 1, and the arena is
+	 * destroyed once the cohort's last slice has been aligned, paired and its
+	 * records built. Owned by step 1; NULL between cohorts. */
+	read_arena_t *seq_unpack_arena;
 	FILE *fp;
 	uint8_t *ref_string;
 	int      ref_string_is_shm;   /* 1 if ref_string aliases shm pages; do not _mm_free. */

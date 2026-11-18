@@ -18,6 +18,7 @@
 #include <mutex>
 
 #include "bntseq.h"       /* nst_nt4_decode */
+#include "read_pack.h"    /* packed bases in the read step's pre-pass */
 #include "bwa.h"          /* bseq1_t */
 #include "utils.h"        /* xassert (survives an EXTRA_CXXFLAGS=-DNDEBUG opt-out build) */
 #include "robin_hood.h"
@@ -116,22 +117,41 @@ static inline void readmemo_hash_fold(uint64_t &h, const uint8_t *s, int len)
     else { mix(s, LIMIT); mix(s + len - LIMIT, LIMIT); }
 }
 
+/* The bytes `seq` holds: l_seq ASCII bytes, or the packed form's
+ * read_pack_bytes(l_seq) when the read step's pre-pass sees a packed read
+ * (read_pack.h). */
+static inline size_t readmemo_seq_bytes(const bseq1_t *r)
+{
+    return r->seq_packed == BSEQ_SEQ_PACKED ? read_pack_bytes((size_t)r->l_seq) : (size_t)r->l_seq;
+}
+
 static inline uint64_t readmemo_pair_hash(const bseq1_t *r1, const bseq1_t *r2)
 {
     uint64_t h = 1469598103934665603ULL;                 /* FNV-1a offset basis */
     h ^= ((uint64_t)(uint32_t)r1->l_seq << 32) | (uint32_t)r2->l_seq;
     h *= 1099511628211ULL;
-    readmemo_hash_fold(h, (const uint8_t *)r1->seq, r1->l_seq);
-    readmemo_hash_fold(h, (const uint8_t *)r2->seq, r2->l_seq);
+    readmemo_hash_fold(h, (const uint8_t *)r1->seq, (int)readmemo_seq_bytes(r1));
+    readmemo_hash_fold(h, (const uint8_t *)r2->seq, (int)readmemo_seq_bytes(r2));
     return h;
+}
+
+/* Equal ASCII bases, packed or not. Two reads whose seq_packed differ never
+ * have equal bases: the reader packs every read it can, so the unpacked one
+ * holds a byte other than uppercase A/C/G/T and the packed one holds none.
+ * Two packed reads of one length have equal bases exactly when their packed
+ * bytes are equal (a bijection, zero padding). So the groups, and with them
+ * role[] and rep_pair[], are the ones the ASCII compare gives. */
+static inline bool readmemo_read_eq(const bseq1_t *a, const bseq1_t *b)
+{
+    return a->l_seq == b->l_seq
+        && (a->seq_packed == BSEQ_SEQ_PACKED) == (b->seq_packed == BSEQ_SEQ_PACKED)
+        && memcmp(a->seq, b->seq, readmemo_seq_bytes(a)) == 0;
 }
 
 static inline bool readmemo_pair_eq(const bseq1_t *a1, const bseq1_t *a2,
                                     const bseq1_t *b1, const bseq1_t *b2)
 {
-    return a1->l_seq == b1->l_seq && a2->l_seq == b2->l_seq
-        && memcmp(a1->seq, b1->seq, (size_t)a1->l_seq) == 0
-        && memcmp(a2->seq, b2->seq, (size_t)a2->l_seq) == 0;
+    return readmemo_read_eq(a1, b1) && readmemo_read_eq(a2, b2);
 }
 
 /* ------------------------------------------------------------------------- *
