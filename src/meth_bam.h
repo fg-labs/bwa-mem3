@@ -72,6 +72,11 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                                         int compression_level,
                                         int n_bgzf_threads);
 
+/* Resize the output buffer of a SAM text writer to `bytes` (0, or a terminal, keeps
+ * htslib's own). Only the size of each write(2) changes, never the bytes written. A no-op
+ * for a BAM container. */
+void meth_bam_writer_set_text_buffer(meth_bam_writer_t *w, long bytes);
+
 /* Write one bam1_t carrying ORIGINAL-reference RIDs. Maps tid and mtid once,
  * in place, immediately before serialization (after all original-reference
  * tags). Invalid/omitted RIDs fail without modification. Do not re-submit a

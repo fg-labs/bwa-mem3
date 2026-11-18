@@ -13,6 +13,7 @@
 #include "meth_xm.h"
 #include "version.h"
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -306,6 +307,15 @@ fail:
     hts_close(w->fp);
     free(w);
     return NULL;
+}
+
+void meth_bam_writer_set_text_buffer(meth_bam_writer_t *w, long bytes)
+{
+    if (w == NULL || w->fp == NULL || bytes <= 0 || bytes > INT_MAX) return;
+    if (w->fp->format.format != sam || w->fp->format.compression != no_compression) return;
+    /* hfile_set_blksize keeps what the header left buffered; it refuses only a size below
+     * that, which leaves htslib's buffer as it was. */
+    hts_set_opt(w->fp, HTS_OPT_BLOCK_SIZE, (int)bytes);
 }
 
 int meth_bam_writer_write(meth_bam_writer_t *w, bam1_t *b)

@@ -689,9 +689,12 @@ static void write_sam_text(FILE *fp, bseq1_t *s)
 #define MEM_SAM_OUT_BUFFER_MIN     4096L
 #define MEM_SAM_OUT_BUFFER_MAX     (1L << 28)
 
-static void mem_set_sam_out_buffer(FILE *fp)
+/* The buffer size BWA_MEM3_OUT_BUFFER asks for (0: keep the library's own), read and
+ * reported once per process. */
+static long mem_sam_out_buffer_bytes(void)
 {
-    static char *buf = NULL;   /* reachable for the life of the process */
+    static long cached = -1;
+    if (cached >= 0) return cached;
     long n = MEM_SAM_OUT_BUFFER_DEFAULT;
     const char *e = getenv("BWA_MEM3_OUT_BUFFER");
     if (e && *e) {
@@ -704,6 +707,14 @@ static void mem_set_sam_out_buffer(FILE *fp)
         else
             n = (long) v;
     }
+    cached = n;
+    return n;
+}
+
+static void mem_set_sam_out_buffer(FILE *fp)
+{
+    static char *buf = NULL;   /* reachable for the life of the process */
+    const long n = mem_sam_out_buffer_bytes();
     if (n == 0 || buf != NULL || isatty(fileno(fp))) return;
     buf = (char *) malloc((size_t) n);
     if (buf == NULL) return;                /* keep the default buffer */
@@ -5638,6 +5649,13 @@ int main_mem(int argc, char *argv[])
                                                  hdr_line, meth_orig_hdr_lines,
                                                  opt->bam_mode, opt->bam_level,
                                                  opt->bam_threads);
+#ifndef DISABLE_OUTPUT
+        /* --meth writes SAM text through htslib, whose output buffer is st_blksize (4 KiB for
+         * a file or pipe): one write(2) per 4 KiB on the write step. Give it the plain SAM
+         * path's buffer (BWA_MEM3_OUT_BUFFER, above). A BAM container keeps htslib's. */
+        if (g_meth_bam_writer != NULL && !opt->bam_mode && (is_o || !isatty(fileno(stdout))))
+            meth_bam_writer_set_text_buffer(g_meth_bam_writer, mem_sam_out_buffer_bytes());
+#endif
         if (g_meth_bam_writer == NULL) {
             fprintf(stderr, "ERROR: meth: failed to open %s writer for '%s'\n",
                     opt->bam_mode ? "BAM" : "SAM", meth_out_path);

@@ -733,7 +733,7 @@ Sapphire Rapids and −0.0% / −0.3% on Graviton 4; single-end: within ±0.1% C
 
 | Variable | Effect |
 |---|---|
-| `BWA_MEM3_OUT_BUFFER=<bytes>` | Size of the SAM text output buffer: `0` keeps the C library's buffer, otherwise 4096 to 268435456 bytes (default 1048576). Any other value is reported on stderr and the default kept. Output is the same at any size; `test/regression/mem_io_cli.sh` checks this and the warning. |
+| `BWA_MEM3_OUT_BUFFER=<bytes>` | Size of the SAM text output buffer (also the `--meth` SAM writer's; a BAM container keeps its own): `0` keeps the C library's (under `--meth`, htslib's) buffer, otherwise 4096 to 268435456 bytes (default 1048576). Any other value is reported on stderr and the default kept. Output is the same at any size; `test/regression/mem_io_cli.sh` and, under `--meth`, `test/regression/meth_sam_output.sh` check this and the warning. |
 
 ## Reads held two bits a base
 
