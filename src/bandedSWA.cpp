@@ -963,6 +963,14 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
         {
             if (cpg_) smithWatermanBatchWrapper8Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
             else      smithWatermanBatchWrapper8Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+        } else if (compact_groups_ > 0) {
+            /* A call that does not compact (one group, or a band below the floor) runs the
+             * driver's lean row at one group per superblock: the same fields as the plain
+             * kernel below (test_bandedswa_compact.cpp compares them), with its narrow row
+             * trackers, counted trim and first / last column tracking. Compaction off keeps
+             * the plain kernel, the reference the tests compare against. */
+            if (cpg_) smithWatermanBatchWrapper8Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, 1, false);
+            else      smithWatermanBatchWrapper8Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, 1, false);
         } else {
             if (cpg_) smithWatermanBatchWrapper8<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
             else      smithWatermanBatchWrapper8<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
