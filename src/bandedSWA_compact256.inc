@@ -137,7 +137,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                                                          uint8_t *seqBufQer,
                                                          int32_t numPairs,
                                                          int32_t w,
-                                                         int K)
+                                                         int K,
+                                                         bool counted)
 {
     if (K < 1) K = 1;
     if (K > BSW_COMPACT_GROUPS_MAX) K = BSW_COMPACT_GROUPS_MAX;
@@ -243,7 +244,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
     for (int32_t sb0 = 0; sb0 < roundNumPairs; sb0 += K * SIMD_WIDTH8) {
         const int nv = std::min(K, (int) ((roundNumPairs - sb0) / SIMD_WIDTH8));
         int nrow = 0, ncol = 0;
-        compact_counts_.superblocks++;
+        if (counted) compact_counts_.superblocks++;
         for (int q = sb0; q < sb0 + nv * SIMD_WIDTH8; q++) {
             const SeqPair &sp = pairArray[q];
             if (sp.len1 < 0 || sp.len1 >= MAX_SEQ_LEN8)
@@ -512,11 +513,13 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
             }
             /* The exact lane stop, in int32 lanes (the bound of bsw8_exact_stop_neon in
              * bandedSWA_compact.inc). The narrowed head is at most the lane's first nonzero
-             * column, so c0 = i + head is a valid lower bound for it. Candidates: live lanes whose
-             * row max is below their running max (B >= the row max, and B <= max is needed). */
+             * column, so c0 = i + head is a valid lower bound for it. Candidates: live lanes with a
+             * gscore whose row max is below their running max (B >= the row max, and B <= max is
+             * needed; B < gscore is needed, which a lane without a gscore never meets). */
             if (xs_on) {
-                const __m256i cand8 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_max_epu8(maxRS1, maxScore256), maxRS1),
-                                                          exit0);
+                const __m256i cand8 = _mm256_and_si256(
+                    _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_max_epu8(maxRS1, maxScore256), maxRS1), exit0),
+                    _mm256_load_si256((const __m256i *) V.gset8));
                 if (!_mm256_testz_si256(cand8, cand8)) {
                     int8_t c_a[SIMD_WIDTH8] __attribute((aligned(32))), rm_a[SIMD_WIDTH8] __attribute((aligned(32)));
                     int8_t ms_a[SIMD_WIDTH8] __attribute((aligned(32))), hd_a[SIMD_WIDTH8] __attribute((aligned(32)));
@@ -544,10 +547,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                         const __m256i h0v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(V.h0 + base)));
                         const __m256i tl  = _mm256_loadu_si256((const __m256i *)(V.tlenw + base));
                         const __m256i ql  = _mm256_loadu_si256((const __m256i *)(V.qlenw + base));
-                        /* gscore, -1 where unset */
-                        const __m256i gs8 = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(V.gset8 + base)));
-                        const __m256i gb  = _mm256_blendv_epi8(_mm256_set1_epi32(-1),
-                            _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(V.gbest8 + base))), gs8);
+                        /* gscore: set on every candidate lane (cand8 requires gset8) */
+                        const __m256i gb  = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(V.gbest8 + base)));
                         const __m256i rows = _mm256_sub_epi32(tl, vip1);
                         /* nonzero cells of row i, from column c0 on */
                         const __m256i c0 = _mm256_add_epi32(hd, vi);
@@ -574,7 +575,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                         int8_t s_a[SIMD_WIDTH8] __attribute((aligned(32)));
                         for (int l = 0; l < SIMD_WIDTH8; l++) s_a[l] = (stop_bits >> l) & 1 ? (int8_t) 0xFF : 0;
                         exit0 = _mm256_andnot_si256(_mm256_load_si256((const __m256i *) s_a), exit0);
-                        compact_counts_.xstops += (uint64_t) __builtin_popcount(stop_bits);
+                        if (counted) compact_counts_.xstops += bsw_early_stops(stop_bits, V.mlenw, i);
                     }
                 }
             }

@@ -178,9 +178,10 @@ std::vector<ExtPair> reuse_batch(std::mt19937_64 &rng, int lanes, const std::vec
 /// Score `batch` on `tier` with compaction at `groups` / `min_w` and with it off
 /// (the whole batch, then each pair alone); every field must agree. Returns the
 /// number of disagreements; adds the compacted run's counters to `moves` and
-/// `retired`.
+/// `retired`, and all four to `*all` when it is given.
 int check_batch(const Tier &tier, const ExtScoring &sc, const std::vector<ExtPair> &batch, int w, int groups,
-                int min_w, const std::string &what, uint64_t &moves, uint64_t &retired)
+                int min_w, const std::string &what, uint64_t &moves, uint64_t &retired,
+                BswCompactCounts *all = nullptr)
 {
     std::vector<const ExtPair *> ptrs;
     for (const ExtPair &p : batch) ptrs.push_back(&p);
@@ -191,6 +192,12 @@ int check_batch(const Tier &tier, const ExtScoring &sc, const std::vector<ExtPai
     const BswCompactCounts c = cmp->lane_compaction_counts();
     moves += c.moves;
     retired += c.retired;
+    if (all) {
+        all->superblocks += c.superblocks;
+        all->moves += c.moves;
+        all->retired += c.retired;
+        all->xstops += c.xstops;
+    }
     int bad = 0;
     for (size_t q = 0; q < batch.size(); q++) {
         const ExtResult alone = bwa_tests::score_bsw_batch(*plain, {ptrs[q]}, 8, w)[0];
@@ -227,6 +234,42 @@ TEST_CASE("lane compaction: staggered finishes, cascading retirements, every fie
         MESSAGE(tier.name << ": " << moves << " moves, " << retired << " groups retired by evacuation");
         CHECK(moves > 100);
         CHECK(retired > 20);
+        CHECK(bad == 0);
+    }
+}
+
+TEST_CASE("lane compaction: a call that does not compact (narrow band, one group) equals plain and alone"
+          * doctest::test_suite("unit/bandedswa")) {
+    // With compaction on, AVX2 runs such calls through the driver's lean row at one group per
+    // superblock, uncounted; the other tiers run their plain kernel on both sides. So every
+    // counter stays 0 on every tier. That the AVX2 calls took the lean row is not checked here:
+    // the uncounted run leaves no trace, and a counter for it would sit in the hot driver.
+    for (const Tier &tier : compacting_tiers()) {
+        std::mt19937_64 rng(0x1EA4F1A7ull);
+        uint64_t moves = 0, retired = 0;
+        BswCompactCounts all;
+        int bad = 0;
+        const ExtScoring scs[] = {scoring(1, 4, 6, 1, 6, 1, 100, 5), scoring(1, 4, 6, 1, 6, 1, 20, 5),
+                                  scoring(2, 5, 7, 2, 5, 3, 150, 0), scoring(1, 9, 12, 1, 3, 2, 60, 20)};
+        for (int rep = 0; rep < 6; rep++) {
+            const ExtScoring sc = with_matrix(scs[rep % 4], rep % 3);
+            const std::vector<ExtPair> batch = staggered_batch(rng, tier.lanes, 3);
+            for (int w : {8, 16, 24, 30})   // below the default floor of 31
+                bad += check_batch(tier, sc, batch, w, BSW_COMPACT_GROUPS_AVX2, BSW_COMPACT_MIN_W_DEFAULT,
+                                   "narrow band", moves, retired, &all);
+            const std::vector<ExtPair> one(batch.begin(), batch.begin() + tier.lanes);
+            const std::vector<ExtPair> part(batch.begin(), batch.begin() + tier.lanes - 5);
+            for (int w : {40, 100}) {
+                bad += check_batch(tier, sc, one, w, BSW_COMPACT_GROUPS_AVX2, BSW_COMPACT_MIN_W_DEFAULT,
+                                   "one group", moves, retired, &all);
+                bad += check_batch(tier, sc, part, w, BSW_COMPACT_GROUPS_AVX2, BSW_COMPACT_MIN_W_DEFAULT,
+                                   "partial group", moves, retired, &all);
+            }
+        }
+        CHECK(all.moves == 0);   // nothing compacts
+        CHECK(all.retired == 0);
+        CHECK(all.superblocks == 0);   // and no run is counted: the AVX2 one-group runs pass counted=false
+        CHECK(all.xstops == 0);
         CHECK(bad == 0);
     }
 }
@@ -488,7 +531,7 @@ TEST_CASE("lane compaction: the default setting, the band and batch-size gates a
         const uint64_t default_superblocks = default_groups > 0 ? (uint64_t)((3 + default_groups - 1) / default_groups) : 0;
         MESSAGE(tier.name << ": compaction " << std::string(on_by_default ? "on" : "off") << " by default");
         CHECK(superblocks(all, 31, -1000, 0).superblocks == default_superblocks);
-        CHECK(superblocks(all, 30, -1000, 0).superblocks == 0);          // w <= 30 keeps the plain wrapper
+        CHECK(superblocks(all, 30, -1000, 0).superblocks == 0);          // w <= 30 does not compact
         CHECK(superblocks(one_group, 100, 8, 0).superblocks == 0);       // one group: nothing to compact
         CHECK(superblocks(all, 100, 0, 0).superblocks == 0);
         CHECK(superblocks(all, 100, -5, 0).superblocks == 0);

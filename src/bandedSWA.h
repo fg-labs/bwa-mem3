@@ -305,7 +305,8 @@ typedef struct {
 #define BSW_COMPACT_GROUPS_AVX512  4    /* groups per superblock, AVX-512BW (64 lanes) */
 #define BSW_COMPACT_GROUPS_MAX     32
 /* Bands of w <= 30 (the short probe rungs of the extension ladder) have few early-finishing
- * lanes, so compaction would only pay its driver overhead there; they keep the plain wrapper. */
+ * lanes, so compaction would only pay its driver overhead there; they do not compact (AVX2 runs
+ * them, and every one-group call, on the driver's lean row at one group per superblock). */
 #define BSW_COMPACT_MIN_W_DEFAULT  31
 
 /* Same-row lane compaction in getScores16 (set_lane_compaction16; the drivers are
@@ -501,10 +502,11 @@ public:
      * pairs stop costing vector rows. Every result field equals the plain wrapper's (exact by
      * lane independence; see bandedSWA_compact.inc). `groups` <= 0 runs the plain wrapper;
      * larger values are capped at BSW_COMPACT_GROUPS_MAX. Only bands w >= `min_w` compact, and
-     * only batches of more than one lane group. The defaults are the measured production
-     * setting: on AVX-512BW 4 groups, on AVX2 6, on NEON 8 groups on every aarch64 build, Apple
-     * silicon included (BSW8_ROW_LEAN; the compaction driver always runs that row), off only in
-     * -DBSW8_ROW_LEAN=0 builds, all at w >= 31. Other values exist for the unit tests, which
+     * only batches of more than one lane group (with compaction on, AVX2 runs the calls that do
+     * not compact on the driver's lean row, one group per superblock). The defaults are the
+     * measured production setting: on AVX-512BW 4 groups, on AVX2 6, on NEON 8 groups on every aarch64
+     * build, Apple silicon included (BSW8_ROW_LEAN; the compaction driver always runs that row), off
+     * only in -DBSW8_ROW_LEAN=0 builds, all at w >= 31. Other values exist for the unit tests, which
      * compare the two paths on the same build. Set at setup, before getScores; like the rest
      * of this object's state it is not for concurrent use. */
     virtual void set_lane_compaction(int groups, int min_w) = 0;
@@ -763,14 +765,17 @@ public:
                             int32_t w,
                             uint8_t myband[]);
     // Same-row lane compaction: superblocks of K 32-lane groups in row lockstep; see
-    // bandedSWA_compact256.inc and set_lane_compaction.
+    // bandedSWA_compact256.inc and set_lane_compaction. At K = 1 it is the lean row without
+    // compaction (getScores8's calls that do not compact); `counted` false keeps such a call out
+    // of lane_compaction_counts.
     template <bool CPG>
     void smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                                            uint8_t *seqBufRef,
                                            uint8_t *seqBufQer,
                                            int32_t numPairs,
                                            int32_t w,
-                                           int K);
+                                           int K,
+                                           bool counted = true);
     // 16 bit vector code section
     void getScores16(SeqPair *pairArray,
                      uint8_t *seqBufRef,
