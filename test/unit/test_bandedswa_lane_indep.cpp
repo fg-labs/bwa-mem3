@@ -39,6 +39,12 @@
 //      16-bit kernel: every pair, read back by (seqid, regid), carries its scalar
 //      result, with extension dedup off and on (with it on, only the distinct jobs are
 //      handed to the kernel).
+//   4. Dedup's in-place layout: batches whose repeats sit early, late, everywhere or
+//      nowhere, through every tier call. With dedup on the call partitions the pair
+//      array into [repeats | distinct jobs] by swapping pairs, scores the distinct jobs
+//      where they lie and copies each repeat its job's result, so every pair must come
+//      back once, whole (every field the kernels do not write unchanged) and with its
+//      scalar result.
 
 #include <algorithm>
 #include <cstdint>
@@ -650,6 +656,126 @@ TEST_CASE("bandedSWA 8-bit tier dispatch past the int8 band limit gives the scal
             << " repeated jobs, " << dedup_batches << " batches scoring fewer jobs than pairs");
     CHECK(dups > 0);
     CHECK(dedup_batches > 0);
+}
+
+/// Dedup scores a batch's distinct jobs in place: the pair array is partitioned into
+/// [repeats | distinct jobs] by swaps, the kernel scores the distinct jobs at the back
+/// (its padding lanes past the array's last pair) and each repeat takes its job's result.
+/// Batch layouts that stress the partition: a repeat in the second slot (the distinct
+/// job in the first slot swaps), one job repeated n times (a single distinct job, swapped
+/// to the last slot), repeats only at the end (every repeat swaps), repeats spread through the
+/// batch, and no repeat (scored with no swap). Through each tier call, with dedup off and
+/// on, every pair must come back exactly once with its scalar result, the kernel must see
+/// only the distinct jobs, and every field the kernels do not write (all but the six
+/// results and `id`) must be the pair's own.
+TEST_CASE("bandedSWA tier call: dedup's in-place layout keeps every pair whole"
+          * doctest::test_suite("unit/bandedswa")) {
+    const ExtScoring sc = scoring(1, 4, 6, 1, 6, 1, 100, 5, false);
+    const int w = 50, n = 40;
+    const std::vector<Kernel> kernels = host_kernels();
+    REQUIRE(!kernels.empty());
+    std::mt19937_64 rng(0x1D7ACE00ull);
+    // A pool of distinct jobs, all inside the 8-bit envelope at w (so one pool serves every
+    // tier call). Random bases, lengths and h0: no two coincide at this seed.
+    std::vector<ExtPair> pool;
+    int attempts = 0;
+    while ((int)pool.size() < n) {
+        REQUIRE(++attempts < 100 * n);
+        ExtPair p;
+        const int len2 = 1 + (int)(rng() % 100), len1 = len2 + (int)(rng() % 60);
+        p.h0 = 1 + (int)(rng() % 60);
+        if (!bsw8_envelope_ok(len1, len2, w, sc.a, sc.zdrop, p.h0)) continue;
+        p.target.resize(len1);
+        for (auto &c : p.target) c = (uint8_t)(rng() % 4);
+        p.query.resize(len2);
+        for (int q = 0; q < len2; q++) p.query[q] = rng() % 100 < 10 ? (uint8_t)(rng() % 4) : p.target[q];
+        pool.push_back(std::move(p));
+    }
+    std::vector<ExtResult> want_job;
+    for (const ExtPair &p : pool) want_job.push_back(bwa_tests::run_mem3_scalar(sc, p, w));
+
+    struct Layout { const char *name; std::vector<int> job_of; };
+    std::vector<Layout> layouts(5);
+    layouts[0].name = "repeat in slot 1";
+    layouts[1].name = "one job";
+    layouts[2].name = "repeats last";
+    layouts[3].name = "repeats spread";
+    layouts[4].name = "no repeat";
+    for (int q = 0; q < n; q++) {
+        layouts[0].job_of.push_back(q == 0 ? 0 : q - 1);
+        layouts[1].job_of.push_back(0);
+        layouts[2].job_of.push_back(q < 30 ? q : q - 30);
+        layouts[3].job_of.push_back((q * 7) % 11);
+        layouts[4].job_of.push_back(q);
+    }
+    long checked = 0;
+    for (const char *dedup : {"off", "on"}) {
+        const bwa_tests::ScopedDedupMode dedup_mode(dedup);
+        for (const Layout &lay : layouts) {
+            std::vector<const ExtPair *> batch;
+            for (int q = 0; q < n; q++) batch.push_back(&pool[lay.job_of[q]]);
+            std::vector<int> jobs_used(lay.job_of);
+            std::sort(jobs_used.begin(), jobs_used.end());
+            const long distinct = (long)(std::unique(jobs_used.begin(), jobs_used.end()) - jobs_used.begin());
+            for (BswExtCall tier : {BSW_EXT_CALL_8, BSW_EXT_CALL_16, BSW_EXT_CALL_SCALAR}) {
+                for (const Kernel &k : kernels) {
+                    INFO("kernel " << k.name << " dedup=" << std::string(dedup) << " layout=" << lay.name
+                                   << " tier=" << (int)tier);
+                    bwa_tests::BswBatch b(batch);
+                    // Distinct values in the fields the kernels never write, so a pair that
+                    // comes back with another pair's fields (or a stale slot) is caught.
+                    for (int q = 0; q < n; q++) {
+                        b.sp[q].tight_band = 1 + q;
+                        b.sp[q].chain_band = 2 + q;
+                        b.sp[q].ugp_walk_score = 3 + q;
+                        b.sp[q].ugp_r_attempted = (uint8_t)(q & 1);
+                        b.sp[q].meth_hyp = (int8_t)(q % 3 - 1);
+                        b.sp[q].probe_band = (int16_t)(5 + q);
+                    }
+                    const std::vector<SeqPair> in(b.sp.begin(), b.sp.begin() + n);
+                    std::vector<SeqPair> scratch(b.sp.size());
+                    std::vector<int32_t> hist(MAX_SEQ_LEN16 + 1, 0);
+                    CountingBsw bsw(k.make(sc));
+                    bsw_extend_tier_call(tier, &bsw, b.sp.data(), b.ref.data(), b.qer.data(), n, w,
+                                         scratch.data(), hist.data());
+                    CHECK(bsw.calls == 1);
+                    CHECK(bsw.scored == (std::string(dedup) == "on" ? distinct : (long)n));
+                    std::vector<char> seen(n, 0);
+                    int bad = 0;
+                    for (int s = 0; s < n; s++) {
+                        const SeqPair &p = b.sp[s];
+                        const int q = p.seqid - 1000;
+                        REQUIRE(q >= 0);
+                        REQUIRE(q < n);
+                        REQUIRE(p.regid == 7 * q + 3);
+                        REQUIRE_FALSE(seen[q]);
+                        seen[q] = 1;
+                        const SeqPair &o = in[q];
+                        CHECK(p.idr == o.idr);
+                        CHECK(p.idq == o.idq);
+                        CHECK(p.len1 == o.len1);
+                        CHECK(p.len2 == o.len2);
+                        CHECK(p.h0 == o.h0);
+                        CHECK(p.tight_band == o.tight_band);
+                        CHECK(p.chain_band == o.chain_band);
+                        CHECK(p.ugp_walk_score == o.ugp_walk_score);
+                        CHECK(p.ugp_r_attempted == o.ugp_r_attempted);
+                        CHECK(p.meth_hyp == o.meth_hyp);
+                        CHECK(p.probe_band == o.probe_band);
+                        ExtResult got;
+                        got.score = p.score; got.qle = p.qle; got.tle = p.tle; got.gtle = p.gtle;
+                        got.gscore = p.gscore; got.max_off = p.max_off;
+                        const ExtResult &want = want_job[lay.job_of[q]];
+                        checked++;
+                        if (got == want) continue;
+                        if (bad++ < 3) MESSAGE("pair " << q << ": " << show(got) << " vs scalar " << show(want));
+                    }
+                    CHECK(bad == 0);
+                }
+            }
+        }
+    }
+    MESSAGE("dedup in-place layouts: " << checked << " pair results");
 }
 
 #endif // HAVE_BSW_VECTOR_8_16

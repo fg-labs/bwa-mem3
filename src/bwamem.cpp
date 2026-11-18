@@ -7463,9 +7463,9 @@ static inline void bsw_score_batch(BswMethTier tier, IBandedPairWiseSW *bsw,
     }
 }
 
-struct BswJobResult { int32_t score, tle, qle, gscore, gtle, max_off; };
-
-static inline void bsw_apply_result(SeqPair &sp, const BswJobResult &r)
+/* Copy a scored job's six result fields (the only fields the kernels write on a real
+ * lane) onto a repeat of that job. */
+static inline void bsw_apply_result(SeqPair &sp, const SeqPair &r)
 {
     sp.score = r.score; sp.tle = r.tle; sp.qle = r.qle;
     sp.gscore = r.gscore; sp.gtle = r.gtle; sp.max_off = r.max_off;
@@ -7849,7 +7849,22 @@ struct BswExtTimer {
  * once within this batch and copy its result to the repeats. Byte-identical to
  * scoring all n: every candidate sharing a fingerprint is byte-verified
  * (memcmp on both sequences) before its result is reused, so a fingerprint
- * collision can only cost an extra memcmp, never a wrong or lost dedup. */
+ * collision can only cost an extra memcmp, never a wrong or lost dedup.
+ *
+ * The distinct jobs are scored in place, in pa itself, with no copy of them.
+ * A first pass fingerprints each pair and assigns it a group (the first
+ * occurrence of a job is its group's representative). A batch with no repeat
+ * (m == n) is then scored as is, exactly as with dedup off. Otherwise a second
+ * pass partitions pa into [repeats | reps] by swapping each rep found in
+ * pa[0, nd) with a repeat found in pa[nd, n) (nd = n - m repeats; at most nd
+ * swaps, none for the reps already in place). The kernel scores the m reps at
+ * pa + nd, so its padding lanes land past pa[n), in the slack the caller keeps
+ * for the dedup-off call, and each repeat in pa[0, nd) then takes its group's
+ * result. The partition changes only which pairs share a SIMD lane group (the
+ * tier's length sort already reorders them), and every pair is scored in its own
+ * lane, so the results do not depend on it. The caller reads every pair back
+ * by (seqid, regid), in any order.
+ */
 static inline void bsw_tier_kernel(BswMethTier tier, IBandedPairWiseSW *bsw,
         SeqPair *pa, uint8_t *ref, uint8_t *qer, int n, int nthreads, int32_t w,
         SeqPair *sort_scratch, int32_t *hist)
@@ -7886,14 +7901,14 @@ static inline void bsw_tier_kernel(BswMethTier tier, IBandedPairWiseSW *bsw,
     const int64_t net_band = 2 * (int64_t)w + 1;
     if (net_measure) net_t0 = std::chrono::steady_clock::now();
 
-    static thread_local std::vector<int>          miss_grp;    /* per pair: miss-group, or -1 if cache-resolved */
-    static thread_local std::vector<SeqPair>      repbuf;      /* one rep per distinct miss (to score) */
-    static thread_local std::vector<int>          next_grp;    /* per miss-group: next group (1-based) in its hash chain, 0 = end (intrusive bucket) */
-    static thread_local std::vector<BswJobResult> miss_res;    /* per miss-group: scored result */
-    static thread_local robin_hood::unordered_flat_map<uint64_t,int> missidx; /* content hash -> head miss-group of the chain (this batch) */
+    static thread_local std::vector<int> grp;       /* per pair: its group */
+    static thread_local std::vector<int> rep_of;    /* per group: its rep's index in pa (pass 1) */
+    static thread_local std::vector<int> next_grp;  /* per group: next group (1-based) on its fingerprint chain, 0 = end (intrusive bucket) */
+    static thread_local std::vector<int> slot_of;   /* per group: the slot its scored rep landed in */
+    static thread_local robin_hood::unordered_flat_map<uint64_t,int> missidx; /* content hash -> head group of the chain (this batch) */
 
-    miss_grp.assign(n, -1);
-    repbuf.clear();
+    grp.resize((size_t)n);   /* every entry is written below */
+    rep_of.clear();
     next_grp.clear();
     missidx.clear();
 
@@ -7908,7 +7923,7 @@ static inline void bsw_tier_kernel(BswMethTier tier, IBandedPairWiseSW *bsw,
         }
         const uint64_t hv = bsw_job_hash(s1, len1, s2, len2, h0);
 
-        /* miss: dedup against distinct misses already seen in THIS batch. Every
+        /* Dedup against the distinct jobs already seen in THIS batch. Every
          * candidate sharing this fingerprint is byte-compared (walking the
          * intrusive chain), so a fingerprint collision costs an extra memcmp --
          * it never SPLITS a true group and loses the dedup, which a single-slot
@@ -7916,70 +7931,71 @@ static inline void bsw_tier_kernel(BswMethTier tier, IBandedPairWiseSW *bsw,
         int g = -1;
         int &head = missidx[hv];        /* value-inits to 0 on a new key; groups are stored 1-based, 0 = empty chain */
         for (int cand = head; cand > 0; cand = next_grp[cand - 1]) {
-            const SeqPair &rep = repbuf[cand - 1];
+            const SeqPair &rep = pa[rep_of[cand - 1]];
             if (rep.len1 == len1 && rep.len2 == len2 && rep.h0 == h0
                 && memcmp(ref + rep.idr, s1, (size_t)len1) == 0
                 && memcmp(qer + rep.idq, s2, (size_t)len2) == 0) { g = cand - 1; break; }
         }
         if (g < 0) {
-            g = (int)repbuf.size();
-            repbuf.push_back(pa[i]);
+            g = (int)rep_of.size();
+            rep_of.push_back(i);
             next_grp.push_back(head);   /* prepend: new group's chain-next is the old head (0 = end) */
             head = g + 1;               /* store 1-based so a fresh map slot (0) reads as "empty" */
         }
-        miss_grp[i] = g;
+        grp[i] = g;
     }
 
-    const int m = (int)repbuf.size();
+    const int m  = (int)rep_of.size();
+    const int nd = n - m;   /* repeats */
     if (bsw_dedup_stats_on()) {   /* count distinct-within-batch vs total */
         g_dedup_total.fetch_add((uint64_t)n, std::memory_order_relaxed);
         g_dedup_distinct.fetch_add((uint64_t)m, std::memory_order_relaxed);
     }
-    if (m > 0) {
-        /* tag each rep's group in the unused `id` field before scoring permutes
-         * repbuf. The kernels write `id` only on the padding lanes
-         * (pairArray[ii].id = ii for ii >= numPairs), never on a real slot, and
-         * sortPairsLen moves whole SeqPairs -- so id survives the reorder and
-         * identifies each scored rep's group with no second map (the old
-         * (seqid,regid) repkey2grp). */
-        for (int g = 0; g < m; g++) {
-            if (net_measure) { const int64_t l1 = repbuf[g].len1;
-                net_dp_cells += (int64_t)repbuf[g].len2 * (l1 < net_band ? l1 : net_band); }
-            repbuf[g].id = g;
+
+    if (nd > 0) {
+        /* Partition into [repeats | reps]: a pair is its group's rep iff
+         * rep_of[grp[i]] == i. Swap each rep in pa[0, nd) with the next repeat
+         * in pa[nd, n); the two counts are equal, so the scan cannot run off. */
+        for (int lo = 0, hi = nd; lo < nd; lo++) {
+            if (rep_of[grp[lo]] != lo) continue;              /* a repeat: stays */
+            while (rep_of[grp[hi]] == hi) hi++;               /* next repeat behind nd */
+            std::swap(pa[lo], pa[hi]);
+            std::swap(grp[lo], grp[hi]);
+            hi++;
         }
+        /* Tag each rep's group in the `id` field before scoring permutes
+         * pa[nd, n). The kernels write `id` only on the padding lanes
+         * (pairArray[ii].id = ii for ii >= numPairs), never on a real slot, and
+         * the length sorts move whole SeqPairs, so `id` survives the reorder.
+         * Nothing reads a real pair's `id` after the call. */
+        for (int k = nd; k < n; k++) pa[k].id = grp[k];
+    }
+    SeqPair *reps = pa + nd;
+    if (net_measure)
+        for (int k = 0; k < m; k++) { const int64_t l1 = reps[k].len1;
+            net_dp_cells += (int64_t)reps[k].len2 * (l1 < net_band ? l1 : net_band); }
 
-        /* The kernels write and (guardedly) prefetch padding lanes past
-         * numPairs; the caller's seqPair buffers are ALWAYS allocated as
-         * (numPairs-bound + MAX_LINE_LEN), so every kernel is written against
-         * that guaranteed slack. repbuf must honor the same contract -- a tight
-         * roundup(m, SIMD_WIDTH8) is not enough and overruns the heap. Value-
-         * initialization zeroes len1/len2/idr/idq so the slack lanes stay inert. */
-        repbuf.resize((size_t)((m + SIMD_WIDTH8 - 1) / SIMD_WIDTH8) * SIMD_WIDTH8
-                      + MAX_LINE_LEN);
+    std::chrono::steady_clock::time_point net_k0;
+    if (net_measure) net_k0 = std::chrono::steady_clock::now();
+    bsw_score_batch(tier, bsw, reps, ref, qer, m, nthreads, w, sort_scratch, hist);
+    if (net_measure)
+        net_kernel_ns = std::chrono::duration<double, std::nano>(
+                            std::chrono::steady_clock::now() - net_k0).count();
 
-        std::chrono::steady_clock::time_point net_k0;
-        if (net_measure) net_k0 = std::chrono::steady_clock::now();
-        bsw_score_batch(tier, bsw, repbuf.data(), ref, qer, m, nthreads, w, sort_scratch, hist);
-        if (net_measure)
-            net_kernel_ns = std::chrono::duration<double, std::nano>(
-                                std::chrono::steady_clock::now() - net_k0).count();
-
-        /* map each scored rep back to its miss-group by the `id` tag set above.
+    if (nd > 0) {
+        /* Map each group to its scored rep's slot by the `id` tag set above.
          * `id` is kernel-controlled: guard it before indexing so a tier that
          * violates the "id survives untouched on real slots" contract fails
-         * loudly (xassert fires under -DNDEBUG too) instead of scattering out of
-         * bounds and corrupting the heap. */
-        miss_res.resize(m);
+         * loudly (xassert fires under -DNDEBUG too) instead of reading out of
+         * bounds. Then copy each repeat its group's result. */
+        slot_of.resize((size_t)m);
         for (int k = 0; k < m; k++) {
-            const int32_t rk = repbuf[k].id;
-            xassert(rk >= 0 && rk < m, "dedup scatter: kernel-controlled repbuf.id out of [0, m)");
-            miss_res[rk] =
-                BswJobResult{repbuf[k].score, repbuf[k].tle, repbuf[k].qle,
-                             repbuf[k].gscore, repbuf[k].gtle, repbuf[k].max_off};
+            const int32_t rk = reps[k].id;
+            xassert(rk >= 0 && rk < m, "dedup scatter: kernel-controlled id out of [0, m)");
+            slot_of[rk] = k;
         }
-
-        for (int i = 0; i < n; i++)   /* apply miss results to their pending pairs */
-            if (miss_grp[i] >= 0) bsw_apply_result(pa[i], miss_res[miss_grp[i]]);
+        for (int j = 0; j < nd; j++)
+            bsw_apply_result(pa[j], reps[slot_of[grp[j]]]);
     }
 
     /* net-cycles decision: overhead = whole dedup wrapper minus the kernel; the
