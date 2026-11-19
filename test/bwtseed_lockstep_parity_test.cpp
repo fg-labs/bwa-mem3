@@ -44,23 +44,24 @@
 #endif
 
 /* Whether lockstep seed b, compared with the scalar or reference seed a, may
- * carry a stale `l`: l_hint is the hint the lockstep call used (nullptr when it
- * had none or rejected it), and b is that read's first seed (m = 0) taken from
- * a record with s = 1. Such a record may have been written by the SMEM walk's
- * unique-match text compare (ls_s1_compare), which never steps l, so the seed
- * keeps the l of the step that handed off to it. A record from an ordinary
- * forward step with s = 1 cannot be told apart here and is skipped too; every
- * other seed compares l. */
-/* minSeedLen of the lockstep call whose seeds are being compared, or 0 when
- * that call walked forward only. With g_bwtseed_bwd_start on, a lockstep walk
- * whose first minSeedLen bases are ACGT finds their interval right to left
- * with k-only steps (bsd_plan_jump), so a seed it ends with at exactly that
- * length carries a stale l too. */
-static int32_t g_lockstep_min_len = 0;
-
-static bool l_may_be_stale(const SMEM &a, const SMEM &b, const BsdFirstWalkHint *l_hint) {
-    if (a.rid == b.rid && a.m == b.m && a.n == b.n &&
-        (int64_t)b.n - (int64_t)b.m + 1 == (int64_t)g_lockstep_min_len)
+ * carry a stale `l`. Two cases:
+ *  - l_hint is the hint the lockstep call used (nullptr when it had none or
+ *    rejected it), and b is that read's first seed (m = 0) taken from a record
+ *    with s = 1. Such a record may have been written by the SMEM walk's
+ *    unique-match text compare (ls_s1_compare), which never steps l, so the
+ *    seed keeps the l of the step that handed off to it. A record from an
+ *    ordinary forward step with s = 1 cannot be told apart here and is skipped
+ *    too.
+ *  - bwd_min_len is the call's minSeedLen when it ran with the walks'
+ *    right-to-left start (g_bwtseed_bwd_start; 0 for a forward-only call), and
+ *    b is exactly that long: a walk whose first minSeedLen bases are ACGT finds
+ *    their interval with k-only steps (bsd_plan_jump), so the seed it ends with
+ *    keeps its first base's l.
+ * Every other seed compares l. */
+static bool l_may_be_stale(const SMEM &a, const SMEM &b, const BsdFirstWalkHint *l_hint,
+                           int32_t bwd_min_len) {
+    if (bwd_min_len > 0 && a.rid == b.rid && a.m == b.m && a.n == b.n &&
+        (int64_t)b.n - (int64_t)b.m + 1 == (int64_t)bwd_min_len)
         return true;
     if (l_hint == nullptr || a.rid != b.rid || a.m != 0 || b.m != 0) return false;
     const BsdFirstWalk &r = l_hint->rec[a.rid];
@@ -72,21 +73,22 @@ static bool l_may_be_stale(const SMEM &a, const SMEM &b, const BsdFirstWalkHint 
  * uninitialized — the padding bytes are not part of the semantic contract.
  * Neither driver tags its seeds, so both must leave info 0: SA resolution
  * trusts a tag in info (get_sa_entries_prefetch's trust_s1_tag).
- * `l` is skipped only where l_may_be_stale. */
-static bool smem_fields_equal(const SMEM &a, const SMEM &b, const BsdFirstWalkHint *l_hint) {
+ * `l` is skipped only where l_may_be_stale (bwd_min_len: as there). */
+static bool smem_fields_equal(const SMEM &a, const SMEM &b, const BsdFirstWalkHint *l_hint,
+                              int32_t bwd_min_len = 0) {
     return a.rid == b.rid &&
            a.m   == b.m   &&
            a.n   == b.n   &&
            a.k   == b.k   &&
-           (a.l == b.l || l_may_be_stale(a, b, l_hint)) &&
+           (a.l == b.l || l_may_be_stale(a, b, l_hint, bwd_min_len)) &&
            a.s   == b.s   &&
            a.info == 0 && b.info == 0;
 }
 
 static int64_t smem_array_first_mismatch(const SMEM *a, const SMEM *b, int64_t n,
-                                         const BsdFirstWalkHint *l_hint) {
+                                         const BsdFirstWalkHint *l_hint, int32_t bwd_min_len) {
     for (int64_t i = 0; i < n; i++) {
-        if (!smem_fields_equal(a[i], b[i], l_hint)) return i;
+        if (!smem_fields_equal(a[i], b[i], l_hint, bwd_min_len)) return i;
     }
     return -1;
 }
@@ -158,19 +160,19 @@ static int64_t smem_all_fields_first_mismatch(const SMEM *a, const SMEM *b, int6
 }
 
 /* Compare two drivers' outputs (count, then every SMEM's fields, `l` skipped
- * only where l_may_be_stale(a, b, l_hint)); prints and returns false on the
- * first difference. */
+ * only where l_may_be_stale(a, b, l_hint, bwd_min_len)); prints and returns
+ * false on the first difference. */
 static bool check_same(const char *case_name,
                        const char *name_a, const SMEM *a_out, int64_t n_a,
                        const char *name_b, const SMEM *b_out, int64_t n_b,
-                       const BsdFirstWalkHint *l_hint)
+                       const BsdFirstWalkHint *l_hint, int32_t bwd_min_len = 0)
 {
     if (n_a != n_b) {
         fprintf(stderr, "[FAIL] %s: numSeed mismatch: %s=%lld %s=%lld\n",
                 case_name, name_a, (long long)n_a, name_b, (long long)n_b);
         return false;
     }
-    const int64_t mism = smem_array_first_mismatch(a_out, b_out, n_a, l_hint);
+    const int64_t mism = smem_array_first_mismatch(a_out, b_out, n_a, l_hint, bwd_min_len);
     if (mism >= 0) {
         const SMEM &a = a_out[mism];
         const SMEM &b = b_out[mism];
@@ -210,7 +212,9 @@ static bool run_case(FMI_search *fmi,
                      int32_t expect_min_seeds = 0,
                      bool expect_seed_per_read = false,
                      bool expect_end_seed = false,
-                     const BsdFirstWalkHint *bsd_hint = nullptr)
+                     const BsdFirstWalkHint *bsd_hint = nullptr,
+                     std::vector<SMEM> *keep_scalar = nullptr,
+                     std::vector<SMEM> *keep_bwd = nullptr)
 {
     /* Scalar emits at most one SMEM per outer-x ∈ [0, l_seq), so
      * numReads * max_readlength is a tight upper bound for both paths. */
@@ -240,7 +244,7 @@ static bool run_case(FMI_search *fmi,
             enc_qdb, mia_s, numReads, seq_, query_cum_len_ar,
             minSeedLen, scalar_out);
     /* The lockstep driver runs twice, walking forward only and with the
-     * right-to-left start (g_bwtseed_bwd_start, on by default only on Intel),
+     * right-to-left start (g_bwtseed_bwd_start, on by default per CPU and layout),
      * so both instantiations are checked on every host. */
     const int32_t saved_bwd = g_bwtseed_bwd_start;
     g_bwtseed_bwd_start = 0;
@@ -281,7 +285,6 @@ static bool run_case(FMI_search *fmi,
      * reference-vs-scalar compare has no lockstep side, so it compares l in
      * full. All comparisons run, so a failure names the driver that left the
      * reference rather than only reporting that two drivers differ. */
-    g_lockstep_min_len = 0;
     const bool same_sl = check_same(case_name, "scalar", scalar_out, n_scalar,
                                     "lockstep", lockstep_out, n_lockstep, l_hint);
     const bool same_rs = check_same(case_name, "reference", ref_out, n_ref,
@@ -291,13 +294,15 @@ static bool run_case(FMI_search *fmi,
     bool same_bwd = n_bwd >= 0;
     if (!same_bwd) fprintf(stderr, "[FAIL] %s: allocation failed (right-to-left run)\n", case_name);
     else {
-        g_lockstep_min_len = minSeedLen;
         same_bwd = check_same(case_name, "scalar", scalar_out, n_scalar,
-                              "lockstep right-to-left start", bwd_out, n_bwd, l_hint)
+                              "lockstep right-to-left start", bwd_out, n_bwd, l_hint, minSeedLen)
                 && check_same(case_name, "reference", ref_out, n_ref,
-                              "lockstep right-to-left start", bwd_out, n_bwd, l_hint);
-        g_lockstep_min_len = 0;
+                              "lockstep right-to-left start", bwd_out, n_bwd, l_hint, minSeedLen);
     }
+    /* A caller that inspects the seeds themselves (Case 14f) takes copies of the
+     * scalar and right-to-left runs instead of running them again. */
+    if (keep_scalar != nullptr && n_scalar >= 0) keep_scalar->assign(scalar_out, scalar_out + n_scalar);
+    if (keep_bwd != nullptr && n_bwd >= 0) keep_bwd->assign(bwd_out, bwd_out + n_bwd);
     _mm_free(bwd_out);
     free(mia_b);
     bool ok = same_sl && same_rs && same_rl && same_bwd;
@@ -989,28 +994,19 @@ int main(int argc, char *argv[]) {
                 char name[112];
                 snprintf(name, sizeof name, "Case 14f: walks past minSeedLen, depth-2 table, "
                          "minSeedLen %d, max_intv %d", (int)msl, (int)mi);
-                run_case(fmi, name, NR14, MAXL14, msl, mi, enc_qdb, seq_, cum_len);
-                std::vector<SMEM> out((size_t)NR14 * MAXL14 + 1);
-                std::vector<int32_t> mia((size_t)NR14, mi);
-                const int64_t n = fmi->bwtSeedStrategyAllPosOneThread(enc_qdb, mia.data(), NR14, seq_,
-                                                                      cum_len, msl, out.data());
+                std::vector<SMEM> out, bo;   /* the scalar and right-to-left runs' seeds */
+                run_case(fmi, name, NR14, MAXL14, msl, mi, enc_qdb, seq_, cum_len,
+                         /*expect_min_seeds=*/0, /*expect_seed_per_read=*/false,
+                         /*expect_end_seed=*/false, /*bsd_hint=*/nullptr, &out, &bo);
+                const int64_t n = (int64_t)out.size();
                 /* Parity alone also passes if the right-to-left start never
                  * runs. A seed it ends with keeps its walk's first-base l, unlike
-                 * the scalar's, so some exact-length seed's l must differ here. */
-                {
-                    std::vector<SMEM> bo((size_t)NR14 * MAXL14 + 1);
-                    std::vector<int32_t> mib((size_t)NR14, mi);
-                    const int32_t saved_bwd = g_bwtseed_bwd_start;
-                    g_bwtseed_bwd_start = 1;
-                    const int64_t nb = fmi->bwtSeedStrategyAllPosOneThread_lockstep(
-                            enc_qdb, mib.data(), NR14, seq_, cum_len, msl, bo.data(), MAXL14,
-                            /*bsd_hint=*/nullptr);
-                    g_bwtseed_bwd_start = saved_bwd;
-                    for (int64_t i = 0; nb == n && i < n; i++)
-                        if (bo[(size_t)i].n - bo[(size_t)i].m + 1 == (uint32_t)msl &&
-                            bo[(size_t)i].l != out[(size_t)i].l)
-                            bwd_ended = true;
-                }
+                 * the scalar's, so some exact-length seed's l must differ here
+                 * (run_case has checked that the seeds are otherwise equal). */
+                for (int64_t i = 0; bo.size() == out.size() && i < n; i++)
+                    if (bo[(size_t)i].n - bo[(size_t)i].m + 1 == (uint32_t)msl &&
+                        bo[(size_t)i].l != out[(size_t)i].l)
+                        bwd_ended = true;
                 bool exact = false, longer = false, after = false;
                 for (int64_t i = 0; i < n; i++) {
                     const int32_t len = (int32_t)(out[(size_t)i].n - out[(size_t)i].m + 1);
@@ -1362,10 +1358,12 @@ int main(int argc, char *argv[]) {
                 const int32_t saved_bwd = g_bwtseed_bwd_start;
                 for (int32_t bwd = 0; bwd <= 1; bwd++) {
                     g_bwtseed_bwd_start = bwd;
-                    (textless ? n_s0_checked_np : n_s0_checked) +=
+                    const int32_t checked =
                         s0_resume_canary(idx, name, hint, rec, c_scalar.data(), c_ns, enc_qdb,
                                          numReads, seq_, cum_len, hr.min_seed, hr.max_intv,
                                          max_readlength);
+                    /* the summary counts records, so each counts once */
+                    if (bwd == 0) (textless ? n_s0_checked_np : n_s0_checked) += checked;
                 }
                 g_bwtseed_bwd_start = saved_bwd;
 
@@ -1386,9 +1384,9 @@ int main(int argc, char *argv[]) {
                             hinted_read_seeds(idx, hint, bad, r, enc_qdb, numReads, seq_, cum_len,
                                               hr.min_seed, hr.max_intv, max_readlength, c_lockstep);
                         bool differs = s_r.size() != l_r.size();
-                        g_lockstep_min_len = bwd ? hr.min_seed : 0;
                         for (size_t i = 0; !differs && i < s_r.size(); i++)
-                            differs = !smem_fields_equal(s_r[i], l_r[i], &bad_hint);
+                            differs = !smem_fields_equal(s_r[i], l_r[i], &bad_hint,
+                                                         bwd ? hr.min_seed : 0);
                         if (!differs) {
                             unchanged++;
                             if (first_unchanged < 0) first_unchanged = r;
@@ -1396,7 +1394,6 @@ int main(int argc, char *argv[]) {
                     }
                 }
                 g_bwtseed_bwd_start = saved_bwd;
-                g_lockstep_min_len = 0;
                 if (tampered == 0 || unchanged > 0) {
                     if (tampered == 0)
                         fprintf(stderr, "[FAIL] %s: canary: no recorded seed to tamper with\n", name);

@@ -367,19 +367,34 @@ int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env) {
     return -2;                                     /* invalid: report, then the host default */
 }
 
-int32_t bwa3_bwtseed_bwd_start_host_default(int is_intel) {
-    return is_intel ? 1 : 0;
+int32_t bwa3_bwtseed_bwd_start_host_default(int is_apple, int is_intel, int is_amd,
+                                            int tier, int compact) {
+    if (is_apple) return 0;                        /* never measured on macOS */
+    if (compact) return 1;                         /* won on every measured host */
+    if (is_intel) return 1;
+    if (tier == BWAMEM3_TIER_NEON) return 1;       /* aarch64 Linux (Graviton 4) */
+    if (is_amd && tier == BWAMEM3_TIER_AVX512BW) return 1;  /* Zen 4 / Zen 5 native */
+    return 0;  /* AMD at AVX2 or below (Zen 3, forced tiers), any other CPU */
 }
 
 int bwa3_bwtseed_bwd_start_pinned(void) { return s_bwtseed_bwd_start_pinned; }
 
-void bwa3_init_bwtseed_bwd_start(void) {
+void bwa3_init_bwtseed_bwd_start(int compact) {
     const char *env = getenv("BWA3_BWTSEED_BWD_START");
     const int32_t pinned = bwa3_bwtseed_bwd_start_parse_env(env);
     if (pinned == -2)
         fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_BWTSEED_BWD_START=%s (expected 0 or 1)\n",
                 env);
     s_bwtseed_bwd_start_pinned = pinned == 0 || pinned == 1;
-    g_bwtseed_bwd_start = s_bwtseed_bwd_start_pinned
-        ? pinned : bwa3_bwtseed_bwd_start_host_default(bwa3_host_cpu_is_intel());
+    if (s_bwtseed_bwd_start_pinned) {
+        g_bwtseed_bwd_start = pinned;
+        return;
+    }
+    int is_amd = 0;
+    uint32_t family = 0, model = 0;
+    bwa3_host_cpu_identity(&is_amd, &family, &model);
+    bwamem3_simd_init();   /* idempotent; the tier includes a BWAMEM3_FORCE_TIER downgrade */
+    g_bwtseed_bwd_start = bwa3_bwtseed_bwd_start_host_default(
+        BWA3_BWD_START_HOST_IS_APPLE, bwa3_host_cpu_is_intel(), is_amd,
+        bwamem3_simd_tier(), compact != 0);
 }

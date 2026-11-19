@@ -329,12 +329,29 @@ void bwa3_init_bwtseed_lockstep(void);
  * with carries a stale l, which nothing after seeding reads. Lockstep driver
  * only; the scalar driver always walks forward.
  *
- * On by default only on Intel CPUs: measured against the forward start (clang
- * 19, hg38 5M-read WGS slice PE and SE at -t 16, chr21 simulated and real PE at
- * -t 8, 4 reps), Intel saved 0.6-1.2% wall on the compact layout, and on the
- * default one 0.5-0.9% on the chr21 reads and within 0.3% on the WGS slice,
- * while Graviton 4 spent up to 2% more seeding time, AMD Zen 4 up to 1.5% more
- * wall on the WGS slice, and AMD Zen 3 gained only on the chr21 reads. */
+ * Host default (bwa3_bwtseed_bwd_start_host_default), from same-binary on/off
+ * runs (clang 19; hg38 5M-read WGS slice PE and SE at -t 16, chr21 simulated and
+ * real PE at -t 8; 4-8 reps; user+sys CPU):
+ *   - compact layout (--compact-occ): on for every CPU (macOS: see below).
+ *     On cost 0.1-4.2% less CPU
+ *     on Intel, Graviton 4, AMD Zen 3, Zen 4 (AVX-512BW and AVX2 tiers) and Zen 5,
+ *     and no cell was slower beyond noise.
+ *   - default layout: on for Intel, aarch64 (Graviton 4) and AMD at the
+ *     AVX-512BW tier (Zen 4, Zen 5); off for AMD at AVX2 or below (Zen 3, or a
+ *     Zen 4/5 forced to AVX2 with BWAMEM3_FORCE_TIER), where the WGS slice
+ *     paired-end ran 0.3-0.6% more CPU, and off for any other x86 vendor.
+ *   - macOS: off on both layouts; it has not been measured there.
+ * The vendor and tier rules carry each measured CPU over, unmeasured, to the
+ * rest of its vendor and tier (other Intel generations, other 64-bit Arm
+ * cores, other AMD families at the same tier).
+ * BWA3_BWTSEED_BWD_START=0/1 overrides all of it. */
+
+/* 1 when built for macOS (where the start defaults off), else 0. */
+#if defined(__APPLE__)
+#define BWA3_BWD_START_HOST_IS_APPLE 1
+#else
+#define BWA3_BWD_START_HOST_IS_APPLE 0
+#endif
 
 /* Runtime switch read by bwtSeedStrategyAllPosOneThread_lockstep: nonzero
  * selects the driver instantiation with the right-to-left start. Initialized
@@ -348,8 +365,13 @@ extern int32_t g_bwtseed_bwd_start;
  * host default). Pure, so it is unit-testable. */
 int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env);
 
-/* The host default: on iff the CPU is Intel (is_intel nonzero). Pure. */
-int32_t bwa3_bwtseed_bwd_start_host_default(int is_intel);
+/* The host default (policy above). is_apple: built for macOS; is_intel /
+ * is_amd: the CPUID vendor; tier: the active SIMD tier (bwamem3_simd_tier(),
+ * after any BWAMEM3_FORCE_TIER downgrade; BWAMEM3_TIER_NEON on arm64); compact:
+ * the index uses the compact checkpoint layout. Returns 1 (on) or 0 (off). Pure,
+ * so it is unit-testable for every vendor, tier, layout and platform. */
+int32_t bwa3_bwtseed_bwd_start_host_default(int is_apple, int is_intel, int is_amd,
+                                            int tier, int compact);
 
 /* Where g_bwtseed_bwd_start came from on the last bwa3_init_bwtseed_bwd_start:
  * 1 = the BWA3_BWTSEED_BWD_START pin, 0 = the host default. */
@@ -360,7 +382,7 @@ int bwa3_bwtseed_bwd_start_pinned(void);
  * an earlier pin): a 0/1 pin is taken alone; unset and invalid both install the
  * host default, and an invalid value is reported to stderr. Call on the main
  * thread before the seeding workers spawn. */
-void bwa3_init_bwtseed_bwd_start(void);
+void bwa3_init_bwtseed_bwd_start(int compact);
 
 #ifdef __cplusplus
 }

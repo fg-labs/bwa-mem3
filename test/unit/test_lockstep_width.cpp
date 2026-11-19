@@ -207,10 +207,39 @@ TEST_CASE("bwtseed right-to-left start: parse classifies unset, 0/1 and invalid"
     CHECK(bwa3_bwtseed_bwd_start_parse_env("1 ")  == -2);
 }
 
-TEST_CASE("bwtseed right-to-left start: host default is on only on Intel"
+TEST_CASE("bwtseed right-to-left start: host default per platform, vendor, tier and layout"
           * doctest::test_suite("unit/smem")) {
-    CHECK(bwa3_bwtseed_bwd_start_host_default(1) == 1);
-    CHECK(bwa3_bwtseed_bwd_start_host_default(0) == 0);
+    // Arguments: is_apple, is_intel, is_amd, tier, compact.
+    const int AVX512 = BWAMEM3_TIER_AVX512BW, AVX2 = BWAMEM3_TIER_AVX2,
+              SSE41 = BWAMEM3_TIER_SSE41, NEON = BWAMEM3_TIER_NEON;
+    for (int compact = 0; compact <= 1; ++compact) {
+        CAPTURE(compact);
+        // Intel: on at every tier, both layouts.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 1, 0, AVX512, compact) == 1);
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 1, 0, AVX2, compact) == 1);
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 1, 0, SSE41, compact) == 1);
+        // arm64 Linux (NEON, not macOS): on, both layouts.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 0, NEON, compact) == 1);
+        // AMD at the AVX-512BW tier (Zen 4 / Zen 5 native): on, both layouts.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, AVX512, compact) == 1);
+        // macOS: off on both layouts, whatever the CPU and tier.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(1, 0, 0, NEON, compact) == 0);
+        CHECK(bwa3_bwtseed_bwd_start_host_default(1, 1, 0, AVX2, compact) == 0);
+        CHECK(bwa3_bwtseed_bwd_start_host_default(1, 1, 0, AVX512, compact) == 0);
+    }
+    // AMD at AVX2 or below (Zen 3; Zen 4/5 forced to AVX2): off on the default
+    // layout, on with the compact one.
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, AVX2, 0) == 0);
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, AVX2, 1) == 1);
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, SSE41, 0) == 0);
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, SSE41, 1) == 1);
+    // Another x86 vendor (neither Intel nor AMD): off on the default layout even
+    // at AVX-512BW, on with the compact one.
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 0, AVX512, 0) == 0);
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 0, AVX2, 0) == 0);
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 0, AVX2, 1) == 1);
+    // No SIMD tier resolved (scalar): off on the default layout.
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, BWAMEM3_TIER_NONE, 0) == 0);
 }
 
 TEST_CASE("bwtseed right-to-left start: init takes a pin alone and falls back to the host default"
@@ -219,30 +248,46 @@ TEST_CASE("bwtseed right-to-left start: init takes a pin alone and falls back to
     const char *saved_env = getenv("BWA3_BWTSEED_BWD_START");
     const bool had_env = saved_env != NULL;
     const std::string saved_env_val = had_env ? saved_env : "";
-    const int32_t host = bwa3_bwtseed_bwd_start_host_default(bwa3_host_cpu_is_intel());
+    bwamem3_simd_init();
+    int is_amd = 0;
+    uint32_t family = 0, model = 0;
+    bwa3_host_cpu_identity(&is_amd, &family, &model);
+    const int32_t host = bwa3_bwtseed_bwd_start_host_default(
+        BWA3_BWD_START_HOST_IS_APPLE, bwa3_host_cpu_is_intel(), is_amd, bwamem3_simd_tier(), 0);
+    const int32_t host_compact = bwa3_bwtseed_bwd_start_host_default(
+        BWA3_BWD_START_HOST_IS_APPLE, bwa3_host_cpu_is_intel(), is_amd, bwamem3_simd_tier(), 1);
 
     setenv("BWA3_BWTSEED_BWD_START", "1", 1);
-    bwa3_init_bwtseed_bwd_start();
+    bwa3_init_bwtseed_bwd_start(0);
     CHECK(g_bwtseed_bwd_start == 1);
     CHECK(bwa3_bwtseed_bwd_start_pinned() == 1);
 
     setenv("BWA3_BWTSEED_BWD_START", "0", 1);
-    bwa3_init_bwtseed_bwd_start();
+    bwa3_init_bwtseed_bwd_start(0);
     CHECK(g_bwtseed_bwd_start == 0);
     CHECK(bwa3_bwtseed_bwd_start_pinned() == 1);
 
     unsetenv("BWA3_BWTSEED_BWD_START");   // a later unset run gets the host default, not the pin
-    bwa3_init_bwtseed_bwd_start();
+    bwa3_init_bwtseed_bwd_start(0);
     CHECK(g_bwtseed_bwd_start == host);
     CHECK(bwa3_bwtseed_bwd_start_pinned() == 0);
 
     setenv("BWA3_BWTSEED_BWD_START", host ? "0" : "1", 1);
-    bwa3_init_bwtseed_bwd_start();
+    bwa3_init_bwtseed_bwd_start(0);
     REQUIRE(g_bwtseed_bwd_start == !host);
     setenv("BWA3_BWTSEED_BWD_START", "yes", 1);   // invalid: reported, then the host default
-    bwa3_init_bwtseed_bwd_start();
+    bwa3_init_bwtseed_bwd_start(0);
     CHECK(g_bwtseed_bwd_start == host);
     CHECK(bwa3_bwtseed_bwd_start_pinned() == 0);
+
+    unsetenv("BWA3_BWTSEED_BWD_START");   // the layout reaches the host default...
+    bwa3_init_bwtseed_bwd_start(1);
+    CHECK(g_bwtseed_bwd_start == host_compact);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 0);
+    setenv("BWA3_BWTSEED_BWD_START", "0", 1);  // ...and a pin still overrides it
+    bwa3_init_bwtseed_bwd_start(1);
+    CHECK(g_bwtseed_bwd_start == 0);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 1);
 
     if (had_env) setenv("BWA3_BWTSEED_BWD_START", saved_env_val.c_str(), 1);
     else unsetenv("BWA3_BWTSEED_BWD_START");

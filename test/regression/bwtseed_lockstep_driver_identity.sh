@@ -2,9 +2,9 @@
 # test/regression/bwtseed_lockstep_driver_identity.sh
 #
 # Regression: the third-pass bwtseed lockstep driver (the default) and the scalar
-# driver (BWA3_BWTSEED_LOCKSTEP=0) produce identical alignment records, and so does
-# the lockstep driver with its walks' right-to-left start pinned on and off
-# (BWA3_BWTSEED_BWD_START=1 / 0; on by default only on Intel), so both
+# driver (BWA3_BWTSEED_LOCKSTEP=0) produce identical alignment records, with the
+# lockstep walks' right-to-left start at the host's setting (its default depends
+# on the CPU) and pinned to the other one (BWA3_BWTSEED_BWD_START), so both
 # instantiations are checked end to end on every runner.
 #
 # The lockstep driver is on by default at every thread count, so no other
@@ -16,9 +16,9 @@
 #
 # Guarded against a vacuous pass: each run's startup line must report the driver
 # it was asked for ("lockstep: on (default)" / "lockstep: off
-# (BWA3_BWTSEED_LOCKSTEP)", "right-to-left start: on|off (BWA3_BWTSEED_BWD_START)"),
-# so a pin that stopped being honored fails here rather than comparing the
-# default against itself.
+# (BWA3_BWTSEED_LOCKSTEP)", "right-to-left start: on|off (BWA3_BWTSEED_BWD_START)",
+# "n/a (scalar driver)"), so a pin that stopped being honored fails here rather
+# than comparing the default against itself.
 #
 # Inputs:
 #   BWA_MEM3       — path to bwa-mem3 binary
@@ -39,55 +39,63 @@ ncpu=$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo 2)
 threads=$((ncpu * 2))
 
 cd "$CHR22_SIM_DIR"
-env -u BWA3_BWTSEED_LOCKSTEP "$BWA_MEM3" mem -t "$threads" "$CHR22_FA" \
+# Every leg unsets the knobs it does not pin, so a stray value in the job's
+# environment cannot change what a leg checks: BWA3_BWTSEED_JUMP=0 would leave
+# the right-to-left start inert (it reads the seed jump table).
+env -u BWA3_BWTSEED_LOCKSTEP -u BWA3_BWTSEED_BWD_START -u BWA3_BWTSEED_JUMP \
+    "$BWA_MEM3" mem -t "$threads" "$CHR22_FA" \
     reads.r1.fastq.gz reads.r2.fastq.gz 2> lockstep_on.err \
     | grep -v '^@PG' > lockstep_on.sam
-BWA3_BWTSEED_LOCKSTEP=0 "$BWA_MEM3" mem -t "$threads" "$CHR22_FA" \
+env -u BWA3_BWTSEED_BWD_START -u BWA3_BWTSEED_JUMP BWA3_BWTSEED_LOCKSTEP=0 \
+    "$BWA_MEM3" mem -t "$threads" "$CHR22_FA" \
     reads.r1.fastq.gz reads.r2.fastq.gz 2> lockstep_off.err \
     | grep -v '^@PG' > lockstep_off.sam
-for b in 0 1; do
-    env -u BWA3_BWTSEED_LOCKSTEP BWA3_BWTSEED_BWD_START=$b "$BWA_MEM3" mem -t "$threads" "$CHR22_FA" \
-        reads.r1.fastq.gz reads.r2.fastq.gz 2> "lockstep_bwd$b.err" \
-        | grep -v '^@PG' > "lockstep_bwd$b.sam"
-done
 
 if ! grep -q 'third-pass bwtseed lockstep: on (default)' lockstep_on.err; then
     echo "FAIL: default run did not report the lockstep driver on by default"
     grep 'third-pass bwtseed lockstep' lockstep_on.err || true
     exit 1
 fi
-if ! grep -q 'third-pass bwtseed lockstep: off (BWA3_BWTSEED_LOCKSTEP)' lockstep_off.err; then
+if ! grep -q 'third-pass bwtseed lockstep: off (BWA3_BWTSEED_LOCKSTEP).*right-to-left start: n/a (scalar driver)' lockstep_off.err; then
     echo "FAIL: BWA3_BWTSEED_LOCKSTEP=0 run did not report the scalar driver"
     grep 'third-pass bwtseed lockstep' lockstep_off.err || true
     exit 1
 fi
-for b in 0 1; do
-    want=off
-    [ "$b" = 1 ] && want=on
-    if ! grep -q "third-pass bwtseed lockstep: on (default).*right-to-left start: $want (BWA3_BWTSEED_BWD_START)" "lockstep_bwd$b.err"; then
-        echo "FAIL: BWA3_BWTSEED_BWD_START=$b run did not report the lockstep driver with the right-to-left start $want"
-        grep 'third-pass bwtseed lockstep' "lockstep_bwd$b.err" || true
-        exit 1
-    fi
-done
+# The default run takes the host's setting of the start; one more run pins the
+# other setting, so both instantiations run on every runner. A closing
+# parenthesis right after the source means the start was not reported inactive
+# (no seed jump table), so the "on" leg really took it.
+if grep -q 'right-to-left start: on (host default)' lockstep_on.err; then
+    default=on other=0 want=off
+elif grep -q 'right-to-left start: off (host default)' lockstep_on.err; then
+    default=off other=1 want=on
+else
+    echo "FAIL: default run did not report an active right-to-left start setting"
+    grep 'third-pass bwtseed lockstep' lockstep_on.err || true
+    exit 1
+fi
+env -u BWA3_BWTSEED_LOCKSTEP -u BWA3_BWTSEED_JUMP BWA3_BWTSEED_BWD_START=$other \
+    "$BWA_MEM3" mem -t "$threads" "$CHR22_FA" \
+    reads.r1.fastq.gz reads.r2.fastq.gz 2> lockstep_pin.err \
+    | grep -v '^@PG' > lockstep_pin.sam
+if ! grep -q "third-pass bwtseed lockstep: on (default).*right-to-left start: $want (BWA3_BWTSEED_BWD_START)" lockstep_pin.err; then
+    echo "FAIL: BWA3_BWTSEED_BWD_START=$other run did not report the lockstep driver with the right-to-left start $want"
+    grep 'third-pass bwtseed lockstep' lockstep_pin.err || true
+    exit 1
+fi
 # Header-only output on both sides would compare equal and pass having checked
 # nothing, so require alignment records from each run before comparing them.
-for sam in lockstep_on.sam lockstep_off.sam lockstep_bwd0.sam lockstep_bwd1.sam; do
+for sam in lockstep_on.sam lockstep_off.sam lockstep_pin.sam; do
     if [ "$(grep -cv '^@' "$sam" || true)" -eq 0 ]; then
         echo "FAIL: $sam has no alignment records -- nothing was compared"
         exit 1
     fi
 done
-if ! cmp -s lockstep_on.sam lockstep_off.sam; then
-    echo "FAIL: lockstep and scalar bwtseed drivers differ at -t $threads"
-    diff lockstep_on.sam lockstep_off.sam | head -20
-    exit 1
-fi
-for b in 0 1; do
-    if ! cmp -s "lockstep_bwd$b.sam" lockstep_off.sam; then
-        echo "FAIL: lockstep driver with BWA3_BWTSEED_BWD_START=$b and the scalar driver differ at -t $threads"
-        diff "lockstep_bwd$b.sam" lockstep_off.sam | head -20
+for sam in lockstep_on.sam lockstep_pin.sam; do
+    if ! cmp -s "$sam" lockstep_off.sam; then
+        echo "FAIL: $sam (lockstep driver) and the scalar driver differ at -t $threads"
+        diff "$sam" lockstep_off.sam | head -20
         exit 1
     fi
 done
-echo "PASS: bwtseed lockstep driver identity, right-to-left start off and on, at -t $threads ($(grep -cv '^@' lockstep_on.sam || true) records)"
+echo "PASS: bwtseed lockstep driver identity, right-to-left start $default (default) and $want (pinned), at -t $threads ($(grep -cv '^@' lockstep_on.sam || true) records)"
