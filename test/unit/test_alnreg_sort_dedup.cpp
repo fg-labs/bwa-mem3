@@ -1321,6 +1321,66 @@ TEST_CASE("each fast-sort order agrees with the comparator it stands in for"
     CHECK(n == 20000);
 }
 
+TEST_CASE("the by-score sorts keep the pair order when an rb cannot be packed into a word"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // Both by-score permutation sorts order packed 128-bit words (score, rb + 2^39,
+    // qb, index), which need -2^39 <= rb < 2^39. Any other rb sends the call to the
+    // pair sort with the same array out; values just inside, and the full range of
+    // score and qb, must sort right. Ties are forced (equal (score, rb, qb), a
+    // distinct seedcov) so the fallback runs too.
+    const int64_t B = INT64_C(1) << 39;
+    const int64_t bad[] = {B, B + 37, INT64_MAX, -B - 1, INT64_MIN};
+    const int64_t edge[] = {-B, B - 1, -1, 0};
+    const int qbs[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
+    const int scores[] = {INT_MIN, -1, 0, 1, INT_MAX};
+    Rng rng(0x9e370090ULL);
+    bool saw_tie = false;
+    for (int t = 0; t < 160; ++t) {
+        std::vector<mem_alnreg_t> a = random_regs(rng, 9 + t, 4);
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (rng.in(0, 3) == 0) a[i].qb = qbs[rng.in(0, 6)];
+            if (rng.in(0, 3) == 0) a[i].score = scores[rng.in(0, 4)];
+            if (rng.in(0, 5) == 0) a[i].rb = edge[rng.in(0, 3)];
+        }
+        if (t % 2) a[static_cast<size_t>(rng.in(0, static_cast<int>(a.size()) - 1))].rb = bad[t % 5];
+        if (t % 3 == 0)
+            for (size_t i = 1; i < a.size(); i += 4) { a[i] = a[i - 1]; a[i].seedcov = a[i - 1].seedcov + 1; }
+        CHECK(agrees(a, bwamem3_dedup_perm_sort_by_score, bwamem3_dedup_sort_by_score_exact,
+                     tied_by_score, &saw_tie));
+        CHECK(incr_agrees(a, &saw_tie));
+        CHECK(incr_agrees_scattered(rng, a, &saw_tie));
+    }
+    CHECK(saw_tie);
+    // The incremental sort counts only the calls it runs itself: an unpackable rb
+    // hands the call to the permutation sort.
+    bwamem3_dedup_incr_stats(NULL, NULL, NULL, NULL, 1);
+    std::vector<mem_alnreg_t> ok = random_regs(rng, 40, 0), out = ok;
+    out[7].rb = B;
+    bool unused = false;
+    CHECK(incr_agrees(ok, &unused));
+    CHECK(incr_agrees(out, &unused));
+    unsigned long calls = 0;
+    bwamem3_dedup_incr_stats(&calls, NULL, NULL, NULL, 1);
+    CHECK(calls == 1);
+}
+
+TEST_CASE("the packed by-score words order as the comparator over the full score and qb range"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    Rng rng(0x9e3700a0ULL);
+    const int64_t B = INT64_C(1) << 39;
+    const int64_t rbs[] = {-B, -B + 1, -1, 0, 1, B - 2, B - 1};
+    const int qbs[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
+    const int scores[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
+    for (int t = 0; t < 20000; ++t) {
+        mem_alnreg_t a, b;
+        memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+        a.score = scores[rng.next() % 7]; b.score = scores[rng.next() % 7];
+        a.rb = rbs[rng.next() % 7];       b.rb = rbs[rng.next() % 7];
+        a.qb = qbs[rng.next() % 7];       b.qb = qbs[rng.next() % 7];
+        CHECK(bwamem3_sort_orders_agree(&a, &b, 0, 1));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The whole pass against a reference built from the exact sorts, merges on
 // ---------------------------------------------------------------------------
