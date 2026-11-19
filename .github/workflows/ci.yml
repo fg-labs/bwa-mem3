@@ -1713,9 +1713,10 @@ jobs:
 
       # The same for --meth on the input classes the fixture above lacks (mates up to 1024 bp,
       # contig ends on both strands, ALT contigs, OT and OB repeat copies, overlapping mates, N,
-      # homopolymers), with the --meth rescue knobs crossed, on every row: the script turns x86
-      # --meth pruning on (BWA3_RESCUE_PRUNE_METH_X86=2, off by default), which also moves its
-      # banding and job order, and checks the default too.
+      # homopolymers), with the --meth rescue knobs crossed, on every row: the script exports
+      # BWA3_RESCUE_PRUNE_METH_X86=2 so x86 prunes under the relation too (the default is 1,
+      # converted copies only; 0 on Zen 5 at the AVX-512BW tier), which also moves its banding
+      # and job order, and checks the default too.
       - name: Exact --meth rescue pruning == full-window rescue (generated input classes)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \

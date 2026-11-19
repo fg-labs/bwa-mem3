@@ -143,6 +143,16 @@ int bwa3_host_cpu_is_intel(void);
  * Zen 4 share the family, so the model tells them apart. Pure for unit tests. */
 int bwa3_cpu_is_zen3(int is_amd, uint32_t family, uint32_t model);
 
+/* Nonzero iff an AMD family 1Ah display model is Zen 5. Ranges from the Linux
+ * kernel's Zen generation table (bsp_init_amd, arch/x86/kernel/cpu/amd.c):
+ * 00h-2Fh, 40h-4Fh, 60h-7Fh, D0h-D7h. The Zen 6 ranges (50h-5Fh, 80h-AFh,
+ * C0h-CFh, D8h-EFh) and unlisted models return 0. Defined in lockstep_width.cpp. */
+int bwa3_amd_family_1ah_model_is_zen5(uint32_t model);
+
+/* Nonzero iff the identity is AMD Zen 5: AMD vendor, display family 1Ah, and a
+ * Zen 5 model. Pure, so it is unit-testable. Defined in lockstep_width.cpp. */
+int bwa3_cpu_is_amd_zen5(int is_amd, uint32_t family, uint32_t model);
+
 /* ---- AVX2 u8 kswv two-row sweep host default ----------------------------------
  *
  * The AVX2 u8 rescue kernel's two-row sweep (BWA3_RESCUE_ROWPAIR) is a measured

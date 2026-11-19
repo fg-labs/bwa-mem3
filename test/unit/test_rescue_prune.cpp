@@ -1167,6 +1167,16 @@ TEST_CASE("rescue prune: the cost gate per architecture, --meth chemistry and ks
     }
 }
 
+// BWA3_RESCUE_PRUNE_METH_X86's host default: on (1, converted copies) everywhere except AMD Zen 5
+// with kswv at the AVX-512BW tier, so Zen 5 forced to AVX2 prunes and other AVX-512BW hosts do.
+TEST_CASE("rescue_prune_meth_x86_default: 0 only on Zen 5 at the AVX-512BW tier"
+          * doctest::test_suite("unit/pair")) {
+    CHECK(rescue_prune_meth_x86_default(false, false) == 1);
+    CHECK(rescue_prune_meth_x86_default(false, true) == 1);
+    CHECK(rescue_prune_meth_x86_default(true, false) == 1);
+    CHECK(rescue_prune_meth_x86_default(true, true) == 0);
+}
+
 // The default hit gate (rescue_prune_max_hits_default): like the cost gate, every value gives the
 // same output, so it is pinned here. 1000 only where the pruned pass-0 parents are banded (banding
 // on with a pass-0 cost gate above 0, and not a --meth run that leaves its pruned windows

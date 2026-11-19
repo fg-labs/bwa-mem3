@@ -689,27 +689,34 @@ static bool rescue_meth_rel(const mem_opt_t *opt)
            && rescue_meth_rel_matrix_ok(opt->mat_ob, 0, opt->a, opt->b);
 }
 
-/* x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86, default 0): 0 keeps x86 --meth on the unpruned
- * rescue path; 1 lets a run on converted copies (EM-seq) prune where the filter fits
- * (rescue_prune_cost_ok); 2 lets a run filtering under the relation (TAPS, or any run at
- * BWA3_RESCUE_PRUNE_REL=2) prune too. Off by default: on vs off on the same binary it did not pay
- * across hosts and inputs, and the relation lost on every host measured (figures in the
- * rescue_prune_cost_ok comment), which is why 1 leaves it out. It couples more than the filter:
- * with pruning on, an EM-seq run on converted copies keeps its pass-1 banding
- * (rescue_band_meth_on: x86's default; at BWA3_RESCUE_BAND_METH=1 it stops banding), a relation
- * run bands its pruned parents at pass 0 (band_parents), the OT / OB groups are length-sorted
- * (meth_sort) and the hit gate is the unbanded one where parents are not banded
- * (rescue_prune_max_hits). Every one of those chooses between exact paths. A value above 2 is
- * reported and the default used. Read once; aarch64 does not read it. */
+/* x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86): 0 keeps x86 --meth on the unpruned rescue path;
+ * 1 lets a run on converted copies (EM-seq) prune where the filter fits (rescue_prune_cost_ok); 2
+ * lets a run filtering under the relation (TAPS, or any run at BWA3_RESCUE_PRUNE_REL=2) prune too.
+ * Unset, the host default (rescue_prune_meth_x86_default): 1, except 0 on AMD Zen 5 when kswv runs
+ * at the AVX-512BW tier, where the filter costs more than the 64-lane kswv it saves (figures in the
+ * rescue_prune_cost_ok comment). The relation loses on every host measured, which is why the
+ * default leaves it out. It couples more than the filter: with pruning on, an EM-seq run on
+ * converted copies keeps its pass-1 banding (rescue_band_meth_on: x86's default; at
+ * BWA3_RESCUE_BAND_METH=1 it stops banding), a relation run bands its pruned parents at pass 0
+ * (band_parents), the OT / OB groups that hold a narrowed window are length-sorted (meth_sort) and
+ * the hit gate is the unbanded one where parents are not banded (rescue_prune_max_hits). Every one
+ * of those chooses between exact paths. A value above 2 is reported and the host default used.
+ * Read once; aarch64 does not read it. */
 static int rescue_prune_meth_x86()
 {
     static const int mode = [] {
-        const int v = rescue_env_int("BWA3_RESCUE_PRUNE_METH_X86", 0);
+        int v = rescue_env_int("BWA3_RESCUE_PRUNE_METH_X86", -1);
         if (v > 2) {
-            fprintf(stderr, "ERROR: BWA3_RESCUE_PRUNE_METH_X86=%d is not 0, 1 or 2; using 0.\n", v);
-            return 0;
+            fprintf(stderr, "ERROR: BWA3_RESCUE_PRUNE_METH_X86=%d is not 0, 1 or 2; using the host default.\n", v);
+            v = -1;
         }
-        return v;
+        if (v >= 0) return v;
+        bwamem3_simd_init();
+        int is_amd = 0;
+        uint32_t family = 0, model = 0;
+        bwa3_host_cpu_identity(&is_amd, &family, &model);
+        return rescue_prune_meth_x86_default(bwamem3_simd_tier() == BWAMEM3_TIER_AVX512BW,
+                                             bwa3_cpu_is_amd_zen5(is_amd, family, model) != 0);
     }();
     return mode;
 }

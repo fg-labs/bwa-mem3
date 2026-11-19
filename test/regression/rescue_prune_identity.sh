@@ -89,7 +89,8 @@
 # uses on converted copies), the collapsed scoring at its own -B 2 and
 # --meth=taps at the collapsed scoring, must match their references too:
 # filtered jobs at the -B 4 and -B 6 legs, on aarch64 and on x86 alike (x86
-# --meth pruning, BWA3_RESCUE_PRUNE_METH_X86, is off by default, and this
+# --meth pruning, BWA3_RESCUE_PRUNE_METH_X86, admits converted copies only by
+# default, and none on AMD Zen 5 at the AVX-512BW tier, and this
 # script exports it as 2 for every leg), with proven
 # failures and narrowed windows over those legs, and none at the -B 2 collapsed
 # ones (refused); and banded pass-1 jobs exactly where a leg does not prune
@@ -104,9 +105,10 @@
 # 7-mers the relation uses (kmer_jobs), and --meth=taps --meth-scoring
 # collapsed -B 4 with no filtered job: the lemma admits it, and only the
 # relation's matrix guard keeps it off. Every --meth leg that prunes runs again
-# with BWA3_RESCUE_PRUNE_METH_X86=0 and with it empty (unset, x86's default),
-# which must match its reference too and, on x86, filter nothing and band pass
-# 1 (x86's default --meth path; aarch64 ignores the knob), and at 1, where on
+# with BWA3_RESCUE_PRUNE_METH_X86=0, which must match its reference too and, on
+# x86, filter nothing and band pass 1 (x86's unpruned --meth path; aarch64
+# ignores the knob), with it empty (unset: the host default, which must act as
+# 0 or as 1 does), and at 1, where on
 # x86 the converted-copy legs filter and the relation's legs do not. The --meth levers at their other values must match the
 # same references: on EM-seq BWA3_RESCUE_BAND_METH=2 (banded parents), 0 and
 # 1 (filtered, nothing banded) and 3 (pass 1 banded, no parent), BWA3_RESCUE_PRUNE_REL=2 (narrowed windows),
@@ -350,10 +352,12 @@ REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RE
     BWA3_RESCUE_LAZYQE=0 BWA3_RESCUE_SCORE2_BITS=0 BWA3_RESCUE_PADCOLS=0
     BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0)
 
-# x86 --meth pruning is off by default (BWA3_RESCUE_PRUNE_METH_X86, which aarch64 ignores). Every
-# leg below runs with it at 2 (converted copies and the relation), so the --meth legs prune on x86
-# as they do on aarch64; the legs that set it to 0, or to the empty string (unset: the default),
-# check the unpruned x86 path, and those at 1 that only the converted-copy runs prune.
+# x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86, which aarch64 ignores) admits converted copies
+# only by default, and nothing on AMD Zen 5 at the AVX-512BW tier. Every leg below runs with it at
+# 2 (converted copies and the relation), so the --meth legs prune on x86 as they do on aarch64; the
+# legs that set it to 0 check the unpruned x86 path, those at 1 that only the converted-copy runs
+# prune, and those that set it to the empty string (unset: the host default) that it acts as 0 or
+# as 1 does.
 export BWA3_RESCUE_PRUNE_METH_X86=2
 
 # The one-band legs (aarch64; BWA3_RESCUE_BAND_SINGLE): a hit gate of 1 leaves most windows FULL,
@@ -546,18 +550,19 @@ check_scoring() { # $1 = label, $2 = expectation, rest = mem options
     sc_note="$sc_note; $label: jobs=${sj:-0} b1=${sb1:-0} b2=${sb2:-0} kmer_jobs=${skm:-0} pass1_banded=${sp1:-0}"
 }
 # A pruning --meth leg of check_scoring ($1 = its stem, $2 = its label, $3 = its expectation) with
-# x86 --meth pruning off, both ways: BWA3_RESCUE_PRUNE_METH_X86=0 (stem .mx0) and empty, which reads
-# as unset and so takes the default (stem .mxd), and at 1 (stem .mx1), which admits converted-copy
-# runs only, under the caller's MEM_OPTS and FQS. Each must match the leg's reference. On x86 a leg
-# the value turns off (every leg at 0 and unset, the relation's legs at 1) must filter nothing and
-# band pass 1, the unpruned --meth path (rescue_band_meth_on: --meth bands where it does not
-# prune), and a converted-copy leg at 1 must filter jobs; aarch64 ignores the knob, so there every
+# BWA3_RESCUE_PRUNE_METH_X86=0 (stem .mx0), at 1 (stem .mx1), which admits converted-copy runs
+# only, and empty (stem .mxd), which reads as unset and so takes the host default, under the
+# caller's MEM_OPTS and FQS. Each must match the leg's reference. On x86 a leg the value turns off
+# (every leg at 0, the relation's legs at 1) must filter nothing and band pass 1, the unpruned
+# --meth path (rescue_band_meth_on: --meth bands where it does not prune), and a converted-copy leg
+# at 1 must filter jobs; unset, a leg must do one or the other as it did at 1, or filter nothing
+# and band pass 1 as at 0 (the host default is 1 or 0). aarch64 ignores the knob, so there every
 # leg prunes as the default leg does.
 meth_b1=0
 meth_b2=0
 check_meth_x86_off() {
-    local stem="$1" label="$2" where="$3" st sj bst sp1 sfx val what off
-    for sfx in mx0 mxd mx1; do
+    local stem="$1" label="$2" where="$3" st sj bst sp1 sfx val what off mx1_off=1
+    for sfx in mx0 mx1 mxd; do
         val=0
         what="BWA3_RESCUE_PRUNE_METH_X86=0"
         off=1
@@ -565,11 +570,12 @@ check_meth_x86_off() {
             mxd)
                 val=""
                 what="BWA3_RESCUE_PRUNE_METH_X86 unset"
+                off=default
                 ;;
             mx1)
                 val=1
                 what="BWA3_RESCUE_PRUNE_METH_X86=1"
-                case "$where" in meth | methk) off=0 ;; esac
+                case "$where" in meth | methk) off=0 mx1_off=0 ;; esac
                 ;;
         esac
         [ "$floor" = neon ] && off=0
@@ -583,6 +589,15 @@ check_meth_x86_off() {
         bst="$(grep '^\[RESCUE_BAND\]' "$stem.$sfx.err" || true)"
         sj=$(stat_field "$st" jobs)
         sp1=$(stat_field "$bst" pass1_banded)
+        if [ "$off" = default ]; then # the host default: as at 1 when it filtered, else as at 0
+            if [ "${sj:-0}" -gt 0 ]; then
+                off=$mx1_off
+                what="$what (as 1)"
+            else
+                off=1
+                what="$what (as 0)"
+            fi
+        fi
         if [ "$has_simd" = 1 ]; then
             if [ "$off" = 0 ]; then
                 [ "${sj:-0}" -gt 0 ] || fail "$label with $what filtered no job (SIMD floor '$floor'): $st"
