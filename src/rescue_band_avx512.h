@@ -42,11 +42,12 @@ struct rb512_scoring {
 };
 
 /* One lane: its query, its reference from row r0 (ref + r0), lengths, its query offset after the
- * band shift (run_jobs' oe), and its early-exit target (pass 1; 0 otherwise). */
+ * band shift (run_jobs' oe), its early-exit target (pass 1; 0 otherwise) and its qe threshold
+ * (rb_work::thr: qe is read only if the lane's gmax reaches it). */
 struct rb512_lane {
     const uint8_t *qry, *ref;
     int32_t len2, quanta, nrows, oe;
-    uint8_t target;
+    uint8_t target, thr;
 };
 
 /* One group: inputs as run_jobs computes them for its lanes [0, nl), outputs per lane. kq is the
@@ -79,14 +80,16 @@ long rescue_band_group512(rb512_state *s);
 
 /* Kernel-level entry point for rescue_band_kernel_eq: run the 64-lane rb_dp_wave2 on an SoA group
  * already built (A: P positions x 64 query codes with the AVX2 kernel's pad codes, REF: NR rows x
- * 64 reference codes; both readable to a multiple of 16 rows). Fills gmax, te, kq and R (NR rows
- * x 64 row maxima, position-major). Uses its own state (single-threaded test use only). */
+ * 64 reference codes; both readable to a multiple of 16 rows). Fills gmax, te, kq (for the lanes
+ * whose gmax reaches thr; the others' kq is unspecified) and R (NR rows x 64 row maxima,
+ * position-major). Uses its own state (single-threaded test use only). */
 struct rb512_kernel_io {
     const uint8_t *A, *REF;
     int W, NR, omax, ominq, omaskq;
     bool early;
     rb512_scoring sc;
     uint8_t target[RB512_L];
+    uint8_t thr[RB512_L];
     uint8_t gmax[RB512_L];
     uint16_t te[RB512_L];
     int32_t kq[RB512_L];

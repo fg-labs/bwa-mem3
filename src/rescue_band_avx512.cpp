@@ -6,8 +6,8 @@
  * an AVX-512 mask register: the same band coordinates, SoA layout (one byte per lane, 64 lanes
  * per position / row), encodings (query pad 0x80, nonexistent 0xC0, inactive reference row 0x80,
  * H, E and F in the signed domain x - 128 with the cell h = adds_epi8(Hp, PSHUFB(tbl, q ^ r)), the
- * live clamp QL), paired-row steps, qe scan, te
- * bytes and flush rules. Every argument for it is in rescue_band_kernel_x86.h and the NEON section
+ * live clamp QL), paired-row steps, the H ring and its deferred, thresholded qe scan, and te
+ * bytes. Every argument for it is in rescue_band_kernel_x86.h and the NEON section
  * of rescue_band.cpp; where an operation differs only in form (a blend by a byte mask becomes a
  * masked move by a mask register), the comment names the AVX2 operation it replaces. Kernels 0
  * and 1 (rb_dp_core) have no 64-lane form: run_jobs runs them at 32 lanes.
@@ -28,6 +28,7 @@ constexpr int L = RB512_L;
 constexpr int PAD = 16;
 constexpr uint8_t QPAD = 0x80;
 constexpr uint8_t HZ = 0x80;   // the DP's 0 in the signed domain (the AVX2 kernel's RB_HZ)
+constexpr int RING = 16;       // rows of H wave2 keeps (the AVX2 kernel's RB_RING)
 
 static inline int imin(int a, int b) { return a < b ? a : b; }
 static inline int imax(int a, int b) { return a > b ? a : b; }
@@ -58,6 +59,7 @@ struct work {
     alignas(64) uint16_t te[L];
     alignas(64) uint8_t gmax[L];
     alignas(64) uint8_t target[L];
+    alignas(64) uint8_t thr[L];
     alignas(64) uint8_t kb_chunk[L], kb_off[L];
     alignas(16) int8_t tbl[16];
     uint8_t oe_del, e_del, oe_ins, e_ins;
@@ -187,7 +189,7 @@ static inline void qe_scan(work &w, const uint8_t *Hrow, int row, int W, int oma
 }
 
 /* rb_dp_wave2_pass of the AVX2 kernel at 64 lanes (see there and the NEON section for the pairing,
- * te and flush arguments). */
+ * the H ring, te and the deferred qe scan). */
 template <int SC, bool EARLY>
 static long wave2_pass(work &w, int W, int NR, int omax, int ominq, int omaskq)
 {
@@ -196,38 +198,49 @@ static long wave2_pass(work &w, int W, int NR, int omax, int ominq, int omaskq)
     long computed = 0;
     const consts<SC> K(w);
     const V tbl = K.tbl, vOI = K.vOI, vEI = K.vEI, vOD = K.vOD, vED = K.vED, hz = b1(HZ);
-    uint8_t *Hp = w.H.p, *Ha = Hp + (size_t)W * L, *Hb = Hp + (size_t)W * 2 * L, *E = w.E.p;
+    uint8_t *const H0 = w.H.p, *E = w.E.p;
+    const size_t hstride = (size_t)W * L;
+    /* Row x's H (x = -1: slot RING - 1, the DP's zero row, cleared here). */
+    auto slot = [H0, hstride](int x) { return H0 + (size_t)(x & (RING - 1)) * hstride; };
     const uint8_t *A = w.A.p, *QL = w.QL.p, *REF = w.REF.p;
     uint8_t *Rout = w.R.p;
-    memset(Hp, HZ, (size_t)W * 3 * L);
+    memset(slot(-1), HZ, hstride);
     memset(E, HZ, (size_t)(W + 2) * L);
     V gmax = hz;
-    M pend = 0;
-    const V tgt = flip(ld(w.target));
-    int rlast = NR - 1;
-    /* te, the last row a lane improved on, as its low and high bytes */
+    M pm = 0;
+    const V tgt = flip(ld(w.target)), thr = flip(ld(w.thr));
+    int rlast = -1;   // the last row whose bookkeeping ran
+    int dued = 0;     // the first row whose qe scan (due) has not run
+    /* te, the last row a lane improved on, as its low and high bytes, written on every improving row */
     V te_lo8 = _mm512_setzero_si512(), te_hi8 = _mm512_setzero_si512();
-    auto set_te = [&](M m, int row) {
-        te_lo8 = _mm512_mask_mov_epi8(te_lo8, m, b1(row & 255));
-        if (row >= 256) te_hi8 = _mm512_mask_mov_epi8(te_hi8, m, b1(row >> 8));
-    };
-    auto flush_run = [&](M m, int row, const uint8_t *Hrow, V g) {
-        if (!early) set_te(m, row);
-        qe_scan(w, Hrow, row, W, omax, ominq, m, g);
-    };
-    auto row_update = [&](int row, V rmax, V rref) -> M {
+    auto row_update = [&](int row, V rmax, V rref) {
         st(Rout + (size_t)row * L, flip(rmax));
         const M imp = _mm512_mask_cmpgt_epi8_mask(real(rref), rmax, gmax);
-        M flush = pend & ~imp;
-        if (early) flush &= _mm512_cmpeq_epi8_mask(gmax, tgt);
         gmax = _mm512_mask_mov_epi8(gmax, imp, rmax);
-        if (early) set_te(imp, row);
-        pend = imp;
+        te_lo8 = _mm512_mask_mov_epi8(te_lo8, imp, b1(row & 255));
+        if (row >= 256) te_hi8 = _mm512_mask_mov_epi8(te_hi8, imp, b1(row >> 8));
+        pm |= _mm512_mask_cmpge_epi8_mask(imp, rmax, thr);
         rlast = row;
-        return flush;
+    };
+    /* qe off rows [dued, end) for the pm lanes whose te is one of them (the AVX2 kernel's due) */
+    auto due = [&](int end) {
+        const int x0 = dued, n = end - x0;
+        if (n <= 0) return;
+        dued = end;
+        if (!_mm512_mask_cmplt_epu8_mask(pm, _mm512_sub_epi8(te_lo8, b1(x0 & 255)), b1(n))) return;
+        for (int x = x0; x < end; x++) {
+            const M m = _mm512_mask_cmpeq_epi8_mask(pm, te_lo8, b1(x & 255));
+            if (m) {
+                qe_scan(w, slot(x), x, W, omax, ominq, m, gmax);
+                pm &= ~m;
+            }
+        }
     };
     /* constants captured by value, as in the AVX2 kernel */
     auto single_row = [&, tbl, vOI, vEI, vOD, vED, hz](int r) -> bool {
+        due(r - RING + 1);   // row r takes row r - RING's slot
+        const uint8_t *const Hp = slot(r - 1);
+        uint8_t *const Ha = slot(r);
         const V rref = ld(REF + (size_t)r * L);
         V f = hz, rmax = hz;
         const int khi = imin(W - 1, r + omax), klo = imax(0, r + ominq);
@@ -244,9 +257,8 @@ static long wave2_pass(work &w, int W, int NR, int omax, int ominq, int omaskq)
             st(E + (size_t)(k + 1) * L, _mm512_max_epi8(hd, _mm512_subs_epi8(e, vED)));
             f = _mm512_max_epi8(h07, _mm512_subs_epi8(f, vEI));
         }
-        const M flush = row_update(r, rmax, rref);
-        if (flush) flush_run(flush, r - 1, Hp, gmax);
-        uint8_t *t = Hp; Hp = Ha; Ha = t;
+        if (khi + 1 >= 0 && khi + 1 < W) st(Ha + (size_t)(khi + 1) * L, hz);   // row r + 1's top
+        row_update(r, rmax, rref);
         return early && all_ge(gmax, tgt);
     };
     int r = 0;
@@ -255,6 +267,9 @@ static long wave2_pass(work &w, int W, int NR, int omax, int ominq, int omaskq)
         const int khi_a = imin(W - 1, r + omax), klo_a = imax(0, r + ominq);
         const int khi_b = imin(W - 1, r + 1 + omax), klo_b = imax(0, r + 1 + ominq);
         if (khi_a < klo_a || khi_b < klo_b) { stop = single_row(r) || single_row(r + 1); continue; }
+        due(r - RING + 2);   // rows r, r + 1 take rows r - RING, r - RING + 1's slots
+        const uint8_t *const Hp = slot(r - 1);
+        uint8_t *const Ha = slot(r), *const Hb = slot(r + 1);
         const V rref_a = ld(REF + (size_t)r * L), rref_b = ld(REF + (size_t)(r + 1) * L);
         V fa = hz, fb = hz, rmax_a = hz, rmax_b = hz;
         V diag = hz;   // H of (r, k + 1); the DP's 0 above row r's range, never written
@@ -307,29 +322,19 @@ static long wave2_pass(work &w, int W, int NR, int omax, int ominq, int omaskq)
             st(E + (size_t)(klo_a + 1) * L, _mm512_subs_epi8(h0b, vOD));
             rmax_b = _mm512_max_epi8(rmax_b, _mm512_min_epi8(h0b, ld(qp)));
         }
+        if (khi_b + 1 < W) st(Hb + (size_t)(khi_b + 1) * L, hz);   // row r + 2's top
         computed += khi_a - klo_a + 1;
-        const M flush_a = row_update(r, rmax_a, rref_a);
-        const V gmax_a = gmax;
-        if (early && all_ge(gmax_a, tgt)) {
-            if (flush_a) flush_run(flush_a, r - 1, Hp, gmax_a);
-            uint8_t *t = Hp; Hp = Ha; Ha = t;
+        row_update(r, rmax_a, rref_a);
+        if (early && all_ge(gmax, tgt)) {
             stop = true;
             break;
         }
         computed += khi_b - klo_b + 1;
-        const M flush_b = row_update(r + 1, rmax_b, rref_b);
-        if (flush_a | flush_b) {
-            // disjoint: a lane in flush_a did not improve at row r, so it is not pending at r + 1
-            if (flush_a) flush_run(flush_a, r - 1, Hp, gmax_a);
-            if (flush_b) flush_run(flush_b, r, Ha, gmax);
-        }
-        uint8_t *t = Hp; Hp = Hb; Hb = Ha; Ha = t;
+        row_update(r + 1, rmax_b, rref_b);
         stop = early && all_ge(gmax, tgt);
     }
     if (!stop && r < NR) single_row(r);
-    M fin = pend;   // the runs still open at the last row (pass 0: all of them)
-    if (early) fin &= _mm512_cmpeq_epi8_mask(gmax, tgt);
-    if (fin) flush_run(fin, rlast, Hp, gmax);
+    due(rlast + 1);   // the rows still unscanned
     // te bytes to u16: lanes 0-31, then 32-63
     const V lo0 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(te_lo8));
     const V hi0 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(te_hi8));
@@ -366,7 +371,7 @@ static inline long run_kernel(int form, work &w, int W, int NR, int omax, int om
 static inline void fit_kernel(work &w, int W, int Pp, int NRp)
 {
     w.A.fit((size_t)Pp * L); w.QL.fit((size_t)Pp * L);
-    w.REF.fit((size_t)NRp * L); w.H.fit((size_t)W * 3 * L);
+    w.REF.fit((size_t)NRp * L); w.H.fit((size_t)W * RING * L);
     w.E.fit((size_t)(W + 2) * L); w.R.fit((size_t)NRp * L);
 }
 
@@ -439,7 +444,10 @@ long rescue_band_group512(rb512_state *s)
     }
     transpose_to(ST, stride, NR, w.REF.p);
     /* ---- DP ---- */
-    for (int l = 0; l < L; l++) w.target[l] = l < nl ? G.lane[l].target : 0;
+    for (int l = 0; l < L; l++) {
+        w.target[l] = l < nl ? G.lane[l].target : 0;
+        w.thr[l] = l < nl ? G.lane[l].thr : 0;
+    }
     const long computed = run_kernel(G.sc.form, w, W, NR, G.omax, G.ominq, G.omaskq, G.early);
     memcpy(G.gmax, w.gmax, L);
     memcpy(G.te, w.te, sizeof G.te);
@@ -470,6 +478,7 @@ long rescue_band_kernel512(rb512_kernel_io &io)
     memcpy(w.REF.p, io.REF, (size_t)NR * L);
     build_ql(w.A.p, w.QL.p, P);
     memcpy(w.target, io.target, L);
+    memcpy(w.thr, io.thr, L);
     memset(w.kb_chunk, 0, L);
     memset(w.kb_off, 0, L);
     const long computed = run_kernel(io.sc.form, w, W, NR, io.omax, io.ominq, io.omaskq, io.early);

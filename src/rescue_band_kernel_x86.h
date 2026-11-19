@@ -6,8 +6,9 @@
  * coordinates, SoA layout (one byte per lane, RB_L = 32 lanes per position / row), kernels
  * (rb_dp_core<FScan, SC>, rb_dp_wave2<SC>), qe scan and row bookkeeping; every value the caller reads
  * (gmax, te, qe, the row maxima R) is the NEON kernel's for the same lanes, as are rb_dp_wave2's
- * trims (the qe scan's select per cell with no live mask, te as bytes written at run ends in pass 0,
- * and the per-pass copies rb_dp_wave2_pass<SC, EARLY>). Two encodings differ, because x86 has no
+ * trims and ring (the qe scan's select per cell with no live mask, te as bytes, the RB_RING-row H
+ * ring with the deferred, thresholded qe scan, and the per-pass copies rb_dp_wave2_pass<SC, EARLY>).
+ * Two encodings differ, because x86 has no
  * NEON TBL / USQADD:
  *
  *  - Query pad code 0x80 (RB_QPAD) instead of 0x40. PSHUFB returns 0 only when bit 7 of the index
@@ -16,7 +17,7 @@
  *    any index >= 16 on NEON. An inactive row (reference code 0x80, past the lane's range) against
  *    a real column XORs to a bit-7 index too; against a pad / nonexistent column to a bit-7-clear
  *    one. Either way it scores something, and it does not matter: inactive rows are excluded from
- *    imp (so from gmax, te, the flushes and the qe scan), their row maxima are zeroed when R goes
+ *    imp (so from gmax, te and the qe scan), their row maxima are zeroed when R goes
  *    back to lane-major, and their H / E only feed later rows of the same lane, which are inactive
  *    too (a lane's rows are the prefix [0, nrows)).
  *  - H, E and F are held in the signed domain x - 128 (RB_HZ = 0x80 is the DP's 0), where
@@ -59,6 +60,8 @@ static const int RB_PAD = 16;
 static const uint8_t RB_QPAD = 0x80;
 /* The DP's 0 in the signed domain the kernels compute in (see the file comment). */
 static const uint8_t RB_HZ = 0x80;
+/* Rows of H rb_dp_wave2 keeps (the NEON section's RB_RING). */
+static const int RB_RING = 16;
 
 namespace {
 
@@ -68,6 +71,8 @@ struct rb_work {
     alignas(32) uint8_t gmax[32];
     /* Per-lane early-exit target (pass 1: the pass-0 score S; 0 for empty lanes). */
     alignas(32) uint8_t target[32];
+    /* Per-lane qe threshold of rb_dp_wave2 (the NEON rb_work's thr). */
+    alignas(32) uint8_t thr[32];
     /* rb_dp_wave2's qe: band index of the lane's qe cell, k = kb_chunk * 255 + kb_off - 1
      * (rb_qe_scan); the other kernels leave it unset and snapshot the H row instead (SNAP). */
     alignas(32) uint8_t kb_chunk[32], kb_off[32];
@@ -302,8 +307,8 @@ static inline void rb_qe_scan(rb_work &w, const uint8_t *Hrow, int row, int W, i
 }
 
 /* rb_dp_wave2_pass of the NEON section (the default kernel: the fused cell on two rows per step
- * with the direct qe scan), 32 lanes; see there for the pairing argument and for te (pass 0 writes
- * it where each run of improving rows ends, pass 1 on every improving row). EARLY (pass 1) is a
+ * with the direct qe scan), 32 lanes; see there for the pairing argument, the H ring and the
+ * deferred qe scan (due), te on every improving row, and the one-cell zero store. EARLY (pass 1) is a
  * template parameter, so each pass gets its own copy without the other's tests. The pair (r, k),
  * (r + 1, k + 1) shares the query slot p, so one A / QL load serves both. */
 template <int SC, bool EARLY>
@@ -315,42 +320,54 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
     const rb_consts<SC> K(w);
     const __m256i tbl = K.tbl, vOI = K.vOI, vEI = K.vEI, vOD = K.vOD, vED = K.vED;
     const __m256i m1 = _mm256_set1_epi8(-1), hz = rb_hz();
-    uint8_t *Hp = w.H.data(), *Ha = Hp + (size_t)W * 32, *Hb = Hp + (size_t)W * 64, *E = w.E.data();
+    uint8_t *const H0 = w.H.data(), *E = w.E.data();
+    const size_t hs = (size_t)W * 32;
+    /* Row x's H (x = -1: slot RB_RING - 1, the DP's zero row, cleared here). */
+    auto slot = [H0, hs](int x) { return H0 + (size_t)(x & (RB_RING - 1)) * hs; };
     const uint8_t *A = w.A.data(), *QL = w.QL.data(), *REF = w.REF.data();
     uint8_t *Rout = w.R.data();
-    memset(Hp, RB_HZ, (size_t)W * 96);
+    memset(slot(-1), RB_HZ, hs);
     memset(E, RB_HZ, (size_t)(W + 2) * 32);
-    __m256i gmax = hz, pend = _mm256_setzero_si256();
-    const __m256i tgt = rb_flip(rb_ld(w.target));
-    int rlast = NR - 1;
-    /* te, the last row a lane improved on, as its low and high bytes (see the NEON section). Rows
-     * only grow, so the high byte stays 0 until the first write at a row >= 256. */
+    __m256i gmax = hz, pm = _mm256_setzero_si256();
+    const __m256i tgt = rb_flip(rb_ld(w.target)), thr = rb_flip(rb_ld(w.thr));
+    int rlast = -1;   // the last row whose bookkeeping ran
+    int dued = 0;     // the first row whose qe scan (due) has not run
+    /* te, the last row a lane improved on, as its low and high bytes, written on every improving
+     * row. Rows only grow, so the high byte stays 0 until the first write at a row >= 256. */
     __m256i te_lo8 = _mm256_setzero_si256(), te_hi8 = _mm256_setzero_si256();
-    auto set_te = [&](__m256i m, int row) {
-        te_lo8 = _mm256_blendv_epi8(te_lo8, _mm256_set1_epi8((char)(uint8_t)row), m);
-        if (row >= 256) te_hi8 = _mm256_blendv_epi8(te_hi8, _mm256_set1_epi8((char)(uint8_t)(row >> 8)), m);
-    };
-    /* The lanes in m whose improving run ended at `row` (H in Hrow, best g): their te (pass 0) and
-     * qe. Every flush goes through here, so the te write cannot be left out of one. */
-    auto flush_run = [&](__m256i m, int row, const uint8_t *Hrow, __m256i g) {
-        if (!early) set_te(m, row);
-        rb_qe_scan(w, Hrow, row, W, omax, ominq, m, g);
-    };
-    auto row_update = [&](int row, __m256i rmax, __m256i rref) -> __m256i {
+    auto row_update = [&](int row, __m256i rmax, __m256i rref) {
         rb_st(Rout + (size_t)row * 32, rb_flip(rmax));
         const __m256i imp = _mm256_and_si256(_mm256_cmpgt_epi8(rmax, gmax), _mm256_cmpgt_epi8(rref, m1));
-        __m256i flush = _mm256_andnot_si256(imp, pend);
-        if (early) flush = _mm256_and_si256(flush, _mm256_cmpeq_epi8(gmax, tgt));
         gmax = _mm256_blendv_epi8(gmax, rmax, imp);
-        if (early) set_te(imp, row);
-        pend = imp;
+        te_lo8 = _mm256_blendv_epi8(te_lo8, _mm256_set1_epi8((char)(uint8_t)row), imp);
+        if (row >= 256) te_hi8 = _mm256_blendv_epi8(te_hi8, _mm256_set1_epi8((char)(uint8_t)(row >> 8)), imp);
+        pm = _mm256_or_si256(pm, _mm256_andnot_si256(_mm256_cmpgt_epi8(thr, rmax), imp));   // rmax >= thr
         rlast = row;
-        return flush;
+    };
+    /* qe off rows [dued, end) for the pm lanes whose te is one of them (the NEON section's due). */
+    auto due = [&](int end) {
+        const int x0 = dued, n = end - x0;
+        if (n <= 0) return;
+        dued = end;
+        // te - x0 < n, unsigned: min(te - x0, n - 1) == te - x0
+        const __m256i off = _mm256_sub_epi8(te_lo8, _mm256_set1_epi8((char)(uint8_t)x0));
+        const __m256i near = _mm256_cmpeq_epi8(_mm256_min_epu8(off, _mm256_set1_epi8((char)(uint8_t)(n - 1))), off);
+        if (!rb_mask32(_mm256_and_si256(near, pm))) return;
+        for (int x = x0; x < end; x++) {
+            const __m256i m = _mm256_and_si256(_mm256_cmpeq_epi8(te_lo8, _mm256_set1_epi8((char)(uint8_t)x)), pm);
+            if (rb_mask32(m)) {
+                rb_qe_scan(w, slot(x), x, W, omax, ominq, m, gmax);
+                pm = _mm256_andnot_si256(m, pm);
+            }
+        }
     };
     /* The kernel constants are captured by value (as in the NEON rb_dp_wave2): captured by reference
      * they would be address-taken, and every rb_st below (a byte store, which may alias anything)
      * would then force the paired-row loop to reload them from the stack on every step. */
     auto single_row = [&, tbl, vOI, vEI, vOD, vED, hz](int r) -> bool {
+        due(r - RB_RING + 1);   // row r takes row r - RB_RING's slot
+        const uint8_t *const Hp = slot(r - 1);
+        uint8_t *const Ha = slot(r);
         const __m256i rref = rb_ld(REF + (size_t)r * 32);
         __m256i f = hz, rmax = hz;
         const int khi = std::min(W - 1, r + omax), klo = std::max(0, r + ominq);
@@ -367,9 +384,8 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
             rb_st(E + (k + 1) * 32, _mm256_max_epi8(hd, _mm256_subs_epi8(e, vED)));
             f = _mm256_max_epi8(h07, _mm256_subs_epi8(f, vEI));
         }
-        const __m256i flush = row_update(r, rmax, rref);
-        if (rb_mask32(flush)) flush_run(flush, r - 1, Hp, gmax);
-        std::swap(Hp, Ha);
+        if (khi + 1 >= 0 && khi + 1 < W) rb_st(Ha + (khi + 1) * 32, hz);   // row r + 1's top
+        row_update(r, rmax, rref);
         return early && rb_all_ge(gmax, tgt);
     };
     int r = 0;
@@ -379,6 +395,9 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
         const int khi_b = std::min(W - 1, r + 1 + omax), klo_b = std::max(0, r + 1 + ominq);
         /* A row with an empty computed range runs alone, as in the NEON section (see there). */
         if (khi_a < klo_a || khi_b < klo_b) { stop = single_row(r) || single_row(r + 1); continue; }
+        due(r - RB_RING + 2);   // rows r, r + 1 take rows r - RB_RING, r - RB_RING + 1's slots
+        const uint8_t *const Hp = slot(r - 1);
+        uint8_t *const Ha = slot(r), *const Hb = slot(r + 1);
         const __m256i rref_a = rb_ld(REF + (size_t)r * 32), rref_b = rb_ld(REF + (size_t)(r + 1) * 32);
         __m256i fa = hz, fb = hz, rmax_a = hz, rmax_b = hz;
         __m256i diag = hz;   // H of (r, k + 1); the DP's 0 above row r's range, never written
@@ -431,29 +450,19 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
             rb_st(E + (klo_a + 1) * 32, _mm256_subs_epi8(h0b, vOD));
             rmax_b = _mm256_max_epi8(rmax_b, _mm256_min_epi8(h0b, rb_ld(qp)));
         }
+        if (khi_b + 1 < W) rb_st(Hb + (khi_b + 1) * 32, hz);   // row r + 2's top
         computed += khi_a - klo_a + 1;
-        const __m256i flush_a = row_update(r, rmax_a, rref_a);
-        const __m256i gmax_a = gmax;
-        if (early && rb_all_ge(gmax_a, tgt)) {
-            if (rb_mask32(flush_a)) flush_run(flush_a, r - 1, Hp, gmax_a);
-            std::swap(Hp, Ha);
+        row_update(r, rmax_a, rref_a);
+        if (early && rb_all_ge(gmax, tgt)) {
             stop = true;
             break;
         }
         computed += khi_b - klo_b + 1;
-        const __m256i flush_b = row_update(r + 1, rmax_b, rref_b);
-        if (rb_mask32(_mm256_or_si256(flush_a, flush_b))) {
-            // disjoint: a lane in flush_a did not improve at row r, so it is not pending at r + 1
-            if (rb_mask32(flush_a)) flush_run(flush_a, r - 1, Hp, gmax_a);
-            if (rb_mask32(flush_b)) flush_run(flush_b, r, Ha, gmax);
-        }
-        uint8_t *t = Hp; Hp = Hb; Hb = Ha; Ha = t;
+        row_update(r + 1, rmax_b, rref_b);
         stop = early && rb_all_ge(gmax, tgt);
     }
     if (!stop && r < NR) single_row(r);
-    __m256i fin = pend;   // the runs still open at the last row (pass 0: all of them)
-    if (early) fin = _mm256_and_si256(fin, _mm256_cmpeq_epi8(gmax, tgt));
-    if (rb_mask32(fin)) flush_run(fin, rlast, Hp, gmax);
+    due(rlast + 1);   // the rows still unscanned
     // te bytes to u16 lanes 0-15 / 16-31 (the unpacks interleave within each 128-bit half)
     const __m256i tl = _mm256_unpacklo_epi8(te_lo8, te_hi8), th = _mm256_unpackhi_epi8(te_lo8, te_hi8);
     _mm256_store_si256((__m256i *)w.te, _mm256_permute2x128_si256(tl, th, 0x20));

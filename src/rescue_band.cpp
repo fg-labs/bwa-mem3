@@ -47,6 +47,9 @@ struct rb_score2_scan {
 static const int RB_L = 16;
 static const int RB_PAD = 16;
 static const uint8_t RB_QPAD = 0x40;   // query pad code (see the NEON kernel section)
+/* Rows of H rb_dp_wave2 keeps, row x in slot x % RB_RING (a power of two): a row's qe scan waits
+ * until the row is about to be overwritten (see rb_dp_wave2_pass). */
+static const int RB_RING = 16;
 #elif defined(__AVX2__)
 #define RB_KERNEL_X86_FROM_RESCUE_BAND_CPP 1
 #include "rescue_band_kernel_x86.h"   // RB_L = 32, the AVX2 kernel and run_jobs helpers
@@ -834,6 +837,10 @@ struct rb_work {
     alignas(16) uint8_t gmax[16];
     /* Per-lane early-exit target (pass 1: the pass-0 score S; 0 for empty lanes). */
     alignas(16) uint8_t target[16];
+    /* Per-lane qe threshold (rb_dp_wave2): qe is read off H only for a lane whose gmax reaches it,
+     * since a lower result is never read for its qe (pass 0: the parent's minsc; pass 1: the
+     * target S). 0 reads every lane's. */
+    alignas(16) uint8_t thr[16];
     /* rb_dp_wave2's qe: band index of the lane's qe cell, k = kb_chunk * 255 + kb_off - 1
      * (rb_qe_scan); the other kernels leave it unset and snapshot the H row instead (SNAP). */
     alignas(16) uint8_t kb_chunk[16], kb_off[16];
@@ -1048,11 +1055,11 @@ static long rb_dp_core(rb_work &w, int W, int NR, int omax, int ominq, int omask
 /* qe of the lanes in msk, read off row `row` (H in Hrow; gmax is those lanes' gmax, which this row
  * reached): the largest band index k in the row's computed range [klo, khi] whose live cell holds
  * gmax -- the same cell rb_snapshot + lane_result find, without copying the row. Cells outside the
- * range are never read: above khi they were never written (zero), and below klo they are stale from
- * earlier rows but dead for every lane (j >= quanta), cells the snapshot masks out.
+ * range are never read (in rb_dp_wave2's ring they hold another row's values or the one-cell zero;
+ * in the snapshot, cells above khi are j < 0 and those below klo dead, j >= quanta).
  * The index is kept as two bytes, k = chunk * 255 + off - 1: within a chunk of 255 indices the
  * position kv = 1..255 of the last match is kept by one select per cell, scanning k upward, so 0
- * means no match; the last matching chunk wins. A flushed lane always matches: its row max over live
+ * means no match; the last matching chunk wins. A scanned lane always matches: its row max over live
  * cells was gmax in this row (FScan: the row max over H equals the row max over G, RB_CELL1).
  * Lanes outside msk keep their values.
  *  - No live mask: every dead cell of a lane (j >= quanta, k <= row + o_l - quanta_l) lies below every
@@ -1096,20 +1103,33 @@ static inline void rb_qe_scan(rb_work &w, const uint8_t *Hrow, int row, int W, i
  * (r, k + 1), the previous step's ha) from registers, so per two cells the step loads A, E and Hp
  * once and stores H twice (row r's, for the qe scan) and E once (row r + 1's, for the next pair):
  * 22 ops + 3 loads + 3 stores against 24 + 6 + 4 for RB_CELL2, with two independent F chains.
- * H rotates through three buffers (rows r - 1, r, r + 1) so the qe of a run ending at row r - 1
- * (flushed at r) and one ending at r (flushed at r + 1) both still have their rows. Row r + 1's
+ * H lives in a ring of RB_RING rows (row x in slot x % RB_RING; row -1's slot, the DP's zero row,
+ * is cleared per group). Row r + 1's
  * range is row r's shifted by one, clipped to [0, W - 1]: the top cell (r, W - 1) has no partner
  * when row r already reaches W - 1 (its E_out would feed (r + 1, W), nonexistent), and the bottom
  * cell (r + 1, 0) has none when both rows start at 0 (its E predecessor is slot 0, which is never
  * written: 0, as in the one-row kernel). E slot k + 2, written by (r + 1, k + 1), was last read by
  * (r, k + 2) two steps earlier, so the in-place E buffer is safe. Every value each cell reads is the
  * one the one-row kernel reads (same buffers or the register copy of the same value), the row maxima
- * and the imp / flush bookkeeping are the same per row (te: see set_te), the early exit is tested
- * after each row (row r + 1's updates are discarded when row r already qualifies), and qe comes from
- * rb_qe_scan on the same row the snapshot would use. Pass 1 additionally flushes only
- * lanes whose gmax already equals the target S: gmax never exceeds S (rescue_band.h), so a run
- * ending below S is superseded by the run that reaches S, and a lane that never reaches it fails
- * run_pass1's guard and is rerun through kswv, as before. */
+ * and the imp / te bookkeeping are the same per row, the early exit is tested after each row (row
+ * r + 1's updates are discarded when row r already qualifies), and qe comes from rb_qe_scan on row
+ * te, the row the snapshot would use.
+ * qe is not read where a run of improving rows ends but where the ring is about to overwrite a row
+ * (due): row x is scanned, before row x + RB_RING takes its slot, for the lanes whose te is still x
+ * and whose gmax reached their threshold w.thr (pm, set on the improving row). A lane's (te, qe) is
+ * that of its last improving row, so a lane that improved again by then has a later te and is
+ * scanned at that row instead (a mismatch costs a run a few rows, so most runs resume within the
+ * ring), with the same gmax and the same H row as the run-end scan, so the same qe. Every earlier
+ * row was scanned the same way, so a pm lane's te is at least the first row due and below it plus
+ * 256: te's low byte names it. Below its threshold a lane's qe is never read: pass 0's is the
+ * parent's minsc, and a parent scoring below minsc has no qe consumer (pass 1 and
+ * mem_matesw_batch_post both drop it); pass 1's is the target S, which gmax never exceeds
+ * (rescue_band.h), and a lane that does not reach S fails run_pass1's guard and is rerun through
+ * kswv. Such a lane's kb_chunk / kb_off are left as they were. Rows still unscanned when the loop
+ * ends are scanned then. A row reads the row above at most one cell past that row's top (the band
+ * climbs a diagonal per row) and nothing else of a slot it did not write, so after each row the
+ * kernel stores the DP's zero in that one cell of its slot (none past W - 1, where no later row
+ * reads), instead of clearing whole slots. */
 /* EARLY (pass 1) is a template parameter: each pass gets its own copy, without the other's tests
  * (rb_dp_wave2 below picks one, with the x86 kernel's signature). */
 template <int SC, bool EARLY>
@@ -1121,45 +1141,47 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
     const rb_consts<SC> K(w);
     const uint8x16_t tbl = K.tbl, vOI = K.vOI, vEI = K.vEI, vOD = K.vOD, vED = K.vED;
     const uint8x16_t v80 = vdupq_n_u8(0x80);
-    uint8_t *Hp = w.H.data(), *Ha = Hp + (size_t)W * 16, *Hb = Hp + (size_t)W * 32, *E = w.E.data();
+    uint8_t *const H0 = w.H.data(), *E = w.E.data();
+    const size_t hs = (size_t)W * 16;
+    /* Row x's H (x = -1: slot RB_RING - 1, the DP's zero row, cleared here). */
+    auto slot = [H0, hs](int x) { return H0 + (size_t)(x & (RB_RING - 1)) * hs; };
     const uint8_t *A = w.A.data(), *QL = w.QL.data(), *REF = w.REF.data();
     uint8_t *Rout = w.R.data();
-    memset(Hp, 0, (size_t)W * 48);
+    memset(slot(-1), 0, hs);
     memset(E, 0, (size_t)(W + 2) * 16);
-    uint8x16_t gmax = vdupq_n_u8(0), pend = vdupq_n_u8(0);
-    const uint8x16_t tgt = vld1q_u8(w.target);
-    int rlast = NR - 1;
-    /* te, the last row a lane improved on, as its low and high bytes. Pass 0 writes it where each run
-     * of improving rows ends (flush_run): at the row that does not improve (flush, the run's last row
-     * being row - 1) or, for a run still open, at the end (pend, rlast). A lane's writes come in row
-     * order (two flushes of one row pair are disjoint: a lane in row r's did not improve at r, so it is
-     * not in r + 1's), so its last one is its last improvement, the value a write on every improving
-     * row leaves.
-     * Pass 1 filters flush by the target and can stop early, so it keeps the write on every improving
+    uint8x16_t gmax = vdupq_n_u8(0), pm = vdupq_n_u8(0);
+    const uint8x16_t tgt = vld1q_u8(w.target), thr = vld1q_u8(w.thr);
+    int rlast = -1;   // the last row whose bookkeeping ran
+    int dued = 0;     // the first row whose qe scan (due) has not run
+    /* te, the last row a lane improved on, as its low and high bytes, written on every improving
      * row. Rows only grow, so the high byte stays 0 until the first write at a row >= 256. */
     uint8x16_t te_lo8 = vdupq_n_u8(0), te_hi8 = vdupq_n_u8(0);
-    auto set_te = [&](uint8x16_t m, int row) {
-        te_lo8 = vbslq_u8(m, vdupq_n_u8((uint8_t)row), te_lo8);
-        if (row >= 256) te_hi8 = vbslq_u8(m, vdupq_n_u8((uint8_t)(row >> 8)), te_hi8);
-    };
-    /* The lanes in m whose improving run ended at `row` (H in Hrow, best g): their te (pass 0) and
-     * qe. Every flush goes through here, so the te write cannot be left out of one. */
-    auto flush_run = [&](uint8x16_t m, int row, const uint8_t *Hrow, uint8x16_t g) {
-        if (!early) set_te(m, row);
-        rb_qe_scan(w, Hrow, row, W, omax, ominq, m, g);
-    };
-    /* Row-level update for `row` with row max rmax: R, imp, gmax, te, pend; returns the flush mask
-     * (lanes whose improving run ended at row - 1; pass 1: only those already at their target). */
-    auto row_update = [&](int row, uint8x16_t rmax, uint8x16_t rref) -> uint8x16_t {
+    /* Row-level update for `row` with row max rmax: R, imp, gmax, te, and pm for the improving lanes
+     * at their threshold. */
+    auto row_update = [&](int row, uint8x16_t rmax, uint8x16_t rref) {
         vst1q_u8(Rout + (size_t)row * 16, rmax);
         const uint8x16_t imp = vandq_u8(vcgtq_u8(rmax, gmax), vcltq_u8(rref, v80));
-        uint8x16_t flush = vbicq_u8(pend, imp);
-        if (early) flush = vandq_u8(flush, vceqq_u8(gmax, tgt));
         gmax = vbslq_u8(imp, rmax, gmax);
-        if (early) set_te(imp, row);
-        pend = imp;
+        te_lo8 = vbslq_u8(imp, vdupq_n_u8((uint8_t)row), te_lo8);
+        if (row >= 256) te_hi8 = vbslq_u8(imp, vdupq_n_u8((uint8_t)(row >> 8)), te_hi8);
+        pm = vorrq_u8(pm, vandq_u8(imp, vcgeq_u8(rmax, thr)));
         rlast = row;
-        return flush;
+    };
+    /* qe off rows [dued, end) for the pm lanes whose te is one of them (n = end - dued <= RB_RING
+     * + 1, so te's low byte names the row; see above). */
+    auto due = [&](int end) {
+        const int x0 = dued, n = end - x0;
+        if (n <= 0) return;
+        dued = end;
+        const uint8x16_t off = vsubq_u8(te_lo8, vdupq_n_u8((uint8_t)x0));
+        if (!rb_mask16(vandq_u8(vcltq_u8(off, vdupq_n_u8((uint8_t)n)), pm))) return;
+        for (int x = x0; x < end; x++) {
+            const uint8x16_t m = vandq_u8(vceqq_u8(te_lo8, vdupq_n_u8((uint8_t)x)), pm);
+            if (rb_mask16(m)) {
+                rb_qe_scan(w, slot(x), x, W, omax, ominq, m, gmax);
+                pm = vbicq_u8(pm, m);
+            }
+        }
     };
     /* One row on its own (the last row of an odd count, or a row whose pair has an empty range):
      * RB_CELL1 with Hp -> Ha and E in place. The kernel constants are captured by value: captured
@@ -1167,6 +1189,9 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
      * may alias anything) would then force the paired-row loop to reload them from the stack on
      * every step (six vector loads per two cells, measured on Graviton 4). */
     auto single_row = [&, tbl, vOI, vEI, vOD, vED](int r) -> bool {
+        due(r - RB_RING + 1);   // row r takes row r - RB_RING's slot
+        const uint8_t *const Hp = slot(r - 1);
+        uint8_t *const Ha = slot(r);
         const uint8x16_t rref = vld1q_u8(REF + (size_t)r * 16);
         uint8x16_t f = vdupq_n_u8(0), rmax = vdupq_n_u8(0);
         const int khi = std::min(W - 1, r + omax), klo = std::max(0, r + ominq);
@@ -1183,9 +1208,8 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
             vst1q_u8(E + (k + 1) * 16, vmaxq_u8(hd, vqsubq_u8(e, vED)));
             f = vmaxq_u8(h07, vqsubq_u8(f, vEI));
         }
-        const uint8x16_t flush = row_update(r, rmax, rref);
-        if (rb_mask16(flush)) flush_run(flush, r - 1, Hp, gmax);
-        std::swap(Hp, Ha);
+        if (khi + 1 >= 0 && khi + 1 < W) vst1q_u8(Ha + (khi + 1) * 16, vdupq_n_u8(0));   // row r + 1's top
+        row_update(r, rmax, rref);
         return early && vminvq_u8(vcgeq_u8(gmax, tgt)) == 0xFF;
     };
     int r = 0;
@@ -1196,10 +1220,14 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
         /* A row whose computed range is empty (r + omax < 0, or r + ominq > W - 1: the row lies wholly
          * outside every lane's live columns) has no cells to pair with; run both rows one at a time,
          * which for the empty one is just the row update, as in rb_dp_core. Both bounds move with r,
-         * so empty rows form only a leading run (every H buffer still zero) or a trailing one (no
-         * later row reads H), never a gap a later row reads across. The generated harness classes
+         * so empty rows form only a leading run (each stores the zero its next row reads, at
+         * index khi + 1 <= 0) or a trailing one (no later row reads H), never a gap a later row
+         * reads across. The generated harness classes
          * do not reach this; it is kept exact rather than asserted unreachable. */
         if (khi_a < klo_a || khi_b < klo_b) { stop = single_row(r) || single_row(r + 1); continue; }
+        due(r - RB_RING + 2);   // rows r, r + 1 take rows r - RB_RING, r - RB_RING + 1's slots
+        const uint8_t *const Hp = slot(r - 1);
+        uint8_t *const Ha = slot(r), *const Hb = slot(r + 1);
         const uint8x16_t rref_a = vld1q_u8(REF + (size_t)r * 16), rref_b = vld1q_u8(REF + (size_t)(r + 1) * 16);
         uint8x16_t fa = vdupq_n_u8(0), fb = vdupq_n_u8(0), rmax_a = vdupq_n_u8(0), rmax_b = vdupq_n_u8(0);
         uint8x16_t diag = vdupq_n_u8(0);   // H of (r, k + 1); zero above row r's range, never written
@@ -1321,31 +1349,21 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
             vst1q_u8(E + (klo_a + 1) * 16, vqsubq_u8(h0b, vOD));
             rmax_b = vmaxq_u8(rmax_b, vandq_u8(h0b, vld1q_u8(qp)));
         }
+        if (khi_b + 1 < W) vst1q_u8(Hb + (khi_b + 1) * 16, vdupq_n_u8(0));   // row r + 2's top
         computed += khi_a - klo_a + 1;
-        /* Row r, then row r + 1; one cross-domain test covers both flush masks (and, in pass 1, one
-         * the early exit, with row r re-tested only when the pair qualifies). */
-        const uint8x16_t flush_a = row_update(r, rmax_a, rref_a);
-        const uint8x16_t gmax_a = gmax;
-        if (early && vminvq_u8(vcgeq_u8(gmax_a, tgt)) == 0xFF) {
-            if (rb_mask16(flush_a)) flush_run(flush_a, r - 1, Hp, gmax_a);
-            std::swap(Hp, Ha);
+        /* Row r, then row r + 1 (in pass 1, the early exit after each, with row r re-tested only when
+         * the pair qualifies). */
+        row_update(r, rmax_a, rref_a);
+        if (early && vminvq_u8(vcgeq_u8(gmax, tgt)) == 0xFF) {
             stop = true;
             break;
         }
         computed += khi_b - klo_b + 1;
-        const uint8x16_t flush_b = row_update(r + 1, rmax_b, rref_b);
-        if (rb_mask16(vorrq_u8(flush_a, flush_b))) {
-            // disjoint: a lane in flush_a did not improve at row r, so it is not pending at r + 1
-            if (rb_mask16(flush_a)) flush_run(flush_a, r - 1, Hp, gmax_a);
-            if (rb_mask16(flush_b)) flush_run(flush_b, r, Ha, gmax);
-        }
-        uint8_t *t = Hp; Hp = Hb; Hb = Ha; Ha = t;
+        row_update(r + 1, rmax_b, rref_b);
         stop = early && vminvq_u8(vcgeq_u8(gmax, tgt)) == 0xFF;
     }
     if (!stop && r < NR) single_row(r);
-    uint8x16_t fin = pend;   // the runs still open at the last row (pass 0: all of them)
-    if (early) fin = vandq_u8(fin, vceqq_u8(gmax, tgt));
-    if (rb_mask16(fin)) flush_run(fin, rlast, Hp, gmax);
+    due(rlast + 1);   // the rows still unscanned
     vst1q_u16(w.te, vreinterpretq_u16_u8(vzip1q_u8(te_lo8, te_hi8)));
     vst1q_u16(w.te + 8, vreinterpretq_u16_u8(vzip2q_u8(te_lo8, te_hi8)));
     vst1q_u8(w.gmax, gmax);
@@ -1463,6 +1481,10 @@ void RescueBandBatch::run_jobs(bool pass1)
     }
     std::sort(order_.begin(), order_.end(), [this](int a, int b) { return jobs_[a].key < jobs_[b].key; });
     const bool st = rb_stats_on() && !pass1, st1 = rb_stats_on() && pass1;
+    /* A lane's qe threshold (rb_work::thr): pass 0 the parent's minsc, pass 1 the target S. */
+    auto lane_thr = [&](const job &J) -> uint8_t {
+        return (uint8_t)(pass1 ? J.target : std::min(255, recs_[ps_[J.parent].rec].minsc));
+    };
 #if defined(RB_X86)
     const int pct512 = rb_band512_pct();
     if (pct512 > 0 && !s512_) s512_ = rescue_band_state512_new();
@@ -1576,7 +1598,7 @@ void RescueBandBatch::run_jobs(bool pass1)
             for (int l = 0; l < nl; l++) {
                 const job &J = *L[l];
                 G.lane[l] = rb512_lane{J.qry, J.ref + J.r0, J.len2, J.quanta, J.nrows, oe[l],
-                                       (uint8_t)(pass1 ? J.target : 0)};
+                                       (uint8_t)(pass1 ? J.target : 0), lane_thr(J)};
             }
             prefetch_next();   // the SoA build reads this group's sequences first
             computed = rescue_band_group512(s512_);
@@ -1588,7 +1610,7 @@ void RescueBandBatch::run_jobs(bool pass1)
             const int Pp = (P + RB_PAD - 1) & ~(RB_PAD - 1);
             const int stride = std::max(Pp, NRp);
             rb_work::fit(w.A, (size_t)Pp * RB_L); rb_work::fit(w.QL, (size_t)Pp * RB_L);
-            rb_work::fit(w.REF, (size_t)NRp * RB_L); rb_work::fit(w.H, (size_t)W * 3 * RB_L);
+            rb_work::fit(w.REF, (size_t)NRp * RB_L); rb_work::fit(w.H, (size_t)W * RB_RING * RB_L);
             rb_work::fit(w.E, (size_t)(W + 2) * RB_L); rb_work::fit(w.R, (size_t)NRp * RB_L);
             rb_work::fit(w.SNAP, (size_t)W * RB_L); rb_work::fit(w.ST, (size_t)stride * RB_L);
             uint8_t *ST = w.ST.data();
@@ -1623,7 +1645,10 @@ void RescueBandBatch::run_jobs(bool pass1)
             rb_transpose_to(ST, stride, NR, w.REF.data());
             prefetch_next();
             /* ---- DP ---- */
-            for (int l = 0; l < RB_L; l++) w.target[l] = pass1 && l < nl ? (uint8_t)L[l]->target : 0;
+            for (int l = 0; l < RB_L; l++) {
+                w.target[l] = pass1 && l < nl ? (uint8_t)L[l]->target : 0;
+                w.thr[l] = l < nl ? lane_thr(*L[l]) : 0;
+            }
             computed = form == RB_SC_DFLT ? rb_kernel_run<RB_SC_DFLT>(kern, w, W, NR, omax, ominq, omaskq, pass1)
                                           : rb_kernel_run_general(form, kern, w, W, NR, omax, ominq, omaskq, pass1);
         }

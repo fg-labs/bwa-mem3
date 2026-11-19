@@ -19,7 +19,10 @@
  * lanes at their target, since kernel 2 records the query end only for those (the others fail
  * run_pass1's guard and rerun through kswv). Early targets are, for 7 lanes in 8, the lane's best
  * score without the early exit (kernel 1 run once more), so most early lanes reach theirs; the rest
- * are random.
+ * are random. Kernel 2 reads the query end only for lanes whose best reaches their threshold (thr:
+ * the target in early mode, as run_jobs' pass 1; otherwise 0, or in one config in 4 a random one per
+ * lane, as pass 0's minsc), so only those are compared; the 64-lane check below draws thresholds the
+ * same way.
  *
  * The groups vary the band width (1-96, and one config in 16 at 200-600, so the query end spans
  * several 255-index chunks), the row count (1-260, and one config in 8 at 256-855, half of them with
@@ -138,7 +141,7 @@ void build(rb_work &w, const group_cfg &c, std::mt19937 &rng, int mutpct)
     rb_work::fit(w.A, (size_t)Pp * L);
     rb_work::fit(w.QL, (size_t)Pp * L);
     rb_work::fit(w.REF, (size_t)NRp * L);
-    rb_work::fit(w.H, (size_t)W * 3 * L);
+    rb_work::fit(w.H, (size_t)W * RB_RING * L);   // kernel 2's H ring
     rb_work::fit(w.E, (size_t)(W + 2) * L);
     rb_work::fit(w.R, (size_t)NRp * L);
     rb_work::fit(w.SNAP, (size_t)W * L);
@@ -241,7 +244,7 @@ void half_work(rb_work &w, const group512 &c, int h)
     const int W = c.W, NR = c.NR, P = NR + W - 1;
     const int Pp = (P + 15) & ~15, NRp = (NR + 15) & ~15;
     rb_work::fit(w.A, (size_t)Pp * L); rb_work::fit(w.QL, (size_t)Pp * L);
-    rb_work::fit(w.REF, (size_t)NRp * L); rb_work::fit(w.H, (size_t)W * 3 * L);
+    rb_work::fit(w.REF, (size_t)NRp * L); rb_work::fit(w.H, (size_t)W * RB_RING * L);   // kernel 2's H ring
     rb_work::fit(w.E, (size_t)(W + 2) * L); rb_work::fit(w.R, (size_t)NRp * L);
     rb_work::fit(w.SNAP, (size_t)W * L);
     for (int p = 0; p < Pp; p++) memcpy(&w.A[(size_t)p * L], &c.A[(size_t)p * L5 + h * L], L);
@@ -251,6 +254,7 @@ void half_work(rb_work &w, const group512 &c, int h)
     set_table(w, c.form != 0 ? c.tbl : dflt);   // RB_SC_DFLT reads neither; set for io_init's copy
     w.oe_del = c.oe_del; w.e_del = c.e_del; w.oe_ins = c.oe_ins; w.e_ins = c.e_ins;
     memset(w.kb_chunk, 0, sizeof w.kb_chunk); memset(w.kb_off, 0, sizeof w.kb_off);
+    memset(w.thr, 0, sizeof w.thr);
 }
 
 long avx2_run(rb_work &w, const group512 &c, bool early)
@@ -296,7 +300,7 @@ long check512(long n, uint32_t seed, long *qe_lanes, long *partial)
             half_work(h[k], c, k);
             memset(h[k].target, 0, sizeof h[k].target);
         }
-        uint8_t tgt[L5] = {0};
+        uint8_t tgt[L5] = {0}, thr[L5] = {0};
         if (early) {   // the lane's best without the early exit (7 in 8), or above it
             for (int k = 0; k < 2; k++) avx2_run(h[k], c, false);
             for (int l = 0; l < c.nl; l++) {
@@ -308,10 +312,15 @@ long check512(long n, uint32_t seed, long *qe_lanes, long *partial)
                 memcpy(h[k].target, tgt + k * L, L);
             }
         }
+        /* qe thresholds: the target in early mode, else a random one per lane (0 in half the groups) */
+        const bool thr_rand = rng() & 1;
+        for (int l = 0; l < L5; l++) thr[l] = early ? tgt[l] : thr_rand ? (uint8_t)(rng() % 40) : 0;
+        for (int k = 0; k < 2; k++) memcpy(h[k].thr, thr + k * L, L);
         for (int k = 0; k < 2; k++) avx2_run(h[k], c, early);
         R5.assign((size_t)c.NR * L5, 0);
         io_init(io, c, h[0], R5.data(), early);
         memcpy(io.target, tgt, L5);
+        memcpy(io.thr, thr, L5);
         rescue_band_kernel512(io);
         if (nc && t == 0) io.te[0]++;   // injected disagreement
         bool g_ok = true, te_ok = true, r_ok = true;
@@ -321,7 +330,7 @@ long check512(long n, uint32_t seed, long *qe_lanes, long *partial)
             const int m = l % L;
             if (io.gmax[l] != w.gmax[m]) g_ok = false;
             if (io.te[l] != w.te[m]) te_ok = false;
-            if (w.gmax[m] == 0 || (early && w.gmax[m] != w.target[m])) continue;
+            if (w.gmax[m] == 0 || (early && w.gmax[m] != w.target[m]) || w.gmax[m] < thr[l]) continue;
             (*qe_lanes)++;
             if (qe_control) { io.kq[l]++; qe_control = false; }   // injected disagreement
             if (qe_bad < 0 && io.kq[l] != (int)w.kb_chunk[m] * 255 + (int)w.kb_off[m] - 1) qe_bad = l;
@@ -359,8 +368,10 @@ int time512(long n, uint32_t seed, bool with512)
             const group512 &c = gs[(size_t)t];
             for (int k = 0; k < 2; k++) { half_work(h[k], c, k); memset(h[k].target, 0, sizeof h[k].target); }
             R5.assign((size_t)c.NR * L5, 0);
+            for (int k = 0; k < 2; k++) memset(h[k].thr, 0, sizeof h[k].thr);
             io_init(io, c, h[0], R5.data(), false);
             memset(io.target, 0, L5);
+            memset(io.thr, 0, L5);
             const auto a = clk::now();
             const long cp = avx2_run(h[0], c, false) + avx2_run(h[1], c, false);
             const auto b = clk::now();
@@ -471,13 +482,22 @@ int main(int argc, char **argv)
             memset(w2.target, 0, sizeof w2.target);
         }
         memcpy(w1.target, w2.target, sizeof w2.target);
+        /* Kernel 2's qe threshold: the target in early mode (run_jobs' pass 1); otherwise 0 (every
+         * lane) in 3 configs in 4, else a random one per lane (pass 0's minsc), so the lanes below it
+         * skip the qe scan and are not compared. */
+        const bool thr_rand = !early && rng() % 4 == 0;
+        for (int l = 0; l < L; l++) w2.thr[l] = early ? w2.target[l] : thr_rand ? (uint8_t)(rng() % 60) : 0;
+        {   // stale H, as run_jobs' reused buffers hold: kernel 2 may read only ring cells it wrote or zeroed
+            std::mt19937 r(seed ^ 0x9e3779b9u);
+            for (auto &x : w2.H) x = (uint8_t)r();
+        }
         run_form(form, 2, w2, c, early);
         run_form(form, 1, w1, c, early);
         if (negative_control && t == 0) w2.te[0]++;   // injected disagreement
         const int NRp = (c.NR + 15) & ~15;
         int qe_bad = -1, compared = 0;
         for (int l = 0; l < L && qe_bad < 0; l++) {
-            if (w1.gmax[l] == 0 || (early && w1.gmax[l] != w1.target[l])) continue;
+            if (w1.gmax[l] == 0 || (early && w1.gmax[l] != w1.target[l]) || w1.gmax[l] < w2.thr[l]) continue;
             compared++;
             if (qe_control) { w2.kb_off[l] ^= 1; qe_control = false; }   // injected disagreement
             int k1 = -1;
