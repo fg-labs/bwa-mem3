@@ -302,6 +302,24 @@ static inline int bsw_lane_band(int w, const SeqPair &sp, int slack)
     return need < w ? need : w;
 }
 
+/* BWA3_PROBE_RUNG_STATS: how many lane groups (the batch wrappers and the AVX2 8-bit driver,
+ * which band a group at its widest need) and lanes (the drivers that band each lane on its own,
+ * and the scalar kernel) this thread's kernels set up below their call's w under
+ * set_lane_band_slack. Counted once per group or lane at setup, never in a cell loop, through an
+ * out-of-line cold call so the kernels' code is unchanged when nothing runs narrow; the probe
+ * rung reads it around a bucket call. Both are defined in simd_dispatch.cpp, a TU built once
+ * (not per tier), so every kernel copy shares them. */
+extern __thread uint64_t bsw_lane_band_narrow;
+__attribute__((cold, noinline)) void bsw_lane_band_note_narrow(void);
+
+/* bsw_lane_band for a kernel lane: counts the lane in bsw_lane_band_narrow when it runs below w. */
+static inline int bsw_lane_band_counted(int w, const SeqPair &sp, int slack)
+{
+    const int b = bsw_lane_band(w, sp, slack);
+    if (b < w) bsw_lane_band_note_narrow();
+    return b;
+}
+
 /* The band a lane group of the batch wrappers runs at under set_lane_band_slack: the widest
  * bsw_lane_band of its `nreal` real pairs p[0..nreal), so at most w and at least each pair's
  * own need. One width for the whole group, because a group shares its column range (the union
@@ -317,7 +335,9 @@ static inline int bsw_group_band(int w, const SeqPair *p, int nreal, int slack)
         const int b = bsw_lane_band(w, p[l], slack);
         if (b > g) g = b;
     }
-    return nreal > 0 ? g : w;
+    if (nreal <= 0) return w;
+    if (g < w) bsw_lane_band_note_narrow();
+    return g;
 }
 
 typedef struct dnaOutScore

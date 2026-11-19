@@ -150,7 +150,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 int max_del = (int) ((double) (reach - o_del) / e_del + 1.0); if (max_del < 1) max_del = 1;
                 /* the certified probe rung's per-lane band (set_lane_band_slack) */
                 int band = (lane_band_slack_ >= 0 && sb0 + v * SIMD_WIDTH16 + l < numPairs)
-                         ? bsw_lane_band(w, p[l], lane_band_slack_) : w;
+                         ? bsw_lane_band_counted(w, p[l], lane_band_slack_) : w;
                 if (max_ins < band) band = max_ins; if (max_del < band) band = max_del;
                 V.myband[l] = (int16_t) band;
                 V.h0[l] = (int16_t) (uint16_t) sp.h0;

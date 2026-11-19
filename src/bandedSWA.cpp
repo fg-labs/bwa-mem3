@@ -682,7 +682,7 @@ void BandedPairWiseSW::scalarBandedSWAWrapper(SeqPair *seqPairArray,
         uint8_t *seq2 = seqBufQer + p->idq;
         
         /* The certified probe rung's per-lane band (set_lane_band_slack); w when off. */
-        const int32_t wl = bsw_lane_band(w, *p, lane_band_slack_);
+        const int32_t wl = bsw_lane_band_counted(w, *p, lane_band_slack_);
         p->score = scalarBandedSWA(p->len2, seq2, p->len1,
                                    seq1, wl, p->h0, &p->qle, &p->tle,
                                    &p->gtle, &p->gscore, &p->max_off);      
