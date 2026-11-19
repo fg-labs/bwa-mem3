@@ -521,7 +521,8 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
  * preconditions, p.valid among them, which the caller checks), for a run under --meth (meth) or not,
  * where meth_fits says the run's --meth filter fits its reads (EM-seq / bisulfite chemistry on
  * converted copies, or any run filtering under the relation, set_meth_rel), whose kswv runs at the
- * AVX-512BW tier (avx512) or not, and meth_x86 is x86's --meth switch (BWA3_RESCUE_PRUNE_METH_X86;
+ * AVX-512BW tier (avx512) or not, and meth_x86 is whether x86's --meth switch admits the run
+ * (BWA3_RESCUE_PRUNE_METH_X86: 1 a run on converted copies, 2 one under the relation too;
  * aarch64 ignores it).
  * On aarch64 everywhere but --meth with other chemistry on converted copies, the scalar filter
  * included (Graviton 4, prune on vs off, wall, 5M-pair WES slice / 5M-pair WGS slice: -B 6 -13.9 / -5.7 %, -O 8 -E 2
@@ -530,7 +531,7 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
  * letters leaves little to prune (EM-seq panel, 5 M pairs: genomic -9.0 %, collapsed -B 4 -10.1 %;
  * TAPS -0.1 %), while the relation keeps 72 % of TAPS rescue rows where converted copies keep 96 %
  * and pays with banding (TAPS, 1 M pairs, prune + band vs neither: neutral -3.8 %, genomic -4.2 %).
- * On x86 --meth only with BWA3_RESCUE_PRUNE_METH_X86=1 (default 0), then where its filter fits
+ * On x86 --meth only with BWA3_RESCUE_PRUNE_METH_X86 at 1 or 2 (default 0), then where its filter fits
  * (meth_fits, as on aarch64) and the SIMD filter runs, at any seed length (the AVX-512BW
  * seed-length gate below was measured on runs without --meth and does not apply). It is off by
  * default because it did not pay across hosts and inputs: -t 16, CPU (user + sys), prune on vs

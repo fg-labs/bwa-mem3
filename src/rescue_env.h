@@ -48,11 +48,11 @@
  *                                   exact relation (EM-seq and collapsed scoring match converted
  *                                   copies), 0 converted copies only (TAPS not pruned), 2 or more
  *                                   the relation for every genomic / neutral run
- * BWA3_RESCUE_PRUNE_METH_X86  0     1 lets x86 --meth prune where its filter fits (EM-seq on
- *                                   converted copies, or the relation) and the SIMD filter runs, at
- *                                   any -k; 0 keeps x86 --meth unpruned (and so banded at pass 1,
- *                                   BWA3_RESCUE_BAND_METH); values other than 0 or 1 are
- *                                   reported, the default used; aarch64 ignores it
+ * BWA3_RESCUE_PRUNE_METH_X86  0     x86 --meth pruning where the SIMD filter runs, at any -k: 0
+ *                                   none (and so pass 1 banded, BWA3_RESCUE_BAND_METH); 1 runs on
+ *                                   converted copies (EM-seq); 2 runs under the relation too
+ *                                   (TAPS); values above 2 are reported, the default used; aarch64
+ *                                   ignores it
  * BWA3_RESCUE_PRUNE_PROBE     auto  x86 --meth pruning on converted copies: keep the full window,
  *                                   unfiltered, when a sampled count of the job's 5-mer hits puts
  *                                   it above this % of the hit gate (0: filter every job); auto is

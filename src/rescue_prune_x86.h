@@ -17,7 +17,7 @@
  *    bitmap, instead of a scalar loop over the prefiltered rows.
  * The --meth relation (Rel, relx >= 0) is lean_neon's, through the same shared entry-table helpers
  * (filter_rel_table, filter_rel_kmer_table at K > 5, filter_ent4) and cap. Production reaches it under --meth=taps (and
- * BWA3_RESCUE_PRUNE_REL=2) only with BWA3_RESCUE_PRUNE_METH_X86=1 (rescue_prune_cost_ok); the unit
+ * BWA3_RESCUE_PRUNE_REL=2) only with BWA3_RESCUE_PRUNE_METH_X86=2 (rescue_prune_runs); the unit
  * tests, rescue_prune_eq and the band harness also do, so the dispatch stays one SIMD filter for
  * every relx on both architectures. The threshold minsc (min_seed_len * a, 19 at defaults) is
  * a runtime argument.

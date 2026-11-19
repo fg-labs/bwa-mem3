@@ -678,26 +678,28 @@ static bool rescue_meth_rel(const mem_opt_t *opt)
 }
 
 /* x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86, default 0): 0 keeps x86 --meth on the unpruned
- * rescue path, 1 lets it prune where the filter fits (rescue_prune_cost_ok). Off by default: on
- * vs off on the same binary it did not pay across hosts and inputs (figures in the
- * rescue_prune_cost_ok comment). It couples more than the filter: with pruning on, an EM-seq run
- * on converted copies keeps its pass-1 banding (rescue_band_meth_on: x86's default; at
- * BWA3_RESCUE_BAND_METH=1 it stops banding), a relation run bands its pruned parents
- * at pass 0 (band_parents), the OT / OB groups are length-sorted (meth_sort) and the hit gate is
- * the unbanded one where parents are not banded (rescue_prune_max_hits). Every one of those
- * chooses between exact paths. A value other than 0 or 1 is reported and the default used. Read
- * once; aarch64 does not read it. */
-static bool rescue_prune_meth_x86()
+ * rescue path; 1 lets a run on converted copies (EM-seq) prune where the filter fits
+ * (rescue_prune_cost_ok); 2 lets a run filtering under the relation (TAPS, or any run at
+ * BWA3_RESCUE_PRUNE_REL=2) prune too. Off by default: on vs off on the same binary it did not pay
+ * across hosts and inputs, and the relation lost on every host measured (figures in the
+ * rescue_prune_cost_ok comment), which is why 1 leaves it out. It couples more than the filter:
+ * with pruning on, an EM-seq run on converted copies keeps its pass-1 banding
+ * (rescue_band_meth_on: x86's default; at BWA3_RESCUE_BAND_METH=1 it stops banding), a relation
+ * run bands its pruned parents at pass 0 (band_parents), the OT / OB groups are length-sorted
+ * (meth_sort) and the hit gate is the unbanded one where parents are not banded
+ * (rescue_prune_max_hits). Every one of those chooses between exact paths. A value above 2 is
+ * reported and the default used. Read once; aarch64 does not read it. */
+static int rescue_prune_meth_x86()
 {
-    static const bool on = [] {
+    static const int mode = [] {
         const int v = rescue_env_int("BWA3_RESCUE_PRUNE_METH_X86", 0);
-        if (v > 1) {
-            fprintf(stderr, "ERROR: BWA3_RESCUE_PRUNE_METH_X86=%d is not 0 or 1; using 0.\n", v);
-            return false;
+        if (v > 2) {
+            fprintf(stderr, "ERROR: BWA3_RESCUE_PRUNE_METH_X86=%d is not 0, 1 or 2; using 0.\n", v);
+            return 0;
         }
-        return v != 0;
+        return v;
     }();
-    return on;
+    return mode;
 }
 
 /* Whether pruning can narrow any rescue window in this run, under p = rescue_prune_params_for(opt)
@@ -705,7 +707,7 @@ static bool rescue_prune_meth_x86()
  * a scoring the lemma holds for (rescue_prune_params::valid; under --meth the collapsed
  * scoring is refused there), and the cost gate (rescue_prune_cost_ok in rescue_prune.h: --meth
  * with EM-seq chemistry or under the relation (rescue_meth_rel), on x86 only where the SIMD filter
- * runs and BWA3_RESCUE_PRUNE_METH_X86 is on; without --meth on aarch64 always, and on x86 only
+ * runs and BWA3_RESCUE_PRUNE_METH_X86 admits the run (1 converted copies, 2 the relation too); without --meth on aarch64 always, and on x86 only
  * where the SIMD filter runs and not at the AVX-512BW tier from seed length 25, -k 25 and up at
  * any -A). Keys the length sort
  * (both the non-meth and the per-OT/OB meth batch) and the narrow-offset record / read (each OR'd
@@ -725,7 +727,8 @@ static bool rescue_prune_runs(const mem_opt_t *opt, const rescue_prune_params &p
 #if defined(__aarch64__)
     const bool meth_x86 = false;
 #else
-    const bool meth_x86 = opt->meth_mode && rescue_prune_meth_x86();
+    /* x86's --meth switch: 1 admits a run on converted copies, 2 one under the relation too. */
+    const bool meth_x86 = opt->meth_mode && rescue_prune_meth_x86() >= (rescue_meth_rel(opt) ? 2 : 1);
 #endif
     return rescue_prune_on() && p.valid
         && rescue_prune_cost_ok(p, opt->meth_mode != 0,

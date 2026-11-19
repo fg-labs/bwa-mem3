@@ -90,7 +90,7 @@
 # --meth=taps at the collapsed scoring, must match their references too:
 # filtered jobs at the -B 4 and -B 6 legs, on aarch64 and on x86 alike (x86
 # --meth pruning, BWA3_RESCUE_PRUNE_METH_X86, is off by default, and this
-# script exports it as 1 for every leg), with proven
+# script exports it as 2 for every leg), with proven
 # failures and narrowed windows over those legs, and none at the -B 2 collapsed
 # ones (refused); and banded pass-1 jobs exactly where a leg does not prune
 # (on aarch64 --meth bands with the group's matrix only where it does not
@@ -106,7 +106,8 @@
 # relation's matrix guard keeps it off. Every --meth leg that prunes runs again
 # with BWA3_RESCUE_PRUNE_METH_X86=0 and with it empty (unset, x86's default),
 # which must match its reference too and, on x86, filter nothing and band pass
-# 1 (x86's default --meth path; aarch64 ignores the knob). The --meth levers at their other values must match the
+# 1 (x86's default --meth path; aarch64 ignores the knob), and at 1, where on
+# x86 the converted-copy legs filter and the relation's legs do not. The --meth levers at their other values must match the
 # same references: on EM-seq BWA3_RESCUE_BAND_METH=2 (banded parents), 0 and
 # 1 (filtered, nothing banded) and 3 (pass 1 banded, no parent), BWA3_RESCUE_PRUNE_REL=2 (narrowed windows),
 # BWA3_RESCUE_REPEAT=0 (no job answered from a repeat) and
@@ -350,9 +351,10 @@ REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RE
     BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0)
 
 # x86 --meth pruning is off by default (BWA3_RESCUE_PRUNE_METH_X86, which aarch64 ignores). Every
-# leg below runs with it on, so the --meth legs prune on x86 as they do on aarch64; the legs that
-# set it to 0, or to the empty string (unset: the default), check the unpruned x86 path.
-export BWA3_RESCUE_PRUNE_METH_X86=1
+# leg below runs with it at 2 (converted copies and the relation), so the --meth legs prune on x86
+# as they do on aarch64; the legs that set it to 0, or to the empty string (unset: the default),
+# check the unpruned x86 path, and those at 1 that only the converted-copy runs prune.
+export BWA3_RESCUE_PRUNE_METH_X86=2
 
 # The one-band legs (aarch64; BWA3_RESCUE_BAND_SINGLE): a hit gate of 1 leaves most windows FULL,
 # and the N-free ones run as one band; a cost gate of 1 declines every hull, which then runs as one
@@ -447,8 +449,8 @@ check_scoring() { # $1 = label, $2 = expectation, rest = mem options
     # same, with K-mers longer than 5), methnone (--meth, never prunes), methrel (--meth=taps on the
     # unconverted pairs: prunes under the relation and bands both passes), methrelk (the same, with
     # K-mers longer than 5), methrelc (the same on the converted pairs, where the relation meets its
-    # conversion cells). Every --meth leg that prunes runs again with BWA3_RESCUE_PRUNE_METH_X86=0
-    # and with it unset (check_meth_x86_off).
+    # conversion cells). Every --meth leg that prunes runs again with BWA3_RESCUE_PRUNE_METH_X86=0,
+    # unset and 1 (check_meth_x86_off).
     local label="$1" where="$2" stem st sj sb1 sb2 skm sj16 sb1_16 sb2_16 bst sp1 bp prunes legs leg
     shift 2
     stem="$(sc_stem "$label")"
@@ -466,7 +468,7 @@ check_scoring() { # $1 = label, $2 = expectation, rest = mem options
         legs="$stem $stem.band"
     fi
     case "$where" in
-        meth | methk | methrel | methrelk | methrelc) check_meth_x86_off "$stem" "$label" ;;
+        meth | methk | methrel | methrelk | methrelc) check_meth_x86_off "$stem" "$label" "$where" ;;
     esac
     MEM_OPTS=()
     FQS=(r1.fq r2.fq)
@@ -543,23 +545,34 @@ check_scoring() { # $1 = label, $2 = expectation, rest = mem options
     fi
     sc_note="$sc_note; $label: jobs=${sj:-0} b1=${sb1:-0} b2=${sb2:-0} kmer_jobs=${skm:-0} pass1_banded=${sp1:-0}"
 }
-# A pruning --meth leg of check_scoring ($1 = its stem, $2 = its label) with x86 --meth pruning off,
-# both ways: BWA3_RESCUE_PRUNE_METH_X86=0 (stem .mx0) and empty, which reads as unset and so takes
-# the default (stem .mxd), under the caller's MEM_OPTS and FQS. Each must match the leg's
-# reference. On x86 each must filter nothing and band pass 1, the unpruned --meth path
-# (rescue_band_meth_on: --meth bands where it does not prune); aarch64 ignores the knob, so there it
-# prunes as the default leg does.
+# A pruning --meth leg of check_scoring ($1 = its stem, $2 = its label, $3 = its expectation) with
+# x86 --meth pruning off, both ways: BWA3_RESCUE_PRUNE_METH_X86=0 (stem .mx0) and empty, which reads
+# as unset and so takes the default (stem .mxd), and at 1 (stem .mx1), which admits converted-copy
+# runs only, under the caller's MEM_OPTS and FQS. Each must match the leg's reference. On x86 a leg
+# the value turns off (every leg at 0 and unset, the relation's legs at 1) must filter nothing and
+# band pass 1, the unpruned --meth path (rescue_band_meth_on: --meth bands where it does not
+# prune), and a converted-copy leg at 1 must filter jobs; aarch64 ignores the knob, so there every
+# leg prunes as the default leg does.
 meth_b1=0
 meth_b2=0
 check_meth_x86_off() {
-    local stem="$1" label="$2" st sj bst sp1 sfx val what
-    for sfx in mx0 mxd; do
+    local stem="$1" label="$2" where="$3" st sj bst sp1 sfx val what off
+    for sfx in mx0 mxd mx1; do
         val=0
         what="BWA3_RESCUE_PRUNE_METH_X86=0"
-        if [ "$sfx" = mxd ]; then
-            val=""
-            what="BWA3_RESCUE_PRUNE_METH_X86 unset"
-        fi
+        off=1
+        case "$sfx" in
+            mxd)
+                val=""
+                what="BWA3_RESCUE_PRUNE_METH_X86 unset"
+                ;;
+            mx1)
+                val=1
+                what="BWA3_RESCUE_PRUNE_METH_X86=1"
+                case "$where" in meth | methk) off=0 ;; esac
+                ;;
+        esac
+        [ "$floor" = neon ] && off=0
         run_leg 4 "$stem.$sfx" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_PRUNE_METH_X86="$val"
         if ! cmp -s "$stem.full.sam" "$stem.$sfx.sam"; then
             echo "FAIL: rescue leg $label with $what differs from the reference at $label (-t 4):" >&2
@@ -571,8 +584,8 @@ check_meth_x86_off() {
         sj=$(stat_field "$st" jobs)
         sp1=$(stat_field "$bst" pass1_banded)
         if [ "$has_simd" = 1 ]; then
-            if [ "$floor" = neon ]; then
-                [ "${sj:-0}" -gt 0 ] || fail "$label with $what filtered no job on aarch64, which ignores it: $st"
+            if [ "$off" = 0 ]; then
+                [ "${sj:-0}" -gt 0 ] || fail "$label with $what filtered no job (SIMD floor '$floor'): $st"
             else
                 [ "${sj:-0}" -eq 0 ] || fail "$label with $what filtered jobs on x86: $st"
                 [ "${sp1:-0}" -gt 0 ] || fail "$label with $what banded no pass-1 job on x86: $bst"
@@ -650,7 +663,7 @@ sc_note="$sc_note; --meth converted-copy legs: b1=$meth_b1 b2=$meth_b2"
 # from a repeat and BWA3_RESCUE_PRUNE_MAX_HITS=100000 opens the hit gate; on TAPS
 # BWA3_RESCUE_BAND_METH=0 prunes without banding, 2 bands parents (as the relation's default
 # does) and BWA3_RESCUE_PRUNE_REL=0 falls back to converted copies, which TAPS's cost gate then
-# refuses. Wherever the SIMD filter runs, x86 included (BWA3_RESCUE_PRUNE_METH_X86=1, exported above).
+# refuses. Wherever the SIMD filter runs, x86 included (BWA3_RESCUE_PRUNE_METH_X86=2, exported above).
 lever_note=""
 check_lever() { # $1 = reference stem, $2 = label, $3 = read set (m or r), $4 = expectation, rest = env
     local ref="$1" label="$2" rs="$3" want="$4" stem st sj sb2 sre bst sp1 bp
@@ -721,7 +734,7 @@ sc_note="$sc_note$lever_note"
 
 # --meth at -k 25, against a reference at the same options: the AVX-512BW seed-length gate
 # (rescue_prune_cost_ok) applies only without --meth, so --meth prunes there at every SIMD tier, the
-# AVX-512BW one included (on x86 with BWA3_RESCUE_PRUNE_METH_X86=1, exported above).
+# AVX-512BW one included (on x86 with BWA3_RESCUE_PRUNE_METH_X86=2, exported above).
 check_meth_k25() { # $1 = label, $2 = read set (m or r), rest = mem options
     local label="$1" rs="$2" stem st sj
     shift 2

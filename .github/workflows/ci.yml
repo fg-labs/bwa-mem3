@@ -1714,7 +1714,7 @@ jobs:
       # The same for --meth on the input classes the fixture above lacks (mates up to 1024 bp,
       # contig ends on both strands, ALT contigs, OT and OB repeat copies, overlapping mates, N,
       # homopolymers), with the --meth rescue knobs crossed, on every row: the script turns x86
-      # --meth pruning on (BWA3_RESCUE_PRUNE_METH_X86=1, off by default), which also moves its
+      # --meth pruning on (BWA3_RESCUE_PRUNE_METH_X86=2, off by default), which also moves its
       # banding and job order, and checks the default too.
       - name: Exact --meth rescue pruning == full-window rescue (generated input classes)
         run: |
@@ -2228,7 +2228,7 @@ jobs:
         # equal the unforced reference. On a runner without AVX-512BW the script
         # reports that tier SKIP:. Seconds of work: a 60 kb generated fixture.
         # The second script does the same for --meth (EM-seq and TAPS, which x86
-        # prunes with BWA3_RESCUE_PRUNE_METH_X86=1, as the script sets) on its input-class fixture, -k 25 included.
+        # prunes with BWA3_RESCUE_PRUNE_METH_X86=2, as the script sets) on its input-class fixture, -k 25 included.
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           RESCUE_TIERS="avx2 avx512bw" \
