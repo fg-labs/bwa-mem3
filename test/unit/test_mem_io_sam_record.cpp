@@ -157,6 +157,10 @@ std::string bam_line(const mem_opt_t *opt, const Ref &ref, Read &r,
     bam1_t *b = bam_writer_alloc();
     REQUIRE(b != NULL);
     const int rc = mem_aln_to_bam(b, opt, &ref.bns, &r.s, (int)list.size(), list.data(), which, mate);
+    // The leading tags are written without a capacity check into room reserved
+    // from an estimate (l_lead_aux): a record that ends past its allocation has
+    // been written out of bounds.
+    CHECK((uint64_t)b->l_data <= (uint64_t)b->m_data);
     kstring_t ks = {0, 0, NULL};
     std::string out;
     if (rc == 0 && sam_format1(h, b, &ks) >= 0) out = std::string(ks.s, ks.l) + "\n";
@@ -756,4 +760,71 @@ TEST_CASE("mem_io record: --md none writes NM but no MD, in SAM and BAM"
     check_both(g.opt, ref, r, l, 0, NULL,
                "r1\t0\tchrA\t10\t12\t3M1I2M2D4M\t*\t0\t0\tACGTNACGTT\tABCDEFGHIJ\t"
                "NM:i:4\tAS:i:0\n");
+}
+
+TEST_CASE("mem_io record: the leading tags at their longest, in SAM and BAM"
+          * doctest::test_suite("unit/mem_io")) {
+    // mem_aln_to_bam writes NM, MD, MC, MQ, AS, XS and RG without a capacity
+    // check, into room it reserves from an estimate of their lengths (MC at 12
+    // bytes per mate op). MD, MC with nine-digit op lengths (10 bytes an op, the
+    // most one takes) and a 255-character -R ID are each made long here, alone
+    // and together, so an estimate that drops or undersizes a term writes past
+    // the record's allocation (bam_line checks that it ends inside it) and the
+    // bytes are compared with htslib's record of the expected line.
+    OptGuard g;
+    RgIdGuard rg_guard;
+    bwa_rg_id[0] = '\0';
+    Ref ref;
+    Alns alns;
+    Read r("r1", kBases, kQual);
+    const std::string md(100000, '7');
+    std::string mc;
+    for (int i = 0; i < 2000; ++i) mc += "268435455M268435455I";
+    const std::string rg(255, 'g');
+    // r1 forward on chrA:100, 10M, with the given MD, mate and RG
+    auto line = [&](const std::string &rec_md, bool with_mate, const std::string &rec_rg) {
+        return std::string("r1\t") + (with_mate ? "65" : "0") + "\tchrA\t100\t60\t10M\t"
+               + (with_mate ? "chrB\t10" : "*\t0") + "\t0\t" + kBases + "\t" + kQual + "\tNM:i:0\tMD:Z:"
+               + rec_md + (with_mate ? "\tMC:Z:" + mc + "\tMQ:i:7" : "") + "\tAS:i:10\tXS:i:0"
+               + (rec_rg.empty() ? "" : "\tRG:Z:" + rec_rg) + "\n";
+    };
+    const mem_aln_t mate = alns.make(1, 9, false, mc, "1", 0, 7, 10, 0);
+    for (int long_md = 0; long_md < 2; ++long_md) {
+        for (int with_mate = 0; with_mate < 2; ++with_mate) {
+            for (int long_rg = 0; long_rg < 2; ++long_rg) {
+                CAPTURE(long_md); CAPTURE(with_mate); CAPTURE(long_rg);
+                if (long_rg) memcpy(bwa_rg_id, rg.c_str(), rg.size() + 1);
+                else bwa_rg_id[0] = '\0';
+                const std::string rec_md = long_md ? md : std::string("10");
+                std::vector<mem_aln_t> l{alns.make(0, 99, false, "10M", rec_md.c_str(), 0, 60, 10, 0)};
+                if (with_mate) l[0].flag = 0x40;
+                check_both(g.opt, ref, r, l, 0, with_mate ? &mate : NULL,
+                           line(rec_md, with_mate, long_rg ? rg : std::string()));
+            }
+        }
+    }
+}
+
+TEST_CASE("mem_io record: the BAM writer rejects a mapped record whose CIGAR does not match SEQ"
+          * doctest::test_suite("unit/mem_io")) {
+    // bam_set1 is given no sequence (the writer packs SEQ and QUAL itself), so the
+    // two checks it made on a mapped record are the writer's own: a CIGAR, and one
+    // whose query length is SEQ's. Each failure returns -1 with EINVAL.
+    OptGuard g;
+    Ref ref;
+    Alns alns;
+    Read r("r1", kBases, kQual);
+    bam1_t *b = bam_writer_alloc();
+    REQUIRE(b != NULL);
+    for (const char *cigar : {"", "5M", "6M5I"}) {
+        CAPTURE(cigar);
+        std::vector<mem_aln_t> l{alns.make(0, 9, false, cigar, "5", 0, 60, 10, 0)};
+        errno = 0;
+        CHECK(mem_aln_to_bam(b, g.opt, &ref.bns, &r.s, 1, l.data(), 0, NULL) == -1);
+        CHECK(errno == EINVAL);
+    }
+    // the control: a CIGAR over all ten bases
+    std::vector<mem_aln_t> l{alns.make(0, 9, false, "10M", "10", 0, 60, 10, 0)};
+    CHECK(mem_aln_to_bam(b, g.opt, &ref.bns, &r.s, 1, l.data(), 0, NULL) == 0);
+    bam_writer_free(b);
 }

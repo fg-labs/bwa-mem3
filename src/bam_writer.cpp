@@ -276,6 +276,22 @@ static int append_sam_aux_tokens(struct bam1_t *b, const char *s, int meth_mode)
     return 0;
 }
 
+/* One aux field appended to the record with no capacity check: the bytes
+ * bam_aux_append writes (the tag, the type, then `len` bytes of `data`), for a
+ * field whose room the caller reserved through bam_set1's l_aux (mem_aln_to_bam
+ * checks the reserve once, after bam_set1). */
+static inline void aux_put_reserved(bam1_t *b, char t0, char t1, char type, const void *data, size_t len)
+{
+    uint8_t *cp = b->data + b->l_data;
+    cp[0] = (uint8_t)t0; cp[1] = (uint8_t)t1; cp[2] = (uint8_t)type;
+    memcpy(cp + 3, data, len);
+    b->l_data += (int)(3 + len);
+}
+static inline void aux_put_reserved_i32(bam1_t *b, char t0, char t1, int32_t v)
+{
+    aux_put_reserved(b, t0, t1, 'i', &v, sizeof(v));
+}
+
 int mem_aln_to_bam(struct bam1_t *b,
                    const mem_opt_t *opt, const bntseq_t *bns,
                    const bseq1_t *s, int n_alns,
@@ -375,16 +391,34 @@ int mem_aln_to_bam(struct bam1_t *b,
         }
     }
     const size_t l_seq_bytes = (l_emit + 1) / 2;
+    /* Room for the tags every record starts with, so they are written without a
+     * capacity check each (aux_put_reserved): NM, MD, MC (at most 11 bytes per
+     * mate op), MQ, AS, XS and RG, each with its 3-byte tag and type and a
+     * string's NUL. An upper bound; the tags after them grow the record as
+     * before. */
+    const char *md = NULL;
+    size_t md_len = 0;
+    if (p.n_cigar > 0 && opt->md_mode != MEM_MD_NONE) { // --md none: no MD after the CIGAR
+        md = (const char *)(p.cigar + p.n_cigar);
+        md_len = strlen(md);
+    }
+    const size_t rg_len = bwa_rg_id[0] ? strlen(bwa_rg_id) : 0;
+    const size_t l_lead_aux = 7 + (md ? 3 + md_len + 1 : 0)
+                            + (mp && mp->n_cigar > 0 ? 3 + (size_t)mp->n_cigar * 12 + 1 : 0)
+                            + 7 + 7 + 7 + (rg_len ? 3 + rg_len + 1 : 0);
     int ret = bam_set1(b,
                        strlen(s->name), s->name,
                        flag16, p.rid, (hts_pos_t)p.pos, p.mapq,
                        bam_n_cigar, bam_cigar,
                        mp ? mp->rid : -1, mp ? (hts_pos_t)mp->pos : -1, tlen,
                        /* l_seq */ 0, NULL, NULL,
-                       /* l_aux: spare room, here for SEQ and QUAL */ l_seq_bytes + l_emit);
+                       /* l_aux: spare room, for SEQ, QUAL and the leading tags */
+                       l_seq_bytes + l_emit + l_lead_aux);
     /* bam_cigar is the reused thread-local scratch (C2) — no free here;
      * bam_set1 has already copied it into b->data. */
     if (ret < 0) return -1;
+    xassert((size_t)b->m_data - (size_t)b->l_data >= l_seq_bytes + l_emit + l_lead_aux,
+            "bam_set1 left less spare room than l_aux asked for");
     if (l_emit > 0) {
         /* The record ends after the CIGAR and has room for l_seq_bytes + l_emit
          * more bytes (bam_set1's l_aux). The bytes are the ones bam_set1 writes
@@ -411,12 +445,8 @@ int mem_aln_to_bam(struct bam1_t *b,
     }
 
     if (p.n_cigar > 0) {
-        int32_t nm = (int32_t)p.NM;
-        if (bam_aux_append(b, "NM", 'i', sizeof(nm), (const uint8_t *)&nm) < 0) return -1;
-        if (opt->md_mode != MEM_MD_NONE) { // --md none: no MD after the CIGAR
-            const char *md = (const char *)(p.cigar + p.n_cigar);
-            if (bam_aux_append(b, "MD", 'Z', (int)strlen(md) + 1, (const uint8_t *)md) < 0) return -1;
-        }
+        aux_put_reserved_i32(b, 'N', 'M', (int32_t)p.NM);
+        if (md) aux_put_reserved(b, 'M', 'D', 'Z', md, md_len + 1);
     }
     if (mp && mp->n_cigar > 0) {
         /* Dynamic buffer: CIGARs with >~800 ops would silently truncate a
@@ -437,25 +467,13 @@ int mem_aln_to_bam(struct bam1_t *b,
             kputw(len, mc);
             kputc("MIDSH"[op], mc);
         }
-        if (mc->l > 0)
-            if (bam_aux_append(b, "MC", 'Z', (int)mc->l + 1, (const uint8_t *)mc->s) < 0) return -1;
+        if (mc->l > 0) aux_put_reserved(b, 'M', 'C', 'Z', mc->s, mc->l + 1);
         /* no free: bs.mc.s persists across records, freed on thread exit */
     }
-    if (mp && opt->compat->emit_mq) {
-        int32_t mq = (int32_t)mp->mapq;
-        if (bam_aux_append(b, "MQ", 'i', sizeof(mq), (const uint8_t *)&mq) < 0) return -1;
-    }
-    if (p.score >= 0) {
-        int32_t as = (int32_t)p.score;
-        if (bam_aux_append(b, "AS", 'i', sizeof(as), (const uint8_t *)&as) < 0) return -1;
-    }
-    if (p.sub >= 0) {
-        int32_t xs = (int32_t)p.sub;
-        if (bam_aux_append(b, "XS", 'i', sizeof(xs), (const uint8_t *)&xs) < 0) return -1;
-    }
-    if (bwa_rg_id[0]) {
-        if (bam_aux_append(b, "RG", 'Z', (int)strlen(bwa_rg_id) + 1, (const uint8_t *)bwa_rg_id) < 0) return -1;
-    }
+    if (mp && opt->compat->emit_mq) aux_put_reserved_i32(b, 'M', 'Q', (int32_t)mp->mapq);
+    if (p.score >= 0) aux_put_reserved_i32(b, 'A', 'S', (int32_t)p.score);
+    if (p.sub >= 0) aux_put_reserved_i32(b, 'X', 'S', (int32_t)p.sub);
+    if (rg_len) aux_put_reserved(b, 'R', 'G', 'Z', bwa_rg_id, rg_len + 1);
     /* SA:Z (other primary hits) and pa:f — mirrors mem_aln2sam, which emits
      * both only for non-secondary records and in this order. */
     if (!(p.flag & 0x100)) {
