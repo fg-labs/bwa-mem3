@@ -2357,6 +2357,29 @@ inline void FMI_search::seed_jump_prefetch(const SeedJumpEntry *e)
 #endif
 }
 
+#if defined(__aarch64__)
+#define LS_PREFETCH_NEXT_READ 1
+// Hint the read bases q[0..n) that the next slot fill starts its walk on. A
+// batch's reads are encoded together, long before the seeding passes reach
+// them, and a fill's first step loads its read's bases unhinted; the re-seeding
+// pass and the later calls of the first pass also take their reads out of
+// order. The first 256 bases and the last: a longer read's walk streams on
+// from there. A hint only, used by both the SMEM and the bwtSeed driver.
+// Built on aarch64 only; x86-64 builds compile both drivers without it.
+static inline void seed_prefetch_read(const uint8_t *q, int32_t n)
+{
+#ifdef ENABLE_PREFETCH
+    if (n <= 0) return;
+    const int32_t lim = n < 256 ? n : 256;
+    for (int32_t off = 0; off < lim; off += 64) _mm_prefetch((const char *)q + off, _MM_HINT_T0);
+    _mm_prefetch((const char *)q + n - 1, _MM_HINT_T0);
+#else
+    (void)q;
+    (void)n;
+#endif
+}
+#endif
+
 // Populate a slot from the caller's input arrays at the given input_idx.
 // After this call either:
 //   phase == PH_FWD  — slot is ready to step the forward-extension inner loop
@@ -4007,6 +4030,14 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
                                  rid_array, seq_, query_cum_len_ar, enc_qdb, bsd_hint);
                     if (sl->phase == PH_FWD) ls_prefetch_cp_occ<PL>(sl);
                     next_input++;
+#ifdef LS_PREFETCH_NEXT_READ
+                    if (next_input < numReads) {
+                        // the walk the next fill starts (seed_prefetch_read)
+                        const int32_t nr = rid_array[next_input];
+                        const int32_t nx = query_pos_array[next_input];
+                        seed_prefetch_read(enc_qdb + query_cum_len_ar[nr] + nx, seq_[nr].l_seq - nx);
+                    }
+#endif
                 } else {
                     sl->input_idx = -1;
                     sl->ready = false;
@@ -4031,6 +4062,13 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
                 if (sl->phase == PH_FWD) ls_prefetch_cp_occ<PL>(sl);
                 next_input++;
                 idle--;
+#ifdef LS_PREFETCH_NEXT_READ
+                if (next_input < numReads) {
+                    const int32_t nr = rid_array[next_input];
+                    const int32_t nx = query_pos_array[next_input];
+                    seed_prefetch_read(enc_qdb + query_cum_len_ar[nr] + nx, seq_[nr].l_seq - nx);
+                }
+#endif
             }
         }
     }
@@ -4259,6 +4297,10 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
                 if (slots[s].phase == BSD_FWD && slots[s].jump == nullptr)
                     bsd_prefetch_cp_occ<PL>(&slots[s]);
                 next_input++;
+#ifdef LS_PREFETCH_NEXT_READ
+                if (next_input < numReads)   // the read the next fill walks (seed_prefetch_read)
+                    seed_prefetch_read(enc_qdb + query_cum_len_ar[next_input], seq_[next_input].l_seq);
+#endif
             } else {
                 slots[s].input_idx = -1;
                 slots[s].ready     = false;
