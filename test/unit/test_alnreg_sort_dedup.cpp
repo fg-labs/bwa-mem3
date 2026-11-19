@@ -720,6 +720,26 @@ TEST_CASE("mem_sort_dedup_patch on a rescue sequence is byte-identical with the 
     CHECK(re_moves > 0);
     free(opt);
 }
+TEST_CASE("mem_alnreg_t: the chain pointer covers exactly the secondary pair, and clearing it leaves both at 0"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // Extension parks the chain pointer in the bytes of secondary and
+    // secondary_all, and mem_kernel2_core NULLs it at exit. The record must then
+    // read as calloc left it, with every other field untouched.
+    static mem_chain_t chain;
+    mem_alnreg_t a;
+    memset(&a, 0, sizeof a);
+    a.rid = 3, a.dedup_re_rank = 0, a.score = 77, a.truesc = 70, a.sub = 0, a.alt_sc = 0;
+    a.seedcov = 5, a.seedlen0 = 19, a.chain_n_hits = 2, a.frac_rep = 0.5f;
+    const mem_alnreg_t before = a;
+    a.c = &chain;
+    CHECK(a.c == &chain);
+    a.c = NULL;
+    CHECK(a.secondary == 0);
+    CHECK(a.secondary_all == 0);
+    CHECK(memcmp(&a, &before, sizeof a) == 0);
+    CHECK(sizeof(mem_alnreg_t) == 88);
+}
+
 TEST_CASE("the primary-marking sorts give the introsort's array, deriving the hashes from the read id"
           * doctest::test_suite("unit/alnreg_sort_dedup")) {
     // Every size from 1 to 150 and both sorts. The reference is the klib
