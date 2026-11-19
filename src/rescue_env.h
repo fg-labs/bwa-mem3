@@ -53,6 +53,10 @@
  *                                   any -k; 0 keeps x86 --meth unpruned (and so banded at pass 1,
  *                                   BWA3_RESCUE_BAND_METH); values other than 0 or 1 are
  *                                   reported, the default used; aarch64 ignores it
+ * BWA3_RESCUE_PRUNE_PROBE     auto  x86 --meth pruning on converted copies: keep the full window,
+ *                                   unfiltered, when a sampled count of the job's 5-mer hits puts
+ *                                   it above this % of the hit gate (0: filter every job); auto is
+ *                                   80; aarch64 ignores it
  * BWA3_RESCUE_PRUNE_STATS     0     1 prints the RESCUE_PRUNE and RESCUE_BAND counters and stage
  *                                   times at exit (counted per thread: no shared-counter
  *                                   contention in an instrumented run)

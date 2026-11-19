@@ -35,7 +35,8 @@
 # Legs, each against its reference:
 #   EM-seq (--meth): the defaults at -t 4; BWA3_RESCUE_PRUNE_METH_X86=0 and unset;
 #     BWA3_RESCUE_BAND_METH=0, =1, =3 and =2 (with every bandable hull banded);
-#     BWA3_RESCUE_PRUNE_REL=2; BWA3_RESCUE_REPEAT=0;
+#     BWA3_RESCUE_PRUNE_REL=2; BWA3_RESCUE_PRUNE_PROBE=0 and =1 (the latter also with
+#     the hit gate open); BWA3_RESCUE_REPEAT=0;
 #     BWA3_RESCUE_PRUNE_MAX_HITS=100000; -A 2; -k 25; and the defaults at
 #     -t 1 and -t 16 under each of two -K chunk sizes (against a reference at that
 #     -K: the chunk size changes the insert-size estimate).
@@ -57,7 +58,8 @@
 # copies band nothing at BAND_METH=1 (aarch64's default), pass 1 alone at
 # BAND_METH=3 (x86's default) and parents at BAND_METH=2;
 # the TAPS legs narrow windows and, with every bandable hull banded, band parents;
-# BAND_METH=0 bands nothing; REPEAT=0 reuses nothing; on x86,
+# BAND_METH=0 bands nothing; REPEAT=0 reuses nothing; PROBE=0 turns no job away
+# and, on x86, PROBE=1 does (probe_full; never under the relation); on x86,
 # BWA3_RESCUE_PRUNE_METH_X86=0 or unset filters nothing and bands pass 1 (aarch64 ignores
 # it and prunes); and at BWA3_RESCUE_BAND_512=100000000 64-lane groups ran
 # (groups512), none at 0.
@@ -397,6 +399,23 @@ run em.rel2 em 4 --meth -- BWA3_RESCUE_PRUNE_REL=2
 same em.full em.rel2
 want "EM-seq PRUNE_REL=2 narrowed no window" gt0 "$(pf em.rel2 b2)"
 
+# The sampled hit count in front of the filter (x86, converted copies): off, and with a threshold
+# of 1 % of the hit gate, which keeps nearly every sampled window in full.
+run em.pr0 em 4 --meth -- BWA3_RESCUE_PRUNE_PROBE=0
+same em.full em.pr0
+want "EM-seq PROBE=0 filtered no job" gt0 "$(pf em.pr0 jobs)"
+want "EM-seq PROBE=0 turned jobs away" eq0 "$(pf em.pr0 probe_full)"
+run em.pr1 em 4 --meth -- BWA3_RESCUE_PRUNE_PROBE=1
+same em.full em.pr1
+run em.mh.pr1 em 4 --meth -- BWA3_RESCUE_PRUNE_MAX_HITS=100000 BWA3_RESCUE_PRUNE_PROBE=1
+same em.full em.mh.pr1
+if [ "$x86" = 1 ]; then
+    want "EM-seq PROBE=1 turned no job away on x86" gt0 "$(pf em.pr1 probe_full)"
+    want "EM-seq MAX_HITS=100000 PROBE=1 turned no job away on x86" gt0 "$(pf em.mh.pr1 probe_full)"
+else
+    want "EM-seq PROBE=1 turned jobs away on aarch64, which ignores it" eq0 "$(pf em.pr1 probe_full)"
+fi
+
 run em.rep0 em 4 --meth -- BWA3_RESCUE_REPEAT=0
 same em.full em.rep0
 want "EM-seq REPEAT=0 filtered no job" gt0 "$(pf em.rep0 jobs)"
@@ -481,6 +500,10 @@ want "TAPS BAND_METH=2 banded no parent" gt0 "$(bf tp.bm2 banded_parents)"
 run tp.rep0 tp 4 --meth=taps -- BWA3_RESCUE_REPEAT=0
 same tp.full tp.rep0
 want "TAPS REPEAT=0 answered jobs from a repeat" eq0 "$(pf tp.rep0 reused)"
+
+run tp.pr1 tp 4 --meth=taps -- BWA3_RESCUE_PRUNE_PROBE=1
+same tp.full tp.pr1
+want "TAPS PROBE=1 turned jobs away (the relation is never sampled)" eq0 "$(pf tp.pr1 probe_full)"
 
 run tp.mh tp 4 --meth=taps -- BWA3_RESCUE_PRUNE_MAX_HITS=100000
 same tp.full tp.mh

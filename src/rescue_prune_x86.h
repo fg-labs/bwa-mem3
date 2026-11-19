@@ -85,6 +85,91 @@ static inline void x86_codes16(const uint8_t *buf, uint16_t *out)
     x86_st(out + 8, _mm_unpackhi_epi8(lo, a0));
 }
 
+/* A sampled 5-mer hit count, taken before the filter runs (rescue_prune_window: --meth converted
+ * copies at K = 5, where the three-letter copies are dense in hits and most of the filter's time
+ * goes to jobs it then leaves at the full window).
+ *
+ * The filter's hit gate counts nh = the sum, over the window rows r >= 4, of how often row r's 5-mer
+ * occurs in the mate, and returns FULL when nh > max_hits. The probe sums the same occurrences over
+ * PROBE_ROWS consecutive rows in every PROBE_SEG rows (a quarter of the window), scales the sum to
+ * the whole window and answers whether that estimate exceeds thr. It stops as soon as the running
+ * estimate is twice thr (from the second sampled block on), so a window far over the gate costs two
+ * blocks. An N in the mate or in a sampled row answers true: the filter returns FULL for either.
+ *
+ * The answer only decides whether the filter runs. A job it turns away keeps its full window, which
+ * is the decision the filter itself takes for any job over the hit gate and is exact for every job,
+ * so the probe changes which exact path a job takes and never what the job outputs. It reads the
+ * unconverted window and mate and converts each base it uses (conv_from -> conv_to) as the caller's
+ * copies do. A true answer leaves the mate's key in ps.qhash, for the caller's repeat lookup
+ * (rescue_prune_window). Its tables are its own (ProbeScratch), so it touches nothing the filter,
+ * its query cache or its repeat memo read. Out of line: the caller is inlined into the per-job
+ * rescue step, which every run without --meth shares. */
+enum { PROBE_SEG = 64, PROBE_ROWS = 16, PROBE_OFF = 24 };
+struct ProbeScratch {
+    uint16_t occ[1024];                 // occurrences of each 5-mer code in the cached mate's converted copy
+    uint8_t q[1024 + 8];                // the cached mate as given (rescue_prune_scratch::QCAP), zero-padded
+    int qlen = -1;
+    int occ_conv = -1;                  // the conversion occ was built for (from * 4 + to); -1: not built
+    bool q_has_n = false;
+    uint64_t qhash = 0;                 // filter_query_key of the cached mate
+};
+static __attribute__((noinline)) bool probe_over(const uint8_t *ref, int len1, const uint8_t *q, int len2,
+                                                 int conv_from, int conv_to, long thr, ProbeScratch &ps)
+{
+    const int nrows = len1 - 4, nseg = nrows / PROBE_SEG;   // rows with a 5-mer; whole segments
+    if (len2 < 5 || len2 > (int)sizeof ps.q - 8 || nseg < 2) return false;
+    if (len2 != ps.qlen || memcmp(q, ps.q, (size_t)len2) != 0) {   // a new mate: its copy and key
+        uint8_t orv = 0;
+        for (int j = 0; j < len2; j++) orv |= q[j];
+        memcpy(ps.q, q, (size_t)len2);
+        memset(ps.q + len2, 0, 8);   // filter_query_key reads whole 8-byte words
+        ps.qlen = len2;
+        ps.q_has_n = (orv & 0xFC) != 0;
+        ps.occ_conv = -1;
+        ps.qhash = rescue_prune_neon::filter_query_key(ps.q, len2);
+    }
+    if (ps.q_has_n) return true;   // an N in the mate: the filter's FULL
+    if (ps.occ_conv != conv_from * 4 + conv_to) {   // the mate's 5-mer occurrences, converted
+        uint8_t cv[4] = {0, 1, 2, 3};
+        cv[conv_from & 3] = (uint8_t)conv_to;
+        memset(ps.occ, 0, sizeof ps.occ);
+        int c = (cv[ps.q[0]] << 6) | (cv[ps.q[1]] << 4) | (cv[ps.q[2]] << 2) | cv[ps.q[3]];
+        for (int j = 4; j < len2; j++) {
+            c = ((c << 2) | cv[ps.q[j]]) & 1023;
+            ps.occ[c]++;
+        }
+        ps.occ_conv = conv_from * 4 + conv_to;
+    }
+    // base -> converted base, through PSHUFB (a base is 0..3; an N, 4 and up, is caught below)
+    alignas(16) uint8_t lutb[16] = {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    lutb[conv_from & 3] = (uint8_t)conv_to;
+    const __m128i lut = _mm_load_si128((const __m128i *)lutb), kFC = _mm_set1_epi8((char)0xFC);
+    const uint16_t *__restrict occ = ps.occ;
+    // the occurrences of four codes (one 64-bit word of a code vector)
+    auto sum4 = [occ](uint64_t w) {
+        return (long)occ[w & 0xFFFF] + occ[(w >> 16) & 0xFFFF] + occ[(w >> 32) & 0xFFFF] + occ[w >> 48];
+    };
+    long cnt = 0;
+    for (int k = 0; k < nseg; k++) {
+        // rows r0 .. r0 + 15; row r's 5-mer is window bases r - 4 .. r, so the loads stay inside
+        // [r0 - 4, r0 + 15], within the window (r0 >= 4 and r0 + 15 < len1)
+        const uint8_t *p = ref + 4 + k * PROBE_SEG + PROBE_OFF - 4;
+        const __m128i r0 = x86_ld(p), r4 = x86_ld(p + 4);
+        if (!_mm_testz_si128(_mm_or_si128(r0, r4), kFC)) return true;   // an N: the filter's FULL
+        const __m128i a0 = _mm_shuffle_epi8(lut, r0), a1 = _mm_shuffle_epi8(lut, x86_ld(p + 1)),
+                      a2 = _mm_shuffle_epi8(lut, x86_ld(p + 2)), a3 = _mm_shuffle_epi8(lut, x86_ld(p + 3)),
+                      a4 = _mm_shuffle_epi8(lut, r4);
+        const __m128i lo = _mm_or_si128(_mm_or_si128(_mm_slli_epi16(a1, 6), _mm_slli_epi16(a2, 4)),
+                                        _mm_or_si128(_mm_slli_epi16(a3, 2), a4));
+        const __m128i c0 = _mm_unpacklo_epi8(lo, a0), c1 = _mm_unpackhi_epi8(lo, a0);   // 16 codes, each < 1024
+        cnt += sum4((uint64_t)_mm_cvtsi128_si64(c0)) + sum4((uint64_t)_mm_extract_epi64(c0, 1))
+               + sum4((uint64_t)_mm_cvtsi128_si64(c1)) + sum4((uint64_t)_mm_extract_epi64(c1, 1));
+        // estimate = cnt * nrows / (PROBE_ROWS * (k + 1)); twice thr ends the scan
+        if (k >= 1 && cnt * nrows > 2 * thr * PROBE_ROWS * (k + 1)) return true;
+    }
+    return cnt * nrows > thr * PROBE_ROWS * nseg;
+}
+
 // Gen: general weights (rescue_prune_neon::Wt); !Gen is the default scoring's code. Rel: the --meth
 // relation of relx (lean_neon_core); !Rel is the exact-match code. KK: the K-mer length, 5 or
 // 6..KMAXN (general weights; exact matching or the relation), as lean_neon_core.

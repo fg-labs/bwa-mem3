@@ -390,6 +390,10 @@ struct rescue_prune_view {
      * (rescue_prune_neon.h whash / qhash). */
     bool keyed = false;
     uint64_t key = 0;
+    /* The sampled hit count (rescue_prune_window's probe_hits) kept the full window before the
+     * filter ran: keyed and key are set (from the job's inputs, as for a filtered job), nothing
+     * else of the view is. */
+    bool probed = false;
     int minsc = 0;   // the filter call's threshold
     int base = 5, a = 1, c = 1;   // the call's bound constants: bnd = base + fwd + bwd - (a cnt - c)
     const uint16_t *cnt = nullptr;
@@ -582,7 +586,11 @@ static inline bool rescue_prune_cost_ok(const rescue_prune_params &p, bool meth,
  *               would cost more than the DP rows it can save
  *   hb, he      inclusive sub-window rows, set for RESCUE_PRUNE_B2
  *   view        optional: for RESCUE_PRUNE_B2, the per-diagonal arrays the decision came from
- *               (rescue_prune_view); left empty (nd = -1) otherwise */
+ *               (rescue_prune_view); left empty (nd = -1) otherwise
+ *   probe_hits  x86, --meth converted copies at K = 5 only (ignored elsewhere); 0: off. Above 0,
+ *               a sampled hit count (rescue_prune_x86::probe_over) is taken first, and a job whose
+ *               estimate exceeds probe_hits returns FULL without running the filter (view->probed).
+ *               FULL is exact for any job, so this moves no output, only which jobs are filtered. */
 /* With the SIMD filter inlined into it this is a few thousand instructions, and whether the aligner's
  * per-job caller (mem_matesw_batch_pre) should hold it or call it differs by architecture, each way
  * measured against the other in one interleaved round (-t 16, 12 reps, 5M-pair WGS slice / 5M-pair WES slice, output
@@ -596,10 +604,11 @@ static inline bool rescue_prune_cost_ok(const rescue_prune_params &p, bool meth,
 #endif
 static RESCUE_PRUNE_WINDOW_INLINE int rescue_prune_window(const uint8_t *ref, int len1, const uint8_t *q, int len2,
                                                           const rescue_prune_params &p, int max_hits, int *hb, int *he,
-                                                          rescue_prune_view *view = nullptr)
+                                                          rescue_prune_view *view = nullptr, int probe_hits = 0)
 {
     if (view) *view = rescue_prune_view();
     *hb = *he = -1;
+    (void)probe_hits;   // read on x86 only
     // An invalid p (at the defaults, minsc < 5: the base term 5 already reaches the threshold, so
     // nothing is provable) keeps the full window.
     if (!p.valid || len1 < 5 || len2 < 5 || len2 > rescue_prune_scratch::QCAP
@@ -615,6 +624,27 @@ static RESCUE_PRUNE_WINDOW_INLINE int rescue_prune_window(const uint8_t *ref, in
          * the same pass and skip the filter call that would return FULL for it. The filters below
          * then run on the copies; nothing they read of p depends on the conversion. (Not a
          * recursive call, so the function stays one straight path.) */
+#if defined(__AVX2__) && !defined(__aarch64__)
+        /* The sampled hit count, before anything is copied: a job it puts over probe_hits keeps
+         * its full window, as one over the hit gate does. */
+        if (probe_hits > 0 && p.K == 5) {
+            static thread_local rescue_prune_x86::ProbeScratch ps;
+            if (rescue_prune_x86::probe_over(ref, len1, q, len2, f, t, probe_hits, ps)) {
+                /* Keyed like a filtered job, so a job repeating this one byte for byte can still
+                 * read its result (the caller compares the bytes): equal inputs take this branch
+                 * alike and get equal keys, from the window (the probe answers true only for
+                 * windows of 132 rows and up, so the key's 48 bytes are inside it), the mate, the
+                 * conversion and the threshold. */
+                if (view) {
+                    view->probed = view->keyed = true;
+                    view->key = (rescue_prune_neon::filter_window_key(ref, len1) ^ (ps.qhash * 0x9E3779B97F4A7C15ULL))
+                                + (uint64_t)probe_hits * 0xD6E8FEB86659FD93ULL + (uint64_t)(f + 1) * 0xA24BAED4963EE407ULL
+                                + 0xC2B2AE3D27D4EB4FULL;
+                }
+                return RESCUE_PRUNE_FULL;
+            }
+        }
+#endif
         uint8_t orv = 0;
         for (int i = 0; i < len1; i++) { orv |= ref[i]; cref[i] = ref[i] == f ? t : ref[i]; }
         for (int j = 0; j < len2; j++) { orv |= q[j]; cq[j] = q[j] == f ? t : q[j]; }
