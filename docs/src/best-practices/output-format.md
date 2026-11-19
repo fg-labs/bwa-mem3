@@ -26,8 +26,8 @@ when piping: the pipe is in-process memory or a kernel pipe buffer, and
 pipe wastes CPU on both sides — parallelizing the write-side deflate (see
 `--bam-threads` below) does not change that, it only makes the wasted work
 faster. When writing compressed BAM *directly to final storage* (no downstream
-sort), `--bam-threads` (default `-t/8`) keeps the deflate off the throughput
-critical path.
+sort), `--bam-threads` (default `max(2, -t/8)` at levels 1–3 and `max(4, -t/4)`
+at levels 4–9) keeps the deflate off the throughput critical path.
 
 ## Recommended pipeline
 

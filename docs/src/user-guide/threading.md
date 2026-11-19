@@ -14,6 +14,12 @@ in-memory FM-index; there is no per-thread copy.
 warning printed to stderr) rather than rejected, since the per-thread
 profiling arrays are sized to that maximum.
 
+`-t` sets the alignment threads, not every thread: with compressed BAM output
+(`--bam=1..9`) and no `--bam-threads`, the BGZF deflate pool has at least 2
+threads (levels 1–3) or 4 (levels 4–9) even below `-t 8`, so `--bam=6 -t 1`
+runs 4 deflate threads beside the worker. Pass `--bam-threads N` to bound it
+(for example on a scheduler slot of one core).
+
 ## How threads interact with performance
 
 ### Where threads help
@@ -37,11 +43,13 @@ curve:
    the CPU is saturated.
 3. **Output serialization.** SAM output is serialized per-record to stdout.
    Compressed BAM (`--bam=1..9`) additionally deflates each BGZF block; that
-   deflate is parallelized by `--bam-threads`, which defaults to the integer
-   `-t/8` so the pool follows `-t` and, on the measured WGS workload, can keep
-   compression hidden behind alignment (workload- and platform-dependent); below
-   `-t 8` the integer `-t/8` is 0, so the pool is empty and the deflate stays
-   serial. Both `--bam` and `--bam=0` produce uncompressed BAM in a BGZF
+   deflate is parallelized by `--bam-threads`, which defaults to `max(2, -t/8)`
+   at `--bam=1..3` and `max(4, -t/4)` at `--bam=4..9` (integer division), so the
+   pool follows the level and `-t` to keep compression hidden behind alignment.
+   The measurements behind the default (a 5M-read hg38 WGS slice on Graviton4,
+   NEON, and chr21 pairs at `-t 8` on Zen 4, AVX-512BW, and Graviton4, all clang
+   19) are in [`--bam-threads`](../whats-different/features.md#--bam-threads-int--parallel-bgzf-compression);
+   the gain depends on the workload and platform. Both `--bam` and `--bam=0` produce uncompressed BAM in a BGZF
    container (`--bam=0` is the default when `--bam` is given without a level), so
    there is no deflate to parallelize.
 

@@ -144,12 +144,12 @@ select increasing BGZF deflate levels; use `--bam=6` or `--bam=9` only when
 writing directly to final storage without a downstream sort step.
 
 For compressed output (`--bam=1..9`) the BGZF deflate is parallelized across a
-thread pool sized by `--bam-threads`, which defaults to the integer `-t/8`; at
-`-t >= 8` this keeps serial compression from being the throughput bottleneck on
-the measured WGS workload (the benefit is workload- and platform-dependent — the
+thread pool sized by `--bam-threads`, which defaults to `max(2, -t/8)` at
+`--bam=1..3` and `max(4, -t/4)` at `--bam=4..9` (integer division; 0 at
+`--bam=0`); this keeps serial compression from being the throughput bottleneck on
+the measured workloads (the benefit is workload- and platform-dependent — the
 feature notes record the benchmark's workload, host, architecture, and SIMD tier).
-Below `-t 8` the integer `-t/8` is 0, so serial compression remains the default
-there. The decoded
+The decoded
 alignment records and the compressed record bytes stay byte-identical to the
 single-threaded path (with identical batching), after excluding the `@PG CL:`
 line, which records the `--bam-threads` value and so differs between a serial and

@@ -52,6 +52,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "read_memo.h"
 #include "FMI_search.h"
 #include "bam_writer.h"
+#include "bam_threads_default.h"
 #include "meth_bam.h"
 #include "meth_opts.h"
 #include "meth_xm.h"   /* meth_chem_t for --meth=emseq|taps|5base */
@@ -2807,8 +2808,9 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "    -o STR        Output SAM file name\n");
     fprintf(stderr, "    --bam[=N]     Emit BAM instead of SAM text. N=0 (default) = uncompressed;\n");
     fprintf(stderr, "                  1..9 = BGZF deflate levels. Writes to stdout; redirect with `>`.\n");
-    fprintf(stderr, "    --bam-threads INT  BGZF compression threads for --bam output [auto: -t/8]\n");
-    fprintf(stderr, "                  (0 = serial on the writer thread; auto scales with -t to hide deflate)\n");
+    fprintf(stderr, "    --bam-threads INT  BGZF compression threads for --bam output [auto: 0 at\n");
+    fprintf(stderr, "                  --bam=0, max(2,-t/8) at 1..3, max(4,-t/4) at 4..9]\n");
+    fprintf(stderr, "                  (0 = serial on the writer thread; auto scales with the level and -t)\n");
     fprintf(stderr, "    -t INT        number of threads, up to %d; values above %d are\n"
                      "                  clamped to %d [%d]\n",
             MAX_THREADS, MAX_THREADS, MAX_THREADS, opt->n_threads);
@@ -4414,16 +4416,16 @@ int main_mem(int argc, char *argv[])
     }
 
     /* Resolve --bam-threads (the BGZF deflate pool for --bam output). Done here,
-     * after parsing, so n_threads and bam_level are final. Deflate work is fixed
-     * per output but alignment gets faster with -t, so the pool must scale with
-     * -t to keep the deflate hidden behind alignment: n_threads/8 tracks the
-     * measured plateau (~2 @ -t16, ~4 @ -t32, ~8 @ -t64) and stays a small
-     * fraction of the core budget. Only for compressed output (level 0 stores
-     * blocks, nothing to deflate). An explicit --bam-threads N -- including 0 --
-     * is always honoured; the sentinel -1 means "unset -> auto". */
+     * after parsing, so n_threads and bam_level are final; the rule is in
+     * bam_threads_default.h. An explicit --bam-threads N -- including 0 -- is
+     * always honoured; the sentinel -1 means "unset -> auto". */
     const int bam_threads_user_set = (opt->bam_threads >= 0);
-    if (!bam_threads_user_set)
-        opt->bam_threads = (opt->bam_level > 0) ? (opt->n_threads / 8) : 0;
+    opt->bam_threads = bam_threads_resolve(opt->bam_threads, opt->bam_level, opt->n_threads);
+    /* -v 4: the pool the BAM writer is given, so a test can see the default reach it
+     * (the records are the same for every pool size). */
+    if (bwa_verbose >= 4 && opt->bam_mode)
+        fprintf(stderr, "[0000] bam_threads: %d (--bam=%d, -t %d%s)\n", opt->bam_threads,
+                opt->bam_level, opt->n_threads, bam_threads_user_set ? ", set by --bam-threads" : ", default");
     /* --bam-threads only shapes the BAM writer; on the SAM text path there is no
      * BGZF writer to attach a pool to, so a user-set positive value is inert.
      * Say so rather than silently ignoring it. */
@@ -4433,16 +4435,16 @@ int main_mem(int argc, char *argv[])
             "is not BGZF-compressed).\n",
             opt->bam_threads);
     /* The only serial-deflate throughput trap left is a user *explicitly*
-     * forcing --bam-threads 0 at a compressing level (the auto path already
-     * relieves it, and at low -t auto resolves to 0 harmlessly because the
-     * short serial deflate hides behind the longer alignment). Warn once, from
+     * forcing --bam-threads 0 at a compressing level: unset, the pool has at
+     * least 2 threads at levels 1-3 and 4 at levels 4-9 (bam_threads_resolve),
+     * so only an explicit 0 deflates on the writer thread. Warn once, from
      * the resolved settings, placed after the positional-argument check so a
      * usage error is not preceded by a warning about output it never writes. */
     if (bam_threads_user_set && opt->bam_mode && opt->bam_level > 0 && opt->bam_threads == 0)
         fprintf(stderr,
             "WARNING: --bam=%d with --bam-threads 0 deflates BGZF on the single "
             "writer thread, usually the bottleneck for large compressed outputs. "
-            "Drop --bam-threads to auto-scale it (~n_threads/8), or pass a "
+            "Drop --bam-threads to size it from the level and -t, or pass a "
             "positive value.\n",
             opt->bam_level);
 

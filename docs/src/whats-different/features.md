@@ -319,17 +319,25 @@ occurs when the output is piped to `samtools view -bS`.
 
 For compressed output (`--bam=1..9`) the per-block BGZF deflate is parallelized
 across a thread pool (htslib `hts_set_threads`). `--bam-threads` controls the
-pool size and **defaults to the integer `-t/8`** when compressing (0 threads when
-uncompressed, and 0 below `-t 8`, so compression stays serial there): the deflate
-work is fixed per output but alignment gets faster with more threads, so the pool
-scales with `-t` to keep compression hidden behind alignment. This is a deliberate
-default change — compressed `--bam=N` is auto-parallelized (parallel only at
-`-t >= 8`) rather than serial — the automatic default is bounded to ~12.5% of the
-thread budget and measured to remove the write-side bottleneck: **2.29×** (`--bam=6
+pool size and **defaults to `max(2, -t/8)` at `--bam=1..3` and `max(4, -t/4)` at
+`--bam=4..9`** (integer division; 0 threads when uncompressed): the deflate work
+is fixed per output and grows with the level, while alignment gets faster with
+more threads, so the pool scales with both to keep compression hidden behind
+alignment. Compressed `--bam=N` was already auto-parallelized by the previous
+default, the integer `-t/8` (no pool below `-t 8`); [PR #865](https://github.com/fg-labs/bwa-mem3/pull/865)
+replaced that rule with the level-aware minimums and scaling above. The `-t/8` default was
+measured to remove the write-side bottleneck at high `-t`: **2.29×** (`--bam=6
 -t64 --bam-threads=8` vs the serial deflate baseline; mean of 3 timed wall-clock
 runs, 45.8 s → 20.0 s, both runs at the same default `-K` batch size so batching is
-identical) on a 5M-read WGS slice (HG00096, hg38), Graviton4 (NEON), clang-19. The
-compressed record stream is
+identical) on a 5M-read WGS slice (HG00096, hg38), Graviton4 (NEON), clang-19. It
+left one deflate thread at `-t 8`. On real chr21 read pairs at `-t 8`, measured on
+Zen 4 (AVX-512BW) and Graviton4 (NEON) with clang 19 (the record of that run gives
+the ratios for the two hosts together, not per host, and not its read count),
+`--bam=6` with that one thread ran at 5.9× the wall of SAM output (65 s vs 11 s)
+and 4 threads brought it to 1.6×; `--bam=1` went from 1.8× to 1.1× with 2
+threads. Hence the level-aware floors. The floors apply below `-t 8` too, so the
+default pool can be larger than `-t` (4 deflate threads for `--bam=6 -t 1`); pass
+`--bam-threads N` to bound it. The compressed record stream is
 **byte-identical** to serial: htslib's ordered thread pool emits BGZF blocks in
 dispatch order (the same guarantee `samtools -@` relies on), so records decode
 identically and the compressed record bytes match — after excluding the `@PG CL:`

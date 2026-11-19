@@ -12,9 +12,9 @@ default when `--bam` is given without an argument, which is optimal when piping
 to a downstream `samtools sort`.
 
 For compressed BAM (`--bam=1..9`), the BGZF deflate is parallelized and
-auto-scaled from `-t` (`--bam-threads`, default integer `-t/8`), so compression is
-not a throughput bottleneck out of the box at `-t >= 8`. Below `-t 8` the integer
-`-t/8` is 0, so the pool is empty and compression stays serial. The compressed record stream is
+auto-scaled from the level and `-t` (`--bam-threads`, default `max(2, -t/8)` at
+`--bam=1..3` and `max(4, -t/4)` at `--bam=4..9`; integer division), so compression
+is not a throughput bottleneck out of the box. The compressed record stream is
 byte-identical to serial: records decode identically and the compressed record
 bytes match, after excluding the `@PG CL:` line (it records the `--bam-threads`
 value, so it differs between a serial and an explicit-thread invocation). Override
@@ -23,8 +23,8 @@ deflate).
 
 When `-o` names a regular file, htslib fdatasync()s it as the writer closes. The
 multithreaded writer spreads those syncs through the run on its own; the
-single-threaded one (the default at `--bam=0`, and below `-t 8` at
-`--bam=1..9`, unless a positive `--bam-threads N` is set) now does the same.
+single-threaded one (the default at `--bam=0`, and at any level with
+`--bam-threads 0`) now does the same.
 `--bam-threads 0` explicitly retains the serial writer. It syncs every 32 MiB
 of output from the write step, so the run
 does not end with the whole file being flushed to disk while every compute thread

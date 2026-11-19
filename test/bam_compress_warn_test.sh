@@ -2,7 +2,7 @@
 # test/bam_compress_warn_test.sh
 #
 # `--bam=N` (N>0) compresses BGZF. The deflate pool is auto-sized from -t
-# (`--bam-threads` defaults to n_threads/8 when compressing), so the common case
+# (`--bam-threads` defaults to a level-sized pool when compressing), so the common case
 # is NOT serial and must NOT warn. The only serial-deflate throughput trap left
 # is a user *explicitly* forcing `--bam-threads 0` at a compressing level; that
 # -- and only that -- warns, once, from the resolved settings.

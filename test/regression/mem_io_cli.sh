@@ -50,6 +50,8 @@
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
 #           the file's non-header line appears nowhere in the output.
 #   --bam   --bam=6 with -C and -R, decoded with samtools, equals the SAM text.
+#           --bam -o into a missing directory exits 1 naming the path, and -v 4
+#           -t 20 --bam=6 reports the default deflate pool, 5 threads.
 #   -V      against a copy of the reference whose ctg1 header carries the
 #           description "first contig<TAB>desc": XR:Z:first contig desc.
 #   OUT_BUFFER  BWA_MEM3_OUT_BUFFER=0 (the C library's buffer), =4096 and
@@ -394,6 +396,20 @@ elif [[ ${MEM_IO_CLI_REQUIRE_TOOLS:-0} == 1 ]]; then
 else
     mem_cli_skip "--bam=6 decodes to the SAM text" "samtools not installed"
 fi
+
+# A --bam output that cannot be opened is a failed run naming the path, and -v 4
+# reports the default deflate pool (levels 4-9: max(4, -t / 4)). Neither needs
+# samtools: no BAM is read back.
+mem_cli_mem_status "$tier" "$work/bam_open.out" --bam -o "$work/no/such/dir/x.bam" "$ref" "$work/fmt.fq"
+mem_cli_expect "--bam to an unopenable -o path exits 1" 1 "$MEM_CLI_STATUS"
+bam_open_err=no
+grep -qxF "ERROR: failed to open BAM writer at '$work/no/such/dir/x.bam': No such file or directory" \
+    "$work/bam_open.out.err" && bam_open_err=yes
+mem_cli_expect "--bam to an unopenable -o path names it and the cause" yes "$bam_open_err"
+mem_cli_mem "$tier" "$work/bam_pool.bam" -v 4 -t 20 --bam=6 "$ref" "$work/fmt.fq"
+mem_cli_expect "-v 4 reports the default --bam=6 pool at -t 20" \
+    "[0000] bam_threads: 5 (--bam=6, -t 20, default)" \
+    "$(grep -F '[0000] bam_threads:' "$work/bam_pool.bam.err" || echo none)"
 
 # --- -V --------------------------------------------------------------------------
 mem_cli_mem "$tier" "$(out v_opt)" -V "$vref" "$work/fmt.fq"
