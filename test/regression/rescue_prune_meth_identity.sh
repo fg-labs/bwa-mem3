@@ -4,7 +4,8 @@
 # Exact mate-rescue pruning under --meth (src/rescue_prune.h, rescue_prune_runs in
 # src/bwamem_pair.cpp) must leave the alignment output byte-identical to the
 # full-window rescue, on input classes rescue_prune_identity.sh's fixture does not
-# hold. On x86 --meth pruning is on by default (BWA3_RESCUE_PRUNE_METH_X86=1), and
+# hold. On x86 --meth pruning is off by default (BWA3_RESCUE_PRUNE_METH_X86=0); this
+# script exports it as 1 for every leg, and
 # turning it on there moves more than the filter: an EM-seq run on converted copies
 # stops banding (rescue_band_meth_on), a TAPS run filters under the relation and
 # bands its pruned parents at pass 0 (band_parents), each OT / OB group's jobs are
@@ -32,14 +33,14 @@
 #   reference's N, and reads from the ALT contig.
 #
 # Legs, each against its reference:
-#   EM-seq (--meth): the defaults at -t 4; BWA3_RESCUE_PRUNE_METH_X86=0;
+#   EM-seq (--meth): the defaults at -t 4; BWA3_RESCUE_PRUNE_METH_X86=0 and unset;
 #     BWA3_RESCUE_BAND_METH=0 and =2 (with every bandable hull banded);
 #     BWA3_RESCUE_PRUNE_REL=2; BWA3_RESCUE_REPEAT=0;
 #     BWA3_RESCUE_PRUNE_MAX_HITS=100000; -A 2; -k 25; and the defaults at
 #     -t 1 and -t 16 under each of two -K chunk sizes (against a reference at that
 #     -K: the chunk size changes the insert-size estimate).
 #   TAPS (--meth=taps): the defaults; every bandable hull banded;
-#     BWA3_RESCUE_PRUNE_METH_X86=0; BWA3_RESCUE_BAND_METH=0 and =2;
+#     BWA3_RESCUE_PRUNE_METH_X86=0 and unset; BWA3_RESCUE_BAND_METH=0 and =2;
 #     BWA3_RESCUE_REPEAT=0; BWA3_RESCUE_PRUNE_MAX_HITS=100000; -A 2.
 #   With RESCUE_TIERS (a list of x86 tiers, e.g. "avx2 avx512bw"): the EM-seq and
 #     TAPS defaults, TAPS with every bandable hull banded and EM-seq at -k 25 under
@@ -56,7 +57,7 @@
 # copies band nothing at pass 1 (BAND_METH=1) and band parents at BAND_METH=2;
 # the TAPS legs narrow windows and, with every bandable hull banded, band parents;
 # BAND_METH=0 bands nothing; REPEAT=0 reuses nothing; on x86,
-# BWA3_RESCUE_PRUNE_METH_X86=0 filters nothing and bands pass 1 (aarch64 ignores
+# BWA3_RESCUE_PRUNE_METH_X86=0 or unset filters nothing and bands pass 1 (aarch64 ignores
 # it and prunes); and at BWA3_RESCUE_BAND_512=100000000 64-lane groups ran
 # (groups512), none at 0.
 #
@@ -292,6 +293,11 @@ REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RE
     BWA3_RESCUE_LAZYQE=0 BWA3_RESCUE_SCORE2_BITS=0 BWA3_RESCUE_PADCOLS=0
     BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0)
 
+# x86 --meth pruning is off by default (BWA3_RESCUE_PRUNE_METH_X86, which aarch64 ignores). Every
+# leg below runs with it on, so the --meth legs prune on x86 as they do on aarch64; the legs that
+# set it to 0, or to the empty string (unset: the default), check the unpruned x86 path.
+export BWA3_RESCUE_PRUNE_METH_X86=1
+
 # run <stem> <read set: em or tp> <threads> <mem options...> -- <env...>
 run() {
     local stem="$1" rs="$2" t="$3" opts=() envs=()
@@ -341,14 +347,23 @@ want "EM-seq default leg filtered no job: $(grep RESCUE_PRUNE em.err || true)" g
 want "EM-seq default leg banded pass 1 on top of converted-copy pruning" eq0 "$(bf em pass1_banded)"
 em_b1=$(pf em b1) em_b2=$(pf em b2) em_16=$(($(pf em b1_16) + $(pf em b2_16))) em_reused=$(pf em reused)
 
-run em.mx0 em 4 --meth -- BWA3_RESCUE_PRUNE_METH_X86=0
-same em.full em.mx0
-if [ "$x86" = 1 ]; then
-    want "EM-seq with BWA3_RESCUE_PRUNE_METH_X86=0 filtered jobs on x86" eq0 "$(pf em.mx0 jobs)"
-    want "EM-seq with BWA3_RESCUE_PRUNE_METH_X86=0 banded no pass-1 job on x86" gt0 "$(bf em.mx0 pass1_banded)"
-else
-    want "EM-seq with BWA3_RESCUE_PRUNE_METH_X86=0 filtered no job on aarch64, which ignores it" gt0 "$(pf em.mx0 jobs)"
-fi
+# x86 --meth pruning off: set to 0 (mx0), and empty, which reads as unset and takes the default (mxd).
+for sfx in mx0 mxd; do
+    val=0
+    what="BWA3_RESCUE_PRUNE_METH_X86=0"
+    if [ "$sfx" = mxd ]; then
+        val=""
+        what="BWA3_RESCUE_PRUNE_METH_X86 unset"
+    fi
+    run "em.$sfx" em 4 --meth -- BWA3_RESCUE_PRUNE_METH_X86="$val"
+    same em.full "em.$sfx"
+    if [ "$x86" = 1 ]; then
+        want "EM-seq with $what filtered jobs on x86" eq0 "$(pf "em.$sfx" jobs)"
+        want "EM-seq with $what banded no pass-1 job on x86" gt0 "$(bf "em.$sfx" pass1_banded)"
+    else
+        want "EM-seq with $what filtered no job on aarch64, which ignores it" gt0 "$(pf "em.$sfx" jobs)"
+    fi
+done
 
 run em.bm0 em 4 --meth -- BWA3_RESCUE_BAND_METH=0
 same em.full em.bm0
@@ -417,14 +432,23 @@ run tp.band tp 4 --meth=taps -- BWA3_RESCUE_BAND_COST=100000000
 same tp.full tp.band
 want "TAPS with every bandable hull banded banded no parent" gt0 "$(bf tp.band banded_parents)"
 
-run tp.mx0 tp 4 --meth=taps -- BWA3_RESCUE_PRUNE_METH_X86=0
-same tp.full tp.mx0
-if [ "$x86" = 1 ]; then
-    want "TAPS with BWA3_RESCUE_PRUNE_METH_X86=0 filtered jobs on x86" eq0 "$(pf tp.mx0 jobs)"
-    want "TAPS with BWA3_RESCUE_PRUNE_METH_X86=0 banded no pass-1 job on x86" gt0 "$(bf tp.mx0 pass1_banded)"
-else
-    want "TAPS with BWA3_RESCUE_PRUNE_METH_X86=0 filtered no job on aarch64, which ignores it" gt0 "$(pf tp.mx0 jobs)"
-fi
+# x86 --meth pruning off: set to 0 (mx0), and empty, which reads as unset and takes the default (mxd).
+for sfx in mx0 mxd; do
+    val=0
+    what="BWA3_RESCUE_PRUNE_METH_X86=0"
+    if [ "$sfx" = mxd ]; then
+        val=""
+        what="BWA3_RESCUE_PRUNE_METH_X86 unset"
+    fi
+    run "tp.$sfx" tp 4 --meth=taps -- BWA3_RESCUE_PRUNE_METH_X86="$val"
+    same tp.full "tp.$sfx"
+    if [ "$x86" = 1 ]; then
+        want "TAPS with $what filtered jobs on x86" eq0 "$(pf "tp.$sfx" jobs)"
+        want "TAPS with $what banded no pass-1 job on x86" gt0 "$(bf "tp.$sfx" pass1_banded)"
+    else
+        want "TAPS with $what filtered no job on aarch64, which ignores it" gt0 "$(pf "tp.$sfx" jobs)"
+    fi
+done
 
 run tp.bm0 tp 4 --meth=taps -- BWA3_RESCUE_BAND_METH=0
 same tp.full tp.bm0

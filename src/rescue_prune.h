@@ -526,15 +526,21 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
  * letters leaves little to prune (EM-seq panel, 5 M pairs: genomic -9.0 %, collapsed -B 4 -10.1 %;
  * TAPS -0.1 %), while the relation keeps 72 % of TAPS rescue rows where converted copies keep 96 %
  * and pays with banding (TAPS, 1 M pairs, prune + band vs neither: neutral -3.8 %, genomic -4.2 %).
- * On x86 --meth where its filter fits (meth_fits, as on aarch64) and the SIMD filter runs, unless
- * BWA3_RESCUE_PRUNE_METH_X86=0, at any seed length (the AVX-512BW seed-length gate below was
- * measured on runs without --meth and does not apply). The x86 --meth figures: EM-seq, 5.18 M
- * pairs on hg38, genomic scoring, -t 16, CPU (user + sys), prune on vs off, same binary, 2-3 reps:
- * Zen 3 AVX2 -3.8 %, Zen 4 AVX-512BW -2.9 %, Zen 4 forced AVX2 -2.4 %, Sapphire Rapids AVX-512BW
- * -1.2 %. Earlier x86 --meth runs, measured before the later AVX2 and AVX-512BW kswv changes,
- * gained nothing (Zen 5, EM-seq genomic +0.1 %, collapsed -B 4 +1.6 %, TAPS +5.0 %; the relation
- * filter, single thread over 5.57 M TAPS rescue jobs, cost 8.0 s to save about 5 thread-s of kswv)
- * and kept x86 --meth unpruned until then. Without --meth, x86 prunes only where the SIMD filter runs
+ * On x86 --meth only with BWA3_RESCUE_PRUNE_METH_X86=1 (default 0), then where its filter fits
+ * (meth_fits, as on aarch64) and the SIMD filter runs, at any seed length (the AVX-512BW
+ * seed-length gate below was measured on runs without --meth and does not apply). It is off by
+ * default because it did not pay across hosts and inputs: -t 16, CPU (user + sys), prune on vs
+ * off, same binary, 4 interleaved reps, output identical. EM-seq, 5.18 M pairs on hg38, genomic
+ * scoring: Zen 3 AVX2 -2.0 %, Zen 4 AVX-512BW -0.5 % and forced AVX2 -1.7 % (both within noise),
+ * Sapphire Rapids AVX-512BW +0.2 %, Zen 5 AVX-512BW +5.0 %. Simulated EM-seq, 2 M pairs on chr21:
+ * +3.8 to +6.8 % on every one of those hosts; the same reads as TAPS under the relation: +5.3 to
+ * +9.5 %. Per stage (thread-s, Sapphire Rapids, hg38 EM-seq): the filter costs 75 to save 80 of
+ * pass-0 kswv, and pass 1 moves from 3 banded to 10 unbanded (rescue_band_meth_on); on Zen 5 the
+ * filter costs 32 to save 19. On the chr21 reads 99 % of the jobs are over the hit gate and keep
+ * the full window. Earlier x86 --meth runs, measured before the later AVX2 and AVX-512BW kswv
+ * changes, gained nothing either (Zen 5, EM-seq genomic +0.1 %, collapsed -B 4 +1.6 %, TAPS
+ * +5.0 %; the relation filter, single thread over 5.57 M TAPS rescue jobs, cost 8.0 s to save
+ * about 5 thread-s of kswv). Without --meth, x86 prunes only where the SIMD filter runs
  * (simd_ok: K = 5 to 8, a <= 16): the scalar filter costs more than it
  * saves against the cheaper x86 kswv (Zen 5 AVX-512, prune on vs off, scalar-filtered: -O 8 -E 2 +13.3 / +4.7 %, -x intractg
  * +14.6 / +4.9 %), while the SIMD filter at those scorings wins or breaks even (Zen 3 AVX2: -O 8

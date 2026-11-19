@@ -89,7 +89,8 @@
 # uses on converted copies), the collapsed scoring at its own -B 2 and
 # --meth=taps at the collapsed scoring, must match their references too:
 # filtered jobs at the -B 4 and -B 6 legs, on aarch64 and on x86 alike (x86
-# --meth pruning, BWA3_RESCUE_PRUNE_METH_X86, is on by default), with proven
+# --meth pruning, BWA3_RESCUE_PRUNE_METH_X86, is off by default, and this
+# script exports it as 1 for every leg), with proven
 # failures and narrowed windows over those legs, and none at the -B 2 collapsed
 # ones (refused); and banded pass-1 jobs exactly where a leg does not prune
 # (--meth bands with the group's matrix only where it does not prune on
@@ -103,9 +104,9 @@
 # 7-mers the relation uses (kmer_jobs), and --meth=taps --meth-scoring
 # collapsed -B 4 with no filtered job: the lemma admits it, and only the
 # relation's matrix guard keeps it off. Every --meth leg that prunes runs again
-# with BWA3_RESCUE_PRUNE_METH_X86=0, which must match its reference too and, on
-# x86, filter nothing and band pass 1 (the path x86 --meth took before; aarch64
-# ignores the knob). The --meth levers at their other values must match the
+# with BWA3_RESCUE_PRUNE_METH_X86=0 and with it empty (unset, x86's default),
+# which must match its reference too and, on x86, filter nothing and band pass
+# 1 (x86's default --meth path; aarch64 ignores the knob). The --meth levers at their other values must match the
 # same references: on EM-seq BWA3_RESCUE_BAND_METH=2 (banded parents) and 0
 # (filtered, nothing banded), BWA3_RESCUE_PRUNE_REL=2 (narrowed windows),
 # BWA3_RESCUE_REPEAT=0 (no job answered from a repeat) and
@@ -348,6 +349,11 @@ REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RE
     BWA3_RESCUE_LAZYQE=0 BWA3_RESCUE_SCORE2_BITS=0 BWA3_RESCUE_PADCOLS=0
     BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0)
 
+# x86 --meth pruning is off by default (BWA3_RESCUE_PRUNE_METH_X86, which aarch64 ignores). Every
+# leg below runs with it on, so the --meth legs prune on x86 as they do on aarch64; the legs that
+# set it to 0, or to the empty string (unset: the default), check the unpruned x86 path.
+export BWA3_RESCUE_PRUNE_METH_X86=1
+
 # The one-band legs (aarch64; BWA3_RESCUE_BAND_SINGLE): a hit gate of 1 leaves most windows FULL,
 # and the N-free ones run as one band; a cost gate of 1 declines every hull, which then runs as one
 # band. single0 is the cost-gate-1 leg with the routing off (every declined hull on kswv).
@@ -437,12 +443,12 @@ check_scoring() { # $1 = label, $2 = expectation, rest = mem options
     # Expectation: simd (prunes wherever the SIMD filter runs), simdk (the same, with K-mers longer
     # than 5, which every leg whose scoring admits only 5 must not use), simd16 (the same,
     # with every rescue job on the 16-bit kernels, which prune but never band), none (never prunes), meth
-    # (--meth on converted copies, prunes wherever the SIMD filter runs, x86 included), methk (the
+    # (--meth on converted copies, prunes wherever the SIMD filter runs, on x86 through the export above), methk (the
     # same, with K-mers longer than 5), methnone (--meth, never prunes), methrel (--meth=taps on the
     # unconverted pairs: prunes under the relation and bands both passes), methrelk (the same, with
     # K-mers longer than 5), methrelc (the same on the converted pairs, where the relation meets its
     # conversion cells). Every --meth leg that prunes runs again with BWA3_RESCUE_PRUNE_METH_X86=0
-    # (check_meth_x86_off).
+    # and with it unset (check_meth_x86_off).
     local label="$1" where="$2" stem st sj sb1 sb2 skm sj16 sb1_16 sb2_16 bst sp1 bp prunes legs leg
     shift 2
     stem="$(sc_stem "$label")"
@@ -529,34 +535,43 @@ check_scoring() { # $1 = label, $2 = expectation, rest = mem options
     fi
     sc_note="$sc_note; $label: jobs=${sj:-0} b1=${sb1:-0} b2=${sb2:-0} kmer_jobs=${skm:-0} pass1_banded=${sp1:-0}"
 }
-# A pruning --meth leg of check_scoring ($1 = its stem, $2 = its label) with x86 --meth pruning off
-# (BWA3_RESCUE_PRUNE_METH_X86=0), under the caller's MEM_OPTS and FQS: it must match the leg's
-# reference. On x86 it must filter nothing and band pass 1, the unpruned --meth path
+# A pruning --meth leg of check_scoring ($1 = its stem, $2 = its label) with x86 --meth pruning off,
+# both ways: BWA3_RESCUE_PRUNE_METH_X86=0 (stem .mx0) and empty, which reads as unset and so takes
+# the default (stem .mxd), under the caller's MEM_OPTS and FQS. Each must match the leg's
+# reference. On x86 each must filter nothing and band pass 1, the unpruned --meth path
 # (rescue_band_meth_on: --meth bands where it does not prune); aarch64 ignores the knob, so there it
 # prunes as the default leg does.
 meth_b1=0
 meth_b2=0
 check_meth_x86_off() {
-    local stem="$1" label="$2" st sj bst sp1
-    run_leg 4 "$stem.mx0" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_PRUNE_METH_X86=0
-    if ! cmp -s "$stem.full.sam" "$stem.mx0.sam"; then
-        echo "FAIL: rescue leg $label with BWA3_RESCUE_PRUNE_METH_X86=0 differs from the reference at $label (-t 4):" >&2
-        diff "$stem.full.sam" "$stem.mx0.sam" | head -20 >&2 || true
-        exit 1
-    fi
-    st="$(grep '^\[RESCUE_PRUNE\]' "$stem.mx0.err" || true)"
-    bst="$(grep '^\[RESCUE_BAND\]' "$stem.mx0.err" || true)"
-    sj=$(stat_field "$st" jobs)
-    sp1=$(stat_field "$bst" pass1_banded)
-    if [ "$has_simd" = 1 ]; then
-        if [ "$floor" = neon ]; then
-            [ "${sj:-0}" -gt 0 ] || fail "$label with BWA3_RESCUE_PRUNE_METH_X86=0 filtered no job on aarch64, which ignores it: $st"
-        else
-            [ "${sj:-0}" -eq 0 ] || fail "$label with BWA3_RESCUE_PRUNE_METH_X86=0 filtered jobs on x86: $st"
-            [ "${sp1:-0}" -gt 0 ] || fail "$label with BWA3_RESCUE_PRUNE_METH_X86=0 banded no pass-1 job on x86: $bst"
+    local stem="$1" label="$2" st sj bst sp1 sfx val what
+    for sfx in mx0 mxd; do
+        val=0
+        what="BWA3_RESCUE_PRUNE_METH_X86=0"
+        if [ "$sfx" = mxd ]; then
+            val=""
+            what="BWA3_RESCUE_PRUNE_METH_X86 unset"
         fi
-    fi
-    sc_note="$sc_note; $label PRUNE_METH_X86=0: jobs=${sj:-0} pass1_banded=${sp1:-0}"
+        run_leg 4 "$stem.$sfx" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_PRUNE_METH_X86="$val"
+        if ! cmp -s "$stem.full.sam" "$stem.$sfx.sam"; then
+            echo "FAIL: rescue leg $label with $what differs from the reference at $label (-t 4):" >&2
+            diff "$stem.full.sam" "$stem.$sfx.sam" | head -20 >&2 || true
+            exit 1
+        fi
+        st="$(grep '^\[RESCUE_PRUNE\]' "$stem.$sfx.err" || true)"
+        bst="$(grep '^\[RESCUE_BAND\]' "$stem.$sfx.err" || true)"
+        sj=$(stat_field "$st" jobs)
+        sp1=$(stat_field "$bst" pass1_banded)
+        if [ "$has_simd" = 1 ]; then
+            if [ "$floor" = neon ]; then
+                [ "${sj:-0}" -gt 0 ] || fail "$label with $what filtered no job on aarch64, which ignores it: $st"
+            else
+                [ "${sj:-0}" -eq 0 ] || fail "$label with $what filtered jobs on x86: $st"
+                [ "${sp1:-0}" -gt 0 ] || fail "$label with $what banded no pass-1 job on x86: $bst"
+            fi
+        fi
+        sc_note="$sc_note; $label $what: jobs=${sj:-0} pass1_banded=${sp1:-0}"
+    done
 }
 check_scoring "-B 6" simdk -B 6
 check_scoring "-x intractg" simdk -x intractg
@@ -626,7 +641,7 @@ sc_note="$sc_note; --meth converted-copy legs: b1=$meth_b1 b2=$meth_b2"
 # from a repeat and BWA3_RESCUE_PRUNE_MAX_HITS=100000 opens the hit gate; on TAPS
 # BWA3_RESCUE_BAND_METH=0 prunes without banding, 2 bands parents (as the relation's default
 # does) and BWA3_RESCUE_PRUNE_REL=0 falls back to converted copies, which TAPS's cost gate then
-# refuses. Wherever the SIMD filter runs, x86 included (BWA3_RESCUE_PRUNE_METH_X86).
+# refuses. Wherever the SIMD filter runs, x86 included (BWA3_RESCUE_PRUNE_METH_X86=1, exported above).
 lever_note=""
 check_lever() { # $1 = reference stem, $2 = label, $3 = read set (m or r), $4 = expectation, rest = env
     local ref="$1" label="$2" rs="$3" want="$4" stem st sj sb2 sre bst sp1 bp
@@ -689,7 +704,7 @@ sc_note="$sc_note$lever_note"
 
 # --meth at -k 25, against a reference at the same options: the AVX-512BW seed-length gate
 # (rescue_prune_cost_ok) applies only without --meth, so --meth prunes there at every SIMD tier, the
-# AVX-512BW one included (on x86 while BWA3_RESCUE_PRUNE_METH_X86 is on, the default).
+# AVX-512BW one included (on x86 with BWA3_RESCUE_PRUNE_METH_X86=1, exported above).
 check_meth_k25() { # $1 = label, $2 = read set (m or r), rest = mem options
     local label="$1" rs="$2" stem st sj
     shift 2
@@ -793,7 +808,7 @@ if [ -n "${RESCUE_TIERS:-}" ]; then
             run_leg "$t" "full.$tier.t$t" BWAMEM3_FORCE_TIER="$tier" "${REF_ENV[@]}"
             run_leg "$t" "prune.$tier.t$t" BWAMEM3_FORCE_TIER="$tier"
             run_leg "$t" "rp1.$tier.t$t" BWAMEM3_FORCE_TIER="$tier" BWA3_RESCUE_ROWPAIR=1
-            # --meth (x86 pruning on by default): the EM-seq and TAPS default legs, and TAPS with
+            # --meth (x86 pruning on through the export above): the EM-seq and TAPS default legs, and TAPS with
             # every bandable hull banded (pass 0 under the relation), against their unforced references.
             if [ "$t" = 4 ]; then
                 run_meth_leg sc___meth_genomic m 4 "meth_em.$tier" BWAMEM3_FORCE_TIER="$tier"

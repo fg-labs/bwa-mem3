@@ -651,20 +651,22 @@ static bool rescue_meth_rel(const mem_opt_t *opt)
            && rescue_meth_rel_matrix_ok(opt->mat_ob, 0, opt->a, opt->b);
 }
 
-/* x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86, default 1): 0 keeps x86 --meth on the unpruned
- * rescue path it took before, 1 lets it prune where the filter fits (rescue_prune_cost_ok). It
- * couples more than the filter: with pruning on, an EM-seq run on converted copies stops banding
- * (rescue_band_meth_on), a relation run bands its pruned parents at pass 0 (band_parents), the
- * OT / OB groups are length-sorted (meth_sort) and the hit gate is the unbanded one where parents
- * are not banded (rescue_prune_max_hits). Every one of those chooses between exact paths. A value
- * other than 0 or 1 is reported and the default used. Read once; aarch64 does not read it. */
+/* x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86, default 0): 0 keeps x86 --meth on the unpruned
+ * rescue path, 1 lets it prune where the filter fits (rescue_prune_cost_ok). Off by default: on
+ * vs off on the same binary it did not pay across hosts and inputs (figures in the
+ * rescue_prune_cost_ok comment). It couples more than the filter: with pruning on, an EM-seq run
+ * on converted copies stops banding (rescue_band_meth_on), a relation run bands its pruned parents
+ * at pass 0 (band_parents), the OT / OB groups are length-sorted (meth_sort) and the hit gate is
+ * the unbanded one where parents are not banded (rescue_prune_max_hits). Every one of those
+ * chooses between exact paths. A value other than 0 or 1 is reported and the default used. Read
+ * once; aarch64 does not read it. */
 static bool rescue_prune_meth_x86()
 {
     static const bool on = [] {
-        const int v = rescue_env_int("BWA3_RESCUE_PRUNE_METH_X86", 1);
+        const int v = rescue_env_int("BWA3_RESCUE_PRUNE_METH_X86", 0);
         if (v > 1) {
-            fprintf(stderr, "ERROR: BWA3_RESCUE_PRUNE_METH_X86=%d is not 0 or 1; using 1.\n", v);
-            return true;
+            fprintf(stderr, "ERROR: BWA3_RESCUE_PRUNE_METH_X86=%d is not 0 or 1; using 0.\n", v);
+            return false;
         }
         return v != 0;
     }();
