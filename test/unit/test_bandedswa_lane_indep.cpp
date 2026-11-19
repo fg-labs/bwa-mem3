@@ -792,7 +792,9 @@ TEST_CASE("bandedSWA tier call: dedup's in-place layout keeps every pair whole"
 /// only in h0, in the query length or in the target length. Each job is repeated four times,
 /// interleaved. With dedup on, the kernel must see each distinct job exactly once (near-equal
 /// jobs are not merged, true repeats are), and every pair must come back with its own scalar
-/// result, through every tier call.
+/// result, through every tier call. The real fingerprint covers every byte, so it alone would
+/// already tell these jobs apart; a third pass gives every pair one fingerprint (a forced
+/// collision), where only the byte compare can keep them apart and merge the repeats.
 TEST_CASE("bandedSWA tier call: dedup keeps jobs apart that differ only in the middle"
           * doctest::test_suite("unit/bandedswa")) {
     const ExtScoring sc = scoring(1, 4, 6, 1, 6, 1, 100, 5, false);
@@ -858,8 +860,16 @@ TEST_CASE("bandedSWA tier call: dedup keeps jobs apart that differ only in the m
     std::vector<const ExtPair *> batch;
     for (int q = 0; q < n; q++) batch.push_back(&pool[job_of[q]]);
     long checked = 0;
-    for (const char *dedup : {"off", "on"}) {
-        const bwa_tests::ScopedDedupMode dedup_mode(dedup);
+    /* collide: every pair gets one fingerprint (bsw_dedup_set_fingerprint_override), so the
+     * byte compare alone must keep the near-equal jobs apart and merge the true repeats. */
+    struct ScopedFingerprintCollision {
+        explicit ScopedFingerprintCollision(bool on) { bsw_dedup_set_fingerprint_override(on, 0x5EEDull); }
+        ~ScopedFingerprintCollision() { bsw_dedup_set_fingerprint_override(false, 0); }
+    };
+    for (const char *dedup : {"off", "on", "on-collide"}) {
+        const bool collide = std::string(dedup) == "on-collide";
+        const bwa_tests::ScopedDedupMode dedup_mode(collide ? "on" : dedup);
+        const ScopedFingerprintCollision collision(collide);
         for (BswExtCall tier : {BSW_EXT_CALL_8, BSW_EXT_CALL_16, BSW_EXT_CALL_SCALAR}) {
             for (const Kernel &k : kernels) {
                 INFO("kernel " << k.name << " dedup=" << std::string(dedup) << " tier=" << (int)tier);
@@ -870,7 +880,7 @@ TEST_CASE("bandedSWA tier call: dedup keeps jobs apart that differ only in the m
                 bsw_extend_tier_call(tier, &bsw, b.sp.data(), b.ref.data(), b.qer.data(), n, w,
                                      scratch.data(), hist.data());
                 CHECK(bsw.calls == 1);
-                CHECK(bsw.scored == (std::string(dedup) == "on" ? (long)distinct : (long)n));
+                CHECK(bsw.scored == (std::string(dedup) == "off" ? (long)n : (long)distinct));
                 std::vector<char> seen(n, 0);
                 int bad = 0;
                 for (int s = 0; s < n; s++) {

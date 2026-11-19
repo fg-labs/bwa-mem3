@@ -1094,6 +1094,11 @@ enum { BSW_EXT_CALL_8_MAX_W = 124 };   /* the 8-bit tier's widest band; past it 
 void bsw_extend_tier_call(BswExtCall tier, IBandedPairWiseSW *bsw, SeqPair *pa, uint8_t *ref,
                           uint8_t *qer, int n, int32_t w, SeqPair *sort_scratch, int32_t *hist);
 
+/* Test seam for test/unit/test_bandedswa_lane_indep.cpp; the aligner never calls it. on: the
+ * extension dedup gives every pair of a batch the fingerprint fp instead of its own, so every
+ * pair collides with every other and only the byte compare can keep distinct jobs apart;
+ * off: the real fingerprint. Not for concurrent use with extension calls. */
+void bsw_dedup_set_fingerprint_override(bool on, uint64_t fp);
 /* The extension dedup's job fingerprint (lengths, h0 and every byte of both sequences), as
  * the dedup wrapper computes it. Exposed for test/unit/test_bandedswa_lane_indep.cpp; not
  * called by the aligner. */

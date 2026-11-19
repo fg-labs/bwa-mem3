@@ -47,7 +47,6 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kvec.h"          /* kvec_t/kv_push/kv_resize used directly below */
 #include "grow_capacity.h" /* shared geometric-growth policy for scratch buffers */
 #include "pdqsort_wrap.h"
-#include "robin_hood.h"    /* per-batch DP-job dedup: missidx candidate map */
 #include <inttypes.h>      /* PRId64 for int64_t fprintf format strings */
 #include <errno.h>         /* errno/ERANGE: full-string parse of the dedup env knobs */
 #include <strings.h>       /* strcasecmp in mem_opt_parse_meth_tags */
@@ -7761,6 +7760,16 @@ static inline uint64_t bsw_job_hash(const uint8_t *s1, int len1,
                    bsw_fp_fold(h ^ BSW_FP_S1, s1, len1) ^ BSW_FP_S2);
 }
 
+/* Test seam (bwamem.h, bsw_dedup_set_fingerprint_override): when on, the dedup wrapper gives
+ * every pair of a batch this one fingerprint. Off in the aligner, which never sets it. */
+static bool g_bsw_fp_override_on = false;
+static uint64_t g_bsw_fp_override = 0;
+void bsw_dedup_set_fingerprint_override(bool on, uint64_t fp)
+{
+    g_bsw_fp_override_on = on;
+    g_bsw_fp_override = fp;
+}
+
 /* Test seam (bwamem.h): the fingerprint above. Not called by the aligner. */
 uint64_t bsw_job_fingerprint(const uint8_t *target, int len1, const uint8_t *query, int len2, int h0)
 {
@@ -7903,6 +7912,49 @@ struct BswExtTimer {
     }
 };
 
+/* The dedup's per-batch fingerprint table: open addressing, linear probe, at
+ * most half full (capacity the power of two >= 2n, at least 16). A slot holds a
+ * fingerprint and the latest group with it (the head of that fingerprint's
+ * chain; next_grp links the older ones). Slots are stamped with the call's
+ * generation, so a slot from an earlier call reads as empty and the table is
+ * not cleared per call; it is zeroed only when it grows or the 32-bit stamp
+ * wraps. The table is per thread and only grows (16 B per slot).
+ *
+ * The grouping pass hints the slot of the pair BSW_DEDUP_TABLE_PF_AHEAD ahead
+ * (the fingerprints are computed in a pass of their own first), so the probe,
+ * a random access into a table of up to 64 B per pair, rarely waits on memory. */
+static constexpr int BSW_DEDUP_TABLE_PF_AHEAD = 16;
+struct BswDedupSlot { uint64_t fp; int32_t head; uint32_t gen; };
+static_assert(sizeof(BswDedupSlot) == 16, "BswDedupSlot: one slot, 16 bytes");
+struct BswDedupTable {
+    std::vector<BswDedupSlot> slots;
+    size_t   mask = 0;
+    uint32_t gen  = 0;
+    void begin(int n) {
+        size_t cap = 16;
+        while (cap < 2 * (size_t)n) cap <<= 1;
+        if (slots.size() < cap) {
+            slots.assign(cap, BswDedupSlot{0, -1, 0});   /* gen 0 is never a live stamp */
+        }
+        mask = cap - 1;
+        if (++gen == 0) {                                /* stamp wrapped: clear once */
+            for (BswDedupSlot &e : slots) e.gen = 0;
+            gen = 1;
+        }
+    }
+    size_t home(uint64_t fp) const { return (size_t)((fp * 0x9E3779B97F4A7C15ULL) >> 32) & mask; }
+    void prefetch(uint64_t fp) const { __builtin_prefetch(&slots[home(fp)], 1, 3); }
+    /* The slot holding fp, or the empty slot where it goes, claimed for fp with
+     * head -1. The table is at most half full, so the probe ends. */
+    BswDedupSlot &find(uint64_t fp) {
+        size_t at = home(fp);
+        while (slots[at].gen == gen && slots[at].fp != fp) at = (at + 1) & mask;
+        BswDedupSlot &e = slots[at];
+        if (e.gen != gen) { e.fp = fp; e.head = -1; e.gen = gen; }
+        return e;
+    }
+};
+
 /* Dedup wrapper over bsw_score_batch: score each distinct (seq1,seq2,h0) job
  * once within this batch and copy its result to the repeats. Byte-identical to
  * scoring all n: every candidate sharing a fingerprint is byte-verified
@@ -7910,9 +7962,10 @@ struct BswExtTimer {
  * collision can only cost an extra memcmp, never a wrong or lost dedup.
  *
  * The distinct jobs are scored in place, in pa itself, with no copy of them.
- * A first pass fingerprints each pair and assigns it a group (the first
+ * A first pass fingerprints each pair; a second looks each fingerprint up in a
+ * per-thread open table (BswDedupTable) and assigns the pair a group (the first
  * occurrence of a job is its group's representative). A batch with no repeat
- * (m == n) is then scored as is, exactly as with dedup off. Otherwise a second
+ * (m == n) is then scored as is, exactly as with dedup off. Otherwise a third
  * pass partitions pa into [repeats | reps] by swapping each rep found in
  * pa[0, nd) with a repeat found in pa[nd, n) (nd = n - m repeats; at most nd
  * swaps, none for the reps already in place). The kernel scores the m reps at
@@ -7961,46 +8014,59 @@ static inline void bsw_tier_kernel(BswMethTier tier, IBandedPairWiseSW *bsw,
 
     static thread_local std::vector<int> grp;       /* per pair: its group */
     static thread_local std::vector<int> rep_of;    /* per group: its rep's index in pa (pass 1) */
-    static thread_local std::vector<int> next_grp;  /* per group: next group (1-based) on its fingerprint chain, 0 = end (intrusive bucket) */
+    static thread_local std::vector<int> next_grp;  /* per group: the previous group with its fingerprint, -1 = none */
     static thread_local std::vector<int> slot_of;   /* per group: the slot its scored rep landed in */
-    static thread_local robin_hood::unordered_flat_map<uint64_t,int> missidx; /* content hash -> head group of the chain (this batch) */
+    static thread_local std::vector<uint64_t> fps;  /* per pair: its fingerprint */
+    static thread_local BswDedupTable tab;
 
     grp.resize((size_t)n);   /* every entry is written below */
+    fps.resize((size_t)n);
     rep_of.clear();
     next_grp.clear();
-    missidx.clear();
 
-    int64_t n_cand = 0;   /* chain candidates byte-compared, for BWAMEM3_DEDUP_STATS */
+    /* Pass 0: fingerprint every pair, so the grouping pass can hint the table
+     * slot of a pair BSW_DEDUP_TABLE_PF_AHEAD pairs ahead. */
     for (int i = 0; i < n; i++) {
         ext_prefetch_job_ahead(pa, i, n, ref, qer);
-        const uint8_t *s1 = ref + pa[i].idr; const int len1 = pa[i].len1;
-        const uint8_t *s2 = qer + pa[i].idq; const int len2 = pa[i].len2;
-        const int      h0 = pa[i].h0;
+        const int len1 = pa[i].len1, len2 = pa[i].len2;
         if (net_measure) {
             const int64_t cells = (int64_t)len2 * ((int64_t)len1 < net_band ? (int64_t)len1 : net_band);
             net_total_cells += cells;
         }
-        const uint64_t hv = bsw_job_hash(s1, len1, s2, len2, h0);
+        fps[i] = bsw_job_hash(ref + pa[i].idr, len1, qer + pa[i].idq, len2, pa[i].h0);
+    }
+    /* Test seam (bsw_dedup_set_fingerprint_override): one fingerprint for every pair, so the
+     * byte compare alone must keep distinct jobs apart. One load per batch when unset. */
+    if (g_bsw_fp_override_on) for (int i = 0; i < n; i++) fps[i] = g_bsw_fp_override;
+
+    tab.begin(n);
+    int64_t n_cand = 0;   /* chain candidates byte-compared, for BWAMEM3_DEDUP_STATS */
+    for (int i = 0; i < n; i++) {
+        if (i + BSW_DEDUP_TABLE_PF_AHEAD < n) tab.prefetch(fps[i + BSW_DEDUP_TABLE_PF_AHEAD]);
+        const uint8_t *s1 = ref + pa[i].idr; const int len1 = pa[i].len1;
+        const uint8_t *s2 = qer + pa[i].idq; const int len2 = pa[i].len2;
+        const int      h0 = pa[i].h0;
 
         /* Dedup against the distinct jobs already seen in THIS batch. Every
          * candidate sharing this fingerprint is byte-compared (walking the
          * intrusive chain), so a fingerprint collision costs an extra memcmp --
          * it never SPLITS a true group and loses the dedup, which a single-slot
-         * map would on collision. */
+         * map would on collision. Distinct groups never compare equal, so at
+         * most one candidate on a chain matches and the walk order is free. */
         int g = -1;
-        int &head = missidx[hv];        /* value-inits to 0 on a new key; groups are stored 1-based, 0 = empty chain */
-        for (int cand = head; cand > 0; cand = next_grp[cand - 1]) {
+        BswDedupSlot &slot = tab.find(fps[i]);   /* this fingerprint's slot; head -1 if new */
+        for (int cand = slot.head; cand >= 0; cand = next_grp[cand]) {
             n_cand++;
-            const SeqPair &rep = pa[rep_of[cand - 1]];
+            const SeqPair &rep = pa[rep_of[cand]];
             if (rep.len1 == len1 && rep.len2 == len2 && rep.h0 == h0
                 && memcmp(ref + rep.idr, s1, (size_t)len1) == 0
-                && memcmp(qer + rep.idq, s2, (size_t)len2) == 0) { g = cand - 1; break; }
+                && memcmp(qer + rep.idq, s2, (size_t)len2) == 0) { g = cand; break; }
         }
         if (g < 0) {
             g = (int)rep_of.size();
             rep_of.push_back(i);
-            next_grp.push_back(head);   /* prepend: new group's chain-next is the old head (0 = end) */
-            head = g + 1;               /* store 1-based so a fresh map slot (0) reads as "empty" */
+            next_grp.push_back(slot.head);   /* the new group's chain-next is the old head (-1 = end) */
+            slot.head = g;
         }
         grp[i] = g;
     }
