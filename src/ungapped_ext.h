@@ -15,15 +15,14 @@
 #include "macro.h"
 #include "utils.h"
 
-/* SIMD compatibility layer for ARM/x86 (same selection as bandedSWA.h). */
+/* The scan below uses NEON on arm64 and SSE4.1 (the x86 baseline) elsewhere. */
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
-    #include "simd_compat.h"
-#elif (__AVX512BW__ || __AVX2__)
-    #include <immintrin.h>
-    #include "x86_soa_pack.h"   /* x86_soa_tail16: the analyzer's < 16-base tail */
+    #include <arm_neon.h>
+    #define UNGAPPED_SCAN_NEON 1
 #else
-    #include <smmintrin.h>  // for SSE4.1
+    #include <smmintrin.h>  // SSE4.1
 #endif
+#include <string.h>
 
 // ungapped diagonal-extension analyzer.
 //
@@ -304,6 +303,142 @@ static inline int ungapped_walk_score_mis(const uint64_t *mis, int N, int h0, in
     return max_sc;
 }
 
+/* The analyzer's diagonal scan, 16 bases a step: the mismatch bitmask and its
+ * popcount, and whether any base is ambiguous.
+ *
+ * Writes mis[w] for every word w < ceil(N / 64) (the words holding a position < N),
+ * with bit j of the map set iff qs[j] != rs[j], and no bit set at or past N. Words
+ * from ceil(N / 64) on are not written; ungapped_walk_mis and its per-base form read
+ * none of them. Returns the number of mismatches in [0, N), or -1 if any base in
+ * [0, N) of either sequence is ambiguous (a code with a bit outside 0x03, which
+ * includes every code >= 128). Reads only [qs, qs + N) and [rs, rs + N).
+ * Precondition: 0 < N <= FP_N_MAX.
+ *
+ * Per 16-base block it costs two loads, an OR into one running vector for the
+ * ambiguity test (decided once, after the last block, instead of a reduction and a
+ * branch per block), and one compare-to-mask. The map is built a word at a time in
+ * a register, stored and counted once per 64 bases. The bases after the last whole
+ * block are one more 16-byte step: for N >= 16 the 16 bytes that end at N (every
+ * lane is a base in [0, N); the bases already scanned are shifted out of the mask),
+ * and below 16 two overlapping loads (ungapped_short_load). Every byte loaded lies
+ * in [0, N), so OR-ing whole vectors into the ambiguity test reads no byte past N.
+ * On NEON the mask is an AND with per-lane bit weights and three pairwise adds,
+ * not a movemask emulation (two horizontal adds each). */
+#if defined(UNGAPPED_SCAN_NEON)
+typedef uint8x16_t ungapped_vec;
+static inline ungapped_vec ungapped_vload(const uint8_t *p) { return vld1q_u8(p); }
+static inline ungapped_vec ungapped_vpair(uint64_t lo, uint64_t hi)
+{
+    return vcombine_u8(vcreate_u8(lo), vcreate_u8(hi));
+}
+static inline ungapped_vec ungapped_vzero(void) { return vdupq_n_u8(0); }
+static inline ungapped_vec ungapped_vor(ungapped_vec x, ungapped_vec y) { return vorrq_u8(x, y); }
+/* Bit k set iff byte k of q and r differ. */
+static inline unsigned ungapped_ne_mask(ungapped_vec q, ungapped_vec r)
+{
+    static const uint8_t kw[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t x = vbicq_u8(vld1q_u8(kw), vceqq_u8(q, r));   /* weight where q != r */
+    x = vpaddq_u8(x, x);
+    x = vpaddq_u8(x, x);
+    x = vpaddq_u8(x, x);   /* byte 0: lanes 0-7, byte 1: lanes 8-15 */
+    return vgetq_lane_u16(vreinterpretq_u16_u8(x), 0);
+}
+/* Some byte of v is >= 4. */
+static inline bool ungapped_any_ambig(ungapped_vec v) { return vmaxvq_u8(v) > 3; }
+#else
+typedef __m128i ungapped_vec;
+static inline ungapped_vec ungapped_vload(const uint8_t *p) { return _mm_loadu_si128((const __m128i *)p); }
+static inline ungapped_vec ungapped_vpair(uint64_t lo, uint64_t hi)
+{
+    return _mm_set_epi64x((long long)hi, (long long)lo);
+}
+static inline ungapped_vec ungapped_vzero(void) { return _mm_setzero_si128(); }
+static inline ungapped_vec ungapped_vor(ungapped_vec x, ungapped_vec y) { return _mm_or_si128(x, y); }
+static inline unsigned ungapped_ne_mask(ungapped_vec q, ungapped_vec r)
+{
+    return ~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(q, r)) & 0xFFFFu;
+}
+static inline bool ungapped_any_ambig(ungapped_vec v)
+{
+    return !_mm_testz_si128(v, _mm_set1_epi8((char)0xFC));
+}
+#endif
+
+/* A sequence of 1 <= N < 16 bases as two little-endian words: lo holds bytes [0, a)
+ * and hi bytes [N - a, N), a the largest power of two <= N (returned); the other
+ * bytes of each word are zero. Together they cover [0, N) and read nothing outside
+ * it. The short-sequence branch of x86_soa_tail16 (x86_soa_pack.h) loads the same
+ * way; keep the two in step. */
+static inline int ungapped_short_load(const uint8_t *s, int N, uint64_t *lo, uint64_t *hi)
+{
+    if (N >= 8) {
+        memcpy(lo, s, 8); memcpy(hi, s + N - 8, 8);
+        return 8;
+    }
+    if (N >= 4) {
+        uint32_t x, y; memcpy(&x, s, 4); memcpy(&y, s + N - 4, 4);
+        *lo = x; *hi = y;
+        return 4;
+    }
+    if (N >= 2) {
+        uint16_t x, y; memcpy(&x, s, 2); memcpy(&y, s + N - 2, 2);
+        *lo = x; *hi = y;
+        return 2;
+    }
+    *lo = *hi = s[0];
+    return 1;
+}
+
+static inline int ungapped_scan(const uint8_t *qs, const uint8_t *rs, int N, uint64_t *mis)
+{
+    ungapped_vec any;
+    uint64_t word;
+    int total = 0;
+    if (N < 16) {
+        /* Lanes [0, a) are positions [0, a), lanes [8, 8 + a) positions [N - a, N);
+         * the zero lanes compare equal and are not ambiguous. A position both halves
+         * hold sets the same bit twice. */
+        uint64_t qlo, qhi, rlo, rhi;
+        const int a = ungapped_short_load(qs, N, &qlo, &qhi);
+        ungapped_short_load(rs, N, &rlo, &rhi);
+        const ungapped_vec q = ungapped_vpair(qlo, qhi), r = ungapped_vpair(rlo, rhi);
+        any = ungapped_vor(q, r);
+        const unsigned m = ungapped_ne_mask(q, r);
+        word = (uint64_t)((m & 0xFFu) | ((m >> 8) << (N - a)));
+    } else {
+        any = ungapped_vzero();
+        word = 0;
+        int i = 0;
+        for (; i + 16 <= N; i += 16) {
+            const ungapped_vec q = ungapped_vload(qs + i), r = ungapped_vload(rs + i);
+            any = ungapped_vor(any, ungapped_vor(q, r));
+            /* i is 16-aligned, so (i & 63) is 0, 16, 32 or 48: the 16-bit mask lands
+             * inside one word, which is full after the block at 48. */
+            word |= (uint64_t)ungapped_ne_mask(q, r) << (i & 63);
+            if ((i & 63) == 48) {
+                mis[i >> 6] = word;
+                total += __builtin_popcountll(word);
+                word = 0;
+            }
+        }
+        if (i < N) {
+            /* r = N - i (1..15) bases left: the 16 bytes ending at N are positions
+             * [N - 16, N), so lane k is position i + k - (16 - r) and the mask's low
+             * 16 - r bits (positions already scanned) shift out. The tail stays in the
+             * word of position i (i & 63 <= 48 and r < 16). */
+            const ungapped_vec q = ungapped_vload(qs + N - 16), r = ungapped_vload(rs + N - 16);
+            any = ungapped_vor(any, ungapped_vor(q, r));
+            word |= (uint64_t)(ungapped_ne_mask(q, r) >> (16 - (N - i))) << (i & 63);
+        }
+    }
+    /* The last word is partial (and not yet stored) iff N is not a multiple of 64. */
+    if (N & 63) {
+        mis[N >> 6] = word;
+        total += __builtin_popcountll(word);
+    }
+    return ungapped_any_ambig(any) ? -1 : total;
+}
+
 /* ungapped_analyze plus the probe band: *out_probe_band is the band bound computed
  * exactly as the TIGHT branch computes tight_band, for every pair with the fast path on
  * (x_threshold >= 0), too many mismatches for a HIT (total_mis > x_threshold),
@@ -324,61 +459,11 @@ static inline int ungapped_analyze_pb(const uint8_t *qs, const uint8_t *rs, int 
     *out_probe_band = 0;
     if (N <= 0 || N > FP_N_MAX || x_threshold < 0) return FP_STATUS_FALLBACK;
 
-    const __m128i base_mask = _mm_set1_epi8(3);
-    uint64_t mis[FP_MIS_NWORDS] = {0};
-    int total_mis = 0;
-    int i = 0;
-    for (; i + 16 <= N; i += 16) {
-        __m128i qv = _mm_loadu_si128((const __m128i *)(qs + i));
-        __m128i rv = _mm_loadu_si128((const __m128i *)(rs + i));
-        // ACGT = 0..3; any higher bit marks ambiguity, including codes >= 128.
-        const __m128i hi = _mm_andnot_si128(base_mask, _mm_or_si128(qv, rv));
-        if ((unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(hi, _mm_setzero_si128())) != 0xFFFFu)
-            return FP_STATUS_FALLBACK;  // ambig: give up on both paths
-        __m128i eqv = _mm_cmpeq_epi8(qv, rv);
-        unsigned mism_mask = (~(unsigned)_mm_movemask_epi8(eqv)) & 0xFFFFu;
-        total_mis += __builtin_popcount(mism_mask);
-        /* i is 16-aligned, so (i & 63) in {0,16,32,48}: a 16-bit mask shifted
-         * by at most 48 fills bits [i&63, (i&63)+15] within a single word and
-         * never straddles a 64-bit boundary. */
-        mis[i >> 6] |= ((uint64_t)mism_mask) << (i & 63);
-    }
-#if defined(__AVX2__)
-    /* Tail (r = N - i, 1..15 bases) in one 16-byte step. x86_soa_tail16 puts
-     * positions [i, N) in bytes [0, r) without reading outside [qs, qs + N) or
-     * [rs, rs + N) (rs holds len1 >= N bases); bytes [r, 16) are unspecified,
-     * so both tests keep only the r valid lanes. The ambiguity test is the
-     * same as the full blocks and the #else branch's scalar one (any bit
-     * outside 0x03, including codes >= 128). As in the loop above, i is
-     * 16-aligned, so the mask lands within one bitmap word. */
-    if (i < N) {
-        const int r = N - i;
-        const unsigned valid = (1u << r) - 1u;
-        const __m128i qv = x86_soa_tail16(qs, N, i);
-        const __m128i rv = x86_soa_tail16(rs, N, i);
-        const __m128i hi = _mm_and_si128(_mm_or_si128(qv, rv), _mm_set1_epi8((char)0xFC));
-        const unsigned clean = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(hi, _mm_setzero_si128()));
-        if (~clean & valid) return FP_STATUS_FALLBACK;
-        const unsigned mism_mask = ~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(qv, rv)) & valid;
-        total_mis += __builtin_popcount(mism_mask);
-        mis[i >> 6] |= ((uint64_t)mism_mask) << (i & 63);
-    }
-#else
-    /* Tail (< 16 bases): branch-free. The per-base mismatch test is data
-     * dependent and mispredicted often as a branch; accumulate it, and the
-     * ambiguity test, arithmetically and decide once. Returning FALLBACK after
-     * the tail instead of at the first ambiguous base is equivalent: nothing
-     * observable is written before either return. */
-    unsigned tail_ambig = 0;
-    for (; i < N; i++) {
-        const unsigned qi = qs[i], ri = rs[i];
-        tail_ambig |= (qi | ri) & ~3u;            /* nonzero iff a code >= 4 */
-        const unsigned ne = (unsigned)(qi != ri);
-        total_mis += (int)ne;
-        mis[i >> 6] |= ((uint64_t)ne) << (i & 63);
-    }
-    if (tail_ambig) return FP_STATUS_FALLBACK;
-#endif
+    /* Every word ungapped_walk_mis reads (w < ceil(N / 64)) is written by the scan. An
+     * ambiguous base returns FALLBACK with nothing but the probe band (0) written. */
+    uint64_t mis[FP_MIS_NWORDS];
+    const int total_mis = ungapped_scan(qs, rs, N, mis);
+    if (total_mis < 0) return FP_STATUS_FALLBACK;  // ambig: give up on both paths
 
     if (total_mis > x_threshold) {
         // S in the band proof must be REALIZABLE by an actual offset-0 extension.
