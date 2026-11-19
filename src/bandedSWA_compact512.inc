@@ -347,9 +347,9 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
             __m512i nf_first512 = _mm512_set1_epi8(end - i);       /* see BSW8_NF_TRACK512 */
             __m512i nf_last512  = _mm512_set1_epi8(beg - 1 - i);
             /* the cell loops of smithWaterman512_8Impl, through its own macros */
-            for (j = beg; j < fast_lo; j++)   EXT13_CELL8_512_MASKED
-            for (j = fast_lo; j < fast_hi; j++) EXT13_CELL8_512_FAST
-            for (j = fast_hi; j < end; j++)   EXT13_CELL8_512_MASKED
+            EXT13_RUN8_512(beg, fast_lo, EXT13_CELL8_512_MASKED)
+            EXT13_RUN8_512(fast_lo, fast_hi, EXT13_CELL8_512_FAST)
+            EXT13_RUN8_512(fast_hi, end, EXT13_CELL8_512_MASKED)
             {
                 __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(head512, j512) | _mm512_cmpgt_epi8_mask(j512, tail512);
                 h10 = _mm512_mask_blend_epi8(cmp1, h10, hzero512);
