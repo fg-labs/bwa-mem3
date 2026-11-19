@@ -7,6 +7,10 @@
  * by zero (or drove an invalid negative staging size for a negative
  * max_occ) instead of getting a documented safe no-op.
  *
+ * It also passes two empty SMEMs at one row with no coordinate buffer: the
+ * second records a zero-length copy job, which the scatter must skip rather
+ * than hand memcpy a null pointer.
+ *
  * Usage: fmi_seed_api_guards_test <bwa-mem3 index prefix>
  *   e.g. fmi_seed_api_guards_test test/fixtures/phix.fa
  */
@@ -92,6 +96,24 @@ int main(int argc, char **argv) {
         for (int j = i + 1; j < 4; j++)
             expect(coords[i] != coords[j], "resolved SA coordinates must be pairwise distinct");
     expect(coords[4] == SENT, "exactly four coordinates must be staged -- no overrun");
+
+    // Two empty SMEMs at the same row resolve nothing, so a caller may pass no
+    // coordinate buffer. The second one's rows (none) lie inside the first's,
+    // which records a zero-length copy job in every --ks-dedup mode; the
+    // scatter must skip it rather than hand memcpy a null pointer (undefined
+    // behavior even at length 0; a -fsanitize=undefined build reports it where
+    // libc declares memcpy's pointers nonnull, as glibc does). The counts below
+    // are the visible contract; the null pointer itself is caught only by such
+    // a build.
+    SMEM empty[2];
+    for (int i = 0; i < 2; i++) {
+        empty[i].info = 0; empty[i].rid = 0; empty[i].m = 0; empty[i].n = 0;
+        empty[i].k = 3; empty[i].l = 0; empty[i].s = 0;
+    }
+    coord_count = 0; id = 0;
+    fmi_seed_sa_prefetch(h, empty, NULL, &coord_count, 2, 4, 0, &id);
+    expect(coord_count == 0, "empty SMEMs must resolve no coordinates");
+    expect(id == 0, "empty SMEMs must stage no buffer slots");
 
     fmi_seed_close(h);
     printf("PASS\n");
