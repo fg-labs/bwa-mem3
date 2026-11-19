@@ -28,6 +28,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+/* arm64 first: its builds define __SSSE3__ for sse2neon (Makefile). */
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define READ_PACK_NEON_ 1
+#elif (defined(__x86_64__) || defined(__i386__)) && defined(__SSSE3__)
+#include <tmmintrin.h>
+#define READ_PACK_SSSE3_ 1
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -64,6 +72,56 @@ static inline int read_pack_acgt(const char *src, size_t l, uint8_t *dst)
 	const uint8_t *s = (const uint8_t *)src;
 	unsigned bad = 0;
 	size_t i = 0, j = 0;
+	/* 16 bases at a time: a byte is valid when it equals one of the four
+	 * bases, and its code is a 16-entry lookup on its low nibble (A 1, C 3,
+	 * G 7, T 4 are distinct); invalid bytes get some code, but then the read
+	 * is refused. The codes are then folded four to a byte as the scalar loop
+	 * below does. */
+#if defined(READ_PACK_SSSE3_)
+	{
+		const __m128i bA = _mm_set1_epi8('A'), bC = _mm_set1_epi8('C');
+		const __m128i bG = _mm_set1_epi8('G'), bT = _mm_set1_epi8('T');
+		const __m128i lo = _mm_set1_epi8(0x0F);
+		const __m128i tbl = _mm_setr_epi8(0, 0, 0, 1, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0);
+		const __m128i m14 = _mm_set1_epi16(0x0401);      /* c0 + 4 c1 */
+		const __m128i m116 = _mm_set1_epi32(0x00100001); /* p0 + 16 p1 */
+		const __m128i gather = _mm_setr_epi8(0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+		__m128i ok = _mm_set1_epi8(-1);
+		for (; i + 16 <= l; i += 16, j += 4) {
+			const __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
+			const __m128i any = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, bA), _mm_cmpeq_epi8(v, bC)),
+			                                 _mm_or_si128(_mm_cmpeq_epi8(v, bG), _mm_cmpeq_epi8(v, bT)));
+			ok = _mm_and_si128(ok, any);
+			const __m128i c = _mm_shuffle_epi8(tbl, _mm_and_si128(v, lo));
+			const __m128i q = _mm_madd_epi16(_mm_maddubs_epi16(c, m14), m116);
+			const uint32_t w = (uint32_t)_mm_cvtsi128_si32(_mm_shuffle_epi8(q, gather));
+			memcpy(dst + j, &w, 4);
+		}
+		bad |= _mm_movemask_epi8(ok) == 0xFFFF ? 0u : 4u;
+	}
+#elif defined(READ_PACK_NEON_)
+	{
+		const uint8x16_t bA = vdupq_n_u8('A'), bC = vdupq_n_u8('C');
+		const uint8x16_t bG = vdupq_n_u8('G'), bT = vdupq_n_u8('T');
+		static const uint8_t tbl_[16] = {0, 0, 0, 1, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0};
+		const uint8x16_t tbl = vld1q_u8(tbl_);
+		uint8x16_t ok = vdupq_n_u8(0xFF);
+		for (; i + 16 <= l; i += 16, j += 4) {
+			const uint8x16_t v = vld1q_u8(s + i);
+			ok = vandq_u8(ok, vorrq_u8(vorrq_u8(vceqq_u8(v, bA), vceqq_u8(v, bC)),
+			                           vorrq_u8(vceqq_u8(v, bG), vceqq_u8(v, bT))));
+			const uint8x16_t c = vqtbl1q_u8(tbl, vandq_u8(v, vdupq_n_u8(0x0F)));
+			uint16x8_t h = vreinterpretq_u16_u8(c);
+			h = vandq_u16(vsraq_n_u16(h, h, 6), vdupq_n_u16(0x0F));    /* c0 | c1 << 2 */
+			uint32x4_t w = vreinterpretq_u32_u16(h);
+			w = vandq_u32(vsraq_n_u32(w, w, 12), vdupq_n_u32(0xFF));  /* p0 | p1 << 4 */
+			const uint8x8_t b = vmovn_u16(vcombine_u16(vmovn_u32(w), vmovn_u32(w)));
+			const uint32_t o = vget_lane_u32(vreinterpret_u32_u8(b), 0);
+			memcpy(dst + j, &o, 4);
+		}
+		bad |= vminvq_u8(ok) == 0xFF ? 0u : 4u;
+	}
+#endif
 	for (; i + 4 <= l; i += 4, ++j) {
 		const unsigned c0 = read_pack_code_[s[i]], c1 = read_pack_code_[s[i + 1]];
 		const unsigned c2 = read_pack_code_[s[i + 2]], c3 = read_pack_code_[s[i + 3]];
@@ -86,7 +144,41 @@ static inline int read_pack_acgt(const char *src, size_t l, uint8_t *dst)
 static inline void read_unpack_acgt(const uint8_t *src, size_t l, char *dst)
 {
 	const size_t n4 = l >> 2;
-	for (size_t j = 0; j < n4; ++j) memcpy(dst + 4 * j, read_pack_quad_[src[j]], 4);
+	size_t j = 0;
+	/* 16 bases at a time: copy each packed byte to four lanes, keep lane k's
+	 * two bits in place (mask 3 << 2k), and fold both nibbles into one index:
+	 * lanes 0 and 1 hold 0..3 or 0,4,8,12 in the low nibble, lanes 2 and 3 the
+	 * same in the high one, so one 16-entry lookup gives the base. */
+#if defined(READ_PACK_SSSE3_)
+	{
+		const __m128i spread = _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+		const __m128i keep = _mm_set1_epi32((int)0xC0300C03u);
+		const __m128i lo = _mm_set1_epi8(0x0F);
+		const __m128i tbl = _mm_setr_epi8('A', 'C', 'G', 'T', 'C', 0, 0, 0, 'G', 0, 0, 0, 'T', 0, 0, 0);
+		for (; j + 4 <= n4; j += 4) {
+			uint32_t w;
+			memcpy(&w, src + j, 4);
+			const __m128i x = _mm_and_si128(_mm_shuffle_epi8(_mm_cvtsi32_si128((int)w), spread), keep);
+			const __m128i idx = _mm_or_si128(_mm_and_si128(x, lo), _mm_and_si128(_mm_srli_epi16(x, 4), lo));
+			_mm_storeu_si128((__m128i *)(dst + 4 * j), _mm_shuffle_epi8(tbl, idx));
+		}
+	}
+#elif defined(READ_PACK_NEON_)
+	{
+		static const uint8_t spread_[16] = {0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3};
+		static const uint8_t tbl_[16] = {'A', 'C', 'G', 'T', 'C', 0, 0, 0, 'G', 0, 0, 0, 'T', 0, 0, 0};
+		const uint8x16_t spread = vld1q_u8(spread_), tbl = vld1q_u8(tbl_);
+		const uint8x16_t keep = vreinterpretq_u8_u32(vdupq_n_u32(0xC0300C03u));
+		for (; j + 4 <= n4; j += 4) {
+			uint32_t w;
+			memcpy(&w, src + j, 4);
+			const uint8x16_t x = vandq_u8(vqtbl1q_u8(vreinterpretq_u8_u32(vdupq_n_u32(w)), spread), keep);
+			const uint8x16_t idx = vorrq_u8(vandq_u8(x, vdupq_n_u8(0x0F)), vshrq_n_u8(x, 4));
+			vst1q_u8((uint8_t *)dst + 4 * j, vqtbl1q_u8(tbl, idx));
+		}
+	}
+#endif
+	for (; j < n4; ++j) memcpy(dst + 4 * j, read_pack_quad_[src[j]], 4);
 	for (size_t i = 4 * n4; i < l; ++i) dst[i] = read_pack_quad_[src[n4]][i - 4 * n4];
 	dst[l] = '\0';
 }

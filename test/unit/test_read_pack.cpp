@@ -52,6 +52,18 @@ std::vector<uint8_t> pack(const std::string &s, int *ok) {
     return p;
 }
 
+// Independent oracle for the documented layout (read_pack.h): base i in bits
+// 2*(i%4) of byte i/4, A=0 C=1 G=2 T=3, unused high bits zero. Scalar, one
+// base at a time, so it shares nothing with the vector paths it checks.
+std::vector<uint8_t> pack_oracle(const std::string &s) {
+    std::vector<uint8_t> p((s.size() + 3) / 4, 0);
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned code = s[i] == 'A' ? 0u : s[i] == 'C' ? 1u : s[i] == 'G' ? 2u : 3u;
+        p[i / 4] = (uint8_t)(p[i / 4] | (code << (2 * (i % 4))));
+    }
+    return p;
+}
+
 std::string unpack(const std::vector<uint8_t> &p, size_t l) {
     std::string out(l + 2, '#');
     read_unpack_acgt(p.data(), l, &out[0]);
@@ -71,6 +83,8 @@ TEST_CASE("read_pack: round trip at every length 0..200, equal bases <=> equal b
         CAPTURE(n);
         REQUIRE(ok == 1);
         CHECK(p.size() == (n + 3) / 4);
+        CHECK(p == pack_oracle(s));   // the bytes, not only the round trip
+        CHECK(unpack(pack_oracle(s), n) == s);
         CHECK(unpack(p, n) == s);
         // Unused high bits of the last byte are zero.
         if (n % 4) CHECK((p.back() >> (2 * (n % 4))) == 0);
@@ -109,6 +123,27 @@ TEST_CASE("read_pack: any byte other than uppercase ACGT refuses the pack" * doc
         int ok = 0;
         pack(s, &ok);
         CHECK(ok == (c == 'A' || c == 'C' || c == 'G' || c == 'T'));
+    }
+    // The same sweep inside the 16-wide SSSE3 / NEON block, whose code comes
+    // from the low nibble alone (bytes such as 'Q', 0xC1 or 0x01 share a
+    // base's): 40 of one byte (two blocks and a scalar tail), and the byte in
+    // each lane of both blocks amid valid bases, so the vector validity check,
+    // not only the scalar table, sees every byte value in every lane.
+    for (int c = 0; c < 256; ++c) {
+        const bool valid = c == 'A' || c == 'C' || c == 'G' || c == 'T';
+        CAPTURE(c);
+        int ok = 0;
+        pack(std::string(40, (char)c), &ok);
+        CHECK(ok == valid);
+        for (size_t lane = 0; lane < 32; ++lane) {
+            std::string s = random_acgt(rng, 40);
+            s[lane] = (char)c;
+            int ok2 = 0;
+            const auto p = pack(s, &ok2);
+            CAPTURE(lane);
+            CHECK(ok2 == valid);
+            if (valid) CHECK(unpack(p, s.size()) == s);
+        }
     }
 }
 
