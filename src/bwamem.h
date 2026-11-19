@@ -492,16 +492,12 @@ typedef struct mem_alnreg_t {
      * as unranked; the --dedup-reads memo copy instead carries the
      * representative's rank, which the sort validates rather than trusts. */
     int32_t dedup_re_rank;
-    /* `c` and `hash` never live at the same time, so they share 8 bytes.
-     * c: back-pointer to the originating chain, set at alnreg creation and read
+    /* Back-pointer to the originating chain, set at alnreg creation and read
      * only by the seedcov walks inside extension; mem_kernel2_core NULLs it at
-     * exit, after which the chain is freed. hash: the tie-break key, written
-     * first by mem_mark_primary_se in the SAM stage and read only after that.
-     * Mate rescue memsets its new records, so they start at 0 like the rest. */
-    union {
-        mem_chain_t *c;
-        uint64_t hash;
-    };
+     * exit, after which the chain is freed. Mate rescue memsets its new
+     * records, so they start NULL like the rest. (The primary-marking tie-break
+     * hash is not stored: mem_mark_primary_se derives it where it sorts.) */
+    mem_chain_t *c;
     int score;      // best local SW score
     int truesc;     // actual score corresponding to the aligned region; possibly smaller than $score
     int sub;        // 2nd best SW score
@@ -950,8 +946,11 @@ int mem_chain_weight(const mem_chain_t *c);
 
 /* `oa` (--alt-project primary only, else NULL): the read's OA:Z candidate,
  * written on its record if the read ends up unmapped and oa->rid >= 0. */
-/* id >= 0: the mem_mark_primary_se id the regions were marked with, which --meth-mapq
- * conversion-blind needs to redo their selection (mem_meth_blind_se_caps); -1: no cap. */
+/* id >= 0: the id the regions were marked with, which --meth-mapq conversion-blind needs to redo
+ * their selection (mem_meth_blind_se_caps); -1: no cap. id >= 0 requires the single-end worker's
+ * own marking (mem_mark_primary_se_rec in bwamem.cpp), which under conversion-blind leaves each
+ * region's input position in dedup_re_rank for the shadow to rebuild the real pass's tie-break
+ * hashes from; mem_mark_primary_se does not, so a caller that marks with it must pass -1. */
 void mem_reg2sam(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                  bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
                  const mem_alnreg_t *oa = NULL, int64_t id = -1);
