@@ -131,7 +131,7 @@ static inline __m256i bsw8_zdrop_wide256(__m256i exit0, __m256i y1_256, __m256i 
     return _mm256_load_si256((const __m256i *) ex_a);
 }
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                                                          uint8_t *seqBufRef,
                                                          uint8_t *seqBufQer,

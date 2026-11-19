@@ -835,7 +835,8 @@ static inline void bsw8_row_lanes256(const int32_t *qlenw, const int32_t *mlenw,
         __m256i temp256 = _mm256_subs_epu8(m11, oe_ins256);            \
         e11 = _mm256_subs_epu8(e11, e_ins256);                          \
         e11 = _mm256_max_epu8(temp256, e11);                            \
-        temp256 = _mm256_subs_epu8(m11, oe_del256);                    \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) temp256 = _mm256_subs_epu8(m11, oe_del256);     \
         f21 = _mm256_subs_epu8(f11, e_del256);                          \
         f21 = _mm256_max_epu8(temp256, f21);                            \
     }
@@ -912,7 +913,8 @@ static inline void bsw8_row_lanes256(const int32_t *qlenw, const int32_t *mlenw,
         __m256i val256 = _mm256_subs_epu16(m11, oe_ins256);            \
         e11 = _mm256_sub_epi16(e11, e_ins256);                          \
         e11 = _mm256_max_epi16(val256, e11);                            \
-        val256 = _mm256_subs_epu16(m11, oe_del256);                    \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) val256 = _mm256_subs_epu16(m11, oe_del256);     \
         f21 = _mm256_sub_epi16(f11, e_del256);                          \
         f21 = _mm256_max_epi16(val256, f21);                            \
     }
@@ -961,16 +963,18 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
         /* same-row lane compaction (bandedSWA_compact256.inc; see set_lane_compaction) */
         if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
         {
-            if (cpg_) smithWatermanBatchWrapper8Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
-            else      smithWatermanBatchWrapper8Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            if (cpg_)                smithWatermanBatchWrapper8Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            else if (bsw_share_oe()) smithWatermanBatchWrapper8Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            else                     smithWatermanBatchWrapper8Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
         } else if (compact_groups_ > 0) {
             /* A call that does not compact (one group, or a band below the floor) runs the
              * driver's lean row at one group per superblock: the same fields as the plain
              * kernel below (test_bandedswa_compact.cpp compares them), with its narrow row
              * trackers, counted trim and first / last column tracking. Compaction off keeps
              * the plain kernel, the reference the tests compare against. */
-            if (cpg_) smithWatermanBatchWrapper8Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, 1, false);
-            else      smithWatermanBatchWrapper8Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, 1, false);
+            if (cpg_)                smithWatermanBatchWrapper8Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, 1, false);
+            else if (bsw_share_oe()) smithWatermanBatchWrapper8Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, 1, false);
+            else                     smithWatermanBatchWrapper8Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, 1, false);
         } else {
             if (cpg_) smithWatermanBatchWrapper8<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
             else      smithWatermanBatchWrapper8<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -1225,17 +1229,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 }
             }
             
-            smithWaterman256_8<CPG>(mySeq1SoA,
-                                    mySeq2SoA,
-                                    maxLen1,
-                                    maxLen2,
-                                    pairArray + i,
-                                    h0,
-                                    tid,
-                                    numPairs,
-                                    zdrop,
-                                    bsize,
-                                    myband);
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman256_8<CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
+            else
+                smithWaterman256_8<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
         }
     }
 
@@ -1260,7 +1258,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
 }
 
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
                                           uint8_t seq2SoA[],
                                           int nrow,
@@ -2050,8 +2048,9 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
         /* same-row lane compaction (bandedSWA_compact16_256.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
-            if (cpg_) smithWatermanBatchWrapper16Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else      smithWatermanBatchWrapper16Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            if (cpg_)                smithWatermanBatchWrapper16Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else                     smithWatermanBatchWrapper16Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
         } else
         if (cpg_) smithWatermanBatchWrapper16<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
         else      smithWatermanBatchWrapper16<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -2248,18 +2247,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 }
             }
 
-            smithWaterman256_16<CPG>(mySeq1SoA,
-                                     mySeq2SoA,
-                                     maxLen1,
-                                     maxLen2,
-                                     pairArray + i,
-                                     h0,
-                                     tid,
-                                     numPairs,
-                                     zdrop,
-                                     bsize, 
-                                     qlen,
-                                     myband);
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman256_16<CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
+            else
+                smithWaterman256_16<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
         }
     }
 
@@ -2283,7 +2275,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     return;
 }
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman256_16(uint16_t seq1SoA[],
                                            uint16_t seq2SoA[],
                                            uint16_t nrow,
@@ -2949,7 +2941,8 @@ template <bool S> static inline __m512i bsw8_hf_or512(__m512i f, __m512i h, __m5
         __m512i temp512 = bsw8_subs512<SIGNED8>(m11, oe_ins512);        \
         e11 = bsw8_subs512<SIGNED8>(e11, e_ins512);                     \
         e11 = bsw8_max512<SIGNED8>(temp512, e11);                       \
-        temp512 = bsw8_subs512<SIGNED8>(m11, oe_del512);                \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) temp512 = bsw8_subs512<SIGNED8>(m11, oe_del512); \
         f21 = bsw8_subs512<SIGNED8>(f11, e_del512);                     \
         f21 = bsw8_max512<SIGNED8>(temp512, f21);                       \
     }
@@ -3039,7 +3032,8 @@ template <bool S> static inline __m512i bsw8_hf_or512(__m512i f, __m512i h, __m5
         __m512i val512 = _mm512_subs_epu16(m11, oe_ins512);            \
         e11 = _mm512_sub_epi16(e11, e_ins512);                          \
         e11 = _mm512_max_epi16(val512, e11);                            \
-        val512 = _mm512_subs_epu16(m11, oe_del512);                    \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) val512 = _mm512_subs_epu16(m11, oe_del512);     \
         f21 = _mm512_sub_epi16(f11, e_del512);                          \
         f21 = _mm512_max_epi16(val512, f21);                            \
     }
@@ -3321,17 +3315,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Impl(SeqPair *pairArray,
             }
 
             (SIGNED8 ? domain_counts_.signed_batches : domain_counts_.unsigned_batches)++;
-            smithWaterman512_8Impl<SIGNED8, CPG>(mySeq1SoA,
-                                                 mySeq2SoA,
-                                                 maxLen1,
-                                                 maxLen2,
-                                                 pairArray + i,
-                                                 h0,
-                                                 tid,
-                                                 numPairs,
-                                                 zdrop,
-                                                 bsize,
-                                                 myband);
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman512_8Impl<SIGNED8, CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
+            else
+                smithWaterman512_8Impl<SIGNED8, CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
         }
     }
 
@@ -3493,7 +3481,7 @@ static inline int bsw8_hmin_epi8_512(__m512i v)
         exit0 = _mm512_mask_mov_epi8(exit0, die64, _mm512_setzero_si512());     \
     } while (0)
 
-template <bool SIGNED8, bool CPG>
+template <bool SIGNED8, bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
                                               uint8_t seq2SoA[],
                                               int nrow,
@@ -4157,8 +4145,9 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
         /* same-row lane compaction (bandedSWA_compact16_512.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
-            if (cpg_) smithWatermanBatchWrapper16Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else      smithWatermanBatchWrapper16Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            if (cpg_)                smithWatermanBatchWrapper16Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else                     smithWatermanBatchWrapper16Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
         } else
         if (cpg_) smithWatermanBatchWrapper16<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
         else      smithWatermanBatchWrapper16<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -4365,18 +4354,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 }
             }
 
-            smithWaterman512_16<CPG>(mySeq1SoA,
-                                     mySeq2SoA,
-                                     maxLen1,
-                                     maxLen2,
-                                     pairArray + i,
-                                     h0,
-                                     tid,
-                                     numPairs,
-                                     zdrop,
-                                     bsize,
-                                     qlen,
-                                     myband);
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman512_16<CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
+            else
+                smithWaterman512_16<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
         }
     }
 
@@ -4400,7 +4382,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     return;
 }
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
                                            uint16_t seq2SoA[],
                                            uint16_t nrow,
@@ -5184,8 +5166,11 @@ static inline __m128i shuffle_lut_lowidx8(__m128i tbl, __m128i idx)
         __m128i val128  = _mm_max_epi16(temp128, zero128);              \
         e11 = _mm_sub_epi16(e11, e_ins128);                             \
         e11 = _mm_max_epi16(val128, e11);                               \
-        temp128 = _mm_sub_epi16(m11, oe_del128);                        \
-        val128  = _mm_max_epi16(temp128, zero128);                      \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) {                                                \
+            temp128 = _mm_sub_epi16(m11, oe_del128);                    \
+            val128  = _mm_max_epi16(temp128, zero128);                  \
+        }                                                               \
         f21 = _mm_sub_epi16(f11, e_del128);                             \
         f21 = _mm_max_epi16(val128, f21);                              \
     }
@@ -5227,8 +5212,9 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
 #if defined(__aarch64__)
         /* same-row lane compaction (bandedSWA_compact16.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
-            if (cpg_) smithWatermanBatchWrapper16Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else      smithWatermanBatchWrapper16Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            if (cpg_)                smithWatermanBatchWrapper16Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else                     smithWatermanBatchWrapper16Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
         } else
 #endif
         if (cpg_) smithWatermanBatchWrapper16<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -5471,18 +5457,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 }
             }
 
-            smithWaterman128_16<CPG>(mySeq1SoA,
-                                     mySeq2SoA,
-                                     maxLen1,
-                                     maxLen2,
-                                     pairArray + i,
-                                     h0,
-                                     tid,
-                                     numPairs,
-                                     zdrop,
-                                     bsize,
-                                     qlen,
-                                     myband);
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman128_16<CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
+            else
+                smithWaterman128_16<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
         }
     }
 
@@ -5506,7 +5485,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     return;
 }
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
                                            uint16_t seq2SoA[],
                                            uint16_t nrow,
@@ -6185,7 +6164,8 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
         __m128i temp128 = _mm_subs_epu8(m11, oe_ins128);                \
         e11 = _mm_subs_epu8(e11, e_ins128);                            \
         e11 = _mm_max_epu8(temp128, e11);                               \
-        temp128 = _mm_subs_epu8(m11, oe_del128);                        \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) temp128 = _mm_subs_epu8(m11, oe_del128);         \
         f21 = _mm_subs_epu8(f11, e_del128);                            \
         f21 = _mm_max_epu8(temp128, f21);                               \
     }
@@ -6496,7 +6476,8 @@ static inline void bsw8_hband128(__m128i head128, __m128i tail128, __m128i *band
 #define BSW8_SK_S2(m_, f_, ti_, fo_, mf_)                                     \
     {                                                                       \
         ti_ = _mm_subs_epu8(m_, oe_ins128);                                 \
-        fo_ = _mm_max_epu8(_mm_subs_epu8(m_, oe_del128), _mm_subs_epu8(f_, e_del128)); \
+        /* under SHARE_OE (bsw_share_oe) M - oe_del is ti_ */             \
+        fo_ = _mm_max_epu8(SHARE_OE ? ti_ : _mm_subs_epu8(m_, oe_del128), _mm_subs_epu8(f_, e_del128)); \
         mf_ = _mm_max_epu8(m_, f_);                                         \
     }
 // the finish of column j, masked form (the rest of DP_CELL_BODY8_128)
@@ -6614,8 +6595,9 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
         /* same-row lane compaction (bandedSWA_compact.inc; see set_lane_compaction) */
         if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
         {
-            if (cpg_) smithWatermanBatchWrapper8Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
-            else      smithWatermanBatchWrapper8Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            if (cpg_)                smithWatermanBatchWrapper8Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            else if (bsw_share_oe()) smithWatermanBatchWrapper8Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            else                     smithWatermanBatchWrapper8Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
         } else
 #endif
         {
@@ -6922,17 +6904,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 }
             }
 
-            smithWaterman128_8<CPG>(mySeq1SoA,
-                                    mySeq2SoA,
-                                    maxLen1,
-                                    maxLen2,
-                                    pairArray + i,
-                                    h0,
-                                    tid,
-                                    numPairs,
-                                    zdrop,
-                                    bsize,
-                                    myband);         
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman128_8<CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
+            else
+                smithWaterman128_8<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
         }
     }
 #if RDT
@@ -6961,7 +6937,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
 #undef BSW8_NF_TRACK
 #define BSW8_NF_TRACK(hs_, fs_, pj_) BSW8_NF_TRACK_ON(hs_, fs_, pj_)
 #endif
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
                                           uint8_t seq2SoA[],
                                           int nrow,

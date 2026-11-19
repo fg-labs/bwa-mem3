@@ -133,7 +133,7 @@ static inline uint32_t bsw8c_lane_mask(__m128i m)
     return (uint32_t) vaddv_u8(vget_low_u8(b)) | ((uint32_t) vaddv_u8(vget_high_u8(b)) << 8);
 }
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                                                          uint8_t *seqBufRef,
                                                          uint8_t *seqBufQer,

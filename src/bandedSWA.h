@@ -665,7 +665,7 @@ public:
                                    uint16_t numThreads,
                                    int32_t w);
 
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman128_8(uint8_t seq1SoA[],
                             uint8_t seq2SoA[],
@@ -681,7 +681,7 @@ public:
 #if defined(__aarch64__)
     // Same-row lane compaction: superblocks of K 16-lane groups in row lockstep; see
     // bandedSWA_compact.inc and set_lane_compaction.
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     void smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                                            uint8_t *seqBufRef,
                                            uint8_t *seqBufQer,
@@ -690,7 +690,7 @@ public:
                                            int K);
     // The 16-bit kernel's: superblocks of K 8-lane groups in block lockstep, R rows per block;
     // see bandedSWA_compact16.inc and set_lane_compaction16.
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     void smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                             uint8_t *seqBufRef,
                                             uint8_t *seqBufQer,
@@ -715,7 +715,7 @@ public:
                                      uint16_t numThreads,
                                      int32_t w);
 
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman128_16(uint16_t seq1SoA[],
                              uint16_t seq2SoA[],
@@ -751,7 +751,7 @@ public:
                                    uint16_t numThreads,
                                    int32_t w);
 
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman256_8(uint8_t seq1SoA[],
                             uint8_t seq2SoA[],
@@ -768,7 +768,7 @@ public:
     // bandedSWA_compact256.inc and set_lane_compaction. At K = 1 it is the lean row without
     // compaction (getScores8's calls that do not compact); `counted` false keeps such a call out
     // of lane_compaction_counts.
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     void smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                                            uint8_t *seqBufRef,
                                            uint8_t *seqBufQer,
@@ -792,7 +792,7 @@ public:
                                      uint16_t numThreads,
                                      int32_t w);
 
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman256_16(uint16_t seq1SoA[],
                              uint16_t seq2SoA[],
@@ -808,7 +808,7 @@ public:
                              uint16_t myband[]);
     // The 16-bit kernel's lane compaction: superblocks of K 16-lane groups in block lockstep,
     // R rows per block; see bandedSWA_compact16_256.inc and set_lane_compaction16.
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     void smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                             uint8_t *seqBufRef,
                                             uint8_t *seqBufQer,
@@ -866,7 +866,7 @@ public:
                                      uint16_t numThreads,
                                      int32_t w);
     
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman512_16(uint16_t seq1SoA[],
                              uint16_t seq2SoA[],
@@ -882,7 +882,7 @@ public:
                              uint16_t myband[]);
     // The 16-bit kernel's lane compaction: superblocks of K 32-lane groups in block lockstep,
     // R rows per block; see bandedSWA_compact16_512.inc and set_lane_compaction16.
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     void smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                             uint8_t *seqBufRef,
                                             uint8_t *seqBufQer,
@@ -912,7 +912,7 @@ private:
                                         int32_t numPairs,
                                         uint16_t numThreads,
                                         int32_t w);
-    template <bool SIGNED8, bool CPG>
+    template <bool SIGNED8, bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman512_8Impl(uint8_t seq1SoA[],
                                 uint8_t seq2SoA[],
@@ -925,7 +925,7 @@ private:
                                 int zdrop,
                                 int32_t w,
                                 uint8_t myband[]);
-    template <bool SIGNED8, bool CPG>
+    template <bool SIGNED8, bool CPG, bool SHARE_OE>
     void smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
                                                uint8_t *seqBufRef,
                                                uint8_t *seqBufQer,
@@ -937,6 +937,15 @@ private:
     int end_bonus, zdrop;
     int o_del, o_ins, e_del, e_ins;
     const int8_t *mat;
+
+    // Whether a deletion and an insertion open at one cost, o_del + e_del == o_ins + e_ins (bwa's
+    // default -O 6 -E 1 does). The extension kernels and their lane-compaction drivers take it as
+    // their SHARE_OE template argument, chosen once per call: every cell opens both gaps from the
+    // same M as max(M - oe, 0), so under SHARE_OE the deletion reuses the insertion's value
+    // instead of computing the identical one again. The extension costs need not match;
+    // only the open-plus-extend sum is shared. Unequal sums run the general instantiation. The CpG
+    // arm (CPG = true) always runs the general one, to keep its instantiation count down.
+    bool bsw_share_oe() const { return o_del + e_del == o_ins + e_ins; }
 
     int8_t w_match;
     int8_t w_mismatch;

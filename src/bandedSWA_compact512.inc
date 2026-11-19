@@ -40,7 +40,7 @@ struct Bsw8CBuf512 {
  * be allocated and faulted in again each time. */
 static thread_local Bsw8CBuf512 g_bsw8c_buf512;
 
-template <bool SIGNED8, bool CPG>
+template <bool SIGNED8, bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
                                                              uint8_t *seqBufRef,
                                                              uint8_t *seqBufQer,
@@ -655,15 +655,17 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                                                          int32_t w,
                                                          int K)
 {
+    const bool sgn = bsw8_gap_bytes_fit_int8(o_del, e_del, o_ins, e_ins);
     if (cpg_) {
-        if (bsw8_gap_bytes_fit_int8(o_del, e_del, o_ins, e_ins))
-            smithWatermanBatchWrapper8CompactImpl<true, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
-        else
-            smithWatermanBatchWrapper8CompactImpl<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
-    } else if (bsw8_gap_bytes_fit_int8(o_del, e_del, o_ins, e_ins))
-        smithWatermanBatchWrapper8CompactImpl<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+        if (sgn) smithWatermanBatchWrapper8CompactImpl<true, true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+        else     smithWatermanBatchWrapper8CompactImpl<false, true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+    } else if (bsw_share_oe()) {
+        if (sgn) smithWatermanBatchWrapper8CompactImpl<true, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+        else     smithWatermanBatchWrapper8CompactImpl<false, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+    } else if (sgn)
+        smithWatermanBatchWrapper8CompactImpl<true, false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
     else
-        smithWatermanBatchWrapper8CompactImpl<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+        smithWatermanBatchWrapper8CompactImpl<false, false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
 }
 
 #endif  /* __AVX512BW__ */
