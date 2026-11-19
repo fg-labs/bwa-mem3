@@ -510,7 +510,7 @@ TEST_CASE("rescue prune: --meth decisions reproduce ksw_align2 with the meth mat
 // rescue_prune_window's probe_hits). It may only turn a job away to the full window, which is exact
 // for every job, so two things are pinned: its answer equals a scalar count over the same sampled
 // rows (conversion, 5-mer codes, the early stop at twice the threshold, N in the mate or in a
-// sampled row, short windows), and
+// sampled row, short windows, the size gate in front of the sample), and
 // through rescue_prune_window a job is either marked probed and FULL or decided exactly as without
 // the probe.
 #if defined(__AVX2__) && !defined(__aarch64__)
@@ -521,6 +521,7 @@ static bool scalar_probe_over(const std::vector<uint8_t> &ref, const std::vector
     if (len2 < 5 || len2 > 1024 || nseg < 2) return false;
     for (const uint8_t b : q)
         if (b > 3) return true;
+    if ((long)nrows * (len2 - 4) > rescue_prune_x86::PROBE_CELLS * thr) return true;   // the size gate
     std::vector<long> occ(1024, 0);
     for (int j = 4; j < len2; j++) {
         int c = 0;

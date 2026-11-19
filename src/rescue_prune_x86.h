@@ -94,7 +94,8 @@ static inline void x86_codes16(const uint8_t *buf, uint16_t *out)
  * PROBE_ROWS consecutive rows in every PROBE_SEG rows (a quarter of the window), scales the sum to
  * the whole window and answers whether that estimate exceeds thr. It stops as soon as the running
  * estimate is twice thr (from the second sampled block on), so a window far over the gate costs two
- * blocks. An N in the mate or in a sampled row answers true: the filter returns FULL for either.
+ * blocks. An N in the mate or in a sampled row answers true: the filter returns FULL for either. So
+ * does a job too large to be under thr at any usual hit density (PROBE_CELLS), before any sampling.
  *
  * The answer only decides whether the filter runs. A job it turns away keeps its full window, which
  * is the decision the filter itself takes for any job over the hit gate and is exact for every job,
@@ -105,6 +106,13 @@ static inline void x86_codes16(const uint8_t *buf, uint16_t *out)
  * its query cache or its repeat memo read. Out of line: the caller is inlined into the per-job
  * rescue step, which every run without --meth shares. */
 enum { PROBE_SEG = 64, PROBE_ROWS = 16, PROBE_OFF = 24 };
+/* The size gate in front of the sample: a job with more than PROBE_CELLS cells (window rows with a
+ * 5-mer times mate 5-mers) per hit of thr answers true unsampled. Three-letter copies hit about once
+ * in 80 to 105 cells at the median (EM-seq, simulated 150 bp and real 68 bp mates), and under once
+ * in 240 in about 6 % of real windows and 1 % of simulated ones, so a job this large is over thr
+ * unless its window is among those; at the default threshold (320 hits) that is 76,800 cells, a
+ * 150 bp mate against 530 rows. Such a job then costs its mate compare and key, not a sample. */
+static const long PROBE_CELLS = 240;
 struct ProbeScratch {
     uint16_t occ[1024];                 // occurrences of each 5-mer code in the cached mate's converted copy
     uint8_t q[1024 + 8];                // the cached mate as given (rescue_prune_scratch::QCAP), zero-padded
@@ -129,6 +137,7 @@ static __attribute__((noinline)) bool probe_over(const uint8_t *ref, int len1, c
         ps.qhash = rescue_prune_neon::filter_query_key(ps.q, len2);
     }
     if (ps.q_has_n) return true;   // an N in the mate: the filter's FULL
+    if ((long)nrows * (len2 - 4) > PROBE_CELLS * thr) return true;   // too large to be under thr
     if (ps.occ_conv != conv_from * 4 + conv_to) {   // the mate's 5-mer occurrences, converted
         uint8_t cv[4] = {0, 1, 2, 3};
         cv[conv_from & 3] = (uint8_t)conv_to;
