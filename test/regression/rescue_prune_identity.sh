@@ -93,8 +93,8 @@
 # script exports it as 1 for every leg), with proven
 # failures and narrowed windows over those legs, and none at the -B 2 collapsed
 # ones (refused); and banded pass-1 jobs exactly where a leg does not prune
-# (--meth bands with the group's matrix only where it does not prune on
-# converted copies). The unconverted pairs, as mostly unconverted TAPS reads,
+# (on aarch64 --meth bands with the group's matrix only where it does not
+# prune on converted copies; on x86 pass 1 bands there too). The unconverted pairs, as mostly unconverted TAPS reads,
 # under --meth=taps (whose default scoring is neutral) and --meth=taps
 # --meth-scoring genomic must match too: the filter runs under the exact
 # relation there, so filtered jobs, narrowed windows, banded pass-1 jobs and,
@@ -107,8 +107,8 @@
 # with BWA3_RESCUE_PRUNE_METH_X86=0 and with it empty (unset, x86's default),
 # which must match its reference too and, on x86, filter nothing and band pass
 # 1 (x86's default --meth path; aarch64 ignores the knob). The --meth levers at their other values must match the
-# same references: on EM-seq BWA3_RESCUE_BAND_METH=2 (banded parents) and 0
-# (filtered, nothing banded), BWA3_RESCUE_PRUNE_REL=2 (narrowed windows),
+# same references: on EM-seq BWA3_RESCUE_BAND_METH=2 (banded parents), 0 and
+# 1 (filtered, nothing banded) and 3 (pass 1 banded, no parent), BWA3_RESCUE_PRUNE_REL=2 (narrowed windows),
 # BWA3_RESCUE_REPEAT=0 (no job answered from a repeat) and
 # BWA3_RESCUE_PRUNE_MAX_HITS=100000, on TAPS BWA3_RESCUE_BAND_METH=0 (filtered
 # but nothing banded), 2 (banded parents) and BWA3_RESCUE_PRUNE_REL=0 (nothing
@@ -519,7 +519,15 @@ check_scoring() { # $1 = label, $2 = expectation, rest = mem options
                 ;;
         esac
         case "$where/$prunes" in
-            meth/1 | methk/1) [ "${sp1:-0}" -eq 0 ] || fail "--meth leg $label banded pass 1 on top of pruning: $bst" ;;
+            meth/1 | methk/1)
+                # On top of converted-copy pruning pass 1 is banded by default on x86 only
+                # (BWA3_RESCUE_BAND_METH: 1 on aarch64, 3 on x86).
+                if [ "$floor" = neon ]; then
+                    [ "${sp1:-0}" -eq 0 ] || fail "--meth leg $label banded pass 1 on top of pruning on aarch64: $bst"
+                else
+                    [ "${sp1:-0}" -gt 0 ] || fail "--meth leg $label banded no pass-1 job on top of pruning on x86: $bst"
+                fi
+                ;;
             simd16/*) [ "${sp1:-0}" -eq 0 ] || fail "16-bit leg $label banded pass 1 (banding is 8-bit only): $bst" ;;
             *) [ "${sp1:-0}" -gt 0 ] || fail "no banded pass-1 job at $label: $bst" ;;
         esac
@@ -636,7 +644,8 @@ sc_note="$sc_note; --meth converted-copy legs: b1=$meth_b1 b2=$meth_b2"
 
 # The --meth levers at their other values, each against the reference of its check_scoring block
 # above (same reads and options): BWA3_RESCUE_BAND_METH=2 bands pass 0 on top of EM-seq's
-# converted-copy pruning (every bandable hull banded) and 0 prunes without banding,
+# converted-copy pruning (every bandable hull banded), 0 and 1 prune without banding and 3 bands
+# pass 1 alone on top of it (aarch64's default is 1, x86's 3),
 # BWA3_RESCUE_PRUNE_REL=2 filters EM-seq under the relation, BWA3_RESCUE_REPEAT=0 answers no job
 # from a repeat and BWA3_RESCUE_PRUNE_MAX_HITS=100000 opens the hit gate; on TAPS
 # BWA3_RESCUE_BAND_METH=0 prunes without banding, 2 bands parents (as the relation's default
@@ -683,6 +692,11 @@ check_lever() { # $1 = reference stem, $2 = label, $3 = read set (m or r), $4 = 
                     fail "$label banded with --meth banding off: $bst"
                 fi
                 ;;
+            pass1only)
+                [ "${sj:-0}" -gt 0 ] || fail "$label filtered no job: $st"
+                [ "${bp:-0}" -eq 0 ] || fail "$label banded parents on top of converted-copy pruning: $bst"
+                [ "${sp1:-0}" -gt 0 ] || fail "$label banded no pass-1 job: $bst"
+                ;;
             unpruned)
                 [ "${sj:-0}" -eq 0 ] || fail "$label filtered jobs past TAPS's converted-copy cost gate: $st"
                 [ "${sp1:-0}" -gt 0 ] || fail "$label banded no pass-1 job: $bst"
@@ -694,6 +708,9 @@ check_lever() { # $1 = reference stem, $2 = label, $3 = read set (m or r), $4 = 
 check_lever sc___meth_genomic "EM-seq genomic BAND_METH=2" m parents BWA3_RESCUE_BAND_METH=2 \
     BWA3_RESCUE_BAND_COST=100000000
 check_lever sc___meth_genomic "EM-seq genomic BAND_METH=0" m unbanded BWA3_RESCUE_BAND_METH=0
+check_lever sc___meth_genomic "EM-seq genomic BAND_METH=1" m unbanded BWA3_RESCUE_BAND_METH=1
+check_lever sc___meth_genomic "EM-seq genomic BAND_METH=3" m pass1only BWA3_RESCUE_BAND_METH=3 \
+    BWA3_RESCUE_BAND_COST=100000000
 check_lever sc___meth_genomic "EM-seq genomic PRUNE_REL=2" m narrowed BWA3_RESCUE_PRUNE_REL=2
 check_lever sc___meth_genomic "EM-seq genomic REPEAT=0" m norepeat BWA3_RESCUE_REPEAT=0
 check_lever sc___meth_genomic "EM-seq genomic MAX_HITS=100000" m pruned BWA3_RESCUE_PRUNE_MAX_HITS=100000

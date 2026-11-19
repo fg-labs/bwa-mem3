@@ -7,7 +7,7 @@
 # hold. On x86 --meth pruning is off by default (BWA3_RESCUE_PRUNE_METH_X86=0); this
 # script exports it as 1 for every leg, and
 # turning it on there moves more than the filter: an EM-seq run on converted copies
-# stops banding (rescue_band_meth_on), a TAPS run filters under the relation and
+# keeps only its pass-1 banding (rescue_band_meth_on), a TAPS run filters under the relation and
 # bands its pruned parents at pass 0 (band_parents), each OT / OB group's jobs are
 # length-sorted (meth_sort), and the hit gate is the unbanded one where parents are
 # not banded (rescue_prune_max_hits). Each picks between exact paths; this checks
@@ -34,7 +34,7 @@
 #
 # Legs, each against its reference:
 #   EM-seq (--meth): the defaults at -t 4; BWA3_RESCUE_PRUNE_METH_X86=0 and unset;
-#     BWA3_RESCUE_BAND_METH=0 and =2 (with every bandable hull banded);
+#     BWA3_RESCUE_BAND_METH=0, =1, =3 and =2 (with every bandable hull banded);
 #     BWA3_RESCUE_PRUNE_REL=2; BWA3_RESCUE_REPEAT=0;
 #     BWA3_RESCUE_PRUNE_MAX_HITS=100000; -A 2; -k 25; and the defaults at
 #     -t 1 and -t 16 under each of two -K chunk sizes (against a reference at that
@@ -54,7 +54,8 @@
 # vacuous: every pruning leg filtered jobs; over the EM-seq legs, proven
 # failures (b1), narrowed windows (b2), 16-bit jobs narrowed or proven to fail,
 # and jobs answered from a repeat (reused); the EM-seq legs that prune on converted
-# copies band nothing at pass 1 (BAND_METH=1) and band parents at BAND_METH=2;
+# copies band nothing at BAND_METH=1 (aarch64's default), pass 1 alone at
+# BAND_METH=3 (x86's default) and parents at BAND_METH=2;
 # the TAPS legs narrow windows and, with every bandable hull banded, band parents;
 # BAND_METH=0 bands nothing; REPEAT=0 reuses nothing; on x86,
 # BWA3_RESCUE_PRUNE_METH_X86=0 or unset filters nothing and bands pass 1 (aarch64 ignores
@@ -344,7 +345,14 @@ run em.full em 4 --meth -- "${REF_ENV[@]}"
 run em em 4 --meth
 same em.full em
 want "EM-seq default leg filtered no job: $(grep RESCUE_PRUNE em.err || true)" gt0 "$(pf em jobs)"
-want "EM-seq default leg banded pass 1 on top of converted-copy pruning" eq0 "$(bf em pass1_banded)"
+# On top of converted-copy pruning pass 1 is banded by default on x86 only (BWA3_RESCUE_BAND_METH:
+# 1 on aarch64, 3 on x86), and no parent is.
+if [ "$floor" = neon ]; then
+    want "EM-seq default leg banded pass 1 on top of converted-copy pruning on aarch64" eq0 "$(bf em pass1_banded)"
+else
+    want "EM-seq default leg banded no pass-1 job on top of converted-copy pruning on x86" gt0 "$(bf em pass1_banded)"
+fi
+want "EM-seq default leg banded parents on top of converted-copy pruning" eq0 "$(bf em banded_parents)"
 em_b1=$(pf em b1) em_b2=$(pf em b2) em_16=$(($(pf em b1_16) + $(pf em b2_16))) em_reused=$(pf em reused)
 
 # x86 --meth pruning off: set to 0 (mx0), and empty, which reads as unset and takes the default (mxd).
@@ -369,6 +377,17 @@ run em.bm0 em 4 --meth -- BWA3_RESCUE_BAND_METH=0
 same em.full em.bm0
 want "EM-seq BAND_METH=0 filtered no job" gt0 "$(pf em.bm0 jobs)"
 want "EM-seq BAND_METH=0 banded" eq0 "$(($(bf em.bm0 banded_parents) + $(bf em.bm0 pass1_banded)))"
+
+run em.bm1 em 4 --meth -- BWA3_RESCUE_BAND_METH=1
+same em.full em.bm1
+want "EM-seq BAND_METH=1 filtered no job" gt0 "$(pf em.bm1 jobs)"
+want "EM-seq BAND_METH=1 banded on top of converted-copy pruning" eq0 "$(($(bf em.bm1 banded_parents) + $(bf em.bm1 pass1_banded)))"
+
+run em.bm3 em 4 --meth -- BWA3_RESCUE_BAND_METH=3 BWA3_RESCUE_BAND_COST=100000000
+same em.full em.bm3
+want "EM-seq BAND_METH=3 filtered no job" gt0 "$(pf em.bm3 jobs)"
+want "EM-seq BAND_METH=3 banded no pass-1 job" gt0 "$(bf em.bm3 pass1_banded)"
+want "EM-seq BAND_METH=3 banded parents on top of converted-copy pruning" eq0 "$(bf em.bm3 banded_parents)"
 
 run em.bm2 em 4 --meth -- BWA3_RESCUE_BAND_METH=2 BWA3_RESCUE_BAND_COST=100000000
 same em.full em.bm2

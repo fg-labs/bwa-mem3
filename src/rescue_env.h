@@ -50,8 +50,8 @@
  *                                   the relation for every genomic / neutral run
  * BWA3_RESCUE_PRUNE_METH_X86  0     1 lets x86 --meth prune where its filter fits (EM-seq on
  *                                   converted copies, or the relation) and the SIMD filter runs, at
- *                                   any -k; 0 keeps x86 --meth unpruned (and so banded by
- *                                   BWA3_RESCUE_BAND_METH=1); values other than 0 or 1 are
+ *                                   any -k; 0 keeps x86 --meth unpruned (and so banded at pass 1,
+ *                                   BWA3_RESCUE_BAND_METH); values other than 0 or 1 are
  *                                   reported, the default used; aarch64 ignores it
  * BWA3_RESCUE_PRUNE_STATS     0     1 prints the RESCUE_PRUNE and RESCUE_BAND counters and stage
  *                                   times at exit (counted per thread: no shared-counter
@@ -125,8 +125,10 @@
  *                                   or 0 on Zen 4 (AMD family 0x19)
  * BWA3_RESCUE_BAND_P1_EXACT   1     group pass-1 band lanes by exact band width (0: by width class,
  *                                   as pass 0)
- * BWA3_RESCUE_BAND_METH       1     --meth banding (both passes, the group's matrix): 1 except on top
- *                                   of converted-copy pruning (EM-seq), 0 never, 2 or more always
+ * BWA3_RESCUE_BAND_METH       auto  --meth banding (the group's matrix): 0 never; 1 both passes
+ *                                   except on top of converted-copy pruning (EM-seq); 3 as 1, and
+ *                                   pass 1 on top of converted-copy pruning too; 2, or 4 and up,
+ *                                   always; auto is 1 on aarch64 and 3 on x86
  * BWA3_RESCUE_ROUND_JOBS     256   a paired-end SAM item's mate rescue runs in rounds of whole
  *                                   blocks; a round closes once it holds this many jobs (0: one
  *                                   round per item)

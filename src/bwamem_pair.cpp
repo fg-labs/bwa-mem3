@@ -655,7 +655,8 @@ static bool rescue_meth_rel(const mem_opt_t *opt)
  * rescue path, 1 lets it prune where the filter fits (rescue_prune_cost_ok). Off by default: on
  * vs off on the same binary it did not pay across hosts and inputs (figures in the
  * rescue_prune_cost_ok comment). It couples more than the filter: with pruning on, an EM-seq run
- * on converted copies stops banding (rescue_band_meth_on), a relation run bands its pruned parents
+ * on converted copies keeps its pass-1 banding (rescue_band_meth_on: x86's default; at
+ * BWA3_RESCUE_BAND_METH=1 it stops banding), a relation run bands its pruned parents
  * at pass 0 (band_parents), the OT / OB groups are length-sorted (meth_sort) and the hit gate is
  * the unbanded one where parents are not banded (rescue_prune_max_hits). Every one of those
  * chooses between exact paths. A value other than 0 or 1 is reported and the default used. Read
@@ -705,21 +706,41 @@ static bool rescue_prune_runs(const mem_opt_t *opt, const rescue_prune_params &p
                                 opt->meth_chem == METH_CHEM_EMSEQ || rescue_meth_rel(opt), avx512, meth_x86);
 }
 
-/* --meth banding (both passes, the group's matrix) where --meth pruning is off or filters under the
- * relation (TAPS): there the band pays, while on top of converted-copy pruning (EM-seq) it costs more
- * than it saves. Pass 0 bands pruned parents, so at the default mode it runs only in the relation
- * case (mode 2 also bands converted-copy pruned parents). Wall, 5 reps,
- * -t 16, band vs no band: m8g (Graviton 4, NEON) EM-seq 5 M genomic +1.1 %, -B 4 +1.5 % (a pass-0
- * band forced on for the measurement and pass 1 alone both lose), collapsed -0.7 %, TAPS 1 M
+/* --meth banding (the group's matrix) where --meth pruning is off or filters under the relation
+ * (TAPS): there the band pays in both passes. On top of converted-copy pruning (EM-seq) pass 0 never
+ * bands by default, and pass 1 (pass1) does on x86 only. Pass 0 bands pruned parents, so at the
+ * default it runs only in the relation case (mode 2 also bands converted-copy pruned parents). Wall,
+ * 5 reps, -t 16, band vs no band: m8g (Graviton 4, NEON) EM-seq 5 M genomic +1.1 %, -B 4 +1.5 % (a
+ * pass-0 band forced on for the measurement and pass 1 alone both lose), collapsed -0.7 %, TAPS 1 M
  * unpruned -3.3 %; m8a (Zen 5, AVX-512BW; x86 --meth unpruned then) EM-seq genomic -3.5 %, collapsed
  * -2.9 %, -B 4 and TAPS flat; TAPS 1 M on m8g under relation pruning, with vs without banding:
- * neutral -3.4 % (pass 1 only -3.5 %), genomic -3.8 % (pass 1 only -3.2 %). BWA3_RESCUE_BAND_METH
- * makes the choice A/B-able: 1 as above, 0 never, 2 or more always (as far as the BAND_* knobs
- * allow). Like every shortcut it needs rescue_prune_on (a SIMD build, BWA3_RESCUE_PRUNE), and
- * banding (BWA3_RESCUE_BAND). run_prunes is rescue_prune_runs(opt), which the callers hold. */
-static bool rescue_band_meth_on(const mem_opt_t *opt, bool run_prunes)
+ * neutral -3.4 % (pass 1 only -3.5 %), genomic -3.8 % (pass 1 only -3.2 %). x86 on top of EM-seq
+ * pruning (BWA3_RESCUE_PRUNE_METH_X86=1), pass 1 banded vs not, CPU, 4 reps, EM-seq 5.18 M pairs on
+ * hg38 / 2 M simulated pairs on chr21: Zen 3 -1.4 / -3.5 %, Sapphire Rapids -1.8 / -4.0 %, Zen 4
+ * AVX-512BW -0.8 / -2.5 % (pass 1 on Sapphire Rapids: 3 thread-s banded, 10 through kswv).
+ * BWA3_RESCUE_BAND_METH makes the choice A/B-able: 0 never; 1 everywhere but on top of
+ * converted-copy pruning; 3 as 1, with pass 1 also on top of converted-copy pruning; 2, or 4 and
+ * up, always (as far as the BAND_* knobs allow); unset, 1 on aarch64 and 3 on x86. Like every
+ * shortcut it needs rescue_prune_on (a SIMD build, BWA3_RESCUE_PRUNE), and banding
+ * (BWA3_RESCUE_BAND). run_prunes is rescue_prune_runs(opt), which the callers hold; pass1 asks for
+ * pass 1 alone (mem_sam_pe_batch, which also runs any pass-0 plans _pre made), false for the pass-0
+ * plans (rescue_run's band_parents). */
+static int rescue_band_meth_mode()
 {
-    static const int mode = rescue_env_int("BWA3_RESCUE_BAND_METH", 1);
+    static const int mode = [] {
+        const int e = rescue_env_int("BWA3_RESCUE_BAND_METH", -1);
+        if (e >= 0) return e;
+#if defined(__aarch64__)
+        return 1;
+#else
+        return 3;
+#endif
+    }();
+    return mode;
+}
+static bool rescue_band_meth_on(const mem_opt_t *opt, bool run_prunes, bool pass1)
+{
+    const int mode = rescue_band_meth_mode();
     if (!rescue_prune_on() || !rescue_band_enabled() || mode == 0) return false;
     /* --meth-context cpg: the band kernels score 5-code matrices only and have no
      * CpG gate, so a cpg rescue runs through kswv alone (its Cpg arm) or, on a tier
@@ -728,6 +749,7 @@ static bool rescue_band_meth_on(const mem_opt_t *opt, bool run_prunes)
     /* Pruning applies only without --rescue-kmer (rescue_prune_applies), so a --rescue-kmer run
      * (--fast sets it) prunes nothing and bands as an unpruned run does. */
     const bool prunes = run_prunes && !opt->rescue_kmer;
+    if (mode == 3) return pass1 || !prunes || rescue_meth_rel(opt);
     return mode >= 2 || !prunes || rescue_meth_rel(opt);
 }
 
@@ -784,7 +806,7 @@ static void rescue_run_derive(rescue_run_t &r, const mem_opt_t *opt, const int k
     r.record_narrow = opt->rescue_kmer || r.prunes;
     r.meth_rel = rescue_meth_rel(opt);
     r.band_parents = r.prunes && rescue_band_enabled()
-                     && (!opt->meth_mode || rescue_band_meth_on(opt, r.prunes));
+                     && (!opt->meth_mode || rescue_band_meth_on(opt, r.prunes, false));
     r.band_sc = rb_scoring::from(r.pp);
     r.band_runs = rescue_band_runs(opt);
     r.max_hits = r.prunes ? rescue_prune_max_hits(opt, r.band_parents, r.band_sc.valid()) : 0;
@@ -1804,11 +1826,12 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
                       "(neither a single freed cell nor a collapsed mirror pair)");
 
         /* Run-constant (rescue_run): the length sort (with --rescue-kmer or pruning) and --meth
-         * banding, both passes (rescue_band_meth_on, at a scoring the band kernels take). */
+         * banding, pass 1 and any pass-0 plans _pre made (rescue_band_meth_on, at a scoring the band
+         * kernels take). */
         const rescue_run_t &run = rescue_run(opt);
         const bool meth_sort = run.record_narrow;
         const rb_scoring &meth_band_sc = run.band_sc;
-        const bool meth_band = rescue_band_meth_on(opt, run.prunes) && meth_band_sc.valid();
+        const bool meth_band = rescue_band_meth_on(opt, run.prunes, true) && meth_band_sc.valid();
         // hyp == 1 -> OT (mat_ot / pwsw_ot); hyp == 0 -> OB (mat_ob / pwsw_ob).
         // -1 (non-meth) cannot occur here: every enqueued pair under meth_mode
         // was tagged with a real hypothesis in mem_matesw_batch_pre. Process
