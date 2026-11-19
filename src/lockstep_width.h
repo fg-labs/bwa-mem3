@@ -337,9 +337,9 @@ void bwa3_init_bwtseed_lockstep(void);
  *     on Intel, Graviton 4, AMD Zen 3, Zen 4 (AVX-512BW and AVX2 tiers) and Zen 5,
  *     and no cell was slower beyond noise.
  *   - default layout: on for Intel, aarch64 (Graviton 4) and AMD at the
- *     AVX-512BW tier (Zen 4, Zen 5); off for AMD at AVX2 or below (Zen 3, or a
- *     Zen 4/5 forced to AVX2 with BWAMEM3_FORCE_TIER), where the WGS slice
- *     paired-end ran 0.3-0.6% more CPU, and off for any other x86 vendor.
+ *     AVX2 or AVX-512BW tier (Zen 3; Zen 4, Zen 5 native or forced to AVX2 with
+ *     BWAMEM3_FORCE_TIER); off for AMD below AVX2 (not measured) and for any
+ *     other x86 vendor.
  *   - macOS: off on both layouts; it has not been measured there.
  * The vendor and tier rules carry each measured CPU over, unmeasured, to the
  * rest of its vendor and tier (other Intel generations, other 64-bit Arm

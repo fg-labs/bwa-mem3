@@ -222,15 +222,15 @@ TEST_CASE("bwtseed right-to-left start: host default per platform, vendor, tier 
         CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 0, NEON, compact) == 1);
         // AMD at the AVX-512BW tier (Zen 4 / Zen 5 native): on, both layouts.
         CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, AVX512, compact) == 1);
+        // AMD at the AVX2 tier (Zen 3; Zen 4/5 forced to AVX2): on, both layouts.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, AVX2, compact) == 1);
         // macOS: off on both layouts, whatever the CPU and tier.
         CHECK(bwa3_bwtseed_bwd_start_host_default(1, 0, 0, NEON, compact) == 0);
         CHECK(bwa3_bwtseed_bwd_start_host_default(1, 1, 0, AVX2, compact) == 0);
         CHECK(bwa3_bwtseed_bwd_start_host_default(1, 1, 0, AVX512, compact) == 0);
     }
-    // AMD at AVX2 or below (Zen 3; Zen 4/5 forced to AVX2): off on the default
-    // layout, on with the compact one.
-    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, AVX2, 0) == 0);
-    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, AVX2, 1) == 1);
+    // AMD below AVX2 (not measured): off on the default layout, on with the
+    // compact one.
     CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, SSE41, 0) == 0);
     CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, SSE41, 1) == 1);
     // Another x86 vendor (neither Intel nor AMD): off on the default layout even

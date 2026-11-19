@@ -373,8 +373,10 @@ int32_t bwa3_bwtseed_bwd_start_host_default(int is_apple, int is_intel, int is_a
     if (compact) return 1;                         /* won on every measured host */
     if (is_intel) return 1;
     if (tier == BWAMEM3_TIER_NEON) return 1;       /* aarch64 Linux (Graviton 4) */
-    if (is_amd && tier == BWAMEM3_TIER_AVX512BW) return 1;  /* Zen 4 / Zen 5 native */
-    return 0;  /* AMD at AVX2 or below (Zen 3, forced tiers), any other CPU */
+    /* AMD at AVX2 or AVX-512BW: Zen 3, Zen 4 / Zen 5 native or forced to AVX2.
+     * Explicit tiers, since NEON is not ordered against the x86 tiers. */
+    if (is_amd && (tier == BWAMEM3_TIER_AVX2 || tier == BWAMEM3_TIER_AVX512BW)) return 1;
+    return 0;  /* AMD below AVX2 (unmeasured; mem refuses an x86 tier below AVX2), any other CPU */
 }
 
 int bwa3_bwtseed_bwd_start_pinned(void) { return s_bwtseed_bwd_start_pinned; }
