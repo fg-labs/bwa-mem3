@@ -54,6 +54,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include "fm_index_writer.h"   /* FMI_BWT2BIT_HDR_BYTES */
 #include "ksort.h"        /* smem_sort_rid_mn: per-rid introsort on (key, idx) pairs */
 #include "smem_parked.h"
+#include "seed_jump_pack.h"   /* seed_jump_pack, seed_run_non_acgt */
 #include "profiling.h"
 #include "libsais_build.h"
 
@@ -1006,6 +1007,7 @@ bool FMI_search::shm_scalars_ok(const uint8_t *scalars, int64_t sizes[3],
  * bytes: 2 MB at 8, 33.6 MB at 10, 134 MB at 11, 537 MB at 12. */
 #define SEED_JUMP_DEPTH_DEFAULT 10
 #define SEED_JUMP_DEPTH_MAX     12
+static_assert(SEED_JUMP_DEPTH_MAX <= 16, "seed_jump_pack packs at most 16 bases");
 /* Levels 1..SEED_JUMP_PREFIX are built serially; deeper levels are built per
  * subtree of a SEED_JUMP_PREFIX-base prefix (64 of them), one subtree at a time
  * per worker, so no level needs a barrier. */
@@ -2344,19 +2346,6 @@ void FMI_search::ls_prefetch_cp_occ(const BatchSlot *s)
 #endif
 }
 
-// The 2-bit code of q[0..n), first base most significant, for a jump-table
-// lookup; *any is the OR of the n bases, so *any >= 4 when one is an N.
-static inline uint32_t seed_jump_pack(const uint8_t *q, int32_t n, uint32_t *any)
-{
-    uint32_t code = 0, a = 0;
-    for (int32_t i = 0; i < n; i++) {
-        code = (code << 2) | (q[i] & 3u);
-        a |= q[i];
-    }
-    *any = a;
-    return code;
-}
-
 // Hint a jump-table entry: a 24-byte entry can straddle two lines.
 inline void FMI_search::seed_jump_prefetch(const SeedJumpEntry *e)
 {
@@ -3464,8 +3453,7 @@ void FMI_search::bsd_plan_jump(BwtSeedSlot *s, const uint8_t *enc_qdb,
         const uint8_t *q = enc_qdb + s->offset + s->x;
         uint32_t any;
         if (!s->fwd && s->max_intv > 0 && s->x + minSeedLen <= s->readlength) {
-            uint32_t head = 0;
-            for (int32_t i = 1; i < minSeedLen - jd; i++) head |= q[i];
+            const uint32_t head = seed_run_non_acgt(q + 1, minSeedLen - jd - 1);
             const uint32_t code = seed_jump_pack(q + minSeedLen - jd, jd, &any);
             if ((head | any) < 4) {
                 s->jump = jlev + code;
