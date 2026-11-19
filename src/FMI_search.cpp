@@ -2429,8 +2429,12 @@ void FMI_search::ls_init_slot(BatchSlot *s,
                 s->jdp   = d;
                 s->phase = PH_FWD_TABLE;
 #ifdef ENABLE_PREFETCH
+                /* Level offsets by their recurrence (as ls_advance_forward_table
+                 * walks them) instead of seed_jump_level_off's divide per level. */
+                int64_t off = seed_jump_level_off(1);
                 for (int32_t L = 2; L <= d; L++) {
-                    seed_jump_prefetch(seed_jump + seed_jump_level_off(L) + (code >> (2 * (d - L))));
+                    off = off * 4 + 4;   // seed_jump_level_off(L)
+                    seed_jump_prefetch(seed_jump + off + (code >> (2 * (d - L))));
                 }
 #endif
             }
