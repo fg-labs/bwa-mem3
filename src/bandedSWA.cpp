@@ -3872,8 +3872,8 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
             j512 = _mm512_add_epi8(j512, one512); \
             MAIN_CODE8_CORE(sbt11, h00, h11, e11, f11, f21, zero512, \
                             e_ins512, oe_ins512, e_del512, oe_del512);
-#define EXT13_CELL8_512_GSCORE \
-            if (j >= minq) { \
+#define EXT13_CELL8_512_GSCORE(QE) \
+            if (QE) { \
                 __mmask64 cmp = _mm512_cmpeq_epi8_mask(j512, qlen_off512); \
                 cmp = cmp & _mm512_cmpeq_epi8_mask(tail512, qlen_off512); \
                 cmp = cmp & qlen_valid_k; \
@@ -3883,7 +3883,7 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
             }
         // Masked body: the pre-EXT-13 inline loop, with the F store zeroing from column
         // tail on (see the lane-independence note at the top of the file).
-#define EXT13_CELL8_512_MASKED { \
+#define EXT13_CELL8_512_MASKED(QE) { \
             EXT13_CELL8_512_COMMON \
             __mmask64 cmp2 = _mm512_cmpgt_epi8_mask(head512, pj512); \
             __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(pj512, tail512); \
@@ -3902,7 +3902,7 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
             _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH8), h10); \
             BSW8_NF_TRACK512(h10, f21, pj512) \
             h10 = h11; \
-            EXT13_CELL8_512_GSCORE \
+            EXT13_CELL8_512_GSCORE(QE) \
         }
         // Debug-only (off by default) envelope guard; see BSW8_ASSERT_FAST8_128.
 #ifdef BSW8_ASSERT_ENVELOPE
@@ -3919,7 +3919,7 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
 #endif
         // Fast body: band mask empty here, so h/f stores go unmasked and the argmax
         // updates without the cmp1 (out-of-band) exclusion.
-#define EXT13_CELL8_512_FAST { \
+#define EXT13_CELL8_512_FAST(QE) { \
             EXT13_CELL8_512_COMMON \
             BSW8_ASSERT_FAST8_512(pj512, j512); \
             maxRS1 = bsw8_max512<SIGNED8>(maxRS1, h11); \
@@ -3929,13 +3929,24 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
             _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH8), h10); \
             BSW8_NF_TRACK512(h10, f21, pj512) \
             h10 = h11; \
-            EXT13_CELL8_512_GSCORE \
+            EXT13_CELL8_512_GSCORE(QE) \
         }
-        for (j = beg; j < fast_lo; j++)   EXT13_CELL8_512_MASKED
-        for (j = fast_lo; j < fast_hi; j++) EXT13_CELL8_512_FAST
-        for (j = fast_hi; j < end; j++)   EXT13_CELL8_512_MASKED
-        /* EXT13_CELL8_512_* and BSW8_ASSERT_FAST8_512 stay defined: the AVX-512 lane-compaction
-         * driver (bandedSWA_compact512.inc, included after this kernel) reuses them. */
+        // Columns [lo_, hi_) through BODY, split at minq: a column below it cannot be any lane's
+        // query end, so its query-end capture is skipped (BODY(false)) instead of being tested per
+        // column. mid8_ = clamp(minq, lo_, hi_); every column runs once, in order, through the same
+        // body as before, so the split only moves the j >= minq test out of the loop. (Unrolling
+        // these loops by two, as EXT13_RUN8_256 is by four, measured slower on Zen 4 and SPR.)
+#define EXT13_RUN8_512(lo_, hi_, BODY) { \
+            const int lo8_ = (lo_), hi8_ = (hi_); \
+            const int mid8_ = minq < lo8_ ? lo8_ : (minq > hi8_ ? hi8_ : minq); \
+            for (j = lo8_; j < mid8_; j++) BODY(false) \
+            for (j = mid8_; j < hi8_; j++) BODY(true) \
+        }
+        EXT13_RUN8_512(beg, fast_lo, EXT13_CELL8_512_MASKED)
+        EXT13_RUN8_512(fast_lo, fast_hi, EXT13_CELL8_512_FAST)
+        EXT13_RUN8_512(fast_hi, end, EXT13_CELL8_512_MASKED)
+        /* EXT13_CELL8_512_*, EXT13_RUN8_512 and BSW8_ASSERT_FAST8_512 stay defined: the AVX-512
+         * lane-compaction driver (bandedSWA_compact512.inc, included after this kernel) reuses them. */
         __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(head512, j512);
         __mmask64 cmp2 = _mm512_cmpgt_epi8_mask(j512, tail512);
         cmp1 = cmp1 | cmp2;
@@ -4123,6 +4134,7 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
 #undef EXT13_CELL8_512_GSCORE
 #undef EXT13_CELL8_512_MASKED
 #undef EXT13_CELL8_512_FAST
+#undef EXT13_RUN8_512
 #undef BSW8_ASSERT_FAST8_512
 #undef BSW8_NF_TRACK512
 #undef BSW8_GSCORE_NARROW512
