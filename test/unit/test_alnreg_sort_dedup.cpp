@@ -49,6 +49,7 @@
 #include "alnreg_rescue_fixture.h"
 #include "run_in_child.h"   // forked death test
 #include "temp_dir.h"
+#include "wang_hash64.h"  // the oracle's own copy of hash_64, so a change to the library's is caught
 
 namespace {
 
@@ -289,20 +290,18 @@ extern void bwamem3_dedup_incr_re_stats(unsigned long *calls, unsigned long *bud
 extern void bwamem3_dedup_incremental_set(int on);
 extern void bwamem3_dedup_incr_stats(unsigned long *calls, unsigned long *budget_exhausted,
                                      unsigned long *tie_fallback, unsigned long *moves, int reset);
-// The primary-marking sorts (mem_mark_primary_se): the same tie-detected
-// pdqsort scheme on the (score, is_alt, hash) comparators, against the
-// unconditional introsort they must reproduce. As for every sort here, the
-// contract under test is the RESULT; whether the pdqsort fast path was engaged
-// (rather than the introsort it must equal) is not observable from the array
-// and is covered by the whole-aligner throughput measurement, not by this file.
-extern void bwamem3_primary_sort_by_hash(int n, mem_alnreg_t *a);
-extern void bwamem3_primary_sort_by_hash_exact(int n, mem_alnreg_t *a);
-extern void bwamem3_primary_sort_by_hash_alt(int n, mem_alnreg_t *a);
-extern void bwamem3_primary_sort_by_hash_alt_exact(int n, mem_alnreg_t *a);
+// The primary-marking sorts (mem_mark_primary_se): (key, hash, index) pair
+// sorts on the (score, is_alt, hash) comparators, the hash derived from the read
+// id and each region's entry index rather than stored in the region, against
+// the klib introsort over (region, hash) records they must reproduce, and the
+// whole of mem_mark_primary_se against the stored-hash form it replaced.
+extern void bwamem3_primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out);
+extern void bwamem3_primary_sort_hlt2(int n, mem_alnreg_t *a, uint64_t *hash);
+extern void bwamem3_primary_sort_ref(int n, mem_alnreg_t *a, uint64_t *hash, int alt);
+extern int bwamem3_mark_primary_se_ref(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id);
 // The orders the fast sorts use (the branch-free by-score spelling, the packed
 // primary-marking keys) against the comparators they stand in for.
-extern int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b);
-extern void bwamem3_primary_sort_stats(unsigned long *fast, unsigned long *fallback, int reset);
+extern int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b, uint64_t ha, uint64_t hb);
 
 namespace {
 
@@ -542,25 +541,20 @@ bool incr_agrees_scattered(Rng &rng, const std::vector<mem_alnreg_t> &in, bool *
         if (tied_by_score(e[i - 1], e[i])) { *saw_tie = true; break; }
     return same_records(f, e);
 }
-// A tie under either primary-marking comparator: equal score, is_alt and hash.
-bool tied_by_hash(const mem_alnreg_t &x, const mem_alnreg_t &y) {
-    return x.score == y.score && x.is_alt == y.is_alt && x.hash == y.hash;
-}
-
-// Regions as mem_mark_primary_se sees them: random score/is_alt, and a hash
-// that is either distinct per region (`hash_pool == 0`, the production case:
-// hash_64(id + i) is distinct per i) or drawn from a small pool so that ties
-// -- which in production need a 64-bit collision -- are common. seedcov is the
-// input index so a wrong permutation among tied records is observable.
-std::vector<mem_alnreg_t> primary_regs(Rng &rng, int n, int hash_pool) {
+// Regions as mem_mark_primary_se sees them: random score/is_alt from small
+// ranges, so equal (score, is_alt) runs are long and the order inside them is
+// decided by the tie-break hash alone. seedcov is the input index so a wrong
+// permutation is observable. `alt_pct` is the chance of an ALT hit; at 0 the
+// read has no ALT hit and the ALT re-sort does not run. Overlapping query
+// spans (q in [0, 150)) make mem_mark_primary_se_core mark secondaries.
+std::vector<mem_alnreg_t> primary_regs(Rng &rng, int n, int alt_pct = 50) {
     std::vector<mem_alnreg_t> v = random_regs(rng, n, 0);
     for (int i = 0; i < n; ++i) {
         mem_alnreg_t &r = v[static_cast<size_t>(i)];
         r.score = rng.in(30, 34);   // few distinct scores: long equal-score runs
-        r.is_alt = rng.in(0, 1);   // both comparators order on is_alt
-        r.hash = hash_pool > 0 ? 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(1 + rng.in(0, hash_pool - 1))
-                               : rng.next();
+        r.is_alt = rng.in(0, 99) < alt_pct ? 1 : 0;
         r.seedcov = i;
+        r.sub_n = rng.in(0, 2);     // mem_mark_primary_se adds to it, never resets it
     }
     return v;
 }
@@ -726,53 +720,76 @@ TEST_CASE("mem_sort_dedup_patch on a rescue sequence is byte-identical with the 
     CHECK(re_moves > 0);
     free(opt);
 }
-TEST_CASE("the primary-marking sorts are byte-identical to unconditional ks_introsort"
+TEST_CASE("the primary-marking sorts give the introsort's array, deriving the hashes from the read id"
           * doctest::test_suite("unit/alnreg_sort_dedup")) {
-    // Each variant is its own named SUBCASE so doctest reports and
-    // --subcase-filters them independently. A shared lambda holds the three
-    // hash regimes; the seed rides on with_alt so each variant draws its own
-    // inputs (vi=0 plain / vi=1 alt). Two distinctly-named subcases
-    // (not a loop of same-named ones) compose correctly with doctest's
-    // re-enter-per-subcase model.
-    struct Variant { sort_fn fast, exact; bool with_alt; };
-    auto check_variant = [](const Variant &v) {
-        const uint64_t s = v.with_alt ? 1u : 0u;
-        unsigned long fast = 0, fallback = 0;
-        {   // distinct hashes: the production shape (no ties, pdqsort path)
-            Rng rng(0x9e370010ULL + s);
-            bool saw_tie = false;
-            bwamem3_primary_sort_stats(NULL, NULL, 1);
-            for (int t = 0; t < 150; ++t)
-                CHECK(agrees(primary_regs(rng, 1 + t, 0), v.fast, v.exact, tied_by_hash, &saw_tie));
-            CHECK_FALSE(saw_tie);
-            // Every call from DEDUP_SORT_PDQ_MIN (9) regions up kept the fast path.
-            bwamem3_primary_sort_stats(&fast, &fallback, 1);
-            CHECK(fast == 150UL - 8UL);
-            CHECK(fallback == 0UL);
+    // Every size from 1 to 150 and both sorts. The reference is the klib
+    // introsort over (region, hash) records with hash_64(id + i) beside region
+    // i, the array bwa-mem2 sorted when the hash lived in the region. Both the
+    // regions (byte for byte) and the hashes that come back must match.
+    Rng rng(0x9e370010ULL);
+    const int64_t ids[] = {0, 1, 7, 1000003, INT64_C(1) << 40, INT64_MAX - 200};
+    for (int t = 0; t < 150; ++t) {
+        const int n = 1 + t;
+        const int64_t id = ids[t % 6];
+        CAPTURE(n);
+        CAPTURE(id);
+        const std::vector<mem_alnreg_t> in = primary_regs(rng, n);
+        // The hashes on entry, as the stored-hash code stamped them.
+        std::vector<uint64_t> h_in(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) h_in[static_cast<size_t>(i)] = bwa_tests::wang_hash64(static_cast<uint64_t>(id + i));
+        {
+            std::set<uint64_t> distinct(h_in.begin(), h_in.end());
+            REQUIRE(distinct.size() == h_in.size());   // the hash is a bijection
         }
-        {   // colliding hashes: the introsort fallback
-            Rng rng(0x9e370020ULL + s);
-            bool saw_tie = false;
-            for (int t = 0; t < 150; ++t)
-                CHECK(agrees(primary_regs(rng, 1 + t, 3), v.fast, v.exact, tied_by_hash, &saw_tie));
-            CHECK(saw_tie);
-            bwamem3_primary_sort_stats(&fast, &fallback, 1);
-            CHECK(fallback > 0UL);
-        }
-        {   // mixed
-            Rng rng(0x9e370030ULL + s);
-            bool saw_tie = false;
-            for (int t = 0; t < 150; ++t)
-                CHECK(agrees(primary_regs(rng, 1 + t, 1 + t), v.fast, v.exact, tied_by_hash, &saw_tie));
-            CHECK(saw_tie);
-        }
-    };
-    SUBCASE("plain primary-marking sort (by hash)") {
-        check_variant({bwamem3_primary_sort_by_hash, bwamem3_primary_sort_by_hash_exact, false});
+        // First sort.
+        std::vector<mem_alnreg_t> f(in), e(in);
+        std::vector<uint64_t> hf(static_cast<size_t>(n)), he(h_in);
+        bwamem3_primary_sort_hlt(n, f.data(), id, hf.data());
+        bwamem3_primary_sort_ref(n, e.data(), he.data(), 0);
+        CHECK(same_records(f, e));
+        CHECK(hf == he);
+        // The ALT re-sort, from where the first left the regions and hashes.
+        bwamem3_primary_sort_hlt2(n, f.data(), hf.data());
+        bwamem3_primary_sort_ref(n, e.data(), he.data(), 1);
+        CHECK(same_records(f, e));
+        CHECK(hf == he);
     }
-    SUBCASE("alt-aware primary-marking sort (by hash)") {
-        check_variant({bwamem3_primary_sort_by_hash_alt, bwamem3_primary_sort_by_hash_alt_exact, true});
+}
+
+TEST_CASE("mem_mark_primary_se is field-for-field the stored-hash form on equal-score, ALT and overlapping hits"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // The whole marking, not just the sorts: secondary, secondary_all, sub,
+    // sub_n, alt_sc, the order of the regions and the n_pri return, compared
+    // byte for byte against the stored-hash reference on the same input. The
+    // fixtures cover reads with no ALT hit, all-ALT reads (n_pri == 0), mixed
+    // reads (the re-sort and the second marking round), and n == 1.
+    mem_opt_t *opt = mem_opt_init();
+    Rng rng(0x9e370011ULL);
+    const int alt_pcts[] = {0, 100, 30, 70};
+    int mixed = 0, all_alt = 0, no_alt = 0, with_secondary = 0;
+    for (int t = 0; t < 600; ++t) {
+        const int n = 1 + static_cast<int>(rng.next() % 40);
+        const int alt_pct = alt_pcts[t % 4];
+        const int64_t id = static_cast<int64_t>(rng.next() >> 2);
+        CAPTURE(t);
+        std::vector<mem_alnreg_t> f = primary_regs(rng, n, alt_pct);
+        std::vector<mem_alnreg_t> e(f);
+        const int nf = mem_mark_primary_se(opt, n, f.data(), id);
+        const int ne = bwamem3_mark_primary_se_ref(opt, n, e.data(), id);
+        CHECK(nf == ne);
+        CHECK(same_records(f, e));
+        if (ne > 0 && ne < n) ++mixed;
+        else if (ne == 0) ++all_alt;
+        else ++no_alt;
+        for (const mem_alnreg_t &r : f)
+            if (r.secondary >= 0) { ++with_secondary; break; }
     }
+    // Each branch of the marking ran.
+    CHECK(mixed > 0);
+    CHECK(all_alt > 0);
+    CHECK(no_alt > 0);
+    CHECK(with_secondary > 0);
+    free(opt);
 }
 
 namespace {
@@ -1229,7 +1246,7 @@ TEST_CASE("each fast-sort order agrees with the comparator it stands in for"
     // is_alt field.
     Rng rng(0x9e370040ULL);
     const int64_t rbs[] = {0, 1, 2, INT64_MAX, INT64_MIN};
-    const uint64_t hashes[] = {0, 1, 2, UINT64_MAX};
+    const uint64_t hashes[] = {0, 1, 2, UINT64_MAX};   // the hash rides beside the region
     const int scores[] = {INT_MIN, INT_MIN + 1, -2, -1, 0, 1, INT_MAX - 1, INT_MAX};
     int n = 0;
     for (int t = 0; t < 20000; ++t) {
@@ -1237,10 +1254,10 @@ TEST_CASE("each fast-sort order agrees with the comparator it stands in for"
         memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
         a.score = scores[rng.next() % 8];     b.score = scores[rng.next() % 8];
         a.is_alt = (int)(rng.next() % 4) - 2; b.is_alt = (int)(rng.next() % 4) - 2;
-        a.hash = hashes[rng.next() % 4];      b.hash = hashes[rng.next() % 4];
+        const uint64_t ha = hashes[rng.next() % 4], hb = hashes[rng.next() % 4];
         a.rb = rbs[rng.next() % 5];           b.rb = rbs[rng.next() % 5];
         a.qb = (int)(rng.next() % 3);         b.qb = (int)(rng.next() % 3);
-        CHECK(bwamem3_sort_orders_agree(&a, &b));
+        CHECK(bwamem3_sort_orders_agree(&a, &b, ha, hb));
         ++n;
     }
     CHECK(n == 20000);

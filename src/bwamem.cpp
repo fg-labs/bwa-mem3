@@ -1044,8 +1044,8 @@ static inline mem_alnreg_t *alnreg_save_buf(int n)
  * ks_introsort(name, n, a) would, but via pdqsort_##name whenever `lt` sees no
  * tie. `lt` must be the comparator KSORT_INIT was given, and pdqsort_##name's
  * comparator must define the same strict order. Used for the in-place dedup
- * sorts below; the primary-marking sorts use the (key, index) form
- * PRIMARY_KEY_SORT_INIT. */
+ * sorts below; the primary-marking sorts use (key, hash, index) pairs
+ * (primary_sort_hlt). */
 #define DEDUP_TIE_SORT_INIT(fn, name, lt)                                        \
     static void fn(int n, mem_alnreg_t *a)                                       \
     {                                                                            \
@@ -1140,9 +1140,8 @@ PDQSORT_BRANCHLESS_INIT(dedup_psc, dedup_pair_sc, dedup_psc_lt_bf)
  * each grown geometrically and reused across calls (bytes-backed to share the
  * u8vec holder). Return NULL only on allocation failure, leaving the existing
  * buffer intact; the caller then takes the in-place path. Also used by the
- * primary-marking sorts (PRIMARY_KEY_SORT_INIT), which run in
- * mem_mark_primary_se, never while a dedup sort holds data here; they fall
- * back to the introsort if the region array overlaps the gather buffer. */
+ * primary-marking sorts' pairs (primary_sort_hlt), which live in
+ * mem_mark_primary_se, never while a dedup sort holds data here. */
 static inline void *dedup_pair_buf(size_t want)
 {
     static thread_local u8vec_scratch_t pairs;
@@ -1484,38 +1483,31 @@ void bwamem3_dedup_perm_sort_by_score(int n, mem_alnreg_t *a)
     memcpy(a, tmp, (size_t)n * sizeof(*a));
 }
 
-#define alnreg_hlt(a, b)  ((a).score > (b).score || ((a).score == (b).score && ((a).is_alt < (b).is_alt || ((a).is_alt == (b).is_alt && (a).hash < (b).hash))))
-KSORT_INIT(mem_ars_hash, mem_alnreg_t, alnreg_hlt)
-
-#define alnreg_hlt2(a, b) ((a).is_alt < (b).is_alt || ((a).is_alt == (b).is_alt && ((a).score > (b).score || ((a).score == (b).score && (a).hash < (b).hash))))
-KSORT_INIT(mem_ars_hash2, mem_alnreg_t, alnreg_hlt2)
-
-/* The primary-marking sorts, via the same tie-detected scheme as the dedup
- * sorts: a fast sort whose result is kept when the sorted array has no tied
- * adjacent pair -- then the order is unique and equals introsort's -- else the
- * klib introsort on the untouched input, so ties keep the permutation
- * bwa-mem2's output is defined by. Both comparators end on `hash`, a 64-bit
- * per-region value (hash_64(id + i)), so a tie needs a hash collision at equal
- * score and is_alt and the fallback essentially never runs. Arrays below
- * DEDUP_SORT_PDQ_MIN (9) take the introsort directly.
+/* The primary-marking sorts. mem_mark_primary_se orders a read's regions by
+ * alnreg_hlt (score descending, then is_alt ascending, then a per-region
+ * tie-break hash) and, when the read has both primary-assembly and ALT hits,
+ * re-sorts them by alnreg_hlt2 (is_alt, then score, then the hash). The hash is
+ * hash_64(id + i), i being the region's index on entry to mem_mark_primary_se,
+ * and nothing but these two sorts reads it. So the region does not store it: the
+ * sort derives it and carries it beside each region, in the (key, hash, index)
+ * pair it orders.
  *
- * Like the permutation-gather dedup sorts, the fast sort orders (key, index)
- * pairs rather than the 112-byte records: each comparator is packed into a
- * lexicographic unsigned key (k0, hash), the pairs are pdqsorted, and the
- * records are gathered once through the pairs into a separate buffer. The
- * gathered records are then scanned with the comparator itself, so a tie --
- * or a key that ever drifted from its comparator -- shows as !lt and falls
- * back to the introsort. The input is untouched until the final copy back, so
- * the fallback needs no save copy.
+ * hash_64 is a bijection on 64-bit words (every step adds a shifted complement,
+ * xorshifts, or multiplies by an odd constant, and each is invertible), so the
+ * hashes of id + i for i in [0, n) are pairwise distinct. Both comparators are
+ * then strict total orders on the regions of one call: no two regions compare
+ * equal, the sorted order is unique, and any correct sort gives the same array
+ * as bwa's ks_introsort on records that carried the hash. That is why there is
+ * no tie scan and no introsort fallback here.
  *
  * The keys: `score` descending is the strictly decreasing bijection
  * score -> UINT32_MAX - (score ^ 0x80000000) from int32 to uint32, and the
  * signed 2-bit `is_alt` ascending is is_alt + 0x8000 in 16 bits. alnreg_hlt
  * (score, is_alt, hash) packs k0 = score_key << 16 | alt_key; alnreg_hlt2
- * (is_alt, score, hash) packs k0 = alt_key << 32 | score_key. The fields sit
- * in disjoint bit ranges, so x sorts before y under the comparator iff
- * (k0, hash)(x) < (k0, hash)(y), and the keys are equal iff neither order
- * holds. bwamem3_sort_orders_agree checks this on extreme values. */
+ * (is_alt, score, hash) packs k0 = alt_key << 32 | score_key. The fields sit in
+ * disjoint bit ranges, so x sorts before y under the comparator iff
+ * (k0, hash)(x) < (k0, hash)(y). bwamem3_sort_orders_agree checks this on
+ * extreme values. */
 typedef struct { uint64_t k0, hash; uint32_t idx; } primary_pair;
 static inline uint64_t primary_score_key(int score)
 {
@@ -1533,86 +1525,121 @@ static inline uint64_t primary_hlt2_k0(const mem_alnreg_t &r)
 #define primary_pair_lt(a, b) (((a).k0 < (b).k0) | (((a).k0 == (b).k0) & ((a).hash < (b).hash)))
 PDQSORT_BRANCHLESS_INIT(primary_pair, primary_pair, primary_pair_lt)
 
-/* Test-only counts of the primary-marking sorts that took the fast path and
- * those (n >= DEDUP_SORT_PDQ_MIN) that fell back to the introsort, per thread. */
-static thread_local unsigned long g_primary_sort_fast = 0, g_primary_sort_fallback = 0;
-
-/* Emit `static void fn(int n, mem_alnreg_t *a)` that sorts `a` exactly as
- * ks_introsort(name, n, a) would, through (k0fn(a[i]), a[i].hash, i) pairs.
- * k0fn must pack `lt`, the comparator KSORT_INIT `name` was given (see above).
- * On pair or gather buffer OOM, or if `a` overlaps the gather buffer, it takes
- * the introsort directly. */
-#define PRIMARY_KEY_SORT_INIT(fn, name, k0fn, lt)                                \
-    static void fn(int n, mem_alnreg_t *a)                                       \
-    {                                                                            \
-        primary_pair *p;                                                         \
-        mem_alnreg_t *g;                                                         \
-        if (n < DEDUP_SORT_PDQ_MIN) {                                            \
-            ks_introsort(name, n, a);                                            \
-            return;                                                              \
-        }                                                                        \
-        if ((p = (primary_pair *)dedup_pair_buf((size_t)n * sizeof(*p))) == NULL || \
-            (g = dedup_gather_buf(n)) == NULL || (a < g + n && g < a + n)) {     \
-            ++g_primary_sort_fallback;                                           \
-            ks_introsort(name, n, a);                                            \
-            return;                                                              \
-        }                                                                        \
-        for (int i = 0; i < n; ++i) {                                            \
-            p[i].k0 = k0fn(a[i]); p[i].hash = a[i].hash; p[i].idx = (uint32_t)i; \
-        }                                                                        \
-        pdqsort_primary_pair(n, p);                                              \
-        for (int i = 0; i < n; ++i) g[i] = a[p[i].idx];                          \
-        for (int i = 1; i < n; ++i) {                                            \
-            /* `g` is sorted, so !lt(g[i-1], g[i]) means a tie (or a drifted key). */ \
-            if (!lt(g[i - 1], g[i])) {                                           \
-                ++g_primary_sort_fallback;                                       \
-                ks_introsort(name, n, a);                                        \
-                return;                                                          \
-            }                                                                    \
-        }                                                                        \
-        ++g_primary_sort_fast;                                                   \
-        memcpy(a, g, (size_t)n * sizeof(*a));                                    \
+/* Put the regions in the order the sorted pairs name, a[j] = (old) a[p[j].idx],
+ * one cycle at a time through a single temporary, so each region moves about
+ * once. Leaves p[j].idx == j: `p` then describes the sorted array in place. */
+static void primary_apply_order(int n, mem_alnreg_t *a, primary_pair *p)
+{
+    for (int j = 0; j < n; ++j) {
+        uint32_t src = p[j].idx;
+        if (src == (uint32_t)j) continue;
+        const mem_alnreg_t tmp = a[j];
+        uint32_t k = (uint32_t)j;
+        do {
+            a[k] = a[src];
+            p[k].idx = k;
+            k = src;
+            src = p[k].idx;
+        } while (src != (uint32_t)j);
+        a[k] = tmp;
+        p[k].idx = k;
     }
+}
 
-PRIMARY_KEY_SORT_INIT(primary_sort_by_hash,     mem_ars_hash,  primary_hlt_k0,  alnreg_hlt)
-PRIMARY_KEY_SORT_INIT(primary_sort_by_hash_alt, mem_ars_hash2, primary_hlt2_k0, alnreg_hlt2)
+/* mem_mark_primary_se's first sort: a[0, n) by alnreg_hlt with the tie-break
+ * hashes hash_64(id + i) (or hash_in[i]). Returns the pairs in the sorted order (p[j].hash is
+ * a[j]'s hash, p[j].idx == j) for primary_sort_hlt2. They live in this thread's
+ * dedup pair scratch and stay valid until the next dedup_pair_buf call, which
+ * nothing between the two sorts makes. */
+static primary_pair *primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, const uint64_t *hash_in = NULL)
+{
+    primary_pair *p = (primary_pair *)dedup_pair_buf((size_t)n * sizeof(*p));
+    xassert(p != NULL, "out of memory: primary-marking sort pairs");
+    for (int i = 0; i < n; ++i) {
+        p[i].k0 = primary_hlt_k0(a[i]);
+        p[i].hash = hash_in ? hash_in[i] : hash_64(id + i);   // hash_in: the --meth-mapq shadow's given hashes
+        p[i].idx = (uint32_t)i;
+    }
+    pdqsort_primary_pair(n, p);
+    primary_apply_order(n, a, p);
+    return p;
+}
 
-/* Exposed for test/unit/test_alnreg_sort_dedup.cpp: the tie-detected form and
- * the unconditional introsort it must reproduce, array for array. */
-void bwamem3_primary_sort_by_hash(int n, mem_alnreg_t *a)               { primary_sort_by_hash(n, a); }
-void bwamem3_primary_sort_by_hash_exact(int n, mem_alnreg_t *a)         { ks_introsort(mem_ars_hash, n, a); }
-void bwamem3_primary_sort_by_hash_alt(int n, mem_alnreg_t *a)           { primary_sort_by_hash_alt(n, a); }
+/* The ALT re-sort: a[0, n) by alnreg_hlt2, the hashes riding in `p` as
+ * primary_sort_hlt left them (p[i] belongs to a[i], p[i].idx == i). The regions
+ * have not moved since, so each keeps the hash it was given on entry. */
+static void primary_sort_hlt2(int n, mem_alnreg_t *a, primary_pair *p)
+{
+    for (int i = 0; i < n; ++i) p[i].k0 = primary_hlt2_k0(a[i]);
+    pdqsort_primary_pair(n, p);
+    primary_apply_order(n, a, p);
+}
+
+/* The order the sorts above must reproduce, as bwa-mem2 defines it: the klib
+ * introsort over records that carry their hash. Test-only reference (see the
+ * bwamem3_primary_* exports below and bwamem3_mark_primary_se_ref). */
+typedef struct { mem_alnreg_t r; uint64_t hash; } primary_ref_t;
+#define primary_ref_lt(a, b)  ((a).r.score > (b).r.score || ((a).r.score == (b).r.score && ((a).r.is_alt < (b).r.is_alt || ((a).r.is_alt == (b).r.is_alt && (a).hash < (b).hash))))
+#define primary_ref_lt2(a, b) ((a).r.is_alt < (b).r.is_alt || ((a).r.is_alt == (b).r.is_alt && ((a).r.score > (b).r.score || ((a).r.score == (b).r.score && (a).hash < (b).hash))))
+KSORT_INIT(primary_ref_hlt, primary_ref_t, primary_ref_lt)
+KSORT_INIT(primary_ref_hlt2, primary_ref_t, primary_ref_lt2)
+
+/* ks_introsort of a[0, n) with hash[i] beside a[i] (alt: by alnreg_hlt2, else
+ * alnreg_hlt); hash is permuted with the regions. */
+static void primary_sort_ref(int n, mem_alnreg_t *a, uint64_t *hash, int alt)
+{
+    std::vector<primary_ref_t> v((size_t)n);
+    for (int i = 0; i < n; ++i) { v[(size_t)i].r = a[i]; v[(size_t)i].hash = hash[i]; }
+    if (alt) ks_introsort(primary_ref_hlt2, (size_t)n, v.data());
+    else     ks_introsort(primary_ref_hlt, (size_t)n, v.data());
+    for (int i = 0; i < n; ++i) { a[i] = v[(size_t)i].r; hash[i] = v[(size_t)i].hash; }
+}
+
+/* Exposed for test/unit/test_alnreg_sort_dedup.cpp. bwamem3_primary_sort_hlt:
+ * mem_mark_primary_se's first sort, the hashes it derived written to
+ * hash_out[0, n) in the sorted order. bwamem3_primary_sort_hlt2: the ALT
+ * re-sort, hash[i] beside a[i] (in and out). bwamem3_primary_sort_ref: the
+ * introsort reference for either. */
+void bwamem3_primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out)
+{
+    if (n < 1) return;
+    if (n == 1) { hash_out[0] = hash_64(id); return; }
+    const primary_pair *p = primary_sort_hlt(n, a, id);
+    for (int i = 0; i < n; ++i) hash_out[i] = p[i].hash;
+}
+void bwamem3_primary_sort_hlt2(int n, mem_alnreg_t *a, uint64_t *hash)
+{
+    if (n < 2) return;
+    primary_pair *p = (primary_pair *)dedup_pair_buf((size_t)n * sizeof(*p));
+    xassert(p != NULL, "out of memory: primary-marking sort pairs");
+    for (int i = 0; i < n; ++i) { p[i].hash = hash[i]; p[i].idx = (uint32_t)i; }
+    primary_sort_hlt2(n, a, p);
+    for (int i = 0; i < n; ++i) hash[i] = p[i].hash;
+}
+void bwamem3_primary_sort_ref(int n, mem_alnreg_t *a, uint64_t *hash, int alt)
+{
+    primary_sort_ref(n, a, hash, alt);
+}
 /* Exposed for test/unit/test_alnreg_sort_dedup.cpp: 1 if each order the fast
  * sorts use agrees with the comparator it stands in for on (a, b): the
  * branch-free dedup_psc_lt_bf with dedup_psc_lt, and the packed primary keys
- * with alnreg_hlt / alnreg_hlt2 (including a tie exactly when neither order
- * holds). A drifted order would not change output (the tie scans use the
- * comparators and fall back to the introsort), only silently lose the fast
- * path, which bwamem3_primary_sort_stats lets the tests see. */
-int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b)
+ * (with the regions' hashes ha, hb) with alnreg_hlt / alnreg_hlt2, including a
+ * tie exactly when neither order holds. */
+int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b, uint64_t ha_, uint64_t hb_)
 {
     dedup_pair_sc pa, pb;
     pa.score = a->score; pa.rb = a->rb; pa.qb = a->qb; pa.idx = 0;
     pb.score = b->score; pb.rb = b->rb; pb.qb = b->qb; pb.idx = 1;
-    primary_pair ha = {primary_hlt_k0(*a), a->hash, 0}, hb = {primary_hlt_k0(*b), b->hash, 1};
-    primary_pair h2a = {primary_hlt2_k0(*a), a->hash, 0}, h2b = {primary_hlt2_k0(*b), b->hash, 1};
-    const bool hlt_tie = !alnreg_hlt(*a, *b) && !alnreg_hlt(*b, *a);
-    const bool hlt2_tie = !alnreg_hlt2(*a, *b) && !alnreg_hlt2(*b, *a);
-    return (!!alnreg_hlt(*a, *b) == !!primary_pair_lt(ha, hb)) &&
+    primary_ref_t ra = {*a, ha_}, rb = {*b, hb_};
+    primary_pair ha = {primary_hlt_k0(*a), ha_, 0}, hb = {primary_hlt_k0(*b), hb_, 1};
+    primary_pair h2a = {primary_hlt2_k0(*a), ha_, 0}, h2b = {primary_hlt2_k0(*b), hb_, 1};
+    const bool hlt_tie = !primary_ref_lt(ra, rb) && !primary_ref_lt(rb, ra);
+    const bool hlt2_tie = !primary_ref_lt2(ra, rb) && !primary_ref_lt2(rb, ra);
+    return (!!primary_ref_lt(ra, rb) == !!primary_pair_lt(ha, hb)) &&
            (hlt_tie == (ha.k0 == hb.k0 && ha.hash == hb.hash)) &&
-           (!!alnreg_hlt2(*a, *b) == !!primary_pair_lt(h2a, h2b)) &&
+           (!!primary_ref_lt2(ra, rb) == !!primary_pair_lt(h2a, h2b)) &&
            (hlt2_tie == (h2a.k0 == h2b.k0 && h2a.hash == h2b.hash)) &&
            (!!dedup_psc_lt(pa, pb) == !!dedup_psc_lt_bf(pa, pb));
-}
-void bwamem3_primary_sort_by_hash_alt_exact(int n, mem_alnreg_t *a)     { ks_introsort(mem_ars_hash2, n, a); }
-/* Exposed for test/unit/test_alnreg_sort_dedup.cpp: this thread's counts of
- * primary-marking sorts (n >= DEDUP_SORT_PDQ_MIN) that kept the fast path and
- * that fell back to the introsort; `reset` zeroes them after reading. */
-void bwamem3_primary_sort_stats(unsigned long *fast, unsigned long *fallback, int reset)
-{
-    if (fast) *fast = g_primary_sort_fast;
-    if (fallback) *fallback = g_primary_sort_fallback;
-    if (reset) g_primary_sort_fast = g_primary_sort_fallback = 0;
 }
 
 #if MATE_SORT
@@ -5015,8 +5042,7 @@ int64_t sort_classify(mem_cache *mmc, int64_t pcnt, int tid)
 
 /* [dedup-reads] Phase 2: deep-copy one read's regs from its representative.
  * mem_alnreg_t is POD (its only pointer, ->c, is dangling-by-design and NULL'd
- * at kernel2 exit; ->hash is (re)stamped later per-read in the SAM stage), so a
- * plain memcpy is a valid deep copy. Capacity m := n is fine -- the SAM stage's
+ * at kernel2 exit), so a plain memcpy is a valid deep copy. Capacity m := n is fine -- the SAM stage's
  * rescue kv_push appends realloc on n == m. Ownership matches worker_sam's
  * free(w->regs[i].a): each DUP owns an independent allocation. */
 static inline void read_memo_copy_regs(mem_alnreg_v *dst, const mem_alnreg_v *src)
@@ -5039,8 +5065,8 @@ static inline void read_memo_copy_regs(mem_alnreg_v *dst, const mem_alnreg_v *sr
 
 /* [dedup-reads] VERIFY (BWAMEM3_DEDUP_READS_VERIFY): the first mem_alnreg_t field
  * that differs between a duplicate's own regs and its representative's, or NULL
- * if identical. Excludes ->c (dangling, NULL'd at kernel2 exit), ->hash (set
- * per-read later in the SAM stage) and ->dedup_re_rank (perf-only sort scratch);
+ * if identical. Excludes ->c (dangling, NULL'd at kernel2 exit) and
+ * ->dedup_re_rank (perf-only sort scratch);
  * everything else is the position-invariant payload the memo copies. */
 static const char *read_memo_alnreg_field_diff(const mem_alnreg_t *a, const mem_alnreg_t *b)
 {
@@ -5326,6 +5352,8 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
     return end;
 }
 
+static int mem_mark_primary_se_rec(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id);
+
 static void worker_sam(void *data, int seqid, int batch_size, int tid)
 {
     worker_t *w = (worker_t*) data;
@@ -5351,7 +5379,7 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
             if (i + 1 < seqid + batch_size && w->regs[i+1].n > 0)
                 mem_prefetch_cigar_ref(mem_aln_bns(w), mem_aln_pac(w), w->regs[i+1].a[0].rb);
             const int64_t mark_id = mem_tie_break_id(w->opt, w->seqs[i].name, w->n_processed + i);
-            mem_mark_primary_se(w->opt, w->regs[i].n, w->regs[i].a, mark_id);
+            mem_mark_primary_se_rec(w->opt, w->regs[i].n, w->regs[i].a, mark_id);
 #if V17  // Feature from v0.7.17 of orig. bwa-mem
             if (w->opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(w->opt->T, &w->regs[i]);
 #endif
@@ -5856,10 +5884,12 @@ struct mark_primary_scratch_t {
     ~mark_primary_scratch_t() { kv_destroy(v); }
 };
 
-/* keep_hash: sort and mark with the hashes a[] already carries instead of assigning
- * hash_64(id + i) by input position (--meth-mapq's conversion-blind shadow re-marks regions the
- * real pass already sorted, and must break equal-score ties as that pass did). */
-static int mem_mark_primary_se_impl(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id, bool keep_hash)
+/* hash_in: sort and mark with tie-break hashes hash_in[i] for a[i] instead of hash_64(id + i)
+ * (--meth-mapq's conversion-blind shadow re-marks regions the real pass already sorted, and must
+ * break equal-score ties as that pass did). rec_pos: write each region's input position i to
+ * dedup_re_rank (perf-only scratch, dead after marking) so that shadow can rebuild those hashes. */
+static int mem_mark_primary_se_impl(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id,
+                                    const uint64_t *hash_in, bool rec_pos)
 {
     int i, n_pri;
     /* Per-thread scratch for the overlap index set. Reused across every read on
@@ -5882,17 +5912,18 @@ static int mem_mark_primary_se_impl(const mem_opt_t *opt, int n, mem_alnreg_t *a
     if (n == 1) {
         a[0].sub = a[0].alt_sc = 0;
         a[0].secondary = a[0].secondary_all = -1;
-        if (!keep_hash) a[0].hash = hash_64(id);
+        if (rec_pos) a[0].dedup_re_rank = 0;
         return a[0].is_alt ? 0 : 1;
     }
 
     for (i = n_pri = 0; i < n; ++i)
     {
         a[i].sub = a[i].alt_sc = 0, a[i].secondary = a[i].secondary_all = -1;
-        if (!keep_hash) a[i].hash = hash_64(id+i);
+        if (rec_pos) a[i].dedup_re_rank = i;   // the input position: hash_64(id + i) is its tie-break
         if (!a[i].is_alt) ++n_pri;
     }
-    primary_sort_by_hash(n, a);   /* == ks_introsort(mem_ars_hash), see the wrapper */
+    /* == ks_introsort by (score, is_alt, hash_64(id + i)), or hash_in[i]; the hashes ride in pr */
+    primary_pair *pr = primary_sort_hlt(n, a, id, hash_in);
     mem_mark_primary_se_core(opt, n, a, &z);
     for (i = 0; i < n; ++i)
     {
@@ -5904,7 +5935,7 @@ static int mem_mark_primary_se_impl(const mem_opt_t *opt, int n, mem_alnreg_t *a
     if (n_pri >= 0 && n_pri < n)
     {
         kv_resize(int, z, n);
-        if (n_pri > 0) primary_sort_by_hash_alt(n, a);   /* == ks_introsort(mem_ars_hash2) */
+        if (n_pri > 0) primary_sort_hlt2(n, a, pr);   /* == ks_introsort by (is_alt, score, hash) */
         for (i = 0; i < n; ++i) z.a[a[i].secondary_all] = i;
         for (i = 0; i < n; ++i)
         {
@@ -5930,7 +5961,66 @@ static int mem_mark_primary_se_impl(const mem_opt_t *opt, int n, mem_alnreg_t *a
 
 int mem_mark_primary_se(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id)
 {
-    return mem_mark_primary_se_impl(opt, n, a, id, false);
+    return mem_mark_primary_se_impl(opt, n, a, id, NULL, false);
+}
+
+/* worker_sam's single-end marking: under --meth-mapq conversion-blind, also leaves each region's
+ * input position (its tie-break hash is hash_64(id + position)) in dedup_re_rank, for
+ * mem_meth_blind_se_caps to re-mark with the same hashes. */
+static int mem_mark_primary_se_rec(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id)
+{
+    return mem_mark_primary_se_impl(opt, n, a, id, NULL, meth_mapq_conversion_blind(opt) != 0);
+}
+
+/* Exposed for test/unit/test_alnreg_sort_dedup.cpp: mem_mark_primary_se as it
+ * was when each region stored its hash, written against the klib introsort of
+ * (region, hash) records (primary_sort_ref). The test runs both on the same
+ * input and compares every field. */
+int bwamem3_mark_primary_se_ref(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id)
+{
+    int i, n_pri;
+    int_v z;
+    kv_init(z);
+    if (n == 0) return 0;
+    std::vector<uint64_t> h((size_t)n);
+    for (i = n_pri = 0; i < n; ++i)
+    {
+        a[i].sub = a[i].alt_sc = 0, a[i].secondary = a[i].secondary_all = -1, h[(size_t)i] = hash_64(id+i);
+        if (!a[i].is_alt) ++n_pri;
+    }
+    primary_sort_ref(n, a, h.data(), 0);
+    mem_mark_primary_se_core(opt, n, a, &z);
+    for (i = 0; i < n; ++i)
+    {
+        mem_alnreg_t *p = &a[i];
+        p->secondary_all = i;
+        if (!p->is_alt && p->secondary >= 0 && a[p->secondary].is_alt)
+            p->alt_sc = a[p->secondary].score;
+    }
+    if (n_pri >= 0 && n_pri < n)
+    {
+        kv_resize(int, z, n);
+        if (n_pri > 0) primary_sort_ref(n, a, h.data(), 1);
+        for (i = 0; i < n; ++i) z.a[a[i].secondary_all] = i;
+        for (i = 0; i < n; ++i)
+        {
+            if (a[i].secondary >= 0)
+            {
+                a[i].secondary_all = z.a[a[i].secondary];
+                if (a[i].is_alt) a[i].secondary = INT_MAX;
+            } else a[i].secondary_all = -1;
+        }
+        if (n_pri > 0) {
+            for (i = 0; i < n_pri; ++i) a[i].sub = 0, a[i].secondary = -1;
+            mem_mark_primary_se_core(opt, n_pri, a, &z);
+        }
+    }
+    else {
+        for (i = 0; i < n; ++i)
+            a[i].secondary_all = a[i].secondary;
+    }
+    kv_destroy(z);
+    return n_pri;
 }
 
 /************************
@@ -7138,8 +7228,12 @@ static int mem_meth_blind_se_caps(const mem_opt_t *opt, const bntseq_t *bns, con
               && (a->a[k].secondary >= 0 ? (int64_t)a->a[k].score + bound[k] >= thr : n_pri > 1);
     if (!any) return 0;
     static thread_local std::vector<mem_alnreg_t> c;
+    static thread_local std::vector<uint64_t> h;
     c.assign(a->a, a->a + n);
+    h.resize((size_t)n);
     for (int k = 0; k < n; ++k) {
+        // the real pass's tie-break hash, from the input position only mem_mark_primary_se_rec leaves here
+        h[(size_t)k] = hash_64(id + c[k].dedup_re_rank);
         c[k].dedup_re_rank = k; // identity through the re-sort below (a scratch field)
         c[k].sub_n = 0;         // mem_mark_primary_se counts it up from 0
         if (bound[k] > 0 && (c[k].secondary < 0 || (int64_t)c[k].score + bound[k] >= thr))
@@ -7147,7 +7241,7 @@ static int mem_meth_blind_se_caps(const mem_opt_t *opt, const bntseq_t *bns, con
     }
     mem_alnreg_v v = { (size_t)n, (size_t)n, c.data(), a->capped_w };
     // with the real pass's hashes: re-deriving them from the sorted order could swap equal scores
-    mem_mark_primary_se_impl(opt, n, v.a, id, true);
+    mem_mark_primary_se_impl(opt, n, v.a, id, h.data(), false);
 #if V17
     if (opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(opt->T, &v);
 #endif

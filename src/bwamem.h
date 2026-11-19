@@ -492,16 +492,12 @@ typedef struct mem_alnreg_t {
      * as unranked; the --dedup-reads memo copy instead carries the
      * representative's rank, which the sort validates rather than trusts. */
     int32_t dedup_re_rank;
-    /* `c` and `hash` never live at the same time, so they share 8 bytes.
-     * c: back-pointer to the originating chain, set at alnreg creation and read
+    /* Back-pointer to the originating chain, set at alnreg creation and read
      * only by the seedcov walks inside extension; mem_kernel2_core NULLs it at
-     * exit, after which the chain is freed. hash: the tie-break key, written
-     * first by mem_mark_primary_se in the SAM stage and read only after that.
-     * Mate rescue memsets its new records, so they start at 0 like the rest. */
-    union {
-        mem_chain_t *c;
-        uint64_t hash;
-    };
+     * exit, after which the chain is freed. Mate rescue memsets its new
+     * records, so they start NULL like the rest. (The primary-marking tie-break
+     * hash is not stored: mem_mark_primary_se derives it where it sorts.) */
+    mem_chain_t *c;
     int score;      // best local SW score
     int truesc;     // actual score corresponding to the aligned region; possibly smaller than $score
     int sub;        // 2nd best SW score
