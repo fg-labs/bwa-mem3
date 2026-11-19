@@ -1,15 +1,17 @@
 // test/mem_gen_alt_zero_calloc_test.cpp -- mem_gen_alt must not treat
-// calloc(0) == NULL as OOM. calloc(0) may legally return NULL; when a->n == 0
-// the cnt buffer is unused, so the guard is xassert(cnt != NULL || a->n == 0).
+// calloc(0) == NULL as OOM. calloc(0) may legally return NULL. mem_gen_alt now
+// allocates the per-primary hit counts (cnt) only at the first region that
+// joins an XA group, so at a->n == 0 it makes no zero-size calloc for them and
+// hands back a NULL count array; this test pins that the read returns normally
+// with no XA and no counts.
 //
 // Like test/bns_zero_calloc_test.cpp, this interposes calloc so a zero-size
 // request returns NULL (the legal-but-less-common branch that glibc/macOS
-// libmalloc do not take), which is the only way to make the regression
-// observable. The fixed code returns normally (exit 0); the pre-fix code
-// aborts on the unconditional xassert(cnt != NULL), which `make test` sees as a
-// nonzero exit. mem_gen_alt dereferences none of opt/bns/pac/query when
-// a->n == 0 (the region loop and everything past the tot==0 early-out are
-// skipped), so zero-initialized structs suffice -- no index fixture needed.
+// libmalloc do not take), so a zero-size allocation treated as OOM anywhere on
+// this path aborts, which `make test` sees as a nonzero exit. mem_gen_alt
+// dereferences none of opt/bns/pac/query when a->n == 0 (the region loop and
+// everything past the tot==0 early-out are skipped), so zero-initialized
+// structs suffice -- no index fixture needed.
 
 #include <cerrno>
 #include <cstdint>
@@ -48,7 +50,7 @@ int main(void) {
     // Reaching here means no abort: the calloc(0)==NULL case was handled. With
     // a->n == 0 there is nothing to emit, so XA and the hit-count array are empty.
     if (xa != NULL) { fprintf(stderr, "FAIL: expected NULL XA for a->n==0\n"); return 1; }
-    free(hn);   // NULL here; free(NULL) is a no-op
+    if (hn != NULL) { fprintf(stderr, "FAIL: expected no hit counts for a->n==0\n"); return 1; }
     fprintf(stderr, "mem_gen_alt_zero_calloc_test OK\n");
     return 0;
 }

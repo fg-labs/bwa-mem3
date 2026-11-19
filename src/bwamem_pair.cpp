@@ -2729,7 +2729,8 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
             if (blind && blind->on && blind->placement_matching)
                 mem_meth_project_record_emission(h[i].flag, unc, matched != 0);
             h[i].XA = XA[i]? XA[i][z[i]] : 0;
-            h[i].HN = HN[i]? HN[i][z[i]] : -1;
+            // -a builds no XA and no counts (HN absent); otherwise a NULL array is all zeros
+            h[i].HN = (opt->flag & MEM_F_ALL) ? -1 : mem_gen_alt_hn(HN[i], z[i]);
             aa[i][n_aa[i]++] = h[i];
             if (alt[i] >= 0) { // the read has an emitted ALT hit
                 mem_alnreg_t *p = &a[i].a[alt[i]];
@@ -2742,7 +2743,7 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
                 }
                 g[i].flag |= 0x800 | 0x40<<i | extra_flag;
                 g[i].XA = XA[i]? XA[i][alt[i]] : 0;
-                g[i].HN = HN[i]? HN[i][alt[i]] : -1;
+                g[i].HN = (opt->flag & MEM_F_ALL) ? -1 : mem_gen_alt_hn(HN[i], alt[i]);
                 if (opt->supp_rep_hard_cap > 0 && p->chain_n_hits >= opt->supp_rep_hard_cap)
                     g[i].mapq = 0, g[i].yq1 = 0, alt_unc = 0; // fg-labs: force repetitive-supp MAPQ to 0 (with or without the cap)
                 if (blind && blind->on && blind->placement_matching)

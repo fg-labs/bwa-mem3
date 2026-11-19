@@ -1272,6 +1272,13 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
                    const mem_alnreg_v *a, int l_query, const char *query,
                    int **out_hn, const char *meth_orig_query = NULL,
                    int want0 = -1, int want1 = -1, bool emitted_only = false);
+/* Primary k's hit count from the array mem_gen_alt stored in *out_hn. The array is
+ * NULL when no region of the read belongs to an XA group; every count is then 0.
+ * Under -a (MEM_F_ALL) mem_gen_alt is not called and the array is NULL too, but
+ * there HN:i is absent (-1), not 0: every caller tests MEM_F_ALL first, as the emit
+ * sites in mem_reg2sam_anchored and mem_pe_emit do. (Folding that test in here
+ * changed mem_pe_emit's code, so it stays at the call sites.) */
+static inline int mem_gen_alt_hn(const int *hn, int k) { return hn ? hn[k] : 0; }
 /* Per-thread count of XA hits whose global alignment mem_gen_alt took from an
  * earlier duplicate hit of the same read (mem_core_key) instead of computing it.
  * Nothing in the aligner reads it: it lets the unit tests see that reuse happened,

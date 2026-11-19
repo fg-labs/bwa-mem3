@@ -91,7 +91,9 @@ static thread_local xa6_stats_t xa6_stats;
 
 // Okay, returning strings is bad, but this has happened a lot elsewhere. If I have time, I need serious code cleanup.
 // When out_hn is non-NULL, it is set to a newly-allocated int[a->n] of per-primary
-// hit counts (cnt[r]) so callers can emit the HN:i tag; caller owns the buffer.
+// hit counts (cnt[r]) so callers can emit the HN:i tag; caller owns the buffer. It is
+// set to NULL when no region of the read belongs to an XA group: every count is then 0
+// and nothing is allocated (read it through mem_gen_alt_hn).
 char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, const mem_alnreg_v *a, int l_query, const char *query, int **out_hn, const char *meth_orig_query, int want0, int want1, bool emitted_only) // ONLY work after mem_mark_primary_se()
 {
 	/* XA hits never use a hit's sub (mem_reg2aln's max(sub, csub)): a pending csub read here
@@ -121,14 +123,20 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
     const bool stats_on = want0 < 0;
 #endif
 
-	cnt = (int *) calloc(a->n, sizeof(int));
-    xassert(cnt != NULL || a->n == 0, "out of memory: cnt");  /* calloc(0) may return NULL; cnt unused when a->n==0 */
+	/* The counts are allocated at the first region that has an XA group. Most reads have
+	 * none (a unique mapper), and for them cnt stays NULL, which the callers read as all
+	 * zeros (mem_gen_alt_hn): no calloc/free round trip per read. */
+	cnt = NULL;
 	has_alt = a->n <= HAS_ALT_STACK_N ? has_alt_stack : (char *) malloc(a->n);
     xassert(has_alt != NULL, "out of memory: has_alt");
 	memset(has_alt, 0, a->n);
 	for (i = 0, tot = 0; i < a->n; ++i) {
 		r = get_pri_idx(opt->XA_drop_ratio, a->a, i);
 		if (r >= 0) {
+			if (cnt == NULL) {
+				cnt = (int *) calloc(a->n, sizeof(int));
+				xassert(cnt != NULL, "out of memory: cnt");
+			}
 			++cnt[r], ++tot;
 			if (a->a[i].is_alt) has_alt[r] = 1;
 		}

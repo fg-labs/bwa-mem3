@@ -6886,7 +6886,8 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
         int unc = (int)q->mapq;
         if (mapq_cap && p->secondary < 0 && (int)q->mapq > mapq_cap[k]) q->mapq = (uint32_t)mapq_cap[k];
         q->XA = XA? XA[k] : 0;
-        q->HN = HN? HN[k] : -1;
+        // -a builds no XA and no counts (HN absent); otherwise a NULL array is all zeros
+        q->HN = (opt->flag & MEM_F_ALL) ? -1 : mem_gen_alt_hn(HN, k);
         q->flag |= extra_flag; // flag secondary
         if (p->secondary >= 0) q->sub = -1; // don't output sub-optimal score
         if (l && p->secondary < 0) // if supplementary
