@@ -760,10 +760,12 @@ for floor in 100000 2147483647; do
 done
 # Band needs. BWA3_PROBE_RUNG_LANE_BAND=1 runs each lane group of a bucket call at the widest
 # band need among its pairs (never above the bucket's width) and certifies each pair at its own
-# need; 0 runs the whole call at the bucket's width. The default differs by architecture (1 on aarch64, 0 on x86), so both are
+# need; 0 runs the whole call at the bucket's width. The default is 1, and both settings are
 # forced here and each must match --no-band-cert, at the default parameters and at cap 20. The
-# [probe-rung-lanes] records show the setting reached the calls that ran, and with it on, that
-# some pair needed less than its bucket's width (the hist entries are need:pairs).
+# [probe-rung-lanes] records show the setting reached the calls that ran, that some pair needed
+# less than its bucket's width (the hist entries are need:pairs), and, from the kernels (narrow:
+# lane groups and lanes they set up below the call's width), that with it on some group or lane
+# did run narrower, and with it off none did.
 ab_lane_band() { # <label> <0|1> <mem args...>
     local label="$1" lb="$2"
     shift 2
@@ -783,8 +785,10 @@ ab_lane_band() { # <label> <0|1> <mem args...>
                 if (kv[1] + 0 < f["width"] + 0) narrow++
             }
             if (tot != f["count"] + 0) bad = 1
+            if (!("narrow" in f)) bad = 1
+            ran_narrow += f["narrow"]
         }
-        END { if (n == 0 || bad || narrow == 0) exit 1 }
+        END { if (n == 0 || bad || narrow == 0 || (lb + 0 == 1) != (ran_narrow > 0)) exit 1 }
     ' "$BAND_CERT_WORK_DIR/ab_def.err"; then
         echo "FAIL: [probe-rung-lanes] records missing or inconsistent under '$label'" >&2
         grep '^\[probe-rung-lanes\]' "$BAND_CERT_WORK_DIR/ab_def.err" | head -10 >&2 || true

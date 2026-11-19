@@ -8738,15 +8738,11 @@ static inline void band_cert_trace(const char *stage, const SeqPair *sp,
 /* BWA3_PROBE_RUNG_LANE_BAND: 1 runs the pairs of a certified probe-rung bucket call at their band
  * needs where the kernel path allows (a lane group's widest w_need on the group-width paths, each
  * pair's own on the per-lane drivers; see bsw_tb_probe_rung), 0 runs every group at the bucket's width. Default 1 on
- * aarch64 (NEON), 0 on x86, where it has not been measured. A value other than 0 or 1 is
- * reported and takes the default. Either setting is byte-identical. */
+ * every architecture. A value other than 0 or 1 is reported and takes the default. Either setting is
+ * byte-identical. */
 static bool probe_rung_lane_band_enabled()
 {
-#if defined(__aarch64__)
     const int dflt = 1;
-#else
-    const int dflt = 0;
-#endif
     int v = rescue_env_int("BWA3_PROBE_RUNG_LANE_BAND", dflt);
     if (v > 1) {
         fprintf(stderr, "ERROR: BWA3_PROBE_RUNG_LANE_BAND=\"%s\" is not 0 or 1; using %d.\n",
@@ -8812,7 +8808,7 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
      * numerator is <= 0 needs no width beyond the clip slack, so it probes as tb = 0. */
     auto w_need_of = [&](int tb) { return bsw_probe_w_need(tb, clip_slack); };
 
-    /* Band needs (BWA3_PROBE_RUNG_LANE_BAND; default on aarch64, off on x86). A bucket call
+    /* Band needs (BWA3_PROBE_RUNG_LANE_BAND; default on). A bucket call
      * runs at its ceiling Wb, but each of its pairs only needs w_need <= Wb: every eligible pair
      * has w_need <= w_cap, and a pair only ever moves UP the ceilings (its own bucket, or a
      * wider one by the carry below). With the knob on, the kernel object is given the clip
@@ -8955,8 +8951,10 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
           if (ot) ot->set_lane_band_slack(lane_slack);
           if (ob) ob->set_lane_band_slack(lane_slack);
       }
+      const uint64_t narrow0 = bsw_lane_band_narrow;   /* this thread's kernels; see bandedSWA.h */
       bsw_run_tier(tier, opt, av_v, sym, ot, ob,
                    bkt, ref, qer, cnt[b], nthreads, Wb, scratch, scratch, hist);
+      const uint64_t narrow = bsw_lane_band_narrow - narrow0;
       if (lane_slack >= 0) {
           sym->set_lane_band_slack(-1);
           if (ot) ot->set_lane_band_slack(-1);
@@ -9036,15 +9034,16 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
         }
       }
       if (report_routing) {
-          /* One line per bucket call that ran; hist is w_need:count over its pairs. */
+          /* One line per bucket call that ran; hist is w_need:count over its pairs, and narrow
+           * the lane groups and lanes the kernels ran below width (bsw_lane_band_narrow). */
           char hbuf[16 * PROBE_RUNG_LANE_HIST];
           int hn = 0;
           hbuf[0] = 0;
           for (int k = 0; k < PROBE_RUNG_LANE_HIST && hn < (int)sizeof(hbuf) - 16; k++)
               if (lane_hist[k])
                   hn += snprintf(hbuf + hn, sizeof(hbuf) - hn, "%s%d:%d", hn ? "," : "", k, lane_hist[k]);
-          fprintf(stderr, "[probe-rung-lanes] width=%d lane_band=%d count=%d need_sum=%ld failed=%d hist=%s\n",
-                  Wb, lane_slack >= 0, cnt[b], lane_sum, n_fail - n_fail0, hbuf);
+          fprintf(stderr, "[probe-rung-lanes] width=%d lane_band=%d count=%d need_sum=%ld failed=%d narrow=%llu hist=%s\n",
+                  Wb, lane_slack >= 0, cnt[b], lane_sum, n_fail - n_fail0, (unsigned long long)narrow, hbuf);
       }
     }
     return n_inelig + n_fail;
