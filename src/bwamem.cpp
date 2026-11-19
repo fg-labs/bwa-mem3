@@ -8449,10 +8449,11 @@ static inline void bsw_tier_kernel(BswMethTier tier, IBandedPairWiseSW *bsw,
     static thread_local std::vector<uint64_t> fps;  /* per pair: its fingerprint */
     static thread_local BswDedupTable tab;
 
-    /* Under the probe rung's per-lane bands a pair's band depends on its probe_band, so two
-     * jobs share a result only if their probe bands match too (they do whenever their
-     * sequences and h0 match, as the probe band is computed from those alone; this only
-     * makes the dedup not depend on it). */
+    /* Under the probe rung's band needs the width a pair runs at depends on probe bands, and
+     * the rung certifies each pair at its own need, so two jobs share a result only if their
+     * probe bands match too: a copy with a wider need must not take a result scored below
+     * it. (They match whenever the sequences and h0 do, as the probe band is computed from
+     * those alone; this only makes the dedup not depend on it.) */
     const bool key_probe_band = bsw->lane_band_slack() >= 0;
     grp.resize((size_t)n);   /* every entry is written below */
     fps.resize((size_t)n);
@@ -8734,8 +8735,8 @@ static inline void band_cert_trace(const char *stage, const SeqPair *sp,
             a->qb, a->rb, a->qe, a->re, a->w);
 }
 
-/* BWA3_PROBE_RUNG_LANE_BAND: 1 runs each certified probe-rung lane at its own w_need inside its
- * bucket call (see bsw_tb_probe_rung), 0 runs every lane at the bucket's width. Default 1 on
+/* BWA3_PROBE_RUNG_LANE_BAND: 1 runs each lane group of a certified probe-rung bucket call at the
+ * widest w_need among its pairs (see bsw_tb_probe_rung), 0 runs every group at the bucket's width. Default 1 on
  * aarch64 (NEON), 0 on x86, where it has not been measured. A value other than 0 or 1 is
  * reported and takes the default. Either setting is byte-identical. */
 static bool probe_rung_lane_band_enabled()
@@ -8810,18 +8811,21 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
      * numerator is <= 0 needs no width beyond the clip slack, so it probes as tb = 0. */
     auto w_need_of = [&](int tb) { return bsw_probe_w_need(tb, clip_slack); };
 
-    /* Per-lane bands (BWA3_PROBE_RUNG_LANE_BAND; default on aarch64, off on x86). A bucket call
+    /* Band needs (BWA3_PROBE_RUNG_LANE_BAND; default on aarch64, off on x86). A bucket call
      * runs at its ceiling Wb, but each of its pairs only needs w_need <= Wb: every eligible pair
      * has w_need <= w_cap, and a pair only ever moves UP the ceilings (its own bucket, or a
-     * wider one by the carry below). With the knob on, the kernel object runs each lane at
-     * bsw_lane_band(Wb, pair, clip_slack) = w_need instead (set_lane_band_slack), so a narrow
-     * pair stops costing rows past len2 + w_need and its band columns past w_need, and the
-     * accept below certifies each pair at that same width Wl. Byte-identical: band_cert_ok at
-     * the width a pair actually ran at is the same certificate the bucket width is (Wl <= Wb <=
-     * w_cap, inside Gate B's envelope, which only tightens as the width grows), and a pair it
-     * rejects goes to the ladder as before. Were a kernel path to ignore the slack and run the
-     * pair at Wb, the certificate at Wl < Wb would still be sound (w >= d_max at Wl implies it
-     * at Wb), only stricter. */
+     * wider one by the carry below). With the knob on, the kernel object is given the clip
+     * slack (set_lane_band_slack) and runs each lane group of an 8-bit call at the widest w_need
+     * among its pairs (16-bit compaction drivers: each lane at its own), Wg with w_need <= Wg <= Wb, as a call at Wg would: a
+     * group whose pairs all need less than Wb does fewer band columns and stops its rows
+     * sooner. The group shares one width because its column range is the union of its lanes'
+     * bands, and only the columns inside every lane's band take the kernels' unmasked cell
+     * loop: lanes narrower than their neighbours would save nothing and cost masked cells.
+     * The accept below certifies each pair at Wl = its own w_need. Byte-identical: band_cert_ok
+     * only gets easier as the width grows, so passing at Wl <= Wg is passing at Wg, the
+     * certificate of the width the pair ran at (Wg <= Wb <= w_cap, inside Gate B's envelope,
+     * which only tightens as the width grows); a pair it rejects goes to the ladder as
+     * before. Certifying at Wl instead of Wg is only stricter. */
     static const bool lane_band = probe_rung_lane_band_enabled();
     const int lane_slack = lane_band ? clip_slack : -1;
 
@@ -8870,7 +8874,8 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
      * count before dedup and outside --meth; either can leave a kernel call fewer pairs.
      *
      * Byte-identical for any assignment: the accept below runs band_cert_ok at the width
-     * the pair actually ran at (the ceiling Wb, or its own w_need <= Wb under lane_band), so
+     * the pair actually ran at or a narrower one (the ceiling Wb, or its own w_need under
+     * lane_band, where it ran at its group's widest w_need, between the two), so
      * a certified pair's fields are the full ladder's and an uncertified one falls through,
      * whichever bucket the batch's counts put it in. The
      * one load-bearing bound is Wb <= w_cap (Gate B's envelope), which the run width
@@ -8940,7 +8945,7 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
         continue;
       }
       sym->set_guard_overshoot(true);
-      /* Per-lane bands for this call only: the ladder's pairs carry probe bands too and must
+      /* Band needs for this call only: the ladder's pairs carry probe bands too and must
        * run at the ladder's w, so the slack is cleared as soon as the bucket call returns. */
       if (lane_slack >= 0) {
           sym->set_lane_band_slack(lane_slack);
@@ -8955,8 +8960,9 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
           if (ob) ob->set_lane_band_slack(-1);
       }
       sym->set_guard_overshoot(false);
-      /* BWA3_PROBE_RUNG_STATS: the spread of w_need inside this call (the width each lane ran
-       * at with per-lane bands on; all ran at Wb with them off) and how many failed to certify. */
+      /* BWA3_PROBE_RUNG_STATS: the spread of w_need inside this call (the width each pair is
+       * certified at with lane_band on; all run and certify at Wb with it off) and how many
+       * failed to certify. */
       int lane_hist[PROBE_RUNG_LANE_HIST] = {0};
       long lane_sum = 0;
       const int n_fail0 = n_fail;
@@ -8974,7 +8980,8 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
          * (checked against the kernel update rules). The direction's pen_clip is REQUIRED:
          * min(pen_clip5,pen_clip3) is unsound for branch A under asymmetric -L. This is a SEPARATE
          * accept from the shared band_cert_accept, so the shipped scalar/16-bit probes are untouched. */
-        /* The width this pair ran at: its own w_need under per-lane bands, else Wb. */
+        /* The width this pair certifies at: its own w_need under lane_band (it ran at its
+         * group's widest, >= this), else Wb. */
         const int32_t Wl = bsw_lane_band(Wb, *sp, lane_slack);
         if (report_routing) {
             /* a negative -L can make the clip slack, and so w_need, negative: report it as 0 */
