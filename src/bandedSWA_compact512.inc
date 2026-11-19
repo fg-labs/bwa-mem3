@@ -303,6 +303,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
                 cmpim = cmpim | _mm512_cmpeq_epi8_mask(tail512, head512) | _mm512_cmpgt_epi8_mask(head512, tail512);
                 exit0 = _mm512_mask_blend_epi8(cmpim, exit0, zero512);
             }
+            const bool sbt_inl = !CPG && !gen_mat;   /* see EXT13_CELL8_512_COMMON */
             if (CPG) {
                 // CpG arm (see "CpG arm"): the row split, then the per-cell score
                 __mmask64 rowcpg;
@@ -314,12 +315,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
                     _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH8), sbt11);
                 }
             } else if (!gen_mat) {
-                for (int jp = beg; jp < end; jp++) {
-                    __m512i s2 = _mm512_load_si512((__m512i *)(seq2SoA + jp * SIMD_WIDTH8));
-                    __m512i sbt11;
-                    SBT_PREPASS8_XOR(s10, s2, sbt11, pmat512);
-                    _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH8), sbt11);
-                }
+                /* no pre-pass: the cell loops form this score themselves (sbt_inl) */
             } else if (fc.rank1) {
                 __mmask64 rowfreed = _mm512_cmpeq_epi8_mask(s10, frref512);
                 for (int jp = beg; jp < end; jp++) {
@@ -347,9 +343,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
             __m512i nf_first512 = _mm512_set1_epi8(end - i);       /* see BSW8_NF_TRACK512 */
             __m512i nf_last512  = _mm512_set1_epi8(beg - 1 - i);
             /* the cell loops of smithWaterman512_8Impl, through its own macros */
-            EXT13_RUN8_512(beg, fast_lo, EXT13_CELL8_512_MASKED)
-            EXT13_RUN8_512(fast_lo, fast_hi, EXT13_CELL8_512_FAST)
-            EXT13_RUN8_512(fast_hi, end, EXT13_CELL8_512_MASKED)
+            if (sbt_inl) EXT13_ROW8_512(true)
+            else         EXT13_ROW8_512(false)
             {
                 __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(head512, j512) | _mm512_cmpgt_epi8_mask(j512, tail512);
                 h10 = _mm512_mask_blend_epi8(cmp1, h10, hzero512);
