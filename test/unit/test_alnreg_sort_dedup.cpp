@@ -931,6 +931,44 @@ TEST_CASE("the incremental `re` sort takes the introsort fallback on equal-`re` 
     CHECK(tie > 0);
 }
 
+TEST_CASE("the `re` sorts keep the pair order when an `re` cannot be packed into a word"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // Both `re` permutation sorts order packed words, (re + 2^39) << 24 | index,
+    // which need -2^39 <= re < 2^39. Any other `re` must send the call to the pair
+    // sort with the same array out; and the values just inside must sort right.
+    const int64_t B = INT64_C(1) << 39;
+    const int64_t bad[] = {B, B + 37, INT64_MAX, -B - 1, INT64_MIN};
+    const int64_t edge[] = {-B, B - 1, -1};
+    Rng rng(0x9e370070ULL);
+    for (int pool = 0; pool <= 4; pool += 4) {   // tie-free, then tie-heavy
+        bool saw_tie = false;
+        for (int t = 0; t < 120; ++t) {
+            std::vector<mem_alnreg_t> a = random_regs(rng, 9 + t, pool);
+            const int64_t v = (t % 2) ? bad[t % 5] : edge[t % 3];
+            mem_alnreg_t &r = a[static_cast<size_t>(rng.in(0, static_cast<int>(a.size()) - 1))];
+            r.re = v;
+            r.rb = v;   // only `re` is read by these sorts; v - 30 would overflow at INT64_MIN
+            CHECK(agrees(a, bwamem3_dedup_perm_sort_by_re, bwamem3_dedup_sort_by_re_exact,
+                         tied_by_re, &saw_tie));
+            CHECK(agrees(a, bwamem3_dedup_incr_sort_by_re, bwamem3_dedup_sort_by_re_exact,
+                         tied_by_re, &saw_tie));
+        }
+        CHECK(saw_tie == (pool > 0));
+    }
+    // The incremental sort counts only the calls it runs itself: an unpackable
+    // `re` hands the call to the permutation sort.
+    bwamem3_dedup_incr_re_stats(NULL, NULL, NULL, NULL, NULL, 1);
+    std::vector<mem_alnreg_t> ok = random_regs(rng, 40, 0), out = ok;
+    out[7].re = B;
+    std::vector<mem_alnreg_t> x(ok);
+    bwamem3_dedup_incr_sort_by_re(static_cast<int>(x.size()), x.data());
+    x = out;
+    bwamem3_dedup_incr_sort_by_re(static_cast<int>(x.size()), x.data());
+    unsigned long calls = 0;
+    bwamem3_dedup_incr_re_stats(&calls, NULL, NULL, NULL, NULL, 1);
+    CHECK(calls == 1);
+}
+
 TEST_CASE("the dedup-only pass's fixed-point report is exact"
           * doctest::test_suite("unit/alnreg_sort_dedup")) {
     // mem_dedup_only_fixpoint == mem_sort_dedup_patch, and when it reports a
@@ -1281,4 +1319,138 @@ TEST_CASE("each fast-sort order agrees with the comparator it stands in for"
         ++n;
     }
     CHECK(n == 20000);
+}
+
+// ---------------------------------------------------------------------------
+// The whole pass against a reference built from the exact sorts, merges on
+// ---------------------------------------------------------------------------
+//
+// mem_sort_dedup_patch's sorts are checked one by one above. This drives the
+// whole pass with a real reference and query, so the window pass's colinear
+// merge (mem_patch_reg, bns != NULL) runs, against the pass written plainly:
+// klib introsort by `re`, the window pass, compaction, ranks, klib introsort by
+// score. Inputs mix pieces of one gapped alignment (mergeable), copies sharing an
+// end (`re` ties), near-copies (redundant) and unrelated loci.
+
+extern int mem_patch_reg(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                         uint8_t *query, const mem_alnreg_t *a, const mem_alnreg_t *b,
+                         int *_w, const int8_t *mat);
+
+namespace {
+
+// The pass as bwa-mem2 runs it, record for record (the window pass is the one
+// in src/bwamem.cpp; only the sorts differ in how they are run).
+int ref_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                         uint8_t *query, int n, mem_alnreg_t *a, bool *saw_re_tie) {
+    if (n <= 1) return n;
+    bwamem3_dedup_sort_by_re_exact(n, a);
+    for (int i = 1; i < n; ++i) if (a[i].re == a[i - 1].re) *saw_re_tie = true;
+    for (int i = 0; i < n; ++i) a[i].n_comp = 1;
+    for (int i = 1; i < n; ++i) {
+        mem_alnreg_t *p = &a[i];
+        if (p->rid != a[i - 1].rid || p->rb >= a[i - 1].re + opt->max_chain_gap) continue;
+        for (int j = i - 1; j >= 0 && p->rid == a[j].rid && p->rb < a[j].re + opt->max_chain_gap; --j) {
+            mem_alnreg_t *q = &a[j];
+            int score, w;
+            if (q->qe == q->qb) continue;
+            const int64_t or_ = q->re - p->rb;
+            const int64_t oq = q->qb < p->qb ? q->qe - p->qb : p->qe - q->qb;
+            const int64_t mr = std::min(q->re - q->rb, p->re - p->rb);
+            const int64_t mq = std::min(q->qe - q->qb, p->qe - p->qb);
+            if (mem_overlap_redundant(opt, or_, mr) && mem_overlap_redundant(opt, oq, mq)) {
+                if (p->score < q->score) { p->qe = p->qb; break; }
+                else q->qe = q->qb;
+            } else if (q->rb < p->rb &&
+                       (score = mem_patch_reg(opt, bns, pac, query, q, p, &w, opt->mat)) > 0) {
+                mem_alnreg_add_comp(p, q);
+                p->seedcov = std::max(p->seedcov, q->seedcov);
+                p->sub = std::max(p->sub, q->sub);
+                p->csub = std::max(p->csub, q->csub);
+                p->qb = q->qb, p->rb = q->rb;
+                p->truesc = p->score = score;
+                p->w = w;
+                q->qb = q->qe;
+            }
+        }
+    }
+    int m = 0;
+    for (int i = 0; i < n; ++i)
+        if (a[i].qe > a[i].qb) a[m++] = a[i];
+    for (int i = 0; i < m; ++i) a[i].dedup_re_rank = i + 1;
+    bwamem3_dedup_sort_by_score_exact(m, a);
+    return m;
+}
+
+}  // namespace
+
+TEST_CASE("mem_sort_dedup_patch with merges on matches the plain pass built from the exact sorts"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // A random 6 kb forward strand. The read is ref[2000, 2100) + ref[2103, 2203):
+    // one alignment with a 3 bp deletion at query 100, so pieces from either side
+    // are colinear and mem_patch_reg merges them (score 200 - 9 vs 200 predicted).
+    const int64_t L = 6000;
+    Rng rng(0x9e370080ULL);
+    std::vector<uint8_t> ref((size_t)L), pac((size_t)(L + 3) / 4, 0);
+    for (int64_t i = 0; i < L; ++i) {
+        ref[(size_t)i] = (uint8_t)(rng.next() & 3);
+        pac[(size_t)(i >> 2)] |= (uint8_t)(ref[(size_t)i] << ((~i & 3) << 1));
+    }
+    std::vector<uint8_t> query;
+    for (int64_t i = 2000; i < 2100; ++i) query.push_back(ref[(size_t)i]);
+    for (int64_t i = 2103; i < 2203; ++i) query.push_back(ref[(size_t)i]);
+    bntseq_t bns;
+    memset(&bns, 0, sizeof bns);
+    bns.l_pac = L;
+    mem_opt_t *opt = mem_opt_init();
+
+    // A piece of the true alignment: query [qb, qe) on one side of the deletion.
+    auto piece = [&](int qb, int qe) {
+        const int64_t off = qb < 100 ? 2000 : 2003;
+        return reg(off + qb, off + qe, qb, qe, qe - qb);
+    };
+    int merged = 0, trials_with_tie = 0;
+    for (int t = 0; t < 400; ++t) {
+        std::vector<mem_alnreg_t> in;
+        const int n = 2 + t % 40;
+        bool tie = false;
+        while ((int)in.size() < n) {
+            const int kind = rng.in(0, 5);
+            if (kind <= 1) {   // a piece left or right of the deletion
+                const int left = rng.in(0, 1);
+                const int lo = left ? 0 : 100, hi = left ? 100 : 200;
+                const int qb = rng.in(lo, hi - 30), qe = rng.in(qb + 20, hi);
+                in.push_back(piece(qb, qe));
+            } else if (kind == 2 && !in.empty()) {   // shares an end with an earlier record
+                mem_alnreg_t b = in[(size_t)rng.in(0, (int)in.size() - 1)];
+                const int cut = rng.in(1, 15);
+                if (b.qe - b.qb > cut + 5) { b.qb += cut; b.rb += cut; b.score -= cut; }
+                b.score += rng.in(-2, 2);
+                in.push_back(b);
+            } else if (kind == 3 && !in.empty()) {   // near-copy: redundant with it
+                mem_alnreg_t b = in[(size_t)rng.in(0, (int)in.size() - 1)];
+                b.score = rng.in(5, 120);
+                in.push_back(b);
+            } else {   // an unrelated locus, sometimes overlapping another one
+                const int64_t rb = rng.in(0, 3) ? 3000 + 37 * rng.in(0, 60) : 2000 + rng.in(0, 150);
+                const int len = rng.in(20, 120), qb = rng.in(0, 200 - len);
+                in.push_back(reg(rb, rb + len, qb, qb + len, rng.in(5, 120)));
+            }
+            in.back().seedcov = rng.in(0, 1000);   // tells copies apart byte-wise
+        }
+        std::vector<mem_alnreg_t> got(in), want(in);
+        std::vector<uint8_t> q1(query), q2(query);
+        const int ng = mem_sort_dedup_patch(opt, &bns, pac.data(), q1.data(), (int)got.size(),
+                                            got.data(), NULL);
+        const int nw = ref_sort_dedup_patch(opt, &bns, pac.data(), q2.data(), (int)want.size(),
+                                            want.data(), &tie);
+        REQUIRE(ng == nw);
+        got.resize((size_t)ng);
+        want.resize((size_t)nw);
+        CHECK(same_records(got, want));
+        for (int i = 0; i < nw; ++i) merged += want[(size_t)i].n_comp > 1;
+        trials_with_tie += tie;
+    }
+    CHECK(merged > 0);           // the patch branch really ran
+    CHECK(trials_with_tie > 0);  // and equal-`re` ties reached the window pass
+    free(opt);
 }

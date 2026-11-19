@@ -1132,6 +1132,48 @@ KSORT_INIT(dedup_psc, dedup_pair_sc, dedup_psc_lt)
 PDQSORT_BRANCHLESS_INIT(dedup_pre, dedup_pair_re, dedup_pre_lt)
 PDQSORT_BRANCHLESS_INIT(dedup_psc, dedup_pair_sc, dedup_psc_lt_bf)
 
+/* The `re` permutation as packed words: re << 24 | index, one uint64_t per
+ * record instead of a 16-byte (re, index) pair, ordered by one unsigned compare.
+ * Half the bytes per swap and no field-by-field comparison.
+ *
+ * Why the result is the pair sort's: the index bits make every word distinct,
+ * so the words have exactly one sorted order, and in it the `re` fields are
+ * non-decreasing. If no two adjacent words share their `re` bits (the tie scan,
+ * on w >> 24), the `re` values are strictly increasing, which is the unique
+ * order the tie-free pair sort produces too. On a tie the words are dropped and
+ * the pair path's exact fallback runs (pairs rebuilt from `src` in input order,
+ * ks_introsort), so the tied case is unchanged.
+ *
+ * The key is re biased by 2^39 (an order-preserving map of [-2^39, 2^39) onto
+ * [0, 2^40); the forward-reverse reference is under 2^34 on any real genome),
+ * and n <= 2^24 so every index fits; an input that does not fit takes the pair
+ * sort. The words live in the pair scratch, sized for pairs, so the fallback
+ * can rebuild pairs in place. */
+#define DEDUP_WORD_IX_BITS 24
+#define DEDUP_WORD_IX_MASK ((1u << DEDUP_WORD_IX_BITS) - 1)
+#define DEDUP_WORD_MAX_N   (1 << DEDUP_WORD_IX_BITS)
+#define DEDUP_KEY_BITS     40   /* 64 - DEDUP_WORD_IX_BITS */
+#define dedup_word_lt(a, b) ((a) < (b))
+PDQSORT_BRANCHLESS_INIT(dedup_rew, uint64_t, dedup_word_lt)
+
+/* A 64-bit reference coordinate as a 40-bit key: biased by 2^39 in unsigned
+ * arithmetic (no signed overflow), so it is in [0, 2^40) iff the coordinate is
+ * in [-2^39, 2^39); see dedup_word_keys_fit. */
+static inline uint64_t dedup_coord_key(int64_t x)
+{
+    return (uint64_t)x + (UINT64_C(1) << (DEDUP_KEY_BITS - 1));
+}
+static inline uint64_t dedup_re_word(int64_t re, int i)
+{
+    return dedup_coord_key(re) << DEDUP_WORD_IX_BITS | (uint32_t)i;
+}
+/* 1 when every dedup_coord_key OR-ed into `acc` is packable: no bit at or
+ * above DEDUP_KEY_BITS. */
+static inline int dedup_word_keys_fit(uint64_t acc)
+{
+    return (acc >> DEDUP_KEY_BITS) == 0;
+}
+
 /* Below this the pair indirection costs more than the record moves it saves (set at 112 bytes),
  * and the in-place path pays no save-copy there anyway (< DEDUP_SORT_PDQ_MIN). */
 #define DEDUP_PERM_MIN 9
@@ -1159,21 +1201,54 @@ static inline mem_alnreg_t *dedup_gather_buf(int n)
  * ks_introsort them, reproducing bwa-mem2's permutation exactly; then gather
  * `src` into `dst` through the pairs, exporting the permutation to `idx_out`
  * if given. `tie_counter`, if non-NULL, is bumped when the fallback fires. */
+/* The tied case of every `re` sort: rebuild the pairs from `src` in input order
+ * and ks_introsort them, reproducing bwa-mem2's permutation exactly. */
+static inline void dedup_pre_exact(int n, const mem_alnreg_t *src, dedup_pair_re *p,
+                                   unsigned long *tie_counter)
+{
+    if (tie_counter) ++*tie_counter;
+    for (int i = 0; i < n; ++i) { p[i].re = src[i].re; p[i].idx = (uint32_t)i; }
+    ks_introsort_dedup_pre((size_t)n, p);
+}
+
+/* The single gather through sorted pairs; `idx_out[i]` = input position of
+ * dst[i], which the incremental by-score sort uses to read the survivors back
+ * in input order. */
+static inline void dedup_pre_gather(int n, const mem_alnreg_t *src, mem_alnreg_t *dst,
+                                    const dedup_pair_re *p, uint32_t *idx_out)
+{
+    if (idx_out != NULL) for (int i = 0; i < n; ++i) { dst[i] = src[p[i].idx]; idx_out[i] = p[i].idx; }
+    else                 for (int i = 0; i < n; ++i) dst[i] = src[p[i].idx];
+}
+
 static inline void dedup_pre_finish(int n, const mem_alnreg_t *src, mem_alnreg_t *dst,
                                     dedup_pair_re *p, uint32_t *idx_out, unsigned long *tie_counter)
 {
-    int tie = 0;
     for (int i = 1; i < n; ++i)
-        if (!dedup_pre_lt(p[i - 1], p[i])) { tie = 1; break; }
-    if (tie) {  /* restore the pairs and reproduce introsort's permutation */
-        if (tie_counter) ++*tie_counter;
-        for (int i = 0; i < n; ++i) { p[i].re = src[i].re; p[i].idx = (uint32_t)i; }
-        ks_introsort_dedup_pre((size_t)n, p);
-    }
-    /* The single gather; `idx_out[i]` = input position of dst[i], which the
-     * incremental by-score sort uses to read the survivors back in input order. */
-    if (idx_out != NULL) for (int i = 0; i < n; ++i) { dst[i] = src[p[i].idx]; idx_out[i] = p[i].idx; }
-    else                 for (int i = 0; i < n; ++i) dst[i] = src[p[i].idx];
+        if (!dedup_pre_lt(p[i - 1], p[i])) { dedup_pre_exact(n, src, p, tie_counter); break; }
+    dedup_pre_gather(n, src, dst, p, idx_out);
+}
+
+/* The word twin of dedup_pre_finish: `w` holds the n `re` words sorted (the
+ * buffer is sized for n pairs). A tie in the `re` bits drops the words for the
+ * exact pair fallback; otherwise the gather reads the index bits. */
+static inline void dedup_rew_finish(int n, const mem_alnreg_t *src, mem_alnreg_t *dst,
+                                    uint64_t *w, uint32_t *idx_out, unsigned long *tie_counter)
+{
+    for (int i = 1; i < n; ++i)
+        if ((w[i - 1] >> DEDUP_WORD_IX_BITS) == (w[i] >> DEDUP_WORD_IX_BITS)) {
+            dedup_pair_re *p = (dedup_pair_re *)(void *)w;
+            dedup_pre_exact(n, src, p, tie_counter);
+            dedup_pre_gather(n, src, dst, p, idx_out);
+            return;
+        }
+    if (idx_out != NULL)
+        for (int i = 0; i < n; ++i) {
+            const uint32_t k = (uint32_t)w[i] & DEDUP_WORD_IX_MASK;
+            dst[i] = src[k]; idx_out[i] = k;
+        }
+    else
+        for (int i = 0; i < n; ++i) dst[i] = src[(uint32_t)w[i] & DEDUP_WORD_IX_MASK];
 }
 
 /* Sort `src` into `dst` by `re` (the default comparator), reproducing
@@ -1198,6 +1273,16 @@ static int dedup_perm_sort_by_re(int n, const mem_alnreg_t *src, mem_alnreg_t *d
         ks_introsort(mem_ars2_m2, n, dst);
         return 0;   /* sorted in place: no permutation to report */
     }
+    if (n <= DEDUP_WORD_MAX_N) {
+        uint64_t *w = (uint64_t *)(void *)p, acc = 0;
+        for (int i = 0; i < n; ++i) { acc |= dedup_coord_key(src[i].re); w[i] = dedup_re_word(src[i].re, i); }
+        if (dedup_word_keys_fit(acc)) {
+            pdqsort_dedup_rew((size_t)n, w);
+            dedup_rew_finish(n, src, dst, w, idx_out, NULL);
+            return 1;
+        }
+    }
+    /* An `re` outside the packable range: the pair sort, same array. */
     for (int i = 0; i < n; ++i) { p[i].re = src[i].re; p[i].idx = (uint32_t)i; }
     pdqsort_dedup_pre((size_t)n, p);
     dedup_pre_finish(n, src, dst, p, idx_out, NULL);
@@ -1317,7 +1402,7 @@ static inline int32_t *dedup_slot_buf(int n)
         return 1;                                                                \
     }
 DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_psc, dedup_pair_sc, dedup_psc_lt, moves)
-DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_pre, dedup_pair_re, dedup_pre_lt, re_moves)
+DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_rew, uint64_t, dedup_word_lt, re_moves)
 
 /* Incremental `re` sort for the dedup-only call sites: the by-score twin's
  * argument applies unchanged (a correct sort from a good starting order, then
@@ -1336,12 +1421,13 @@ static int dedup_incr_sort_by_re(int n, const mem_alnreg_t *src, mem_alnreg_t *d
                                  uint32_t *idx_out)
 {
     xassert(src != dst, "dedup incremental re sort requires distinct source and destination buffers");
-    dedup_pair_re *p =
-        (dedup_pair_re *)dedup_pair_buf((size_t)n * sizeof(dedup_pair_re));
-    int32_t *slot = (p != NULL) ? dedup_slot_buf(n) : NULL;
-    /* Scratch OOM: the permutation sort (same array; correctness by delegation). */
-    if (p == NULL || slot == NULL) return dedup_perm_sort_by_re(n, src, dst, idx_out);
-    ++g_dedup_incr_stats.re_calls;
+    /* The words live in the pair scratch (sized for pairs, for the tie fallback). */
+    uint64_t *w = (n <= DEDUP_WORD_MAX_N)
+                  ? (uint64_t *)dedup_pair_buf((size_t)n * sizeof(dedup_pair_re)) : NULL;
+    int32_t *slot = (w != NULL) ? dedup_slot_buf(n) : NULL;
+    /* Scratch OOM or too many records: the permutation sort (same array;
+     * correctness by delegation). */
+    if (w == NULL || slot == NULL) return dedup_perm_sort_by_re(n, src, dst, idx_out);
 
     /* Starting order: ranked records by rank, then unranked in input order. */
     for (int k = 0; k < n; ++k) slot[k] = -1;
@@ -1353,27 +1439,33 @@ static int dedup_incr_sort_by_re(int n, const mem_alnreg_t *src, mem_alnreg_t *d
         else slot[r - 1] = i;
     }
     int m = 0;
+    uint64_t acc = 0;
+#define DEDUP_PUT_RE_WORD(i) do { acc |= dedup_coord_key(src[i].re); w[m++] = dedup_re_word(src[i].re, i); } while (0)
     if (rejected) {
-        ++g_dedup_incr_stats.re_rank_rejected;
-        for (int i = 0; i < n; ++i) { p[m].re = src[i].re; p[m].idx = (uint32_t)i; ++m; }
+        for (int i = 0; i < n; ++i) DEDUP_PUT_RE_WORD(i);
     } else {
         for (int k = 0; k < n; ++k) {
             const int i = slot[k];
             if (i < 0) continue;
-            p[m].re = src[i].re; p[m].idx = (uint32_t)i; ++m;
+            DEDUP_PUT_RE_WORD(i);
         }
         for (int i = 0; i < n; ++i) {
             if (src[i].dedup_re_rank != 0) continue;
-            p[m].re = src[i].re; p[m].idx = (uint32_t)i; ++m;
+            DEDUP_PUT_RE_WORD(i);
         }
     }
+#undef DEDUP_PUT_RE_WORD
     xassert(m == n, "dedup incremental re sort: starting order lost a record");
+    /* An `re` outside the packable range: the permutation sort's pair path. */
+    if (!dedup_word_keys_fit(acc)) return dedup_perm_sort_by_re(n, src, dst, idx_out);
+    ++g_dedup_incr_stats.re_calls;
+    if (rejected) ++g_dedup_incr_stats.re_rank_rejected;
 
-    if (!dedup_insertion_sort_pre(n, p, 8L * n + 64)) {
+    if (!dedup_insertion_sort_rew(n, w, 8L * n + 64)) {
         ++g_dedup_incr_stats.re_budget_exhausted;
-        pdqsort_dedup_pre((size_t)n, p);
+        pdqsort_dedup_rew((size_t)n, w);
     }
-    dedup_pre_finish(n, src, dst, p, idx_out, &g_dedup_incr_stats.re_tie_fallback);
+    dedup_rew_finish(n, src, dst, w, idx_out, &g_dedup_incr_stats.re_tie_fallback);
     return 1;
 }
 
