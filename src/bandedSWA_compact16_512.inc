@@ -38,7 +38,7 @@ struct Bsw16CBuf512 {
 }  // namespace
 static thread_local Bsw16CBuf512 g_bsw16c_buf512;
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                                           uint8_t *seqBufRef,
                                                           uint8_t *seqBufQer,

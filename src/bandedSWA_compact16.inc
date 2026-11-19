@@ -54,7 +54,7 @@ static inline uint32_t bsw16c_lane_mask(__m128i m)
     return (uint32_t) vaddvq_u16(b);
 }
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                                           uint8_t *seqBufRef,
                                                           uint8_t *seqBufQer,
