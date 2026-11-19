@@ -202,11 +202,16 @@ static int fr_read_gzip(fast_reader_t *fr, unsigned char *buf, int len)
     return len - (int)fr->zs.avail_out;
 }
 
-/* Decode the next BGZF block into fr->bout, skipping empty (EOF-marker) blocks
- * and stopping at clean EOF. Returns 0 on success/EOF (fr->done set on EOF),
- * -1 on a decode/format error. */
-static int fr_next_bgzf_block(fast_reader_t *fr)
+/* Decode the next BGZF block, skipping empty (EOF-marker) blocks and stopping
+ * at clean EOF. A block that fits in the caller's remaining space (dst_cap
+ * bytes at dst) is decoded straight into it, and *direct is set to its size;
+ * any other block is decoded into fr->bout, for fr_read_bgzf to copy out in
+ * pieces, and *direct stays 0. Either way the block is the same bytes, checked
+ * against the same CRC. Returns 0 on success/EOF (fr->done set on EOF), -1 on a
+ * decode/format error. */
+static int fr_next_bgzf_block(fast_reader_t *fr, unsigned char *dst, size_t dst_cap, size_t *direct)
 {
+    *direct = 0;
     for (;;) {
         fr->bout_len = fr->bout_pos = 0;
         if (fr_fill(fr) < 0) return -1;
@@ -253,16 +258,18 @@ static int fr_next_bgzf_block(fast_reader_t *fr)
         if (isize == 0) continue;                            /* EOF marker / empty block */
         if (isize > fr->bout_cap) return -1;                 /* >64 KiB: not BGZF */
 
+        unsigned char *to = isize <= dst_cap ? dst : fr->bout;
         size_t actual = 0;
         double _td = sp_enabled() ? sp_wall() : 0.0;
         enum libdeflate_result r =
             libdeflate_deflate_decompress(fr->ld, p + cdata_off, cdata_len,
-                                          fr->bout, isize, &actual);
+                                          to, isize, &actual);
         if (sp_enabled()) sp_read_add(SP_READ_DECOMPRESS, sp_wall() - _td);
         if (r != LIBDEFLATE_SUCCESS || actual != isize) return -1;
-        if (libdeflate_crc32(0, fr->bout, isize) != crc) return -1;
+        if (libdeflate_crc32(0, to, isize) != crc) return -1;
 
-        fr->bout_len = isize;
+        if (to == dst) *direct = isize;       /* fr->bout stays empty */
+        else           fr->bout_len = isize;
         fr->bout_pos = 0;
         if (sp_enabled()) sp_read_bytes(0, 1);   /* one decoded BGZF block */
         return 0;
@@ -282,7 +289,9 @@ static int fr_read_bgzf(fast_reader_t *fr, unsigned char *buf, int len)
             continue;
         }
         if (fr->done) break;
-        if (fr_next_bgzf_block(fr) < 0) return -1;
+        size_t direct = 0;
+        if (fr_next_bgzf_block(fr, buf + out, (size_t)(len - out), &direct) < 0) return -1;
+        out += (int)direct;   /* a block decoded in place; else it waits in fr->bout */
         if (fr->bout_len == 0 && fr->done) break;
     }
     return out;
