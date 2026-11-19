@@ -1091,11 +1091,11 @@ void bwamem3_dedup_sort_by_score_exact(int n, mem_alnreg_t *a) { ks_introsort(me
  * The in-place dedup_sort_by_re/_by_score above keep bwa-mem2 parity on tied
  * `re` (klib introsort's unstable permutation) by saving the whole array aside
  * on every call >= DEDUP_SORT_PDQ_MIN, so a tie can be resolved by restoring and
- * re-running ks_introsort. That 112-byte-per-element save-copy is paid on 100%
+ * re-running ks_introsort. That record-size save-copy (then 112 bytes) is paid on 100%
  * of calls to cover the ~1% that actually tie.
  *
  * These variants remove it. They sort (key, index) pairs -- 16 or 24 bytes, not
- * 112 -- with the SAME algorithms (pdqsort when tie-free, klib ks_introsort on a
+ * 88 -- with the SAME algorithms (pdqsort when tie-free, klib ks_introsort on a
  * tie), so the index order is exactly the permutation the in-place sort would
  * apply, ties included; then one gather materialises the records into a separate
  * `dst`. Since `src` is never overwritten, the tie fallback just rebuilds and
@@ -1132,7 +1132,7 @@ KSORT_INIT(dedup_psc, dedup_pair_sc, dedup_psc_lt)
 PDQSORT_BRANCHLESS_INIT(dedup_pre, dedup_pair_re, dedup_pre_lt)
 PDQSORT_BRANCHLESS_INIT(dedup_psc, dedup_pair_sc, dedup_psc_lt_bf)
 
-/* Below this the pair indirection costs more than the 112-byte moves it saves,
+/* Below this the pair indirection costs more than the record moves it saves (set at 112 bytes),
  * and the in-place path pays no save-copy there anyway (< DEDUP_SORT_PDQ_MIN). */
 #define DEDUP_PERM_MIN 9
 
@@ -1818,7 +1818,7 @@ static int sort_dedup_patch_impl(const mem_opt_t *opt, const bntseq_t *bns,
     if (rids_nest_out) *rids_nest_out = 1;
     if (n <= 1) return n;
 
-    /* The default path reorders the 112-byte records by sorting a (key,index)
+    /* The default path reorders the 88-byte records by sorting a (key,index)
      * permutation and gathering once, which drops the per-call save-copy the
      * in-place tie-detection scheme pays (dedup_perm_sort_by_re/_by_score). The
      * gather writes a DIFFERENT buffer than it reads, so the two sorts ping-pong
@@ -4654,7 +4654,9 @@ int mem_kernel2_core(FMI_search *fmi,
              * dereference instead of silently-recycled seeds. The seedcov walk itself
              * runs only when mem_want_seedcov(opt) holds (the legacy MAPQ model,
              * -Q 0 or negative). Cleared in the same pass that drops the empty
-             * (identical, purged) alnregs. */
+             * (identical, purged) alnregs. `c` shares its bytes with secondary and
+             * secondary_all (see mem_alnreg_t), so clearing it also returns those
+             * to the 0 calloc gave them; nothing has read them yet. */
             mem_alnreg_t *ea = regs[l].a;
             const int en = (int) regs[l].n;
             int em = 0;
@@ -7879,7 +7881,7 @@ static constexpr int EXT_PF_AHEAD = 8;
  * hints (plus the window's last line); see chain_window_pac_lines. */
 static constexpr int CHAIN_PAC_PF_LINES = 8;
 
-/* Hint the region (`mem_alnreg_t`, 112 bytes: up to three lines) that the loop
+/* Hint the region (`mem_alnreg_t`, 88 bytes: up to three lines) that the loop
  * over `pa[0, n)` will read at pair l + EXT_PF_AHEAD. By the time a batch's
  * rungs run, the batch's regions have left the near caches, and the pairs are in
  * tier and length order, not read order. A pure hint: byte-identical. */

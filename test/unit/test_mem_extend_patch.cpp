@@ -101,7 +101,6 @@ void check_same_region(const mem_alnreg_t &a, const mem_alnreg_t &b) {
     CHECK(a.qb == b.qb);
     CHECK(a.qe == b.qe);
     CHECK(a.rid == b.rid);
-    CHECK(a.c == b.c);
     CHECK(a.score == b.score);
     CHECK(a.truesc == b.truesc);
     CHECK(a.sub == b.sub);
@@ -362,8 +361,6 @@ TEST_CASE("mem_sort_dedup_patch: a patched pair becomes one region spanning both
     regs[0].csub = 2, regs[1].csub = 9;
     // The fields the join does not touch, set apart on the two inputs: b's
     // must survive and a's must not leak in.
-    static mem_chain_t chain_a, chain_b;
-    regs[0].c = &chain_a, regs[1].c = &chain_b;
     regs[0].alt_sc = 4, regs[1].alt_sc = 5;
     regs[0].sub_n = 6, regs[1].sub_n = 8;
     regs[0].secondary = 3, regs[1].secondary = 5;

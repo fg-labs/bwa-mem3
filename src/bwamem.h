@@ -485,19 +485,13 @@ typedef struct mem_alnreg_t {
      * record sat at position r-1 of the previous dedup call's post-window
      * (reference-end ordered) array. The next dedup-only call starts its `re`
      * sort from that order; the value is never trusted for correctness (a
-     * stale or duplicate rank only costs time). Lives in what was the padding
-     * between `rid` and `c`, so the record stays 112 bytes (static_assert
-     * below). Fresh records are zero-initialised on every alignment-creation
+     * stale or duplicate rank only costs time). Fills the four bytes after `rid`
+     * that the 8-byte fields would otherwise leave as padding, so it costs the
+     * record nothing (static_assert below). Fresh records are zero-initialised on every alignment-creation
      * path (calloc at extension, memset in mate rescue), so a new record reads
      * as unranked; the --dedup-reads memo copy instead carries the
      * representative's rank, which the sort validates rather than trusts. */
     int32_t dedup_re_rank;
-    /* Back-pointer to the originating chain, set at alnreg creation and read
-     * only by the seedcov walks inside extension; mem_kernel2_core NULLs it at
-     * exit, after which the chain is freed. Mate rescue memsets its new
-     * records, so they start NULL like the rest. (The primary-marking tie-break
-     * hash is not stored: mem_mark_primary_se derives it where it sorts.) */
-    mem_chain_t *c;
     int score;      // best local SW score
     int truesc;     // actual score corresponding to the aligned region; possibly smaller than $score
     int sub;        // 2nd best SW score
@@ -508,8 +502,26 @@ typedef struct mem_alnreg_t {
     int seedcov;    // length of seeds fully inside the region; read only by the legacy MAPQ (-Q <= 0).
                     // Extension paths recount it only under mem_want_seedcov (else it stays 0);
                     // mate rescue sets it directly
-    int secondary;  // index of the parent hit shadowing the current hit; <0 if primary
-    int secondary_all;
+    /* `c` and the secondary pair never live at the same time, so they share
+     * 8 bytes.
+     * c: back-pointer to the originating chain, set at alnreg creation and read
+     * only by the seedcov walks inside extension (mem_chain2aln_across_reads_V2).
+     * mem_kernel2_core NULLs it at exit, before anything else reads the region,
+     * and the chain is freed then. NULL is all-zero bytes, so secondary and
+     * secondary_all leave extension as 0, the value calloc gave them, as when
+     * they had storage of their own. Nothing reads or writes either during
+     * extension: mem_mark_primary_se sets both, later.
+     * secondary: index of the parent hit shadowing the current hit; <0 if primary.
+     * Mate rescue memsets its new records, so they start at 0 like the rest.
+     * (The primary-marking tie-break hash is not stored at all:
+     * mem_mark_primary_se derives it where it sorts.) */
+    union {
+        mem_chain_t *c;
+        struct {
+            int secondary;
+            int secondary_all;
+        };
+    };
     /* Extension consumes seedlen0 before projection; successful lifts reuse
      * the word for their source contig, discriminated by alt_bw != 0. */
     union { int seedlen0; int alt_source_rid; };
@@ -548,9 +560,12 @@ typedef struct mem_alnreg_t {
     float frac_rep;
 } mem_alnreg_t;
 #ifdef __cplusplus
-static_assert(sizeof(mem_alnreg_t) == 96,
-              "mem_alnreg_t must stay 96 bytes: it is held for every region of every read in a "
+static_assert(sizeof(mem_alnreg_t) == 88,
+              "mem_alnreg_t must stay 88 bytes: it is held for every region of every read in a "
               "batch, and the dedup sorts that gather it are bound by its size");
+static_assert(sizeof(((mem_alnreg_t *) 0)->c) == 2 * sizeof(int),
+              "mem_alnreg_t::c must exactly cover secondary and secondary_all, so NULLing it "
+              "leaves both at 0");
 #endif
 
 /* The dedup join: p absorbs q, so p's count grows by q's count plus one. Both
