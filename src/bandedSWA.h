@@ -540,11 +540,12 @@ public:
      * nonzero needs only bsw_lane_band(w, pair, slack) <= w, the width the rung certifies it
      * at, and a call runs it at a width between that and w:
      *   - the getScores8/16 batch wrappers run each lane group at the widest need among its
-     *     pairs (bsw_group_band), exactly as a call at that width runs it;
-     *   - the lane-compaction drivers, which move lanes between groups, and
-     *     scalarBandedSWAWrapper run each pair at its own need. The AVX2 getScores8 sends
-     *     every call through its driver while lane compaction is on, so there this is every
-     *     8-bit call.
+     *     pairs (bsw_group_band), exactly as a call at that width runs it. So does the AVX2
+     *     8-bit lane-compaction driver, through which the AVX2 getScores8 sends every call
+     *     while lane compaction is on: each group starts at its widest need, and a lane moved
+     *     to another group keeps the band it started with;
+     *   - the other lane-compaction drivers (NEON and AVX-512BW 8-bit, every 16-bit one) and
+     *     scalarBandedSWAWrapper run each pair at its own need.
      * slack < 0 (the default) runs every pair at w. Only the rung sets it, around its own
      * bucket calls: the ladder's pairs carry probe bands too and must run at the ladder's w.
      * Not for concurrent use. */
