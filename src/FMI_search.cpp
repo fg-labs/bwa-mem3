@@ -4313,7 +4313,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
 
 
 /* ---- Shared pieces of the SMEM rid counting sort (sortSMEMs and
- * smem_sort_rid_mn). ---- */
+ * smem_sort_rid_mn / smem_sort_rid_mn_gather). ---- */
 
 /* Grow a reused scratch buffer to hold at least `need` elements: free + fresh
  * 64-byte-aligned allocation, null-checked, never shrunk (so a buffer is
@@ -4378,7 +4378,7 @@ void FMI_search::sortSMEMs(SMEM *matchArray,
      * read (rid) becomes contiguous, reads in ascending rid order, and SMEMs of
      * one rid keep their incoming relative order. No (m, n) order is applied.
      *
-     * The aligner no longer calls this (mem_collect_smem uses smem_sort_rid_mn,
+     * The aligner no longer calls this (mem_collect_smem uses smem_sort_rid_mn_gather,
      * which also orders each read by (m, n)); it is kept for the integration
      * tests, which diff its output, so its order must not change. The
      * smem_sort_rid_mn unit test pins it to a stable sort by rid.
@@ -4412,7 +4412,7 @@ void FMI_search::sortSMEMs(SMEM *matchArray,
     }
 }
 
-/* (sort key, source index) pair for smem_sort_rid_mn; forward-declared as
+/* (sort key, source index) pair for smem_sort_rid_mn_gather; forward-declared as
  * SmemKeyIdx in FMI_search.h so the layout stays private to this file. */
 struct smem_key_idx
 {
@@ -4427,7 +4427,7 @@ struct smem_key_idx
 #define smem_key_lt(a, b) ((a).key < (b).key)
 KSORT_INIT(smem_key_idx, SmemKeyIdx, smem_key_lt)
 
-void smem_sort_rid_mn(SMEM *a, int64_t n, SmemSortScratch &scratch)
+SMEM *smem_sort_rid_mn_gather(SMEM *a, int64_t n, SmemSortScratch &scratch)
 {
     /* Same result as sortSMEMs (nthreads = 1) followed by a per-rid
      * ks_introsort(mem_intv1), by construction:
@@ -4438,11 +4438,14 @@ void smem_sort_rid_mn(SMEM *a, int64_t n, SmemSortScratch &scratch)
      *    identically-ordering comparator on the same keys, so it makes the same
      *    comparisons and applies the same swaps -- the same permutation, ties
      *    included;
-     *  - each SMEM is then gathered into scratch and copied back (two 48-byte
-     *    moves, against a scatter + copy-back + every sort shift before).
+     *  - each SMEM is then gathered into scratch (one 48-byte move, against a
+     *    scatter + copy-back + every sort shift before); smem_sort_rid_mn
+     *    copies the result back for a caller that needs it in place.
      * The rid buckets come straight from the counting offsets, so no rescan
      * for rid boundaries is needed either. */
-    if (n <= 1) return;
+    if (n <= 1) return a;
+    /* a must not be scratch.tmp (header): the gather below reads a while it
+     * writes tmp. Not checked here, to keep this function's code unchanged. */
 
     uint32_t minRid;
     int64_t range = smem_rid_range(a, n, &minRid);
@@ -4467,8 +4470,14 @@ void smem_sort_rid_mn(SMEM *a, int64_t n, SmemSortScratch &scratch)
 
     for (int64_t i = 0; i < n; i++)
         tmp[i] = a[p[i].idx];
-    /* tmp is distinct scratch storage and cannot overlap a */
-    memcpy(a, tmp, (size_t)n * sizeof(SMEM));
+    return tmp;
+}
+
+void smem_sort_rid_mn(SMEM *a, int64_t n, SmemSortScratch &scratch)
+{
+    const SMEM *sorted = smem_sort_rid_mn_gather(a, n, scratch);
+    /* the gather target is distinct scratch storage and cannot overlap a */
+    if (sorted != a) memcpy(a, sorted, (size_t)n * sizeof(SMEM));
 }
 
 

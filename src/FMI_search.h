@@ -66,7 +66,7 @@ GET_OCC(pp, c, occ_id_pp, y_pp, occ_pp, one_hot_bwt_str_c_pp, match_mask_pp) \
                 uint64_t match_mask_pp = one_hot_bwt_str_c_pp & one_hot_mask_array[y_pp]; \
                 occ_pp += _mm_countbits_64(match_mask_pp);
 
-/* (sort key, source index) pair used only inside smem_sort_rid_mn; the full
+/* (sort key, source index) pair used only inside smem_sort_rid_mn_gather; the full
  * definition is private to FMI_search.cpp. */
 typedef struct smem_key_idx SmemKeyIdx;
 
@@ -75,10 +75,16 @@ typedef struct smem_key_idx SmemKeyIdx;
  * every batch (audit SEED-15), so the buffers are allocated once and grown on
  * demand instead of allocated and freed per call:
  *   - cnt:   rid count/offset array, sized to the batch's rid range
- *            (smem_sort_rid_mn and FMI_search::sortSMEMs);
+ *            (smem_sort_rid_mn_gather and FMI_search::sortSMEMs);
  *   - tmp:   SMEM staging buffer, sized to the SMEM count -- the rid scatter
- *            target in sortSMEMs, the gather target in smem_sort_rid_mn;
- *   - pairs: (key, idx) buffer, sized to the SMEM count (smem_sort_rid_mn only).
+ *            target in sortSMEMs, the gather target in smem_sort_rid_mn and
+ *            smem_sort_rid_mn_gather. After smem_sort_rid_mn_gather returns
+ *            it, tmp holds the caller's sorted SMEMs (in the aligner, the
+ *            batch's, from mem_collect_smem's return until mem_kernel1_core
+ *            has chained them), so nothing may sort on or grow this scratch
+ *            until the caller is done with them;
+ *   - pairs: (key, idx) buffer, sized to the SMEM count (smem_sort_rid_mn_gather
+ *            only).
  * Buffers are never shrunk, so per thread the peak is 48 B (tmp) + 16 B (pairs)
  * per SMEM of the largest batch, plus 8 B per rid of its rid range.
  * Zero-initialize before first use (all NULL, zero caps); the owner frees
@@ -90,7 +96,7 @@ typedef struct smem_sort_scratch
     int64_t  cntCap;  /* allocated capacity of cnt, in int64_t entries           */
     SMEM    *tmp;     /* SMEM staging (scatter or gather) buffer; >= SMEM count  */
     int64_t  tmpCap;  /* allocated capacity of tmp, in SMEM entries              */
-    SmemKeyIdx *pairs;    /* smem_sort_rid_mn's (key, idx) buffer; >= SMEM count  */
+    SmemKeyIdx *pairs;    /* the gather sort's (key, idx) buffer; >= SMEM count   */
     int64_t     pairsCap; /* allocated capacity of pairs, in entries             */
 }SmemSortScratch;
 
@@ -103,6 +109,20 @@ typedef struct smem_sort_scratch
  * twice (gathered into scratch, then copied back). scratch is single-threaded,
  * caller-owned, grown on demand. */
 void smem_sort_rid_mn(SMEM *a, int64_t n, SmemSortScratch &scratch);
+
+/* The same sort without the copy back: returns the n sorted SMEMs where the
+ * gather left them, scratch.tmp, or a itself when n <= 1 (nothing to sort).
+ * The returned array holds exactly n SMEMs and stays valid, and writable in
+ * place, until the next sort on the same scratch; a is left unsorted. a must
+ * be a buffer of its own, not scratch.tmp or overlapping it: a sort of a
+ * previous result on the same scratch would overwrite SMEMs before reading
+ * them (not checked; no caller does this). For a
+ * caller that works on the sorted SMEMs where the gather left them
+ * (mem_collect_smem, which rewrites them in place within their count), this
+ * saves moving every SMEM a second time. smem_sort_rid_mn above is the
+ * in-place form, for callers that need the result in a (the unit and parity
+ * tests). */
+SMEM *smem_sort_rid_mn_gather(SMEM *a, int64_t n, SmemSortScratch &scratch);
 
 /* The bwtSeed pass's first walk on a read (from x = 0), recorded by the SMEM
  * pass's first forward walk on it. Both start at read base 0 and step every
@@ -546,9 +566,9 @@ class FMI_search: public indexEle
                                                     int32_t max_readlength,
                                                     const BsdFirstWalkHint *bsd_hint = nullptr);
 
-    /* No production caller: mem_collect_smem uses smem_sort_rid_mn. Kept for the
-     * integration tests (smem2_test, bwt_seed_strategy_test, fmi_test); the
-     * smem_sort_rid_mn unit test also pins it to a stable sort by rid. */
+    /* No production caller: mem_collect_smem uses smem_sort_rid_mn_gather. Kept
+     * for the integration tests (smem2_test, bwt_seed_strategy_test, fmi_test);
+     * the smem_sort_rid_mn unit test also pins it to a stable sort by rid. */
     void sortSMEMs(SMEM *matchArray,
                    int64_t numTotalSmem[],
                    int32_t numReads,

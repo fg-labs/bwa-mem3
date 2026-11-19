@@ -122,7 +122,7 @@ static_assert(MEM_CHAIN_W_BITS + 2 + 1 + 2 == 32,
               "reachable chain weight (bounded by query length).");
 
 /* The per-read SMEM order (m << 32 | n). mem_collect_smem now sorts through
- * smem_sort_rid_mn (FMI_search.cpp), whose smem_key_lt MUST order identically;
+ * smem_sort_rid_mn_gather (FMI_search.cpp), whose smem_key_lt MUST order identically;
  * test/unit/test_smem_sort_rid_mn.cpp enforces that. ks_introsort_mem_intv1 has
  * no aligner caller left -- it is kept as that test's oracle link target. */
 #define intv_lt1(a, b) ((((uint64_t)(a).m) <<32 | ((uint64_t)(a).n)) < (((uint64_t)(b).m) <<32 | ((uint64_t)(b).n)))
@@ -3237,7 +3237,13 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     // fprintf(stderr, "num_smems: %d %d %d, %d\n", num_smem1, num_smem2, num_smem3, tot_smem);
     /* rid-ascending, and within each read by (m, n): the same order (ties
      * included) as sortSMEMs followed by a per-rid ks_introsort(mem_intv1). */
-    smem_sort_rid_mn(matchArray, tot_smem, mmc->smem_sort_scratch[tid]);
+    /* The sorted SMEMs stay where the sort gathered them, in the thread's sort
+     * scratch (or in matchArray for 0 or 1 SMEMs): everything from here on,
+     * this function's passes below and the caller's chaining of this batch,
+     * works on the returned array, tot_smem entries long, and is done with it
+     * before the thread sorts its next batch. mmc->matchArray[tid] stays the
+     * seeding passes' output buffer. */
+    matchArray = smem_sort_rid_mn_gather(matchArray, tot_smem, mmc->smem_sort_scratch[tid]);
 
     /* An s == 1 SMEM inside a tagged one takes its tag (SA resolution then
      * writes its coordinate without an LF walk; FMI_search.cpp,

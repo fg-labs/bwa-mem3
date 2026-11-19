@@ -323,8 +323,9 @@ struct KsDedupModeGuard {
  * bwtSeedStrategyAllPosOneThread_lockstep where built, at min_seed_len + 1 and
  * max_intv 20; the scalar driver's output is checked for info 0 too). Every
  * untagged SMEM of every round must have info 0. They are sorted with
- * smem_sort_rid_mn and tagged by containment with s1_tag_contained_reads, the
- * calls mem_collect_smem makes; this does not cover mem_collect_smem's own
+ * smem_sort_rid_mn (mem_collect_smem calls smem_sort_rid_mn_gather, which
+ * test_smem_sort_rid_mn pins to the same order) and tagged by containment with
+ * s1_tag_contained_reads, the calls mem_collect_smem makes; this does not cover mem_collect_smem's own
  * gating of that call or smem_dedup_inplace, which runs after it.
  * expect_walk_tag[r] (optional): 1 if read r's round-1 walk must take the text
  * compare (leave a tagged SMEM), -1 if it must not, 0 if either is fine.
