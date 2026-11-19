@@ -46,7 +46,11 @@
 // The BAM writer must carry the same record: each case is also converted with
 // mem_aln_to_bam and printed back with htslib's sam_format1, which has to give
 // the same line (htslib prints a float tag with %g, so pa:f:1.250 reads back as
-// pa:f:1.25). Neither writer is used as the oracle for the other.
+// pa:f:1.25). Neither writer is used as the oracle for the other. The BAM
+// record's bytes are also compared with the record htslib builds from the
+// expected line (sam_parse1, then bam_aux_append with bwa's tag types), which
+// pins what the text does not show: QUAL bytes past the first of a read without
+// qualities, the integer tags' type byte, l_data and the tag bytes' order.
 
 // htslib headers first: they share the KSTRING_H include guard with
 // bwa-mem3's kstring.h, and the BAM writer is compiled against htslib's.
@@ -60,6 +64,7 @@
 #include "bwa.h"
 #include "bwamem.h"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -93,10 +98,59 @@ std::string sam_line(const mem_opt_t *opt, const Ref &ref, Read &r,
     return out;
 }
 
+// The BAM record of a SAM line, built the way the writer built it before it
+// wrote SEQ, QUAL and its leading tags in place: htslib's sam_parse1 of the
+// eleven mandatory fields (bases packed, qualities less 33, or 0xff for every
+// base under '*'), then each tag through bam_aux_append with bwa's types
+// (every integer 'i', a float 'f' from the text's float32, A, Z and H as
+// written). A tag of another type fails the test: a record this cannot build
+// would otherwise skip the byte comparison without a word.
+void ref_record(sam_hdr_t *h, const std::string &line, bam1_t *ref) {
+    std::string text = line;
+    if (!text.empty() && text.back() == '\n') text.pop_back();
+    std::vector<std::string> fields;
+    for (size_t at = 0;;) {
+        const size_t tab = text.find('\t', at);
+        fields.push_back(text.substr(at, tab == std::string::npos ? std::string::npos : tab - at));
+        if (tab == std::string::npos) break;
+        at = tab + 1;
+    }
+    REQUIRE(fields.size() >= 11);
+    std::string head = fields[0];
+    for (size_t i = 1; i < 11; ++i) head += "\t" + fields[i];
+    kstring_t ks = {head.size(), head.size() + 1, &head[0]};
+    REQUIRE(sam_parse1(&ks, h, ref) >= 0);
+    for (size_t i = 11; i < fields.size(); ++i) {
+        const std::string &t = fields[i];
+        REQUIRE(t.size() >= 5);
+        const char *val = t.c_str() + 5;
+        int rc = 0;
+        switch (t[3]) {
+        case 'i': {
+            const int32_t v = (int32_t)strtoll(val, NULL, 10);
+            rc = bam_aux_append(ref, t.c_str(), 'i', sizeof(v), (const uint8_t *)&v);
+            break;
+        }
+        case 'f': {
+            const float v = strtof(val, NULL);
+            rc = bam_aux_append(ref, t.c_str(), 'f', sizeof(v), (const uint8_t *)&v);
+            break;
+        }
+        case 'A': rc = bam_aux_append(ref, t.c_str(), 'A', 1, (const uint8_t *)val); break;
+        case 'Z':
+        case 'H': rc = bam_aux_append(ref, t.c_str(), t[3], (int)strlen(val) + 1, (const uint8_t *)val); break;
+        default: FAIL("ref_record: tag type '" << std::string(1, t[3]) << "' of " << t << " is not modelled");
+        }
+        REQUIRE(rc == 0);
+    }
+}
+
 // The same record through the BAM writer, printed back as SAM text with a
-// trailing newline (sam_format1 omits it).
+// trailing newline (sam_format1 omits it). With `expected`, its bytes must also
+// be those of ref_record(expected).
 std::string bam_line(const mem_opt_t *opt, const Ref &ref, Read &r,
-                     const std::vector<mem_aln_t> &list, int which, const mem_aln_t *mate) {
+                     const std::vector<mem_aln_t> &list, int which, const mem_aln_t *mate,
+                     const std::string *expected = NULL) {
     const std::string htext = ref.header_text();
     sam_hdr_t *h = sam_hdr_parse(htext.size(), htext.c_str());
     REQUIRE(h != NULL);
@@ -106,6 +160,26 @@ std::string bam_line(const mem_opt_t *opt, const Ref &ref, Read &r,
     kstring_t ks = {0, 0, NULL};
     std::string out;
     if (rc == 0 && sam_format1(h, b, &ks) >= 0) out = std::string(ks.s, ks.l) + "\n";
+    if (rc == 0 && expected != NULL) {
+        bam1_t *want = bam_init1();
+        REQUIRE(want != NULL);
+        ref_record(h, *expected, want);
+        CHECK(b->core.tid == want->core.tid);
+        CHECK(b->core.pos == want->core.pos);
+        CHECK(b->core.bin == want->core.bin);
+        CHECK(b->core.qual == want->core.qual);
+        CHECK(b->core.l_extranul == want->core.l_extranul);
+        CHECK(b->core.flag == want->core.flag);
+        CHECK(b->core.l_qname == want->core.l_qname);
+        CHECK(b->core.n_cigar == want->core.n_cigar);
+        CHECK(b->core.l_qseq == want->core.l_qseq);
+        CHECK(b->core.mtid == want->core.mtid);
+        CHECK(b->core.mpos == want->core.mpos);
+        CHECK(b->core.isize == want->core.isize);
+        REQUIRE(b->l_data == want->l_data);
+        CHECK(memcmp(b->data, want->data, (size_t)b->l_data) == 0);
+        bam_destroy1(want);
+    }
     free(ks.s);
     bam_writer_free(b);
     sam_hdr_destroy(h);
@@ -120,7 +194,7 @@ void check_both(const mem_opt_t *opt, const Ref &ref, Read &r, const std::vector
                 const std::string &bam_expected = std::string()) {
     CAPTURE(which);
     CHECK(sam_line(opt, ref, r, list, which, mate) == expected);
-    CHECK(bam_line(opt, ref, r, list, which, mate)
+    CHECK(bam_line(opt, ref, r, list, which, mate, &expected)
           == (bam_expected.empty() ? expected : bam_expected));
 }
 

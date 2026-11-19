@@ -4,15 +4,17 @@
  * (they share the KSTRING_H include guard). */
 #include "htslib/sam.h"
 #include "htslib/kstring.h"
+#include "htslib/hts_log.h"
 
 #include "bam_rec_scratch.h"
+#include "bam_seq_pack.h"
 #include "bam_writer.h"
 #include "cigar_util.h"
 #include "hts_periodic_sync.h"
-#include "sam_encode.h"
 #include "utils.h"
 
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -353,44 +355,60 @@ int mem_aln_to_bam(struct bam1_t *b,
 
     int emit_seq = !(p.flag & 0x100);
     size_t l_emit = 0;
-    char *seq_text = NULL;
-    char *qual_bin = NULL;
-    if (emit_seq && qe > qb) {
-        l_emit = (size_t)(qe - qb);
-        seq_text = bs.ensure_seq(l_emit + 1);
-        if (seq_text == NULL) return -1;
-        /* C3: reuse the SAM path's SIMD SEQ encoders. Byte-identical to the
-         * scalar "ACGTN"/"TGCAN" loops (CLAMP4 is a no-op for valid 0..4 bases);
-         * for the reverse case src is s->seq+qb (the encoder reverses it, so
-         * dst[i] == "TGCAN"[s->seq[qe-1-i]]). QUAL keeps its scalar -33 subtract
-         * (the SAM reverse-copy encoder doesn't subtract). */
-        if (!p.is_rev) {
-            sam_encode_seq_fwd(seq_text, (const uint8_t *)(s->seq + qb), (int)l_emit);
-        } else {
-            sam_encode_seq_rev(seq_text, (const uint8_t *)(s->seq + qb), (int)l_emit);
+    if (emit_seq && qe > qb) l_emit = (size_t)(qe - qb);
+
+    /* SEQ and QUAL are written into the record below, straight from the read's
+     * nt4 codes and quality bytes, so bam_set1 is given no sequence (l_seq 0)
+     * and room for them as spare capacity. It would have checked a mapped
+     * record's sequence against its CIGAR; those two checks are made here
+     * instead, with its messages. */
+    if (!(flag16 & BAM_FUNMAP) && l_emit > 0) {
+        if (bam_n_cigar == 0) {
+            hts_log_error("Mapped query must have a CIGAR");
+            errno = EINVAL;
+            return -1;
         }
-        seq_text[l_emit] = '\0';
-        if (s->qual) {
-            qual_bin = bs.ensure_qual(l_emit);
-            if (qual_bin == NULL) return -1;
-            if (!p.is_rev) {
-                for (size_t i = 0; i < l_emit; ++i) qual_bin[i] = (char)((unsigned char)s->qual[qb + (int)i] - 33);
-            } else {
-                for (size_t i = 0; i < l_emit; ++i) qual_bin[i] = (char)((unsigned char)s->qual[qe - 1 - (int)i] - 33);
-            }
+        if ((size_t)bam_cigar2qlen((int)bam_n_cigar, bam_cigar) != l_emit) {
+            hts_log_error("CIGAR and query sequence are of different length");
+            errno = EINVAL;
+            return -1;
         }
     }
-
+    const size_t l_seq_bytes = (l_emit + 1) / 2;
     int ret = bam_set1(b,
                        strlen(s->name), s->name,
                        flag16, p.rid, (hts_pos_t)p.pos, p.mapq,
                        bam_n_cigar, bam_cigar,
                        mp ? mp->rid : -1, mp ? (hts_pos_t)mp->pos : -1, tlen,
-                       l_emit, seq_text, qual_bin,
-                       /* l_aux */ 0);
-    /* bam_cigar/seq_text/qual_bin are the reused thread-local scratch (C2) — no
-     * free here; bam_set1 has already copied them into b->data. */
+                       /* l_seq */ 0, NULL, NULL,
+                       /* l_aux: spare room, here for SEQ and QUAL */ l_seq_bytes + l_emit);
+    /* bam_cigar is the reused thread-local scratch (C2) — no free here;
+     * bam_set1 has already copied it into b->data. */
     if (ret < 0) return -1;
+    if (l_emit > 0) {
+        /* The record ends after the CIGAR and has room for l_seq_bytes + l_emit
+         * more bytes (bam_set1's l_aux). The bytes are the ones bam_set1 writes
+         * from the SAM text: the packed bases (bam_seq_pack.h; for the reverse
+         * strand base i is the complement of s->seq[qe - 1 - i]), then the
+         * qualities less 33, or 0xff for each base of a read without them. */
+        uint8_t *cp = b->data + b->l_data;
+        const uint8_t *src = (const uint8_t *)(s->seq + qb);
+        if (!p.is_rev) bwamem3::bam_pack_seq_fwd(cp, src, l_emit);
+        else           bwamem3::bam_pack_seq_rev(cp, src, l_emit);
+        cp += l_seq_bytes;
+        if (s->qual) {
+            const uint8_t *q = (const uint8_t *)s->qual;
+            if (!p.is_rev) {
+                for (size_t i = 0; i < l_emit; ++i) cp[i] = (uint8_t)(q[(size_t)qb + i] - 33);
+            } else {
+                for (size_t i = 0; i < l_emit; ++i) cp[i] = (uint8_t)(q[(size_t)qe - 1 - i] - 33);
+            }
+        } else {
+            memset(cp, 0xff, l_emit);
+        }
+        b->core.l_qseq = (int32_t)l_emit;
+        b->l_data += (int)(l_seq_bytes + l_emit);
+    }
 
     if (p.n_cigar > 0) {
         int32_t nm = (int32_t)p.NM;
