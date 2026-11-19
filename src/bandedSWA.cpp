@@ -3807,7 +3807,8 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
 #endif
 
         // PR 17+16: AVX-512 8-bit score pre-pass via LUT. gen_mat branch is
-        // loop-invariant: symmetric keeps the cheap XOR LUT.
+        // loop-invariant: symmetric keeps the cheap XOR LUT, formed in the cell loops (sbt_inl).
+        const bool sbt_inl = !CPG && !gen_mat;
         if (CPG) {
             // CpG arm (see "CpG arm"): the row split, then the per-cell score
             __mmask64 rowcpg;
@@ -3819,12 +3820,7 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
                 _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH8), sbt11);
             }
         } else if (!gen_mat) {
-            for (int jp = beg; jp < end; jp++) {
-                __m512i s2 = _mm512_load_si512((__m512i *)(seq2SoA + jp * SIMD_WIDTH8));
-                __m512i sbt11;
-                SBT_PREPASS8_XOR(s10, s2, sbt11, pmat512);
-                _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH8), sbt11);
-            }
+            /* no pre-pass: the cell loops form this score themselves (sbt_inl) */
         } else if (fc.rank1) {
             __mmask64 rowfreed = _mm512_cmpeq_epi8_mask(s10, frref512);
             for (int jp = beg; jp < end; jp++) {
@@ -3863,11 +3859,20 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
         __m512i nf_first512 = _mm512_set1_epi8(end - i);
         __m512i nf_last512  = _mm512_set1_epi8(beg - 1 - i);
 
-#define EXT13_CELL8_512_COMMON \
+        // SI: the column's score is formed in the cell from the symmetric XOR LUT (the
+        // !CPG && !gen_mat rows, which then skip the pre-pass) instead of loaded from sbt_buf.
+        // It is SBT_PREPASS8_XOR on the same s10 / seq2SoA column / pmat512, so the value is the
+        // one the pre-pass would have stored; only its store and reload go.
+#define EXT13_CELL8_512_COMMON(SI) \
             __m512i f11, f21, sbt11; \
             h00 = _mm512_load_si512((__m512i *)(H_h + j * SIMD_WIDTH8)); \
             f11 = _mm512_load_si512((__m512i *)(F + j * SIMD_WIDTH8)); \
-            sbt11 = _mm512_load_si512((__m512i *)(sbt_buf + j * SIMD_WIDTH8)); \
+            if (SI) { \
+                const __m512i s2_ = _mm512_load_si512((__m512i *)(seq2SoA + j * SIMD_WIDTH8)); \
+                SBT_PREPASS8_XOR(s10, s2_, sbt11, pmat512); \
+            } else { \
+                sbt11 = _mm512_load_si512((__m512i *)(sbt_buf + j * SIMD_WIDTH8)); \
+            } \
             __m512i pj512 = j512; /* pre-increment col: the masked band test and BSW8_NF_TRACK512 */ \
             j512 = _mm512_add_epi8(j512, one512); \
             MAIN_CODE8_CORE(sbt11, h00, h11, e11, f11, f21, zero512, \
@@ -3883,8 +3888,8 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
             }
         // Masked body: the pre-EXT-13 inline loop, with the F store zeroing from column
         // tail on (see the lane-independence note at the top of the file).
-#define EXT13_CELL8_512_MASKED(QE) { \
-            EXT13_CELL8_512_COMMON \
+#define EXT13_CELL8_512_MASKED(QE, SI) { \
+            EXT13_CELL8_512_COMMON(SI) \
             __mmask64 cmp2 = _mm512_cmpgt_epi8_mask(head512, pj512); \
             __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(pj512, tail512); \
             cmp1 = cmp1 | cmp2; \
@@ -3919,8 +3924,8 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
 #endif
         // Fast body: band mask empty here, so h/f stores go unmasked and the argmax
         // updates without the cmp1 (out-of-band) exclusion.
-#define EXT13_CELL8_512_FAST(QE) { \
-            EXT13_CELL8_512_COMMON \
+#define EXT13_CELL8_512_FAST(QE, SI) { \
+            EXT13_CELL8_512_COMMON(SI) \
             BSW8_ASSERT_FAST8_512(pj512, j512); \
             maxRS1 = bsw8_max512<SIGNED8>(maxRS1, h11); \
             __mmask64 cmpA = _mm512_cmpeq_epi8_mask(maxRS1, h11); \
@@ -3936,17 +3941,24 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
         // column. mid8_ = clamp(minq, lo_, hi_); every column runs once, in order, through the same
         // body as before, so the split only moves the j >= minq test out of the loop. (Unrolling
         // these loops by two, as EXT13_RUN8_256 is by four, measured slower on Zen 4 and SPR.)
-#define EXT13_RUN8_512(lo_, hi_, BODY) { \
+#define EXT13_RUN8_512(lo_, hi_, BODY, SI) { \
             const int lo8_ = (lo_), hi8_ = (hi_); \
             const int mid8_ = minq < lo8_ ? lo8_ : (minq > hi8_ ? hi8_ : minq); \
-            for (j = lo8_; j < mid8_; j++) BODY(false) \
-            for (j = mid8_; j < hi8_; j++) BODY(true) \
+            for (j = lo8_; j < mid8_; j++) BODY(false, SI) \
+            for (j = mid8_; j < hi8_; j++) BODY(true, SI) \
         }
-        EXT13_RUN8_512(beg, fast_lo, EXT13_CELL8_512_MASKED)
-        EXT13_RUN8_512(fast_lo, fast_hi, EXT13_CELL8_512_FAST)
-        EXT13_RUN8_512(fast_hi, end, EXT13_CELL8_512_MASKED)
-        /* EXT13_CELL8_512_*, EXT13_RUN8_512 and BSW8_ASSERT_FAST8_512 stay defined: the AVX-512
-         * lane-compaction driver (bandedSWA_compact512.inc, included after this kernel) reuses them. */
+        // The row's three column runs; SI as in EXT13_CELL8_512_COMMON (sbt_inl: this row
+        // skipped the pre-pass).
+#define EXT13_ROW8_512(SI) { \
+            EXT13_RUN8_512(beg, fast_lo, EXT13_CELL8_512_MASKED, SI) \
+            EXT13_RUN8_512(fast_lo, fast_hi, EXT13_CELL8_512_FAST, SI) \
+            EXT13_RUN8_512(fast_hi, end, EXT13_CELL8_512_MASKED, SI) \
+        }
+        if (sbt_inl) EXT13_ROW8_512(true)
+        else         EXT13_ROW8_512(false)
+        /* EXT13_CELL8_512_*, EXT13_RUN8_512, EXT13_ROW8_512 and BSW8_ASSERT_FAST8_512 stay
+         * defined: the AVX-512 lane-compaction driver (bandedSWA_compact512.inc, included after
+         * this kernel) reuses them. */
         __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(head512, j512);
         __mmask64 cmp2 = _mm512_cmpgt_epi8_mask(j512, tail512);
         cmp1 = cmp1 | cmp2;
@@ -4135,6 +4147,7 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
 #undef EXT13_CELL8_512_MASKED
 #undef EXT13_CELL8_512_FAST
 #undef EXT13_RUN8_512
+#undef EXT13_ROW8_512
 #undef BSW8_ASSERT_FAST8_512
 #undef BSW8_NF_TRACK512
 #undef BSW8_GSCORE_NARROW512
