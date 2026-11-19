@@ -48,6 +48,8 @@
 //   5. Dedup on jobs that agree at both ends of both sequences and differ only in the
 //      middle (or only in h0 or a length): each distinct job is scored once and no two
 //      are merged, whatever the grouping fingerprint reads.
+//   6. The dedup fingerprint itself (no kernel): changing any byte of either sequence,
+//      h0 or a length changes it.
 
 #include <algorithm>
 #include <cstdint>
@@ -899,3 +901,41 @@ TEST_CASE("bandedSWA tier call: dedup keeps jobs apart that differ only in the m
 }
 
 #endif // HAVE_BSW_VECTOR_8_16
+
+/// The dedup fingerprint reads every byte of both sequences at every length: changing any one
+/// byte of the target or the query changes it (a byte the fold skipped would put all the jobs
+/// that differ only there on one candidate chain, each costing a byte compare). Also h0 and
+/// each length. Correctness does not depend on this (every candidate is byte-compared); how
+/// few candidates are compared does.
+TEST_CASE("extension dedup fingerprint: every byte, h0 and both lengths change it"
+          * doctest::test_suite("unit/bandedswa")) {
+    std::vector<uint8_t> base(300);
+    for (size_t i = 0; i < base.size(); i++) base[i] = (uint8_t)(i * 7 % 5);
+    long checked = 0;
+    for (int n = 0; n <= (int)base.size(); n++) {
+        const int m = n < 40 ? n : 40;   // the other sequence: a short prefix
+        for (int swap = 0; swap < 2; swap++) {
+            auto fp = [&](const uint8_t *s, int h0) {
+                return swap ? bsw_job_fingerprint(base.data(), m, s, n, h0)
+                            : bsw_job_fingerprint(s, n, base.data(), m, h0);
+            };
+            const uint64_t h = fp(base.data(), 3);
+            CHECK(fp(base.data(), 4) != h);
+            CHECK(fp(base.data(), -3) != h);
+            for (int i = 0; i < n; i++) {
+                std::vector<uint8_t> v(base.begin(), base.begin() + n);
+                v[i] ^= 1;
+                INFO("n=" << n << " i=" << i << " swap=" << swap);
+                CHECK(fp(v.data(), 3) != h);
+                checked++;
+            }
+        }
+        if (n > 0) {   // same bytes, one length shorter: target, then query
+            CHECK(bsw_job_fingerprint(base.data(), n - 1, base.data(), m, 3)
+                  != bsw_job_fingerprint(base.data(), n, base.data(), m, 3));
+            CHECK(bsw_job_fingerprint(base.data(), m, base.data(), n - 1, 3)
+                  != bsw_job_fingerprint(base.data(), m, base.data(), n, 3));
+        }
+    }
+    MESSAGE("dedup fingerprint: " << checked << " single-byte changes");
+}

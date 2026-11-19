@@ -1094,6 +1094,11 @@ enum { BSW_EXT_CALL_8_MAX_W = 124 };   /* the 8-bit tier's widest band; past it 
 void bsw_extend_tier_call(BswExtCall tier, IBandedPairWiseSW *bsw, SeqPair *pa, uint8_t *ref,
                           uint8_t *qer, int n, int32_t w, SeqPair *sort_scratch, int32_t *hist);
 
+/* The extension dedup's job fingerprint (lengths, h0 and every byte of both sequences), as
+ * the dedup wrapper computes it. Exposed for test/unit/test_bandedswa_lane_indep.cpp; not
+ * called by the aligner. */
+uint64_t bsw_job_fingerprint(const uint8_t *target, int len1, const uint8_t *query, int len2, int h0);
+
 static void mem_mark_primary_se_core(const mem_opt_t *opt, int n, mem_alnreg_t *a, int_v *z);
 
 /* The paired path's ALT record of one end: region n_pri (the first non-primary
