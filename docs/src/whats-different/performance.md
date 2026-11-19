@@ -667,8 +667,8 @@ at 32/32.
 
 `mem` keeps more than one batch of reads in memory at once: the batch being
 aligned, the one the reader has ready, and, while it is written, the one before.
-Each read's bases took one byte a base for that whole time. The reader now
-stores a read whose bases are all uppercase `A`, `C`, `G` or `T` at two bits a
+Each read's bases take one byte a base for that whole time. With
+`BWA3_READS_2BIT=1` the reader stores a read whose bases are all uppercase `A`, `C`, `G` or `T` at two bits a
 base, a quarter of the bytes. Any other read (one with an `N`, an IUPAC code, a
 lowercase base, a `-` or a control byte) keeps the bytes it was read with. Just
 before a batch is aligned, its packed reads are unpacked in parallel back to the
@@ -681,11 +681,24 @@ read-step consumers that run before the unpack handle the packed form exactly:
 the `--meth` C→T / G→A projection, and the `--dedup-reads` pre-pass, which
 groups the same pairs because packing is a bijection on those four bytes.
 `--legacy-reader` never packs. `test/regression/reads_2bit_identity.sh`
-compares it with `BWA3_READS_2BIT=0` on N-rich reads in every mode.
+compares `BWA3_READS_2BIT=1` with `BWA3_READS_2BIT=0` on N-rich reads in every
+mode.
+
+It is off by default on every architecture. Measured with
+`BWA3_READS_2BIT=1` against `=0` on the same binary (hg38 5M paired-end and
+single-end at 16 threads, chr21 real and simulated reads at 8 threads; Graviton
+4 (arm64, NEON tier), Zen 3 (x86-64, AVX2 tier), Zen 4 (x86-64, AVX-512BW tier
+and forced AVX2), Sapphire Rapids (x86-64, AVX-512BW tier); clang 19), peak RSS was
+0.04–0.21 GB lower on every host and workload, the most on chr21 real reads
+(0.12–0.21 GB of 1.7–1.9 GB). On the x86 hosts CPU time rose 0.1–1.2%, the
+most on chr21 real reads. On Graviton 4 a later same-host A/B (hg38 5M
+paired-end and single-end and 1M paired-end at 16 threads, 6 interleaved reps,
+clang 19.1.7) put the cost at 0.1–0.2% CPU time for 0.3–0.7% lower peak RSS, so
+it is off there too.
 
 | Variable | Effect |
 |---|---|
-| `BWA3_READS_2BIT=0\|1` | `1` (default) holds a read of only uppercase `A`/`C`/`G`/`T` two bits a base until its batch is aligned; `0` holds every read's bases as the ASCII it was read with, one byte a base, as before. Any other value is reported (`[W::bwa-mem3] ignoring BWA3_READS_2BIT=… (expected 0 or 1)`) and the default applies. Output is the same either way by design; `test/regression/reads_2bit_identity.sh` compares the two byte for byte and checks the warning. |
+| `BWA3_READS_2BIT=0\|1` | `1` holds a read of only uppercase `A`/`C`/`G`/`T` two bits a base until its batch is aligned; `0` holds every read's bases as the ASCII it was read with, one byte a base, as before. The default is `0` on every architecture. Any other value is reported (`[W::bwa-mem3] ignoring BWA3_READS_2BIT=… (expected 0 or 1)`) and the default applies. The variable is read only by the default reader: under `--legacy-reader`, which never packs, it is ignored and not checked. `1` lowers peak RSS by 0.04–0.21 GB for 0.1–1.2% more CPU time on x86 (AVX2 and AVX-512BW tiers) and 0.1–0.2% more on Graviton 4 (NEON tier). Output is the same either way by design; `test/regression/reads_2bit_identity.sh` compares the two byte for byte and checks the default and the warning. |
 
 ## One batch of read-ahead for paired-end input
 

@@ -109,7 +109,7 @@ typedef struct {
 	int      cohort_cap;        /* capacity of cohort_seqs, in reads */
 	int64_t  cohort_first_id;   /* global id of the cohort's first read */
 	/* Reads held two bits a base between ingest and the process step
-	 * (read_pack.h; BWA3_READS_2BIT=0 turns it off). Set once before the
+	 * (read_pack.h; BWA3_READS_2BIT=1, off by default). Set once before the
 	 * pipeline starts; the fast reader only (--legacy-reader never packs). */
 	int      pack_reads;
 	/* The process step's unpacked bases for the cohort in flight: every packed

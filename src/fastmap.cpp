@@ -1026,16 +1026,19 @@ static void seq_unpack_release(ktp_aux_t *aux)
     aux->seq_unpack_arena = NULL;
 }
 
-/* BWA3_READS_2BIT: unset, empty or 1 packs (the default); 0 holds every read
- * as ASCII. Any other value is reported and the default kept, so a typo
- * cannot silently pick a path. */
+/* BWA3_READS_2BIT: 1 packs, 0 holds every read as ASCII; unset or empty takes
+ * the default, 0 on every architecture. Packing lowers peak RSS by 0.04-0.21
+ * GB but costs CPU: 0.1-1.2% on x86, and 0.1-0.2% on Graviton 4 (arm64), where
+ * it saved 0.3-0.7% of peak RSS. Any other value is reported and the default
+ * kept, so a typo cannot silently pick a path. */
+#define MEM_READS_2BIT_DEFAULT 0
 static int mem_reads_2bit_enabled(void)
 {
     const char *e = getenv("BWA3_READS_2BIT");
-    if (e == NULL || e[0] == '\0' || strcmp(e, "1") == 0) return 1;
-    if (strcmp(e, "0") == 0) return 0;
-    fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_READS_2BIT=%s (expected 0 or 1)\n", e);
-    return 1;
+    const int pin = bwa3_env_pin01_parse(e);
+    if (pin >= 0) return pin;
+    if (pin == -2) fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_READS_2BIT=%s (expected 0 or 1)\n", e);
+    return MEM_READS_2BIT_DEFAULT;
 }
 
 /* The pipeline's read step (step 0): read the next slice, or the next whole

@@ -6,7 +6,7 @@
 # base and keeps every other read (an N, lowercase, IUPAC, '-') as the ASCII it
 # read; the process step unpacks the packed reads before anything reads their
 # bases. The oracle is exact and needs no golden file: the same input aligned
-# with BWA3_READS_2BIT=0 (nothing packed) and with the default (packing on)
+# with BWA3_READS_2BIT=0 (nothing packed) and with BWA3_READS_2BIT=1 (packing)
 # must give byte-identical output (the whole stream, header included: argv is
 # the same, so @PG is too).
 #
@@ -16,11 +16,15 @@
 # --dedup-reads pre-pass, which runs on the packed form in the read step, finds
 # duplicate pairs. Legs: SAM paired-end and single-end at -t 1 and -t 4,
 # --bam=0 and --bam=1, smart pairing (-p), --dedup-reads on, every cohort read
-# in slices (--cohort-slices 3 with BWA_MEM3_COHORT_SLICE_ALL=1, small -K), and
+# in slices (--cohort-slices 3 with BWA_MEM3_COHORT_SLICE_ALL=1, small -K),
 # --meth paired-end and single-end (the C->T / G->A projection runs on the
-# packed form). Guarded against a vacuous pass: at -v 4 the reader must report
-# packed reads and unpacked reads in the same batch, and more than 300 mapped
-# records must carry an N in SEQ.
+# packed form), and, at a small -K so packed reads reach a second and later
+# batch, single-end (also sliced), --dedup-reads on, --bam=1 and --meth.
+# Guarded against a vacuous pass: at -v 4 the reader must report packed reads
+# and unpacked reads in the same batch, each small -K leg more than one packed
+# batch, and more than 300 mapped records must carry an N in SEQ. The default
+# (unset) must not pack, on any architecture, with the same output.
+# --legacy-reader never packs and neither reads nor reports the variable.
 #
 # Env:
 #   BWA_MEM3        -- the bwa-mem3 binary
@@ -109,7 +113,7 @@ leg() {
     done
     for pk in off on; do
         local e=(${envs[@]+"${envs[@]}"})
-        [ "$pk" = off ] && e+=(BWA3_READS_2BIT=0)
+        if [ "$pk" = off ]; then e+=(BWA3_READS_2BIT=0); else e+=(BWA3_READS_2BIT=1); fi
         env -u BWA3_READS_2BIT ${e[@]+"${e[@]}"} "$BWA_MEM3" mem -v 4 ${flags[@]+"${flags[@]}"} \
             "$ref" "${reads[@]}" > "$W/$tag.$pk.out" 2> "$W/$tag.$pk.err" \
             || fail "$tag ($pk): $(tail -1 "$W/$tag.$pk.err")"
@@ -119,9 +123,10 @@ leg() {
         || fail "$tag: output differs with reads held two bits a base"
     grep -q 'reads_2bit:' "$W/$tag.off.out" "$W/$tag.off.err" \
         && fail "$tag: BWA3_READS_2BIT=0 still packed reads"
-    # Non-vacuity: the packing run packed some reads and kept others as ASCII.
-    awk '/reads_2bit: / { p += $3; t += $5 } END { exit !(p > 0 && p < t) }' "$W/$tag.on.err" \
-        || fail "$tag: the reader did not mix packed and unpacked reads"
+    # Non-vacuity: the packing run packed some reads and kept others as ASCII
+    # in the same batch (one diagnostic with 0 < packed < total).
+    awk '/reads_2bit: / && $3 > 0 && $3 < $5 { m = 1 } END { exit !m }' "$W/$tag.on.err" \
+        || fail "$tag: no batch mixed packed and unpacked reads"
     n_legs=$((n_legs + 1))
 }
 
@@ -146,20 +151,37 @@ leg dedup.multi "$W/phix.fa" "$W/r_1.fq" "$W/r_2.fq" -- -t 4 -K 20000 --dedup-re
 leg pe.bam1.multi "$W/phix.fa" "$W/r_1.fq" "$W/r_2.fq" -- -t 4 -K 20000 --bam=1
 leg meth.pe.multi "$W/meth/phix.fa" "$W/r_1.fq" "$W/r_2.fq" -- -t 4 -K 20000 --meth
 for tag in se.multi se.sliced dedup.multi pe.bam1.multi meth.pe.multi; do
-    nb=$(grep -c 'reads_2bit:' "$W/$tag.on.err" || true)
+    # Only batches that packed a read count: one that packed none prints
+    # "reads_2bit: 0 of N".
+    nb=$(awk '/reads_2bit: / && $3 > 0 { c++ } END { print c + 0 }' "$W/$tag.on.err")
     [ "$nb" -gt 1 ] || fail "$tag: the reader packed $nb batches, expected several"
 done
 leg meth.pe "$W/meth/phix.fa" "$W/r_1.fq" "$W/r_2.fq" -- -t 4 --meth
 leg meth.se "$W/meth/phix.fa" "$W/r_1.fq" -- -t 4 --meth
 
+# The default is off on every architecture.
+def_packs=0
+packs() { grep -q 'reads_2bit: [1-9]' "$1"; }
+env -u BWA3_READS_2BIT "$BWA_MEM3" mem -v 4 -t 1 "$W/phix.fa" "$W/r_1.fq" > "$W/def.out" 2> "$W/def.err" \
+    || fail "default: $(tail -1 "$W/def.err")"
+if packs "$W/def.err"; then got=1; else got=0; fi
+[ "$got" = "$def_packs" ] || fail "default packing is $got, expected $def_packs"
+cmp -s "$W/se.t1.on.out" "$W/def.out" || fail "the default changed the output"
+
 # The knob is strict: a value other than 0 or 1 is reported and the default
-# (packing on) kept, output unchanged.
+# kept, output unchanged.
 BWA3_READS_2BIT=yes "$BWA_MEM3" mem -v 4 -t 1 "$W/phix.fa" "$W/r_1.fq" > "$W/bad.out" 2> "$W/bad.err" \
     || fail "BWA3_READS_2BIT=yes: $(tail -1 "$W/bad.err")"
 grep -qF 'ignoring BWA3_READS_2BIT=yes (expected 0 or 1)' "$W/bad.err" \
     || fail "BWA3_READS_2BIT=yes was not reported"
-grep -q 'reads_2bit: [1-9]' "$W/bad.err" || fail "BWA3_READS_2BIT=yes did not keep the default (packing on)"
+if packs "$W/bad.err"; then got=1; else got=0; fi
+[ "$got" = "$def_packs" ] || fail "BWA3_READS_2BIT=yes did not keep the default ($def_packs)"
 cmp -s "$W/se.t1.on.out" "$W/bad.out" || fail "BWA3_READS_2BIT=yes changed the output"
+# --legacy-reader never packs, so it does not read the variable: no report.
+BWA3_READS_2BIT=yes "$BWA_MEM3" mem -v 4 -t 1 --legacy-reader "$W/phix.fa" "$W/r_1.fq" > "$W/legacy.out" 2> "$W/legacy.err" \
+    || fail "--legacy-reader: $(tail -1 "$W/legacy.err")"
+grep -q 'BWA3_READS_2BIT' "$W/legacy.err" && fail "--legacy-reader reported BWA3_READS_2BIT, which it does not use"
+grep -q 'reads_2bit:' "$W/legacy.err" && fail "--legacy-reader packed reads"
 
 # The sliced leg really sliced.
 grep -q '(cohort slice)$' "$W/sliced.on.err" || fail "the sliced leg read no partial slice"
@@ -171,4 +193,4 @@ grep -q '(cohort slice)$' "$W/sliced.on.err" || fail "the sliced leg read no par
 # Non-vacuity: N-bearing reads were aligned and printed.
 mapped_n=$(awk -F'\t' '!/^@/ && int($2 / 4) % 2 == 0 && $10 ~ /N/' "$W/pe.t1.on.out" | wc -l | tr -d " ")
 [ "$mapped_n" -gt 300 ] || fail "only $mapped_n mapped records carry an N base"
-ok "reads held two bits a base: $n_legs legs byte-identical to BWA3_READS_2BIT=0 (SAM/BAM, PE/SE/-p, -t 1/4, --dedup-reads on, sliced cohorts, --meth PE/SE; $mapped_n mapped records with an N)"
+ok "reads held two bits a base: $n_legs legs byte-identical to BWA3_READS_2BIT=0 (SAM/BAM, PE/SE/-p, -t 1/4, --dedup-reads on, sliced cohorts, --meth PE/SE, packed reads across batches; $mapped_n mapped records with an N)"

@@ -890,6 +890,18 @@ jobs:
           PURGE_MIMALLOC_REQUIRED=1 \
           bash test/regression/mimalloc_purge_delay.sh
 
+      - name: reads held two bits a base on aarch64 (NEON pack and unpack)
+        # reads_2bit_identity.sh also runs in canonical-regressions, on x86, where
+        # the forced runs pack with the SSSE3 loops. aarch64 packs with the NEON
+        # loops, so this row runs the whole-pipeline packed == unpacked compare
+        # and the default check there too.
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          BWA_MEM3=./bwa-mem3 \
+          R2B_PHIX_FA=test/fixtures/phix.fa \
+          R2B_WORK_DIR=/tmp/reads-2bit-identity \
+          bash test/regression/reads_2bit_identity.sh
+
       - name: Build doctest framework and unit binary
         # Invoke via the parent `test-binaries` target so ARCH_FLAGS
         # propagate from libbwa.a's build into the test CXXFLAGS. Ensures
