@@ -57,6 +57,43 @@ for x in 1 4; do
     done
 done
 ok "byte-identity with extension pooling (BWA3_XBATCH_EXT 1 and 4, dedup off and on)"
+# Near repeats: the dup-rich fixture with one base changed in the middle of each mate
+# of every odd repeat r (position 60 + 4r of mate 1, 50 + 4r of mate 2; the even
+# repeats stay exact copies). A window's odd repeats then present extension jobs that
+# are near but not exact copies of each other, while the even repeats keep real
+# duplicates in the batch. Dedup on must match off, and the candidate counters must
+# be consistent. These jobs are short (97 bp reads), so even a fingerprint of only
+# 32 bytes per end reads them whole and they do not collide; jobs that differ only
+# in the middle of a long sequence are covered by the unit test
+# (test_bandedswa_lane_indep.cpp). Whole-pair memoization (--dedup-reads, auto by
+# default) would align each exact repeat once, leaving no repeated extension job for
+# the dedup (candidate_matches 0), so it is turned off here.
+for m in 1 2; do
+    awk -v mate="$m" '
+        NR % 4 == 1 { r = substr($0, 11, 2) + 0 }
+        NR % 4 == 2 && r % 2 == 1 {
+            pos = (mate == 1 ? 60 : 50) + 4 * r
+            c = substr($0, pos, 1)
+            d = (c == "A") ? "C" : (c == "C") ? "G" : (c == "G") ? "T" : "A"
+            $0 = substr($0, 1, pos - 1) d substr($0, pos + 1)
+        }
+        { print }
+    ' "$W/dup_${m}.fq" > "$W/near_${m}.fq" || fail "generate near-repeat fixture (mate $m)"
+done
+for mode in off on; do
+    BWAMEM3_DEDUP="$mode" BWAMEM3_DEDUP_STATS=1 "$BWA_MEM3" mem -t 4 --dedup-reads off "$W/phix.fa" \
+        "$W/near_1.fq" "$W/near_2.fq" 2> "$W/near_${mode}.err" \
+        | grep -v '^@PG' > "$W/near_${mode}.sam" || fail "near repeats, dedup $mode: mem run failed"
+    [[ -s "$W/near_${mode}.sam" ]] || fail "near repeats, dedup $mode: empty output"
+done
+cmp "$W/near_off.sam" "$W/near_on.sam" || fail "near repeats: dedup on != off"
+# The stats line counts the byte-compared candidates and how many were the same job.
+nc=$(sed -n 's/^\[dedup-stats\].* candidates=\([0-9]*\) candidate_matches=\([0-9]*\).*/\1 \2/p' \
+    "$W/near_on.err")
+[[ -n "$nc" ]] || fail "near repeats: no candidates= / candidate_matches= in [dedup-stats]"
+read -r n_cand n_eq <<< "$nc"
+[[ "$n_cand" -ge "$n_eq" && "$n_eq" -gt 0 ]] || fail "near repeats: candidates=$n_cand candidate_matches=$n_eq"
+ok "byte-identity on near repeats (candidates=$n_cand, matches=$n_eq)"
 # line-count sanity: every input pair produced >=2 alignment records.
 # grep -vc returns 1 for zero non-header lines (header-only SAM) and >1 on a real
 # read error; under `set -e` the bare assignment would abort before fail() could

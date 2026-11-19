@@ -45,6 +45,9 @@
 //      where they lie and copies each repeat its job's result, so every pair must come
 //      back once, whole (every field the kernels do not write unchanged) and with its
 //      scalar result.
+//   5. Dedup on jobs that agree at both ends of both sequences and differ only in the
+//      middle (or only in h0 or a length): each distinct job is scored once and no two
+//      are merged, whatever the grouping fingerprint reads.
 
 #include <algorithm>
 #include <cstdint>
@@ -776,6 +779,123 @@ TEST_CASE("bandedSWA tier call: dedup's in-place layout keeps every pair whole"
         }
     }
     MESSAGE("dedup in-place layouts: " << checked << " pair results");
+}
+
+/// Dedup groups jobs by a fingerprint and byte-compares every candidate that shares one, so
+/// the byte compare alone decides which pairs share a result. Jobs from repeat windows often
+/// agree at both ends of both sequences and differ only in the middle, where an ends-only
+/// fingerprint cannot see the difference. This pool is built that way: every job has the same
+/// first and last 40 bases of target and query, the same lengths and the same h0, and differs
+/// from the others by one middle base (of the target, the query or both); three more differ
+/// only in h0, in the query length or in the target length. Each job is repeated four times,
+/// interleaved. With dedup on, the kernel must see each distinct job exactly once (near-equal
+/// jobs are not merged, true repeats are), and every pair must come back with its own scalar
+/// result, through every tier call.
+TEST_CASE("bandedSWA tier call: dedup keeps jobs apart that differ only in the middle"
+          * doctest::test_suite("unit/bandedswa")) {
+    const ExtScoring sc = scoring(1, 4, 6, 1, 6, 1, 100, 5, false);
+    const int w = 50, len1 = 120, len2 = 90, h0 = 20, reps = 4;
+    const std::vector<Kernel> kernels = host_kernels();
+    REQUIRE(!kernels.empty());
+    std::mt19937_64 rng(0xC0111DEull);
+    ExtPair base;
+    base.h0 = h0;
+    base.target.resize(len1);
+    for (auto &c : base.target) c = (uint8_t)(rng() % 4);
+    base.query.resize(len2);
+    for (int q = 0; q < len2; q++) base.query[q] = rng() % 100 < 10 ? (uint8_t)(rng() % 4) : base.target[q];
+    std::vector<ExtPair> pool;
+    pool.push_back(base);
+    for (int k = 0; k < 6; k++) {   // one middle base of the target (positions 41..79 are middle)
+        ExtPair p = base;
+        p.target[45 + 5 * k] = (uint8_t)((p.target[45 + 5 * k] + 1) % 4);
+        pool.push_back(p);
+    }
+    for (int k = 0; k < 6; k++) {   // one middle base of the query (positions 41..49)
+        ExtPair p = base;
+        p.query[41 + k] = (uint8_t)((p.query[41 + k] + 1 + k % 3) % 4);
+        pool.push_back(p);
+    }
+    {   // both: the target change of k = 0 and the query change of k = 0
+        ExtPair p = base;
+        p.target[45] = (uint8_t)((p.target[45] + 1) % 4);
+        p.query[41] = (uint8_t)((p.query[41] + 1) % 4);
+        pool.push_back(p);
+    }
+    {   // same bases, another h0
+        ExtPair p = base;
+        p.h0 = h0 + 1;
+        pool.push_back(p);
+    }
+    {   // the query one base shorter (same first 89 bases)
+        ExtPair p = base;
+        p.query.pop_back();
+        pool.push_back(p);
+    }
+    {   // the target one base shorter
+        ExtPair p = base;
+        p.target.pop_back();
+        pool.push_back(p);
+    }
+    const int distinct = (int)pool.size();
+    for (const ExtPair &p : pool)
+        REQUIRE(bsw8_envelope_ok((int)p.target.size(), (int)p.query.size(), w, sc.a, sc.zdrop, p.h0));
+    for (int a = 0; a < distinct; a++)   // the pool really is distinct, and agrees at both ends
+        for (int b = a + 1; b < distinct; b++) {
+            const ExtPair &x = pool[a], &y = pool[b];
+            REQUIRE_FALSE((x.h0 == y.h0 && x.target == y.target && x.query == y.query));
+            REQUIRE(std::equal(x.target.begin(), x.target.begin() + 40, y.target.begin()));
+            REQUIRE(std::equal(x.query.begin(), x.query.begin() + 40, y.query.begin()));
+        }
+    std::vector<ExtResult> want_job;
+    for (const ExtPair &p : pool) want_job.push_back(bwa_tests::run_mem3_scalar(sc, p, w));
+    std::vector<int> job_of;
+    for (int r = 0; r < reps; r++)
+        for (int j = 0; j < distinct; j++) job_of.push_back((j * 7 + r) % distinct);
+    const int n = (int)job_of.size();
+    std::vector<const ExtPair *> batch;
+    for (int q = 0; q < n; q++) batch.push_back(&pool[job_of[q]]);
+    long checked = 0;
+    for (const char *dedup : {"off", "on"}) {
+        const bwa_tests::ScopedDedupMode dedup_mode(dedup);
+        for (BswExtCall tier : {BSW_EXT_CALL_8, BSW_EXT_CALL_16, BSW_EXT_CALL_SCALAR}) {
+            for (const Kernel &k : kernels) {
+                INFO("kernel " << k.name << " dedup=" << std::string(dedup) << " tier=" << (int)tier);
+                bwa_tests::BswBatch b(batch);
+                std::vector<SeqPair> scratch(b.sp.size());
+                std::vector<int32_t> hist(MAX_SEQ_LEN16 + 1, 0);
+                CountingBsw bsw(k.make(sc));
+                bsw_extend_tier_call(tier, &bsw, b.sp.data(), b.ref.data(), b.qer.data(), n, w,
+                                     scratch.data(), hist.data());
+                CHECK(bsw.calls == 1);
+                CHECK(bsw.scored == (std::string(dedup) == "on" ? (long)distinct : (long)n));
+                std::vector<char> seen(n, 0);
+                int bad = 0;
+                for (int s = 0; s < n; s++) {
+                    const SeqPair &p = b.sp[s];
+                    const int q = p.seqid - 1000;
+                    REQUIRE(q >= 0);
+                    REQUIRE(q < n);
+                    REQUIRE_FALSE(seen[q]);
+                    seen[q] = 1;
+                    const ExtPair &o = pool[job_of[q]];
+                    CHECK(p.len1 == (int)o.target.size());
+                    CHECK(p.len2 == (int)o.query.size());
+                    CHECK(p.h0 == o.h0);
+                    ExtResult got;
+                    got.score = p.score; got.qle = p.qle; got.tle = p.tle; got.gtle = p.gtle;
+                    got.gscore = p.gscore; got.max_off = p.max_off;
+                    const ExtResult &want = want_job[job_of[q]];
+                    checked++;
+                    if (got == want) continue;
+                    if (bad++ < 3) MESSAGE("pair " << q << " (job " << job_of[q] << "): " << show(got)
+                                                   << " vs scalar " << show(want));
+                }
+                CHECK(bad == 0);
+            }
+        }
+    }
+    MESSAGE("dedup middle-only differences: " << checked << " pair results");
 }
 
 #endif // HAVE_BSW_VECTOR_8_16
