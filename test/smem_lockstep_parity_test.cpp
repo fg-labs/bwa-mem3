@@ -508,10 +508,12 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
      * coordinate (still a valid text position, so nothing reads out of range)
      * and is staged twice, after one untagged SMEM of another (k, s), in one
      * call. Three SMEMs reach the dedup path under --ks-dedup on (it needs
-     * count >= 2): the first planted copy is the representative of its (k, s),
-     * whose tag the staging pass writes as its coordinate, and the second is
-     * its duplicate, whose slot the scatter pass copies from the
-     * representative's (FMI_search.cpp, get_sa_entries_prefetch). Under off
+     * count >= 2): a trusted tag is written as the coordinate at staging and
+     * the SMEM stays out of the (k, s) table, so both planted copies hold the
+     * planted coordinate; untrusted, the first copy is the representative of
+     * its (k, s) and the second its duplicate, whose slot the scatter pass
+     * copies from the representative's (FMI_search.cpp,
+     * get_sa_entries_prefetch). Under off
      * the plain path stages all three. Expected, per staging path and sentinel
      * mode:
      *   - trusted at drop 0: both planted slots hold the planted coordinate;
@@ -525,10 +527,11 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
      *   - the untagged SMEM's slots are its reference walk in every leg.
      * Where an untagged SMEM shares the planted one's (k, s) (the same read
      * bases in another read, left untagged by containment), it is also staged
-     * first, as the twin: under dedup it is the representative, so the planted
-     * duplicate copies the twin's walk whether or not the tag is trusted (the
-     * dedup path keeps a tagged SMEM's duplicate role); under off the plain
-     * path still trusts the planted tag. */
+     * first, as the twin: it is walked, and the planted SMEM after it holds
+     * the planted coordinate whenever the tag is trusted, under dedup too (a
+     * trusted tag is never a duplicate: were it one, it would copy the twin's
+     * walk and the planted coordinate would be lost). Untrusted under dedup it
+     * is the twin's duplicate and copies the twin's walk. */
     {
         auto ref_walk = [&](const SMEM &x, int drop, int64_t *out) {
             SMEM c = x;
@@ -625,7 +628,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                         ks_dedup_configure(mode);
                         fmi->get_sa_entries_prefetch(pair, pc, &pcnt, 2, 500, 0, pid, drop, trust);
                         const bool dedup_on = mode[1] == 'n';
-                        const int64_t pwant = (trust && drop == 0 && !dedup_on) ? fake : walk[drop];
+                        const int64_t pwant = (trust && drop == 0) ? fake : walk[drop];
                         if (pcnt != 2 || pc[0] != walk[drop] || pc[1] != pwant) {
                             fprintf(stderr, "[FAIL] %s: planted tag (rid=%u m=%u n=%u) after an "
                                     "untagged twin (rid=%u, same k and s), dedup %s, drop %d, "

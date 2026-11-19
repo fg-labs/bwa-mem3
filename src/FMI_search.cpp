@@ -4860,7 +4860,7 @@ struct KsDedupTable {
 /* Stats: distinct-vs-total resolved POSITIONS (weighted by min(s,max_occ)),
  * summed across threads, printed once at exit. These count coordinates: an SMEM
  * whose coordinate comes from its SA tag (trust_s1_tag) counts as a distinct
- * position although nothing is walked for it. The AUTO controller's inputs
+ * position, every time, although nothing is walked for it. The AUTO controller's inputs
  * (ks_distinct_positions, ks_dup_positions) count LF walks instead, so the two
  * differ when tags are trusted; "saved" here is the share of coordinates that
  * dedup copies, not of LF walks. */
@@ -5059,10 +5059,22 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
         {
             SMEM smem = smemArray[i];
             if (smem.s < 0) smem.s = 0;   // clamp negative/empty interval (see mem_lim loop)
-            /* A tagged SMEM (see use_tag) keeps its rep/duplicate role: a rep
-             * has its coordinate written here instead of staged, and a
-             * duplicate copies its rep's slot as any duplicate does. */
-            const bool tagged = use_tag && ls_s1_tagged(smem);
+            /* A tagged SMEM (see use_tag) has its coordinate written here,
+             * as on the plain path, and stays out of the (k, s) table: it
+             * has no walk for a duplicate to skip, so a table entry for it
+             * would only cost the insert, or the probe and a copy job. Its
+             * tag is SA[k], the value a walk of k returns, so an untagged
+             * SMEM of the same (k, 1) gets the same coordinate whether it
+             * copies a tagged SMEM's slot (as it did while tagged SMEMs were
+             * in the table) or is walked as the first of its (k, s). */
+            if (use_tag && ls_s1_tagged(smem)) {
+                coordArray[totalCoordCount] = ls_s1_sa_coord(smem);
+                *coordCountArray += 1;
+                totalCoordCount  += 1;
+                stat_total       += 1;
+                stat_distinct    += 1;
+                continue;
+            }
             int64_t hi = smem.k + smem.s;
             int64_t step = (smem.s > max_occ) ? smem.s / max_occ : 1;
             /* c is min(s, max_occ) -- the slot-run width. Compute it up front
@@ -5080,14 +5092,10 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
                  * coordArray destination (run_base + cc) so the pipeline writes
                  * results into this rep's own slot-run, not the compacted
                  * pos_ar index. */
-                if (tagged) {
-                    coordArray[run_base] = ls_s1_sa_coord(smem);
-                } else {
-                    int32_t cc = 0;
-                    for(int64_t j = smem.k; (j < hi) && (cc < max_occ); j+=step, cc++) {
-                        ks_dst[id] = run_base + cc;
-                        pos_ar[id++] = j;
-                    }
+                int32_t cc = 0;
+                for(int64_t j = smem.k; (j < hi) && (cc < max_occ); j+=step, cc++) {
+                    ks_dst[id] = run_base + cc;
+                    pos_ar[id++] = j;
                 }
                 stat_distinct += (uint64_t)c;
             } else {
@@ -5095,7 +5103,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
                 ks_dup_base.push_back(run_base);
                 ks_rep_base.push_back(ks_tab.base[rep]);
                 ks_dup_cnt.push_back(c);
-                if (!tagged) stat_dup_walk += (uint64_t)c;
+                stat_dup_walk += (uint64_t)c;
             }
             *coordCountArray += c;
             totalCoordCount  += c;
@@ -5105,9 +5113,9 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
             ks_stage_ns = std::chrono::duration<double, std::nano>(
                               std::chrono::steady_clock::now() - ks_t_stage0).count();
             /* The controller prices LF walks: the positions walked (id; every
-             * distinct position but a tagged rep's) and the duplicates whose
-             * walk dedup skips (a tagged duplicate has none to skip). Without
-             * tags these are stat_distinct and stat_total - stat_distinct. */
+             * distinct position but a tagged SMEM's) and the duplicates whose
+             * walk dedup skips. Without tags these are stat_distinct and
+             * stat_total - stat_distinct. */
             ks_distinct_positions = id;
             ks_dup_positions      = (int64_t)stat_dup_walk;
         }

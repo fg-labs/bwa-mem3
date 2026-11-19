@@ -41,9 +41,9 @@ cp "$KS_DEDUP_PHIX_FA" "$W/phix.fa" || fail "copy reference"
     || fail "generate duplicate fixture" # dup-rich (4800 pairs)
 "$HERE/../fixtures/make_dedup_reads.sh" "$W/phix.fa" "$W/uniq" 4800 1 \
     || fail "generate unique fixture" # low-dup  (4800 pairs)
-run() {                               # run <tag> <mode-env> <threads> <prefix>
+run() {                               # run <tag> <mode-env> <threads> <prefix> [mem option]
     local tag=$1 mode=$2 t=$3 p=$4
-    BWA3_KS_DEDUP=$mode "$BWA_MEM3" mem -t "$t" "$W/phix.fa" \
+    BWA3_KS_DEDUP=$mode "$BWA_MEM3" mem "${@:5}" -t "$t" "$W/phix.fa" \
         "${p}_1.fq" "${p}_2.fq" 2> "$W/$tag.err" | grep -v '^@PG' > "$W/$tag.sam" \
         || fail "$tag: mem run failed"
     [[ -s "$W/$tag.sam" ]] || fail "$tag: empty output"
@@ -56,6 +56,23 @@ for t in 1 4; do
         cmp "$W/off_${p}_t${t}.sam" "$W/on_${p}_t${t}.sam" || fail "on!=off  ($p, -t $t)"
         cmp "$W/off_${p}_t${t}.sam" "$W/auto_${p}_t${t}.sam" || fail "auto!=off ($p, -t $t)"
         ok "byte-identity off==on==auto ($p, -t $t)"
+    done
+done
+# The same under --compat=bwa-mem2. By default a unique SMEM whose text position
+# seeding already knows (an SA tag) has its coordinate written without a walk
+# and stays out of the (k,s) table, and on these fixtures that is most SMEMs.
+# --compat=bwa-mem2 does not use the tags, so every SMEM goes through the table
+# and every duplicate is a copy: this is the leg that compares the copies.
+for t in 1 4; do
+    for p in dup uniq; do
+        run "c_off_${p}_t${t}" off "$t" "$W/$p" --compat=bwa-mem2
+        run "c_on_${p}_t${t}" on "$t" "$W/$p" --compat=bwa-mem2
+        run "c_auto_${p}_t${t}" auto "$t" "$W/$p" --compat=bwa-mem2
+        cmp "$W/c_off_${p}_t${t}.sam" "$W/c_on_${p}_t${t}.sam" \
+            || fail "on!=off  ($p, -t $t, --compat=bwa-mem2)"
+        cmp "$W/c_off_${p}_t${t}.sam" "$W/c_auto_${p}_t${t}.sam" \
+            || fail "auto!=off ($p, -t $t, --compat=bwa-mem2)"
+        ok "byte-identity off==on==auto ($p, -t $t, --compat=bwa-mem2)"
     done
 done
 # line-count sanity: every input pair produced >=2 alignment records.
@@ -73,10 +90,13 @@ ok "record-count sanity ($n records)"
 # byte-identity checks above are vacuously true. BWA3_KS_DEDUP_STATS emits, at
 # exit, `[ks-dedup-stats] total_pos=T distinct_pos=D saved=...` from the dedup
 # path only. Assert T>0 (path exercised) AND D<T (duplicates were found and
-# skipped). Capture the pipeline status: under `set -e`+`pipefail` a bare
-# assignment would abort on the nonzero `mem` exit before the guard can fail().
+# skipped). The run uses --compat=bwa-mem2: by default most of this fixture's
+# SMEMs carry an SA tag, and a tagged SMEM has its coordinate written at staging
+# and counts as distinct every time, so the default mode can show D == T.
+# Capture the pipeline status: under `set -e`+`pipefail` a bare assignment
+# would abort on the nonzero `mem` exit before the guard can fail().
 stats=""
-if ! stats=$(BWA3_KS_DEDUP=on BWA3_KS_DEDUP_STATS=1 "$BWA_MEM3" mem -t 1 "$W/phix.fa" \
+if ! stats=$(BWA3_KS_DEDUP=on BWA3_KS_DEDUP_STATS=1 "$BWA_MEM3" mem --compat=bwa-mem2 -t 1 "$W/phix.fa" \
     "$W/dup_1.fq" "$W/dup_2.fq" 2>&1 > /dev/null \
     | grep 'ks-dedup-stats'); then
     fail "ks-dedup-stats run failed or emitted no stats line"
