@@ -47,6 +47,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kvec.h"          /* kvec_t/kv_push/kv_resize used directly below */
 #include "grow_capacity.h" /* shared geometric-growth policy for scratch buffers */
 #include "pdqsort_wrap.h"
+#include "dedup_word_sort.h" /* the packed dedup permutation words' sort */
 #include <inttypes.h>      /* PRId64 for int64_t fprintf format strings */
 #include <errno.h>         /* errno/ERANGE: full-string parse of the dedup env knobs */
 #include <strings.h>       /* strcasecmp in mem_opt_parse_meth_tags */
@@ -1154,7 +1155,6 @@ PDQSORT_BRANCHLESS_INIT(dedup_psc, dedup_pair_sc, dedup_psc_lt_bf)
 #define DEDUP_WORD_MAX_N   (1 << DEDUP_WORD_IX_BITS)
 #define DEDUP_KEY_BITS     40   /* 64 - DEDUP_WORD_IX_BITS */
 #define dedup_word_lt(a, b) ((a) < (b))
-PDQSORT_BRANCHLESS_INIT(dedup_rew, uint64_t, dedup_word_lt)
 
 /* A 64-bit reference coordinate as a 40-bit key: biased by 2^39 in unsigned
  * arithmetic (no signed overflow), so it is in [0, 2^40) iff the coordinate is
@@ -1174,6 +1174,19 @@ static inline int dedup_word_keys_fit(uint64_t acc)
     return (acc >> DEDUP_KEY_BITS) == 0;
 }
 
+/* Sort n distinct words ascending (dedup_word_sort.h: networks for short ranges,
+ * a branch-free out-of-place partition above), with a per-thread scratch of n
+ * words; pdqsort if that cannot be allocated. Any correct sort gives the same
+ * array here, since the words are distinct. */
+template <typename W>
+static void dedup_sort_words(int n, W *w)
+{
+    static thread_local u8vec_scratch_t tmp_s;
+    W *tmp = (W *)scratch_grow(tmp_s, (size_t)n * sizeof(W));
+    if (tmp == NULL) pdqsort_branchless(w, w + n);
+    else             dedup_word_sort::sort(w, (size_t)n, tmp);
+}
+
 /* The by-score permutation as packed 128-bit words, on the same argument: one
  * unsigned compare on a 16-byte word instead of the three-field compare on a
  * 24-byte (score, rb, qb, index) pair. From the top bit down: score descending
@@ -1188,7 +1201,6 @@ static inline int dedup_word_keys_fit(uint64_t acc)
 #if defined(__SIZEOF_INT128__)
 #define DEDUP_SC_WORDS 1
 __extension__ typedef unsigned __int128 dedup_u128;
-PDQSORT_BRANCHLESS_INIT(dedup_scw, dedup_u128, dedup_word_lt)
 
 static inline dedup_u128 dedup_sc_word(const mem_alnreg_t &r, int i)
 {
@@ -1311,7 +1323,7 @@ static int dedup_perm_sort_by_re(int n, const mem_alnreg_t *src, mem_alnreg_t *d
         uint64_t *w = (uint64_t *)(void *)p, acc = 0;
         for (int i = 0; i < n; ++i) { acc |= dedup_coord_key(src[i].re); w[i] = dedup_re_word(src[i].re, i); }
         if (dedup_word_keys_fit(acc)) {
-            pdqsort_dedup_rew((size_t)n, w);
+            dedup_sort_words(n, w);
             dedup_rew_finish(n, src, dst, w, idx_out, NULL);
             return 1;
         }
@@ -1386,7 +1398,7 @@ static void dedup_perm_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_
         uint64_t acc = 0;
         for (int i = 0; i < n; ++i) { acc |= dedup_coord_key(src[i].rb); w[i] = dedup_sc_word(src[i], i); }
         if (dedup_word_keys_fit(acc)) {
-            pdqsort_dedup_scw((size_t)n, w);
+            dedup_sort_words(n, w);
             dedup_scw_finish(n, src, dst, w, NULL);
             return;
         }
@@ -1416,13 +1428,13 @@ static void dedup_perm_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_
  * that order finishes in O(n + moves) instead of n log n plus a full pair sort.
  *
  * None of that is trusted for correctness. This is a correct sort (insertion
- * sort under a move budget, pdqsort if the budget runs out) followed by the
+ * sort under a move budget, a full sort if the budget runs out) followed by the
  * SAME tie scan and the SAME input-order ks_introsort fallback as
  * dedup_perm_sort_by_score. A tie-free sorted sequence is unique, so any correct
  * algorithm yields it; on a tie both take the identical fallback on the
  * untouched `src`. The starting order therefore affects time only: a caller
  * that violates the invariant above pays at most the budget's worth of moves
- * before pdqsort takes over, and still gets the byte-identical array.
+ * before a full sort takes over, and still gets the byte-identical array.
  *
  * Measured on HG002 WGS-1M: the rescue sites run 92% of the dedup sort work
  * (mean 122 records per call, once per rescuing anchor) and remove 11k of 316M
@@ -1489,7 +1501,7 @@ DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_rew, uint64_t, dedup_word_lt, re_
  * rank 0) records have to be inserted. Ranks are validated, not trusted: any
  * rank outside [1, n] or a duplicate rejects the ranked order (memo-copied
  * reads carry a representative's ranks) and the sort starts from input order
- * instead, where the budget bounds the cost before pdqsort takes over. */
+ * instead, where the budget bounds the cost before a full sort takes over. */
 static int dedup_incr_sort_by_re(int n, const mem_alnreg_t *src, mem_alnreg_t *dst,
                                  uint32_t *idx_out)
 {
@@ -1536,7 +1548,7 @@ static int dedup_incr_sort_by_re(int n, const mem_alnreg_t *src, mem_alnreg_t *d
 
     if (!dedup_insertion_sort_rew(n, w, 8L * n + 64)) {
         ++g_dedup_incr_stats.re_budget_exhausted;
-        pdqsort_dedup_rew((size_t)n, w);
+        dedup_sort_words(n, w);
     }
     dedup_rew_finish(n, src, dst, w, idx_out, &g_dedup_incr_stats.re_tie_fallback);
     return 1;
@@ -1585,7 +1597,7 @@ static void dedup_incr_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_
 
     if (!dedup_insertion_sort_scw(n, w, 8L * n + 64)) {
         ++g_dedup_incr_stats.budget_exhausted;
-        pdqsort_dedup_scw((size_t)n, w);
+        dedup_sort_words(n, w);
     }
     /* The same tie scan, input-order introsort fallback and gather as
      * dedup_perm_sort_by_score -- shared code, see dedup_scw_finish. */
