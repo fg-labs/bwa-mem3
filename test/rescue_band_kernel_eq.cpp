@@ -11,14 +11,15 @@
  *
  * Runs the two-row kernel rb_dp_wave2 (kernel 2, the default) and the one-row fused kernel
  * rb_dp_core<true> (kernel 1) on the same synthetic lane groups (RB_L lanes: 16 on NEON, 32 on the
- * AVX2 kernels, whose query pad code is RB_QPAD and whose table is biased) and compares every per-lane
- * output both produce: the best score (gmax), its first row (te), every row maximum (R, which feeds
- * the suboptimal score), and the query end's band index. Kernel 2 reads the query end directly
- * (kb_chunk / kb_off); kernel 1 snapshots the row and takes the largest index holding gmax. The two
- * must name the same cell for every lane with gmax > 0; in early mode only for the lanes at their
- * target, since kernel 2 records the query end only for those (the others fail run_pass1's guard and
- * rerun through kswv). Early targets are, for 7 lanes in 8, the lane's best score without the early
- * exit (kernel 1 run once more), so most early lanes reach theirs; the rest are random.
+ * AVX2 kernels, whose query pad code is RB_QPAD and which compute in signed bytes) and compares
+ * every per-lane output both produce: the best score (gmax), its first row (te), every row maximum
+ * (R, which feeds the suboptimal score), and the query end's band index. Kernel 2 reads the query
+ * end directly (kb_chunk / kb_off); kernel 1 snapshots the row and takes the largest index holding
+ * gmax. The two must name the same cell for every lane with gmax > 0; in early mode only for the
+ * lanes at their target, since kernel 2 records the query end only for those (the others fail
+ * run_pass1's guard and rerun through kswv). Early targets are, for 7 lanes in 8, the lane's best
+ * score without the early exit (kernel 1 run once more), so most early lanes reach theirs; the rest
+ * are random.
  *
  * The groups vary the band width (1-96, and one config in 16 at 200-600, so the query end spans
  * several 255-index chunks), the row count (1-260, and one config in 8 at 256-855, half of them with
@@ -40,8 +41,9 @@
  * the two widths stop at different rows, which production cannot do (a pass-1 lane's best is at
  * most its target). RB_NEGATIVE_CONTROL_512=1 shifts the AVX-512BW te of lane 0 in the first
  * group, and RB_NEGATIVE_CONTROL_QE_512=1 its query end in the first lane compared, so this check
- * must then fail; it also fails if it compared no query end or drew no partial group. Under
- * BWAMEM3_FORCE_TIER=avx2, or on a host without
+ * must then fail; it also fails if it compared no query end or drew no partial group.
+ * RB_LARGE_GAPS_512=1 draws the GEN / SYM groups' gap open-plus-extend sums at 64-127, the top of
+ * the x86 kernels' signed-byte domain (rb_scoring::valid). Under BWAMEM3_FORCE_TIER=avx2, or on a host without
  * AVX-512BW, it is a SKIP. `time` runs the same groups through both kernels (no early exit) and
  * prints their cell rates; below the AVX-512BW tier it times the AVX2 kernel alone. */
 #include "../src/rescue_band.cpp"
@@ -63,16 +65,11 @@ namespace {
 constexpr int L = RB_L;   // lanes per group
 
 /* The random scoring table of the GEN / SYM forms: NEON reads it as is; the AVX2 kernels read it
- * biased by a shift that makes every entry non-negative (rb_set_scoring's form), in both halves. */
+ * signed too, in both 128-bit halves (rb_set_scoring's form). */
 void set_table(rb_work &w, const int8_t *t)
 {
 #if defined(RB_X86)
-    int mn = 0;
-    for (int i = 0; i < 16; i++) mn = std::min(mn, (int)t[i]);
-    const int sh = std::max(1, -mn);
-    for (int h = 0; h < 32; h += 16)
-        for (int i = 0; i < 16; i++) w.tblb[h + i] = (uint8_t)(t[i] + sh);
-    w.shift = (uint8_t)sh;
+    for (int h = 0; h < 32; h += 16) memcpy(w.tbl + h, t, 16);
 #else
     memcpy(w.tbl, t, 16);
 #endif
@@ -193,6 +190,15 @@ struct group512 {
     std::vector<uint8_t> A, REF;
 };
 
+/* RB_LARGE_GAPS_512=1: the GEN / SYM groups take gap open-plus-extend sums of 64-127 (the top of
+ * the x86 kernels' signed-byte domain, rb_scoring::valid) with extends of 1-32, instead of 2-13
+ * and 1-4. */
+bool large_gaps512()
+{
+    static const bool on = rescue_env_opt_in("RB_LARGE_GAPS_512");
+    return on;
+}
+
 /* Draw a group as main() draws one (draw_shape, fill_soa), at 64 lanes; lanes past nl are empty
  * (query 0xC0, reference rows inactive). */
 void draw512(group512 &c, std::mt19937 &rng, long t)
@@ -206,8 +212,13 @@ void draw512(group512 &c, std::mt19937 &rng, long t)
     if (c.form != 0) {
         for (int i = 0; i < 16; i++) c.tbl[i] = (int8_t)((int)(rng() % 13) - 8);
         c.tbl[0] = (int8_t)(1 + rng() % 6);
-        c.oe_del = (uint8_t)(2 + rng() % 12); c.e_del = (uint8_t)(1 + rng() % 4);
-        c.oe_ins = (uint8_t)(2 + rng() % 12); c.e_ins = (uint8_t)(1 + rng() % 4);
+        if (large_gaps512()) {
+            c.oe_del = (uint8_t)(64 + rng() % 64); c.e_del = (uint8_t)(1 + rng() % 32);
+            c.oe_ins = (uint8_t)(64 + rng() % 64); c.e_ins = (uint8_t)(1 + rng() % 32);
+        } else {
+            c.oe_del = (uint8_t)(2 + rng() % 12); c.e_del = (uint8_t)(1 + rng() % 4);
+            c.oe_ins = (uint8_t)(2 + rng() % 12); c.e_ins = (uint8_t)(1 + rng() % 4);
+        }
         if (c.form == 1) { c.oe_del = c.oe_ins; c.e_del = c.e_ins; }
     }
     const int P = c.NR + c.W - 1;
@@ -254,8 +265,8 @@ void io_init(rb512_kernel_io &io, const group512 &c, const rb_work &w, uint8_t *
     io.A = c.A.data(); io.REF = c.REF.data();
     io.W = c.W; io.NR = c.NR; io.omax = c.omax; io.ominq = c.ominq; io.omaskq = c.omaskq;
     io.early = early;
-    memcpy(io.sc.tblb, w.tblb, 16);
-    io.sc.shift = w.shift; io.sc.oe_del = w.oe_del; io.sc.e_del = w.e_del; io.sc.oe_ins = w.oe_ins; io.sc.e_ins = w.e_ins;
+    memcpy(io.sc.tbl, w.tbl, 16);
+    io.sc.oe_del = w.oe_del; io.sc.e_del = w.e_del; io.sc.oe_ins = w.oe_ins; io.sc.e_ins = w.e_ins;
     io.sc.form = c.form;
     io.R = R;
 }

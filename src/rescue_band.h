@@ -126,8 +126,16 @@ struct rb_scoring {
         return a == p.a && b == p.b && o_del == p.o_del && e_del == p.e_del && o_ins == p.o_ins && e_ins == p.e_ins;
     }
     /* What the kernels need: a scoring kswv's 8-bit kernels run exactly (kswv8_scoring_ok). Unlike
-     * rescue_prune_params::from, no lemma condition: band pass 1 runs at scorings pruning refuses. */
-    bool valid() const { return kswv8_scoring_ok(a, b, o_del, e_del, o_ins, e_ins); }
+     * rescue_prune_params::from, no lemma condition: band pass 1 runs at scorings pruning refuses.
+     * The x86 kernels compute in signed bytes (rescue_band_kernel_x86.h), so there each gap's open
+     * plus extend must also be a positive signed byte; a scoring past that runs kswv instead. */
+    bool valid() const
+    {
+#if defined(__x86_64__) || defined(__i386__)
+        if (o_del + e_del > 127 || o_ins + e_ins > 127) return false;
+#endif
+        return kswv8_scoring_ok(a, b, o_del, e_del, o_ins, e_ins);
+    }
     static rb_scoring from(const rescue_prune_params &p)
     {
         rb_scoring s;
@@ -234,9 +242,11 @@ public:
      * window) and q (the oriented mate), the symmetric scoring (not --meth) and an insertion gap open
      * above 0 (rb_lazy_s2_ok, checked in plan() against the batch's scoring). */
     void set_lazy(bool on) { lazy_ = on; }
-    /* The scoring of this batch's pass-0 and pass-1 band jobs (valid()); set before plan() /
-     * take_pass1() and kept across reset(). */
-    void set_scoring(const rb_scoring &sc) { sc_ = sc; }
+    /* The scoring of this batch's pass-0 and pass-1 band jobs; set before plan() / take_pass1()
+     * and kept across reset(). Pass 0 is planned for any scoring the filter admits, which on x86
+     * may still be past the kernels' signed gap bound (valid()): plan() and take_pass1() then
+     * decline every job, which runs kswv. */
+    void set_scoring(const rb_scoring &sc) { sc_ = sc; sc_ok_ = sc.valid(); }
     /* Bind the pending plan (or "not banded") to regid. Call for every enqueued pair. */
     void commit(int regid);
     bool banded(int regid) const
@@ -315,6 +325,7 @@ private:
     int pending_ = -1;
     bool lazy_ = false;
     rb_scoring sc_;
+    bool sc_ok_ = true;   // sc_.valid(), cached by set_scoring
     /* The 64-lane AVX-512BW kernel's scratch and group (x86; rescue_band_avx512.h), made on this
      * batch's first 64-lane group. A member rather than a thread_local: run_jobs' AVX2 scratch is
      * thread-local, but adding this one to the TLS block moved every thread-local the rescue filter

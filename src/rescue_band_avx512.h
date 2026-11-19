@@ -12,9 +12,10 @@
  *
  * Byte-identical to the AVX2 kernel: the kernel is lane-parallel (every value a lane reads is its
  * own, apart from the group's row range and the early stop, which both widths handle the same
- * way), uses the AVX2 kernel's encodings (query pad 0x80, the biased score table, the same u8
- * bounds, which rescue_band.cpp checks before a job is banded), and a lane's results do not depend
- * on the group it runs in (rescue_band.h). Gate: rescue_band_kernel_eq, which compares this
+ * way), uses the AVX2 kernel's encodings (query pad 0x80, the signed domain H - 128 with the
+ * signed score table, the same gap bound, which rescue_band.cpp checks before a job is banded), and
+ * a lane's results do not depend on the group it runs in (rescue_band.h). Gate:
+ * rescue_band_kernel_eq, which compares this
  * kernel's per-lane outputs with the AVX2 kernel's on the same lanes, and rescue_band_harness,
  * which checks the whole pipeline against kswv at the native tier.
  *
@@ -32,11 +33,11 @@ static const int RB512_L = 64;
  * agree); repeated here so the AVX-512BW TU needs nothing of rescue_band.h. */
 enum { RB512_SC_DFLT = 0, RB512_SC_SYM = 1, RB512_SC_GEN = 2 };
 
-/* The batch scoring as the AVX2 kernel holds it (rb_work after rb_set_scoring): the biased table
- * (16 entries), its bias, the byte gap constants, and the form (RB512_SC_*). */
+/* The batch scoring as the AVX2 kernel holds it (rb_work after rb_set_scoring): the signed table
+ * (16 entries), the byte gap constants (each at most 127), and the form (RB512_SC_*). */
 struct rb512_scoring {
-    uint8_t tblb[16];
-    uint8_t shift, oe_del, e_del, oe_ins, e_ins;
+    int8_t tbl[16];
+    uint8_t oe_del, e_del, oe_ins, e_ins;
     int form;
 };
 

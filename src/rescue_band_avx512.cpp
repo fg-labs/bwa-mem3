@@ -5,7 +5,8 @@
  * The kernel is the AVX2 one with each 32-byte vector widened to 64 bytes and each byte mask to
  * an AVX-512 mask register: the same band coordinates, SoA layout (one byte per lane, 64 lanes
  * per position / row), encodings (query pad 0x80, nonexistent 0xC0, inactive reference row 0x80,
- * the biased cell h = subs(adds(Hp, PSHUFB(tblb, q ^ r)), bias)), paired-row steps, qe scan, te
+ * H, E and F in the signed domain x - 128 with the cell h = adds_epi8(Hp, PSHUFB(tbl, q ^ r)), the
+ * live clamp QL), paired-row steps, qe scan, te
  * bytes and flush rules. Every argument for it is in rescue_band_kernel_x86.h and the NEON section
  * of rescue_band.cpp; where an operation differs only in form (a blend by a byte mask becomes a
  * masked move by a mask register), the comment names the AVX2 operation it replaces. Kernels 0
@@ -26,6 +27,7 @@ namespace {
 constexpr int L = RB512_L;
 constexpr int PAD = 16;
 constexpr uint8_t QPAD = 0x80;
+constexpr uint8_t HZ = 0x80;   // the DP's 0 in the signed domain (the AVX2 kernel's RB_HZ)
 
 static inline int imin(int a, int b) { return a < b ? a : b; }
 static inline int imax(int a, int b) { return a > b ? a : b; }
@@ -52,17 +54,17 @@ struct buf {
 };
 
 struct work {
-    buf A, QL, BI, REF, H, E, R, ST, RL;
+    buf A, QL, REF, H, E, R, ST, RL;
     alignas(64) uint16_t te[L];
     alignas(64) uint8_t gmax[L];
     alignas(64) uint8_t target[L];
     alignas(64) uint8_t kb_chunk[L], kb_off[L];
-    alignas(16) uint8_t tblb[16];
-    uint8_t shift, oe_del, e_del, oe_ins, e_ins;
+    alignas(16) int8_t tbl[16];
+    uint8_t oe_del, e_del, oe_ins, e_ins;
     void set_scoring(const rb512_scoring &s)
     {
-        memcpy(tblb, s.tblb, 16);
-        shift = s.shift; oe_del = s.oe_del; e_del = s.e_del; oe_ins = s.oe_ins; e_ins = s.e_ins;
+        memcpy(tbl, s.tbl, 16);
+        oe_del = s.oe_del; e_del = s.e_del; oe_ins = s.oe_ins; e_ins = s.e_ins;
     }
 };
 
@@ -72,8 +74,10 @@ typedef __mmask64 M;
 static inline V ld(const uint8_t *p) { return _mm512_loadu_si512((const void *)p); }
 static inline void st(uint8_t *p, V v) { _mm512_storeu_si512((void *)p, v); }
 static inline V b1(int x) { return _mm512_set1_epi8((char)(uint8_t)x); }
-/* every lane's gmax has reached its target */
-static inline bool all_ge(V gmax, V tgt) { return _mm512_cmpge_epu8_mask(gmax, tgt) == ~(M)0; }
+/* A signed-domain vector back to the unsigned DP value (and a target into the signed domain). */
+static inline V flip(V v) { return _mm512_xor_si512(v, b1(HZ)); }
+/* every lane's gmax has reached its target (both in the signed domain) */
+static inline bool all_ge(V gmax, V tgt) { return _mm512_cmpge_epi8_mask(gmax, tgt) == ~(M)0; }
 /* lanes whose code has bit 7 clear (AVX2: cmpgt_epi8(x, -1)) */
 static inline M real(V x) { return ~_mm512_movepi8_mask(x); }
 
@@ -81,42 +85,31 @@ static inline M real(V x) { return ~_mm512_movepi8_mask(x); }
 template <int SC>
 struct consts {
     V tbl, vOI, vEI, vOD, vED;
-    int shift;
     explicit consts(const work &w)
     {
-        const __m128i t = SC == RB512_SC_DFLT ? _mm_setr_epi8(5, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3)
-                                           : _mm_load_si128((const __m128i *)w.tblb);
+        const __m128i t = SC == RB512_SC_DFLT ? _mm_setr_epi8(1, -4, -4, -4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1)
+                                           : _mm_load_si128((const __m128i *)w.tbl);
         tbl = _mm512_broadcast_i32x4(t);
         vOI = b1(SC == RB512_SC_DFLT ? 7 : w.oe_ins);
         vEI = b1(SC == RB512_SC_DFLT ? 1 : w.e_ins);
         vOD = SC == RB512_SC_GEN ? b1(w.oe_del) : vOI;
         vED = SC == RB512_SC_GEN ? b1(w.e_del) : vEI;
-        shift = SC == RB512_SC_DFLT ? 4 : w.shift;
     }
 };
 
-/* sat(Hp + score(q, r)) in the biased form (rb_hs of the AVX2 kernel) */
-static inline V hs(V hp, V q, V rref, V bi, V tbl)
+/* sat(Hp + score(q, r)) in the signed domain (rb_hs of the AVX2 kernel) */
+static inline V hs(V hp, V q, V rref, V tbl)
 {
-    return _mm512_subs_epu8(_mm512_adds_epu8(hp, _mm512_shuffle_epi8(tbl, _mm512_xor_si512(q, rref))), bi);
+    return _mm512_adds_epi8(hp, _mm512_shuffle_epi8(tbl, _mm512_xor_si512(q, rref)));
 }
 
-/* BI[p] = shift on real query columns (A < 0x80), 0 on pad / nonexistent ones, for p in [0, P). */
-static inline void build_bias(work &w, int P, int shift)
-{
-    w.BI.fit((size_t)P * L);
-    const V sh = b1(shift);
-    const uint8_t *A = w.A.p;
-    uint8_t *BI = w.BI.p;
-    for (int p = 0; p < P; p++) st(BI + (size_t)p * L, _mm512_maskz_mov_epi8(real(ld(A + (size_t)p * L)), sh));
-}
-
-/* QL[p] = live mask of A[p] (0xFF unless the query code is 0xC0, nonexistent) for p in [0, P). */
+/* QL[p] = the live clamp of A[p] (rb_build_ql of the AVX2 kernel: 0x7F unless the query code is
+ * 0xC0, nonexistent, 0x80 there) for p in [0, P). */
 static inline void build_ql(const uint8_t *A, uint8_t *QL, int P)
 {
-    const V c0 = b1(0xC0);
+    const V c0 = b1(0xC0), x7f = b1(0x7F), x80 = b1(0x80);
     for (int p = 0; p < P; p++)
-        st(QL + (size_t)p * L, _mm512_movm_epi8(_mm512_cmpneq_epi8_mask(ld(A + (size_t)p * L), c0)));
+        st(QL + (size_t)p * L, _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(ld(A + (size_t)p * L), c0), x7f, x80));
 }
 
 /* ST holds L lane-major rows of stride `stride` (a multiple of 16); write n * L interleaved bytes
@@ -202,16 +195,15 @@ static long wave2_pass(work &w, int W, int NR, int omax, int ominq, int omaskq)
     constexpr bool Sym = SC != RB512_SC_GEN;
     long computed = 0;
     const consts<SC> K(w);
-    build_bias(w, NR + W - 1, K.shift);
-    const V tbl = K.tbl, vOI = K.vOI, vEI = K.vEI, vOD = K.vOD, vED = K.vED;
+    const V tbl = K.tbl, vOI = K.vOI, vEI = K.vEI, vOD = K.vOD, vED = K.vED, hz = b1(HZ);
     uint8_t *Hp = w.H.p, *Ha = Hp + (size_t)W * L, *Hb = Hp + (size_t)W * 2 * L, *E = w.E.p;
-    const uint8_t *A = w.A.p, *QL = w.QL.p, *BI = w.BI.p, *REF = w.REF.p;
+    const uint8_t *A = w.A.p, *QL = w.QL.p, *REF = w.REF.p;
     uint8_t *Rout = w.R.p;
-    memset(Hp, 0, (size_t)W * 3 * L);
-    memset(E, 0, (size_t)(W + 2) * L);
-    V gmax = _mm512_setzero_si512();
+    memset(Hp, HZ, (size_t)W * 3 * L);
+    memset(E, HZ, (size_t)(W + 2) * L);
+    V gmax = hz;
     M pend = 0;
-    const V tgt = ld(w.target);
+    const V tgt = flip(ld(w.target));
     int rlast = NR - 1;
     /* te, the last row a lane improved on, as its low and high bytes */
     V te_lo8 = _mm512_setzero_si512(), te_hi8 = _mm512_setzero_si512();
@@ -224,8 +216,8 @@ static long wave2_pass(work &w, int W, int NR, int omax, int ominq, int omaskq)
         qe_scan(w, Hrow, row, W, omax, ominq, m, g);
     };
     auto row_update = [&](int row, V rmax, V rref) -> M {
-        st(Rout + (size_t)row * L, rmax);
-        const M imp = _mm512_mask_cmpgt_epu8_mask(real(rref), rmax, gmax);
+        st(Rout + (size_t)row * L, flip(rmax));
+        const M imp = _mm512_mask_cmpgt_epi8_mask(real(rref), rmax, gmax);
         M flush = pend & ~imp;
         if (early) flush &= _mm512_cmpeq_epi8_mask(gmax, tgt);
         gmax = _mm512_mask_mov_epi8(gmax, imp, rmax);
@@ -235,22 +227,22 @@ static long wave2_pass(work &w, int W, int NR, int omax, int ominq, int omaskq)
         return flush;
     };
     /* constants captured by value, as in the AVX2 kernel */
-    auto single_row = [&, tbl, vOI, vEI, vOD, vED](int r) -> bool {
+    auto single_row = [&, tbl, vOI, vEI, vOD, vED, hz](int r) -> bool {
         const V rref = ld(REF + (size_t)r * L);
-        V f = _mm512_setzero_si512(), rmax = _mm512_setzero_si512();
+        V f = hz, rmax = hz;
         const int khi = imin(W - 1, r + omax), klo = imax(0, r + ominq);
         computed += khi >= klo ? khi - klo + 1 : 0;
         const size_t p0 = (size_t)(r + (W - 1 - khi)) * L;
-        const uint8_t *ap = A + p0, *qp = QL + p0, *bp = BI + p0;
+        const uint8_t *ap = A + p0, *qp = QL + p0;
         const int kun = imax(klo, r + omaskq);
-        for (int k = khi; k >= klo; k--, ap += L, qp += L, bp += L) {
+        for (int k = khi; k >= klo; k--, ap += L, qp += L) {
             const V e = ld(E + (size_t)k * L);
-            const V h0 = _mm512_max_epu8(hs(ld(Hp + (size_t)k * L), ld(ap), rref, ld(bp), tbl), e);
-            st(Ha + (size_t)k * L, _mm512_max_epu8(h0, f));
-            rmax = _mm512_max_epu8(rmax, k >= kun ? h0 : _mm512_and_si512(h0, ld(qp)));
-            const V h07 = _mm512_subs_epu8(h0, vOI), hd = Sym ? h07 : _mm512_subs_epu8(h0, vOD);
-            st(E + (size_t)(k + 1) * L, _mm512_max_epu8(hd, _mm512_subs_epu8(e, vED)));
-            f = _mm512_max_epu8(h07, _mm512_subs_epu8(f, vEI));
+            const V h0 = _mm512_max_epi8(hs(ld(Hp + (size_t)k * L), ld(ap), rref, tbl), e);
+            st(Ha + (size_t)k * L, _mm512_max_epi8(h0, f));
+            rmax = _mm512_max_epi8(rmax, k >= kun ? h0 : _mm512_min_epi8(h0, ld(qp)));
+            const V h07 = _mm512_subs_epi8(h0, vOI), hd = Sym ? h07 : _mm512_subs_epi8(h0, vOD);
+            st(E + (size_t)(k + 1) * L, _mm512_max_epi8(hd, _mm512_subs_epi8(e, vED)));
+            f = _mm512_max_epi8(h07, _mm512_subs_epi8(f, vEI));
         }
         const M flush = row_update(r, rmax, rref);
         if (flush) flush_run(flush, r - 1, Hp, gmax);
@@ -264,57 +256,56 @@ static long wave2_pass(work &w, int W, int NR, int omax, int ominq, int omaskq)
         const int khi_b = imin(W - 1, r + 1 + omax), klo_b = imax(0, r + 1 + ominq);
         if (khi_a < klo_a || khi_b < klo_b) { stop = single_row(r) || single_row(r + 1); continue; }
         const V rref_a = ld(REF + (size_t)r * L), rref_b = ld(REF + (size_t)(r + 1) * L);
-        V fa = _mm512_setzero_si512(), fb = _mm512_setzero_si512();
-        V rmax_a = _mm512_setzero_si512(), rmax_b = _mm512_setzero_si512();
-        V diag = _mm512_setzero_si512();   // H of (r, k + 1); zero above row r's range, never written
+        V fa = hz, fb = hz, rmax_a = hz, rmax_b = hz;
+        V diag = hz;   // H of (r, k + 1); the DP's 0 above row r's range, never written
         const int kun_a = imax(klo_a, r + omaskq), kun_b = imax(klo_b, r + 1 + omaskq);
         const int kun = imax(kun_a, kun_b - 1);   // both cells of a step unmasked iff k >= kun
         const size_t p0 = (size_t)(r + (W - 1 - khi_a)) * L;
-        const uint8_t *ap = A + p0, *qp = QL + p0, *bp = BI + p0;
+        const uint8_t *ap = A + p0, *qp = QL + p0;
         int k = khi_a;
         if (khi_a == W - 1) {   // (r, W - 1) alone: its partner (r + 1, W) does not exist
             const V e = ld(E + (size_t)k * L);
-            const V h0 = _mm512_max_epu8(hs(ld(Hp + (size_t)k * L), ld(ap), rref_a, ld(bp), tbl), e);
-            diag = _mm512_max_epu8(h0, fa);
+            const V h0 = _mm512_max_epi8(hs(ld(Hp + (size_t)k * L), ld(ap), rref_a, tbl), e);
+            diag = _mm512_max_epi8(h0, fa);
             st(Ha + (size_t)k * L, diag);
-            rmax_a = k >= kun_a ? h0 : _mm512_and_si512(h0, ld(qp));
-            fa = _mm512_subs_epu8(h0, vOI);
-            k--; ap += L; qp += L; bp += L;
+            rmax_a = k >= kun_a ? h0 : _mm512_min_epi8(h0, ld(qp));
+            fa = _mm512_subs_epi8(h0, vOI);
+            k--; ap += L; qp += L;
         }
-#define RB512_W2_STEP(MASK)                                                                     \
+#define RB512_W2_STEP(MASK)                                                                    \
         {                                                                                      \
-            const V q = ld(ap), e = ld(E + (size_t)k * L), bi = ld(bp);                        \
-            const V h0a = _mm512_max_epu8(hs(ld(Hp + (size_t)k * L), q, rref_a, bi, tbl), e); \
-            const V h07a = _mm512_subs_epu8(h0a, vOI);                                         \
-            const V hda = Sym ? h07a : _mm512_subs_epu8(h0a, vOD);                             \
-            const V ha = _mm512_max_epu8(h0a, fa);                                             \
+            const V q = ld(ap), e = ld(E + (size_t)k * L);                                     \
+            const V h0a = _mm512_max_epi8(hs(ld(Hp + (size_t)k * L), q, rref_a, tbl), e);      \
+            const V h07a = _mm512_subs_epi8(h0a, vOI);                                         \
+            const V hda = Sym ? h07a : _mm512_subs_epi8(h0a, vOD);                             \
+            const V ha = _mm512_max_epi8(h0a, fa);                                             \
             st(Ha + (size_t)k * L, ha);                                                        \
-            fa = _mm512_max_epu8(h07a, _mm512_subs_epu8(fa, vEI));                             \
-            const V ea = _mm512_max_epu8(hda, _mm512_subs_epu8(e, vED));  /* E in of (r+1, k+1) */ \
-            const V h0b = _mm512_max_epu8(hs(diag, q, rref_b, bi, tbl), ea);                   \
-            const V h07b = _mm512_subs_epu8(h0b, vOI);                                         \
-            const V hdb = Sym ? h07b : _mm512_subs_epu8(h0b, vOD);                             \
-            st(Hb + (size_t)(k + 1) * L, _mm512_max_epu8(h0b, fb));                            \
-            fb = _mm512_max_epu8(h07b, _mm512_subs_epu8(fb, vEI));                             \
-            st(E + (size_t)(k + 2) * L, _mm512_max_epu8(hdb, _mm512_subs_epu8(ea, vED)));      \
+            fa = _mm512_max_epi8(h07a, _mm512_subs_epi8(fa, vEI));                             \
+            const V ea = _mm512_max_epi8(hda, _mm512_subs_epi8(e, vED));  /* E in of (r+1, k+1) */ \
+            const V h0b = _mm512_max_epi8(hs(diag, q, rref_b, tbl), ea);                       \
+            const V h07b = _mm512_subs_epi8(h0b, vOI);                                         \
+            const V hdb = Sym ? h07b : _mm512_subs_epi8(h0b, vOD);                             \
+            st(Hb + (size_t)(k + 1) * L, _mm512_max_epi8(h0b, fb));                            \
+            fb = _mm512_max_epi8(h07b, _mm512_subs_epi8(fb, vEI));                             \
+            st(E + (size_t)(k + 2) * L, _mm512_max_epi8(hdb, _mm512_subs_epi8(ea, vED)));      \
             diag = ha;                                                                         \
             if (MASK) {                                                                        \
                 const V m = ld(qp);                                                            \
-                rmax_a = _mm512_max_epu8(rmax_a, _mm512_and_si512(h0a, m));                    \
-                rmax_b = _mm512_max_epu8(rmax_b, _mm512_and_si512(h0b, m));                    \
+                rmax_a = _mm512_max_epi8(rmax_a, _mm512_min_epi8(h0a, m));                     \
+                rmax_b = _mm512_max_epi8(rmax_b, _mm512_min_epi8(h0b, m));                     \
             } else {                                                                           \
-                rmax_a = _mm512_max_epu8(rmax_a, h0a);                                         \
-                rmax_b = _mm512_max_epu8(rmax_b, h0b);                                         \
+                rmax_a = _mm512_max_epi8(rmax_a, h0a);                                         \
+                rmax_b = _mm512_max_epi8(rmax_b, h0b);                                         \
             }                                                                                  \
         }
-        for (; k >= kun; k--, ap += L, qp += L, bp += L) RB512_W2_STEP(false)
-        for (; k >= klo_a; k--, ap += L, qp += L, bp += L) RB512_W2_STEP(true)
+        for (; k >= kun; k--, ap += L, qp += L) RB512_W2_STEP(false)
+        for (; k >= klo_a; k--, ap += L, qp += L) RB512_W2_STEP(true)
 #undef RB512_W2_STEP
-        if (klo_b == klo_a) {   // (r + 1, 0) alone: its partner (r, -1) does not exist; E in = slot 0 = 0
-            const V h0b = hs(diag, ld(ap), rref_b, ld(bp), tbl);
-            st(Hb + (size_t)klo_a * L, _mm512_max_epu8(h0b, fb));
-            st(E + (size_t)(klo_a + 1) * L, _mm512_subs_epu8(h0b, vOD));
-            rmax_b = _mm512_max_epu8(rmax_b, _mm512_and_si512(h0b, ld(qp)));
+        if (klo_b == klo_a) {   // (r + 1, 0) alone: its partner (r, -1) does not exist; E in = slot 0 = the DP's 0
+            const V h0b = hs(diag, ld(ap), rref_b, tbl);
+            st(Hb + (size_t)klo_a * L, _mm512_max_epi8(h0b, fb));
+            st(E + (size_t)(klo_a + 1) * L, _mm512_subs_epi8(h0b, vOD));
+            rmax_b = _mm512_max_epi8(rmax_b, _mm512_min_epi8(h0b, ld(qp)));
         }
         computed += khi_a - klo_a + 1;
         const M flush_a = row_update(r, rmax_a, rref_a);
@@ -346,7 +337,7 @@ static long wave2_pass(work &w, int W, int NR, int omax, int ominq, int omaskq)
     const V hi1 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(te_hi8, 1));
     _mm512_store_si512((void *)w.te, _mm512_or_si512(lo0, _mm512_slli_epi16(hi0, 8)));
     _mm512_store_si512((void *)(w.te + 32), _mm512_or_si512(lo1, _mm512_slli_epi16(hi1, 8)));
-    _mm512_store_si512((void *)w.gmax, gmax);
+    _mm512_store_si512((void *)w.gmax, flip(gmax));
     return computed;
 }
 

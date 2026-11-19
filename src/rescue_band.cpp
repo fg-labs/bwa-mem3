@@ -628,7 +628,7 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
     /* The view's components are at the filter call's minsc, which must be pp's (the filter ran
      * with pp). minsc <= 255 is the kernels' u8 range (and kswv's score2 threshold byte). */
     const int minsc = pp.minsc;
-    if (v.nd < 0 || !pp.valid || v.minsc != minsc || minsc > 255) return false;
+    if (v.nd < 0 || !pp.valid || !sc_ok_ || v.minsc != minsc || minsc > 255) return false;
     /* pp's costs must be the batch's (set_scoring, called by the caller before planning; under
      * --meth the batch's matrix is the group's, set_matrix): bands planned for one scoring and run
      * under another would not be exact, so a mismatch is a caller bug, not a decline. */
@@ -653,11 +653,12 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
             else if (K.ub > ub2) ub2 = K.ub;
         }
 #if RB_X86
-        /* The x86 cell's biased add is exact only while every H + a + shift <= 255
-         * (rescue_band_kernel_x86.h). A band H is a local alignment score, so at most len2 * a;
-         * the 8-bit kernel path admits len2 * a + shift <= 254 (matesw_use_u8), which leaves room
-         * for H + shift but not always for the extra a. So refuse len2 * a + a + shift > 255 here
-         * (at the default scoring len2 > 250, which the 8-bit admission already excludes). */
+        /* The x86 kernels' former biased cell was exact only while every H + a + shift <= 255; the
+         * signed cell they run now has no such bound (rescue_band_kernel_x86.h), but the refusal
+         * is kept so x86 bands exactly the jobs it did. A band H is a local alignment score, so at
+         * most len2 * a; the 8-bit kernel path admits len2 * a + shift <= 254 (matesw_use_u8), so
+         * this refuses len2 * a + a + shift > 255 (at the default scoring len2 > 250, which the
+         * 8-bit admission already excludes). */
         if (len2 * sc_.a + sc_.a + sc_.shift() > 255) ok = false;
 #endif
         T1 = std::max(minsc, ub2 / 2);
@@ -1569,8 +1570,8 @@ void RescueBandBatch::run_jobs(bool pass1)
             rb512_group &G = *G512;
             G.nl = nl; G.W = W; G.NR = NR; G.omax = omax; G.ominq = ominq; G.omaskq = omaskq;
             G.early = pass1; G.asym = sc_.asym; G.rows = !pass1;
-            memcpy(G.sc.tblb, w.tblb, 16);
-            G.sc.shift = w.shift; G.sc.oe_del = w.oe_del; G.sc.e_del = w.e_del; G.sc.oe_ins = w.oe_ins; G.sc.e_ins = w.e_ins;
+            memcpy(G.sc.tbl, w.tbl, 16);
+            G.sc.oe_del = w.oe_del; G.sc.e_del = w.e_del; G.sc.oe_ins = w.oe_ins; G.sc.e_ins = w.e_ins;
             G.sc.form = form;
             for (int l = 0; l < nl; l++) {
                 const job &J = *L[l];
@@ -1849,10 +1850,11 @@ bool RescueBandBatch::take_pass1(const SeqPair &sp, const kswr_t &r, bool banded
                                  const uint8_t *seqBufRef, const uint8_t *seqBufQer)
 {
 #if RB_HAVE_SIMD
-    if (rb_p1_mode() < (banded_parent ? 1 : 2)) return false;
+    if (rb_p1_mode() < (banded_parent ? 1 : 2) || !sc_ok_) return false;
     const int S = r.score, te = r.te, qe = r.qe;
-    /* 8-bit and unsaturated (kswv's 255 sentinel is S + shift >= 255), and a real end. On x86 the
-     * biased cell also needs every H + a + shift <= 255, and H <= S here. */
+    /* 8-bit and unsaturated (kswv's 255 sentinel is S + shift >= 255), and a real end. On x86
+     * S + a + shift <= 255 too: the bound of the former biased cell, kept so x86 bands exactly the
+     * jobs it did (see plan()). */
     const int sh = sc_.shift();
     if (S <= 0 || S + sh >= 255 || te < 0 || qe < 0 || sp.len2 != qe + 1) { stats_.p1_kswv++; return false; }
 #if RB_X86

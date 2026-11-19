@@ -1777,7 +1777,11 @@ jobs:
       # runs 2-11 30000, runs 12-16 10000, run 17 30000, runs 18-29 10000 and
       # run 30 30000, runs 35-38 (the 64-lane AVX-512BW group forced on,
       # plain, under --meth and under the relation, checked below) 30000 and
-      # 10000, with the full kernel sweep (KERNEL_SWEEP: a kernel_sweep
+      # 10000, run 39 (random scoring over 35 batches, enough for the sixth
+      # fixed category, MODE_SIGNED_GAP, to be drawn on both sides of the x86
+      # kernels' signed gap bound; it fails if a draw at or below the bound
+      # banded nothing, or on x86 if one above it was admitted) 70000, with
+      # the full kernel sweep (KERNEL_SWEEP: a kernel_sweep
       # "full" row on a full-depth run); every other row, and every row on a
       # light PR run, runs the same thirty at a fifth of those counts, but at
       # least two of the harness's 2048-job batches
@@ -1880,13 +1884,17 @@ jobs:
           BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random ./rescue_band_harness eq 10000 36
           BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random RB_METH_REL=expand ./rescue_band_harness eq 10000 37
           BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random RB_METH_REL=expand RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 38
+          BWA3_RESCUE_BAND_COST=100000000 RB_SCORING=random ./rescue_band_harness eq 70000 39
           EOF
           # Without the full kernel sweep, each run keeps its configuration and
           # seed and takes a fifth of its jobs, at least two batches, or three
-          # under RB_METH=random (see above).
+          # under RB_METH=random (see above). Run 39 keeps all its jobs: at a
+          # fifth it never draws MODE_SIGNED_GAP, so its signed-gap check would
+          # pass without checking anything (about 11 s).
           if [ "${KERNEL_SWEEP:-full}" != full ]; then
             while read -r line; do
               seed="${line##* }"; rest="${line% *}"; n="${rest##* }"
+              [ "$seed" != 39 ] || { echo "$line"; continue; }
               case "$line" in *RB_METH=random*) floor=6144 ;; *) floor=4096 ;; esac
               m=$((n / 5)); [ "$floor" -le "$n" ] || floor=$n; [ "$m" -ge "$floor" ] || m=$floor
               echo "${rest% *} $m $seed"
@@ -1963,8 +1971,8 @@ jobs:
           grep -q 'MISMATCHES=[1-9]' rbk_ncqe.log || { cat rbk_ncqe.log; echo "::error::query-end negative control failed without reporting a MISMATCH"; exit 1; }
           # The 64-lane AVX-512BW kernel's check runs only where the runner is at the AVX-512BW tier
           # (elsewhere it prints a SKIP 512 line); there its own negative controls (te and query end)
-          # must fail too. The probe's exit status is not used: one group may compare no query end,
-          # which fails the run.
+          # must fail too, and it also runs at gap open-plus-extend sums up to 127. The probe's exit
+          # status is not used: one group may compare no query end, which fails the run.
           ./rescue_band_kernel_eq 1 1 > rbk_512probe.log 2>&1 || true
           if grep -q '^rescue_band_kernel_eq 512:' rbk_512probe.log; then
             for nc in RB_NEGATIVE_CONTROL_512 RB_NEGATIVE_CONTROL_QE_512; do
@@ -1973,6 +1981,7 @@ jobs:
               fi
               grep -q '^rescue_band_kernel_eq 512: .*MISMATCHES=[1-9]' rbk_nc512.log || { cat rbk_nc512.log; echo "::error::AVX-512BW negative control $nc failed without reporting a MISMATCH"; exit 1; }
             done
+            RB_LARGE_GAPS_512=1 ./rescue_band_kernel_eq 20000 3
           fi
           ./rescue_band_kernel_eq 20000 1
           ./rescue_band_kernel_eq 20000 2

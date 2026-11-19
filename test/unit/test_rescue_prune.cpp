@@ -1074,3 +1074,23 @@ TEST_CASE("rescue prune: scorings past kswv's 8-bit gap byte are refused"
         CHECK(!r.valid());
     }
 }
+
+// The x86 band kernels compute in signed bytes (rescue_band_kernel_x86.h), so on x86
+// rb_scoring::valid() also caps each gap type's open plus extend at 127; aarch64 bands up to
+// kswv's byte (255).
+TEST_CASE("rescue band: x86 refuses a gap open plus extend past 127, aarch64 does not"
+          * doctest::test_suite("unit/pair")) {
+    for (const int s : {0, 1}) {
+        CAPTURE(s);
+        rb_scoring at, past;
+        at.o_del = s ? 6 : 126; at.o_ins = s ? 126 : 6;   // e_del = e_ins = 1: open plus extend 127
+        past = at;
+        (s ? past.o_ins : past.o_del) = 127;   // open plus extend 128
+        CHECK(at.valid());
+#if defined(__x86_64__) || defined(__i386__)
+        CHECK(!past.valid());
+#else
+        CHECK(past.valid());
+#endif
+    }
+}

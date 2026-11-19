@@ -408,13 +408,14 @@ static bool rescue_prune_enabled()
 }
 /* The hit gate: BWA3_RESCUE_PRUNE_MAX_HITS, else rescue_prune_max_hits_default (rescue_prune.h,
  * which the band harness shares). band_parents: this run bands its pruned parents (always without
- * --meth; under --meth where rescue_band_meth_on holds, as for a relation run). Run-constant
- * (rescue_run). */
-static int rescue_prune_max_hits(const mem_opt_t *opt, bool band_parents)
+ * --meth; under --meth where rescue_band_meth_on holds, as for a relation run). band_ok: the band
+ * kernels take the run's scoring (rb_scoring::valid; on x86 a gap open plus extend past 127 is
+ * refused, so plan() declines every parent and the hull's gate applies). Run-constant (rescue_run). */
+static int rescue_prune_max_hits(const mem_opt_t *opt, bool band_parents, bool band_ok)
 {
     static const int env = rescue_env_int("BWA3_RESCUE_PRUNE_MAX_HITS", -1);
     if (env >= 0) return env;
-    return rescue_prune_max_hits_default(rescue_band_pass0_on(), opt->meth_mode && !band_parents);
+    return rescue_prune_max_hits_default(rescue_band_pass0_on() && band_ok, opt->meth_mode && !band_parents);
 }
 /* Whether the exact rescue shortcuts are built and enabled at all: they need a SIMD filter (NEON on
  * aarch64, its SSE4.1 / SSSE3 port on the AVX2 and AVX-512 builds; RESCUE_PRUNE_HAVE_SIMD), since
@@ -758,7 +759,7 @@ static void rescue_run_derive(rescue_run_t &r, const mem_opt_t *opt, const int k
                      && (!opt->meth_mode || rescue_band_meth_on(opt, r.prunes));
     r.band_sc = rb_scoring::from(r.pp);
     r.band_runs = rescue_band_runs(opt);
-    r.max_hits = r.prunes ? rescue_prune_max_hits(opt, r.band_parents) : 0;
+    r.max_hits = r.prunes ? rescue_prune_max_hits(opt, r.band_parents, r.band_sc.valid()) : 0;
     r.pp_ot = r.pp; r.pp_ob = r.pp;
     if (r.meth_rel) { r.pp_ot.set_meth_rel(1); r.pp_ob.set_meth_rel(0); }
     else if (opt->meth_mode) { r.pp_ot.set_meth(1); r.pp_ob.set_meth(0); }

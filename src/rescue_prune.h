@@ -467,7 +467,8 @@ static inline uint64_t rescue_prune_memo_hits()
 }
 
 /* The default hit gate (BWA3_RESCUE_PRUNE_MAX_HITS unset). pass0_banded: this run bands its pruned
- * pass-0 parents (banding on and a pass-0 cost gate above 0, rescue_band_pass0_on); meth: a --meth
+ * pass-0 parents (banding on, a pass-0 cost gate above 0, rescue_band_pass0_on, and a scoring the
+ * band kernels take, rb_scoring::valid); meth: a --meth
  * pruning run whose pruned windows are not banded. 1000 when pruned windows are banded, else 400.
  *
  * The gate trades the filter's work on dense windows against the DP rows it saves. Where the
