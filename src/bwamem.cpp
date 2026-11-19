@@ -7788,10 +7788,14 @@ static inline void ext_prefetch_chain_lists_ahead(const mem_chain_v *chain_ar, i
 }
 
 /* BWAMEM3_DEDUP_STATS=1: count distinct-within-batch (m) vs total (n) extension
- * DP jobs and print the batch dup rate once at exit. Measurement only; a single
- * cached-bool branch per batch, inert unless armed. */
+ * DP jobs and print the batch dup rate once at exit, with the number of chain
+ * candidates the grouping byte-compared and how many of them were the same job:
+ * the difference is the compares that fingerprint collisions cost. Measurement
+ * only; a single cached-bool branch per batch, inert unless armed. */
 static std::atomic<uint64_t> g_dedup_total{0};
 static std::atomic<uint64_t> g_dedup_distinct{0};
+static std::atomic<uint64_t> g_dedup_cand{0};    /* candidates byte-compared (fingerprint matches) */
+static std::atomic<uint64_t> g_dedup_cand_eq{0}; /* ... of which were the same job (a repeat found) */
 static inline bool bsw_dedup_stats_on(void)
 {
     static const bool on = []() {
@@ -7804,10 +7808,14 @@ static struct BswDedupStatsDumper {
     ~BswDedupStatsDumper() {
         if (!bsw_dedup_stats_on()) return;
         uint64_t t = g_dedup_total.load(), d = g_dedup_distinct.load();
+        uint64_t c = g_dedup_cand.load(), e = g_dedup_cand_eq.load();
+        /* candidates - candidate_matches = byte compares a fingerprint collision cost */
         fprintf(stderr,
-            "[dedup-stats] total_jobs=%llu distinct_jobs=%llu perbatch_dup_rate=%.4f\n",
+            "[dedup-stats] total_jobs=%llu distinct_jobs=%llu perbatch_dup_rate=%.4f"
+            " candidates=%llu candidate_matches=%llu\n",
             (unsigned long long)t, (unsigned long long)d,
-            t ? 1.0 - (double)d / (double)t : 0.0);
+            t ? 1.0 - (double)d / (double)t : 0.0,
+            (unsigned long long)c, (unsigned long long)e);
     }
 } g_bsw_dedup_stats_dumper;
 
@@ -7912,6 +7920,7 @@ static inline void bsw_tier_kernel(BswMethTier tier, IBandedPairWiseSW *bsw,
     next_grp.clear();
     missidx.clear();
 
+    int64_t n_cand = 0;   /* chain candidates byte-compared, for BWAMEM3_DEDUP_STATS */
     for (int i = 0; i < n; i++) {
         ext_prefetch_job_ahead(pa, i, n, ref, qer);
         const uint8_t *s1 = ref + pa[i].idr; const int len1 = pa[i].len1;
@@ -7931,6 +7940,7 @@ static inline void bsw_tier_kernel(BswMethTier tier, IBandedPairWiseSW *bsw,
         int g = -1;
         int &head = missidx[hv];        /* value-inits to 0 on a new key; groups are stored 1-based, 0 = empty chain */
         for (int cand = head; cand > 0; cand = next_grp[cand - 1]) {
+            n_cand++;
             const SeqPair &rep = pa[rep_of[cand - 1]];
             if (rep.len1 == len1 && rep.len2 == len2 && rep.h0 == h0
                 && memcmp(ref + rep.idr, s1, (size_t)len1) == 0
@@ -7950,6 +7960,8 @@ static inline void bsw_tier_kernel(BswMethTier tier, IBandedPairWiseSW *bsw,
     if (bsw_dedup_stats_on()) {   /* count distinct-within-batch vs total */
         g_dedup_total.fetch_add((uint64_t)n, std::memory_order_relaxed);
         g_dedup_distinct.fetch_add((uint64_t)m, std::memory_order_relaxed);
+        g_dedup_cand.fetch_add((uint64_t)n_cand, std::memory_order_relaxed);
+        g_dedup_cand_eq.fetch_add((uint64_t)nd, std::memory_order_relaxed);  /* each repeat matched exactly one candidate */
     }
 
     if (nd > 0) {
