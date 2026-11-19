@@ -1174,6 +1174,40 @@ static inline int dedup_word_keys_fit(uint64_t acc)
     return (acc >> DEDUP_KEY_BITS) == 0;
 }
 
+/* The by-score permutation as packed 128-bit words, on the same argument: one
+ * unsigned compare on a 16-byte word instead of the three-field compare on a
+ * 24-byte (score, rb, qb, index) pair. From the top bit down: score descending
+ * (32 bits, ~(score ^ 2^31): the signed order flipped), rb (40 bits,
+ * dedup_coord_key), qb (32 bits, qb ^ 2^31: signed order as unsigned) and the
+ * index (24 bits). So x < y as words iff x sorts first under alnreg_slt, or the
+ * two tie on (score, rb, qb) and x has the lower index; a tie is equal words
+ * above the index bits. Needs -2^39 <= rb < 2^39 and n <= 2^24; otherwise the
+ * pair sort.
+ * The words live in the pair scratch, sized for pairs, which realloc aligns
+ * for them (checked; a misaligned buffer takes the pair sort). */
+#if defined(__SIZEOF_INT128__)
+#define DEDUP_SC_WORDS 1
+__extension__ typedef unsigned __int128 dedup_u128;
+PDQSORT_BRANCHLESS_INIT(dedup_scw, dedup_u128, dedup_word_lt)
+
+static inline dedup_u128 dedup_sc_word(const mem_alnreg_t &r, int i)
+{
+    const uint64_t score_key = (uint32_t)~((uint32_t)r.score ^ 0x80000000u);
+    const uint64_t qb_key = (uint32_t)r.qb ^ 0x80000000u;
+    const uint64_t rb = dedup_coord_key(r.rb);   /* < 2^40, checked by the caller */
+    const uint64_t hi = score_key << 32 | rb >> 8;
+    const uint64_t lo = rb << 56 | qb_key << DEDUP_WORD_IX_BITS | (uint32_t)i;
+    return (dedup_u128)hi << 64 | lo;
+}
+/* The pair scratch as words, or NULL when it is not 16-byte aligned. */
+static inline dedup_u128 *dedup_sc_words(void *buf)
+{
+    return ((uintptr_t)buf & 15) == 0 ? (dedup_u128 *)buf : NULL;
+}
+#else
+#define DEDUP_SC_WORDS 0
+#endif
+
 /* Below this the pair indirection costs more than the record moves it saves (set at 112 bytes),
  * and the in-place path pays no save-copy there anyway (< DEDUP_SORT_PDQ_MIN). */
 #define DEDUP_PERM_MIN 9
@@ -1296,22 +1330,44 @@ static int dedup_perm_sort_by_re(int n, const mem_alnreg_t *src, mem_alnreg_t *d
  * algorithm); then gather `src` into `dst` through the pairs. `tie_counter`,
  * if non-NULL, is bumped when the fallback fires (test observability). One
  * copy of this logic on purpose: both sorts' byte-identity claims rest on it. */
+/* The tied case of every by-score sort: rebuild the pairs from `src` in input
+ * order and ks_introsort them, reproducing bwa-mem2's permutation exactly. */
+static inline void dedup_psc_exact(int n, const mem_alnreg_t *src, dedup_pair_sc *p,
+                                   unsigned long *tie_counter)
+{
+    if (tie_counter) ++*tie_counter;
+    for (int i = 0; i < n; ++i) {
+        p[i].score = src[i].score; p[i].rb = src[i].rb; p[i].qb = src[i].qb;
+        p[i].idx = (uint32_t)i;
+    }
+    ks_introsort_dedup_psc((size_t)n, p);
+}
+
 static inline void dedup_psc_finish(int n, const mem_alnreg_t *src, mem_alnreg_t *dst,
                                     dedup_pair_sc *p, unsigned long *tie_counter)
 {
-    int tie = 0;
     for (int i = 1; i < n; ++i)
-        if (!dedup_psc_lt(p[i - 1], p[i])) { tie = 1; break; }
-    if (tie) {
-        if (tie_counter) ++*tie_counter;
-        for (int i = 0; i < n; ++i) {
-            p[i].score = src[i].score; p[i].rb = src[i].rb; p[i].qb = src[i].qb;
-            p[i].idx = (uint32_t)i;
-        }
-        ks_introsort_dedup_psc((size_t)n, p);
-    }
+        if (!dedup_psc_lt(p[i - 1], p[i])) { dedup_psc_exact(n, src, p, tie_counter); break; }
     for (int i = 0; i < n; ++i) dst[i] = src[p[i].idx];
 }
+
+#if DEDUP_SC_WORDS
+/* The word twin of dedup_psc_finish: `w` holds the n by-score words sorted (the
+ * buffer is sized for n pairs). Equal bits above the index are a tie: drop the
+ * words for the exact pair fallback; otherwise gather by the index bits. */
+static inline void dedup_scw_finish(int n, const mem_alnreg_t *src, mem_alnreg_t *dst,
+                                    dedup_u128 *w, unsigned long *tie_counter)
+{
+    for (int i = 1; i < n; ++i)
+        if (((w[i - 1] ^ w[i]) >> DEDUP_WORD_IX_BITS) == 0) {
+            dedup_pair_sc *p = (dedup_pair_sc *)(void *)w;
+            dedup_psc_exact(n, src, p, tie_counter);
+            for (int k = 0; k < n; ++k) dst[k] = src[p[k].idx];
+            return;
+        }
+    for (int i = 0; i < n; ++i) dst[i] = src[(uint32_t)w[i] & DEDUP_WORD_IX_MASK];
+}
+#endif
 
 /* The by-score analogue, reproducing ks_introsort(mem_ars). */
 static void dedup_perm_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_t *dst)
@@ -1324,6 +1380,19 @@ static void dedup_perm_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_
         ks_introsort(mem_ars, n, dst);
         return;
     }
+#if DEDUP_SC_WORDS
+    dedup_u128 *w = dedup_sc_words(p);
+    if (w != NULL && n <= DEDUP_WORD_MAX_N) {
+        uint64_t acc = 0;
+        for (int i = 0; i < n; ++i) { acc |= dedup_coord_key(src[i].rb); w[i] = dedup_sc_word(src[i], i); }
+        if (dedup_word_keys_fit(acc)) {
+            pdqsort_dedup_scw((size_t)n, w);
+            dedup_scw_finish(n, src, dst, w, NULL);
+            return;
+        }
+    }
+#endif
+    /* An rb outside the packable range (or no 128-bit words): the pair sort. */
     for (int i = 0; i < n; ++i) {
         p[i].score = src[i].score; p[i].rb = src[i].rb; p[i].qb = src[i].qb;
         p[i].idx = (uint32_t)i;
@@ -1401,7 +1470,11 @@ static inline int32_t *dedup_slot_buf(int n)
         }                                                                        \
         return 1;                                                                \
     }
+#if DEDUP_SC_WORDS
+DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_scw, dedup_u128, dedup_word_lt, moves)
+#else
 DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_psc, dedup_pair_sc, dedup_psc_lt, moves)
+#endif
 DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_rew, uint64_t, dedup_word_lt, re_moves)
 
 /* Incremental `re` sort for the dedup-only call sites: the by-score twin's
@@ -1485,7 +1558,6 @@ static void dedup_incr_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_
      * order advantage). Correctness of this branch is by delegation, like the
      * OOM branches of the permutation sorts themselves. */
     if (p == NULL || slot == NULL) { dedup_perm_sort_by_score(n, src, dst); return; }
-    ++g_dedup_incr_stats.calls;
 
     /* Starting order: survivors by input position (counting scatter, O(n_in)). */
     for (int k = 0; k < n_in; ++k) slot[k] = -1;
@@ -1495,6 +1567,30 @@ static void dedup_incr_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_
         slot[idx[i]] = i;
     }
     int m = 0;
+#if DEDUP_SC_WORDS
+    /* Too many records or a misaligned scratch: the permutation sort's pair path. */
+    dedup_u128 *w = (n <= DEDUP_WORD_MAX_N) ? dedup_sc_words(p) : NULL;
+    if (w == NULL) { dedup_perm_sort_by_score(n, src, dst); return; }
+    uint64_t acc = 0;
+    for (int k = 0; k < n_in; ++k) {
+        const int i = slot[k];
+        if (i < 0) continue;
+        acc |= dedup_coord_key(src[i].rb);
+        w[m++] = dedup_sc_word(src[i], i);
+    }
+    xassert(m == n, "dedup incremental sort: scatter lost a survivor");
+    /* An rb outside the packable range: the permutation sort's pair path. */
+    if (!dedup_word_keys_fit(acc)) { dedup_perm_sort_by_score(n, src, dst); return; }
+    ++g_dedup_incr_stats.calls;
+
+    if (!dedup_insertion_sort_scw(n, w, 8L * n + 64)) {
+        ++g_dedup_incr_stats.budget_exhausted;
+        pdqsort_dedup_scw((size_t)n, w);
+    }
+    /* The same tie scan, input-order introsort fallback and gather as
+     * dedup_perm_sort_by_score -- shared code, see dedup_scw_finish. */
+    dedup_scw_finish(n, src, dst, w, &g_dedup_incr_stats.tie_fallback);
+#else
     for (int k = 0; k < n_in; ++k) {
         const int i = slot[k];
         if (i < 0) continue;
@@ -1503,6 +1599,7 @@ static void dedup_incr_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_
         ++m;
     }
     xassert(m == n, "dedup incremental sort: scatter lost a survivor");
+    ++g_dedup_incr_stats.calls;
 
     if (!dedup_insertion_sort_psc(n, p, 8L * n + 64)) {
         ++g_dedup_incr_stats.budget_exhausted;
@@ -1511,6 +1608,7 @@ static void dedup_incr_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_
     /* The same tie scan, input-order introsort fallback and gather as
      * dedup_perm_sort_by_score -- shared code, see dedup_psc_finish. */
     dedup_psc_finish(n, src, dst, p, &g_dedup_incr_stats.tie_fallback);
+#endif
 }
 
 /* Exposed for test/unit/test_alnreg_sort_dedup.cpp: thin in-place wrappers (perm
@@ -1712,9 +1810,31 @@ void bwamem3_primary_sort_ref(int n, mem_alnreg_t *a, uint64_t *hash, int alt)
 {
     primary_sort_ref(n, a, hash, alt);
 }
+/* 1 if the by-score words of a (index 0) and b (index 1) order as
+ * dedup_psc_lt does, with a (score, rb, qb) tie exactly when the bits above the
+ * index match; vacuously 1 when either rb cannot be packed (that record takes
+ * the pair sort) or there are no 128-bit words. */
+static int dedup_sc_words_agree(const mem_alnreg_t *a, const mem_alnreg_t *b)
+{
+#if DEDUP_SC_WORDS
+    if (!dedup_word_keys_fit(dedup_coord_key(a->rb) | dedup_coord_key(b->rb))) return 1;
+    dedup_pair_sc pa, pb;
+    pa.score = a->score; pa.rb = a->rb; pa.qb = a->qb; pa.idx = 0;
+    pb.score = b->score; pb.rb = b->rb; pb.qb = b->qb; pb.idx = 1;
+    const dedup_u128 wa = dedup_sc_word(*a, 0), wb = dedup_sc_word(*b, 1);
+    const bool tie = !dedup_psc_lt(pa, pb) && !dedup_psc_lt(pb, pa);
+    const bool wtie = ((wa ^ wb) >> DEDUP_WORD_IX_BITS) == 0;
+    return tie == wtie && (tie ? wa < wb : (!!dedup_psc_lt(pa, pb) == (wa < wb)));
+#else
+    (void)a; (void)b;
+    return 1;
+#endif
+}
+
 /* Exposed for test/unit/test_alnreg_sort_dedup.cpp: 1 if each order the fast
  * sorts use agrees with the comparator it stands in for on (a, b): the
- * branch-free dedup_psc_lt_bf with dedup_psc_lt, and the packed primary keys
+ * branch-free dedup_psc_lt_bf with dedup_psc_lt, the packed by-score words with
+ * dedup_psc_lt (for packable rb), and the packed primary keys
  * (with the regions' hashes ha, hb) with alnreg_hlt / alnreg_hlt2, including a
  * tie exactly when neither order holds. */
 int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b, uint64_t ha_, uint64_t hb_)
@@ -1731,7 +1851,8 @@ int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b, uint
            (hlt_tie == (ha.k0 == hb.k0 && ha.hash == hb.hash)) &&
            (!!primary_ref_lt2(ra, rb) == !!primary_pair_lt(h2a, h2b)) &&
            (hlt2_tie == (h2a.k0 == h2b.k0 && h2a.hash == h2b.hash)) &&
-           (!!dedup_psc_lt(pa, pb) == !!dedup_psc_lt_bf(pa, pb));
+           (!!dedup_psc_lt(pa, pb) == !!dedup_psc_lt_bf(pa, pb)) &&
+           dedup_sc_words_agree(a, b);
 }
 
 #if MATE_SORT
