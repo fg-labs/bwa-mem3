@@ -931,13 +931,17 @@ TEST_CASE("bandedSWA band needs: a huge slack saturates instead of wrapping"
 /// whose probe_band is nonzero needs bsw_lane_band(w, pair, slack) = min(w, max(probe_band, 0) +
 /// slack) and a pair with probe_band 0 needs w. The batch wrappers run each lane group at the
 /// widest need among its pairs (bsw_group_band), so every pair of the group must score exactly
-/// as it does alone at that width; the lane-compaction drivers and scalarBandedSWAWrapper run
-/// each pair at its own need, so there it must score as it does alone at that. Which of the two
-/// a getScores call takes depends on the kernel copy's compaction settings and the call, so each
-/// result must equal one of the two. With the slack cleared, every pair runs at w whatever its
-/// probe_band. Checked on every kernel copy (the compacting variants included, at bucket
-/// widths and past the 8-bit compaction floor), both widths, through scalarBandedSWAWrapper, and
-/// through the tier call with extension dedup on, where two copies of one job that differ only
+/// as it does alone at that width; so does the AVX2 8-bit lane-compaction driver, whose groups
+/// start in call order and whose moved lanes keep their first group's width, so every AVX2
+/// getScores8 result must be the group's. The other lane-compaction drivers and
+/// scalarBandedSWAWrapper run each pair at its own need, so there it must score as it does
+/// alone at that. Which of the two the other getScores calls take depends on the kernel copy's
+/// compaction settings and the call, so each of their results must equal one of the two (directed
+/// cases below require the pair's own need from the 16-bit drivers and from the NEON and
+/// AVX-512BW 8-bit drivers). With
+/// the slack cleared, every pair runs at w whatever its probe_band. Checked on every kernel copy
+/// (the compacting variants included, at bucket widths and past the 8-bit compaction floor), both
+/// widths, through scalarBandedSWAWrapper, and through the tier call with extension dedup on, where two copies of one job that differ only
 /// in probe_band must not share a result. The expected widths are derived from the fixture's
 /// inputs, not from the kernels' own selectors, and a directed case pins a probe_band-0 pair at w.
 TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group's width"
@@ -960,13 +964,17 @@ TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group'
     REQUIRE(!kernels.empty());
     const ExtScoring sc = scoring(1, 4, 6, 1, 6, 1, 100, 5, false);
     std::mt19937_64 rng(0xE4A11CE5ull);
-    long checked = 0, narrowed = 0, at_group = 0, at_own = 0;
+    long checked = 0, narrowed = 0, at_group = 0, at_own = 0, avx2_group = 0;
+    bool have_avx2 = false;
     for (const Kernel &k : kernels) {
         const std::unique_ptr<IBandedPairWiseSW> bsw = k.make(sc);
         REQUIRE(bsw->lane_band_slack() == -1);   // off by default
         /* 8-bit lanes per group of this kernel copy (16-bit: half), as bsw_rung_group_lanes. */
-        const int lanes8 = k.name.rfind("avx512bw", 0) == 0 ? 64 : k.name.rfind("avx2", 0) == 0 ? 32 : 16;
+        const bool avx2 = k.name.rfind("avx2", 0) == 0;
+        have_avx2 |= avx2;
+        const int lanes8 = k.name.rfind("avx512bw", 0) == 0 ? 64 : avx2 ? 32 : 16;
         int bad = 0;
+        long tells = 0;   // this kernel copy's results that tell the group's and the pair's width apart
         for (int width : {8, 16}) {
             const int lanes = width == 8 ? lanes8 : lanes8 / 2;
             for (int w : {8, 16, 24, 30, 60}) {
@@ -1000,8 +1008,15 @@ TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group'
                             const ExtResult want_l = wl == wg ? want_g
                                                               : bwa_tests::score_bsw_batch(*bsw, {batch[q]}, width, wl)[0];
                             checked++;
-                            if (got[q] == want_g) { at_group += !(want_g == want_l); continue; }
-                            if (got[q] == want_l) { at_own++; continue; }
+                            /* AVX2 getScores8 (plain wrapper or compaction driver): the group's width only */
+                            const bool group_only = avx2 && width == 8;
+                            if (got[q] == want_g) {
+                                at_group += !(want_g == want_l);
+                                avx2_group += group_only && !(want_g == want_l);
+                                tells += !(want_g == want_l);
+                                continue;
+                            }
+                            if (!group_only && got[q] == want_l) { at_own++; tells++; continue; }
                             if (bad++ < 3)
                                 MESSAGE(k.name << " getScores" << width << " w=" << w << " slack=" << (on ? slack : -1)
                                                << " probe_band=" << b.sp[q].probe_band << " own w=" << wl
@@ -1034,10 +1049,13 @@ TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group'
         }
         INFO("kernel " << k.name);
         CHECK(bad == 0);
+        CHECK(tells > 0);   // non-vacuity on every kernel copy, not only AVX2 getScores8
     }
     MESSAGE("band needs: " << checked << " pair results, " << narrowed << " in a group below the call's w, "
-                           << at_group << " that show the group's width, " << at_own << " that show the pair's own");
+                           << at_group << " that show the group's width (" << avx2_group << " on AVX2 getScores8), "
+                           << at_own << " that show the pair's own");
     CHECK(narrowed > 0);
+    if (have_avx2) CHECK(avx2_group > 0);   // non-vacuity: some AVX2 8-bit result tells the two widths apart
 
     /* Dedup: one job twice, at probe bands 1 and 20 (needs 6 and 25 at slack 5), its query
      * missing 8 target bases, so the two widths give different results. The copies must be
@@ -1103,11 +1121,10 @@ TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group'
         CHECK(bsw.scored == 2);       // the two copies are scored separately
         CHECK((got[0] == narrow || got[0] == wide));
         CHECK(got[1] == wide);
-        /* The group's width, directly: the two copies in one batch-wrapper group both run at
-         * 25, the wider need, and the first copy on its own runs at 6. The AVX2 getScores8 is
-         * the exception: with lane compaction on (its default) it sends every call, this one
-         * included, through its driver, which runs each pair at its own need. */
-        const bool driver8 = k.name.rfind("avx2", 0) == 0 && k.name.find("compaction off") == std::string::npos;
+        /* The group's width, directly: the two copies in one lane group both run at 25, the
+         * wider need, and the first copy on its own runs at 6. That includes the AVX2
+         * getScores8, which with lane compaction on (its default) sends this call through its
+         * driver. */
         for (int width : {8, 16}) {
             const std::unique_ptr<IBandedPairWiseSW> raw = k.make(sc);
             for (int n : {2, 1}) {
@@ -1123,12 +1140,144 @@ TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group'
                     ExtResult o;
                     o.score = c.sp[q].score; o.qle = c.sp[q].qle; o.tle = c.sp[q].tle;
                     o.gtle = c.sp[q].gtle; o.gscore = c.sp[q].gscore; o.max_off = c.sp[q].max_off;
-                    const bool own = width == 8 && driver8;
-                    CHECK(o == (n == 2 && !(own && q == 0) ? wide : narrow));
+                    CHECK(o == (n == 2 ? wide : narrow));
+                }
+            }
+        }
+        /* The 16-bit lane-compaction driver runs each pair at its own need, not its group's:
+         * two full lane groups of the job, the first copy at need 6 and the rest at 25, so the
+         * plain wrapper would run the first copy at its group's 25. With compaction on the
+         * driver must run (its superblock count grows) and score the first copy at 6; with it
+         * off the plain wrapper scores it at 25, so the two results tell the paths apart. The
+         * SSE and AVX copies have no 16-bit driver. */
+        if (k.name.rfind("neon", 0) == 0 || k.name.rfind("avx2", 0) == 0 || k.name.rfind("avx512bw", 0) == 0) {
+            const int lanes16 = k.name.rfind("avx512bw", 0) == 0 ? 32 : k.name.rfind("avx2", 0) == 0 ? 16 : 8;
+            const int n = 2 * lanes16;
+            for (int groups : {2, 0}) {
+                const std::unique_ptr<IBandedPairWiseSW> raw = k.make(sc);
+                raw->set_lane_compaction16(groups, BSW16_COMPACT_ROWS_DEFAULT);
+                const std::vector<const ExtPair *> copies((size_t) n, &p);
+                bwa_tests::BswBatch c(copies);
+                for (int q = 0; q < n; q++) c.sp[q].probe_band = (int16_t) (q == 0 ? 1 : 20);
+                const uint64_t sb0 = raw->lane_compaction16_counts().superblocks;
+                raw->set_lane_band_slack(5);
+                raw->getScores16(c.sp.data(), c.ref.data(), c.qer.data(), n, 1, 30);
+                raw->set_lane_band_slack(-1);
+                INFO("getScores16 of " << n << " pairs, 16-bit compaction groups " << groups);
+                CHECK((raw->lane_compaction16_counts().superblocks > sb0) == (groups > 0));
+                const std::vector<ExtResult> got16 = bwa_tests::read_bsw_results(
+                    c.sp, copies, "getScores16", [](const SeqPair &sp) { return sp.id; });
+                for (int q = 0; q < n; q++) {
+                    INFO("pair " << q << ": " << show(got16[q]));
+                    CHECK(got16[q] == (q == 0 && groups > 0 ? narrow : wide));
+                }
+            }
+        }
+        /* The same for the NEON and AVX-512BW 8-bit lane-compaction drivers, which also run each
+         * pair at its own need: two full 8-bit lane groups, compaction on at every width (min w
+         * 0, so the call's w of 30 qualifies), the driver must run and score the first copy at 6;
+         * with compaction off the plain wrapper scores it at its group's 25. (The AVX2 8-bit
+         * driver runs a group at its widest need, checked above.) */
+        if (k.name.rfind("neon", 0) == 0 || k.name.rfind("avx512bw", 0) == 0) {
+            const int lanes8 = k.name.rfind("avx512bw", 0) == 0 ? 64 : 16;
+            const int n = 2 * lanes8;
+            for (int groups : {2, 0}) {
+                const std::unique_ptr<IBandedPairWiseSW> raw = k.make(sc);
+                raw->set_lane_compaction(groups, 0);
+                const std::vector<const ExtPair *> copies((size_t) n, &p);
+                bwa_tests::BswBatch c(copies);
+                for (int q = 0; q < n; q++) c.sp[q].probe_band = (int16_t) (q == 0 ? 1 : 20);
+                const uint64_t sb0 = raw->lane_compaction_counts().superblocks;
+                raw->set_lane_band_slack(5);
+                raw->getScores8(c.sp.data(), c.ref.data(), c.qer.data(), n, 1, 30);
+                raw->set_lane_band_slack(-1);
+                INFO("getScores8 of " << n << " pairs, 8-bit compaction groups " << groups);
+                CHECK((raw->lane_compaction_counts().superblocks > sb0) == (groups > 0));
+                const std::vector<ExtResult> got8 = bwa_tests::read_bsw_results(
+                    c.sp, copies, "getScores8", [](const SeqPair &sp) { return sp.id; });
+                for (int q = 0; q < n; q++) {
+                    INFO("pair " << q << ": " << show(got8[q]));
+                    CHECK(got8[q] == (q == 0 && groups > 0 ? narrow : wide));
                 }
             }
         }
     }
+}
+
+/// A lane moved into a lane group can widen the group's width (the moved lane keeps its band,
+/// which may be wider). The lanes already in that group must still score as they do alone at
+/// their own group's width: the wider scan must not reach a column of theirs that their width
+/// left out. One AVX2 superblock of two groups. Group 0 holds 31 long pairs at band need 5 and
+/// one short pair, which ends early and leaves a hole; pair 0 (resident in group 0) needs a
+/// 6-base query insertion, which band 5 cannot reach and one more column on the right can.
+/// Group 1 holds one long pair at need 20 and 31 short pairs; once they end, the AVX2 driver
+/// moves that long lane into group 0's hole, widening group 0 to 20. That pair (32) needs a
+/// 10-base query insertion, which band 5 cannot reach and band 20 can, so it must keep its own
+/// band through the move: scoring it at the group-0 width it lands in would show.
+TEST_CASE("bandedSWA band needs: a lane moved into a group does not widen the group's resident lanes"
+          * doctest::test_suite("unit/bandedswa")) {
+    const ExtScoring sc = scoring(1, 4, 6, 1, 6, 1, 100, 5, false);
+    std::mt19937_64 rng(0xB0A2D51Dull);
+    auto bases = [&](int n) { std::vector<uint8_t> v((size_t) n); for (auto &c : v) c = (uint8_t)(rng() % 4); return v; };
+    std::vector<ExtPair> jobs(64);
+    for (int q = 0; q < 64; q++) {
+        ExtPair &p = jobs[q];
+        p.h0 = 20;
+        const bool short_pair = q == 31 || (q >= 33);
+        p.target = bases(short_pair ? 8 : 90);
+        p.query.assign(p.target.begin(), p.target.end() - (short_pair ? 0 : 10));
+    }
+    {   /* pair 0: the query has 6 bases the target lacks, after its 30th */
+        std::vector<uint8_t> &qv = jobs[0].query;
+        const std::vector<uint8_t> ins = bases(6);
+        qv.assign(jobs[0].target.begin(), jobs[0].target.begin() + 30);
+        qv.insert(qv.end(), ins.begin(), ins.end());
+        qv.insert(qv.end(), jobs[0].target.begin() + 30, jobs[0].target.begin() + 70);
+    }
+    {   /* pair 32: the query has 10 bases the target lacks, after its 30th */
+        std::vector<uint8_t> &qv = jobs[32].query;
+        const std::vector<uint8_t> ins = bases(10);
+        qv.assign(jobs[32].target.begin(), jobs[32].target.begin() + 30);
+        qv.insert(qv.end(), ins.begin(), ins.end());
+        qv.insert(qv.end(), jobs[32].target.begin() + 30, jobs[32].target.begin() + 80);
+    }
+    std::vector<const ExtPair *> batch;
+    for (const ExtPair &p : jobs) batch.push_back(&p);
+    long checked = 0;
+    for (const Kernel &k : host_kernels()) {
+        if (k.name.rfind("avx2", 0) != 0 || k.name.find("lane compaction off") != std::string::npos) continue;
+        const std::unique_ptr<IBandedPairWiseSW> bsw = k.make(sc);
+        bwa_tests::BswBatch c(batch);
+        for (int q = 0; q < 64; q++) c.sp[q].probe_band = (int16_t)(q == 32 ? 20 : 5);
+        const BswCompactCounts before = bsw->lane_compaction_counts();
+        bsw->set_lane_band_slack(0);
+        bsw->getScores8(c.sp.data(), c.ref.data(), c.qer.data(), 64, 1, 31);   // 31: the compaction floor
+        bsw->set_lane_band_slack(-1);
+        const BswCompactCounts after = bsw->lane_compaction_counts();
+        const std::vector<ExtResult> got = bwa_tests::read_bsw_results(
+            c.sp, batch, "getScores8", [](const SeqPair &p) { return p.id; });
+        const ExtResult at5 = bwa_tests::score_bsw_batch(*bsw, {batch[0]}, 8, 5)[0];
+        const ExtResult at6 = bwa_tests::score_bsw_batch(*bsw, {batch[0]}, 8, 6)[0];
+        INFO("kernel " << k.name << ": pair 0 " << show(got[0]) << " vs alone at 5 " << show(at5)
+                       << ", at 6 " << show(at6));
+        REQUIRE(!(at5 == at6));               // non-vacuity: one more column changes pair 0
+        REQUIRE(after.moves > before.moves);  // non-vacuity: the wide lane was moved
+        CHECK(got[0] == at5);
+        for (int q = 1; q < 64; q++) {
+            if (q == 32) continue;
+            CHECK(got[q] == bwa_tests::score_bsw_batch(*bsw, {batch[q]}, 8, 5)[0]);
+        }
+        /* the scalar kernel, an oracle independent of the AVX2 driver */
+        const ExtResult moved_at5 = bwa_tests::run_mem3_scalar(sc, jobs[32], 5);
+        const ExtResult moved_at20 = bwa_tests::run_mem3_scalar(sc, jobs[32], 20);
+        INFO("pair 32 " << show(got[32]) << " vs alone at 5 " << show(moved_at5) << ", at 20 "
+                        << show(moved_at20));
+        REQUIRE(!(moved_at5 == moved_at20));   // non-vacuity: the moved pair's width shows
+        CHECK(got[32] == moved_at20);
+        checked++;
+    }
+    if (checked == 0) MESSAGE("moved-lane widening: no AVX2 lane-compacting kernel on this CPU; not checked here");
+    else              MESSAGE("moved-lane widening: " << checked << " AVX2 compacting kernel copies");
 }
 
 #endif // HAVE_BSW_VECTOR_8_16

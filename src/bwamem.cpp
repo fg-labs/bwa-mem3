@@ -8735,8 +8735,9 @@ static inline void band_cert_trace(const char *stage, const SeqPair *sp,
             a->qb, a->rb, a->qe, a->re, a->w);
 }
 
-/* BWA3_PROBE_RUNG_LANE_BAND: 1 runs each lane group of a certified probe-rung bucket call at the
- * widest w_need among its pairs (see bsw_tb_probe_rung), 0 runs every group at the bucket's width. Default 1 on
+/* BWA3_PROBE_RUNG_LANE_BAND: 1 runs the pairs of a certified probe-rung bucket call at their band
+ * needs where the kernel path allows (a lane group's widest w_need on the group-width paths, each
+ * pair's own on the per-lane drivers; see bsw_tb_probe_rung), 0 runs every group at the bucket's width. Default 1 on
  * aarch64 (NEON), 0 on x86, where it has not been measured. A value other than 0 or 1 is
  * reported and takes the default. Either setting is byte-identical. */
 static bool probe_rung_lane_band_enabled()
@@ -8815,8 +8816,10 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
      * runs at its ceiling Wb, but each of its pairs only needs w_need <= Wb: every eligible pair
      * has w_need <= w_cap, and a pair only ever moves UP the ceilings (its own bucket, or a
      * wider one by the carry below). With the knob on, the kernel object is given the clip
-     * slack (set_lane_band_slack) and runs each lane group of an 8-bit call at the widest w_need
-     * among its pairs (16-bit compaction drivers: each lane at its own), Wg with w_need <= Wg <= Wb, as a call at Wg would: a
+     * slack (set_lane_band_slack) and runs each lane group at the widest w_need among its pairs
+     * on the group-width paths (the batch wrappers and the AVX2 8-bit lane-compaction driver;
+     * the NEON and AVX-512BW 8-bit and every 16-bit compaction driver run each lane at its own;
+     * see IBandedPairWiseSW::set_lane_band_slack), Wg with w_need <= Wg <= Wb, as a call at Wg would: a
      * group whose pairs all need less than Wb does fewer band columns and stops its rows
      * sooner. The group shares one width because its column range is the union of its lanes'
      * bands, and only the columns inside every lane's band take the kernels' unmasked cell
@@ -8875,7 +8878,7 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
      *
      * Byte-identical for any assignment: the accept below runs band_cert_ok at the width
      * the pair actually ran at or a narrower one (the ceiling Wb, or its own w_need under
-     * lane_band, where it ran at its group's widest w_need, between the two), so
+     * lane_band, where it ran at its own w_need or its group's widest, between the two), so
      * a certified pair's fields are the full ladder's and an uncertified one falls through,
      * whichever bucket the batch's counts put it in. The
      * one load-bearing bound is Wb <= w_cap (Gate B's envelope), which the run width
