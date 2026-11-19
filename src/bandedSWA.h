@@ -286,16 +286,15 @@ typedef struct dnaSeqPair
 
 /* The certified probe rung's band need for a pair: its probe band (a negative
  * FP_PROBE_BAND_NUM0 marker counts as 0) plus the clip slack the rung certifies with.
- * bsw_tb_probe_rung keys its buckets on it and the kernels' per-lane band clamp reads it
- * (bsw_lane_band), so the two always agree on a lane's width. */
+ * bsw_tb_probe_rung keys its buckets on it and certifies with it, and the kernels read it
+ * (bsw_lane_band, bsw_group_band), so the two always agree on a pair's need. */
 static inline int bsw_probe_w_need(int probe_band, int slack)
 {
     return (probe_band < 0 ? 0 : probe_band) + slack;
 }
 
-/* A lane's band under set_lane_band_slack: with a slack >= 0, a pair with a nonzero
- * probe_band runs at min(w, its w_need) instead of the call's w; otherwise at w. The
- * kernels then apply their usual max_ins / max_del clamp on top, as for w. */
+/* A pair's band need under set_lane_band_slack: with a slack >= 0, a pair with a nonzero
+ * probe_band needs min(w, its w_need); otherwise (no slack, or no probe band) the call's w. */
 static inline int bsw_lane_band(int w, const SeqPair &sp, int slack)
 {
     if (slack < 0 || sp.probe_band == 0) return w;
@@ -303,6 +302,23 @@ static inline int bsw_lane_band(int w, const SeqPair &sp, int slack)
     return need < w ? need : w;
 }
 
+/* The band a lane group of the batch wrappers runs at under set_lane_band_slack: the widest
+ * bsw_lane_band of its `nreal` real pairs p[0..nreal), so at most w and at least each pair's
+ * own need. One width for the whole group, because a group shares its column range (the union
+ * of its lanes' bands) and takes the unmasked cell loop only on the columns inside every
+ * lane's band: lanes narrower than their neighbours save no column and move the columns
+ * between the two widths to the masked loop. The group then runs exactly as a call at that
+ * width does (the kernels apply their usual max_ins / max_del clamp per lane on top). */
+static inline int bsw_group_band(int w, const SeqPair *p, int nreal, int slack)
+{
+    if (slack < 0) return w;
+    int g = 0;
+    for (int l = 0; l < nreal; l++) {
+        const int b = bsw_lane_band(w, p[l], slack);
+        if (b > g) g = b;
+    }
+    return nreal > 0 ? g : w;
+}
 
 typedef struct dnaOutScore
 {
@@ -520,12 +536,18 @@ public:
      * before any (possibly multi-threaded) getScores call. */
     virtual void set_guard_overshoot(bool on) = 0;
 
-    /* Per-lane bands for the certified probe rung. With slack >= 0, every getScores8/16 and
-     * scalarBandedSWAWrapper call runs each pair whose probe_band is nonzero at
-     * bsw_lane_band(w, pair, slack) <= w, the width the rung certifies that pair at; slack < 0
-     * (the default) runs every pair at w. Only the rung sets it, around its own bucket calls:
-     * the ladder's pairs carry probe bands too and must run at the ladder's w. Not for
-     * concurrent use. */
+    /* Band needs for the certified probe rung. With slack >= 0, a pair whose probe_band is
+     * nonzero needs only bsw_lane_band(w, pair, slack) <= w, the width the rung certifies it
+     * at, and a call runs it at a width between that and w:
+     *   - the getScores8/16 batch wrappers run each lane group at the widest need among its
+     *     pairs (bsw_group_band), exactly as a call at that width runs it;
+     *   - the lane-compaction drivers, which move lanes between groups, and
+     *     scalarBandedSWAWrapper run each pair at its own need. The AVX2 getScores8 sends
+     *     every call through its driver while lane compaction is on, so there this is every
+     *     8-bit call.
+     * slack < 0 (the default) runs every pair at w. Only the rung sets it, around its own
+     * bucket calls: the ladder's pairs carry probe bands too and must run at the ladder's w.
+     * Not for concurrent use. */
     virtual void set_lane_band_slack(int slack) = 0;
     virtual int lane_band_slack() const = 0;
 
@@ -674,7 +696,7 @@ public:
     bool guard_overshoot_ = false;
     void set_guard_overshoot(bool on) override { guard_overshoot_ = on; }
 
-    // Per-lane band slack for the certified probe rung (see set_lane_band_slack); -1 = off.
+    // Band-need slack for the certified probe rung (see set_lane_band_slack); -1 = off.
     int lane_band_slack_ = -1;
     void set_lane_band_slack(int slack) override { lane_band_slack_ = slack < 0 ? -1 : slack; }
     int lane_band_slack() const override { return lane_band_slack_; }

@@ -1219,6 +1219,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
             }
 //------------------------
             /* Banding calculation in pre-processing */
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH8, numPairs - i), lane_band_slack_);
             uint8_t myband[SIMD_WIDTH8] __attribute__((aligned(64)));
             {
                 /* Per-lane band clamp in WIDE arithmetic, mirroring scalarBandedSWA's
@@ -1234,9 +1238,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                     if (max_ins < 1) max_ins = 1;
                     int max_del = (int)((double)(reach - o_del) / e_del + 1.0);
                     if (max_del < 1) max_del = 1;
-                    /* The certified probe rung's per-lane band (set_lane_band_slack). */
-                    int band = (lane_band_slack_ >= 0 && i + l < numPairs)
-                             ? bsw_lane_band(bsize, pairArray[i + l], lane_band_slack_) : bsize;
+                    int band = bsize;
                     if (max_ins < band) band = max_ins;
                     if (max_del < band) band = max_del;
                     myband[l] = (uint8_t) band;
@@ -2234,6 +2236,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 _mm256_store_si256((__m256i *)(H1 + k*SIMD_WIDTH16), tmp256);
             }
 //------------------------
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH16, numPairs - i), lane_band_slack_);
             uint16_t myband[SIMD_WIDTH16] __attribute__((aligned(64)));
             {
                 /* Per-lane band clamp in WIDE arithmetic, mirroring
@@ -2254,9 +2260,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                     if (max_ins < 1) max_ins = 1;
                     int max_del = (int)((double)(reach - o_del) / e_del + 1.0);
                     if (max_del < 1) max_del = 1;
-                    /* The certified probe rung's per-lane band (set_lane_band_slack). */
-                    int band = (lane_band_slack_ >= 0 && i + l < numPairs)
-                             ? bsw_lane_band(bsize, pairArray[i + l], lane_band_slack_) : bsize;
+                    int band = bsize;
                     if (max_ins < band) band = max_ins;
                     if (max_del < band) band = max_del;
                     myband[l] = (uint16_t) band;
@@ -3308,6 +3312,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Impl(SeqPair *pairArray,
             }
 //------------------------
             /* Banding calculation in pre-processing */
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH8, numPairs - i), lane_band_slack_);
             uint8_t myband[SIMD_WIDTH8] __attribute__((aligned(64)));
             {
                 /* Per-lane band clamp in WIDE arithmetic, mirroring scalarBandedSWA's
@@ -3323,9 +3331,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Impl(SeqPair *pairArray,
                     if (max_ins < 1) max_ins = 1;
                     int max_del = (int)((double)(reach - o_del) / e_del + 1.0);
                     if (max_del < 1) max_del = 1;
-                    /* The certified probe rung's per-lane band (set_lane_band_slack). */
-                    int band = (lane_band_slack_ >= 0 && i + l < numPairs)
-                             ? bsw_lane_band(bsize, pairArray[i + l], lane_band_slack_) : bsize;
+                    int band = bsize;
                     if (max_ins < band) band = max_ins;
                     if (max_del < band) band = max_del;
                     myband[l] = (uint8_t) band;
@@ -4370,6 +4376,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 //------------------------
 
             /* Banding calculation in pre-processing */
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH16, numPairs - i), lane_band_slack_);
             uint16_t myband[SIMD_WIDTH16] __attribute__((aligned(64)));
             {
                 /* Per-lane band clamp in WIDE arithmetic, mirroring
@@ -4390,9 +4400,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                     if (max_ins < 1) max_ins = 1;
                     int max_del = (int)((double)(reach - o_del) / e_del + 1.0);
                     if (max_del < 1) max_del = 1;
-                    /* The certified probe rung's per-lane band (set_lane_band_slack). */
-                    int band = (lane_band_slack_ >= 0 && i + l < numPairs)
-                             ? bsw_lane_band(bsize, pairArray[i + l], lane_band_slack_) : bsize;
+                    int band = bsize;
                     if (max_ins < band) band = max_ins;
                     if (max_del < band) band = max_del;
                     myband[l] = (uint16_t) band;
@@ -5475,6 +5483,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 _mm_store_si128((__m128i *)(H1 + k*SIMD_WIDTH16), tmp128);
             }           
 //------------------------
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH16, numPairs - i), lane_band_slack_);
             uint16_t myband[SIMD_WIDTH16] __attribute__((aligned(64)));
             {
                 /* Per-lane band clamp in WIDE arithmetic, mirroring
@@ -5495,9 +5507,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                     if (max_ins < 1) max_ins = 1;
                     int max_del = (int)((double)(reach - o_del) / e_del + 1.0);
                     if (max_del < 1) max_del = 1;
-                    /* The certified probe rung's per-lane band (set_lane_band_slack). */
-                    int band = (lane_band_slack_ >= 0 && i + l < numPairs)
-                             ? bsw_lane_band(bsize, pairArray[i + l], lane_band_slack_) : bsize;
+                    int band = bsize;
                     if (max_ins < band) band = max_ins;
                     if (max_del < band) band = max_del;
                     myband[l] = (uint16_t) band;
@@ -6912,6 +6922,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 _mm_store_si128((__m128i *)(H1 + k*SIMD_WIDTH8), tmp128);
             }
 //------------------------
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH8, numPairs - i), lane_band_slack_);
             uint8_t myband[SIMD_WIDTH8] __attribute__((aligned(64)));
             {
                 // Per-lane band clamp, mirroring scalarBandedSWA's "adjust $w if it is
@@ -6944,9 +6958,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                     if (max_ins < 1) max_ins = 1;
                     int max_del = (int)((double)(reach - o_del) / e_del + 1.0);
                     if (max_del < 1) max_del = 1;
-                    /* The certified probe rung's per-lane band (set_lane_band_slack). */
-                    int band = (lane_band_slack_ >= 0 && i + l < numPairs)
-                             ? bsw_lane_band(bsize, pairArray[i + l], lane_band_slack_) : bsize;
+                    int band = bsize;
                     if (max_ins < band) band = max_ins;
                     if (max_del < band) band = max_del;
                     myband[l] = (uint8_t) band;

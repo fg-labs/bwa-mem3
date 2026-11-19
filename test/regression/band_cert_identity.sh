@@ -728,9 +728,9 @@ for floor in 100000 2147483647; do
         exit 1
     fi
 done
-# Per-lane bands. BWA3_PROBE_RUNG_LANE_BAND=1 runs each pair of a bucket call at its own band
-# need (never above the bucket's width) and certifies it there; 0 runs the whole call at the
-# bucket's width. The default differs by architecture (1 on aarch64, 0 on x86), so both are
+# Band needs. BWA3_PROBE_RUNG_LANE_BAND=1 runs each lane group of a bucket call at the widest
+# band need among its pairs (never above the bucket's width) and certifies each pair at its own
+# need; 0 runs the whole call at the bucket's width. The default differs by architecture (1 on aarch64, 0 on x86), so both are
 # forced here and each must match --no-band-cert, at the default parameters and at cap 20. The
 # [probe-rung-lanes] records show the setting reached the calls that ran, and with it on, that
 # some pair needed less than its bucket's width (the hist entries are need:pairs).
