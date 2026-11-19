@@ -7684,33 +7684,71 @@ static inline void net_maybe_reprobe(int n)
     g_net_state.store(NET_MEASURING, std::memory_order_relaxed);
 }
 
-/* Fold up to LIMIT bytes from each END of `s` into `h`, eight bytes (one 64-bit
- * word) at a time. Fingerprinting only the ends as words -- rather than hashing
- * every byte scalar -- is what keeps dedup's cost a few percent of a job's DP
- * instead of a third of it: a full byte-wise hash over the ~230-byte target
- * would eat most of what the dedup saves. Fingerprint collisions are harmless
- * because every candidate is byte-verified (bsw_job_eq / cache memcmp) before a
- * result is reused, so this only needs to separate distinct jobs *well*, not
- * perfectly. */
-static inline void bsw_hash_fold(uint64_t &h, const uint8_t *s, int len)
+/* 64 x 64 -> 128-bit product folded back to 64 bits (wyhash's `mum`). A 128-bit
+ * product is one scalar multiply (mul / mulx on x86-64, mul + umulh on AArch64);
+ * the compiler does not turn it into an emulated SIMD 64-bit multiply chain. */
+static inline uint64_t bsw_mum(uint64_t a, uint64_t b)
 {
-    const int LIMIT = 32;
-    auto mix = [&](const uint8_t *p, int n) {
-        int k = 0;
-        for (; k + 8 <= n; k += 8) {
-            uint64_t v; memcpy(&v, p + k, 8);
-            h ^= v; h *= 1099511628211ULL;
-        }
-        if (k < n) {                                   /* < 8-byte tail */
-            uint64_t v = 0;
-            for (int i = 0; k + i < n; i++) v |= (uint64_t)p[k + i] << (8 * i);
-            h ^= v; h *= 1099511628211ULL;
-        }
-    };
-    if (len <= 2 * LIMIT) mix(s, len);
-    else { mix(s, LIMIT); mix(s + len - LIMIT, LIMIT); }
+#if defined(__SIZEOF_INT128__)
+    const unsigned __int128 r = (unsigned __int128)a * b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+#else
+    const uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
+    const uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+    const uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
+    const uint64_t lo = (mid << 32) | (uint32_t)ll;
+    const uint64_t hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+    return lo ^ hi;
+#endif
 }
 
+static inline uint64_t bsw_word(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static constexpr uint64_t BSW_FP_S0 = 0xa0761d6478bd642fULL;   /* wyhash's secrets */
+static constexpr uint64_t BSW_FP_S1 = 0xe7037ed1a0b428dbULL;
+static constexpr uint64_t BSW_FP_S2 = 0x8ebc6af09c88c6e3ULL;
+
+/* Fold every byte of `s` into a 64-bit value from `seed`: 32 bytes per step in two
+ * independent chains, each step one `bsw_mum` of two 64-bit words. The last 1..31
+ * bytes go in as up to two 16-byte windows that may overlap bytes already folded
+ * (one per chain; the length is hashed separately, so the overlap is harmless), a
+ * sequence shorter than 16 bytes as two overlapping words or one zero-padded word.
+ * Reads only s[0, len). */
+static inline uint64_t bsw_fp_fold(uint64_t seed, const uint8_t *s, int len)
+{
+    uint64_t a = seed, b = seed ^ BSW_FP_S2;
+    int k = 0;
+    for (; k + 32 <= len; k += 32) {
+        a = bsw_mum(bsw_word(s + k)      ^ BSW_FP_S0, bsw_word(s + k + 8)  ^ a);
+        b = bsw_mum(bsw_word(s + k + 16) ^ BSW_FP_S1, bsw_word(s + k + 24) ^ b);
+    }
+    if (k < len) {
+        if (len >= 16) {
+            if (len - k > 16) a = bsw_mum(bsw_word(s + k) ^ BSW_FP_S0, bsw_word(s + k + 8) ^ a);
+            b = bsw_mum(bsw_word(s + len - 16) ^ BSW_FP_S1, bsw_word(s + len - 8) ^ b);
+        } else if (len >= 8) {
+            a = bsw_mum(bsw_word(s) ^ BSW_FP_S0, bsw_word(s + len - 8) ^ a);
+        } else {
+            uint64_t v = 0;
+            for (int i = 0; i < len; i++) v |= (uint64_t)s[i] << (8 * i);
+            a = bsw_mum(v ^ BSW_FP_S0, a);
+        }
+    }
+    return bsw_mum(a ^ BSW_FP_S2, b ^ BSW_FP_S1);
+}
+
+/* The dedup fingerprint of one extension job: its lengths, h0 and every byte of
+ * both sequences. Any value is correct, because every candidate sharing a
+ * fingerprint is byte-verified before a result is reused; the fingerprint only
+ * has to keep distinct jobs apart well, so that few candidates are compared.
+ *
+ * Why every byte: jobs from repeat windows often share the first and last bytes
+ * of both sequences and differ in the middle, so a fingerprint of only the ends
+ * (32 bytes per end, the earlier scheme) put many distinct jobs on one chain and
+ * each of them cost a full byte compare. Why this fold: a byte-at-a-time hash
+ * over every byte costs a third of a job's DP; this one takes 16 bytes per
+ * multiply, in four independent chains (two per sequence, the query's and the
+ * target's from different seeds), so the multiplies overlap. */
 static inline uint64_t bsw_job_hash(const uint8_t *s1, int len1,
                                     const uint8_t *s2, int len2, int h0)
 {
@@ -7719,9 +7757,14 @@ static inline uint64_t bsw_job_hash(const uint8_t *s1, int len1,
     h *= 1099511628211ULL;
     h ^= (uint64_t)(uint32_t)h0;
     h *= 1099511628211ULL;
-    bsw_hash_fold(h, s1, len1);
-    bsw_hash_fold(h, s2, len2);
-    return h;
+    return bsw_mum(bsw_fp_fold(h, s2, len2) ^ BSW_FP_S0,
+                   bsw_fp_fold(h ^ BSW_FP_S1, s1, len1) ^ BSW_FP_S2);
+}
+
+/* Test seam (bwamem.h): the fingerprint above. Not called by the aligner. */
+uint64_t bsw_job_fingerprint(const uint8_t *target, int len1, const uint8_t *query, int len2, int h0)
+{
+    return bsw_job_hash(target, len1, query, len2, h0);
 }
 
 /* How many pairs (or jobs) ahead the extension driver's per-pair loops hint the
@@ -7748,22 +7791,29 @@ static inline void ext_prefetch_region_ahead(const mem_alnreg_v *av_v, const Seq
     }
 }
 
-/* Hint the lines the dedup fingerprint (bsw_job_hash) of job i + EXT_PF_AHEAD
- * folds: the first and last bytes of its target and query, four spots far apart
- * in the batch's staged windows. A pure hint: byte-identical. */
+/* How many 64-byte lines of each sequence ext_prefetch_job_ahead hints at most. */
+static constexpr int EXT_JOB_PF_LINES = 8;
+
+/* Hint every line (up to EXT_JOB_PF_LINES per sequence) of the target and query
+ * of job i + EXT_PF_AHEAD: the dedup fingerprint (bsw_job_hash) reads every
+ * byte, and the jobs' bytes sit far apart in the batch's staged windows. A pure
+ * hint: byte-identical. */
+static inline void ext_prefetch_seq_lines(const uint8_t *p, int len)
+{
+    if (len <= 0) return;
+    const uintptr_t first = (uintptr_t)p & ~(uintptr_t)63;
+    const uintptr_t last  = ((uintptr_t)p + (uintptr_t)len - 1) & ~(uintptr_t)63;
+    uintptr_t a = first;
+    for (int k = 0; k < EXT_JOB_PF_LINES && a <= last; k++, a += 64)
+        __builtin_prefetch((const void *)a, 0, 3);
+}
 static inline void ext_prefetch_job_ahead(const SeqPair *pa, int i, int n,
                                           const uint8_t *ref, const uint8_t *qer)
 {
     if (i + EXT_PF_AHEAD < n) {
         const SeqPair &q = pa[i + EXT_PF_AHEAD];
-        if (q.len1 > 0) {
-            __builtin_prefetch(ref + q.idr, 0, 3);
-            __builtin_prefetch(ref + q.idr + q.len1 - 1, 0, 3);
-        }
-        if (q.len2 > 0) {
-            __builtin_prefetch(qer + q.idq, 0, 3);
-            __builtin_prefetch(qer + q.idq + q.len2 - 1, 0, 3);
-        }
+        ext_prefetch_seq_lines(ref + q.idr, q.len1);
+        ext_prefetch_seq_lines(qer + q.idq, q.len2);
     }
 }
 

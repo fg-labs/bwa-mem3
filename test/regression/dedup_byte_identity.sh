@@ -62,8 +62,8 @@ ok "byte-identity with extension pooling (BWA3_XBATCH_EXT 1 and 4, dedup off and
 # repeats stay exact copies). A window's odd repeats then present extension jobs that
 # are near but not exact copies of each other, while the even repeats keep real
 # duplicates in the batch. Dedup on must match off, and the candidate counters must
-# be consistent. These jobs are short (97 bp reads), so even a fingerprint of only
-# 32 bytes per end reads them whole and they do not collide; jobs that differ only
+# be consistent. The fingerprint reads every byte of these short jobs (97 bp reads),
+# so near copies do not collide; jobs that differ only
 # in the middle of a long sequence are covered by the unit test
 # (test_bandedswa_lane_indep.cpp). Whole-pair memoization (--dedup-reads, auto by
 # default) would align each exact repeat once, leaving no repeated extension job for
