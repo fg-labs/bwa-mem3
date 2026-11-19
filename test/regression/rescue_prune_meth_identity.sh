@@ -35,12 +35,12 @@
 #   EM-seq (--meth): the defaults at -t 4; BWA3_RESCUE_PRUNE_METH_X86=0;
 #     BWA3_RESCUE_BAND_METH=0 and =2 (with every bandable hull banded);
 #     BWA3_RESCUE_PRUNE_REL=2; BWA3_RESCUE_REPEAT=0;
-#     BWA3_RESCUE_PRUNE_MAX_HITS=100000; -A 2 -B 6; -k 25; and the defaults at
+#     BWA3_RESCUE_PRUNE_MAX_HITS=100000; -A 2; -k 25; and the defaults at
 #     -t 1 and -t 16 under each of two -K chunk sizes (against a reference at that
 #     -K: the chunk size changes the insert-size estimate).
 #   TAPS (--meth=taps): the defaults; every bandable hull banded;
 #     BWA3_RESCUE_PRUNE_METH_X86=0; BWA3_RESCUE_BAND_METH=0 and =2;
-#     BWA3_RESCUE_REPEAT=0; BWA3_RESCUE_PRUNE_MAX_HITS=100000; -A 2 -B 6.
+#     BWA3_RESCUE_REPEAT=0; BWA3_RESCUE_PRUNE_MAX_HITS=100000; -A 2.
 #   With RESCUE_TIERS (a list of x86 tiers, e.g. "avx2 avx512bw"): the EM-seq and
 #     TAPS defaults, TAPS with every bandable hull banded and EM-seq at -k 25 under
 #     BWAMEM3_FORCE_TIER for each listed tier the host has (a tier above the host
@@ -371,12 +371,15 @@ want "EM-seq REPEAT=0 answered jobs from a repeat" eq0 "$(pf em.rep0 reused)"
 run em.mh em 4 --meth -- BWA3_RESCUE_PRUNE_MAX_HITS=100000
 same em.full em.mh
 want "EM-seq MAX_HITS=100000 filtered no job" gt0 "$(pf em.mh jobs)"
+# On this small fixture the converted copies' hit gate sends every default-leg job to the full
+# window (b1 = b2 = 0), so the filter's decisions, 16-bit ones included, show past the gate.
 em_b1=$((em_b1 + $(pf em.mh b1))) em_b2=$((em_b2 + $(pf em.mh b2)))
+em_16=$((em_16 + $(pf em.mh b1_16) + $(pf em.mh b2_16)))
 
-run em_ab.full em 4 --meth -A 2 -B 6 -- "${REF_ENV[@]}"
-run em_ab em 4 --meth -A 2 -B 6
+run em_ab.full em 4 --meth -A 2 -- "${REF_ENV[@]}"
+run em_ab em 4 --meth -A 2
 same em_ab.full em_ab
-want "EM-seq -A 2 -B 6 filtered no job" gt0 "$(pf em_ab jobs)"
+want "EM-seq -A 2 filtered no job" gt0 "$(pf em_ab jobs)"
 em_b1=$((em_b1 + $(pf em_ab b1))) em_b2=$((em_b2 + $(pf em_ab b2)))
 em_16=$((em_16 + $(pf em_ab b1_16) + $(pf em_ab b2_16)))
 
@@ -398,7 +401,7 @@ done
 
 want "no proven-failure (B1) rescue job over the EM-seq legs" gt0 "$em_b1"
 want "no narrowed (B2) rescue window over the EM-seq legs" gt0 "$em_b2"
-want "no 16-bit EM-seq rescue job proven to fail or narrowed (the long mates and -A 2 stopped reaching the filter)" gt0 "$em_16"
+want "no 16-bit EM-seq rescue job proven to fail or narrowed (the long mates and -A 2 stopped reaching the filter, or the hit gate stopped them at MAX_HITS=100000)" gt0 "$em_16"
 note="$note; EM-seq: jobs=$(pf em jobs) b1=$em_b1 b2=$em_b2 16-bit=$em_16 reused=$em_reused"
 
 # --- TAPS (--meth=taps): the filter under the exact relation ---------------------
@@ -440,10 +443,10 @@ run tp.mh tp 4 --meth=taps -- BWA3_RESCUE_PRUNE_MAX_HITS=100000
 same tp.full tp.mh
 want "TAPS MAX_HITS=100000 filtered no job" gt0 "$(pf tp.mh jobs)"
 
-run tp_ab.full tp 4 --meth=taps -A 2 -B 6 -- "${REF_ENV[@]}"
-run tp_ab tp 4 --meth=taps -A 2 -B 6
+run tp_ab.full tp 4 --meth=taps -A 2 -- "${REF_ENV[@]}"
+run tp_ab tp 4 --meth=taps -A 2
 same tp_ab.full tp_ab
-want "TAPS -A 2 -B 6 filtered no job" gt0 "$(pf tp_ab jobs)"
+want "TAPS -A 2 filtered no job" gt0 "$(pf tp_ab jobs)"
 
 want "no rescue job was answered from an identical earlier job's result (the repeat copies under OT and OB)" \
     gt0 "$((em_reused + tp_reused))"
