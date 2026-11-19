@@ -330,23 +330,27 @@ void bwa3_init_bwtseed_lockstep(void);
  * only; the scalar driver always walks forward.
  *
  * Host default (bwa3_bwtseed_bwd_start_host_default), from same-binary on/off
- * runs (clang 19; hg38 5M-read WGS slice PE and SE at -t 16, chr21 simulated and
- * real PE at -t 8; 4-8 reps; user+sys CPU):
+ * runs (clang 19.1.7, x86 functions aligned to 64 bytes; hg38 5M-read WGS slice
+ * PE and SE at -t 16, chr21 real PE at -t 8; 6-12 reps; user+sys CPU; per-cell
+ * numbers in docs/src/whats-different/performance.md):
  *   - compact layout (--compact-occ): on for every CPU (macOS: see below).
- *     On cost 0.1-4.2% less CPU
- *     on Intel, Graviton 4, AMD Zen 3, Zen 4 (AVX-512BW and AVX2 tiers) and Zen 5,
- *     and no cell was slower beyond noise.
+ *     hg38 PE / SE: Intel Sapphire Rapids -0.18 / -0.25%, Graviton 4 -0.18 /
+ *     -0.25%, Zen 4 -0.10 / -0.29%, Zen 3 +0.02 / -0.41%, Zen 4 forced to
+ *     AVX2 +0.11 / +0.58%; chr21 real reads 1.1% (Graviton 4) to 2.9% less.
  *   - default layout: on for Intel, aarch64 (Graviton 4) and AMD at the
  *     AVX2 or AVX-512BW tier (Zen 3; Zen 4, Zen 5 native or forced to AVX2 with
  *     BWAMEM3_FORCE_TIER); off for AMD below AVX2 (not measured) and for any
  *     other x86 vendor.
- *   - macOS: off on both layouts; it has not been measured there.
+ *   - macOS: on for Apple silicon on both layouts (hg38 5M-read WGS slice SE
+ *     and PE, -t 16 on an M5 Ultra and -t 14 on an M3 Ultra: M5 default layout
+ *     0.9% / 0.6% less CPU, compact 0.4% / 0.2%; the M3 agrees, more noisily);
+ *     off on an Intel Mac, which has not been measured.
  * The vendor and tier rules carry each measured CPU over, unmeasured, to the
  * rest of its vendor and tier (other Intel generations, other 64-bit Arm
  * cores, other AMD families at the same tier).
  * BWA3_BWTSEED_BWD_START=0/1 overrides all of it. */
 
-/* 1 when built for macOS (where the start defaults off), else 0. */
+/* 1 when built for macOS (where the start defaults on only for Apple silicon), else 0. */
 #if defined(__APPLE__)
 #define BWA3_BWD_START_HOST_IS_APPLE 1
 #else
@@ -366,12 +370,18 @@ extern int32_t g_bwtseed_bwd_start;
 int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env);
 
 /* The host default (policy above). is_apple: built for macOS; is_intel /
- * is_amd: the CPUID vendor; tier: the active SIMD tier (bwamem3_simd_tier(),
- * after any BWAMEM3_FORCE_TIER downgrade; BWAMEM3_TIER_NEON on arm64); compact:
+ * is_amd: the CPUID vendor; tier: bwa3_bwtseed_bwd_start_host_tier() (the active
+ * x86 SIMD tier, after any BWAMEM3_FORCE_TIER downgrade; BWAMEM3_TIER_NEON on
+ * every arm64 build, whatever tier is forced); compact:
  * the index uses the compact checkpoint layout. Returns 1 (on) or 0 (off). Pure,
  * so it is unit-testable for every vendor, tier, layout and platform. */
 int32_t bwa3_bwtseed_bwd_start_host_default(int is_apple, int is_intel, int is_amd,
                                             int tier, int compact);
+
+/* The tier the host default keys on: the active SIMD tier on x86 (so a forced
+ * AVX2 run on Zen 4 / Zen 5 takes the AVX2 rule), BWAMEM3_TIER_NEON on arm64.
+ * Runs bwamem3_simd_init. */
+int32_t bwa3_bwtseed_bwd_start_host_tier(void);
 
 /* Where g_bwtseed_bwd_start came from on the last bwa3_init_bwtseed_bwd_start:
  * 1 = the BWA3_BWTSEED_BWD_START pin, 0 = the host default. */
@@ -383,6 +393,13 @@ int bwa3_bwtseed_bwd_start_pinned(void);
  * host default, and an invalid value is reported to stderr. Call on the main
  * thread before the seeding workers spawn. */
 void bwa3_init_bwtseed_bwd_start(int compact);
+
+/* bwa3_init_bwtseed_bwd_start with the host facts given instead of read
+ * (is_apple, is_intel, is_amd, tier as bwa3_bwtseed_bwd_start_host_default
+ * takes them): the same pin, warning and install, so a test can drive the
+ * layout through to the installed value on a host where it matters. */
+void bwa3_init_bwtseed_bwd_start_for_host(int compact, int is_apple, int is_intel, int is_amd,
+                                          int tier);
 
 #ifdef __cplusplus
 }
