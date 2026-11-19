@@ -332,10 +332,15 @@ AWS Graviton 4 (arm64, NEON tier). The AVX2 tier was checked on the WGS slice
   written as a select, but clang's conditional-move conversion had turned it back
   into a branch, which mispredicted about 37% of the time in that profile. It is
   marked unpredictable, so it stays a conditional move.
-- **Ungapped fast path (two branches).** The scalar tail of `ungapped_analyze`
-  (the bases past the last 16-wide block) counts mismatches and tests for
-  ambiguous bases arithmetically and decides once, and the run-length walk
-  updates its record with conditional moves instead of guarding each run.
+- **Ungapped fast path (two branches).** The run-length walk updates its record
+  with conditional moves instead of guarding each run, and the scalar tail of
+  `ungapped_analyze` (the bases past the last 16-wide block) counted mismatches
+  and tested for ambiguous bases arithmetically, deciding once. ([#851](https://github.com/fg-labs/bwa-mem3/pull/851)
+  has since replaced that tail: the scan, `ungapped_scan`, is vector code
+  on every tier, takes the bases past the last block as one more 16-byte step
+  (the 16 bytes ending at the query end, or two overlapping loads below 16
+  bases), and ORs every loaded block into one ambiguity test decided after the
+  last block.)
 - **Seeding lookahead prefetch.** The lockstep SMEM driver's cross-slot
   prefetch, a pure hint, always issues two prefetches with the address chosen by
   mask selects, instead of branching on the lookahead slot's phase. It now warms
