@@ -427,6 +427,13 @@ same em.full em.rep0
 want "EM-seq REPEAT=0 filtered no job" gt0 "$(pf em.rep0 jobs)"
 want "EM-seq REPEAT=0 answered jobs from a repeat" eq0 "$(pf em.rep0 reused)"
 
+# x86 scores a group with no narrowed window unsorted; 0 sorts every group, as aarch64 (which
+# ignores it) does. Order only, so there is no counter to check; the output must match.
+run em.ss0 em 4 --meth -- BWA3_RESCUE_METH_SORT_SKIP=0
+same em.full em.ss0
+run em.mh.ss0 em 4 --meth -- BWA3_RESCUE_METH_SORT_SKIP=0 BWA3_RESCUE_PRUNE_MAX_HITS=100000
+same em.full em.mh.ss0
+
 run em.mh em 4 --meth -- BWA3_RESCUE_PRUNE_MAX_HITS=100000
 same em.full em.mh
 want "EM-seq MAX_HITS=100000 filtered no job" gt0 "$(pf em.mh jobs)"

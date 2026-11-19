@@ -609,6 +609,18 @@ static bool rescue_repeat_enabled()
     return on;
 }
 
+#if !defined(__aarch64__)
+/* x86 --meth: score a rescue group (OT / OB) in which _pre narrowed no window in enqueue order
+ * instead of length-sorting it (mem_sam_pe_batch). Default ON; BWA3_RESCUE_METH_SORT_SKIP=0
+ * sorts every group, as aarch64 does, in a run that sorts at all (rescue_run's record_narrow:
+ * pruning or --rescue-kmer). Order only: each result is keyed by regid. */
+static bool rescue_meth_sort_skip_enabled()
+{
+    static const bool on = rescue_env_on("BWA3_RESCUE_METH_SORT_SKIP");
+    return on;
+}
+#endif
+
 /* The largest filter K for this run (rescue_prune_params::from takes the largest valid K up to
  * this): BWA3_RESCUE_PRUNE_KMAX (clamped to [5, rescue_prune_scratch_kmax]), else 8 wherever a SIMD
  * filter runs (RESCUE_PRUNE_HAVE_SIMD; a build without one does not prune, so its 5 is moot). A
@@ -1881,8 +1893,20 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
              * here). The batch is not created here: one that does not exist yet has no plans. */
             const RescueBandBatch *pb = meth_band ? mmc->rescue_band[tid] : NULL;
             int64_t group_pcnt8 = 0, group_banded = 0;
+            /* On x86 a group in which _pre narrowed no window (every job kept its full window: the
+             * probe's size gate on long mates, the probe, or the filter's FULL) is scored in enqueue
+             * order, as an unpruned run scores it: the sort has nothing to group there, which is
+             * nearly every group on 150 bp EM-seq mates. aarch64 keeps the sort, and so does x86 at
+             * BWA3_RESCUE_METH_SORT_SKIP=0. Order only: each pair's result is keyed by regid
+             * (matesw_order). */
+#if defined(__aarch64__)
+            const bool group_sort = meth_sort;
+#else
+            const bool group_sort = meth_sort && (!rescue_meth_sort_skip_enabled()
+                                                  || ((mmc->rescue_meth_narrowed[tid] >> hyp) & 1u));
+#endif
             const int64_t group_pcnt =
-                matesw_order(seqPairArray, pcnt, hyp, meth_sort, pb != NULL && pb->has_plans(),
+                matesw_order(seqPairArray, pcnt, hyp, group_sort, pb != NULL && pb->has_plans(),
                              [pb](int regid) { return pb->banded(regid); }, scratch,
                              &group_pcnt8, &group_banded);
             scored += group_pcnt;
@@ -3543,6 +3567,8 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
     int64_t *wsize_pair = &(mmc->wsize[tid]);
     int64_t *wsize_buf_ref = &(mmc->wsize_buf_ref[tid*CACHE_LINE]);
     int64_t *wsize_buf_qer = &(mmc->wsize_buf_qer[tid*CACHE_LINE]);
+    /* A new batch: no window narrowed yet in either --meth group (mem_cache::rescue_meth_narrowed). */
+    if (pcnt == 0) mmc->rescue_meth_narrowed[tid] = 0;
     
     int64_t l_pac = bns->l_pac;
     int i, r, skip[4], rid = -1;
@@ -3677,6 +3703,10 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
              * mem_matesw_batch_post applies the same offset, so coords stay
              * consistent; narrow_ob (0 = full window) is recorded at enqueue. */
             int narrow_ob = 0;
+            /* The full window's length: a job counts as narrowed (for the x86 --meth group sort,
+             * below) only when --rescue-kmer or a hull left it shorter, not when either covered the
+             * whole window. */
+            const int64_t full_len = re - rb;
             if (opt->rescue_kmer) {
                 int collapse = 0;
                 if (opt->meth_mode) { int hyp = (mate_meth_ot ^ is_rev) & 1; collapse = hyp ? 1 : 2; }
@@ -3978,6 +4008,16 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                 if (record_narrow) {   /* record narrow offset and window length by regid for _post */
                     *matesw_narrow_slot(mmc, tid, pcnt) = { narrow_ob, (int32_t)(re - rb) };
                 }
+#if !defined(__aarch64__)   /* only x86's group sort reads it */
+                if (re - rb < full_len && opt->meth_mode) {
+                    /* Stored only when the bit is new, at most twice a batch: the per-tid bytes
+                     * share cache lines across threads. */
+                    const uint8_t bit = (uint8_t)(1u << (sp.meth_hyp & 1));
+                    if (!(mmc->rescue_meth_narrowed[tid] & bit)) mmc->rescue_meth_narrowed[tid] |= bit;
+                }
+#else
+                (void)full_len;
+#endif
                 if (rescue_band_enabled()) matesw_band(mmc, tid).commit(pcnt);
                 seqPairArray[pcnt++] = sp;
             }

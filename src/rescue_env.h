@@ -133,6 +133,10 @@
  *                                   except on top of converted-copy pruning (EM-seq); 3 as 1, and
  *                                   pass 1 on top of converted-copy pruning too; 2, or 4 and up,
  *                                   always; auto is 1 on aarch64 and 3 on x86
+ * BWA3_RESCUE_METH_SORT_SKIP  1     x86 --meth: score an OT / OB rescue group with no narrowed
+ *                                   window in enqueue order (0: length-sort every group, as
+ *                                   aarch64 does, in a run that sorts at all: pruning or
+ *                                   --rescue-kmer); aarch64 ignores it
  * BWA3_RESCUE_ROUND_JOBS     256   a paired-end SAM item's mate rescue runs in rounds of whole
  *                                   blocks; a round closes once it holds this many jobs (0: one
  *                                   round per item)

@@ -38,5 +38,6 @@
 | `BWA3_RESCUE_BAND_512` | `auto` | `src/rescue_band.cpp` | at the AVX-512BW tier, run a band group of 64 lanes iff 100 x its cells <= this x the two 32-lane groups' (0: always 32); auto 82, or 0 on Zen 4 (AMD family 0x19) |
 | `BWA3_RESCUE_BAND_P1_EXACT` | `1` | `src/rescue_band.cpp` | group pass-1 band lanes by exact band width (0: by width class, as pass 0) |
 | `BWA3_RESCUE_BAND_METH` | `auto` | `src/bwamem_pair.cpp` | --meth banding (the group's matrix): 0 never; 1 both passes except on top of converted-copy pruning (EM-seq); 3 as 1, and pass 1 on top of converted-copy pruning too; 2, or 4 and up, always; auto is 1 on aarch64 and 3 on x86 |
+| `BWA3_RESCUE_METH_SORT_SKIP` | `1` | `src/bwamem_pair.cpp` | x86 --meth: score an OT / OB rescue group with no narrowed window in enqueue order (0: length-sort every group, as aarch64 does, in a run that sorts at all: pruning or --rescue-kmer); aarch64 ignores it |
 | `BWA3_RESCUE_ROUND_JOBS` | `256` | `src/bwamem.cpp` | a paired-end SAM item's mate rescue runs in rounds of whole blocks; a round closes once it holds this many jobs (0: one round per item) |
 | `BWA3_RESCUE_ROUND_STATS` | `0` | `src/bwamem.cpp` | 1 prints the rescue-round counters at exit |

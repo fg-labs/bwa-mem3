@@ -519,6 +519,7 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
         w.mmc.wsize[l] = wsize;
         w.mmc.rescue_narrow[l] = NULL;   // grown on demand by mem_matesw_batch_pre
         w.mmc.rescue_narrow_cap[l] = 0;
+        w.mmc.rescue_meth_narrowed[l] = 0;
         w.mmc.rescue_skip_set[l] = NULL;     // grown on demand by mem_matesw_batch_pre
         w.mmc.rescue_skip_set_cap[l] = 0;
         w.mmc.rescue_band[l] = NULL;         // created on demand by mem_matesw_batch_pre
