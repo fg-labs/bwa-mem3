@@ -177,6 +177,35 @@ for end in pe se; do
         done
     done
 done
+# Single-end input with every cohort sliced: each slice is aligned and written
+# as a batch of its own (its own read arena, through mem_process_seqs and the
+# write step, which streams), so the output must equal the unsliced run's, and
+# each slice read must have its own stream_output line with its read count
+# (sam_armed sums slices into cohorts, which fits paired-end slices only).
+se_slices_streamed() { # <tag>
+    awk '/read_chunk:/ {
+             n = $0; sub(/.*nseq: /, "", n); n += 0
+             if (n > 0) expected[++nb] = n
+         }
+         /stream_output:/ {
+             actual[++ns] = $5
+             if ($3 < 0 || $3 > $5) bad = 1
+         }
+         END {
+             if (nb < 2 || ns != nb || bad) exit 1
+             for (i = 1; i <= nb; i++) if (expected[i] != actual[i]) exit 1
+         }' "so.$1.err" || fail "streaming $1: not one stream_output line per single-end slice, with its read count"
+}
+for sink in file stall; do
+    if [[ $sink == file ]]; then fx=fk; else fx=sk; fi
+    tag="se.slice.$sink"
+    so "$tag" "$sink" BWA_MEM3_COHORT_SLICE_ALL=1 -- -t 3 "$CHR22_FA" "$fx.r1.fq"
+    grep -q 'slicing every' "so.$tag.err" || fail "streaming $tag: the cohorts were not sliced"
+    [[ $(grep -c 'read_chunk: .*, slice: ' "so.$tag.err" || true) -gt 1 ]] \
+        || fail "streaming $tag: fewer than two single-end slices were read"
+    cmp -s "so.se.$fx.off.sam" "so.$tag.sam" || fail "streaming $tag (every single-end slice a batch) differs from off"
+    se_slices_streamed "$tag"
+done
 for sink in file stall; do
     if [[ $sink == file ]]; then fx=fk; else fx=sk; fi
     tag="pe.slice.$sink"

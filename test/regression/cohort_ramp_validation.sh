@@ -185,8 +185,11 @@ env_quiet BWA_MEM3_COHORT_RAMP_RATIO ""
 # a tiny input produce a second slice.
 #
 # Because that is easy to lose again, each extreme ratio ASSERTS it actually
-# sliced by requiring a partial-slice line in the log. A future change that stops
-# the ramp from slicing turns this into a failure rather than a silent pass.
+# sliced by requiring two sliced reads in the log (read_chunk lines carrying a
+# "slice:" request, which only a sliced read prints; the input is single-end,
+# whose slices are batches of their own and so carry no "(cohort slice)" tag).
+# A future change that stops the ramp from slicing turns this into a failure
+# rather than a silent pass.
 strip_pg() { grep -v '^@PG' "$1"; }
 
 baseline="$mdir/baseline.sam"
@@ -210,8 +213,8 @@ else
             echo "      must saturate the ramp, not abort the run"
             cat "$err" >&2
             fails=$((fails + 1))
-        elif ! grep -q '(cohort slice)' "$err"; then
-            echo "FAIL: '--cohort-ramp-ratio=$ratio' produced no partial slice, so the"
+        elif [[ $(grep 'read_chunk: .* slice: ' "$err" | grep -vc 'nseq: 0$' || true) -lt 2 ]]; then
+            echo "FAIL: '--cohort-ramp-ratio=$ratio' produced no second slice, so the"
             echo "      ramp multiplication never ran and this case proved nothing."
             echo "      See the BWA_MEM3_COHORT_SLICE_ALL note above."
             fails=$((fails + 1))

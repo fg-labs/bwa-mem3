@@ -2884,6 +2884,18 @@ jobs:
           CHR22_SIM_DIR=/tmp/chr22-sim-dense \
           PIXI_MANIFEST="$GITHUB_WORKSPACE/test/holodeck/pixi.toml" \
           bash test/regression/short_read_smoke.sh
+          # Single-end slices are aligned and written as batches of their own,
+          # each owning its read arena, which its write step frees. Realign the
+          # smoke fixture with every cohort sliced, at -t 4, under asan, so a
+          # slice arena freed twice or read after it is freed fails the job;
+          # the records must equal the unsliced run's above.
+          BWA_MEM3_COHORT_SLICE_ALL=1 "$GITHUB_WORKSPACE/bwa-mem3" mem -t 4 \
+            /tmp/chr22/chr22.fa /tmp/chr22-sim-dense/short_dense_var.fq \
+            > /tmp/chr22-sim-dense/se_sliced.sam 2> /tmp/chr22-sim-dense/se_sliced.err
+          grep -q 'slicing every' /tmp/chr22-sim-dense/se_sliced.err
+          [ "$(grep -c 'read_chunk: .*, slice: ' /tmp/chr22-sim-dense/se_sliced.err)" -gt 1 ]
+          cmp <(grep -v '^@PG' /tmp/chr22-sim-dense/short_dense_var.sam) \
+            <(grep -v '^@PG' /tmp/chr22-sim-dense/se_sliced.sam)
           # Re-run the header regression against the SAME asan binary. The
           # header writers size buffers from header text, and a one-byte
           # overrun there changes no output byte, so the non-asan run of this

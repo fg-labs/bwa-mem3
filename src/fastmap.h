@@ -163,10 +163,13 @@ typedef struct {
 	 * output is written. NULL when the chunk carried no reads (clean EOF). */
 	read_arena_t *read_arena;
 	prof_chunk_t prof;   /* stage_prof: per-chunk read/process/write timing (--profile) */
-	/* Set by the read step when this slice completes a pestat cohort (either it
-	 * reached task_size or the input ran out). Until then the process step
-	 * aligns the slice and returns an empty item, which the pipeline passes
-	 * through harmlessly -- returning NULL would retire the worker. */
+	/* Set by the read step when this item is a whole batch for the process
+	 * step: a slice that completes a pestat cohort (it reached task_size or
+	 * the input ran out), or any single-end slice, which is aligned and
+	 * written as a batch of its own. A paired-end slice that does not
+	 * complete its cohort leaves it 0: the process step aligns that slice and
+	 * returns an empty item, which the pipeline passes through harmlessly --
+	 * returning NULL would retire the worker. */
 	int cohort_complete;
 	/* [dedup-reads] read-memo pre-pass run by step 0 for this item (when
 	 * has_memo), consumed and freed by step 1. ktp_data_t is calloc'd, so an

@@ -1095,7 +1095,19 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          * only step 0 touches it: step 0 and step 1 run concurrently on different
          * items, and cohort_n belongs to step 1. Captured before the bookkeeping
          * below resets it. */
-        const int mid_cohort = (aux->cohort_slice > 0);
+        /* Single-end input: a slice of the ramp is a batch of its own. Nothing
+         * about a single-end read depends on which reads share its batch (there
+         * is no insert-size estimate to make from the whole cohort), so a slice
+         * need not wait for the rest: it goes through the process and write
+         * steps as a complete batch, on the path every later batch takes
+         * (mem_process_seqs, which for single-end builds and writes each work
+         * item's records as it is aligned). Held back as part of a cohort, its
+         * regions stayed in memory until the cohort's last slice had been
+         * aligned, which made the first cohort the run's memory peak. The ramp
+         * itself is unchanged: the same slices are read at the same sizes, and
+         * the reads reach the output in the same order. */
+        const int standalone = !(aux->opt->flag & MEM_F_PE);
+        const int mid_cohort = (aux->cohort_slice > 0) && !standalone;
         /* The input ran out during (or before) this read. Not set when the
          * input ends exactly where a read is satisfied: that read is full, and
          * EOF only shows on the next, empty read. For an unsliced cohort that
@@ -1103,14 +1115,21 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          * --bam=0, not streamed); a sliced cohort is flushed by an empty item,
          * which is marked. */
         ret->input_ended = (sz < slice_target) || (ret->seqs == NULL) || (ret->n_seqs == 0);
-        ret->cohort_complete = ret->input_ended || (aux->cohort_bases >= aux->task_size);
-        if (ret->cohort_complete) {
+        const int ramp_done = ret->input_ended || (aux->cohort_bases >= aux->task_size);
+        ret->cohort_complete = ramp_done || standalone;
+        if (ramp_done) {
             aux->cohort_bases = 0;
             aux->cohort_slice = 0;
             aux->ramp_prev_target = 0;
             aux->cohort_index++;
             /* This item carries the cohort's arena to the write stage, which
              * destroys it. Drop our reference so the NEXT cohort starts fresh. */
+            aux->cohort_arena = NULL;
+        } else if (standalone) {
+            /* A single-end slice: the ramp goes on (cohort_bases, cohort_slice
+             * and ramp_prev_target carry to the next read), but this item is a
+             * whole batch and owns its arena, which its write step destroys. */
+            aux->cohort_slice++;
             aux->cohort_arena = NULL;
         } else {
             aux->cohort_slice++;
@@ -1653,11 +1672,13 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                  *
                  * Deliberately NOT projected on the cohort's first slice, even
                  * though that is where the reallocs would be saved. On the first
-                 * slice "more is coming" is not yet known: a file that ends
-                 * exactly at the slice boundary returns sz == slice_target with
-                 * seqs != NULL, which fails every cohort_complete test, so the
-                 * slice looks mid-cohort and EOF only surfaces on the next read
-                 * as the empty flush item (see the memcpy guard below). Projecting
+                 * slice "more is coming" is not yet known: a paired-end file
+                 * that ends exactly at the slice boundary returns sz ==
+                 * slice_target with seqs != NULL, which fails every
+                 * cohort_complete test, so the slice looks mid-cohort and EOF
+                 * only surfaces on the next read as the empty flush item (see
+                 * the memcpy guard below). A single-end slice is a batch of its
+                 * own (cohort_complete), so it never accumulates here. Projecting
                  * there would reserve a whole task_size -- ~330 MB for what turns
                  * out to be one ~16 Mbase slice, strictly worse than the doubling
                  * this replaces. Waiting for cohort_n > 0 makes a second slice the

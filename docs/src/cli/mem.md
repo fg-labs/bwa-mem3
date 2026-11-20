@@ -77,6 +77,21 @@ point as before, with the same exit status. With the read-ahead:
   at or past that request), or a whole batch when cohort slicing is off (`-p`,
   `--cohort-slices 0`).
 
+The first batch is read as a ramp of growing slices so that alignment starts on
+the first slice while the rest is read. For paired-end input the slices are
+aligned as they arrive, but their records are built once the whole batch is in,
+because the insert-size estimate is made from the whole batch. Single-end input
+has no such step, so each slice is aligned and written as a batch of its own:
+its records leave as they are built, and its alignments are not held in memory
+until the batch is complete. The reads are the same and reach the output in the
+same order either way. One consequence for a run that fails: when a later slice
+of the first batch holds a malformed record (or a read or decode error), `mem`
+still exits with status 1, but for single-end input the records of the slices
+written before it can already be in the output. Before single-end slices were
+written as batches of their own, such a run left only the SAM header, as
+paired-end input still does
+([#864](https://github.com/fg-labs/bwa-mem3/pull/864)).
+
 Because the check runs earlier, which error appears first can differ from
 bwa-mem2 ([#645](https://github.com/fg-labs/bwa-mem3/pull/645)):
 
