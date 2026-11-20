@@ -1608,6 +1608,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3=./bwa-mem3 ./test/regression/repeat_chain_extension_window.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/seed_scratch_mixed_blocks.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/thp_check_smoke.sh
+	BWA_MEM3=./bwa-mem3 FIXTURES=./test/fixtures ./test/regression/bam_writer_fault_injection.sh
 	./test/help_prescan_test.sh --list-only
 	./test/regression/mem_cli_selftest.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_cli_basics.sh

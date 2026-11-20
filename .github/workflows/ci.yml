@@ -2309,6 +2309,15 @@ jobs:
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
           bash test/regression/input_fail_fast.sh
 
+      - name: BAM write and sync failures fail the run (injected faults)
+        # A write, periodic-sync or close-sync error of --bam output must exit
+        # non-zero with the writer's error, from the single-threaded and the
+        # multithreaded writer, as must a full disk.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+          bash test/regression/bam_writer_fault_injection.sh
+
       - name: First-slice input errors and warnings are reported as before the read-ahead
         # mem reads the first slice of a local or stdin input on a helper
         # thread while the index loads. Its reader warnings and a malformed
