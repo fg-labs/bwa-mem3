@@ -27,6 +27,12 @@
 #                         conversion matrix the parent was banded under, and
 #                         aborts on the mismatch
 #
+# The two lazy legs that leave score2 pending (default PE, -u) also run with
+# BWA3_RESCUE_LAZY_SCALAR=0 (every flush of pending score2 jobs through the
+# batched kernel) and at a value above any flush size (every flush one job at a
+# time through the scalar kernel); both must equal the eager output, and each
+# must have computed some score2, or its identity would be vacuous.
+#
 # Each comparison runs at -t 1 and -t 4, @PG excluded. The fixture is generated
 # (no committed test data): a 60 kb reference with a block present three times
 # and a 2 kb ALT haplotype of one of its regions (<idxbase>.alt), concordant FR
@@ -208,6 +214,14 @@ pending() {
     echo "$v"
 }
 
+# computed <err-file> -> lazy_score2 (pending values computed) from the [RESCUE_PRUNE] line
+computed() {
+    local v
+    v="$(sed -n 's/^\[RESCUE_PRUNE\] .*[[:space:]]lazy_score2=\([0-9][0-9]*\).*/\1/p' "$1" | tail -n 1)"
+    [ -n "$v" ] || fail "$1: no lazy_score2 counter on the [RESCUE_PRUNE] line"
+    echo "$v"
+}
+
 floor="$("$BIN" version 2>&1 | sed -n 's/^SIMD floor: \([a-z0-9]*\).*/\1/p' | head -1 || true)"
 [ -n "$floor" ] || fail "could not read the SIMD floor from \`$BIN version\`"
 host_tier=""
@@ -217,6 +231,8 @@ case "$floor" in sse41 | sse42 | avx | scalar) expect_lazy=0 ;; esac
 [ "$host_tier" = avx512bw ] && expect_lazy=0
 
 total=0
+total_batched=0
+total_scalar=0
 for t in 1 4; do
     for mode in plain alt altxb meth methband; do
         LEG_ENV=()
@@ -259,11 +275,29 @@ for t in 1 4; do
             meth | methband) [ "$pl" -eq 0 ] || fail "lazy score2 ran under --meth ($tag: lazy_pending=$pl)" ;;
         esac
         echo "PASS: lazy == eager score2 ($tag); lazy_pending=$pl"
+        case "$mode" in
+            plain | altxb)
+                for v in 0 1000000000; do
+                    run_leg "lazy$v.$tag" "$t" "$idx" "$f1" "$f2" "BWA3_RESCUE_LAZY_SCALAR=$v" "${opts[@]+"${opts[@]}"}"
+                    if ! cmp -s "eager.$tag.sam" "lazy$v.$tag.sam"; then
+                        echo "FAIL: lazy score2 at BWA3_RESCUE_LAZY_SCALAR=$v differs from eager score2 ($tag):" >&2
+                        diff "eager.$tag.sam" "lazy$v.$tag.sam" | head -20 >&2 || true
+                        exit 1
+                    fi
+                done
+                total_batched=$((total_batched + $(computed "lazy0.$tag.err")))
+                total_scalar=$((total_scalar + $(computed "lazy1000000000.$tag.err")))
+                echo "PASS: lazy score2 through the batched and through the scalar kernel == eager ($tag)"
+                ;;
+        esac
     done
 done
 if [ "$expect_lazy" -eq 1 ]; then
     [ "$total" -gt 0 ] || fail "no rescued region was left with score2 pending in the default legs -- the identity is vacuous"
     echo "PASS: default legs left $total rescued score2 values pending"
+    [ "$total_batched" -gt 0 ] && [ "$total_scalar" -gt 0 ] \
+        || fail "the BWA3_RESCUE_LAZY_SCALAR legs computed no pending score2 (batched $total_batched, scalar $total_scalar) -- their identity is vacuous"
+    echo "PASS: pending score2 values computed: $total_batched through the batched kernel, $total_scalar through the scalar kernel"
 else
     echo "SKIP: pending-score2 non-vacuity (floor=$floor, kswv tier=${host_tier:-unknown}: pass-0 banding off)"
 fi

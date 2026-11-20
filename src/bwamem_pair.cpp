@@ -2653,6 +2653,14 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     return n;
 }
 
+/* A flush of fewer pending score2 jobs than this is scored one job at a time (mem_pe_lazy_score2);
+ * BWA3_RESCUE_LAZY_SCALAR sets it, 0 runs every flush through kswv. */
+static int rescue_lazy_scalar_below()
+{
+    static const int v = rescue_env_int("BWA3_RESCUE_LAZY_SCALAR", 8);
+    return v;
+}
+
 /* pos[regid] = the index of regid's job in the staged pairs staged[0, pcnt), -1 if none: they are in
  * sort_classify's order (8-bit first), each with its regid. */
 static void mem_pe_lazy_pos_map(const SeqPair *staged, int64_t pcnt, std::vector<int32_t> &pos)
@@ -2670,10 +2678,30 @@ static void mem_pe_lazy_restore(const SeqPair &sp, const kswr_t &r, uint8_t *ref
     revseq(r.te + 1, ref + sp.idr);
 }
 
+/* score2 of restored staged job sp from ksw_align2's forward pass. Without KSW_XSTART it runs no
+ * reverse pass, so it leaves the staged bytes as they are. */
+static int mem_pe_lazy_s2_scalar(const mem_opt_t *opt, const SeqPair &sp, const kswr_t &r, uint8_t *ref,
+                                 uint8_t *qer)
+{
+    const kswr_t o = ksw_align2(sp.len2, qer + sp.idq, sp.len1, ref + sp.idr, 5, opt->mat, opt->o_del,
+                                opt->e_del, opt->o_ins, opt->e_ins, sp.h0 & ~KSW_XSTART, 0);
+    /* The banded pass 0 already gave this job's score, te and qe; the scalar kernel must agree. */
+    xassert(o.score == r.score && o.te == r.te && o.qe == r.qe,
+            "lazy score2: ksw_align2 disagrees with the banded result");
+    return o.score2;
+}
+
 /* score2 of the 8-bit rescue jobs rid[0, m) (regids of this chunk), as kswv pass 0 computes it on
  * the staged hull window: the value the eager banded path reproduces exactly. Pass 1 reversed the
  * prefixes [0, te] and [0, qe] of a job it ran on in place; reversing them again restores the staged
- * bytes (each regid once: rid is unique and none was restored before). */
+ * bytes (each regid once: rid is unique and none was restored before).
+ *
+ * A flush holds the pending reads of one round's redone pairs, usually a handful of jobs, and a
+ * kswv lane group costs the same whether it holds one job or all its lanes (16 to 64). So a flush
+ * below rescue_lazy_scalar_below() jobs runs each through ksw_align2's forward pass instead: the
+ * scalar kernel kswv reproduces field for field (score, te, qe, score2, te2), at about one lane's
+ * share of a group's work per job. Without KSW_XSTART it runs no reverse pass and leaves the
+ * staged bytes as they are. */
 static void mem_pe_lazy_score2(const mem_opt_t *opt, mem_cache *mmc, int tid, const kswr_t *aln,
                                int64_t pcnt, int32_t maxRefLen, int32_t maxQerLen, const int32_t *rid,
                                int m, int32_t *s2)
@@ -2692,6 +2720,10 @@ static void mem_pe_lazy_score2(const mem_opt_t *opt, mem_cache *mmc, int tid, co
         mem_pe_lazy_restore(sp, aln[rid[k]], ref, qer);
         sp.regid = k;
         sps[k] = sp;
+    }
+    if (m < rescue_lazy_scalar_below()) {
+        for (int k = 0; k < m; ++k) s2[k] = mem_pe_lazy_s2_scalar(opt, sps[k], aln[rid[k]], ref, qer);
+        return;
     }
     kswr_t *out = (kswr_t *) _mm_malloc(((size_t)m + SIMD_WIDTH8) * sizeof(kswr_t), 64);
     xassert(out != NULL, "out of memory: lazy score2");
