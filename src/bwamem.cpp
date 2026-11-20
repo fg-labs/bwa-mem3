@@ -2940,10 +2940,7 @@ void mem_flt_chained_seeds(const mem_opt_t *opt, const bntseq_t *bns, const uint
                 meth_qbuf = meth_qbuf_new;
             }
             const char *os = seq_[c->seqid].meth_orig_seq;
-            for (int q = 0; q < l_query; ++q) {
-                unsigned char ch = (unsigned char) os[q];
-                meth_qbuf[q] = nst_nt4_decode(ch, 4);
-            }
+            if (l_query > 0) nst_nt4_decode4_copy(meth_qbuf, (const unsigned char *) os, (size_t) l_query);
             query = meth_qbuf;
             /* D3 (--meth, fix): strand-adjusted hypothesis — this chain's seeds
              * are single-strand; a reverse chain (seeds[0].rbeg >= l_pac) extends
@@ -5193,10 +5190,7 @@ int mem_kernel2_core(FMI_search *fmi,
                 xassert(dd_qbuf != NULL, "out of memory: dd_qbuf");
             }
             const char *os = seq_[l].meth_orig_seq;
-            for (int q = 0; q < l_query; ++q) {
-                unsigned char ch = (unsigned char) os[q];
-                dd_qbuf[q] = nst_nt4_decode(ch, 4);
-            }
+            if (l_query > 0) nst_nt4_decode4_copy(dd_qbuf, (const unsigned char *) os, (size_t) l_query);
             dd_query = dd_qbuf;
             /* per-read STRAND-ADJUSTED hypothesis (see meth_strand_hyp); take the
              * first alnreg's (dedup-patch shares one matrix across the read). */
@@ -11032,10 +11026,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
             meth_qbuf = meth_qbuf_new;
         }
         const char *os = seq_[l].meth_orig_seq;
-        for (int i = 0; i < lq; ++i) {
-            unsigned char c = (unsigned char) os[i];
-            meth_qbuf[i] = nst_nt4_decode(c, 4);
-        }
+        if (lq > 0) nst_nt4_decode4_copy(meth_qbuf, (const unsigned char *) os, (size_t) lq);
         return meth_qbuf;
     };
 

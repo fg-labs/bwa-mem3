@@ -3509,10 +3509,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
     if (ms_orig != NULL) {
         ms2 = (uint8_t*) malloc(l_ms);
         xassert(ms2 != NULL, "out of memory: ms2");
-        for (int k = 0; k < l_ms; ++k) {
-            unsigned char c = (unsigned char) ms_orig[k];
-            ms2[k] = nst_nt4_decode(c, 4);
-        }
+        if (l_ms > 0) nst_nt4_decode4_copy(ms2, (const unsigned char *) ms_orig, (size_t) l_ms);
         ms = ms2;
     }
 
@@ -3975,10 +3972,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     if (ms_orig != NULL) {
         ms2 = (uint8_t*) malloc(l_ms);
         xassert(ms2 != NULL, "out of memory: ms2");
-        for (int k = 0; k < l_ms; ++k) {
-            unsigned char c = (unsigned char) ms_orig[k];
-            ms2[k] = nst_nt4_decode(c, 4);
-        }
+        if (l_ms > 0) nst_nt4_decode4_copy(ms2, (const unsigned char *) ms_orig, (size_t) l_ms);
         ms = ms2;
     }
 

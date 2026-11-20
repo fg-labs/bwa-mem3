@@ -106,23 +106,25 @@ static inline unsigned char nst_nt4_decode(unsigned char c, unsigned char limit)
     return c < limit ? c : nst_nt4_table[c];
 }
 
-/* nst_nt4_decode(c, 4) over the n bytes at s, in place. The table maps only
- * A/C/G/T of either case to 0..3 and every other byte to 4, so the code is
- * computed from compares instead of a table read per base: clearing bit 5
- * folds a lowercase letter onto its uppercase one and moves no other byte
- * onto A, C, G or T. A loop of compares and selects is vector code; a loop of
- * table reads is not. A byte below 4 passes through, as in nst_nt4_decode. */
+/* nst_nt4_decode(c, 4) from compares instead of a table read: the table maps
+ * only A/C/G/T of either case to 0..3 and every other byte to 4, and clearing
+ * bit 5 folds a lowercase letter onto its uppercase one and moves no other
+ * byte onto A, C, G or T. A byte below 4 passes through, as in
+ * nst_nt4_decode. A loop of these compares and selects is vector code; a loop
+ * of table reads is not. */
+static inline unsigned char nst_nt4_code4(unsigned char c) {
+    const unsigned char u = (unsigned char)(c & 0xDF);
+    unsigned char r = 4;
+    r = u == 'A' ? 0 : r;
+    r = u == 'C' ? 1 : r;
+    r = u == 'G' ? 2 : r;
+    r = u == 'T' ? 3 : r;
+    return c < 4 ? c : r;
+}
+
+/* nst_nt4_decode(c, 4) over the n bytes at s, in place (nst_nt4_code4). */
 static inline void nst_nt4_decode4_inplace(unsigned char *s, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        const unsigned char c = s[i];
-        const unsigned char u = (unsigned char)(c & 0xDF);
-        unsigned char r = 4;
-        r = u == 'A' ? 0 : r;
-        r = u == 'C' ? 1 : r;
-        r = u == 'G' ? 2 : r;
-        r = u == 'T' ? 3 : r;
-        s[i] = c < 4 ? c : r;
-    }
+    for (size_t i = 0; i < n; ++i) s[i] = nst_nt4_code4(s[i]);
 }
 
 /* 2-bit pac primitives — published so callers in other TUs (e.g. the
@@ -140,6 +142,12 @@ static inline void nst_nt4_decode4_inplace(unsigned char *s, size_t n) {
 #ifndef _set_pac
 #define _set_pac(pac, l, c) ((pac)[(l) >> 2] |= (uint8_t)((c) << ((~(l) & 3) << 1)))
 #endif
+
+/* dst[i] = nst_nt4_decode(src[i], 4) for the n bytes at src (nst_nt4_code4);
+ * dst and src must not overlap. */
+static inline void nst_nt4_decode4_copy(unsigned char *__restrict dst, const unsigned char *__restrict src, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = nst_nt4_code4(src[i]);
+}
 
 #ifdef __cplusplus
 extern "C" {
