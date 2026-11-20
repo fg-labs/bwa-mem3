@@ -214,6 +214,52 @@ for sink in file stall; do
     cmp -s "so.pe.$fx.off.sam" "so.$tag.sam" || fail "streaming $tag (every cohort sliced) differs from off"
     sam_armed "$tag"
 done
+# Read-ahead bound (BWA_MEM3_READ_AHEAD): the read step runs one batch ahead of
+# the process step for paired-end input and two for single-end; the variable
+# sets either. Only when a read starts differs, so the output must be the
+# same: each end with the setting that is not its default, over all of fk (8
+# and 4 batches), at -t 3 and 4 (three pipeline threads, the only depth the
+# bound changes), and paired with every cohort sliced. A value other than 1 or
+# 2 is reported, naming the default it keeps. Output equality holds at any
+# depth, so each run is at -v 4, which reports the depth in effect: the
+# default (sk, unset), the override and the kept default must each be it.
+ra_depth() { sed -n 's/^\[0000\] read_ahead: //p' "so.$1.err"; }
+for end in pe se; do
+    set_in fk "$end"
+    other=2 dflt=1
+    [[ $end == se ]] && other=1 dflt=2
+    set_in sk "$end"
+    so "$end.ra.def" file -- -v 4 -t 3 "$CHR22_FA" "${in[@]}"
+    [[ $(ra_depth "$end.ra.def") == "$dflt" ]] \
+        || fail "read-ahead $end: the default depth is '$(ra_depth "$end.ra.def")', expected $dflt"
+    set_in fk "$end"
+    for t in 3 4; do
+        so "$end.ra.t$t" file BWA_MEM3_READ_AHEAD="$other" -- -v 4 -t "$t" "$CHR22_FA" "${in[@]}"
+        cmp -s "so.$end.t$t.file.sam" "so.$end.ra.t$t.sam" \
+            || fail "read-ahead $end -t $t: BWA_MEM3_READ_AHEAD=$other differs from the default"
+        [[ $(grep -c 'BWA_MEM3_READ_AHEAD' "so.$end.ra.t$t.err" || true) -eq 0 ]] \
+            || fail "read-ahead $end -t $t: BWA_MEM3_READ_AHEAD=$other was reported as invalid"
+        [[ $(ra_depth "$end.ra.t$t") == "$other" ]] \
+            || fail "read-ahead $end -t $t: BWA_MEM3_READ_AHEAD=$other ran at depth '$(ra_depth "$end.ra.t$t")'"
+    done
+done
+so pe.ra.slice file BWA_MEM3_READ_AHEAD=2 BWA_MEM3_COHORT_SLICE_ALL=1 -- -v 4 -t 3 "$CHR22_FA" fk.r1.fq fk.r2.fq
+cmp -s so.pe.slice.file.sam so.pe.ra.slice.sam \
+    || fail "read-ahead (every cohort sliced): BWA_MEM3_READ_AHEAD=2 differs from the default"
+grep -q 'slicing every' so.pe.ra.slice.err || fail "read-ahead (every cohort sliced): the cohorts were not sliced"
+[[ $(ra_depth pe.ra.slice) == 2 ]] \
+    || fail "read-ahead (every cohort sliced): BWA_MEM3_READ_AHEAD=2 ran at depth '$(ra_depth pe.ra.slice)'"
+for v in 0 3 two; do
+    so "pe.ra.bad" file BWA_MEM3_READ_AHEAD="$v" -- -v 4 -t 3 "$CHR22_FA" sk.r1.fq sk.r2.fq
+    grep -q "WARNING: BWA_MEM3_READ_AHEAD='$v' is not 1 or 2; ignoring it and using 1" so.pe.ra.bad.err \
+        || fail "read-ahead: BWA_MEM3_READ_AHEAD=$v was not reported on stderr (paired)"
+    [[ $(ra_depth pe.ra.bad) == 1 ]] || fail "read-ahead: BWA_MEM3_READ_AHEAD=$v did not keep depth 1 (paired)"
+done
+so "se.ra.bad" file BWA_MEM3_READ_AHEAD=0 -- -v 4 -t 3 "$CHR22_FA" sk.r1.fq
+grep -q "WARNING: BWA_MEM3_READ_AHEAD='0' is not 1 or 2; ignoring it and using 2" so.se.ra.bad.err \
+    || fail "read-ahead: BWA_MEM3_READ_AHEAD=0 was not reported on stderr (single-end)"
+[[ $(ra_depth se.ra.bad) == 2 ]] || fail "read-ahead: BWA_MEM3_READ_AHEAD=0 did not keep depth 2 (single-end)"
+echo "PASS: BWA_MEM3_READ_AHEAD: the other setting == the default (paired, single-end, sliced cohorts); invalid values reported"
 # --bam=0 streams the LAST batch only (the one whose read hit end of input);
 # earlier batches, every batch at --bam>=1 and every batch at -t 1 are
 # written by the write step alone. The hard gate is the BAM file: streaming on

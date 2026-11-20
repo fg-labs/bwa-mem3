@@ -53,12 +53,14 @@ typedef struct {
 	worker_t *w;
 	mem_opt_t *opt;
 	int i;
+	int running;	/* inside kt_pipeline() for `step` (guarded by ktp_t.mutex) */
 } ktp_worker_t;
 
 typedef struct ktp_t {
 	void *shared;
 	int64_t index;
 	int n_workers, n_steps;
+	int read_ahead;	/* items a read may run ahead of the process step (1 or 2) */
 	ktp_worker_t *workers;
 	pthread_mutex_t mutex;
 	pthread_cond_t cv;

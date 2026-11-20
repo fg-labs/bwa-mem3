@@ -663,6 +663,38 @@ The Zen 5 timings were taken before PR #588 raised the Zen 5 lockstep widths to
 output identity was re-checked after #588, but the Zen 5 gain was not re-measured
 at 32/32.
 
+## One batch of read-ahead for paired-end input
+
+`mem` runs three pipeline threads when it has more than two worker threads:
+they take turns reading a batch, aligning it and writing it. With all three
+busy, one batch was being aligned, a second had been read and was waiting for
+the align step, and a third was being read behind it, so three batches of reads
+were in memory. For paired-end input the third buys nothing: a batch takes
+several times longer to align than to read, and the second is already waiting.
+The reader now starts the next paired-end batch only once the waiting batch
+has entered the align step, which still overlaps every read with a batch's
+compute and keeps one batch of reads fewer in memory. Single-end input keeps
+the second batch of read-ahead: a single-end batch aligns in about the time it
+takes to read one from compressed input, and the extra batch absorbs the
+reader's variation. The same reads go through the same steps in the same order,
+so output is unchanged; `test/regression/thread_determinism.sh` compares the
+two settings for both kinds of input.
+
+Measured against the previous read-ahead at 16 threads on hg38 with 5M
+paired-end reads (`-K 100000000`, clang 19): peak RSS 0.14 GB lower on
+Graviton 4 (arm64, NEON tier) and 0.20 GB lower on Zen 4 (x86-64, AVX-512BW
+tier), CPU and wall time unchanged within noise. With the bound applied to
+single-end input as well, single-end wall time rose 1.3% on Graviton 4, which is
+why it is not. Far above 16 threads the bound costs some wall time: on a 96-core
+Graviton 4 (arm64, NEON tier; the same paired-end reads as
+BGZF, decoded on one thread), `BWA_MEM3_READ_AHEAD=2` ran 0.8% faster at
+`-t 64` and 0.6% faster at `-t 96` for 0.02–0.05 GB more peak RSS, and was
+neutral at `-t 32`.
+
+| Variable | Effect |
+|---|---|
+| `BWA_MEM3_READ_AHEAD=1\|2` | Batches the reader may run ahead of the align step: `1` reads one batch ahead, `2` lets a second batch be read behind it. The default is `1` for paired-end input and `2` for single-end. Digits only (`01` is `1`); any other non-empty value is reported on stderr (`WARNING: BWA_MEM3_READ_AHEAD='…' is not 1 or 2; ignoring it and using N`, N the default) and the default kept. Output is the same either way. |
+
 ## Huge pages for the shared-memory index ([PR #657](https://github.com/fg-labs/bwa-mem3/pull/657))
 
 On Linux, an index loaded from disk is advised `MADV_HUGEPAGE`, so the FM-index

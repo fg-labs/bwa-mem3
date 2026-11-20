@@ -1932,6 +1932,32 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
     return 0;
 }
 
+/* How many items the read step may run ahead of the process step: 1, the item
+ * that is read while the one before it is aligned, or 2, a second item read
+ * behind that one, which keeps one more batch of reads in memory.
+ *
+ * The default is 1 for paired-end input and 2 for single-end. A paired-end
+ * batch takes several times longer to align than to read, so the second
+ * batch of read-ahead never shortens a run and only holds memory. A
+ * single-end batch aligns in about the time it takes to read one from
+ * compressed input, and there the second batch absorbs the reader's
+ * variation: without it single-end wall time rose 1.3% on Graviton 4.
+ *
+ * BWA_MEM3_READ_AHEAD=1|2 overrides the default for either (digits only,
+ * bwa3_env_int_strict, so "01" is 1); any other non-empty value is reported
+ * on stderr and the default kept. Output is the same either way:
+ * the same reads go through the same steps in the same order; only when a
+ * read starts changes. */
+static int ktp_read_ahead(int paired)
+{
+    const int dflt = paired ? 1 : 2;
+    const char *e = getenv("BWA_MEM3_READ_AHEAD");
+    bool bad = false;
+    const int v = (int)bwa3_env_int_strict(e, 1, 2, dflt, &bad);
+    if (bad) fprintf(stderr, "WARNING: BWA_MEM3_READ_AHEAD='%s' is not 1 or 2; ignoring it and using %d\n", e, dflt);
+    return v;
+}
+
 static void *ktp_worker(void *data)
 {
     ktp_worker_t *w = (ktp_worker_t*) data;
@@ -1950,8 +1976,31 @@ static void *ktp_worker(void *data)
                 if (p->workers[i].step <= w->step && p->workers[i].index < w->index)
                     break;
             }
+            /* Read-ahead bound (ktp_read_ahead): with three workers, one item
+             * can be in the process step, a second read and waiting for it,
+             * and a third being read behind that, so three batches of reads
+             * are resident. At read_ahead 1 (the paired-end default) the next
+             * read does not start
+             * while an item that has been read is still waiting for the
+             * process step. That item starts as soon as the step is free,
+             * and the read then overlaps its compute as before; only the
+             * second batch of read-ahead goes. The waiting item has the
+             * smaller index, so it never waits on this worker. */
+            if (i == p->n_workers && w->step == 0 && p->read_ahead < 2) {
+                for (i = 0; i < p->n_workers; ++i) {
+                    if (w == &p->workers[i]) continue;
+                    if (p->workers[i].step == 1 && !p->workers[i].running)
+                        break;
+                }
+            }
             if (i == p->n_workers) break; // no workers with smaller indices are doing w->step or the previous steps
             pthread_ret = pthread_cond_wait(&p->cv, &p->mutex);
+            assert(pthread_ret == 0);
+        }
+        w->running = 1;
+        /* A worker holding back its read waits for exactly this. */
+        if (w->step == 1 && p->read_ahead < 2) {
+            pthread_ret = pthread_cond_broadcast(&p->cv);
             assert(pthread_ret == 0);
         }
         pthread_ret = pthread_mutex_unlock(&p->mutex);
@@ -1964,6 +2013,7 @@ static void *ktp_worker(void *data)
         // update step and let other workers know
         pthread_ret = pthread_mutex_lock(&p->mutex);
         assert(pthread_ret == 0);
+        w->running = 0;
         w->step = w->step == p->n_steps - 1 || w->data? (w->step + 1) % p->n_steps : p->n_steps;
 
         if (w->step == 0) w->index = p->index++;
@@ -2094,6 +2144,13 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
     // w.memSize = nreads;
 
     aux_.n_workers = p_nt;
+    /* The inputs are open by now (the read-ahead thread or main_mem opened
+     * them), so MEM_F_PE says whether the input is paired. */
+    aux_.read_ahead = ktp_read_ahead((opt->flag & MEM_F_PE) != 0);
+    /* -v 4 only, like cohort_reserve: lets a test tell which read-ahead bound
+     * is in effect, which the output and the default stderr never show. */
+    if (bwa_verbose >= 4)
+        fprintf(stderr, "[0000] read_ahead: %d\n", aux_.read_ahead);
     aux_.n_steps = n_steps;
     aux_.shared = aux;
     aux_.index = 0;
@@ -2108,7 +2165,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
 
     for (int i = 0; i < p_nt; ++i) {
         ktp_worker_t *wr = &aux_.workers[i];
-        wr->step = 0; wr->pl = &aux_; wr->data = 0;
+        wr->step = 0; wr->pl = &aux_; wr->data = 0; wr->running = 0;
         wr->index = aux_.index++;
         wr->i = i;
         wr->opt = opt;
