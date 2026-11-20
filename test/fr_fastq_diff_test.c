@@ -274,6 +274,40 @@ int main(void)
 
     free(big);
 
+    /* Name-split sweep: the name ends at the first isspace() byte, found a
+     * word at a time. Every name length around the 8-byte word, every kind of
+     * terminator, and a byte the word test marks but isspace() rejects (a
+     * control byte, DEL's neighbours, a top-bit byte) at every position of
+     * the name. */
+    {
+        static const char TERMS[] = { ' ', '\t', '\v', '\f', '\r', '\n' };
+        static const unsigned char ODD[] = { 0x01, 0x08, 0x0e, 0x1f, 0x21, 0x7f, 0x80, 0x85, 0xa0, 0xff };
+        size_t scap = 1u << 20, sn = 0;
+        char *sw = (char *)malloc(scap);
+        assert(sw != NULL);
+        for (int len = 1; len <= 26; len++)
+            for (size_t t = 0; t < sizeof TERMS; t++)
+                for (size_t o = 0; o <= sizeof ODD; o++)
+                    for (int at = 0; at < (o < sizeof ODD ? len : 1); at++) {
+                        assert(sn + (size_t)len + 64 < scap);
+                        sw[sn++] = '@';
+                        for (int j = 0; j < len; j++) sw[sn++] = (char)('a' + j);
+                        if (o < sizeof ODD) sw[sn - (size_t)len + (size_t)at] = (char)ODD[o];
+                        sw[sn++] = TERMS[t];
+                        if (TERMS[t] != '\n') { memcpy(sw + sn, "cm x\n", 5); sn += 5; }
+                        memcpy(sw + sn, "ACGT\n+\nIIII\n", 12); sn += 12;
+                    }
+        const long sbufs[] = { 0, 7, 64 };
+        for (size_t bi = 0; bi < sizeof(sbufs) / sizeof(sbufs[0]); bi++) {
+            char val[32];
+            if (sbufs[bi] == 0) unsetenv("FR_FASTQ_TEST_BUFSZ");
+            else { snprintf(val, sizeof val, "%ld", sbufs[bi]); setenv("FR_FASTQ_TEST_BUFSZ", val, 1); }
+            fprintf(stderr, "--- name split @ buffer %s ---\n", sbufs[bi] ? val : "default");
+            run_case("name-split sweep", sw, sn);
+        }
+        free(sw);
+    }
+
     /* Deterministic fuzz: many randomly-sized records, diffed at the default
      * buffer and a couple of tiny ones so field-length boundaries land at every
      * offset relative to a refill. */
