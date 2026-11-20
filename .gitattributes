@@ -5,3 +5,6 @@
 
 # Mark mdbook --help auto-captured snippets as generated so PR diffs collapse them.
 docs/_generated/** linguist-generated=true
+
+# Committed PGO profiles (clang .profdata) are binary.
+pgo/*.profdata binary

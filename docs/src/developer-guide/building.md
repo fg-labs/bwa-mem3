@@ -155,7 +155,7 @@ The binary shrinks from 8.7 MB to 7.9 MB on arm64 and from 9.1 MB to 8.1 MB on x
 
 The gain comes from cross-file inlining of the glue around the SIMD kernels (seeding, chaining, the extension driver, paired-end post-processing); the kernels themselves are single translation units and do not change. On x86 the per-tier kernel objects keep their own ISA: the inliner does not move a function into a caller compiled for a narrower ISA, and a scan of the linked binaries for AVX-512 instructions finds them in the same functions with and without LTO. The cost is build time: the full-LTO link of `bwa-mem3` is single-threaded and adds about 15-20 s to a clean `-j16` build (ThinLTO: 2.5-6 s). For a faster edit-compile loop, build with `LTO=thin` or `LTO=off`.
 
-The older `lto-build` target is still available for GCC LTO and single-ISA cross-builds; it turns the default LTO off for its own build:
+The older `lto-build` target is still available for GCC LTO and single-ISA cross-builds; it turns the default LTO and the committed PGO profile off for its own build, so it measures its LTO alone:
 
 ```bash
 make lto-build                                 # builds bwa-mem3.lto (native arch)
