@@ -3727,6 +3727,18 @@ chain_add_seed(ChainFlat &cf, const mem_opt_t *opt, int64_t l_pac,
 static_assert(CHAIN_RID_PREFETCH_AHEAD >= 1,
               "CHAIN_RID_PREFETCH_AHEAD must look at least one hit ahead");
 
+/* A thread's SA-coordinate buffer for mem_chain_seeds: cap elements at p,
+ * grown by that function and freed when the thread exits. */
+struct sa_coord_scratch_t {
+    int64_t *p = NULL;
+    int64_t  cap = 0;
+    sa_coord_scratch_t() {}
+    ~sa_coord_scratch_t() { if (p != NULL) _mm_free(p); }
+    sa_coord_scratch_t(const sa_coord_scratch_t &) = delete;
+    sa_coord_scratch_t &operator=(const sa_coord_scratch_t &) = delete;
+};
+static thread_local sa_coord_scratch_t t_sa_coord;
+
 /** NEW ONE **/
 void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                      const bntseq_t *bns,
@@ -3759,13 +3771,30 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     /* CHN-12: the per-read `int num[nseq]` counter (zeroed each batch, incremented
      * once per opened chain via a stack-passed pointer) was never read anywhere --
      * pure dead work. Removed along with chain_add_one_seed's num_seqid parameter. */
+    /* sa_coord is this thread's own buffer, kept from one work item to the
+     * next (sa_coord_scratch_t). It used to be allocated and freed per call:
+     * 24 MB at the default -c, of which a call touches a small part, so with
+     * 16 threads taking and returning such blocks the allocator handed out a
+     * different range each time and the pages touched in each stayed
+     * resident. Its contents are dead on entry (every element read is written
+     * first in this call), and capacity never reaches the output, so reusing
+     * a buffer a previous call grew changes nothing but where the data sits. */
     int smem_buf_size = 6000;
-    int64_t *sa_coord = (int64_t *) _mm_malloc(sizeof(int64_t) * opt->max_occ * smem_buf_size, 64);
+    if (t_sa_coord.p == NULL || t_sa_coord.cap < (int64_t)opt->max_occ * smem_buf_size) {
+        _mm_free(t_sa_coord.p);
+        t_sa_coord.p = (int64_t *) _mm_malloc(sizeof(int64_t) * opt->max_occ * smem_buf_size, 64);
+        xassert(t_sa_coord.p != NULL, "out of memory: sa_coord");
+        t_sa_coord.cap = (int64_t)opt->max_occ * smem_buf_size;
+    } else if (opt->max_occ > 0) {
+        /* A buffer an earlier call grew: start from the SMEM count it holds. */
+        smem_buf_size = (int)std::min<int64_t>(t_sa_coord.cap / opt->max_occ, INT_MAX / 2);
+    }
+    int64_t *sa_coord = t_sa_coord.p;
     int64_t seedBufCount = 0;
 
     /* Seed-order refactor (Phase A buffer, Spec S4): one fully-resolved seed per
      * SA hit, sized by RESOLVED-seed count (the prefetch ceiling), NOT SMEM count.
-     * Persisted across reads in this call and freed at function end with sa_coord. */
+     * Persisted across reads in this call and freed at function end. */
     seed_rec_t *recs = NULL;
     int64_t recs_cap = 0;
 
@@ -3845,7 +3874,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     int64_t mypos = 0;          /* cursor into sa_coord, relative to chunk start */
     int64_t sa_n = 0;           /* decoded entries in sa_coord (prefetch bound) */
     int64_t chunk_end = 0;      /* exclusive SMEM index resolved so far */
-    int64_t sa_cap = (int64_t)opt->max_occ * smem_buf_size;   /* sa_coord elements */
+    int64_t sa_cap = t_sa_coord.cap;   /* sa_coord elements */
 
     uint64_t tim = __rdtsc();
     /* Guard on `smem_ptr < num_smem` (unconsumed SMEMs remain), NOT the legacy
@@ -3919,6 +3948,8 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                                                (int64_t)opt->max_occ * smem_buf_size,
                                                sizeof(int64_t));
             xassert(sa_coord != NULL, "out of memory: sa_coord");
+            t_sa_coord.p = sa_coord;
+            t_sa_coord.cap = (int64_t)opt->max_occ * smem_buf_size;
         }
 
         /* Phase A buffer (Spec S4): resolved-seed records for the reorder path.
@@ -3986,6 +4017,8 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                     sa_coord = (int64_t *) _mm_realloc(sa_coord, sa_cap, need, sizeof(int64_t));
                     xassert(sa_coord != NULL, "out of memory: sa_coord");
                     sa_cap = need;
+                    t_sa_coord.p = sa_coord;
+                    t_sa_coord.cap = need;
                 }
                 uint64_t tim_sa = __rdtsc();
                 fmi->get_sa_entries_prefetch(&matchArray[smem_ptr], sa_coord, &cnt_,
@@ -4158,7 +4191,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     } // iterations over input reads
     tprof[MEM_SA_BLOCK][tid] += __rdtsc() - tim;
 
-    _mm_free(sa_coord);
+    /* sa_coord stays with the thread (t_sa_coord). */
     free(recs);
 }
 
@@ -9068,6 +9101,17 @@ static inline void stage_seed_extension(
     (void)flag; (void)pr;   /* dead scratch retained verbatim from the inline body */
 }
 
+/* A thread's seed-order buffer for mem_chain2aln_across_reads_V2: cap elements
+ * at p, grown by that function and freed when the thread exits. */
+struct seed_order_scratch_t {
+    uint32_t *p = NULL;
+    size_t    cap = 0;
+    seed_order_scratch_t() {}
+    ~seed_order_scratch_t() { free(p); }
+    seed_order_scratch_t(const seed_order_scratch_t &) = delete;
+    seed_order_scratch_t &operator=(const seed_order_scratch_t &) = delete;
+};
+
 void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                                    const uint8_t *pac, bseq1_t *seq_, int nseq,
                                    mem_chain_v* chain_ar, mem_alnreg_v *av_v,
@@ -9215,8 +9259,21 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 #else
     const int seeds_per_read_eff = SEEDS_PER_READ;
 #endif
-    uint32_t *srtgg = (uint32_t*) malloc(nseq * seeds_per_read_eff * fac * sizeof(uint32_t));
-    xassert(srtgg != NULL, "out of memory: srtgg");
+    /* srtgg is this thread's own buffer, kept from one work item to the next
+     * (seed_order_scratch_t), for the reason given at sa_coord in
+     * mem_chain_seeds: it was a multi-megabyte block allocated and freed per
+     * call. Every element read below is written first in this call. */
+    static thread_local seed_order_scratch_t t_srtgg;
+    {
+        const size_t want = (size_t) nseq * seeds_per_read_eff * fac;
+        if (t_srtgg.p == NULL || t_srtgg.cap < want) {
+            free(t_srtgg.p);
+            t_srtgg.p = (uint32_t *) malloc(want * sizeof(uint32_t));
+            xassert(t_srtgg.p != NULL, "out of memory: srtgg");
+            t_srtgg.cap = want;
+        }
+    }
+    uint32_t *srtgg = t_srtgg.p;
 
     int spos = 0;
 
@@ -9511,11 +9568,18 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                 do {
                     fac <<= 1;
                 } while ((spos + c->n) > seeds_per_read_eff * fac * nseq);
-                uint32_t *srtgg_new = (uint32_t *) realloc(srtgg, nseq * seeds_per_read_eff * fac * sizeof(uint32_t));
-                // realloc may move the block; use srtgg directly everywhere (no
-                // aliasing local pointer to go stale). Fail closed on OOM.
-                xassert(srtgg_new != NULL, "out of memory: srtgg");
-                srtgg = srtgg_new;
+                // The thread's buffer may already be that large (an earlier
+                // work item grew it); only then is there nothing to move.
+                const size_t want = (size_t) nseq * seeds_per_read_eff * fac;
+                if (want > t_srtgg.cap) {
+                    uint32_t *srtgg_new = (uint32_t *) realloc(srtgg, want * sizeof(uint32_t));
+                    // realloc may move the block; use srtgg directly everywhere (no
+                    // aliasing local pointer to go stale). Fail closed on OOM.
+                    xassert(srtgg_new != NULL, "out of memory: srtgg");
+                    srtgg = srtgg_new;
+                    t_srtgg.p = srtgg;
+                    t_srtgg.cap = want;
+                }
             }
 
             for (int i = 0; i < c->n; ++i)
@@ -10754,7 +10818,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
             xassert(again < 0, "staged extension: Pass 3 paused on a read with nothing deferred left");
         }
     }
-    free(srtgg);
+    /* srtgg stays with the thread (t_srtgg). */
     free(srt);
     free(meth_qbuf);  /* D3 (--meth, PR-4): original-read 2-bit scratch; NULL outside --meth */
     // tprof[MEM_ALN2_DOWN][tid] += __rdtsc() - tim;
