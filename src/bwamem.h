@@ -1085,7 +1085,7 @@ void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArray,
                      int &numPairs1, int score_a, int w, int zdrop);
 /* The 16-bit kernel's pair order, chosen per call: len1-major (len2 ties) when strictly more
  * than half of the pairs have len1 < len2, else len2-major (len1 ties); sortPairsLen16 applies
- * it as two stable counting sorts (hist: MAX_SEQ_LEN16 + 1 slots; tempArray: count slots, not
+ * it as the order of two stable counting sorts (hist: MAX_SEQ_LEN16 + 1 slots; tempArray: count slots, not
  * overlapping pairArray). `diverted` keys len1 as max(len1, len2), the diverted 8-bit call's
  * key. Exposed for test/unit/test_bsw16_pair_order.cpp; see bwamem.cpp. */
 bool bsw16_len1_major_order(const SeqPair *pairArray, int32_t count);

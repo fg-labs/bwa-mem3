@@ -7730,33 +7730,16 @@ static inline int32_t pair_sort_key(const SeqPair &sp, PairSortKey key)
  * the caller scatters results back by the pair's unique (seqid, regid), so the
  * reorder is output-invariant (byte-identical). The counting sort remains stable
  * (equal keys keep input order) regardless of which key is chosen. */
-inline void sortPairsLen(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32_t *hist,
-                         PairSortKey sort_key)
+/* One stable counting-sort pass: scatter src[0, count) into dst in order of
+ * `sort_key`, whose values all lie in [minLen, maxLen]. src and dst must not
+ * overlap. Bins are keyed directly by the sort key, so only [minLen, maxLen]
+ * is ever touched. */
+static inline void pair_sort_scatter(const SeqPair *src, int32_t count, SeqPair *dst, int32_t *hist,
+                                     PairSortKey sort_key, int32_t minLen, int32_t maxLen)
 {
     int32_t i;
-    if (count <= 0) return;
-
-    /* Bins are keyed directly by the sort key, so only [minLen, maxLen] is ever
-     * touched; clearing + cumulating the full [0, MAX_SEQ_LEN16] range every call
-     * was O(32768) regardless of count. Window to the actual key range — output
-     * is identical because every pair falls in [minLen, maxLen], bins below add
-     * 0 to the cumulative sum, and bins above are never read. */
-    int32_t key0 = pair_sort_key(pairArray[0], sort_key);
-    int32_t minLen = key0, maxLen = key0;
-    for(i = 1; i < count; i++)
-    {
-        int32_t L = pair_sort_key(pairArray[i], sort_key);
-        if (L < minLen) minLen = L;
-        if (L > maxLen) maxLen = L;
-    }
     for(i = minLen; i <= maxLen; i++) hist[i] = 0;
-
-    for(i = 0; i < count; i++)
-    {
-        SeqPair sp = pairArray[i];
-        int32_t key = pair_sort_key(sp, sort_key);
-        hist[key]++;
-    }
+    for(i = 0; i < count; i++) hist[pair_sort_key(src[i], sort_key)]++;
     int32_t cumulSum = 0;
     for(i = minLen; i <= maxLen; i++)
     {
@@ -7764,17 +7747,38 @@ inline void sortPairsLen(SeqPair *pairArray, int32_t count, SeqPair *tempArray, 
         hist[i] = cumulSum;
         cumulSum += cur;
     }
-
     for(i = 0; i < count; i++)
     {
-        SeqPair sp = pairArray[i];
-        int32_t key = pair_sort_key(sp, sort_key);
-        int32_t pos = hist[key];
-
-        tempArray[pos] = sp;
-        hist[key]++;
+        const int32_t key = pair_sort_key(src[i], sort_key);
+        dst[hist[key]++] = src[i];
     }
+}
 
+inline void sortPairsLen(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32_t *hist,
+                         PairSortKey sort_key)
+{
+    int32_t i;
+    if (count <= 0) return;
+
+    /* One scan for the key range and for whether the keys already ascend. A
+     * stable sort of an ascending array moves nothing, so such a call returns
+     * here with pairArray, tempArray and hist untouched: the pairs a band
+     * ladder's later rungs get are the previous rung's order with the finished
+     * pairs taken out, and a call whose pairs share one key is ascending too. */
+    int32_t prev = pair_sort_key(pairArray[0], sort_key);
+    int32_t minLen = prev, maxLen = prev;
+    bool ascending = true;
+    for(i = 1; i < count; i++)
+    {
+        int32_t L = pair_sort_key(pairArray[i], sort_key);
+        ascending &= (L >= prev);
+        prev = L;
+        if (L < minLen) minLen = L;
+        if (L > maxLen) maxLen = L;
+    }
+    if (ascending) return;
+
+    pair_sort_scatter(pairArray, count, tempArray, hist, sort_key, minLen, maxLen);
     for(i = 0; i < count; i++) {
         pairArray[i] = tempArray[i];
     }
@@ -7807,20 +7811,37 @@ bool bsw16_len1_major_order(const SeqPair *pairArray, int32_t count)
     return shorter_ref > count - shorter_ref;
 }
 
-/* Stable two-key order for a 16-bit call (see bsw16_len1_major_order): two stable counting
- * sorts, the minor key first. `diverted` selects the diverted 8-bit call, whose len1 key is
+/* Stable two-key order for a 16-bit call (see bsw16_len1_major_order): the order of two stable
+ * counting sorts, minor key first (none when already in order). `diverted` selects the diverted 8-bit call, whose len1 key is
  * its historical max(len1, len2) (equal to len1 there). hist needs MAX_SEQ_LEN16 + 1 slots. */
 void sortPairsLen16(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32_t *hist,
                     bool diverted)
 {
     const PairSortKey len1_key = diverted ? PAIR_SORT_MAX : PAIR_SORT_LEN1;
-    if (bsw16_len1_major_order(pairArray, count)) {
-        sortPairsLen(pairArray, count, tempArray, hist, PAIR_SORT_LEN2);
-        sortPairsLen(pairArray, count, tempArray, hist, len1_key);
-    } else {
-        sortPairsLen(pairArray, count, tempArray, hist, len1_key);
-        sortPairsLen(pairArray, count, tempArray, hist, PAIR_SORT_LEN2);
+    if (count <= 0) return;
+    const bool len1_major = bsw16_len1_major_order(pairArray, count);
+    const PairSortKey major = len1_major ? len1_key : PAIR_SORT_LEN2;
+    const PairSortKey minor = len1_major ? PAIR_SORT_LEN2 : len1_key;
+    /* One scan for both key ranges and for whether the pairs already ascend on
+     * (major, minor). If they do, the two stable sorts would move nothing.
+     * Otherwise the minor-key pass scatters into tempArray and the major-key
+     * pass scatters back, which leaves the same order as two full sorts
+     * without copying the array back in between and at the end. */
+    int32_t pM = pair_sort_key(pairArray[0], major), pm = pair_sort_key(pairArray[0], minor);
+    int32_t minM = pM, maxM = pM, minm = pm, maxm = pm;
+    bool ascending = true;
+    for (int32_t i = 1; i < count; i++) {
+        const int32_t M = pair_sort_key(pairArray[i], major), m = pair_sort_key(pairArray[i], minor);
+        ascending &= (M > pM) | ((M == pM) & (m >= pm));
+        pM = M; pm = m;
+        if (M < minM) minM = M;
+        if (M > maxM) maxM = M;
+        if (m < minm) minm = m;
+        if (m > maxm) maxm = m;
     }
+    if (ascending) return;
+    pair_sort_scatter(pairArray, count, tempArray, hist, minor, minm, maxm);
+    pair_sort_scatter(tempArray, count, pairArray, hist, major, minM, maxM);
 }
 
 /* ------------------------------------------------------------------------- *

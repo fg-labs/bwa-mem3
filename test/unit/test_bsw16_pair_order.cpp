@@ -41,6 +41,7 @@ SeqPair make_pair(int len1, int len2, int id)
     sp.gscore = 8000 + id; sp.max_off = 9000 + id;
     sp.tight_band = 10 + id; sp.chain_band = 20 + id; sp.ugp_walk_score = 30 + id;
     sp.ugp_r_attempted = id % 2; sp.meth_hyp = id % 3 - 1;
+    sp.probe_band = (int16_t)(1 + id);
     return sp;
 }
 
@@ -73,6 +74,7 @@ void check_pair(const SeqPair &got, const SeqPair &want)
     CHECK(got.qle == want.qle);
     CHECK(got.gscore == want.gscore);
     CHECK(got.max_off == want.max_off);
+    CHECK(got.probe_band == want.probe_band);
     CHECK(got.tight_band == want.tight_band);
     CHECK(got.chain_band == want.chain_band);
     CHECK(got.ugp_walk_score == want.ugp_walk_score);
@@ -154,6 +156,34 @@ TEST_CASE("bsw16 pair order: sortPairsLen16 is the stable two-key order"
     SUBCASE("n = 1") {
         check_sorted({make_pair(30, 80, 0)}, false);
         check_sorted({make_pair(80, 30, 0)}, true);
+    }
+    SUBCASE("an array already in order returns as it is, scratch untouched") {
+        for (int diverted = 0; diverted < 2; diverted++) {
+            std::vector<SeqPair> v;
+            for (int k = 0; k < 150; k++) {
+                const int len2 = 60 + (int) (rng() % 4) * 10;
+                const int len1 = diverted ? len2 + (int) (rng() % 30) : (int) (rng() % (2 * len2));
+                v.push_back(make_pair(len1, len2, k));
+            }
+            const bool len1_major = bsw16_len1_major_order(v.data(), (int32_t) v.size());
+            std::vector<SeqPair> sorted = oracle(v, len1_major, diverted != 0);
+            REQUIRE(bsw16_len1_major_order(sorted.data(), (int32_t) sorted.size()) == len1_major);
+            const std::vector<SeqPair> want = sorted;
+            std::vector<SeqPair> tmp(sorted.size() + 1, make_pair(1, 1, 999));
+            std::vector<int32_t> hist(MAX_SEQ_LEN16 + 1, 0x5a5a5a5a);
+            sortPairsLen16(sorted.data(), (int32_t) sorted.size(), tmp.data(), hist.data(), diverted != 0);
+            for (size_t i = 0; i < sorted.size(); i++) { CAPTURE(i); check_pair(sorted[i], want[i]); }
+            for (size_t i = 0; i < tmp.size(); i++) { CAPTURE(i); check_pair(tmp[i], make_pair(1, 1, 999)); }
+            long hist_touched = 0;
+            for (int32_t h : hist) hist_touched += h != 0x5a5a5a5a;
+            CHECK(hist_touched == 0);
+            /* The last two pairs swapped (an inversion in either key, or equal keys), still sorts. */
+            std::vector<SeqPair> near = want;
+            std::swap(near[near.size() - 1], near[near.size() - 2]);
+            check_sorted(near, diverted != 0);
+            std::swap(near[0], near[near.size() / 2]);
+            check_sorted(near, diverted != 0);
+        }
     }
     SUBCASE("len1 < len2 majority (short-read shape), with repeated keys") {
         for (int trial = 0; trial < 20; trial++) {
@@ -255,6 +285,7 @@ RecordingBsw run_tier_call(BswExtCall tier, int w, const std::vector<Dims> &dims
         SeqPair sp = make_pair(dims[i].len1, dims[i].len2, i);
         sp.h0 = 40 + i;
         sp.seqid = 500 + i; sp.regid = 9 * i;
+        sp.probe_band = 0;   // no probe band: the call's w, not a certified need
         sp.idr = (int) ref.size(); sp.idq = (int) qer.size();
         for (int k = 0; k < sp.len1; k++) ref.push_back((uint8_t) ((k + i) % 4));
         for (int k = 0; k < sp.len2; k++) qer.push_back((uint8_t) ((k * 3 + i) % 4));
