@@ -422,6 +422,26 @@ bool rescue_band_components(const rescue_prune_view &v, int tau, int xa, int xb,
 /* Planning (mem_matesw_batch_pre)                                                             */
 /* ------------------------------------------------------------------------------------------ */
 
+/* The first index in [lo, hi] (lo <= hi) holding the largest value of c[lo .. hi]. Two passes with
+ * no dependency from one element to the next, which the compiler turns into vector code: the
+ * largest value, then the first block of 16 that holds it (one compare-and-reduce per block) and
+ * the element inside that block. A single pass carrying (largest so far, its index) costs a
+ * compare and two selects per element in one dependency chain; plan() runs this over every
+ * diagonal of a lazy parent's strongest component. Reads only [lo, hi]. */
+static inline int rb_first_max_u16(const uint16_t *c, int lo, int hi)
+{
+    uint16_t top = 0;
+    for (int x = lo; x <= hi; x++) top = std::max(top, c[x]);
+    int x = lo;
+    for (; x + 16 <= hi + 1; x += 16) {
+        unsigned any = 0;
+        for (int k = 0; k < 16; k++) any |= (unsigned)(c[x + k] == top);
+        if (any) break;
+    }
+    while (c[x] != top) x++;   // top is the value of some element of [x, hi]
+    return x;
+}
+
 /* Not ungapped_scan / ungapped_walk_mis (ungapped_ext.h): those extend from an h0 seed and stop at
  * 0 rather than restart, treat an N against an N as a match (this floor must count it a mismatch),
  * and cap the window at FP_N_MAX columns, where a rescue diagonal can be longer. */
@@ -509,9 +529,7 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
             int d = K.dmaxhit;
             if (v.cnt) {
                 const int lo = std::max(0, K.dlo + v.off), hi = std::min(v.nd - 1, K.dhi + v.off);
-                int top = -1;
-                for (int x = lo; x <= hi; x++)
-                    if ((int)v.cnt[x] > top) { top = v.cnt[x]; d = x - v.off; }
+                if (lo <= hi) d = rb_first_max_u16(v.cnt, lo, hi) - v.off;
             }
             const int floor = rb_ungapped_diag_score(t, len1, q, len2, d, sc_.a, sc_.b);
             if (floor > minsc) { T1 = floor; lazy = true; stats_.lazy++; }
