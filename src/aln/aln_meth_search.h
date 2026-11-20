@@ -278,6 +278,9 @@ struct aln_meth_group_t {
     const gap_opt_t *opt = nullptr;
     const gap_opt_t *fit_opt = nullptr; // requested gap limits, before the batch discovery clamp; null uses opt
     int read_no = 1, keep_strata = 0, max_xa_hits = 3;
+    // probe: the --known-snvs probe of the main search (aln_meth_probe_batch): its exact stratum only,
+    // at most ALN_METH_PROBE_ROWS rows, giving each read an upper bound on its final best.
+    int probe = 0;
     int n_slots = 0, n_active = 0, n_parked = 0, k_park = 1;
     std::vector<aln_meth_slot_t> slot;
     gap_slot_core_t *cores = nullptr;
@@ -444,9 +447,13 @@ int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, co
     const aln_meth_extra_t *extra, const int *extra_source, int *window_source,
     const int64_t *caps = nullptr);
 // Runs the actual ALT-window search and exports its candidates; no main search is run here.
+// caps: per read, the seed of its ALT-window search (ks_meth_window_seed), or null for none.
 int ks_meth_window_search(const struct aln_opt_t *o, int n, bwa_seq_t *seqs, int read_no, int64_t ord,
-                          struct aln_dup_state_t *dup, aln_meth_window_batch_t *out);
+                          struct aln_dup_state_t *dup, aln_meth_window_batch_t *out,
+                          const int64_t *caps = nullptr);
 void aln_meth_report(int, int, const aln_meth_read_t *);
+// aln_meth_report for the --known-snvs probe (aln_meth_probe_batch): its lookups, flushes and bounds.
+void aln_meth_probe_report(int, int, const aln_meth_read_t *);
 // Finishes a read (stores its occ as hits; see aln_meth_store_loci), then trims it to its main hit
 // (an incomplete read always; a complete one when it has more than max_xa_hits + 1 loci).
 void aln_meth_trim(aln_meth_read_t *, int);

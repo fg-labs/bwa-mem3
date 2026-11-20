@@ -202,7 +202,8 @@ template <> struct gap_group<AlnMeth> {
 		const int *src;
 		const aln_meth_extra_t *extra; // --known-snvs candidates, or null
 		const int *extra_source; // original read -> window candidate owner, or null for one per read
-		const int64_t *caps;     // per original read: the ALT-window generator's seed (aln_meth_slot_t::cap_best), or null
+		const int64_t *caps = nullptr; // per original read: the ALT-window generator's seed (aln_meth_slot_t::cap_best), or null
+		int probe = 0;           // a --known-snvs probe (aln_meth_probe_batch)
 		const std::vector<std::vector<int64_t>> *copies; // per read: its duplicate copies' ordinals, or null
 	};
 
@@ -217,7 +218,7 @@ template <> struct gap_group<AlnMeth> {
 			grp.bwt = bwt; grp.ref = ctx->ref; grp.mo = ctx->mo; grp.opt = opt; grp.read_no = ctx->read_no;
 			grp.fit_opt = ctx->fit_opt;
 
-			grp.keep_strata = ctx->keep_strata; grp.max_xa_hits = ctx->max_xa_hits;
+			grp.keep_strata = ctx->keep_strata; grp.max_xa_hits = ctx->max_xa_hits; grp.probe = ctx->probe;
 			grp.n_slots = n; grp.k_park = (n + 1) / 2;
 			grp.slot.resize(n); grp.cores = cores;
 			for (int i = 0; i < n; ++i) {
@@ -245,6 +246,13 @@ template <> struct gap_group<AlnMeth> {
 	static const ubyte_t *seq(const gap_slot_core_t *c, const bwa_seq_t *) { return slot(c)->vseq.data(); }
 	static int job_start(gap_job_t *j, const bwt_t *bwt)
 	{
+		// A --known-snvs probe searches the exact stratum only: no difference allowed, so the job runs
+		// the exact-match tail from its root, and nothing past score 0. It has no candidates.
+		if (group->probe) {
+			const int done = gap_job_start_meth(j, bwt);
+			j->max_diff = 0; j->score_cut = 0;
+			return done;
+		}
 		// The job is its core's first member; preload before the first search step.
 		aln_meth_slot_t *x = slot(reinterpret_cast<const gap_slot_core_t *>(reinterpret_cast<const char *>(j) - offsetof(gap_slot_core_t, job)));
 		return aln_meth_job_start(x, bwt);
@@ -791,6 +799,7 @@ int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, co
 {
 	xassert(!window_source || ref->ks_window, "shared generator rows require an ALT-window reference");
 	xassert(!extra_source || extra, "candidate owner map requires candidates");
+	xassert(!caps || ref->ks_window, "generator seeds require an ALT-window reference");
 	if (window_source) for (int i = 0; i < n_seqs; ++i) window_source[i] = i;
 	gap_opt_t bopt = batch_opt(n_seqs, seqs, opt);
 	gap_group<AlnMeth>::ctx_t mc;
@@ -799,6 +808,7 @@ int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, co
 	mc.keep = nullptr; mc.src = nullptr;
 	mc.extra = extra; mc.extra_source = extra_source;
 	mc.caps = caps;
+	mc.probe = 0;
 	mc.copies = nullptr;
 	std::vector<int64_t> ord(n_seqs);
 	std::vector<uint8_t> has_copy(n_seqs, 0);
@@ -874,6 +884,27 @@ int aln_meth_search_batch(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln
 {
 	return aln_meth_search_batch_mapped(bwt, ref, mo, n_seqs, seqs, opt, n_threads, read_no, ord0,
 										keep_strata, max_xa_hits, dup, res, extra, nullptr, nullptr);
+}
+
+void aln_meth_probe_batch(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln_meth_opt_t *mo, int n_seqs,
+						  bwa_seq_t *seqs, const gap_opt_t *opt, int n_threads, int read_no, int64_t ord0,
+						  int64_t *upper)
+{
+	xassert(!ref->ks_window, "the probe runs on the main reference");
+	gap_opt_t bopt = batch_opt(n_seqs, seqs, opt);
+	gap_group<AlnMeth>::ctx_t mc;
+	mc.ref = ref; mc.mo = mo; mc.read_no = read_no; mc.keep_strata = 0; mc.max_xa_hits = 0;
+	mc.fit_opt = opt;
+	mc.keep = nullptr; mc.src = nullptr; mc.extra = nullptr; mc.extra_source = nullptr; mc.caps = nullptr;
+	mc.copies = nullptr;
+	mc.probe = 1;
+	std::vector<int64_t> ord(n_seqs);
+	for (int i = 0; i < n_seqs; ++i) ord[i] = ord0 + i;
+	std::vector<aln_meth_read_t> res(n_seqs);
+	mc.ord = ord.data(); mc.res = res.data();
+	search_reads<AlnMeth>(bwt, n_seqs, seqs, &bopt, n_threads, &mc);
+	for (int i = 0; i < n_seqs; ++i) upper[i] = res[i].occ.empty() ? INT64_MAX : res[i].occ[0].cost;
+	aln_meth_probe_report(read_no, n_seqs, res.data());
 }
 
 } // namespace bwa_aln

@@ -967,8 +967,7 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
     // takes none. The ALT-window search itself (gen) keeps its cuts at any length.
     x->gen = x->grp->ref->ks_window;
     const gap_opt_t *fit_opt = x->grp->fit_opt ? x->grp->fit_opt : o;
-    x->cut = !(o->mode & BWA_MODE_NONSTOP) && o->s_mm >= 0 && o->s_gapo >= 0 && o->s_gape >= 0 &&
-        (!x->grp->ref->known_snvs || x->gen || ks_fits_window(x->len, fit_opt));
+    x->cut = aln_meth_takes_cuts(o) && (!x->grp->ref->known_snvs || x->gen || ks_fits_window(x->len, fit_opt));
     // The ALT-window search (a candidate generator) never tries the no-hit proof.
     x->prove = x->cut && !x->gen && aln_meth_prove_enable && (o->mode & BWA_MODE_GAPE) && max_diff >= ALN_METH_PH_MIN_DIFF;
     // A generator's seed is its starting best: its cuts then apply from its first entry.
@@ -990,6 +989,10 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
     uint64_t h = 0x6a09e667f3bcc909ULL ^ (uint64_t)p->len;
     for (int i = 0; i < p->len; ++i) h = (h ^ x->vseq[i]) * 0x100000001b3ULL;
     x->perm_rng = splitmix64(&h);
+    // A --known-snvs probe searches the exact stratum only and keeps only its cheapest row: no proof
+    // or certificate, and no conversion-blind mirror table, which only observes rows and which no
+    // one reads from a probe (the cheapest row is the same without it).
+    if (x->grp->probe) { x->prove = 0; x->cert = 0; x->blind = 0; }
     return x->vseq.data();
 }
 static bool conv_tiebreak(const aln_meth_opt_t *mo)
@@ -1993,7 +1996,7 @@ static __attribute__((noinline, cold)) void meth_gen_bound(aln_meth_slot_t *x)
 }
 void aln_meth_flush_parked(aln_meth_group_t *g)
 {
-    const int64_t budget = std::max<int64_t>(0, (int64_t)g->mo->p_best + g->mo->p_second);
+    const int64_t budget = g->probe ? (int64_t)ALN_METH_PROBE_ROWS : std::max<int64_t>(0, (int64_t)g->mo->p_best + g->mo->p_second);
     if (budget > 65536) { fprintf(stderr, "ERROR: --meth lookup budget exceeds 65536 rows per read\n"); exit(1); }
     for (int i = 0; i < g->n_slots; ++i) {
         if (g->cores[i].state != GAP_SLOT_PARKED) continue;
@@ -2648,11 +2651,25 @@ static __attribute__((noinline)) void meth_gen_finish(aln_meth_slot_t *x)
     x->genomic_loci = aln_flat_index_t<aln_meth_diff_key_t>(); // packing/trimming invalidates search indexes
     aln_meth_store_loci(r);
 }
+/* aln_meth_slot_finish for a --known-snvs probe (aln_meth_probe_batch): keeps only its cheapest
+ * verified row, whose cost is an upper bound on the read's final best. */
+static __attribute__((noinline)) void meth_probe_finish(aln_meth_slot_t *x)
+{
+    std::vector<aln_meth_occ_t> &occ = x->res->occ;
+    if (occ.empty()) return;
+    // the first of the cheapest rows
+    const auto m = std::min_element(occ.begin(), occ.end(),
+        [](const aln_meth_occ_t &a, const aln_meth_occ_t &b) { return a.cost < b.cost; });
+    std::vector<aln_meth_occ_t> one;
+    one.push_back(std::move(*m));
+    occ.swap(one);
+}
 void aln_meth_slot_finish(aln_meth_slot_t *x)
 {
     // Finishing may add, reorder or release loci; the search-only snapshot ends here.
     x->cert_counts.ready = false;
     aln_meth_read_t *r = x->res;
+    if (x->grp->probe) { meth_probe_finish(x); return; }
     if (x->gen) { meth_gen_finish(x); return; }
     // --known-snvs: candidates the job's start did not score are scored now. The lookup budget ends
     // only the genomic lookups, so a lookup stop still scores them, under the CIGAR budget
@@ -2811,6 +2828,17 @@ void aln_meth_report(int read_no, int n, const aln_meth_read_t *res)
     fprintf(stderr, "[M::aln] --meth read %d: %d reads, %ld SA lookups (%ld wrong-copy), %ld unique windows scored (%ld dropped as unrepresentable), %ld flushes; %ld incomplete; %ld rows over -n/-k dropped; %ld with mirror-free strata the cuts may have pruned or a certificate left incomplete; %ld repeat certificates; %ld crowded certificates; %ld saturated certificates; %ld wide intervals verified in pseudo-random order (%ld SA lookups; %ld ended by a certificate, %ld completed); stock cost/count MAPQ; audit: %ld horizon, %ld ceiling, %ld repeat\n",
             read_no ? 1 : 2, n, lookups, wrong, scored, dropped, flushes, incomplete, over, blind, repeat, crowded, saturated,
             wide, wide_rows, wide_cert, wide_done, audit[0], audit[1], audit[2]);
+}
+
+void aln_meth_probe_report(int read_no, int n, const aln_meth_read_t *res)
+{
+    if (bwa_verbose < 4) return;
+    long lookups = 0, flushes = 0, bounded = 0;
+    for (int i = 0; i < n; ++i) {
+        lookups += res[i].n_lookups; flushes += res[i].n_flushes; bounded += !res[i].occ.empty();
+    }
+    fprintf(stderr, "[M::aln] --known-snvs probe read %d: %d reads, %ld SA lookups, %ld flushes; %ld with a bound\n",
+            read_no ? 1 : 2, n, lookups, flushes, bounded);
 }
 
 /* bwa_cal_md1 with NM counting only the mismatches the mode does not free (and gap lengths); MD

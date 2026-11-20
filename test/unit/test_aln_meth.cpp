@@ -7749,6 +7749,58 @@ TEST_CASE("aln_meth: an ALT-window generator seeded with an upper bound takes it
     CHECK(ba::bwa_seq_close(input) == 0);
 }
 
+TEST_CASE("aln_meth: the --known-snvs probe bounds each read's best by a verified row's cost")
+{
+    // aln_meth_probe_batch searches the exact stratum (converted score 0) only and returns the cost
+    // of its cheapest verified row on the original reference: 0 for a read that matches with free
+    // conversions; M for a read C over a reference T (exact once converted, a mismatch on the
+    // original); none for a read whose every row needs a difference in converted space. Two exact
+    // rows of one read keep the cheaper: the cap_choice read with its C matches one locus exactly
+    // and the other C over a reference T (cost M), so its bound is 0 whichever the probe meets first.
+    namespace ba = bwa_aln;
+    const std::string f = ref().c1.substr(500, 50);
+    const std::string exact = conv(f, 'C', 'T');
+    int t = -1;
+    for (int i = 5; i < 45 && t < 0; ++i) if (f[i] == 'T') t = i;
+    REQUIRE(t >= 0);
+    std::string c_over_t = exact;
+    c_over_t[t] = 'C';
+    std::string mism = exact;
+    mism[25] = mism[25] == 'A' ? 'G' : 'A';
+    const std::string two_rows = ref().c10.substr(250, 50);
+    REQUIRE(two_rows == ref().cap_read.substr(0, 20) + "C" + ref().cap_read.substr(21));
+    bwa_tests::TempDir tmp{"aln_meth_probe"};
+    const std::string fq = write_fq_in(tmp.path(), "probe.fq", {exact, c_over_t, mism, two_rows});
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    // Scoped owners, so that a failing REQUIRE still releases the BWT adapter, the original
+    // reference, the options, the FASTQ handle and the reads (each release is null-safe).
+    struct bwt_owner_t { ba::bwt_t *p; ~bwt_owner_t() { ba::bwt_destroy(p); } } bwt_owner{ba::bwt_from_fmi(&fmi)};
+    auto *bwt = bwt_owner.p;
+    ba::aln_meth_ref_t mr;
+    struct ref_owner_t { ba::aln_meth_ref_t *p; ~ref_owner_t() { ba::aln_meth_ref_free(p); } } ref_owner{&mr};
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    std::unique_ptr<ba::gap_opt_t, decltype(&free)> opt_owner(ba::gap_init_opt(), &free);
+    auto *opt = opt_owner.get(); // M 3
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    struct input_owner_t { ba::bwa_seqio_t *p; ~input_owner_t() { if (p) ba::bwa_seq_close(p); } } input_owner{ba::bwa_seq_open(fq.c_str())};
+    ba::bwa_seqio_t *input = input_owner.p;
+    REQUIRE(input != nullptr);
+    int n = 0;
+    struct reads_owner_t { ba::bwa_seq_t *p; const int &n; ~reads_owner_t() { ba::bwa_free_read_seq(n, p); } } reads_owner{ba::bwa_read_seq(input, 4, &n, BWA_MODE_COMPREAD, 0), n};
+    ba::bwa_seq_t *reads = reads_owner.p;
+    REQUIRE(n == 4);
+    std::vector<int64_t> upper(4, -1);
+    ba::aln_meth_probe_batch(bwt, &mr, &mo, n, reads, opt, 1, 1, 0, upper.data());
+    CHECK(upper[0] == 0);
+    CHECK(upper[1] == 3);
+    CHECK(upper[2] == INT64_MAX);
+    CHECK(upper[3] == 0);
+    input_owner.p = nullptr;
+    CHECK(ba::bwa_seq_close(input) == 0);
+}
+
 TEST_CASE("aln_meth: the CIGAR byte cap retains an incomplete placement and the next read still maps")
 {
     namespace ba = bwa_aln;

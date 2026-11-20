@@ -1336,7 +1336,7 @@ gap_opt_t ks_discovery_opt(const gap_opt_t &opt)
 }
 
 int ks_meth_window_search(const aln_opt_t *o, int n, bwa_seq_t *seqs, int read_no, int64_t ord,
-                          aln_dup_state_t *dup, aln_meth_window_batch_t *out)
+                          aln_dup_state_t *dup, aln_meth_window_batch_t *out, const int64_t *caps)
 {
 	*out = aln_meth_window_batch_t();
 	out->windows.resize(n);
@@ -1346,7 +1346,7 @@ int ks_meth_window_search(const aln_opt_t *o, int n, bwa_seq_t *seqs, int read_n
 	// (aln_meth_boundary_gen) it takes only the cuts that hold for any final best.
 	const int shared = aln_meth_search_batch_mapped(o->ks_windows->bwt, o->ks_windows->mref, o->meth, n, seqs,
 		&o->gap, o->gap.n_threads, read_no, ord, 1, o->max_xa_hits, dup, out->windows.data(),
-		nullptr, nullptr, out->source.data());
+		nullptr, nullptr, out->source.data(), caps);
 	for (int i = 0; i < n; ++i) if (out->source[i] == i)
 		ks_meth_candidates(o->ks_windows, o->meth_ref->bns, out->windows[i], &out->extra[i]);
 	return shared;
@@ -1357,7 +1357,23 @@ int ks_meth_search(const aln_opt_t *o, const bwt_t *bwt, int n, bwa_seq_t *seqs,
 {
 	aln_meth_window_batch_t batch;
 	if (o->ks_windows) {
-		ks_meth_window_search(o, n, seqs, read_no, ord, window_dup, &batch);
+		// The cap: a probe of the main search (aln_meth_probe_batch, its exact stratum and a few
+		// verified rows) gives a read with such a row an upper bound U on its final best, and its
+		// window search starts from a seed derived from U (ks_meth_window_seed), so it stops at the
+		// seed + M. keep (paired-end reads and their twins, which pair on every row within B + M):
+		// the window search must reach U + 2M; single-end reads stop at U + M. A read with no probe
+		// row, a read that does not fit an ALT window, and every read under --meth-context cpg run
+		// their window search uncapped. Under -N or a negative penalty the window search takes no
+		// score cut, so there is no probe.
+		const gap_opt_t &g = o->gap;
+		const bool cpg = o->meth->m.meth_context == METH_CTX_CPG;
+		std::vector<int64_t> caps;
+		if (aln_meth_takes_cuts(&g) && !cpg) {
+			caps.assign((size_t)n, INT64_MAX);
+			aln_meth_probe_batch(bwt, o->meth_ref, o->meth, n, seqs, &g, g.n_threads, read_no, ord, caps.data());
+			for (int i = 0; i < n; ++i) caps[i] = ks_meth_window_seed(caps[i], seqs[i].len, &g, keep, cpg);
+		}
+		ks_meth_window_search(o, n, seqs, read_no, ord, window_dup, &batch, caps.empty() ? nullptr : caps.data());
 		// Exported candidates own their paths; generator storage is no longer needed.
 		std::vector<aln_meth_read_t>().swap(batch.windows);
 	}

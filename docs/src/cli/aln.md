@@ -313,8 +313,9 @@ How it works:
   out of the fragment never replaces another, and equal best scores at loci that do not overlap
   leave the mate unrescued, whether they come from two alignments or from one window whose best is
   tied: a pick survives only if it scores above every such tie.
-- `--meth`: the ALT-window search runs first, and the converted search starts from the windows
-  it finds (see [Discovery, refinement and accounting](#discovery-refinement-and-accounting)).
+- `--meth`: the ALT-window search runs first, capped by a quick probe of the converted search,
+  and the converted search starts from the windows it finds (see
+  [Discovery, refinement and accounting](#discovery-refinement-and-accounting)).
   Each candidate window holding a site is scored along the ALT-window search's path to it (its
   gaps, including a gap at either end of the read, as the converted search scores its own rows).
   Every row over a site, whether the search or the ALT-window search found it, is scored against
@@ -726,6 +727,16 @@ cut behavior.
   An edge base uses its original same-contig neighbor outside the synthetic window for CpG
   context, including when the index is loaded from cache. A true contig end or an ambiguity at
   either CpG base does not permit conversion ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+- Before it, a probe of the main search runs the read's exact stratum (converted score 0) and
+  verifies at most 32 rows. A verified row is one the main search keeps or beats, so its cost `U`
+  bounds the final best from above, and the window search stops at `U + M` for single-end reads
+  and `U + 2M` for paired-end reads. A window differs from the reference at one base, so a row
+  costs at most `M` more there than in the read, and a row credited that ALT costs the same. A
+  read's own search finds its reference rows unless it stops at `-R`; paired-end pairing then
+  uses every row within `B + M` it has, which a window can hold at up to `U + 2M`, while
+  single-end output keeps only the read's main hit. A read with no probe row, a read that does not
+  fit an ALT window, and every read under `--meth-context cpg` (where an ALT can change the CpG
+  context of its neighbour) run the window search uncapped.
 - The main search scores those rows before its first step, so its cuts start from them.
 - At its finish each read is audited: the window horizon must be strictly above `B + M`, including
   after an `-R` stop, because preloaded candidates can remain at that stop or beyond it. Any finite
@@ -777,7 +788,13 @@ induced ceiling cannot prune a path whose mirror-free cost is at most its own `B
 need window rows only up to `B_mf + M` (at most the read's `B + M`). When the window search stopped
 with a horizon at or below `B_mf + M`, the strata are not complete and the cap is 0, including
 after a genomic or mirror-free `-R` stop. Under `-N`, any finite horizon leaves them unknown, as
-when the cuts pruned a row they need.
+when the cuts pruned a row they need. A window search capped from the probe
+([#800](https://github.com/fg-labs/bwa-mem3/pull/800)) keeps these rows too: its seed is at least
+the final best, which is at least `B_mf`, so its cut and its horizon stay past `B_mf + M`. For a
+read whose main search completes, the cap leaves no strata unknown that an uncapped window search
+leaves known. A read the main search leaves incomplete with no row at all (so no final best bounds
+`U`) has unknown strata (cap 0) when its capped window search found no row either, since rows
+past the cap's stop were not searched.
 
 **Saturation certificates (single-end).** Under the stock cuts, a single-end read's rows are
 verified stratum by stratum in converted score; within each flush, in converted-score order with
