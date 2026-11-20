@@ -204,11 +204,11 @@ int main(int argc, char **argv) {
         int64_t rid;
         for(rid = 0; rid < numReads; rid++)
         {
-            while((i < numTotalSmem[tid]) && (myMatchArray[i].rid == rid))
+            while((i < numTotalSmem[tid]) && (smem_rid(&myMatchArray[i]) == rid))
             {
                 SMEM smem = myMatchArray[i];
                 //printf("\n%u: ", smem.rid);
-                printf("[ %ld %ld %ld %u %u ] ", smem.k, smem.l, smem.s, smem.m, smem.n + 1);
+                printf("[ %ld %ld %ld %u %u ] ", smem_k(&smem), smem.l, smem.s, smem.m, smem.n + 1);
                 i++;
             }
             printf("\n");

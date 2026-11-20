@@ -21,9 +21,8 @@ std::vector<SMEM> matches_of(int32_t read, int32_t count)
     std::vector<SMEM> v((size_t)count);
     for (int32_t j = 0; j < count; j++) {
         v[(size_t)j] = SMEM();
-        v[(size_t)j].rid = (uint32_t)read;
+        v[(size_t)j].k_rid = smem_k_rid(1000 * read + j, (uint32_t)read);
         v[(size_t)j].m = (uint32_t)j;
-        v[(size_t)j].k = 1000 * read + j;
     }
     return v;
 }
@@ -49,9 +48,9 @@ void check_in_order(const Emitter &e, const std::vector<int32_t> &counts)
             REQUIRE(at < e.n_out);
             CAPTURE(r);
             CAPTURE(j);
-            CHECK(e.out[(size_t)at].rid == (uint32_t)r);
+            CHECK(smem_rid(&e.out[(size_t)at]) == (uint32_t)r);
             CHECK(e.out[(size_t)at].m == (uint32_t)j);
-            CHECK(e.out[(size_t)at].k == (int64_t)(1000 * r + j));
+            CHECK(smem_k(&e.out[(size_t)at]) == (int64_t)(1000 * r + j));
         }
     }
     CHECK(at == e.n_out);

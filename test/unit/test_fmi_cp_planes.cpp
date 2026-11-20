@@ -76,34 +76,34 @@ long check_backward(FMI_search &f, const std::vector<CP_OCC> &cp, int64_t sp, in
     const int64_t ep = sp + s, sent = f.sentinel_index;
     long checks = 0;
     for (uint8_t a = 0; a < 4; a++) {
-        SMEM in{};
+        SmemIntv in{};
         in.k = sp; in.l = 1000; in.s = s;
         const int64_t occ_s = cp_file_occ(cp, a, sp);
         const int64_t want_k = f.count[a] + occ_s;
         const int64_t want_s = cp_file_occ(cp, a, ep) - occ_s;
         int64_t want_l = in.l + ((sp <= sent && ep > sent) ? 1 : 0);
         for (int b = a + 1; b < 4; b++) want_l += cp_file_occ(cp, b, ep) - cp_file_occ(cp, b, sp);
-        const SMEM got = f.backwardExt(in, a);
+        const SmemIntv got = f.backwardExt(in, a);
         REQUIRE(got.k == want_k);
         REQUIRE(got.s == want_s);
         REQUIRE(got.l == want_l);
-        const SMEM ko = f.backwardExt_konly(in, a);
+        const SmemIntv ko = f.backwardExt_konly(in, a);
         REQUIRE(ko.s == want_s);
         if (want_s > 0) REQUIRE(ko.k == want_k);   // k is left stale on s' == 0
         // The bwtSeed walk's right-to-left step: the same contract, but its
         // own code (it takes the base from the read, with no per-base copy).
-        const SMEM ws = f.compact_occ() ? f.bwd_step_konly_t<true>(in, a) : f.bwd_step_konly_t<false>(in, a);
+        const SmemIntv ws = f.compact_occ() ? f.bwd_step_konly_t<true>(in, a) : f.bwd_step_konly_t<false>(in, a);
         REQUIRE(ws.s == want_s);
         if (want_s > 0) REQUIRE(ws.k == want_k);
         checks += 2;
         // forwardExt reads the interval at l: it must equal swapping k and l
         // around backwardExt by the complement, whose oracle is checked above.
-        SMEM fw{};
+        SmemIntv fw{};
         fw.k = 2000; fw.l = sp; fw.s = s;
-        SMEM sw = fw;
+        SmemIntv sw = fw;
         sw.k = fw.l; sw.l = fw.k;
-        const SMEM b = f.backwardExt(sw, (uint8_t) (3 - a));
-        const SMEM got_f = f.forwardExt(fw, a);
+        const SmemIntv b = f.backwardExt(sw, (uint8_t) (3 - a));
+        const SmemIntv got_f = f.forwardExt(fw, a);
         REQUIRE(got_f.k == b.l);
         REQUIRE(got_f.l == b.k);
         REQUIRE(got_f.s == b.s);
@@ -716,7 +716,7 @@ struct SeedBatch {
 
 std::vector<SeedKey> seed_keys(const SMEM *a, int64_t n) {
     std::vector<SeedKey> v;
-    for (int64_t i = 0; i < n; ++i) v.emplace_back(a[i].rid, a[i].m, a[i].n, a[i].k, a[i].s);
+    for (int64_t i = 0; i < n; ++i) v.emplace_back(smem_rid(&a[i]), a[i].m, a[i].n, smem_k(&a[i]), a[i].s);
     std::sort(v.begin(), v.end());
     return v;
 }

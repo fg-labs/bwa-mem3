@@ -67,11 +67,11 @@ int main(int argc, char *argv[]) {
                 const int64_t ep = sp + s;
                 if (ep >= ref_len) continue;
                 for (uint8_t a = 0; a < 4; a++) {
-                    SMEM smem;
-                    smem.rid = 0; smem.m = 0; smem.n = 0;
+                    SmemIntv smem;
+                    smem.m = 0; smem.n = 0;
                     smem.k = sp; smem.l = 777 + off; smem.s = s;
 
-                    const SMEM got = fmi->backwardExt(smem, a);
+                    const SmemIntv got = fmi->backwardExt(smem, a);
 
                     const int64_t occ_s = ref_occ(fmi, a, sp);
                     const int64_t want_k = fmi->count[a] + occ_s;

@@ -239,10 +239,8 @@ int main(int argc, char **argv) {
                     max_readlength,
                     1,
                     sortScratch);
-            for(j = 0; j < numTotalSmem[batch_id]; j++)
-            {
-                matchArray[tid][myTotalSmems + j].rid += i;
-            }
+            /* The records keep the batch-local rid (a 24-bit field); the
+             * global read index is added at print time. */
             myTotalSmems += numTotalSmem[batch_id];
             int64_t et1 = __rdtsc();
             workTicks[tid] += (et1 - st1);
@@ -282,7 +280,7 @@ int main(int argc, char **argv) {
     /* SMEM output is emitted by default so this binary is diff-able for
        regression testing. The enclosing `#ifdef PRINT_OUTPUT` guard has
        been removed. */
-    int32_t prevRid = -1;
+    int64_t prevRid = -1;
     for(batch_id = 0; batch_id < num_batches; batch_id++)
     {
         // Resolve (tid, offset) to a stable pointer now — every batch's
@@ -292,20 +290,22 @@ int main(int argc, char **argv) {
         for(i = 0; i < numTotalSmem[batch_id]; i++)
         {
             SMEM smem = myMatchArray[i];
-            if(smem.rid != prevRid)
+            /* global read index: the batch's first read plus the batch-local rid */
+            const int64_t rid = (int64_t)batch_id * batch_size + (int64_t)smem_rid(&smem);
+            if(rid != prevRid)
             {
-                int32_t j;
-                for(j = prevRid + 1; j <= smem.rid; j++)
-                    printf("%u:\n", j);
+                int64_t j;
+                for(j = prevRid + 1; j <= rid; j++)
+                    printf("%u:\n", (unsigned)j);
             }
-            prevRid = smem.rid;
+            prevRid = rid;
             printf("[%u,%u]", smem.m, smem.n + 1);
             // printf("%u, %u]", smem.k, smem.s);
 #if 1
             printf(" ["); 
             int64_t u1, u2, u3;
-            u1 = smem.k;
-            u2 = smem.k + smem.s;
+            u1 = smem_k(&smem);
+            u2 = smem_k(&smem) + smem.s;
             for(u3 = u1; u3 < u2; u3++)
             {
                 //printf("%ld,", fmiSearch->get_sa_entry(u3));

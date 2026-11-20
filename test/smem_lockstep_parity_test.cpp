@@ -51,25 +51,24 @@
  * steps it, so the two paths legitimately differ on `l` for a seed emitted after
  * a backward walk through an s>1 interval or finished by the text compare. That
  * divergence is inert — no consumer of an emitted seed reads `l` (SA resolution
- * reads k/s, plus info and m for a tagged s == 1 seed; sort/dedup key on
+ * reads k/s, plus the tag in l and m for a tagged s == 1 seed; sort/dedup key on
  * (rid,m,n[,k,s])) — and `l` is a deterministic function of (rid,m,n) anyway, so
  * it carries no independent information. Asserting a.l==b.l here would be a
  * false invariant the lockstep driver does not uphold.
  *
- * `info` is excluded too: the lockstep driver records a unique match's SA
- * position there (a tag) and the scalar walker leaves it 0, so the two differ
- * by design. run_case checks that every untagged SMEM has info 0, and Case 17
+ * The SA tag is excluded too: the lockstep driver records a unique match's SA
+ * position in l (a tag) and the scalar walker leaves a row there, so the two
+ * differ by design. run_case checks that every untagged SMEM has no tag
+ * (l >= 0), and Case 17
  * (check_s1_tags) checks the tags themselves. The seed identity the two paths
  * share is (rid,m,n,k,s).
  *
- * memcmp is unsuitable because the SMEM struct has implicit padding between `n`
- * and `k` that upstream leaves uninitialized — padding is not part of the
- * contract, and neither (now) is `l`. */
+ * memcmp is unsuitable because `l` is not part of the contract. */
 static bool smem_fields_equal(const SMEM &a, const SMEM &b) {
-    return a.rid == b.rid &&
+    return smem_rid(&a) == smem_rid(&b) &&
            a.m   == b.m   &&
            a.n   == b.n   &&
-           a.k   == b.k   &&
+           smem_k(&a)   == smem_k(&b)   &&
            a.s   == b.s;
 }
 
@@ -91,8 +90,8 @@ static void report_smem_mismatch(const char *case_name, const SMEM *s_out, const
             "  scalar   rid=%d m=%u n=%u k=%lld l=%lld s=%lld\n"
             "  lockstep rid=%d m=%u n=%u k=%lld l=%lld s=%lld\n",
             case_name, (long long)mism,
-            a.rid, a.m, a.n, (long long)a.k, (long long)a.l, (long long)a.s,
-            b.rid, b.m, b.n, (long long)b.k, (long long)b.l, (long long)b.s);
+            smem_rid(&a), a.m, a.n, (long long)smem_k(&a), (long long)a.l, (long long)a.s,
+            smem_rid(&b), b.m, b.n, (long long)smem_k(&b), (long long)b.l, (long long)b.s);
 }
 
 static int32_t total_cases = 0;
@@ -195,7 +194,7 @@ static bool run_case(FMI_search *fmi,
                 ok = false;
             } else {
                 for (int64_t j = 0; j < n_scalar; j++) {
-                    const int32_t r = scalar_out[j].rid;
+                    const int32_t r = smem_rid(&scalar_out[j]);
                     if (r >= 0 && r < numReads) seen[r] = true;
                 }
                 for (int32_t r = 0; r < numReads && missing < 0; r++)
@@ -208,27 +207,27 @@ static bool run_case(FMI_search *fmi,
                 }
             }
         }
-        /* SA resolution trusts a tag in info (trust_s1_tag), so every SMEM a
-         * producer does not tag must carry info 0. The scalar walker never
+        /* SA resolution trusts a tag in l (trust_s1_tag), so every SMEM a
+         * producer does not tag must keep a row (>= 0) in l. The scalar walker never
          * tags; the lockstep driver tags only s == 1 SMEMs, and only when the
          * index's text is loaded (s1_text_available). */
         if (ok) {
             const char *which = NULL;
             int64_t bad = -1;
             for (int64_t j = 0; j < n_scalar && bad < 0; j++)
-                if (scalar_out[j].info != 0) { which = "scalar"; bad = j; }
+                if (smem_sa_tag(scalar_out[j]) != 0) { which = "scalar"; bad = j; }
             const bool text = fmi->s1_text_available();
             for (int64_t j = 0; j < n_lockstep && bad < 0; j++) {
                 const SMEM &x = lockstep_out[j];
-                if (text && x.s == 1 && (x.info >> 63) != 0) continue;
-                if (x.info != 0) { which = "lockstep"; bad = j; }
+                if (text && x.s == 1 && (smem_sa_tag(x) >> 63) != 0) continue;
+                if (smem_sa_tag(x) != 0) { which = "lockstep"; bad = j; }
             }
             if (bad >= 0) {
                 const SMEM &x = (which[0] == 's') ? scalar_out[bad] : lockstep_out[bad];
-                fprintf(stderr, "[FAIL] %s: %s SMEM %lld (rid=%u m=%u n=%u s=%lld) has info "
-                        "%#llx, but an SMEM that is not tagged must have info 0%s\n",
-                        case_name, which, (long long)bad, x.rid, x.m, x.n, (long long)x.s,
-                        (unsigned long long)x.info,
+                fprintf(stderr, "[FAIL] %s: %s SMEM %lld (rid=%u m=%u n=%u s=%lld) has tag "
+                        "%#llx, but an SMEM that is not tagged must have l >= 0%s\n",
+                        case_name, which, (long long)bad, smem_rid(&x), x.m, x.n, (long long)x.s,
+                        (unsigned long long)smem_sa_tag(x),
                         text ? "" : " (the index's text is not loaded, so nothing may be tagged)");
                 ok = false;
             }
@@ -245,12 +244,14 @@ static bool run_case(FMI_search *fmi,
     return ok;
 }
 
-/* The SA tag the unique-match text compare leaves in SMEM.info: bit 63 set,
- * bits 0-62 the sign-extended q with SA[k] = q + m (FMI_search.cpp,
- * ls_s1_sa_tag). Decoded here independently of the library. */
-static const uint64_t S1_TAG = 1ULL << 63;
-static bool s1_tagged(const SMEM &a) { return (a.info & S1_TAG) != 0; }
-static int64_t s1_coord(const SMEM &a) { return ((int64_t)(a.info << 1) >> 1) + (int64_t)a.m; }
+/* The SA tag the unique-match text compare leaves in SMEM.l: bit 63 set,
+ * bits 0-62 the sign-extended q with SA[k] = q + m. Encoded and decoded with
+ * the production helpers (FMI_search.h: ls_s1_sa_tag, ls_s1_sa_coord); the
+ * checks below compare every decoded coordinate with an independent LF walk
+ * of the text, so a wrong encoding still fails here. */
+static const uint64_t S1_TAG = SMEM_SA_TAG;
+static bool s1_tagged(const SMEM &a) { return smem_sa_tag(a) != 0; }
+static int64_t s1_coord(const SMEM &a) { return ls_s1_sa_coord(a); }
 
 /* A tagged SMEM's coordinate holds its read bases in `text` (the index's text:
  * forward reference + reverse complement): s == 1, the coordinate in range, and
@@ -262,7 +263,7 @@ static bool tag_holds_read(const SMEM &a, const uint8_t *enc_qdb, const int32_t 
     const int64_t coord = s1_coord(a);
     const int64_t len = (int64_t)a.n - (int64_t)a.m + 1;
     bool ok = a.s == 1 && coord >= 0 && coord + len <= (int64_t)text.size();
-    const uint8_t *q = enc_qdb + query_cum_len_ar[a.rid];
+    const uint8_t *q = enc_qdb + query_cum_len_ar[smem_rid(&a)];
     for (int64_t i = 0; ok && i < len; i++) {
         const char t = text[(size_t)(coord + i)];
         ok = (t != 'A' && t != 'C' && t != 'G' && t != 'T') || "ACGTN"[q[a.m + i]] == t;
@@ -270,18 +271,18 @@ static bool tag_holds_read(const SMEM &a, const uint8_t *enc_qdb, const int32_t 
     return ok;
 }
 
-/* Every SMEM a producer does not tag must carry info 0, because SA resolution
+/* Every SMEM a producer does not tag must keep l >= 0, because SA resolution
  * with trust_s1_tag writes a coordinate for any s == 1 SMEM with bit 63 set.
  * allow_tag: the producer may tag s == 1 SMEMs (the lockstep SMEM driver). */
-static bool check_info_zero(const char *case_name, const char *producer,
+static bool check_untagged(const char *case_name, const char *producer,
                             const SMEM *a, int64_t n, bool allow_tag)
 {
     for (int64_t i = 0; i < n; i++) {
         if (allow_tag && a[i].s == 1 && s1_tagged(a[i])) continue;
-        if (a[i].info != 0) {
-            fprintf(stderr, "[FAIL] %s: %s SMEM rid=%u m=%u n=%u s=%lld has info %#llx, "
-                    "but an SMEM it does not tag must have info 0\n", case_name, producer,
-                    a[i].rid, a[i].m, a[i].n, (long long)a[i].s, (unsigned long long)a[i].info);
+        if (smem_sa_tag(a[i]) != 0) {
+            fprintf(stderr, "[FAIL] %s: %s SMEM rid=%u m=%u n=%u s=%lld has tag %#llx, "
+                    "but an SMEM it does not tag must have l >= 0\n", case_name, producer,
+                    smem_rid(&a[i]), a[i].m, a[i].n, (long long)a[i].s, (unsigned long long)smem_sa_tag(a[i]));
             return false;
         }
     }
@@ -321,8 +322,8 @@ struct KsDedupModeGuard {
  * the middle of each round-1 SMEM of at least split_len bases and s <= 10, at
  * min_intv s + 1), and round 3 (the production bwtSeed driver,
  * bwtSeedStrategyAllPosOneThread_lockstep where built, at min_seed_len + 1 and
- * max_intv 20; the scalar driver's output is checked for info 0 too). Every
- * untagged SMEM of every round must have info 0. They are sorted with
+ * max_intv 20; the scalar driver's output is checked for no tag too). Every
+ * untagged SMEM of every round must have l >= 0. They are sorted with
  * smem_sort_rid_mn (mem_collect_smem calls smem_sort_rid_mn_gather, which
  * test_smem_sort_rid_mn pins to the same order) and tagged by containment with
  * s1_tag_contained_reads, the calls mem_collect_smem makes; this does not cover mem_collect_smem's own
@@ -357,10 +358,10 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                                           numReads, numReads, seq_, query_cum_len_ar,
                                           max_readlength, min_seed_len, r1.data(), &n1);
     r1.resize((size_t)n1);
-    if (!check_info_zero(case_name, "round-1 lockstep", r1.data(), n1, true)) return false;
+    if (!check_untagged(case_name, "round-1 lockstep", r1.data(), n1, true)) return false;
     if (expect_walk_tag != NULL) {
         std::vector<char> has_tag((size_t)numReads, 0);
-        for (const SMEM &a : r1) if (s1_tagged(a)) has_tag[a.rid] = 1;
+        for (const SMEM &a : r1) if (s1_tagged(a)) has_tag[smem_rid(&a)] = 1;
         for (int32_t r = 0; r < numReads; r++) {
             if (expect_walk_tag[r] == 0 || (expect_walk_tag[r] > 0) == (has_tag[(size_t)r] != 0))
                 continue;
@@ -379,7 +380,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
         if (end - start < split_len || a.s > split_width) continue;
         qpa2.push_back((end + start) >> 1);
         mia2.push_back((int32_t)a.s + 1);
-        rid2.push_back((int32_t)a.rid);
+        rid2.push_back((int32_t)smem_rid(&a));
     }
     const int32_t pos2 = (int32_t)qpa2.size();
     std::vector<SMEM> r2((size_t)pos2 * (size_t)max_readlength + 1);
@@ -389,7 +390,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                                               pos2, pos2, seq_, query_cum_len_ar,
                                               max_readlength, min_seed_len, r2.data(), &n2);
     r2.resize((size_t)n2);
-    if (!check_info_zero(case_name, "round-2 lockstep", r2.data(), n2, true)) return false;
+    if (!check_untagged(case_name, "round-2 lockstep", r2.data(), n2, true)) return false;
 
     /* Round 3: both bwtSeed drivers; the production one feeds the oracles. */
     std::vector<int32_t> max_intv((size_t)numReads, 20);
@@ -398,7 +399,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                                                             seq_, query_cum_len_ar,
                                                             min_seed_len + 1, r3s.data());
     r3s.resize((size_t)n3s);
-    if (!check_info_zero(case_name, "round-3 scalar bwtSeed", r3s.data(), n3s, false))
+    if (!check_untagged(case_name, "round-3 scalar bwtSeed", r3s.data(), n3s, false))
         return false;
 #if BWTSEED_LOCKSTEP_N > 1
     std::vector<SMEM> r3(cap);
@@ -406,7 +407,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
         enc_qdb, max_intv.data(), numReads, seq_, query_cum_len_ar, min_seed_len + 1,
         r3.data(), max_readlength);
     r3.resize((size_t)n3);
-    if (!check_info_zero(case_name, "round-3 lockstep bwtSeed", r3.data(), n3, false))
+    if (!check_untagged(case_name, "round-3 lockstep bwtSeed", r3.data(), n3, false))
         return false;
 #else
     const std::vector<SMEM> &r3 = r3s;
@@ -435,7 +436,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
         if (!s1_tagged(a)) continue;
         if (!tag_holds_read(a, enc_qdb, query_cum_len_ar, text)) {
             fprintf(stderr, "[FAIL] %s: tagged SMEM rid=%u m=%u n=%u s=%lld: coordinate %lld "
-                    "does not hold the read\n", case_name, a.rid, a.m, a.n, (long long)a.s,
+                    "does not hold the read\n", case_name, smem_rid(&a), a.m, a.n, (long long)a.s,
                     (long long)s1_coord(a));
             return false;
         }
@@ -454,8 +455,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
             for (const auto &w : wide) {
                 SMEM x;
                 memset(&x, 0, sizeof x);
-                x.rid = (uint32_t)numReads;
-                x.k = w[0];
+                x.k_rid = smem_k_rid(w[0], (uint32_t)numReads);
                 x.s = w[1];
                 arr.push_back(x);
             }
@@ -556,13 +556,12 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
             const int64_t real = s1_coord(a0);
             const int64_t fake = real + 1 < (int64_t)text.size() ? real + 1 : real - 1;
             SMEM a = a0;
-            a.info = S1_TAG | ((uint64_t)(fake - (int64_t)a.m) & ~S1_TAG);
-            /* Precondition of this oracle, not a check of production code: the
-             * test's encoder above and its decoder (s1_coord) round-trip for
-             * any |fake - m| < 2^62, which a text coordinate always meets. */
+            a.l = (int64_t)ls_s1_sa_tag(fake - (int64_t)a.m);
+            /* The production encoder and decoder (s1_coord) round-trip for any
+             * |fake - m| < 2^62, which a text coordinate always meets. */
             if (s1_coord(a) != fake) {
                 fprintf(stderr, "[FAIL] %s: precondition: planted tag for rid=%u m=%u n=%u does "
-                        "not decode to %lld\n", case_name, a.rid, a.m, a.n, (long long)fake);
+                        "not decode to %lld\n", case_name, smem_rid(&a), a.m, a.n, (long long)fake);
                 return false;
             }
             planted++;
@@ -571,12 +570,12 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
             const SMEM *other = NULL, *twin = NULL;
             for (const SMEM &x : smems) {
                 if (s1_tagged(x) || x.s < 1 || x.s > 500) continue;
-                if (other == NULL && x.k != a0.k) other = &x;
-                if (twin == NULL && x.k == a0.k && x.s == a0.s) twin = &x;
+                if (other == NULL && smem_k(&x) != smem_k(&a0)) other = &x;
+                if (twin == NULL && smem_k(&x) == smem_k(&a0) && x.s == a0.s) twin = &x;
             }
             if (other == NULL) {
                 fprintf(stderr, "[FAIL] %s: no untagged SMEM of another (k, s) to stage with "
-                        "planted tag rid=%u m=%u n=%u\n", case_name, a.rid, a.m, a.n);
+                        "planted tag rid=%u m=%u n=%u\n", case_name, smem_rid(&a), a.m, a.n);
                 return false;
             }
             const int64_t no = other->s;
@@ -585,20 +584,20 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
             for (int drop : {0, 1}) {
                 if (ref_walk(a0, drop, &walk[drop]) != 1) {
                     fprintf(stderr, "[FAIL] %s: reference walk of tagged SMEM rid=%u m=%u n=%u "
-                            "at drop %d gave no coordinate\n", case_name, a.rid, a.m, a.n, drop);
+                            "at drop %d gave no coordinate\n", case_name, smem_rid(&a), a.m, a.n, drop);
                     return false;
                 }
                 other_walk[drop].assign((size_t)no, -1);
                 if (ref_walk(*other, drop, other_walk[drop].data()) != no) {
                     fprintf(stderr, "[FAIL] %s: reference walk of the untagged SMEM rid=%u m=%u "
-                            "n=%u gave the wrong count\n", case_name, other->rid, other->m,
+                            "n=%u gave the wrong count\n", case_name, smem_rid(other), other->m,
                             other->n);
                     return false;
                 }
             }
             if (walk[0] != real) {
                 fprintf(stderr, "[FAIL] %s: tagged SMEM rid=%u m=%u n=%u: its LF walk at drop 0 "
-                        "is %lld, but its tag is %lld\n", case_name, a.rid, a.m, a.n,
+                        "is %lld, but its tag is %lld\n", case_name, smem_rid(&a), a.m, a.n,
                         (long long)walk[0], (long long)real);
                 return false;
             }
@@ -622,7 +621,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                                     "planted %lld), dedup %s, drop %d, trust %d: got %lld "
                                     "coordinate(s), planted slots %lld and %lld, expected %lld "
                                     "(%s) in both and the untagged SMEM's %lld walked\n",
-                                    case_name, a.rid, a.m, a.n, (long long)real, (long long)fake,
+                                    case_name, smem_rid(&a), a.m, a.n, (long long)real, (long long)fake,
                                     mode, drop, (int)trust, (long long)cnt,
                                     (long long)coord[(size_t)no], (long long)coord[(size_t)no + 1],
                                     (long long)want,
@@ -642,7 +641,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                             fprintf(stderr, "[FAIL] %s: planted tag (rid=%u m=%u n=%u) after an "
                                     "untagged twin (rid=%u, same k and s), dedup %s, drop %d, "
                                     "trust %d: got %lld coordinate(s), %lld and %lld, expected "
-                                    "%lld and %lld\n", case_name, a.rid, a.m, a.n, twin->rid,
+                                    "%lld and %lld\n", case_name, smem_rid(&a), a.m, a.n, smem_rid(twin),
                                     mode, drop, (int)trust, (long long)pcnt, (long long)pc[0],
                                     (long long)pc[1], (long long)walk[drop], (long long)pwant);
                             return false;
@@ -657,7 +656,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                             fprintf(stderr, "[FAIL] %s: untagged twin (rid=%u, same k and s) after a "
                                     "planted tag (rid=%u m=%u n=%u), dedup %s, drop %d, trust %d: "
                                     "got %lld coordinate(s), %lld and %lld, expected %lld in both\n",
-                                    case_name, twin->rid, a.rid, a.m, a.n, mode, drop, (int)trust,
+                                    case_name, smem_rid(twin), smem_rid(&a), a.m, a.n, mode, drop, (int)trust,
                                     (long long)rcnt, (long long)rc[0], (long long)rc[1],
                                     (long long)pwant);
                             return false;
@@ -670,7 +669,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                             fprintf(stderr, "[FAIL] %s: untagged twin (rid=%u) after its real tag "
                                     "(rid=%u m=%u n=%u), dedup %s, drop %d, trust %d: got %lld "
                                     "coordinate(s), %lld and %lld, expected the LF walk %lld in "
-                                    "both\n", case_name, twin->rid, a0.rid, a0.m, a0.n, mode,
+                                    "both\n", case_name, smem_rid(twin), smem_rid(&a0), a0.m, a0.n, mode,
                                     drop, (int)trust, (long long)tcnt, (long long)tc[0],
                                     (long long)tc[1], (long long)walk[drop]);
                             return false;
@@ -803,7 +802,7 @@ static bool resume_traces_match(const char *case_name,
  * the previous one left query_pos (past an N, at a text-compare exit, at a
  * mismatch). The complete emitted sets must match in count and in order on
  * (rid,m,n,k,s), every read's query_pos write-back must match after every
- * call (final positions included), every lockstep SMEM that is not tagged must have info 0, and
+ * call (final positions included), every lockstep SMEM that is not tagged must have l >= 0, and
  * the loop must take more than one call and resume past at least one N, so
  * the case cannot pass on single-call coverage. When the index's text is
  * loaded, every tagged lockstep SMEM, from the first call or a resumed one,
@@ -845,8 +844,8 @@ static bool run_allpos_case(FMI_search *fmi, const char *case_name, uint8_t *enc
         return false;
     }
     if (!resume_traces_match(case_name, trace_s, trace_l)) return false;
-    if (!check_info_zero(case_name, "scalar AllPos", s_out.data(), n_s, false) ||
-        !check_info_zero(case_name, "lockstep AllPos", l_out.data(), n_l,
+    if (!check_untagged(case_name, "scalar AllPos", s_out.data(), n_s, false) ||
+        !check_untagged(case_name, "lockstep AllPos", l_out.data(), n_l,
                          fmi->s1_text_available()))
         return false;
     int64_t n_tagged = 0, n_tagged_resumed = 0;
@@ -859,7 +858,7 @@ static bool run_allpos_case(FMI_search *fmi, const char *case_name, uint8_t *enc
             if (!tag_holds_read(x, enc_qdb, cum_len, text)) {
                 fprintf(stderr, "[FAIL] %s: lockstep SMEM %lld (rid=%u m=%u n=%u, %s call) has "
                         "tag coordinate %lld, which does not hold the read\n", case_name,
-                        (long long)j, x.rid, x.m, x.n, j >= n_first ? "a resumed" : "the first",
+                        (long long)j, smem_rid(&x), x.m, x.n, j >= n_first ? "a resumed" : "the first",
                         (long long)s1_coord(x));
                 return false;
             }
@@ -885,7 +884,7 @@ static bool run_allpos_case(FMI_search *fmi, const char *case_name, uint8_t *enc
 
 /* s1_tag_contained's rules on hand-built SMEMs, through s1_tag_contained_reads
  * (the per-read split mem_collect_smem uses). The tags are arbitrary (no index):
- * each element's info is checked exactly, so a rule that tags an SMEM not
+ * each element's tag (its l) is checked exactly, so a rule that tags an SMEM not
  * inside a tagged one, misses one that is, or crosses reads, fails here even
  * where a real read's single locus would hide it. */
 static bool check_s1_tag_contained_rules()
@@ -893,7 +892,7 @@ static bool check_s1_tag_contained_rules()
     total_cases++;
     const char *name = "Case 19: s1_tag_contained on hand-built SMEMs";
     const uint64_t TA = S1_TAG | 1000, TB = S1_TAG | 5000;
-    struct Row { uint32_t rid, m, n; int64_t s; uint64_t info, want; const char *why; };
+    struct Row { uint32_t rid, m, n; int64_t s; uint64_t tag, want; const char *why; };
     const Row rows[] = {
         {0, 0, 10, 1, 0,  0,  "an earlier m run (m < m_T) is not inside T"},
         {0, 2, 15, 1, 0,  TA, "T's m run, before T, inside it: back-filled"},
@@ -913,18 +912,18 @@ static bool check_s1_tag_contained_rules()
     std::vector<SMEM> a((size_t)n);
     for (int64_t i = 0; i < n; i++) {
         memset(&a[(size_t)i], 0, sizeof(SMEM));
-        a[(size_t)i].rid = rows[i].rid;
+        a[(size_t)i].k_rid = smem_k_rid(0, rows[i].rid);
         a[(size_t)i].m = rows[i].m;
         a[(size_t)i].n = rows[i].n;
         a[(size_t)i].s = rows[i].s;
-        a[(size_t)i].info = rows[i].info;
+        a[(size_t)i].l = (int64_t)rows[i].tag;   // the tag, or 0 (a row: no tag)
     }
     FMI_search::s1_tag_contained_reads(a.data(), n);
     for (int64_t i = 0; i < n; i++) {
-        if (a[(size_t)i].info != rows[i].want) {
-            fprintf(stderr, "[FAIL] %s: SMEM %lld (rid=%u m=%u n=%u s=%lld, %s) has info %#llx, "
+        if (smem_sa_tag(a[(size_t)i]) != rows[i].want) {
+            fprintf(stderr, "[FAIL] %s: SMEM %lld (rid=%u m=%u n=%u s=%lld, %s) has tag %#llx, "
                     "expected %#llx\n", name, (long long)i, rows[i].rid, rows[i].m, rows[i].n,
-                    (long long)rows[i].s, rows[i].why, (unsigned long long)a[(size_t)i].info,
+                    (long long)rows[i].s, rows[i].why, (unsigned long long)smem_sa_tag(a[(size_t)i]),
                     (unsigned long long)rows[i].want);
             return false;
         }
@@ -948,8 +947,8 @@ static void count_bwd_shapes(const FMI_search *fmi, const uint8_t *enc, int32_t 
 {
     uint8_t a = enc[x];
     if (a > 3) return;
-    std::vector<SMEM> prev;
-    SMEM smem{};
+    std::vector<SmemIntv> prev;
+    SmemIntv smem{};
     smem.m = smem.n = (uint32_t)x;
     smem.k = fmi->count[a];
     smem.l = fmi->count[3 - a];
@@ -957,7 +956,7 @@ static void count_bwd_shapes(const FMI_search *fmi, const uint8_t *enc, int32_t 
     for (int32_t j = x + 1; j < len; j++) {
         a = enc[j];
         if (a > 3) break;
-        SMEM ns = fmi->forwardExt(smem, a);
+        SmemIntv ns = fmi->forwardExt(smem, a);
         ns.n = (uint32_t)j;
         if (ns.s != smem.s) prev.push_back(smem);
         if (ns.s < min_intv) break;
@@ -968,11 +967,11 @@ static void count_bwd_shapes(const FMI_search *fmi, const uint8_t *enc, int32_t 
     for (int32_t j = x - 1; j >= 0 && !prev.empty(); j--) {
         a = enc[j];
         if (a > 3) break;
-        std::vector<SMEM> curr;
+        std::vector<SmemIntv> curr;
         int64_t curr_s = -1;
         size_t p = 0;
         for (; p < prev.size(); p++) {
-            SMEM ns = fmi->backwardExt(prev[p], a);
+            SmemIntv ns = fmi->backwardExt(prev[p], a);
             ns.m = (uint32_t)j;
             if (ns.s < min_intv && (int32_t)(prev[p].n - prev[p].m + 1) >= minSeedLen) break;
             if (ns.s >= min_intv && ns.s != curr_s) { curr_s = ns.s; curr.push_back(ns); break; }
@@ -982,7 +981,7 @@ static void count_bwd_shapes(const FMI_search *fmi, const uint8_t *enc, int32_t 
         p++;
         bool stored_in_place = false, dropped = false;
         for (size_t q = p; q < prev.size(); q++) {
-            SMEM ns = fmi->backwardExt(prev[q], a);
+            SmemIntv ns = fmi->backwardExt(prev[q], a);
             ns.m = (uint32_t)j;
             if (ns.s >= min_intv && ns.s != curr_s) {
                 if (kept_first && first == 0 && q == 1) stored_in_place = true;
@@ -1535,7 +1534,8 @@ int main(int argc, char *argv[]) {
      * one width with uniform reads, so this drives 2 * N_MAX + 22 reads
      * (150 at the default N_MAX of 64, so every slot is reused at least once even
      * at the maximum width) of mixed lengths and pivots -- they retire out of
-     * input order -- at a small width, the shipped default and the maximum. */
+     * input order -- at a small width, the compile-time default, the host default
+     * of most hosts and the maximum. */
     {
         int32_t ref_len = 0;
         char *ref = read_fasta_seq(argv[1], &ref_len);
@@ -1812,7 +1812,7 @@ int main(int argc, char *argv[]) {
             /* Case 18: the same reads on the index loaded without its pac
              * (as --meth and the fmi_seed_api facade load it): the text compare
              * is off, the lockstep walk steps every base, and no SMEM may be
-             * tagged (run_case checks info 0 on both outputs). */
+             * tagged (run_case checks l >= 0 on both outputs). */
             {
                 FMI_search *fmi_np = new FMI_search(argv[1]);
                 fmi_np->set_compact_occ(FMI_search::compact_occ_env());   // the compact-layout test legs
@@ -1967,7 +1967,7 @@ int main(int argc, char *argv[]) {
                         std::vector<int64_t> got((size_t)np, -1);
                         for (int64_t j = 0; j < n_out; j++)
                             if (out[(size_t)j].m == 0 && (int32_t)out[(size_t)j].n == L - 1)
-                                got[(size_t)out[(size_t)j].rid] = (int64_t)out[(size_t)j].s;
+                                got[(size_t)smem_rid(&out[(size_t)j])] = (int64_t)out[(size_t)j].s;
                         total_cases++;
                         int32_t bad = -1;
                         for (int32_t i = 0; i < np && bad < 0; i++)

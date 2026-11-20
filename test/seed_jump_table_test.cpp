@@ -34,6 +34,7 @@
 #include "bntseq.h"
 #include "fmi_seed_api.h"
 #include "seed_jump_test_util.h"
+#include "lockstep_parity_test_util.h"
 
 #include <algorithm>
 #include <exception>
@@ -764,12 +765,12 @@ struct Walk { int64_t k, l, s; };
  * ls_advance_forward_step) from w with base c. */
 static Walk forward_step(FMI_search *fmi, const Walk &w, int c)
 {
-    SMEM t;
+    SmemIntv t;
     memset(&t, 0, sizeof(t));
     t.k = w.l;
     t.l = w.k;
     t.s = w.s;
-    const SMEM r = fmi->backwardExt(t, (uint8_t)(3 - c));
+    const SmemIntv r = fmi->backwardExt(t, (uint8_t)(3 - c));
     Walk o = { r.l, r.k, r.s };
     return o;
 }
@@ -954,30 +955,30 @@ static Reads make_reads(const TextOracle &o)
     return R;
 }
 
-/* Seeds equal in every field the drivers set (rid, m, n, k, l, s, info). */
+/* Seeds equal in every field the drivers set (k_rid, m, n, l, s; a tagged
+ * seed's l is its SA tag, fmi_seed_api.h). */
 static bool same_smems(const std::vector<SMEM> &a, const std::vector<SMEM> &b)
 {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); i++)
-        if (a[i].rid != b[i].rid || a[i].m != b[i].m || a[i].n != b[i].n
-            || a[i].k != b[i].k || a[i].l != b[i].l || a[i].s != b[i].s
-            || a[i].info != b[i].info)
+        if (a[i].k_rid != b[i].k_rid || a[i].m != b[i].m || a[i].n != b[i].n
+            || a[i].l != b[i].l || a[i].s != b[i].s)
             return false;
     return true;
 }
 
 /* same_smems against a run with the bwtSeed walks' right-to-left start: a seed
  * exactly min_len long may come from its k-only steps and keep a stale l (its
- * walk's first base's), so l is skipped for those seeds only; every other field,
- * and l for every other seed, must match. */
+ * walk's first base's), so for those seeds only l's SA tag is compared
+ * (smem_sa_tag: a tagged seed's l, else 0); every other field, and l for every
+ * other seed, must match. */
 static bool same_smems_bwd(const std::vector<SMEM> &a, const std::vector<SMEM> &b, int32_t min_len)
 {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); i++) {
         const bool exact = (int64_t)b[i].n - (int64_t)b[i].m + 1 == min_len;
-        if (a[i].rid != b[i].rid || a[i].m != b[i].m || a[i].n != b[i].n
-            || a[i].k != b[i].k || (!exact && a[i].l != b[i].l) || a[i].s != b[i].s
-            || a[i].info != b[i].info)
+        if (a[i].k_rid != b[i].k_rid || a[i].m != b[i].m || a[i].n != b[i].n
+            || (exact ? smem_sa_tag(a[i]) != smem_sa_tag(b[i]) : a[i].l != b[i].l) || a[i].s != b[i].s)
             return false;
     }
     return true;

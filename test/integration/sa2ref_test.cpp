@@ -50,14 +50,14 @@ int64_t loadData(FILE *infp, SMEM *smemArray) {
     while(numSmems < MAX_NUM_SMEM) {
 		int32_t val = 0;
         SMEM smem = {};
-        smem.rid = 0;
         smem.m = 0;
         smem.n = 0;
         smem.l = 0;
-        smem.k = 0;
         smem.s = 0;
-		if ((val = fscanf(infp, "%ld, %ld", &(smem.k), &(smem.s))) == -1)
+        int64_t k = 0;
+		if ((val = fscanf(infp, "%ld, %ld", &k, &(smem.s))) == -1)
 			break;
+        smem.k_rid = smem_k_rid(k, 0);
 		smemArray[numSmems++] = smem;
 	}
 	

@@ -140,7 +140,7 @@ int main(int argc, char *argv[]) {
     // Use INT32_MAX rather than a narrowed (int32_t)ref_len: it exceeds ref_len for
     // any fixture up to a 2-gigarow index, so step stays 1 without a narrowing cast.
     SMEM smem = {};
-    smem.rid = 0; smem.m = 0; smem.n = 0; smem.l = 0; smem.k = 0; smem.s = ref_len;
+    smem.k_rid = smem_k_rid(0, 0); smem.m = 0; smem.n = 0; smem.l = 0; smem.s = ref_len;
 
     std::vector<int64_t> coordArray((size_t)ref_len, -1);
     int64_t coordCount = 0;   // get_sa_entries_prefetch accumulates the count into [0]

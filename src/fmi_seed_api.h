@@ -82,22 +82,65 @@ static const uint64_t one_hot_mask_array[64] = {
     0xfffffffffffffff0ULL, 0xfffffffffffffff8ULL, 0xfffffffffffffffcULL, 0xfffffffffffffffeULL,
 };
 
-/* `info` is unconditional (not gated on DEBUG): this struct crosses a
- * library/consumer build boundary through fmi_seed_sa_prefetch, so its
- * layout must be identical regardless of the DEBUG setting the library was
- * built with vs. what a consumer TU defines when it includes this header.
- * A conditional field here would silently desync array-element offsets and
- * sizes between mismatched builds. */
+/* One SMEM (super-maximal exact match) seed as bwa-mem3's seeding emits it:
+ * 32 bytes, so two share a 64-byte line and a copy is two 16-byte moves.
+ *   m, n   the match's read offsets, both inclusive (n - m + 1 bases);
+ *   k_rid  the forward SA interval start k in the low SMEM_K_BITS bits and the
+ *          read id rid above them: read them with smem_k() and smem_rid(),
+ *          write them with smem_k_rid(). k is a BWT row, at most the BWT length,
+ *          which load_index caps at 2^39 - 1 (a longer .bwt.2bit.64 is rejected
+ *          as corrupt), so 40 bits hold it; rid is below 2^24 (SMEM_RID_MAX;
+ *          the aligner seeds blocks of at most a few thousand reads, and the
+ *          seeding drivers check every rid they are given);
+ *   l      the reverse-complement interval start. Nothing reads it once seeding
+ *          is done, so bwa-mem3's seeding may store an SA tag here instead: a
+ *          unique match (s == 1) whose l has bit 63 set (SMEM_SA_TAG; l < 0,
+ *          which no row is) carries its suffix-array value for its internal SA
+ *          resolution. fmi_seed_sa_prefetch ignores l, so external callers may
+ *          leave it 0;
+ *   s      the interval size (occurrence count).
+ * This layout is version 3 of the facade (FMI_SEED_API_VERSION); version 2 had
+ * a 48-byte record with separate info and rid fields and a full-width k. No
+ * field depends on the build's DEBUG setting: the struct crosses the
+ * library/consumer boundary through fmi_seed_sa_prefetch, so its layout must
+ * be the same on both sides. */
+#define SMEM_K_BITS  40
+#define SMEM_K_MASK  ((1ULL << SMEM_K_BITS) - 1)
+#define SMEM_RID_MAX ((uint32_t)((1ULL << (64 - SMEM_K_BITS)) - 1))
+#define SMEM_SA_TAG  (1ULL << 63)
 typedef struct smem_struct
 {
-    uint64_t info; // reserved for bwa-mem3's own seeding, which may record an
-                   // SMEM's already-resolved SA position here (bit 63 set) for
-                   // its internal SA resolution; fmi_seed_sa_prefetch ignores
-                   // info, so external callers may leave it 0
-    uint32_t rid;
     uint32_t m, n;
-    int64_t k, l, s;
+    uint64_t k_rid;
+    int64_t  l;
+    int64_t  s;
 }SMEM;
+
+/* k (a BWT row, 0 <= k < 2^SMEM_K_BITS) and rid (<= SMEM_RID_MAX) as one k_rid word.
+ * Neither is checked or masked here (it runs once per emitted seed): a k outside
+ * the range would overwrite rid's bits. bwa-mem3's seeding meets both by
+ * construction (load_index caps every row at 2^39, and the drivers check each
+ * rid they are given); an external caller building records must do the same. */
+static inline uint64_t smem_k_rid(int64_t k, uint32_t rid)
+{
+    return (uint64_t)k | ((uint64_t)rid << SMEM_K_BITS);
+}
+static inline int64_t smem_k(const SMEM *p)
+{
+    return (int64_t)(p->k_rid & SMEM_K_MASK);
+}
+static inline uint32_t smem_rid(const SMEM *p)
+{
+    return (uint32_t)(p->k_rid >> SMEM_K_BITS);
+}
+
+#ifdef __cplusplus
+static_assert(sizeof(SMEM) == 32, "SMEM must stay 32 bytes (two per 64-byte line)");
+static_assert(alignof(SMEM) == 8, "SMEM alignment changed");
+#else
+_Static_assert(sizeof(SMEM) == 32, "SMEM must stay 32 bytes (two per 64-byte line)");
+_Static_assert(_Alignof(SMEM) == 8, "SMEM alignment changed");
+#endif
 
 /* ---- Opaque-handle facade over FMI_search. ----
  * External consumers (e.g. minibwa's cp_occ backend) load an index, resolve
@@ -114,8 +157,10 @@ extern "C" {
 
 /* The facade's version. 1 was the unversioned surface; 2 adds fmi_seed_open_layout,
  * fmi_seed_cp_occ_planes and fmi_seed_cp_count_base. A consumer that needs one of
- * them checks FMI_SEED_API_VERSION >= 2. */
-#define FMI_SEED_API_VERSION 2
+ * them checks FMI_SEED_API_VERSION >= 2. 3 changes the SMEM record to the
+ * 32-byte layout above (k and rid share k_rid; no info field, the SA tag lives
+ * in l). */
+#define FMI_SEED_API_VERSION 3
 
 /* The checkpoint layouts fmi_seed_open_layout takes. */
 #define FMI_SEED_LAYOUT_DEFAULT 0   /* the file's CP_OCC records (fmi_seed_cp_occ) */
@@ -158,6 +203,14 @@ int64_t        fmi_seed_sentinel(const FmiSeed *h);           /* sentinel_index 
  * the internal (k,s) dedup mode: cross-read duplicate intervals skip their
  * LF-walks but still occupy their coordinate slots, so *id never shrinks when
  * dedup engages. */
+/* Link-time version guard: version 3's SMEM is 32 bytes, so a consumer built
+ * against an older copy of this header (48-byte records) would read the wrong
+ * records here without any error. The entry point is therefore a versioned
+ * symbol: this name expands to fmi_seed_sa_prefetch_v3 in every TU that
+ * includes this header, library and consumer alike, and a consumer compiled
+ * with an older header fails to link (undefined fmi_seed_sa_prefetch) instead
+ * of misreading. Bump the suffix with the next change to SMEM's layout. */
+#define fmi_seed_sa_prefetch fmi_seed_sa_prefetch_v3
 void           fmi_seed_sa_prefetch(FmiSeed *h, SMEM *smems, int64_t *coords,
                     int64_t *coord_counts, int64_t n, int32_t max_occ,
                     int tid, int64_t *id);

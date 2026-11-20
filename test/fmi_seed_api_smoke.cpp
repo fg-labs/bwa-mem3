@@ -1,7 +1,7 @@
 #include "fmi_seed_api.h"
 #include <cstdio>
 int main(int argc, char **argv) {
-    CP_OCC blk; CP_OCC_PLANES pl; SMEM s; s.k = 0; s.s = 0; (void)blk; (void)pl; (void)s;
+    CP_OCC blk; CP_OCC_PLANES pl; SMEM s; s.k_rid = smem_k_rid(0, 0); s.s = 0; (void)blk; (void)pl; (void)s;
     unsigned long m = one_hot_mask_array[3];
     int pc = _mm_countbits_64(m);
     printf("CP_SHIFT=%d CP_MASK=%d popcount=%d\n", CP_SHIFT, CP_MASK, pc);
