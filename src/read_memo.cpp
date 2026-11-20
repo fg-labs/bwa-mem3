@@ -253,10 +253,7 @@ void read_memo_convert_non_reps(const read_memo_state *st, bseq1_t *seqs, int se
         if (st->role[(seq_id + l) >> 1] == READ_MEMO_ROLE_REP) continue;
         char *s = seqs[l].seq;
         const int len = seqs[l].l_seq;
-        for (int i = 0; i < len; ++i) {
-            unsigned char ch = (unsigned char) s[i];
-            s[i] = nst_nt4_decode(ch, 4);
-        }
+        if (len > 0) nst_nt4_decode4_inplace((unsigned char *) s, (size_t) len);
     }
 }
 
