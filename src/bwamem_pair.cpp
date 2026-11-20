@@ -1364,6 +1364,22 @@ static const size_t POST_RB_INDEX_MIN_ANCHORS = 16;
 static const size_t POST_RB_INDEX_MIN_REGS = 64;
 #endif
 
+/* The rescue anchors of a read, as indices into its region list: the regions scoring within
+ * pen_unpaired of the list's first, in list order, the first max_matesw of them (the ones the
+ * rescue loops visit). The scan stops at the last one it needs, so a repeat's long list is not
+ * read to its end. The pre and the post half call this on the same lists (nothing between them
+ * touches a[]), so anchor k is the same region in both. */
+static inline size_t matesw_anchors(const mem_opt_t *opt, const mem_alnreg_v *a, std::vector<int32_t> &ix)
+{
+    ix.clear();
+    const size_t cap = (size_t)std::max(opt->max_matesw, 0);
+    if (a->n == 0 || cap == 0) return 0;
+    const int thr = a->a[0].score - opt->pen_unpaired;
+    for (size_t j = 0; j < a->n && ix.size() < cap; ++j)
+        if (a->a[j].score >= thr) ix.push_back((int32_t)j);
+    return ix.size();
+}
+
 int mem_sam_pe_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                          const uint8_t *pac, const mem_pestat_t pes[4],
                          uint64_t id, bseq1_t s[2], mem_alnreg_v a[2],
@@ -1390,31 +1406,29 @@ int mem_sam_pe_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
     n_aa[0] = n_aa[1] = 0;
     
     if (!(opt->flag & MEM_F_NO_RESCUE)) { // then perform SW for the best alignment
-        mem_alnreg_v b[2];
-        kv_init(b[0]); kv_init(b[1]);
-        for (i = 0; i < 2; ++i)
-            for (j = 0; j < a[i].n; ++j)
-                if (a[i].a[j].score >= a[i].a[0].score  - opt->pen_unpaired)
-                    kv_push(mem_alnreg_t, b[i], a[i].a[j]);
+        /* The anchors are read where they lie in a[i] (matesw_anchors): this half changes neither
+         * list, so it needs no copy of them. */
+        static thread_local std::vector<int32_t> anchors;
 
         // NEW, batching
         for (i = 0; i < 2; ++i) {
             /* Many anchors against one long mate list (a repeat): sort the list's rb values once
              * and answer each anchor's skip set with four binary searches instead of a scan. */
-            const size_t n_anchor = std::min((size_t)b[i].n, (size_t)std::max(opt->max_matesw, 0));
+            const size_t n_anchor = matesw_anchors(opt, &a[i], anchors);
             const bool indexed = n_anchor >= MATESW_SKIP_INDEX_MIN_ANCHORS
                               && a[!i].n >= MATESW_SKIP_INDEX_MIN_REGS
                               && rescue_skip_reuse_enabled();
             static thread_local rescue_rb_index mate_rb;
             if (indexed) mate_rb.build(a[!i].a, a[!i].n);
-            for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
+            for (j = 0; j < (int)n_anchor; ++j) {
+                const mem_alnreg_t *anchor = &a[i].a[anchors[j]];
                 int known_skip = -1;
                 if (indexed) {
                     mem_matesw_skip_query_t q;
-                    mem_matesw_skip_query_init(bns->l_pac, b[i].a[j].rb, pes, &q);
+                    mem_matesw_skip_query_init(bns->l_pac, anchor->rb, pes, &q);
                     known_skip = (int)mate_rb.probe(&q);
                 }
-                int64_t val = mem_matesw_batch_pre(opt, bns, pac, pes, &b[i].a[j],
+                int64_t val = mem_matesw_batch_pre(opt, bns, pac, pes, anchor,
                                                    s[!i].l_seq, (uint8_t*)s[!i].seq,
                                                    opt->meth_mode ? s[!i].meth_orig_seq : NULL,
                                                    &a[!i], mmc, pcnt, gcnt,
@@ -1425,7 +1439,6 @@ int mem_sam_pe_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                 gcnt += 4;
             }
         }       
-        free(b[0].a); free(b[1].a);
     }
     
     return 1;
@@ -2132,6 +2145,7 @@ int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                        && meth_mapq_blind_len(opt, s[0].l_seq < s[1].l_seq ? s[0].l_seq : s[1].l_seq);
 
     if (!(opt->flag & MEM_F_NO_RESCUE)) { // then perform SW for the best alignment
+        #if MATE_SORT
         mem_alnreg_v b[2];
         kv_init(b[0]); kv_init(b[1]);
         for (i = 0; i < 2; ++i)
@@ -2139,7 +2153,6 @@ int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 if (a[i].a[j].score >= a[i].a[0].score  - opt->pen_unpaired)
                     kv_push(mem_alnreg_t, b[i], a[i].a[j]);
 
-        #if MATE_SORT
         for (i = 0; i < 2; ++i) {
             sort_alnreg_re(a[!i].n, a[!i].a);
             int val = 0, swcount = 0;
@@ -2169,7 +2182,19 @@ int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 sort_alnreg_score(a[!i].n, a[!i].a);
             }
         }
+        free(b[0].a); free(b[1].a);
         #else
+        /* Each read's anchors are its regions as they were before any rescue of this pair
+         * (matesw_anchors, the same ones the pre half visited). Read 0's are read where they lie:
+         * its loop changes only a[1]. Read 1's loop runs after that, so its anchors are copied out
+         * of a[1] first, but only once a call of read 0's loop can change a[1]: a call whose skip
+         * set is known to be all four orientations returns before it touches the list, and that is
+         * every call of most pairs (a consistent pair needs no rescue), which then copy nothing. */
+        static thread_local std::vector<int32_t> anchors[2];
+        static thread_local std::vector<mem_alnreg_t> anchors1_copy;
+        matesw_anchors(opt, &a[0], anchors[0]);
+        matesw_anchors(opt, &a[1], anchors[1]);
+        bool copied1 = false;
         for (i = 0; i < 2; ++i) {
             /* a[!i] is modified only by the calls below, so one state tracks it
              * across them (see mem_matesw_batch_post). It starts unknown: the
@@ -2187,26 +2212,32 @@ int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
              * first nonzero return and brought up to date after every later call: the rb values the
              * call pushed are added, and when the call's dedup also dropped a region the copy is
              * discarded and the remaining anchors scan. BWA3_RESCUE_POST_RB_INDEX=0 always scans. */
-            const size_t n_anchor = std::min((size_t)b[i].n, (size_t)std::max(opt->max_matesw, 0));
+            const size_t n_anchor = anchors[i].size();
             static thread_local rescue_rb_index post_rb;
             post_rb.drop();
             const bool st = g_rescue_prune_stats.on;
             mem_rescue_pushed_rb_t pushed_rb;
-            for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
+            for (j = 0; j < (int)n_anchor; ++j) {
+                int known_skip = ma_unchanged && (gcnt >> 2) < mmc->rescue_skip_set_cap[tid]
+                               ? (int)mmc->rescue_skip_set[tid][gcnt >> 2] : -1;
+                if (i == 0 && !copied1 && known_skip != 15) {   // this call may change a[1]
+                    anchors1_copy.resize(anchors[1].size());
+                    for (size_t k = 0; k < anchors[1].size(); ++k) anchors1_copy[k] = a[1].a[anchors[1][k]];
+                    copied1 = true;
+                }
+                const mem_alnreg_t *anchor = i == 1 && copied1 ? &anchors1_copy[j] : &a[i].a[anchors[i][j]];
                 /* D3 (--meth, PR-6, B3): see MATE_SORT branch above. */
                 const char  *ms_orig = opt->meth_mode ? s[!i].meth_orig_seq : NULL;
                 const int8_t *rmat    = opt->meth_mode
-                    ? mem_opt_meth_mat(opt, !b[i].a[j].meth_hypothesis) : NULL;
-                int known_skip = ma_unchanged && (gcnt >> 2) < mmc->rescue_skip_set_cap[tid]
-                               ? (int)mmc->rescue_skip_set[tid][gcnt >> 2] : -1;
+                    ? mem_opt_meth_mat(opt, !anchor->meth_hypothesis) : NULL;
                 if (post_rb.live) {
                     mem_matesw_skip_query_t q;
-                    mem_matesw_skip_query_init(bns->l_pac, b[i].a[j].rb, pes, &q);
+                    mem_matesw_skip_query_init(bns->l_pac, anchor->rb, pes, &q);
                     known_skip = (int)post_rb.probe(&q);
                     if (st) ++t_rescue_prune_stats.post_rb_probes;
                 }
                 const size_t n_before = a[!i].n;
-                int val = mem_matesw_batch_post(opt, bns, pac, pes, &b[i].a[j],
+                int val = mem_matesw_batch_post(opt, bns, pac, pes, anchor,
                                                 s[!i].l_seq, (uint8_t*)s[!i].seq,
                                                 &a[!i], myaln, gcnt, gar, mmc, tid,
                                                 ms_orig, rmat, opt->meth_mode ? i : -1,
@@ -2233,7 +2264,6 @@ int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             mem_rescue_list_finish(&a[!i], &ma_dedup_state);
         }
         #endif
-        free(b[0].a); free(b[1].a);
     }
     t_rescue_prov_on = false; // mem_matesw_batch_post records only for this pair's rescue
 
