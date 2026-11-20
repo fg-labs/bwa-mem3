@@ -795,7 +795,25 @@ private:
          * 2..min(depth, ACGT bases left) from the table, each with the forward
          * step's own s < min_intv exit (ls_advance_forward_table). Owned
          * (_mm_malloc), also on the shm path. */
-        struct SeedJumpEntry { int64_t k, l, s; };
+        /* 16 bytes per entry: k, l and s are each below 2^40 (every row and
+         * count is at most reference_seq_len + 1, and load_index and the shm
+         * attach reject reference_seq_len > 2^39 - 1), so they pack into two
+         * words: w0 = k | l[0, 24) << 40, w1 = l[24, 40) | s << 16. s, the
+         * field a walk tests first, decodes with one shift. A 16-byte entry
+         * never straddles a cache line, and depth 11 takes 89.5 MB instead of
+         * the 134 MB of three int64_t fields. */
+        struct SeedJumpEntry {
+            uint64_t w0, w1;
+            static constexpr uint64_t kMask40 = ((uint64_t)1 << 40) - 1;
+            int64_t k() const { return (int64_t)(w0 & kMask40); }
+            int64_t l() const { return (int64_t)((w0 >> 40) | ((w1 & 0xffff) << 24)); }
+            int64_t s() const { return (int64_t)(w1 >> 16); }
+            void set(int64_t k_, int64_t l_, int64_t s_) {
+                w0 = (uint64_t)k_ | ((uint64_t)l_ << 40);
+                w1 = ((uint64_t)l_ >> 24) | ((uint64_t)s_ << 16);
+            }
+        };
+        static_assert(sizeof(SeedJumpEntry) == 16, "a seed jump entry is two words");
         SeedJumpEntry *seed_jump;
         /* --meth seed text through the original pac (set_meth_s1_text): the
          * forward seed text [0, l_pac) as segments starting at ms1_start[i]

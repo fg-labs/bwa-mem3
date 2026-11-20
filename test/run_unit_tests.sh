@@ -258,7 +258,7 @@ fi
 # --- the two lockstep parity tests under BWA3_BWTSEED_JUMP ----------------
 # The jump-table depth is a speed knob only: every accepted depth (0 = no
 # table, and each of 2..12; 3 is the deepest level the table builder fills
-# serially, 12 builds a 537 MB table) must pass every case, each of which
+# serially, 12 builds a 358 MB table) must pass every case, each of which
 # compares the lockstep driver (which reads the table) with the scalar driver
 # (which never does), with the same per-case lines (seed and SMEM counts) as
 # the default depth. Each run takes well under a second on the fixture. A malformed

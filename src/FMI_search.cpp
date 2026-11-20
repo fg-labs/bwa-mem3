@@ -1003,8 +1003,8 @@ bool FMI_search::shm_scalars_ok(const uint8_t *scalars, int64_t sizes[3],
  * base as before; 2..SEED_JUMP_DEPTH_MAX = the table's depth), default
  * SEED_JUMP_DEPTH_DEFAULT. Unset or empty silently means the default, as for
  * the other integer knobs; any other value is reported and the default used. An internal tuning knob: output is byte-identical
- * at every value. At depth D the table holds (4^(D+1) - 4) / 3 entries of 24
- * bytes: 2 MB at 8, 33.6 MB at 10, 134 MB at 11, 537 MB at 12. */
+ * at every value. At depth D the table holds (4^(D+1) - 4) / 3 entries of 16
+ * bytes: 1.4 MB at 8, 22.4 MB at 10, 89.5 MB at 11, 358 MB at 12. */
 #define SEED_JUMP_DEPTH_DEFAULT 10
 #define SEED_JUMP_DEPTH_MAX     12
 static_assert(SEED_JUMP_DEPTH_MAX <= 16, "seed_jump_pack packs at most 16 bases");
@@ -1051,25 +1051,21 @@ void FMI_search::seed_jump_children_t(int L, int64_t first, int64_t n)
 #ifdef ENABLE_PREFETCH
         if (i + SEED_JUMP_PF < n) {
             const SeedJumpEntry &q = par[i + SEED_JUMP_PF];
-            _mm_prefetch(cp_line<PL>(q.l), _MM_HINT_T0);
-            _mm_prefetch(cp_line<PL>(q.l + q.s), _MM_HINT_T0);
+            _mm_prefetch(cp_line<PL>(q.l()), _MM_HINT_T0);
+            _mm_prefetch(cp_line<PL>(q.l() + q.s()), _MM_HINT_T0);
         }
 #endif
         SMEM smem_;
         memset(&smem_, 0, sizeof(smem_));
-        smem_.k = par[i].l;
-        smem_.l = par[i].k;
-        smem_.s = par[i].s;
+        smem_.k = par[i].l();
+        smem_.l = par[i].k();
+        smem_.s = par[i].s();
         /* All four before any store, so the compiler can share the two
          * blocks' loads and popcounts among them (a store to ch[] may alias
          * cp_occ). */
         SMEM r[4];
         for (int c = 0; c < 4; c++) r[c] = backwardExt_t<PL>(smem_, (uint8_t)(3 - c));
-        for (int c = 0; c < 4; c++) {
-            ch[i * 4 + c].k = r[c].l;
-            ch[i * 4 + c].l = r[c].k;
-            ch[i * 4 + c].s = r[c].s;
-        }
+        for (int c = 0; c < 4; c++) ch[i * 4 + c].set(r[c].l, r[c].k, r[c].s);
     }
 }
 
@@ -1102,6 +1098,12 @@ void FMI_search::build_seed_jump_table(int n_threads)
     seed_jump_depth = 0;
     const int D = seed_jump_env_depth();
     if (D < 2) return;
+    /* An entry packs k, l and s in 40 bits each (SeedJumpEntry). All three are
+     * at most reference_seq_len + 1, and load_index and the shm attach refuse
+     * reference_seq_len > 0x7fffffffff (2^39 - 1) before the table is built,
+     * so they fit; this restates that bound where the packing relies on it. */
+    xassert(reference_seq_len > 0 && reference_seq_len <= 0x7fffffffffLL,
+            "seed jump table: reference_seq_len out of range for 40-bit entries");
 
     const int64_t total = seed_jump_level_off(D + 1);
     const size_t bytes = (size_t)total * sizeof(SeedJumpEntry);
@@ -1116,9 +1118,7 @@ void FMI_search::build_seed_jump_table(int n_threads)
     seed_jump_depth = D;
 
     for (int a = 0; a < 4; a++) {   // bsd_init_slot's 1-base interval
-        seed_jump[a].k = count[a];
-        seed_jump[a].l = count[3 - a];
-        seed_jump[a].s = count[a + 1] - count[a];
+        seed_jump[a].set(count[a], count[3 - a], count[a + 1] - count[a]);
     }
     const int P = D < SEED_JUMP_PREFIX ? D : SEED_JUMP_PREFIX;
     for (int L = 2; L <= P; L++)
@@ -2346,12 +2346,12 @@ void FMI_search::ls_prefetch_cp_occ(const BatchSlot *s)
 #endif
 }
 
-// Hint a jump-table entry: a 24-byte entry can straddle two lines.
+// Hint a jump-table entry: one line, since a 16-byte entry in the 64-byte
+// aligned table never straddles two.
 inline void FMI_search::seed_jump_prefetch(const SeedJumpEntry *e)
 {
 #ifdef ENABLE_PREFETCH
     _mm_prefetch((const char *)e, _MM_HINT_T0);
-    _mm_prefetch((const char *)e + sizeof(SeedJumpEntry) - 1, _MM_HINT_T0);
 #else
     (void)e;
 #endif
@@ -2920,9 +2920,9 @@ void FMI_search::ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
         const SeedJumpEntry *e = seed_jump + off + (code >> (2 * (dp - d)));
         const int32_t j = x + d - 1;
         SMEM nw = cur;
-        nw.k = e->k;
-        nw.l = e->l;
-        nw.s = e->s;
+        nw.k = e->k();
+        nw.l = e->l();
+        nw.s = e->s();
         nw.n = j;
 
         top[-1 - numPrev] = cur;
@@ -3664,10 +3664,10 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
         if (s->jump != nullptr) {
             const SeedJumpEntry e = *s->jump;
             s->jump   = nullptr;
-            s->smem.k = e.k;
-            s->smem.s = e.s;
+            s->smem.k = e.k();
+            s->smem.s = e.s();
             s->j      = s->x + minSeedLen - jd;
-            if (e.s != 0) {
+            if (s->smem.s != 0) {
                 bsd_prefetch_cp_occ_k<PL>(s);
                 return;
             }
@@ -3705,9 +3705,9 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
     if (s->jump != nullptr) {
         const SeedJumpEntry e = *s->jump;
         s->jump   = nullptr;
-        s->smem.k = e.k;
-        s->smem.l = e.l;
-        s->smem.s = e.s;
+        s->smem.k = e.k();
+        s->smem.l = e.l();
+        s->smem.s = e.s();
         s->smem.n = s->x + jd - 1;
         s->j      = s->x + jd;
         bsd_prefetch_cp_occ<PL>(s);

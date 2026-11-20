@@ -270,7 +270,7 @@ TEST_CASE("set_meth_s1_text: --meth SMEMs equal the stepped walk's and the seed 
           * doctest::test_suite("unit/mem_seed")) {
     const std::vector<Contig> orig = original_reference();
     const std::vector<Contig> seed = seed_reference(orig);
-    // No jump tables but the --meth load's (they cost 33.6 MB each at the default depth).
+    // No jump tables but the --meth load's (they cost 22.4 MB each at the default depth).
     bwa_tests::TempIndex oix(orig, 3, false);
     bwa_tests::TempIndex six(seed, 3, false);   // loaded with its pac: the plain text compare
     REQUIRE(six.bns()->n_holes > 0);
