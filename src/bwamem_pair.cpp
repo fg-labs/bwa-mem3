@@ -2573,11 +2573,15 @@ unsigned mem_matesw_skip_scan(const mem_matesw_skip_query_t *q, const mem_alnreg
 }
 
 /* With the values ascending, one lies in [lo, hi] exactly when the first value >= lo exists and is
- * <= hi; duplicates and the original order do not matter. */
+ * <= hi; duplicates and the original order do not matter. Only an orientation that is live and
+ * has not failed is searched: a failed one is set whatever the list holds and an empty interval
+ * holds no value, both as the return applies them. A library with one usable orientation, the
+ * usual case, then pays one search per anchor instead of four. */
 unsigned mem_matesw_skip_probe(const mem_matesw_skip_query_t *q, const int64_t *sorted, size_t n)
 {
     unsigned found = 0;
-    for (int r = 0; r < 4; ++r) {
+    for (unsigned need = q->live & ~q->failed & 15u; need; need &= need - 1) {
+        const int r = __builtin_ctz(need);
         const int64_t *p = std::lower_bound(sorted, sorted + n, q->lo[r]);
         found |= (unsigned)(p != sorted + n && *p <= q->hi[r]) << r;
     }
