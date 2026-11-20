@@ -1766,6 +1766,24 @@ private:
                                                         int32_t *query_cum_len_ar, int32_t minSeedLen,
                                                         SMEM *matchArray, int32_t max_readlength,
                                                         const BsdFirstWalkHint *bsd_hint);
+    /* The compact layout's bwtSeed drivers, kept out of line: the public entry
+     * points are inlined into mem_collect_smem, so with both layouts' drivers
+     * inlined there a change to the compact step moves the default layout's
+     * code (register allocation) too. Out of line, the compact code changes
+     * only these functions. One call per batch, so the call costs nothing. */
+    __attribute__((noinline))
+    int64_t bwtSeedStrategyAllPosOneThread_compact(uint8_t *enc_qdb, int32_t *max_intv_array,
+                                                   int32_t numReads, const bseq1_t *seq_,
+                                                   int32_t *query_cum_len_ar, int32_t minSeedLen,
+                                                   SMEM *matchArray);
+    __attribute__((noinline))
+    int64_t bwtSeedStrategyAllPosOneThread_lockstep_compact(uint8_t *enc_qdb,
+                                                            int32_t *max_intv_array, int32_t numReads,
+                                                            const bseq1_t *seq_,
+                                                            int32_t *query_cum_len_ar,
+                                                            int32_t minSeedLen, SMEM *matchArray,
+                                                            int32_t max_readlength,
+                                                            const BsdFirstWalkHint *bsd_hint);
     template <bool PL>
     void get_sa_entries_t(SMEM *smemArray, int64_t *coordArray, int32_t *coordCountArray,
                           uint32_t count, int32_t max_occ, int tid);

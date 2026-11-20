@@ -5854,11 +5854,28 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread(uint8_t *enc_qdb, int32_t *ma
                                                    int32_t minSeedLen, SMEM *matchArray)
 {
     return cp_compact
-        ? bwtSeedStrategyAllPosOneThread_t<true>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
+        ? bwtSeedStrategyAllPosOneThread_compact(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
                                                  minSeedLen, matchArray)
         : bwtSeedStrategyAllPosOneThread_t<false>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
                                                   minSeedLen, matchArray);
 }
+
+int64_t FMI_search::bwtSeedStrategyAllPosOneThread_compact(uint8_t *enc_qdb, int32_t *max_intv_array,
+                                                           int32_t numReads, const bseq1_t *seq_,
+                                                           int32_t *query_cum_len_ar, int32_t minSeedLen,
+                                                           SMEM *matchArray)
+{
+    return bwtSeedStrategyAllPosOneThread_t<true>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
+                                                  minSeedLen, matchArray);
+}
+
+/* One bwtSeed lockstep instantiation, called with the dispatchers' own
+ * arguments (bwtSeedStrategyAllPosOneThread_lockstep and its two out-of-line
+ * drivers). */
+#define BSD_LOCKSTEP_CALL(PL_, BWD_)                                                         \
+    bwtSeedStrategyAllPosOneThread_lockstep_t<PL_, BWD_>(enc_qdb, max_intv_array, numReads, seq_, \
+                                                         query_cum_len_ar, minSeedLen, matchArray, \
+                                                         max_readlength, bsd_hint)
 
 int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep(uint8_t *enc_qdb, int32_t *max_intv_array,
                                                             int32_t numReads, const bseq1_t *seq_,
@@ -5868,26 +5885,26 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep(uint8_t *enc_qdb, in
 {
     /* g_bwtseed_bwd_start picks the drivers with the walks' right-to-left start
      * (bsd_plan_jump); without it the driver is the forward walk alone. Same
-     * seeds either way in (rid, m, n, k, s). The right-to-left drivers sit
-     * behind one out-of-line call (bwtSeedStrategyAllPosOneThread_lockstep_bwd),
-     * so this function, and so its callers once the link inlines it, carries the
-     * forward drivers alone, as before the start existed: with all four driver
-     * copies inlined, the link stopped inlining mem_collect_smem into
-     * mem_kernel1_core and moved the seeding code. */
+     * seeds either way in (rid, m, n, k, s). The compact layout's drivers sit
+     * behind one out-of-line call (bwtSeedStrategyAllPosOneThread_lockstep_compact)
+     * and the default layout's right-to-left driver behind another
+     * (bwtSeedStrategyAllPosOneThread_lockstep_bwd), so this function, and so its
+     * callers once the link inlines it, carries the default layout's forward
+     * driver alone: with all four driver copies inlined, the link stopped
+     * inlining mem_collect_smem into mem_kernel1_core and moved the seeding code. */
+    if (cp_compact)
+        return bwtSeedStrategyAllPosOneThread_lockstep_compact(enc_qdb, max_intv_array, numReads, seq_,
+                                                               query_cum_len_ar, minSeedLen, matchArray,
+                                                               max_readlength, bsd_hint);
     if (g_bwtseed_bwd_start)
         return bwtSeedStrategyAllPosOneThread_lockstep_bwd(enc_qdb, max_intv_array, numReads, seq_,
                                                             query_cum_len_ar, minSeedLen, matchArray,
                                                             max_readlength, bsd_hint);
-    return cp_compact
-        ? bwtSeedStrategyAllPosOneThread_lockstep_t<true, false>(enc_qdb, max_intv_array, numReads, seq_,
-                                                                 query_cum_len_ar, minSeedLen, matchArray,
-                                                                 max_readlength, bsd_hint)
-        : bwtSeedStrategyAllPosOneThread_lockstep_t<false, false>(enc_qdb, max_intv_array, numReads, seq_,
-                                                                  query_cum_len_ar, minSeedLen, matchArray,
-                                                                  max_readlength, bsd_hint);
+    return BSD_LOCKSTEP_CALL(false, false);
 }
 
-/* The right-to-left drivers, kept out of line (bwtSeedStrategyAllPosOneThread_lockstep). */
+/* The default layout's right-to-left driver, kept out of line
+ * (bwtSeedStrategyAllPosOneThread_lockstep). */
 __attribute__((noinline))
 int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_bwd(uint8_t *enc_qdb, int32_t *max_intv_array,
                                                                 int32_t numReads, const bseq1_t *seq_,
@@ -5895,14 +5912,21 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_bwd(uint8_t *enc_qdb
                                                                 SMEM *matchArray, int32_t max_readlength,
                                                                 const BsdFirstWalkHint *bsd_hint)
 {
-    return cp_compact
-        ? bwtSeedStrategyAllPosOneThread_lockstep_t<true, true>(enc_qdb, max_intv_array, numReads, seq_,
-                                                                query_cum_len_ar, minSeedLen, matchArray,
-                                                                max_readlength, bsd_hint)
-        : bwtSeedStrategyAllPosOneThread_lockstep_t<false, true>(enc_qdb, max_intv_array, numReads, seq_,
-                                                                 query_cum_len_ar, minSeedLen, matchArray,
-                                                                 max_readlength, bsd_hint);
+    return BSD_LOCKSTEP_CALL(false, true);
 }
+
+int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_compact(uint8_t *enc_qdb,
+                                                                    int32_t *max_intv_array, int32_t numReads,
+                                                                    const bseq1_t *seq_,
+                                                                    int32_t *query_cum_len_ar,
+                                                                    int32_t minSeedLen, SMEM *matchArray,
+                                                                    int32_t max_readlength,
+                                                                    const BsdFirstWalkHint *bsd_hint)
+{
+    if (g_bwtseed_bwd_start) return BSD_LOCKSTEP_CALL(true, true);
+    return BSD_LOCKSTEP_CALL(true, false);
+}
+#undef BSD_LOCKSTEP_CALL
 
 void FMI_search::get_sa_entries(SMEM *smemArray, int64_t *coordArray, int32_t *coordCountArray, uint32_t count,
                                 int32_t max_occ, int tid)
