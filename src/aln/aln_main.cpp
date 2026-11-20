@@ -197,19 +197,40 @@ void ks_refine(const bntseq_t *bns, int n, bwa_seq_t *seqs, ubyte_t *pac, const 
     bwa_refine_gapped(bns, n, seqs, pac, pos.data(), bases.data());
 }
 
-/* --known-snvs: each read's genomic search_incomplete before its ALT-window search, then (the
- * window search sets the flag anew) that flag ORed with the window search's, with the read's own
- * flag restored to the genomic search's. A read either search stopped at -m keeps its stock result. */
-static void ks_save_stopped(int n, const bwa_seq_t *seqs, std::vector<uint8_t> *stopped)
+/* --known-snvs: one read's ALT-window search, kept beside its main search's hits. */
+struct ks_win_search_t {
+	bwt_aln1_t *aln = nullptr; // its hits (freed with the batch)
+	int n = 0;
+	uint8_t top2b = 0;   // it ended on its -R stop
+	uint8_t stopped = 0; // the read's genomic or ALT-window search stopped at -m (a read either
+	                     // search stopped keeps its stock result)
+};
+
+/* --known-snvs: after the main search of reads [0, n), their search on the ALT windows (window
+ * options ks_window_opt, duplicate state dup) into *win. Each read keeps its main search's hits,
+ * -R stop and search_incomplete; *win holds the window search's hits and -R stop, and whether
+ * either search stopped at -m. */
+static void ks_search_windows(const aln_opt_t *o, int n, bwa_seq_t *seqs, aln_dup_state_t *dup,
+							  std::vector<ks_win_search_t> *win)
 {
-	stopped->resize(n);
-	for (int i = 0; i < n; ++i) (*stopped)[i] = seqs[i].search_incomplete ? 1 : 0;
-}
-static void ks_merge_stopped(int n, bwa_seq_t *seqs, std::vector<uint8_t> *stopped)
-{
+	win->assign(n, ks_win_search_t());
+	// park the main search's hits, -R stop and -m stop while the window search sets them anew
 	for (int i = 0; i < n; ++i) {
-		const uint8_t genomic = (*stopped)[i];
-		(*stopped)[i] = genomic | (seqs[i].search_incomplete ? 1 : 0);
+		ks_win_search_t &w = (*win)[i];
+		w.aln = seqs[i].aln; w.n = seqs[i].n_aln; w.top2b = seqs[i].top2b;
+		w.stopped = seqs[i].search_incomplete ? 1 : 0;
+		seqs[i].aln = 0; seqs[i].n_aln = 0;
+	}
+	const gap_opt_t window = ks_window_opt(o->gap);
+	aln_search_batch(o->ks_windows->bwt, n, seqs, &window, o->gap.n_threads, dup);
+	for (int i = 0; i < n; ++i) {
+		ks_win_search_t &w = (*win)[i];
+		std::swap(w.aln, seqs[i].aln);
+		std::swap(w.n, seqs[i].n_aln);
+		const uint8_t main_top2b = w.top2b, genomic = w.stopped;
+		w.top2b = seqs[i].top2b;
+		seqs[i].top2b = main_top2b;
+		w.stopped = genomic | (seqs[i].search_incomplete ? 1 : 0);
 		seqs[i].search_incomplete = genomic;
 	}
 }
@@ -221,11 +242,9 @@ struct se_ctx_t {
 	ubyte_t *pac;
 	bwa_seq_t *seqs;
 	fmt_bufs_t *fb;
-	bwt_aln1_t **ks_aln = nullptr;         // --known-snvs: each read's window hits (null without)
-	const int *ks_n = nullptr;
-	const uint8_t *ks_stopped = nullptr;   // per read: its genomic or window search stopped at -m
+	const ks_win_search_t *ks_win = nullptr; // --known-snvs: each read's window search (null without)
 	std::vector<int64_t> *ks_count = nullptr; // per thread, KS_N_OUTCOMES counters each
-	struct ks_rec_t *ks_rec = nullptr;     // per read: its sites, twin and XV (with ks_aln)
+	struct ks_rec_t *ks_rec = nullptr;     // per read: its sites, twin and XV (with ks_win)
 	int ks_phase = 0;                      // 0: place and print; 1: place only; 2: print only
 };
 
@@ -259,13 +278,14 @@ void se_post_worker(void *data, int st, int n, int tid)
 	bwa_seq_t *seqs = c->seqs + st;
 	if (c->ks_phase != 2) {
 		bwa_cal_pac_pos(c->bns, c->bwt, n, seqs, c->o->gap.max_diff, c->o->gap.fnr);
-		std::vector<int64_t> alt_site(c->ks_aln ? n : 0, -1);
-		if (c->ks_aln) {
+		std::vector<int64_t> alt_site(c->ks_win ? n : 0, -1);
+		if (c->ks_win) {
 			int64_t *cnt = c->ks_count->data() + (size_t)tid * KS_N_OUTCOMES;
-			for (int i = 0; i < n; ++i)
+			for (int i = 0; i < n; ++i) {
+				const ks_win_search_t &w = c->ks_win[st + i];
 				++cnt[ks_override(c->o->ks_windows, c->bns, c->bwt, &c->o->gap, c->o->max_xa_hits, seqs + i,
-								  c->ks_aln[st + i], c->ks_n[st + i], &alt_site[i], nullptr,
-								  c->ks_stopped[st + i])];
+								  w.aln, w.n, w.top2b, &alt_site[i], nullptr, w.stopped)];
+			}
 		}
 		ks_refine(c->bns, n, seqs, c->pac, alt_site.empty() ? nullptr : alt_site.data());
 		if (c->ks_rec) {
@@ -303,9 +323,7 @@ struct pe_ctx_t {
 	std::vector<long long> cnt_chg;       // per thread
 	std::vector<uint64_t> sw_cnt;         // per thread: n_tot[0..1], n_mapped[0..1]
 	// --known-snvs (all null without): per end, per pair
-	bwt_aln1_t **ks_aln[2] = {nullptr, nullptr}; // the window hits
-	const int *ks_n[2] = {nullptr, nullptr};
-	const uint8_t *ks_stopped[2] = {nullptr, nullptr};      // as se_ctx_t
+	const ks_win_search_t *ks_win[2] = {nullptr, nullptr};  // as se_ctx_t
 	std::vector<pe_hit_t> *ks_hits[2] = {nullptr, nullptr}; // a credited end's hits, for the pairing
 	int64_t *ks_alt[2] = {nullptr, nullptr};                // the final placement's ALT (aln_site_key), or -1
 	ks_rec_t *ks_rec[2] = {nullptr, nullptr};
@@ -329,7 +347,7 @@ void pe_post_worker(void *data, int st, int n, int tid)
 {
 	pe_ctx_t *c = (pe_ctx_t*)data;
 	bwa_seq_t *s[2] = {c->seqs[0] + st, c->seqs[1] + st};
-	const bool ks = c->ks_aln[0] != nullptr;
+	const bool ks = c->ks_win[0] != nullptr;
 	if (c->ks_phase != 2) {
 		// --known-snvs: each end credited after the insert size is estimated from stock MAPQs
 		if (ks) {
@@ -337,9 +355,9 @@ void pe_post_worker(void *data, int st, int n, int tid)
 			for (int j = 0; j < 2; ++j)
 				for (int i = 0; i < n; ++i) {
 					int64_t a;
-					++cnt[ks_override(c->o->ks_windows, c->bns, c->bwt, &c->o->gap, 0, s[j] + i,
-									  c->ks_aln[j][st + i], c->ks_n[j][st + i], &a, &c->ks_hits[j][st + i],
-									  c->ks_stopped[j][st + i])];
+					const ks_win_search_t &w = c->ks_win[j][st + i];
+					++cnt[ks_override(c->o->ks_windows, c->bns, c->bwt, &c->o->gap, 0, s[j] + i, w.aln, w.n,
+									  w.top2b, &a, &c->ks_hits[j][st + i], w.stopped)];
 				}
 		}
 		const std::vector<pe_hit_t> *h[2] = {ks ? c->ks_hits[0] + st : nullptr, ks ? c->ks_hits[1] + st : nullptr};
@@ -440,23 +458,23 @@ void ks_place_twins(const aln_opt_t *o, const bwt_t *bwt, const bntseq_t *bns, s
 	bwa_seq_t *tw = (bwa_seq_t*)aln_calloc(nt, sizeof(bwa_seq_t));
 	for (int j = 0; j < nt; ++j) ks_make_read(tw + j, rec[idx[j]].tseq.data(), (int)rec[idx[j]].tseq.size(), is_comp);
 	const int n_threads = o->gap.n_threads < 1 ? 1 : o->gap.n_threads;
-	const gap_opt_t discovery = ks_discovery_opt(o->gap);
+	const gap_opt_t window = ks_window_opt(o->gap);
 	aln_dup_state_t win_dup, main_dup;
-	aln_search_batch(o->ks_windows->bwt, nt, tw, &discovery, n_threads, o->share_dup_search ? &win_dup : nullptr);
-	std::vector<bwt_aln1_t*> win_aln(nt);
-	std::vector<int> win_n(nt), incomplete(nt);
+	aln_search_batch(o->ks_windows->bwt, nt, tw, &window, n_threads, o->share_dup_search ? &win_dup : nullptr);
+	std::vector<ks_win_search_t> win(nt); // the main search below sets the read's fields anew
 	for (int j = 0; j < nt; ++j) {
-		incomplete[j] = tw[j].search_incomplete;
-		win_aln[j] = tw[j].aln; win_n[j] = tw[j].n_aln;
+		win[j].aln = tw[j].aln; win[j].n = tw[j].n_aln; win[j].top2b = tw[j].top2b;
+		win[j].stopped = tw[j].search_incomplete ? 1 : 0;
 		tw[j].aln = 0; tw[j].n_aln = 0;
 	}
 	aln_search_batch(bwt, nt, tw, &o->gap, n_threads, o->share_dup_search ? &main_dup : nullptr);
 	for (int j = 0; j < nt; ++j) {
 		ks_rec_t &r = rec[idx[j]];
-		r.twin_same = incomplete[j] || tw[j].search_incomplete ? -1
-			: ks_twin_place(o->ks_windows, bns, bwt, &o->gap, tw + j, win_aln[j], win_n[j],
+		// a twin either search stopped at -m is not placed (nor searched again)
+		r.twin_same = win[j].stopped || tw[j].search_incomplete ? -1
+			: ks_twin_place(o->ks_windows, bns, bwt, &o->gap, tw + j, win[j].aln, win[j].n, win[j].top2b,
 							r.pos, r.strand, &r.twin_mapq);
-		free(win_aln[j]);
+		free(win[j].aln);
 	}
 	bwa_free_read_seq(nt, tw);
 }
@@ -475,9 +493,9 @@ struct ks_twin_pe_ctx_t {
 	ubyte_t *pac;
 	const isize_info_t *ii;
 	bwa_seq_t *tw[2];
-	bwt_aln1_t **win_aln[2];
-	const int *win_n[2];
-	int *incomplete;          // per twin pair: crediting the twin was incomplete
+	const ks_win_search_t *win[2]; // per end, per twin pair (stopped unused: see `stopped`)
+	const uint8_t *stopped;   // per twin pair: a search of either end stopped at -m
+	int *incomplete;          // per twin pair: a search stopped at -m, or crediting the twin was incomplete
 	int32_t *moved_span[2];   // per twin pair and end: bwa_pe_pair's moved_span
 	const pe_alt_sites_t *rescue;
 };
@@ -500,8 +518,11 @@ void ks_twin_pe_worker(void *data, int st, int n, int tid)
 		hits[j].resize(n);
 		for (int i = 0; i < n; ++i) {
 			int64_t a;
-			const ks_outcome_t r = ks_override(c->o->ks_windows, c->bns, c->bwt, &c->o->gap, 0, s[j] + i,
-											   c->win_aln[j][st + i], c->win_n[j][st + i], &a, &hits[j][i]);
+			// A twin pair a search stopped at -m is incomplete whatever crediting finds (its XV twin
+			// fields are not printed), so, as for a read, neither index is searched again for it.
+			const ks_win_search_t &w = c->win[j][st + i];
+			const ks_outcome_t r = ks_override(c->o->ks_windows, c->bns, c->bwt, &c->o->gap, 0, s[j] + i, w.aln, w.n,
+											   w.top2b, &a, &hits[j][i], c->stopped[st + i] != 0);
 			if (r == KS_INCOMPLETE) c->incomplete[st + i] = 1;
 		}
 	}
@@ -540,25 +561,26 @@ void ks_place_twins_pe(const aln_opt_t *o, const bwt_t *bwt, const bntseq_t *bns
 		ks_make_read(tw[1 - j] + t, ms.data(), (int)ms.size(), is_comp, (int)m->full_len);
 	}
 	const int n_threads = o->gap.n_threads < 1 ? 1 : o->gap.n_threads;
-	std::vector<bwt_aln1_t*> win_aln[2];
-	std::vector<int> win_n[2];
+	std::vector<ks_win_search_t> win[2]; // the main search below sets the read's fields anew
 	for (int j = 0; j < 2; ++j) {
-		const gap_opt_t discovery = ks_discovery_opt(o->gap);
+		const gap_opt_t window = ks_window_opt(o->gap);
 		aln_dup_state_t win_dup, main_dup;
-		aln_search_batch(o->ks_windows->bwt, nt, tw[j], &discovery, n_threads, o->share_dup_search ? &win_dup : nullptr);
-		win_aln[j].resize(nt);
-		win_n[j].resize(nt);
+		aln_search_batch(o->ks_windows->bwt, nt, tw[j], &window, n_threads, o->share_dup_search ? &win_dup : nullptr);
+		win[j].resize(nt);
 		for (int t = 0; t < nt; ++t) {
 			incomplete[t] |= tw[j][t].search_incomplete;
-			win_aln[j][t] = tw[j][t].aln; win_n[j][t] = tw[j][t].n_aln;
+			win[j][t].aln = tw[j][t].aln; win[j][t].n = tw[j][t].n_aln; win[j][t].top2b = tw[j][t].top2b;
 			tw[j][t].aln = 0; tw[j][t].n_aln = 0;
 		}
 		aln_search_batch(bwt, nt, tw[j], &o->gap, n_threads, o->share_dup_search ? &main_dup : nullptr);
 		for (int t = 0; t < nt; ++t) incomplete[t] |= tw[j][t].search_incomplete;
 	}
+	// every search has run: the pairs any of them stopped at -m, before crediting adds its own
+	const std::vector<uint8_t> stopped(incomplete.begin(), incomplete.end());
 	ks_twin_pe_ctx_t c;
 	c.o = o, c.bwt = bwt, c.bns = bns, c.pac = pac, c.ii = ii;
-	for (int j = 0; j < 2; ++j) c.tw[j] = tw[j], c.win_aln[j] = win_aln[j].data(), c.win_n[j] = win_n[j].data();
+	for (int j = 0; j < 2; ++j) c.tw[j] = tw[j], c.win[j] = win[j].data();
+	c.stopped = stopped.data();
 	c.incomplete = incomplete.data();
 	std::vector<int32_t> moved_span[2];
 	for (int j = 0; j < 2; ++j) moved_span[j].assign(nt, -1), c.moved_span[j] = moved_span[j].data();
@@ -574,7 +596,7 @@ void ks_place_twins_pe(const aln_opt_t *o, const bwt_t *bwt, const bntseq_t *bns
 			&& ks_twin_pair_same_contig(bns, q, tw[1 - j] + t, r.pos, moved_span[j][t], moved_span[1 - j][t]);
 	}
 	for (int j = 0; j < 2; ++j) {
-		for (bwt_aln1_t *a : win_aln[j]) free(a);
+		for (const ks_win_search_t &w : win[j]) free(w.aln);
 		bwa_free_read_seq(nt, tw[j]);
 	}
 }
@@ -638,37 +660,16 @@ int aln_run_se(const aln_opt_t *o, const bwt_t *bwt, const bntseq_t *bns, ubyte_
 		const int n_shared = aln_search_batch(bwt, n_seqs, seqs, &o->gap, o->gap.n_threads, dup);
 		if (bwa_verbose >= 4) fprintf(stderr, "[M::aln] %d of %d reads shared an identical read's search.\n", n_shared, n_seqs);
 		// --known-snvs: the same search on the ALT windows, kept beside the main search's hits
-		std::vector<bwt_aln1_t*> ks_aln;
-		std::vector<int> ks_n;
-		std::vector<uint8_t> ks_stopped;
-		if (o->ks_windows) {
-			ks_aln.resize(n_seqs);
-			ks_n.resize(n_seqs);
-			std::vector<uint8_t> main_top2b(n_seqs); // the main search's -R stop (ks_merge reads it)
-			for (int i = 0; i < n_seqs; ++i) {
-				ks_aln[i] = seqs[i].aln; ks_n[i] = seqs[i].n_aln; main_top2b[i] = seqs[i].top2b;
-				seqs[i].aln = 0; seqs[i].n_aln = 0;
-			}
-			ks_save_stopped(n_seqs, seqs, &ks_stopped);
-			const gap_opt_t discovery = ks_discovery_opt(o->gap);
-			aln_search_batch(o->ks_windows->bwt, n_seqs, seqs, &discovery, o->gap.n_threads,
-			                 o->share_dup_search ? &win_dup_state : nullptr);
-			ks_merge_stopped(n_seqs, seqs, &ks_stopped);
-			for (int i = 0; i < n_seqs; ++i) {
-				std::swap(ks_aln[i], seqs[i].aln);
-				std::swap(ks_n[i], seqs[i].n_aln);
-				seqs[i].top2b = main_top2b[i];
-			}
-		}
+		std::vector<ks_win_search_t> ks_win;
+		if (o->ks_windows)
+			ks_search_windows(o, n_seqs, seqs, o->share_dup_search ? &win_dup_state : nullptr, &ks_win);
 		// serial and in read order: bwa_aln2seq_core draws from drand48
 		for (int i = 0; i < n_seqs; ++i)
 			bwa_aln2seq_core(seqs[i].n_aln, seqs[i].aln, &seqs[i], 1, o->max_xa_hits);
 		se_ctx_t c = {o, bwt, bns, pac, seqs, &fb};
 		std::vector<ks_rec_t> ks_rec;
 		if (o->ks_windows) {
-			c.ks_aln = ks_aln.data();
-			c.ks_n = ks_n.data();
-			c.ks_stopped = ks_stopped.data();
+			c.ks_win = ks_win.data();
 			c.ks_count = &ks_count;
 			ks_rec.resize(n_seqs);
 			c.ks_rec = ks_rec.data();
@@ -682,7 +683,7 @@ int aln_run_se(const aln_opt_t *o, const bwt_t *bwt, const bntseq_t *bns, ubyte_
 		int stop;
 		if (fb.write(out, &stop) != 0) ret = 1;
 		bwa_free_read_seq(n_seqs, seqs);
-		for (bwt_aln1_t *a : ks_aln) free(a);
+		for (const ks_win_search_t &w : ks_win) free(w.aln);
 		if (ret) { // the batch read ahead is never aligned
 			ahead.abandon();
 			if (next.seqs) bwa_free_read_seq(next.n, next.seqs);
@@ -834,32 +835,14 @@ int aln_run_pe(const aln_opt_t *o, const bwt_t *bwt, const bntseq_t *bns, ubyte_
 		[&](int n_seqs, const int *n_in, bwa_seq_t **seqs, fmt_bufs_t &fb,
 			isize_info_t &last_ii, int64_t) {
 		// each file is its own batch: the gap-open cap follows that file's longest read
-		std::vector<bwt_aln1_t*> ks_aln[2];
-		std::vector<int> ks_n[2];
-		std::vector<uint8_t> ks_stopped[2];
+		std::vector<ks_win_search_t> ks_win[2];
 		for (int m = 0; m < 2; ++m) {
 			const int n_shared = aln_search_batch(bwt, n_in[m], seqs[m], &o->gap, o->gap.n_threads, dup[m]);
 			if (bwa_verbose >= 4)
 				fprintf(stderr, "[M::aln] read %d: %d of %d reads shared an identical read's search.\n", m + 1, n_shared, n_in[m]);
 			if (!o->ks_windows) continue;
 			// --known-snvs: the same search on the ALT windows, kept beside the main search's hits
-			ks_aln[m].resize(n_in[m]);
-			ks_n[m].resize(n_in[m]);
-			std::vector<uint8_t> main_top2b(n_in[m]); // the main search's -R stop (ks_merge reads it)
-			for (int i = 0; i < n_in[m]; ++i) {
-				ks_aln[m][i] = seqs[m][i].aln; ks_n[m][i] = seqs[m][i].n_aln; main_top2b[i] = seqs[m][i].top2b;
-				seqs[m][i].aln = 0; seqs[m][i].n_aln = 0;
-			}
-			ks_save_stopped(n_in[m], seqs[m], &ks_stopped[m]);
-			const gap_opt_t discovery = ks_discovery_opt(o->gap);
-			aln_search_batch(o->ks_windows->bwt, n_in[m], seqs[m], &discovery, o->gap.n_threads,
-			                 o->share_dup_search ? &win_dup_state[m] : nullptr);
-			ks_merge_stopped(n_in[m], seqs[m], &ks_stopped[m]);
-			for (int i = 0; i < n_in[m]; ++i) {
-				std::swap(ks_aln[m][i], seqs[m][i].aln);
-				std::swap(ks_n[m][i], seqs[m][i].n_aln);
-				seqs[m][i].top2b = main_top2b[i];
-			}
+			ks_search_windows(o, n_in[m], seqs[m], o->share_dup_search ? &win_dup_state[m] : nullptr, &ks_win[m]);
 		}
 		// bwa_cal_pac_pos_pe, stage by stage: the drand48 pass serially in stock order, then
 		// positions in parallel, the insert-size barrier, then the per-pair work in parallel
@@ -883,9 +866,7 @@ int aln_run_pe(const aln_opt_t *o, const bwt_t *bwt, const bntseq_t *bns, ubyte_
 				ks_hits[j].resize(n_seqs);
 				ks_alt[j].assign(n_seqs, -1);
 				ks_rec[j].resize(n_seqs);
-				c.ks_aln[j] = ks_aln[j].data();
-				c.ks_n[j] = ks_n[j].data();
-				c.ks_stopped[j] = ks_stopped[j].data();
+				c.ks_win[j] = ks_win[j].data();
 				c.ks_hits[j] = ks_hits[j].data();
 				c.ks_alt[j] = ks_alt[j].data();
 				c.ks_rec[j] = ks_rec[j].data();
@@ -900,7 +881,7 @@ int aln_run_pe(const aln_opt_t *o, const bwt_t *bwt, const bntseq_t *bns, ubyte_
 		fb.reset();
 		kt_for_nt(pe_post_worker, &c, n_seqs, n_threads);
 		for (int j = 0; j < 2; ++j)
-			for (bwt_aln1_t *a : ks_aln[j]) free(a);
+			for (const ks_win_search_t &w : ks_win[j]) free(w.aln);
 		long long cnt_chg = 0;
 		uint64_t n_tot[2] = {0, 0}, n_mapped[2] = {0, 0};
 		for (int t = 0; t < n_threads; ++t) {

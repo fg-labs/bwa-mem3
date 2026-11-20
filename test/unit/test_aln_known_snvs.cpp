@@ -270,6 +270,14 @@ std::string tag(const std::vector<std::string> &r, const std::string &prefix)
     return "";
 }
 
+// Replaces the tag with `value`'s two-letter name and type (e.g. "XA:Z:...") in r; it must be there.
+void set_tag(std::vector<std::string> &r, const std::string &value)
+{
+    for (size_t i = 11; i < r.size(); ++i)
+        if (r[i].compare(0, 5, value, 0, 5) == 0) { r[i] = value; return; }
+    FAIL("no " << value.substr(0, 5) << " tag to replace");
+}
+
 } // namespace
 
 TEST_CASE("aln_known_snvs: merge guards cover large options and distinct combined loci"
@@ -338,10 +346,10 @@ TEST_CASE("aln_known_snvs: merge guards cover large options and distinct combine
     // A search that stopped at -m may lack competitors: a read that would be credited keeps its
     // stock result (and no listed hits); the other outcomes are unchanged.
     std::vector<ba::pe_hit_t> stopped_hits(1);
-    CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, win.data(), win.size(), &alt, &stopped_hits, true)
+    CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, win.data(), win.size(), false, &alt, &stopped_hits, true)
           == (expected == ba::KS_CREDITED || top2b ? ba::KS_INCOMPLETE : expected));
     CHECK(s.pos == 7); CHECK(alt == -1); CHECK(stopped_hits.empty());
-    CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, win.data(), win.size(), &alt) == expected);
+    CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, win.data(), win.size(), false, &alt) == expected);
     if (expected != ba::KS_CREDITED) { CHECK(s.pos == 7); CHECK(alt == -1); }
     ba::bwt_destroy(bwt); free(opt);
 }
@@ -372,18 +380,307 @@ TEST_CASE("aln_known_snvs: a read whose search stopped at -m is not searched aga
     ba::bwt_aln1_t own = {}; own.k = own.l = rows[300]; own.score = opt->s_gapo; own.n_gapo = 1;
     ba::bwt_aln1_t win = {}; win.k = win.l = rows[400]; win.score = 3 * opt->s_mm; win.n_mm = 3;
     // the premise: the merged set (best 9, cap 4) is wider than the ceiling the main search took
-    REQUIRE(ba::ks_cuts_too_tight(opt, 4, &own, 1, false, 3 * opt->s_mm, 4));
+    REQUIRE(ba::ks_cuts_too_tight(opt, 4, &own, 1, false, 3 * opt->s_mm, 4, ba::KS_MAIN_SEARCH));
     uint8_t seq[120] = {};
     // In a child: a second search would dereference the null index there, not in the runner.
     const int stopped = bwa_tests::run_in_child([&] {
         ba::bwa_seq_t s = {}; s.len = 120; s.seq = seq;
         s.aln = &own; s.n_aln = 1; s.pos = 7;
         int64_t alt = -1;
-        _exit((int)ba::ks_override(&w, w.bns, nullptr, opt, 0, &s, &win, 1, &alt, nullptr, true));
+        _exit((int)ba::ks_override(&w, w.bns, nullptr, opt, 0, &s, &win, 1, false, &alt, nullptr, true));
     });
     REQUIRE(WIFEXITED(stopped));
     CHECK(WEXITSTATUS(stopped) == (int)ba::KS_INCOMPLETE);
     ba::bwt_destroy(bwt); free(opt);
+}
+
+TEST_CASE("aln_known_snvs: an ALT-window search run again that stops at -m keeps the stock result"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    namespace ba = bwa_aln;
+    KsIndex x;
+    FMI_search fmi(x.prefix.c_str()); fmi.load_index(true, 1, false);
+    ba::bwt_t *bwt = ba::bwt_from_fmi(&fmi);
+    // As "merge guards" above: one synthetic window hit at 400, over the site at 499.
+    ba::ks_windows_t w; w.bns = fmi.idx->bns; w.bwt = bwt;
+    w.win.resize(w.bns->n_seqs);
+    w.win[0].rid = 0; w.win[0].beg = 0; w.win[0].len = x.c1.size();
+    w.win[0].site_pos = 499; w.win[0].alt = 0;
+    ba::bwt_aln1_t win = {};
+    bool found = false;
+    for (ba::bwtint_t r = 0; r <= bwt->seq_len && !found; ++r) {
+        int strand;
+        if (ba::bwa_sa2pos(w.bns, bwt, r, 120, &strand) == 400 && strand == 0) { win.k = win.l = r; found = true; }
+    }
+    REQUIRE(found);
+    ba::gap_opt_t *opt = ba::gap_init_opt(); opt->fnr = -1; opt->max_diff = 2;
+    opt->max_entries = 0; // any search run again stops at -m at once
+    uint8_t seq[120] = {};
+    auto read = [&]() { ba::bwa_seq_t s = {}; s.len = 120; s.seq = seq; s.pos = 7; return s; };
+    int64_t alt = -1;
+    std::vector<ba::pe_hit_t> hits(1);
+    // The window search ended on its -R stop: it runs again, that search stops at -m, and the read
+    // keeps its stock result; a twin is incomplete.
+    ba::bwa_seq_t s = read();
+    CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, &win, 1, true, &alt, &hits) == ba::KS_INCOMPLETE);
+    CHECK(s.pos == 7); CHECK(alt == -1);
+    int mapq = -1;
+    CHECK(ba::ks_twin_place(&w, w.bns, bwt, opt, &s, &win, 1, true, 400, 0, &mapq) == -1);
+    // Without the stop nothing runs again and the window hit is credited.
+    CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, &win, 1, false, &alt, &hits) == ba::KS_CREDITED);
+    CHECK(s.pos == 400);
+    free(s.multi); free(opt); ba::bwt_destroy(bwt);
+}
+
+TEST_CASE("aln_known_snvs: an ALT-window search runs again on any -R stop within the merged cut"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    namespace ba = bwa_aln;
+    ba::gap_opt_t *opt = ba::gap_init_opt(); opt->max_diff = 4;
+    const int M = opt->s_mm, O = opt->s_gapo;
+    // The search's own hits: a gapped best (one difference) and a worse hit behind it (only the
+    // lowest score and the first hit's differences matter here).
+    std::vector<ba::bwt_aln1_t> a(2);
+    a[0].score = O; a[0].n_gapo = 1; a[1].score = O + M - 1; a[1].n_mm = 2; // its ceiling: 2
+    // Its own best is the merged best (cap 2): the main search's -R stop lost nothing the merge
+    // keeps (its best stratum counts loci), but a window search's counted a locus once per window.
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, true, O, 2, ba::KS_MAIN_SEARCH));
+    CHECK(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, true, O, 2, ba::KS_WINDOW_SEARCH));
+    // Without the stop, its own ceiling is the merged one: no second search.
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, false, O, 2, ba::KS_WINDOW_SEARCH));
+    // A cheaper hit elsewhere with three mismatches (9, cap 4) loosens the ceiling.
+    CHECK(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, false, 3 * M, 4, ba::KS_WINDOW_SEARCH));
+    CHECK(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, false, 3 * M, 4, ba::KS_MAIN_SEARCH));
+    // A stop at or past the merged best + M lost only hits the merged cut drops: a cheaper exact hit
+    // (0, cap 1) is M + 8 below its own.
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, true, 0, 1, ba::KS_WINDOW_SEARCH));
+    // A window search's own best below the merged one (a row across two windows, which the merge
+    // drops): its score cut may have dropped hits the merge keeps.
+    CHECK(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, false, O + M, 2, ba::KS_WINDOW_SEARCH));
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, false, O + M, 2, ba::KS_MAIN_SEARCH));
+    // Under -N (no ceiling, no score cut) only a main search's -R stop counts, when the merged best
+    // ties or improves on its own best: the window search takes no -R stop there (ks_window_opt),
+    // so it is never run again.
+    opt->mode |= BWA_MODE_NONSTOP;
+    CHECK(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, true, 0, 2, ba::KS_MAIN_SEARCH));
+    CHECK(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, true, O, 2, ba::KS_MAIN_SEARCH));
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, true, O, 2, ba::KS_WINDOW_SEARCH));
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, true, 0, 2, ba::KS_WINDOW_SEARCH));
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, false, 3 * M, 4, ba::KS_WINDOW_SEARCH));
+    // nor for an own best below the merged best (a row across two windows): under -N it took no
+    // score cut, so it dropped nothing
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, false, O + M, 2, ba::KS_WINDOW_SEARCH));
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 4, a.data(), 2, false, INT32_MAX, 2, ba::KS_WINDOW_SEARCH));
+    free(opt);
+}
+
+TEST_CASE("aln_known_snvs: the plain ALT-window search takes the user's cuts (no ceiling under positive -e), and no -R under -N"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    namespace ba = bwa_aln;
+    ba::gap_opt_t *opt = ba::gap_init_opt(); opt->max_top2 = 5; opt->max_diff = 3;
+    for (bool nonstop : {false, true}) {
+        CAPTURE(nonstop);
+        if (nonstop) opt->mode |= BWA_MODE_NONSTOP;
+        const ba::gap_opt_t w = ba::ks_window_opt(*opt);
+        CHECK(w.mode == opt->mode);
+        CHECK(w.max_top2 == (nonstop ? INT_MAX : 5));
+        CHECK(w.max_diff == 3); CHECK(w.s_mm == opt->s_mm);
+        CHECK(w.max_gapo == opt->max_gapo); CHECK(w.max_gape == opt->max_gape);
+        CHECK(w.max_entries == opt->max_entries);
+    }
+    // Positive -e (BWA_MODE_GAPE cleared): the window search keeps the read's difference budget
+    // (no top-2 ceiling, which would also bound its deletions); nothing else differs, and
+    // ks_cuts_too_tight then never counts a ceiling against it. Without -e the options are the
+    // user's exactly, and a looser merged ceiling runs the window search again.
+    opt->mode &= ~BWA_MODE_NONSTOP;
+    CHECK((ba::ks_window_opt(*opt).mode & BWA_MODE_KEEP_DIFF) == 0);
+    std::vector<ba::bwt_aln1_t> a(1);
+    a[0].score = 3; a[0].n_mm = 1; // own ceiling 2
+    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 1, false, 3, 3, ba::KS_WINDOW_SEARCH));
+    opt->mode &= ~BWA_MODE_GAPE;
+    {
+        const ba::gap_opt_t w = ba::ks_window_opt(*opt);
+        CHECK(w.mode == (opt->mode | BWA_MODE_KEEP_DIFF));
+        CHECK(w.max_top2 == 5);
+        CHECK(w.max_diff == 3); CHECK(w.s_mm == opt->s_mm);
+        CHECK(w.max_gapo == opt->max_gapo); CHECK(w.max_gape == opt->max_gape);
+        CHECK(w.max_entries == opt->max_entries);
+    }
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 1, false, 3, 3, ba::KS_WINDOW_SEARCH));
+    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 1, false, 3, 3, ba::KS_MAIN_SEARCH)); // the main search took it
+    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 1, true, 3, 3, ba::KS_WINDOW_SEARCH)); // its -R stop still counts
+    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 1, false, 4, 3, ba::KS_WINDOW_SEARCH)); // and a cross-window best
+    // One predicate (ks_window_keeps_diff) decides both the bit ks_window_opt sets and whether
+    // ks_cuts_too_tight counts a window search's own ceiling.
+    for (bool gape : {false, true})
+        for (bool nonstop : {false, true}) {
+            CAPTURE(gape); CAPTURE(nonstop);
+            ba::gap_opt_t o = *opt;
+            o.mode &= ~(BWA_MODE_GAPE | BWA_MODE_NONSTOP);
+            if (gape) o.mode |= BWA_MODE_GAPE;
+            if (nonstop) o.mode |= BWA_MODE_NONSTOP;
+            CHECK(ba::ks_window_keeps_diff(&o) == !gape);
+            CHECK(((ba::ks_window_opt(o).mode & BWA_MODE_KEEP_DIFF) != 0) == ba::ks_window_keeps_diff(&o));
+            if (!nonstop) // -N returns before the ceiling test
+                CHECK(ba::ks_cuts_too_tight(&o, 3, a.data(), 1, false, 3, 3, ba::KS_WINDOW_SEARCH) == gape);
+        }
+    free(opt);
+}
+
+TEST_CASE("aln_known_snvs: a read whose search stopped at -m is not searched again on the ALT-window index"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // A read whose first genomic or ALT-window search stopped at -m keeps its stock record whatever
+    // a second search finds, so neither index is searched again; where the window search's cuts
+    // were too tight the read is KS_INCOMPLETE (whether a window hit covers a site is unknown
+    // without that search).
+    namespace ba = bwa_aln;
+    KsIndex x;
+    FMI_search fmi(x.prefix.c_str()); fmi.load_index(true, 1, false);
+    ba::bwt_t *bwt = ba::bwt_from_fmi(&fmi);
+    ba::ks_windows_t w; w.bns = fmi.idx->bns; w.bwt = bwt;
+    w.win.resize(w.bns->n_seqs);
+    w.win[0].rid = 0; w.win[0].beg = 0; w.win[0].len = x.c1.size(); w.win[0].alt = 0;
+    // One synthetic exact window hit at 400 (span 120), which ended on its -R stop.
+    ba::bwt_aln1_t win = {};
+    bool found = false;
+    for (ba::bwtint_t r = 0; r <= bwt->seq_len && !found; ++r) {
+        int strand;
+        if (ba::bwa_sa2pos(w.bns, bwt, r, 120, &strand) == 400 && strand == 0) { win.k = win.l = r; found = true; }
+    }
+    REQUIRE(found);
+    ba::gap_opt_t *opt = ba::gap_init_opt(); opt->fnr = -1; opt->max_diff = 2; // default -m
+    // The read's bases: 120 A, which have no placement within two differences on the random
+    // reference, so a window search run again finds no hit at all.
+    uint8_t seq[120] = {};
+    SUBCASE("the window hit covers its site") {
+        // Merged best 0 (the window hit), cap 1: the window search's -R stop fell within the merged
+        // best + M, so its cuts were too tight (ks_cuts_too_tight, window).
+        w.win[0].site_pos = 499;
+    }
+    SUBCASE("the window hit misses its site") {
+        // No covering hit and no main hit: the merged best is none, above the window search's own,
+        // so its cuts were too tight; the read reaches the gate with no window hit.
+        w.win[0].site_pos = 50;
+    }
+    REQUIRE(ba::ks_cuts_too_tight(opt, 2, &win, 1, true, w.win[0].site_pos == 499 ? 0 : INT32_MAX,
+                                  w.win[0].site_pos == 499 ? 1 : 2, ba::KS_WINDOW_SEARCH));
+    auto read = [&]() { ba::bwa_seq_t s = {}; s.len = 120; s.seq = seq; s.pos = 7; return s; };
+    // Control: not stopped, the window search runs again and finds nothing. The first search's
+    // covering hit is kept (the merge keeps both searches' covering hits), so a covering hit is
+    // credited at 400; with none the stock result stands (KS_UNTOUCHED). A gate that returned
+    // early here would give KS_INCOMPLETE.
+    {
+        const bool covers = w.win[0].site_pos == 499;
+        ba::bwa_seq_t s = read();
+        int64_t alt = 5;
+        std::vector<ba::pe_hit_t> hits(1);
+        CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, &win, 1, true, &alt, &hits, false) ==
+              (covers ? ba::KS_CREDITED : ba::KS_UNTOUCHED));
+        CHECK(s.pos == (covers ? 400 : 7)); CHECK((alt == -1) == !covers); CHECK(hits.empty() == !covers);
+        free(s.multi);
+    }
+    // Stopped: no second search on either index, and the read keeps every stock field.
+    {
+        ba::bwa_seq_t s = read();
+        s.strand = 1; s.n_mm = 1; s.score = 3; s.c1 = 2; s.c2 = 1; s.type = BWA_TYPE_REPEAT; s.mapQ = s.seQ = 0;
+        const ba::bwa_seq_t before = s;
+        int64_t alt = 5;
+        std::vector<ba::pe_hit_t> hits(1);
+        CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, &win, 1, true, &alt, &hits, true) == ba::KS_INCOMPLETE);
+        CHECK(alt == -1); CHECK(hits.empty());
+        // Bit-fields: compare as int (doctest binds its operands by reference).
+        CHECK(s.pos == before.pos); CHECK(int(s.strand) == int(before.strand)); CHECK(int(s.n_mm) == int(before.n_mm));
+        CHECK(int(s.n_gapo) == int(before.n_gapo)); CHECK(int(s.n_gape) == int(before.n_gape)); CHECK(s.score == before.score);
+        CHECK(int(s.c1) == int(before.c1)); CHECK(int(s.c2) == int(before.c2)); CHECK(int(s.type) == int(before.type));
+        CHECK(int(s.mapQ) == int(before.mapQ)); CHECK(int(s.seQ) == int(before.seQ));
+        CHECK(s.multi == nullptr); CHECK(s.n_multi == 0);
+    }
+    // No search ran: a copy of the window index without its Occ table still gives the window hit's
+    // position (an SA lookup reads only the FM index's own tables) but crashes any search (which
+    // walks the Occ table). In a child, so a crash fails the case rather than the runner. The
+    // control shows the poisoned index does break a read that is searched again.
+    {
+        ba::bwt_t no_occ = *bwt;
+        no_occ.cp = nullptr;
+        ba::ks_windows_t poisoned = w;
+        poisoned.bwt = &no_occ;
+        auto in_child = [&](bool stopped) {
+            return bwa_tests::run_in_child([&] {
+                ba::bwa_seq_t s = read();
+                int64_t alt = -1;
+                _exit((int)ba::ks_override(&poisoned, w.bns, bwt, opt, 0, &s, &win, 1, true, &alt, nullptr, stopped));
+            });
+        };
+        // (a crash, or under a sanitizer its error exit: not the outcome the real index gives)
+        const int searched = in_child(false);
+        CHECK_FALSE((WIFEXITED(searched) && WEXITSTATUS(searched) == (int)ba::KS_UNTOUCHED));
+        const int skipped = in_child(true);
+        REQUIRE(WIFEXITED(skipped));
+        CHECK(WEXITSTATUS(skipped) == (int)ba::KS_INCOMPLETE);
+    }
+    free(opt); ba::bwt_destroy(bwt);
+}
+
+TEST_CASE("aln_known_snvs: a read too long for a window is incomplete once a window hit covers its site"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // A read too long for an ALT window can cover a site outside its window, so it keeps its stock
+    // result once any window hit covers a site (KS_INCOMPLETE, which a twin's placement reads as
+    // -1). A covering hit from the first window search needs no second search; with none, the window
+    // search still runs again when its cuts were too tight, and is untouched if that finds none.
+    namespace ba = bwa_aln;
+    KsIndex x;
+    FMI_search fmi(x.prefix.c_str()); fmi.load_index(true, 1, false);
+    ba::bwt_t *bwt = ba::bwt_from_fmi(&fmi);
+    ba::ks_windows_t w; w.bns = fmi.idx->bns; w.bwt = bwt;
+    w.win.resize(w.bns->n_seqs);
+    w.win[0].rid = 0; w.win[0].beg = 0; w.win[0].len = x.c1.size(); w.win[0].alt = 0;
+    ba::gap_opt_t *opt = ba::gap_init_opt(); opt->fnr = -1; opt->max_diff = 2;
+    const int len = KS_WINDOW_HALF + 1;
+    REQUIRE_FALSE(ba::ks_fits_window(len, opt));
+    // One synthetic exact window hit at 400 (span len), which ended on its -R stop.
+    ba::bwt_aln1_t win = {};
+    bool found = false;
+    for (ba::bwtint_t r = 0; r <= bwt->seq_len && !found; ++r) {
+        int strand;
+        if (ba::bwa_sa2pos(w.bns, bwt, r, len, &strand) == 400 && strand == 0) { win.k = win.l = r; found = true; }
+    }
+    REQUIRE(found);
+    // All A: no placement within two differences on the random reference, so a second window
+    // search finds no hit.
+    std::vector<uint8_t> seq(len, 0);
+    auto read = [&]() { ba::bwa_seq_t s = {}; s.len = len; s.seq = seq.data(); s.pos = 7; return s; };
+    // A copy of the window index without its Occ table crashes any search (see the -m case above).
+    ba::bwt_t no_occ = *bwt;
+    no_occ.cp = nullptr;
+    ba::ks_windows_t poisoned = w;
+    poisoned.bwt = &no_occ;
+    auto in_child = [&](const ba::ks_windows_t *index) {
+        return bwa_tests::run_in_child([&] {
+            ba::bwa_seq_t s = read();
+            int64_t alt = -1;
+            _exit((int)ba::ks_override(index, w.bns, bwt, opt, 0, &s, &win, 1, true, &alt, nullptr, false));
+        });
+    };
+    SUBCASE("the first window search's hit covers its site: incomplete, with no second search") {
+        w.win[0].site_pos = 450; poisoned.win[0].site_pos = 450;
+        const int status = in_child(&poisoned);
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == (int)ba::KS_INCOMPLETE);
+        ba::bwa_seq_t s = read();
+        int64_t alt = 5;
+        CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, &win, 1, true, &alt) == ba::KS_INCOMPLETE);
+        CHECK(s.pos == 7); CHECK(alt == -1);
+    }
+    SUBCASE("no hit covers a site: the window search runs again, and finds none") {
+        w.win[0].site_pos = 50; poisoned.win[0].site_pos = 50;
+        // its cuts were too tight: no covering hit and no main hit, so the merged best is none
+        REQUIRE(ba::ks_cuts_too_tight(opt, 2, &win, 1, true, INT32_MAX, 2, ba::KS_WINDOW_SEARCH));
+        const int status = in_child(&poisoned);
+        CHECK_FALSE((WIFEXITED(status) && WEXITSTATUS(status) == (int)ba::KS_UNTOUCHED));
+        ba::bwa_seq_t s = read();
+        int64_t alt = 5;
+        CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, &win, 1, true, &alt) == ba::KS_UNTOUCHED);
+        CHECK(s.pos == 7); CHECK(alt == -1);
+    }
+    free(opt); ba::bwt_destroy(bwt);
 }
 
 TEST_CASE("aln_known_snvs: merged histories count each locus once and restore -R"
@@ -417,7 +714,7 @@ TEST_CASE("aln_known_snvs: merged histories count each locus once and restore -R
     uint8_t seq[32] = {}; s.seq = seq;
     int64_t alt;
     std::vector<ba::pe_hit_t> hits;
-    REQUIRE(ba::ks_override(&w, w.bns, bwt, opt, 10, &s, win.data(), win.size(), &alt, &hits) == ba::KS_CREDITED);
+    REQUIRE(ba::ks_override(&w, w.bns, bwt, opt, 10, &s, win.data(), win.size(), false, &alt, &hits) == ba::KS_CREDITED);
     CHECK((int)s.c1 == 1); CHECK((int)s.c2 == want_c2);
     CHECK(hits.size() == (size_t)(1 + want_c2));
     CHECK(s.n_multi == want_c2);
@@ -460,16 +757,19 @@ TEST_CASE("aln_known_snvs: under -N an -R stop reruns the main search for an ALT
     a[0].score = M; a[0].n_mm = 1; a[1].score = 3 * M; a[1].n_mm = 3;
     // Plain -N never stops on -R: whatever the merged best and cap, no second search.
     for (int best : {0, M, 2 * M}) for (int cap : {0, 1, 3})
-        CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, false, best, cap));
+        CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, false, best, cap, ba::KS_MAIN_SEARCH));
     // -N -R k: the merge keeps worse hits even when the ALT ties the main best. Both an ALT
     // improvement and a tie therefore need the competitors an -R stop may have left undiscovered.
-    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, 0, 1));
-    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, M, 1));
-    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, 2 * M, 3));
+    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, 0, 1, ba::KS_MAIN_SEARCH));
+    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, M, 1, ba::KS_MAIN_SEARCH));
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, 2 * M, 3, ba::KS_MAIN_SEARCH));
+    // The window search takes no -R stop under -N (ks_window_opt): it is never searched again, not
+    // even at a tie that searches the main search again.
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, M, 1, ba::KS_WINDOW_SEARCH));
     // Without -N the ceiling and the score cut apply.
     opt->mode &= ~BWA_MODE_NONSTOP;
-    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, M, 2)); // its own best and ceiling
-    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, false, M, 3));      // the merged ceiling is looser
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, M, 2, ba::KS_MAIN_SEARCH)); // its own best and ceiling
+    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, false, M, 3, ba::KS_MAIN_SEARCH));      // the merged ceiling is looser
     free(opt);
 }
 
@@ -558,6 +858,18 @@ TEST_CASE("aln_known_snvs: with -N -R 1 an ALT improvement or tie keeps every hi
     CHECK(alternatives == expected);
 }
 
+namespace {
+// An exhaustive search's options from the user's (-N and no -R stop): the reference that cut
+// searches (a plain search with the user's cuts, the --meth ALT-window generator) are compared with.
+bwa_aln::gap_opt_t exhaustive_opt(const bwa_aln::gap_opt_t &opt)
+{
+    bwa_aln::gap_opt_t exhaustive = opt;
+    exhaustive.mode |= BWA_MODE_NONSTOP;
+    exhaustive.max_top2 = INT_MAX;
+    return exhaustive;
+}
+} // namespace
+
 TEST_CASE("aln_known_snvs: a tied ALT ceiling invalidates the original -R stop"
           * doctest::test_suite("unit/aln_known_snvs")) {
     namespace ba = bwa_aln;
@@ -634,7 +946,7 @@ TEST_CASE("aln_known_snvs: a tied ALT ceiling invalidates the original -R stop"
     REQUIRE(expand(original.get()).count(worse) == 0);
     // An adequate-discovery positive control proves the missing locus is reachable, with
     // score 17 <= 15 + M and three differences, independently of any merge implementation.
-    const ba::gap_opt_t discovery = ba::ks_discovery_opt(*opt);
+    const ba::gap_opt_t discovery = exhaustive_opt(*opt);
     auto exhaustive = search(bwt.get(), discovery);
     REQUIRE_FALSE((bool)exhaustive->top2b);
     const auto discovered = expand(exhaustive.get());
@@ -674,7 +986,7 @@ TEST_CASE("aln_known_snvs: a tied ALT ceiling invalidates the original -R stop"
     // This tie does not trigger the earlier metadata-only recovery guard. Every original row
     // fails cap 3, so only a prohibited recovery search would dereference the null main index.
     REQUIRE_FALSE(ba::ks_cuts_too_tight(opt.get(), 6, original->aln, original->n_aln,
-                                       original->top2b, 15, final_cap));
+                                       original->top2b, 15, final_cap, ba::KS_MAIN_SEARCH));
     // Raw search has no alternative-hit records to deep-copy. Preserve their empty state too.
     REQUIRE(original->multi == nullptr);
     REQUIRE(original->n_multi == 0);
@@ -683,7 +995,7 @@ TEST_CASE("aln_known_snvs: a tied ALT ceiling invalidates the original -R stop"
         int64_t stopped_site = -1;
         std::vector<ba::pe_hit_t> stopped_hits;
         const auto outcome = ba::ks_override(&windows, fmi.idx->bns, nullptr, opt.get(), 10,
-            original.get(), window->aln, window->n_aln, &stopped_site, &stopped_hits, true);
+            original.get(), window->aln, window->n_aln, false, &stopped_site, &stopped_hits, true);
         const bool stock_selection_unchanged = original->pos == before.pos && original->strand == before.strand &&
             original->type == before.type && original->c1 == before.c1 && original->c2 == before.c2 &&
             original->score == before.score && original->n_mm == before.n_mm &&
@@ -700,7 +1012,7 @@ TEST_CASE("aln_known_snvs: a tied ALT ceiling invalidates the original -R stop"
     int64_t selected = -1;
     std::vector<ba::pe_hit_t> kept;
     REQUIRE(ba::ks_override(&windows, fmi.idx->bns, bwt.get(), opt.get(), 10, original.get(),
-        window->aln, window->n_aln, &selected, &kept) == ba::KS_CREDITED);
+        window->aln, window->n_aln, false, &selected, &kept) == ba::KS_CREDITED);
     const int64_t expected_site = ba::aln_site_key(alt_locus + 20, (int)std::string("ACGT").find(read[20]));
     CHECK(selected == expected_site);
     using KeptHit = std::tuple<int64_t, int, int, int, int, int, int, uint64_t>;
@@ -978,6 +1290,316 @@ TEST_CASE("aln_known_snvs: reruns retain deletions within the original discovery
         if (recover) expected_xa += "c1,+" + std::to_string(recovered + 1) + ",50M6D50M,6;";
         CHECK(tag(got, "XA:Z:") == expected_xa);
     }
+}
+
+namespace {
+
+// The ALT-window deletion cases: R, a random 100-base read (seed 31337), and a genome built from
+// segments derived from R, each followed by 400 random bases. Each case gets its own scratch
+// directory and index.
+struct KsDeletionGenome {
+    uint32_t st = 31337;
+    std::string read, genome;
+    char gap_base = 'A'; // the deleted bases: neither R's base 49 nor 50, so a deletion's place is unique
+    bwa_tests::TempDir tmp;
+    std::string dir, prefix, fq;
+
+    explicit KsDeletionGenome(const char *name) : tmp{name}, dir(tmp.path())
+    {
+        read = aln_test::lcg_dna(st, 100);
+        for (char base : std::string("ACGT"))
+            if (base != read[49] && base != read[50]) { gap_base = base; break; }
+        genome = aln_test::lcg_dna(st, 400);
+    }
+    // R with a mismatch at each read base in `at`.
+    std::string with(std::initializer_list<int> at) const
+    {
+        std::string c = read;
+        for (int q : at) c[q] = std::string("CATG")[std::string("ACGT").find(c[q])];
+        return c;
+    }
+    // Appends seg and 400 random bases; returns seg's 0-based start.
+    int add(const std::string &seg)
+    {
+        const int at = (int)genome.size();
+        genome += seg + aln_test::lcg_dna(st, 400);
+        return at;
+    }
+    // Appends seg (a variant of R) with n_del bases deleted from the read after its base 50
+    // (50M<n_del>D50M on the forward strand); returns its start.
+    int add_deletion(const std::string &seg, int n_del)
+    {
+        return add(seg.substr(0, 50) + std::string(n_del, gap_base) + seg.substr(50));
+    }
+    // The genome position of read base q in a segment add_deletion placed at `at`.
+    static int deletion_pos(int at, int q, int n_del) { return at + q + (q >= 50 ? n_del : 0); }
+    // A VCF row at genome position pos whose ALT is any base but the reference's.
+    std::string site(int pos) const
+    {
+        return row("c1", pos + 1, genome[pos], std::string(1, std::string("CATG")[std::string("ACGT").find(genome[pos])]));
+    }
+    // A VCF row at genome position pos whose ALT is `alt`.
+    std::string site(int pos, char alt) const { return row("c1", pos + 1, genome[pos], std::string(1, alt)); }
+    // Writes the genome and R and builds the index; call after the last add.
+    void build()
+    {
+        prefix = tmp.unique_file();
+        REQUIRE(aln_test::write_test_fasta(prefix, {{"c1", genome}}));
+        REQUIRE(bwa_idx_build(prefix.c_str(), prefix.c_str(), 0, 3) == 0);
+        fq = write_fq(dir + "/r.fq", {{"r", read}});
+    }
+    // Aligns R with `args` (plus --known-snvs vcf unless vcf is empty) into <name>.sam; returns its
+    // one record, and the run's stderr in *err if err is not null.
+    std::vector<std::string> align(std::vector<std::string> args, const std::string &vcf, const std::string &name,
+                                   std::string *err = nullptr) const
+    {
+        const std::string sam = dir + "/" + name + ".sam";
+        args.insert(args.end(), {"-f", sam});
+        if (!vcf.empty()) args.insert(args.end(), {"--known-snvs", vcf});
+        args.insert(args.end(), {prefix, fq});
+        bwa_tests::StderrCapture quiet;
+        const int rc = run(args);
+        CAPTURE(quiet.text()); REQUIRE(rc == 0);
+        if (err) *err = quiet.text();
+        const auto rec = records(slurp(sam)); REQUIRE(rec.size() == 1);
+        return rec[0];
+    }
+};
+
+} // namespace
+
+TEST_CASE("aln_known_snvs: an ALT-window search run again keeps deletions within the original discovery budget"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // Under explicit -e a gap extension is not a difference, but stock's deletion extension still
+    // stops at the search's difference budget, so a second search with the merged ceiling as its
+    // budget could not find a longer deletion the merge retains. With -M 3 -O 4 -E 1:
+    // P: R with two mismatches (6, two differences), the read's best: merged ceiling 3, score cut 9.
+    //    Two sites just before it put it in two ALT windows with the reference bases (rows that
+    //    miss their sites).
+    // W: R with three mismatches (9, three differences), one site just before it.
+    // D: R with six deleted bases and, at a site, a mismatch whose ALT is R's base: 4 + 5 = 9 with
+    //    the ALT (one difference), 12 on the reference, past the main search's score cut, so only
+    //    the window index proposes it. Extending its deletion to six bases needs a budget of 6.
+    // Under -R 1 the window search stops on -R after P's two window rows (W ends it: D needs more
+    // than its three-difference ceiling), before D; a window -R stop within the merged best + M
+    // runs it again, and with the read's -n (6) it finds D. With the merged ceiling (3) as its
+    // budget it would reach only three deleted bases.
+    KsDeletionGenome g("ks_window_rerun_deletion");
+    const int p = g.add(g.with({20, 70}));
+    const int w = g.add(g.with({10, 40, 85}));
+    const int d = g.add_deletion(g.with({75}), 6);
+    const int d_site = KsDeletionGenome::deletion_pos(d, 75, 6);
+    REQUIRE(g.genome[d_site] == g.with({75})[75]);
+    g.build();
+    const std::string vcf = write_vcf(g.dir + "/s.vcf",
+        {g.site(p - 30), g.site(p - 20), g.site(w - 30), g.site(d_site, g.read[75])});
+    const std::vector<std::string> opts = {"-n", "6", "-o", "1", "-e", "5", "-d", "0", "-M", "3", "-O", "4",
+        "-E", "1", "-l", "1024", "-R", "1"};
+    const std::string w_xa = "c1,+" + std::to_string(w + 1) + ",100M,", d_xa = "c1,+" + std::to_string(d + 1) + ",50M6D50M,";
+    // Stock: P, with W its only competitor.
+    const auto stock = g.align(opts, "", "stock");
+    REQUIRE(stock[3] == std::to_string(p + 1)); REQUIRE(stock[5] == "100M");
+    REQUIRE(tag(stock, "X0:i:") == "X0:i:1"); REQUIRE(tag(stock, "X1:i:") == "X1:i:1");
+    REQUIRE(stock[4] == "23"); // stock bwa_approx_mapQ: a unique best and one competitor (c2 = 1)
+    REQUIRE(tag(stock, "XA:Z:") == "XA:Z:" + w_xa + "3;"); // W and its three mismatches
+    // Credited: D (with its ALT) is a second competitor at W's cost. The complete record is
+    // stock's with D added: X1:i:2, MAPQ 20 (bwa_approx_mapQ with c2 = 2) and D's XA entry with
+    // its reference edit distance (six deleted bases and the site's mismatch).
+    const auto got = g.align(opts, vcf, "credited");
+    CAPTURE(tag(got, "XA:Z:"));
+    CHECK(got[1] == "0"); CHECK(got[3] == std::to_string(p + 1)); CHECK(got[5] == "100M");
+    CHECK(tag(got, "X0:i:") == "X0:i:1");
+    CHECK(tag(got, "X1:i:") == "X1:i:2");
+    CHECK(got[4] == "20");
+    CHECK(tag(got, "XA:Z:") == "XA:Z:" + w_xa + "3;" + d_xa + "7;");
+    std::vector<std::string> want = stock;
+    want[4] = "20";
+    set_tag(want, "X1:i:2");
+    set_tag(want, "XA:Z:" + w_xa + "3;" + d_xa + "7;");
+    CHECK(got == want);
+}
+
+TEST_CASE("aln_known_snvs: the first ALT-window search keeps deletions within the original discovery budget"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // Under positive -e a gap extension is not a difference, but stock's deletion extension stops
+    // at the search's difference budget, which its first hit tightens to the top-2 ceiling. A
+    // window search that took that bound would lose a longer deletion the merge retains, with cuts
+    // that look wide enough (the merged ceiling is its own), so nothing would run it again. With
+    // -M 3 -O 4 -E 1:
+    // P: R with two mismatches (6, two differences), the read's best on both indexes: ceiling 3,
+    //    score cut 9. A site just before it puts it in an ALT window with the reference bases (a
+    //    row that misses its site), so it is the window search's first hit.
+    // D: R with six deleted bases and, at a site, a mismatch whose ALT is R's base: 4 + 5 = 9 with
+    //    the ALT (one difference), 12 on the reference, past the main search's score cut, so only
+    //    the window index proposes it. Extending its deletion to six bases needs a budget of 6
+    //    (the read's -n); with P's ceiling (3) as the bound it reaches only three.
+    // No -R stop, no cross-window row and a merged ceiling equal to the window search's own: the
+    // window search is not run again, so its first pass must find D.
+    // Stock applies the bound only to a deletion whose partial match has at least -d occurrences:
+    // any (-d 0), or under the default -d 10 a locus that ten or more windows hold, as the windows
+    // of nearby sites do (twelve more sites just before D, whose windows hold D with the reference
+    // base at its site; the search reaches the deletion before D's site).
+    bool dense = false;
+    SUBCASE("-d 0: every deletion extension is bounded") {}
+    SUBCASE("default -d: a locus in ten or more overlapping windows") { dense = true; }
+    KsDeletionGenome g("ks_window_first_deletion");
+    const int p = g.add(g.with({20, 70}));
+    const int site_base = 75; // the search reaches the deletion first: every window still holds its partial match
+    const int d = g.add_deletion(g.with({site_base}), 6);
+    const int d_site = KsDeletionGenome::deletion_pos(d, site_base, 6);
+    REQUIRE(g.genome[d_site] == g.with({site_base})[site_base]);
+    g.build();
+    std::vector<std::string> rows = {g.site(p - 30)};
+    if (dense)
+        for (int q = d - 14; q < d - 2; ++q) rows.push_back(g.site(q));
+    rows.push_back(g.site(d_site, g.read[site_base]));
+    const std::string vcf = write_vcf(g.dir + "/s.vcf", rows);
+    auto align = [&](bool credited, bool positive_e, const std::string &name) {
+        std::vector<std::string> args = {"-n", "6", "-o", "1", "-M", "3", "-O", "4", "-E", "1", "-l", "1024"};
+        if (!dense) args.insert(args.end(), {"-d", "0"});
+        if (positive_e) args.insert(args.end(), {"-e", "5"});
+        return g.align(args, credited ? vcf : "", name);
+    };
+    const std::string d_xa = "c1,+" + std::to_string(d + 1) + ",50M6D50M,";
+    // Stock: P alone (D costs 12 on the reference).
+    const auto stock = align(false, true, "stock");
+    REQUIRE(stock[3] == std::to_string(p + 1)); REQUIRE(stock[5] == "100M");
+    REQUIRE(tag(stock, "X0:i:") == "X0:i:1"); REQUIRE(tag(stock, "X1:i:") == "X1:i:0");
+    // Credited: D (with its ALT) is a competitor at P's cost + M.
+    const auto got = align(true, true, "credited");
+    CAPTURE(tag(got, "XA:Z:"));
+    CHECK(got[1] == "0"); CHECK(got[3] == std::to_string(p + 1)); CHECK(got[5] == "100M");
+    CHECK(tag(got, "X0:i:") == "X0:i:1");
+    CHECK(tag(got, "X1:i:") == "X1:i:1");
+    CHECK(got[4] == "23"); // stock bwa_approx_mapQ: a unique best and one competitor (c2 = 1)
+    // D alone, with its reference edit distance (six deleted bases and the site's mismatch)
+    CHECK(tag(got, "XA:Z:") == "XA:Z:" + d_xa + "7;");
+    // Without -e (the default) a gap extension is a difference: D has six, past the ceiling in
+    // discovery and in retention alike, so the read keeps its stock record.
+    CHECK(align(true, false, "plain_credited") == align(false, false, "plain_stock"));
+}
+
+TEST_CASE("aln_known_snvs: under positive -e the main search's first pass keeps its ceiling (pinned asymmetry)"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // Pins today's asymmetry. Under positive -e the first ALT-window search keeps the read's -n as
+    // its difference budget (BWA_MODE_KEEP_DIFF), but the main search's first pass keeps stock's
+    // first-hit tightening to the top-2 ceiling, and with a merged ceiling equal to its own it is
+    // not run again. So the ALT-window search keeps the discovery budget for a credited read's
+    // long-deletion competitors, but the reference does not. These expectations flip when the
+    // follow-up that searches the main index again under positive -e lands: update them then. The
+    // first subcase flips with the re-search itself (X1:i:2, D2 in XA). In the second the re-search
+    // finds L on the reference at the same cost, so its record flips (to stock's) only if the
+    // follow-up also reports a read whose windows then add nothing as unchanged.
+    // -n 6 -o 1 -e 5 -d 0 -M 3 -O 4 -E 1. P: R with two mismatches (6, two differences), the best
+    // on both indexes, with a site 30 bases before it, so it is also the window search's first hit:
+    // ceiling 3, score cut 9. A six-base deletion costs 4 + 5 = 9 with one difference, inside both
+    // cuts, but under -d 0 a budget of 3 extends a deletion to three bases only.
+    const std::vector<std::string> opts = {"-n", "6", "-o", "1", "-e", "5", "-d", "0", "-M", "3", "-O", "4",
+        "-E", "1", "-l", "1024"};
+    SUBCASE("an equal-cost long deletion on the reference is not a competitor") {
+        // D: R with six deleted bases and a mismatch at a site whose ALT is R's base (9 with the ALT,
+        // one difference), found by the window search. D2: R with the same six deleted bases and no
+        // site (9 on the reference, one difference), which the main search's first pass cannot
+        // reach. The merge would keep D2 as it keeps D (after the follow-up: X1:i:2, both in XA).
+        KsDeletionGenome g("ks_e_asymmetry_reference");
+        const int p = g.add(g.with({20, 70}));
+        const int d = g.add_deletion(g.with({75}), 6);
+        const int d2 = g.add_deletion(g.read, 6);
+        g.build();
+        const std::string vcf = write_vcf(g.dir + "/s.vcf",
+            {g.site(p - 30), g.site(KsDeletionGenome::deletion_pos(d, 75, 6), g.read[75])});
+        const auto stock = g.align(opts, "", "stock");
+        REQUIRE(stock[3] == std::to_string(p + 1)); REQUIRE(stock[5] == "100M");
+        REQUIRE(tag(stock, "X1:i:") == "X1:i:0"); // stock finds neither deletion
+        const auto got = g.align(opts, vcf, "credited");
+        CAPTURE(tag(got, "XA:Z:")); CAPTURE(d2);
+        CHECK(got[3] == std::to_string(p + 1)); CHECK(got[5] == "100M");
+        CHECK(tag(got, "X0:i:") == "X0:i:1");
+        CHECK(tag(got, "X1:i:") == "X1:i:1");
+        CHECK(got[4] == "23");
+        CHECK(tag(got, "XA:Z:") == "XA:Z:c1,+" + std::to_string(d + 1) + ",50M6D50M,7;"); // D, not D2
+    }
+    SUBCASE("a site inside a deleted segment adds the deletion on its own") {
+        // L: R with six deleted bases and no mismatch (9 on the reference, one difference), which
+        // the main search's first pass cannot reach. A site among L's deleted bases changes no cost,
+        // but the window search finds L in that site's window, and a row whose reference span holds
+        // the site counts as covering it (ks_window_hits), so L becomes a competitor. Without that
+        // site the read keeps its stock record. (After the follow-up the main index finds L itself.)
+        KsDeletionGenome g("ks_e_asymmetry_inside");
+        const int p = g.add(g.with({20, 70}));
+        const int l = g.add_deletion(g.read, 6);
+        g.build();
+        const std::string outside = write_vcf(g.dir + "/outside.vcf", {g.site(p - 30)});
+        const std::string inside = write_vcf(g.dir + "/inside.vcf", {g.site(p - 30), g.site(l + 52)});
+        const auto stock = g.align(opts, "", "stock");
+        REQUIRE(stock[3] == std::to_string(p + 1)); REQUIRE(tag(stock, "X1:i:") == "X1:i:0");
+        CHECK(g.align(opts, outside, "outside") == stock);
+        const auto got = g.align(opts, inside, "inside");
+        CAPTURE(tag(got, "XA:Z:"));
+        CHECK(got[3] == std::to_string(p + 1)); CHECK(got[5] == "100M");
+        CHECK(tag(got, "X0:i:") == "X0:i:1");
+        CHECK(tag(got, "X1:i:") == "X1:i:1");
+        CHECK(got[4] == "23");
+        CHECK(tag(got, "XA:Z:") == "XA:Z:c1,+" + std::to_string(l + 1) + ",50M6D50M,6;");
+    }
+}
+
+TEST_CASE("aln_known_snvs: under positive -e window rows past the ceiling count toward the 256-locus cap"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // The first ALT-window search under positive -e takes no top-2 ceiling (BWA_MODE_KEEP_DIFF), so
+    // it also returns rows past the merged ceiling, which the merge drops, but ks_window_hits counts
+    // them toward the 256-locus cap first: a read they push past it keeps its stock record. With
+    // -n 6 -o 1 -e 5 -M 1 -O 4 -E 1:
+    // P: R with one deleted base (4, one difference), the best, with a site 30 bases before it:
+    //    ceiling 2, score cut 5.
+    // C: R with one deleted base and a mismatch at a site whose ALT is R's base: 4 with the ALT
+    //    (one difference), a tie with P; 5 on the reference (two differences), stock's competitor.
+    // Q: three copies of R with five mismatches (5, five differences: within the score cut, past
+    //    the ceiling), each in 122 windows (sites just before and just after it whose windows hold
+    //    it), so 366 window rows. A window search that took P's ceiling would not reach them, and
+    //    the read would be credited with C tied with P.
+    KsDeletionGenome g("ks_e_cap");
+    const int p = g.add_deletion(g.read, 1);
+    const int c = g.add_deletion(g.with({75}), 1);
+    std::vector<int> q;
+    for (int k = 0; k < 3; ++k) q.push_back(g.add(g.with({10, 30, 50, 70, 90})));
+    g.build();
+    std::vector<std::string> rows = {g.site(p - 30), g.site(KsDeletionGenome::deletion_pos(c, 75, 1), g.read[75])};
+    std::vector<std::string> two_copies; // the control: Q's first two copies' 244 rows fit the cap
+    for (int at : q) {
+        if (at == q[2]) two_copies = rows;
+        // a site's window is the KS_WINDOW_HALF bases on each side: these 61 + 61 hold all of Q
+        for (int s = at + 99 - KS_WINDOW_HALF; s < at; ++s) rows.push_back(g.site(s));
+        for (int s = at + 100; s <= at + KS_WINDOW_HALF; ++s) rows.push_back(g.site(s));
+    }
+    REQUIRE(rows.size() == 2 + 3 * 122);
+    const std::string vcf = write_vcf(g.dir + "/s.vcf", rows);
+    const std::vector<std::string> opts = {"-n", "6", "-o", "1", "-e", "5", "-M", "1", "-O", "4", "-E", "1",
+        "-l", "1024", "-v", "3"};
+    const auto stock = g.align(opts, "", "stock");
+    REQUIRE(stock[3] == std::to_string(p + 1)); REQUIRE(stock[5] == "50M1D50M");
+    REQUIRE(tag(stock, "X0:i:") == "X0:i:1"); REQUIRE(tag(stock, "X1:i:") == "X1:i:1");
+    std::string err;
+    CHECK(g.align(opts, vcf, "credited", &err) == stock);
+    CHECK(err.find(" 0 reads credited, 0 at a site with no change, 1 kept stock") != std::string::npos);
+    // Control: with Q in 244 windows the rows fit the cap and the read is credited, C tied with P.
+    REQUIRE(two_copies.size() == 2 + 2 * 122);
+    const auto fits = g.align(opts, write_vcf(g.dir + "/two.vcf", two_copies), "two_copies", &err);
+    CHECK(err.find(" 1 reads credited, 0 at a site with no change, 0 kept stock") != std::string::npos);
+    CHECK(tag(fits, "X0:i:") == "X0:i:2"); CHECK(tag(fits, "X1:i:") == "X1:i:0");
+    // The stock primary P is kept while it is among the best; C stays its XA entry, with its
+    // reference edit distance (the deleted base and the site's mismatch).
+    CHECK(fits[3] == std::to_string(p + 1)); CHECK(fits[5] == "50M1D50M");
+    const std::string c_xa = "XA:Z:c1,+" + std::to_string(c + 1) + ",50M1D50M,2;";
+    REQUIRE(tag(stock, "XA:Z:") == c_xa);
+    CHECK(tag(fits, "XA:Z:") == c_xa);
+    // The complete record: stock's, with C tied (X0:i:2, XT:A:R) and MAPQ 0 (bwa_approx_mapQ, c1 > 1).
+    std::vector<std::string> want = stock;
+    want[4] = "0";
+    set_tag(want, "XT:A:R");
+    set_tag(want, "X0:i:2");
+    set_tag(want, "X1:i:0");
+    CHECK(fits == want);
 }
 
 TEST_CASE("aln_known_snvs: XA uses selected-allele CIGAR and reference edit distance"
@@ -2641,7 +3263,7 @@ TEST_CASE("aln_known_snvs: rejected junction rows cannot produce a credited merg
     ba::gap_opt_t *opt = ba::gap_init_opt();
     int64_t alt = -1;
     const int status = bwa_tests::run_in_child([&] {
-        const auto result = ba::ks_override(&w, fmi.idx->bns, bwt, opt, 0, &s, &win, 1, &alt);
+        const auto result = ba::ks_override(&w, fmi.idx->bns, bwt, opt, 0, &s, &win, 1, false, &alt);
         _exit(result == ba::KS_INCOMPLETE ? 0 : 2);
     });
     REQUIRE(WIFEXITED(status)); CHECK(WEXITSTATUS(status) == 0);
@@ -2682,7 +3304,7 @@ TEST_CASE("aln_known_snvs: a main row joining two contigs neither ties nor stays
     s.type = BWA_TYPE_UNIQUE; s.pos = (ba::bwtint_t)join; s.strand = 0;
     ba::gap_opt_t *opt = ba::gap_init_opt();
     int64_t alt = -1;
-    REQUIRE(ba::ks_override(&w, bns, bwt, opt, 0, &s, &win, 1, &alt) == ba::KS_CREDITED);
+    REQUIRE(ba::ks_override(&w, bns, bwt, opt, 0, &s, &win, 1, false, &alt) == ba::KS_CREDITED);
     CHECK((int64_t)s.pos != join);
     CHECK(ba::ks_span_in_contig(bns, (int64_t)s.pos, 20, (int64_t)s.pos));
     CHECK(alt >= 0);
@@ -3494,7 +4116,7 @@ TEST_CASE("aln_known_snvs: ALT windows forward their lowest mirror-free path eve
                     c.cig == std::vector<uint32_t>{18u << 4, 1u << 4 | 2, 32u << 4};
             }));
         }
-        const auto discovery = ba::ks_discovery_opt(*gap);
+        const auto discovery = exhaustive_opt(*gap);
         ba::aln_meth_read_t wres[2]; ba::aln_dup_state_t dup;
         CHECK(ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 2, reads, &discovery, 1, 1, 0,
                                       1, 1000, &dup, wres) == 1);
@@ -3639,7 +4261,7 @@ TEST_CASE("aln_known_snvs: the generator ALT-window search gives the conversion-
         auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
         auto *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
         ba::bwa_seq_close(input); REQUIRE(n == 1);
-        const ba::gap_opt_t discovery = ba::ks_discovery_opt(*gap);
+        const ba::gap_opt_t discovery = exhaustive_opt(*gap);
         ba::aln_meth_read_t wres;
         ba::aln_meth_search_batch_mapped(windows.bwt, windows.mref, &mo, 1, reads, generator ? gap : &discovery, 1,
                                          1, 0, 1, 1000, nullptr, &wres, nullptr, nullptr, nullptr,
@@ -3768,7 +4390,7 @@ TEST_CASE("aln_known_snvs: an ALT window's mirror table keeps only rows that cov
         auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
         auto *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
         ba::bwa_seq_close(input); REQUIRE(n == 1);
-        const auto discovery = ba::ks_discovery_opt(*gap);
+        const auto discovery = exhaustive_opt(*gap);
         ba::aln_meth_read_t wres; ba::aln_dup_state_t dup;
         CHECK(ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads, &discovery, 1, 1, 0,
                                         1, 1000, &dup, &wres) == 0); // no duplicates
@@ -3854,7 +4476,7 @@ TEST_CASE("aln_known_snvs: a CpG same-start covering alternative matches the one
     auto *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
     ba::bwa_seq_close(input); REQUIRE(n == 1);
     // Isolate same-start dedup from score-cut/work-limit incompleteness in the source.
-    const ba::gap_opt_t discovery = ba::ks_discovery_opt(*gap);
+    const ba::gap_opt_t discovery = exhaustive_opt(*gap);
     ba::aln_meth_read_t wres;
     ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads, &discovery, 1, 1, 0,
                               1, 1000, nullptr, &wres);
@@ -3917,7 +4539,7 @@ TEST_CASE("aln_known_snvs: an ALT window's mirror table tests a row's site on it
         auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
         auto *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
         ba::bwa_seq_close(input); REQUIRE(n == 1);
-        const auto discovery = ba::ks_discovery_opt(*gap);
+        const auto discovery = exhaustive_opt(*gap);
         ba::aln_meth_read_t wres; ba::aln_dup_state_t dup;
         CHECK(ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads, &discovery, 1, 1, 0,
                                         1, 1000, &dup, &wres) == 0);
@@ -4485,12 +5107,12 @@ TEST_CASE("aln_known_snvs: negative plain twin placements reject moved tied and 
     REQUIRE(pos != (ba::bwtint_t)-1);
     ba::bwa_seq_t read = {}; read.len = 25; read.n_aln = 1; read.aln = &hit;
     ba::ks_windows_t windows; int mapq = -1;
-    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, nullptr, 0, pos + 6, strand, &mapq) == 0);
+    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, nullptr, 0, false, pos + 6, strand, &mapq) == 0);
     CHECK(mapq > 0);
-    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, nullptr, 0, pos + 5, strand, &mapq) == 1);
-    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, nullptr, 0, pos, 1 - strand, &mapq) == 0);
+    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, nullptr, 0, false, pos + 5, strand, &mapq) == 1);
+    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, nullptr, 0, false, pos, 1 - strand, &mapq) == 0);
     hit.l = hit.k + 1;
-    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, nullptr, 0, pos, strand, &mapq) == 0);
+    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, nullptr, 0, false, pos, strand, &mapq) == 0);
     ba::ks_site_t site = {10, 0, 1}; ba::ks_vote_t vote = {}; vote.rid = 0; vote.site = &site; vote.allele = 'A';
     std::string xv; ba::ks_format_xv(fmi.idx->bns, {vote}, 0, 0, 37, &xv);
     CHECK(xv.substr(xv.size() - 5) == ",0,37");
@@ -4516,13 +5138,13 @@ TEST_CASE("aln_known_snvs: credited twin checks the deletion-derived full span"
     ba::bwa_seq_t read = {}; read.len = 25;
     auto *opt = ba::gap_init_opt(); opt->fnr = -1; opt->max_diff = 1;
     int mapq = -1;
-    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, &hit, 1, 400, 0, &mapq) == 1);
+    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, &hit, 1, false, 400, 0, &mapq) == 1);
     CHECK(mapq > 0);
     // Keep the read's 25 bases inside the contig, but its one deleted base outside it.
     bntann1_t ann = fmi.idx->bns->anns[0]; ann.len = 425;
     bntseq_t shorter = *fmi.idx->bns; shorter.anns = &ann; shorter.n_seqs = 1;
     shorter.l_pac = ann.len; shorter.pos2rid_bucket = nullptr;
-    CHECK(ba::ks_twin_place(&windows, &shorter, bwt, opt, &read, &hit, 1, 400, 0, &mapq) == 0);
+    CHECK(ba::ks_twin_place(&windows, &shorter, bwt, opt, &read, &hit, 1, false, 400, 0, &mapq) == 0);
     CHECK(mapq > 0);
     free(opt); ba::bwt_destroy(bwt);
 }
@@ -4545,7 +5167,7 @@ TEST_CASE("aln_known_snvs: stock twin placement checks the deletion-derived full
     ba::ks_windows_t windows;
     auto *opt = ba::gap_init_opt(); opt->fnr = -1; opt->max_diff = 1;
     int mapq = -1;
-    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, nullptr, 0, 400, 0, &mapq) == 1);
+    CHECK(ba::ks_twin_place(&windows, fmi.idx->bns, bwt, opt, &read, nullptr, 0, false, 400, 0, &mapq) == 1);
     CHECK(mapq > 0);
     // c1 ends after the read's 25 bases but before its deleted base (l_pac unchanged, so the
     // hit's position is as before).
@@ -4553,7 +5175,7 @@ TEST_CASE("aln_known_snvs: stock twin placement checks the deletion-derived full
     ann[0].len = 425; ann[1].offset = 425; ann[1].len = fmi.idx->bns->l_pac - 425;
     bntseq_t split = *fmi.idx->bns; split.anns = ann; split.n_seqs = 2; split.pos2rid_bucket = nullptr;
     mapq = -1;
-    CHECK(ba::ks_twin_place(&windows, &split, bwt, opt, &read, nullptr, 0, 400, 0, &mapq) == 0);
+    CHECK(ba::ks_twin_place(&windows, &split, bwt, opt, &read, nullptr, 0, false, 400, 0, &mapq) == 0);
     CHECK(mapq > 0);
     free(opt); ba::bwt_destroy(bwt);
 }

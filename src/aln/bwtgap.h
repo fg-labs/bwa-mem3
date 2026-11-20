@@ -104,7 +104,8 @@ gap_stack_t *gap_init_stack(int max_mm, int max_gapo, int max_gape, const gap_op
 void gap_destroy_stack(gap_stack_t *stack);
 /* Upstream's search for one read, unchanged. The shipped search runs gap_job_* (below), a copy of
  * this loop as a resumable job; bwt_match_gap stays as the in-tree reference that the unit tests
- * check gap_job_run against (test_aln_search.cpp). No production code calls it. */
+ * check gap_job_run against (test_aln_search.cpp), for options without BWA_MODE_KEEP_DIFF, which
+ * it does not read. No production code calls it. */
 bwt_aln1_t *bwt_match_gap(bwt_t *const bwt, int len, const ubyte_t *seq, bwt_width_t *w,
 						  bwt_width_t *seed_w, const gap_opt_t *opt, int *_n_aln, gap_stack_t *stack);
 
@@ -183,7 +184,7 @@ void gap_cstack_pop_ext(gap_cstack_t *stack, gap_entry_t *e);
  * inlined; gap_job_run is that step as a call, for the unit tests). Each call that returns 0 has
  * prefetched the Occ blocks its next call reads first: the next bwt_2occ4, or the next base of an
  * exact-match tail (bwt_match_exact_alt, which the job runs one base per call). When done, aln/n_aln hold what bwt_match_gap returns
- * (the caller owns aln).
+ * (the caller owns aln), except under BWA_MODE_KEEP_DIFF (bwtaln.h), which bwt_match_gap ignores.
  *
  * The fields the job step reads on every call come first, so that they share as few cache lines as
  * possible: the resume state, the inputs it uses, and `c`, the options it reads, copied from opt by
