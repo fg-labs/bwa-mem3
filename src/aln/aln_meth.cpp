@@ -960,8 +960,7 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
     // placement that covers a site (aln_meth_boundary_gen), so a read that does not fit a window
     // takes none. The ALT-window search itself (gen) keeps its cuts at any length.
     x->gen = x->grp->ref->ks_window;
-    x->cut = !(o->mode & BWA_MODE_NONSTOP) && o->s_mm >= 0 && o->s_gapo >= 0 && o->s_gape >= 0 &&
-        (!x->grp->ref->known_snvs || x->gen || ks_fits_window(x->len, o));
+    x->cut = aln_meth_takes_cuts(o) && (!x->grp->ref->known_snvs || x->gen || ks_fits_window(x->len, o));
     // The ALT-window search (a candidate generator) never tries the no-hit proof.
     x->prove = x->cut && !x->gen && aln_meth_prove_enable && (o->mode & BWA_MODE_GAPE) && max_diff >= ALN_METH_PH_MIN_DIFF;
     // A generator's seed is its starting best: its cuts then apply from its first entry.
@@ -983,6 +982,10 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
     uint64_t h = 0x6a09e667f3bcc909ULL ^ (uint64_t)p->len;
     for (int i = 0; i < p->len; ++i) h = (h ^ x->vseq[i]) * 0x100000001b3ULL;
     x->perm_rng = splitmix64(&h);
+    // A --known-snvs probe searches the exact stratum only and keeps only its cheapest row: no proof
+    // or certificate, and no conversion-blind mirror table, which only observes rows and which no
+    // one reads from a probe (the cheapest row is the same without it).
+    if (x->grp->probe) { x->prove = 0; x->cert = 0; x->blind = 0; }
     return x->vseq.data();
 }
 static bool conv_tiebreak(const aln_meth_opt_t *mo)
@@ -1902,7 +1905,7 @@ static __attribute__((noinline, cold)) void meth_gen_bound(aln_meth_slot_t *x)
 }
 void aln_meth_flush_parked(aln_meth_group_t *g)
 {
-    const int64_t budget = std::max<int64_t>(0, (int64_t)g->mo->p_best + g->mo->p_second);
+    const int64_t budget = g->probe ? (int64_t)ALN_METH_PROBE_ROWS : std::max<int64_t>(0, (int64_t)g->mo->p_best + g->mo->p_second);
     if (budget > 65536) { fprintf(stderr, "ERROR: --meth lookup budget exceeds 65536 rows per read\n"); exit(1); }
     for (int i = 0; i < g->n_slots; ++i) {
         if (g->cores[i].state != GAP_SLOT_PARKED) continue;
@@ -2558,11 +2561,24 @@ static __attribute__((noinline)) void meth_gen_finish(aln_meth_slot_t *x)
     r->main = r->occ.empty() ? -1 : 0;
     aln_meth_store_loci(r);
 }
+/* aln_meth_slot_finish for a --known-snvs probe (aln_meth_probe_batch): keeps only its cheapest
+ * verified row, whose cost is an upper bound on the read's final best. */
+static __attribute__((noinline)) void meth_probe_finish(aln_meth_slot_t *x)
+{
+    std::vector<aln_meth_occ_t> &occ = x->res->occ;
+    if (occ.empty()) return;
+    size_t m = 0;
+    for (size_t i = 1; i < occ.size(); ++i) if (occ[i].cost < occ[m].cost) m = i;
+    std::vector<aln_meth_occ_t> one;
+    one.push_back(std::move(occ[m]));
+    occ.swap(one);
+}
 void aln_meth_slot_finish(aln_meth_slot_t *x)
 {
     // Finishing may add, reorder or release loci; the search-only snapshot ends here.
     x->cert_counts.ready = false;
     aln_meth_read_t *r = x->res;
+    if (x->grp->probe) { meth_probe_finish(x); return; }
     if (x->gen) { meth_gen_finish(x); return; }
     // --known-snvs: candidates the job's start did not score are scored now. The lookup budget ends
     // only the genomic lookups, so a lookup stop still scores them, under the CIGAR budget
