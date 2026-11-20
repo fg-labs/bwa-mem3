@@ -1349,12 +1349,13 @@ static int fixture_workload(const char *prefix, bool portable_checks)
                 }
             }
             /* A caller bound to the compact layout does not attach a default
-             * segment: it loads its own copy from disk. */
+             * segment: it loads its own copy from disk, and builds its table. */
             at = new FMI_search(staged_prefix);
             at->set_compact_occ(true);
-            at->load_index(false, 1, false);
-            report(at->shm_base == NULL && at->compact_occ() && at->cp_occ_data() != NULL,
-                   "load_index (compact layout, segment staged): loads from disk, no attach");
+            at->load_index(false, 1);
+            report(at->shm_base == NULL && at->compact_occ() && at->cp_occ_data() != NULL
+                       && check_table(at, default_depth(at)),
+                   "load_index (compact layout, segment staged): loads from disk, no attach, builds the default table");
             delete at;
             FmiSeed *h = fmi_seed_open(staged_prefix);
             report(h != NULL && h->fmi->shm_base != NULL && h->fmi->seed_jump == NULL
