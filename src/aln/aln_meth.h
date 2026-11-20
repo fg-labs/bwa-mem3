@@ -56,6 +56,9 @@ struct aln_meth_ref_t {
 	std::vector<int32_t> window_site;
 	// whether this is the ALT-window reference (its search is the ALT-window search)
 	bool is_window() const { return !window_site.empty(); }
+	// --known-snvs ALT-window search: its windows are candidates for the main search, which takes no
+	// stock cuts under --known-snvs, so neither does this one
+	int no_cut = 0;
 };
 int aln_meth_ref_load(aln_meth_ref_t *r, const char *orig_prefix, const bntseq_t *conv_bns, int n_threads);
 /* Takes ownership of an in-memory original reference (bns, pac) and checks it pairs with
