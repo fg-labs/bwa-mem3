@@ -608,6 +608,37 @@ TEST_CASE("TempIndex: seed-jump construction is enabled by default and can be sk
     check_sa_parity(*with_jump.fmi(), *without_jump.fmi());
 }
 
+TEST_CASE("seed jump table: the default depth is capped by the index's size; BWA3_BWTSEED_JUMP overrides it"
+          * doctest::test_suite("unit/fmi")) {
+    // The largest depth D <= 12 with 8 * 4^D <= reference_seq_len (BWT rows),
+    // at least 2: one more level each time the index grows four times.
+    CHECK(FMI_search::seed_jump_default_depth(0) == 2);
+    CHECK(FMI_search::seed_jump_default_depth(511) == 2);
+    CHECK(FMI_search::seed_jump_default_depth(512) == 3);
+    CHECK(FMI_search::seed_jump_default_depth(10773) == 5);         // phiX
+    CHECK(FMI_search::seed_jump_default_depth(9279351) == 10);      // E. coli K-12
+    CHECK(FMI_search::seed_jump_default_depth(93419967) == 11);     // chr21
+    CHECK(FMI_search::seed_jump_default_depth(134217727) == 11);
+    CHECK(FMI_search::seed_jump_default_depth(134217728) == 12);    // 8 * 4^12
+    CHECK(FMI_search::seed_jump_default_depth(6434693835LL) == 12); // hg38
+    CHECK(FMI_search::seed_jump_default_depth(INT64_MAX) == FMI_search::kSeedJumpDepthMax);
+
+    std::mt19937 rng(20261128);
+    const std::vector<bwa_tests::Contig> ref = {{"jump", bwa_tests::random_acgt(rng, 1000)}};
+    for (const char *v : {(const char *)nullptr, ""}) {   // unset and empty: the size-capped default
+        const bwa_tests::ScopedEnv env("BWA3_BWTSEED_JUMP", v);
+        bwa_tests::TempIndex idx(ref);
+        CAPTURE(v == nullptr ? "unset" : "empty");
+        CHECK(idx.fmi()->seed_jump_depth == FMI_search::seed_jump_default_depth(idx.fmi()->reference_seq_len));
+        CHECK(idx.fmi()->seed_jump_depth < FMI_search::kSeedJumpDepthMax);
+    }
+    {
+        const bwa_tests::ScopedEnv explicit_depth("BWA3_BWTSEED_JUMP", "7");   // deeper than this index's default
+        bwa_tests::TempIndex idx(ref);
+        CHECK(idx.fmi()->seed_jump_depth == 7);
+    }
+}
+
 TEST_CASE("CP_OCC_PLANES: the sentinel and the reference end at block edges"
           * doctest::test_suite("unit/fmi")) {
     // The sentinel correction covers the rows after the sentinel in its block, and

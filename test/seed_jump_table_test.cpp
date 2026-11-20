@@ -793,6 +793,16 @@ static void check_subtree(FMI_search *fmi, int L, uint32_t code, const Walk &w, 
         check_subtree(fmi, L + 1, code * 4 + (uint32_t)c, forward_step(fmi, w, c), D, checked, bad);
 }
 
+/* The deepest table, which the rebuilds and the lockstep checks force. */
+static const int kMaxDepth = FMI_search::kSeedJumpDepthMax;
+static_assert(FMI_search::kSeedJumpDepthMax == 12, "the lockstep checks set BWA3_BWTSEED_JUMP=12");
+
+/* The depth an unset BWA3_BWTSEED_JUMP selects for fmi's index (capped by its size). */
+static int default_depth(const FMI_search *fmi)
+{
+    return FMI_search::seed_jump_default_depth(fmi->reference_seq_len);
+}
+
 /* Every entry of fmi's table at depth D. */
 static bool check_table(FMI_search *fmi, int D)
 {
@@ -1114,20 +1124,20 @@ static int fixture_workload(const char *prefix, bool portable_checks)
         return passed_cases == total_cases ? 0 : 1;
     char name[160];
 
-    /* Default load: depth 10, built by load_index. */
+    /* Default load: the default depth for this index's size, built by load_index. */
     set_jump_env(NULL);
     FMI_search *fmi = new FMI_search(prefix);
     fmi->set_compact_occ(FMI_search::compact_occ_env());   // the compact-layout test legs
     fmi->load_index();
     /* The layout this run loaded, which test/run_unit_tests.sh checks against BWA3_COMPACT_OCC. */
     fprintf(stderr, "occurrence checkpoint layout: %s\n", fmi->compact_occ() ? "compact" : "default");
-    report(check_table(fmi, 10), "load_index builds the default depth-10 table");
+    report(check_table(fmi, default_depth(fmi)), "load_index builds the default (size-capped) table");
 
     /* Rebuilds at the depths around the serial prefix (3) and the default,
      * at several thread counts, including more threads than the 64 prefixes
      * the parallel levels are split by (so the builder clamps the count). */
     const struct { int depth; int threads; } builds[] = {
-        {2, 1}, {2, 4}, {3, 1}, {3, 4}, {4, 1}, {4, 3}, {5, 64}, {5, 100}, {10, 1}, {10, 7},
+        {2, 1}, {2, 4}, {3, 1}, {3, 4}, {4, 1}, {4, 3}, {5, 64}, {5, 100}, {kMaxDepth, 1}, {kMaxDepth, 7},
     };
     for (const auto &b : builds) {
         char v[8];
@@ -1152,13 +1162,13 @@ static int fixture_workload(const char *prefix, bool portable_checks)
         report(have_text && check_table_text(fmi, text, D), name);
     }
 
-    /* The lockstep drivers read the table at the default depth: replacing its
+    /* The lockstep drivers read the depth-12 table: replacing its
      * entries with other valid intervals must change their output. Without the
      * table both drivers step every walk, and the output is the same either
      * way. The bwtSeed driver runs walking forward only and with its walks'
      * right-to-left start (g_bwtseed_bwd_start), which also reads the table. */
     if (have_text) {
-        set_jump_env(NULL);
+        set_jump_env("12");
         Reads R = make_reads(text);
         fmi->build_seed_jump_table(2);
         const std::vector<SMEM> smem_ok = run_smem_lockstep(fmi, R, 1);
@@ -1172,18 +1182,18 @@ static int fixture_workload(const char *prefix, bool portable_checks)
         const std::vector<SMEM> seed_bad_bwd = run_bwtseed_lockstep(fmi, R, 1000);
         g_bwtseed_bwd_start = 0;
         const std::vector<SMEM> seed_bad = run_bwtseed_lockstep(fmi, R, 1000);
-        report(fmi->seed_jump_depth == 10 && !smem_ok.empty() && !same_smems(smem_ok, smem_bad),
-               "SMEM lockstep driver takes its walks' first steps from the depth-10 table");
-        report(fmi->seed_jump_depth == 10 && !seed_ok.empty() && !same_smems(seed_ok, seed_bad),
-               "bwtSeed lockstep driver takes its walks' first steps from the depth-10 table");
+        report(fmi->seed_jump_depth == kMaxDepth && !smem_ok.empty() && !same_smems(smem_ok, smem_bad),
+               "SMEM lockstep driver takes its walks' first steps from the depth-12 table");
+        report(fmi->seed_jump_depth == kMaxDepth && !seed_ok.empty() && !same_smems(seed_ok, seed_bad),
+               "bwtSeed lockstep driver takes its walks' first steps from the depth-12 table");
         /* The right-to-left start must actually run here (the poisoned-table
          * check alone also passes on the forward walk, which reads the same
          * table): some walk it ends keeps a stale l. */
         report(bwd_start_ran(seed_ok, seed_ok_bwd, BWTSEED_TEST_MIN_LEN),
                "bwtSeed lockstep driver's right-to-left start ends some walks (a minSeedLen seed with a stale l)");
-        report(fmi->seed_jump_depth == 10 && !seed_ok_bwd.empty()
+        report(fmi->seed_jump_depth == kMaxDepth && !seed_ok_bwd.empty()
                    && !same_smems_bwd(seed_bad_bwd, seed_ok_bwd, BWTSEED_TEST_MIN_LEN),
-               "bwtSeed lockstep driver's right-to-left start reads the depth-10 table");
+               "bwtSeed lockstep driver's right-to-left start reads the depth-12 table");
         report(same_smems_bwd(seed_ok, seed_ok_bwd, BWTSEED_TEST_MIN_LEN),
                "bwtSeed lockstep driver: the right-to-left start gives the forward walk's seeds");
 
@@ -1211,8 +1221,8 @@ static int fixture_workload(const char *prefix, bool portable_checks)
     for (const char *v : defaults) {
         set_jump_env(v);
         fmi->build_seed_jump_table(2);
-        snprintf(name, sizeof name, "BWA3_BWTSEED_JUMP=\"%s\": default depth 10", v);
-        report(fmi->seed_jump != NULL && fmi->seed_jump_depth == 10, name);
+        snprintf(name, sizeof name, "BWA3_BWTSEED_JUMP=\"%s\": default depth %d", v, default_depth(fmi));
+        report(fmi->seed_jump != NULL && fmi->seed_jump_depth == default_depth(fmi), name);
     }
     set_jump_env(NULL);
 
@@ -1254,8 +1264,8 @@ static int fixture_workload(const char *prefix, bool portable_checks)
             at->load_index_from_shm((uint8_t *)map, (size_t)len, (size_t)len);
             none = at->seed_jump == NULL && at->seed_jump_depth == 0;
             at->build_seed_jump_table(3);
-            const size_t bytes = (size_t)FMI_search::seed_jump_level_off(11) * sizeof(FMI_search::SeedJumpEntry);
-            ok = check_table(at, 10) && fmi->seed_jump != NULL
+            const size_t bytes = (size_t)FMI_search::seed_jump_level_off(default_depth(fmi) + 1) * sizeof(FMI_search::SeedJumpEntry);
+            ok = check_table(at, default_depth(fmi)) && fmi->seed_jump != NULL
                  && memcmp(at->seed_jump, fmi->seed_jump, bytes) == 0;
             delete at;   // munmaps map
         }
@@ -1284,7 +1294,7 @@ static int fixture_workload(const char *prefix, bool portable_checks)
         if (staged) {
             FMI_search *at = new FMI_search(staged_prefix);
             at->load_index();
-            report(at->shm_base != NULL && check_table(at, 10),
+            report(at->shm_base != NULL && check_table(at, default_depth(at)),
                    "load_index (suffix-only shm attach): builds the default table");
             delete at;
             at = new FMI_search(staged_prefix);

@@ -1000,14 +1000,28 @@ bool FMI_search::shm_scalars_ok(const uint8_t *scalars, int64_t sizes[3],
  * BWA3_BWTSEED_JUMP also sets the table for the first- and second-pass SMEM
  * walks.
  * Depth: BWA3_BWTSEED_JUMP (0 = no table, so every walk steps from its first
- * base as before; 2..SEED_JUMP_DEPTH_MAX = the table's depth), default
- * SEED_JUMP_DEPTH_DEFAULT. Unset or empty silently means the default, as for
+ * base as before; 2..kSeedJumpDepthMax = the table's depth), default
+ * seed_jump_default_depth(reference_seq_len). Unset or empty silently means the default, as for
  * the other integer knobs; any other value is reported and the default used. An internal tuning knob: output is byte-identical
  * at every value. At depth D the table holds (4^(D+1) - 4) / 3 entries of 16
  * bytes: 1.4 MB at 8, 22.4 MB at 10, 89.5 MB at 11, 358 MB at 12. */
-#define SEED_JUMP_DEPTH_DEFAULT 10
-#define SEED_JUMP_DEPTH_MAX     12
-static_assert(SEED_JUMP_DEPTH_MAX <= 16, "seed_jump_pack packs at most 16 bases");
+static_assert(FMI_search::kSeedJumpDepthMax <= 16, "seed_jump_pack packs at most 16 bases");
+/* The default depth D is the largest in [2, kSeedJumpDepthMax] whose level has
+ * at least SEED_JUMP_ROWS_PER_STRING BWT rows per string (8 * 4^D <=
+ * reference_seq_len), or 2 when no level qualifies (fewer than 128 rows). Measured occupancy of that level (strings with s > 0):
+ * hg38 99.8% at 12 (12), chr21 92% at 11 (11; 70% at 12), E. coli 93% at 10
+ * (10; 70% at 11), phiX 99% at 5 (5; 84% at 6). A deeper level, mostly empty
+ * strings, would cost 4x the table and its build for few walks. */
+#define SEED_JUMP_ROWS_PER_STRING 8
+
+int32_t FMI_search::seed_jump_default_depth(int64_t reference_seq_len)
+{
+    int32_t d = 2;
+    while (d < kSeedJumpDepthMax
+           && ((int64_t)SEED_JUMP_ROWS_PER_STRING << (2 * (d + 1))) <= reference_seq_len)
+        d++;
+    return d;
+}
 /* Levels 1..SEED_JUMP_PREFIX are built serially; deeper levels are built per
  * subtree of a SEED_JUMP_PREFIX-base prefix (64 of them), one subtree at a time
  * per worker, so no level needs a barrier. */
@@ -1015,20 +1029,21 @@ static_assert(SEED_JUMP_DEPTH_MAX <= 16, "seed_jump_pack packs at most 16 bases"
 /* Parents ahead whose two cp_occ blocks a builder prefetches. */
 #define SEED_JUMP_PF            16
 
-static int seed_jump_env_depth()
+/* BWA3_BWTSEED_JUMP's depth, or dflt when it is unset, empty or invalid. */
+static int seed_jump_env_depth(int dflt)
 {
     const char *e = getenv("BWA3_BWTSEED_JUMP");
-    if (e == NULL || *e == '\0') return SEED_JUMP_DEPTH_DEFAULT;
+    if (e == NULL || *e == '\0') return dflt;
     /* Digits only: strtol alone would also take leading space and a sign. */
     char *end = NULL;
     errno = 0;
     long v = strtol(e, &end, 10);
     if (*e < '0' || *e > '9' || errno != 0 || end == e || *end != '\0'
-        || v == 1 || v > SEED_JUMP_DEPTH_MAX) {
+        || v == 1 || v > FMI_search::kSeedJumpDepthMax) {
         fprintf(stderr, "ERROR: BWA3_BWTSEED_JUMP=\"%s\" is not 0 or an integer in [2, %d]; "
-                "ignoring it and using the default depth %d\n", e, SEED_JUMP_DEPTH_MAX,
-                SEED_JUMP_DEPTH_DEFAULT);
-        return SEED_JUMP_DEPTH_DEFAULT;
+                "ignoring it and using the default depth %d\n", e, (int)FMI_search::kSeedJumpDepthMax,
+                dflt);
+        return dflt;
     }
     return (int)v;
 }
@@ -1096,7 +1111,7 @@ void FMI_search::build_seed_jump_table(int n_threads)
 {
     if (seed_jump != NULL) { _mm_free(seed_jump); seed_jump = NULL; }
     seed_jump_depth = 0;
-    const int D = seed_jump_env_depth();
+    const int D = seed_jump_env_depth(seed_jump_default_depth(reference_seq_len));
     if (D < 2) return;
     /* An entry packs k, l and s in 40 bits each (SeedJumpEntry). All three are
      * at most reference_seq_len + 1, and load_index and the shm attach refuse

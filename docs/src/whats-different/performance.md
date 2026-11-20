@@ -423,11 +423,11 @@ Every SMEM forward walk, in the first pass and in the second-pass re-seeding
 a 1-base interval and extends it one base at a time, so the first steps of all
 walks repeat the intervals of the same few short strings. At index load,
 bwa-mem3 now builds a table of the interval of every string of 1 to D bases,
-where D is the table depth (default 10), each computed exactly as the walk's own
-forward step computes it, and a walk takes its first steps from the table
-instead of the FM index: an SMEM walk up to the read end, the first `N` or depth
-D, and a bwtSeed walk straight to length `min(D, minSeedLen - 1)`, where it
-cannot yet stop. Only the lockstep drivers read the table; a build with
+where D is the table depth (by default set by the index's size, see below),
+each computed exactly as the walk's own forward step computes it, and a walk
+takes its first steps from the table instead of the FM index: an SMEM walk up
+to the read end, the first `N` or depth D, and a bwtSeed walk straight to length
+`min(D, minSeedLen - 1)`, where it cannot yet stop. Only the lockstep drivers read the table; a build with
 lockstep disabled (`SMEM_LOCKSTEP_N` or `BWTSEED_LOCKSTEP_N` set to 1 or less)
 still builds it but steps that pass's walks from the FM index, as before. The
 walks reach the same intervals and take the same exits, so
@@ -436,13 +436,22 @@ HG00096 slice on the three hosts and SIMD tiers in the table below (with the
 table's original 24-byte entries, see below), and the unit tests check interval
 parity on the phiX fixture.
 
-Each process builds its own table, with the index-load threads: 22.4 MB at the
-default depth (16 bytes per entry). That includes an index attached from shared memory
-(`bwa-mem3 shm`), which builds its copy after the attach, because the table is
-not part of the staged segment. An entry packs the interval's k, l and s, each
-below 2^40, into two 64-bit words; it first held them as three 64-bit integers
-(24 bytes, 33.6 MB at depth 10), which is the table every measurement in this
-section ran with.
+The default depth ([PR #844](https://github.com/fg-labs/bwa-mem3/pull/844)) is
+the largest D up to 12 whose deepest level has at least
+8 BWT rows per string (8 × 4^D ≤ the BWT length, both strands), and at least 2
+(a BWT shorter than 128 rows still gets depth 2): a deeper level,
+four times the table, would hold mostly strings the reference does not contain.
+That is 12 on hg38 (99.8% of its 12-base strings occur), 11 on chr21 (92% of the
+11-base strings; 70% at 12), 10 on E. coli K-12 (93%; 70% at 11) and 5 on phiX
+(99%; 84% at 6). The table holds (4^(D+1) − 4) / 3 entries of 16 bytes: 358 MB
+at 12, 89.5 MB at 11, 22.4 MB at 10, 22 KB at 5. Each process builds its own
+table, with the index-load threads. That includes an index attached from shared
+memory (`bwa-mem3 shm`), which builds its copy after the attach, because the
+table is not part of the staged segment: every process attached to a staged
+index holds its own table. An entry packs the
+interval's k, l and s, each below 2^40, into two 64-bit words; it first held
+them as three 64-bit integers (24 bytes, 33.6 MB at depth 10), the entries the
+first measurements below ran with.
 
 Measured with the 24-byte entries, before the 16-byte packing, the
 word-at-a-time lookup code and the aarch64 next-read hint at a lockstep slot
@@ -477,9 +486,19 @@ memory change: it saves 11.2 MB per process at depth 10 and 179 MB at
 depth 12. Intel Sapphire Rapids and Graviton4 ran it only together with the
 neighboring seeding changes, which were faster as a group on all four hosts.
 
+[PENDING: the size-capped default (12 on hg38, 11 on chr21, 10 on E. coli)
+against the previous default 10, same-host A/B, clang 19.1.7: CPU, wall and peak
+RSS of `mem -t 16` on the 5M-pair hg38 WGS slice, paired and single-end, its
+first 1M pairs (load and table build a larger share of the wall), chr21 real
+pairs at `-t 8` on the chr21 index, and E. coli pairs on the E. coli index, on
+AMD Zen 4 (AVX-512BW), AMD Zen 3 (AVX2), Intel Sapphire Rapids (AVX-512BW) and
+Graviton4 (NEON), with byte-identical output on every run; and the memory of an
+hg38 index attached from shared memory: peak RSS of one `mem -t 16` and the
+total of four concurrent `mem -t 4` processes.]
+
 | Variable | Effect |
 |---|---|
-| `BWA3_BWTSEED_JUMP=<n>` | Table depth, for all three seeding passes (the first- and second-pass SMEM walks and the third-pass bwtSeed walks): `0` builds no table (every walk steps from its first base), `2`–`12` sets the depth (1.4 MB at 8, 22.4 MB at 10, 89.5 MB at 11, 358 MB at 12; default 10). An unset or empty value (`BWA3_BWTSEED_JUMP=`) silently keeps the default; any other value is reported to stderr and the default used. The depth cannot change output by design: the table only replaces a walk's first steps with a lookup of the interval those same steps reach (each entry is built with the walk's own forward step), so the walk resumes from the same interval and takes the same exits. Whole-aligner output was measured byte-identical only between the default depth and no table (the WGS runs above, 24-byte entries). At every accepted value (`0` and each of `2`–`12`), `test/run_unit_tests.sh` runs the two lockstep parity tests (`smem_lockstep_parity_test`, `bwtseed_lockstep_parity_test`) on the checked-in reference fixture and requires every case, each comparing the table-reading lockstep driver with the scalar driver field by field, to pass with the same per-case seed and SMEM counts as at the default depth; `seed_jump_table_test` checks every table entry against the stepped walk at depths 2–5 and 10. CI runs that harness on Linux x86-64 (AVX2 build), Linux arm64 and macOS arm64 (NEON). |
+| `BWA3_BWTSEED_JUMP=<n>` | Table depth, for all three seeding passes (the first- and second-pass SMEM walks and the third-pass bwtSeed walks): `0` builds no table (every walk steps from its first base), `2`–`12` sets the depth (1.4 MB at 8, 22.4 MB at 10, 89.5 MB at 11, 358 MB at 12). An unset or empty value (`BWA3_BWTSEED_JUMP=`) silently keeps the default, which depends on the index's size (above: 12 on hg38); any explicit depth replaces it; any other value is reported to stderr and the default used. The depth cannot change output by design: the table only replaces a walk's first steps with a lookup of the interval those same steps reach (each entry is built with the walk's own forward step), so the walk resumes from the same interval and takes the same exits. Whole-aligner output was measured byte-identical between depth 10 (the default then) and no table (the 5M-pair hg38 WGS runs above on Sapphire Rapids AVX-512BW, Zen 3 AVX2 and Graviton4 NEON, 24-byte entries), and between the size-dependent default and depth 10 (the hg38 5M/1M and chr21 runs above on Zen 4 and Sapphire Rapids AVX-512BW, Zen 3 AVX2 and Graviton4 NEON). At every accepted value (`0` and each of `2`–`12`), `test/run_unit_tests.sh` runs the two lockstep parity tests (`smem_lockstep_parity_test`, `bwtseed_lockstep_parity_test`) on the checked-in reference fixture and requires every case, each comparing the table-reading lockstep driver with the scalar driver field by field, to pass with the same per-case seed and SMEM counts as at the default depth; `seed_jump_table_test` checks every table entry against the stepped walk at depths 2–5 and 12. CI runs that harness on Linux x86-64 (AVX2 build), Linux arm64 and macOS arm64 (NEON). |
 
 ## Unique-match text compare under `--meth` ([PR #842](https://github.com/fg-labs/bwa-mem3/pull/842))
 

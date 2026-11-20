@@ -1485,7 +1485,11 @@ guidance on thread counts at various machine sizes.
 Disk index loading and process-private seed-jump-table construction use up
 to `-t` workers, capped at 4 on AMD Zen 3 (CPUID family 19h, models 00h-0Fh
 or 20h-5Fh) and 8 elsewhere, including unknown CPU identities. The same cap
-applies when building the jump table after attaching a staged index.
+applies when building the jump table after attaching a staged index. The
+table's default depth grows with the reference: on hg38 it is 358 MB per
+process, an attached index included (89.5 MB on chr21, 22.4 MB on E. coli);
+`BWA3_BWTSEED_JUMP=<n>` selects a depth (see
+[Performance → Seed jump table](../whats-different/performance.md#seed-jump-table-pr-672)).
 `BWA3_LOAD_THREADS=<n>` overrides the worker limit on any host: a positive
 decimal integer above 64 is clamped to 64. An unset or empty value leaves
 the default unchanged; a malformed or non-positive value produces a diagnostic

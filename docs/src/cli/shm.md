@@ -79,7 +79,9 @@ bwa-mem3 shm -l
 
 Loads all index files for `<idxbase>` into a POSIX shared-memory segment.
 After staging, any `bwa-mem3 mem <idxbase> ...` on the same machine
-auto-attaches and reads from memory rather than disk.
+auto-attaches and reads from memory rather than disk. The seed jump table is
+not staged: each attached process builds its own (358 MB on hg38; see
+[Performance → Seed jump table](../whats-different/performance.md#seed-jump-table-pr-672)).
 
 ### `-d` — destroy all segments
 

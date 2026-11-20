@@ -235,7 +235,7 @@ CASES_TOTAL="$(echo "$OUT" | sed -nE 's/^([0-9]+) \/ ([0-9]+) cases passed$/\2/p
 ok "bwtseed_lockstep_parity_test ($CASES_PASSED / $CASES_TOTAL)"
 
 # --- seed_jump_table_test --------------------------------------------------
-# Every seed jump table entry vs the stepped walk, at depths 2-5 and 10 and
+# Every seed jump table entry vs the stepped walk, at depths 2-5 and 12 and
 # several builder thread counts, and at depths 2-4 against a brute-force count
 # and suffix array of the index text; that both lockstep drivers read the table;
 # BWA3_BWTSEED_JUMP parsing; the build_seed_jump=false opt-out (load_index,
@@ -298,7 +298,7 @@ for t in smem_lockstep_parity_test bwtseed_lockstep_parity_test; do
                 echo "$OUT"
                 fail "$t (BWA3_BWTSEED_JUMP=$bad): non-zero exit"
             }
-        printf '%s\n' "$OUT" | grep -qF "BWA3_BWTSEED_JUMP=\"$bad\" is not 0 or an integer in [2, 12]; ignoring it and using the default depth 10" \
+        printf '%s\n' "$OUT" | grep -qF "BWA3_BWTSEED_JUMP=\"$bad\" is not 0 or an integer in [2, 12]; ignoring it and using the default depth " \
             || {
                 echo "$OUT"
                 fail "$t (BWA3_BWTSEED_JUMP=$bad): no invalid-value message"
