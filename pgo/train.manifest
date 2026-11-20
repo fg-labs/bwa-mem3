@@ -1,0 +1,49 @@
+# Training set for the committed PGO profiles (pgo/<arch>.profdata).
+# Run with scripts/pgo-train.sh, which runs every line once per x86 kernel tier
+# (avx512bw, avx2) or once on aarch64, and writes pgo/<arch>.meta.
+#
+# A "broad mix" of the workloads bwa-mem3 ships for, plus the paths that would
+# otherwise be compiled as cold code (index, --bam, single-end). Each category
+# has a separate held-out slice that the profile is benchmarked on and never
+# trained on (EM-seq 5M pairs, a second exome slice, a second panel slice).
+#
+# Data comes from the environment (paths to local copies):
+#   REF            GRCh38 with ALT contigs and decoys (bwa-mem3 index and .alt)
+#   REF_METH       the same FASTA, with its `index --meth` files
+#   CHR21          GRCh38 chr21 FASTA with its bwa-mem3 index
+#   CHR21_METH     GRCh38 chr21 FASTA with its `index --meth` files
+#   WGS1, WGS2     1M read pairs, 2x150 WGS (1000 Genomes HG00096)
+#   C21R1, C21R2   chr21-mapping real read pairs
+#   C21S1, C21S2   simulated chr21 read pairs
+#   M21_1, M21_2   2M simulated directional bisulfite pairs on chr21
+#   WGBS1, WGBS2   100k pairs, 2x125 ENCODE GM12878 WGBS
+#   WES1, WES2     100k exome pairs (1000 Genomes HG00100), disjoint from the held-out slice
+#   PANEL1, PANEL2 100k target-capture panel pairs, disjoint from the held-out slice
+#   THREADS        threads for the hg38 runs (default 16 below)
+
+# Whole genome, paired and single-end, default and bwa-mem2-compatible output.
+mem -t ${THREADS:-16} -K 100000000 ${REF} ${WGS1} ${WGS2}
+mem --compat=bwa-mem2 -t ${THREADS:-16} -K 100000000 ${REF} ${WGS1} ${WGS2}
+mem -t ${THREADS:-16} -K 100000000 ${REF} ${WGS1}
+mem --compat=bwa-mem2 -t ${THREADS:-16} -K 100000000 ${REF} ${WGS1}
+
+# chr21: real and simulated pairs.
+mem --compat=bwa-mem2 -t 8 ${CHR21} ${C21R1} ${C21R2}
+mem -t 8 ${CHR21} ${C21S1} ${C21S2}
+
+# Exome and target-capture panel.
+mem -t ${THREADS:-16} ${REF} ${WES1} ${WES2}
+mem -t ${THREADS:-16} ${REF} ${PANEL1} ${PANEL2}
+
+# Methylation: simulated chr21 and real WGBS on GRCh38.
+mem --meth -t ${THREADS:-16} ${CHR21_METH} ${M21_1} ${M21_2}
+mem --meth -t ${THREADS:-16} ${REF_METH} ${WGBS1} ${WGBS2}
+
+# BAM output at three compression levels.
+mem --bam -t 8 ${CHR21} ${C21R1} ${C21R2}
+mem --bam=1 -t 8 ${CHR21} ${C21R1} ${C21R2}
+mem --bam=6 -t 8 ${CHR21} ${C21R1} ${C21R2}
+
+# Index construction (chr21).
+!cp "${CHR21}" "${PGO_WORK}/index-chr21.fa"
+index ${PGO_WORK}/index-chr21.fa

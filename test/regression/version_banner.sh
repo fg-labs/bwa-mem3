@@ -2,7 +2,8 @@
 # test/regression/version_banner.sh
 #
 # Asserts that 'bwa-mem3 version' prints the SIMD floor and runtime banner
-# lines added by the multi-arch-deployment plan.
+# lines added by the multi-arch-deployment plan, and one 'PGO:' line naming the
+# committed profile the build used, or off.
 #
 # Inputs:
 #   BWA_MEM3        — path to the bwa-mem3 binary under test
@@ -10,6 +11,12 @@
 #                     the floor tier is checked to match exactly, and for avx2
 #                     and avx512bw so is the whole floor line (and, for avx2,
 #                     every example of it quoted in docs/src)
+#   EXPECTED_PGO    — (optional) `on`: the PGO line must name a profile for this
+#                     host's arch (PGO: <x86_64|aarch64>-<12 hex digits>);
+#                     `off`: it must be exactly 'PGO: off'
+#   EXPECTED_PGO_ID — (optional, with EXPECTED_PGO=on) the id the line must
+#                     name exactly: the committed profile's, from
+#                     `make -s print-BWA_PGO_ID`
 
 set -euo pipefail
 
@@ -44,6 +51,48 @@ if ! grep -q '^SIMD runtime: ' "$OUT"; then
     cat "$OUT" >&2
     exit 1
 fi
+
+# The committed PGO profile the build used (<arch>-<sha256 prefix>), off, or
+# custom (a binary built with a profile of its own): exactly one PGO line, and
+# that one well-formed.
+n_pgo="$(grep -c '^PGO: ' "$OUT" || true)"
+if [[ $n_pgo != 1 ]]; then
+    echo "FAIL: expected exactly one 'PGO: ' line in version output, found $n_pgo" >&2
+    cat "$OUT" >&2
+    exit 1
+fi
+pgo_line="$(grep '^PGO: ' "$OUT")"
+if ! grep -qE '^PGO: ([a-z0-9_]+-[0-9a-f]{12}|off|custom)$' <<< "$pgo_line"; then
+    echo "FAIL: expected 'PGO: <arch>-<sha>|off|custom', got '$pgo_line'" >&2
+    exit 1
+fi
+case "${EXPECTED_PGO:-}" in
+    '') ;;
+    on)
+        case "$(uname -m)" in
+            arm64 | aarch64) pgo_arch=aarch64 ;;
+            *) pgo_arch="$(uname -m)" ;;
+        esac
+        if ! grep -qE "^PGO: $pgo_arch-[0-9a-f]{12}\$" <<< "$pgo_line"; then
+            echo "FAIL: EXPECTED_PGO=on: expected 'PGO: $pgo_arch-<12 hex digits>', got '$pgo_line'" >&2
+            exit 1
+        fi
+        if [[ -n ${EXPECTED_PGO_ID:-} && $pgo_line != "PGO: $EXPECTED_PGO_ID" ]]; then
+            echo "FAIL: EXPECTED_PGO_ID: expected 'PGO: $EXPECTED_PGO_ID' (the committed profile), got '$pgo_line'" >&2
+            exit 1
+        fi
+        ;;
+    off)
+        if [[ $pgo_line != "PGO: off" ]]; then
+            echo "FAIL: EXPECTED_PGO=off: expected 'PGO: off', got '$pgo_line'" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "FAIL: EXPECTED_PGO must be on, off or empty (got '$EXPECTED_PGO')" >&2
+        exit 1
+        ;;
+esac
 
 floor_line="$(grep '^SIMD floor: ' "$OUT" | head -1)"
 
