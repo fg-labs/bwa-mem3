@@ -387,6 +387,98 @@ static bool rb_components_neon(const rescue_prune_view &v, int tau, int xa, int 
 }
 #endif
 
+#if defined(RB_X86)
+/* The x86 filter's view (bnd16 + the same mw / hw bitsets as the NEON filter's, rescue_prune_x86.h),
+ * scanned as rb_components_neon scans the NEON one and for the same reasons: every component at
+ * tau >= v.minsc lies inside one run of mw, where hw is exactly the "has a hit" set, so dmaxhit is
+ * the last hw bit of the component, and ub / i0 are a vector max / masked min over its diagonals.
+ * The arrays are FilterScratch's on both architectures, so the same loads stay inside them: cnt
+ * and minrow at least 32 entries past nd, bnd16 at least 64 (VIEW_PAD); lanes and bits outside the
+ * range asked for are masked. */
+static inline void rb_run_ub_i0_x86(const rescue_prune_view &v, int a, int b, int &ub, int &i0)
+{
+    const __m128i IO = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m128i big = _mm_set1_epi16(32767), small = _mm_set1_epi16(-32768), zero = _mm_setzero_si128();
+    const __m128i A1 = _mm_set1_epi16((int16_t)(a - 1)), B = _mm_set1_epi16((int16_t)b);
+    __m128i mx = small, mn = big, mx2 = small, mn2 = big;
+    auto ld = [](const void *p) { return _mm_loadu_si128((const __m128i *)p); };
+    /* one block of 8 diagonals; in = lanes inside [a, b) */
+    auto edge = [&](int x) {
+        const __m128i pos = _mm_add_epi16(IO, _mm_set1_epi16((int16_t)x));
+        const __m128i in = _mm_and_si128(_mm_cmpgt_epi16(pos, A1), _mm_cmpgt_epi16(B, pos));
+        const __m128i hit = _mm_andnot_si128(_mm_cmpeq_epi16(ld(v.cnt + x), zero), in);
+        mx = _mm_max_epi16(mx, _mm_blendv_epi8(small, ld(v.bnd16 + x), in));
+        mn = _mm_min_epi16(mn, _mm_blendv_epi8(big, ld(v.minrow + x), hit));
+    };
+    /* inner blocks lie wholly inside [a, b): two independent accumulator pairs */
+    auto inner = [&](int x, __m128i &MX, __m128i &MN) {
+        MX = _mm_max_epi16(MX, ld(v.bnd16 + x));
+        MN = _mm_min_epi16(MN, _mm_blendv_epi8(ld(v.minrow + x), big, _mm_cmpeq_epi16(ld(v.cnt + x), zero)));
+    };
+    const int x0 = a & ~7, x1 = b & ~7;
+    edge(x0);
+    int x = x0 + 8;
+    for (; x + 8 < x1; x += 16) { inner(x, mx, mn); inner(x + 8, mx2, mn2); }
+    if (x < x1) inner(x, mx, mn);
+    if (x1 > x0 && x1 < b) edge(x1);
+    mx = _mm_max_epi16(mx, mx2);
+    mn = _mm_min_epi16(mn, mn2);
+    /* signed max / min of the 8 lanes through PHMINPOSUW (an unsigned min): 32767 - v and
+     * v + 32768 both map the int16 range onto [0, 65535], the first reversing the order */
+    ub = 32767 - (int)(uint16_t)_mm_extract_epi16(_mm_minpos_epu16(_mm_sub_epi16(big, mx)), 0);
+    i0 = (int)(uint16_t)_mm_extract_epi16(_mm_minpos_epu16(_mm_xor_si128(mn, small)), 0) - 32768;
+}
+
+static bool rb_components_x86(const rescue_prune_view &v, int tau, int xa, int xb,
+                              std::vector<rb_comp> &out, int cap)
+{
+    using rescue_prune_neon::bitset_next;
+    using rescue_prune_neon::bitset_last;
+    auto emit = [&](int a, int b) -> bool {
+        const int dm = bitset_last(v.hw, a, b);
+        if (dm < 0) return true;   // no hit: dropped
+        if ((int)out.size() >= cap) return false;
+        rb_comp k;
+        rb_run_ub_i0_x86(v, a, b, k.ub, k.i0);
+        k.dlo = a - v.off; k.dhi = b - 1 - v.off; k.dmaxhit = dm - v.off;
+        out.push_back(k);
+        return true;
+    };
+    if (tau == v.minsc) {   // the runs of mw (a whole view with a component list is answered before this)
+        for (int d = bitset_next(v.mw, xa, xb, 0); d < xb;) {
+            const int b = bitset_next(v.mw, d, xb, ~0ull);
+            if (!emit(d, b)) return false;
+            d = bitset_next(v.mw, b, xb, 0);
+        }
+        return true;
+    }
+    /* tau > v.minsc: runs of bnd >= tau inside [xa, xb), 64 diagonals per bitmask word; run starts
+     * and ends are the bit transitions of the word (a branch per run, not per diagonal). */
+    static_assert(rescue_prune_neon::FilterScratch<false>::VIEW_PAD >= 64, "a 64-diagonal word must stay in bnd16");
+    const __m128i T = _mm_set1_epi16((int16_t)tau);
+    int run = -1;   // start of the open run, or -1
+    for (int x = xa; x < xb; x += 64) {
+        const int16_t *src = v.bnd16 + x;
+        uint64_t m = 0;   // bit k: bnd16[x + k] >= tau
+        for (int q = 0; q < 4; q++) {
+            const __m128i lt0 = _mm_cmpgt_epi16(T, _mm_loadu_si128((const __m128i *)(src + 16 * q)));
+            const __m128i lt1 = _mm_cmpgt_epi16(T, _mm_loadu_si128((const __m128i *)(src + 16 * q + 8)));
+            m |= (uint64_t)(~(unsigned)_mm_movemask_epi8(_mm_packs_epi16(lt0, lt1)) & 0xFFFFu) << (16 * q);
+        }
+        if (xb - x < 64) m &= (1ull << (xb - x)) - 1;
+        uint64_t t = m ^ ((m << 1) | (run >= 0 ? 1u : 0u));   // bit k: the state changes at x + k
+        while (t) {
+            const int k = __builtin_ctzll(t);
+            t &= t - 1;
+            if (run < 0) run = x + k;
+            else { if (!emit(run, x + k)) return false; run = -1; }
+        }
+    }
+    if (run >= 0 && !emit(run, xb)) return false;
+    return true;
+}
+#endif
+
 bool rescue_band_components(const rescue_prune_view &v, int tau, int xa, int xb,
                             std::vector<rb_comp> &out, int cap)
 {
@@ -397,11 +489,14 @@ bool rescue_band_components(const rescue_prune_view &v, int tau, int xa, int xb,
         bool ok;
         if (rb_components_listed(v, tau, xa, xb, out, cap, &ok)) return ok;   // the x86 filter's list
     }
+#if defined(RB_X86)
+    if (v.bnd16 && v.mw && v.hw && tau >= v.minsc) return rb_components_x86(v, tau, xa, xb, out, cap);
 #endif
-    /* A NEON view always carries mw / hw, and plan() asks only for tau >= the filter call's minsc, so
-     * on aarch64 it always takes the branch above. What reaches here is the rest of an x86 filter's
-     * view (bnd16, the bound precomputed: a sub-range, or a threshold above v.minsc) or a scalar view
-     * (fwd / bwd). */
+#endif
+    /* A SIMD filter's view always carries mw / hw, and plan() asks only for tau >= the filter
+     * call's minsc, so those views always take a branch above (aarch64, and the x86 builds with a
+     * band kernel). What reaches here is a scalar view (fwd / bwd), or an x86 filter's view in a
+     * build without one. */
     if (v.bnd16) {
         const int16_t *b16 = v.bnd16;
         return rb_components_scalar(v, [b16](int x) { return (int)b16[x]; }, tau, xa, xb, out, cap);

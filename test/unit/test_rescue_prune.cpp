@@ -904,7 +904,7 @@ TEST_CASE("rescue prune: the SIMD filter's repeat memo and component list match 
                 return false;
         return true;
     };
-    int n_b2 = 0, n_over_cap = 0;
+    int n_b2 = 0, n_over_cap = 0, n_sub = 0;
     std::vector<rb_comp> listed, rescanned;
     for (size_t i = 0; i < jobs.size(); i++) {
         const Job &jb = jobs[i];
@@ -956,10 +956,37 @@ TEST_CASE("rescue prune: the SIMD filter's repeat memo and component list match 
                 CHECK(same(listed, rescanned));
             }
         }
+        /* The rescan reads the filter's bitsets a 64-diagonal word at a time (NEON and the x86
+         * band-kernel builds). Without the bitsets it tests one diagonal at a time: the two must list
+         * the same components for the sub-ranges and thresholds band planning asks for (one
+         * component's diagonals at a threshold above the filter's), at every cap. Ranges: the whole
+         * view, an unaligned start, one that ends just past a word boundary, one shorter than a
+         * word, and each listed component's own diagonals. */
+        rescue_prune_view plain = hidden;
+        plain.mw = plain.hw = nullptr;
+        std::vector<std::pair<int, int>> ranges = {{0, v.nd}, {std::min(v.nd - 1, 3), v.nd},
+                                                   {61, std::min(v.nd, 131)},
+                                                   {std::min(v.nd - 1, 70), std::min(v.nd, 70 + 23)}};
+        for (int k = 0; k < std::min(v.ncomp, comp_cap); k++) ranges.push_back({v.comps[k].a, v.comps[k].b});
+        for (const int tau : {kSimdMinsc, kSimdMinsc + 1, kSimdMinsc + 6, 30, 45, 70, 120})
+            for (const auto &r : ranges) {
+                if (r.first >= r.second) continue;
+                for (const int cap : {1 << 20, 1, 2}) {
+                    CAPTURE(tau); CAPTURE(r.first); CAPTURE(r.second); CAPTURE(cap);
+                    listed.clear(); rescanned.clear();
+                    const bool ok_b = rescue_band_components(hidden, tau, r.first, r.second, listed, cap);
+                    const bool ok_p = rescue_band_components(plain, tau, r.first, r.second, rescanned, cap);
+                    CHECK(ok_b == ok_p);
+                    if (ok_b && ok_p) CHECK(same(listed, rescanned));
+                    n_sub += !listed.empty();
+                }
+            }
     }
-    MESSAGE("component list: " << n_b2 << " B2 jobs, " << n_over_cap << " with more than COMP_CAP components");
+    MESSAGE("component list: " << n_b2 << " B2 jobs, " << n_over_cap << " with more than COMP_CAP components, "
+            << n_sub << " non-empty sub-range scans");
     CHECK(n_b2 > 50);
     CHECK(n_over_cap > 0);
+    CHECK(n_sub > 500);
 #endif
 }
 
