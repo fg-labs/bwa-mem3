@@ -1168,7 +1168,9 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
             free(ret);
             return 0;
         }
-        if (!aux->copy_comment){
+        /* The fast reader was told copy_comment and left every comment NULL
+         * without it, so only the legacy reader's comments need this pass. */
+        if (!aux->copy_comment && aux->legacy_reader){
             for (int i = 0; i < ret->n_seqs; ++i){
                 free(ret->seqs[i].comment);
                 ret->seqs[i].comment = 0;
@@ -1255,8 +1257,14 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
             }
         }
         {
-            int64_t size = 0;
-            for (int i = 0; i < ret->n_seqs; ++i) size += ret->seqs[i].l_seq;
+            /* The fast reader's sz is this sum already (it adds each record's
+             * l_seq as it stores it, and nothing above changes l_seq), so only
+             * the legacy reader's batch is walked for it. */
+            int64_t size = sz;
+            if (aux->legacy_reader) {
+                size = 0;
+                for (int i = 0; i < ret->n_seqs; ++i) size += ret->seqs[i].l_seq;
+            }
 
             /* Named for kt_pipeline, as before the read step became its own
              * function, so the line reads the same. */
