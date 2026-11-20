@@ -8367,8 +8367,9 @@ void sortPairsLen16(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32
  * A worker batch interleaves R1 (OT, C->T) and R2 (OB, G->A) reads, so a single
  * per-object substitution matrix cannot score every pair in the batch correctly
  * (the PR-3 placeholder fell back to the SYMMETRIC matrix for mixed batches).
- * bsw_run_tier() partitions a tier's pair array in place by the owning alnreg's
- * meth_hypothesis (OT = odd, OB = even, none = <0) and runs the matching SW
+ * bsw_run_tier() partitions a tier's pair array in place by each pair's own
+ * strand-adjusted hypothesis (SeqPair::meth_hyp, copied at staging from the
+ * owning alnreg's meth_strand_hyp; OT = odd, OB = even, none = <0) and runs the matching SW
  * object on each contiguous run, so each pair is scored in original space with
  * its asymmetric OT/OB matrix. Each run is single-hypothesis, so the kernel's
  * rank-1 fast path still applies. The kernel re-sorts pairs by length internally
@@ -9138,7 +9139,6 @@ void bsw_extend_tier_call(BswExtCall tier, IBandedPairWiseSW *bsw, SeqPair *pa, 
  * `meth_scratch` (= the retry loop's pair_ar_aux, always distinct from pair_ar)
  * as the sort scratch. */
 static inline void bsw_run_tier(BswMethTier tier, const mem_opt_t *opt,
-        const mem_alnreg_v *av_v,
         IBandedPairWiseSW *sym, IBandedPairWiseSW *ot, IBandedPairWiseSW *ob,
         SeqPair *pair_ar, uint8_t *ref, uint8_t *qer, int nump,
         int nthreads, int32_t w,
@@ -9162,7 +9162,10 @@ static inline void bsw_run_tier(BswMethTier tier, const mem_opt_t *opt,
         /* strand-adjusted hypothesis (see mem_alnreg_t.meth_strand_hyp): the
          * extension matrix must match the conversion direction AS SEEN against
          * the (possibly RC) reference window, not the raw genome-strand hypothesis. */
-        int h = av_v[sp->seqid].a[sp->regid].meth_strand_hyp;
+        /* Both staging sites copy it into the pair (sp.meth_hyp), so the key
+         * is read from the pair being moved rather than through its read's
+         * region array, two dependent loads a pair on every tier call. */
+        const int h = sp->meth_hyp;
         int key = (h < 0) ? 2 : ((h & 1) ? 0 : 1);
         if (key == 0)      { SeqPair t = pair_ar[lo]; pair_ar[lo]  = pair_ar[mid]; pair_ar[mid] = t; lo++; mid++; }
         else if (key == 1) { mid++; }
@@ -9554,7 +9557,7 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
           if (ob) ob->set_lane_band_slack(lane_slack);
       }
       const uint64_t narrow0 = bsw_lane_band_narrow;   /* this thread's kernels; see bandedSWA.h */
-      bsw_run_tier(tier, opt, av_v, sym, ot, ob,
+      bsw_run_tier(tier, opt, sym, ot, ob,
                    bkt, ref, qer, cnt[b], nthreads, Wb, scratch, scratch, hist);
       const uint64_t narrow = bsw_lane_band_narrow - narrow0;
       if (lane_slack >= 0) {
@@ -10301,6 +10304,7 @@ static inline void stage_seed_extension(
          * deltas). Deriving regid from `a` keeps both waves byte-identical to
          * flag-OFF. Mirrored on the RIGHT side below. */
         sp.regid = (int)(a - av->a);
+        sp.meth_hyp = (int8_t) a->meth_strand_hyp;   /* bsw_run_tier's partition key */
 
         if (numPairsLeft >= *wsize_pair) {
             matesw_pair_arrays_grow(mmc, tid, *wsize_pair + numPairsLeft + 2048);
@@ -10583,6 +10587,7 @@ static inline void stage_seed_extension(
         sp.h0 = H0_; //random number
         sp.seqid = c->seqid;
         sp.regid = (int)(a - av->a);   /* see the LEFT-side note: the alnreg's own slot */
+        sp.meth_hyp = (int8_t) a->meth_strand_hyp;   /* bsw_run_tier's partition key */
 
         if (numPairsRight >= *wsize_pair)
         {
@@ -11558,7 +11563,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     {
         int32_t w = BAND_WIDTH(init_w, i);
         // uint64_t tim = __rdtsc();
-        bsw_run_tier(BSW_TIER_SCALAR, opt, av_v,
+        bsw_run_tier(BSW_TIER_SCALAR, opt,
                      bswLeft.get(), bswLeftOt.get(), bswLeftOb.get(),
                      pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -11651,7 +11656,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         SeqPair *const run_ar = pair_ar + skip;
         const int run_n = nump - skip;
         // int64_t tim = __rdtsc();
-        bsw_run_tier(BSW_TIER_16, opt, av_v,
+        bsw_run_tier(BSW_TIER_16, opt,
                      bswLeft.get(), bswLeftOt.get(), bswLeftOb.get(),
                      run_ar, seqBufLeftRef, seqBufLeftQer, run_n, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -11738,7 +11743,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
          * iteration to the 16-bit kernel rather than feeding getScores8 an
          * unrepresentable band. The ladder's stop test is unaffected (it reads
          * the kernel's outputs, not which kernel ran). */
-        bsw_run_tier(BSW_TIER_8, opt, av_v,
+        bsw_run_tier(BSW_TIER_8, opt,
                      bswLeft.get(), bswLeftOt.get(), bswLeftOb.get(),
                      pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -11968,7 +11973,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     {
         int32_t w = BAND_WIDTH(init_w, i);
         // tim = __rdtsc();
-        bsw_run_tier(BSW_TIER_SCALAR, opt, av_v,
+        bsw_run_tier(BSW_TIER_SCALAR, opt,
                      bswRight.get(), bswRightOt.get(), bswRightOb.get(),
                      pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -12047,7 +12052,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         SeqPair *const run_ar = pair_ar + skip;
         const int run_n = nump - skip;
         // uint64_t tim = __rdtsc();
-        bsw_run_tier(BSW_TIER_16, opt, av_v,
+        bsw_run_tier(BSW_TIER_16, opt,
                      bswRight.get(), bswRightOt.get(), bswRightOb.get(),
                      run_ar, seqBufRightRef, seqBufRightQer, run_n, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -12130,7 +12135,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         /* See the LEFT int8 loop: bsw_run_tier (BSW_TIER_8) diverts w >= 128
          * retry iterations to the 16-bit kernel (the diagonal-offset int8 band
          * can't represent it). The ladder's stop test is unaffected. */
-        bsw_run_tier(BSW_TIER_8, opt, av_v,
+        bsw_run_tier(BSW_TIER_8, opt,
                      bswRight.get(), bswRightOt.get(), bswRightOb.get(),
                      pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must

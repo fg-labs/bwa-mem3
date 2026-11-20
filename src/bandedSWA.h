@@ -271,6 +271,8 @@ typedef struct dnaSeqPair
     // (mat_ot, frees C->T), 0 = OB (mat_ob, frees G->A); -1 = non-meth
     // (default; the kernels never read this field, so it does not perturb
     // the non-meth getScores8/16 results — proven by the unchanged goldens).
+    // Extension pairs carry their region's strand-adjusted hypothesis here
+    // (mem_alnreg_t.meth_strand_hyp, same values), set where they are staged.
     int8_t meth_hyp = -1;
     // Certified probe rung's band (ungapped_analyze_pb's probe band): equal to a
     // nonzero tight_band, and also set on non-HIT pairs with
