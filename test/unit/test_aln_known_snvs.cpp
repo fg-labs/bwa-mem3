@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sstream>
 #include <vector>
 #include <unistd.h>
 #include <fcntl.h>
@@ -287,6 +288,7 @@ TEST_CASE("aln_known_snvs: merge guards cover large options and distinct combine
     ba::gap_opt_t *opt = ba::gap_init_opt(); opt->fnr = -1; opt->max_diff = 2;
     std::vector<ba::bwt_aln1_t> main, win{hit(400)};
     ba::ks_outcome_t expected = ba::KS_CREDITED;
+    bool top2b = false;
     SUBCASE("large gap extension bound falls back") {
         opt->max_gape = INT_MAX; expected = ba::KS_INCOMPLETE;
     }
@@ -310,18 +312,69 @@ TEST_CASE("aln_known_snvs: merge guards cover large options and distinct combine
         for (int p = 340; p < 596; ++p) main.push_back(hit(p));
         expected = ba::KS_SAME;
     }
+    SUBCASE("equal duplicate -N -R window hits skip an unnecessary second search") {
+        for (int p = 340; p < 596; ++p) main.push_back(hit(p));
+        opt->mode |= BWA_MODE_NONSTOP; opt->max_top2 = 1; opt->max_entries = 0;
+        top2b = true; expected = ba::KS_SAME;
+    }
+    SUBCASE("worse duplicate -N -R window hits skip an unnecessary second search") {
+        for (int p = 340; p < 596; ++p) main.push_back(hit(p));
+        win[0].score = opt->s_mm; win[0].n_mm = 1;
+        opt->mode |= BWA_MODE_NONSTOP; opt->max_top2 = 1; opt->max_entries = 0;
+        top2b = true; expected = ba::KS_SAME;
+    }
     uint8_t seq[120] = {};
     ba::bwa_seq_t s = {}; s.len = 120; s.seq = seq;
-    s.aln = main.data(); s.n_aln = main.size(); s.pos = 7;
+    s.aln = main.data(); s.n_aln = main.size(); s.pos = 7; s.top2b = top2b;
     int64_t alt = -1;
     // A search that stopped at -m may lack competitors: a read that would be credited keeps its
     // stock result (and no listed hits); the other outcomes are unchanged.
     std::vector<ba::pe_hit_t> stopped_hits(1);
     CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, win.data(), win.size(), &alt, &stopped_hits, true)
-          == (expected == ba::KS_CREDITED ? ba::KS_INCOMPLETE : expected));
+          == (expected == ba::KS_CREDITED || top2b ? ba::KS_INCOMPLETE : expected));
     CHECK(s.pos == 7); CHECK(alt == -1); CHECK(stopped_hits.empty());
     CHECK(ba::ks_override(&w, w.bns, bwt, opt, 0, &s, win.data(), win.size(), &alt) == expected);
     if (expected != ba::KS_CREDITED) { CHECK(s.pos == 7); CHECK(alt == -1); }
+    ba::bwt_destroy(bwt); free(opt);
+}
+
+TEST_CASE("aln_known_snvs: a read whose search stopped at -m is not searched again"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // The main search took its cuts from its own first hit (a gap open, score 11, one difference:
+    // ceiling 2); the window hit (three mismatches, score 9) is the merged best, whose ceiling (4) is
+    // wider, so ks_merge would search the read again. A read whose search stopped at -m keeps its stock result if
+    // credited (KS_INCOMPLETE), so the second search is skipped: here the main index is null, which
+    // only that search reads, and the stopped read returns KS_INCOMPLETE without touching it.
+    namespace ba = bwa_aln;
+    KsIndex x;
+    FMI_search fmi(x.prefix.c_str()); fmi.load_index(true, 1, false);
+    ba::bwt_t *bwt = ba::bwt_from_fmi(&fmi);
+    ba::ks_windows_t w; w.bns = fmi.idx->bns; w.bwt = bwt;
+    w.win.resize(w.bns->n_seqs);
+    w.win[0].rid = 0; w.win[0].beg = 0; w.win[0].len = x.c1.size();
+    w.win[0].site_pos = 499; w.win[0].alt = 0;
+    std::vector<ba::bwtint_t> rows(x.c1.size(), (ba::bwtint_t)-1);
+    for (ba::bwtint_t r = 0; r <= bwt->seq_len; ++r) {
+        int strand;
+        const auto p = ba::bwa_sa2pos(w.bns, bwt, r, 120, &strand);
+        if (strand == 0 && p < rows.size()) rows[p] = r;
+    }
+    REQUIRE(rows[300] != (ba::bwtint_t)-1); REQUIRE(rows[400] != (ba::bwtint_t)-1);
+    ba::gap_opt_t *opt = ba::gap_init_opt(); opt->fnr = -1; opt->max_diff = 4;
+    ba::bwt_aln1_t own = {}; own.k = own.l = rows[300]; own.score = opt->s_gapo; own.n_gapo = 1;
+    ba::bwt_aln1_t win = {}; win.k = win.l = rows[400]; win.score = 3 * opt->s_mm; win.n_mm = 3;
+    // the premise: the merged set (best 9, cap 4) is wider than the ceiling the main search took
+    REQUIRE(ba::ks_cuts_too_tight(opt, 4, &own, 1, false, 3 * opt->s_mm, 4));
+    uint8_t seq[120] = {};
+    // In a child: a second search would dereference the null index there, not in the runner.
+    const int stopped = bwa_tests::run_in_child([&] {
+        ba::bwa_seq_t s = {}; s.len = 120; s.seq = seq;
+        s.aln = &own; s.n_aln = 1; s.pos = 7;
+        int64_t alt = -1;
+        _exit((int)ba::ks_override(&w, w.bns, nullptr, opt, 0, &s, &win, 1, &alt, nullptr, true));
+    });
+    REQUIRE(WIFEXITED(stopped));
+    CHECK(WEXITSTATUS(stopped) == (int)ba::KS_INCOMPLETE);
     ba::bwt_destroy(bwt); free(opt);
 }
 
@@ -386,6 +439,177 @@ TEST_CASE("aln_known_snvs: contig-crossing refined alignments have no votes"
     CHECK(ba::ks_site_votes(&sites, &bns, opt, &s, -1, -1, &votes) == (crosses ? -1 : 0));
     CHECK(votes.size() == (crosses ? 0 : 1));
     free(opt);
+}
+
+TEST_CASE("aln_known_snvs: under -N an -R stop reruns the main search for an ALT improvement or tie"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    namespace ba = bwa_aln;
+    ba::gap_opt_t *opt = ba::gap_init_opt();
+    opt->mode |= BWA_MODE_NONSTOP; opt->max_top2 = 0x7fffffff; opt->max_diff = 3;
+    const int M = opt->s_mm;
+    // The main search's own best: one mismatch, and a worse hit with three.
+    std::vector<ba::bwt_aln1_t> a(2);
+    a[0].score = M; a[0].n_mm = 1; a[1].score = 3 * M; a[1].n_mm = 3;
+    // Plain -N never stops on -R: whatever the merged best and cap, no second search.
+    for (int best : {0, M, 2 * M}) for (int cap : {0, 1, 3})
+        CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, false, best, cap));
+    // -N -R k: the merge keeps worse hits even when the ALT ties the main best. Both an ALT
+    // improvement and a tie therefore need the competitors an -R stop may have left undiscovered.
+    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, 0, 1));
+    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, M, 1));
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, 2 * M, 3));
+    // Without -N the ceiling and the score cut apply.
+    opt->mode &= ~BWA_MODE_NONSTOP;
+    CHECK_FALSE(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, true, M, 2)); // its own best and ceiling
+    CHECK(ba::ks_cuts_too_tight(opt, 3, a.data(), 2, false, M, 3));      // the merged ceiling is looser
+    free(opt);
+}
+
+TEST_CASE("aln_known_snvs: with -N -R 1 an ALT improvement or tie keeps every hit within -n"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    bool tied = false;
+    SUBCASE("ALT improves the main best") {}
+    SUBCASE("ALT ties the main best") { tied = true; }
+    CAPTURE(tied);
+    bwa_tests::TempDir tmp{"ks_nonstop_r"}; const std::string dir = tmp.path();
+    // The read, 40 bases. Locus A (c1) holds it with the REF base at a site whose ALT is the read's
+    // base: one mismatch on the reference, none with the ALT. Two more copies have one (other)
+    // mismatch each, and one copy has two. Under -N -R 1 the main search sees three loci at one
+    // mismatch and stops on -R before the two-mismatch copy; the merged best (the ALT, no
+    // mismatch) is below its own. In the tied subcase A has one additional mismatch, so its ALT
+    // ties the two one-mismatch copies. Both merges must keep the two-mismatch copy under -N.
+    uint32_t st = 2718;
+    const std::string read = aln_test::lcg_dna(st, 40);
+    auto with = [&](std::initializer_list<int> at) {
+        std::string c = read;
+        for (int p : at) c[p] = std::string("CATG")[std::string("ACGT").find(c[p])];
+        return c;
+    };
+    std::string genome = aln_test::lcg_dna(st, 200);
+    const int locus_a = (int)genome.size();
+    genome += (tied ? with({20, 25}) : with({20})) + aln_test::lcg_dna(st, 200);
+    const int copy1 = (int)genome.size(); genome += with({5}) + aln_test::lcg_dna(st, 200);
+    const int copy2 = (int)genome.size(); genome += with({33}) + aln_test::lcg_dna(st, 200);
+    const int copy3 = (int)genome.size(); genome += with({8, 30}) + aln_test::lcg_dna(st, 200);
+    const std::string prefix = tmp.unique_file();
+    REQUIRE(aln_test::write_test_fasta(prefix, {{"c1", genome}}));
+    REQUIRE(bwa_idx_build(prefix.c_str(), prefix.c_str(), 0, 3) == 0);
+    const std::string vcf = write_vcf(dir + "/s.vcf",
+        {row("c1", locus_a + 21, genome[locus_a + 20], std::string(1, read[20]))});
+    const std::string fq = write_fq(dir + "/r.fq", {{"r", read}});
+    const std::string sam = dir + "/out.sam";
+    bwa_tests::StderrCapture quiet;
+    REQUIRE(run({"--known-snvs", vcf, "-N", "-R", "1", "-n", "3", "-l", "1024", "-f", sam, prefix, fq}) == 0);
+    const auto rec = records(slurp(sam)); REQUIRE(rec.size() == 1);
+    CAPTURE(slurp(sam));
+    CHECK(rec[0][1] == "0"); CHECK(rec[0][2] == "c1"); CHECK(rec[0][5] == "40M");
+    CHECK(tag(rec[0], "XM:i:") == (tied ? "XM:i:1" : "XM:i:0"));
+    CHECK(tag(rec[0], "X0:i:") == (tied ? "X0:i:3" : "X0:i:1"));
+    CHECK(tag(rec[0], "X1:i:") == (tied ? "" : "X1:i:3")); // stock omits X1 when X0 exceeds -R
+    const int primary = std::stoi(rec[0][3]) - 1;
+    CHECK((primary == locus_a || (tied && (primary == copy1 || primary == copy2))));
+    const std::string xa = tag(rec[0], "XA:Z:");
+    REQUIRE(xa.compare(0, 5, "XA:Z:") == 0);
+    std::vector<std::string> alternatives, expected;
+    std::istringstream entries(xa.substr(5));
+    for (std::string entry; std::getline(entries, entry, ';');) alternatives.push_back(entry);
+    for (const auto &locus : {std::make_pair(locus_a, tied ? 2 : 1), std::make_pair(copy1, 1),
+                              std::make_pair(copy2, 1), std::make_pair(copy3, 2)})
+        if (locus.first != primary)
+            expected.push_back("c1,+" + std::to_string(locus.first + 1) + ",40M," + std::to_string(locus.second));
+    std::sort(alternatives.begin(), alternatives.end());
+    std::sort(expected.begin(), expected.end());
+    CHECK(alternatives == expected);
+}
+
+TEST_CASE("aln_known_snvs: reruns retain deletions within the original discovery budget"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    bool recover = false;
+    SUBCASE("qualifying original deletion survives") {}
+    SUBCASE("a longer deletion must be recovered by the rerun") { recover = true; }
+    uint32_t st = 17013;
+    const std::string read = aln_test::lcg_dna(st, 100);
+    char gap_base = 'A';
+    for (char base : std::string("ACGT"))
+        if (base != read[49] && base != read[50]) { gap_base = base; break; }
+    std::string genome = aln_test::lcg_dna(st, 200);
+    const int deletion = (int)genome.size();
+    genome += read.substr(0, 50) + std::string(4, gap_base) + read.substr(50);
+    genome += aln_test::lcg_dna(st, 200);
+    const int recovered = (int)genome.size();
+    if (recover) {
+        genome += read.substr(0, 50) + std::string(6, gap_base) + read.substr(50);
+        genome += aln_test::lcg_dna(st, 200);
+    }
+    const int alt_locus = (int)genome.size();
+    std::string mismatch = read;
+    for (int p : {20, 45, 75})
+        mismatch[p] = std::string("CATG")[std::string("ACGT").find(read[p])];
+    genome += mismatch + aln_test::lcg_dna(st, 200);
+    bwa_tests::TempDir tmp{"ks_rerun_deletion"};
+    const std::string dir = tmp.path(), prefix = tmp.unique_file();
+    REQUIRE(aln_test::write_test_fasta(prefix, {{"c1", genome}}));
+    REQUIRE(bwa_idx_build(prefix.c_str(), prefix.c_str(), 0, 3) == 0);
+    const std::string fq = write_fq(dir + "/r.fq", {{"r", read}});
+    const std::string vcf = write_vcf(dir + "/s.vcf",
+        {row("c1", alt_locus + 46, mismatch[45], std::string(1, read[45]))});
+    auto align = [&](bool credited, int max_del_occ, const std::string &name) {
+        const std::string sam = dir + "/" + name + ".sam";
+        std::vector<std::string> args = {"-n", recover ? "6" : "5", "-o", "1", "-e", recover ? "5" : "4", "-d",
+            std::to_string(max_del_occ), "-M", "3", "-O", "4", "-E", "1", "-l", "1024", "-f", sam};
+        if (credited) args.insert(args.end(), {"--known-snvs", vcf});
+        args.insert(args.end(), {prefix, fq});
+        bwa_tests::StderrCapture quiet;
+        const int rc = run(args);
+        CAPTURE(quiet.text()); REQUIRE(rc == 0);
+        const auto rec = records(slurp(sam)); REQUIRE(rec.size() == 1);
+        return rec[0];
+    };
+    // Four deleted bases cost 4 + 3*1 = 7, but count as one difference under explicit -e.
+    // Establish the original search discovers that row before its first-hit ceiling tightens.
+    const auto original = align(false, 0, "original");
+    REQUIRE(original[1] == "0"); REQUIRE(original[2] == "c1");
+    REQUIRE(original[3] == std::to_string(deletion + 1)); REQUIRE(original[5] == "50M4D50M");
+    if (recover) {
+        // Prove the original intervals themselves lack the six-base deletion: unioning those
+        // intervals cannot satisfy this subcase if the rerun's discovery budget shrinks again.
+        namespace ba = bwa_aln;
+        FMI_search fmi(prefix.c_str()); fmi.load_index(true, 1, false);
+        auto *bwt = ba::bwt_from_fmi(&fmi);
+        auto *opt = ba::gap_init_opt(); opt->fnr = -1; opt->max_diff = 6; opt->max_gapo = 1;
+        opt->max_gape = 5; opt->mode &= ~BWA_MODE_GAPE; opt->max_del_occ = 0;
+        opt->s_mm = 3; opt->s_gapo = 4; opt->s_gape = 1; opt->seed_len = 1024;
+        auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
+        auto *seqs = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+        ba::bwa_seq_close(input); REQUIRE(n == 1);
+        REQUIRE(ba::aln_search_batch(bwt, 1, seqs, opt, 1) == 0);
+        bool saw_original = false, saw_recovered = false;
+        for (int k = 0; k < seqs[0].n_aln; ++k) {
+            const auto &h = seqs[0].aln[k];
+            const int span = seqs[0].len + (int)h.n_del - (int)h.n_ins;
+            for (ba::bwtint_t r = h.k; r <= h.l; ++r) {
+                int strand;
+                const auto pos = ba::bwa_sa2pos(fmi.idx->bns, bwt, r, span, &strand);
+                saw_original |= strand == 0 && pos == (ba::bwtint_t)deletion && h.n_del == 4;
+                saw_recovered |= strand == 0 && pos == (ba::bwtint_t)recovered && h.n_del == 6;
+            }
+        }
+        REQUIRE(saw_original); REQUIRE_FALSE(saw_recovered);
+        ba::bwa_free_read_seq(1, seqs); ba::bwt_destroy(bwt); free(opt);
+    }
+    for (int max_del_occ : {0, 10}) {
+        CAPTURE(max_del_occ);
+        const auto got = align(true, max_del_occ, "credited." + std::to_string(max_del_occ));
+        CAPTURE(got[3]); CAPTURE(tag(got, "XA:Z:"));
+        CHECK(got[1] == "0"); CHECK(got[2] == "c1");
+        CHECK(got[3] == std::to_string(alt_locus + 1)); CHECK(got[5] == "100M");
+        CHECK(tag(got, "XM:i:") == "XM:i:2");
+        CHECK(tag(got, "X0:i:") == "X0:i:1");
+        CHECK(tag(got, "X1:i:") == (recover ? "X1:i:2" : "X1:i:1"));
+        std::string expected_xa = "XA:Z:c1,+" + std::to_string(deletion + 1) + ",50M4D50M,4;";
+        if (recover) expected_xa += "c1,+" + std::to_string(recovered + 1) + ",50M6D50M,6;";
+        CHECK(tag(got, "XA:Z:") == expected_xa);
+    }
 }
 
 TEST_CASE("aln_known_snvs: XA uses selected-allele CIGAR and reference edit distance"
