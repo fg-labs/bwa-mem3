@@ -394,6 +394,13 @@ int main(int argc, char* argv[])
 #elif defined(__VERSION__)
         fprintf(stdout, "Compiler: %s\n", __VERSION__);
 #endif
+        /* The profile a PGO build was compiled with (<arch>-<sha256 prefix> of
+         * pgo/<arch>.profdata; the Makefile's PGO= knob), or off. */
+#ifdef BWA3_PGO_ID
+        fprintf(stdout, "PGO: %s\n", BWA3_PGO_ID);
+#else
+        fprintf(stdout, "PGO: off\n");
+#endif
         bwamem3_print_version_simd(stdout);
 #ifdef USE_MIMALLOC
         {

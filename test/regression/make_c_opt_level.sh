@@ -264,7 +264,8 @@ submake_args() { # <target> <make args...>: set SUB to the echoed sub-make line,
     # expand, not this one.
     # shellcheck disable=SC2016
     out=$(env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u EXTRA_CFLAGS -u EXTRA_CXXFLAGS "$MAKE" -n "${make_args[@]}" "$target" 'MAKE=sh -c '\''echo "SUBFLAGS=$$MAKEFLAGS"; echo "SUBCPPFLAGS=$${CPPFLAGS-<unset>}"; echo "$$@"'\'' submake' "$@" 2>&1) || true
-    SUB=$(grep -E -- '(^| )all$' <<< "$out" | grep -v -e '^echo ' -e 'SUBFLAGS=' | tail -n 1) || true
+    # pgo-generate / pgo-use end in all-single on x86 (the multi-tier default build), all otherwise.
+    SUB=$(grep -E -- '(^| )all(-single)?$' <<< "$out" | grep -v -e '^echo ' -e 'SUBFLAGS=' | tail -n 1) || true
     SUBFLAGS=$(grep -- '^SUBFLAGS=' <<< "$out" | tail -n 1) || true
     SUBCPPFLAGS=$(grep -- '^SUBCPPFLAGS=' <<< "$out" | tail -n 1) || true
     if [[ -z $SUB ]]; then
