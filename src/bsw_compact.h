@@ -73,19 +73,21 @@ static inline int bsw_compact_plan(uint64_t *live, uint8_t *active, int nv, int 
     return nm;
 }
 
-/* Whether the 8-bit lane-compaction drivers stop a lane early (the exact lane stop). It has two
- * arms; the docs call arm 1 the six-field stop and arm 2 the clip-bound stop.
+/* Whether the lane-compaction drivers stop a lane early (the exact lane stop). It has two arms;
+ * the docs call arm 1 the six-field stop and arm 2 the clip-bound stop.
  *   - Arm 1: a lane stops as soon as none of its six result fields can change again.
- *   - Arm 2: a lane stops as soon as its final gscore is bound to be at most score - end_bonus, so
- *     every caller clips it and reads neither gscore nor gtle. Tested on every fourth row (see
+ *   - Arm 2 (8-bit drivers only): a lane stops as soon as its final gscore is bound to be at most
+ *     score - end_bonus, so every caller clips it and reads neither gscore nor gtle. Tested on
+ *     every fourth row; NEON also tests it on other rows for the lanes it tests for arm 1 (see
  *     bsw8_exact_stop_neon).
  * Score, qle, tle and max_off are unchanged either way; gscore and gtle can differ only on lanes
- * arm 2 stops. On unless the environment sets BWA3_BSW_EXACT_STOP to a value starting with '0'
- * (rescue_env_on), which turns off both arms. Read once per kernel tier: static inline, since
- * bandedSWA.cpp is compiled once per tier with that tier's ISA flags, and a shared (external)
- * inline copy would be one arbitrary tier's code for all of them. Every copy reads the same
- * environment. Here rather than in bandedSWA.h so the rescue knob readers stay out of the kernel
- * interface header; only the drivers and their tests use it. */
+ * arm 2 stops. The NEON 16-bit driver has arm 1 only (bsw16_exact_stop), so its six fields are
+ * always unchanged. On unless the environment sets BWA3_BSW_EXACT_STOP to a value starting with
+ * '0' (rescue_env_on), which turns off both arms in every driver. Read once per kernel tier:
+ * static inline, since bandedSWA.cpp is compiled once per tier with that tier's ISA flags, and a
+ * shared (external) inline copy would be one arbitrary tier's code for all of them. Every copy
+ * reads the same environment. Here rather than in bandedSWA.h so the rescue knob readers stay out
+ * of the kernel interface header; only the drivers and their tests use it. */
 #include "rescue_env.h"   /* rescue_env_on: the env knob reader */
 
 static inline bool bsw_exact_stop_enabled()
