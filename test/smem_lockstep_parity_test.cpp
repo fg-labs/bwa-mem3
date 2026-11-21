@@ -1475,7 +1475,7 @@ int main(int argc, char *argv[]) {
      * prev/match state, and the case must emit SMEMs. The width is pinned
      * through the runtime global and restored afterwards. */
     {
-        const int32_t zen5_n = bwa3_smem_host_default_width(1, 0x1a, 0x02);
+        const int32_t zen5_n = bwa3_smem_host_default_width(1, 0, 0x1a, 0x02);
         int32_t ref_len = 0;
         char *ref = read_fasta_seq(argv[1], &ref_len);
         enum { NZ = 70 };
@@ -1572,7 +1572,14 @@ int main(int argc, char *argv[]) {
             uint8_t *enc_qdb; bseq1_t *seq_; int32_t *cum_len;
             encode_reads(reads, NR, &enc_qdb, &seq_, &cum_len);
             const int32_t saved_n = g_smem_lockstep_n;
-            const int32_t widths[] = {clamp_width(3), SMEM_LOCKSTEP_N, SMEM_LOCKSTEP_N_MAX};
+            /* A small width, the compile-time default (Intel's host default),
+             * the host default of every other non-Zen-5 host (12 off Apple
+             * silicon; equal to the compile-time default there, so run once),
+             * and the maximum. */
+            std::vector<int32_t> widths = {clamp_width(3), SMEM_LOCKSTEP_N};
+            const int32_t host_w = bwa3_smem_host_default_width(0, 0, 0, 0);
+            if (host_w != SMEM_LOCKSTEP_N && host_w != SMEM_LOCKSTEP_N_MAX) widths.push_back(host_w);
+            widths.push_back(SMEM_LOCKSTEP_N_MAX);
             for (const int32_t w : widths) {
                 char name[96];
                 snprintf(name, sizeof name, "Case 14: %d reads > N = %d, slot recycle", (int)NR, (int)w);
