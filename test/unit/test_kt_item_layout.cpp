@@ -20,7 +20,11 @@
 #include "bwamem.h"   // worker_t
 #include "macro.h"    // BATCH_SIZE
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -210,6 +214,12 @@ namespace {
 
 long g_item_cap;   // the batch the pass was run with
 int  g_full_items; // items of exactly g_item_cap reads
+// Prefix delivery: while set, the pass's last item (when it is not also the first) waits until
+// the caller has consumed an offer, so the pass stays open until at least one offer is made.
+bool g_hold_last = false;
+std::atomic<int> g_offers{0};
+std::atomic<int> g_held{0};
+std::atomic<int> g_hold_timed_out{0};
 
 void mark_item_b(void *data, int st, int len, int tid)
 {
@@ -221,6 +231,14 @@ void mark_item_b(void *data, int st, int len, int tid)
     }
     if (len == g_item_cap) __sync_fetch_and_add(&g_full_items, 1);
     for (int i = st; i < st + len; ++i) __sync_fetch_and_add(&g_hits[i], 1);
+    if (g_hold_last && st > 0 && (size_t)st + (size_t)len == g_hits.size()) {
+        g_held++;
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (g_offers.load() == 0) {
+            if (std::chrono::steady_clock::now() > give_up) { g_hold_timed_out++; break; }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
 }
 
 } // namespace
@@ -256,6 +274,103 @@ TEST_CASE("kt_for_b: items of several BATCH_SIZE blocks tile the pass"
             }
         }
     }
+    kt_pool_destroy();
+    free(w);
+}
+
+// ---- the guided layout (kt_item_layout_guided / kt_for_guided) ---------------
+
+TEST_CASE("kt_item_layout_guided: items tile the pass, shrink toward its end, within [min, max], for any divisor"
+          * doctest::test_suite("unit/kt_for")) {
+    const int threads[] = { 1, 2, 7, 16, 64 };
+    const long sizes[][2] = { { 512, 128 }, { 1024, 128 }, { 2048, 256 }, { 16, 2 }, { 8, 8 } };
+    for (int nt : threads) {
+        for (const auto &mm : sizes) {
+            const long mx = mm[0], mn = mm[1];
+            const long ns[] = { 0, 1, 2, 3, mn - 1, mn, mn + 1, mx, mx + 1, 2L * nt * mx - 1,
+                                2L * nt * mx, 2L * nt * mx + 3, 37L * nt * mx + 11, 414674 };
+            for (long n : ns) for (int dv : { 1, 2, 8 }) {
+                CAPTURE(nt); CAPTURE(mx); CAPTURE(mn); CAPTURE(n); CAPTURE(dv);
+                kt_item_layout_t L;
+                kt_item_layout_guided(n, nt, mx, mn, dv, &L);
+                REQUIRE(L.starts != NULL);
+                const std::vector<Item> items = items_of(L);
+                CHECK((long)items.size() == L.n_items);
+                long next = 0, gaps = 0, bad_size = 0, odd_start = 0, grew = 0, prev = mx, off_rule = 0;
+                for (size_t k = 0; k < items.size(); ++k) {
+                    const long len = items[k].ed - items[k].st;
+                    // The documented size rule: the reads left over div * threads, even, clamped
+                    // to [mn, mx], and cut at the end of the pass.
+                    const long left = n - items[k].st;
+                    const long want = std::min(std::max(std::min((left / ((long)dv * nt)) & ~1L, mx), mn), left);
+                    off_rule += len != want;
+                    gaps += items[k].st != next;
+                    odd_start += items[k].st % 2 != 0;
+                    const bool last = k + 1 == items.size();
+                    bad_size += len <= 0 || len > mx || (!last && (len < mn || len % 2 != 0));
+                    if (!last) { grew += len > prev; prev = len; }
+                    next = items[k].ed;
+                }
+                CHECK(gaps == 0);
+                CHECK(odd_start == 0);
+                CHECK(bad_size == 0);
+                CHECK(grew == 0);   // non-increasing: the small items come last
+                CHECK(off_rule == 0);
+                CHECK(next == n);
+                // A pass long enough to have a bulk starts with full-size items.
+                if (n >= (long)dv * nt * mx + mx) CHECK(items.front().ed - items.front().st == mx);
+                free((void *) L.starts);
+            }
+        }
+    }
+}
+
+TEST_CASE("kt_for_guided: every read is handed to exactly one callback, with and without a prefix"
+          * doctest::test_suite("unit/kt_for")) {
+    worker_t *w = (worker_t *) calloc(1, sizeof(worker_t));
+    REQUIRE(w != NULL);
+    int held_cases = 0;   // prefix passes whose last item was held open
+    g_hold_timed_out = 0;
+    const int threads[] = { 1, 3, 16 };
+    for (int nt : threads) {
+        w->nthreads = nt;
+        g_item_cap = 512;
+        const int ns[] = { 0, 2, 511, (int)(2L * nt * 512 + 1), (int)(9L * nt * 512 + 77) };
+        for (int n : ns) {
+            for (int with_prefix = 0; with_prefix < 2; ++with_prefix) {
+                CAPTURE(nt); CAPTURE(n); CAPTURE(with_prefix);
+                g_hits.assign((size_t)n, 0);
+                g_bad_items = 0;
+                g_full_items = 0;
+                g_offers = 0;
+                g_held = 0;
+                g_hold_last = with_prefix != 0;
+                struct Pfx { long next = 0; long bad = 0; } pfx;
+                auto on_prefix = [](void *ctx, int st, int ed) -> int {
+                    Pfx *p = (Pfx *) ctx;
+                    p->bad += st != p->next || ed < st;   // offered in order, contiguous
+                    p->next = ed;
+                    g_offers++;
+                    return 1;
+                };
+                kt_for_guided(mark_item_b, w, n, nt, 512, 128, 4, with_prefix ? +on_prefix : NULL, &pfx);
+                g_hold_last = false;
+                CHECK(g_bad_items == 0);
+                int wrong = 0;
+                for (int i = 0; i < n; ++i) wrong += g_hits[i] != 1;
+                CHECK(wrong == 0);
+                if (with_prefix) CHECK(pfx.bad == 0);
+                // Reads not consumed by the end of the pass are not offered (kthread.h), so the
+                // offers cover a prefix of the pass; with the last item held open, at least one.
+                if (with_prefix) CHECK(pfx.next <= n);
+                if (with_prefix && g_held > 0) CHECK(pfx.next > 0);
+                if (with_prefix) held_cases += g_held > 0;
+                if (n > 4L * nt * 512) CHECK(g_full_items > 0);
+            }
+        }
+    }
+    CHECK(held_cases > 0);
+    CHECK(g_hold_timed_out == 0);
     kt_pool_destroy();
     free(w);
 }

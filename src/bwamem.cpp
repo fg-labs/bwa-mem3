@@ -5421,6 +5421,46 @@ static void mem_kt_for_sam(worker_t &w, int n)
     mem_kt_for_emit(worker_sam, w, n, batch);
 }
 
+/* The single-end align + SAM pass over [0, n) (worker_bwt_aln_sam_se), on the guided item
+ * layout (kt_for_guided): full align items for the bulk of the pass, then items shrinking to
+ * SE_GUIDED_MIN_DEFAULT reads as it drains (SE_GUIDED_DIV_DEFAULT sets how early; see macro.h).
+ *
+ * Why: a single-end read's cost varies far more than its length suggests, and expensive reads
+ * come in runs (a run of repeat-rich long reads costs several times a typical stretch). With
+ * fixed items, a full item caught in such a run can start shortly before the pass would end and
+ * keep one thread busy while the others wait at the pass barrier; on a 1M-read long single-end
+ * set this cost 1.8 s (Zen 4) to 3.2 s (Graviton 4) of a 7-11 s run, and the same reads in
+ * shuffled order showed none of it. The layout only moves item boundaries: a single-end read's
+ * regions and SAM depend on no other read (worker_bwt_aln_sam_se), so the output is unchanged.
+ *
+ * stream: hand finished records to w.emit_prefix as the pass runs (mem_kt_for_emit).
+ * BWA3_SE_GUIDED=0 restores the fixed layout; BWA3_SE_GUIDED_MIN / BWA3_SE_GUIDED_DIV override
+ * the two parameters (measurement knobs). */
+static long mem_se_guided_env(const char *name, long dflt)
+{
+    /* rescue_env_int: a malformed or out-of-range value is reported and takes the default. */
+    return rescue_env_int(name, (int) dflt);
+}
+
+static void mem_align_emit_se(worker_t &w, int n, const mem_opt_t *opt, bool stream)
+{
+    static const long on  = mem_se_guided_env("BWA3_SE_GUIDED", 1);
+    static const long mn  = mem_se_guided_env("BWA3_SE_GUIDED_MIN", SE_GUIDED_MIN_DEFAULT);
+    static const long div = mem_se_guided_env("BWA3_SE_GUIDED_DIV", SE_GUIDED_DIV_DEFAULT);
+    const long item = mem_align_item_reads(w, opt);
+    kt_prefix_f pf = (stream && w.emit_prefix) ? w.emit_prefix : NULL;
+    void *pctx = pf ? w.emit_prefix_ctx : NULL;
+    if (on != 0 && mn >= 2 && div >= 1) {
+        long lo = mn & ~1L;
+        if (lo > item) lo = item;
+        kt_for_guided(worker_bwt_aln_sam_se, &w, n, w.nthreads, item, lo, (int) div, pf, pctx);
+    } else if (pf) {
+        kt_for_prefix_b(worker_bwt_aln_sam_se, &w, n, w.nthreads, item, pf, pctx);
+    } else {
+        kt_for_b(worker_bwt_aln_sam_se, &w, n, item);
+    }
+}
+
 /* When -I supplied the insert-size distribution (pes0), publish its FR high
  * bound onto opt BEFORE the align pass, so that pass's mate-concordant chain cap
  * (--extend-mate-concordant auto, which --fast turns on) uses it as its window.
@@ -5511,7 +5551,8 @@ void mem_align_cohort_slice(mem_opt_t *opt,
      * cohort, in read order. */
     if (mem_cohort_emits_in_align(opt, pes0)) {
         if (pes0) { memcpy(pes, pes0, 4 * sizeof(mem_pestat_t)); w.pes = pes; }
-        kt_for_b(worker_bwt_aln_sam_se, &w, n, mem_align_item_reads(w, opt));
+        if (!(opt->flag & MEM_F_PE)) mem_align_emit_se(w, n, opt, false);
+        else kt_for_b(worker_bwt_aln_sam_se, &w, n, mem_align_item_reads(w, opt));
     } else {
         kt_for_b(worker_bwt_aln, &w, n, mem_align_item_reads(w, opt));
     }
@@ -5691,7 +5732,8 @@ void mem_process_seqs(mem_opt_t *opt,
     if (pe_known) memcpy(pes, pes0, 4 * sizeof(mem_pestat_t));
     const bool se_fused = !(opt->flag & MEM_F_PE) || pe_known;
     xassert(!se_fused || !rm_arm, "read memo armed on a fused align+SAM chunk");
-    if (se_fused) mem_kt_for_emit(worker_bwt_aln_sam_se, w, n_, mem_align_item_reads(w, opt));
+    if (se_fused && !(opt->flag & MEM_F_PE)) mem_align_emit_se(w, n_, opt, true);
+    else if (se_fused) mem_kt_for_emit(worker_bwt_aln_sam_se, w, n_, mem_align_item_reads(w, opt));
     else          kt_for_b(worker_bwt_aln, &w, n_, mem_align_item_reads(w, opt)); // SMEMs (+SAL) then BSW, fused
     tprof[WORKER10][0] += __rdtsc() - tim;
     const uint64_t rm_align_ns = rm_measure
