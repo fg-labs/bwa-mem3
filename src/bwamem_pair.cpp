@@ -2559,7 +2559,7 @@ void mem_csub_note(int csub)
 bool mem_pe_lazy_on(const mem_opt_t *opt)
 {
     static const bool env = rescue_env_on("BWA3_RESCUE_LAZY");
-    return env && !opt->meth_mode && !opt->alt_lift;
+    return env && !opt->meth_mode && !(opt->alt_lift && mem_alt_trace_on());
 }
 
 mem_pe_lazy_t *mem_pe_lazy_begin(const mem_opt_t *opt)
@@ -2630,6 +2630,7 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             "mem_sam_pe_batch_post: a rescued region's score2 is pending, and no lazy emit was "
             "passed (pass the mem_pe_lazy_begin object)");
     size_t noted0 = 0;
+    const long demoted0 = mem_alt_primary_demoted_thread();
     if (deferable) {
         snap.s = s; snap.id = id; snap.oa = oa;
         snap.a[0] = mem_alnreg_v_copy(a[0]);
@@ -2643,6 +2644,7 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
         if (lazy->noted.size() > noted0) {
             mem_pe_discard_records(&s[0]);
             mem_pe_discard_records(&s[1]);
+            mem_alt_primary_demoted_unmark(mem_alt_primary_demoted_thread() - demoted0);
             lazy->q.push_back(snap);
             if (g_rescue_prune_stats.on) t_rescue_prune_stats.lazy_pairs++;
         } else {
@@ -2798,6 +2800,7 @@ void mem_pe_lazy_flush(mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *
                 }
             mem_alnreg_v w[2] = { mem_alnreg_v_copy(e.a[0]), mem_alnreg_v_copy(e.a[1]) };
             const size_t noted0 = lz->noted.size();
+            const long demoted0 = mem_alt_primary_demoted_thread();
             int z[2], n_pri[2], q_se[2], extra_flag, paired;
             mem_pe_discard_records(&e.s[0]);
             mem_pe_discard_records(&e.s[1]);
@@ -2805,7 +2808,10 @@ void mem_pe_lazy_flush(mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *
             mem_pe_emit(opt, bns, pac, pes, e.s, w, n_pri, z, q_se, extra_flag, paired, e.oa, NULL);
             free(w[0].a);
             free(w[1].a);
-            if (lz->noted.size() > noted0) lz->q.push_back(e);   // read one still pending: next round
+            if (lz->noted.size() > noted0) {   // read one still pending: next round
+                mem_alt_primary_demoted_unmark(mem_alt_primary_demoted_thread() - demoted0);
+                lz->q.push_back(e);
+            }
             else { free(e.a[0].a); free(e.a[1].a); }
         }
         q.clear();   // its entries' arrays are freed or now owned by lz->q

@@ -5800,10 +5800,20 @@ static int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
  * ends demoted counts 2. Summed over all worker threads; the count does not
  * depend on the thread count or batch layout. */
 static std::atomic<long> g_alt_primary_demoted{0};
+static thread_local long t_alt_primary_demoted = 0;
 
 long mem_alt_primary_demoted(void)
 {
     return g_alt_primary_demoted.load(std::memory_order_relaxed);
+}
+
+long mem_alt_primary_demoted_thread(void) { return t_alt_primary_demoted; }
+
+void mem_alt_primary_demoted_unmark(long n)
+{
+    if (n == 0) return;
+    t_alt_primary_demoted -= n;
+    g_alt_primary_demoted.fetch_sub(n, std::memory_order_relaxed);
 }
 
 void mem_alt_primary_demoted_reset(void)
@@ -5897,7 +5907,12 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
         q = kv_pushp(mem_aln_t, aa);
 
         if (anchor && k == anchor_k) {
-            if (!mem_aln_is_conversion_of(opt, bns, anchor, p))
+            /* Quiet: a pending csub read here is not one the emit makes (the anchor's own
+             * conversion already noted it), so it must not add to the lazy redo set. */
+            g_mem_csub_quiet++;
+            const int conv_ok = mem_aln_is_conversion_of(opt, bns, anchor, p);
+            g_mem_csub_quiet--;
+            if (!conv_ok)
                 err_fatal(__func__, "the anchor (rid %d, pos %ld, %s strand, score %d) is not "
                           "the conversion of region %d (rid %d, rb %ld, re %ld, score %d) of read \"%s\"",
                           anchor->rid, (long)anchor->pos, anchor->is_rev ? "reverse" : "forward",
@@ -5949,6 +5964,7 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
             mem_aln_oa_string(opt, bns, pac, s, alt_oa, &oa);
             t.OA = oa.s;
             g_alt_primary_demoted.fetch_add(1, std::memory_order_relaxed);
+            t_alt_primary_demoted++;
         }
         mem_aln2sam(opt, bns, &str, s, 1, &t, 0, m);
         free(oa.s);
