@@ -48,7 +48,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kvec.h"          /* kvec_t/kv_push/kv_resize used directly below */
 #include "grow_capacity.h" /* shared geometric-growth policy for scratch buffers */
 #include "pdqsort_wrap.h"
-#include "dedup_word_sort.h" /* the packed dedup permutation words' sort */
+#include "dedup_word_sort.h" /* packed-word sort: dedup permutations and primary marking */
 #include <inttypes.h>      /* PRId64 for int64_t fprintf format strings */
 #include <errno.h>         /* errno/ERANGE: full-string parse of the dedup env knobs */
 #include <strings.h>       /* strcasecmp in mem_opt_parse_meth_tags */
@@ -1049,8 +1049,7 @@ static inline mem_alnreg_t *alnreg_save_buf(int n)
  * ks_introsort(name, n, a) would, but via pdqsort_##name whenever `lt` sees no
  * tie. `lt` must be the comparator KSORT_INIT was given, and pdqsort_##name's
  * comparator must define the same strict order. Used for the in-place dedup
- * sorts below; the primary-marking sorts use (key, hash, index) pairs
- * (primary_sort_hlt). */
+ * sorts below; the primary-marking sorts use packed words (primary_sort_hlt). */
 #define DEDUP_TIE_SORT_INIT(fn, name, lt)                                        \
     static void fn(int n, mem_alnreg_t *a)                                       \
     {                                                                            \
@@ -1284,7 +1283,7 @@ static inline uint64_t dedup_sc64_word(const dedup_sc64_plan_t &pl, const mem_al
  * each grown geometrically and reused across calls (bytes-backed to share the
  * u8vec holder). Return NULL only on allocation failure, leaving the existing
  * buffer intact; the caller then takes the in-place path. Also used by the
- * primary-marking sorts' pairs (primary_sort_hlt), which live in
+ * primary-marking sorts' words (primary_scratch), which live in
  * mem_mark_primary_se, never while a dedup sort holds data here. */
 static inline void *dedup_pair_buf(size_t want)
 {
@@ -1790,91 +1789,145 @@ void bwamem3_dedup_perm_sort_by_score(int n, mem_alnreg_t *a)
  * tie-break hash) and, when the read has both primary-assembly and ALT hits,
  * re-sorts them by alnreg_hlt2 (is_alt, then score, then the hash). The hash is
  * hash_64(id + i), i being the region's index on entry to mem_mark_primary_se,
- * and nothing but these two sorts reads it. So the region does not store it: the
- * sort derives it and carries it beside each region, in the (key, hash, index)
- * pair it orders.
+ * and nothing but these two sorts reads it, so the region does not store it.
  *
  * hash_64 is a bijection on 64-bit words (every step adds a shifted complement,
  * xorshifts, or multiplies by an odd constant, and each is invertible), so the
  * hashes of id + i for i in [0, n) are pairwise distinct. Both comparators are
  * then strict total orders on the regions of one call: no two regions compare
  * equal, the sorted order is unique, and any correct sort gives the same array
- * as bwa's ks_introsort on records that carried the hash. That is why there is
- * no tie scan and no introsort fallback here.
+ * as bwa's ks_introsort on records that carried the hash.
  *
- * The keys: `score` descending is the strictly decreasing bijection
+ * The keys, 34 bits: `score` descending is the strictly decreasing bijection
  * score -> UINT32_MAX - (score ^ 0x80000000) from int32 to uint32, and the
- * signed 2-bit `is_alt` ascending is is_alt + 0x8000 in 16 bits. alnreg_hlt
- * (score, is_alt, hash) packs k0 = score_key << 16 | alt_key; alnreg_hlt2
- * (is_alt, score, hash) packs k0 = alt_key << 32 | score_key. The fields sit in
- * disjoint bit ranges, so x sorts before y under the comparator iff
- * (k0, hash)(x) < (k0, hash)(y). bwamem3_sort_orders_agree checks this on
- * extreme values. */
-typedef struct { uint64_t k0, hash; uint32_t idx; } primary_pair;
+ * signed 2-bit `is_alt` (-2..1) ascending is is_alt + 2 in 2 bits. alnreg_hlt
+ * keys on score_key << 2 | alt_key; alnreg_hlt2 on alt_key << 32 | score_key.
+ * The fields sit in disjoint bit ranges, so x sorts before y under the
+ * comparator iff (key, hash)(x) < (key, hash)(y). bwamem3_sort_orders_agree
+ * checks this on extreme values.
+ *
+ * The first sort orders one 128-bit word per region, key (34 bits) above hash
+ * (64) above position (30): the words are distinct and order as the
+ * comparator. The ALT re-sort needs no hash: its key holds the same two
+ * fields, so its runs of equal keys are the first sort's, which that sort left
+ * in hash order; position order inside a run is hash order, and the re-sort
+ * orders one 64-bit word, key << 30 | position. Calls of 2^30 or more regions
+ * (none occur in practice), or a compiler without 128-bit integers, take a
+ * comparison sort on the same orders. */
 static inline uint64_t primary_score_key(int score)
 {
     return (uint64_t)(UINT32_MAX - ((uint32_t)score ^ 0x80000000u));
 }
-static inline uint64_t primary_alt_key(int is_alt) { return (uint64_t)(uint16_t)(is_alt + 0x8000); }
-static inline uint64_t primary_hlt_k0(const mem_alnreg_t &r)
+static inline uint64_t primary_alt_key(int is_alt) { return (uint64_t)(is_alt + 2) & 3; }
+static inline uint64_t primary_hlt_key(const mem_alnreg_t &r)
 {
-    return primary_score_key(r.score) << 16 | primary_alt_key(r.is_alt);
+    return primary_score_key(r.score) << 2 | primary_alt_key(r.is_alt);
 }
-static inline uint64_t primary_hlt2_k0(const mem_alnreg_t &r)
+static inline uint64_t primary_hlt2_key(const mem_alnreg_t &r)
 {
     return primary_alt_key(r.is_alt) << 32 | primary_score_key(r.score);
 }
-#define primary_pair_lt(a, b) (((a).k0 < (b).k0) | (((a).k0 == (b).k0) & ((a).hash < (b).hash)))
-PDQSORT_BRANCHLESS_INIT(primary_pair, primary_pair, primary_pair_lt)
+#define PRIMARY_POS_BITS 30
+#define PRIMARY_POS_MASK ((UINT64_C(1) << PRIMARY_POS_BITS) - 1)
 
-/* Put the regions in the order the sorted pairs name, a[j] = (old) a[p[j].idx],
- * one cycle at a time through a single temporary, so each region moves about
- * once. Leaves p[j].idx == j: `p` then describes the sorted array in place. */
-static void primary_apply_order(int n, mem_alnreg_t *a, primary_pair *p)
+/* A primary sort's scratch, in this thread's dedup pair buffer: 16 n bytes of words (at the
+ * allocation's 16-byte alignment) and the permutation. Out of memory here is fatal (no fallback sort). */
+static void *primary_scratch(int n, uint32_t **perm)
+{
+    char *b = (char *)dedup_pair_buf((size_t)n * 20);
+    xassert(b != NULL, "out of memory: primary-marking sort scratch");
+    *perm = (uint32_t *)(b + (size_t)n * 16);
+    return b;
+}
+
+/* Put the regions in the order `perm` names, a[j] = (old) a[perm[j]], one
+ * cycle at a time through a single temporary, so each region moves about once.
+ * Leaves perm[j] == j. */
+static void primary_apply_order(int n, mem_alnreg_t *a, uint32_t *perm)
 {
     for (int j = 0; j < n; ++j) {
-        uint32_t src = p[j].idx;
+        uint32_t src = perm[j];
         if (src == (uint32_t)j) continue;
         const mem_alnreg_t tmp = a[j];
         uint32_t k = (uint32_t)j;
         do {
             a[k] = a[src];
-            p[k].idx = k;
+            perm[k] = k;
             k = src;
-            src = p[k].idx;
+            src = perm[k];
         } while (src != (uint32_t)j);
         a[k] = tmp;
-        p[k].idx = k;
+        perm[k] = k;
     }
 }
 
 /* mem_mark_primary_se's first sort: a[0, n) by alnreg_hlt with the tie-break
- * hashes hash_64(id + i) (or hash_in[i]). Returns the pairs in the sorted order (p[j].hash is
- * a[j]'s hash, p[j].idx == j) for primary_sort_hlt2. They live in this thread's
- * dedup pair scratch and stay valid until the next dedup_pair_buf call, which
- * nothing between the two sorts makes. */
-static primary_pair *primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, const uint64_t *hash_in = NULL)
+ * hashes hash_64(id + i). With `hash_out`, also writes the sorted regions'
+ * hashes there (for the test export). */
+static void primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out)
 {
-    primary_pair *p = (primary_pair *)dedup_pair_buf((size_t)n * sizeof(*p));
-    xassert(p != NULL, "out of memory: primary-marking sort pairs");
-    for (int i = 0; i < n; ++i) {
-        p[i].k0 = primary_hlt_k0(a[i]);
-        p[i].hash = hash_in ? hash_in[i] : hash_64(id + i);   // hash_in: the --meth-mapq shadow's given hashes
-        p[i].idx = (uint32_t)i;
+    uint32_t *perm;
+    void *buf = primary_scratch(n, &perm);
+#if defined(__SIZEOF_INT128__)
+    if ((uint64_t)n <= PRIMARY_POS_MASK) {
+        typedef unsigned __int128 u128;
+        u128 *w = (u128 *)buf;
+        for (int j = 0; j < n; ++j)
+            w[j] = (u128)primary_hlt_key(a[j]) << 94 | (u128)hash_64(id + j) << PRIMARY_POS_BITS | (u128)j;
+        dedup_sort_words(n, w);
+        for (int j = 0; j < n; ++j) perm[j] = (uint32_t)((uint64_t)w[j] & PRIMARY_POS_MASK);
+    } else
+#endif
+    {
+        (void)buf;
+        for (int j = 0; j < n; ++j) perm[j] = (uint32_t)j;
+        std::sort(perm, perm + n, [a, id](uint32_t x, uint32_t y) {
+            const uint64_t kx = primary_hlt_key(a[x]), ky = primary_hlt_key(a[y]);
+            return kx < ky || (kx == ky && hash_64(id + x) < hash_64(id + y));
+        });
     }
-    pdqsort_primary_pair(n, p);
-    primary_apply_order(n, a, p);
-    return p;
+    if (hash_out)
+        for (int j = 0; j < n; ++j) hash_out[j] = hash_64(id + perm[j]);
+    primary_apply_order(n, a, perm);
 }
 
-/* The ALT re-sort: a[0, n) by alnreg_hlt2, the hashes riding in `p` as
- * primary_sort_hlt left them (p[i] belongs to a[i], p[i].idx == i). The regions
- * have not moved since, so each keeps the hash it was given on entry. */
-static void primary_sort_hlt2(int n, mem_alnreg_t *a, primary_pair *p)
+/* primary_sort_hlt with given tie-break hashes hash[i] for a[i] (not derived from an id). The
+ * hashes are distinct (hash_64 is a bijection on distinct ids), so the order is total and any
+ * correct sort reproduces the introsort's. Used only by the --meth-mapq shadow. */
+static void primary_sort_hlt_given(int n, mem_alnreg_t *a, const uint64_t *hash)
 {
-    for (int i = 0; i < n; ++i) p[i].k0 = primary_hlt2_k0(a[i]);
-    pdqsort_primary_pair(n, p);
-    primary_apply_order(n, a, p);
+    std::vector<uint32_t> perm((size_t)n);
+    for (int j = 0; j < n; ++j) perm[(size_t)j] = (uint32_t)j;
+    std::sort(perm.begin(), perm.end(), [a, hash](uint32_t x, uint32_t y) {
+        const uint64_t kx = primary_hlt_key(a[x]), ky = primary_hlt_key(a[y]);
+        return kx < ky || (kx == ky && hash[x] < hash[y]);
+    });
+    primary_apply_order(n, a, perm.data());
+}
+
+/* The ALT re-sort: a[0, n) by alnreg_hlt2, a[0, n) being in alnreg_hlt order
+ * as primary_sort_hlt left it (position order inside a run of equal keys is
+ * then hash order). With `hash`, permutes hash[0, n) with the regions. */
+static void primary_sort_hlt2(int n, mem_alnreg_t *a, uint64_t *hash)
+{
+    uint32_t *perm;
+    uint64_t *w = (uint64_t *)primary_scratch(n, &perm);
+    if ((uint64_t)n <= PRIMARY_POS_MASK) {
+        for (int j = 0; j < n; ++j) w[j] = primary_hlt2_key(a[j]) << PRIMARY_POS_BITS | (uint64_t)j;
+        dedup_sort_words(n, w);
+        for (int j = 0; j < n; ++j) perm[j] = (uint32_t)(w[j] & PRIMARY_POS_MASK);
+    } else {
+        for (int j = 0; j < n; ++j) perm[j] = (uint32_t)j;
+        std::sort(perm, perm + n, [a](uint32_t x, uint32_t y) {
+            const uint64_t kx = primary_hlt2_key(a[x]), ky = primary_hlt2_key(a[y]);
+            return kx < ky || (kx == ky && x < y);
+        });
+    }
+    if (hash) {
+        std::vector<uint64_t> h(hash, hash + n);
+        for (int j = 0; j < n; ++j) hash[j] = h[perm[j]];
+    }
+    primary_apply_order(n, a, perm);
 }
 
 /* The order the sorts above must reproduce, as bwa-mem2 defines it: the klib
@@ -1900,23 +1953,19 @@ static void primary_sort_ref(int n, mem_alnreg_t *a, uint64_t *hash, int alt)
 /* Exposed for test/unit/test_alnreg_sort_dedup.cpp. bwamem3_primary_sort_hlt:
  * mem_mark_primary_se's first sort, the hashes it derived written to
  * hash_out[0, n) in the sorted order. bwamem3_primary_sort_hlt2: the ALT
- * re-sort, hash[i] beside a[i] (in and out). bwamem3_primary_sort_ref: the
+ * re-sort of a[0, n) as bwamem3_primary_sort_hlt left it, hash[i] beside a[i]
+ * (in and out; only permuted, never read). bwamem3_primary_sort_ref: the
  * introsort reference for either. */
 void bwamem3_primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out)
 {
     if (n < 1) return;
     if (n == 1) { hash_out[0] = hash_64(id); return; }
-    const primary_pair *p = primary_sort_hlt(n, a, id);
-    for (int i = 0; i < n; ++i) hash_out[i] = p[i].hash;
+    primary_sort_hlt(n, a, id, hash_out);
 }
 void bwamem3_primary_sort_hlt2(int n, mem_alnreg_t *a, uint64_t *hash)
 {
     if (n < 2) return;
-    primary_pair *p = (primary_pair *)dedup_pair_buf((size_t)n * sizeof(*p));
-    xassert(p != NULL, "out of memory: primary-marking sort pairs");
-    for (int i = 0; i < n; ++i) { p[i].hash = hash[i]; p[i].idx = (uint32_t)i; }
-    primary_sort_hlt2(n, a, p);
-    for (int i = 0; i < n; ++i) hash[i] = p[i].hash;
+    primary_sort_hlt2(n, a, hash);
 }
 void bwamem3_primary_sort_ref(int n, mem_alnreg_t *a, uint64_t *hash, int alt)
 {
@@ -1955,14 +2004,15 @@ int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b, uint
     pa.score = a->score; pa.rb = a->rb; pa.qb = a->qb; pa.idx = 0;
     pb.score = b->score; pb.rb = b->rb; pb.qb = b->qb; pb.idx = 1;
     primary_ref_t ra = {*a, ha_}, rb = {*b, hb_};
-    primary_pair ha = {primary_hlt_k0(*a), ha_, 0}, hb = {primary_hlt_k0(*b), hb_, 1};
-    primary_pair h2a = {primary_hlt2_k0(*a), ha_, 0}, h2b = {primary_hlt2_k0(*b), hb_, 1};
+    const uint64_t ka = primary_hlt_key(*a), kb = primary_hlt_key(*b);
+    const uint64_t k2a = primary_hlt2_key(*a), k2b = primary_hlt2_key(*b);
     const bool hlt_tie = !primary_ref_lt(ra, rb) && !primary_ref_lt(rb, ra);
     const bool hlt2_tie = !primary_ref_lt2(ra, rb) && !primary_ref_lt2(rb, ra);
-    return (!!primary_ref_lt(ra, rb) == !!primary_pair_lt(ha, hb)) &&
-           (hlt_tie == (ha.k0 == hb.k0 && ha.hash == hb.hash)) &&
-           (!!primary_ref_lt2(ra, rb) == !!primary_pair_lt(h2a, h2b)) &&
-           (hlt2_tie == (h2a.k0 == h2b.k0 && h2a.hash == h2b.hash)) &&
+    return ka >> 34 == 0 && kb >> 34 == 0 && k2a >> 34 == 0 && k2b >> 34 == 0 &&
+           (!!primary_ref_lt(ra, rb) == (ka < kb || (ka == kb && ha_ < hb_))) &&
+           (hlt_tie == (ka == kb && ha_ == hb_)) &&
+           (!!primary_ref_lt2(ra, rb) == (k2a < k2b || (k2a == k2b && ha_ < hb_))) &&
+           (hlt2_tie == (k2a == k2b && ha_ == hb_)) &&
            (!!dedup_psc_lt(pa, pb) == !!dedup_psc_lt_bf(pa, pb)) &&
            dedup_sc_words_agree(a, b);
 }
@@ -6249,8 +6299,9 @@ static int mem_mark_primary_se_impl(const mem_opt_t *opt, int n, mem_alnreg_t *a
         if (rec_pos) a[i].dedup_re_rank = i;   // the input position: hash_64(id + i) is its tie-break
         if (!a[i].is_alt) ++n_pri;
     }
-    /* == ks_introsort by (score, is_alt, hash_64(id + i)), or hash_in[i]; the hashes ride in pr */
-    primary_pair *pr = primary_sort_hlt(n, a, id, hash_in);
+    /* == ks_introsort by (score, is_alt, hash_64(id + i)), or hash_in[i] */
+    if (hash_in) primary_sort_hlt_given(n, a, hash_in);
+    else primary_sort_hlt(n, a, id, NULL);
     mem_mark_primary_se_core(opt, n, a, &z);
     for (i = 0; i < n; ++i)
     {
@@ -6262,7 +6313,7 @@ static int mem_mark_primary_se_impl(const mem_opt_t *opt, int n, mem_alnreg_t *a
     if (n_pri >= 0 && n_pri < n)
     {
         kv_resize(int, z, n);
-        if (n_pri > 0) primary_sort_hlt2(n, a, pr);   /* == ks_introsort by (is_alt, score, hash) */
+        if (n_pri > 0) primary_sort_hlt2(n, a, NULL);   /* == ks_introsort by (is_alt, score, hash) */
         for (i = 0; i < n; ++i) z.a[a[i].secondary_all] = i;
         for (i = 0; i < n; ++i)
         {
