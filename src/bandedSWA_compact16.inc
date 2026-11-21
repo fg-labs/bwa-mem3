@@ -403,10 +403,14 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 }
             }
 #define C16_SBT_BUF(S) __m128i S = _mm_load_si128((__m128i *)(sbt_row + j * SIMD_WIDTH16));
+/* SBT_PREPASS16_SYM with its row half hoisted: an N (0xFFFF) on either side scores w_ambig, so with
+ * the row's target N folded into the match and mismatch scores (mrow128 / xrow128) a cell tests
+ * only equality and a query N */
 #define C16_SBT_SYM(S) \
                 __m128i S; \
                 { __m128i s2_ = _mm_load_si128((const __m128i *)(seq2SoA + j * SIMD_WIDTH16)); \
-                  SBT_PREPASS16_SYM(s10, s2_, S, mismatch128, match128, w_ambig_128, ff128); }
+                  S = _mm_blendv_epi16(xrow128, mrow128, _mm_cmpeq_epi16(s10, s2_)); \
+                  S = _mm_blendv_epi16(S, w_ambig_128, _mm_cmpeq_epi16(s2_, ff128)); }
 #define C16_CELL(QCAP, SBT) \
             { \
                 __m128i f11, f21; \
@@ -477,7 +481,12 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 C16_SEG(beg, fast_lo, C16_CELL, SBT) \
                 C16_SEG(fast_lo, fast_hi, C16_CELL_FAST, SBT) \
                 C16_SEG(fast_hi, end, C16_CELL, SBT)
-                if (sbt_inline) { C16_RUN(C16_SBT_SYM) }
+                if (sbt_inline) {
+                    const __m128i tn128 = _mm_cmpeq_epi16(s10, ff128);
+                    const __m128i mrow128 = _mm_blendv_epi16(match128, w_ambig_128, tn128);
+                    const __m128i xrow128 = _mm_blendv_epi16(mismatch128, w_ambig_128, tn128);
+                    C16_RUN(C16_SBT_SYM)
+                }
                 else            { C16_RUN(C16_SBT_BUF) }
 #undef C16_RUN
 #undef C16_SEG
