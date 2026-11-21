@@ -1147,6 +1147,25 @@ int main(int argc, char *argv[]) {
                     w[(size_t)p] = kind ? 'N' : (w[(size_t)p] == 'A' ? 'C' : 'A');
                     rv.push_back(w);
                 }
+            /* The SMEM walk's l-row exit with the bwtSeed walk still pending: at seed
+             * length 11 (min_len - 1 = 10) a phiX walk from base 0 turns unique about 7
+             * bases in, before base 10, so its bwtSeed walk is pending at the hand-off;
+             * a substitution at base 11-13 is then found by the unique-match walk's
+             * l-row steps whenever neither row reaches a sampled row first, and the walk
+             * ends there with the record taken at base 10 (ls_s1_finish's record
+             * branch, from ls_s1_lf_step). Many windows, both strands, so some walks
+             * stay unsampled that long; the exit counts below, over these windows
+             * alone, require one (BWA_MEM3_DEBUG_S1_EXIT_STATS builds). */
+            const size_t lrow_lo = rv.size();
+            for (int wi = 0; wi < 40; wi++)
+                for (int p : {11, 12, 13})
+                    for (int strand = 0; strand < 2; strand++) {
+                        std::string w = R.substr((size_t)(200 + 53 * wi + 7 * p), 64);
+                        if (strand) w = revcomp(w);
+                        w[(size_t)p] = w[(size_t)p] == 'A' ? 'C' : 'A';
+                        rv.push_back(w);
+                    }
+            const size_t lrow_hi = rv.size();
             /* A 10-base reverse palindrome occurs twice in the doubled text (on
              * both strands), so its walk keeps s >= 2 through base 9 and takes no
              * unique-match hand-off; a next base that neither occurrence
@@ -1438,6 +1457,64 @@ int main(int argc, char *argv[]) {
                     passed_cases++;
                 }
             }
+#ifdef BWA_MEM3_DEBUG_S1_EXIT_STATS
+            /* The unique-match walk's l-row exit with a pending bwtSeed walk that takes
+             * its record there (ls_s1_finish's record branch from ls_s1_lf_step) must
+             * be reached by the windows written for it (the base 11-13 substitutions
+             * above), not by some other read or hint configuration: the counters are
+             * process-wide totals, so the windows run alone through the hinted SMEM
+             * pass (the pass that walks them to this exit), on the index with its pac
+             * (the unique-match walk needs the text), once for each hint they were
+             * written for (seed length 11, max_intv 5 and 20), and each run's counter
+             * delta must be positive. */
+            {
+                const int32_t n_lr = (int32_t)(lrow_hi - lrow_lo);
+                int32_t lr_maxlen = 0;
+                for (size_t i = lrow_lo; i < lrow_hi; i++)
+                    lr_maxlen = std::max(lr_maxlen, (int32_t)rv[i].size());
+                uint8_t *lr_qdb; bseq1_t *lr_seq; int32_t *lr_cum;
+                encode_reads(reads.data() + lrow_lo, n_lr, &lr_qdb, &lr_seq, &lr_cum);
+                std::vector<BsdFirstWalk> lr_rec((size_t)n_lr);
+                std::vector<SMEM> lr_out((size_t)n_lr * (size_t)lr_maxlen + 1);
+                std::vector<int32_t> lr_mia((size_t)n_lr), lr_rid((size_t)n_lr);
+                for (const int32_t mi : {5, 20}) {
+                    for (int32_t i = 0; i < n_lr; i++) {   /* the driver compacts these in place */
+                        lr_mia[(size_t)i] = 1;
+                        lr_rid[(size_t)i] = i;
+                    }
+                    BsdFirstWalkHint lr_hint;
+                    lr_hint.rec      = lr_rec.data();
+                    lr_hint.max_intv = mi;
+                    lr_hint.min_len  = 11;
+                    uint64_t x0[S1X_N], x1[S1X_N];
+                    int64_t n_lr_smem = 0;
+                    fmi_s1_exit_stats(x0);
+                    fmi->getSMEMsAllPosOneThread(lr_qdb, lr_mia.data(), lr_rid.data(), n_lr, n_lr,
+                                                 lr_seq, lr_cum, lr_maxlen, 11 - 1, lr_out.data(),
+                                                 &n_lr_smem, &lr_hint);
+                    fmi_s1_exit_stats(x1);
+                    const uint64_t d_fin = x1[S1X_L_FINISH] - x0[S1X_L_FINISH];
+                    const uint64_t d_bsd = x1[S1X_L_FINISH_BSD] - x0[S1X_L_FINISH_BSD];
+                    total_cases++;
+                    if (d_bsd > 0) {
+                        fprintf(stderr, "[PASS] Case 13h: the %d base 11-13 substitution windows alone "
+                                "(seed length 11, hint max_intv %d) end %llu walks by the l row, %llu "
+                                "with a bwtSeed record\n", (int)n_lr, (int)mi,
+                                (unsigned long long)d_fin, (unsigned long long)d_bsd);
+                        passed_cases++;
+                    } else {
+                        fprintf(stderr, "[FAIL] Case 13h: the %d base 11-13 substitution windows alone "
+                                "(seed length 11, hint max_intv %d) never reach the l-row exit with a "
+                                "bwtSeed record (%llu walks ended by the l row)\n", (int)n_lr, (int)mi,
+                                (unsigned long long)d_fin);
+                    }
+                }
+                free(lr_qdb); free(lr_seq); free(lr_cum);
+            }
+#else
+            fprintf(stderr, "[SKIP] Case 13h: unique-match walk exit counts: build with "
+                    "-DBWA_MEM3_DEBUG_S1_EXIT_STATS (libbwa.a and this test; ci.yml's opt-in macro step)\n");
+#endif
             delete fmi_np;
             free(enc_qdb); free(seq_); free(cum_len);
         }
@@ -1445,6 +1522,9 @@ int main(int argc, char *argv[]) {
     }
 #else
     fprintf(stderr, "[SKIP] Case 13h: needs the lockstep SMEM driver (SMEM_LOCKSTEP_N > 1)\n");
+#ifdef BWA_MEM3_DEBUG_S1_EXIT_STATS
+    fprintf(stderr, "[SKIP] Case 13h: unique-match walk exit counts (they run Case 13h's reads)\n");
+#endif
 #endif
 
 
