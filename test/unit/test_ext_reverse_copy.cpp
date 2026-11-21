@@ -3,11 +3,14 @@
 // ext_reverse_copy (src/ext_reverse_copy.h) writes dst[i] = src[n - 1 - i]: the
 // reversed left-extension windows of stage_seed_extension. Under AVX2 it is
 // written in 32-byte blocks ending with one overlapping block, with two
-// overlapping 16-, 8- or 4-byte reversals (or single bytes) below 32; elsewhere
-// the compiler may vectorize the byte loop in blocks with a byte tail. So every
-// length from 0 to 70 and around larger block multiples, at every destination
-// offset mod 64, is checked against std::reverse_copy, with guard bytes on
-// either side of the destination left untouched.
+// overlapping 16-, 8- or 4-byte reversals (or single bytes) below 32; on
+// aarch64 in 16-byte blocks ending with one overlapping block, with the same
+// short case below 16; elsewhere the compiler may vectorize the byte loop in
+// blocks with a byte tail. So every length from 0 to 70 and around larger block
+// multiples, at every destination offset mod 64, is checked against
+// std::reverse_copy, with guard bytes on either side of the destination left
+// untouched. The arm this runs depends on the build's target (x86 AVX2 or not,
+// aarch64), so CI's x86 and arm64 builds between them cover each vector arm.
 
 #include <algorithm>
 #include <cstdint>
@@ -19,7 +22,7 @@
 TEST_CASE("ext_reverse_copy: equals std::reverse_copy at lengths around the block sizes" * doctest::test_suite("unit/extension")) {
     std::vector<int64_t> lens;
     for (int64_t n = 0; n <= 70; ++n) lens.push_back(n);
-    for (int64_t n : {127, 128, 129, 255, 256, 1000, 4097}) lens.push_back(n);
+    for (int64_t n : {95, 96, 97, 127, 128, 129, 143, 144, 145, 150, 151, 255, 256, 1000, 4097}) lens.push_back(n);
     uint32_t x = 12345;
     for (int64_t n : lens) {
         // src is exactly n bytes, so an out-of-range read is out of bounds (a
