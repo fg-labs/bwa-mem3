@@ -17,6 +17,8 @@
 //     left of the incoming lane's head, so the move must clear those cells;
 //   - receiving groups with a narrower column range (short queries) and on a diagonal right of
 //     the incoming lanes, so the move must widen the receiving group's columns;
+//   - short queries (2 to 41 bases) whose lanes in one group have different heads and tails, so
+//     the columns the driver runs without band masks must stop short of every live lane's tail;
 // Fast clamps, one-group gates and tier defaults remain in test/unit/test_bandedswa_compact16.cpp.
 // Removing the receiving slot's clear, or the move's nend, ncol or minq update, makes this file
 // fail. (The nbeg update is kept for the same reason as the others, but no batch here, and no
@@ -216,6 +218,58 @@ TEST_CASE("lane compaction 16-bit: a lane moved into a group further right keeps
                                        retired);
                     CHECK(moves > m0);
                 }
+        CHECK(bad == 0);
+    }
+}
+
+TEST_CASE("lane compaction 16-bit: short queries with mixed heads and tails keep each column's band masks"
+          * doctest::test_suite("integration/bandedswa")) {
+    // Queries of 2 to 41 bases (narrower than twice most bands), so the lanes of one group have
+    // different heads and tails, with seeds from 1 to 320, cheap and costly gap opens, and targets
+    // that hold the query at their start, after junk, only its suffix, or nothing. The driver runs
+    // the columns every live lane has in band (head <= j < tail) without the band masks; a column
+    // at or past a live lane's tail, scored unmasked, changes that lane's fields here.
+    for (const Tier &t : compacting_tiers()) {
+        INFO("tier " << t.name);
+        std::mt19937_64 rng(0x5407F457ull);
+        uint64_t moves = 0, retired = 0;
+        int bad = 0;
+        auto base = [&rng] { return (uint8_t)(rng() % 4); };
+        for (int rep = 0; rep < 40; rep++) {
+            const int o_del = (int)(rng() % 7), o_ins = (int)(rng() % 7);
+            const int e_del = 1 + (int)(rng() % 2), e_ins = 1 + (int)(rng() % 2);
+            const ExtScoring sc = scoring(1, 2 + (int)(rng() % 3), o_del, e_del, o_ins, e_ins, 100, (int)(rng() % 6));
+            std::vector<ExtPair> batch;
+            for (int q = 0; q < 51; q++) {
+                ExtPair p;
+                p.query.resize(2 + rng() % 40);
+                for (auto &c : p.query) c = base();
+                const size_t junk = 1 + rng() % 30;
+                switch (rng() % 4) {
+                case 0:   // the query, then junk
+                    p.target = p.query;
+                    for (size_t k = 0; k < junk; k++) p.target.push_back(base());
+                    break;
+                case 1:   // junk, then the query
+                    for (size_t k = 0; k < junk; k++) p.target.push_back(base());
+                    p.target.insert(p.target.end(), p.query.begin(), p.query.end());
+                    break;
+                case 2:   // the query's second half, then junk
+                    p.target.assign(p.query.begin() + (long)(p.query.size() / 2), p.query.end());
+                    for (size_t k = 0; k < junk; k++) p.target.push_back(base());
+                    break;
+                default:   // random
+                    p.target.resize(p.query.size() + junk);
+                    for (auto &c : p.target) c = base();
+                }
+                p.h0 = 1 + (int)(rng() % 320);
+                batch.push_back(p);
+            }
+            for (int w : {5, 12, 40, 100})
+                for (int groups : {2, 8})
+                    bad += check_batch(t, sc, batch, w, groups, 3, "short queries", moves, retired);
+        }
+        MESSAGE(t.name << " 16-bit short queries: " << moves << " moves");
         CHECK(bad == 0);
     }
 }

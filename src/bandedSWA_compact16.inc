@@ -429,13 +429,53 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 h10 = h11; \
                 if (QCAP) hqe128 = _mm_blendv_epi16(hqe128, h11, _mm_cmpeq_epi16(j128, qlen128)); \
             }
+            /* C16_CELL with its band masks folded away: in a column j where every live lane has
+             * head <= j and j + 1 <= tail, both masks are all-zero in those lanes, so h10 and f21
+             * pass unchanged, y1 takes the column on a tie with the new row max and maxRS1 keeps
+             * it: exactly what the masked body computes there. A dead lane (exit0 clear) may get
+             * other values in these columns. Its result fields are frozen (every one of them is
+             * updated only under exit0), and moving a lane into its slot overwrites every column
+             * the moved lane reads, so only the group's column range (the narrowing scans see
+             * every lane) can differ: it can only grow, and no lane's result depends on it (lane
+             * independence). The all-zero-row exit can then be skipped for a row whose live lanes
+             * are all zero, which clears their exit0 without changing a field all the same. */
+#define C16_CELL_FAST(QCAP) \
+            { \
+                __m128i f11, f21; \
+                __m128i sbt11 = _mm_load_si128((__m128i *)(sbt_row + j * SIMD_WIDTH16)); \
+                h00 = _mm_load_si128((__m128i *)(H_h + j * SIMD_WIDTH16)); \
+                f11 = _mm_load_si128((__m128i *)(F + j * SIMD_WIDTH16)); \
+                j128 = _mm_add_epi16(j128, one128); \
+                MAIN_CODE16_CORE(sbt11, h00, h11, e11, f11, f21, zero128, \
+                                 e_ins128, oe_ins128, e_del128, oe_del128); \
+                maxRS1 = _mm_max_epi16(maxRS1, h11); \
+                y1_128 = _mm_blendv_epi16(y1_128, j128, _mm_cmpeq_epi16(maxRS1, h11)); \
+                _mm_store_si128((__m128i *)(F + j * SIMD_WIDTH16), f21); \
+                _mm_store_si128((__m128i *)(H_h + j * SIMD_WIDTH16), h10); \
+                h10 = h11; \
+                if (QCAP) hqe128 = _mm_blendv_epi16(hqe128, h11, _mm_cmpeq_epi16(j128, qlen128)); \
+            }
             j128 = _mm_set1_epi16(beg);
             __m128i hqe128 = zero128;
             {
+                /* [fast_lo, fast_hi): the columns every live lane has in band (head <= j < tail) */
+                const int16x8_t live = vreinterpretq_s16_m128i(exit0);
+                const int16x8_t hd = vbslq_s16(vreinterpretq_u16_s16(live), vreinterpretq_s16_m128i(head128), vdupq_n_s16(INT16_MIN));
+                const int16x8_t tl = vbslq_s16(vreinterpretq_u16_s16(live), vreinterpretq_s16_m128i(tail128), vdupq_n_s16(INT16_MAX));
+                int fast_lo = vmaxvq_s16(hd), fast_hi = vminvq_s16(tl);
+                fast_lo = std::min(std::max(fast_lo, beg), end);
+                fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
-                for (j = beg; j < jq_; j++) C16_CELL(0)
-                for (j = jq_; j < end; j++) C16_CELL(1)
+#define C16_SEG(LO, HI, CELL) \
+                { const int m_ = jq_ < (LO) ? (LO) : (jq_ > (HI) ? (HI) : jq_); \
+                  for (j = (LO); j < m_; j++) CELL(0) \
+                  for (j = m_; j < (HI); j++) CELL(1) }
+                C16_SEG(beg, fast_lo, C16_CELL)
+                C16_SEG(fast_lo, fast_hi, C16_CELL_FAST)
+                C16_SEG(fast_hi, end, C16_CELL)
+#undef C16_SEG
             }
+#undef C16_CELL_FAST
 #undef C16_CELL
             {
                 __m128i cmp1 = _mm_or_si128(_mm_cmpgt_epi16(head128, j128), _mm_cmpgt_epi16(j128, tail128));
