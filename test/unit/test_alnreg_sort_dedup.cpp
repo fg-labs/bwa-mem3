@@ -776,6 +776,39 @@ TEST_CASE("the primary-marking sorts give the introsort's array, deriving the ha
     }
 }
 
+TEST_CASE("the primary-marking sorts order long tie runs and extreme keys by hash"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // The sorts order one (key, position) word per region and then put each run
+    // of equal (score, is_alt) in hash order. Cover runs of every length up to
+    // the whole call (one score), the extreme scores, and all four values of the
+    // signed 2-bit is_alt.
+    Rng rng(0x9e370012ULL);
+    const int scores[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
+    for (int t = 0; t < 120; ++t) {
+        const int n = 2 + static_cast<int>(rng.next() % 300);
+        const int n_scores = 1 + t % 4, n_alts = 1 + (t / 4) % 4;
+        const int64_t id = static_cast<int64_t>(rng.next() >> 1) - (INT64_C(1) << 62);
+        CAPTURE(n);
+        CAPTURE(t);
+        std::vector<mem_alnreg_t> f = primary_regs(rng, n);
+        for (mem_alnreg_t &r : f) {
+            r.score = scores[(t + static_cast<int>(rng.next() % n_scores)) % 7];
+            r.is_alt = static_cast<int>(rng.next() % n_alts) - 2;
+        }
+        std::vector<mem_alnreg_t> e(f);
+        std::vector<uint64_t> hf(static_cast<size_t>(n)), he(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) he[static_cast<size_t>(i)] = bwa_tests::wang_hash64(static_cast<uint64_t>(id + i));
+        bwamem3_primary_sort_hlt(n, f.data(), id, hf.data());
+        bwamem3_primary_sort_ref(n, e.data(), he.data(), 0);
+        CHECK(same_records(f, e));
+        CHECK(hf == he);
+        bwamem3_primary_sort_hlt2(n, f.data(), hf.data());
+        bwamem3_primary_sort_ref(n, e.data(), he.data(), 1);
+        CHECK(same_records(f, e));
+        CHECK(hf == he);
+    }
+}
+
 TEST_CASE("mem_mark_primary_se is field-for-field the stored-hash form on equal-score, ALT and overlapping hits"
           * doctest::test_suite("unit/alnreg_sort_dedup")) {
     // The whole marking, not just the sorts: secondary, secondary_all, sub,

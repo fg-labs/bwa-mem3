@@ -1,6 +1,7 @@
 /* dedup_word_sort.h -- ascending sort of unsigned integer words (uint64_t or
  * unsigned __int128) with no data-dependent branches in the hot loops, for
- * mem_sort_dedup_patch's packed permutation words (src/bwamem.cpp).
+ * mem_sort_dedup_patch's packed permutation words and the primary-marking sorts'
+ * (mem_mark_primary_se) packed words, both in src/bwamem.cpp.
  *
  * Profiles of the dedup sorts under pdqsort put about half their time in the
  * insertion sort pdqsort runs on every partition below 24 elements: one
