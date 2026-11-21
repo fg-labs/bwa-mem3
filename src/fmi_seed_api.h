@@ -82,6 +82,19 @@ static const uint64_t one_hot_mask_array[64] = {
     0xfffffffffffffff0ULL, 0xfffffffffffffff8ULL, 0xfffffffffffffffcULL, 0xfffffffffffffffeULL,
 };
 
+/* one_hot_mask_array[y & 63]. With BMI2 it is a shift of all-ones (shrx, which
+ * takes its count mod 64, so the & 63 costs nothing) and the AND with it an
+ * andn: two ALU ops that do not wait on anything but y, in place of a load.
+ * y == 0 gives ~(~0 >> 0) == 0, the table's entry 0. */
+static inline uint64_t occ_prefix_mask(int64_t y)
+{
+#if defined(__BMI2__)
+    return ~(~0ULL >> (y & 63));
+#else
+    return one_hot_mask_array[y & 63];
+#endif
+}
+
 /* One SMEM (super-maximal exact match) seed as bwa-mem3's seeding emits it:
  * 32 bytes, so two share a 64-byte line and a copy is two 16-byte moves.
  *   m, n   the match's read offsets, both inclusive (n - m + 1 bases);

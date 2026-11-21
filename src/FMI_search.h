@@ -63,7 +63,7 @@ GET_OCC(pp, c, occ_id_pp, y_pp, occ_pp, one_hot_bwt_str_c_pp, match_mask_pp) \
                 int64_t y_pp = pp & CP_MASK; \
                 int64_t occ_pp = cp_occ[occ_id_pp].cp_count[c]; \
                 uint64_t one_hot_bwt_str_c_pp = cp_occ[occ_id_pp].one_hot_bwt_str[c]; \
-                uint64_t match_mask_pp = one_hot_bwt_str_c_pp & one_hot_mask_array[y_pp]; \
+                uint64_t match_mask_pp = one_hot_bwt_str_c_pp & occ_prefix_mask(y_pp); \
                 occ_pp += _mm_countbits_64(match_mask_pp);
 
 /* An SA interval as the seeding walks carry it: the read offsets m..n, the
@@ -938,8 +938,8 @@ private:
             const int64_t ep = (int64_t)smem.k + (int64_t)smem.s;
             const CP_OCC &blk_sp = cp_occ[sp >> CP_SHIFT];
             const CP_OCC &blk_ep = cp_occ[ep >> CP_SHIFT];
-            const uint64_t mask_sp = one_hot_mask_array[sp & CP_MASK];
-            const uint64_t mask_ep = one_hot_mask_array[ep & CP_MASK];
+            const uint64_t mask_sp = occ_prefix_mask(sp & CP_MASK);
+            const uint64_t mask_ep = occ_prefix_mask(ep & CP_MASK);
 
             int64_t occ_sp[4], s[4], l[4];
 
@@ -1006,6 +1006,16 @@ private:
 #endif
         }
 
+        /* occ_popcount64 of *word under the mask of the rows before `row` in its block. */
+        static inline int64_t occ_popcount64_at(const uint64_t *word, int64_t row)
+        {
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
+            return occ_popcount64(word, &one_hot_mask_array[row & CP_MASK]);
+#else
+            return (int64_t) __builtin_popcountll(*word & occ_prefix_mask(row));
+#endif
+        }
+
         /* K-only backward extension for the pure-backward SMEM phase
          * (ls_advance_backward_step). Computes ONLY smem.k and smem.s, leaving
          * smem.l untouched: in the backward phase the reverse-complement interval
@@ -1054,7 +1064,7 @@ private:
                 const uint64_t oh = blk.one_hot_bwt_str[a];
                 if ((oh >> (CP_MASK - pos)) & 1ULL) {  /* BWT[sp] == a  => s' = 1 */
                     smem.k = count_a + blk.cp_count[a] +
-                             occ_popcount64(&blk.one_hot_bwt_str[a], &one_hot_mask_array[pos]);
+                             occ_popcount64_at(&blk.one_hot_bwt_str[a], pos);
                     smem.s = 1;
                 } else {                               /* s' = 0; new k is dead */
                     smem.s = 0;
@@ -1065,9 +1075,9 @@ private:
             const CP_OCC &blk_sp = cpo[sp >> CP_SHIFT];
             const CP_OCC &blk_ep = cpo[ep >> CP_SHIFT];
             const int64_t occ_s = blk_sp.cp_count[a] +
-                occ_popcount64(&blk_sp.one_hot_bwt_str[a], &one_hot_mask_array[(sp & CP_MASK)]);
+                occ_popcount64_at(&blk_sp.one_hot_bwt_str[a], sp);
             const int64_t occ_e = blk_ep.cp_count[a] +
-                occ_popcount64(&blk_ep.one_hot_bwt_str[a], &one_hot_mask_array[(ep & CP_MASK)]);
+                occ_popcount64_at(&blk_ep.one_hot_bwt_str[a], ep);
             smem.k = count_a + occ_s;
             smem.s = occ_e - occ_s;
             return smem;
@@ -1108,7 +1118,7 @@ private:
                 const uint64_t *ohp = (const uint64_t *)(blk + 32);
                 if ((*ohp >> (CP_MASK - pos)) & 1ULL) {  /* BWT[sp] == a  => s' = 1 */
                     smem.k = count_a + *(const int64_t *)blk +
-                             occ_popcount64(ohp, &one_hot_mask_array[pos]);
+                             occ_popcount64_at(ohp, pos);
                     smem.s = 1;
                 } else {                                 /* s' = 0; new k is dead */
                     smem.s = 0;
@@ -1119,9 +1129,9 @@ private:
             const char *blk_sp = cp_col_blk(pa, sp);
             const char *blk_ep = cp_col_blk(pa, ep);
             const int64_t occ_s = *(const int64_t *)blk_sp +
-                occ_popcount64((const uint64_t *)(blk_sp + 32), &one_hot_mask_array[(sp & CP_MASK)]);
+                occ_popcount64_at((const uint64_t *)(blk_sp + 32), sp);
             const int64_t occ_e = *(const int64_t *)blk_ep +
-                occ_popcount64((const uint64_t *)(blk_ep + 32), &one_hot_mask_array[(ep & CP_MASK)]);
+                occ_popcount64_at((const uint64_t *)(blk_ep + 32), ep);
             smem.k = count_a + occ_s;
             smem.s = occ_e - occ_s;
             return smem;
@@ -1190,7 +1200,7 @@ private:
                 vld1_u64(&one_hot_mask_array[pp & CP_MASK]));
             return (int64_t) vaddv_u8(vcnt_u8(vreinterpret_u8_u64(x)));
 #else
-            return (int64_t) __builtin_popcountll((b.hi ^ hx) & (b.lo ^ lx) & one_hot_mask_array[pp & CP_MASK]);
+            return (int64_t) __builtin_popcountll((b.hi ^ hx) & (b.lo ^ lx) & occ_prefix_mask(pp & CP_MASK));
 #endif
         }
 
@@ -1264,7 +1274,7 @@ private:
             const uint64x1_t x  = (C & 1) ? vand_u64(mh, l) : vbic_u64(mh, l);
             int64_t occ = (int64_t)b.cp_count[C] + (int64_t)vaddv_u8(vcnt_u8(vreinterpret_u8_u64(x)));
 #else
-            const uint64_t m = one_hot_mask_array[pp & CP_MASK];
+            const uint64_t m = occ_prefix_mask(pp & CP_MASK);
             const uint64_t mh = (C >> 1) ? (m & b.hi) : (m & ~b.hi);
             const uint64_t x  = (C & 1) ? (mh & b.lo) : (mh & ~b.lo);
             int64_t occ = (int64_t)b.cp_count[C] + (int64_t)__builtin_popcountll(x);
@@ -1377,7 +1387,7 @@ private:
         inline void occ4_at(const CP_OCC_PLANES &b, int64_t row, int64_t occ[4]) const
         {
             const int64_t y = row & CP_MASK;
-            const uint64_t m = one_hot_mask_array[y];
+            const uint64_t m = occ_prefix_mask(y);
             const int64_t t = popcount64(b.hi & b.lo & m);
             const int64_t g = popcount64(b.hi & m) - t;
             const int64_t c = popcount64(b.lo & m) - t;
@@ -1515,7 +1525,7 @@ private:
                     {0, 0, 0, 0, 0},                    /* T: none */
                 };
                 const uint64_t *sel = SEL[c & 3];
-                const uint64_t msp = one_hot_mask_array[sp & CP_MASK], mep = one_hot_mask_array[ep & CP_MASK];
+                const uint64_t msp = occ_prefix_mask(sp & CP_MASK), mep = occ_prefix_mask(ep & CP_MASK);
                 kc = cp_occ_v(v, bsp, sp, c, sel[0], sel[1]);
                 sc = cp_occ_v(v, bep, ep, c, sel[0], sel[1]) - kc;
                 /* the checkpoint counts of the bases above c, as a suffix sum picked
@@ -1615,9 +1625,9 @@ private:
                 const CP_OCC &blk_sp = cp_occ[sp >> CP_SHIFT];
                 const CP_OCC &blk_ep = cp_occ[ep >> CP_SHIFT];
                 occ_s = blk_sp.cp_count[a] +
-                    occ_popcount64(&blk_sp.one_hot_bwt_str[a], &one_hot_mask_array[sp & CP_MASK]);
+                    occ_popcount64_at(&blk_sp.one_hot_bwt_str[a], sp);
                 occ_e = blk_ep.cp_count[a] +
-                    occ_popcount64(&blk_ep.one_hot_bwt_str[a], &one_hot_mask_array[ep & CP_MASK]);
+                    occ_popcount64_at(&blk_ep.one_hot_bwt_str[a], ep);
             } else {
                 if (__builtin_expect(cp_wide, 0)) return backwardExt_konly_planes(smem, a);
                 CpView v = cp_view();

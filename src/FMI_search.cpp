@@ -4739,7 +4739,7 @@ __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_one(int64_t &s
     if ((t0 | t1 | t2 | t3) == 0) return false;   // the sentinel ($) row: no bit-plane set
     b = (uint8_t)(t0 ? 0 : t1 ? 1 : t2 ? 2 : 3);
     const int64_t occ_sp = cp_occ[occ_id_pp_].cp_count[b] +
-        occ_popcount64(&one_hot_bwt_str[b], &one_hot_mask_array[sp & CP_MASK]);
+        occ_popcount64_at(&one_hot_bwt_str[b], sp);
 #else
     /* As on NEON above: the symbol at sp is one-hot across the four
      * bit-planes and the bases are near uniform, so a plane-at-a-time
