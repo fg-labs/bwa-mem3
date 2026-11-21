@@ -3187,7 +3187,7 @@ jobs:
       - name: Install dependencies
         uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
         with:
-          packages: zlib1g-dev libdeflate-dev autoconf automake ccache
+          packages: zlib1g-dev libdeflate-dev autoconf automake ccache samtools
           version: 1.0
 
       # gcovr comes from PyPI at a pinned version, not apt: the runner's apt
@@ -3351,6 +3351,21 @@ jobs:
           DEDUP_READS_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
           DEDUP_READS_WORK_DIR="$RUNNER_TEMP/dedup-reads-coverage" \
           bash test/regression/dedup_reads_byte_identity.sh
+
+      - name: Run the --meth output and ALT projection regressions with coverage
+        # The worker-pool --meth SAM formatting is aarch64's default; this x86
+        # lane reaches it through BWA_MEM3_METH_PREFORMAT=1, which
+        # meth_sam_output.sh sets for its own 0-vs-1 legs, and which the ALT
+        # projection regression runs under here so the preformat path also maps
+        # original-reference IDs for --alt-project primary. Both need samtools
+        # (installed above).
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          METH_SAM_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          METH_SAM_WORK_DIR="$RUNNER_TEMP/meth-sam-coverage" \
+          bash test/regression/meth_sam_output.sh
+          BWA_MEM3_METH_PREFORMAT=1 BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/meth_alt_project.sh
 
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a

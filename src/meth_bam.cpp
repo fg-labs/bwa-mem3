@@ -4,6 +4,7 @@
  * bwa-mem3's kstring.h (they share the KSTRING_H include guard). */
 #include "htslib/sam.h"
 #include "htslib/kstring.h"
+#include "htslib/hfile.h"
 
 #include "meth_bam.h"
 #include "bam_rec_scratch.h"
@@ -365,6 +366,76 @@ int meth_bam_writer_write(meth_bam_writer_t *w, bam1_t *b)
         return -1;
     if (sam_write1(w->fp, w->hdr, b) < 0) return -1;
     return hts_periodic_sync(&w->sync, w->fp);
+}
+
+int meth_bam_writer_preformat_ok(const meth_bam_writer_t *w)
+{
+    return w != NULL && w->fp != NULL && w->fp->format.format == sam
+        && w->fp->format.compression == no_compression && !w->fp->is_bgzf
+        && w->fp->state == NULL;
+}
+
+namespace {
+/* A thread's scratch kstring, freed when the thread exits (as meth_xm.cpp's). */
+struct meth_fmt_scratch_t {
+    kstring_t buf{0, 0, nullptr};
+    ~meth_fmt_scratch_t() { free(buf.s); }
+};
+}
+
+int meth_bam_format_group(const meth_bam_writer_t *w, bseq1_t *s, int n)
+{
+    /* One record's text, as sam_write1 builds it for an unthreaded text file
+     * (sam_format1, then '\n'), and the group's text so far. Both are reused
+     * by this thread for every group, so their growth slack is paid once per
+     * thread; the text the batch holds until the write step is copied out at
+     * its exact size, in one block for the whole group. */
+    static thread_local meth_fmt_scratch_t line_scratch, acc_scratch;
+    kstring_t &line = line_scratch.buf, &acc = acc_scratch.buf;
+    bam1_t *small[8];
+    int total = 0;
+    for (int k = 0; k < n; ++k) total += s[k].n_bams;
+    if (total == 0) return 0;
+    bam1_t **group = small;
+    if (total > (int)(sizeof(small) / sizeof(small[0]))) {
+        group = (bam1_t **)malloc((size_t)total * sizeof(bam1_t *));
+        if (group == NULL) return -1;
+    }
+    int idx = 0;
+    for (int k = 0; k < n; ++k)
+        for (int j = 0; j < s[k].n_bams; ++j) group[idx++] = (bam1_t *)s[k].bams[j];
+    meth_bam_group_propagate_qcfail(group, total);
+    int rc = 0;
+    acc.l = 0;
+    for (idx = 0; idx < total; ++idx) {
+        /* As meth_bam_writer_write: records carry original-reference IDs, which
+         * under --alt-project primary must be mapped to the output header's
+         * before sam_format1 looks up the names. */
+        if (rc == 0 && w->tid_map != NULL
+            && bam_writer_apply_tid_map(group[idx], w->tid_map, w->n_index_contigs) < 0)
+            rc = -1;
+        if (rc == 0 && (sam_format1(w->hdr, group[idx], &line) < 0 || kputc('\n', &line) < 0
+                        || kputsn(line.s, line.l, &acc) < 0))
+            rc = -1;
+        bam_writer_free(group[idx]);
+    }
+    for (int k = 0; k < n; ++k) s[k].n_bams = 0;
+    if (group != small) free(group);
+    if (rc != 0) return rc;
+    /* The group's records are written back to back in record order, so the
+     * first read carries the whole group's text and the others none. */
+    char *t = (char *)malloc(acc.l + 1);
+    if (t == NULL) return -1;
+    memcpy(t, acc.s, acc.l + 1);
+    s[0].sam = t;
+    s[0].l_sam = acc.l <= UINT32_MAX ? (uint32_t)acc.l : 0;
+    return 0;
+}
+
+int meth_bam_writer_write_text(meth_bam_writer_t *w, const char *text, size_t len)
+{
+    if (w == NULL || w->fp == NULL) return -1;
+    return hwrite(w->fp->fp.hfile, text, len) == (ssize_t)len ? 0 : -1;
 }
 
 int meth_bam_writer_close(meth_bam_writer_t *w)

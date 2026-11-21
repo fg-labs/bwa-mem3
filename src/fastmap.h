@@ -156,6 +156,10 @@ typedef struct {
 	/* BWA_MEM3_STREAM_STATS: one stderr line per batch armed to stream (every
 	 * batch for SAM text, the last batch at --bam=0). */
 	int     stream_stats;
+	/* --meth SAM text: step 1 formats each batch's records to text on its pool
+	 * (meth_preformat_item) so the write step only writes bytes. Set once
+	 * before the pipeline starts. */
+	int     meth_preformat;
 	int64_t items_processed;   /* pipeline order of the next process step; step 1 only */
 	/* Write steps finished, in pipeline order. Item k may write early only once
 	 * this equals k. Stored by the write step (release), loaded by the process
@@ -194,6 +198,8 @@ typedef struct {
 	 * ran out, so no later item carries reads (stream_bam_last). Not set on a
 	 * full read that happens to end exactly at end of input. */
 	int      input_ended;
+	/* Step 1 turned this item's --meth records into SAM text (meth_preformat). */
+	int      meth_text;
 } ktp_data_t;
 
     
