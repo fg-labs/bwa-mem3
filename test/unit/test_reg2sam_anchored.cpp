@@ -243,6 +243,52 @@ void anchor_the_mate() {
 
 }  // namespace
 
+TEST_CASE("mem_reg2aln: a supplied final MAPQ changes only MAPQ"
+          * doctest::test_suite("unit/pair")) {
+    const std::string ref = make_reference(kRefLen);
+    meth_test::OrigRefFixture fx(ref);
+    mem_opt_t *opt = mem_opt_init();
+    Read read;
+    read.add_forward(ref, 300, 60);
+    read.finish();
+    mem_alnreg_t reg = make_region(opt, 300, 360, 0, 60, 60);
+    reg.sub = 55;
+    // Default: int(6.02 * 5 * (3 / ln 60)^2 + .499) = 16.
+    // Legacy: int(30 * (1 - 55/60) * ln 60 + .499) = 10.
+    for (int legacy = 0; legacy < 2; ++legacy) {
+        opt->mapQ_coef_len = legacy ? 0 : 50;
+        for (int secondary : {-2, -1, 0}) {
+            reg.secondary = secondary;
+            mem_aln_t normal = convert(opt, fx, read, &reg);
+            CHECK((int)normal.mapq == (secondary >= 0 ? 0 : (legacy ? 10 : 16)));
+            for (int final_mapq : {0, 37, 60}) {
+                CAPTURE(legacy);
+                CAPTURE(secondary);
+                CAPTURE(final_mapq);
+                mem_aln_t overridden = mem_reg2aln(opt, fx.orig_bns, fx.orig_pac,
+                    read.s.l_seq, read.s.seq, &reg, NULL, 1, NULL, NULL, NULL, final_mapq);
+                CHECK((int)overridden.mapq == final_mapq);
+                CHECK(cigar_bytes(overridden) == cigar_bytes(normal));
+                // mem_reg2aln zero-initializes the record, including padding.
+                // Normalize only the owned pointer and intended MAPQ difference.
+                mem_aln_t normalized = overridden;
+                normalized.mapq = normal.mapq;
+                normalized.cigar = normal.cigar;
+                CHECK(memcmp(&normalized, &normal, sizeof(normal)) == 0);
+                free(overridden.cigar);
+            }
+            free(normal.cigar);
+        }
+    }
+    // An override must not turn an unmapped record into a confident mapping.
+    mem_aln_t unmapped = mem_reg2aln(opt, fx.orig_bns, fx.orig_pac,
+        read.s.l_seq, read.s.seq, NULL, NULL, 1, NULL, NULL, NULL, 37);
+    CHECK((int)unmapped.mapq == 0);
+    CHECK((unmapped.flag & 4) != 0);
+    free(unmapped.cigar);
+    free(opt);
+}
+
 TEST_CASE("reg2sam_anchored: a chimeric read emits the same SAM with either region anchored"
           * doctest::test_suite("unit/pair")) {
     const std::string ref = make_reference(kRefLen);

@@ -1664,13 +1664,18 @@ void mem_pair_and_emit_cohort(mem_opt_t *opt, int64_t n_processed,
  * the clips, keyed by mem_core_key. With `reuse` they are taken from it instead of
  * computed; it must be what this region computes (an equal key). With `made` the
  * computed ops are appended to *made and the NM stored in *made_NM. Everything after
- * that step runs as usual. */
+ * that step runs as usual.
+ *
+ * `mapq_override` supplies the final MAPQ for a mapped record when nonnegative,
+ * avoiding the SE estimate when the caller already resolved paired MAPQ.
+ * The default (-1) computes MAPQ normally; unmapped records retain MAPQ 0. */
 typedef struct { const uint32_t *cigar; int n_cigar, NM; } mem_cigar_core_t;
 mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                       int l_seq, const char *seq, const mem_alnreg_t *ar,
                       const char *meth_orig_query = NULL, int want_md = 1,
                       const mem_cigar_core_t *reuse = NULL,
-                      std::vector<uint32_t> *made = NULL, int *made_NM = NULL);
+                      std::vector<uint32_t> *made = NULL, int *made_NM = NULL,
+                      int mapq_override = -1);
 
 /* What the global alignment of a region (its CIGAR ops and NM, see mem_reg2aln)
  * depends on besides the read and `opt`: two regions of one read with equal keys

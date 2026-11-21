@@ -2072,7 +2072,7 @@ static int mem_pair_decide(const mem_opt_t *opt, const bntseq_t *bns, const uint
         q_pe = raw_mapq(qdiff, opt->a);
     }
 
-    if (n_sub > 0) q_pe -= (int)(4.343 * log((double)n_sub + 1.) + .499);
+    if (n_sub > 0) q_pe -= (int)(4.343 * bwa_log_int((int64_t)n_sub + 1) + .499);  /* = log((double)n_sub + 1.) */
     if (q_pe < 0) q_pe = 0;
     if (q_pe > 60) q_pe = 60;
 
@@ -2419,8 +2419,8 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
         } else XA[0] = XA[1] = 0;
         // write SAM
         for (i = 0; i < 2; ++i) {
-            h[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, &a[i].a[z[i]], s[i].meth_orig_seq);
-            h[i].mapq = q_se[i];
+            h[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, &a[i].a[z[i]],
+                               s[i].meth_orig_seq, 1, NULL, NULL, NULL, q_se[i]);
             if (blind) { // --meth-mapq conversion-blind
                 const int cap = mem_meth_blind_pe_cap(opt, blind, i, &a[i].a[z[i]]);
                 if ((int)h[i].mapq > cap) { h[i].yq1 = (uint8_t)(h[i].mapq + 1); h[i].mapq = (uint32_t)cap; }
