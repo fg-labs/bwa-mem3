@@ -559,6 +559,15 @@ STANDALONE_TEST_OBJS = $(STANDALONE_TESTS:%=test/%.o)
 # after test/shm_pack_round_trip_test.sh has built it.
 STANDALONE_TESTS_IN_TEST_TARGET = $(filter-out shm_pack_round_trip_test shm_stage_test shm_thp_advise_test,$(STANDALONE_TESTS))
 
+# Scalar extensions every AVX2 CPU has (Haswell 2013+, every Zen): BMI1/BMI2
+# (andn, shlx/shrx, bzhi, ...), LZCNT, MOVBE and POPCNT. The avx2 and avx512bw
+# tiers (the non-kernel TUs and the kernels) are built with them, and the
+# start-up host check (simd_dispatch.cpp) requires them for those tiers, so a VM
+# that exposes AVX2 but masks BMI is refused cleanly. The sse41/sse42/avx kernel
+# tiers keep their plain baseline. No FMA: it would let the compiler contract
+# floating-point a*b+c and change output.
+X86_SCALAR_EXT_FLAGS = -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt
+
 # Architecture-specific builds (x86 only, ARM uses default from above)
 ifeq ($(IS_ARM),)
 # Pre-AVX2 x86 tiers (sse41/sse42/avx) were retired: the batched mate-rescue
@@ -571,7 +580,7 @@ else ifeq ($(arch),avx2)
 	ifeq ($(CXX), icpc)
 		ARCH_FLAGS=-march=core-avx2 #-xCORE-AVX2
 	else
-		ARCH_FLAGS=-mavx2
+		ARCH_FLAGS=-mavx2 $(X86_SCALAR_EXT_FLAGS)
 	endif
 else ifeq ($(arch),avx512)
 	# Legacy alias for arch=avx512bw (preserved for backward compat with
@@ -581,7 +590,7 @@ else ifeq ($(arch),avx512)
 	ifeq ($(CXX), icpc)
 		ARCH_FLAGS=-xCORE-AVX512 -qopt-zmm-usage=low
 	else
-		ARCH_FLAGS=-mavx512f -mavx512bw -mprefer-vector-width=256
+		ARCH_FLAGS=-mavx512f -mavx512bw -mprefer-vector-width=256 $(X86_SCALAR_EXT_FLAGS)
 	endif
 else ifeq ($(arch),avx512bw)
 	# Explicit BW target: double the lane width vs AVX2 (64x8-bit / 32x16-bit).
@@ -611,7 +620,7 @@ else ifeq ($(arch),avx512bw)
 	ifeq ($(CXX), icpc)
 		ARCH_FLAGS=-xCORE-AVX512 -qopt-zmm-usage=low
 	else
-		ARCH_FLAGS=-mavx512f -mavx512bw -mprefer-vector-width=256
+		ARCH_FLAGS=-mavx512f -mavx512bw -mprefer-vector-width=256 $(X86_SCALAR_EXT_FLAGS)
 	endif
 else ifeq ($(arch),native)
 	ARCH_FLAGS=-march=native
@@ -739,13 +748,14 @@ DEPFLAGS = -MMD -MP
 KERNEL_FLAGS_sse41    = -march=x86-64 -msse4.1
 KERNEL_FLAGS_sse42    = -march=x86-64 -msse4.2 -mpopcnt
 KERNEL_FLAGS_avx      = -march=x86-64 -mavx -mpopcnt
-KERNEL_FLAGS_avx2     = -march=x86-64 -mavx -mavx2 -mpopcnt
+KERNEL_FLAGS_avx2     = -march=x86-64 -mavx -mavx2 $(X86_SCALAR_EXT_FLAGS)
 # The avx512bw kernels also get VL and DQ (128/256-bit EVEX forms, 16 more vector registers,
 # mask ops on the narrower widths): every CPU with AVX-512BW has both (Skylake-SP onward, Zen 4),
 # and the dispatcher (bwamem3_x86_kernel_tier in src/simd_dispatch.cpp) requires all three
 # before it picks this tier. Only the kernel objects get them: the arch=avx512bw ARCH_FLAGS
-# (the non-kernel code) stay at F and BW, and that build's host-floor check asks for BW only.
-KERNEL_FLAGS_avx512bw = -march=x86-64 -mavx -mavx2 -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpopcnt
+# (the non-kernel code) stay at F and BW (plus X86_SCALAR_EXT_FLAGS), and that build's host-floor
+# check asks for BW and the scalar extensions only.
+KERNEL_FLAGS_avx512bw = -march=x86-64 -mavx -mavx2 -mavx512f -mavx512bw -mavx512vl -mavx512dq $(X86_SCALAR_EXT_FLAGS)
 
 # Source files compiled at every tier on x86_64.
 KERNEL_SRCS = src/bandedSWA.cpp src/kswv.cpp src/ksw.cpp src/sam_encode.cpp
@@ -1078,6 +1088,15 @@ all:$(EXE)
 # fires on EVERY host below the build floor — sse42, sse41, scalar,
 # cross-family — not just one tier below. Verified empirically with
 # the BWAMEM3_TESTING_HOST_TIER injection test.
+#
+# The scalar extensions (X86_SCALAR_EXT_FLAGS) are the exception: plain scalar
+# code does get them (andn for x & ~y, shlx for a variable shift, movbe for a
+# byte swap, popcnt), and the precheck is what tests the host for them. So this
+# TU drops all five again (the negation is derived from the list, so the two
+# cannot drift); the vector ISA, and with it g_build_tier, stays.
+ifeq ($(IS_ARM),)
+src/simd_dispatch.o: CXXFLAGS += $(patsubst -m%,-mno-%,$(X86_SCALAR_EXT_FLAGS))
+endif
 
 # Regenerate src/version.h on every invocation, but only touch the file
 # (and thus trigger a main.o rebuild) when the string actually changed.

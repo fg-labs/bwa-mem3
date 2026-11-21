@@ -79,18 +79,48 @@ extern "C" int bwamem3_x86_kernel_tier(int avx512bw, int avx512vl, int avx512dq,
 }
 
 #if defined(__x86_64__) || defined(__i386__)
+/* 1 when the host has the scalar extensions the avx2 and avx512bw tiers are
+ * built with besides their vector ISA (Makefile X86_SCALAR_EXT_FLAGS): BMI1,
+ * BMI2, LZCNT, MOVBE and POPCNT. Every AVX2 CPU has all five (Haswell, every
+ * Zen), but a hypervisor can expose AVX2 while masking BMI, and such a host
+ * must be refused cleanly instead of faulting on the first BMI instruction:
+ * the non-kernel code of an avx2 or avx512bw build uses them too, so there is
+ * no lower tier in the binary for it to fall back to. Read from CPUID
+ * directly: GCC's __builtin_cpu_supports does not name LZCNT or MOVBE (Clang's
+ * does), and this builds with both. */
+static int g_x86_scalar_ext_missing = 0;
+static int x86_has_scalar_ext(void)
+{
+#ifdef BWA3_HAVE_CPUID_H
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
+    const int movbe = (c >> 22) & 1, popcnt = (c >> 23) & 1;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return 0;
+    const int bmi1 = (b >> 3) & 1, bmi2 = (b >> 8) & 1;
+    if (!__get_cpuid(0x80000001u, &a, &b, &c, &d)) return 0;
+    const int lzcnt = (c >> 5) & 1;
+    return movbe && popcnt && bmi1 && bmi2 && lzcnt;
+#else
+#error "x86 builds need <cpuid.h> (GCC or Clang) for the BMI1/BMI2/LZCNT/MOVBE/POPCNT host check"
+#endif
+}
+
 /* Reads CPUID once and ranks it twice: *floor_tier for the host-floor
  * precheck, *kernel_tier for kernel dispatch. */
 static void detect_x86_tiers(int *floor_tier, int *kernel_tier)
 {
     __builtin_cpu_init();
-    const int bw    = __builtin_cpu_supports("avx512bw") != 0;
+    /* The avx2 and avx512bw tiers are built with BMI1/BMI2/LZCNT/MOVBE/POPCNT
+     * too; a host without them ranks as avx at most, below the avx2 floor. */
+    const int scalar_ext = x86_has_scalar_ext();
+    const int bw    = scalar_ext && __builtin_cpu_supports("avx512bw");
     const int vl    = __builtin_cpu_supports("avx512vl") != 0;
     const int dq    = __builtin_cpu_supports("avx512dq") != 0;
-    const int avx2  = __builtin_cpu_supports("avx2") != 0;
+    const int avx2  = scalar_ext && __builtin_cpu_supports("avx2");
     const int avx   = __builtin_cpu_supports("avx") != 0;
     const int sse42 = __builtin_cpu_supports("sse4.2") != 0;
     const int sse41 = __builtin_cpu_supports("sse4.1") != 0;
+    if (!scalar_ext && __builtin_cpu_supports("avx2")) g_x86_scalar_ext_missing = 1;
     *floor_tier  = bwamem3_x86_floor_tier(bw, vl, dq, avx2, avx, sse42, sse41);
     *kernel_tier = bwamem3_x86_kernel_tier(bw, vl, dq, avx2, avx, sse42, sse41);
 }
@@ -184,6 +214,34 @@ extern "C" int bwamem3_format_host_floor_error(char *buf, size_t bufsz,
     return n;
 }
 
+/* Pure helper: the refusal for a host that reports AVX2 (or AVX-512BW) but
+ * hides one of the scalar extensions the avx2 and avx512bw floors are built
+ * with. It replaces bwamem3_format_host_floor_error's generic text, which would
+ * call such a host "avx" and say it cannot run bwa-mem3 at all. Same buffer
+ * contract as bwamem3_format_host_floor_error. */
+extern "C" int bwamem3_format_scalar_ext_error(char *buf, size_t bufsz, int build_tier)
+{
+    if (buf == NULL || bufsz == 0) return -1;
+    const char *build_name = bwamem3_simd_tier_name(build_tier);
+    int n = snprintf(buf, bufsz,
+        "[E::bwamem3] this host reports AVX2 but hides at least one of BMI1, BMI2, "
+        "LZCNT, MOVBE and POPCNT (every AVX2 CPU has all five; a virtual machine "
+        "can mask them). This binary's SIMD floor (%s) uses them in non-kernel "
+        "translation units as well as in its avx2 and avx512bw kernels, so there "
+        "is no lower tier in it to fall back to: running would SIGILL on the "
+        "first such instruction.\n"
+        "\n"
+        "To run bwa-mem3 here, expose the host CPU's flags to the guest (for "
+        "example, -cpu host in QEMU/KVM, or the host-passthrough CPU model in "
+        "libvirt).\n",
+        build_name);
+    if (n < 0 || (size_t)n >= bufsz) {
+        buf[bufsz - 1] = '\0';
+        return -1;
+    }
+    return n;
+}
+
 extern "C" int bwamem3_host_meets_floor(void)
 {
     bwamem3_simd_init();
@@ -195,8 +253,13 @@ extern "C" void bwamem3_enforce_host_floor(void)
     bwamem3_simd_init();
     if (!bwamem3_check_host_floor(g_host_capability, g_build_tier)) {
         char buf[1024];
-        bwamem3_format_host_floor_error(buf, sizeof(buf),
-                                        g_host_capability, g_build_tier);
+#if defined(__x86_64__) || defined(__i386__)
+        if (g_x86_scalar_ext_missing)
+            bwamem3_format_scalar_ext_error(buf, sizeof(buf), g_build_tier);
+        else
+#endif
+            bwamem3_format_host_floor_error(buf, sizeof(buf),
+                                            g_host_capability, g_build_tier);
         fputs(buf, stderr);
         /* exit (not _exit) so stdio flushes before the process tears down. */
         exit(2);
@@ -284,6 +347,16 @@ extern "C" void bwamem3_print_version_simd(FILE *f)
      * [W::*] warning in the codebase, and so 'bwa-mem3 version | grep ^SIMD'
      * in CI scripts isn't contaminated by the warning line. */
     if (!bwamem3_check_host_floor(g_host_capability, g_build_tier)) {
+#if defined(__x86_64__) || defined(__i386__)
+        if (g_x86_scalar_ext_missing) {
+            fprintf(stderr, "[W::bwa-mem3] this host reports AVX2 but hides at least one "
+                       "of BMI1, BMI2, LZCNT, MOVBE and POPCNT, which the binary's "
+                       "floor (%s) also uses; 'bwa-mem3 mem' will refuse to run. "
+                       "Expose the host CPU's flags to the guest to run it.\n",
+                    bwamem3_simd_tier_name(g_build_tier));
+            return;
+        }
+#endif
         fprintf(stderr, "[W::bwa-mem3] this host (%s) is below the binary's floor "
                    "(%s); 'bwa-mem3 mem' will refuse to run. avx2 is the lowest "
                    "supported floor.\n",

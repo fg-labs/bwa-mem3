@@ -80,6 +80,25 @@ TEST_CASE("format_host_floor_error: message mentions BASELINE_ARCH remediation" 
     CHECK(strstr(buf, "BASELINE_ARCH") != NULL);
 }
 
+TEST_CASE("format_scalar_ext_error: says AVX2 is present, the extensions are hidden, and how to expose them" * doctest::test_suite("unit/simd_dispatch")) {
+    char buf[1024];
+    int n = bwamem3_format_scalar_ext_error(buf, sizeof(buf), BWAMEM3_TIER_AVX2);
+    REQUIRE(n > 0);
+    CHECK(strstr(buf, "reports AVX2") != NULL);
+    CHECK(strstr(buf, "BMI1, BMI2, LZCNT, MOVBE and POPCNT") != NULL);
+    CHECK(strstr(buf, "floor (avx2)") != NULL);
+    CHECK(strstr(buf, "expose the host CPU's flags") != NULL);
+    /* Not the generic text, which calls the host "avx" and unsupported. */
+    CHECK(strstr(buf, "cannot run bwa-mem3") == NULL);
+    CHECK(strstr(buf, "detected: avx") == NULL);
+    char small[16];
+    CHECK(bwamem3_format_scalar_ext_error(small, sizeof(small), BWAMEM3_TIER_AVX2) == -1);
+    CHECK(small[sizeof(small) - 1] == '\0');
+    char dummy = 'X';
+    CHECK(bwamem3_format_scalar_ext_error(&dummy, 0, BWAMEM3_TIER_AVX2) == -1);
+    CHECK(dummy == 'X');
+}
+
 TEST_CASE("format_host_floor_error: small buffer returns -1, leaves buf NUL-terminated" * doctest::test_suite("unit/simd_dispatch")) {
     char buf[16];
     int n = bwamem3_format_host_floor_error(buf, sizeof(buf),
