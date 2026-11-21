@@ -1838,6 +1838,24 @@ static inline uint64_t primary_hlt2_key(const mem_alnreg_t &r)
 #define PRIMARY_POS_BITS 30
 #define PRIMARY_POS_MASK ((UINT64_C(1) << PRIMARY_POS_BITS) - 1)
 
+/* Calls of at most PRIMARY_SMALL_N regions, most calls, order their regions
+ * by insertion over stack arrays instead: no scratch lookup and no sort call,
+ * which cost more than the sort itself at these sizes. perm[0, n) gets the
+ * order of the (k, t) pairs, both strictly increasing; the pairs are distinct,
+ * so this is the order the word sorts give. */
+#define PRIMARY_SMALL_N 4
+static inline void primary_small_order(int n, const uint64_t *k, const uint64_t *t, uint32_t *perm)
+{
+    for (int j = 0; j < n; ++j) {
+        int i = j;
+        while (i > 0 && (k[perm[i - 1]] > k[j] || (k[perm[i - 1]] == k[j] && t[perm[i - 1]] > t[j]))) {
+            perm[i] = perm[i - 1];
+            --i;
+        }
+        perm[i] = (uint32_t)j;
+    }
+}
+
 /* A primary sort's scratch, in this thread's dedup pair buffer: 16 n bytes of words (at the
  * allocation's 16-byte alignment) and the permutation. Out of memory here is fatal (no fallback sort). */
 static void *primary_scratch(int n, uint32_t **perm)
@@ -1874,10 +1892,16 @@ static void primary_apply_order(int n, mem_alnreg_t *a, uint32_t *perm)
  * hashes there (for the test export). */
 static void primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out)
 {
-    uint32_t *perm;
-    void *buf = primary_scratch(n, &perm);
+    uint32_t small_perm[PRIMARY_SMALL_N];
+    uint32_t *perm = small_perm;
+    if (n <= PRIMARY_SMALL_N) {
+        uint64_t k[PRIMARY_SMALL_N], h[PRIMARY_SMALL_N];
+        for (int j = 0; j < n; ++j) k[j] = primary_hlt_key(a[j]), h[j] = hash_64(id + j);
+        primary_small_order(n, k, h, perm);
+    } else
 #if defined(__SIZEOF_INT128__)
     if ((uint64_t)n <= PRIMARY_POS_MASK) {
+        void *buf = primary_scratch(n, &perm);
         typedef unsigned __int128 u128;
         u128 *w = (u128 *)buf;
         for (int j = 0; j < n; ++j)
@@ -1887,7 +1911,7 @@ static void primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_
     } else
 #endif
     {
-        (void)buf;
+        primary_scratch(n, &perm);
         for (int j = 0; j < n; ++j) perm[j] = (uint32_t)j;
         std::sort(perm, perm + n, [a, id](uint32_t x, uint32_t y) {
             const uint64_t kx = primary_hlt_key(a[x]), ky = primary_hlt_key(a[y]);
@@ -1918,13 +1942,19 @@ static void primary_sort_hlt_given(int n, mem_alnreg_t *a, const uint64_t *hash)
  * then hash order). With `hash`, permutes hash[0, n) with the regions. */
 static void primary_sort_hlt2(int n, mem_alnreg_t *a, uint64_t *hash)
 {
-    uint32_t *perm;
-    uint64_t *w = (uint64_t *)primary_scratch(n, &perm);
-    if ((uint64_t)n <= PRIMARY_POS_MASK) {
+    uint32_t small_perm[PRIMARY_SMALL_N];
+    uint32_t *perm = small_perm;
+    if (n <= PRIMARY_SMALL_N) {
+        uint64_t k[PRIMARY_SMALL_N], pos[PRIMARY_SMALL_N];
+        for (int j = 0; j < n; ++j) k[j] = primary_hlt2_key(a[j]), pos[j] = (uint64_t)j;
+        primary_small_order(n, k, pos, perm);
+    } else if ((uint64_t)n <= PRIMARY_POS_MASK) {
+        uint64_t *w = (uint64_t *)primary_scratch(n, &perm);
         for (int j = 0; j < n; ++j) w[j] = primary_hlt2_key(a[j]) << PRIMARY_POS_BITS | (uint64_t)j;
         dedup_sort_words(n, w);
         for (int j = 0; j < n; ++j) perm[j] = (uint32_t)(w[j] & PRIMARY_POS_MASK);
     } else {
+        primary_scratch(n, &perm);
         for (int j = 0; j < n; ++j) perm[j] = (uint32_t)j;
         std::sort(perm, perm + n, [a](uint32_t x, uint32_t y) {
             const uint64_t kx = primary_hlt2_key(a[x]), ky = primary_hlt2_key(a[y]);
