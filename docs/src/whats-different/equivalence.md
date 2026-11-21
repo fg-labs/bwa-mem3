@@ -626,9 +626,10 @@ and only when the record's `min_len` and `max_intv` match the call's. With
 `BWA3_BWTSEED_LOCKSTEP=0` nothing is recorded and the scalar driver emits the same seeds as before.
 
 Every emitted seed has the same `(rid, m, n, k, s)` as the scalar driver's, in the same order.
-A seed taken from a record whose SMEM walk ended in the unique-match text compare can keep a
-stale `l` (the walk's last forward-step `l`). So can a seed exactly minSeedLen long that the
-lockstep walk finds right to left with k-only backward steps (`BWA3_BWTSEED_BWD_START`,
+A seed taken from a record whose SMEM walk ended in the unique-match walk (the text compare, or
+the `l`-row steps that find where the walk ends) can keep a stale `l` (the walk's last
+forward-step `l`). So can a seed exactly minSeedLen long that the lockstep walk finds right to
+left with k-only backward steps (`BWA3_BWTSEED_BWD_START`,
 performance.md, [#839](https://github.com/fg-labs/bwa-mem3/pull/839)): it keeps the `l` of its walk's first base. Nothing reads `l` after seeding:
 SA lookup uses `k` and `s`, the per-read sort keys on `(m, n)`, and the opt-in SMEM dedup compares
 `(rid, m, n, k, s)`. `test/bwtseed_lockstep_parity_test` checks this field by field on phiX

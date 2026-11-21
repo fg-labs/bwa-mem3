@@ -219,7 +219,8 @@ typedef struct bsd_first_walk
 {
     int64_t k, l, s;  /* the walk's last interval, emitted as its seed when s > 0;
                        * l is stale (frozen at the unique-match step) when the
-                       * SMEM walk ended in its text compare (ls_s1_compare) */
+                       * SMEM walk ended in its unique-match walk (ls_s1_finish,
+                       * from ls_s1_compare or ls_s1_lf_step's l-row exit) */
     int32_t n;        /* the seed's last base (m = 0)                          */
     int32_t x;        /* where the bwtSeed pass goes on; < 0: not recorded     */
 }BsdFirstWalk;
@@ -1241,8 +1242,9 @@ private:
          * been updated to drop `l`, so an emitted seed's identity is (rid,m,n,k,s).
          * NOTE this means the l this phase emits is intentionally stale (frozen at
          * its forward-phase value); so is the l of every seed the forward phase's
-         * unique-match text compare finishes (ls_s1_compare in FMI_search.cpp
-         * never steps l). It must never be resurrected as an observable field
+         * unique-match walk finishes (ls_s1_finish in FMI_search.cpp, from the text
+         * compare or the l-row exit: the walk steps a copy of l in lf_row_l, never
+         * smem.l). It must never be resurrected as an observable field
          * without also restoring the l-chain here and in that compare. Dropping the l-chain
          * removes the sentinel test, the l cumulation, and (on x86) six of eight
          * popcounts — same two cache lines read, far fewer instructions.
@@ -2089,7 +2091,9 @@ private:
     template <int PL> void ls_advance_forward_step(BatchSlot *s, const uint8_t *enc_qdb,
                                  bool s1_text);
     template <int PL> inline void ls_prefetch_sa_row(int64_t p) const;
-    template <int PL, bool MT = false> void ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac);
+    template <int PL, bool MT = false> void ls_s1_lf_step(BatchSlot *s, const uint8_t *enc_qdb,
+                                                          const uint8_t *pac, int64_t l_pac);
+    void ls_s1_finish(BatchSlot *s, const uint8_t *enc_qdb, int32_t j);
     static void ls_s1_tag_prev(BatchSlot *s);
     size_t ls_meth_seg(int64_t p) const;
     int32_t ls_meth_text_match(const uint8_t *q, int32_t j, int32_t rl, int64_t t) const;
@@ -2193,5 +2197,15 @@ private:
                                    int64_t count, const int32_t max_occ, int tid, int64_t &id_,
                                    int drop_sentinel_offset, bool trust_s1_tag);
 };
+
+/* The exits of the unique-match walk (FMI_search::ls_s1_lf_step), counted only in a
+ * BWA_MEM3_DEBUG_S1_EXIT_STATS build: resolved on the k row, on the l row, on the l row
+ * at the sentinel row; ended by the l row's steps (and, of those, with a pending
+ * bwtSeed walk that takes its record there); an l step whose LF lands on the first row
+ * of a base's range (count[1..3], the symbol test's boundary). */
+#ifdef BWA_MEM3_DEBUG_S1_EXIT_STATS
+enum { S1X_K_ROW, S1X_L_ROW, S1X_L_SENTINEL, S1X_L_FINISH, S1X_L_FINISH_BSD, S1X_SYM_EDGE, S1X_N };
+void fmi_s1_exit_stats(uint64_t out[S1X_N]);   /* totals since start, all threads */
+#endif
 
 #endif
