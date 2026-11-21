@@ -1857,6 +1857,65 @@ static const char kCpCorruptMsg[] =
     "FMI index: a checkpoint is not one-hot or out of range, or its counts are not "
     "the running totals (corrupt .bwt.2bit.64?)";
 
+/* An index built in memory (libsais_build_fm_memory), taken as a disk load in the default
+ * checkpoint layout would leave it: the same checks on reference_seq_len, the raw count[]
+ * and sentinel_index, the +1 on count[], and the SA-sample high parts packed as the loader
+ * packs the file's bytes. */
+void FMI_search::adopt_built(FmArrays *arrays, bntseq_t *bns, uint8_t *pac, int n_threads,
+                             bool build_seed_jump)
+{
+    xassert(arrays != NULL && arrays->cp_occ != NULL && arrays->sa_ms_byte != NULL
+            && arrays->sa_ls_word != NULL, "adopt_built: arrays are empty");
+    xassert(bns != NULL, "adopt_built: bns is NULL");
+    xassert(cp_occ == NULL && cp_planes == NULL && sa_hi == NULL && sa_ls_word == NULL
+            && shm_base == NULL && idx->bns == NULL && idx->pac == NULL,
+            "adopt_built: index already loaded");
+    /* the arrays are the file's 64-byte records and row samples */
+    xassert(!cp_compact && !cp_pair && !tsa_want,
+            "adopt_built: the compact and low-memory layouts are not supported");
+    xassert(arrays->sa_compx >= 0 && arrays->sa_compx <= CP_SHIFT,
+            "adopt_built: sa_compx out of range");
+    sa_tag_floor_cache = -1;   /* compat_tag_floor: a new index */
+
+    reference_seq_len = arrays->ref_seq_len;
+    xassert(reference_seq_len > 0 && reference_seq_len <= FMI_MAX_REF_SEQ_LEN,
+            "FMI index: reference_seq_len out of bounds");
+    sa_compx      = arrays->sa_compx;
+    sa_compx_mask = (1LL << sa_compx) - 1;
+    /* the raw count[], as load_index checks the file's before the +1 */
+    for (int i = 0; i < 5; i++) {
+        xassert(arrays->count[i] >= 0 && arrays->count[i] <= reference_seq_len - 1,
+                "FMI index: count[] out of bounds");
+        xassert(i == 0 || arrays->count[i] >= arrays->count[i - 1],
+                "FMI index: count[] not monotonically non-decreasing");
+    }
+    xassert(arrays->count[4] == reference_seq_len - 1, "FMI index: count[4] != reference_seq_len - 1");
+    for (int i = 0; i < 5; i++) count[i] = arrays->count[i] + 1;
+    sentinel_index = arrays->sentinel_index;
+    xassert(sentinel_index >= 0 && sentinel_index < reference_seq_len,
+            "FMI index: sentinel_index out of bounds");
+
+    /* The resolver reads the packed high parts (load_index packs the file's bytes as it
+     * reads them); the byte array is released once packed. */
+    set_sa_hi_geometry();
+    const int64_t sa_count = (reference_seq_len >> sa_compx) + 1;
+    const int64_t sa_hi_bytes = sa_hi_words(sa_count, sa_hi_log2) * (int64_t)sizeof(uint64_t);
+    sa_hi = (uint64_t *)_mm_malloc(sa_hi_bytes, 64);
+    assert_not_null(sa_hi, sa_hi_bytes, sa_hi_bytes);
+    xassert(sa_hi_pack(arrays->sa_ms_byte, 0, sa_count, sa_hi_log2, sa_hi, n_threads > 1 ? n_threads : 1),
+            "adopt_built: an SA sample high part is out of range");
+    _mm_free(arrays->sa_ms_byte);     arrays->sa_ms_byte = NULL;
+
+    cp_occ     = arrays->cp_occ;      arrays->cp_occ = NULL;
+    sa_ls_word = arrays->sa_ls_word;  arrays->sa_ls_word = NULL;
+    set_cp_sentinel();
+
+    idx->bns = bns;
+    idx->pac = pac;
+
+    if (build_seed_jump) build_seed_jump_table(index_load_threads(n_threads));
+}
+
 void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
                             bwamem_hugetlb_mode_t huge_pages, bool allow_shm)
 {

@@ -324,6 +324,8 @@ void ks_dedup_configure(const char *mode_arg);
  * coordinates. */
 void ks_dedup_position_counts(uint64_t *total, uint64_t *distinct);
 
+struct FmArrays;   /* fm_index_writer.h */
+
 class FMI_search: public indexEle
 {
     public:
@@ -677,6 +679,16 @@ class FMI_search: public indexEle
      * copy (0 when no copy was made). */
     const void *seed_jump_table_for_test(int *depth, bool *from_shm, bool *staged = NULL,
                                         int *pmd = NULL, int *copy_workers = NULL) const;
+
+    /* Takes ownership of `arrays`' three buffers (nulls them; the SA-sample high bytes are
+     * packed as a disk load packs them, then freed) and of `bns`/`pac` (freed by
+     * ~indexEle as for a disk load). `pac` may be NULL (BNS only, the state
+     * load_index(false, ...) leaves). Sets reference_seq_len, count[] (+1, with the same xassert
+     * range checks as load_index), sentinel_index, sa_compx, sa_compx_mask; builds the seed jump
+     * table when asked. No file access. Default checkpoint layout only: refused (xassert)
+     * after set_compact_occ(true), set_low_memory(true) or set_paired_counts(true). */
+    void adopt_built(FmArrays *arrays, bntseq_t *bns, uint8_t *pac, int n_threads,
+                     bool build_seed_jump = true);
 
     /* Densify the SA sample table on the fly: given an existing FM-index's
      * checkpoint-occ block, C[] array, and SA samples taken at stride
