@@ -9,7 +9,7 @@ which now read `bwa-mem3`).
 ## Short-read `aln` and opt-in methylation
 
 [`bwa-mem3 aln`](../cli/aln.md) fuses stock bwa's short-read backtracking,
-samse and sampe commands. Without `--meth`, `--short-insert` or `--ref-span-insert`, its compatibility
+samse and sampe commands. Without `--meth`, `--short-insert`, `--ref-span-insert` or `--known-snvs`, its compatibility
 target is stock bwa 0.7.19, not bwa-mem2. `aln --meth` adds directional converted-window discovery,
 fixed chemistry-aware reward refinement and stock chemistry-aware cost/strata/MAPQ
 accounting on stored CIGARs. All chemistries require both original and converted
@@ -29,6 +29,13 @@ mate that runs past its anchor is rescued with the overhang soft-clipped. The fl
 off and is rejected with single-end input; `-A` overrides it. Enabling it can change pair
 selection, proper-pair flags, MAPQ, rescued mates and their CIGARs.
 ([PR #752](https://github.com/fg-labs/bwa-mem3/pull/752))
+
+`aln --known-snvs FILE` (off by default; single-end, paired-end and `--meth`) places reads
+carrying a known SNV's ALT allele as on a genome holding both alleles, so short ALT reads are not
+lost to an extra mismatch. It tags reads over a site with `XV:Z`, including where an
+allele-swapped twin of the read lands, so allele counts can drop reads that only one allele would
+place. See [aln](../cli/aln.md#known-snvs---known-snvs).
+([PR #770](https://github.com/fg-labs/bwa-mem3/pull/770))
 
 `--ref-span-insert` (paired ordinary or methylation-aware alignment, off by default) measures
 inserts from the alignments' reference spans rather than read lengths, in insert-size
@@ -330,8 +337,8 @@ stride-8 index and is the recommended speed-per-GB operating point; `-u 1`
 
 `bwa-mem3 aln` ports bwa's backtracking aligner for ultrashort, ancient and degraded DNA: it runs
 `bwa aln` followed by `bwa samse` (one read file) or `bwa sampe` (two) in one command, with no
-`.sai` files, on the index `bwa-mem3 index` writes. Without `--meth`, `--short-insert` or
-`--ref-span-insert`, its
+`.sai` files, on the index `bwa-mem3 index` writes. Without `--meth`, `--short-insert`,
+`--ref-span-insert` or `--known-snvs`, its
 SAM records are byte-identical to stock bwa 0.7.19's (the `@PG` line differs, and an `@HD` given
 in `-r` is written first, as the SAM specification requires, where stock writes it after `@SQ`,
 and is still warned about; [#797](https://github.com/fg-labs/bwa-mem3/pull/797)) on the generated
@@ -1003,7 +1010,7 @@ Alignment output is unchanged. Details: [`mem` → Read inputs](../cli/mem.md#re
 | `bwa-mem3 shm` shared-memory index | [#65](https://github.com/fg-labs/bwa-mem3/pull/65) | — | fork-only |
 | `shm --meth` symmetry | [#67](https://github.com/fg-labs/bwa-mem3/pull/67) | — | fork-only |
 | `shm --huge-pages` staged index on 1 GB pages | [#814](https://github.com/fg-labs/bwa-mem3/pull/814) | — | fork-only (Linux, opt-in; refused on AMD x86; alignment records byte-identical by construction; hg38 WGS (5M pairs), `-t 16`, clang 19, against shm on 2 MB pages: −1.7 % wall on Sapphire Rapids (AVX-512BW), −0.7 % on Graviton4 (NEON), no gain on Zen 4 (AVX-512BW)) |
-| `bwa-mem3 aln` backtracking aligner (bwa 0.7.19 `aln` + `samse`/`sampe`) | [#689](https://github.com/fg-labs/bwa-mem3/pull/689) | — | fork-only (without `--meth`, `--short-insert` or `--ref-span-insert`, records byte-identical to stock bwa 0.7.19 built without FP contraction, `@PG` excluded, on the parity checks' generated reads; CI runners: Linux x86-64 AVX2 build, Linux arm64 NEON; scope in [aln](../cli/aln.md)) |
+| `bwa-mem3 aln` backtracking aligner (bwa 0.7.19 `aln` + `samse`/`sampe`) | [#689](https://github.com/fg-labs/bwa-mem3/pull/689) | — | fork-only (without `--meth`, `--short-insert`, `--ref-span-insert` or `--known-snvs`, records byte-identical to stock bwa 0.7.19 built without FP contraction, `@PG` excluded, on the parity checks' generated reads; CI runners: Linux x86-64 AVX2 build, Linux arm64 NEON; scope in [aln](../cli/aln.md)) |
 | `HN:i` hit count tag | [#42](https://github.com/fg-labs/bwa-mem3/pull/42) | [lh3/bwa#438](https://github.com/lh3/bwa/pull/438) | fork-only (analogous to bwa aln) |
 | `--bam=LEVEL` direct BAM output | [#12](https://github.com/fg-labs/bwa-mem3/pull/12) | — | fork-only |
 | `--smem-dedup` SMEM deduplication | [#187](https://github.com/fg-labs/bwa-mem3/pull/187) | — | fork-only (opt-in, not byte-identical) |

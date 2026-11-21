@@ -1858,7 +1858,7 @@ static const char kCpCorruptMsg[] =
     "the running totals (corrupt .bwt.2bit.64?)";
 
 void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
-                            bwamem_hugetlb_mode_t huge_pages)
+                            bwamem_hugetlb_mode_t huge_pages, bool allow_shm)
 {
     /* the setters keep these; a layout state outside them would size or fill the
      * wrong table */
@@ -1879,7 +1879,8 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     {
         size_t   shm_attach_len = 0, shm_map_len = 0;
         const bool paired_only = cp_pair && !tsa_want;
-        uint8_t *shm_base_local = paired_only ? NULL :
+        /* allow_shm = false: a private temporary index, read from its own disk files */
+        uint8_t *shm_base_local = (paired_only || !allow_shm) ? NULL :
             bwa_shm_attach(file_name, &shm_attach_len, &shm_map_len,
                            /*need_pac=*/load_pac,
                            cp_prefer_staged ? -1 : (int)cp_layout_wanted());
