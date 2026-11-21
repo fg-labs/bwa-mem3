@@ -15,7 +15,8 @@
 // This test exercises exactly that new regime: zdrop = 200 with h0 in
 // (127, 200], so every admitted pair seeds prefix bytes > 127 — the range the
 // old signed seed could not represent. getScores8 must remain byte-identical to
-// the scalar oracle for every pair the routing gate (bsw8_envelope_ok) would
+// the scalar oracle (as the callers read it where the exact lane stop retired
+// lanes) for every pair the routing gate (bsw8_envelope_ok) would
 // admit (re-baseline provably inert), so we mirror that gate here, compact the
 // admitted pairs into a tight batch, and score only that batch -- out-of-envelope
 // pairs are documented as requiring 16-bit routing and never reach the 8-bit
@@ -28,6 +29,7 @@
 #include <random>
 
 #include "bandedSWA.h"
+#include "framework/bsw_may_stop.h"
 #include "framework/ext_result.h"
 
 namespace {
@@ -128,6 +130,7 @@ int main() {
     for (long k = 0; k < admitted; ++k) apairs[k] = pairs[admittedIdx[k]];
 
     bsw.getScores8(apairs.data(), ref.data(), qer.data(), (int32_t)admitted, 1, w);
+    const bool stops = bwa_tests::bsw8_may_stop(bsw);
 
     long seed_hi = 0, diffs = 0;
     for (long k = 0; k < admitted; ++k) {
@@ -140,8 +143,10 @@ int main() {
         int h0p = q.h0 < 0 ? 0 : (q.h0 > 255 ? 255 : q.h0);   // seeded byte
         if (h0p > 127) seed_hi++;
         const ExtResult &O = oracle[c];
-        if (O.score != q.score || O.tle != q.tle || O.gtle != q.gtle ||
-            O.qle != q.qle || O.gscore != q.gscore || O.max_off != q.max_off) {
+        /* every field, or where the 8-bit call may have stopped lanes as the callers
+         * read it (bwa_tests::same_result): its exact lane stop may leave a clipped lane's
+         * gscore / gtle at their value at the stop */
+        if (!bwa_tests::same_result(bwa_tests::ext_result_of(q), O, end_bonus, stops)) {
             if (diffs < 10)
                 fprintf(stderr,
                     "[highzdrop-seed] DIFF c=%ld len1=%d len2=%d h0=%d | scalar %d/%d/%d/%d/%d/%d | 8 %d/%d/%d/%d/%d/%d\n",

@@ -2,8 +2,13 @@
 //
 // The exact lane stop of the 8-bit lane-compaction drivers (bsw_exact_stop_enabled; see
 // bsw8_exact_stop_neon in src/bandedSWA_compact.inc). A lane stops once no later row can change
-// any of its six result fields (score, tle, qle, gscore, gtle, max_off), so every pair must return
-// exactly what the plain wrapper (which runs every row) and the pair scored alone return.
+// any of its six result fields (score, tle, qle, gscore, gtle, max_off; arm 1), or once its final
+// gscore is bound to be clipped by every caller (gscore <= score - end_bonus; arm 2), where gscore and
+// gtle are then the query-end capture at the stop, which can differ from the full run's. So every pair
+// must return what the plain wrapper (which runs every row) and the pair scored alone return, as the
+// callers read it (same_for_caller): every field exact, gscore / gtle exact unless both results are
+// clipped, and then no larger than theirs (the capture only grows with the rows). Some clipped lanes
+// must come back with other gscore / gtle (arm 2 ran); with the stop off every field must be exact.
 //
 // The batches are built where the stop fires and where its bound is tight: alignments that reach
 // the query end and are followed by long target tails (pure deletions, which z-drop never ends),
@@ -15,6 +20,10 @@
 // from the default -1, and asymmetric bisulfite-style matrices with a freed C->T or G->A cell (the
 // generic-matrix path), and cells scored above the match score, since the stop's bound takes its
 // per-step maximum from the whole matrix, not from -A.
+// Another case uses end bonuses outside 0..255 (-L takes any int; 32768 and up wraps in int16),
+// where arm 2 must stop no lane the callers read gscore / gtle from. Above 255 arm 2 is off, so
+// those runs hold arm 1 alone to every field, on clipped lanes too (the relaxed comparison
+// elsewhere cannot tell an arm-1 error on a clipped lane from arm 2), under several scorings.
 // Production sends only pairs inside the 8-bit routing envelope (bsw8_envelope_ok) to these
 // kernels, so every pair is fitted into it (lower h0, then a shorter query) for the scoring's
 // largest cell score, and the case checks that none is left outside. One scoring has gap costs
@@ -147,13 +156,16 @@ void fit_envelope(ExtPair &p, int step)
 
 /// Tail batches under each scoring and band width, compacted with the stop against the plain
 /// wrapper and against the pair alone; in scoring k, `n_pcts[k % size]` percent of bases are N.
-/// Checks no field differs and that most lanes stopped (none, with the stop turned off).
+/// Checks that no field the callers read differs (no field at all with the stop turned off), that
+/// most lanes stopped (none, with the stop off) and, with the stop on, that some clipped lanes came
+/// back with other gscore / gtle (arm 2 ran).
 void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt19937_64 &rng,
                 const std::vector<int> &n_pcts, const std::vector<int> &widths)
 {
     uint64_t stops = 0, unsigned_batches = 0;
-    long checked = 0;
+    long checked = 0, clipped_moved = 0;
     int bad = 0, outside = 0;
+    bool relaxed = false;   // some call here can take arm 2
     bool wide_gaps = false;   // a scoring the AVX-512BW driver runs in its unsigned domain
     for (size_t k = 0; k < scs.size(); k++) {
         const ExtScoring &sc = scs[k];
@@ -172,6 +184,11 @@ void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt199
                 }
                 const auto cmp = make(tier, sc, groups), plain = make(tier, sc, 0);
                 const std::vector<ExtResult> got = bwa_tests::score_bsw_batch(*cmp, ptrs, 8, w);
+                /* with the stop on: as the callers read it (arm 2 may move gscore / gtle on clipped
+                 * lanes); the stop off, or an end bonus above 255 (arm 2 off): every field exactly
+                 * (the plain wrapper never stops) */
+                const bool relax_k = bwa_tests::clip_stop_may_move(bwa_tests::bsw8_may_stop(*cmp), sc.pen_clip);
+                relaxed = relaxed || relax_k;
                 const std::vector<ExtResult> ref = bwa_tests::score_bsw_batch(*plain, ptrs, 8, w);
                 stops += cmp->lane_compaction_counts().xstops;
                 unsigned_batches += cmp->bsw8_score_domain_counts().unsigned_batches;
@@ -181,7 +198,19 @@ void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt199
                      * which costs a whole kernel call per pair. */
                     const bool solo = q % 4 == 0;
                     const ExtResult alone = solo ? bwa_tests::score_bsw_batch(*plain, {ptrs[q]}, 8, w)[0] : ref[q];
-                    if (got[q] == ref[q] && got[q] == alone) continue;
+                    const bool exact = got[q] == ref[q] && got[q] == alone;
+                    if (exact) continue;
+                    /* Arm 2 leaves gscore / gtle as the query-end capture stood at the stop. That
+                     * capture only grows with the rows (gscore a running max, gtle the row of its last
+                     * >= update), so it is at most the full run's: not just any clipped value. */
+                    auto at_stop = [&](const ExtResult &full) {
+                        return got[q].gscore <= full.gscore && (got[q].gscore < 0 || got[q].gtle <= full.gtle);
+                    };
+                    if (relax_k && bwa_tests::same_for_caller(got[q], ref[q], sc.pen_clip) &&
+                        bwa_tests::same_for_caller(got[q], alone, sc.pen_clip) && at_stop(ref[q]) && at_stop(alone)) {
+                        clipped_moved++;   // arm 2 left a clipped lane's gscore / gtle at the stop
+                        continue;
+                    }
                     if (bad++ < 6)
                         MESSAGE(tier.name << " w=" << w << " K=" << groups << " pair " << q << ": stop " << show(got[q])
                                      << ", plain " << show(ref[q]) << ", alone " << show(alone) << " (len1="
@@ -191,7 +220,8 @@ void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt199
             }
         }
     }
-    MESSAGE(tier.name << ": checked=" << checked << " stopped lanes=" << stops);
+    MESSAGE(tier.name << ": checked=" << checked << " stopped lanes=" << stops
+                      << " clipped lanes with gscore / gtle moved=" << clipped_moved);
     CHECK(outside == 0);   // every pair is one production could send to the 8-bit kernels
     if (tier.name == "avx512bw" && wide_gaps)
         CHECK(unsigned_batches > 0);   // the stop ran in the unsigned domain too
@@ -200,6 +230,8 @@ void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt199
         CHECK(stops > (uint64_t) checked / 4);   // the stop fires on most of these pairs
     else
         CHECK(stops == 0);                       // turned off: no lane stops early
+    if (relaxed)
+        CHECK(clipped_moved > 0);   // arm 2 ran: some clipped lanes stopped with other gscore / gtle
 }
 
 /// `sc` with one cell of its matrix (target base t, query base q; codes 0-4) set to v.
@@ -218,7 +250,7 @@ ExtScoring with_n(ExtScoring sc, int v)
 
 }  // namespace
 
-TEST_CASE("exact lane stop: every field equals the plain wrapper and the pair alone, and lanes stop"
+TEST_CASE("exact lane stop: every field the callers read equals the plain wrapper and the pair alone, and lanes stop"
           * doctest::test_suite("integration/bandedswa")) {
     REQUIRE(bsw_exact_stop_enabled() == !stop_off_requested());
     std::mt19937_64 rng(0xE2E2C0DEull);
@@ -232,7 +264,31 @@ TEST_CASE("exact lane stop: every field equals the plain wrapper and the pair al
     for (const Tier &tier : bsw_compacting_tiers("exact lane stop")) check_stop(tier, scs, rng, {0}, {31, 50, 100});
 }
 
-TEST_CASE("exact lane stop: N bases and non-default matrices leave every field unchanged"
+TEST_CASE("exact lane stop: an end bonus outside 0..255 stops no lane the callers do not clip"
+          * doctest::test_suite("integration/bandedswa")) {
+    /* -L is any int. Arm 2 compares B with maxScore - end_bonus, so an end bonus above 255 (an
+     * 8-bit maxScore minus it is negative) must never stop a lane on arm 2, and a negative one only
+     * where arm 1's B <= maxScore holds anyway. With pen_clip this large no lane with gscore > 0 is
+     * clipped, so every such field must equal the plain wrapper's. 40000, 65535 and 100000 wrap
+     * to negative int16 values (33024..65535 mod 65536), 32768 to INT16_MIN. The negative end
+     * bonus clips every lane for the callers, so arm 2 may move gscore / gtle there. Above 255 every
+     * field must be exact, so these runs also check arm 1 alone on every lane; the last three
+     * scorings (cheap gaps, zero gap opens, a cell above the match score) widen that check. */
+    REQUIRE(bsw_exact_stop_enabled() == !stop_off_requested());
+    std::mt19937_64 rng(0xE2E2C0E0ull);
+    std::vector<ExtScoring> scs;
+    for (int eb : {256, 32768, 40000, 65535, 100000, -3}) {
+        scs.push_back(scoring(1, 4, 6, 1, 6, 1, 100, eb));
+        scs.push_back(scoring(1, 4, 6, 1, 6, 1, 0, eb));   // no z-drop
+    }
+    scs.push_back(scoring(3, 2, 1, 1, 2, 1, 30, 1000));
+    scs.push_back(scoring(1, 1, 0, 1, 0, 1, 100, 1000));
+    scs.push_back(with_cell(scoring(1, 4, 6, 1, 6, 1, 100, 1000), 1, 3, 3));
+    for (const Tier &tier : bsw_compacting_tiers("exact lane stop, end bonus"))
+        check_stop(tier, scs, rng, {0, 5}, {31, 100});
+}
+
+TEST_CASE("exact lane stop: N bases and non-default matrices leave every field the callers read unchanged"
           * doctest::test_suite("integration/bandedswa")) {
     REQUIRE(bsw_exact_stop_enabled() == !stop_off_requested());
     std::mt19937_64 rng(0xE2E2C0DFull);

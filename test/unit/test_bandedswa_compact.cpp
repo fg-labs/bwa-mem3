@@ -7,7 +7,9 @@
 // of the emptiest group into dead lanes of the others and retires it. It is a
 // pure speed change: every pair must return
 // the same six result fields (score, tle, qle, gscore, gtle, max_off) as the
-// plain wrapper, and as the pair scored alone.
+// plain wrapper, and as the pair scored alone, as the callers read them: on a
+// lane the exact lane stop retired once every caller is bound to clip it,
+// gscore / gtle are the capture at the stop (bwa_tests::same_result).
 //
 // Each batch here is built to force the driver's moving parts, and the kernel's
 // compaction counters confirm that it did (lanes moved, groups retired by
@@ -176,7 +178,8 @@ std::vector<ExtPair> reuse_batch(std::mt19937_64 &rng, int lanes, const std::vec
 }
 
 /// Score `batch` on `tier` with compaction at `groups` / `min_w` and with it off
-/// (the whole batch, then each pair alone); every field must agree. Returns the
+/// (the whole batch, then each pair alone); every field must agree (as the callers read it where
+/// the exact lane stop retired lanes: bwa_tests::same_result). Returns the
 /// number of disagreements; adds the compacted run's counters to `moves` and
 /// `retired`, and all four to `*all` when it is given.
 int check_batch(const Tier &tier, const ExtScoring &sc, const std::vector<ExtPair> &batch, int w, int groups,
@@ -190,6 +193,7 @@ int check_batch(const Tier &tier, const ExtScoring &sc, const std::vector<ExtPai
     const std::vector<ExtResult> got = bwa_tests::score_bsw_batch(*cmp, ptrs, 8, w);
     const std::vector<ExtResult> ref = bwa_tests::score_bsw_batch(*plain, ptrs, 8, w);
     const BswCompactCounts c = cmp->lane_compaction_counts();
+    const bool stops = bwa_tests::bsw8_may_stop(*cmp);
     moves += c.moves;
     retired += c.retired;
     if (all) {
@@ -201,7 +205,11 @@ int check_batch(const Tier &tier, const ExtScoring &sc, const std::vector<ExtPai
     int bad = 0;
     for (size_t q = 0; q < batch.size(); q++) {
         const ExtResult alone = bwa_tests::score_bsw_batch(*plain, {ptrs[q]}, 8, w)[0];
-        if (got[q] == ref[q] && got[q] == alone) continue;
+        /* where the exact lane stop retired lanes, as the callers read them: its arm 2 leaves
+         * gscore / gtle at their value at the stop on a lane every caller clips (see
+         * bwa_tests::same_result) */
+        if (bwa_tests::same_result(got[q], ref[q], sc.pen_clip, stops) &&
+            bwa_tests::same_result(got[q], alone, sc.pen_clip, stops)) continue;
         if (bad++ < 4)
             MESSAGE(tier.name << " " << what << " K=" << groups << " w=" << w << " pair " << q << ": compacted "
                               << show(got[q]) << ", plain " << show(ref[q]) << ", alone " << show(alone)
@@ -327,8 +335,14 @@ TEST_CASE("lane compaction: a wide run of moves carries lanes with shared and di
         int bad = 0;
         for (int e : {1, 3})
             for (int r0 : {20, 40})
-                for (int w : {40, 100}) {
-                    const ExtScoring sc = scoring(1, 4, 6, e, 6, e, 100, 5);
+                for (int w : {40, 100, e == 3 ? 31 : 90}) {
+                    /* end bonus 1000: no 8-bit maxScore - end_bonus is nonnegative, so the exact
+                     * lane stop's second arm (a lane every caller clips) retires none of them. A
+                     * lane's band is min(w, max_ins, max_del), and that end bonus lifts the gap
+                     * reach caps past w, so every lane runs at w itself; the third band, 31 for
+                     * e = 3 and 90 for e = 1, keeps the narrower bands these lanes had at end
+                     * bonus 5 (about 31 to 33, and 90). */
+                    const ExtScoring sc = scoring(1, 4, 6, e, 6, e, 100, 1000);
                     std::vector<ExtPair> in;
                     for (int q = 0; q < n_in; q++) {
                         if (q % 2 == 1) { in.push_back(in.back()); continue; }   // its twin

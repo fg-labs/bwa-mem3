@@ -7,7 +7,8 @@
  * macros) with its persistent vectors kept in a per-group struct.
  *
  * Any change to the row body here must be mirrored in smithWaterman256_8 (and vice versa);
- * test/unit/test_bandedswa_compact.cpp compares the two field by field. */
+ * test/unit/test_bandedswa_compact.cpp compares the two field by field, as the callers read
+ * gscore / gtle where the exact lane stop may have moved them (bwa_tests::same_result). */
 #if ((!__AVX512BW__) && (__AVX2__))
 
 #include <algorithm>
@@ -523,13 +524,17 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
             }
             /* The exact lane stop, in int32 lanes (the bound of bsw8_exact_stop_neon in
              * bandedSWA_compact.inc). The narrowed head is at most the lane's first nonzero
-             * column, so c0 = i + head is a valid lower bound for it. Candidates: live lanes with a
-             * gscore whose row max is below their running max (B >= the row max, and B <= max is
-             * needed; B < gscore is needed, which a lane without a gscore never meets). */
+             * column, so c0 = i + head is a valid lower bound for it. Candidates: live lanes whose
+             * row max is below their running max (B >= the row max, and B <= max is needed) and
+             * that have a gscore (arm 1 needs B < gscore, which a lane without one never meets),
+             * plus, on the rows arm 2 is tested (every fourth), the lanes without a gscore, which
+             * arm 2 can still stop. */
             if (xs_on) {
+                const bool a2on = (i & 3) == 3;
+                const __m256i gs8v = _mm256_load_si256((const __m256i *) V.gset8);
                 const __m256i cand8 = _mm256_and_si256(
                     _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_max_epu8(maxRS1, maxScore256), maxRS1), exit0),
-                    _mm256_load_si256((const __m256i *) V.gset8));
+                    a2on ? _mm256_set1_epi8(-1) : gs8v);
                 if (!_mm256_testz_si256(cand8, cand8)) {
                     int8_t c_a[SIMD_WIDTH8] __attribute((aligned(32))), rm_a[SIMD_WIDTH8] __attribute((aligned(32)));
                     int8_t ms_a[SIMD_WIDTH8] __attribute((aligned(32))), hd_a[SIMD_WIDTH8] __attribute((aligned(32)));
@@ -545,6 +550,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                     const __m256i vi = _mm256_set1_epi32(i), vip1 = _mm256_set1_epi32(i + 1);
                     const __m256i sc = _mm256_set1_epi32(xmaxsc), subv = _mm256_set1_epi32((int) sub);
                     const __m256i oev = _mm256_set1_epi32(oe_ins8), ev = _mm256_set1_epi32(e_ins8);
+                    const __m256i ebv = _mm256_set1_epi32(eb);
+                    /* arm 2 on every fourth row only (the NEON driver also tests it on other rows for its arm-1
+                     * candidates; both are exact for the callers) */
+                    const __m256i a2row = _mm256_set1_epi32(a2on ? -1 : 0);
                     uint32_t stop_bits = 0;
                     for (int g = 0; g < SIMD_WIDTH8 / 8; g++) {
                         const int base = g * 8;
@@ -557,8 +566,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                         const __m256i h0v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(V.h0 + base)));
                         const __m256i tl  = _mm256_loadu_si256((const __m256i *)(V.tlenw + base));
                         const __m256i ql  = _mm256_loadu_si256((const __m256i *)(V.qlenw + base));
-                        /* gscore: set on every candidate lane (cand8 requires gset8) */
-                        const __m256i gb  = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(V.gbest8 + base)));
+                        /* gscore, -1 where the lane has none (a candidate only on an arm-2 row) */
+                        const __m256i gs8 = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(V.gset8 + base)));
+                        const __m256i gb  = _mm256_blendv_epi8(_mm256_set1_epi32(-1),
+                                                               _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(V.gbest8 + base))),
+                                                               gs8);
                         const __m256i rows = _mm256_sub_epi32(tl, vip1);
                         /* nonzero cells of row i, from column c0 on */
                         const __m256i c0 = _mm256_add_epi32(hd, vi);
@@ -576,7 +588,13 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                         st = _mm256_max_epi32(_mm256_min_epi32(rows, _mm256_add_epi32(_mm256_sub_epi32(ql, clo), one)), z);
                         B = _mm256_blendv_epi8(B, _mm256_max_epi32(B, _mm256_add_epi32(s2, _mm256_mullo_epi32(st, sc))),
                                                _mm256_cmpgt_epi32(s2, z));
-                        const __m256i stop = _mm256_and_si256(_mm256_and_si256(cg, _mm256_cmpgt_epi32(gb, B)),
+                        /* arm 1: B < gscore (gb is -1 where unset); arm 2: B <= maxScore - eb (see
+                         * bsw8_exact_stop_neon); both need B <= maxScore, which arm 2 implies for eb >= 0 (eb is any int
+                         * here: int32 holds maxScore - eb, except that an eb within 255 of INT_MIN wraps it negative, which only turns arm 2 off) */
+                        const __m256i arm12 = _mm256_or_si256(_mm256_cmpgt_epi32(gb, B),
+                                                              _mm256_andnot_si256(_mm256_cmpgt_epi32(B, _mm256_sub_epi32(ms, ebv)),
+                                                                                  a2row));
+                        const __m256i stop = _mm256_and_si256(_mm256_and_si256(cg, arm12),
                                                               _mm256_xor_si256(_mm256_cmpgt_epi32(B, ms),
                                                                                _mm256_set1_epi32(-1)));
                         stop_bits |= (uint32_t) _mm256_movemask_ps(_mm256_castsi256_ps(stop)) << base;

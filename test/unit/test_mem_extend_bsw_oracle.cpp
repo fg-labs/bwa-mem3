@@ -13,7 +13,7 @@
 // always, but gscore only through "gscore <= 0 || gscore <= score - pen_clip"
 // and gtle only when that test fails: where the oracle's gscore is 0 or
 // below, any gscore <= 0 and any gtle give the same alignment, so the kernels
-// are held to exactly that there (same_for_caller below).
+// are held to exactly that there (same_except_nonpos_gscore below).
 //
 // The oracle is written here rather than taken from upstream ksw_extend2
 // (src/ksw.cpp, verbatim from bwa) because ksw_extend2 asserts a positive seed
@@ -118,11 +118,21 @@ Scoring scoring(int a, int b, int o_del, int e_del, int o_ins, int e_ins, int zd
 // The comparison the caller's reads justify (see the header): every field
 // equal, except that where the expected gscore is 0 or below, the result only
 // needs a gscore of 0 or below, and its gtle is not compared.
-bool same_for_caller(const ExtResult &got, const ExtResult &want) {
+bool same_except_nonpos_gscore(const ExtResult &got, const ExtResult &want) {
     if (got.score != want.score || got.qle != want.qle || got.tle != want.tle || got.max_off != want.max_off)
         return false;
     if (want.gscore <= 0) return got.gscore <= 0;
     return got.gscore == want.gscore && got.gtle == want.gtle;
+}
+
+// The same for a vector kernel's batch result, except where the 8-bit call may
+// have stopped lanes on the clip bound (`stopped` and an end bonus of at most 255:
+// bwa_tests::clip_stop_may_move): its exact lane stop may leave gscore and gtle at any
+// clipped value where the expected result is clipped by the end bonus (gscore <= score -
+// end_bonus), which bwa_tests::same_for_caller allows (and the rule above implies).
+bool same_for_caller_vec(const ExtResult &got, const ExtResult &want, int end_bonus, bool stopped) {
+    return bwa_tests::clip_stop_may_move(stopped, end_bonus) ? bwa_tests::same_for_caller(got, want, end_bonus)
+                                                              : same_except_nonpos_gscore(got, want);
 }
 
 std::string show(const ExtResult &r) {
@@ -257,6 +267,7 @@ int check_batches(IBandedPairWiseSW &bsw, const char *tier, const std::vector<Ex
             }
         if (batch.empty()) continue;
         const std::vector<ExtResult> got = bwa_tests::score_bsw_batch(bsw, batch, width, w);
+        const bool stopped = bwa_tests::bsw8_may_stop(bsw, width);
         for (size_t r = 0; r < idx.size(); ++r) {
             const int k = idx[r];
             CAPTURE(tier);
@@ -264,7 +275,7 @@ int check_batches(IBandedPairWiseSW &bsw, const char *tier, const std::vector<Ex
             CAPTURE(w);
             CAPTURE(k);
             INFO("got " << show(got[r]) << "; want " << show(want[(size_t)k]));
-            CHECK(same_for_caller(got[r], want[(size_t)k]));
+            CHECK(same_for_caller_vec(got[r], want[(size_t)k], s.end_bonus, stopped));
             ++compared;
         }
     }
@@ -421,7 +432,7 @@ ExtResult res(int score, int qle, int tle, int gscore, int gtle, int max_off) {
 
 // One hand-worked case: the oracle must return `want` exactly, and the scalar
 // kernel and each vector width that may take the pair must return it as far as
-// the caller reads it (same_for_caller).
+// the caller reads it (same_except_nonpos_gscore).
 void check_hand(const std::vector<Kernel> &kernels, const Scoring &s, const ExtPair &p, int w,
                 const ExtResult &want) {
     INFO("want " << show(want));
@@ -433,13 +444,13 @@ void check_hand(const std::vector<Kernel> &kernels, const Scoring &s, const ExtP
         std::unique_ptr<IBandedPairWiseSW> bsw = build(k, s);
         const ExtResult sc = scalar_result(*bsw, p, w);
         INFO("scalar " << show(sc));
-        CHECK(same_for_caller(sc, want));
+        CHECK(same_except_nonpos_gscore(sc, want));
         for (int width : {8, 16}) {
             if (width == 8 && !in_bsw8_envelope(p, s, w)) continue;
             CAPTURE(width);
             const ExtResult got = bwa_tests::score_bsw_batch(*bsw, {&p}, width, w)[0];
             INFO("kernel " << show(got));
-            CHECK(same_for_caller(got, want));
+            CHECK(same_for_caller_vec(got, want, s.end_bonus, bwa_tests::bsw8_may_stop(*bsw, width)));
         }
     }
 }
@@ -514,7 +525,7 @@ TEST_CASE("banded SW oracle: hand-worked extensions on every runnable tier"
         p.query[0] = (uint8_t)((p.query[0] + 2) % 4);
         // Row 0 still reaches the last query column (with H = 0), so the oracle's
         // gscore is 0 at gtle 1; the caller reads neither when gscore <= 0, so
-        // the kernels are held to gscore <= 0 only (same_for_caller).
+        // the kernels are held to gscore <= 0 only (same_except_nonpos_gscore).
         check_hand(kernels, def, p, 100, res(3, 0, 0, 0, 1, 0));
     }
     SUBCASE("a zero seed: the first cell's diagonal predecessor is 0, so nothing extends") {
@@ -522,7 +533,7 @@ TEST_CASE("banded SW oracle: hand-worked extensions on every runnable tier"
         // seed-row gap scores are max(0, 0 - o - k*e) = 0, so row 0's maximum
         // is 0 and the extension stops with score h0 = 0 and no bases consumed.
         // Row 0 reaches the last query column with H = 0, so gscore is 0 at gtle
-        // 1, which the caller does not read (same_for_caller).
+        // 1, which the caller does not read (same_except_nonpos_gscore).
         ExtPair p{q, q, 0};
         check_hand(kernels, def, p, 100, res(0, 0, 0, 0, 1, 0));
     }
@@ -597,7 +608,7 @@ void check_random(const Scoring *scorings, int n_scorings, uint32_t seed) {
                                        s.mat, s.o_del, s.e_del, s.o_ins, s.e_ins, w, s.end_bonus, s.zdrop, p.h0,
                                        &up.qle, &up.tle, &up.gtle, &up.gscore, &up.max_off);
                 INFO("oracle " << show(want.back()) << "; ksw_extend2 " << show(up));
-                CHECK(same_for_caller(up, want.back()));
+                CHECK(same_except_nonpos_gscore(up, want.back()));
                 ++n_upstream;
             }
             for (const ExtPair &p : pairs)
@@ -608,7 +619,7 @@ void check_random(const Scoring *scorings, int n_scorings, uint32_t seed) {
                     CAPTURE(kernels[ki].name);
                     CAPTURE(w);
                     CAPTURE(i);
-                    CHECK(same_for_caller(scalar_result(*bsw[ki], pairs[i], w), want[i]));
+                    CHECK(same_except_nonpos_gscore(scalar_result(*bsw[ki], pairs[i], w), want[i]));
                 }
             }
         }

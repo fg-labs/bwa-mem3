@@ -60,7 +60,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * lane never reads those cells as part of its band again (they can still widen
  * the group's range, which no lane's result depends on). With these two rules
  * every lane's result equals its result when scored alone, and the scalar
- * reference, whatever pairs share its group. */
+ * reference, whatever pairs share its group. (With the exact lane stop on, an
+ * 8-bit compaction driver may leave gscore / gtle at their value at the stop on a
+ * lane every caller clips, whatever its group: see bsw_compact.h.) */
 /* The h0-prefix insertion seed at query column c >= 1 (H(-1, c-1)): what the wrappers
  * write to H_h[c] and scalar's eh[c].h holds until first computed. */
 static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
@@ -973,6 +975,7 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH8, guard_overshoot_);
         /* same-row lane compaction (bandedSWA_compact256.inc; see set_lane_compaction) */
+        compact8_ran_ = compact_groups_ > 0;   // the driver runs every call below, one group or more
         if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
         {
             if (cpg_)                smithWatermanBatchWrapper8Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
@@ -2062,6 +2065,7 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
 
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
+        compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
         /* same-row lane compaction (bandedSWA_compact16_256.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
             if (cpg_)                smithWatermanBatchWrapper16Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
@@ -3094,7 +3098,8 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH8, guard_overshoot_);
         /* same-row lane compaction (bandedSWA_compact512.inc; see set_lane_compaction) */
-        if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
+        compact8_ran_ = compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8;
+        if (compact8_ran_)
             smithWatermanBatchWrapper8Compact(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
         else
             smithWatermanBatchWrapper8(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -4192,6 +4197,7 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
 
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
+        compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
         /* same-row lane compaction (bandedSWA_compact16_512.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
             if (cpg_)                smithWatermanBatchWrapper16Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
@@ -5262,6 +5268,7 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
     xassert(this->m != 7 || cpg_, "bandedSWA: a 7-code kernel object needs set_meth_cpg before getScores");
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
+        compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
 #if defined(__aarch64__)
         /* same-row lane compaction (bandedSWA_compact16.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
@@ -6648,10 +6655,12 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
     static_assert(SIMD_WIDTH8 == 16 && SIMD_WIDTH16 == 8, "SSE/NEON kernel requires 16x8-bit and 8x16-bit lanes");
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH8, guard_overshoot_);
+        compact8_ran_ = false;
 #if defined(__aarch64__)
         /* same-row lane compaction (bandedSWA_compact.inc; see set_lane_compaction) */
         if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
         {
+            compact8_ran_ = true;
             if (cpg_)                smithWatermanBatchWrapper8Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
             else if (bsw_share_oe()) smithWatermanBatchWrapper8Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
             else                     smithWatermanBatchWrapper8Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);

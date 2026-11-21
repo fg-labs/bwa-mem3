@@ -6,11 +6,14 @@
 // that pair), so no output comparison can see a wrong boundary; it would only lose
 // or waste time. These cases pin the boundary, that each call is forwarded once
 // with its arguments unchanged, that the narrow object is built lazily and gets
-// the setup calls made before it existed, and that counters sum over both
-// objects. Portable: the routing is plain C++, so it runs on every build. One more case, on x86
-// hosts that run the AVX-512BW kernels, wraps the real AVX-512BW kernel around the real AVX2 one,
-// as the factory does on Zen 4, and requires every field of every call size equal to the plain
-// AVX-512BW kernel's (the AVX-512 CI step requires that tier by name). The narrow object runs in
+// the setup calls made before it existed, that counters sum over both
+// objects, and that the object the last call ran on answers lane_compaction8_ran. Portable: the
+// routing is plain C++, so it runs on every build. One more case, on x86 hosts that run the
+// AVX-512BW kernels, wraps the real AVX-512BW kernel around the real AVX2 one, as the factory does
+// on Zen 4, and requires every call size's results equal to the plain AVX-512BW kernel's: every
+// field, or as the callers read them where either 8-bit call ran a compaction driver, whose exact
+// lane stop may leave a clipped lane's gscore / gtle at the stop (bwa_tests::same_result). (The
+// AVX-512 CI step requires that tier by name.) The narrow object runs in
 // the wide object's scratch slab: the portable cases check that the factory is handed that slab,
 // and the real-kernel cases that the AVX2 kernel takes it, that results do not depend on what the
 // slab holds between calls, and that a slab too small or misaligned for it is refused.
@@ -84,6 +87,8 @@ public:
     BswCompactCounts lane_compaction16_counts() const override {
         BswCompactCounts c; c.retired = cells_; c.xstops = 3; return c;
     }
+    /* As a kernel answers it: whether this object's own last call was an 8-bit one. */
+    bool lane_compaction8_ran() const override { return !calls_->empty() && calls_->back().width == 8; }
 private:
     std::vector<Call> *calls_;
     Setup *setup_;
@@ -137,6 +142,8 @@ TEST_CASE("BswSmallNarrow: calls up to the bounds run on the narrow kernel"
         CHECK(narrow.size() == nn + (c.to_narrow ? 1 : 0));
         const Call &got = to.back();
         CHECK(got.width == c.width);
+        /* the object that ran the call answers lane_compaction8_ran, not the other one */
+        CHECK(k.lane_compaction8_ran() == (c.width == 8));
         CHECK(got.n == c.n);
         CHECK(got.nthreads == 3);
         CHECK(got.w == 50);
@@ -144,6 +151,21 @@ TEST_CASE("BswSmallNarrow: calls up to the bounds run on the narrow kernel"
         CHECK(got.ref == ref);
         CHECK(got.qer == qer);
     }
+    /* Widths interleaved across the objects, so the two objects' own answers differ: a narrow
+     * 16-bit call right after a wide 8-bit one (the wide object answers true, the wrapper must
+     * answer false), then a wide 8-bit call right after it (the narrow object answers false, the
+     * wrapper must answer true). A wrapper that asked either object regardless of which one ran
+     * the last call fails one of the two. */
+    k.getScores8(pairs, ref, qer, 65, 3, 50);
+    CHECK(k.lane_compaction8_ran());
+    k.getScores16(pairs, ref, qer, 1, 3, 50);
+    CHECK(narrow.back().width == 16);
+    CHECK(wide.back().width == 8);
+    CHECK(!k.lane_compaction8_ran());
+    k.getScores8(pairs, ref, qer, 65, 3, 50);
+    CHECK(narrow.back().width == 16);
+    CHECK(wide.back().width == 8);
+    CHECK(k.lane_compaction8_ran());
     CHECK(built == 1);
     /* The factory was handed the wide object's scratch slab for the narrow object to run in. */
     CHECK(offered.base == wide_obj->scratch().base);
@@ -377,9 +399,11 @@ TEST_CASE("BswSmallNarrow: the AVX-512BW kernel around the AVX2 one equals the A
             for (int w : {31, 100}) {
                 scribble(k.scratch());
                 const std::vector<bwa_tests::ExtResult> got = bwa_tests::score_bsw_batch(k, ptrs, width, w);
+                const bool got_stops = bwa_tests::bsw8_may_stop(k, width);
                 const std::vector<bwa_tests::ExtResult> ref = bwa_tests::score_bsw_batch(*plain, ptrs, width, w);
+                const bool stops = got_stops || bwa_tests::bsw8_may_stop(*plain, width);
                 int bad = 0;
-                for (int q = 0; q < n; q++) bad += !(got[q] == ref[q]);
+                for (int q = 0; q < n; q++) bad += !bwa_tests::same_result(got[q], ref[q], sc.pen_clip, stops);
                 CHECK(bad == 0);
             }
         }

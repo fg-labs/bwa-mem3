@@ -16,7 +16,7 @@
 // This fixture drives that region directly: tandem-repeat pairs (the geometry
 // most prone to premature z-drop) with h0 well above zdrop+1 at small zdrop, and
 // requires getScores8 to be byte-identical to scalarBandedSWA on EVERY result
-// field. The only precondition the byte-wide DP actually needs is that no cell
+// field (as the callers read it where the exact lane stop retired lanes). The only precondition the byte-wide DP actually needs is that no cell
 // overflow [0,255] (h0 + min(len1,len2)*maxStep < 255 - maxStep); the removed
 // h0 <= zdrop+1 condition was a re-baseline artifact, so it is deliberately NOT
 // imposed here.
@@ -34,6 +34,7 @@
 #include <random>
 
 #include "bandedSWA.h"
+#include "framework/bsw_may_stop.h"
 #include "framework/ext_result.h"
 
 namespace {
@@ -128,13 +129,16 @@ long run_trial(const Params &P, long n, long *admitted_out, long *above_out) {
     std::vector<SeqPair> ap(round_adm);
     for (long k = 0; k < adm; ++k) ap[k] = pairs[idx[k]];
     bsw.getScores8(ap.data(), ref.data(), qer.data(), (int32_t)adm, 1, P.w);
+    const bool stops = bwa_tests::bsw8_may_stop(bsw);
 
     long diffs = 0;
     for (long k = 0; k < adm; ++k) {
         const SeqPair &g = ap[k];
         const ExtResult &O = oracle[idx[k]];
-        if (g.score != O.score || g.tle != O.tle || g.gtle != O.gtle ||
-            g.qle != O.qle || g.gscore != O.gscore || g.max_off != O.max_off) {
+        /* every field, or where the 8-bit call may have stopped lanes as the callers
+         * read it (bwa_tests::same_result): its exact lane stop may leave a clipped lane's
+         * gscore / gtle at their value at the stop */
+        if (!bwa_tests::same_result(bwa_tests::ext_result_of(g), O, end_bonus, stops)) {
             if (diffs < 4)
                 fprintf(stderr,
                     "  [%s] DIFF len1=%d len2=%d h0=%d | 8 %d/%d/%d/%d/%d/%d | scalar %d/%d/%d/%d/%d/%d\n",

@@ -12,7 +12,10 @@
 // The oracle is the same object's scalarBandedSWA, which scores the labelled
 // target through mat7 at stride 7 (itself checked against ksw_extend2 at m = 7
 // in test_meth_model.cpp). Every SeqPair result field (score, qle, tle, gtle,
-// gscore, max_off) must equal it, for OT and OB, NEUTRAL and GENOMIC, 8- and
+// gscore, max_off) must equal it, as the callers read it where the call's 8-bit
+// compaction driver stopped lanes (gscore / gtle need not match where both results
+// are clipped: bwa_tests::same_result), for OT and OB,
+// NEUTRAL and GENOMIC, 8- and
 // 16-bit, over forward and reverse-strand windows of a CpG-rich contig labelled
 // by meth_label_cpg, with C->T (OT) or G->A (OB) conversions at CpG and at
 // non-CpG positions. The scoring sets include the high-h0 / small-zdrop regime
@@ -36,6 +39,7 @@
 #include "bntseq.h"
 #include "bwa.h"
 #include "bwamem.h"
+#include "bsw_batch.h"   /* bsw8_may_stop */
 #include "ext_result.h"
 #include "meth_model.h"
 #include "meth_orig_ref_fixture.h"
@@ -256,6 +260,7 @@ Outcome run_one(const meth_test::OrigRefFixture &f, const Params &P, int scoring
     }
     if (width == 8) k->getScores8(c.pairs.data(), c.ref.data(), c.qer.data(), c.n, 1, P.w);
     else            k->getScores16(c.pairs.data(), c.ref.data(), c.qer.data(), c.n, 1, P.w);
+    const bool stops = bwa_tests::bsw8_may_stop(*k, width);
     // On the tier with two 8-bit score domains (AVX-512BW), the batch ran in the one its gap
     // bytes select, so both domains' CpG arms are covered across kParams.
     const BswScoreDomainCounts dc = k->bsw8_score_domain_counts();
@@ -271,8 +276,9 @@ Outcome run_one(const meth_test::OrigRefFixture &f, const Params &P, int scoring
     for (int i = 0; i < c.n; ++i) {
         const SeqPair &p = c.pairs[(size_t)i];
         const ExtResult &R = oracle[(size_t)p.id];
-        if (p.score != R.score || p.qle != R.qle || p.tle != R.tle || p.gtle != R.gtle ||
-            p.gscore != R.gscore || p.max_off != R.max_off) {
+        /* where the call stopped 8-bit lanes, as the callers read it: the clip-bound stop may leave
+         * gscore / gtle at their value at the stop on a lane every caller clips (bwa_tests::same_result) */
+        if (!bwa_tests::same_result(bwa_tests::ext_result_of(p), R, P.end_bonus, stops)) {
             if (out.diffs < 3)
                 MESSAGE("diff pair " << p.id << " len1 " << p.len1 << " len2 " << p.len2
                         << " h0 " << p.h0 << ": simd " << p.score << "/" << p.qle << "/" << p.tle
