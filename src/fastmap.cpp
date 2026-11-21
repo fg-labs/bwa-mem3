@@ -281,6 +281,12 @@ int HTStatus()
 // allocation sequence instead of re-implementing it and drifting out of sync.
 void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads)
 {
+    worker_alloc_ref(opt, w, nreads, nthreads, 0);
+}
+
+void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads,
+                      int64_t l_pac)
+{
     /* Exported entry point (library consumers build a worker_t through it),
      * so opt is caller input rather than something this file constructs, and
      * it is dereferenced throughout. Keep the NULL check live in every build.
@@ -366,7 +372,7 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
      * Under cross-item extension pooling (XBATCH_MAX in macro.h) an align item
      * is up to xbatch_ext blocks of BATCH_SIZE reads, each seeded into its own
      * BATCH_SIZE seed window, so each thread owns xbatch_ext windows. */
-    w.xbatch_ext = mem_xbatch_ext();
+    w.xbatch_ext = mem_xbatch_ext((opt->flag & MEM_F_PE) != 0, l_pac);
     const int64_t scratch_reads = (int64_t) nthreads * BATCH_SIZE * w.xbatch_ext;
     w.chain_scratch = (mem_chain_v*) malloc (scratch_reads * sizeof(mem_chain_v));
     w.seed_scratch  = (mem_seed_t *) calloc(scratch_reads * AVG_SEEDS_PER_READ,
@@ -546,7 +552,7 @@ void worker_free(worker_t &w, int32_t nthreads)
 // Back-compat wrapper used by the bwa-mem3 pipeline.
 void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
 {
-    worker_alloc(aux->opt, w, nreads, nthreads);
+    worker_alloc_ref(aux->opt, w, nreads, nthreads, aux->fmi->idx->bns->l_pac);
 }
 
 /* Copy the compute step's --profile counters out of the per-thread kt_for

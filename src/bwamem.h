@@ -813,14 +813,21 @@ typedef struct worker_t {
      * every other mode, so they carry no per-read memory or writes for it. */
     mem_alnreg_t     *alt_oa;
     /* Blocks of BATCH_SIZE reads per align work item (mem_xbatch_ext() at
-     * worker_alloc): chain_scratch holds xbatch_ext * BATCH_SIZE entries per
-     * thread and seed_scratch xbatch_ext seed windows. 0 is read as 1. */
+     * worker_alloc_ref, for the run's input and reference): chain_scratch
+     * holds xbatch_ext * BATCH_SIZE entries per thread and seed_scratch
+     * xbatch_ext seed windows. 0 is read as 1. */
     int32_t           xbatch_ext;
 } worker_t;
 
-/* Blocks of BATCH_SIZE reads per align work item (XBATCH_EXT_DEFAULT in
- * macro.h, BWA3_XBATCH_EXT). Read once; constant for the run. */
-int mem_xbatch_ext(void);
+/* Blocks of BATCH_SIZE reads per align work item for paired-end (is_pe != 0)
+ * or single-end reads against a reference of l_pac bases (0: unknown), see
+ * XBATCH_EXT_DEFAULT in macro.h. BWA3_XBATCH_EXT, when set, is returned for
+ * every input. */
+int mem_xbatch_ext(int is_pe, int64_t l_pac);
+/* Whether a Zen 3 host keeps one block per align item for these inputs: every input
+ * except paired-end reads against a reference of 1 to XBATCH_EXT_ZEN3_PE_MAX_LPAC - 1
+ * bases (macro.h). Pure; mem_xbatch_ext applies it on Zen 3 only. */
+int mem_xbatch_zen3_one_block(int is_pe, int64_t l_pac);
 
 /* D3 (--meth, PR-3) helpers. In --meth, this returns the ORIGINAL bns/pac/
  * ref_string the chaining/extension/pairing/output layers must use; outside

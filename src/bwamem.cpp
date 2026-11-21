@@ -4728,23 +4728,32 @@ static int mem_xbatch_env(const char *name, int dflt)
     return (int) v;
 }
 
-/* The build's XBATCH_EXT_DEFAULT, except one block per item on AMD Zen 3, where
- * pooling the extension measured slower on whole-genome reads (macro.h). */
-static int mem_xbatch_ext_host_default(void)
+static bool mem_host_is_zen3(void)
 {
-    if (XBATCH_EXT_DEFAULT > 1) {
+    static const bool zen3 = [] {
         int is_amd = 0;
         uint32_t family = 0, model = 0;
         bwa3_host_cpu_identity(&is_amd, &family, &model);
-        if (bwa3_cpu_is_zen3(is_amd, family, model)) return 1;
-    }
+        return bwa3_cpu_is_zen3(is_amd, family, model) != 0;
+    }();
+    return zen3;
+}
+
+/* The build's XBATCH_EXT_DEFAULT, except one block per item on AMD Zen 3
+ * unless the reads are paired-end and the reference is small (l_pac below
+ * XBATCH_EXT_ZEN3_PE_MAX_LPAC), see macro.h. */
+static int mem_xbatch_ext_host_default(int is_pe, int64_t l_pac)
+{
+    if (XBATCH_EXT_DEFAULT > 1 && mem_host_is_zen3() && mem_xbatch_zen3_one_block(is_pe, l_pac)) return 1;
     return XBATCH_EXT_DEFAULT;
 }
 
-int mem_xbatch_ext(void)
+int mem_xbatch_zen3_one_block(int is_pe, int64_t l_pac) { return !(is_pe && l_pac > 0 && l_pac < XBATCH_EXT_ZEN3_PE_MAX_LPAC); }
+
+int mem_xbatch_ext(int is_pe, int64_t l_pac)
 {
-    static const int v = mem_xbatch_env("BWA3_XBATCH_EXT", mem_xbatch_ext_host_default());
-    return v;
+    static const int env = mem_xbatch_env("BWA3_XBATCH_EXT", 0);
+    return env > 0 ? env : mem_xbatch_ext_host_default(is_pe, l_pac);
 }
 
 static int mem_xbatch_sam(void)
@@ -5384,10 +5393,19 @@ static void mem_kt_for_emit(void (*func)(void*,int,int,int), worker_t &w, int n,
         kt_for_b(func, &w, n, batch);
 }
 
-/* Full align work item: xbatch_ext blocks of BATCH_SIZE reads (see worker_bwt_aln). */
-static inline long mem_align_item_reads(const worker_t &w)
+/* Full align work item: xbatch_ext blocks of BATCH_SIZE reads (see worker_bwt_aln).
+ * A single-end pass takes at most the single-end block count, which differs
+ * from the paired-end one only on Zen 3 with a small reference
+ * (mem_xbatch_ext): that covers the unpaired reads of a -p run, whose worker
+ * was sized for paired-end items. */
+static inline long mem_align_item_reads(const worker_t &w, const mem_opt_t *opt)
 {
-    return (long) BATCH_SIZE * worker_xbatch_ext(&w);
+    int blocks = worker_xbatch_ext(&w);
+    if (!(opt->flag & MEM_F_PE)) {
+        const int se = mem_xbatch_ext(0, 0);
+        if (blocks > se) blocks = se;
+    }
+    return (long) BATCH_SIZE * blocks;
 }
 
 /* The worker_sam pass over [0, n). When the pipeline asked to stream (w.emit_prefix),
@@ -5493,9 +5511,9 @@ void mem_align_cohort_slice(mem_opt_t *opt,
      * cohort, in read order. */
     if (mem_cohort_emits_in_align(opt, pes0)) {
         if (pes0) { memcpy(pes, pes0, 4 * sizeof(mem_pestat_t)); w.pes = pes; }
-        kt_for_b(worker_bwt_aln_sam_se, &w, n, mem_align_item_reads(w));
+        kt_for_b(worker_bwt_aln_sam_se, &w, n, mem_align_item_reads(w, opt));
     } else {
-        kt_for_b(worker_bwt_aln, &w, n, mem_align_item_reads(w));
+        kt_for_b(worker_bwt_aln, &w, n, mem_align_item_reads(w, opt));
     }
     tprof[WORKER10][0] += __rdtsc() - tim;
 
@@ -5673,8 +5691,8 @@ void mem_process_seqs(mem_opt_t *opt,
     if (pe_known) memcpy(pes, pes0, 4 * sizeof(mem_pestat_t));
     const bool se_fused = !(opt->flag & MEM_F_PE) || pe_known;
     xassert(!se_fused || !rm_arm, "read memo armed on a fused align+SAM chunk");
-    if (se_fused) mem_kt_for_emit(worker_bwt_aln_sam_se, w, n_, mem_align_item_reads(w));
-    else          kt_for_b(worker_bwt_aln, &w, n_, mem_align_item_reads(w)); // SMEMs (+SAL) then BSW, fused
+    if (se_fused) mem_kt_for_emit(worker_bwt_aln_sam_se, w, n_, mem_align_item_reads(w, opt));
+    else          kt_for_b(worker_bwt_aln, &w, n_, mem_align_item_reads(w, opt)); // SMEMs (+SAL) then BSW, fused
     tprof[WORKER10][0] += __rdtsc() - tim;
     const uint64_t rm_align_ns = rm_measure
         ? (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
