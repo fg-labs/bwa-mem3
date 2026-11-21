@@ -7160,7 +7160,7 @@ static void mem_reg2aln_global(const mem_opt_t *opt, const bntseq_t *bns, const 
     /* query is the reused thread-local nt4 scratch -- no free here. */
 }
 
-mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query, const char *query_, const mem_alnreg_t *ar, const char *meth_orig_query, int want_md, const mem_cigar_core_t *reuse, std::vector<uint32_t> *made, int *made_NM)
+mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query, const char *query_, const mem_alnreg_t *ar, const char *meth_orig_query, int want_md, const mem_cigar_core_t *reuse, std::vector<uint32_t> *made, int *made_NM, int mapq_override)
 {
     mem_aln_t a;
     int qb, qe, NM, is_rev, l_MD;
@@ -7183,7 +7183,8 @@ mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *
     a.meth_hypothesis = ar->meth_hypothesis; // carry hypothesis to the output layer
     qb = ar->qb, qe = ar->qe;
     rb = ar->rb, re = ar->re;
-    a.mapq = ar->secondary < 0? mem_approx_mapq_se(opt, ar) : 0;
+    a.mapq = mapq_override >= 0 ? mapq_override
+        : (ar->secondary < 0 ? mem_approx_mapq_se(opt, ar) : 0);
     if (ar->secondary >= 0) a.flag |= 0x100; // secondary alignment
     if (reuse) { // the caller's earlier result for an equal mem_core_key
         a.n_cigar = reuse->n_cigar; NM = reuse->NM;
