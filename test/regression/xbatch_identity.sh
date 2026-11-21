@@ -9,21 +9,24 @@
 # BWA3_RESCUE_ROUND_JOBS jobs (0: all of them; 1: one block per round). Which
 # pairs share an item or a round must not change any record: this compares
 # BWA3_XBATCH_SAM=1 (one block per item) against several pooled settings,
-# unsorted, on paired-end reads (inferred insert size, -I with SAM emitted in
-# the align pass, --dedup-reads on, every cohort sliced, both round extremes),
-# at more than one thread count.
+# unsorted, on paired-end reads (inferred insert size, --dedup-reads on, every
+# cohort sliced, both round extremes), at more than one thread count. (Under -I
+# the SAM is emitted in the align pass, whose items BWA3_XBATCH_EXT sizes, so -I
+# is compared in the extension section below.)
 #
 # An align work item of BWA3_XBATCH_EXT blocks seeds and chains each block on
 # its own and then extends all of the item's chains together. Which reads share
 # an item must not change any record: this compares BWA3_XBATCH_EXT=1 against 2,
-# 4 and 8 on the same paired-end configurations and on single-end reads. The
+# 4 and 8 on the same paired-end configurations and on single-end reads (under the
+# fixed item layout, BWA3_SE_GUIDED=0, and under a guided one). The
 # extension of a multi-block item runs in rounds that close once they hold
 # BWA3_EXT_ROUND_SEEDS seeds (0: one round per item; 1: one block per round);
 # both extremes are compared too.
 #
 # Not vacuous: BWA3_RESCUE_ROUND_STATS=1 reports the number of rescue rounds,
 # and with every block merged (BWA3_RESCUE_ROUND_JOBS=0) a run at 8 blocks per
-# item must run fewer rounds than one at 1; BWA3_XBATCH_STATS=1 makes every
+# item must run fewer rounds than one at 1, and fewer than one at 8 blocks per
+# item with one block per round (BWA3_RESCUE_ROUND_JOBS=1), so rounds merged blocks; BWA3_XBATCH_STATS=1 makes every
 # multi-block align item report itself and its rounds on stderr: a run at 8
 # blocks must report at least one and a run at 1 none, every such item must run
 # one round at BWA3_EXT_ROUND_SEEDS=0 and as many rounds as blocks at 1. Bad
@@ -32,9 +35,14 @@
 # Inputs (env vars):
 #   BWA_MEM3          — path to the bwa-mem3 binary under test
 #   XBATCH_SYN_FA     — the 1 Mb synthetic reference (test/fixtures/synthetic_1mb.fa)
-#   XBATCH_WORK_DIR   — private scratch directory for this script
+#   XBATCH_WORK_DIR   — scratch directory; each run works in a private
+#                       mktemp directory under it, removed on exit
 
 set -euo pipefail
+# The knobs this script sets per run; an exported value must not leak into the
+# runs that leave them at their defaults.
+unset BWA3_XBATCH_SAM BWA3_XBATCH_EXT BWA3_EXT_ROUND_SEEDS BWA3_RESCUE_ROUND_JOBS \
+    BWA3_SE_GUIDED BWA3_SE_GUIDED_MIN BWA3_SE_GUIDED_DIV BWA3_XBATCH_STATS BWA3_RESCUE_ROUND_STATS
 for v in BWA_MEM3 XBATCH_SYN_FA XBATCH_WORK_DIR; do
     if [[ -z ${!v:-} ]]; then
         echo "FAIL: $v must be set" >&2
@@ -49,8 +57,9 @@ fail() {
 }
 ok() { echo "PASS: $*"; }
 
-W="$XBATCH_WORK_DIR"
-mkdir -p "$W" || fail "create work directory"
+mkdir -p "$XBATCH_WORK_DIR" || fail "create work directory"
+W="$(mktemp -d "$XBATCH_WORK_DIR/run.XXXXXX")" || fail "create private run directory"
+trap 'rm -rf "$W"' EXIT
 
 # Reference: the synthetic sequence cut into four 250 kb contigs.
 # shellcheck disable=SC2016 # $0 is awk's record, not a shell expansion
@@ -131,10 +140,25 @@ rounds() { sed -n 's/^\[rescue-rounds\] rounds=\([0-9]*\) .*/\1/p' "$W/$1.err" |
 # The lazy-score2 fallback (BWA3_RESCUE_LAZY_INLINE=0) keeps per-round state: run it with
 # multi-block rounds too. x86 takes the avx2 kswv tier, whose cost gate bands pass-0 parents
 # (AVX-512BW's bands none, so score2 would never go pending there); aarch64 has one tier.
+# BWAMEM3_FORCE_TIER only lowers the tier, so on an x86 host whose own tier is below avx2 the
+# configuration is skipped rather than forced (mem would refuse to start).
+host_tier=$(env -u BWAMEM3_FORCE_TIER "$BWA_MEM3" version 2>&1 | sed -n 's/^SIMD runtime: \([a-z0-9]*\).*/\1/p' | head -n 1)
 lazy_tier=""
-[[ $(uname -m) == x86_64 ]] && lazy_tier="BWAMEM3_FORCE_TIER=avx2"
+lazy_cfg="pe-lazyfb-t2"
+want=7
+if [[ $(uname -m) == x86_64 ]]; then
+    case $host_tier in
+        avx2 | avx512bw) lazy_tier="BWAMEM3_FORCE_TIER=avx2" ;;
+        *)
+            echo "SKIP: pe-lazyfb-t2: this host's SIMD tier (${host_tier:-unknown}) is below avx2, which the configuration forces"
+            lazy_cfg=""
+            want=6
+            ;;
+    esac
+fi
 n=0
 while read -r name t extra; do
+    [[ -n $name ]] || continue # the skipped lazy-score2 configuration
     # shellcheck disable=SC2086 # extra is a deliberately word-split list
     run "$name.x1" 1 "$t" $extra
     for xm in 2 4 8; do
@@ -150,27 +174,25 @@ while read -r name t extra; do
 done << EOF
 pe-t1 1
 pe-t2 2
-pe-fixedI-t2 2 -I 250,20
 pe-dedup-t2 2 --dedup-reads on
 pe-slices-t2 2 BWA_MEM3_COHORT_SLICES=4 BWA_MEM3_COHORT_SLICE_ALL=1
 pe-rounds0-t2 2 BWA3_RESCUE_ROUND_JOBS=0
 pe-rounds1-t2 2 BWA3_RESCUE_ROUND_JOBS=1
-pe-lazyfb-t2 2 $lazy_tier BWA3_RESCUE_LAZY_INLINE=0 BWA3_RESCUE_ROUND_JOBS=0 BWA3_RESCUE_PRUNE_STATS=1
+${lazy_cfg:+$lazy_cfg 2 $lazy_tier BWA3_RESCUE_LAZY_INLINE=0 BWA3_RESCUE_ROUND_JOBS=0 BWA3_RESCUE_PRUNE_STATS=1}
 EOF
-[[ $n -eq 8 ]] || fail "ran $n of 8 configurations"
+[[ $n -eq $want ]] || fail "ran $n of $want configurations"
 # Pass-0 banding, which leaves score2 pending, needs an avx2 or avx512bw floor on x86 (as in
 # rescue_lazy_identity.sh): below it the identity above still holds but nothing goes pending.
 floor=$("$BWA_MEM3" version 2>&1 | sed -n 's/^SIMD floor: \([a-z0-9]*\).*/\1/p' | head -n 1)
-case $floor in
-    sse41 | sse42 | avx | scalar)
-        echo "SKIP: pe-lazyfb-t2 non-vacuity: floor=$floor bands no pass-0 rescue parent, so no score2 goes pending"
-        ;;
-    *)
-        lazy=$(sed -n 's/^\[RESCUE_PRUNE\] .* lazy_pending=\([0-9]*\) .*/\1/p' "$W/pe-lazyfb-t2.x8.err" | tail -n 1)
-        [[ ${lazy:-0} -gt 0 ]] || fail "pe-lazyfb-t2: no score2 went pending at 8 blocks per item (lazy_pending=${lazy:-none}, floor=${floor:-unknown})"
-        ok "pe-lazyfb-t2: the lazy-score2 fallback ran with pooled rounds (lazy_pending=$lazy)"
-        ;;
-esac
+if [[ -z $lazy_cfg ]]; then
+    : # skipped above
+elif [[ $floor == sse41 || $floor == sse42 || $floor == avx || $floor == scalar ]]; then
+    echo "SKIP: pe-lazyfb-t2 non-vacuity: floor=$floor bands no pass-0 rescue parent, so no score2 goes pending"
+else
+    lazy=$(sed -n 's/^\[RESCUE_PRUNE\] .* lazy_pending=\([0-9]*\) .*/\1/p' "$W/pe-lazyfb-t2.x8.err" | tail -n 1)
+    [[ ${lazy:-0} -gt 0 ]] || fail "pe-lazyfb-t2: no score2 went pending at 8 blocks per item (lazy_pending=${lazy:-none}, floor=${floor:-unknown})"
+    ok "pe-lazyfb-t2: the lazy-score2 fallback ran with pooled rounds (lazy_pending=$lazy)"
+fi
 
 # With every block merged, 8 blocks per item must run fewer rescue rounds than
 # 1 block per item: the pooled path ran.
@@ -178,7 +200,11 @@ r1=$(rounds pe-rounds0-t2.x1)
 r8=$(rounds pe-rounds0-t2.x8)
 [[ -n $r1 && -n $r8 ]] || fail "no rescue-round counts reported"
 [[ $r8 -lt $r1 ]] || fail "BWA3_XBATCH_SAM=8 ran $r8 rescue rounds, not fewer than the $r1 at 1"
-ok "rescue rounds merged blocks ($r1 rounds at 1 block per item, $r8 at 8)"
+# Same item size, one block per round: larger items alone do not explain the drop.
+r8one=$(rounds pe-rounds1-t2.x8)
+[[ -n $r8one ]] || fail "no rescue-round count reported at one block per round"
+[[ $r8 -lt $r8one ]] || fail "BWA3_XBATCH_SAM=8 merged no blocks: $r8 rescue rounds, not fewer than the $r8one at one block per round"
+ok "rescue rounds merged blocks ($r1 rounds at 1 block per item, $r8 at 8, $r8one at 8 with one block per round)"
 
 # Extension pooling. run_ext <tag> <blocks> <threads> <input: pe|se> [env assignments] [extra mem flags...]
 run_ext() {
@@ -229,9 +255,28 @@ ext-pe-dedup-t2 2 pe --dedup-reads on
 ext-pe-slices-t2 2 pe BWA_MEM3_COHORT_SLICES=4 BWA_MEM3_COHORT_SLICE_ALL=1
 ext-pe-rounds0-t2 2 pe BWA3_EXT_ROUND_SEEDS=0
 ext-pe-rounds1-t2 2 pe BWA3_EXT_ROUND_SEEDS=1
-ext-se-t2 2 se
+ext-se-t2 2 se BWA3_SE_GUIDED=0
+ext-se-guided-t2 2 se BWA3_SE_GUIDED_DIV=1
 EOF
-[[ $n -eq 8 ]] || fail "ran $n of 8 extension configurations"
+[[ $n -eq 9 ]] || fail "ran $n of 9 extension configurations"
+
+# The single-end pass's guided item layout (BWA3_SE_GUIDED) moves only item boundaries: the
+# fixed layout, the default and an extreme one (items shrinking to 2 reads from the start) must
+# give the same records, at more than one thread count.
+for t in 1 3; do
+    run_ext "seg-t$t.off" 4 "$t" se BWA3_SE_GUIDED=0
+    k=0
+    for v in "BWA3_SE_GUIDED=1" "BWA3_SE_GUIDED_DIV=64 BWA3_SE_GUIDED_MIN=2"; do
+        k=$((k + 1))
+        # shellcheck disable=SC2086 # v is a deliberately word-split list of assignments
+        run_ext "seg-t$t.v$k" 4 "$t" se $v
+        cmp -s "$W/seg-t$t.off.body" "$W/seg-t$t.v$k.body" || {
+            diff "$W/seg-t$t.off.body" "$W/seg-t$t.v$k.body" | head -20 >&2
+            fail "single-end guided layout ($v, -t $t) differs from the fixed layout"
+        }
+    done
+done
+ok "single-end guided item layout byte-identical to the fixed layout (-t 1 and 3; default and a 2-read floor)"
 
 # Rounds of the multi-block items: one per item with every block merged, one per
 # block at a 1-seed threshold.
@@ -242,6 +287,38 @@ one=$(awk '/^\[xbatch\] align item/ && $10 != 1 { bad++ } END { print bad + 0 }'
 per=$(awk '/^\[xbatch\] align item/ && $10 != $8 { bad++ } END { print bad + 0 }' "$W/ext-pe-rounds1-t2.e8.err")
 [[ $per -eq 0 ]] || fail "BWA3_EXT_ROUND_SEEDS=1: $per multi-block items did not run one round per block"
 ok "extension rounds: one per item at BWA3_EXT_ROUND_SEEDS=0, one per block at 1"
+
+# --meth: pooled by default on x86 (aarch64 keeps one block there), so force the block
+# counts, with the fixed single-end layout (the guided one keeps this small pass's items
+# within a block). Mate 1 and the single-end reads are C->T converted, mate 2 G->A, aligned
+# to a --meth index of a copy of the reference, with the default MAPQ and conversion-blind.
+cp "$W/ref.fa" "$W/meth.fa" || fail "copy the --meth reference"
+"$BWA_MEM3" index --meth "$W/meth.fa" > /dev/null 2>&1 || fail "index --meth"
+awk 'NR % 4 == 2 { gsub(/C/, "T") } { print }' "$W/pe_1.fq" > "$W/m_1.fq" || fail "convert mate 1"
+awk 'NR % 4 == 2 { gsub(/G/, "A") } { print }' "$W/pe_2.fq" > "$W/m_2.fq" || fail "convert mate 2"
+awk 'NR % 4 == 2 { gsub(/C/, "T") } { print }' "$W/se.fq" > "$W/m_se.fq" || fail "convert single-end reads"
+for mq in "" "--meth-mapq conversion-blind"; do
+    for in in pe se; do
+        reads=("$W/m_1.fq" "$W/m_2.fq")
+        [[ $in == se ]] && reads=("$W/m_se.fq")
+        for x in 1 8; do
+            # shellcheck disable=SC2086 # mq is a deliberately word-split option list
+            env BWA3_XBATCH_EXT=$x BWA3_XBATCH_SAM=$x BWA3_XBATCH_STATS=1 BWA3_SE_GUIDED=0 \
+                "$BWA_MEM3" mem --meth $mq -t 2 "$W/meth.fa" "${reads[@]}" > "$W/meth.$in.x$x.sam" 2> "$W/meth.$in.x$x.err" || {
+                cat "$W/meth.$in.x$x.err" >&2
+                fail "--meth $mq $in: mem exited non-zero at $x blocks per item"
+            }
+            grep -v '^@PG' "$W/meth.$in.x$x.sam" > "$W/meth.$in.x$x.body"
+        done
+        [[ $(grep -vc '^@' "$W/meth.$in.x1.body") -gt 0 ]] || fail "--meth $mq $in: no alignment records"
+        [[ $(pooled_items "meth.$in.x8") -gt 0 ]] || fail "--meth $mq $in: 8 blocks per item ran no multi-block align item"
+        cmp -s "$W/meth.$in.x1.body" "$W/meth.$in.x8.body" || {
+            diff "$W/meth.$in.x1.body" "$W/meth.$in.x8.body" | head -20 >&2
+            fail "--meth $mq $in: 8 blocks per item differ from 1"
+        }
+    done
+done
+ok "--meth (default MAPQ and conversion-blind, paired and single-end): pooled byte-identical to one block per item"
 
 # Out-of-range and malformed BWA3_XBATCH_SAM / BWA3_XBATCH_EXT values are
 # rejected, not clamped; so are a sign and leading whitespace.
@@ -268,3 +345,17 @@ for bad in -1 x; do
         || fail "BWA3_RESCUE_ROUND_JOBS=$bad: no warning"
 done
 ok "bad BWA3_XBATCH_SAM / BWA3_XBATCH_EXT / BWA3_EXT_ROUND_SEEDS values are rejected; bad BWA3_RESCUE_ROUND_JOBS values are reported"
+
+# A malformed or out-of-range BWA3_SE_GUIDED* value is reported and the default used
+# (rescue_env_int), never read as 0 (which would turn the layout off) or narrowed to an int
+# (a DIV above 2147483647 used to wrap and abort the run).
+for kv in "BWA3_SE_GUIDED=x 1" "BWA3_SE_GUIDED_MIN=-5 [0-9]*" "BWA3_SE_GUIDED_DIV=4294967296 4"; do
+    read -r kval dflt <<< "$kv"
+    knob=${kval%%=*} bad=${kval#*=}
+    env "$kval" "$BWA_MEM3" mem "$W/ref.fa" "$W/se.fq" > "$W/bad.sam" 2> "$W/bad.err" \
+        || fail "$knob=$bad failed the run"
+    grep -q "$knob=\"$bad\" is not a non-negative integer; using $dflt\." "$W/bad.err" \
+        || fail "$knob=$bad: no warning"
+    grep -v '^@PG' "$W/bad.sam" | cmp -s - "$W/seg-t1.off.body" || fail "$knob=$bad: SAM differs from the fixed layout"
+done
+ok "bad BWA3_SE_GUIDED / _MIN / _DIV values are reported and the default used"

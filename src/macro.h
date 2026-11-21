@@ -158,6 +158,24 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #ifndef EXT_ROUND_SEEDS_DEFAULT
 #define EXT_ROUND_SEEDS_DEFAULT 8000
 #endif
+/* The single-end align pass's guided item layout (mem_align_emit_se in bwamem.cpp; kt_for_guided):
+ * items shrink from a full align item to SE_GUIDED_MIN_DEFAULT reads once the reads left fall
+ * below SE_GUIDED_DIV_DEFAULT * threads full items. On 1M long single-end reads (hg38, -t 16)
+ * /4 cut wall on every host for at most ~1% more CPU on Zen 4 (2048-read items, floor 128) and
+ * Graviton 4 (1024-read items, each costing about twice an x86 one, floor 256); /8 cut a little
+ * more but cost +0.3-0.45% cycles on 5M short single-end reads, so /4 everywhere. The measured
+ * numbers are in the BWA3_SE_GUIDED row of docs/src/whats-different/performance.md. Output does
+ * not depend on either. BWA3_SE_GUIDED_DIV / BWA3_SE_GUIDED_MIN override them. */
+#ifndef SE_GUIDED_DIV_DEFAULT
+#define SE_GUIDED_DIV_DEFAULT 4
+#endif
+#ifndef SE_GUIDED_MIN_DEFAULT
+#if defined(APPLE_SILICON) || defined(__aarch64__) || defined(__ARM_NEON)
+#define SE_GUIDED_MIN_DEFAULT 256
+#else
+#define SE_GUIDED_MIN_DEFAULT 128
+#endif
+#endif
 #ifndef XBATCH_SAM_DEFAULT
 #if defined(APPLE_SILICON) || defined(__aarch64__) || defined(__ARM_NEON)
 #define XBATCH_SAM_DEFAULT 1

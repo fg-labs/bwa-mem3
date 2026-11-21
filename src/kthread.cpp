@@ -127,13 +127,45 @@ void kt_item_layout(long n, int n_threads, long batch, kt_item_layout_t *L)
 	L->full_end = n > tail ? ((n - tail) / batch) * batch : 0;
 	L->n_full = L->full_end / batch;
 	L->n_items = L->n_full + (n - L->full_end + L->tail_batch - 1) / L->tail_batch;
+	L->starts = NULL;
+}
+
+void kt_item_layout_guided(long n, int n_threads, long max_batch, long min_batch, int div,
+                           kt_item_layout_t *L)
+{
+	xassert(min_batch >= 2 && min_batch % 2 == 0 && max_batch >= min_batch && max_batch % 2 == 0 && div >= 1,
+	        "kt_item_layout_guided: need even max_batch >= min_batch >= 2 and div >= 1");
+	if (n < 0) n = 0;
+	if (n_threads < 1) n_threads = 1;
+	/* Item count: at most n / min_batch + 1 (every item but the last has >= min_batch reads). */
+	long cap = n / min_batch + 2;
+	long *s = (long *) malloc(cap * sizeof(long));
+	xassert(s != NULL, "out of memory: kt_for guided item starts");
+	long k = 0, at = 0;
+	while (at < n) {
+		long size = ((n - at) / ((long) div * n_threads)) & ~1L;   /* even: never split a read pair */
+		if (size > max_batch) size = max_batch;
+		if (size < min_batch) size = min_batch;
+		if (size > n - at) size = n - at;
+		s[k++] = at;
+		at += size;
+	}
+	s[k] = n;
+	L->n = n;
+	L->batch = max_batch;
+	L->tail_batch = min_batch;
+	L->full_end = 0;
+	L->n_full = 0;
+	L->n_items = k;
+	L->starts = s;
 }
 
 int kt_item_range(const kt_item_layout_t *L, long k, int *st, int *ed)
 {
 	if (k < 0 || k >= L->n_items) return 0;
 	long s, e;
-	if (k < L->n_full) { s = k * L->batch; e = s + L->batch; }
+	if (L->starts) { s = L->starts[k]; e = L->starts[k + 1]; }
+	else if (k < L->n_full) { s = k * L->batch; e = s + L->batch; }
 	else { s = L->full_end + (k - L->n_full) * L->tail_batch; e = s + L->tail_batch; }
 	if (e > L->n) e = L->n;
 	*st = (int)s; *ed = (int)e;
@@ -438,14 +470,9 @@ void kt_for_nt(void (*func)(void*, int, int, int), void *data, int n, int n_thre
 	kt_for_nt_b(func, data, n, n_threads, BATCH_SIZE);
 }
 
-/* kt_for_nt with full items of `batch` reads (kt_for_b's body; kt_for_nt passes BATCH_SIZE). */
-static void kt_for_nt_b(void (*func)(void*, int, int, int), void *data, int n, int n_threads, long batch)
+/* Run one pass over the items of L on the pool (n_threads >= 1, pool ensured). */
+static void kt_run_layout(void (*func)(void*, int, int, int), void *data, int n_threads, const kt_item_layout_t &L)
 {
-	if (n_threads < 1) n_threads = 1;  /* nthreads is int16_t; never spin up a 0/negative pool */
-	kt_pool_ensure(n_threads);
-
-	kt_item_layout_t L;
-	kt_item_layout(n, n_threads, batch, &L);
 	pthread_mutex_lock(&g_kt_pool.mtx);
 	kt_pool_post(func, data, &L, n_threads, NULL);
 	while (g_kt_pool.n_left > 0)
@@ -454,6 +481,20 @@ static void kt_for_nt_b(void (*func)(void*, int, int, int), void *data, int n, i
 
 	kt_pool_harvest(n_threads);
 }
+
+/* kt_for_nt with full items of `batch` reads (kt_for_b's body; kt_for_nt passes BATCH_SIZE). */
+static void kt_for_nt_b(void (*func)(void*, int, int, int), void *data, int n, int n_threads, long batch)
+{
+	if (n_threads < 1) n_threads = 1;  /* nthreads is int16_t; never spin up a 0/negative pool */
+	kt_pool_ensure(n_threads);
+
+	kt_item_layout_t L;
+	kt_item_layout(n, n_threads, batch, &L);
+	kt_run_layout(func, data, n_threads, L);
+}
+
+static void kt_run_prefix_layout(void (*func)(void*, int, int, int), void *data, int n_threads,
+                                 const kt_item_layout_t &L, kt_prefix_f on_prefix, void *ctx);
 
 void kt_for_prefix(void (*func)(void*, int, int, int), void *data, int n, int n_threads,
                    kt_prefix_f on_prefix, void *ctx)
@@ -469,6 +510,25 @@ void kt_for_prefix_b(void (*func)(void*, int, int, int), void *data, int n, int 
 
 	kt_item_layout_t L;
 	kt_item_layout(n, n_threads, batch, &L);
+	kt_run_prefix_layout(func, data, n_threads, L, on_prefix, ctx);
+}
+
+void kt_for_guided(void (*func)(void*, int, int, int), void *data, int n, int n_threads, long max_batch,
+                   long min_batch, int div, kt_prefix_f on_prefix, void *ctx)
+{
+	if (n_threads < 1) n_threads = 1;
+	kt_pool_ensure(n_threads);
+
+	kt_item_layout_t L;
+	kt_item_layout_guided(n, n_threads, max_batch, min_batch, div, &L);
+	if (on_prefix) kt_run_prefix_layout(func, data, n_threads, L, on_prefix, ctx);
+	else           kt_run_layout(func, data, n_threads, L);
+	free((void *) L.starts);
+}
+
+static void kt_run_prefix_layout(void (*func)(void*, int, int, int), void *data, int n_threads,
+                                 const kt_item_layout_t &L, kt_prefix_f on_prefix, void *ctx)
+{
 	uint8_t *done = (uint8_t*) calloc(L.n_items > 0 ? L.n_items : 1, 1);
 	xassert(done != NULL, "out of memory: kt_for_prefix done flags");
 
