@@ -784,8 +784,9 @@ TEST_CASE("the primary-marking sorts order long tie runs and extreme keys by has
     // signed 2-bit is_alt.
     Rng rng(0x9e370012ULL);
     const int scores[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
-    for (int t = 0; t < 120; ++t) {
-        const int n = 2 + static_cast<int>(rng.next() % 300);
+    for (int t = 0; t < 240; ++t) {
+        // The second half stays at 2..6 regions, across the small-call path's bound.
+        const int n = t < 120 ? 2 + static_cast<int>(rng.next() % 300) : 2 + t % 5;
         const int n_scores = 1 + t % 4, n_alts = 1 + (t / 4) % 4;
         const int64_t id = static_cast<int64_t>(rng.next() >> 1) - (INT64_C(1) << 62);
         CAPTURE(n);
