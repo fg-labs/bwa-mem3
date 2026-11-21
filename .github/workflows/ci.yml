@@ -2200,6 +2200,14 @@ jobs:
           COMPACT_OCC_WORK_DIR=/tmp/compact-occ-bytes \
           bash test/regression/compact_occ_byte_identity.sh
 
+      - name: byte-identity default==--low-memory (text-sampled suffix array, disk load)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          LOW_MEMORY_SYN_FA="$GITHUB_WORKSPACE/test/fixtures/synthetic_1mb.fa" \
+          LOW_MEMORY_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          LOW_MEMORY_WORK_DIR=/tmp/low-memory-bytes \
+          bash test/regression/low_memory_byte_identity.sh
+
       - name: byte-identity default==--keep-contained-ext (contained-seed skip)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \

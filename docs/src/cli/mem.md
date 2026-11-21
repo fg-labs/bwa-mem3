@@ -1578,6 +1578,94 @@ differs, since its `CL:` field records the `--huge-pages` flag. On hg38 WGS (5 M
 [Memory allocator → Large pages for the index](../user-guide/allocator.md#large-pages-for-the-index-linux-deployment-lever)
 for reservation, verification and the measurement conditions.
 
+#### `--low-memory` — the smallest-memory index (opt-in)
+
+`--compact-occ` plus a **text-sampled suffix array**: instead of the index file's
+row samples (one suffix-array value per 8 BWT rows, 3.3 GB on hg38), the
+suffix-array values of the rows whose value is a multiple of 16, read from
+`<idxbase>.tsa16` (1.8 GB in memory on hg38, built once by
+[`bwa-mem3 tsa16`](tsa16.md) or [`index --low-memory`](index-cmd.md#--low-memory--also-write-idxbasetsa16)).
+The marks that say which rows are sampled fit in the compact checkpoints, which
+for this read their counts once per 128 rows instead of once per 64. The row
+samples are then not loaded at all.
+
+Against `--compact-occ`:
+
+- **Memory:** the suffix-array samples take 1.8 GB instead of 3.3 GB on hg38, so the
+  index holds about 1.5 GB less, on top of the compact checkpoints' saving.
+- **CPU time:** more. Every occurrence count costs a second popcount, and a
+  suffix-array walk is a little longer, with one more dependent load at its end: a
+  text-sampled walk ends within 15 LF steps (7.5 on average), while a walk to a row
+  sample every 8 rows takes about 7 on average but has no such bound. **Off by default.** This is a memory/runtime trade-off,
+  not a speedup; measure on your workload and host before choosing it.
+- **Output:** the design contract is **byte-identical alignment records** to the
+  default and to `--compact-occ`, with and without `--compat=bwa-mem2`, when both runs
+  use the same suffix-array sampling; only `@PG CL` differs. The text-sampled walk
+  returns the same suffix-array values as the row samples (`bwa-mem3 tsa16 --verify`
+  checks every row), and under `--compat=bwa-mem2` it reproduces the disk index's
+  sample rate. A `--low-memory` run that attaches a default-layout index staged with a
+  denser table (`shm -u`) can report other coordinates under `--compat=bwa-mem2`, as
+  [`--compact-occ`](#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-opt-in)
+  describes.
+
+The contract was checked on an Apple M2 Max host (macOS, arm64, NEON runtime, Apple
+clang 21): chr21 (200,000 real 150 bp pairs, paired-end and single-end; simulated
+250 bp and 100 bp reads, paired-end and single-end; short reads with N's near their
+start), E. coli and phiX pairs, and `--meth` reads on chr21, E. coli and phiX, each
+with `--low-memory` and with `BWA3_LOW_MEMORY=1`, at the defaults, `-t 1`,
+`--compat=bwa-mem2` and with the SA lane schedules, `--ks-dedup` modes, seed jump
+table and right-to-left start varied, against the default layout's records. This is
+fixture-based correctness evidence on one host and SIMD tier, not exhaustive
+validation across inputs, hosts or tiers.
+
+`<idxbase>.tsa16` must be present and match the index: if it is missing, truncated,
+or stale (built from another index, e.g. before a rebuild), `mem --low-memory`
+loading the index from disk exits with an error naming the command that builds it
+(an attached staged index does not read it), after reading the
+`.bwt.2bit.64` header and before its large arrays. The file is bound to the
+index's checkpoints and to a hash of the whole `<idxbase>.pac` (the reference text
+its suffix-array values point into), so a file left over from another reference is
+refused even when the two indexes have the same size and base counts. Its header also
+holds a checksum of its marks, its values and its `--compat=bwa-mem2` thresholds,
+checked as they are read, so a corrupted file fails the load (and
+`shm --low-memory`'s stage) instead of moving reads; a staged copy was checked when
+it was staged and is not checked again at attach.
+`bwa-mem3 index --force` removes an old `<idxbase>.tsa16` once the new index is
+written, and `bwa-mem3 re-sa` (a new row-sample rate over the same BWT and text) keeps
+it valid.
+
+These checks read the whole `<idxbase>.pac` and hash the marks and values on the
+load's threads. Measured on an Apple M2 Max (macOS, arm64, warm page cache), the
+hashing of hg38's 0.80 GB `.pac` takes about 0.03-0.05 s wall with 4-16 threads (0.3
+s of CPU), and of 1.8 GB of samples about 0.05-0.1 s; on chr21 a one-read
+`mem --low-memory` start showed no measurable wall change (+7 ms CPU).
+
+With `--meth`, the seed index needs its own `<idxbase>.meth.tsa16`. **On a
+human-scale genome the `--meth` seed index cannot have one:** a base (A, and T)
+occurs 2^32 times or more in it, which the paired counts cannot hold, so
+`mem --meth --low-memory` is refused there (`index --meth --low-memory` writes
+`<idxbase>.tsa16` for the plain index and says it skips the seed's). Any index
+where one base occurs 2^32 times or more, or with more than 2^36 rows, is refused.
+
+`BWA3_LOW_MEMORY=1` selects the same mode (a value starting with `1`), with no change
+to `@PG`; `0` or empty leaves it off, and any other value is reported once with
+`[W::low_memory_env] ignoring BWA3_LOW_MEMORY="…" (not 0 or 1)` and leaves it off.
+Only `mem` reads the variable, as it does `BWA3_COMPACT_OCC`. `BWA3_LOW_MEMORY=1`
+takes precedence over `--compact-occ` and `BWA3_COMPACT_OCC=1` (the low-memory layout
+includes the compact one), so such a run needs `<idxbase>.tsa16`. When the mode is
+requested, `mem` says so on stderr before the index loads:
+`[M::main_mem] low-memory index: compact checkpoints + text-sampled suffix array (--low-memory)`,
+or `(BWA3_LOW_MEMORY)` when the variable requested it.
+
+As with `--compact-occ`, the flag and the variable choose the layout of an index
+loaded from disk: an index staged in shared memory is attached in the layout it holds
+(default, compact, or low-memory from
+[`shm --low-memory`](shm.md#--low-memory--stage-the-low-memory-layout)), whatever was
+requested, and `<idxbase>.tsa16` is then not read. When the staged layout is not the
+one requested, a `[W::load_index]` line names both and how to restage; with no layout
+requested, attaching a low-memory segment prints
+`[M::load_index] the index staged in shared memory holds the low-memory checkpoint layout …`.
+
 #### `--compact-occ` — hold the occurrence checkpoints in half the memory (opt-in)
 
 *Introduced in [PR #830](https://github.com/fg-labs/bwa-mem3/pull/830), which records
@@ -1637,9 +1725,10 @@ staged layout is not the one requested, `mem` says so and how to restage:
 in shared memory holds the default one, which this run uses instead …`. With no
 layout requested, attaching a compact segment prints
 `[M::load_index] the index staged in shared memory holds the compact checkpoint layout …`.
-Advice to restage in the compact layout keeps `--meth` and drops `-u`, which `shm`
-refuses with `--compact-occ`, and `--huge-pages`, whose 1 GB stage holds the default
-layout only; advice to restage in the default layout drops `--compact-occ`.
+Advice to restage in the compact (or low-memory) layout keeps `--meth`, puts
+`--compact-occ` in place of any `--low-memory` (or the reverse), and drops `-u`, which
+`shm` refuses with either, and `--huge-pages`, whose 1 GB stage holds the default layout
+only; advice to restage in the default layout drops `--compact-occ` and `--low-memory`.
 `--huge-pages` applies to the compact table as it does to the default one.
 
 Under `--compat=bwa-mem2`, coordinates can depend on the suffix-array sample

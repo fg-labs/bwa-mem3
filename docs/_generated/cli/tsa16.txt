@@ -1,0 +1,21 @@
+Usage: bwa-mem3 tsa16 [-t INT] [--verify] [--no-write] <idxbase>
+
+Build <idxbase>.tsa16, the text-sampled suffix array that `mem --low-memory`
+uses in place of the row samples of <idxbase>.bwt.2bit.64: every row whose
+suffix-array value is a multiple of 16 (on hg38, about 1.8 GB in memory in
+place of about 3.3 GB). It is built from the existing index by LF walks; the
+index files are unchanged. The file is tied to its index (the checkpoints and
+a hash of <idxbase>.pac), so a rebuilt index rejects a stale one; re-sa keeps
+it valid. For a --meth index, run it on <idxbase>.meth as well (refused for a
+seed index where a base occurs 2^32 times or more, as on a human genome).
+`index --low-memory` builds it with the index.
+
+  -t, --threads INT  worker threads [the host's CPU count]
+      --verify       compare every row's suffix-array value against the row
+                     samples before writing; exit 1 on any difference
+      --no-write     build (and verify) only; with --verify, a check that
+                     writes nothing
+  -h, --help         print this help message and exit
+
+The write is atomic (temp file + rename). A staged shared-memory copy of the
+index must be dropped first (`bwa-mem3 shm -d`).

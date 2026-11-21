@@ -21,4 +21,11 @@ Usage: bwa-mem3 index [-p prefix] [-t N] [--max-memory SIZE] [--tmp-dir PATH] [-
                      is never read. Enable only for an external consumer that
                      still requires it (e.g. bwa-mem2); ~8x the size of `.pac`.
   -u INT             SA sample rate 1/(1<<INT) [3]
+  --low-memory       also write <prefix>.tsa16, the text-sampled suffix array
+                     `mem --low-memory` needs (see `bwa-mem3 tsa16`); with
+                     --meth, for each FM-index built that can hold one (an
+                     index where a base occurs 2^32 times or more, such as
+                     a human-scale --meth seed index, is skipped with a
+                     warning). --force also removes an old <prefix>.tsa16
+                     once the new index is written
   -h, --help         print this help message and exit

@@ -169,7 +169,9 @@ static bool meth_same_file(const std::string& a, const std::string& b)
  * input alias. This is a preflight, not a lock against concurrent writers. */
 static bool plain_index_outputs_ok(const char *fa, const char *prefix, bool force)
 {
-    const char *suffixes[] = {".pac", ".ann", ".amb", CP_FILENAME_SUFFIX, ".0123"};
+    /* .tsa16 too: a text-sampled SA left from the replaced index describes another
+     * text, so --force removes it (bwa_index) and a rebuild never inherits it. */
+    const char *suffixes[] = {".pac", ".ann", ".amb", CP_FILENAME_SUFFIX, ".0123", TSA_FILENAME_SUFFIX};
     const std::vector<std::string> inputs = {fa, std::string(fa) + ".alt",
         std::string(fa) + ".hdr", meth_dict_path(fa)};
     for (const char *suffix : suffixes) {
@@ -303,8 +305,8 @@ static int meth_index_build(const char *fa, const char *prefix, bool minimal,
     if (have_hdr) sidecars.emplace_back(hdr, relocated ? dest + ".hdr" : hdr);
     std::vector<std::string> protected_paths = {source, source + ".alt", source + ".hdr", meth_dict_path(source)};
     std::vector<std::string> remove_paths;
-    const char *suffixes[] = {".amb", ".ann", ".pac", ".bwt.2bit.64", ".0123",
-        ".meth.amb", ".meth.ann", ".meth.pac", ".meth.bwt.2bit.64", ".meth.0123",
+    const char *suffixes[] = {".amb", ".ann", ".pac", ".bwt.2bit.64", ".0123", TSA_FILENAME_SUFFIX,
+        ".meth.amb", ".meth.ann", ".meth.pac", ".meth.bwt.2bit.64", ".meth.0123", ".meth" TSA_FILENAME_SUFFIX,
         ".meth.fa", ".alt", ".hdr"};
     for (const char *suffix : suffixes) {
         std::string path = dest + suffix;
@@ -439,7 +441,57 @@ static void index_usage(void)
 	        "                     is never read. Enable only for an external consumer that\n"
 	        "                     still requires it (e.g. bwa-mem2); ~8x the size of `.pac`.\n"
 	        "  -u INT             SA sample rate 1/(1<<INT) [3]\n"
+	        "  --low-memory       also write <prefix>.tsa16, the text-sampled suffix array\n"
+	        "                     `mem --low-memory` needs (see `bwa-mem3 tsa16`); with\n"
+	        "                     --meth, for each FM-index built that can hold one (an\n"
+	        "                     index where a base occurs 2^32 times or more, such as\n"
+	        "                     a human-scale --meth seed index, is skipped with a\n"
+	        "                     warning). --force also removes an old <prefix>.tsa16\n"
+	        "                     once the new index is written\n"
 	        "  -h, --help         print this help message and exit\n");
+}
+
+static int tsa16_make(const char *prefix, int n_threads, bool verify, bool write);
+
+/* tsa16 refuses an index staged in shared memory (the staged copy keeps the samples
+ * it was staged with). The registry knows a staged index by its file name only, so
+ * the message says that the match may be an index of the same name elsewhere. 1 (with
+ * the message) when prefix's name is staged. */
+static int tsa16_staged(const char *func, const char *prefix)
+{
+	if (bwa_shm_test(prefix) != 1) return 0;
+	const char *slash = strrchr(prefix, '/');
+	fprintf(stderr, "[E::%s] an index named '%s' is staged in shared memory (`bwa-mem3 shm -l`; staged "
+	        "indexes are known by file name, so it may be one in another directory), and a staged copy keeps "
+	        "the samples it was staged with: drop the staged indexes with `bwa-mem3 shm -d` first\n", func,
+	        slash ? slash + 1 : prefix);
+	return 1;
+}
+
+/* index --low-memory's sidecar step for the FM-index at prefix, after a successful build.
+ * An index the format cannot hold (tsa_index_ok 1: a base occurring 2^32 times or more,
+ * or more than 2^36 rows) is skipped with a warning, rc 0: the build succeeded, and no
+ * sidecar can exist for it. Any other failure leaves the index intact, so the error says
+ * how to build the sidecar alone instead of rebuilding. */
+static int index_tsa16(const char *prefix, int n_threads)
+{
+	const char *why = NULL;
+	const int ok = FMI_search::tsa_index_ok(prefix, &why);
+	if (ok == 1) {
+		fprintf(stderr, "[W::bwa_index] --low-memory: not writing %s" TSA_FILENAME_SUFFIX ", because %s; "
+		        "`mem --low-memory` is refused for this index (`mem` and `mem --compact-occ` are not "
+		        "affected)\n", prefix, why);
+		return 0;
+	}
+	if (ok != 0) {   /* the index just written cannot be read back: not a sidecar problem */
+		fprintf(stderr, "[E::bwa_index] --low-memory: %s: %s\n", prefix, why);
+		return 1;
+	}
+	const int rc = tsa16_make(prefix, n_threads, false, true);
+	if (rc != 0)
+		fprintf(stderr, "[E::bwa_index] the index %s was written; only %s" TSA_FILENAME_SUFFIX " failed. "
+		        "Build it alone with `bwa-mem3 tsa16 %s`\n", prefix, prefix, prefix);
+	return rc;
 }
 
 /* Report, at index time, the ALT/AH gap `mem` also reports -- see
@@ -475,7 +527,7 @@ int bwa_index(int argc, char *argv[]) // the "index" command
 	int c;
 	char *prefix = 0;
 	int meth = 0;
-	bool meth_only = false, keep_meth_fasta = false, force = false;
+	bool meth_only = false, keep_meth_fasta = false, force = false, low_memory = false;
 	int emit_unpacked_ref = 0;     // 0 => don't write <prefix>.0123 (mem pac-fetches)
 	int64_t user_max_memory = 0;   // 0 => auto default
 	int     user_threads    = 0;   // 0 => auto default
@@ -488,6 +540,7 @@ int bwa_index(int argc, char *argv[]) // the "index" command
 		{"meth-only",         no_argument,       0, 1004},
 		{"keep-meth-fasta",   no_argument,       0, 1005},
 		{"force",             no_argument,       0, 1006},
+		{"low-memory",        no_argument,       0, 1007},
 		{"threads",           required_argument, 0, 't'},
 		{"help",              no_argument,       0, 'h'},
 		{0, 0, 0, 0}
@@ -538,6 +591,8 @@ int bwa_index(int argc, char *argv[]) // the "index" command
 			keep_meth_fasta = true;
 		} else if (c == 1006) {
 			force = true;
+		} else if (c == 1007) {
+			low_memory = true;
 		} else if (c == 'h') {
 			index_usage();
 			return 0;
@@ -563,6 +618,7 @@ int bwa_index(int argc, char *argv[]) // the "index" command
 	// Resolve --max-memory and -t: user value wins; otherwise auto from
 	// cgroup-aware host detection. Emit a one-line audit per flag.
 	int64_t resolved_mem = 0;
+	int     resolved_cpu = 1;   // also the tsa16 build's worker count (--low-memory)
 	{
 		int64_t detected_mem = bwa::detect_total_memory_bytes();
 		int     detected_cpu = bwa::detect_cpu_count();
@@ -585,7 +641,6 @@ int bwa_index(int argc, char *argv[]) // the "index" command
 			                "pass --max-memory explicitly to override)\n");
 		}
 
-		int resolved_cpu;
 		if (user_threads > 0) {
 			resolved_cpu = user_threads;
 			fprintf(stderr, "[bwa_index] -t = %d (user-specified)\n", resolved_cpu);
@@ -608,6 +663,14 @@ int bwa_index(int argc, char *argv[]) // the "index" command
 		setenv("BWA_INDEX_MAX_MEMORY_USER", user_max_memory > 0 ? "1" : "0", 1);
 	}
 
+	/* --low-memory ends with tsa16, which refuses a staged index: refuse here instead,
+	 * before any index file is written, rather than after the index is replaced. */
+	if (low_memory) {
+		const std::string out = prefix ? prefix : argv[optind];
+		if ((!(meth && meth_only) && tsa16_staged("bwa_index", out.c_str())) ||
+		    (meth && tsa16_staged("bwa_index", (out + ".meth").c_str())))
+			return 1;
+	}
 	if (meth) {
 		if (prefix == 0) prefix = argv[optind];
 		if (user_sa_compx != 3) {
@@ -622,12 +685,34 @@ int bwa_index(int argc, char *argv[]) // the "index" command
 		 * (fastmap.cpp). Stating it here beats relying on the seed prefix
 		 * happening not to resolve a sidecar. */
 		if (rc == 0) warn_if_sidecar_hides_alt(prefix);
+		if (rc == 0 && low_memory) {
+			const std::string seed = std::string(prefix) + ".meth";
+			/* Each FM-index on its own (index_tsa16): the seed index of a human-scale
+			 * genome has a base occurring 2^32 times or more and is skipped with a
+			 * warning; the plain one is still written. */
+			if (!meth_only) rc = index_tsa16(prefix, resolved_cpu);
+			const int rc_seed = index_tsa16(seed.c_str(), resolved_cpu);
+			if (rc == 0) rc = rc_seed;
+		}
 		return rc;
 	}
 	if (prefix == 0) prefix = argv[optind];
 	if (!plain_index_outputs_ok(argv[optind], prefix, force)) return 1;
 	int rc = bwa_idx_build(argv[optind], prefix, emit_unpacked_ref, user_sa_compx);
+	if (rc == 0) {
+		/* plain_index_outputs_ok passed an existing sidecar only under --force. Remove it
+		 * once the new index is written, not before: a build its own checks refuse (memory
+		 * budget, empty reference) keeps the old index, and so its still-valid sidecar. A
+		 * build that fails part-way leaves a mixed index whatever happens to the sidecar,
+		 * and the sidecar's .pac hash refuses it then. */
+		const std::string stale = std::string(prefix) + TSA_FILENAME_SUFFIX;
+		if (unlink(stale.c_str()) != 0 && errno != ENOENT) {
+			fprintf(stderr, "ERROR: cannot remove %s: %s\n", stale.c_str(), strerror(errno));
+			return 1;
+		}
+	}
 	if (rc == 0) warn_if_sidecar_hides_alt(prefix);
+	if (rc == 0 && low_memory) rc = index_tsa16(prefix, resolved_cpu);
 	return rc;
 }
 
@@ -1037,4 +1122,130 @@ int bwa_idx_build(const char *fa, const char *prefix, int emit_unpacked_ref, int
         delete fmi;
 	}
 	return rc;
+}
+
+static void tsa16_usage()
+{
+	fprintf(stderr, "Usage: bwa-mem3 tsa16 [-t INT] [--verify] [--no-write] <idxbase>\n");
+	fprintf(stderr, "\n"
+	        "Build <idxbase>.tsa16, the text-sampled suffix array that `mem --low-memory`\n"
+	        "uses in place of the row samples of <idxbase>.bwt.2bit.64: every row whose\n"
+	        "suffix-array value is a multiple of 16 (on hg38, about 1.8 GB in memory in\n"
+	        "place of about 3.3 GB). It is built from the existing index by LF walks; the\n"
+	        "index files are unchanged. The file is tied to its index (the checkpoints and\n"
+	        "a hash of <idxbase>.pac), so a rebuilt index rejects a stale one; re-sa keeps\n"
+	        "it valid. For a --meth index, run it on <idxbase>.meth as well (refused for a\n"
+	        "seed index where a base occurs 2^32 times or more, as on a human genome).\n"
+	        "`index --low-memory` builds it with the index.\n\n"
+	        "  -t, --threads INT  worker threads [the host's CPU count]\n"
+	        "      --verify       compare every row's suffix-array value against the row\n"
+	        "                     samples before writing; exit 1 on any difference\n"
+	        "      --no-write     build (and verify) only; with --verify, a check that\n"
+	        "                     writes nothing\n"
+	        "  -h, --help         print this help message and exit\n\n"
+	        "The write is atomic (temp file + rename). A staged shared-memory copy of the\n"
+	        "index must be dropped first (`bwa-mem3 shm -d`).\n");
+}
+
+int main_tsa16(int argc, char *argv[]) // the "tsa16" command
+{
+	int c, verify = 0, no_write = 0;
+	const int n_cpu = bwa::detect_cpu_count();
+	int n_threads = n_cpu > 0 ? n_cpu : 1;
+	static struct option long_opts[] = {
+		{"threads",  required_argument, 0, 't'},
+		{"verify",   no_argument,       0, 1000},
+		{"no-write", no_argument,       0, 1001},
+		{"help",     no_argument,       0, 'h'},
+		{0, 0, 0, 0}
+	};
+	while ((c = getopt_long(argc, argv, "t:h", long_opts, NULL)) >= 0) {
+		if (c == 't') {
+			char *end = NULL;
+			errno = 0;
+			long t = strtol(optarg, &end, 10);
+			if (errno || end == optarg || *end != '\0' || t <= 0 || t > 4096) {
+				fprintf(stderr, "[E::%s] -t expects a positive integer, got '%s'\n", __func__, optarg);
+				return 1;
+			}
+			n_threads = (int)t;
+		} else if (c == 1000) verify = 1;
+		else if (c == 1001) no_write = 1;
+		else if (c == 'h') { tsa16_usage(); return 0; }
+		else { tsa16_usage(); return 1; }
+	}
+	if (optind + 1 != argc) { tsa16_usage(); return 1; }
+	if (no_write && !verify)
+		fprintf(stderr, "[W::%s] --no-write without --verify builds the samples and discards them\n", __func__);
+	return tsa16_make(argv[optind], n_threads, verify != 0, !no_write);
+}
+
+/* Build `<prefix>.tsa16` from the index at prefix (bwa-mem3 tsa16, index --low-memory): load it in the compact
+ * layout with its row samples, sample by text, optionally compare every row, write. 0 on success. */
+static int tsa16_make(const char *prefix, int n_threads, bool verify, bool write)
+{
+	char path[PATH_MAX];
+	if (!FMI_search::tsa_path(path, sizeof(path), prefix)) {
+		fprintf(stderr, "[E::%s] index prefix too long\n", __func__);
+		return 1;
+	}
+	/* A staged copy keeps the samples it was staged with: refuse, as the help says. The
+	 * build itself always reads the disk (the paired counts alone are no staged layout). */
+	if (tsa16_staged(__func__, prefix)) return 1;
+	/* Before the multi-GB load: an index the paired counts cannot hold is refused here,
+	 * with the reason (load_index would exit with a mem-oriented message). */
+	const char *why = NULL;
+	if (FMI_search::tsa_index_ok(prefix, &why) != 0) {
+		fprintf(stderr, "[E::%s] %s cannot have a text-sampled suffix array: %s\n", __func__, prefix, why);
+		return 1;
+	}
+	/* The index files' identity before the load, which the file's header records:
+	 * tsa_write refuses to publish if they change before it renames the file. */
+	uint64_t want_fp = 0, want_ph = 0;
+	errno = 0;
+	if (write && !FMI_search::tsa_index_identity(prefix, n_threads, &want_fp, &want_ph)) {
+		if (errno == ENOMEM)
+			fprintf(stderr, "[E::%s] out of memory hashing the .pac of %s\n", __func__, prefix);
+		else
+			fprintf(stderr, "[E::%s] could not read the .bwt.2bit.64 or .pac of %s\n", __func__, prefix);
+		return 1;
+	}
+	FMI_search fmi(prefix);
+	fmi.set_paired_counts(true);   /* the compact layout's paired form, over the row samples */
+	fmi.load_index(/*load_pac=*/false, n_threads, /*build_seed_jump=*/false);
+	double t0 = realtime();
+	const int64_t n = fmi.tsa_build(n_threads);
+	xassert(n >= 0, "tsa16: tsa_index_ok passed an index tsa_build refuses");
+	fprintf(stderr, "[M::%s] %lld rows of %lld sampled in %.1f s\n", __func__, (long long)n,
+	        (long long)fmi.reference_seq_len, realtime() - t0);
+	if (verify) {
+		t0 = realtime();
+		const int64_t bad = fmi.tsa_verify(n_threads);
+		fprintf(stderr, "[M::%s] verify: %lld of %lld rows differ (%.1f s)\n", __func__, (long long)bad,
+		        (long long)fmi.reference_seq_len, realtime() - t0);
+		if (bad != 0) return 1;
+	}
+	if (write) {
+		t0 = realtime();
+		const int wrc = fmi.tsa_write(path, n_threads, want_fp, want_ph);
+		if (wrc == -3) {
+			fprintf(stderr, "[E::%s] the samples built from the index at %s are inconsistent (damaged "
+			        "suffix-array samples in %s.bwt.2bit.64?); nothing was written to %s: rebuild the index\n",
+			        __func__, prefix, prefix, path);
+			return 1;
+		}
+		if (wrc == -2) {
+			fprintf(stderr, "[E::%s] the index at %s changed while %s was built (rebuilt?); nothing was "
+			        "written: run `bwa-mem3 tsa16 %s` again\n", __func__, prefix, path, prefix);
+			return 1;
+		}
+		if (wrc != 0) {
+			/* not every failure sets errno (the .bwt.2bit.64 fingerprint, the temporary's name) */
+			fprintf(stderr, "[E::%s] writing %s failed: %s\n", __func__, path,
+			        errno != 0 ? strerror(errno) : "could not read the index's .bwt.2bit.64 or .pac");
+			return 1;
+		}
+		fprintf(stderr, "[M::%s] wrote %s in %.1f s\n", __func__, path, realtime() - t0);
+	}
+	return 0;
 }

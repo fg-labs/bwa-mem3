@@ -156,7 +156,18 @@ The levers, in order of preference:
 2. **Lower `-t`.** Fewer threads shrink the default batch (since it is
    `chunk_size × n_threads`) and reduce concurrency-related overhead. Prefer
    adjusting `-K` first so you keep your cores busy.
-3. **Use `bwa-mem3 shm`** if you run several samples on one host: the index is
+3. **Shrink the index with `--low-memory`.** The resident index itself has a
+   smaller form: [`mem --low-memory`](../cli/mem.md#--low-memory--the-smallest-memory-index-opt-in)
+   holds the FM-index checkpoints in half the space and replaces the index's
+   suffix-array samples with a smaller text-sampled set, after a one-time
+   `bwa-mem3 tsa16 <idxbase>` (or `index --low-memory`). On hg38 the suffix-array
+   samples take 1.8 GB instead of 3.3 GB, on top of the compact checkpoints' saving,
+   for more CPU time than `--compact-occ`: a memory/runtime trade-off to measure on
+   your workload and host. The design contract is byte-identical alignment
+   records at the same suffix-array sampling (`@PG` `CL:` excepted); the retained
+   correctness run covers macOS arm64 (NEON runtime) only, as the linked section's
+   validation scope and limits say.
+4. **Use `bwa-mem3 shm`** if you run several samples on one host: the index is
    mapped from a shared segment and its pages are shared across processes, so the
    ~9.9 GiB index is paid once rather than per process. The seed jump table
    (358 MB on hg38) is not in the segment: each process still builds its own. See

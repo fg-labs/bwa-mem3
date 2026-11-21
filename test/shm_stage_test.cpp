@@ -693,7 +693,7 @@ void check_bad_and_undersized() {
 //     That removes it, and the stage then succeeds.
 void check_other_version() {
     const struct { uint32_t version; uint16_t cp_layout; } cases[] = {
-        {BWA_SHM_VERSION - 1, 0}, {BWA_SHM_VERSION + 1, 0}, {BWA_SHM_VERSION, 2} };
+        {BWA_SHM_VERSION - 1, 0}, {BWA_SHM_VERSION + 1, 0}, {BWA_SHM_VERSION, BWA_SHM_CP_LAYOUT_LOWMEM + 1} };
     for (const auto &k : cases) {
         const uint32_t version = k.version;
         Names n({"old"});

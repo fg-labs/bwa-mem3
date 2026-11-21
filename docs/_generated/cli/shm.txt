@@ -1,20 +1,28 @@
 
-Usage: bwa-mem3 shm [-d|-l|--help] [--meth] [--compact-occ] [--huge-pages] [-u INT] [-t INT] [idxbase]
+Usage: bwa-mem3 shm [-d|-l|--help] [--meth] [--compact-occ|--low-memory] [--huge-pages] [-u INT] [-t INT] [idxbase]
 
 Options:
   -d        destroy all indices in shared memory (matches bwa v1 behavior)
   -l        list indices in shared memory; a third column flags
-            incomplete, missing or unusable entries, and `compact` marks
-            one staged with --compact-occ
+            incomplete, missing or unusable entries, `compact` marks
+            one staged with --compact-occ, and `compact tsa16` one staged
+            with --low-memory
   --meth    stage a `bwa-mem3 index --meth` index — auto-appends
             `.meth` to <idxbase>, mirroring `mem --meth`
   --compact-occ
             stage the FM-index occurrence checkpoints in the 32-byte
             compact layout (about 3 GB less shared memory on hg38); `mem`
             attaches it with or without --compact-occ. One layout per
-            index: run `shm -d` to restage in the other. BWA3_COMPACT_OCC
+            index: run `shm -d` to restage in another. BWA3_COMPACT_OCC
             does not apply to `shm`. Not with -u, -l, -d or
             --huge-pages (a 1 GB stage holds the default layout)
+  --low-memory
+            stage the `mem --low-memory` layout: the compact layout with
+            paired counts plus the text-sampled suffix array from
+            <idxbase>.tsa16 (about 1.5 GB less again on hg38); fails if
+            that file is missing or stale. `mem` attaches it with or
+            without --low-memory. BWA3_LOW_MEMORY does not apply to
+            `shm`. Not with -u, -l or -d
   -u INT    densify the staged SA sample table to sample-rate shift INT
             (in [0,6]) when it is denser than the on-disk rate. Trades a
             one-time staging cost + extra shared memory for faster SA

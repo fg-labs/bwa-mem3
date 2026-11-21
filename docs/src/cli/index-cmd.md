@@ -171,13 +171,33 @@ Requires `--meth`. Conversion is always regenerated in a unique scratch director
 
 ### `--force` — replace existing index artifacts
 
-Without `--force`, ordinary indexing and `--meth` refuse an existing output artifact before modifying it. This differs from upstream `bwa index`, which overwrites without an overwrite flag. Ordinary indexing checks `<prefix>.{pac,ann,amb,bwt.2bit.64,0123}`, including partial indexes. Even with `--force`, source aliases, hard links, symlinks and directories are refused.
+Without `--force`, ordinary indexing and `--meth` refuse an existing output artifact before modifying it. This differs from upstream `bwa index`, which overwrites without an overwrite flag. Ordinary indexing checks `<prefix>.{pac,ann,amb,bwt.2bit.64,0123,tsa16}`, including partial indexes. Even with `--force`, source aliases, hard links, symlinks and directories are refused.
 
-Ordinary indexing replaces only the files it writes. It leaves `.alt`, `.hdr`, dictionaries and `.meth.*` files alone. An existing `.0123` is rewritten only with `--emit-unpacked-ref`; use a new prefix, or pass that flag when rebuilding for a consumer that reads `.0123`.
+Ordinary indexing replaces only the files it writes, and removes an existing `<prefix>.tsa16` (the text-sampled suffix array of the old index, which would describe another text) once the new index is written; a build that its own checks refuse keeps both. It leaves `.alt`, `.hdr`, dictionaries and `.meth.*` files alone. An existing `.0123` is rewritten only with `--emit-unpacked-ref`; use a new prefix, or pass that flag when rebuilding for a consumer that reads `.0123`.
 
 With `--meth`, known index artifacts and relocated `.alt`/`.hdr` outputs may be replaced; conflicting unrelated metadata is rejected. An `.alt` or `.hdr` already at a relocated prefix is deleted and not replaced when the source FASTA has no matching file, which changes ALT-contig handling or the SAM header; move or remove such files before building. Switching between full and minimal output removes stale `.bwt.2bit.64`, `.0123`, and retained `.meth.fa` artifacts as appropriate.
 
 The memory budget (and, for `--meth`, conversion) is checked before replacement begins. Replacement is **not transactional**: a subsequent index-writing failure may leave a partial or mixed index, including same-length mixtures the load-time checks cannot detect. Rerun with `--force` after fixing the cause. Do not rebuild a prefix while another process is reading or modifying it, and drop any staged copy with `shm -d` before rebuilding. The on-disk format is unchanged; existing bwa-mem2 indexes still load as-is.
+
+### `--low-memory` — also write `<idxbase>.tsa16`
+
+After the build, writes `<idxbase>.tsa16`, the text-sampled suffix array that
+[`mem --low-memory`](mem.md#--low-memory--the-smallest-memory-index-opt-in) needs,
+as [`bwa-mem3 tsa16`](tsa16.md) does for an existing index (2.4 GB on disk for
+hg38), with the same worker count as the build. With `--meth` it writes one for each
+FM-index the build makes that can hold one: `<idxbase>.tsa16` unless `--meth-only`,
+and `<idxbase>.meth.tsa16`. An index where a base occurs 2^32 times or more (any
+human-scale `--meth` seed index), or with more than 2^36 rows, cannot have one: the
+build skips it with a `[W::]` line and still succeeds (`mem --low-memory` is then
+refused for that index). If the sidecar step fails for another reason, the index
+itself is intact; the error names the `bwa-mem3 tsa16` command that builds the file
+alone. Since `tsa16` refuses an index staged in shared memory, and staged indexes are
+known by file name, `--low-memory` is refused before anything is written when an
+index of the output's file name is staged (`bwa-mem3 shm -l`).
+
+A rebuild with `--force` removes an existing `<idxbase>.tsa16` (and, with `--meth`,
+`<idxbase>.meth.tsa16`), so a sidecar of the old reference never survives; without
+`--force` an existing one stops the build like any other index output.
 
 ## Notes / Gotchas
 

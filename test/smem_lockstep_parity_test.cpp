@@ -1000,6 +1000,22 @@ static void count_bwd_shapes(const FMI_search *fmi, const uint8_t *enc, int32_t 
     }
 }
 
+/* The checkpoint-layout legs (test/run_unit_tests.sh runs each): BWA3_COMPACT_OCC=1
+ * selects the compact layout, and BWA3_TEST_PAIRED_COUNTS=1 its paired form over the
+ * row samples (--low-memory's counts, read once per 128 rows), whose lockstep drivers
+ * are separate instantiations. The library reads neither variable on its own. */
+static bool paired_counts_env() {
+    const char *e = getenv("BWA3_TEST_PAIRED_COUNTS");
+    return e != NULL && e[0] == '1';
+}
+static void select_test_layout(FMI_search *f) {
+    f->set_compact_occ(FMI_search::compact_occ_env());
+    if (paired_counts_env()) f->set_paired_counts(true);
+}
+static const char *layout_name(const FMI_search *f) {
+    return f->cp_pair ? "paired" : f->compact_occ() ? "compact" : "default";
+}
+
 int main(int argc, char *argv[]) {
     if (argc != 2) {
         fprintf(stderr, "Usage: %s <bwa-mem3 index prefix>\n", argv[0]);
@@ -1010,10 +1026,10 @@ int main(int argc, char *argv[]) {
             (int)SMEM_LOCKSTEP_N);
 
     FMI_search *fmi = new FMI_search(argv[1]);
-    fmi->set_compact_occ(FMI_search::compact_occ_env());   // the compact-layout test legs
+    select_test_layout(fmi);   // the layout test legs
     fmi->load_index();
-    /* The layout this run loaded, which test/run_unit_tests.sh checks against BWA3_COMPACT_OCC. */
-    fprintf(stderr, "occurrence checkpoint layout: %s\n", fmi->compact_occ() ? "compact" : "default");
+    /* The layout this run loaded, which test/run_unit_tests.sh checks against the variables. */
+    fprintf(stderr, "occurrence checkpoint layout: %s\n", layout_name(fmi));
 
     /* Case 1: two simple reads, start at position 0, minSeedLen 19. */
     {
@@ -1822,10 +1838,10 @@ int main(int argc, char *argv[]) {
              * tagged (run_case checks l >= 0 on both outputs). */
             {
                 FMI_search *fmi_np = new FMI_search(argv[1]);
-                fmi_np->set_compact_occ(FMI_search::compact_occ_env());   // the compact-layout test legs
+                select_test_layout(fmi_np);   // the layout test legs
                 fmi_np->load_index(/*load_pac=*/false);
                 total_cases++;
-                if (fmi_np->compact_occ() == FMI_search::compact_occ_env()) {
+                if (strcmp(layout_name(fmi_np), layout_name(fmi)) == 0) {
                     passed_cases++;
                     fprintf(stderr, "[PASS] Case 18: no-pac index has the requested checkpoint layout\n");
                 } else {

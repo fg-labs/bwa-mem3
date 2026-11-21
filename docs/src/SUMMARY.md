@@ -42,6 +42,7 @@
   - [mem](cli/mem.md)
   - [shm](cli/shm.md)
   - [re-sa](cli/re-sa.md)
+  - [tsa16](cli/tsa16.md)
   - [version](cli/version.md)
 - [Methylation Reference]()
   - [Overview](methylation/overview.md)

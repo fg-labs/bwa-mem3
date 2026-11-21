@@ -701,6 +701,43 @@ build (NEON), and on a 5M-pair hg38 WGS slice (HG00096, paired-end and
 single-end, default layout) on AMD Zen 4 (AVX-512BW and forced AVX2), AMD Zen 3
 (AVX2), Intel Sapphire Rapids (AVX-512BW) and AWS Graviton4 (arm64, NEON).
 
+## `--low-memory` text-sampled suffix array
+
+*Introduced in [PR #846](https://github.com/fg-labs/bwa-mem3/pull/846), with the
+`tsa16` subcommand, `index --low-memory` and `shm --low-memory`.*
+
+**Off by default.** `mem --low-memory` (or `BWA3_LOW_MEMORY=1`) is `--compact-occ`
+plus a text-sampled suffix array: the suffix-array values of the rows whose value is
+a multiple of 16, read from `<idxbase>.tsa16`, in place of the index file's row
+samples, which are then not loaded (on hg38, about 1.8 GB in memory in place of
+about 3.3 GB). The compact checkpoints read their counts once per 128 rows in this
+mode, so the marks that say which rows are sampled take no memory of their own. The
+design contract is **byte-identical alignment records** to the default and the
+`--compact-occ` layouts, with and without `--compat=bwa-mem2`, `@PG` `CL:` excepted,
+when both runs use the same suffix-array sampling (under `--compat=bwa-mem2`, a run
+attached to a denser table staged with `shm -u` can report other coordinates).
+See [`mem` → `--low-memory`](../cli/mem.md#--low-memory--the-smallest-memory-index-opt-in)
+for the scope of the retained macOS arm64 correctness run (NEON runtime, Apple
+clang 21); that fixture-based evidence is not exhaustive validation across inputs,
+hosts or SIMD tiers. It is a memory/runtime trade-off, not a speedup.
+
+`<idxbase>.tsa16` is written by [`bwa-mem3 tsa16`](../cli/tsa16.md) from an existing
+index or by [`index --low-memory`](../cli/index-cmd.md#--low-memory--also-write-idxbasetsa16).
+It is bound to its index (checkpoint fingerprint and a hash of the whole
+`<idxbase>.pac`); `mem --low-memory` exits with an error naming the command that
+builds it when the file is missing, truncated or stale. An index where a base occurs
+2^32 times or more is refused, which includes the `--meth` seed index of a
+human-scale genome, so `mem --meth --low-memory` is not available there.
+
+`BWA3_LOW_MEMORY` follows `BWA3_COMPACT_OCC`'s parsing (first character `1` on,
+`0` leaves the mode off without overriding `--compact-occ` or `BWA3_COMPACT_OCC=1`,
+anything else warned about once and ignored), and `BWA3_LOW_MEMORY=1` takes
+precedence over `--compact-occ` and `BWA3_COMPACT_OCC=1`. Only `mem` reads it. As with `--compact-occ`, the flag and
+the variable choose the layout of a disk load; `mem` attaches a staged index in the
+layout it holds (`shm --low-memory` stages this one), with a `[W::]` line when
+another layout was requested. `shm --huge-pages` is refused with `--low-memory`, as
+with `--compact-occ`.
+
 ## Certified adaptive extension band (default on; `--no-band-cert` to disable)
 
 By default, `bwa-mem3 mem` now runs the banded Smith-Waterman **seed extension**
@@ -844,6 +881,7 @@ Alignment output is unchanged. Details: [`mem` → Read inputs](../cli/mem.md#re
 | `--extend-csub` pruned-competitor `MAPQ` seed | [#269](https://github.com/fg-labs/bwa-mem3/pull/269) | — | fork-only (**forced on under `--fast`**, including `--meth --fast`; opt-in elsewhere, not byte-identical — changes emitted `MAPQ` on both the scalar SE and batched paired-end paths when the cap/gate prunes) |
 | `--huge-pages` 1 GB huge pages for the index | [#405](https://github.com/fg-labs/bwa-mem3/pull/405), [#716](https://github.com/fg-labs/bwa-mem3/pull/716) | — | fork-only (Linux, opt-in, off by default; alignment records byte-identical, `@PG` `CL:` excepted; hg38 WGS (5 M pairs), `-t 16`, warm page cache, x86-64 AVX-512BW and AVX2: ~0.7 % faster on Sapphire Rapids, within noise on two Zen 4 instances (one other measured 0.6-1.1 % slower); see [Measured effect](../user-guide/allocator.md#measured-effect)) |
 | `--compact-occ` / `BWA3_COMPACT_OCC` compact occurrence checkpoints | [#830](https://github.com/fg-labs/bwa-mem3/pull/830), [#831](https://github.com/fg-labs/bwa-mem3/pull/831) | — | fork-only (opt-in, off by default; lossless-layout design contract: unchanged alignment records for the same reads, run settings and suffix-array sampling, `@PG` `CL:` excepted; `shm --compact-occ` stages the compact layout and `mem` attaches a staged index in the layout it holds; see [the contract and validation limits](#--compact-occ-compact-occurrence-checkpoints)) |
+| `--low-memory` / `BWA3_LOW_MEMORY` text-sampled suffix array (`tsa16`, `index --low-memory`, `shm --low-memory`) | [#846](https://github.com/fg-labs/bwa-mem3/pull/846) | — | fork-only (opt-in, off by default; byte-identical alignment records design contract at the same suffix-array sampling, `@PG` `CL:` excepted; needs `<idxbase>.tsa16`, bound to the index; refused for an index where a base occurs 2^32 times or more, such as a human-scale `--meth` seed index; see [the contract and validation limits](#--low-memory-text-sampled-suffix-array)) |
 | Shared-memory huge-page warning (stderr) | [#831](https://github.com/fg-labs/bwa-mem3/pull/831) | — | fork-only (Linux, stderr-only; one `[W::bwa_shm_stage]` or `[W::bwa_shm_attach]` line per process when a staged index is not on huge pages, naming the `/dev/shm` remount (or, under `shmem_enabled` `[force]`, freeing or compacting memory) and the restage; not printed at `-v 1` or lower, for a segment smaller than one huge page, when `shmem_enabled` is `[deny]`, or for a `--huge-pages` stage; exit status and alignment records unchanged) |
 | Transparent huge page fallback warning (stderr) | [#587](https://github.com/fg-labs/bwa-mem3/pull/587) | — | fork-only (Linux, stderr-only; at most one two-line `[W::]` warning per run, suppressed at `-v 1`; alignment records byte-identical, `@PG` `CL:` excepted, on 5M-pair WGS and WES slices (hg38), default and both `--compat` targets, on AWS Graviton 4 (arm64, NEON tier) and AMD Zen 5 (x86-64, AVX-512BW tier); CI's phiX smoke test also compares the records at `-v 3` and `-v 4` on the Linux x86-64 AVX2 row) |
 | Missing read inputs reported before the index load | [#645](https://github.com/fg-labs/bwa-mem3/pull/645) | — | fork-only (confirmed missing paths, `ENOENT`/`ENOTDIR`, retain their message and exit status but fail before the load; other metadata errors defer to open/read after the load; a directory input now gets `fail to open file` before the load instead of the reader's error after it; stdin, producers, URLs and the second input under `-p` remain exempt; alignment output unchanged) |

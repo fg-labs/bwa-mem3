@@ -42,4 +42,5 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 
 int bwa_index(int argc, char *argv[]);
 int main_resa(int argc, char *argv[]);
+int main_tsa16(int argc, char *argv[]);
 #endif

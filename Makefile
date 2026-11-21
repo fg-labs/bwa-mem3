@@ -1566,6 +1566,9 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	d="$$(mktemp -d)" && { BWA_MEM3="$(CURDIR)/bwa-mem3" COMPACT_OCC_SYN_FA="$(CURDIR)/test/fixtures/synthetic_1mb.fa" \
 		COMPACT_OCC_PHIX_FA="$(CURDIR)/test/fixtures/phix.fa" \
 		COMPACT_OCC_WORK_DIR="$$d" ./test/regression/compact_occ_byte_identity.sh; s=$$?; rm -rf "$$d"; exit $$s; }
+	d="$$(mktemp -d)" && { BWA_MEM3="$(CURDIR)/bwa-mem3" LOW_MEMORY_SYN_FA="$(CURDIR)/test/fixtures/synthetic_1mb.fa" \
+		LOW_MEMORY_PHIX_FA="$(CURDIR)/test/fixtures/phix.fa" \
+		LOW_MEMORY_WORK_DIR="$$d" ./test/regression/low_memory_byte_identity.sh; s=$$?; rm -rf "$$d"; exit $$s; }
 	./test/regression/ndebug_gate_lint_selftest.sh
 	./test/regression/ndebug_gate_lint.sh
 	./test/regression/calloc_interpose_flag_lint_selftest.sh
@@ -1847,7 +1850,7 @@ clean: pgo-clean profile-clean lto-clean
 #   - the `SIMD floor:` / `SIMD runtime:` lines (vary by build arch and host
 #     CPU: avx2/avx512bw on x86, neon on arm64).
 # Any future host-dependent line must be added here too.
-DOCS_CLI_SUBCMDS := index mem shm re-sa version
+DOCS_CLI_SUBCMDS := index mem shm re-sa tsa16 version
 
 docs:
 	cd docs && mdbook build

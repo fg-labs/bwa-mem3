@@ -432,10 +432,10 @@ done
 # for: a renamed variable, or a constructor that stopped reading it, would
 # otherwise run every compact leg on the default layout and pass.
 compact_case_lines() { grep -E '^\[(PASS|FAIL|SKIP)\]|cases passed$' || true; }
-# layout_is <output> <default|compact>: the binary loaded that layout
+# layout_is <output> <default|compact|paired>: the binary loaded that layout
 layout_is() { grep -qx "occurrence checkpoint layout: $2" <<< "$1"; }
 for t in smem_lockstep_parity_test bwtseed_lockstep_parity_test seed_jump_table_test; do
-    DEF_OUT="$(cd "$HERE" && env -u BWA3_COMPACT_OCC -u BWA3_BWTSEED_JUMP ./"$t" "$FIXTURES/phix.fa" 2>&1)" \
+    DEF_OUT="$(cd "$HERE" && env -u BWA3_COMPACT_OCC -u BWA3_BWTSEED_JUMP -u BWA3_TEST_PAIRED_COUNTS ./"$t" "$FIXTURES/phix.fa" 2>&1)" \
         || {
             echo "$DEF_OUT"
             fail "$t (default layout): non-zero exit"
@@ -450,7 +450,7 @@ for t in smem_lockstep_parity_test bwtseed_lockstep_parity_test seed_jump_table_
             echo "$DEF_OUT"
             fail "$t (default layout): no case summary to compare the compact layout with"
         }
-    OUT="$(cd "$HERE" && env -u BWA3_BWTSEED_JUMP BWA3_COMPACT_OCC=1 ./"$t" "$FIXTURES/phix.fa" 2>&1)" \
+    OUT="$(cd "$HERE" && env -u BWA3_BWTSEED_JUMP -u BWA3_TEST_PAIRED_COUNTS BWA3_COMPACT_OCC=1 ./"$t" "$FIXTURES/phix.fa" 2>&1)" \
         || {
             echo "$OUT"
             fail "$t (BWA3_COMPACT_OCC=1): non-zero exit"
@@ -465,6 +465,25 @@ for t in smem_lockstep_parity_test bwtseed_lockstep_parity_test seed_jump_table_
             fail "$t (BWA3_COMPACT_OCC=1): case lines differ from the default layout"
         }
     ok "$t (BWA3_COMPACT_OCC=1)"
+    # The paired form of the compact layout (--low-memory's counts over the row
+    # samples): the two lockstep harnesses select it with BWA3_TEST_PAIRED_COUNTS=1,
+    # and its lockstep drivers are separate instantiations.
+    [[ $t == seed_jump_table_test ]] && continue
+    OUT="$(cd "$HERE" && env -u BWA3_BWTSEED_JUMP -u BWA3_COMPACT_OCC BWA3_TEST_PAIRED_COUNTS=1 ./"$t" "$FIXTURES/phix.fa" 2>&1)" \
+        || {
+            echo "$OUT"
+            fail "$t (BWA3_TEST_PAIRED_COUNTS=1): non-zero exit"
+        }
+    layout_is "$OUT" paired || {
+        echo "$OUT"
+        fail "$t (BWA3_TEST_PAIRED_COUNTS=1): did not load the paired checkpoint layout"
+    }
+    [[ "$(printf '%s\n' "$OUT" | compact_case_lines)" == "$DEF" ]] \
+        || {
+            echo "$OUT"
+            fail "$t (BWA3_TEST_PAIRED_COUNTS=1): case lines differ from the default layout"
+        }
+    ok "$t (BWA3_TEST_PAIRED_COUNTS=1)"
 done
 for spec in "backwardext_konly_parity_test:backwardExt_konly PARITY PASS" \
     "backwardext_parity_test:backwardExt PARITY PASS" \

@@ -113,4 +113,35 @@ index --force -p sidecars/ref b.fa
 cmp sidecars/ref.alt keep-alt || fail "ordinary indexing replaced .alt"
 cmp sidecars/ref.hdr keep-hdr || fail "ordinary indexing replaced .hdr"
 echo 'PASS: forced indexing rejects aliases/symlinks/directories and preserves sidecars'
+
+# <prefix>.tsa16 (the --low-memory sidecar, which describes one index's text) is an
+# output too: alone it stops a build without --force; --force removes it once the new
+# index is written; a symlink is refused even with --force; a rebuild refused by the
+# build's own checks (an empty reference) keeps the old index and its sidecar; and the
+# --meth build removes both sidecars under --force.
+mkdir t-alone
+printf 'old sidecar\n' > t-alone/ref.tsa16
+cp t-alone/ref.tsa16 keep-tsa
+reject -p t-alone/ref b.fa
+cmp t-alone/ref.tsa16 keep-tsa || fail "refusal changed .tsa16"
+index --force -p t-alone/ref b.fa
+[[ ! -e t-alone/ref.tsa16 ]] || fail "forced build kept the old .tsa16"
+mkdir t-link
+ln -s "$WORK/b.fa" t-link/ref.tsa16
+if "$BIN" index --force -t 1 -p t-link/ref b.fa > unsafe.out 2> unsafe.err; then fail "accepted a symlinked .tsa16"; fi
+grep -qF 'unsafe output collision' unsafe.err || fail "wrong unsafe-output diagnostic for .tsa16"
+mkdir t-keep
+index --low-memory -p t-keep/ref a.fa
+[[ -s t-keep/ref.tsa16 ]] || fail "index --low-memory wrote no .tsa16"
+cp t-keep/ref.tsa16 keep-tsa
+: > empty.fa
+if "$BIN" index --force -t 1 -p t-keep/ref empty.fa > refused.out 2> refused.err; then fail "indexed an empty reference"; fi
+cmp t-keep/ref.tsa16 keep-tsa || fail "a refused rebuild removed the still-valid .tsa16"
+mkdir t-meth
+cp a.fa t-meth/ref.fa
+index --meth --low-memory t-meth/ref.fa
+[[ -s t-meth/ref.fa.tsa16 && -s t-meth/ref.fa.meth.tsa16 ]] || fail "index --meth --low-memory wrote no sidecars"
+index --meth --force t-meth/ref.fa
+[[ ! -e t-meth/ref.fa.tsa16 && ! -e t-meth/ref.fa.meth.tsa16 ]] || fail "index --meth --force kept an old sidecar"
+echo 'PASS: .tsa16 is a checked output, removed by a committed --force rebuild only'
 echo 'PASS: index_overwrite'
