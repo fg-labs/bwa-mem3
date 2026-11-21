@@ -130,15 +130,22 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * does not depend on it: every read's result is independent of which reads
  * share an item (see kt_item_layout).
  *
- * x86 takes 4 blocks of its 512-read BATCH_SIZE, except AMD Zen 3, which keeps
- * 1 at run time (mem_xbatch_ext in bwamem.cpp): pooling measured slower there
- * on whole-genome reads. arm64, whose blocks are already 1024 reads, keeps 1. */
+ * x86 takes 4 blocks of its 512-read BATCH_SIZE. AMD Zen 3 keeps 1 at run
+ * time (mem_xbatch_ext in bwamem.cpp) except for paired-end reads against a
+ * reference shorter than XBATCH_EXT_ZEN3_PE_MAX_LPAC: there pooling measured
+ * 3% faster on chr21, while on hg38 it cost wall time (1.5% single-end, about
+ * 0.25% paired-end). arm64, whose blocks are already 1024 reads, keeps 1. */
 #ifndef XBATCH_EXT_DEFAULT
 #if defined(APPLE_SILICON) || defined(__aarch64__) || defined(__ARM_NEON)
 #define XBATCH_EXT_DEFAULT 1
 #else
 #define XBATCH_EXT_DEFAULT 4
 #endif
+#endif
+/* Zen 3 pools paired-end extension only below this reference length in bases
+ * (bntseq_t::l_pac), see XBATCH_EXT_DEFAULT above. */
+#ifndef XBATCH_EXT_ZEN3_PE_MAX_LPAC
+#define XBATCH_EXT_ZEN3_PE_MAX_LPAC 1000000000LL
 #endif
 /* Within an align work item of several blocks the extension runs in rounds of
  * consecutive whole blocks, and a round closes at a block boundary once its

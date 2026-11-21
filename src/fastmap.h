@@ -214,6 +214,11 @@ int main_mem(int argc, char *argv[]);
 //     (as bwa-mem3 did before these buffers were shrunk) now runs off the end
 //     of the allocation and corrupts other threads' windows.
 void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads);
+// worker_alloc for a reference of `l_pac` bases (bntseq_t::l_pac; 0 if
+// unknown, which is what worker_alloc passes). The extension pooling default
+// depends on it on AMD Zen 3 (XBATCH_EXT_DEFAULT in macro.h).
+void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads,
+                      int64_t l_pac);
 
 // Release all per-worker scratch buffers previously allocated by
 // worker_alloc. `nthreads` must match the value passed to the paired

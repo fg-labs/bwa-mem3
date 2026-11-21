@@ -170,6 +170,16 @@ void mark_item(void *data, int st, int len, int tid)
 
 } // namespace
 
+TEST_CASE("xbatch: Zen 3 pools paired-end extension on small references only"
+          * doctest::test_suite("unit/kt_for")) {
+    CHECK_FALSE(mem_xbatch_zen3_one_block(1, 46709983LL));                    // chr21 pairs pool
+    CHECK_FALSE(mem_xbatch_zen3_one_block(1, XBATCH_EXT_ZEN3_PE_MAX_LPAC - 1));
+    CHECK(mem_xbatch_zen3_one_block(1, XBATCH_EXT_ZEN3_PE_MAX_LPAC));
+    CHECK(mem_xbatch_zen3_one_block(1, 3099922541LL));                        // hg38
+    CHECK(mem_xbatch_zen3_one_block(1, 0));                                   // unknown reference
+    CHECK(mem_xbatch_zen3_one_block(0, 46709983LL));                          // single-end
+}
+
 TEST_CASE("kt_for: every read is handed to exactly one callback, in legal items"
           * doctest::test_suite("unit/kt_for")) {
     worker_t *w = (worker_t *) calloc(1, sizeof(worker_t));
