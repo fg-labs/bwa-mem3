@@ -642,7 +642,10 @@ enum ChainStat {
     CHS_P3_READS,          /* reads whose Pass 3 started on the kept-set index */
     CHS_P3_FALLBACK_READS, /* ... and fell back to the original scan mid-read */
     CHS_P3_BUCKET_WALKS,   /* index queries answered by walking hash buckets */
-    CHS_P3_LINEAR_SCANS,   /* index queries answered by scanning every member */
+    CHS_P3_LINEAR_SCANS,   /* index queries answered by scanning every member: the
+                            * candidate range spans too many buckets */
+    CHS_P3_SMALL_SCANS,    /* ... over a narrower range, because the set was too small
+                            * to have been hashed (P3KeptIndex::SMALL_N) */
     CHS_P3_HEAD_DUPS,      /* buckets skipped because their head slot was walked */
     CHS_FLAT_READS,        /* reads chained entirely on the flat index */
     CHS_FLAT_DECLINED_TIE, /* reads the flat index handed to the kbtree: equal key */
@@ -671,7 +674,7 @@ static struct ChainStatsDumper {
     ~ChainStatsDumper() {
         if (!chain_stats_on()) return;
         fprintf(stderr, "[chain-stats] p3_reads=%llu p3_fallback_reads=%llu p3_bucket_walks=%llu "
-                "p3_linear_scans=%llu p3_head_dups=%llu flat_reads=%llu flat_declined_tie=%llu "
+                "p3_linear_scans=%llu p3_small_scans=%llu p3_head_dups=%llu flat_reads=%llu flat_declined_tie=%llu "
                 "flat_declined_cap=%llu contained_deferred=%llu contained_purged=%llu "
                 "contained_extended=%llu staged_deferred=%llu staged_purged=%llu staged_late=%llu "
                 "staged_batches=%llu staged_full_reads=%llu staged_hash_chains=%llu flat_cap=%d\n",
@@ -679,6 +682,7 @@ static struct ChainStatsDumper {
                 (unsigned long long)g_chain_stats[CHS_P3_FALLBACK_READS].load(),
                 (unsigned long long)g_chain_stats[CHS_P3_BUCKET_WALKS].load(),
                 (unsigned long long)g_chain_stats[CHS_P3_LINEAR_SCANS].load(),
+                (unsigned long long)g_chain_stats[CHS_P3_SMALL_SCANS].load(),
                 (unsigned long long)g_chain_stats[CHS_P3_HEAD_DUPS].load(),
                 (unsigned long long)g_chain_stats[CHS_FLAT_READS].load(),
                 (unsigned long long)g_chain_stats[CHS_FLAT_DECLINED_TIE].load(),
@@ -8241,35 +8245,54 @@ static inline void chain_ext_window_bind(ChainExtWindow &win, const mem_chain_t 
  * forces rb >= E - maxspan, so only the buckets covering [E - maxspan, S] are
  * walked. Bucket collisions only add candidates (the box test rejects them).
  * If that range spans many buckets (very long alignments) the compact `recs`
- * array is scanned instead. Boxes are copied at insertion; the alnreg fields
- * they mirror are never written again during the sweep (see above). */
+ * array is scanned instead. Most reads keep only a handful of members, so the
+ * buckets are built lazily: below SMALL_N members `recs` is always scanned and
+ * no head is written (nor cleared for the next read); the member that brings
+ * the set to SMALL_N chains all of them in. Boxes are copied at insertion; the
+ * alnreg fields they mirror are never written again during the sweep (see
+ * above). */
 struct P3KeptReg { int64_t rb, re; int32_t qb, qe; int32_t slot, next; };
 
 struct P3KeptIndex {
     static constexpr int HBITS = 12;                 /* 4096 bucket heads */
     static constexpr int P3_BUCKET_SHIFT = 10;       /* 1 kb of reference per bucket */
     static constexpr int64_t MAX_BUCKET_WALK = 32;   /* else scan recs linearly */
+    static constexpr size_t SMALL_N = 8;             /* fewer members: scan, no buckets */
     std::vector<P3KeptReg> recs;
     std::vector<int32_t> head;
     int64_t maxspan = 0;
+    bool hashed = false;                             /* recs are chained into head */
 
     static inline uint32_t hslot(int64_t bucket) {
         return (uint32_t)(((uint64_t)bucket * 0x9E3779B97F4A7C15ULL) >> (64 - HBITS));
     }
+    /* Chain recs[i] into its bucket. */
+    inline void link(size_t i) {
+        const uint32_t h = hslot(recs[i].rb >> P3_BUCKET_SHIFT);
+        recs[i].next = head[h];
+        head[h] = (int32_t)i;
+    }
     /* Empty the index for the next read: only the heads this read touched. */
     inline void clear() {
-        if (head.empty()) head.assign((size_t)1 << HBITS, -1);
-        for (const P3KeptReg &r : recs) head[hslot(r.rb >> P3_BUCKET_SHIFT)] = -1;
+        if (hashed) {
+            for (const P3KeptReg &r : recs) head[hslot(r.rb >> P3_BUCKET_SHIFT)] = -1;
+            hashed = false;
+        }
         recs.clear();
         maxspan = 0;
     }
     inline void insert(const mem_alnreg_t *p, int slot) {
-        const uint32_t h = hslot(p->rb >> P3_BUCKET_SHIFT);
-        const P3KeptReg r = { p->rb, p->re, p->qb, p->qe, (int32_t)slot, head[h] };
+        const P3KeptReg r = { p->rb, p->re, p->qb, p->qe, (int32_t)slot, -1 };
         const int64_t span = r.re - r.rb;
         if (recs.empty() || span > maxspan) maxspan = span;
-        head[h] = (int32_t)recs.size();
         recs.push_back(r);
+        if (hashed) {
+            link(recs.size() - 1);
+        } else if (recs.size() == SMALL_N) {
+            if (head.empty()) head.assign((size_t)1 << HBITS, -1);
+            for (size_t i = 0; i < SMALL_N; ++i) link(i);
+            hashed = true;
+        }
     }
     /* true iff some member satisfies pe18_seed_in_container(s, member) == CONTAINED */
     inline bool contains(const mem_seed_t *s, const mem_alnreg_t *av_a,
@@ -8285,8 +8308,8 @@ struct P3KeptIndex {
                    pe18_seed_in_container(s, &av_a[r.slot], l_query, opt) == PE18_CONTAINED;
         };
         const int64_t b_lo = lo >> P3_BUCKET_SHIFT, b_hi = S >> P3_BUCKET_SHIFT;
-        if (b_hi - b_lo >= MAX_BUCKET_WALK) {
-            chain_stat(CHS_P3_LINEAR_SCANS);
+        if (!hashed || b_hi - b_lo >= MAX_BUCKET_WALK) {
+            chain_stat(b_hi - b_lo >= MAX_BUCKET_WALK ? CHS_P3_LINEAR_SCANS : CHS_P3_SMALL_SCANS);
             for (size_t t = 0, n = recs.size(); t < n; ++t) if (hit(R[t])) return true;
             return false;
         }
