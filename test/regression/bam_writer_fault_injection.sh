@@ -14,13 +14,18 @@
 #      close's fdatasync.
 #   2. EIO from fdatasync: exit non-zero with the writer's error, from the
 #      periodic sync (--bam=0) and from close's (--bam=0 with the periodic sync
-#      off, BWA_MEM3_BAM_PERIODIC_SYNC=0). The same with the multithreaded
-#      writer (--bam=1, default pool).
+#      off, BWA_MEM3_BAM_PERIODIC_SYNC=0), and under --meth --bam=0 ("failed
+#      to write the --meth output"). The same with the multithreaded writer
+#      (--bam=1, default pool).
 #   3. -o /dev/full and stdout to /dev/full (ENOSPC on a non-file output):
 #      exit non-zero.
 #   4. A real ENOSPC on a regular file: a size-capped tmpfs (100 MiB) mounted
 #      in a user namespace. SKIP: where unprivileged user namespaces are not
 #      available.
+#   5. --meth SAM text (-o and stdout) is never synced, like plain SAM: exit 0
+#      with no fdatasync or fsync call on the output, even with every sync set
+#      to fail. Its write errors still fail the run: -o /dev/full and stdout to
+#      /dev/full exit non-zero.
 #
 # The reads are generated here: exact 250 bp substrings of phiX, ~165 MB of
 # --bam=0 output, more than the tmpfs cap; and, for the periodic-sync legs,
@@ -229,6 +234,8 @@ fi
 # --- 2. sync errors are fatal --------------------------------------------------
 inject o BWA_FI_SYNC_FAIL=EIO -- --bam=0
 expect_failure "EIO from the periodic fdatasync" "failed to write BAM record|close returned non-zero"
+inject o BWA_FI_SYNC_FAIL=EIO -- --meth --bam=0
+expect_failure "EIO from fdatasync under --meth" "failed to (write|write or close) the --meth output"
 inject o BWA_FI_SYNC_FAIL=EIO BWA_MEM3_BAM_PERIODIC_SYNC=0 -- --bam=0
 expect_failure "EIO from close's fdatasync" "close returned non-zero"
 if [[ "$(tail -n 1 "$log")" != "sync -1 5" ]]; then
@@ -279,6 +286,34 @@ else
     expect_failure "ENOSPC on a size-capped tmpfs" "failed to write BAM record|close returned non-zero"
 fi
 
+# --- 5. --meth SAM text: no forced sync, write errors still fatal ---------------
+for where in o s; do
+    inject "$where" BWA_FI_SYNC_FAIL=EIO -- --meth
+    if [[ "$rc" -ne 0 ]]; then
+        fail "--meth SAM ($where): exited $rc"
+        show "$w/err"
+    elif [[ ! -s "$out" ]] || ! grep -q '^r1' "$out"; then
+        fail "--meth SAM ($where): output is empty or has no records"
+    elif [[ "$(syncs)" -ne 0 ]]; then
+        fail "--meth SAM ($where): the output was synced"
+        sed 's/^/        /' "$log" | tail -n 5
+    else
+        echo "  ok: --meth SAM ($where): never synced"
+    fi
+done
+if [[ -w /dev/full ]]; then
+    rc=0
+    timeout 600 "$BWA_MEM3" mem -t "$threads" --meth -o /dev/full "$ref" "$w/reads.fq" \
+        > /dev/null 2> "$w/err" || rc=$?
+    expect_failure "--meth SAM -o /dev/full" "failed to (open or )?write.*No space left"
+    rc=0
+    timeout 600 "$BWA_MEM3" mem -t "$threads" --meth "$ref" "$w/reads.fq" \
+        > /dev/full 2> "$w/err" || rc=$?
+    expect_failure "--meth SAM stdout to /dev/full" "failed to (open or )?write.*No space left"
+else
+    skip "--meth SAM: /dev/full is not writable"
+fi
+
 finished=1
 if [[ "$fails" -ne 0 ]]; then
     echo "FAIL: BAM writer fault injection ($fails failure(s), $skips skipped)"
@@ -287,5 +322,5 @@ fi
 if [[ "$skips" -ne 0 ]]; then
     echo "PASS: BAM writer fault injection ($skips check(s) skipped; see SKIP: above)"
 else
-    echo "PASS: --bam write and sync failures fail the run"
+    echo "PASS: --bam write and sync failures fail the run; --meth SAM is never synced and its write errors fail the run"
 fi

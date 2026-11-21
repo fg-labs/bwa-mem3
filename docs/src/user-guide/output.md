@@ -21,7 +21,7 @@ value, so it differs between a serial and an explicit-thread invocation). Overri
 with `--bam-threads N` (and `--bam-threads 0` to force the old single-threaded
 deflate).
 
-When `-o` names a regular file, htslib fdatasync()s it as the writer closes. The
+BAM output is synced: when `-o` names a regular file, htslib fdatasync()s it as the writer closes. The
 multithreaded writer spreads those syncs through the run on its own; the
 single-threaded one (the default at `--bam=0`, and at any level with
 `--bam-threads 0`) now does the same.
@@ -30,6 +30,14 @@ of output from the write step, so the run
 does not end with the whole file being flushed to disk while every compute thread
 waits. The output bytes are unchanged, and writing to a pipe (`-o -`) never syncs.
 `BWA_MEM3_BAM_PERIODIC_SYNC=0` turns the periodic sync off, for A/B timing.
+
+SAM output, with or without `--meth`, is not fsynced, as with bwa and bwa-mem2:
+bwa-mem3 writes it to the operating system and exits, and the system writes it
+to disk afterwards. Every write is checked: a write, flush or close that fails
+(for example a full disk) prints an error and the run exits non-zero. An error
+the system hits after bwa-mem3 has exited, while writing its cache back to disk,
+is not seen by bwa-mem3; run `sync` (or `sync -f out.sam`) after the run if you
+need the file on disk before the next step.
 
 ```bash
 # SAM (default)

@@ -2328,7 +2328,8 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                     for (int j = 0; j < total; ++j) {
 #ifndef DISABLE_OUTPUT
                         if (meth_bam_writer_write(out_meth_bw, group[j]) < 0)
-                            err_fatal(__func__, "failed to write meth BAM record");
+                            err_fatal(__func__, "failed to write the --meth output: %s",
+                                      errno ? strerror(errno) : "write error");
 #endif
                         bam_writer_free(group[j]);
                     }
@@ -5721,6 +5722,7 @@ int main_mem(int argc, char *argv[])
          * the writer enriches each @SQ with its M5/UR tags and forwards
          * @CO/@PG/@RG provenance, except an @RG/@PG that hdr_line redeclares
          * by ID. */
+        errno = 0;
         g_meth_bam_writer = meth_bam_writer_open(meth_out_path, aux.meth_orig_bns,
                                                  bwa_pg, NULL,
                                                  hdr_line, meth_orig_hdr_lines,
@@ -5734,8 +5736,10 @@ int main_mem(int argc, char *argv[])
             meth_bam_writer_set_text_buffer(g_meth_bam_writer, mem_sam_out_buffer_bytes());
 #endif
         if (g_meth_bam_writer == NULL) {
-            fprintf(stderr, "ERROR: meth: failed to open %s writer for '%s'\n",
-                    opt->bam_mode ? "BAM" : "SAM", meth_out_path);
+            /* Opening also writes the header, so a full disk fails here on a small run. */
+            fprintf(stderr, "ERROR: meth: failed to open or write the %s output '%s': %s\n",
+                    opt->bam_mode ? "BAM" : "SAM", meth_out_path,
+                    errno ? strerror(errno) : "unknown error");
             g_meth_orig_pac = NULL;
             mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
@@ -5893,9 +5897,11 @@ int main_mem(int argc, char *argv[])
         exit_code = 1;
     }
     if (meth_mode_local && g_meth_bam_writer != NULL) {
-        int rc = meth_bam_writer_close(g_meth_bam_writer);
-        if (rc != 0) {
-            fprintf(stderr, "[meth] ERROR: BAM writer close rc=%d\n", rc);
+        /* The last buffered records leave here, so a failure is a failed write. */
+        errno = 0;
+        if (meth_bam_writer_close(g_meth_bam_writer) != 0) {
+            fprintf(stderr, "ERROR: failed to write or close the --meth output: %s\n",
+                    errno ? strerror(errno) : "write error");
             exit_code = 1;
         }
         g_meth_bam_writer = NULL;

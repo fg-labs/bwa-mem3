@@ -10,6 +10,7 @@
 #include "bam_writer.h"
 #include "cigar_util.h"
 #include "hts_periodic_sync.h"
+#include "hfile_internal.h" /* struct hFILE_backend, for meth_text_drop_sync */
 #include "meth_xm.h"
 #include "version.h"
 
@@ -148,6 +149,38 @@ static int meth_append_passthrough_records(const char *hdr_text, const char *use
     return 0;
 }
 
+/* Write `--meth` SAM text like the plain SAM path: without a forced sync.
+ *
+ * htslib's descriptor backend makes hflush() call fdatasync(), and both
+ * sam_hdr_write() and hclose() hflush() a text output, so the whole SAM file
+ * was synced to disk after the last record while every compute thread waited
+ * (16-20 s for 2.7 GB on a ~130 MB/s volume). Plain SAM text (stdio), bwa and
+ * bwa-mem2 never sync. This gives the hFILE a copy of its backend without a
+ * flush hook, so hflush() only writes out what htslib has buffered.
+ *
+ * Write errors still fail the run: a failed write(2) makes sam_write1() return
+ * -1, and a failed final write or close(2) makes hts_close() return -1. What is
+ * no longer reported is an error the kernel hits writing the page cache back to
+ * disk after the process has exited, as for plain SAM output.
+ *
+ * Only for the descriptor backend, which hopen() picks for "-" and for any
+ * path without a ':' (no URL scheme); a remote backend's flush is what sends
+ * the data, so a "scheme:" path keeps htslib's. */
+static void meth_text_drop_sync(htsFile *fp, const char *path)
+{
+    if (fp == NULL || fp->is_bgzf || fp->fp.hfile == NULL) return;
+    if (strcmp(path, "-") != 0 && strchr(path, ':') != NULL) return;
+    hFILE *hf = fp->fp.hfile;
+    /* Every descriptor hFILE shares htslib's one static fd backend, so one
+     * copy serves every writer. */
+    static const struct hFILE_backend nosync = [hf] {
+        struct hFILE_backend b = *hf->backend;
+        b.flush = NULL;
+        return b;
+    }();
+    hf->backend = &nosync;
+}
+
 meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                                         const bntseq_t *bns,
                                         const char *bwa_pg,
@@ -182,6 +215,7 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
     w->fp = hts_open(path_or_dash, mode);
     if (w->fp == NULL) { free(primary_hdr); free(w); return NULL; }
     hts_periodic_sync_init(&w->sync);
+    if (!bam) meth_text_drop_sync(w->fp, path_or_dash);
     /* BGZF compression thread pool (BAM container only; the text path does not
      * deflate). Ordered tpool -> byte-identical compressed stream vs serial.
      * Non-fatal if it fails; the writer stays serial, but warn so the user
