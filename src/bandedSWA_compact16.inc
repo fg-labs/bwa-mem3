@@ -364,7 +364,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 cmpim = _mm_or_si128(cmpim, _mm_cmpgt_epi16(head128, tail128));
                 exit0 = _mm_blendv_epi16(exit0, zero128, cmpim);
             }
-            /* the score pre-pass for [beg, end) */
+            /* the score pre-pass for [beg, end); the symmetric matrix (!CPG && !gen_mat) scores
+             * in the cell instead (C16_SBT_SYM), which saves the pre-pass loop and a store and a
+             * load per column: the same expression on the same inputs */
+            const bool sbt_inline = !CPG && !gen_mat;
             if (CPG) {
                 const __m128i cpgref128 = _mm_set1_epi16(this->cpg_ref_code_);
                 const __m128i cpgread128 = _mm_set1_epi16(this->cpg_read_);
@@ -378,13 +381,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     BSW_CPG_OVERRIDE16_128(s2, rowcpg, sbt11, cpgval128, cpgread128);
                     _mm_store_si128((__m128i *)(sbt_row + jp * SIMD_WIDTH16), sbt11);
                 }
-            } else if (!gen_mat) {
-                for (int jp = beg; jp < end; jp++) {
-                    __m128i s2 = _mm_load_si128((const __m128i *)(seq2SoA + jp * SIMD_WIDTH16));
-                    __m128i sbt11;
-                    SBT_PREPASS16_SYM(s10, s2, sbt11, mismatch128, match128, w_ambig_128, ff128);
-                    _mm_store_si128((__m128i *)(sbt_row + jp * SIMD_WIDTH16), sbt11);
-                }
+            } else if (sbt_inline) {
+                /* scored in the cell */
             } else if (fc.rank1) {
                 const __m128i frref128 = _mm_set1_epi16(fc.ref), frread128 = _mm_set1_epi16(fc.read);
                 __m128i alt10 = _mm_blendv_epi16(s10, frread128, _mm_cmpeq_epi16(s10, frref128));
@@ -404,10 +402,15 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     _mm_store_si128((__m128i *)(sbt_row + jp * SIMD_WIDTH16), sbt11);
                 }
             }
-#define C16_CELL(QCAP) \
+#define C16_SBT_BUF(S) __m128i S = _mm_load_si128((__m128i *)(sbt_row + j * SIMD_WIDTH16));
+#define C16_SBT_SYM(S) \
+                __m128i S; \
+                { __m128i s2_ = _mm_load_si128((const __m128i *)(seq2SoA + j * SIMD_WIDTH16)); \
+                  SBT_PREPASS16_SYM(s10, s2_, S, mismatch128, match128, w_ambig_128, ff128); }
+#define C16_CELL(QCAP, SBT) \
             { \
                 __m128i f11, f21; \
-                __m128i sbt11 = _mm_load_si128((__m128i *)(sbt_row + j * SIMD_WIDTH16)); \
+                SBT(sbt11) \
                 h00 = _mm_load_si128((__m128i *)(H_h + j * SIMD_WIDTH16)); \
                 f11 = _mm_load_si128((__m128i *)(F + j * SIMD_WIDTH16)); \
                 __m128i pj128 = j128; \
@@ -439,10 +442,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
              * every lane) can differ: it can only grow, and no lane's result depends on it (lane
              * independence). The all-zero-row exit can then be skipped for a row whose live lanes
              * are all zero, which clears their exit0 without changing a field all the same. */
-#define C16_CELL_FAST(QCAP) \
+#define C16_CELL_FAST(QCAP, SBT) \
             { \
                 __m128i f11, f21; \
-                __m128i sbt11 = _mm_load_si128((__m128i *)(sbt_row + j * SIMD_WIDTH16)); \
+                SBT(sbt11) \
                 h00 = _mm_load_si128((__m128i *)(H_h + j * SIMD_WIDTH16)); \
                 f11 = _mm_load_si128((__m128i *)(F + j * SIMD_WIDTH16)); \
                 j128 = _mm_add_epi16(j128, one128); \
@@ -466,17 +469,23 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 fast_lo = std::min(std::max(fast_lo, beg), end);
                 fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
-#define C16_SEG(LO, HI, CELL) \
+#define C16_SEG(LO, HI, CELL, SBT) \
                 { const int m_ = jq_ < (LO) ? (LO) : (jq_ > (HI) ? (HI) : jq_); \
-                  for (j = (LO); j < m_; j++) CELL(0) \
-                  for (j = m_; j < (HI); j++) CELL(1) }
-                C16_SEG(beg, fast_lo, C16_CELL)
-                C16_SEG(fast_lo, fast_hi, C16_CELL_FAST)
-                C16_SEG(fast_hi, end, C16_CELL)
+                  for (j = (LO); j < m_; j++) CELL(0, SBT) \
+                  for (j = m_; j < (HI); j++) CELL(1, SBT) }
+#define C16_RUN(SBT) \
+                C16_SEG(beg, fast_lo, C16_CELL, SBT) \
+                C16_SEG(fast_lo, fast_hi, C16_CELL_FAST, SBT) \
+                C16_SEG(fast_hi, end, C16_CELL, SBT)
+                if (sbt_inline) { C16_RUN(C16_SBT_SYM) }
+                else            { C16_RUN(C16_SBT_BUF) }
+#undef C16_RUN
 #undef C16_SEG
             }
 #undef C16_CELL_FAST
 #undef C16_CELL
+#undef C16_SBT_SYM
+#undef C16_SBT_BUF
             {
                 __m128i cmp1 = _mm_or_si128(_mm_cmpgt_epi16(head128, j128), _mm_cmpgt_epi16(j128, tail128));
                 h10 = _mm_andnot_si128(cmp1, h10);
