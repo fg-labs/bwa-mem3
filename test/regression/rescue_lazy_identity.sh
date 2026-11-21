@@ -3,14 +3,21 @@
 #
 # Lazy rescue score2 (BWA3_RESCUE_LAZY, default on) must leave the output
 # byte-identical to computing score2 eagerly (BWA3_RESCUE_LAZY=0), and must be
-# off under --alt-project and --meth, the two modes mem_pe_lazy_on excludes:
+# off under --meth and under the --alt-project developer trace, the two modes
+# mem_pe_lazy_on excludes:
 #
 #   default PE         -> lazy on where pass-0 banding runs; the stats must show
 #                         rescued regions inserted with score2 pending, or the
 #                         identity would be vacuous
-#   --alt-project      -> lazy off: no pending score2, output identical to
-#                         BWA3_RESCUE_LAZY=0 (the ALT lift reads the regions
-#                         between rescue and emit)
+#   --alt-project      -> lazy on, in keep-alt and in primary mode (the lift
+#                         runs before rescue and reads no csub); the stats must
+#                         show score2 pending. The primary leg also compares the
+#                         demoted-end count on stderr, which a redone pair must
+#                         not count twice
+#   --alt-project with BWAMEM3_ALT_PROJECT_TRACE
+#                      -> lazy off: no pending score2, output identical to
+#                         BWA3_RESCUE_LAZY=0 (the trace prints raw csub values
+#                         and would trace a redone pair twice)
 #   -u on an ALT index -> lazy on, without --alt-project: every XB entry prints
 #                         its hit's MAPQ, which for a non-ALT hit listed under an
 #                         ALT record reads its csub, so a pending score2 there
@@ -27,7 +34,7 @@
 #                         conversion matrix the parent was banded under, and
 #                         aborts on the mismatch
 #
-# The two lazy legs that leave score2 pending (default PE, -u) also run with
+# The lazy legs that leave score2 pending (default PE, both --alt-project, -u) also run with
 # BWA3_RESCUE_LAZY_SCALAR=0 (every flush of pending score2 jobs through the
 # batched kernel) and at a value above any flush size (every flush one job at a
 # time through the scalar kernel); both must equal the eager output, and each
@@ -234,11 +241,16 @@ total=0
 total_batched=0
 total_scalar=0
 for t in 1 4; do
-    for mode in plain alt altxb meth methband; do
+    for mode in plain alt altpri alttrace altxb meth methband; do
         LEG_ENV=()
         case "$mode" in
             plain) idx=ref.fa f1=r1.fq f2=r2.fq opts=() ;;
             alt) idx=ref.fa f1=r1.fq f2=r2.fq opts=(--alt-project keep-alt) ;;
+            altpri) idx=ref.fa f1=r1.fq f2=r2.fq opts=(--alt-project primary) ;;
+            alttrace)
+                idx=ref.fa f1=r1.fq f2=r2.fq opts=(--alt-project keep-alt)
+                LEG_ENV=(BWAMEM3_ALT_PROJECT_TRACE=r1)
+                ;;
             altxb) idx=xb.fa f1=x1.fq f2=x2.fq opts=(-u -P -T 80) ;;
             meth) idx=mref.fa f1=m1.fq f2=m2.fq opts=(--meth) ;;
             methband)
@@ -259,10 +271,22 @@ for t in 1 4; do
         [ "$pe" -eq 0 ] || fail "BWA3_RESCUE_LAZY=0 left score2 pending ($tag: lazy_pending=$pe)"
         case "$mode" in
             plain) total=$((total + pl)) ;;
-            alt)
+            alt | altpri)
                 grep -q "alt-project: 1 ALT contigs" "lazy.$tag.err" \
                     || fail "--alt-project did not load the lift table ($tag)"
-                [ "$pl" -eq 0 ] || fail "lazy score2 ran under --alt-project ($tag: lazy_pending=$pl)"
+                [ "$expect_lazy" -eq 0 ] || [ "$pl" -gt 0 ] \
+                    || fail "no score2 left pending under --alt-project ($tag): the identity is vacuous"
+                total=$((total + pl))
+                if [ "$mode" = altpri ]; then
+                    dl="$(grep 'alt-project primary:' "lazy.$tag.err" || true)"
+                    de="$(grep 'alt-project primary:' "eager.$tag.err" || true)"
+                    [ -n "$de" ] && [ "$dl" = "$de" ] \
+                        || fail "--alt-project primary demoted-end count differs ($tag): lazy '$dl', eager '$de'"
+                fi
+                ;;
+            alttrace)
+                grep -q '^\[alt-project-trace\]' "lazy.$tag.err" || fail "the ALT trace printed nothing ($tag)"
+                [ "$pl" -eq 0 ] || fail "lazy score2 ran under the --alt-project trace ($tag: lazy_pending=$pl)"
                 ;;
             altxb)
                 # Non-vacuity: the rescued non-ALT hits reach XB with the MAPQ
@@ -276,7 +300,7 @@ for t in 1 4; do
         esac
         echo "PASS: lazy == eager score2 ($tag); lazy_pending=$pl"
         case "$mode" in
-            plain | altxb)
+            plain | alt | altpri | altxb)
                 for v in 0 1000000000; do
                     run_leg "lazy$v.$tag" "$t" "$idx" "$f1" "$f2" "BWA3_RESCUE_LAZY_SCALAR=$v" "${opts[@]+"${opts[@]}"}"
                     if ! cmp -s "eager.$tag.sam" "lazy$v.$tag.sam"; then
@@ -293,8 +317,8 @@ for t in 1 4; do
     done
 done
 if [ "$expect_lazy" -eq 1 ]; then
-    [ "$total" -gt 0 ] || fail "no rescued region was left with score2 pending in the default legs -- the identity is vacuous"
-    echo "PASS: default legs left $total rescued score2 values pending"
+    [ "$total" -gt 0 ] || fail "no rescued region was left with score2 pending in the default and --alt-project legs -- the identity is vacuous"
+    echo "PASS: default and --alt-project legs left $total rescued score2 values pending"
     [ "$total_batched" -gt 0 ] && [ "$total_scalar" -gt 0 ] \
         || fail "the BWA3_RESCUE_LAZY_SCALAR legs computed no pending score2 (batched $total_batched, scalar $total_scalar) -- their identity is vacuous"
     echo "PASS: pending score2 values computed: $total_batched through the batched kernel, $total_scalar through the scalar kernel"

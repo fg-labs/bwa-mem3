@@ -135,6 +135,8 @@ int alt_lift_interval(const alt_lift_t *l, int rid, int64_t s, int64_t e, alt_li
 #ifdef __cplusplus
 struct mem_opt_t;
 struct mem_alnreg_t;
+/* Whether BWAMEM3_ALT_PROJECT_TRACE names any read (the developer trace is on). */
+bool mem_alt_trace_on(void);
 /* Bounded developer diagnostics after rescue/primary marking and pair selection.
  * Each call has its own 64-invocation budget, separate from projection tracing. */
 void mem_alt_trace_pair(const bntseq_t *bns, const char *stage,

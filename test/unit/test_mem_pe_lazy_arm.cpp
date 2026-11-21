@@ -7,6 +7,7 @@
 
 #include "doctest/doctest.h"
 
+#include "alt_lift.h"
 #include "bwamem.h"
 
 #include <cstdlib>
@@ -57,17 +58,49 @@ TEST_CASE("mem_pe_lazy_begin: a thread is armed only inside a begun chunk")
     CHECK_FALSE(mem_pe_lazy_armed());
 }
 
-TEST_CASE("mem_pe_lazy_begin: --meth and --alt-project never arm")
+TEST_CASE("mem_pe_lazy_begin: --meth never arms")
 {
-    for (int mode = 0; mode < 2; ++mode) {
-        CAPTURE(mode);
-        Opt opt;
-        if (mode == 0) opt.o->meth_mode = 1;
-        else opt.o->alt_lift = reinterpret_cast<const struct alt_lift_t *>(&opt);   // only tested for NULL
-        CHECK_FALSE(mem_pe_lazy_on(opt.o));
-        CHECK(mem_pe_lazy_begin(opt.o) == NULL);
-        CHECK_FALSE(mem_pe_lazy_armed());
+    Opt opt;
+    opt.o->meth_mode = 1;
+    CHECK_FALSE(mem_pe_lazy_on(opt.o));
+    CHECK(mem_pe_lazy_begin(opt.o) == NULL);
+    CHECK_FALSE(mem_pe_lazy_armed());
+}
+
+// The trace-on branch needs BWAMEM3_ALT_PROJECT_TRACE set before the process first reads it (a
+// cached static), so the alttrace leg of rescue_lazy_identity.sh covers it; this case runs with
+// the trace off, as the unit binary always does.
+TEST_CASE("mem_pe_lazy_begin: --alt-project arms lazy with its developer trace off")
+{
+    Opt plain;
+    if (!mem_pe_lazy_on(plain.o)) {
+        MESSAGE("skipped: lazy score2 is off in this environment (BWA3_RESCUE_LAZY=0)");
+        return;
     }
+    if (mem_alt_trace_on()) {
+        MESSAGE("skipped: BWAMEM3_ALT_PROJECT_TRACE is set, which keeps --alt-project eager");
+        return;
+    }
+    Opt opt;
+    opt.o->alt_lift = reinterpret_cast<const struct alt_lift_t *>(&opt);   // only tested for NULL
+    CHECK(mem_pe_lazy_on(opt.o));
+    mem_pe_lazy_t *lz = mem_pe_lazy_begin(opt.o);
+    CHECK(lz != NULL);
+    if (lz) flush_empty(lz, opt.o);
+    CHECK_FALSE(mem_pe_lazy_armed());
+}
+
+TEST_CASE("mem_alt_primary_demoted_unmark: undoes this thread's count and the total")
+{
+    const long g0 = mem_alt_primary_demoted(), t0 = mem_alt_primary_demoted_thread();
+    mem_alt_primary_demoted_unmark(0);
+    CHECK(mem_alt_primary_demoted() == g0);
+    mem_alt_primary_demoted_unmark(-2);   // as if two records were counted
+    CHECK(mem_alt_primary_demoted() == g0 + 2);
+    CHECK(mem_alt_primary_demoted_thread() == t0 + 2);
+    mem_alt_primary_demoted_unmark(2);    // and then discarded
+    CHECK(mem_alt_primary_demoted() == g0);
+    CHECK(mem_alt_primary_demoted_thread() == t0);
 }
 
 TEST_CASE("mem_csub: a pending read is noted outside the quiet guard and not inside it")

@@ -975,6 +975,12 @@ int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a) ;
  * ALT hits, summed over threads since the last reset (main_mem resets it). */
 long mem_alt_primary_demoted(void);
 void mem_alt_primary_demoted_reset(void);
+/* This thread's share of mem_alt_primary_demoted since the thread started, and
+ * the undo for records it counted that were then discarded (the lazy score2
+ * emit drops a pair's first records and emits them again: mem_sam_pe_batch_post,
+ * mem_pe_lazy_flush), so each written record counts once. */
+long mem_alt_primary_demoted_thread(void);
+void mem_alt_primary_demoted_unmark(long n);
 /* Append the OA:Z value "RNAME,POS,strand,CIGAR,MAPQ,NM;" for ALT region `ar`
  * of read `s` to `out` (POS 1-based, CIGAR soft-clipped). */
 void mem_aln_oa_string(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
@@ -1299,14 +1305,17 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           struct mem_pe_lazy_t *lazy = NULL);
 
 /* Lazy rescue score2 (rescue_band.h, RescueBandBatch::set_lazy): on for a chunk run between
- * mem_pe_lazy_begin and mem_pe_lazy_flush (worker_sam's), unless --meth, --alt-project or
- * BWA3_RESCUE_LAZY=0. Any other caller of mem_sam_pe_batch_pre / mem_sam_pe_batch /
- * mem_sam_pe_batch_post or mem_pair_resolve_batch_post gets eager score2: no region it sees holds
+ * mem_pe_lazy_begin and mem_pe_lazy_flush (worker_sam's), unless --meth, BWA3_RESCUE_LAZY=0, or
+ * --alt-project with BWAMEM3_ALT_PROJECT_TRACE set. Any other caller of mem_sam_pe_batch_pre /
+ * mem_sam_pe_batch / mem_sam_pe_batch_post or mem_pair_resolve_batch_post gets eager score2: no region it sees holds
  * a pending csub, and it need not pass a lazy object. --meth must stay off: mem_pe_lazy_flush
  * recomputes score2 with kswv at the run's scoring, not the conversion matrix a --meth parent was
  * banded under, and its score/te/qe cross-check aborts on the mismatch once --meth parents are
- * banded. --alt-project is off conservatively (no mismatch is known).
- * test/regression/rescue_lazy_identity.sh pins both. */
+ * banded. --alt-project may run lazy: the lift runs before rescue (mem_alt_project, per end) and
+ * reads no csub, and the one emit side effect outside the records, the --alt-project primary
+ * demoted-end count, is undone for a discarded first emit (mem_alt_primary_demoted_unmark). Only
+ * its debug trace stays eager: it prints each pair's raw csub and would trace a redone pair twice.
+ * test/regression/rescue_lazy_identity.sh pins the identities and the gates. */
 bool mem_pe_lazy_on(const mem_opt_t *opt);
 /* The pairs of one worker_sam chunk whose emit read a pending csub: their regions as they were
  * before primary marking, and the regids read. Owned by the calling thread. */

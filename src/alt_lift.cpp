@@ -508,6 +508,14 @@ struct alt_project_ent_t {
 };
 enum { AP_UNLIFTED = 0, AP_CAN_REPLACE = 1, AP_CANNOT_REPLACE = 2, AP_REFUSED = 3 };
 
+/* BWAMEM3_ALT_PROJECT_TRACE, read once: the trace's QNAME list (alt_project_trace_t) and whether
+ * it is on (mem_alt_trace_on, which turns lazy score2 off) both come from this one read. */
+const char *alt_trace_names()
+{
+    static const char *names = getenv("BWAMEM3_ALT_PROJECT_TRACE");
+    return names;
+}
+
 /* Developer-only diagnostics: exact comma-separated QNAMEs, at most 64 read
  * invocations and 4096 rows per invocation. No region is changed by tracing.
  * Read IDs distinguish mates within a batch; rows may interleave across threads. */
@@ -518,7 +526,7 @@ struct alt_project_trace_t {
 
     alt_project_trace_t(const char *read_name, int read_id, int phase = 0) : name(read_name), id(read_id)
     {
-        static const char *names = getenv("BWAMEM3_ALT_PROJECT_TRACE");
+        const char *names = alt_trace_names();
         static std::atomic<unsigned> phase_calls[3]{};
         auto &calls = phase_calls[phase];
         if (!names || !name) return;
@@ -573,6 +581,15 @@ struct alt_project_trace_t {
     }
 };
 } // namespace
+
+bool mem_alt_trace_on(void)
+{
+    static const bool on = [] {
+        const char *names = alt_trace_names();
+        return names != NULL && *names != '\0';
+    }();
+    return on;
+}
 
 void mem_alt_trace_pair(const bntseq_t *bns, const char *stage,
                         const char *name, int read_id, int n, const mem_alnreg_t *a,
