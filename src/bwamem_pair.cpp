@@ -2552,13 +2552,55 @@ struct mem_pe_lazy_t {
      * reruns, the new score2 values, and the merge target of done / s2. */
     std::vector<mem_pe_lazy_pair> q_run;
     std::vector<int32_t> s2_new, done_m, s2_m;
+    /* Inline reads (mem_pe_lazy_post_begin): while set, a pending csub read computes its score2
+     * on the spot from the chunk's staged job (mem_pe_lazy_score2_one) instead of noting it, so no
+     * pair is snapshotted or redone. pos maps a regid to its staged index and memo holds the
+     * values computed (MEM_PE_S2_UNKNOWN until then); both are built at the chunk's first read. */
+    bool inl = false;
+    const mem_opt_t *opt = NULL;
+    mem_cache *mmc = NULL;
+    int tid = 0;
+    const kswr_t *aln = NULL;
+    int64_t pcnt = 0;
+    std::vector<int32_t> pos, memo;
 };
 static thread_local mem_pe_lazy_t g_pe_lazy;
+static const int32_t MEM_PE_S2_UNKNOWN = INT32_MIN;
 
-void mem_csub_note(int csub)
+static int mem_pe_lazy_score2_one(mem_pe_lazy_t *lz, int32_t regid);
+
+int mem_csub_note(int csub)
 {
-    if (g_mem_csub_quiet) return;
-    g_pe_lazy.noted.push_back(mem_csub_regid(csub));
+    mem_pe_lazy_t &lz = g_pe_lazy;
+    const int32_t regid = mem_csub_regid(csub);
+    if (g_mem_csub_quiet) {
+        /* A quiet reader ignores the value, but one that cross-checks an emitted record (the debug
+         * anchor check) must see what the emit's own read saw: the computed value once there is one. */
+        if (lz.inl && !lz.memo.empty() && regid >= 0 && regid < lz.pcnt && lz.memo[regid] != MEM_PE_S2_UNKNOWN)
+            return lz.memo[regid];
+        return -1;
+    }
+    if (lz.inl) return mem_pe_lazy_score2_one(&lz, regid);
+    lz.noted.push_back(regid);
+    return -1;
+}
+
+/* Inline lazy reads: on unless BWA3_RESCUE_LAZY_INLINE=0, which keeps the snapshot + redo emit. */
+static bool mem_pe_lazy_inline_on()
+{
+    static const bool on = rescue_env_on("BWA3_RESCUE_LAZY_INLINE");
+    return on;
+}
+
+void mem_pe_lazy_post_begin(mem_pe_lazy_t *lz, const mem_opt_t *opt, mem_cache *mmc, int tid,
+                            const kswr_t *aln, int64_t pcnt)
+{
+    xassert(lz == &g_pe_lazy && lz->armed, "mem_pe_lazy_post_begin: no lazy chunk on this thread");
+    if (!mem_pe_lazy_inline_on()) return;
+    lz->inl = true;
+    lz->opt = opt; lz->mmc = mmc; lz->tid = tid; lz->aln = aln; lz->pcnt = pcnt;
+    lz->pos.clear();
+    lz->memo.clear();
 }
 
 bool mem_pe_lazy_on(const mem_opt_t *opt)
@@ -2630,7 +2672,9 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
      * and emit read never depends on a csub value (they read csub only for MAPQ and XS), so the
      * rerun reads the same ones. */
     mem_pe_lazy_pair snap;
-    const bool deferable = mem_pe_has_pending(a);
+    /* With inline reads on (lazy->inl) a pending read is computed where it is read, so the first
+     * emit is final and nothing need be kept. */
+    const bool deferable = !(lazy && lazy->inl) && mem_pe_has_pending(a);
     xassert(!deferable || lazy != NULL,
             "mem_sam_pe_batch_post: a rescued region's score2 is pending, and no lazy emit was "
             "passed (pass the mem_pe_lazy_begin object)");
@@ -2751,11 +2795,56 @@ static void mem_pe_lazy_score2(const mem_opt_t *opt, mem_cache *mmc, int tid, co
     _mm_free(out);
 }
 
+/* score2 of the 8-bit rescue job regid, for an inline read: the job mem_pe_lazy_score2 scores
+ * one at a time (ksw_align2's forward pass on the staged window, restored from pass 1's in-place
+ * reversal first), memoized so each regid is scored, and restored, once per chunk. */
+static int mem_pe_lazy_score2_one(mem_pe_lazy_t *lz, int32_t regid)
+{
+    const int64_t pcnt = lz->pcnt;
+    xassert(regid >= 0 && regid < pcnt, "lazy score2: regid out of range");
+    if (lz->memo.empty()) {
+        lz->memo.assign((size_t)pcnt, MEM_PE_S2_UNKNOWN);
+        lz->pos.assign((size_t)pcnt, -1);
+        const SeqPair *staged = lz->mmc->seqPairArrayLeft128[lz->tid];
+        for (int64_t i = 0; i < pcnt; ++i)
+            if (staged[i].regid >= 0 && staged[i].regid < pcnt) lz->pos[staged[i].regid] = (int32_t)i;
+    }
+    int32_t &m = lz->memo[regid];
+    if (m != MEM_PE_S2_UNKNOWN) return m;
+    const uint64_t t0 = g_rescue_prune_stats.on ? rescue_now_ns() : 0;
+    xassert(lz->pos[regid] >= 0, "lazy score2: regid not staged");
+    const SeqPair &sp = lz->mmc->seqPairArrayLeft128[lz->tid][lz->pos[regid]];
+    xassert(sp.regid == regid && (sp.h0 & KSW_XBYTE), "lazy score2: staged job does not match its regid");
+    uint8_t *ref = lz->mmc->seqBufLeftRef[lz->tid * CACHE_LINE];
+    uint8_t *qer = lz->mmc->seqBufLeftQer[lz->tid * CACHE_LINE];
+    const kswr_t &r = lz->aln[regid];
+    if ((sp.h0 & KSW_XSTART) && !((sp.h0 & KSW_XSUBO) && r.score < (sp.h0 & 0xffff))) {   // !matesw_pass1_skips
+        revseq(r.qe + 1, qer + sp.idq);
+        revseq(r.te + 1, ref + sp.idr);
+    }
+    const mem_opt_t *opt = lz->opt;
+    const kswr_t o = ksw_align2(sp.len2, qer + sp.idq, sp.len1, ref + sp.idr, 5, opt->mat, opt->o_del,
+                                opt->e_del, opt->o_ins, opt->e_ins, sp.h0 & ~KSW_XSTART, 0);
+    /* The banded pass 0 already gave this job's score, te and qe; the scalar kernel must agree. */
+    xassert(o.score == r.score && o.te == r.te && o.qe == r.qe,
+            "lazy score2: ksw_align2 disagrees with the banded result");
+    xassert(o.score2 != MEM_PE_S2_UNKNOWN, "lazy score2: score2 out of range");
+    m = o.score2;
+    if (t0) {
+        t_rescue_prune_stats.lazy_s2++;
+        t_rescue_prune_stats.lazy_s2_scalar++;
+        t_rescue_prune_stats.ns_lazy_s2 += rescue_now_ns() - t0;
+    }
+    return m;
+}
+
 void mem_pe_lazy_flush(mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *bns,
                        const uint8_t *pac, const mem_pestat_t pes[4], mem_cache *mmc, int tid,
                        const kswr_t *aln, int64_t pcnt, int32_t maxRefLen, int32_t maxQerLen)
 {
     lz->armed = false;
+    lz->inl = false;
+    lz->aln = NULL;
     if (lz->q.empty()) { lz->noted.clear(); return; }
     const uint64_t t0 = g_rescue_prune_stats.on ? rescue_now_ns() : 0;
     lz->done.clear();
