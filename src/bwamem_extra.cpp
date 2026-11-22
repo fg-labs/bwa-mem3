@@ -95,9 +95,12 @@ static thread_local xa6_stats_t xa6_stats;
 char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, const mem_alnreg_v *a, int l_query, const char *query, int **out_hn, const char *meth_orig_query, int want0, int want1, bool emitted_only) // ONLY work after mem_mark_primary_se()
 {
 	/* XA hits never use a hit's sub (mem_reg2aln's max(sub, csub)): a pending csub read here
-	 * needs no score2 (mem_csub). XB (-u) does: each entry prints the hit's MAPQ, which for a hit
-	 * with secondary < 0 (a non-ALT hit listed under an ALT record) reads csub. So under -u a
-	 * pending csub read here is noted like any other and the pair is redone with its score2. */
+	 * needs no score2 (mem_csub). XB (-u) does, for some hits: each entry prints the hit's MAPQ,
+	 * which for a hit with secondary < 0 (a non-ALT hit listed under an ALT record) reads csub;
+	 * a secondary's MAPQ is 0 and reads none. So under -u a pending csub read for a hit with
+	 * secondary < 0 is read like any other: computed on the spot (inline reads), or, with
+	 * BWA3_RESCUE_LAZY_INLINE=0, noted and the pair redone with its score2. A secondary hit's
+	 * read is quiet (hit_quiet below). */
 	const mem_csub_quiet_scope csub_quiet(!(opt->flag & MEM_F_XB));
 	int i, k, r, *cnt, tot;
 	kstring_t *aln = 0, str = {0,0,0};
@@ -158,6 +161,8 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
 			 * same bases) are common: reuse the global alignment of an earlier hit
 			 * with an equal key instead of recomputing it. */
 			const mem_alnreg_t *p = &a->a[i];
+			/* Under -u, a secondary's entry prints MAPQ 0 and no sub: its csub read is quiet. */
+			const mem_csub_quiet_scope hit_quiet((opt->flag & MEM_F_XB) && p->secondary >= 0);
 			mem_core_key_t key;
 			/* Under --meth-context cpg a hit with a hypothesis regenerates on a
 			 * CpG-labelled window, and its labels read the reference base on either

@@ -5055,8 +5055,9 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
          * runs (see mem_prefetch_rescue_pac). */
         const int RESCUE_PF_DIST = 2;
         const int rescue_pf = !(w->opt->flag & MEM_F_NO_RESCUE);
-        /* Lazy rescue score2: _pre plans banded parents lazily only inside a lazy chunk; pairs
-         * whose emit read a pending score2 are redone by mem_pe_lazy_flush below. */
+        /* Lazy rescue score2: _pre plans banded parents lazily only inside a lazy chunk. From
+         * mem_pe_lazy_post_begin on, a pending score2 is computed where the emit reads it; only
+         * with BWA3_RESCUE_LAZY_INLINE=0 are those pairs redone by mem_pe_lazy_flush below. */
         mem_pe_lazy_t *lazy = mem_pe_lazy_begin(w->opt);
         for (int i=start; i< end; i+=2)
         {
@@ -5091,6 +5092,7 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
         gcnt = 0;
         pos = start >> 1;
         kswr_t *myaln = aln;
+        if (lazy) mem_pe_lazy_post_begin(lazy, w->opt, &w->mmc, tid, aln, pcnt);
         for (int i=start; i< end; i+=2)
         {
             /* Look-ahead: prefetch the next pair's two emit windows (both mates)
@@ -5920,6 +5922,9 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
             *q = *anchor;
             borrowed = aa.n - 1;
         } else {
+            /* A secondary (-a) is printed with MAPQ 0 and no XS (its sub is reset below), so its
+             * conversion's csub read is quiet: a pending score2 is neither computed nor noted. */
+            const mem_csub_quiet_scope secondary_quiet(p->secondary >= 0);
             *q = mem_reg2aln(opt, bns, pac, s->l_seq, s->seq, p, s->meth_orig_seq);
         }
         assert(q->rid >= 0); // this should not happen with the new code

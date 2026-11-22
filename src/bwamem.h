@@ -582,14 +582,28 @@ typedef struct { size_t n, m; mem_alnreg_t *a; int capped_w; } mem_alnreg_v;
 
 /* Lazy rescue score2. A mate-rescue region whose banded pass 0 left score2 pending
  * (RB_SCORE2_PENDING) stores csub = MEM_CSUB_PENDING(regid): <= -2, which no computed csub is
- * (those are -1 or a score). Every csub read goes through mem_csub(): a pending value is noted
- * (mem_csub_note) and reads as -1, and the paired-end emit (mem_sam_pe_batch_post) then redoes
- * the pair once the noted score2 values are computed (mem_pe_lazy_flush). */
+ * (those are -1 or a score). Every csub read that can see such a region goes through mem_csub(),
+ * which passes a pending value to mem_csub_note. Once the chunk's emit has begun
+ * (mem_pe_lazy_post_begin), that returns the score2, computed on the spot from the staged rescue
+ * job; otherwise (BWA3_RESCUE_LAZY_INLINE=0, the fallback) it notes the read and returns -1, and
+ * the paired-end emit (mem_sam_pe_batch_post) then redoes the pair once the noted score2 values
+ * are computed (mem_pe_lazy_flush).
+ *
+ * Other than the lazy code's own pending checks (mem_pe_has_pending, mem_pe_lazy_flush), the raw
+ * csub reads left cannot see a pending value, each for its own reason, which a change to
+ * when lazy score2 runs must keep: the dedup patch merges (sort_dedup_patch_impl, `p->csub =
+ * max(...)`) run only with bns, and the rescue dedups pass none; the read memo's field compare
+ * (read_memo_alnreg_field_diff) runs before mate rescue; the --meth conversion-blind readers
+ * (mem_meth_blind_se_caps, mem_meth_blind_reprice) and the --alt-project trace (alt_lift.cpp) run
+ * only where mem_pe_lazy_on keeps lazy score2 off. */
 #define MEM_CSUB_PENDING(regid) (-2 - (int)(regid))
 static inline int mem_csub_regid(int csub) { return -2 - csub; }
-void mem_csub_note(int csub);
+int mem_csub_note(int csub);
 /* > 0 while a reader whose result ignores csub runs (mem_gen_alt's XA hits without -u, whose XB
- * entries print a MAPQ that reads csub): a pending csub read there is not noted. */
+ * entries print a MAPQ that reads csub, and its secondary hits under -u, whose MAPQ is 0; and
+ * mem_reg2sam's conversion of a secondary, printed with MAPQ 0 and no XS): a pending csub read
+ * there is not noted or computed, and reads as -1, or as its score2 if an inline read already
+ * computed it. */
 extern thread_local int g_mem_csub_quiet;
 /* Holds g_mem_csub_quiet up for its scope (when on), so no exit from a quiet reader leaves it set. */
 struct mem_csub_quiet_scope {
@@ -602,7 +616,7 @@ struct mem_csub_quiet_scope {
 static inline int mem_csub(const mem_alnreg_t *a)
 {
     const int c = a->csub;
-    if (c <= -2) { mem_csub_note(c); return -1; }
+    if (c <= -2) return mem_csub_note(c);
     return c;
 }
 /* One slot per read in a batch (worker_t::regs), so every byte here is paid per
@@ -1318,7 +1332,11 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
  * test/regression/rescue_lazy_identity.sh pins the identities and the gates. */
 bool mem_pe_lazy_on(const mem_opt_t *opt);
 /* The pairs of one worker_sam chunk whose emit read a pending csub: their regions as they were
- * before primary marking, and the regids read. Owned by the calling thread. */
+ * before primary marking, and the regids read. There is one per thread, a thread-local singleton:
+ * mem_pe_lazy_begin returns it and the other mem_pe_lazy_* calls are handed it (only
+ * mem_pe_lazy_post_begin asserts that), while mem_sam_pe_batch_pre (whether to plan lazily) and
+ * mem_csub_note (a pending read) read the calling thread's directly, as they take no lazy object. So whether a call sees a lazy chunk is
+ * per-thread state that mem_pe_lazy_begin sets and mem_pe_lazy_flush clears, not an argument. */
 struct mem_pe_lazy_t;
 /* Begin a lazy chunk on this thread: returns the thread's mem_pe_lazy_t, which the chunk's
  * mem_sam_pe_batch_post calls take, or NULL when mem_pe_lazy_on is false (then nothing is armed).
@@ -1330,10 +1348,20 @@ bool mem_pe_lazy_armed();
 /* Test hook: the regids of the pending csub reads this thread has noted (mem_csub_note) since its
  * last mem_pe_lazy_flush, *n of them, in note order. Valid until the next note or flush. */
 const int32_t *mem_pe_lazy_noted(size_t *n);
-/* Compute the noted score2 values (kswv pass 0 on the staged rescue windows, which the chunk's
- * buffers still hold), then redo every deferred pair's pairing and emit with them. Call after the
- * chunk's last mem_sam_pe_batch_post, with the chunk's aln (pcnt jobs) and staging buffers still
- * live. Ends the lazy chunk mem_pe_lazy_begin began. */
+/* Turn on inline reads for the rest of the lazy chunk lz (unless BWA3_RESCUE_LAZY_INLINE=0): a
+ * pending csub read then returns its score2, computed on the spot from the chunk's staged job,
+ * instead of being noted for a redo. Call after mem_sam_pe_batch (aln holds its pcnt results) and
+ * before the chunk's first mem_sam_pe_batch_post; aln and the staging buffers must stay live until
+ * mem_pe_lazy_flush, which turns it off. */
+void mem_pe_lazy_post_begin(struct mem_pe_lazy_t *lz, const mem_opt_t *opt, mem_cache *mmc, int tid,
+                            const kswr_t *aln, int64_t pcnt);
+/* End the lazy chunk mem_pe_lazy_begin began. Under the default inline reads nothing was deferred,
+ * so it only disarms. With BWA3_RESCUE_LAZY_INLINE=0 (the snapshot-and-redo fallback) it first
+ * computes the noted score2 values on the staged rescue windows, which the chunk's buffers still
+ * hold (kswv pass 0, or the scalar ksw_align2 forward pass for a flush of fewer than
+ * BWA3_RESCUE_LAZY_SCALAR jobs), then redoes every deferred pair's pairing and emit with them.
+ * Call after the chunk's last mem_sam_pe_batch_post, with the chunk's aln (pcnt jobs) and staging
+ * buffers still live. */
 void mem_pe_lazy_flush(struct mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *bns,
                        const uint8_t *pac, const mem_pestat_t pes[4], mem_cache *mmc, int tid,
                        const kswr_t *aln, int64_t pcnt, int32_t maxRefLen, int32_t maxQerLen);
