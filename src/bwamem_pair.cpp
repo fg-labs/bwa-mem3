@@ -420,7 +420,8 @@ struct rescue_prune_stats_t {
      * paid a snapshot of its regions), pairs whose emit read one (redone: paired and emitted
      * twice), score2 values computed, and the time of those computations and reruns.
      * lazy_pairs / lazy_snaps is the share of snapshotted pairs that were redone. */
-    std::atomic<uint64_t> lazy_pending{0}, lazy_snaps{0}, lazy_pairs{0}, lazy_s2{0}, ns_lazy{0};
+    std::atomic<uint64_t> lazy_pending{0}, lazy_snaps{0}, lazy_pairs{0}, lazy_s2{0}, ns_lazy{0}, ns_lazy_s2{0},
+        ns_lazy_waste{0}, ns_lazy_snap{0}, lazy_s2_scalar{0};
     bool on = rescue_env_opt_in("BWA3_RESCUE_PRUNE_STATS");
     ~rescue_prune_stats_t() {
         if (on) fprintf(stderr, "[RESCUE_PRUNE] jobs=%llu full=%llu b1=%llu b2=%llu rows_in=%llu rows_kept=%llu "
@@ -429,7 +430,8 @@ struct rescue_prune_stats_t {
                         "dedup_skip=%llu dedup_run_regs=%llu "
                         "dedup_skip_regs=%llu dedup_settled_checks=%llu dedup_appended=%llu dedup_checks_with_appended=%llu "
                         "dedup_s=%.3f post_rb_builds=%llu post_rb_probes=%llu post_rb_drops=%llu "
-                        "lazy_pending=%llu lazy_snaps=%llu lazy_pairs=%llu lazy_score2=%llu lazy_s=%.3f\n",
+                        "lazy_pending=%llu lazy_snaps=%llu lazy_pairs=%llu lazy_score2=%llu lazy_s=%.3f lazy_s2_s=%.3f "
+                        "lazy_waste_s=%.3f lazy_snap_s=%.3f lazy_s2_scalar=%llu\n",
                         (unsigned long long)jobs, (unsigned long long)full, (unsigned long long)b1,
                         (unsigned long long)b2, (unsigned long long)rows_in, (unsigned long long)rows_kept,
                         (unsigned long long)jobs16, (unsigned long long)b1_16,
@@ -444,7 +446,8 @@ struct rescue_prune_stats_t {
                         (unsigned long long)post_rb_probes, (unsigned long long)post_rb_drops,
                         (unsigned long long)lazy_pending, (unsigned long long)lazy_snaps,
                         (unsigned long long)lazy_pairs,
-                        (unsigned long long)lazy_s2, ns_lazy * 1e-9);
+                        (unsigned long long)lazy_s2, ns_lazy * 1e-9, ns_lazy_s2 * 1e-9, ns_lazy_waste * 1e-9,
+                        ns_lazy_snap * 1e-9, (unsigned long long)lazy_s2_scalar);
     }
 };
 static inline uint64_t rescue_now_ns()
@@ -468,7 +471,8 @@ struct rescue_prune_tstats_t {
     uint64_t dedup_run = 0, dedup_skip = 0, dedup_run_regs = 0, dedup_skip_regs = 0, dedup_settled_checks = 0,
         dedup_appended = 0, dedup_checks_with_appended = 0, ns_dedup = 0;
     uint64_t post_rb_builds = 0, post_rb_probes = 0, post_rb_drops = 0;
-    uint64_t lazy_pending = 0, lazy_snaps = 0, lazy_pairs = 0, lazy_s2 = 0, ns_lazy = 0;
+    uint64_t lazy_pending = 0, lazy_snaps = 0, lazy_pairs = 0, lazy_s2 = 0, ns_lazy = 0, ns_lazy_s2 = 0,
+        ns_lazy_waste = 0, ns_lazy_snap = 0, lazy_s2_scalar = 0;
     ~rescue_prune_tstats_t() {
         rescue_prune_stats_t &g = g_rescue_prune_stats;
         g.jobs += jobs; g.full += full; g.b1 += b1; g.b2 += b2; g.rows_in += rows_in;
@@ -482,7 +486,8 @@ struct rescue_prune_tstats_t {
         g.post_rb_builds += post_rb_builds; g.post_rb_probes += post_rb_probes;
         g.post_rb_drops += post_rb_drops;
         g.lazy_pending += lazy_pending; g.lazy_snaps += lazy_snaps; g.lazy_pairs += lazy_pairs;
-        g.lazy_s2 += lazy_s2; g.ns_lazy += ns_lazy;
+        g.lazy_s2 += lazy_s2; g.ns_lazy += ns_lazy; g.ns_lazy_s2 += ns_lazy_s2;
+        g.ns_lazy_waste += ns_lazy_waste; g.ns_lazy_snap += ns_lazy_snap; g.lazy_s2_scalar += lazy_s2_scalar;
     }
 };
 static thread_local rescue_prune_tstats_t t_rescue_prune_stats;
@@ -2631,6 +2636,7 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             "passed (pass the mem_pe_lazy_begin object)");
     size_t noted0 = 0;
     const long demoted0 = mem_alt_primary_demoted_thread();
+    const uint64_t tsn = (deferable && g_rescue_prune_stats.on) ? rescue_now_ns() : 0;
     if (deferable) {
         snap.s = s; snap.id = id; snap.oa = oa;
         snap.a[0] = mem_alnreg_v_copy(a[0]);
@@ -2638,10 +2644,13 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
         noted0 = lazy->noted.size();
         if (g_rescue_prune_stats.on) t_rescue_prune_stats.lazy_snaps++;
     }
+    const uint64_t tpf = (deferable && g_rescue_prune_stats.on) ? rescue_now_ns() : 0;
+    if (tpf) t_rescue_prune_stats.ns_lazy_snap += tpf - tsn;
     mem_pe_pair_finish(opt, bns, pac, pes, id, s, a, n_pri, z, q_se, &extra_flag, &paired, blind);
     mem_pe_emit(opt, bns, pac, pes, s, a, n_pri, z, q_se, extra_flag, paired, oa, blind);
     if (deferable) {
         if (lazy->noted.size() > noted0) {
+            if (tpf) t_rescue_prune_stats.ns_lazy_waste += rescue_now_ns() - tpf;
             mem_pe_discard_records(&s[0]);
             mem_pe_discard_records(&s[1]);
             mem_alt_primary_demoted_unmark(mem_alt_primary_demoted_thread() - demoted0);
@@ -2766,9 +2775,14 @@ void mem_pe_lazy_flush(mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *
         lz->noted.clear();
         if (!rid.empty()) {
             lz->s2_new.resize(rid.size());
+            const uint64_t ts2 = g_rescue_prune_stats.on ? rescue_now_ns() : 0;
+            if (ts2 && (int)rid.size() < rescue_lazy_scalar_below()) t_rescue_prune_stats.lazy_s2_scalar += rid.size();
             mem_pe_lazy_score2(opt, mmc, tid, aln, pcnt, maxRefLen, maxQerLen, rid.data(), (int)rid.size(),
                                lz->s2_new.data());
-            if (g_rescue_prune_stats.on) t_rescue_prune_stats.lazy_s2 += rid.size();
+            if (g_rescue_prune_stats.on) {
+                t_rescue_prune_stats.lazy_s2 += rid.size();
+                t_rescue_prune_stats.ns_lazy_s2 += rescue_now_ns() - ts2;
+            }
             /* Keep done sorted, s2 alongside: rid is sorted and holds no regid of done, so one
              * merge of the two sorted runs does it. */
             const size_t nd = lz->done.size(), nr = rid.size();
