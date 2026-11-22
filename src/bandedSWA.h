@@ -238,6 +238,33 @@ static inline BswFreedPair bsw_freed_pair(const int8_t *mat, int8_t w_match,
     return p;
 }
 
+// Per-row freed cells, for the 16-bit compaction drivers' inline scoring of an asymmetric
+// matrix. Expressible when the ACGT diagonal is w_match and each reference row ACGT has at most
+// one off-diagonal cell that is not w_mismatch (to any value). That covers every --meth matrix:
+// genomic (one cell freed to a match), collapsed (a cell and its mirror, one per row) and neutral
+// (one cell freed to 0). Such a cell scores as the symmetric matrix overridden on one read code
+// per reference row: score(r, q) = q == read[k] && r == ref[k] ? val[k] : sym(r, q). A kernel
+// hoists the row's override (read code and value per lane) out of the cell loop. N cells are
+// w_ambig in every kernel, so mat's N row and column are not read.
+struct BswRowFree { bool ok; int n; int8_t ref[4], read[4], val[4]; };
+static inline BswRowFree bsw_row_free(const int8_t *mat, int8_t w_match, int8_t w_mismatch, int m = 5)
+{
+    BswRowFree f;
+    f.ok = true; f.n = 0;
+    for (int i = 0; i < 4; i++) { f.ref[i] = 0; f.read[i] = 0; f.val[i] = 0; }
+    for (int i = 0; i < 4; i++) {
+        int freed = 0;
+        for (int j = 0; j < 4; j++) {
+            const int8_t v = mat[i * m + j];
+            if (i == j) { if (v != w_match) f.ok = false; continue; }
+            if (v == w_mismatch) continue;
+            if (freed++ == 0) { f.ref[f.n] = (int8_t) i; f.read[f.n] = (int8_t) j; f.val[f.n] = v; f.n++; }
+            else f.ok = false;
+        }
+    }
+    return f;
+}
+
 typedef struct dnaSeqPair
 {
     int32_t idr, idq, id;
@@ -419,6 +446,10 @@ struct BswScoreDomainCounts {
  * they agree). See "CpG arm" in bandedSWA.cpp. */
 #define BSW_CPG_C5 5
 #define BSW_CPG_G6 6
+
+/* The 16-bit compaction drivers' "no freed read code" in a row's override vector (C16_SBT_OVR):
+ * equal to no read code in any 16-bit SoA stream (0..3, N 0xFFFF or AMBQ16, pad DUMMY2). */
+#define BSW16_OVR_NONE 0x7F7F
 
 /* Function alignment of the smithWaterman*_8 / _16 extension kernels. Their
  * cell loops are sensitive to where they fall relative to 64-byte boundaries:
@@ -1109,6 +1140,9 @@ private:
     // load that runs once per SIMD batch, not in the DP inner loop -- not worth it.
     bool         bsw_gen_mat_;              // bsw_generic_matrix(...) || bsw_force_generic_matrix()
     BswFreedCell bsw_fc_;
+    // the 16-bit compaction drivers score a generic matrix inline when bsw_rf_.ok (else the
+    // pre-pass); false when gen_mat is only forced (BWAMEM3_FORCE_GENMAT keeps the pre-pass)
+    BswRowFree   bsw_rf_;
     int8_t       bsw_pmat_bytes_[16]  __attribute__((aligned(16)));  // build_pmat16 (aligned _mm_load_si128)
     int8_t       bsw_amat_bytes_[16]  __attribute__((aligned(16)));  // build_amat16 (aligned _mm_load_si128)
     int16_t      bsw_pmat16_lut_[32]  __attribute__((aligned(16)));  // build_pmat16_lut (AVX-512 16b, loadu)

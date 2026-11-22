@@ -594,6 +594,8 @@ void BandedPairWiseSW::bsw_build_mat_cache() {
     bsw_gen_mat_ = bsw_generic_matrix(this->mat, this->w_match, this->w_mismatch, this->m)
                    || forced;
     bsw_fc_      = bsw_freed_cell(this->mat, this->w_match, this->w_mismatch, forced, this->m);
+    bsw_rf_      = bsw_row_free(this->mat, this->w_match, this->w_mismatch, this->m);
+    if (!bsw_generic_matrix(this->mat, this->w_match, this->w_mismatch, this->m)) bsw_rf_.ok = false;
     build_pmat16(bsw_pmat_bytes_, this->w_match, this->w_mismatch, this->w_ambig);
     build_amat16(bsw_amat_bytes_, this->mat, this->m);
     build_pmat16_lut(bsw_pmat16_lut_, this->w_match, this->w_mismatch, this->w_ambig);

@@ -11,7 +11,8 @@
 // compaction counters confirm that it did (lanes moved, groups retired by evacuation):
 //   - staggered finishes: matches of mixed lengths with divergent and z-dropping pairs among
 //     them, at 2, 3 and 8 groups per superblock and 1, 3, 8 and 16 rows per block, at wide,
-//     medium and narrow bands, with the symmetric, rank-1 (--meth) and generic matrices, and
+//     medium and narrow bands, with the symmetric matrix and the four --meth-style ones of
+//     with_matrix (one freed cell, one per row, one freed to 0, two in one row), and
 //     with seeds and lengths past the 8-bit range;
 //   - stale cells: an incoming lane lands in the slot of a high-scoring lane that finished
 //     left of the incoming lane's head, so the move must clear those cells;
@@ -44,9 +45,9 @@ static void check_staggered_finishes(int selected_rep) {
         for (int groups : {2, 3, 8}) {
             for (int rows : {1, 3, 8, 16}) {
                 for (int rep = 0; rep < 3; rep++) {
-                    // every scoring with each matrix kind (symmetric, rank-1, generic) across the reps
+                    // every scoring with every matrix kind (with_matrix) across the three reps
                     const int s = (groups + rows + rep) % 4;
-                    const ExtScoring sc = with_matrix(scs[s], (rows + rep) % 3);
+                    const ExtScoring sc = with_matrix(scs[s], (4 * (groups + rows) + rep) % kMatrixKinds);
                     const std::vector<ExtPair> batch = staggered_batch(rng, t.lanes, groups);
                     if (rep != selected_rep) continue;   // preserve the RNG stream
                     for (int w : {100, 40, 12})
@@ -81,7 +82,7 @@ TEST_CASE("lane compaction 16-bit: ambiguous bases match the scalar oracle"
     for (const Tier &t : compacting_tiers()) {
         INFO("tier " << t.name);
         const ExtScoring base = scoring(1, 4, 6, 1, 6, 1, 100, 5);
-        for (int matrix : {0, 1, 2}) {
+        for (int matrix = 0; matrix < kMatrixKinds; matrix++) {
             std::mt19937_64 rng(0xA6B16C7ull);
             const ExtScoring sc = with_matrix(base, matrix);
             std::vector<ExtPair> batch = staggered_batch(rng, t.lanes, 3);

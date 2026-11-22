@@ -273,6 +273,9 @@ Outcome run_one(const meth_test::OrigRefFixture &f, const Params &P, int scoring
         CHECK(cc.superblocks > 0);
         CHECK(cc.moves > 0);
     }
+    // 16-bit: the tiers with a driver run it at their default (BSW16_COMPACT_GROUPS_TIER), so
+    // the CpG arm went through the 16-bit drivers' inline --meth scoring.
+    if (width == 16 && tier_has_compaction()) CHECK(k->lane_compaction16_counts().superblocks > 0);
     for (int i = 0; i < c.n; ++i) {
         const SeqPair &p = c.pairs[(size_t)i];
         const ExtResult &R = oracle[(size_t)p.id];
@@ -315,7 +318,7 @@ void check_params(const Params &P, uint64_t seed)
     for (int hyp = 0; hyp < 2; ++hyp)
     for (int width : {8, 16})
     for (int compact : {0, 1}) {
-        if (width == 16 && compact) continue;   // compaction is an 8-bit driver
+        if (width == 16 && compact) continue;   // set_lane_compaction is the 8-bit driver (16-bit runs at its default)
         // compaction off, or on at 8 groups per superblock (the tiers without a
         // compaction driver ignore it) at the production band gate
         const int groups = !compact ? 0 : BSW_COMPACT_GROUPS_NEON;

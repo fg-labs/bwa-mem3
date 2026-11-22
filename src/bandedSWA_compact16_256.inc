@@ -92,6 +92,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
 
     const bool gen_mat = bsw_gen_mat_;
     const BswFreedCell fc = bsw_fc_;
+    const BswRowFree rf = bsw_rf_;
     const __m256i oe_ins256_s = _mm256_set1_epi16(this->o_ins + this->e_ins);   /* the pack's seed row */
     const __m256i e_ins256_s  = _mm256_set1_epi16(this->e_ins);
     const __m256i zero256_s   = _mm256_setzero_si256();
@@ -291,25 +292,28 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 cmpim = _mm256_or_si256(cmpim, _mm256_cmpgt_epi16(head256, tail256));
                 exit0 = _mm256_andnot_si256(cmpim, exit0);
             }
-            /* the score pre-pass for [beg, end); the symmetric matrix (!CPG && !gen_mat) scores
-             * in the cell instead (C16_SBT_SYM), which saves the pre-pass loop and a store and a
-             * load per column: the same expression on the same inputs */
+            /* the score pre-pass for [beg, end), or none: the symmetric matrix (!CPG && !gen_mat)
+             * scores in the cell (C16_SBT_SYM), and so does a CpG or row-free matrix (C16_SBT_OVR:
+             * the symmetric score overridden on the row's freed read code), which saves the
+             * pre-pass loop and a store and a load per column: the same score on the same inputs */
             const bool sbt_inline = !CPG && !gen_mat;
+            const bool sbt_ovr = CPG || (gen_mat && rf.ok);
+            __m256i ovr_read256 = zero256, ovr_val256 = zero256;   /* the row's freed read code and value */
             if (CPG) {
                 const __m256i cpgref256 = _mm256_set1_epi16(this->cpg_ref_code_);
-                const __m256i cpgread256 = _mm256_set1_epi16(this->cpg_read_);
-                const __m256i cpgval256 = _mm256_set1_epi16(this->cpg_val_);
                 __m256i rowcpg;
                 BSW_CPG_ROW16_256(s10, rowcpg, cpgref256);
-                for (int jp = beg; jp < end; jp++) {
-                    __m256i s2 = _mm256_load_si256((const __m256i *)(seq2SoA + jp * SIMD_WIDTH16));
-                    __m256i sbt11;
-                    SBT_PREPASS16_SYM(s10, s2, sbt11, mismatch256, match256, w_ambig_256);
-                    BSW_CPG_OVERRIDE16_256(s2, rowcpg, sbt11, cpgval256, cpgread256);
-                    _mm256_store_si256((__m256i *)(sbt_buf + jp * SIMD_WIDTH16), sbt11);
-                }
+                ovr_read256 = _mm256_blendv_epi8(_mm256_set1_epi16(BSW16_OVR_NONE), _mm256_set1_epi16(this->cpg_read_), rowcpg);
+                ovr_val256 = _mm256_set1_epi16(this->cpg_val_);
             } else if (sbt_inline) {
                 /* scored in the cell */
+            } else if (sbt_ovr) {
+                ovr_read256 = _mm256_set1_epi16(BSW16_OVR_NONE);
+                for (int k = 0; k < rf.n; k++) {
+                    const __m256i rr = _mm256_cmpeq_epi16(s10, _mm256_set1_epi16(rf.ref[k]));
+                    ovr_read256 = _mm256_blendv_epi8(ovr_read256, _mm256_set1_epi16(rf.read[k]), rr);
+                    ovr_val256 = _mm256_blendv_epi8(ovr_val256, _mm256_set1_epi16(rf.val[k]), rr);
+                }
             } else if (fc.rank1) {
                 const __m256i frref256 = _mm256_set1_epi16(fc.ref), frread256 = _mm256_set1_epi16(fc.read);
                 __m256i alt10 = _mm256_blendv_epi8(s10, frread256, _mm256_cmpeq_epi16(s10, frref256));
@@ -341,6 +345,15 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 { __m256i s2_ = _mm256_load_si256((const __m256i *)(seq2SoA + j * SIMD_WIDTH16)); \
                   S = _mm256_blendv_epi8(xrow256, mrow256, _mm256_cmpeq_epi16(s10, s2_)); \
                   S = _mm256_blendv_epi8(S, w_ambig_256, s2_); }
+/* C16_SBT_SYM, then the row's override: a read code equal to the row's freed read code (never
+ * N, a pad or BSW16_OVR_NONE) takes the freed value, after the N test as the pre-pass arms
+ * (BSW_CPG_OVERRIDE16_256 after SBT_PREPASS16_SYM; RANK1 / AMAT score the same cells) */
+#define C16_SBT_OVR(S) \
+                __m256i S; \
+                { __m256i s2_ = _mm256_load_si256((const __m256i *)(seq2SoA + j * SIMD_WIDTH16)); \
+                  S = _mm256_blendv_epi8(xrow256, mrow256, _mm256_cmpeq_epi16(s10, s2_)); \
+                  S = _mm256_blendv_epi8(S, w_ambig_256, s2_); \
+                  S = _mm256_blendv_epi8(S, ovr_val256, _mm256_cmpeq_epi16(s2_, ovr_read256)); }
 #define C16_CELL256(QCAP, SBT) \
             { \
                 __m256i f11, f21; \
@@ -401,11 +414,12 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
 #define C16_RUN(SBT) BSW16C_RUN(C16_CELL256, C16_CELL256_FAST, SBT)   /* bsw_compact.h */
-                if (sbt_inline) {
+                if (sbt_inline || sbt_ovr) {
                     const __m256i tn256 = _mm256_cmpeq_epi16(s10, ff256);
                     const __m256i mrow256 = _mm256_blendv_epi8(match256, w_ambig_256, tn256);
                     const __m256i xrow256 = _mm256_blendv_epi8(mismatch256, w_ambig_256, tn256);
-                    C16_RUN(C16_SBT_SYM)
+                    if (sbt_ovr) { C16_RUN(C16_SBT_OVR) }
+                    else         { C16_RUN(C16_SBT_SYM) }
                 }
                 else            { C16_RUN(C16_SBT_BUF) }
 #undef C16_RUN
@@ -413,6 +427,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
 #undef C16_CELL256_FAST
 #undef C16_CELL256
 #undef C16_SBT_SYM
+#undef C16_SBT_OVR
 #undef C16_SBT_BUF
             {
                 __m256i cmp1 = _mm256_or_si256(_mm256_cmpgt_epi16(j256, tail256), _mm256_cmpgt_epi16(head256, j256));
