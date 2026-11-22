@@ -356,13 +356,55 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 h10 = h11; \
                 if (QCAP) hqe512 = _mm512_mask_mov_epi16(hqe512, _mm512_cmpeq_epi16_mask(j512, qlen512), h11); \
             }
+            /* C16_CELL512 with its band masks folded away; see C16_CELL_FAST in bandedSWA_compact16.inc
+             * for why this is exact. */
+#define C16_CELL512_FAST(QCAP) \
+            { \
+                __m512i f11, f21; \
+                __m512i sbt11 = _mm512_load_si512((__m512i *)(sbt_buf + j * SIMD_WIDTH16)); \
+                h00 = _mm512_load_si512((__m512i *)(H_h + j * SIMD_WIDTH16)); \
+                f11 = _mm512_load_si512((__m512i *)(F + j * SIMD_WIDTH16)); \
+                j512 = _mm512_add_epi16(j512, one512); \
+                MAIN_CODE16_CORE(sbt11, h00, h11, e11, f11, f21, zero512, \
+                                 e_ins512, oe_ins512, e_del512, oe_del512); \
+                maxRS1 = _mm512_max_epi16(maxRS1, h11); \
+                y1_512 = _mm512_mask_mov_epi16(y1_512, _mm512_cmpeq_epi16_mask(maxRS1, h11), j512); \
+                _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH16), f21); \
+                _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH16), h10); \
+                h10 = h11; \
+                if (QCAP) hqe512 = _mm512_mask_mov_epi16(hqe512, _mm512_cmpeq_epi16_mask(j512, qlen512), h11); \
+            }
             j512 = _mm512_set1_epi16(beg);
             __m512i hqe512 = zero512;
             {
+                /* [fast_lo, fast_hi): the columns every live lane has in band (head <= j < tail) */
+                int fast_lo, fast_hi;
+                {
+                    const __mmask32 lv = _mm512_movepi16_mask(exit0);
+                    const __m512i hd = _mm512_mask_mov_epi16(_mm512_set1_epi16(INT16_MIN), lv, head512);
+                    const __m512i tl = _mm512_mask_mov_epi16(_mm512_set1_epi16(INT16_MAX), lv, tail512);
+                    const __m256i hd16 = _mm256_max_epi16(_mm512_castsi512_si256(hd), _mm512_extracti64x4_epi64(hd, 1));
+                    const __m256i tl16 = _mm256_min_epi16(_mm512_castsi512_si256(tl), _mm512_extracti64x4_epi64(tl, 1));
+                    const __m128i hd8 = _mm_max_epi16(_mm256_castsi256_si128(hd16), _mm256_extracti128_si256(hd16, 1));
+                    const __m128i tl8 = _mm_min_epi16(_mm256_castsi256_si128(tl16), _mm256_extracti128_si256(tl16, 1));
+                    /* signed max / min through the unsigned minpos: x ^ 0x7FFF reverses the
+                     * signed order, x ^ 0x8000 keeps it */
+                    fast_lo = (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(hd8, _mm_set1_epi16(0x7FFF)))) ^ 0x7FFF);
+                    fast_hi = (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(tl8, _mm_set1_epi16((int16_t) 0x8000)))) ^ 0x8000);
+                }
+                fast_lo = std::min(std::max(fast_lo, beg), end);
+                fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
-                for (j = beg; j < jq_; j++) C16_CELL512(0)
-                for (j = jq_; j < end; j++) C16_CELL512(1)
+#define C16_SEG(LO, HI, CELL) \
+                { const int m_ = jq_ < (LO) ? (LO) : (jq_ > (HI) ? (HI) : jq_); \
+                  for (j = (LO); j < m_; j++) CELL(0) \
+                  for (j = m_; j < (HI); j++) CELL(1) }
+                C16_SEG(beg, fast_lo, C16_CELL512)
+                C16_SEG(fast_lo, fast_hi, C16_CELL512_FAST)
+                C16_SEG(fast_hi, end, C16_CELL512)
+#undef C16_SEG
             }
+#undef C16_CELL512_FAST
 #undef C16_CELL512
             {
                 __mmask32 cmp1 = _mm512_cmpgt_epi16_mask(j512, tail512) | _mm512_cmpgt_epi16_mask(head512, j512);
