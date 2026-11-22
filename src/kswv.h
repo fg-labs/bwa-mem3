@@ -436,8 +436,9 @@ private:
 				   int32_t numPairs,
 				   int phase);
 
-	/* Templated u8 kernel body; see kswv_neon_u8_impl. Sgn: the signed-domain FScan body. */
-	template<bool HasFreed, bool Cpg, bool FScan, bool Sgn>
+	/* Templated u8 kernel body; see kswv_neon_u8_impl. Sgn: the signed-domain FScan body.
+	 * RowPair sweeps two target rows per column (FScan bodies only; BWA3_RESCUE_ROWPAIR). */
+	template<bool HasFreed, bool Cpg, bool FScan, bool Sgn, bool RowPair>
 	KSWV_KERNEL_ALIGN
 	int kswv256_u8_impl(uint8_t seq1SoA[],
 				   uint8_t seq2SoA[],

@@ -91,6 +91,14 @@ const char *kswv_tier() { return bwa_tests::kswv_batch_tier_name(); }
 // Whether run_kswv_batch binds the AVX-512BW kernel object.
 bool kswv_avx512bw() { return bwa_tests::kswv_batch_tier() == BWAMEM3_TIER_AVX512BW; }
 
+// Whether run_kswv_batch binds an x86 kswv (AVX2 or AVX-512BW): both u8 FScan
+// bodies have a two-row sweep that ROWPAIR=1 forces, so their one-row sweeps
+// need a ROWPAIR=0 arm.
+bool kswv_x86_pairs_rows() {
+    const auto t = bwa_tests::kswv_batch_tier();
+    return t == BWAMEM3_TIER_AVX512BW || t == BWAMEM3_TIER_AVX2;
+}
+
 } // namespace
 
 TEST_CASE("kswv::getScores8 matches scalar ksw_align2 on 10k random + curated edge pairs"
@@ -274,13 +282,14 @@ TEST_CASE("kswv handles every curated edge case identically to scalar"
 
 // The two-row (KSWV_NEON_U8_CELL_PAIR) and one-row (KSWV_NEON_U8_CELL) macros
 // restate the same u8-rescue recurrence, so a change applied to one but not the
-// other would diverge silently; the AVX-512BW u8 FScan body pairs rows the same
-// way (its one-row and two-row cells restate the recurrence too).
+// other would diverge silently; the AVX2 and AVX-512BW u8 FScan bodies pair rows
+// the same way (their one-row and two-row cells restate the recurrence too).
 // rescue_rowpair_enabled() reads BWA3_RESCUE_ROWPAIR on every call, so this
 // drives one batch through getScores8 with pairing off then on. Two gates:
 //   * strict all-field A/B (one-row == two-row) catches drift between the macros;
 //   * an INDEPENDENT scalar oracle on the one-row arm — the shared row epilogue
-//     (KSWV_U8_EPILOGUE on NEON, KSWV512_U8_EPILOGUE on AVX-512BW) means a bug
+//     (KSWV_U8_EPILOGUE on NEON, KSWV256_U8_EPILOGUE on AVX2, KSWV512_U8_EPILOGUE
+//     on AVX-512BW) means a bug
 //     there shifts BOTH arms together, so the A/B alone would stay
 //     green; the existing scalar-oracle cases run only the default (pairing-on)
 //     mode, leaving the one-row path without a reference otherwise.
@@ -288,12 +297,10 @@ TEST_CASE("kswv u8 rescue: BWA3_RESCUE_ROWPAIR off == on, and one-row matches sc
           * doctest::test_suite("unit/kswv")) {
 
 #if !defined(__ARM_NEON) && !defined(__aarch64__)
-    // BWA3_RESCUE_ROWPAIR gates the NEON u8 kernel and the AVX-512BW u8 FScan
-    // body; on the avx2 tier run_kswv_batch binds kswv256_u8, where both arms run
-    // identical code, so this case would pass without exercising the row-pair
-    // logic.
-    if (!kswv_avx512bw()) {
-        MESSAGE("skipped: BWA3_RESCUE_ROWPAIR affects the NEON and AVX-512BW u8 rescue kernels only, and "
+    // BWA3_RESCUE_ROWPAIR gates the NEON u8 kernel and the AVX2 and AVX-512BW u8
+    // FScan bodies; on x86 run_kswv_batch binds one of the last two.
+    if (!kswv_avx512bw() && bwa_tests::kswv_batch_tier() != BWAMEM3_TIER_AVX2) {
+        MESSAGE("skipped: BWA3_RESCUE_ROWPAIR affects the NEON, AVX2 and AVX-512BW u8 rescue kernels only, and "
                 "run_kswv_batch binds " << std::string(kswv_tier()));
         return;
     }
@@ -539,8 +546,8 @@ TEST_CASE("kswv u16 rescue: ROWPAIR/LAZYQE configurations agree, and one-row mat
 // (`if (j < jend_) { ...; d1 = d1b; }`) handles. No other case drives USQADD=0.
 // Pairing is held ON so it is the two-row biased body (and its odd tail) that
 // USQADD toggles; the odd query lengths in build_edge_cases make the tail odd.
-// AVX-512BW builds also run every check with pairing OFF, since there the
-// default u8 FScan bodies pair rows and the one-row sweeps need their own arm.
+// x86 builds (AVX2 and AVX-512BW) also run every check with pairing OFF, since
+// both u8 FScan bodies have a two-row sweep and the one-row sweeps need their own arm.
 // Strict all-field A/B against the default (saturating) arm, plus the biased arm
 // against the independent scalar oracle.
 TEST_CASE("kswv u8 rescue: BWA3_RESCUE_USQADD off == on, and biased body matches scalar"
@@ -561,10 +568,10 @@ TEST_CASE("kswv u8 rescue: BWA3_RESCUE_USQADD off == on, and biased body matches
     scalar_aln.reserve(pairs.size());
     for (const auto &p : pairs) scalar_aln.push_back(bwa_tests::run_scalar_ksw(p, mat));
 
-    // On AVX-512BW the u8 FScan bodies pair rows by default, so also run both
-    // bodies with ROWPAIR=0 there to keep their one-row sweeps covered.
+    // The x86 u8 FScan bodies (AVX2 and AVX-512BW) pair rows under ROWPAIR=1, so
+    // also run both bodies with ROWPAIR=0 there to keep their one-row sweeps covered.
     std::vector<const char *> rowpairs = {"1"};
-    if (kswv_avx512bw()) rowpairs.push_back("0");
+    if (kswv_x86_pairs_rows()) rowpairs.push_back("0");
     for (const char *rowpair : rowpairs) {
         CAPTURE(std::string(rowpair));
         ScopedEnv rp("BWA3_RESCUE_ROWPAIR", rowpair);
@@ -649,8 +656,8 @@ TEST_CASE("kswv u8 rescue: BWA3_RESCUE_USQADD off == on, and biased body matches
 // otherwise). For each body the flag reaches -- on
 // NEON one-row, two-row inline argmax, two-row lazy, and the biased (USQADD=0)
 // two-row body; on x86 the signed-domain form (the default, which USQADD
-// selects) and the biased form of each tier's body, and on AVX-512BW both again
-// with ROWPAIR=0, since its default u8 FScan bodies pair rows -- one batch runs
+// selects) and the biased form of each tier's body, and both again with
+// ROWPAIR=0, since both x86 u8 FScan bodies pair rows under ROWPAIR=1 -- one batch runs
 // with FSCAN off then on and must agree on every field. The FSCAN arm of the
 // default configuration is also checked against the independent scalar
 // oracle. build_edge_cases' ragged lengths put pad rows and pad columns in most
@@ -686,9 +693,9 @@ TEST_CASE("kswv u8 rescue: BWA3_RESCUE_FSCAN off == on in every u8 body, and FSC
         {"x86 biased",      "1", "1", "0", false},  // AVX2 / AVX-512BW: the biased FScan body (USQADD=0)
 #endif
     };
-    if (kswv_avx512bw()) {
-        // AVX-512BW pairs rows in its u8 FScan bodies, so the defaults above run
-        // the two-row sweep; these keep its one-row sweep under both regimes.
+    if (kswv_x86_pairs_rows()) {
+        // The AVX2 and AVX-512BW u8 FScan bodies pair rows under ROWPAIR=1, so the
+        // arms above run the two-row sweep; these keep the one-row sweep under both regimes.
         configs.push_back({"x86 one-row",        "0", "1", "1", false});
         configs.push_back({"x86 one-row biased", "0", "1", "0", false});
     }
@@ -791,9 +798,9 @@ TEST_CASE("kswv u8 FScan: the two-row sweep agrees with FSCAN off and scalar at 
         {"two-row inline", "1", "0", "1", false},
         {"two-row biased", "1", "1", "0", false},
     };
-    if (kswv_avx512bw()) {
-        // AVX-512BW's default u8 FScan bodies pair rows; keep the one-row sweeps
-        // covered at every short query length too.
+    if (kswv_x86_pairs_rows()) {
+        // The AVX2 and AVX-512BW u8 FScan bodies pair rows under ROWPAIR=1; keep the
+        // one-row sweeps covered at every short query length too.
         configs.push_back({"one-row",        "0", "1", "1", false});
         configs.push_back({"one-row biased", "0", "1", "0", false});
     }
@@ -1167,9 +1174,9 @@ void check_fscan_off_on(const std::string &what, const std::vector<bwa_tests::Te
         {"x86 biased",     "1", "1", "0", false},  // x86 u8 only: the biased FScan body (USQADD=0)
 #endif
     };
-    if (kswv_avx512bw()) {
-        // u8 only: the AVX-512BW u8 FScan bodies pair rows by default; these keep
-        // their one-row sweep (ROWPAIR does not reach the x86 16-bit bodies).
+    if (kswv_x86_pairs_rows()) {
+        // u8 only: the AVX2 and AVX-512BW u8 FScan bodies pair rows under ROWPAIR=1;
+        // these keep their one-row sweep (ROWPAIR does not reach the x86 16-bit bodies).
         configs.push_back({"x86 one-row",        "0", "1", "1", false});
         configs.push_back({"x86 one-row biased", "0", "1", "0", false});
     }

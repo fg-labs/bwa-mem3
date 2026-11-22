@@ -1,14 +1,14 @@
 // test/unit/test_kswv_rowpair_u8.cpp
 //
 // The u8 kswv FScan body sweeps two target rows per column (BWA3_RESCUE_ROWPAIR,
-// default on) on NEON and on AVX-512BW; BWA3_RESCUE_ROWPAIR=0 restores the
+// default on) on NEON, AVX2 and AVX-512BW; BWA3_RESCUE_ROWPAIR=0 restores the
 // one-row sweep. The two sweeps must give every output field bit for bit.
 //
 // The kernel is reached through make_kswv (bwa_tests::run_kswv_batch_runtime),
 // which dispatches on the RUNTIME tier and honors BWAMEM3_FORCE_TIER, so this
-// reaches the AVX-512BW kernel on a capable host. On AVX2 both arms run the same one-row
-// kernel, so the case would pass without exercising the pair: it is registered
-// as skipped there (and on the SSE tiers, which have no batched kswv kernel).
+// reaches the AVX-512BW kernel on a capable host and the AVX2 one under
+// BWAMEM3_FORCE_TIER=avx2. The SSE tiers have no batched kswv kernel, so the case
+// is registered as skipped there.
 //
 // Shapes the two-row sweep treats specially:
 //   * an odd last row, which takes the one-row sweep (odd and even maxLen1);
@@ -62,14 +62,15 @@ constexpr int kMaxRefLen = 461;
 constexpr int kMaxQryLen = 151;
 constexpr uint8_t kDash  = 5;   // the former '-' code; still a table-scored query byte
 
-// The tiers whose u8 FScan body sweeps two rows: NEON and AVX-512BW. AVX2 has
-// a batched kswv kernel but only the one-row sweep; the SSE classes exit().
+// The tiers whose u8 FScan body sweeps two rows: NEON, AVX2 and AVX-512BW; the
+// SSE classes have no batched kswv kernel (they exit()).
 // Read when the test case registers (before main), so a BWAMEM3_FORCE_TIER
 // override must already be in the environment.
 bool rowpair_tier() {
     bwamem3_simd_init();
     const int tier = bwamem3_simd_tier();
-    return tier == BWAMEM3_TIER_AVX512BW || tier == BWAMEM3_TIER_NEON;
+    return tier == BWAMEM3_TIER_AVX512BW || tier == BWAMEM3_TIER_AVX2
+        || tier == BWAMEM3_TIER_NEON;
 }
 
 
