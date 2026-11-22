@@ -111,9 +111,17 @@ int read_memo_should_arm(int64_t dup_pairs);
  * (probe + align + copy) into the ON or OFF accumulator (per `armed`, which MUST
  * match read_memo_should_arm) and latches on the measured mean difference, so the
  * copy/compaction overhead is charged rather than assumed away. `copy_ns` is
- * ignored when `armed` is false (no copy pass ran). Controller runs in auto only. */
+ * ignored when `armed` is false (no copy pass ran). Controller runs in auto only;
+ * `meth_rule` (the --meth auto rule decided `armed`) records the stats only. */
 void read_memo_controller_observe(const read_memo_result &r, uint64_t align_ns,
-                                  uint64_t copy_ns, bool armed);
+                                  uint64_t copy_ns, bool armed,
+                                  bool meth_rule = false);
+
+/* --meth under auto (see read_memo.cpp): whether this run uses the --meth
+ * rule instead of the net-cycles controller, and the rule's arm decision for a
+ * chunk the pre-pass just counted (its duplicate rate is at least 2%). */
+int read_memo_meth_auto(const mem_opt_t *opt);
+int read_memo_meth_should_arm(const read_memo_result &r);
 
 /* Current controller decision for the memoize path:
  * READMEMO_ON while auto is latched-on or mode==on; READMEMO_OFF otherwise. */

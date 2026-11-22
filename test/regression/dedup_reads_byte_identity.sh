@@ -239,6 +239,56 @@ mm=$(mdupn "$W/mmix") || fail "--meth stats run failed (mmix)"
 [[ "${md:-0}" -eq 4200 ]] || fail "--meth memo: expected 4200 duplicate pairs on mdup, got ${md:-0}"
 [[ "${mm:-0}" -eq 3600 ]] || fail "--meth memo: expected 3600 duplicate pairs on mmix (original bases split groups), got ${mm:-0}"
 ok "--meth memoize path exercised (mdup $md, mmix $mm duplicate pairs)"
+# --meth auto arms a chunk on its own duplicate rate (>= 2%) instead of the
+# net-cycles A/B, so on the dup-rich fixture it arms from the first chunk; and
+# after a near-duplicate-free chunk it skips the pre-pass for a while. Both
+# keep the output equal to off: a dup-rich multi-chunk run (armed chunks) and a
+# duplicate-free one (skipped chunks).
+mauto=""
+if ! mauto=$(BWAMEM3_DEDUP_READS_STATS=1 "$BWA_MEM3" mem --meth -t 1 "$W/phixm.fa" \
+    "$W/mdup_1.fq" "$W/mdup_2.fq" 2>&1 > /dev/null | grep 'dedup-reads-stats'); then
+    fail "--meth auto stats run failed"
+fi
+marm=$(awk -F'armed_chunks=' '{split($2, a, "/"); print a[1]}' <<< "$mauto")
+[[ "${marm:-0}" -ge 1 ]] || fail "--meth auto did not arm on the dup-rich fixture ($mauto)"
+bsconv "$W/uniq_1.fq" "$W/muniq_1.fq" r1 all || fail "generate meth unique R1"
+bsconv "$W/uniq_2.fq" "$W/muniq_2.fq" r2 all || fail "generate meth unique R2"
+for p in mdup muniq; do
+    for mode in off auto; do
+        "$BWA_MEM3" mem --meth -K "$KS" --dedup-reads "$mode" -t 4 "$W/phixm.fa" "$W/${p}_1.fq" "$W/${p}_2.fq" \
+            2> "$W/mk_${p}_$mode.err" | grep -v '^@PG' > "$W/mk_${p}_$mode.sam" \
+            || fail "--meth -K $KS $p $mode: $(tail -1 "$W/mk_${p}_$mode.err")"
+    done
+    cmp "$W/mk_${p}_off.sam" "$W/mk_${p}_auto.sam" || fail "--meth multi-chunk auto != off ($p)"
+done
+ok "--meth auto rule (armed $marm chunk(s) on mdup; multi-chunk auto == off on mdup and muniq)"
+# The skip itself, not only its output: duplicate-free chunks, then dup-rich ones. The first chunk
+# is under the 5 per mille floor, so auto skips the pre-pass for the default re-probe period (far
+# longer than this run) and memoizes no chunk, though the later ones are mostly duplicates. Probing
+# again after every skipped chunk (BWAMEM3_DEDUP_READS_REPROBE=1) memoizes some of them, so the
+# input can arm, and a run that stopped skipping would too.
+cat "$W/muniq_1.fq" "$W/mdup_1.fq" > "$W/mud_1.fq" || fail "build the unique-then-dup R1"
+cat "$W/muniq_2.fq" "$W/mdup_2.fq" > "$W/mud_2.fq" || fail "build the unique-then-dup R2"
+mudrun() { # mudrun <tag> [env...]: SAM to $W/mud_<tag>.sam, stderr (stats line) to $W/mud_<tag>.err
+    local tag=$1
+    shift
+    env BWAMEM3_DEDUP_READS_STATS=1 "$@" "$BWA_MEM3" mem --meth -K "$KS" -t 1 "$W/phixm.fa" \
+        "$W/mud_1.fq" "$W/mud_2.fq" 2> "$W/mud_$tag.err" | grep -v '^@PG' > "$W/mud_$tag.sam" \
+        || fail "--meth unique-then-dup $tag run failed: $(tail -1 "$W/mud_$tag.err")"
+}
+armed_of() { awk -F'armed_chunks=' '{split($2, a, "/"); print a[1]}' <<< "$1"; }
+chunks_of() { awk -F'armed_chunks=' '{split($2, a, "/"); print a[2] + 0}' <<< "$1"; }
+mudrun off BWAMEM3_DEDUP_READS=off
+mudrun skip BWAMEM3_DEDUP_READS=auto
+mudrun probe BWAMEM3_DEDUP_READS=auto BWAMEM3_DEDUP_READS_REPROBE=1
+mskip=$(grep 'dedup-reads-stats' "$W/mud_skip.err") || fail "--meth unique-then-dup: no stats line"
+mprobe=$(grep 'dedup-reads-stats' "$W/mud_probe.err") || fail "--meth unique-then-dup REPROBE=1: no stats line"
+[[ $(chunks_of "$mskip") -gt 1 ]] || fail "--meth unique-then-dup: expected several chunks ($mskip)"
+[[ $(armed_of "$mskip") -eq 0 ]] || fail "--meth auto memoized after a duplicate-free chunk ($mskip)"
+[[ $(armed_of "$mprobe") -ge 1 ]] || fail "--meth auto at REPROBE=1 never memoized the dup-rich chunks ($mprobe)"
+cmp "$W/mud_off.sam" "$W/mud_skip.sam" || fail "--meth unique-then-dup auto != off"
+cmp "$W/mud_off.sam" "$W/mud_probe.sam" || fail "--meth unique-then-dup auto REPROBE=1 != off"
+ok "--meth auto skips the pre-pass after a duplicate-free chunk ($mskip; at REPROBE=1: $mprobe)"
 
 # CLI validation: a bad value and an explicit-but-empty value are both fatal
 # (the empty form must NOT silently inherit the env), and usage advertises the

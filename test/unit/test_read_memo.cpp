@@ -425,3 +425,62 @@ TEST_CASE("--meth: pairs alike in projected bases but not in original ones are n
     CHECK(o.st.role[2] == READ_MEMO_ROLE_REP);
     CHECK(o.st.role[3] == READ_MEMO_ROLE_REP);
 }
+
+TEST_CASE("--meth auto: arm on a 2% duplicate rate; skip the pre-pass after a near-duplicate-free chunk"
+          * doctest::test_suite("unit/read_memo")) {
+    if (read_memo_verify()) {   // VERIFY keeps the full pre-pass on every chunk
+        MESSAGE("skipped: BWAMEM3_DEDUP_READS_VERIFY is set, so auto never skips the pre-pass");
+        return;
+    }
+    mem_opt_t *opt = mem_opt_init();
+    REQUIRE(opt != NULL);
+    opt->flag |= MEM_F_PE;
+    opt->meth_mode = 1;
+    mem_dedup_reads_configure("auto");
+    read_memo_reset_for_testing();
+    CHECK(read_memo_meth_auto(opt) == 1);
+
+    // Arm threshold: 2 duplicates in 100 pairs arms, 1 does not.
+    CHECK(read_memo_meth_should_arm(read_memo_result{ 100, 2, 0 }) == 1);
+    CHECK(read_memo_meth_should_arm(read_memo_result{ 100, 1, 0 }) == 0);
+    CHECK(read_memo_meth_should_arm(read_memo_result{ 0, 0, 0 }) == 0);
+
+    // 400 distinct pairs (0 duplicates, < 0.5%): the next chunk's pre-pass is
+    // skipped, so its duplicates are not counted and every pair is a REP.
+    auto make = [](PairSet &ps, int distinct, int copies) {
+        for (int i = 0; i < distinct; ++i)
+            for (int c = 0; c < copies; ++c) {
+                std::string r1 = longread('A', 'C'), r2 = longread('G', 'T');
+                for (int b = 0; b < 12; ++b) { r1[40 + b] = "ACGT"[(i >> (2 * (b % 6))) & 3]; r2[40 + b] = "ACGT"[(i >> b) & 3]; }
+                ps.add(r1, r2);
+            }
+    };
+    auto run_meth = [&](PairSet &ps, read_memo_state *st) {
+        ps.seqs.assign(ps.bases.size(), bseq1_t{});
+        for (size_t i = 0; i < ps.bases.size(); ++i) {
+            memset(&ps.seqs[i], 0, sizeof(bseq1_t));
+            ps.seqs[i].seq = &ps.bases[i][0];
+            ps.seqs[i].l_seq = (int)ps.bases[i].size();
+            ps.seqs[i].meth_orig_seq = &ps.bases[i][0];
+            ps.seqs[i].meth_base_ot = (i & 1) ? 0 : 1;
+        }
+        return read_memo_prepass(opt, ps.seqs.data(), (int)ps.seqs.size(), st);
+    };
+    PairSet uniq, dups;
+    make(uniq, 400, 1);
+    make(dups, 50, 4);
+    OwnedState a, b, c;
+    CHECK(run_meth(uniq, &a.st).dup_pairs == 0);
+    read_memo_result rs = run_meth(dups, &b.st);
+    CHECK(rs.pairs == 200);
+    CHECK(rs.dup_pairs == 0);
+    for (int i = 0; i < 200; ++i) CHECK(b.st.role[i] == READ_MEMO_ROLE_REP);
+    // After a reset the same chunk is counted: 150 duplicates of 200 pairs.
+    read_memo_reset_for_testing();
+    CHECK(run_meth(dups, &c.st).dup_pairs == 150);
+    // Non-meth input never takes the --meth rule.
+    opt->meth_mode = 0;
+    CHECK(read_memo_meth_auto(opt) == 0);
+    read_memo_reset_for_testing();
+    free(opt);
+}

@@ -6261,7 +6261,7 @@ void mem_process_seqs(mem_opt_t *opt,
      * style), plus the BWAMEM3_DEDUP_READS_VERIFY regs-invariance instrument. */
     /* g_readmemo_state is now file-scope (see above) so it can be freed at
      * shutdown by mem_readmemo_teardown(); same single-instance lifetime. */
-    read_memo_result rm_r; bool rm_measure = false, rm_arm = false;
+    read_memo_result rm_r; bool rm_measure = false, rm_arm = false, rm_meth_rule = false;
     /* VERIFY (BWAMEM3_DEDUP_READS_VERIFY) is a correctness instrument, not a
      * memoization mode: it must run whenever the prepass can identify DUP pairs,
      * independently of whether the memo is armed. Force the prepass on under
@@ -6283,7 +6283,11 @@ void mem_process_seqs(mem_opt_t *opt,
             rm_r = read_memo_prepass(opt, seqs, n_, &g_readmemo_state);
         }
         rm_measure = true;
-        rm_arm = read_memo_should_arm(rm_r.dup_pairs) != 0;
+        /* --meth under auto arms on the chunk's duplicate rate (read_memo.cpp);
+         * everything else goes through the net-cycles controller. */
+        rm_meth_rule = read_memo_meth_auto(opt) != 0;
+        rm_arm = rm_meth_rule ? read_memo_meth_should_arm(rm_r) != 0
+                              : read_memo_should_arm(rm_r.dup_pairs) != 0;
     }
     /* Set w.memo (so the per-pair pass can find DUP/REP roles) when the memo is
      * armed OR when VERIFY needs to compare unarmed DUP pairs. Under VERIFY the
@@ -6343,7 +6347,7 @@ void mem_process_seqs(mem_opt_t *opt,
                          std::chrono::steady_clock::now() - rm_c0).count();
     }
     if (rm_measure)
-        read_memo_controller_observe(rm_r, rm_align_ns, rm_copy_ns, rm_arm);
+        read_memo_controller_observe(rm_r, rm_align_ns, rm_copy_ns, rm_arm, rm_meth_rule);
 
 
     // PAIRED_END

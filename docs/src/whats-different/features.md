@@ -487,6 +487,11 @@ It accepts three values:
   runtime (align work avoided versus fingerprint/copy overhead), latch ON or OFF
   from the measured sign, and periodically re-probe. Alignment records stay
   byte-identical either way.
+  Under `--meth`, `auto` instead memoizes a chunk when at least 2% of its pairs
+  are duplicates (EM-seq libraries run about 3% within a chunk; a methylation
+  run has too few chunks for the measured A/B to settle), and after a chunk
+  with under 0.5% duplicates it skips the duplicate search for the next
+  re-probe period (`BWAMEM3_DEDUP_READS_REPROBE` pairs).
 
 The dedup window is one align invocation (the `-K` chunk): duplicates are
 collapsed within a chunk only, because the alignment result depends on chunk-scoped
