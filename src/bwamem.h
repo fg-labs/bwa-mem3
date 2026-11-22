@@ -1091,6 +1091,11 @@ void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArray,
 bool bsw16_len1_major_order(const SeqPair *pairArray, int32_t count);
 void sortPairsLen16(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32_t *hist,
                     bool diverted);
+/* The 16-bit ladder's long-pair split under the certified band: moves the pairs of pa[0, n) whose
+ * shorter side is at least maxlen (min(len1, len2) >= maxlen; none when maxlen <= 0) to the front
+ * and returns how many; those skip the narrow rung (BWA3_BSW16_PROBE_MAXLEN, default 160). Exposed
+ * for test/unit/test_bsw16_probe_skip.cpp; see bwamem.cpp. */
+int bsw16_probe_skip_front_at(SeqPair *pa, int n, int maxlen);
 /* Test seam for test/unit/test_bandedswa_lane_indep.cpp and test/unit/test_bsw16_pair_order.cpp;
  * the aligner does not call it. Runs one extension-tier kernel call on `bsw` the way the aligner
  * does outside --meth: extension dedup (BWAMEM3_DEDUP / mem_dedup_configure) over the n pairs,

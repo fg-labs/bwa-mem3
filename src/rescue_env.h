@@ -1,9 +1,10 @@
 /* Shared readers for the BWA3_RESCUE_* knobs (kswv.cpp, rescue_prune.h, rescue_band.h), also used
  * for other env knobs (the staged extension's BWA3_EXT_STAGED / BWA3_EXT_WAVES /
- * BWA3_EXT_WIDE_MINLEN / BWA3_P3_FORCE_FALLBACK in bwamem.cpp; bwa3_env_pin01_parse, at the end,
- * for the 0/1 pins in lockstep_width.cpp and simd_dispatch.cpp; bwa3_env_int_strict for the
- * work-item pooling knobs, which are fatal on a bad value). Only BWA3_RESCUE_* names belong
- * in the lint-checked knob list below.
+ * BWA3_EXT_WIDE_MINLEN / BWA3_P3_FORCE_FALLBACK, the probe rung's BWA3_PROBE_RUNG_MIN_GROUPS /
+ * BWA3_PROBE_RUNG_LANE_BAND / BWA3_BSW16_PROBE_MAXLEN in bwamem.cpp; bwa3_env_pin01_parse, at
+ * the end, for the 0/1 pins in lockstep_width.cpp and simd_dispatch.cpp; bwa3_env_int_strict for the
+ * work-item pooling knobs, which are fatal on a bad value). Only BWA3_RESCUE_* names belong in the
+ * lint-checked knob list below.
  *
  * rescue_env_int: an integer tuning knob, read once per process into a function-local static by
  * its caller. It must be a non-negative decimal integer. An unset or empty knob silently takes the

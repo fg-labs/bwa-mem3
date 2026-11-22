@@ -8755,6 +8755,67 @@ static bool probe_rung_lane_band_enabled()
  * and one below 0 (a negative -L makes the clip slack negative) is reported as 0. */
 #define PROBE_RUNG_LANE_HIST 32
 
+/* The 16-bit ladder's narrow rung (band_cert, w = INIT_W(opt->w) < opt->w) finalizes a pair only
+ * when its certificate holds at that width, which needs a score within about w * e_min of the
+ * pair's perfect score. Long pairs rarely get there: on long single-end reads (53-1040 bp) the
+ * rung accepted 55-81% of the pairs whose shorter side is under 96 bases, 37% at 128-159, 28% at
+ * 160-191, 19% at 192-223 and at most 10% from 224 on, while the narrow run costs about a quarter
+ * of the opt->w run that every rejected pair then makes as well. Pairs at or past this length (min(len1, len2)) skip
+ * the narrow rung and start at opt->w. That is the non-adaptive ladder for those pairs, which the
+ * certified ladder is byte-identical to by construction (see band_cert_accept), so only the work
+ * changes. Certified ladder only (opt->band_cert): --adaptive-band's narrowing rung is untouched.
+ * BWA3_BSW16_PROBE_MAXLEN overrides the length; 0 keeps every pair on the rung. */
+#define BSW16_PROBE_MAXLEN_DEFAULT 160
+static int bsw16_probe_maxlen()
+{
+    static const int v = rescue_env_int("BWA3_BSW16_PROBE_MAXLEN", BSW16_PROBE_MAXLEN_DEFAULT);
+    return v;
+}
+/* Move the pairs of pa[0, n) that skip the 16-bit narrow rung at cutoff maxlen (min(len1, len2)
+ * >= maxlen > 0; at maxlen <= 0 none does) to the front; returns how many. The order of the pairs
+ * does not matter to the ladder: the kernels sort their batch and every result goes back through
+ * (seqid, regid). The rung then runs on the tail, whose end is the array's end as before, so the
+ * kernels' lane padding past it lands where it always did. Declared in bwamem.h for
+ * test/unit/test_bsw16_probe_skip.cpp; the aligner calls it at bsw16_probe_maxlen(). */
+int bsw16_probe_skip_front_at(SeqPair *pa, int n, int maxlen)
+{
+    if (maxlen <= 0) return 0;
+    int k = 0;
+    for (int l = 0; l < n; l++) {
+        if ((pa[l].len1 < pa[l].len2 ? pa[l].len1 : pa[l].len2) >= maxlen) {
+            if (l != k) std::swap(pa[l], pa[k]);
+            k++;
+        }
+    }
+    return k;
+}
+static int bsw16_probe_skip_front(SeqPair *pa, int n)
+{
+    return bsw16_probe_skip_front_at(pa, n, bsw16_probe_maxlen());
+}
+
+/* BWA3_PROBE_RUNG_STATS=1: the probe rung's opt-in routing records on stderr ([probe-rung],
+ * [probe-rung-lanes] and [probe-rung-skip16]), so regression tests can tell a bypassed rung or
+ * an unused knob from byte-identical output. */
+static bool probe_rung_stats_enabled()
+{
+    static const bool on = [] {
+        const char *e = getenv("BWA3_PROBE_RUNG_STATS");
+        return e && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+/* With BWA3_PROBE_RUNG_STATS=1, one [probe-rung-skip16] line per 16-bit ladder that ran the
+ * skip, printed after its narrow rung's call: how many of its n pairs skipped the narrow rung
+ * (bsw16_probe_skip_front) and how many that call was handed (ran). */
+static void probe_rung_report_skip16(int is_left, int skipped, int n, int ran)
+{
+    if (n > 0 && probe_rung_stats_enabled())
+        fprintf(stderr, "[probe-rung-skip16] side=%s maxlen=%d skipped=%d of=%d ran=%d\n",
+                is_left ? "left" : "right", bsw16_probe_maxlen(), skipped, n, ran);
+}
+
 static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_alnreg_v *av_v,
         IBandedPairWiseSW *sym, IBandedPairWiseSW *ot, IBandedPairWiseSW *ob,
         SeqPair *pair_ar, uint8_t *ref, uint8_t *qer, int nump,
@@ -8856,10 +8917,7 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
 
     /* Opt-in observations use the actual counts on both sides of the carry, so
      * regression tests can distinguish a bypassed rung from byte-identical output. */
-    static const bool report_routing = [] {
-        const char *e = getenv("BWA3_PROBE_RUNG_STATS");
-        return e && strcmp(e, "1") == 0;
-    }();
+    const bool report_routing = probe_rung_stats_enabled();
     int raw_cnt[NBUCK] = {0};
     if (report_routing)
         for (int b = 0; b < NBUCK; b++) raw_cnt[b] = cnt[b];
@@ -11078,26 +11136,33 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     nump = bsw_tb_probe_rung(BSW_TIER_16, opt, av_v, bswLeft.get(), bswLeftOt.get(), bswLeftOb.get(),
                              pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads,
                              pair_ar_aux, hist, seq_, opt->pen_clip5, /*is_left=*/1, tid);
+    /* long pairs skip the narrow rung (bsw16_probe_skip_front): they are pair_ar[0, nskip16l) */
+    const int nskip16l = opt->band_cert && init_w < opt->w ? bsw16_probe_skip_front(pair_ar, nump) : 0;
     for ( i=0; i<BAND_NBAND(init_w); i++)
     {
         int32_t w = BAND_WIDTH(init_w, i);
+        const int skip = i == 0 ? nskip16l : 0;
+        SeqPair *const run_ar = pair_ar + skip;
+        const int run_n = nump - skip;
         // int64_t tim = __rdtsc();
         bsw_run_tier(BSW_TIER_16, opt, av_v,
                      bswLeft.get(), bswLeftOt.get(), bswLeftOb.get(),
-                     pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w,
+                     run_ar, seqBufLeftRef, seqBufLeftQer, run_n, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
                      * track pair_ar_aux (distinct from pair_ar after the retry swap),
                      * not the static seqPairArrayAux which pair_ar can alias. */
+        /* the narrow rung's call, as run: the pairs it was handed (run_n) next to the skip */
+        if (i == 0 && opt->band_cert && init_w < opt->w) probe_rung_report_skip16(1, nskip16l, nump, run_n);
 
         // CHN-16: dead tprof[PE5]/[PE6] counters removed (every worker bumped column 0)
         // tprof[MEM_ALN2_B][tid] += __rdtsc() - tim;
 
         int num = 0;
-        for (int l=0; l<nump; l++)
+        for (int l=0; l<run_n; l++)
         {
-            ext_prefetch_region_ahead(av_v, pair_ar, l, nump);
+            ext_prefetch_region_ahead(av_v, run_ar, l, run_n);
             mem_alnreg_t *a;
-            SeqPair *sp = &pair_ar[l];
+            SeqPair *sp = &run_ar[l];
             a = &(av_v[sp->seqid].a[sp->regid]); // prev
 
             int prev = a->score;
@@ -11135,6 +11200,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                 pair_ar_aux[num++] = *sp;
             }
         }
+        /* the pairs that skipped the narrow rung go on to the next rung untouched */
+        for (int l = 0; l < skip; l++) pair_ar_aux[num++] = pair_ar[l];
         nump = num;
         SeqPair *tmp = pair_ar;
         pair_ar = pair_ar_aux;
@@ -11465,27 +11532,34 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                              pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads,
                              pair_ar_aux, hist, seq_, opt->pen_clip3, /*is_left=*/0, tid);
 
+    /* long pairs skip the narrow rung, as on the left */
+    const int nskip16r = opt->band_cert && init_w < opt->w ? bsw16_probe_skip_front(pair_ar, nump) : 0;
     for ( i=0; i<BAND_NBAND(init_w); i++)
     {
         int32_t w = BAND_WIDTH(init_w, i);
+        const int skip = i == 0 ? nskip16r : 0;
+        SeqPair *const run_ar = pair_ar + skip;
+        const int run_n = nump - skip;
         // uint64_t tim = __rdtsc();
         bsw_run_tier(BSW_TIER_16, opt, av_v,
                      bswRight.get(), bswRightOt.get(), bswRightOb.get(),
-                     pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w,
+                     run_ar, seqBufRightRef, seqBufRightQer, run_n, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
                      * track pair_ar_aux (distinct from pair_ar after the retry swap),
                      * not the static seqPairArrayAux which pair_ar can alias. */
+        /* the narrow rung's call, as run: the pairs it was handed (run_n) next to the skip */
+        if (i == 0 && opt->band_cert && init_w < opt->w) probe_rung_report_skip16(0, nskip16r, nump, run_n);
 
         // CHN-16: dead tprof[PE7]/[PE8] counters removed (every worker bumped column 0)
         // tprof[MEM_ALN2_C][tid] += __rdtsc() - tim;
 
         int num = 0;
 
-        for (int l=0; l<nump; l++)
+        for (int l=0; l<run_n; l++)
         {
-            ext_prefetch_region_ahead(av_v, pair_ar, l, nump);
+            ext_prefetch_region_ahead(av_v, run_ar, l, run_n);
             mem_alnreg_t *a;
-            SeqPair *sp = &pair_ar[l];
+            SeqPair *sp = &run_ar[l];
             a = &(av_v[sp->seqid].a[sp->regid]); // prev
             //OutScore *o = outScoreArray + l;
             int prev = a->score;
@@ -11523,6 +11597,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                 pair_ar_aux[num++] = *sp;
             }
         }
+        /* the pairs that skipped the narrow rung go on to the next rung untouched */
+        for (int l = 0; l < skip; l++) pair_ar_aux[num++] = pair_ar[l];
         nump = num;
         SeqPair *tmp = pair_ar;
         pair_ar = pair_ar_aux;

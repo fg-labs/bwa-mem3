@@ -475,6 +475,45 @@ if ! diff -q "$def_stripped" "$raw_stripped" > /dev/null; then
 fi
 echo "PASS: SAM-text default (certified band) is byte-identical to --no-band-cert (@PG excluded)"
 
+# Long 16-bit pairs skip the narrow rung (BWA3_BSW16_PROBE_MAXLEN, default 160, which the long
+# pairs' 142-189 bp extensions straddle). Every pair on the rung (0) and no pair on it (1) must
+# give the same SAM as --no-band-cert too. The [probe-rung-skip16] records (BWA3_PROBE_RUNG_STATS=1),
+# printed after each 16-bit ladder's narrow-rung call, show the setting routed the pairs: at 0 none
+# of a ladder's pairs skipped the rung and the call was handed all of them (ran = of > 0), at 1 all
+# of them skipped and the call was handed none (ran = 0), so the cutoff is checked where the rung
+# scores, not only where it partitions. Every record carries all five fields, and ladders on both the left and the
+# right extension had pairs (either side alone would not show the other was routed). Neither
+# cutoff tells the shorter side from the longer one (at 1 every pair skips under either rule), and
+# this fixture does not place an extension's lengths at a cutoff, so the rule itself (min(len1,
+# len2) >= cutoff, at 159/180 vs 160/180) is pinned by test/unit/test_bsw16_probe_skip.cpp.
+for maxlen in 0 1; do
+    BWA3_BSW16_PROBE_MAXLEN=$maxlen BWA3_PROBE_RUNG_STATS=1 "$BWA_MEM3" mem "$ref" "$r1" "$r2" \
+        2> "$BAND_CERT_WORK_DIR/maxlen.err" | grep -v '^@PG' > "$BAND_CERT_WORK_DIR/maxlen.sam"
+    if ! diff -q "$BAND_CERT_WORK_DIR/maxlen.sam" "$raw_stripped" > /dev/null; then
+        echo "FAIL: BWA3_BSW16_PROBE_MAXLEN=$maxlen SAM differs from --no-band-cert:" >&2
+        diff "$BAND_CERT_WORK_DIR/maxlen.sam" "$raw_stripped" | head -20 >&2
+        exit 1
+    fi
+    if ! awk -v m="$maxlen" '
+        /^\[probe-rung-skip16\]/ {
+            for (k in f) delete f[k]
+            for (i = 2; i <= NF; i++) { j = index($i, "="); f[substr($i, 1, j - 1)] = substr($i, j + 1) }
+            if (!("side" in f) || !("maxlen" in f) || !("skipped" in f) || !("of" in f) || !("ran" in f)) { bad = 1; next }
+            if (f["side"] != "left" && f["side"] != "right") { bad = 1; next }
+            if (f["maxlen"] + 0 != m + 0 || f["of"] + 0 <= 0) bad = 1
+            if (f["skipped"] + 0 != (m == 0 ? 0 : f["of"] + 0)) bad = 1
+            if (f["ran"] + 0 != (m == 0 ? f["of"] + 0 : 0)) bad = 1
+            pairs[f["side"]] += f["of"]
+        }
+        END { if (bad || pairs["left"] + 0 == 0 || pairs["right"] + 0 == 0) exit 1 }
+    ' "$BAND_CERT_WORK_DIR/maxlen.err"; then
+        echo "FAIL: [probe-rung-skip16] records missing or wrong at BWA3_BSW16_PROBE_MAXLEN=$maxlen" >&2
+        grep '^\[probe-rung-skip16\]' "$BAND_CERT_WORK_DIR/maxlen.err" | head -10 >&2 || true
+        exit 1
+    fi
+    echo "  ok: BWA3_BSW16_PROBE_MAXLEN=$maxlen == --no-band-cert (routing observed)"
+done
+
 # Non-vacuity floor: the default output must actually contain a wide-band (> w0)
 # deletion alignment, i.e. the fixture really does drive the extension past the
 # narrow probe (where the certificate must decline). If no CIGAR carries a deletion
@@ -757,6 +796,78 @@ for floor in 100000 2147483647; do
         echo "FAIL: no probe-rung record shows the top bucket handed to the ladder at a floor of $floor lane groups" >&2
         exit 1
     fi
+done
+# A malformed value of a probe-rung knob is reported and takes its documented default (1 lane band,
+# a floor of 4 lane groups, a 160-base 16-bit cutoff); the run goes on. Output parity cannot show
+# the fallback, since every setting of these knobs gives the same SAM, so it is checked by value:
+# with BWA3_PROBE_RUNG_STATS=1 the malformed run's routing records ([probe-rung],
+# [probe-rung-lanes], [probe-rung-skip16]) must equal those of a run with the fallback set
+# explicitly, and (non-vacuity) differ from a run at another value (0, which a misparse would
+# most likely give). The records are compared without the knob values they echo (maxlen=,
+# lane_band=), so only routing the setting caused can tell the runs apart, and the 16-bit
+# cutoff's fallback run must skip some pairs (skipped= above 0), so the cutoff it compares
+# acted. The lane-band legs run at a floor of 0 lane groups, as ab_lane_band does, so this
+# small fixture's buckets run and their records carry the lane-band routing. The reported
+# warning is checked separately.
+rung_records() { # <out>: the probe-rung routing records of the last ab_identical run, sorted
+    # (no record at all fails here: every run below reaches the rung and prints some)
+    grep '^\[probe-rung' "$BAND_CERT_WORK_DIR/ab_def.err" \
+        | sed -e 's/ maxlen=[^ ]*//' -e 's/ lane_band=[^ ]*//' | LC_ALL=C sort > "$1"
+}
+rm -f "$BAND_CERT_WORK_DIR"/knob.*
+for kv in BWA3_PROBE_RUNG_LANE_BAND=2 BWA3_PROBE_RUNG_LANE_BAND=-1 BWA3_PROBE_RUNG_LANE_BAND=x \
+    BWA3_PROBE_RUNG_MIN_GROUPS=-1 BWA3_PROBE_RUNG_MIN_GROUPS=x \
+    BWA3_BSW16_PROBE_MAXLEN=-1 BWA3_BSW16_PROBE_MAXLEN=x; do
+    knob="${kv%%=*}"
+    case "$knob" in
+        BWA3_PROBE_RUNG_LANE_BAND) fallback=1 floor=0 ;;
+        BWA3_PROBE_RUNG_MIN_GROUPS) fallback=4 floor= ;;
+        BWA3_BSW16_PROBE_MAXLEN) fallback=160 floor= ;;
+        *)
+            echo "FAIL: no documented fallback for $knob" >&2
+            exit 1
+            ;;
+    esac
+    for run in fallback other malformed; do
+        case "$run" in
+            fallback) setting="$knob=$fallback" ;;
+            other) setting="$knob=0" ;;
+            malformed) setting="$kv" ;;
+        esac
+        # The fallback and other-value records are the same for every malformed value of a knob.
+        if [ "$run" != malformed ] && [ -s "$BAND_CERT_WORK_DIR/knob.$knob.$run" ]; then
+            continue
+        fi
+        (
+            export "${setting?}" BWA3_PROBE_RUNG_STATS=1
+            if [ -n "$floor" ]; then export BWA3_PROBE_RUNG_MIN_GROUPS="$floor"; fi
+            ab_identical "$run $setting"
+        )
+        rung_records "$BAND_CERT_WORK_DIR/knob.$knob.$run"
+    done
+    if ! grep -q "^ERROR: $knob=\"${kv#*=}\" is not .*; using $fallback\.$" "$BAND_CERT_WORK_DIR/ab_def.err"; then
+        echo "FAIL: $kv was not reported with its fallback $fallback" >&2
+        cat "$BAND_CERT_WORK_DIR/ab_def.err" >&2
+        exit 1
+    fi
+    if [ ! -s "$BAND_CERT_WORK_DIR/knob.$knob.fallback" ] \
+        || [ ! -s "$BAND_CERT_WORK_DIR/knob.$knob.other" ] \
+        || cmp -s "$BAND_CERT_WORK_DIR/knob.$knob.fallback" "$BAND_CERT_WORK_DIR/knob.$knob.other"; then
+        echo "FAIL: the routing records at $knob=$fallback or at $knob=0 are empty, or the two match, so they cannot show which value $kv applied" >&2
+        exit 1
+    fi
+    if [ "$knob" = BWA3_BSW16_PROBE_MAXLEN ] \
+        && ! awk '/^\[probe-rung-skip16\]/ { for (i = 1; i <= NF; i++) if ($i ~ /^skipped=/) { sub(/^skipped=/, "", $i); n += $i } }
+            END { exit !(n > 0) }' "$BAND_CERT_WORK_DIR/knob.$knob.fallback"; then
+        echo "FAIL: no pair skipped the 16-bit rung at $knob=$fallback, so the cutoff comparison cannot show which value $kv applied" >&2
+        exit 1
+    fi
+    if ! cmp -s "$BAND_CERT_WORK_DIR/knob.$knob.malformed" "$BAND_CERT_WORK_DIR/knob.$knob.fallback"; then
+        echo "FAIL: $kv did not apply its fallback $fallback: its routing records differ from those at $knob=$fallback" >&2
+        diff "$BAND_CERT_WORK_DIR/knob.$knob.malformed" "$BAND_CERT_WORK_DIR/knob.$knob.fallback" | head -10 >&2 || true
+        exit 1
+    fi
+    echo "  ok: $kv applied its fallback $fallback"
 done
 # Band needs. BWA3_PROBE_RUNG_LANE_BAND=1 runs each lane group of a bucket call at the widest
 # band need among its pairs (never above the bucket's width) and certifies each pair at its own
