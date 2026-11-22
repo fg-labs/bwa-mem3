@@ -1612,7 +1612,8 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          * and their order (a pair's role is "first pair with these exact bases"
          * or "duplicate of pair j"), and nothing changes those bases between here
          * and mem_process_seqs -- the --meth projection above is the only edit,
-         * runs first, and --meth is not eligible anyway.
+         * and it runs first (the pre-pass keys --meth reads on meth_orig_seq,
+         * which the projection fills).
          *
          * Thread safety: this item is owned by step 0 until it is handed to step
          * 1 through the pipeline's mutex, which orders the writes to ret->memo

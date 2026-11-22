@@ -6216,8 +6216,13 @@ void mem_readmemo_teardown(void)
 
 int mem_read_memo_prepass_eligible(const mem_opt_t *opt, int n)
 {
+    /* --meth is eligible: the pre-pass keys a pair on its original bases and
+     * read numbers (read_memo.cpp, readmemo_meth_eq), which with the projected
+     * bases are every per-read input kernel1/kernel2 read under --meth. --meth
+     * with --alt-project is not: worker_bwt keeps each read's pre-projection ALT
+     * source snapshot (alt_src) for pairing, which a duplicate would not get. */
     return (read_memo_mode() != READMEMO_OFF || read_memo_verify()) && (opt->flag & MEM_F_PE)
-           && !opt->meth_mode && n > 0 && (n & 1) == 0;
+           && !(opt->meth_mode && opt->alt_lift) && n > 0 && (n & 1) == 0;
 }
 
 void mem_process_seqs(mem_opt_t *opt,
@@ -6249,7 +6254,7 @@ void mem_process_seqs(mem_opt_t *opt,
      * returns the latch (auto/on) and, while auto is measuring, alternates the arm
      * decision so the A/B controller gathers both armed and unarmed samples; the
      * measured realized cost of this chunk (align + copy) is fed back below.
-     * PE + non-meth + even n only; the cohort-slice entry paths are not memoized
+     * PE + even n only (--meth included); the cohort-slice entry paths are not memoized
      * in this version (they stay byte-identical, unarmed).
      * EXIT GATE: a regression pinning `--dedup-reads off == on == auto == baseline`
      * SAM byte-identity (compat_byte_identical.sh / cohort_slice_identity.sh

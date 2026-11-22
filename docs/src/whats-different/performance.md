@@ -615,7 +615,7 @@ work item. Three byte-identical changes:
 - **Read-dedup pre-pass on the read step.** The pre-pass that finds duplicate read
   pairs now runs on the pipeline's read step, overlapping the previous chunk's
   alignment, instead of in front of this chunk's alignment. It does so for every
-  chunk the pre-pass applies to (paired-end, non-`--meth` input with `--dedup-reads`
+  chunk the pre-pass applies to (paired-end input with `--dedup-reads`
   not off) that is read in one piece; the first chunk of a run, read in slices, is
   not memoized. It is a pure function of the chunk's read bases and their order, so
   the result is the same. Smart-pairing input still runs it on the alignment step,

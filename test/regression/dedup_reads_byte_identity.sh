@@ -170,6 +170,76 @@ for p in dash nlow; do
     ok "seed-stage conversion CHECK_BASES holds ($p: duplicate bases == representative bases)"
 done
 
+# --meth: the memo also runs under --meth, keyed on each read's ORIGINAL bases
+# and read number (extension scores meth_orig_seq, not the projected read
+# kernel1 seeds on). Reads are bisulfite-converted deterministically (R1 C->T
+# except CpG, R2 G->A except CpG), the same way in every repeat, so repeats stay
+# duplicate pairs. The "mix" fixture leaves R1 unconverted in every other
+# record: those pairs have the SAME projected bases as their converted repeats
+# but different original bases, so a key on the projected read alone would
+# wrongly group them. Both scorings; off == on == auto, VERIFY, CHECK_BASES and
+# non-vacuity, as above.
+cp "$W/phix.fa" "$W/phixm.fa" || fail "copy meth reference"
+"$BWA_MEM3" index --meth "$W/phixm.fa" > /dev/null 2>&1 || fail "index --meth"
+bsconv() { # <in.fq> <out.fq> <r1|r2> <all|even> : deterministic bisulfite conversion
+    awk -v mate="$3" -v which="$4" 'NR % 4 == 2 {
+        rec = (NR - 2) / 4
+        if (which == "even" && rec % 2 == 1) { print; next }
+        n = length($0); o = ""
+        for (i = 1; i <= n; i++) {
+            c = substr($0, i, 1)
+            if (mate == "r1" && c == "C" && substr($0, i + 1, 1) != "G") c = "T"
+            if (mate == "r2" && c == "G" && substr($0, i - 1, 1) != "C") c = "A"
+            o = o c
+        }
+        print o
+        next
+    } { print }' "$1" > "$2"
+}
+bsconv "$W/dup_1.fq" "$W/mdup_1.fq" r1 all || fail "generate meth R1"
+bsconv "$W/dup_2.fq" "$W/mdup_2.fq" r2 all || fail "generate meth R2"
+bsconv "$W/dup_1.fq" "$W/mmix_1.fq" r1 even || fail "generate meth mix R1"
+cp "$W/mdup_2.fq" "$W/mmix_2.fq" || fail "generate meth mix R2"
+mrun() { # mrun <tag> <mode> <threads> <prefix> <scoring> [env...]
+    local tag=$1 mode=$2 t=$3 p=$4 sc=$5
+    shift 5
+    env "$@" "$BWA_MEM3" mem --meth --meth-scoring "$sc" --dedup-reads "$mode" -t "$t" "$W/phixm.fa" \
+        "${p}_1.fq" "${p}_2.fq" 2> "$W/$tag.err" | grep -v '^@PG' > "$W/$tag.sam" \
+        || fail "$tag: mem --meth run failed: $(tail -1 "$W/$tag.err")"
+    [[ -s "$W/$tag.sam" ]] || fail "$tag: empty output"
+}
+for sc in collapsed genomic; do
+    for p in mdup mmix; do
+        for t in 1 4; do
+            mrun "m_off_${p}_${sc}_t$t" off "$t" "$W/$p" "$sc"
+            mrun "m_on_${p}_${sc}_t$t" on "$t" "$W/$p" "$sc"
+            mrun "m_auto_${p}_${sc}_t$t" auto "$t" "$W/$p" "$sc"
+            cmp "$W/m_off_${p}_${sc}_t$t.sam" "$W/m_on_${p}_${sc}_t$t.sam" || fail "--meth on!=off ($p, $sc, -t $t)"
+            cmp "$W/m_off_${p}_${sc}_t$t.sam" "$W/m_auto_${p}_${sc}_t$t.sam" || fail "--meth auto!=off ($p, $sc, -t $t)"
+        done
+        cmp "$W/m_on_${p}_${sc}_t1.sam" "$W/m_on_${p}_${sc}_t4.sam" || fail "--meth on -t1 != -t4 ($p, $sc)"
+        mrun "m_verify_${p}_$sc" on 4 "$W/$p" "$sc" BWAMEM3_DEDUP_READS_VERIFY=1
+        cmp "$W/m_off_${p}_${sc}_t4.sam" "$W/m_verify_${p}_$sc.sam" || fail "--meth VERIFY output != off ($p, $sc)"
+        mrun "m_check_${p}_$sc" on 4 "$W/$p" "$sc" BWAMEM3_DEDUP_READS_CHECK_BASES=1
+        cmp "$W/m_off_${p}_${sc}_t4.sam" "$W/m_check_${p}_$sc.sam" || fail "--meth CHECK_BASES output != off ($p, $sc)"
+        ok "--meth byte-identity off==on==auto, -t1==-t4, VERIFY, CHECK_BASES ($p, $sc)"
+    done
+done
+# Non-vacuity: mdup's 8 repeats per window collapse to one; in mmix the
+# unconverted-R1 records are their own group, so it has fewer duplicates than
+# mdup (2 representatives per window instead of 1) -- the original bases split
+# pairs whose projected bases match.
+mdupn() { # mdupn <prefix> -> duplicate pairs reported in on-mode
+    BWAMEM3_DEDUP_READS_STATS=1 "$BWA_MEM3" mem --meth --dedup-reads on -t 1 "$W/phixm.fa" \
+        "${1}_1.fq" "${1}_2.fq" 2>&1 > /dev/null | grep 'dedup-reads-stats' \
+        | awk -F'dup=' '{split($2, a, " "); print a[1]}'
+}
+md=$(mdupn "$W/mdup") || fail "--meth stats run failed (mdup)"
+mm=$(mdupn "$W/mmix") || fail "--meth stats run failed (mmix)"
+[[ "${md:-0}" -eq 4200 ]] || fail "--meth memo: expected 4200 duplicate pairs on mdup, got ${md:-0}"
+[[ "${mm:-0}" -eq 3600 ]] || fail "--meth memo: expected 3600 duplicate pairs on mmix (original bases split groups), got ${mm:-0}"
+ok "--meth memoize path exercised (mdup $md, mmix $mm duplicate pairs)"
+
 # CLI validation: a bad value and an explicit-but-empty value are both fatal
 # (the empty form must NOT silently inherit the env), and usage advertises the
 # flag. Mirrors dedup_byte_identity.sh's --dedup checks.

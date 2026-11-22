@@ -3,7 +3,8 @@
  * See read_memo.h for the design. This module deliberately mirrors the shipped
  * extension-DP dedup controller in bwamem.cpp ("#415"): same off|on|auto surface,
  * same self-calibrating net-cycles controller, same ends-only word fingerprint
- * with full-byte verify. Byte-identity is structural in Phase 1 (nothing reads
+ * (under --meth, a whole-read one over the original bases) with full-byte
+ * verify. Byte-identity is structural in Phase 1 (nothing reads
  * role[]/rep_pair[]). */
 
 #include "read_memo.h"
@@ -99,22 +100,38 @@ static const ReadMemoCfg &readmemo_cfg(void)
 int read_memo_mode(void) { return readmemo_cfg().mode; }
 
 /* ------------------------------------------------------------------------- *
- * Fingerprint: ends-only word hash (a copy of the scheme the extension job
- *   dedup in bwamem.cpp used before it fingerprinted every byte; kept here: the
- *   pairs it hunts are exact duplicates, which share every byte). Collisions are
- *   harmless -- every hit is byte-verified before a pair is marked DUP.
+ * Fingerprint: ends-only word hash (the scheme the extension job dedup in
+ *   bwamem.cpp used before it fingerprinted every byte, plus a per-word
+ *   xorshift; kept here: the pairs it hunts are exact duplicates, which share
+ *   every byte). Under --meth the original bases are hashed whole instead
+ *   (readmemo_hash_read). Collisions are harmless -- every hit is
+ *   byte-verified before a pair is marked DUP.
  * ------------------------------------------------------------------------- */
+
+/* One word into the fingerprint. The multiply carries bits only upward, so on
+ * its own it would leave a difference in a word's high byte in the top 8 bits of
+ * h for good (reads differing only at every 8th base would share at most 256
+ * fingerprints); the xorshift folds the high half back into the low one so the
+ * next multiply spreads it. Each step is a bijection of h. */
+static inline void readmemo_hash_word(uint64_t &h, uint64_t v)
+{
+    h ^= v;
+    h *= 1099511628211ULL;
+    h ^= h >> 32;
+}
+
+static inline void readmemo_hash_mix(uint64_t &h, const uint8_t *p, int n)
+{
+    int k = 0;
+    for (; k + 8 <= n; k += 8) { uint64_t v; memcpy(&v, p + k, 8); readmemo_hash_word(h, v); }
+    if (k < n) { uint64_t v = 0; for (int i = 0; k + i < n; i++) v |= (uint64_t)p[k + i] << (8 * i); readmemo_hash_word(h, v); }
+}
 
 static inline void readmemo_hash_fold(uint64_t &h, const uint8_t *s, int len)
 {
     const int LIMIT = 32;
-    auto mix = [&](const uint8_t *p, int n) {
-        int k = 0;
-        for (; k + 8 <= n; k += 8) { uint64_t v; memcpy(&v, p + k, 8); h ^= v; h *= 1099511628211ULL; }
-        if (k < n) { uint64_t v = 0; for (int i = 0; k + i < n; i++) v |= (uint64_t)p[k + i] << (8 * i); h ^= v; h *= 1099511628211ULL; }
-    };
-    if (len <= 2 * LIMIT) mix(s, len);
-    else { mix(s, LIMIT); mix(s + len - LIMIT, LIMIT); }
+    if (len <= 2 * LIMIT) readmemo_hash_mix(h, s, len);
+    else { readmemo_hash_mix(h, s, LIMIT); readmemo_hash_mix(h, s + len - LIMIT, LIMIT); }
 }
 
 /* The bytes `seq` holds: l_seq ASCII bytes, or the packed form's
@@ -125,14 +142,45 @@ static inline size_t readmemo_seq_bytes(const bseq1_t *r)
     return r->seq_packed == BSEQ_SEQ_PACKED ? read_pack_bytes((size_t)r->l_seq) : (size_t)r->l_seq;
 }
 
+/* The bytes a read's fingerprint covers. Under --meth, the original
+ * (unconverted) bases: extension and the chained-seed SW score meth_orig_seq,
+ * not the projected `seq`, so two reads alike in projected bases but not in
+ * original ones can align differently. The projected read is a function of the
+ * original one and the read number (C->T on R1, G->A on R2), so equal original
+ * bases and equal meth_base_ot imply equal projected bases.
+ * The original bases are hashed whole, not ends-only: converted pairs from one
+ * amplicon share their ends and differ at internal C/T sites, so an ends-only
+ * key would put them all in one chain, and the pre-pass would byte-compare
+ * each new pair with every earlier one, quadratic in the chunk. */
+static inline void readmemo_hash_read(uint64_t &h, const bseq1_t *r)
+{
+    if (r->meth_orig_seq != NULL)
+        readmemo_hash_mix(h, (const uint8_t *)r->meth_orig_seq, r->l_seq);
+    else
+        readmemo_hash_fold(h, (const uint8_t *)r->seq, (int)readmemo_seq_bytes(r));
+}
+
 static inline uint64_t readmemo_pair_hash(const bseq1_t *r1, const bseq1_t *r2)
 {
     uint64_t h = 1469598103934665603ULL;                 /* FNV-1a offset basis */
     h ^= ((uint64_t)(uint32_t)r1->l_seq << 32) | (uint32_t)r2->l_seq;
     h *= 1099511628211ULL;
-    readmemo_hash_fold(h, (const uint8_t *)r1->seq, (int)readmemo_seq_bytes(r1));
-    readmemo_hash_fold(h, (const uint8_t *)r2->seq, (int)readmemo_seq_bytes(r2));
+    readmemo_hash_read(h, r1);
+    readmemo_hash_read(h, r2);
     return h;
+}
+
+/* --meth: the per-read inputs kernel1/kernel2 read besides `seq` are the
+ * original bases (meth_orig_seq: extension, the chained-seed SW and the
+ * dedup-patch score them) and the read number (meth_base_ot: the seed
+ * chemistry filter). Both must match for two reads to align alike. NULL
+ * meth_orig_seq (non-meth) on both sides compares equal. */
+static inline bool readmemo_meth_eq(const bseq1_t *a, const bseq1_t *b)
+{
+    if ((a->meth_orig_seq == NULL) != (b->meth_orig_seq == NULL)) return false;
+    if (a->meth_orig_seq == NULL) return true;
+    return a->meth_base_ot == b->meth_base_ot
+        && memcmp(a->meth_orig_seq, b->meth_orig_seq, (size_t)a->l_seq) == 0;
 }
 
 /* Equal ASCII bases, packed or not. Two reads whose seq_packed differ never
@@ -145,7 +193,8 @@ static inline bool readmemo_read_eq(const bseq1_t *a, const bseq1_t *b)
 {
     return a->l_seq == b->l_seq
         && (a->seq_packed == BSEQ_SEQ_PACKED) == (b->seq_packed == BSEQ_SEQ_PACKED)
-        && memcmp(a->seq, b->seq, readmemo_seq_bytes(a)) == 0;
+        && memcmp(a->seq, b->seq, readmemo_seq_bytes(a)) == 0
+        && readmemo_meth_eq(a, b);
 }
 
 static inline bool readmemo_pair_eq(const bseq1_t *a1, const bseq1_t *a2,

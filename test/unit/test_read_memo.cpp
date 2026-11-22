@@ -10,7 +10,9 @@
 //       converted, REPs left to kernel1, each read exactly once;
 //   (4) two pre-passes in flight at once each get their own chunk's answer
 //       (the module scratch is locked); and
-//   (5) the one eligibility gate both of those callers share.
+//   (5) the one eligibility gate both of those callers share; and
+//   (6) under --meth, the key covers the original bases and the read number,
+//       not just the projected bases kernel1 seeds on.
 //
 // Phase 1 does not consume role[]/rep_pair[] in the aligner, so these tests pin
 // the pre-pass semantics directly rather than through end-to-end output.
@@ -360,7 +362,7 @@ TEST_CASE("concurrent pre-passes on different chunks each get their own answer"
     read_memo_state_free(&eb);
 }
 
-TEST_CASE("pre-pass eligibility: PE, not --meth, even n > 0, dedup not off"
+TEST_CASE("pre-pass eligibility: PE (--meth included), even n > 0, dedup not off"
           * doctest::test_suite("unit/read_memo")) {
     // The read step runs the pre-pass early only where mem_process_seqs would
     // use it, through this one gate; a chunk it wrongly admitted would be
@@ -376,8 +378,8 @@ TEST_CASE("pre-pass eligibility: PE, not --meth, even n > 0, dedup not off"
     CHECK(mem_read_memo_prepass_eligible(opt, 7) == 0);
     mem_dedup_reads_configure("auto");
     CHECK(mem_read_memo_prepass_eligible(opt, 2) == 1);
-    opt->meth_mode = 1;
-    CHECK(mem_read_memo_prepass_eligible(opt, 2) == 0);
+    opt->meth_mode = 1;   // --meth keys on the original bases (see the --meth case)
+    CHECK(mem_read_memo_prepass_eligible(opt, 2) == 1);
     opt->meth_mode = 0;
     opt->flag &= ~MEM_F_PE;
     CHECK(mem_read_memo_prepass_eligible(opt, 2) == 0);
@@ -388,4 +390,38 @@ TEST_CASE("pre-pass eligibility: PE, not --meth, even n > 0, dedup not off"
     }
     mem_dedup_reads_configure("auto");
     free(opt);
+}
+
+TEST_CASE("--meth: pairs alike in projected bases but not in original ones are not grouped"
+          * doctest::test_suite("unit/read_memo")) {
+    // Extension scores meth_orig_seq, so a pair whose projected bases match a
+    // representative's but whose original bases differ (an unconverted C on R1
+    // that projects to the same T) can align differently and must stay a REP.
+    // Same original bases and read number: grouped.
+    const std::string p1 = longread('A', 'T'), p2 = longread('A', 'G');   // projected
+    std::vector<std::string> orig = {
+        longread('A', 'T'), p2,                                           // pair 0
+        longread('A', 'T'), p2,                                           // pair 1: same as 0
+        longread('A', 'C'), p2,                                           // pair 2: R1 C, projects to p1
+        longread('A', 'T'), p2,                                           // pair 3: R2 read number differs
+    };
+    PairSet ps;
+    for (int i = 0; i < 4; ++i) ps.add(p1, p2);
+    ps.seqs.assign(ps.bases.size(), bseq1_t{});
+    for (size_t i = 0; i < ps.bases.size(); ++i) {
+        memset(&ps.seqs[i], 0, sizeof(bseq1_t));
+        ps.seqs[i].seq           = &ps.bases[i][0];
+        ps.seqs[i].l_seq         = (int)ps.bases[i].size();
+        ps.seqs[i].meth_orig_seq = &orig[i][0];
+        ps.seqs[i].meth_base_ot  = (i & 1) ? 0 : 1;
+    }
+    ps.seqs[7].meth_base_ot = 1;
+    OwnedState o;
+    read_memo_result r = read_memo_prepass(nullptr, ps.seqs.data(), (int)ps.seqs.size(), &o.st);
+    CHECK(r.dup_pairs == 1);
+    CHECK(o.st.role[0] == READ_MEMO_ROLE_REP);
+    CHECK(o.st.role[1] == READ_MEMO_ROLE_DUP);
+    CHECK(o.st.rep_pair[1] == 0);
+    CHECK(o.st.role[2] == READ_MEMO_ROLE_REP);
+    CHECK(o.st.role[3] == READ_MEMO_ROLE_REP);
 }

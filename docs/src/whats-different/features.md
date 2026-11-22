@@ -470,6 +470,15 @@ copied. This is a by-construction invariant, verified by an in-repo regression
 (`test/regression/dedup_reads_byte_identity.sh`) that asserts `off`==`on`==`auto`
 on dup-rich, low-dup, and N+lowercase phix-derived PE reads, single- and
 multi-threaded, on one host/binary — not a cross-host or cross-tier measurement.
+It also applies under `--meth` (paired-end): there a pair is a duplicate only when
+both mates' **original** (unconverted) bases and read numbers match, because
+extension scores the original read rather than the C→T / G→A projection used for
+seeding; the same regression covers `--meth-scoring collapsed` and `genomic`,
+including pairs whose projected bases match but whose original bases do not.
+`--meth` together with `--alt-project` is not memoized: there each read keeps its
+own pre-projection ALT source regions for pairing, which a duplicate would not
+get, so those runs align every pair (`test/regression/meth_alt_project.sh` checks
+that no pair enters the pre-pass).
 It accepts three values:
 
 - `off` — always align every pair (the pre-feature behavior).

@@ -30,7 +30,8 @@
  * The design mirrors the shipped extension-DP dedup controller (BWAMEM3_DEDUP /
  * --dedup, "#415") deliberately: same off|on|auto surface, same net-cycles
  * self-calibrating controller (no user-facing dup-rate threshold), same
- * ends-only word-fingerprint + full-byte-verify, same env-knob family.
+ * ends-only word-fingerprint (under --meth, whole-read over the original bases)
+ * + full-byte-verify, same env-knob family.
  */
 
 #include "bwa.h"        /* bseq1_t (anonymous-struct typedef; cannot be fwd-declared) */
