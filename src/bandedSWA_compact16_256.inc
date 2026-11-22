@@ -330,10 +330,17 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 }
             }
 #define C16_SBT_BUF(S) __m256i S = _mm256_load_si256((__m256i *)(sbt_buf + j * SIMD_WIDTH16));
+/* SBT_PREPASS16_SYM with its row half hoisted. An N (0xFFFF) on either side scores w_ambig; the
+ * SoA codes are 0-3, DUMMY1 / DUMMY2 (< 128) or 0xFFFF, so a code has a byte with its top bit set
+ * exactly when it is N, which is what the macro's blendv on max(t, q) tests. With the row's target
+ * N folded into the match and mismatch scores (mrow256 / xrow256), a cell tests equality and blends
+ * on the query code itself: three vector operations instead of four, the same score for every
+ * input. */
 #define C16_SBT_SYM(S) \
                 __m256i S; \
                 { __m256i s2_ = _mm256_load_si256((const __m256i *)(seq2SoA + j * SIMD_WIDTH16)); \
-                  SBT_PREPASS16_SYM(s10, s2_, S, mismatch256, match256, w_ambig_256); }
+                  S = _mm256_blendv_epi8(xrow256, mrow256, _mm256_cmpeq_epi16(s10, s2_)); \
+                  S = _mm256_blendv_epi8(S, w_ambig_256, s2_); }
 #define C16_CELL256(QCAP, SBT) \
             { \
                 __m256i f11, f21; \
@@ -405,7 +412,12 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 C16_SEG(beg, fast_lo, C16_CELL256, SBT) \
                 C16_SEG(fast_lo, fast_hi, C16_CELL256_FAST, SBT) \
                 C16_SEG(fast_hi, end, C16_CELL256, SBT)
-                if (sbt_inline) { C16_RUN(C16_SBT_SYM) }
+                if (sbt_inline) {
+                    const __m256i tn256 = _mm256_cmpeq_epi16(s10, ff256);
+                    const __m256i mrow256 = _mm256_blendv_epi8(match256, w_ambig_256, tn256);
+                    const __m256i xrow256 = _mm256_blendv_epi8(mismatch256, w_ambig_256, tn256);
+                    C16_RUN(C16_SBT_SYM)
+                }
                 else            { C16_RUN(C16_SBT_BUF) }
 #undef C16_RUN
 #undef C16_SEG
