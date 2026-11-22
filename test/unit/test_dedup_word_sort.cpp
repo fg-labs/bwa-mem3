@@ -2,7 +2,7 @@
 // mem_sort_dedup_patch's packed permutation words.
 //
 // The networks are proved by the 0-1 principle: a comparator network sorts
-// every input iff it sorts every 0-1 input, so each padded size is run over
+// every input iff it sorts every 0-1 input, so each size's network is run over
 // all 2^n bit patterns. The whole sort is then checked against std::sort on
 // random, presorted, reversed, organ-pipe and duplicate-heavy arrays (the last
 // partition badly and reach the depth fallback), for both word widths.
