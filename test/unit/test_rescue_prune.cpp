@@ -506,22 +506,23 @@ TEST_CASE("rescue prune: --meth decisions reproduce ksw_align2 with the meth mat
     }
 }
 
-// The sampled hit count in front of the x86 --meth filter (rescue_prune_x86::probe_over,
-// rescue_prune_window's probe_hits). It may only turn a job away to the full window, which is exact
+// The sampled hit count in front of the --meth filter (rescue_prune_simd_probe_over: the NEON or the
+// SSE probe_over; rescue_prune_window's probe_hits). It may only turn a job away to the full window, which is exact
 // for every job, so two things are pinned: its answer equals a scalar count over the same sampled
 // rows (conversion, 5-mer codes, the early stop at twice the threshold, N in the mate or in a
 // sampled row, short windows, the size gate in front of the sample), and
 // through rescue_prune_window a job is either marked probed and FULL or decided exactly as without
 // the probe.
-#if defined(__AVX2__) && !defined(__aarch64__)
+#if RESCUE_PRUNE_HAVE_SIMD
 static bool scalar_probe_over(const std::vector<uint8_t> &ref, const std::vector<uint8_t> &q, int f, int t, long thr)
 {
     const int len1 = (int)ref.size(), len2 = (int)q.size();
-    const int nrows = len1 - 4, nseg = nrows / rescue_prune_x86::PROBE_SEG;
+    namespace pn = rescue_prune_neon;
+    const int nrows = len1 - 4, nseg = nrows / pn::PROBE_SEG;
     if (len2 < 5 || len2 > 1024 || nseg < 2) return false;
     for (const uint8_t b : q)
         if (b > 3) return true;
-    if ((long)nrows * (len2 - 4) > rescue_prune_x86::PROBE_CELLS * thr) return true;   // the size gate
+    if ((long)nrows * (len2 - 4) > pn::PROBE_CELLS * thr) return true;   // the size gate
     std::vector<long> occ(1024, 0);
     for (int j = 4; j < len2; j++) {
         int c = 0;
@@ -530,30 +531,30 @@ static bool scalar_probe_over(const std::vector<uint8_t> &ref, const std::vector
     }
     long cnt = 0;
     for (int k = 0; k < nseg; k++) {
-        const int r0 = 4 + k * rescue_prune_x86::PROBE_SEG + rescue_prune_x86::PROBE_OFF;
-        for (int i = r0 - 4; i < r0 + rescue_prune_x86::PROBE_ROWS; i++)
+        const int r0 = 4 + k * pn::PROBE_SEG + pn::PROBE_OFF;
+        for (int i = r0 - 4; i < r0 + pn::PROBE_ROWS; i++)
             if (ref[(size_t)i] > 3) return true;
-        for (int r = r0; r < r0 + rescue_prune_x86::PROBE_ROWS; r++) {
+        for (int r = r0; r < r0 + pn::PROBE_ROWS; r++) {
             int c = 0;
             for (int i = r - 4; i <= r; i++) c = (c << 2) | (ref[(size_t)i] == f ? t : ref[(size_t)i]);
             cnt += occ[(size_t)c];
         }
-        if (k >= 1 && cnt * nrows > 2 * thr * rescue_prune_x86::PROBE_ROWS * (k + 1)) return true;
+        if (k >= 1 && cnt * nrows > 2 * thr * pn::PROBE_ROWS * (k + 1)) return true;
     }
-    return cnt * nrows > thr * rescue_prune_x86::PROBE_ROWS * nseg;
+    return cnt * nrows > thr * pn::PROBE_ROWS * nseg;
 }
 #endif
-TEST_CASE("rescue prune: the x86 --meth sampled hit count matches a scalar count and only keeps full windows"
+TEST_CASE("rescue prune: the --meth sampled hit count matches a scalar count and only keeps full windows"
           * doctest::test_suite("unit/pair")) {
-#if !(defined(__AVX2__) && !defined(__aarch64__))
-    MESSAGE("skipped: the sampled hit count runs on x86 AVX2 builds only");
+#if !RESCUE_PRUNE_HAVE_SIMD
+    MESSAGE("skipped: the sampled hit count runs where a SIMD filter is built");
     return;
 #else
     std::mt19937 rng(7474);
     auto jobs = build_jobs(rng);
     const auto n_jobs = build_n_jobs(rng);
     jobs.insert(jobs.end(), n_jobs.begin(), n_jobs.end());
-    std::unique_ptr<rescue_prune_x86::ProbeScratch> ps(new rescue_prune_x86::ProbeScratch());
+    std::unique_ptr<rescue_prune_neon::ProbeScratch> ps(new rescue_prune_neon::ProbeScratch());
     int over = 0, under = 0, probed = 0, filtered = 0, pruned = 0;
     for (size_t i = 0; i < jobs.size(); i++) {
         const int hyp = (int)(i & 1);
@@ -571,7 +572,7 @@ TEST_CASE("rescue prune: the x86 --meth sampled hit count matches a scalar count
                 for (const long thr : {1L, 20L, 100L, 400L, 2000L, (long)kNoGate}) {
                     CAPTURE(h); CAPTURE(thr);
                     const bool want = scalar_probe_over(jb.ref, jb.q, f, t, thr);
-                    CHECK(rescue_prune_x86::probe_over(jb.ref.data(), len1, jb.q.data(), len2, f, t, thr, *ps) == want);
+                    CHECK(rescue_prune_simd_probe_over(jb.ref.data(), len1, jb.q.data(), len2, f, t, thr, *ps) == want);
                     (want ? over : under)++;
                 }
             }

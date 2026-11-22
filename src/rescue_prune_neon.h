@@ -511,6 +511,46 @@ static inline void filter_ent4(const uint32_t *ent, const int16_t *j, uint64_t &
     nv = (uint64_t)(e0 >> 16) | (uint64_t)(e1 >> 16) << 16 | (uint64_t)(e2 >> 16) << 32 | (uint64_t)(e3 >> 16) << 48;
 }
 
+/* A sampled 5-mer hit count, taken before the filter runs (probe_over: NEON below, SSE in
+ * rescue_prune_x86.h; rescue_prune_window: --meth converted copies at K = 5, where the three-letter
+ * copies are dense in hits and most of the filter's time goes to jobs it then leaves at the full
+ * window).
+ *
+ * The filter's hit gate counts nh = the sum, over the window rows r >= 4, of how often row r's 5-mer
+ * occurs in the mate, and returns FULL when nh > max_hits. The probe sums the same occurrences over
+ * PROBE_ROWS consecutive rows in every PROBE_SEG rows (a quarter of the window), scales the sum to
+ * the whole window and answers whether that estimate exceeds thr. It stops as soon as the running
+ * estimate is twice thr (from the second sampled block on), so a window far over the gate costs two
+ * blocks. An N in the mate or in a sampled row answers true: the filter returns FULL for either. So
+ * does a job too large to be under thr at any usual hit density (PROBE_CELLS), before any sampling.
+ *
+ * The answer only decides whether the filter runs. A job it turns away keeps its full window, which
+ * is the decision the filter itself takes for any job over the hit gate and is exact for every job,
+ * so the probe changes which exact path a job takes and never what the job outputs. It reads the
+ * unconverted window and mate and converts each base it uses (conv_from -> conv_to) as the caller's
+ * copies do. A true answer leaves the mate's key in ps.qhash, for the caller's repeat lookup
+ * (rescue_prune_window). Its tables are its own (ProbeScratch), so it touches nothing the filter,
+ * its query cache or its repeat memo read. Out of line: the caller is inlined into the per-job
+ * rescue step, which every run without --meth shares. */
+enum { PROBE_SEG = 64, PROBE_ROWS = 16, PROBE_OFF = 24 };
+/* The size gate in front of the sample: a job with more than PROBE_CELLS cells (window rows with a
+ * 5-mer times mate 5-mers) per hit of thr answers true unsampled. Three-letter copies hit about once
+ * in 80 to 105 cells at the median (EM-seq, simulated 150 bp and real 68 bp mates), and under once
+ * in 240 in about 6 % of real windows and 1 % of simulated ones, so a job this large is over thr
+ * unless its window is among those; at the default threshold for EM-seq's unbanded windows (x86:
+ * 320 hits, 80 % of the 400-hit gate) that is 76,800 cells, a 150 bp mate against 530 rows (aarch64:
+ * 480 hits at 120 %, 115,200 cells, about 790 rows). Such a job then costs its mate compare and key,
+ * not a sample. */
+static const long PROBE_CELLS = 240;
+struct ProbeScratch {
+    uint16_t occ[1024];                 // occurrences of each 5-mer code in the cached mate's converted copy
+    uint8_t q[1024 + 8];                // the cached mate as given (rescue_prune_scratch::QCAP), zero-padded
+    int qlen = -1;
+    int occ_conv = -1;                  // the conversion occ was built for (from * 4 + to); -1: not built
+    bool q_has_n = false;
+    uint64_t qhash = 0;                 // filter_query_key of the cached mate
+};
+
 #if defined(__aarch64__)
 
 // Left-pack store: the u16 lanes of v selected by the shuffle sh (a row of NeonScratch::shuf),
@@ -529,6 +569,65 @@ static inline void neon_codes16(const uint8_t *buf, uint16_t *out)
     lo = vorrq_u8(lo, vorrq_u8(vshlq_n_u8(a3, 2), a4));
     vst1q_u8((uint8_t *)out, vzip1q_u8(lo, a0));
     vst1q_u8((uint8_t *)out + 16, vzip2q_u8(lo, a0));
+}
+
+/* The sampled hit count (PROBE_SEG above): rescue_prune_x86::probe_over's answer on every input,
+ * with TBL for its PSHUFB. */
+static __attribute__((noinline)) bool probe_over(const uint8_t *ref, int len1, const uint8_t *q, int len2,
+                                                 int conv_from, int conv_to, long thr, ProbeScratch &ps)
+{
+    const int nrows = len1 - 4, nseg = nrows / PROBE_SEG;   // rows with a 5-mer; whole segments
+    if (len2 < 5 || len2 > (int)sizeof ps.q - 8 || nseg < 2) return false;
+    if (len2 != ps.qlen || memcmp(q, ps.q, (size_t)len2) != 0) {   // a new mate: its copy and key
+        uint8_t orv = 0;
+        for (int j = 0; j < len2; j++) orv |= q[j];
+        memcpy(ps.q, q, (size_t)len2);
+        memset(ps.q + len2, 0, 8);   // filter_query_key reads whole 8-byte words
+        ps.qlen = len2;
+        ps.q_has_n = (orv & 0xFC) != 0;
+        ps.occ_conv = -1;
+        ps.qhash = filter_query_key(ps.q, len2);
+    }
+    if (ps.q_has_n) return true;   // an N in the mate: the filter's FULL
+    if ((long)nrows * (len2 - 4) > PROBE_CELLS * thr) return true;   // too large to be under thr
+    if (ps.occ_conv != conv_from * 4 + conv_to) {   // the mate's 5-mer occurrences, converted
+        uint8_t cv[4] = {0, 1, 2, 3};
+        cv[conv_from & 3] = (uint8_t)conv_to;
+        memset(ps.occ, 0, sizeof ps.occ);
+        int c = (cv[ps.q[0]] << 6) | (cv[ps.q[1]] << 4) | (cv[ps.q[2]] << 2) | cv[ps.q[3]];
+        for (int j = 4; j < len2; j++) {
+            c = ((c << 2) | cv[ps.q[j]]) & 1023;
+            ps.occ[c]++;
+        }
+        ps.occ_conv = conv_from * 4 + conv_to;
+    }
+    // base -> converted base, through TBL (a base is 0..3; an N, 4 and up, is caught below)
+    uint8_t lutb[16] = {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    lutb[conv_from & 3] = (uint8_t)conv_to;
+    const uint8x16_t lut = vld1q_u8(lutb), kFC = vdupq_n_u8(0xFC);
+    const uint16_t *__restrict occ = ps.occ;
+    long cnt = 0;
+    for (int k = 0; k < nseg; k++) {
+        // rows r0 .. r0 + 15; row r's 5-mer is window bases r - 4 .. r, so the loads stay inside
+        // [r0 - 4, r0 + 15], within the window (r0 >= 4 and r0 + 15 < len1)
+        const uint8_t *p = ref + 4 + k * PROBE_SEG + PROBE_OFF - 4;
+        const uint8x16_t r0 = vld1q_u8(p), r4 = vld1q_u8(p + 4);
+        if (vmaxvq_u8(vandq_u8(vorrq_u8(r0, r4), kFC))) return true;   // an N: the filter's FULL
+        const uint8x16_t a0 = vqtbl1q_u8(lut, r0), a1 = vqtbl1q_u8(lut, vld1q_u8(p + 1)),
+                         a2 = vqtbl1q_u8(lut, vld1q_u8(p + 2)), a3 = vqtbl1q_u8(lut, vld1q_u8(p + 3)),
+                         a4 = vqtbl1q_u8(lut, r4);
+        const uint8x16_t lo = vorrq_u8(vorrq_u8(vshlq_n_u8(a1, 6), vshlq_n_u8(a2, 4)),
+                                       vorrq_u8(vshlq_n_u8(a3, 2), a4));
+        uint16_t c16[16];   // 16 codes, each < 1024
+        vst1q_u8((uint8_t *)c16, vzip1q_u8(lo, a0));
+        vst1q_u8((uint8_t *)c16 + 16, vzip2q_u8(lo, a0));
+        long s = 0;
+        for (int i = 0; i < 16; i++) s += occ[c16[i]];
+        cnt += s;
+        // estimate = cnt * nrows / (PROBE_ROWS * (k + 1)); twice thr ends the scan
+        if (k >= 1 && cnt * nrows > 2 * thr * PROBE_ROWS * (k + 1)) return true;
+    }
+    return cnt * nrows > thr * PROBE_ROWS * nseg;
 }
 
 // max_hits: return FULL when the window and query share more K-mer hits than this (the gate;

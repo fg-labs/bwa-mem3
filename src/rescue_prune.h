@@ -436,6 +436,11 @@ static inline rescue_prune_neon::Kind rescue_prune_simd_lean(const rescue_prune_
 {
     return rescue_prune_neon::lean_neon(jb, s, hb, he, max_hits, minsc, wt, relx);
 }
+static inline bool rescue_prune_simd_probe_over(const uint8_t *ref, int len1, const uint8_t *q, int len2, int f,
+                                                int t, long thr, rescue_prune_neon::ProbeScratch &ps)
+{
+    return rescue_prune_neon::probe_over(ref, len1, q, len2, f, t, thr, ps);
+}
 #elif defined(__AVX2__)
 #define RESCUE_PRUNE_HAVE_SIMD 1
 typedef rescue_prune_x86::X86Scratch rescue_prune_simd_scratch_t;
@@ -445,6 +450,11 @@ static inline rescue_prune_neon::Kind rescue_prune_simd_lean(const rescue_prune_
                                                              const rescue_prune_neon::Wt &wt, int relx)
 {
     return rescue_prune_x86::lean_x86(jb, s, hb, he, max_hits, minsc, wt, relx);
+}
+static inline bool rescue_prune_simd_probe_over(const uint8_t *ref, int len1, const uint8_t *q, int len2, int f,
+                                                int t, long thr, rescue_prune_neon::ProbeScratch &ps)
+{
+    return rescue_prune_x86::probe_over(ref, len1, q, len2, f, t, thr, ps);
 }
 #else
 #define RESCUE_PRUNE_HAVE_SIMD 0
@@ -600,9 +610,10 @@ static inline bool rescue_prune_cost_ok(const rescue_prune_params &p, bool meth,
  *   hb, he      inclusive sub-window rows, set for RESCUE_PRUNE_B2
  *   view        optional: for RESCUE_PRUNE_B2, the per-diagonal arrays the decision came from
  *               (rescue_prune_view); left empty (nd = -1) otherwise
- *   probe_hits  x86, --meth converted copies at K = 5 only (ignored elsewhere); 0: off. Above 0,
- *               a sampled hit count (rescue_prune_x86::probe_over) is taken first, and a job whose
- *               estimate exceeds probe_hits returns FULL without running the filter (view->probed).
+ *   probe_hits  --meth converted copies at K = 5 only (ignored elsewhere, and without a SIMD
+ *               filter); 0: off. Above 0, a sampled hit count (rescue_prune_simd_probe_over) is
+ *               taken first, and a job whose estimate exceeds probe_hits returns FULL without
+ *               running the filter (view->probed).
  *               FULL is exact for any job, so this moves no output, only which jobs are filtered. */
 /* With the SIMD filter inlined into it this is a few thousand instructions, and whether the aligner's
  * per-job caller (mem_matesw_batch_pre) should hold it or call it differs by architecture, each way
@@ -621,7 +632,7 @@ static RESCUE_PRUNE_WINDOW_INLINE int rescue_prune_window(const uint8_t *ref, in
 {
     if (view) *view = rescue_prune_view();
     *hb = *he = -1;
-    (void)probe_hits;   // read on x86 only
+    (void)probe_hits;   // read where a SIMD filter is built
     // An invalid p (at the defaults, minsc < 5: the base term 5 already reaches the threshold, so
     // nothing is provable) keeps the full window.
     if (!p.valid || len1 < 5 || len2 < 5 || len2 > rescue_prune_scratch::QCAP
@@ -637,12 +648,12 @@ static RESCUE_PRUNE_WINDOW_INLINE int rescue_prune_window(const uint8_t *ref, in
          * the same pass and skip the filter call that would return FULL for it. The filters below
          * then run on the copies; nothing they read of p depends on the conversion. (Not a
          * recursive call, so the function stays one straight path.) */
-#if defined(__AVX2__) && !defined(__aarch64__)
+#if RESCUE_PRUNE_HAVE_SIMD
         /* The sampled hit count, before anything is copied: a job it puts over probe_hits keeps
          * its full window, as one over the hit gate does. */
         if (probe_hits > 0 && p.K == 5) {
-            static thread_local rescue_prune_x86::ProbeScratch ps;
-            if (rescue_prune_x86::probe_over(ref, len1, q, len2, f, t, probe_hits, ps)) {
+            static thread_local rescue_prune_neon::ProbeScratch ps;
+            if (rescue_prune_simd_probe_over(ref, len1, q, len2, f, t, probe_hits, ps)) {
                 /* Keyed like a filtered job, so a job repeating this one byte for byte can still
                  * read its result (the caller compares the bytes): equal inputs take this branch
                  * alike and get equal keys, from the window (the probe answers true only for

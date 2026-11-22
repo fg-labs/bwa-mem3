@@ -85,42 +85,13 @@ static inline void x86_codes16(const uint8_t *buf, uint16_t *out)
     x86_st(out + 8, _mm_unpackhi_epi8(lo, a0));
 }
 
-/* A sampled 5-mer hit count, taken before the filter runs (rescue_prune_window: --meth converted
- * copies at K = 5, where the three-letter copies are dense in hits and most of the filter's time
- * goes to jobs it then leaves at the full window).
- *
- * The filter's hit gate counts nh = the sum, over the window rows r >= 4, of how often row r's 5-mer
- * occurs in the mate, and returns FULL when nh > max_hits. The probe sums the same occurrences over
- * PROBE_ROWS consecutive rows in every PROBE_SEG rows (a quarter of the window), scales the sum to
- * the whole window and answers whether that estimate exceeds thr. It stops as soon as the running
- * estimate is twice thr (from the second sampled block on), so a window far over the gate costs two
- * blocks. An N in the mate or in a sampled row answers true: the filter returns FULL for either. So
- * does a job too large to be under thr at any usual hit density (PROBE_CELLS), before any sampling.
- *
- * The answer only decides whether the filter runs. A job it turns away keeps its full window, which
- * is the decision the filter itself takes for any job over the hit gate and is exact for every job,
- * so the probe changes which exact path a job takes and never what the job outputs. It reads the
- * unconverted window and mate and converts each base it uses (conv_from -> conv_to) as the caller's
- * copies do. A true answer leaves the mate's key in ps.qhash, for the caller's repeat lookup
- * (rescue_prune_window). Its tables are its own (ProbeScratch), so it touches nothing the filter,
- * its query cache or its repeat memo read. Out of line: the caller is inlined into the per-job
- * rescue step, which every run without --meth shares. */
-enum { PROBE_SEG = 64, PROBE_ROWS = 16, PROBE_OFF = 24 };
-/* The size gate in front of the sample: a job with more than PROBE_CELLS cells (window rows with a
- * 5-mer times mate 5-mers) per hit of thr answers true unsampled. Three-letter copies hit about once
- * in 80 to 105 cells at the median (EM-seq, simulated 150 bp and real 68 bp mates), and under once
- * in 240 in about 6 % of real windows and 1 % of simulated ones, so a job this large is over thr
- * unless its window is among those; at the default threshold (320 hits) that is 76,800 cells, a
- * 150 bp mate against 530 rows. Such a job then costs its mate compare and key, not a sample. */
-static const long PROBE_CELLS = 240;
-struct ProbeScratch {
-    uint16_t occ[1024];                 // occurrences of each 5-mer code in the cached mate's converted copy
-    uint8_t q[1024 + 8];                // the cached mate as given (rescue_prune_scratch::QCAP), zero-padded
-    int qlen = -1;
-    int occ_conv = -1;                  // the conversion occ was built for (from * 4 + to); -1: not built
-    bool q_has_n = false;
-    uint64_t qhash = 0;                 // filter_query_key of the cached mate
-};
+/* The sampled 5-mer hit count in front of the --meth filter: its design, constants and scratch are
+ * shared with the NEON probe (rescue_prune_neon.h, probe_over); this is the SSE block code. */
+using rescue_prune_neon::PROBE_CELLS;
+using rescue_prune_neon::PROBE_OFF;
+using rescue_prune_neon::PROBE_ROWS;
+using rescue_prune_neon::PROBE_SEG;
+using rescue_prune_neon::ProbeScratch;
 static __attribute__((noinline)) bool probe_over(const uint8_t *ref, int len1, const uint8_t *q, int len2,
                                                  int conv_from, int conv_to, long thr, ProbeScratch &ps)
 {

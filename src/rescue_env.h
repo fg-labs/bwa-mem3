@@ -54,10 +54,10 @@
  *                                   (TAPS); auto is 1, except 0 on AMD Zen 5 at the AVX-512BW
  *                                   tier; values above 2 are reported, auto used; aarch64
  *                                   ignores it
- * BWA3_RESCUE_PRUNE_PROBE     auto  x86 --meth pruning on converted copies: keep the full window,
- *                                   unfiltered, when a sampled count of the job's 5-mer hits puts
- *                                   it above this % of the hit gate (0: filter every job); auto is
- *                                   80; aarch64 ignores it
+ * BWA3_RESCUE_PRUNE_PROBE     auto  --meth pruning on converted copies at K = 5: keep the full
+ *                                   window, unfiltered, when a sampled count of the job's 5-mer
+ *                                   hits puts it above this % of the hit gate (0: filter every
+ *                                   job); auto is 80 on x86, 120 on aarch64
  * BWA3_RESCUE_PRUNE_STATS     0     1 prints the RESCUE_PRUNE and RESCUE_BAND counters and stage
  *                                   times at exit (counted per thread: no shared-counter
  *                                   contention in an instrumented run)

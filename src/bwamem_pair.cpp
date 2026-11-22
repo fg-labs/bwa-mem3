@@ -417,21 +417,27 @@ static int rescue_prune_max_hits(const mem_opt_t *opt, bool band_parents, bool b
     if (env >= 0) return env;
     return rescue_prune_max_hits_default(rescue_band_pass0_on() && band_ok, opt->meth_mode && !band_parents);
 }
-/* The sampled hit count in front of the filter (rescue_prune_x86::probe_over): its threshold in
+/* The sampled hit count in front of the filter (rescue_prune_simd_probe_over): its threshold in
  * hits for a run whose hit gate is max_hits, 0 for none. BWA3_RESCUE_PRUNE_PROBE is that threshold
  * as a percentage of the hit gate: a job whose sampled estimate of its 5-mer hits exceeds it keeps
  * the full window without being filtered, 0 turns the probe off, and unset it is
- * rescue_prune_probe_pct_default. x86 --meth runs on converted copies only (rescue_run): there the
+ * rescue_prune_probe_pct_default. --meth runs on converted copies only (rescue_run): there the
  * three-letter copies put most jobs over or near the hit gate, where the filter has little left to
- * prove, and the filter's scan of such a job costs about a third of the kswv job it cannot save. It
- * only chooses which jobs are filtered, each exact either way. Read once; aarch64 does not read it. */
+ * prove. On x86 the filter's scan of such a job costs about a third of the kswv job it cannot save,
+ * so 80 % turns away jobs near the gate too. On aarch64 the NEON filter is cheaper next to its
+ * kswv, and a job near the gate is still worth filtering: Graviton 4, -t 16, genomic scoring,
+ * filter + kswv thread-s at 80 / 100 / 120 / 150 / 200 % against no probe: EM-seq 68 bp on hg38
+ * +8.1 / +0.3 / -0.3 / +1.0 / +2.8 (the probe turns away jobs the filter would prune; above 120 %
+ * it samples jobs it then filters), simulated 150 bp on chr21 (99 % of jobs over the gate) -2.8 /
+ * -2.8 / -2.7 / -2.3 / -1.7. It only chooses which jobs are filtered, each exact either way. Read
+ * once. */
+#if defined(__aarch64__)
+static const int rescue_prune_probe_pct_default = 120;
+#else
 static const int rescue_prune_probe_pct_default = 80;
+#endif
 static int rescue_prune_probe_hits(int max_hits)
 {
-#if defined(__aarch64__)
-    (void)max_hits;
-    return 0;
-#else
     static const int pct = [] {
         const int e = rescue_env_int("BWA3_RESCUE_PRUNE_PROBE", -1);
         return e >= 0 ? e : rescue_prune_probe_pct_default;
@@ -439,7 +445,6 @@ static int rescue_prune_probe_hits(int max_hits)
     if (pct == 0) return 0;
     const long h = (long)max_hits * pct / 100;
     return (int)std::max(1L, std::min(h, (long)INT_MAX));
-#endif
 }
 /* Whether the exact rescue shortcuts are built and enabled at all: they need a SIMD filter (NEON on
  * aarch64, its SSE4.1 / SSSE3 port on the AVX2 and AVX-512 builds; RESCUE_PRUNE_HAVE_SIMD), since
@@ -820,7 +825,7 @@ static bool rescue_prune_applies(const mem_opt_t *opt, bool run_prunes)
  * whether pruned parents are banded (band_parents: always without --meth; under --meth where
  * rescue_band_meth_on holds), the scoring the band kernels take (rescue_band_scoring_for; _pre sets
  * it on its batch before planning), whether banded pass 1 runs (rescue_band_runs), the hit gate
- * (rescue_prune_max_hits) and, for an x86 --meth run on converted copies, the sampled hit count's
+ * (rescue_prune_max_hits) and, for a --meth run on converted copies, the sampled hit count's
  * threshold (rescue_prune_probe_hits; 0: no probe). Deriving them per _pre call cost 0.18 % of the cycles of a default run
  * (an aarch64 host at the NEON tier, wes-5M, -t 16, perf: rescue_prune_params::from's divisions
  * and rescue_prune_runs, once per anchor and before the orientation check that returns most calls
