@@ -2194,9 +2194,13 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
         compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
         /* same-row lane compaction (bandedSWA_compact16_256.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
-            if (cpg_)                smithWatermanBatchWrapper16Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else if (bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else                     smithWatermanBatchWrapper16Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            /* a row-free generic matrix (--meth) and CpG score inline in their own instantiations */
+            const bool ovr_ = bsw_gen_mat_ && bsw_rf_.ok;
+            if (cpg_)                       smithWatermanBatchWrapper16Compact<true, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_ && bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_)                  smithWatermanBatchWrapper16Compact<false, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (bsw_share_oe())        smithWatermanBatchWrapper16Compact<false, true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else                            smithWatermanBatchWrapper16Compact<false, false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
         } else
         if (cpg_) smithWatermanBatchWrapper16<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
         else      smithWatermanBatchWrapper16<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -4326,9 +4330,13 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
         compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
         /* same-row lane compaction (bandedSWA_compact16_512.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
-            if (cpg_)                smithWatermanBatchWrapper16Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else if (bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else                     smithWatermanBatchWrapper16Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            /* a row-free generic matrix (--meth) and CpG score inline in their own instantiations */
+            const bool ovr_ = bsw_gen_mat_ && bsw_rf_.ok;
+            if (cpg_)                       smithWatermanBatchWrapper16Compact<true, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_ && bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_)                  smithWatermanBatchWrapper16Compact<false, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (bsw_share_oe())        smithWatermanBatchWrapper16Compact<false, true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else                            smithWatermanBatchWrapper16Compact<false, false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
         } else
         if (cpg_) smithWatermanBatchWrapper16<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
         else      smithWatermanBatchWrapper16<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -5398,9 +5406,13 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
 #if defined(__aarch64__)
         /* same-row lane compaction (bandedSWA_compact16.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
-            if (cpg_)                smithWatermanBatchWrapper16Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else if (bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else                     smithWatermanBatchWrapper16Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            /* a row-free generic matrix (--meth) and CpG score inline in their own instantiations */
+            const bool ovr_ = bsw_gen_mat_ && bsw_rf_.ok;
+            if (cpg_)                       smithWatermanBatchWrapper16Compact<true, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_ && bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_)                  smithWatermanBatchWrapper16Compact<false, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (bsw_share_oe())        smithWatermanBatchWrapper16Compact<false, true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else                            smithWatermanBatchWrapper16Compact<false, false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
         } else
 #endif
         if (cpg_) smithWatermanBatchWrapper16<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);

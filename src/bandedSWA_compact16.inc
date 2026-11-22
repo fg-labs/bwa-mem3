@@ -57,7 +57,7 @@ static inline uint32_t bsw16c_lane_mask(__m128i m)
     return (uint32_t) vaddvq_u16(b);
 }
 
-template <bool CPG, bool SHARE_OE>
+template <bool CPG, bool SHARE_OE, bool OVR>
 void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                                           uint8_t *seqBufRef,
                                                           uint8_t *seqBufQer,
@@ -309,8 +309,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
              * scores in the cell (C16_SBT_SYM), and so does a CpG or row-free matrix (C16_SBT_OVR:
              * the symmetric score overridden on the row's freed read code), which saves the
              * pre-pass loop and a store and a load per column: the same score on the same inputs */
-            const bool sbt_inline = !CPG && !gen_mat;
-            const bool sbt_ovr = CPG || (gen_mat && rf.ok);
+            /* OVR: a CpG or row-free matrix (the caller's dispatch); its own instantiation, so the
+             * symmetric one compiles as before */
+            const bool sbt_inline = !OVR && !gen_mat;
+            const bool sbt_ovr = OVR;
             __m128i ovr_read128 = zero128, ovr_val128 = zero128;   /* the row's freed read code and value */
             if (CPG) {
                 const __m128i cpgref128 = _mm_set1_epi16(this->cpg_ref_code_);

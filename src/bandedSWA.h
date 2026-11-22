@@ -848,7 +848,7 @@ public:
                                            int K);
     // The 16-bit kernel's: superblocks of K 8-lane groups in block lockstep, R rows per block;
     // see bandedSWA_compact16.inc and set_lane_compaction16.
-    template <bool CPG, bool SHARE_OE>
+    template <bool CPG, bool SHARE_OE, bool OVR>
     void smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                             uint8_t *seqBufRef,
                                             uint8_t *seqBufQer,
@@ -966,7 +966,7 @@ public:
                              uint16_t myband[]);
     // The 16-bit kernel's lane compaction: superblocks of K 16-lane groups in block lockstep,
     // R rows per block; see bandedSWA_compact16_256.inc and set_lane_compaction16.
-    template <bool CPG, bool SHARE_OE>
+    template <bool CPG, bool SHARE_OE, bool OVR>
     void smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                             uint8_t *seqBufRef,
                                             uint8_t *seqBufQer,
@@ -1040,7 +1040,7 @@ public:
                              uint16_t myband[]);
     // The 16-bit kernel's lane compaction: superblocks of K 32-lane groups in block lockstep,
     // R rows per block; see bandedSWA_compact16_512.inc and set_lane_compaction16.
-    template <bool CPG, bool SHARE_OE>
+    template <bool CPG, bool SHARE_OE, bool OVR>
     void smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                             uint8_t *seqBufRef,
                                             uint8_t *seqBufQer,

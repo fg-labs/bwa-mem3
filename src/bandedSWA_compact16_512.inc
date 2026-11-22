@@ -43,7 +43,7 @@ struct Bsw16CBuf512 {
 }  // namespace
 static thread_local Bsw16CBuf512 g_bsw16c_buf512;
 
-template <bool CPG, bool SHARE_OE>
+template <bool CPG, bool SHARE_OE, bool OVR>
 void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                                           uint8_t *seqBufRef,
                                                           uint8_t *seqBufQer,
@@ -91,7 +91,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
     const BswRowFree rf = bsw_rf_;
     /* the SoA N codes: the LUT (symmetric and row-free paths) needs the asymmetric AMBR16 /
      * AMBQ16; the RANK1 / AMAT pre-pass, the legacy 0xFFFF */
-    const bool lut_enc = !gen_mat || rf.ok;
+    const bool lut_enc = !gen_mat || OVR;
     const uint16_t ambRef = lut_enc ? (uint16_t) AMBR16 : (uint16_t) 0xFFFF;
     const uint16_t ambQer = lut_enc ? (uint16_t) AMBQ16 : (uint16_t) 0xFFFF;
     const __m512i oe_ins512_s = _mm512_set1_epi16(this->o_ins + this->e_ins);   /* the pack's seed row */
@@ -301,8 +301,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
              * scores in the cell (C16_SBT_SYM), and so does a CpG or row-free matrix (C16_SBT_OVR:
              * the symmetric score overridden on the row's freed read code), which saves the
              * pre-pass loop and a store and a load per column: the same score on the same inputs */
-            const bool sbt_inline = !CPG && !gen_mat;
-            const bool sbt_ovr = CPG || (gen_mat && rf.ok);
+            /* OVR: a CpG or row-free matrix (the caller's dispatch); its own instantiation, so the
+             * symmetric one compiles as before */
+            const bool sbt_inline = !OVR && !gen_mat;
+            const bool sbt_ovr = OVR;
             __m512i ovr_read512 = zero512, ovr_val512 = zero512;   /* the row's freed read code and value */
             if (CPG) {
                 const __m512i cpgref512 = _mm512_set1_epi16(this->cpg_ref_code_);
