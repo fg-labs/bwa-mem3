@@ -1220,6 +1220,58 @@ static inline dedup_u128 *dedup_sc_words(void *buf)
 #define DEDUP_SC_WORDS 0
 #endif
 
+/* The by-score permutation in one 64-bit word when the call's fields fit, which
+ * they almost always do: each field is stored as its offset from the call's
+ * extreme value, in just the bits its range needs. From the top bit down:
+ * smax - score (score descending), rb - rb_min, qb - qb_min, then the index;
+ * each is non-negative and below 2^width, so the fields sit in disjoint bit
+ * ranges and x < y as words iff x sorts first under alnreg_slt, or the two tie
+ * on (score, rb, qb) and x has the lower index -- the order of dedup_sc_word,
+ * in half the bytes and one 64-bit compare. A call whose widths sum past 63
+ * bits takes dedup_sc_word (or the pair sort). The widths depend only on the
+ * set of records, not their order. */
+struct dedup_sc64_plan_t {
+    int64_t smax;           /* the call's largest score */
+    uint64_t rb_min, qb_min; /* the smallest rb and qb, as two's-complement words */
+    int sh_s, sh_r, sh_q;   /* each field's shift; the index sits at bit 0 */
+    int ix_bits;            /* the index width */
+};
+static inline int dedup_bit_width(uint64_t x) { return x ? 64 - __builtin_clzll(x) : 0; }
+/* 1 and the layout in *pl when the n records' (score, rb, qb, index) pack
+ * into 63 bits; 0 otherwise. n >= 1. */
+static inline int dedup_sc64_plan(int n, const mem_alnreg_t *src, dedup_sc64_plan_t *pl)
+{
+    int64_t smin = src[0].score, smax = smin, qmin = src[0].qb, qmax = qmin;
+    int64_t rmin = src[0].rb, rmax = rmin;
+    for (int i = 1; i < n; ++i) {
+        const int64_t s = src[i].score, q = src[i].qb, r = src[i].rb;
+        smin = s < smin ? s : smin; smax = s > smax ? s : smax;
+        qmin = q < qmin ? q : qmin; qmax = q > qmax ? q : qmax;
+        rmin = r < rmin ? r : rmin; rmax = r > rmax ? r : rmax;
+    }
+    /* Unsigned differences: exact for any int64 pair with max >= min. */
+    const int ws = dedup_bit_width((uint64_t)smax - (uint64_t)smin);
+    const int wr = dedup_bit_width((uint64_t)rmax - (uint64_t)rmin);
+    const int wq = dedup_bit_width((uint64_t)qmax - (uint64_t)qmin);
+    const int wi = dedup_bit_width((uint64_t)(n - 1));
+    if (ws + wr + wq + wi > 63) return 0;   /* every shift below stays < 64 */
+    pl->smax = smax;
+    pl->rb_min = (uint64_t)rmin;
+    pl->qb_min = (uint64_t)qmin;
+    pl->ix_bits = wi;
+    pl->sh_q = wi;
+    pl->sh_r = wi + wq;
+    pl->sh_s = wi + wq + wr;
+    return 1;
+}
+static inline uint64_t dedup_sc64_word(const dedup_sc64_plan_t &pl, const mem_alnreg_t &r, int i)
+{
+    return ((uint64_t)pl.smax - (uint64_t)(int64_t)r.score) << pl.sh_s
+         | ((uint64_t)r.rb - pl.rb_min) << pl.sh_r
+         | ((uint64_t)(int64_t)r.qb - pl.qb_min) << pl.sh_q
+         | (uint64_t)(uint32_t)i;
+}
+
 /* Below this the pair indirection costs more than the record moves it saves (set at 112 bytes),
  * and the in-place path pays no save-copy there anyway (< DEDUP_SORT_PDQ_MIN). */
 #define DEDUP_PERM_MIN 9
@@ -1381,6 +1433,22 @@ static inline void dedup_scw_finish(int n, const mem_alnreg_t *src, mem_alnreg_t
 }
 #endif
 
+/* dedup_scw_finish for the 64-bit words of dedup_sc64_word, whose index is the
+ * low `ix_bits` bits. */
+static inline void dedup_sc64_finish(int n, const mem_alnreg_t *src, mem_alnreg_t *dst,
+                                     uint64_t *w, int ix_bits, unsigned long *tie_counter)
+{
+    for (int i = 1; i < n; ++i)
+        if (((w[i - 1] ^ w[i]) >> ix_bits) == 0) {
+            dedup_pair_sc *p = (dedup_pair_sc *)(void *)w;
+            dedup_psc_exact(n, src, p, tie_counter);
+            for (int k = 0; k < n; ++k) dst[k] = src[p[k].idx];
+            return;
+        }
+    const uint64_t mask = (UINT64_C(1) << ix_bits) - 1;
+    for (int i = 0; i < n; ++i) dst[i] = src[w[i] & mask];
+}
+
 /* The by-score analogue, reproducing ks_introsort(mem_ars). */
 static void dedup_perm_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_t *dst)
 {
@@ -1391,6 +1459,16 @@ static void dedup_perm_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_
         memcpy(dst, src, (size_t)n * sizeof(*src));
         ks_introsort(mem_ars, n, dst);
         return;
+    }
+    {
+        dedup_sc64_plan_t pl;
+        if (dedup_sc64_plan(n, src, &pl)) {
+            uint64_t *w = (uint64_t *)(void *)p;   /* 8 n bytes of the 24 n-byte pair buffer */
+            for (int i = 0; i < n; ++i) w[i] = dedup_sc64_word(pl, src[i], i);
+            dedup_sort_words(n, w);
+            dedup_sc64_finish(n, src, dst, w, pl.ix_bits, NULL);
+            return;
+        }
     }
 #if DEDUP_SC_WORDS
     dedup_u128 *w = dedup_sc_words(p);
@@ -1488,6 +1566,7 @@ DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_scw, dedup_u128, dedup_word_lt, m
 DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_psc, dedup_pair_sc, dedup_psc_lt, moves)
 #endif
 DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_rew, uint64_t, dedup_word_lt, re_moves)
+DEDUP_INSERTION_SORT_INIT(dedup_insertion_sort_sc64, uint64_t, dedup_word_lt, moves)
 
 /* Incremental `re` sort for the dedup-only call sites: the by-score twin's
  * argument applies unchanged (a correct sort from a good starting order, then
@@ -1579,6 +1658,23 @@ static void dedup_incr_sort_by_score(int n, const mem_alnreg_t *src, mem_alnreg_
         slot[idx[i]] = i;
     }
     int m = 0;
+    dedup_sc64_plan_t pl;
+    if (dedup_sc64_plan(n, src, &pl)) {
+        uint64_t *w = (uint64_t *)(void *)p;   /* 8 n bytes of the 24 n-byte pair buffer */
+        for (int k = 0; k < n_in; ++k) {
+            const int i = slot[k];
+            if (i < 0) continue;
+            w[m++] = dedup_sc64_word(pl, src[i], i);
+        }
+        xassert(m == n, "dedup incremental sort: scatter lost a survivor");
+        ++g_dedup_incr_stats.calls;
+        if (!dedup_insertion_sort_sc64(n, w, 8L * n + 64)) {
+            ++g_dedup_incr_stats.budget_exhausted;
+            dedup_sort_words(n, w);
+        }
+        dedup_sc64_finish(n, src, dst, w, pl.ix_bits, &g_dedup_incr_stats.tie_fallback);
+        return;
+    }
 #if DEDUP_SC_WORDS
     /* Too many records or a misaligned scratch: the permutation sort's pair path. */
     dedup_u128 *w = (n <= DEDUP_WORD_MAX_N) ? dedup_sc_words(p) : NULL;
@@ -1638,7 +1734,7 @@ void bwamem3_dedup_perm_sort_by_re(int n, mem_alnreg_t *a)
  * position of a[i] (a partial permutation of [0, n_in)). */
 void bwamem3_dedup_incr_sort_by_score(int n, mem_alnreg_t *a, const uint32_t *idx, int n_in)
 {
-    mem_alnreg_t *tmp = dedup_gather_buf(n);
+    mem_alnreg_t *tmp = n > 0 ? dedup_gather_buf(n) : NULL;   /* the word plans read a[0] */
     if (tmp == NULL) { ks_introsort(mem_ars, n, a); return; }
     dedup_incr_sort_by_score(n, a, tmp, idx, n_in);
     memcpy(a, tmp, (size_t)n * sizeof(*a));
@@ -1679,7 +1775,7 @@ void bwamem3_dedup_incr_stats(unsigned long *calls, unsigned long *budget_exhaus
 }
 void bwamem3_dedup_perm_sort_by_score(int n, mem_alnreg_t *a)
 {
-    mem_alnreg_t *tmp = dedup_gather_buf(n);
+    mem_alnreg_t *tmp = n > 0 ? dedup_gather_buf(n) : NULL;   /* the word plans read a[0] */
     if (tmp == NULL) { ks_introsort(mem_ars, n, a); return; }
     dedup_perm_sort_by_score(n, a, tmp);
     memcpy(a, tmp, (size_t)n * sizeof(*a));
