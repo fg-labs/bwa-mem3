@@ -1323,11 +1323,12 @@ TEST_CASE("each fast-sort order agrees with the comparator it stands in for"
 
 TEST_CASE("the by-score sorts keep the pair order when an rb cannot be packed into a word"
           * doctest::test_suite("unit/alnreg_sort_dedup")) {
-    // Both by-score permutation sorts order packed 128-bit words (score, rb + 2^39,
-    // qb, index), which need -2^39 <= rb < 2^39. Any other rb sends the call to the
-    // pair sort with the same array out; values just inside, and the full range of
-    // score and qb, must sort right. Ties are forced (equal (score, rb, qb), a
-    // distinct seedcov) so the fallback runs too.
+    // Both by-score permutation sorts order packed 64-bit words when the call's
+    // field ranges fit, else packed 128-bit words (score, rb + 2^39, qb, index),
+    // which need -2^39 <= rb < 2^39. Any other call goes to the pair sort with the
+    // same array out; values just inside, and the full range of score and qb, must
+    // sort right. Ties are forced (equal (score, rb, qb), a distinct seedcov) so
+    // the fallback runs too.
     const int64_t B = INT64_C(1) << 39;
     const int64_t bad[] = {B, B + 37, INT64_MAX, -B - 1, INT64_MIN};
     const int64_t edge[] = {-B, B - 1, -1, 0};
@@ -1351,17 +1352,76 @@ TEST_CASE("the by-score sorts keep the pair order when an rb cannot be packed in
         CHECK(incr_agrees_scattered(rng, a, &saw_tie));
     }
     CHECK(saw_tie);
-    // The incremental sort counts only the calls it runs itself: an unpackable rb
-    // hands the call to the permutation sort.
+    // The incremental sort counts only the calls it runs itself: an rb that fits
+    // neither word (outside the 128-bit word's range, and so far from the others
+    // that the 64-bit word's rb field alone needs 63 bits) hands the call to the
+    // permutation sort.
     bwamem3_dedup_incr_stats(NULL, NULL, NULL, NULL, 1);
     std::vector<mem_alnreg_t> ok = random_regs(rng, 40, 0), out = ok;
-    out[7].rb = B;
+    out[7].rb = INT64_MAX;
     bool unused = false;
     CHECK(incr_agrees(ok, &unused));
     CHECK(incr_agrees(out, &unused));
     unsigned long calls = 0;
     bwamem3_dedup_incr_stats(&calls, NULL, NULL, NULL, 1);
     CHECK(calls == 1);
+}
+
+TEST_CASE("the 64-bit by-score words sort right at every field width, up to and past 63 bits"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // The 64-bit word stores score, rb and qb as offsets from the call's extreme
+    // values in just the bits each range needs, plus the index. Pin each range to
+    // an exact width (both ends drawn), at total widths around the 63-bit limit,
+    // so calls on both sides of it run; bases sit anywhere in the field's type,
+    // negative included. Every call must give the exact sort's array.
+    Rng rng(0x9e3700b0ULL);
+    bool saw_tie = false;
+    long fits_63 = 0;
+    for (int t = 0; t < 3000; ++t) {
+        const int n = rng.in(9, 70);
+        int wi = 0;
+        while ((1 << wi) < n) ++wi;                       // bits for the index n - 1
+        const int total = rng.in(58, 66);                // around the 63-bit limit
+        int ws = rng.in(0, 32), wq = rng.in(0, 32);
+        if (ws + wq + wi > total) { ws = (total - wi) / 2; wq = total - wi - ws; }
+        if (ws > 32) ws = 32;
+        if (wq > 32) wq = 32;
+        int wr = total - wi - ws - wq;
+        if (wr < 0) wr = 0;
+        if (wr > 63) wr = 63;
+        if (ws + wq + wr + wi <= 63) ++fits_63;
+        // A field of width w spans [base, base + 2^w - 1] (width 0: one value),
+        // with the base drawn so the span fits the field's type.
+        auto span = [](int w) { return w == 0 ? UINT64_C(0) : (UINT64_C(1) << w) - 1; };
+        auto r64 = [&rng]() { return rng.next() << 11 ^ rng.next(); };
+        auto below = [&r64](uint64_t m) { return m == 0 ? r64() : r64() % m; };   // [0, m), m == 0 for 2^64
+        const uint64_t ss = span(ws), sq = span(wq), sr = span(wr);
+        const int64_t sbase = INT_MIN + static_cast<int64_t>(below((UINT64_C(1) << 32) - ss));
+        const int64_t qbase = INT_MIN + static_cast<int64_t>(below((UINT64_C(1) << 32) - sq));
+        const uint64_t rbase = static_cast<uint64_t>(INT64_MIN) + below(0 - sr);
+        std::vector<mem_alnreg_t> a = random_regs(rng, n, 0);
+        for (int i = 0; i < n; ++i) {
+            // Records 1, 2 and 3 take the top of the score, qb and rb spans, so
+            // each range is exactly its width.
+            const uint64_t ds = i == 1 ? ss : i == 0 ? 0 : below(ss + 1);
+            const uint64_t dq = i == 2 ? sq : i == 0 ? 0 : below(sq + 1);
+            const uint64_t dr = i == 3 ? sr : i == 0 ? 0 : below(sr + 1);
+            mem_alnreg_t &r = a[static_cast<size_t>(i)];
+            r.score = static_cast<int>(sbase + static_cast<int64_t>(ds));
+            r.qb = static_cast<int>(qbase + static_cast<int64_t>(dq));
+            r.rb = static_cast<int64_t>(rbase + dr);
+        }
+        for (int i = n - 1; i > 0; --i) std::swap(a[static_cast<size_t>(i)], a[static_cast<size_t>(rng.in(0, i))]);
+        if (t % 3 == 0)
+            for (size_t i = 1; i < a.size(); i += 5) { a[i] = a[i - 1]; a[i].seedcov = a[i - 1].seedcov + 1; }
+        CHECK(agrees(a, bwamem3_dedup_perm_sort_by_score, bwamem3_dedup_sort_by_score_exact,
+                     tied_by_score, &saw_tie));
+        CHECK(incr_agrees(a, &saw_tie));
+        CHECK(incr_agrees_scattered(rng, a, &saw_tie));
+    }
+    CHECK(saw_tie);
+    CHECK(fits_63 > 500);
+    CHECK(fits_63 < 2500);
 }
 
 TEST_CASE("the packed by-score words order as the comparator over the full score and qb range"
