@@ -11,7 +11,10 @@
  * per-group struct only at block ends. See bandedSWA_compact16.inc for why the driver is exact.
  *
  * The row body is smithWaterman512_16's row; any change to one must be mirrored in the other
- * (test/unit/test_bandedswa_compact16.cpp compares the two field by field). */
+ * (test/unit/test_bandedswa_compact16.cpp compares the two field by field). As on NEON, the exact
+ * lane stop (bsw16_exact_stop) is this driver's alone: it retires a lane once none of its result
+ * fields can change, so the plain kernel, which runs every row, gives the same fields
+ * (test/integration/test_bandedswa_exact_stop.cpp). */
 #if __AVX512BW__
 
 #include <algorithm>
@@ -89,6 +92,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
     const __m512i oe_ins512_s = _mm512_set1_epi16(this->o_ins + this->e_ins);   /* the pack's seed row */
     const __m512i e_ins512_s  = _mm512_set1_epi16(this->e_ins);
     const __m512i zero512_s   = _mm512_setzero_si512();
+
+    /* the exact lane stop's settings (bsw16_xstop_params, bsw16_exact_stop) */
+    const Bsw16XStop xs = bsw16_xstop_params(this->w_match, this->w_mismatch, this->w_ambig, bsw_pmat_bytes_,
+                                             bsw_amat_bytes_, CPG ? (int) this->cpg_val_ : 0, this->o_del,
+                                             this->e_del, this->o_ins, this->e_ins);
 
     uint64_t live[BSW_COMPACT_GROUPS_MAX];
     uint8_t active[BSW_COMPACT_GROUPS_MAX];
@@ -437,6 +445,30 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 }
                 index512 = _mm512_add_epi16(index512, two512);
                 tail512 = _mm512_min_epi16(index512, qlen512);
+            }
+            if (xs.on) {   /* the exact lane stop: candidates are live with a gscore above the row max */
+                const __mmask32 cand = _mm512_movepi16_mask(exit0) & _mm512_cmpgt_epi16_mask(gscore, maxRS1);
+                if (cand) {
+                    /* c0: the scan above left head at the first nonzero column for a lane whose
+                     * column beg is zero; a lane nonzero there starts at beg */
+                    const __m512i hf = _mm512_or_si512(_mm512_load_si512((const __m512i *) (H_h + beg * SIMD_WIDTH16)),
+                                                       _mm512_load_si512((const __m512i *) (F + beg * SIMD_WIDTH16)));
+                    const __m512i c0 = _mm512_mask_blend_epi16(_mm512_cmpeq_epi16_mask(hf, zero512), _mm512_set1_epi16(beg), head512);
+                    int16_t rm_a[32] __attribute((aligned(64))), ms_a[32] __attribute((aligned(64)));
+                    int16_t gs_a[32] __attribute((aligned(64))), c0_a[32] __attribute((aligned(64)));
+                    int16_t me_a[32] __attribute((aligned(64)));
+                    _mm512_store_si512((__m512i *) rm_a, maxRS1);
+                    _mm512_store_si512((__m512i *) ms_a, maxScore512);
+                    _mm512_store_si512((__m512i *) gs_a, gscore);
+                    _mm512_store_si512((__m512i *) c0_a, c0);
+                    _mm512_store_si512((__m512i *) me_a, maxend512);
+                    const uint32_t stop = bsw16_exact_stop((uint32_t) cand, rm_a, ms_a, gs_a, c0_a, me_a,
+                                                           V.h0, V.qlen, V.tlenw, V.myband, i, xs);
+                    if (stop) {
+                        exit0 = _mm512_mask_blend_epi16((__mmask32) stop, exit0, zero512);
+                        compact16_counts_.xstops += bsw16_early_stops(stop, V.mlen, i);
+                    }
+                }
             }
             if (_mm512_movepi16_mask(exit0) == 0) break;
             }   /* rows */

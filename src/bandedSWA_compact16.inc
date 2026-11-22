@@ -57,60 +57,6 @@ static inline uint32_t bsw16c_lane_mask(__m128i m)
     return (uint32_t) vaddvq_u16(b);
 }
 
-/* Exact lane stop, the bound of bsw8_exact_stop_neon (bandedSWA_compact.inc) in absolute int16
- * columns. At the end of row i every cell of a later row descends, through steps worth at most
- * maxsc each and gap steps that only cost, from one of:
- *   - a nonzero stored cell of row i (H or F), at most the row max rm, from column c0 on: c0 is the
- *     lane's first column in [beg, end] whose stored H or F is nonzero (every readable column left
- *     of it is zero), so at most min(tlen - 1 - i, qlen - c0) diagonal steps are left;
- *   - the column -1 seed, the int16 value the row would load, h0 - o_del - (i + 1) e_del floored
- *     at 0, from row i on (nonincreasing only while o_del + (r + 1) e_del fits int16 on the rows r
- *     the lane's band lets see it, so a lane where it does not never stops), with at most
- *     min(tlen - 1 - i, qlen) diagonal steps;
- *   - the never-computed seed row (bsw_seed_row), right of the lane's furthest tail, so at column
- *     c_lo = maxend - 1 or beyond (two columns of slack, as the 8-bit bound), with at most
- *     min(tlen - 1 - i, qlen - c_lo + 1) diagonal steps.
- * So every later cell scores at most B, the largest of those. maxScore, x, y and max_off move only
- * on a strict increase and the query-end capture (gscore, gtle) on >=, so once B <= maxScore and
- * B < gscore none of the six result fields can change again: the lane can stop. (No input found so
- * far needs the two seed terms to keep a stop exact, the row max covering them wherever probed, but
- * the bound is only sound with them, so they stay.) All in int. Called
- * for the candidate lanes only (live, gscore above the row max); returns the lanes that stop. */
-struct Bsw16XStop { int on, maxsc, o_del, e_del, oe_ins, e_ins; };
-__attribute__((noinline))
-static uint32_t bsw16_exact_stop(uint32_t cand, const int16_t *rm, const int16_t *ms, const int16_t *gs,
-                                 const int16_t *c0, const int16_t *maxend, const int16_t *h0,
-                                 const int16_t *qlen, const int *tlen, const int16_t *band, int i,
-                                 const Bsw16XStop &k)
-{
-    const int16_t sub = (int16_t) ((long) k.o_del + (long) (i + 1) * k.e_del);   /* as the row's deletion seed */
-    uint32_t stop = 0;
-    for (uint32_t c = cand; c; c &= c - 1) {
-        const int l = __builtin_ctz(c);
-        /* The rows compute their deletion seed's o_del + (r + 1) e_del in int16, so it wraps past
-         * INT16_MAX and a later row could load a larger seed than this one. A lane sees the seed
-         * column only on rows r <= its band (head >= r - band masks column 0 after), so: no stop
-         * where any of those rows would wrap. */
-        if ((long) k.o_del + ((long) std::min(tlen[l] - 1, (int) band[l]) + 1) * k.e_del > INT16_MAX) continue;
-        const int rows = tlen[l] - 1 - i, ql = qlen[l];
-        int st = std::max(std::min(rows, ql - c0[l]), 0);
-        long B = (long) rm[l] + (long) st * k.maxsc;
-        const int16_t s1 = std::max((int16_t) (h0[l] - sub), (int16_t) 0);
-        if (s1 > 0) {
-            st = std::max(std::min(rows, ql), 0);
-            B = std::max(B, (long) s1 + (long) st * k.maxsc);
-        }
-        const int clo = std::max(maxend[l] - 1, 1);
-        const int s2 = bsw_seed_row(h0[l], k.oe_ins, k.e_ins, clo);
-        if (s2 > 0) {
-            st = std::max(std::min(rows, ql - clo + 1), 0);
-            B = std::max(B, (long) s2 + (long) st * k.maxsc);
-        }
-        if (B <= ms[l] && B < gs[l]) stop |= 1u << l;
-    }
-    return stop;
-}
-
 template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                                           uint8_t *seqBufRef,
@@ -161,16 +107,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
     const __m128i e_ins128_s  = _mm_set1_epi16(this->e_ins);
     const __m128i zero128_s   = _mm_setzero_si128();
 
-    /* the exact lane stop (bsw16_exact_stop): the largest cell score any of the row's score
-     * tables can add, as the 8-bit drivers take it */
-    Bsw16XStop xs = {bsw_exact_stop_enabled() ? 1 : 0, 0, this->o_del, this->e_del,
-                     this->o_ins + this->e_ins, this->e_ins};
-    {
-        int mx = std::max({(int) this->w_match, (int) this->w_mismatch, (int) this->w_ambig});
-        for (int q = 0; q < 16; q++) mx = std::max(mx, std::max((int) bsw_pmat_bytes_[q], (int) bsw_amat_bytes_[q]));
-        if (CPG) mx = std::max(mx, (int) this->cpg_val_);
-        xs.maxsc = mx < 0 ? 0 : mx;
-    }
+    /* the exact lane stop's settings (bsw16_xstop_params, bsw16_exact_stop) */
+    const Bsw16XStop xs = bsw16_xstop_params(this->w_match, this->w_mismatch, this->w_ambig, bsw_pmat_bytes_,
+                                             bsw_amat_bytes_, CPG ? (int) this->cpg_val_ : 0, this->o_del,
+                                             this->e_del, this->o_ins, this->e_ins);
 
     uint64_t live[BSW_COMPACT_GROUPS_MAX];
     uint8_t active[BSW_COMPACT_GROUPS_MAX];
@@ -602,7 +542,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                         static const uint16_t bits[8] = {1, 2, 4, 8, 16, 32, 64, 128};
                         const uint16x8_t sv = vtstq_u16(vdupq_n_u16((uint16_t) stop), vld1q_u16(bits));
                         exit0 = _mm_andnot_si128(vreinterpretq_m128i_u16(sv), exit0);
-                        compact16_counts_.xstops += (uint64_t) __builtin_popcount(stop);
+                        compact16_counts_.xstops += bsw16_early_stops(stop, V.mlen, i);
                     }
                 }
             }

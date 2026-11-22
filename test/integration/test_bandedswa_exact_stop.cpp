@@ -30,15 +30,19 @@
 // above 127, which the AVX-512BW driver runs in its unsigned score domain.
 // The plain wrapper never compacts, so it never stops a lane: it is the stop-off reference. Every
 // pair is checked against it, and every fourth pair also against the pair scored alone.
-// A third case pins the counter: a lane the stop clears on its last row (mlen - 1, mlen =
-// min(qlen + band, tlen)) would have ended there anyway and is not counted in xstops, while a
-// lane with a row still to run is, one count per pair.
+// A third case pins the counter, on the 8-bit and the 16-bit drivers: a lane the stop clears on
+// its last row (mlen - 1, mlen = min(qlen + band, tlen)) would have ended there anyway and is not
+// counted in xstops, while a lane with a row still to run is, one count per pair.
 // BWA3_BSW_EXACT_STOP=0 is read once per process and so cannot be toggled within one test: run
 // under it (as `make test` and CI do), the same cases check that the compacting drivers stop no
 // lane and still give every field unchanged.
-// A third case runs the 16-bit drivers' stop (arm 1 only, so every field must be exact) on short and
+// A fourth case runs the 16-bit drivers' stop (arm 1 only, so every field must be exact) on short and
 // long reads, with h0 past the 8-bit range, N bases and non-default matrices; the 8-bit envelope fit
-// and the unsigned-domain check do not apply to it.
+// and the unsigned-domain check do not apply to it. A fifth runs it with gap costs past INT16_MAX,
+// which the 16-bit kernels narrow (possibly to negative costs): the stop must be off there, so no
+// lane stops and every field is exact. A sixth does the same with costs that fit int16 but are close
+// enough to INT16_MAX for a gap open to wrap on the 128-bit tier, against costs just below that
+// limit, where lanes must stop with every field exact.
 // Runs on every compacting tier this host has: NEON on aarch64; AVX2 and AVX-512BW on x86.
 // An integration test, not a unit test: the second case's sweep takes about 0.35 s on Apple silicon
 // (NEON), and the AVX-512BW tier's 64-lane batches are four times the size, well past the unit
@@ -339,7 +343,8 @@ TEST_CASE("exact lane stop: a lane stopped on its last row is not counted as an 
     // row is the lane's last though the target goes on, so a count taken from tlen would be
     // wrong), and a 2-base query against 5 bases (mlen = 4: the stop's row has rows after it).
     // Only the last leg's stops are early stops, one per pair; the stopped lanes are cleared in
-    // every leg, and every field matches the plain wrapper.
+    // every leg, and every field matches the plain wrapper. Each leg runs on the 8-bit drivers and
+    // on the 16-bit ones, which count by the same rule (bsw_early_stops, bsw16_early_stops).
     REQUIRE(bsw_exact_stop_enabled() == !stop_off_requested());
     std::mt19937_64 rng(0xE2E2C0E0ull);
     const ExtScoring sc = scoring(1, 4, 6, 1, 6, 1, 100, 5);
@@ -349,10 +354,11 @@ TEST_CASE("exact lane stop: a lane stopped on its last row is not counted as an 
         {"1-base query, 3-base target", 1, 3, false},
         {"2-base query, 5-base target", 2, 5, true},
     };
-    for (const Tier &tier : bsw_compacting_tiers("exact lane stop")) {
+    for (const Tier &tier : bsw_compacting_tiers("exact lane stop"))
+    for (int width : {8, 16}) {   // the 8-bit drivers and the 16-bit ones (half the lanes)
         for (const Leg &leg : legs) {
             std::vector<ExtPair> batch;
-            for (int q = 0; q < tier.lanes * 3; q++) {
+            for (int q = 0; q < (width == 8 ? tier.lanes : tier.lanes / 2) * 3; q++) {
                 ExtPair p;
                 for (int t = 0; t < leg.qlen; t++) p.query.push_back((uint8_t) (rng() % 4));
                 p.target = p.query;
@@ -364,19 +370,21 @@ TEST_CASE("exact lane stop: a lane stopped on its last row is not counted as an 
             }
             std::vector<const ExtPair *> ptrs;
             for (const ExtPair &p : batch) ptrs.push_back(&p);
-            const auto cmp = make(tier, sc, 2), plain = make(tier, sc, 0);
-            const std::vector<ExtResult> got = bwa_tests::score_bsw_batch(*cmp, ptrs, 8, 40);
-            const std::vector<ExtResult> ref = bwa_tests::score_bsw_batch(*plain, ptrs, 8, 40);
+            const auto cmp = make(tier, sc, 2, width), plain = make(tier, sc, 0, width);
+            const std::vector<ExtResult> got = bwa_tests::score_bsw_batch(*cmp, ptrs, width, 40);
+            const std::vector<ExtResult> ref = bwa_tests::score_bsw_batch(*plain, ptrs, width, 40);
             int bad = 0;
             for (size_t q = 0; q < batch.size(); q++) {
                 if (got[q] == ref[q]) continue;
                 if (bad++ < 4)
-                    MESSAGE(tier.name << " " << std::string(leg.what) << " pair " << q << ": stop " << show(got[q])
-                                 << ", plain " << show(ref[q]) << " (h0=" << batch[q].h0
+                    MESSAGE(tier.name << " " << width << "-bit " << std::string(leg.what) << " pair " << q << ": stop "
+                                 << show(got[q]) << ", plain " << show(ref[q]) << " (h0=" << batch[q].h0
                                  << "; score/tle/qle/gscore/gtle/max_off)");
             }
-            const uint64_t xstops = cmp->lane_compaction_counts().xstops;
-            MESSAGE(tier.name << " " << std::string(leg.what) << ": pairs=" << batch.size() << " early stops=" << xstops);
+            const uint64_t xstops = width == 8 ? cmp->lane_compaction_counts().xstops
+                                               : cmp->lane_compaction16_counts().xstops;
+            MESSAGE(tier.name << " " << width << "-bit " << std::string(leg.what) << ": pairs=" << batch.size()
+                              << " early stops=" << xstops);
             CHECK(bad == 0);
             // With the stop off nothing stops; with it on, the last leg shows the stop fires on
             // these pairs, so the first two legs' zero is the last-row exclusion, not a silent stop.
@@ -386,13 +394,114 @@ TEST_CASE("exact lane stop: a lane stopped on its last row is not counted as an 
     }
 }
 
-/* The 16-bit driver has the stop on NEON only (the x86 16-bit drivers run every row). */
-static std::vector<Tier> stop16_tiers()
-{
-    std::vector<Tier> ts;
-    for (const Tier &t : bsw_compacting_tiers("exact lane stop, 16-bit"))
-        if (t.name == "neon") ts.push_back(t);
-    return ts;
+TEST_CASE("exact lane stop, 16-bit: gap costs that do not fit int16 stop no lane"
+          * doctest::test_suite("integration/bandedswa")) {
+    // The 16-bit kernels load the gap costs as int16 (set1_epi16), so a cost past INT16_MAX (-O and
+    // -E take values up to 2^29) narrows, possibly to a negative one that raises the score with each
+    // gap step. The stop's bound assumes gap steps only cost, so bsw16_xstop_params turns the stop
+    // off for such costs. Every field must equal the plain wrapper's and no lane may stop; the
+    // default scoring, on the same batches, shows the batches do stop lanes where the costs fit.
+    REQUIRE(bsw_exact_stop_enabled() == !stop_off_requested());
+    std::mt19937_64 rng(0xE2E2C16Bull);
+    const ExtScoring fits = scoring(1, 4, 6, 1, 6, 1, 100, 5);
+    const ExtScoring narrowed[] = {
+        scoring(1, 4, 6, 1, 6, 65530, 100, 5),        // insertion extend narrows to -6
+        scoring(1, 4, 6, 1, 6, 65535, 100, 5),        // ... to -1
+        scoring(1, 4, 6, 1, 65530, 65535, 100, 5),    // open and extend both negative
+        scoring(1, 4, 0, 1, 65506, 1, 100, 5),        // insertion open -30
+        scoring(1, 4, 6, 65530, 6, 1, 100, 5),        // deletion extend -6
+        scoring(1, 4, 6, 40000, 6, 40000, 100, 5),    // both extends -25536
+    };
+    for (const Tier &tier : bsw_compacting_tiers("exact lane stop, 16-bit narrowed gap costs")) {
+        uint64_t stops_fit = 0, stops_narrowed = 0;
+        int bad = 0;
+        for (int w : {31, 100}) {
+            std::vector<ExtPair> batch = tail_batch(rng, tier.lanes / 2 * 2 * 3 + 7, 1);
+            std::vector<const ExtPair *> ptrs;
+            for (ExtPair &p : batch) ptrs.push_back(&p);
+            {
+                const auto cmp = make(tier, fits, 2, 16);
+                bwa_tests::score_bsw_batch(*cmp, ptrs, 16, w);
+                stops_fit += cmp->lane_compaction16_counts().xstops;
+            }
+            for (const ExtScoring &sc : narrowed) {
+                const auto cmp = make(tier, sc, 2, 16), plain = make(tier, sc, 0, 16);
+                const std::vector<ExtResult> got = bwa_tests::score_bsw_batch(*cmp, ptrs, 16, w);
+                const std::vector<ExtResult> ref = bwa_tests::score_bsw_batch(*plain, ptrs, 16, w);
+                stops_narrowed += cmp->lane_compaction16_counts().xstops;
+                for (size_t q = 0; q < batch.size(); q++) {
+                    if (got[q] == ref[q]) continue;
+                    if (bad++ < 4)
+                        MESSAGE(tier.name << " w=" << w << " o/e del " << sc.o_del << "/" << sc.e_del << " ins "
+                                          << sc.o_ins << "/" << sc.e_ins << " pair " << q << ": stop " << show(got[q])
+                                          << ", plain " << show(ref[q]) << "; score/tle/qle/gscore/gtle/max_off");
+                }
+            }
+        }
+        MESSAGE(tier.name << " 16-bit: early stops with int16 gap costs=" << stops_fit
+                          << ", with narrowed ones=" << stops_narrowed);
+        CHECK(bad == 0);
+        CHECK(stops_narrowed == 0);
+        CHECK((stops_fit > 0) == bsw_exact_stop_enabled());   // non-vacuity: these batches stop lanes
+    }
+}
+
+TEST_CASE("exact lane stop, 16-bit: gap costs whose gap open can wrap stop no lane"
+          * doctest::test_suite("integration/bandedswa")) {
+    // Gap costs that fit int16 can still raise the score on the 128-bit tier: it opens a gap from
+    // m = h + the cell score without flooring m at 0 (the 256- and 512-bit tiers floor it and subtract
+    // saturating), so with 0 < h < -(the lowest cell score) and o + e close to INT16_MAX, m - (o + e)
+    // wraps past INT16_MIN to a large positive gap score. bsw16_xstop_params turns the stop off once
+    // o + e exceeds INT16_MAX + 2 + the lowest cell score. The pairs here reach the query end early
+    // with a high seed (so the stop fires a few rows later) and then run a long deletion tail whose
+    // cells decay through 1..3 at rows far past the stop: with the stop on and the costs below that
+    // limit, every field equals the plain wrapper's; at or past it, no lane stops.
+    REQUIRE(bsw_exact_stop_enabled() == !stop_off_requested());
+    std::mt19937_64 rng(0xE2E2C16Cull);
+    // a = 1, b = 4: the lowest cell score is -4 (mismatch), so the limit on o + e is 32765
+    // The end bonus keeps the band at w: the driver caps a lane's band at (qlen * a + end bonus - o) / e + 1.
+    const int eb = 100000;
+    const ExtScoring below = scoring(1, 4, 0, 1, 32764, 1, 0, eb);   // insertion o + e 32765
+    const ExtScoring wraps[] = {
+        scoring(1, 4, 0, 1, 32765, 1, 0, eb),         // insertion o + e 32766
+        scoring(1, 4, 0, 1, 32766, 1, 0, eb),         // ... 32767
+    };
+    for (const Tier &tier : bsw_compacting_tiers("exact lane stop, 16-bit wrapping gap open")) {
+        std::vector<ExtPair> batch;
+        for (int q = 0; q < tier.lanes / 2 * 2 * 3 + 7; q++) {
+            ExtPair p;
+            const int len = 8 + (int) (rng() % 24), extra = 250 + (int) (rng() % 100);
+            p.target.resize(len + extra);
+            for (auto &c : p.target) c = (uint8_t) (rng() % 4);
+            p.query.assign(p.target.begin(), p.target.begin() + len);
+            p.h0 = 150 + (int) (rng() % 100);
+            batch.push_back(p);
+        }
+        std::vector<const ExtPair *> ptrs;
+        for (ExtPair &p : batch) ptrs.push_back(&p);
+        const int w = 400;
+        uint64_t stops_below = 0, stops_wrap = 0;
+        int bad = 0;
+        auto run = [&](const ExtScoring &sc) {
+            const auto cmp = make(tier, sc, 2, 16), plain = make(tier, sc, 0, 16);
+            const std::vector<ExtResult> got = bwa_tests::score_bsw_batch(*cmp, ptrs, 16, w);
+            const std::vector<ExtResult> ref = bwa_tests::score_bsw_batch(*plain, ptrs, 16, w);
+            for (size_t q = 0; q < batch.size(); q++) {
+                if (got[q] == ref[q]) continue;
+                if (bad++ < 4)
+                    MESSAGE(tier.name << " o/e del " << sc.o_del << "/" << sc.e_del << " ins " << sc.o_ins << "/"
+                                      << sc.e_ins << " pair " << q << ": stop " << show(got[q]) << ", plain "
+                                      << show(ref[q]) << "; score/tle/qle/gscore/gtle/max_off");
+            }
+            return cmp->lane_compaction16_counts().xstops;
+        };
+        stops_below += run(below);
+        for (const ExtScoring &sc : wraps) stops_wrap += run(sc);
+        MESSAGE(tier.name << " 16-bit: early stops below the wrap limit=" << stops_below << ", past it=" << stops_wrap);
+        CHECK(bad == 0);
+        CHECK(stops_wrap == 0);
+        CHECK((stops_below > 0) == bsw_exact_stop_enabled());   // non-vacuity: these batches stop lanes
+    }
 }
 
 TEST_CASE("exact lane stop, 16-bit: every field equals the plain wrapper and the pair alone, and lanes stop"
@@ -410,7 +519,7 @@ TEST_CASE("exact lane stop, 16-bit: every field equals the plain wrapper and the
         with_cell(with_n(steep, -3), 1, 3, 2),
         with_cell(dflt, 1, 3, 3),             // a cell above the match score
     };
-    for (const Tier &tier : stop16_tiers()) {
+    for (const Tier &tier : bsw_compacting_tiers("exact lane stop, 16-bit")) {
         check_stop(tier, scs, rng, {0, 10}, {31, 100}, 16, 1);
         check_stop(tier, scs, rng, {0, 5}, {50, 100}, 16, 4);   // long reads, h0 past 255
     }

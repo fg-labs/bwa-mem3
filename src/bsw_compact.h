@@ -81,7 +81,7 @@ static inline int bsw_compact_plan(uint64_t *live, uint8_t *active, int nv, int 
  *     every fourth row; NEON also tests it on other rows for the lanes it tests for arm 1 (see
  *     bsw8_exact_stop_neon).
  * Score, qle, tle and max_off are unchanged either way; gscore and gtle can differ only on lanes
- * arm 2 stops. The NEON 16-bit driver has arm 1 only (bsw16_exact_stop), so its six fields are
+ * arm 2 stops. The 16-bit drivers have arm 1 only (bsw16_exact_stop), so their six fields are
  * always unchanged. On unless the environment sets BWA3_BSW_EXACT_STOP to a value starting with
  * '0' (rescue_env_on), which turns off both arms in every driver. Read once per kernel tier:
  * static inline, since bandedSWA.cpp is compiled once per tier with that tier's ISA flags, and a
@@ -106,6 +106,15 @@ static inline uint64_t bsw_early_stops(uint64_t stop_bits, const int32_t *mlenw,
     uint64_t n = 0;
     for (; stop_bits; stop_bits &= stop_bits - 1)
         n += i + 1 < mlenw[__builtin_ctzll(stop_bits)];
+    return n;
+}
+
+/* The same for the 16-bit drivers, whose per-lane mlen is int16 (compared as their row loop does). */
+static inline uint64_t bsw16_early_stops(uint32_t stop_bits, const int16_t *mlen, int i)
+{
+    uint64_t n = 0;
+    for (; stop_bits; stop_bits &= stop_bits - 1)
+        n += i + 1 < mlen[__builtin_ctz(stop_bits)];
     return n;
 }
 

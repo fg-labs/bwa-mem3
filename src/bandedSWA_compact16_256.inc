@@ -11,7 +11,10 @@
  * per-group struct only at block ends. See bandedSWA_compact16.inc for why the driver is exact.
  *
  * The row body is smithWaterman256_16's row; any change to one must be mirrored in the other
- * (test/unit/test_bandedswa_compact16.cpp compares the two field by field). */
+ * (test/unit/test_bandedswa_compact16.cpp compares the two field by field). As on NEON, the exact
+ * lane stop (bsw16_exact_stop) is this driver's alone: it retires a lane once none of its result
+ * fields can change, so the plain kernel, which runs every row, gives the same fields
+ * (test/integration/test_bandedswa_exact_stop.cpp). */
 #if ((!__AVX512BW__) && (__AVX2__))
 
 #include <algorithm>
@@ -92,6 +95,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
     const __m256i oe_ins256_s = _mm256_set1_epi16(this->o_ins + this->e_ins);   /* the pack's seed row */
     const __m256i e_ins256_s  = _mm256_set1_epi16(this->e_ins);
     const __m256i zero256_s   = _mm256_setzero_si256();
+
+    /* the exact lane stop's settings (bsw16_xstop_params, bsw16_exact_stop) */
+    const Bsw16XStop xs = bsw16_xstop_params(this->w_match, this->w_mismatch, this->w_ambig, bsw_pmat_bytes_,
+                                             bsw_amat_bytes_, CPG ? (int) this->cpg_val_ : 0, this->o_del,
+                                             this->e_del, this->o_ins, this->e_ins);
 
     uint64_t live[BSW_COMPACT_GROUPS_MAX];
     uint8_t active[BSW_COMPACT_GROUPS_MAX];
@@ -438,6 +446,33 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 }
                 index256 = _mm256_add_epi16(index256, two256);
                 tail256 = _mm256_min_epi16(index256, qlen256);
+            }
+            if (xs.on) {   /* the exact lane stop: candidates are live with a gscore above the row max */
+                const __m256i cand = _mm256_and_si256(exit0, _mm256_cmpgt_epi16(gscore, maxRS1));
+                if (!_mm256_testz_si256(cand, cand)) {
+                    /* c0: the scan above left head at the first nonzero column for a lane whose
+                     * column beg is zero; a lane nonzero there starts at beg */
+                    const __m256i hf = _mm256_or_si256(_mm256_load_si256((const __m256i *) (H_h + beg * SIMD_WIDTH16)),
+                                                       _mm256_load_si256((const __m256i *) (F + beg * SIMD_WIDTH16)));
+                    const __m256i c0 = _mm256_blendv_epi8(_mm256_set1_epi16(beg), head256, _mm256_cmpeq_epi16(hf, zero256));
+                    int16_t rm_a[16] __attribute((aligned(32))), ms_a[16] __attribute((aligned(32)));
+                    int16_t gs_a[16] __attribute((aligned(32))), c0_a[16] __attribute((aligned(32)));
+                    int16_t me_a[16] __attribute((aligned(32)));
+                    _mm256_store_si256((__m256i *) rm_a, maxRS1);
+                    _mm256_store_si256((__m256i *) ms_a, maxScore256);
+                    _mm256_store_si256((__m256i *) gs_a, gscore);
+                    _mm256_store_si256((__m256i *) c0_a, c0);
+                    _mm256_store_si256((__m256i *) me_a, maxend256);
+                    const uint32_t stop = bsw16_exact_stop(bsw16c_lane_mask256(cand), rm_a, ms_a, gs_a, c0_a, me_a,
+                                                           V.h0, V.qlen, V.tlenw, V.myband, i, xs);
+                    if (stop) {
+                        const __m256i bits = _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048,
+                                                               4096, 8192, 16384, (int16_t) 0x8000);
+                        const __m256i sv = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16((int16_t) stop), bits), bits);
+                        exit0 = _mm256_andnot_si256(sv, exit0);
+                        compact16_counts_.xstops += bsw16_early_stops(stop, V.mlen, i);
+                    }
+                }
             }
             if (bsw16c_lane_mask256(exit0) == 0) break;
             }   /* rows */
