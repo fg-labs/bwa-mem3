@@ -30,6 +30,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kernel_dispatch.h"
 #include "bandedSWA.h"
 #include "utils.h"   /* xassert */
+#include "bwa_sparse_buf.h"   /* bwa_sparse_alloc: the DP slab and 16-bit SoA buffers */
 
 /* Lane independence of the banded-extension kernels (8/16-bit, every tier).
  *
@@ -435,7 +436,7 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
     if (borrowed.base != NULL && borrowed.bytes >= total && ((uintptr_t)borrowed.base & 63) == 0) {
         dp_slab_ = borrowed.base;
     } else {
-        dp_slab_ = _mm_malloc(total, 64);
+        dp_slab_ = bwa_sparse_alloc(total);   // at least 128-byte aligned (page aligned when mapped); see bwa_sparse_buf.h
         if (UNLIKELY(dp_slab_ == NULL)) {
             fprintf(stderr, "BSW DP-scratch slab allocation failed (%zu bytes)\n", total);
             exit(EXIT_FAILURE);
@@ -513,7 +514,7 @@ void BandedPairWiseSW::set_meth_cpg(int fr_ref_base, int fr_read, int fr_val)
 
 // destructor
 BandedPairWiseSW::~BandedPairWiseSW() {
-    if (dp_slab_owned_) _mm_free(dp_slab_);
+    if (dp_slab_owned_) bwa_sparse_free(dp_slab_);
     F8_ = H8_ = H8__ = NULL;
     F16_ = H16_ = H16__ = NULL;
     sbt8_ = NULL;
@@ -2104,8 +2105,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
 
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
+    uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
 
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
@@ -2293,8 +2294,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
 
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    bwa_sparse_free(seq1SoA);
+    bwa_sparse_free(seq2SoA);
 
     return;
 }
@@ -4236,8 +4237,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
 
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
+    uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
 
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
@@ -4435,8 +4436,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
 
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    bwa_sparse_free(seq1SoA);
+    bwa_sparse_free(seq2SoA);
 
     return;
 }
@@ -5309,8 +5310,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
 
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
+    uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
         exit(EXIT_FAILURE);
@@ -5543,8 +5544,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
 
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    bwa_sparse_free(seq1SoA);
+    bwa_sparse_free(seq2SoA);
 
     return;
 }
