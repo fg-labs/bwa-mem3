@@ -291,7 +291,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 cmpim = _mm256_or_si256(cmpim, _mm256_cmpgt_epi16(head256, tail256));
                 exit0 = _mm256_andnot_si256(cmpim, exit0);
             }
-            /* the score pre-pass for [beg, end) */
+            /* the score pre-pass for [beg, end); the symmetric matrix (!CPG && !gen_mat) scores
+             * in the cell instead (C16_SBT_SYM), which saves the pre-pass loop and a store and a
+             * load per column: the same expression on the same inputs */
+            const bool sbt_inline = !CPG && !gen_mat;
             if (CPG) {
                 const __m256i cpgref256 = _mm256_set1_epi16(this->cpg_ref_code_);
                 const __m256i cpgread256 = _mm256_set1_epi16(this->cpg_read_);
@@ -305,13 +308,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     BSW_CPG_OVERRIDE16_256(s2, rowcpg, sbt11, cpgval256, cpgread256);
                     _mm256_store_si256((__m256i *)(sbt_buf + jp * SIMD_WIDTH16), sbt11);
                 }
-            } else if (!gen_mat) {
-                for (int jp = beg; jp < end; jp++) {
-                    __m256i s2 = _mm256_load_si256((const __m256i *)(seq2SoA + jp * SIMD_WIDTH16));
-                    __m256i sbt11;
-                    SBT_PREPASS16_SYM(s10, s2, sbt11, mismatch256, match256, w_ambig_256);
-                    _mm256_store_si256((__m256i *)(sbt_buf + jp * SIMD_WIDTH16), sbt11);
-                }
+            } else if (sbt_inline) {
+                /* scored in the cell */
             } else if (fc.rank1) {
                 const __m256i frref256 = _mm256_set1_epi16(fc.ref), frread256 = _mm256_set1_epi16(fc.read);
                 __m256i alt10 = _mm256_blendv_epi8(s10, frread256, _mm256_cmpeq_epi16(s10, frref256));
@@ -331,10 +329,15 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     _mm256_store_si256((__m256i *)(sbt_buf + jp * SIMD_WIDTH16), sbt11);
                 }
             }
-#define C16_CELL256(QCAP) \
+#define C16_SBT_BUF(S) __m256i S = _mm256_load_si256((__m256i *)(sbt_buf + j * SIMD_WIDTH16));
+#define C16_SBT_SYM(S) \
+                __m256i S; \
+                { __m256i s2_ = _mm256_load_si256((const __m256i *)(seq2SoA + j * SIMD_WIDTH16)); \
+                  SBT_PREPASS16_SYM(s10, s2_, S, mismatch256, match256, w_ambig_256); }
+#define C16_CELL256(QCAP, SBT) \
             { \
                 __m256i f11, f21; \
-                __m256i sbt11 = _mm256_load_si256((__m256i *)(sbt_buf + j * SIMD_WIDTH16)); \
+                SBT(sbt11) \
                 h00 = _mm256_load_si256((__m256i *)(H_h + j * SIMD_WIDTH16)); \
                 f11 = _mm256_load_si256((__m256i *)(F + j * SIMD_WIDTH16)); \
                 __m256i pj256 = j256; \
@@ -360,10 +363,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
             }
             /* C16_CELL256 with its band masks folded away; see C16_CELL_FAST in bandedSWA_compact16.inc
              * for why this is exact. */
-#define C16_CELL256_FAST(QCAP) \
+#define C16_CELL256_FAST(QCAP, SBT) \
             { \
                 __m256i f11, f21; \
-                __m256i sbt11 = _mm256_load_si256((__m256i *)(sbt_buf + j * SIMD_WIDTH16)); \
+                SBT(sbt11) \
                 h00 = _mm256_load_si256((__m256i *)(H_h + j * SIMD_WIDTH16)); \
                 f11 = _mm256_load_si256((__m256i *)(F + j * SIMD_WIDTH16)); \
                 j256 = _mm256_add_epi16(j256, one256); \
@@ -394,17 +397,23 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 fast_lo = std::min(std::max(fast_lo, beg), end);
                 fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
-#define C16_SEG(LO, HI, CELL) \
+#define C16_SEG(LO, HI, CELL, SBT) \
                 { const int m_ = jq_ < (LO) ? (LO) : (jq_ > (HI) ? (HI) : jq_); \
-                  for (j = (LO); j < m_; j++) CELL(0) \
-                  for (j = m_; j < (HI); j++) CELL(1) }
-                C16_SEG(beg, fast_lo, C16_CELL256)
-                C16_SEG(fast_lo, fast_hi, C16_CELL256_FAST)
-                C16_SEG(fast_hi, end, C16_CELL256)
+                  for (j = (LO); j < m_; j++) CELL(0, SBT) \
+                  for (j = m_; j < (HI); j++) CELL(1, SBT) }
+#define C16_RUN(SBT) \
+                C16_SEG(beg, fast_lo, C16_CELL256, SBT) \
+                C16_SEG(fast_lo, fast_hi, C16_CELL256_FAST, SBT) \
+                C16_SEG(fast_hi, end, C16_CELL256, SBT)
+                if (sbt_inline) { C16_RUN(C16_SBT_SYM) }
+                else            { C16_RUN(C16_SBT_BUF) }
+#undef C16_RUN
 #undef C16_SEG
             }
 #undef C16_CELL256_FAST
 #undef C16_CELL256
+#undef C16_SBT_SYM
+#undef C16_SBT_BUF
             {
                 __m256i cmp1 = _mm256_or_si256(_mm256_cmpgt_epi16(j256, tail256), _mm256_cmpgt_epi16(head256, j256));
                 h10 = _mm256_andnot_si256(cmp1, h10);

@@ -287,7 +287,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 cmpim = cmpim | _mm512_cmpgt_epi16_mask(head512, tail512);
                 exit0 = _mm512_mask_blend_epi16(cmpim, exit0, zero512);
             }
-            /* the score pre-pass for [beg, end) */
+            /* the score pre-pass for [beg, end); the symmetric matrix (!CPG && !gen_mat) scores
+             * in the cell instead (C16_SBT_SYM), which saves the pre-pass loop and a store and a
+             * load per column: the same expression on the same inputs */
+            const bool sbt_inline = !CPG && !gen_mat;
             if (CPG) {
                 const __m512i pmat16_512 = _mm512_loadu_si512((const __m512i *) bsw_pmat16_lut_);
                 const __m512i cpgref512 = _mm512_set1_epi16(this->cpg_ref_code_);
@@ -302,14 +305,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     BSW_CPG_OVERRIDE16_512(s2, rowcpg, sbt11, cpgval512, cpgread512);
                     _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH16), sbt11);
                 }
-            } else if (!gen_mat) {
-                const __m512i pmat16_512 = _mm512_loadu_si512((const __m512i *) bsw_pmat16_lut_);
-                for (int jp = beg; jp < end; jp++) {
-                    __m512i s2 = _mm512_load_si512((const __m512i *)(seq2SoA + jp * SIMD_WIDTH16));
-                    __m512i sbt11;
-                    SBT_PREPASS16_LUT(s10, s2, sbt11, pmat16_512);
-                    _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH16), sbt11);
-                }
+            } else if (sbt_inline) {
+                /* scored in the cell */
             } else if (fc.rank1) {
                 const __m512i frref512 = _mm512_set1_epi16(fc.ref), frread512 = _mm512_set1_epi16(fc.read);
                 __m512i alt10 = _mm512_mask_blend_epi16(_mm512_cmpeq_epi16_mask(s10, frref512), s10, frread512);
@@ -329,10 +326,15 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH16), sbt11);
                 }
             }
-#define C16_CELL512(QCAP) \
+#define C16_SBT_BUF(S) __m512i S = _mm512_load_si512((__m512i *)(sbt_buf + j * SIMD_WIDTH16));
+#define C16_SBT_SYM(S) \
+                __m512i S; \
+                { __m512i s2_ = _mm512_load_si512((const __m512i *)(seq2SoA + j * SIMD_WIDTH16)); \
+                  SBT_PREPASS16_LUT(s10, s2_, S, pmat16_512); }
+#define C16_CELL512(QCAP, SBT) \
             { \
                 __m512i f11, f21; \
-                __m512i sbt11 = _mm512_load_si512((__m512i *)(sbt_buf + j * SIMD_WIDTH16)); \
+                SBT(sbt11) \
                 h00 = _mm512_load_si512((__m512i *)(H_h + j * SIMD_WIDTH16)); \
                 f11 = _mm512_load_si512((__m512i *)(F + j * SIMD_WIDTH16)); \
                 __m512i pj512 = j512; \
@@ -358,10 +360,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
             }
             /* C16_CELL512 with its band masks folded away; see C16_CELL_FAST in bandedSWA_compact16.inc
              * for why this is exact. */
-#define C16_CELL512_FAST(QCAP) \
+#define C16_CELL512_FAST(QCAP, SBT) \
             { \
                 __m512i f11, f21; \
-                __m512i sbt11 = _mm512_load_si512((__m512i *)(sbt_buf + j * SIMD_WIDTH16)); \
+                SBT(sbt11) \
                 h00 = _mm512_load_si512((__m512i *)(H_h + j * SIMD_WIDTH16)); \
                 f11 = _mm512_load_si512((__m512i *)(F + j * SIMD_WIDTH16)); \
                 j512 = _mm512_add_epi16(j512, one512); \
@@ -395,17 +397,26 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 fast_lo = std::min(std::max(fast_lo, beg), end);
                 fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
-#define C16_SEG(LO, HI, CELL) \
+#define C16_SEG(LO, HI, CELL, SBT) \
                 { const int m_ = jq_ < (LO) ? (LO) : (jq_ > (HI) ? (HI) : jq_); \
-                  for (j = (LO); j < m_; j++) CELL(0) \
-                  for (j = m_; j < (HI); j++) CELL(1) }
-                C16_SEG(beg, fast_lo, C16_CELL512)
-                C16_SEG(fast_lo, fast_hi, C16_CELL512_FAST)
-                C16_SEG(fast_hi, end, C16_CELL512)
+                  for (j = (LO); j < m_; j++) CELL(0, SBT) \
+                  for (j = m_; j < (HI); j++) CELL(1, SBT) }
+#define C16_RUN(SBT) \
+                C16_SEG(beg, fast_lo, C16_CELL512, SBT) \
+                C16_SEG(fast_lo, fast_hi, C16_CELL512_FAST, SBT) \
+                C16_SEG(fast_hi, end, C16_CELL512, SBT)
+                if (sbt_inline) {
+                    const __m512i pmat16_512 = _mm512_loadu_si512((const __m512i *) bsw_pmat16_lut_);
+                    C16_RUN(C16_SBT_SYM)
+                }
+                else            { C16_RUN(C16_SBT_BUF) }
+#undef C16_RUN
 #undef C16_SEG
             }
 #undef C16_CELL512_FAST
 #undef C16_CELL512
+#undef C16_SBT_SYM
+#undef C16_SBT_BUF
             {
                 __mmask32 cmp1 = _mm512_cmpgt_epi16_mask(j512, tail512) | _mm512_cmpgt_epi16_mask(head512, j512);
                 h10 = _mm512_mask_blend_epi16(cmp1, h10, zero512);
