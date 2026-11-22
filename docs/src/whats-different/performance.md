@@ -712,13 +712,14 @@ changed wall time by less than the run-to-run spread (−0.4% and −0.3%).
 ## SAM output buffer
 
 Output streaming writes each finished work item's SAM text from one thread, one
-`fputs` per read. Through the C library's default buffer (4 KiB for a file or
-pipe) that is a `write(2)` per 4 KiB, and as the SAM pass got faster the streamer
-fell behind it: records it had not written by the end of the pass stayed in
-memory until the batch's write step, which set peak RSS on short runs. The SAM
-output (stdout or `-o`) now gets a 1 MiB buffer before the header is written. The
-same bytes go out in the same order, so output is byte-identical; only the size
-of each `write(2)` changes. A terminal keeps its line buffering.
+write per record into the output `FILE`'s buffer. Through the C library's
+default buffer (4 KiB for a file or pipe) that is a `write(2)` per 4 KiB, and as
+the SAM pass got faster the streamer fell behind it: records it had not written
+by the end of the pass stayed in memory until the batch's write step, which set
+peak RSS on short runs. The SAM output (stdout or `-o`) now gets a 1 MiB buffer
+before the header is written. The same bytes go out in the same order, so output
+is byte-identical; only the size of each `write(2)` changes. A terminal keeps
+its line buffering.
 
 Measured on a 2×150 bp chr21 paired-end sample at `-t 8` (5 interleaved reps,
 clang 19, each host's default SIMD tier): CPU time 0.3–2.7% lower on AWS

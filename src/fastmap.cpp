@@ -646,28 +646,108 @@ static void sp_harvest_proc(prof_chunk_t *p, double sp_p0)
                  ? g_ktfor.proc_cpu - g_ktfor.encode : NAN;
 }
 
-/* The write step's per-record calls for SAM text output (its non-BAM,
- * non---meth branch), shared with stream_emit_prefix so an early-written record
- * goes through exactly the same calls. */
-static void write_sam_text(FILE *fp, bseq1_t *s)
+/* Free one written record's per-read allocations. PIPE-F6: name/seq/qual are
+ * carved from the item's read_arena, which the write step frees once -- do NOT
+ * free them here. comment stays heap-owned (see the reader / --meth notes), and
+ * sam/bams are allocated during processing. meth_orig_seq (--meth) is carved
+ * from the same arena as seq, so it is not freed here either. */
+static void release_read_record(bseq1_t *s)
 {
-    if (s->sam) {
-#ifndef DISABLE_OUTPUT
-        fputs(s->sam, fp);
-#else
-        (void) fp;
-#endif
-    }
-    /* meth_mode populates bams[] regardless of writer state; under
-     * DISABLE_OUTPUT both writers are forced NULL and we land here, so the
-     * per-record bam1_t allocations would otherwise leak (only the pointer
-     * array is freed, by release_read_record). Profile-build only, but it
-     * skews the very Maximum RSS that bench/run.sh records. */
+    free(s->comment);
+    free(s->sam);
+    free(s->bams);
+}
+
+/* Free what a SAM-text record carries besides its text. meth_mode populates
+ * bams[] regardless of writer state; under DISABLE_OUTPUT both writers are
+ * forced NULL and the records land on the SAM-text path, so the per-record
+ * bam1_t allocations would otherwise leak (only the pointer array is freed, by
+ * release_read_record). Profile-build only, but it skews the very Maximum RSS
+ * that bench/run.sh records. */
+static inline void sam_text_free_bams(bseq1_t *s)
+{
     for (int j = 0; j < s->n_bams; ++j)
         bam_writer_free((struct bam1_t *)s->bams[j]);
 }
 
-/* SAM text output buffer. Records go out one fputs per read, from the stream
+/* A record's length: l_sam, or strlen when the producer did not record it. */
+static inline size_t sam_text_len(const bseq1_t *s)
+{
+    return s->l_sam != 0 ? (size_t) s->l_sam : strlen(s->sam);
+}
+
+#ifndef DISABLE_OUTPUT
+/* glibc's fwrite_unlocked and ferror_unlocked skip the per-call FILE lock; the
+ * caller holds it (flockfile) for the whole range. Elsewhere plain fwrite and
+ * ferror under the same lock. */
+#ifdef __GLIBC__
+#define SAM_TEXT_FWRITE fwrite_unlocked
+#define SAM_TEXT_FERROR ferror_unlocked
+#else
+#define SAM_TEXT_FWRITE fwrite
+#define SAM_TEXT_FERROR ferror
+#endif
+
+/* The SAM text output's name for write_sam_text_range's error message: the -o
+ * path, or "-" for stdout. Set once in main_mem before the first record. */
+static const char *g_sam_out_name = "-";
+#endif
+
+/* The SAM-text write of reads [st, ed) of seqs, in order, then their release
+ * (release_read_record), shared by the write step and stream_emit_prefix so an
+ * early-written record goes out exactly the same way. Each record is written
+ * with its known length (l_sam) into the FILE buffer, so no record is
+ * strlen'd, and the FILE lock is taken once per range rather than once per
+ * record. Same bytes in the same order to the same FILE, through the same
+ * buffer (mem_set_sam_out_buffer), so output and write(2) sizes are unchanged,
+ * for every record without a NUL byte: fputs, which this replaced (as in bwa and
+ * bwa-mem2), stopped at one, while a NUL carried from a read's raw QUAL is now
+ * written with the rest of its record (docs/src/whats-different/equivalence.md).
+ * A failed or short write is fatal, and so is a stream error set by a write
+ * that returned its full length (glibc's line-buffered fwrite can report all
+ * bytes taken while its flush hit EFBIG, and the later flush and close then
+ * succeed): the range is checked with ferror before the lock is released.
+ * Returns the bytes written.
+ *
+ * Writing the records straight from their own buffers (writev) was measured
+ * and rejected: it saves the copy into the FILE buffer but the kernel's
+ * per-segment cost on ~300-byte records more than doubled system time. */
+static long write_sam_text_range(FILE *fp, bseq1_t *seqs, int st, int ed)
+{
+    long total = 0;
+#ifndef DISABLE_OUTPUT
+    flockfile(fp);
+#else
+    (void) fp;
+#endif
+    for (int i = st; i < ed; ++i) {
+        bseq1_t *s = &seqs[i];
+        if (s->sam) {
+            const size_t l = sam_text_len(s);
+#ifndef DISABLE_OUTPUT
+            if (SAM_TEXT_FWRITE(s->sam, 1, l, fp) != l) {
+                const int e = errno;
+                funlockfile(fp);
+                err_fatal(__func__, "failed to write SAM output '%s': %s", g_sam_out_name, strerror(e));
+            }
+#endif
+            total += (long) l;
+        }
+        sam_text_free_bams(s);
+        release_read_record(s);
+    }
+#ifndef DISABLE_OUTPUT
+    if (SAM_TEXT_FERROR(fp)) {
+        const int e = errno;
+        funlockfile(fp);
+        err_fatal(__func__, "failed to write SAM output '%s': %s", g_sam_out_name, strerror(e));
+    }
+    funlockfile(fp);
+#endif
+    return total;
+}
+
+/* SAM text output buffer. Records go out one fwrite per read (write_sam_text_range), from the stream
  * (stream_emit_prefix, on the process-step thread) and from the write step.
  * With the C library's default buffer (st_blksize, 4 KiB for a file or pipe)
  * every 4 KiB is a write(2), and the streamer, a single thread, falls behind
@@ -738,24 +818,12 @@ static void write_bam_records(struct bam_writer_s *bw, bseq1_t *s)
     }
 }
 
-/* Free one written record's per-read allocations. PIPE-F6: name/seq/qual are
- * carved from the item's read_arena, which the write step frees once -- do NOT
- * free them here. comment stays heap-owned (see the reader / --meth notes), and
- * sam/bams are allocated during processing. meth_orig_seq (--meth) is carved
- * from the same arena as seq, so it is not freed here either. */
-static void release_read_record(bseq1_t *s)
-{
-    free(s->comment);
-    free(s->sam);
-    free(s->bams);
-}
-
 /* Output streaming (SAM text: every item; --bam=0: the last item only, see
  * stream_item). Without it an item's records are all written by its write
  * step, after the process step's last kt_for pass (worker_sam) has finished
  * every read. Earlier items' writes overlap the next item's compute, but the
  * last item's write overlaps nothing, so every run ends with one item's worth
- * of single-threaded fputs, paced by whatever reads the output (all of the
+ * of single-threaded record writes, paced by whatever reads the output (all of the
  * output, for a one-batch input). With it, the process-step thread -- which
  * otherwise only waits while the pool runs worker_sam -- writes each finished
  * work item's records as soon as that item and every earlier one are done
@@ -795,10 +863,13 @@ static int stream_emit_prefix(void *ctx_, int st, int ed)
     }
     xassert(st == c->ret->n_streamed, "stream_emit_prefix: reads offered out of order");
     struct bam_writer_s *const bw = c->aux->bam_writer;
-    for (int i = st; i < ed; ++i) {
-        if (bw != NULL) write_bam_records(bw, &c->seqs[i]);
-        else            write_sam_text(c->aux->fp, &c->seqs[i]);
-        release_read_record(&c->seqs[i]);
+    if (bw != NULL) {
+        for (int i = st; i < ed; ++i) {
+            write_bam_records(bw, &c->seqs[i]);
+            release_read_record(&c->seqs[i]);
+        }
+    } else {
+        write_sam_text_range(c->aux->fp, c->seqs, st, ed);
     }
     c->ret->n_streamed = ed;
     return 1;
@@ -1984,6 +2055,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                     bseq1_t *dst = &ret->seqs[sep[0][i].id];
                     bseq1_t *src = &sep[0][i];
                     dst->sam      = src->sam;      src->sam      = NULL;
+                    dst->l_sam    = src->l_sam;    src->l_sam    = 0;
                     dst->bams     = src->bams;     src->bams     = NULL;
                     dst->n_bams   = src->n_bams;   src->n_bams   = 0;
                     dst->cap_bams = src->cap_bams; src->cap_bams = 0;
@@ -2003,6 +2075,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                     bseq1_t *dst = &ret->seqs[sep[1][i].id];
                     bseq1_t *src = &sep[1][i];
                     dst->sam      = src->sam;      src->sam      = NULL;
+                    dst->l_sam    = src->l_sam;    src->l_sam    = 0;
                     dst->bams     = src->bams;     src->bams     = NULL;
                     dst->n_bams   = src->n_bams;   src->n_bams   = 0;
                     dst->cap_bams = src->cap_bams; src->cap_bams = 0;
@@ -2219,8 +2292,15 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         struct bam_writer_s *const out_bam_bw = aux->bam_writer;
 
         /* Reads before n_streamed were written and released by the process
-         * step (stream_emit_prefix); 0 when it did not stream. */
-        for (int i = ret->n_streamed; i < ret->n_seqs; )
+         * step (stream_emit_prefix); 0 when it did not stream. SAM text (no
+         * BAM writer of either kind) goes out as one range; the BAM paths
+         * write record by record, pairing --meth mates by QNAME. */
+        const bool out_sam_text = !(out_meth_mode && out_meth_bw != NULL) && out_bam_bw == NULL;
+        if (out_sam_text)
+            sp_wbytes += write_sam_text_range(aux->fp, ret->seqs, ret->n_streamed, ret->n_seqs);
+        /* The BAM loop; for SAM text its range is empty (it starts at n_seqs). Kept
+         * as one loop rather than an else branch, which changed this function's code. */
+        for (int i = out_sam_text ? ret->n_seqs : ret->n_streamed; i < ret->n_seqs; )
         {
             int group_size = 1;
             if (out_meth_mode && out_flag_pe
@@ -2253,18 +2333,13 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                     }
                     free(group);
                 }
-            } else if (out_bam_bw != NULL) {
-                for (int k = 0; k < group_size; ++k)
-                    write_bam_records(out_bam_bw, &ret->seqs[i+k]);
             } else {
                 for (int k = 0; k < group_size; ++k)
-                    write_sam_text(aux->fp, &ret->seqs[i+k]);
+                    write_bam_records(out_bam_bw, &ret->seqs[i+k]);
             }
 
-            for (int k = 0; k < group_size; ++k) {
-                if (sp_enabled() && ret->seqs[i+k].sam) sp_wbytes += (long)strlen(ret->seqs[i+k].sam);
+            for (int k = 0; k < group_size; ++k)
                 release_read_record(&ret->seqs[i+k]);
-            }
             i += group_size;
         }
         /* BWA_MEM3_STREAM_STATS=1 only, so a test can tell that streaming
@@ -5694,10 +5769,11 @@ int main_mem(int argc, char *argv[])
                 return 1;
             }
             out_opened = true;
+            g_sam_out_name = out_path;
         }
         mem_set_sam_out_buffer(aux.fp);
         bwa_print_sam_hdr2(aux.fmi->idx->bns, idx_hdr_lines, hdr_line, aux.fp,
-                           opt->compat);
+                           opt->compat, g_sam_out_name);
     }
 #endif
 
@@ -5827,8 +5903,16 @@ int main_mem(int argc, char *argv[])
      * clear it. The retired f/r chrom map and un-converted ref fold no longer
      * exist. */
     g_meth_orig_pac = NULL;
+    /* The SAM text's last bytes leave here (whatever the FILE still buffers),
+     * so a failure here is a failed write: report it and exit non-zero. */
     if (out_opened) {
-        fclose(aux.fp);
+        if (fclose(aux.fp) != 0) {
+            fprintf(stderr, "ERROR: failed to close the output file '%s': %s\n", out_path, strerror(errno));
+            exit_code = 1;
+        }
+    } else if (fflush(aux.fp) != 0) {
+        fprintf(stderr, "ERROR: failed to write the output (stdout): %s\n", strerror(errno));
+        exit_code = 1;
     }
 
     if (bam_writer != NULL) {

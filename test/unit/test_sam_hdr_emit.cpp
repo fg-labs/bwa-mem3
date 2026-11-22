@@ -60,7 +60,7 @@ std::string render(const char *idx_hdr_lines, const char *hdr_line,
     // Both inputs are taken as `const char *` and are only ever read from and
     // advanced past internally -- nothing in bwa_print_sam_hdr2 frees or
     // rewrites them -- so the literals can be passed straight through.
-    bwa_print_sam_hdr2(&t.bns, idx_hdr_lines, hdr_line, fp, compat);
+    bwa_print_sam_hdr2(&t.bns, idx_hdr_lines, hdr_line, fp, compat, NULL);
     fclose(fp);
     std::string out = buf ? std::string(buf, len) : std::string();
     free(buf);

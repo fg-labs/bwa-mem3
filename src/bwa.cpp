@@ -1521,16 +1521,25 @@ char *bwa_load_hdr_from_index(const char *prefix)
 
 void bwa_print_sam_hdr2(const bntseq_t *bns, const char *idx_hdr_lines,
                         const char *hdr_line, FILE *fp,
-                        const compat_target_t *compat)
+                        const compat_target_t *compat, const char *out_name)
 {
     extern char *bwa_pg;
     kstring_t hdr = {0, 0, NULL};
-    /* Fatal, like every other write failure on this path (err_fputs aborts): a
-     * header missing records is not a usable output, and this function has no
-     * way to report a partial one to its caller. */
+    /* Fatal, like every other write failure on this path (a record's write is
+     * too): a header missing records is not a usable output, and this function
+     * has no way to report a partial one to its caller. The message names the
+     * output, as a failed record write's does: with a header larger than the
+     * output buffer, this is the first write to reach it. A stream error set by
+     * a write that still returned its full length (glibc's line-buffered fwrite)
+     * counts as a failure too. */
     if (bwa_build_sam_hdr(&hdr, bns, idx_hdr_lines, hdr_line, bwa_pg, compat) < 0)
         err_fatal(__func__, "failed to allocate the SAM header");
-    if (hdr.l > 0) err_fwrite(hdr.s, 1, hdr.l, fp);
+    if (hdr.l > 0 && (fwrite(hdr.s, 1, hdr.l, fp) != hdr.l || ferror(fp))) {
+        const int e = errno;
+        free(hdr.s);
+        err_fatal(__func__, "failed to write SAM output '%s': %s", out_name ? out_name : "-",
+                  strerror(e));
+    }
     free(hdr.s);
 }
 

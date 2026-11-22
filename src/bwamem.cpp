@@ -6938,6 +6938,7 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
         free(aa.a);
     }
     s->sam = str.s;
+    s->l_sam = bseq_sam_len(str.l);
     if (XA) {
         for (k = 0; k < a->n; ++k) free(XA[k]);
         free(XA);

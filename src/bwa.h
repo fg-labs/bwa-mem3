@@ -105,6 +105,12 @@ typedef struct {
 	 * the others. Fits in the padding after
 	 * meth_base_ot, so sizeof(bseq1_t) is unchanged. */
 	uint8_t seq_packed;
+	/* Length of `sam` in bytes, set wherever `sam` is set, so the SAM writer
+	 * need not strlen each record. 0 means not known (the writer then uses
+	 * strlen): a record too long for 32 bits, or a producer that does not set
+	 * it. Fits in the padding after seq_packed, so sizeof(bseq1_t) is
+	 * unchanged. */
+	uint32_t l_sam;
 } bseq1_t;
 
 /* bseq1_t.seq_packed values. */
@@ -112,6 +118,12 @@ typedef struct {
 #define BSEQ_SEQ_PACKED   1  /* seq: read_pack_bytes(l_seq) packed bytes, all A/C/G/T */
 #define BSEQ_SEQ_UNPACKED 2  /* seq: ASCII again, in the process step's scratch
                               * (a marker only: no code tests for it) */
+
+/* The bseq1_t::l_sam value for a record of `l` bytes (0: too long to hold). */
+static inline uint32_t bseq_sam_len(size_t l)
+{
+	return l <= (size_t) UINT32_MAX ? (uint32_t) l : 0;
+}
 
 extern int bwa_verbose;
 extern char bwa_rg_id[256];
@@ -212,10 +224,12 @@ extern "C" {
 	/* `compat` selects the output-compatibility target whose @HD policy the
 	 * header follows; NULL means COMPAT_TARGET_OFF (bwa-mem3's native output).
 	 * It shapes only the default @HD -- a user's -H or the index sidecar still
-	 * wins, and @SQ is untouched. */
+	 * wins, and @SQ is untouched. A failed or short write of the header to fp,
+	 * or one that leaves fp's error flag set, is fatal, naming `out_name` (the
+	 * -o path, or "-" for stdout; NULL: "-"). */
 	void bwa_print_sam_hdr2(const bntseq_t *bns, const char *idx_hdr_lines,
 	                        const char *hdr_line, FILE *fp,
-	                        const compat_target_t *compat);
+	                        const compat_target_t *compat, const char *out_name);
 	/* Append the complete output header that bwa_print_sam_hdr2 prints -- the
 	 * one definition the SAM-text and --bam writers share -- to `out`, ending
 	 * with `pg` (the @PG text; NULL for none). Precedence and the verbatim @SQ
