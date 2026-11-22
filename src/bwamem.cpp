@@ -1879,17 +1879,56 @@ static void primary_apply_order(int n, mem_alnreg_t *a, uint32_t *perm)
     }
 }
 
+/* The first sort on one 64-bit word per region when it can be shown exact,
+ * which is almost always: from the top bit down, the key as its offset from
+ * the call's smallest key (wk bits, the key range's width), the top wh = 63 -
+ * wk - wi bits of the hash (at most `hash_cap`), and the position (wi bits).
+ * Truncating the hash keeps its order but may tie two hashes; if no two sorted
+ * words agree above the position, every run of equal keys is in strictly
+ * increasing truncated-hash order, which is the full hashes' order, so perm
+ * gets the 128-bit word's order and this returns 1. Otherwise (or when fewer
+ * than 16 hash bits would be left) it returns 0 and the caller sorts the
+ * 128-bit words. `w` holds n words. */
+static int primary_sort_hlt64(int n, const mem_alnreg_t *a, int64_t id, uint64_t *w,
+                              uint32_t *perm, int hash_cap)
+{
+    uint64_t kmin = UINT64_MAX, kmax = 0;
+    for (int j = 0; j < n; ++j) {
+        const uint64_t k = primary_hlt_key(a[j]);
+        w[j] = k;
+        kmin = k < kmin ? k : kmin;
+        kmax = k > kmax ? k : kmax;
+    }
+    const int wk = dedup_bit_width(kmax - kmin), wi = dedup_bit_width((uint64_t)(n - 1));
+    int wh = 63 - wk - wi;
+    if (wh > hash_cap) wh = hash_cap;
+    if (wh < (hash_cap < 16 ? 1 : 16)) return 0;
+    for (int j = 0; j < n; ++j)   /* every shift is below 64: wh >= 1 and wh + wi <= 63 */
+        w[j] = (w[j] - kmin) << (wh + wi) | (hash_64(id + j) >> (64 - wh)) << wi | (uint64_t)j;
+    dedup_sort_words(n, w);
+    for (int j = 1; j < n; ++j)
+        if (((w[j - 1] ^ w[j]) >> wi) == 0) return 0;
+    const uint64_t mask = (UINT64_C(1) << wi) - 1;
+    for (int j = 0; j < n; ++j) perm[j] = (uint32_t)(w[j] & mask);
+    return 1;
+}
+
 /* mem_mark_primary_se's first sort: a[0, n) by alnreg_hlt with the tie-break
  * hashes hash_64(id + i). With `hash_out`, also writes the sorted regions'
- * hashes there (for the test export). */
-static void primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out)
+ * hashes there (for the test export). `hash_cap` caps the 64-bit word's hash
+ * bits (tests force truncated-hash ties with it; 64 = no cap). */
+static void primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out,
+                             int hash_cap = 64)
 {
     uint32_t small_perm[PRIMARY_SMALL_N];
-    uint32_t *perm = small_perm;
+    uint32_t *perm = small_perm; uint64_t *w64 = NULL;
     if (n <= PRIMARY_SMALL_N) {
         uint64_t k[PRIMARY_SMALL_N], h[PRIMARY_SMALL_N];
         for (int j = 0; j < n; ++j) k[j] = primary_hlt_key(a[j]), h[j] = hash_64(id + j);
         primary_small_order(n, k, h, perm);
+    } else if ((uint64_t)n <= PRIMARY_POS_MASK && (w64 = (uint64_t *)primary_scratch(n, &perm), true)
+               && primary_sort_hlt64(n, a, id, w64, perm, hash_cap)) { /* perm is set before it is passed */
+        /* ordered on 64-bit words */
     } else
 #if defined(__SIZEOF_INT128__)
     if ((uint64_t)n <= PRIMARY_POS_MASK) {
@@ -1991,6 +2030,13 @@ void bwamem3_primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash
     if (n < 1) return;
     if (n == 1) { hash_out[0] = hash_64(id); return; }
     primary_sort_hlt(n, a, id, hash_out);
+}
+/* bwamem3_primary_sort_hlt with the 64-bit word's hash bits capped at
+ * `hash_cap`, so truncated hashes tie and the 128-bit fallback runs. */
+void bwamem3_primary_sort_hlt_capped(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out, int hash_cap)
+{
+    if (n < 2) { bwamem3_primary_sort_hlt(n, a, id, hash_out); return; }
+    primary_sort_hlt(n, a, id, hash_out, hash_cap);
 }
 void bwamem3_primary_sort_hlt2(int n, mem_alnreg_t *a, uint64_t *hash)
 {

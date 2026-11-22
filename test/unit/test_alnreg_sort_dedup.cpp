@@ -296,6 +296,8 @@ extern void bwamem3_dedup_incr_stats(unsigned long *calls, unsigned long *budget
 // the klib introsort over (region, hash) records they must reproduce, and the
 // whole of mem_mark_primary_se against the stored-hash form it replaced.
 extern void bwamem3_primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out);
+extern void bwamem3_primary_sort_hlt_capped(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out,
+                                            int hash_cap);
 extern void bwamem3_primary_sort_hlt2(int n, mem_alnreg_t *a, uint64_t *hash);
 extern void bwamem3_primary_sort_ref(int n, mem_alnreg_t *a, uint64_t *hash, int alt);
 extern int bwamem3_mark_primary_se_ref(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id);
@@ -805,6 +807,37 @@ TEST_CASE("the primary-marking sorts order long tie runs and extreme keys by has
         CHECK(hf == he);
         bwamem3_primary_sort_hlt2(n, f.data(), hf.data());
         bwamem3_primary_sort_ref(n, e.data(), he.data(), 1);
+        CHECK(same_records(f, e));
+        CHECK(hf == he);
+    }
+}
+
+TEST_CASE("the primary-marking first sort keeps the full-hash order when truncated hashes tie"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // The first sort orders 64-bit words holding only the top bits of each hash,
+    // and falls back to the 128-bit words when two words tie above the position.
+    // Capping the hash bits (1..20) makes those ties common; uncapped (64) covers
+    // the normal path with key ranges from one value to the full 34 bits. Every
+    // call must give the introsort's array and hashes.
+    Rng rng(0x9e370014ULL);
+    const int scores[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
+    const int caps[] = {1, 2, 3, 5, 8, 12, 20, 64};
+    for (int t = 0; t < 480; ++t) {
+        const int n = 5 + static_cast<int>(rng.next() % 200);
+        const int cap = caps[t % 8];
+        const int64_t id = static_cast<int64_t>(rng.next() >> 1) - (INT64_C(1) << 62);
+        CAPTURE(n);
+        CAPTURE(cap);
+        std::vector<mem_alnreg_t> f = primary_regs(rng, n);
+        if (t % 3 == 1)
+            for (mem_alnreg_t &r : f) r.score = scores[rng.next() % 7];
+        if (t % 3 == 2)
+            for (mem_alnreg_t &r : f) r.score = 40 + static_cast<int>(rng.next() % 3);
+        std::vector<mem_alnreg_t> e(f);
+        std::vector<uint64_t> hf(static_cast<size_t>(n)), he(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) he[static_cast<size_t>(i)] = bwa_tests::wang_hash64(static_cast<uint64_t>(id + i));
+        bwamem3_primary_sort_hlt_capped(n, f.data(), id, hf.data(), cap);
+        bwamem3_primary_sort_ref(n, e.data(), he.data(), 0);
         CHECK(same_records(f, e));
         CHECK(hf == he);
     }
