@@ -248,7 +248,8 @@ Caveats:
 - **Contained-seed extension skipping is on by default and byte-identical**, so `--compat` keeps
   it: the compat policy retains every optimization that is byte-identical by construction or
   proven inside a code-enforced envelope. The default staged extension is byte-identical by
-  construction: it holds back seeds on an earlier seed's diagonal and extends a read's remaining
+  construction: it holds back seeds on an earlier seed's diagonal (on a read longer than 151 bp,
+  every seed but its chain's first) and extends a read's remaining
   held-back seeds only once the post-extension containment purge is about to keep one of them (or to
   enter its fallback scan with held-back seeds ahead), so
   a seed is skipped only when the purge's own test discards it; the argument reads nothing of the

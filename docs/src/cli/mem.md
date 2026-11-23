@@ -1188,8 +1188,11 @@ extension driver **stages** the work and lets Pass 3 say which seeds it needs:
 
 - The first pass **holds back** each seed that lies on the diagonal of an earlier seed of the
   same chain (the pieces of one alignment split by mismatches, and the shorter re-seeded copies
-  inside a long seed): the earlier seed's extension nearly always covers it. Every other seed is
-  extended in the main batch, as without staging.
+  inside a long seed): the earlier seed's extension nearly always covers it. On a read longer
+  than 151 bp it holds back every seed but its chain's first, whatever the diagonal: a long
+  read's chain also carries seeds on nearby diagonals (pieces split by an indel), which the first
+  seed's extension usually covers too. Every other seed is extended in the main batch, as without
+  staging.
 - Pass 3 then runs unchanged over every seed. A held-back seed it purges before the read pauses
   (below) is never extended.
   When it is about to **keep** a held-back seed, or to enter its fallback scan (taken once a
