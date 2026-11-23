@@ -658,7 +658,8 @@ ungapped alignment; the DP's best score along the diagonal is then the diagonal'
 unequal lengths and the scorings the bound declines keep the DP, as does a pair past the tie case
 whose `min(o_ins, o_del)` or `e_ins + e_del` exceeds 2^20. It applies to the 5-letter and the
 7-letter (`--meth-context cpg`) matrices alike, with `amax` covering the CpG conversion cells. Score, CIGAR, `NM` and `MD` are unchanged for every input; the `-v 4` trace
-prints nothing for such a region ([#1037](https://github.com/fg-labs/bwa-mem3/pull/1037)).
+prints nothing for such a region. The scan has SIMD forms on AVX2 (which the AVX-512BW tier also
+runs) and NEON that return the scalar scan's answer ([#1037](https://github.com/fg-labs/bwa-mem3/pull/1037)).
 
 `test/unit/test_global_cert_band.cpp` checks every certified pair against `ksw_global2` and the
 scalar reference `ksw_global2_scalar_ref` at bands of 1, a random width and the full length, on
@@ -670,6 +671,9 @@ scalar banded path, the int16 wavefront and the full width; and pins the scan's 
 gapped path one point better than the diagonal (declined, checked at the full width) and an exact
 tie (certified). The integration cases observe, from the `-v 4` trace, that `bwa_gen_cigar3` and
 `bwa_gen_cigar4` (m = 7) skip the DP for certified diagonals.
+`test/unit/test_diag_excursions_vec.cpp` checks the SIMD forms against the scalar scan over random
+and adversarial inputs, at lengths from 1 to 3000 and bands from 1 to 16, with a control that drops
+one diagonal from the lanes and must be caught.
 
 Whole-aligner check, SAM records (`@PG` aside) against the build without the certificate, clang
 19.1.7, `-t 16`, hg38 index: md5-identical on 5M-pair slices of HG00096 WGS (2x150 bp:

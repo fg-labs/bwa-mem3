@@ -1035,6 +1035,8 @@ TEST_CASE("bwa_global_diag_certified: the excursion scan runs up to a band of 16
         }
         const int kc = bwa_global_cert_band(mat, 6, 1, 6, 1, n, q.data(), n, t.data());
         CHECK(kc == (mm == 12 ? 16 : 17));
+        // the scan itself finds no gain over 16 diagonals either way
+        CHECK(bwa_diag_excursions_test(mat, 5, 6, 2, 16, n, q.data(), t.data(), 0) == 1);
         CHECK(bwa_global_diag_certified(mat, 5, 6, 1, 6, 1, n, q.data(), t.data()) == (mm == 12 ? 1 : 0));
         const G2 r = run(ksw_global2, q, t, mat, 6, 1, 6, 1, n);
         CHECK(r.score == n - mm - 4 * mm);

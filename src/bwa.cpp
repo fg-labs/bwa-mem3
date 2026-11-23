@@ -44,6 +44,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kvec.h"
 #include "u8vec_scratch.h"
 #include "seq_reverse.h"
+#include "simd_dispatch.h"  /* bwamem3_x86_avx2_usable: the excursion scan's sub-AVX2 gate */
 #include <string>
 
 int bwa_verbose = 3;
@@ -408,7 +409,13 @@ int bwa_gen_cigar_band(int match, int o_del, int e_del, int o_ins, int e_ins, in
  * paid). Each real excursion is one of these walks at no more than its real cost, so if no walk
  * closes above 0, no path scores above S. A base whose diagonal cell is amax, met from a fresh
  * state, cannot start a gaining walk, so the scan jumps over those. */
-// The scan's helpers are local to this TU.
+#if defined(__AVX2__) || ((defined(__x86_64__) || defined(__i386__)) && (defined(__clang__) || defined(__GNUC__)))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+// The scan's helpers are local to this TU; the test hook below the namespace is the only entry.
 namespace {
 
 enum { BWA_EXC_MAX_V = 16, BWA_EXC_COST_MAX = 1 << 20 };
@@ -421,9 +428,9 @@ inline int bwa_mat_max(const int8_t *mat, int n)
     return amax;
 }
 
-/* The scan's per-base state outside the pair walks: the I walk gi, best = max(gmax, gi, 0) after
- * the last scanned base, and whether the state is fresh (every walk at -o_min or below, so a new
- * excursion dominates them). enter() gives base k's entry
+/* The scan's per-base state outside the pair walks, shared by the scalar and vector forms: the
+ * I walk gi, best = max(gmax, gi, 0) after the last scanned base, and whether the state is fresh
+ * (every walk at -o_min or below, so a new excursion dominates them). enter() gives base k's entry
  * value, max(best - o_min, gi); close() takes base k's diagonal cell s and best pair walk gmax,
  * returns false when a walk closes above 0, and resets gi when the state turns fresh (the caller
  * then resets its pair walks). The resets do not change the answer: once fresh, best is 0 and
@@ -450,8 +457,8 @@ struct bwa_exc_state {
 };
 
 template <int M>
-static bool bwa_diag_excursions_cannot_gain(const int8_t *mat, int amax, int o_min, int e_pair, int v,
-                                            int L, const uint8_t *query, const uint8_t *rseq)
+static bool bwa_diag_excursions_scalar(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                       int L, const uint8_t *query, const uint8_t *rseq)
 {
     const int NEG = INT32_MIN / 4, W = BWA_EXC_MAX_V;
     int g[2 * BWA_EXC_MAX_V + 1];
@@ -485,7 +492,343 @@ static bool bwa_diag_excursions_cannot_gain(const int8_t *mat, int amax, int o_m
     return true;
 }
 
+/* The same scan with the 2v pair walks in int16 lanes, both diagonal sides at once (x86 at the
+ * avx2 baseline, which the avx512bw tier also runs, and NEON). Lane d of either side holds g for
+ * diagonal -d or +d, so the lanes never mix and each one follows the scalar recurrence
+ * x = cell - s + max(g, enter). The cells for query base k are gathered with one table lookup of
+ * the reference bytes on both sides of k into the matrix column for q_k (bases are below M <= 16,
+ * as the scalar's mat[r * M + q] indexing already requires).
+ *
+ * Bound. While the scan runs, every stored g is at most o_min (a larger pair walk returns false
+ * at once), best = max(gmax, gi, 0) is at most o_min and gi at most 0, so enter = max(best - o_min,
+ * gi) lies in [-o_min, 0] (the lower end from best >= 0), and max(g, enter) in [-o_min, o_min].
+ * A real lane is then cell - s + that, within 255 + o_min of 0 for int8 cells, whatever L is: the
+ * walks restart from enter, so nothing accumulates along the read. A lane the scalar leaves at NEG
+ * (k - d < 0, k + d >= L, or d > v) gets the cell EXC_PEN instead, which puts it in
+ * [EXC_PEN - 255 - o_min, EXC_PEN + 255 + o_min]: below every real lane and below -o_min, so it
+ * changes neither gmax when a real lane exists nor, when none does, any test the scalar makes of
+ * its NEG gmax (gmax > o_min, best, fresh), and max(g, enter) next base reads enter for it, as for
+ * NEG. With o_min <= BWA_EXC_VEC_OMAX all of that fits int16 with room to spare, so the vector
+ * form returns the scalar's bool; larger gap opens take the scalar path. SAB, for the unit test's
+ * sabotage control only, drops diagonal v from the lanes. */
+enum { BWA_EXC_VEC_OMAX = 4096, BWA_EXC_PEN = -16384 };
+/* What BWA_EXC_PEN must meet: a masked lane holds PEN - s + max(walk, enter), at most
+ * PEN + 128 + o_min, and must stay at or below -o_min, where it can neither raise best above 0 nor
+ * keep the state from turning fresh, and reads back as enter at the next base, as the scalar's NEG
+ * lane does; that needs PEN + 128 + 2 * o_min <= 0. The lanes must also stay inside int16. -16384
+ * meets both for every o_min up to BWA_EXC_VEC_OMAX. */
+static_assert(BWA_EXC_PEN + 128 + 2 * BWA_EXC_VEC_OMAX <= 0 && BWA_EXC_PEN - 255 - BWA_EXC_VEC_OMAX > INT16_MIN,
+              "a masked lane must stay at or below -o_min, inside int16");
+
+/* The vector forms are kept out of line (one call per region), so the production dispatch and the
+ * unit test's hook run the same machine code. */
+#define BWA_EXC_NOINLINE __attribute__((noinline))
+
+/* Where base k's windows rseq[k - n .. k - 1] (lo) and rseq[k + 1 .. k + n] (hi), n = 8 or 16,
+ * are loaded from: rseq itself, or near an end, where a direct load would leave the sequence,
+ * zero-padded copies of its ends built once per scan. head is 16 zeros then rseq[0 .. min(L, 16)),
+ * for lo at k < n; tail is rseq[toff .. L) then zeros, toff = max(0, L - 16), for hi at k + n >= L
+ * (reads end at tail[31]). A byte outside [0, L) reads 0, and its lane is masked off. */
+struct bwa_exc_ends {
+    alignas(16) uint8_t head[32];
+    alignas(16) uint8_t tail[32];
+    int toff;
+    bwa_exc_ends(const uint8_t *rseq, int L)
+    {
+        memset(head, 0, sizeof head);
+        memset(tail, 0, sizeof tail);
+        if (L > 0) memcpy(head + 16, rseq, L < 16 ? L : 16);
+        toff = L > 16 ? L - 16 : 0;
+        if (L > 0) memcpy(tail, rseq + toff, L - toff);
+    }
+    inline const uint8_t *lo(const uint8_t *rseq, int k, int n) const { return k >= n ? rseq + k - n : head + 16 + k - n; }
+    inline const uint8_t *hi(const uint8_t *rseq, int L, int k, int n) const
+    {
+        return k + n < L ? rseq + k + 1 : tail + (k + 1 - toff);
+    }
+};
+
+template <int M> static inline void bwa_exc_columns(const int8_t *mat, int8_t col[M][16])
+{
+    for (int q = 0; q < M; ++q)
+        for (int r = 0; r < 16; ++r) col[q][r] = r < M ? mat[r * M + q] : 0;
+}
+
+/* x86: the avx2 baseline compiles these as they are. A TU built below it (the sse4.1 libbwa that
+ * `make test` links) still compiles them, as target("avx2") functions, and dispatches on the CPU,
+ * so the unit test exercises the same AVX2 code the aligner runs. */
+#if defined(__AVX2__) || ((defined(__x86_64__) || defined(__i386__)) && (defined(__clang__) || defined(__GNUC__)))
+#if defined(__AVX2__)
+#define BWA_EXC_TGT
+#else
+#define BWA_EXC_TGT __attribute__((target("avx2")))
+#define BWA_EXC_RUNTIME 1
+#endif
+
+static inline BWA_EXC_TGT __m256i bwa_exc_mask8(__m256i lane, int ll, int lr)
+{
+    return _mm256_and_si256(_mm256_cmpgt_epi16(lane, _mm256_set1_epi16((int16_t) (7 - ll))),
+                            _mm256_cmpgt_epi16(_mm256_set1_epi16((int16_t) (8 + lr)), lane));
+}
+
+/* The signed int16 max of x, by the PHMINPOSUW trick x86_hmax16 (rescue_prune_x86.h) also uses;
+ * that header is x86-only and heavy to include here for four lines. */
+static inline BWA_EXC_TGT int bwa_exc_hmax(__m256i x)
+{
+    const __m128i m = _mm_max_epi16(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1));
+    // signed max as an unsigned min: x ^ 0x7fff reverses the signed order into the unsigned one
+    const __m128i k = _mm_set1_epi16(0x7fff);
+    return (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(m, k))) ^ 0x7fff);
+}
+
+/* v <= 8: lanes 0..7 are diagonals -8..-1 (rseq[k - 8 + i]), lanes 8..15 diagonals +1..+8
+ * (rseq[k - 7 + i]); lane i is real when 7 - min(v, k) < i < 8 + min(v, L - 1 - k). */
+template <int M, bool SAB>
+static BWA_EXC_TGT BWA_EXC_NOINLINE bool bwa_diag_excursions_vec8(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                                 int L, const uint8_t *query, const uint8_t *rseq)
+{
+    alignas(16) int8_t col[M][16];
+    bwa_exc_columns<M>(mat, col);
+    const bwa_exc_ends ends(rseq, L);
+    const int vm = SAB ? v - 1 : v;
+    const __m256i lane = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m256i pen = _mm256_set1_epi16(BWA_EXC_PEN), neg = _mm256_set1_epi16(INT16_MIN);
+    const __m256i inner = bwa_exc_mask8(lane, vm, vm);
+    __m256i g = neg;
+    bwa_exc_state st;
+    for (int k = 0; k < L; ++k) {
+        const int qk = query[k], s = mat[rseq[k] * M + qk];
+        if (st.fresh && s == amax) continue;
+        const int enter = st.enter(o_min);
+        const __m128i idx = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *) ends.lo(rseq, k, 8)),
+                                               _mm_loadl_epi64((const __m128i *) ends.hi(rseq, L, k, 8)));
+        const __m128i c8 = _mm_shuffle_epi8(_mm_load_si128((const __m128i *) col[qk]), idx);
+        const __m256i m = k >= vm && k + vm < L ? inner : bwa_exc_mask8(lane, vm < k ? vm : k, vm < L - 1 - k ? vm : L - 1 - k);
+        const __m256i c = _mm256_blendv_epi8(pen, _mm256_cvtepi8_epi16(c8), m);
+        g = _mm256_add_epi16(_mm256_sub_epi16(c, _mm256_set1_epi16((int16_t) s)),
+                             _mm256_max_epi16(g, _mm256_set1_epi16((int16_t) enter)));
+        const int gmax = bwa_exc_hmax(g);
+        if (!st.close(s, gmax, o_min, e_pair)) return false;
+        if (st.fresh) g = neg;
+    }
+    return true;
+}
+
+/* 8 < v <= 16: lo lane i is diagonal -(16 - i) (rseq[k - 16 + i]), real when i > 15 - min(v, k);
+ * hi lane i is diagonal +(i + 1) (rseq[k + 1 + i]), real when i < min(v, L - 1 - k). */
+template <int M, bool SAB>
+static BWA_EXC_TGT BWA_EXC_NOINLINE bool bwa_diag_excursions_vec16(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                                  int L, const uint8_t *query, const uint8_t *rseq)
+{
+    alignas(16) int8_t col[M][16];
+    bwa_exc_columns<M>(mat, col);
+    const bwa_exc_ends ends(rseq, L);
+    const int vm = SAB ? v - 1 : v;
+    const __m256i lane = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m256i pen = _mm256_set1_epi16(BWA_EXC_PEN), neg = _mm256_set1_epi16(INT16_MIN);
+#define BWA_EXC_MLO(ll) _mm256_cmpgt_epi16(lane, _mm256_set1_epi16((int16_t) (15 - (ll))))
+#define BWA_EXC_MHI(lr) _mm256_cmpgt_epi16(_mm256_set1_epi16((int16_t) (lr)), lane)
+    const __m256i inner_lo = BWA_EXC_MLO(vm), inner_hi = BWA_EXC_MHI(vm);
+    __m256i glo = neg, ghi = neg;
+    bwa_exc_state st;
+    for (int k = 0; k < L; ++k) {
+        const int qk = query[k], s = mat[rseq[k] * M + qk];
+        if (st.fresh && s == amax) continue;
+        const int enter = st.enter(o_min);
+        const __m128i ilo = _mm_loadu_si128((const __m128i *) ends.lo(rseq, k, 16));
+        const __m128i ihi = _mm_loadu_si128((const __m128i *) ends.hi(rseq, L, k, 16));
+        const __m128i t = _mm_load_si128((const __m128i *) col[qk]);
+        const __m128i clo8 = _mm_shuffle_epi8(t, ilo), chi8 = _mm_shuffle_epi8(t, ihi);
+        const bool in = k >= vm && k + vm < L;
+        const __m256i mlo = in ? inner_lo : BWA_EXC_MLO(vm < k ? vm : k);
+        const __m256i mhi = in ? inner_hi : BWA_EXC_MHI(vm < L - 1 - k ? vm : L - 1 - k);
+        const __m256i sv = _mm256_set1_epi16((int16_t) s), ev = _mm256_set1_epi16((int16_t) enter);
+        glo = _mm256_add_epi16(_mm256_sub_epi16(_mm256_blendv_epi8(pen, _mm256_cvtepi8_epi16(clo8), mlo), sv),
+                               _mm256_max_epi16(glo, ev));
+        ghi = _mm256_add_epi16(_mm256_sub_epi16(_mm256_blendv_epi8(pen, _mm256_cvtepi8_epi16(chi8), mhi), sv),
+                               _mm256_max_epi16(ghi, ev));
+        const int gmax = bwa_exc_hmax(_mm256_max_epi16(glo, ghi));
+        if (!st.close(s, gmax, o_min, e_pair)) return false;
+        if (st.fresh) glo = ghi = neg;
+    }
+    return true;
+#undef BWA_EXC_MLO
+#undef BWA_EXC_MHI
+}
+#define BWA_EXC_VEC 1
+
+#elif defined(__aarch64__)
+
+/* v <= 8: lo lane i is diagonal -(8 - i) (rseq[k - 8 + i]), real when i > 7 - min(v, k); hi lane i
+ * is diagonal +(i + 1) (rseq[k + 1 + i]), real when i < min(v, L - 1 - k). */
+template <int M, bool SAB>
+static BWA_EXC_NOINLINE bool bwa_diag_excursions_vec8(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                     int L, const uint8_t *query, const uint8_t *rseq)
+{
+    alignas(16) int8_t col[M][16];
+    bwa_exc_columns<M>(mat, col);
+    const bwa_exc_ends ends(rseq, L);
+    const int vm = SAB ? v - 1 : v;
+    static const int16_t lane_init[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    const int16x8_t lane = vld1q_s16(lane_init);
+    const int16x8_t pen = vdupq_n_s16(BWA_EXC_PEN), neg = vdupq_n_s16(INT16_MIN);
+    auto mask_lo = [&](int ll) { return vcgtq_s16(lane, vdupq_n_s16((int16_t) (7 - ll))); };
+    auto mask_hi = [&](int lr) { return vcltq_s16(lane, vdupq_n_s16((int16_t) lr)); };
+    const uint16x8_t inner_lo = mask_lo(vm), inner_hi = mask_hi(vm);
+    int16x8_t glo = neg, ghi = neg;
+    bwa_exc_state st;
+    for (int k = 0; k < L; ++k) {
+        const int qk = query[k], s = mat[rseq[k] * M + qk];
+        if (st.fresh && s == amax) continue;
+        const int enter = st.enter(o_min);
+        const uint8x16_t idx = vcombine_u8(vld1_u8(ends.lo(rseq, k, 8)), vld1_u8(ends.hi(rseq, L, k, 8)));
+        const int8x16_t c8 = vqtbl1q_s8(vld1q_s8(col[qk]), idx);
+        const bool in = k >= vm && k + vm < L;
+        const uint16x8_t mlo = in ? inner_lo : mask_lo(vm < k ? vm : k);
+        const uint16x8_t mhi = in ? inner_hi : mask_hi(vm < L - 1 - k ? vm : L - 1 - k);
+        const int16x8_t sv = vdupq_n_s16((int16_t) s), ev = vdupq_n_s16((int16_t) enter);
+        glo = vaddq_s16(vsubq_s16(vbslq_s16(mlo, vmovl_s8(vget_low_s8(c8)), pen), sv), vmaxq_s16(glo, ev));
+        ghi = vaddq_s16(vsubq_s16(vbslq_s16(mhi, vmovl_high_s8(c8), pen), sv), vmaxq_s16(ghi, ev));
+        const int gmax = vmaxvq_s16(vmaxq_s16(glo, ghi));
+        if (!st.close(s, gmax, o_min, e_pair)) return false;
+        if (st.fresh) glo = ghi = neg;
+    }
+    return true;
+}
+
+/* 8 < v <= 16: lo lanes 0..15 (two vectors) are diagonals -(16 - i) (rseq[k - 16 + i]), real when
+ * i > 15 - min(v, k); hi lanes 0..15 diagonals +(i + 1) (rseq[k + 1 + i]), real when
+ * i < min(v, L - 1 - k). */
+template <int M, bool SAB>
+static BWA_EXC_NOINLINE bool bwa_diag_excursions_vec16(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                      int L, const uint8_t *query, const uint8_t *rseq)
+{
+    alignas(16) int8_t col[M][16];
+    bwa_exc_columns<M>(mat, col);
+    const bwa_exc_ends ends(rseq, L);
+    const int vm = SAB ? v - 1 : v;
+    static const int16_t lane_init[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const int16x8_t lane0 = vld1q_s16(lane_init), lane1 = vld1q_s16(lane_init + 8);
+    const int16x8_t pen = vdupq_n_s16(BWA_EXC_PEN), neg = vdupq_n_s16(INT16_MIN);
+    struct m2 { uint16x8_t a, b; };
+    auto mask_lo = [&](int ll) {
+        const int16x8_t t = vdupq_n_s16((int16_t) (15 - ll));
+        return m2{vcgtq_s16(lane0, t), vcgtq_s16(lane1, t)};
+    };
+    auto mask_hi = [&](int lr) {
+        const int16x8_t t = vdupq_n_s16((int16_t) lr);
+        return m2{vcltq_s16(lane0, t), vcltq_s16(lane1, t)};
+    };
+    const m2 inner_lo = mask_lo(vm), inner_hi = mask_hi(vm);
+    int16x8_t g0 = neg, g1 = neg, g2 = neg, g3 = neg;
+    bwa_exc_state st;
+    for (int k = 0; k < L; ++k) {
+        const int qk = query[k], s = mat[rseq[k] * M + qk];
+        if (st.fresh && s == amax) continue;
+        const int enter = st.enter(o_min);
+        const uint8x16_t ilo = vld1q_u8(ends.lo(rseq, k, 16)), ihi = vld1q_u8(ends.hi(rseq, L, k, 16));
+        const int8x16_t t = vld1q_s8(col[qk]);
+        const int8x16_t clo = vqtbl1q_s8(t, ilo), chi = vqtbl1q_s8(t, ihi);
+        const bool in = k >= vm && k + vm < L;
+        const m2 mlo = in ? inner_lo : mask_lo(vm < k ? vm : k);
+        const m2 mhi = in ? inner_hi : mask_hi(vm < L - 1 - k ? vm : L - 1 - k);
+        const int16x8_t sv = vdupq_n_s16((int16_t) s), ev = vdupq_n_s16((int16_t) enter);
+        g0 = vaddq_s16(vsubq_s16(vbslq_s16(mlo.a, vmovl_s8(vget_low_s8(clo)), pen), sv), vmaxq_s16(g0, ev));
+        g1 = vaddq_s16(vsubq_s16(vbslq_s16(mlo.b, vmovl_high_s8(clo), pen), sv), vmaxq_s16(g1, ev));
+        g2 = vaddq_s16(vsubq_s16(vbslq_s16(mhi.a, vmovl_s8(vget_low_s8(chi)), pen), sv), vmaxq_s16(g2, ev));
+        g3 = vaddq_s16(vsubq_s16(vbslq_s16(mhi.b, vmovl_high_s8(chi), pen), sv), vmaxq_s16(g3, ev));
+        const int gmax = vmaxvq_s16(vmaxq_s16(vmaxq_s16(g0, g1), vmaxq_s16(g2, g3)));
+        if (!st.close(s, gmax, o_min, e_pair)) return false;
+        if (st.fresh) g0 = g1 = g2 = g3 = neg;
+    }
+    return true;
+}
+#define BWA_EXC_VEC 1
+#endif
+
+#ifdef BWA_EXC_RUNTIME
+/* Only in a TU compiled below AVX2 (an AVX2 or AVX-512BW build has the vector form natively): the
+ * gate meth_model.cpp's labeller shares (AVX2 on the CPU, BWAMEM3_FORCE_TIER honoured). */
+static bool bwa_exc_vec_ok()
+{
+    static const bool ok = bwamem3_x86_avx2_usable();
+    return ok;
+}
+#else
+static inline bool bwa_exc_vec_ok() { return true; }
+#endif
+
+/* Whether the int16 lanes run the scan: a vector form on this CPU and the bound above holds. The
+ * dispatch and the test hook share this one predicate. */
+static inline bool bwa_exc_vec_applies(int o_min, int v)
+{
+#ifdef BWA_EXC_VEC
+    return bwa_exc_vec_ok() && o_min >= 0 && o_min <= BWA_EXC_VEC_OMAX && v >= 1 && v <= BWA_EXC_MAX_V;
+#else
+    (void) o_min; (void) v;
+    return false;
+#endif
+}
+
+/* The scan's dispatch: the int16 lanes when the bound above holds, the scalar otherwise. */
+template <int M>
+static bool bwa_diag_excursions_cannot_gain(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                            int L, const uint8_t *query, const uint8_t *rseq)
+{
+#ifdef BWA_EXC_VEC
+    static_assert(M <= 16, "bases index a 16-byte table");
+    if (bwa_exc_vec_applies(o_min, v))
+        return v <= 8 ? bwa_diag_excursions_vec8<M, false>(mat, amax, o_min, e_pair, v, L, query, rseq)
+                      : bwa_diag_excursions_vec16<M, false>(mat, amax, o_min, e_pair, v, L, query, rseq);
+#endif
+    return bwa_diag_excursions_scalar<M>(mat, amax, o_min, e_pair, v, L, query, rseq);
+}
+
 }  // namespace
+
+/* Test hook (see bwa.h): the scan for alphabet M (5 or 7) by path 0 (scalar), 1 (dispatched),
+ * 2 (the vector form with diagonal v dropped, the sabotage control) or 3 (the vector form); -1
+ * when paths 2 and 3 have no vector form on this tier or the scoring is outside the vector bound
+ * (exactly when the dispatch runs the scalar), and on every path for an M other than 5 or 7, a
+ * band v outside 1..BWA_EXC_MAX_V (the scalar scan's lanes), a negative L or o_min (no caller
+ * passes one), o_min or e_pair above BWA_EXC_COST_MAX (bwa_global_cert_band_m keeps the DP
+ * there), or a path outside 0..3. */
+int bwa_diag_excursions_test(const int8_t *mat, int M, int o_min, int e_pair, int v, int L,
+                             const uint8_t *query, const uint8_t *rseq, int path)
+{
+    if ((M != 5 && M != 7) || v < 1 || v > BWA_EXC_MAX_V || L < 0 || o_min < 0 || o_min > BWA_EXC_COST_MAX ||
+        e_pair > BWA_EXC_COST_MAX || path < 0 || path > 3)
+        return -1;
+    /* Hide the checked range from the optimiser: the scans are static, so a range every caller
+     * guarantees would otherwise be folded into the production scans' code. */
+    __asm__ volatile("" : "+r"(v), "+r"(L), "+r"(o_min), "+r"(e_pair));
+    const int amax = bwa_mat_max(mat, M * M);
+    if (path == 0)
+        return M == 5 ? bwa_diag_excursions_scalar<5>(mat, amax, o_min, e_pair, v, L, query, rseq)
+                      : bwa_diag_excursions_scalar<7>(mat, amax, o_min, e_pair, v, L, query, rseq);
+    if (path == 1)
+        return M == 5 ? bwa_diag_excursions_cannot_gain<5>(mat, amax, o_min, e_pair, v, L, query, rseq)
+                      : bwa_diag_excursions_cannot_gain<7>(mat, amax, o_min, e_pair, v, L, query, rseq);
+#ifdef BWA_EXC_VEC
+    if (!bwa_exc_vec_applies(o_min, v)) return -1;
+    if (path == 3)
+        return M == 5 ? (v <= 8 ? bwa_diag_excursions_vec8<5, false>(mat, amax, o_min, e_pair, v, L, query, rseq)
+                                : bwa_diag_excursions_vec16<5, false>(mat, amax, o_min, e_pair, v, L, query, rseq))
+                      : (v <= 8 ? bwa_diag_excursions_vec8<7, false>(mat, amax, o_min, e_pair, v, L, query, rseq)
+                                : bwa_diag_excursions_vec16<7, false>(mat, amax, o_min, e_pair, v, L, query, rseq));
+    if (M == 5)
+        return v <= 8 ? bwa_diag_excursions_vec8<5, true>(mat, amax, o_min, e_pair, v, L, query, rseq)
+                      : bwa_diag_excursions_vec16<5, true>(mat, amax, o_min, e_pair, v, L, query, rseq);
+    return v <= 8 ? bwa_diag_excursions_vec8<7, true>(mat, amax, o_min, e_pair, v, L, query, rseq)
+                  : bwa_diag_excursions_vec16<7, true>(mat, amax, o_min, e_pair, v, L, query, rseq);
+#else
+    return -1;
+#endif
+}
+#undef BWA_EXC_TGT
+#undef BWA_EXC_RUNTIME
+#undef BWA_EXC_NOINLINE
+#undef BWA_EXC_VEC
 
 /* bwa_global_cert_band over a matrix of alphabet size M (row stride M). diag_ok (optional): set to
  * whether the diagonal is provably the traceback even though kc > 0 (equal lengths only; see
