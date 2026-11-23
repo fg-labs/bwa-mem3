@@ -40,6 +40,7 @@ public:
         calls_->push_back({16, n, t, phase, p, r, q, a});
     }
     bool needsScalar() const override { return scalar_; }
+    bool freedAddCode() const override { return false; }
 private:
     std::vector<Call> *calls_;
     bool scalar_;

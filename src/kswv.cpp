@@ -522,6 +522,74 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
     xassert(qeBlk16 != NULL, "out of memory: qeBlk16");
 }
 
+// Additive score code for the NEON u8 freed-cell kernels. The XOR table cannot
+// express a freed cell (r ^ s2 names a whole diagonal class of cells), so those
+// kernels blend fr_val in per cell (a compare and a blend). An additive code
+// can: recode each reference byte r in {0-3, AMBR} to row[r] in 0..7 once per
+// row, and look a cell up at row[r] + s2 for every query byte s2 in {0-3, AMBQ}
+// (sums 0..15, one 16-entry table). Every other byte stays out of the table:
+// the query pad NEON_QPAD8 (16) sums to 16..23 and the 0xFF pads saturate (the
+// kernel adds with vqaddq_u8, and vqtbx1q_u8 leaves the 0xFF row pad as is), so
+// those cells score 0, as they do under the XOR code. The search places the five
+// rows depth-first so that every table slot holds one value; it ends within a
+// few thousand steps (8^5 placements at most). Codes exist for every --meth
+// 5-code matrix (C>T or G>A, single or mirrored pair, any freed value);
+// the unit test checks this. Returns false when no code exists (the
+// kernel then keeps the per-cell blend). The scores reproduced are exactly the
+// blend kernel's: temp[r ^ s2] (match / mismatch / ambig), overridden to fr_val
+// where (r, s2) is (fr_ref, fr_read) or (fr_ref2, fr_read2).
+static bool kswv_freed_add_code(int8_t w_match, int8_t w_mismatch, int8_t w_ambig,
+                         int fr_ref, int fr_read, int fr_ref2, int fr_read2,
+                         int8_t fr_val, uint8_t row[16], int8_t tbl[16])
+{
+    static const int q[5] = {0, 1, 2, 3, AMBQ};
+    int8_t sc[5][5];
+    for (int r = 0; r < 5; r++)
+        for (int y = 0; y < 5; y++) {
+            const int x = r ^ q[y];
+            int8_t v = x == 0 ? w_match : x < 4 ? w_mismatch : w_ambig;
+            if ((r == fr_ref && q[y] == fr_read) || (r == fr_ref2 && q[y] == fr_read2))
+                v = fr_val;
+            sc[r][y] = v;
+        }
+    int8_t val[16] = {0};
+    int refs[16] = {0};
+    int t[5] = {0};
+    int r = 0;
+    t[0] = -1;
+    while (r >= 0) {
+        // Remove row r's current placement (if any), then try its next code.
+        if (t[r] >= 0)
+            for (int y = 0; y < 5; y++) refs[t[r] + q[y]]--;
+        bool placed = false;
+        while (++t[r] <= 7) {
+            bool ok = true;
+            for (int y = 0; y < 5 && ok; y++) {
+                const int sl = t[r] + q[y];
+                ok = refs[sl] == 0 || val[sl] == sc[r][y];
+            }
+            if (!ok) continue;
+            for (int y = 0; y < 5; y++) {
+                const int sl = t[r] + q[y];
+                val[sl] = sc[r][y];
+                refs[sl]++;
+            }
+            placed = true;
+            break;
+        }
+        if (!placed) { t[r] = -1; r--; continue; }
+        if (r == 4) {
+            for (int k = 0; k < 16; k++) {
+                row[k] = k < 5 ? (uint8_t)t[k] : 0xFF;
+                tbl[k] = refs[k] ? val[k] : 0;
+            }
+            return true;
+        }
+        t[++r] = -1;
+    }
+    return false;
+}
+
 // Mat-aware constructor (issue 173). Delegates to the 9-arg ctor (identical
 // buffer allocation / field init), then inspects the supplied 5x5 scoring
 // matrix for the asymmetric (bisulfite OT/OB) freed cell.
@@ -627,6 +695,9 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
             }
         }
     }
+    if (has_freed)
+        addc = kswv_freed_add_code(w_match, w_mismatch, w_ambig, fr_ref, fr_read,
+                                   fr_ref2, fr_read2, fr_val, addc_row, addc_tbl);
 }
 
 // --meth-context cpg detection (the mat-aware ctor with meth_cpg). `mat7` is a
@@ -1098,33 +1169,43 @@ int kswv::kswv_neon_u8(uint8_t seq1SoA[],
      * runtime dispatch is a once-per-call decision, not a per-cell one. LazyQE
      * only exists for the two-row sweep, so the one-row instantiations are
      * always <..., false, false, FS> (24 bodies, not 32). */
-#define KSWV_U8_DISPATCH(HF, CG, UQ, RP, LQ, FS)                                \
-    kswv_neon_u8_impl<HF, CG, UQ, RP, LQ, FS>(seq1SoA, seq2SoA, nrow, ncol, p,  \
-                                              aln, po_ind, tid, numPairs, phase)
-#define KSWV_U8_DISPATCH_PAIR(HF, CG, UQ, FS)                                   \
-    (pair ? (lazy ? KSWV_U8_DISPATCH(HF, CG, UQ, true, true, FS)                \
-                  : KSWV_U8_DISPATCH(HF, CG, UQ, true, false, FS))              \
-          : KSWV_U8_DISPATCH(HF, CG, UQ, false, false, FS))
-#define KSWV_U8_DISPATCH_FS(HF, CG, UQ)                                         \
-    (fscan ? KSWV_U8_DISPATCH_PAIR(HF, CG, UQ, true)                            \
-           : KSWV_U8_DISPATCH_PAIR(HF, CG, UQ, false))
-    /* Cpg (--meth-context cpg) is a HasFreed arm only. */
+#define KSWV_U8_DISPATCH(HF, CG, AC, UQ, RP, LQ, FS)                            \
+    kswv_neon_u8_impl<HF, CG, AC, UQ, RP, LQ, FS>(seq1SoA, seq2SoA, nrow, ncol, \
+                                                  p, aln, po_ind, tid, numPairs, phase)
+#define KSWV_U8_DISPATCH_PAIR(HF, CG, AC, UQ, FS)                               \
+    (pair ? (lazy ? KSWV_U8_DISPATCH(HF, CG, AC, UQ, true, true, FS)            \
+                  : KSWV_U8_DISPATCH(HF, CG, AC, UQ, true, false, FS))          \
+          : KSWV_U8_DISPATCH(HF, CG, AC, UQ, false, false, FS))
+#define KSWV_U8_DISPATCH_FS(HF, CG, AC, UQ)                                     \
+    (fscan ? KSWV_U8_DISPATCH_PAIR(HF, CG, AC, UQ, true)                        \
+           : KSWV_U8_DISPATCH_PAIR(HF, CG, AC, UQ, false))
+    /* Cpg (--meth-context cpg) is a HasFreed arm only, and keeps the blend:
+     * its seven reference codes have no additive code. */
     if (has_freed && cpg) {
-        if (usq)  return KSWV_U8_DISPATCH_FS(true, true, true);
-        else      return KSWV_U8_DISPATCH_FS(true, true, false);
+        if (usq)  return KSWV_U8_DISPATCH_FS(true, true, false, true);
+        else      return KSWV_U8_DISPATCH_FS(true, true, false, false);
+    }
+    /* AddC: one add and one lookup per cell instead of the XOR lookup plus
+     * the freed-cell compare and blend (see kswv_freed_add_code). */
+    if (has_freed && addc) {
+        if (usq)  return KSWV_U8_DISPATCH_FS(true, false, true, true);
+        else      return KSWV_U8_DISPATCH_FS(true, false, true, false);
     }
     if (has_freed) {
-        if (usq)  return KSWV_U8_DISPATCH_FS(true, false, true);
-        else      return KSWV_U8_DISPATCH_FS(true, false, false);
+        if (usq)  return KSWV_U8_DISPATCH_FS(true, false, false, true);
+        else      return KSWV_U8_DISPATCH_FS(true, false, false, false);
     }
-    if (usq)  return KSWV_U8_DISPATCH_FS(false, false, true);
-    else      return KSWV_U8_DISPATCH_FS(false, false, false);
+    if (usq)  return KSWV_U8_DISPATCH_FS(false, false, false, true);
+    else      return KSWV_U8_DISPATCH_FS(false, false, false, false);
 #undef KSWV_U8_DISPATCH_FS
 #undef KSWV_U8_DISPATCH_PAIR
 #undef KSWV_U8_DISPATCH
 }
 
-template<bool HasFreed, bool Cpg, bool USQADD, bool RowPair, bool LazyQE, bool FScan>
+/* The u8 cell's table index: s1 ^ s2 (XOR code), or under AddC the
+ * saturating sum of the row's additive code and s2 (see kswv_freed_add_code). */
+#define KSWV_U8_IDX(S1, S2) (AddC ? vqaddq_u8((S1), (S2)) : veorq_u8((S1), (S2)))
+template<bool HasFreed, bool Cpg, bool AddC, bool USQADD, bool RowPair, bool LazyQE, bool FScan>
 int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                             uint8_t seq2SoA[],
                             int16_t nrow,
@@ -1171,6 +1252,11 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
     temp[4] = temp[5] = temp[6] = temp[7] = this->w_ambig;
     temp[8] = temp[9] = temp[10] = temp[11] = this->w_ambig;
     temp[12] = this->w_ambig;
+    /* AddC: the additive code's table (see kswv_freed_add_code), indexed by
+     * addc_row[s1] + s2 instead of s1 ^ s2; it already holds fr_val in the
+     * freed cells, so no per-cell blend runs. */
+    if (AddC)
+        for (int i = 0; i < 16; i++) temp[i] = this->addc_tbl[i];
 
     /* USQADD: the table holds the SIGNED deltas themselves and there is no bias
      * (the single vsqaddq_u8 is clamp(h + delta, 0, 255) directly, the exact
@@ -1190,6 +1276,10 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
     kswv_u8_saturation_guard(p, this->g_qmax, shift);
 
     uint8x16_t permSft = vld1q_u8((const uint8_t*)temp);
+    /* AddC: the per-row reference recode, applied with vqtbx1q_u8 so the 0xFF
+     * row pad passes through unchanged. */
+    const uint8x16_t addc_row_vec = vld1q_u8(this->addc_row);
+    (void) addc_row_vec;
     uint8x16_t sft_vec = vdupq_n_u8(shift);
 
     uint16_t minsc_msk_a = 0x0000, endsc_msk_a = 0x0000;
@@ -1515,10 +1605,10 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             uint8x16_t cmpq;                                                     \
             if (NEED_DUMMY && !USQADD) cmpq = vceqq_u8(s2, qpad_vec);            \
             /* ---- Row i (diagonal H0[j]) ---- */                              \
-            uint8x16_t sbt0 = vqtbl1q_u8(permSft, veorq_u8(s1_0, s2));           \
+            uint8x16_t sbt0 = vqtbl1q_u8(permSft, KSWV_U8_IDX(s1_0, s2));           \
             if (NEED_DUMMY && !USQADD)                                           \
                 sbt0 = vbslq_u8(cmpq, sft_vec, sbt0);                            \
-            if (HasFreed)                                                        \
+            if (HasFreed && !AddC)                                               \
                 sbt0 = vbslq_u8(vceqq_u8(s2, active_frread_0), freedval_vec, sbt0); \
             uint8x16_t m11_0;                                                    \
             if (USQADD) {                                                        \
@@ -1541,11 +1631,11 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                              vqsubq_u8(e11_0, e_ins_vec));                       \
             uint8x16_t f21_0 = vmaxq_u8(vqsubq_u8(hme0, oe_del_vec),             \
                                         vqsubq_u8(f11, e_del_vec));              \
-            /* ---- Row i+1 (diagonal d1 = row i's prev-col H; vcarry f21_0) -- */\
-            uint8x16_t sbt1 = vqtbl1q_u8(permSft, veorq_u8(s1_1, s2));           \
+            /* ---- Row i+1 (diagonal d1 = row i's prev-col H; vcarry f21_0) -- */  \
+            uint8x16_t sbt1 = vqtbl1q_u8(permSft, KSWV_U8_IDX(s1_1, s2));           \
             if (NEED_DUMMY && !USQADD)                                           \
                 sbt1 = vbslq_u8(cmpq, sft_vec, sbt1);                            \
-            if (HasFreed)                                                        \
+            if (HasFreed && !AddC)                                               \
                 sbt1 = vbslq_u8(vceqq_u8(s2, active_frread_1), freedval_vec, sbt1); \
             uint8x16_t m11_1;                                                    \
             if (USQADD) {                                                        \
@@ -1632,10 +1722,10 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                 /* [jzero, jsplit): the score is 0 in every lane (see jzero). */ \
                 M = (DIAG);                                                     \
             } else {                                                            \
-                uint8x16_t sbt_ = vqtbl1q_u8(permSft, veorq_u8((S1), s2));       \
+                uint8x16_t sbt_ = vqtbl1q_u8(permSft, KSWV_U8_IDX((S1), s2));       \
                 if (NEED_DUMMY && !USQADD)                                       \
                     sbt_ = vbslq_u8(cmpq, sft_vec, sbt_);                        \
-                if (HasFreed)                                                    \
+                if (HasFreed && !AddC)                                           \
                     sbt_ = vbslq_u8(vceqq_u8(s2, (AFR)), freedval_vec, sbt_);    \
                 if (USQADD) {                                                    \
                     M = NEON_SQADD_U8((DIAG), sbt_);                             \
@@ -1763,9 +1853,9 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             if (ZERO) {                                                                     \
                 SB1 = zero_vec;   /* unread: SK_FIN takes row i+1's diagonal as is */       \
             } else {                                                                        \
-                SB1 = vqtbl1q_u8(permSft, veorq_u8(s1_1, s2));                              \
+                SB1 = vqtbl1q_u8(permSft, KSWV_U8_IDX(s1_1, s2));                              \
                 if (NEED_DUMMY && !USQADD) SB1 = vbslq_u8(cmpq, sft_vec, SB1);              \
-                if (HasFreed) SB1 = vbslq_u8(vceqq_u8(s2, active_frread_1), freedval_vec, SB1); \
+                if (HasFreed && !AddC) SB1 = vbslq_u8(vceqq_u8(s2, active_frread_1), freedval_vec, SB1); \
             }                                                                               \
         }
 #define KSWV_U8_SK_S2(M0, F11, FD, G0, T0, F0) \
@@ -1867,8 +1957,11 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
              * cells score the decoded base codes (kswv_cpg_decode_u8). */
             const uint8x16_t s1r_0 = vld1q_u8(seq1SoA + (i + 0) * SIMD_WIDTH8);
             const uint8x16_t s1r_1 = vld1q_u8(seq1SoA + (i + 1) * SIMD_WIDTH8);
-            uint8x16_t s1_0 = Cpg ? kswv_cpg_decode_u8(s1r_0) : s1r_0;
-            uint8x16_t s1_1 = Cpg ? kswv_cpg_decode_u8(s1r_1) : s1r_1;
+            /* AddC: the rows' additive codes (see kswv_freed_add_code). */
+            uint8x16_t s1_0 = Cpg ? kswv_cpg_decode_u8(s1r_0)
+                            : AddC ? vqtbx1q_u8(s1r_0, addc_row_vec, s1r_0) : s1r_0;
+            uint8x16_t s1_1 = Cpg ? kswv_cpg_decode_u8(s1r_1)
+                            : AddC ? vqtbx1q_u8(s1r_1, addc_row_vec, s1r_1) : s1r_1;
             uint8x16_t imax0 = zero_vec, imax1 = zero_vec;
             /* Inline-argmax state (only touched when !LazyQE). */
             uint8x16_t col0 = zero_vec, col1 = zero_vec;
@@ -1879,7 +1972,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
              * (s1 differs between them); see the one-row body below for the
              * fold into a single per-lane active_frread. */
             uint8x16_t freedval_vec, active_frread_0, active_frread_1;
-            if (HasFreed) {
+            if (HasFreed && !AddC) {
                 freedval_vec = vdupq_n_u8((uint8_t)(fr_val + (USQADD ? 0 : (int)shift)));
                 /* Cpg: the cell is freed only on a row whose raw byte is the
                  * label fr_ref + 4 (fr_ref2 == fr_ref there). */
@@ -1964,7 +2057,8 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
         int j;
 
         const uint8x16_t s1r = vld1q_u8(seq1SoA + (i + 0) * SIMD_WIDTH8);
-        s1 = Cpg ? kswv_cpg_decode_u8(s1r) : s1r;   /* Cpg: see the pair body */
+        s1 = Cpg ? kswv_cpg_decode_u8(s1r)          /* Cpg: see the pair body */
+           : AddC ? vqtbx1q_u8(s1r, addc_row_vec, s1r) : s1r;
         h10 = zero_vec;
         imax_vec = zero_vec;
 
@@ -1993,7 +2087,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
          * compares, two ands, an orr, and a blend). Both cells of the pair score
          * the same fr_val, so one freedval_vec covers the fold. */
         uint8x16_t freedval_vec, active_frread;
-        if (HasFreed) {
+        if (HasFreed && !AddC) {
             /* USQADD: signed delta fr_val (no +shift bias). */
             freedval_vec = vdupq_n_u8((uint8_t)(fr_val + (USQADD ? 0 : (int)shift)));
             /* Cpg: the raw byte against the label fr_ref + 4 (see the pair body). */
@@ -2024,7 +2118,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             f11 = vld1q_u8(F + (j + 1) * SIMD_WIDTH8);                          \
                                                                                 \
             /* Core Smith-Waterman computation using NEON */                    \
-            uint8x16_t xor_val = veorq_u8(s1, s2);                              \
+            uint8x16_t xor_val = KSWV_U8_IDX(s1, s2);                              \
             uint8x16_t sbt = vqtbl1q_u8(permSft, xor_val);                      \
                                                                                 \
             /* Query-tail pad (NEON_QPAD8). In the USQADD body the gather      \
@@ -2042,7 +2136,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
              * One compare + one blend; FREED_INACTIVE8 lanes never match any  \
              * s2 value (0-3/8/16 or the 0xFF pad), so they blend through       \
              * unchanged. */                                                    \
-            if (HasFreed) {                                                     \
+            if (HasFreed && !AddC) {                                            \
                 sbt = vbslq_u8(vceqq_u8(s2, active_frread), freedval_vec, sbt); \
             }                                                                   \
                                                                                 \
@@ -2159,6 +2253,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
 #undef KSWV_NEON_U8_CELL_PAIR
 #undef KSWV_NEON_U8_CELL_PAIR_FS
 #undef KSWV_U8_FS_M11
+#undef KSWV_U8_IDX
 #undef KSWV_U8_BLOCKS2_FS
 #if KSWV_U8_FS_SKEW
 #undef KSWV_U8_SKEW

@@ -465,6 +465,46 @@ TEST_CASE("kswv::getScores8 matches scalar on mixed-length --meth batches"
     }
 }
 
+// The NEON u8 kernel scores every --meth 5-code matrix through the additive code
+// (kswv_freed_add_code: one add and one lookup per cell, no freed-cell blend), so
+// the --meth cases above run that body. A freed cell no --meth mode makes (ref T x
+// read C) has no additive code; it keeps the blend, and must still match scalar.
+TEST_CASE("kswv: --meth matrices take the additive-code u8 body; others keep the blend"
+          * doctest::test_suite("unit/kswv")) {
+    bwamem3_simd_init();
+    if (bwamem3_simd_tier() != BWAMEM3_TIER_NEON) {
+        MESSAGE("additive code is NEON-only; skipping");
+        return;
+    }
+    auto add_code = [](const bwa_tests::ScoringMatrix &mat) {
+        auto k = make_kswv(bwa_tests::DEFAULT_GAP_OPEN, bwa_tests::DEFAULT_GAP_EXTEND,
+                           bwa_tests::DEFAULT_GAP_OPEN, bwa_tests::DEFAULT_GAP_EXTEND,
+                           mat[0], mat[1], 1, kRefLen, 256, mat.data());
+        // Through the interface: on x86 make_kswv returns a per-tier class (kswv_avx2, ...)
+        // or, at the AVX-512BW tier, a KswvSmallNarrow, none of which is this TU's kswv.
+        REQUIRE(k != nullptr);
+        REQUIRE_FALSE(k->needsScalar());
+        return k->freedAddCode();
+    };
+    const int modes[] = {MEM_METH_SCORING_GENOMIC, MEM_METH_SCORING_NEUTRAL,
+                         MEM_METH_SCORING_COLLAPSED};
+    for (int scoring : modes)
+        for (bool ot : {true, false})
+            for (int a : {1, 2}) {
+                CAPTURE(scoring); CAPTURE(ot); CAPTURE(a);
+                CHECK(add_code(meth_matrix(scoring, ot, a, 4 * a)));
+            }
+
+    bwa_tests::ScoringMatrix mat = bwa_tests::default_scoring_matrix();
+    mat[3 * 5 + 1] = mat[0];             // free ref T x read C to a match
+    CHECK_FALSE(add_code(mat));
+    for (uint64_t seed = 1; seed <= 4; ++seed) {
+        std::mt19937 rng(static_cast<unsigned>(seed));
+        auto pairs = mixed_len_batch(rng, 129, 143, 151);
+        compare_batch(seed, pairs, mat, mat.data(), false, 151);
+    }
+}
+
 // 16-bit counterpart. Never wrong here either -- the u16 sentinel 0x7FFF never
 // aliased the 0xFFFF pad and all three 16-bit kernels kept the per-cell test --
 // so this locks the invariant rather than reproducing a failure.

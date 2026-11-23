@@ -222,6 +222,14 @@ public:
      * dispatcher never depends on the concrete kswv layout. */
     virtual bool needsScalar() const = 0;
 
+    /* Whether the u8 kernels can score this freed-cell matrix through the
+     * additive code (kswv_freed_add_code in kswv.cpp) rather than the per-cell
+     * blend; the BWA3_RESCUE_ADDC / BWA3_RESCUE_ADDC512 switches decide whether
+     * they do. On the interface, like needsScalar, so a caller holding
+     * make_kswv's result need not know which per-tier class (or KswvSmallNarrow)
+     * it got. Production never asks; the unit tests do. */
+    virtual bool freedAddCode() const = 0;
+
 };
 
 /* Factory: returns a per-tier concrete kswv. Construction args mirror the
@@ -310,6 +318,11 @@ public:
 	 * ctor (symmetric / nullptr matrix). */
 	bool needsScalar() const override { return needs_scalar; }
 
+	/* Whether the u8 kernels score this freed-cell matrix through the
+	 * additive code (see kswv_freed_add_code in kswv.cpp) rather than the
+	 * per-cell blend. False without a freed cell, and under cpg. */
+	bool freedAddCode() const override { return addc; }
+
 	// kswv owns heap buffers (rowMax8/16, F/H/E vectors, etc.) freed in the
 	// destructor. Allowing copy/move would alias those allocations and make
 	// double-free / use-after-free trivial to introduce. Mirrors the same
@@ -380,8 +393,12 @@ private:
 	 * only) is the --meth-context cpg arm: the reference bytes carry CpG
 	 * labels, each row is decoded to base codes once, and the freed cell
 	 * applies only where the raw byte is the label fr_ref + 4 (see `cpg`).
-	 * Every other instantiation is instruction-identical to the pre-Cpg body. */
-	template<bool HasFreed, bool Cpg, bool USQADD, bool RowPair, bool LazyQE, bool FScan>
+	 * Every other instantiation is instruction-identical to the pre-Cpg body.
+	 * AddC (with HasFreed, not Cpg) scores the freed-cell matrix through the
+	 * additive code in `addc_row` / `addc_tbl` (see kswv_freed_add_code):
+	 * one saturating add and one table lookup per cell, with no per-cell
+	 * freed-cell compare or blend. */
+	template<bool HasFreed, bool Cpg, bool AddC, bool USQADD, bool RowPair, bool LazyQE, bool FScan>
 	KSWV_KERNEL_ALIGN
 	int kswv_neon_u8_impl(uint8_t seq1SoA[],
 					      uint8_t seq2SoA[],
@@ -689,6 +706,17 @@ private:
 	 * Implies has_freed; fr_ref2/fr_read2 equal fr_ref/fr_read. Last member,
 	 * so every other member keeps its offset. */
 	bool cpg = false;
+
+	/* Additive code for the NEON u8 freed-cell kernels (set by the mat-aware
+	 * ctor when has_freed and not cpg; see kswv_freed_add_code). A reference
+	 * byte r (0-4) is recoded once per row to addc_row[r] (0-7); a cell then
+	 * scores addc_tbl[addc_row[r] + s2] for every query byte s2 the wrapper
+	 * writes (0-3, AMBQ = 8), which equals the XOR table plus the freed-cell
+	 * override. addc false: no code exists and the kernel keeps the blend.
+	 * After cpg, so every earlier member keeps its offset. */
+	bool addc = false;
+	uint8_t addc_row[16] = {0};
+	int8_t addc_tbl[16] = {0};
 };
 
 #endif

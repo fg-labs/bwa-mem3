@@ -100,6 +100,9 @@ public:
             pairArray, seqBufRef, seqBufQer, aln, numPairs, numThreads, phase);
     }
     bool needsScalar() const override { return wide_->needsScalar() || narrow()->needsScalar(); }
+    /* The additive code is detected from the matrix alone, the same on every tier, so the wide
+     * kernel's answer is the narrow one's too; asking it does not build the narrow kernel. */
+    bool freedAddCode() const override { return wide_->freedAddCode(); }
     /* Whether the narrow kernel has been built (tests). */
     bool narrow_built() const { return narrow_ != nullptr; }
 private:
