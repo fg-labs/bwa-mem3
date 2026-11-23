@@ -4,7 +4,7 @@ bwa-mem3 runs on the hosts in the table below. Verify your host with `bwa-mem3 v
 
 | Platform | Default build floor | Earliest supported CPU | Notes |
 |---|---|---|---|
-| Linux x86_64 | AVX2 (`BASELINE_ARCH=avx2`) | Intel Haswell (2013); AMD Zen / Naples (2017) | AVX2 is the minimum floor; kernels self-dispatch to the best of `avx2 / avx512bw` at runtime (`avx512bw` needs the AVX-512BW, VL and DQ subsets) |
+| Linux x86_64 | AVX2 (`BASELINE_ARCH=avx2`) | Intel Haswell (2013); AMD Zen / Naples (2017) | AVX2 (with BMI1, BMI2, LZCNT, MOVBE and POPCNT, which every AVX2 CPU has) is the minimum floor; kernels self-dispatch to the best of `avx2 / avx512bw` at runtime (`avx512bw` needs the AVX-512BW, VL and DQ subsets) |
 | Linux arm64 | NEON (aarch64 ABI baseline) | Any aarch64 host | Single tier; NEON is mandatory in the aarch64 ABI |
 | macOS arm64 | NEON | Apple M1 (2020) | Apple Silicon only; macOS x86_64 is unsupported |
 
@@ -37,6 +37,16 @@ avx2 and cannot run bwa-mem3.
 ```
 
 AVX2 is the minimum SIMD floor: it cannot be lowered, so a host below AVX2 (Intel pre-Haswell, AMD pre-Zen) is unsupported. On an AVX2 host running an AVX-512 build, rebuilding with `BASELINE_ARCH=avx2` produces a runnable binary.
+
+The `avx2` and `avx512bw` tiers are also built with BMI1, BMI2, LZCNT, MOVBE and POPCNT, in the non-kernel code as well as the kernels, so these five are part of the x86 floor. Every AVX2 CPU has them, but a virtual machine can expose AVX2 while hiding them. Such a host cannot fall back to a lower tier (the binary has none without them), so `mem` refuses to start with its own message:
+
+```text
+[E::bwamem3] this host reports AVX2 but hides at least one of BMI1, BMI2, LZCNT, MOVBE and POPCNT (every AVX2 CPU has all five; a virtual machine can mask them). This binary's SIMD floor (avx2) uses them in non-kernel translation units as well as in its avx2 and avx512bw kernels, so there is no lower tier in it to fall back to: running would SIGILL on the first such instruction.
+
+To run bwa-mem3 here, expose the host CPU's flags to the guest (for example, -cpu host in QEMU/KVM, or the host-passthrough CPU model in libvirt).
+```
+
+`bwa-mem3 version` still runs on such a host and prints a warning that says the same.
 
 The `version` subcommand stays exit-0 so introspection still works on the same host.
 

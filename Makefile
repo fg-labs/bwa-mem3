@@ -186,9 +186,11 @@ endif
 endif
 
 # TESTING_BUILD=1 defines BWAMEM3_TESTING which enables test-only injection
-# hooks (BWAMEM3_TESTING_HOST_TIER env var read by simd_dispatch.cpp). Used
-# by test/regression/host_floor_enforce.sh. Production builds leave this
-# unset; integration tests build with `make TESTING_BUILD=1`.
+# hooks read by simd_dispatch.cpp: BWAMEM3_TESTING_HOST_TIER (simulate an older
+# host) and BWAMEM3_TESTING_NO_SCALAR_EXT (simulate an AVX2 host that hides
+# BMI1/BMI2/LZCNT/MOVBE/POPCNT). Used by test/regression/host_floor_enforce.sh.
+# Production builds leave this unset; integration tests build with
+# `make TESTING_BUILD=1`.
 ifneq ($(TESTING_BUILD),)
     CXXFLAGS += -DBWAMEM3_TESTING
 endif

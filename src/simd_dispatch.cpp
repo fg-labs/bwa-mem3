@@ -91,6 +91,14 @@ extern "C" int bwamem3_x86_kernel_tier(int avx512bw, int avx512vl, int avx512dq,
 static int g_x86_scalar_ext_missing = 0;
 static int x86_has_scalar_ext(void)
 {
+#ifdef BWAMEM3_TESTING
+    /* Test-only: BWAMEM3_TESTING_NO_SCALAR_EXT=1 reports the five extensions
+     * missing, so host_floor_enforce.sh can check the refusal on an AVX2 host. */
+    {
+        const char *t = getenv("BWAMEM3_TESTING_NO_SCALAR_EXT");
+        if (t != NULL && t[0] == '1') return 0;
+    }
+#endif
 #ifdef BWA3_HAVE_CPUID_H
     unsigned a, b, c, d;
     if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
