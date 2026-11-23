@@ -1780,10 +1780,15 @@ jobs:
       # 10000, run 39 (random scoring over 35 batches, enough for the sixth
       # fixed category, MODE_SIGNED_GAP, to be drawn on both sides of the x86
       # kernels' signed gap bound; it fails if a draw at or below the bound
-      # banded nothing, or on x86 if one above it was admitted) 70000, with
-      # the full kernel sweep (KERNEL_SWEEP: a kernel_sweep
+      # banded nothing, or on x86 if one above it was admitted) 70000, runs
+      # 40-41 (one-band routing, RB_SINGLE=1, at the default cost gate and at
+      # BWA3_RESCUE_BAND_COST=1, where the plan declines most hulls; each fails
+      # unless both a declined hull and a FULL window took one band; one-band
+      # routing is compiled on aarch64 only, so x86 builds print SKIP and pass)
+      # 30000, with the full kernel sweep (KERNEL_SWEEP: a kernel_sweep
       # "full" row on a full-depth run); every other row, and every row on a
-      # light PR run, runs the same thirty at a fifth of those counts, but at
+      # light PR run, runs the same runs at a fifth of those counts (except
+      # run 39, which keeps its 70000 jobs: fewer never draw MODE_SIGNED_GAP), but at
       # least two of the harness's 2048-job batches
       # (4096 jobs), so a run that draws its scoring, matrix or K cap per batch
       # draws more than once and a random scoring under RB_KMAX reaches its
@@ -1885,6 +1890,8 @@ jobs:
           BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random RB_METH_REL=expand ./rescue_band_harness eq 10000 37
           BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random RB_METH_REL=expand RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 38
           BWA3_RESCUE_BAND_COST=100000000 RB_SCORING=random ./rescue_band_harness eq 70000 39
+          RB_SINGLE=1 ./rescue_band_harness eq 30000 40
+          BWA3_RESCUE_BAND_COST=1 RB_SINGLE=1 ./rescue_band_harness eq 30000 41
           EOF
           # Without the full kernel sweep, each run keeps its configuration and
           # seed and takes a fifth of its jobs, at least two batches, or three

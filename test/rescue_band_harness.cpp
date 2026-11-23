@@ -6,8 +6,8 @@
  *
  * time runs the default scoring's eager 8-bit pipeline only (kswv getScores8 plus the band), so it
  * refuses the eq-only knobs that would change the job mix, the scoring or the plan (RB_16BIT,
- * RB_METH, RB_METH_REL, RB_SCORING, RB_KMAX, RB_LAZY) rather than time something other than what
- * they ask for.
+ * RB_METH, RB_METH_REL, RB_SCORING, RB_KMAX, RB_LAZY, RB_SINGLE) rather than time something other
+ * than what they ask for.
  *
  * eq: for every job, the PRODUCTION pipeline -- rescue_prune_window, RescueBandBatch::plan/commit,
  * the length sort, partition, kswv phase 0 on the non-banded pairs, run_pass0 on the banded ones,
@@ -175,6 +175,12 @@ static bool g_16 = false;   // RB_16BIT
  * score2 is RB_SCORE2_PENDING (te2 -1); every other field must still be kswv's, and the score2
  * production computes later must be too (run_eq). */
 static bool g_lazy = false;
+/* RB_SINGLE (aarch64 only, where RB_SINGLE routing is compiled): plan with one-band routing
+ * (RescueBandBatch::set_single, outside --meth, as mem_sam_pe_batch_pre sets it from
+ * rescue_band_single_on) and offer every 8-bit FULL window to plan_full before commit, as
+ * mem_matesw_batch_pre does. The run fails unless both a declined hull and a FULL window took it.
+ * A build without RB_SINGLE prints SKIP and exits 0 when RB_SINGLE is set. */
+static bool g_single = false;
 static int rnd(int n) { return n <= 1 ? 0 : (int)(rng() % (uint64_t)n); }
 static int rndr(int a, int b) { return a + rnd(b - a + 1); }
 static double unif() { return (rng() >> 11) * (1.0 / 9007199254740992.0); }
@@ -690,6 +696,7 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
 {
     long mism = 0, n = 0, npass = 0, nfull = 0, nb1 = 0, nb2 = 0, nb2_long = 0, nband = 0, scal_mm = 0, te2_diff = 0, npend = 0;
     long nlazy_s2_ok = 0, npend_ins0 = 0;   // RB_LAZY batches lazy score2 may run in; score2 left pending at o_ins 0
+    long nsingle_dec = 0, nsingle_full = 0;   // RB_SINGLE: one-band parents (declined hulls, FULL windows)
     long nbatch = 0, nvalid = 0, nbandable = 0, np1able = 0, ntrunc = 0, nk[rescue_prune_scratch_kmax + 1] = {0}, n12_band = 0, nmeth[4] = {0};
     long nview = 0, view_mm = 0, r2 = 0, ccap = 0, nrel_b2 = 0, nrel_view = 0, nmeth_klong_b2 = 0, nrel_klong_view = 0;
     std::unique_ptr<rescue_prune_scratch> sscratch(new rescue_prune_scratch());
@@ -734,8 +741,14 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
             /* As mem_pe_lazy_on; RescueBandBatch::plan itself keeps an insertion gap open of 0 eager
              * (rb_lazy_s2_ok), which npend_ins0 checks. */
             rescue_band_batch().set_lazy(g_lazy && !meth);
+#if RB_SINGLE
+            rescue_band_batch().set_single(g_single && !meth);
+#endif
         }
         nlazy_s2_ok += g_lazy && !meth && !g_16 && rescue_band_enabled() && rb_lazy_s2_ok(pp.o_ins);
+#if RB_SINGLE
+        const uint64_t sd0 = rescue_band_batch().stats().single_dec, sf0 = rescue_band_batch().stats().single_full;
+#endif
         nbatch++; nvalid += pp.valid; nbandable += band; np1able += p1_any;
         if (pp.valid) nk[pp.K]++;
         /* This batch's jobs: a mate too long for the 8-bit kernels at this a is cut to a random
@@ -843,6 +856,9 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
             } else {
                 nfull++;
                 wlen[t] = len1;
+#if RB_SINGLE
+                if (band) rescue_band_batch().plan_full(pp, len1, len2, J.ref.data(), J.q.data());
+#endif
                 idx[t] = P.add(J.ref.data(), len1, J.q.data(), len2, minsc);
             }
             if (band) rescue_band_batch().commit(idx[t]);
@@ -870,6 +886,10 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
         p1_cells += rescue_band_batch().stats().p1_cells_pad - pc0;
         p1_wpad += rescue_band_batch().stats().p1_wpad - pw0;
         p0_cells += rescue_band_batch().stats().cells_pad - c00;
+#if RB_SINGLE
+        nsingle_dec += (long)(rescue_band_batch().stats().single_dec - sd0);
+        nsingle_full += (long)(rescue_band_batch().stats().single_full - sf0);
+#endif
         rescue_band_batch().reset();
         // --- compare ---
         for (int t = 0; t < m; t++) {
@@ -1050,8 +1070,18 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
     /* A requested negative control that found no job to shift tested nothing. */
     const bool control_missed = negative_control && !injected;
     if (control_missed) fprintf(stderr, "FAIL: RB_NEGATIVE_CONTROL found no job to shift\n");
+    /* RB_SINGLE must have routed parents through one band by each route: a declined hull and a FULL window. */
+    bool vacuous_single = false;
+#if RB_SINGLE
+    if (g_single) {
+        printf("  one-band: declined hulls=%ld full windows=%ld\n", nsingle_dec, nsingle_full);
+        if (nsingle_dec == 0) fprintf(stderr, "FAIL: RB_SINGLE routed no declined hull through one band\n");
+        if (nsingle_full == 0) fprintf(stderr, "FAIL: RB_SINGLE routed no FULL window through one band\n");
+        vacuous_single = nsingle_dec == 0 || nsingle_full == 0;
+    }
+#endif
     return mism || scal_mm || view_mm || vacuous || vacuous16 || vacuous_rel || ceiling_vacuous || p1_guard
-                   || g_admitted_bad || modes_missing || vacuous_signed || vacuous_k || vacuous_meth_k || vacuous_lazy || npend_ins0
+                   || g_admitted_bad || modes_missing || vacuous_signed || vacuous_k || vacuous_meth_k || vacuous_lazy || npend_ins0 || vacuous_single
                    || control_missed
                ? 1 : 0;
 }
@@ -1158,6 +1188,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s eq <ngen> <seed> [dumps...] | time <reps> <stride> <dumps...>\n", argv[0]);
         return 2;
     }
+#if !RB_SINGLE
+    /* One-band routing is not compiled here, so an RB_SINGLE run would check nothing it names. */
+    if (rescue_env_int("RB_SINGLE", 0) != 0) {
+        printf("SKIP: RB_SINGLE set, but one-band routing is compiled on aarch64 only\n");
+        return 0;
+    }
+#endif
     /* Without banding every mode compares kswv with itself (a build without a SIMD band kernel --
      * x86 below arch=avx2 -- or banding turned off in the environment). */
     if (!rescue_band_enabled()) {
@@ -1172,6 +1209,7 @@ int main(int argc, char **argv)
     const int minsc = rescue_env_int("RB_MINSC", MINSC_DEFAULT);
     g_16 = rescue_env_int("RB_16BIT", 0) != 0;
     g_lazy = rescue_env_int("RB_LAZY", 0) != 0;
+    g_single = rescue_env_int("RB_SINGLE", 0) != 0;
     g_kmax = rescue_env_int("RB_KMAX", 5);
     if (g_kmax != 0 && (g_kmax < 5 || g_kmax > rescue_prune_scratch_kmax)) {
         fprintf(stderr, "RB_KMAX: want 0 (a draw per batch) or 5 to %d\n", rescue_prune_scratch_kmax);
@@ -1230,9 +1268,10 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "time")) {
         /* run_time times the default scoring's 8-bit pipeline (getScores8, then the band); it has no
-         * 16-bit, --meth, general-scoring or lazy dispatch, so those eq knobs are refused here instead
-         * of aborting in the 8-bit saturation guard or timing the default path under another name. */
-        for (const char *knob : {"RB_16BIT", "RB_METH", "RB_METH_REL", "RB_SCORING", "RB_KMAX", "RB_LAZY"}) {
+         * 16-bit, --meth, general-scoring, lazy or one-band dispatch, so those eq knobs are refused here
+         * instead of aborting in the 8-bit saturation guard or timing the default path under another
+         * name. */
+        for (const char *knob : {"RB_16BIT", "RB_METH", "RB_METH_REL", "RB_SCORING", "RB_KMAX", "RB_LAZY", "RB_SINGLE"}) {
             const char *v = getenv(knob);
             if (v && *v && strcmp(v, "0") != 0) {
                 fprintf(stderr, "%s: eq only; time runs the default scoring's 8-bit kernels and the band\n", knob);

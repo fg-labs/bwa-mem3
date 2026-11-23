@@ -24,6 +24,7 @@
 | `BWA3_RESCUE_BAND_COST` | `auto` | `src/rescue_band.cpp` | band a pass-0 parent iff its band cells cost less than this % of the hull's; auto is 100 on aarch64 (NEON), else 60 |
 | `BWA3_RESCUE_BAND_R2` | `1` | `src/rescue_band.cpp` | run round 2 banded (0: kswv on the hull) |
 | `BWA3_RESCUE_BAND_TIGHT` | `8` | `src/rescue_band.cpp` | threshold offset of the tight top band (0: off) |
+| `BWA3_RESCUE_BAND_SINGLE` | `1` | `src/rescue_band.cpp` | aarch64: run a declined hull or an N-free FULL window as one band on the band kernel (0: kswv) |
 | `BWA3_RESCUE_LAZY` | `1` | `src/bwamem_pair.cpp` | lazy score2: band at the ungapped floor, score2 where emit reads it (0: off) |
 | `BWA3_RESCUE_LAZY_INLINE` | `1` | `src/bwamem_pair.cpp` | lazy score2: compute a pending score2 where emit first reads it (0: snapshot the pair and redo it at the end of the chunk) |
 | `BWA3_RESCUE_LAZY_SCALAR` | `8` | `src/bwamem_pair.cpp` | lazy score2, redo path: a flush of fewer pending jobs than this scores each with the scalar kernel instead of one kswv lane group (0: always kswv) |

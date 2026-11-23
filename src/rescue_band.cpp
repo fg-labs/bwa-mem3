@@ -143,6 +143,19 @@ bool rescue_band_pass0_on()
 {
     return rescue_band_enabled() && rb_cost_pct() > 0;
 }
+/* One-band routing (BWA3_RESCUE_BAND_SINGLE, NEON only): a hull parent the plan declines (cost gate,
+ * component cap, no component) and an N-free FULL window run as ONE band holding every cell of
+ * their rows instead of going to kswv. A band of every row x every live diagonal holds every cell of
+ * the plain DP of those rows, so it is that DP, final in round 1 (T1 = minsc); on NEON a band cell
+ * costs no more than a kswv hull cell (see the cost gate above). Off on x86, where a kswv cell is
+ * cheaper than a band cell at the AVX-512BW tier. The caller enables it per run (set_single). */
+#if RB_SINGLE
+bool rescue_band_single_on()   // RB_SINGLE implies aarch64, where the NEON kernel is always built
+{
+    static const bool on = rescue_env_on("BWA3_RESCUE_BAND_SINGLE");
+    return on;
+}
+#endif
 static const int RB_OVH = 8;          // per-row fixed cost of a band lane, in cell units
 static const int RB_COMP_CAP = 64;    // more components than this: keep the hull (kswv)
 
@@ -253,6 +266,9 @@ struct rb_global_stats {
     std::atomic<uint64_t> parents{0}, bands1{0}, bands2{0}, r2_band{0}, r2_kswv{0}, single{0};
     std::atomic<uint64_t> cells_req{0}, cells_pad{0}, hull_cells{0}, groups{0}, planned_no{0}, comp_cap{0}, tight{0}, lazy{0};
     std::atomic<uint64_t> p1_band{0}, p1_kswv{0}, p1_guard{0}, p1_cells_pad{0}, p1_wpad{0}, groups512{0};
+#if RB_SINGLE
+    std::atomic<uint64_t> single_dec{0}, single_full{0};
+#endif
     ~rb_global_stats()
     {
         if (!rb_stats_on()) return;
@@ -260,7 +276,11 @@ struct rb_global_stats {
                         "bands_r1=%llu single_band=%llu round2_banded=%llu round2_kswv=%llu bands_r2=%llu "
                         "groups=%llu cells_req=%llu cells_padded=%llu hull_cells_replaced=%llu "
                         "pass1_banded=%llu pass1_kswv=%llu pass1_guard_fallback=%llu pass1_cells_padded=%llu "
-                        "pass1_width_pad=%llu lazy_floor_planned=%llu groups512=%llu\n",
+                        "pass1_width_pad=%llu lazy_floor_planned=%llu groups512=%llu"
+#if RB_SINGLE
+                        " single_declined=%llu single_full=%llu"
+#endif
+                        "\n",
                 (unsigned long long)parents, (unsigned long long)tight, (unsigned long long)planned_no,
                 (unsigned long long)comp_cap, (unsigned long long)bands1, (unsigned long long)single,
                 (unsigned long long)r2_band, (unsigned long long)r2_kswv, (unsigned long long)bands2,
@@ -268,7 +288,11 @@ struct rb_global_stats {
                 (unsigned long long)cells_pad, (unsigned long long)hull_cells,
                 (unsigned long long)p1_band, (unsigned long long)p1_kswv, (unsigned long long)p1_guard,
                 (unsigned long long)p1_cells_pad, (unsigned long long)p1_wpad, (unsigned long long)lazy,
-                (unsigned long long)groups512);
+                (unsigned long long)groups512
+#if RB_SINGLE
+                , (unsigned long long)single_dec, (unsigned long long)single_full
+#endif
+                );
     }
 };
 rb_global_stats g_rb_stats;
@@ -748,6 +772,14 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
     }
     if (!ok) {
         bands_.resize(b0);
+#if RB_SINGLE
+        /* One-band routing: a parent declined past the hard checks above runs its hull as one band. */
+        if (single_ && v.off == quanta && H > 0) {
+            push_single(H, quanta, minsc);
+            stats_.single_dec++;
+            return true;
+        }
+#endif
     } else {
         parent_rec r;
         r.b0 = (int32_t)b0; r.nb = (int32_t)(c0 - b0);
@@ -758,6 +790,48 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
     }
     return ok;
 }
+
+#if RB_SINGLE
+void RescueBandBatch::push_single(int H, int quanta, int minsc)
+{
+    rb_band b;
+    b.r0 = 0; b.r1 = H - 1;
+    b.dlo = -(quanta - 1); b.dhi = H - 1;
+    b.ub = 0;
+    parent_rec r;
+    r.b0 = (int32_t)bands_.size(); r.nb = 1;
+    r.c0 = r.b0 + 1; r.nc = 0;
+    r.T1 = minsc; r.minsc = minsc; r.lazy = 0;
+    bands_.push_back(b);
+    pending_ = (int)recs_.size();
+    recs_.push_back(r);
+}
+
+bool RescueBandBatch::plan_full(const rescue_prune_params &pp, int len1, int len2, const uint8_t *t,
+                                const uint8_t *q)
+{
+    pending_ = -1;
+    const int minsc = pp.minsc;
+    if (!single_ || !pp.valid || !sc_ok_ || minsc > 255 || len1 <= 0 || rb_cost_pct() == 0) return false;
+    /* The band (len1 + quanta - 1 diagonals) must fit rb_qe_scan's query-end encoding (k = chunk * 255
+     * + off - 1, one byte each, so k <= RB_QE_MAX_W - 1): a wider one would wrap the chunk byte and
+     * misplace qe. Pruned windows never come near it (WCAP rows plus QCAP query bases, both in
+     * rescue_prune.h), but a FULL window has any height. */
+    if ((long) len1 + kswv_query_quantum8(len2) - 1 > RB_QE_MAX_W) return false;
+    /* A window taller than RB_FULL_MAX_ROWS stays on kswv: its int16 end row and score2 zone can
+     * wrap there, and the band must report what kswv reports. */
+    if (len1 > RB_FULL_MAX_ROWS) return false;
+    xassert(sc_.same_costs(pp), "band plan: the filter's scoring is not the batch's");
+    /* The band kernel holds no N (the filter's FULL also covers windows with one). */
+    uint8_t orv = 0;
+    for (int k = 0; k < len1; k++) orv |= t[k];
+    for (int k = 0; k < len2; k++) orv |= q[k];
+    if (orv & 0xFC) return false;
+    push_single(len1, kswv_query_quantum8(len2), minsc);
+    stats_.single_full++;
+    return true;
+}
+#endif
 
 void RescueBandBatch::commit(int regid)
 {
@@ -793,6 +867,9 @@ void RescueBandBatch::reset()
         g_rb_stats.p1_guard += stats_.p1_guard;
         g_rb_stats.p1_cells_pad += stats_.p1_cells_pad; g_rb_stats.p1_wpad += stats_.p1_wpad;
         g_rb_stats.groups512 += stats_.groups512;
+#if RB_SINGLE
+        g_rb_stats.single_dec += stats_.single_dec; g_rb_stats.single_full += stats_.single_full;
+#endif
         stats_ = rescue_band_stats();
     }
     /* regid2parent_ entries are rewritten by commit() for every regid of the next batch. */

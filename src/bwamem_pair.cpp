@@ -3222,7 +3222,14 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
     /* Lazy score2 (RescueBandBatch::set_lazy) only between mem_pe_lazy_begin and
      * mem_pe_lazy_flush, which only worker_sam calls; any other caller gets eager score2. */
     const bool lazy_s2 = g_pe_lazy.armed;
-    if (band_parents) matesw_band(mmc, tid).set_scoring(run.band_sc);
+    if (band_parents) {
+        RescueBandBatch &band = matesw_band(mmc, tid);
+        band.set_scoring(run.band_sc);
+#if RB_SINGLE
+        /* One-band routing (rescue_band_single_on, NEON only): plain runs only. */
+        band.set_single(rescue_band_single_on() && !opt->meth_mode);
+#endif
+    }
     const int run_max_hits = run.max_hits;
 
     /* D3 (--meth): score the ORIGINAL (unconverted) mate bases, exactly as
@@ -3424,6 +3431,11 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                     band.set_lazy(lazy_s2);
                     band.plan(view, pp, (int)(re - rb), l_ms, hb, he, ref, oq.data());
                 }
+#if RB_SINGLE
+                /* One-band routing of an 8-bit FULL window without N (plan_full declines anything else). */
+                if (kind == RESCUE_PRUNE_FULL && (xtra & KSW_XBYTE) && reuse < 0 && band_parents)
+                    matesw_band(mmc, tid).plan_full(pp, (int)(re - rb), l_ms, ref, oq.data());
+#endif
                 if (g_rescue_prune_stats.on) t_rescue_prune_stats.ns_filter += rescue_now_ns() - tf0;
                 if (g_rescue_prune_stats.on) {
                     t_rescue_prune_stats.jobs++;
