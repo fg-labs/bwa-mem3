@@ -689,8 +689,10 @@ fields; `k` and the read id share one word, `k_rid`, read with `smem_k()` and
 `smem_rid()` and written with `smem_k_rid()` (k in the low 40 bits: no BWT
 `load_index` accepts has more rows; the read id in the 24 above it). The `info`
 field is gone: bwa-mem3's seeding keeps its unique-match SA tag in `l`, which
-nothing reads after seeding. `fmi_seed_sa_prefetch` reads only `k_rid` and `s`,
-so a consumer sets those and may leave `l` 0. Its link symbol is now
+after seeding only the aligner's own SA-resolution path reads (it writes a tagged
+match's coordinate without walking to a sampled row); an `l` without the tag is
+ignored. `fmi_seed_sa_prefetch` reads only `k_rid` and `s`, so a consumer sets
+those and may leave `l` 0. Its link symbol is now
 `fmi_seed_sa_prefetch_v3` (the header maps the name), so a consumer built
 against a version 2 header fails to link rather than reading 48-byte records as
 32-byte ones; rebuild it against this header. Alignment output is unchanged by

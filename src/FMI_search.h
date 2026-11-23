@@ -808,13 +808,18 @@ class FMI_search: public indexEle
     /* trust_s1_tag: smemArray comes from bwa-mem3's seeding path
      * (mem_collect_smem), so an s == 1 SMEM carrying the lockstep driver's
      * text-position tag in l is written from it without an LF walk
-     * (ls_s1_sa_tag, above); used only at drop_sentinel_offset 0.
+     * (ls_s1_sa_tag, above). At drop_sentinel_offset 1 a tag is used
+     * only where it equals what the walk reports (compat_tag_floor).
      * External callers (the fmi_seed_sa_prefetch facade) leave it false. */
     void get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
                                  int64_t *coordCountArray, int64_t count,
                                  const int32_t max_occ, int tid, int64_t &id_,
                                  int drop_sentinel_offset = 0,
                                  bool trust_s1_tag = false);
+    /* The least tag get_sa_entries_prefetch writes as is at drop_sentinel_offset 1,
+     * from the first max_samples row samples (tsa_vmin under --low-memory); see
+     * FMI_search.cpp. compat_tag_floor caches it at 2^20; public for the tests. */
+    int64_t compat_tag_floor_scan(int64_t max_samples) const;
     /* One read's SMEMs a[0..n), sorted by (m, n) as mem_collect_smem sorts
      * them: an untagged s == 1 SMEM that lies inside a tagged one gives it the
      * same tag (ls_s1_sa_tag, above), so get_sa_entries_prefetch
@@ -870,6 +875,12 @@ class FMI_search: public indexEle
 private:
         char file_name[PATH_MAX];
         int64_t count[5];
+        /* compat_tag_floor (FMI_search.cpp): the cached least SA tag written as is at
+         * drop_sentinel_offset 1, on every layout (the text-sampled one's is tsa_vmin,
+         * below); -1 until the first call works it out, -2 while one does. Kept here,
+         * not beside tsa_vmin: moving it shifts the offsets of the hot members after it. */
+        int64_t sa_tag_floor_cache;
+        int64_t compat_tag_floor();
         uint32_t *sa_ls_word;
         uint64_t *sa_hi;      /* packed SA-sample high parts; see sa_hi_size_bytes() */
         int sa_hi_log2;

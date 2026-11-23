@@ -42,13 +42,16 @@ cp "$KS_DEDUP_PHIX_FA" "$W/phix.fa" || fail "copy reference"
     || fail "generate duplicate fixture" # dup-rich (4800 pairs)
 "$HERE/../fixtures/make_dedup_reads.sh" "$W/phix.fa" "$W/uniq" 4800 1 \
     || fail "generate unique fixture" # low-dup  (4800 pairs)
-# By default a unique SMEM whose text position seeding already knows (an SA tag)
-# has its coordinate written without a walk and stays out of the (k,s) table, and
-# on phix that is nearly every SMEM, so the two phix fixtures make no (k,s) copy
-# in the default mode (the dup fixture's repeats are also collapsed upstream by
-# --dedup-reads). rep.fa adds two copies of phix bases 1001-3000 as extra
-# contigs, so reads from that stretch have 3-row SMEMs, which carry no tag: the
-# default mode's (k,s) copies are made on this fixture.
+# A unique SMEM whose text position seeding already knows (an SA tag) has its
+# coordinate written without a walk and stays out of the (k,s) table. Under
+# --compat=bwa-mem2 that holds for every tag at or above the least SA value of a
+# sampled row (below it the walk could reach the sentinel row first, which compat
+# reports as 0, so such a tag is walked). On phix that is nearly every SMEM in
+# both modes, so the two phix fixtures make almost no (k,s) copy (the dup
+# fixture's repeats are also collapsed upstream by --dedup-reads).
+# rep.fa adds two copies of phix bases 1001-3000 as extra contigs, so reads from
+# that stretch have 3-row SMEMs, which carry no tag: the (k,s) copies are made on
+# this fixture, in both modes.
 awk '/^>/ { next } { s = s $0 }
     END {
         r = substr(s, 1001, 2000)
@@ -72,8 +75,10 @@ run() { # run <tag> <mode-env> <threads> <prefix> [mem option]
         || fail "$tag: mem run failed"
     [[ -s "$W/$tag.sam" ]] || fail "$tag: empty output"
 }
-# Each comparison runs by default and under --compat=bwa-mem2, which does not use
-# the SA tags, so there every SMEM goes through the (k,s) table.
+# Each comparison runs by default and under --compat=bwa-mem2, where a walk that
+# reaches the sentinel row reports 0 and an SA tag is used only from that least
+# sampled SA value up (a tagged SMEM below it is walked and goes through the
+# (k,s) table).
 for compat in default bwa-mem2; do
     opt=()
     pre=""
@@ -116,8 +121,9 @@ ok "record-count sanity ($n records)"
 # call, where the table can pair only SMEMs of the same read, and the default
 # resolves many reads per call. Both see the same SMEMs (T must be equal); only the
 # table pairing SMEMs of different reads can raise P, so the cross-read run must
-# copy more coordinates from the table. The default mode is checked on rep,
-# --compat=bwa-mem2 on uniq and rep. Capture the pipeline status: under
+# copy more coordinates from the table. Both modes are checked on rep. uniq is
+# not: its SMEMs are nearly all tagged in both modes, so its table pairs nothing
+# across reads. Capture the pipeline status: under
 # `set -e`+`pipefail` a bare assignment would abort on the nonzero `mem` exit
 # before the guard can fail().
 ks_stats() { # ks_stats <prefix> <per-read 0|1> [mem option] -> prints "T D P"
@@ -129,7 +135,7 @@ ks_stats() { # ks_stats <prefix> <per-read 0|1> [mem option] -> prints "T D P"
     out=$(grep 'ks-dedup-stats' <<< "$out") || fail "no ks-dedup-stats line ($1, per-read $2)"
     echo "$(sed -n 's/.*total_pos=\([0-9]*\).*/\1/p' <<< "$out") $(sed -n 's/.*distinct_pos=\([0-9]*\).*/\1/p' <<< "$out") $(sed -n 's/.*table_pos=\([0-9]*\).*/\1/p' <<< "$out")"
 }
-for leg in "rep default" "uniq bwa-mem2" "rep bwa-mem2"; do
+for leg in "rep default" "rep bwa-mem2"; do
     read -r p compat <<< "$leg"
     opt=()
     [[ $compat == default ]] || opt=(--compat="$compat")

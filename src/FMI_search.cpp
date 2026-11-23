@@ -650,6 +650,7 @@ FMI_search::FMI_search(const char *fname)
     tsa_shm = false;
     tsa_vmin = 0;
     for (int c = 0; c < 7; c++) tsa_vmin_all[c] = 0;
+    sa_tag_floor_cache = -1;
     tsa_rank_dir = NULL;
     tsa_val = NULL;
     tsa_n = 0;
@@ -1275,6 +1276,7 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
         fprintf(stderr, "ERROR! load_index_from_shm called with NULL base\n");
         exit(EXIT_FAILURE);
     }
+    sa_tag_floor_cache = -1;   /* compat_tag_floor: a new index */
     /* The layout is chosen before the attach (set_compact_occ, set_low_memory;
      * load_index sets the segment's when it prefers the staged one), never
      * switched here. */
@@ -1405,6 +1407,7 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
                 exit(EXIT_FAILURE);
             }
         tsa_vmin = tsa_vmin_all[sa_compx];
+        sa_tag_floor_cache = -1;   /* compat_tag_floor reads tsa_vmin */
         tsa_shm = true;
         tsa_on = true;
         tsa_check_sentinel();
@@ -1618,6 +1621,7 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
      * wrong table */
     xassert((!cp_pair || cp_compact) && (!tsa_want || cp_pair),
             "load_index: the paired counts or the text-sampled SA without the compact layout");
+    sa_tag_floor_cache = -1;   /* compat_tag_floor: a new index */
     /* Try the staged shm segment first. On hit, both the FMI internals
      * (cp_occ / sa_*) and the BNS+PAC are attached as views into the
      * mapping; the segment lifetime belongs to the shm-loading process.
@@ -5630,6 +5634,7 @@ int64_t FMI_search::tsa_build(int nthreads)
         });
     }
     tsa_vmin = tsa_vmin_all[sa_compx];
+    sa_tag_floor_cache = -1;   /* compat_tag_floor reads tsa_vmin */
     tsa_on = true;
     return tsa_n;
 }
@@ -6039,6 +6044,7 @@ void FMI_search::tsa_load(int fd, int64_t n_marked, uint64_t payload, int nthrea
     }
     close(fd);
     tsa_vmin = tsa_vmin_all[sa_compx];
+    sa_tag_floor_cache = -1;   /* compat_tag_floor reads tsa_vmin */
     tsa_on = true;
     tsa_check_sentinel();
     char path[PATH_MAX];
@@ -6531,6 +6537,66 @@ static struct KsDedupStatsDumper {
     }
 } g_ksdedup_stats_dumper;
 
+/* The least SA tag coordinate q that get_sa_entries_prefetch may write as is at
+ * drop_sentinel_offset 1 (--compat=bwa-mem2), where a walk that reaches the sentinel
+ * row reports 0. A walk from the row of text position q visits the rows of q, q - 1,
+ * ..., and stops at the first sampled one, so it reaches the sentinel row (text
+ * position 0) unsampled only if no row of a position in [1, q] is sampled. Any
+ * sampled row with SA value v >= 1 therefore makes every q >= v safe: the walk stops
+ * at a sampled row of a position in [v, q] and reports q, the tag's value; a tag
+ * below the floor is walked as before. 0 when the sentinel row is itself sampled (no
+ * walk ever reports 0 in place of its offset).
+ *
+ * The text-sampled --low-memory layout already holds the exact floor: tsa_vmin, the
+ * least SA value of a row sample at this index's stride, below which its own compat
+ * rule reports 0 (call_one_step_walk, tsa_resolve_batch_t), so a tag q >= tsa_vmin is
+ * what its walk reports. The row-sampled layouts take v from the first max_samples
+ * samples (rows 0, 1 << sa_compx, ...); a prefix can only give a v at or above the
+ * least over all samples, which is still safe. compat_tag_floor scans 2^20 (a few
+ * hundred bases into the text on chr21, a few thousand on hg38). INT64_MAX (no tag is
+ * used) without samples to read. Public for the sentinel parity test, which checks
+ * the prefix scan at small max_samples. */
+int64_t FMI_search::compat_tag_floor_scan(int64_t max_samples) const
+{
+#if SA_COMPRESSION
+    if (tsa_on) return tsa_vmin;
+    if (sa_ls_word == NULL) return INT64_MAX;
+    if ((sentinel_index & sa_compx_mask) == 0) return 0;
+    const int64_t n_samples = (reference_seq_len >> sa_compx) + 1;
+    const int64_t n_scan = n_samples < max_samples ? n_samples : max_samples;
+    int64_t f = INT64_MAX;
+    for (int64_t i = 0; i < n_scan; i++) {
+        const int64_t v = sa_sample_value(i << sa_compx);
+        if (v >= 1 && v < f) f = v;
+    }
+    return f;
+#else
+    (void)max_samples;
+    return INT64_MAX;
+#endif
+}
+
+/* compat_tag_floor_scan(2^20), worked out once per index and cached in
+ * sa_tag_floor_cache (-1: not yet, -2: a thread is scanning). The first caller claims
+ * the scan; a call that finds it claimed uses no tag (INT64_MAX: every tagged SMEM is
+ * walked, the pre-tag behaviour and always correct) rather than wait or scan again.
+ * The cache is cleared wherever the floor's inputs are set after construction:
+ * load_index, load_index_from_shm and tsa_vmin's three assignments. Clearing races
+ * with no reader: an index is loaded before any thread resolves against it. */
+int64_t FMI_search::compat_tag_floor()
+{
+    int64_t f = __atomic_load_n(&sa_tag_floor_cache, __ATOMIC_ACQUIRE);
+    if (f >= 0) return f;
+    if (f == -2) return INT64_MAX;
+    int64_t expect = -1;
+    if (!__atomic_compare_exchange_n(&sa_tag_floor_cache, &expect, (int64_t)-2, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expect >= 0 ? expect : INT64_MAX;
+    f = compat_tag_floor_scan((int64_t)1 << 20);
+    __atomic_store_n(&sa_tag_floor_cache, f, __ATOMIC_RELEASE);
+    return f;
+}
+
 template <int PL>
 void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
                                          int64_t *coordCountArray, int64_t count,
@@ -6642,11 +6708,15 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
      * parity tests check l >= 0 on the untagged output of every producer
      * (getSMEMsOnePosOneThread and its lockstep driver, and both
      * bwtSeedStrategyAllPosOneThread drivers). The tag holds the
-     * exact SA value, so it is used only at drop_sentinel_offset 0: under
-     * --compat=bwa-mem2 a walk that reaches the sentinel row reports 0, and
-     * how far a walk goes before it meets a sampled row is not bounded (the SA
-     * is sampled by row). */
-    const bool use_tag = trust_s1_tag && drop_sentinel_offset == 0;
+     * exact SA value. Under --compat=bwa-mem2 (drop_sentinel_offset 1) a walk
+     * that reaches the sentinel row reports 0, so there a tag is used only
+     * from tag_floor up, where the walk is known to stop at a sampled row first
+     * (compat_tag_floor); a tagged SMEM below it is staged and walked. */
+    const int64_t tag_floor = (trust_s1_tag && drop_sentinel_offset) ? compat_tag_floor() : 0;
+    const bool use_tag = trust_s1_tag && tag_floor != INT64_MAX;
+    auto tag_ok = [&](const SMEM &sm) -> bool {
+        return use_tag && ls_s1_tagged(sm) && ls_s1_sa_coord(sm) >= tag_floor;
+    };
     /* Grow-only (like the pos_ar scratch): only indices [0, id) are written
      * before they are read, so a plain resize every call would re-zero the tail
      * and thrash the allocator for no benefit. Keep the high-water capacity. */
@@ -6679,7 +6749,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
             const int64_t sk = smem_k(&smem);   // the row; rid shares its word
             if (smem.s < 0) smem.s = 0;   // clamp negative/empty interval (see mem_lim loop)
             const int64_t run_base = totalCoordCount;
-            if (use_tag && ls_s1_tagged(smem)) {
+            if (tag_ok(smem)) {
                 coordArray[run_base] = ls_s1_sa_coord(smem);
                 *coordCountArray += 1;
                 totalCoordCount += 1;
@@ -6730,7 +6800,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
              * SMEM of the same (k, 1) gets the same coordinate whether it
              * copies a tagged SMEM's slot (as it did while tagged SMEMs were
              * in the table) or is walked as the first of its (k, s). */
-            if (use_tag && ls_s1_tagged(smem)) {
+            if (tag_ok(smem)) {
                 coordArray[run_base] = ls_s1_sa_coord(smem);
                 *coordCountArray += 1;
                 totalCoordCount  += 1;

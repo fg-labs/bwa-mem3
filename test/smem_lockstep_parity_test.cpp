@@ -284,6 +284,27 @@ static const uint64_t S1_TAG = SMEM_SA_TAG;
 static bool s1_tagged(const SMEM &a) { return smem_sa_tag(a) != 0; }
 static int64_t s1_coord(const SMEM &a) { return ls_s1_sa_coord(a); }
 
+/* The least tag get_sa_entries_prefetch may write as is under a dropped sentinel
+ * offset (--compat=bwa-mem2): a walk from the row of text position q stops at a
+ * sampled row before the sentinel row whenever some sampled row holds an SA value
+ * in [1, q]. So: 0 when the sentinel row is itself sampled, else the least SA value
+ * >= 1 of any sampled row. This restates the production rule (FMI_search::
+ * compat_tag_floor_scan) over every sample, read through get_sa_entry_compressed,
+ * which for a sampled row reads the same sample arrays; it is not an independent
+ * oracle. Production scans only the first 2^20 samples, all of them on the phiX
+ * fixture, so the two agree here; sa_lookup_sentinel_parity_test checks the scan
+ * itself (Witness 5) and the tags it admits against the walk (Witness 4). */
+static int64_t compat_floor_oracle(FMI_search *fmi)
+{
+    if ((fmi->sentinel_index & fmi->sa_compx_mask) == 0) return 0;
+    int64_t f = INT64_MAX;
+    for (int64_t r = 0; r < fmi->reference_seq_len; r += fmi->sa_compx_mask + 1) {
+        const int64_t v = fmi->get_sa_entry_compressed(r);
+        if (v >= 1 && v < f) f = v;
+    }
+    return f;
+}
+
 /* A tagged SMEM's coordinate holds its read bases in `text` (the index's text:
  * forward reference + reverse complement): s == 1, the coordinate in range, and
  * read[m..n] equal to text[coord..] except where the text is not A/C/G/T (a
@@ -336,16 +357,19 @@ struct KsDedupModeGuard {
  *      position walked), in the plain and the dedup staging paths, at
  *      max_occ 500 (the default) and 2 (so the sampled step, s / max_occ, of
  *      the SMEMs staged around the tagged ones is exercised, on extra
- *      untagged SMEMs with s >= 2 * max_occ), and must ignore the tag under a
- *      dropped sentinel offset (--compat=bwa-mem2); fails on a count or a
- *      coordinate that differs, and unless some tagged SMEM's walk reaches the
- *      sentinel row there (its dropped-offset coordinate differs from its
- *      tag), so that leg cannot pass vacuously;
+ *      untagged SMEMs with s >= 2 * max_occ), and under a dropped sentinel
+ *      offset (--compat=bwa-mem2) too, where a tag is used only from the
+ *      compat floor up; fails on a count or a coordinate that differs, and
+ *      unless some tagged SMEM's walk reaches the sentinel row there (its
+ *      dropped-offset coordinate differs from its tag), so that leg cannot
+ *      pass vacuously;
  *   3. a planted tag (see the block): every tagged SMEM in turn gets a tag one
  *      base off, staged with an untagged SMEM and as a duplicate of itself, so
  *      both staging paths see it; fails unless the trusted tag is used at
- *      drop 0 (as representative and as duplicate) and the LF walk otherwise,
- *      and unless some planted SMEM's drop-1 walk differs from its tag.
+ *      drop 0 (as representative and as duplicate) and at drop 1 from the
+ *      compat floor up (compat_floor_oracle), and the LF walk otherwise, and
+ *      unless some planted SMEM's drop-1 walk differs from its tag and some
+ *      planted tag is used at drop 1.
  * Oracles 1 and 2 agree with production by construction on real tags, so only
  * Oracle 3 fails when the tag is not read.
  * The SMEMs are made as mem_collect_smem makes them: round 1 (the lockstep SMEM
@@ -548,7 +572,9 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
      * get_sa_entries_prefetch, sa_in_prev), so these legs do not reach the
      * (k, s) table's duplicate path (sa_resolve_parity_test covers that).
      * Expected, per staging path and sentinel mode:
-     *   - trusted at drop 0: both planted slots hold the planted coordinate;
+     *   - trusted at drop 0, or trusted at drop 1 with the planted coordinate
+     *     at or above the compat floor (compat_floor_oracle): both planted
+     *     slots hold the planted coordinate;
      *   - otherwise: the LF walk, taken from a reference call on the unplanted
      *     SMEM alone (dedup off, untrusted, same drop). At drop 1 a walk that
      *     meets the sentinel row reports 0, not the real coordinate, so the
@@ -560,13 +586,13 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
      * Where an untagged SMEM shares the planted one's (k, s) (the same read
      * bases in another read, left untagged by containment), it is also staged
      * first, as the twin: it is walked, and the planted SMEM after it holds
-     * the planted coordinate whenever the tag is trusted, under dedup too (a
+     * the planted coordinate whenever the tag is used, under dedup too (a
      * trusted tag is never copied: were it, it would take the twin's walk and
      * the planted coordinate would be lost). Untrusted, the planted SMEM lies
      * inside the twin and copies the twin's walk, under off and on alike.
      * Then the reverse order, {planted, twin}: the twin lies inside the
      * planted SMEM, so both staging passes copy its coordinate from the
-     * planted SMEM's slot. Trusted at drop 0 that slot holds the planted
+     * planted SMEM's slot. Where the tag is used that slot holds the planted
      * coordinate, so the twin must hold it too; with dedup off this is the
      * plain staging pass's copy made observable (a walk would give the real
      * coordinate). Otherwise both hold the LF walk. Staged with the real tag
@@ -580,7 +606,12 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
             fmi->get_sa_entries_prefetch(&c, out, &cnt, 1, 500, 0, id, drop, false);
             return cnt;
         };
-        int64_t planted = 0, n_drop_differs = 0, n_twin = 0, n_rev_plain = 0;
+        int64_t planted = 0, n_drop_differs = 0, n_twin = 0, n_rev_plain = 0, n_drop_used = 0;
+        const int64_t floor1 = compat_floor_oracle(fmi);
+        /* The planted tag is used at drop 0, and at drop 1 from the compat floor up. */
+        auto used = [&](bool trust, int drop, int64_t fake) {
+            return trust && (drop == 0 || fake >= floor1);
+        };
         for (int64_t i = 0; i < n; i++) {
             const SMEM &a0 = smems[(size_t)i];
             if (!(a0.s == 1 && s1_tagged(a0))) continue;
@@ -642,7 +673,8 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                         ks_dedup_configure(mode);
                         fmi->get_sa_entries_prefetch(stage, coord.data(), &cnt, 3, 500, 0, id,
                                                      drop, trust);
-                        const int64_t want = (trust && drop == 0) ? fake : walk[drop];
+                        const int64_t want = used(trust, drop, fake) ? fake : walk[drop];
+                        n_drop_used += drop == 1 && used(trust, drop, fake) && mode[1] == 'f';
                         bool ok = cnt == no + 2 && coord[(size_t)no] == want &&
                                   coord[(size_t)no + 1] == want;
                         for (int64_t j = 0; ok && j < no; j++)
@@ -667,7 +699,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                         ks_dedup_configure(mode);
                         fmi->get_sa_entries_prefetch(pair, pc, &pcnt, 2, 500, 0, pid, drop, trust);
                         const bool dedup_on = mode[1] == 'n';
-                        const int64_t pwant = (trust && drop == 0) ? fake : walk[drop];
+                        const int64_t pwant = used(trust, drop, fake) ? fake : walk[drop];
                         if (pcnt != 2 || pc[0] != walk[drop] || pc[1] != pwant) {
                             fprintf(stderr, "[FAIL] %s: planted tag (rid=%u m=%u n=%u) after an "
                                     "untagged twin (rid=%u, same k and s), dedup %s, drop %d, "
@@ -712,13 +744,16 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
         /* Every tagged SMEM is planted (no cap: the expectations above hold for
          * any of them). Some must meet the sentinel row under drop 1, or the
          * reference-walk expectation went untested against a walk that differs
-         * from the tag. */
-        if (planted == 0 || n_drop_differs == 0 || n_twin == 0 || n_rev_plain == 0) {
+         * from the tag; and some planted tag must be used at drop 1, or the compat
+         * floor's "use it" side went untested. */
+        if (planted == 0 || n_drop_differs == 0 || n_twin == 0 || n_rev_plain == 0 ||
+            n_drop_used == 0) {
             fprintf(stderr, "[FAIL] %s: planted-tag check not exercised: %lld planted, %lld "
                     "whose drop-1 walk differs from the tag, %lld with an untagged twin, %lld "
-                    "twins copied from the planted tag by the plain staging pass (each must be "
-                    "> 0)\n", case_name, (long long)planted, (long long)n_drop_differs,
-                    (long long)n_twin, (long long)n_rev_plain);
+                    "twins copied from the planted tag by the plain staging pass, %lld planted "
+                    "tags used at drop 1 (each must be > 0)\n", case_name, (long long)planted,
+                    (long long)n_drop_differs, (long long)n_twin, (long long)n_rev_plain,
+                    (long long)n_drop_used);
             return false;
         }
         n_planted_twin = n_twin;

@@ -3249,11 +3249,10 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
      * writes its coordinate without an LF walk; FMI_search.cpp,
      * s1_tag_contained). Per read: each rid's run, in the (m, n) order just
      * made. Skipped when seeding cannot tag (no pac and, under --meth, no
-     * set_meth_s1_text table): nothing to pass on. Skipped too under a dropped
-     * sentinel offset (--compat=bwa-mem2), where SA resolution ignores the tags;
-     * this is the same condition mem_chain_seeds computes as sa_drop_sentinel_offset. */
-    if (fmi->s1_text_available() &&
-        !(opt->compat != NULL && opt->compat->sa_sentinel_drop_offset))
+     * set_meth_s1_text table): nothing to pass on. Done under a dropped
+     * sentinel offset (--compat=bwa-mem2) too, where SA resolution uses a tag
+     * only where it equals the walk's coordinate (FMI_search::compat_tag_floor). */
+    if (fmi->s1_text_available())
         FMI_search::s1_tag_contained_reads(matchArray, tot_smem);
 
     if (opt->smem_dedup)
