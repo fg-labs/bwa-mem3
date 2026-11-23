@@ -10,7 +10,7 @@
 #     every seed but its chain's first) is held back from the main extension
 #     batch; Pass 3, the post-extension containment purge, runs unchanged and
 #     discards most held-back seeds unextended; once it is about to keep one,
-#     the read's remaining held-back seeds are extended in one second batch
+#     the read's remaining held-back seeds are extended in a second batch
 #     first. A seed is skipped only when the purge's own test discards it, so
 #     the output is the reference path's by construction.
 #   - two-wave (BWA3_EXT_STAGED=0, the deferral the staged extension replaced):

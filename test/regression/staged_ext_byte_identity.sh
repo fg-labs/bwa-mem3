@@ -11,7 +11,22 @@
 # with nothing held back (BWA3_EXT_WAVES=0). Reads longer than 151 bp hold back
 # every seed but their chain's first; BWA3_EXT_WIDE_MINLEN=0 applies that wider
 # deferral to every read, and it must match the reference too (also with the
-# fallback pause forced, and under --meth).
+# fallback pause forced, and under --meth). The paused reads can be finished in
+# several second batches (BWA3_EXT_WAVES=n, default 3 on aarch64 and 1 elsewhere:
+# each wave but the last extends only the seed a read paused on, and only a read
+# longer than BWA3_EXT_WIDE_MINLEN takes more than one). 1, 2 and 3 waves must
+# match the reference with the wider deferral on every read (BWA3_EXT_WIDE_MINLEN=0),
+# where 3 waves must extend fewer seeds late than 1 in total, and with the default
+# length on a multi-wave fixture: 40 840 bp reads, each with three 80 bp blocks
+# substituted (test/fixtures/make_split_reads.awk, NBLK=3), whose reads pause again
+# after each partial wave, so 1, 2 and 3 waves must run increasing numbers of second
+# batches and extend decreasing numbers of seeds late, and the default run must
+# resolve its held-back seeds exactly as an explicit BWA3_EXT_WAVES=<the build's
+# default>. On the 150 bp split reads 1 and 3 waves must extend the same seeds late
+# at the default length (they finish in one wave) and fewer at length 0. Under
+# --meth, the same layout with 100 bp blocks (converted) must match the reference
+# in 1 and 3 waves, with 3 running more second batches and extending fewer seeds
+# late. The help text and performance.md must quote the defaults the runs pin.
 #
 # The staged extension's fallback pause -- a read whose Pass 3 keeps an alnreg
 # with no bounds drops to the original scan, which can read later slots, so the
@@ -44,11 +59,15 @@
 # two-wave path defers there (staged_deferred == contained_deferred > 0: on these
 # reads every repeated diagonal is a re-seeded copy inside a longer seed on it), so
 # a hash set that answers wrong either way fails. A malformed BWA3_EXT_WAVES (x, -1)
-# must be reported and keep the default, and so must a malformed
-# BWA3_EXT_WIDE_MINLEN (the same held-back count as the default on 97 bp pairs and
-# on 2-3 kb reads, where 0 and a length above the reads' each change it). Every run
-# scrubs the caller's BWA3_EXT_STAGED, BWA3_EXT_WAVES, BWA3_EXT_WIDE_MINLEN and
-# BWA3_P3_FORCE_FALLBACK before its own settings.
+# must be reported with the build's default and keep it (on the multi-wave fixture,
+# the same SAM and every staged_* counter, second batches and seeds extended late
+# included, as an explicit BWA3_EXT_WAVES=<the build's default>), and so must a malformed
+# BWA3_EXT_WIDE_MINLEN (reported with 151; the same held-back count as the default
+# on 97 bp pairs and on 2-3 kb reads, where 0 and a length above the reads' each
+# change it, and with three waves the same late count on 151 bp split reads, where 0
+# changes it; there the default must also equal one wave, which a default of 150
+# fails). Every run scrubs the caller's BWA3_EXT_STAGED, BWA3_EXT_WAVES,
+# BWA3_EXT_WIDE_MINLEN and BWA3_P3_FORCE_FALLBACK before its own settings.
 #
 # Under --meth the second batch re-derives the extension query and the seed's
 # extension score from the converted read, so staged == --keep-contained-ext also
@@ -101,14 +120,20 @@ awk -v NAME="$contig" -v SEED=7 -v NREADS=20 -v LMIN=2000 -v LMAX=3000 \
 awk -v NAME="$contig" -v SEED=11 -v NREADS=400 -v LEN=150 -v BLK=30 \
     -f "$HERE/../fixtures/make_split_reads.awk" "$W/phix.fa" > "$W/split.fq" \
     || fail "generate split-read fixture" # 400 SE reads, middle 30 bp substituted
+awk -v NAME="$contig" -v SEED=13 -v NREADS=40 -v LEN=840 -v BLK=80 -v NBLK=3 \
+    -f "$HERE/../fixtures/make_split_reads.awk" "$W/phix.fa" > "$W/waves.fq" \
+    || fail "generate multi-wave fixture" # 40 SE 840 bp reads, three 80 bp blocks substituted
+awk -v NAME="$contig" -v SEED=11 -v NREADS=400 -v LEN=151 -v BLK=30 \
+    -f "$HERE/../fixtures/make_split_reads.awk" "$W/phix.fa" > "$W/split151.fq" \
+    || fail "generate 151 bp split-read fixture" # 400 SE reads at the default length
 
 # The staged-extension knobs every run clears from the caller's environment before its own settings.
 scrub=(-u BWA3_EXT_STAGED -u BWA3_EXT_WAVES -u BWA3_EXT_WIDE_MINLEN -u BWA3_P3_FORCE_FALLBACK)
-run() { # run <tag> <threads> <input: dup|uniq|long|split|drift> <space-separated env assignments or -> [extra flags...]
+run() { # run <tag> <threads> <input: dup|uniq|long|split|split151|waves|drift> <space-separated env assignments or -> [extra flags...]
     local tag=$1 t=$2 in=$3 envs=$4
     shift 4
     local -a reads
-    if [[ $in == long || $in == split || $in == drift ]]; then
+    if [[ $in == long || $in == split || $in == split151 || $in == waves || $in == drift ]]; then
         reads=("$W/$in.fq")
     else
         reads=("$W/${in}_1.fq" "$W/${in}_2.fq")
@@ -131,17 +156,48 @@ counter() {
     [[ -n $v ]] || fail "$1: no $2 counter on the [chain-stats] line"
     echo "$v"
 }
-# A malformed BWA3_EXT_WAVES is reported and keeps the default (seeds held back);
-# it must not read as 0, which holds nothing back.
+# The build's default wave count (EXT_WAVES_DEFAULT): 3 on aarch64, 1 elsewhere.
+case $(uname -m) in
+    aarch64 | arm64) wdefault=3 ;;
+    *) wdefault=1 ;;
+esac
+# The help text and performance.md quote the defaults that the runs below pin (151 for
+# BWA3_EXT_WIDE_MINLEN, the wave count above), so a changed default fails here until
+# they are updated too.
+usage=$("$BWA_MEM3" mem 2>&1 || true)
+grep -qF "longer than 151 bp (BWA3_EXT_WIDE_MINLEN)" <<< "$usage" \
+    || fail "mem's help text does not quote the BWA3_EXT_WIDE_MINLEN default (151 bp)"
+grep -qF "on aarch64, a read longer than 151 bp in up to three batches, BWA3_EXT_WAVES" <<< "$usage" \
+    || fail "mem's help text does not quote the aarch64 BWA3_EXT_WAVES default (three batches)"
+perfdoc="$HERE/../../docs/src/whats-different/performance.md"
+grep -qF 'BWA3_EXT_WIDE_MINLEN="…" is not a non-negative integer; using 151.`' "$perfdoc" \
+    || fail "performance.md does not quote the BWA3_EXT_WIDE_MINLEN default (151)"
+# shellcheck disable=SC2016 # the backquotes are Markdown code spans in the text searched for
+grep -qF 'using 3.` on aarch64, `using 1.` on x86' "$perfdoc" \
+    || fail "performance.md does not quote the BWA3_EXT_WAVES defaults (3 on aarch64, 1 on x86)"
+# A malformed BWA3_EXT_WAVES is reported with the build's default and keeps it. On the
+# multi-wave fixture 0 holds nothing back and 1, 2 and 3 waves run different numbers of
+# second batches and extend different numbers of seeds late (pinned below), so a
+# malformed value must match an explicit BWA3_EXT_WAVES=<the build's default> on every
+# staged counter and byte for byte, not merely hold some seeds back.
+run "wexp" 1 waves "BWA3_EXT_WAVES=$wdefault"
 for bad in x -1; do
-    run "wbad$bad" 1 split "BWA3_EXT_WAVES=$bad"
-    grep -q "BWA3_EXT_WAVES=\"$bad\" is not a non-negative integer" "$W/wbad$bad.err" \
-        || fail "a malformed BWA3_EXT_WAVES ($bad) was not reported"
-    wbd=$(counter "$W/wbad$bad.err" staged_deferred)
+    run "wbad$bad" 1 waves "BWA3_EXT_WAVES=$bad"
+    grep -q "BWA3_EXT_WAVES=\"$bad\" is not a non-negative integer; using $wdefault\." "$W/wbad$bad.err" \
+        || fail "a malformed BWA3_EXT_WAVES ($bad) was not reported with the build's default ($wdefault)"
+    cmp "$W/wbad$bad.sam" "$W/wexp.sam" \
+        || fail "a malformed BWA3_EXT_WAVES ($bad) != BWA3_EXT_WAVES=$wdefault (waves)"
     wbc=$(counter "$W/wbad$bad.err" contained_deferred)
     [[ $wbc -eq 0 ]] || fail "wbad$bad: the two-wave deferral ran on a staged run (contained_deferred=$wbc)"
-    [[ $wbd -gt 0 ]] || fail "a malformed BWA3_EXT_WAVES ($bad) did not keep the default (staged_deferred=$wbd)"
-    ok "malformed BWA3_EXT_WAVES=$bad reported, default kept (staged_deferred=$wbd)"
+    wbd=$(counter "$W/wbad$bad.err" staged_deferred)
+    [[ $wbd -gt 0 ]] || fail "a malformed BWA3_EXT_WAVES ($bad) held no seed back, as 0 does (staged_deferred=$wbd)"
+    for c in deferred purged late batches full_reads hash_chains; do
+        bv=$(counter "$W/wbad$bad.err" "staged_$c")
+        ev=$(counter "$W/wexp.err" "staged_$c")
+        [[ $bv -eq $ev ]] \
+            || fail "a malformed BWA3_EXT_WAVES ($bad) did not keep the default: staged_$c=$bv, BWA3_EXT_WAVES=$wdefault gives $ev"
+    done
+    ok "malformed BWA3_EXT_WAVES=$bad reported, default kept (staged_deferred=$wbd, staged_late=$(counter "$W/wexp.err" staged_late), staged_batches=$(counter "$W/wexp.err" staged_batches))"
 done
 # A malformed BWA3_EXT_WIDE_MINLEN is reported and keeps the default length (151): on the
 # 97 bp dup-rich pairs it must not read as 0 (every read held back wider), and on the 2-3 kb
@@ -170,6 +226,30 @@ for bad in x -1; do
     done
     ok "malformed BWA3_EXT_WIDE_MINLEN=$bad reported, default kept"
 done
+# The same length keeps a read of at most that many bases to one second batch. On 151 bp
+# split reads (the default length) with three waves allowed, the default keeps them to
+# one, as an explicit single wave does, and 0 does not (fewer seeds extended late), so a
+# default of 150 or less fails here; a malformed value, which must keep the default,
+# must extend as many seeds late as the default does.
+run "mldef_s151" 1 split151 BWA3_EXT_WAVES=3
+run "mlone_s151" 1 split151 BWA3_EXT_WAVES=1
+run "mlzero_s151" 1 split151 "BWA3_EXT_WAVES=3 BWA3_EXT_WIDE_MINLEN=0"
+msl=$(counter "$W/mldef_s151.err" staged_late)
+m1l=$(counter "$W/mlone_s151.err" staged_late)
+mzl=$(counter "$W/mlzero_s151.err" staged_late)
+[[ $msl -eq $m1l ]] \
+    || fail "151 bp reads took a later wave at the default BWA3_EXT_WIDE_MINLEN (staged_late $msl, one wave $m1l)"
+[[ $mzl -lt $msl ]] \
+    || fail "BWA3_EXT_WIDE_MINLEN=0 did not let the 151 bp reads take a later wave (staged_late $mzl, default $msl)"
+for bad in x -1; do
+    run "mlbad${bad}_s151" 1 split151 "BWA3_EXT_WAVES=3 BWA3_EXT_WIDE_MINLEN=$bad"
+    grep -q "BWA3_EXT_WIDE_MINLEN=\"$bad\" is not a non-negative integer; using 151\." "$W/mlbad${bad}_s151.err" \
+        || fail "a malformed BWA3_EXT_WIDE_MINLEN ($bad) was not reported with the documented default (151)"
+    mbl=$(counter "$W/mlbad${bad}_s151.err" staged_late)
+    [[ $mbl -eq $msl ]] \
+        || fail "a malformed BWA3_EXT_WIDE_MINLEN ($bad) did not keep the 151 bp reads to one wave (staged_late=$mbl, default $msl)"
+done
+ok "151 bp reads finish in one second batch at the default and with a malformed BWA3_EXT_WIDE_MINLEN (staged_late=$msl, 0 gives $mzl)"
 # Drifting deletions: a 1 bp deletion every 60 bp moves each exact piece of a read
 # to the next diagonal, so its chain reaches 16 distinct diagonals and the
 # held-back test moves from the scan to the hash set (staged_hash_chains). These
@@ -234,6 +314,8 @@ twodef=0
 ffull=0
 fftwodef=0
 wdef=0
+wv1l=0
+wv3l=0
 for t in 1 4; do
     for p in dup uniq long split; do
         for mode in default compat; do
@@ -258,6 +340,48 @@ for t in 1 4; do
             run "ffwide_$tag" "$t" "$p" "BWA3_P3_FORCE_FALLBACK=1 BWA3_EXT_WIDE_MINLEN=0" ${flags[@]+"${flags[@]}"}
             cmp "$W/ffwide_$tag.sam" "$W/ref_$tag.sam" \
                 || fail "wider deferral with Pass 3 forced into its fallback scan != --keep-contained-ext ($tag)"
+            # Paused reads finished in 1, 2 and 3 second batches (BWA3_EXT_WAVES=n): each
+            # wave but the last extends only the seed a read paused on, so a later wave can
+            # purge deferred seeds the earlier ones did not.
+            for nw in 1 2 3; do
+                run "wv${nw}_$tag" "$t" "$p" "BWA3_EXT_WAVES=$nw BWA3_EXT_WIDE_MINLEN=0" ${flags[@]+"${flags[@]}"}
+                cmp "$W/wv${nw}_$tag.sam" "$W/ref_$tag.sam" \
+                    || fail "staged in $nw second batches (BWA3_EXT_WAVES=$nw, wider deferral) != --keep-contained-ext ($tag)"
+            done
+            wv1l=$((wv1l + $(staged "$W/wv1_$tag.err" late)))
+            wv3l=$((wv3l + $(staged "$W/wv3_$tag.err" late)))
+            run "ffwv_$tag" "$t" "$p" "BWA3_P3_FORCE_FALLBACK=1 BWA3_EXT_WAVES=3 BWA3_EXT_WIDE_MINLEN=0" ${flags[@]+"${flags[@]}"}
+            cmp "$W/ffwv_$tag.sam" "$W/ref_$tag.sam" \
+                || fail "staged in 3 second batches with Pass 3 forced into its fallback scan != --keep-contained-ext ($tag)"
+            wvs=()
+            if [[ $p == split ]]; then
+                # These 150 bp reads are no longer than the default BWA3_EXT_WIDE_MINLEN, so
+                # they finish in one wave whatever BWA3_EXT_WAVES is; only a shorter length
+                # (0, the wv legs) lets them take the later waves.
+                for nw in 1 3; do
+                    run "wvd${nw}_$tag" "$t" "$p" "BWA3_EXT_WAVES=$nw" ${flags[@]+"${flags[@]}"}
+                    cmp "$W/wvd${nw}_$tag.sam" "$W/ref_$tag.sam" \
+                        || fail "staged in $nw second batches (BWA3_EXT_WAVES=$nw) != --keep-contained-ext ($tag)"
+                done
+                wvs=(wvd1 wvd3)
+                l1=$(staged "$W/wvd1_$tag.err" late)
+                l3=$(staged "$W/wvd3_$tag.err" late)
+                lw=$(staged "$W/wv3_$tag.err" late)
+                [[ $l3 -eq $l1 ]] \
+                    || fail "wvd3_$tag: 150 bp reads took a later wave at the default BWA3_EXT_WIDE_MINLEN (staged_late $l3, one wave $l1)"
+                [[ $lw -lt $l3 ]] \
+                    || fail "wv3_$tag: BWA3_EXT_WIDE_MINLEN=0 did not let the 150 bp reads take a later wave (staged_late $lw, default length $l3)"
+            fi
+            for o in wv1 wv2 wv3 ffwv ${wvs[@]+"${wvs[@]}"}; do
+                od=$(staged "$W/${o}_$tag.err" deferred)
+                op=$(staged "$W/${o}_$tag.err" purged)
+                ol=$(staged "$W/${o}_$tag.err" late)
+                [[ $od -eq $((op + ol)) ]] || fail "${o}_$tag: held back $od != purged $op + second batch $ol"
+                oc=$(counter "$W/${o}_$tag.err" contained_deferred)
+                [[ $oc -eq 0 ]] || fail "${o}_$tag: the two-wave deferral ran on a staged run (contained_deferred=$oc)"
+            done
+            [[ $(fallback "$W/ffwv_$tag.err") -gt 0 ]] \
+                || fail "ffwv_$tag: BWA3_P3_FORCE_FALLBACK=1 sent no read to the fallback scan"
             run "ff_$tag" "$t" "$p" BWA3_P3_FORCE_FALLBACK=1 ${flags[@]+"${flags[@]}"}
             cmp "$W/ff_$tag.sam" "$W/ref_$tag.sam" \
                 || fail "staged with Pass 3 forced into its fallback scan != --keep-contained-ext ($tag)"
@@ -315,8 +439,60 @@ done
 [[ $twodef -gt 0 ]] || fail "BWA3_EXT_STAGED=0 never deferred a seed -- the two-wave legs do not exercise it"
 [[ $fftwodef -gt 0 ]] || fail "BWA3_EXT_STAGED=0 never deferred a seed under BWA3_P3_FORCE_FALLBACK=1"
 [[ $wdef -gt 0 ]] || fail "BWA3_EXT_WIDE_MINLEN=0 never held back more seeds than the default -- the wider deferral is not exercised"
+[[ $wv3l -lt $wv1l ]] || fail "BWA3_EXT_WAVES=3 extended no fewer seeds late ($wv3l) than one second batch ($wv1l) -- the later waves are not exercised"
 [[ $ffull -gt 0 ]] || fail "BWA3_P3_FORCE_FALLBACK=1 never paused a read for the fallback scan -- the fallback pause is not exercised"
 ok "staged extension exercised: staged_purged=$total staged_late=$late staged_full_reads(forced)=$ffull"
+
+# --- Several second batches at the default length. ----------------------------------
+# The waves fixture's 840 bp reads each carry three 80 bp substituted blocks, so a chain
+# holds four exact pieces whose extensions cannot cross a block. They are longer than
+# BWA3_EXT_WIDE_MINLEN, so every piece's seed but the chain's first is held back and Pass
+# 3 keeps one piece after another: a read finished in partial waves pauses again after
+# each, so 2 and 3 waves must run more second batches than 1 and 2, and each partial
+# wave lets Pass 3 purge seeds inside the piece just extended that a single second batch
+# extends, so 3 waves must extend fewer seeds late than 2, and 2 fewer than 1. The default
+# run must resolve its held-back seeds exactly as BWA3_EXT_WAVES=<the build's default>.
+mwl=(0 0 0 0)
+mwb=(0 0 0 0)
+for t in 1 4; do
+    for mode in default compat; do
+        flags=()
+        [[ $mode == compat ]] && flags=(--compat=bwa-mem2)
+        tag="waves_t${t}_${mode}"
+        run "ref_$tag" "$t" waves - ${flags[@]+"${flags[@]}"} --keep-contained-ext
+        run "def_$tag" "$t" waves - ${flags[@]+"${flags[@]}"}
+        cmp "$W/def_$tag.sam" "$W/ref_$tag.sam" || fail "staged != --keep-contained-ext ($tag)"
+        for nw in 1 2 3; do
+            run "wvd${nw}_$tag" "$t" waves "BWA3_EXT_WAVES=$nw" ${flags[@]+"${flags[@]}"}
+            cmp "$W/wvd${nw}_$tag.sam" "$W/ref_$tag.sam" \
+                || fail "staged in $nw second batches (BWA3_EXT_WAVES=$nw) != --keep-contained-ext ($tag)"
+        done
+        for o in def wvd1 wvd2 wvd3; do
+            od=$(staged "$W/${o}_$tag.err" deferred)
+            op=$(staged "$W/${o}_$tag.err" purged)
+            ol=$(staged "$W/${o}_$tag.err" late)
+            [[ $od -eq $((op + ol)) ]] || fail "${o}_$tag: held back $od != purged $op + second batch $ol"
+            oc=$(counter "$W/${o}_$tag.err" contained_deferred)
+            [[ $oc -eq 0 ]] || fail "${o}_$tag: the two-wave deferral ran on a staged run (contained_deferred=$oc)"
+        done
+        for c in deferred purged late batches; do
+            dv=$(staged "$W/def_$tag.err" "$c")
+            ev=$(staged "$W/wvd${wdefault}_$tag.err" "$c")
+            [[ $dv -eq $ev ]] \
+                || fail "def_$tag: staged_$c=$dv, but BWA3_EXT_WAVES=$wdefault (this build's default) gives $ev"
+        done
+        for nw in 1 2 3; do
+            mwl[nw]=$((mwl[nw] + $(staged "$W/wvd${nw}_$tag.err" late)))
+            mwb[nw]=$((mwb[nw] + $(staged "$W/wvd${nw}_$tag.err" batches)))
+        done
+        ok "byte-identity staged in 1, 2 and 3 second batches == --keep-contained-ext ($tag)"
+    done
+done
+[[ ${mwb[1]} -lt ${mwb[2]} && ${mwb[2]} -lt ${mwb[3]} ]] \
+    || fail "second batches run by 1, 2 and 3 waves: ${mwb[1]}, ${mwb[2]}, ${mwb[3]} -- no read paused again after a partial wave"
+[[ ${mwl[3]} -lt ${mwl[2]} && ${mwl[2]} -lt ${mwl[1]} ]] \
+    || fail "seeds extended late by 1, 2 and 3 waves: ${mwl[1]}, ${mwl[2]}, ${mwl[3]} -- the partial waves purged nothing more"
+ok "several second batches exercised: staged_batches ${mwb[1]}/${mwb[2]}/${mwb[3]}, staged_late ${mwl[1]}/${mwl[2]}/${mwl[3]} for 1/2/3 waves"
 
 # --- --meth: the second batch on converted reads. ---------------------------------
 cp "$W/phix.fa" "$W/mphix.fa" || fail "copy reference for --meth"
@@ -328,7 +504,13 @@ conv "$W/dup_1.fq" "$W/mdup_1.fq" C T
 conv "$W/dup_2.fq" "$W/mdup_2.fq" G A
 conv "$W/split.fq" "$W/msplit.fq" C T
 conv "$W/long.fq" "$W/mlong.fq" C T
-mrun() { # mrun <tag> <threads> <input: dup|long|split> <space-separated env assignments or -> [extra flags...]
+# The waves layout with 100 bp blocks: converted, three 80 bp blocks let the extensions
+# cross often enough that no read pauses twice.
+awk -v NAME="$contig" -v SEED=13 -v NREADS=40 -v LEN=900 -v BLK=100 -v NBLK=3 \
+    -f "$HERE/../fixtures/make_split_reads.awk" "$W/phix.fa" > "$W/waves100.fq" \
+    || fail "generate the --meth multi-wave fixture"
+conv "$W/waves100.fq" "$W/mwaves.fq" C T
+mrun() { # mrun <tag> <threads> <input: dup|long|split|waves> <space-separated env assignments or -> [extra flags...]
     local tag=$1 t=$2 in=$3 envs=$4
     shift 4
     local -a reads e=(BWA3_CHAIN_STATS=1)
@@ -380,3 +562,29 @@ done
 [[ $mlate -gt 0 ]] || fail "the staged extension never ran its second batch under --meth"
 [[ $mwdef -gt 0 ]] || fail "BWA3_EXT_WIDE_MINLEN=0 never held back more seeds than the default under --meth"
 ok "staged extension exercised under --meth: staged_purged=$mtotal staged_late=$mlate"
+# Several second batches under --meth, on the converted waves reads: 3 waves must run
+# more second batches than 1 (a read paused again after a partial wave) and extend fewer
+# seeds late.
+mml=(0 0 0 0)
+mmb=(0 0 0 0)
+for t in 1 4; do
+    tag="meth_waves_t$t"
+    mrun "ref_$tag" "$t" waves - --keep-contained-ext
+    for nw in 1 3; do
+        mrun "wvd${nw}_$tag" "$t" waves "BWA3_EXT_WAVES=$nw"
+        cmp "$W/wvd${nw}_$tag.sam" "$W/ref_$tag.sam" \
+            || fail "staged in $nw second batches (BWA3_EXT_WAVES=$nw) != --keep-contained-ext ($tag)"
+        od=$(staged "$W/wvd${nw}_$tag.err" deferred)
+        op=$(staged "$W/wvd${nw}_$tag.err" purged)
+        ol=$(staged "$W/wvd${nw}_$tag.err" late)
+        [[ $od -eq $((op + ol)) ]] || fail "wvd${nw}_$tag: held back $od != purged $op + second batch $ol"
+        mml[nw]=$((mml[nw] + ol))
+        mmb[nw]=$((mmb[nw] + $(staged "$W/wvd${nw}_$tag.err" batches)))
+    done
+    ok "byte-identity staged in 1 and 3 second batches == --keep-contained-ext ($tag)"
+done
+[[ ${mmb[1]} -lt ${mmb[3]} ]] \
+    || fail "under --meth 3 waves ran no more second batches (${mmb[3]}) than 1 (${mmb[1]}) -- no read paused again"
+[[ ${mml[3]} -lt ${mml[1]} ]] \
+    || fail "under --meth 3 waves extended no fewer seeds late (${mml[3]}) than 1 (${mml[1]})"
+ok "several second batches exercised under --meth: staged_batches ${mmb[1]}/${mmb[3]}, staged_late ${mml[1]}/${mml[3]} for 1/3 waves"

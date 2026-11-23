@@ -311,7 +311,8 @@ read longer than 151 bp, every seed but its chain's first, since a long read's c
 seeds on nearby diagonals that the first seed's alignment usually covers). The
 purge then runs unchanged and discards most held-back seeds without their ever being extended; when
 it is about to keep one, it pauses that read, and the read's remaining held-back seeds are extended
-in one second batch (the purge may still discard some of them). The seed set is unchanged either way
+in a second batch (the purge may still discard some of them; on aarch64 a read longer than 151 bp
+takes up to three, each but the last extending only the seed it paused on). The seed set is unchanged either way
 (the seed stays in the chain, so seed coverage and MAPQ are untouched).
 
 **Zero accuracy cost: it is byte-identical to the reference extension path on all read lengths,

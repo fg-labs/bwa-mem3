@@ -249,10 +249,11 @@ Caveats:
   it: the compat policy retains every optimization that is byte-identical by construction or
   proven inside a code-enforced envelope. The default staged extension is byte-identical by
   construction: it holds back seeds on an earlier seed's diagonal (on a read longer than 151 bp,
-  every seed but its chain's first) and extends a read's remaining
-  held-back seeds only once the post-extension containment purge is about to keep one of them (or to
-  enter its fallback scan with held-back seeds ahead), so
-  a seed is skipped only when the purge's own test discards it; the argument reads nothing of the
+  every seed but its chain's first) and extends a read's remaining held-back seeds only once the
+  post-extension containment purge is about to keep one of them (or to enter its fallback scan with
+  held-back seeds ahead; on aarch64 a read longer than 151 bp is finished in up to three such
+  batches, each but the last extending only the seed it paused on), so a seed is skipped only when
+  the purge's own test discards it; the argument reads nothing of the
   scoring. That is the design; the measurements are narrower. Against the previous default (the
   two-wave deferral), the staged extension gave identical records on chr21, E. coli and phiX
   reads on an Apple M2 Max (arm64, NEON tier, Apple clang 21.0.0), in the default mode and under
