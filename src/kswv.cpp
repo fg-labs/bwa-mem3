@@ -5099,130 +5099,151 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
      * epilogue below. */
     const bool qe_revscan = rescue_qe_revscan_enabled();
 
-    /* Per-row epilogue, shared by the one-row and two-row sweeps: close the
-     * final checkpoint block, Block I (the lagged rowMax store), Block II (gmax,
-     * te and the deferred query-end rescan) and the end-score / saturation exit
-     * update. It threads the cross-row state (pimax512, mask512, minsc_msk,
-     * gmax512, te, qe512, exit0), so it MUST run once per row in ascending row
-     * order; the DP cells read none of that state, which is what lets the
-     * two-row sweep compute both rows first and then run the two epilogues back
-     * to back, byte-identical to the one-row loop. EPI_HBASE + j * SIMD_WIDTH8
+    /* Per-row epilogue, shared by the one-row and two-row sweeps, in two parts.
+     * KSWV512_U8_EPI_FOLD closes the final checkpoint block, runs Block I (the
+     * lagged rowMax store), Block II (gmax, te) and the end-score / saturation
+     * exit update, and returns the lanes the row improved (EPI_ACT). It threads
+     * the cross-row state (pimax512, mask512, minsc_msk, gmax512, te, exit0),
+     * so it MUST run once per row in ascending row order; the DP cells read none
+     * of that state, which is what lets the two-row sweep compute both rows
+     * first and then fold them back to back, byte-identical to the one-row loop.
+     * KSWV512_U8_EPI_QE, the deferred query-end rescan, reads none of the folded
+     * state either and writes only qe512, so the two-row sweep runs it after both
+     * folds (see there). EPI_HBASE + j * SIMD_WIDTH8
      * holds the row's H at column j (H1 + SIMD_WIDTH8 for the one-row sweep and
      * a pair's row i+1, H0 for a pair's row i). The caller tests exit0. Besides its
  * arguments it reads and writes the enclosing kernel's per-batch state by name
  * (ncol, nblocks, h_zero, pimax512, mask512, minsc_msk, minsc512, gmax512, real_msk,
  * te512, te512_, qe512, exit0, rowMax, colIdx8, endsc512, cmax512, sft512,
  * zero512 and the Sgn template parameter). */
-#define KSWV512_U8_EPILOGUE(EPI_ROW, EPI_IMAX, EPI_BLOCKMAX, EPI_HBASE)         \
-    {                                                                           \
-        const int __row = (EPI_ROW);                                            \
-        __m512i __imax = (EPI_IMAX);                                            \
-        uint8_t *const __bmax = (EPI_BLOCKMAX);                                 \
-        const uint8_t *const __hbase = (EPI_HBASE);                             \
-        const __m512i __i512 = _mm512_set1_epi16(__row);                        \
-        /* Close the final (possibly partial) block; see kswv_neon_u8_impl. */  \
+#define KSWV512_U8_EPI_FOLD(EPI_ROW, EPI_IMAX, EPI_BLOCKMAX, EPI_ACT)       \
+    {                                                                       \
+        const int __row = (EPI_ROW);                                        \
+        __m512i __imax = (EPI_IMAX);                                        \
+        uint8_t *const __bmax = (EPI_BLOCKMAX);                             \
+        const __m512i __i512 = _mm512_set1_epi16(__row);                    \
+        /* Close the final (possibly partial) block; see kswv_neon_u8_impl. */ \
         _mm512_store_si512((__m512i *)(__bmax + ((ncol - 1) / QE_BLK) * SIMD_WIDTH8), \
-                           __imax);                                             \
-        /* Sgn: the row max back to the unsigned domain; the rescan compares    \
-         * against imax_h. */                                                   \
-        const __m512i imax_h = __imax;                                          \
-        if (Sgn) __imax = _mm512_xor_si512(__imax, h_zero);                     \
-                                                                                \
-        /* Block I */                                                           \
-        if (__row > 0)                                                          \
-        {                                                                       \
-            __mmask64 msk64 = _mm512_cmpgt_epu8_mask(__imax, pimax512);         \
-            msk64 |= mask512;                                                   \
-            pimax512 = _mm512_mask_blend_epi8(msk64, pimax512, zero512);        \
-            pimax512 = _mm512_mask_blend_epi8(minsc_msk, zero512, pimax512);    \
-            pimax512 = _mm512_mask_blend_epi8(exit0, zero512, pimax512);        \
-                                                                                \
+                           __imax);                                         \
+        /* Sgn: the row max back to the unsigned domain; the rescan          \
+         * (KSWV512_U8_EPI_QE) compares against the raw EPI_IMAX. */         \
+        if (Sgn) __imax = _mm512_xor_si512(__imax, h_zero);                 \
+                                                                            \
+        /* Block I */                                                       \
+        if (__row > 0)                                                      \
+        {                                                                   \
+            __mmask64 msk64 = _mm512_cmpgt_epu8_mask(__imax, pimax512);     \
+            msk64 |= mask512;                                               \
+            pimax512 = _mm512_mask_blend_epi8(msk64, pimax512, zero512);    \
+            pimax512 = _mm512_mask_blend_epi8(minsc_msk, zero512, pimax512); \
+            pimax512 = _mm512_mask_blend_epi8(exit0, zero512, pimax512);    \
+                                                                            \
             _mm512_store_si512((__m512i *) (rowMax + (__row-1)*SIMD_WIDTH8), pimax512); \
-            mask512 = ~msk64;                                                   \
-        }                                                                       \
-        pimax512 = __imax;                                                      \
-        minsc_msk = _mm512_cmpge_epu8_mask(__imax, minsc512);                   \
-        minsc_msk &= minsc_msk_a;                                               \
-                                                                                \
-        /* Block II: gmax, te */                                                \
-        __mmask64 cmp0 = _mm512_cmpgt_epu8_mask(__imax, gmax512);               \
-        cmp0 &= exit0 & real_msk;                                               \
-        gmax512 = _mm512_mask_blend_epi8(cmp0, gmax512, __imax);                \
-        te512 = _mm512_mask_blend_epi16((__mmask32)cmp0, te512, __i512);        \
+            mask512 = ~msk64;                                               \
+        }                                                                   \
+        pimax512 = __imax;                                                  \
+        minsc_msk = _mm512_cmpge_epu8_mask(__imax, minsc512);               \
+        minsc_msk &= minsc_msk_a;                                           \
+                                                                            \
+        /* Block II: gmax, te */                                            \
+        __mmask64 cmp0 = _mm512_cmpgt_epu8_mask(__imax, gmax512);           \
+        cmp0 &= exit0 & real_msk;                                           \
+        gmax512 = _mm512_mask_blend_epi8(cmp0, gmax512, __imax);            \
+        te512 = _mm512_mask_blend_epi16((__mmask32)cmp0, te512, __i512);    \
         te512_ = _mm512_mask_blend_epi16((__mmask32) (cmp0 >> SIMD_WIDTH16), te512_, __i512); \
-        /* Deferred query-end recovery over the QE_BLK checkpoints; see         \
-         * kswv_neon_u8_impl for the derivation. `found` and the per-block      \
-         * masks are k-regs here, so a block that holds no active lane's max    \
-         * costs one compare, one kandn and one kor. */                         \
-        if (cmp0 && qe_revscan)                                                 \
-        {                                                                       \
-            /* Backward column rescan (BWA3_RESCUE_QE_REVSCAN; see the note     \
-             * above rescue_qe_revscan_enabled). Inside a block the columns are  \
-             * scanned last to first with a compare masked by `newly` and a      \
+        (EPI_ACT) = cmp0;                                                   \
+        cmp0 = _mm512_cmpge_epu8_mask(gmax512, endsc512);                   \
+        cmp0 &= endsc_msk_a;                                                \
+                                                                            \
+        __m512i left512 = _mm512_adds_epu8(gmax512, sft512);                \
+        __mmask64 cmp2 = _mm512_cmpge_epu8_mask(left512, cmax512);          \
+                                                                            \
+        exit0 = (~(cmp0 | cmp2)) & exit0;                                   \
+    }
+
+    /* The deferred query-end rescan of one row for the lanes in EPI_NEED, which
+     * must be lanes the row improved (its EPI_ACT from KSWV512_U8_EPI_FOLD): reads
+     * the row's checkpoints EPI_BLOCKMAX, its H at EPI_HBASE and its raw (Sgn:
+     * signed-domain) row max EPI_IMAX, and blends qe512 for those lanes. */
+#define KSWV512_U8_EPI_QE(EPI_IMAX, EPI_BLOCKMAX, EPI_HBASE, EPI_NEED)      \
+    {                                                                       \
+        const __m512i imax_h = (EPI_IMAX);                                  \
+        const uint8_t *const __bmax = (EPI_BLOCKMAX);                       \
+        const uint8_t *const __hbase = (EPI_HBASE);                         \
+        const __mmask64 __need = (EPI_NEED);                                \
+        /* Deferred query-end recovery over the QE_BLK checkpoints; see     \
+         * kswv_neon_u8_impl for the derivation. `found` and the per-block  \
+         * masks are k-regs here, so a block that holds no active lane's max \
+         * costs one compare, one kandn and one kor. */                     \
+        if (__need && qe_revscan)                                           \
+        {                                                                   \
+            /* Backward column rescan (BWA3_RESCUE_QE_REVSCAN; see the note \
+             * above rescue_qe_revscan_enabled). Inside a block the columns are \
+             * scanned last to first with a compare masked by `newly` and a \
              * merge-masked load of the column index: the last write leaves each \
              * such lane at its FIRST column holding the max, the forward scan's \
-             * first hit, without its `got` mask. */                             \
-            __m512i iqe512 = _mm512_set1_epi8(-1);                              \
-            __mmask64 foundBlk = 0;                                             \
-            const uint8_t *colIdx = this->colIdx8;                              \
-            const int nblocks = (ncol + QE_BLK - 1) / QE_BLK;                   \
-            for (int b = 0; b < nblocks; b++) {                                 \
-                __mmask64 reached = _mm512_cmpeq_epu8_mask(                     \
+             * first hit, without its `got` mask. */                        \
+            __m512i iqe512 = _mm512_set1_epi8(-1);                          \
+            __mmask64 foundBlk = 0;                                         \
+            const uint8_t *colIdx = this->colIdx8;                          \
+            const int nblocks = (ncol + QE_BLK - 1) / QE_BLK;               \
+            for (int b = 0; b < nblocks; b++) {                             \
+                __mmask64 reached = _mm512_cmpeq_epu8_mask(                 \
                     _mm512_load_si512((__m512i *)(__bmax + b * SIMD_WIDTH8)), imax_h); \
-                __mmask64 newly = reached & ~foundBlk & cmp0;                   \
-                foundBlk |= reached;                                            \
-                if (newly) {                                                    \
-                    const int j0 = b * QE_BLK;                                  \
+                __mmask64 newly = reached & ~foundBlk & __need;             \
+                foundBlk |= reached;                                        \
+                if (newly) {                                                \
+                    const int j0 = b * QE_BLK;                              \
                     const int j1 = (j0 + QE_BLK < ncol) ? (j0 + QE_BLK) : ncol; \
-                    for (int j2 = j1 - 1; j2 >= j0; j2--) {                     \
+                    for (int j2 = j1 - 1; j2 >= j0; j2--) {                 \
                         const __mmask64 eq = _mm512_mask_cmpeq_epu8_mask(newly, \
                             _mm512_load_si512((__m512i *)(__hbase + j2 * SIMD_WIDTH8)), \
-                            imax_h);                                            \
-                        iqe512 = _mm512_mask_loadu_epi8(iqe512, eq,             \
-                            (const void *)(colIdx + j2 * SIMD_WIDTH8));          \
-                    }                                                           \
-                }                                                               \
-                if ((foundBlk & cmp0) == cmp0) break;                           \
-            }                                                                   \
-            qe512 = _mm512_mask_blend_epi8(cmp0, qe512, iqe512);                \
-        }                                                                       \
-        else if (cmp0)                                                          \
-        {                                                                       \
-            __m512i iqe512 = _mm512_set1_epi8(-1);                              \
-            __mmask64 foundBlk = 0;                                             \
-            const uint8_t *colIdx = this->colIdx8;                              \
-            const int nblocks = (ncol + QE_BLK - 1) / QE_BLK;                   \
-            for (int b = 0; b < nblocks; b++) {                                 \
-                __mmask64 reached = _mm512_cmpeq_epu8_mask(                     \
+                            imax_h);                                        \
+                        iqe512 = _mm512_mask_loadu_epi8(iqe512, eq,         \
+                            (const void *)(colIdx + j2 * SIMD_WIDTH8));     \
+                    }                                                       \
+                }                                                           \
+                if ((foundBlk & __need) == __need) break;                   \
+            }                                                               \
+            qe512 = _mm512_mask_blend_epi8(__need, qe512, iqe512);          \
+        }                                                                   \
+        else if (__need)                                                    \
+        {                                                                   \
+            __m512i iqe512 = _mm512_set1_epi8(-1);                          \
+            __mmask64 foundBlk = 0;                                         \
+            const uint8_t *colIdx = this->colIdx8;                          \
+            const int nblocks = (ncol + QE_BLK - 1) / QE_BLK;               \
+            for (int b = 0; b < nblocks; b++) {                             \
+                __mmask64 reached = _mm512_cmpeq_epu8_mask(                 \
                     _mm512_load_si512((__m512i *)(__bmax + b * SIMD_WIDTH8)), imax_h); \
-                __mmask64 newly = reached & ~foundBlk & cmp0;                   \
-                foundBlk |= reached;                                            \
-                if (newly) {                                                    \
-                    const int j0 = b * QE_BLK;                                  \
+                __mmask64 newly = reached & ~foundBlk & __need;             \
+                foundBlk |= reached;                                        \
+                if (newly) {                                                \
+                    const int j0 = b * QE_BLK;                              \
                     const int j1 = (j0 + QE_BLK < ncol) ? (j0 + QE_BLK) : ncol; \
-                    __mmask64 got = 0;                                          \
-                    for (int j2 = j0; j2 < j1; j2++) {                          \
-                        __mmask64 eq = _mm512_cmpeq_epu8_mask(                  \
+                    __mmask64 got = 0;                                      \
+                    for (int j2 = j0; j2 < j1; j2++) {                      \
+                        __mmask64 eq = _mm512_cmpeq_epu8_mask(              \
                             _mm512_load_si512((__m512i *)(__hbase + j2 * SIMD_WIDTH8)), \
-                            imax_h) & newly;                                    \
-                        iqe512 = _mm512_mask_blend_epi8(                        \
-                            eq & ~got, iqe512,                                  \
+                            imax_h) & newly;                                \
+                        iqe512 = _mm512_mask_blend_epi8(                    \
+                            eq & ~got, iqe512,                              \
                             _mm512_loadu_si512((const __m512i *)(colIdx + j2 * SIMD_WIDTH8))); \
-                        got |= eq;                                              \
-                    }                                                           \
-                }                                                               \
-                if ((foundBlk & cmp0) == cmp0) break;                           \
-            }                                                                   \
-            qe512 = _mm512_mask_blend_epi8(cmp0, qe512, iqe512);                \
-        }                                                                       \
-                                                                                \
-        cmp0 = _mm512_cmpge_epu8_mask(gmax512, endsc512);                       \
-        cmp0 &= endsc_msk_a;                                                    \
-                                                                                \
-        __m512i left512 = _mm512_adds_epu8(gmax512, sft512);                    \
-        __mmask64 cmp2 = _mm512_cmpge_epu8_mask(left512, cmax512);              \
-                                                                                \
-        exit0 = (~(cmp0 | cmp2)) & exit0;                                       \
+                        got |= eq;                                          \
+                    }                                                       \
+                }                                                           \
+                if ((foundBlk & __need) == __need) break;                   \
+            }                                                               \
+            qe512 = _mm512_mask_blend_epi8(__need, qe512, iqe512);          \
+        }                                                                   \
+    }
+    /* The whole epilogue of one row: fold, then its qe for every lane it
+     * improved. */
+#define KSWV512_U8_EPILOGUE(EPI_ROW, EPI_IMAX, EPI_BLOCKMAX, EPI_HBASE)     \
+    {                                                                       \
+        __mmask64 __act;                                                    \
+        KSWV512_U8_EPI_FOLD(EPI_ROW, EPI_IMAX, EPI_BLOCKMAX, __act)         \
+        KSWV512_U8_EPI_QE(EPI_IMAX, EPI_BLOCKMAX, EPI_HBASE, __act)         \
     }
 
     int i, limit = nrow;
@@ -5291,11 +5312,25 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
             for (; j < ncol; j++)         KSWV_AVX512_U8_CELL_PAIR_FS(true, true, false)
 #undef KSWV_AVX512_U8_CELL_PAIR_FS
 
-            /* Row epilogues in row order: an exit at row i must stop before
-             * row i+1's, as in the one-row loop. */
-            KSWV512_U8_EPILOGUE(i, imax0, blockMax, H0)
-            if (exit0 == 0) { limit = i; i += 1; break; }
-            KSWV512_U8_EPILOGUE(i + 1, imax1, blockMax1, H1 + SIMD_WIDTH8)
+            /* Row folds in row order: an exit at row i must stop before row
+             * i+1's, as in the one-row loop. qe is read only at a lane's last
+             * improving row, so row i's column is rescanned only for the lanes
+             * row i+1 does not improve again (imp_r0 & ~imp_r1; row i+1's fold
+             * already excludes a lane row i stopped): for the others row i+1's
+             * column replaces it in qe512, as it did when both rows were
+             * rescanned. Row i's rescan reads only its own checkpoints
+             * (blockMax), its H (in place in H0, restored only after) and imax0,
+             * none of which row i+1's fold touches. On an exit after row i, row
+             * i+1 never folds, so row i is rescanned for every lane it improved. */
+            __mmask64 imp_r0, imp_r1;
+            KSWV512_U8_EPI_FOLD(i, imax0, blockMax, imp_r0)
+            if (exit0 == 0) {
+                KSWV512_U8_EPI_QE(imax0, blockMax, H0, imp_r0)
+                limit = i; i += 1; break;
+            }
+            KSWV512_U8_EPI_FOLD(i + 1, imax1, blockMax1, imp_r1)
+            KSWV512_U8_EPI_QE(imax0, blockMax, H0, imp_r0 & ~imp_r1)
+            KSWV512_U8_EPI_QE(imax1, blockMax1, H1 + SIMD_WIDTH8, imp_r1)
             if (exit0 == 0) { limit = i + 1; i += 2; break; }
             /* Restore the column -1 boundary the in-place store clobbered (H0[0]
              * held row i's column 0); after the swap this buffer is H1, then H0
@@ -5416,6 +5451,8 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
         i += 1;
     } // for nrow
 #undef KSWV512_U8_EPILOGUE
+#undef KSWV512_U8_EPI_FOLD
+#undef KSWV512_U8_EPI_QE
 
     pimax512 = _mm512_mask_blend_epi8(mask512, pimax512, zero512);
     pimax512 = _mm512_mask_blend_epi8(minsc_msk, zero512, pimax512);
