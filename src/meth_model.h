@@ -58,6 +58,14 @@ void meth_model_fill_mats(mem_opt_t *o);
 void meth_label_cpg(uint8_t *win, int64_t len, int64_t rb, int rid,
                     const bntseq_t *bns, const uint8_t *pac);
 
+/* Test hook: meth_label_cpg's labeller over one run w[0, n) of window codes,
+ * with the plain frame bases pb before and nb after it (-1 for none), by path
+ * 0 (scalar), 1 (as dispatched) or 2 (the vector form with the C carried
+ * across blocks dropped, a sabotage control). Returns 0, or -1 when path 2
+ * has no vector form on this host; path 1 returns 1 when the dispatch ran the
+ * vector form and 0 when it ran the scalar one. */
+int meth_label_run_test(uint8_t *w, int64_t n, int pb, int nb, int path);
+
 /* Map C5 -> C and G6 -> G in place, for a consumer that needs plain codes. */
 void meth_unlabel(uint8_t *win, int64_t len);
 
