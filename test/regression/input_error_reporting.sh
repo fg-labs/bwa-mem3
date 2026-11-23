@@ -8,19 +8,26 @@
 # the slice. A malformed record there does not exit at once: the reader
 # records the error and returns no reads, which looks exactly like a clean end
 # of input unless the held error is replayed. The oracle is pinned, not a
-# second binary: apart from the first leg, the same script passes against a
-# build without the read-ahead.
+# second binary: messages and exit statuses that do not depend on the
+# read-ahead. The legs that check that it ran need it, and its `-v 4` lines:
+# every `engaged ... yes` leg (a local file, a pair, stdin, a gzip file, a
+# BGZF file with and without BWA_MEM3_BGZF_THREADS=2, process substitution,
+# FIFOs whose writers start late), the `[0000] bgzf_threads:` checks (which
+# also need a build that prints that line), and the `read_ahead_ran` checks
+# on the truncated gzip and BGZF legs. Every other leg passes against a build
+# without the read-ahead too.
 #
 #   - the read-ahead runs (its `-v 4` line) for a local file, a gzip and a
-#     BGZF file, stdin, process substitution and named FIFOs whose writers
+#     BGZF file (serial and with decode workers, whose start its `-v 4` line
+#     reports), stdin, process substitution and named FIFOs whose writers
 #     start late, and not for a `<cmd` input or under --legacy-reader, so the
 #     legs below exercise it; the process-substitution and FIFO runs give the
 #     plain files' records;
 #   - a malformed record in the first slice (single-end at -t 1 and -t 4,
 #     record 0 or, with -C and comments, record 5; paired-end with the bad
 #     record first in either file; on stdin; while draining the 2nd file
-#     after an empty 1st file), and a gzip or BGZF input truncated mid-way:
-#     exit 1 with the reader's
+#     after an empty 1st file), and a gzip or BGZF input truncated mid-way
+#     (BGZF read serially and by decode workers): exit 1 with the reader's
 #     error as the last stderr line, the SAM header on stdout and no
 #     alignment records -- never an empty run that exits 0;
 #   - a malformed record in a later batch (-K): exit 1, error last;
@@ -194,6 +201,11 @@ tail -n 40 "$W/good.fq" > "$W/blk2.fq"
     bgzf_block "$W/empty.fq"
 } > "$W/good.bgzf.fq.gz" || fail "write the BGZF fixture"
 gzip -dc "$W/good.bgzf.fq.gz" | cmp -s - "$W/good.fq" || fail "the BGZF fixture does not decode to the reads"
+{
+    bgzf_block "$W/mate.fq"
+    bgzf_block "$W/empty.fq"
+} > "$W/mate.bgzf.fq.gz" || fail "write the mate BGZF fixture"
+gzip -dc "$W/mate.bgzf.fq.gz" | cmp -s - "$W/mate.fq" || fail "the mate BGZF fixture does not decode to the reads"
 bsz=$(wc -c < "$W/good.bgzf.fq.gz")
 head -c $((bsz / 2)) "$W/good.bgzf.fq.gz" > "$W/trunc.bgzf.fq.gz"
 
@@ -284,6 +296,58 @@ engaged "no read-ahead for a <cmd R2" no "$R" "$W/good.fq" '<cat "$INPUT_ERR_GOO
 engaged "no read-ahead under --legacy-reader" no --legacy-reader "$R" "$W/good.fq"
 engaged "read-ahead runs for a gzip file" yes "$R" "$W/good.fq.gz"
 engaged "read-ahead runs for a BGZF file" yes "$R" "$W/good.bgzf.fq.gz"
+grep -qxF '[0000] bgzf_threads: 0 decode workers started' "$W/err.txt" \
+    || fail "BGZF file: decode workers started at the default -t"
+# The read-ahead thread opens the inputs, so it starts the decode workers too.
+BWA_MEM3_BGZF_THREADS=2 engaged "read-ahead runs for a BGZF file with decode workers" yes "$R" "$W/good.bgzf.fq.gz"
+grep -qxF '[0000] bgzf_threads: 2 decode workers started' "$W/err.txt" \
+    || fail "BGZF file with BWA_MEM3_BGZF_THREADS=2: the decode workers did not start"
+# -1 keeps input decoding serial, including an explicit worker override. At
+# the same -t and -K, both serial and worker modes must give the plain records.
+for end in se pe; do
+    plain=("$W/good.fq")
+    bgzf=("$W/good.bgzf.fq.gz")
+    if [[ $end == pe ]]; then
+        plain+=("$W/mate.fq")
+        bgzf+=("$W/mate.bgzf.fq.gz")
+    fi
+    BWA_MEM3_BGZF_THREADS=0 "$BWA_MEM3" mem -t 32 -K 2000 "$R" "${plain[@]}" \
+        > "$W/bgzf-$end-plain.out" 2> "$W/bgzf-$end-plain.err" || fail "BGZF $end: plain control failed"
+    grep -v '^@PG' "$W/bgzf-$end-plain.out" > "$W/bgzf-$end-plain.sam" || fail "BGZF $end: no plain output"
+    records=20
+    [[ $end != pe ]] || records=40
+    got_records=$(awk '!/^@/ { n++ } END { print n + 0 }' "$W/bgzf-$end-plain.sam")
+    [[ $got_records -eq $records ]] || fail "BGZF $end: plain control has $got_records records, expected $records"
+    for mode in serial-default serial-override parallel-default parallel-override; do
+        opts=()
+        worker_env=()
+        want=2
+        [[ $end != pe ]] || want=1
+        case "$mode" in
+            serial-*)
+                opts=(-1)
+                want=0
+                ;;
+        esac
+        case "$mode" in
+            *-override)
+                worker_env=(BWA_MEM3_BGZF_THREADS=4)
+                [[ $mode != parallel-* ]] || want=4
+                ;;
+        esac
+        label="BGZF $end $mode"
+        env -u BWA_MEM3_BGZF_THREADS ${worker_env[@]+"${worker_env[@]}"} "$BWA_MEM3" mem \
+            -v 4 -t 32 -K 2000 ${opts[@]+"${opts[@]}"} "$R" "${bgzf[@]}" \
+            > "$W/bgzf-$end-$mode.out" 2> "$W/bgzf-$end-$mode.err" || fail "$label: mem failed"
+        workers="$want"
+        [[ $end != pe ]] || workers="$want and $want"
+        grep -qxF "[0000] bgzf_threads: $workers decode workers started" "$W/bgzf-$end-$mode.err" \
+            || fail "$label: unexpected BGZF worker count (expected $workers)"
+        grep -v '^@PG' "$W/bgzf-$end-$mode.out" > "$W/bgzf-$end-$mode.sam" || fail "$label: no output"
+        cmp -s "$W/bgzf-$end-plain.sam" "$W/bgzf-$end-$mode.sam" || fail "$label: records differ from plain input"
+        ok "$label: $workers workers and plain-input records"
+    done
+done
 
 # Process substitution (/dev/fd pipes) and named FIFOs whose writers start
 # late are local paths, so the read-ahead opens and reads them while the
@@ -331,16 +395,19 @@ expect "malformed first record, PE R2" 1 "$E2" fatal -- "$R" "$W/good.fq" "$W/ba
 expect "malformed R2 while draining after an empty R1" 1 "$ED" fatal -- "$R" "$W/empty.fq" "$W/bad_first.fq"
 expect "malformed first record, stdin" 1 "$E1" fatal -- "$R" - < "$W/bad_first.fq"
 # The truncated compressed inputs run at -v 4, so each shows in the same run
-# that the read-ahead read it: the error is held back and replayed, not printed
-# by a read on the pipeline.
+# that the read-ahead read it (and, with BWA_MEM3_BGZF_THREADS=2, that the
+# decode workers started): the error is held back and replayed, not printed by
+# a read on the pipeline.
 read_ahead_ran() { # <label> [the -v 4 workers line]
     grep -qxF -- "$PR_LINE" "$W/err.txt" || fail "$1: the read-ahead did not run"
     [[ -z ${2:-} ]] || grep -qxF -- "$2" "$W/err.txt" || fail "$1: stderr lacks '$2'"
 }
 expect "truncated gzip input" 1 "$E1" fatal -- -v 4 "$R" "$W/trunc.fq.gz"
 read_ahead_ran "truncated gzip input"
-expect "truncated BGZF input" 1 "$E1" fatal -- -v 4 "$R" "$W/trunc.bgzf.fq.gz"
-read_ahead_ran "truncated BGZF input"
+BWA_MEM3_BGZF_THREADS=0 expect "truncated BGZF input" 1 "$E1" fatal -- -v 4 "$R" "$W/trunc.bgzf.fq.gz"
+read_ahead_ran "truncated BGZF input" '[0000] bgzf_threads: 0 decode workers started'
+BWA_MEM3_BGZF_THREADS=2 expect "truncated BGZF input, decode workers" 1 "$E1" fatal -- -v 4 "$R" "$W/trunc.bgzf.fq.gz"
+read_ahead_ran "truncated BGZF input, decode workers" '[0000] bgzf_threads: 2 decode workers started'
 # -K 1000 reads 10 records a batch, so the bad record is read in batch 3.
 expect "malformed record in a later batch (-K)" 1 "$E1" last -- -K 1000 "$R" "$W/bad_last.fq"
 expect "malformed first record, --legacy-reader" 1 "$EL" fatal -- --legacy-reader "$R" "$W/bad_first.fq"

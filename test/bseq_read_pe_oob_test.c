@@ -17,9 +17,7 @@
  * pre-fix code and passes once the capacity guard accounts for the paired write.
  *
  * Build (standalone — only the reader TUs, no bwa-mem3 link):
- *   cc -I src -fsanitize=address test/bseq_read_pe_oob_test.c \
- *      src/fast_reader_bseq.c src/fr_fastq.c src/fast_reader.c \
- *      -lz -ldeflate -o bseq_read_pe_oob_test
+ *   make bseq_read_pe_oob_test   (supplies the zlib-ng include and link flags, AddressSanitizer)
  */
 #include "bwa.h"
 #include "fast_reader.h"

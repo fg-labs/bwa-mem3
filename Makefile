@@ -721,10 +721,9 @@ CXXFLAGS+=	-g -O3 -std=gnu++14 -fpermissive $(ARCH_FLAGS) $(CODE_ALIGN_FLAGS) $(
 # keeps sanitizer builds at their -O1. To change the reader's flags, e.g. to
 # debug it at -O0, use EXTRA_CFLAGS, which comes last.
 #
-# Not every C++ build mode reaches these TUs: COVERAGE=1 leaves them
-# uninstrumented (as it always has), and EXTRA_CXXFLAGS, which carries the PGO
-# and legacy lto-build flags, is C++ only. libsais is not compiled by .c.o and
-# keeps LIBSAIS_CFLAGS.
+# COVERAGE=1 augments these flags below, as it does for the C++ TUs.
+# EXTRA_CXXFLAGS, which carries the PGO and legacy lto-build flags, is C++ only.
+# libsais is not compiled by .c.o and keeps LIBSAIS_CFLAGS.
 SRC_CFLAGS = -g -O3 $(ARCH_FLAGS) $(CODE_ALIGN_FLAGS) $(ASAN_FLAGS) $(EXTRA_CFLAGS)
 
 # CXXFLAGS used for per-tier kernel TU compilation. Must NOT contain any
@@ -776,7 +775,7 @@ else
         $(patsubst src/%.cpp,src/%.avx512bw.o,$(KERNEL_SRCS))
 endif
 
-# COVERAGE=1 augments CXXFLAGS/BASE_CXXFLAGS/LDFLAGS with --coverage and
+# COVERAGE=1 augments CXXFLAGS/BASE_CXXFLAGS/SRC_CFLAGS/LDFLAGS with --coverage and
 # overrides -O3 with $(COVERAGE_OPT). Not part of any shipped binary.
 #
 # COVERAGE_OPT defaults to -O0, so gcov line numbers correspond 1:1 with source
@@ -799,6 +798,7 @@ COVERAGE_FLAGS = $(COVERAGE_OPT) --coverage
 ifneq ($(COVERAGE),)
     CXXFLAGS      += $(COVERAGE_FLAGS)
     BASE_CXXFLAGS += $(COVERAGE_FLAGS)
+    SRC_CFLAGS    += $(COVERAGE_FLAGS)
     LDFLAGS       += --coverage
 endif
 
@@ -1464,13 +1464,15 @@ stage_prof_test: src/stage_prof.cpp src/stage_prof.h test/stage_prof_test.cpp te
 	$(CXX) -O2 -std=gnu++14 -DSTAGE_PROF=1 -Isrc src/stage_prof.cpp test/stage_prof_test.cpp -lpthread -lm -o $@
 
 # Standalone fast_reader correctness self-test (plain/gzip/multi-member/BGZF
-# round-trips). Links only zlib + libdeflate, so it needs no bwa-mem3 build.
+# round-trips, and the parallel BGZF decode against the serial one). Links only
+# zlib, libdeflate and pthreads, so it needs no bwa-mem3 build.
 # Include / link flags shared by the standalone fast_reader test binaries.
 # zlib-ng resolution matches the main build: vendored static archive by default
 # (ext/zlib-ng build dir for the generated headers, libz-ng.a for the symbols),
 # host package as the opt-out fallback.
 FAST_READER_TEST_INC = -Isrc
-FAST_READER_TEST_LIB =
+# -pthread: fast_reader.c runs the parallel BGZF decode workers.
+FAST_READER_TEST_LIB = -pthread
 ifeq ($(ZLIBNG_USE_VENDORED),1)
     FAST_READER_TEST_INC += -I$(ZLIBNG_SRC) -I$(ZLIBNG_BUILD)
     FAST_READER_TEST_ZLIBNG = $(ZLIBNG_LIB)
@@ -1486,14 +1488,16 @@ ifeq ($(UNAME_S),Darwin)
         FAST_READER_TEST_LIB += -L$(ZLIBNG_PREFIX)/lib
     endif
 endif
-fast_reader_selftest: src/fast_reader.c test/fast_reader_selftest.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP)
-	$(CC) -O2 -Wall -Wextra $(FAST_READER_TEST_INC) test/fast_reader_selftest.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+# Keep the standalone default -O2; coverage flags apply to both compilation and
+# linking in this single driver invocation. The stamp rebuilds on mode changes.
+fast_reader_selftest: src/fast_reader.c test/fast_reader_selftest.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+	$(CC) -O2 -Wall -Wextra $(if $(COVERAGE),$(COVERAGE_FLAGS)) $(FAST_READER_TEST_INC) test/fast_reader_selftest.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Differential test: fr_fastq vs kseq, byte-identical record parsing. Links only
 # zlib + zlib-ng + libdeflate (kseq.h is header-only), so it needs no bwa-mem3 build.
 # Built with $(SRC_CFLAGS), the flags the aligner's reader TUs get, so it checks
 # the parser at the shipped optimization level and ISA flags.
-fr_fastq_diff_test: src/fr_fastq.c src/fast_reader.c test/fr_fastq_diff_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+fr_fastq_diff_test: src/fr_fastq.c src/fr_fastq.h src/fast_reader.c src/fast_reader.h src/stage_prof.h src/kseq.h test/fr_fastq_diff_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
 	$(CC) $(CFLAGS) $(SRC_CFLAGS) $(CPPFLAGS) -Wall -Wextra $(FAST_READER_TEST_INC) test/fr_fastq_diff_test.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Read+parse microbenchmark: kseq vs fr_fastq on a real FASTQ (no index/align).
@@ -1501,27 +1505,42 @@ fr_fastq_diff_test: src/fr_fastq.c src/fast_reader.c test/fr_fastq_diff_test.c t
 fr_fastq_bench: src/fr_fastq.c src/fast_reader.c test/fr_fastq_bench.c $(FAST_READER_TEST_DEP)
 	$(CC) -O2 -Wall -Wextra $(FAST_READER_TEST_INC) test/fr_fastq_bench.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
+# The three bseq_read_* tests below compile their test and the reader TUs in
+# one step, where $(DEPFLAGS) -MF would keep only the last TU's dependencies.
+# Each recipe instead writes test/<target>.d first, with one -MM pass over all
+# of its sources (the `-include test/*.d` below picks it up, `clean` removes
+# it), so a change to any header they include, directly or not, rebuilds them.
+# A binary with no .d (built before this rule) is rebuilt once: BSEQ_TEST_NO_D
+# adds FORCE while test/<target>.d is missing. `clean` removes the binaries
+# with their .d.
+BSEQ_TEST_SRCS = src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c
+BSEQ_TEST_DEPS = $(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c $(BSEQ_TEST_SRCS) > test/$@.d
+BSEQ_TEST_NO_D = $(if $(wildcard test/$(1).d),,FORCE)
+
 # Regression: bseq_read_fast must not overrun its buffer in paired-end mode when
 # the initial capacity estimate is odd (a paired iteration writes two records
 # but capacity is checked once). Always built with ASan so the overflowing write
 # aborts on regression; links only the reader TUs (no bwa-mem3 build), like
 # fr_fastq_diff_test. Built and run per-row by the CI matrix (ci.yml).
-bseq_read_pe_oob_test: src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c test/bseq_read_pe_oob_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP)
-	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_pe_oob_test.c src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+bseq_read_pe_oob_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_pe_oob_test) test/bseq_read_pe_oob_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP)
+	$(BSEQ_TEST_DEPS)
+	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_pe_oob_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Coverage for bseq_read_fast's copy_comment/-C gate (bseq1_t.comment set only
 # when the caller asked AND the record had a comment), across SE/PE. The parser
 # is covered by fr_fastq_diff_test; this drives the adapter. Reader TUs only.
-bseq_read_comment_copy_test: src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c test/bseq_read_comment_copy_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP)
-	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_comment_copy_test.c src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+bseq_read_comment_copy_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_comment_copy_test) test/bseq_read_comment_copy_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP)
+	$(BSEQ_TEST_DEPS)
+	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_comment_copy_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Regression: bseq_read_fast must abort (err_fatal), not swallow a truncated
 # gzip member as clean EOF. Drives the full fast_reader -> fr_fastq ->
 # bseq_read_fast chain over a mid-member-truncated .fq.gz; the forked child must
 # die by SIGABRT rather than reach a clean n==0 EOF. Reader TUs only (no
 # bwa-mem3 build), like bseq_read_comment_copy_test. Built and run in ci.yml.
-bseq_read_truncated_gzip_test: src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c test/bseq_read_truncated_gzip_test.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP)
-	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_truncated_gzip_test.c src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+bseq_read_truncated_gzip_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_truncated_gzip_test) test/bseq_read_truncated_gzip_test.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP)
+	$(BSEQ_TEST_DEPS)
+	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_truncated_gzip_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 # kvec_alloc_fail_test -- forces the backing realloc to fail and asserts kvec.h's
 # growth macros abort loudly (SIGABRT + an out-of-memory diagnostic) instead of
 # leaking the old buffer and writing through the NULL that realloc returns.
@@ -1857,7 +1876,8 @@ $(ZLIBNG_LIB):
 	cd $(ZLIBNG_BUILD) && cmake $(ZLIBNG_CMAKE_FLAGS) .. && $(MAKE)
 
 clean: pgo-clean profile-clean lto-clean
-	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64
+	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
+	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test
 	rm -f $(LIBSAIS_OBJS) $(LIBSAIS_OBJS:.o=.d)
 	rm -f src/*.gcno src/*.gcda
 	$(MAKE) -C test clean

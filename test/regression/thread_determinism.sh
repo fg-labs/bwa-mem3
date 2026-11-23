@@ -16,11 +16,14 @@
 #     --dedup-reads on, so the duplicate-pair memo (whose representative and
 #     duplicates can land in different items) is exercised too; on and off must
 #     also agree.
+#  3. Output streaming, the read-ahead bound and parallel BGZF decode leave the
+#     output unchanged (see each block below).
 #
 # Inputs:
 #   BWA_MEM3       — path to bwa-mem3 binary
 #   CHR22_FA       — path to chr22.fa (pre-indexed with bwa-mem3 by caller)
 #   CHR22_SIM_DIR  — directory containing holodeck reads.r[12].fastq.gz
+#   python3        — optional: without it only the parallel BGZF group is skipped
 set -euo pipefail
 
 # Checked explicitly rather than with ${VAR:?}, which exits with a bare shell
@@ -31,7 +34,12 @@ for v in BWA_MEM3 CHR22_FA CHR22_SIM_DIR; do
         exit 1
     fi
 done
-
+# The pipeline settings whose defaults the checks below assume (the read-ahead
+# depth, the BGZF decode workers, streaming, and the batch and cohort-slice
+# shapes the -K legs count on) are cleared; each leg that needs one sets it.
+# shellcheck source=test/framework/pipeline_env.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../framework" && pwd)/pipeline_env.sh"
+clear_pipeline_env
 cd "$CHR22_SIM_DIR"
 "$BWA_MEM3" mem -t 1 "$CHR22_FA" \
     reads.r1.fastq.gz reads.r2.fastq.gz 2> /dev/null \
@@ -260,6 +268,77 @@ grep -q "WARNING: BWA_MEM3_READ_AHEAD='0' is not 1 or 2; ignoring it and using 2
     || fail "read-ahead: BWA_MEM3_READ_AHEAD=0 was not reported on stderr (single-end)"
 [[ $(ra_depth se.ra.bad) == 2 ]] || fail "read-ahead: BWA_MEM3_READ_AHEAD=0 did not keep depth 2 (single-end)"
 echo "PASS: BWA_MEM3_READ_AHEAD: the other setting == the default (paired, single-end, sliced cohorts); invalid values reported"
+# Parallel BGZF decode (BWA_MEM3_BGZF_THREADS): the fast reader inflates BGZF
+# blocks on worker threads and hands them out in file order. The output must
+# equal the plain-text run's: all of fk written as BGZF in 20000-byte blocks
+# (python3 writes it; the CI images have no bgzip), paired and single-end at
+# -t 3 with 0 (the serial reader), 1 and 4 workers a file, and paired at -t 17,
+# whose default gives each file a worker. Each leg runs at -v 4, which reports
+# the workers each reader started, so a reader that stayed serial cannot pass
+# for the parallel one. A value that is not digits only, from 0 to 64, is
+# reported, naming the default it keeps: 0 at -t 3, and one a file at -t 17,
+# where it starts those workers and the output is still the plain-text run's.
+if command -v python3 > /dev/null 2>&1; then
+    to_bgzf() { # <in> <out>
+        python3 - "$1" "$2" << 'PY'
+import struct, sys, zlib
+src = open(sys.argv[1], "rb").read()
+out = open(sys.argv[2], "wb")
+def block(data):
+    c = zlib.compressobj(6, zlib.DEFLATED, -15)
+    cdata = c.compress(data) + c.flush()
+    out.write(b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00BC\x02\x00"
+              + struct.pack("<H", 18 + len(cdata) + 8 - 1) + cdata
+              + struct.pack("<II", zlib.crc32(data) & 0xffffffff, len(data)))
+for i in range(0, len(src), 20000):
+    block(src[i:i + 20000])
+block(b"")
+PY
+    }
+    to_bgzf fk.r1.fq bk.r1.fq.gz
+    to_bgzf fk.r2.fq bk.r2.fq.gz
+    [[ $(gzip -dc bk.r1.fq.gz | cmp - fk.r1.fq && echo same) == same ]] || fail "BGZF fixture does not decode to fk"
+    # The -v 4 report: "<n>" (one input) or "<n> and <n>" (two).
+    bgzf_workers() { sed -n 's/^\[0000\] bgzf_threads: \(.*\) decode workers started$/\1/p' "so.$1.err"; }
+    for end in pe se; do
+        in=(bk.r1.fq.gz)
+        [[ $end == se ]] || in+=(bk.r2.fq.gz)
+        for n in 0 1 4; do
+            so "$end.bgzf.n$n" file BWA_MEM3_BGZF_THREADS="$n" -- -v 4 -t 3 "$CHR22_FA" "${in[@]}"
+            cmp -s "so.$end.t3.file.sam" "so.$end.bgzf.n$n.sam" \
+                || fail "parallel BGZF $end: BWA_MEM3_BGZF_THREADS=$n differs from the plain-text run"
+            want=$n
+            [[ $end == se ]] || want="$n and $n"
+            got=$(bgzf_workers "$end.bgzf.n$n")
+            [[ $got == "$want" ]] \
+                || fail "parallel BGZF $end: BWA_MEM3_BGZF_THREADS=$n started '$got' decode workers, expected '$want'"
+        done
+    done
+    so pe.bgzf.t17 file -- -v 4 -t 17 "$CHR22_FA" bk.r1.fq.gz bk.r2.fq.gz
+    cmp -s so.pe.t3.file.sam so.pe.bgzf.t17.sam || fail "parallel BGZF: -t 17 (default workers) differs from the plain-text run"
+    got=$(bgzf_workers pe.bgzf.t17)
+    [[ $got == "1 and 1" ]] || fail "parallel BGZF: -t 17 started '$got' decode workers, expected one a file"
+    # An invalid value keeps the default for the -t given: 0 at -t 3, the same
+    # as a value read as 0, and one worker a file at -t 17, which tells the
+    # two apart. The warning names it, the workers started match it, and the
+    # output is still the plain-text run's.
+    bad_value() { # <-t> <default a file> <value>
+        local t=$1 dflt=$2 v=$3
+        so "pe.bgzf.bad" file BWA_MEM3_BGZF_THREADS="$v" -- -v 4 -t "$t" "$CHR22_FA" bk.r1.fq.gz bk.r2.fq.gz
+        grep -q "WARNING: BWA_MEM3_BGZF_THREADS='$v' is not a number from 0 to 64; ignoring it and using $dflt" so.pe.bgzf.bad.err \
+            || fail "parallel BGZF: BWA_MEM3_BGZF_THREADS=$v at -t $t was not reported with the default it keeps ($dflt)"
+        got=$(bgzf_workers pe.bgzf.bad)
+        [[ $got == "$dflt and $dflt" ]] \
+            || fail "parallel BGZF: invalid value '$v' at -t $t started '$got' workers, expected $dflt and $dflt"
+        cmp -s so.pe.t3.file.sam so.pe.bgzf.bad.sam \
+            || fail "parallel BGZF: invalid value '$v' at -t $t differs from the plain-text run"
+    }
+    for v in -1 65 x +4 " 4" 4x; do bad_value 3 0 "$v"; done
+    for v in 65 x; do bad_value 17 1 "$v"; done
+    echo "PASS: parallel BGZF decode: 0, 1 and 4 workers and the -t 17 default == plain text (paired, single-end); invalid values reported, keeping the default (0 at -t 3, one a file at -t 17)"
+else
+    echo "SKIP: parallel BGZF decode checks (python3 is not on PATH)"
+fi
 # --bam=0 streams the LAST batch only (the one whose read hit end of input);
 # earlier batches, every batch at --bam>=1 and every batch at -t 1 are
 # written by the write step alone. The hard gate is the BAM file: streaming on

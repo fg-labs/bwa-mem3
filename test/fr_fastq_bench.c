@@ -10,8 +10,10 @@
  *
  * Build:
  *   cc -O2 -Wall -Wextra -Isrc test/fr_fastq_bench.c src/fr_fastq.c src/fast_reader.c \
- *      -lz -ldeflate -o fr_fastq_bench
+ *      -lz -ldeflate -pthread -o fr_fastq_bench
  * Run:  ./fr_fastq_bench {kseq|frfastq} reads.fq.gz [reps]
+ * FR_BENCH_THREADS=N gives the fr_* modes N BGZF decode workers
+ * (fast_reader_set_threads); unset or 0 keeps the serial reader.
  */
 #include "fast_reader.h"
 #include "fr_fastq.h"
@@ -96,6 +98,8 @@ static long run_frfastq(const char *path, long *bases, int level)
     const char *err = NULL;
     fast_reader_t *fr = fast_reader_dopen(fd, &err);
     if (!fr) { fprintf(stderr, "open fail: %s\n", err ? err : "?"); exit(2); }
+    const char *nt = getenv("FR_BENCH_THREADS");
+    if (nt && *nt) fast_reader_set_threads(fr, atoi(nt));
     fr_fastq_t *p = fr_fastq_init(fr);
     long n = 0, bp = 0;
     fr_fastq_rec_t r;

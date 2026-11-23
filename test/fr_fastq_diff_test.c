@@ -8,8 +8,7 @@
  * the same number of records (so the -2 malformed cut lines up too).
  *
  * Build (standalone — only fr_fastq + fast_reader, no bwa-mem3 link):
- *   cc -I src test/fr_fastq_diff_test.c src/fr_fastq.c src/fast_reader.c \
- *      -lz -ldeflate -o fr_fastq_diff_test
+ *   make fr_fastq_diff_test   (supplies the zlib-ng include and link flags)
  */
 #include "fast_reader.h"
 #include "fr_fastq.h"

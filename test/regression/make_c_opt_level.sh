@@ -39,6 +39,8 @@
 #   7. x86 builds (UNAME_M=x86_64) put -falign-functions=64 on the reader's C
 #      line, a C++ TU's and a per-tier kernel TU's, and CODE_ALIGN_FLAGS= (the
 #      documented off switch) removes it; arm64 builds put it on none.
+#   8. COVERAGE=1 instruments production reader C and both standalone reader
+#      compile/link recipes at COVERAGE_OPT, leaving their ordinary -O unchanged.
 #
 # Dry-run checks use `make -n -B` on objects and links, holding libraries old.
 # Native checks also compile/run the differential reader, profiling off/on:
@@ -389,6 +391,31 @@ for tuning in ARM_CPU=neoverse-n1 ARM_TUNE=neoverse-v2; do
         fi
     done
     echo "ok: differential reader flags: $LINE"
+done
+
+# COVERAGE=1 must instrument both production reader C and the standalone
+# compile-and-link recipes; the latter cannot rely on C++ or link-only flags.
+for target in fast_reader_selftest fr_fastq_diff_test src/fr_fastq.o; do
+    OBJ=$target SRC=$target KIND=reader_diff
+    if [[ $target == src/fr_fastq.o ]]; then
+        SRC=src/fr_fastq.c KIND=compile
+    fi
+    ordinary_opt=-O3
+    [[ $target == fast_reader_selftest ]] && ordinary_opt=-O2
+    check "$target, ordinary build" "$ordinary_opt" -- COVERAGE=
+    if [[ " $LINE " == *" --coverage "* ]]; then
+        echo "FAIL: $target: ordinary build unexpectedly instrumented"
+        exit 1
+    fi
+    for opt in -O0 -O1; do
+        check "$target, COVERAGE=1 COVERAGE_OPT=$opt" "$opt" -- COVERAGE=1 "COVERAGE_OPT=$opt"
+        if [[ " $LINE " != *" --coverage "* ]]; then
+            echo "FAIL: $target: --coverage missing from C compile/link invocation"
+            echo "  $LINE"
+            exit 1
+        fi
+    done
+    echo "ok: $target honors COVERAGE=1 in its C invocation"
 done
 
 # Also execute the C recipe, not just its dry-run rendering. Keep its binary

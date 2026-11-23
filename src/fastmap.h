@@ -244,4 +244,11 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
 // the teardown logic.
 void worker_free(worker_t &w, int32_t nthreads);
 
+// The default number of BGZF decode workers mem starts per input file
+// (BWA_MEM3_BGZF_THREADS overrides it): 0 up to -t 16, then -t/16 divided by
+// the number of files (`n_files`, 1 or 2), rounded up, at most 4. Pure.
+// Internal: exposed for unit tests (test/unit/test_bgzf_decode_threads.cpp),
+// not part of the libbwa API.
+int bgzf_decode_threads_default(int n_threads, int n_files);
+
 #endif

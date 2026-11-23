@@ -800,6 +800,8 @@ typedef struct {
     int         err;           /* MEM_IN_*: which step failed */
     const char *fr_err;        /* the fast reader's reason, for MEM_IN_READER1/2 */
     int         pe_ignored;    /* -p with a second file: it is ignored */
+    int         bgzf_threads;  /* BGZF decode workers a file (bgzf_decode_threads) */
+    int         bgzf_started[2];   /* workers each reader started (-v 4 report) */
 } mem_inputs_t;
 
 /* Open the query files and their readers into aux, and set MEM_F_PE for a
@@ -809,7 +811,59 @@ typedef struct {
  * caller, which prints them after the load, where main_mem always printed
  * them. The prefetch thread runs it only for local files and stdin
  * (preread_eligible), whose open neither prints nor starts a process. */
+static void mem_open_inputs_raw(mem_inputs_t *in);
+
+/* Worker threads, per input file, that inflate BGZF blocks for the fast
+ * reader (fast_reader_set_threads). Up to -t 16 the reader keeps up on one
+ * thread, so it stays serial; above that each file gets -t/16 divided by the
+ * number of files, rounded up (at least 1, since -t/16 is then at least 1),
+ * and at most 4 (on Graviton 4, 4 workers read a BGZF file as fast as the same
+ * reads as plain text). Pure, declared in fastmap.h for its unit test. */
+int bgzf_decode_threads_default(int n_threads, int n_files)
+{
+    if (n_threads <= 16 || n_files < 1) return 0;
+    const int dflt = (n_threads / 16 + n_files - 1) / n_files;
+    return dflt > 4 ? 4 : dflt;   /* 4 workers reach plain-text read speed */
+}
+
+/* bgzf_decode_threads_default, unless BWA_MEM3_BGZF_THREADS=N sets the
+ * per-file count instead (0 keeps the serial reader): digits only, from 0 to
+ * FAST_READER_MAX_THREADS (bwa3_env_int_strict); any other value is reported
+ * on stderr and the default kept. Output is the same either way. main_mem
+ * calls this before the inputs are opened, so the warning is printed on its
+ * thread, not on the prefetch thread. */
+static int bgzf_decode_threads(int n_threads, int n_files)
+{
+    const int dflt = bgzf_decode_threads_default(n_threads, n_files);
+    const char *e = getenv("BWA_MEM3_BGZF_THREADS");
+    bool bad = false;
+    const int v = (int)bwa3_env_int_strict(e, 0, FAST_READER_MAX_THREADS, dflt, &bad);
+    if (bad)
+        fprintf(stderr, "WARNING: BWA_MEM3_BGZF_THREADS='%s' is not a number from 0 to %d; ignoring it and using %d\n",
+                e, FAST_READER_MAX_THREADS, dflt);
+    return v;
+}
+
+/* Start each fast reader's BGZF decode workers (in->bgzf_threads), once both
+ * files are open, so a `<cmd` input's fork never runs beside the workers. */
+static void mem_start_bgzf_workers(mem_inputs_t *in)
+{
+    ktp_aux_t *aux = in->aux;
+    if (in->err != MEM_IN_OK || aux->legacy_reader || in->bgzf_threads <= 0) return;
+    in->bgzf_started[0] = fast_reader_set_threads(aux->fr1, in->bgzf_threads);
+    if (aux->fr2) in->bgzf_started[1] = fast_reader_set_threads(aux->fr2, in->bgzf_threads);
+}
+
+/* Open the inputs (mem_open_inputs_raw), then start their BGZF decode
+ * workers. The prefetch thread runs the two steps itself, publishing the open
+ * between them (preread_main). */
 static void mem_open_inputs(mem_inputs_t *in)
+{
+    mem_open_inputs_raw(in);
+    mem_start_bgzf_workers(in);
+}
+
+static void mem_open_inputs_raw(mem_inputs_t *in)
 {
     ktp_aux_t *aux = in->aux;
     int fd = -1, fd2 = -1;
@@ -929,7 +983,9 @@ typedef struct {
                              * the pipeline; read only after the join */
     pthread_t     tid;
     int           started;  /* the thread runs, or has not been joined yet */
-    int           opened;   /* mem_open_inputs returned (g_preread_mu) */
+    int           opened;   /* mem_open_inputs_raw returned (g_preread_mu) */
+    int           workers;  /* and the BGZF decode workers were started, so
+                             * in->bgzf_started is final (g_preread_mu) */
     int           done;     /* the read is over (g_preread_mu) */
     /* After the read the thread waits (g_preread_mu) to be adopted as the
      * pipeline's worker 0 (preread_adopt: it then runs adopt_fn(adopt_arg)
@@ -1459,10 +1515,20 @@ static pthread_cond_t  g_preread_cv = PTHREAD_COND_INITIALIZER;
 static void *preread_main(void *arg)
 {
     preread_t *pr = (preread_t *) arg;
-    mem_open_inputs(pr->in);
+    /* Publish the open before starting the BGZF decode workers: their set-up
+     * queries the input's metadata (fstat), which can stall on a network
+     * mount, and main_mem waits for the open (preread_wait_open) before it
+     * opens -o, whose error must not wait for that. The -v 4 workers line
+     * waits for `workers` instead (preread_wait_workers). */
+    mem_open_inputs_raw(pr->in);
     pthread_mutex_lock(&g_preread_mu);
     pr->opened = 1;
-    pthread_cond_signal(&g_preread_cv);
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+    mem_start_bgzf_workers(pr->in);
+    pthread_mutex_lock(&g_preread_mu);
+    pr->workers = 1;
+    pthread_cond_broadcast(&g_preread_cv);
     pthread_mutex_unlock(&g_preread_mu);
     if (pr->in->err == MEM_IN_OK) {
         bseq_diag_install(&pr->diag);
@@ -1487,6 +1553,16 @@ static void preread_wait_open(void)
 {
     pthread_mutex_lock(&g_preread_mu);
     while (!g_preread.opened) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
+    pthread_mutex_unlock(&g_preread_mu);
+}
+
+/* Wait until the prefetch thread has started the BGZF decode workers (or
+ * found none to start), so in->bgzf_started is final. No-op without it. */
+static void preread_wait_workers(void)
+{
+    if (!g_preread.started) return;
+    pthread_mutex_lock(&g_preread_mu);
+    while (!g_preread.workers) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
     pthread_mutex_unlock(&g_preread_mu);
 }
 
@@ -4728,6 +4804,10 @@ int main_mem(int argc, char *argv[])
     in.aux = &aux;
     in.fn1 = argv[optind + 1];
     in.fn2 = (optind + 2 < argc) ? argv[optind + 2] : NULL;
+    /* -1 overrides both the default and an explicit decode-worker setting. */
+    if (!aux.legacy_reader && !no_mt_io)
+        in.bgzf_threads = bgzf_decode_threads(opt->n_threads,
+                                              (in.fn2 != NULL && !(opt->flag & MEM_F_PE)) ? 2 : 1);
 
     /* The batch and cohort-slice settings. They depend only on the options, and
      * they are fixed here, before the index load, because the first read step
@@ -5442,6 +5522,20 @@ int main_mem(int argc, char *argv[])
     /* The batch and cohort-slice notices, held back above. */
     bseq_diag_replay(&settings_notes);
     bseq_diag_free(&settings_notes);
+
+    /* -v 4 only, like cohort_reserve: lets a test tell that the BGZF decode
+     * workers started (or not), which the output and the default stderr never
+     * show. Printed here, on this thread, after the output is open: the
+     * prefetch thread may still be starting them (preread_wait_workers), and
+     * an -o error must not wait for that. */
+    if (bwa_verbose >= 4 && !aux.legacy_reader) {
+        preread_wait_workers();
+        if (aux.fr2 != NULL)
+            fprintf(stderr, "[0000] bgzf_threads: %d and %d decode workers started\n",
+                    in.bgzf_started[0], in.bgzf_started[1]);
+        else
+            fprintf(stderr, "[0000] bgzf_threads: %d decode workers started\n", in.bgzf_started[0]);
+    }
 
     /* Pipeline depth. The 3-step pipeline (read / process / write) is gated by
      * how many of those steps can run at once. With 2 workers only 2 of the 3

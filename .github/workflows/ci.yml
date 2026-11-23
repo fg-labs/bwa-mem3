@@ -2195,6 +2195,11 @@ jobs:
 
       - name: Thread-determinism smoke (chr22, -t 1 vs -t 4)
         run: |
+          if ! command -v python3 > /dev/null; then
+            echo "FAIL: python3 is required for the BGZF" \
+              "thread-determinism checks" >&2
+            exit 1
+          fi
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           CHR22_FA=/tmp/chr22/chr22.fa \
           CHR22_SIM_DIR=/tmp/chr22-sim \
@@ -2732,11 +2737,12 @@ jobs:
   # so the arch/compiler/mimalloc values below are that row's, spelled out.
   # canonical-regressions above does the same for that row's own build.
   rebuild-variants:
-    name: Rebuild variants (debug macros, SIMD floor, ASAN)
+    name: Rebuild variants (debug macros, SIMD floor, ASAN, TSan)
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
-    # Three builds plus the chr22 fixture and parity, a few minutes normally.
-    # Ceiling catches a hung runner only.
+    # Three builds plus the chr22 fixture and parity, and the TSan build of
+    # fast_reader_selftest (a few seconds to compile, a minute or two to run),
+    # a few minutes normally. Ceiling catches a hung runner only.
     timeout-minutes: 30
     env:
       CXX: clang++-19
@@ -2760,9 +2766,10 @@ jobs:
       - name: Install clang-19 (Linux)
         uses: ./.github/actions/install-clang-19
 
-      # One cache for all three builds below (debug macros, TESTING_BUILD,
-      # ASAN): ccache keys each compile on its flags, so they coexist, and
-      # warm-caches rebuilds the same three under this slug on main.
+      # One cache for the three aligner builds below (debug macros,
+      # TESTING_BUILD, ASAN): ccache keys each compile on its flags, so they
+      # coexist, and warm-caches rebuilds the same three under this slug on
+      # main. The TSan selftest build (two C files) does not use it.
       - name: Set up ccache
         uses: ./.github/actions/setup-ccache
         with:
@@ -3017,6 +3024,23 @@ jobs:
             --test-case-exclude='LoggedStderr*'
           ASAN_OPTIONS=exitcode=86:allocator_may_return_null=1 \
             ./test/bwa_mem3_tests_unit --source-file='*test_bam_rec_scratch.cpp'
+
+      - name: Parallel BGZF decode under ThreadSanitizer
+        # fast_reader_selftest drives the BGZF decode pool (the ring of slots,
+        # its condition variables, and the reader inflating a queued block
+        # itself) with 1 to 8 workers over intact and damaged streams. A data
+        # race there need not change a byte in an ordinary run, so build the
+        # selftest with -fsanitize=thread and run it; a TSan report fails the
+        # step (halt_on_error, exitcode 66). The runner kernel's 32-bit mmap
+        # randomization can leave TSan no room for its shadow memory, so it is
+        # lowered to 28 bits first. Runs also when an earlier step failed, so
+        # one failure does not hide the other.
+        if: ${{ !cancelled() }}
+        run: |
+          sudo sysctl vm.mmap_rnd_bits=28
+          rm -f fast_reader_selftest
+          make fast_reader_selftest CC="clang-19 -fsanitize=thread -g"
+          TSAN_OPTIONS=halt_on_error=1:exitcode=66 ./fast_reader_selftest
 
       - name: ccache statistics
         if: always()
