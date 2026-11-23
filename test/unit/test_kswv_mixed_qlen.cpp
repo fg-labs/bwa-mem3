@@ -465,15 +465,16 @@ TEST_CASE("kswv::getScores8 matches scalar on mixed-length --meth batches"
     }
 }
 
-// The NEON u8 kernel scores every --meth 5-code matrix through the additive code
-// (kswv_freed_add_code: one add and one lookup per cell, no freed-cell blend), so
-// the --meth cases above run that body. A freed cell no --meth mode makes (ref T x
-// read C) has no additive code; it keeps the blend, and must still match scalar.
+// The NEON and AVX2 u8 kernels score every --meth 5-code matrix through the
+// additive code (kswv_freed_add_code: one add and one lookup per cell, no
+// freed-cell blend), so the --meth cases above run that body there; the
+// AVX-512BW u8 kernel keeps the blend. A freed cell no --meth mode makes (ref T
+// x read C) has no additive code; it keeps the blend, and must still match
+// scalar.
 TEST_CASE("kswv: --meth matrices take the additive-code u8 body; others keep the blend"
           * doctest::test_suite("unit/kswv")) {
-    bwamem3_simd_init();
-    if (bwamem3_simd_tier() != BWAMEM3_TIER_NEON) {
-        MESSAGE("additive code is NEON-only; skipping");
+    if (!batched_kswv_available()) {
+        MESSAGE("no batched kswv kernel on this tier; skipping");
         return;
     }
     auto add_code = [](const bwa_tests::ScoringMatrix &mat) {
