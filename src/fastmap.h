@@ -215,8 +215,9 @@ int main_mem(int argc, char *argv[]);
 //     of the allocation and corrupts other threads' windows.
 void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads);
 // worker_alloc for a reference of `l_pac` bases (bntseq_t::l_pac; 0 if
-// unknown, which is what worker_alloc passes). The extension pooling default
-// depends on it on AMD Zen 3 (XBATCH_EXT_DEFAULT in macro.h).
+// unknown, which is what worker_alloc passes). The pooling defaults depend on
+// it on AMD Zen 3 and on aarch64 Linux (XBATCH_EXT_DEFAULT and
+// XBATCH_ARM_SMALLREF_* in macro.h), and so does the BWA3_BATCH_PURGE default.
 void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads,
                       int64_t l_pac);
 

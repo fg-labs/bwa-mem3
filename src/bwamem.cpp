@@ -5221,24 +5221,44 @@ static bool mem_host_is_zen3(void)
 /* The build's XBATCH_EXT_DEFAULT, except one block per item on AMD Zen 3
  * unless the reads are paired-end and the reference is small (l_pac below
  * XBATCH_EXT_ZEN3_PE_MAX_LPAC), see macro.h. */
-static int mem_xbatch_ext_host_default(int is_pe, int64_t l_pac)
+static int mem_xbatch_ext_host_default(int is_pe, int64_t l_pac, int is_meth)
 {
+#if defined(__aarch64__) && defined(__linux__)
+    if (mem_xbatch_arm_smallref(is_pe, l_pac, is_meth)) return XBATCH_ARM_SMALLREF_EXT;
+#else
+    (void) is_meth;
+#endif
     if (XBATCH_EXT_DEFAULT > 1 && mem_host_is_zen3() && mem_xbatch_zen3_one_block(is_pe, l_pac)) return 1;
     return XBATCH_EXT_DEFAULT;
 }
 
 int mem_xbatch_zen3_one_block(int is_pe, int64_t l_pac) { return !(is_pe && l_pac > 0 && l_pac < XBATCH_EXT_ZEN3_PE_MAX_LPAC); }
 
-int mem_xbatch_ext(int is_pe, int64_t l_pac)
+int mem_xbatch_arm_smallref(int is_pe, int64_t l_pac, int is_meth)
 {
-    static const int env = mem_xbatch_env("BWA3_XBATCH_EXT", 0);
-    return env > 0 ? env : mem_xbatch_ext_host_default(is_pe, l_pac);
+    return is_pe && !is_meth && l_pac > 0 && l_pac < XBATCH_ARM_SMALLREF_MAX_LPAC;
 }
 
-static int mem_xbatch_sam(void)
+int mem_xbatch_ext(int is_pe, int64_t l_pac, int is_meth)
 {
-    static const int v = mem_xbatch_env("BWA3_XBATCH_SAM", XBATCH_SAM_DEFAULT);
-    return v;
+    static const int env = mem_xbatch_env("BWA3_XBATCH_EXT", 0);
+    return env > 0 ? env : mem_xbatch_ext_host_default(is_pe, l_pac, is_meth);
+}
+
+/* Blocks of BATCH_SIZE reads per paired-end SAM work item: XBATCH_SAM_DEFAULT,
+ * except XBATCH_ARM_SMALLREF_SAM on aarch64 Linux for paired-end reads against a
+ * small reference outside --meth (see XBATCH_ARM_SMALLREF_MAX_LPAC in macro.h).
+ * BWA3_XBATCH_SAM, when set, is returned for every input. */
+int mem_xbatch_sam(int is_pe, int64_t l_pac, int is_meth)
+{
+    static const int env = mem_xbatch_env("BWA3_XBATCH_SAM", 0);
+    if (env > 0) return env;
+#if defined(__aarch64__) && defined(__linux__)
+    if (mem_xbatch_arm_smallref(is_pe, l_pac, is_meth)) return XBATCH_ARM_SMALLREF_SAM;
+#else
+    (void) is_pe; (void) l_pac; (void) is_meth;
+#endif
+    return XBATCH_SAM_DEFAULT;
 }
 
 static inline int worker_xbatch_ext(const worker_t *w)
@@ -5875,14 +5895,14 @@ static void mem_kt_for_emit(void (*func)(void*,int,int,int), worker_t &w, int n,
 
 /* Full align work item: xbatch_ext blocks of BATCH_SIZE reads (see worker_bwt_aln).
  * A single-end pass takes at most the single-end block count, which differs
- * from the paired-end one only on Zen 3 with a small reference
+ * from the paired-end one on Zen 3 and aarch64 Linux with a small reference
  * (mem_xbatch_ext): that covers the unpaired reads of a -p run, whose worker
  * was sized for paired-end items. */
 static inline long mem_align_item_reads(const worker_t &w, const mem_opt_t *opt)
 {
     int blocks = worker_xbatch_ext(&w);
     if (!(opt->flag & MEM_F_PE)) {
-        const int se = mem_xbatch_ext(0, 0);
+        const int se = mem_xbatch_ext(0, 0, 0);
         if (blocks > se) blocks = se;
     }
     return (long) BATCH_SIZE * blocks;
@@ -5897,7 +5917,9 @@ static void mem_kt_for_sam(worker_t &w, int n)
     /* Paired-end: an item's mate-rescue jobs share one batched kswv run, so a
      * larger item fills its lane groups better. worker_sam borrows no per-tid
      * scratch sized by the item (its rescue buffers grow on demand). */
-    const long batch = (w.opt->flag & MEM_F_PE) ? (long) BATCH_SIZE * mem_xbatch_sam() : BATCH_SIZE;
+    const long batch = (w.opt->flag & MEM_F_PE)
+        ? (long) BATCH_SIZE * (w.xbatch_sam > 0 ? w.xbatch_sam : mem_xbatch_sam(1, 0, 0))
+        : BATCH_SIZE;
     mem_kt_for_emit(worker_sam, w, n, batch);
 }
 

@@ -374,3 +374,25 @@ TEST_CASE("kt_for_guided: every read is handed to exactly one callback, with and
     kt_pool_destroy();
     free(w);
 }
+
+TEST_CASE("xbatch: the aarch64 small-reference pooling rule covers paired-end reads on small references only, outside --meth"
+          * doctest::test_suite("unit/kt_for")) {
+    CHECK(mem_xbatch_arm_smallref(1, 46709983LL, 0));                         // chr21
+    CHECK(mem_xbatch_arm_smallref(1, XBATCH_ARM_SMALLREF_MAX_LPAC - 1, 0));
+    CHECK_FALSE(mem_xbatch_arm_smallref(1, XBATCH_ARM_SMALLREF_MAX_LPAC, 0));
+    CHECK_FALSE(mem_xbatch_arm_smallref(1, 3099922541LL, 0));                 // hg38
+    CHECK_FALSE(mem_xbatch_arm_smallref(0, 46709983LL, 0));                   // single-end
+    CHECK_FALSE(mem_xbatch_arm_smallref(1, 0, 0));                            // unknown reference
+    CHECK_FALSE(mem_xbatch_arm_smallref(1, 46709983LL, 1));                // --meth
+    if (getenv("BWA3_XBATCH_EXT") == NULL && getenv("BWA3_XBATCH_SAM") == NULL) {
+#if defined(__aarch64__) && defined(__linux__)
+        CHECK(mem_xbatch_ext(1, 46709983LL, 0) == XBATCH_ARM_SMALLREF_EXT);
+        CHECK(mem_xbatch_sam(1, 46709983LL, 0) == XBATCH_ARM_SMALLREF_SAM);
+        CHECK(mem_xbatch_ext(1, 3099922541LL, 0) == XBATCH_EXT_DEFAULT);
+        CHECK(mem_xbatch_sam(1, 3099922541LL, 0) == XBATCH_SAM_DEFAULT);
+#endif
+        CHECK(mem_xbatch_sam(0, 46709983LL, 0) == XBATCH_SAM_DEFAULT);
+        CHECK(mem_xbatch_sam(1, 0, 0) == XBATCH_SAM_DEFAULT);
+        CHECK(mem_xbatch_ext(0, 46709983LL, 0) == mem_xbatch_ext(0, 0, 0));
+    }
+}

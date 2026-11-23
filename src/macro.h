@@ -134,7 +134,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * time (mem_xbatch_ext in bwamem.cpp) except for paired-end reads against a
  * reference shorter than XBATCH_EXT_ZEN3_PE_MAX_LPAC: there pooling measured
  * 3% faster on chr21, while on hg38 it cost wall time (1.5% single-end, about
- * 0.25% paired-end). arm64, whose blocks are already 1024 reads, keeps 1. */
+ * 0.25% paired-end). arm64, whose blocks are already 1024 reads, keeps 1,
+ * except on aarch64 Linux for paired-end reads against a reference shorter than
+ * XBATCH_ARM_SMALLREF_MAX_LPAC (below). */
 #ifndef XBATCH_EXT_DEFAULT
 #if defined(APPLE_SILICON) || defined(__aarch64__) || defined(__ARM_NEON)
 #define XBATCH_EXT_DEFAULT 1
@@ -146,6 +148,32 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * (bntseq_t::l_pac), see XBATCH_EXT_DEFAULT above. */
 #ifndef XBATCH_EXT_ZEN3_PE_MAX_LPAC
 #define XBATCH_EXT_ZEN3_PE_MAX_LPAC 1000000000LL
+#endif
+/* aarch64 Linux pools paired-end reads against a reference shorter than this
+ * (bntseq_t::l_pac), outside --meth: XBATCH_ARM_SMALLREF_EXT blocks per align item and
+ * XBATCH_ARM_SMALLREF_SAM blocks per SAM item (mem_xbatch_ext / mem_xbatch_sam in
+ * bwamem.cpp), instead of the arm64 default of 1. On Graviton 4 that is faster on a
+ * small reference, whose extension and rescue batches are small, and slower in wall
+ * time on hg38, where one block already fills the kernels' lane groups, and in wall
+ * time on --meth chr21 (+0.7%), which is why --meth keeps one block.
+ * BWA3_XBATCH_EXT / BWA3_XBATCH_SAM override it. */
+#ifndef XBATCH_ARM_SMALLREF_MAX_LPAC
+#define XBATCH_ARM_SMALLREF_MAX_LPAC 150000000LL
+#endif
+#ifndef XBATCH_ARM_SMALLREF_EXT
+#define XBATCH_ARM_SMALLREF_EXT 4
+#endif
+#ifndef XBATCH_ARM_SMALLREF_SAM
+#define XBATCH_ARM_SMALLREF_SAM 4
+#endif
+/* Under that rule, `mem` returns its freed heap pages to the OS after every
+ * BATCH_PURGE_ARM_SMALLREF_EVERY batches (mem_batch_purge in fastmap.cpp), so the
+ * larger items do not raise peak RSS through pages it never purges. On Graviton 4
+ * chr21 pairs every 2nd batch kept peak RSS within 5% of one block per item for
+ * 84-91% of the pooling's CPU gain on real pairs; every batch costs more system
+ * time, every 4th keeps more memory. BWA3_BATCH_PURGE overrides it (0: never). */
+#ifndef BATCH_PURGE_ARM_SMALLREF_EVERY
+#define BATCH_PURGE_ARM_SMALLREF_EVERY 2
 #endif
 /* Within an align work item of several blocks the extension runs in rounds of
  * consecutive whole blocks, and a round closes at a block boundary once its

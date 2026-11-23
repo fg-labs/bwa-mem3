@@ -828,17 +828,30 @@ typedef struct worker_t {
      * holds xbatch_ext * BATCH_SIZE entries per thread and seed_scratch
      * xbatch_ext seed windows. 0 is read as 1. */
     int32_t           xbatch_ext;
+    /* Blocks of BATCH_SIZE reads per paired-end SAM work item (mem_xbatch_sam() at
+     * worker_alloc_ref). 0 (a worker not sized by worker_alloc_ref) is read as
+     * mem_xbatch_sam(1, 0, 0), the reference-independent default. */
+    int32_t           xbatch_sam;
 } worker_t;
 
 /* Blocks of BATCH_SIZE reads per align work item for paired-end (is_pe != 0)
  * or single-end reads against a reference of l_pac bases (0: unknown), see
  * XBATCH_EXT_DEFAULT in macro.h. BWA3_XBATCH_EXT, when set, is returned for
  * every input. */
-int mem_xbatch_ext(int is_pe, int64_t l_pac);
+int mem_xbatch_ext(int is_pe, int64_t l_pac, int is_meth);
 /* Whether a Zen 3 host keeps one block per align item for these inputs: every input
  * except paired-end reads against a reference of 1 to XBATCH_EXT_ZEN3_PE_MAX_LPAC - 1
  * bases (macro.h). Pure; mem_xbatch_ext applies it on Zen 3 only. */
 int mem_xbatch_zen3_one_block(int is_pe, int64_t l_pac);
+/* Blocks of BATCH_SIZE reads per paired-end SAM work item for the same inputs, see
+ * XBATCH_SAM_DEFAULT in macro.h. BWA3_XBATCH_SAM, when set, is returned for every
+ * input. */
+int mem_xbatch_sam(int is_pe, int64_t l_pac, int is_meth);
+/* Whether the aarch64 small-reference pooling rule covers these inputs: paired-end
+ * reads outside --meth (is_meth == 0) against a reference of 1 to
+ * XBATCH_ARM_SMALLREF_MAX_LPAC - 1 bases (macro.h).
+ * Pure and platform-independent: callers apply it on aarch64 Linux builds only. */
+int mem_xbatch_arm_smallref(int is_pe, int64_t l_pac, int is_meth);
 
 /* D3 (--meth, PR-3) helpers. In --meth, this returns the ORIGINAL bns/pac/
  * ref_string the chaining/extension/pairing/output layers must use; outside

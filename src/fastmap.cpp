@@ -57,6 +57,59 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "stage_prof.h"
 #include "seed_order.h"
 #include "kstring.h"   /* kstring_t/kputs: the --compat divergence-guard flag list */
+#include "mimalloc_env.h" /* bwa3_mi_batch_purge_arm / _collect: set by main.cpp in a mimalloc build */
+#include "rescue_env.h"    /* bwa3_env_int_strict: BWA3_BATCH_PURGE */
+/* Per-batch release of freed heap pages (aarch64 small-reference pooling).
+ *
+ * `mem` never purges by default (mem_set_mimalloc_defaults in main.cpp): the allocator keeps every
+ * page it has freed, so the next batch reuses them without page faults. Under the aarch64
+ * small-reference pooling rule (mem_xbatch_arm_smallref) an align item is XBATCH_ARM_SMALLREF_EXT
+ * blocks of 1024 reads, and the same live data spreads over more of mimalloc's arena: on chr21
+ * pairs peak RSS grew by 0.1-0.35 GB with no more live memory. Returning the freed ranges every
+ * BATCH_PURGE_ARM_SMALLREF_EVERY batches gives that back for a little system time (re-faults).
+ *
+ * mem_batch_purge_setup makes frees mark their ranges for purging with a delay that never expires
+ * (under mimalloc's default -1 nothing is marked); mem_batch_purge returns the marked ranges,
+ * process-wide, after every Nth write step. An explicit MIMALLOC_PURGE_DELAY or MIMALLOC_RESET_DELAY,
+ * in any case, wins, as in main.cpp; so does mimalloc not overriding malloc. BWA3_BATCH_PURGE=N sets N
+ * for any input (0: never); an explicit N that does not take effect is reported. Output does not change.
+ * The mimalloc calls themselves are in main.cpp, behind the two hooks below, so libbwa.a never
+ * references the mimalloc API: test binaries link it without mimalloc (some interpose calloc). */
+const char *(*bwa3_mi_batch_purge_arm)(void) = NULL;   /* NULL: not mimalloc, or not overriding malloc */
+void (*bwa3_mi_batch_purge_collect)(void) = NULL;
+static long g_batch_purge_every = 0;   /* 0: off; N: after every Nth batch */
+
+static void mem_batch_purge_setup(bool pooled)
+{
+    const char *e = getenv("BWA3_BATCH_PURGE");
+    bool bad = false;   /* strict (rescue_env.h): a digit first, the whole string, no overflow */
+    const long every = (long) bwa3_env_int_strict(e, 0, LONG_MAX, pooled ? BATCH_PURGE_ARM_SMALLREF_EVERY : 0,
+                                                  &bad);
+    if (bad) err_fatal(__func__, "BWA3_BATCH_PURGE must be a non-negative integer, got '%s'", e);
+    const bool user = e != NULL && *e != '\0' && every > 0;   /* explicit: say so when it is not applied */
+#ifdef USE_MIMALLOC
+    /* main.cpp's arm hook returns NULL once frees mark their pages for purging, else why it did
+     * not; it stays NULL where mimalloc is linked but not overriding malloc */
+    const char *why = every == 0 ? "" : bwa3_mi_batch_purge_arm == NULL ? "mimalloc is not overriding malloc"
+        : bwa3_mi_batch_purge_arm();
+    if (why != NULL) {
+        if (user) fprintf(stderr, "[M::%s] BWA3_BATCH_PURGE=%s not applied: %s\n", __func__, e, why);
+        return;
+    }
+    g_batch_purge_every = every;
+    fprintf(stderr, "[M::%s] returning freed heap pages to the OS every %ld batch(es)\n", __func__, every);
+#else
+    if (user) fprintf(stderr, "[W::%s] BWA3_BATCH_PURGE=%s has no effect: this build does not use mimalloc\n", __func__, e);
+#endif
+}
+
+static inline void mem_batch_purge(void)
+{
+#ifdef USE_MIMALLOC
+    static long n = 0;   /* write steps run one at a time, in order; armed only with both hooks set */
+    if (g_batch_purge_every > 0 && ++n % g_batch_purge_every == 0) bwa3_mi_batch_purge_collect();
+#endif
+}
 #include "version.h"
 #include <sys/resource.h>
 #include "bwa_shm.h"
@@ -362,7 +415,6 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
      *
      * Those new figures are for BATCH_SIZE 512; arm64 uses 1024, so double them
      * there (134 MB / 2.1 MB). The old figures do not depend on BATCH_SIZE.
-     *
      * Both are sized from nthreads, so PIPE-F24's memSize == 0 deferral does not
      * apply to them: that exists so an nreads-shaped buffer is not sized before
      * the read count is known, and neither of these is nreads-shaped any more.
@@ -372,7 +424,14 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
      * Under cross-item extension pooling (XBATCH_MAX in macro.h) an align item
      * is up to xbatch_ext blocks of BATCH_SIZE reads, each seeded into its own
      * BATCH_SIZE seed window, so each thread owns xbatch_ext windows. */
-    w.xbatch_ext = mem_xbatch_ext((opt->flag & MEM_F_PE) != 0, l_pac);
+    w.xbatch_ext = mem_xbatch_ext((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0);
+    w.xbatch_sam = mem_xbatch_sam((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0);
+    /* The process-wide batch purge: a run's worker only (memoryAlloc; l_pac 0 is library worker_alloc). */
+#if defined(__aarch64__) && defined(__linux__)
+    if (l_pac > 0) mem_batch_purge_setup(w.xbatch_ext > 1 && mem_xbatch_arm_smallref((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0));
+#else
+    if (l_pac > 0) mem_batch_purge_setup(false);
+#endif
     const int64_t scratch_reads = (int64_t) nthreads * BATCH_SIZE * w.xbatch_ext;
     w.chain_scratch = (mem_chain_v*) malloc (scratch_reads * sizeof(mem_chain_v));
     w.seed_scratch  = (mem_seed_t *) calloc(scratch_reads * AVG_SEEDS_PER_READ,
@@ -1476,6 +1535,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * batches 1, 2, 4, 8, ... (plus one retry after an incomplete sample);
          * stderr-only, never touches output. See bwa_thp.h. */
         bwa_thp_check_batch(&aux->thp);
+        mem_batch_purge();
 
         return 0;
     } // step 2
