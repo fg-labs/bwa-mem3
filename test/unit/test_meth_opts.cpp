@@ -418,6 +418,7 @@ TEST_CASE("meth_opts: aln and mem share named defaults and set-as-failed parsing
     CHECK(aln.m.meth_context == f.opt->meth.meth_context);
     CHECK(aln.m.meth_set_as_failed == f.opt->meth.meth_set_as_failed);
     CHECK(aln.m.meth_set_as_failed == 0);
+    CHECK(aln.m.meth_mapq == f.opt->meth.meth_mapq);
     for (const char *value : {"f", "r"}) {
         meth_cli_t cli = {};
         REQUIRE(meth_opts_parse_shared(OPT_METH, "taps", &aln.m, &cli) == 1);

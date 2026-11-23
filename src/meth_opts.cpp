@@ -445,26 +445,46 @@ void meth_opts_usage_shared_aln(FILE *fp)
     meth_opts_usage_set_as_failed(fp);
 }
 
-void meth_opts_usage_mapq(FILE *fp)
+/* The lines of --meth-mapq's help that every subcommand prints alike. */
+static void meth_opts_usage_mapq_head(FILE *fp)
 {
     fprintf(fp, "   --meth-mapq conversion-blind|scoring\n");
     fprintf(fp, "                 how MAPQ is computed. conversion-blind (default for em-seq with\n");
-    fprintf(fp, "                 genomic scoring): MAPQ is capped at an estimate of what the same\n");
-    fprintf(fp, "                 scoring gives with C/T (and G/A) interchangeable, at the same\n");
-    fprintf(fp, "                 penalties (the alignments found, repriced on their gap\n");
-    fprintf(fp, "                 placement); the record's placement, CIGAR and other tags are\n");
-    fprintf(fp, "                 unchanged, but for the MAPQ that MQ:i and SA:Z repeat; when\n");
+}
+
+static void meth_opts_usage_mapq_tail(FILE *fp)
+{
     fprintf(fp, "                 the cap lowers MAPQ the original is kept in YQ:i. Without it a\n");
     fprintf(fp, "                 retained (methylated) C makes a short read look unique, so\n");
     fprintf(fp, "                 filtering on MAPQ inflates CpG methylation. scoring: MAPQ\n");
     fprintf(fp, "                 follows --meth-scoring; the default for collapsed (where the\n");
     fprintf(fp, "                 two agree) and for taps/5base and neutral (which refuse\n");
     fprintf(fp, "                 conversion-blind).\n");
+}
+
+void meth_opts_usage_mapq(FILE *fp)
+{
+    meth_opts_usage_mapq_head(fp);
+    fprintf(fp, "                 genomic scoring): MAPQ is capped at an estimate of what the same\n");
+    fprintf(fp, "                 scoring gives with C/T (and G/A) interchangeable, at the same\n");
+    fprintf(fp, "                 penalties (the alignments found, repriced on their gap\n");
+    fprintf(fp, "                 placement); the record's placement, CIGAR and other tags are\n");
+    fprintf(fp, "                 unchanged, but for the MAPQ that MQ:i and SA:Z repeat; when\n");
+    meth_opts_usage_mapq_tail(fp);
     fprintf(fp, "   --meth-mapq-max-len INT\n");
     fprintf(fp, "                 conversion-blind caps only reads of at most INT bases (a pair:\n");
     fprintf(fp, "                 both ends, when either end is); longer reads keep the scoring\n");
     fprintf(fp, "                 MAPQ, trading a small bias in repeats for less CPU. 0: every\n");
     fprintf(fp, "                 length [0]\n");
+}
+
+void meth_opts_usage_mapq_aln(FILE *fp)
+{
+    meth_opts_usage_mapq_head(fp);
+    fprintf(fp, "                 genomic scoring): MAPQ is capped at what the same scoring gives\n");
+    fprintf(fp, "                 with C/T (and G/A) interchangeable, at the same penalties; the\n");
+    fprintf(fp, "                 record's placement, CIGAR and other tags are unchanged; when\n");
+    meth_opts_usage_mapq_tail(fp);
 }
 
 void meth_opts_usage_mem_only(FILE *fp)

@@ -33,7 +33,7 @@ enum {
 struct meth_cli_t {
     int set_meth, set_scoring, set_context, set_seed_prune, set_tags, set_failed, set_mapq, set_mapq_max_len;
     // Set by a subcommand that registers METH_LONG_OPTION_MAPQ and implements the conversion-blind
-    // MAPQ (mem), before meth_opts_finalize_shared: only there does --meth-mapq default to it.
+    // MAPQ (mem, aln), before meth_opts_finalize_shared: only there does --meth-mapq default to it.
     int mapq_supported;
 };
 
@@ -93,8 +93,11 @@ void meth_opts_usage_shared(FILE *fp);
 /* aln's text of the shared options: as mem's, but it names mem where a scoring mode sets
  * mem's -B (aln's -B is a barcode length), and --set-as-failed follows directly. */
 void meth_opts_usage_shared_aln(FILE *fp);
-/* --meth-mapq's help text, printed by the subcommands that register METH_LONG_OPTION_MAPQ. */
+/* --meth-mapq's help text, printed by the subcommands that register METH_LONG_OPTION_MAPQ:
+ * mem's (with --meth-mapq-max-len, which only mem takes) and aln's, whose cap is computed
+ * differently. */
 void meth_opts_usage_mapq(FILE *fp);
+void meth_opts_usage_mapq_aln(FILE *fp);
 void meth_opts_usage_mem_only(FILE *fp);
 
 /* The closed-vocabulary values of the family's options, NULL-terminated. A
@@ -116,7 +119,7 @@ const char *meth_opts_stray_flag(const char *s, const char **canon);
     {"set-as-failed", required_argument, 0, OPT_METH_SET_AS_FAILED},
 
 /* --meth-mapq: parsed and resolved with the shared options, registered by each subcommand that
- * implements the conversion-blind MAPQ (mem). */
+ * implements the conversion-blind MAPQ (mem, aln). */
 #define METH_LONG_OPTION_MAPQ \
     {"meth-mapq",    required_argument, 0, OPT_METH_MAPQ},
 

@@ -174,6 +174,9 @@ simulated 5-base reads ([measurement](5base.md#measured-on-simulated-5-base-read
 
 ## `--meth-mapq {conversion-blind|scoring}`
 
+`mem` and `aln` both take it. This section describes the option and `mem`'s cap;
+[`aln` computes its cap differently](#conversion-blind-mapq-in-aln).
+
 Under `genomic` scoring the mirror cell (reference `T` × read `C` on OT, reference
 `A` × read `G` on OB) is a mismatch. A short read that kept a methylated CpG `C`
 is then unique where a fully converted copy of the same molecule is not, because
@@ -315,7 +318,51 @@ biological-accuracy result is available for the combination. See the
 [CLI contract](../cli/mem.md#methylation-alt-projection) and
 [projected tag semantics](tags.md#tags-after-alt-projection).
 
+### Conversion-blind MAPQ in `aln`
+
+`aln` caps each record's MAPQ at the MAPQ the same run gives with the mirror cell freed as a
+conversion, at the same penalties; a locus that wins with the mirror cell free gives a cap
+of 0. Each locus is taken at its `genomic` alignment's cost less one mismatch penalty per
+mirror mismatch: exact for an ungapped locus, while a gapped locus is not realigned with the
+mirror cell free. A row that `-n` (or the seed's `-k`) dropped only for its mirror
+mismatches counts too, since with the mirror cell free it is within the limit, as under
+`collapsed`. Placement, CIGAR, `NM`, `MD`, `XA`, the Bismark tags, pairing and mate rescue
+are unchanged, so the record is `genomic`'s in every field but MAPQ. A record whose MAPQ the
+cap lowered carries the uncapped MAPQ in `YQ:i`, whatever `--meth-tags` selects. The other
+confidence fields stay `genomic`'s: `XT:A`, `X0:i`/`X1:i` and, for paired reads,
+`SM:i`/`AM:i` (the single-end MAPQs), so filter on MAPQ, not on those
+([#816](https://github.com/fg-labs/bwa-mem3/pull/816)).
+
+In `aln` paired-end output, pairing runs once more on the mirror-free costs (with
+the loci only the mirror-free strata keep), with each end at its single-end cap; an
+end placed where that pairing places it is capped at the MAPQ that pairing gives
+it, any other end at 0. A rescued mate takes its anchor's cap. That pairing uses
+the batch's `genomic` insert-size estimate. `--known-snvs` twin MAPQs (`XV:Z`) are computed the same way as
+the record's.
+
+**Measured** on public NA12878 EM-seq (SRR10532145, 2×99 bp, 2 M pairs), read 1
+cut to 20–50 bp and aligned single-end with `aln` on an Apple M2 Max (12 cores; macOS, arm64, NEON
+tier; clang 21). The columns are the share of
+reads at MAPQ ≥ 20 and the CpG methylation of those reads minus the mean ENCODE
+GM12878 WGBS level at the same CpGs (ONT HG001 5mC agrees within about 0.007):
+
+| read length | `scoring` | `conversion-blind` |
+|---|---|---|
+| 20 bp | 1.4 %, +0.141 | 0.2 %, +0.001 |
+| 25 bp | 36.8 %, +0.030 | 34.4 %, +0.003 |
+| 30 bp | 59.3 %, +0.008 | 58.5 %, +0.003 |
+| 50 bp | 72.1 %, +0.003 | 71.5 %, +0.001 |
+
+For `aln` the following is by construction, not a measurement: `aln`'s `genomic` and
+`collapsed` share `-M`, so there the single-end cap estimates the `collapsed` MAPQ at
+`genomic`'s costs: exactly for ungapped loci, and 0 when a mirror-free locus beats the
+`genomic` primary, even where a `collapsed` run would place the read there with a
+positive MAPQ. A record's MAPQ is the lower of that cap and its `genomic` MAPQ: where
+the cap is higher, the record keeps its `genomic` MAPQ.
+
 ## `--meth-mapq-max-len INT`
+
+`mem` only.
 
 `--meth-mapq conversion-blind` caps only reads of at most `INT` bases. For a pair, both ends are
 capped when either end is that short, since the pairing MAPQ couples them. Longer reads keep the
