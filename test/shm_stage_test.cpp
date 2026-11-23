@@ -275,9 +275,11 @@ std::string list_output() {
 // Release what bwa_shm_attach returned, as the aligner does.
 void detach(uint8_t *m, size_t map_len) { bwa_shm_detach(m, map_len); }
 
-// Attach succeeds and its bytes equal bwa_shm_pack_from_disk's; with
+// Attach succeeds and its bytes equal those of the index packed
+// (bwa_shm_pack_from_disk) in the default, compact or low-memory layout; with
 // `want_map_len`, the mapping is that long.
-void check_attach_matches(const std::string &prefix, size_t want_map_len = 0) {
+void check_attach_matches(const std::string &prefix, size_t want_map_len = 0,
+                          bool compact = false, bool low_memory = false) {
     size_t len = 0, map_len = 0;
     uint8_t *m = bwa_shm_attach(prefix.c_str(), &len, &map_len);
     CHECK(m != NULL);
@@ -285,7 +287,7 @@ void check_attach_matches(const std::string &prefix, size_t want_map_len = 0) {
     CHECK(want_map_len == 0 || map_len == want_map_len);
     uint8_t *disk = NULL;
     uint64_t disk_len = 0;
-    CHECK(bwa_shm_pack_from_disk(prefix.c_str(), &disk, &disk_len) == 0);
+    CHECK(bwa_shm_pack_from_disk(prefix.c_str(), &disk, &disk_len, compact, low_memory) == 0);
     CHECK(len == disk_len);
     // The staged header also carries the stager PID and token in reserved[0..1];
     // the rest of reserved stays zero.
@@ -432,7 +434,8 @@ void stage_hook(const void *, size_t) {
 
 // Fork a child that stages `prefix` with hook `mode` under alarm(20). Its
 // exit status is 0 for a stage returning 0, 1 for -1.
-pid_t spawn_stage(const std::string &prefix, HookMode mode, bool huge = false) {
+pid_t spawn_stage(const std::string &prefix, HookMode mode, bool huge = false,
+                  bool compact = false, bool low_memory = false) {
     fflush(NULL);
     const pid_t pid = fork();
     CHECK(pid >= 0);
@@ -445,7 +448,8 @@ pid_t spawn_stage(const std::string &prefix, HookMode mode, bool huge = false) {
             _exit(94);
         g_mode = mode;
         bwa_shm_stage_map_hook = stage_hook;
-        const int rc = test_private_shm_stage(prefix.c_str(), false, -1, 1, huge);
+        const int rc = test_private_shm_stage(prefix.c_str(), false, -1, 1, huge, compact,
+                                              low_memory);
         fflush(NULL);
         _exit(rc == 0 ? 0 : 1);
     }
@@ -825,15 +829,15 @@ void check_compact_target_rejected() {
     std::printf("ok compact plus target SA rate refused before and after staging\n");
 }
 
-// An old huge-page stub, or one of this version declaring a checkpoint layout
-// other than the default (the only one a 1 GB stage holds), is refused without
-// touching it or the registry, with recovery instructions that make the
-// all-indices effect of shm -d explicit.
+// A huge-page stub of another version, or of this version declaring a
+// checkpoint layout this release does not know, is refused without touching it
+// or the registry, with recovery instructions that make the all-indices effect
+// of shm -d explicit.
 void check_old_stub_recovery() {
     struct variant { uint32_t version; uint16_t cp_layout; };
     for (const variant v : {variant{BWA_SHM_VERSION - 1, BWA_SHM_CP_LAYOUT_DEFAULT},
-                            variant{BWA_SHM_VERSION, 2},
-                            variant{BWA_SHM_VERSION, BWA_SHM_CP_LAYOUT_COMPACT}}) {
+                            variant{BWA_SHM_VERSION + 1, BWA_SHM_CP_LAYOUT_DEFAULT},
+                            variant{BWA_SHM_VERSION, BWA_SHM_CP_LAYOUT_LOWMEM + 1}}) {
         Names n({"oldstub"});
         const std::string prefix = n.prefix("oldstub");
         make_segment(n.segment, sizeof(bwa_shm_header_t), BWA_SHM_HUGE_MAGIC, 0, 1);
@@ -872,7 +876,7 @@ void check_old_stub_recovery() {
         CHECK(std::memcmp(&before, &kept, sizeof before) == 0);
         CHECK(entries() == registered);
     }
-    std::printf("ok old or non-default-layout 1 GB stub refused with recovery advice and preserved\n");
+    std::printf("ok 1 GB stub of another version or an unknown layout refused with recovery advice and preserved\n");
 }
 
 // 9. Reclaiming one of two entries leaves the other intact; removing the first
@@ -1480,6 +1484,17 @@ void set_version(const std::string &name, uint32_t version) {
     munmap(m, sizeof(bwa_shm_header_t));
 }
 
+// Set the checkpoint layout in the header of POSIX segment `name`.
+void set_cp_layout(const std::string &name, uint16_t cp_layout) {
+    const int fd = shm_open(name.c_str(), O_RDWR, 0);
+    CHECK(fd >= 0);
+    void *m = mmap(NULL, sizeof(bwa_shm_header_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    CHECK(m != MAP_FAILED);
+    ((bwa_shm_header_t *)m)->cp_layout = cp_layout;
+    munmap(m, sizeof(bwa_shm_header_t));
+}
+
 // Remove registry entry `name` by hand (under the private lock).
 void unregister_entry(const char *name) {
     sem_t *lock = ctl_lock_acquire();
@@ -1645,9 +1660,10 @@ void check_compact_warns_only_on_complete() {
 }
 
 // Stage `prefix` in a child that must exit with `code`; returns its stderr.
-std::string stage_stderr(const Names &n, const std::string &prefix, bool huge, int code) {
+std::string stage_stderr(const Names &n, const std::string &prefix, bool huge, int code,
+                         bool compact = false, bool low_memory = false) {
     g_child_stderr = n.dir.file("stderr");
-    const int status = wait_status(spawn_stage(prefix, HOOK_NONE, huge));
+    const int status = wait_status(spawn_stage(prefix, HOOK_NONE, huge, compact, low_memory));
     const std::string path = g_child_stderr;
     g_child_stderr.clear();
     CHECK(exited(status, code));
@@ -1975,7 +1991,7 @@ void check_huge_foreign() {
         sa_ls3->offset = sa_ls_off3;
         ambs3->offset = ambs_off3;
         CHECK(unusable && m3 == NULL);
-        CHECK(has(err, "its index lacks a section that every load reads"));
+        CHECK(has(err, "its index lacks a section that every load of its layout reads"));
     }
     // An empty PAC is a seed-only stage's, which a seed load accepts: still
     // usable, and attached for a load without PAC, but declined (so that load
@@ -2261,8 +2277,8 @@ void check_huge_attach_validation() {
     const bool incomplete_unusable = has(list_output(), "\tunusable\n");
     h->magic = BWA_SHM_MAGIC;
     CHECK(m == NULL && incomplete_unusable);
-    // An index header of another version or of the compact checkpoint layout
-    // (a 1 GB stage holds the default one), or declaring more bytes than the
+    // An index header of another version or checkpoint layout than the stub's,
+    // or declaring more bytes than the
     // segment holds, or fewer than the header itself.
     for (const int field : {0, 1, 2, 3}) {
         const uint32_t version = h->version;
@@ -2279,7 +2295,7 @@ void check_huge_attach_validation() {
         h->cp_layout = cp_layout;
         h->total_size = total;
         CHECK(m == NULL && unusable);
-        CHECK(has(err, "another version or checkpoint layout, or a size past the segment or shorter than"));
+        CHECK(has(err, "another version, or a checkpoint layout other than its stub's, or a size past the segment or shorter than"));
     }
     CHECK(shmdt(h) == 0);
     CHECK(m == NULL);
@@ -2543,6 +2559,53 @@ int segment_id(const std::string &name) {
     return (int)(stub.reserved[3] - 1);
 }
 
+// h15. A 1 GB stub of this segment version whose checkpoint layout this
+//      release does not know (a later release's) is not attached, is listed
+//      unusable and is not replaced by a stage, which names the layout,
+//      whether its System V segment is there or gone (not reclaimed as a dead
+//      stage); `shm -d` removes the stub and the segment.
+void check_huge_unknown_layout() {
+    Names n({"hunk"});
+    HugeCase c;
+    const std::string prefix = n.prefix("hunk");
+    const uint64_t token = c.fresh();
+    CHECK(exited(wait_status(spawn_stage(prefix, HOOK_NONE, /*huge=*/true)), 0));
+    const bwa_shm_header_t stub = read_header(n.segment);
+    const int id = huge_segment(&stub);
+    CHECK(id >= 0 && stub.cp_layout == BWA_SHM_CP_LAYOUT_DEFAULT);
+    const uint16_t unknown = BWA_SHM_CP_LAYOUT_LOWMEM + 1;
+    const std::string named = "of version " + std::to_string(BWA_SHM_VERSION) +
+                              " (checkpoint layout " + std::to_string(unknown);
+    set_cp_layout(n.segment, unknown);
+    {
+        bwa_tests::StderrCapture cap;
+        CHECK(bwa_shm_attach(prefix.c_str(), NULL) == NULL);
+        CHECK(has(cap.text(), ("unsupported 1 GB stub version " + std::to_string(BWA_SHM_VERSION) +
+                               " (checkpoint layout " + std::to_string(unknown) + ")").c_str()));
+    }
+    CHECK(has(list_output(), "hunk\t") && has(list_output(), "\tunusable\n"));
+    c.fresh();
+    CHECK(has(stage_stderr(n, prefix, /*huge=*/true, 1), named.c_str()));
+    CHECK(read_header(n.segment).cp_layout == unknown && huge_segment(&stub) == id);
+    CHECK(test_private_shm_destroy() == 0);
+    CHECK(!segment_exists(n.segment) && key_absent(token) && id_gone(id));
+    // Its segment gone: still not this release's to reclaim.
+    const uint64_t again = c.fresh();
+    CHECK(exited(wait_status(spawn_stage(prefix, HOOK_NONE, /*huge=*/true)), 0));
+    const int id2 = segment_id(n.segment);
+    set_cp_layout(n.segment, unknown);
+    CHECK(shmctl(id2, IPC_RMID, NULL) == 0 && id_gone(id2));
+    CHECK(has(list_output(), "\tunusable\n"));
+    c.fresh();
+    CHECK(has(stage_stderr(n, prefix, /*huge=*/true, 1), named.c_str()));
+    CHECK(read_header(n.segment).magic == BWA_SHM_HUGE_MAGIC &&
+          read_header(n.segment).cp_layout == unknown);
+    CHECK(test_private_shm_destroy() == 0);
+    CHECK(!segment_exists(n.segment) && key_absent(again));
+    std::printf("ok h15 a 1 GB stub of an unknown checkpoint layout is refused and kept; "
+                "shm -d removes it\n");
+}
+
 // h13. The teardown of a 1 GB case removes only the segments it recorded a
 //      child of this test creating: not one that merely holds a case's key,
 //      even one made by a child of this test that the teardown did not see.
@@ -2565,6 +2628,433 @@ void check_teardown_by_id() {
     struct Remove { int id; ~Remove() { shmctl(id, IPC_RMID, NULL); } } remove{other};
     CHECK(!key_absent(token) && !id_gone(other));
     std::printf("ok h13 a 1 GB case's teardown removes only the segments it recorded\n");
+}
+
+// Write `prefix`.tsa16, the text-sampled SA a --low-memory stage reads, as
+// `bwa-mem3 tsa16` does (in a child: the load may print and exits on error).
+void write_tsa16(const std::string &prefix) {
+    fflush(NULL);
+    const pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        alarm(20);
+        if (freopen("/dev/null", "w", stderr) == NULL) _exit(94);
+        char path[PATH_MAX];
+        if (!FMI_search::tsa_path(path, sizeof path, prefix.c_str())) _exit(95);
+        FMI_search fmi(prefix.c_str());
+        fmi.set_low_memory(false);
+        fmi.set_compact_occ(true);
+        fmi.set_paired_counts(true);
+        fmi.load_index(/*load_pac=*/false, /*n_threads=*/1, /*build_seed_jump=*/false);
+        _exit(fmi.tsa_build(1) >= 0 && fmi.tsa_write(path) == 0 ? 0 : 1);
+    }
+    CHECK(exited(wait_status(pid), 0));
+}
+
+// The section table entry of `kind` in the packed index at `buf`.
+bwa_shm_section_t *section_entry(uint8_t *buf, uint32_t kind) {
+    const bwa_shm_header_t *h = (const bwa_shm_header_t *)buf;
+    bwa_shm_section_t *t = (bwa_shm_section_t *)(buf + sizeof(bwa_shm_header_t));
+    for (uint32_t i = 0; i < h->n_sections; ++i)
+        if (t[i].kind == kind) return &t[i];
+    return NULL;
+}
+
+// The three checkpoint layouts a stage can pack: name, flags, checkpoint layout, the
+// FM-index sections its load reads, and the `shm -l` column it is listed with.
+struct LayoutCase {
+    const char *name;
+    bool compact, low_memory;
+    uint16_t cp_layout;
+    std::vector<uint32_t> fmi_sections;
+    const char *listed;
+};
+const std::vector<LayoutCase> &layout_cases() {
+    static const std::vector<LayoutCase> cases = {
+        {"default", false, false, BWA_SHM_CP_LAYOUT_DEFAULT,
+         {BWA_SHM_SEC_FMI_CP_OCC, BWA_SHM_SEC_FMI_SA_MS, BWA_SHM_SEC_FMI_SA_LS}, ""},
+        {"compact", true, false, BWA_SHM_CP_LAYOUT_COMPACT,
+         {BWA_SHM_SEC_FMI_CP_PLANES, BWA_SHM_SEC_FMI_CP_BASE, BWA_SHM_SEC_FMI_CP_LAYOUT,
+          BWA_SHM_SEC_FMI_SA_MS, BWA_SHM_SEC_FMI_SA_LS}, "\tcompact"},
+        {"low-memory", true, true, BWA_SHM_CP_LAYOUT_LOWMEM,
+         {BWA_SHM_SEC_FMI_CP_PLANES, BWA_SHM_SEC_FMI_CP_BASE, BWA_SHM_SEC_FMI_CP_LAYOUT,
+          BWA_SHM_SEC_FMI_TSA_RANK, BWA_SHM_SEC_FMI_TSA_VAL, BWA_SHM_SEC_FMI_TSA_META},
+         "\tcompact\ttsa16"},
+    };
+    return cases;
+}
+
+// Whether FMI_search::load_index_from_shm takes the packed index at `buf`
+// (`len` bytes) in the checkpoint layout its header names. Runs in a child,
+// since the load exits on a section it rejects; that exit is the "no".
+bool load_takes(uint8_t *buf, uint64_t len) {
+    fflush(NULL);
+    const pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        alarm(20);
+        if (freopen("/dev/null", "w", stderr) == NULL) _exit(94);
+        const unsigned layout = bwa_shm_segment_layout(buf);
+        FMI_search *fmi = new FMI_search("");   // never destroyed: it would unmap `buf`
+        if (layout == BWA_SHM_CP_LAYOUT_LOWMEM) fmi->set_low_memory(true);
+        else if (layout == BWA_SHM_CP_LAYOUT_COMPACT) fmi->set_compact_occ(true);
+        fmi->load_index_from_shm(buf, (size_t)len, (size_t)len, /*quiet=*/true);
+        _exit(0);
+    }
+    const int status = wait_status(pid);
+    CHECK(exited(status, 0) || exited(status, EXIT_FAILURE));
+    return exited(status, 0);
+}
+
+// 13b. The section checks that attach (and `shm -l`, and a stage) apply to a
+//      1 GB index know every checkpoint layout: each packed layout passes,
+//      and fails when its header names another layout or an unknown version,
+//      when an FM-index section its load reads is missing, mis-sized or
+//      misaligned (FMI_CP_PLANES on 32 bytes, the low-memory layout's on 64;
+//      FMI_TSA_RANK and FMI_TSA_VAL on 4), or holds a value the load rejects
+//      (FMI_CP_LAYOUT's span size or wide flag, wide counts in the low-memory
+//      layout, a least sampled value in FMI_TSA_META outside [0, ref_len), a
+//      sentinel row the text-sampled SA does not mark with value 0), or
+//      when its FM-index rows are not 2 * l_pac + 1 of its BNS reference.
+//      The low-memory layout's SA_MS and SA_LS are not read. Every verdict but
+//      the version's (an attach check) and the TSA alignment's (the load reads
+//      those sections as they lie) is also the shm load's own
+//      (load_takes): fmi_sections_ok writes the load's rules out again, and
+//      this keeps the two copies in step. Runs on packed buffers, so no System
+//      V segment or huge page pool is needed.
+void check_layout_sections() {
+    Names n({"lsec"});
+    const std::string prefix = n.prefix("lsec");
+    write_tsa16(prefix);
+    for (const LayoutCase &lc : layout_cases()) {
+        uint64_t len = 0;
+        uint8_t *buf = NULL;
+        CHECK(bwa_shm_pack_from_disk(prefix.c_str(), &buf, &len, lc.compact, lc.low_memory) == 0);
+        struct Free { uint8_t *p; ~Free() { free(p); } } release{buf};
+        // The verdict of the probe, and (`load_too`) of the load, on `buf` as it is now.
+        const auto expect = [&](bool ok, bool load_too = true) {
+            CHECK(index_sections_ok(buf) == ok);
+            CHECK(!load_too || load_takes(buf, len) == ok);
+        };
+        bwa_shm_header_t *h = (bwa_shm_header_t *)buf;
+        CHECK(h->version == BWA_SHM_VERSION && h->cp_layout == lc.cp_layout && shm_header_known(h));
+        expect(true);
+        {   // FM-index rows that do not match the BNS reference length (2 * l_pac + 1):
+            // the attach would exit. Only this check refuses l_pac one above or below;
+            // an l_pac past the largest reference length is also refused by the
+            // packed-reference size check that follows it
+            const uint64_t at = section_entry(buf, BWA_SHM_SEC_BNS_STRUCT)->offset +
+                                offsetof(bntseq_t, l_pac);
+            int64_t l_pac = 0;
+            std::memcpy(&l_pac, buf + at, sizeof l_pac);
+            for (const int64_t bad : {l_pac + 1, l_pac - 1, (int64_t)0x7fffffffffLL}) {
+                std::memcpy(buf + at, &bad, sizeof bad);
+                CHECK(!index_sections_ok(buf));
+            }
+            std::memcpy(buf + at, &l_pac, sizeof l_pac);
+            expect(true);
+        }
+        // A checkpoint layout is independent of the common segment version.
+        for (const uint16_t other : {BWA_SHM_CP_LAYOUT_DEFAULT, BWA_SHM_CP_LAYOUT_COMPACT,
+                                     BWA_SHM_CP_LAYOUT_LOWMEM, BWA_SHM_CP_LAYOUT_LOWMEM + 1}) {
+            if (other == lc.cp_layout) continue;
+            h->cp_layout = other;
+            expect(false);
+            h->cp_layout = lc.cp_layout;
+        }
+        const uint32_t version = h->version;
+        for (const uint32_t bad : {0u, BWA_SHM_VERSION - 1, BWA_SHM_VERSION + 1}) {
+            h->version = bad;
+            CHECK(!shm_header_known(h));
+            expect(false, /*load_too=*/false);
+        }
+        h->version = version;
+        for (const uint32_t kind : lc.fmi_sections) {
+            bwa_shm_section_t *e = section_entry(buf, kind);
+            CHECK(e != NULL);
+            const uint64_t size = e->size;
+            if (size > 0) {   // one byte short
+                e->size = size - 1;
+                expect(false);
+            }
+            e->size = size + 8;   // one word long
+            expect(false);
+            e->size = size;
+            e->kind = 0xfffffffeu;   // missing
+            expect(false);
+            e->kind = kind;
+        }
+        expect(true);
+        uint64_t soff = 0, ssize = 0;
+        CHECK(bwa_shm_section_find(buf, BWA_SHM_SEC_FMI_SCALARS, &soff, &ssize) == 0);
+        int64_t ref_len = 0;
+        std::memcpy(&ref_len, buf + soff, sizeof ref_len);
+        if (lc.compact) {
+            bwa_shm_section_t *lay_e = section_entry(buf, BWA_SHM_SEC_FMI_CP_LAYOUT);
+            bwa_shm_section_t *base_e = section_entry(buf, BWA_SHM_SEC_FMI_CP_BASE);
+            bwa_shm_section_t *planes = section_entry(buf, BWA_SHM_SEC_FMI_CP_PLANES);
+            CHECK(lay_e != NULL && base_e != NULL && planes != NULL);
+            int64_t lay[2];
+            std::memcpy(lay, buf + lay_e->offset, sizeof lay);
+            const auto set_lay = [&](int64_t shift, int64_t wide) {
+                const int64_t b[2] = {shift, wide};
+                std::memcpy(buf + lay_e->offset, b, sizeof b);
+            };
+            for (const int64_t bad : {(int64_t)CP_SHIFT - 1, (int64_t)33}) {
+                set_lay(bad, lay[1]);
+                expect(false);
+            }
+            // A wide flag other than 0 or 1, and wide counts in the low-memory
+            // layout, each with an FMI_CP_BASE of the size that flag gives, so
+            // only the flag is at fault (it lies over the planes, which are
+            // longer: the checks do not read it).
+            const bwa_shm_section_t base_was = *base_e;
+            CHECK(lay[1] == 0 && base_was.size == 0);   // the pack's narrow counts
+            base_e->offset = planes->offset;
+            base_e->size = (uint64_t)((ref_len >> lay[0]) + 1) * 4 * sizeof(int64_t);
+            CHECK(base_e->size <= planes->size);
+            set_lay(lay[0], 2);
+            expect(false);
+            set_lay(lay[0], 1);
+            expect(!lc.low_memory);
+            *base_e = base_was;
+            set_lay(lay[0], lay[1]);
+            expect(true);
+            // FMI_CP_PLANES packs on 64 bytes; the compact layout's needs 32,
+            // the low-memory layout's 64 (a pair's two records are one line).
+            const uint64_t planes_off = planes->offset;
+            CHECK(planes_off % 64 == 0);
+            planes->offset = planes_off - 16;
+            expect(false);
+            planes->offset = planes_off - 32;
+            expect(!lc.low_memory);
+            planes->offset = planes_off;
+        }
+        if (lc.low_memory) {
+            // Each moved with its contents (the bytes it moves over restored after),
+            // so only the alignment differs: those bytes must be padding, which no
+            // check reads (no section ends there). The fixture need not leave any
+            // (a section whose size is a multiple of 64 ends where the next one
+            // starts), so the moves run on a copy with 64 bytes of padding inserted
+            // before the section, every later section moved up with its contents.
+            for (const uint32_t kind : {BWA_SHM_SEC_FMI_TSA_RANK, BWA_SHM_SEC_FMI_TSA_VAL}) {
+                const uint64_t at = section_entry(buf, kind)->offset;
+                // 64-byte aligned, as the packer's buffer: the checks read typed
+                // section data (CP_OCC_PLANES among it) through the copy.
+                void *gap = NULL;
+                const bool allocated = posix_memalign(&gap, 64, len + 64) == 0;
+                CHECK(allocated);
+                if (!allocated) continue;
+                const struct FreeGap { void *p; ~FreeGap() { free(p); } } gap_free{gap};
+                uint8_t *g = (uint8_t *)gap;
+                std::memset(g, 0, len + 64);
+                std::memcpy(g, buf, at);
+                std::memcpy(g + at + 64, buf + at, len - at);
+                bwa_shm_header_t *gh = (bwa_shm_header_t *)g;
+                gh->total_size += 64;
+                bwa_shm_section_t *secs = (bwa_shm_section_t *)(g + sizeof(bwa_shm_header_t));
+                for (uint32_t i = 0; i < gh->n_sections; i++)
+                    if (secs[i].size > 0 && secs[i].offset >= at) secs[i].offset += 64;
+                CHECK(index_sections_ok(g));   // the inserted padding alone is accepted
+                bwa_shm_section_t *e = section_entry(g, kind);
+                const uint64_t off = e->offset;
+                bool padded = true;
+                for (uint32_t i = 0; i < gh->n_sections; i++)
+                    if (secs[i].kind != kind && secs[i].size > 0 && secs[i].offset < off &&
+                        secs[i].offset + secs[i].size > off - 4)
+                        padded = false;
+                CHECK(padded);
+                if (!padded) continue;
+                const std::vector<uint8_t> was(g + off - 4, g + off + e->size);
+                for (const uint64_t by : {(uint64_t)1, (uint64_t)4}) {
+                    std::memmove(g + off - by, g + off, e->size);
+                    e->offset = off - by;
+                    CHECK(index_sections_ok(g) == (by == 4));
+                    std::memcpy(g + off - 4, was.data(), was.size());
+                    e->offset = off;
+                }
+            }
+            expect(true);
+            // The sentinel row must be marked, with value 0 (the only value 0:
+            // SA position 0), as every walk ends there.
+            const bwa_shm_section_t *val_e = section_entry(buf, BWA_SHM_SEC_FMI_TSA_VAL);
+            uint32_t *val = (uint32_t *)(buf + val_e->offset);
+            const int64_t n_val = (int64_t)(val_e->size / sizeof(uint32_t));
+            int64_t zero = -1, n_zero = 0;
+            for (int64_t i = 0; i < n_val; i++)
+                if (val[i] == 0) { zero = i; ++n_zero; }
+            CHECK(n_zero == 1);
+            int64_t sentinel = 0;
+            std::memcpy(&sentinel, buf + soff + 6 * sizeof(int64_t), sizeof sentinel);
+            CHECK(sentinel >= 0 && sentinel < ref_len);
+            if (sentinel < 0 || sentinel >= ref_len) continue;
+            uint64_t *marks = (uint64_t *)(buf + section_entry(buf, BWA_SHM_SEC_FMI_CP_PLANES)->offset +
+                                           (((sentinel >> CP_PAIR_SHIFT) << 1) | 1) * sizeof(CP_OCC_PLANES) +
+                                           offsetof(CP_OCC_PLANES, cp_count));
+            uint64_t &word = marks[(sentinel >> CP_SHIFT) & 1];
+            const uint64_t bit = (uint64_t)1 << (CP_MASK - (sentinel & CP_MASK));
+            CHECK((word & bit) != 0);
+            if (n_zero == 1 && (word & bit) != 0) {
+                word &= ~bit;   // the sentinel row not marked
+                expect(false);
+                word |= bit;
+                val[zero] = 1;   // marked, with another value
+                expect(false);
+                val[zero] = 0;
+                expect(true);
+            }
+            bwa_shm_section_t *meta = section_entry(buf, BWA_SHM_SEC_FMI_TSA_META);
+            int64_t vmin[7];
+            std::memcpy(vmin, buf + meta->offset, sizeof vmin);
+            for (const int i : {0, 6}) {
+                for (const int64_t v : {(int64_t)-1, ref_len, ref_len - 1}) {
+                    int64_t m[7];
+                    std::memcpy(m, vmin, sizeof m);
+                    m[i] = v;
+                    std::memcpy(buf + meta->offset, m, sizeof m);
+                    expect(v == ref_len - 1);
+                }
+            }
+            std::memcpy(buf + meta->offset, vmin, sizeof vmin);
+            // SA_MS and SA_LS are packed empty and not read: missing or
+            // mis-sized, the index still passes.
+            for (const uint32_t kind : {BWA_SHM_SEC_FMI_SA_MS, BWA_SHM_SEC_FMI_SA_LS}) {
+                bwa_shm_section_t *e = section_entry(buf, kind);
+                CHECK(e != NULL && e->size == 0);
+                e->size = 8;
+                expect(true);
+                e->size = 0;
+                e->kind = 0xfffffffeu;
+                expect(true);
+                e->kind = kind;
+            }
+        }
+        expect(true);
+    }
+    std::printf("ok 13b layout-aware section checks, as the shm load's: default, compact and "
+                "low-memory\n");
+}
+
+// h14. A 1 GB stage of the compact and the low-memory layouts: the stub
+//      records the checkpoint layout and the whole pages of that layout's
+//      size; attach takes it (the bytes are that layout's packing), `shm -l`
+//      marks it, a load of the same layout attaches it, a restage of it is a
+//      no-op and one of either other layout is refused naming both. An index
+//      header whose layout is not its stub's makes the stage unusable to
+//      attach, `shm -l` and a restage alike.
+void check_huge_layouts() {
+    for (const LayoutCase &lc : layout_cases()) {
+        if (!lc.compact) continue;   // the default layout: h1
+        Names n({"hlay"});
+        HugeCase c;
+        const std::string prefix = n.prefix("hlay");
+        write_tsa16(prefix);   // for a low-memory stage, or restage
+        uint64_t total = 0;
+        uint8_t *packed = NULL;
+        CHECK(bwa_shm_pack_from_disk(prefix.c_str(), &packed, &total, lc.compact,
+                                     lc.low_memory) == 0);
+        free(packed);
+        for (const unsigned long long page : {65536ull, 16384ull}) {
+            g_huge_page = page;
+            const uint64_t want = (total + page - 1) / page * page;
+            const uint64_t token = c.fresh();
+            CHECK(!has(stage_stderr(n, prefix, /*huge=*/true, 0, lc.compact, lc.low_memory),
+                       "[W::"));
+            const bwa_shm_header_t stub = read_header(n.segment);
+            CHECK(stub.magic == BWA_SHM_HUGE_MAGIC && is_huge_stub(&stub));
+            CHECK(stub.version == BWA_SHM_VERSION && stub.cp_layout == lc.cp_layout);
+            CHECK(stub.total_size == total && stub.reserved[2] == want);
+            CHECK(huge_segment(&stub) >= 0);
+            check_attach_matches(prefix, (size_t)want, lc.compact, lc.low_memory);
+            CHECK(list_output() == "hlay\t" + std::to_string(total) + lc.listed + "\n");
+            // Restaged in the same layout: kept; in either other: refused, kept.
+            c.fresh();
+            const std::string again = stage_stderr(n, prefix, true, 0, lc.compact, lc.low_memory);
+            CHECK(has(again, "is already in shm") && !has(again, "[E::"));
+            for (const LayoutCase &other : layout_cases()) {
+                if (other.cp_layout == lc.cp_layout) continue;
+                c.fresh();
+                const std::string err = stage_stderr(n, prefix, true, 1, other.compact,
+                                                     other.low_memory);
+                CHECK(has(err, ("already in shm with the " + std::string(lc.name)).c_str()));
+                const bwa_shm_header_t kept = read_header(n.segment);
+                CHECK(std::memcmp(&kept, &stub, sizeof stub) == 0);
+            }
+            // The index header in the segment names another layout than the stub.
+            const int id = huge_segment(&stub);
+            bwa_shm_header_t *ih = (bwa_shm_header_t *)shmat(id, NULL, 0);
+            CHECK(ih != (void *)-1 && ih->cp_layout == lc.cp_layout);
+            for (const LayoutCase &other : layout_cases()) {
+                if (other.cp_layout == lc.cp_layout) continue;
+                ih->cp_layout = other.cp_layout;
+                const bool attached = bwa_shm_attach(prefix.c_str(), NULL) != NULL;
+                const bool unusable = has(list_output(), "\tunusable\n");
+                c.fresh();
+                const std::string err = stage_stderr(n, prefix, true, 1, lc.compact,
+                                                     lc.low_memory);
+                ih->cp_layout = lc.cp_layout;
+                CHECK(!attached && unusable);
+                CHECK(has(err, "a checkpoint layout other than its stub's"));
+                CHECK(huge_segment(&stub) == id);
+            }
+            CHECK(shmdt(ih) == 0);
+            // A load of the staged layout attaches the 1 GB index.
+            const std::string log = n.dir.file("load.log");
+            fflush(NULL);
+            const pid_t pid = fork();
+            CHECK(pid >= 0);
+            if (pid == 0) {
+                alarm(20);
+                if (freopen(log.c_str(), "w", stderr) == NULL) _exit(94);
+                FMI_search fmi(prefix.c_str());
+                if (lc.low_memory) fmi.set_low_memory(true);
+                else fmi.set_compact_occ(true);
+                fmi.load_index(/*load_pac=*/false, /*n_threads=*/1, /*build_seed_jump=*/false);
+                fflush(NULL);
+                _exit(fmi.shm_attached_base() != NULL ? 0 : 1);
+            }
+            CHECK(exited(wait_status(pid), 0));
+            CHECK(test_private_shm_destroy() == 0);
+            CHECK(!segment_exists(n.segment) && key_absent(token));
+        }
+    }
+    std::printf("ok h14 1 GB stage of the compact and low-memory layouts\n");
+}
+
+// h16. The command line: `shm --huge-pages` with --compact-occ or --low-memory
+//      reaches the stage, which records that layout, and BWA3_COMPACT_OCC=1
+//      or BWA3_LOW_MEMORY=1 leaves a plain `shm --huge-pages` the default one
+//      (only `mem` reads them).
+void check_huge_layouts_cli() {
+    Names n({"hlcli"});
+    HugeCase c;
+    const std::string prefix = n.prefix("hlcli");
+    write_tsa16(prefix);
+    std::string err;
+    for (const LayoutCase &lc : layout_cases()) {
+        if (!lc.compact) continue;
+        const uint64_t token = c.fresh();
+        CHECK(run_shm(n, {"--huge-pages", lc.low_memory ? "--low-memory" : "--compact-occ",
+                          prefix}, &err) == 0);
+        CHECK(has(err, "x 1 GB pages (System V segment id "));
+        const bwa_shm_header_t stub = read_header(n.segment);
+        CHECK(stub.magic == BWA_SHM_HUGE_MAGIC && stub.cp_layout == lc.cp_layout);
+        CHECK(has(list_output(), (std::string(lc.listed) + "\n").c_str()));
+        CHECK(run_shm(n, {"-d"}, &err) == 0);
+        CHECK(key_absent(token) && !segment_exists(n.segment));
+    }
+    for (const char *var : {"BWA3_COMPACT_OCC", "BWA3_LOW_MEMORY"}) {
+        struct Unset { const char *v; ~Unset() { unsetenv(v); } } unset{var};
+        CHECK(setenv(var, "1", 1) == 0);
+        const uint64_t token = c.fresh();
+        CHECK(run_shm(n, {"--huge-pages", prefix}, &err) == 0);
+        const bwa_shm_header_t stub = read_header(n.segment);
+        CHECK(stub.magic == BWA_SHM_HUGE_MAGIC && stub.cp_layout == BWA_SHM_CP_LAYOUT_DEFAULT);
+        CHECK(run_shm(n, {"-d"}, &err) == 0);
+        CHECK(key_absent(token) && !segment_exists(n.segment));
+    }
+    std::printf("ok h16 shm --huge-pages with --compact-occ or --low-memory on the command "
+                "line; the variables do not apply\n");
 }
 
 #ifdef __linux__
@@ -2682,10 +3172,32 @@ void check_huge_real_pool() {
             const int restaged_id = segment_id(n.segment);
             CHECK(test_private_shm_destroy() == 0);
             CHECK(key_absent(restaged) && id_gone(restaged_id));
+            // The compact and low-memory layouts on a real 1 GB page too.
+            write_tsa16(prefix);
+            for (const LayoutCase &lc : layout_cases()) {
+                if (!lc.compact) continue;
+                const uint64_t token = c.fresh();
+                CHECK(exited(wait_status(spawn_stage(prefix, HOOK_NONE, true, lc.compact,
+                                                     lc.low_memory)), 0));
+                pool_is(baseline - 1);
+                const bwa_shm_header_t stub = read_header(n.segment);
+                CHECK(stub.version == BWA_SHM_VERSION && stub.cp_layout == lc.cp_layout);
+                // check_attach_matches compares the header and the length mapped;
+                // only the page the mapping is on is checked by hand.
+                m = bwa_shm_attach(prefix.c_str(), &len, &map_len);
+                CHECK(m != NULL && kernel_page_kb(m) == 1048576);
+                bwa_shm_detach(m, map_len);
+                check_attach_matches(prefix, (size_t)1 << 30, lc.compact, lc.low_memory);
+                const int id = segment_id(n.segment);
+                CHECK(test_private_shm_destroy() == 0);
+                CHECK(key_absent(token) && id_gone(id));
+                pool_is(baseline);
+            }
         }
         pool_is(baseline);
-        std::printf("ok hp real 1 GB pages: mapped on them, removed after destroy and "
-                    "reclaim%s\n", exclusive ? "; every page back in the pool" : "");
+        std::printf("ok hp real 1 GB pages: mapped on them and removed after destroy (default, "
+                    "compact and low-memory layouts) and after reclaim (default)%s\n",
+                    exclusive ? "; every page back in the pool" : "");
         return;
     }
 #endif
@@ -2748,11 +3260,12 @@ int main(int argc, char *argv[]) {
         check_early_exit();
         check_attach_need_pac();
         check_compact_warns_only_on_complete();
+        check_layout_sections();
         // Expects its segment gone, so it runs even where the kernel removes
         // segments at exit.
         check_sa_read_rollback();
         if (const char *why = rmid_forced_skip()) {
-            std::printf("SKIP: h1-h13, hp 1 GB staging (kernel.shm_rmid_forced %s on this "
+            std::printf("SKIP: h1-h16, hp 1 GB staging (kernel.shm_rmid_forced %s on this "
                         "host)\n", why);
         } else {
             {
@@ -2771,7 +3284,10 @@ int main(int argc, char *argv[]) {
                 check_unreadable_header();
                 check_teardown_by_id();
                 check_huge_cli();
+                check_huge_unknown_layout();
             }
+            check_huge_layouts();
+            check_huge_layouts_cli();
             check_huge_real_pool();   // a real 1 GB page holds the table too
         }
         std::printf("shm_stage_test: OK\n");

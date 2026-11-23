@@ -340,6 +340,9 @@ class FMI_search: public indexEle
     /* The same sizes from the scalars alone, for a check made before any
      * FMI_search exists (bwa_shm's probe of a 1 GB stage). */
     static int64_t cp_occ_bytes_for(int64_t ref_seq_len);
+    /* The unpaired compact layout's FMI_CP_PLANES bytes (one record per 64 rows),
+     * as cp_occ_size_bytes gives for a compact index without the paired counts. */
+    static int64_t cp_planes_bytes_for(int64_t ref_seq_len);
     static int64_t sa_count_for(int64_t ref_seq_len, int64_t sa_compx);
 
     /* The in-memory layout of the occurrence checkpoints, chosen before
@@ -572,6 +575,13 @@ class FMI_search: public indexEle
      * written to `why` (if not NULL). */
     static bool shm_scalars_ok(const uint8_t *scalars, int64_t sizes[3],
                                char *why, size_t why_len);
+    /* Whether a text-sampled SA marks the sentinel row with value 0, which every
+     * walk relies on to end: `planes` the paired checkpoint records holding the
+     * marks, `rank_dir` the rank directory, `val` its n_val values. The load's
+     * check (tsa_check_sentinel) and the stage's check of a low-memory segment
+     * (bwa_shm.cpp's fmi_sections_ok) both use it. */
+    static bool tsa_sentinel_ok(const CP_OCC_PLANES *planes, const uint32_t *rank_dir,
+                                const uint32_t *val, int64_t n_val, int64_t sentinel);
 
     /* Read-only data accessors. Used by the round-trip test to byte-compare
      * the packed segment payload against the in-memory loader's buffers.

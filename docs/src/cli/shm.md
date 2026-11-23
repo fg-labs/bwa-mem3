@@ -240,31 +240,53 @@ bases from `.pac` on demand; that saves the seed's ~13 GB and the original's
 Stages the index on **1 GB huge pages** from the host's hugetlb pool, to cut the
 data-TLB page walks of seeding below what the 2 MB pages of `/dev/shm` allow
 (see [Performance](#1-gb-pages-shm---huge-pages)). `mem`, `shm -l` and `shm -d`
-are used exactly as for any other staged index; `mem` needs no flag. A 1 GB stage
-holds the default checkpoint layout: it is refused with
-[`--compact-occ`](#--compact-occ--stage-the-compact-checkpoint-layout) and with
-[`--low-memory`](#--low-memory--stage-the-low-memory-layout).
+are used exactly as for any other staged index; `mem` needs no flag.
 
 `/dev/shm` cannot hold 1 GB pages, so the index goes into a System V shared
 memory segment created with `SHM_HUGETLB | SHM_HUGE_1GB`, and `/dev/shm` holds
-only a 64-byte stub that names it. The index is rounded up to whole pages: a
-default hg38 stage (10,557,461,248 bytes, plus the 358 MB seed jump table: 10,915,375,296
-bytes, 10.17 GiB) takes 11, and `-u` adds the pages of
-its denser table. An index of any size takes at least one whole page. When the
-pool cannot give the page the seed jump table adds (10 pages free for hg38), the
-stage leaves the table out with a `[W::bwa_shm_stage]` line and takes 10; attached
-runs then build their own table (unless they run with `BWA3_BWTSEED_JUMP=0`, which
-uses none).
+only a 64-byte stub that names it. The index is rounded up to whole pages, so
+the page count depends on the layout staged. On hg38 (`Homo_sapiens_assembly38`
+indexed at the default SA sample stride of 8, with the default depth-12 seed jump
+table, 357,913,984 bytes; without it a default stage is 10,557,461,248 bytes):
+
+| Layout | Segment size | 1 GB pages |
+|---|---|---|
+| default | 10,915,375,296 bytes (10.17 GiB) | 11 |
+| [`--compact-occ`](#--compact-occ--stage-the-compact-checkpoint-layout) | 7,698,028,480 bytes (7.17 GiB) | 8 |
+| [`--low-memory`](#--low-memory--stage-the-low-memory-layout) | 6,189,897,216 bytes (5.76 GiB) | 6 |
+
+Without the seed jump table (`BWA3_BWTSEED_JUMP=0`) they take 10, 7 and 6
+pages. When the pool cannot give the page the seed jump table adds (10 pages free
+for a default hg38 stage, 7 for `--compact-occ`), the stage leaves the table out
+with a `[W::bwa_shm_stage]` line and takes one page fewer; attached runs then
+build their own table (unless they run with `BWA3_BWTSEED_JUMP=0`, which uses
+none). A `--low-memory` stage takes 6 pages either way, so with 5 it fails. `-u`
+adds the pages of its denser table, and so does an index built denser on disk
+(`index -u 2`, stride 4): the default and `--compact-occ` layouts stage the
+index's own row samples, even without `-u`, so such an index needs more pages than
+the table shows. `--low-memory` stages the text-sampled suffix array instead, so
+its count does not depend on the stride. An index of any size takes at least one
+whole page. `shm -l` gives the packed size of a staged index, and the
+stage's `[M::]` line the number of pages it took.
+
+The stub records the staged checkpoint layout (the header's `cp_layout`), the
+same as the index header in the System V segment, so `mem`, `shm -l` and a
+restage judge a 1 GB stage of any layout by that layout's sections. As in
+`/dev/shm`, `shm -l` marks a `--compact-occ` stage `compact` and a `--low-memory`
+one `compact tsa16`, `mem` attaches it whatever layout it requested (with a
+`[W::load_index]` line when that differs), and a restage in another layout is
+refused.
 
 Which hosts: it was measured on three CPUs only, on hg38 with 5M read pairs
-(`mem -t 16`, clang 19): it was faster on an Intel Sapphire Rapids host
-(AVX-512BW tier, −1.7 % wall) and, by less, on Graviton4 (arm64, NEON tier,
-−0.7 % wall), and not on AMD Zen 4 (see
+(`mem -t 16`, clang 19), with the default checkpoint layout staged (a 1 GB stage
+of the `--compact-occ` or `--low-memory` layout is not measured yet): it was
+faster on an Intel Sapphire Rapids host (AVX-512BW tier, −1.7 % wall) and, by
+less, on Graviton4 (arm64, NEON tier, −0.7 % wall), and not on AMD Zen 4 (see
 [Performance](#1-gb-pages-shm---huge-pages)). Other CPUs and workloads are not
-measured. On
-an AMD x86 host the stage is **refused and stages nothing**, because 1 GB
-staging measured no gain there (AMD Zen 4 ran 0.4 to 0.6 % slower than with the
-index in `/dev/shm` on 2 MB pages; see the table under Performance). The
+measured. On an AMD x86 host the stage is **refused and stages nothing**, in
+every layout, because 1 GB staging of the default layout measured no gain there
+(AMD Zen 4 ran 0.4 to 0.6 % slower than with the index in `/dev/shm` on 2 MB
+pages; see the table under Performance). The
 message says so. To measure another AMD CPU anyway, set
 `BWAMEM3_SHM_HUGE_PAGES_AMD=1` in the environment of `bwa-mem3 shm`. The stage
 is refused in the same way on a host with `kernel.shm_rmid_forced=1`, where the
@@ -274,15 +296,19 @@ stage is when the staging command exits, and where that setting cannot be read
 
 Requirements:
 
-- Enough free, unreserved 1 GB pages in the host's pool: 11 for a default hg38
-  stage (10 stage it without its seed jump table, with a warning). `nr_hugepages` sets the pool's total size; it does not add pages, and
-  other workloads on the host may be using or have reserved some of them. So
-  check what is available first, and grow the pool only by the shortfall, never
+- Enough free, unreserved 1 GB pages in the host's pool: on hg38 indexed at the
+  default stride 8, 11 for a default stage, 8 for `--compact-occ` and 6 for
+  `--low-memory` (10 and 7 stage the first two without their seed jump table, with
+  a warning; see above). An index built denser on disk (`index -u 2`) needs more
+  for the first two.
+  `nr_hugepages` sets the pool's total size; it does not add pages, and other
+  workloads on the host may be using or have reserved some of them. So check
+  what is available first, and grow the pool only by the shortfall, never
   shrinking it:
 
   ```bash
   pool=/sys/kernel/mm/hugepages/hugepages-1048576kB
-  need=11
+  need=11   # hg38 at stride 8: 8 with --compact-occ, 6 with --low-memory
   avail=$(( $(cat $pool/free_hugepages) - $(cat $pool/resv_hugepages) ))
   if [ "$avail" -lt "$need" ]; then
     echo $(( $(cat $pool/nr_hugepages) + need - avail )) | sudo tee $pool/nr_hugepages
@@ -447,11 +473,8 @@ index is an error. Only this flag (or
 the layout: `shm` does not read
 `BWA3_COMPACT_OCC`, which applies to `mem`. The conversion uses
 [`-t`](#-t---threads-int--worker-threads) workers. Not combinable with `-u` (any value),
-`-l` or `-d`, nor with
-[`--huge-pages`](#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in): a 1 GB
-stage holds the default checkpoint layout only, so `shm --huge-pages --compact-occ` is
-refused, staging nothing, before any host check. `BWA3_COMPACT_OCC` does not change
-`shm --huge-pages`.
+`-l` or `-d`. Combinable with
+[`--huge-pages`](#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in).
 
 ### `--low-memory` — stage the low-memory layout
 
@@ -466,9 +489,9 @@ the old text (about 0.05 s of CPU on hg38). As for `--compact-occ`, the staged i
 `mem` attaches it with or without `--low-memory`, and a run that requested another
 layout prints a `[W::load_index]` line saying the staged layout is used and how to
 restage. One layout per index (`shm -d` to switch). Only this flag selects it: `shm`
-does not read `BWA3_LOW_MEMORY`. Not combinable with `-u` (any value), `-l` or `-d`,
-nor with `--huge-pages`, which is refused for it as for `--compact-occ`, before it looks
-for `<idxbase>.tsa16`. `BWA3_LOW_MEMORY` does not change `shm --huge-pages`.
+does not read `BWA3_LOW_MEMORY`. Not combinable with `-u` (any value), `-l` or `-d`.
+Combinable with
+[`--huge-pages`](#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in).
 
 ### `-u INT` — densify the staged SA sample table
 
@@ -586,8 +609,10 @@ puts it on 1 GB pages instead (see
 [`--huge-pages`](#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in)),
 which removes nearly every data-TLB page walk on the index. Whether that saves
 time depends on the CPU: it did on the Intel and Graviton4 hosts below, and it
-did not on the AMD Zen 4 host, which is why the flag is refused on AMD x86. Measured on hg38 with 5M
-read pairs of 150 bp WGS, `mem -t 16`, clang 19, Linux 6.1; five runs of each
+did not on the AMD Zen 4 host, which is why the flag is refused on AMD x86.
+Measured on hg38 with 5M read pairs of 150 bp WGS, with the default checkpoint
+layout staged (the `--compact-occ` and `--low-memory` layouts on 1 GB pages are
+not measured yet), `mem -t 16`, clang 19, Linux 6.1; five runs of each
 arm, interleaved on one host, against the same index staged in `/dev/shm` with
 every page of the segment on 2 MB pages (checked in `smaps`):
 

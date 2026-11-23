@@ -6,7 +6,7 @@
 # <idxbase>.tsa16 (the text-sampled SA) instead of the index file's row samples.
 # The alignment records must be byte-identical to the default layout's. This pins
 # that contract end to end on a disk load (the shm-attached load is covered by
-# shm_compact_occ_test.sh leg I), on paired-end, single-end and long reads, at
+# shm_compact_occ_test.sh leg H), on paired-end, single-end and long reads, at
 # -t 1 and -t 4, under --compat=bwa-mem2 (whose resolver reports 0 for a walk that
 # reaches the sentinel row, which the text-sampled walk decides from the header's
 # per-stride least sampled value), after `re-sa` changes the row-sample rate, and

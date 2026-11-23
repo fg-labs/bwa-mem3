@@ -582,14 +582,6 @@ static bool is_huge_stub(const bwa_shm_header_t *h)
     return h->reserved[2] != 0 && (h->magic == 0 || h->magic == BWA_SHM_HUGE_MAGIC);
 }
 
-/* A 1 GB stub header this release reads: its version, and the default
- * checkpoint layout, the only one a 1 GB stage holds. Checked before the stub
- * is trusted, since attaching replaces its header with the segment's. */
-static bool stub_header_known(const bwa_shm_header_t *h)
-{
-    return h->version == BWA_SHM_VERSION && h->cp_layout == BWA_SHM_CP_LAYOUT_DEFAULT;
-}
-
 /* The System V key of the 1 GB segment staged with `token`. Never IPC_PRIVATE. */
 static key_t huge_key(uint64_t token)
 {
@@ -697,36 +689,111 @@ static bool stager_elsewhere(const bwa_shm_header_t *h)
            stub_pid_namespace(h) != pid_namespace();
 }
 
+/* Whether the FM-index sections of the complete index at `base` are those the
+ * shm load (FMI_search::load_index_from_shm) reads for the segment's checkpoint
+ * layout, the header's cp_layout: present, aligned as the load requires, and
+ * of the sizes it requires. `fmi` holds the sizes FMI_search::shm_scalars_ok
+ * gave for the default layout's sections and `ref_len` the scalars'
+ * reference_seq_len.
+ *   DEFAULT: FMI_CP_OCC, FMI_SA_MS (packed 64-bit words) and FMI_SA_LS;
+ *   COMPACT: FMI_CP_PLANES (32 bytes per 64 rows, 32-byte aligned) in place of
+ *     FMI_CP_OCC, plus FMI_CP_LAYOUT (a span size the compact layout takes,
+ *     FMI_search::cp_span_shift_ok, and a 0/1 wide flag) and the FMI_CP_BASE
+ *     it sizes (empty unless wide), and FMI_SA_MS and FMI_SA_LS;
+ *   LOWMEM: the compact sections, narrow, with FMI_CP_PLANES holding two
+ *     records per 128-row pair on 64-byte lines, and FMI_TSA_RANK, FMI_TSA_VAL
+ *     and FMI_TSA_META (each least sampled value below ref_len) in place of
+ *     the row samples (FMI_SA_MS and FMI_SA_LS are empty and not read).
+ * The optional SEED_JUMP section is not judged here: the load checks it and
+ * builds the table itself when the section is unusable.
+ * These rules are written out again here, not shared with the load: a change
+ * to the FM-index section checks in FMI_search::load_index_from_shm must be
+ * made here too. The one rule shared rather than copied is the low-memory
+ * layout's: that the text-sampled SA marks the sentinel row (`sentinel`, from
+ * the scalars) with value 0, checked here with the load's own test,
+ * FMI_search::tsa_sentinel_ok. shm_stage_test case 13b checks that the two give
+ * the same verdict. Two differences: this also requires FMI_TSA_RANK and
+ * FMI_TSA_VAL aligned for uint32_t, and the load also checks the low-memory
+ * planes' absolute address (a mapped segment is page-aligned, so the offset
+ * decides). */
+static bool fmi_sections_ok(const uint8_t *base, const int64_t fmi[3], int64_t ref_len,
+                            int64_t sentinel)
+{
+    const unsigned layout = ((const bwa_shm_header_t *)base)->cp_layout;
+    const bool compact = layout == BWA_SHM_CP_LAYOUT_COMPACT || layout == BWA_SHM_CP_LAYOUT_LOWMEM;
+    const bool tsa = layout == BWA_SHM_CP_LAYOUT_LOWMEM;
+    uint64_t off = 0, size = 0, planes_off = 0;
+    auto sized = [&](uint32_t kind, int64_t want, size_t align) {
+        return bwa_shm_section_find(base, kind, &off, &size) == 0 && (int64_t)size == want &&
+               off % align == 0;
+    };
+    if (!compact) {
+        if (!sized(BWA_SHM_SEC_FMI_CP_OCC, fmi[0], alignof(CP_OCC))) return false;
+    } else {
+        if (!sized(BWA_SHM_SEC_FMI_CP_LAYOUT, (int64_t)BWA_SHM_FMI_CP_LAYOUT_BYTES, 1)) return false;
+        int64_t lay[2];
+        std::memcpy(lay, base + off, sizeof lay);
+        if (!FMI_search::cp_span_shift_ok(lay[0]) || (lay[1] != 0 && lay[1] != 1) || (tsa && lay[1] != 0))
+            return false;
+        const int64_t n_spans = lay[1] != 0 ? (ref_len >> lay[0]) + 1 : 0;
+        const int64_t planes_bytes =
+            tsa ? 2 * FMI_search::tsa_pairs_for(ref_len) * (int64_t)sizeof(CP_OCC_PLANES)
+                : FMI_search::cp_planes_bytes_for(ref_len);
+        /* A pair's two records are one 64-byte line, found by masking the
+         * address (FMI_search::cp_pair0), so paired records start on a line. */
+        if (!sized(BWA_SHM_SEC_FMI_CP_BASE, n_spans * (int64_t)(4 * sizeof(int64_t)), 1) ||
+            !sized(BWA_SHM_SEC_FMI_CP_PLANES, planes_bytes, (tsa ? 2 : 1) * sizeof(CP_OCC_PLANES)))
+            return false;
+        planes_off = off;
+    }
+    if (tsa) {   /* compact too: planes_off is FMI_CP_PLANES's */
+        const CP_OCC_PLANES *planes = (const CP_OCC_PLANES *)(base + planes_off);
+        const int64_t n_val = ((ref_len - 1) >> TSA_SHIFT) + 1;
+        int64_t vmin[7];
+        if (!sized(BWA_SHM_SEC_FMI_TSA_RANK, FMI_search::tsa_pairs_for(ref_len) * (int64_t)sizeof(uint32_t),
+                   alignof(uint32_t)))
+            return false;
+        const uint32_t *rank_dir = (const uint32_t *)(base + off);
+        if (!sized(BWA_SHM_SEC_FMI_TSA_VAL, n_val * (int64_t)sizeof(uint32_t), alignof(uint32_t)))
+            return false;
+        const uint32_t *val = (const uint32_t *)(base + off);
+        if (!sized(BWA_SHM_SEC_FMI_TSA_META, (int64_t)sizeof vmin, 1)) return false;
+        std::memcpy(vmin, base + off, sizeof vmin);
+        for (const int64_t v : vmin)
+            if (v < 0 || v >= ref_len) return false;
+        return FMI_search::tsa_sentinel_ok(planes, rank_dir, val, n_val, sentinel);
+    }
+    return sized(BWA_SHM_SEC_FMI_SA_MS, fmi[1], alignof(uint64_t)) &&
+           sized(BWA_SHM_SEC_FMI_SA_LS, fmi[2], alignof(uint32_t));
+}
+
 /* Whether the complete index at `base`, whose header's total_size the caller
  * has checked against what is mapped, has the sections that every shm load
  * reads, within the index, aligned for the types the loads read them as and
  * of the sizes those loads require, so that a
  * stage `shm -l` calls usable is one `mem` can load rather than exit on. The
- * checks are the loaders' own: FMI_search::shm_scalars_ok for the FM-index
- * scalars and section sizes, indexEle::shm_bns_ok for BNS_STRUCT and the BNS
+ * loaders' own checks: FMI_search::shm_scalars_ok for the FM-index scalars,
+ * indexEle::shm_bns_ok for BNS_STRUCT and the BNS
  * sections it sizes (BNS_STRUCT itself must be sizeof(bntseq_t)), and
  * indexEle::shm_names_walk for the names and annotations in BNS_NAMES. PAC and
  * REF_STRING need not be present: a seed-only (--meth) stage packs them
  * empty, and the loads that read them check them. A present PAC must be empty
- * (seed-only) or of the size the PAC load requires. */
+ * (seed-only) or of the size the PAC load requires. The FM-index sections of
+ * the segment's layout are judged by fmi_sections_ok, which is not the load's
+ * code but a copy of its rules (kept in step with
+ * FMI_search::load_index_from_shm by hand and by shm_stage_test case 13b). */
 static bool index_sections_ok(const uint8_t *base)
 {
     uint64_t off = 0, size = 0;
-    if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_SCALARS, &off, &size) != 0 ||
+    if (!shm_header_known((const bwa_shm_header_t *)base) ||
+        bwa_shm_section_find(base, BWA_SHM_SEC_FMI_SCALARS, &off, &size) != 0 ||
         size != BWA_SHM_FMI_SCALARS_BYTES)
         return false;
-    int64_t fmi[3];
+    int64_t fmi[3], ref_len, sentinel;
     if (!FMI_search::shm_scalars_ok(base + off, fmi, NULL, 0)) return false;
-    /* The loads alias CP_OCC, SA_MS (packed 64-bit words), SA_LS and AMBS in
-     * place as typed arrays, so each must start at an offset aligned for its
-     * element type (the packer's 64-byte layout always is). */
-    static const struct { uint32_t kind; int fmi; size_t align; } sized[] = {
-        {BWA_SHM_SEC_FMI_CP_OCC, 0, alignof(CP_OCC)}, {BWA_SHM_SEC_FMI_SA_MS, 1, alignof(uint64_t)},
-        {BWA_SHM_SEC_FMI_SA_LS, 2, alignof(uint32_t)} };
-    for (const auto &r : sized)
-        if (bwa_shm_section_find(base, r.kind, &off, &size) != 0 ||
-            (int64_t)size != fmi[r.fmi] || off % r.align != 0)
-            return false;
+    std::memcpy(&ref_len, base + off, sizeof ref_len);
+    std::memcpy(&sentinel, base + off + 6 * sizeof(int64_t), sizeof sentinel);
+    if (!fmi_sections_ok(base, fmi, ref_len, sentinel)) return false;
     uint64_t off_ambs = 0, sz_ambs = 0, sz_anns = 0, off_names = 0, sz_names = 0;
     if (bwa_shm_section_find(base, BWA_SHM_SEC_BNS_STRUCT, &off, &size) != 0 ||
         size != sizeof(bntseq_t) ||
@@ -738,6 +805,12 @@ static bool index_sections_ok(const uint8_t *base)
     bntseq_t bns;
     std::memcpy(&bns, base + off, sizeof(bns));
     if (!indexEle::shm_bns_ok(&bns, sz_ambs, sz_anns, NULL, 0)) return false;
+    /* The FM-index rows and the BNS reference length must belong together, as
+     * the attach requires (fmi_bwt_matches_ann, which exits on a mismatch): a
+     * segment staged by an earlier build of this segment version, or a corrupted
+     * one, is otherwise called usable here. shm_bns_ok has refused l_pac <= 0;
+     * the bound keeps 2 * l_pac + 1 from overflowing. */
+    if (bns.l_pac > (BWA_SHM_MAX_REF_SEQ_LEN - 1) / 2 || ref_len != 2 * bns.l_pac + 1) return false;
     if (!indexEle::shm_names_walk((const char *)(base + off_names), sz_names, bns.n_seqs,
                                   NULL, NULL, 0))
         return false;
@@ -789,14 +862,14 @@ static void *huge_attach(const bwa_shm_header_t *stub, int *id_out, const char *
         std::memcpy(&hdr, m, sizeof(hdr));
         if (magic != BWA_SHM_MAGIC || hdr.reserved[1] != stub->reserved[1])
             *why = "it is not the index that was staged";
-        else if (!shm_header_known(&hdr) || hdr.cp_layout != BWA_SHM_CP_LAYOUT_DEFAULT ||
+        else if (!shm_header_known(&hdr) || hdr.cp_layout != stub->cp_layout ||
                  hdr.total_size > stub->reserved[2] || hdr.total_size < sizeof(bwa_shm_header_t))
-            *why = "its index header has another version or checkpoint layout, or a size past "
-                   "the segment or shorter than the header";
+            *why = "its index header has another version, or a checkpoint layout other than its "
+                   "stub's, or a size past the segment or shorter than the header";
         else if (!index_sections_ok((const uint8_t *)m))
-            *why = "its index lacks a section that every load reads, or has one past its "
-                   "end, misaligned for its type or of a size the load cannot use, or "
-                   "holds names or FM-index scalars a load rejects";
+            *why = "its index lacks a section that every load of its layout reads, or has "
+                   "one past its end, misaligned for its type or of a size the load cannot "
+                   "use, or holds names or FM-index scalars a load rejects";
         if (*why != NULL) {
             shmdt(m);
             m = (void *)-1;
@@ -907,7 +980,7 @@ static seg_state segment_state(const char *idx_path, bwa_shm_header_t *hdr,
     /* A complete 1 GB stub is as good as its segment: complete only if attach
      * would take it. One whose segment is gone (removed by hand, or by the
      * host) is reclaimed like a dead stage. */
-    if (magic == BWA_SHM_HUGE_MAGIC && stub_header_known(hdr) && is_huge_stub(hdr)) {
+    if (magic == BWA_SHM_HUGE_MAGIC && shm_header_known(hdr) && is_huge_stub(hdr)) {
         if (!judge_huge) return SEG_COMPLETE;   /* the caller wants the header only */
         int id;
         const char *why;
@@ -1466,6 +1539,13 @@ static void layout_drop_seed_jump(bwa_shm_layout_t *layout)
     layout->seed_jump_depth = 0;
 }
 
+/* The header's cp_layout that records `layout`'s checkpoint layout. */
+static uint16_t layout_cp_layout(const bwa_shm_layout_t *layout)
+{
+    return layout->tsa ? BWA_SHM_CP_LAYOUT_LOWMEM
+         : layout->compact ? BWA_SHM_CP_LAYOUT_COMPACT : BWA_SHM_CP_LAYOUT_DEFAULT;
+}
+
 /* A function try block: an allocation that throws while the sections are written
  * (the checkpoint conversion's and the densify pass's worker lists, among others) is
  * -1, like any other failure here, so the stager rolls its segment back rather than
@@ -1804,8 +1884,7 @@ try {
     memset(&hdr, 0, sizeof(hdr));
     hdr.version     = BWA_SHM_VERSION;
     hdr.n_sections  = (uint16_t)layout->n_sections;
-    hdr.cp_layout   = layout->tsa ? BWA_SHM_CP_LAYOUT_LOWMEM
-                    : layout->compact ? BWA_SHM_CP_LAYOUT_COMPACT : BWA_SHM_CP_LAYOUT_DEFAULT;
+    hdr.cp_layout   = layout_cp_layout(layout);
     hdr.total_size  = layout->total_size;
     hdr.reserved[0] = layout->stager_pid;
     hdr.reserved[1] = layout->stage_token;
@@ -1838,18 +1917,22 @@ void bwa_shm_layout_free(bwa_shm_layout_t *layout)
     }
 }
 
-int bwa_shm_pack_from_disk(const char *prefix, uint8_t **buf_out, uint64_t *len_out)
+int bwa_shm_pack_from_disk(const char *prefix, uint8_t **buf_out, uint64_t *len_out,
+                           bool compact, bool low_memory)
 {
     *buf_out = NULL;
     *len_out = 0;
 
     bwa_shm_layout_t layout;
-    if (bwa_shm_compute(prefix, &layout) != 0) return -1;
+    if (bwa_shm_compute(prefix, &layout, false, -1, 1, compact, low_memory) != 0) return -1;
 
     /* Zeroed, as a new segment is: bwa_shm_pack_into leaves the alignment
      * padding between sections unwritten, and a staged index is compared with
-     * this buffer byte for byte. */
-    uint8_t *buf = (uint8_t *)calloc(1, layout.total_size);
+     * this buffer byte for byte. Aligned to 4096 bytes: the low-memory
+     * layout's paired records are read by 64-byte line. */
+    const size_t bytes = ((size_t)layout.total_size + 4095) & ~(size_t)4095;
+    uint8_t *buf = (uint8_t *)aligned_alloc(4096, bytes);
+    if (buf != NULL) std::memset(buf, 0, bytes);
     if (buf == NULL) {
         bwa_shm_layout_free(&layout);
         return -1;
@@ -2007,8 +2090,9 @@ int bwa_shm_destroy(void)
 }
 
 /* The System V segment of a 1 GB stage that this process is packing, or -1.
- * Compact checkpoint conversion and SA high-part reads return read errors
- * through stage_guard for complete rollback. Other file readers can call exit
+ * Compact checkpoint conversion, SA high-part reads and the low-memory layout's
+ * text-sampled SA reads (FMI_search::tsa_read_into) return read errors through
+ * stage_guard for complete rollback. Other file readers can call exit
  * (err_fatal), skipping stage_guard: atexit then removes the segment, leaving
  * an incomplete stub and no pinned pages. _exit does not run this fallback;
  * worker read failures must return instead. */
@@ -2287,13 +2371,6 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     char idx_path[PATH_MAX];
     path_concat2(idx_path, BWA_SHM_IDX_PREFIX, name);
 
-    /* A 1 GB stage holds the default checkpoint layout only: its stub and
-     * attach checks know that segment version alone. */
-    if (huge && compact) {
-        std::fprintf(stderr, "[E::%s] --huge-pages cannot be combined with the compact checkpoint "
-                     "layout (--compact-occ or --low-memory); nothing was staged\n", __func__);
-        return -1;
-    }
     if (compact && target_sa_compx >= 0) {
         std::fprintf(stderr, "[E::%s] -u (SA densify) cannot be combined with the compact checkpoint "
                      "layout (--compact-occ or --low-memory); stage one or the other\n", __func__);
@@ -2382,11 +2459,11 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
         if (failed != NULL)
             std::fprintf(stderr, "[E::%s] %s(%s): %s\n", __func__, failed, idx_path,
                          std::strerror(probe_errno));
-        else if (hdr.magic == BWA_SHM_HUGE_MAGIC && !stub_header_known(&hdr))
+        else if (hdr.magic == BWA_SHM_HUGE_MAGIC && !shm_header_known(&hdr))
             std::fprintf(stderr, "[E::%s] '%s' has a 1 GB stub %s of version %u (checkpoint "
-                         "layout %u; expected version %u, layout 0), staged by another "
-                         "bwa-mem3. Not replacing it%s%s\n", __func__,
-                         name, idx_path, hdr.version, (unsigned)hdr.cp_layout, BWA_SHM_VERSION,
+                         "layout %u; expected version %u, layout 0 to %u), staged by another bwa-mem3. "
+                         "Not replacing it%s%s\n", __func__, name, idx_path, hdr.version,
+                         (unsigned)hdr.cp_layout, BWA_SHM_VERSION, BWA_SHM_CP_LAYOUT_LOWMEM,
                          registered ? "; bwa-mem3 shm -d removes it" : unreached,
                          registered ? "" : ". Do not delete the stub while the segment it "
                                            "names may exist, or that segment's pages stay "
@@ -2587,6 +2664,7 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     first->reserved[1] = layout.stage_token;
     if (huge) {
         first->version     = BWA_SHM_VERSION;
+        first->cp_layout   = layout_cp_layout(&layout);   /* the index's, as its header will */
         first->total_size  = layout.total_size;
         first->reserved[2] = huge_bytes;
         first->reserved[4] = stub_namespaces();
@@ -2866,12 +2944,13 @@ uint8_t *bwa_shm_attach(const char *prefix, size_t *len_out, size_t *map_len_out
     const bool from_huge = magic == BWA_SHM_HUGE_MAGIC && is_huge_stub(&hdr);
     if (from_huge) {
         munmap(m, len);
-        if (!stub_header_known(&hdr)) {
-            std::fprintf(stderr, "[E::%s] unsupported 1 GB stub version %u (checkpoint layout "
-                         "%u) in %s (expected version %u, layout 0): it was staged by a different "
+        if (!shm_header_known(&hdr)) {
+            std::fprintf(stderr, "[E::%s] unsupported 1 GB stub version %u (checkpoint layout %u) "
+                         "in %s (expected version %u, layout 0 to %u): it was staged by a different "
                          "bwa-mem3 release and is not attached; run bwa-mem3 shm -d (which removes "
                          "all staged indices), then stage it again with this release\n", __func__,
-                         hdr.version, (unsigned)hdr.cp_layout, idx_path, BWA_SHM_VERSION);
+                         hdr.version, (unsigned)hdr.cp_layout, idx_path, BWA_SHM_VERSION,
+                         BWA_SHM_CP_LAYOUT_LOWMEM);
             return NULL;
         }
         const bwa_shm_header_t stub = hdr;
@@ -3073,16 +3152,14 @@ static void print_shm_usage(void)
         "            compact layout (about 3 GB less shared memory on hg38); `mem`\n"
         "            attaches it with or without --compact-occ. One layout per\n"
         "            index: run `shm -d` to restage in another. BWA3_COMPACT_OCC\n"
-        "            does not apply to `shm`. Not with -u, -l, -d or\n"
-        "            --huge-pages (a 1 GB stage holds the default layout)\n"
+        "            does not apply to `shm`. Not with -u, -l or -d\n"
         "  --low-memory\n"
         "            stage the `mem --low-memory` layout: the compact layout with\n"
         "            paired counts plus the text-sampled suffix array from\n"
         "            <idxbase>.tsa16 (about 1.5 GB less again on hg38); fails if\n"
         "            that file is missing or stale. `mem` attaches it with or\n"
         "            without --low-memory. BWA3_LOW_MEMORY does not apply to\n"
-        "            `shm`. Not with -u, -l, -d or --huge-pages (as\n"
-        "            --compact-occ)\n"
+        "            `shm`. Not with -u, -l or -d\n"
         "  -u INT    densify the staged SA sample table to sample-rate shift INT\n"
         "            (in [0,6]) when it is denser than the on-disk rate. Trades a\n"
         "            one-time staging cost + extra shared memory for faster SA\n"
@@ -3098,15 +3175,20 @@ static void print_shm_usage(void)
         "            --compact-occ and --low-memory.\n"
         "  --huge-pages\n"
         "            stage the index on 1 GB huge pages: a System V shared memory\n"
-        "            segment from the host's reserved 1 GB pool (11 pages for a\n"
-        "            default hg38 stage; given 10, it stages the index without its\n"
-        "            seed jump table), which `mem` attaches as usual. Cuts dTLB\n"
-        "            page walks on Intel x86 and Graviton4 (arm64). Refused on AMD\n"
-        "            x86, where it measured no gain. Linux only; needs CAP_IPC_LOCK\n"
-        "            or membership of the vm.hugetlb_shm_group group, and one IPC\n"
-        "            namespace for the stage, `mem` and `shm -d`. Fails, staging\n"
-        "            nothing, when the pages cannot be had or the index is already\n"
-        "            staged on other pages.\n"
+        "            segment from the host's reserved 1 GB pool (on hg38 indexed at\n"
+        "            the default SA stride 8, 11 pages for a default stage, 8 with\n"
+        "            --compact-occ and 6 with --low-memory; one page fewer stages a\n"
+        "            default or --compact-occ index without its seed jump table; an\n"
+        "            index built with `index -u 2` keeps its denser samples in the\n"
+        "            first two and needs more), which `mem` attaches as\n"
+        "            usual. Cuts dTLB page walks on Intel x86 and Graviton4 (arm64).\n"
+        "            Refused on AMD x86, where it measured no gain. (Measured with\n"
+        "            the default layout; the compact layouts on 1 GB pages are not\n"
+        "            measured yet.) Linux only; needs CAP_IPC_LOCK or membership of\n"
+        "            the vm.hugetlb_shm_group group, and one IPC namespace for the\n"
+        "            stage, `mem` and `shm -d`. Fails, staging nothing, when the\n"
+        "            pages cannot be had or the index is already staged on other\n"
+        "            pages.\n"
         "  -h --help print this help and exit\n\n"
         "Stage with no flags: `bwa-mem3 shm <idxbase>` loads the index into\n"
         "POSIX shared memory; subsequent `bwa-mem3 mem <idxbase> ...` runs\n"
