@@ -11050,7 +11050,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
      * len*a outside --meth. Shared VERBATIM by Pass 1 and the two-wave second
      * pass so a deferred seed's h0 matches what Pass 1 would have staged. */
     auto seed_ext_score = [&](const mem_seed_t *sd, const mem_alnreg_t *ar,
-                              const uint8_t *rseq_w, const uint8_t *query_w) -> int {
+                              const uint8_t *rseq_w, const uint8_t *query_w, int lq) -> int {
         int sc = sd->len * opt->a;
         if (opt->meth_mode && ar->meth_strand_hyp >= 0) {
             /* Under --meth-context cpg the 7-code matrix: the window is labelled
@@ -11058,9 +11058,17 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
             int sm;
             const int8_t *seed_mat = meth_model_mat(opt, ar->meth_strand_hyp, &sm);
             const int64_t roff = sd->rbeg - rmax[0];
-            sc = 0;
-            for (int _i = 0; _i < sd->len; ++_i)
-                sc += seed_mat[ rseq_w[roff + _i] * sm + query_w[sd->qbeg + _i] ];
+            if (sm == 5) {
+                /* 5x5 matrix: the vector column sum, with the seed's place in the read
+                 * (lq bases) and in the window [rmax[0], rmax[1]) as the readable bytes. */
+                sc = bwa_diag_score5_in(seed_mat, sd->len, query_w + sd->qbeg, rseq_w + roff,
+                                        sd->qbeg, lq - sd->qbeg, (int) roff,
+                                        (int) (rmax[1] - sd->rbeg));
+            } else {
+                sc = 0;
+                for (int _i = 0; _i < sd->len; ++_i)
+                    sc += seed_mat[ rseq_w[roff + _i] * sm + query_w[sd->qbeg + _i] ];
+            }
         }
         return sc;
     };
@@ -11411,7 +11419,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                  * see seed_ext_score. Computed after the deferral check so a
                  * deferred seed's score is derived in the second wave, against
                  * the same window, only if it is actually extended. */
-                const int meth_seed_sc = seed_ext_score(s, a, rseq, query);
+                const int meth_seed_sc = seed_ext_score(s, a, rseq, query, l_query);
 
                 /* Per-seed extension staging (C3a): extracted verbatim into
                  * stage_seed_extension() so the second passes reuse the identical
@@ -12301,7 +12309,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                     gquery = extension_query(gl, gl_query);
                     gwin = true;
                 }
-                const int meth_seed_sc = seed_ext_score(ps, pa, grseq, gquery);
+                const int meth_seed_sc = seed_ext_score(ps, pa, grseq, gquery, gl_query);
                 stage_seed_extension(ps, pa, gc, gav, gquery, grseq, rmax,
                                      gchain_band, meth_seed_sc, gl_query,
                                      opt, fp_o_min, fp_e_min, fp_x_threshold,
@@ -12572,7 +12580,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                         if (query == NULL) query = extension_query(l, l_query);
                         have_window = true;
                     }
-                    const int meth_seed_sc = seed_ext_score(ds, da, rseq, query);
+                    const int meth_seed_sc = seed_ext_score(ds, da, rseq, query, l_query);
                     stage_seed_extension(ds, da, c, av, query, rseq, rmax,
                                          chain_band, meth_seed_sc, l_query,
                                          opt, fp_o_min, fp_e_min, fp_x_threshold,

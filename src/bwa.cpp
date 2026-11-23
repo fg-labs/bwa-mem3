@@ -591,6 +591,75 @@ static_assert(GEN_CIGAR_RSEQ_HEADROOM >= 31,
               "cig_blocks' forward remainder load reads up to 31 bytes past an M op ending at rlen");
 #endif
 
+/* bwa_diag_score5 for a stretch inside longer buffers: query has q_before bytes before it and
+ * q_after from its start to its end, rseq r_before and r_after likewise (all bases 0..4). The
+ * last L % W columns (W = 32 on AVX2, 16 on NEON) are one masked block, loaded ending at L when
+ * both buffers have the bytes before it, else from the remainder's start when both have W bytes
+ * from there, else summed by the scalar loop. Every lane read is inside the two buffers, and a
+ * masked lane's byte (0..4 before the stretch, anything past it) changes no kept lane's table
+ * index (see cig_lut_t / cig_neon_lut_make). Same integer sum as the per-column loop. */
+int bwa_diag_score5_in(const int8_t *mat, int L, const uint8_t *query, const uint8_t *rseq,
+                       int q_before, int q_after, int r_before, int r_after)
+{
+    int sc = 0, i = 0;
+#if defined(__AVX2__)
+    if (L >= 8) {
+        const cig_lut_t lut = cig_lut_make(mat);
+        const __m256i iota = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                                              16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
+        __m256i acc = _mm256_setzero_si256();
+        for (; i + 32 <= L; i += 32)
+            acc = cig_acc(acc, cig_lut_get(lut, _mm256_loadu_si256((const __m256i *) (rseq + i)),
+                                           _mm256_loadu_si256((const __m256i *) (query + i))));
+        const int rem = L - i;
+        if (rem > 0) {
+            if (q_before + L >= 32 && r_before + L >= 32) { // lanes 32 - rem .. 31 are new
+                const int b = L - 32;
+                const __m256i keep = _mm256_cmpgt_epi8(iota, _mm256_set1_epi8((char) (31 - rem)));
+                acc = cig_acc(acc, _mm256_and_si256(keep, cig_lut_get(lut, _mm256_loadu_si256((const __m256i *) (rseq + b)),
+                                                                      _mm256_loadu_si256((const __m256i *) (query + b)))));
+                i = L;
+            } else if (q_after - i >= 32 && r_after - i >= 32) { // lanes 0 .. rem - 1
+                const __m256i keep = _mm256_cmpgt_epi8(_mm256_set1_epi8((char) rem), iota);
+                acc = cig_acc(acc, _mm256_and_si256(keep, cig_lut_get(lut, _mm256_loadu_si256((const __m256i *) (rseq + i)),
+                                                                      _mm256_loadu_si256((const __m256i *) (query + i)))));
+                i = L;
+            }
+        }
+        sc = cig_hsum(acc);
+    }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    if (L >= 8) {
+        static const uint8_t iota_b[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        const int8x16x2_t lut = cig_neon_lut_make(mat);
+        const uint8x16_t iota = vld1q_u8(iota_b);
+        int32x4_t acc = vdupq_n_s32(0);
+        for (; i + 16 <= L; i += 16)
+            acc = cig_neon_acc(acc, cig_neon_lut_get(lut, vld1q_u8(rseq + i), vld1q_u8(query + i)));
+        const int rem = L - i;
+        if (rem > 0) {
+            if (q_before + L >= 16 && r_before + L >= 16) { // lanes 16 - rem .. 15 are new
+                const int b = L - 16;
+                const uint8x16_t keep = vcgtq_u8(iota, vdupq_n_u8((uint8_t) (15 - rem)));
+                acc = cig_neon_acc(acc, vandq_s8(cig_neon_lut_get(lut, vld1q_u8(rseq + b), vld1q_u8(query + b)),
+                                                 vreinterpretq_s8_u8(keep)));
+                i = L;
+            } else if (q_after - i >= 16 && r_after - i >= 16) { // lanes 0 .. rem - 1
+                const uint8x16_t keep = vcltq_u8(iota, vdupq_n_u8((uint8_t) rem));
+                acc = cig_neon_acc(acc, vandq_s8(cig_neon_lut_get(lut, vld1q_u8(rseq + i), vld1q_u8(query + i)),
+                                                 vreinterpretq_s8_u8(keep)));
+                i = L;
+            }
+        }
+        sc = vaddvq_s32(acc);
+    }
+#else
+    (void) q_before; (void) q_after; (void) r_before; (void) r_after;
+#endif
+    for (; i < L; ++i) sc += mat[rseq[i] * 5 + query[i]];
+    return sc;
+}
+
 /* bwa_gen_cigar4's reference window scratch, one per thread. */
 static inline u8vec_scratch_t &bwa_gen_cigar_rseq_scratch()
 {
