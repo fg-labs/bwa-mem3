@@ -1490,8 +1490,8 @@ ifeq ($(UNAME_S),Darwin)
 endif
 # Keep the standalone default -O2; coverage flags apply to both compilation and
 # linking in this single driver invocation. The stamp rebuilds on mode changes.
-fast_reader_selftest: src/fast_reader.c test/fast_reader_selftest.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
-	$(CC) -O2 -Wall -Wextra $(if $(COVERAGE),$(COVERAGE_FLAGS)) $(FAST_READER_TEST_INC) test/fast_reader_selftest.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+fast_reader_selftest: src/fast_reader.c src/fast_reader.h src/stage_prof.h test/fast_reader_selftest.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+	$(CC) -O2 -Wall -Wextra $(if $(COVERAGE),$(COVERAGE_FLAGS)) -DFR_TEST_SCAN_COUNTS $(FAST_READER_TEST_INC) test/fast_reader_selftest.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Differential test: fr_fastq vs kseq, byte-identical record parsing. Links only
 # zlib + zlib-ng + libdeflate (kseq.h is header-only), so it needs no bwa-mem3 build.

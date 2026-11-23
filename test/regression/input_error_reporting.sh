@@ -22,7 +22,8 @@
 #     reports), stdin, process substitution and named FIFOs whose writers
 #     start late, and not for a `<cmd` input or under --legacy-reader, so the
 #     legs below exercise it; the process-substitution and FIFO runs give the
-#     plain files' records;
+#     plain files' records, and so does a BGZF block followed by a plain gzip
+#     member (serial, with decode workers, and under --legacy-reader);
 #   - a malformed record in the first slice (single-end at -t 1 and -t 4,
 #     record 0 or, with -C and comments, record 5; paired-end with the bad
 #     record first in either file; on stdin; while draining the 2nd file
@@ -386,6 +387,36 @@ engaged_check "read-ahead runs for FIFOs whose writers start late" yes "$rc"
 wait "${writers[@]}" || fail "FIFO writers"
 writers=()
 same_records "FIFOs whose writers start late"
+
+# A BGZF block followed by a plain gzip member (`cat` of a BGZF file and a gzip
+# file) is one valid gzip stream, and so is a BGZF block followed by a member
+# whose extra field does not parse as subfields: here BC (with the right
+# BSIZE) and then an XP subfield that declares 4 bytes where XLEN leaves 2
+# (gzip skips the whole extra field), then the BGZF EOF marker. Neither second
+# member is a BGZF block. The fast reader decodes the first block, then hands
+# the rest to its gzip decoder; serial, with decode workers (which start), and
+# under --legacy-reader (zlib's gzread) the records are the plain files'.
+{
+    bgzf_block "$W/blk1.fq"
+    gzip -n -c < "$W/blk2.fq"
+} > "$W/mixed.fq.gz" || fail "write the BGZF-then-gzip fixture"
+{
+    bgzf_block "$W/blk1.fq"
+    bgzf_block "$W/blk2.fq" 'XP\0004\0000\0253\0253'
+    bgzf_block "$W/empty.fq"
+} > "$W/bad_extra.fq.gz" || fail "write the BGZF-then-malformed-extra-field fixture"
+for leg in "mixed.fq.gz:BGZF then gzip" "bad_extra.fq.gz:BGZF then a malformed extra field"; do
+    fq=$W/${leg%%:*} label=${leg#*:}
+    gzip -dc "$fq" | cmp -s - "$W/good.fq" || fail "the $label fixture does not decode to the reads"
+    BWA_MEM3_BGZF_THREADS=0 engaged "read-ahead runs for $label" yes "$R" "$fq" "$fq"
+    same_records "$label"
+    BWA_MEM3_BGZF_THREADS=2 engaged "read-ahead runs for $label, decode workers" yes "$R" "$fq" "$fq"
+    grep -qxF '[0000] bgzf_threads: 2 and 2 decode workers started' "$W/err.txt" \
+        || fail "$label: the decode workers did not start"
+    same_records "$label, decode workers"
+    engaged "no read-ahead for $label under --legacy-reader" no --legacy-reader "$R" "$fq" "$fq"
+    same_records "$label, --legacy-reader"
+done
 
 expect "malformed first record, SE -t 1" 1 "$E1" fatal -- -t 1 "$R" "$W/bad_first.fq"
 expect "malformed first record, SE -t 4" 1 "$E1" fatal -- -t 4 "$R" "$W/bad_first.fq"
