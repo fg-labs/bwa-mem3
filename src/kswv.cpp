@@ -1494,7 +1494,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
 
     /* Two-target-row cell: rows i and i+1 at column j in one body. Row i's
      * diagonal is H0[j] (= H(i-1,j-1)); row i+1's diagonal is row i's H at the
-     * PREVIOUS column, passed in via DIN, and its vertical carry is row i's f21_0,
+     * PREVIOUS column, carried in d1, and its vertical carry is row i's f21_0,
      * handed over in a register. Only row i+1's H and F reach memory (row i's are
      * consumed entirely by row i+1), so the pair costs five memory ops for two
      * cells. Arithmetic is cell-for-cell identical to KSWV_NEON_U8_CELL. The
@@ -1504,8 +1504,8 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
      * QE_BLK for a post-row rescan; or inline, tracking the argmax column per
      * row (j_v, strict-greater blend). BND0/BND1 are the per-row boundary masks;
      * APPLY_BND/NEED_DUMMY fold at compile time like the one-row macro.
-     * Persistent per-sweep regs: imax0/1, e11_0/1, d1/d1b (+ col0/1, j_v inline). */
-#define KSWV_NEON_U8_CELL_PAIR(APPLY_BND, BND0, BND1, NEED_DUMMY, DIN, DOUT)     \
+     * Persistent per-sweep regs: imax0/1, e11_0/1, d1 (+ col0/1, j_v inline). */
+#define KSWV_NEON_U8_CELL_PAIR(APPLY_BND, BND0, BND1, NEED_DUMMY)               \
         {                                                                       \
             uint8x16_t s2 = vld1q_u8(seq2SoA + j * SIMD_WIDTH8);                 \
             uint8x16_t f11 = vld1q_u8(F + (j + 1) * SIMD_WIDTH8);                \
@@ -1539,7 +1539,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                              vqsubq_u8(e11_0, e_ins_vec));                       \
             uint8x16_t f21_0 = vmaxq_u8(vqsubq_u8(hme0, oe_del_vec),             \
                                         vqsubq_u8(f11, e_del_vec));              \
-            /* ---- Row i+1 (diagonal DIN = row i's prev-col H; vcarry f21_0) -- */ \
+            /* ---- Row i+1 (diagonal d1 = row i's prev-col H; vcarry f21_0) -- */\
             uint8x16_t sbt1 = vqtbl1q_u8(permSft, veorq_u8(s1_1, s2));           \
             if (NEED_DUMMY && !USQADD)                                           \
                 sbt1 = vbslq_u8(cmpq, sft_vec, sbt1);                            \
@@ -1547,10 +1547,10 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                 sbt1 = vbslq_u8(vceqq_u8(s2, active_frread_1), freedval_vec, sbt1); \
             uint8x16_t m11_1;                                                    \
             if (USQADD) {                                                        \
-                m11_1 = NEON_SQADD_U8((DIN), sbt1);                              \
+                m11_1 = NEON_SQADD_U8(d1, sbt1);                                 \
                 if (APPLY_BND) m11_1 = vbslq_u8((BND1), zero_vec, m11_1);        \
             } else {                                                            \
-                m11_1 = vqaddq_u8((DIN), sbt1);                                  \
+                m11_1 = vqaddq_u8(d1, sbt1);                                     \
                 if (APPLY_BND) m11_1 = vbslq_u8((BND1), zero_vec, m11_1);        \
                 m11_1 = vqsubq_u8(m11_1, sft_vec);                              \
             }                                                                   \
@@ -1565,7 +1565,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                                         vqsubq_u8(f21_0, e_del_vec));            \
             vst1q_u8(H1 + (j + 1) * SIMD_WIDTH8, h11_1);                         \
             vst1q_u8(F + (j + 1) * SIMD_WIDTH8, f21_1);                          \
-            (DOUT) = h11_0;                                                      \
+            d1 = h11_0;                                                          \
             if (!LazyQE) j_v = vaddq_u8(j_v, one_vec);                           \
         }
 
@@ -1647,7 +1647,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
     /* The pipelined sweep (KSWV_U8_SKEW below, the default outside Apple
      * builds) computes this cell split across its stages; a change here must
      * be made there too. */
-#define KSWV_NEON_U8_CELL_PAIR_FS(APPLY_BND, BND0, BND1, NEED_DUMMY, COLBND, ZERO, DIN, DOUT) \
+#define KSWV_NEON_U8_CELL_PAIR_FS(APPLY_BND, BND0, BND1, NEED_DUMMY, COLBND, ZERO) \
         {                                                                       \
             uint8x16_t s2 = vld1q_u8(seq2SoA + j * SIMD_WIDTH8);                 \
             uint8x16_t f11 = vld1q_u8(F + (j + 1) * SIMD_WIDTH8);                \
@@ -1669,9 +1669,9 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             else col0 = vbslq_u8(vcgtq_u8(g0_, imax0), j_v, col0);               \
             imax0 = vmaxq_u8(imax0, g0_);                                        \
             e11_0 = vmaxq_u8(t0_, vqsubq_u8(e11_0, e_ins_vec));                  \
-            /* ---- Row i+1 (diagonal DIN, vertical carry f0_) ---- */           \
+            /* ---- Row i+1 (diagonal d1, vertical carry f0_) ---- */            \
             uint8x16_t m1_;                                                      \
-            KSWV_U8_FS_M11(m1_, (DIN), s1_1, active_frread_1, APPLY_BND, BND1, NEED_DUMMY, ZERO) \
+            KSWV_U8_FS_M11(m1_, d1, s1_1, active_frread_1, APPLY_BND, BND1, NEED_DUMMY, ZERO)    \
             const uint8x16_t g1_ = vmaxq_u8(m1_, f0_);                           \
             const uint8x16_t t1_ = vqsubq_u8(g1_, oe_vec);                       \
             vst1q_u8(F + (j + 1) * SIMD_WIDTH8,                                  \
@@ -1681,7 +1681,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             imax1 = vmaxq_u8(imax1, g1_);                                        \
             e11_1 = vmaxq_u8(t1_, vqsubq_u8(e11_1, e_ins_vec));                  \
             vst1q_u8(H1 + (j + 1) * SIMD_WIDTH8, h1_);                           \
-            (DOUT) = h0_;                                                        \
+            d1 = h0_;                                                            \
             if (!LazyQE) j_v = vaddq_u8(j_v, one_vec);                           \
         }
 
@@ -1701,54 +1701,15 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             for (; j < jend_; j++) BODY                                         \
             if ((j % QE_BLK) == 0) { CKPT }                                     \
         }
-    /* Two-column unrolled twin of KSWV_U8_BLOCKS for the two-row body. The
-     * row-i diagonal hand-off alternates between d1 and d1b, so the loop-
-     * carried value never needs a register copy (with a single carried d1 the
-     * compiler emitted one `mov` per column to rotate it). An odd tail column
-     * -- only a partial block or the biased body's jdummy can produce one --
-     * runs once and copies d1b back so d1 holds the latest value when the
-     * next range starts.
-     *
-     * Gated on __APPLE__ (Apple silicon): +1 to +3.5% on the isolated kernel
-     * there, but -0.3 to -0.6% on Neoverse V2, where the scalar address
-     * arithmetic the unroll trades for the `mov` costs more. We test __APPLE__,
-     * not APPLE_SILICON: simd_compat.h defines APPLE_SILICON on every aarch64
-     * target (it is the codebase-wide NEON synonym), so gating on it would pull
-     * the unroll onto Graviton too; __APPLE__ is Apple-only. Non-Apple builds
-     * alias this to the rolled loop with d1 as both diagonal registers, i.e.
-     * the original code. */
-#if defined(__APPLE__)
-#define KSWV_U8_BLOCKS2_DRIVE(hi, CKPT, CELL, ...)                              \
-        for (; j < (hi); ) {                                                    \
-            const int jnb_ = ((j / QE_BLK) + 1) * QE_BLK;                       \
-            const int jend_ = jnb_ < (hi) ? jnb_ : (hi);                        \
-            for (; j + 1 < jend_; ) {                                           \
-                CELL(__VA_ARGS__, d1, d1b)                                      \
-                j++;                                                            \
-                CELL(__VA_ARGS__, d1b, d1)                                      \
-                j++;                                                            \
-            }                                                                   \
-            if (j < jend_) {                                                    \
-                CELL(__VA_ARGS__, d1, d1b)                                      \
-                j++;                                                            \
-                d1 = d1b;                                                       \
-            }                                                                   \
-            if ((j % QE_BLK) == 0) { CKPT }                                     \
-        }
-#else
-#define KSWV_U8_BLOCKS2_DRIVE(hi, CKPT, CELL, ...)                              \
-        KSWV_U8_BLOCKS(hi, CKPT, CELL(__VA_ARGS__, d1, d1))
-#endif
-    /* The two-row drivers for the original cell and the FScan cell: one loop
-     * shape (above), the cell macro and its arguments passed through. */
+    /* The two-row drivers for the original cell and the FScan cell: the
+     * rolled block loop above, with row i+1's diagonal carried in d1. */
 #define KSWV_U8_BLOCKS2(hi, CKPT, APPLY_BND, BND0, BND1, NEED_DUMMY)            \
-        KSWV_U8_BLOCKS2_DRIVE(hi, CKPT, KSWV_NEON_U8_CELL_PAIR,                 \
-                              APPLY_BND, BND0, BND1, NEED_DUMMY)
+        KSWV_U8_BLOCKS(hi, CKPT, KSWV_NEON_U8_CELL_PAIR(APPLY_BND, BND0, BND1, NEED_DUMMY))
 #define KSWV_U8_BLOCKS2_FS(hi, CKPT, APPLY_BND, BND0, BND1, NEED_DUMMY, COLBND, ZERO) \
-        KSWV_U8_BLOCKS2_DRIVE(hi, CKPT, KSWV_NEON_U8_CELL_PAIR_FS,              \
-                              APPLY_BND, BND0, BND1, NEED_DUMMY, COLBND, ZERO)
+        KSWV_U8_BLOCKS(hi, CKPT, KSWV_NEON_U8_CELL_PAIR_FS(APPLY_BND, BND0, BND1, \
+                                                           NEED_DUMMY, COLBND, ZERO))
     /* KSWV_U8_FS_SKEW selects the pipelined sweep below: on by default outside
-     * Apple builds (which keep the two-column unrolled driver above), and
+     * Apple builds (which run the rolled KSWV_U8_BLOCKS2_FS above), and
      * settable either way (-DKSWV_U8_FS_SKEW=0 / =1), e.g. to run it on a Mac. */
 #ifndef KSWV_U8_FS_SKEW
 #if defined(__APPLE__)
@@ -1911,9 +1872,6 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             uint8x16_t col0 = zero_vec, col1 = zero_vec;
             uint8x16_t e11_0 = zero_vec, e11_1 = zero_vec;
             uint8x16_t d1 = zero_vec, j_v = zero_vec;
-#if defined(__APPLE__)
-            uint8x16_t d1b = zero_vec;   /* alternate diagonal register, KSWV_U8_BLOCKS2 */
-#endif
 
             /* Freed-cell override built once per row for BOTH rows of the pair
              * (s1 differs between them); see the one-row body below for the
@@ -2208,7 +2166,6 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
 #undef KSWV_U8_SK_UNROLL2
 #endif
 #undef KSWV_U8_BLOCKS2
-#undef KSWV_U8_BLOCKS2_DRIVE
 #undef KSWV_U8_CKPT_ONE
 #undef KSWV_U8_CKPT_PAIR
 #undef KSWV_U8_BLOCKS
@@ -2846,54 +2803,11 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
             for (; j < jend_; j++) BODY                                         \
             if ((j % QE_BLK) == 0) { CKPT }                                     \
         }
-    /* Two-column unrolled twin for the two-row body (see KSWV_U8_BLOCKS2);
-     * gated on __APPLE__ (Apple silicon), the rolled loop elsewhere. See
-     * KSWV_U8_BLOCKS2 for why __APPLE__ and not APPLE_SILICON. */
-#if defined(__APPLE__)
+    /* The two-row drivers (original and FScan cell): the rolled block loop. */
 #define KSWV_16_BLOCKS2(hi, CKPT, APPLY_BND, BND0, BND1)                        \
-        for (; j < (hi); ) {                                                    \
-            const int jnb_ = ((j / QE_BLK) + 1) * QE_BLK;                       \
-            const int jend_ = jnb_ < (hi) ? jnb_ : (hi);                        \
-            for (; j + 1 < jend_; ) {                                           \
-                KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1, d1, d1b)          \
-                j++;                                                            \
-                KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1, d1b, d1)          \
-                j++;                                                            \
-            }                                                                   \
-            if (j < jend_) {                                                    \
-                KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1, d1, d1b)          \
-                j++;                                                            \
-                d1 = d1b;                                                       \
-            }                                                                   \
-            if ((j % QE_BLK) == 0) { CKPT }                                     \
-        }
-#else
-#define KSWV_16_BLOCKS2(hi, CKPT, APPLY_BND, BND0, BND1)                        \
-        KSWV_16_BLOCKS(hi, CKPT, KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1, d1, d1))
-#endif
-    /* FScan twin of KSWV_16_BLOCKS2, same platform split and reasons. */
-#if defined(__APPLE__)
+        KSWV_16_BLOCKS(hi, CKPT, KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1))
 #define KSWV_16_BLOCKS2_FS(hi, CKPT, APPLY_BND)                                 \
-        for (; j < (hi); ) {                                                    \
-            const int jnb_ = ((j / QE_BLK) + 1) * QE_BLK;                       \
-            const int jend_ = jnb_ < (hi) ? jnb_ : (hi);                        \
-            for (; j + 1 < jend_; ) {                                           \
-                KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND, d1, d1b)                   \
-                j++;                                                            \
-                KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND, d1b, d1)                   \
-                j++;                                                            \
-            }                                                                   \
-            if (j < jend_) {                                                    \
-                KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND, d1, d1b)                   \
-                j++;                                                            \
-                d1 = d1b;                                                       \
-            }                                                                   \
-            if ((j % QE_BLK) == 0) { CKPT }                                     \
-        }
-#else
-#define KSWV_16_BLOCKS2_FS(hi, CKPT, APPLY_BND)                                 \
-        KSWV_16_BLOCKS(hi, CKPT, KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND, d1, d1))
-#endif
+        KSWV_16_BLOCKS(hi, CKPT, KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND))
 #define KSWV_16_CKPT_PAIR                                                       \
         if (LazyQE) {                                                           \
             vst1q_s16(blockMax  + (j / QE_BLK - 1) * SIMD_WIDTH16, imax0);      \
@@ -2904,11 +2818,11 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
 
     /* Two-target-row cell: rows i and i+1 at column j in one body; the int16
      * twin of KSWV_NEON_U8_CELL_PAIR. Row i's diagonal is H0[j]; row i+1's is
-     * row i's previous-column H (passed in via DIN) and its vertical carry is
+     * row i's previous-column H (carried in d1) and its vertical carry is
      * row i's f21_0 (register). LazyQE writes row i's H back into the dead
      * diagonal slot H0[j] for the post-row rescan and checkpoints both rows'
      * running maxima; otherwise the argmax column is tracked inline (l_vec). */
-#define KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1, DIN, DOUT)                \
+#define KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1)                          \
     {                                                                           \
         int16x8_t s2  = vld1q_s16(seq2SoA + j * SIMD_WIDTH16);                  \
         int16x8_t f11 = vld1q_s16(F + (j + 1) * SIMD_WIDTH16);                  \
@@ -2927,10 +2841,10 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
         e11_0 = vmaxq_s16(vsubq_s16(mf0, oe_ins_vec), vsubq_s16(e11_0, e_ins_vec)); \
         int16x8_t f21_0 = vmaxq_s16(vsubq_s16(me0, oe_del_vec),                 \
                                     vsubq_s16(f11, e_del_vec));                 \
-        /* ---- Row i+1 (diagonal DIN = row i's prev-col H; vcarry f21_0) -- */ \
+        /* ---- Row i+1 (diagonal d1 = row i's prev-col H; vcarry f21_0) -- */  \
         int16x8_t sbt1;                                                         \
         KSWV16_SBT(s1_1, s2, sbt1, active_frread_1);                            \
-        int16x8_t m11_1 = vaddq_s16((DIN), sbt1);                               \
+        int16x8_t m11_1 = vaddq_s16(d1, sbt1);                                  \
         if (APPLY_BND) m11_1 = KSWV16_ZERO_BND(m11_1, (BND1));                  \
         int16x8_t me1  = vmaxq_s16(vmaxq_s16(m11_1, e11_1), zero_vec);          \
         int16x8_t h11_1 = vmaxq_s16(me1, f21_0);                                \
@@ -2942,14 +2856,14 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
                                     vsubq_s16(f21_0, e_del_vec));               \
         vst1q_s16(H1 + (j + 1) * SIMD_WIDTH16, h11_1);                          \
         vst1q_s16(F  + (j + 1) * SIMD_WIDTH16, f21_1);                          \
-        (DOUT) = h11_0;                                                         \
+        d1 = h11_0;                                                             \
         if (!LazyQE) l_vec = vaddq_s16(l_vec, one_vec);                         \
     }
 
     /* FScan twin of KSWV_NEON_16_CELL_PAIR (see KSWV_NEON_16_CELL_FS). Only
      * the query half of the boundary mask survives, built once per column for
      * both rows when APPLY_BND. */
-#define KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND, DIN, DOUT)                         \
+#define KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND)                                   \
     {                                                                           \
         int16x8_t s2  = vld1q_s16(seq2SoA + j * SIMD_WIDTH16);                  \
         int16x8_t f11 = vld1q_s16(F + (j + 1) * SIMD_WIDTH16);                  \
@@ -2970,10 +2884,10 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
         else col0 = vbslq_s16(vcgtq_s16(g0_, imax0), l_vec, col0);              \
         imax0 = vmaxq_s16(imax0, g0_);                                          \
         e11_0 = vmaxq_s16(t0_, vsubq_s16(e11_0, e_ins_vec));                    \
-        /* ---- Row i+1 (diagonal DIN, vertical carry f0_) ---- */              \
+        /* ---- Row i+1 (diagonal d1, vertical carry f0_) ---- */               \
         int16x8_t sbt1;                                                         \
         KSWV16_SBT(s1_1, s2, sbt1, active_frread_1);                            \
-        int16x8_t m1_ = vaddq_s16((DIN), sbt1);                                 \
+        int16x8_t m1_ = vaddq_s16(d1, sbt1);                                    \
         if (APPLY_BND) m1_ = KSWV16_ZERO_BND(m1_, cb_);                         \
         const int16x8_t g1_ = vmaxq_s16(vmaxq_s16(m1_, f0_), zero_vec);         \
         const int16x8_t t1_ = vsubq_s16(g1_, oe_vec);                           \
@@ -2984,7 +2898,7 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
         imax1 = vmaxq_s16(imax1, g1_);                                          \
         e11_1 = vmaxq_s16(t1_, vsubq_s16(e11_1, e_ins_vec));                    \
         vst1q_s16(H1 + (j + 1) * SIMD_WIDTH16, h1_);                            \
-        (DOUT) = h0_;                                                           \
+        d1 = h0_;                                                               \
         if (!LazyQE) l_vec = vaddq_s16(l_vec, one_vec);                         \
     }
 
@@ -3005,9 +2919,6 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
             int16x8_t col0 = zero_vec, col1 = zero_vec;
             int16x8_t e11_0 = zero_vec, e11_1 = zero_vec;
             int16x8_t d1 = zero_vec, l_vec = zero_vec;
-#if defined(__APPLE__)
-            int16x8_t d1b = zero_vec;    /* alternate diagonal register, KSWV_16_BLOCKS2 */
-#endif
 
             /* Rank-1 freed-cell override per row (see the one-row body). */
             int16x8_t freedval_vec16, active_frread_0, active_frread_1;

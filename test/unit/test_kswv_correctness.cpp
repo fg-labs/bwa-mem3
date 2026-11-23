@@ -542,8 +542,7 @@ TEST_CASE("kswv u16 rescue: ROWPAIR/LAZYQE configurations agree, and one-row mat
 // The biased u8 body (BWA3_RESCUE_USQADD=0) is a distinct instantiation: it
 // replaces the saturating add with add+bias+saturating-subtract and splits the
 // column range at a data-dependent jdummy, whose partial final block can be an
-// odd column count -- the exact path the two-column unroll's odd-tail branch
-// (`if (j < jend_) { ...; d1 = d1b; }`) handles. No other case drives USQADD=0.
+// odd column count. No other case drives USQADD=0.
 // Pairing is held ON so it is the two-row biased body (and its odd tail) that
 // USQADD toggles; the odd query lengths in build_edge_cases make the tail odd.
 // x86 builds (AVX2 and AVX-512BW) also run every check with pairing OFF, since
@@ -767,8 +766,8 @@ TEST_CASE("kswv u8 rescue: BWA3_RESCUE_FSCAN off == on in every u8 body, and FSC
 // of one, two and three columns and ranges ending just past a block. The
 // pipelined body must agree with the unpipelined 13-op body (FSCAN off) on
 // every field and with the scalar oracle, at the default and an adjacent-gap
-// scoring, with and without USQADD and lazy QE. Apple builds keep the
-// two-column unrolled sweep, which this case then covers the same way.
+// scoring, with and without USQADD and lazy QE. Apple builds run the rolled
+// two-row sweep (no pipeline), which this case then covers the same way.
 TEST_CASE("kswv u8 FScan: the two-row sweep agrees with FSCAN off and scalar at every short query length"
           * doctest::test_suite("unit/kswv")) {
     std::mt19937 rng(424242);
