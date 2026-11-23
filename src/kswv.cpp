@@ -766,10 +766,12 @@ static bool rescue_score2_bits_enabled() { return rescue_env_on("BWA3_RESCUE_SCO
 __attribute__((unused))   // read by the NEON and AVX-512BW kernels only
 static bool rescue_rowpair_enabled() { return rescue_env_on("BWA3_RESCUE_ROWPAIR"); }
 /* The AVX2 u8 FScan body's two-row sweep (kswv256_u8_impl): BWA3_RESCUE_ROWPAIR when it is set
- * (1 on, 0 off, on any host), else the host default, on for AMD only
- * (bwa3_kswv_avx2_rowpair_host_default: a measured win on Zen 3 and on Zen 4 at the AVX2 tier,
- * a loss on some workloads on Intel). Read on every call, as rescue_rowpair_enabled is, so a
- * test can flip it; the choice and its source are logged once at -v 3. */
+ * and not empty, on any host (rescue_env_toggle: off if it starts with '0', else on, as
+ * rescue_env_on reads it), else the host default: on for AMD, and on Intel only for a reference
+ * of at least KSWV_AVX2_ROWPAIR_INTEL_MIN_LPAC bases (bwa3_kswv_avx2_rowpair_host_default: a
+ * measured win on Zen 3 and on Zen 4 at the AVX2 tier, and on Intel for hg38, but a loss on
+ * Intel for chr21). Read on every call, as rescue_rowpair_enabled is, so a test can flip it; the
+ * choice and its source are logged once at -v 3. */
 __attribute__((unused))   // read by the AVX2 u8 kernel only
 static bool rescue_rowpair_avx2_enabled()
 {
@@ -779,7 +781,7 @@ static bool rescue_rowpair_avx2_enabled()
     std::call_once(logged, [&] {
         if (bwa_verbose >= 3)
             fprintf(stderr, "[M::kswv256_u8] AVX2 u8 rescue two-row sweep: %s (%s)\n", on ? "on" : "off",
-                    (e && *e) ? "BWA3_RESCUE_ROWPAIR" : "host default: on for AMD only");
+                    (e && *e) ? "BWA3_RESCUE_ROWPAIR" : "host default: on for AMD, and on Intel for a large reference");
     });
     return on;
 }

@@ -117,6 +117,7 @@ static inline void mem_batch_purge(void)
 #include "bwa_hugepages.h"
 #include "fast_reader_bseq.h"
 #include "rescue_band.h"
+#include "simd_dispatch.h" /* bwa3_kswv_set_ref_len: the AVX2 kswv two-row default */
 #include "alt_lift.h"   /* --alt-project */
 
 /* --cohort-slices / BWA_MEM3_COHORT_SLICES. Named here rather than repeated at
@@ -433,6 +434,7 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
 #else
     if (l_pac > 0) mem_batch_purge_setup(false);
 #endif
+    if (l_pac > 0) bwa3_kswv_set_ref_len(l_pac); // the AVX2 kswv two-row default depends on it on Intel
     const int64_t scratch_reads = (int64_t) nthreads * BATCH_SIZE * w.xbatch_ext;
     w.chain_scratch = (mem_chain_v*) malloc (scratch_reads * sizeof(mem_chain_v));
     w.seed_scratch  = (mem_seed_t *) calloc(scratch_reads * AVG_SEEDS_PER_READ,

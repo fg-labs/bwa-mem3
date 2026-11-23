@@ -89,21 +89,21 @@ bool rescue_band_enabled()
  * band kernel's 32, so a hull cell costs about half a band cell and the gate as written no longer
  * measures what it claims. In whole runs there (Zen 5, -t 16) the band pass cost more thread-s
  * than the kswv time it removed at every pct measured (kswv pass 0 saved vs band pass 0 spent:
- * wgs-5M 2.0 vs 2.9 at 85, 0.5 vs 0.7 at 40; wes-5M 3.7 vs 4.5 and 0.9 vs 1.0), and wall was best
- * with no pass-0 band at all (10 interleaved reps, vs the 85 default: wes-5M -0.9 %, p = 0.015;
- * wgs-5M level), while forcing the AVX2 kswv tier on the same host restores the band's win (band
+ * 5M-pair WGS slice 2.0 vs 2.9 at 85, 0.5 vs 0.7 at 40; 5M-pair WES slice 3.7 vs 4.5 and 0.9 vs 1.0), and wall was best
+ * with no pass-0 band at all (10 interleaved reps, vs the 85 default: 5M-pair WES slice -0.9 %, p = 0.015;
+ * 5M-pair WGS slice level), while forcing the AVX2 kswv tier on the same host restores the band's win (band
  * harness, per job: -4.4 % at 85, -5.2 % at 100). So the default was 0 exactly where kswv runs 64
  * lanes; pruning and banded pass 1 (whose cost model compares a band against kswv on the same rows,
  * take_pass1) are unchanged there. The single-thread band harness over WGS dumps still shows a
  * small per-job pass-0 win at that tier (3.79 -> 3.71 us at 85), so this is a whole-run finding to
  * revisit with a 64-lane band kernel. Re-measured after the two-row u8 kswv sweep (#646) made a hull
- * cell cheaper still (Zen 4, wgs-5M, -t 16, 5 interleaved reps, wall vs 0): 40 +0.07 %, 85 -0.06 %,
+ * cell cheaper still (Zen 4, 5M-pair WGS slice, -t 16, 5 interleaved reps, wall vs 0): 40 +0.07 %, 85 -0.06 %,
  * 100 -0.08 %, all inside the 0.6 s round spread, the band pass spending about what it saved in kswv
  * pass 0 (1.0 / 4.1 / 5.6 thread-s), so 0 stayed, until lazy score2 (below). On NEON the default is 100: since the two-row band kernel
  * (rb_dp_wave2) a band cell costs no more than a kswv hull cell, and in whole runs on Graviton4
- * (-t 16, interleaved reps) 100 beat 85 on wgs-5M by 0.7 % wall (3 reps; 120 and 150 within
- * 0.15 % of 100, 60 worse than 85) and on wes-5M by 0.5 % (3 reps). The AVX2 tier kept 85 then: on
- * Zen 5 forced to it, 100 was -0.5 % on wgs-5M but mixed on wes-5M. Output is the same at every
+ * (-t 16, interleaved reps) 100 beat 85 on 5M-pair WGS slice by 0.7 % wall (3 reps; 120 and 150 within
+ * 0.15 % of 100, 60 worse than 85) and on 5M-pair WES slice by 0.5 % (3 reps). The AVX2 tier kept 85 then: on
+ * Zen 5 forced to it, 100 was -0.5 % on 5M-pair WGS slice but mixed on 5M-pair WES slice. Output is the same at every
  * value: the gate only picks which of two exact kernels runs. The AVX-512BW measurements predate
  * the u8 kswv's two-row sweep (BWA3_RESCUE_ROWPAIR), which makes a hull cell cheaper still (the
  * re-sweep below is after it).
@@ -111,7 +111,7 @@ bool rescue_band_enabled()
  * Lazy score2 (round 1 at the ungapped floor, no row maxima, no round 2 for most parents) then cut
  * a banded parent's cost well below what those measurements saw, and the pruned windows it bands
  * (with the hit gate at 1000, rescue_prune_max_hits_default) now beat the 64-lane hull on the
- * AVX-512BW tier as well (Zen 4, wgs-5M, -t 16, interleaved, CPU = user + sys, against the old
+ * AVX-512BW tier as well (Zen 4, 5M-pair WGS slice, -t 16, interleaved, CPU = user + sys, against the old
  * default of no pass-0 banding and a 400 gate, 395.3 s): 60 383.4 s, 85 383.3 s (-3.0 %), 100
  * 382.4 s (-3.3 %); rescue pass-0 kswv 61 -> 14 thread-s. So the AVX-512BW tier took 85, as AVX2
  * did (100 and 85 are inside the run spread there), until the re-sweep below.

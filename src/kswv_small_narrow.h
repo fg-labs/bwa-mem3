@@ -23,8 +23,10 @@
  * and every tier gives the same results), and both objects are built from the same arguments, so
  * either kernel writes the same aln[] entry. Two 16-bit exceptions stay on the wide kernel, where
  * the AVX2 kernel's result for a pair can differ: a call that mixes pairs with and without a
- * KSW_XSTOP target (stops_uniform) and gap costs whose int16 arithmetic can wrap (gaps16_fit). The objects hold only per-call scratch, so phase 0
- * and phase 1 of a pair may run on different ones.
+ * KSW_XSTOP target (stops_uniform) and gap costs outside the nonnegative int16 bound (gaps16_fit):
+ * every open and extend must be non-negative, and open plus twice the extend must be at most
+ * INT16_MAX for both gap types. The objects hold only per-call scratch, so phase 0 and phase 1 of
+ * a pair may run on different ones.
  *
  * The narrow kernel is built on first use (make_narrow), not with the wide one: an object that
  * only ever sees wide calls does not pay for a second kernel's construction, freed-cell detection
@@ -53,9 +55,10 @@ public:
     /* Whether a call of numPairs runs on the narrow (AVX2) kernel, by size alone. */
     static bool narrow8(int32_t numPairs) { return numPairs <= NARROW_LANES8; }
     static bool narrow16(int32_t numPairs) { return numPairs <= NARROW_LANES16; }
-    /* Whether the 16-bit kernels' gap arithmetic cannot wrap: E and F are updated as
+    /* Whether nonnegative gap costs keep the 16-bit kernels' gap arithmetic from wrapping:
+     * E and F are updated as
      * max(H - (o + e), E - e) with plain (wrapping) int16 subtraction, and H >= 0, so E, F >= -(o + e)
-     * and the next E - e, F - e >= -(o + 2e). With o + 2e <= INT16_MAX on both gap types no value
+     * and the next E - e, F - e >= -(o + 2e). With o, e >= 0 and o + 2e <= INT16_MAX on both gap types no value
      * leaves int16 and the two kernels compute the same cells. Past it the wrapped values differ in
      * where the two kernels find the query end (the AVX2 kernel rescans H, the AVX-512BW one keeps
      * the first maximum), so such scorings keep every 16-bit call on the wide kernel. */

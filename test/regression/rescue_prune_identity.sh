@@ -316,8 +316,11 @@ if simd_detect_tier "$BIN" 2> simd_tier.err; then host_tier="$SIMD_HOST_TIER"; f
 # check it against the scalar ksw_align2. BWA3_RESCUE_USQADD reaches the NEON u8
 # body and the AVX2 and AVX-512BW FScan bodies, so the reference's USQADD=0
 # checks each tier's signed-domain body end to end; BWA3_RESCUE_ROWPAIR reaches
-# the NEON kswv bodies and the AVX-512BW u8 FScan bodies, so ROWPAIR=0 checks
-# their two-row sweeps the same way. BWA3_RESCUE_KSWV_NARROW=0 keeps every call
+# the NEON kswv bodies and the AVX2 and AVX-512BW u8 FScan bodies, so ROWPAIR=0
+# checks their two-row sweeps the same way. The AVX2 sweep's default is per CPU
+# (on for AMD; on Intel only for a reference of at least 100 Mbp, so off on this
+# fixture), so each forced-tier leg below also runs with BWA3_RESCUE_ROWPAIR=1,
+# which reaches it on every x86 host. BWA3_RESCUE_KSWV_NARROW=0 keeps every call
 # of the AVX-512BW tier on the AVX-512BW kernel (KswvSmallNarrow off).
 # BWA3_RESCUE_PADCOLS reaches only the u8 FScan bodies with USQADD on (NEON, and
 # the AVX2 and AVX-512BW signed-domain bodies), which the reference does not run,
@@ -632,7 +635,8 @@ if [ -n "${RESCUE_TIERS:-}" ]; then
         for t in 1 4; do
             run_leg "$t" "full.$tier.t$t" BWAMEM3_FORCE_TIER="$tier" "${REF_ENV[@]}"
             run_leg "$t" "prune.$tier.t$t" BWAMEM3_FORCE_TIER="$tier"
-            for leg in full prune; do
+            run_leg "$t" "rp1.$tier.t$t" BWAMEM3_FORCE_TIER="$tier" BWA3_RESCUE_ROWPAIR=1
+            for leg in full prune rp1; do
                 # An ignored force would run the host tier and compare equal.
                 if grep -q 'ignoring BWAMEM3_FORCE_TIER' "$leg.$tier.t$t.err"; then
                     fail "the dispatcher ignored BWAMEM3_FORCE_TIER=$tier: $(grep 'ignoring BWAMEM3_FORCE_TIER' "$leg.$tier.t$t.err" | head -1)"

@@ -269,10 +269,18 @@ TEST_CASE("bwa3_cpu_splits_512: only AMD family 0x19 (Zen 4)"
     CHECK_FALSE(bwa3_cpu_splits_512(0, 0x6u));    // Intel
 }
 
-TEST_CASE("bwa3_kswv_avx2_rowpair: AMD-only host default, BWA3_RESCUE_ROWPAIR overrides both ways"
+TEST_CASE("bwa3_kswv_avx2_rowpair: on for AMD, size-gated on Intel, BWA3_RESCUE_ROWPAIR overrides both ways"
           * doctest::test_suite("unit/kswv")) {
-    CHECK(bwa3_kswv_avx2_rowpair_default(1));
-    CHECK_FALSE(bwa3_kswv_avx2_rowpair_default(0));          // Intel (and any non-AMD vendor)
+    const int64_t gate = KSWV_AVX2_ROWPAIR_INTEL_MIN_LPAC;
+    CHECK(bwa3_kswv_avx2_rowpair_default(1, 0));             // AMD: on whatever the reference
+    CHECK(bwa3_kswv_avx2_rowpair_default(1, 46709983));
+    CHECK(bwa3_kswv_avx2_rowpair_default(1, 3099922541LL));
+    CHECK_FALSE(bwa3_kswv_avx2_rowpair_default(0, 0));       // Intel, reference unknown: off
+    CHECK_FALSE(bwa3_kswv_avx2_rowpair_default(0, -1));
+    CHECK_FALSE(bwa3_kswv_avx2_rowpair_default(0, 46709983)); // Intel, chr21: off
+    CHECK_FALSE(bwa3_kswv_avx2_rowpair_default(0, gate - 1));
+    CHECK(bwa3_kswv_avx2_rowpair_default(0, gate));           // Intel, at the gate: on
+    CHECK(bwa3_kswv_avx2_rowpair_default(0, 3099922541LL));   // Intel, hg38: on
     /* kswv.cpp reads BWA3_RESCUE_ROWPAIR over this default with rescue_env_toggle. */
     CHECK(rescue_env_toggle(nullptr, 1) == 1);   // unset: the host default
     CHECK(rescue_env_toggle(nullptr, 0) == 0);

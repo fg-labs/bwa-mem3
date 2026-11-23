@@ -1,14 +1,19 @@
 // test/unit/test_kswv_rowpair_u8.cpp
 //
-// The u8 kswv FScan body sweeps two target rows per column (BWA3_RESCUE_ROWPAIR,
-// default on) on NEON, AVX2 and AVX-512BW; BWA3_RESCUE_ROWPAIR=0 restores the
-// one-row sweep. The two sweeps must give every output field bit for bit.
+// The u8 kswv FScan body sweeps two target rows per column (BWA3_RESCUE_ROWPAIR)
+// on NEON, AVX2 and AVX-512BW: default on for NEON and AVX-512BW, per CPU on AVX2
+// (bwa3_kswv_avx2_rowpair_default); BWA3_RESCUE_ROWPAIR=0 / =1 force the one-row /
+// two-row sweep, and this file sets one or the other in every arm. The two sweeps
+// must give every output field bit for bit.
 //
 // The kernel is reached through make_kswv (bwa_tests::run_kswv_batch_runtime),
 // which dispatches on the RUNTIME tier and honors BWAMEM3_FORCE_TIER, so this
 // reaches the AVX-512BW kernel on a capable host and the AVX2 one under
-// BWAMEM3_FORCE_TIER=avx2. The SSE tiers have no batched kswv kernel, so the case
-// is registered as skipped there.
+// BWAMEM3_FORCE_TIER=avx2. At AVX-512BW make_kswv wraps the kernel in
+// KswvSmallNarrow, which sends a call of at most 32 pairs to the AVX2 kernel; the
+// batches here are larger, so they run on the AVX-512BW kernel (the narrow route is
+// tested in test_kswv_tier_agreement.cpp). The SSE tiers have no batched kswv
+// kernel, so the case is registered as skipped there.
 //
 // Shapes the two-row sweep treats specially:
 //   * an odd last row, which takes the one-row sweep (odd and even maxLen1);

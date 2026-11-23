@@ -218,6 +218,9 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
 // unknown, which is what worker_alloc passes). The pooling defaults depend on
 // it on AMD Zen 3 and on aarch64 Linux (XBATCH_EXT_DEFAULT and
 // XBATCH_ARM_SMALLREF_* in macro.h), and so does the BWA3_BATCH_PURGE default.
+// A positive l_pac is also recorded process-wide for the AVX2 kswv two-row
+// sweep's Intel default (bwa3_kswv_set_ref_len), which stays off until then, so
+// a caller that only uses worker_alloc leaves it off on Intel.
 void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads,
                       int64_t l_pac);
 

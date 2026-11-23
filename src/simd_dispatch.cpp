@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <array>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
@@ -975,14 +976,22 @@ extern "C" int bwa3_cpu_is_zen3(int is_amd, uint32_t family, uint32_t model)
     return model <= 0x0fu || (model >= 0x20u && model <= 0x5fu);
 }
 
-extern "C" int bwa3_kswv_avx2_rowpair_default(int is_amd)
+extern "C" int bwa3_kswv_avx2_rowpair_default(int is_amd, int64_t l_pac)
 {
-    return is_amd != 0;
+    return is_amd != 0 || l_pac >= KSWV_AVX2_ROWPAIR_INTEL_MIN_LPAC;
+}
+
+static std::atomic<int64_t> g_kswv_ref_len{0};
+
+extern "C" void bwa3_kswv_set_ref_len(int64_t l_pac)
+{
+    g_kswv_ref_len.store(l_pac, std::memory_order_relaxed);
 }
 
 extern "C" int bwa3_kswv_avx2_rowpair_host_default(void)
 {
-    return bwa3_kswv_avx2_rowpair_default(host_cpu_cached().is_amd);
+    return bwa3_kswv_avx2_rowpair_default(host_cpu_cached().is_amd,
+                                          g_kswv_ref_len.load(std::memory_order_relaxed));
 }
 
 extern "C" int bwa3_cpu_splits_512(int is_amd, uint32_t family)
