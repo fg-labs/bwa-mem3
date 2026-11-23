@@ -35,8 +35,9 @@ draws for its ends, at its single-end MAPQs and with the insert size it infers, 
 MAPQs can differ from those of earlier versions. The shadow excludes genomic hits outside the
 mirror-free score cut and evaluates pairing when mirror-free counts fit `--max-occ`, even when
 genomic counts do not. Fitting `--max-occ` is not enough on its own: both ends' mirror-free
-strata must be known (no partial mirror table) and every row the shadow admits must have a cost
-that fits the pairing's score field; otherwise both caps are 0. A changed cap can add or remove
+strata must be known (no partial mirror table, none the stock cuts may have pruned) and every row
+the shadow admits must have a cost that fits the pairing's score field; otherwise both caps are 0.
+A changed cap can add or remove
 `YQ:i`; an existing `YQ:i` still holds the uncapped MAPQ. Under `--known-snvs`, the `XV:Z` twin
 MAPQ can change too. Placement and all other fields are unchanged. That version did not replay
 mate rescue ([PR #822](https://github.com/fg-labs/bwa-mem3/pull/822)); the cap now also reruns

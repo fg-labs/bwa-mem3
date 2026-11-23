@@ -220,8 +220,8 @@ the main hit `collapsed` draws among its mirror-free best loci (the same draw, w
 read's seed), at `collapsed`'s single-end MAPQ. The insert size is the one `collapsed`
 infers from those single-end selections, batch by batch. An end placed where that
 pairing places it is capped at the MAPQ that pairing gives it, any other end at 0. If either
-end's mirror-free strata are unknown (a partial mirror table), both caps are 0 (for a pair with no
-incomplete end; see below). An end with more than `--max-occ` mirror-free loci is not paired, as
+end's mirror-free strata are unknown (a partial mirror table, or strata the cuts may have pruned),
+both caps are 0, also for a pair with an incomplete end (see below). An end with more than `--max-occ` mirror-free loci is not paired, as
 under `collapsed`: both ends stay at their `collapsed` single-end selections. If the counts fit but
 a row the shadow admits has a mirror-free cost too large for the pairing's score field (20 bits),
 both caps are 0. An end the `genomic` search leaves unmapped, but whose rows `-n` (or `-k`) dropped
