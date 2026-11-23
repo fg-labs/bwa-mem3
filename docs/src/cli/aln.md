@@ -600,21 +600,22 @@ rows at `B`, plus one (stock's top-2 rule, at most `-n`); the retained loci obey
 ceiling. More than `-R` best loci within that ceiling (under TAPS/5base neutral scoring, only
 those with the fewest conversions among them, the loci `X0` counts) then end the search, as stock's top2b stop does: `X0` is then the full best count and `X1` is
 not printed ([#785](https://github.com/fg-labs/bwa-mem3/pull/785)). Under `--meth-mapq conversion-blind` (the EM-seq
-`genomic` default) every cut must also keep what the mirror-free strata need, which is stock's
-selection on costs with the mirror cell free (as `collapsed` scoring computes it): a row is
-dropped only when its mirror-free cost is past `B + M`; the ceiling is at least
-`floor(B / mu) + 1`, with `mu` the smallest penalty of a counted difference (`-M`, `-O`, and `-E`
-unless `-e` is positive), which bounds the mirror-free strata's own ceiling and equals stock's when
-the best rows are mismatch-only (no ceiling when `mu` is 0); and the `-R` stop also waits until
-the next entry's score is past the mirror-free best plus `M`, unless the mirror-free best loci
-within their own ceiling are themselves more than `-R`. The mirror-free strata apply stock's
-top-2 ceiling on mirror-free differences. The genomic result is unchanged: a hit that only the
-wider ceiling or a search continued past stock's `-R` stop reaches feeds the mirror-free strata
-alone, and its lookups come from a budget of their own (the size of the read's); if that budget
-runs out the cap is 0. The wider search does share the `-m` queue limit: when the smallest
-penalty is below `-M` (for example `-M 5 -O 3 -E 1`) a long read's search can exceed `-m` and end
-incomplete where it would not with `--meth-mapq scoring`. With `--meth-mapq scoring` the cuts are
-stock's alone.
+`genomic` default) the search, its cuts and its limits (`-m`, the lookup budget, the CIGAR budget)
+are those of `--meth-mapq scoring`, so every field but `MAPQ` and `YQ:i` is the same; the cap only
+observes the search. The mirror-free strata (stock's selection on costs with the mirror cell free,
+as `collapsed` scoring computes it, top-2 ceiling on mirror-free differences included) come from
+the rows the search resolved, each locus at its lowest mirror-free row (if that row is over the
+mirror-free ceiling and above the mirror-free best, its lowest one within the ceiling, the row a
+mirror-free run that takes the cuts reaches). They are complete unless
+the cuts pruned a row they need, which is decided where the cuts first apply (the next entry's
+score `next` above `B`): every row below `next` is resolved, so the mirror-free best `B_mf`, the
+fewest mirror-free differences `D_mf` among its loci and their count are final. A needed row that
+is not yet resolved costs at most `B_mf + M` mirror-free and has at most `min(-n, D_mf + 1)`
+differences, so the strata are complete when `next` is past `B_mf + M`; otherwise, when the search
+stops on `-R` there, only if more than `-R` loci at `B_mf` are within their own ceiling (a
+mirror-free run stops too), and when it continues, only if `min(-n, D_mf + 1)` is within the
+ceiling the search applies (`D_mf` can exceed the genomic best's differences when that best is
+gapped). When they are not complete the cap is 0, for both ends of a pair.
 These cuts apply unless `-N` is given, a penalty is negative or `--known-snvs` is
 set. Under `--known-snvs` (whose ALT haplotypes can cost less than the converted path) the
 search instead stops early only on the earlier certified bound: for current best cost `B`,
@@ -699,22 +700,26 @@ ALT-window search, [#820](https://github.com/fg-labs/bwa-mem3/pull/820)), and a 
 cheaper than the primary gives a cap of 0. Under the stock cuts (above) those strata also take
 stock's top-2 ceiling on mirror-free differences, so they are the loci and counts `collapsed`
 scoring selects. Paired-end ends take the MAPQ `collapsed` gives them after its stock pairing and
-its mate rescue. The pairing runs on its mirror-free strata (best cost plus `-M`, or no cut under
-`-N`), including loci only those strata keep. The shadow's `--max-occ` gate uses its own counts,
-independently of genomic counts ([#821](https://github.com/fg-labs/bwa-mem3/pull/821)). Each end
-starts at the main hit `collapsed` draws, with `collapsed`'s single-end MAPQ and the insert size it
-infers from those selections ([#822](https://github.com/fg-labs/bwa-mem3/pull/822)). The rescue
-reruns, with `collapsed`'s scoring matrix and insert size, on a pair the pairing leaves improper
-(where stock runs it: without `-s`, among its other conditions), and lowers the anchor's MAPQ too.
-An end that `collapsed` places elsewhere, or leaves unmapped, gets 0. If either end's mirror-free
-strata are unknown (its mirror table exceeded its budget), both ends' caps are 0; a pair with an
-incomplete end is not replayed, so there each end keeps its single-end cap. An end with more than
-`--max-occ` such loci is not paired, as under `collapsed`, but the mate rescue still runs where
-stock runs it (not under `-s`): both ends start it at `collapsed`'s single-end selections, and each
-end is capped at the MAPQ `collapsed` gives it after that rescue (which can lower the anchor's MAPQ
-without moving it), or gets 0 if `collapsed` then places it at another locus. When the counts fit
-but a row the shadow admits has a mirror-free cost too large for the pairing's score field (20
-bits), both caps are 0.
+its mate rescue. The pairing runs on the loci of its mirror-free strata alone (best cost plus `-M`,
+or no cut under `-N`; a hit outside them is not a locus of a mirror-free run, and the loci only
+those strata keep are included). The shadow's `--max-occ` gate uses its own counts, independently of
+genomic counts ([#821](https://github.com/fg-labs/bwa-mem3/pull/821)). Each end starts at the main
+hit `collapsed` draws, with `collapsed`'s single-end MAPQ and the insert size it infers from those
+selections ([#822](https://github.com/fg-labs/bwa-mem3/pull/822)). The rescue reruns, with
+`collapsed`'s scoring matrix and insert size, on a pair the pairing leaves improper, and lowers the
+anchor's MAPQ too. As in stock, the rescue runs only without `-s`, with a usable insert-size
+estimate and the standard pair type, and when at least one end's single-end MAPQ reaches the
+mate-rescue threshold; when it does not run (under `-s`, for one), each end is capped at the MAPQ
+`collapsed`'s pairing alone gives it. An end that `collapsed` places elsewhere, or leaves unmapped,
+gets 0. If either end's mirror-free strata are unknown (its mirror table exceeded its budget, or the
+stock cuts may have pruned a row they need), both ends' caps are 0, whether or not the pair is
+replayed (a pair with an incomplete end is not, and otherwise each end keeps its single-end cap). An end with more than `--max-occ` such
+loci is not paired, as under `collapsed`, but the mate rescue still runs (under the same
+conditions): both ends start it at `collapsed`'s single-end selections, and each end is capped at
+the MAPQ `collapsed` gives it after that rescue (which can lower the anchor's MAPQ without moving
+it), or gets 0 if `collapsed` then places it at another locus. When the counts fit but a row the
+shadow admits has a mirror-free cost too large for the pairing's score field (20 bits), both caps
+are 0.
 Selection, pairing and rescue are unchanged; a lowered record keeps its uncapped MAPQ in `YQ:i`,
 and `XT:A`, `X0:i`/`X1:i` and `SM:i`/`AM:i` stay `genomic`'s. Under `--known-snvs`, the `XV:Z`
 twin MAPQ can also change. At an ALT window without a search path, realignment still uses

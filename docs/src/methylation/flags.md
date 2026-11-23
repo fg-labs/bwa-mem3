@@ -194,10 +194,14 @@ comes out too high.
   seed's `-k`) dropped only for its mirror mismatches counts too, since with the mirror
   cell free it is within the limit, as under `collapsed`; under `--known-snvs` that
   includes such a row of the ALT-window search, which can be the only search to reach a
-  placement with a site's ALT ([#820](https://github.com/fg-labs/bwa-mem3/pull/820)). Accepted
-  mirror-row CIGAR bytes count cumulatively toward a 64 MiB budget, including rows later
-  replaced at the same locus. Exceeding that budget makes the strata unknown and the cap 0.
-  Placement, CIGAR, `NM`,
+  placement with a site's ALT ([#820](https://github.com/fg-labs/bwa-mem3/pull/820)).
+  Accepted mirror-row CIGAR bytes count cumulatively toward a 64 MiB budget, including
+  rows later replaced at the same locus. Exceeding that budget makes the strata unknown
+  and the cap 0. They are unknown, and the cap 0, also when `aln`'s stock search cuts
+  may have pruned a row they need (the mirror-free best has more differences than the
+  ceiling the search applies, or a `-R` stop comes before they are complete;
+  [#785](https://github.com/fg-labs/bwa-mem3/pull/785)); in a pair with no incomplete
+  end, an end with unknown strata gives both ends a cap of 0. Placement, CIGAR, `NM`,
   `MD`, `XA`, the Bismark tags, pairing and mate rescue are unchanged, so the record
   is `genomic`'s in every field but MAPQ and, under `--known-snvs`, the `XV:Z`
   twin MAPQ. A record whose MAPQ the cap lowered carries the uncapped MAPQ in
