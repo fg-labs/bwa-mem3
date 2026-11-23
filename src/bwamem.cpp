@@ -701,13 +701,13 @@ static struct ChainStatsDumper {
 } g_chain_stats_dumper;
 
 /* Per-thread memo of cal_max_gap over query lengths (byte-identical). The window
- * derivation in mem_chain2aln_across_reads_V2 calls cal_max_gap twice per seed of
- * every chain, but its argument is always a query length in [0, l_query] and its
- * result depends only on that and on the opt fields cal_max_gap reads above. So
- * tabulate it once per thread for every length a batch can ask for; each entry
- * is the value cal_max_gap itself returned. Kept beside cal_max_gap so that its
- * key -- exactly the fields cal_max_gap reads -- is edited with it: a new input
- * to cal_max_gap must be added to key() below. */
+ * derivation and the containment check (pe18_seed_in_container) in
+ * mem_chain2aln_across_reads_V2 call cal_max_gap twice per seed tested, but its argument
+ * is always a query length in [0, l_query] and its result depends only on that and on the
+ * opt fields cal_max_gap reads above. So tabulate it once per thread for every length a
+ * batch can ask for; each entry is the value cal_max_gap itself returned. Kept beside
+ * cal_max_gap so that its key -- exactly the fields cal_max_gap reads -- is edited with
+ * it: a new input to cal_max_gap must be added to key() below. */
 struct CalMaxGapMemo {
     std::vector<int> tab;
     int k[6] = {0, 0, 0, 0, 0, -1};   /* -1: no key yet (w is never negative) */
@@ -8137,7 +8137,8 @@ struct PendingSeed {
 enum pe18_cand_result { PE18_NOT = 0, PE18_CONTAINED = 1 };
 static inline enum pe18_cand_result
 pe18_seed_in_container(const mem_seed_t *s, const mem_alnreg_t *p,
-                       int l_query, const mem_opt_t *opt)
+                       int l_query, const mem_opt_t *opt,
+                       const CalMaxGapMemo *mg)
 {
     int64_t rd;
     int qd, w, max_gap;
@@ -8150,12 +8151,15 @@ pe18_seed_in_container(const mem_seed_t *s, const mem_alnreg_t *p,
     // qd: distance ahead of the seed on query; rd: on reference
     qd = s->qbeg - p->qb; rd = s->rbeg - p->rb;
     // the maximal gap allowed in regions ahead of the seed
-    max_gap = cal_max_gap(opt, qd < rd? qd : rd);
+    /* mg: the driver's per-thread table of cal_max_gap (prepared for opt and every query
+     * length of the batch), whose lookup returns cal_max_gap's value (the two calls' double
+     * divisions are most of this check's cost on x86); nullptr computes it (P3_XCHECK). */
+    max_gap = mg ? (*mg)(opt, qd < rd? qd : rd) : cal_max_gap(opt, qd < rd? qd : rd);
     w = max_gap < p->w? max_gap : p->w; // bounded by the band width
     if (qd - rd < w && rd - qd < w) return PE18_CONTAINED; // the seed is "around" a previous hit
     // similar to the previous four lines, but this time we look at the region behind
     qd = p->qe - (s->qbeg + s->len); rd = p->re - (s->rbeg + s->len);
-    max_gap = cal_max_gap(opt, qd < rd? qd : rd);
+    max_gap = mg ? (*mg)(opt, qd < rd? qd : rd) : cal_max_gap(opt, qd < rd? qd : rd);
     w = max_gap < p->w? max_gap : p->w;
     if (qd - rd < w && rd - qd < w) return PE18_CONTAINED;
 
@@ -8329,7 +8333,8 @@ struct P3KeptIndex {
     }
     /* true iff some member satisfies pe18_seed_in_container(s, member) == CONTAINED */
     inline bool contains(const mem_seed_t *s, const mem_alnreg_t *av_a,
-                         int l_query, const mem_opt_t *opt) const {
+                         int l_query, const mem_opt_t *opt,
+                         const CalMaxGapMemo *mg) const {
         if (recs.empty()) return false;
         const int64_t S = s->rbeg, E = s->rbeg + s->len;
         const int qS = s->qbeg, qE = s->qbeg + s->len;
@@ -8338,7 +8343,7 @@ struct P3KeptIndex {
         const P3KeptReg *R = recs.data();
         auto hit = [&](const P3KeptReg &r) -> bool {
             return r.rb <= S && r.re >= E && r.qb <= qS && r.qe >= qE &&
-                   pe18_seed_in_container(s, &av_a[r.slot], l_query, opt) == PE18_CONTAINED;
+                   pe18_seed_in_container(s, &av_a[r.slot], l_query, opt, mg) == PE18_CONTAINED;
         };
         const int64_t b_lo = lo >> P3_BUCKET_SHIFT, b_hi = S >> P3_BUCKET_SHIFT;
         if (!hashed || b_hi - b_lo >= MAX_BUCKET_WALK) {
@@ -9380,7 +9385,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
      * block, so with the two-wave path off this is a pure refactor
      * (byte-identical). The `max` local is a dead write here (never read), kept
      * verbatim. */
-    /* cal_max_gap memo for derive_chain_window (byte-identical; see CalMaxGapMemo). */
+    /* cal_max_gap memo for derive_chain_window and pe18_seed_in_container (see CalMaxGapMemo). */
     static thread_local CalMaxGapMemo mg_memo;
     {
         int max_lq = 0;
@@ -10520,7 +10525,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                     /* container must be a live, extended root (C1 guarantees it
                      * is never itself deferred); guard defensively. */
                     if (!(cp->qb == -1 && cp->qe == -1) &&
-                        pe18_seed_in_container(ps, cp, gl_query, opt) == PE18_CONTAINED)
+                        pe18_seed_in_container(ps, cp, gl_query, opt, &mg_memo) == PE18_CONTAINED)
                         purge = true;
                 }
                 if (purge) {
@@ -10656,14 +10661,14 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                     /* Only the boolean `v < lim[l]` of the scan below is consumed
                      * (v is reassigned before its next read), and the index
                      * evaluates exactly that. */
-                    v = p3_kept.contains(s, av->a, l_query, opt) ? 0 : lim[l];
+                    v = p3_kept.contains(s, av->a, l_query, opt, &mg_memo) ? 0 : lim[l];
 #ifdef BWA_MEM3_DEBUG_P3_XCHECK
-                    {   /* cross-check the index against the original scan */
+                    {   /* cross-check the index and the memo against the original scan */
                         int xv = 0;
                         for (int xi = 0; xi < av->n && xv < lim[l]; ++xi) {
                             const mem_alnreg_t *xp = &av->a[xi];
                             if (xp->qb == -1 && xp->qe == -1) continue;
-                            if (pe18_seed_in_container(s, xp, l_query, opt) == PE18_CONTAINED) break;
+                            if (pe18_seed_in_container(s, xp, l_query, opt, nullptr) == PE18_CONTAINED) break;
                             xv++;
                         }
                         xassert((xv < lim[l]) == (v < lim[l]), "P3 index disagrees with the scan");
@@ -10681,7 +10686,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                          * above): CONTAINED -> the seed is "around" p, stop scanning
                          * (break); NOT -> p does not contain s, count it (v++) and
                          * keep scanning. Byte-identical to the prior inline body. */
-                        if (pe18_seed_in_container(s, p, l_query, opt) == PE18_CONTAINED)
+                        if (pe18_seed_in_container(s, p, l_query, opt, &mg_memo) == PE18_CONTAINED)
                             break;
                         v++;
                     }
