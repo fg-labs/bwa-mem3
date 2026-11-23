@@ -8415,9 +8415,10 @@ static inline bool ext_xdiag_seen(int64_t *h, uint64_t mask, int64_t diag)
  *  - Pass 1 DEFERS a seed that lies on the diagonal of an earlier seed of its
  *    chain (the pieces of one alignment split by mismatches, and the shorter
  *    re-seeded copies inside a long seed): the earlier seed's extension nearly
- *    always covers it. A deferred seed is not staged; its alnreg keeps the H0_
- *    coordinates Pass 1 gave it. Every other seed is staged and extended in the
- *    main batch, exactly as without staging.
+ *    always covers it. On a read longer than BWA3_EXT_WIDE_MINLEN (151 bp) it
+ *    defers every seed but the chain's first. A deferred seed is not staged;
+ *    its alnreg keeps the H0_ coordinates Pass 1 gave it. Every other seed is
+ *    staged and extended in the main batch, exactly as without staging.
  *  - Pass 3 runs unchanged over every seed. A deferred seed it purges costs
  *    nothing more. When it is about to KEEP a seed that was never extended it
  *    needs that seed's alnreg, so it pauses the read there.
@@ -9370,6 +9371,11 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     const int ext_mode = ext_staged_mode();
     const bool staged = ext_mode >= 0 && opt->skip_contained_ext;
     const bool ext_defer = staged && ext_mode > 0;
+    /* Reads longer than this defer every seed but each chain's first (below). On
+     * 150 bp WGS the wider deferral pauses more reads than it saves jobs, so short
+     * reads keep the same-diagonal rule. BWA3_EXT_WIDE_MINLEN sets it; a large
+     * value turns the wider deferral off. */
+    static const int ext_wide_minlen = rescue_env_int("BWA3_EXT_WIDE_MINLEN", 151);
     static thread_local std::vector<int32_t> xlast_tl;
     std::vector<int32_t> &xlast = xlast_tl;
     /* A chain with many distinct diagonals (a repeat) answers the seen-diagonal test from an
@@ -9646,6 +9652,17 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                  * Pass 2 and the second wave. Everything the second wave needs
                  * that Pass 1 set on `a` (meth_strand_hyp above, seedlen0, c, ...)
                  * is already in place at this point. */
+                /* On a read longer than ext_wide_minlen, defer every seed but
+                 * the chain's first, whatever its diagonal. A long read's chain
+                 * usually has seeds on other diagonals too (pieces split by an
+                 * indel, or a nearby repeat copy), and the first seed's extension
+                 * nearly always covers them, so Pass 3 purges them. Which seeds
+                 * are deferred only moves work (see ext_staged_mode). */
+                if (ext_defer && k < c->n - 1 && l_query > ext_wide_minlen) {
+                    xlast[l] = (int32_t)(av->n - 1);
+                    chain_stat(CHS_STAGED_DEFERRED);
+                    continue;
+                }
                 /* Staged extension: defer a seed on the diagonal of an earlier
                  * seed of this chain (see ext_staged_mode). Like the two-wave
                  * deferral below, it leaves the slot at H0_ with everything

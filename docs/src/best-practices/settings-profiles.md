@@ -306,7 +306,9 @@ By default `bwa-mem3 mem` skips banded Smith–Waterman extension of a seed whos
 post-extension containment purge would discard anyway. A seed on the diagonal of an earlier seed of
 its chain (the pieces of one alignment split by mismatches, and the shorter re-seeded copies inside a
 long seed) is usually covered by that earlier seed's alignment, so rather than predicting the purge's
-outcome before extension, the aligner **holds such seeds back** past the main extension batch. The
+outcome before extension, the aligner **holds such seeds back** past the main extension batch (on a
+read longer than 151 bp, every seed but its chain's first, since a long read's chain also carries
+seeds on nearby diagonals that the first seed's alignment usually covers). The
 purge then runs unchanged and discards most held-back seeds without their ever being extended; when
 it is about to keep one, it pauses that read, and the read's remaining held-back seeds are extended
 in one second batch (the purge may still discard some of them). The seed set is unchanged either way
