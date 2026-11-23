@@ -307,35 +307,11 @@ void window_overlap_case(bool meth)
     check_against_oracle(k, meth, {"-n", "5"}, {want});
 }
 
-/* The ALT-window search is capped at U + M, where U is the cost of a row the main search's probe
- * (its exact stratum) verified. U is that row's cost on the original reference, not its converted
- * score:
- * P: R over a reference T where R has its one C: an exact match in converted space, but a
- *    mismatch on the original reference (cost 3). It is the read's best.
- * Q: R with three mismatches, one at a site whose ALT is R's base: 6 with the ALT (two
- *    differences), in its ALT window too. It is retained (6 = 3 + M, ceiling 2), and only the
- *    ALT-window search proposes it, which must reach cost 6 = U + M. */
-void cap_at_verified_cost_case()
-{
-    uint32_t st = 5150;
-    std::string read = no_c(st, 100);
-    read[30] = 'C';
-    std::string c1 = aln_test::lcg_dna(st, 9000);
-    const int p = 2000, q = 6000;
-    std::string seg_p = read;
-    seg_p[30] = 'T';
-    c1.replace(p, 100, seg_p);
-    const std::string seg_q = with_mm(read, {50, 60, 70});
-    c1.replace(q, 100, seg_q);
-    const KsCase k(c1, {{q + 60, seg_q[60], std::string(1, read[60]), read[60]}}, {read});
-    const std::string want = "0 c1:" + pos1(p) + " 100M MAPQ 23 X0 1 X1 1 XA c1,+" + pos1(q) + ",100M";
-    check_against_oracle(k, true, {"-n", "5"}, {want});
-}
-
-/* A read with no exact-stratum row (no probe row) runs its ALT-window search uncapped:
+/* A read with no exact-stratum row (no probe row) runs its ALT-window search unbounded:
  * P: R with two mismatches, no site: 6, the read's best.
  * Q: R with four mismatches, one at a site whose ALT is R's base: 9 with the ALT (three
- *    differences), retained (9 = 6 + M, ceiling 3), and proposed only by the ALT-window search. */
+ *    differences), retained (9 = 6 + M, ceiling 3), and proposed only by the ALT-window search.
+ * A finite seed for a read with no bound (a seed of M stops at 6) loses Q. */
 void no_probe_row_case()
 {
     uint32_t st = 1618;
@@ -350,24 +326,51 @@ void no_probe_row_case()
     check_against_oracle(k, true, {"-n", "5"}, {want});
 }
 
-/* A paired read whose own search stops on -R pairs on the rows it found and the ALT-window search's
+/* A read whose own search stops on -R retains the rows it found and the ALT-window search's
  * candidates, so the window search must reach every row within B + M that a window holds:
- * A1, A2: R exact, two best loci (more than -R 1). The probe verifies one: U = 0.
- * C: R with one mismatch (3 = B + M), with R's mate 300 bases downstream. R carries the REF of a
- *    site under C, so C costs 6 = U + 2M in that site's ALT window.
+ * A1, A2: two best loci for R (more than -R 1). The probe verifies one, at cost U: R exact (U = 0),
+ *    or, with c_over_t, R with one C over a reference T (exact once converted; U = M on the
+ *    original reference).
+ * C: R with U / M + 1 mismatches (B + M), never at R's C. R carries the REF of a site under C, so C
+ *    costs U + 2M in that site's ALT window.
  * R's search stops on -R at its best stratum, before C; only the window search proposes C, which it
- * delivers only when it reaches U + 2M. Pairing then places R at C, a proper pair with its mate. */
+ * delivers only when it reaches U + 2M: a seed of U, or U taken as the converted score (0), loses
+ * it. */
+struct RstopCase {
+    std::string read, c1;
+    int a1 = 1000, a2 = 4000, c = 8000, site = 8060;
+};
+RstopCase rstop_case(bool c_over_t)
+{
+    RstopCase r;
+    uint32_t st = 2718;
+    r.read = no_c(st, 100);
+    r.c1 = aln_test::lcg_dna(st, 12000);
+    std::string a = r.read;
+    if (c_over_t) {
+        r.read[30] = 'C';
+        a[30] = 'T';
+    }
+    r.c1.replace(r.a1, 100, a);
+    r.c1.replace(r.a2, 100, a);
+    r.c1.replace(r.c, 100, c_over_t ? with_mm(r.read, {50, 70}) : with_mm(r.read, {30}));
+    return r;
+}
+// The site under C: its REF is R's base there, its ALT a mismatch.
+std::vector<site_t> rstop_sites(const RstopCase &r)
+{
+    const char ref = r.c1[r.site];
+    return {{r.site, ref, std::string(1, mm_base(r.read[r.site - r.c])), ref}};
+}
+
+/* The paired form: R's mate lies 300 bases downstream of C, and pairing places R at C, a proper
+ * pair with its mate. */
 void rstop_pair_case()
 {
-    uint32_t st = 2718;
-    const std::string read = no_c(st, 100);
-    std::string c1 = aln_test::lcg_dna(st, 12000);
-    const int a1 = 1000, a2 = 4000, c = 8000, site = c + 60;
-    c1.replace(a1, 100, read);
-    c1.replace(a2, 100, read);
-    c1.replace(c, 100, with_mm(read, {30}));
-    const std::string mate = aln_test::revcomp(c1.substr(c + 300, 100));
-    KsCase k(c1, {{site, c1[site], std::string(1, mm_base(read[60])), c1[site]}}, {read});
+    const RstopCase r = rstop_case(false);
+    const int c = r.c;
+    const std::string mate = aln_test::revcomp(r.c1.substr(c + 300, 100));
+    KsCase k(r.c1, rstop_sites(r), {r.read});
     k.pair_with({mate});
     const auto got = k.run({"--meth", "-n", "5", "-R", "1", "--known-snvs", k.vcf}, k.ref, "pe");
     REQUIRE(got.size() == 2);
@@ -724,32 +727,46 @@ TEST_CASE("aln_ks_cuts: neutral conversion ties retain the better one-ALT haplot
     }
 }
 
-TEST_CASE("aln_ks_cuts: --meth: the ALT-window cap is the probe row's verified cost plus M")
-{
-    cap_at_verified_cost_case();
-}
-
-TEST_CASE("aln_ks_cuts: --meth: a read with no probe row runs its ALT-window search uncapped")
+TEST_CASE("aln_ks_cuts: --meth: a read with no probe row runs its ALT-window search unbounded")
 {
     no_probe_row_case();
 }
 
-TEST_CASE("aln_ks_cuts: --meth: the ALT-window seed is U for single-end reads and U + M for paired reads")
+TEST_CASE("aln_ks_cuts: --meth: the ALT-window seed is U + M for every bounded read")
 {
     bwa_aln::gap_opt_t *o = bwa_aln::gap_init_opt();
-    const int fits = KS_WINDOW_HALF - (o->max_gapo - 1) - o->max_gape; // the longest read that fits a window (154)
-    CHECK(bwa_aln::ks_meth_window_seed(4, 100, o, 0, false) == 4);
-    CHECK(bwa_aln::ks_meth_window_seed(4, 100, o, 1, false) == 4 + o->s_mm);
-    CHECK(bwa_aln::ks_meth_window_seed(INT64_MAX, 100, o, 1, false) == INT64_MAX); // no probe row
-    CHECK(bwa_aln::ks_meth_window_seed(4, 100, o, 0, true) == INT64_MAX);          // --meth-context cpg
-    CHECK(bwa_aln::ks_meth_window_seed(4, fits, o, 1, false) == 4 + o->s_mm);
-    CHECK(bwa_aln::ks_meth_window_seed(4, fits + 1, o, 0, false) == INT64_MAX);    // past its window
+    const int fits = KS_WINDOW_HALF - (o->max_gapo - 1) - o->max_gape; // the longest read that fits a window
+    REQUIRE(bwa_aln::ks_fits_window(fits, o));
+    CHECK(bwa_aln::ks_meth_window_seed(4, 100, o) == 4 + o->s_mm);
+    CHECK(bwa_aln::ks_meth_window_seed(0, 100, o) == o->s_mm);
+    CHECK(bwa_aln::ks_meth_window_seed(INT64_MAX, 100, o) == INT64_MAX); // no probe row
+    CHECK(bwa_aln::ks_meth_window_seed(4, fits, o) == 4 + o->s_mm);
+    CHECK(bwa_aln::ks_meth_window_seed(4, fits + 1, o) == INT64_MAX);    // past its window
     free(o);
 }
 
 TEST_CASE("aln_ks_cuts: --meth: a paired read stopped on -R pairs on a window row at U + 2M")
 {
     rstop_pair_case();
+}
+
+/* The single-end form of rstop_case: a read whose own search stops on -R prints the other loci it
+ * retains as XA. Its best is C over a reference T, so U = M on the original reference while the
+ * converted score is 0: C costs 3M = U + 2M in its window, and the record lists all three loci only
+ * when the window search is seeded at U + M with U taken on the original reference. */
+TEST_CASE("aln_ks_cuts: --meth: a single-end read stopped on -R lists a window row at U + 2M as XA")
+{
+    const RstopCase r = rstop_case(true);
+    const KsCase k(r.c1, rstop_sites(r), {r.read});
+    const auto got = k.run({"--meth", "-n", "5", "-R", "1", "--known-snvs", k.vcf}, k.ref, "se");
+    REQUIRE(got.size() == 1);
+    CAPTURE(summary(got[0]));
+    CHECK(tag(got[0], "X0:i") == "2");
+    CHECK(got[0][4] == "0");
+    // the two best loci, either one primary, and C as an alternative
+    std::vector<std::string> all = {locus(r.a1, "100M"), locus(r.a2, "100M"), locus(r.c, "100M")};
+    std::sort(all.begin(), all.end());
+    CHECK(loci(got[0]) == all);
 }
 
 /* The bound cuts the ALT-window search's work, so under a small -m it can finish where an unbounded
