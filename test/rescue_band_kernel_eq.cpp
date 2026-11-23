@@ -2,6 +2,7 @@
  *
  *   rescue_band_kernel_eq <nconfigs> <seed>         exit 1 on any mismatch
  *   rescue_band_kernel_eq time <nconfigs> <seed>    x86: AVX2 vs AVX-512BW kernel throughput
+ *                                                   (the AVX2 kernel alone below the AVX-512BW tier)
  *
  * RB_NEGATIVE_CONTROL=1 shifts kernel 2's te in lane 0 of the first config after it runs, and
  * RB_NEGATIVE_CONTROL_QE=1 shifts kernel 2's query end in the first lane the query-end check compares,
@@ -42,7 +43,7 @@
  * must then fail; it also fails if it compared no query end or drew no partial group. Under
  * BWAMEM3_FORCE_TIER=avx2, or on a host without
  * AVX-512BW, it is a SKIP. `time` runs the same groups through both kernels (no early exit) and
- * prints their cell rates. */
+ * prints their cell rates; below the AVX-512BW tier it times the AVX2 kernel alone. */
 #include "../src/rescue_band.cpp"
 
 #include <cerrno>
@@ -329,8 +330,9 @@ long check512(long n, uint32_t seed, long *qe_lanes, long *partial)
     return bad;
 }
 
-/* `time`: the same groups through both kernels without the early exit, reps times each. */
-int time512(long n, uint32_t seed)
+/* `time`: the same groups through both kernels without the early exit, reps times each; below the
+ * AVX-512BW tier (with512 false), through the AVX2 kernel only. */
+int time512(long n, uint32_t seed, bool with512)
 {
     std::mt19937 rng(seed);
     std::vector<group512> gs((size_t)n);
@@ -351,7 +353,7 @@ int time512(long n, uint32_t seed)
             const auto a = clk::now();
             const long cp = avx2_run(h[0], c, false) + avx2_run(h[1], c, false);
             const auto b = clk::now();
-            const long c5 = rescue_band_kernel512(io);
+            const long c5 = with512 ? rescue_band_kernel512(io) : cp / 2;
             const auto d = clk::now();
             t2 += std::chrono::duration<double>(b - a).count();
             t5 += std::chrono::duration<double>(d - b).count();
@@ -359,6 +361,10 @@ int time512(long n, uint32_t seed)
             if (cp != 2 * c5) { fprintf(stderr, "time: computed cells differ (%ld vs %ld)\n", cp, 2 * c5); return 1; }
         }
     printf("rescue_band_kernel_eq time: %ld groups x 3, %.0f Mcells (64 lanes x cells per lane)\n", n, cells / 1e6);
+    if (!with512) {
+        printf("  AVX2 2x32 lanes: %.3f s, %.1f Mc/s\n", t2, cells / t2 / 1e6);
+        return 0;
+    }
     printf("  AVX2 2x32 lanes: %.3f s, %.1f Mc/s\n  AVX-512BW 64 lanes: %.3f s, %.1f Mc/s (%.2fx)\n", t2, cells / t2 / 1e6, t5,
            cells / t5 / 1e6, t2 / t5);
     return 0;
@@ -389,16 +395,12 @@ int main(int argc, char **argv)
 #else
     if (argc == 4 && !strcmp(argv[1], "time")) {
 #if defined(RB_X86)
-        if (!have512()) {
-            printf("SKIP: time compares the AVX2 and AVX-512BW band kernels; this process is not at the AVX-512BW tier\n");
-            return 0;
-        }
         const long n = parse_count(argv[2]);
         if (n == 0) {
             fprintf(stderr, "time: <nconfigs> must be a positive integer, not '%s'\n", argv[2]);
             return 2;
         }
-        return time512(n, (uint32_t)strtoul(argv[3], nullptr, 10));
+        return time512(n, (uint32_t)strtoul(argv[3], nullptr, 10), have512());
 #else
         printf("SKIP: time compares the x86 band kernels\n");
         return 0;
