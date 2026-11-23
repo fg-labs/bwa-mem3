@@ -249,8 +249,13 @@ holds the default checkpoint layout: it is refused with
 `/dev/shm` cannot hold 1 GB pages, so the index goes into a System V shared
 memory segment created with `SHM_HUGETLB | SHM_HUGE_1GB`, and `/dev/shm` holds
 only a 64-byte stub that names it. The index is rounded up to whole pages: a
-default hg38 stage (10,557,461,248 bytes, 9.83 GiB) takes 10, and `-u` adds the pages of
-its denser table. An index of any size takes at least one whole page.
+default hg38 stage (10,557,461,248 bytes, plus the 358 MB seed jump table: 10,915,375,296
+bytes, 10.17 GiB) takes 11, and `-u` adds the pages of
+its denser table. An index of any size takes at least one whole page. When the
+pool cannot give the page the seed jump table adds (10 pages free for hg38), the
+stage leaves the table out with a `[W::bwa_shm_stage]` line and takes 10; attached
+runs then build their own table (unless they run with `BWA3_BWTSEED_JUMP=0`, which
+uses none).
 
 Which hosts: it was measured on three CPUs only, on hg38 with 5M read pairs
 (`mem -t 16`, clang 19): it was faster on an Intel Sapphire Rapids host
@@ -270,15 +275,15 @@ stage is when the staging command exits, and where that setting cannot be read
 
 Requirements:
 
-- Enough free, unreserved 1 GB pages in the host's pool: 10 for a default hg38
-  stage. `nr_hugepages` sets the pool's total size; it does not add pages, and
+- Enough free, unreserved 1 GB pages in the host's pool: 11 for a default hg38
+  stage (10 stage it without its seed jump table, with a warning). `nr_hugepages` sets the pool's total size; it does not add pages, and
   other workloads on the host may be using or have reserved some of them. So
   check what is available first, and grow the pool only by the shortfall, never
   shrinking it:
 
   ```bash
   pool=/sys/kernel/mm/hugepages/hugepages-1048576kB
-  need=10
+  need=11
   avail=$(( $(cat $pool/free_hugepages) - $(cat $pool/resv_hugepages) ))
   if [ "$avail" -lt "$need" ]; then
     echo $(( $(cat $pool/nr_hugepages) + need - avail )) | sudo tee $pool/nr_hugepages
