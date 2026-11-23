@@ -394,24 +394,13 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 {
                     const __m256i hd = _mm256_blendv_epi8(_mm256_set1_epi16(INT16_MIN), head256, exit0);
                     const __m256i tl = _mm256_blendv_epi8(_mm256_set1_epi16(INT16_MAX), tail256, exit0);
-                    const __m128i hd8 = _mm_max_epi16(_mm256_castsi256_si128(hd), _mm256_extracti128_si256(hd, 1));
-                    const __m128i tl8 = _mm_min_epi16(_mm256_castsi256_si128(tl), _mm256_extracti128_si256(tl, 1));
-                    /* signed max / min through the unsigned minpos: x ^ 0x7FFF reverses the
-                     * signed order, x ^ 0x8000 keeps it */
-                    fast_lo = (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(hd8, _mm_set1_epi16(0x7FFF)))) ^ 0x7FFF);
-                    fast_hi = (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(tl8, _mm_set1_epi16((int16_t) 0x8000)))) ^ 0x8000);
+                    fast_lo = bsw16_hmax_epi16(hd);
+                    fast_hi = bsw16_hmin_epi16(tl);
                 }
                 fast_lo = std::min(std::max(fast_lo, beg), end);
                 fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
-#define C16_SEG(LO, HI, CELL, SBT) \
-                { const int m_ = jq_ < (LO) ? (LO) : (jq_ > (HI) ? (HI) : jq_); \
-                  for (j = (LO); j < m_; j++) CELL(0, SBT) \
-                  for (j = m_; j < (HI); j++) CELL(1, SBT) }
-#define C16_RUN(SBT) \
-                C16_SEG(beg, fast_lo, C16_CELL256, SBT) \
-                C16_SEG(fast_lo, fast_hi, C16_CELL256_FAST, SBT) \
-                C16_SEG(fast_hi, end, C16_CELL256, SBT)
+#define C16_RUN(SBT) BSW16C_RUN(C16_CELL256, C16_CELL256_FAST, SBT)   /* bsw_compact.h */
                 if (sbt_inline) {
                     const __m256i tn256 = _mm256_cmpeq_epi16(s10, ff256);
                     const __m256i mrow256 = _mm256_blendv_epi8(match256, w_ambig_256, tn256);
@@ -420,7 +409,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 }
                 else            { C16_RUN(C16_SBT_BUF) }
 #undef C16_RUN
-#undef C16_SEG
             }
 #undef C16_CELL256_FAST
 #undef C16_CELL256

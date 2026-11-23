@@ -109,6 +109,20 @@ static inline uint64_t bsw_early_stops(uint64_t stop_bits, const int32_t *mlenw,
     return n;
 }
 
+/* One row of a 16-bit compaction driver's cell loop over [beg, end), with the columns every live
+ * lane has in band, [fast_lo, fast_hi), on the unmasked cell CELL_FAST and the rest on CELL (the
+ * tier's cell macros, CELL(QCAP, SBT)); within each segment the columns before jq_ (the first one
+ * that can be a query end) take QCAP 0 and the rest 1. SBT loads the score row. Expanded inside
+ * the drivers, where j, jq_, beg, end, fast_lo and fast_hi are in scope; the three tiers share it. */
+#define BSW16C_SEG(LO, HI, CELL, SBT) \
+                { const int m_ = jq_ < (LO) ? (LO) : (jq_ > (HI) ? (HI) : jq_); \
+                  for (j = (LO); j < m_; j++) CELL(0, SBT) \
+                  for (j = m_; j < (HI); j++) CELL(1, SBT) }
+#define BSW16C_RUN(CELL, CELL_FAST, SBT) \
+                BSW16C_SEG(beg, fast_lo, CELL, SBT) \
+                BSW16C_SEG(fast_lo, fast_hi, CELL_FAST, SBT) \
+                BSW16C_SEG(fast_hi, end, CELL, SBT)
+
 /* The same for the 16-bit drivers, whose per-lane mlen is int16 (compared as their row loop does). */
 static inline uint64_t bsw16_early_stops(uint32_t stop_bits, const int16_t *mlen, int i)
 {

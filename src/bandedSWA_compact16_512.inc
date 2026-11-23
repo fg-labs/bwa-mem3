@@ -270,13 +270,19 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 }
                 maxend512 = _mm512_max_epi16(maxend512, tail512);
             }
-            {   /* trimming */
+            {   /* trim, counted: the loop broke at the first column l where no lane has head > l, and
+                 * head is fixed for the row, so it runs [beg, min(end, max(head))) with no per-column
+                 * reduction or branch. Same columns, same writes. */
                 const __mmask32 cmph = _mm512_cmpeq_epi16_mask(head512, phead512) & _mm512_cmpeq_epi16_mask(tail512, ptail512);
-                for (int l = beg; l < end && cmph != dmask; l++) {
+                int trim_hi = beg;
+                if (cmph != dmask) {
+                    trim_hi = bsw16_hmax_epi16(head512);
+                    if (trim_hi > end) trim_hi = end;
+                }
+                for (int l = beg; l < trim_hi; l++) {
                     __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH16));
                     __m512i f512 = _mm512_load_si512((__m512i *)(F + l * SIMD_WIDTH16));
                     __mmask32 cmp1 = _mm512_cmpgt_epi16_mask(head512, _mm512_set1_epi16(l));
-                    if (cmp1 == 0x00) break;
                     cmp1 = cmp1 | _mm512_cmpgt_epi16_mask(_mm512_set1_epi16(l + 1), tail512);
                     _mm512_store_si512((__m512i *)(F + l * SIMD_WIDTH16), _mm512_mask_blend_epi16(cmp1, f512, zero512));
                     _mm512_store_si512((__m512i *)(H_h + l * SIMD_WIDTH16), _mm512_mask_blend_epi16(cmp1, h512, zero512));
@@ -403,33 +409,19 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     const __mmask32 lv = _mm512_movepi16_mask(exit0);
                     const __m512i hd = _mm512_mask_mov_epi16(_mm512_set1_epi16(INT16_MIN), lv, head512);
                     const __m512i tl = _mm512_mask_mov_epi16(_mm512_set1_epi16(INT16_MAX), lv, tail512);
-                    const __m256i hd16 = _mm256_max_epi16(_mm512_castsi512_si256(hd), _mm512_extracti64x4_epi64(hd, 1));
-                    const __m256i tl16 = _mm256_min_epi16(_mm512_castsi512_si256(tl), _mm512_extracti64x4_epi64(tl, 1));
-                    const __m128i hd8 = _mm_max_epi16(_mm256_castsi256_si128(hd16), _mm256_extracti128_si256(hd16, 1));
-                    const __m128i tl8 = _mm_min_epi16(_mm256_castsi256_si128(tl16), _mm256_extracti128_si256(tl16, 1));
-                    /* signed max / min through the unsigned minpos: x ^ 0x7FFF reverses the
-                     * signed order, x ^ 0x8000 keeps it */
-                    fast_lo = (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(hd8, _mm_set1_epi16(0x7FFF)))) ^ 0x7FFF);
-                    fast_hi = (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(tl8, _mm_set1_epi16((int16_t) 0x8000)))) ^ 0x8000);
+                    fast_lo = bsw16_hmax_epi16(hd);
+                    fast_hi = bsw16_hmin_epi16(tl);
                 }
                 fast_lo = std::min(std::max(fast_lo, beg), end);
                 fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
-#define C16_SEG(LO, HI, CELL, SBT) \
-                { const int m_ = jq_ < (LO) ? (LO) : (jq_ > (HI) ? (HI) : jq_); \
-                  for (j = (LO); j < m_; j++) CELL(0, SBT) \
-                  for (j = m_; j < (HI); j++) CELL(1, SBT) }
-#define C16_RUN(SBT) \
-                C16_SEG(beg, fast_lo, C16_CELL512, SBT) \
-                C16_SEG(fast_lo, fast_hi, C16_CELL512_FAST, SBT) \
-                C16_SEG(fast_hi, end, C16_CELL512, SBT)
+#define C16_RUN(SBT) BSW16C_RUN(C16_CELL512, C16_CELL512_FAST, SBT)   /* bsw_compact.h */
                 if (sbt_inline) {
                     const __m512i pmat16_512 = _mm512_loadu_si512((const __m512i *) bsw_pmat16_lut_);
                     C16_RUN(C16_SBT_SYM)
                 }
                 else            { C16_RUN(C16_SBT_BUF) }
 #undef C16_RUN
-#undef C16_SEG
             }
 #undef C16_CELL512_FAST
 #undef C16_CELL512
@@ -495,13 +487,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                  * Dead lanes never update head / tail (the scans OR'ed ~exit0 in); scans 1 and 2
                  * see every lane. last is beg - 1 when a lane has none, as scan 4 leaves it. */
                 const __m512i last512 = _mm512_sub_epi16(nf_last1, one512);
-                const __m256i fh = _mm256_min_epi16(_mm512_castsi512_si256(first512), _mm512_extracti64x4_epi64(first512, 1));
-                const __m256i lh = _mm256_max_epi16(_mm512_castsi512_si256(last512), _mm512_extracti64x4_epi64(last512, 1));
-                const __m128i f8 = _mm_min_epi16(_mm256_castsi256_si128(fh), _mm256_extracti128_si256(fh, 1));
-                const __m128i l8 = _mm_max_epi16(_mm256_castsi256_si128(lh), _mm256_extracti128_si256(lh, 1));
-                /* signed min / max through the unsigned minpos (as fast_lo / fast_hi above) */
-                const int minfirst = (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(f8, _mm_set1_epi16((int16_t) 0x8000)))) ^ 0x8000);
-                const int l = (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(l8, _mm_set1_epi16(0x7FFF)))) ^ 0x7FFF);
+                const int minfirst = bsw16_hmin_epi16(first512);
+                const int l = bsw16_hmax_epi16(last512);
                 if (minfirst > beg) nbeg = minfirst - 1;
                 nend = l + 2 < vncol ? l + 2 : vncol;
                 const __mmask32 live = _mm512_movepi16_mask(exit0);

@@ -413,14 +413,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 fast_lo = std::min(std::max(fast_lo, beg), end);
                 fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
-#define C16_SEG(LO, HI, CELL, SBT) \
-                { const int m_ = jq_ < (LO) ? (LO) : (jq_ > (HI) ? (HI) : jq_); \
-                  for (j = (LO); j < m_; j++) CELL(0, SBT) \
-                  for (j = m_; j < (HI); j++) CELL(1, SBT) }
-#define C16_RUN(SBT) \
-                C16_SEG(beg, fast_lo, C16_CELL, SBT) \
-                C16_SEG(fast_lo, fast_hi, C16_CELL_FAST, SBT) \
-                C16_SEG(fast_hi, end, C16_CELL, SBT)
+#define C16_RUN(SBT) BSW16C_RUN(C16_CELL, C16_CELL_FAST, SBT)   /* bsw_compact.h */
                 if (sbt_inline) {
                     const __m128i tn128 = _mm_cmpeq_epi16(s10, ff128);
                     const __m128i mrow128 = _mm_blendv_epi16(match128, w_ambig_128, tn128);
@@ -429,7 +422,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 }
                 else            { C16_RUN(C16_SBT_BUF) }
 #undef C16_RUN
-#undef C16_SEG
             }
 #undef C16_CELL_FAST
 #undef C16_CELL

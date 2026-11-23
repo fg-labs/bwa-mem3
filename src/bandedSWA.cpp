@@ -163,6 +163,37 @@ static uint32_t bsw16_exact_stop(uint32_t cand, const int16_t *rm, const int16_t
     }
     return stop;
 }
+#if defined(__AVX2__)
+/* Signed 16-bit horizontal max / min for the x86 16-bit compaction drivers, through the unsigned
+ * _mm_minpos_epu16 (SSE4.1): x ^ 0x7FFF reverses the signed order, x ^ 0x8000 keeps it. The wider
+ * forms fold to 128 bits first. */
+static inline int bsw16_hmax_epi16(__m128i v)
+{
+    return (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(v, _mm_set1_epi16(0x7FFF)))) ^ 0x7FFF);
+}
+static inline int bsw16_hmin_epi16(__m128i v)
+{
+    return (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(v, _mm_set1_epi16((int16_t) 0x8000)))) ^ 0x8000);
+}
+static inline int bsw16_hmax_epi16(__m256i v)
+{
+    return bsw16_hmax_epi16(_mm_max_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+}
+static inline int bsw16_hmin_epi16(__m256i v)
+{
+    return bsw16_hmin_epi16(_mm_min_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+}
+#endif
+#if defined(__AVX512BW__)
+static inline int bsw16_hmax_epi16(__m512i v)
+{
+    return bsw16_hmax_epi16(_mm256_max_epi16(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1)));
+}
+static inline int bsw16_hmin_epi16(__m512i v)
+{
+    return bsw16_hmin_epi16(_mm256_min_epi16(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1)));
+}
+#endif
 #if defined(__ARM_NEON) || defined(__aarch64__)
 /* neon_soa_pack.h remaps the nt4 ambiguity code to the kernels' query-N code.
  * These names live in kswv.cpp; this translation unit needs them too, so define
