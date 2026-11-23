@@ -33,6 +33,11 @@
  * asks needsScalar() of its two objects on every batch, so there both narrow kernels are built
  * every batch.
  *
+ * The narrow kernel is an AVX2 kswv, so its u8 two-row sweep takes the AVX2 per-CPU default
+ * (bwa3_kswv_avx2_rowpair_default), not the AVX-512BW one. Measured on Zen 4 only (the header's
+ * numbers); make_kswv wraps on every AVX-512BW host unless BWA3_RESCUE_KSWV_NARROW=0
+ * (bwa3_kswv_small_narrow_enabled), which keeps every call on the AVX-512BW kernel.
+ *
  * Portable (no SIMD of its own), so the routing is unit-tested on every build
  * (test_kswv_small_narrow.cpp); only the AVX-512BW factory constructs one. Not thread-safe, like
  * the kernels it wraps: one object per caller. */

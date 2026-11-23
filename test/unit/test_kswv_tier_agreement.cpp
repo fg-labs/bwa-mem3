@@ -23,6 +23,9 @@
 //      the AVX2 kernel's result differs: a call mixing pairs with and without a KSW_XSTOP target,
 //      and gap costs past the int16 bound (KswvSmallNarrow::gaps16_fit).
 //
+// Both cases run under BWA3_RESCUE_ROWPAIR=0 and =1, so each u8 sweep of the AVX2 kernel is
+// compared on every runner (unset, the AVX2 sweep follows the CPU vendor).
+//
 // x86 only, and only where the dispatcher ranks the host AVX-512BW (AVX-512BW, VL and DQ).
 // Elsewhere each case records a WARN (counted by doctest, so the skip is visible);
 // BWA_REQUIRE_KSWV_AVX512=1, which the AVX-512BW CI step sets, makes a missing tier a failure, and
@@ -41,6 +44,7 @@
 #include "kswr_cmp.h"
 #include "kswv_runner.h"  // BWA_TESTS_HAVE_KSWV
 #include "meth_scoring.h"
+#include "scoped_rescue_env.h"
 #include "scoring.h"
 #include "seqpair_batch.h"
 #include "seqpair_gen.h"
@@ -219,16 +223,22 @@ TEST_CASE("kswv AVX2 and AVX-512BW kernels agree on every field, 8- and 16-bit, 
             std::unique_ptr<Ikswv> a5(make_kernel(make_kswv_kernel_avx512bw_mat, arm.mat, mat25, 151, arm.gaps));
             REQUIRE_FALSE(a2->needsScalar());
             REQUIRE_FALSE(a5->needsScalar());
-            int s2 = 0, s5 = 0;
-            const std::vector<kswr_t> r2 = run_two_phase(*a2, pairs, xtra, arm.use16, s2);
-            const std::vector<kswr_t> r5 = run_two_phase(*a5, pairs, xtra, arm.use16, s5);
-            CAPTURE(arm.name);
-            CAPTURE(arm.ot);
-            CAPTURE(n);
-            CHECK(s2 == s5);
-            CHECK(count_diffs(arm.name, r2, r5) == 0);
-            compared += n;
-            for (const kswr_t &r : r5) scored += r.score > 0;
+            /* Both sweeps of the x86 u8 FScan bodies, pinned: unset, the AVX2 one follows the
+             * runner's vendor (bwa3_kswv_avx2_rowpair_host_default). */
+            for (const char *rowpair : {"0", "1"}) {
+                bwa_tests::ScopedKswvRescueEnv env({{"BWA3_RESCUE_ROWPAIR", rowpair}});
+                int s2 = 0, s5 = 0;
+                const std::vector<kswr_t> r2 = run_two_phase(*a2, pairs, xtra, arm.use16, s2);
+                const std::vector<kswr_t> r5 = run_two_phase(*a5, pairs, xtra, arm.use16, s5);
+                CAPTURE(arm.name);
+                CAPTURE(arm.ot);
+                CAPTURE(n);
+                CAPTURE(std::string(rowpair));
+                CHECK(s2 == s5);
+                CHECK(count_diffs(arm.name, r2, r5) == 0);
+                compared += n;
+                for (const kswr_t &r : r5) scored += r.score > 0;
+            }
         }
     }
     MESSAGE("compared " << compared << " pairs, " << scored << " with a positive score");
@@ -268,50 +278,56 @@ TEST_CASE("KswvSmallNarrow at AVX-512BW: every call size, and phase 0 wide with 
                  * kernel against kernel in the case above. */
                 pairs = mixed_batch(rng, n, 143, 151, false);
             }
-            std::vector<Call> wide_calls, narrow_calls;
-            KswvSmallNarrow k(new Recorder(make_kernel(make_kswv_kernel_avx512bw_mat, mat, nullptr, 151), &wide_calls),
-                              new Recorder(make_kernel(make_kswv_kernel_avx2_mat, mat, nullptr, 151), &narrow_calls),
-                              KswvSmallNarrow::gaps16_fit(kDefaultGaps.o_del, kDefaultGaps.e_del,
-                                                          kDefaultGaps.o_ins, kDefaultGaps.e_ins));
-            std::unique_ptr<Ikswv> alone(make_kernel(make_kswv_kernel_avx512bw_mat, mat, nullptr, 151));
-            int s_k = 0, s_alone = 0;
-            const std::vector<kswr_t> got = run_two_phase(k, pairs, xtra, use16, s_k);
-            const std::vector<kswr_t> ref = run_two_phase(*alone, pairs, xtra, use16, s_alone);
-            CAPTURE(use16);
-            CAPTURE(n);
-            CHECK(s_k == s_alone);
-            CHECK(count_diffs(use16 ? "small-narrow u16" : "small-narrow u8", ref, got) == 0);
+            /* The same pairs under both sweeps, pinned: unset, the AVX2 one follows the runner's
+             * vendor (bwa3_kswv_avx2_rowpair_host_default). */
+            for (const char *rowpair : {"0", "1"}) {
+                bwa_tests::ScopedKswvRescueEnv env({{"BWA3_RESCUE_ROWPAIR", rowpair}});
+                std::vector<Call> wide_calls, narrow_calls;
+                KswvSmallNarrow k(new Recorder(make_kernel(make_kswv_kernel_avx512bw_mat, mat, nullptr, 151), &wide_calls),
+                                  new Recorder(make_kernel(make_kswv_kernel_avx2_mat, mat, nullptr, 151), &narrow_calls),
+                                  KswvSmallNarrow::gaps16_fit(kDefaultGaps.o_del, kDefaultGaps.e_del,
+                                                              kDefaultGaps.o_ins, kDefaultGaps.e_ins));
+                std::unique_ptr<Ikswv> alone(make_kernel(make_kswv_kernel_avx512bw_mat, mat, nullptr, 151));
+                int s_k = 0, s_alone = 0;
+                const std::vector<kswr_t> got = run_two_phase(k, pairs, xtra, use16, s_k);
+                const std::vector<kswr_t> ref = run_two_phase(*alone, pairs, xtra, use16, s_alone);
+                CAPTURE(use16);
+                CAPTURE(n);
+                CAPTURE(std::string(rowpair));
+                CHECK(s_k == s_alone);
+                CHECK(count_diffs(use16 ? "small-narrow u16" : "small-narrow u8", ref, got) == 0);
 
-            /* Which kernel each phase reached. */
-            const bool p0_narrow = n <= lanes;
-            int p0w = 0, p0n = 0, p1w = 0, p1n = 0;
-            for (const Call &c : wide_calls) (c.phase == 0 ? p0w : p1w)++;
-            for (const Call &c : narrow_calls) (c.phase == 0 ? p0n : p1n)++;
-            CHECK(p0n == (p0_narrow ? 1 : 0));
-            CHECK(p0w == (p0_narrow ? 0 : 1));
-            if (s_k > 0) {
-                CHECK(p1n == (s_k <= lanes ? 1 : 0));
-                CHECK(p1w == (s_k <= lanes ? 0 : 1));
-            }
-            if (cross) {
-                REQUIRE(s_k > 0);          // non-vacuous: phase 1 ran ...
-                REQUIRE(s_k <= lanes);     // ... on the AVX2 kernel, after phase 0 on the AVX-512BW one
-                CHECK(p0w == 1);
-                CHECK(p1n == 1);
-            }
+                /* Which kernel each phase reached. */
+                const bool p0_narrow = n <= lanes;
+                int p0w = 0, p0n = 0, p1w = 0, p1n = 0;
+                for (const Call &c : wide_calls) (c.phase == 0 ? p0w : p1w)++;
+                for (const Call &c : narrow_calls) (c.phase == 0 ? p0n : p1n)++;
+                CHECK(p0n == (p0_narrow ? 1 : 0));
+                CHECK(p0w == (p0_narrow ? 0 : 1));
+                if (s_k > 0) {
+                    CHECK(p1n == (s_k <= lanes ? 1 : 0));
+                    CHECK(p1w == (s_k <= lanes ? 0 : 1));
+                }
+                if (cross) {
+                    REQUIRE(s_k > 0);          // non-vacuous: phase 1 ran ...
+                    REQUIRE(s_k <= lanes);     // ... on the AVX2 kernel, after phase 0 on the AVX-512BW one
+                    CHECK(p0w == 1);
+                    CHECK(p1n == 1);
+                }
 
-            /* And the scalar oracle, with the tolerances production applies. */
-            int bad = 0;
-            for (size_t i = 0; i < pairs.size(); i++) {
-                const kswr_t want = bwa_tests::run_scalar_ksw(pairs[i], mat, bwa_tests::DEFAULT_GAP_OPEN,
-                                                          bwa_tests::DEFAULT_GAP_EXTEND, xtra);
-                if (bwa_tests::kswr_score_eq(want, got[i]) && bwa_tests::kswr_score2_eq(want, got[i])
-                    && bwa_tests::kswr_ends_eq(want, got[i]) && bwa_tests::kswr_coords_eq(want, got[i]))
-                    continue;
-                if (bad++ < 4)
-                    MESSAGE("pair " << i << ": scalar " << show(want) << ", KswvSmallNarrow " << show(got[i]));
+                /* And the scalar oracle, with the tolerances production applies. */
+                int bad = 0;
+                for (size_t i = 0; i < pairs.size(); i++) {
+                    const kswr_t want = bwa_tests::run_scalar_ksw(pairs[i], mat, bwa_tests::DEFAULT_GAP_OPEN,
+                                                                  bwa_tests::DEFAULT_GAP_EXTEND, xtra);
+                    if (bwa_tests::kswr_score_eq(want, got[i]) && bwa_tests::kswr_score2_eq(want, got[i])
+                        && bwa_tests::kswr_ends_eq(want, got[i]) && bwa_tests::kswr_coords_eq(want, got[i]))
+                        continue;
+                    if (bad++ < 4)
+                        MESSAGE("pair " << i << ": scalar " << show(want) << ", KswvSmallNarrow " << show(got[i]));
+                }
+                CHECK(bad == 0);
             }
-            CHECK(bad == 0);
         }
     }
 }

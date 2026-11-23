@@ -269,6 +269,25 @@ TEST_CASE("bwa3_cpu_splits_512: only AMD family 0x19 (Zen 4)"
     CHECK_FALSE(bwa3_cpu_splits_512(0, 0x6u));    // Intel
 }
 
+TEST_CASE("bwa3_kswv_avx2_rowpair: AMD-only host default, BWA3_RESCUE_ROWPAIR overrides both ways"
+          * doctest::test_suite("unit/kswv")) {
+    CHECK(bwa3_kswv_avx2_rowpair_default(1));
+    CHECK_FALSE(bwa3_kswv_avx2_rowpair_default(0));          // Intel (and any non-AMD vendor)
+    /* kswv.cpp reads BWA3_RESCUE_ROWPAIR over this default with rescue_env_toggle. */
+    CHECK(rescue_env_toggle(nullptr, 1) == 1);   // unset: the host default
+    CHECK(rescue_env_toggle(nullptr, 0) == 0);
+    CHECK(rescue_env_toggle("", 1) == 1);        // empty: the host default
+    CHECK(rescue_env_toggle("", 0) == 0);
+    for (const char *on : {"1", "2", "on", "off", " 0", "10"}) {   // not starting with '0': on
+        CHECK(rescue_env_toggle(on, 0) == 1);   // forced on, on Intel
+        CHECK(rescue_env_toggle(on, 1) == 1);
+    }
+    for (const char *off : {"0", "00", "01", "0 "}) {   // starting with '0': off, as rescue_env_on
+        CHECK(rescue_env_toggle(off, 1) == 0);   // forced off, on AMD
+        CHECK(rescue_env_toggle(off, 0) == 0);
+    }
+}
+
 TEST_CASE("bwa3_bsw_small_narrow_parse_env" * doctest::test_suite("unit/bsw")) {
     CHECK(bwa3_bsw_small_narrow_parse_env(nullptr) == -1);
     CHECK(bwa3_bsw_small_narrow_parse_env("") == -1);

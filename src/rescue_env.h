@@ -76,7 +76,8 @@
  *                                   do it in the signed H - 128 domain, at open-plus-extend sums
  *                                   up to 127)
  * BWA3_RESCUE_ROWPAIR         1     NEON kswv (8- and 16-bit) and the AVX2 and AVX-512BW u8 kswv
- *                                   FScan bodies: sweep two target rows per pass
+ *                                   FScan bodies: sweep two target rows per pass (AVX2: unset
+ *                                   defaults on for AMD only, off on Intel; 0 or 1 forces it)
  * BWA3_RESCUE_LAZYQE          1     NEON kswv two-row sweep: recover the query end after the row
  *                                   instead of inline
  * BWA3_RESCUE_SCORE2_BITS     1     u8 kswv score2/te2 scan: visit only each lane's rows at or above

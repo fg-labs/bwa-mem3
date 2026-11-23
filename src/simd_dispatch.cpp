@@ -975,6 +975,16 @@ extern "C" int bwa3_cpu_is_zen3(int is_amd, uint32_t family, uint32_t model)
     return model <= 0x0fu || (model >= 0x20u && model <= 0x5fu);
 }
 
+extern "C" int bwa3_kswv_avx2_rowpair_default(int is_amd)
+{
+    return is_amd != 0;
+}
+
+extern "C" int bwa3_kswv_avx2_rowpair_host_default(void)
+{
+    return bwa3_kswv_avx2_rowpair_default(host_cpu_cached().is_amd);
+}
+
 extern "C" int bwa3_cpu_splits_512(int is_amd, uint32_t family)
 {
     return is_amd && family == 0x19u;

@@ -143,6 +143,21 @@ int bwa3_host_cpu_is_intel(void);
  * Zen 4 share the family, so the model tells them apart. Pure for unit tests. */
 int bwa3_cpu_is_zen3(int is_amd, uint32_t family, uint32_t model);
 
+/* ---- AVX2 u8 kswv two-row sweep host default ----------------------------------
+ *
+ * The AVX2 u8 rescue kernel's two-row sweep (BWA3_RESCUE_ROWPAIR) is a measured
+ * win on AMD (Zen 3 natively, Zen 4 / Zen 5 on the AVX2 tier) and costs some
+ * workloads on Intel, so it defaults on for AMD only. Output is identical either
+ * way; only the time differs. NEON and AVX-512BW are not affected. */
+
+/* The host default: nonzero iff the vendor is AMD. Pure, so it is unit-testable. */
+int bwa3_kswv_avx2_rowpair_default(int is_amd);
+
+/* bwa3_kswv_avx2_rowpair_default for this host (CPU identity resolved once); a set
+ * BWA3_RESCUE_ROWPAIR overrides it (rescue_env_toggle, in kswv.cpp's
+ * rescue_rowpair_avx2_enabled). */
+int bwa3_kswv_avx2_rowpair_host_default(void);
+
 /* ---- AVX-512BW extension small-call routing (BswSmallNarrow) -----------------
  *
  * On a host that runs each 512-bit operation as two 256-bit halves, the AVX-512BW

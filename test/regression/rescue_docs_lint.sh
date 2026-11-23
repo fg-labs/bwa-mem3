@@ -149,7 +149,7 @@ reader_calls() {
 
 # A knob counts as read only where a reader is called on it (or a bare getenv,
 # refused below): a name quoted in a comment is not a read.
-read_in_src="$(reader_calls '(rescue_env_(int|on|opt_in)|getenv)' | cut -f1 | sort -u)"
+read_in_src="$(reader_calls '(rescue_env_(int|on|opt_in|raw)|getenv)' | cut -f1 | sort -u)"
 while IFS= read -r k; do
     [[ -z $k ]] && continue
     grep -qxF "$k" <<< "$listed" || fail "src/ reads $k, which is not in the knob list in $env_h"

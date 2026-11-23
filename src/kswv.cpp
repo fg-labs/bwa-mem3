@@ -35,6 +35,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "limits.h"
 #include "utils.h"  /* xassert: release-active invariant guard */
 #include "rescue_env.h"
+#include "simd_dispatch.h"  /* bwa3_kswv_avx2_rowpair_*: the AVX2 two-row sweep's host default */
+#include <mutex>
+extern int bwa_verbose;   /* declared in bwa.h; the -v 3 line of rescue_rowpair_avx2_enabled */
 
 /* Column blocking for the u8 kernels' post-row query-end recovery. The row's
  * running max is checkpointed every QE_BLK columns, so the recovery scans only
@@ -757,10 +760,29 @@ static bool rescue_usqadd_enabled() { return rescue_env_on("BWA3_RESCUE_USQADD")
 __attribute__((unused))   // read by the NEON, AVX2 and AVX-512BW u8 kernels only
 static bool rescue_score2_bits_enabled() { return rescue_env_on("BWA3_RESCUE_SCORE2_BITS"); }
 /* BWA3_RESCUE_ROWPAIR (default ON): sweep two target rows per column. Read by the NEON u8 and
- * i16 kernels (see the two-target-row notes after kswvBatchWrapper8) and the AVX2 and AVX-512BW
- * u8 FScan bodies (kswv256_u8_impl, kswv512_u8_impl); 0 restores the one-row sweep. */
-__attribute__((unused))   // read by the NEON, AVX2 and AVX-512BW kernels only
+ * i16 kernels (see the two-target-row notes after kswvBatchWrapper8) and the AVX-512BW u8 FScan
+ * body (kswv512_u8_impl); 0 restores the one-row sweep. The AVX2 u8 FScan body reads it through
+ * rescue_rowpair_avx2_enabled, whose default is per CPU. */
+__attribute__((unused))   // read by the NEON and AVX-512BW kernels only
 static bool rescue_rowpair_enabled() { return rescue_env_on("BWA3_RESCUE_ROWPAIR"); }
+/* The AVX2 u8 FScan body's two-row sweep (kswv256_u8_impl): BWA3_RESCUE_ROWPAIR when it is set
+ * (1 on, 0 off, on any host), else the host default, on for AMD only
+ * (bwa3_kswv_avx2_rowpair_host_default: a measured win on Zen 3 and on Zen 4 at the AVX2 tier,
+ * a loss on some workloads on Intel). Read on every call, as rescue_rowpair_enabled is, so a
+ * test can flip it; the choice and its source are logged once at -v 3. */
+__attribute__((unused))   // read by the AVX2 u8 kernel only
+static bool rescue_rowpair_avx2_enabled()
+{
+    const char *e = rescue_env_raw("BWA3_RESCUE_ROWPAIR");
+    const bool on = rescue_env_toggle(e, bwa3_kswv_avx2_rowpair_host_default()) != 0;
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+        if (bwa_verbose >= 3)
+            fprintf(stderr, "[M::kswv256_u8] AVX2 u8 rescue two-row sweep: %s (%s)\n", on ? "on" : "off",
+                    (e && *e) ? "BWA3_RESCUE_ROWPAIR" : "host default: on for AMD only");
+    });
+    return on;
+}
 /* BWA3_RESCUE_QE_REVSCAN and BWA3_RESCUE_PADCOLS (default ON): the lazy query-end
  * rescan's backward order and the all-pad query columns. QE_REVSCAN is read by the
  * NEON kernels, the AVX-512BW u8 kernel and both AVX2 kernels (avx2_lazy_qe);
@@ -3404,7 +3426,7 @@ int kswv::kswv256_u8(uint8_t seq1SoA[],
         fscan_scoring_ok(this->o_del, this->e_del, this->o_ins, this->e_ins, 255);
     const bool sgn = kswv_u8_signed_ok(fscan, this->o_ins, this->e_ins);   // see kswv256_u8_impl
     /* The two-row sweep is an FScan body (as in kswv512_u8). */
-    const bool pair = fscan && rescue_rowpair_enabled();
+    const bool pair = fscan && rescue_rowpair_avx2_enabled();
 #define KSWV256_U8_DISPATCH(HF, CG, FS, SG, RP)                                 \
     kswv256_u8_impl<HF, CG, FS, SG, RP>(seq1SoA, seq2SoA, nrow, ncol, p, aln,   \
                                         po_ind, tid, numPairs, phase)

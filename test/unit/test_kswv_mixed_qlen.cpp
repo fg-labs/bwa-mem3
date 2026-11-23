@@ -639,9 +639,10 @@ TEST_CASE("kswv --meth freed cell: BWA3_RESCUE_FSCAN off == on, and FSCAN matche
             {"two-row inline", "1", "0", false, false},
             {"two-row lazy",   "1", "1", true,  false},   // the production default
 #else
-            // ROWPAIR reaches the AVX2 and AVX-512BW u8 FScan bodies only; LAZYQE is NEON-only.
+            // ROWPAIR reaches the AVX2 and AVX-512BW u8 FScan bodies only (the AVX2
+            // default is per CPU, so both sweeps are pinned); LAZYQE is NEON-only.
             {"x86 one-row",    "0", "1", false, true},
-            {"x86 two-row",    "1", "1", true,  false},   // the production default
+            {"x86 two-row",    "1", "1", true,  false},   // the AVX-512BW default
 #endif
         };
         const int tier = bwamem3_simd_tier();
