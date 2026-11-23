@@ -737,6 +737,36 @@ Sapphire Rapids and −0.0% / −0.3% on Graviton 4; single-end: within ±0.1% C
 |---|---|
 | `BWA_MEM3_OUT_BUFFER=<bytes>` | Size of the SAM text output buffer (also the `--meth` SAM writer's; a BAM container keeps its own): `0` keeps the C library's (under `--meth`, htslib's) buffer, otherwise 4096 to 268435456 bytes (default 1048576). Any other value is reported on stderr and the default kept. Output is the same at any size; `test/regression/mem_io_cli.sh` and, under `--meth`, `test/regression/meth_sam_output.sh` check this and the warning. |
 
+## `--meth` SAM text formatted on the workers
+
+`--meth` builds its records as `bam1_t`, and without `--bam` htslib turns each
+one into SAM text as the write step writes it, one record at a time on that one
+thread. With this change the process step formats each batch's records on its
+worker pool instead, one read pair (or single read) at a time: QC-fail
+propagation across the pair, then each record's text in record order, held at
+its exact size until the write step writes it. The write step then only copies
+bytes. The records, their text and their order are the same, so output is
+byte-identical.
+
+It is on by default on arm64 and off by default on x86. On Graviton 4 the
+write step's formatting held the pipeline back. On x86 the write step keeps up
+at 16 threads, so formatting on the workers moved no wall time and cost CPU.
+Measured with `mem --meth --meth-scoring genomic -t 16`, SAM to a file on an EBS
+volume, clang 19.1.7, as the median of paired per-rep differences over 6–8
+interleaved reps against the build without the change. Sets were 2M simulated
+directional EM-seq-like pairs on chr21 and a 5M-pair EM-seq sample on hg38
+(`-K 100000000`). Output was byte-identical on every run.
+
+| host | chr21 wall / CPU / peak RSS | hg38 EM-seq wall / CPU / peak RSS |
+|---|---|---|
+| AWS m8g.4xlarge (Graviton 4, arm64), on | −2.5% / +0.5% / +0.2% | −2.1% / +0.4% / −1.8% |
+| AWS m7a.4xlarge (Zen 4, x86-64), if forced on | 0.0% / +1.1% / −0.9% | −0.4% / +1.4% / −0.5% |
+| AWS m7i.4xlarge (Sapphire Rapids, x86-64), if forced on | −0.4% / +0.5% / −1.1% | 0.0% / +0.5% / −0.5% |
+
+| Variable | Effect |
+|---|---|
+| `BWA_MEM3_METH_PREFORMAT=0\|1` | Under `--meth` with SAM text output, `1` formats the records on the process step's worker pool and `0` formats them in the write step, as before. The default is `1` on arm64 and `0` on x86. Any other value is reported on stderr (`WARNING: BWA_MEM3_METH_PREFORMAT='…' is not 0 or 1; ignoring it and keeping the default (…)`) and the default kept. At the default verbosity the run logs which path it took (`--meth record formatting: worker pool` or `write step`): `1` needs SAM text without compression. BAM output (`--bam`) and runs without `--meth` are unaffected. Output is the same either way; `test/regression/meth_sam_output.sh` compares the two byte for byte, single- and multi-threaded, single- and paired-end. |
+
 ## Reads held two bits a base
 
 `mem` keeps more than one batch of reads in memory at once: the batch being
