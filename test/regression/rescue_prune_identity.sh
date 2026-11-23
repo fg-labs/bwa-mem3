@@ -126,6 +126,10 @@
 # run 64-lane groups (groups512 in the [RESCUE_BAND] line). The input classes
 # the fixture here lacks (mates up to 1024 bp, contig ends, ALT contigs, OT and
 # OB repeat copies, overlapping mates) are rescue_prune_meth_identity.sh's.
+# On x86 the default leg at -t 4 is also run with the filter's wider stages
+# forced to other masks (BWA3_RESCUE_PRUNE_WIDE: 0, 768 and, where the 512-bit
+# stages can run, 775 and 787, plus 787 under BWAMEM3_FORCE_TIER=avx2) and must
+# equal the host's mask, filtering jobs at each; on aarch64 those legs are SKIP:.
 #
 # Inputs:
 #   BWA_MEM3     — path to the bwa-mem3 binary under test
@@ -397,6 +401,69 @@ case "$floor" in
         [ "$s0d" -eq 0 ] && [ "$s0f" -eq 0 ] \
             || fail "BWA3_RESCUE_BAND_SINGLE=0 still ran jobs as one band (declined $s0d, full $s0f)"
         ;;
+esac
+
+# The x86 filter's wider stages (BWA3_RESCUE_PRUNE_WIDE, src/rescue_prune_x86.h): a bit mask whose
+# default depends on the host (768, the 256-bit stages, everywhere; plus 7 on Intel Sapphire Rapids
+# and 19 on AMD Zen 4, the measured models), so a runner executes only its own mask. Each mask
+# must equal the default leg (the host's mask): 0 (the 128-bit filter), 768, and where the 512-bit
+# stages can run (avx512bw tier, AVX-512 VBMI2 in /proc/cpuinfo) 775 (later layers gathered) and
+# 787 (first layer row by row), with 787 also under BWAMEM3_FORCE_TIER=avx2, which drops its
+# 512-bit bits. Each leg must filter jobs, and an invalid value must be reported, so the filter
+# read the knob. aarch64 never reads it (SKIP:), nor a build without the SIMD filter.
+wide_note=""
+case "$host_tier" in
+    avx2 | avx512bw)
+        if [ "$has_simd" = 1 ]; then
+            w512=0
+            if [ "$host_tier" = avx512bw ] && [ -r /proc/cpuinfo ]; then
+                cpuflags=" $(grep -m 1 '^flags' /proc/cpuinfo || true) "
+                w512=1
+                # Linux spells VBMI2 avx512_vbmi2 (VBMI itself is avx512vbmi).
+                for f in avx512bw avx512vl avx512vbmi avx512_vbmi2; do
+                    case "$cpuflags" in *" $f "*) ;; *) w512=0 ;; esac
+                done
+            fi
+            masks="0 768"
+            [ "$w512" = 1 ] && masks="$masks 775 787"
+            for m in $masks; do
+                run_leg 4 "wide$m.t4" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_PRUNE_WIDE="$m"
+                if ! cmp -s prune.t4.sam "wide$m.t4.sam"; then
+                    echo "FAIL: BWA3_RESCUE_PRUNE_WIDE=$m differs from the host's mask (-t 4):" >&2
+                    diff prune.t4.sam "wide$m.t4.sam" | head -20 >&2 || true
+                    exit 1
+                fi
+                if grep -q 'BWA3_RESCUE_PRUNE_WIDE' "wide$m.t4.err"; then
+                    fail "BWA3_RESCUE_PRUNE_WIDE=$m was not accepted: $(grep 'BWA3_RESCUE_PRUNE_WIDE' "wide$m.t4.err" | head -1)"
+                fi
+                wj=$(grep '^\[RESCUE_PRUNE\]' "wide$m.t4.err" | tr ' ' '\n' | sed -n 's/^jobs=//p')
+                [ "${wj:-0}" -gt 0 ] || fail "the filter decided no rescue job at BWA3_RESCUE_PRUNE_WIDE=$m"
+                wide_note="$wide_note $m"
+            done
+            run_leg 4 widebad.t4 BWA3_RESCUE_PRUNE_WIDE=x
+            grep -q 'BWA3_RESCUE_PRUNE_WIDE="x" is not a non-negative integer' widebad.t4.err \
+                || fail "BWA3_RESCUE_PRUNE_WIDE=x was not reported: the x86 filter did not read the knob"
+            cmp -s prune.t4.sam widebad.t4.sam || fail "BWA3_RESCUE_PRUNE_WIDE=x (the host's mask) differs from the default"
+            # Bits no stage reads (1024 and 2048 on top of 768) are reported and dropped.
+            run_leg 4 widebits.t4 BWA3_RESCUE_PRUNE_WIDE=3840
+            grep -q 'BWA3_RESCUE_PRUNE_WIDE=3840 sets bits no stage reads (3072)' widebits.t4.err \
+                || fail "BWA3_RESCUE_PRUNE_WIDE=3840 did not report its undefined bits: $(head -3 widebits.t4.err)"
+            cmp -s prune.t4.sam widebits.t4.sam || fail "BWA3_RESCUE_PRUNE_WIDE=3840 differs from the default"
+            if [ "$w512" = 1 ]; then
+                run_leg 4 wide787avx2.t4 BWAMEM3_FORCE_TIER=avx2 BWA3_RESCUE_PRUNE_WIDE=787
+                cmp -s full.t4.sam wide787avx2.t4.sam \
+                    || fail "BWA3_RESCUE_PRUNE_WIDE=787 under BWAMEM3_FORCE_TIER=avx2 differs from the reference"
+                wide_note="; filter masks:$wide_note 787(avx2)"
+            else
+                wide_note="; filter masks:$wide_note"
+                echo "SKIP: BWA3_RESCUE_PRUNE_WIDE 512-bit masks: tier $host_tier, or no AVX-512 VBMI2 in /proc/cpuinfo"
+            fi
+        else
+            echo "SKIP: BWA3_RESCUE_PRUNE_WIDE legs: this build (SIMD floor $floor) has no SIMD filter"
+        fi
+        ;;
+    '') fail "could not detect the host SIMD tier: $(cat simd_tier.err)" ;;
+    *) echo "SKIP: BWA3_RESCUE_PRUNE_WIDE legs: x86 only (tier $host_tier)" ;;
 esac
 
 # A seed length other than the default -k 19, so the filters run at another threshold: at the
@@ -972,4 +1039,4 @@ p1stats="$(grep '^\[RESCUE_BAND\]' prune.t1.err || true)"
 p1=$(printf '%s\n' "$p1stats" | tr ' ' '\n' | sed -n 's/^pass1_banded=//p')
 [ "${p1:-0}" -gt 0 ] || fail "no banded pass-1 (start recovery) job at the defaults: $p1stats"
 
-echo "PASS: rescue_prune_identity (11-op cell, NEON-form defaults, dedup shortcuts, hull, pruned and banded == reference at -t 1 and -t 4; $dstats$tier_note$k25_note$sc_note; $stats; $bstats)"
+echo "PASS: rescue_prune_identity (11-op cell, NEON-form defaults, dedup shortcuts, hull, pruned and banded == reference at -t 1 and -t 4; $dstats$tier_note$k25_note$wide_note$sc_note; $stats; $bstats)"
