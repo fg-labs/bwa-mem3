@@ -2847,6 +2847,20 @@ jobs:
           make shm_pack_round_trip_test arch=avx2 CXX=g++ USE_MIMALLOC=0 COVERAGE=1
           bash test/shm_pack_round_trip_test.sh
 
+      - name: Run the standalone shm staging tests
+        # Most of src/bwa_shm.cpp's staging paths (the 1 GB stage and its fallbacks,
+        # reclaim, cleanup, the seed jump table's fill and attach) are reached only
+        # from these standalone tests, which the unit and integration binaries do
+        # not run. Each compiles src/bwa_shm.cpp into itself with private IPC names,
+        # so gcovr merges its counters into src/bwa_shm.cpp; the attach paths they
+        # drive in libbwa.a land in its .gcda files. They read the phiX index the
+        # step above builds.
+        run: |
+          make shm_stage_test shm_seed_jump_test shm_fallback_layout_test arch=avx2 CXX=g++ USE_MIMALLOC=0 COVERAGE=1
+          env -u BWA3_BWTSEED_JUMP ./shm_stage_test test/fixtures/phix.fa
+          env -u BWA3_BWTSEED_JUMP ./shm_seed_jump_test test/fixtures/phix.fa
+          ./shm_fallback_layout_test
+
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a
         # single Cobertura XML that Codecov can consume directly. Limit

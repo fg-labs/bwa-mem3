@@ -768,6 +768,10 @@ int64_t FMI_search::sa_count_for(int64_t ref_seq_len, int64_t sa_compx) {
     return (ref_seq_len >> sa_compx) + 1;
 }
 
+int64_t FMI_search::cp_planes_bytes_for(int64_t ref_seq_len) {
+    return ((ref_seq_len >> CP_SHIFT) + 1) * (int64_t)sizeof(CP_OCC_PLANES);
+}
+
 int64_t FMI_search::cp_occ_size_bytes() const {
     if (!cp_compact) return cp_occ_bytes_for(reference_seq_len);
     /* The paired layout holds whole 128-row pairs (load_index): an odd number of the
@@ -1556,6 +1560,9 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len, 
     sa_compx_mask = (1LL << sa_compx) - 1;
     set_sa_hi_geometry();
 
+    /* The FM-index section checks below are written out again in bwa_shm.cpp's
+     * fmi_sections_ok (the probe of a 1 GB stage, `shm -l` and a restage): change
+     * both together. shm_stage_test case 13b checks that they agree. */
     if (!cp_compact) {
         if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_CP_OCC, &off, &sz) != 0
             || (int64_t)sz != sizes[0] || off % alignof(CP_OCC) != 0) {
@@ -1888,20 +1895,19 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
                             "sampling: under --compat=bwa-mem2 a denser staged table can change coordinates); "
                             "to use the %s "
                             "layout, restage it: `bwa-mem3 shm -d` (drops every staged index), then the "
-                            "`bwa-mem3 shm` command that staged it (keeping --meth) %s\n",
+                            "`bwa-mem3 shm` command that staged it (keeping --meth and --huge-pages if "
+                            "you used them) %s\n",
                             bwa_shm_cp_layout_name(want),
                             want == BWA_SHM_CP_LAYOUT_LOWMEM ? "--low-memory or BWA3_LOW_MEMORY=1"
                             : want == BWA_SHM_CP_LAYOUT_COMPACT ? "--compact-occ or BWA3_COMPACT_OCC=1"
                                                                 : "BWA3_COMPACT_OCC=0 or BWA3_LOW_MEMORY=0",
                             bwa_shm_cp_layout_name(seg_layout), bwa_shm_cp_layout_name(want),
                             want == BWA_SHM_CP_LAYOUT_LOWMEM
-                                ? "with --low-memory in place of any --compact-occ and without -u or "
-                                  "--huge-pages (shm refuses -u with --low-memory, and a --huge-pages "
-                                  "1 GB stage holds the default layout only)"
+                                ? "with --low-memory in place of any --compact-occ and without -u "
+                                  "(shm refuses -u with --low-memory)"
                             : want == BWA_SHM_CP_LAYOUT_COMPACT
-                                ? "with --compact-occ in place of any --low-memory and without -u or "
-                                  "--huge-pages (shm refuses -u with --compact-occ, and a --huge-pages "
-                                  "1 GB stage holds the default layout only)"
+                                ? "with --compact-occ in place of any --low-memory and without -u "
+                                  "(shm refuses -u with --compact-occ)"
                                 : "without --compact-occ or --low-memory");
                 else
                     fprintf(stderr, "[M::load_index] the index staged in shared memory holds the "
@@ -6278,9 +6284,22 @@ void FMI_search::tsa_load(int fd, int64_t n_marked, uint64_t payload, int nthrea
             (long long)tsa_n, (double)(tsa_n * 4 + tsa_n_pairs * 4) / 1e9, path);
 }
 
+bool FMI_search::tsa_sentinel_ok(const CP_OCC_PLANES *planes, const uint32_t *rank_dir,
+                                 const uint32_t *val, int64_t n_val, int64_t sentinel)
+{
+    /* tsa_marked and tsa_rank, on the arrays given */
+    const tsa_mark_word_t *m = (const tsa_mark_word_t *)planes[((sentinel >> CP_PAIR_SHIFT) << 1) | 1].cp_count;
+    if (!((m[(sentinel >> CP_SHIFT) & 1] >> (CP_MASK - (sentinel & CP_MASK))) & 1)) return false;
+    uint64_t m0, m1;
+    cp_pair_masks(sentinel, m0, m1);
+    const int64_t rank =
+        (int64_t)rank_dir[sentinel >> CP_PAIR_SHIFT] + popcount64(m[0] & m0) + popcount64(m[1] & m1);
+    return rank < n_val && val[rank] == 0;
+}
+
 void FMI_search::tsa_check_sentinel() const
 {
-    if (!tsa_marked(sentinel_index) || tsa_val[tsa_rank(sentinel_index)] != 0) {
+    if (!tsa_sentinel_ok(cp_planes, tsa_rank_dir, tsa_val, tsa_n, sentinel_index)) {
         fprintf(stderr, "ERROR: the text-sampled SA does not sample the sentinel row at 0 (corrupt file)\n");
         exit(EXIT_FAILURE);
     }

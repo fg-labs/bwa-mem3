@@ -62,7 +62,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * empty, FMI_CP_PLANES holds whole 128-row pairs with the marks in each pair's
  * second record, and FMI_TSA_RANK, FMI_TSA_VAL and FMI_TSA_META are added. Any
  * other value is refused at attach; a release that knows only DEFAULT and
- * COMPACT refuses a LOWMEM segment there and loads from disk. */
+ * COMPACT refuses a LOWMEM segment there and loads from disk. The stub of a
+ * 1 GB stage records the layout of the index in its System V segment, which
+ * must match it. */
 #define BWA_SHM_CP_LAYOUT_DEFAULT 0u
 #define BWA_SHM_CP_LAYOUT_COMPACT 1u
 #define BWA_SHM_CP_LAYOUT_LOWMEM  2u
@@ -187,7 +189,8 @@ typedef struct {
 	                          * or 0 while staging */
 	uint32_t version;        /* BWA_SHM_VERSION */
 	uint16_t n_sections;
-	uint16_t cp_layout;      /* BWA_SHM_CP_LAYOUT_*; 0 in a 1 GB stub */
+	uint16_t cp_layout;      /* BWA_SHM_CP_LAYOUT_*; a 1 GB stub records
+	                          * its index's */
 	uint64_t total_size;     /* bytes including this header */
 	uint64_t reserved[5];    /* [0] stager PID, [1] stage token; 1 GB stub only:
 	                          * [2] System V segment bytes, [3] its id + 1,
@@ -236,7 +239,7 @@ extern "C" {
 	 * or 1 runs them serially.
 	 * compact: stage the 32-byte occurrence-checkpoint layout
 	 * (BWA_SHM_CP_LAYOUT_COMPACT). Not combinable with a target_sa_compx (any
-	 * value >= 0), nor with huge.
+	 * value >= 0); combinable with huge, whose stub records the layout.
 	 * low_memory: stage the --low-memory layout (BWA_SHM_CP_LAYOUT_LOWMEM: compact
 	 * with paired counts and the text-sampled SA from <prefix>.tsa16); implies
 	 * compact, fails when the file is missing or stale.
@@ -394,11 +397,15 @@ extern "C" {
 	void bwa_shm_layout_free(bwa_shm_layout_t *layout);
 
 	/* Internal: load index components from disk and pack them into a single
-	 * self-describing buffer, as bwa_shm_stage packs a segment. Used by
-	 * tests. On success, *buf_out is heap-allocated, with the padding
-	 * between sections zero as in a staged segment, and *len_out is its
-	 * size; caller frees with free(). Returns 0 on success, -1 on error. */
-	int bwa_shm_pack_from_disk(const char *prefix, uint8_t **buf_out, uint64_t *len_out);
+	 * self-describing buffer, as bwa_shm_stage packs a segment of the
+	 * checkpoint layout that `compact` and `low_memory` select (as for
+	 * bwa_shm_compute). Used by tests. On success, *buf_out is heap-allocated
+	 * and aligned to 4096 bytes (the low-memory layout needs 64-byte
+	 * alignment), with the padding between sections zero as in a
+	 * staged segment, and *len_out is its size; caller frees with free().
+	 * Returns 0 on success, -1 on error. */
+	int bwa_shm_pack_from_disk(const char *prefix, uint8_t **buf_out, uint64_t *len_out,
+	                           bool compact = false, bool low_memory = false);
 
 #ifdef __cplusplus
 }

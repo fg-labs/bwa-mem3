@@ -1729,10 +1729,10 @@ staged layout is not the one requested, `mem` says so and how to restage:
 in shared memory holds the default one, which this run uses instead …`. With no
 layout requested, attaching a compact segment prints
 `[M::load_index] the index staged in shared memory holds the compact checkpoint layout …`.
-Advice to restage in the compact (or low-memory) layout keeps `--meth`, puts
-`--compact-occ` in place of any `--low-memory` (or the reverse), and drops `-u`, which
-`shm` refuses with either, and `--huge-pages`, whose 1 GB stage holds the default layout
-only; advice to restage in the default layout drops `--compact-occ` and `--low-memory`.
+Advice to restage in the compact (or low-memory) layout keeps `--meth` and
+`--huge-pages`, if used, puts `--compact-occ` in place of any `--low-memory` (or the
+reverse), and drops `-u`, which `shm` refuses with either; advice to restage in the
+default layout drops `--compact-occ` and `--low-memory`.
 `--huge-pages` applies to the compact table as it does to the default one.
 
 Under `--compat=bwa-mem2`, coordinates can depend on the suffix-array sample
