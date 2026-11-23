@@ -42,7 +42,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include <cstdarg>
 #include <pthread.h>
 #include <thread>         /* the text-sampled SA's build and verify workers */
-#include <system_error>   /* tsa_parallel: a thread that cannot be spawned */
+#include <system_error>   /* parallel_chunks: a thread that cannot be spawned */
 #include <string>
 #include <memory>         /* unique_ptr: tsa_pac_hash's per-piece buffer */
 #include <new>            /* std::nothrow */
@@ -81,6 +81,40 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
  * same way, but gets huge pages only if /dev/shm is mounted huge=advise or
  * huge=within_size; see idx_segment_map in bwa_shm.cpp.)
  */
+
+namespace {
+/* Run fn(chunk) for chunk in [0, n_chunks) on up to nthreads threads, chunks handed
+ * out in order by an atomic counter. A thread that cannot be spawned (a thread
+ * limit, or no memory for it or its slot in the list) is not retried: the threads
+ * that did start, and this one, take its chunks. fn must not throw: an exception
+ * escaping a worker terminates the process; one on this thread can leave joinable
+ * workers whose destructors terminate it. Report recoverable failure through
+ * captured state instead, as the tsa_* callers do.
+ * Used by the text-sampled SA's build, load and verify, and the seed jump table's
+ * copy out of a shm segment. Returns the number of threads that ran, this one included. */
+template <class F>
+int parallel_chunks(int nthreads, int64_t n_chunks, const F &fn)
+{
+    std::atomic<int64_t> next{0};
+    auto work = [&]() {
+        for (int64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < n_chunks; ) fn(c);
+    };
+    const int T = (int)std::max<int64_t>(1, std::min<int64_t>(nthreads, n_chunks));
+    std::vector<std::thread> th;
+    for (int t = 1; t < T; t++) {
+        try {
+            th.emplace_back(work);
+        } catch (const std::system_error &) {
+            break;
+        } catch (const std::bad_alloc &) {
+            break;
+        }
+    }
+    work();
+    for (std::thread &t : th) t.join();
+    return (int)th.size() + 1;
+}
+}  // namespace
 
 /* Declared in FMI_search.h; see there for the contract. Uses a floor division
  * so the chunk size never dips below FMI_PREAD_MIN_CHUNK: at `nbytes` a whole
@@ -629,9 +663,9 @@ static void fmi_map_occ_table_huge(bwamem_hugetlb_mode_t mode, size_t cp_occ_byt
     }
 }
 
-FMI_search::FMI_search(const char *fname)
+FMI_search::FMI_search(const char *fname, bool quiet)
 {
-    fprintf(stderr, "* Entering FMI_search\n");
+    if (!quiet) fprintf(stderr, "* Entering FMI_search\n");
     fmi_build_path(file_name, sizeof(file_name), fname, "");
     reference_seq_len = 0;
     sentinel_index = 0;
@@ -666,6 +700,10 @@ FMI_search::FMI_search(const char *fname)
     shm_len = 0;
     cp_occ_huge = bwamem_hugetlb_buf_t{NULL, 0};
     seed_jump = NULL;
+    seed_jump_shm = false;
+    seed_jump_staged = false;
+    seed_jump_pmd = -1;
+    seed_jump_copy_workers = 0;
     seed_jump_depth = 0;
     cp_prefer_staged = false;
     cp_layout_requested = false;
@@ -696,8 +734,30 @@ FMI_search::~FMI_search()
         if (tsa_val) _mm_free(tsa_val);
     }
     free(cp_base);   /* compact layout only; process-private on both paths (copied out of an attached segment) */
-    /* Process-private on both paths (never part of the shm segment). */
-    if (seed_jump) _mm_free(seed_jump);
+    /* Process-private unless it aliases the (now unmapped) segment. */
+    if (seed_jump && !seed_jump_shm) _mm_free(seed_jump);
+}
+
+/* Drop every pointer load_index_from_shm aliased into the segment, and the
+ * mapping itself, without unmapping or freeing any of it: the destructor then
+ * releases only process-private memory (cp_base). Keep it in step with the
+ * destructor and load_index_from_shm. */
+void FMI_search::release_shm_view()
+{
+    seed_jump = NULL;
+    seed_jump_shm = false;
+    seed_jump_staged = false;
+    seed_jump_pmd = -1;
+    seed_jump_copy_workers = 0;
+    seed_jump_depth = 0;
+    cp_occ = NULL;
+    cp_planes = NULL;
+    sa_hi = NULL;
+    sa_ls_word = NULL;
+    tsa_rank_dir = NULL;
+    tsa_val = NULL;
+    shm_base = NULL;
+    shm_len = 0;
 }
 
 int64_t FMI_search::cp_occ_bytes_for(int64_t ref_seq_len) {
@@ -1145,8 +1205,9 @@ int32_t FMI_search::seed_jump_default_depth(int64_t reference_seq_len)
 /* Parents ahead whose two cp_occ blocks a builder prefetches. */
 #define SEED_JUMP_PF            16
 
-/* BWA3_BWTSEED_JUMP's depth, or dflt when it is unset, empty or invalid. */
-static int seed_jump_env_depth(int dflt)
+/* BWA3_BWTSEED_JUMP's depth, or dflt when it is unset, empty or invalid (said
+ * on stderr unless quiet). */
+static int seed_jump_env_depth(int dflt, bool quiet = false)
 {
     const char *e = getenv("BWA3_BWTSEED_JUMP");
     if (e == NULL || *e == '\0') return dflt;
@@ -1156,7 +1217,8 @@ static int seed_jump_env_depth(int dflt)
     long v = strtol(e, &end, 10);
     if (*e < '0' || *e > '9' || errno != 0 || end == e || *end != '\0'
         || v == 1 || v > FMI_search::kSeedJumpDepthMax) {
-        fprintf(stderr, "ERROR: BWA3_BWTSEED_JUMP=\"%s\" is not 0 or an integer in [2, %d]; "
+        if (!quiet)
+            fprintf(stderr, "ERROR: BWA3_BWTSEED_JUMP=\"%s\" is not 0 or an integer in [2, %d]; "
                 "ignoring it and using the default depth %d\n", e, (int)FMI_search::kSeedJumpDepthMax,
                 dflt);
         return dflt;
@@ -1223,11 +1285,53 @@ void *FMI_search::seed_jump_worker(void *arg)
     return NULL;
 }
 
+int FMI_search::seed_jump_depth_wanted(int64_t ref_seq_len)
+{
+    return seed_jump_env_depth(seed_jump_default_depth(ref_seq_len));
+}
+
+bool FMI_search::seed_jump_env_disabled()
+{
+    return seed_jump_env_depth(2, /*quiet=*/true) < 2;
+}
+
+const void *FMI_search::seed_jump_table_for_test(int *depth, bool *from_shm, bool *staged, int *pmd,
+                                                 int *copy_workers) const
+{
+    *depth = seed_jump_depth;
+    *from_shm = seed_jump_shm;
+    if (staged != NULL) *staged = seed_jump_staged;
+    if (pmd != NULL) *pmd = seed_jump_pmd;
+    if (copy_workers != NULL) *copy_workers = seed_jump_copy_workers;
+    return seed_jump;
+}
+
+int64_t FMI_search::seed_jump_shm_section_bytes(int D)
+{
+    return (int64_t)sizeof(bwa_shm_seed_jump_meta_t)
+         + seed_jump_level_off(D + 1) * (int64_t)sizeof(SeedJumpEntry);
+}
+
+/* Drop the current table. */
+void FMI_search::seed_jump_release()
+{
+    if (seed_jump != NULL && !seed_jump_shm) _mm_free(seed_jump);
+    seed_jump = NULL;
+    seed_jump_shm = false;
+    seed_jump_staged = false;
+    seed_jump_pmd = -1;
+    seed_jump_copy_workers = 0;
+    seed_jump_depth = 0;
+}
+
 void FMI_search::build_seed_jump_table(int n_threads)
 {
-    if (seed_jump != NULL) { _mm_free(seed_jump); seed_jump = NULL; }
-    seed_jump_depth = 0;
-    const int D = seed_jump_env_depth(seed_jump_default_depth(reference_seq_len));
+    build_seed_jump_table_at(seed_jump_depth_wanted(reference_seq_len), n_threads);
+}
+
+void FMI_search::build_seed_jump_table_at(int D, int n_threads)
+{
+    seed_jump_release();
     if (D < 2) return;
     /* An entry packs k, l and s in 40 bits each (SeedJumpEntry). All three are
      * at most reference_seq_len + 1, and load_index and the shm attach refuse
@@ -1246,6 +1350,13 @@ void FMI_search::build_seed_jump_table(int n_threads)
         return;
     }
     bwamem_madv_hugepage(seed_jump, bytes);
+    seed_jump_fill(D, n_threads);
+}
+
+/* Levels 1..D into seed_jump (allocated for depth D), on n_threads threads.
+ * Sets seed_jump_depth. */
+void FMI_search::seed_jump_fill(int D, int n_threads)
+{
     seed_jump_depth = D;
 
     for (int a = 0; a < 4; a++) {   // bsd_init_slot's 1-base interval
@@ -1273,7 +1384,124 @@ void FMI_search::build_seed_jump_table(int n_threads)
         if (spawned[i]) pthread_join(tids[i], NULL);
 }
 
-void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
+int FMI_search::shm_fill_seed_jump(uint8_t *base, size_t len, int D, int n_threads)
+{
+    uint64_t off = 0, sz = 0;
+    if (D < 2 || D > kSeedJumpDepthMax
+        || bwa_shm_section_find(base, BWA_SHM_SEC_SEED_JUMP, &off, &sz) != 0
+        || (int64_t)sz != seed_jump_shm_section_bytes(D) || off % BWA_SHM_SEED_JUMP_ALIGN != 0) {
+        fprintf(stderr, "[W::%s] no seed jump table section of depth %d to fill; runs "
+                "attached to this segment build their own\n", __func__, D);
+        /* A section that is there but cannot be filled is marked finished without
+         * a table, so the segment is complete (segment_state: a tag of 0 is a stage
+         * still filling it, or a dead one; a misaligned section counts as none). */
+        if (bwa_shm_section_find(base, BWA_SHM_SEC_SEED_JUMP, &off, &sz) == 0
+            && sz >= sizeof(bwa_shm_seed_jump_meta_t) && off % BWA_SHM_SEED_JUMP_ALIGN == 0)
+            __atomic_store_n(&((bwa_shm_seed_jump_meta_t *)(base + off))->tag,
+                             BWA_SHM_SEED_JUMP_ABSENT, __ATOMIC_RELEASE);
+        return -1;
+    }
+    bwa_shm_seed_jump_meta_t *meta = (bwa_shm_seed_jump_meta_t *)(base + off);
+    const double t0 = realtime();
+    /* A view of the segment, as an attached run's: the walks read its
+     * checkpoints and counts, and it writes only the section's entries. The
+     * stager owns base (a /dev/shm or System V mapping, or
+     * bwa_shm_pack_from_disk's heap buffer) and releases it on every path; the
+     * view only borrows it. So the view drops its borrowed pointers on every
+     * way out of this block, an exception from the fill included, before
+     * ~FMI_search runs: the destructor then frees only the view's own memory
+     * (cp_base) and never detaches the stager's buffer. */
+    {
+        FMI_search fmi("", /*quiet=*/true);
+        struct ViewRelease {
+            FMI_search &view;
+            ~ViewRelease() { view.release_shm_view(); }
+        } view_release{fmi};
+        /* the segment's own layout (default, compact or low-memory): the
+         * intervals do not depend on it */
+        fmi.set_staged_layout(bwa_shm_segment_layout(base));
+        fmi.load_index_from_shm(base, len, len, /*quiet=*/true, /*recoverable_oom=*/true);
+        fmi.seed_jump = (SeedJumpEntry *)(base + off + sizeof(bwa_shm_seed_jump_meta_t));
+        fmi.seed_jump_shm = true;
+        fmi.seed_jump_fill(D, n_threads > 0 ? n_threads : 1);
+        meta->reference_seq_len = fmi.reference_seq_len;
+    }
+    meta->depth = D;
+    meta->entry_bytes = (int64_t)sizeof(SeedJumpEntry);
+    meta->n_entries = seed_jump_level_off(D + 1);
+    __atomic_store_n(&meta->tag, BWA_SHM_SEED_JUMP_TAG, __ATOMIC_RELEASE);
+    fprintf(stderr, "[M::%s] seed jump table: depth %d, %.1f MB, built in %.2f s (%d thread%s)\n",
+            __func__, D, (double)sz / 1e6, realtime() - t0, n_threads > 1 ? n_threads : 1,
+            n_threads > 1 ? "s" : "");
+    return 0;
+}
+
+/* Use the attached segment's SEED_JUMP table when it is filled, of this
+ * release's entry layout, built against this segment's scalars and at least as
+ * deep as this run wants (its first levels are then exactly the shallower
+ * table: a level's offset does not depend on the depth). Otherwise false, and
+ * load_index builds a private table. On a huge-page segment the walks read the
+ * section in place; on 4 KB pages (a huge=never /dev/shm), or when that cannot
+ * be told, the levels this run wants are copied, on n_threads, into a private
+ * buffer advised for huge pages: the table's random lookups on 4 KB pages cost
+ * the walks more CPU than the copy saves on a run of any length. */
+bool FMI_search::attach_seed_jump_from_shm(int D, int n_threads, int *pmd)
+{
+    uint64_t off = 0, sz = 0;
+    if (D < 2 || shm_base == NULL
+        || bwa_shm_section_find(shm_base, BWA_SHM_SEC_SEED_JUMP, &off, &sz) != 0
+        || sz < sizeof(bwa_shm_seed_jump_meta_t) || off % BWA_SHM_SEED_JUMP_ALIGN != 0)
+        return false;
+    const bwa_shm_seed_jump_meta_t *meta = (const bwa_shm_seed_jump_meta_t *)(shm_base + off);
+    const uint64_t tag = __atomic_load_n(&meta->tag, __ATOMIC_ACQUIRE);
+    if (tag == 0)
+        fprintf(stderr, "[M::load_index] the shm segment's seed jump table is not filled yet (its "
+                "stage is still building it, or was interrupted: `bwa-mem3 shm` then reclaims and "
+                "restages it); building a private table\n");
+    /* depth is range-checked before it is used in any size: seed_jump_level_off
+     * and seed_jump_shm_section_bytes take depths up to kSeedJumpDepthMax + 1 */
+    if (tag != BWA_SHM_SEED_JUMP_TAG
+        || meta->entry_bytes != (int64_t)sizeof(SeedJumpEntry)
+        || meta->depth < D || meta->depth > kSeedJumpDepthMax
+        || meta->n_entries != seed_jump_level_off(meta->depth + 1)
+        || (int64_t)sz != seed_jump_shm_section_bytes((int)meta->depth)
+        || meta->reference_seq_len != reference_seq_len)
+        return false;
+    seed_jump_release();
+    const SeedJumpEntry *staged = (const SeedJumpEntry *)(shm_base + off + sizeof(bwa_shm_seed_jump_meta_t));
+    /* The verdict covers the segment's whole mapping (one VMA), not the
+     * table's range alone; see bwa_shm_mapping_pmd_mapped. */
+    const int verdict = bwa_shm_mapping_pmd_mapped(meta);
+    if (verdict == 1) {
+        seed_jump = const_cast<SeedJumpEntry *>(staged);   /* read only: seed_jump_shm */
+        seed_jump_shm = true;
+    } else {
+        const size_t bytes = (size_t)seed_jump_level_off(D + 1) * sizeof(SeedJumpEntry);
+        SeedJumpEntry *own = (SeedJumpEntry *)_mm_malloc(bytes, 64);
+        if (own == NULL) return false;   /* load_index then builds (and reports) its own */
+        bwamem_madv_hugepage(own, bytes);
+        /* 2 MB pieces: each huge page of the buffer is faulted by one thread. */
+        const size_t chunk = (size_t)2 << 20;
+        const uint8_t *src = (const uint8_t *)staged;
+        uint8_t *dst = (uint8_t *)own;
+        const int64_t n_chunks = (int64_t)((bytes + chunk - 1) / chunk);
+        const int workers = parallel_chunks(n_threads, n_chunks, [&](int64_t ci) {
+            const size_t at = (size_t)ci * chunk;
+            memcpy(dst + at, src + at, std::min(chunk, bytes - at));
+        });
+        seed_jump = own;
+        seed_jump_copy_workers = workers;
+        seed_jump_shm = false;
+    }
+    seed_jump_staged = true;
+    seed_jump_pmd = verdict;
+    seed_jump_depth = D;
+    *pmd = verdict;
+    return true;
+}
+
+void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len, bool quiet,
+                                     bool recoverable_oom)
 {
     if (base == NULL) {
         fprintf(stderr, "ERROR! load_index_from_shm called with NULL base\n");
@@ -1358,6 +1586,7 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
         }
         if (cp_wide) {
             cp_base = (int64_t (*)[4])malloc((size_t)sz);
+            if (cp_base == NULL && recoverable_oom) throw std::bad_alloc();
             xassert(cp_base != NULL, "out of memory: checkpoint span bases");
             memcpy(cp_base, base + off, (size_t)sz);
         }
@@ -1435,6 +1664,7 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
     shm_len  = map_len;   /* what the destructor unmaps */
     set_cp_sentinel();
 
+    if (!quiet)
     fprintf(stderr, "* FMI attached from shm: ref_seq_len=%ld sentinel_index=%ld%s\n",
             (long)reference_seq_len, (long)sentinel_index,
             seg_tsa ? " (compact checkpoint layout, text-sampled SA)" :
@@ -1693,12 +1923,24 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
                 exit(EXIT_FAILURE);
             bns_build_pos2rid(idx->bns);
             phases.mark("shm_bns_pac");
-            /* The seed jump table is process-private (not part of the staged
-             * segment), so an attached index builds its own. */
+            /* The segment's seed jump table when it holds one this run can
+             * use (staged by `bwa-mem3 shm`, see attach_seed_jump_from_shm);
+             * otherwise a private one, built as on the disk path. */
             bool jump_nt_overridden = false;
             const int jump_nt = index_load_threads(n_threads, &jump_nt_overridden);
-            if (build_seed_jump) build_seed_jump_table(jump_nt);
-            const int jump_limit = build_seed_jump && seed_jump != NULL ? jump_nt : 0;
+            if (build_seed_jump) {
+                const int jump_depth = seed_jump_depth_wanted(reference_seq_len);   /* parsed once */
+                int pmd = -1;
+                if (attach_seed_jump_from_shm(jump_depth, jump_nt, &pmd))
+                    fprintf(stderr, "* seed jump table (depth %d) attached from shm (%s)\n", seed_jump_depth,
+                            seed_jump_shm ? "read in place: the segment is on huge pages"
+                            : pmd == 0 ? "copied to private memory: the segment is not on huge pages"
+                            : "copied to private memory: the segment is not known to be on huge pages");
+                else
+                    build_seed_jump_table_at(jump_depth, jump_nt);
+            }
+            /* no jump workers when the attach reads the staged table in place */
+            const int jump_limit = build_seed_jump && seed_jump != NULL && !seed_jump_shm ? jump_nt : 0;
             report_load_threads(0, 0, jump_limit, jump_nt_overridden);
             phases.mark("jump_table");
             phases.report("shm", 0, 0, jump_limit);
@@ -5246,32 +5488,6 @@ static_assert(sizeof(TsaHeader) == TSA_HDR_BYTES, "TsaHeader is 128 bytes");
 /* The rows a text-sampled index can hold: a value SA / 16 and a rank must fit a u32. */
 const int64_t TSA_MAX_ROWS = (int64_t)1 << 36;
 
-/* Run fn(chunk) for chunk in [0, n_chunks) on up to nthreads threads, chunks handed
- * out in order by an atomic counter. A thread that cannot be spawned (a thread
- * limit, or no memory for it or its slot in the list) is not retried: the threads
- * that did start, and this one, take its chunks. So it throws only what fn throws. */
-template <class F>
-void tsa_parallel(int nthreads, int64_t n_chunks, const F &fn)
-{
-    std::atomic<int64_t> next{0};
-    auto work = [&]() {
-        for (int64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < n_chunks; ) fn(c);
-    };
-    const int T = (int)std::max<int64_t>(1, std::min<int64_t>(nthreads, n_chunks));
-    std::vector<std::thread> th;
-    for (int t = 1; t < T; t++) {
-        try {
-            th.emplace_back(work);
-        } catch (const std::system_error &) {
-            break;
-        } catch (const std::bad_alloc &) {
-            break;
-        }
-    }
-    work();
-    for (std::thread &t : th) t.join();
-}
-
 /* One mixing step (the fmix64 multiplier) of the file hashes below. */
 uint64_t tsa_mix(uint64_t h, uint64_t x)
 {
@@ -5332,7 +5548,7 @@ uint64_t tsa_hash_buf(const void *buf, int64_t size, int nthreads)
     const int64_t n_chunks = (size + TSA_HASH_CHUNK - 1) / TSA_HASH_CHUNK;
     std::vector<uint64_t> part;
     if (!tsa_hash_parts(part, n_chunks)) return 0;
-    tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+    parallel_chunks(nthreads, n_chunks, [&](int64_t ci) {
         const int64_t off = ci * TSA_HASH_CHUNK;
         part[(size_t)ci] = tsa_hash_piece((const uint8_t *)buf + off, std::min(TSA_HASH_CHUNK, size - off), ci);
     });
@@ -5359,7 +5575,7 @@ uint64_t tsa_pac_hash(const char *prefix, int nthreads)
         return 0;
     }
     std::atomic<int> bad{0};   /* 1: a read failed; 2: out of memory */
-    tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+    parallel_chunks(nthreads, n_chunks, [&](int64_t ci) {
         const int64_t off = ci * TSA_HASH_CHUNK, len = std::min(TSA_HASH_CHUNK, size - off);
         std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t)len]);   /* not zeroed: read whole */
         if (!buf) { bad = 2; return; }
@@ -5390,7 +5606,7 @@ uint64_t tsa_payload_hash(const CP_OCC_PLANES *planes, int64_t n_pairs, const ui
     std::vector<uint64_t> part;
     if (!tsa_hash_parts(part, n_chunks)) return 0;
     std::atomic<bool> oom{false};
-    tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+    parallel_chunks(nthreads, n_chunks, [&](int64_t ci) {
         const int64_t p0 = ci * per, np = std::min(per, n_pairs - p0);
         std::unique_ptr<uint8_t[]> words(new (std::nothrow) uint8_t[(size_t)(np * 16)]);   /* filled whole */
         if (!words) { oom = true; return; }
@@ -5412,7 +5628,7 @@ bool tsa_values_in_range(const uint32_t *val, int64_t n_marked, int nthreads)
 {
     const int64_t VCH = (int64_t)1 << 22;
     std::atomic<bool> out_of_range{false};
-    tsa_parallel(nthreads, (n_marked + VCH - 1) / VCH, [&](int64_t ci) {
+    parallel_chunks(nthreads, (n_marked + VCH - 1) / VCH, [&](int64_t ci) {
         const int64_t lo = ci * VCH, hi = std::min(n_marked, lo + VCH);
         uint32_t mx = 0;
         for (int64_t k = lo; k < hi; k++) mx = std::max(mx, val[k]);
@@ -5432,7 +5648,7 @@ int tsa_values_permutation(const uint32_t *val, int64_t n, int nthreads)
     if (!seen) return -1;
     const int64_t VCH = (int64_t)1 << 22;
     std::atomic<bool> dup{false};
-    tsa_parallel(nthreads, (n + VCH - 1) / VCH, [&](int64_t ci) {
+    parallel_chunks(nthreads, (n + VCH - 1) / VCH, [&](int64_t ci) {
         const int64_t lo = ci * VCH, hi = std::min(n, lo + VCH);
         for (int64_t k = lo; k < hi && !dup.load(std::memory_order_relaxed); k++) {
             const uint64_t bit = (uint64_t)1 << (val[k] & 63);
@@ -5579,7 +5795,7 @@ int64_t FMI_search::tsa_build(int nthreads)
             bwamem_madv_hugepage(tsa_val, (size_t)tsa_n * sizeof(uint32_t));
         }
         std::mutex vmin_mx;
-        tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+        parallel_chunks(nthreads, n_chunks, [&](int64_t ci) {
             int64_t lvmin[7];
             for (int c = 0; c < 7; c++) lvmin[c] = INT64_MAX;
             enum { W = 16 };
@@ -5656,7 +5872,7 @@ int64_t FMI_search::tsa_verify(int nthreads)
     std::atomic<int64_t> bad{0};
     const int64_t CH = (int64_t)1 << 20;
     const int64_t n_chunks = (reference_seq_len + CH - 1) / CH;
-    tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+    parallel_chunks(nthreads, n_chunks, [&](int64_t ci) {
         const int64_t lo = ci * CH, hi = std::min(reference_seq_len, lo + CH);
         int64_t nbad = 0;
         for (int64_t r = lo; r < hi; r++) {
@@ -5914,7 +6130,7 @@ uint64_t FMI_search::tsa_pac_hash_of(const void *a, int64_t na, const void *b, i
     std::vector<uint64_t> part;
     if (!tsa_hash_parts(part, n_chunks)) return 0;
     std::atomic<bool> oom{false};
-    tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+    parallel_chunks(nthreads, n_chunks, [&](int64_t ci) {
         const int64_t off = ci * TSA_HASH_CHUNK, len = std::min(TSA_HASH_CHUNK, size - off);
         if (off + len <= na) {
             part[(size_t)ci] = tsa_hash_piece((const uint8_t *)a + off, len, ci);
@@ -5980,7 +6196,7 @@ try {
     const int64_t per = (int64_t)1 << 16;   /* pairs per piece (1 MiB) */
     const int64_t n_chunks = (n_pairs + per - 1) / per;
     std::atomic<int> bad{0};   /* 1: a read failed; 2: out of memory */
-    tsa_parallel(std::min(nthreads, 16), n_chunks, [&](int64_t ci) {
+    parallel_chunks(std::min(nthreads, 16), n_chunks, [&](int64_t ci) {
         std::unique_ptr<uint64_t[]> words(new (std::nothrow) uint64_t[(size_t)(2 * per)]);   /* read whole */
         if (!words) { bad = 2; return; }
         const int64_t p0 = ci * per, np = std::min(per, n_pairs - p0);

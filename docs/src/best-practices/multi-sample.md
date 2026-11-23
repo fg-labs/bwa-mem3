@@ -19,7 +19,7 @@ samples, that adds hours of pure I/O overhead.
 ## Staging the index once with `bwa-mem3 shm`
 
 ```bash
-# Stage the index into shared memory (one-time cost, ~9.8 GiB for hg38).
+# Stage the index into shared memory (one-time cost, ~10.2 GiB for hg38 with its seed jump table).
 bwa-mem3 shm ref.fa
 
 # Align each sample. bwa-mem3 mem attaches automatically — no extra flag.
@@ -57,8 +57,21 @@ back to loading from disk.
 Running multiple `bwa-mem3 mem` instances in parallel is efficient when the
 samples are independent and the machine has enough cores. The shared-memory
 index eliminates disk contention, so the bottleneck becomes CPU and memory
-bandwidth. Each instance still holds its own seed jump table, 358 MB on hg38,
-outside the shared segment.
+bandwidth. The segment also holds the seed jump table (358 MB on hg38), and an
+instance uses it only if the stage filled it at least as deep as the instance's
+own table (`BWA3_BWTSEED_JUMP`; 12 on hg38 by default): one staged without the
+table, or shallower, leaves each instance to build its own private table (358 MB
+per instance on hg38), on huge pages or not. A staged table deep enough is read
+by every instance in place when it finds the segment on huge pages (a
+`--huge-pages` stage, or a `/dev/shm` mounted `huge=advise` that got them:
+`huge=advise` asks for huge pages, it does not guarantee them). Otherwise each
+instance copies it into its own private memory (358 MB per instance): on hg38 the
+copy took the index load on attach to 0.010-0.019 s, where building the table
+took 0.067-0.083 s (`mem -t 16`, clang 19, on Graviton4 at the NEON tier and AMD
+Zen 4 at the AVX-512BW tier; see [`shm`](../cli/shm.md#no-flags-idxbase--stage-an-index)).
+A segment staged without the table (`BWA3_BWTSEED_JUMP=0` at staging, an older
+release, or too little room) leaves each instance to build its own. An instance
+run with `BWA3_BWTSEED_JUMP=0` itself uses no table at all, staged or not.
 
 Guidelines for `N`-core machines:
 

@@ -318,7 +318,9 @@ void ks_dedup_position_counts(uint64_t *total, uint64_t *distinct);
 class FMI_search: public indexEle
 {
     public:
-    FMI_search(const char *fname);
+    /* quiet drops the "* Entering FMI_search" line (shm_fill_seed_jump's view
+     * of a segment being staged). */
+    FMI_search(const char *fname, bool quiet = false);
     ~FMI_search();
     //int64_t beCalls;
 
@@ -616,9 +618,42 @@ class FMI_search: public indexEle
      * the packed index size and `map_len` the length of the mapping. Sets
      * scalars and the cp_occ / sa_hi / sa_ls_word pointers; the
      * destructor unmaps `map_len` bytes at `base` and leaves the aliased
-     * buffers untouched. Builds no seed jump table: load_index builds it
-     * after the attach. */
-    void load_index_from_shm(uint8_t *base, size_t len, size_t map_len);
+     * buffers untouched. Builds no seed jump table: load_index then attaches
+     * the segment's (attach_seed_jump_from_shm) or builds its own. quiet drops
+     * the "* FMI attached from shm" line (the stager's own attach). The borrowed
+     * staging view sets recoverable_oom to throw std::bad_alloc if its private
+     * span-base allocation fails; ordinary readers retain fatal allocation errors. */
+    void load_index_from_shm(uint8_t *base, size_t len, size_t map_len, bool quiet = false,
+                             bool recoverable_oom = false);
+
+    /* The seed jump table depth this process's environment asks for on a
+     * reference of ref_seq_len BWT rows (BWA3_BWTSEED_JUMP, default
+     * seed_jump_default_depth(ref_seq_len); 0 = no table). */
+    static int seed_jump_depth_wanted(int64_t ref_seq_len);
+    /* Whether BWA3_BWTSEED_JUMP asks for no table on any reference (0), by the
+     * parse seed_jump_depth_wanted uses, without reporting an invalid value. */
+    static bool seed_jump_env_disabled();
+    /* Bytes of a SEED_JUMP shm section holding a depth-D table: the
+     * bwa_shm_seed_jump_meta_t, then the entries. */
+    static int64_t seed_jump_shm_section_bytes(int D);
+    /* Fill the SEED_JUMP section of the packed, published segment at
+     * base (bwa_shm_pack_into's last step): walk levels 1..D over the
+     * segment's own checkpoints on n_threads, then release-store the tag.
+     * Until the tag is stored the segment counts as still being staged
+     * (bwa_shm.cpp segment_state). Returns 0, or -1 when the section is
+     * missing or mis-sized (a section that is there gets the tag
+     * BWA_SHM_SEED_JUMP_ABSENT: finished, no table). */
+    static int shm_fill_seed_jump(uint8_t *base, size_t len, int D, int n_threads);
+    /* Test seam: the seed jump table, its depth in *depth, whether it
+     * aliases the shm segment in *from_shm, and (staged, if given) whether
+     * it came from the segment's SEED_JUMP section, read in place or copied,
+     * rather than being built; NULL when there is none. If pmd is given, it gets
+     * the attach-time huge-page verdict (1 huge, 0 small, -1 unknown or not staged),
+     * not a new probe: page backing can change after the attach chose its path.
+     * If copy_workers is given, it gets the threads that ran the staged table's
+     * copy (0 when no copy was made). */
+    const void *seed_jump_table_for_test(int *depth, bool *from_shm, bool *staged = NULL,
+                                        int *pmd = NULL, int *copy_workers = NULL) const;
 
     /* Densify the SA sample table on the fly: given an existing FM-index's
      * checkpoint-occ block, C[] array, and SA samples taken at stride
@@ -1094,7 +1129,8 @@ private:
          * step the same way, so a walk's first visit takes its steps to depths
          * 2..min(depth, ACGT bases left) from the table, each with the forward
          * step's own s < min_intv exit (ls_advance_forward_table). Owned
-         * (_mm_malloc), also on the shm path. */
+         * (_mm_malloc), or, attached from shm, the segment's SEED_JUMP
+         * section when it holds a deep enough table (seed_jump_shm). */
         /* 16 bytes per entry: k, l and s are each below 2^40 (every row and
          * count is at most reference_seq_len + 1, and load_index and the shm
          * attach reject reference_seq_len > 2^39 - 1), so they pack into two
@@ -1115,6 +1151,30 @@ private:
         };
         static_assert(sizeof(SeedJumpEntry) == 16, "a seed jump entry is two words");
         SeedJumpEntry *seed_jump;
+        /* seed_jump aliases the attached segment's SEED_JUMP section (read
+         * only, unmapped with it): never freed or rebuilt in place. Only when
+         * the segment is on huge pages; on 4 KB pages the attach copies the
+         * table into a private huge-page buffer instead (owned, as a built
+         * one), so the walks' lookups keep the TLB reach of a private table. */
+        bool           seed_jump_shm;
+        /* seed_jump came from the segment's SEED_JUMP section (in place or
+         * copied), not from a build. */
+        bool           seed_jump_staged;
+        /* Huge-page verdict used by a successful staged-table attach; -1 when
+         * unknown or no staged table is held. Kept stable if page backing changes. */
+        int            seed_jump_pmd;
+        /* Threads that ran the staged table's copy into a private buffer; 0 when
+         * no copy was made (read in place, built, or none held). */
+        int            seed_jump_copy_workers;
+        /* Use the attached segment's table at depth D (the caller's
+         * seed_jump_depth_wanted) on n_threads; false: build one instead.
+         * *pmd gets the segment's huge-page verdict when the table is taken
+         * (1 huge pages, 0 small, -1 unknown; bwa_shm_mapping_pmd_mapped). */
+        bool attach_seed_jump_from_shm(int D, int n_threads, int *pmd);
+        void seed_jump_release();
+        void seed_jump_fill(int D, int n_threads);
+        void build_seed_jump_table_at(int D, int n_threads);
+        void release_shm_view();
         /* --meth seed text through the original pac (set_meth_s1_text): the
          * forward seed text [0, l_pac) as segments starting at ms1_start[i]
          * (ms1_start.back() == l_pac is a sentinel), each a run of one contig

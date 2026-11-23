@@ -86,7 +86,8 @@ Shared-memory indexing is most beneficial when:
 - Aligning tens to hundreds of small samples (e.g. amplicon panels, targeted sequencing) where
   per-sample read time dominates the per-sample alignment time.
 - Running a batch pipeline on a single large machine where the index fits comfortably in RAM
-  (approximately 9.9 GiB for hg38 with the standard index).
+  (approximately 9.9 GiB for hg38 with the standard index, about 10.2 GiB staged with its
+  seed jump table).
 - The same reference is used for all samples in the batch; a new `shm` invocation is required
   for each distinct reference.
 

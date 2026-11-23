@@ -33,7 +33,14 @@
 #      fails, staging nothing; and `index --low-memory` of another index with
 #      the staged one's file name is refused before it writes any index file;
 #   J. the `shm --huge-pages --low-memory` refusal lives in
-#      shm_compact_occ_hugepage_test.sh, beside G.
+#      shm_compact_occ_hugepage_test.sh, beside G;
+#   K. `shm -t 2` warns that the threads are unused only when nothing takes
+#      them: with BWA3_BWTSEED_JUMP=0 (or 00), and not with --compact-occ (the
+#      compact conversion takes them), nor without the variable or with an
+#      invalid value (the seed jump table build takes them; the value is
+#      reported once).
+# Every attached run, in each layout, uses the seed jump table staged in the
+# segment (its `* seed jump table (depth N) attached from shm` line).
 # @PG is excluded from the comparisons (its CL: records argv).
 
 set -euo pipefail
@@ -77,6 +84,7 @@ fi
 WORK=$(mktemp -d -t shm_compact.XXXXXX)
 trap 'shm_test_exit_cleanup "$?"' EXIT
 unset BWA3_COMPACT_OCC
+unset BWA3_BWTSEED_JUMP # every stage here holds the seed jump table at its default depth
 shm_test_destroy "setup"
 
 fail() {
@@ -122,9 +130,15 @@ same() {
         || fail "$1 vs $2: SAM records differ" "$WORK/$1.err" "$WORK/$2.err"
 }
 attached() { grep -q "attached from shm" "$WORK/$1.err"; }
-# attached_as <tag> <compact|default>: attached, in that layout
+# staged_jump <tag>: the run used the seed jump table staged in the segment
+staged_jump() {
+    grep -q "seed jump table (depth [0-9]*) attached from shm" "$WORK/$1.err" \
+        || fail "$1: did not use the staged seed jump table" "$WORK/$1.err"
+}
+# attached_as <tag> <compact|default>: attached, in that layout, with its staged seed jump table
 attached_as() {
     attached "$1" || fail "$1: did not attach the staged segment" "$WORK/$1.err"
+    staged_jump "$1"
     if [[ $2 == compact ]]; then
         grep -q "attached from shm.*(compact checkpoint layout)" "$WORK/$1.err" \
             || fail "$1: did not attach in the compact layout" "$WORK/$1.err"
@@ -351,6 +365,7 @@ run_lm I_compat --low-memory --compat=bwa-mem2
 for t in I I_compat; do
     attached_lowmem "$t"
     quiet "$t"
+    staged_jump "$t" # the segment's seed jump table, staged from the low-memory checkpoints
 done
 same I disk
 same I_compat disk_compat
@@ -382,5 +397,36 @@ for e in .amb .ann .bwt.2bit.64 .pac; do
     [ ! -e "$WORK/other/lm.fa$e" ] || fail "I: index --low-memory wrote lm.fa$e before refusing" "$WORK/I_idx.err"
 done
 shm_test_destroy "I: final cleanup"
+
+echo "[K] shm -t warns that the threads are unused only when nothing takes them"
+# stage_k <tag> <BWA3_BWTSEED_JUMP value, or - for unset> <shm args...>
+stage_k() {
+    local tag=$1 jump=$2
+    shift 2
+    if [[ $jump == - ]]; then
+        env -u BWA3_BWTSEED_JUMP "$BIN" shm -t 2 "$@" "$PREFIX" > /dev/null 2> "$WORK/stage$tag.err" \
+            || fail "$tag: shm -t 2 $* exited non-zero" "$WORK/stage$tag.err"
+    else
+        BWA3_BWTSEED_JUMP=$jump "$BIN" shm -t 2 "$@" "$PREFIX" > /dev/null 2> "$WORK/stage$tag.err" \
+            || fail "$tag: shm -t 2 $* exited non-zero" "$WORK/stage$tag.err"
+    fi
+}
+for k in K:- K1:1 K0c:0; do
+    tag=${k%%:*}
+    if [[ $tag == K0c ]]; then stage_k "$tag" "${k#*:}" --compact-occ; else stage_k "$tag" "${k#*:}"; fi
+    grep -q -- '--threads is used by' "$WORK/stage$tag.err" \
+        && fail "$tag: -t warned as unused although a build takes it" "$WORK/stage$tag.err"
+    shm_test_destroy "$tag"
+done
+[[ $(grep -c 'BWA3_BWTSEED_JUMP="1" is not 0 or an integer' "$WORK/stageK1.err") == 1 ]] \
+    || fail "K1: the invalid value is not reported exactly once" "$WORK/stageK1.err"
+for k in K0:0 K00:00; do
+    tag=${k%%:*}
+    stage_k "$tag" "${k#*:}"
+    grep -q -- '--threads is used by -u, --compact-occ, --low-memory and the seed jump table build' \
+        "$WORK/stage$tag.err" \
+        || fail "$tag: no warning that -t is unused with BWA3_BWTSEED_JUMP=${k#*:}" "$WORK/stage$tag.err"
+    shm_test_destroy "$tag"
+done
 
 echo "PASS: shm_compact_occ_test"
