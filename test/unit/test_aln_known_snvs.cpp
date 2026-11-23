@@ -15,6 +15,7 @@
 #include "../../src/aln/aln_meth_realign.h"
 #include "../../src/aln/aln_meth_search.h"
 #include "../../src/meth_opts.h"
+#include "../../src/meth_model.h"
 #include "../../src/aln/bwape.h"
 #include "../../src/aln/bwaseqio.h"
 #include "../../src/aln/bwtgap.h"
@@ -133,7 +134,8 @@ std::string revcomp(const std::string &s)
     return r;
 }
 
-// Each SAM record's tab-separated fields (header lines skipped).
+// Each SAM record's tab-separated fields (header lines skipped). Every record must carry the 11
+// mandatory fields, so a caller can index them: a truncated record fails here, not as a crash.
 std::vector<std::vector<std::string>> records(const std::string &sam)
 {
     std::vector<std::vector<std::string>> out;
@@ -150,6 +152,8 @@ std::vector<std::vector<std::string>> records(const std::string &sam)
                 f.push_back(sam.substr(a, b - a));
                 a = b + 1;
             }
+            CAPTURE(sam.substr(i, j - i));
+            REQUIRE(f.size() >= 11);
             out.push_back(f);
         }
         i = j + 1;
@@ -224,6 +228,9 @@ std::string write_fq(const std::string &path, const std::vector<std::pair<std::s
     REQUIRE(fclose(fp) == 0);
     return path;
 }
+
+void check_window_storage(const bwa_aln::aln_opt_t &o, bwa_aln::bwa_seq_t *reads, int64_t ord,
+                          const std::vector<int> &source, const bwa_aln::aln_meth_window_batch_t &batch);
 
 // MD:Z and the mismatch count of an ungapped forward read against the reference segment under it.
 std::string md_of(const std::string &ref, const std::string &read, int *n_mm)
@@ -500,6 +507,34 @@ TEST_CASE("aln_known_snvs: with -N -R 1 an ALT improvement or tie keeps every hi
     const std::string fq = write_fq(dir + "/r.fq", {{"r", read}});
     const std::string sam = dir + "/out.sam";
     bwa_tests::StderrCapture quiet;
+    // Establish that -R really removes the worse reference loci before the ALT merge.
+    const std::string stopped_sam = dir + "/stopped.sam", exhaustive_sam = dir + "/exhaustive.sam";
+    REQUIRE(run({"-N", "-R", "1", "-n", "3", "-l", "1024", "-f", stopped_sam, prefix, fq}) == 0);
+    REQUIRE(run({"-N", "-n", "3", "-l", "1024", "-f", exhaustive_sam, prefix, fq}) == 0);
+    const auto stopped = records(slurp(stopped_sam)), exhaustive = records(slurp(exhaustive_sam));
+    REQUIRE(stopped.size() == 1); REQUIRE(exhaustive.size() == 1);
+    auto reference_loci = [&](const std::vector<std::string> &record) {
+        REQUIRE(record.size() >= 11);
+        REQUIRE(record[0] == "r"); REQUIRE(record[1] == "0"); REQUIRE(record[2] == "c1");
+        REQUIRE(record[5] == "40M"); REQUIRE(record[9] == read);
+        const std::string mm = tag(record, "XM:i:"), xa = tag(record, "XA:Z:");
+        REQUIRE(mm.compare(0, 5, "XM:i:") == 0);
+        REQUIRE(xa.compare(0, 5, "XA:Z:") == 0);
+        std::vector<std::string> loci = {"c1,+" + record[3] + ",40M," + mm.substr(5)};
+        std::istringstream entries(xa.substr(5));
+        for (std::string entry; std::getline(entries, entry, ';');) loci.push_back(entry);
+        std::sort(loci.begin(), loci.end());
+        return loci;
+    };
+    auto ref_hit = [](int pos, int mm) { return "c1,+" + std::to_string(pos + 1) + ",40M," + std::to_string(mm); };
+    std::vector<std::string> stopped_loci = {ref_hit(copy1, 1), ref_hit(copy2, 1)};
+    if (!tied) stopped_loci.push_back(ref_hit(locus_a, 1));
+    std::vector<std::string> exhaustive_loci = {ref_hit(locus_a, tied ? 2 : 1), ref_hit(copy1, 1),
+                                               ref_hit(copy2, 1), ref_hit(copy3, 2)};
+    std::sort(stopped_loci.begin(), stopped_loci.end());
+    std::sort(exhaustive_loci.begin(), exhaustive_loci.end());
+    CHECK(reference_loci(stopped[0]) == stopped_loci);
+    CHECK(reference_loci(exhaustive[0]) == exhaustive_loci);
     REQUIRE(run({"--known-snvs", vcf, "-N", "-R", "1", "-n", "3", "-l", "1024", "-f", sam, prefix, fq}) == 0);
     const auto rec = records(slurp(sam)); REQUIRE(rec.size() == 1);
     CAPTURE(slurp(sam));
@@ -521,6 +556,178 @@ TEST_CASE("aln_known_snvs: with -N -R 1 an ALT improvement or tie keeps every hi
     std::sort(alternatives.begin(), alternatives.end());
     std::sort(expected.begin(), expected.end());
     CHECK(alternatives == expected);
+}
+
+TEST_CASE("aln_known_snvs: a tied ALT ceiling invalidates the original -R stop"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    namespace ba = bwa_aln;
+    bwa_tests::TempDir tmp{"ks_tied_r_ceiling"};
+    bwa_tests::StderrCapture quiet;
+    uint32_t state = 17013;
+    const std::string read = aln_test::lcg_dna(state, 100);
+    const char deleted = other(read[49], read[50]);
+    auto mismatches = [&](std::initializer_list<int> positions) {
+        std::string sequence = read;
+        for (int p : positions) sequence[p] = other(read[p]);
+        return sequence;
+    };
+    // Default costs: both five-mismatch copies and the ALT's two-base deletion cost 15.
+    // Only the ALT has two differences, so its cap of three removes both genomic best loci.
+    std::string genome = aln_test::lcg_dna(state, 200);
+    const int copy1 = (int)genome.size();
+    genome += mismatches({10, 25, 45, 70, 90}) + aln_test::lcg_dna(state, 200);
+    const int copy2 = (int)genome.size();
+    genome += mismatches({10, 25, 45, 70, 90}) + aln_test::lcg_dna(state, 200);
+    std::string alt_reference = mismatches({20});
+    alt_reference.insert(50, 2, deleted);
+    const int alt_locus = (int)genome.size();
+    genome += alt_reference + aln_test::lcg_dna(state, 200);
+    std::string competitor = mismatches({25, 75});
+    competitor.insert(50, 1, deleted);
+    const int worse_locus = (int)genome.size();
+    genome += competitor + aln_test::lcg_dna(state, 200);
+    const std::string prefix = tmp.unique_file();
+    REQUIRE(aln_test::write_test_fasta(prefix, {{"c1", genome}}));
+    REQUIRE(bwa_idx_build(prefix.c_str(), prefix.c_str(), 0, 3) == 0);
+    const std::string fq = write_fq(tmp.path() + "/r.fq", {{"r", read}});
+    const std::string vcf = write_vcf(tmp.path() + "/s.vcf",
+        {row("c1", alt_locus + 21, alt_reference[20], std::string(1, read[20]))});
+    FMI_search fmi(prefix.c_str()); fmi.load_index(true, 1, false);
+    std::unique_ptr<ba::bwt_t, decltype(&ba::bwt_destroy)> bwt(ba::bwt_from_fmi(&fmi), &ba::bwt_destroy);
+    std::unique_ptr<ba::gap_opt_t, decltype(&free)> opt(ba::gap_init_opt(), &free);
+    opt->fnr = -1; opt->max_diff = 6; opt->seed_len = 1024; opt->max_top2 = 1;
+    REQUIRE(opt->s_mm == 3); REQUIRE(opt->s_gapo == 11); REQUIRE(opt->s_gape == 4);
+    REQUIRE((opt->mode & BWA_MODE_GAPE) != 0); REQUIRE(ba::ks_fits_window(100, opt.get()));
+    auto free_read = [](ba::bwa_seq_t *s) { ba::bwa_free_read_seq(1, s); };
+    auto search = [&](const ba::bwt_t *index, const ba::gap_opt_t &options) {
+        auto *input = ba::bwa_seq_open(fq.c_str()); REQUIRE(input != nullptr);
+        int n = 0;
+        auto *s = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+        ba::bwa_seq_close(input); REQUIRE(n == 1); REQUIRE(s != nullptr);
+        std::unique_ptr<ba::bwa_seq_t, decltype(free_read)> owned(s, free_read);
+        REQUIRE(ba::aln_search_batch(index, 1, s, &options, 1) == 0);
+        REQUIRE_FALSE(s->search_incomplete);
+        return owned;
+    };
+    using SearchHit = std::tuple<int64_t, int, int, int, int, int, int, int>;
+    auto expand = [&](const ba::bwa_seq_t *s) {
+        std::set<SearchHit> hits;
+        for (int k = 0; k < s->n_aln; ++k) {
+            const auto &h = s->aln[k];
+            const int span = s->len + (int)h.n_del - (int)h.n_ins;
+            for (ba::bwtint_t r = h.k; r <= h.l; ++r) {
+                int strand = -1;
+                const auto pos = ba::bwa_sa2pos(fmi.idx->bns, bwt.get(), r, span, &strand);
+                if (pos == (ba::bwtint_t)-1) continue;
+                hits.emplace((int64_t)pos, strand, (int)h.score, (int)h.n_mm, (int)h.n_gapo,
+                             (int)h.n_gape, (int)h.n_del, (int)h.n_ins);
+            }
+        }
+        return hits;
+    };
+    auto original = search(bwt.get(), *opt);
+    REQUIRE((bool)original->top2b);
+    const std::set<SearchHit> original_expected = {
+        SearchHit{copy1, 0, 15, 5, 0, 0, 0, 0}, SearchHit{copy2, 0, 15, 5, 0, 0, 0, 0}};
+    REQUIRE(expand(original.get()) == original_expected);
+    const SearchHit worse{worse_locus, 0, 17, 2, 1, 0, 1, 0};
+    REQUIRE(expand(original.get()).count(worse) == 0);
+    // An adequate-discovery positive control proves the missing locus is reachable, with
+    // score 17 <= 15 + M and three differences, independently of any merge implementation.
+    const ba::gap_opt_t discovery = ba::ks_discovery_opt(*opt);
+    auto exhaustive = search(bwt.get(), discovery);
+    REQUIRE_FALSE((bool)exhaustive->top2b);
+    const auto discovered = expand(exhaustive.get());
+    REQUIRE(discovered.count(worse) == 1);
+    REQUIRE(discovered.count(SearchHit{alt_locus, 0, 18, 1, 1, 1, 2, 0}) == 1);
+    ba::ks_sites_t sites;
+    REQUIRE(ba::ks_load(vcf.c_str(), fmi.idx->bns, fmi.idx->pac, &sites) == 0);
+    REQUIRE(sites.by_contig.size() == 1); REQUIRE(sites.by_contig[0].size() == 1);
+    ba::ks_windows_t windows;
+    REQUIRE(ba::ks_windows_build(&sites, fmi.idx->bns, fmi.idx->pac, 1, 0, &windows) == 0);
+    auto window = search(windows.bwt, discovery);
+    bool legal_alt = false;
+    for (int k = 0; k < window->n_aln; ++k) {
+        const auto &h = window->aln[k];
+        if (h.score != 15 || h.n_mm != 0 || h.n_gapo != 1 || h.n_gape != 1 || h.n_del != 2 || h.n_ins != 0)
+            continue;
+        for (ba::bwtint_t r = h.k; r <= h.l; ++r) {
+            int strand = -1;
+            const auto pos = ba::bwa_sa2pos(windows.bns, windows.bwt, r, 102, &strand);
+            if (pos == (ba::bwtint_t)-1) continue;
+            const int wid = bns_pos2rid(windows.bns, (int64_t)pos);
+            REQUIRE(wid >= 0); REQUIRE(wid < (int)windows.win.size());
+            const auto &w = windows.win[wid];
+            const int64_t off = (int64_t)pos - windows.bns->anns[wid].offset;
+            const int64_t start = w.beg + off;
+            legal_alt |= strand == 0 && w.rid == 0 && start == alt_locus && off >= 0 &&
+                         off + 102 <= w.len && start <= w.site_pos && w.site_pos < start + 102;
+        }
+    }
+    REQUIRE(legal_alt);
+    const int final_cap = std::min(opt->max_diff, 0 + 1 + 1 + 1);
+    REQUIRE(final_cap == 3);
+    for (int k = 0; k < original->n_aln; ++k) {
+        const auto &h = original->aln[k];
+        REQUIRE((int)h.n_mm + (int)h.n_gapo + (int)h.n_gape > final_cap);
+    }
+    // This tie does not trigger the earlier metadata-only recovery guard. Every original row
+    // fails cap 3, so only a prohibited recovery search would dereference the null main index.
+    REQUIRE_FALSE(ba::ks_cuts_too_tight(opt.get(), 6, original->aln, original->n_aln,
+                                       original->top2b, 15, final_cap));
+    // Raw search has no alternative-hit records to deep-copy. Preserve their empty state too.
+    REQUIRE(original->multi == nullptr);
+    REQUIRE(original->n_multi == 0);
+    const ba::bwa_seq_t before = *original;
+    const int stopped_status = bwa_tests::run_in_child([&] {
+        int64_t stopped_site = -1;
+        std::vector<ba::pe_hit_t> stopped_hits;
+        const auto outcome = ba::ks_override(&windows, fmi.idx->bns, nullptr, opt.get(), 10,
+            original.get(), window->aln, window->n_aln, &stopped_site, &stopped_hits, true);
+        const bool stock_selection_unchanged = original->pos == before.pos && original->strand == before.strand &&
+            original->type == before.type && original->c1 == before.c1 && original->c2 == before.c2 &&
+            original->score == before.score && original->n_mm == before.n_mm &&
+            original->n_gapo == before.n_gapo && original->n_gape == before.n_gape &&
+            original->ref_shift == before.ref_shift && original->seQ == before.seQ &&
+            original->multi == before.multi && original->n_multi == before.n_multi &&
+            original->mapQ == before.mapQ && original->aln == before.aln && original->n_aln == before.n_aln &&
+            original->top2b == before.top2b && original->seq == before.seq && original->qual == before.qual;
+        _exit(outcome == ba::KS_INCOMPLETE && stopped_site == -1 && stopped_hits.empty() && stock_selection_unchanged ? 0 : 1);
+    });
+    REQUIRE(WIFEXITED(stopped_status));
+    CHECK(WEXITSTATUS(stopped_status) == 0);
+    ba::bwase_initialize();
+    int64_t selected = -1;
+    std::vector<ba::pe_hit_t> kept;
+    REQUIRE(ba::ks_override(&windows, fmi.idx->bns, bwt.get(), opt.get(), 10, original.get(),
+        window->aln, window->n_aln, &selected, &kept) == ba::KS_CREDITED);
+    const int64_t expected_site = ba::aln_site_key(alt_locus + 20, (int)std::string("ACGT").find(read[20]));
+    CHECK(selected == expected_site);
+    using KeptHit = std::tuple<int64_t, int, int, int, int, int, int, uint64_t>;
+    std::set<KeptHit> actual_kept;
+    for (const auto &h : kept)
+        actual_kept.emplace(h.pos, h.strand, h.score, h.n_mm, h.n_gapo, h.n_gape, h.ref_shift, h.alt_site_plus1);
+    const std::set<KeptHit> expected_kept = {
+        KeptHit{alt_locus, 0, 15, 0, 1, 1, 2, (uint64_t)(expected_site + 1)},
+        KeptHit{worse_locus, 0, 17, 2, 1, 0, 1, 0}};
+    CHECK(actual_kept == expected_kept);
+    CHECK(kept.size() == 2); CHECK((int)original->c1 == 1); CHECK((int)original->c2 == 1);
+    CHECK((int)original->mapQ == 23);
+    const std::string sam = tmp.path() + "/out.sam";
+    REQUIRE(run({"-t", "1", "-n", "6", "-l", "1024", "-R", "1", "--known-snvs", vcf,
+                 "-f", sam, prefix, fq}) == 0);
+    const auto output = records(slurp(sam));
+    REQUIRE(output.size() == 1); REQUIRE(output[0].size() >= 11);
+    const auto &record = output[0];
+    CHECK(record[0] == "r"); CHECK(record[1] == "0"); CHECK(record[2] == "c1");
+    CHECK(record[3] == std::to_string(alt_locus + 1)); CHECK(record[4] == "23"); CHECK(record[5] == "50M2D50M");
+    CHECK(record[6] == "*"); CHECK(record[7] == "0"); CHECK(record[8] == "0");
+    CHECK(record[9] == read); CHECK(record[10] == std::string(100, 'I'));
+    CHECK(tag(record, "X0:i:") == "X0:i:1"); CHECK(tag(record, "X1:i:") == "X1:i:1");
+    CHECK(tag(record, "XM:i:") == "XM:i:0"); CHECK(tag(record, "NM:i:") == "NM:i:3");
+    CHECK(tag(record, "MD:Z:") == "MD:Z:20" + std::string(1, alt_reference[20]) + "29^" + std::string(2, deleted) + "50");
+    CHECK(tag(record, "XA:Z:") == "XA:Z:c1,+" + std::to_string(worse_locus + 1) + ",50M1D50M,3;");
+    ba::ks_windows_free(&windows);
 }
 
 TEST_CASE("aln_known_snvs: the final ceiling selects an eligible same-start ALT row"
@@ -605,6 +812,19 @@ TEST_CASE("aln_known_snvs: the final ceiling selects an eligible same-start ALT 
         });
         REQUIRE(gapped != extra.rows.end());
         CHECK(gapped->re == site_rb + 101);
+        const auto batch_fq = write_fq(dir + "/arena-genomic.fq",
+            {{"a", read}, {"b", read}, {"c", read}, {"d", read}});
+        auto *batch_input = ba::bwa_seq_open(batch_fq.c_str()); int batch_n = 0;
+        auto *batch_reads = ba::bwa_read_seq(batch_input, 4, &batch_n, BWA_MODE_COMPREAD, 0);
+        ba::bwa_seq_close(batch_input); REQUIRE(batch_n == 4);
+        ba::aln_opt_t batch_opt; ba::aln_opt_init(&batch_opt);
+        batch_opt.gap = *gap; batch_opt.gap.n_threads = 1; batch_opt.meth = &mo;
+        batch_opt.meth_ref = &mr; batch_opt.ks_windows = &windows;
+        ba::aln_meth_window_batch_t batch; ba::aln_dup_state_t batch_dup;
+        CHECK(ba::ks_meth_window_search(&batch_opt, batch_n, batch_reads, 1, 53, &batch_dup, &batch) == 3);
+        REQUIRE(!batch.windows[0].genomic_rows.empty());
+        check_window_storage(batch_opt, batch_reads, 53, {0, 0, 0, 0}, batch);
+        ba::bwa_free_read_seq(batch_n, batch_reads);
         // Generator copies must carry alternatives as genomic paths, not just blind-only rows.
         ba::aln_meth_read_t copy;
         ba::aln_meth_copy_dup(&copy, &generated, 17, 1, 3);
@@ -1292,6 +1512,141 @@ struct OffsiteSearch {
     }
 };
 
+void check_window_candidates(const bwa_aln::aln_meth_extra_t &got, const bwa_aln::aln_meth_extra_t &want)
+{
+    CHECK(got.horizon == want.horizon);
+    CHECK(got.flags == want.flags);
+    CHECK(got.blind_partial == want.blind_partial);
+    REQUIRE(got.rows.size() == want.rows.size());
+    for (size_t i = 0; i < want.rows.size(); ++i) {
+        CAPTURE(i);
+        const auto &a = got.rows[i], &b = want.rows[i];
+        CHECK(std::make_tuple(a.rid, a.strand, a.hyp, a.rb, a.re, a.blind, a.cig) ==
+              std::make_tuple(b.rid, b.strand, b.hyp, b.rb, b.re, b.blind, b.cig));
+    }
+}
+
+// Compare every exported record with a standalone production search, but count physical owned
+// storage, not logical views: aliasing a view while retaining hidden duplicate vectors must fail.
+void check_window_storage(const bwa_aln::aln_opt_t &o, bwa_aln::bwa_seq_t *reads, int64_t ord,
+                          const std::vector<int> &source, const bwa_aln::aln_meth_window_batch_t &batch)
+{
+    namespace ba = bwa_aln;
+    REQUIRE(batch.windows.size() == source.size());
+    REQUIRE(batch.extra.size() == source.size());
+    REQUIRE(batch.source.size() == source.size());
+    size_t want_hits = 0, want_cig = 0, max_cigar = 0, want_genomic = 0, want_mirror = 0;
+    size_t want_rows = 0, want_paths = 0;
+    std::map<int, ba::aln_meth_extra_t> expected;
+    std::map<int, ba::aln_meth_read_t> oracle;
+    for (size_t i = 0; i < source.size(); ++i) {
+        if (source[i] != (int)i) continue;
+        auto &single = oracle[(int)i];
+        ba::aln_meth_search_batch(o.ks_windows->bwt, o.ks_windows->mref, o.meth, 1, reads + i, &o.gap,
+                                  1, 1, ord + (int64_t)i, 1, o.max_xa_hits, nullptr, &single);
+        auto &extra = expected[(int)i];
+        ba::ks_meth_candidates(o.ks_windows, o.meth_ref->bns, single, &extra);
+        want_hits += single.hits.capacity();
+        want_cig += single.cig.capacity();
+        for (const auto &hit : single.hits) max_cigar = std::max(max_cigar, (size_t)hit.n_cig);
+        want_genomic += single.genomic_rows.capacity();
+        want_mirror += single.mirror_rows.capacity();
+        want_rows += extra.rows.capacity();
+        for (const auto &row : extra.rows) want_paths += row.cig.capacity();
+        CHECK(batch.windows[i].n_lookups == single.n_lookups);
+        CHECK(batch.windows[i].n_rescored == single.n_rescored);
+        CHECK(batch.windows[i].n_wrong_copy == single.n_wrong_copy);
+    }
+    size_t hits = 0, cig = 0, genomic = 0, mirror = 0, rows = 0, paths = 0;
+    for (size_t i = 0; i < source.size(); ++i) {
+        CAPTURE(i);
+        REQUIRE(batch.source[i] >= 0);
+        REQUIRE((size_t)batch.source[i] < source.size());
+        CHECK(batch.source[i] == source[i]);
+        check_window_candidates(batch.candidates((int)i), expected.at(source[i]));
+        CHECK(&batch.candidates((int)i) == &batch.candidates(source[i]));
+        CHECK(batch.windows[i].flags == expected.at(source[i]).flags);
+        CHECK(batch.windows[i].horizon == expected.at(source[i]).horizon);
+        CHECK(batch.windows[i].blind_partial == expected.at(source[i]).blind_partial);
+        const auto &single = oracle.at(source[i]);
+        CHECK(batch.windows[i].c1 == single.c1);
+        CHECK(batch.windows[i].c2 == single.c2);
+        CHECK(batch.windows[i].n_conv_moved == single.n_conv_moved);
+        CHECK(batch.windows[i].conv_gap == single.conv_gap);
+        CHECK(batch.windows[i].blind_main == single.blind_main);
+        int drawn = single.main;
+        if (source[i] != (int)i && drawn >= 0) {
+            // Independent reservoir draw over best-cost hits in their retained order.
+            uint64_t rng = ba::aln_meth_draw_seed(o.ks_windows->mref, 1, ord + (int64_t)i);
+            const auto best = std::min_element(single.hits.begin(), single.hits.end(),
+                [](const ba::aln_meth_hit_t &a, const ba::aln_meth_hit_t &b) { return a.cost < b.cost; })->cost;
+            int count = 0;
+            for (size_t h = 0; h < single.hits.size(); ++h) {
+                if (single.hits[h].cost != best) continue;
+                if (++count == 1) { drawn = (int)h; continue; }
+                uint64_t z = (rng += 0x9e3779b97f4a7c15ULL);
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z ^= z >> 31;
+                if (z % (uint64_t)count == 0) drawn = (int)h;
+            }
+        }
+        auto key = [](const ba::aln_meth_hit_t &h) {
+            return std::make_tuple(h.pos, h.span, h.cost, h.rid, h.n_conv, h.n_cig, h.strand, h.hyp,
+                                  h.n_mm, h.n_gapo, h.n_gape, h.alt, h.n_mirror);
+        };
+        auto same_hit = [&key](const ba::aln_meth_read_t &gr, const ba::aln_meth_hit_t &got,
+                               const ba::aln_meth_read_t &wr, const ba::aln_meth_hit_t &want) {
+            CHECK(key(got) == key(want));
+            const auto *a = ba::aln_meth_hit_cigar(gr, got), *b = ba::aln_meth_hit_cigar(wr, want);
+            CHECK(std::vector<uint32_t>(a, a + got.n_cig) == std::vector<uint32_t>(b, b + want.n_cig));
+        };
+        if (source[i] == (int)i) {
+            // A representative keeps the standalone search's every hit, not just the drawn one: a
+            // worse hit is neither exported nor drawn, so only this comparison checks it.
+            REQUIRE(batch.windows[i].hits.size() == single.hits.size());
+            for (size_t h = 0; h < single.hits.size(); ++h) {
+                CAPTURE(h);
+                same_hit(batch.windows[i], batch.windows[i].hits[h], single, single.hits[h]);
+            }
+        }
+        CHECK((batch.windows[i].main < 0) == (drawn < 0));
+        if (drawn >= 0) {
+            const auto &owner = batch.windows[i].hits.empty() ? batch.windows[batch.source[i]] : batch.windows[i];
+            REQUIRE(batch.windows[i].main >= 0);
+            REQUIRE((size_t)batch.windows[i].main < owner.hits.size());
+            same_hit(owner, owner.hits[batch.windows[i].main], single, single.hits[drawn]);
+        }
+        if (source[i] != (int)i) {
+            CHECK(batch.windows[i].n_lookups == 0);
+            CHECK(batch.windows[i].n_rescored == 0);
+            CHECK(batch.windows[i].n_wrong_copy == 0);
+            CHECK(batch.windows[i].n_flushes == 0);
+            CHECK(batch.windows[i].n_unrepresentable == 0);
+            CHECK(batch.windows[i].n_wide == 0);
+            CHECK(batch.windows[i].n_wide_rows == 0);
+            CHECK(batch.windows[i].n_wide_cert == 0);
+            CHECK(batch.windows[i].n_wide_done == 0);
+            CHECK(batch.windows[i].n_over_diff == 0);
+            CHECK(batch.windows[i].n_over_seed == 0);
+            CHECK(batch.windows[i].audit == 0);
+        }
+        hits += batch.windows[i].hits.capacity();
+        cig += batch.windows[i].cig.capacity();
+        genomic += batch.windows[i].genomic_rows.capacity();
+        mirror += batch.windows[i].mirror_rows.capacity();
+        rows += batch.extra[i].rows.capacity();
+        for (const auto &row : batch.extra[i].rows) paths += row.cig.capacity();
+    }
+    // A per-copy drawn primary is allowed, but never a full retained row/path list per copy.
+    CHECK(hits <= want_hits + source.size());
+    CHECK(cig <= want_cig + source.size() * max_cigar);
+    CHECK(genomic == want_genomic);
+    CHECK(mirror == want_mirror);
+    CHECK(rows == want_rows);
+    CHECK(paths == want_paths);
+}
+
 } // namespace
 
 TEST_CASE("aln_known_snvs: a site its ALT window holds beside the read keeps methylation stopping and confidence"
@@ -1416,13 +1771,14 @@ TEST_CASE("aln_known_snvs: duplicate copies of a flagged ALT-window search keep 
     const OffsiteStop &x = offsite();
     OffsiteSearch s;
     const int locus = OffsiteStop::locus;
-    // Four windows hold the read beside their sites, and a two-row lookup budget binds the window
-    // search: it is incomplete but keeps every row it found, which a copy must not trim to its main
-    // hit (max_xa_hits 0 trims any trimmed result to it).
-    OffsiteSearch::site_set_t &w = s.site_set({locus + 79, locus + 85, locus + 91, locus + 97});
+    // Five windows hold the read: four beside their sites, and one over its site at locus + 10,
+    // whose ALT the read carries (a site-covering row, a candidate for the main search). A two-row
+    // lookup budget binds the window search: it is incomplete but keeps every row it found, which a
+    // copy must not trim to its main hit (max_xa_hits 0 trims any trimmed result to it).
+    OffsiteSearch::site_set_t &w = s.site_set({locus + 10, locus + 79, locus + 85, locus + 91, locus + 97});
     s.mr.known_snvs = &w.sites;
     ba::aln_meth_opt_t mo; mo.p_best = 2; mo.p_second = 0; ba::aln_meth_opt_finish(&mo);
-    std::string converted = x.oriented(false);
+    std::string converted = x.oriented(false, locus + 10, transversion(x.c1[locus + 10]));
     for (char &b : converted) if (b == 'C') b = 'T';
     const int n = 8;
     std::vector<std::pair<std::string, std::string>> fq_reads;
@@ -1442,17 +1798,254 @@ TEST_CASE("aln_known_snvs: duplicate copies of a flagged ALT-window search keep 
                                     batch.data()) == n - 1);
     ba::aln_meth_extra_t want;
     ba::ks_meth_candidates(&w.windows, s.mr.bns, single, &want);
+    REQUIRE(!want.rows.empty()); // the site-covering row
+    // A hit as the copies must hold it: its place, counts and CIGAR.
+    auto hit_key = [](const ba::aln_meth_read_t &r, const ba::aln_meth_hit_t &h) {
+        return std::make_tuple(h.rid, h.pos, h.strand, h.hyp, h.span, h.cost, h.n_mm, h.n_gapo, h.n_gape, h.n_conv,
+                               h.alt, std::vector<uint32_t>(ba::aln_meth_hit_cigar(r, h),
+                                                            ba::aln_meth_hit_cigar(r, h) + h.n_cig));
+    };
     for (int i = 0; i < n; ++i) {
         CAPTURE(i);
         CHECK(batch[i].flags == single.flags); CHECK(batch[i].horizon == single.horizon);
-        CHECK(batch[i].hits.size() == single.hits.size());
+        REQUIRE(batch[i].hits.size() == single.hits.size());
+        for (size_t h = 0; h < single.hits.size(); ++h) {
+            CAPTURE(h);
+            CHECK(hit_key(batch[i], batch[i].hits[h]) == hit_key(single, single.hits[h]));
+        }
         ba::aln_meth_extra_t got_extra;
         ba::ks_meth_candidates(&w.windows, s.mr.bns, batch[i], &got_extra);
-        CHECK(got_extra.rows.size() == want.rows.size());
+        REQUIRE(got_extra.rows.size() == want.rows.size());
+        for (size_t r = 0; r < want.rows.size(); ++r) {
+            CAPTURE(r);
+            const ba::aln_meth_candidate_t &a = got_extra.rows[r], &b = want.rows[r];
+            CHECK(a.rid == b.rid); CHECK(a.strand == b.strand); CHECK(a.hyp == b.hyp);
+            CHECK(a.rb == b.rb); CHECK(a.re == b.re); CHECK(a.cig == b.cig);
+        }
         CHECK(got_extra.horizon == want.horizon); CHECK(got_extra.flags == want.flags);
     }
     ba::bwa_free_read_seq(n, reads);
     s.mr.known_snvs = nullptr;
+}
+
+TEST_CASE("aln_known_snvs: a window batch owns duplicate payloads once and survives move and reuse"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    namespace ba = bwa_aln;
+    const OffsiteStop &x = offsite();
+    OffsiteSearch s;
+    const int locus = OffsiteStop::locus;
+    auto &w = s.site_set({locus + 10, locus + 79, locus + 85, locus + 91, locus + 97});
+    ba::aln_meth_opt_t mo; mo.p_best = 2; mo.p_second = 0; ba::aln_meth_opt_finish(&mo);
+    ba::aln_opt_t o; ba::aln_opt_init(&o);
+    o.gap = s.opt; o.gap.n_threads = 1; o.meth = &mo; o.meth_ref = &s.mr; o.ks_windows = &w.windows;
+    o.max_xa_hits = 0;
+    std::string alt = x.oriented(false, locus + 10, transversion(x.c1[locus + 10]));
+    for (char &base : alt) if (base == 'C') base = 'T';
+    std::vector<std::pair<std::string, std::string>> input;
+    std::vector<int> source;
+    for (int i = 0; i < 8; ++i) {
+        const bool absent = i % 3 == 2;
+        input.push_back({"r" + std::to_string(i), absent ? std::string(30, 'N') : alt});
+        source.push_back(absent ? 2 : 0);
+    }
+    const auto fq = write_fq(s.tmp.file("arena.fq"), input);
+    auto *stream = ba::bwa_seq_open(fq.c_str()); int n = 0;
+    auto *reads = ba::bwa_read_seq(stream, (int)input.size(), &n, BWA_MODE_COMPREAD, 0);
+    ba::bwa_seq_close(stream); REQUIRE(n == (int)input.size());
+    ba::aln_meth_window_batch_t batch;
+    ba::aln_dup_state_t dup;
+    CHECK(ba::ks_meth_window_search(&o, n, reads, 1, 37, &dup, &batch) == n - 2);
+    REQUIRE(batch.windows[0].flags != 0);
+    REQUIRE(batch.windows[0].hits.size() > 1);
+    REQUIRE(!batch.candidates(0).rows.empty());
+    CHECK(batch.windows[2].main == -1);
+    CHECK(batch.candidates(2).rows.empty());
+    check_window_storage(o, reads, 37, source, batch);
+    // Main-search compaction maps its second slot to original read 2. With main sharing off,
+    // original duplicate 1 is searched too and must read window owner 0, not the empty slot 1.
+    REQUIRE(batch.source[1] == 0);
+    REQUIRE(batch.source[1] != 1);
+    REQUIRE(!batch.candidates(1).rows.empty());
+    REQUIRE(batch.candidates(1).horizon != batch.extra[1].horizon);
+    REQUIRE(batch.candidates(1).flags != batch.extra[1].flags);
+    s.mr.known_snvs = &w.sites;
+    std::vector<ba::aln_meth_read_t> separate_main(n);
+    CHECK(ba::ks_meth_search(&o, s.bwt, n, reads, 1, 37, 0, nullptr, nullptr, separate_main.data()) == 0);
+    REQUIRE((separate_main[1].audit & ba::ALN_METH_AUDIT_HORIZON) != 0);
+    REQUIRE(separate_main[1].flags != 0);
+    for (bool share_main : {false, true}) for (bool share_window : {false, true}) {
+        CAPTURE(share_main); CAPTURE(share_window);
+        std::vector<ba::aln_meth_read_t> results(n);
+        ba::aln_dup_state_t main_dup, window_dup;
+        CHECK(ba::ks_meth_search(&o, s.bwt, n, reads, 1, 37, 0, share_main ? &main_dup : nullptr,
+            share_window ? &window_dup : nullptr, results.data()) == (share_main ? n - 2 : 0));
+        for (int i = 0; i < n; ++i) {
+            CAPTURE(i);
+            const auto &a = results[i], &b = separate_main[i];
+            CHECK(std::make_tuple(a.main, a.c1, a.c2, a.flags, a.hyp, a.n_conv_moved, a.conv_gap) ==
+                  std::make_tuple(b.main, b.c1, b.c2, b.flags, b.hyp, b.n_conv_moved, b.conv_gap));
+            // Audit is work accounting: a main-search copy intentionally reports none. Every
+            // searched read, including a window duplicate, must retain its source-horizon audit.
+            CHECK(a.audit == (share_main && source[i] != i ? 0 : b.audit));
+            REQUIRE(a.hits.size() == b.hits.size());
+            for (size_t h = 0; h < a.hits.size(); ++h) {
+                const auto &x = a.hits[h], &y = b.hits[h];
+                auto key = [](const ba::aln_meth_hit_t &hit) {
+                    return std::make_tuple(hit.pos, hit.span, hit.cost, hit.rid, hit.n_conv, hit.n_cig,
+                        hit.strand, hit.hyp, hit.n_mm, hit.n_gapo, hit.n_gape, hit.alt, hit.n_mirror);
+                };
+                CHECK(key(x) == key(y));
+                const auto *xc = ba::aln_meth_hit_cigar(a, x), *yc = ba::aln_meth_hit_cigar(b, y);
+                CHECK(std::vector<uint32_t>(xc, xc + x.n_cig) == std::vector<uint32_t>(yc, yc + y.n_cig));
+            }
+        }
+    }
+    const auto retained = batch.candidates(0);
+    ba::aln_meth_window_batch_t moved = std::move(batch);
+    // Reusing the moved-from owner for another batch must not invalidate the retained arena.
+    ba::aln_dup_state_t fresh;
+    CHECK(ba::ks_meth_window_search(&o, 1, reads + 2, 1, 100, &fresh, &batch) == 0);
+    check_window_storage(o, reads + 2, 100, {0}, batch);
+    CHECK(batch.candidates(0).rows.empty());
+    ba::bwa_free_read_seq(n, reads);
+    std::vector<ba::aln_meth_read_t>().swap(moved.windows);
+    check_window_candidates(moved.candidates(0), retained);
+    check_window_candidates(moved.candidates(1), retained);
+    // Destruction of one owner must not release another batch's candidate paths.
+    batch = ba::aln_meth_window_batch_t();
+    check_window_candidates(moved.candidates(3), retained);
+}
+
+TEST_CASE("aln_known_snvs: window searches draw best-cost loci for representatives and duplicates"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    namespace ba = bwa_aln;
+    bwa_tests::TempDir tmp{"ks_arena_draw"};
+    bwa_tests::StderrCapture quiet;
+    bool first_worse = false;
+    SUBCASE("equal-best loci use the representative's ordinal") {}
+    SUBCASE("the first coordinate is worse than the later best locus") { first_worse = true; }
+    uint32_t state = 271828;
+    const std::string reference = aln_test::lcg_dna(state, 40);
+    std::string query = reference;
+    query[20] = transversion(reference[20]);
+    // The ALT makes both 40M loci exact unless c1 also has a transversion at base 10.
+    // Then coordinate order is cost 3 followed by cost 0; both fit the generator's B + M cut.
+    // Only the converted window index is built; no full-reference index or repeat scan is needed.
+    bntann1_t ann[2] = {};
+    ann[0].name = const_cast<char *>("c1"); ann[1].name = const_cast<char *>("c2");
+    for (int rid = 0; rid < 2; ++rid) { ann[rid].len = 40; ann[rid].offset = 40 * rid; }
+    bntseq_t bns = {}; bns.n_seqs = 2; bns.anns = ann; bns.l_pac = 80;
+    std::vector<uint8_t> pac(21, 0);
+    for (int k = 0; k < 80; ++k) {
+        const char base = first_worse && k == 10 ? transversion(reference[10]) : reference[k % 40];
+        pac[k >> 2] |= (uint8_t)(std::string("ACGT").find(base) << ((~k & 3) << 1));
+    }
+    ba::ks_sites_t sites; sites.by_contig.resize(2); sites.n_sites = 2;
+    for (auto &contig : sites.by_contig)
+        contig.push_back({20, (uint8_t)std::string("ACGT").find(reference[20]),
+                            (uint8_t)std::string("ACGT").find(query[20])});
+    ba::ks_windows_t windows;
+    REQUIRE(ba::ks_windows_build(&sites, &bns, pac.data(), 1, 1, &windows) == 0);
+    ba::aln_meth_ref_t original; original.bns = &bns; original.pac = pac.data();
+    ba::aln_meth_opt_t mo; mo.m.meth_mode = 1;
+    mo.m.meth_scoring = MEM_METH_SCORING_GENOMIC; mo.m.meth_mapq = MEM_METH_MAPQ_SCORING;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_opt_t o; ba::aln_opt_init(&o);
+    o.meth = &mo; o.meth_ref = &original; o.ks_windows = &windows;
+    o.gap.fnr = -1; o.gap.max_diff = first_worse ? 1 : 0; o.gap.max_gapo = 0;
+    o.gap.seed_len = 1024; o.gap.n_threads = 1;
+    REQUIRE(o.gap.s_mm == 3);
+    const int n = 16;
+    const int64_t ord = 77;
+    std::vector<std::pair<std::string, std::string>> input;
+    for (int i = 0; i < n; ++i) input.push_back({"r" + std::to_string(i), query});
+    input.push_back({"absent", std::string(40, 'N')});
+    input.push_back({"absent_copy", std::string(40, 'N')});
+    const int total = (int)input.size();
+    const auto fq = write_fq(tmp.file("r.fq"), input);
+    auto *stream = ba::bwa_seq_open(fq.c_str()); int count = 0;
+    auto *reads = ba::bwa_read_seq(stream, total, &count, BWA_MODE_COMPREAD, 0);
+    ba::bwa_seq_close(stream); REQUIRE(count == total);
+    ba::aln_meth_window_batch_t batch; ba::aln_dup_state_t dup;
+    CHECK(ba::ks_meth_window_search(&o, total, reads, 1, ord, &dup, &batch) == total - 2);
+    const auto &owner = batch.windows[0];
+    REQUIRE(owner.flags == 0);
+    REQUIRE(owner.hits.size() == 2);
+    REQUIRE(owner.hits[0].cost == (first_worse ? 3 : 0));
+    REQUIRE(owner.hits[1].cost == 0);
+    REQUIRE(owner.hits[0].n_mm == (first_worse ? 1 : 0));
+    REQUIRE(owner.hits[1].n_mm == 0);
+    REQUIRE(owner.hits[0].rid == 0); REQUIRE(owner.hits[1].rid == 1);
+    REQUIRE(owner.hits[0].pos == 0); REQUIRE(owner.hits[1].pos == 40);
+    // Independent ordinal oracle: seed setup advances SplitMix64 once; the second reservoir
+    // item consumes the next output and replaces the first iff it is even. No production RNG
+    // or redraw helper is called to obtain the expected index.
+    auto expected = [&](int64_t ordinal) {
+        if (first_worse) return 1; // only the later locus is best, so no RNG output is consumed
+        const uint64_t step = 0x9e3779b97f4a7c15ULL;
+        uint64_t rng = (uint64_t)windows.mref->bns->seed * step ^ ((uint64_t)ordinal << 1 | 1ULL);
+        rng += step;
+        uint64_t z = (rng += step);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= z >> 31;
+        return z % 2 == 0 ? 1 : 0;
+    };
+    REQUIRE(expected(77) == 1); // index 0 cannot accidentally satisfy the representative's draw
+    REQUIRE(expected(73) == (first_worse ? 1 : 0));
+    auto hit_key = [](const ba::aln_meth_read_t &r, const ba::aln_meth_hit_t &h) {
+        const auto *cigar = ba::aln_meth_hit_cigar(r, h);
+        return std::make_tuple(h.pos, h.span, h.cost, h.rid, h.n_conv, h.n_cig, h.strand, h.hyp,
+                              h.n_mm, h.n_gapo, h.n_gape, h.alt, h.n_mirror,
+                              std::vector<uint32_t>(cigar, cigar + h.n_cig));
+    };
+    auto check_main = [&](const ba::aln_meth_read_t &result, const ba::aln_meth_read_t &storage, int want) {
+        CHECK(result.main == want);
+        REQUIRE(result.main >= 0);
+        REQUIRE((size_t)result.main < storage.hits.size());
+        const auto &hit = storage.hits[result.main];
+        // Length first: hit_key reads n_cig CIGAR words, from the arena when n_cig > 1.
+        REQUIRE(hit.n_cig == 1); REQUIRE(owner.hits[want].n_cig == 1);
+        CHECK(hit_key(storage, hit) == hit_key(owner, owner.hits[want]));
+        CHECK(hit.rid == want); CHECK(hit.pos == (bwtint_t)(40 * want));
+        CHECK(hit.cost == 0); CHECK(hit.span == 40); CHECK(hit.n_mm == 0);
+        CHECK(hit.n_gapo == 0); CHECK(hit.n_gape == 0);
+        CHECK(*ba::aln_meth_hit_cigar(storage, hit) == 40u << 4);
+    };
+    std::set<int> expected_loci;
+    for (int i = 0; i < n; ++i) expected_loci.insert(expected(ord + i));
+    REQUIRE(expected_loci.size() == (first_worse ? 1u : 2u));
+    std::set<int> selected_loci;
+    for (int i = 0; i < n; ++i) {
+        CAPTURE(i);
+        CHECK(batch.source[i] == 0);
+        // A duplicate's main indexes the representative's hits, not its own empty vector.
+        check_main(batch.windows[i], owner, expected(ord + i));
+        selected_loci.insert(owner.hits[batch.windows[i].main].rid);
+    }
+    CHECK(selected_loci == expected_loci);
+    for (int64_t ordinal : {73, 77}) {
+        CAPTURE(ordinal);
+        ba::aln_meth_read_t single;
+        CHECK(ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads, &o.gap, 1, 1,
+                                        ordinal, 1, o.max_xa_hits, nullptr, &single) == 0);
+        REQUIRE(single.hits.size() == owner.hits.size());
+        for (size_t h = 0; h < owner.hits.size(); ++h)
+            CHECK(hit_key(single, single.hits[h]) == hit_key(owner, owner.hits[h]));
+        check_main(single, single, expected(ordinal));
+    }
+    CHECK(batch.source[n] == n); CHECK(batch.source[n + 1] == n);
+    CHECK(batch.windows[n].main == -1); CHECK(batch.windows[n].hits.empty());
+    CHECK(batch.windows[n + 1].main == -1); CHECK(batch.windows[n + 1].hits.empty());
+    ba::aln_meth_read_t absent;
+    CHECK(ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads + n, &o.gap, 1, 1,
+                                    ord + n, 1, o.max_xa_hits, nullptr, &absent) == 0);
+    CHECK(absent.main == -1); CHECK(absent.hits.empty());
+    std::vector<int> source(n, 0);
+    source.push_back(n); source.push_back(n);
+    check_window_storage(o, reads, ord, source, batch);
+    ba::bwa_free_read_seq(total, reads);
+    ba::ks_windows_free(&windows);
 }
 
 TEST_CASE("aln_known_snvs: ks_meth_search passes the window rows, horizon and flags to the genomic search"
@@ -2311,24 +2904,32 @@ TEST_CASE("aln_known_snvs: a range over more site alleles than the cap lists the
     const bwa_aln::ks_rescue_ctx_t ctx = {&sites, bns};
     bwa_aln::ks_site_cap_warned() = false;
     const std::string warning = "more than " + std::to_string(KS_RESCUE_MAX_SITES) + " site alleles";
-    std::string err;
-    {
+    // Each call's stderr on its own, so the once-only latch cannot hide which call warned.
+    auto call = [&](int64_t end, std::vector<std::pair<int64_t, uint8_t>> *got) -> std::string {
         bwa_tests::StderrCapture capture;
-        std::vector<std::pair<int64_t, uint8_t>> got;
-        bwa_aln::ks_rescue_sites(&ctx, 100, 100 + KS_RESCUE_MAX_SITES, &got); // exactly the cap: no warning
-        CHECK(got.size() == (size_t)KS_RESCUE_MAX_SITES);
-        for (int pass = 0; pass < 2; ++pass) {
-            got.clear();
-            bwa_aln::ks_rescue_sites(&ctx, 100, 200, &got);
-            REQUIRE(got.size() == (size_t)KS_RESCUE_MAX_SITES);
-            CHECK(got.front().first == 100); CHECK(got.back().first == 100 + KS_RESCUE_MAX_SITES - 1);
+        got->clear();
+        bwa_aln::ks_rescue_sites(&ctx, 100, end, got);
+        return capture.text();
+    };
+    std::vector<std::pair<int64_t, uint8_t>> got, expected;
+    for (int k = 0; k < KS_RESCUE_MAX_SITES; ++k) expected.emplace_back(100 + k, 1);
+    const std::string at_cap = call(100 + KS_RESCUE_MAX_SITES, &got); // exactly the cap
+    CAPTURE(at_cap);
+    CHECK(got == expected);
+    CHECK(at_cap.find(warning) == std::string::npos);
+    for (int pass = 0; pass < 2; ++pass) {
+        CAPTURE(pass);
+        const std::string err = call(200, &got);
+        CAPTURE(err);
+        CHECK(got == expected);
+        const size_t at = err.find(warning);
+        if (pass == 0) {
+            CHECK(at != std::string::npos); // the first call over the cap warns
+            CHECK(err.find(warning, at + 1) == std::string::npos); // once
+        } else {
+            CHECK(at == std::string::npos); // and later calls do not
         }
-        err = capture.text();
     }
-    CAPTURE(err);
-    const size_t at = err.find(warning);
-    CHECK(at != std::string::npos);
-    CHECK(err.find(warning, at + 1) == std::string::npos); // once
     bns_destroy(bns);
 }
 
@@ -2368,9 +2969,10 @@ TEST_CASE("aln_known_snvs: a plain read is credited exactly when its longest pla
     KsIndex x;
     bwa_tests::TempDir scratch{"ks_case"};
     const std::string dir = scratch.path();
-    // A read from c1[420, ...) carrying a transversion ALT at c1:500. A window (321 bases) holds a
-    // placement over its site of at most 161 bases; the read's longest placement is its length plus
-    // a base per gap open and extension allowed. At -o 1 -e 6 (the defaults) a 154-base read fits
+    // A read from c1[420, ...) carrying a transversion ALT at c1:500. A 321-base window guarantees
+    // containment of every site-covering placement spanning at most 161 bases (some longer ones
+    // also fit). The longest placement is the read length plus a base per allowed gap open and
+    // extension. At -o 1 -e 6 (the defaults) a 154-base read fits
     // (154 + 1 + 6 = 161) and is credited (XM 0 with the ALT); at -o 2 -e 6 only 153 bases fit, and
     // a 154-base read, whose two-gap placements could overhang the window, keeps its stock record
     // (XM 1).
@@ -2877,6 +3479,21 @@ TEST_CASE("aln_known_snvs: ALT windows forward their lowest mirror-free path eve
     for (int limit : {3, 2}) {
         CAPTURE(limit);
         gap->max_diff = limit;
+        ba::aln_opt_t batch_opt; ba::aln_opt_init(&batch_opt);
+        batch_opt.gap = *gap; batch_opt.gap.n_threads = 1; batch_opt.meth = &mo;
+        batch_opt.meth_ref = &mr; batch_opt.ks_windows = &windows;
+        ba::aln_meth_window_batch_t batch; ba::aln_dup_state_t batch_dup;
+        CHECK(ba::ks_meth_window_search(&batch_opt, n, reads, 1, 71, &batch_dup, &batch) == 1);
+        REQUIRE(!batch.windows[0].mirror_rows.empty());
+        if (limit == 2) CHECK(batch.windows[0].main == -1);
+        check_window_storage(batch_opt, reads, 71, {0, 0}, batch);
+        for (int i = 0; i < n; ++i) {
+            const auto &candidates = batch.candidates(i).rows;
+            CHECK(std::any_of(candidates.begin(), candidates.end(), [](const ba::aln_meth_candidate_t &c) {
+                return c.blind && c.rid == 0 && c.rb == 100 && c.re == 151 &&
+                    c.cig == std::vector<uint32_t>{18u << 4, 1u << 4 | 2, 32u << 4};
+            }));
+        }
         const auto discovery = ba::ks_discovery_opt(*gap);
         ba::aln_meth_read_t wres[2]; ba::aln_dup_state_t dup;
         CHECK(ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 2, reads, &discovery, 1, 1, 0,
@@ -3005,11 +3622,17 @@ TEST_CASE("aln_known_snvs: the generator ALT-window search gives the conversion-
     ba::bwase_initialize();
     struct out_t {
         size_t n_blind = 0; int64_t horizon = 0;
-        std::vector<std::tuple<int, bwtint_t, int, int>> hits; // rid, pos, cost, strand
+        // Full retained-hit identity, including the display CIGAR, counts and credited allele.
+        std::vector<std::tuple<int, bwtint_t, int, int, int, int, int, int, int, int, int, int,
+                               std::vector<uint32_t>>> hits;
         int flags = 0, c1 = 0, c2 = 0, audit = 0;
         int64_t blind_best = 0; int blind_c1 = 0, blind_c2 = 0, blind_incomplete = 0, blind_partial = 0;
-        std::vector<std::pair<bwtint_t, int32_t>> blind_rows;
+        // Compact mirror-free rows store no CIGAR: compare every semantic field they do store.
+        std::vector<std::tuple<int, bwtint_t, int, int, int, int, int, int, int, int, int>> blind_rows;
         int mapq = 0, yq = 0;
+        // Each retained hit's conversion-blind view (aln_meth_blind_view): a locus's mirror-free
+        // row lives in blind_alt, not blind_rows, once the locus keeps a genomic hit.
+        std::vector<std::tuple<int, bwtint_t, int64_t>> hit_blind;
     };
     auto run_one = [&](bool generator) {
         auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
@@ -3027,11 +3650,19 @@ TEST_CASE("aln_known_snvs: the generator ALT-window search gives the conversion-
         o.horizon = extra.horizon;
         ba::aln_meth_read_t res;
         ba::aln_meth_search_batch(bwt, &mr, &mo, 1, reads, gap, 1, 1, 0, 1, 1000, nullptr, &res, &extra);
-        for (const auto &h : res.hits) o.hits.emplace_back(h.rid, h.pos, (int)h.cost, (int)h.strand);
+        for (const auto &h : res.hits)
+            o.hits.emplace_back(h.rid, h.pos, h.cost, (int)h.strand, (int)h.hyp, h.span,
+                                (int)h.n_mm, (int)h.n_gapo, (int)h.n_gape, h.n_conv, (int)h.alt, (int)h.n_mirror,
+                                std::vector<uint32_t>(ba::aln_meth_hit_cigar(res, h),
+                                                      ba::aln_meth_hit_cigar(res, h) + h.n_cig));
         o.flags = res.flags; o.c1 = res.c1; o.c2 = res.c2; o.audit = res.audit;
         o.blind_best = res.blind_best; o.blind_c1 = res.blind_c1; o.blind_c2 = res.blind_c2;
         o.blind_incomplete = res.blind_incomplete; o.blind_partial = res.blind_partial;
-        for (const auto &b : res.blind_rows) o.blind_rows.emplace_back(b.pos, b.cost);
+        for (const auto &h : res.hits)
+            o.hit_blind.emplace_back(h.rid, h.pos, (int64_t)ba::aln_meth_blind_view(res, h, gap->s_mm).cost);
+        for (const auto &b : res.blind_rows)
+            o.blind_rows.emplace_back(b.rid, b.pos, b.cost, (int)b.strand, (int)b.hyp, (int)b.span,
+                                      (int)b.n_mm, (int)b.n_gapo, (int)b.n_gape, (int)b.alt, (int)b.unreached);
         ba::aln_meth_finish_se(&mr, &mo, gap, 3, 1, reads, &res);
         o.mapq = reads[0].mapQ; o.yq = res.yq;
         ba::bwa_free_read_seq(1, reads);
@@ -3042,6 +3673,9 @@ TEST_CASE("aln_known_snvs: the generator ALT-window search gives the conversion-
         gap->max_diff = limit;
         const out_t g = run_one(true), x = run_one(false);
         CHECK(x.horizon == INT64_MAX); // the exhaustive search finds every row
+        // The generator's own score cut (B_w + M, B_w = 17: D1 and D2 in the window) bounds its
+        // horizon; without the cut the horizon would be INT64_MAX like the exhaustive arm's.
+        if (limit == 3) CHECK(g.horizon == 17 + gap->s_mm + 1);
         // D2 reaches the main search either way (under its cuts the generator's mirror table keeps
         // a locus's best row per difference count, so it can forward more rows, never fewer loci)
         CHECK(g.n_blind >= 1); CHECK(x.n_blind >= 1);
@@ -3054,6 +3688,13 @@ TEST_CASE("aln_known_snvs: the generator ALT-window search gives the conversion-
         CHECK(g.blind_incomplete == 0); CHECK(x.blind_incomplete == 0);
         CHECK(g.blind_partial == x.blind_partial);
         CHECK(g.blind_rows == x.blind_rows);
+        CHECK(g.hit_blind == x.hit_blind);
+        if (limit == 3) { // D2 (14 mirror-free) is the A locus's (D1's) mirror-free row, in blind_alt
+            const auto d1 = std::find_if(g.hit_blind.begin(), g.hit_blind.end(),
+                                         [](const std::tuple<int, bwtint_t, int64_t> &t) { return std::get<0>(t) == 0; });
+            REQUIRE(d1 != g.hit_blind.end());
+            CHECK(std::get<2>(*d1) == 14);
+        }
         CHECK(g.mapq == x.mapq); CHECK(g.yq == x.yq);
     }
     free(gap);
@@ -4338,6 +4979,220 @@ TEST_CASE("aln_known_snvs: CpG same-start candidates retain a legal two-gap ALT 
     check_winner(control); // positive control: the independently checked G is accepted genomically
     check_winner(main_search(extra)); // the actual source must not lose that legal winner
     free(gap); ba::ks_windows_free(&windows); ba::aln_meth_ref_free(&mr); ba::bwt_destroy(bwt);
+}
+
+TEST_CASE("aln_known_snvs: synthetic CpG window edges retain genomic context across cache reuse"
+          * doctest::test_suite("unit/aln_known_snvs"))
+{
+    namespace ba = bwa_aln;
+    bwa_tests::StderrCapture quiet;
+    for (bool left : {false, true}) for (int control = 0; control < 4; ++control) {
+        CAPTURE(left); CAPTURE(control);
+        // The site is 200; its right window edge is 360, with the CpG partner at 361.
+        // Reverse-complementing makes the corresponding left-edge G depend on a preceding C.
+        std::string genome(400, 'A');
+        genome[360] = control == 3 ? 'N' : 'C';
+        genome[361] = control == 1 ? 'N' : 'G';
+        if (control == 2) genome.resize(361); // a real contig end has no partner
+        if (left) genome = revcomp(genome);
+        const int site = left ? (int)genome.size() - 1 - 200 : 200;
+        KsWinFixture f({{}, {}}, genome);
+        ba::ks_sites_t sites;
+        sites.by_contig.resize(f.bns->n_seqs);
+        sites.by_contig[0].push_back({site, (uint8_t)(left ? 3 : 0), (uint8_t)(left ? 0 : 3)});
+        sites.n_sites = 1;
+        ba::aln_meth_opt_t mo;
+        mo.m.meth_mode = 1; mo.m.meth_context = METH_CTX_CPG;
+        mo.m.meth_scoring = MEM_METH_SCORING_GENOMIC;
+        ba::aln_meth_opt_finish(&mo);
+        const auto cache = f.dir + "/edge.cache";
+        for (int load = 0; load < (control == 0 ? 3 : 2); ++load) {
+            CAPTURE(load);
+            // Change only the base OUTSIDE the indexed text. The same cached FM arrays are
+            // valid, but their freshly reconstructed scoring reference must use the new flank.
+            if (load == 2) {
+                const int64_t flank = left ? (int64_t)genome.size() - 1 - 361 : 361;
+                const int shift = (int)((~flank & 3) << 1);
+                f.pac[flank >> 2] &= (uint8_t)~(3u << shift); // A, not a CpG partner
+            }
+            ba::ks_windows_t windows;
+            REQUIRE(ba::ks_windows_build(&sites, f.bns, f.pac, 1, 1, &windows, cache.c_str()) == 0);
+            REQUIRE(windows.win.size() == 1);
+            CHECK(windows.from_cache == (load != 0));
+            const auto &ann = windows.bns->anns[0];
+            CHECK(ann.len == 321);
+            const int64_t rb = ann.offset + (left ? 0 : ann.len - 1);
+            std::vector<uint8_t> target;
+            ba::aln_meth_fetch_window(*windows.mref, mo, rb, 1, 0, target);
+            REQUIRE(target.size() == 1);
+            const bool cpg = control == 0 && load != 2;
+            const int expected = control == 3 ? METH_N : left ? (cpg ? METH_G6 : METH_G)
+                                                                            : (cpg ? METH_C5 : METH_C);
+            CHECK((int)target[0] == expected);
+            const int8_t *mat = left ? mo.mat7_ob : mo.mat7_ot;
+            const int query = left ? METH_A : METH_T;
+            // bwa_fill_scmat fixes every ambiguous-base cell at -1, independently of the
+            // ordinary mismatch reward -3; meth_fill_mats preserves that row in both hypotheses.
+            const int expected_reward = control == 3 ? -1 : cpg ? 1 : -3;
+            CHECK((int)mat[target[0] * METH_M + query] == expected_reward);
+            ba::ks_windows_free(&windows);
+        }
+    }
+}
+
+TEST_CASE("aln_known_snvs: fitting CpG edge rows survive the generator horizon and genomic seed"
+          * doctest::test_suite("unit/aln_known_snvs"))
+{
+    namespace ba = bwa_aln;
+    bwa_tests::StderrCapture quiet;
+    bool reverse = false;
+    SUBCASE("right OT forward edge") {}
+    SUBCASE("left OB reverse edge") { reverse = true; }
+    {
+        CAPTURE(reverse);
+        bwa_tests::TempDir tmp{"ks_cpg_edge_horizon"};
+        uint32_t state = 20261205;
+        std::string read = aln_test::lcg_dna(state, 159);
+        read[0] = 'G'; read[40] = 'G'; read[100] = 'A'; read[158] = 'T';
+        read[78] = 'A'; read[79] = 'G'; // distinct from CC: no equivalent shifted deletion
+        const std::string exact = read.substr(0, 79) + "CC" + read.substr(79);
+        std::string winner = exact, loser = exact;
+        winner[40] = 'A';
+        loser[0] = 'A'; loser[102] = 'T'; loser[160] = 'C';
+        std::string c1 = std::string(200, 'N') + winner + std::string(200, 'N');
+        std::string c2 = std::string(200, 'N') + loser + "G" + std::string(200, 'N');
+        const int site1 = reverse ? (int)c1.size() - 1 - 240 : 240;
+        const int site2 = reverse ? (int)c2.size() - 1 - 200 : 200;
+        const int start1 = reverse ? (int)c1.size() - 361 : 200;
+        const int start2 = reverse ? (int)c2.size() - 361 : 200;
+        if (reverse) { c1 = revcomp(c1); c2 = revcomp(c2); }
+        const std::string fa = tmp.unique_file();
+        REQUIRE(aln_test::write_test_fasta(fa, {{"c1", c1}, {"c2", c2}}));
+        build_meth_index(fa);
+        FMI_search fmi((fa + ".meth").c_str());
+        fmi.load_index(false, 1, false, BWAMEM_HUGETLB_OFF, false);
+        ba::bwt_t *bwt = ba::bwt_from_fmi(&fmi);
+        ba::aln_meth_ref_t mr;
+        REQUIRE(ba::aln_meth_ref_load(&mr, fa.c_str(), fmi.idx->bns, 1) == 0);
+        ba::ks_sites_t sites; ba::ks_windows_t windows;
+        const char ref = reverse ? 'T' : 'A', alt = reverse ? 'C' : 'G';
+        const auto vcf = write_vcf(tmp.file("s.vcf"), {row("c1", site1 + 1, ref, std::string(1, alt)),
+                                                       row("c2", site2 + 1, ref, std::string(1, alt))});
+        REQUIRE(ba::ks_load(vcf.c_str(), mr.bns, mr.pac, &sites) == 0);
+        REQUIRE(ba::ks_windows_build(&sites, mr.bns, mr.pac, 1, 1, &windows) == 0);
+        mr.known_snvs = &sites;
+        auto *gap = ba::gap_init_opt();
+        gap->fnr = -1; gap->max_diff = 3; gap->seed_len = 32; gap->max_seed_diff = 0;
+        // Exactly the production -o 1 -e 1 state: extensions do not consume -n, but a
+        // two-base deletion is possible. Unlike -e 0 (ignored by the CLI), this is reachable.
+        gap->max_gapo = 1; gap->max_gape = 1; gap->mode &= ~BWA_MODE_GAPE;
+        gap->indel_end_skip = 5; gap->max_top2 = INT_MAX;
+        REQUIRE(ba::ks_fits_window(read.size(), gap)); // 159 + one extension == 160
+        REQUIRE(gap->s_mm == 3); REQUIRE(gap->s_gapo == 11); REQUIRE(gap->s_gape == 4);
+        ba::aln_meth_opt_t mo;
+        mo.m.meth_mode = 1; mo.m.meth_chem = METH_CHEM_TAPS;
+        mo.m.meth_scoring = MEM_METH_SCORING_GENOMIC; mo.m.meth_context = METH_CTX_CPG;
+        mo.m.meth_mapq = MEM_METH_MAPQ_SCORING;
+        ba::aln_meth_opt_finish(&mo);
+        const int hyp = reverse ? 0 : 1, strand = reverse ? 1 : 0;
+        const std::string query = reverse ? revcomp(read) : read;
+        const std::vector<uint32_t> path = reverse
+            ? std::vector<uint32_t>{80u << 4, 2u << 4 | 2u, 79u << 4}
+            : std::vector<uint32_t>{79u << 4, 2u << 4 | 2u, 80u << 4};
+        std::string alt_winner = winner, alt_loser = loser;
+        alt_winner[40] = 'G'; alt_loser[0] = 'G';
+        if (reverse) { winner = revcomp(winner); loser = revcomp(loser);
+                       alt_winner = revcomp(alt_winner); alt_loser = revcomp(alt_loser); }
+        // Independent literal accounting, including the off-span genomic CpG partner and
+        // the converted seed. No labels, matrices, seed_pos or producer counts are an oracle.
+        auto count = [&](const std::string &target, bool genomic_flank) {
+            int q = 0, t = 0, mm = 0, conv = 0, opens = 0, extensions = 0, seed_mm = 0, seed_gaps = 0;
+            auto seed = [&](int p) { return reverse ? p >= 128 : p < 31; };
+            auto converted = [&](char b) { return b == (hyp ? 'C' : 'G') ? (hyp ? 'T' : 'A') : b; };
+            for (uint32_t item : path) {
+                const int op = item & 15, n = item >> 4;
+                if (op == 2) {
+                    ++opens; extensions += n - 1; seed_gaps += seed(q); t += n;
+                    continue;
+                }
+                REQUIRE(op == 0);
+                for (int k = 0; k < n; ++k, ++q, ++t) {
+                    const char prev = t ? target[t - 1] : genomic_flank && reverse ? 'C' : 'N';
+                    const char next = t + 1 < (int)target.size() ? target[t + 1]
+                                                                          : genomic_flank && !reverse ? 'G' : 'N';
+                    const bool converts = hyp ? target[t] == 'C' && query[q] == 'T' && next == 'G'
+                                              : target[t] == 'G' && query[q] == 'A' && prev == 'C';
+                    if (query[q] != target[t]) { if (converts) ++conv; else ++mm; }
+                    if (seed(q)) seed_mm += converted(query[q]) != converted(target[t]);
+                }
+            }
+            CHECK(q == 159); CHECK(t == 161);
+            return std::make_tuple(mm, opens, extensions, conv, 3 * mm + 11 * opens + 4 * extensions,
+                                   seed_mm, seed_gaps);
+        };
+        CHECK(count(alt_winner, false) == std::make_tuple(0, 1, 1, 0, 15, 0, 0));
+        CHECK(count(alt_loser, true) == std::make_tuple(1, 1, 1, 1, 18, 0, 0));
+        CHECK(count(alt_loser, false) == std::make_tuple(2, 1, 1, 0, 21, 0, 0));
+        CHECK(count(loser, true) == std::make_tuple(2, 1, 1, 1, 21, 1, 0));
+        // Both paths have one gap difference under -e 1. The true competitor has two
+        // differences, exactly the best's +1 ceiling, and its site is the seed's only mismatch.
+        REQUIRE(windows.win.size() == 2);
+        const auto &w = windows.win[1];
+        CHECK((reverse ? start2 : start2 + 161) == (reverse ? w.beg : w.beg + w.len));
+        CHECK(site2 >= start2); CHECK(site2 < start2 + 161);
+        const auto fq = write_fq(tmp.file("r.fq"), {{"r", read}});
+        auto fresh_read = [&]() {
+            auto *input = ba::bwa_seq_open(fq.c_str()); REQUIRE(input != nullptr);
+            int n = 0;
+            auto *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+            CHECK(ba::bwa_seq_close(input) == 0); REQUIRE(n == 1);
+            return reads;
+        };
+        auto *reads = fresh_read();
+        ba::aln_meth_read_t source;
+        ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads, gap, 1, 1, 0, 1, 1000, nullptr, &source);
+        ba::bwa_free_read_seq(1, reads);
+        ba::aln_meth_extra_t extra;
+        ba::ks_meth_candidates(&windows, mr.bns, source, &extra);
+        CHECK(source.flags == 0); CHECK(extra.horizon == 19); // completeness strictly through B+M=18
+        auto main_search = [&](const ba::aln_meth_extra_t &candidates) {
+            auto *input = fresh_read(); ba::aln_meth_read_t result;
+            ba::aln_meth_search_batch(bwt, &mr, &mo, 1, input, gap, 1, 1, 0, 1, 1000, nullptr, &result, &candidates);
+            ba::bwa_free_read_seq(1, input);
+            return result;
+        };
+        auto check_result = [&](const ba::aln_meth_read_t &result, const std::string &source_kind) {
+            CAPTURE(source_kind);
+            CHECK(result.flags == 0); CHECK(result.audit == 0);
+            CHECK(result.c1 == 1); CHECK(result.c2 == 1);
+            REQUIRE(result.hits.size() == 2);
+            REQUIRE(result.main >= 0); REQUIRE((size_t)result.main < result.hits.size());
+            const auto &primary = result.hits[result.main];
+            CHECK(primary.rid == 0); CHECK(primary.hyp == (unsigned)hyp); CHECK(primary.strand == (unsigned)strand);
+            CHECK(primary.pos == (uint64_t)(mr.bns->anns[0].offset + start1));
+            CHECK(primary.span == 161); CHECK(primary.cost == 15);
+            CHECK(primary.n_mm == 0); CHECK(primary.n_conv == 0); CHECK(primary.n_mirror == 0);
+            CHECK(primary.n_gapo == 1); CHECK(primary.n_gape == 1); CHECK(primary.alt == 1);
+            const auto *primary_cigar = ba::aln_meth_hit_cigar(result, primary);
+            CHECK(std::vector<uint32_t>(primary_cigar, primary_cigar + primary.n_cig) == path);
+            const ba::aln_meth_hit_t *competitor = nullptr;
+            for (const auto &h : result.hits) if (h.rid == 1) competitor = &h;
+            REQUIRE(competitor != nullptr);
+            CHECK(competitor->hyp == (unsigned)hyp); CHECK(competitor->strand == (unsigned)strand);
+            CHECK(competitor->pos == (uint64_t)(mr.bns->anns[1].offset + start2));
+            CHECK(competitor->span == 161); CHECK(competitor->cost == 18);
+            CHECK(competitor->n_mm == 1); CHECK(competitor->n_conv == 1); CHECK(competitor->n_mirror == 0);
+            CHECK(competitor->n_gapo == 1); CHECK(competitor->n_gape == 1); CHECK(competitor->alt == 1);
+            const auto *competitor_cigar = ba::aln_meth_hit_cigar(result, *competitor);
+            CHECK(std::vector<uint32_t>(competitor_cigar, competitor_cigar + competitor->n_cig) == path);
+        };
+        ba::aln_meth_extra_t enriched = extra;
+        const int64_t rb = mr.bns->anns[1].offset + start2;
+        enriched.rows.push_back({1, strand, hyp, rb, rb + 161, path});
+        check_result(main_search(enriched), "injected positive control");
+        check_result(main_search(extra), "actual generator");
+        free(gap); ba::ks_windows_free(&windows); ba::aln_meth_ref_free(&mr); ba::bwt_destroy(bwt);
+    }
 }
 
 TEST_CASE("aln_known_snvs: window reference equals the indexed windows.fa"
