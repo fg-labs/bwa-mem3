@@ -704,18 +704,31 @@ lower bounds.
 **No-hit proof.** Under the stock cuts above (the default; not with `-N`, a negative penalty or
 `--known-snvs` with at least one SNV allele, whose searches run as without the proof), and unless
 `-e` is given a positive value (which stops counting gap extensions as differences), a read allowed
-at least three differences, with no hit in its exact stratum and a difference to spare over its
-absent-substring bound, is checked for any hit at all as its search enters the next score stratum.
-It is cut into consecutive
-pieces that allow one edit each, plus one exact piece when `-n` is even, so that the allowances
-plus one sum to `-n` + 1: any alignment within `-n` differences aligns some piece within its
-allowance. Every occurrence of each piece within its allowance is found on the converted index, and
-the read's alignments around each are bounded by a banded edit distance on the index text. When
-none can be within `-n`, the search ends with no hit, where the full search would also end with
-none; otherwise, or past 4,096 candidate rows, it searches as usual. The output can change: a
-no-hit read whose search used to stop at the `-m` work bound, incomplete, is now proven complete;
-for paired-end input such an end can then be placed by mate rescue
-([#787](https://github.com/fg-labs/bwa-mem3/pull/787)).
+at least three differences, with no hit in its exact stratum, is checked for any hit at all as its
+search enters the next score stratum, when its spare differences (its limit less the
+absent-substring bound of the whole read) number 1 or 2, or exactly 1 when its limit is 3 or 4.
+Its difference
+limit is the read's own: an integer `-n`, or the per-length limit a fractional `-n` gives; at the
+default `-n 0.04` that allows up to 2 spare from 93 bases up and 1 spare for 38 to 92 bases. With
+no difference to spare the search is cheap; with more, a read with no exact hit usually has an
+inexact one, and the check would mostly fail at about the cost of the search. The read is cut into
+ceil((limit + 1) / 2) consecutive pieces that allow one edit each, the last one exact when the
+limit is even, so that the allowances plus one sum to the limit plus one:
+any alignment within the limit aligns some piece within its allowance. Every occurrence of each
+piece within its allowance is found on the converted index, and the read's alignments around each
+are bounded by a banded edit distance on the index text. When none can be within the limit, the
+search ends with no hit, where the full search would also end with none. Otherwise it searches as
+usual, and so it does when the check is not made or gives up: a limit of 64 or more, a read
+shorter than 12 bases per piece (at `-n 6`, 4 pieces, so under 48 bases), more than 4,096
+candidate rows, or more than 262,144 charged lookup steps (one per FM-index Occ lookup, plus one
+per base that a piece's absent-substring walk skips once it passes the piece's allowance; checked
+after those walks and after each round of the enumeration, so the count can pass the limit within
+a round before the check gives up). The output can change: a no-hit
+read that is checked and proven, whose search used to stop at the `-m` work bound, incomplete, is
+now complete; for paired-end input such an end can then be placed by mate rescue. A no-hit read
+outside the spare range above is not checked, so a search of it that stops at the `-m` bound still
+leaves it incomplete, as without the check, and in paired-end runs mate rescue still skips that
+end ([#787](https://github.com/fg-labs/bwa-mem3/pull/787)).
 
 **Path cost.** Each row is scored on the original reference along the search path that
 found it, as stock aln scores a hit by its path: the path's alignment (its gaps where the
