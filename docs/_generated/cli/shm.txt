@@ -22,7 +22,8 @@ Options:
             <idxbase>.tsa16 (about 1.5 GB less again on hg38); fails if
             that file is missing or stale. `mem` attaches it with or
             without --low-memory. BWA3_LOW_MEMORY does not apply to
-            `shm`. Not with -u, -l or -d
+            `shm`. Not with -u, -l, -d or --huge-pages (as
+            --compact-occ)
   -u INT    densify the staged SA sample table to sample-rate shift INT
             (in [0,6]) when it is denser than the on-disk rate. Trades a
             one-time staging cost + extra shared memory for faster SA

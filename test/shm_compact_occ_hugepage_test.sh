@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Huge-page legs of shm_compact_occ_test.sh, registered separately so an
-# unavailable hugetlb stage does not hide passing normal-layout coverage.
+# Huge-page legs of shm_compact_occ_test.sh (G: --compact-occ, J: --low-memory),
+# registered separately so an unavailable hugetlb stage does not hide passing
+# normal-layout coverage.
 # The incompatible-options refusal must still run on every platform.
 
 set -euo pipefail
@@ -119,5 +120,33 @@ else
     fail "G: env-enabled stage failed (status $env_status)" "$WORK/stageG2.err"
 fi
 shm_test_destroy "G: final cleanup"
+
+echo "[J] shm --huge-pages --low-memory is refused"
+# --low-memory implies the compact layout, so it is refused like G, before it
+# looks for <idxbase>.tsa16 (the fixture has none), so on every platform.
+refusal_status=0
+"$BIN" shm --huge-pages --low-memory "$PREFIX" > /dev/null 2> "$WORK/stageJ.err" || refusal_status=$?
+[[ $refusal_status -eq 1 ]] \
+    || fail "J: incompatible options returned status $refusal_status, expected 1" "$WORK/stageJ.err"
+grep -q -- "--huge-pages cannot be combined with the compact checkpoint" "$WORK/stageJ.err" \
+    || fail "J: no refusal message" "$WORK/stageJ.err"
+require_empty_registry
+
+# shm does not read BWA3_LOW_MEMORY: `shm --huge-pages` stays a default stage.
+env_status=0
+BWA3_LOW_MEMORY=1 "$BIN" shm --huge-pages "$PREFIX" \
+    > /dev/null 2> "$WORK/stageJ2.err" || env_status=$?
+grep -q "compact\|tsa16" "$WORK/stageJ2.err" \
+    && fail "J: BWA3_LOW_MEMORY=1 changed shm --huge-pages" "$WORK/stageJ2.err"
+if [[ $env_status -eq 0 ]]; then
+    require_default_layout
+elif huge_unavailable "$env_status" "$WORK/stageJ2.err"; then
+    require_empty_registry
+    echo "SKIP: shm_compact_occ_hugepage_test: BWA3_LOW_MEMORY=1 stage unavailable (status $env_status); the --low-memory refusal passed"
+    cat "$WORK/stageJ2.err"
+else
+    fail "J: BWA3_LOW_MEMORY=1 stage failed (status $env_status)" "$WORK/stageJ2.err"
+fi
+shm_test_destroy "J: final cleanup"
 
 echo "PASS: shm_compact_occ_hugepage_test"

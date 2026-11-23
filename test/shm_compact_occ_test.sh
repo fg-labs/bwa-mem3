@@ -31,7 +31,9 @@
 #      run's SAM; `shm` does not read BWA3_LOW_MEMORY, and `shm --low-memory`
 #      over a compact segment, without <idxbase>.tsa16, or with -u, -l or -d
 #      fails, staging nothing; and `index --low-memory` of another index with
-#      the staged one's file name is refused before it writes any index file.
+#      the staged one's file name is refused before it writes any index file;
+#   J. the `shm --huge-pages --low-memory` refusal lives in
+#      shm_compact_occ_hugepage_test.sh, beside G.
 # @PG is excluded from the comparisons (its CL: records argv).
 
 set -euo pipefail
