@@ -1198,8 +1198,13 @@ extension driver **stages** the work and lets Pass 3 say which seeds it needs:
   When it is about to **keep** a held-back seed, or to enter its fallback scan (taken once a
   kept alignment has no bounds) with held-back seeds still ahead, it pauses the read there.
 - The paused reads' remaining held-back seeds, from the slot Pass 3 paused at on, whatever
-  Pass 3 will decide for them, are extended in **one second batch**, and Pass 3 resumes
-  each read where it paused; it may still purge some of those seeds.
+  Pass 3 will decide for them, are extended in a **second batch**, and Pass 3 resumes
+  each read where it paused; it may still purge some of those seeds. On aarch64 a read longer
+  than 151 bp takes up to three second batches (`BWA3_EXT_WAVES`): each but the last extends
+  only the seed the read paused on (a read paused for the fallback scan has all its held-back
+  seeds ahead extended at once), so the resumed Pass 3 often purges the next held-back seed
+  inside the alignment just made; the last extends the rest. One length,
+  `BWA3_EXT_WIDE_MINLEN`, sets both this and the wider hold-back above.
 
 The skip is **byte-identical** to the reference extension path on all read lengths, single-
 and paired-end, `--meth` included, by construction: the choice of seeds to hold back only moves
