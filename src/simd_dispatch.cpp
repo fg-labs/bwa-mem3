@@ -156,21 +156,8 @@ const char *bwamem3_simd_tier_name(int tier)
 
 int bwamem3_simd_tier(void) { return g_tier; }
 
-/* Internal: parse the same strings bwamem3_simd_tier_name returns. */
-static int parse_tier_name(const char *name)
-{
-    if (name == NULL || name[0] == '\0') return -1;
-    if (!strcmp(name, "avx512bw")) return BWAMEM3_TIER_AVX512BW;
-    if (!strcmp(name, "avx2"))     return BWAMEM3_TIER_AVX2;
-    if (!strcmp(name, "avx"))      return BWAMEM3_TIER_AVX;
-    if (!strcmp(name, "sse42"))    return BWAMEM3_TIER_SSE42;
-    if (!strcmp(name, "sse4.2"))   return BWAMEM3_TIER_SSE42;
-    if (!strcmp(name, "sse41"))    return BWAMEM3_TIER_SSE41;
-    if (!strcmp(name, "sse4.1"))   return BWAMEM3_TIER_SSE41;
-    if (!strcmp(name, "neon"))     return BWAMEM3_TIER_NEON;
-    if (!strcmp(name, "scalar"))   return BWAMEM3_TIER_NONE;
-    return -1;
-}
+/* Internal: parse the same strings bwamem3_simd_tier_name returns (bwamem3_parse_tier_name). */
+static int parse_tier_name(const char *name) { return bwamem3_parse_tier_name(name); }
 
 /* Pure helper: returns 1 if host_tier can run a binary built at build_tier.
  * x86 tiers and NEON are orthogonal — a binary built for NEON cannot run on

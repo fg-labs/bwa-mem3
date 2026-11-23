@@ -38,6 +38,7 @@
  *
  * RPE_NEGATIVE_CONTROL=1 shifts the scalar filter's hb by one on the first B2 job, so a working
  * check must report a MISMATCH and exit 1; CI runs it first to prove the comparison still bites. */
+#define RESCUE_PRUNE_TRACE_WIDE 1   // the x86 core records the wider stages it ran
 #include "../src/rescue_prune.h"
 #include "../src/rescue_env.h"
 
@@ -94,7 +95,11 @@ bool same_filter(const rescue_prune_params &a, const rescue_prune_params &b)
 
 struct Stats {
     long jobs = 0, simd = 0, over_cap = 0, repeats = 0, memo_hits = 0, bad = 0, kind[3] = {0, 0, 0}, rel = 0,
-         rel_b2 = 0, rel_simd = 0;
+         rel_b2 = 0, rel_simd = 0, wide = 0, wide_simd = 0;
+    /* Per wide-mode rotation slot, over the first runs of K = 5 jobs that the core ran (memo hits
+     * excluded): jobs, SIMD B2 decisions, the XW_* stages the slot asked for and those that ran. */
+    long wslot_jobs[4] = {0}, wslot_simd[4] = {0};
+    int wslot_mode[4] = {0}, wslot_ran[4] = {0};
     long kjobs[9] = {0}, ksimd[9] = {0};     // exact-matching jobs and SIMD B2 decisions per K (K > 5)
     long rkjobs[9] = {0}, rksimd[9] = {0};   // ... and the same under the relation
 };
@@ -180,6 +185,24 @@ void run_one(const uint8_t *ref, int len1, const uint8_t *q, int len2, const res
     int kind[2] = {-1, -1}, hb[2] = {-1, -1}, he[2] = {-1, -1};
     rescue_prune_view view[2];
     std::vector<uint8_t> ref2, q2;
+#if defined(__AVX2__) && !defined(__aarch64__)
+    /* The jobs rotate over the 128-bit filter, the host's mode of wider stages
+     * (rescue_prune_x86::x86_wide_mode) and the other defaults' 512-bit and 256-bit forms (on a host
+     * without the 512-bit stages those fall back to the 256-bit ones), so one run checks each
+     * against the scalar filter. */
+    using namespace rescue_prune_x86;
+    static const int host_mode = x86_wide_mode(), host512 = x86_wide512_host() ? XW_512 : 0;
+    static const int rot[4] = {0, host_mode,
+                               (XW_ROWS512 | XW_L1_512 | XW_LAYERS512 | XW_ROWS256 | XW_KADANE256) & (host512 | ~XW_512),
+                               (XW_ROWS512 | XW_L1_512 | XW_STAGE512 | XW_ROWS256 | XW_KADANE256) & (host512 | ~XW_512)};
+    static long nwide = 0;
+    const int wslot = (int)(nwide++ & 3), wmode = rot[wslot];
+    x86_wide_mode() = wmode;
+    const bool wide = wmode != 0;
+#else
+    const int wslot = 0, wmode = 0;
+    const bool wide = false;
+#endif
     for (int rep = 0; rep < (twice ? 2 : 1); rep++) {
         const uint8_t *R = ref, *Q = q;
         if (rep == 1) {   // same bytes, other buffers: only the contents can match the memo
@@ -189,6 +212,9 @@ void run_one(const uint8_t *ref, int len1, const uint8_t *q, int len2, const res
             st.repeats++;
         }
         const uint64_t hits0 = rescue_prune_memo_hits();
+#if defined(__AVX2__) && !defined(__aarch64__)
+        x86_wide_ran() = 0;
+#endif
         kind[rep] = rescue_prune_window(R, len1, Q, len2, p, max_hits, &hb[rep], &he[rep], &view[rep]);
         const bool hit = rescue_prune_memo_hits() != hits0;
         st.memo_hits += hit;
@@ -197,6 +223,19 @@ void run_one(const uint8_t *ref, int len1, const uint8_t *q, int len2, const res
         if (rep == 0 && p.relx >= 0) { st.rel++; st.rel_b2 += kind[0] == RESCUE_PRUNE_B2; }
         const bool simd = kind[rep] == RESCUE_PRUNE_B2 && view[rep].bnd16 != nullptr;
         st.simd += simd;
+        st.wide += wide && rep == 0;
+        st.wide_simd += wide && simd;
+        /* Per slot, on first runs the core answered (not the memo) and at K = 5, the only K the
+         * core applies the wider stages at: one slot's B2 decisions must not stand in for another's,
+         * and the stages that ran are the core's record, not the mask the slot asked for. */
+        if (wide && rep == 0 && !hit && p.K == 5) {
+            st.wslot_jobs[wslot]++;
+            st.wslot_simd[wslot] += simd;
+            st.wslot_mode[wslot] = wmode;
+#if defined(__AVX2__) && !defined(__aarch64__)
+            st.wslot_ran[wslot] |= x86_wide_ran();
+#endif
+        }
         if (p.K > 5 && p.K <= 8) {
             long *kj = p.relx < 0 ? st.kjobs : st.rkjobs, *ks = p.relx < 0 ? st.ksimd : st.rksimd;
             kj[p.K] += rep == 0;
@@ -405,10 +444,34 @@ int main(int argc, char **argv)
         return 2;
     }
     printf("eq %s: jobs=%ld repeats=%ld memo_hits=%ld simd_b2=%ld over_comp_cap=%ld full=%ld b1=%ld b2=%ld "
-           "rel=%ld rel_b2=%ld rel_simd_b2=%ld MISMATCHES=%ld\n",
+           "rel=%ld rel_b2=%ld rel_simd_b2=%ld wide=%ld wide_simd_b2=%ld MISMATCHES=%ld\n",
            mode.c_str(), st.jobs, st.repeats, st.memo_hits, st.simd, st.over_cap, st.kind[RESCUE_PRUNE_FULL],
-           st.kind[RESCUE_PRUNE_B1], st.kind[RESCUE_PRUNE_B2], st.rel, st.rel_b2, st.rel_simd, st.bad);
+           st.kind[RESCUE_PRUNE_B1], st.kind[RESCUE_PRUNE_B2], st.rel, st.rel_b2, st.rel_simd, st.wide,
+           st.wide_simd, st.bad);
     if (st.simd == 0) fprintf(stderr, "FAIL: no job took the SIMD filter's B2 path; the run compared nothing\n");
+    /* Three jobs in four ask for wider stages. In a fuzz run, a slot whose K = 5 jobs never reached
+     * B2, or never ran one of the stages it asked for, compared nothing on that path. Dump runs are
+     * exempt: a small dump may send a slot no job that gets that far. */
+    bool wide_dead = false;
+    for (int w = 0; w < 4 && mode == "fuzz"; w++) {
+        if (st.wslot_jobs[w] == 0) continue;
+        if (st.wslot_simd[w] == 0) {
+            fprintf(stderr, "FAIL: %ld K = 5 jobs on wide-mode rotation slot %d and none reached B2 on its first run\n",
+                    st.wslot_jobs[w], w);
+            wide_dead = true;
+        }
+        /* XW_ROWS512 runs step 3 in place of XW_ROWS256, so a slot asking for both runs only the
+         * 512-bit one. */
+        int expect = st.wslot_mode[w];
+#if defined(__AVX2__) && !defined(__aarch64__)
+        if (expect & rescue_prune_x86::XW_ROWS512) expect &= ~rescue_prune_x86::XW_ROWS256;
+#endif
+        if (const int missing = expect & ~st.wslot_ran[w]) {
+            fprintf(stderr, "FAIL: wide-mode rotation slot %d asked for stages 0x%x and never ran 0x%x\n", w,
+                    st.wslot_mode[w], missing);
+            wide_dead = true;
+        }
+    }
     /* Repeats run straight after their job, so a memo that never answers one has stopped working
      * (a correctness no-op, but the repeat checks above would then test nothing). */
     const bool memo_dead = st.repeats > 0 && st.memo_hits == 0;
@@ -446,5 +509,5 @@ int main(int argc, char **argv)
             k_dead = true;
         }
     }
-    return st.bad || st.simd == 0 || memo_dead || rel_dead || k_dead ? 1 : 0;
+    return st.bad || st.simd == 0 || memo_dead || rel_dead || k_dead || wide_dead ? 1 : 0;
 }

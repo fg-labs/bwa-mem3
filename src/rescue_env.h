@@ -58,6 +58,14 @@
  *                                   window, unfiltered, when a sampled count of the job's 5-mer
  *                                   hits puts it above this % of the hit gate (0: filter every
  *                                   job); auto is 80 on x86, 120 on aarch64
+ * BWA3_RESCUE_PRUNE_WIDE      auto  x86 filter stages run wider than 128 bits, a bit mask: 1
+ *                                   hit-row scan at 512 bits, 2 first hit layer at 512 bits, 4
+ *                                   later layers at 512 bits, 16 first layer without gathers, 256
+ *                                   hit-row scan at 256 bits, 512 Kadane scans at 256 bits; 0 the
+ *                                   128-bit filter; the 512-bit bits need AVX-512 VBMI2 at the
+ *                                   avx512bw tier; auto is 768, plus 7 on Intel Sapphire
+ *                                   Rapids and 19 on AMD Zen 4 (the measured models; other
+ *                                   AVX-512 hosts keep 768)
  * BWA3_RESCUE_PRUNE_STATS     0     1 prints the RESCUE_PRUNE and RESCUE_BAND counters and stage
  *                                   times at exit (counted per thread: no shared-counter
  *                                   contention in an instrumented run)

@@ -5,6 +5,7 @@
 #include <stdio.h>          /* for FILE * in bwamem3_print_version_simd */
 #include <stddef.h>         /* for size_t in bwamem3_format_host_floor_error */
 #include <stdint.h>         /* for uint32_t in the x86 CPU identity helpers */
+#include <string.h>         /* for strcmp in bwamem3_parse_tier_name */
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +23,24 @@ enum bwamem3_tier {
     BWAMEM3_TIER_AVX512BW = 5,
     BWAMEM3_TIER_NEON     = 6    /* arm64; not ordered against x86 tiers */
 };
+
+/* A tier name as BWAMEM3_FORCE_TIER spells it: "avx512bw", "avx2", "avx", "sse42" or "sse4.2",
+ * "sse41" or "sse4.1", "neon" or "scalar"; -1 for NULL, empty or any other string. Inline so that
+ * header-only code (rescue_prune_x86.h) reads the variable exactly as bwamem3_simd_init does. */
+static inline int bwamem3_parse_tier_name(const char *name)
+{
+    if (name == NULL || name[0] == '\0') return -1;
+    if (!strcmp(name, "avx512bw")) return BWAMEM3_TIER_AVX512BW;
+    if (!strcmp(name, "avx2"))     return BWAMEM3_TIER_AVX2;
+    if (!strcmp(name, "avx"))      return BWAMEM3_TIER_AVX;
+    if (!strcmp(name, "sse42"))    return BWAMEM3_TIER_SSE42;
+    if (!strcmp(name, "sse4.2"))   return BWAMEM3_TIER_SSE42;
+    if (!strcmp(name, "sse41"))    return BWAMEM3_TIER_SSE41;
+    if (!strcmp(name, "sse4.1"))   return BWAMEM3_TIER_SSE41;
+    if (!strcmp(name, "neon"))     return BWAMEM3_TIER_NEON;
+    if (!strcmp(name, "scalar"))   return BWAMEM3_TIER_NONE;
+    return -1;
+}
 
 /* Initialize the SIMD dispatcher. Idempotent; safe to call multiple times.
  * Must be called before any kernel factory (make_banded_pair_wise_sw,
@@ -152,6 +171,43 @@ int bwa3_amd_family_1ah_model_is_zen5(uint32_t model);
 /* Nonzero iff the identity is AMD Zen 5: AMD vendor, display family 1Ah, and a
  * Zen 5 model. Pure, so it is unit-testable. Defined in lockstep_width.cpp. */
 int bwa3_cpu_is_amd_zen5(int is_amd, uint32_t family, uint32_t model);
+
+/* Nonzero iff the identity is AMD Zen 4: AMD vendor, display family 19h, and a
+ * Zen 4 model (the Linux kernel's Zen generation table, bsp_init_amd: 10h-1Fh,
+ * 60h-AFh; the family's other models are Zen 3, bwa3_cpu_is_zen3). Pure and
+ * inline, so header-only code (rescue_prune_x86.h) can use it. */
+static inline int bwa3_cpu_is_amd_zen4(int is_amd, uint32_t family, uint32_t model)
+{
+    return is_amd && family == 0x19u
+        && ((model >= 0x10u && model <= 0x1fu) || (model >= 0x60u && model <= 0xafu));
+}
+
+/* Nonzero iff the identity is Intel Sapphire Rapids: Intel vendor, display
+ * family 6, model 8Fh. Pure and inline, as bwa3_cpu_is_amd_zen4. */
+static inline int bwa3_cpu_is_intel_sapphire_rapids(int is_intel, uint32_t family, uint32_t model)
+{
+    return is_intel && family == 6u && model == 0x8fu;
+}
+
+/* ---- x86 rescue filter 512-bit stages host default (BWA3_RESCUE_PRUNE_WIDE) ---
+ *
+ * Which 512-bit form of the x86 rescue filter's stages (rescue_prune_x86.h,
+ * x86_wide_mode) a host that can run them takes by default, scoped to the models
+ * the filter was measured on: BWA3_WIDE512_GATHER (hit-row scan, first and later
+ * layers at 512 bits, gathered) on Intel Sapphire Rapids; BWA3_WIDE512_ROWWISE
+ * (hit-row scan and first layer at 512 bits, its entries looked up row by row,
+ * as gathers cost more than they save there) on AMD Zen 4; BWA3_WIDE512_NONE
+ * (the 256-bit stages only) on every other host, Zen 5, Ice Lake, Rocket Lake,
+ * Emerald and Granite Rapids included. BWA3_RESCUE_PRUNE_WIDE overrides it on any
+ * host. Output is identical either way. Pure and inline, as bwa3_cpu_is_amd_zen4. */
+enum { BWA3_WIDE512_NONE = 0, BWA3_WIDE512_ROWWISE = 1, BWA3_WIDE512_GATHER = 2 };
+static inline int bwa3_rescue_prune_wide512_default(int is_amd, int is_intel,
+                                                    uint32_t family, uint32_t model)
+{
+    if (bwa3_cpu_is_intel_sapphire_rapids(is_intel, family, model)) return BWA3_WIDE512_GATHER;
+    if (bwa3_cpu_is_amd_zen4(is_amd, family, model)) return BWA3_WIDE512_ROWWISE;
+    return BWA3_WIDE512_NONE;
+}
 
 /* ---- AVX2 u8 kswv two-row sweep host default ----------------------------------
  *

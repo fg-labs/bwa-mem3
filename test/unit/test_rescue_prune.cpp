@@ -1228,3 +1228,84 @@ TEST_CASE("rescue band: x86 refuses a gap open plus extend past 127, aarch64 doe
 #endif
     }
 }
+
+// The x86 filter's 512-bit stages default on for the models they were measured on only: Intel
+// Sapphire Rapids (gathered) and AMD Zen 4 (row by row); every other model keeps the 256-bit stages.
+// Pure, so it runs on every build.
+TEST_CASE("bwa3_rescue_prune_wide512_default: the 512-bit stages on the measured models only"
+          * doctest::test_suite("unit/pair")) {
+    CHECK(bwa3_rescue_prune_wide512_default(0, 1, 6, 0x8F) == BWA3_WIDE512_GATHER);    // Sapphire Rapids
+    for (uint32_t m : {0x10u, 0x11u, 0x1Fu, 0x61u, 0x75u, 0xA0u, 0xAFu}) {              // Zen 4
+        CAPTURE(m);
+        CHECK(bwa3_rescue_prune_wide512_default(1, 0, 0x19, m) == BWA3_WIDE512_ROWWISE);
+    }
+    for (uint32_t m : {0x01u, 0x21u, 0x50u, 0xB0u}) {   // Zen 3 (no AVX-512) and unlisted models
+        CAPTURE(m);
+        CHECK(bwa3_rescue_prune_wide512_default(1, 0, 0x19, m) == BWA3_WIDE512_NONE);
+    }
+    for (uint32_t m : {0x02u, 0x11u, 0x44u, 0x60u}) {   // Zen 5: not measured
+        CAPTURE(m);
+        CHECK(bwa3_rescue_prune_wide512_default(1, 0, 0x1A, m) == BWA3_WIDE512_NONE);
+    }
+    // Emerald Rapids, Granite Rapids, Ice Lake, Rocket Lake: not measured.
+    for (uint32_t m : {0xCFu, 0xADu, 0xAEu, 0x6Au, 0x6Cu, 0x7Du, 0x7Eu, 0xA7u}) {
+        CAPTURE(m);
+        CHECK(bwa3_rescue_prune_wide512_default(0, 1, 6, m) == BWA3_WIDE512_NONE);
+    }
+    CHECK(bwa3_rescue_prune_wide512_default(1, 0, 6, 0x8F) == BWA3_WIDE512_NONE);      // vendor matters
+    CHECK(bwa3_rescue_prune_wide512_default(0, 1, 0x19, 0x11) == BWA3_WIDE512_NONE);
+}
+
+#if defined(__AVX2__)
+// The x86 filter's 512-bit stages follow BWAMEM3_FORCE_TIER as the dispatcher applies it (a value it
+// ignores leaves the run at avx512bw, and so the stages on), and by default run on the measured
+// models only (bwa3_rescue_prune_wide512_default): gathered on Sapphire Rapids, row by row on Zen 4,
+// and not at all elsewhere; a set BWA3_RESCUE_PRUNE_WIDE decides on any host.
+TEST_CASE("x86 filter: BWAMEM3_FORCE_TIER as the dispatcher reads it, and the per-model wide mask"
+          * doctest::test_suite("unit/pair")) {
+    using namespace rescue_prune_x86;
+    CHECK_FALSE(x86_force_tier_below_512(NULL));
+    CHECK_FALSE(x86_force_tier_below_512(""));
+    CHECK_FALSE(x86_force_tier_below_512("avx512bw"));
+    CHECK_FALSE(x86_force_tier_below_512("bogus"));   // unknown: the dispatcher ignores it
+    CHECK_FALSE(x86_force_tier_below_512("neon"));    // ignored on x86
+    CHECK_FALSE(x86_force_tier_below_512("AVX2"));    // tier names are case-sensitive
+    for (const char *t : {"avx2", "avx", "sse42", "sse4.2", "sse41", "sse4.1", "scalar"}) {
+        CAPTURE(t);
+        CHECK(x86_force_tier_below_512(t));
+        CHECK(bwamem3_parse_tier_name(t) >= 0);
+    }
+    const int gather = XW_ROWS512 | XW_L1_512 | XW_LAYERS512, rowwise = XW_ROWS512 | XW_L1_512 | XW_STAGE512;
+    CHECK(x86_wide512_default_bits(0, 1, 6, 0x8F) == gather);     // Sapphire Rapids (measured)
+    CHECK(x86_wide512_default_bits(1, 0, 0x19, 0x11) == rowwise); // Zen 4 (measured)
+    CHECK(x86_wide512_default_bits(1, 0, 0x1A, 0x02) == 0);       // Zen 5 (not measured)
+    // Emerald and Granite Rapids, Ice Lake, Rocket Lake and others: not measured.
+    for (unsigned m : {0xCFu, 0xADu, 0xAEu, 0x6Au, 0x6Cu, 0x7Du, 0x7Eu, 0xA7u}) {
+        CAPTURE(m);
+        CHECK(x86_wide512_default_bits(0, 1, 6, m) == 0);
+    }
+    const int base = XW_ROWS256 | XW_KADANE256;
+    CHECK(x86_wide_mode_resolve(true, gather, -1) == (base | gather));    // unset: the default
+    CHECK(x86_wide_mode_resolve(true, 0, -1) == base);                    // an unmeasured model
+    CHECK(x86_wide_mode_resolve(false, gather, -1) == base);              // cannot run 512 bits
+    CHECK(x86_wide_mode_resolve(true, 0, base | gather) == (base | gather));    // forced on, unmeasured
+    CHECK(x86_wide_mode_resolve(true, gather, 0) == 0);                   // forced to 128 bits
+    CHECK(x86_wide_mode_resolve(false, 0, base | rowwise) == base);       // 512-bit bits dropped
+    // 16 (layer 1 row by row) only modifies 2 (layer 1 at 512 bits): alone it is dropped, so stats
+    // and the equivalence harness's expected stages do not report a stage that never runs.
+    CHECK(x86_wide_mode_resolve(true, 0, XW_STAGE512) == 0);
+    CHECK(x86_wide_mode_resolve(true, 0, XW_ROWS512 | XW_STAGE512) == XW_ROWS512);
+    CHECK(x86_wide_mode_resolve(true, 0, XW_L1_512 | XW_STAGE512) == (XW_L1_512 | XW_STAGE512));   // 18
+    // The 512-bit stages run only at the avx512bw tier, which needs BW, VL and DQ
+    // (bwamem3_x86_kernel_tier), plus VBMI and VBMI2 for the stages themselves.
+    CHECK(x86_wide512_flags(true, true, true, true, true, NULL));
+    CHECK_FALSE(x86_wide512_flags(true, true, false, true, true, NULL));   // DQ masked: the avx2 tier
+    CHECK(bwamem3_x86_kernel_tier(1, 1, 0, 1, 1, 1, 1) == BWAMEM3_TIER_AVX2);
+    CHECK_FALSE(x86_wide512_flags(false, true, true, true, true, NULL));
+    CHECK_FALSE(x86_wide512_flags(true, false, true, true, true, NULL));
+    CHECK_FALSE(x86_wide512_flags(true, true, true, false, true, NULL));
+    CHECK_FALSE(x86_wide512_flags(true, true, true, true, false, NULL));
+    CHECK_FALSE(x86_wide512_flags(true, true, true, true, true, "avx2"));
+    CHECK(x86_wide512_flags(true, true, true, true, true, "bogus"));       // ignored by the dispatcher
+}
+#endif

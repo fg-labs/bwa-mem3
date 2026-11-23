@@ -239,6 +239,8 @@ struct FilterScratch {
     alignas(16) uint64_t mw[CAP / 64 + 3], hw[CAP / 64 + 3];  // bitsets
     // NEON: per backward step, mw bytes (lane = segment) then hw bytes
     alignas(16) uint8_t MH[kNeonStaging ? (CAP / 64 + 8) * 16 : 16];
+    // x86 512-bit layer 1 (XW_STAGE512): the hit rows' table entries, looked up row by row
+    alignas(64) uint32_t XE[kNeonStaging ? 16 : CAP + 64];
     alignas(16) uint8_t shuf[256][16];   // left-pack shuffles for 8 x u16 lanes
     /* Step 7's components, in diagonal order: the first min(ncomp, COMP_CAP) are stored; ncomp
      * counts all of them. Valid after a B2 return, with the rest of the view. */
