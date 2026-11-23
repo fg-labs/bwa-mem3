@@ -194,19 +194,21 @@ fi
 # --- Long pairs: extensions longer than 128 bases. ---
 # The pairs above are at most 120 bp, so no extension is longer than 128 bases and
 # the certified probe rung never sees a probe band set past FP_TIGHT_MAX (128).
-# These N_LONG pairs have a 271-299 bp read1 with two substituted bases, so the
-# ungapped fast path declines their extensions longer than 128 bases.
+# These N_LONG pairs have a 271-299 bp read1 with two or three substituted bases,
+# so the ungapped fast path declines their extensions longer than 128 bases.
 #
 # In two read1s of five the substitutions split off a 110-129 bp exact end: a
 # seed at the left end (i % 5 == 3) or the right end (i % 5 == 4). That seed is
 # the read's longest, so it is extended and kept, and its 142-189 bp extension
-# through the other end's two substitutions reaches the rung with a probe band:
+# through the other end's three substitutions reaches the rung with a probe band:
 # a right extension for the left-end seeds, a left extension for the right-end
-# ones. The shorter seeds between the substitutions lie on its diagonal and inside
-# its alignment, so the staged extension holds them back and Pass 3 purges them
-# without their being extended. Long probe-band extensions must come from a seed
-# that is kept: a held-back seed Pass 3 purges before its read pauses is never
-# extended.
+# ones. Three, not two: the fast path also certifies an ungapped HIT with one
+# mismatch past its threshold (UngappedX2; two mismatches at default scoring),
+# which would commit these extensions before the rung. The shorter seeds between
+# the substitutions lie on its diagonal and inside its alignment, so the staged
+# extension holds them back and Pass 3 purges them without their being extended.
+# Long probe-band extensions must come from a seed that is kept: a held-back seed
+# Pass 3 purges before its read pauses is never extended.
 #
 # The other three read1s of five carry a 6 bp deletion and two substitutions
 # near the ends. Their long extension gets probe band 0 (no band within -w is
@@ -239,10 +241,12 @@ for ((i = 0; i < N_LONG; i++)); do
         3)
             flip_at "$s"
             flip_at $((s + (LL - s) / 2))
+            flip_at $((s + (LL - s) / 2 + 1))
             ;;
         *)
             flip_at $((LL - 1 - s))
             flip_at $((LL - 1 - s - (LL - s) / 2))
+            flip_at $((LL - 2 - s - (LL - s) / 2))
             ;;
     esac
     w="$mm"
@@ -261,8 +265,9 @@ if [ "$n_long" -ne "$N_LONG" ]; then
 fi
 
 # --- Ungapped-optimal pairs: a band numerator <= 0. ---
-# Each read carries two substitutions two bases apart, e = 0..2 bases from each
-# end, so every extension's ungapped record comes before its last e + 3 bases.
+# Each read carries three adjacent substitutions, e = 0..2 bases from each end, so
+# every extension's ungapped record comes before its last e + 3 bases. Three, not
+# two, so the one-past-threshold HIT certificate (UngappedX2) declines them.
 # At default scoring that makes the band numerator e + 3 - o_min <= 0: tight_band
 # keeps its 0 sentinel and the probe band is the FP_PROBE_BAND_NUM0 marker, which
 # the rung runs at its clip slack. No pair above reaches the rung with the marker
@@ -277,15 +282,19 @@ for ((j = 0; j < N_NUM0; j++)); do
     e=$((j % 3))
     mm="${seq:off:L}"
     flip_at "$e"
+    flip_at $((e + 1))
     flip_at $((e + 2))
     flip_at $((L - 1 - e))
+    flip_at $((L - 2 - e))
     flip_at $((L - 3 - e))
     m1="$mm"
     p2=$((off + G))
     mm="${rcseq:N-p2-L:L}"
     flip_at "$e"
+    flip_at $((e + 1))
     flip_at $((e + 2))
     flip_at $((L - 1 - e))
+    flip_at $((L - 2 - e))
     flip_at $((L - 3 - e))
     m2="$mm"
     [ "${#m1}" -eq "$L" ] && [ "${#m2}" -eq "$L" ] || continue

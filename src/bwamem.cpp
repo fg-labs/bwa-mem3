@@ -8485,6 +8485,7 @@ struct StageCtx {
     mem_cache *mmc;
     int      tid;
     ChainExtWindow &ext_win;  /* per-chain shared reference and query windows */
+    const UngappedX2 *x2;     /* the one-past-threshold HIT certificate's per-call guards */
 #if BWAMEM3_UGP_PROFILE
     int     &numPairsLeft128;
     int     &numPairsLeft16;
@@ -8687,7 +8688,7 @@ static inline void stage_seed_extension(
         //   TIGHT    → save sp.tight_band (--adaptive-band stop; the probe rung reads sp.probe_band).
         //   FALLBACK → use opt->w.
         /* D3 (--meth, PR-4): the ungapped fast path scores with
-         * opt->a/opt->b hardcoded (ungapped_analyze) — it CANNOT
+         * opt->a/opt->b hardcoded (ungapped_analyze_pb_x2) — it CANNOT
          * express the asymmetric OT/OB matrix, so a HIT would
          * mis-penalize every bisulfite conversion (read T at ref C)
          * as a mismatch and commit a wrong a->score. Disable it under
@@ -8696,7 +8697,7 @@ static inline void stage_seed_extension(
         if (!opt->meth_mode && sp.len1 >= sp.len2 && sp.len2 <= FP_N_MAX) {
             tprof[UGP_L_ATTEMPT][tid]++;
             int fp_score, fp_qle, fp_gscore, fp_gtle, fp_band, fp_pband;
-            int fp_st = ungapped_analyze_pb(qs, rs, sp.len2,
+            int fp_st = ungapped_analyze_pb_x2(qs, rs, sp.len2, sp.len1, ctx.x2,
                                             sp.h0, opt->a, opt->b,
                                             fp_o_min, fp_e_min,
                                             fp_x_threshold, opt->w, opt->zdrop,
@@ -9004,7 +9005,7 @@ static inline void stage_seed_extension(
             tprof[UGP_R_ATTEMPT][tid]++;
             int fp_h0 = a->score;  // the real h0 for right ext
             int fp_score, fp_qle, fp_gscore, fp_gtle, fp_band, fp_pband;
-            int fp_st = ungapped_analyze_pb(qs, rs, sp.len2,
+            int fp_st = ungapped_analyze_pb_x2(qs, rs, sp.len2, sp.len1, ctx.x2,
                                             fp_h0, opt->a, opt->b,
                                             fp_o_min, fp_e_min,
                                             fp_x_threshold, opt->w, opt->zdrop,
@@ -9182,7 +9183,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         seqBufLeftRef, seqBufRightRef, seqBufLeftQer, seqBufRightQer,
         leftRefOffset, rightRefOffset, leftQerOffset, rightQerOffset,
         numPairsLeft, numPairsRight,
-        wsize_pair, wsize_buf_ref, wsize_buf_qer, mmc, tid, ext_win
+        wsize_pair, wsize_buf_ref, wsize_buf_qer, mmc, tid, ext_win, nullptr
 #if BWAMEM3_UGP_PROFILE
         , numPairsLeft128, numPairsLeft16, numPairsLeft1
 #endif
@@ -9200,8 +9201,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 
     // Ungapped fast-path threshold, computed once per call from the scoring
     // model: the largest mismatch count X for which an ungapped diagonal is
-    // provably optimal, so ungapped_analyze may return FP_STATUS_HIT and skip
-    // the banded SW entirely.
+    // provably optimal, so ungapped_analyze_pb_x2 may return FP_STATUS_HIT and
+    // skip the banded SW entirely (at X + 1 only when UngappedX2 certifies it).
     //
     // An ungapped walk carrying X mismatches scores X*(a+b) below the all-match
     // diagonal. The cheapest gapped alternative pays at least one gap open plus
@@ -9242,7 +9243,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     // scoring scheme tested, so raising FP_N_MAX does not reopen this.
     //
     // The fast path is disabled entirely under --meth (see the three call sites
-    // below), since ungapped_analyze hardcodes symmetric opt->a/opt->b and
+    // below), since the analyzer hardcodes symmetric opt->a/opt->b and
     // cannot express the asymmetric OT/OB matrix. This bound is not consulted
     // there.
     const int fp_o_min = opt->o_del < opt->o_ins ? opt->o_del : opt->o_ins;
@@ -9251,7 +9252,12 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     // provable, or at -w below 2, where the ladder cannot accept its first rung
     // and would record a->w = 2*opt->w (HIT envelope E1, ungapped_ext.h).
     const int fp_x_threshold = ungapped_x_threshold(opt->a, opt->b, fp_o_min, fp_e_min, opt->w);
-    // (fp_o_min, fp_e_min above are reused directly by ungapped_analyze.)
+    /* One mismatch past fp_x_threshold: the shifted-diagonal HIT certificate's guards
+     * (UngappedX2, ungapped_ext.h); its T is 0 (off) for a scoring outside them. */
+    const UngappedX2 fp_x2 = ungapped_x2_make(opt->a, opt->b, opt->o_del, opt->e_del,
+                                              opt->o_ins, opt->e_ins, fp_x_threshold, opt->zdrop);
+    sctx.x2 = &fp_x2;   /* before the first stage_seed_extension call: NULL is "x2 off" */
+    // (fp_o_min, fp_e_min above are reused directly by ungapped_analyze_pb_x2.)
 
     int srt_size = MAX_SEEDS_PER_READ, fac = FAC;
     uint64_t *srt = (uint64_t *) malloc(srt_size * 8);
@@ -10103,7 +10109,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
             // Skip pairs already analyzed at construction time (a->score
             // was non-(-1) then; UGP_R_ATTEMPT and outcome counters fired
             // there). Without this guard, those pairs would double-count.
-            // !opt->meth_mode: ungapped_analyze hardcodes symmetric opt->a/opt->b
+            // !opt->meth_mode: the analyzer hardcodes symmetric opt->a/opt->b
             // and cannot honor the per-strand asymmetric matrix, so a HIT here
             // would fill a->score / qe / re from symmetric scoring and compact
             // the pair out, bypassing the asymmetric banded SW. The two
@@ -10114,7 +10120,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                 const uint8_t *qs = seqBufRightQer + sp->idq;
                 const uint8_t *rs = seqBufRightRef + sp->idr;
                 int fp_score, fp_qle, fp_gscore, fp_gtle, fp_band, fp_pband;
-                int fp_st = ungapped_analyze_pb(qs, rs, sp->len2, sp->h0,
+                int fp_st = ungapped_analyze_pb_x2(qs, rs, sp->len2, sp->len1, &fp_x2, sp->h0,
                                                  opt->a, opt->b,
                                                  fp_o_min, fp_e_min,
                                                  fp_x_threshold, opt->w, opt->zdrop,

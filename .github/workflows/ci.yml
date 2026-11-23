@@ -2581,10 +2581,14 @@ jobs:
             USE_MIMALLOC=1 \
             EXTRA_CXXFLAGS="$DEBUG_MACRO_EXTRA_CXXFLAGS"
           "$GITHUB_WORKSPACE/bwa-mem3" index /tmp/chr22/chr22.fa
+          # CHR22_EXPECT_X2_XCHECK=1: BWA_MEM3_DEBUG_UNGAPPED_XCHECK rescores every
+          # HIT certified one mismatch past the threshold with ksw_extend2; the
+          # script requires that it rescored at least one on these reads.
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           CHR22_FA=/tmp/chr22/chr22.fa \
           BWA_CHR22_FA=/tmp/chr22/bwa_chr22.fa \
           CHR22_SIM_DIR=/tmp/chr22-sim \
+          CHR22_EXPECT_X2_XCHECK=1 \
           bash test/regression/chr22_parity.sh
           # The chr22 reads rarely reach the chaining / Pass-3 fast paths'
           # fallbacks, so run the fixture built to force them (equal-position

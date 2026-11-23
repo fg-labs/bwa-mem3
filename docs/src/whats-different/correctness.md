@@ -626,6 +626,29 @@ reads changed (29,824, 1,588 and 836,494 lines differed from bwa before), as wel
 defaults. Wall time on 5 M HG00096 pairs was 31.90-32.05 s against 32.07-32.24 s before
 (3 interleaved runs each).
 
+A later change, [#851](https://github.com/fg-labs/bwa-mem3/pull/851), lets the walk also commit a diagonal with one mismatch
+more than `x_threshold` (two at default scoring) when a certificate proves that no gapped path
+ties it: with one gap run at most (the scoring guards rule out two), only the few shifted
+diagonals a gap of cost at most `(x_threshold + 1) * (a + b)` reaches can compete, and each is
+checked against the walk's record. Scorings outside its guards leave it off. The proof is
+written above `UngappedX2` in `src/ungapped_ext.h`. `test/unit/test_ungapped_x2.cpp` checks
+every certified pair against both kernels at the caller's band and two other widths:
+exhaustively over a binary alphabet for queries of up to 7 bases at the default scoring and up
+to 6 under five other scorings, with 0, 1, 2 or 4 target bases past the query; on randomized
+pairs (queries up to 150 bases, longer target tails), scorings and band widths beyond that; and
+on fixed shapes the certificate must decline (an insertion reaching the last column, a dying
+diagonal, an ambiguous target base past the query end, a scoring only the stale seed-row guard
+excludes). By design it changes no output field. Measured scope: SAM minus `@PG` was identical
+to the parent build on an Apple M3 Ultra (arm64, NEON, Apple clang 21.0.0) on chr21 (200 k real
+150 bp pairs and their first reads single-end; wgsim 250 bp and 100 bp, paired and single-end;
+300 1.5-8 kb reads), E. coli and phiX pairs, and `--meth` chr21 and phiX pairs, in both index
+layouts, at `-t 8` and `-t 1`, with `BWA3_EXT_STAGED=0`, `--keep-contained-ext` and
+`--compat=bwa-mem2`, with `-a` on the chr21 pairs and long reads, and, on the chr21 pairs, the
+100 bp pairs, the long reads and phiX, at `-B 2`, `-A 2 -B 5 -O 7 -E 2`, `-O 3,9 -E 1,3`,
+`-w 3`, `-w 1`, `-d 15`, `-k 15` and `-c 2000`; and on the 5 M-pair HG00096 WGS slice (hg38,
+`-t 16`, clang 19.1.7) on AWS Graviton 4 (NEON), AMD Zen 4 and Intel Sapphire Rapids (AVX2 and
+AVX-512BW).
+
 ## `--meth` mate rescued off a reverse-strand anchor took the other strand (PR #553)
 
 Mate rescue searches for the missing mate in a window next to its anchor. The window lies on one
