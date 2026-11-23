@@ -1475,9 +1475,18 @@ jobs:
             fi
             echo "::group::kernel suites at the $tier tier"
             BWAMEM3_FORCE_TIER="$tier" ./test/bwa_mem3_tests_unit -ts=unit/kswv,unit/ksw_global2,unit/cigar
-            BWAMEM3_FORCE_TIER="$tier" ./test/bwa_mem3_tests_unit -tc='8-bit extension z-drop gates*'
+            # BWA3_BSW_SMALL_NARROW=0: on AMD family 0x19 (Zen 4) the AVX-512BW
+            # factory otherwise sends the case's 1- and 64-pair calls to the AVX2
+            # kernel; pinned off, every call runs the forced tier's own kernel.
+            BWAMEM3_FORCE_TIER="$tier" BWA3_BSW_SMALL_NARROW=0 ./test/bwa_mem3_tests_unit -tc='8-bit extension z-drop gates*'
             echo "::endgroup::"
           done
+          # And once with the small-call routing forced on, the route those calls take on Zen 4.
+          BWAMEM3_FORCE_TIER=avx512bw BWA3_BSW_SMALL_NARROW=1 ./test/bwa_mem3_tests_unit -tc='8-bit extension z-drop gates*'
+          # The small-call routing on the real kernels (the AVX-512BW kernel around the AVX2 one
+          # against the AVX-512BW kernel alone), with the avx512bw tier required by name.
+          BWA_REQUIRE_COMPACTION_TIER=avx512bw bash test/run_unit_shards.sh ./test/bwa_mem3_tests_unit \
+            -tc='BswSmallNarrow: the AVX-512BW kernel*'
           # The lane-compaction equivalence tests and the signed score domain
           # call the avx512bw entry points directly. Require that tier by name:
           # BWA_REQUIRE_COMPACTION_TIER=avx512bw and BWA_REQUIRE_SIGNED8=1 turn a
@@ -2061,6 +2070,22 @@ jobs:
           CHR22_FA=/tmp/chr22/chr22.fa \
           CHR22_SIM_DIR=/tmp/chr22-sim \
           bash test/regression/bwtseed_lockstep_driver_identity.sh
+
+      - name: Small extension calls on AVX2 == all on AVX-512BW (BWA3_BSW_SMALL_NARROW=0 vs 1, phix)
+        # The routing's default is per CPU (on for AMD family 0x19 only), so
+        # both values are forced here, for 8-bit and 16-bit calls. Needs the
+        # avx512bw tier: on a runner without it the script checks the knob is
+        # inert and reports the forced legs SKIP:. A runner whose CPU has
+        # AVX-512BW, VL and DQ (the dispatcher's rule) requires the tier, so a
+        # dispatcher that fails to pick it there fails the step instead.
+        run: |
+          if grep -qw avx512bw /proc/cpuinfo && grep -qw avx512vl /proc/cpuinfo && grep -qw avx512dq /proc/cpuinfo; then
+            export BSW_NARROW_REQUIRE_TIER=avx512bw
+          fi
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          BSW_NARROW_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          BSW_NARROW_WORK_DIR=/tmp/bsw-small-narrow \
+          bash test/regression/bsw_small_narrow_identity.sh
 
       - name: Flat chaining index matches the kbtree replay (chr22)
         run: |
