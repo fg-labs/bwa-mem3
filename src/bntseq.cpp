@@ -564,7 +564,9 @@ void bns_build_pos2rid(bntseq_t *bns)
 	if (bns == NULL || bns->pos2rid_bucket != NULL) return; // NULL or already built
 	if (bns->l_pac <= 0 || bns->n_seqs <= 0) return;        // leave NULL: fall back to binary search
 	n_buckets = (bns->l_pac >> BNS_POS2RID_SHIFT) + 1;
-	bns->pos2rid_bucket = (int32_t*)calloc((size_t)n_buckets + 1 + (size_t)bns->n_seqs, sizeof(int32_t));
+	// Bucket entries, name lengths, then (8-byte aligned) the contig-offset copy.
+	bns->pos2rid_bucket = (int32_t*)calloc((size_t)bns_rid_off_index(bns->l_pac, bns->n_seqs)
+	                                       + 2 * ((size_t)bns->n_seqs + 1), sizeof(int32_t));
 	if (bns->pos2rid_bucket == NULL) return;                // OOM: fall back to binary search
 	rid = 0;
 	for (b = 0; b <= n_buckets; ++b) { // <=: fill the trailing bracket entry too
@@ -573,12 +575,17 @@ void bns_build_pos2rid(bntseq_t *bns)
 		bns->pos2rid_bucket[b] = rid;
 	}
 	{ // the name lengths, after the bucket table (bns_name_len)
-		int32_t *name_len = bns->pos2rid_bucket + n_buckets + 1;
+		int32_t *name_len = bns->pos2rid_bucket + bns_name_len_index(bns->l_pac);
 		for (rid = 0; rid < bns->n_seqs; ++rid) {
 			const char *name = bns->anns[rid].name; // NULL only in table-only test fakes
 			const size_t l = name != NULL ? strlen(name) : (size_t)INT32_MAX + 1;
 			name_len[rid] = l <= (size_t)INT32_MAX ? (int32_t)l : -1; // -1: measure at the call
 		}
+	}
+	{ // anns[].offset packed into one array (bns_rid_off), closed by a sentinel above every position
+		int64_t *off = (int64_t *)(bns->pos2rid_bucket + bns_rid_off_index(bns->l_pac, bns->n_seqs));
+		for (rid = 0; rid < bns->n_seqs; ++rid) off[rid] = bns->anns[rid].offset;
+		off[bns->n_seqs] = INT64_MAX;
 	}
 }
 
@@ -618,10 +625,15 @@ int bns_pos2rid(const bntseq_t *bns, int64_t pos_f)
 		// Searching rather than scanning keeps a reference packed with many
 		// sub-bucket-width contigs (panels, transcriptomes) logarithmic in the
 		// bucket's contig count instead of linear in it.
+		// The offsets come from bns_rid_off (anns[].offset packed, so a search
+		// touches a line or two rather than one 40-byte bntann1_t per probe),
+		// and each step selects rather than branches on the comparison.
+		const int64_t *off = bns_rid_off(bns);
 		while (lo < hi) {
 			int mid = lo + ((hi - lo + 1) >> 1); // round up: mid > lo, so this terminates
-			if (bns->anns[mid].offset <= pos_f) lo = mid;
-			else hi = mid - 1;
+			const int le = off[mid] <= pos_f;
+			lo = le ? mid : lo;
+			hi = le ? hi : mid - 1;
 		}
 		return lo;
 	}
@@ -672,6 +684,17 @@ int bns_intv2rid(const bntseq_t *bns, int64_t rb, int64_t re)
 		}
 	}
 	rid_b = bns_pos2rid(bns, dpos_b);
+	/* With the table built, rid_e == rid_b exactly when dpos_e lies in rid_b
+	 * (bns_pos_in_rid's test, on the packed offsets, whose sentinel stands in
+	 * for "rid_b is the last contig"; written out here because a shared helper
+	 * changed this function's code), so the end costs two offset reads
+	 * instead of a second lookup. rid_b < 0 (dpos_b >= l_pac) or dpos_e < 0
+	 * (an end past 2 * l_pac) take the two-lookup form. */
+	if (bns->pos2rid_bucket != NULL && rid_b >= 0 && dpos_e >= 0) {
+		const int64_t *off = bns_rid_off(bns);
+		const int in = (dpos_e < bns->l_pac) & (rid_b == 0 || off[rid_b] <= dpos_e) & (dpos_e < off[rid_b + 1]);
+		return in ? rid_b : -1;
+	}
 	rid_e = bns_pos2rid(bns, dpos_e);
 	return rid_b == rid_e? rid_b : -1;
 }

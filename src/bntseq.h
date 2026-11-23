@@ -74,7 +74,13 @@ typedef struct {
 	 * pos2rid_bucket[p >> BNS_POS2RID_SHIFT] holds the largest rid whose
 	 * anns[rid].offset <= (bucket start); that entry and the next one bracket
 	 * the exact rid, which bns_pos2rid resolves with a binary search over the
-	 * bracket.
+	 * bracket. The same allocation (bns_build_pos2rid) then holds, after the
+	 * n_buckets + 1 bucket entries, the n_seqs contig-name lengths
+	 * (bns_name_len_index, bns_name_len) and, 8-byte aligned, a packed copy of
+	 * anns[].offset closed by INT64_MAX (bns_rid_off_index, bns_rid_off). The
+	 * field keeps the bucket table's name and type: it is the one pointer the
+	 * detach and free paths below handle, and the other two regions are only
+	 * ever reached through those helpers, never by indexing it directly.
 	 *
 	 * Derived from anns[].offset and NOT serialized. Both ends uphold that:
 	 * every writer that copies this struct wholesale detaches the pointer
@@ -178,15 +184,34 @@ extern "C" {
 	 * transparently falls back to the exact binary search). */
 	void bns_build_pos2rid(bntseq_t *bns);
 	int bns_cnt_ambi(const bntseq_t *bns, int64_t pos_f, int len, int *ref_id);
+	/* Where bns_build_pos2rid's allocation keeps the contig-name lengths, in
+	 * int32 units from pos2rid_bucket: after the n_buckets + 1 bucket entries. */
+	static inline size_t bns_name_len_index(int64_t l_pac)
+	{
+		return (size_t)(l_pac >> BNS_POS2RID_SHIFT) + 2;
+	}
 	/* strlen(bns->anns[rid].name), read from the copy bns_build_pos2rid keeps
 	 * after its bucket table; measured here when that table was not built. */
 	static inline size_t bns_name_len(const bntseq_t *bns, int rid)
 	{
 		if (bns->pos2rid_bucket != NULL) {
-			const int32_t l = bns->pos2rid_bucket[(bns->l_pac >> BNS_POS2RID_SHIFT) + 2 + rid];
+			const int32_t l = bns->pos2rid_bucket[bns_name_len_index(bns->l_pac) + (size_t)rid];
 			if (l >= 0) return (size_t)l;
 		}
 		return strlen(bns->anns[rid].name);
+	}
+	/* Where bns_build_pos2rid's allocation keeps its copy of anns[].offset, in
+	 * int32 units from pos2rid_bucket: after the n_buckets + 1 bucket entries and
+	 * the n_seqs name lengths, rounded up to 8 bytes. */
+	static inline size_t bns_rid_off_index(int64_t l_pac, int32_t n_seqs)
+	{
+		return (bns_name_len_index(l_pac) + (size_t)n_seqs + 1) & ~(size_t)1;
+	}
+	/* anns[rid].offset for rid in [0, n_seqs), packed into one array, and
+	 * INT64_MAX at n_seqs. Requires a built table. */
+	static inline const int64_t *bns_rid_off(const bntseq_t *bns)
+	{
+		return (const int64_t *)(bns->pos2rid_bucket + bns_rid_off_index(bns->l_pac, bns->n_seqs));
 	}
 	/* Iterate over the bns->ambs intervals overlapping [pos_f, pos_f + len),
 	 * in sorted (offset) order. `fn` receives the half-open interval
@@ -271,7 +296,8 @@ static inline int64_t bns_depos(const bntseq_t *bns, int64_t pos, int *is_rev)
  * pos_f, and rid is the last contig or the next one starts after pos_f. Uses
  * anns[rid + 1].offset rather than offset + len so it stays exact whatever the
  * gap between contigs. Requires 0 <= rid < n_seqs and 0 <= pos_f (bns_depos
- * of any position in [0, 2 * l_pac) is). */
+ * of any position in [0, 2 * l_pac) is). bns_intv2rid repeats this test on the
+ * packed offsets (bns_rid_off) inline: a change here must be made there too. */
 static inline int bns_pos_in_rid(const bntseq_t *bns, int64_t pos_f, int rid)
 {
 	return pos_f < bns->l_pac && (rid == 0 || bns->anns[rid].offset <= pos_f) &&

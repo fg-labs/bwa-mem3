@@ -197,6 +197,22 @@ TEST_CASE("bns_build_pos2rid: is idempotent") {
     CHECK(fake.bns.pos2rid_bucket == first); // second call must not reallocate
 }
 
+TEST_CASE("bns_build_pos2rid: packs the contig offsets after the name lengths"
+          * doctest::test_suite("unit/bns_pos2rid")) {
+    // Odd and even n_seqs, so both roundings of bns_rid_off_index are exercised.
+    for (int n : {1, 2, 7, 64}) {
+        FakeBns fake(uniform_contigs(n, kBucketWidth / 3 + 5));
+        bns_build_pos2rid(&fake.bns);
+        REQUIRE(fake.bns.pos2rid_bucket != NULL);
+        const int64_t *off = bns_rid_off(&fake.bns);
+        CHECK(((uintptr_t)off & 7) == 0);
+        CHECK((const int32_t *)off >= fake.bns.pos2rid_bucket
+              + (fake.bns.l_pac >> BNS_POS2RID_SHIFT) + 2 + n); // past the name lengths
+        for (int i = 0; i < n; ++i) CHECK(off[i] == fake.anns[i].offset);
+        CHECK(off[n] == INT64_MAX);
+    }
+}
+
 // --- bns_intv2rid --------------------------------------------------------
 //
 // bns_intv2rid maps a packed interval [rb, re) to the single contig covering
