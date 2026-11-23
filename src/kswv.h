@@ -555,8 +555,9 @@ private:
 				   int phase);
 
 	/* Templated u8 kernel body; see kswv_neon_u8_impl. RowPair sweeps two
-	 * target rows per column (FScan bodies only; BWA3_RESCUE_ROWPAIR). */
-	template<bool HasFreed, bool Cpg, bool FScan, bool Sgn, bool RowPair>
+	 * target rows per column (FScan bodies only; BWA3_RESCUE_ROWPAIR). AddC:
+	 * the additive-code freed-cell body, as in kswv_neon_u8_impl. */
+	template<bool HasFreed, bool Cpg, bool AddC, bool FScan, bool Sgn, bool RowPair>
 	KSWV_KERNEL_ALIGN
 	int kswv512_u8_impl(uint8_t seq1SoA[],
 				   uint8_t seq2SoA[],
@@ -713,9 +714,9 @@ private:
 	 * byte r (0-4) is recoded once per row to addc_row[r] (0-7); a cell then
 	 * scores addc_tbl[addc_row[r] + s2] for every query byte s2 the wrapper
 	 * writes (0-3, AMBQ = 8), which equals the XOR table plus the freed-cell
-	 * override. The NEON and AVX2 u8 kernels use it; the AVX-512BW u8 kernel
-	 * keeps the blend (see kswv512_u8). addc false: no code exists and the
-	 * kernel keeps the blend.
+	 * override. The NEON and AVX2 u8 kernels use it, and the AVX-512BW u8
+	 * kernel where BWA3_RESCUE_ADDC512 says so (by default on AMD only; see
+	 * kswv512_u8). addc false: no code exists and the kernel keeps the blend.
 	 * After cpg, so every earlier member keeps its offset. */
 	bool addc = false;
 	uint8_t addc_row[16] = {0};

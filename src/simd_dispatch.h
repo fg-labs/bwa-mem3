@@ -238,6 +238,27 @@ void bwa3_kswv_set_ref_len(int64_t l_pac);
  * (rescue_env_toggle, in kswv.cpp's rescue_rowpair_avx2_enabled). */
 int bwa3_kswv_avx2_rowpair_host_default(void);
 
+#if defined(__x86_64__) || defined(__i386__)
+/* ---- AVX-512BW u8 kswv --meth additive code host default ----------------------
+ *
+ * The AVX-512BW u8 rescue kernel's additive-code cell for --meth matrices
+ * (BWA3_RESCUE_ADDC512; kswv_freed_add_code) is a measured win on AMD Zen 4 and a
+ * loss on Intel Sapphire Rapids (figures with BWA3_RESCUE_ADDC512 in performance.md),
+ * so it defaults on for AMD only. Output is
+ * identical either way; only the time differs. NEON and AVX2 always use it. */
+
+/* The host default: nonzero iff the vendor is AMD. Pure, so it is unit-testable. */
+int bwa3_kswv_avx512_addc_default(int is_amd);
+
+/* The setting for one call: BWA3_RESCUE_ADDC512 when it is exactly "0" or "1",
+ * else host_default (unset, empty, or any other value, which the caller reports:
+ * bwa3_env_pin01_parse). Pure, so it is unit-testable. */
+int bwa3_kswv_avx512_addc_resolve(const char *env, int host_default);
+
+/* bwa3_kswv_avx512_addc_default for this host, resolved once. */
+int bwa3_kswv_avx512_addc_host_default(void);
+#endif
+
 /* ---- AVX-512BW extension small-call routing (BswSmallNarrow) -----------------
  *
  * On a host that runs each 512-bit operation as two 256-bit halves, the AVX-512BW

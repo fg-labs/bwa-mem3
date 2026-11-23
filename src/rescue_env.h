@@ -98,6 +98,11 @@
  *                                   BWA3_RESCUE_KSWV_NARROW) unset is a per-CPU default instead: on
  *                                   for AMD, and on Intel only for a reference of at least 100 Mbp;
  *                                   a set value forces it there too (0: one row)
+ * BWA3_RESCUE_ADDC512         auto  AVX-512BW u8 kswv: score a --meth matrix with the additive
+ *                                   code (one add and one lookup per cell) instead of the xor
+ *                                   lookup plus the freed-cell compare and blend; auto is on for
+ *                                   AMD only, off on Intel (0 or 1 forces it; NEON and AVX2
+ *                                   always use the code)
  * BWA3_RESCUE_LAZYQE          1     NEON kswv two-row sweep: recover the query end after the row
  *                                   instead of inline
  * BWA3_RESCUE_SCORE2_BITS     1     u8 kswv score2/te2 scan: visit only each lane's rows at or above

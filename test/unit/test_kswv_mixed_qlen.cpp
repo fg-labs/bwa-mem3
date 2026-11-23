@@ -468,9 +468,9 @@ TEST_CASE("kswv::getScores8 matches scalar on mixed-length --meth batches"
 // The NEON and AVX2 u8 kernels score every --meth 5-code matrix through the
 // additive code (kswv_freed_add_code: one add and one lookup per cell, no
 // freed-cell blend), so the --meth cases above run that body there; the
-// AVX-512BW u8 kernel keeps the blend. A freed cell no --meth mode makes (ref T
-// x read C) has no additive code; it keeps the blend, and must still match
-// scalar.
+// AVX-512BW u8 kernel does where BWA3_RESCUE_ADDC512 says so (the next case runs
+// it both ways). A freed cell no --meth mode makes (ref T x read C) has no
+// additive code; it keeps the blend, and must still match scalar.
 TEST_CASE("kswv: --meth matrices take the additive-code u8 body; others keep the blend"
           * doctest::test_suite("unit/kswv")) {
     if (!batched_kswv_available()) {
@@ -503,6 +503,30 @@ TEST_CASE("kswv: --meth matrices take the additive-code u8 body; others keep the
         std::mt19937 rng(static_cast<unsigned>(seed));
         auto pairs = mixed_len_batch(rng, 129, 143, 151);
         compare_batch(seed, pairs, mat, mat.data(), false, 151);
+    }
+}
+
+// The AVX-512BW u8 kernel takes the additive code only where BWA3_RESCUE_ADDC512
+// says so, by default on AMD only, so the --meth cases above run one of its two
+// bodies, depending on the host. Run both against scalar on any AVX-512BW host.
+TEST_CASE("kswv --meth u8 at AVX-512BW: BWA3_RESCUE_ADDC512 off and on match scalar"
+          * doctest::test_suite("unit/kswv")) {
+    bwamem3_simd_init();
+    if (bwamem3_simd_tier() != BWAMEM3_TIER_AVX512BW) {
+        MESSAGE("skipped: BWA3_RESCUE_ADDC512 reaches the AVX-512BW u8 kernel only");
+        return;
+    }
+    const int modes[] = {MEM_METH_SCORING_GENOMIC, MEM_METH_SCORING_NEUTRAL,
+                         MEM_METH_SCORING_COLLAPSED};
+    for (const char *addc : {"0", "1"}) {
+        ScopedEnv ac("BWA3_RESCUE_ADDC512", addc);
+        for (int scoring : modes)
+            for (bool ot : {true, false})
+                for (uint64_t seed = 1; seed <= 4; ++seed) {
+                    CAPTURE(addc);
+                    check_meth_batch_matches_scalar(seed, 129, 143, 151, scoring, ot);
+                    check_meth_batch_matches_scalar(seed, 129, 75, 151, scoring, ot);
+                }
     }
 }
 

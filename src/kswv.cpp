@@ -35,7 +35,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "limits.h"
 #include "utils.h"  /* xassert: release-active invariant guard */
 #include "rescue_env.h"
-#include "simd_dispatch.h"  /* bwa3_kswv_avx2_rowpair_*: the AVX2 two-row sweep's host default */
+#include "simd_dispatch.h"  /* bwa3_kswv_avx2_rowpair_*, bwa3_kswv_avx512_addc_*: per-CPU kswv defaults */
 #include <mutex>
 extern int bwa_verbose;   /* declared in bwa.h; the -v 3 line of rescue_rowpair_avx2_enabled */
 
@@ -258,6 +258,12 @@ static inline void kswv_dummy_lane_bytes(uint8_t *out, int width, int nreal)
 // -----------------------------------------------------------------------------------
 #if __AVX512BW__
 
+/* The u8 cell's table index: s1 ^ s2 (xor code), or under AddC the saturating
+ * sum of the row's additive code and s2 (see kswv512_addc_recode). Reads the
+ * enclosing kernel's AddC template parameter. */
+#define KSWV_X86_U8_IDX512(S1, S2) \
+    (AddC ? _mm512_adds_epu8((S1), (S2)) : _mm512_xor_si512((S1), (S2)))
+
 /* BND is the boundary mask: bit 7 set in the reference base (rows past len1) or
  * the query base (columns past this lane's quantum) marks a padding cell whose
  * diagonal term must be zeroed. Callers pass the hoisted per-row
@@ -267,7 +273,7 @@ static inline void kswv_dummy_lane_bytes(uint8_t *out, int width, int nreal)
                            NEED_DUMMY)                                  \
     {                                                                   \
         __m512i sbt11, xor11;                                           \
-        xor11 = _mm512_xor_si512(s1, s2);                               \
+        xor11 = KSWV_X86_U8_IDX512(s1, s2);                             \
         sbt11 = _mm512_shuffle_epi8(permSft512, xor11);                 \
         /* Query-pad test; provably unselectable below jdummy, so the   \
          * cmp+blend pair is elided there. See the jdummy derivation in \
@@ -276,7 +282,7 @@ static inline void kswv_dummy_lane_bytes(uint8_t *out, int width, int nreal)
             __mmask64 cmpq = _mm512_cmpeq_epu8_mask(s2, qpad512);       \
             sbt11 = _mm512_mask_blend_epi8(cmpq, sbt11, sft512);        \
         }                                                               \
-        if (HasFreed) {                                                 \
+        if (HasFreed && !AddC) {                                        \
             /* One compare + one blend against the per-row active_frread512   \
              * target (built once per row); FREED_INACTIVE8 lanes never match \
              * any s2 value. Fewer ops than the two-blend form and, unlike the\
@@ -367,11 +373,11 @@ static inline void kswv_dummy_lane_bytes(uint8_t *out, int width, int nreal)
         if ((PADC) && Sgn) {                                            \
             m11 = (h00);                                                \
         } else {                                                        \
-        __m512i sbt11 = _mm512_shuffle_epi8(Sgn ? permS512 : permSft512, _mm512_xor_si512(s1, s2)); \
+        __m512i sbt11 = _mm512_shuffle_epi8(Sgn ? permS512 : permSft512, KSWV_X86_U8_IDX512(s1, s2)); \
         if (NEED_DUMMY)                                                 \
             sbt11 = _mm512_mask_blend_epi8(_mm512_cmpeq_epu8_mask(s2, qpad512), \
                                            sbt11, Sgn ? zero512 : sft512); \
-        if (HasFreed)                                                   \
+        if (HasFreed && !AddC)                                          \
             sbt11 = _mm512_mask_blend_epi8(                             \
                 _mm512_cmpeq_epi8_mask(s2, act), sbt11, freedval512);   \
         if (Sgn) {                                                      \
@@ -857,6 +863,32 @@ static bool rescue_rowpair_avx2_enabled()
     });
     return on;
 }
+/* BWA3_RESCUE_ADDC512: whether the AVX-512BW u8 kernel scores a --meth matrix through the
+ * additive code (kswv512_u8; kswv_freed_add_code) instead of the xor lookup plus the freed-cell
+ * compare and blend. Set, it decides (1 on, 0 off, on any host); unset, the host default, on for
+ * AMD only (bwa3_kswv_avx512_addc_host_default; clang 19.1.7, --meth pairs at -t 16, CPU: Zen 4
+ * -2.3% on chr21 EM-seq and -2.9% on a 5M-pair EM-seq hg38 slice, Sapphire Rapids +2.3% and +0.9%;
+ * see BWA3_RESCUE_ADDC512 in performance.md). The NEON and AVX2 u8 kernels always use the code. Read on every call, as
+ * rescue_rowpair_avx2_enabled is, so a test can flip it; the choice and its source are logged
+ * once at -v 3. */
+#if defined(__AVX512BW__)
+static bool rescue_addc512_enabled()
+{
+    const char *e = rescue_env_raw("BWA3_RESCUE_ADDC512");
+    const bool on = bwa3_kswv_avx512_addc_resolve(e, bwa3_kswv_avx512_addc_host_default()) != 0;
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+        const int pin = bwa3_env_pin01_parse(e);
+        if (pin == -2)
+            fprintf(stderr, "WARNING: BWA3_RESCUE_ADDC512='%s' is not 0 or 1; ignoring it and keeping the host "
+                            "default (%s)\n", e, on ? "on" : "off");
+        if (bwa_verbose >= 3)
+            fprintf(stderr, "[M::kswv512_u8] AVX-512BW u8 --meth additive code: %s (%s)\n", on ? "on" : "off",
+                    pin >= 0 ? "BWA3_RESCUE_ADDC512" : "host default: on for AMD only");
+    });
+    return on;
+}
+#endif
 /* BWA3_RESCUE_QE_REVSCAN and BWA3_RESCUE_PADCOLS (default ON): the lazy query-end
  * rescan's backward order and the all-pad query columns. QE_REVSCAN is read by the
  * NEON kernels, the AVX-512BW u8 kernel and both AVX2 kernels (avx2_lazy_qe);
@@ -4815,6 +4847,14 @@ static inline __m512i kswv512_cpg_decode_16(__m512i s1)
     return _mm512_mask_sub_epi16(s1, lab, s1, _mm512_set1_epi16(4));
 }
 
+/* AddC (see kswv_freed_add_code): a reference row to its additive codes, once per
+ * row; the 0xFF row pad is kept as it is. The pad rules are avx2_addc_recode's. */
+static inline __m512i kswv512_addc_recode(__m512i s1, __m512i addc_row512)
+{
+    return _mm512_mask_blend_epi8(_mm512_movepi8_mask(s1),
+                                  _mm512_shuffle_epi8(addc_row512, s1), s1);
+}
+
 static inline __m512i kswv512_freed_target8(__m512i s1, int8_t fr_ref, int8_t fr_read,
                                             int8_t fr_ref2, int8_t fr_read2)
 {
@@ -5029,33 +5069,37 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
     const bool sgn = kswv_u8_signed_ok(fscan, this->o_ins, this->e_ins);   // as on AVX2
     /* The two-row sweep is an FScan body only; the original cell keeps one row. */
     const bool pair = fscan && rescue_rowpair_enabled();
-#define KSWV512_U8_DISPATCH(HF, CG, FS, SG, RP)                                 \
-    kswv512_u8_impl<HF, CG, FS, SG, RP>(seq1SoA, seq2SoA, nrow, ncol, p, aln,   \
-                                        po_ind, tid, numPairs, phase)
-#define KSWV512_U8_DISPATCH_FS(HF, CG, SG)                                      \
-    (pair ? KSWV512_U8_DISPATCH(HF, CG, true, SG, true)                         \
-          : KSWV512_U8_DISPATCH(HF, CG, true, SG, false))
-    /* Cpg (--meth-context cpg) is a HasFreed arm only. A --meth matrix keeps the
-     * xor lookup plus the freed-cell compare and blend here: the additive code
-     * the NEON and AVX2 u8 kernels use (kswv_freed_add_code) measured slower in
-     * this kernel on Sapphire Rapids (faster on Zen 4), though each cell has
-     * fewer instructions. */
+#define KSWV512_U8_DISPATCH(HF, CG, AC, FS, SG, RP)                             \
+    kswv512_u8_impl<HF, CG, AC, FS, SG, RP>(seq1SoA, seq2SoA, nrow, ncol, p,    \
+                                            aln, po_ind, tid, numPairs, phase)
+#define KSWV512_U8_DISPATCH_FS(HF, CG, AC, SG)                                  \
+    (pair ? KSWV512_U8_DISPATCH(HF, CG, AC, true, SG, true)                     \
+          : KSWV512_U8_DISPATCH(HF, CG, AC, true, SG, false))
+    /* Cpg (--meth-context cpg) is a HasFreed arm only, and keeps the blend:
+     * its seven reference codes have no additive code. */
     if (has_freed && cpg)
-        return sgn ? KSWV512_U8_DISPATCH_FS(true, true, true)
-             : fscan ? KSWV512_U8_DISPATCH_FS(true, true, false)
-             : KSWV512_U8_DISPATCH(true, true, false, false, false);
+        return sgn ? KSWV512_U8_DISPATCH_FS(true, true, false, true)
+             : fscan ? KSWV512_U8_DISPATCH_FS(true, true, false, false)
+             : KSWV512_U8_DISPATCH(true, true, false, false, false, false);
+    /* AddC: one add and one lookup per cell instead of the xor lookup plus the
+     * freed-cell compare and blend (see kswv_freed_add_code), where
+     * rescue_addc512_enabled says so: by default on AMD only. */
+    if (has_freed && addc && rescue_addc512_enabled())
+        return sgn ? KSWV512_U8_DISPATCH_FS(true, false, true, true)
+             : fscan ? KSWV512_U8_DISPATCH_FS(true, false, true, false)
+             : KSWV512_U8_DISPATCH(true, false, true, false, false, false);
     if (has_freed)
-        return sgn ? KSWV512_U8_DISPATCH_FS(true, false, true)
-             : fscan ? KSWV512_U8_DISPATCH_FS(true, false, false)
-             : KSWV512_U8_DISPATCH(true, false, false, false, false);
-    return sgn ? KSWV512_U8_DISPATCH_FS(false, false, true)
-         : fscan ? KSWV512_U8_DISPATCH_FS(false, false, false)
-         : KSWV512_U8_DISPATCH(false, false, false, false, false);
+        return sgn ? KSWV512_U8_DISPATCH_FS(true, false, false, true)
+             : fscan ? KSWV512_U8_DISPATCH_FS(true, false, false, false)
+             : KSWV512_U8_DISPATCH(true, false, false, false, false, false);
+    return sgn ? KSWV512_U8_DISPATCH_FS(false, false, false, true)
+         : fscan ? KSWV512_U8_DISPATCH_FS(false, false, false, false)
+         : KSWV512_U8_DISPATCH(false, false, false, false, false, false);
 #undef KSWV512_U8_DISPATCH_FS
 #undef KSWV512_U8_DISPATCH
 }
 
-template<bool HasFreed, bool Cpg, bool FScan, bool Sgn, bool RowPair>
+template<bool HasFreed, bool Cpg, bool AddC, bool FScan, bool Sgn, bool RowPair>
 int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
                      int16_t nrow,
@@ -5100,6 +5144,11 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
     temp[4] = temp[5] = temp[6] = temp[7] =  this->w_ambig;    // 3. beyond boundary
     temp[8] = temp[9] = temp[10] = temp[11] = this->w_ambig;   // 4. 0 - sse2 region
     temp[12] = this->w_ambig;                                  // 5. ambig
+    /* AddC: the additive code's table, indexed by addc_row[s1] + s2 (see
+     * kswv512_addc_recode); it holds fr_val in the freed cells, so no
+     * per-cell blend runs. */
+    if (AddC)
+        for (int i = 0; i < 16; i++) temp[i] = this->addc_tbl[i];
 
     for (int i=0; i<16; i++) // for shuffle_epi8
         temp[i] += shift;
@@ -5118,6 +5167,10 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
     static_assert(!Sgn || FScan, "the signed-domain body is an FScan body");
     const __m512i permS512 = _mm512_sub_epi8(permSft512, sft512);
     (void) permS512;
+    /* AddC: the per-row reference recode (kswv512_addc_recode). */
+    const __m512i addc_row512 = _mm512_broadcast_i32x4(
+        _mm_loadu_si128((const __m128i*)this->addc_row));
+    (void) addc_row512;
 
     /* u8-tier saturation guard (see kswv_u8_saturation_guard). The u8 admission
      * bound keeps every admitted pair safe; this catches a violating param set
@@ -5411,11 +5464,15 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
              * the label fr_ref + 4; the cells score the decoded base codes. */
             const __m512i s1r_0 = _mm512_load_si512((__m512i *)(seq1SoA + i * SIMD_WIDTH8));
             const __m512i s1r_1 = _mm512_load_si512((__m512i *)(seq1SoA + (i + 1) * SIMD_WIDTH8));
-            const __m512i s1_0 = Cpg ? kswv512_cpg_decode_u8(s1r_0) : s1r_0;
-            const __m512i s1_1 = Cpg ? kswv512_cpg_decode_u8(s1r_1) : s1r_1;
+            /* AddC: the rows' additive codes (see kswv512_addc_recode). */
+            const __m512i s1_0 = Cpg ? kswv512_cpg_decode_u8(s1r_0)
+                               : AddC ? kswv512_addc_recode(s1r_0, addc_row512) : s1r_0;
+            const __m512i s1_1 = Cpg ? kswv512_cpg_decode_u8(s1r_1)
+                               : AddC ? kswv512_addc_recode(s1r_1, addc_row512) : s1r_1;
             /* Freed-cell targets, one per row (see the one-row sweep below). */
             __m512i freedval512, act0, act1;
-            if (HasFreed) {
+            (void) act0; (void) act1;
+            if (HasFreed && !AddC) {
                 const int lab_ = Cpg ? 4 : 0;
                 freedval512 = _mm512_set1_epi8((char)(Sgn ? fr_val : fr_val + shift));
                 act0 = kswv512_freed_target8(Cpg ? s1r_0 : s1_0, (int8_t)(fr_ref + lab_), fr_read,
@@ -5494,7 +5551,8 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
         int j ;
         
         const __m512i s1r = _mm512_load_si512((__m512i *)(seq1SoA + (i + 0) * SIMD_WIDTH8));
-        s1 = Cpg ? kswv512_cpg_decode_u8(s1r) : s1r;   /* Cpg: see the two-row sweep */
+        s1 = Cpg ? kswv512_cpg_decode_u8(s1r)          /* Cpg: see the two-row sweep */
+           : AddC ? kswv512_addc_recode(s1r, addc_row512) : s1r;   /* AddC: likewise */
         imax512 = h_zero;
 
         /* Freed-cell override (issue 173, bisulfite OT/OB + TAPS neutral). s1 is
@@ -5510,7 +5568,8 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
          * the mirror == primary so the second blend is idempotent. Both cells score
          * the same fr_val, so one freedval512 covers the folded target below. */
         __m512i freedval512, active_frread512;
-        if (HasFreed) {
+        (void) active_frread512;
+        if (HasFreed && !AddC) {
             const int lab_ = Cpg ? 4 : 0;   /* Cpg: the raw byte against fr_ref + 4 */
             freedval512 = _mm512_set1_epi8((char)(Sgn ? fr_val : fr_val + shift));
             active_frread512 = kswv512_freed_target8(Cpg ? s1r : s1, (int8_t)(fr_ref + lab_), fr_read,

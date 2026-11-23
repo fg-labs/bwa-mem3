@@ -981,6 +981,30 @@ extern "C" int bwa3_kswv_avx2_rowpair_host_default(void)
                                           g_kswv_ref_len.load(std::memory_order_relaxed));
 }
 
+#if defined(__x86_64__) || defined(__i386__)
+extern "C" int bwa3_kswv_avx512_addc_default(int is_amd)
+{
+    return is_amd != 0;
+}
+
+extern "C" int bwa3_kswv_avx512_addc_resolve(const char *env, int host_default)
+{
+    const int pin = bwa3_env_pin01_parse(env);
+    return pin >= 0 ? pin : host_default != 0;
+}
+
+extern "C" int bwa3_kswv_avx512_addc_host_default(void)
+{
+    static const int on = [] {
+        int is_amd = 0;
+        uint32_t family = 0, model = 0;
+        bwa3_host_cpu_identity(&is_amd, &family, &model);
+        return bwa3_kswv_avx512_addc_default(is_amd);
+    }();
+    return on;
+}
+#endif
+
 extern "C" int bwa3_cpu_splits_512(int is_amd, uint32_t family)
 {
     return is_amd && family == 0x19u;
