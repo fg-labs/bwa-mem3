@@ -732,6 +732,96 @@ neutral at `-t 32`.
 |---|---|
 | `BWA_MEM3_READ_AHEAD=1\|2` | Batches the reader may run ahead of the align step: `1` reads one batch ahead, `2` lets a second batch be read behind it. The default is `1` for paired-end input and `2` for single-end. Digits only (`01` is `1`); any other non-empty value is reported on stderr (`WARNING: BWA_MEM3_READ_AHEAD='…' is not 1 or 2; ignoring it and using N`, N the default) and the default kept. Output is the same either way. |
 
+## BGZF input decoded on several threads
+
+A BGZF file (what `bgzip` writes) is a run of independent deflate blocks of at
+most 64 KB each. The reader used to inflate them one at a time on its own
+thread, which stopped keeping up above about 32 threads: on a 96-core Graviton
+4 (arm64, NEON tier; hg38, 5M reads, `-K 100000000`), the same reads given as plain text ran 30%
+faster single-end and 7.3% faster paired-end at `-t 96` (14% and 2.9% at
+`-t 64`). Above `-t 16`, the reader now hands blocks to worker threads, which
+inflate them and check their CRCs, while it parses the block headers and takes
+the inflated blocks back in file order. When it is ahead of the workers, it
+inflates the next queued block itself instead of waiting. With the default
+workers it holds 32 blocks in flight a file (each slot 64 KB in and 64 KB out,
+4 MB); more workers set by `BWA_MEM3_BGZF_THREADS` get 8 slots each, up to 256
+(32 MB). `-1` keeps decoding on the reader's thread, even with an explicit
+worker setting. Plain gzip has no block structure to split and decodes on one
+thread; a long extra field, or one malformed after its `BC` subfield, can
+temporarily start workers before the first read identifies it as plain gzip,
+as described below. Plain text stays on one thread.
+On a pipe or stdin, where a read can wait on the writer, the
+reader reads more input only when the next block is not already queued, as the
+one-thread reader does; once a block is queued, it queues only the complete
+blocks already in its buffer, so the workers add no read the one-thread reader
+would not make. A refill, on either reader, still reads until its 256 KB buffer
+is full or the input ends: a writer that sends one block and then waits for the
+aligner to consume it before sending more is not served until it has written
+enough to fill that buffer or has closed the stream.
+
+The bytes are the same blocks inflated by the same code, in the same order, so
+output is byte-identical between the updated serial and parallel paths. Those
+paths report damaged or truncated input on the same read call, after the same
+bytes; `fast_reader_selftest` compares them call by call. Both reject inputs
+the previous reader accepted: an empty (zero-ISIZE) block whose payload does not
+inflate to nothing with CRC 0, which it skipped unread; a block whose deflate
+data ends before the end its BSIZE gives (a BSIZE spanning two members, say),
+whose remaining bytes it skipped; a block with a reserved header flag bit set,
+which now goes to the gzip decoder (zlib-ng's inflate), and that rejects
+reserved flag bits as RFC 1952 requires, as zlib's `gzread` under
+`--legacy-reader` does (not every `gzip` tool does).
+A file whose first member has `BC` only after another subfield, which the
+previous reader read as plain gzip, is now recognized as BGZF and goes through
+the same block checks as any other BGZF block: a well-formed one still decodes,
+and one that fails a check is reported as damaged input. Separately,
+`test/regression/thread_determinism.sh` compares `mem` output on BGZF input
+with each setting against the plain-text run.
+
+BGZF is multi-member gzip with a block size in each member's header, and a file
+can mix the two: `cat reads.bgzf.gz more.fastq.gz` is a valid gzip stream. The
+reader decodes block by block, on the workers if there are any, up to the first
+member that is not a BGZF block. From that member on the gzip decoder reads the
+rest of the stream on one thread, BGZF blocks included, so such a file gives the
+bytes `gzip -dc` gives, with the fast reader and with `--legacy-reader`. Before
+[#864](https://github.com/fg-labs/bwa-mem3/pull/864) the fast reader stopped
+with a decode error at that member. A member is a BGZF block when its extra
+field has the `BC` subfield, first or after other subfields, and its header has
+no other optional field (file name, comment or header CRC) ahead of the deflate
+data; a member with one goes to the gzip decoder, which reads past those fields.
+A member whose extra field does not parse as subfields (a partial subfield
+header, or a subfield running past the extra field's length, before or after
+`BC`) is not a BGZF block either and goes to the gzip decoder, which still
+checks its deflate data, CRC32 and size. Opening an input
+reads its first 18 bytes only, so on a pipe the open does not wait for a long
+extra field; if those bytes cannot tell whether `BC` follows another subfield,
+or hold `BC` but not the subfields after it, the first read decides, and the
+workers started for a file that turns out to be plain gzip stop there.
+
+The reader also refills its input buffer only when the next block is not all in
+it. Before, it refilled before every block, moving the rest of a 256 KB buffer
+each time. On its own that makes reading a BGZF file single-threaded about 9%
+faster on Graviton 4 (arm64, NEON tier).
+
+Reading and parsing 5M reads (one file, 750 Mbp) on a Graviton 4 m8g.4xlarge
+(arm64, NEON tier), without aligning (clang 19): 1.95 s before, 1.78 s with the refill change alone, and 0.93,
+0.62, 0.46 and 0.37 s with 1 to 4 workers. The same reads as plain text take
+0.41 s, so more workers add nothing. At `-t 16` the reader keeps up on one
+thread, and whole runs (5M paired and single-end, clang 19; Graviton 4 (arm64,
+NEON tier), Zen 4 and Sapphire Rapids (x86-64, AVX-512BW tier)) were unchanged in
+wall time, CPU time and peak RSS.
+
+Whole runs on the 96-core Graviton 4 (arm64, NEON tier; hg38, 5M reads as BGZF, `-K 100000000`,
+clang 19, 6 interleaved runs a setting, medians of paired ratios): wall time
+fell 14.4% single-end and 2.8% paired-end at `-t 64`, and 25.7% and 5.5% at
+`-t 96`, with CPU time within 0.4% and peak RSS 0.1–0.37 GB higher; at `-t 16`
+and `-t 32` the change was within 0.8%. With the workers,
+`BWA_MEM3_READ_AHEAD=2` gained paired-end runs 0.1 point more at `-t 64` and
+1.1 points more at `-t 96`; the default read-ahead was kept.
+
+| Variable | Effect |
+|---|---|
+| `BWA_MEM3_BGZF_THREADS=N` | BGZF decode workers for each input file, 0 to 64, digits only; `0` inflates on the reader's own thread. The default is none up to `-t 16`; above that, each file gets `-t`/16 divided by the number of input files, rounded up, at most 4 (`-t 48` paired-end: 2 a file). The setting is ignored under `-1` and `--legacy-reader`; otherwise any other value, a sign or a space included, is reported on stderr (`WARNING: BWA_MEM3_BGZF_THREADS='…' is not a number from 0 to 64; ignoring it and using N`, N the default) and the default kept. `-1` keeps decoding serial regardless of this setting. Plain text is unaffected; plain gzip decodes serially, but an extra field longer than the 18-byte sniff can provisionally start workers, which stop when the full header contains no `BC` subfield or a malformed extra field. Output is the same either way. |
+
 ## Huge pages for the shared-memory index ([PR #657](https://github.com/fg-labs/bwa-mem3/pull/657))
 
 On Linux, an index loaded from disk is advised `MADV_HUGEPAGE`, so the FM-index
