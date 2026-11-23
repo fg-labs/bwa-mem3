@@ -37,10 +37,11 @@
 # that moves read 1 to the other copy anchors it (no cap) unless read 1's mirror-free loci exceed
 # --max-occ (then collapsed does not pair it, and its cap is 0), and no MAPQ is ever raised; under
 # the stock cuts, strata the search may have pruned give a cap of 0, single end and for both ends
-# of a pair; with the cuts conversion-blind leaves every field but MAPQ and YQ:i as scoring has it,
-# across penalties and -m limits (blind-genomic-identity); under --known-snvs and -n 2, a copy that
-# only the ALT-window search reaches, over the limit only by its mirror mismatch, still caps, single
-# end and through the mirror-free pairing; and the option's refusals.
+# of a pair (each with scoring's MAPQ in YQ:i); with the cuts conversion-blind leaves every field
+# but MAPQ and YQ:i as scoring has it, across penalties and -m limits (blind-genomic-identity);
+# under --known-snvs and -n 2, a copy that only the ALT-window search reaches, over the limit only
+# by its mirror mismatch, still caps, single end and through the mirror-free pairing; and the
+# option's refusals.
 #
 # Env:
 #   BWA_MEM3  the binary (default: the repository's ./bwa-mem3)
@@ -141,22 +142,23 @@ awk -v dir="$tmp" -f "$here/aln_rng.awk" -f "$tmp/gen.awk" < /dev/null
 # grep -v exits 1 when there are no records: that is an empty result, not an error
 records() { grep -v '^@' "$1" || [ $? -eq 1 ]; }
 # name FLAG RNAME POS MAPQ YQ (or -) of each record, one per line
-summary() { awk '{ yq = "-"; for (i = 12; i <= NF; ++i) if (index($i, "YQ:i:") == 1) yq = substr($i, 6); print $1, $2, $3, $4, $5, yq }' "$1"; }
-# the records with MAPQ and YQ:i removed
-strip() { awk 'BEGIN { OFS = "\t" } { $5 = "."; out = $1; for (i = 2; i <= NF; ++i) if (index($i, "YQ:i:") != 1) out = out "\t" $i; print out }' "$1"; }
-# Each run's records under conversion-blind and scoring MAPQ, $tmp/<name>.{blind,scoring}.rec, match
-# outside MAPQ and YQ:i. Both are normalized to files first, so a failed normalization fails the
-# check rather than comparing two empty streams.
-same_rec() {
-    local name=$1 label=$2 m
-    for m in blind scoring; do
-        strip "$tmp/$name.$m.rec" > "$tmp/$name.$m.strip" || {
-            echo "FAIL: $label: could not normalize $name.$m.rec" >&2
+summary() { awk -F '\t' '{ yq = "-"; for (i = 12; i <= NF; ++i) if (index($i, "YQ:i:") == 1) yq = substr($i, 6); print $1, $2, $3, $4, $5, yq }' "$1"; }
+# the records with MAPQ and YQ:i removed, split on tabs only (a space in place of a field's tab is
+# a difference); fails on a record with fewer than the 11 mandatory fields, and drops YQ:i only
+# from the optional fields
+strip() { awk -F '\t' 'BEGIN { OFS = "\t" } NF < 11 { print "malformed SAM record (" NF " tab-separated fields): " $0 > "/dev/stderr"; exit 1 } { $5 = "."; out = $1; for (i = 2; i <= NF; ++i) if (i < 12 || index($i, "YQ:i:") != 1) out = out "\t" $i; print out }' "$1"; }
+# fails (as name) unless records a and b are the same outside MAPQ and YQ:i; each is stripped into
+# a file first, so a strip that fails fails the test rather than comparing empty streams
+same_outside_mapq() {
+    local name=$1 a=$2 b=$3 f
+    for f in "$a" "$b"; do
+        strip "$f" > "$f.strip" || {
+            echo "FAIL: $name: could not strip MAPQ and YQ:i from $f" >&2
             exit 1
         }
     done
-    cmp "$tmp/$name.blind.strip" "$tmp/$name.scoring.strip" || {
-        echo "FAIL: $label: modes differ outside MAPQ and YQ:i" >&2
+    cmp "$a.strip" "$b.strip" || {
+        echo "FAIL: $name: modes differ outside MAPQ and YQ:i" >&2
         exit 1
     }
 }
@@ -246,7 +248,7 @@ paste -d ' ' "$tmp/se.blind.sum" "$tmp/se.collapsed.sum" | awk '$5 != $11 { bad 
 }
 echo 'PASS: single-end-capped-to-collapsed'
 
-same_rec se "single-end"
+same_outside_mapq "single-end" "$tmp/se.blind.rec" "$tmp/se.scoring.rec"
 echo 'PASS: only-mapq-and-yq-differ'
 
 # Under -n 1, ab2's other copy (two mirror mismatches) is over the limit genomically, so the search
@@ -337,7 +339,7 @@ expect row-conversion-blind "$tmp/row.blind.sum" "tie 0 tb 101 0 23
 rep 0 rb 101 23 37"
 expect row-collapsed "$tmp/row.collapsed.sum" "tie 0 ta 101 23 -
 rep 0 rb 101 23 -"
-same_rec row "row"
+same_outside_mapq "row" "$tmp/row.blind.rec" "$tmp/row.scoring.rec"
 echo 'PASS: single-end-lowest-mirror-free-row'
 
 # Paired end, on a reference of its own (rowpe.fa): read 1 is 'tie' again, at contigs ta (one
@@ -390,7 +392,7 @@ expect rowpe-conversion-blind <(tally "$tmp/rowpe.blind.sum") "11 99 tb 29 60
 13 99 tb 0 60
 24 147 tb 37 60"
 observer rowpe rowpe
-same_rec rowpe "rowpe"
+same_outside_mapq "rowpe" "$tmp/rowpe.blind.rec" "$tmp/rowpe.scoring.rec"
 echo 'PASS: paired-lowest-mirror-free-row'
 
 # Paired end, collapsed's starts (on a reference of its own, start.fa): pairing's MAPQ depends on
@@ -444,8 +446,23 @@ awk -v dir="$tmp" -f "$here/aln_rng.awk" -f "$tmp/start.awk" < /dev/null
 run start.scoring --meth --meth-mapq scoring -A "$tmp/start.fa" "$tmp/start1.fq" "$tmp/start2.fq"
 run start.blind --meth -A "$tmp/start.fa" "$tmp/start1.fq" "$tmp/start2.fq"
 run start.collapsed --meth --meth-scoring collapsed -A "$tmp/start.fa" "$tmp/start1.fq" "$tmp/start2.fq"
-same_rec start "start"
+same_outside_mapq "start" "$tmp/start.blind.rec" "$tmp/start.scoring.rec"
 observer start start
+# each run holds every pair's two ends exactly once: 3 pairs x 16 copies x 2 ends = 96 records
+want_start=$(for n in tie low both; do
+    k=0
+    while [ "$k" -lt 16 ]; do
+        printf '%s%d 1\n%s%d 2\n' "$n" "$k" "$n" "$k"
+        k=$((k + 1))
+    done
+done | LC_ALL=C sort)
+for m in scoring blind collapsed; do
+    got=$(awk '{ e = int($2 / 64) % 4; print $1, (e == 1 ? 1 : e == 2 ? 2 : "?") }' "$tmp/start.$m.sum" | LC_ALL=C sort)
+    [ "$got" = "$want_start" ] || {
+        echo "FAIL: start: the $m run does not hold both ends of each of the 48 pairs exactly once" >&2
+        exit 1
+    }
+done
 # each pair (its name less the copy number) with the genomic and conversion-blind MAPQs of a record
 shapes() { paste -d ' ' "$tmp/start.scoring.sum" "$tmp/start.blind.sum" | awk '{ sub(/[0-9]+$/, "", $1); print $1, $5, $11 }' | LC_ALL=C sort -u; }
 for want in 'tie 36 29' 'low 60 29' 'both 46 9'; do
@@ -493,7 +510,7 @@ awk -v dir="$tmp" -f "$here/aln_rng.awk" -f "$tmp/cut.awk" < /dev/null
 run cut.scoring --meth --meth-mapq scoring "$tmp/cut.fa" "$tmp/cut1.fq" "$tmp/cut2.fq"
 run cut.blind --meth "$tmp/cut.fa" "$tmp/cut1.fq" "$tmp/cut2.fq"
 run cut.collapsed --meth --meth-scoring collapsed "$tmp/cut.fa" "$tmp/cut1.fq" "$tmp/cut2.fq"
-same_rec cut "cut"
+same_outside_mapq "cut" "$tmp/cut.blind.rec" "$tmp/cut.scoring.rec"
 observer cut cut
 # read 1 records the genomic pairing places at ch with a nonzero MAPQ, and their conversion-blind MAPQs
 past=$(awk '$2 % 256 >= 64 && $2 % 256 < 128 && $3 == "ch" && $5 > 0 { print $1 }' "$tmp/cut.scoring.sum")
@@ -546,7 +563,7 @@ awk -v dir="$tmp" -f "$here/aln_rng.awk" -f "$tmp/mresc.awk" < /dev/null
 run mresc.scoring --meth --meth-mapq scoring "$tmp/mresc.fa" "$tmp/mresc1.fq" "$tmp/mresc2.fq"
 run mresc.blind --meth "$tmp/mresc.fa" "$tmp/mresc1.fq" "$tmp/mresc2.fq"
 run mresc.collapsed --meth --meth-scoring collapsed "$tmp/mresc.fa" "$tmp/mresc1.fq" "$tmp/mresc2.fq"
-same_rec mresc "mresc"
+same_outside_mapq "mresc" "$tmp/mresc.blind.rec" "$tmp/mresc.scoring.rec"
 observer mresc mresc
 expect collapsed-rescue-genomic <(pick "$tmp/mresc.scoring.sum" target) "target 99 home 101 60 -
 target 147 home 381 60 -"
@@ -609,22 +626,18 @@ grep -qF '; 1 with mirror-free strata the cuts may have pruned;' "$tmp/need.blin
     echo "FAIL: need: the read's mirror-free strata are not marked as possibly pruned" >&2
     exit 1
 }
-cmp <(strip "$tmp/need.blind.rec") <(strip "$tmp/need.scoring.rec") || {
-    echo "FAIL: need: modes differ outside MAPQ and YQ:i" >&2
-    exit 1
-}
+same_outside_mapq "need" "$tmp/need.blind.rec" "$tmp/need.scoring.rec"
 echo 'PASS: single-end-pruned-strata'
 run needpe.scoring --meth --meth-mapq scoring -n 5 "$tmp/need.fa" "$tmp/need1.fq" "$tmp/need2.fq"
 run needpe.blind --meth -n 5 "$tmp/need.fa" "$tmp/need1.fq" "$tmp/need2.fq"
-# every pair: both ends at g, capped to 0 with the genomic MAPQ in YQ:i
-awk '$3 != "g" || $5 != 0 || $6 == "-" || $6 == 0 { bad = 1; print "  " $0 > "/dev/stderr" } END { exit bad || NR != 48 }' "$tmp/needpe.blind.sum" || {
-    echo "FAIL: paired-pruned-strata: an end is not capped to 0" >&2
+# every pair: both ends at g, capped to 0 with scoring's MAPQ for that end (nonzero) in YQ:i
+paste -d ' ' "$tmp/needpe.blind.sum" "$tmp/needpe.scoring.sum" \
+    | awk '$1 != $7 || $2 != $8 || $3 != "g" || $5 != 0 || $11 == 0 || $6 != $11 { bad = 1; print "  " $0 > "/dev/stderr" }
+           END { exit bad || NR != 48 }' || {
+    echo "FAIL: paired-pruned-strata: an end is not capped to 0 with scoring's MAPQ in YQ:i" >&2
     exit 1
 }
-cmp <(strip "$tmp/needpe.blind.rec") <(strip "$tmp/needpe.scoring.rec") || {
-    echo "FAIL: paired-pruned-strata: modes differ outside MAPQ and YQ:i" >&2
-    exit 1
-}
+same_outside_mapq "paired-pruned-strata" "$tmp/needpe.blind.rec" "$tmp/needpe.scoring.rec"
 echo 'PASS: paired-pruned-strata'
 
 # conversion-blind only observes the search: with the stock cuts every field but MAPQ and YQ:i is
@@ -690,10 +703,13 @@ for pen in '-M 5 -O 3 -E 1' '-e 3 -E 1'; do
         run rep.scoring --meth --meth-mapq scoring -v 4 $pen ${lim[@]+"${lim[@]}"} "$tmp/rep.fa" "$tmp/rep1.fq" "$tmp/rep2.fq"
         # shellcheck disable=SC2086
         run rep.blind --meth -v 4 $pen ${lim[@]+"${lim[@]}"} "$tmp/rep.fa" "$tmp/rep1.fq" "$tmp/rep2.fq"
-        cmp <(strip "$tmp/rep.blind.rec") <(strip "$tmp/rep.scoring.rec") || {
-            echo "FAIL: blind-genomic-identity ($pen, -m $m): modes differ outside MAPQ and YQ:i" >&2
-            exit 1
-        }
+        for mode in scoring blind; do
+            [ "$(wc -l < "$tmp/rep.$mode.rec")" -eq 120 ] || {
+                echo "FAIL: blind-genomic-identity ($pen, -m $m): $mode does not give 120 records" >&2
+                exit 1
+            }
+        done
+        same_outside_mapq "blind-genomic-identity ($pen, -m $m)" "$tmp/rep.blind.rec" "$tmp/rep.scoring.rec"
         paste -d ' ' "$tmp/rep.blind.sum" "$tmp/rep.scoring.sum" | awk '$5 > $11 { bad = 1; print "  " $0 > "/dev/stderr" } END { exit bad }' || {
             echo "FAIL: blind-genomic-identity ($pen, -m $m): a conversion-blind MAPQ is above scoring's" >&2
             exit 1
@@ -735,7 +751,7 @@ grep -q 'infer_isize] (25, 50, 75) percentile' "$tmp/pe.blind.err" || {
     echo "FAIL: fixture: the paired batch gave no insert-size estimate" >&2
     exit 1
 }
-same_rec pe "paired"
+same_outside_mapq "paired" "$tmp/pe.blind.rec" "$tmp/pe.scoring.rec"
 paste -d ' ' "$tmp/pe.blind.sum" "$tmp/pe.scoring.sum" | awk '$5 > $11 { bad = 1; print "  " $0 > "/dev/stderr" } END { exit bad }' || {
     echo "FAIL: paired: conversion-blind raised a MAPQ" >&2
     exit 1
@@ -809,7 +825,7 @@ expect ks-fixture-nosites-blind "$tmp/ks.nosites.blind.sum" "ks1 0 ks 401 37 -"
 # the oracle: collapsed counts KB as KA's worse locus
 expect ks-fixture-collapsed "$tmp/ks.collapsed.sum" "ks1 0 ks 401 23 -"
 expect ks-over-n "$tmp/ks.blind.sum" "ks1 0 ks 401 23 37"
-same_rec ks "--known-snvs"
+same_outside_mapq "--known-snvs" "$tmp/ks.blind.rec" "$tmp/ks.scoring.rec"
 echo 'PASS: known-snvs-mirror-free-n-limit'
 
 # The same read 1 paired with a read 2 after copy KB: the genomic pairing cannot use KB (not a
@@ -826,7 +842,7 @@ expect ks-paired-scoring "$tmp/kp.scoring.sum" "kpair 97 ks 401 37 -
 kpair 145 ks 1181 37 -"
 expect ks-paired-elsewhere "$tmp/kp.blind.sum" "kpair 97 ks 401 0 37
 kpair 145 ks 1181 37 -"
-same_rec kp "--known-snvs, paired"
+same_outside_mapq "--known-snvs, paired" "$tmp/kp.blind.rec" "$tmp/kp.scoring.rec"
 echo 'PASS: known-snvs-paired-elsewhere'
 
 check_error() {
