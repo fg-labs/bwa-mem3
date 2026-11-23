@@ -74,7 +74,7 @@ full_paths=(
     'test/unit/test_sam_encode*'
     'test/unit/test_rescue_*'
     'test/unit/test_simd_*'
-    'test/unit/test_ungapped_fastpath.cpp'
+    'test/unit/test_ungapped_*'
     'test/guarded_seq_test_util.h'
     'Makefile'
     'test/Makefile'

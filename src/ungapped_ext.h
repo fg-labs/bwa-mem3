@@ -1,13 +1,15 @@
 /* ungapped_ext.h -- the ungapped diagonal fast path in front of the banded-SW
  * extension ladder (bwamem.cpp): the mismatch scan, the diagonal walk that
- * reproduces the extension kernel's diagonal, and ungapped_analyze_pb, which
- * decides HIT (skip the DP), TIGHT (carry a band bound) or FALLBACK and also
- * returns the certified probe rung's band (ungapped_analyze is the same
- * decision without it).
+ * reproduces the extension kernel's diagonal, and ungapped_analyze_pb_x2, the
+ * analyzer the aligner calls, which decides HIT (skip the DP), TIGHT (carry a
+ * band bound) or FALLBACK, certifies a HIT one mismatch past the threshold
+ * (UngappedX2), and also returns the certified probe rung's band.
+ * ungapped_analyze_pb is the same analyzer without that certificate and
+ * ungapped_analyze the same without the probe band; only the tests call them.
  *
- * Header-only so test/unit/test_ungapped_fastpath.cpp can run it
- * differentially against the scalar extension kernels. Only bwamem.cpp
- * includes it in the aligner. */
+ * Header-only so test/unit/test_ungapped_fastpath.cpp and
+ * test/unit/test_ungapped_x2.cpp can run it differentially against the scalar
+ * extension kernels. Only bwamem.cpp includes it in the aligner. */
 #ifndef BWA_MEM3_UNGAPPED_EXT_H
 #define BWA_MEM3_UNGAPPED_EXT_H
 
@@ -30,7 +32,8 @@
 // Emits three possible status codes:
 //
 //   FP_STATUS_HIT      — ungapped is provably optimal (≤ x_threshold
-//                        mismatches, no ambig). Caller skips banded SW
+//                        mismatches, or x_threshold + 1 certified by
+//                        UngappedX2; no ambig). Caller skips banded SW
 //                        and uses sp.score/qle/gscore/gtle directly.
 //
 //   FP_STATUS_TIGHT    — fast-path fails (too many mismatches) but the
@@ -48,7 +51,7 @@
 //                        ("no usable bound"); e_min <= 0 emits default_w.
 //                        The --adaptive-band ladder uses it to stop early
 //                        at w >= tight_band. The certified probe rung reads
-//                        the separate probe band ungapped_analyze_pb returns
+//                        the separate probe band ungapped_analyze_pb_x2 returns
 //                        alongside it (see FP_TIGHT_MAX). The exact ladders
 //                        do NOT stop on tight_band -- see ACCEPT_PAIR.
 //
@@ -126,10 +129,10 @@
  * pairs that carry a tight_band is unchanged.
  *
  * The certified probe rung (bsw_tb_probe_rung) reads the separate probe band instead
- * (ungapped_analyze_pb's out_probe_band, SeqPair::probe_band), which every pair with
+ * (ungapped_analyze_pb_x2's out_probe_band, SeqPair::probe_band), which every pair with
  * 0 < N <= FP_N_MAX, no ambiguous base, the fast path on (x_threshold >= 0) and too many
- * mismatches for a HIT (total_mis > x_threshold) carries, computed exactly as tight_band
- * is. The rung uses it only to pick a bucket width: it finalizes on band_cert_ok at that
+ * mismatches for a HIT (total_mis > x_threshold, and not an x_threshold + 1 pair that
+ * UngappedX2 certifies as a HIT) carries, computed exactly as tight_band is. The rung uses it only to pick a bucket width: it finalizes on band_cert_ok at that
  * width -- not on the band -- inside the mem_band_cert_params_safe_w envelope, and
  * neither depends on N, so the longer pairs it admits cannot change output. */
 #define FP_TIGHT_MAX 128
@@ -156,7 +159,8 @@
 /* The per-call fast-path threshold: the largest mismatch count X for which a HIT is
  * sound (X*(a+b) < o_min + e_min, the HIT envelope's Bound), or -1 -- fast path off
  * -- when nothing is provable (a+b <= 0 or free gaps) or opt->w < 2 (E1). Computed
- * once per mem_chain2aln_across_reads_V2 call and passed to ungapped_analyze. */
+ * once per mem_chain2aln_across_reads_V2 call and passed to ungapped_analyze_pb_x2 (and to
+ * ungapped_x2_make). */
 static inline int ungapped_x_threshold(int a, int b, int o_min, int e_min, int w)
 {
     const int gap_min = o_min + e_min, denom = a + b;
@@ -220,7 +224,7 @@ static inline void ungapped_walk_mis_perbase(const uint64_t *mis, int N, int h0,
 }
 
 /* Mismatch-run form of the ungapped walk (byte-identical to
- * ungapped_walk_mis_perbase). ungapped_analyze has already rejected every pair
+ * ungapped_walk_mis_perbase). The analyzer has already rejected every pair
  * holding an ambiguous base in [0, N) and built the mismatch bitmask `mis`, with
  * no bit set at or past N, so the per-base walk it then runs (the HIT walk below,
  * and the TIGHT path's walk score) only ever sees match / mismatch steps. With
@@ -236,7 +240,7 @@ static inline void ungapped_walk_mis_perbase(const uint64_t *mis, int N, int h0,
  *    false there and is omitted.
  *  - once cur reaches 0 the per-base walk's `if (cur == 0) continue` freezes
  *    every output for the rest of the walk, so the run form stops there.
- * So the walk costs one step per mismatch (<= x_threshold on a HIT, a handful
+ * So the walk costs one step per mismatch (<= x_threshold + 1 on a HIT, a handful
  * on TIGHT) instead of one per base. Outside that envelope (a <= 0, b < 0,
  * h0 <= 0) the per-base walk runs. */
 static inline void ungapped_walk_mis(const uint64_t *mis, int N, int h0, int a, int b,
@@ -439,24 +443,203 @@ static inline int ungapped_scan(const uint8_t *qs, const uint8_t *rs, int N, uin
     return ungapped_any_ambig(any) ? -1 : total;
 }
 
+/* Certified HIT one mismatch past x_threshold (T = x_threshold + 1; T = 2 at default scoring).
+ *
+ * The HIT envelope above stops at T = x_threshold because one gap run of a single base can
+ * then outscore the diagonal. One mismatch more, a gapped path can tie or beat the diagonal
+ * only along a few shifted diagonals, so a HIT can still be certified by checking them. With
+ * c = a + b, gmin = o_min + e_min, g_ins(d) = o_ins + d*e_ins, g_del(d) = o_del + d*e_del,
+ * p1 the first mismatch, Du(i) = h0 + a*(i+1) - c*mis(0..i) the unfloored diagonal and
+ * R(i) = max(h0, max_{k<=i} Du(k)) its running record (Rm(i) = R(min(i, N-1))), the kernel
+ * returns exactly the walk's score / qle = tle / gscore / gtle = N / max_off = 0 at every band
+ * w >= 1 when all of these hold:
+ *
+ *   G0  a > 0, b >= 0, e_ins > 0, e_del > 0, x_threshold >= 0 (so opt->w >= 2: E1).
+ *   G2  T*c < 2*gmin: no path with two gap runs competes.
+ *   G3  o_ins + 3*e_ins + 2*a > T*c: no path through the kernel's stale seed-row read
+ *       (a column first computed two rows late still holds H(-1, k-1) = h0 - g_ins(k); see
+ *       bandedSWA.cpp) competes.
+ *   E2  zdrop <= 0 || b*T <= zdrop, as for the HIT envelope.
+ *   P1  len1 >= len2 (the callers' gate), 0 < N <= FP_N_MAX, no ambiguous base in [0, N).
+ *   P2  no ambiguous target base in [N, min(L, N + Ddel)), Ddel = (T*c - o_del) / e_del: an
+ *       ambiguous base scores -1, not -b, so a deletion through it costs less than c.
+ *   P4  h0 >= 1 and the walk is alive (Du(i) > 0 for every i < N), which avoids E3.
+ *   and the certificate below passes: for each insertion shift d with g_ins(d) <= T*c whose
+ *   run of matches q[x+d] == t[x] starts at x = p1 and ends at row i, U = h0 + a*(i+1) -
+ *   g_ins(d) must satisfy U < R(i) and, if the run reaches the last column, U <= Du(N-1);
+ *   for each deletion shift d with g_del(d) <= T*c (run q[x] == t[x+d] from p1, ending at
+ *   query column j), U = h0 + a*(j+1) - g_del(d) must satisfy U <= Rm(j+d) and j < N-1;
+ *   and (C4a) p1 == 0 or o_ins + (N-p1)*(a + e_ins) >= T*c.
+ *
+ * Every other path either has a mismatch (it loses c*(T-1) < gmin to the diagonal at most
+ * and pays at least gmin), two gap runs (G2), a gap longer than these shifts, or starts with
+ * the stale read (G3); a zero-mismatch single-run path that has not left its run is below
+ * the record it opened from. Strictness follows the kernel's tie rules: the record test is
+ * `m > max` (earliest row) with the rightmost column of a row, and a later tied row takes
+ * gscore. The differential check of this certificate against ksw_extend2 and
+ * scalarBandedSWA is test/unit/test_ungapped_x2.cpp: exhaustive over short binary-alphabet
+ * pairs under six fixed scorings, randomized pairs, scorings and band widths beyond that,
+ * and fixed shapes for the guards the random draws rarely reach (G3). Like the HIT envelope it assumes
+ * opt->mat == bwa_fill_scmat(a, b) and !meth_mode, which the callers guarantee. */
+struct UngappedX2 {
+    int T;                /* x_threshold + 1, or 0: off for this scoring */
+    int a, c, Tc;         /* a, a + b, T*c */
+    int o_ins, e_ins, o_del, e_del;
+    int ddel;             /* (Tc - o_del) / e_del: tail bases P2 checks */
+};
+
+/* The per-call guards (G0, G2, G3, E2), computed once beside x_threshold. */
+static inline UngappedX2 ungapped_x2_make(int a, int b, int o_del, int e_del, int o_ins,
+                                          int e_ins, int x_threshold, int zdrop)
+{
+    UngappedX2 x = {0, a, a + b, 0, o_ins, e_ins, o_del, e_del, 0};
+    if (!(x_threshold >= 0 && a > 0 && b >= 0 && e_ins > 0 && e_del > 0)) return x;
+    const int o_min = o_del < o_ins ? o_del : o_ins, e_min = e_del < e_ins ? e_del : e_ins;
+    const int64_t T = (int64_t)x_threshold + 1, c = (int64_t)a + b, Tc = T * c;
+    if (T > 8) return x;                                          /* never at sane scoring */
+    if (!(Tc < 2 * ((int64_t)o_min + e_min))) return x;           /* G2 */
+    if (!((int64_t)o_ins + 3 * (int64_t)e_ins + 2 * (int64_t)a > Tc)) return x;   /* G3 */
+    if (zdrop > 0 && (int64_t)b * T > zdrop) return x;            /* E2 */
+    x.T = (int)T; x.Tc = (int)Tc;
+    x.ddel = Tc >= o_del ? (int)((Tc - o_del) / e_del) : 0;
+    return x;
+}
+
+/* Length of the common prefix of x[0, n) and y[0, n), 8 bytes a step. */
+static inline int ungapped_common_prefix(const uint8_t *x, const uint8_t *y, int n)
+{
+    int k = 0;
+    for (; k + 8 <= n; k += 8) {
+        uint64_t u, v;
+        memcpy(&u, x + k, 8); memcpy(&v, y + k, 8);
+        if (u != v) return k + (__builtin_ctzll(u ^ v) >> 3);
+    }
+    while (k < n && x[k] == y[k]) ++k;
+    return k;
+}
+
+/* The certificate for T = x2->T mismatches (mis holds them). Returns true and the walk's
+ * values when the kernel provably returns them; false to leave the pair to the DP. */
+static inline bool ungapped_x2_certify(const UngappedX2 *x2, const uint8_t *qs, const uint8_t *rs,
+                                       int N, int L, const uint64_t *mis, int h0,
+                                       int *out_score, int *out_qle, int *out_gscore)
+{
+    if (h0 <= 0 || L < N) return false;
+    const int64_t a = x2->a, c = x2->c, Tc = x2->Tc;
+    /* Mismatch positions, the diagonal just before each (the record candidates), and
+     * aliveness: Du only falls at a mismatch, so its minimum is at one. */
+    int pos[8]; int np = 0;
+    for (int w = 0; w < FP_MIS_NWORDS && w * 64 < N; ++w)
+        for (uint64_t m = mis[w]; m; m &= m - 1) {
+            if (np == 8) return false;
+            pos[np++] = w * 64 + __builtin_ctzll(m);
+        }
+    if (np != x2->T) return false;
+    int64_t before[8];   /* Du(pos[k] - 1) (h0 for pos 0): the diagonal's peak before mismatch k */
+    for (int k = 0; k < np; ++k) {
+        before[k] = h0 + a * pos[k] - c * k;
+        if (before[k] + a - c <= 0) return false;                 /* P4: Du(pos[k]) <= 0 */
+    }
+    auto Du = [&](int i) -> int64_t {
+        int k = 0; while (k < np && pos[k] <= i) ++k;
+        return h0 + a * (i + 1) - c * k;
+    };
+    auto R = [&](int i) -> int64_t {   /* max(h0, max_{k<=i} Du(k)) */
+        int64_t r = h0;
+        for (int k = 0; k < np && pos[k] <= i; ++k) if (before[k] > r) r = before[k];
+        const int64_t d = Du(i);
+        return d > r ? d : r;
+    };
+    /* P2 */
+    for (int x = N, e = (int)((int64_t)N + x2->ddel < L ? N + x2->ddel : L); x < e; ++x)
+        if (rs[x] > 3) return false;
+    const int p1 = pos[0];
+    const int64_t duN = Du(N - 1);
+    /* Insertion side: cells (x, x + d), q[x + d] vs t[x] from x = p1. */
+    for (int d = 1; x2->o_ins + (int64_t)d * x2->e_ins <= Tc && p1 + d <= N - 1; ++d) {
+        const int run = ungapped_common_prefix(qs + p1 + d, rs + p1, N - p1 - d);
+        if (run == 0) continue;
+        const int i = p1 + run - 1;
+        const int64_t U = h0 + a * (i + 1) - x2->o_ins - (int64_t)d * x2->e_ins;
+        if (U >= R(i)) return false;
+        if (i + d == N - 1 && U > duN) return false;
+    }
+    /* Deletion side: cells (x + d, x), q[x] vs t[x + d] from x = p1. */
+    for (int d = 1; x2->o_del + (int64_t)d * x2->e_del <= Tc && p1 + d <= L - 1; ++d) {
+        const int lim = (N - p1) < (L - p1 - d) ? (N - p1) : (L - p1 - d);
+        const int run = ungapped_common_prefix(qs + p1, rs + p1 + d, lim);
+        if (run == 0) continue;
+        const int j = p1 + run - 1;
+        const int64_t U = h0 + a * (j + 1) - x2->o_del - (int64_t)d * x2->e_del;
+        const int row = j + d;
+        if (U > R(row < N ? row : N - 1)) return false;
+        if (j == N - 1) return false;
+    }
+    /* C4a: an insertion opened on the diagonal at p1 and still open in the last column. */
+    if (p1 >= 1 && x2->o_ins + (int64_t)(N - p1) * (a + x2->e_ins) < Tc) return false;
+    int max_sc, max_i, cur;
+    ungapped_walk_mis(mis, N, h0, (int)a, (int)(c - a), &max_sc, &max_i, &cur);
+    *out_score = max_sc; *out_qle = max_i; *out_gscore = cur;
+    return true;
+}
+
+#ifdef BWA_MEM3_DEBUG_UNGAPPED_XCHECK
+#include <atomic>
+#include <stdio.h>
+#include "ksw.h"
+/* Debug cross-check of every certified one-past-threshold HIT in the aligner: rescore the
+ * pair with ksw_extend2 at the caller's band and require the HIT's fields. The number
+ * rescored is printed at exit, so a run shows that the check fired. */
+struct UngappedX2Xcheck {
+    std::atomic<long> n{0};
+    ~UngappedX2Xcheck() { fprintf(stderr, "[ungapped-x2-xcheck] rescored=%ld\n", n.load()); }
+};
+static inline UngappedX2Xcheck &ungapped_x2_xcheck_state() { static UngappedX2Xcheck s; return s; }
+static inline void ungapped_x2_xcheck(const UngappedX2 *x2, const uint8_t *qs, const uint8_t *rs,
+                                      int N, int L, int h0, int w, int zdrop,
+                                      int score, int qle, int gscore)
+{
+    int8_t mat[25];   /* bwa_fill_scmat(a, b): ambiguous codes score -1 */
+    for (int i = 0; i < 5; ++i)
+        for (int j = 0; j < 5; ++j)
+            mat[i * 5 + j] = (int8_t)((i > 3 || j > 3) ? -1 : (i == j ? x2->a : x2->a - x2->c));
+    int kqle, ktle, kgtle, kgscore, kmax_off;
+    const int kscore = ksw_extend2(N, qs, L, rs, 5, mat, x2->o_del, x2->e_del, x2->o_ins,
+                                   x2->e_ins, w, 0, zdrop, h0, &kqle, &ktle, &kgtle, &kgscore,
+                                   &kmax_off);
+    xassert(kscore == score && kqle == qle && ktle == qle && kgscore == gscore && kgtle == N &&
+                kmax_off == 0,
+            "a certified one-past-threshold HIT disagrees with ksw_extend2");
+    ungapped_x2_xcheck_state().n.fetch_add(1, std::memory_order_relaxed);
+}
+#endif
+
 /* ungapped_analyze plus the probe band: *out_probe_band is the band bound computed
  * exactly as the TIGHT branch computes tight_band, for every pair with the fast path on
- * (x_threshold >= 0), too many mismatches for a HIT (total_mis > x_threshold),
+ * (x_threshold >= 0), too many mismatches for a HIT (total_mis > x_threshold, and not a
+ * HIT the one-past-threshold certificate takes: UngappedX2),
  * 0 < N <= FP_N_MAX and no ambiguous base, and 0 for every other pair; a non-HIT pair
  * whose band numerator is <= 0 gets the marker FP_PROBE_BAND_NUM0 instead of
  * tight_band's 0 sentinel. For N <= FP_TIGHT_MAX it otherwise equals the TIGHT result's
  * tight_band; for FP_TIGHT_MAX < N <= FP_N_MAX the status stays FP_STATUS_FALLBACK
  * (tight_band is not written), so only a caller that reads the probe band sees it. The
  * certified probe rung is its only consumer (see FP_TIGHT_MAX). */
-static inline int ungapped_analyze_pb(const uint8_t *qs, const uint8_t *rs, int N,
-                                      int h0, int a, int b,
-                                      int o_min, int e_min,
-                                      int x_threshold, int default_w, int zdrop,
-                                      int *out_score, int *out_qle,
-                                      int *out_gscore, int *out_gtle,
-                                      int *out_tight_band, int *out_probe_band)
+static inline int ungapped_analyze_pb_x2(const uint8_t *qs, const uint8_t *rs, int N, int L,
+                                         const UngappedX2 *x2,
+                                         int h0, int a, int b,
+                                         int o_min, int e_min,
+                                         int x_threshold, int default_w, int zdrop,
+                                         int *out_score, int *out_qle,
+                                         int *out_gscore, int *out_gtle,
+                                         int *out_tight_band, int *out_probe_band)
 {
     *out_probe_band = 0;
+#ifdef BWA_MEM3_DEBUG_UNGAPPED_XCHECK
+    /* x2 must come from ungapped_x2_make for this call's scoring and x_threshold. */
+    if (x2 && x2->T)
+        xassert(x2->T == x_threshold + 1 && x2->a == a && x2->c == a + b,
+                "UngappedX2 was built for another scoring or x_threshold");
+#endif
     if (N <= 0 || N > FP_N_MAX || x_threshold < 0) return FP_STATUS_FALLBACK;
 
     /* Every word ungapped_walk_mis reads (w < ceil(N / 64)) is written by the scan. An
@@ -466,6 +649,19 @@ static inline int ungapped_analyze_pb(const uint8_t *qs, const uint8_t *rs, int 
     if (total_mis < 0) return FP_STATUS_FALLBACK;  // ambig: give up on both paths
 
     if (total_mis > x_threshold) {
+        /* One mismatch past the envelope: certify a HIT on the shifted diagonals (see
+         * UngappedX2). x2 == NULL or x2->T == 0 leaves this off. Reads the target up to
+         * min(L, N + x2->ddel) for P2 and up to L for the deletion shifts. */
+        if (x2 && x2->T && total_mis == x2->T &&
+            ungapped_x2_certify(x2, qs, rs, N, L, mis, h0, out_score, out_qle, out_gscore)) {
+#ifdef BWA_MEM3_DEBUG_UNGAPPED_XCHECK
+            ungapped_x2_xcheck(x2, qs, rs, N, L, h0, default_w, zdrop, *out_score, *out_qle,
+                               *out_gscore);
+#endif
+            *out_gtle       = N;
+            *out_tight_band = 0;   // unused on HIT (SW skipped)
+            return FP_STATUS_HIT;
+        }
         // S in the band proof must be REALIZABLE by an actual offset-0 extension.
         // The tight_band derivation shows every out-of-band alignment (band
         // offset B >= tb) scores <= S, so a band >= tb is sufficient ONLY IF the
@@ -578,6 +774,20 @@ static inline int ungapped_analyze_pb(const uint8_t *qs, const uint8_t *rs, int 
     *out_gtle       = N;
     *out_tight_band = 0;   // unused on HIT (SW skipped)
     return FP_STATUS_HIT;
+}
+
+/* ungapped_analyze_pb_x2 without the one-past-threshold certificate (target length unused). */
+static inline int ungapped_analyze_pb(const uint8_t *qs, const uint8_t *rs, int N,
+                                      int h0, int a, int b,
+                                      int o_min, int e_min,
+                                      int x_threshold, int default_w, int zdrop,
+                                      int *out_score, int *out_qle,
+                                      int *out_gscore, int *out_gtle,
+                                      int *out_tight_band, int *out_probe_band)
+{
+    return ungapped_analyze_pb_x2(qs, rs, N, N, NULL, h0, a, b, o_min, e_min, x_threshold,
+                                  default_w, zdrop, out_score, out_qle, out_gscore, out_gtle,
+                                  out_tight_band, out_probe_band);
 }
 
 /* The HIT / TIGHT / FALLBACK analysis without the probe band (unchanged contract:
