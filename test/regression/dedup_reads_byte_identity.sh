@@ -124,6 +124,29 @@ BWAMEM3_DEDUP_READS_VERIFY=1 "$BWA_MEM3" mem --dedup-reads on -t 4 "$W/phix.fa" 
 cmp "$W/off_dup_t4.sam" "$W/verify.sam" || fail "VERIFY output != off"
 ok "regs-invariance VERIFY holds (duplicate regs == representative regs)"
 
+# VERIFY on a chunk the memo does not arm: one duplicate pair among 4801 is below
+# auto's duplicate floor (5 per mille), so auto leaves the chunk unarmed, and
+# VERIFY must still compare that duplicate (verified=1 on the stats line).
+for m in 1 2; do
+    {
+        cat "$W/uniq_$m.fq"
+        head -n 4 "$W/uniq_$m.fq" | awk 'NR == 1 { sub(/^@/, "@sparse_dup_") } { print }'
+    } \
+        > "$W/sparse_$m.fq" || fail "generate sparse-duplicate R$m"
+done
+run "off_sparse_t4" off 4 "$W/sparse"
+BWAMEM3_DEDUP_READS_VERIFY=1 BWAMEM3_DEDUP_READS_STATS=1 "$BWA_MEM3" mem --dedup-reads auto -t 4 \
+    "$W/phix.fa" "$W/sparse_1.fq" "$W/sparse_2.fq" 2> "$W/sparse_verify.err" \
+    | grep -v '^@PG' > "$W/sparse_verify.sam" \
+    || fail "sparse VERIFY run failed: $(tail -1 "$W/sparse_verify.err")"
+cmp "$W/off_sparse_t4.sam" "$W/sparse_verify.sam" || fail "sparse VERIFY output != off"
+sstats=$(grep 'dedup-reads-stats' "$W/sparse_verify.err") || fail "sparse VERIFY: no stats line"
+sarm=$(awk -F'armed_chunks=' '{split($2, a, "/"); print a[1]}' <<< "$sstats")
+sver=$(awk -F'verified=' '{split($2, a, " "); print a[1] + 0}' <<< "$sstats")
+[[ "$sarm" == 0 ]] || fail "sparse VERIFY: auto armed $sarm chunks below its floor; the leg needs an unarmed chunk ($sstats)"
+[[ "$sver" == 1 ]] || fail "sparse VERIFY compared $sver duplicate pairs on the unarmed chunk, expected 1 ($sstats)"
+ok "VERIFY compares the duplicate on a chunk auto leaves unarmed (verified=$sver)"
+
 # Multi-batch: a small -K splits the dup fixture into ~9 batches, so the
 # pre-pass the pipeline's read step runs for each batch is handed to that
 # batch's alignment while the previous one is still aligning. A batch given
@@ -200,6 +223,12 @@ bsconv "$W/dup_1.fq" "$W/mdup_1.fq" r1 all || fail "generate meth R1"
 bsconv "$W/dup_2.fq" "$W/mdup_2.fq" r2 all || fail "generate meth R2"
 bsconv "$W/dup_1.fq" "$W/mmix_1.fq" r1 even || fail "generate meth mix R1"
 cp "$W/mdup_2.fq" "$W/mmix_2.fq" || fail "generate meth mix R2"
+# The N / lowercase and '-' mangles on top of the conversion, so the --meth key's original bases
+# and its compare encode run on non-ACGT bytes too.
+for r in 1 2; do
+    mangle "$W/mdup_$r.fq" "$W/mnlow_$r.fq" || fail "generate meth N/lowercase R$r"
+    dash "$W/mdup_$r.fq" "$W/mdash_$r.fq" || fail "generate meth '-' R$r"
+done
 mrun() { # mrun <tag> <mode> <threads> <prefix> <scoring> [env...]
     local tag=$1 mode=$2 t=$3 p=$4 sc=$5
     shift 5
@@ -209,7 +238,7 @@ mrun() { # mrun <tag> <mode> <threads> <prefix> <scoring> [env...]
     [[ -s "$W/$tag.sam" ]] || fail "$tag: empty output"
 }
 for sc in collapsed genomic; do
-    for p in mdup mmix; do
+    for p in mdup mmix mnlow mdash; do
         for t in 1 4; do
             mrun "m_off_${p}_${sc}_t$t" off "$t" "$W/$p" "$sc"
             mrun "m_on_${p}_${sc}_t$t" on "$t" "$W/$p" "$sc"
@@ -236,9 +265,14 @@ mdupn() { # mdupn <prefix> -> duplicate pairs reported in on-mode
 }
 md=$(mdupn "$W/mdup") || fail "--meth stats run failed (mdup)"
 mm=$(mdupn "$W/mmix") || fail "--meth stats run failed (mmix)"
+mn=$(mdupn "$W/mnlow") || fail "--meth stats run failed (mnlow)"
+mh=$(mdupn "$W/mdash") || fail "--meth stats run failed (mdash)"
 [[ "${md:-0}" -eq 4200 ]] || fail "--meth memo: expected 4200 duplicate pairs on mdup, got ${md:-0}"
 [[ "${mm:-0}" -eq 3600 ]] || fail "--meth memo: expected 3600 duplicate pairs on mmix (original bases split groups), got ${mm:-0}"
-ok "--meth memoize path exercised (mdup $md, mmix $mm duplicate pairs)"
+# The mangles are the same in every repeat, so the repeats stay duplicate pairs.
+[[ "${mn:-0}" -eq 4200 ]] || fail "--meth memo: expected 4200 duplicate pairs on mnlow, got ${mn:-0}"
+[[ "${mh:-0}" -eq 4200 ]] || fail "--meth memo: expected 4200 duplicate pairs on mdash, got ${mh:-0}"
+ok "--meth memoize path exercised (mdup $md, mmix $mm, mnlow $mn, mdash $mh duplicate pairs)"
 # --meth auto arms a chunk on its own duplicate rate (>= 2%) instead of the
 # net-cycles A/B, so on the dup-rich fixture it arms from the first chunk; and
 # after a near-duplicate-free chunk it skips the pre-pass for a while. Both

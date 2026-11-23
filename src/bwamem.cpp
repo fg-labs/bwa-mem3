@@ -5692,6 +5692,7 @@ static void worker_copy_regs(void *data, int seq_id, int batch_size, int tid)
     const read_memo_state *memo = w->memo;
     const int verify = read_memo_verify();
     const int check_bases = read_memo_check_bases();
+    uint64_t verified = 0;
     for (int l = 0; l < batch_size; l += 2) {
         const int gr = seq_id + l;                 /* global read index (pair R1) */
         if (memo->role[gr >> 1] != READ_MEMO_ROLE_DUP) continue;
@@ -5701,6 +5702,7 @@ static void worker_copy_regs(void *data, int seq_id, int batch_size, int tid)
             read_memo_check_read_bases(&w->seqs[gr + 1], &w->seqs[rep_r1 + 1], gr + 1);
         }
         if (verify) {
+            ++verified;
             read_memo_verify_regs(&w->regs[gr],     &w->regs[rep_r1],     gr);
             read_memo_verify_regs(&w->regs[gr + 1], &w->regs[rep_r1 + 1], gr + 1);
             if (w->alt_oa) {
@@ -5717,6 +5719,7 @@ static void worker_copy_regs(void *data, int seq_id, int batch_size, int tid)
             }
         }
     }
+    if (verified) read_memo_note_verified(verified);
     (void) tid;
 }
 
@@ -6272,8 +6275,10 @@ void mem_process_seqs(mem_opt_t *opt,
     const read_memo_state *rm_st = &g_readmemo_state;
     if (mem_read_memo_prepass_eligible(opt, n_)) {
         /* The pipeline's read step usually ran the pre-pass on these same reads
-         * already (fastmap.cpp step 0). It is a pure function of the reads' bases
-         * and order, so its result is the one computing it here would give. */
+         * already (fastmap.cpp step 0). Its roles are a function of the reads' bases
+         * and order; whether auto runs it at all also reads the process-wide skip
+         * counter (read_memo.cpp), which only disarms, so its result is the one
+         * computing it here would give, or none, and output is the same either way. */
         if (pre != NULL) {
             xassert(pre->r.pairs == n_ / 2 && pre->st.npairs == n_ / 2,
                     "read-memo pre-pass from the read step does not match this chunk");
@@ -6287,7 +6292,7 @@ void mem_process_seqs(mem_opt_t *opt,
          * everything else goes through the net-cycles controller. */
         rm_meth_rule = read_memo_meth_auto(opt) != 0;
         rm_arm = rm_meth_rule ? read_memo_meth_should_arm(rm_r) != 0
-                              : read_memo_should_arm(rm_r.dup_pairs) != 0;
+                              : read_memo_should_arm(rm_r.dup_pairs, rm_r.pairs) != 0;
     }
     /* Set w.memo (so the per-pair pass can find DUP/REP roles) when the memo is
      * armed OR when VERIFY needs to compare unarmed DUP pairs. Under VERIFY the
@@ -6345,6 +6350,12 @@ void mem_process_seqs(mem_opt_t *opt,
         kt_for(worker_copy_regs, &w, n_);
         rm_copy_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                          std::chrono::steady_clock::now() - rm_c0).count();
+    } else if (rm_run_pairs) {
+        /* VERIFY on an unarmed chunk (auto below its floor or latched OFF, or
+         * mode off): every pair was aligned, so the pass only compares each
+         * duplicate's regs with its representative's and copies nothing. Not
+         * timed: the controller charges copy time to armed chunks only. */
+        kt_for(worker_copy_regs, &w, n_);
     }
     if (rm_measure)
         read_memo_controller_observe(rm_r, rm_align_ns, rm_copy_ns, rm_arm, rm_meth_rule);

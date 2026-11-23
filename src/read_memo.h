@@ -102,8 +102,10 @@ void read_memo_convert_non_reps(const read_memo_state *st, bseq1_t *seqs, int se
  * pairs. OFF mode / no duplicates -> 0; ON mode -> 1; auto -> the current latch,
  * except while measuring, when it alternates so the A/B controller gathers both
  * armed and unarmed samples. Call exactly once per invocation (it advances the
- * alternation counter) and pass the same value to read_memo_controller_observe. */
-int read_memo_should_arm(int64_t dup_pairs);
+ * alternation counter) and pass the same value to read_memo_controller_observe.
+ * `pairs` (the chunk's pair count, 0 = unknown) applies auto's duplicate-rate
+ * floor: below 5 per mille auto does not arm. */
+int read_memo_should_arm(int64_t dup_pairs, int64_t pairs = 0);
 
 /* Feed one invocation's pre-pass result, its measured align-phase cost (WORKER10
  * delta, ns), and -- when armed -- the measured regs copy-pass cost (ns) into the
@@ -134,6 +136,11 @@ int read_memo_active(void);
  * when the env knob is set; production runs it off. Returns 1 if set. */
 int read_memo_verify(void);
 
+/* VERIFY bookkeeping: `pairs` duplicate pairs were compared with their
+ * representative. The BWAMEM3_DEDUP_READS_STATS line reports the total
+ * (verified=N) under VERIFY. */
+void read_memo_note_verified(uint64_t pairs);
+
 /* Diagnostic: BWAMEM3_DEDUP_READS_CHECK_BASES=1 makes the armed copy pass assert
  * that each duplicate read's 2-bit bases equal its representative's before it
  * copies the representative's regs. The two reads were byte-identical ASCII, so
@@ -152,5 +159,10 @@ void read_memo_teardown(void);
  * (unlatched, MEASURING) state so a unit test does not depend on prior state or
  * case ordering. Not used in production. */
 void read_memo_reset_for_testing(void);
+
+/* Test-only: how many candidate pairs the last read_memo_prepass byte-compared
+ * against while walking fingerprint chains. Pins that pairs differing anywhere
+ * in their bases rarely share a fingerprint, so the walk stays linear. */
+uint64_t read_memo_last_compares_for_testing(void);
 
 #endif /* READ_MEMO_H */

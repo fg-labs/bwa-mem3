@@ -1608,9 +1608,11 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          * per 1M-read chunk) ran with the whole kt_for pool idle; here it
          * overlaps the previous chunk's alignment instead.
          *
-         * Same result: the pre-pass is a pure function of this item's read bases
+         * Same result: the pre-pass's roles are a function of this item's read bases
          * and their order (a pair's role is "first pair with these exact bases"
-         * or "duplicate of pair j"), and nothing changes those bases between here
+         * or "duplicate of pair j"; under auto, whether it runs also reads a
+         * process-wide skip counter that only disarms, which never changes
+         * output), and nothing changes those bases between here
          * and mem_process_seqs -- the --meth projection above is the only edit,
          * and it runs first (the pre-pass keys --meth reads on meth_orig_seq,
          * which the projection fills).
