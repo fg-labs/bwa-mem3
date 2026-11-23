@@ -5,11 +5,14 @@
 #include "htslib/sam.h"
 #include "htslib/kstring.h"
 #include "htslib/hts_log.h"
+#include "htslib/bgzf.h"
+#include "htslib/hfile.h"
 
 #include "bam_rec_scratch.h"
 #include "bam_seq_pack.h"
 #include "bam_writer.h"
 #include "cigar_util.h"
+#include "hts_output.h"
 #include "hts_periodic_sync.h"
 #include "utils.h"
 
@@ -28,7 +31,7 @@ struct bam_writer_s {
      * sidecar), so they are mapped by name when written. */
     int32_t   *tid_map;
     int        n_index_contigs;
-    hts_periodic_sync_t sync; /* see hts_periodic_sync.h */
+    hts_periodic_sync_t sync; /* see hts_periodic_sync.h; off below BAM_SYNC_MIN_LEVEL */
 };
 
 /* Map every index contig to the header's @SQ record of the same name. Returns
@@ -119,7 +122,10 @@ bam_writer_t *bam_writer_open(const char *path, const bntseq_t *bns,
                               const compat_target_t *compat,
                               int n_bgzf_threads)
 {
-    if (path == NULL || bns == NULL) return NULL;
+    /* A failure that is not an I/O error sets errno itself (EINVAL: a header that
+     * cannot be built or does not match the index), so the caller's message never
+     * shows an errno a successful call left behind. */
+    if (path == NULL || bns == NULL) { errno = EINVAL; return NULL; }
     if (compat == NULL) compat = &COMPAT_TARGET_OFF;
 
     // The header is the SAM-text writer's, built by the same function, so the
@@ -131,20 +137,25 @@ bam_writer_t *bam_writer_open(const char *path, const bntseq_t *bns,
         kstring_t text = {0, 0, NULL};
         if (bwa_build_sam_hdr(&text, bns, idx_hdr_lines, hdr_line, bwa_pg, compat) < 0) {
             free(text.s);
+            errno = EINVAL;
             return NULL;
         }
         hdr = sam_hdr_parse(text.l, text.s);
         free(text.s);
-        if (hdr == NULL) return NULL;
+        if (hdr == NULL) { errno = EINVAL; return NULL; }
     }
-    if (bam_writer_build_tid_map(hdr, bns, &tid_map) < 0) goto fail;
+    if (bam_writer_build_tid_map(hdr, bns, &tid_map) < 0) { errno = EINVAL; goto fail; }
 
     {
         if (compression_level < 0) compression_level = 0;
         if (compression_level > 9) compression_level = 9;
         char mode[8];
         snprintf(mode, sizeof(mode), "wb%d", compression_level);
-        htsFile *fp = hts_open(path, mode);
+        /* Below BAM_SYNC_MIN_LEVEL, written without a forced sync, like SAM
+         * output (hts_output.h). From it up, synced as before: htslib's syncs,
+         * and the single-threaded writer's periodic sync (hts_periodic_sync.h). */
+        const int synced = compression_level >= BAM_SYNC_MIN_LEVEL;
+        htsFile *fp = hts_open_output(path, mode, synced);
         if (fp == NULL) goto fail;
         /* Attach a BGZF compression thread pool. htslib's ordered tpool
          * emits blocks in dispatch order, so the compressed byte stream is
@@ -158,17 +169,22 @@ bam_writer_t *bam_writer_open(const char *path, const bntseq_t *bns,
                     "thread-pool setup failed); compressing BGZF on the single "
                     "writer thread.\n",
                     n_bgzf_threads);
-        if (sam_hdr_write(fp, hdr) < 0) { hts_close(fp); goto fail; }
+        if (sam_hdr_write(fp, hdr) < 0) { const int e = errno; hts_close(fp); errno = e; goto fail; }
         bam_writer_t *w = (bam_writer_t *)calloc(1, sizeof(*w));
-        if (w == NULL) { hts_close(fp); goto fail; }
+        if (w == NULL) { hts_close(fp); errno = ENOMEM; goto fail; }
         w->fp = fp; w->hdr = hdr; w->tid_map = tid_map;
         w->n_index_contigs = bns->n_seqs;
         hts_periodic_sync_init(&w->sync);
+        if (!synced) w->sync.off = 1;
         return w;
     }
 fail:
-    free(tid_map);
-    sam_hdr_destroy(hdr);
+    {
+        const int e = errno;
+        free(tid_map);
+        sam_hdr_destroy(hdr);
+        errno = e;
+    }
     return NULL;
 }
 

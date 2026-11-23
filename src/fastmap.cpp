@@ -52,6 +52,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "read_memo.h"
 #include "FMI_search.h"
 #include "bam_writer.h"
+#include "hts_output_errno.h" /* bwa_output_strerror */
 #include "bam_threads_default.h"
 #include "meth_bam.h"
 #include "meth_opts.h"
@@ -810,8 +811,10 @@ static void write_bam_records(struct bam_writer_s *bw, bseq1_t *s)
 {
     for (int j = 0; j < s->n_bams; ++j) {
 #ifndef DISABLE_OUTPUT
+        errno = 0;
         if (bam_writer_write(bw, (struct bam1_t *)s->bams[j]) < 0)
-            err_fatal(__func__, "failed to write BAM record");
+            err_fatal(__func__, "failed to write BAM record: %s",
+                      bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
 #else
         (void) bw;
 #endif
@@ -2327,9 +2330,10 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                     meth_bam_group_propagate_qcfail(group, total);
                     for (int j = 0; j < total; ++j) {
 #ifndef DISABLE_OUTPUT
+                        errno = 0;
                         if (meth_bam_writer_write(out_meth_bw, group[j]) < 0)
                             err_fatal(__func__, "failed to write the --meth output: %s",
-                                      errno ? strerror(errno) : "write error");
+                                      bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
 #endif
                         bam_writer_free(group[j]);
                     }
@@ -5732,14 +5736,14 @@ int main_mem(int argc, char *argv[])
         /* --meth writes SAM text through htslib, whose output buffer is st_blksize (4 KiB for
          * a file or pipe): one write(2) per 4 KiB on the write step. Give it the plain SAM
          * path's buffer (BWA_MEM3_OUT_BUFFER, above). A BAM container keeps htslib's. */
-        if (g_meth_bam_writer != NULL && !opt->bam_mode && (is_o || !isatty(fileno(stdout))))
+        if (g_meth_bam_writer != NULL && !opt->bam_mode)
             meth_bam_writer_set_text_buffer(g_meth_bam_writer, mem_sam_out_buffer_bytes());
 #endif
         if (g_meth_bam_writer == NULL) {
             /* Opening also writes the header, so a full disk fails here on a small run. */
             fprintf(stderr, "ERROR: meth: failed to open or write the %s output '%s': %s\n",
                     opt->bam_mode ? "BAM" : "SAM", meth_out_path,
-                    errno ? strerror(errno) : "unknown error");
+                    bwa_output_strerror("unknown error"));
             g_meth_orig_pac = NULL;
             mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
@@ -5751,12 +5755,15 @@ int main_mem(int argc, char *argv[])
         extern char *bwa_pg;
         /* Same header as the SAM path (bwa_build_sam_hdr), which also
          * applies the -H @SQ precedence over the index sidecar. */
+        errno = 0;
         bam_writer = bam_writer_open(bam_path, aux.fmi->idx->bns,
                                      idx_hdr_lines, hdr_line,
                                      bwa_pg, opt->bam_level, opt->compat,
                                      opt->bam_threads);
         if (bam_writer == NULL) {
-            fprintf(stderr, "ERROR: failed to open BAM writer at '%s'\n", bam_path);
+            /* Opening also writes the header, so a full disk can fail here. */
+            fprintf(stderr, "ERROR: failed to open BAM writer at '%s': %s\n", bam_path,
+                    bwa_output_strerror("unknown error"));
             mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
             delete aux.fmi;
@@ -5900,8 +5907,8 @@ int main_mem(int argc, char *argv[])
         /* The last buffered records leave here, so a failure is a failed write. */
         errno = 0;
         if (meth_bam_writer_close(g_meth_bam_writer) != 0) {
-            fprintf(stderr, "ERROR: failed to write or close the --meth output: %s\n",
-                    errno ? strerror(errno) : "write error");
+            fprintf(stderr, "ERROR: failed to write or close the --meth output '%s': %s\n",
+                    is_o ? out_path : "-", bwa_output_strerror("write error"));
             exit_code = 1;
         }
         g_meth_bam_writer = NULL;
@@ -5924,8 +5931,12 @@ int main_mem(int argc, char *argv[])
     }
 
     if (bam_writer != NULL) {
+        /* The last buffered blocks and the EOF marker leave here, so a failure
+         * is a failed write. */
+        errno = 0;
         if (bam_writer_close(bam_writer) != 0) {
-            fprintf(stderr, "[bam_writer] ERROR: close returned non-zero\n");
+            fprintf(stderr, "[bam_writer] ERROR: close returned non-zero (failed to write the BAM output '%s'): %s\n",
+                    is_o ? out_path : "-", bwa_output_strerror("write error"));
             exit_code = 1;
         }
         aux.bam_writer = NULL;

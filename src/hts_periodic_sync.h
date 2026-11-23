@@ -7,15 +7,17 @@
  * htslib's bgzf_close() ends with hflush(), which fdatasync()s an output that
  * is a regular file. htslib's multithreaded BGZF writer (--bam-threads > 0)
  * calls hflush() every 512 blocks while it writes, so the syncs are spread
- * through the run on its writer thread. The single-threaded writer, the
- * default, never does, so the whole output is synced at close: ~3.5 GB of
- * uncompressed BAM took ~6 s after the last record was written on a 500 MB/s
- * EBS volume, with every compute thread idle.
+ * through the run on its writer thread. The single-threaded writer
+ * (--bam-threads 0; --bam=0, its default, is not synced at all, see
+ * hts_output.h) never does, so the whole output would be synced at close.
  *
  * hts_periodic_sync() gives the single-threaded writer the same 512-block
  * cadence. It runs on the thread that writes records -- the pipeline's write
  * step, which overlaps the next batch's compute -- so close is left with at
- * most one interval to sync. It only calls hflush(), which writes out what is
+ * most one interval to sync. Now that --bam=0 is not synced and the default
+ * --bam-threads pool is multithreaded at every compressing level, this serves
+ * only an explicit --bam=1..9 --bam-threads 0, or a run whose thread pool could
+ * not be started. It only calls hflush(), which writes out what is
  * already buffered: the output bytes are unchanged. On a pipe or other
  * non-file output the sync is a no-op (htslib ignores EINVAL from fdatasync).
  *
@@ -58,7 +60,7 @@ static inline void hts_periodic_sync_init(hts_periodic_sync_t *s)
     if (strcmp(env, "0") == 0) s->off = 1;
     else if (strcmp(env, "1") != 0)
         fprintf(stderr, "WARNING: BWA_MEM3_BAM_PERIODIC_SYNC='%s' is not 0 or 1; "
-                        "ignoring it and syncing periodically\n", env);
+                        "ignoring it\n", env);
 }
 
 /* Sync `fp` if HTS_PERIODIC_SYNC_BYTES of BGZF output have been written since

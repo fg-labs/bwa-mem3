@@ -719,7 +719,8 @@ by the end of the pass stayed in memory until the batch's write step, which set
 peak RSS on short runs. The SAM output (stdout or `-o`) now gets a 1 MiB buffer
 before the header is written. The same bytes go out in the same order, so output
 is byte-identical; only the size of each `write(2)` changes. A terminal keeps
-its line buffering.
+the writer's existing buffering: the C library's line buffering for plain SAM,
+and htslib's buffer, which is not flushed at each newline, for `--meth` SAM.
 
 Measured on a 2×150 bp chr21 paired-end sample at `-t 8` (5 interleaved reps,
 clang 19, each host's default SIMD tier): CPU time 0.3–2.7% lower on AWS

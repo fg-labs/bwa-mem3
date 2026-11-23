@@ -59,7 +59,7 @@ extern const uint8_t *g_meth_orig_pac;
  * stale/foreign sidecar and is skipped), and its @CO/@PG/@RG records are
  * forwarded after @SQ, except an @RG/@PG whose ID `hdr_line` also declares
  * (the user's replaces it); its @HD and @SQ lines are dropped. Returns NULL on
- * failure. In primary-only mode, generated ALT SQ and user ALT SQ are omitted;
+ * failure, with errno set. In primary-only mode, generated ALT SQ and user ALT SQ are omitted;
  * sidecar SQ remain identity enrichment only, never an authoritative dictionary.
  * Other user SQ conflicts retain the native methylation error behavior. */
 meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
@@ -72,9 +72,9 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                                         int compression_level,
                                         int n_bgzf_threads);
 
-/* Resize the output buffer of a SAM text writer to `bytes` (0, or a terminal, keeps
- * htslib's own). Only the size of each write(2) changes, never the bytes written. A no-op
- * for a BAM container. */
+/* Resize the output buffer of a SAM text writer to `bytes` (0, or an output that is a
+ * terminal, keeps htslib's own). Only the size of each write(2) changes, never the bytes
+ * written. A no-op for a BAM container. */
 void meth_bam_writer_set_text_buffer(meth_bam_writer_t *w, long bytes);
 
 /* Write one bam1_t carrying ORIGINAL-reference RIDs. Maps tid and mtid once,

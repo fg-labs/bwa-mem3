@@ -838,7 +838,7 @@ held_stdin() {
 for mode in sam bam; do
     out="$W/no/such/dir/x.$mode"
     if [[ $mode == bam ]]; then
-        held_stdin "output open failure ($mode)" "ERROR: failed to open BAM writer at '$out'" --bam -o "$out" "$R"
+        held_stdin "output open failure ($mode)" "ERROR: failed to open BAM writer at '$out': No such file or directory" --bam -o "$out" "$R"
     else
         held_stdin "output open failure ($mode)" "Error: can't open $out output file" -o "$out" "$R"
     fi

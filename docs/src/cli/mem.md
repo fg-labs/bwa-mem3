@@ -142,6 +142,8 @@ Emit BAM instead of SAM. `N` controls BGZF compression: `0` (default when
 CPU and is the recommended mode for piping to `samtools sort`. Values `1`–`9`
 select increasing BGZF deflate levels; use `--bam=6` or `--bam=9` only when
 writing directly to final storage without a downstream sort step.
+Uncompressed BAM, like SAM, is not synced to disk when the run ends;
+compressed BAM is (see [Output → Output format](../user-guide/output.md#output-format)).
 
 For compressed output (`--bam=1..9`) the BGZF deflate is parallelized across a
 thread pool sized by `--bam-threads`, which defaults to `max(2, -t/8)` at
@@ -1750,9 +1752,11 @@ time by 0.3–2.7% on all four (about 1.2 s less system time on x86).
 `BWA_MEM3_OUT_BUFFER` sets the size in bytes: `0` keeps the C library's buffer
 (htslib's, under `--meth`), and any value from 4096 to 268435456 is used as
 given; the default is 1048576 (1 MiB). Any other value is reported on stderr and
-the default kept. Output to a terminal keeps its line buffering. The output is
-byte-identical at any size. `--meth` SAM text, which htslib writes (also in 4
-KiB pieces by default), gets the same buffer; `--meth --bam` keeps htslib's.
+the default kept. Plain SAM to a terminal keeps the C library's line buffering.
+The output is byte-identical at any size. `--meth` SAM text, which htslib writes
+(also in 4 KiB pieces by default), gets the same buffer, except on a terminal,
+where it keeps htslib's own buffer, which is not flushed at each newline;
+`--meth --bam` keeps htslib's.
 
 ### Memory
 

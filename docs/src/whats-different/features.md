@@ -348,6 +348,20 @@ output: a positive value on SAM output (no `--bam`) is inert and prints a one-li
 an out-of-range or malformed value is rejected with a parse error, not clamped), or
 `--bam-threads 0` to force the previous single-threaded deflate.
 
+### Uncompressed BAM and `--meth` SAM output are no longer synced
+
+*Changed in [PR #865](https://github.com/fg-labs/bwa-mem3/pull/865).*
+
+Uncompressed BAM (`--bam=0`, with or without `--meth`) and `--meth` SAM output
+are no longer `fdatasync()`ed: earlier releases wrote them through htslib, which
+syncs a file output as it closes it, so the run ended only once the whole file
+was on disk. They are now written like plain SAM output, which bwa-mem3 (like bwa
+and bwa-mem2) never synced: the run ends when the data is with the operating
+system, and an error the system hits writing it back to disk after the run is no
+longer reported. Compressed BAM (`--bam=1` and up, with or without `--meth`) is
+still synced. If the file must be on disk before the next step, run `sync` after
+the run; see [Output → Output format](../user-guide/output.md#output-format).
+
 The implementation adds `src/bam_writer.{h,cpp}`, a new module that converts
 `mem_aln_t` to `bam1_t` via `mem_aln_to_bam`. htslib v1.21 is pulled in as a
 submodule at `ext/htslib`. On the bwameth.py example fixture (92,961 records),

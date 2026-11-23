@@ -25,7 +25,9 @@
 #include "bam_writer.h"
 #include "bwa.h"
 #include "bwamem.h"
+#include "meth_bam.h"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -223,4 +225,30 @@ TEST_CASE("mem_io bam_writer: without --alt-project primary an ALT contig stays 
     CHECK(std::string(sam_hdr_str(h)).find("@SQ\tSN:chrB_alt\tLN:500\tAH:*\n") != std::string::npos);
     sam_hdr_destroy(h);
     hts_close(in);
+}
+
+TEST_CASE("mem_io bam_writer: a header that cannot be built fails the open with EINVAL"
+          * doctest::test_suite("unit/mem_io")) {
+    // main_mem prints strerror of the errno an open leaves. A failure that is no
+    // I/O error must set it, not leave whatever an earlier successful call did:
+    // errno is set to ENOENT first, which a stale value would still show.
+    Ref ref;
+    bwa_tests::TempDir dir;
+    SUBCASE("--bam: an index sidecar @SQ whose LN is not the contig's") {
+        const char *idx_hdr = "@SQ\tSN:chrA\tLN:999\n@SQ\tSN:chrB\tLN:500";
+        errno = ENOENT;
+        bam_writer_t *w = bam_writer_open(dir.file("bad.bam").c_str(), &ref.bns, idx_hdr, NULL, kPg, 6,
+                                          NULL, 0);
+        CHECK(w == NULL);
+        CHECK(errno == EINVAL);
+        if (w != NULL) bam_writer_close(w);
+    }
+    SUBCASE("--meth: a -H @SQ for a contig the header already has") {
+        errno = ENOENT;
+        meth_bam_writer_t *w = meth_bam_writer_open(dir.file("bad.sam").c_str(), &ref.bns, NULL, NULL,
+                                                    "@SQ\tSN:chrA\tLN:1000", NULL, /*bam*/ 0, 0, 0);
+        CHECK(w == NULL);
+        CHECK(errno == EINVAL);
+        if (w != NULL) meth_bam_writer_close(w);
+    }
 }

@@ -11,7 +11,12 @@
  *   BWA_FI_SYNC_FAIL "<ERRNO>" fails every fdatasync()/fsync() on the output
  *
  * <ERRNO> is EIO or ENOSPC. A failed call does nothing else; a passed-through
- * call runs the real function. */
+ * call runs the real function.
+ *
+ * It also logs setvbuf() on a stream whose descriptor is the output, as
+ * "setvbuf <mode> <size> <rc>", and never fails it: the SAM output buffer
+ * (BWA_MEM3_OUT_BUFFER) is checked by the size given, since stdio's own writes
+ * go through libc-internal calls that LD_PRELOAD cannot see. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -80,3 +85,21 @@ static int sync_common(int fd, const char *name)
 
 int fdatasync(int fd) { return sync_common(fd, "fdatasync"); }
 int fsync(int fd) { return sync_common(fd, "fsync"); }
+
+int setvbuf(FILE *stream, char *buf, int mode, size_t size)
+{
+    static int (*real)(FILE *, char *, int, size_t);
+    if (real == NULL) real = (int (*)(FILE *, char *, int, size_t))dlsym(RTLD_NEXT, "setvbuf");
+    const int rc = real(stream, buf, mode, size);
+    const int err = errno;
+    if (is_target(fileno(stream))) {
+        const char *log = getenv("BWA_FI_LOG");
+        FILE *f = (log != NULL && *log != '\0') ? fopen(log, "a") : NULL;
+        if (f != NULL) {
+            fprintf(f, "setvbuf %d %zu %d\n", mode, size, rc);
+            fclose(f);
+        }
+    }
+    errno = err;
+    return rc;
+}
