@@ -768,6 +768,10 @@ typedef struct
     uint8_t *ref_string;
 } mem_cache;
 
+/* Grow all three per-thread pair arrays to new_wsize plus MAX_LINE_LEN, preserving
+ * their live contents. Updates wsize; callers must reload every pointer alias. */
+void matesw_pair_arrays_grow(mem_cache *mmc, int32_t tid, int64_t new_wsize);
+
 struct read_memo_state;     /* read_memo.h */
 struct read_memo_handoff;   /* read_memo.h */
 
@@ -828,17 +832,38 @@ typedef struct worker_t {
      * holds xbatch_ext * BATCH_SIZE entries per thread and seed_scratch
      * xbatch_ext seed windows. 0 is read as 1. */
     int32_t           xbatch_ext;
+    /* Blocks of BATCH_SIZE reads per paired-end SAM work item without the override
+     * (mem_xbatch_sam_default() at worker_alloc_ref); the SAM pass of its own applies
+     * BWA3_XBATCH_SAM over it. 0 (a worker not sized by worker_alloc_ref) is read as
+     * mem_xbatch_sam_default(1, 0, 0), the reference-independent default. */
+    int32_t           xbatch_sam;
 } worker_t;
 
 /* Blocks of BATCH_SIZE reads per align work item for paired-end (is_pe != 0)
  * or single-end reads against a reference of l_pac bases (0: unknown), see
  * XBATCH_EXT_DEFAULT in macro.h. BWA3_XBATCH_EXT, when set, is returned for
  * every input. */
-int mem_xbatch_ext(int is_pe, int64_t l_pac);
+int mem_xbatch_ext(int is_pe, int64_t l_pac, int is_meth);
 /* Whether a Zen 3 host keeps one block per align item for these inputs: every input
  * except paired-end reads against a reference of 1 to XBATCH_EXT_ZEN3_PE_MAX_LPAC - 1
  * bases (macro.h). Pure; mem_xbatch_ext applies it on Zen 3 only. */
 int mem_xbatch_zen3_one_block(int is_pe, int64_t l_pac);
+/* Blocks per paired-end SAM item for these inputs, without reading the environment. */
+int mem_xbatch_sam_default(int is_pe, int64_t l_pac, int is_meth);
+/* Apply BWA3_XBATCH_SAM over a cached worker default; 0 uses the reference-independent
+ * default. A malformed override is fatal. Call only for a separate paired-end SAM pass. */
+int mem_xbatch_sam_resolve(int default_blocks);
+/* Whether a non-memoized cohort slice emits SAM during alignment (SE, or PE with a
+ * fixed insert size). Whole-batch callers additionally gate fusion on read-memo state.
+ * For smart pairing, pass the classified reads' options, not the CLI's mixed-input flags. */
+int mem_cohort_emits_in_align(const mem_opt_t *opt, const mem_pestat_t *pes0);
+/* Probe width's clip slack: widened ceil numerator; non-positive e_min uses the startup band. */
+int mem_probe_clip_slack(int pen_clip, int e_min);
+/* Whether the aarch64 small-reference pooling rule covers these inputs: paired-end
+ * reads outside --meth (is_meth == 0) against a reference of 1 to
+ * XBATCH_ARM_SMALLREF_MAX_LPAC - 1 bases (macro.h).
+ * Pure and platform-independent: callers apply it on aarch64 Linux builds only. */
+int mem_xbatch_arm_smallref(int is_pe, int64_t l_pac, int is_meth);
 
 /* D3 (--meth, PR-3) helpers. In --meth, this returns the ORIGINAL bns/pac/
  * ref_string the chaining/extension/pairing/output layers must use; outside

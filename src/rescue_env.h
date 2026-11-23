@@ -144,7 +144,8 @@ static inline bool rescue_env_opt_in(const char *name)
  * BWA3_BATCH_PURGE in fastmap.cpp), where a bad value is an error rather than a fallback: `e` is the
  * knob's value (getenv). Unset or empty gives `dflt`; otherwise the whole value must be a decimal
  * integer in [lo, hi] with a digit first (no sign or whitespace) and no overflow, else *bad is set
- * and `dflt` returned (the caller reports the value and exits). */
+ * and `dflt` returned (the caller reports the value and exits). Callers decide whether a knob
+ * applies: BWA3_XBATCH_SAM is not parsed for reads without a separate paired-end SAM pass. */
 static inline long long bwa3_env_int_strict(const char *e, long long lo, long long hi, long long dflt,
                                             bool *bad)
 {

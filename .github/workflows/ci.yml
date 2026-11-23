@@ -878,6 +878,18 @@ jobs:
           BAND_CERT_ROUTING_REQUIRED=1 \
           bash test/regression/band_cert_identity.sh
 
+      - name: mimalloc purge delay at the aarch64 default (per-batch purging of pooled pairs)
+        # mimalloc_purge_delay.sh also runs in canonical-regressions, on x86. Only
+        # aarch64 Linux pools paired-end reads on a small reference by default and
+        # then purges every second batch, so only this row checks that default.
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          BWA_MEM3=./bwa-mem3 \
+          PURGE_PHIX_FA=test/fixtures/phix.fa \
+          PURGE_WORK_DIR=/tmp/mimalloc-purge-delay \
+          PURGE_MIMALLOC_REQUIRED=1 \
+          bash test/regression/mimalloc_purge_delay.sh
+
       - name: Build doctest framework and unit binary
         # Invoke via the parent `test-binaries` target so ARCH_FLAGS
         # propagate from libbwa.a's build into the test CXXFLAGS. Ensures

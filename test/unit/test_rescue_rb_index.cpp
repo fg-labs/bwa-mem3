@@ -396,7 +396,7 @@ TEST_CASE("mem_matesw_batch_post reports the rb of each region it pushes (mem_re
 // capacity. The second case grows the arrays and then queues a job in the same call, so the job
 // must land in the grown (moved) Left128 array and its regid in the grown gar.
 TEST_CASE("mem_matesw_batch_pre grows the pair arrays for the gar slots of an anchor with no job"
-          * doctest::test_suite("unit/rescue_rb_index"))
+          * doctest::test_suite("unit/matesw_capacity"))
 {
     PostFixture f;
     // Frees what the calls below grow or create, also when a REQUIRE throws.
@@ -444,7 +444,7 @@ TEST_CASE("mem_matesw_batch_pre grows the pair arrays for the gar slots of an an
     };
     SUBCASE("an anchor that skips every orientation (no job)")
     {
-        // known_skip 15: every orientation already has a consistent mate, so no job is queued.
+        // known_skip 15: every orientation's distribution failed, so no job is queued.
         const int pcnt = mem_matesw_batch_pre(f.opt, &f.bns, f.pac.data(), f.pes, &a, PostFixture::l_ms,
                                               ms.data(), nullptr, &ma, &f.mmc, 0, gcnt, maxRefLen, maxQerLen,
                                               0, -1, 15);
@@ -466,8 +466,34 @@ TEST_CASE("mem_matesw_batch_pre grows the pair arrays for the gar slots of an an
         CHECK(f.mmc.seqPairArrayLeft128[0] == left1);
         CHECK(f.mmc.seqPairArrayRight128[0] == right1);
     }
+    SUBCASE("a gar-triggered grow preserves earlier orientation slots and queued jobs")
+    {
+        int32_t *old_gar = (int32_t *) f.mmc.seqPairArrayAux[0];
+        for (int32_t i = 0; i < gcnt; ++i) old_gar[i] = 17 + i;
+        const int queued = 3;
+        std::vector<SeqPair> old_left(queued), old_right(queued);
+        for (int i = 0; i < queued; ++i) {
+            std::memset(&old_left[i], 0x31 + i, sizeof(SeqPair));
+            std::memset(&old_right[i], 0x41 + i, sizeof(SeqPair));
+            std::memcpy(&f.mmc.seqPairArrayLeft128[0][i], &old_left[i], sizeof(SeqPair));
+            std::memcpy(&f.mmc.seqPairArrayRight128[0][i], &old_right[i], sizeof(SeqPair));
+        }
+        CHECK(mem_matesw_batch_pre(f.opt, &f.bns, f.pac.data(), f.pes, &a, PostFixture::l_ms,
+                                   ms.data(), nullptr, &ma, &f.mmc, queued, gcnt, maxRefLen, maxQerLen,
+                                   0, -1, 15) == queued);
+        CHECK(f.mmc.wsize[0] > wsize0);
+        const int32_t *gar = (const int32_t *) f.mmc.seqPairArrayAux[0];
+        for (int32_t i = 0; i < gcnt; ++i) CHECK(gar[i] == 17 + i);
+        for (int r = 0; r < 4; ++r) CHECK(gar[gcnt + r] == -1);
+        for (int i = 0; i < queued; ++i) {
+            CHECK(std::memcmp(&f.mmc.seqPairArrayLeft128[0][i], &old_left[i], sizeof(SeqPair)) == 0);
+            CHECK(std::memcmp(&f.mmc.seqPairArrayRight128[0][i], &old_right[i], sizeof(SeqPair)) == 0);
+        }
+        touch_all();
+    }
     SUBCASE("an anchor that queues one job after the grow")
     {
+        f.pes[0].failed = 0;
         // known_skip 14: only orientation 0 (mate forward, at a larger coordinate) is rescued; the
         // mate's bases are the reference at 400, inside that window, so the job is queued, and it
         // must land in the grown (moved) Left128 array, its index in the grown gar.

@@ -76,11 +76,10 @@ namespace { struct SpEncodeScope {
     ~SpEncodeScope() { if (on) sp_encode_add(sp_thread_cpu() - t0); }
 }; }
 
-/* The small-integer log table (log_int.h): one object, filled before main. Its constructor runs
- * during static initialisation, before main's SIMD host-floor check, so on x86 it is built
- * without AVX (and kept out of line, so no AVX caller inlines it): a CPU below the build's floor
- * reaches main and is rejected there instead of faulting here. log() is the same libm call, so
- * every value is unchanged. */
+/* The small-integer log table (log_int.h): one object, filled before main. Build this
+ * constructor without AVX and keep it out of line to avoid an AVX fault here before
+ * main's host-floor check. This protects this initializer only: other translation
+ * units' initializers still use the build's ISA flags. log() is unchanged. */
 #if defined(__x86_64__) || defined(__i386__)
 __attribute__((target("no-avx"), noinline))
 #endif
@@ -5203,7 +5202,7 @@ int mem_kernel2_core(FMI_search *fmi,
 /* Blocks of BATCH_SIZE reads per align work item (XBATCH_EXT_DEFAULT) and per
  * paired-end SAM work item (XBATCH_SAM_DEFAULT), see macro.h. BWA3_XBATCH_EXT /
  * BWA3_XBATCH_SAM override the defaults for A/B runs; a value outside
- * 1..XBATCH_MAX is an error rather than a silent clamp. */
+ * 1..XBATCH_MAX is an error when the caller reads that knob, not a silent clamp. */
 static int mem_xbatch_env(const char *name, int dflt)
 {
     const char *e = getenv(name);
@@ -5229,24 +5228,52 @@ static bool mem_host_is_zen3(void)
 /* The build's XBATCH_EXT_DEFAULT, except one block per item on AMD Zen 3
  * unless the reads are paired-end and the reference is small (l_pac below
  * XBATCH_EXT_ZEN3_PE_MAX_LPAC), see macro.h. */
-static int mem_xbatch_ext_host_default(int is_pe, int64_t l_pac)
+static int mem_xbatch_ext_host_default(int is_pe, int64_t l_pac, int is_meth)
 {
+#if defined(__aarch64__) && defined(__linux__)
+    if (mem_xbatch_arm_smallref(is_pe, l_pac, is_meth)) return XBATCH_ARM_SMALLREF_EXT;
+#else
+    (void) is_meth;
+#endif
     if (XBATCH_EXT_DEFAULT > 1 && mem_host_is_zen3() && mem_xbatch_zen3_one_block(is_pe, l_pac)) return 1;
     return XBATCH_EXT_DEFAULT;
 }
 
 int mem_xbatch_zen3_one_block(int is_pe, int64_t l_pac) { return !(is_pe && l_pac > 0 && l_pac < XBATCH_EXT_ZEN3_PE_MAX_LPAC); }
 
-int mem_xbatch_ext(int is_pe, int64_t l_pac)
+int mem_xbatch_arm_smallref(int is_pe, int64_t l_pac, int is_meth)
 {
-    static const int env = mem_xbatch_env("BWA3_XBATCH_EXT", 0);
-    return env > 0 ? env : mem_xbatch_ext_host_default(is_pe, l_pac);
+    return is_pe && !is_meth && l_pac > 0 && l_pac < XBATCH_ARM_SMALLREF_MAX_LPAC;
 }
 
-static int mem_xbatch_sam(void)
+int mem_xbatch_ext(int is_pe, int64_t l_pac, int is_meth)
 {
-    static const int v = mem_xbatch_env("BWA3_XBATCH_SAM", XBATCH_SAM_DEFAULT);
-    return v;
+    static const int env = mem_xbatch_env("BWA3_XBATCH_EXT", 0);
+    return env > 0 ? env : mem_xbatch_ext_host_default(is_pe, l_pac, is_meth);
+}
+
+/* Blocks of BATCH_SIZE reads per paired-end SAM work item without the override:
+ * XBATCH_SAM_DEFAULT, except XBATCH_ARM_SMALLREF_SAM on aarch64 Linux for paired-end
+ * reads against a small reference outside --meth (see XBATCH_ARM_SMALLREF_MAX_LPAC in
+ * macro.h). Reads no environment, so a run that never has a paired-end SAM pass of its
+ * own (single-end, or a paired-end cohort whose SAM the align pass emits) is not stopped
+ * by a malformed BWA3_XBATCH_SAM. */
+int mem_xbatch_sam_default(int is_pe, int64_t l_pac, int is_meth)
+{
+#if defined(__aarch64__) && defined(__linux__)
+    if (mem_xbatch_arm_smallref(is_pe, l_pac, is_meth)) return XBATCH_ARM_SMALLREF_SAM;
+#else
+    (void) is_pe; (void) l_pac; (void) is_meth;
+#endif
+    return XBATCH_SAM_DEFAULT;
+}
+
+/* Resolve a paired-end SAM pass's cached worker default, with the environment
+ * taking precedence. Only callers that need a separate SAM pass may parse it. */
+int mem_xbatch_sam_resolve(int default_blocks)
+{
+    static const int env = mem_xbatch_env("BWA3_XBATCH_SAM", 0);
+    return env > 0 ? env : default_blocks > 0 ? default_blocks : mem_xbatch_sam_default(1, 0, 0);
 }
 
 static inline int worker_xbatch_ext(const worker_t *w)
@@ -5661,7 +5688,7 @@ static inline void mem_prefetch_cigar_ref(const bntseq_t *bns, const uint8_t *pa
     __builtin_prefetch(&pac[pf], 0, 0);
 }
 
-/* Rescue rounds: a paired-end SAM item of several BATCH_SIZE blocks (mem_xbatch_sam)
+/* Rescue rounds: a paired-end SAM item of several BATCH_SIZE blocks (mem_xbatch_sam_resolve)
  * runs its mate rescue in rounds, each a run of consecutive pairs whose rescue
  * jobs share one batched kswv run. A round closes at a block boundary once it
  * holds at least BWA3_RESCUE_ROUND_JOBS jobs (RESCUE_ROUND_JOBS_DEFAULT), or at
@@ -5883,14 +5910,14 @@ static void mem_kt_for_emit(void (*func)(void*,int,int,int), worker_t &w, int n,
 
 /* Full align work item: xbatch_ext blocks of BATCH_SIZE reads (see worker_bwt_aln).
  * A single-end pass takes at most the single-end block count, which differs
- * from the paired-end one only on Zen 3 with a small reference
+ * from the paired-end one on Zen 3 and aarch64 Linux with a small reference
  * (mem_xbatch_ext): that covers the unpaired reads of a -p run, whose worker
  * was sized for paired-end items. */
 static inline long mem_align_item_reads(const worker_t &w, const mem_opt_t *opt)
 {
     int blocks = worker_xbatch_ext(&w);
     if (!(opt->flag & MEM_F_PE)) {
-        const int se = mem_xbatch_ext(0, 0);
+        const int se = mem_xbatch_ext(0, 0, 0);
         if (blocks > se) blocks = se;
     }
     return (long) BATCH_SIZE * blocks;
@@ -5905,7 +5932,9 @@ static void mem_kt_for_sam(worker_t &w, int n)
     /* Paired-end: an item's mate-rescue jobs share one batched kswv run, so a
      * larger item fills its lane groups better. worker_sam borrows no per-tid
      * scratch sized by the item (its rescue buffers grow on demand). */
-    const long batch = (w.opt->flag & MEM_F_PE) ? (long) BATCH_SIZE * mem_xbatch_sam() : BATCH_SIZE;
+    const long batch = (w.opt->flag & MEM_F_PE)
+        ? (long) BATCH_SIZE * mem_xbatch_sam_resolve(w.xbatch_sam)
+        : BATCH_SIZE;
     mem_kt_for_emit(worker_sam, w, n, batch);
 }
 
@@ -5973,7 +6002,7 @@ static inline void mem_publish_fixed_insert_high(mem_opt_t *opt, const mem_pesta
 /* Does a cohort slice's SAM depend only on its own reads? Single-end always;
  * paired-end only when -I supplied the insert-size distribution, since then
  * pairing never reads the rest of the cohort's regions. */
-static inline bool mem_cohort_emits_in_align(const mem_opt_t *opt, const mem_pestat_t *pes0)
+int mem_cohort_emits_in_align(const mem_opt_t *opt, const mem_pestat_t *pes0)
 {
     return !(opt->flag & MEM_F_PE) || pes0 != NULL;
 }
@@ -8969,12 +8998,19 @@ static bool probe_rung_stats_enabled()
 
 /* With BWA3_PROBE_RUNG_STATS=1, one [probe-rung-skip16] line per 16-bit ladder that ran the
  * skip, printed after its narrow rung's call: how many of its n pairs skipped the narrow rung
- * (bsw16_probe_skip_front) and how many that call was handed (ran). */
+ * (bsw16_probe_skip_front) and the caller's derived count, ran = n - skipped.
+ * This is not an independent count of pairs scored by the kernel. */
 static void probe_rung_report_skip16(int is_left, int skipped, int n, int ran)
 {
     if (n > 0 && probe_rung_stats_enabled())
         fprintf(stderr, "[probe-rung-skip16] side=%s maxlen=%d skipped=%d of=%d ran=%d\n",
                 is_left ? "left" : "right", bsw16_probe_maxlen(), skipped, n, ran);
+}
+
+/* Clip slack for the probe's width choice; non-positive extension uses the startup band. */
+int mem_probe_clip_slack(int pen_clip, int e_min)
+{
+    return e_min > 0 ? (int)(((int64_t)pen_clip + e_min - 1) / e_min) : ADAPTIVE_BAND_START;
 }
 
 static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_alnreg_v *av_v,
@@ -9024,8 +9060,7 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
      * re-runs the ladder. This is a heuristic width choice only; the certificate is still evaluated
      * at the actual run width, so byte-identity is unchanged. */
     const int e_min = opt->e_del < opt->e_ins ? opt->e_del : opt->e_ins;
-    const int clip_slack = (e_min > 0) ? (int) (((int64_t) pen_clip + e_min - 1) / e_min)   /* ceil, no wrap */
-                                       : ADAPTIVE_BAND_START;
+    const int clip_slack = mem_probe_clip_slack(pen_clip, e_min);
     /* A negative probe band is FP_PROBE_BAND_NUM0 (ungapped_ext.h): a non-HIT pair whose band
      * numerator is <= 0 needs no width beyond the clip slack, so it probes as tb = 0. */
     auto w_need_of = [&](int tb) { return bsw_probe_w_need(tb, clip_slack); };
@@ -9920,28 +9955,10 @@ static inline void stage_seed_extension(
         sp.regid = (int)(a - av->a);
 
         if (numPairsLeft >= *wsize_pair) {
-            if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating seqPairArrays, in Left\n", tid);
-            *wsize_pair +=  1024;
-            // assert(*wsize_pair > numPairsLeft);
-            *wsize_pair += numPairsLeft + 1024;
-            SeqPair *seqPairArrayAux_new = (SeqPair *) realloc(seqPairArrayAux,
-                                                  (*wsize_pair + MAX_LINE_LEN)
-                                                  * sizeof(SeqPair));
-            xassert(seqPairArrayAux_new != NULL, "out of memory: seqPairArrayAux");
-            seqPairArrayAux = seqPairArrayAux_new;
-            mmc->seqPairArrayAux[tid] = seqPairArrayAux;
-            SeqPair *seqPairArrayLeft128_new = (SeqPair *) realloc(seqPairArrayLeft128,
-                                                      (*wsize_pair + MAX_LINE_LEN)
-                                                      * sizeof(SeqPair));
-            xassert(seqPairArrayLeft128_new != NULL, "out of memory: seqPairArrayLeft128");
-            seqPairArrayLeft128 = seqPairArrayLeft128_new;
-            mmc->seqPairArrayLeft128[tid] = seqPairArrayLeft128;
-            SeqPair *seqPairArrayRight128_new = (SeqPair *) realloc(seqPairArrayRight128,
-                                                       (*wsize_pair + MAX_LINE_LEN)
-                                                       * sizeof(SeqPair));
-            xassert(seqPairArrayRight128_new != NULL, "out of memory: seqPairArrayRight128");
-            seqPairArrayRight128 = seqPairArrayRight128_new;
-            mmc->seqPairArrayRight128[tid] = seqPairArrayRight128;
+            matesw_pair_arrays_grow(mmc, tid, *wsize_pair + numPairsLeft + 2048);
+            seqPairArrayAux = mmc->seqPairArrayAux[tid];
+            seqPairArrayLeft128 = mmc->seqPairArrayLeft128[tid];
+            seqPairArrayRight128 = mmc->seqPairArrayRight128[tid];
         }
 
 
@@ -10221,28 +10238,10 @@ static inline void stage_seed_extension(
 
         if (numPairsRight >= *wsize_pair)
         {
-            if (bwa_verbose >= 4) fprintf(stderr, "[0000] [%0.4d] Re-allocating seqPairArrays Right\n", tid);
-            *wsize_pair += 1024;
-            // assert(*wsize_pair > numPairsRight);
-            *wsize_pair += numPairsLeft + 1024;
-            SeqPair *seqPairArrayAux_new = (SeqPair *) realloc(seqPairArrayAux,
-                                                  (*wsize_pair + MAX_LINE_LEN)
-                                                  * sizeof(SeqPair));
-            xassert(seqPairArrayAux_new != NULL, "out of memory: seqPairArrayAux");
-            seqPairArrayAux = seqPairArrayAux_new;
-            mmc->seqPairArrayAux[tid] = seqPairArrayAux;
-            SeqPair *seqPairArrayLeft128_new = (SeqPair *) realloc(seqPairArrayLeft128,
-                                                      (*wsize_pair + MAX_LINE_LEN)
-                                                      * sizeof(SeqPair));
-            xassert(seqPairArrayLeft128_new != NULL, "out of memory: seqPairArrayLeft128");
-            seqPairArrayLeft128 = seqPairArrayLeft128_new;
-            mmc->seqPairArrayLeft128[tid] = seqPairArrayLeft128;
-            SeqPair *seqPairArrayRight128_new = (SeqPair *) realloc(seqPairArrayRight128,
-                                                       (*wsize_pair + MAX_LINE_LEN)
-                                                       * sizeof(SeqPair));
-            xassert(seqPairArrayRight128_new != NULL, "out of memory: seqPairArrayRight128");
-            seqPairArrayRight128 = seqPairArrayRight128_new;
-            mmc->seqPairArrayRight128[tid] = seqPairArrayRight128;
+            matesw_pair_arrays_grow(mmc, tid, *wsize_pair + numPairsLeft + 2048);
+            seqPairArrayAux = mmc->seqPairArrayAux[tid];
+            seqPairArrayLeft128 = mmc->seqPairArrayLeft128[tid];
+            seqPairArrayRight128 = mmc->seqPairArrayRight128[tid];
         }
 
         sp.len2 = l_query - qe;
@@ -11313,7 +11312,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
                      * track pair_ar_aux (distinct from pair_ar after the retry swap),
                      * not the static seqPairArrayAux which pair_ar can alias. */
-        /* the narrow rung's call, as run: the pairs it was handed (run_n) next to the skip */
+        /* Report the caller's slice arithmetic, not a kernel-side observation. */
         if (i == 0 && opt->band_cert && init_w < opt->w) probe_rung_report_skip16(1, nskip16l, nump, run_n);
 
         // CHN-16: dead tprof[PE5]/[PE6] counters removed (every worker bumped column 0)
@@ -11709,7 +11708,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
                      * track pair_ar_aux (distinct from pair_ar after the retry swap),
                      * not the static seqPairArrayAux which pair_ar can alias. */
-        /* the narrow rung's call, as run: the pairs it was handed (run_n) next to the skip */
+        /* Report the caller's slice arithmetic, not a kernel-side observation. */
         if (i == 0 && opt->band_cert && init_w < opt->w) probe_rung_report_skip16(0, nskip16r, nump, run_n);
 
         // CHN-16: dead tprof[PE7]/[PE8] counters removed (every worker bumped column 0)

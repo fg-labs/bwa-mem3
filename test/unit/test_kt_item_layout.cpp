@@ -19,6 +19,7 @@
 #include "kthread.h"
 #include "bwamem.h"   // worker_t
 #include "macro.h"    // BATCH_SIZE
+#include "rescue_env.h"
 
 #include <algorithm>
 #include <atomic>
@@ -373,4 +374,78 @@ TEST_CASE("kt_for_guided: every read is handed to exactly one callback, with and
     CHECK(g_hold_timed_out == 0);
     kt_pool_destroy();
     free(w);
+}
+
+TEST_CASE("xbatch: the aarch64 small-reference pooling rule covers paired-end reads on small references only, outside --meth"
+          * doctest::test_suite("unit/kt_for")) {
+    CHECK(mem_xbatch_arm_smallref(1, 46709983LL, 0));                         // chr21
+    CHECK(mem_xbatch_arm_smallref(1, XBATCH_ARM_SMALLREF_MAX_LPAC - 1, 0));
+    CHECK_FALSE(mem_xbatch_arm_smallref(1, XBATCH_ARM_SMALLREF_MAX_LPAC, 0));
+    CHECK_FALSE(mem_xbatch_arm_smallref(1, 3099922541LL, 0));                 // hg38
+    CHECK_FALSE(mem_xbatch_arm_smallref(0, 46709983LL, 0));                   // single-end
+    CHECK_FALSE(mem_xbatch_arm_smallref(1, 0, 0));                            // unknown reference
+    CHECK_FALSE(mem_xbatch_arm_smallref(1, 46709983LL, 1));                // --meth
+#if defined(__aarch64__) && defined(__linux__)
+    CHECK(mem_xbatch_sam_default(1, 46709983LL, 0) == XBATCH_ARM_SMALLREF_SAM);
+    CHECK(mem_xbatch_sam_default(1, 3099922541LL, 0) == XBATCH_SAM_DEFAULT);
+#endif
+    CHECK(mem_xbatch_sam_default(0, 46709983LL, 0) == XBATCH_SAM_DEFAULT);
+    CHECK(mem_xbatch_sam_default(1, 0, 0) == XBATCH_SAM_DEFAULT);
+    if (getenv("BWA3_XBATCH_EXT") == NULL) {
+#if defined(__aarch64__) && defined(__linux__)
+        CHECK(mem_xbatch_ext(1, 46709983LL, 0) == XBATCH_ARM_SMALLREF_EXT);
+        CHECK(mem_xbatch_ext(1, 3099922541LL, 0) == XBATCH_EXT_DEFAULT);
+#endif
+        CHECK(mem_xbatch_ext(0, 46709983LL, 0) == mem_xbatch_ext(0, 0, 0));
+    }
+}
+
+TEST_CASE("xbatch: SAM item parser accepts decimal spellings and rejects invalid values"
+          * doctest::test_suite("unit/kt_for")) {
+    const struct { const char *value; long long expected; bool bad; } cases[] = {
+        {nullptr, 0, false}, {"", 0, false},
+        {"1", 1, false}, {"2", 2, false}, {"3", 3, false}, {"4", 4, false},
+        {"5", 5, false}, {"6", 6, false}, {"7", 7, false}, {"8", 8, false},
+        {"01", 1, false}, {"08", 8, false}, {"0008", 8, false},
+        {"0000000000000000000000000000000000000008", 8, false},
+        {"0", 0, true}, {"000", 0, true}, {"9", 0, true}, {"0009", 0, true},
+        {"+1", 0, true}, {"-1", 0, true}, {" 1", 0, true}, {"\t1", 0, true},
+        {"1 ", 0, true}, {"1x", 0, true}, {"0x1", 0, true}, {"1.0", 0, true},
+        {"abc", 0, true}, {"9223372036854775808", 0, true},
+        {"99999999999999999999999999999999999999", 0, true}
+    };
+    for (const auto &c : cases) {
+        CAPTURE(c.value);
+        bool bad = !c.bad;
+        CHECK(bwa3_env_int_strict(c.value, 1, XBATCH_MAX, 0, &bad) == c.expected);
+        CHECK(bad == c.bad);
+    }
+}
+
+TEST_CASE("xbatch: SAM resolver applies the environment over the worker default"
+          * doctest::test_suite("unit/kt_for")) {
+    bool bad = false;
+    // Reuse the production grammar so valid decimal spellings cannot skip this test.
+    const int override_blocks = (int)bwa3_env_int_strict(getenv("BWA3_XBATCH_SAM"), 1, XBATCH_MAX, 0, &bad);
+    // Fatal rejection is exercised in separate CLI processes (the resolver is cached).
+    if (bad) {
+        MESSAGE("skipped: invalid BWA3_XBATCH_SAM belongs to the CLI rejection test");
+        return;
+    }
+    for (int blocks : {0, 1, 4, 8})
+        CHECK(mem_xbatch_sam_resolve(blocks) == (override_blocks ? override_blocks :
+              blocks ? blocks : mem_xbatch_sam_default(1, 0, 0)));
+}
+
+TEST_CASE("xbatch: cohort SAM fusion depends on pairing and fixed inserts"
+          * doctest::test_suite("unit/kt_for")) {
+    mem_opt_t *opt = mem_opt_init();
+    REQUIRE(opt != nullptr);
+    mem_pestat_t pes[4] = {};
+    for (int pe : {0, MEM_F_PE}) {
+        opt->flag = pe;
+        CHECK(mem_cohort_emits_in_align(opt, nullptr) == !pe);
+        CHECK(mem_cohort_emits_in_align(opt, pes));
+    }
+    free(opt);
 }

@@ -685,13 +685,13 @@ TEST_CASE("bandedSWA tier call: dedup's in-place layout keeps every pair whole"
     // A pool of distinct jobs, all inside the 8-bit envelope at w (so one pool serves every
     // tier call). Random bases, lengths and h0: no two coincide at this seed.
     std::vector<ExtPair> pool;
-    int attempts = 0;
     while ((int)pool.size() < n) {
-        REQUIRE(++attempts < 100 * n);
         ExtPair p;
         const int len2 = 1 + (int)(rng() % 100), len1 = len2 + (int)(rng() % 60);
         p.h0 = 1 + (int)(rng() % 60);
-        if (!bsw8_envelope_ok(len1, len2, w, sc.a, sc.zdrop, p.h0)) continue;
+        // These fixed bounds fit the numeric 8-bit envelope regardless of the
+        // dispatch-only BWAMEM3_DISABLE_BSW8 override: h0 <= 60, len2 <= 100, a = 1.
+        REQUIRE(p.h0 + len2 * sc.a < 254);
         p.target.resize(len1);
         for (auto &c : p.target) c = (uint8_t)(rng() % 4);
         p.query.resize(len2);
@@ -844,8 +844,10 @@ TEST_CASE("bandedSWA tier call: dedup keeps jobs apart that differ only in the m
         pool.push_back(p);
     }
     const int distinct = (int)pool.size();
+    // Explicit tier calls do not consult the dispatch override. The fixed
+    // lengths, h0 and scoring keep every job inside the numeric 8-bit envelope.
     for (const ExtPair &p : pool)
-        REQUIRE(bsw8_envelope_ok((int)p.target.size(), (int)p.query.size(), w, sc.a, sc.zdrop, p.h0));
+        REQUIRE(p.h0 + (int)std::min(p.target.size(), p.query.size()) * sc.a < 254);
     for (int a = 0; a < distinct; a++)   // the pool really is distinct, and agrees at both ends
         for (int b = a + 1; b < distinct; b++) {
             const ExtPair &x = pool[a], &y = pool[b];

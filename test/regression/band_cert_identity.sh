@@ -475,18 +475,14 @@ if ! diff -q "$def_stripped" "$raw_stripped" > /dev/null; then
 fi
 echo "PASS: SAM-text default (certified band) is byte-identical to --no-band-cert (@PG excluded)"
 
-# Long 16-bit pairs skip the narrow rung (BWA3_BSW16_PROBE_MAXLEN, default 160, which the long
-# pairs' 142-189 bp extensions straddle). Every pair on the rung (0) and no pair on it (1) must
-# give the same SAM as --no-band-cert too. The [probe-rung-skip16] records (BWA3_PROBE_RUNG_STATS=1),
-# printed after each 16-bit ladder's narrow-rung call, show the setting routed the pairs: at 0 none
-# of a ladder's pairs skipped the rung and the call was handed all of them (ran = of > 0), at 1 all
-# of them skipped and the call was handed none (ran = 0), so the cutoff is checked where the rung
-# scores, not only where it partitions. Every record carries all five fields, and ladders on both the left and the
-# right extension had pairs (either side alone would not show the other was routed). Neither
-# cutoff tells the shorter side from the longer one (at 1 every pair skips under either rule), and
-# this fixture does not place an extension's lengths at a cutoff, so the rule itself (min(len1,
-# len2) >= cutoff, at 159/180 vs 160/180) is pinned by test/unit/test_bsw16_probe_skip.cpp.
-for maxlen in 0 1; do
+# Long 16-bit pairs skip the narrow rung at BWA3_BSW16_PROBE_MAXLEN (default 160).
+# Check all-run (0), all-skip (1), and mixed (160) partitions against --no-band-cert.
+# Each [probe-rung-skip16] record reports the caller's derived count (ran = of -
+# skipped), not an independent observation from the kernel. Require the fields
+# explicitly and positive counts on both extension sides; the mixed leg must
+# actually contain a partially skipped slice. The shorter-side boundary rule is
+# pinned separately by test/unit/test_bsw16_probe_skip.cpp.
+for maxlen in 0 1 160; do
     BWA3_BSW16_PROBE_MAXLEN=$maxlen BWA3_PROBE_RUNG_STATS=1 "$BWA_MEM3" mem "$ref" "$r1" "$r2" \
         2> "$BAND_CERT_WORK_DIR/maxlen.err" | grep -v '^@PG' > "$BAND_CERT_WORK_DIR/maxlen.sam"
     if ! diff -q "$BAND_CERT_WORK_DIR/maxlen.sam" "$raw_stripped" > /dev/null; then
@@ -501,11 +497,13 @@ for maxlen in 0 1; do
             if (!("side" in f) || !("maxlen" in f) || !("skipped" in f) || !("of" in f) || !("ran" in f)) { bad = 1; next }
             if (f["side"] != "left" && f["side"] != "right") { bad = 1; next }
             if (f["maxlen"] + 0 != m + 0 || f["of"] + 0 <= 0) bad = 1
-            if (f["skipped"] + 0 != (m == 0 ? 0 : f["of"] + 0)) bad = 1
-            if (f["ran"] + 0 != (m == 0 ? f["of"] + 0 : 0)) bad = 1
+            if (f["skipped"] + 0 < 0 || f["skipped"] + 0 > f["of"] + 0) bad = 1
+            if (m != 160 && f["skipped"] + 0 != (m == 0 ? 0 : f["of"] + 0)) bad = 1
+            if (f["ran"] + 0 != f["of"] - f["skipped"]) bad = 1
+            if (f["skipped"] + 0 > 0 && f["skipped"] + 0 < f["of"] + 0) mixed++
             pairs[f["side"]] += f["of"]
         }
-        END { if (bad || pairs["left"] + 0 == 0 || pairs["right"] + 0 == 0) exit 1 }
+        END { if (bad || pairs["left"] + 0 == 0 || pairs["right"] + 0 == 0 || (m == 160 && !mixed)) exit 1 }
     ' "$BAND_CERT_WORK_DIR/maxlen.err"; then
         echo "FAIL: [probe-rung-skip16] records missing or wrong at BWA3_BSW16_PROBE_MAXLEN=$maxlen" >&2
         grep '^\[probe-rung-skip16\]' "$BAND_CERT_WORK_DIR/maxlen.err" | head -10 >&2 || true

@@ -12,8 +12,9 @@
 #
 # The fixture is a reference holding 64 identical copies of a 1 kb unit, and
 # 8192 read pairs drawn from that unit: every read has 64 equally good hits, so
-# each end has the full 50 anchors, and no pair is proper, so the insert-size
-# estimate fails and every anchor skips all four rescue orientations (no job).
+# each end has the full 50 anchors. No pair is uniquely placed, so the insert-size
+# estimate fails in every orientation, no pair is proper, and every anchor skips
+# all four rescue orientations (no job).
 # The run at BWA3_XBATCH_SAM=8 must exit 0 and match the run at 1 (one block
 # per item) byte for byte. A plain build can survive the overrun, so this is
 # fully meaningful only under ASAN, where the old code aborts with a
@@ -22,7 +23,8 @@
 # least 50 hits (HN), so each end reaches the anchor cap, and
 # BWA3_RESCUE_ROUND_STATS=1 must report no rescue job at either setting and
 # fewer rounds at 8 than at 1, so the 8-block items ran as rounds of job-less
-# anchors spanning several blocks.
+# anchors spanning several blocks. Verbose [rescue-gar-grow] diagnostics must
+# report need above old capacity at 8, proving a gar reservation caused a grow.
 #
 # Inputs:
 #   BWA_MEM3 — the bwa-mem3 binary under test
@@ -82,7 +84,7 @@ awk -v ref="$WORK/rep.fa" -v r1="$WORK/r1.fq" -v r2="$WORK/r2.fq" 'BEGIN {
 
 for x in 1 8; do
     rc=0
-    BWA3_XBATCH_SAM=$x BWA3_RESCUE_ROUND_STATS=1 "$BWA_MEM3" mem -t 1 "$WORK/rep.fa" "$WORK/r1.fq" "$WORK/r2.fq" \
+    BWA3_XBATCH_SAM=$x BWA3_RESCUE_ROUND_STATS=1 "$BWA_MEM3" mem -v 4 -t 1 "$WORK/rep.fa" "$WORK/r1.fq" "$WORK/r2.fq" \
         > "$WORK/x$x.raw" 2> "$WORK/x$x.err" || rc=$?
     if [ "$rc" -ne 0 ]; then
         grep -m 5 -E 'AddressSanitizer|#[0-3] ' "$WORK/x$x.err" >&2 || tail -5 "$WORK/x$x.err" >&2
@@ -125,5 +127,15 @@ rounds() {
 r1=$(rounds 1) || fail "BWA3_XBATCH_SAM=1 reported no [rescue-rounds] record, or queued rescue jobs, so the fixture does not give job-less anchors"
 r8=$(rounds 8) || fail "BWA3_XBATCH_SAM=8 reported no [rescue-rounds] record, or queued rescue jobs, so the fixture does not give job-less anchors"
 [ "$r8" -lt "$r1" ] || fail "BWA3_XBATCH_SAM=8 ran $r8 rescue rounds, not fewer than the $r1 at 1, so no round spanned several blocks"
+# The shared grow helper also serves extension staging. Require the diagnostic
+# from the gar reservation itself, with a need above its old capacity.
+awk '/^\[rescue-gar-grow\]/ {
+    for (k in f) delete f[k]
+    for (i = 2; i <= NF; i++) { j = index($i, "="); f[substr($i, 1, j - 1)] = substr($i, j + 1) }
+    seen++
+    if (!("need" in f) || !("capacity" in f) || f["need"] + 0 <= f["capacity"] + 0) bad = 1
+}
+END { if (!seen || bad) exit 1 }' "$WORK/x8.err" \
+    || fail "BWA3_XBATCH_SAM=8: missing or invalid gar-growth evidence (need must exceed old capacity)"
 
 echo "PASS: mate-rescue orientation slots hold every anchor of an 8-block item (BWA3_XBATCH_SAM=8 == 1, 50 anchors per end, no rescue jobs)"

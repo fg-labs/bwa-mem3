@@ -93,6 +93,27 @@ std::atomic<uint64_t> g_rescue_stat_narrowed{0};   /* ... that banded the SW    
 std::atomic<uint64_t> g_rescue_stat_skipped{0};    /* ... that dropped the SW        */
 #endif
 
+/* Grow this tid's three pair arrays (seqPairArrayAux, seqPairArrayLeft128, seqPairArrayRight128,
+ * which share mem_cache::wsize) to new_wsize pairs plus the MAX_LINE_LEN pad. They move, so a
+ * caller reloads every pointer it holds into them. */
+void matesw_pair_arrays_grow(mem_cache *mmc, int32_t tid, int64_t new_wsize)
+{
+    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating seqPairs in %s\n", tid, __func__);
+    mmc->wsize[tid] = new_wsize;
+    const size_t bytes = (size_t)(new_wsize + MAX_LINE_LEN) * sizeof(SeqPair);
+    // realloc into a temp + xassert: a failed grow must not leak
+    // the old block and leave a NULL slot that later writes deref.
+    SeqPair *tmp_aux = (SeqPair *) realloc(mmc->seqPairArrayAux[tid], bytes);
+    xassert(tmp_aux != NULL, "out of memory: seqPairArrayAux");
+    mmc->seqPairArrayAux[tid] = tmp_aux;
+    SeqPair *tmp_left = (SeqPair *) realloc(mmc->seqPairArrayLeft128[tid], bytes);
+    xassert(tmp_left != NULL, "out of memory: seqPairArrayLeft128");
+    mmc->seqPairArrayLeft128[tid] = tmp_left;
+    SeqPair *tmp_right = (SeqPair *) realloc(mmc->seqPairArrayRight128[tid], bytes);
+    xassert(tmp_right != NULL, "out of memory: seqPairArrayRight128");
+    mmc->seqPairArrayRight128[tid] = tmp_right;
+}
+
 namespace {
 
 /* Result of one anchor scan. `scanned` is the contract that matters: it is false
@@ -346,27 +367,6 @@ static uint8_t *matesw_skip_slot(mem_cache *mmc, int32_t tid, int64_t anchor)
     return &mmc->rescue_skip_set[tid][anchor];
 }
 
-/* Grow this tid's three pair arrays (seqPairArrayAux, seqPairArrayLeft128, seqPairArrayRight128,
- * which share mem_cache::wsize) to new_wsize pairs plus the MAX_LINE_LEN pad. They move, so a
- * caller reloads every pointer it holds into them. */
-static void matesw_pair_arrays_grow(mem_cache *mmc, int32_t tid, int64_t new_wsize)
-{
-    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating seqPairs in %s\n", tid, __func__);
-    mmc->wsize[tid] = new_wsize;
-    const size_t bytes = (size_t)(new_wsize + MAX_LINE_LEN) * sizeof(SeqPair);
-    // realloc into a temp + xassert: a failed grow must not leak
-    // the old block and leave a NULL slot that later writes deref.
-    SeqPair *tmp_aux = (SeqPair *) realloc(mmc->seqPairArrayAux[tid], bytes);
-    xassert(tmp_aux != NULL, "out of memory: seqPairArrayAux");
-    mmc->seqPairArrayAux[tid] = tmp_aux;
-    SeqPair *tmp_left = (SeqPair *) realloc(mmc->seqPairArrayLeft128[tid], bytes);
-    xassert(tmp_left != NULL, "out of memory: seqPairArrayLeft128");
-    mmc->seqPairArrayLeft128[tid] = tmp_left;
-    SeqPair *tmp_right = (SeqPair *) realloc(mmc->seqPairArrayRight128[tid], bytes);
-    xassert(tmp_right != NULL, "out of memory: seqPairArrayRight128");
-    mmc->seqPairArrayRight128[tid] = tmp_right;
-}
-
 /* The anchor at gcnt owns gar[gcnt .. gcnt + 3] (one slot per orientation), and gar is this tid's
  * seqPairArrayAux read as int32_t. The pcnt check in mem_matesw_batch_pre grows the pair arrays
  * only for the SW jobs it queues, but every anchor takes its four slots, including one that queues
@@ -379,8 +379,13 @@ static int32_t *matesw_gar_reserve(mem_cache *mmc, int32_t tid, int32_t gcnt)
     xassert(gcnt >= 0, "mate-rescue slot count overflowed");
     const int64_t need = (int64_t)gcnt + 4;
     const int64_t per_pair = (int64_t)(sizeof(SeqPair) / sizeof(int32_t));
-    if ((mmc->wsize[tid] + MAX_LINE_LEN) * per_pair < need)
+    const int64_t capacity = (mmc->wsize[tid] + MAX_LINE_LEN) * per_pair;
+    if (capacity < need) {
+        if (bwa_verbose >= 4)
+            fprintf(stderr, "[rescue-gar-grow] tid=%d need=%lld capacity=%lld\n",
+                    tid, (long long)need, (long long)capacity);
         matesw_pair_arrays_grow(mmc, tid, (need + per_pair - 1) / per_pair - MAX_LINE_LEN + 1024);
+    }
     return (int32_t *) mmc->seqPairArrayAux[tid];
 }
 

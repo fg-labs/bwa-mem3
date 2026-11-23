@@ -12,8 +12,9 @@
  * so a lookup is a plain load: a function-local static would cost a thread-safe init-guard check
  * per call, and a copy per including unit. log is not constexpr, so it cannot be a compile-time
  * table. Nothing computes a MAPQ during static initialisation. The constructor is defined out of
- * line in bwamem.cpp, built without AVX on x86: it runs before main's SIMD host-floor check, so
- * it must not fault on a CPU below the build's floor (version and help still run there). */
+ * line in bwamem.cpp, built without AVX on x86 because it runs before main's SIMD host-floor
+ * check. This is a local constraint, not a guarantee for other static initializers,
+ * which are still compiled with their translation units' ISA flags. */
 #include <math.h>
 #include <stdint.h>
 

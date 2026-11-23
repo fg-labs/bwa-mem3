@@ -10,11 +10,24 @@
 // of 0 or below moves nothing and leaves the array untouched.
 
 #include <algorithm>
+#include <climits>
 #include <vector>
 
 #include "doctest/doctest.h"
 #include "bandedSWA.h"
 #include "bwamem.h"
+
+TEST_CASE("probe clip slack: the ceil numerator does not wrap"
+          * doctest::test_suite("unit/bandedswa")) {
+    CHECK(mem_probe_clip_slack(INT_MAX, 2) == 1073741824);
+    CHECK(mem_probe_clip_slack(INT_MAX, 1) == INT_MAX);
+    CHECK(mem_probe_clip_slack(INT_MAX, INT_MAX) == 1);
+    CHECK(mem_probe_clip_slack(8, 3) == 3);
+    CHECK(mem_probe_clip_slack(0, 2) == 0);
+    CHECK(mem_probe_clip_slack(-20, 3) == -6);
+    CHECK(mem_probe_clip_slack(8, 0) == ADAPTIVE_BAND_START);
+    CHECK(mem_probe_clip_slack(8, -1) == ADAPTIVE_BAND_START);
+}
 
 namespace {
 

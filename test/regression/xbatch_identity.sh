@@ -10,9 +10,10 @@
 # pairs share an item or a round must not change any record: this compares
 # BWA3_XBATCH_SAM=1 (one block per item) against several pooled settings,
 # unsorted, on paired-end reads (inferred insert size, --dedup-reads on, every
-# cohort sliced, both round extremes), at more than one thread count. (Under -I
-# the SAM is emitted in the align pass, whose items BWA3_XBATCH_EXT sizes, so -I
-# is compared in the extension section below.)
+# cohort sliced, both round extremes), at more than one thread count. Under -I
+# with whole-read memoization and verification inactive, SAM is emitted in the
+# align pass, whose items BWA3_XBATCH_EXT sizes; -I is compared in the extension
+# section too, with separate routing controls below for active memoization.
 #
 # An align work item of BWA3_XBATCH_EXT blocks seeds and chains each block on
 # its own and then extends all of the item's chains together. Which reads share
@@ -30,7 +31,8 @@
 # multi-block align item report itself and its rounds on stderr: a run at 8
 # blocks must report at least one and a run at 1 none, every such item must run
 # one round at BWA3_EXT_ROUND_SEEDS=0 and as many rounds as blocks at 1. Bad
-# values of the knobs must be rejected.
+# values of the knobs must be rejected, except that a single-end run, which has no
+# paired-end SAM pass, never reads BWA3_XBATCH_SAM.
 #
 # Inputs (env vars):
 #   BWA_MEM3          — path to the bwa-mem3 binary under test
@@ -42,7 +44,8 @@ set -euo pipefail
 # The knobs this script sets per run; an exported value must not leak into the
 # runs that leave them at their defaults.
 unset BWA3_XBATCH_SAM BWA3_XBATCH_EXT BWA3_EXT_ROUND_SEEDS BWA3_RESCUE_ROUND_JOBS \
-    BWA3_SE_GUIDED BWA3_SE_GUIDED_MIN BWA3_SE_GUIDED_DIV BWA3_XBATCH_STATS BWA3_RESCUE_ROUND_STATS
+    BWA3_SE_GUIDED BWA3_SE_GUIDED_MIN BWA3_SE_GUIDED_DIV BWA3_XBATCH_STATS BWA3_RESCUE_ROUND_STATS \
+    BWAMEM3_DEDUP_READS BWAMEM3_DEDUP_READS_VERIFY BWA_MEM3_COHORT_SLICES BWA_MEM3_COHORT_SLICE_ALL
 for v in BWA_MEM3 XBATCH_SYN_FA XBATCH_WORK_DIR; do
     if [[ -z ${!v:-} ]]; then
         echo "FAIL: $v must be set" >&2
@@ -114,6 +117,18 @@ awk -v out1="$W/pe_1.fq" -v out2="$W/pe_2.fq" '
 for f in pe_1.fq pe_2.fq se.fq; do
     [[ -s "$W/$f" ]] || fail "empty fixture $f"
 done
+
+# Ordinary paired input is known before output opens or alignment starts. A typo
+# must fail there; -p may contain only singletons, so it is classified later.
+if env BWA3_XBATCH_SAM=x "$BWA_MEM3" mem "$W/ref.fa" "$W/pe_1.fq" "$W/pe_2.fq" > "$W/early.sam" 2> "$W/early.err"; then
+    fail "BWA3_XBATCH_SAM=x was accepted on paired input"
+fi
+grep -q 'BWA3_XBATCH_SAM must be an integer' "$W/early.err" || fail "paired input: no invalid-SAM-item diagnostic"
+[[ ! -s "$W/early.sam" ]] || fail "paired input: SAM header written before invalid-SAM-item rejection"
+if grep -q 'Calling kt_for' "$W/early.err"; then
+    fail "paired input: alignment started before invalid-SAM-item rejection"
+fi
+ok "invalid paired-end SAM item size is rejected before output and alignment"
 
 # run <tag> <blocks> <threads> [env assignments] [extra mem flags...]
 run() {
@@ -336,6 +351,56 @@ for bad in -1 x 2x " 5" "+5" 99999999999999999999; do
     fi
     grep -q "BWA3_EXT_ROUND_SEEDS must be a non-negative integer" "$W/bad.err" || fail "BWA3_EXT_ROUND_SEEDS=$bad: no error message"
 done
+# BWA3_XBATCH_SAM sizes only the paired-end SAM pass, so a single-end run never
+# reads it: a malformed value there must neither stop the run nor change a record.
+"$BWA_MEM3" mem "$W/ref.fa" "$W/se.fq" 2> "$W/nosam.err" | grep -v '^@PG' > "$W/nosam.ref" \
+    || fail "single-end: mem exited non-zero"
+env BWA3_XBATCH_SAM=x "$BWA_MEM3" mem "$W/ref.fa" "$W/se.fq" 2> "$W/nosam.err" > "$W/nosam.sam" || {
+    cat "$W/nosam.err" >&2
+    fail "single-end: BWA3_XBATCH_SAM=x stopped a run with no paired-end SAM pass"
+}
+[[ $(grep -vc '^@' "$W/nosam.ref") -gt 0 ]] || fail "single-end: no alignment records"
+grep -v '^@PG' "$W/nosam.sam" | cmp -s - "$W/nosam.ref" || fail "single-end: BWA3_XBATCH_SAM=x changed the records"
+ok "a malformed BWA3_XBATCH_SAM is not read by a single-end run"
+# -I fuses paired SAM only when the whole-read memo and its verification do
+# not run. Sliced cohorts bypass that memo even when its mode is on. -p may
+# classify every read as a singleton. All these actual fused routes ignore it.
+for route in fixed smart-se fixed-sliced; do
+    envs=()
+    args=(-t 1 --cohort-slices 0 --dedup-reads off -I "400,40" "$W/ref.fa" "$W/pe_1.fq" "$W/pe_2.fq")
+    [[ $route == smart-se ]] && args=(-t 1 -p "$W/ref.fa" "$W/se.fq")
+    if [[ $route == fixed-sliced ]]; then
+        envs=(BWA_MEM3_COHORT_SLICE_ALL=1)
+        args=(-t 1 -v 4 -K 2000000 --cohort-slices 4 --cohort-ramp-ratio 2 --dedup-reads on -I "400,40" "$W/ref.fa" "$W/pe_1.fq" "$W/pe_2.fq")
+    fi
+    env ${envs[@]+"${envs[@]}"} "$BWA_MEM3" mem "${args[@]}" > "$W/$route.ref.sam" 2> "$W/$route.ref.err" || fail "$route baseline"
+    env BWA3_XBATCH_SAM=x ${envs[@]+"${envs[@]}"} "$BWA_MEM3" mem "${args[@]}" > "$W/$route.sam" 2> "$W/$route.err" || fail "$route: unused BWA3_XBATCH_SAM rejected"
+    grep -v '^@PG' "$W/$route.ref.sam" > "$W/$route.ref.body"
+    grep -v '^@PG' "$W/$route.sam" > "$W/$route.body"
+    [[ $(grep -vc '^@' "$W/$route.body") -gt 0 ]] || fail "$route: no alignment records"
+    cmp -s "$W/$route.ref.body" "$W/$route.body" || fail "$route: unused BWA3_XBATCH_SAM changed records"
+    if [[ $route == fixed-sliced ]]; then
+        grep -q 'cohort_reserve:' "$W/$route.err" || fail "$route: no sliced cohort reached the align entry"
+    fi
+done
+ok "actually fused -I and singleton-only -p runs ignore a malformed BWA3_XBATCH_SAM"
+# On/auto memoization and the verification instrument can each force a separate
+# SAM pass under -I. Rejection here is data-dependent, not a startup guarantee.
+for mode in on auto verify; do
+    envs=()
+    memo=$mode
+    if [[ $mode == verify ]]; then
+        memo=off
+        envs=(BWAMEM3_DEDUP_READS_VERIFY=1)
+    fi
+    if env BWA3_XBATCH_SAM=x ${envs[@]+"${envs[@]}"} "$BWA_MEM3" mem -t 1 --cohort-slices 0 --dedup-reads "$memo" -I "400,40" \
+        "$W/ref.fa" "$W/pe_1.fq" "$W/pe_2.fq" > "$W/fixed-$mode.sam" 2> "$W/fixed-$mode.err"; then
+        fail "fixed-$mode: a separate paired-end SAM pass accepted BWA3_XBATCH_SAM=x"
+    fi
+    grep -q '3. Calling kt_for - worker_sam' "$W/fixed-$mode.err" || fail "fixed-$mode: no separate SAM pass ran"
+    grep -q 'BWA3_XBATCH_SAM must be an integer' "$W/fixed-$mode.err" || fail "fixed-$mode: no invalid-SAM-item diagnostic"
+done
+ok "-I with active read memoization or verification rejects a malformed BWA3_XBATCH_SAM in its separate pass"
 # A malformed BWA3_RESCUE_ROUND_JOBS is reported and the default used, as for the
 # other rescue knobs (rescue_env_int).
 for bad in -1 x; do
