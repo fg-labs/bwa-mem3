@@ -15,6 +15,7 @@
 #include "bwa_shm.h"
 #include "framework/stderr_capture.h"
 #include "framework/temp_dir.h"
+#include "framework/scoped_env.h"
 
 #include <algorithm>
 #include <semaphore.h>
@@ -45,13 +46,25 @@ static char private_control[32], private_lock[32], private_index[32];
 // g_fake_frsize is the allocation unit the probe reports (f_bavail counts
 // whole units of it).
 static int g_wait_s = 30;
-static long long g_fake_free_bytes = -1;
+static long long g_fake_free_bytes = -1, g_retry_free_bytes = -1;
 static unsigned long g_fake_frsize = 1;
+static uint64_t *g_finish_tag = NULL;
+static int g_statvfs_calls = 0, g_statvfs_fail_call = 0;
 static int fake_statvfs(const char *, struct statvfs *v) {
-    if (g_fake_free_bytes < 0) return -1;
+    ++g_statvfs_calls;
+    if (g_statvfs_calls == g_statvfs_fail_call) { errno = EIO; return -1; }
+    const long long free_bytes = g_statvfs_calls > 1 && g_retry_free_bytes >= 0
+                                   ? g_retry_free_bytes : g_fake_free_bytes;
+    if (free_bytes < 0) return -1;
     memset(v, 0, sizeof *v);
     v->f_frsize = g_fake_frsize;
-    v->f_bavail = (fsblkcnt_t)((unsigned long long)g_fake_free_bytes / g_fake_frsize);
+    v->f_bavail = (fsblkcnt_t)((unsigned long long)free_bytes / g_fake_frsize);
+    // Finish after recording this free-space sample, before the next
+    // reservation walk. A later probe may report fewer free bytes.
+    if (g_finish_tag != NULL) {
+        __atomic_store_n(g_finish_tag, BWA_SHM_SEED_JUMP_TAG, __ATOMIC_RELEASE);
+        g_finish_tag = NULL;
+    }
     return 0;
 }
 // How long `shm -d` waits for a stager lock that another process holds.
@@ -99,6 +112,38 @@ static int test_unlink(const char *path) {
 #define BWA_SHM_STAGE_TOKEN test_token
 #define BWA_SHM_STAGE_WAIT_S g_wait_s
 #define BWA_SHM_STATVFS fake_statvfs
+// Refuse only the section-directory (1) or tag-page (2) mapping, not headers.
+static int g_probe_fail_part = 0;
+static void *test_probe_mmap(size_t len, int fd, off_t off) {
+    if ((g_probe_fail_part == 1 && off == 0) || (g_probe_fail_part == 2 && off != 0)) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    return mmap(NULL, len, PROT_READ, MAP_SHARED, fd, off);
+}
+#define BWA_SHM_PROBE_MMAP test_probe_mmap
+// Either capacity sample may lose access to another stage's header.
+static int g_header_fail_sample = -1;
+static int g_header_failures = 0;
+static void *test_header_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    if (g_statvfs_calls == g_header_fail_sample && len == sizeof(bwa_shm_header_t) &&
+        prot == PROT_READ && off == 0) {
+        ++g_header_failures;
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    return mmap(addr, len, prot, flags, fd, off);
+}
+// Report nonzero allocation after the failed header read, even on macOS where
+// POSIX shm st_blocks is zero, so wrongly crediting those blocks is observable.
+static bool g_credit_after_header_fail = false;
+static int test_credit_fstat(int fd, struct stat *st) {
+    const int rc = fstat(fd, st);
+    if (rc == 0 && g_credit_after_header_fail && g_header_failures != 0) st->st_blocks = 8;
+    return rc;
+}
+#define mmap test_header_mmap
+#define fstat test_credit_fstat
 #undef BWA_SHM_CTL_NAME
 #undef BWA_SHM_LOCK_NAME
 #undef BWA_SHM_IDX_PREFIX
@@ -106,6 +151,8 @@ static int test_unlink(const char *path) {
 #define BWA_SHM_LOCK_NAME private_lock
 #define BWA_SHM_IDX_PREFIX private_index
 #include "../src/bwa_shm.cpp"
+#undef mmap
+#undef fstat
 #undef BWA_SHM_CTL_NAME
 #undef BWA_SHM_LOCK_NAME
 #undef BWA_SHM_IDX_PREFIX
@@ -860,22 +907,65 @@ void check_two_entries() {
     std::printf("ok 9 multi-entry registry survives reclaim and removal\n");
 }
 
+// Compute the full stage size and an independent depth-zero size, including
+// its smaller directory. A refusal needs less free space than index_only.
+void check_staged_seed_table(const std::string &prefix, bool expected);
+
+void stage_sizes(const std::string &prefix, uint64_t *need, uint64_t *index_only) {
+    uint8_t *disk = NULL;
+    CHECK(bwa_shm_pack_from_disk(prefix.c_str(), &disk, need) == 0);
+    free(disk);
+    bwa_shm_layout_t l;
+    CHECK(bwa_shm_compute(prefix.c_str(), &l) == 0);
+    CHECK(l.total_size == *need);
+    bwa_shm_layout_free(&l);
+    {
+        const bwa_tests::ScopedEnv depth_zero("BWA3_BWTSEED_JUMP", "0");
+        CHECK(bwa_shm_compute(prefix.c_str(), &l) == 0);
+    }
+    CHECK(l.seed_jump_sec < 0);
+    *index_only = l.total_size;
+    bwa_shm_layout_free(&l);
+}
+
+// The size of POSIX segment `name` (0 if it cannot be read).
+uint64_t segment_bytes(const std::string &name) {
+    const int fd = shm_open(name.c_str(), O_RDONLY, 0);
+    struct stat st;
+    const bool ok = fd >= 0 && fstat(fd, &st) == 0;
+    if (fd >= 0) close(fd);
+    return ok ? (uint64_t)st.st_size : 0;
+}
+
 // 10. Free-space preflight counts other in-progress stages as used.
 void check_capacity() {
     Names n({"cap", "other"});
     const std::string prefix = n.prefix("cap");
-    uint8_t *disk = NULL;
-    uint64_t need = 0;
-    CHECK(bwa_shm_pack_from_disk(prefix.c_str(), &disk, &need) == 0);
-    free(disk);
-    // Another live stager has reserved `need` bytes; free space covers one index.
+    uint64_t need = 0, index_only = 0;
+    stage_sizes(prefix, &need, &index_only);
+    // Another live stager has declared `need` bytes and written only its
+    // header. The preflight reserves the part it has not allocated yet (all of
+    // it where st_blocks is not reported, as on macOS; see 10b), and what is
+    // left is one byte short of even the index without its seed jump table.
     make_segment(n.segments[1], sizeof(bwa_shm_header_t), 0, (uint64_t)getpid(), 9);
     register_entry("other", (int64_t)need);
-    g_fake_free_bytes = (long long)need + (long long)need / 2;
+    uint64_t other_allocated = 0;
+    {
+        const int fd = shm_open(n.segments[1].c_str(), O_RDONLY, 0);
+        CHECK(fd >= 0);
+        struct stat st;
+        CHECK(fstat(fd, &st) == 0);
+        close(fd);
+        if (st.st_blocks > 0) other_allocated = (uint64_t)st.st_blocks * 512u;
+    }
+    const long long reserved = other_allocated < need ? (long long)(need - other_allocated) : 0;
+    g_fake_free_bytes = reserved + (long long)index_only - 1;
     CHECK(exited(wait_status(spawn_stage(prefix, HOOK_NONE)), 1));
     CHECK(!segment_exists(n.segments[0]));
-    g_fake_free_bytes = 2 * (long long)need;
+    g_fake_free_bytes = 2 * (long long)need;   // room for both: staged with its table
     CHECK(exited(wait_status(spawn_stage(prefix, HOOK_NONE)), 0));
+    CHECK(segment_bytes(n.segments[0]) >= need);
+    check_staged_seed_table(prefix, true);
     g_fake_free_bytes = -1;
     std::printf("ok 10 preflight subtracts in-progress stages\n");
 }
@@ -886,10 +976,8 @@ void check_capacity() {
 void check_capacity_allocated() {
     Names n({"cap2", "full"});
     const std::string prefix = n.prefix("cap2");
-    uint8_t *disk = NULL;
-    uint64_t need = 0;
-    CHECK(bwa_shm_pack_from_disk(prefix.c_str(), &disk, &need) == 0);
-    free(disk);
+    uint64_t need = 0, index_only = 0;
+    stage_sizes(prefix, &need, &index_only);
     make_segment(n.segments[1], (size_t)need, 0, (uint64_t)getpid(), 9, 0, /*fill=*/true);
     register_entry("full", (int64_t)need);
     const int fd = shm_open(n.segments[1].c_str(), O_RDONLY, 0);
@@ -900,14 +988,366 @@ void check_capacity_allocated() {
     const bool reported = st.st_blocks > 0;
     if (reported) CHECK((uint64_t)st.st_blocks * 512u >= need);
     const long long reserved = reported ? 0 : (long long)need;
-    g_fake_free_bytes = (long long)need + reserved - 1;
+    // one byte short of even the index without its seed jump table
+    g_fake_free_bytes = (long long)index_only + reserved - 1;
     CHECK(exited(wait_status(spawn_stage(prefix, HOOK_NONE)), 1));
     CHECK(!segment_exists(n.segments[0]));
-    g_fake_free_bytes = (long long)need + reserved;
+    g_fake_free_bytes = (long long)need + reserved;   // exactly the stage with its table
     CHECK(exited(wait_status(spawn_stage(prefix, HOOK_NONE)), 0));
+    CHECK(segment_bytes(n.segments[0]) >= need);
+    check_staged_seed_table(prefix, true);
     g_fake_free_bytes = -1;
     std::printf("ok 10b preflight reserves only the unwritten part of a stage%s\n",
                 reported ? "" : " (st_blocks not reported: whole stage reserved)");
+}
+
+// A published index header with a sparse, still-unfilled optional table. Only
+// the header, section directory and tag are touched, leaving a real reservation
+// on hosts that report allocated blocks as well as those that do not.
+struct PendingTable {
+    static constexpr uint64_t bytes = 64ULL << 20;
+    void *map = MAP_FAILED;
+    size_t len = 0;
+    bwa_shm_seed_jump_meta_t *meta = NULL;
+    uint64_t remaining = 0;
+    explicit PendingTable(const std::string &segment) {
+        make_segment(segment, bytes, BWA_SHM_MAGIC, (uint64_t)getpid(), 9);
+        const int fd = shm_open(segment.c_str(), O_RDWR, 0);
+        CHECK(fd >= 0);
+        const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+        len = 2 * page;
+        map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) close(fd);
+        CHECK(map != MAP_FAILED);
+        auto *hdr = (bwa_shm_header_t *)map;
+        hdr->n_sections = 1;
+        auto *section = (bwa_shm_section_t *)((uint8_t *)map + sizeof *hdr);
+        section->kind = BWA_SHM_SEC_SEED_JUMP;
+        section->offset = page;
+        section->size = sizeof(bwa_shm_seed_jump_meta_t);
+        meta = (bwa_shm_seed_jump_meta_t *)((uint8_t *)map + page);
+        std::memset(meta, 0, sizeof *meta);
+        struct stat st;
+        const bool sized = fstat(fd, &st) == 0;
+        close(fd);
+        try {
+            CHECK(sized);
+            const uint64_t allocated = st.st_blocks > 0 ? (uint64_t)st.st_blocks * 512u : 0;
+            CHECK(allocated < bytes);
+            remaining = bytes - allocated;
+            register_entry("other", bytes);
+        } catch (...) {
+            munmap(map, len);
+            map = MAP_FAILED;
+            throw;
+        }
+    }
+    ~PendingTable() {
+        g_probe_fail_part = 0;
+        g_header_fail_sample = -1;
+        g_credit_after_header_fail = false;
+        g_finish_tag = NULL;
+        g_fake_free_bytes = -1;
+        g_retry_free_bytes = -1;
+        g_statvfs_fail_call = 0;
+        if (map != MAP_FAILED) munmap(map, len);
+    }
+};
+
+// A failed directory or tag-page probe must not release a live table fill's
+// reservation. Otherwise another stage can consume its unwritten capacity.
+void check_capacity_unreadable_table() {
+    for (int part : {1, 2}) {
+        Names n({"probe", "other"});
+        const std::string prefix = n.prefix("probe");
+        uint64_t need = 0, index_only = 0;
+        stage_sizes(prefix, &need, &index_only);
+        PendingTable other(n.segments[1]);
+        g_probe_fail_part = part;
+        bwa_shm_header_t hdr;
+        CHECK(name_state("other", &hdr) == SEG_BAD);
+        std::vector<staging_need> needs;
+        CHECK(ctl_walk(staging_bytes_cb, &needs) == 0);
+        CHECK(needs.size() == 1 && needs[0].l_mem == PendingTable::bytes &&
+              needs[0].l_mem - needs[0].allocated == other.remaining);
+        g_fake_free_bytes = (long long)(other.remaining + index_only - 1);
+        CHECK(test_private_shm_stage(prefix.c_str(), false, -1, 1) == -1);
+        CHECK(!segment_exists(n.segments[0]));
+        CHECK(entries() == std::vector<std::string>{"other"});
+    }
+    std::printf("ok unreadable directory and tag probes retain live table reservations\n");
+}
+
+// Inspect the section an attached reader would reuse; size and complete index
+// status alone do not establish that a filled seed table is present. Each
+// check is its own CHECK, so check_seed_table_view_guards can tell which fired.
+void check_seed_table_view(const uint8_t *base, size_t len, bool expected) {
+    CHECK(base != NULL);
+    CHECK(len >= sizeof(bwa_shm_header_t));
+    const auto *hdr = (const bwa_shm_header_t *)base;
+    CHECK(hdr->total_size >= sizeof *hdr);
+    CHECK(hdr->total_size <= len);
+    CHECK(hdr->n_sections <= (hdr->total_size - sizeof *hdr) / sizeof(bwa_shm_section_t));
+    const auto *directory = (const bwa_shm_section_t *)(base + sizeof *hdr);
+    const bwa_shm_section_t *seed = NULL;
+    unsigned count = 0;
+    for (unsigned i = 0; i < hdr->n_sections; ++i) {
+        if (directory[i].kind == BWA_SHM_SEC_SEED_JUMP) {
+            seed = &directory[i];
+            ++count;
+        }
+    }
+    CHECK(count == (expected ? 1u : 0u));
+    if (seed != NULL) {
+        CHECK(seed->size <= hdr->total_size);
+        CHECK(seed->offset <= hdr->total_size - seed->size);
+        CHECK(seed->size >= sizeof(bwa_shm_seed_jump_meta_t));
+        CHECK(seed->offset % BWA_SHM_SEED_JUMP_ALIGN == 0);
+        const auto *meta = (const bwa_shm_seed_jump_meta_t *)(base + seed->offset);
+        CHECK(__atomic_load_n(&meta->tag, __ATOMIC_ACQUIRE) == BWA_SHM_SEED_JUMP_TAG);
+    }
+}
+
+void check_staged_seed_table(const std::string &prefix, bool expected) {
+    struct View {
+        uint8_t *base;
+        size_t map_len;
+        ~View() { if (base != NULL) bwa_shm_detach(base, map_len); }
+    } view{NULL, 0};
+    size_t len = 0;
+    view.base = bwa_shm_attach(prefix.c_str(), &len, &view.map_len);
+    CHECK(view.base != NULL);
+    check_seed_table_view(view.base, len, expected);
+}
+
+// A lookup failure is not proof that the directory omits an optional entry,
+// and each check on a present entry rejects on its own. Each header and
+// presence case breaks one check, keeps the others valid, and must be rejected
+// by that check (its CHECK text); the short-mapping and NULL cases also break
+// later checks and are rejected first by check order. The absence cases show that a SEED_JUMP
+// entry, complete or malformed, is counted as present rather than skipped. The
+// segment declares kTotal bytes inside a buffer twice that size, so a view that
+// skipped the broken check would still read only inside the buffer.
+void check_seed_table_view_guards() {
+    constexpr uint64_t kTotal = 512, kOff = 256;
+    constexpr uint64_t kMeta = sizeof(bwa_shm_seed_jump_meta_t);
+    alignas(64) uint8_t data[2 * kTotal];
+    auto *hdr = (bwa_shm_header_t *)data;
+    auto *dir = (bwa_shm_section_t *)(data + sizeof *hdr);
+    auto tag_at = [&](uint64_t off, uint64_t tag) { std::memcpy(data + off, &tag, sizeof tag); };
+    // One complete SEED_JUMP entry at kOff (or, `present` false, no entry).
+    auto reset = [&](bool present) {
+        std::memset(data, 0, sizeof data);
+        hdr->magic = BWA_SHM_MAGIC;
+        hdr->version = BWA_SHM_VERSION;
+        hdr->total_size = kTotal;
+        hdr->n_sections = 1;
+        dir[0].kind = present ? BWA_SHM_SEC_SEED_JUMP : BWA_SHM_SEC_FMI_SCALARS;
+        dir[0].offset = kOff;
+        dir[0].size = kMeta;
+        tag_at(kOff, BWA_SHM_SEED_JUMP_TAG);
+    };
+    // Rejected, and by the CHECK whose text contains `by`.
+    auto rejected = [&](bool expected, const char *by, size_t len = sizeof data) {
+        try {
+            check_seed_table_view(data, len, expected);
+        } catch (const std::runtime_error &e) {
+            const std::string want = std::string("CHECK failed: ") + by + " (line ";
+            if (std::string(e.what()).find(want) != std::string::npos) return true;
+            std::fprintf(stderr, "rejected by another check: %s\n", e.what());
+        }
+        return false;
+    };
+    const char *const kCount = "count == (expected ? 1u : 0u)";
+    // Controls: a complete entry is present; no entry kind is absence.
+    reset(true);
+    check_seed_table_view(data, sizeof data, true);
+    reset(false);
+    check_seed_table_view(data, sizeof data, false);
+    hdr->n_sections = 0;
+    check_seed_table_view(data, sizeof data, false);
+
+    // Absence: any SEED_JUMP entry, complete or malformed, is not absence.
+    for (int mode = 0; mode < 3; ++mode) {
+        reset(true);
+        if (mode == 1) dir[0].offset = kTotal + 1;
+        if (mode == 2) dir[0].size = kTotal;
+        CHECK(rejected(false, kCount));
+    }
+
+    // Header checks, with the entry matching `expected` so only the header is
+    // malformed. A total_size below the header is tested as absence only: as
+    // presence, the entry's extent check would also reject it.
+    for (bool expected : {false, true}) {
+        reset(expected);
+        hdr->total_size = sizeof data + 1;     // past the mapping
+        CHECK(rejected(expected, "hdr->total_size <= len"));
+        reset(expected);
+        hdr->n_sections = (kTotal - sizeof *hdr) / sizeof *dir + 1;  // directory past total_size
+        CHECK(rejected(expected, "hdr->n_sections <= (hdr->total_size - sizeof *hdr) / sizeof(bwa_shm_section_t)"));
+    }
+    reset(false);
+    hdr->total_size = sizeof *hdr - 8;         // shorter than its own header
+    CHECK(rejected(false, "hdr->total_size >= sizeof *hdr"));
+    // A mapping shorter than a header, and none at all: rejected first by check order.
+    reset(true);
+    CHECK(rejected(true, "len >= sizeof(bwa_shm_header_t)", sizeof *hdr - 1));
+    bool null_rejected = false;                // no mapping at all
+    try {
+        check_seed_table_view(NULL, sizeof data, true);
+    } catch (const std::runtime_error &e) {
+        null_rejected = std::string(e.what()).find("CHECK failed: base != NULL (line ") != std::string::npos;
+    }
+    CHECK(null_rejected);
+
+    // Presence: each check on the entry rejects on its own.
+    reset(true);                               // no SEED_JUMP entry
+    dir[0].kind = BWA_SHM_SEC_FMI_SCALARS;
+    CHECK(rejected(true, kCount));
+    reset(true);                               // two SEED_JUMP entries, both complete
+    hdr->n_sections = 2;
+    dir[1] = dir[0];
+    CHECK(rejected(true, kCount));
+    reset(true);                               // size past the segment
+    dir[0].size = kTotal + kMeta;
+    CHECK(rejected(true, "seed->size <= hdr->total_size"));
+    reset(true);                               // extent ends past the segment
+    dir[0].offset = kTotal;
+    tag_at(kTotal, BWA_SHM_SEED_JUMP_TAG);
+    CHECK(rejected(true, "seed->offset <= hdr->total_size - seed->size"));
+    reset(true);                               // smaller than its metadata
+    dir[0].size = kMeta - 8;
+    CHECK(rejected(true, "seed->size >= sizeof(bwa_shm_seed_jump_meta_t)"));
+    reset(true);                               // misaligned
+    dir[0].offset = kOff + 8;
+    tag_at(kOff + 8, BWA_SHM_SEED_JUMP_TAG);
+    CHECK(rejected(true, "seed->offset % BWA_SHM_SEED_JUMP_ALIGN == 0"));
+    const char *const kTag = "__atomic_load_n(&meta->tag, __ATOMIC_ACQUIRE) == BWA_SHM_SEED_JUMP_TAG";
+    reset(true);                               // still being filled (tag 0)
+    tag_at(kOff, 0);
+    CHECK(rejected(true, kTag));
+    reset(true);                               // finished without a table
+    tag_at(kOff, BWA_SHM_SEED_JUMP_ABSENT);
+    CHECK(rejected(true, kTag));
+    std::printf("ok seed-table view rejects each malformed directory or entry on its own\n");
+}
+
+// A fill completing after reservation sampling must get one fresh conservative
+// sample before a table is omitted or the index is refused; never wait for it.
+void check_capacity_resample() {
+    for (bool would_reject : {false, true}) {
+        Names n({"retry", "other"});
+        const std::string prefix = n.prefix("retry");
+        uint64_t need = 0, index_only = 0;
+        stage_sizes(prefix, &need, &index_only);
+        PendingTable other(n.segments[1]);
+        g_fake_free_bytes = (long long)(would_reject ? need : other.remaining + index_only);
+        g_finish_tag = &other.meta->tag;
+        g_statvfs_calls = 0;
+        CHECK(test_private_shm_stage(prefix.c_str(), false, -1, 1) == 0);
+        CHECK(segment_bytes(n.segments[0]) >= need);
+        CHECK(bwa_shm_test_complete(prefix.c_str()) == 1);
+        check_staged_seed_table(prefix, true);
+        CHECK(g_statvfs_calls == 2 && g_finish_tag == NULL);
+    }
+    // A fill that remains active still counts on the second sample, and a
+    // failed second statvfs must not discard the first valid capacity result.
+    for (bool fail_retry : {false, true}) {
+        Names n({"short", "other"});
+        const std::string prefix = n.prefix("short");
+        uint64_t need = 0, index_only = 0;
+        stage_sizes(prefix, &need, &index_only);
+        PendingTable other(n.segments[1]);
+        g_fake_free_bytes = (long long)(other.remaining + index_only - 1);
+        g_statvfs_calls = 0;
+        g_statvfs_fail_call = fail_retry ? 2 : 0;
+        CHECK(test_private_shm_stage(prefix.c_str(), false, -1, 1) == -1);
+        CHECK(g_statvfs_calls == 2 && other.meta->tag == 0);
+        CHECK(!segment_exists(n.segments[0]));
+        CHECK(entries() == std::vector<std::string>{"other"});
+    }
+    for (bool fail_retry : {false, true}) {
+        Names n({"omit", "other"});
+        const std::string prefix = n.prefix("omit");
+        uint64_t need = 0, index_only = 0;
+        stage_sizes(prefix, &need, &index_only);
+        PendingTable other(n.segments[1]);
+        g_fake_free_bytes = (long long)(other.remaining + index_only);
+        g_statvfs_calls = 0;
+        g_statvfs_fail_call = fail_retry ? 2 : 0;
+        CHECK(test_private_shm_stage(prefix.c_str(), false, -1, 1) == 0);
+        CHECK(g_statvfs_calls == 2 && other.meta->tag == 0);
+        CHECK(segment_bytes(n.segments[0]) >= index_only && segment_bytes(n.segments[0]) < need);
+        CHECK(bwa_shm_test_complete(prefix.c_str()) == 1);
+        check_staged_seed_table(prefix, false);
+    }
+    std::printf("ok capacity resampled once before omission or rejection, active fills still reserved\n");
+}
+
+// The other fill consumes its remaining bytes between observations. The second
+// reservation is zero, but its newer free-space sample fits only the index.
+void check_capacity_resample_consumed() {
+    Names n({"used", "other"});
+    const std::string prefix = n.prefix("used");
+    uint64_t need = 0, index_only = 0;
+    stage_sizes(prefix, &need, &index_only);
+    PendingTable other(n.segments[1]);
+    g_fake_free_bytes = (long long)(other.remaining + index_only);
+    g_retry_free_bytes = (long long)index_only;
+    g_finish_tag = &other.meta->tag;
+    g_statvfs_calls = 0;
+    CHECK(test_private_shm_stage(prefix.c_str(), false, -1, 1) == 0);
+    CHECK(g_statvfs_calls == 2 && other.meta->tag == BWA_SHM_SEED_JUMP_TAG && g_finish_tag == NULL);
+    CHECK(segment_bytes(n.segments[0]) >= index_only && segment_bytes(n.segments[0]) < need);
+    CHECK(bwa_shm_test_complete(prefix.c_str()) == 1);
+    check_staged_seed_table(prefix, false);
+    std::printf("ok resample uses the reduced free space after the other fill completes\n");
+}
+
+// If the fill finishes but the second free-space probe fails, the earlier
+// conservative pair of observations still applies. Do not mix their ages.
+void check_capacity_resample_failed_after_complete() {
+    Names n({"failed", "other"});
+    const std::string prefix = n.prefix("failed");
+    uint64_t need = 0, index_only = 0;
+    stage_sizes(prefix, &need, &index_only);
+    PendingTable other(n.segments[1]);
+    g_fake_free_bytes = (long long)(other.remaining + index_only - 1);
+    g_finish_tag = &other.meta->tag;
+    g_statvfs_calls = 0;
+    g_statvfs_fail_call = 2;
+    CHECK(test_private_shm_stage(prefix.c_str(), false, -1, 1) == -1);
+    CHECK(g_statvfs_calls == 2 && other.meta->tag == BWA_SHM_SEED_JUMP_TAG && g_finish_tag == NULL);
+    CHECK(!segment_exists(n.segments[0]));
+    CHECK(entries() == std::vector<std::string>{"other"});
+    std::printf("ok failed resample keeps the first result after the other fill completes\n");
+}
+
+// An unreadable header on either sample is not evidence that a fill finished:
+// both free-space probes succeed, but its reservation must survive.
+void check_capacity_unreadable_header() {
+    for (int sample : {0, 1}) {
+        Names n({"header", "other"});
+        const std::string prefix = n.prefix("header");
+        uint64_t need = 0, index_only = 0;
+        stage_sizes(prefix, &need, &index_only);
+        PendingTable other(n.segments[1]);
+        g_fake_free_bytes = (long long)(other.remaining + index_only - 1);
+        g_statvfs_calls = g_header_failures = 0;
+        g_header_fail_sample = sample;
+        CHECK(test_private_shm_stage(prefix.c_str(), false, -1, 1) == -1);
+        CHECK(g_statvfs_calls == 2 && g_header_failures == 1 && other.meta->tag == 0);
+        CHECK(!segment_exists(n.segments[0]));
+        CHECK(entries() == std::vector<std::string>{"other"});
+        g_statvfs_calls = sample;
+        g_header_failures = 0;
+        g_credit_after_header_fail = true;
+        std::vector<staging_need> needs;
+        CHECK(ctl_walk(staging_bytes_cb, &needs) == 0);
+        CHECK(g_header_failures == 1 && needs.size() == 1 &&
+              needs[0].l_mem == PendingTable::bytes && needs[0].allocated == 0);
+    }
+    std::printf("ok unreadable headers on either capacity sample keep the registered reservation\n");
 }
 
 // 11. Restaging a staged index reads no disk files: with them deleted it still
@@ -934,6 +1374,17 @@ void check_early_exit() {
 // them (g_created_ids, own_ids), never one found by key: the key alone is no
 // evidence, since another program's segment may hold it. Declared after the
 // case's Names, so it runs while the registry still exists.
+// Stages without the seed jump table (BWA3_BWTSEED_JUMP=0) while in scope:
+// the 1 GB cases on System V stand-ins size their pages and hand-made segments
+// for the index alone, without the table's section. Children inherit it.
+struct NoSeedJump {
+    const char *was = getenv("BWA3_BWTSEED_JUMP");
+    const std::string old = was != NULL ? was : "";
+    const bool had = was != NULL;
+    NoSeedJump() { CHECK(setenv("BWA3_BWTSEED_JUMP", "0", 1) == 0); }
+    ~NoSeedJump() { if (had) setenv("BWA3_BWTSEED_JUMP", old.c_str(), 1); else unsetenv("BWA3_BWTSEED_JUMP"); }
+};
+
 struct HugeCase {
     const uint64_t base = stage_token();
     const size_t first_created = g_created_ids.size();
@@ -2202,6 +2653,16 @@ void check_huge_real_pool() {
             CHECK(m != NULL && map_len == (1ull << 30) && kernel_page_kb(m) == 1048576);
             bwa_shm_detach(m, map_len);
             check_attach_matches(prefix, (size_t)1 << 30);
+            {   // the seed jump table staged with it is read in place from the 1 GB pages,
+                // and the destructor leaves it to the segment
+                FMI_search at(prefix.c_str());
+                at.load_index(false, 1);
+                int d = 0;
+                bool in_place = false, from_section = false;
+                CHECK(at.seed_jump_table_for_test(&d, &in_place, &from_section) != NULL);
+                CHECK(from_section && in_place &&
+                      d == FMI_search::seed_jump_depth_wanted(at.reference_seq_len));
+            }
             const int staged_id = segment_id(n.segment);
             CHECK(test_private_shm_destroy() == 0);
             // Gone by id, not only by key: IPC_RMID hides the key at once, and
@@ -2243,6 +2704,9 @@ int main(int argc, char *argv[]) {
         return 2;
     }
     g_source = resolved;
+    // The cases size their stages for the default seed jump table depth (and
+    // the 1 GB stand-ins for none, NoSeedJump), whatever the caller exported.
+    unsetenv("BWA3_BWTSEED_JUMP");
     try {
         if (read_rollback_only) {
             // Only normal-exit cases, using private names and ordinary small
@@ -2253,6 +2717,7 @@ int main(int argc, char *argv[]) {
                 std::printf("SKIP: h1 1 GB staging (kernel.shm_rmid_forced %s on this "
                             "host)\n", why);
             } else {
+                const NoSeedJump small_index;   // the stand-in case's page arithmetic
                 check_huge_stage();
             }
             check_sa_read_rollback();
@@ -2272,8 +2737,14 @@ int main(int argc, char *argv[]) {
         check_compact_target_rejected();
         check_old_stub_recovery();
         check_two_entries();
+        check_seed_table_view_guards();
         check_capacity();
         check_capacity_allocated();
+        check_capacity_unreadable_table();
+        check_capacity_resample();
+        check_capacity_resample_consumed();
+        check_capacity_resample_failed_after_complete();
+        check_capacity_unreadable_header();
         check_early_exit();
         check_attach_need_pac();
         check_compact_warns_only_on_complete();
@@ -2284,21 +2755,24 @@ int main(int argc, char *argv[]) {
             std::printf("SKIP: h1-h13, hp 1 GB staging (kernel.shm_rmid_forced %s on this "
                         "host)\n", why);
         } else {
-            check_huge_stage();
-            check_huge_interrupted();
-            check_huge_foreign();
-            check_huge_rollback();
-            check_huge_refused();
-            check_huge_removal_fails();
-            check_huge_attach_validation();
-            check_huge_preflight();
-            check_huge_preflight_last_page();
-            check_huge_rollback_same_key();
-            check_huge_destroy_unlocked();
-            check_unreadable_header();
-            check_teardown_by_id();
-            check_huge_cli();
-            check_huge_real_pool();
+            {
+                const NoSeedJump small_index;   // the stand-in cases' page arithmetic
+                check_huge_stage();
+                check_huge_interrupted();
+                check_huge_foreign();
+                check_huge_rollback();
+                check_huge_refused();
+                check_huge_removal_fails();
+                check_huge_attach_validation();
+                check_huge_preflight();
+                check_huge_preflight_last_page();
+                check_huge_rollback_same_key();
+                check_huge_destroy_unlocked();
+                check_unreadable_header();
+                check_teardown_by_id();
+                check_huge_cli();
+            }
+            check_huge_real_pool();   // a real 1 GB page holds the table too
         }
         std::printf("shm_stage_test: OK\n");
         return 0;

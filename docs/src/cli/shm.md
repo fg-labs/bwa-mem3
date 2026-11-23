@@ -79,9 +79,71 @@ bwa-mem3 shm -l
 
 Loads all index files for `<idxbase>` into a POSIX shared-memory segment.
 After staging, any `bwa-mem3 mem <idxbase> ...` on the same machine
-auto-attaches and reads from memory rather than disk. The seed jump table is
-not staged: each attached process builds its own (358 MB on hg38; see
-[Performance → Seed jump table](../whats-different/performance.md#seed-jump-table-pr-672)).
+auto-attaches and reads from memory rather than disk.
+
+The segment also holds the [seed jump table](../whats-different/performance.md#seed-jump-table-pr-672)
+at the default depth for the reference (12 and 358 MB on hg38, 11 and 89.5 MB on
+chr21), built from the staged index after the rest of it is in place, on the
+[`-t`](#-t---threads-int--worker-threads) threads. That makes a default hg38
+segment 10,915,375,296 bytes (10.17 GiB) instead of 10,557,461,248 (9.83 GiB). An
+attached `mem` then uses that copy instead of building its own when the copy is
+filled, compatible (the entry layout this release reads, for the same reference
+length) and at least as deep as the run wants (below), and its stderr
+says `* seed jump table (depth 12) attached from shm` (on hg38). When it finds the
+table's part of the segment on huge pages (`--huge-pages`, or `/dev/shm` mounted
+`huge=advise`, above, when the kernel gave it huge pages: the mount asks for them)
+it reads the table in place, which also saves the table's private memory (358 MB
+on hg38) in every attached process. When any of that part is on 4 KB pages (a
+segment only partly on huge pages included), or where `mem` cannot tell (not
+Linux), it copies the table into private memory advised for huge pages: on
+hg38 that took the index load on attach from 0.067-0.083 s (building the table)
+to 0.010-0.019 s, and short runs (200k reads) 4-7% less wall time (`mem -t 16`,
+clang 19, on Graviton4 at the NEON tier and AMD Zen 4 at the AVX-512BW tier).
+`BWA3_BWTSEED_JUMP`, when set at staging, sets
+the staged depth (`BWA3_BWTSEED_JUMP=0 bwa-mem3 shm <idxbase>` stages none). Set
+for `mem`, it is the depth that run wants: `BWA3_BWTSEED_JUMP=0` there turns the
+table off, so the run neither reads the staged table nor builds one.
+
+When `/dev/shm` has room for the index but not for the table as well (the
+capacity preflight, see the note below), or a `--huge-pages` stage
+cannot get the extra 1 GB page the table needs (the pool is short, or the page
+is refused when it is faulted in: a hugetlb cgroup limit, or a NUMA memory
+policy that excludes the nodes holding the free pages), `shm` stages the index
+without the table and says so with a `[W::bwa_shm_stage]` line; attached runs then build
+their own, as on a segment staged with `BWA3_BWTSEED_JUMP=0` (a run with
+`BWA3_BWTSEED_JUMP=0` itself uses none). The fallback for a page refused when it is
+faulted in needs `MADV_POPULATE_WRITE` (Linux 5.14 or later). On an older kernel the
+pack faults the pages in itself; a page refused then raises SIGBUS, which removes the
+System V segment, and the stage fails without a retry. Stage the index alone there
+(`BWA3_BWTSEED_JUMP=0 bwa-mem3 shm --huge-pages <idxbase>`) and retry.
+
+A `mem` that wants a deeper table than the staged one builds its own; so does one
+whose staged table it cannot use (another entry layout, as an older release's, or
+another reference length), on huge pages too; and so does one
+that attaches to a `/dev/shm` segment while its table is still being built, and
+that case says so with an `[M::load_index]` line. A `--huge-pages` stage becomes
+attachable only once the stage completes: once its table is in, or, for a stage
+that fell back to the index without the table (above), once the index is in;
+attached runs then build their own table. Until the table is in, `shm -l` lists the
+segment as `incomplete`, a second `bwa-mem3 shm` of the same index waits for the
+table as it waits for the rest of a stage (checking once a second; the table
+build is a small part of a stage's time), and if the stager
+is stopped then, the next `bwa-mem3 shm` reclaims and restages it. That
+liveness check uses the stager's PID, so containers that share `/dev/shm` must
+also share a PID namespace while they stage: a stager in another PID namespace
+looks dead from here, and its stage can be reclaimed while it builds the table
+(it then fails, and nothing is left half-written). The table only shortcuts the
+first steps of the seed search, so alignment records are expected to be the same
+whichever table a run uses (staged, its own, or none). Checked when the section
+was added ([#848](https://github.com/fg-labs/bwa-mem3/pull/848)): SAM records
+(headers aside) identical to disk-loaded runs on chr21 (200k real 150 bp pairs,
+paired and single-end; 250 bp simulated pairs), E. coli and phiX pairs, and
+`--meth` chr21 and phiX pairs, attached to default, `--compact-occ` and
+`--low-memory` segments staged with a deeper, a shallower and no table, at
+`-t 1` and at `BWA3_BWTSEED_JUMP` 0, 8 and 12 (arm64 macOS, NEON); and in every
+run of the hg38 150 bp WGS A/B on Graviton4 (NEON) and Zen 4 (AVX-512BW). The
+equivalence contract's batch-size qualification applies as to any run
+([equivalence](../whats-different/equivalence.md)).
 
 ### `-d` — destroy all segments
 
@@ -432,12 +494,13 @@ To make the denser table permanent on disk (so every `mem` and every future
 
 ### `-t, --threads INT` — worker threads
 
-Number of worker threads for the `-u` densify pass and the `--compact-occ`
-conversion, default `1`. The per-sample
+Number of worker threads for the `-u` densify pass, the `--compact-occ`
+conversion and the seed jump table build, default `1`. The per-sample
 LF-walks are independent and write disjoint slots, so densification scales
 near-linearly with thread count (on hg38, Graviton4, arm64/NEON tier, the
-densify pass runs ~11 min at `-t 1` and ~40 s at `-t 16`). Meaningful only with
-`-u` or `--compact-occ`; a value `> 1` without either warns and is ignored.
+densify pass runs ~11 min at `-t 1` and ~40 s at `-t 16`). With
+`BWA3_BWTSEED_JUMP=0` (no table staged) and none of `-u`, `--compact-occ` and
+`--low-memory`, a value `> 1` warns and is ignored.
 
 ## Performance
 
@@ -588,9 +651,12 @@ above).
 > a `statvfs` failure (no `/dev/shm`, restricted sandbox, ENOSYS) is
 > non-fatal and the stage proceeds. A `--huge-pages` stage needs room in
 > `/dev/shm` for its 64-byte stub only. As a rough sizing guide, a default hg38
-> stage is ~10.6 GB and `/dev/shm` defaults to half of RAM, so a host with
-> 16 GB of RAM (8 GB of `/dev/shm`) needs a remount (`remount,size=12g`) and one
-> with 32 GB does not.
+> stage is ~10.9 GB with its seed jump table (~10.6 GB without it: when only that
+> fits, the stage leaves the table out with a warning instead of failing), and
+> `/dev/shm` defaults to half of RAM, so a host with 16 GB of RAM (8 GB of
+> `/dev/shm`) needs a remount (`remount,size=12g`) and one with 32 GB does not.
+> The preflight also reserves the bytes a concurrent stage has yet to write,
+> including a seed jump table it is still building.
 >
 > **Note — Staging lock**
 >

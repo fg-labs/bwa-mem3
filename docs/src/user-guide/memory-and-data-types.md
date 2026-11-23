@@ -19,9 +19,12 @@ peak RSS  ≈  resident index  +  per-batch working set
 structures are loaded once and shared across all threads (there is no per-thread
 copy). For hg38 the resident index baseline is roughly **9.9 GiB**. This is fixed
 for a given reference and does not change with `-t` or `-K`. Each process also
-builds its own seed jump table, 358 MB on hg38 (smaller on smaller references;
+holds a seed jump table, 358 MB on hg38 (smaller on smaller references;
 `BWA3_BWTSEED_JUMP` sets its depth, see
-[Performance → Seed jump table](../whats-different/performance.md#seed-jump-table-pr-672)).
+[Performance → Seed jump table](../whats-different/performance.md#seed-jump-table-pr-672)):
+its own, built at load, unless its index is attached from a `bwa-mem3 shm` segment
+that holds the table (lever 4 below): then it reads that copy in place on huge
+pages, or copies it into private memory on 4 KB pages.
 The measurements below predate that table's depth-12 default on hg38.
 
 The loader packs the SA samples' high parts, one byte each on disk, to one bit
@@ -169,8 +172,11 @@ The levers, in order of preference:
    validation scope and limits say.
 4. **Use `bwa-mem3 shm`** if you run several samples on one host: the index is
    mapped from a shared segment and its pages are shared across processes, so the
-   ~9.9 GiB index is paid once rather than per process. The seed jump table
-   (358 MB on hg38) is not in the segment: each process still builds its own. See
+   ~9.9 GiB index is paid once rather than per process. The segment also holds
+   the seed jump table (358 MB on hg38), which an attached process reads in
+   place when the table's part of the segment is on huge pages (when any of it
+   is on 4 KB pages each process copies it into private memory instead of
+   building it). See
    [Quick start: shared-memory index](../getting-started/quick-shm.md).
 
 > **Tip — a silent OOM looks like a truncated BAM**

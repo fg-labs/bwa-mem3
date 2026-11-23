@@ -38,7 +38,7 @@
 #include <stdio.h>
 #include <cstdlib>
 #include <cstring>
-#include <sys/mman.h>      /* shm_open, mmap, munmap */
+#include <sys/mman.h>      /* shm_open, mmap, mremap, munmap */
 #include <sys/ipc.h>
 #include <sys/shm.h>       /* shmget, shmat, shmctl: the 1 GB segment */
 #include <sys/stat.h>      /* mode constants, stat */
@@ -51,6 +51,7 @@
 #include <limits.h>        /* PATH_MAX */
 #include <signal.h>        /* kill(pid, 0) liveness probe */
 #include <time.h>
+#include <algorithm>       /* std::max, std::min */
 #include <atomic>
 #include <new>             /* std::bad_alloc */
 #include <string>
@@ -112,6 +113,11 @@ static void ctl_header_store(void *m, ctl_header h)
 #ifndef BWA_SHM_HOST_IS_AMD
 #define BWA_SHM_HOST_IS_AMD host_is_amd
 #endif
+/* The seed jump probe's read-only mappings (segment_state); a test may make
+ * them fail. */
+#ifndef BWA_SHM_PROBE_MMAP
+#define BWA_SHM_PROBE_MMAP(len, fd, off) mmap(NULL, (len), PROT_READ, MAP_SHARED, (fd), (off))
+#endif
 #ifndef BWA_SHM_RMID_FORCED
 #define BWA_SHM_RMID_FORCED rmid_forced
 #endif
@@ -119,6 +125,18 @@ static void ctl_header_store(void *m, ctl_header h)
 /* Unlink POSIX index segment `path`; a test may substitute an unlink that fails. */
 #ifndef BWA_SHM_UNLINK
 #define BWA_SHM_UNLINK(path) shm_unlink(path)
+#endif
+
+/* Create a 1 GB stage's System V segment; a test may substitute one that runs
+ * out of pages. */
+#ifndef BWA_SHM_SHMGET
+#define BWA_SHM_SHMGET shmget
+#endif
+
+/* Fault in a 1 GB stage's pages for writing; a test may substitute one that a
+ * hugetlb cgroup limit refuses. */
+#if defined(__linux__) && !defined(BWA_SHM_POPULATE)
+#define BWA_SHM_POPULATE(addr, len) madvise((addr), (len), MADV_POPULATE_WRITE)
 #endif
 
 /* Remove System V segment `id`; a test may substitute a removal that fails. */
@@ -390,6 +408,66 @@ static uint64_t shm_pmd_bytes(void)
 
 static std::atomic<bool> g_small_pages_warned{false};
 
+#if defined(__linux__)
+/* bwa_smaps_vma_finish's verdict for the mapping holding `addr`, its record in
+ * *vma; *read_ok false (and -1) when /proc/self/smaps cannot be read. */
+static int shm_vma_read(const void *addr, bwa_smaps_vma_parser_t *vma, bool *read_ok)
+{
+    bwa_smaps_vma_init(vma, (unsigned long long)(uintptr_t)addr);
+    *read_ok = bwa_proc_read_stream("/proc/self/smaps", shm_smaps_vma_feed, vma) == 0;
+    return *read_ok ? bwa_smaps_vma_finish(vma) : -1;
+}
+
+static int shm_vma_pmd(const void *addr, bool *read_ok)
+{
+    bwa_smaps_vma_parser_t vma;
+    return shm_vma_read(addr, &vma, read_ok);
+}
+
+/* bwa_shm_range_pmd_mapped on Linux. A hugetlb mapping is all huge pages, and
+ * one with no PMD-mapped page has none, as its smaps record says. Otherwise
+ * the range's whole PMD blocks are faulted in (one read each: the walks read
+ * them anyway) and the record read again: when every page the mapping has
+ * resident is PMD-mapped (Rss equal to its PMD-mapped bytes, as on a segment
+ * wholly on huge pages), so are those blocks. When some are not, smaps cannot
+ * say which (it counts PMD-mapped bytes per VMA, not per range), so the blocks
+ * are mapped a second time on their own (mremap with old size 0 maps the same
+ * shared pages again, one VMA of its own), faulted in there, and that VMA's
+ * PMD-mapped bytes must cover them all. */
+static int shm_range_pmd(const void *map, size_t map_len, const void *addr, size_t len)
+{
+    bwa_smaps_vma_parser_t vma;
+    bool read_ok = false;
+    const int whole = shm_vma_read(addr, &vma, &read_ok);
+    /* none of the mapping is huge, it cannot tell, or it is hugetlb (all huge) */
+    if (whole != 1 || vma.hugetlb) return whole;
+    const uint64_t pmd = shm_pmd_bytes();
+    const uint64_t m = (uint64_t)(uintptr_t)map, a = (uint64_t)(uintptr_t)addr;
+    /* A block the mapping holds only in part (an end off a block boundary) is
+     * never PMD-mapped, whatever its pages, so it is not asked for. */
+    const uint64_t lo = std::max(a / pmd * pmd, (m + pmd - 1) / pmd * pmd);
+    const uint64_t hi = std::min((a + len + pmd - 1) / pmd * pmd, (m + map_len) / pmd * pmd);
+    if (hi <= lo) return 0;   /* no whole block holds any of it: on small pages */
+    for (uint64_t at = lo; at < hi; at += pmd)
+        (void)*(volatile const uint8_t *)(uintptr_t)at;
+    if (shm_vma_read(addr, &vma, &read_ok) != 1) return -1;
+    if (vma.rss == vma.pmd) return 1;
+    const size_t span = (size_t)(hi - lo);
+    void *dup = mremap((void *)(uintptr_t)lo, 0, span, MREMAP_MAYMOVE);
+    if (dup == MAP_FAILED) return -1;
+    int verdict = -1;   /* placed off a block boundary, where no block is PMD-mapped: cannot tell */
+    if ((uintptr_t)dup % pmd == 0) {
+        for (size_t at = 0; at < span; at += (size_t)pmd)
+            (void)*(volatile const uint8_t *)((const uint8_t *)dup + at);
+        bwa_smaps_vma_parser_t probe;
+        if (shm_vma_read(dup, &probe, &read_ok) >= 0)
+            verdict = (uint64_t)probe.pmd * 1024 >= span ? 1 : 0;   /* smaps counts kB */
+    }
+    munmap(dup, span);
+    return verdict;
+}
+#endif
+
 static void shm_warn_if_small_pages(const char *func, const void *base, uint64_t seg_len,
                                     const char *name)
 {
@@ -401,11 +479,10 @@ static void shm_warn_if_small_pages(const char *func, const void *base, uint64_t
     size_t cap = 0;
     const bool have_thp =
         bwa_proc_read_text("/sys/kernel/mm/transparent_hugepage/shmem_enabled", &thp, &cap, 4096) >= 0;
-    bwa_smaps_vma_parser_t vma;
-    bwa_smaps_vma_init(&vma, (unsigned long long)(uintptr_t)base);
-    const bool want = bwa_proc_read_stream("/proc/self/smaps", shm_smaps_vma_feed, &vma) == 0 &&
-                      bwa_shm_hugepage_warn_wanted(bwa_smaps_vma_finish(&vma), seg_len, pmd,
-                                                   have_thp ? thp : NULL);
+    bool read_ok = false;
+    const int verdict = shm_vma_pmd(base, &read_ok);
+    const bool want = read_ok &&
+                      bwa_shm_hugepage_warn_wanted(verdict, seg_len, pmd, have_thp ? thp : NULL);
     const int forced = have_thp && std::strstr(thp, "[force]") != NULL;
     std::free(thp);
     if (!want || g_small_pages_warned.exchange(true)) return;
@@ -417,6 +494,25 @@ static void shm_warn_if_small_pages(const char *func, const void *base, uint64_t
     std::fputs(msg.c_str(), stderr);
 #else
     (void)func; (void)base; (void)seg_len; (void)name;
+#endif
+}
+
+/* A test may substitute the verdict (BWA_SHM_RANGE_PMD(map, map_len, addr,
+ * len)), so both of the seed jump table attach's paths, in place and copied,
+ * run on any host. */
+int bwa_shm_range_pmd_mapped(const void *map, size_t map_len, const void *addr, size_t len)
+{
+#if defined(BWA_SHM_RANGE_PMD)
+    return BWA_SHM_RANGE_PMD(map, map_len, addr, len);
+#elif defined(__linux__)
+    const uintptr_t m = (uintptr_t)map, a = (uintptr_t)addr;
+    if (map == NULL || addr == NULL || len == 0 || a < m || a - m > map_len ||
+        len > map_len - (a - m))
+        return -1;   /* no range, or not all inside the mapping */
+    return shm_range_pmd(map, map_len, addr, len);
+#else
+    (void)map; (void)map_len; (void)addr; (void)len;
+    return -1;
 #endif
 }
 
@@ -761,15 +857,65 @@ static void *huge_attach(const bwa_shm_header_t *stub, int *id_out, const char *
     return m;
 }
 
+/* The SEED_JUMP probe of a complete-looking POSIX index segment. */
+enum seed_jump_probe { SJ_DONE, SJ_UNFILLED, SJ_UNREADABLE };
+
+/* Whether the POSIX index segment open on `fd` (header `hdr`, magic set and
+ * known; `st_size` bytes, at least hdr->total_size) has a SEED_JUMP section
+ * whose tag is still 0: its stager publishes the magic before it fills the
+ * table (the fill reads the segment as an attached run does), so until the tag
+ * is stored the stage is not finished. Any other tag (the table's, or
+ * BWA_SHM_SEED_JUMP_ABSENT: finished without one) is done. Reads through the
+ * caller's descriptor, so it judges the object whose header the caller read,
+ * and maps only the section table and the page that holds the tag. A mapping
+ * that fails is SJ_UNREADABLE (errno kept), never taken as done. */
+static seed_jump_probe seed_jump_unfilled(int fd, const bwa_shm_header_t *hdr, uint64_t st_size)
+{
+    const uint64_t table_end = sizeof(bwa_shm_header_t)
+                             + (uint64_t)hdr->n_sections * sizeof(bwa_shm_section_t);
+    if (table_end > hdr->total_size) return SJ_DONE;   /* bwa_shm_section_find's bound */
+    void *m = BWA_SHM_PROBE_MMAP((size_t)table_end, fd, 0);
+    if (m == MAP_FAILED) return SJ_UNREADABLE;
+    const bwa_shm_section_t *table =
+        (const bwa_shm_section_t *)((const uint8_t *)m + sizeof(bwa_shm_header_t));
+    uint64_t off = 0, sz = 0;
+    bool found = false;
+    for (uint32_t i = 0; i < hdr->n_sections && !found; ++i)
+        if (table[i].kind == BWA_SHM_SEC_SEED_JUMP) {
+            off = table[i].offset;
+            sz = table[i].size;
+            found = true;
+        }
+    munmap(m, (size_t)table_end);
+    if (!found || sz < sizeof(bwa_shm_seed_jump_meta_t) || sz > hdr->total_size ||
+        off > hdr->total_size - sz || off + sizeof(bwa_shm_seed_jump_meta_t) > st_size ||
+        off % BWA_SHM_SEED_JUMP_ALIGN != 0)
+        return SJ_DONE;
+    const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    const uint64_t at = off / page * page;
+    const size_t len = (size_t)(off - at + sizeof(bwa_shm_seed_jump_meta_t));
+    m = BWA_SHM_PROBE_MMAP(len, fd, (off_t)at);
+    if (m == MAP_FAILED) return SJ_UNREADABLE;
+    const bwa_shm_seed_jump_meta_t *meta =
+        (const bwa_shm_seed_jump_meta_t *)((const uint8_t *)m + (off - at));
+    const uint64_t tag = __atomic_load_n(&meta->tag, __ATOMIC_ACQUIRE);
+    munmap(m, len);
+    return tag == 0 ? SJ_UNFILLED : SJ_DONE;
+}
+
 /* Probe `idx_path`; *hdr gets its header (zeroed if none could be read).
  * SEG_BAD from a failed call sets *failed (if given) to its name, errno kept;
  * otherwise *failed is NULL and SEG_BAD means a foreign magic or version, or a
  * complete 1 GB stub whose System V segment is not usable from here, by the
  * checks bwa_shm_attach makes (huge_attach says why). judge_huge=false skips
  * that check (a complete 1 GB stub is then SEG_COMPLETE) for a caller that
- * only needs the header. */
+ * only needs the header; probe_jump=false skips the seed jump probe too (a
+ * POSIX index is then SEG_COMPLETE however its table stands), so a caller that
+ * only needs to know what kind of object it holds is not refused when the
+ * probe's mappings fail. */
 static seg_state segment_state(const char *idx_path, bwa_shm_header_t *hdr,
-                               const char **failed = NULL, bool judge_huge = true)
+                               const char **failed = NULL, bool judge_huge = true,
+                               bool probe_jump = true)
 {
     const char *dummy;
     if (failed == NULL) failed = &dummy;
@@ -784,15 +930,31 @@ static seg_state segment_state(const char *idx_path, bwa_shm_header_t *hdr,
     const bool small = sized && st.st_size < (off_t)sizeof(*hdr);   /* never written */
     void *m = sized && !small ? mmap(NULL, sizeof(*hdr), PROT_READ, MAP_SHARED, fd, 0)
                               : MAP_FAILED;
-    const int err = errno;
-    close(fd);
-    errno = err;
-    if (m == MAP_FAILED && sized && !small) *failed = "mmap";
-    if (m == MAP_FAILED) return small ? SEG_DEAD : SEG_BAD;
+    if (m == MAP_FAILED) {
+        const int err = errno;
+        close(fd);
+        errno = err;
+        if (sized && !small) *failed = "mmap";
+        return small ? SEG_DEAD : SEG_BAD;
+    }
     const uint64_t magic = __atomic_load_n((const uint64_t *)m, __ATOMIC_ACQUIRE);
     std::memcpy(hdr, m, sizeof(*hdr));
     hdr->magic = magic;   /* the value judged below, not a later one */
     munmap(m, sizeof(*hdr));
+    /* The seed jump probe below reads this same object through fd (a stage
+     * that reclaims the name meanwhile makes a new one), so fd stays open
+     * until it is done. */
+    seed_jump_probe jump = SJ_DONE;
+    if (probe_jump && magic == BWA_SHM_MAGIC && shm_header_known(hdr) &&
+        hdr->total_size <= (uint64_t)st.st_size)
+        jump = seed_jump_unfilled(fd, hdr, (uint64_t)st.st_size);
+    const int err = errno;
+    close(fd);
+    errno = err;
+    if (jump == SJ_UNREADABLE) {
+        *failed = "mmap";
+        return SEG_BAD;   /* keeps errno */
+    }
     errno = 0;
     /* A complete 1 GB stub is as good as its segment: complete only if attach
      * would take it. One whose segment is gone (removed by hand, or by the
@@ -806,10 +968,21 @@ static seg_state segment_state(const char *idx_path, bwa_shm_header_t *hdr,
         errno = 0;
         return seg != (void *)-1 ? SEG_COMPLETE : id == HUGE_ABSENT ? SEG_DEAD : SEG_BAD;
     }
-    /* Shorter than its header declares: bwa_shm_attach refuses it, so it is bad. */
-    if (magic == BWA_SHM_MAGIC && shm_header_known(hdr))
-        return hdr->total_size <= (uint64_t)st.st_size ? SEG_COMPLETE : SEG_BAD;
-    if (magic != 0) return SEG_BAD;
+    /* Shorter than its header declares: bwa_shm_attach refuses it, so it is bad.
+     * A seed jump table still unfilled: staging, or dead with its stager (below),
+     * so the preflight reserves its unwritten bytes and an interrupted fill is
+     * reclaimed. Runs attached meanwhile build their own table; a second stage
+     * of the index waits for the fill, as for the pack. The stager's life is
+     * judged by its PID, as during the pack: a POSIX stager in another PID
+     * namespace (containers sharing /dev/shm but not PIDs) looks dead here, so
+     * its stage can be reclaimed mid-fill, and it then fails at its final check
+     * ("removed during staging"); docs/src/cli/shm.md says so. */
+    if (magic == BWA_SHM_MAGIC && shm_header_known(hdr)) {
+        if (hdr->total_size > (uint64_t)st.st_size) return SEG_BAD;
+        if (jump != SJ_UNFILLED) return SEG_COMPLETE;
+    } else if (magic != 0) {
+        return SEG_BAD;
+    }
     /* A 1 GB stager in another PID namespace cannot be checked for life from
      * here (its PID names another process here, or none): taken as staging,
      * never as dead, so its live stage is not reclaimed. */
@@ -843,15 +1016,22 @@ static int staging_bytes_cb(int64_t l_mem, const char *name, void *ctx)
      * judged, so attaching its segment to check its sections would be wasted
      * work under the stager lock. */
     bwa_shm_header_t hdr;
-    if (segment_state(idx_path, &hdr, NULL, /*judge_huge=*/false) != SEG_STAGING ||
-        is_huge_stub(&hdr))
-        return 0;
+    const char *failed = NULL;
+    const seg_state state = segment_state(idx_path, &hdr, &failed, /*judge_huge=*/false);
+    /* An unreadable header or table does not prove that a fill finished.
+     * Keep its registered reservation, even when status/attach cannot judge it. */
+    const bool unreadable = state == SEG_BAD && failed != NULL;
+    if ((state != SEG_STAGING && !unreadable) || is_huge_stub(&hdr)) return 0;
     uint64_t allocated = 0;
-    const int fd = shm_open(idx_path, O_RDONLY, 0);
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_blocks > 0) allocated = (uint64_t)st.st_blocks * 512u;
-        close(fd);
+    /* Credit allocated blocks only for an observed POSIX index. If its header
+     * could not be read, reserve the full entry rather than guessing its kind. */
+    if (!unreadable || (hdr.magic == BWA_SHM_MAGIC && shm_header_known(&hdr))) {
+        const int fd = shm_open(idx_path, O_RDONLY, 0);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && st.st_blocks > 0) allocated = (uint64_t)st.st_blocks * 512u;
+            close(fd);
+        }
     }
     ((std::vector<staging_need> *)ctx)->push_back(staging_need{ (uint64_t)l_mem, allocated });
     return 0;
@@ -884,7 +1064,10 @@ static int segment_remove(const char *idx_path, const char *name,
 {
     bwa_shm_header_t hdr;
     const char *failed;
-    segment_state(idx_path, &hdr, &failed, /*judge_huge=*/false);
+    /* The header alone says whether the object may name a 1 GB segment: a seed
+     * jump probe that cannot map the section table or its tag does not keep a
+     * POSIX index from being removed. */
+    segment_state(idx_path, &hdr, &failed, /*judge_huge=*/false, /*probe_jump=*/false);
     if (failed != NULL && !own_sysv_settled) {
         std::fprintf(stderr, "[E::%s] cannot read the header of '%s' (%s(%s): %s), so it may "
                      "name a 1 GB segment; keeping it and its entry\n", __func__, name,
@@ -1238,7 +1421,15 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
     int64_t pac_bytes         = bns_only ? 0 : (bns->l_pac / 4 + 1);
 
     /* 6. Lay out sections at 64-byte aligned offsets. */
-    const uint32_t N_SECTIONS = layout->tsa ? 15 : compact ? 12 : 10;
+    /* The seed jump table at the depth this stager's environment asks for on
+     * this reference (BWA3_BWTSEED_JUMP, default seed_jump_default_depth: 12
+     * on hg38), the depth a `mem` with the same environment wants; none at
+     * depth 0. */
+    const int jump_depth = FMI_search::seed_jump_depth_wanted(layout->reference_seq_len);
+    const bool jump = jump_depth >= 2;
+    const uint32_t N_SECTIONS = (layout->tsa ? 15 : compact ? 12 : 10) + (jump ? 1 : 0);
+    static_assert(15 + 1 <= sizeof layout->sections / sizeof layout->sections[0],
+                  "sections[] holds the low-memory layout's 15 sections plus SEED_JUMP");
     uint64_t cursor = sizeof(bwa_shm_header_t)
                     + (uint64_t)N_SECTIONS * sizeof(bwa_shm_section_t);
     cursor = (cursor + 63ull) & ~63ull;
@@ -1271,6 +1462,14 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
         place(BWA_SHM_SEC_FMI_TSA_VAL,  layout->tsa_n * (int64_t)sizeof(uint32_t),  13);
         place(BWA_SHM_SEC_FMI_TSA_META, (int64_t)sizeof layout->tsa_vmin,          14);
     }
+    layout->seed_jump_depth = 0;
+    layout->seed_jump_sec   = -1;
+    if (jump) {
+        const uint32_t i = N_SECTIONS - 1;
+        place(BWA_SHM_SEC_SEED_JUMP, FMI_search::seed_jump_shm_section_bytes(jump_depth), i);
+        layout->seed_jump_depth = jump_depth;
+        layout->seed_jump_sec   = (int32_t)i;
+    }
 
     if (cursor > BWA_SHM_MAX_TOTAL_SIZE) {
         fprintf(stderr,
@@ -1286,14 +1485,49 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
     return 0;
 }
 
+static_assert(sizeof(bwa_shm_seed_jump_meta_t) == 64, "the SEED_JUMP meta block is 64 bytes");
+
+/* A computed layout's size without its optional SEED_JUMP section (its whole
+ * size when it has none). The section is last; dropping its directory slot may
+ * also move every payload back by 64 bytes, as a depth-zero compute would. */
+static uint64_t layout_size_without_seed_jump(const bwa_shm_layout_t *layout)
+{
+    if (layout->seed_jump_sec < 0) return layout->total_size;
+    const bwa_shm_section_t &s = layout->sections[layout->seed_jump_sec];
+    xassert(layout->seed_jump_sec == (int32_t)layout->n_sections - 1 &&
+            ((s.offset + s.size + 63) & ~(uint64_t)63) == layout->total_size,
+            "the SEED_JUMP section is not the last in the shm layout");
+    const uint64_t directory_end = (sizeof(bwa_shm_header_t) +
+        (uint64_t)(layout->n_sections - 1) * sizeof(bwa_shm_section_t) + 63) & ~(uint64_t)63;
+    return s.offset - (layout->sections[0].offset - directory_end);
+}
+
+/* Leave the optional SEED_JUMP section and its directory slot out: rebase all
+ * remaining payloads to the same offsets as a depth-zero compute. No bytes have
+ * been packed yet, and the stager's environment must not change to recompute it. */
+static void layout_drop_seed_jump(bwa_shm_layout_t *layout)
+{
+    if (layout->seed_jump_sec < 0) return;
+    const uint64_t total = layout_size_without_seed_jump(layout);
+    const uint64_t shift = layout->sections[layout->seed_jump_sec].offset - total;
+    layout->n_sections -= 1;
+    for (uint32_t i = 0; i < layout->n_sections; ++i) layout->sections[i].offset -= shift;
+    memset(&layout->sections[layout->n_sections], 0, sizeof(bwa_shm_section_t));
+    layout->total_size = total;
+    layout->seed_jump_sec = -1;
+    layout->seed_jump_depth = 0;
+}
+
 /* A function try block: an allocation that throws while the sections are written
  * (the checkpoint conversion's and the densify pass's worker lists, among others) is
  * -1, like any other failure here, so the stager rolls its segment back rather than
- * the process ending with it half written. The header is published last, so a
- * throw never leaves a published segment. dest stays the stager's on every way
- * out (it alone releases it, once); what this function opens or allocates (the
- * .bwt.2bit.64 stream, the densify pass's disk samples) is released here on every
- * way out, a throw included. */
+ * the process ending with it half written. The index header is published before the
+ * seed jump table is filled, so a throw in that fill leaves a published segment whose
+ * table tag is still 0: it counts as being staged, and the stager rolls it back. A
+ * throw anywhere earlier leaves no published segment. dest stays the stager's on
+ * every way out (it alone releases it, once); what this function opens or allocates
+ * (the .bwt.2bit.64 stream, the densify pass's disk samples) is released here on
+ * every way out, a throw included. */
 int bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest)
 try {
     if (layout == NULL || dest == NULL || layout->bns == NULL) return -1;
@@ -1611,6 +1845,11 @@ try {
         err_fclose(fp);
     }
 
+    /* SEED_JUMP's tag stays 0 (unfilled) until step 10 fills the section; a
+     * fresh tmpfs segment is zero already, a heap buffer is not. */
+    if (layout->seed_jump_sec >= 0)
+        memset(dest + sec[layout->seed_jump_sec].offset, 0, sizeof(bwa_shm_seed_jump_meta_t));
+
     /* 9. Header: every field but magic, then magic with a release store, so a
      *    reader that acquire-loads BWA_SHM_MAGIC sees all the bytes above. */
     bwa_shm_header_t hdr;
@@ -1625,6 +1864,17 @@ try {
     memcpy(dest + sizeof(hdr.magic), (const uint8_t *)&hdr + sizeof(hdr.magic),
            sizeof(hdr) - sizeof(hdr.magic));
     __atomic_store_n((uint64_t *)dest, BWA_SHM_MAGIC, __ATOMIC_RELEASE);
+
+    /* 10. The seed jump table, walked over the checkpoints just packed (the
+     *     walk reads the published segment, so it runs after the magic). Until
+     *     the tag is stored, segment_state counts a /dev/shm stage as still in
+     *     progress (dead with its stager); a run that attaches meanwhile finds
+     *     the tag 0 and builds its own. A 1 GB stage is attachable only after
+     *     this (its stub's magic comes later). A fill that fails tags the
+     *     section absent: the runs that attach build their own. */
+    if (layout->seed_jump_sec >= 0)
+        FMI_search::shm_fill_seed_jump(dest, (size_t)layout->total_size, layout->seed_jump_depth,
+                                       layout->densify_threads);
     return 0;
 } catch (const std::bad_alloc &) {
     fprintf(stderr, "[E::bwa_shm_pack_into] out of memory while staging the index\n");
@@ -1674,6 +1924,13 @@ int bwa_shm_test(const char *prefix)
     return ctl_walk([](int64_t, const char *entry, void *want) {
         return std::strcmp(entry, (const char *)want) == 0 ? 1 : 0;
     }, (void *)prefix_basename(prefix));
+}
+
+int bwa_shm_test_complete(const char *prefix)
+{
+    const int registered = bwa_shm_test(prefix);
+    if (registered != 1) return registered;
+    return name_state(prefix_basename(prefix)) == SEG_COMPLETE ? 1 : 0;
 }
 
 static int list_cb(int64_t l_mem, const char *name, void * /*ctx*/)
@@ -1894,10 +2151,11 @@ struct stage_guard {
         ctl_lock_release(lock);
         ctl = NULL, ctl_fd = -1, lock = NULL;
     }
-    /* The segment at idx_path is the one this stage created. */
+    /* The segment at idx_path is the one this stage created (its header alone:
+     * the stage token). */
     bool still_ours() {
         bwa_shm_header_t hdr;
-        segment_state(idx_path, &hdr);
+        segment_state(idx_path, &hdr, NULL, /*judge_huge=*/false, /*probe_jump=*/false);
         return !released || hdr.reserved[1] == layout->stage_token;
     }
     /* Roll back an unfinished stage, touching the segment only if it still
@@ -2114,9 +2372,14 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     /* A 1 GB stage puts the index in a System V segment of whole 1 GiB pages
      * and only a header-sized stub in the POSIX segment. (Rounded here, not by
      * bwamem_hugetlb_round_up, because a test substitutes the page size.) */
-    const uint64_t huge_bytes = !huge ? 0 :
-        (layout.total_size + BWA_SHM_HUGE_PAGE - 1) / BWA_SHM_HUGE_PAGE * BWA_SHM_HUGE_PAGE;
-    const size_t posix_len = huge ? sizeof(bwa_shm_header_t) : (size_t)layout.total_size;
+    auto huge_bytes_for = [](uint64_t total) {
+        return (total + BWA_SHM_HUGE_PAGE - 1) / BWA_SHM_HUGE_PAGE * BWA_SHM_HUGE_PAGE;
+    };
+    uint64_t huge_bytes = !huge ? 0 : huge_bytes_for(layout.total_size);
+    size_t posix_len = huge ? sizeof(bwa_shm_header_t) : (size_t)layout.total_size;
+    /* The index alone, without the optional seed jump table: what a stage that
+     * cannot hold the table falls back to (layout_drop_seed_jump). */
+    const uint64_t no_jump_size = layout_size_without_seed_jump(&layout);
     stage_guard g(name, idx_path, &layout);
 
     /* 2. Under the lock, decide from the entry and the segment header, then
@@ -2306,19 +2569,43 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
      * whole ones: a stub admitted into the bytes left in another stage's last
      * page would take that page from it. A statvfs failure is not fatal. A 1 GB
      * stage needs room for its stub only. */
-    std::vector<staging_need> staging_needs;
-    ctl_walk_map(g.ctl, staging_bytes_cb, &staging_needs);
-    struct statvfs svfs;
-    if (BWA_SHM_STATVFS("/dev/shm", &svfs) == 0) {
-        const uint64_t unit = svfs.f_frsize != 0 ? (uint64_t)svfs.f_frsize
-                                                 : (uint64_t)svfs.f_bsize;
+    uint64_t unit = 0, avail = 0;
+    bool have_capacity = false;
+    for (int sample = 0; sample < 2; ++sample) {
+        std::vector<staging_need> staging_needs;
+        ctl_walk_map(g.ctl, staging_bytes_cb, &staging_needs);
+        struct statvfs svfs;
+        /* A failed retry keeps the first valid, conservative result. */
+        if (BWA_SHM_STATVFS("/dev/shm", &svfs) != 0) break;
+        unit = svfs.f_frsize != 0 ? (uint64_t)svfs.f_frsize : (uint64_t)svfs.f_bsize;
         uint64_t staging = 0;
         for (const staging_need &s : staging_needs) {
             const uint64_t need = round_to_unit(s.l_mem, unit);
             if (s.allocated < need) staging += need - s.allocated;
         }
-        uint64_t avail = unit * (uint64_t)svfs.f_bavail;
+        avail = unit * (uint64_t)svfs.f_bavail;
         avail = avail > staging ? avail - staging : 0;
+        have_capacity = true;
+        /* A fill may have finished between the two samples. Before dropping
+         * the table or refusing the index, resample once in the same safe
+         * order; never wait for another stage under the registry lock. */
+        if (staging == 0 || unit == 0 || round_to_unit((uint64_t)posix_len, unit) <= avail) break;
+    }
+    if (have_capacity) {
+        /* Room for the index but not its seed jump table: stage it without. */
+        if (!huge && unit != 0 && layout.seed_jump_sec >= 0 &&
+            round_to_unit((uint64_t)posix_len, unit) > avail &&
+            round_to_unit(no_jump_size, unit) <= avail) {
+            std::fprintf(stderr, "[W::%s] /dev/shm has %llu bytes free: room for '%s' (%llu "
+                         "bytes) but not for its %llu-byte seed jump table as well; staging it "
+                         "without the table, so each attached run builds its own. Remount "
+                         "/dev/shm larger and restage to include it: bwa-mem3 shm -d (it drops every staged index), then "
+                         "this same bwa-mem3 shm command (its layout, -u and --meth options too)\n", __func__, (unsigned long long)avail, name,
+                         (unsigned long long)no_jump_size,
+                         (unsigned long long)(layout.total_size - no_jump_size));
+            layout_drop_seed_jump(&layout);
+            posix_len = (size_t)layout.total_size;
+        }
         if (unit != 0 && round_to_unit((uint64_t)posix_len, unit) > avail) {
             if (huge)
                 std::fprintf(stderr, "[E::%s] /dev/shm has no room for the %llu-byte stub of "
@@ -2372,8 +2659,28 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
          * writes none, which takes milliseconds. */
         g.stub = g.idx;
         g.idx = MAP_FAILED;
-        g.shmid = shmget(huge_key(layout.stage_token), (size_t)huge_bytes,
-                         IPC_CREAT | IPC_EXCL | BWA_SHM_HUGE_FLAGS | 0644);
+        g.shmid = BWA_SHM_SHMGET(huge_key(layout.stage_token), (size_t)huge_bytes,
+                                 IPC_CREAT | IPC_EXCL | BWA_SHM_HUGE_FLAGS | 0644);
+        /* Too few 1 GB pages for the index with its seed jump table, but
+         * perhaps enough without it: stage it without (one page fewer on hg38). */
+        if (g.shmid < 0 && errno == ENOMEM && layout.seed_jump_sec >= 0 &&
+            huge_bytes_for(no_jump_size) < huge_bytes) {
+            const unsigned long long with = huge_bytes / BWA_SHM_HUGE_PAGE;
+            layout_drop_seed_jump(&layout);
+            huge_bytes = huge_bytes_for(layout.total_size);
+            std::fprintf(stderr, "[W::%s] the 1 GB pool cannot give the %llu pages '%s' takes "
+                         "with its seed jump table; staging it without the table on %llu "
+                         "pages, so each attached run builds its own. Add a page to the pool "
+                         "and restage to include it: bwa-mem3 shm -d (it drops every staged index), "
+                         "then this same bwa-mem3 shm --huge-pages command (its layout, -u and --meth options too)\n", __func__, with, name,
+                         (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE));
+            first->total_size  = layout.total_size;
+            first->reserved[2] = huge_bytes;
+            const int64_t l_mem_now = (int64_t)layout.total_size;   /* the entry's size too */
+            std::memcpy(entry, &l_mem_now, sizeof(int64_t));
+            g.shmid = BWA_SHM_SHMGET(huge_key(layout.stage_token), (size_t)huge_bytes,
+                                     IPC_CREAT | IPC_EXCL | BWA_SHM_HUGE_FLAGS | 0644);
+        }
         /* Recorded at once: until it is, only the kernel's record of the
          * creating PID ties the segment to this stub (huge_segment). */
         if (g.shmid >= 0) first->reserved[3] = (uint64_t)g.shmid + 1;
@@ -2423,23 +2730,94 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
      * hardware reports poisoned (EHWPOISON). Linux before 5.14 has no
      * MADV_POPULATE_WRITE (EINVAL), and the pack faults the pages itself; a
      * page refused then is SIGBUS, which removes the segment (packing_sigbus). */
-    if (huge && madvise(g.idx, g.idx_len, MADV_POPULATE_WRITE) != 0 &&
-        (errno == ENOMEM || errno == EFAULT || is_hwpoison(errno))) {
-        const int err = errno;
-        std::fprintf(stderr, "[E::%s] cannot fault in the %llu x 1 GB pages of '%s': %s (%s). "
-                     "Nothing was staged\n", __func__,
-                     (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE), name,
-                     std::strerror(err),
-                     is_hwpoison(err) ? "a page of the pool has a hardware memory error" :
-                                        "a hugetlb cgroup limit, or a NUMA memory policy that "
-                                        "excludes the nodes holding the pool's free pages");
-        return -1;
+    auto populate_refused = [&g]() {   /* errno set when true */
+        return BWA_SHM_POPULATE(g.idx, g.idx_len) != 0 &&
+               (errno == ENOMEM || errno == EFAULT || is_hwpoison(errno));
+    };
+    if (huge && populate_refused()) {
+        int err = errno;
+        /* A hugetlb cgroup limit is charged when a page is faulted in, so shmget
+         * can reserve the index's pages with its seed jump table and the fault
+         * still be refused: as ENOMEM, or as EFAULT (the kernel turns a hugetlb
+         * page it cannot allocate at fault time into SIGBUS, which
+         * MADV_POPULATE_WRITE reports as EFAULT). Refused either way with the
+         * table, and fewer pages without it: like the shmget fallback above,
+         * stage it without the table (once; a refusal then fails the stage). A
+         * poisoned page (EHWPOISON) is fatal.
+         * Under the lock again (the entry's size changes), and only while the
+         * entry and the stub are still this stage's: remove the segment first,
+         * then create the smaller one. */
+        if ((err == ENOMEM || err == EFAULT) && layout.seed_jump_sec >= 0 &&
+            huge_bytes_for(no_jump_size) < huge_bytes) {
+            const unsigned long long with = huge_bytes / BWA_SHM_HUGE_PAGE;
+            bool remade = false;
+            int remake_err = 0;
+            if (g.lock_registry(/*create=*/false)) {
+                char *entry_name = ctl_find(g.ctl, name);
+                if (entry_name != NULL && g.still_ours()) {
+                    g_packing_shmid = -1;
+                    shmdt(g.idx);
+                    g.idx = MAP_FAILED;
+                    if (BWA_SHM_RMID(g.shmid) == 0) {
+                        g.shmid = -1;
+                        first->reserved[3] = 0;
+                        layout_drop_seed_jump(&layout);
+                        huge_bytes = huge_bytes_for(layout.total_size);
+                        first->total_size  = layout.total_size;
+                        first->reserved[2] = huge_bytes;
+                        const int64_t l_mem_now = (int64_t)layout.total_size;
+                        std::memcpy(entry_name - sizeof(int64_t), &l_mem_now, sizeof(int64_t));
+                        g.shmid = BWA_SHM_SHMGET(huge_key(layout.stage_token), (size_t)huge_bytes,
+                                                 IPC_CREAT | IPC_EXCL | BWA_SHM_HUGE_FLAGS | 0644);
+                        if (g.shmid >= 0) {
+                            first->reserved[3] = (uint64_t)g.shmid + 1;
+                            void *m = shmat(g.shmid, NULL, 0);
+                            if (m != (void *)-1) {
+                                g.idx = m;
+                                g.idx_len = (size_t)huge_bytes;
+                                g_packing_shmid = g.shmid;
+                                remade = true;
+                            }
+                        }
+                    }
+                    if (!remade) remake_err = errno;
+                } else remake_err = ENOENT;
+                g.unlock();
+            } else remake_err = errno;
+            if (!remade) {
+                std::fprintf(stderr, "[E::%s] the 1 GB pool could not fault in the %llu pages "
+                             "'%s' takes with its seed jump table, and staging it without the "
+                             "table failed too: %s. Nothing was staged\n", __func__, with, name,
+                             std::strerror(remake_err));
+                return -1;
+            }
+            std::fprintf(stderr, "[W::%s] the 1 GB pool could not fault in the %llu pages '%s' "
+                         "takes with its seed jump table (a hugetlb cgroup limit, or a NUMA "
+                         "memory policy); staging it without the table on %llu pages, so each "
+                         "attached run builds its own\n", __func__, with, name,
+                         (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE));
+            err = populate_refused() ? errno : 0;
+        }
+        if (err != 0) {
+            std::fprintf(stderr, "[E::%s] cannot fault in the %llu x 1 GB pages of '%s': %s (%s). "
+                         "Nothing was staged\n", __func__,
+                         (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE), name,
+                         std::strerror(err),
+                         is_hwpoison(err) ? "a page of the pool has a hardware memory error" :
+                                            "a hugetlb cgroup limit, or a NUMA memory policy that "
+                                            "excludes the nodes holding the pool's free pages");
+            return -1;
+        }
     }
 #endif
 
-    /* 3. Pack without the lock; the magic, written last, marks it complete.
-     *    A 1 GB page refused at its first write (a kernel without
-     *    MADV_POPULATE_WRITE) is SIGBUS: remove the segment as it kills us. */
+    /* 3. Pack without the lock. The magic marks the index complete; the optional
+     *    seed jump table is filled after it (the fill reads the published
+     *    segment) behind its own tag, and segment_state counts the stage as
+     *    still running until that tag is stored. A 1 GB stage's stub magic is
+     *    stored only after both, below. A 1 GB page refused at its first write
+     *    (a kernel without MADV_POPULATE_WRITE) is SIGBUS: remove the segment as
+     *    it kills us. */
     const packing_sigbus_guard sigbus(huge);
     if (bwa_shm_stage_map_hook) bwa_shm_stage_map_hook(g.idx, g.idx_len);
     if (bwa_shm_pack_into(&layout, (uint8_t *)g.idx) != 0) {
@@ -2765,11 +3143,11 @@ static void print_shm_usage(void)
         "            stride-8 (default) index. A value >= the disk rate is a\n"
         "            no-op (warns). Output is byte-identical either way.\n"
         "  -t, --threads INT\n"
-        "            worker threads for the -u densify pass and the --compact-occ\n"
-        "            conversion (default 1). The per-sample walks are independent,\n"
-        "            so this scales near-linearly; has no effect without -u\n"
-        "            actually densifying (a target denser than the on-disk rate)\n"
-        "            or --compact-occ.\n"
+        "            worker threads (default 1) used by the -u densify pass, the\n"
+        "            --compact-occ conversion and the seed jump table build; all\n"
+        "            three scale near-linearly. Ignored (with a warning) when none\n"
+        "            of them runs: BWA3_BWTSEED_JUMP=0 and none of -u,\n"
+        "            --compact-occ and --low-memory.\n"
         "  --huge-pages\n"
         "            stage the index on 1 GB huge pages: a System V shared memory\n"
         "            segment from the host's reserved 1 GB pool (10 pages for a\n"
@@ -2804,7 +3182,7 @@ int main_shm(int argc, char *argv[])
 {
     int c, to_list = 0, to_drop = 0, meth = 0, ret = 0;
     int target_sa_compx = -1;   /* -1 = stage the on-disk SA rate unchanged */
-    int n_threads = 1;          /* worker count for the -u densify pass / compact conversion */
+    int n_threads = 1;          /* worker count: -u densify, compact conversion, seed jump table */
     bool compact = false;       /* --compact-occ (only `mem` reads BWA3_COMPACT_OCC) */
     int huge = 0;               /* --huge-pages */
     bool low_memory = false;    /* --low-memory (only `mem` reads BWA3_LOW_MEMORY) */
@@ -2921,10 +3299,14 @@ int main_shm(int argc, char *argv[])
             low_memory ? "--low-memory" : "--compact-occ");
         return 1;
     }
-    if (n_threads > 1 && target_sa_compx < 0 && !compact && !low_memory) {
+    /* The seed jump table build takes the threads too, unless BWA3_BWTSEED_JUMP=0
+     * stages none (the default depth is at least 2 on any reference). The quiet
+     * parse: bwa_shm_compute reports an invalid value, once. */
+    if (n_threads > 1 && target_sa_compx < 0 && !compact && !low_memory &&
+        FMI_search::seed_jump_env_disabled()) {
         std::fprintf(stderr,
-            "[W::%s] --threads only affects the -u densify pass and the "
-            "--compact-occ conversion; ignoring without either\n", __func__);
+            "[W::%s] --threads is used by -u, --compact-occ, --low-memory and the seed jump "
+            "table build; none of them runs (BWA3_BWTSEED_JUMP=0), so it is ignored\n", __func__);
     }
     if (huge && (to_list || to_drop)) {
         std::fprintf(stderr,

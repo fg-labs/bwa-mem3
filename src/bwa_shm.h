@@ -112,6 +112,42 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * stride 0..6 (FMI_search::tsa_vmin_all). Kind 16 is unassigned: kinds are looked
  * up by value (bwa_shm_section_find), so the gap carries no meaning. */
 #define BWA_SHM_SEC_FMI_TSA_META  17u
+/* SEED_JUMP: the seed jump table (FMI_search::seed_jump), built from the
+ * segment's own checkpoints while staging, so an attached run uses it in place
+ * of building its own. A bwa_shm_seed_jump_meta_t, then the entries at
+ * offset sizeof(bwa_shm_seed_jump_meta_t). Optional in a segment of every
+ * checkpoint layout (cp_layout; the intervals do not depend on it), and not a
+ * change of BWA_SHM_VERSION: a version-4 reader that does not know the kind
+ * skips it (sections are found by kind), and a reader that finds it missing,
+ * not yet filled, of another entry layout, or shallower than the depth it wants
+ * builds its own table as before. A stage leaves it out when the segment would
+ * not fit with it (the /dev/shm space or the 1 GB pages it can get: bwa_shm_stage
+ * warns and stages the index alone). Until its tag is stored the segment counts
+ * as still being staged, although its magic is set: a live stager is waited for
+ * and its unwritten bytes reserved, a dead one's segment is reclaimed. */
+#define BWA_SHM_SEC_SEED_JUMP     18u
+/* The entry layout of SEED_JUMP (FMI_search::SeedJumpEntry: the 16-byte packed
+ * k, l, s; levels 1..depth at FMI_search::seed_jump_level_off). Bump it when
+ * the entry encoding, the level order or what an entry means changes: a reader
+ * then ignores a section staged by another release. */
+#define BWA_SHM_SEED_JUMP_LAYOUT  1u
+/* `tag` once the section is filled: "SJMP" in the low word, the entry layout in
+ * the high one. 0 while the stager builds it. BWA_SHM_SEED_JUMP_ABSENT ("SJMP",
+ * layout 0) when the stager could not fill it: finished, no table. */
+#define BWA_SHM_SEED_JUMP_TAG     (((uint64_t)BWA_SHM_SEED_JUMP_LAYOUT << 32) | 0x504D4A53ull)
+#define BWA_SHM_SEED_JUMP_ABSENT  0x504D4A53ull
+typedef struct {
+	uint64_t tag;                /* BWA_SHM_SEED_JUMP_TAG (release-stored last), 0 or _ABSENT */
+	int64_t  depth;              /* levels 1..depth are present */
+	int64_t  entry_bytes;        /* sizeof(FMI_search::SeedJumpEntry) */
+	int64_t  n_entries;          /* FMI_search::seed_jump_level_off(depth + 1) */
+	int64_t  reference_seq_len;  /* the FMI_SCALARS value it was built against */
+	int64_t  reserved[3];        /* zero */
+} bwa_shm_seed_jump_meta_t;   /* 64 bytes; the entries follow 64-byte aligned */
+/* bwa_shm_compute places every section at a multiple of 64 bytes. A reader
+ * takes a SEED_JUMP section at any other offset as unusable (no table): its
+ * tag's atomic load would be misaligned, which can fault. */
+#define BWA_SHM_SEED_JUMP_ALIGN   64u
 
 /* 1 GB staging (`bwa-mem3 shm --huge-pages`). /dev/shm backs a segment with
  * 2 MB pages at most, so the index goes into a System V segment created with
@@ -179,6 +215,13 @@ extern "C" {
 	/* 1 if `prefix`'s basename is registered (which includes a stage still in
 	 * progress or one that was interrupted), 0 if not, -1 on error. */
 	int       bwa_shm_test(const char *prefix);
+	/* 1 if `prefix`'s basename is registered and its segment is complete (the
+	 * check bwa_shm_stage makes to find an index already staged), 0 if not, -1
+	 * on error. A registered stage still in progress or interrupted, or one
+	 * with no segment or an unusable one, gives 0. Complete does not mean a
+	 * given load can attach it: bwa_shm_attach also refuses, e.g., a seed-only
+	 * stage when the load needs the packed reference. */
+	int       bwa_shm_test_complete(const char *prefix);
 	/* bns_only=true stages a SEED-only segment (D3 --meth): the FM-index + BNS
 	 * are packed, but PAC and REF_STRING (.0123) are omitted (zero-length
 	 * sections) because `mem --meth` never reads the seed pac/.0123. The seed
@@ -189,7 +232,8 @@ extern "C" {
 	 * staging cost + extra shm for faster per-query SA resolution, without
 	 * rebuilding the on-disk index.
 	 * n_threads: worker count for the densify pass (the per-sample LF-walks are
-	 * independent) and the compact conversion; <=0 or 1 runs them serially.
+	 * independent), the compact conversion and the seed jump table build; <=0
+	 * or 1 runs them serially.
 	 * compact: stage the 32-byte occurrence-checkpoint layout
 	 * (BWA_SHM_CP_LAYOUT_COMPACT). Not combinable with a target_sa_compx (any
 	 * value >= 0), nor with huge.
@@ -240,6 +284,21 @@ extern "C" {
 	                         bool need_pac = false,
 	                         int cp_layout = -1);                    /* NULL if not staged */
 	void      bwa_shm_detach(uint8_t *base, size_t map_len);
+	/* Whether the range [addr, addr + len) of an attached segment's mapping
+	 * (map_len bytes at map) is on huge pages: 1 if the mapping is a hugetlb
+	 * one, or if every whole PMD block of the mapping that holds part of the
+	 * range is PMD-mapped; 0 if some such block is not (or there is none), or
+	 * if none of the mapping is huge (bwa_smaps_vma_finish's verdict for it,
+	 * the one the huge-page warning uses, is 0); -1 when it cannot tell (not
+	 * Linux, no smaps, a range outside the mapping). A block the mapping holds
+	 * only in part (its unaligned end) is never PMD-mapped and is not asked
+	 * for. On a mapping with PMD-mapped pages (not hugetlb) it faults those
+	 * blocks in; when some of the mapping's resident pages are then not
+	 * PMD-mapped, Linux reads the blocks' own from a second mapping of just
+	 * them (smaps counts PMD-mapped bytes per mapping, not per range),
+	 * unmapped before it returns. */
+	int       bwa_shm_range_pmd_mapped(const void *map, size_t map_len,
+	                                   const void *addr, size_t len);
 	int       bwa_shm_section_find(const uint8_t *base, uint32_t kind,
 	                               uint64_t *offset_out, uint64_t *size_out);
 	/* The checkpoint layout of the attached segment at `base` (its header's
@@ -290,8 +349,9 @@ extern "C" {
 		                                   * disk_sa_compx unless `shm -u` densified it. */
 		int64_t  disk_sa_compx;           /* SA shift on disk (tail-detected). Source stride
 		                                   * for a densify pass; == sa_compx when not densifying. */
-		int       densify_threads;        /* worker count for the SA densify pass and the
-		                                   * compact conversion (>=1); 1 == serial. */
+		int       densify_threads;        /* worker count for the SA densify pass, the
+		                                   * compact conversion and the seed jump table
+		                                   * build (>=1); 1 == serial. */
 		bool      compact;                /* stage the compact checkpoint layout */
 		int64_t   cp_span_shift;          /* compact only: rows per count span, log2 */
 		int64_t   cp_wide;                /* compact only: counts are span-relative */
@@ -304,7 +364,10 @@ extern "C" {
 		int64_t  ref_string_len;         /* file size of <prefix>.0123 */
 		uint64_t total_size;
 		uint32_t n_sections;
-		bwa_shm_section_t sections[16];  /* 10 (default layout), 12 (compact) or 15 (low-memory) used */
+		int32_t   seed_jump_depth;        /* SEED_JUMP's depth; 0 when not staged */
+		int32_t   seed_jump_sec;          /* SEED_JUMP's index in sections[], or -1 */
+		bwa_shm_section_t sections[16];  /* 10 (default layout), 12 (compact) or 15
+		                                  * (low-memory) used, plus SEED_JUMP */
 		uint64_t stager_pid;             /* header reserved[0]; 0 outside bwa_shm_stage */
 		uint64_t stage_token;            /* header reserved[1]; 0 outside bwa_shm_stage */
 	} bwa_shm_layout_t;
@@ -322,7 +385,9 @@ extern "C" {
 	 * rejected before any writes.
 	 * Default layouts retain their natural alignment requirements (8 bytes).
 	 * Streams cp_occ / sa_* / pac / ref_string from disk straight into dest
-	 * (no intermediate heap copy). Returns 0/-1. */
+	 * (no intermediate heap copy), publishes the header, then fills the
+	 * SEED_JUMP section from the packed checkpoints (a failure there leaves it
+	 * unfilled, which readers treat as absent). Returns 0/-1. */
 	int  bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest);
 
 	/* Release the layout's loaded BNS. Safe to call after compute fails. */

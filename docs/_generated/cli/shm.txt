@@ -32,11 +32,11 @@ Options:
             stride-8 (default) index. A value >= the disk rate is a
             no-op (warns). Output is byte-identical either way.
   -t, --threads INT
-            worker threads for the -u densify pass and the --compact-occ
-            conversion (default 1). The per-sample walks are independent,
-            so this scales near-linearly; has no effect without -u
-            actually densifying (a target denser than the on-disk rate)
-            or --compact-occ.
+            worker threads (default 1) used by the -u densify pass, the
+            --compact-occ conversion and the seed jump table build; all
+            three scale near-linearly. Ignored (with a warning) when none
+            of them runs: BWA3_BWTSEED_JUMP=0 and none of -u,
+            --compact-occ and --low-memory.
   --huge-pages
             stage the index on 1 GB huge pages: a System V shared memory
             segment from the host's reserved 1 GB pool (10 pages for a

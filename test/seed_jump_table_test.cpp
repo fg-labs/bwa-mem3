@@ -1295,8 +1295,11 @@ static int fixture_workload(const char *prefix, bool portable_checks)
         if (staged) {
             FMI_search *at = new FMI_search(staged_prefix);
             at->load_index();
-            report(at->shm_base != NULL && check_table(at, default_depth(at)),
-                   "load_index (suffix-only shm attach): builds the default table");
+            int got_depth = 0;
+            bool from_shm = false, from_section = false;
+            at->seed_jump_table_for_test(&got_depth, &from_shm, &from_section);
+            report(at->shm_attached_base() != NULL && from_section && check_table(at, default_depth(at)),
+                   "load_index (suffix-only shm attach): uses the default table staged in the segment");
             delete at;
             at = new FMI_search(staged_prefix);
             at->load_index(false, 1, false);

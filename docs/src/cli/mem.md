@@ -1485,9 +1485,11 @@ guidance on thread counts at various machine sizes.
 Disk index loading and process-private seed-jump-table construction use up
 to `-t` workers, capped at 4 on AMD Zen 3 (CPUID family 19h, models 00h-0Fh
 or 20h-5Fh) and 8 elsewhere, including unknown CPU identities. The same cap
-applies when building the jump table after attaching a staged index. The
-table's default depth grows with the reference: on hg38 it is 358 MB per
-process, an attached index included (89.5 MB on chr21, 22.4 MB on E. coli);
+applies when an attached index builds the jump table (a segment staged without
+it) or copies the staged one into private memory. The table's default depth
+grows with the reference: on hg38 it is 358 MB per process (89.5 MB on chr21,
+22.4 MB on E. coli), except an attached index that reads the staged table in
+place (see [`shm`](shm.md#no-flags-idxbase--stage-an-index));
 `BWA3_BWTSEED_JUMP=<n>` selects a depth (see
 [Performance → Seed jump table](../whats-different/performance.md#seed-jump-table-pr-672)).
 `BWA3_LOAD_THREADS=<n>` overrides the worker limit on any host: a positive
@@ -1503,7 +1505,9 @@ the occurrence table also keeps that limit. At `-v 3` and above,
 `[M::load_index] index load worker limits:` reports the ordinary-array,
 occurrence-table and jump-table limits for disk loads, or just the jump-table
 limit for an attached index, together with their source. A jump-table limit
-of zero means no jump table was built. The verbosity-four phase report
+of zero means no jump table was built, or that an attached index reads the
+staged table in place (its `* seed jump table ... attached from shm` line says
+which). The verbosity-four phase report
 uses `ordinary_threads`, `occurrence_threads` and `jump_threads` for these
 limits (only `jump_threads` for an attached index). A small input can use fewer
 workers than its limit. These settings change index-loading and jump-table
