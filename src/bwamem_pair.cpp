@@ -1281,6 +1281,11 @@ int mem_pair(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, cons
     if (v.n > 1) pdqsort_128(v.n, v.a);  // v.a is null when no candidates were pushed; pdqsort_128 forms a + n, UB on a null pointer
     xassert(pair64_strictly_sorted(v.n, v.a), "mem_pair: candidate keys must be pairwise distinct");
     y[0] = y[1] = y[2] = y[3] = -1;
+    /* the tie-break hash in the low 32 bits of u's x is read only between pairs that share the
+     * best score q (mem_pair_pick's sub and n_sub read the high 32 bits alone), so it is pushed
+     * as 0 and filled in after the loop for the best-scoring pairs when more than one has it:
+     * the same keys wherever they are compared */
+    int q_max = -1, n_q_max = 0;
     for (i = 0; i < v.n; ++i) {
         for (r = 0; r < 2; ++r) { // loop through direction
             int dir = r<<1 | (v.a[i].y>>1&1), which;
@@ -1324,11 +1329,17 @@ int mem_pair(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, cons
                 }
                 p = kv_pushp(pair64_t, u);
                 p->y = (uint64_t)k<<32 | i;
-                p->x = (uint64_t)q<<32 | (hash_64(mem_pair_tie_key(p->y, id)) & 0xffffffffU);
+                p->x = (uint64_t)q<<32;
+                if (q > q_max) q_max = q, n_q_max = 1;
+                else if (q == q_max) ++n_q_max;
             }
         }
         y[v.a[i].y&3] = i;
     }
+    if (n_q_max > 1)
+        for (size_t j = 0; j < u.n; ++j)
+            if ((int) (u.a[j].x >> 32) == q_max)
+                u.a[j].x |= hash_64(mem_pair_tie_key(u.a[j].y, id)) & 0xffffffffU;
     if (u.n) { // found at least one proper pair
         int tmp = opt->a + opt->b;
         tmp = tmp > opt->o_del + opt->e_del? tmp : opt->o_del + opt->e_del;
