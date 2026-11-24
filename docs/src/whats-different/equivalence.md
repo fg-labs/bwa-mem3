@@ -38,8 +38,11 @@ genomic counts do not. Fitting `--max-occ` is not enough on its own: both ends' 
 strata must be known (no partial mirror table) and every row the shadow admits must have a cost
 that fits the pairing's score field; otherwise both caps are 0. A changed cap can add or remove
 `YQ:i`; an existing `YQ:i` still holds the uncapped MAPQ. Under `--known-snvs`, the `XV:Z` twin
-MAPQ can change too. Placement and all other fields are unchanged. Mate rescue is not replayed,
-so this is not a full collapsed run ([PR #822](https://github.com/fg-labs/bwa-mem3/pull/822)).
+MAPQ can change too. Placement and all other fields are unchanged. That version did not replay
+mate rescue ([PR #822](https://github.com/fg-labs/bwa-mem3/pull/822)); the cap now also reruns
+`collapsed`'s mate rescue of a pair `collapsed` leaves improper, which lowers the anchor's MAPQ
+as well, so such pairs' MAPQs can be lower than in earlier versions
+([PR #823](https://github.com/fg-labs/bwa-mem3/pull/823)).
 At an ALT window without a search path, realignment still uses `genomic` scoring, so a row
 `collapsed` would keep there can be missing.
 
