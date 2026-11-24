@@ -21,21 +21,35 @@
 # ${VARS} from the environment expand and quoting works): its stdout goes to
 # /dev/null. A line starting with `!` is a shell command run once per tier
 # before the runs that follow it (setup, e.g. copying a FASTA to index); it is
-# not instrumented. The manifest is executed as shell: use only your own.
+# not instrumented. Every line runs once per tier in the same PGO_WORK, so a
+# setup line and the runs after it must leave nothing that makes the next
+# tier's pass fail (`index` refuses to replace an existing index, so the
+# manifest removes each index it builds). A run line may start with `@N` (a
+# positive integer, no leading zeros) to weight that run's counts N times in
+# the merge (llvm-profdata --weighted-input). The manifest is executed as
+# shell: use only your own.
+#
+# The .meta file records source_commit, the checkout's HEAD when training runs,
+# and binary, the instrumented binary's version line. They name the same source
+# only when the binary was built from that HEAD: the script warns when the
+# binary's version differs from scripts/version.sh for the checkout (rebuild
+# with make pgo-generate).
 #
 # Environment:
 #   BWA_MEM3_INSTR   instrumented binary (default: ./bwa-mem3.pgo-instr)
 #   PGO_TIERS        x86 tiers to train, forced with BWAMEM3_FORCE_TIER
-#                    (default: "avx512bw avx2"; a tier the host lacks is
-#                    skipped with a warning)
+#                    (default: "avx512bw avx2"; a tier the host cannot run
+#                    fails the training, so a profile never silently lacks
+#                    a tier)
 #   PGO_WORK         scratch directory, exported to the manifest as PGO_WORK
 #                    (default: a mktemp -d directory, removed when training
 #                    succeeds and kept, with its per-run logs, on a failure);
 #                    a directory given here is never removed
-#   LLVM_PROFDATA    llvm-profdata to merge with (default: the one next to
-#                    $CXX, then llvm-profdata-<clang major>, then llvm-profdata)
-#   CXX              the clang that built the instrumented binary (default:
-#                    clang++), used to find llvm-profdata
+#   LLVM_PROFDATA    llvm-profdata to merge with (default: what
+#                    scripts/find-llvm-profdata.sh finds for $CXX)
+#   CXX              the clang that built the instrumented binary, used to find
+#                    llvm-profdata (default: none; the clang major the binary's
+#                    `Compiler:` line reports picks it, not the clang++ on PATH)
 set -euo pipefail
 
 die() {
@@ -66,19 +80,6 @@ bin=${BWA_MEM3_INSTR:-./bwa-mem3.pgo-instr}
 [[ -x $bin ]] || die "no instrumented binary $bin (run make pgo-generate)"
 bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
 
-cxx=${CXX:-clang++}
-pd=${LLVM_PROFDATA:-}
-if [[ -z $pd ]]; then
-    for c in "$($cxx -print-prog-name=llvm-profdata 2> /dev/null || true)" \
-        "llvm-profdata-$($cxx -dumpversion 2> /dev/null | cut -d. -f1)" llvm-profdata; do
-        if [[ -n $c ]] && command -v "$c" > /dev/null 2>&1; then
-            pd=$c
-            break
-        fi
-    done
-fi
-[[ -n $pd ]] || die "no llvm-profdata found; set LLVM_PROFDATA"
-
 if [[ -n ${PGO_WORK:-} ]]; then
     work=$PGO_WORK
 else
@@ -95,6 +96,29 @@ rm -f "$work"/raw/*.profraw
 # an instrumented binary writes default.profraw to its cwd unless told otherwise.
 export LLVM_PROFILE_FILE="$work/discard/%p.profraw"
 
+# Captured whole: `| head` could SIGPIPE the binary under pipefail.
+banner=$("$bin" version 2> /dev/null < /dev/null || true)
+bin_version=$(head -n 1 <<< "$banner")
+bin_compiler=$(sed -n 's/^Compiler: //p' <<< "$banner" | head -n 1)
+src_version=$(bash "$ROOT/scripts/version.sh" 2> /dev/null || echo unknown)
+if [[ $bin_version != "$src_version" ]]; then
+    printf 'pgo-train: warning: %s reports version %s, but this checkout is %s: the .meta source_commit names the checkout, not the source the binary was built from (rebuild with make pgo-generate)\n' \
+        "$bin" "${bin_version:-<none>}" "$src_version" >&2
+fi
+
+pd=${LLVM_PROFDATA:-}
+if [[ -z $pd ]]; then
+    # Without CXX the clang major comes from the binary itself, so a different
+    # clang++ on PATH cannot pick an llvm-profdata of the wrong version.
+    major=
+    if [[ -z ${CXX:-} ]]; then
+        [[ $bin_compiler =~ ^clang\ ([0-9]+)\. ]] \
+            || die "$bin reports 'Compiler: ${bin_compiler:-<none>}', not LLVM clang; set CXX or LLVM_PROFDATA"
+        major=${BASH_REMATCH[1]}
+    fi
+    pd=$(bash "$ROOT/scripts/find-llvm-profdata.sh" "${CXX:-}" "$major") || die "no llvm-profdata found; set LLVM_PROFDATA"
+fi
+
 if [[ $arch == x86_64 ]]; then
     tiers=()
     for t in ${PGO_TIERS:-avx512bw avx2}; do
@@ -104,15 +128,18 @@ if [[ $arch == x86_64 ]]; then
         if grep -q "^SIMD runtime: $t " <<< "$banner"; then
             tiers+=("$t")
         else
-            printf 'pgo-train: WARNING: this host cannot run tier %s; not trained\n' "$t" >&2
+            # A tier left out would ship compiled as cold code: train it on a
+            # host that runs it, or name fewer tiers in PGO_TIERS on purpose.
+            die "this host cannot run tier $t (set PGO_TIERS to train only the tiers it runs)"
         fi
     done
-    [[ ${#tiers[@]} -gt 0 ]] || die "no requested tier runs on this host"
+    [[ ${#tiers[@]} -gt 0 ]] || die "PGO_TIERS names no tier"
 else
     tiers=(native)
 fi
 
 n=0
+weight=()
 for tier in "${tiers[@]}"; do
     if [[ $tier == native ]]; then unset BWAMEM3_FORCE_TIER; else export BWAMEM3_FORCE_TIER=$tier; fi
     lineno=0
@@ -125,30 +152,55 @@ for tier in "${tiers[@]}"; do
             (cd "$work" && eval "${line:1}") < /dev/null || die "manifest line $lineno (setup) failed: $line"
             continue
         fi
+        w=1
+        if [[ $line =~ ^[[:space:]]*@([0-9]+)[[:space:]]+(.*)$ ]]; then
+            w=${BASH_REMATCH[1]}
+            line=${BASH_REMATCH[2]}
+            # Decimal only: bash arithmetic would read a leading zero as octal,
+            # while llvm-profdata reads the same string as decimal.
+            [[ $w =~ ^[1-9][0-9]*$ ]] || die "manifest line $lineno: weight must be a positive integer without leading zeros (got @$w)"
+        fi
+        weight[lineno]=$w
         n=$((n + 1))
         log="$work/logs/$tier.$lineno.err"
-        printf 'pgo-train: [%s] line %d: bwa-mem3 %s\n' "$tier" "$lineno" "$line" >&2
+        printf 'pgo-train: [%s] line %d (weight %s): bwa-mem3 %s\n' "$tier" "$lineno" "$w" "$line" >&2
         start=$SECONDS
         # shellcheck disable=SC2294 # the manifest is shell words by design
-        if ! (cd "$work" && eval "LLVM_PROFILE_FILE='$work/raw/%m-%p.profraw' '$bin' $line" > /dev/null 2> "$log"); then
+        if ! (cd "$work" && eval "LLVM_PROFILE_FILE='$work/raw/$tier.$lineno.%m-%p.profraw' '$bin' $line" > /dev/null 2> "$log" < /dev/null); then
             tail -n 20 "$log" >&2
             die "manifest line $lineno failed (tier $tier): $line"
         fi
+        compgen -G "$work/raw/$tier.$lineno.*.profraw" > /dev/null \
+            || die "manifest line $lineno (tier $tier) wrote no raw profile: is $bin instrumented (make pgo-generate)?"
         printf 'pgo-train: [%s] line %d done in %d s\n' "$tier" "$lineno" $((SECONDS - start)) >&2
     done < "$manifest"
 done
 unset BWAMEM3_FORCE_TIER
-compgen -G "$work/raw/*.profraw" > /dev/null || die "no .profraw written: is $bin instrumented (make pgo-generate)?"
+compgen -G "$work/raw/*.profraw" > /dev/null || die "the manifest has no run line"
 
 mkdir -p "$(dirname "$out")"
-"$pd" merge -o "$out" "$work"/raw/*.profraw
+# Raw profiles are named <tier>.<manifest line>.<module hash>-<pid>.profraw, so
+# each one takes its line's weight.
+inputs=()
+for f in "$work"/raw/*.profraw; do
+    lineno=$(basename "$f" | cut -d. -f2)
+    w=${weight[lineno]:-1}
+    if [[ $w == 1 ]]; then inputs+=("$f"); else inputs+=("--weighted-input=$w,$f"); fi
+done
+# Merged to a temporary file first, so a failed merge leaves the committed
+# profile as it was.
+"$pd" merge -o "$out.tmp" "${inputs[@]}" || {
+    rm -f "$out.tmp"
+    die "llvm-profdata merge failed"
+}
+mv -f "$out.tmp" "$out"
 sha() { { sha256sum "$1" 2> /dev/null || shasum -a 256 "$1"; } | cut -c1-64; }
 src=$(git -C "$ROOT" rev-parse HEAD 2> /dev/null || echo unknown)
 dirty=$(git -C "$ROOT" status --porcelain --untracked-files=no 2> /dev/null | grep -v -e ' pgo/' | head -1 || true)
 {
     printf 'source_commit=%s%s\n' "$src" "${dirty:+ (worktree modified)}"
-    printf 'binary=%s\n' "$("$bin" version 2> /dev/null | head -1)"
-    printf 'compiler=%s\n' "$("$bin" version 2> /dev/null | sed -n 's/^Compiler: //p')"
+    printf 'binary=%s\n' "$bin_version"
+    printf 'compiler=%s\n' "$bin_compiler"
     printf 'llvm_profdata=%s\n' "$("$pd" --version 2> /dev/null | grep -i -m1 'version' | sed 's/^ *//')"
     printf 'arch=%s\n' "$arch"
     printf 'tiers=%s\n' "${tiers[*]}"
