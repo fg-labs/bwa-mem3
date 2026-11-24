@@ -22,6 +22,8 @@
 #     multi-tier binary (all-single); all-single builds mimalloc when it links it;
 #     pgo-use with clang merges with llvm-profdata and passes no
 #     -fprofile-correction.
+#   - PGO_EXCLUDE (default src/fm_index_writer.cpp) compiles those TUs without
+#     -fprofile-use and the rest with it; PGO_EXCLUDE= profiles every TU.
 #   - With EXPECT_PGO set (CI's clang rows set it to `on`), the committed profile
 #     must resolve auto to that mode; it fails when the real-toolchain checks
 #     cannot run (not LLVM clang on Linux).
@@ -257,6 +259,19 @@ if ! grep -qF -- "mkdir -p $stub_dir/nomimalloc" <<< "$mi_out"; then
     fail=1
 else
     echo "ok: all-single builds mimalloc before linking it"
+fi
+# PGO_EXCLUDE: the index writer is compiled without the profile by default, the
+# rest with it; PGO_EXCLUDE= profiles it too. BWA_PGO_MODE=on on the command line
+# skips the toolchain resolution, so this dry run needs no real profile.
+pgo_on=(LTO=off BWA_PGO_MODE=on BWA_PGO_PROFILE=/nonexistent/p.profdata BWA_PGO_ID=t-0)
+excl_line() { grep -E -- " $2( |$)" <<< "$("$MAKE" -n -B "${2%.cpp}.o" "${pgo_on[@]}" "${@:3}" 2>&1)" | tail -n 1 | grep -c -- "-fprofile-use=$1" || true; }
+if [[ $(excl_line /nonexistent/p.profdata src/fm_index_writer.cpp) != 0 ]] \
+    || [[ $(excl_line /nonexistent/p.profdata src/bwamem.cpp) != 1 ]] \
+    || [[ $(excl_line /nonexistent/p.profdata src/fm_index_writer.cpp PGO_EXCLUDE=) != 1 ]]; then
+    echo "FAIL: PGO_EXCLUDE: expected src/fm_index_writer.cpp without -fprofile-use by default, with it under PGO_EXCLUDE=, and src/bwamem.cpp with it" >&2
+    fail=1
+else
+    echo "ok: PGO_EXCLUDE keeps the profile off src/fm_index_writer.cpp by default"
 fi
 if "$CXX" --version 2> /dev/null | head -1 | grep -q clang; then
     out=$("$MAKE" -n pgo-use "CXX=$CXX" "CC=$CC" LTO=off 'MAKE=echo SUBMAKE' 2>&1) || true
