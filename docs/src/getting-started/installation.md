@@ -17,7 +17,11 @@ conda install -c bioconda -c conda-forge bwa-mem3
 Build from source (below) if you need a compiler/arch-tuned build — in
 particular a clang-built or arch-specific binary for maximum throughput (see
 [Best Practices → Build](../best-practices/build.md)). A clang build on Linux
-already uses the committed PGO profile, so it needs no separate PGO build.
+already uses the committed PGO profile, so it needs no separate PGO build. The
+Linux Bioconda packages are themselves built from source with clang 19, so those
+of a release that ships the committed profiles carry it too; the macOS packages
+do not (see
+[PGO build](../performance/pgo.md#packaged-builds-and-other-compilers)).
 
 ## Build from source
 

@@ -56,7 +56,7 @@ A high-performance memory allocator from Microsoft. bwa-mem3 vendors mimalloc an
 On x86, bwa-mem3 ships one binary that contains compiled kernels for every supported SIMD tier (`sse41` / `sse42` / `avx` / `avx2` / `avx512bw`) and selects one in process at startup via `__builtin_cpu_supports`. There are no per-tier companion binaries. On ARM64 the binary contains a single NEON kernel TU. Replaces the prior multi-binary `execv` launcher (PR #83). See [Single-binary SIMD dispatch (x86)](../developer-guide/launcher.md).
 
 **PGO**
-Profile-Guided Optimization — a two-pass build where the first pass instruments the binary, a representative workload is run to collect profiles, and the second pass uses those profiles to guide inlining and branch layout. Activated via `make pgo-generate` then `make pgo-use`. See [PGO build](../performance/pgo.md).
+Profile-Guided Optimization — a two-pass build where the first pass instruments the binary, a representative workload is run to collect profiles, and the second pass uses those profiles to guide inlining and branch layout. The default LLVM clang build on Linux uses the committed profile for its architecture (`PGO=auto`); `make pgo-generate` then `make pgo-use` trains and builds with a profile of your own. See [PGO build](../performance/pgo.md).
 
 **Primary alignment**
 The alignment record for a read that represents the aligner's best placement. A read has exactly one primary alignment (or is reported as unmapped). All other alignments for the same read are marked supplementary (chimeric split read) or secondary (alternative mapping). See [Output: SAM/BAM, headers, tags](../user-guide/output.md).

@@ -118,12 +118,7 @@ With clang on Linux, the default `make` links `bwa-mem3` with full link-time opt
 
 ## Profile-Guided Optimization (PGO)
 
-PGO adds 3–5% throughput on real workloads and is recommended for any
-installation that runs many alignment jobs against the same reference. It is
-opt-in — the default `make` does not use it. The generate → train → use
-workflow, the `PGO_ARCH=` selector, `PGO_PROFILE_DIR=`, and the training-data
-caveats are all in [Performance → PGO build](../performance/pgo.md); the Summary
-below shows the production recipe.
+The default `make` with LLVM clang on Linux builds with the committed PGO profile for its architecture: nothing to do beyond building with clang. Confirm it with `bwa-mem3 version`, which prints `PGO: x86_64-<sha>` (or `aarch64-…`), or `PGO: off` when the build did not use it (GCC, Apple clang, macOS, `PGO=off`, an instrumented `ASAN`/`MSAN`/`COVERAGE` build, a clang older than the profile's, no profile for the target, or `CXXFLAGS` with a profile flag of its own, which reports `PGO: custom` when it applies a profile; see the conditions in [Performance → PGO build](../performance/pgo.md#pgoautoonoff)); `make -s print-BWA_PGO_MODE` shows the resolved mode. The measured gain, the `PGO=` knob, and how to train a profile for one fixed workload are in [Performance → PGO build](../performance/pgo.md).
 
 ## mimalloc
 
@@ -146,25 +141,14 @@ make USE_MIMALLOC=0
 
 ## Summary
 
-For a production installation on a known x86 server with AVX2 — build with
-clang and apply PGO on top:
+For a production installation, build with clang (and lld on Linux); on Linux the default build then applies LTO and the committed PGO profile (a macOS build gets neither):
 
 ```bash
-make pgo-generate PGO_ARCH=avx2 CXX=clang++ CC=clang
-./bwa-mem3.pgo-instr.avx2 mem -t 16 ref.fa R1.fq.gz R2.fq.gz > /dev/null
-make pgo-use PGO_ARCH=avx2 CXX=clang++ CC=clang
-# Deploy: bwa-mem3.pgo.avx2
+make CXX=clang++ CC=clang
+./bwa-mem3 version     # Compiler: clang …, PGO: <arch>-<sha>
 ```
 
-On ARM/aarch64 (Apple Silicon, AWS Graviton), likewise build with a recent
-`clang` and apply PGO on top:
-
-```bash
-make pgo-generate PGO_ARCH=arm64 CXX=clang++ CC=clang
-./bwa-mem3.pgo-instr mem -t 16 ref.fa R1.fq.gz R2.fq.gz > /dev/null
-make pgo-use PGO_ARCH=arm64 CXX=clang++ CC=clang
-# Deploy: bwa-mem3.pgo
-```
+A pipeline that always runs one workload on one host class can train its own profile instead; see [Performance → PGO build](../performance/pgo.md#training-your-own-profile).
 
 ---
 

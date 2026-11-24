@@ -258,8 +258,8 @@ rebased onto `main`. It incorporates improvements across five subsystems:
 - **SAL prefetch** — prefetch hints for the suffix array lookup hot path.
 - **SAM record building** — reduced per-record allocation in the text
   formatting path.
-- **PGO build** — the opt-in profile-guided optimization target (see also
-  [Performance → PGO build](../performance/pgo.md)) is included in this
+- **PGO build** — the profile-guided optimization targets (see also
+  [Performance → PGO build](../performance/pgo.md)) are included in this
   suite.
 
 On the smoke-1M workload (1M PE 150 bp reads, hg38, Graviton3 r7g.4xlarge, 16
