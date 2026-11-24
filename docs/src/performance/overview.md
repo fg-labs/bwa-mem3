@@ -126,10 +126,11 @@ SA-interval sum ([#157](https://github.com/fg-labs/bwa-mem3/pull/157)).
 
 ### 5. Build-time optimization (PGO)
 
-The build provides opt-in `make pgo-generate` / `make pgo-use` targets that
-recompile with branch-probability and call-frequency profiles gathered from a
-representative workload — ~**3%** on Apple Silicon, workload-dependent on x86.
-PGO is not applied to the default `make` output. See [PGO build](pgo.md).
+The default Linux clang build compiles with a committed profile-guided
+optimization profile per architecture, trained on a broad mix of workloads, so
+inlining and code layout follow measured branch and call counts. Output is
+unchanged. `PGO=off` opts out; `make pgo-generate` / `make pgo-use` train a
+profile for one fixed workload. See [PGO build](pgo.md).
 
 ## Reference numbers across architectures
 

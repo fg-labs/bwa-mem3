@@ -56,8 +56,11 @@ mimalloc 3.4.5 (active)
   [Best Practices → Build](../best-practices/build.md).
 - **`PGO:`** — the committed profile-guided-optimization profile the
   binary was compiled with, as `<arch>-<first 12 hex digits of the
-  profile's sha256>`, or `off` for a build without one (a GCC or macOS
-  build, `PGO=off`, or a toolchain that could not read the profile). See
+  profile's sha256>`, `off` for a build without one (a GCC or macOS
+  build, `PGO=off`, or a toolchain that could not read the profile), or
+  `custom` for a binary built with a profile of your own (`make pgo-use`, or
+  your own `-fprofile-use` or sample profile in `CXXFLAGS` or
+  `EXTRA_CXXFLAGS`). See
   [PGO Build](../performance/pgo.md).
 - **`SIMD floor:`** — the compile-time minimum the binary requires.
   Set by `BASELINE_ARCH` (default `avx2`) and listed alongside the

@@ -102,27 +102,12 @@ Compiles a single binary `bwa-mem3` with one NEON kernel TU. See
 
 ### Profile-Guided Optimization (PGO)
 
-PGO produces the best single-binary performance. The workflow is two-phase:
+The default build already uses PGO: with LLVM clang on Linux it compiles every C++ TU of the binary with the committed profile for its architecture (`pgo/x86_64.profdata`, `pgo/aarch64.profdata`), except the sources listed under [Sources built without the profile](../performance/pgo.md#sources-built-without-the-profile). `PGO=auto` (the default) falls back to a build without it when the toolchain cannot use the profile, `PGO=on` fails instead, and `PGO=off` opts out. `bwa-mem3 version` prints the profile it was built with (`PGO: x86_64-<sha>`), `PGO: custom` for a profile of your own, or `PGO: off`; `make -s print-BWA_PGO_MODE` shows the mode without building. The compile rules add the profile after `CXXFLAGS`, so a command-line `CXXFLAGS` does not drop it, and the `PGO:` line follows the resolved mode. The test objects are compiled without it.
+
+`make pgo-check` lists the functions whose committed profile is stale for the current source and fails if there are any (the release workflow runs it). Refreshing the committed profiles (`make pgo-generate`, then `scripts/pgo-train.sh pgo/train.manifest`) and training a profile of your own (`make pgo-generate`, a training run, `make pgo-use`) are described in [Performance → PGO build](../performance/pgo.md).
 
 ```bash
-# Phase 1: instrument binary
-make pgo-generate                              # builds bwa-mem3.pgo-instr (arm64 default)
-make pgo-generate PGO_ARCH=avx2               # or a specific x86 target
-
-# Run your training workload with the instrumented binary
-./bwa-mem3.pgo-instr mem -t 16 ref.fa R1.fq.gz R2.fq.gz > /dev/null
-
-# Phase 2: optimised binary
-make pgo-use                                   # builds bwa-mem3.pgo
-make pgo-use PGO_ARCH=avx2                     # matching arch
-```
-
-`PGO_ARCH` accepts the same values as `arch=`. `PGO_PROFILE_DIR` defaults to `pgo_profiles/` but can be overridden. Output binaries are named `bwa-mem3.pgo` (default arch) or `bwa-mem3.pgo.<arch>` when a non-default arch is specified, so multiple arch builds coexist.
-
-Clean up instrumented objects and profile data:
-
-```bash
-make pgo-clean
+make pgo-clean      # remove pgo_profiles/ and the PGO binaries
 ```
 
 ### Link-Time Optimization (LTO)
@@ -185,6 +170,15 @@ make profile-clean
 | `COVERAGE_OPT` | `-O0` | Optimization level of a `COVERAGE=1` build. `-O0` maps gcov lines 1:1 to source; CI's coverage job uses `-O1`, which runs the tests faster but reports some inlined lines and small functions under their caller |
 | `LTO` | `auto` | Link-time optimization: `auto`, `thin`, `full` or `off` (see [Link-Time Optimization](#link-time-optimization-lto)) |
 | `CODE_ALIGN_FLAGS` | `-falign-functions=64` on x86, empty on arm64 | Function alignment for bwa-mem3's own C and C++ sources (see [the x86 build](#single-multi-tier-x86-build-default-on-x86)). `make CODE_ALIGN_FLAGS=` builds with the compiler's default alignment; set it on the `make` command line, since a value in the environment is ignored. A command-line `CXXFLAGS` replaces it for the non-kernel C++ sources, as it does their `-O3` |
+| `PGO` | `auto` | Profile-guided optimization from the committed `pgo/<arch>.profdata`: `auto`, `on` or `off` (see [Profile-Guided Optimization](#profile-guided-optimization-pgo)) |
+| `PGO_EXCLUDE` | `src/fm_index_writer.cpp` | C++ sources compiled without the committed profile, each spelled `src/<name>.cpp` (any other entry fails): each one's unsuffixed object and, for a kernel source on x86, its per-tier copies. Empty profiles every other source (on x86, `src/ksw.o` and `src/sam_encode.o` stay unprofiled) |
+| `PGO_WARN` | _(unset)_ | `1` shows clang's per-function warnings for a stale committed profile, silenced by default, including the ones clang hides by default (templates and inline functions on ELF, and functions with no profile at all) |
+| `PGO_DIR` | `pgo` | Directory holding the committed `<arch>.profdata` the default build reads. Not `PGO_PROFILE_DIR` |
+| `PGO_PROFILE_DIR` | `pgo_profiles` | Raw-profile directory of `pgo-generate` / `pgo-use` (a profile of your own), with no space in it or in its absolute path; `pgo-clean` removes it, and refuses an empty value, `/`, `PGO_DIR`, the checkout or a directory holding it, or a link to one of these. Not `PGO_DIR` |
+| `PGO_ARCH` | _(unset)_ on x86, `arm64` on ARM | `pgo-generate` / `pgo-use`: unset builds the default (multi-tier on x86) binary; a value of `arch=` builds that one tier (see [PGO build](../performance/pgo.md#training-your-own-profile)) |
+| `PGO_STALE_MAX` | `0` | Most functions with a stale profile `make pgo-check` accepts before it fails |
+| `PGO_TIERS` | `avx512bw avx2` | Read by `scripts/pgo-train.sh`, not by make: the x86 tiers it trains the committed profile at |
+| `LLVM_PROFDATA` | _(unset)_ | `llvm-profdata` that `pgo-use` and `scripts/pgo-train.sh` merge raw profiles with; unset, the one next to `$(CXX)`, else `llvm-profdata-<clang major>`, else an unversioned `llvm-profdata` of that major |
 | `EXTRA_CXXFLAGS` | _(empty)_ | Appended to `CXXFLAGS`; forwarded through the PGO targets (`pgo-generate`, `pgo-use`), `profile-build` and `lto-build`, ahead of the flags each of those adds |
 | `EXTRA_CFLAGS` | _(empty)_ | Appended last to the FASTQ reader's C flags (`-g -O3` plus the arch flags), e.g. `EXTRA_CFLAGS=-O0` to debug it; forwarded through the PGO targets and `lto-build` |
 | `CPPFLAGS` | _(environment)_ | Preprocessor flags from the environment, e.g. a packager's `-D_FORTIFY_SOURCE=2`; the Makefile appends its own defines to them. Any `-O` level in an environment `CPPFLAGS` (conda-forge's compiler activation exports `-O2` there) is stripped, so the Makefile's per-target levels win: `-O3` for the aligner, `-O1` under `ASAN`/`MSAN`, and `COVERAGE_OPT` under `COVERAGE=1`. Set the optimization level with `EXTRA_CXXFLAGS` / `EXTRA_CFLAGS` instead. A `-DNDEBUG` in `CPPFLAGS` (conda's has one) is stripped too (the single-token spellings `-DNDEBUG` and `-DNDEBUG=<v>` only), so plain `assert()` calls stay live in packaged builds as in every other build of this repository without an explicit opt-out; to build bwa-mem3's own sources without them on purpose, pass `EXTRA_CXXFLAGS=-DNDEBUG` (plus `EXTRA_CFLAGS=-DNDEBUG` for the C reader), which is not filtered (`xassert()` stays live either way). The opt-out does not reach the bundled htslib, which is configured with the filtered `CPPFLAGS` and so keeps its own asserts; a package that links a system htslib (Bioconda uses conda-forge's) is unaffected. Pass it in the environment, not as `make CPPFLAGS=...`: a command-line value replaces every define the Makefile adds itself (`-DV17=1`, `-DMATE_SORT=0`, `-DENABLE_PREFETCH`, `-DUSE_MIMALLOC=1`, the sse2neon `-D__SSE*__` shims, `-DCACHE_LINE_BYTES`, ...), and reaches `test/Makefile` unfiltered |
