@@ -42,7 +42,10 @@ MAPQ can change too. Placement and all other fields are unchanged. That version 
 mate rescue ([PR #822](https://github.com/fg-labs/bwa-mem3/pull/822)); the cap now also reruns
 `collapsed`'s mate rescue of a pair `collapsed` leaves improper, which lowers the anchor's MAPQ
 as well, so such pairs' MAPQs can be lower than in earlier versions
-([PR #823](https://github.com/fg-labs/bwa-mem3/pull/823)).
+([PR #823](https://github.com/fg-labs/bwa-mem3/pull/823)). A pair with an incomplete end (one whose
+search was cut short, such as by its lookup or CIGAR budget; it has MAPQ 0) is not rerun, so there
+each end keeps its single-end cap: 0 where its own strata are unknown, its single-end
+conversion-blind MAPQ otherwise.
 At an ALT window without a search path, realignment still uses `genomic` scoring, so a row
 `collapsed` would keep there can be missing.
 
