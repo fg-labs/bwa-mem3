@@ -34,8 +34,9 @@
 #   6. a -DNDEBUG (or -DNDEBUG=<v>) in CPPFLAGS, environment or command line, is
 #      stripped from the reader, C++, kernel and link lines, while the explicit
 #      opt-out (EXTRA_CXXFLAGS=-DNDEBUG / EXTRA_CFLAGS=-DNDEBUG) still reaches
-#      the line, and pgo-generate / pgo-use (EXTRA_CXXFLAGS) and lto-build
-#      (EXTRA_CFLAGS) forward it to their sub-makes.
+#      the line, and pgo-generate / pgo-use (EXTRA_CXXFLAGS, their profile
+#      flags following in PGO_SUBMAKE_CXXFLAGS) and lto-build (EXTRA_CFLAGS)
+#      forward it to their sub-makes.
 #   7. x86 builds (UNAME_M=x86_64) put -falign-functions=64 on the reader's C
 #      line, a C++ TU's and a per-tier kernel TU's, and CODE_ALIGN_FLAGS= (the
 #      documented off switch) removes it; arm64 builds put it on none.
@@ -276,8 +277,10 @@ submake_args() { # <target> <make args...>: set SUB to the echoed sub-make line,
 }
 for target in pgo-generate pgo-use; do
     submake_args "$target" EXTRA_CXXFLAGS=-DNDEBUG EXTRA_CFLAGS=-DNDEBUG
-    if ! grep -qE -- '(^| )EXTRA_CXXFLAGS=-DNDEBUG -fprofile-' <<< "$SUB"; then
-        echo "FAIL: $target: the caller's EXTRA_CXXFLAGS=-DNDEBUG is not forwarded to its sub-make"
+    # The caller's EXTRA_CXXFLAGS is forwarded as is; the profile flags go in
+    # their own PGO_SUBMAKE_CXXFLAGS (which a command-line CXXFLAGS cannot drop).
+    if ! grep -qE -- '(^| )EXTRA_CXXFLAGS=-DNDEBUG PGO_SUBMAKE_CXXFLAGS=-fprofile-' <<< "$SUB"; then
+        echo "FAIL: $target: the caller's EXTRA_CXXFLAGS=-DNDEBUG is not forwarded to its sub-make (with PGO_SUBMAKE_CXXFLAGS=-fprofile-* after it)"
         echo "  $SUB"
         exit 1
     fi
@@ -291,7 +294,8 @@ for target in pgo-generate pgo-use; do
         exit 1
     fi
 done
-PGO_USE_EXTRA=$(grep -oE -- 'EXTRA_CXXFLAGS=.* CXX=' <<< "$SUB" | sed -e 's/^EXTRA_CXXFLAGS=//' -e 's/ CXX=$//')
+PGO_USE_EXTRA=$(grep -oE -- 'EXTRA_CXXFLAGS=.* PGO_SUBMAKE_CXXFLAGS=' <<< "$SUB" | sed -e 's/^EXTRA_CXXFLAGS=//' -e 's/ PGO_SUBMAKE_CXXFLAGS=$//')
+PGO_USE_SUB=$(grep -oE -- 'PGO_SUBMAKE_CXXFLAGS=.* CXX=' <<< "$SUB" | sed -e 's/^PGO_SUBMAKE_CXXFLAGS=//' -e 's/ CXX=$//')
 submake_args lto-build EXTRA_CFLAGS=-DNDEBUG
 if ! grep -qE -- '(^| )EXTRA_CFLAGS=-DNDEBUG( |$)' <<< "$SUB"; then
     echo "FAIL: lto-build: the caller's EXTRA_CFLAGS=-DNDEBUG is not forwarded to its sub-make"
@@ -309,7 +313,8 @@ if ! grep -qE -- '(^|[= ])-D_FORTIFY_SOURCE=2( |$)' <<< "$SUBCPPFLAGS" \
     exit 1
 fi
 OBJ=src/bwamem.o SRC=src/bwamem.cpp KIND=compile
-check "C++ TU, pgo-use EXTRA_CXXFLAGS=-DNDEBUG, environment CPPFLAGS" -O3 "CPPFLAGS=$CONDA_CPPFLAGS" -- "EXTRA_CXXFLAGS=$PGO_USE_EXTRA"
+check "C++ TU, pgo-use EXTRA_CXXFLAGS=-DNDEBUG, environment CPPFLAGS" -O3 "CPPFLAGS=$CONDA_CPPFLAGS" -- "EXTRA_CXXFLAGS=$PGO_USE_EXTRA" \
+    "PGO_SUBMAKE_CXXFLAGS=$PGO_USE_SUB"
 check_has_ndebug "C++ TU, pgo-use EXTRA_CXXFLAGS=-DNDEBUG, environment CPPFLAGS"
 if ! grep -qE -- '(^| )-fprofile-use=' <<< "$LINE"; then
     echo "FAIL: C++ TU, pgo-use: -fprofile-use missing from the compile line for $SRC"

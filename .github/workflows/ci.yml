@@ -1832,6 +1832,13 @@ jobs:
           EXPECT_PGO: "on"
         run: bash test/regression/make_pgo_mode.sh
 
+      - name: PGO training script and profile provenance
+        # scripts/pgo-train.sh over the committed manifest with stubs (any
+        # host), its llvm-profdata lookup, and each committed pgo/<arch>.meta
+        # against its profile.
+        if: matrix.canonical == true
+        run: bash test/regression/pgo_train.sh
+
       - name: test/Makefile relink-on-library-change check
         # Post-build: checks all standalone/doctest consumers built by
         # make -C test all (via run_unit_tests.sh), including one real relink
@@ -2321,18 +2328,40 @@ jobs:
           ./rescue_band_kernel_eq 20000 1
           ./rescue_band_kernel_eq 20000 2
 
+      - name: Is this merge group a release candidate?
+        # The merge queue tests the release PR on top of whatever landed ahead
+        # of it, which can make a profile stale after the release PR's own run
+        # passed. A merge group's ref does not name the PR's branch, so a
+        # release candidate is recognised by what release-please changes:
+        # version.txt differs from the group's base.
+        id: relcand
+        if: >-
+          github.event_name == 'merge_group'
+          && (matrix.canonical == true || matrix.os == 'ubuntu-24.04-arm')
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if git diff --quiet FETCH_HEAD HEAD -- version.txt; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Committed PGO profile is not stale (release PR)
         # The release workflow's tarball job runs the same check, but only after
         # release-please has tagged, and a stale profile in the tagged source can
-        # only be fixed by a new release. On the release PR the check runs
-        # before the tag exists, on both committed profiles: the canonical row
-        # checks pgo/x86_64.profdata, the Linux arm64 row pgo/aarch64.profdata.
+        # only be fixed by a new release. On the release PR, and again on its
+        # merge group (the commit that will be tagged), the check runs before
+        # the tag exists, on both committed profiles: the canonical row checks
+        # pgo/x86_64.profdata, the Linux arm64 row pgo/aarch64.profdata.
         # Last in the job because it rebuilds src/*.o in place (an inner build
         # with the profile warnings on, logged to pgo-check.log).
         if: >-
-          github.event_name == 'pull_request'
-          && startsWith(github.head_ref, 'release-please--')
-          && (matrix.canonical == true || matrix.os == 'ubuntu-24.04-arm')
+          (matrix.canonical == true || matrix.os == 'ubuntu-24.04-arm')
+          && ((github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--'))
+              || (github.event_name == 'merge_group' && steps.relcand.outputs.release == 'true'))
         run: make pgo-check CXX="$CXX" CC="$CC"
 
       - name: ccache statistics

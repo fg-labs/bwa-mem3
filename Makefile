@@ -994,7 +994,8 @@ endif
 # would expect to get it):
 #   - a goal that builds (clean-only goals resolve to off, like LTO);
 #   - not ASAN=1, MSAN=1 or COVERAGE=1 (instrumented builds);
-#   - neither CXXFLAGS (command line or environment) nor EXTRA_CXXFLAGS
+#   - neither CXXFLAGS (command line or environment, expanded, so a flag
+#     named through a variable counts) nor EXTRA_CXXFLAGS
 #     carries a profile flag of its own, in any spelling of PGO_OWN_FLAGS
 #     (pgo-generate, pgo-use, or a hand-rolled PGO or AutoFDO build keep their
 #     own: the committed profile's -fprofile-use comes later on the compile
@@ -1002,9 +1003,9 @@ endif
 #   - not macOS (the profiles are trained and measured on Linux);
 #   - CXX is not Apple clang, and
 #   - CXX is clang: the profiles are clang profiles, GCC cannot read them;
-#   - the target architecture ($(CXX) -dumpmachine, with EXTRA_CXXFLAGS and a
-#     command-line CXXFLAGS, so a --target there counts) has a committed
-#     profile;
+#   - the target architecture ($(CXX) -dumpmachine, with the --target or
+#     -target of CXXFLAGS (command line or environment) and EXTRA_CXXFLAGS)
+#     has a committed profile;
 #   - a probe compile with the profile succeeds. A clang older than the one
 #     that wrote the profile cannot read its format; the profiles are written
 #     with the oldest supported clang ($(CLANG_MIN)), so any supported clang
@@ -1063,19 +1064,28 @@ ifeq ($(BWA_PGO_RESOLVE),1)
     ifeq ($(ENFORCE_COMPILER_FLOOR),1)
     ifneq ($(PGO),off)
         BWA_PGO_KIND := $(shell $(CXX) --version 2>/dev/null | head -1)
-        # A --target in EXTRA_CXXFLAGS (or a command-line CXXFLAGS) picks the
-        # target; flags this compiler rejects fall back to its default target.
+        # A --target=<t> or -target <t> in CXXFLAGS (command line or
+        # environment; the build passes both to clang) or EXTRA_CXXFLAGS picks
+        # the target. Only those flags reach the probe, so the Makefile's own
+        # -m flags for the host cannot make it fail; a target this compiler
+        # rejects falls back to its default target. The -target pairs come
+        # from joining each word with the next.
+        BWA_PGO_WORDS := $(CXXFLAGS) $(EXTRA_CXXFLAGS)
+        BWA_PGO_TARGET_FLAGS := $(filter --target=%,$(BWA_PGO_WORDS)) \
+            $(subst @@, ,$(filter -target@@%,$(join $(BWA_PGO_WORDS),$(addprefix @@,$(wordlist 2,$(words $(BWA_PGO_WORDS)),$(BWA_PGO_WORDS))))))
         BWA_PGO_ARCH := $(patsubst arm64,aarch64,$(firstword $(subst -, ,$(shell \
-            $(CXX) -dumpmachine $(if $(filter command line,$(origin CXXFLAGS)),$(CXXFLAGS)) $(EXTRA_CXXFLAGS) 2>/dev/null || \
+            $(CXX) -dumpmachine $(BWA_PGO_TARGET_FLAGS) 2>/dev/null || \
             $(CXX) -dumpmachine 2>/dev/null))))
         BWA_PGO_FILE := $(PGO_DIR)/$(BWA_PGO_ARCH).profdata
         ifneq ($(strip $(ASAN)$(MSAN)$(COVERAGE)),)
             BWA_PGO_WHY := ASAN, MSAN and COVERAGE builds are instrumented
-        # $(value CXXFLAGS) is read unexpanded: a command-line CXXFLAGS is the
+        # CXXFLAGS is expanded, as the compile lines expand it, so a profile
+        # flag named through a variable counts: a command-line CXXFLAGS is the
         # user's text, an environment one that text plus the Makefile's `+=`
-        # line, whose own flags and $(...) references carry no -fprofile-*.
-        else ifneq ($(filter $(PGO_OWN_FLAGS),$(value CXXFLAGS) $(EXTRA_CXXFLAGS)),)
-            BWA_PGO_WHY := CXXFLAGS or EXTRA_CXXFLAGS already carries its own profile flags ($(filter $(PGO_OWN_FLAGS),$(value CXXFLAGS) $(EXTRA_CXXFLAGS)))
+        # line, whose own flags carry no -fprofile-* (COVERAGE's are refused
+        # above).
+        else ifneq ($(filter $(PGO_OWN_FLAGS),$(CXXFLAGS) $(EXTRA_CXXFLAGS)),)
+            BWA_PGO_WHY := CXXFLAGS or EXTRA_CXXFLAGS already carries its own profile flags ($(filter $(PGO_OWN_FLAGS),$(CXXFLAGS) $(EXTRA_CXXFLAGS)))
         else ifeq ($(and $(filter auto,$(PGO)),$(filter Darwin,$(UNAME_S))),Darwin)
             BWA_PGO_WHY := the committed profiles are not measured on macOS (PGO=on forces them)
         else ifneq (,$(findstring Apple clang,$(BWA_PGO_KIND)))
@@ -1089,7 +1099,7 @@ ifeq ($(BWA_PGO_RESOLVE),1)
             # Reads the profile the way a real compile does; fails on a profile
             # format this clang cannot read, or a path it cannot open.
             BWA_PGO_PROBE := $(shell printf 'int pgo_probe(int x){return x+1;}\n' | \
-                $(CXX) -O1 -fprofile-use='$(BWA_PGO_FILE)' -Wno-backend-plugin -Wno-profile-instr-unprofiled \
+                $(CXX) $(BWA_PGO_TARGET_FLAGS) -O1 -fprofile-use='$(BWA_PGO_FILE)' -Wno-backend-plugin -Wno-profile-instr-unprofiled \
                 -x c++ -c - -o /dev/null >/dev/null 2>&1 && echo ok)
             ifeq ($(BWA_PGO_PROBE),ok)
                 BWA_PGO_MODE := on
@@ -1116,6 +1126,14 @@ endif
 # and by the bwa-mem3 link, after CXXFLAGS or BASE_CXXFLAGS, so a command-line
 # CXXFLAGS does not drop it; the test objects are compiled without it. The C
 # reader TUs are not profiled, matching what was measured.
+# PGO_SUBMAKE_CXXFLAGS, next to it on the same lines, carries the flags
+# pgo-generate and pgo-use pass their inner make (-fprofile-generate,
+# -fprofile-use on the trained profile). They are not passed in EXTRA_CXXFLAGS,
+# which reaches the C++ compile lines only through the Makefile's CXXFLAGS:
+# with a command-line CXXFLAGS the build would instrument or profile the
+# per-tier kernels (BASE_CXXFLAGS) but not the other TUs, nor link the profile
+# runtime. Empty in every other build.
+PGO_SUBMAKE_CXXFLAGS =
 # -Wno-profile-instr-unprofiled: a TU with no functions in the profile (a new
 # file) is expected. PGO_WARN=1 shows clang's per-function warnings instead of
 # silencing them, including the ones clang hides by default: a stale profile
@@ -1135,15 +1153,15 @@ ifeq ($(BWA_PGO_MODE),on)
     PGO_ID = $(BWA_PGO_ID)
 else
     PGO_CXXFLAGS =
-    PGO_ID = $(if $(filter $(PGO_OWN_USE_FLAGS),$(value CXXFLAGS) $(EXTRA_CXXFLAGS)),custom)
+    PGO_ID = $(if $(filter $(PGO_OWN_USE_FLAGS),$(CXXFLAGS) $(EXTRA_CXXFLAGS)),custom)
 endif
 PGO_ID_CXXFLAGS =
 src/main.o: PGO_ID_CXXFLAGS = $(if $(PGO_ID),-DBWA3_PGO_ID='"$(PGO_ID)"')
 # PGO_EXCLUDE: C++ sources compiled without the profile, each as its unsuffixed
 # object and, for a kernel source on x86, its per-tier copies. The index writer
 # (suffix-array construction) measured slower with its training counts than
-# without them, so it is excluded by default. PGO_EXCLUDE= profiles every C++
-# source.
+# without them, so it is excluded by default. PGO_EXCLUDE= profiles every other
+# C++ source (on x86 src/ksw.o and src/sam_encode.o stay unprofiled; see below).
 # Each entry must name a C++ source of the binary as src/<name>.cpp: any other
 # spelling would match no object and profile the source anyway, so it fails.
 # A caller that replaces OBJS on the command line (a test fixture linking
@@ -1161,6 +1179,15 @@ PGO_EXCLUDE_OBJS = $(foreach s,$(PGO_EXCLUDE),$(s:.cpp=.o) $(filter $(s:.cpp=).%
 ifneq ($(strip $(PGO_EXCLUDE)),)
 $(PGO_EXCLUDE_OBJS): PGO_CXXFLAGS =
 endif
+# x86: the unsuffixed src/ksw.o and src/sam_encode.o are not part of the
+# multi-tier binary, where simd_dispatch.cpp defines their entry points under
+# the same names as dispatchers to the per-tier copies. The profile records
+# under those names are the dispatchers', so each such function would be a
+# hash mismatch (counted as stale by make pgo-check). They are compiled
+# without the profile.
+ifeq ($(IS_ARM),)
+src/ksw.o src/sam_encode.o: PGO_CXXFLAGS =
+endif
 
 # (The DISABLE_BATCHED_MATESW control flag was removed with the scalar
 # mate-rescue path: mate rescue is always the batched SIMD kernel now.)
@@ -1174,7 +1201,7 @@ endif
 .SUFFIXES:.cpp .c .o
 
 .cpp.o:
-	$(CXX) -c $(CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_ID_CXXFLAGS) $(LTO_CFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+	$(CXX) -c $(CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(PGO_ID_CXXFLAGS) $(LTO_CFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 # The C TUs in $(OBJS) (src/fast_reader*.c, src/fr_fastq.c). Declared as a
 # suffix rule rather than three explicit recipes so a newly added src/*.c cannot
@@ -1185,26 +1212,26 @@ endif
 
 # Per-tier kernel compile rules. Active only on x86_64 multi-tier builds.
 src/%.sse41.o: src/%.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_sse41) $(CPPFLAGS) -DKERNEL_VARIANT=_sse41 $(INCLUDES) $(DEPFLAGS) $< -o $@
+	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_sse41) $(CPPFLAGS) -DKERNEL_VARIANT=_sse41 $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 src/%.sse42.o: src/%.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_sse42) $(CPPFLAGS) -DKERNEL_VARIANT=_sse42 $(INCLUDES) $(DEPFLAGS) $< -o $@
+	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_sse42) $(CPPFLAGS) -DKERNEL_VARIANT=_sse42 $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 src/%.avx.o: src/%.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx) $(CPPFLAGS) -DKERNEL_VARIANT=_avx $(INCLUDES) $(DEPFLAGS) $< -o $@
+	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx) $(CPPFLAGS) -DKERNEL_VARIANT=_avx $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 src/%.avx2.o: src/%.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx2) $(CPPFLAGS) -DKERNEL_VARIANT=_avx2 $(INCLUDES) $(DEPFLAGS) $< -o $@
+	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx2) $(CPPFLAGS) -DKERNEL_VARIANT=_avx2 $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 src/%.avx512bw.o: src/%.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx512bw) $(CPPFLAGS) -DKERNEL_VARIANT=_avx512bw $(INCLUDES) $(DEPFLAGS) $< -o $@
+	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx512bw) $(CPPFLAGS) -DKERNEL_VARIANT=_avx512bw $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 # The 64-lane AVX-512BW banded rescue kernel (src/rescue_band_avx512.h): one object in $(OBJS),
 # built at the AVX-512BW tier's ISA on x86 whatever the floor, since rescue_band.cpp calls it
 # only when the process runs at that tier. On arm64 it compiles to nothing (the generic rule).
 ifeq ($(IS_ARM),)
 src/rescue_band_avx512.o: src/rescue_band_avx512.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx512bw) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+	$(CXX) -c $(BASE_CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx512bw) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 endif
 
 NATIVE_KERNEL_OBJS = src/kswv.native.o src/bandedSWA.native.o
@@ -1246,10 +1273,12 @@ CALLOC_INTERPOSE_CXXFLAGS = -fno-builtin-malloc
 # the stamp, the stamp records that object's flags and the next build rebuilds
 # everything once: an extra rebuild, never a missed one. The PGO flags stay out
 # of this: the compile rules add PGO_CXXFLAGS, which no signature field
-# expands, and the PGO field records the mode, the profile id and PGO_EXCLUDE,
-# so PGO_EXCLUDE's per-object overrides cannot change the stamp.
+# expands, and the PGO field records the mode, the profile id, PGO_EXCLUDE and
+# pgo-generate / pgo-use's PGO_SUBMAKE_CXXFLAGS (so a plain build after either
+# recompiles their objects), so PGO_EXCLUDE's per-object overrides cannot
+# change the stamp.
 FLAGS_STAMP = .build-flags
-FLAGS_SIG = CXX=$(CXX)|CC=$(CC)|CXXFLAGS=$(CXXFLAGS)|BASE_CXXFLAGS=$(BASE_CXXFLAGS)|CFLAGS=$(CFLAGS)|SRC_CFLAGS=$(SRC_CFLAGS)|CPPFLAGS=$(CPPFLAGS)|INCLUDES=$(INCLUDES)|LIBSAIS_CFLAGS=$(LIBSAIS_CFLAGS)|LTO_CFLAGS=$(LTO_CFLAGS)|PGO=$(BWA_PGO_MODE):$(BWA_PGO_ID):$(PGO_EXCLUDE)|CALLOC_INTERPOSE_CXXFLAGS=$(CALLOC_INTERPOSE_CXXFLAGS)|TIERS=$(KERNEL_FLAGS_sse41),$(KERNEL_FLAGS_sse42),$(KERNEL_FLAGS_avx),$(KERNEL_FLAGS_avx2),$(KERNEL_FLAGS_avx512bw)
+FLAGS_SIG = CXX=$(CXX)|CC=$(CC)|CXXFLAGS=$(CXXFLAGS)|BASE_CXXFLAGS=$(BASE_CXXFLAGS)|CFLAGS=$(CFLAGS)|SRC_CFLAGS=$(SRC_CFLAGS)|CPPFLAGS=$(CPPFLAGS)|INCLUDES=$(INCLUDES)|LIBSAIS_CFLAGS=$(LIBSAIS_CFLAGS)|LTO_CFLAGS=$(LTO_CFLAGS)|PGO=$(BWA_PGO_MODE):$(BWA_PGO_ID):$(PGO_EXCLUDE):$(PGO_SUBMAKE_CXXFLAGS)|CALLOC_INTERPOSE_CXXFLAGS=$(CALLOC_INTERPOSE_CXXFLAGS)|TIERS=$(KERNEL_FLAGS_sse41),$(KERNEL_FLAGS_sse42),$(KERNEL_FLAGS_avx),$(KERNEL_FLAGS_avx2),$(KERNEL_FLAGS_avx512bw)
 
 # Passed through the ENVIRONMENT and expanded double-quoted in the recipe, not
 # interpolated by make into single quotes. `printf '%s\n' '$(FLAGS_SIG)'` puts the
@@ -1346,7 +1375,7 @@ endif
 # non-kernel TUs and links all KERNEL_TIER_OBJS_LINK on top.
 .PHONY: all-single
 all-single: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) $(KERNEL_TIER_OBJS_LINK) src/main.o
-	$(CXX) $(CXXFLAGS) $(PGO_CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(KERNEL_TIER_OBJS_LINK) $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $(EXE)
+	$(CXX) $(CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(KERNEL_TIER_OBJS_LINK) $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $(EXE)
 
 # ARM64/Apple Silicon build target - single binary, no multi-binary launcher needed
 arm64:
@@ -1356,7 +1385,7 @@ arm64:
 
 
 $(EXE):$(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) src/main.o
-	$(CXX) $(CXXFLAGS) $(PGO_CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
+	$(CXX) $(CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
 
 # Regression test for issue 38 / upstream PR 289: exercises an all-len1==0
 # batch that drives each SIMD kswv kernel through the nrow==0 path. Without
@@ -2287,8 +2316,9 @@ docs-install-tools:
 # Without PGO_ARCH the instrumented and optimized binaries are the default
 # build: the x86 multi-tier binary (BASELINE_ARCH non-kernel TUs plus every
 # kernel tier, runtime dispatch), or arm64 on ARM. PGO_ARCH=<arch> (the values
-# of the top-level `arch=` knob: avx2, avx512bw, native, ...) builds a single
-# tier instead:
+# of the top-level `arch=` knob: avx2, avx512bw, native, ...) builds with that
+# arch= instead; on x86 that sets the non-kernel baseline only, and the binary
+# still links every kernel tier and dispatches at run time:
 #   default (x86)   -> bwa-mem3.pgo-instr,          bwa-mem3.pgo
 #   PGO_ARCH=arm64  -> bwa-mem3.pgo-instr,          bwa-mem3.pgo  (the ARM default)
 #   PGO_ARCH=avx2   -> bwa-mem3.pgo-instr.avx2,     bwa-mem3.pgo.avx2
@@ -2305,8 +2335,9 @@ docs-install-tools:
 # pgo-use first (its pgo-merge step, before it removes any object) merges
 # $(PGO_PROFILE_DIR)/*.profraw into
 # $(PGO_PROFILE_DIR)/default.profdata with llvm-profdata (LLVM_PROFDATA, else
-# what scripts/find-llvm-profdata.sh finds for $(CXX): the one next to it, else
-# llvm-profdata-<clang major>, else an llvm-profdata of that major). GCC reads
+# what scripts/find-llvm-profdata.sh finds for $(CXX): the first of the one it
+# names, llvm-profdata-<clang major> and an unversioned llvm-profdata that
+# reports that LLVM major, one of another major skipped). GCC reads
 # its .gcda files from the directory directly and
 # keeps -fprofile-correction (a GCC-only flag; clang ignores it with a warning,
 # so it is not passed to clang).
@@ -2341,24 +2372,35 @@ LLVM_PROFDATA ?=
 # Shell snippet: set $pd to a usable llvm-profdata or fail. The lookup is
 # scripts/find-llvm-profdata.sh, which scripts/pgo-train.sh uses too.
 PGO_FIND_PROFDATA = pd=$$(LLVM_PROFDATA='$(LLVM_PROFDATA)' bash scripts/find-llvm-profdata.sh '$(CXX)')
-# $(call PGO_NO_SPACE,<target>,<path>): fail when <path> holds whitespace.
-PGO_NO_SPACE = $(if $(word 2,$(2)),$(error $(1): PGO_PROFILE_DIR '$(PGO_PROFILE_DIR)' ($(2)) holds whitespace, which the compile lines cannot carry; set PGO_PROFILE_DIR to an absolute path without spaces))
+# $(call PGO_CHECK_PROFILE_DIR,<target>,<path>): fail when PGO_PROFILE_DIR is
+# empty (its files would be /*.profraw and /default.profdata) or <path> holds
+# whitespace.
+PGO_CHECK_PROFILE_DIR = $(if $(strip $(PGO_PROFILE_DIR)),,$(error $(1): PGO_PROFILE_DIR is empty; set it to the raw-profile directory (default pgo_profiles)))$(if $(word 2,$(2)),$(error $(1): PGO_PROFILE_DIR '$(PGO_PROFILE_DIR)' ($(2)) holds whitespace, which the compile lines cannot carry; set PGO_PROFILE_DIR to an absolute path without spaces))
 
 pgo-generate:
-	$(call PGO_NO_SPACE,pgo-generate,$(abspath $(PGO_PROFILE_DIR)))
+	$(call PGO_CHECK_PROFILE_DIR,pgo-generate,$(abspath $(PGO_PROFILE_DIR)))
 	rm -f src/*.o $(BWA_LIB) $(PGO_PROFILE_DIR)/*.profraw $(PGO_PROFILE_DIR)/default.profdata
-	$(MAKE) $(PGO_SUBMAKE_ARGS) EXE=$(PGO_INSTR_EXE) BWA_PGO_MODE=off EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) -fprofile-generate=$(abspath $(PGO_PROFILE_DIR))" CXX="$(CXX)" $(PGO_SUBMAKE_GOAL)
+	$(MAKE) $(PGO_SUBMAKE_ARGS) EXE=$(PGO_INSTR_EXE) BWA_PGO_MODE=off EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" PGO_SUBMAKE_CXXFLAGS="-fprofile-generate=$(abspath $(PGO_PROFILE_DIR))" CXX="$(CXX)" $(PGO_SUBMAKE_GOAL)
 	@echo "PGO instrumented binary built: $(PGO_INSTR_EXE) ($(or $(PGO_ARCH),multi-tier), profile dir=$(PGO_PROFILE_DIR))"
 	@echo "Run training workload with $(PGO_INSTR_EXE), then: make pgo-use$(if $(PGO_ARCH), PGO_ARCH=$(PGO_ARCH)) PGO_PROFILE_DIR=$(PGO_PROFILE_DIR)"
 
 # pgo-merge: pgo-use's first step, on its own so that a missing profile or
-# llvm-profdata fails before pgo-use removes any object.
+# llvm-profdata fails before pgo-use removes any object. llvm-profdata is
+# looked up only when there are raw profiles to merge (a merged
+# default.profdata alone needs none). The merge writes a temporary file, which
+# replaces default.profdata only when the merge succeeds and writes a nonempty
+# profile, so a failed merge leaves the previous one as it was.
 pgo-merge:
-	$(call PGO_NO_SPACE,pgo-merge,$(PGO_PROFILE_DIR))
-	@set -e; if [ "$(PGO_CXX_IS_CLANG)" = 1 ]; then $(PGO_FIND_PROFDATA); \
+	$(call PGO_CHECK_PROFILE_DIR,pgo-merge,$(PGO_PROFILE_DIR))
+	@set -e; if [ "$(PGO_CXX_IS_CLANG)" = 1 ]; then \
 	if ls $(PGO_PROFILE_DIR)/*.profraw >/dev/null 2>&1; then \
+	    $(PGO_FIND_PROFDATA); tmp=$(PGO_PROFILE_DIR)/default.profdata.tmp.$$$$; rm -f "$$tmp"; \
 	    echo "$$pd merge -o $(PGO_PROFILE_DIR)/default.profdata $(PGO_PROFILE_DIR)/*.profraw"; \
-	    "$$pd" merge -o $(PGO_PROFILE_DIR)/default.profdata $(PGO_PROFILE_DIR)/*.profraw; \
+	    if ! "$$pd" merge -o "$$tmp" $(PGO_PROFILE_DIR)/*.profraw || [ ! -s "$$tmp" ]; then \
+	        rm -f "$$tmp"; \
+	        echo "pgo-use: $$pd merge failed or wrote no profile; $(PGO_PROFILE_DIR)/default.profdata is unchanged" >&2; exit 1; \
+	    fi; \
+	    mv -f "$$tmp" $(PGO_PROFILE_DIR)/default.profdata; \
 	elif [ ! -s $(PGO_PROFILE_DIR)/default.profdata ]; then \
 	    echo "pgo-use: no $(PGO_PROFILE_DIR)/*.profraw or default.profdata; run make pgo-generate and a training workload first" >&2; exit 1; \
 	fi; fi
@@ -2367,7 +2409,7 @@ pgo-merge:
 # pgo-use names its own: `bwa-mem3 version` prints `PGO: custom`.
 pgo-use: pgo-merge
 	rm -f src/*.o $(BWA_LIB)
-	$(MAKE) $(PGO_SUBMAKE_ARGS) EXE=$(PGO_FINAL_EXE) BWA_PGO_MODE=off PGO_ID_CXXFLAGS="-DBWA3_PGO_ID='\"custom\"'" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) $(PGO_USE_FLAGS)" CXX="$(CXX)" $(PGO_SUBMAKE_GOAL)
+	$(MAKE) $(PGO_SUBMAKE_ARGS) EXE=$(PGO_FINAL_EXE) BWA_PGO_MODE=off PGO_ID_CXXFLAGS="-DBWA3_PGO_ID='\"custom\"'" EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS)" PGO_SUBMAKE_CXXFLAGS="$(PGO_USE_FLAGS)" CXX="$(CXX)" $(PGO_SUBMAKE_GOAL)
 	@echo "PGO optimized binary built: $(PGO_FINAL_EXE) ($(or $(PGO_ARCH),multi-tier))"
 
 # Staleness check for the committed profile (release time, or after a refresh):
@@ -2395,15 +2437,17 @@ endif
 # pgo-clean removes PGO_PROFILE_DIR with rm -rf (GCC writes its .gcda files in
 # subdirectories), so it refuses a directory that is empty, /, the committed
 # profiles' PGO_DIR, or this checkout or one that holds it (., .., ...). The
-# shell compares the real paths (pwd -P), quoted, so a symlink to one of those
-# is refused too and a checkout path with a space is not split.
+# shell compares the real paths, quoted, so a symlink to one of those is
+# refused too and a checkout path with a space is not split. Each is resolved
+# with cd -P, which follows a link before a `..` after it, as rm does (a plain
+# cd drops `link/..` textually and could approve another directory).
 PGO_SQ = $(subst ','\'',$(1))
 pgo-clean:
 	@d='$(call PGO_SQ,$(PGO_PROFILE_DIR))'; keep='$(call PGO_SQ,$(PGO_DIR))'; here=$$(pwd -P); bad=; \
 	if [ -z "$$d" ]; then bad=1; \
 	elif [ -e "$$d" ] || [ -L "$$d" ]; then \
-	    r=$$(cd "$$d" 2>/dev/null && pwd -P) || r=; \
-	    k=$$(cd "$$keep" 2>/dev/null && pwd -P) || k=; \
+	    r=$$(cd -P "$$d" 2>/dev/null && pwd -P) || r=; \
+	    k=$$(cd -P "$$keep" 2>/dev/null && pwd -P) || k=; \
 	    if [ -z "$$r" ] || [ "$$r" = / ] || [ "$$r" = "$$k" ]; then bad=1; fi; \
 	    case "$$here/" in "$$r"/*) bad=1;; esac; \
 	fi; \
