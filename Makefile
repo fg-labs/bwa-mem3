@@ -1142,8 +1142,8 @@ src/main.o: PGO_ID_CXXFLAGS = $(if $(PGO_ID),-DBWA3_PGO_ID='"$(PGO_ID)"')
 # PGO_EXCLUDE: C++ sources compiled without the profile, each as its unsuffixed
 # object and, for a kernel source on x86, its per-tier copies. The index writer
 # (suffix-array construction) measured slower with its training counts than
-# without them, so it is excluded by default. PGO_EXCLUDE= profiles every C++
-# source.
+# without them, so it is excluded by default. PGO_EXCLUDE= profiles every other
+# C++ source (on x86 src/ksw.o and src/sam_encode.o stay unprofiled; see below).
 # Each entry must name a C++ source of the binary as src/<name>.cpp: any other
 # spelling would match no object and profile the source anyway, so it fails.
 # A caller that replaces OBJS on the command line (a test fixture linking
@@ -1160,6 +1160,15 @@ endif
 PGO_EXCLUDE_OBJS = $(foreach s,$(PGO_EXCLUDE),$(s:.cpp=.o) $(filter $(s:.cpp=).%.o,$(KERNEL_TIER_OBJS)))
 ifneq ($(strip $(PGO_EXCLUDE)),)
 $(PGO_EXCLUDE_OBJS): PGO_CXXFLAGS =
+endif
+# x86: the unsuffixed src/ksw.o and src/sam_encode.o are not part of the
+# multi-tier binary, where simd_dispatch.cpp defines their entry points under
+# the same names as dispatchers to the per-tier copies. The profile records
+# under those names are the dispatchers', so each such function would be a
+# hash mismatch (counted as stale by make pgo-check). They are compiled
+# without the profile.
+ifeq ($(IS_ARM),)
+src/ksw.o src/sam_encode.o: PGO_CXXFLAGS =
 endif
 
 # (The DISABLE_BATCHED_MATESW control flag was removed with the scalar

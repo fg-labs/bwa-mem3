@@ -1795,6 +1795,13 @@ jobs:
           EXPECT_PGO: "on"
         run: bash test/regression/make_pgo_mode.sh
 
+      - name: PGO training script and profile provenance
+        # scripts/pgo-train.sh over the committed manifest with stubs (any
+        # host), its llvm-profdata lookup, and each committed pgo/<arch>.meta
+        # against its profile.
+        if: matrix.canonical == true
+        run: bash test/regression/pgo_train.sh
+
       - name: test/Makefile relink-on-library-change check
         # Post-build: checks all standalone/doctest consumers built by
         # make -C test all (via run_unit_tests.sh), including one real relink
