@@ -987,8 +987,8 @@ endif
 # unchanged: PGO moves code, it does not change what the code computes.
 #
 # PGO=auto (the default) compiles every C++ TU of the binary, the per-tier
-# kernel TUs included, with -fprofile-use=pgo/<arch>.profdata only when all of
-# these hold;
+# kernel TUs included, except those left unprofiled below (PGO_EXCLUDE), with
+# -fprofile-use=pgo/<arch>.profdata only when all of these hold;
 # otherwise it builds without PGO, quietly for the first six (builds that never
 # had PGO) and with a NOTE on stderr for the last two (a clang build a user
 # would expect to get it):
@@ -1125,8 +1125,9 @@ endif
 # resolved mode: the committed profile's id, `custom` for a build that compiles
 # with a profile of its own (PGO_OWN_USE_FLAGS in CXXFLAGS or EXTRA_CXXFLAGS,
 # which turn the committed one off, whatever PGO= says), or empty (`PGO: off`).
-# Only src/main.cpp reads it, so PGO_ID_CXXFLAGS is set on src/main.o alone;
-# pgo-use's command-line PGO_ID_CXXFLAGS still wins over that.
+# Only src/main.cpp reads it, so PGO_ID_CXXFLAGS is set on src/main.o alone
+# (whatever PGO_EXCLUDE says); pgo-use's command-line PGO_ID_CXXFLAGS still
+# wins over that.
 PGO_WARN_FLAGS = -mllvm -no-pgo-warn-mismatch-comdat-weak=false -mllvm -pgo-warn-missing-function
 ifeq ($(BWA_PGO_MODE),on)
     PGO_CXXFLAGS = -fprofile-use=$(BWA_PGO_PROFILE) -Wno-profile-instr-unprofiled \
@@ -1138,6 +1139,28 @@ else
 endif
 PGO_ID_CXXFLAGS =
 src/main.o: PGO_ID_CXXFLAGS = $(if $(PGO_ID),-DBWA3_PGO_ID='"$(PGO_ID)"')
+# PGO_EXCLUDE: C++ sources compiled without the profile, each as its unsuffixed
+# object and, for a kernel source on x86, its per-tier copies. The index writer
+# (suffix-array construction) measured slower with its training counts than
+# without them, so it is excluded by default. PGO_EXCLUDE= profiles every C++
+# source.
+# Each entry must name a C++ source of the binary as src/<name>.cpp: any other
+# spelling would match no object and profile the source anyway, so it fails.
+# A caller that replaces OBJS on the command line (a test fixture linking
+# stand-in objects) is not held to the default, only to an entry it sets.
+PGO_EXCLUDE ?= src/fm_index_writer.cpp
+ifeq ($(origin PGO_EXCLUDE):$(origin OBJS),file:command line)
+    PGO_EXCLUDE_UNKNOWN :=
+else
+    PGO_EXCLUDE_UNKNOWN := $(filter-out $(wildcard $(patsubst %.o,%.cpp,$(OBJS))) src/main.cpp,$(PGO_EXCLUDE))
+endif
+ifneq ($(PGO_EXCLUDE_UNKNOWN),)
+    $(error PGO_EXCLUDE names no C++ source of the binary: $(PGO_EXCLUDE_UNKNOWN) (spell each as src/<name>.cpp))
+endif
+PGO_EXCLUDE_OBJS = $(foreach s,$(PGO_EXCLUDE),$(s:.cpp=.o) $(filter $(s:.cpp=).%.o,$(KERNEL_TIER_OBJS)))
+ifneq ($(strip $(PGO_EXCLUDE)),)
+$(PGO_EXCLUDE_OBJS): PGO_CXXFLAGS =
+endif
 
 # (The DISABLE_BATCHED_MATESW control flag was removed with the scalar
 # mate-rescue path: mate rescue is always the batched SIMD kernel now.)
@@ -1216,8 +1239,17 @@ CALLOC_INTERPOSE_CXXFLAGS = -fno-builtin-malloc
 # edit here (the common case — most Makefile commits touch no flag) must not
 # cost a full rebuild, while a command-line flag change must. Same
 # write-only-if-changed trick as src/version.h below.
+#
+# The signature expands in the stamp's context, and GNU make passes a target's
+# target-specific variables down to its prerequisites. So when an object with
+# a target-specific CXXFLAGS (src/simd_dispatch.o) is the first goal to reach
+# the stamp, the stamp records that object's flags and the next build rebuilds
+# everything once: an extra rebuild, never a missed one. The PGO flags stay out
+# of this: the compile rules add PGO_CXXFLAGS, which no signature field
+# expands, and the PGO field records the mode, the profile id and PGO_EXCLUDE,
+# so PGO_EXCLUDE's per-object overrides cannot change the stamp.
 FLAGS_STAMP = .build-flags
-FLAGS_SIG = CXX=$(CXX)|CC=$(CC)|CXXFLAGS=$(CXXFLAGS)|BASE_CXXFLAGS=$(BASE_CXXFLAGS)|CFLAGS=$(CFLAGS)|SRC_CFLAGS=$(SRC_CFLAGS)|CPPFLAGS=$(CPPFLAGS)|INCLUDES=$(INCLUDES)|LIBSAIS_CFLAGS=$(LIBSAIS_CFLAGS)|LTO_CFLAGS=$(LTO_CFLAGS)|PGO=$(BWA_PGO_MODE):$(BWA_PGO_ID)|CALLOC_INTERPOSE_CXXFLAGS=$(CALLOC_INTERPOSE_CXXFLAGS)|TIERS=$(KERNEL_FLAGS_sse41),$(KERNEL_FLAGS_sse42),$(KERNEL_FLAGS_avx),$(KERNEL_FLAGS_avx2),$(KERNEL_FLAGS_avx512bw)
+FLAGS_SIG = CXX=$(CXX)|CC=$(CC)|CXXFLAGS=$(CXXFLAGS)|BASE_CXXFLAGS=$(BASE_CXXFLAGS)|CFLAGS=$(CFLAGS)|SRC_CFLAGS=$(SRC_CFLAGS)|CPPFLAGS=$(CPPFLAGS)|INCLUDES=$(INCLUDES)|LIBSAIS_CFLAGS=$(LIBSAIS_CFLAGS)|LTO_CFLAGS=$(LTO_CFLAGS)|PGO=$(BWA_PGO_MODE):$(BWA_PGO_ID):$(PGO_EXCLUDE)|CALLOC_INTERPOSE_CXXFLAGS=$(CALLOC_INTERPOSE_CXXFLAGS)|TIERS=$(KERNEL_FLAGS_sse41),$(KERNEL_FLAGS_sse42),$(KERNEL_FLAGS_avx),$(KERNEL_FLAGS_avx2),$(KERNEL_FLAGS_avx512bw)
 
 # Passed through the ENVIRONMENT and expanded double-quoted in the recipe, not
 # interpolated by make into single quotes. `printf '%s\n' '$(FLAGS_SIG)'` puts the
