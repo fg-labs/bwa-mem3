@@ -148,7 +148,8 @@ int open_worker_fd(const char *path, int shared_fd)
 
 /* Read chunk `c` in full. False on an I/O error or a short file, with the
  * diagnostic (newline-terminated) in why; pread_chunk_worker exits with it, and
- * the compact checkpoint conversion returns it to its caller instead. */
+ * the compact checkpoint conversion and the SA high-part pack return it to their
+ * callers instead. */
 bool pread_chunk_read(const PreadChunk *c, char *why, size_t why_len)
 {
     size_t done = 0;
@@ -4972,9 +4973,12 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray, i
 static int64_t g_sa_hi_read_chunk = (int64_t)1 << 20;
 
 /* One worker of sa_hi_pread_pack: samples [first, first + n) of the call, read a piece at a
- * time into a small private buffer and packed while the piece is still in cache. */
+ * time into a small private buffer and packed while the piece is still in cache. A worker
+ * that cannot read a piece stops there and leaves the diagnostic in io_err (empty
+ * otherwise) for sa_hi_pread_pack to report once every worker has joined. */
 struct SaHiPreadJob {
     int fd; off_t off; int64_t first, n, piece; int log2; uint64_t *dst; int bad, oom;
+    char io_err[256];
 };
 
 static void *sa_hi_pread_worker(void *arg)
@@ -4986,7 +4990,7 @@ static void *sa_hi_pread_worker(void *arg)
     for (int64_t s = 0; s < j->n; s += j->piece) {
         const int64_t m = (j->n - s < j->piece) ? j->n - s : j->piece;
         PreadChunk c{ j->fd, (char *)buf, (size_t)m, j->off + (off_t)s };
-        pread_chunk_worker(&c);   /* exits on an I/O error or a short file, as the load does */
+        if (!pread_chunk_read(&c, j->io_err, sizeof j->io_err)) break;
         if (!FMI_search::sa_hi_pack(buf, j->first + s, m, j->log2, j->dst, 1)) { j->bad = 1; break; }
     }
     free(buf);
@@ -4994,8 +4998,9 @@ static void *sa_hi_pread_worker(void *arg)
 }
 
 int FMI_search::sa_hi_pread_pack(int fd, const char *path, off_t off, int64_t n, int log2,
-                                 uint64_t *dst, int nthreads)
+                                 uint64_t *dst, int nthreads, char *io_err, size_t io_err_len)
 {
+    if (io_err != NULL && io_err_len > 0) io_err[0] = '\0';
     /* Split the samples into up to nthreads whole-word ranges (the index load's worker
      * count for this many bytes); each worker reads its range a piece at a time and packs
      * it at once, so the bytes are read from cache and never resident in full. */
@@ -5008,7 +5013,8 @@ int FMI_search::sa_hi_pread_pack(int fd, const char *path, off_t off, int64_t n,
         const int64_t b = (int64_t)t * per < n ? (int64_t)t * per : n;
         const int64_t e = b + per < n ? b + per : n;
         const int wfd = (t == 0 || e <= b) ? fd : open_worker_fd(path, fd);
-        jobs[(size_t)t] = SaHiPreadJob{ wfd, off + (off_t)b, b, e - b, g_sa_hi_read_chunk, log2, dst, 0, 0 };
+        jobs[(size_t)t] = SaHiPreadJob{ wfd, off + (off_t)b, b, e - b, g_sa_hi_read_chunk, log2, dst,
+                                        0, 0, {0} };
     }
     for (int t = 1; t < T; ++t) {
         if (pthread_create(&tids[(size_t)t], NULL, sa_hi_pread_worker, &jobs[(size_t)t]) == 0)
@@ -5023,6 +5029,14 @@ int FMI_search::sa_hi_pread_pack(int fd, const char *path, off_t off, int64_t n,
         if (jobs[(size_t)t].fd != fd) close(jobs[(size_t)t].fd);
         bad |= jobs[(size_t)t].bad;
         oom |= jobs[(size_t)t].oom;
+    }
+    /* Every worker has joined and released its buffer and descriptor: report the first read
+     * failure, which leaves part of dst unpacked, ahead of the other outcomes. */
+    for (const SaHiPreadJob &j : jobs) {
+        if (j.io_err[0] == '\0') continue;
+        if (io_err == NULL || io_err_len == 0) pread_chunk_fail("%s", j.io_err);
+        snprintf(io_err, io_err_len, "%s", j.io_err);
+        return SA_HI_READ_IO;
     }
     return oom ? SA_HI_READ_OOM : bad ? SA_HI_READ_RANGE : 0;
 }
