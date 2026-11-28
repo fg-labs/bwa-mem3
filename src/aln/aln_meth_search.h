@@ -14,9 +14,12 @@
 #include "bwtgap.h"
 #include "aln_known_snvs.h"
 namespace bwa_aln {
-// SA rows a read resolves at the flush that binds its lookup budget (at most what is left of it),
-// to pick its best-known placement: that flush makes the read incomplete either way.
+// SA lookups a read makes at the flush that binds its lookup budget (at most what is left of it),
+// to pick its best-known placement: that flush makes the read incomplete either way. Rows of an
+// interval it has already looked up cost none and are still resolved (resolve_in_order).
 enum { ALN_METH_BIND_ROWS = 64 };
+// Rows a certificate read verifies between certificate checks (flush_cert).
+enum { ALN_METH_CHUNK = 64 };
 // A hit waiting for the next flush: its interval, entry and the path's gaps (aln_meth_hit unpacks them).
 struct aln_meth_pend_t { bwtint_t k, l; gap_entry_t e; uint32_t gap[ALN_METH_MAX_GAPS]; };
 /* A flat, open-addressed index of distinct keys (insertion order kept in key, a value per key),
@@ -142,12 +145,13 @@ struct aln_meth_cert_counts_t {
     int fewest = INT_MAX, only_mm = 0;
     size_t n_occ = 0;
     bool ready = false, gape = false;
+    int nb = 0; // Bounded by the CIGAR budget; placed in the snapshot's existing padding.
 
     void update(const aln_meth_occ_t *before, const aln_meth_occ_t &after, size_t size) {
         if (!ready) return;
         if (after.cost <= best || (before && before->cost <= best)) { ready = false; return; }
         auto retained = [&](const aln_meth_occ_t &o) {
-            return o.cost <= cut && (int64_t)o.n_mm + o.n_gapo + (gape ? o.n_gape : 0) <= ceiling;
+            return !o.drawn && o.cost <= cut && (int64_t)o.n_mm + o.n_gapo + (gape ? o.n_gape : 0) <= ceiling;
         };
         worse += (int)retained(after) - (int)(before && retained(*before));
         n_occ = size;
@@ -245,6 +249,10 @@ bool aln_meth_can_stop(const aln_meth_slot_t *, int next_score);
 // see aln_meth.cpp. Returns 1 when the read is done (stock's -R stop, or for a certificate read a
 // certificate, aln_meth_certify).
 int aln_meth_boundary(aln_meth_slot_t *, int next);
+// A repeat certificate's drawn row o, scored: true, with its locus in *key, when the finish keeps
+// that locus as a best-cost locus (see aln_meth.cpp).
+bool aln_meth_draw_place(aln_meth_slot_t *x, aln_meth_occ_t &o, int fewest, int64_t ceiling,
+                         aln_meth_locus_key_t *key);
 // Keep batches bounded. Under the cut, flush at the first hit and at every boundary; otherwise
 // refine score boundaries only when stopping is possible.
 static inline int aln_meth_needs_flush(aln_meth_slot_t *x, int score) {

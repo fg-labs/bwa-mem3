@@ -397,10 +397,10 @@ static const aln_meth_cert_counts_t &cert_counts(aln_meth_slot_t *x)
     c.gape = x->job->opt.mode & BWA_MODE_GAPE;
     const bool conv = conv_tiebreak(x->grp->mo);
     auto kept = [&](const aln_meth_occ_t &o) {
-        return (int64_t)o.n_mm + o.n_gapo + (c.gape ? o.n_gape : 0) <= c.ceiling;
+        return !o.drawn && (int64_t)o.n_mm + o.n_gapo + (c.gape ? o.n_gape : 0) <= c.ceiling;
     };
     for (const auto &o : x->res->occ)
-        if (o.cost == c.best && kept(o)) c.fewest = std::min(c.fewest, o.n_conv);
+        if (o.cost == c.best && kept(o)) { ++c.nb; c.fewest = std::min(c.fewest, o.n_conv); }
     for (const auto &o : x->res->occ) {
         if (!kept(o)) continue;
         if (o.cost == c.best && (!conv || o.n_conv == c.fewest)) { ++c.c1; c.only_mm = o.n_mm; }
@@ -410,7 +410,15 @@ static const aln_meth_cert_counts_t &cert_counts(aln_meth_slot_t *x)
     c.ready = true;
     return c;
 }
-enum { ALN_METH_GIVE_UP = 3 }; // cert_kind: the read ends incomplete instead
+enum { ALN_METH_GIVE_UP = 4 }; // cert_kind: the read ends incomplete instead, not a certificate
+// A window dropped as unrepresentable within best + M (unrep_cost, its cost bound) leaves X0/X1
+// unknown: the finish marks the read incomplete (ALN_METH_BIND_UNREP), so no certificate can end
+// it. Once the best stratum is complete the best is final, so this is the finish's own test.
+static bool unrep_competes(const aln_meth_slot_t *x)
+{
+    if (!x->res->n_unrepresentable) return false;
+    return (x->grp->opt->mode & BWA_MODE_NONSTOP) || x->unrep_cost <= x->best + (int64_t)x->grp->opt->s_mm;
+}
 /* The saturation certificates, for a read whose rows of converted score below s are all verified
  * (and some of score s). Each needs the best stratum complete, B < s: every row that can cost B is
  * verified, so the best set and its top-2 ceiling (best_ceiling) are final, as aln_meth_boundary
@@ -420,7 +428,12 @@ enum { ALN_METH_GIVE_UP = 3 }; // cert_kind: the read ends incomplete instead
  *   X0 is final and X1 is omitted, as at stock's top2b stop. MAPQ is 0 with multiple best loci;
  *   one best locus can certify at -R 0 with positive stock MAPQ.
  * - crowded: one best locus whose mismatches are not the read's full -n (stock's MAPQ 25 case), and
- *   ALN_METH_CROWDED retained worse loci: MAPQ 0 (X1 is a lower bound).
+ *   ALN_METH_CROWDED retained worse loci: MAPQ 0 (X1 is a lower bound; XA, which could list only
+ *   the verified loci, is omitted).
+ * - saturated: ALN_METH_SAT_ROWS best-cost loci under the conversion tie-break, excluding stock's
+ *   MAPQ-25 case: exact X0 and stock MAPQ 0, but the potentially unfinished X1 and XA are omitted.
+ *   Ordinary repeat/crowded predicates take priority. All fewest-conversion winners are verified,
+ *   so the ordinary reservoir draw suffices; this is not a -R stop or an incomplete read.
  * Every count is of the rows the finish keeps: those within the ceiling. Returns the certificate,
  * ALN_METH_GIVE_UP for a tie-break repeat past the default budget, or 0. */
 static int cert_kind(aln_meth_slot_t *x, int s)
@@ -429,8 +442,12 @@ static int cert_kind(aln_meth_slot_t *x, int s)
     const int64_t B = x->best;
     const gap_opt_t &opt = x->job->opt;
     const bool conv = conv_tiebreak(x->grp->mo), gape = opt.mode & BWA_MODE_GAPE;
+    // Past the ordinary budget, not at it: a read that exactly fills it can still complete, as on
+    // the ordinary path (aln_meth_flush_parked binds only when pending work exceeds what is left).
+    // Reachable only with a cert_budget override above the ordinary budget; by default the cap is
+    // the ordinary budget and ends the read (incomplete, as here) first.
     const bool can_give_up = B == s && conv &&
-        x->res->n_lookups >= std::max<int64_t>(0, (int64_t)x->grp->mo->p_best + x->grp->mo->p_second);
+        x->res->n_lookups > std::max<int64_t>(0, (int64_t)x->grp->mo->p_best + x->grp->mo->p_second);
     // No certificate can fire inside the best stratum; only the budget give-up needs counts.
     if (B >= s && !can_give_up) return 0;
     if (B >= s) {
@@ -438,18 +455,28 @@ static int cert_kind(aln_meth_slot_t *x, int s)
         const int64_t ceiling = best_ceiling(x);
         long nb = 0;
         for (const auto &o : x->res->occ)
-            if (o.cost == B && (int64_t)o.n_mm + o.n_gapo + (gape ? o.n_gape : 0) <= ceiling) ++nb;
+            if (o.cost == B && !o.drawn && (int64_t)o.n_mm + o.n_gapo + (gape ? o.n_gape : 0) <= ceiling) ++nb;
         return nb > opt.max_top2 ? ALN_METH_GIVE_UP : 0;
     }
+    if (unrep_competes(x)) return 0;
     const auto &c = cert_counts(x);
     if (c.c1 > opt.max_top2) return ALN_METH_CERT_REPEAT;
-    if (c.c1 != 1 || c.only_mm == x->max_diff) return 0;
-    return c.worse >= ALN_METH_CROWDED ? ALN_METH_CERT_CROWDED : 0;
+    if (c.c1 == 1 && c.only_mm != x->max_diff && c.worse >= ALN_METH_CROWDED) return ALN_METH_CERT_CROWDED;
+    // Several conversion winners, or at least 178 displaced ties, give stock MAPQ 0.
+    // The cost guard excludes the full -n mismatch case, whose stock MAPQ would be 25.
+    if (conv && c.nb >= ALN_METH_SAT_ROWS && opt.s_mm > 0 && B < (int64_t)x->max_diff * opt.s_mm)
+        return ALN_METH_CERT_SATURATED;
+    return 0;
 }
-// Checks the certificates at converted score s. Returns 1, with x->stop set, when the read ends:
-// ALN_METH_STOP_CERT on a certificate, ALN_METH_STOP_LOOKUP when it gives up incomplete.
+// Checks the certificates at converted score s. Returns 1, with x->stop set, when the read ends
+// (ALN_METH_STOP_CERT on a certificate, ALN_METH_STOP_LOOKUP when it gives up incomplete) or had
+// already ended.
 static int aln_meth_certify(aln_meth_slot_t *x, int s)
 {
+    // A read already stopped, or already flagged incomplete (a CIGAR storage failure, or -m, whose
+    // pending rows are still flushed for its best-known placement), keeps that state: it is never
+    // certified.
+    if (x->stop || x->res->flags) return x->stop != 0;
     const int k = cert_kind(x, s);
     if (!k) return 0;
     if (k == ALN_METH_GIVE_UP) { x->res->flags |= ALN_METH_BIND_BEST; x->stop = ALN_METH_STOP_LOOKUP; return 1; }
@@ -540,7 +567,12 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
     x->mf_occ.clear(); x->mf_mirror.clear();
     x->cert = x->cut && !x->grp->keep_strata;
     x->ivs.clear();
-    x->perm_rng = x->rng ^ 0x6a09e667f3bcc909ULL;
+    // The verification order follows the read's bases and length only, as the search does: identical
+    // reads verify the same rows whether or not duplicate sharing searches them once. The ordinal
+    // stays in the primary's draw seed (x->rng).
+    uint64_t h = 0x6a09e667f3bcc909ULL ^ (uint64_t)p->len;
+    for (int i = 0; i < p->len; ++i) h = (h ^ x->vseq[i]) * 0x100000001b3ULL;
+    x->perm_rng = splitmix64(&h);
     return x->vseq.data();
 }
 static bool conv_tiebreak(const aln_meth_opt_t *mo)
@@ -1090,21 +1122,153 @@ static inline int pend_score(const aln_meth_slot_t *x, const aln_meth_pend_t &h)
     const gap_opt_t *o = x->grp->opt;
     return (int)((int64_t)o->s_mm * h.e.n_mm + (int64_t)o->s_gapo * h.e.n_gapo + (int64_t)o->s_gape * h.e.n_gape);
 }
+// Resolve a flush's pending hits in the order they were found, rows k..l in turn, up to limit
+// lookups in all (the ordinary flush, and a doomed certificate read's bind). An interval already
+// resolved (reached again along a path with other gaps) reuses its SA rows: it costs no lookups.
+// A hit left short of its rows marks the read incomplete (ALN_METH_BIND_BEST).
+static void resolve_in_order(aln_meth_group_t *g, aln_meth_slot_t &x, int64_t limit)
+{
+    for (const auto &h : x.pend) {
+        if (x.stop) break;
+        const bwtint_t width = h.l - h.k + 1;
+        size_t pos;
+        const int32_t c = x.sa_ix.find(aln_meth_kl_key_t{h.k, h.l}, &pos);
+        if (c >= 0) {
+            const size_t off = x.sa_ix.val[c];
+            for (bwtint_t r = 0; r < width && !x.stop; ++r) resolve_window(&x, h, x.sa_rows[off + r]);
+            continue;
+        }
+        const int64_t remaining = limit - x.res->n_lookups;
+        const int n = (int)std::min<uint64_t>(width, (uint64_t)std::max<int64_t>(0, remaining));
+        const size_t off = x.sa_rows.size();
+        x.sa_rows.resize(off + n);
+        bwtint_t *rows = x.sa_rows.data() + off;
+        for (int k = 0; k < n; ++k) rows[k] = h.k + k;
+        bwt_sa_batch(g->bwt, rows, n, rows);
+        x.res->n_lookups += n; // every SA value in the batch, even past a CIGAR stop below
+        if ((bwtint_t)n == width) x.sa_ix.insert(aln_meth_kl_key_t{h.k, h.l}, off);
+        for (int k = 0; k < n && !x.stop; ++k) resolve_window(&x, h, x.sa_rows[off + k]);
+        // A CIGAR stop on this interval's looked-up rows is final: keep it over the lookup
+        // stop, which aln_meth_slot_finish lifts to resolve the ALT-window candidates.
+        if ((bwtint_t)n < width) {
+            x.res->flags |= ALN_METH_BIND_BEST;
+            if (!x.stop) x.stop = ALN_METH_STOP_LOOKUP;
+        }
+    }
+}
 // Intervals wider than this are verified in a pseudo-random order, so that a certificate can end
 // them early on a sample that does not favour either end of the interval.
-enum { ALN_METH_WIDE = 256, ALN_METH_CHUNK = 64 };
+enum { ALN_METH_WIDE = 256 };
+// The order flush_cert verifies a flush's pending hits in: by converted score, narrow intervals first.
+static bool verified_before(const aln_meth_slot_t *x, const aln_meth_pend_t &a, const aln_meth_pend_t &b)
+{
+    const int sa = pend_score(x, a), sb = pend_score(x, b);
+    return sa != sb ? sa < sb : a.l - a.k < b.l - b.k;
+}
+/* For a read whose best stratum is closed: its retained worse loci (c.worse) plus the rows flush_cert
+ * can still verify in this flush that could add one each, capped once ALN_METH_CROWDED is reached.
+ * Only a row scoring at most best + s_mm (c.cut) can add a worse locus. The hits are walked in the
+ * loop's own order (verified_before) under its lookup rules: a cached interval's rows cost no
+ * lookups, nor does a fresh interval reached again once its first visit has cached it whole; the
+ * first fresh interval that what is left of the cap cannot finish contributes the rows that remain
+ * and ends the walk, since the lookup stop skips every later hit, cached or not. CIGAR stops are not
+ * modelled, so this is an upper bound. */
+static uint64_t crowded_reach(const aln_meth_slot_t &x, const aln_meth_cert_counts_t &c, int64_t cap)
+{
+    static thread_local std::vector<const aln_meth_pend_t *> walk;
+    static thread_local aln_flat_index_t<aln_meth_kl_key_t> fetched;
+    walk.clear(); fetched.clear();
+    for (const auto &h : x.pend)
+        if (pend_score(&x, h) <= c.cut) walk.push_back(&h);
+    std::stable_sort(walk.begin(), walk.end(),
+                     [&](const aln_meth_pend_t *a, const aln_meth_pend_t *b) { return verified_before(&x, *a, *b); });
+    uint64_t left = (uint64_t)std::max<int64_t>(0, cap - x.res->n_lookups), reach = c.worse;
+    for (const aln_meth_pend_t *h : walk) {
+        if (reach >= ALN_METH_CROWDED) break;
+        const uint64_t width = h->l - h->k + 1;
+        const aln_meth_kl_key_t kl{h->k, h->l};
+        size_t pos;
+        if (x.sa_ix.find(kl, &pos) >= 0 || fetched.find(kl, &pos) >= 0) {
+            reach += width;
+        } else if (width <= left) {
+            left -= width;
+            reach += width;
+            fetched.insert(kl, 0);
+        } else {
+            reach += left;
+            break;
+        }
+    }
+    return reach;
+}
 /* A flush of a certificate read (aln_meth_slot_t::cert): its hits are verified in order of
  * converted score, narrow intervals first, wide ones in a pseudo-random order seeded from the
- * read, ALN_METH_CHUNK rows at a time, checking the certificates (cert_kind) after each chunk. Every
- * row of a lower score was verified at an earlier flush (one runs at each score boundary). The row
- * budget is aln_meth_opt_t::cert_budget; a read is incomplete if it leaves a required interval
+ * read, ALN_METH_CHUNK rows at a time, checking the certificates (cert_kind) after each chunk; rows
+ * of an interval already resolved go in the same chunks at no lookup cost. Every row of a lower
+ * score was verified at an earlier flush (one runs at each score boundary). The lookup budget is
+ * the ordinary one, p_best + p_second (unless aln_meth_opt_t::cert_budget
+ * overrides it); a read is incomplete if it leaves a required interval
  * unfinished without a certificate, or takes the open-stratum tie-break give-up. */
 static void flush_cert(aln_meth_group_t *g, aln_meth_slot_t &x)
 {
-    std::stable_sort(x.pend.begin(), x.pend.end(), [&](const aln_meth_pend_t &a, const aln_meth_pend_t &b) {
-        const int sa = pend_score(&x, a), sb = pend_score(&x, b);
-        return sa != sb ? sa < sb : a.l - a.k < b.l - b.k;
-    });
+    // A read that no certificate can end within the cap is doomed; bind it as the ordinary path
+    // does (aln_meth_flush_parked): ALN_METH_BIND_ROWS more lookups, in the order they were found,
+    // for a best-known placement, then the read ends incomplete. Rows cost at least their
+    // interval's converted score.
+    const int64_t cap = g->mo->cert_budget >= 0 ? (int64_t)g->mo->cert_budget
+        : std::max<int64_t>(0, (int64_t)g->mo->p_best + g->mo->p_second);
+    if (!x.stop && !x.pend.empty()) {
+        int s0 = INT_MAX;
+        for (const auto &h : x.pend) s0 = std::min(s0, pend_score(&x, h));
+        int64_t bound = -1; // the pending intervals scoring at most bound must all be verified
+        // A read already flagged incomplete by -m is never certified (aln_meth_certify): it completes
+        // only by verifying every pending row. (A CIGAR storage failure also stops the read.)
+        if (x.res->flags) bound = INT64_MAX;
+        // Open (B >= s0, or no best): the best stays at least s0, so no certificate fires (cert_kind
+        // needs B < s) before every row scoring s0 is verified. Rows above s0 are not required: a
+        // score-s0 row could still lower the best below them.
+        else if (x.best >= s0) bound = s0;
+        else {
+            // Closed (B < s0): no row can cost B, so the best set and its counts are final. The
+            // boundary at s0 has already checked repeat and saturated on these final counts (a
+            // flush without one, as in unit tests, checks them here). Only a crowded certificate can
+            // still become true, as worse loci up to best + s_mm accrue. Without it the read
+            // completes only by verifying every pending row.
+            const auto &c = cert_counts(&x);
+            // Short of ALN_METH_CROWDED retained worse loci even counting every row this flush can
+            // still verify (crowded_reach), the crowded certificate cannot be reached.
+            const bool may_crowd = c.c1 == 1 && c.only_mm != x.max_diff && s0 <= c.cut && !unrep_competes(&x) &&
+                                   crowded_reach(x, c, cap) >= ALN_METH_CROWDED;
+            if (!cert_kind(&x, s0) && !may_crowd) bound = INT64_MAX;
+        }
+        if (bound >= 0) {
+            static thread_local std::vector<std::pair<bwtint_t, bwtint_t>> need;
+            need.clear();
+            for (const auto &h : x.pend) {
+                if (pend_score(&x, h) > bound) continue;
+                size_t pos;
+                if (x.sa_ix.find(aln_meth_kl_key_t{h.k, h.l}, &pos) < 0) need.emplace_back(h.k, h.l);
+            }
+            std::sort(need.begin(), need.end());
+            need.erase(std::unique(need.begin(), need.end()), need.end());
+            const uint64_t left = (uint64_t)std::max<int64_t>(0, cap - x.res->n_lookups);
+            uint64_t width = 0;
+            for (const auto &kl : need) {
+                width += kl.second - kl.first + 1;
+                if (width > left) break; // enough to decide; no overflow
+            }
+            if (width > left) {
+                x.ivs.insert(x.ivs.end(), x.pend.begin(), x.pend.end());
+                resolve_in_order(g, x, std::min<int64_t>(cap, x.res->n_lookups + ALN_METH_BIND_ROWS));
+                x.res->flags |= ALN_METH_BIND_BEST;
+                if (!x.stop) x.stop = ALN_METH_STOP_LOOKUP;
+                return;
+            }
+        }
+    }
+    // crowded_reach (above) mirrors this loop's order and lookup rules; keep the two in step.
+    std::stable_sort(x.pend.begin(), x.pend.end(),
+                     [&](const aln_meth_pend_t &a, const aln_meth_pend_t &b) { return verified_before(&x, a, b); });
     for (const auto &h : x.pend) {
         x.ivs.push_back(h);
         if (x.stop) continue;
@@ -1112,10 +1276,13 @@ static void flush_cert(aln_meth_group_t *g, aln_meth_slot_t &x)
         const bwtint_t width = h.l - h.k + 1;
         size_t pos;
         const int32_t c = x.sa_ix.find(aln_meth_kl_key_t{h.k, h.l}, &pos);
-        if (c >= 0) { // rows of an interval already resolved: no lookups
+        if (c >= 0) { // rows of an interval already resolved: no lookups, but the same chunks
             const size_t off = x.sa_ix.val[c];
-            for (bwtint_t r = 0; r < width && !(x.res->flags & ALN_METH_BIND_CIGAR); ++r) resolve_window(&x, h, x.sa_rows[off + r]);
-            aln_meth_certify(&x, s);
+            for (bwtint_t done = 0; done < width && !(x.res->flags & ALN_METH_BIND_CIGAR);) {
+                const bwtint_t end = std::min<bwtint_t>(width, done + ALN_METH_CHUNK);
+                for (; done < end && !(x.res->flags & ALN_METH_BIND_CIGAR); ++done) resolve_window(&x, h, x.sa_rows[off + done]);
+                if (aln_meth_certify(&x, s)) break;
+            }
             continue;
         }
         // row t of the order: k + t, or k + (a t + b) mod width with gcd(a, width) = 1
@@ -1130,7 +1297,7 @@ static void flush_cert(aln_meth_group_t *g, aln_meth_slot_t &x)
         bwtint_t done = 0;
         bool certified = false;
         while (done < width && !(x.res->flags & ALN_METH_BIND_CIGAR)) {
-            const int64_t left = (int64_t)g->mo->cert_budget - x.res->n_lookups;
+            const int64_t left = cap - x.res->n_lookups;
             if (left <= 0) break;
             const int n = (int)std::min<uint64_t>(std::min<uint64_t>(width - done, ALN_METH_CHUNK), (uint64_t)left);
             const size_t at = x.sa_rows.size();
@@ -1141,9 +1308,10 @@ static void flush_cert(aln_meth_group_t *g, aln_meth_slot_t &x)
                 rows[k] = h.k + (width > ALN_METH_WIDE ? (bwtint_t)(((unsigned __int128)a * t + b) % width) : t);
             }
             bwt_sa_batch(g->bwt, rows, n, rows);
-            for (int k = 0; k < n && !(x.res->flags & ALN_METH_BIND_CIGAR); ++k) { ++x.res->n_lookups; resolve_window(&x, h, x.sa_rows[at + k]); }
+            x.res->n_lookups += n; // every SA value in the batch, even past a CIGAR stop below
+            for (int k = 0; k < n && !(x.res->flags & ALN_METH_BIND_CIGAR); ++k) resolve_window(&x, h, x.sa_rows[at + k]);
             done += n;
-            if (aln_meth_certify(&x, s)) { certified = true; break; }
+            if (aln_meth_certify(&x, s)) { certified = x.stop == ALN_METH_STOP_CERT; break; }
         }
         if (done == width) x.sa_ix.insert(aln_meth_kl_key_t{h.k, h.l}, off);
         else if (!certified) { // out of budget, or a CIGAR stop (which is final: keep it)
@@ -1172,47 +1340,21 @@ void aln_meth_flush_parked(aln_meth_group_t *g)
         // best-known placement. Resolve just ALN_METH_BIND_ROWS more rows for that placement
         // rather than the rest of the budget. Earlier flushes are unchanged, so the same reads
         // end incomplete.
-        // An interval already resolved (reached again along a path with other gaps) reuses its SA
-        // rows: it costs no lookups, so it does not count toward the budget.
-        auto cached = [&](const aln_meth_pend_t &h) {
-            size_t pos;
-            return x.sa_ix.find(aln_meth_kl_key_t{h.k, h.l}, &pos);
-        };
-        // Two paths can reach one uncached interval in the same flush: its rows are looked up once.
+        // An interval already resolved costs no lookups, so it does not count toward the budget;
+        // two paths can reach one uncached interval in the same flush: its rows are looked up once.
         static thread_local std::vector<std::pair<bwtint_t, bwtint_t>> fresh;
         fresh.clear();
-        for (const auto &h : x.pend) if (cached(h) < 0) fresh.emplace_back(h.k, h.l);
+        for (const auto &h : x.pend) {
+            size_t pos;
+            if (x.sa_ix.find(aln_meth_kl_key_t{h.k, h.l}, &pos) < 0) fresh.emplace_back(h.k, h.l);
+        }
         std::sort(fresh.begin(), fresh.end());
         fresh.erase(std::unique(fresh.begin(), fresh.end()), fresh.end());
         int64_t limit = budget, pending = 0;
         for (const auto &kl : fresh) pending += (int64_t)(kl.second - kl.first + 1);
         if (pending > budget - x.res->n_lookups)
             limit = std::min<int64_t>(budget, x.res->n_lookups + ALN_METH_BIND_ROWS);
-        for (const auto &h : x.pend) {
-            if (x.stop) break;
-            const bwtint_t width = h.l - h.k + 1;
-            const int32_t c = cached(h);
-            if (c >= 0) {
-                const size_t off = x.sa_ix.val[c];
-                for (bwtint_t r = 0; r < width && !x.stop; ++r) resolve_window(&x, h, x.sa_rows[off + r]);
-                continue;
-            }
-            const int64_t remaining = limit - x.res->n_lookups;
-            const int n = (int)std::min<uint64_t>(width, (uint64_t)std::max<int64_t>(0, remaining));
-            const size_t off = x.sa_rows.size();
-            x.sa_rows.resize(off + n);
-            bwtint_t *rows = x.sa_rows.data() + off;
-            for (int k = 0; k < n; ++k) rows[k] = h.k + k;
-            bwt_sa_batch(g->bwt, rows, n, rows);
-            if ((bwtint_t)n == width) x.sa_ix.insert(aln_meth_kl_key_t{h.k, h.l}, off);
-            for (int k = 0; k < n && !x.stop; ++k) { ++x.res->n_lookups; resolve_window(&x, h, x.sa_rows[off + k]); }
-            // A CIGAR stop on this interval's looked-up rows is final: keep it over the lookup
-            // stop, which aln_meth_slot_finish lifts to resolve the ALT-window candidates.
-            if ((bwtint_t)n < width) {
-                x.res->flags |= ALN_METH_BIND_BEST;
-                if (!x.stop) x.stop = ALN_METH_STOP_LOOKUP;
-            }
-        }
+        resolve_in_order(g, x, limit);
         x.pend.clear();
         g->cores[i].state = GAP_SLOT_SEARCH;
     }
@@ -1261,10 +1403,15 @@ __attribute__((noinline)) void aln_meth_redraw(aln_meth_read_t *res, uint64_t rn
     if (res->main < 0) return;
     res->main = draw_main(res->occ, res->n_conv_moved, rng);
 }
-// Whether aln_meth_trim cuts a read with n loci to its main hit.
+// Whether aln_meth_trim cuts a read with n loci to its main hit. A crowded or saturated certificate
+// can leave worse loci unverified, so its XA could only be partial: it is omitted.
+static bool partial_xa(const aln_meth_read_t *res)
+{
+    return res->cert == ALN_METH_CERT_SATURATED || res->cert == ALN_METH_CERT_CROWDED;
+}
 static bool trims(const aln_meth_read_t *res, size_t n, int max_xa_hits)
 {
-    return res->flags || (int64_t)n > (int64_t)max_xa_hits + 1;
+    return res->flags || partial_xa(res) || (int64_t)n > (int64_t)max_xa_hits + 1;
 }
 // Packs a locus into a hit; a CIGAR of more than one operation goes to the cig table.
 static aln_meth_hit_t meth_hit(const aln_meth_occ_t &o, std::vector<uint32_t> &cig)
@@ -1612,15 +1759,23 @@ static bool draw_row(aln_meth_slot_t *x, const aln_meth_pend_t &h, bwtint_t sa, 
 }
 // The hits a repeat draw picks from (converted score at most the best cost), with their cumulative
 // widths: row u of the draw is in the first hit whose cumulative width exceeds it.
+// off: where the hit's SA values are in sa_rows (flush_cert caches every fully verified interval,
+// and these all are), or -1 to look them up.
 struct meth_draw_index_t {
     std::vector<const aln_meth_pend_t *> hit;
     std::vector<uint64_t> end;
+    std::vector<int64_t> off;
 };
 static void meth_draw_index(const aln_meth_slot_t *x, meth_draw_index_t *ix)
 {
     uint64_t total = 0;
     for (const auto &h : x->ivs)
-        if (pend_score(x, h) <= x->best) { total += h.l - h.k + 1; ix->hit.push_back(&h); ix->end.push_back(total); }
+        if (pend_score(x, h) <= x->best) {
+            total += h.l - h.k + 1; ix->hit.push_back(&h); ix->end.push_back(total);
+            size_t pos;
+            const int32_t c = x->sa_ix.find(aln_meth_kl_key_t{h.k, h.l}, &pos);
+            ix->off.push_back(c >= 0 ? (int64_t)x->sa_ix.val[c] : -1);
+        }
 }
 /* A repeat certificate's primary: a row drawn uniformly from every hit whose converted score is at
  * most the best cost B (the best stratum is complete, so these hold every row that can cost B, all
@@ -1628,15 +1783,15 @@ static void meth_draw_index(const aln_meth_slot_t *x, meth_draw_index_t *ix)
  * TAPS/5base tie-break, one with at most the fewest conversions verified). Expected draws: one
  * over the best rows' share of those hits. Gives up after 256 draws (the caller then draws among
  * the verified best loci). rng: the read's draw seed (a copy's own, for a duplicate copy); fewest:
- * the fewest conversions of a verified best locus. The drawn locus is added to occ if new, as drawn
- * (not counted); *key gets it. A drawn row with more differences than the verified best rows' plus
- * one (the top-2 ceiling the finish applies) is rejected, as it would not be kept. ix: the hits to
- * draw from (meth_draw_index). */
+ * the fewest conversions of a verified best locus. Placement is aln_meth_draw_place: the drawn
+ * locus is added to occ if new, as drawn (not counted), and *key gets it; a drawn row with more
+ * differences than the verified best rows' plus one (the top-2 ceiling the finish applies) is
+ * rejected, as is one whose locus keeps such a row, as neither would be kept. Rows come from the
+ * cached SA values of those verified hits, so a draw makes no SA lookups. ix: the hits to draw
+ * from (meth_draw_index). */
 static __attribute__((noinline)) bool meth_repeat_draw(aln_meth_slot_t *x, const meth_draw_index_t &ix, uint64_t rng,
                                                        int fewest, aln_meth_locus_key_t *key)
 {
-    const int64_t B = x->best;
-    const bool conv = conv_tiebreak(x->grp->mo);
     if (ix.end.empty()) return false;
     const uint64_t total = ix.end.back();
     const int64_t ceiling = best_ceiling(x); // the verified rows' (a drawn row sets none)
@@ -1647,17 +1802,41 @@ static __attribute__((noinline)) bool meth_repeat_draw(aln_meth_slot_t *x, const
         const aln_meth_pend_t *hit = ix.hit[i];
         if (i) u -= ix.end[i - 1];
         aln_meth_occ_t o;
-        if (!draw_row(x, *hit, bwt_sa(x->grp->bwt, hit->k + u), &o)) continue;
-        // a best-cost locus the finish keeps: within the verified rows' top-2 ceiling
-        const int64_t d = (int64_t)o.n_mm + o.n_gapo + ((x->grp->opt->mode & BWA_MODE_GAPE) ? o.n_gape : 0);
-        if (o.cost != B || (conv && o.n_conv > fewest) || d > ceiling) continue;
-        *key = aln_meth_locus_key_t{o.rid, o.hyp, o.strand, o.alignment.rb};
-        const auto ins = x->loci.insert(*key, x->res->occ.size());
-        o.drawn = 1;
-        if (ins.second) x->res->occ.push_back(std::move(o));
-        return true;
+        // A cached interval's rows are stored in its verification order, a permutation of its
+        // rows: entry u is still a uniform pick, with no SA lookup past the budget.
+        const bwtint_t sa = ix.off[i] >= 0 ? x->sa_rows[(size_t)ix.off[i] + u] : bwt_sa(x->grp->bwt, hit->k + u);
+        if (!draw_row(x, *hit, sa, &o)) continue;
+        if (aln_meth_draw_place(x, o, fewest, ceiling, key)) return true;
     }
     return false;
+}
+// A drawn row o (scored by draw_row) lands when the finish keeps its locus as a best-cost locus:
+// o itself and, for a locus already held, the row kept there both cost B, have at most fewest
+// conversions under the TAPS/5base tie-break, and are within ceiling (best_ceiling). A new locus is
+// added to occ as drawn. *key gets the locus only on success.
+bool aln_meth_draw_place(aln_meth_slot_t *x, aln_meth_occ_t &o, int fewest, int64_t ceiling,
+                         aln_meth_locus_key_t *key)
+{
+    const bool conv = conv_tiebreak(x->grp->mo), gape = x->grp->opt->mode & BWA_MODE_GAPE;
+    // a best-cost locus the finish keeps: within the verified rows' top-2 ceiling
+    auto kept = [&](const aln_meth_occ_t &r) {
+        return r.cost == x->best && !(conv && r.n_conv > fewest) &&
+               (int64_t)r.n_mm + r.n_gapo + (gape ? r.n_gape : 0) <= ceiling;
+    };
+    if (!kept(o)) return false;
+    const aln_meth_locus_key_t k{o.rid, o.hyp, o.strand, o.alignment.rb};
+    const auto ins = x->loci.insert(k, x->res->occ.size());
+    if (!ins.second) {
+        // The locus key omits the path: the row kept there can be another same-cost path (it won
+        // the locus on conversions or CIGAR order) with more differences, which the finish drops.
+        // The draw lands on the locus only if that kept row passes the same tests.
+        if (!kept(x->res->occ[x->loci.val[ins.first]])) return false;
+    } else {
+        o.drawn = 1;
+        x->res->occ.push_back(std::move(o));
+    }
+    *key = k;
+    return true;
 }
 void aln_meth_slot_finish(aln_meth_slot_t *x)
 {
@@ -1779,16 +1958,17 @@ void aln_meth_report(int read_no, int n, const aln_meth_read_t *res)
 {
     if (bwa_verbose < 4) return;
     long lookups = 0, wrong = 0, scored = 0, flushes = 0, incomplete = 0, dropped = 0, over = 0, blind = 0;
-    long repeat = 0, crowded = 0;
+    long repeat = 0, crowded = 0, saturated = 0;
     for (int i = 0; i < n; ++i) {
         lookups += res[i].n_lookups; wrong += res[i].n_wrong_copy; scored += res[i].n_rescored;
         dropped += res[i].n_unrepresentable; over += res[i].n_over_diff + res[i].n_over_seed;
         flushes += res[i].n_flushes; incomplete += res[i].flags != 0; blind += res[i].blind_incomplete;
         repeat += res[i].cert == ALN_METH_CERT_REPEAT;
         crowded += res[i].cert == ALN_METH_CERT_CROWDED;
+        saturated += res[i].cert == ALN_METH_CERT_SATURATED;
     }
-    fprintf(stderr, "[M::aln] --meth read %d: %d reads, %ld SA lookups (%ld wrong-copy), %ld unique windows scored (%ld dropped as unrepresentable), %ld flushes; %ld incomplete; %ld rows over -n/-k dropped; %ld with mirror-free strata the cuts may have pruned or a certificate left incomplete; %ld repeat certificates; %ld crowded certificates; stock cost/count MAPQ\n",
-            read_no ? 1 : 2, n, lookups, wrong, scored, dropped, flushes, incomplete, over, blind, repeat, crowded);
+    fprintf(stderr, "[M::aln] --meth read %d: %d reads, %ld SA lookups (%ld wrong-copy), %ld unique windows scored (%ld dropped as unrepresentable), %ld flushes; %ld incomplete; %ld rows over -n/-k dropped; %ld with mirror-free strata the cuts may have pruned or a certificate left incomplete; %ld repeat certificates; %ld crowded certificates; %ld saturated certificates; stock cost/count MAPQ\n",
+            read_no ? 1 : 2, n, lookups, wrong, scored, dropped, flushes, incomplete, over, blind, repeat, crowded, saturated);
 }
 
 /* bwa_cal_md1 with NM counting only the mismatches the mode does not free (and gap lengths); MD
@@ -1966,7 +2146,8 @@ static void meth_emit(const aln_meth_ref_t *ref, const aln_meth_opt_t *mo,
         if (nm > 4095) { fprintf(stderr, "ERROR: --meth NM exceeds record capacity\n"); exit(1); }
         s->nm = nm;
         s->n_multi = 0; s->multi = nullptr;
-        if (!r->flags && r->hits.size() > 1 && (int64_t)r->hits.size() <= (int64_t)max_xa_hits + 1) {
+        if (!r->flags && r->cert != ALN_METH_CERT_SATURATED && r->hits.size() > 1 &&
+            (int64_t)r->hits.size() <= (int64_t)max_xa_hits + 1) {
             s->multi = (bwt_multi1_t*)aln_calloc(r->hits.size()-1, sizeof(bwt_multi1_t));
             for (int k = 0; k < (int)r->hits.size(); ++k) {
                 if (k == r->main) continue;
@@ -2902,11 +3083,11 @@ void aln_meth_print_sam1(kstring_t *out, const aln_meth_ref_t *ref, const aln_me
 			if (mate) { kputs("\tSM:i:", out); kputl((int)p->seQ, out); kputs("\tAM:i:", out); kputl(am, out); }
 			if (p->type != BWA_TYPE_MATESW && !r->flags) {
 				kputs("\tX0:i:", out); kputl((int)p->c1, out);
-				if ((int)p->c1 <= max_top2) { kputs("\tX1:i:", out); kputl((int)p->c2, out); }
+				if ((int)p->c1 <= max_top2 && r->cert != ALN_METH_CERT_SATURATED) { kputs("\tX1:i:", out); kputl((int)p->c2, out); }
 			}
 			if (r->yq >= 0) { kputs("\tYQ:i:", out); kputl(r->yq, out); }
 			if (p->md) { kputs("\tMD:Z:", out); kputs(p->md, out); }
-			if (p->n_multi) {
+			if (p->n_multi && !partial_xa(r)) {
 				kputs("\tXA:Z:", out);
 				for (int i = 0; i < p->n_multi; ++i) {
 					bwt_multi1_t *q = p->multi + i;
