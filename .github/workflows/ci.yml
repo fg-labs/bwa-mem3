@@ -1279,6 +1279,40 @@ jobs:
           fi
           ./pwrite_all_status_test
 
+      - name: Remaining standalone regressions from make test
+        # Standalone binaries in the Makefile's STANDALONE_TESTS that `make
+        # test` runs but no workflow did:
+        #   - bandedswa_negative_h0_test: an 8-bit banded-SW lane with a
+        #     negative seed score (--meth) scores the same alone as in any
+        #     SIMD group. Built -march=native like the other kernel tests, so
+        #     it runs where it was built.
+        #   - kt_for_pool_test: kt_for() reuses one persistent worker pool,
+        #     so per-worker scratch stays with the thread that allocated it.
+        #   - bam_rec_scratch_test: BamRecScratch::grow() growth contract.
+        #   - detect_sa_compx_test: the SA-rate tag reader, including a forked
+        #     child that must exit(EXIT_FAILURE) on a failed tail read.
+        #   - nst_nt4_decode_test: nt4 re-encoding of signed-char input.
+        #   - srtgg_grow_multi_test: the srtgg seed-order buffer grows to fit
+        #     in one resize. Fully meaningful only under ASan, which the
+        #     rebuild-variants job's short-read ASan step also runs it under.
+        # Most link libbwa.a, so arch/CXX/USE_MIMALLOC carry the row's values
+        # for the build-flags stamp reason given at bns_zero_calloc_test.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then row_arch="$MATRIX_BASELINE_ARCH"; else row_arch="$MATRIX_ARCH_FLAG"; fi
+          make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" bandedswa_negative_h0_test kt_for_pool_test \
+            bam_rec_scratch_test detect_sa_compx_test nst_nt4_decode_test srtgg_grow_multi_test \
+            arch="$row_arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          ./bandedswa_negative_h0_test
+          ./kt_for_pool_test
+          ./bam_rec_scratch_test
+          ./detect_sa_compx_test
+          ./nst_nt4_decode_test
+          ./srtgg_grow_multi_test
+
       - name: Run integration tests
         if: matrix.run_integration == true
         env:
@@ -2618,6 +2652,12 @@ jobs:
           make ASAN=1 arch=avx2 \
             CXX=clang++-19 cli_arg_safety_test
           ./cli_arg_safety_test
+          # The srtgg growth regression writes past the grown buffer only when
+          # the growth loop regresses, and a plain build can survive that write,
+          # so run it against the same asan libbwa.a too.
+          make ASAN=1 arch=avx2 \
+            CXX=clang++-19 srtgg_grow_multi_test
+          ./srtgg_grow_multi_test
           # The bwtSeed parity test checks output only, and a seeding walk that
           # reads one base past the end of its read changes no output (a walk
           # from there cannot step), so only asan sees the drivers' read-end
@@ -3118,6 +3158,8 @@ jobs:
             fast_reader_selftest bseq_read_pe_oob_test bseq_read_comment_copy_test \
             bseq_read_truncated_gzip_test fr_fastq_diff_test x86_soa_pack_test \
             kopen_pipe_status_test cli_arg_safety_test pwrite_all_status_test index_load_timing_test \
+            bandedswa_negative_h0_test kt_for_pool_test bam_rec_scratch_test detect_sa_compx_test \
+            nst_nt4_decode_test srtgg_grow_multi_test \
             rescue-prune-eq rescue-band-harness rescue-band-kernel-eq \
             arch="$row_arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
           make -C test header_insert_test CXX="$CXX"
@@ -3151,7 +3193,7 @@ jobs:
           make -j"$(nproc)" arch=avx2 CXX=clang++-19 USE_MIMALLOC=1 TESTING_BUILD=1
           make clean
           make -j"$(nproc)" arch=avx2 CXX=clang++-19 ASAN=1
-          make ASAN=1 arch=avx2 CXX=clang++-19 cli_arg_safety_test
+          make ASAN=1 arch=avx2 CXX=clang++-19 cli_arg_safety_test srtgg_grow_multi_test
           make -j"$(nproc)" ASAN=1 arch=avx2 CXX=clang++-19 test-binaries
           CXXFLAGS="-std=c++11 -O1 -g -fopenmp -mavx2 -fsanitize=address -fno-omit-frame-pointer" \
           LDFLAGS="-fsanitize=address" \
