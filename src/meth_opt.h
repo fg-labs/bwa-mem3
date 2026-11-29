@@ -37,9 +37,9 @@ enum mem_meth_scoring { MEM_METH_SCORING_COLLAPSED = 0, MEM_METH_SCORING_GENOMIC
  *                     mirror cell (read C x reference T on the C->T strand, read G x reference A
  *                     on the G->A strand) freed as a conversion, at the same penalties: the
  *                     alignments found are repriced on their genomic gap placement (see
- *                     mem_meth_blind_rescore; aln takes each locus at its scoring alignment's
- *                     cost less one mismatch penalty per mirror mismatch, which is exact for
- *                     an ungapped locus). Under genomic scoring a
+ *                     mem_meth_blind_rescore; aln takes each locus at its cheapest row with
+ *                     the mirror cell free among the rows its search scored there, see
+ *                     aln/aln_meth.h). Under genomic scoring a
  *                     retained (methylated) C otherwise makes a short read look unique, so a MAPQ
  *                     filter selects methylated molecules and inflates CpG methylation. Placement,
  *                     CIGAR and the other tags stay the scoring model's. Resolved by
