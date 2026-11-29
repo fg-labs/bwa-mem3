@@ -674,20 +674,23 @@ mismatch, among the rows the search scored there; the row `collapsed` keeps amon
 row the `-n` (or seed `-k`) limit dropped only for its mirror mismatches (with the mirror cell
 free it is within the limit, as under `collapsed`; under `--known-snvs`, also such a row of the
 ALT-window search, [#820](https://github.com/fg-labs/bwa-mem3/pull/820)), and a locus that is then cheaper than the
-primary gives a cap of 0. Paired-end ends take the MAPQ of the stock pairing `collapsed` makes:
-on its mirror-free strata (best cost plus `-M`, or no cut under `-N`), including loci only those
-strata keep. The shadow's `--max-occ` gate uses its own counts, independently of genomic counts
-([#821](https://github.com/fg-labs/bwa-mem3/pull/821)).
+primary gives a cap of 0. Paired-end ends take the MAPQ `collapsed` gives them after its stock
+pairing and its mate rescue. The pairing runs on its mirror-free strata (best cost plus `-M`, or
+no cut under `-N`), including loci only those strata keep. The shadow's `--max-occ` gate uses its
+own counts, independently of genomic counts ([#821](https://github.com/fg-labs/bwa-mem3/pull/821)).
 Each end starts at the main hit `collapsed` draws, with `collapsed`'s single-end MAPQ and the
 insert size it infers from those selections ([#822](https://github.com/fg-labs/bwa-mem3/pull/822)).
-An end that pairing places elsewhere gets 0, and a rescued mate its anchor's cap
-(and at most that pairing's MAPQ there when it pairs the ends properly; `collapsed`'s own mate
-rescue is not rerun). If either end's mirror-free strata are unknown (its mirror table exceeded
-its budget), both ends' caps are 0. An
-end with more than `--max-occ` such loci is not paired, as under `collapsed`, so each end keeps
-`collapsed`'s single-end MAPQ, or gets 0 if that is at another locus. When the counts fit but a
-row the shadow admits has a mirror-free cost too large for the pairing's score field (20 bits),
-both caps are 0.
+The rescue reruns, with `collapsed`'s scoring matrix and insert size, on a pair the pairing leaves
+improper (where stock runs it: without `-s`, among its other conditions), and lowers the anchor's
+MAPQ too. An end that `collapsed` places elsewhere, or leaves unmapped, gets 0. If either end's
+mirror-free strata are unknown (its mirror table exceeded its budget), both ends' caps are 0; a pair
+with an incomplete end is not replayed, so there each end keeps its single-end cap. An end with more
+than `--max-occ` such loci is not paired, as under `collapsed`, but the mate rescue still runs where
+stock runs it (not under `-s`): both ends start it at `collapsed`'s single-end selections, and each
+end is capped at the MAPQ `collapsed` gives it after that rescue (which can lower the anchor's MAPQ
+without moving it), or gets 0 if `collapsed` then places it at another locus. When the counts fit
+but a row the shadow admits has a mirror-free cost too large for the pairing's score field (20
+bits), both caps are 0.
 Selection, pairing and rescue are unchanged; a lowered record keeps its uncapped MAPQ in `YQ:i`,
 and `XT:A`, `X0:i`/`X1:i` and `SM:i`/`AM:i` stay `genomic`'s. Under `--known-snvs`, the `XV:Z`
 twin MAPQ can also change. At an ALT window without a search path, realignment still uses
