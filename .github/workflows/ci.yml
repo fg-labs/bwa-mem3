@@ -1460,6 +1460,9 @@ jobs:
         # -DNDEBUG is stripped (EXTRA_CXXFLAGS/EXTRA_CFLAGS=-DNDEBUG still pass,
         # also through pgo-generate, pgo-use and lto-build). The compiler's
         # predefined macros also pin each kernel tier under a stronger ISA default.
+        # Not an -O level, but checked on the same dry-run lines: an x86 build
+        # puts -falign-functions=64 on the reader, a C++ TU and a per-tier
+        # kernel TU (CODE_ALIGN_FLAGS= removes it), and an arm64 build on none.
         if: matrix.canonical == true
         env:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}

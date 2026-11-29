@@ -664,7 +664,40 @@ endif
 DEFAULT_BUILD_GOAL ?= all
 .DEFAULT_GOAL := $(DEFAULT_BUILD_GOAL)
 
-CXXFLAGS+=	-g -O3 -std=gnu++14 -fpermissive $(ARCH_FLAGS) $(ASAN_FLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(EXTRA_CXXFLAGS) #-Wall ##-xSSE2
+# x86: start the functions the compiler emits for bwa-mem3's own C and C++ TUs
+# on a 64-byte boundary (CXXFLAGS, SRC_CFLAGS and the per-tier kernels'
+# BASE_CXXFLAGS, so the test objects built from those flag sets get it too;
+# libsais and the vendored libraries keep their own flags). The exceptions are
+# the few functions the compiler makes itself (static-initializer, TLS-init and
+# OpenMP reduction thunks), which keep the default.
+#
+# The hot SIMD kernels' loops are sensitive to their phase against 64-byte fetch
+# blocks, and at the default 16-byte function alignment that phase follows link
+# order, so a commit that only grows an unrelated function can move a kernel
+# and change its speed with byte-identical instructions. Measured on a Zen 3
+# host (EPYC 7R13, AVX2 tier, clang 19.1.7, hg38, 5M-pair WGS slice, -t 16): a
+# change confined to the seeding code moved the AVX2 mate-rescue kernel from a
+# 64-byte-aligned start to 32 mod 64, and mate rescue took 7% more time (0.6%
+# more whole-run CPU); with this flag on both builds the difference was gone.
+# With the flag a function's address still moves when earlier code grows, but
+# only in 64-byte steps, so its phase within a 64-byte block stays the same.
+# The flag covers every function, not only the kernel TUs, because the hot
+# non-kernel functions (seeding, chaining, SAM formatting) shift with link
+# order the same way. Code placement only: the instructions are unchanged.
+# arm64 keeps the default alignment.
+#
+# The flag against no flag was A/B'd on the same host on each x86 tier (Zen 4
+# AVX-512BW and forced AVX2, Sapphire Rapids AVX-512BW, Zen 3 AVX2; clang
+# 19.1.7, hg38 5M-read WGS runs): whole-run CPU moved by less than 0.4% on Zen
+# 4 and Sapphire Rapids, about the size of the identical-binary A/A, and on Zen
+# 3 three runs disagreed (-0.6% to +0.7% paired-end; one --meth run +1.5%).
+#
+# `make CODE_ALIGN_FLAGS=` builds with the compiler's default alignment. A
+# command-line CXXFLAGS replaces the flag for the non-kernel C++ TUs, as it
+# does their -O3.
+CODE_ALIGN_FLAGS := $(if $(IS_ARM),,-falign-functions=64)
+
+CXXFLAGS+=	-g -O3 -std=gnu++14 -fpermissive $(ARCH_FLAGS) $(CODE_ALIGN_FLAGS) $(ASAN_FLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(EXTRA_CXXFLAGS) #-Wall ##-xSSE2
 
 # The C TUs in $(OBJS) (src/fast_reader*.c, src/fr_fastq.c: the FASTQ reader)
 # get the C++ TUs' -g -O3 and $(ARCH_FLAGS). Outside sanitizer builds nothing
@@ -679,11 +712,11 @@ CXXFLAGS+=	-g -O3 -std=gnu++14 -fpermissive $(ARCH_FLAGS) $(ASAN_FLAGS) $(LIBSAI
 # uninstrumented (as it always has), and EXTRA_CXXFLAGS, which carries the PGO
 # and legacy lto-build flags, is C++ only. libsais is not compiled by .c.o and
 # keeps LIBSAIS_CFLAGS.
-SRC_CFLAGS = -g -O3 $(ARCH_FLAGS) $(ASAN_FLAGS) $(EXTRA_CFLAGS)
+SRC_CFLAGS = -g -O3 $(ARCH_FLAGS) $(CODE_ALIGN_FLAGS) $(ASAN_FLAGS) $(EXTRA_CFLAGS)
 
 # CXXFLAGS used for per-tier kernel TU compilation. Must NOT contain any
 # -m... ISA flag — each per-tier rule appends the right one.
-BASE_CXXFLAGS = -g -O3 -std=gnu++14 -fpermissive $(ASAN_FLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(EXTRA_CXXFLAGS)
+BASE_CXXFLAGS = -g -O3 -std=gnu++14 -fpermissive $(CODE_ALIGN_FLAGS) $(ASAN_FLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(EXTRA_CXXFLAGS)
 
 # Header-dependency generation. Every compile emits a sidecar .d listing the
 # headers that TU actually included, which is `-include`d at the bottom of this
