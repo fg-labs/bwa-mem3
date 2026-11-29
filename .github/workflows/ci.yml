@@ -1295,6 +1295,9 @@ jobs:
         #   - srtgg_grow_multi_test: the srtgg seed-order buffer grows to fit
         #     in one resize. Fully meaningful only under ASan, which the
         #     rebuild-variants job's short-read ASan step also runs it under.
+        #   - meth_restore_order_test: inconsistent meth index metadata is
+        #     refused before any reference-sized allocation. It interposes
+        #     calloc and forks bounded children that must exit 1.
         # Most link libbwa.a, so arch/CXX/USE_MIMALLOC carry the row's values
         # for the build-flags stamp reason given at bns_zero_calloc_test.
         env:
@@ -1305,6 +1308,7 @@ jobs:
           if [ "$MATRIX_ARCH_FLAG" = "" ]; then row_arch="$MATRIX_BASELINE_ARCH"; else row_arch="$MATRIX_ARCH_FLAG"; fi
           make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" bandedswa_negative_h0_test kt_for_pool_test \
             bam_rec_scratch_test detect_sa_compx_test nst_nt4_decode_test srtgg_grow_multi_test \
+            meth_restore_order_test \
             arch="$row_arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
           ./bandedswa_negative_h0_test
           ./kt_for_pool_test
@@ -1312,6 +1316,7 @@ jobs:
           ./detect_sa_compx_test
           ./nst_nt4_decode_test
           ./srtgg_grow_multi_test
+          ./meth_restore_order_test
 
       - name: Run integration tests
         if: matrix.run_integration == true
@@ -3159,7 +3164,7 @@ jobs:
             bseq_read_truncated_gzip_test fr_fastq_diff_test x86_soa_pack_test \
             kopen_pipe_status_test cli_arg_safety_test pwrite_all_status_test index_load_timing_test \
             bandedswa_negative_h0_test kt_for_pool_test bam_rec_scratch_test detect_sa_compx_test \
-            nst_nt4_decode_test srtgg_grow_multi_test \
+            nst_nt4_decode_test srtgg_grow_multi_test meth_restore_order_test \
             rescue-prune-eq rescue-band-harness rescue-band-kernel-eq \
             arch="$row_arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
           make -C test header_insert_test CXX="$CXX"
