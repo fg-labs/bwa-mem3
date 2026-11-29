@@ -194,10 +194,21 @@ comes out too high.
   seed's `-k`) dropped only for its mirror mismatches counts too, since with the mirror
   cell free it is within the limit, as under `collapsed`; under `--known-snvs` that
   includes such a row of the ALT-window search, which can be the only search to reach a
-  placement with a site's ALT ([#820](https://github.com/fg-labs/bwa-mem3/pull/820)). Accepted
-  mirror-row CIGAR bytes count cumulatively toward a 64 MiB budget, including rows later
-  replaced at the same locus. Exceeding that budget makes the strata unknown and the cap 0.
-  Placement, CIGAR, `NM`,
+  placement with a site's ALT ([#820](https://github.com/fg-labs/bwa-mem3/pull/820)).
+  Accepted mirror-row CIGAR bytes count cumulatively toward a 64 MiB budget, including
+  rows later replaced at the same locus. Exceeding that budget makes the strata unknown
+  and the cap 0. So are they when `aln`'s stock search cuts may leave them different
+  from a mirror-free run's while a row that could still enter them (at most the
+  mirror-free best plus `-M`) is unresolved: the search applies a difference ceiling
+  below the strata's own top-2 ceiling (the fewest mirror-free differences at the
+  mirror-free best, plus one, at most `-n`), or a `-R` stop ends the search but not a
+  mirror-free run ([#785](https://github.com/fg-labs/bwa-mem3/pull/785)). Once the next
+  score the search would expand is past the mirror-free best plus `-M`, no such row is
+  left. Where a mirror-free run's `-R` stop ends it but the search goes on, the strata
+  are taken from the rows the search had scored at that stop, which are the mirror-free
+  run's; if the search is then left incomplete (lookup budget, `-m`), they are unknown.
+  In a pair, an end with unknown strata gives both ends a cap of 0, even where the pair
+  has an incomplete end. Placement, CIGAR, `NM`,
   `MD`, `XA`, the Bismark tags, pairing and mate rescue are unchanged, so the record
   is `genomic`'s in every field but MAPQ and, under `--known-snvs`, the `XV:Z`
   twin MAPQ. A record whose MAPQ the cap lowered carries the uncapped MAPQ in
@@ -220,8 +231,8 @@ the main hit `collapsed` draws among its mirror-free best loci (the same draw, w
 read's seed), at `collapsed`'s single-end MAPQ. The insert size is the one `collapsed`
 infers from those single-end selections, batch by batch. An end placed where that
 pairing places it is capped at the MAPQ that pairing gives it, any other end at 0. If either
-end's mirror-free strata are unknown (a partial mirror table), both caps are 0 (for a pair with no
-incomplete end; see below). An end with more than `--max-occ` mirror-free loci is not paired, as
+end's mirror-free strata are unknown (a partial mirror table, or strata the cuts may have pruned),
+both caps are 0, also for a pair with an incomplete end (see below). An end with more than `--max-occ` mirror-free loci is not paired, as
 under `collapsed`: both ends stay at their `collapsed` single-end selections. If the counts fit but
 a row the shadow admits has a mirror-free cost too large for the pairing's score field (20 bits),
 both caps are 0. An end the `genomic` search leaves unmapped, but whose rows `-n` (or `-k`) dropped
