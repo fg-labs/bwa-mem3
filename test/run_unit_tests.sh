@@ -355,11 +355,11 @@ else
 fi
 
 # --- sa_resolve_parity_test ------------------------------------------------
-# The pipelined compressed-SA resolver (get_sa_entries_prefetch / call_one_step)
-# vs a scalar LF walk computed straight from the checkpoint blocks, over every
-# SA row of the fixture plus strided multi-occurrence intervals; gates the
-# branchless symbol select (NEON and x86 arms) and the NEON occurrence popcount
-# in call_one_step.
+# The pipelined compressed-SA resolver (get_sa_entries_prefetch, whose lanes
+# take call_one_step's LF step, sa_lf_step_one) vs a scalar LF walk computed
+# straight from the checkpoint blocks, over every SA row of the fixture plus
+# strided multi-occurrence intervals; gates the branchless symbol select (NEON
+# and x86 arms) and the NEON occurrence popcount in that step.
 if OUT="$(cd "$HERE" && env -u BWA3_SA_LANES ./sa_resolve_parity_test "$FIXTURES/phix.fa" 2>&1)"; then
     if echo "$OUT" | grep -q "SA resolve PARITY PASS"; then
         ok "sa_resolve_parity_test"

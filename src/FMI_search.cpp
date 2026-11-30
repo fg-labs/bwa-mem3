@@ -2471,8 +2471,7 @@ void FMI_search::ls_advance_forward_step(BatchSlot *s, const uint8_t *enc_qdb,
 }
 
 // Prefetch what the next call_one_step on row p reads: the SA sample lines
-// for a sampled row, else the row's checkpoint block (the same selection as
-// get_sa_entries_prefetch's prefetch_row). A hint only.
+// for a sampled row, else the row's checkpoint block. A hint only.
 template <bool PL>
 inline void FMI_search::ls_prefetch_sa_row(int64_t p) const
 {
@@ -4411,8 +4410,9 @@ void FMI_search::get_sa_entries_t(SMEM *smemArray, int64_t *coordArray, int32_t 
     }
 }
 
-/* call_one_step's LF step: false at the sentinel row, else sp <- LF(sp). The default layout's
- * is branch-free on the base (below), unlike the walk's plane-at-a-time test. */
+/* The LF step of call_one_step and of get_sa_entries_prefetch's lanes: false at the sentinel
+ * row, else sp <- LF(sp). The default layout's is branch-free on the base (below), unlike the
+ * walk's plane-at-a-time test. */
 template <bool PL>
 __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_one(int64_t &sp) const
 {
@@ -4522,12 +4522,14 @@ int64_t FMI_search::call_one_step(int64_t pos, int64_t &sa_entry, int64_t &offse
 /* Lane count of the pipelined compressed-SA resolver (get_sa_entries_prefetch);
  * see the BWA3_SA_LANES note there. The count only sets how many
  * checkpoint-block and SA-sample fetches are in flight; results are stored by
- * position and are byte-identical at every width.
+ * slot and are byte-identical at every width.
  *
  * x86_64: 40. A 20-vs-40 A/B on a 5M-pair WGS slice (3 interleaved reps, user
  * CPU) measured -0.30% on AMD Zen3 (every rep faster) and no change on Intel
  * Sapphire Rapids. x86_64 has not been re-swept since call_one_step began
- * deferring the sampled-row read (below).
+ * deferring the sampled-row read (below), nor since x86 moved to the refilling
+ * lane schedule (BWA3_SA_LANE_REFILL), which does not use call_one_step; 40
+ * was tuned for the earlier schedule.
  *
  * Elsewhere: 48. Since call_one_step defers a sampled row's SA read to the
  * lane's next visit (prefetched), each visit keeps one more fetch in flight
@@ -4547,7 +4549,24 @@ int64_t FMI_search::call_one_step(int64_t pos, int64_t &sa_entry, int64_t &offse
 #define SA_RESOLVE_LANES_DEFAULT 48
 #endif
 #define SA_RESOLVE_LANES_MAX 64
-/* The resolver's lane arrays (working_set/map_pos/offset) are sized to
+/* The resolver's lane schedule. 1: a walk that reaches a sampled row leaves
+ * its lane at once (its sample read waits in a prefetched queue) and the
+ * lane takes the next row; a lane with no row left is retired. 0: a walk
+ * keeps its lane for one more visit to read the prefetched sample, and an
+ * idle lane stays in the loop until the last walk ends. Results are stored
+ * by slot, so both are byte-identical. Default 1 on x86_64 and 0 elsewhere
+ * (the same architecture test as SA_RESOLVE_LANES_DEFAULT above). The default
+ * is a per-architecture choice that still needs a same-host A/B on each
+ * shipped x86_64 tier and on NEON (whole-aligner CPU on an hg38 WGS slice);
+ * build with -DBWA3_SA_LANE_REFILL=0 or =1 to compare the two schedules. */
+#ifndef BWA3_SA_LANE_REFILL
+#if defined(__x86_64__) || defined(_M_X64)
+#define BWA3_SA_LANE_REFILL 1
+#else
+#define BWA3_SA_LANE_REFILL 0
+#endif
+#endif
+/* The resolver's lane arrays (lane_sp/lane_off/lane_dst) are sized to
  * SA_RESOLVE_LANES_MAX and indexed by sa_batch_size, which is clamped into
  * [1, SA_RESOLVE_LANES_MAX] for env overrides but defaults to
  * SA_RESOLVE_LANES_DEFAULT unclamped -- guard the default against silently
@@ -4682,6 +4701,10 @@ static inline int64_t ks_dedup_reprobe_positions(void) { return ks_dedup_cfg().r
  * shipped extension-DP dedup, "#415"), not read_memo's cross-chunk A/B:
  *
  *   overhead_ns = dedup bookkeeping (build the (k,s) table + the scatter memcpy)
+ *                 The two timers span the whole staging loop and the whole copy
+ *                 pass, so they also hold work the dedup-off path does too (the
+ *                 inside-the-SMEM-before test and its copies); that biases the
+ *                 estimate toward OFF, a cost to speed only, never to output.
  *   c_pos       = resolve_kernel_ns / distinct_positions  (measured per-position
  *                 LF-walk cost on THIS host/index/tier)
  *   benefit_ns  = dup_positions * c_pos   (the walks we skipped)
@@ -4841,12 +4864,16 @@ struct KsDedupTable {
 /* Stats: distinct-vs-total resolved POSITIONS (weighted by min(s,max_occ)),
  * summed across threads, printed once at exit. These count coordinates: an SMEM
  * whose coordinate comes from its SA tag (trust_s1_tag) counts as a distinct
- * position although nothing is walked for it. The AUTO controller's inputs
+ * position, every time, although nothing is walked for it. The AUTO controller's inputs
  * (ks_distinct_positions, ks_dup_positions) count LF walks instead, so the two
  * differ when tags are trusted; "saved" here is the share of coordinates that
- * dedup copies, not of LF walks. */
+ * the dedup staging pass copies from another SMEM's slots (a (k,s) duplicate,
+ * or an SMEM that lies inside the one before it), not of LF walks. table_pos
+ * counts the coordinates copied from a (k,s) duplicate alone, so a test can tell
+ * table hits from copies of the SMEM before. */
 static std::atomic<uint64_t> g_ksdedup_total_pos{0};
 static std::atomic<uint64_t> g_ksdedup_distinct_pos{0};
+static std::atomic<uint64_t> g_ksdedup_table_pos{0};
 
 /* Test/observability hook (declared in FMI_search.h): read the process-global
  * (k,s)-dedup position counters. They only accumulate while BWA3_KS_DEDUP_STATS
@@ -4863,9 +4890,10 @@ static struct KsDedupStatsDumper {
         if (!ks_dedup_stats_on()) return;
         uint64_t t = g_ksdedup_total_pos.load(), d = g_ksdedup_distinct_pos.load();
         fprintf(stderr,
-            "[ks-dedup-stats] total_pos=%llu distinct_pos=%llu saved=%.4f\n",
+            "[ks-dedup-stats] total_pos=%llu distinct_pos=%llu saved=%.4f table_pos=%llu\n",
             (unsigned long long)t, (unsigned long long)d,
-            t ? 1.0 - (double)d / (double)t : 0.0);
+            t ? 1.0 - (double)d / (double)t : 0.0,
+            (unsigned long long)g_ksdedup_table_pos.load());
     }
 } g_ksdedup_stats_dumper;
 
@@ -4944,84 +4972,101 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
     double  ks_stage_ns = 0.0, ks_kernel_ns = 0.0, ks_scatter_ns = 0.0;
     int64_t ks_dup_positions = 0, ks_distinct_positions = 0;
 
-    /* Copy jobs recorded during the dedup staging pass: after the resolve
-     * pipeline fills every REP slot-run, each (dup_base, rep_base, n) is a
-     * memcpy that reproduces the duplicate interval's coordinates byte-for-byte.
+    /* Copy jobs recorded during staging: after the resolve pipeline fills
+     * every walked slot-run, each (dst base, src base, n) is a memcpy that
+     * reproduces an SMEM's coordinates byte-for-byte from slots that hold the
+     * same rows. The jobs run in the order recorded, and a job's source is
+     * always an earlier SMEM's slots, so a source that is itself a copy has
+     * been filled by then. Two kinds: a (k,s) duplicate copies its
+     * representative's slot-run (dedup staging), and an SMEM whose rows lie
+     * inside the SMEM before it copies that part of its slot-run (both staging
+     * passes; see sa_in_prev below).
      * Thread-local + grow-only to avoid per-chunk allocation. */
-    static thread_local std::vector<int64_t> ks_dup_base, ks_rep_base, ks_dup_cnt;
+    static thread_local std::vector<int64_t> copy_dst, copy_src, copy_cnt;
     static thread_local KsDedupTable ks_tab;
-    /* Maps each staged pos_ar entry -> its destination coordArray slot. When
-     * every SMEM is staged (the plain path with SA tags not trusted), staging
-     * index == coordArray slot (1:1). The dedup path skips duplicate intervals
-     * and, with SA tags trusted (use_tag below), both paths skip tagged SMEMs,
-     * so pos_ar compacts and the two diverge: a staged position must land in
-     * its OWN slot (a rep's slot-run base + k), not in the compacted pos_ar
-     * index. The pipeline reads this to place each result. (Sized to mem_lim
-     * like pos_ar; only used when dedup is on or SA tags are trusted.) */
+    /* Maps each staged pos_ar entry -> its destination coordArray slot. Staging
+     * skips the SMEMs that need no walk (a tagged SMEM, a (k,s) duplicate, an
+     * SMEM inside the one before it), so pos_ar is compacted and a staged
+     * position must land in its OWN slot (its SMEM's slot-run base + its index
+     * in the run), not at its pos_ar index. The pipeline reads this to place
+     * each result. (Sized to mem_lim like pos_ar.) */
     static thread_local std::vector<int64_t> ks_dst;
     /* A unique match whose text position the seeding path already resolved
      * (ls_s1_sa_tag, FMI_search.cpp's lockstep SMEM driver) gets its one
-     * coordinate written here, at staging, and no LF walk. Only a caller whose
+     * coordinate written here, at staging, and no LF walk. It is never a
+     * (k,s) representative or duplicate, but it can be the SMEM before the
+     * next one (prev_* below), so an SMEM whose row lies inside it copies the
+     * tag's coordinate. Only a caller whose
      * SMEMs all come from bwa-mem3's own seeding (which leaves info 0 on every
      * SMEM it does not tag) passes trust_s1_tag; the fmi_seed_sa_prefetch
      * facade takes SMEMs from external code and does not.
      * CONTRACT: trusting the tag is only correct if every SMEM producer on the
      * seeding path leaves info 0 on an SMEM it does not tag. Nothing checks it
      * here (a stale bit 63 on an s == 1 SMEM would be written as a wrong
-     * coordinate), so a new or changed producer must zero info. The SMEM parity
+     * coordinate, and copied to a following SMEM of the same row), so a new or
+     * changed producer must zero info. The SMEM parity
      * tests check info == 0 on the untagged output of every producer
      * (getSMEMsOnePosOneThread and its lockstep driver, and both
      * bwtSeedStrategyAllPosOneThread drivers). The tag holds the
      * exact SA value, so it is used only at drop_sentinel_offset 0: under
      * --compat=bwa-mem2 a walk that reaches the sentinel row reports 0, and
      * how far a walk goes before it meets a sampled row is not bounded (the SA
-     * is sampled by row). Skipping SMEMs breaks the plain path's staging index
-     * == coordArray slot identity, so with the tag trusted every staged
-     * position records its slot in ks_dst, as the dedup path does. */
+     * is sampled by row). */
     const bool use_tag = trust_s1_tag && drop_sentinel_offset == 0;
-    const bool remap = dedup || use_tag;
     /* Grow-only (like the pos_ar scratch): only indices [0, id) are written
      * before they are read, so a plain resize every call would re-zero the tail
      * and thrash the allocator for no benefit. Keep the high-water capacity. */
-    if (remap && ks_dst.size() < (size_t)mem_lim) ks_dst.resize((size_t)mem_lim);
+    if (ks_dst.size() < (size_t)mem_lim) ks_dst.resize((size_t)mem_lim);
+    copy_dst.clear(); copy_src.clear(); copy_cnt.clear();
+
+    /* An SMEM whose rows all lie inside the rows of the SMEM staged just
+     * before it needs no walk: the SA value of a row does not depend on which
+     * SMEM asks for it, and the earlier SMEM's slot-run holds the values of
+     * rows prev_k .. prev_k + prev_w - 1 in order when it is unstrided
+     * (s <= max_occ), so this SMEM's coordinates are that run from offset
+     * k - prev_k. It happens when two matches of a read start at the same read
+     * base: the longer one's row interval lies inside the shorter one's, and
+     * the per-read (m, n) sort puts the shorter one right before it. An SMEM
+     * equal to the one before it is the same case. Only the row intervals are
+     * tested, so nothing here relies on that order: any SMEM that passes the
+     * test is copied correctly. prev_* describe the last SMEM that was not
+     * itself copied this way (one that was lies inside it, so whatever lies
+     * inside that one lies inside it too); prev_w < 0 while there is none, or
+     * while it is strided (its slots then skip rows). */
+    int64_t prev_k = 0, prev_w = -1, prev_base = 0;
+    auto sa_in_prev = [&](const SMEM &m) -> bool {
+        return (m.s <= max_occ) & (m.k >= prev_k) & (m.k + m.s <= prev_k + prev_w);
+    };
 
     if (!dedup) {
         for(int i = 0; i < count; i++)
         {
-            int32_t c = 0;
             SMEM smem = smemArray[i];
             if (smem.s < 0) smem.s = 0;   // clamp negative/empty interval (see mem_lim loop)
-            if (use_tag) {
-                if (ls_s1_tagged(smem)) {
-                    coordArray[totalCoordCount] = ls_s1_sa_coord(smem);
-                    *coordCountArray += 1;
-                    totalCoordCount += 1;
-                    continue;
-                }
-                int64_t hi = smem.k + smem.s;
-                int64_t step = (smem.s > max_occ) ? smem.s / max_occ : 1;
-                for(int64_t j = smem.k; (j < hi) && (c < max_occ); j+=step, c++)
-                {
-                    ks_dst[id] = totalCoordCount + c;
-                    pos_ar[id++] = j;
-                }
-                *coordCountArray += c;
-                totalCoordCount += c;
+            const int64_t run_base = totalCoordCount;
+            if (use_tag && ls_s1_tagged(smem)) {
+                coordArray[run_base] = ls_s1_sa_coord(smem);
+                *coordCountArray += 1;
+                totalCoordCount += 1;
+                prev_k = smem.k; prev_w = 1; prev_base = run_base;
                 continue;
             }
-            int64_t hi = smem.k + smem.s;
-            int64_t step = (smem.s > max_occ) ? smem.s / max_occ : 1;
-            int64_t j;
-            for(j = smem.k; (j < hi) && (c < max_occ); j+=step, c++)
-            {
-                int64_t pos = j;
-                 pos_ar[id++]  = pos;
-                // map_ar[k] == k (== id here), so the staging index is stored
-                // implicitly; map_pos below reads the index directly.
-                // int64_t sa_entry = get_sa_entry_compressed(pos, tid);
-                // coordArray[totalCoordCount + c] = sa_entry;
+            const int32_t c = (smem.s > max_occ) ? max_occ : (int32_t)smem.s;
+            if (sa_in_prev(smem)) {
+                copy_dst.push_back(run_base);
+                copy_src.push_back(prev_base + (smem.k - prev_k));
+                copy_cnt.push_back(c);
+            } else {
+                int64_t hi = smem.k + smem.s;
+                int64_t step = (smem.s > max_occ) ? smem.s / max_occ : 1;
+                int32_t cc = 0;
+                for(int64_t j = smem.k; (j < hi) && (cc < max_occ); j+=step, cc++)
+                {
+                    ks_dst[id] = run_base + cc;
+                    pos_ar[id++] = j;
+                }
+                prev_k = smem.k; prev_w = (smem.s > max_occ) ? -1 : c; prev_base = run_base;
             }
-            //coordCountArray[i] = c;
             *coordCountArray += c;
             totalCoordCount += c;
         }
@@ -5034,16 +5079,30 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
          * after resolution, replicates the rep's slot-run into this SMEM's. */
         if (ks_measure) ks_t_stage0 = std::chrono::steady_clock::now();
         ks_tab.reset(count);
-        ks_dup_base.clear(); ks_rep_base.clear(); ks_dup_cnt.clear();
         uint64_t stat_total = 0, stat_distinct = 0, stat_dup_walk = 0;
         for(int i = 0; i < count; i++)
         {
             SMEM smem = smemArray[i];
             if (smem.s < 0) smem.s = 0;   // clamp negative/empty interval (see mem_lim loop)
-            /* A tagged SMEM (see use_tag) keeps its rep/duplicate role: a rep
-             * has its coordinate written here instead of staged, and a
-             * duplicate copies its rep's slot as any duplicate does. */
-            const bool tagged = use_tag && ls_s1_tagged(smem);
+            const int64_t run_base = totalCoordCount;
+            /* A tagged SMEM (see use_tag) has its coordinate written here,
+             * as on the plain path, and stays out of the (k, s) table: it
+             * has no walk for a duplicate to skip, so a table entry for it
+             * would only cost the insert, or the probe and a copy job (it can
+             * still be the SMEM a following one copies from, see sa_in_prev). Its
+             * tag is SA[k], the value a walk of k returns, so an untagged
+             * SMEM of the same (k, 1) gets the same coordinate whether it
+             * copies a tagged SMEM's slot (as it did while tagged SMEMs were
+             * in the table) or is walked as the first of its (k, s). */
+            if (use_tag && ls_s1_tagged(smem)) {
+                coordArray[run_base] = ls_s1_sa_coord(smem);
+                *coordCountArray += 1;
+                totalCoordCount  += 1;
+                stat_total       += 1;
+                stat_distinct    += 1;
+                prev_k = smem.k; prev_w = 1; prev_base = run_base;
+                continue;
+            }
             int64_t hi = smem.k + smem.s;
             int64_t step = (smem.s > max_occ) ? smem.s / max_occ : 1;
             /* c is min(s, max_occ) -- the slot-run width. Compute it up front
@@ -5053,7 +5112,20 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
              * -- the scatter memcpy length can never be negative (the retained
              * internal defense against a wrapped size_t). */
             int32_t c = (smem.s > max_occ) ? max_occ : (int32_t)smem.s;
-            const int64_t run_base = totalCoordCount;
+
+            /* Inside the SMEM before it: a copy of part of that SMEM's
+             * slot-run, with no table probe. It is not entered in the table,
+             * so it is nobody's rep; a later SMEM of its (k,s) is staged (or
+             * copied from its own predecessor) as if this one were absent. */
+            if (sa_in_prev(smem)) {
+                copy_dst.push_back(run_base);
+                copy_src.push_back(prev_base + (smem.k - prev_k));
+                copy_cnt.push_back(c);
+                *coordCountArray += c;
+                totalCoordCount  += c;
+                stat_total       += (uint64_t)c;
+                continue;
+            }
 
             int64_t rep = ks_tab.find_or_insert(smem.k, smem.s, run_base);
             if (rep < 0) {
@@ -5061,23 +5133,20 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
                  * coordArray destination (run_base + cc) so the pipeline writes
                  * results into this rep's own slot-run, not the compacted
                  * pos_ar index. */
-                if (tagged) {
-                    coordArray[run_base] = ls_s1_sa_coord(smem);
-                } else {
-                    int32_t cc = 0;
-                    for(int64_t j = smem.k; (j < hi) && (cc < max_occ); j+=step, cc++) {
-                        ks_dst[id] = run_base + cc;
-                        pos_ar[id++] = j;
-                    }
+                int32_t cc = 0;
+                for(int64_t j = smem.k; (j < hi) && (cc < max_occ); j+=step, cc++) {
+                    ks_dst[id] = run_base + cc;
+                    pos_ar[id++] = j;
                 }
                 stat_distinct += (uint64_t)c;
             } else {
                 /* duplicate: no staging; record the memcpy job. */
-                ks_dup_base.push_back(run_base);
-                ks_rep_base.push_back(ks_tab.base[rep]);
-                ks_dup_cnt.push_back(c);
-                if (!tagged) stat_dup_walk += (uint64_t)c;
+                copy_dst.push_back(run_base);
+                copy_src.push_back(ks_tab.base[rep]);
+                copy_cnt.push_back(c);
+                stat_dup_walk += (uint64_t)c;
             }
+            prev_k = smem.k; prev_w = (smem.s > max_occ) ? -1 : c; prev_base = run_base;
             *coordCountArray += c;
             totalCoordCount  += c;
             stat_total       += (uint64_t)c;
@@ -5086,23 +5155,24 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
             ks_stage_ns = std::chrono::duration<double, std::nano>(
                               std::chrono::steady_clock::now() - ks_t_stage0).count();
             /* The controller prices LF walks: the positions walked (id; every
-             * distinct position but a tagged rep's) and the duplicates whose
-             * walk dedup skips (a tagged duplicate has none to skip). Without
-             * tags these are stat_distinct and stat_total - stat_distinct. */
+             * distinct position but a tagged SMEM's) and the duplicates whose
+             * walk dedup skips. An SMEM copied from the one before it is in
+             * neither: it is not walked with dedup off either. */
             ks_distinct_positions = id;
             ks_dup_positions      = (int64_t)stat_dup_walk;
         }
         if (ks_dedup_stats_on()) {
             g_ksdedup_total_pos.fetch_add(stat_total, std::memory_order_relaxed);
             g_ksdedup_distinct_pos.fetch_add(stat_distinct, std::memory_order_relaxed);
+            g_ksdedup_table_pos.fetch_add(stat_dup_walk, std::memory_order_relaxed);
         }
     }
     
     /* Out-param is the resolved-COORDINATE count, not the compacted staging
-     * count. These are equal only when every SMEM is staged (the plain path
-     * with SA tags not trusted). The dedup path stages only reps into pos_ar
-     * (local `id`), and with SA tags trusted both paths skip tagged SMEMs, so
-     * `id` under-counts by the skipped duplicates and tagged SMEMs.
+     * count. These are equal only when every SMEM is staged. The dedup path
+     * stages only reps into pos_ar (local `id`), both paths skip an SMEM that
+     * lies inside the one before it and, with SA tags trusted, tagged SMEMs, so
+     * `id` under-counts by the skipped SMEMs' coordinates.
      * totalCoordCount advances by min(s,max_occ) for every SMEM in both paths,
      * so accumulating it keeps *id_ invariant to dedup and to tags -- the
      * fmi_seed_sa_prefetch facade documents *id as the coordinate count, and
@@ -5111,9 +5181,9 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
     id_ += totalCoordCount;
 
     /* Number of SA rows walked concurrently. Each lane's next checkpoint block
-     * is prefetched when the lane is (re)staged, so the lane count sets how
-     * many block fetches are in flight; it does not affect results, which are
-     * stored by position. BWA3_SA_LANES overrides the default for tuning; out
+     * is prefetched when the lane moves, so the lane count sets how many block
+     * fetches are in flight; it does not affect results, which are stored by
+     * slot. BWA3_SA_LANES overrides the default for tuning; out
      * of range values (below 1 or above SA_RESOLVE_LANES_MAX) are ignored. */
     static const int32_t sa_batch_size = []() {
         int32_t lanes = SA_RESOLVE_LANES_DEFAULT;
@@ -5138,6 +5208,103 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
         }
         return lanes;
     }();
+#if BWA3_SA_LANE_REFILL
+    /* Lane state: the row each lane is walking, the LF steps it has taken, and
+     * the coordArray slot its result goes to. Lanes [0, nact) are walking. */
+    int64_t lane_sp[SA_RESOLVE_LANES_MAX], lane_off[SA_RESOLVE_LANES_MAX], lane_dst[SA_RESOLVE_LANES_MAX];
+
+    /* A walk that reaches a sampled row leaves its lane at once: the row's
+     * sample lines are prefetched and the row waits here, as (slot, sample
+     * index, steps walked), until the queue fills, when the oldest half is
+     * read out (their lines have had SA_PENDING_MAX / 2 queue entries' worth
+     * of work to arrive), or until the walks run out. The lane meanwhile
+     * takes the next row, so every lane is always doing an LF step. A row
+     * staged on a sampled row queues the same way with 0 steps and never
+     * takes a lane. Results are stored by slot, so the order they are read
+     * out in does not matter. */
+    enum { SA_PENDING_MAX = 64 };
+    struct SaPending { int64_t dst, idx, steps; };
+    SaPending pending[SA_PENDING_MAX];
+    int n_pending = 0;
+    /* sa_sample_value's decode, taken on the sample index the queue keeps
+     * (sa_sample_value takes the row); the two must stay in step. */
+    auto sample_at = [&](int64_t idx) -> int64_t {
+        return (sa_hi_at(idx) << 32) + sa_ls_word[idx];
+    };
+    auto queue_sample = [&](int64_t dst, int64_t row, int64_t steps) {
+        const int64_t idx = row >> sa_compx;
+        _mm_prefetch(sa_hi_addr(idx), _MM_HINT_T0);
+        _mm_prefetch(&sa_ls_word[idx], _MM_HINT_T0);
+        if (n_pending == SA_PENDING_MAX) {
+            for (int h = 0; h < SA_PENDING_MAX / 2; h++)
+                coordArray[pending[h].dst] = sample_at(pending[h].idx) + pending[h].steps;
+            memmove(pending, pending + SA_PENDING_MAX / 2, sizeof(SaPending) * (SA_PENDING_MAX / 2));
+            n_pending = SA_PENDING_MAX / 2;
+        }
+        pending[n_pending++] = SaPending{dst, idx, steps};
+    };
+    /* Give lane `a` the next staged row that needs a walk, queueing any
+     * sampled rows met on the way. False once the staged rows run out. */
+    int64_t next = 0;
+    auto admit = [&](int a) -> bool {
+        while (next < id) {
+            const int64_t pos = pos_ar[next];
+            const int64_t dst = ks_dst[next];   // the row's own coordArray slot
+            next++;
+            if ((pos & sa_compx_mask) == 0) {
+                queue_sample(dst, pos, 0);
+            } else {
+                lane_sp[a] = pos;
+                lane_off[a] = 0;
+                lane_dst[a] = dst;
+                _mm_prefetch(cp_line<PL>(pos), _MM_HINT_T0);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (ks_measure) ks_t_kern0 = std::chrono::steady_clock::now();
+    int nact = 0;
+    while (nact < sa_batch_size && admit(nact)) nact++;
+    /* Each pass takes one LF step on every walking lane, whose block was
+     * prefetched when the lane last moved. A lane whose walk ends (a sampled
+     * row or the sentinel) takes the next row; when there is none it is
+     * retired by moving the last lane into its place, and that lane is
+     * stepped in this same pass, so finished lanes are never revisited. */
+    while (nact > 0) {
+        int a = 0;
+        while (a < nact) {
+            int64_t sp = lane_sp[a];
+            bool ended;
+            if (!sa_lf_step_one<PL>(sp)) {
+                // Sentinel ($) row: sa 0 + the steps walked (see call_one_step_walk).
+                coordArray[lane_dst[a]] = drop_sentinel_offset ? 0 : lane_off[a];
+                ended = true;
+            } else {
+                lane_off[a]++;
+                if ((sp & sa_compx_mask) == 0) {
+                    queue_sample(lane_dst[a], sp, lane_off[a]);
+                    ended = true;
+                } else {
+                    lane_sp[a] = sp;
+                    _mm_prefetch(cp_line<PL>(sp), _MM_HINT_T0);
+                    ended = false;
+                }
+            }
+            if (!ended || admit(a)) {
+                a++;
+            } else {
+                nact--;
+                lane_sp[a] = lane_sp[nact];
+                lane_off[a] = lane_off[nact];
+                lane_dst[a] = lane_dst[nact];
+            }
+        }
+    }
+    for (int h = 0; h < n_pending; h++)
+        coordArray[pending[h].dst] = sample_at(pending[h].idx) + pending[h].steps;
+#else
     int64_t working_set[SA_RESOLVE_LANES_MAX], map_pos[SA_RESOLVE_LANES_MAX];
     int64_t offset[SA_RESOLVE_LANES_MAX] = {-1};
 
@@ -5159,7 +5326,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
     {
         int64_t pos =  pos_ar[i];
         working_set[j] = pos;
-        map_pos[j] = remap ? ks_dst[i] : i;   // dedup or a tag remaps to the slot
+        map_pos[j] = ks_dst[i];   // the row's own coordArray slot
         offset[j] = 0;
         
         prefetch_row(pos);
@@ -5191,7 +5358,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
                 {
                     pos = pos_ar[i];
                     working_set[k] = pos;
-                    map_pos[k] = remap ? ks_dst[i] : i;   // dedup or a tag remaps to the slot
+                    map_pos[k] = ks_dst[i];   // the row's own coordArray slot
                     i++;
                     offset[k] = 0;
                     
@@ -5207,22 +5374,30 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
         }
     }
 
+#endif
     if (ks_measure)
         ks_kernel_ns = std::chrono::duration<double, std::nano>(
                            std::chrono::steady_clock::now() - ks_t_kern0).count();
 
-    /* Dedup scatter pass: every REP slot-run is now fully resolved in
-     * coordArray (reps are always staged, so their slots were written by the
-     * pipeline above). Replicate each rep's coordinates into the duplicate
-     * intervals' slot-runs. Byte-identical: the duplicate interval would have
+    /* Scatter pass: every walked slot-run is now fully resolved in coordArray
+     * (and every tagged SMEM's slot was written at staging). Run the copy jobs
+     * in the order staging recorded them: each replicates slots that hold the
+     * destination's own rows, a (k,s) rep's run or part of the preceding
+     * SMEM's. Byte-identical: the destination would have
      * resolved to exactly these coordinates in exactly this order. */
-    if (dedup) {
+    if (!copy_dst.empty()) {
         if (ks_measure) ks_t_scat0 = std::chrono::steady_clock::now();
-        const size_t ndup = ks_dup_base.size();
-        for (size_t d = 0; d < ndup; d++)
-            memcpy(coordArray + ks_dup_base[d],
-                   coordArray + ks_rep_base[d],
-                   (size_t)ks_dup_cnt[d] * sizeof(int64_t));
+        const size_t ndup = copy_dst.size();
+        for (size_t d = 0; d < ndup; d++) {
+            /* An empty SMEM (s == 0) records a zero-length job, and a caller
+             * whose SMEMs are all empty may pass no coordinate buffer: skip
+             * it before forming a pointer (memcpy with a null pointer is
+             * undefined even at length 0). */
+            if (copy_cnt[d] == 0) continue;
+            memcpy(coordArray + copy_dst[d],
+                   coordArray + copy_src[d],
+                   (size_t)copy_cnt[d] * sizeof(int64_t));
+        }
         if (ks_measure)
             ks_scatter_ns = std::chrono::duration<double, std::nano>(
                                 std::chrono::steady_clock::now() - ks_t_scat0).count();

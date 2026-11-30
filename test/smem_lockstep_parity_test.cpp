@@ -508,12 +508,14 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
      * coordinate (still a valid text position, so nothing reads out of range)
      * and is staged twice, after one untagged SMEM of another (k, s), in one
      * call. Three SMEMs reach the dedup path under --ks-dedup on (it needs
-     * count >= 2): the first planted copy is the representative of its (k, s),
-     * whose tag the staging pass writes as its coordinate, and the second is
-     * its duplicate, whose slot the scatter pass copies from the
-     * representative's (FMI_search.cpp, get_sa_entries_prefetch). Under off
-     * the plain path stages all three. Expected, per staging path and sentinel
-     * mode:
+     * count >= 2): a trusted tag is written as the coordinate at staging and
+     * the SMEM stays out of the (k, s) table, so both planted copies hold the
+     * planted coordinate. Untrusted, the first copy is walked and the second,
+     * whose row lies inside the SMEM before it, is copied from the first's
+     * slot under off and on alike, before any table probe (FMI_search.cpp,
+     * get_sa_entries_prefetch, sa_in_prev), so these legs do not reach the
+     * (k, s) table's duplicate path (sa_resolve_parity_test covers that).
+     * Expected, per staging path and sentinel mode:
      *   - trusted at drop 0: both planted slots hold the planted coordinate;
      *   - otherwise: the LF walk, taken from a reference call on the unplanted
      *     SMEM alone (dedup off, untrusted, same drop). At drop 1 a walk that
@@ -525,10 +527,19 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
      *   - the untagged SMEM's slots are its reference walk in every leg.
      * Where an untagged SMEM shares the planted one's (k, s) (the same read
      * bases in another read, left untagged by containment), it is also staged
-     * first, as the twin: under dedup it is the representative, so the planted
-     * duplicate copies the twin's walk whether or not the tag is trusted (the
-     * dedup path keeps a tagged SMEM's duplicate role); under off the plain
-     * path still trusts the planted tag. */
+     * first, as the twin: it is walked, and the planted SMEM after it holds
+     * the planted coordinate whenever the tag is trusted, under dedup too (a
+     * trusted tag is never copied: were it, it would take the twin's walk and
+     * the planted coordinate would be lost). Untrusted, the planted SMEM lies
+     * inside the twin and copies the twin's walk, under off and on alike.
+     * Then the reverse order, {planted, twin}: the twin lies inside the
+     * planted SMEM, so both staging passes copy its coordinate from the
+     * planted SMEM's slot. Trusted at drop 0 that slot holds the planted
+     * coordinate, so the twin must hold it too; with dedup off this is the
+     * plain staging pass's copy made observable (a walk would give the real
+     * coordinate). Otherwise both hold the LF walk. Staged with the real tag
+     * instead, both must hold the twin's own LF walk: a tag copied to a
+     * following SMEM must equal that SMEM's walk. */
     {
         auto ref_walk = [&](const SMEM &x, int drop, int64_t *out) {
             SMEM c = x;
@@ -537,7 +548,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
             fmi->get_sa_entries_prefetch(&c, out, &cnt, 1, 500, 0, id, drop, false);
             return cnt;
         };
-        int64_t planted = 0, n_drop_differs = 0, n_twin = 0;
+        int64_t planted = 0, n_drop_differs = 0, n_twin = 0, n_rev_plain = 0;
         for (int64_t i = 0; i < n; i++) {
             const SMEM &a0 = smems[(size_t)i];
             if (!(a0.s == 1 && s1_tagged(a0))) continue;
@@ -625,7 +636,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                         ks_dedup_configure(mode);
                         fmi->get_sa_entries_prefetch(pair, pc, &pcnt, 2, 500, 0, pid, drop, trust);
                         const bool dedup_on = mode[1] == 'n';
-                        const int64_t pwant = (trust && drop == 0 && !dedup_on) ? fake : walk[drop];
+                        const int64_t pwant = (trust && drop == 0) ? fake : walk[drop];
                         if (pcnt != 2 || pc[0] != walk[drop] || pc[1] != pwant) {
                             fprintf(stderr, "[FAIL] %s: planted tag (rid=%u m=%u n=%u) after an "
                                     "untagged twin (rid=%u, same k and s), dedup %s, drop %d, "
@@ -636,6 +647,34 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                             return false;
                         }
                         n_twin += trust && drop == 0 && dedup_on;
+                        /* The reverse leg: {planted, twin}, then {real tag, twin}. */
+                        SMEM rpair[2] = {a, *twin};
+                        int64_t rc[2] = {-1, -1}, rcnt = 0, rpid = 0;
+                        ks_dedup_configure(mode);
+                        fmi->get_sa_entries_prefetch(rpair, rc, &rcnt, 2, 500, 0, rpid, drop, trust);
+                        if (rcnt != 2 || rc[0] != pwant || rc[1] != pwant) {
+                            fprintf(stderr, "[FAIL] %s: untagged twin (rid=%u, same k and s) after a "
+                                    "planted tag (rid=%u m=%u n=%u), dedup %s, drop %d, trust %d: "
+                                    "got %lld coordinate(s), %lld and %lld, expected %lld in both\n",
+                                    case_name, twin->rid, a.rid, a.m, a.n, mode, drop, (int)trust,
+                                    (long long)rcnt, (long long)rc[0], (long long)rc[1],
+                                    (long long)pwant);
+                            return false;
+                        }
+                        SMEM tpair[2] = {a0, *twin};
+                        int64_t tc[2] = {-1, -1}, tcnt = 0, tpid = 0;
+                        ks_dedup_configure(mode);
+                        fmi->get_sa_entries_prefetch(tpair, tc, &tcnt, 2, 500, 0, tpid, drop, trust);
+                        if (tcnt != 2 || tc[0] != walk[drop] || tc[1] != walk[drop]) {
+                            fprintf(stderr, "[FAIL] %s: untagged twin (rid=%u) after its real tag "
+                                    "(rid=%u m=%u n=%u), dedup %s, drop %d, trust %d: got %lld "
+                                    "coordinate(s), %lld and %lld, expected the LF walk %lld in "
+                                    "both\n", case_name, twin->rid, a0.rid, a0.m, a0.n, mode,
+                                    drop, (int)trust, (long long)tcnt, (long long)tc[0],
+                                    (long long)tc[1], (long long)walk[drop]);
+                            return false;
+                        }
+                        n_rev_plain += trust && drop == 0 && !dedup_on;
                     }
             }
         }
@@ -643,11 +682,12 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
          * any of them). Some must meet the sentinel row under drop 1, or the
          * reference-walk expectation went untested against a walk that differs
          * from the tag. */
-        if (planted == 0 || n_drop_differs == 0 || n_twin == 0) {
+        if (planted == 0 || n_drop_differs == 0 || n_twin == 0 || n_rev_plain == 0) {
             fprintf(stderr, "[FAIL] %s: planted-tag check not exercised: %lld planted, %lld "
-                    "whose drop-1 walk differs from the tag, %lld with an untagged twin "
-                    "(each must be > 0)\n", case_name, (long long)planted,
-                    (long long)n_drop_differs, (long long)n_twin);
+                    "whose drop-1 walk differs from the tag, %lld with an untagged twin, %lld "
+                    "twins copied from the planted tag by the plain staging pass (each must be "
+                    "> 0)\n", case_name, (long long)planted, (long long)n_drop_differs,
+                    (long long)n_twin, (long long)n_rev_plain);
             return false;
         }
         n_planted_twin = n_twin;

@@ -1,10 +1,11 @@
 /* Isolated parity gate for the pipelined compressed-SA resolver
- * (FMI_search::get_sa_entries_prefetch, stepping each lane with call_one_step)
- * against a scalar LF walk computed straight from the checkpoint blocks.
- * call_one_step selects the BWT symbol from all four plane bits at once on
- * both arms (NEON: a ternary over them; x86: the lowest set bit of a 4-bit
- * plane mask), and the reference below tests the planes one at a time, so it is an
- * independent oracle on every architecture and the gate runs everywhere.
+ * (FMI_search::get_sa_entries_prefetch, whose lanes take call_one_step's LF
+ * step, sa_lf_step_one, under either lane schedule) against a scalar LF walk
+ * computed straight from the checkpoint blocks. That step selects the BWT
+ * symbol from all four plane bits at once on both arms (NEON: a ternary over
+ * them; x86: the lowest set bit of a 4-bit plane mask), and the reference
+ * below tests the planes one at a time, so it is an independent oracle on
+ * every architecture and the gate runs everywhere.
  *
  * Every SA row that is not a sampled row (row & SA_COMPX_MASK != 0) is
  * resolved by walking LF until a sampled row is reached:
@@ -176,6 +177,23 @@ int main(int argc, char *argv[]) {
         check_batch(fmi, none, 500, checked, mismatches, sentinel_walks, sym_steps);
     }
 
+    /* 3b. With the refilling lane schedule (BWA3_SA_LANE_REFILL, the x86
+     * default): only sampled rows, so no row takes a lane and every result goes
+     * through the pending sample queue, which overflows (and is read out a
+     * half at a time) many times over. Then only the unsampled rows: every
+     * row takes a lane, and the lanes retire one by one at the end while the
+     * queue still holds rows to read out. The other schedule (the arm64
+     * default) has no queue; there these are two more batches of rows. */
+    {
+        std::vector<SMEM> sampled, unsampled;
+        for (int64_t k = 0; k < ref_len; k++) {
+            SMEM m = {}; m.k = k; m.s = 1;
+            ((k & fmi->sa_compx_mask) == 0 ? sampled : unsampled).push_back(m);
+        }
+        check_batch(fmi, sampled, 500, checked, mismatches, sentinel_walks, sym_steps);
+        check_batch(fmi, unsampled, 500, checked, mismatches, sentinel_walks, sym_steps);
+    }
+
     /* 4. Cross-read (k,s) duplicates: the same interval appears several times in
      * one batch, so the dedup path resolves it once (the "rep") and replicates
      * the resolved slot-run into every duplicate via memcpy. Interleave exact
@@ -197,21 +215,89 @@ int main(int argc, char *argv[]) {
         push(kB, 100);    /* dup of B -> memcpy, length 7    */
         push(kA, 3);      /* 2nd dup of A                    */
         push(kB, 100);    /* 2nd dup of B                    */
+        uint64_t t0 = 0, d0 = 0, t1 = 0, d1 = 0;
+        ks_dedup_position_counts(&t0, &d0);
         check_batch(fmi, smems, max_occ, checked, mismatches, sentinel_walks, sym_steps);
+        ks_dedup_position_counts(&t1, &d1);
 
         /* Prove the dedup staging path actually ran and collapsed the duplicates
          * above -- the coordinate oracle can't, since the plain path returns the
          * same coordinates. `total` counts every staged position; `distinct`
-         * counts only the reps that were LF-walked. This batch's four duplicate
-         * intervals force distinct < total; if BWA3_KS_DEDUP=on were silently
-         * ignored, the counters would be zero or distinct would equal total. */
-        uint64_t total_pos = 0, distinct_pos = 0;
-        ks_dedup_position_counts(&total_pos, &distinct_pos);
-        if (!(total_pos > 0 && distinct_pos < total_pos)) {
-            fprintf(stderr, "  ks-dedup path not exercised: total_pos=%llu distinct_pos=%llu\n",
-                    (unsigned long long) total_pos, (unsigned long long) distinct_pos);
+         * leaves out the copied ones. The counters are cumulative and also count
+         * an SMEM copied from the SMEM before it, so read this batch's own deltas:
+         * of its 35 rows (3 + 7 + 3 + 5 + 7 + 3 + 7 at max_occ 7), exactly the 20
+         * of the four duplicates are copies (none lies inside the SMEM before it:
+         * each A follows a strided B, and C lies outside A). If BWA3_KS_DEDUP=on
+         * were silently ignored, the deltas would be zero. check_batch resolves
+         * the batch in one call, which adds to the counters once, so the deltas
+         * are exact: +35 total, +15 distinct. */
+        if (!(t1 - t0 == 35 && d1 - d0 == 15)) {
+            fprintf(stderr, "  ks-dedup path did not copy the duplicates: total_pos +%llu "
+                    "distinct_pos +%llu, expected +35 and +15 (20 rows copied)\n",
+                    (unsigned long long) (t1 - t0), (unsigned long long) (d1 - d0));
             mismatches++;
         }
+    }
+
+    /* 5. SMEMs whose rows lie inside the rows of the SMEM before them: the
+     * resolver walks none of their rows and copies them from that SMEM's
+     * slot-run (as it does for two matches of a read that start at the same
+     * read base). Every copied coordinate is checked against the scalar walk,
+     * with (k,s) dedup on and off (the two staging passes). The cases: inside
+     * at an offset; equal to the SMEM before; inside an SMEM several back,
+     * past others copied from it; overlapping but sticking out (walked, and
+     * then the one later SMEMs copy from); inside a strided SMEM's row range
+     * (walked: a strided SMEM's slots skip rows); an SMEM at exactly max_occ
+     * rows; an empty SMEM; and an SMEM inside a (k,s) duplicate: with dedup
+     * on, the duplicate's slots are themselves filled by a copy job, so this
+     * one's rows are right only if the jobs run in staging order (with dedup
+     * off the duplicate is walked). */
+    if (ref_len > 500) {
+        const int32_t max_occ = 7;
+        const int64_t k0 = ref_len / 5;
+        std::vector<SMEM> smems;
+        int64_t rows = 0, copied = 0;
+        auto push = [&](int64_t k, int64_t s, bool copy) {
+            SMEM m = {}; m.k = k; m.s = s; smems.push_back(m);
+            const int64_t w = s > max_occ ? max_occ : s;
+            rows += w;
+            if (copy) copied += w;
+        };
+        push(k0, 6, false);         /* walked: rows k0 .. k0 + 5                 */
+        push(k0 + 2, 3, true);      /* inside it, from offset 2                  */
+        push(k0 + 2, 3, true);      /* equal to the one before, inside the first */
+        push(k0 + 3, 1, true);      /* inside the first, three SMEMs back        */
+        push(k0 + 4, 5, false);     /* sticks out past row k0 + 5: walked        */
+        push(k0 + 5, 4, true);      /* inside that one, ending where it ends     */
+        push(k0 + 20, 100, false);  /* strided: walked                           */
+        push(k0 + 20, 3, false);    /* in a strided SMEM's row range: walked     */
+        push(k0 + 21, 2, true);     /* inside the unstrided one before it        */
+        push(k0 + 40, 7, false);    /* exactly max_occ rows, unstrided: walked   */
+        push(k0 + 40, 7, true);     /* equal to it                               */
+        push(k0 + 41, 6, true);     /* inside it                                 */
+        push(k0 + 41, 0, true);     /* empty: no rows either way                 */
+        push(k0 + 60, 5, false);    /* walked                                    */
+        push(k0 + 80, 3, false);    /* walked, apart from the one before         */
+        push(k0 + 60, 5, true);     /* (k,s) duplicate of the SMEM two back      */
+        push(k0 + 61, 3, true);     /* inside that duplicate (see below)         */
+        uint64_t t0 = 0, d0 = 0, t1 = 0, d1 = 0;
+        ks_dedup_position_counts(&t0, &d0);
+        check_batch(fmi, smems, max_occ, checked, mismatches, sentinel_walks, sym_steps);
+        ks_dedup_position_counts(&t1, &d1);
+        /* The counters (dedup staging only) show the copies were made, which
+         * the coordinates cannot: `distinct` leaves out exactly the copied
+         * rows. check_batch resolves the batch in one call, which adds to the
+         * counters once, so the deltas are exact. */
+        if (!(t1 - t0 == (uint64_t) rows && d1 - d0 == (uint64_t) (rows - copied))) {
+            fprintf(stderr, "  rows inside the SMEM before them were not all copied: total_pos +%llu "
+                    "distinct_pos +%llu, expected +%lld and +%lld (%lld rows copied)\n",
+                    (unsigned long long) (t1 - t0), (unsigned long long) (d1 - d0),
+                    (long long) rows, (long long) (rows - copied), (long long) copied);
+            mismatches++;
+        }
+        ks_dedup_configure("off");
+        check_batch(fmi, smems, max_occ, checked, mismatches, sentinel_walks, sym_steps);
+        ks_dedup_configure("on");
     }
 
     fprintf(stderr, "sa_resolve_parity_test: checked=%lld mismatches=%lld sentinel_walks=%lld "
