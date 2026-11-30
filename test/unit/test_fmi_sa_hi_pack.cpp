@@ -8,7 +8,9 @@
 // accessors (FMI_search::sa_hi_at / sa_hi_addr, with the geometry
 // set_sa_hi_geometry derives from ref_seq_len) are checked at every width, and
 // the threaded pack, which splits only from 2 x 4096 words up, against the serial
-// one.
+// one. sa_hi_pread_pack returns a read failure, with its diagnostic, to a caller
+// that passes io_err (the stager, which must roll back) once every worker has
+// joined, and stays fatal without one, as the ordinary index reads do.
 
 #define private public
 #include "FMI_search.h"
@@ -23,6 +25,7 @@
 #include <string>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/wait.h>
 #include <vector>
 
 namespace {
@@ -192,6 +195,141 @@ TEST_CASE("sa_hi_pread_pack splits over several workers at whole words") {
     CHECK(FMI_search::sa_hi_pread_pack(bfd, path.c_str(), 64, n, 0, got.data(), 7)
           == FMI_search::SA_HI_READ_RANGE);
     close(bfd);
+}
+
+TEST_CASE("sa_hi_pread_pack returns read failures after joining its workers") {
+    for (const int threads : {1, 3}) {
+        for (const bool bad_fd : {false, true}) {
+            CAPTURE(threads);
+            CAPTURE(bad_fd);
+            bwa_tests::TempDir dir("sa_hi_read_error");
+            std::string path;
+            const int fd = bytes_file(dir, "short", std::vector<int8_t>(64, 0), 0, path);
+            const int64_t n = threads == 1 ? 128 : 3 * (int64_t)FMI_PREAD_MIN_CHUNK;
+            std::vector<uint64_t> got((size_t)FMI_search::sa_hi_words(n, 0));
+            fflush(NULL);
+            const pid_t pid = fork();
+            REQUIRE(pid >= 0);
+            if (pid == 0) {
+                // An absent path keeps all workers on the deliberately invalid fd.
+                char why[256] = "unset";
+                const int rc = FMI_search::sa_hi_pread_pack(bad_fd ? -1 : fd,
+                    bad_fd ? dir.file("absent").c_str() : path.c_str(), 0, n, 0,
+                    got.data(), threads, why, sizeof why);
+                const char *want = bad_fd ? "ERROR: pread failed during index load"
+                                          : "ERROR: unexpected EOF during index load";
+                _exit(rc == FMI_search::SA_HI_READ_IO && strstr(why, want) == why ? 0 : 2);
+            }
+            int status = 0;
+            REQUIRE(waitpid(pid, &status, 0) == pid);
+            CHECK(WIFEXITED(status));
+            CHECK(WEXITSTATUS(status) == 0);
+            close(fd);
+        }
+    }
+}
+
+TEST_CASE("sa_hi_pread_pack reports EOF confined to a spawned worker") {
+    bwa_tests::TempDir dir("sa_hi_spawned_eof");
+    const std::string path = dir.file("short");
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    REQUIRE(fd >= 0);
+    const int64_t n = 3 * (int64_t)FMI_PREAD_MIN_CHUNK;
+    REQUIRE(fmi_pread_worker_count((size_t)n, 3) == 3);
+    // Sparse zero-filled bytes cover the first two readers completely; only
+    // the last spawned worker encounters EOF, so its status must be collected.
+    REQUIRE(ftruncate(fd, (off_t)(2 * FMI_PREAD_MIN_CHUNK)) == 0);
+    std::vector<uint64_t> got((size_t)FMI_search::sa_hi_words(n, 0));
+    fflush(NULL);
+    const pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        char why[256] = "unset";
+        const int rc = FMI_search::sa_hi_pread_pack(fd, path.c_str(), 0, n, 0, got.data(), 3,
+                                                    why, sizeof why);
+        // Workers 0 and 1 read their ranges in full; only worker 2's first piece,
+        // at its range start, can be the one reported.
+        const std::string at = "chunk at offset " + std::to_string(2 * FMI_PREAD_MIN_CHUNK) + ":";
+        _exit(rc == FMI_search::SA_HI_READ_IO
+              && strstr(why, "ERROR: unexpected EOF during index load") == why
+              && strstr(why, at.c_str()) != NULL ? 0 : 2);
+    }
+    int status = 0;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    close(fd);
+}
+
+TEST_CASE("sa_hi_pread_pack without io_err keeps a read failure fatal") {
+    bwa_tests::TempDir dir("sa_hi_fatal_eof");
+    std::string path;
+    const int fd = bytes_file(dir, "short", std::vector<int8_t>(64, 0), 0, path);
+    const int64_t n = 3 * (int64_t)FMI_PREAD_MIN_CHUNK;
+    std::vector<uint64_t> got((size_t)FMI_search::sa_hi_words(n, 0));
+    fflush(NULL);
+    const pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        FMI_search::sa_hi_pread_pack(fd, path.c_str(), 0, n, 0, got.data(), 3);
+        _exit(2);  // The ordinary index load must never see a failed read return.
+    }
+    int status = 0;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+    close(fd);
+}
+
+TEST_CASE("ordinary parallel index reads remain fatal on EOF") {
+    for (const int threads : {1, 3}) {
+        bwa_tests::TempDir dir("ordinary_pread_error");
+        std::string path;
+        const int fd = bytes_file(dir, "short", std::vector<int8_t>(64, 0), 0, path);
+        FILE *fp = fdopen(fd, "rb");
+        REQUIRE(fp != NULL);
+        const size_t n = threads == 1 ? 128 : 3 * FMI_PREAD_MIN_CHUNK;
+        std::vector<char> got(n);
+        fflush(NULL);
+        const pid_t pid = fork();
+        REQUIRE(pid >= 0);
+        if (pid == 0) {
+            fmi_pread_from_stream(fp, path.c_str(), got.data(), n, threads);
+            _exit(2);  // A failed ordinary load must never return to its caller.
+        }
+        int status = 0;
+        REQUIRE(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+        fclose(fp);
+    }
+}
+
+TEST_CASE("ordinary parallel index reads remain fatal on spawned-worker-only EOF") {
+    bwa_tests::TempDir dir("ordinary_spawned_eof");
+    const std::string path = dir.file("short");
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    REQUIRE(fd >= 0);
+    const size_t n = 3 * FMI_PREAD_MIN_CHUNK;
+    REQUIRE(fmi_pread_worker_count(n, 3) == 3);
+    // The stream starts at zero: the first two readers succeed and only the
+    // last spawned worker can terminate this ordinary index read.
+    REQUIRE(ftruncate(fd, (off_t)(2 * FMI_PREAD_MIN_CHUNK)) == 0);
+    FILE *fp = fdopen(fd, "rb");
+    REQUIRE(fp != NULL);
+    std::vector<char> got(n);
+    fflush(NULL);
+    const pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        fmi_pread_from_stream(fp, path.c_str(), got.data(), n, 3);
+        _exit(2);  // Ignoring a spawned reader's failure must not return success.
+    }
+    int status = 0;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+    fclose(fp);
 }
 
 TEST_CASE("sa_hi_pack rejects a high part wider than the chosen width") {
