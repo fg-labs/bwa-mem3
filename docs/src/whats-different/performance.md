@@ -464,11 +464,18 @@ wall), 12 reps gave −0.61% to −0.71% wall on the three hosts. On those runs
 peak RSS rose by 26 MB to 44 MB (paired median), in line with the table's size then
 (33.6 MB).
 
-[PENDING: the 16-byte entries against the 24-byte ones, same-host A/B, clang
-19.1.7: CPU, wall and peak RSS of `mem -t 16` on the 5M-pair hg38 WGS slice,
-paired and single-end, then chr21 real pairs at `-t 8`, on AMD Zen 4 (AVX-512BW),
-AMD Zen 3 (AVX2), Intel Sapphire Rapids (AVX-512BW) and Graviton4 (NEON), with
-byte-identical output on every run.]
+The 16-byte entries ([PR #843](https://github.com/fg-labs/bwa-mem3/pull/843))
+against the 24-byte ones, same-host A/B, clang 19.1.7,
+`mem -t 16` on the 5M-pair hg38 WGS slice, default depth (10), mean and standard
+error of the paired per-rep CPU (user + sys) difference: AMD Zen 4 (AVX-512BW,
+12 reps) +0.20 ± 0.17% paired-end and +0.52 ± 0.26% single-end (3 and 5 of 12
+reps lower, not resolved from zero), AMD Zen 3 (AVX2, 10 reps) −0.01 ± 0.08%
+single-end. On Zen 4 the field decode adds 0.14% (paired) and 0.26% (single-end)
+user-space instructions. Wall tracked CPU, peak RSS moved by under 0.04 GB in
+either direction, and output was byte-identical on every run. The packing is a
+memory change: it saves 11.2 MB per process at depth 10 and 179 MB at
+depth 12. Intel Sapphire Rapids and Graviton4 ran it only together with the
+neighboring seeding changes, which were faster as a group on all four hosts.
 
 | Variable | Effect |
 |---|---|
