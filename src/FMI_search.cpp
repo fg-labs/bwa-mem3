@@ -2133,8 +2133,111 @@ void FMI_search::s1_tag_contained(SMEM *a, int64_t n)
  * length the index's text implies (forward + reverse complement + sentinel). */
 bool FMI_search::s1_text_available() const
 {
+    if (!ms1_start.empty()) return true;   // --meth: the original pac (set_meth_s1_text)
     return idx != nullptr && idx->pac != nullptr && idx->bns != nullptr &&
            2 * idx->bns->l_pac + 1 == reference_seq_len;
+}
+
+// Merge half-open runs [b, e) (sorted by b) that touch or overlap, in place.
+static void ms1_merge_runs(std::vector<std::pair<int64_t, int64_t>> &v)
+{
+    size_t w = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (w > 0 && v[i].first <= v[w - 1].second) {
+            if (v[i].second > v[w - 1].second) v[w - 1].second = v[i].second;
+        } else {
+            v[w++] = v[i];
+        }
+    }
+    v.resize(w);
+}
+
+bool FMI_search::set_meth_s1_text(const bntseq_t *orig, const uint8_t *orig_pac, const char **why)
+{
+    ms1_start.clear();
+    ms1_orig.clear();
+    ms1_conv.clear();
+    ms1_pac = nullptr;
+    ms1_l_pac = 0;
+    auto refuse = [&](const char *w) {
+        if (why != nullptr) *why = w;
+        return false;
+    };
+    const bntseq_t *seed = idx != nullptr ? idx->bns : nullptr;
+    if (seed == nullptr || orig == nullptr || orig_pac == nullptr)
+        return refuse("no seed index or original reference");
+    if (idx->pac != nullptr) return refuse("the seed index has its own pac loaded");
+    if (2 * seed->l_pac + 1 != reference_seq_len || bns_meth_seed_mismatch(seed, orig) != NULL)
+        return refuse("the seed index's contigs do not match the original reference's");
+    std::vector<int64_t> st, og;
+    std::vector<uint8_t> cv;
+    auto push = [&](int64_t p, int64_t o, uint8_t c) {
+        st.push_back(p);
+        og.push_back(o);
+        cv.push_back(c);
+    };
+    /* The seed holes of each copy, as original positions: they must cover
+     * exactly the original's ambiguous runs (below), since the compare reads
+     * the original pac everywhere else. */
+    std::vector<std::pair<int64_t, int64_t>> hole_r, hole_f;
+    int32_t h = 0;
+    int64_t next = 0;   // where the next contig copy must start
+    for (int32_t r = 0; r < seed->n_seqs; ++r) {
+        const bntann1_t *a = &seed->anns[r];
+        const bntann1_t *o = &orig->anns[r >> 1];
+        if (a->offset != next || a->offset != 2 * o->offset + ((r & 1) ? o->len : 0) ||
+            o->offset + o->len > orig->l_pac)
+            return refuse("the seed index's contig copies are not laid out as index --meth writes them");
+        const int64_t end = a->offset + a->len;
+        const uint8_t c = (uint8_t)(r & 1);   // "r" copies are G->A, "f" copies C->T
+        std::vector<std::pair<int64_t, int64_t>> &hv = (r & 1) ? hole_f : hole_r;
+        int64_t p = a->offset;
+        for (; h < seed->n_holes && seed->ambs[h].offset < end; ++h) {
+            const bntamb1_t *m = &seed->ambs[h];
+            if (m->offset < p || m->len <= 0 || m->offset + m->len > end)
+                return refuse("an ambiguous run of the seed index crosses a contig copy");
+            if (m->offset > p) push(p, o->offset + (p - a->offset), c);
+            push(m->offset, -1, 2);   // a hole: ms1_orig is never read (-1)
+            hv.emplace_back(o->offset + (m->offset - a->offset), o->offset + (m->offset + m->len - a->offset));
+            p = m->offset + m->len;
+        }
+        if (p < end) push(p, o->offset + (p - a->offset), c);
+        next = end;
+    }
+    if (h != seed->n_holes || next != seed->l_pac)
+        return refuse("the seed index's ambiguous runs lie outside its contigs");
+    /* Original holes are runs of one character (bwa's .amb), so upper-casing
+     * can split one seed run into several original ones: compare the covered
+     * positions, not the run lists. */
+    std::vector<std::pair<int64_t, int64_t>> hole_o;
+    hole_o.reserve((size_t)orig->n_holes);
+    for (int32_t i = 0; i < orig->n_holes; ++i) {
+        const bntamb1_t *m = &orig->ambs[i];
+        if (m->len <= 0 || m->offset < 0 || m->offset + m->len > orig->l_pac ||
+            (!hole_o.empty() && m->offset < hole_o.back().first))
+            return refuse("the original reference's ambiguous runs are malformed");
+        hole_o.emplace_back(m->offset, m->offset + m->len);
+    }
+    ms1_merge_runs(hole_o);
+    ms1_merge_runs(hole_r);
+    ms1_merge_runs(hole_f);
+    if (hole_r != hole_o || hole_f != hole_o)
+        return refuse("the original reference's ambiguous runs differ from the seed index's");
+    st.push_back(seed->l_pac);   // sentinel: the end of the last segment
+    ms1_start.swap(st);
+    ms1_orig.swap(og);
+    ms1_conv.swap(cv);
+    ms1_pac = orig_pac;
+    ms1_l_pac = seed->l_pac;
+    if (why != nullptr) *why = nullptr;
+    return true;
+}
+
+// The segment of the --meth seed text holding forward position p (0 <= p < l_pac).
+size_t FMI_search::ls_meth_seg(int64_t p) const
+{
+    return (size_t)(std::upper_bound(ms1_start.begin(), ms1_start.end() - 1, p) -
+                    ms1_start.begin()) - 1;
 }
 
 
@@ -2514,6 +2617,33 @@ struct LsPacLut {
 };
 static constexpr LsPacLut ls_pac_lut{};
 
+// --meth: the seed text through the original pac. Conversion c (0: G->A for an
+// "r" copy, 1: C->T for an "f" copy) of an original base, and the same 4-bases-
+// per-byte tables as ls_pac_lut with the conversion applied.
+static constexpr uint32_t ls_meth_conv(int c, uint32_t b)
+{
+    return c == 0 ? (b == 2 ? 0u : b) : (b == 1 ? 3u : b);
+}
+struct LsMethLut {
+    uint32_t fwd[2][256];
+    uint32_t rev[2][256];
+    constexpr LsMethLut() : fwd(), rev() {
+        for (int c = 0; c < 2; c++) {
+            for (int b = 0; b < 256; b++) {
+                uint32_t f = 0, r = 0;
+                for (int i = 0; i < 4; i++) {
+                    const uint32_t base = ls_meth_conv(c, (uint32_t)(b >> (6 - 2 * i)) & 3);
+                    f |= base << (8 * i);
+                    r |= (3 - base) << (8 * (3 - i));
+                }
+                fwd[c][b] = f;
+                rev[c][b] = r;
+            }
+        }
+    }
+};
+static constexpr LsMethLut ls_meth_lut{};
+
 static inline int32_t ls_text_match(const uint8_t *q, int32_t j, int32_t rl,
                                     const uint8_t *pac, int64_t l_pac, int64_t t)
 {
@@ -2568,12 +2698,91 @@ static inline int32_t ls_text_match(const uint8_t *q, int32_t j, int32_t rl,
     return j;
 }
 
+// ls_text_match for the --meth seed text, read through the original pac
+// (set_meth_s1_text): the same result, or -1 when the compare reaches a seed
+// hole, whose random bases only the seed pac holds. Segment by segment: a run
+// of one contig copy is the original bases at ms1_orig + (p - ms1_start) under
+// the copy's conversion, forward, and complemented in reverse order on the
+// reverse-complement half.
+int32_t FMI_search::ls_meth_text_match(const uint8_t *q, int32_t j, int32_t rl,
+                                       int64_t t) const
+{
+    const uint8_t *pac = ms1_pac;
+    const int64_t L = ms1_l_pac, tend = 2 * L;
+    while (j < rl && t < L) {
+        const size_t si = ls_meth_seg(t);
+        const int c = ms1_conv[si];
+        if (c > 1) return -1;
+        int64_t o = ms1_orig[si] + (t - ms1_start[si]);
+        const int64_t avail = ms1_start[si + 1] - t;
+        const int32_t jend = avail < (int64_t)(rl - j) ? j + (int32_t)avail : rl;
+        const int32_t j0 = j;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        while (j < jend && (o & 3) != 0) {
+            if (q[j] != (uint8_t)ls_meth_conv(c, _get_pac(pac, o))) return j;
+            j++;
+            o++;
+        }
+        while (j + 8 <= jend) {
+            uint64_t r;
+            memcpy(&r, q + j, 8);
+            const uint8_t *pb = pac + (o >> 2);
+            const uint64_t x = r ^ ((uint64_t)ls_meth_lut.fwd[c][pb[0]] |
+                                    ((uint64_t)ls_meth_lut.fwd[c][pb[1]] << 32));
+            if (x != 0) return j + (int32_t)(__builtin_ctzll(x) >> 3);
+            j += 8;
+            o += 8;
+        }
+#endif
+        while (j < jend) {
+            if (q[j] != (uint8_t)ls_meth_conv(c, _get_pac(pac, o))) return j;
+            j++;
+            o++;
+        }
+        t += j - j0;
+    }
+    while (j < rl && t < tend) {
+        const int64_t u = tend - 1 - t;   // forward seed base whose complement is text base t
+        const size_t si = ls_meth_seg(u);
+        const int c = ms1_conv[si];
+        if (c > 1) return -1;
+        int64_t o = ms1_orig[si] + (u - ms1_start[si]);   // walks down
+        const int64_t avail = u - ms1_start[si] + 1;
+        const int32_t jend = avail < (int64_t)(rl - j) ? j + (int32_t)avail : rl;
+        const int32_t j0 = j;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        while (j < jend && (o & 3) != 3) {
+            if (q[j] != (uint8_t)(3 - ls_meth_conv(c, _get_pac(pac, o)))) return j;
+            j++;
+            o--;
+        }
+        while (j + 8 <= jend) {
+            uint64_t r;
+            memcpy(&r, q + j, 8);
+            const uint8_t *pb = pac + (o >> 2);
+            const uint64_t x = r ^ ((uint64_t)ls_meth_lut.rev[c][pb[0]] |
+                                    ((uint64_t)ls_meth_lut.rev[c][pb[-1]] << 32));
+            if (x != 0) return j + (int32_t)(__builtin_ctzll(x) >> 3);
+            j += 8;
+            o -= 8;
+        }
+#endif
+        while (j < jend) {
+            if (q[j] != (uint8_t)(3 - ls_meth_conv(c, _get_pac(pac, o)))) return j;
+            j++;
+            o--;
+        }
+        t += j - j0;
+    }
+    return j;
+}
+
 // One pass of a unique match's SA walk: one LF step from lf_row toward a
 // sampled row, or, on a sampled (or the sentinel) row, the match's text
 // position. call_one_step is the SA resolver's own step, with the exact
 // sentinel offset (drop_sentinel_offset 0) under every --compat, since the
 // position here locates text, not a reported coordinate.
-template <bool PL>
+template <bool PL, bool MT>
 void FMI_search::ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac)
 {
     int64_t v;
@@ -2590,6 +2799,19 @@ void FMI_search::ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac)
     s->lf_row = t;
     s->phase  = PH_S1_CMP;
 #ifdef ENABLE_PREFETCH
+    if (MT) {
+        // --meth (set_meth_s1_text): hint the original pac line of the first
+        // base to compare.
+        (void)pac;
+        const int64_t u = t < ms1_l_pac ? t : 2 * ms1_l_pac - 1 - t;
+        if (u >= 0 && u < ms1_l_pac) {
+            const size_t si = ls_meth_seg(u);
+            if (ms1_conv[si] <= 1)
+                _mm_prefetch((const char *)&ms1_pac[(ms1_orig[si] + (u - ms1_start[si])) >> 2],
+                             _MM_HINT_T0);
+        }
+        return;
+    }
     // The bases still to compare span at most a couple of pac lines: hint the
     // first and the last (clamped to the text; the walk stops at its end).
     const int64_t tend = 2 * l_pac;
@@ -2613,12 +2835,22 @@ void FMI_search::ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac)
 // the match (s = 1 >= min_intv) as the walk's last prev entry, with n = j - 1;
 // k and s are those the walk would end with. l is left stale, as the backward
 // phase's backwardExt_konly leaves it: nothing reads l after seeding.
+template <bool MT>
 void FMI_search::ls_s1_compare(BatchSlot *s, const uint8_t *enc_qdb,
                                const uint8_t *pac, int64_t l_pac)
 {
     const uint8_t *q = enc_qdb + s->offset;
     const int32_t rl = s->readlength;
-    const int32_t j = ls_text_match(q, s->j, rl, pac, l_pac, s->lf_row);
+    const int32_t j = MT ? ls_meth_text_match(q, s->j, rl, s->lf_row)
+                         : ls_text_match(q, s->j, rl, pac, l_pac, s->lf_row);
+    if (MT && j < 0) {
+        /* --meth: the compare reached a seed hole. The walk has not moved:
+         * the driver steps the rest of it from read base s->j as the plain
+         * forward walk does (the SA tag just set holds for the match it
+         * keeps). */
+        s->phase = PH_FWD;
+        return;
+    }
     const int32_t next_x = j >= rl ? rl : q[j] > 3 ? j + 1 : j;
     /* A pending bwtSeed walk had s = 1 on read bases s->j .. j - 1 and stops
      * on the first of them at or past min_len - 1 when 1 < max_intv (step
@@ -3615,7 +3847,7 @@ void FMI_search::getSMEMsAllPosOneThread(uint8_t *enc_qdb,
     _mm_free(query_pos_array);
 }
 
-template <bool PL>
+template <bool PL, bool MT>
 void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
                                                    int32_t *query_pos_array,
                                                    int32_t *min_intv_array,
@@ -3671,8 +3903,10 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
      * reference is at hand (s1_text_available); otherwise the forward walk
      * steps every base. */
     const bool s1_text = s1_text_available();
-    const uint8_t *s1_pac = s1_text ? idx->pac : nullptr;
-    const int64_t s1_l_pac = s1_text ? idx->bns->l_pac : 0;
+    /* MT (--meth, set_meth_s1_text) reads the text through the original pac
+     * instead (ls_meth_text_match). */
+    const uint8_t *s1_pac = s1_text && !MT ? idx->pac : nullptr;
+    const int64_t s1_l_pac = s1_text && !MT ? idx->bns->l_pac : 0;
     const size_t per_slot_smems = (size_t)max_readlength;
     if (per_slot_smems > cache.per_slot || N > cache.n_slots) {
         if (cache.prev  != nullptr) _mm_free(cache.prev);
@@ -3742,10 +3976,15 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
                     }
                     break;
                 case PH_S1_LF:
-                    ls_s1_lf_step<PL>(sl, s1_pac, s1_l_pac);
+                    ls_s1_lf_step<PL, MT>(sl, s1_pac, s1_l_pac);
                     break;
                 case PH_S1_CMP:
-                    ls_s1_compare(sl, enc_qdb, s1_pac, s1_l_pac);
+                    ls_s1_compare<MT>(sl, enc_qdb, s1_pac, s1_l_pac);
+                    /* --meth: a compare that met a seed hole left the walk in
+                     * PH_FWD; finish it here, stepping without the compare. */
+                    if (MT)
+                        while (sl->phase == PH_FWD)
+                            ls_advance_forward_step<PL>(sl, enc_qdb, false);
                     ls_prepare_backward<PL>(sl, minSeedLen);
                     break;
                 case PH_FWD_TABLE:
@@ -5519,6 +5758,22 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep(uint8_t *enc_qdb, int32_t *que
                                                   int32_t minSeedLen, SMEM *matchArray,
                                                   int64_t *__numTotalSmem, BsdFirstWalkHint *bsd_hint)
 {
+    /* --meth with the seed text read through the original pac
+     * (set_meth_s1_text) runs its own instantiation, so the plain walk's code
+     * is unchanged. */
+    if (!ms1_start.empty()) {
+        if (cp_compact)
+            getSMEMsOnePosOneThread_lockstep_t<true, true>(enc_qdb, query_pos_array, min_intv_array,
+                                                           rid_array, numReads, batch_size, seq_,
+                                                           query_cum_len_ar, max_readlength, minSeedLen,
+                                                           matchArray, __numTotalSmem, bsd_hint);
+        else
+            getSMEMsOnePosOneThread_lockstep_t<false, true>(enc_qdb, query_pos_array, min_intv_array,
+                                                            rid_array, numReads, batch_size, seq_,
+                                                            query_cum_len_ar, max_readlength, minSeedLen,
+                                                            matchArray, __numTotalSmem, bsd_hint);
+        return;
+    }
     if (cp_compact)
         getSMEMsOnePosOneThread_lockstep_t<true>(enc_qdb, query_pos_array, min_intv_array, rid_array,
                                                  numReads, batch_size, seq_, query_cum_len_ar,

@@ -369,6 +369,13 @@ extern int32_t g_bwtseed_bwd_start;
  * host default). Pure, so it is unit-testable. */
 int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env);
 
+/* Classify a BWA3_METH_S1_TEXT override (env may be NULL/empty), the switch
+ * for --meth's unique-match text compare through the original pac
+ * (FMI_search::set_meth_s1_text): 1 = on, 0 = off (step every walk),
+ * -1 = unset/empty (the default, on), -2 = set but not "0"/"1" (the caller
+ * reports it and keeps the default). Pure, so it is unit-testable. */
+int32_t bwa3_meth_s1_text_parse_env(const char *env);
+
 /* The host default (policy above). is_apple: built for macOS; is_intel /
  * is_amd: the CPUID vendor; tier: bwa3_bwtseed_bwd_start_host_tier() (the active
  * x86 SIMD tier, after any BWAMEM3_FORCE_TIER downgrade; BWAMEM3_TIER_NEON on

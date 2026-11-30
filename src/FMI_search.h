@@ -43,6 +43,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
     #include <immintrin.h>
 #endif
 #include <fstream>
+#include <vector>
 
 #include "read_index_ele.h"
 #include "bwa.h"
@@ -615,14 +616,30 @@ class FMI_search: public indexEle
                 s1_tag_contained(&a[b0], b1 - b0);
         }
     }
-    /* True when the lockstep SMEM driver compares unique matches with the
-     * reference text and so can tag SMEMs (the index's pac is loaded and
-     * matches the BWT text length). When false no SMEM carries a tag. */
+    /* True when the lockstep SMEM driver compares unique matches with the text and
+     * so can tag SMEMs (the index's pac is loaded and matches the BWT text length,
+     * or --meth's set_meth_s1_text built its table). When false no SMEM is tagged. */
     bool s1_text_available() const;
     /* True when load_index built the seed jump table (false under
      * BWA3_BWTSEED_JUMP=0 or build_seed_jump=false). The bwtSeed walks' jumps
      * and their right-to-left start read it; without it every walk steps. */
     bool seed_jump_built() const { return seed_jump != NULL; }
+
+    /* --meth loads the seed index without its pac. Let the unique-match text
+     * compare read the seed text through the ORIGINAL reference instead: a
+     * seed contig 2i (r) is original contig i with G->A, 2i + 1 (f) the same
+     * contig with C->T, at the same offsets. The seed index's ambiguous runs
+     * hold random bases that differ from the original pac's, so a compare that
+     * reaches one goes back to stepping the FM walk. Builds a small table of
+     * the seed text's segments (contig copies split at the seed holes) and
+     * returns true; returns false, leaving the compare off (*why, when given,
+     * says why), when the seed index has its own pac, or its contigs or
+     * ambiguous runs do not line up with the original's (index --meth builds
+     * both from one FASTA; base edits elsewhere are not detected). orig_pac
+     * is borrowed, not copied: it must stay valid until the index is
+     * destroyed or this is called again (a refused call clears the table). */
+    bool set_meth_s1_text(const bntseq_t *orig_bns, const uint8_t *orig_pac,
+                          const char **why = nullptr);
 
     int64_t reference_seq_len;
     int64_t sentinel_index;
@@ -760,6 +777,17 @@ private:
          * (_mm_malloc), also on the shm path. */
         struct SeedJumpEntry { int64_t k, l, s; };
         SeedJumpEntry *seed_jump;
+        /* --meth seed text through the original pac (set_meth_s1_text): the
+         * forward seed text [0, l_pac) as segments starting at ms1_start[i]
+         * (ms1_start.back() == l_pac is a sentinel), each a run of one contig
+         * copy at original position ms1_orig[i] with conversion ms1_conv[i]
+         * (0: G->A, 1: C->T), or a seed hole (ms1_conv 2; ms1_orig -1, never
+         * read). ms1_pac is borrowed (set_meth_s1_text). Empty when off. */
+        std::vector<int64_t> ms1_start;
+        std::vector<int64_t> ms1_orig;
+        std::vector<uint8_t> ms1_conv;
+        const uint8_t       *ms1_pac = nullptr;
+        int64_t              ms1_l_pac = 0;
         int32_t        seed_jump_depth;
         /* prefer_staged_layout(): attach a staged index of either layout, and
          * whether the layout set_compact_occ() chose was the user's request. */
@@ -1547,8 +1575,10 @@ private:
     template <bool PL> void ls_advance_forward_step(BatchSlot *s, const uint8_t *enc_qdb,
                                  bool s1_text);
     template <bool PL> inline void ls_prefetch_sa_row(int64_t p) const;
-    template <bool PL> void ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac);
-    void ls_s1_compare(BatchSlot *s, const uint8_t *enc_qdb,
+    template <bool PL, bool MT = false> void ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac);
+    size_t ls_meth_seg(int64_t p) const;
+    int32_t ls_meth_text_match(const uint8_t *q, int32_t j, int32_t rl, int64_t t) const;
+    template <bool MT = false> void ls_s1_compare(BatchSlot *s, const uint8_t *enc_qdb,
                        const uint8_t *pac, int64_t l_pac);
     template <bool PL> void ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
                                   bool s1_text);
@@ -1598,7 +1628,7 @@ private:
                                    int32_t *rid_array, int32_t numReads, int32_t batch_size,
                                    const bseq1_t *seq_, int32_t *query_cum_len_ar, int32_t max_readlength,
                                    int32_t minSeedLen, SMEM *matchArray, int64_t *__numTotalSmem);
-    template <bool PL>
+    template <bool PL, bool MT = false>
     void getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb, int32_t *query_pos_array,
                                             int32_t *min_intv_array, int32_t *rid_array, int32_t numReads,
                                             int32_t batch_size, const bseq1_t *seq_,
