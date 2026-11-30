@@ -486,15 +486,27 @@ memory change: it saves 11.2 MB per process at depth 10 and 179 MB at
 depth 12. Intel Sapphire Rapids and Graviton4 ran it only together with the
 neighboring seeding changes, which were faster as a group on all four hosts.
 
-[PENDING: the size-capped default (12 on hg38, 11 on chr21, 10 on E. coli)
-against the previous default 10, same-host A/B, clang 19.1.7: CPU, wall and peak
-RSS of `mem -t 16` on the 5M-pair hg38 WGS slice, paired and single-end, its
-first 1M pairs (load and table build a larger share of the wall), chr21 real
-pairs at `-t 8` on the chr21 index, and E. coli pairs on the E. coli index, on
-AMD Zen 4 (AVX-512BW), AMD Zen 3 (AVX2), Intel Sapphire Rapids (AVX-512BW) and
-Graviton4 (NEON), with byte-identical output on every run; and the memory of an
-hg38 index attached from shared memory: peak RSS of one `mem -t 16` and the
-total of four concurrent `mem -t 4` processes.]
+The size-capped default ([PR #844](https://github.com/fg-labs/bwa-mem3/pull/844))
+(12 on hg38, 11 on chr21, 10 on E. coli) against the
+previous default 10, same-host A/B, clang 19.1.7, paired per-rep median CPU (user
++ sys) of `mem -t 16` on the hg38 WGS slice (5M pairs paired-end / single-end,
+then its first 1M pairs), with chr21 real pairs at `-t 8` on the chr21 index:
+
+| host | tier | 5M PE | 5M SE | 1M PE | chr21 PE | peak RSS (5M PE) |
+|---|---|---:|---:|---:|---:|---:|
+| AMD Zen 4 | AVX-512BW | −0.08% | −0.90% | −0.52% | −0.30% | +2.3% |
+| AMD Zen 3 | AVX2 | −0.28% | −1.04% | −0.53% | −0.94% | +2.0% |
+| Intel Sapphire Rapids | AVX-512BW | −0.57% | −0.80% | −0.40% | −0.70% | +2.0% |
+| Graviton4 | NEON | −0.52% | −0.73% | −0.33% | −1.18% | +3.0% |
+
+12 reps on Zen 4, 6 elsewhere; output was byte-identical on every run. On
+`--compact-occ` the same change measured −0.53% to −1.15% CPU paired-end and
+−0.65% to −1.00% single-end on the four hosts. Each process holds its own table,
+so the cost is per process: about +0.3 GB peak RSS on hg38 (13.2 to 13.5 GB) and
++0.1 GB on chr21, and four concurrent processes on one index attached from
+shared memory used 1.2–1.4 GB more memory in total (Zen 4, Graviton4). On
+E. coli the rule gives 10, the previous default, so nothing changes there; on
+phiX it gives 5, so the default table shrinks from 22.4 MB to 22 KB.
 
 | Variable | Effect |
 |---|---|
