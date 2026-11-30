@@ -145,7 +145,7 @@ struct aln_meth_group_t;
 enum { ALN_METH_KEEP_STRATA = 1, ALN_METH_KEEP_COPIES = 2 }; // aln_meth_slot_t::keep
 // aln_meth_slot_t::stop: why a read stopped resolving windows (0 while it has not); TOP2 is
 // stock's -R stop under the cut (aln_meth_boundary), CERT a saturation certificate (a read with
-// aln_meth_slot_t::cert; one that gives up incomplete instead stops with LOOKUP). PROVEN is the
+// aln_meth_slot_t::cert; one that runs out of lookups instead stops with LOOKUP). PROVEN is the
 // no-hit proof under the cut (aln_meth_boundary): it only carries the end of the search through
 // one flush request, which resolves nothing for it (aln_meth_flush_parked), and aln_meth_resume
 // clears it as it ends the search, so a proven read finishes with stop 0, as a search that ends

@@ -410,7 +410,6 @@ static const aln_meth_cert_counts_t &cert_counts(aln_meth_slot_t *x)
     c.ready = true;
     return c;
 }
-enum { ALN_METH_GIVE_UP = 4 }; // cert_kind: the read ends incomplete instead, not a certificate
 // A window dropped as unrepresentable within best + M (unrep_cost, its cost bound) leaves X0/X1
 // unknown: the finish marks the read incomplete (ALN_METH_BIND_UNREP), so no certificate can end
 // it. Once the best stratum is complete the best is final, so this is the finish's own test.
@@ -435,29 +434,15 @@ static bool unrep_competes(const aln_meth_slot_t *x)
  *   Ordinary repeat/crowded predicates take priority. All fewest-conversion winners are verified,
  *   so the ordinary reservoir draw suffices; this is not a -R stop or an incomplete read.
  * Every count is of the rows the finish keeps: those within the ceiling. Returns the certificate,
- * ALN_METH_GIVE_UP for a tie-break repeat past the default budget, or 0. */
+ * or 0. A read whose best stratum is still open goes on verifying until a certificate or its lookup
+ * budget (aln_meth_cert_cap) ends it. */
 static int cert_kind(aln_meth_slot_t *x, int s)
 {
     if (x->best == INT64_MAX) return 0;
     const int64_t B = x->best;
     const gap_opt_t &opt = x->job->opt;
-    const bool conv = conv_tiebreak(x->grp->mo), gape = opt.mode & BWA_MODE_GAPE;
-    // Past the ordinary budget, not at it: a read that exactly fills it can still complete, as on
-    // the ordinary path (aln_meth_flush_parked binds only when pending work exceeds what is left).
-    // Reachable only with a cert_budget override above the ordinary budget; by default the cap is
-    // the ordinary budget and ends the read (incomplete, as here) first.
-    const bool can_give_up = B == s && conv &&
-        x->res->n_lookups > std::max<int64_t>(0, (int64_t)x->grp->mo->p_best + x->grp->mo->p_second);
-    // No certificate can fire inside the best stratum; only the budget give-up needs counts.
-    if (B >= s && !can_give_up) return 0;
-    if (B >= s) {
-        // Only the TAPS budget give-up remains reachable; its open-stratum ceiling can still change.
-        const int64_t ceiling = best_ceiling(x);
-        long nb = 0;
-        for (const auto &o : x->res->occ)
-            if (o.cost == B && !o.drawn && (int64_t)o.n_mm + o.n_gapo + (gape ? o.n_gape : 0) <= ceiling) ++nb;
-        return nb > opt.max_top2 ? ALN_METH_GIVE_UP : 0;
-    }
+    const bool conv = conv_tiebreak(x->grp->mo);
+    if (B >= s) return 0; // no certificate can fire inside the best stratum
     if (unrep_competes(x)) return 0;
     const auto &c = cert_counts(x);
     if (c.c1 > opt.max_top2) return ALN_METH_CERT_REPEAT;
@@ -468,9 +453,8 @@ static int cert_kind(aln_meth_slot_t *x, int s)
         return ALN_METH_CERT_SATURATED;
     return 0;
 }
-// Checks the certificates at converted score s. Returns 1, with x->stop set, when the read ends
-// (ALN_METH_STOP_CERT on a certificate, ALN_METH_STOP_LOOKUP when it gives up incomplete) or had
-// already ended.
+// Checks the certificates at converted score s. Returns 1 when one ends the read (x->stop
+// ALN_METH_STOP_CERT) or the read had already stopped.
 static int aln_meth_certify(aln_meth_slot_t *x, int s)
 {
     // A read already stopped, or already flagged incomplete (a CIGAR storage failure, or -m, whose
@@ -479,7 +463,6 @@ static int aln_meth_certify(aln_meth_slot_t *x, int s)
     if (x->stop || x->res->flags) return x->stop != 0;
     const int k = cert_kind(x, s);
     if (!k) return 0;
-    if (k == ALN_METH_GIVE_UP) { x->res->flags |= ALN_METH_BIND_BEST; x->stop = ALN_METH_STOP_LOOKUP; return 1; }
     x->res->cert = k;
     if (x->blind) blind_note_cert(x, s, k); // observes only
     x->stop = ALN_METH_STOP_CERT;
@@ -1329,17 +1312,15 @@ static uint64_t crowded_reach(const aln_meth_slot_t &x, const aln_meth_cert_coun
  * read, ALN_METH_CHUNK rows at a time, checking the certificates (cert_kind) after each chunk; rows
  * of an interval already resolved go in the same chunks at no lookup cost. Every row of a lower
  * score was verified at an earlier flush (one runs at each score boundary). The lookup budget is
- * the ordinary one, p_best + p_second (unless aln_meth_opt_t::cert_budget
- * overrides it); a read is incomplete if it leaves a required interval
- * unfinished without a certificate, or takes the open-stratum tie-break give-up. */
+ * aln_meth_cert_cap: --meth-cert-budget when given, otherwise the ordinary one, p_best + p_second.
+ * A read is incomplete if it leaves a required interval unfinished without a certificate. */
 static void flush_cert(aln_meth_group_t *g, aln_meth_slot_t &x)
 {
     // A read that no certificate can end within the cap is doomed; bind it as the ordinary path
     // does (aln_meth_flush_parked): ALN_METH_BIND_ROWS more lookups, in the order they were found,
     // for a best-known placement, then the read ends incomplete. Rows cost at least their
     // interval's converted score.
-    const int64_t cap = g->mo->cert_budget >= 0 ? (int64_t)g->mo->cert_budget
-        : std::max<int64_t>(0, (int64_t)g->mo->p_best + g->mo->p_second);
+    const int64_t cap = aln_meth_cert_cap(g->mo);
     if (!x.stop && !x.pend.empty()) {
         int s0 = INT_MAX;
         for (const auto &h : x.pend) s0 = std::min(s0, pend_score(&x, h));
@@ -1418,7 +1399,8 @@ static void flush_cert(aln_meth_group_t *g, aln_meth_slot_t &x)
             b = splitmix64(&x.perm_rng) % width;
         }
         const size_t off = x.sa_rows.size();
-        bwtint_t done = 0;
+        const bool wide = width > ALN_METH_WIDE;
+        bwtint_t done = 0, r = b; // r = (a t + b) mod width at t = done, stepped by a (a < width)
         bool certified = false;
         while (done < width && !(x.res->flags & ALN_METH_BIND_CIGAR)) {
             const int64_t left = cap - x.res->n_lookups;
@@ -1427,15 +1409,28 @@ static void flush_cert(aln_meth_group_t *g, aln_meth_slot_t &x)
             const size_t at = x.sa_rows.size();
             x.sa_rows.resize(at + n);
             bwtint_t *rows = x.sa_rows.data() + at;
-            for (int k = 0; k < n; ++k) {
-                const bwtint_t t = done + k;
-                rows[k] = h.k + (width > ALN_METH_WIDE ? (bwtint_t)(((unsigned __int128)a * t + b) % width) : t);
-            }
+            if (wide)
+                for (int k = 0; k < n; ++k) {
+                    rows[k] = h.k + r;
+                    r += a;
+                    if (r >= width) r -= width;
+                }
+            else
+                for (int k = 0; k < n; ++k) rows[k] = h.k + done + k;
             bwt_sa_batch(g->bwt, rows, n, rows);
             x.res->n_lookups += n; // every SA value in the batch, even past a CIGAR stop below
+            if (wide) { // counted as n_lookups is: once its first rows are looked up, then per batch
+                x.res->n_wide += done == 0;
+                x.res->n_wide_rows += n;
+            }
             resolve_rows(&x, h, x.sa_rows.data() + at, n, meth_stop_cigar_t());
             done += n;
             if (aln_meth_certify(&x, s)) { certified = x.stop == ALN_METH_STOP_CERT; break; }
+        }
+        if (wide) {
+            x.res->n_wide_cert += certified && done < width;
+            // a CIGAR stop in the last batch looked up every row but did not verify them all
+            x.res->n_wide_done += done == width && !(x.res->flags & ALN_METH_BIND_CIGAR);
         }
         if (done == width) x.sa_ix.insert(aln_meth_kl_key_t{h.k, h.l}, off);
         else if (!certified) { // out of budget, or a CIGAR stop (which is final: keep it)
@@ -1643,6 +1638,7 @@ void aln_meth_copy_dup(aln_meth_read_t *dst, aln_meth_read_t *src, uint64_t rng,
     src->hits.swap(hits); src->cig.swap(cig); src->blind_ties.swap(ties); src->copy_draw.swap(draws);
     // a copy ran no search: the work counters (aln_meth_report) stay with its first copy
     dst->n_lookups = dst->n_wrong_copy = dst->n_rescored = dst->n_flushes = dst->n_unrepresentable = 0;
+    dst->n_wide = dst->n_wide_rows = dst->n_wide_cert = dst->n_wide_done = 0;
     dst->n_over_diff = dst->n_over_seed = 0;
     if (src->main >= 0) {
         // A repeat certificate's copy takes the draw its first copy's search made for it. copy_draw
@@ -2103,7 +2099,7 @@ void aln_meth_report(int read_no, int n, const aln_meth_read_t *res)
 {
     if (bwa_verbose < 4) return;
     long lookups = 0, wrong = 0, scored = 0, flushes = 0, incomplete = 0, dropped = 0, over = 0, blind = 0;
-    long repeat = 0, crowded = 0, saturated = 0;
+    long repeat = 0, crowded = 0, saturated = 0, wide = 0, wide_rows = 0, wide_cert = 0, wide_done = 0;
     for (int i = 0; i < n; ++i) {
         lookups += res[i].n_lookups; wrong += res[i].n_wrong_copy; scored += res[i].n_rescored;
         dropped += res[i].n_unrepresentable; over += res[i].n_over_diff + res[i].n_over_seed;
@@ -2111,9 +2107,12 @@ void aln_meth_report(int read_no, int n, const aln_meth_read_t *res)
         repeat += res[i].cert == ALN_METH_CERT_REPEAT;
         crowded += res[i].cert == ALN_METH_CERT_CROWDED;
         saturated += res[i].cert == ALN_METH_CERT_SATURATED;
+        wide += res[i].n_wide; wide_rows += res[i].n_wide_rows;
+        wide_cert += res[i].n_wide_cert; wide_done += res[i].n_wide_done;
     }
-    fprintf(stderr, "[M::aln] --meth read %d: %d reads, %ld SA lookups (%ld wrong-copy), %ld unique windows scored (%ld dropped as unrepresentable), %ld flushes; %ld incomplete; %ld rows over -n/-k dropped; %ld with mirror-free strata the cuts may have pruned or a certificate left incomplete; %ld repeat certificates; %ld crowded certificates; %ld saturated certificates; stock cost/count MAPQ\n",
-            read_no ? 1 : 2, n, lookups, wrong, scored, dropped, flushes, incomplete, over, blind, repeat, crowded, saturated);
+    fprintf(stderr, "[M::aln] --meth read %d: %d reads, %ld SA lookups (%ld wrong-copy), %ld unique windows scored (%ld dropped as unrepresentable), %ld flushes; %ld incomplete; %ld rows over -n/-k dropped; %ld with mirror-free strata the cuts may have pruned or a certificate left incomplete; %ld repeat certificates; %ld crowded certificates; %ld saturated certificates; %ld wide intervals verified in pseudo-random order (%ld SA lookups; %ld ended by a certificate, %ld completed); stock cost/count MAPQ\n",
+            read_no ? 1 : 2, n, lookups, wrong, scored, dropped, flushes, incomplete, over, blind, repeat, crowded, saturated,
+            wide, wide_rows, wide_cert, wide_done);
 }
 
 /* bwa_cal_md1 with NM counting only the mismatches the mode does not free (and gap lengths); MD

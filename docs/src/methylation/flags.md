@@ -1,4 +1,4 @@
-# Flags: --meth chemistry, --meth-context, --meth-scoring, --meth-mapq, --meth-tags, --set-as-failed, --chimera-qc
+# Flags: --meth chemistry, --meth-context, --meth-scoring, --meth-mapq, --meth-tags, --set-as-failed, --chimera-qc, --meth-cert-budget
 
 `--meth` itself takes an optional chemistry argument. Alongside it,
 `--meth-context` selects where a conversion is free,
@@ -459,6 +459,15 @@ bwameth.py's chimera logic always runs.
 > `--set-as-failed` is independent: when active, those flags are still set,
 > and `meth_bam_group_propagate_qcfail` propagates any `0x200` flags across
 > the read group regardless of `--chimera-qc`.
+
+## `--meth-cert-budget INT` (`aln`, single-end)
+
+The SA-lookup budget of a single-end `aln --meth` read verified with saturation certificates
+(see [`aln`](../cli/aln.md)), 1-65536, default 4,596: the same budget as reads without
+certificates, so default output is unchanged. A larger budget completes more reads whose best
+stratum is wide, at a CPU cost. It requires `--meth` and is refused with paired-end input, `-N`
+or `--known-snvs`, where no read is verified with certificates
+([#836](https://github.com/fg-labs/bwa-mem3/pull/836)).
 
 ## Flag interaction summary
 
