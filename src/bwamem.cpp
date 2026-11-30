@@ -3214,7 +3214,8 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
 // (on by default; g_bwtseed_lockstep is resolved once per run at startup, where
 // BWA3_BWTSEED_LOCKSTEP can pin it -- policy and measurements in
 // lockstep_width.h). Either way: same (rid, m, n, k, s) seeds, same order, same SAM
-// (the parity harness pins it); a seed from a BsdFirstWalk record may keep a stale l.
+// (the parity harness pins it); a seed from a BsdFirstWalk record, or one the walk's
+// k-only right-to-left start ends with, may keep a stale l.
 #if BWTSEED_LOCKSTEP_N > 1
         if (g_bwtseed_lockstep) {
             num_smem3 = fmi->bwtSeedStrategyAllPosOneThread_lockstep(enc_qdb, min_intv_ar,

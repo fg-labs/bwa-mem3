@@ -354,3 +354,65 @@ void bwa3_init_bwtseed_lockstep(void) {
                 "(resolving as if unset).\n", env);
     g_bwtseed_lockstep = (pinned == 0 || pinned == 1) ? pinned : BWA3_BWTSEED_LOCKSTEP_DEFAULT;
 }
+
+/* ---- third-pass bwtseed walks: right-to-left start (see lockstep_width.h) -- */
+
+int32_t g_bwtseed_bwd_start = 0;
+static int s_bwtseed_bwd_start_pinned = 0;
+
+int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env) {
+    if (env == NULL || env[0] == '\0') return -1;  /* unset/empty: the host default */
+    if (strcmp(env, "0") == 0) return 0;
+    if (strcmp(env, "1") == 0) return 1;
+    return -2;                                     /* invalid: report, then the host default */
+}
+
+int32_t bwa3_bwtseed_bwd_start_host_default(int is_apple, int is_intel, int is_amd,
+                                            int tier, int compact) {
+    /* macOS: on for Apple silicon (M5 Ultra, M3 Ultra), both layouts; off on
+     * an Intel Mac, which has not been measured. */
+    if (is_apple) return tier == BWAMEM3_TIER_NEON;
+    if (compact) return 1;                         /* won on every measured host */
+    if (is_intel) return 1;
+    if (tier == BWAMEM3_TIER_NEON) return 1;       /* aarch64 Linux (Graviton 4) */
+    /* AMD at AVX2 or AVX-512BW: Zen 3, Zen 4 / Zen 5 native or forced to AVX2.
+     * Explicit tiers, since NEON is not ordered against the x86 tiers. */
+    if (is_amd && (tier == BWAMEM3_TIER_AVX2 || tier == BWAMEM3_TIER_AVX512BW)) return 1;
+    return 0;  /* AMD below AVX2 (unmeasured; mem refuses an x86 tier below AVX2), any other CPU */
+}
+
+int bwa3_bwtseed_bwd_start_pinned(void) { return s_bwtseed_bwd_start_pinned; }
+
+int32_t bwa3_bwtseed_bwd_start_host_tier(void) {
+    bwamem3_simd_init();   /* idempotent; the tier includes a BWAMEM3_FORCE_TIER downgrade */
+#if defined(__aarch64__)
+    /* The arm64 rules (Apple silicon, arm64 Linux) are per CPU, not per kernel
+     * tier: a forced scalar tier (BWAMEM3_FORCE_TIER=scalar) does not change
+     * which CPU the walks run on, so it does not turn the start off. */
+    return BWAMEM3_TIER_NEON;
+#else
+    return bwamem3_simd_tier();
+#endif
+}
+
+void bwa3_init_bwtseed_bwd_start_for_host(int compact, int is_apple, int is_intel, int is_amd,
+                                          int tier) {
+    const char *env = getenv("BWA3_BWTSEED_BWD_START");
+    const int32_t pinned = bwa3_bwtseed_bwd_start_parse_env(env);
+    if (pinned == -2)
+        fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_BWTSEED_BWD_START=%s (expected 0 or 1)\n",
+                env);
+    s_bwtseed_bwd_start_pinned = pinned == 0 || pinned == 1;
+    g_bwtseed_bwd_start = s_bwtseed_bwd_start_pinned
+        ? pinned
+        : bwa3_bwtseed_bwd_start_host_default(is_apple, is_intel, is_amd, tier, compact != 0);
+}
+
+void bwa3_init_bwtseed_bwd_start(int compact) {
+    int is_amd = 0;
+    uint32_t family = 0, model = 0;
+    bwa3_host_cpu_identity(&is_amd, &family, &model);
+    bwa3_init_bwtseed_bwd_start_for_host(compact, BWA3_BWD_START_HOST_IS_APPLE,
+                                         bwa3_host_cpu_is_intel(), is_amd,
+                                         bwa3_bwtseed_bwd_start_host_tier());
+}

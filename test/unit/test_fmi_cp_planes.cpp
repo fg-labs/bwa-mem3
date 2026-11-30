@@ -90,6 +90,12 @@ long check_backward(FMI_search &f, const std::vector<CP_OCC> &cp, int64_t sp, in
         const SMEM ko = f.backwardExt_konly(in, a);
         REQUIRE(ko.s == want_s);
         if (want_s > 0) REQUIRE(ko.k == want_k);   // k is left stale on s' == 0
+        // The bwtSeed walk's right-to-left step: the same contract, but its
+        // own code (it takes the base from the read, with no per-base copy).
+        const SMEM ws = f.compact_occ() ? f.bwd_step_konly_t<true>(in, a) : f.bwd_step_konly_t<false>(in, a);
+        REQUIRE(ws.s == want_s);
+        if (want_s > 0) REQUIRE(ws.k == want_k);
+        checks += 2;
         // forwardExt reads the interval at l: it must equal swapping k and l
         // around backwardExt by the complement, whose oracle is checked above.
         SMEM fw{};
@@ -722,6 +728,30 @@ std::vector<std::vector<SeedKey>> seed_rounds(FMI_search &f, SeedBatch &b, int m
     return out;
 }
 
+// Seeds of the lockstep bwtSeed round, walking forward only and with the walks'
+// right-to-left start (g_bwtseed_bwd_start), on `b`: the number of seeds exactly
+// min_len long whose l differs between the two runs (the stale l of a walk the
+// start ended), or -1 when the runs differ in count. Restores the switch.
+int64_t bwd_start_stale_l_seeds(FMI_search &f, SeedBatch &b, int min_len, int32_t max_intv) {
+    const int32_t nr = b.size();
+    const size_t cap = (size_t)nr * (size_t)b.max_len + 1;
+    std::vector<int32_t> mi((size_t)nr, max_intv);
+    std::vector<SMEM> fwd(cap), bwd(cap);
+    const int32_t saved = g_bwtseed_bwd_start;
+    g_bwtseed_bwd_start = 0;
+    const int64_t nf = f.bwtSeedStrategyAllPosOneThread_lockstep(b.enc.data(), mi.data(), nr, b.seqs.data(),
+                                                                 b.cum.data(), min_len, fwd.data(), b.max_len);
+    g_bwtseed_bwd_start = 1;
+    const int64_t nb = f.bwtSeedStrategyAllPosOneThread_lockstep(b.enc.data(), mi.data(), nr, b.seqs.data(),
+                                                                 b.cum.data(), min_len, bwd.data(), b.max_len);
+    g_bwtseed_bwd_start = saved;
+    if (nf != nb) return -1;
+    int64_t stale = 0;
+    for (int64_t i = 0; i < nf; ++i)
+        stale += bwd[(size_t)i].n - bwd[(size_t)i].m + 1 == (uint32_t)min_len && bwd[(size_t)i].l != fwd[(size_t)i].l;
+    return stale;
+}
+
 char mutate_base(std::mt19937 &rng, char c) {
     static const char b[4] = {'A', 'C', 'G', 'T'};
     char d;
@@ -734,9 +764,13 @@ char mutate_base(std::mt19937 &rng, char c) {
 // The lockstep widths and switch are process-wide: restored on every exit,
 // a failed REQUIRE's throw included.
 struct LockstepGlobals {
-    const int32_t smem = g_smem_lockstep_n, bwt = g_bwtseed_lockstep_n, on = g_bwtseed_lockstep;
+    const int32_t smem = g_smem_lockstep_n, bwt = g_bwtseed_lockstep_n, on = g_bwtseed_lockstep,
+                  bwd = g_bwtseed_bwd_start;
     LockstepGlobals() = default;
-    ~LockstepGlobals() { g_smem_lockstep_n = smem; g_bwtseed_lockstep_n = bwt; g_bwtseed_lockstep = on; }
+    ~LockstepGlobals() {
+        g_smem_lockstep_n = smem; g_bwtseed_lockstep_n = bwt; g_bwtseed_lockstep = on;
+        g_bwtseed_bwd_start = bwd;
+    }
     LockstepGlobals(const LockstepGlobals &) = delete;
     LockstepGlobals &operator=(const LockstepGlobals &) = delete;
 };
@@ -810,6 +844,11 @@ TEST_CASE("CP_OCC_PLANES: the seeding drivers give the same seeds on narrow and 
     // default layout's on the same index. The reference repeats a block with a
     // few diverged copies so that intervals hold many rows (the numPrev > 1
     // loops), and the reads are drawn from both strands with mismatches and Ns.
+    // The bwtSeed round runs walking forward only and with its walks'
+    // right-to-left start (g_bwtseed_bwd_start), whose k-only step has its
+    // own span-relative branch. The start reads the seed jump table, so each
+    // index gets a small one (depth 4: min_len 8 and 19 take it, min_len 1
+    // cannot), and the test checks that the start ended walks on each layout.
     std::mt19937 rng(20261121);
     const std::string block = bwa_tests::random_acgt(rng, 700);
     std::vector<bwa_tests::Contig> ref;
@@ -846,33 +885,52 @@ TEST_CASE("CP_OCC_PLANES: the seeding drivers give the same seeds on narrow and 
 
     std::unique_ptr<FMI_search> narrow = load_layout(base.prefix(), /*compact=*/true);
     REQUIRE_FALSE(narrow->cp_wide);
+    {
+        const bwa_tests::ScopedEnv jump("BWA3_BWTSEED_JUMP", "4");
+        for (FMI_search *f : {dflt.get(), wide.get(), narrow.get()}) {
+            f->build_seed_jump_table(2);
+            REQUIRE(f->seed_jump_built());
+        }
+    }
 
     LockstepGlobals restore;   // a failed REQUIRE must not leak the widths into later tests
     SeedBatch b(reads);
     size_t n_seeds = 0;
     bool multi = false;
-    for (int32_t width : {1, 5, 16}) {
-        g_smem_lockstep_n = width;
-        g_bwtseed_lockstep_n = width;
-        g_bwtseed_lockstep = 1;
-        for (int min_len : {1, 8, 19}) {
-            CAPTURE(width);
-            CAPTURE(min_len);
-            const auto want = seed_rounds(*dflt, b, min_len, /*t=*/3, /*max_intv=*/20);
-            const auto got = seed_rounds(*wide, b, min_len, /*t=*/3, /*max_intv=*/20);
-            const auto got_n = seed_rounds(*narrow, b, min_len, /*t=*/3, /*max_intv=*/20);
-            REQUIRE(want.size() == got.size());
-            REQUIRE(want.size() == got_n.size());
-            for (size_t round = 0; round < want.size(); round++) {
-                CAPTURE(round);
-                CHECK(got[round] == want[round]);
-                CHECK(got_n[round] == want[round]);
-                n_seeds += want[round].size();
-                for (const SeedKey &k : want[round]) multi |= std::get<4>(k) > 1;
+    for (int32_t bwd : {0, 1}) {
+        for (int32_t width : {1, 5, 16}) {
+            g_bwtseed_bwd_start = bwd;
+            g_smem_lockstep_n = width;
+            g_bwtseed_lockstep_n = width;
+            g_bwtseed_lockstep = 1;
+            for (int min_len : {1, 8, 19}) {
+                CAPTURE(bwd);
+                CAPTURE(width);
+                CAPTURE(min_len);
+                const auto want = seed_rounds(*dflt, b, min_len, /*t=*/3, /*max_intv=*/20);
+                const auto got = seed_rounds(*wide, b, min_len, /*t=*/3, /*max_intv=*/20);
+                const auto got_n = seed_rounds(*narrow, b, min_len, /*t=*/3, /*max_intv=*/20);
+                REQUIRE(want.size() == got.size());
+                REQUIRE(want.size() == got_n.size());
+                for (size_t round = 0; round < want.size(); round++) {
+                    CAPTURE(round);
+                    CHECK(got[round] == want[round]);
+                    CHECK(got_n[round] == want[round]);
+                    n_seeds += want[round].size();
+                    for (const SeedKey &k : want[round]) multi |= std::get<4>(k) > 1;
+                }
             }
         }
     }
     MESSAGE("seeds compared: " << n_seeds);
     CHECK(n_seeds > 0);
     CHECK(multi);   // some interval spans several rows, so the general loops ran
+    // The right-to-left start ran on every layout (else the bwd leg compared
+    // forward walks only).
+    for (FMI_search *f : {dflt.get(), wide.get(), narrow.get()}) {
+        const int64_t stale = bwd_start_stale_l_seeds(*f, b, 19, 20);
+        CAPTURE(f->cp_wide);
+        CAPTURE(f->compact_occ());
+        CHECK(stale > 0);
+    }
 }

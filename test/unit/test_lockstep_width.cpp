@@ -20,12 +20,17 @@
 #include "../../src/lockstep_width.h"
 #include "../../src/lockstep_width_internal.h"
 #include "../../src/simd_dispatch.h"
+#include "run_in_child.h"
+#include "scoped_env.h"
+#include "temp_dir.h"
 
 #include <cstdint>  // INT32_MAX
 #include <cstdio>   // snprintf
 #include <cstdlib>  // getenv, setenv, unsetenv
 #include <initializer_list>
 #include <string>
+#include <sys/wait.h>  // WIFEXITED
+#include <unistd.h>    // _exit
 
 // Stringify a macro's *value* (two-level expansion) so the configured widths
 // can be fed to parse_env as decimal string literals.
@@ -192,6 +197,162 @@ TEST_CASE("bwtseed lockstep: init resolves default from the compile-time default
     g_bwtseed_lockstep = saved_global;
 }
 
+// --- BWA3_BWTSEED_BWD_START: the third-pass walks' right-to-left start ---
+
+TEST_CASE("bwtseed right-to-left start: parse classifies unset, 0/1 and invalid"
+          * doctest::test_suite("unit/smem")) {
+    CHECK(bwa3_bwtseed_bwd_start_parse_env(NULL) == -1);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("")   == -1);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("0")  == 0);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("1")  == 1);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("2")   == -2);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("on")  == -2);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("01")  == -2);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env(" 1")  == -2);
+    CHECK(bwa3_bwtseed_bwd_start_parse_env("1 ")  == -2);
+}
+
+TEST_CASE("bwtseed right-to-left start: host default per platform, vendor, tier and layout"
+          * doctest::test_suite("unit/smem")) {
+    // Arguments: is_apple, is_intel, is_amd, tier, compact.
+    const int AVX512 = BWAMEM3_TIER_AVX512BW, AVX2 = BWAMEM3_TIER_AVX2,
+              SSE41 = BWAMEM3_TIER_SSE41, NEON = BWAMEM3_TIER_NEON;
+    for (int compact = 0; compact <= 1; ++compact) {
+        CAPTURE(compact);
+        // Intel: on at every tier, both layouts.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 1, 0, AVX512, compact) == 1);
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 1, 0, AVX2, compact) == 1);
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 1, 0, SSE41, compact) == 1);
+        // arm64 Linux (NEON, not macOS): on, both layouts.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 0, NEON, compact) == 1);
+        // AMD at the AVX-512BW tier (Zen 4 / Zen 5 native): on, both layouts.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, AVX512, compact) == 1);
+        // AMD at the AVX2 tier (Zen 3; Zen 4/5 forced to AVX2): on, both layouts.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, AVX2, compact) == 1);
+        // macOS on Apple silicon (NEON): on, both layouts.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(1, 0, 0, NEON, compact) == 1);
+        // macOS on an Intel Mac (not measured): off on both layouts.
+        CHECK(bwa3_bwtseed_bwd_start_host_default(1, 1, 0, AVX2, compact) == 0);
+        CHECK(bwa3_bwtseed_bwd_start_host_default(1, 1, 0, AVX512, compact) == 0);
+    }
+    // AMD below AVX2 (not measured): off on the default layout, on with the
+    // compact one.
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, SSE41, 0) == 0);
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, SSE41, 1) == 1);
+    // Another x86 vendor (neither Intel nor AMD): off on the default layout even
+    // at AVX-512BW, on with the compact one.
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 0, AVX512, 0) == 0);
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 0, AVX2, 0) == 0);
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 0, AVX2, 1) == 1);
+    // No SIMD tier resolved (scalar): off on the default layout.
+    CHECK(bwa3_bwtseed_bwd_start_host_default(0, 0, 1, BWAMEM3_TIER_NONE, 0) == 0);
+}
+
+TEST_CASE("bwtseed right-to-left start: init takes a pin alone and falls back to the host default"
+          * doctest::test_suite("unit/smem")) {
+    const int32_t saved_global = g_bwtseed_bwd_start;
+    const char *saved_env = getenv("BWA3_BWTSEED_BWD_START");
+    const bool had_env = saved_env != NULL;
+    const std::string saved_env_val = had_env ? saved_env : "";
+    bwamem3_simd_init();
+    int is_amd = 0;
+    uint32_t family = 0, model = 0;
+    bwa3_host_cpu_identity(&is_amd, &family, &model);
+    const int32_t tier = bwa3_bwtseed_bwd_start_host_tier();
+    const int32_t host = bwa3_bwtseed_bwd_start_host_default(
+        BWA3_BWD_START_HOST_IS_APPLE, bwa3_host_cpu_is_intel(), is_amd, tier, 0);
+    const int32_t host_compact = bwa3_bwtseed_bwd_start_host_default(
+        BWA3_BWD_START_HOST_IS_APPLE, bwa3_host_cpu_is_intel(), is_amd, tier, 1);
+
+    setenv("BWA3_BWTSEED_BWD_START", "1", 1);
+    bwa3_init_bwtseed_bwd_start(0);
+    CHECK(g_bwtseed_bwd_start == 1);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 1);
+
+    setenv("BWA3_BWTSEED_BWD_START", "0", 1);
+    bwa3_init_bwtseed_bwd_start(0);
+    CHECK(g_bwtseed_bwd_start == 0);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 1);
+
+    unsetenv("BWA3_BWTSEED_BWD_START");   // a later unset run gets the host default, not the pin
+    bwa3_init_bwtseed_bwd_start(0);
+    CHECK(g_bwtseed_bwd_start == host);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 0);
+
+    setenv("BWA3_BWTSEED_BWD_START", host ? "0" : "1", 1);
+    bwa3_init_bwtseed_bwd_start(0);
+    REQUIRE(g_bwtseed_bwd_start == !host);
+    setenv("BWA3_BWTSEED_BWD_START", "yes", 1);   // invalid: the host default (the warning: below)
+    bwa3_init_bwtseed_bwd_start(0);
+    CHECK(g_bwtseed_bwd_start == host);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 0);
+
+    unsetenv("BWA3_BWTSEED_BWD_START");   // the layout reaches the host default...
+    bwa3_init_bwtseed_bwd_start(1);
+    CHECK(g_bwtseed_bwd_start == host_compact);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 0);
+    setenv("BWA3_BWTSEED_BWD_START", "0", 1);  // ...and a pin still overrides it
+    bwa3_init_bwtseed_bwd_start(1);
+    CHECK(g_bwtseed_bwd_start == 0);
+    CHECK(bwa3_bwtseed_bwd_start_pinned() == 1);
+
+    if (had_env) setenv("BWA3_BWTSEED_BWD_START", saved_env_val.c_str(), 1);
+    else unsetenv("BWA3_BWTSEED_BWD_START");
+    g_bwtseed_bwd_start = saved_global;
+}
+
+TEST_CASE("bwtseed right-to-left start: init passes the layout through to the installed default"
+          * doctest::test_suite("unit/smem")) {
+    // On every CI host the default is the same for both layouts, so the live
+    // init cannot show the layout reaching the default. Here the host is given:
+    // another x86 vendor at AVX2 is on only with the compact layout.
+    const int32_t saved_global = g_bwtseed_bwd_start;
+    const int AVX2 = BWAMEM3_TIER_AVX2;
+    {
+        const bwa_tests::ScopedEnv env("BWA3_BWTSEED_BWD_START", NULL);
+        bwa3_init_bwtseed_bwd_start_for_host(0, /*is_apple=*/0, /*is_intel=*/0, /*is_amd=*/0, AVX2);
+        CHECK(g_bwtseed_bwd_start == 0);
+        CHECK(bwa3_bwtseed_bwd_start_pinned() == 0);
+        bwa3_init_bwtseed_bwd_start_for_host(1, 0, 0, 0, AVX2);
+        CHECK(g_bwtseed_bwd_start == 1);
+        CHECK(bwa3_bwtseed_bwd_start_pinned() == 0);
+        // An Intel Mac is off on both layouts.
+        bwa3_init_bwtseed_bwd_start_for_host(1, 1, 1, 0, AVX2);
+        CHECK(g_bwtseed_bwd_start == 0);
+    }
+    {
+        const bwa_tests::ScopedEnv env("BWA3_BWTSEED_BWD_START", "1");   // a pin beats the layout
+        bwa3_init_bwtseed_bwd_start_for_host(0, 0, 0, 0, AVX2);
+        CHECK(g_bwtseed_bwd_start == 1);
+        CHECK(bwa3_bwtseed_bwd_start_pinned() == 1);
+    }
+#if defined(__aarch64__)
+    // arm64: the rules key on the CPU, so the tier is NEON whatever kernel tier is forced.
+    CHECK(bwa3_bwtseed_bwd_start_host_tier() == BWAMEM3_TIER_NEON);
+#endif
+    g_bwtseed_bwd_start = saved_global;
+}
+
+TEST_CASE("bwtseed right-to-left start: only an invalid value is reported"
+          * doctest::test_suite("unit/smem")) {
+    const char *vals[] = {NULL, "", "0", "1", "yes"};
+    bwa_tests::TempDir dir{"bwd_start_env"};
+    const std::string err = dir.file("err");
+    for (const char *val : vals) {
+        const bwa_tests::ScopedEnv env("BWA3_BWTSEED_BWD_START", val);
+        CAPTURE(val ? val : "(unset)");
+        const int status = bwa_tests::run_in_child([] {
+            bwa3_init_bwtseed_bwd_start(0);
+            _exit(0);
+        }, err.c_str());
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == 0);
+        const bool warned = dir.read("err").find(
+            "[W::bwa-mem3] ignoring BWA3_BWTSEED_BWD_START=yes (expected 0 or 1)") != std::string::npos;
+        CHECK(warned == (val != NULL && std::string(val) == "yes"));
+    }
+}
+
 // --- bwa3_bwtseed_width_parse_env: classify the BWA3_BWTSEED_LOCKSTEP_N override ---
 //
 // The third-pass lockstep WIDTH override (distinct from the 0/1 on/off pin above).
@@ -297,6 +458,18 @@ TEST_CASE("host width: x86 vendor check matches only AuthenticAMD in EBX/EDX/ECX
     // Swapped ECX/EDX (the string read in EBX, ECX, EDX order) is rejected.
     CHECK(bwa3_x86_vendor_is_amd(reg4("Auth"), reg4("enti"), reg4("cAMD")) == 0);
     CHECK(bwa3_x86_vendor_is_amd(0, 0, 0) == 0);
+}
+
+TEST_CASE("host width: x86 vendor check matches only GenuineIntel in EBX/EDX/ECX order"
+          * doctest::test_suite("unit/smem")) {
+    // "GenuineIntel" = EBX "Genu", EDX "ineI", ECX "ntel".
+    CHECK(bwa3_x86_vendor_is_intel(reg4("Genu"), reg4("ntel"), reg4("ineI")) != 0);
+    CHECK(bwa3_x86_vendor_is_intel(0x756e6547u, 0x6c65746eu, 0x49656e69u) != 0);
+    CHECK(bwa3_x86_vendor_is_intel(reg4("Auth"), reg4("cAMD"), reg4("enti")) == 0);
+    CHECK(bwa3_x86_vendor_is_intel(reg4("Hygo"), reg4("uine"), reg4("nGen")) == 0);
+    // Swapped ECX/EDX is rejected.
+    CHECK(bwa3_x86_vendor_is_intel(reg4("Genu"), reg4("ineI"), reg4("ntel")) == 0);
+    CHECK(bwa3_x86_vendor_is_intel(0, 0, 0) == 0);
 }
 
 TEST_CASE("host width: x86 family and model decode"

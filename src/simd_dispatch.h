@@ -109,6 +109,10 @@ void bwamem3_print_version_simd(FILE *f);
  * the raw registers in their natural order and a swapped ECX/EDX is rejected. */
 int bwa3_x86_vendor_is_amd(uint32_t ebx, uint32_t ecx, uint32_t edx);
 
+/* Nonzero iff CPUID leaf 0's vendor registers spell "GenuineIntel" ("Genu"
+ * "ineI" "ntel" in EBX, EDX, ECX); arguments as bwa3_x86_vendor_is_amd. */
+int bwa3_x86_vendor_is_intel(uint32_t ebx, uint32_t ecx, uint32_t edx);
+
 /* Display family from CPUID leaf 1 EAX: the base family (bits 11:8), plus the
  * extended family (bits 27:20) when the base family is 0xF. */
 uint32_t bwa3_x86_cpu_family(uint32_t leaf1_eax);
@@ -123,6 +127,10 @@ uint32_t bwa3_x86_cpu_model(uint32_t leaf1_eax);
  * display family and model. A non-x86 build (or a compiler without <cpuid.h>)
  * reports 0 / 0 / 0. */
 void bwa3_host_cpu_identity(int *is_amd, uint32_t *family, uint32_t *model);
+
+/* Nonzero iff this host's CPUID vendor is "GenuineIntel", from the same once-read
+ * cache as bwa3_host_cpu_identity. 0 on a non-x86 build or without <cpuid.h>. */
+int bwa3_host_cpu_is_intel(void);
 
 /* Nonzero for known AMD Zen 3 identities: family 0x19, models 0x00-0x0F or
  * 0x20-0x5F. Other models, including unrecognized ones, return zero. Zen 3 and
