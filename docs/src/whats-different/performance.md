@@ -496,9 +496,15 @@ catches an original rebuilt with its N runs moved, and a contig that starts
 with a NUL byte, which the `.amb` bookkeeping does not record as an ambiguous
 base; it does not detect base edits outside the ambiguous runs.
 
-[PENDING: `mem --meth` CPU, wall and peak RSS on a 5M-pair EM-seq slice against
-the hg38 `--meth` index, paired and single-end, compare on and off, on each
-measured host.]
+Measured with `mem --meth -t 16` on a 5M-pair EM-seq slice against the hg38
+`--meth` index, same-host A/B, clang 19.1.7, paired per-rep median CPU (user +
+sys) of the compare on against the same binary with `BWA3_METH_S1_TEXT=0`
+(paired-end / single-end): AMD Zen 4 (AVX-512BW, 12 reps) −0.60% / −2.08%,
+AMD Zen 3 (AVX2) −1.29% / −2.25%, Intel Sapphire Rapids (AVX-512BW) −1.03% /
+−1.75%, Graviton4 (NEON) −0.68% / −1.56% (6 reps each). Peak RSS was
+unchanged, and output was byte-identical on every run. Loading the seed index's
+own pac (about 1.6 GB) and running the existing compare on it costs the same CPU
+but 1.4–1.8 GB more peak RSS on every host.
 
 Without `--meth` the walk's code is unchanged: the `--meth` path runs its own
 instantiation of the lockstep driver, and the plain path only gains a check,
