@@ -65,6 +65,7 @@
 // --smem-dedup meets equal SMEMs of different reads).
 
 #include "doctest/doctest.h"
+#include "scoped_env.h"
 #include "temp_index.h"
 
 #include <algorithm>
@@ -938,7 +939,14 @@ TEST_CASE("bwtSeedStrategyAllPosOneThread: round-3 seeds are the forward walk's 
 TEST_CASE("mem_collect_smem: the three rounds sorted equal the oracle under -k -r -y -s and --smem-dedup"
           * doctest::test_suite("unit/mem_seed")) {
     Fixture &f = fixture();
-    FMI_search *fmi = index_at(3);
+    // At the depth a genome-scale reference loads by default (12), not the
+    // small fixture's size-capped default: this case covers the production
+    // table (358 MB) against the oracle. The index is the shared one's twin.
+    const bwa_tests::ScopedEnv deep_table("BWA3_BWTSEED_JUMP", "12");
+    bwa_tests::TempIndex deep(f.ref, 3);
+    deep.drop_files();
+    FMI_search *fmi = deep.fmi();
+    REQUIRE(fmi->seed_jump_built());
     Batch b(f.reads);
     LockstepGuard guard;
     std::unique_ptr<mem_opt_t, void (*)(void *)> opt(mem_opt_init(), free);

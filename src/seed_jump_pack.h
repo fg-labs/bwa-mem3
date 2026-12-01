@@ -4,10 +4,10 @@
  * A read base is one byte, 0..3 for ACGT and 4 or more otherwise.
  *
  * Both take the run a word at a time when it is at least eight bases long:
- * a walk packs seed_jump_depth (10 by default) bases at every start, and the
- * byte-at-a-time loop was a load, a shift and a branch per base. Only bytes
- * inside [q, q + n) are read: a run that is not a multiple of eight ends with
- * a word that overlaps the one before it. */
+ * a walk packs seed_jump_depth (12 by default on hg38) bases at every start,
+ * and the byte-at-a-time loop was a load, a shift and a branch per base. Only
+ * bytes inside [q, q + n) are read: a run that is not a multiple of eight ends
+ * with a word that overlaps the one before it. */
 
 #ifndef BWA_MEM3_SEED_JUMP_PACK_H
 #define BWA_MEM3_SEED_JUMP_PACK_H

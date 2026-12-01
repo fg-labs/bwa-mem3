@@ -644,6 +644,14 @@ class FMI_search: public indexEle
      * BWA3_BWTSEED_JUMP=0 or build_seed_jump=false). The bwtSeed walks' jumps
      * and their right-to-left start read it; without it every walk steps. */
     bool seed_jump_built() const { return seed_jump != NULL; }
+    /* The deepest seed jump table BWA3_BWTSEED_JUMP accepts (358 MB). An
+     * enumerator, so tests can compare with it without a definition. */
+    enum : int32_t { kSeedJumpDepthMax = 12 };
+    /* The table depth an unset or empty BWA3_BWTSEED_JUMP selects for an index
+     * of reference_seq_len BWT rows: the deepest level whose strings mostly
+     * occur in the index (see FMI_search.cpp), kSeedJumpDepthMax on a
+     * genome-scale reference. */
+    static int32_t seed_jump_default_depth(int64_t reference_seq_len);
 
     /* --meth loads the seed index without its pac. Let the unique-match text
      * compare read the seed text through the ORIGINAL reference instead: a
@@ -800,8 +808,8 @@ private:
          * attach reject reference_seq_len > 2^39 - 1), so they pack into two
          * words: w0 = k | l[0, 24) << 40, w1 = l[24, 40) | s << 16. s, the
          * field a walk tests first, decodes with one shift. A 16-byte entry
-         * never straddles a cache line, and depth 11 takes 89.5 MB instead of
-         * the 134 MB of three int64_t fields. */
+         * never straddles a cache line, and depth 12 takes 358 MB instead of
+         * the 537 MB of three int64_t fields. */
         struct SeedJumpEntry {
             uint64_t w0, w1;
             static constexpr uint64_t kMask40 = ((uint64_t)1 << 40) - 1;

@@ -57,7 +57,8 @@ back to loading from disk.
 Running multiple `bwa-mem3 mem` instances in parallel is efficient when the
 samples are independent and the machine has enough cores. The shared-memory
 index eliminates disk contention, so the bottleneck becomes CPU and memory
-bandwidth.
+bandwidth. Each instance still holds its own seed jump table, 358 MB on hg38,
+outside the shared segment.
 
 Guidelines for `N`-core machines:
 

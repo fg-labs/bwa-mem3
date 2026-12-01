@@ -18,7 +18,11 @@ peak RSS  ≈  resident index  +  per-batch working set
 **Resident index.** The FM-index, packed reference (`.pac`), and related
 structures are loaded once and shared across all threads (there is no per-thread
 copy). For hg38 the resident index baseline is roughly **9.9 GiB**. This is fixed
-for a given reference and does not change with `-t` or `-K`.
+for a given reference and does not change with `-t` or `-K`. Each process also
+builds its own seed jump table, 358 MB on hg38 (smaller on smaller references;
+`BWA3_BWTSEED_JUMP` sets its depth, see
+[Performance → Seed jump table](../whats-different/performance.md#seed-jump-table-pr-672)).
+The measurements below predate that table's depth-12 default on hg38.
 
 The loader packs the SA samples' high parts, one byte each on disk, to one bit
 in memory on hg38, so the resident index is smaller than the files on disk.
@@ -154,7 +158,8 @@ The levers, in order of preference:
    adjusting `-K` first so you keep your cores busy.
 3. **Use `bwa-mem3 shm`** if you run several samples on one host: the index is
    mapped from a shared segment and its pages are shared across processes, so the
-   ~9.9 GiB index is paid once rather than per process. See
+   ~9.9 GiB index is paid once rather than per process. The seed jump table
+   (358 MB on hg38) is not in the segment: each process still builds its own. See
    [Quick start: shared-memory index](../getting-started/quick-shm.md).
 
 > **Tip — a silent OOM looks like a truncated BAM**
