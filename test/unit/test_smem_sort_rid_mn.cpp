@@ -73,10 +73,34 @@ std::vector<SMEM> oracle(std::vector<SMEM> a)
     return a;
 }
 
+std::vector<SMEM> gathered(const std::vector<SMEM> &in, SmemSortScratch &scratch);
+
+// The in-place sort; every array also goes through the gather entry point,
+// which must give the same SMEMs in the same order.
 std::vector<SMEM> fused(std::vector<SMEM> a, SmemSortScratch &scratch)
 {
+    const std::vector<SMEM> g = gathered(a, scratch);
     smem_sort_rid_mn(a.data(), (int64_t)a.size(), scratch);
+    bool same = g.size() == a.size();
+    for (size_t k = 0; same && k < a.size(); k++) same = same_smem(g[k], a[k]);
+    CHECK_MESSAGE(same, "smem_sort_rid_mn_gather differs from smem_sort_rid_mn");
     return a;
+}
+
+// smem_sort_rid_mn_gather's result, copied out of wherever it was returned.
+// The source array must come back untouched: the caller may not rely on it,
+// but a gather that wrote into it would be the copy back this entry point
+// exists to skip.
+std::vector<SMEM> gathered(const std::vector<SMEM> &in, SmemSortScratch &scratch)
+{
+    std::vector<SMEM> a(in);
+    const SMEM *r = smem_sort_rid_mn_gather(a.data(), (int64_t)a.size(), scratch);
+    if (a.size() <= 1) CHECK(r == a.data());
+    else               CHECK(r == scratch.tmp);
+    bool untouched = true;
+    for (size_t k = 0; untouched && k < a.size(); k++) untouched = same_smem(a[k], in[k]);
+    CHECK_MESSAGE(untouched, "smem_sort_rid_mn_gather modified its input array");
+    return std::vector<SMEM>(r, r + a.size());
 }
 
 bool same_smem(const SMEM &x, const SMEM &y)

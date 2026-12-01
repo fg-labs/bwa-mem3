@@ -781,10 +781,10 @@ static void check_subtree(FMI_search *fmi, int L, uint32_t code, const Walk &w, 
 {
     const FMI_search::SeedJumpEntry &e = fmi->seed_jump[FMI_search::seed_jump_level_off(L) + code];
     (*checked)++;
-    if (e.k != w.k || e.l != w.l || e.s != w.s) {
+    if (e.k() != w.k || e.l() != w.l || e.s() != w.s) {
         if (*bad < 5)
             fprintf(stderr, "  level %d code %u: table (%lld, %lld, %lld) != stepped (%lld, %lld, %lld)\n",
-                    L, code, (long long)e.k, (long long)e.l, (long long)e.s,
+                    L, code, (long long)e.k(), (long long)e.l(), (long long)e.s(),
                     (long long)w.k, (long long)w.l, (long long)w.s);
         (*bad)++;
     }
@@ -896,13 +896,13 @@ static bool check_table_text(FMI_search *fmi, const TextOracle &o, int D)
             for (int i = 0; i < L; i++) rc[(size_t)i] = (uint8_t)(3 - p[(size_t)(L - 1 - i)]);
             const FMI_search::SeedJumpEntry &e = fmi->seed_jump[FMI_search::seed_jump_level_off(L) + code];
             const int64_t s = brute_count(o, p);
-            bool ok = e.s == s;
-            if (ok && s > 0) ok = e.k == sa_lower(o, p) && e.l == sa_lower(o, rc);
+            bool ok = e.s() == s;
+            if (ok && s > 0) ok = e.k() == sa_lower(o, p) && e.l() == sa_lower(o, rc);
             checked++;
             if (!ok) {
                 if (bad < 5)
                     fprintf(stderr, "  level %d code %u: table (%lld, %lld, %lld), text s %lld k %lld l %lld\n",
-                            L, code, (long long)e.k, (long long)e.l, (long long)e.s, (long long)s,
+                            L, code, (long long)e.k(), (long long)e.l(), (long long)e.s(), (long long)s,
                             (long long)sa_lower(o, p), (long long)sa_lower(o, rc));
                 bad++;
             }

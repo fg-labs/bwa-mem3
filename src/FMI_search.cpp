@@ -54,6 +54,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include "fm_index_writer.h"   /* FMI_BWT2BIT_HDR_BYTES */
 #include "ksort.h"        /* smem_sort_rid_mn: per-rid introsort on (key, idx) pairs */
 #include "smem_parked.h"
+#include "seed_jump_pack.h"   /* seed_jump_pack, seed_run_non_acgt */
 #include "profiling.h"
 #include "libsais_build.h"
 
@@ -1002,10 +1003,11 @@ bool FMI_search::shm_scalars_ok(const uint8_t *scalars, int64_t sizes[3],
  * base as before; 2..SEED_JUMP_DEPTH_MAX = the table's depth), default
  * SEED_JUMP_DEPTH_DEFAULT. Unset or empty silently means the default, as for
  * the other integer knobs; any other value is reported and the default used. An internal tuning knob: output is byte-identical
- * at every value. At depth D the table holds (4^(D+1) - 4) / 3 entries of 24
- * bytes: 2 MB at 8, 33.6 MB at 10, 134 MB at 11, 537 MB at 12. */
+ * at every value. At depth D the table holds (4^(D+1) - 4) / 3 entries of 16
+ * bytes: 1.4 MB at 8, 22.4 MB at 10, 89.5 MB at 11, 358 MB at 12. */
 #define SEED_JUMP_DEPTH_DEFAULT 10
 #define SEED_JUMP_DEPTH_MAX     12
+static_assert(SEED_JUMP_DEPTH_MAX <= 16, "seed_jump_pack packs at most 16 bases");
 /* Levels 1..SEED_JUMP_PREFIX are built serially; deeper levels are built per
  * subtree of a SEED_JUMP_PREFIX-base prefix (64 of them), one subtree at a time
  * per worker, so no level needs a barrier. */
@@ -1049,25 +1051,21 @@ void FMI_search::seed_jump_children_t(int L, int64_t first, int64_t n)
 #ifdef ENABLE_PREFETCH
         if (i + SEED_JUMP_PF < n) {
             const SeedJumpEntry &q = par[i + SEED_JUMP_PF];
-            _mm_prefetch(cp_line<PL>(q.l), _MM_HINT_T0);
-            _mm_prefetch(cp_line<PL>(q.l + q.s), _MM_HINT_T0);
+            _mm_prefetch(cp_line<PL>(q.l()), _MM_HINT_T0);
+            _mm_prefetch(cp_line<PL>(q.l() + q.s()), _MM_HINT_T0);
         }
 #endif
         SMEM smem_;
         memset(&smem_, 0, sizeof(smem_));
-        smem_.k = par[i].l;
-        smem_.l = par[i].k;
-        smem_.s = par[i].s;
+        smem_.k = par[i].l();
+        smem_.l = par[i].k();
+        smem_.s = par[i].s();
         /* All four before any store, so the compiler can share the two
          * blocks' loads and popcounts among them (a store to ch[] may alias
          * cp_occ). */
         SMEM r[4];
         for (int c = 0; c < 4; c++) r[c] = backwardExt_t<PL>(smem_, (uint8_t)(3 - c));
-        for (int c = 0; c < 4; c++) {
-            ch[i * 4 + c].k = r[c].l;
-            ch[i * 4 + c].l = r[c].k;
-            ch[i * 4 + c].s = r[c].s;
-        }
+        for (int c = 0; c < 4; c++) ch[i * 4 + c].set(r[c].l, r[c].k, r[c].s);
     }
 }
 
@@ -1100,6 +1098,12 @@ void FMI_search::build_seed_jump_table(int n_threads)
     seed_jump_depth = 0;
     const int D = seed_jump_env_depth();
     if (D < 2) return;
+    /* An entry packs k, l and s in 40 bits each (SeedJumpEntry). All three are
+     * at most reference_seq_len + 1, and load_index and the shm attach refuse
+     * reference_seq_len > 0x7fffffffff (2^39 - 1) before the table is built,
+     * so they fit; this restates that bound where the packing relies on it. */
+    xassert(reference_seq_len > 0 && reference_seq_len <= 0x7fffffffffLL,
+            "seed jump table: reference_seq_len out of range for 40-bit entries");
 
     const int64_t total = seed_jump_level_off(D + 1);
     const size_t bytes = (size_t)total * sizeof(SeedJumpEntry);
@@ -1114,9 +1118,7 @@ void FMI_search::build_seed_jump_table(int n_threads)
     seed_jump_depth = D;
 
     for (int a = 0; a < 4; a++) {   // bsd_init_slot's 1-base interval
-        seed_jump[a].k = count[a];
-        seed_jump[a].l = count[3 - a];
-        seed_jump[a].s = count[a + 1] - count[a];
+        seed_jump[a].set(count[a], count[3 - a], count[a + 1] - count[a]);
     }
     const int P = D < SEED_JUMP_PREFIX ? D : SEED_JUMP_PREFIX;
     for (int L = 2; L <= P; L++)
@@ -2344,29 +2346,39 @@ void FMI_search::ls_prefetch_cp_occ(const BatchSlot *s)
 #endif
 }
 
-// The 2-bit code of q[0..n), first base most significant, for a jump-table
-// lookup; *any is the OR of the n bases, so *any >= 4 when one is an N.
-static inline uint32_t seed_jump_pack(const uint8_t *q, int32_t n, uint32_t *any)
-{
-    uint32_t code = 0, a = 0;
-    for (int32_t i = 0; i < n; i++) {
-        code = (code << 2) | (q[i] & 3u);
-        a |= q[i];
-    }
-    *any = a;
-    return code;
-}
-
-// Hint a jump-table entry: a 24-byte entry can straddle two lines.
+// Hint a jump-table entry: one line, since a 16-byte entry in the 64-byte
+// aligned table never straddles two.
 inline void FMI_search::seed_jump_prefetch(const SeedJumpEntry *e)
 {
 #ifdef ENABLE_PREFETCH
     _mm_prefetch((const char *)e, _MM_HINT_T0);
-    _mm_prefetch((const char *)e + sizeof(SeedJumpEntry) - 1, _MM_HINT_T0);
 #else
     (void)e;
 #endif
 }
+
+#if defined(__aarch64__)
+#define LS_PREFETCH_NEXT_READ 1
+// Hint the read bases q[0..n) that the next slot fill starts its walk on. A
+// batch's reads are encoded together, long before the seeding passes reach
+// them, and a fill's first step loads its read's bases unhinted; the re-seeding
+// pass and the later calls of the first pass also take their reads out of
+// order. The first 256 bases and the last: a longer read's walk streams on
+// from there. A hint only, used by both the SMEM and the bwtSeed driver.
+// Built on aarch64 only; x86-64 builds compile both drivers without it.
+static inline void seed_prefetch_read(const uint8_t *q, int32_t n)
+{
+#ifdef ENABLE_PREFETCH
+    if (n <= 0) return;
+    const int32_t lim = n < 256 ? n : 256;
+    for (int32_t off = 0; off < lim; off += 64) _mm_prefetch((const char *)q + off, _MM_HINT_T0);
+    _mm_prefetch((const char *)q + n - 1, _MM_HINT_T0);
+#else
+    (void)q;
+    (void)n;
+#endif
+}
+#endif
 
 // Populate a slot from the caller's input arrays at the given input_idx.
 // After this call either:
@@ -2440,8 +2452,12 @@ void FMI_search::ls_init_slot(BatchSlot *s,
                 s->jdp   = d;
                 s->phase = PH_FWD_TABLE;
 #ifdef ENABLE_PREFETCH
+                /* Level offsets by their recurrence (as ls_advance_forward_table
+                 * walks them) instead of seed_jump_level_off's divide per level. */
+                int64_t off = seed_jump_level_off(1);
                 for (int32_t L = 2; L <= d; L++) {
-                    seed_jump_prefetch(seed_jump + seed_jump_level_off(L) + (code >> (2 * (d - L))));
+                    off = off * 4 + 4;   // seed_jump_level_off(L)
+                    seed_jump_prefetch(seed_jump + off + (code >> (2 * (d - L))));
                 }
 #endif
             }
@@ -2904,9 +2920,9 @@ void FMI_search::ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
         const SeedJumpEntry *e = seed_jump + off + (code >> (2 * (dp - d)));
         const int32_t j = x + d - 1;
         SMEM nw = cur;
-        nw.k = e->k;
-        nw.l = e->l;
-        nw.s = e->s;
+        nw.k = e->k();
+        nw.l = e->l();
+        nw.s = e->s();
         nw.n = j;
 
         top[-1 - numPrev] = cur;
@@ -3464,8 +3480,7 @@ void FMI_search::bsd_plan_jump(BwtSeedSlot *s, const uint8_t *enc_qdb,
         const uint8_t *q = enc_qdb + s->offset + s->x;
         uint32_t any;
         if (!s->fwd && s->max_intv > 0 && s->x + minSeedLen <= s->readlength) {
-            uint32_t head = 0;
-            for (int32_t i = 1; i < minSeedLen - jd; i++) head |= q[i];
+            const uint32_t head = seed_run_non_acgt(q + 1, minSeedLen - jd - 1);
             const uint32_t code = seed_jump_pack(q + minSeedLen - jd, jd, &any);
             if ((head | any) < 4) {
                 s->jump = jlev + code;
@@ -3649,10 +3664,10 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
         if (s->jump != nullptr) {
             const SeedJumpEntry e = *s->jump;
             s->jump   = nullptr;
-            s->smem.k = e.k;
-            s->smem.s = e.s;
+            s->smem.k = e.k();
+            s->smem.s = e.s();
             s->j      = s->x + minSeedLen - jd;
-            if (e.s != 0) {
+            if (s->smem.s != 0) {
                 bsd_prefetch_cp_occ_k<PL>(s);
                 return;
             }
@@ -3690,9 +3705,9 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
     if (s->jump != nullptr) {
         const SeedJumpEntry e = *s->jump;
         s->jump   = nullptr;
-        s->smem.k = e.k;
-        s->smem.l = e.l;
-        s->smem.s = e.s;
+        s->smem.k = e.k();
+        s->smem.l = e.l();
+        s->smem.s = e.s();
         s->smem.n = s->x + jd - 1;
         s->j      = s->x + jd;
         bsd_prefetch_cp_occ<PL>(s);
@@ -4015,6 +4030,14 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
                                  rid_array, seq_, query_cum_len_ar, enc_qdb, bsd_hint);
                     if (sl->phase == PH_FWD) ls_prefetch_cp_occ<PL>(sl);
                     next_input++;
+#ifdef LS_PREFETCH_NEXT_READ
+                    if (next_input < numReads) {
+                        // the walk the next fill starts (seed_prefetch_read)
+                        const int32_t nr = rid_array[next_input];
+                        const int32_t nx = query_pos_array[next_input];
+                        seed_prefetch_read(enc_qdb + query_cum_len_ar[nr] + nx, seq_[nr].l_seq - nx);
+                    }
+#endif
                 } else {
                     sl->input_idx = -1;
                     sl->ready = false;
@@ -4039,6 +4062,13 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
                 if (sl->phase == PH_FWD) ls_prefetch_cp_occ<PL>(sl);
                 next_input++;
                 idle--;
+#ifdef LS_PREFETCH_NEXT_READ
+                if (next_input < numReads) {
+                    const int32_t nr = rid_array[next_input];
+                    const int32_t nx = query_pos_array[next_input];
+                    seed_prefetch_read(enc_qdb + query_cum_len_ar[nr] + nx, seq_[nr].l_seq - nx);
+                }
+#endif
             }
         }
     }
@@ -4267,6 +4297,10 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
                 if (slots[s].phase == BSD_FWD && slots[s].jump == nullptr)
                     bsd_prefetch_cp_occ<PL>(&slots[s]);
                 next_input++;
+#ifdef LS_PREFETCH_NEXT_READ
+                if (next_input < numReads)   // the read the next fill walks (seed_prefetch_read)
+                    seed_prefetch_read(enc_qdb + query_cum_len_ar[next_input], seq_[next_input].l_seq);
+#endif
             } else {
                 slots[s].input_idx = -1;
                 slots[s].ready     = false;
@@ -4279,7 +4313,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
 
 
 /* ---- Shared pieces of the SMEM rid counting sort (sortSMEMs and
- * smem_sort_rid_mn). ---- */
+ * smem_sort_rid_mn / smem_sort_rid_mn_gather). ---- */
 
 /* Grow a reused scratch buffer to hold at least `need` elements: free + fresh
  * 64-byte-aligned allocation, null-checked, never shrunk (so a buffer is
@@ -4344,7 +4378,7 @@ void FMI_search::sortSMEMs(SMEM *matchArray,
      * read (rid) becomes contiguous, reads in ascending rid order, and SMEMs of
      * one rid keep their incoming relative order. No (m, n) order is applied.
      *
-     * The aligner no longer calls this (mem_collect_smem uses smem_sort_rid_mn,
+     * The aligner no longer calls this (mem_collect_smem uses smem_sort_rid_mn_gather,
      * which also orders each read by (m, n)); it is kept for the integration
      * tests, which diff its output, so its order must not change. The
      * smem_sort_rid_mn unit test pins it to a stable sort by rid.
@@ -4378,7 +4412,7 @@ void FMI_search::sortSMEMs(SMEM *matchArray,
     }
 }
 
-/* (sort key, source index) pair for smem_sort_rid_mn; forward-declared as
+/* (sort key, source index) pair for smem_sort_rid_mn_gather; forward-declared as
  * SmemKeyIdx in FMI_search.h so the layout stays private to this file. */
 struct smem_key_idx
 {
@@ -4393,7 +4427,7 @@ struct smem_key_idx
 #define smem_key_lt(a, b) ((a).key < (b).key)
 KSORT_INIT(smem_key_idx, SmemKeyIdx, smem_key_lt)
 
-void smem_sort_rid_mn(SMEM *a, int64_t n, SmemSortScratch &scratch)
+SMEM *smem_sort_rid_mn_gather(SMEM *a, int64_t n, SmemSortScratch &scratch)
 {
     /* Same result as sortSMEMs (nthreads = 1) followed by a per-rid
      * ks_introsort(mem_intv1), by construction:
@@ -4404,11 +4438,14 @@ void smem_sort_rid_mn(SMEM *a, int64_t n, SmemSortScratch &scratch)
      *    identically-ordering comparator on the same keys, so it makes the same
      *    comparisons and applies the same swaps -- the same permutation, ties
      *    included;
-     *  - each SMEM is then gathered into scratch and copied back (two 48-byte
-     *    moves, against a scatter + copy-back + every sort shift before).
+     *  - each SMEM is then gathered into scratch (one 48-byte move, against a
+     *    scatter + copy-back + every sort shift before); smem_sort_rid_mn
+     *    copies the result back for a caller that needs it in place.
      * The rid buckets come straight from the counting offsets, so no rescan
      * for rid boundaries is needed either. */
-    if (n <= 1) return;
+    if (n <= 1) return a;
+    /* a must not be scratch.tmp (header): the gather below reads a while it
+     * writes tmp. Not checked here, to keep this function's code unchanged. */
 
     uint32_t minRid;
     int64_t range = smem_rid_range(a, n, &minRid);
@@ -4433,8 +4470,14 @@ void smem_sort_rid_mn(SMEM *a, int64_t n, SmemSortScratch &scratch)
 
     for (int64_t i = 0; i < n; i++)
         tmp[i] = a[p[i].idx];
-    /* tmp is distinct scratch storage and cannot overlap a */
-    memcpy(a, tmp, (size_t)n * sizeof(SMEM));
+    return tmp;
+}
+
+void smem_sort_rid_mn(SMEM *a, int64_t n, SmemSortScratch &scratch)
+{
+    const SMEM *sorted = smem_sort_rid_mn_gather(a, n, scratch);
+    /* the gather target is distinct scratch storage and cannot overlap a */
+    if (sorted != a) memcpy(a, sorted, (size_t)n * sizeof(SMEM));
 }
 
 

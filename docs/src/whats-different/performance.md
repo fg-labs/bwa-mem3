@@ -432,15 +432,21 @@ lockstep disabled (`SMEM_LOCKSTEP_N` or `BWTSEED_LOCKSTEP_N` set to 1 or less)
 still builds it but steps that pass's walks from the FM index, as before. The
 walks reach the same intervals and take the same exits, so
 output is expected to be byte-identical. It was measured byte-identical on the
-HG00096 slice on the three hosts and SIMD tiers in the table below, and the unit
-tests check interval parity on the phiX fixture.
+HG00096 slice on the three hosts and SIMD tiers in the table below (with the
+table's original 24-byte entries, see below), and the unit tests check interval
+parity on the phiX fixture.
 
-Each process builds its own table, with the index-load threads: 33.6 MB at the
-default depth. That includes an index attached from shared memory
+Each process builds its own table, with the index-load threads: 22.4 MB at the
+default depth (16 bytes per entry). That includes an index attached from shared memory
 (`bwa-mem3 shm`), which builds its copy after the attach, because the table is
-not part of the staged segment.
+not part of the staged segment. An entry packs the interval's k, l and s, each
+below 2^40, into two 64-bit words; it first held them as three 64-bit integers
+(24 bytes, 33.6 MB at depth 10), which is the table every measurement in this
+section ran with.
 
-Whole-aligner `mem -t 16` on a 5M-pair WGS slice (HG00096, 2x150, hg38), clang
+Measured with the 24-byte entries, before the 16-byte packing, the
+word-at-a-time lookup code and the aarch64 next-read hint at a lockstep slot
+refill (this paragraph, the table and the next one): whole-aligner `mem -t 16` on a 5M-pair WGS slice (HG00096, 2x150, hg38), clang
 19.1.7, index in shared memory (so every run includes the table build), median
 of the paired per-rep difference against the same build without the table over
 6 interleaved reps, with its bootstrap 95% CI. Output was byte-identical on every run
@@ -455,11 +461,25 @@ on each of these hosts.
 On the first 200k pairs of the same slice, with the index loaded from the page
 cache on every run (so the load and the table build are a larger share of the
 wall), 12 reps gave −0.61% to −0.71% wall on the three hosts. On those runs
-peak RSS rose by 26 MB to 44 MB (paired median), in line with the table's size.
+peak RSS rose by 26 MB to 44 MB (paired median), in line with the table's size then
+(33.6 MB).
+
+The 16-byte entries ([PR #843](https://github.com/fg-labs/bwa-mem3/pull/843))
+against the 24-byte ones, same-host A/B, clang 19.1.7,
+`mem -t 16` on the 5M-pair hg38 WGS slice, default depth (10), mean and standard
+error of the paired per-rep CPU (user + sys) difference: AMD Zen 4 (AVX-512BW,
+12 reps) +0.20 ± 0.17% paired-end and +0.52 ± 0.26% single-end (3 and 5 of 12
+reps lower, not resolved from zero), AMD Zen 3 (AVX2, 10 reps) −0.01 ± 0.08%
+single-end. On Zen 4 the field decode adds 0.14% (paired) and 0.26% (single-end)
+user-space instructions. Wall tracked CPU, peak RSS moved by under 0.04 GB in
+either direction, and output was byte-identical on every run. The packing is a
+memory change: it saves 11.2 MB per process at depth 10 and 179 MB at
+depth 12. Intel Sapphire Rapids and Graviton4 ran it only together with the
+neighboring seeding changes, which were faster as a group on all four hosts.
 
 | Variable | Effect |
 |---|---|
-| `BWA3_BWTSEED_JUMP=<n>` | Table depth, for all three seeding passes (the first- and second-pass SMEM walks and the third-pass bwtSeed walks): `0` builds no table (every walk steps from its first base), `2`–`12` sets the depth (2 MB at 8, 33.6 MB at 10, 134 MB at 11, 537 MB at 12; default 10). An unset or empty value (`BWA3_BWTSEED_JUMP=`) silently keeps the default; any other value is reported to stderr and the default used. The depth cannot change output by design: the table only replaces a walk's first steps with a lookup of the interval those same steps reach (each entry is built with the walk's own forward step), so the walk resumes from the same interval and takes the same exits. Whole-aligner output was measured byte-identical only between the default depth and no table (the WGS runs above). At every accepted value (`0` and each of `2`–`12`), `test/run_unit_tests.sh` runs the two lockstep parity tests (`smem_lockstep_parity_test`, `bwtseed_lockstep_parity_test`) on the checked-in reference fixture and requires every case, each comparing the table-reading lockstep driver with the scalar driver field by field, to pass with the same per-case seed and SMEM counts as at the default depth; `seed_jump_table_test` checks every table entry against the stepped walk at depths 2–5 and 10. CI runs that harness on Linux x86-64 (AVX2 build), Linux arm64 and macOS arm64 (NEON). |
+| `BWA3_BWTSEED_JUMP=<n>` | Table depth, for all three seeding passes (the first- and second-pass SMEM walks and the third-pass bwtSeed walks): `0` builds no table (every walk steps from its first base), `2`–`12` sets the depth (1.4 MB at 8, 22.4 MB at 10, 89.5 MB at 11, 358 MB at 12; default 10). An unset or empty value (`BWA3_BWTSEED_JUMP=`) silently keeps the default; any other value is reported to stderr and the default used. The depth cannot change output by design: the table only replaces a walk's first steps with a lookup of the interval those same steps reach (each entry is built with the walk's own forward step), so the walk resumes from the same interval and takes the same exits. Whole-aligner output was measured byte-identical only between the default depth and no table (the WGS runs above, 24-byte entries). At every accepted value (`0` and each of `2`–`12`), `test/run_unit_tests.sh` runs the two lockstep parity tests (`smem_lockstep_parity_test`, `bwtseed_lockstep_parity_test`) on the checked-in reference fixture and requires every case, each comparing the table-reading lockstep driver with the scalar driver field by field, to pass with the same per-case seed and SMEM counts as at the default depth; `seed_jump_table_test` checks every table entry against the stepped walk at depths 2–5 and 10. CI runs that harness on Linux x86-64 (AVX2 build), Linux arm64 and macOS arm64 (NEON). |
 
 ## Unique-match text compare under `--meth` ([PR #842](https://github.com/fg-labs/bwa-mem3/pull/842))
 
