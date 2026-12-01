@@ -39,8 +39,8 @@ int main(int argc, char **argv) {
     // this many BWT rows) with s > 0 so the staging loop's step computation
     // actually reaches the max_occ divide this test targets.
     SMEM smem;
-    smem.rid = 0; smem.m = 0; smem.n = 0;
-    smem.k = 0; smem.l = 0; smem.s = 5;
+    smem.k_rid = smem_k_rid(0, 0); smem.m = 0; smem.n = 0;
+    smem.l = 0; smem.s = 5;
 
     int64_t coords[8];
     int64_t coord_count, id;
@@ -107,8 +107,8 @@ int main(int argc, char **argv) {
     // a build.
     SMEM empty[2];
     for (int i = 0; i < 2; i++) {
-        empty[i].info = 0; empty[i].rid = 0; empty[i].m = 0; empty[i].n = 0;
-        empty[i].k = 3; empty[i].l = 0; empty[i].s = 0;
+        empty[i].k_rid = smem_k_rid(3, 0); empty[i].m = 0; empty[i].n = 0;
+        empty[i].l = 0; empty[i].s = 0;
     }
     coord_count = 0; id = 0;
     fmi_seed_sa_prefetch(h, empty, NULL, &coord_count, 2, 4, 0, &id);

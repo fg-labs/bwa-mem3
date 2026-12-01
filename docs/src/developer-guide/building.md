@@ -71,8 +71,8 @@ on clusters with uniform hardware); the kernels still dispatch at runtime:
 
 | Command | SIMD level | `ARCH_FLAGS` |
 |---|---|---|
-| `make arch=avx2` | AVX2 | `-mavx2` |
-| `make arch=avx512bw` | AVX-512BW | `-mavx512f -mavx512bw -mprefer-vector-width=256` |
+| `make arch=avx2` | AVX2 | `-mavx2 -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt` |
+| `make arch=avx512bw` | AVX-512BW | `-mavx512f -mavx512bw -mprefer-vector-width=256 -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt` |
 | `make arch=native` | host CPU features | `-march=native` |
 
 `ARCH_FLAGS` applies to the non-kernel code only. The kernel objects are compiled at every

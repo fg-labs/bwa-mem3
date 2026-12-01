@@ -80,27 +80,26 @@ int main(int argc, char *argv[]) {
                 /* keep sp and ep = sp + s strictly in-bounds for cp_occ reads */
                 if (sp + s >= ref_len) continue;
                 for (uint8_t a = 0; a < 4; a++) {
-                    SMEM smem;
-                    smem.rid = 0;
+                    SmemIntv smem;
                     smem.m = 0;
                     smem.n = 0;
                     smem.k = sp;
                     smem.l = 12345;  /* sentinel: konly must not depend on l */
                     smem.s = s;
 
-                    SMEM full  = fmi->backwardExt(smem, a);
-                    SMEM konly = fmi->backwardExt_konly(smem, a);
+                    SmemIntv full  = fmi->backwardExt(smem, a);
+                    SmemIntv konly = fmi->backwardExt_konly(smem, a);
 
                     checked++;
                     if (s == 1) s1_checked++;
 
                     if (col_on) {
-                        const SMEM ref = FMI_search::backwardExt_konly_cp(fmi->cp_occ, fmi->count[a], smem, a);
-                        const SMEM col = FMI_search::backwardExt_konly_col(FMI_search::cp_col(fmi->cp_occ, a),
+                        const SmemIntv ref = FMI_search::backwardExt_konly_cp(fmi->cp_occ, fmi->count[a], smem, a);
+                        const SmemIntv col = FMI_search::backwardExt_konly_col(FMI_search::cp_col(fmi->cp_occ, a),
                                                                            fmi->count[a], smem);
                         col_checked++;
                         if (col.k != ref.k || col.s != ref.s || col.l != ref.l || col.m != ref.m ||
-                            col.n != ref.n || col.rid != ref.rid) {
+                            col.n != ref.n) {
                             if (col_mismatch < 10)
                                 fprintf(stderr, "[FAIL] column form mismatch: sp=%lld s=%d a=%d "
                                         "cp k=%lld s=%lld col k=%lld s=%lld\n",

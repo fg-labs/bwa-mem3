@@ -71,6 +71,12 @@ int bwamem3_x86_kernel_tier(int avx512bw, int avx512vl, int avx512dq,
 int bwamem3_format_host_floor_error(char *buf, size_t bufsz,
                                     int host_tier, int build_tier);
 
+/* Pure formatter: the refusal for an x86 host that reports AVX2 but hides one
+ * of BMI1/BMI2/LZCNT/MOVBE/POPCNT, which the avx2 and avx512bw floors also use
+ * (used in place of bwamem3_format_host_floor_error on such a host). Same
+ * buffer contract. */
+int bwamem3_format_scalar_ext_error(char *buf, size_t bufsz, int build_tier);
+
 /* Returns 1 if the running host can execute this binary's compiled-in
  * instructions, 0 otherwise. Reads the raw host capability (independent
  * of BWAMEM3_FORCE_TIER) so the query reflects the SIGILL risk for the

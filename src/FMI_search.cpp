@@ -1070,7 +1070,7 @@ void FMI_search::seed_jump_children_t(int L, int64_t first, int64_t n)
             _mm_prefetch(cp_line<PL>(q.l() + q.s()), _MM_HINT_T0);
         }
 #endif
-        SMEM smem_;
+        SmemIntv smem_;
         memset(&smem_, 0, sizeof(smem_));
         smem_.k = par[i].l();
         smem_.l = par[i].k();
@@ -1078,7 +1078,7 @@ void FMI_search::seed_jump_children_t(int L, int64_t first, int64_t n)
         /* All four before any store, so the compiler can share the two
          * blocks' loads and popcounts among them (a store to ch[] may alias
          * cp_occ). */
-        SMEM r[4];
+        SmemIntv r[4];
         for (int c = 0; c < 4; c++) r[c] = backwardExt_t<PL>(smem_, (uint8_t)(3 - c));
         for (int c = 0; c < 4; c++) ch[i * 4 + c].set(r[c].l, r[c].k, r[c].s);
     }
@@ -1572,7 +1572,9 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     // scalar bounds checks (a bad reference_seq_len/count[]/sentinel_index drives
     // smem.k past cp_occ on the first backwardExt -> wrong seeds, not a crash).
     // xassert survives an EXTRA_CXXFLAGS=-DNDEBUG opt-out build; a plain assert would not.
-    xassert(reference_seq_len > 0 && reference_seq_len <= 0x7fffffffffLL,
+    // That bound (FMI_MAX_REF_SEQ_LEN) is also what lets an SMEM record keep k
+    // in SMEM_K_BITS bits beside its rid (FMI_search.h).
+    xassert(reference_seq_len > 0 && reference_seq_len <= FMI_MAX_REF_SEQ_LEN,
             "FMI index: reference_seq_len out of bounds (corrupt .bwt.2bit.64?)");
 
     fprintf(stderr, "* Reference seq len for bi-index = %lld\n", (long long)reference_seq_len);
@@ -1846,8 +1848,8 @@ void FMI_search::getSMEMsOnePosOneThread_t(uint8_t *enc_qdb,
     int64_t numTotalSmem = *__numTotalSmem;
     // Heap-allocate to avoid stack overflow on long reads (PacBio HiFi /
     // ONT 1 Mbp+); mirrors the lockstep path's max_readlength sizing.
-    int64_t prevArray_bytes = (int64_t)max_readlength * sizeof(SMEM);
-    SMEM *prevArray = (SMEM *)_mm_malloc((size_t)prevArray_bytes, 64);
+    int64_t prevArray_bytes = (int64_t)max_readlength * sizeof(SmemIntv);
+    SmemIntv *prevArray = (SmemIntv *)_mm_malloc((size_t)prevArray_bytes, 64);
     assert_not_null(prevArray, prevArray_bytes, prevArray_bytes);
 
     // Hoist the FM-index cumulative-count table into a local for the batch (as
@@ -1863,6 +1865,7 @@ void FMI_search::getSMEMsOnePosOneThread_t(uint8_t *enc_qdb,
     {
         int x = query_pos_array[i];
         int32_t rid = rid_array[i];
+        xassert((uint32_t)rid <= SMEM_RID_MAX, "seeding: read id beyond SMEM_RID_MAX");
         int next_x = x + 1;
 
         int readlength = seq_[rid].l_seq;
@@ -1872,9 +1875,7 @@ void FMI_search::getSMEMsOnePosOneThread_t(uint8_t *enc_qdb,
 
         if(a < 4)
         {
-            SMEM smem;
-            smem.info = 0;   // carries no SA tag (ls_s1_sa_tag)
-            smem.rid = rid;
+            SmemIntv smem;
             smem.m = x;
             smem.n = x;
             smem.k = counts[a];
@@ -1896,7 +1897,7 @@ void FMI_search::getSMEMsOnePosOneThread_t(uint8_t *enc_qdb,
                     // l-cumulation is what produces it. So backwardExt_konly (which drops the
                     // backward-phase-dead l-chain) does NOT apply to the forward pass; the full
                     // backwardExt is required. konly is backward-only by construction.
-                    SMEM newSmem = forwardExt_t<PL>(smem, a);
+                    SmemIntv newSmem = forwardExt_t<PL>(smem, a);
                     newSmem.n = j;
 
                     int32_t s_neq_mask = newSmem.s != smem.s;
@@ -1930,13 +1931,13 @@ void FMI_search::getSMEMsOnePosOneThread_t(uint8_t *enc_qdb,
                 numPrev++;
             }
 
-            SMEM *prev;
+            SmemIntv *prev;
             prev = prevArray;
 
             int p;
             for(p = 0; p < (numPrev/2); p++)
             {
-                SMEM temp = prev[p];
+                SmemIntv temp = prev[p];
                 prev[p] = prev[numPrev - p - 1];
                 prev[numPrev - p - 1] = temp;
             }
@@ -1974,15 +1975,15 @@ void FMI_search::getSMEMsOnePosOneThread_t(uint8_t *enc_qdb,
                 }
                 for(p = 0; p < numPrev; p++)
                 {
-                    SMEM smem = prev[p];
-                    SMEM newSmem = backwardExt_t<PL>(smem, a);
+                    SmemIntv smem = prev[p];
+                    SmemIntv newSmem = backwardExt_t<PL>(smem, a);
                     newSmem.m = j;
 
                     if((newSmem.s < min_intv_array[i]) && ((smem.n - smem.m + 1) >= minSeedLen))
                     {
                         cur_j = j;
 
-                        matchArray[numTotalSmem++] = smem;
+                        matchArray[numTotalSmem++] = smem_record(smem, (uint32_t)rid);
                         break;
                     }
                     if((newSmem.s >= min_intv_array[i]) && (newSmem.s != curr_s))
@@ -1999,9 +2000,9 @@ void FMI_search::getSMEMsOnePosOneThread_t(uint8_t *enc_qdb,
                 p++;
                 for(; p < numPrev; p++)
                 {
-                    SMEM smem = prev[p];
+                    SmemIntv smem = prev[p];
 
-                    SMEM newSmem = backwardExt_t<PL>(smem, a);
+                    SmemIntv newSmem = backwardExt_t<PL>(smem, a);
                     newSmem.m = j;
 
 
@@ -2023,11 +2024,11 @@ void FMI_search::getSMEMsOnePosOneThread_t(uint8_t *enc_qdb,
             }
             if(numPrev != 0)
             {
-                SMEM smem = prev[0];
+                SmemIntv smem = prev[0];
                 if(((smem.n - smem.m + 1) >= minSeedLen))
                 {
 
-                    matchArray[numTotalSmem++] = smem;
+                    matchArray[numTotalSmem++] = smem_record(smem, (uint32_t)rid);
                 }
                 numPrev = 0;
             }
@@ -2067,38 +2068,12 @@ enum LockstepPhase : uint8_t {
  * 1 sample in 8 rows; sa_compx is per index) and a pac read. */
 static constexpr int32_t LS_S1_MIN_REST = 16;
 
-/* The text position of a unique forward match, kept in SMEM.info (a field
- * nothing else reads) for SA resolution. When ls_s1_lf_step resolves
- * v = SA[k] for a walk that started at start_pos (the match's m), it stores
- * q = v - start_pos with bit 63 set. Every SMEM the walk emits from that
- * entry, the entry itself or a backward extension of it, has s == 1 and
- * SA[k] = q + m: a backward step that keeps s == 1 moves the one suffix's
- * start a base left (SA[LF(k)] = SA[k] - 1) as it moves m a base left.
- * get_sa_entries_prefetch then writes the coordinate q + m instead of walking
- * k to a sampled row a second time, when its caller trusts the tag (see
- * trust_s1_tag there). mem_collect_smem then passes the tag on by containment
- * (s1_tag_contained). Every other SMEM the seeding path makes has info 0. */
-static constexpr uint64_t LS_S1_SA_TAG = 1ULL << 63;
-static inline uint64_t ls_s1_sa_tag(int64_t q)
-{
-    return LS_S1_SA_TAG | ((uint64_t)q & ~LS_S1_SA_TAG);
-}
-static inline int64_t ls_s1_sa_q(uint64_t info)
-{
-    return (int64_t)(info << 1) >> 1;   // q, sign-extended from bit 62
-}
-/* A unique match carrying the tag, and its one SA coordinate (q + m). */
-static inline bool ls_s1_tagged(const SMEM &smem)
-{
-    return smem.s == 1 && (smem.info & LS_S1_SA_TAG) != 0;
-}
-static inline int64_t ls_s1_sa_coord(const SMEM &smem)
-{
-    return ls_s1_sa_q(smem.info) + (int64_t)smem.m;
-}
+/* The unique-match SA tag (ls_s1_sa_tag, ls_s1_sa_q, ls_s1_tagged,
+ * ls_s1_sa_coord) is defined in FMI_search.h, beside smem_record, so the tests
+ * use the production encoding. */
 
 /* An untagged s == 1 SMEM U of a read that lies inside a tagged SMEM T of the
- * same read (m_T <= m_U and n_U <= n_T) takes T's info unchanged: read[m_U..n_U]
+ * same read (m_T <= m_U and n_U <= n_T) takes T's tag (its l) unchanged: read[m_U..n_U]
  * occurs once in the text, and T's one occurrence, at q_T + m_T, holds it at
  * q_T + m_U, so SA[k_U] = q_T + m_U, the relation the tag states. Any T that
  * contains U gives the same q. a[0..n) is one read's SMEMs sorted by (m, n)
@@ -2114,32 +2089,34 @@ static inline int64_t ls_s1_sa_coord(const SMEM &smem)
  * precondition is therefore checked (one predictable compare per SMEM). */
 void FMI_search::s1_tag_contained(SMEM *a, int64_t n)
 {
+    if (n <= 0) return;
     int64_t best_n = -1;      // largest n_T over the tagged s == 1 SMEMs before i
-    uint64_t best_info = 0;
+    int64_t best_tag = 0;
     int64_t run = 0;          // first index of i's m run
     uint32_t m_prev = UINT32_MAX;
+    const uint32_t rid0 = smem_rid(&a[0]);
     for (int64_t i = 0; i < n; i++) {
-        const uint64_t info = a[i].info;
+        const int64_t tag = a[i].l;   // the SA tag when bit 63 is set (ls_s1_tagged)
         const uint32_t m = a[i].m;
         const bool s1 = a[i].s == 1;
         const int64_t ni = (int64_t)a[i].n;
-        if (__builtin_expect(i != 0 && !(a[i].rid == a[0].rid &&
+        if (__builtin_expect(i != 0 && !(smem_rid(&a[i]) == rid0 &&
                                          (m > m_prev || (m == m_prev && a[i].n >= a[i - 1].n))), 0))
             err_fatal(__func__, "SMEMs must be one read's, sorted by (m, n), but SMEM %lld "
                       "(rid %u, m %u, n %u) follows SMEM %lld (rid %u, m %u, n %u) and the "
-                      "run started at rid %u", (long long)i, a[i].rid, a[i].m, a[i].n,
-                      (long long)(i - 1), a[i - 1].rid, a[i - 1].m, a[i - 1].n, a[0].rid);
+                      "run started at rid %u", (long long)i, smem_rid(&a[i]), a[i].m, a[i].n,
+                      (long long)(i - 1), smem_rid(&a[i - 1]), a[i - 1].m, a[i - 1].n, rid0);
         run = (m == m_prev) ? run : i;
         m_prev = m;
-        if (s1 & ((info & LS_S1_SA_TAG) != 0)) {
+        if (s1 & (((uint64_t)tag & LS_S1_SA_TAG) != 0)) {
             for (int64_t j = run; j < i; j++)
-                if (a[j].s == 1 && (a[j].info & LS_S1_SA_TAG) == 0) a[j].info = info;
+                if (a[j].s == 1 && ((uint64_t)a[j].l & LS_S1_SA_TAG) == 0) a[j].l = tag;
             if (ni > best_n) {
                 best_n = ni;
-                best_info = info;
+                best_tag = tag;
             }
         } else {
-            a[i].info = (s1 & (ni <= best_n)) ? best_info : info;
+            a[i].l = (s1 & (ni <= best_n)) ? best_tag : tag;
         }
     }
 }
@@ -2265,8 +2242,8 @@ size_t FMI_search::ls_meth_seg(int64_t p) const
 // inside getSMEMsOnePosOneThread_lockstep keeps the per-call reuse
 // behavior unchanged; only the cleanup point moves.
 struct LockstepSmemCache {
-    SMEM  *prev     = nullptr;
-    SMEM  *match    = nullptr;
+    SmemIntv *prev  = nullptr;
+    SMEM     *match = nullptr;
     size_t per_slot = 0;
     int32_t n_slots = 0;   // lockstep width the buffers were sized for
     ~LockstepSmemCache() {
@@ -2295,7 +2272,7 @@ struct FMI_search::BatchSlot {
     int32_t next_x;
 
     // Walk state (mirrors scalar locals).
-    SMEM smem;                   // current SA interval
+    SmemIntv smem;               // current SA interval
     int32_t j;                   // current query position in the active phase's inner loop
     int32_t cur_j;               // backward phase bookkeeping (scalar's cur_j)
     LockstepPhase phase;
@@ -2312,9 +2289,9 @@ struct FMI_search::BatchSlot {
     // above the buffer's base. ls_prepare_backward points prev at it, leaving
     // prev[0..numPrev) in the reversed order the scalar path builds by
     // swapping, with no swap; the backward phase reads and compacts via prev.
-    SMEM    *prev;
-    SMEM    *prev_top;
-    SMEM    *match_buf;
+    SmemIntv *prev;
+    SmemIntv *prev_top;
+    SMEM     *match_buf;         // the read's emitted records (smem_record)
 
     // Unique-match text compare (PH_S1_LF, PH_S1_CMP): the LF walk's current
     // row and step count, then (PH_S1_CMP) the text position of read base j.
@@ -2335,6 +2312,14 @@ struct FMI_search::BatchSlot {
     BsdFirstWalk *bsd;
     int32_t bsd_j;
     int32_t bsd_intv;
+    // The unique-match SA tag (ls_s1_sa_tag; 0 = none yet) and the first prev
+    // entry pushed since it was set. The tag lives here and not in smem.l
+    // while the forward phase runs, because that phase still reads l (the
+    // --meth seed-hole fallback steps forward again, and ls_s1_compare copies
+    // l into the BsdFirstWalk record); ls_prepare_backward moves it into the l
+    // of prev entries s1_first.. once l is dead.
+    int32_t  s1_first;
+    uint64_t s1_tag;
 };
 
 template <bool PL>
@@ -2414,7 +2399,9 @@ void FMI_search::ls_init_slot(BatchSlot *s,
 {
     s->input_idx   = input_idx;
     s->rid         = rid_array[input_idx];
+    xassert((uint32_t)s->rid <= SMEM_RID_MAX, "seeding: read id beyond SMEM_RID_MAX");
     s->bsd_j       = INT32_MAX;
+    s->s1_tag      = 0;   // no text position yet (ls_s1_sa_tag)
     s->start_pos   = query_pos_array[input_idx];
     s->min_intv    = min_intv_array[input_idx];
     /* backwardExt_konly leaves the new k stale on its s'->0 exit and relies on
@@ -2435,8 +2422,6 @@ void FMI_search::ls_init_slot(BatchSlot *s,
     int32_t x = s->start_pos;
     uint8_t a = enc_qdb[s->offset + x];
     if (a < 4) {
-        s->smem.info = 0;   // no text position yet (ls_s1_sa_tag)
-        s->smem.rid = s->rid;
         s->smem.m   = x;
         s->smem.n   = x;
         s->smem.k   = count[a];
@@ -2560,7 +2545,7 @@ void FMI_search::ls_advance_forward_step(BatchSlot *s, const uint8_t *enc_qdb,
         return;
     }
 
-    SMEM newSmem = forwardExt_t<PL>(s->smem, a);
+    SmemIntv newSmem = forwardExt_t<PL>(s->smem, a);
     newSmem.n = s->j;
 
     int32_t s_neq_mask = (newSmem.s != s->smem.s);
@@ -2808,6 +2793,15 @@ int32_t FMI_search::ls_meth_text_match(const uint8_t *q, int32_t j, int32_t rl,
     return j;
 }
 
+/* Write the slot's SA tag into the l of the prev entries pushed since it was
+ * set (s1_first .. numPrev - 1, in push order; entry p is prev_top[-1 - p]).
+ * Their l is dead from here on: the backward phase steps k and s only. */
+inline void FMI_search::ls_s1_tag_prev(BatchSlot *s)
+{
+    for (int32_t p = s->s1_first; p < s->numPrev; p++)
+        s->prev_top[-1 - p].l = (int64_t)s->s1_tag;
+}
+
 // One pass of a unique match's SA walk: one LF step from lf_row toward a
 // sampled row, or, on a sampled (or the sentinel) row, the match's text
 // position. call_one_step is the SA resolver's own step, with the exact
@@ -2824,8 +2818,12 @@ void FMI_search::ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac)
     }
     // v = SA[k], where read[m..n] starts in the text; read base j = n + 1
     // faces text base v + (j - m). Keep v for SA resolution (ls_s1_sa_tag);
-    // m is still the walk's start_pos here.
-    s->smem.info = ls_s1_sa_tag(v - (int64_t)s->smem.m);
+    // m is still the walk's start_pos here. The entries the walk pushes from
+    // now on carry the tag (ls_s1_tag_prev); one already set by an earlier
+    // compare of this walk stays on the entries pushed under it.
+    if (s->s1_tag != 0) ls_s1_tag_prev(s);
+    s->s1_tag   = ls_s1_sa_tag(v - (int64_t)s->smem.m);
+    s->s1_first = s->numPrev;
     const int64_t t = v + (int64_t)(s->j - (int32_t)s->smem.m);
     s->lf_row = t;
     s->phase  = PH_S1_CMP;
@@ -2924,9 +2922,9 @@ void FMI_search::ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
     const uint32_t code = s->jcode;
     const int32_t x = s->start_pos;
     const int32_t min_intv = s->min_intv;
-    SMEM *const top = s->prev_top;
+    SmemIntv *const top = s->prev_top;
     int32_t numPrev = s->numPrev;
-    SMEM cur = s->smem;
+    SmemIntv cur = s->smem;
     s->jdp = 0;
 
     int64_t off = seed_jump_level_off(1);
@@ -2934,7 +2932,7 @@ void FMI_search::ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
         off = off * 4 + 4;   // seed_jump_level_off(d)
         const SeedJumpEntry *e = seed_jump + off + (code >> (2 * (dp - d)));
         const int32_t j = x + d - 1;
-        SMEM nw = cur;
+        SmemIntv nw = cur;
         nw.k = e->k();
         nw.l = e->l();
         nw.s = e->s();
@@ -2992,6 +2990,9 @@ void FMI_search::ls_prepare_backward(BatchSlot *s, int32_t minSeedLen)
 {
     static_assert(sizeof(void *) != 8 || sizeof(BatchSlot) == 168,
                   "BatchSlot size changed: update the slot-size comments");
+    // The forward phase is over: l is dead in every prev entry, so the ones
+    // pushed under the unique-match tag take it there (ls_s1_sa_tag).
+    if (s->s1_tag != 0) ls_s1_tag_prev(s);
     // The forward phase wrote its numPrev entries downward from prev_top, so
     // from the last one written they run in the reversed order the scalar path
     // makes by swapping. The backward phase's compaction writes prev[numCurr]
@@ -3010,9 +3011,9 @@ void FMI_search::ls_prepare_backward(BatchSlot *s, int32_t minSeedLen)
         // The backward outer loop cannot execute (start_pos == 0): run its
         // final prev[0] emit now, as ls_advance_backward_step's DONE would on
         // the slot's next visit, so the slot is refilled in this one.
-        SMEM smem = s->prev[0];
+        SmemIntv smem = s->prev[0];
         if ((smem.n - smem.m + 1) >= minSeedLen) {
-            s->match_buf[s->match_count++] = smem;
+            s->match_buf[s->match_count++] = smem_record(smem, (uint32_t)s->rid);
         }
         s->numPrev = 0;
         s->phase = PH_DONE;
@@ -3045,13 +3046,13 @@ __attribute__((always_inline)) inline
 int32_t FMI_search::ls_backward_one(BatchSlot *s, int a, int32_t minSeedLen)
 {
     const CpView cpv = cp_view();
-    SMEM smem = s->prev[0];
-    SMEM newSmem = backwardExt_konly_rt(cpv, count[a], smem, a);
+    SmemIntv smem = s->prev[0];
+    SmemIntv newSmem = backwardExt_konly_rt(cpv, count[a], smem, a);
     newSmem.m = s->j;
     if (newSmem.s < s->min_intv) {
         if ((smem.n - smem.m + 1) >= minSeedLen) {
             s->cur_j = s->j;
-            s->match_buf[s->match_count++] = smem;
+            s->match_buf[s->match_count++] = smem_record(smem, (uint32_t)s->rid);
         }
         return 0;
     }
@@ -3071,7 +3072,7 @@ int32_t FMI_search::ls_backward_one(BatchSlot *s, int a, int32_t minSeedLen)
  * and match_buf[] are driver-owned buffers that overlap neither the slot nor
  * the index, so this is byte-identical. Returns numCurr. */
 template <int A, bool WIDE>
-int32_t FMI_search::ls_backward_general(BatchSlot *s, SMEM *prev, int32_t numPrev, int32_t min_intv,
+int32_t FMI_search::ls_backward_general(BatchSlot *s, SmemIntv *prev, int32_t numPrev, int32_t min_intv,
                                         int32_t j, int32_t minSeedLen, int64_t count_a, int a)
 {
     const CpView cpv = cp_view();
@@ -3080,12 +3081,12 @@ int32_t FMI_search::ls_backward_general(BatchSlot *s, SMEM *prev, int32_t numPre
     int32_t curr_s = -1;   /* int32_t, as the loops have always kept it */
     int p;
     for (p = 0; p < numPrev; p++) {
-        SMEM smem = prev[p];
-        SMEM newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, smem, a);
+        SmemIntv smem = prev[p];
+        SmemIntv newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, smem, a);
         newSmem.m = j;
         if ((newSmem.s < min_intv) && ((smem.n - smem.m + 1) >= minSeedLen)) {
             s->cur_j = j;
-            s->match_buf[s->match_count++] = smem;
+            s->match_buf[s->match_count++] = smem_record(smem, (uint32_t)s->rid);
             break;
         }
         if ((newSmem.s >= min_intv) && (newSmem.s != curr_s)) {
@@ -3103,12 +3104,12 @@ int32_t FMI_search::ls_backward_general(BatchSlot *s, SMEM *prev, int32_t numPre
         /* As in ls_advance_backward_step's default-layout loops: from the first
          * survivor on every candidate survives, and until the first duplicate
          * a kept candidate is updated in its own slot. */
-        SMEM *r = prev + p;
-        SMEM *const end = prev + numPrev;
-        SMEM *w = prev + 1;
+        SmemIntv *r = prev + p;
+        SmemIntv *const end = prev + numPrev;
+        SmemIntv *w = prev + 1;
         if (w == r) {
             for (; r < end; r++) {
-                const SMEM newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, *r, a);
+                const SmemIntv newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, *r, a);
                 if (newSmem.s == curr_s) break;
                 curr_s = newSmem.s;
                 r->k = newSmem.k;
@@ -3123,7 +3124,7 @@ int32_t FMI_search::ls_backward_general(BatchSlot *s, SMEM *prev, int32_t numPre
             r += (r < end);
         }
         for (; r < end; r++) {
-            SMEM newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, *r, a);
+            SmemIntv newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, *r, a);
             if (newSmem.s != curr_s) {
                 curr_s = newSmem.s;
                 newSmem.m = j;
@@ -3137,8 +3138,8 @@ int32_t FMI_search::ls_backward_general(BatchSlot *s, SMEM *prev, int32_t numPre
         return (int32_t)(w - prev);
     }
     for (; p < numPrev; p++) {
-        SMEM smem = prev[p];
-        SMEM newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, smem, a);
+        SmemIntv smem = prev[p];
+        SmemIntv newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, smem, a);
         newSmem.m = j;
         if ((newSmem.s >= min_intv) && (newSmem.s != curr_s)) {
             curr_s = newSmem.s;
@@ -3178,7 +3179,7 @@ void FMI_search::ls_advance_backward_step(BatchSlot *s,
                 if (numCurr == 0 || s->j < 0 || enc_qdb[s->offset + s->j] > 3) goto DONE;
                 return;
             }
-            SMEM *const prev = s->prev;
+            SmemIntv *const prev = s->prev;
             const int32_t numPrev = s->numPrev;
             const int32_t min_intv = s->min_intv;
             const int32_t j = s->j;
@@ -3206,13 +3207,13 @@ void FMI_search::ls_advance_backward_step(BatchSlot *s,
          * The final prev[0] emit (DONE below) has one more copy, in
          * ls_prepare_backward's start_pos == 0 exit. */
         if (s->numPrev == 1) {
-            SMEM smem = s->prev[0];
-            SMEM newSmem = backwardExt_konly_file(smem, a);
+            SmemIntv smem = s->prev[0];
+            SmemIntv newSmem = backwardExt_konly_file(smem, a);
             newSmem.m = s->j;
             if (newSmem.s < s->min_intv) {
                 if ((smem.n - smem.m + 1) >= minSeedLen) {
                     s->cur_j = s->j;
-                    s->match_buf[s->match_count++] = smem;
+                    s->match_buf[s->match_count++] = smem_record(smem, (uint32_t)s->rid);
                 }
                 /* numCurr stays 0 */
             } else {
@@ -3240,7 +3241,7 @@ void FMI_search::ls_advance_backward_step(BatchSlot *s,
          * a and count[a] on the stack and reloaded them for every candidate.
          * Each prefetch names a's count in the block, on the line the block
          * starts (blocks are line-sized and line-aligned). */
-        SMEM *const prev = s->prev;
+        SmemIntv *const prev = s->prev;
         const int32_t numPrev = s->numPrev;
         const int32_t min_intv = s->min_intv;
         const int32_t j = s->j;
@@ -3248,12 +3249,12 @@ void FMI_search::ls_advance_backward_step(BatchSlot *s,
         const int64_t count_a = count[a];
         int p;
         for (p = 0; p < numPrev; p++) {
-            SMEM smem = prev[p];
-            SMEM newSmem = backwardExt_konly_col(pa, count_a, smem);
+            SmemIntv smem = prev[p];
+            SmemIntv newSmem = backwardExt_konly_col(pa, count_a, smem);
             newSmem.m = j;
             if ((newSmem.s < min_intv) && ((smem.n - smem.m + 1) >= minSeedLen)) {
                 s->cur_j = j;
-                s->match_buf[s->match_count++] = smem;
+                s->match_buf[s->match_count++] = smem_record(smem, (uint32_t)s->rid);
                 break;
             }
             if ((newSmem.s >= min_intv) && (newSmem.s != curr_s)) {
@@ -3276,12 +3277,12 @@ void FMI_search::ls_advance_backward_step(BatchSlot *s,
              * with a new s. Until the first duplicate a kept candidate is its
              * own slot (the write head is the read cursor), so only k, s and
              * m are stored, not the whole SMEM. */
-            SMEM *r = prev + p;
-            SMEM *const end = prev + numPrev;
-            SMEM *w = prev + 1;
+            SmemIntv *r = prev + p;
+            SmemIntv *const end = prev + numPrev;
+            SmemIntv *w = prev + 1;
             if (w == r) {
                 for (; r < end; r++) {
-                    const SMEM newSmem = backwardExt_konly_col(pa, count_a, *r);
+                    const SmemIntv newSmem = backwardExt_konly_col(pa, count_a, *r);
                     if (newSmem.s == curr_s) break;
                     curr_s = newSmem.s;
                     r->k = newSmem.k;
@@ -3296,7 +3297,7 @@ void FMI_search::ls_advance_backward_step(BatchSlot *s,
                 r += (r < end);
             }
             for (; r < end; r++) {
-                SMEM newSmem = backwardExt_konly_col(pa, count_a, *r);
+                SmemIntv newSmem = backwardExt_konly_col(pa, count_a, *r);
                 if (newSmem.s != curr_s) {
                     curr_s = newSmem.s;
                     newSmem.m = j;
@@ -3310,8 +3311,8 @@ void FMI_search::ls_advance_backward_step(BatchSlot *s,
             numCurr = (int32_t)(w - prev);
         } else {
             for (; p < numPrev; p++) {
-                SMEM smem = prev[p];
-                SMEM newSmem = backwardExt_konly_col(pa, count_a, smem);
+                SmemIntv smem = prev[p];
+                SmemIntv newSmem = backwardExt_konly_col(pa, count_a, smem);
                 newSmem.m = j;
                 if ((newSmem.s >= min_intv) && (newSmem.s != curr_s)) {
                     curr_s = newSmem.s;
@@ -3335,9 +3336,9 @@ void FMI_search::ls_advance_backward_step(BatchSlot *s,
 DONE:
     // Scalar end-of-function final prev[0] emit (lines ~650-659 of scalar).
     if (s->numPrev != 0) {
-        SMEM smem = s->prev[0];
+        SmemIntv smem = s->prev[0];
         if ((smem.n - smem.m + 1) >= minSeedLen) {
-            s->match_buf[s->match_count++] = smem;
+            s->match_buf[s->match_count++] = smem_record(smem, (uint32_t)s->rid);
         }
         s->numPrev = 0;
     }
@@ -3387,12 +3388,12 @@ static LockstepBwtSeedCache &lockstep_bwtseed_cache()
 }
 
 struct FMI_search::BwtSeedSlot {
-    int32_t input_idx;     // index into the caller's input arrays; doubles as smem.rid
+    int32_t input_idx;     // index into the caller's input arrays; doubles as the records' rid
     int32_t max_intv;      // max_intv_array[input_idx] cached at init
     int32_t readlength;    // seq_[input_idx].l_seq
     int32_t offset;        // query_cum_len_ar[input_idx]
 
-    SMEM    smem;          // current SA interval; rid/m fixed at outer-x init
+    SmemIntv smem;         // current SA interval; m fixed at outer-x init
     int32_t x;             // outer cursor: position of current smem's seed base
     int32_t j;             // inner cursor: next j to step; j < 0 = retired, or between walks (bsd_start_walk)
     int32_t x_end;         // first x from which no walk can emit (bsd_init_slot)
@@ -3553,14 +3554,14 @@ void FMI_search::bsd_init_slot(BwtSeedSlot *s,
         const BsdFirstWalk *r = &bsd_hint->rec[input_idx];
         if (r->x > 0 && s->max_intv == bsd_hint->max_intv) {
             if (r->s > 0) {
-                s->smem.info = 0;   // untagged: get_sa_entries_prefetch reads info
-                s->smem.rid = (uint32_t)input_idx;
+                /* r->l is a row (>= 0), so the record is untagged:
+                 * get_sa_entries_prefetch reads the tag from l */
                 s->smem.m   = 0;
                 s->smem.n   = r->n;
                 s->smem.k   = r->k;
                 s->smem.l   = r->l;
                 s->smem.s   = r->s;
-                s->match_buf[s->match_count++] = s->smem;
+                s->match_buf[s->match_count++] = smem_record(s->smem, (uint32_t)input_idx);
                 /* that walk is this read's last one: as bsd_advance_step sets it */
                 if (BWD) s->fwd = (int32_t)r->n + 1 > minSeedLen;
             }
@@ -3575,9 +3576,7 @@ void FMI_search::bsd_init_slot(BwtSeedSlot *s,
         return;
     }
     uint8_t a = enc_qdb[s->offset + x];
-    s->smem.info = 0;   // untagged: get_sa_entries_prefetch reads info
-    s->smem.rid = (uint32_t)input_idx;
-    s->smem.m   = x;
+    s->smem.m   = x;   // l below is a row (>= 0): no SA tag (get_sa_entries_prefetch)
     s->smem.n   = x;
     s->smem.k   = count[a];
     s->smem.l   = count[3 - a];
@@ -3609,7 +3608,6 @@ bool FMI_search::bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
         return true;
     }
     uint8_t a = enc_qdb[s->offset + s->x];
-    s->smem.rid = (uint32_t)s->input_idx;
     s->smem.m   = s->x;
     s->smem.n   = s->x;
     s->smem.k   = count[a];
@@ -3703,7 +3701,7 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
                     return;
                 }
                 s->smem.n = s->x + minSeedLen - 1;
-                s->match_buf[s->match_count++] = s->smem;
+                s->match_buf[s->match_count++] = smem_record(s->smem, (uint32_t)s->input_idx);
             }
         }
         // End the start where the forward walk would have ended: at its base
@@ -3776,12 +3774,12 @@ void FMI_search::bsd_advance_step(BwtSeedSlot *s,
 
     // Forward extension = backward extension on the BWT of the reverse
     // complement: swap k <-> l around backwardExt(., 3-a) and swap back.
-    SMEM newSmem = forwardExt_t<PL>(s->smem, a);
+    SmemIntv newSmem = forwardExt_t<PL>(s->smem, a);
     newSmem.n = s->j;
 
     if ((newSmem.s < s->max_intv) && ((newSmem.n - newSmem.m + 1) >= minSeedLen)) {
         if (newSmem.s > 0) {
-            s->match_buf[s->match_count++] = newSmem;
+            s->match_buf[s->match_count++] = smem_record(newSmem, (uint32_t)s->input_idx);
         }
         // Past minSeedLen bases: the interval there had max_intv rows or more.
         if (BWD) s->fwd = (int32_t)(newSmem.n - newSmem.m + 1) > minSeedLen;
@@ -3947,8 +3945,11 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
         // would leave slots[N-1] pointing past the allocation.
         const size_t alloc_slots = (size_t)(N > cache.n_slots ? N : cache.n_slots);
         const size_t alloc_per   = per_slot_smems > cache.per_slot ? per_slot_smems : cache.per_slot;
-        const size_t total_slot_bytes = alloc_slots * alloc_per * sizeof(SMEM);
-        cache.prev  = (SMEM *)_mm_malloc(total_slot_bytes, 64);
+        /* prev holds SmemIntv and match SMEM, which have the same size, so one
+         * byte count sizes both. */
+        static_assert(sizeof(SmemIntv) == sizeof(SMEM), "prev and match slots are one size");
+        const size_t total_slot_bytes = alloc_slots * alloc_per * sizeof(SmemIntv);
+        cache.prev  = (SmemIntv *)_mm_malloc(total_slot_bytes, 64);
         assert_not_null(cache.prev, total_slot_bytes, total_slot_bytes);
         cache.match = (SMEM *)_mm_malloc(total_slot_bytes, 64);
         assert_not_null(cache.match, total_slot_bytes, (size_t)2 * total_slot_bytes);
@@ -4107,6 +4108,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_t(uint8_t *enc_qdb,
     int32_t i;
 
     int64_t numTotalSeed = 0;
+    xassert(numReads <= (int64_t)SMEM_RID_MAX + 1, "seeding: more reads than SMEM_RID_MAX allows");
 
     for(i = 0; i < numReads; i++)
     {
@@ -4119,9 +4121,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_t(uint8_t *enc_qdb,
             int next_x = x + 1;
 
             // Forward search
-            SMEM smem;
-            smem.info = 0;   // carries no SA tag (ls_s1_sa_tag)
-            smem.rid = i;
+            SmemIntv smem;
             smem.m = x;
             smem.n = x;
             
@@ -4145,7 +4145,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_t(uint8_t *enc_qdb,
                     if(a < 4)
                     {
                         // Forward extension is backward extension with the BWT of reverse complement
-                        SMEM newSmem = forwardExt_t<PL>(smem, a);
+                        SmemIntv newSmem = forwardExt_t<PL>(smem, a);
                         newSmem.n = j;
                         smem = newSmem;
 #ifdef ENABLE_PREFETCH
@@ -4163,7 +4163,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_t(uint8_t *enc_qdb,
 
                             if(smem.s > 0)
                             {
-                                matchArray[numTotalSeed++] = smem;
+                                matchArray[numTotalSeed++] = smem_record(smem, (uint32_t)i);
                             }
                             break;
                         }
@@ -4206,6 +4206,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
                                                             const BsdFirstWalkHint *bsd_hint)
 {
     if (numReads <= 0) return 0;
+    xassert(numReads <= (int64_t)SMEM_RID_MAX + 1, "seeding: more reads than SMEM_RID_MAX allows");
     if (bsd_hint != nullptr && bsd_hint->min_len != minSeedLen) bsd_hint = nullptr;
 
     // Runtime lockstep width (g_bwtseed_lockstep_n, resolved once at startup from a
@@ -4352,9 +4353,9 @@ static T *smem_scratch_reserve(T *&buf, int64_t &cap, int64_t need)
  * reads, so the dense rid index is offset by the observed minimum. */
 static int64_t smem_rid_range(const SMEM *a, int64_t n, uint32_t *minRidOut)
 {
-    uint32_t minRid = a[0].rid, maxRid = a[0].rid;
+    uint32_t minRid = smem_rid(&a[0]), maxRid = minRid;
     for (int64_t i = 1; i < n; i++) {
-        uint32_t r = a[i].rid;
+        uint32_t r = smem_rid(&a[i]);
         if (r < minRid) minRid = r;
         if (r > maxRid) maxRid = r;
     }
@@ -4373,11 +4374,11 @@ static void smem_rid_scatter(const SMEM *a, int64_t n, uint32_t minRid, int64_t 
 {
     memset(cnt, 0, (size_t)range * sizeof(int64_t));
     for (int64_t i = 0; i < n; i++)
-        cnt[a[i].rid - minRid]++;
+        cnt[smem_rid(&a[i]) - minRid]++;
     int64_t sum = 0;
     for (int64_t r = 0; r < range; r++) { int64_t c = cnt[r]; cnt[r] = sum; sum += c; }
     for (int64_t i = 0; i < n; i++) {
-        int64_t b = (int64_t)a[i].rid - minRid;
+        int64_t b = (int64_t)smem_rid(&a[i]) - minRid;
         out[cnt[b]++] = make(i);
     }
 }
@@ -4447,13 +4448,13 @@ SMEM *smem_sort_rid_mn_gather(SMEM *a, int64_t n, SmemSortScratch &scratch)
     /* Same result as sortSMEMs (nthreads = 1) followed by a per-rid
      * ks_introsort(mem_intv1), by construction:
      *  - the stable counting scatter by rid is the same, except that it moves a
-     *    16-byte (key, idx) pair instead of the 48-byte SMEM, so every rid
+     *    16-byte (key, idx) pair instead of the 32-byte SMEM, so every rid
      *    bucket starts in the same incoming order;
      *  - each bucket is then sorted by the same ks_introsort algorithm with an
      *    identically-ordering comparator on the same keys, so it makes the same
      *    comparisons and applies the same swaps -- the same permutation, ties
      *    included;
-     *  - each SMEM is then gathered into scratch (one 48-byte move, against a
+     *  - each SMEM is then gathered into scratch (one 32-byte move, against a
      *    scatter + copy-back + every sort shift before); smem_sort_rid_mn
      *    copies the result back for a caller that needs it in place.
      * The rid buckets come straight from the counting offsets, so no rescan
@@ -4550,10 +4551,11 @@ void FMI_search::get_sa_entries(SMEM *smemArray, int64_t *coordArray, int32_t *c
     {
         int32_t c = 0;
         SMEM smem = smemArray[i];
-        int64_t hi = smem.k + smem.s;
+        const int64_t sk = smem_k(&smem);   // the row; rid shares its word
+        int64_t hi = sk + smem.s;
         int64_t step = (smem.s > max_occ) ? smem.s / max_occ : 1;
         int64_t j;
-        for(j = smem.k; (j < hi) && (c < max_occ); j+=step, c++)
+        for(j = sk; (j < hi) && (c < max_occ); j+=step, c++)
         {
             int64_t pos = j;
             /* Prefetch SAL_PFD iterations ahead. Both arrays sit on
@@ -4692,10 +4694,11 @@ void FMI_search::get_sa_entries_t(SMEM *smemArray, int64_t *coordArray, int32_t 
     {
         int32_t c = 0;
         SMEM smem = smemArray[i];
-        int64_t hi = smem.k + smem.s;
+        const int64_t sk = smem_k(&smem);   // the row; rid shares its word
+        int64_t hi = sk + smem.s;
         int64_t step = (smem.s > max_occ) ? smem.s / max_occ : 1;
         int64_t j;
-        for(j = smem.k; (j < hi) && (c < max_occ); j+=step, c++)
+        for(j = sk; (j < hi) && (c < max_occ); j+=step, c++)
         {
             int64_t pos = j;
             int64_t sa_entry = get_sa_entry_compressed_t<PL>(pos, tid);
@@ -4736,7 +4739,7 @@ __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_one(int64_t &s
     if ((t0 | t1 | t2 | t3) == 0) return false;   // the sentinel ($) row: no bit-plane set
     b = (uint8_t)(t0 ? 0 : t1 ? 1 : t2 ? 2 : 3);
     const int64_t occ_sp = cp_occ[occ_id_pp_].cp_count[b] +
-        occ_popcount64(&one_hot_bwt_str[b], &one_hot_mask_array[sp & CP_MASK]);
+        occ_popcount64_at(&one_hot_bwt_str[b], sp);
 #else
     /* As on NEON above: the symbol at sp is one-hot across the four
      * bit-planes and the bases are near uniform, so a plane-at-a-time
@@ -5289,20 +5292,20 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
      * each result. (Sized to mem_lim like pos_ar.) */
     static thread_local std::vector<int64_t> ks_dst;
     /* A unique match whose text position the seeding path already resolved
-     * (ls_s1_sa_tag, FMI_search.cpp's lockstep SMEM driver) gets its one
+     * (ls_s1_sa_tag, FMI_search.h; written by the lockstep SMEM driver) gets its one
      * coordinate written here, at staging, and no LF walk. It is never a
      * (k,s) representative or duplicate, but it can be the SMEM before the
      * next one (prev_* below), so an SMEM whose row lies inside it copies the
      * tag's coordinate. Only a caller whose
-     * SMEMs all come from bwa-mem3's own seeding (which leaves info 0 on every
-     * SMEM it does not tag) passes trust_s1_tag; the fmi_seed_sa_prefetch
-     * facade takes SMEMs from external code and does not.
+     * SMEMs all come from bwa-mem3's own seeding (which keeps a row, >= 0, in
+     * the l of every SMEM it does not tag) passes trust_s1_tag; the
+     * fmi_seed_sa_prefetch facade takes SMEMs from external code and does not.
      * CONTRACT: trusting the tag is only correct if every SMEM producer on the
-     * seeding path leaves info 0 on an SMEM it does not tag. Nothing checks it
-     * here (a stale bit 63 on an s == 1 SMEM would be written as a wrong
+     * seeding path leaves l >= 0 on an SMEM it does not tag. Nothing checks it
+     * here (a stray bit 63 on an s == 1 SMEM would be written as a wrong
      * coordinate, and copied to a following SMEM of the same row), so a new or
-     * changed producer must zero info. The SMEM parity
-     * tests check info == 0 on the untagged output of every producer
+     * changed producer must keep l a row. The SMEM
+     * parity tests check l >= 0 on the untagged output of every producer
      * (getSMEMsOnePosOneThread and its lockstep driver, and both
      * bwtSeedStrategyAllPosOneThread drivers). The tag holds the
      * exact SA value, so it is used only at drop_sentinel_offset 0: under
@@ -5331,38 +5334,39 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
      * inside that one lies inside it too); prev_w < 0 while there is none, or
      * while it is strided (its slots then skip rows). */
     int64_t prev_k = 0, prev_w = -1, prev_base = 0;
-    auto sa_in_prev = [&](const SMEM &m) -> bool {
-        return (m.s <= max_occ) & (m.k >= prev_k) & (m.k + m.s <= prev_k + prev_w);
+    auto sa_in_prev = [&](int64_t k, int64_t s) -> bool {
+        return (s <= max_occ) & (k >= prev_k) & (k + s <= prev_k + prev_w);
     };
 
     if (!dedup) {
         for(int i = 0; i < count; i++)
         {
             SMEM smem = smemArray[i];
+            const int64_t sk = smem_k(&smem);   // the row; rid shares its word
             if (smem.s < 0) smem.s = 0;   // clamp negative/empty interval (see mem_lim loop)
             const int64_t run_base = totalCoordCount;
             if (use_tag && ls_s1_tagged(smem)) {
                 coordArray[run_base] = ls_s1_sa_coord(smem);
                 *coordCountArray += 1;
                 totalCoordCount += 1;
-                prev_k = smem.k; prev_w = 1; prev_base = run_base;
+                prev_k = sk; prev_w = 1; prev_base = run_base;
                 continue;
             }
             const int32_t c = (smem.s > max_occ) ? max_occ : (int32_t)smem.s;
-            if (sa_in_prev(smem)) {
+            if (sa_in_prev(sk, smem.s)) {
                 copy_dst.push_back(run_base);
-                copy_src.push_back(prev_base + (smem.k - prev_k));
+                copy_src.push_back(prev_base + (sk - prev_k));
                 copy_cnt.push_back(c);
             } else {
-                int64_t hi = smem.k + smem.s;
+                int64_t hi = sk + smem.s;
                 int64_t step = (smem.s > max_occ) ? smem.s / max_occ : 1;
                 int32_t cc = 0;
-                for(int64_t j = smem.k; (j < hi) && (cc < max_occ); j+=step, cc++)
+                for(int64_t j = sk; (j < hi) && (cc < max_occ); j+=step, cc++)
                 {
                     ks_dst[id] = run_base + cc;
                     pos_ar[id++] = j;
                 }
-                prev_k = smem.k; prev_w = (smem.s > max_occ) ? -1 : c; prev_base = run_base;
+                prev_k = sk; prev_w = (smem.s > max_occ) ? -1 : c; prev_base = run_base;
             }
             *coordCountArray += c;
             totalCoordCount += c;
@@ -5380,6 +5384,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
         for(int i = 0; i < count; i++)
         {
             SMEM smem = smemArray[i];
+            const int64_t sk = smem_k(&smem);   // the row; rid shares its word
             if (smem.s < 0) smem.s = 0;   // clamp negative/empty interval (see mem_lim loop)
             const int64_t run_base = totalCoordCount;
             /* A tagged SMEM (see use_tag) has its coordinate written here,
@@ -5397,10 +5402,10 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
                 totalCoordCount  += 1;
                 stat_total       += 1;
                 stat_distinct    += 1;
-                prev_k = smem.k; prev_w = 1; prev_base = run_base;
+                prev_k = sk; prev_w = 1; prev_base = run_base;
                 continue;
             }
-            int64_t hi = smem.k + smem.s;
+            int64_t hi = sk + smem.s;
             int64_t step = (smem.s > max_occ) ? smem.s / max_occ : 1;
             /* c is min(s, max_occ) -- the slot-run width. Compute it up front
              * (same rule the resolve/consumer loops use) so the rep bookkeeping
@@ -5414,9 +5419,9 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
              * slot-run, with no table probe. It is not entered in the table,
              * so it is nobody's rep; a later SMEM of its (k,s) is staged (or
              * copied from its own predecessor) as if this one were absent. */
-            if (sa_in_prev(smem)) {
+            if (sa_in_prev(sk, smem.s)) {
                 copy_dst.push_back(run_base);
-                copy_src.push_back(prev_base + (smem.k - prev_k));
+                copy_src.push_back(prev_base + (sk - prev_k));
                 copy_cnt.push_back(c);
                 *coordCountArray += c;
                 totalCoordCount  += c;
@@ -5424,14 +5429,14 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
                 continue;
             }
 
-            int64_t rep = ks_tab.find_or_insert(smem.k, smem.s, run_base);
+            int64_t rep = ks_tab.find_or_insert(sk, smem.s, run_base);
             if (rep < 0) {
                 /* rep: stage its positions, recording each staged entry's true
                  * coordArray destination (run_base + cc) so the pipeline writes
                  * results into this rep's own slot-run, not the compacted
                  * pos_ar index. */
                 int32_t cc = 0;
-                for(int64_t j = smem.k; (j < hi) && (cc < max_occ); j+=step, cc++) {
+                for(int64_t j = sk; (j < hi) && (cc < max_occ); j+=step, cc++) {
                     ks_dst[id] = run_base + cc;
                     pos_ar[id++] = j;
                 }
@@ -5443,7 +5448,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
                 copy_cnt.push_back(c);
                 stat_dup_walk += (uint64_t)c;
             }
-            prev_k = smem.k; prev_w = (smem.s > max_occ) ? -1 : c; prev_base = run_base;
+            prev_k = sk; prev_w = (smem.s > max_occ) ? -1 : c; prev_base = run_base;
             *coordCountArray += c;
             totalCoordCount  += c;
             stat_total       += (uint64_t)c;
@@ -5849,11 +5854,28 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread(uint8_t *enc_qdb, int32_t *ma
                                                    int32_t minSeedLen, SMEM *matchArray)
 {
     return cp_compact
-        ? bwtSeedStrategyAllPosOneThread_t<true>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
+        ? bwtSeedStrategyAllPosOneThread_compact(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
                                                  minSeedLen, matchArray)
         : bwtSeedStrategyAllPosOneThread_t<false>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
                                                   minSeedLen, matchArray);
 }
+
+int64_t FMI_search::bwtSeedStrategyAllPosOneThread_compact(uint8_t *enc_qdb, int32_t *max_intv_array,
+                                                           int32_t numReads, const bseq1_t *seq_,
+                                                           int32_t *query_cum_len_ar, int32_t minSeedLen,
+                                                           SMEM *matchArray)
+{
+    return bwtSeedStrategyAllPosOneThread_t<true>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
+                                                  minSeedLen, matchArray);
+}
+
+/* One bwtSeed lockstep instantiation, called with the dispatchers' own
+ * arguments (bwtSeedStrategyAllPosOneThread_lockstep and its two out-of-line
+ * drivers). */
+#define BSD_LOCKSTEP_CALL(PL_, BWD_)                                                         \
+    bwtSeedStrategyAllPosOneThread_lockstep_t<PL_, BWD_>(enc_qdb, max_intv_array, numReads, seq_, \
+                                                         query_cum_len_ar, minSeedLen, matchArray, \
+                                                         max_readlength, bsd_hint)
 
 int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep(uint8_t *enc_qdb, int32_t *max_intv_array,
                                                             int32_t numReads, const bseq1_t *seq_,
@@ -5863,26 +5885,26 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep(uint8_t *enc_qdb, in
 {
     /* g_bwtseed_bwd_start picks the drivers with the walks' right-to-left start
      * (bsd_plan_jump); without it the driver is the forward walk alone. Same
-     * seeds either way in (rid, m, n, k, s). The right-to-left drivers sit
-     * behind one out-of-line call (bwtSeedStrategyAllPosOneThread_lockstep_bwd),
-     * so this function, and so its callers once the link inlines it, carries the
-     * forward drivers alone, as before the start existed: with all four driver
-     * copies inlined, the link stopped inlining mem_collect_smem into
-     * mem_kernel1_core and moved the seeding code. */
+     * seeds either way in (rid, m, n, k, s). The compact layout's drivers sit
+     * behind one out-of-line call (bwtSeedStrategyAllPosOneThread_lockstep_compact)
+     * and the default layout's right-to-left driver behind another
+     * (bwtSeedStrategyAllPosOneThread_lockstep_bwd), so this function, and so its
+     * callers once the link inlines it, carries the default layout's forward
+     * driver alone: with all four driver copies inlined, the link stopped
+     * inlining mem_collect_smem into mem_kernel1_core and moved the seeding code. */
+    if (cp_compact)
+        return bwtSeedStrategyAllPosOneThread_lockstep_compact(enc_qdb, max_intv_array, numReads, seq_,
+                                                               query_cum_len_ar, minSeedLen, matchArray,
+                                                               max_readlength, bsd_hint);
     if (g_bwtseed_bwd_start)
         return bwtSeedStrategyAllPosOneThread_lockstep_bwd(enc_qdb, max_intv_array, numReads, seq_,
                                                             query_cum_len_ar, minSeedLen, matchArray,
                                                             max_readlength, bsd_hint);
-    return cp_compact
-        ? bwtSeedStrategyAllPosOneThread_lockstep_t<true, false>(enc_qdb, max_intv_array, numReads, seq_,
-                                                                 query_cum_len_ar, minSeedLen, matchArray,
-                                                                 max_readlength, bsd_hint)
-        : bwtSeedStrategyAllPosOneThread_lockstep_t<false, false>(enc_qdb, max_intv_array, numReads, seq_,
-                                                                  query_cum_len_ar, minSeedLen, matchArray,
-                                                                  max_readlength, bsd_hint);
+    return BSD_LOCKSTEP_CALL(false, false);
 }
 
-/* The right-to-left drivers, kept out of line (bwtSeedStrategyAllPosOneThread_lockstep). */
+/* The default layout's right-to-left driver, kept out of line
+ * (bwtSeedStrategyAllPosOneThread_lockstep). */
 __attribute__((noinline))
 int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_bwd(uint8_t *enc_qdb, int32_t *max_intv_array,
                                                                 int32_t numReads, const bseq1_t *seq_,
@@ -5890,14 +5912,21 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_bwd(uint8_t *enc_qdb
                                                                 SMEM *matchArray, int32_t max_readlength,
                                                                 const BsdFirstWalkHint *bsd_hint)
 {
-    return cp_compact
-        ? bwtSeedStrategyAllPosOneThread_lockstep_t<true, true>(enc_qdb, max_intv_array, numReads, seq_,
-                                                                query_cum_len_ar, minSeedLen, matchArray,
-                                                                max_readlength, bsd_hint)
-        : bwtSeedStrategyAllPosOneThread_lockstep_t<false, true>(enc_qdb, max_intv_array, numReads, seq_,
-                                                                 query_cum_len_ar, minSeedLen, matchArray,
-                                                                 max_readlength, bsd_hint);
+    return BSD_LOCKSTEP_CALL(false, true);
 }
+
+int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_compact(uint8_t *enc_qdb,
+                                                                    int32_t *max_intv_array, int32_t numReads,
+                                                                    const bseq1_t *seq_,
+                                                                    int32_t *query_cum_len_ar,
+                                                                    int32_t minSeedLen, SMEM *matchArray,
+                                                                    int32_t max_readlength,
+                                                                    const BsdFirstWalkHint *bsd_hint)
+{
+    if (g_bwtseed_bwd_start) return BSD_LOCKSTEP_CALL(true, true);
+    return BSD_LOCKSTEP_CALL(true, false);
+}
+#undef BSD_LOCKSTEP_CALL
 
 void FMI_search::get_sa_entries(SMEM *smemArray, int64_t *coordArray, int32_t *coordCountArray, uint32_t count,
                                 int32_t max_occ, int tid)

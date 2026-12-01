@@ -4073,10 +4073,11 @@ int main_mem(int argc, char *argv[])
 #if SMEM_LOCKSTEP_N > 1
     /* Resolve the phase-2 SMEM lockstep width once, before the seeding workers
      * spawn: how many reads' FM-index walks the driver keeps in flight. Defaults
-     * to the compile-time SMEM_LOCKSTEP_N, or a host-tuned value on hosts that
-     * measured better wider (AMD Zen 5; lockstep_width.h); BWA3_SMEM_LOCKSTEP_N pins an explicit
-     * value, and BWA3_SMEM_LOCKSTEP_PROBE opts into a startup memory-level-
-     * parallelism probe that chases the just-loaded cp_occ checkpoint array
+     * to the per-CPU host default (lockstep_width.h: 32 on AMD Zen 5, the
+     * compile-time SMEM_LOCKSTEP_N on Intel, 12 on other hosts, never below
+     * SMEM_LOCKSTEP_N); BWA3_SMEM_LOCKSTEP_N pins an explicit value, and
+     * BWA3_SMEM_LOCKSTEP_PROBE opts into a startup memory-level-parallelism
+     * probe (floored at 16) that chases the just-loaded cp_occ checkpoint array
      * (opaque here: base, block count, block stride, and the byte offset of a
      * 64-bit word per block). Width changes scheduling only, never output. */
     {

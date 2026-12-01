@@ -24,12 +24,11 @@ SMEM make_smem(uint32_t rid, uint32_t m, uint32_t n,
 {
     SMEM sm;
     memset(&sm, 0, sizeof(sm));
-    sm.rid = rid;
-    sm.m   = m;
-    sm.n   = n;
-    sm.k   = k;
-    sm.l   = l;
-    sm.s   = s;
+    sm.k_rid = smem_k_rid(k, rid);
+    sm.m     = m;
+    sm.n     = n;
+    sm.l     = l;
+    sm.s     = s;
     return sm;
 }
 
@@ -45,10 +44,10 @@ std::vector<SMEM> run_dedup(std::vector<SMEM> arr)
 // Compare two SMEMs on all six fields.
 bool smem_eq(const SMEM &a, const SMEM &b)
 {
-    return a.rid == b.rid &&
+    return smem_rid(&a) == smem_rid(&b) &&
            a.m   == b.m   &&
            a.n   == b.n   &&
-           a.k   == b.k   &&
+           smem_k(&a) == smem_k(&b) &&
            a.l   == b.l   &&
            a.s   == b.s;
 }
@@ -214,10 +213,10 @@ TEST_CASE("entries differing only on l are merged"
     auto result = run_dedup(arr);
     REQUIRE(result.size() == 1);
     const SMEM &kept = result[0];
-    CHECK(kept.rid == 0u);
+    CHECK(smem_rid(&kept) == 0u);
     CHECK(kept.m   == 5u);
     CHECK(kept.n   == 20u);
-    CHECK(kept.k   == 100);
+    CHECK(smem_k(&kept) == 100);
     CHECK(kept.s   == 2);
 }
 

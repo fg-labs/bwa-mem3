@@ -31,8 +31,17 @@ Each read slot (`BatchSlot`) carries its own `prev[]` walk buffer and
 the next unprocessed read immediately. The match-emit cursor enforces
 input-index order so output is byte-identical to scalar. `SMEM_LOCKSTEP_N` is
 compile-time tunable; `N=1` dispatches to the unchanged scalar path for
-bisection. The runtime width defaults to `SMEM_LOCKSTEP_N` (16), or 32 on AMD
-Zen 5 (see "Zen 5 lockstep widths" below).
+bisection. The runtime SMEM width is 12 on Linux, 10 on Intel, 32 on AMD Zen 5
+(see "Zen 5 lockstep widths" below) and 16 on Apple silicon; `SMEM_LOCKSTEP_N` is
+the compile-time floor (10 on every build but Apple silicon's). The opt-in
+`BWA3_SMEM_LOCKSTEP_PROBE` keeps its floor of 16. The Linux widths replaced 16
+([PR #845](https://github.com/fg-labs/bwa-mem3/pull/845)) after a re-sweep on
+hg38 (5M-pair WGS slice, `-t 16`, CPU user+sys, clang 19.1.7, paired-end /
+single-end): width 12 measured −0.12% paired-end on Graviton 4 (arm64, NEON),
+−0.67% / −0.40% on EPYC 9R14 (Zen 4, x86-64) at AVX-512BW and −0.01% / −0.34% at
+AVX2, and −0.20% / −0.05% on EPYC 7R13 (Zen 3, x86-64, AVX2); width 10 measured
+−0.86% / −0.99% on Xeon 8488C (Sapphire Rapids, x86-64, AVX-512BW). Width 24 was
+slower on every host.
 
 Measured improvement on 150 bp NovaSeq WGS (1M pairs, hg38, Graviton3 r7g.4xlarge,
 8 threads): **−6.1% wall time** (82 s → 77 s). The `backwardExt` hot
@@ -151,46 +160,53 @@ if memory is tight.
 ## Zen 5 lockstep widths ([PR #588](https://github.com/fg-labs/bwa-mem3/pull/588))
 
 On AMD Zen 5 CPUs, both lockstep seeding widths now default to **32**: the
-phase-2 SMEM width (16 elsewhere) and the third-pass bwtSeed width (24
-elsewhere, 48 on Apple silicon). The CPU is identified once at startup with CPUID: an `AuthenticAMD`
+phase-2 SMEM width (12 on other Linux hosts, 10 on Intel, 16 on Apple silicon)
+and the third-pass bwtSeed width (24 elsewhere, 48 on Apple silicon). The CPU is
+identified once at startup with CPUID: an `AuthenticAMD`
 vendor, family 1Ah, and a Zen 5 model (00h–2Fh, 40h–4Fh, 60h–7Fh or D0h–D7h,
 the ranges the Linux kernel assigns to Zen 5). Family 1Ah also holds Zen 6
 (models 50h–5Fh, 80h–AFh, C0h–CFh, D8h–EFh); Zen 6, any other family-1Ah model,
-and every other host keep 16 / 24 (16 / 48 on Apple silicon). Precedence, highest first: an explicit
+and every other host keep those widths: SMEM 12 on Linux (10 on Intel) and 16 on
+Apple silicon, bwtSeed 24 (48 on Apple silicon). Precedence, highest first: an
+explicit
 `BWA3_SMEM_LOCKSTEP_N` / `BWA3_BWTSEED_LOCKSTEP_N` pin, then (SMEM only) the
 opt-in `BWA3_SMEM_LOCKSTEP_PROBE` startup probe, then this host default, then the
 compile-time default. If the opted-in probe cannot measure, the SMEM width falls
 back to the host default. The host default only raises a width and is clamped to
 the build's `SMEM_LOCKSTEP_N_MAX` / `BWTSEED_LOCKSTEP_N_MAX`. At `-v 3` the
 startup log names each width's source (`env pin`, `startup probe`,
-`host default: AMD Zen 5`, or `default`).
+`host default`, or `default`).
 
 The widths only change how reads are batched, so output is unchanged: record md5
-(non-`@PG`) and record count matched the 16 / 24 default on the 5M-pair WGS and
-WES slices on AMD Zen 5 and AWS Graviton 4, also under both `--compat` targets.
-Whole-aligner wall at `-t 16` on 16 cores without SMT, clang 19.1.7, mean paired
-difference of interleaved reps ± its standard error, against the same build with
-the 16 / 24 defaults (negative = faster):
+(non-`@PG`) and record count matched the then 16 / 24 default on the 5M-pair WGS
+and WES slices on AMD Zen 5 and AWS Graviton 4, also under both `--compat`
+targets. Whole-aligner wall at `-t 16` on 16 cores without SMT, clang 19.1.7,
+mean paired difference of interleaved reps ± its standard error, against the
+same build with the 16 / 24 defaults of the time (before the per-CPU SMEM
+widths above; negative = faster):
 
 | host | tier | widths | WGS | WES |
 |---|---|---|---:|---:|
 | AMD Zen 5 (x86-64) | AVX-512BW | 32 / 32 | −1.26 ± 0.16% (12 reps) | −1.59 ± 0.48% (12 reps) |
-| AWS Graviton 4 (arm64), control | NEON | 16 / 24 (unchanged) | −0.02 ± 0.01% (8 reps) | — |
+| AWS Graviton 4 (arm64), control | NEON | 16 / 24 (unchanged then) | −0.02 ± 0.01% (8 reps) | — |
 
-The Graviton 4 row is a control: its widths do not change, so it shows the A/B's
-noise floor rather than a width effect. AMD Zen 4 (x86-64, AVX-512BW tier) does not
+The Graviton 4 row was a control: its widths did not change in that A/B, so it
+shows the noise floor rather than a width effect (Graviton 4 now runs SMEM width
+12; see the lockstep section above). AMD Zen 4 (x86-64, AVX-512BW tier) does not
 gain: SMEM width 24 measured +0.4% and 32 measured +0.7% on WGS (6 reps, ±0.5%,
 within noise), so the default is keyed on the CPU rather than on x86 or the SIMD
 tier. AWS Graviton 4 (arm64, NEON tier) is flat from SMEM width 16 to 32 on WGS
-and best at 16 / 24 on WES. Intel and Zen 5c (which shares the Zen 5 model
-ranges, so it gets 32 / 32) were not measured. The opt-in probe stays opt-in: it
-picks the per-access latency knee (16, 16 and 32 on three Zen 5 startups), not
-the wall optimum of 32.
+and best at 16 / 24 on WES (measured before width 12 existed). Intel was not
+measured at 32 (its SMEM width of 10 is measured in the lockstep section above),
+and Zen 5c (which shares the Zen 5 model ranges, so it gets 32 / 32) was not
+measured. The opt-in probe stays opt-in, and its floor stays 16, so it never
+picks the 10 or 12 of the per-CPU host defaults: it picks the per-access latency
+knee (16, 16 and 32 on three Zen 5 startups), not the wall optimum of 32.
 
 Memory: each worker thread keeps grow-only lockstep scratch proportional to the
 width times the longest read seen (two SMEM buffers per slot for the phase-2
-driver, one for bwtSeed). On Zen 5 that scratch is 2× (SMEM) and 4/3× (bwtSeed)
-the 16 / 24 default. It is small for short reads; for very long reads, pin
+driver, one for bwtSeed). On Zen 5 that scratch is 8/3× (SMEM) and 4/3× (bwtSeed)
+the 12 / 24 default of other Linux hosts. It is small for short reads; for very long reads, pin
 `BWA3_SMEM_LOCKSTEP_N` / `BWA3_BWTSEED_LOCKSTEP_N` lower to cap it.
 
 ## Batched `-H` header ingestion (PR #49, closes issue #37)

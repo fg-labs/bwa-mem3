@@ -3096,9 +3096,9 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
         if (end - start < split_len || p->s > opt->split_width)
             continue;
 
-        int len = seq_[p->rid].l_seq;
+        int len = seq_[smem_rid(p)].l_seq;
 
-        rid[pos] = p->rid;
+        rid[pos] = smem_rid(p);
 
         query_pos_ar[pos] = (end + start)>>1;
 
@@ -3416,9 +3416,9 @@ static int64_t meth_prune_compact(SMEM *matchArray, int64_t num_smem,
 {
     int64_t w = 0, ri = 0;
     while (ri < num_smem) {
-        int32_t rid_cur = matchArray[ri].rid;
+        int32_t rid_cur = smem_rid(&matchArray[ri]);
         int64_t rj = ri, imax = ri; int32_t M = -1;
-        while (rj < num_smem && matchArray[rj].rid == rid_cur) {
+        while (rj < num_smem && smem_rid(&matchArray[rj]) == rid_cur) {
             int32_t ln = matchArray[rj].n + 1 - matchArray[rj].m;
             if (ln > M) { M = ln; imax = rj; }
             rj++;
@@ -3846,9 +3846,9 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         // addition, FIX FIX FIX!!!!! THIS!!!!
         //if (aux_->mem.n == 0) continue;
 
-        if (matchArray[smem_ptr].rid > l) continue;
+        if (smem_rid(&matchArray[smem_ptr]) > l) continue;
         if (seq_[l].l_seq < opt->min_seed_len) continue;
-        assert(matchArray[smem_ptr].rid == l);
+        assert(smem_rid(&matchArray[smem_ptr]) == l);
 
         /* Per-thread persistent chaining B-tree (see ChnTreeScratch above):
          * init once per thread, kb_reset (below) between reads instead of a
@@ -3877,7 +3877,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
             if (p->s <= opt->max_occ) continue;
             if (sb > e) l_rep += e - b, b = sb, e = se;
             else e = e > se? e : se;
-        } while (pos < num_smem - 1 && matchArray[pos].rid == matchArray[pos + 1].rid);
+        } while (pos < num_smem - 1 && smem_rid(&matchArray[pos]) == smem_rid(&matchArray[pos + 1]));
         l_rep += e - b;
 
         // assert(pos - smem_ptr + 1 < 6000);
@@ -3946,8 +3946,8 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                 {
                     /* Extend by one whole read-run (matchArray is rid-grouped). */
                     int64_t run_start = si, run_need = 0;
-                    int32_t rid_cur = matchArray[si].rid;
-                    while (si < num_smem && matchArray[si].rid == rid_cur)
+                    int32_t rid_cur = smem_rid(&matchArray[si]);
+                    while (si < num_smem && smem_rid(&matchArray[si]) == rid_cur)
                     {
                         int64_t occ = matchArray[si].s;
                         run_need += occ < opt->max_occ ? occ : opt->max_occ;

@@ -37,11 +37,12 @@ static int32_t bwa3_clamp_width(int32_t w, int32_t lo, int32_t hi) {
     return w < lo ? lo : (w > hi ? hi : w);
 }
 
-int32_t bwa3_smem_host_default_width(int is_amd, uint32_t family, uint32_t model) {
+int32_t bwa3_smem_host_default_width(int is_amd, int is_intel, uint32_t family, uint32_t model) {
     if (bwa3_cpu_is_amd_zen5(is_amd, family, model))
         return bwa3_clamp_width(BWA3_ZEN5_SMEM_LOCKSTEP_N,
                                 SMEM_LOCKSTEP_N, SMEM_LOCKSTEP_N_MAX);
-    return SMEM_LOCKSTEP_N;
+    if (is_intel) return SMEM_LOCKSTEP_N;
+    return bwa3_clamp_width(BWA3_HOST_SMEM_LOCKSTEP_N, SMEM_LOCKSTEP_N, SMEM_LOCKSTEP_N_MAX);
 }
 
 int32_t bwa3_bwtseed_host_default_width(int is_amd, uint32_t family, uint32_t model) {
@@ -98,7 +99,7 @@ const char *bwa3_lockstep_width_source_name(int src) {
     switch (src) {
     case BWA3_LOCKSTEP_WIDTH_SRC_ENV:   return "env pin";
     case BWA3_LOCKSTEP_WIDTH_SRC_PROBE: return "startup probe";
-    case BWA3_LOCKSTEP_WIDTH_SRC_HOST:  return "host default: AMD Zen 5";
+    case BWA3_LOCKSTEP_WIDTH_SRC_HOST:  return "host default";
     default:                            return "default";
     }
 }
@@ -108,7 +109,7 @@ const char *bwa3_lockstep_width_source_name(int src) {
 int32_t g_smem_lockstep_n = SMEM_LOCKSTEP_N;
 
 int32_t bwa3_lockstep_width_from_probe(int32_t raw_mlp) {
-    if (raw_mlp < SMEM_LOCKSTEP_N)     return SMEM_LOCKSTEP_N;      /* floor (also covers <=0) */
+    if (raw_mlp < SMEM_LOCKSTEP_PROBE_MIN) return SMEM_LOCKSTEP_PROBE_MIN;  /* floor (also covers <=0) */
     if (raw_mlp > SMEM_LOCKSTEP_N_MAX) return SMEM_LOCKSTEP_N_MAX;  /* ceiling */
     return raw_mlp;
 }
@@ -266,7 +267,8 @@ void bwa3_init_smem_lockstep_width(const void *base, int64_t n_blocks,
     int is_amd = 0;
     uint32_t family = 0, model = 0;
     bwa3_host_cpu_identity(&is_amd, &family, &model);
-    const int32_t host_width = bwa3_smem_host_default_width(is_amd, family, model);
+    const int32_t host_width = bwa3_smem_host_default_width(is_amd, bwa3_host_cpu_is_intel(),
+                                                            family, model);
     /* A valid pin is taken alone, so gated/CI runs pay no measurement cost and
      * stay deterministic; the probe runs only when the resolver asks for it. */
     bwa3_lockstep_width_res_t r = bwa3_resolve_smem_width(pinned, probe_on, host_width);

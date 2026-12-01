@@ -41,12 +41,15 @@
 
 TEST_CASE("lockstep width: from_probe clamps a raw MLP estimate to [floor, ceiling]"
           * doctest::test_suite("unit/smem")) {
+    // The probe's floor is SMEM_LOCKSTEP_PROBE_MIN (16 in a default build), not
+    // the compile-time SMEM_LOCKSTEP_N, which the per-CPU host defaults lowered.
+    constexpr int32_t kProbeMin = SMEM_LOCKSTEP_PROBE_MIN;
     SUBCASE("a non-positive probe (measurement failure) falls back to the floor") {
-        CHECK(bwa3_lockstep_width_from_probe(0)  == SMEM_LOCKSTEP_N);
-        CHECK(bwa3_lockstep_width_from_probe(-3) == SMEM_LOCKSTEP_N);
+        CHECK(bwa3_lockstep_width_from_probe(0)  == kProbeMin);
+        CHECK(bwa3_lockstep_width_from_probe(-3) == kProbeMin);
     }
     SUBCASE("the floor and ceiling map to themselves") {
-        CHECK(bwa3_lockstep_width_from_probe(SMEM_LOCKSTEP_N)     == SMEM_LOCKSTEP_N);
+        CHECK(bwa3_lockstep_width_from_probe(kProbeMin)           == kProbeMin);
         CHECK(bwa3_lockstep_width_from_probe(SMEM_LOCKSTEP_N_MAX) == SMEM_LOCKSTEP_N_MAX);
     }
     SUBCASE("a probe above the ceiling clamps to the max") {
@@ -56,17 +59,38 @@ TEST_CASE("lockstep width: from_probe clamps a raw MLP estimate to [floor, ceili
 #endif
         CHECK(bwa3_lockstep_width_from_probe(INT32_MAX) == SMEM_LOCKSTEP_N_MAX);
     }
-#if SMEM_LOCKSTEP_N > 1
+#if SMEM_LOCKSTEP_PROBE_MIN > 1
     SUBCASE("a probe below the floor clamps up to the floor") {
-        CHECK(bwa3_lockstep_width_from_probe(SMEM_LOCKSTEP_N - 1) == SMEM_LOCKSTEP_N);
-        CHECK(bwa3_lockstep_width_from_probe(1)                   == SMEM_LOCKSTEP_N);
+        CHECK(bwa3_lockstep_width_from_probe(kProbeMin - 1)   == kProbeMin);
+        CHECK(bwa3_lockstep_width_from_probe(SMEM_LOCKSTEP_N) == kProbeMin);
+        CHECK(bwa3_lockstep_width_from_probe(1)               == kProbeMin);
     }
 #endif
-#if SMEM_LOCKSTEP_N_MAX > SMEM_LOCKSTEP_N
+#if SMEM_LOCKSTEP_N_MAX > SMEM_LOCKSTEP_PROBE_MIN
     SUBCASE("a probe inside the range is used verbatim") {
-        constexpr int32_t mid = SMEM_LOCKSTEP_N + (SMEM_LOCKSTEP_N_MAX - SMEM_LOCKSTEP_N) / 2;
+        constexpr int32_t mid = kProbeMin + (SMEM_LOCKSTEP_N_MAX - kProbeMin) / 2;
         CHECK(bwa3_lockstep_width_from_probe(mid) == mid);
     }
+#endif
+}
+
+// The shipped probe floor: 16, as before the per-CPU host defaults, so a probe
+// never picks the 10 / 12 those defaults use. Pinned only when the build takes
+// the default width and the default floor (no -DSMEM_LOCKSTEP_N or
+// -DSMEM_LOCKSTEP_PROBE_MIN) and its cap leaves room for 16; the probe of 20 is
+// checked only when the cap leaves room for 20.
+TEST_CASE("lockstep width: the opt-in probe's floor stays 16 in a default build"
+          * doctest::test_suite("unit/smem")) {
+#if defined(SMEM_LOCKSTEP_N_IS_BUILD_DEFAULT) && defined(SMEM_LOCKSTEP_PROBE_MIN_IS_BUILD_DEFAULT) \
+    && SMEM_LOCKSTEP_N_MAX >= 16
+    CHECK(SMEM_LOCKSTEP_PROBE_MIN == 16);
+    CHECK(bwa3_lockstep_width_from_probe(10) == 16);
+    CHECK(bwa3_lockstep_width_from_probe(12) == 16);
+#if SMEM_LOCKSTEP_N_MAX >= 20
+    CHECK(bwa3_lockstep_width_from_probe(20) == 20);
+#endif
+#else
+    MESSAGE("SMEM_LOCKSTEP_N, _MAX or _PROBE_MIN set by -D: shipped probe floor not pinned");
 #endif
 }
 
@@ -414,6 +438,9 @@ constexpr int32_t kZen5Smem =
 constexpr int32_t kZen5Bwtseed =
     clamp_w(BWA3_ZEN5_BWTSEED_LOCKSTEP_N, BWTSEED_LOCKSTEP_N, BWTSEED_LOCKSTEP_N_MAX);
 // The source a host-default width must report: HOST only when it moved the width.
+// Every host that is neither Zen 5 nor Intel.
+constexpr int32_t kHostSmem =
+    clamp_w(BWA3_HOST_SMEM_LOCKSTEP_N, SMEM_LOCKSTEP_N, SMEM_LOCKSTEP_N_MAX);
 constexpr int kZen5SmemSrc = kZen5Smem != SMEM_LOCKSTEP_N
     ? BWA3_LOCKSTEP_WIDTH_SRC_HOST : BWA3_LOCKSTEP_WIDTH_SRC_DEFAULT;
 constexpr int kZen5BwtseedSrc = kZen5Bwtseed != BWTSEED_LOCKSTEP_N
@@ -528,39 +555,39 @@ TEST_CASE("host width: AMD family 1Ah models match the kernel's Zen 5 ranges"
     }
 }
 
-TEST_CASE("host width: AMD Zen 5 gets the Zen 5 widths, every other host the defaults"
+TEST_CASE("host width: AMD Zen 5 gets the Zen 5 widths, Intel the SMEM default, other hosts the host SMEM width"
           * doctest::test_suite("unit/smem")) {
     SUBCASE("AMD Zen 5 (family 1Ah, Zen 5 models)") {
         for (uint32_t m : {0x02u, 0x11u, 0x24u, 0x44u, 0x70u, 0xd0u}) {
-            CHECK(bwa3_smem_host_default_width(1, 0x1a, m)    == kZen5Smem);
+            CHECK(bwa3_smem_host_default_width(1, 0, 0x1a, m)    == kZen5Smem);
             CHECK(bwa3_bwtseed_host_default_width(1, 0x1a, m) == kZen5Bwtseed);
         }
     }
-    SUBCASE("AMD family 1Ah Zen 6 and unlisted models keep the defaults") {
+    SUBCASE("AMD family 1Ah Zen 6 and unlisted models: bwtSeed default, host SMEM width") {
         for (uint32_t m : {0x50u, 0x80u, 0xafu, 0xc0u, 0xd8u, 0xefu, 0x30u, 0xb0u, 0xf0u}) {
-            CHECK(bwa3_smem_host_default_width(1, 0x1a, m)    == SMEM_LOCKSTEP_N);
+            CHECK(bwa3_smem_host_default_width(1, 0, 0x1a, m)    == kHostSmem);
             CHECK(bwa3_bwtseed_host_default_width(1, 0x1a, m) == BWTSEED_LOCKSTEP_N);
         }
     }
-    SUBCASE("AMD family 19h (Zen 3 / Zen 4) and 17h keep the defaults") {
-        CHECK(bwa3_smem_host_default_width(1, 0x19, 0x11)    == SMEM_LOCKSTEP_N);
+    SUBCASE("AMD family 19h (Zen 3 / Zen 4) and 17h: bwtSeed default, host SMEM width") {
+        CHECK(bwa3_smem_host_default_width(1, 0, 0x19, 0x11)    == kHostSmem);
         CHECK(bwa3_bwtseed_host_default_width(1, 0x19, 0x11) == BWTSEED_LOCKSTEP_N);
-        CHECK(bwa3_smem_host_default_width(1, 0x17, 0x31)    == SMEM_LOCKSTEP_N);
+        CHECK(bwa3_smem_host_default_width(1, 0, 0x17, 0x31)    == kHostSmem);
         CHECK(bwa3_bwtseed_host_default_width(1, 0x17, 0x31) == BWTSEED_LOCKSTEP_N);
     }
-    SUBCASE("a non-AMD vendor keeps the defaults, even at family 1Ah") {
-        CHECK(bwa3_smem_host_default_width(0, 0x6, 0x8f)    == SMEM_LOCKSTEP_N);  // Intel
+    SUBCASE("non-AMD vendors: Intel keeps the SMEM default, others get the host SMEM width") {
+        CHECK(bwa3_smem_host_default_width(0, 1, 0x6, 0x8f)    == SMEM_LOCKSTEP_N);  // Intel
         CHECK(bwa3_bwtseed_host_default_width(0, 0x6, 0x8f) == BWTSEED_LOCKSTEP_N);
-        CHECK(bwa3_smem_host_default_width(0, 0x1a, kZen5Model)    == SMEM_LOCKSTEP_N);
+        CHECK(bwa3_smem_host_default_width(0, 0, 0x1a, kZen5Model)    == kHostSmem);
         CHECK(bwa3_bwtseed_host_default_width(0, 0x1a, kZen5Model) == BWTSEED_LOCKSTEP_N);
     }
-    SUBCASE("a non-x86 host (identity 0/0/0) keeps the defaults") {
-        CHECK(bwa3_smem_host_default_width(0, 0, 0)    == SMEM_LOCKSTEP_N);
+    SUBCASE("a non-x86 host (identity 0/0/0): bwtSeed default, host SMEM width") {
+        CHECK(bwa3_smem_host_default_width(0, 0, 0, 0)    == kHostSmem);
         CHECK(bwa3_bwtseed_host_default_width(0, 0, 0) == BWTSEED_LOCKSTEP_N);
     }
 #if SMEM_LOCKSTEP_N <= 32 && SMEM_LOCKSTEP_N_MAX >= 32 && BWA3_ZEN5_SMEM_LOCKSTEP_N == 32
     SUBCASE("shipped configuration: Zen 5's SMEM width is 32") {
-        CHECK(bwa3_smem_host_default_width(1, 0x1a, kZen5Model) == 32);
+        CHECK(bwa3_smem_host_default_width(1, 0, 0x1a, kZen5Model) == 32);
     }
 #endif
 #if BWTSEED_LOCKSTEP_N <= 32 && BWTSEED_LOCKSTEP_N_MAX >= 32 && BWA3_ZEN5_BWTSEED_LOCKSTEP_N == 32
@@ -575,7 +602,7 @@ TEST_CASE("host width: AMD Zen 5 gets the Zen 5 widths, every other host the def
     }
 #endif
     SUBCASE("the host default stays inside [compile-time default, cap]") {
-        const int32_t s = bwa3_smem_host_default_width(1, 0x1a, kZen5Model);
+        const int32_t s = bwa3_smem_host_default_width(1, 0, 0x1a, kZen5Model);
         const int32_t b = bwa3_bwtseed_host_default_width(1, 0x1a, kZen5Model);
         CHECK(s >= SMEM_LOCKSTEP_N);
         CHECK(s <= SMEM_LOCKSTEP_N_MAX);
@@ -611,8 +638,8 @@ TEST_CASE("bwtseed width: the compile-time default is 48 on Apple silicon, 24 el
 
 TEST_CASE("host width: SMEM resolution precedence is env pin > probe > host > default"
           * doctest::test_suite("unit/smem")) {
-    const int32_t zen5 = bwa3_smem_host_default_width(1, 0x1a, kZen5Model);
-    const int32_t other = bwa3_smem_host_default_width(1, 0x19, 0x11);
+    const int32_t zen5 = bwa3_smem_host_default_width(1, 0, 0x1a, kZen5Model);
+    const int32_t other = bwa3_smem_host_default_width(0, 1, 0x6, 0x8f);  // Intel
     REQUIRE(other == SMEM_LOCKSTEP_N);
     SUBCASE("a valid pin is taken alone, over the probe and the host default") {
         CHECK_RES(bwa3_resolve_smem_width(8, 1, zen5), 8, BWA3_LOCKSTEP_WIDTH_SRC_ENV);
@@ -644,9 +671,9 @@ TEST_CASE("host width: SMEM resolution precedence is env pin > probe > host > de
     }
     SUBCASE("a measured probe result is clamped and labelled PROBE") {
         CHECK_RES(bwa3_resolve_smem_width_from_probe(SMEM_LOCKSTEP_N, zen5),
-                  SMEM_LOCKSTEP_N, BWA3_LOCKSTEP_WIDTH_SRC_PROBE);
+                  SMEM_LOCKSTEP_PROBE_MIN, BWA3_LOCKSTEP_WIDTH_SRC_PROBE);
         CHECK_RES(bwa3_resolve_smem_width_from_probe(1, zen5),
-                  SMEM_LOCKSTEP_N, BWA3_LOCKSTEP_WIDTH_SRC_PROBE);
+                  SMEM_LOCKSTEP_PROBE_MIN, BWA3_LOCKSTEP_WIDTH_SRC_PROBE);
         CHECK_RES(bwa3_resolve_smem_width_from_probe(SMEM_LOCKSTEP_N_MAX + 10, other),
                   SMEM_LOCKSTEP_N_MAX, BWA3_LOCKSTEP_WIDTH_SRC_PROBE);
     }
@@ -656,6 +683,40 @@ TEST_CASE("host width: SMEM resolution precedence is env pin > probe > host > de
         CHECK_RES(bwa3_resolve_smem_width_from_probe(0, other), SMEM_LOCKSTEP_N,
                   BWA3_LOCKSTEP_WIDTH_SRC_DEFAULT);
     }
+}
+
+// The shipped SMEM widths, as literals: the compile-time default is 16 on Apple
+// silicon builds and 10 on every other build; the host default is 32 on AMD
+// Zen 5, the compile-time default on Intel, and 12 on every other non-Apple host
+// (reported as "host default"; on Apple silicon 12 is below the floor, so 16).
+// Pinned only when the build takes the defaults (no -D override).
+TEST_CASE("smem width: the shipped compile-time and per-CPU host defaults"
+          * doctest::test_suite("unit/smem")) {
+#if defined(SMEM_LOCKSTEP_N_IS_BUILD_DEFAULT) && SMEM_LOCKSTEP_N_MAX == 64 && \
+    BWA3_HOST_SMEM_LOCKSTEP_N == 12 && BWA3_ZEN5_SMEM_LOCKSTEP_N == 32
+#if defined(__APPLE__) && defined(__aarch64__)
+    CHECK(SMEM_LOCKSTEP_N == 16);
+    CHECK(bwa3_smem_host_default_width(0, 0, 0, 0) == 16);
+    CHECK(bwa3_smem_host_default_width(0, 1, 0x6, 0x8f) == 16);
+    CHECK_RES(bwa3_resolve_smem_width(0, 0, bwa3_smem_host_default_width(0, 0, 0, 0)),
+              16, BWA3_LOCKSTEP_WIDTH_SRC_DEFAULT);
+#else
+    CHECK(SMEM_LOCKSTEP_N == 10);
+    CHECK(bwa3_smem_host_default_width(0, 0, 0, 0) == 12);         // Graviton (non-x86)
+    CHECK(bwa3_smem_host_default_width(1, 0, 0x19, 0x11) == 12);   // AMD Zen 3 / Zen 4
+    CHECK(bwa3_smem_host_default_width(0, 1, 0x6, 0x8f) == 10);    // Intel
+    CHECK_RES(bwa3_resolve_smem_width(0, 0, bwa3_smem_host_default_width(0, 0, 0, 0)),
+              12, BWA3_LOCKSTEP_WIDTH_SRC_HOST);
+    CHECK_RES(bwa3_resolve_smem_width(0, 0, bwa3_smem_host_default_width(0, 1, 0x6, 0x8f)),
+              10, BWA3_LOCKSTEP_WIDTH_SRC_DEFAULT);
+#endif
+    CHECK(bwa3_smem_host_default_width(1, 0, 0x1a, kZen5Model) == 32);  // AMD Zen 5
+    CHECK_RES(bwa3_resolve_smem_width(0, 0, bwa3_smem_host_default_width(1, 0, 0x1a, kZen5Model)),
+              32, BWA3_LOCKSTEP_WIDTH_SRC_HOST);
+    CHECK(std::string(bwa3_lockstep_width_source_name(BWA3_LOCKSTEP_WIDTH_SRC_HOST)) == "host default");
+#else
+    MESSAGE("SMEM width macros set by -D: shipped defaults not pinned");
+#endif
 }
 
 TEST_CASE("host width: bwtSeed resolution precedence is env pin > host > default"
@@ -689,7 +750,7 @@ TEST_CASE("host width: every source has its documented log name"
           * doctest::test_suite("unit/smem")) {
     CHECK(std::string(bwa3_lockstep_width_source_name(BWA3_LOCKSTEP_WIDTH_SRC_DEFAULT)) == "default");
     CHECK(std::string(bwa3_lockstep_width_source_name(BWA3_LOCKSTEP_WIDTH_SRC_HOST))
-          == "host default: AMD Zen 5");
+          == "host default");
     CHECK(std::string(bwa3_lockstep_width_source_name(BWA3_LOCKSTEP_WIDTH_SRC_PROBE)) == "startup probe");
     CHECK(std::string(bwa3_lockstep_width_source_name(BWA3_LOCKSTEP_WIDTH_SRC_ENV)) == "env pin");
     // Out-of-range values fall back to "default".

@@ -24,7 +24,7 @@
 //     walk reaches the compare from a forward step, not from table steps);
 //   - without it, compare off: every walk stepped.
 // The --meth SMEMs must equal the stepped ones in (rid, m, n, k, s), and the
-// plain compare's in (rid, m, n, k, s, info): the SA tags too. The bwtSeed
+// plain compare's in (rid, m, n, k, s) and the SA tag (l < 0) too. The bwtSeed
 // first-walk records must agree in (k, s, n, x) (l is stale after a text
 // compare by design, FMI_search.h).
 //
@@ -36,6 +36,7 @@
 
 #include "doctest/doctest.h"
 #include "temp_index.h"
+#include "../lockstep_parity_test_util.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -210,18 +211,18 @@ struct Seeder {
     }
 };
 
-// "" when a and b agree in (rid, m, n, k, s) and, with info, in info too; else
-// the first difference.
+// "" when a and b agree in (rid, m, n, k, s) and, with info, in the SA tag too;
+// else the first difference.
 std::string first_diff(const std::vector<SMEM> &a, const std::vector<SMEM> &b, bool info) {
     if (a.size() != b.size()) return "count " + std::to_string(a.size()) + " vs " + std::to_string(b.size());
     for (size_t i = 0; i < a.size(); ++i) {
         const SMEM &x = a[i], &y = b[i];
-        if (x.rid != y.rid || x.m != y.m || x.n != y.n || x.k != y.k || x.s != y.s || (info && x.info != y.info))
-            return "SMEM " + std::to_string(i) + ": rid " + std::to_string(x.rid) + "/" + std::to_string(y.rid) +
-                   " m " + std::to_string(x.m) + "/" + std::to_string(y.m) + " n " + std::to_string(x.n) + "/" +
-                   std::to_string(y.n) + " k " + std::to_string(x.k) + "/" + std::to_string(y.k) + " s " +
-                   std::to_string(x.s) + "/" + std::to_string(y.s) + " info " + std::to_string(x.info) + "/" +
-                   std::to_string(y.info);
+        if (x.k_rid != y.k_rid || x.m != y.m || x.n != y.n || x.s != y.s || (info && smem_sa_tag(x) != smem_sa_tag(y)))
+            return "SMEM " + std::to_string(i) + ": rid " + std::to_string(smem_rid(&x)) + "/" +
+                   std::to_string(smem_rid(&y)) + " m " + std::to_string(x.m) + "/" + std::to_string(y.m) + " n " +
+                   std::to_string(x.n) + "/" + std::to_string(y.n) + " k " + std::to_string(smem_k(&x)) + "/" +
+                   std::to_string(smem_k(&y)) + " s " + std::to_string(x.s) + "/" + std::to_string(y.s) + " tag " +
+                   std::to_string(smem_sa_tag(x)) + "/" + std::to_string(smem_sa_tag(y));
     }
     return "";
 }
@@ -245,8 +246,8 @@ std::string seeds_diff(const Seeds &a, const Seeds &b, bool info) {
 
 size_t n_tagged(const Seeds &v) {
     size_t n = 0;
-    for (const SMEM &s : v.r1) n += s.info != 0;
-    for (const SMEM &s : v.r2) n += s.info != 0;
+    for (const SMEM &s : v.r1) n += s.l < 0;
+    for (const SMEM &s : v.r2) n += s.l < 0;
     return n;
 }
 

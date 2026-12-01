@@ -353,7 +353,7 @@ std::string first_diff(const std::vector<Smem> &got, const std::vector<Smem> &wa
 
 std::vector<Smem> observable(const SMEM *a, int64_t n, bool sort_them) {
     std::vector<Smem> v;
-    for (int64_t i = 0; i < n; ++i) v.push_back({a[i].rid, a[i].m, a[i].n, a[i].k, a[i].s});
+    for (int64_t i = 0; i < n; ++i) v.push_back({smem_rid(&a[i]), a[i].m, a[i].n, smem_k(&a[i]), a[i].s});
     if (sort_them) std::sort(v.begin(), v.end());
     return v;
 }
@@ -652,7 +652,7 @@ TEST_CASE("FMI_search load: count[] and the sentinel row and every SA row match 
         // covering them all, max_occ = n so the stride is 1).
         SMEM all;
         std::memset(&all, 0, sizeof(all));
-        all.k = 1;
+        all.k_rid = smem_k_rid(1, 0);
         all.s = bf.n;
         std::vector<int64_t> coord((size_t)bf.n);
         int64_t cnt = 0, id = 0;
@@ -721,7 +721,9 @@ TEST_CASE("get_sa_entries_prefetch: coordinates follow the max_occ stride rule w
     for (const std::vector<uint8_t> &q : pats) {
         SMEM s;
         std::memset(&s, 0, sizeof(s));
-        bf.interval(q.data(), (int)q.size(), s.k, s.s);
+        int64_t k = 0;
+        bf.interval(q.data(), (int)q.size(), k, s.s);
+        s.k_rid = smem_k_rid(k, 0);
         REQUIRE(s.s >= 1);
         smems.push_back(s);
     }
@@ -764,7 +766,7 @@ TEST_CASE("get_sa_entries_prefetch: coordinates follow the max_occ stride rule w
                     for (const SMEM &s : smems) {
                         const int64_t step = s.s > max_occ ? s.s / max_occ : 1;
                         int32_t c = 0;
-                        for (int64_t j = s.k; j < s.k + s.s && c < max_occ; j += step, ++c) {
+                        for (int64_t j = smem_k(&s); j < smem_k(&s) + s.s && c < max_occ; j += step, ++c) {
                             want.push_back(expect_row(j, drop));
                             if (drop && want.back() != expect_row(j, 0)) ++sentinel_rows;
                         }

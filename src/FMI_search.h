@@ -63,8 +63,77 @@ GET_OCC(pp, c, occ_id_pp, y_pp, occ_pp, one_hot_bwt_str_c_pp, match_mask_pp) \
                 int64_t y_pp = pp & CP_MASK; \
                 int64_t occ_pp = cp_occ[occ_id_pp].cp_count[c]; \
                 uint64_t one_hot_bwt_str_c_pp = cp_occ[occ_id_pp].one_hot_bwt_str[c]; \
-                uint64_t match_mask_pp = one_hot_bwt_str_c_pp & one_hot_mask_array[y_pp]; \
+                uint64_t match_mask_pp = one_hot_bwt_str_c_pp & occ_prefix_mask(y_pp); \
                 occ_pp += _mm_countbits_64(match_mask_pp);
+
+/* An SA interval as the seeding walks carry it: the read offsets m..n, the
+ * forward interval start k, the reverse-complement start l, and the size s.
+ * The same 32-byte layout as the SMEM record the walks emit (fmi_seed_api.h),
+ * with k and l full-width and no rid: a walk knows its read, and the emitted
+ * record takes rid beside k (smem_record). The lockstep SMEM walk's prev[]
+ * entries carry the SA tag in l once the walk is past the forward phase
+ * (ls_prepare_backward); the backward phase never reads l. */
+struct SmemIntv
+{
+    uint32_t m, n;
+    int64_t  k, l, s;
+};
+static_assert(sizeof(SmemIntv) == 32 && alignof(SmemIntv) == 8, "SmemIntv must stay 32 bytes");
+static_assert(sizeof(SmemIntv) == sizeof(SMEM), "SmemIntv and SMEM have the same size (k vs k_rid at offset 8)");
+
+/* The largest reference_seq_len load_index and the shm attach accept (2^39 - 1;
+ * a longer .bwt.2bit.64 is rejected as corrupt). Every BWT row and count is at
+ * most reference_seq_len + 1, which is what lets an SMEM record keep k in
+ * SMEM_K_BITS bits beside its rid. */
+#define FMI_MAX_REF_SEQ_LEN 0x7fffffffffLL
+static_assert(FMI_MAX_REF_SEQ_LEN + 1 <= (int64_t)SMEM_K_MASK,
+              "a BWT row must fit SMEM_K_BITS (SMEM.k_rid)");
+
+/* The record a walk emits for interval w of read rid (rid <= SMEM_RID_MAX). */
+static inline SMEM smem_record(const SmemIntv &w, uint32_t rid)
+{
+    SMEM r;
+    r.m     = w.m;
+    r.n     = w.n;
+    r.k_rid = smem_k_rid(w.k, rid);
+    r.l     = w.l;
+    r.s     = w.s;
+    return r;
+}
+
+/* The text position of a unique forward match, kept in the SMEM's l (which
+ * nothing reads once the forward phase is over; a row is never negative, so
+ * the tag is the sign) for SA resolution. When ls_s1_lf_step resolves
+ * v = SA[k] for a walk that started at start_pos (the match's m), it records
+ * q = v - start_pos with bit 63 set on the slot (BatchSlot::s1_tag), and
+ * ls_prepare_backward writes it into the l of every prev entry the walk pushed
+ * from then on. Every SMEM the walk emits from such an entry, the entry itself
+ * or a backward extension of it, has s == 1 and SA[k] = q + m: a backward step
+ * that keeps s == 1 moves the one suffix's start a base left
+ * (SA[LF(k)] = SA[k] - 1) as it moves m a base left, and the k-only step
+ * leaves l alone. get_sa_entries_prefetch then writes the coordinate q + m
+ * instead of walking k to a sampled row a second time, when its caller trusts
+ * the tag (see trust_s1_tag there). mem_collect_smem then passes the tag on by
+ * containment (s1_tag_contained). Every other SMEM the seeding path makes keeps
+ * a row (>= 0) in l and so is untagged. */
+static constexpr uint64_t LS_S1_SA_TAG = SMEM_SA_TAG;
+static inline uint64_t ls_s1_sa_tag(int64_t q)
+{
+    return LS_S1_SA_TAG | ((uint64_t)q & ~LS_S1_SA_TAG);
+}
+static inline int64_t ls_s1_sa_q(uint64_t tag)
+{
+    return (int64_t)(tag << 1) >> 1;   // q, sign-extended from bit 62
+}
+/* A unique match carrying the tag, and its one SA coordinate (q + m). */
+static inline bool ls_s1_tagged(const SMEM &smem)
+{
+    return smem.s == 1 && ((uint64_t)smem.l & LS_S1_SA_TAG) != 0;
+}
+static inline int64_t ls_s1_sa_coord(const SMEM &smem)
+{
+    return ls_s1_sa_q((uint64_t)smem.l) + (int64_t)smem.m;
+}
 
 /* (sort key, source index) pair used only inside smem_sort_rid_mn_gather; the full
  * definition is private to FMI_search.cpp. */
@@ -85,7 +154,7 @@ typedef struct smem_key_idx SmemKeyIdx;
  *            until the caller is done with them;
  *   - pairs: (key, idx) buffer, sized to the SMEM count (smem_sort_rid_mn_gather
  *            only).
- * Buffers are never shrunk, so per thread the peak is 48 B (tmp) + 16 B (pairs)
+ * Buffers are never shrunk, so per thread the peak is 32 B (tmp) + 16 B (pairs)
  * per SMEM of the largest batch, plus 8 B per rid of its rid range.
  * Zero-initialize before first use (all NULL, zero caps); the owner frees
  * cnt/tmp/pairs with _mm_free at teardown (all NULL-safe). Never share one
@@ -105,7 +174,7 @@ typedef struct smem_sort_scratch
  * (stable counting sort by rid) followed by a per-rid ks_introsort(mem_intv1)
  * produces -- ties on (rid, m, n) included. The rid scatter and the per-rid
  * sort run on 16-byte (key, index) pairs with the same introsort and the same
- * comparisons, so the 48-byte SMEMs are not shifted by the sort; each is moved
+ * comparisons, so the 32-byte SMEMs are not shifted by the sort; each is moved
  * twice (gathered into scratch, then copied back). scratch is single-threaded,
  * caller-owned, grown on demand. */
 void smem_sort_rid_mn(SMEM *a, int64_t n, SmemSortScratch &scratch);
@@ -613,8 +682,8 @@ class FMI_search: public indexEle
                           int drop_sentinel_offset = 0);
     /* trust_s1_tag: smemArray comes from bwa-mem3's seeding path
      * (mem_collect_smem), so an s == 1 SMEM carrying the lockstep driver's
-     * text-position tag in info is written from it without an LF walk
-     * (FMI_search.cpp, ls_s1_sa_tag); used only at drop_sentinel_offset 0.
+     * text-position tag in l is written from it without an LF walk
+     * (ls_s1_sa_tag, above); used only at drop_sentinel_offset 0.
      * External callers (the fmi_seed_sa_prefetch facade) leave it false. */
     void get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
                                  int64_t *coordCountArray, int64_t count,
@@ -623,7 +692,7 @@ class FMI_search: public indexEle
                                  bool trust_s1_tag = false);
     /* One read's SMEMs a[0..n), sorted by (m, n) as mem_collect_smem sorts
      * them: an untagged s == 1 SMEM that lies inside a tagged one gives it the
-     * same tag (FMI_search.cpp, ls_s1_sa_tag), so get_sa_entries_prefetch
+     * same tag (ls_s1_sa_tag, above), so get_sa_entries_prefetch
      * writes its coordinate without an LF walk too. */
     static void s1_tag_contained(SMEM *a, int64_t n);
     /* s1_tag_contained over each read's run of a[0..n), an array sorted by rid
@@ -631,7 +700,7 @@ class FMI_search: public indexEle
     static inline void s1_tag_contained_reads(SMEM *a, int64_t n)
     {
         for (int64_t b0 = 0, b1; b0 < n; b0 = b1) {
-            for (b1 = b0 + 1; b1 < n && a[b1].rid == a[b0].rid; b1++) {}
+            for (b1 = b0 + 1; b1 < n && smem_rid(&a[b1]) == smem_rid(&a[b0]); b1++) {}
             if (b1 - b0 > 1)
                 s1_tag_contained(&a[b0], b1 - b0);
         }
@@ -859,7 +928,7 @@ private:
          * The default (file) layout's step; backwardExt_planes is the compact
          * layout's, and backwardExt_t<PL> / backwardExt pick one. */
         __attribute__((always_inline)) inline
-        SMEM backwardExt_file(SMEM smem, uint8_t a) const
+        SmemIntv backwardExt_file(SmemIntv smem, uint8_t a) const
         {
             /* sp/ep and their checkpoint block + one-hot mask do not depend on
              * the base b, so hoist them out of the per-base occ computation.
@@ -869,8 +938,8 @@ private:
             const int64_t ep = (int64_t)smem.k + (int64_t)smem.s;
             const CP_OCC &blk_sp = cp_occ[sp >> CP_SHIFT];
             const CP_OCC &blk_ep = cp_occ[ep >> CP_SHIFT];
-            const uint64_t mask_sp = one_hot_mask_array[sp & CP_MASK];
-            const uint64_t mask_ep = one_hot_mask_array[ep & CP_MASK];
+            const uint64_t mask_sp = occ_prefix_mask(sp & CP_MASK);
+            const uint64_t mask_ep = occ_prefix_mask(ep & CP_MASK);
 
             int64_t occ_sp[4], s[4], l[4];
 
@@ -937,6 +1006,16 @@ private:
 #endif
         }
 
+        /* occ_popcount64 of *word under the mask of the rows before `row` in its block. */
+        static inline int64_t occ_popcount64_at(const uint64_t *word, int64_t row)
+        {
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
+            return occ_popcount64(word, &one_hot_mask_array[row & CP_MASK]);
+#else
+            return (int64_t) __builtin_popcountll(*word & occ_prefix_mask(row));
+#endif
+        }
+
         /* K-only backward extension for the pure-backward SMEM phase
          * (ls_advance_backward_step). Computes ONLY smem.k and smem.s, leaving
          * smem.l untouched: in the backward phase the reverse-complement interval
@@ -966,7 +1045,7 @@ private:
          * s'==0 result is always discarded and its k is never read. Under that
          * precondition the remaining popcount is skipped too. */
         __attribute__((always_inline)) inline
-        SMEM backwardExt_konly_file(SMEM smem, uint8_t a) const
+        SmemIntv backwardExt_konly_file(SmemIntv smem, uint8_t a) const
         {
             return backwardExt_konly_cp(cp_occ, count[a], smem, a);
         }
@@ -976,7 +1055,7 @@ private:
          * the general loops use the column form (backwardExt_konly_col). Same
          * contract: k is left stale on s'->0, so callers discard any s' < min_intv. */
         __attribute__((always_inline)) static inline
-        SMEM backwardExt_konly_cp(const CP_OCC *cpo, int64_t count_a, SMEM smem, uint8_t a)
+        SmemIntv backwardExt_konly_cp(const CP_OCC *cpo, int64_t count_a, SmemIntv smem, uint8_t a)
         {
             const int64_t sp = (int64_t)smem.k;
             if (smem.s == 1) {
@@ -985,7 +1064,7 @@ private:
                 const uint64_t oh = blk.one_hot_bwt_str[a];
                 if ((oh >> (CP_MASK - pos)) & 1ULL) {  /* BWT[sp] == a  => s' = 1 */
                     smem.k = count_a + blk.cp_count[a] +
-                             occ_popcount64(&blk.one_hot_bwt_str[a], &one_hot_mask_array[pos]);
+                             occ_popcount64_at(&blk.one_hot_bwt_str[a], pos);
                     smem.s = 1;
                 } else {                               /* s' = 0; new k is dead */
                     smem.s = 0;
@@ -996,9 +1075,9 @@ private:
             const CP_OCC &blk_sp = cpo[sp >> CP_SHIFT];
             const CP_OCC &blk_ep = cpo[ep >> CP_SHIFT];
             const int64_t occ_s = blk_sp.cp_count[a] +
-                occ_popcount64(&blk_sp.one_hot_bwt_str[a], &one_hot_mask_array[(sp & CP_MASK)]);
+                occ_popcount64_at(&blk_sp.one_hot_bwt_str[a], sp);
             const int64_t occ_e = blk_ep.cp_count[a] +
-                occ_popcount64(&blk_ep.one_hot_bwt_str[a], &one_hot_mask_array[(ep & CP_MASK)]);
+                occ_popcount64_at(&blk_ep.one_hot_bwt_str[a], ep);
             smem.k = count_a + occ_s;
             smem.s = occ_e - occ_s;
             return smem;
@@ -1025,7 +1104,7 @@ private:
          * so the result is too. Same contract: k is left stale on the s'->0
          * exit, so the caller must discard any s' < min_intv. */
         __attribute__((always_inline)) static inline
-        SMEM backwardExt_konly_col(const char *pa, int64_t count_a, SMEM smem)
+        SmemIntv backwardExt_konly_col(const char *pa, int64_t count_a, SmemIntv smem)
         {
             static_assert(sizeof(CP_OCC) == 64 && offsetof(CP_OCC, cp_count) == 0 &&
                           offsetof(CP_OCC, one_hot_bwt_str) == 32 &&
@@ -1039,7 +1118,7 @@ private:
                 const uint64_t *ohp = (const uint64_t *)(blk + 32);
                 if ((*ohp >> (CP_MASK - pos)) & 1ULL) {  /* BWT[sp] == a  => s' = 1 */
                     smem.k = count_a + *(const int64_t *)blk +
-                             occ_popcount64(ohp, &one_hot_mask_array[pos]);
+                             occ_popcount64_at(ohp, pos);
                     smem.s = 1;
                 } else {                                 /* s' = 0; new k is dead */
                     smem.s = 0;
@@ -1050,9 +1129,9 @@ private:
             const char *blk_sp = cp_col_blk(pa, sp);
             const char *blk_ep = cp_col_blk(pa, ep);
             const int64_t occ_s = *(const int64_t *)blk_sp +
-                occ_popcount64((const uint64_t *)(blk_sp + 32), &one_hot_mask_array[(sp & CP_MASK)]);
+                occ_popcount64_at((const uint64_t *)(blk_sp + 32), sp);
             const int64_t occ_e = *(const int64_t *)blk_ep +
-                occ_popcount64((const uint64_t *)(blk_ep + 32), &one_hot_mask_array[(ep & CP_MASK)]);
+                occ_popcount64_at((const uint64_t *)(blk_ep + 32), ep);
             smem.k = count_a + occ_s;
             smem.s = occ_e - occ_s;
             return smem;
@@ -1121,7 +1200,7 @@ private:
                 vld1_u64(&one_hot_mask_array[pp & CP_MASK]));
             return (int64_t) vaddv_u8(vcnt_u8(vreinterpret_u8_u64(x)));
 #else
-            return (int64_t) __builtin_popcountll((b.hi ^ hx) & (b.lo ^ lx) & one_hot_mask_array[pp & CP_MASK]);
+            return (int64_t) __builtin_popcountll((b.hi ^ hx) & (b.lo ^ lx) & occ_prefix_mask(pp & CP_MASK));
 #endif
         }
 
@@ -1195,7 +1274,7 @@ private:
             const uint64x1_t x  = (C & 1) ? vand_u64(mh, l) : vbic_u64(mh, l);
             int64_t occ = (int64_t)b.cp_count[C] + (int64_t)vaddv_u8(vcnt_u8(vreinterpret_u8_u64(x)));
 #else
-            const uint64_t m = one_hot_mask_array[pp & CP_MASK];
+            const uint64_t m = occ_prefix_mask(pp & CP_MASK);
             const uint64_t mh = (C >> 1) ? (m & b.hi) : (m & ~b.hi);
             const uint64_t x  = (C & 1) ? (mh & b.lo) : (mh & ~b.lo);
             int64_t occ = (int64_t)b.cp_count[C] + (int64_t)__builtin_popcountll(x);
@@ -1243,7 +1322,7 @@ private:
          * the sentinel row reads as A there but has no base, so it extends nothing. */
         template <int A, bool WIDE>
         __attribute__((always_inline)) static inline
-        SMEM backwardExt_konly_ab(const CpView &v, int64_t count_a, SMEM smem, int a)
+        SmemIntv backwardExt_konly_ab(const CpView &v, int64_t count_a, SmemIntv smem, int a)
         {
             const int64_t sp = (int64_t)smem.k;
             if (smem.s == 1) {
@@ -1273,7 +1352,7 @@ private:
          * dispatch there is not amortised over a loop. Same results as
          * backwardExt_konly_ab<a, wide>, stale k included. */
         __attribute__((always_inline)) static inline
-        SMEM backwardExt_konly_rt(const CpView &v, int64_t count_a, SMEM smem, int a)
+        SmemIntv backwardExt_konly_rt(const CpView &v, int64_t count_a, SmemIntv smem, int a)
         {
             const int64_t sp = (int64_t)smem.k;
             const uint64_t hx = cp_hx(a), lx = cp_lx(a);
@@ -1308,7 +1387,7 @@ private:
         inline void occ4_at(const CP_OCC_PLANES &b, int64_t row, int64_t occ[4]) const
         {
             const int64_t y = row & CP_MASK;
-            const uint64_t m = one_hot_mask_array[y];
+            const uint64_t m = occ_prefix_mask(y);
             const int64_t t = popcount64(b.hi & b.lo & m);
             const int64_t g = popcount64(b.hi & m) - t;
             const int64_t c = popcount64(b.lo & m) - t;
@@ -1335,7 +1414,7 @@ private:
 
         /* The compact layout's full backward step (backwardExt_file's contract). */
         __attribute__((always_inline)) inline
-        SMEM backwardExt_planes(SMEM smem, uint8_t a) const
+        SmemIntv backwardExt_planes(SmemIntv smem, uint8_t a) const
         {
             /* sp/ep and their checkpoint blocks do not depend on the base b, so
              * they are loaded once. Only k[a] and s[a] are consumed for the
@@ -1391,14 +1470,14 @@ private:
          * stack. A one-row interval needs one block and one count: the row's own
          * base decides s, and whether it is above c (or the sentinel) moves k. */
         __attribute__((always_inline)) inline
-        SMEM forwardExt_planes(SMEM smem, uint8_t a) const
+        SmemIntv forwardExt_planes(SmemIntv smem, uint8_t a) const
         {
             const int c = 3 - (int)a;
             if (__builtin_expect(cp_wide, 0)) {
-                SMEM r = smem;
+                SmemIntv r = smem;
                 r.k = smem.l; r.l = smem.k;
-                SMEM e = backwardExt_planes(r, (uint8_t)c);
-                SMEM out = e;
+                SmemIntv e = backwardExt_planes(r, (uint8_t)c);
+                SmemIntv out = e;
                 out.k = e.l; out.l = e.k;
                 return out;
             }
@@ -1446,7 +1525,7 @@ private:
                     {0, 0, 0, 0, 0},                    /* T: none */
                 };
                 const uint64_t *sel = SEL[c & 3];
-                const uint64_t msp = one_hot_mask_array[sp & CP_MASK], mep = one_hot_mask_array[ep & CP_MASK];
+                const uint64_t msp = occ_prefix_mask(sp & CP_MASK), mep = occ_prefix_mask(ep & CP_MASK);
                 kc = cp_occ_v(v, bsp, sp, c, sel[0], sel[1]);
                 sc = cp_occ_v(v, bep, ep, c, sel[0], sel[1]) - kc;
                 /* the checkpoint counts of the bases above c, as a suffix sum picked
@@ -1473,13 +1552,13 @@ private:
         struct KonlyStep {
             const CpView &v;
             int64_t count_a;
-            SMEM smem;
-            template <int A, bool WIDE> SMEM run(int a) const { return backwardExt_konly_ab<A, WIDE>(v, count_a, smem, a); }
+            SmemIntv smem;
+            template <int A, bool WIDE> SmemIntv run(int a) const { return backwardExt_konly_ab<A, WIDE>(v, count_a, smem, a); }
         };
-        SMEM backwardExt_konly_planes(SMEM smem, uint8_t a) const
+        SmemIntv backwardExt_konly_planes(SmemIntv smem, uint8_t a) const
         {
             const CpView v = cp_view();
-            return cp_step_dispatch<SMEM>(cp_wide, a, KonlyStep{v, count[a], smem});
+            return cp_step_dispatch<SmemIntv>(cp_wide, a, KonlyStep{v, count[a], smem});
         }
 
 
@@ -1493,7 +1572,7 @@ private:
             return PL ? (const char *)&cp_planes[row >> CP_SHIFT] : (const char *)&cp_occ[row >> CP_SHIFT];
         }
         template <bool PL> __attribute__((always_inline)) inline
-        SMEM backwardExt_t(SMEM smem, uint8_t a) const
+        SmemIntv backwardExt_t(SmemIntv smem, uint8_t a) const
         {
             return PL ? backwardExt_planes(smem, a) : backwardExt_file(smem, a);
         }
@@ -1504,14 +1583,14 @@ private:
          * required and backwardExt_konly does not apply. The compact layout
          * computes only what the swapped-back result reads (forwardExt_planes). */
         template <bool PL> __attribute__((always_inline)) inline
-        SMEM forwardExt_t(SMEM smem, uint8_t a) const
+        SmemIntv forwardExt_t(SmemIntv smem, uint8_t a) const
         {
             if (PL) return forwardExt_planes(smem, a);
-            SMEM smem_ = smem;
+            SmemIntv smem_ = smem;
             smem_.k = smem.l;
             smem_.l = smem.k;
-            SMEM newSmem_ = backwardExt_file(smem_, 3 - a);
-            SMEM newSmem = newSmem_;
+            SmemIntv newSmem_ = backwardExt_file(smem_, 3 - a);
+            SmemIntv newSmem = newSmem_;
             newSmem.k = newSmem_.l;
             newSmem.l = newSmem_.k;
             return newSmem;
@@ -1537,7 +1616,7 @@ private:
          * sentinel's range test. The span-relative compact layout (cp_wide)
          * takes the tested step out of line. */
         template <bool PL> __attribute__((always_inline)) inline
-        SMEM bwd_step_konly_t(SMEM smem, uint8_t a) const
+        SmemIntv bwd_step_konly_t(SmemIntv smem, uint8_t a) const
         {
             const int64_t sp = (int64_t)smem.k;
             const int64_t ep = sp + (int64_t)smem.s;
@@ -1546,9 +1625,9 @@ private:
                 const CP_OCC &blk_sp = cp_occ[sp >> CP_SHIFT];
                 const CP_OCC &blk_ep = cp_occ[ep >> CP_SHIFT];
                 occ_s = blk_sp.cp_count[a] +
-                    occ_popcount64(&blk_sp.one_hot_bwt_str[a], &one_hot_mask_array[sp & CP_MASK]);
+                    occ_popcount64_at(&blk_sp.one_hot_bwt_str[a], sp);
                 occ_e = blk_ep.cp_count[a] +
-                    occ_popcount64(&blk_ep.one_hot_bwt_str[a], &one_hot_mask_array[ep & CP_MASK]);
+                    occ_popcount64_at(&blk_ep.one_hot_bwt_str[a], ep);
             } else {
                 if (__builtin_expect(cp_wide, 0)) return backwardExt_konly_planes(smem, a);
                 CpView v = cp_view();
@@ -1565,15 +1644,15 @@ private:
         /* The same three steps on this object's layout, tested per call: for the
          * tests (the seed jump table build dispatches once, seed_jump_children_t),
          * never a hot loop. */
-        SMEM backwardExt(SMEM smem, uint8_t a) const
+        SmemIntv backwardExt(SmemIntv smem, uint8_t a) const
         {
             return cp_compact ? backwardExt_t<true>(smem, a) : backwardExt_t<false>(smem, a);
         }
-        SMEM forwardExt(SMEM smem, uint8_t a) const
+        SmemIntv forwardExt(SmemIntv smem, uint8_t a) const
         {
             return cp_compact ? forwardExt_t<true>(smem, a) : forwardExt_t<false>(smem, a);
         }
-        SMEM backwardExt_konly(SMEM smem, uint8_t a) const
+        SmemIntv backwardExt_konly(SmemIntv smem, uint8_t a) const
         {
             return cp_compact ? backwardExt_konly_planes(smem, a) : backwardExt_konly_file(smem, a);
         }
@@ -1622,6 +1701,7 @@ private:
                                  bool s1_text);
     template <bool PL> inline void ls_prefetch_sa_row(int64_t p) const;
     template <bool PL, bool MT = false> void ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac);
+    static void ls_s1_tag_prev(BatchSlot *s);
     size_t ls_meth_seg(int64_t p) const;
     int32_t ls_meth_text_match(const uint8_t *q, int32_t j, int32_t rl, int64_t t) const;
     template <bool MT = false> void ls_s1_compare(BatchSlot *s, const uint8_t *enc_qdb,
@@ -1630,12 +1710,12 @@ private:
                                   bool s1_text);
     template <bool PL> void ls_prepare_backward(BatchSlot *s, int32_t minSeedLen);
     template <int A, bool WIDE>
-    int32_t ls_backward_general(BatchSlot *s, SMEM *prev, int32_t numPrev, int32_t min_intv,
+    int32_t ls_backward_general(BatchSlot *s, SmemIntv *prev, int32_t numPrev, int32_t min_intv,
                                 int32_t j, int32_t minSeedLen, int64_t count_a, int a);
     inline int32_t ls_backward_one(BatchSlot *s, int a, int32_t minSeedLen);
     /* ls_backward_general as a cp_step_dispatch functor. */
     struct LsBackwardGeneral {
-        FMI_search *f; BatchSlot *s; SMEM *prev; int32_t numPrev, min_intv, j, minSeedLen; int64_t count_a;
+        FMI_search *f; BatchSlot *s; SmemIntv *prev; int32_t numPrev, min_intv, j, minSeedLen; int64_t count_a;
         template <int A, bool WIDE> int32_t run(int a) const
         {
             return f->ls_backward_general<A, WIDE>(s, prev, numPrev, min_intv, j, minSeedLen, count_a, a);
@@ -1696,6 +1776,24 @@ private:
                                                         int32_t *query_cum_len_ar, int32_t minSeedLen,
                                                         SMEM *matchArray, int32_t max_readlength,
                                                         const BsdFirstWalkHint *bsd_hint);
+    /* The compact layout's bwtSeed drivers, kept out of line: the public entry
+     * points are inlined into mem_collect_smem, so with both layouts' drivers
+     * inlined there a change to the compact step moves the default layout's
+     * code (register allocation) too. Out of line, the compact code changes
+     * only these functions. One call per batch, so the call costs nothing. */
+    __attribute__((noinline))
+    int64_t bwtSeedStrategyAllPosOneThread_compact(uint8_t *enc_qdb, int32_t *max_intv_array,
+                                                   int32_t numReads, const bseq1_t *seq_,
+                                                   int32_t *query_cum_len_ar, int32_t minSeedLen,
+                                                   SMEM *matchArray);
+    __attribute__((noinline))
+    int64_t bwtSeedStrategyAllPosOneThread_lockstep_compact(uint8_t *enc_qdb,
+                                                            int32_t *max_intv_array, int32_t numReads,
+                                                            const bseq1_t *seq_,
+                                                            int32_t *query_cum_len_ar,
+                                                            int32_t minSeedLen, SMEM *matchArray,
+                                                            int32_t max_readlength,
+                                                            const BsdFirstWalkHint *bsd_hint);
     template <bool PL>
     void get_sa_entries_t(SMEM *smemArray, int64_t *coordArray, int32_t *coordCountArray,
                           uint32_t count, int32_t max_occ, int tid);

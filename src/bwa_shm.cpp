@@ -160,6 +160,9 @@ static void ctl_header_store(void *m, ctl_header h)
  * has long enforced reference_seq_len <= 0x7fffffffff (about 549 Gbp); see
  * FMI_search::load_index. Anything beyond this is a malformed file. */
 #define BWA_SHM_MAX_REF_SEQ_LEN 0x7fffffffffLL
+static_assert(BWA_SHM_MAX_REF_SEQ_LEN == FMI_MAX_REF_SEQ_LEN,
+              "the shm attach and load_index must accept the same reference_seq_len "
+              "(an SMEM record's k field relies on it)");
 
 /* Sanity bound on the total packed segment size we'll create. 1 TiB is far
  * larger than any realistic reference genome's index and well below what

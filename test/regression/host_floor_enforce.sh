@@ -5,7 +5,7 @@
 # host doesn't meet the build's SIMD floor. Uses the BWAMEM3_TESTING_HOST_TIER
 # injection hook (only present in builds compiled with -DBWAMEM3_TESTING).
 #
-# Three scenarios:
+# Scenarios:
 #   1. 'bwa-mem3 mem ref r1.fq r2.fq' with a below-floor injected tier must
 #      exit 2 with a stderr message containing the [E::bwamem3] precheck
 #      header AND a "detected: <tier>" clause naming the injected tier.
@@ -21,6 +21,11 @@
 #   5. The same forced sub-AVX2 tier must NOT block 'bwa-mem3 version' (it
 #      never invokes the kernels), so introspection stays available: exit 0,
 #      banner reports the forced tier.
+#   6. On an AVX2 x86 host, BWAMEM3_TESTING_NO_SCALAR_EXT=1 (the host reports
+#      AVX2 but not BMI1/BMI2/LZCNT/MOVBE/POPCNT, as a VM may) must make
+#      'bwa-mem3 mem' exit 2 with the dedicated refusal (AVX2 present, the
+#      extensions hidden, expose the host CPU's flags), not the generic
+#      below-avx2 text; 'bwa-mem3 version' must exit 0 and warn why.
 #
 # Inputs:
 #   BWA_MEM3_TESTING — path to a binary built with `make TESTING_BUILD=1`
@@ -178,6 +183,48 @@ case "$(uname -m)" in
             exit 1
         fi
         force_tier_msg="; a forced sub-AVX2 tier refuses mem but not version"
+
+        # --- Scenario 6: AVX2 without the scalar extensions refuses mem ---
+        # Needs a real AVX2 host (the hook masks the extensions, not AVX2).
+        if grep -qw avx2 /proc/cpuinfo 2> /dev/null; then
+            rc=0
+            BWAMEM3_TESTING_NO_SCALAR_EXT=1 \
+                "$BWA_MEM3_TESTING" mem "$PARITY_FA" /dev/null /dev/null \
+                > "$OUT_DIR/noext.stdout" 2> "$OUT_DIR/noext.stderr" || rc=$?
+            if [[ $rc -ne 2 ]]; then
+                echo "FAIL: AVX2 host without BMI1/BMI2/LZCNT/MOVBE/POPCNT: mem exited $rc (expected 2)" >&2
+                cat "$OUT_DIR/noext.stderr" >&2
+                exit 1
+            fi
+            if ! grep -q 'reports AVX2 but hides at least one of BMI1, BMI2, LZCNT, MOVBE and POPCNT' "$OUT_DIR/noext.stderr"; then
+                echo "FAIL: the refusal did not say AVX2 is present and name the hidden scalar extensions" >&2
+                cat "$OUT_DIR/noext.stderr" >&2
+                exit 1
+            fi
+            if ! grep -q "expose the host CPU's flags to the guest" "$OUT_DIR/noext.stderr"; then
+                echo "FAIL: the refusal did not give the remedy (expose the host CPU's flags)" >&2
+                cat "$OUT_DIR/noext.stderr" >&2
+                exit 1
+            fi
+            # The generic below-avx2 text would call the host "avx" and unsupported.
+            if grep -qE 'cannot run bwa-mem3|detected: avx\)' "$OUT_DIR/noext.stderr"; then
+                echo "FAIL: the refusal still prints the generic below-avx2 text" >&2
+                cat "$OUT_DIR/noext.stderr" >&2
+                exit 1
+            fi
+            # version stays usable on such a host and says why mem will refuse.
+            rc=0
+            BWAMEM3_TESTING_NO_SCALAR_EXT=1 "$BWA_MEM3_TESTING" version \
+                > "$OUT_DIR/noext-version.stdout" 2> "$OUT_DIR/noext-version.stderr" || rc=$?
+            if [[ $rc -ne 0 ]] || ! grep -q 'reports AVX2 but hides at least one of BMI1' "$OUT_DIR/noext-version.stderr"; then
+                echo "FAIL: version on an AVX2 host without the scalar extensions: exit $rc, or no explaining warning" >&2
+                cat "$OUT_DIR/noext-version.stdout" "$OUT_DIR/noext-version.stderr" >&2
+                exit 1
+            fi
+            force_tier_msg="$force_tier_msg; AVX2 without BMI1/BMI2/LZCNT/MOVBE/POPCNT refuses mem with the expose-the-flags remedy, version explains it"
+        else
+            echo "SKIP: scenario 6 needs an AVX2 host"
+        fi
         ;;
     *)
         echo "SKIP: forced-sub-AVX2 scenarios are x86-only (arch $(uname -m))"

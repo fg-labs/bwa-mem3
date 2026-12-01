@@ -65,12 +65,30 @@ static int64_t ref_resolve(const FMI_search *fmi, int64_t pos, int *hit_sentinel
     return sa + offset;
 }
 
+/* The read id every SMEM here carries: the largest, so the resolver must take k
+ * from the low bits of k_rid (smem_k) with every rid bit set above it. */
+static const uint32_t kRid = SMEM_RID_MAX;
+
+/* A batch of intervals: the SMEMs the resolver reads, and beside them the row
+ * each interval starts at as the test chose it. The reference walks start from
+ * that stored row, not from smem_k() of the record, so a decoder bug that moved
+ * the resolver's rows would not move the expected rows with them. */
+struct Batch {
+    std::vector<SMEM> smems;
+    std::vector<int64_t> starts;
+    void add(int64_t k, int64_t s) {
+        SMEM m = {}; m.k_rid = smem_k_rid(k, kRid); m.s = s;
+        smems.push_back(m); starts.push_back(k);
+    }
+};
+
 /* Run one batch of intervals through the pipeline and check every coordinate
  * against the scalar walk, mirroring the staging rule (stride s / max_occ,
  * at most max_occ entries per interval). */
-static void check_batch(FMI_search *fmi, std::vector<SMEM> &smems, int32_t max_occ,
+static void check_batch(FMI_search *fmi, Batch &batch, int32_t max_occ,
                         int64_t &checked, int64_t &mismatches, int64_t &sentinel_walks,
                         int64_t sym_steps[4]) {
+    std::vector<SMEM> &smems = batch.smems;
     int64_t total = 0;
     for (size_t i = 0; i < smems.size(); i++)
         total += smems[i].s > max_occ ? max_occ : smems[i].s;
@@ -89,7 +107,8 @@ static void check_batch(FMI_search *fmi, std::vector<SMEM> &smems, int32_t max_o
         const SMEM &m = smems[i];
         const int64_t step = m.s > max_occ ? m.s / max_occ : 1;
         int32_t n = 0;
-        for (int64_t j = m.k; j < m.k + m.s && n < max_occ; j += step, n++, c++) {
+        const int64_t k = batch.starts[i];
+        for (int64_t j = k; j < k + m.s && n < max_occ; j += step, n++, c++) {
             int hit = 0;
             const int64_t expect = ref_resolve(fmi, j, &hit, sym_steps);
             sentinel_walks += hit;
@@ -142,11 +161,9 @@ int main(int argc, char *argv[]) {
     /* 1. Every row as its own s = 1 interval: exercises every residue mod the
      * SA sampling, every in-block offset, and every walk length. */
     {
-        std::vector<SMEM> smems((size_t) ref_len);
-        for (int64_t k = 0; k < ref_len; k++) {
-            SMEM m = {}; m.k = k; m.l = 0; m.s = 1; smems[(size_t) k] = m;
-        }
-        check_batch(fmi, smems, 500, checked, mismatches, sentinel_walks, sym_steps);
+        Batch b;
+        for (int64_t k = 0; k < ref_len; k++) b.add(k, 1);
+        check_batch(fmi, b, 500, checked, mismatches, sentinel_walks, sym_steps);
     }
 
     /* 2. Strided multi-occurrence intervals (s > max_occ): the staging loop's
@@ -155,25 +172,25 @@ int main(int argc, char *argv[]) {
     {
         const int32_t caps[] = {1, 2, 7, 20, 64, 500};
         for (size_t ci = 0; ci < sizeof(caps) / sizeof(caps[0]); ci++) {
-            std::vector<SMEM> smems;
+            Batch b;
             const int64_t sizes[] = {1, 2, 3, 19, 20, 21, 64, 65, 1000, ref_len / 3, ref_len - 1};
             for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
                 for (int64_t k0 = 0; k0 + sizes[si] <= ref_len; k0 += (ref_len / 7) + 1) {
-                    SMEM m = {}; m.k = k0; m.s = sizes[si]; smems.push_back(m);
+                    b.add(k0, sizes[si]);
                 }
-                SMEM tail = {}; tail.k = ref_len - sizes[si]; tail.s = sizes[si]; smems.push_back(tail);
+                b.add(ref_len - sizes[si], sizes[si]);
             }
-            check_batch(fmi, smems, caps[ci], checked, mismatches, sentinel_walks, sym_steps);
+            check_batch(fmi, b, caps[ci], checked, mismatches, sentinel_walks, sym_steps);
         }
     }
 
     /* 3. A small batch and an empty one: fewer intervals than pipeline lanes,
      * and no work at all. */
     {
-        std::vector<SMEM> smems;
-        SMEM m = {}; m.k = ref_len / 2 + 1; m.s = 3; smems.push_back(m);
-        check_batch(fmi, smems, 500, checked, mismatches, sentinel_walks, sym_steps);
-        std::vector<SMEM> none;
+        Batch b;
+        b.add(ref_len / 2 + 1, 3);
+        check_batch(fmi, b, 500, checked, mismatches, sentinel_walks, sym_steps);
+        Batch none;
         check_batch(fmi, none, 500, checked, mismatches, sentinel_walks, sym_steps);
     }
 
@@ -185,11 +202,9 @@ int main(int argc, char *argv[]) {
      * queue still holds rows to read out. The other schedule (the arm64
      * default) has no queue; there these are two more batches of rows. */
     {
-        std::vector<SMEM> sampled, unsampled;
-        for (int64_t k = 0; k < ref_len; k++) {
-            SMEM m = {}; m.k = k; m.s = 1;
-            ((k & fmi->sa_compx_mask) == 0 ? sampled : unsampled).push_back(m);
-        }
+        Batch sampled, unsampled;
+        for (int64_t k = 0; k < ref_len; k++)
+            ((k & fmi->sa_compx_mask) == 0 ? sampled : unsampled).add(k, 1);
         check_batch(fmi, sampled, 500, checked, mismatches, sentinel_walks, sym_steps);
         check_batch(fmi, unsampled, 500, checked, mismatches, sentinel_walks, sym_steps);
     }
@@ -206,8 +221,8 @@ int main(int argc, char *argv[]) {
     if (ref_len > 500) {
         const int32_t max_occ = 7;
         const int64_t kA = ref_len / 4, kB = ref_len / 2, kC = ref_len / 3;
-        std::vector<SMEM> smems;
-        auto push = [&](int64_t k, int64_t s) { SMEM m = {}; m.k = k; m.s = s; smems.push_back(m); };
+        Batch smems;
+        auto push = [&](int64_t k, int64_t s) { smems.add(k, s); };
         push(kA, 3);      /* rep A (s <= max_occ)            */
         push(kB, 100);    /* rep B (s > max_occ, strided)    */
         push(kA, 3);      /* dup of A -> memcpy, length 3    */
@@ -255,10 +270,10 @@ int main(int argc, char *argv[]) {
     if (ref_len > 500) {
         const int32_t max_occ = 7;
         const int64_t k0 = ref_len / 5;
-        std::vector<SMEM> smems;
+        Batch smems;
         int64_t rows = 0, copied = 0;
         auto push = [&](int64_t k, int64_t s, bool copy) {
-            SMEM m = {}; m.k = k; m.s = s; smems.push_back(m);
+            smems.add(k, s);
             const int64_t w = s > max_occ ? max_occ : s;
             rows += w;
             if (copy) copied += w;

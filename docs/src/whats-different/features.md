@@ -681,6 +681,26 @@ existing sample-rate behavior and does not depend on the checkpoint layout:
 like a default run, also under `--compat=bwa-mem2`, so the option alone does not
 select the disk table.
 
+`FMI_SEED_API_VERSION` 3 ([PR #845](https://github.com/fg-labs/bwa-mem3/pull/845))
+shrinks the facade's `SMEM` record from 48 to 32 bytes,
+two to a cache line, which is the record the seeding passes write, sort and hand
+to SA resolution. The match offsets `m`, `n` and the interval `l`, `s` keep their
+fields; `k` and the read id share one word, `k_rid`, read with `smem_k()` and
+`smem_rid()` and written with `smem_k_rid()` (k in the low 40 bits: no BWT
+`load_index` accepts has more rows; the read id in the 24 above it). The `info`
+field is gone: bwa-mem3's seeding keeps its unique-match SA tag in `l`, which
+nothing reads after seeding. `fmi_seed_sa_prefetch` reads only `k_rid` and `s`,
+so a consumer sets those and may leave `l` 0. Its link symbol is now
+`fmi_seed_sa_prefetch_v3` (the header maps the name), so a consumer built
+against a version 2 header fails to link rather than reading 48-byte records as
+32-byte ones; rebuild it against this header. Alignment output is unchanged by
+design: the seeding passes compute the same values and only the record's layout
+changes. It was measured identical (SAM records, headers aside) on chr21, E. coli
+and phiX, default and `--compact-occ` layouts and with `--meth`, on an arm64 macOS
+build (NEON), and on a 5M-pair hg38 WGS slice (HG00096, paired-end and
+single-end, default layout) on AMD Zen 4 (AVX-512BW and forced AVX2), AMD Zen 3
+(AVX2), Intel Sapphire Rapids (AVX-512BW) and AWS Graviton4 (arm64, NEON).
+
 ## Certified adaptive extension band (default on; `--no-band-cert` to disable)
 
 By default, `bwa-mem3 mem` now runs the banded Smith-Waterman **seed extension**

@@ -60,29 +60,27 @@
  * Every other seed compares l. */
 static bool l_may_be_stale(const SMEM &a, const SMEM &b, const BsdFirstWalkHint *l_hint,
                            int32_t bwd_min_len) {
-    if (bwd_min_len > 0 && a.rid == b.rid && a.m == b.m && a.n == b.n &&
+    if (bwd_min_len > 0 && smem_rid(&a) == smem_rid(&b) && a.m == b.m && a.n == b.n &&
         (int64_t)b.n - (int64_t)b.m + 1 == (int64_t)bwd_min_len)
         return true;
-    if (l_hint == nullptr || a.rid != b.rid || a.m != 0 || b.m != 0) return false;
-    const BsdFirstWalk &r = l_hint->rec[a.rid];
+    if (l_hint == nullptr || smem_rid(&a) != smem_rid(&b) || a.m != 0 || b.m != 0) return false;
+    const BsdFirstWalk &r = l_hint->rec[smem_rid(&a)];
     return r.x > 0 && r.s == 1;
 }
 
-/* Field-by-field SMEM equality. memcmp is unsuitable because the SMEM struct
- * has implicit padding between `n` and `k` that upstream leaves
- * uninitialized — the padding bytes are not part of the semantic contract.
- * Neither driver tags its seeds, so both must leave info 0: SA resolution
- * trusts a tag in info (get_sa_entries_prefetch's trust_s1_tag).
+/* Field-by-field SMEM equality. memcmp is unsuitable because `l` may be stale.
+ * Neither driver tags its seeds, so both must keep a row (>= 0) in l: SA
+ * resolution trusts a tag in l (get_sa_entries_prefetch's trust_s1_tag).
  * `l` is skipped only where l_may_be_stale (bwd_min_len: as there). */
 static bool smem_fields_equal(const SMEM &a, const SMEM &b, const BsdFirstWalkHint *l_hint,
                               int32_t bwd_min_len = 0) {
-    return a.rid == b.rid &&
+    return smem_rid(&a) == smem_rid(&b) &&
            a.m   == b.m   &&
            a.n   == b.n   &&
-           a.k   == b.k   &&
+           smem_k(&a)   == smem_k(&b)   &&
            (a.l == b.l || l_may_be_stale(a, b, l_hint, bwd_min_len)) &&
            a.s   == b.s   &&
-           a.info == 0 && b.info == 0;
+           smem_sa_tag(a) == 0 && smem_sa_tag(b) == 0;
 }
 
 static int64_t smem_array_first_mismatch(const SMEM *a, const SMEM *b, int64_t n,
@@ -111,9 +109,8 @@ static int64_t reference_bwtseed(const FMI_search *fmi, const uint8_t *enc_qdb,
         int32_t x = 0;
         while (x < readlength) {
             int next_x = x + 1;
-            SMEM smem;
+            SmemIntv smem;
             memset(&smem, 0, sizeof smem);
-            smem.rid = i;
             smem.m = x;
             smem.n = x;
             uint8_t a = enc_qdb[offset + x];
@@ -126,17 +123,17 @@ static int64_t reference_bwtseed(const FMI_search *fmi, const uint8_t *enc_qdb,
                     a = enc_qdb[offset + j];
                     if (a >= 4) break;
                     /* Forward extension: backward extension on the swapped interval. */
-                    SMEM smem_ = smem;
+                    SmemIntv smem_ = smem;
                     smem_.k = smem.l;
                     smem_.l = smem.k;
-                    SMEM newSmem_ = fmi->backwardExt(smem_, 3 - a);
-                    SMEM newSmem = newSmem_;
+                    SmemIntv newSmem_ = fmi->backwardExt(smem_, 3 - a);
+                    SmemIntv newSmem = newSmem_;
                     newSmem.k = newSmem_.l;
                     newSmem.l = newSmem_.k;
                     newSmem.n = j;
                     smem = newSmem;
                     if (smem.s < max_intv_array[i] && (smem.n - smem.m + 1) >= (uint32_t)minSeedLen) {
-                        if (smem.s > 0) matchArray[numTotalSeed++] = smem;
+                        if (smem.s > 0) matchArray[numTotalSeed++] = smem_record(smem, (uint32_t)i);
                         break;
                     }
                 }
@@ -147,13 +144,13 @@ static int64_t reference_bwtseed(const FMI_search *fmi, const uint8_t *enc_qdb,
     return numTotalSeed;
 }
 
-/* Every field (rid, m, n, k, l, s, info) of two SMEM streams of length n, for
- * the SMEM pass (Case 13h), which tags info; returns the first differing index
+/* Every field (rid, m, n, k, l, s; l holds the SA tag) of two SMEM streams of
+ * length n, for the SMEM pass (Case 13h), which tags; returns the first differing index
  * or -1. */
 static int64_t smem_all_fields_first_mismatch(const SMEM *a, const SMEM *b, int64_t n) {
     for (int64_t i = 0; i < n; i++) {
-        if (a[i].rid != b[i].rid || a[i].m != b[i].m || a[i].n != b[i].n || a[i].k != b[i].k ||
-            a[i].l != b[i].l || a[i].s != b[i].s || a[i].info != b[i].info)
+        if (smem_rid(&a[i]) != smem_rid(&b[i]) || a[i].m != b[i].m || a[i].n != b[i].n || smem_k(&a[i]) != smem_k(&b[i]) ||
+            a[i].l != b[i].l || a[i].s != b[i].s || smem_sa_tag(a[i]) != smem_sa_tag(b[i]))
             return i;
     }
     return -1;
@@ -177,13 +174,13 @@ static bool check_same(const char *case_name,
         const SMEM &a = a_out[mism];
         const SMEM &b = b_out[mism];
         fprintf(stderr, "[FAIL] %s: SMEM field mismatch at index %lld:\n"
-                "  %-9s rid=%d m=%u n=%u k=%lld l=%lld s=%lld info=%#llx\n"
-                "  %-9s rid=%d m=%u n=%u k=%lld l=%lld s=%lld info=%#llx\n",
+                "  %-9s rid=%d m=%u n=%u k=%lld l=%lld s=%lld tag=%#llx\n"
+                "  %-9s rid=%d m=%u n=%u k=%lld l=%lld s=%lld tag=%#llx\n",
                 case_name, (long long)mism,
-                name_a, a.rid, a.m, a.n, (long long)a.k, (long long)a.l, (long long)a.s,
-                (unsigned long long)a.info,
-                name_b, b.rid, b.m, b.n, (long long)b.k, (long long)b.l, (long long)b.s,
-                (unsigned long long)b.info);
+                name_a, smem_rid(&a), a.m, a.n, (long long)smem_k(&a), (long long)a.l, (long long)a.s,
+                (unsigned long long)smem_sa_tag(a),
+                name_b, smem_rid(&b), b.m, b.n, (long long)smem_k(&b), (long long)b.l, (long long)b.s,
+                (unsigned long long)smem_sa_tag(b));
         return false;
     }
     return true;
@@ -328,7 +325,7 @@ static bool run_case(FMI_search *fmi,
             ok = false;
         } else {
             for (int64_t j = 0; j < n_scalar; j++) {
-                const int32_t r = scalar_out[j].rid;
+                const int32_t r = smem_rid(&scalar_out[j]);
                 if (r >= 0 && r < numReads) seen[r] = true;
             }
             for (int32_t r = 0; r < numReads; r++) {
@@ -350,7 +347,7 @@ static bool run_case(FMI_search *fmi,
         bool found = false;
         for (int64_t j = 0; j < n_scalar && !found; j++) {
             const SMEM &a = scalar_out[j];
-            const int32_t l = seq_[a.rid].l_seq;
+            const int32_t l = seq_[smem_rid(&a)].l_seq;
             found = (int32_t)a.n == l - 1 && (int32_t)a.m == l - span;
         }
         if (!found) {
@@ -378,7 +375,7 @@ static std::vector<SMEM> read_seeds(const SMEM *a, int64_t n, int32_t r)
 {
     std::vector<SMEM> o;
     for (int64_t i = 0; i < n; i++)
-        if ((int32_t)a[i].rid == r) o.push_back(a[i]);
+        if ((int32_t)smem_rid(&a[i]) == r) o.push_back(a[i]);
     return o;
 }
 
@@ -1012,7 +1009,7 @@ int main(int argc, char *argv[]) {
                     const int32_t len = (int32_t)(out[(size_t)i].n - out[(size_t)i].m + 1);
                     if (len == msl) exact = true;
                     else longer = true;
-                    if (i > 0 && out[(size_t)i - 1].rid == out[(size_t)i].rid &&
+                    if (i > 0 && smem_rid(&out[(size_t)i - 1]) == smem_rid(&out[(size_t)i]) &&
                         (int32_t)(out[(size_t)i - 1].n - out[(size_t)i - 1].m + 1) > msl)
                         after = true;
                 }
@@ -1066,7 +1063,7 @@ int main(int argc, char *argv[]) {
      * getSMEMsAllPosOneThread did not mark every read unrecorded first; every
      * read whose base 0 is ACGT must then be recorded, and no other. The
      * hinted SMEM pass's own output must equal an unhinted run's, every field
-     * (info and l included). Reads:
+     * (l, which holds the SA tag, included). Reads:
      * phiX windows of 30-151 bases, forward and reverse-complemented (unique
      * matches with many bases left, so the SMEM walk takes its text compare),
      * windows with an N first, early, mid-read and last (the SMEM walk stops

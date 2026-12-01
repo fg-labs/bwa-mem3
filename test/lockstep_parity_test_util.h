@@ -11,6 +11,15 @@
 #include <string.h>
 #include <string>
 #include "bwa.h"
+#include "fmi_seed_api.h"
+
+/* An emitted SMEM's SA tag: its l when bit 63 is set (SMEM_SA_TAG, the
+ * unique-match tag of the lockstep SMEM driver), else 0 (l is then a row and
+ * the SMEM is untagged). */
+static inline uint64_t smem_sa_tag(const SMEM &a)
+{
+    return ((uint64_t)a.l & SMEM_SA_TAG) != 0 ? (uint64_t)a.l : 0;
+}
 
 /* Ends the test if p is NULL: prints "[FAIL] <what>: allocation failed" and
  * exits 1, which the harness reports as a non-zero exit. For buffers built

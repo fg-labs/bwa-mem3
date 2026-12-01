@@ -8,7 +8,7 @@
 // order as the std::stable_sort step, so sortSMEMs stays pinned too. ks_introsort is unstable, so on (rid, m, n) ties the output order is
 // whatever permutation the introsort happens to apply. smem_sort_rid_mn must
 // reproduce that exact permutation, so every test gives tied entries distinct
-// payloads (info, k, l, s) and compares the full arrays field by field.
+// payloads (k, l, s) and compares the full arrays field by field.
 
 #include "doctest/doctest.h"
 #include "FMI_search.h"
@@ -28,13 +28,11 @@ SMEM make_smem(uint32_t rid, uint32_t m, uint32_t n, int64_t tag)
 {
     SMEM s;
     memset(&s, 0, sizeof(s));
-    s.info = (uint64_t)tag * 7u + 1u;
-    s.rid  = rid;
-    s.m    = m;
-    s.n    = n;
-    s.k    = tag;
-    s.l    = -tag;
-    s.s    = tag * 3 + 1;
+    s.k_rid = smem_k_rid((int64_t)((uint64_t)tag & SMEM_K_MASK), rid);
+    s.m     = m;
+    s.n     = n;
+    s.l     = -tag;
+    s.s     = tag * 3 + 1;
     return s;
 }
 
@@ -58,7 +56,7 @@ std::vector<SMEM> oracle(std::vector<SMEM> a)
 {
     std::vector<SMEM> by_rid = sort_smems_rid(a);
     std::stable_sort(a.begin(), a.end(),
-                     [](const SMEM &x, const SMEM &y) { return x.rid < y.rid; });
+                     [](const SMEM &x, const SMEM &y) { return smem_rid(&x) < smem_rid(&y); });
     bool rid_step_same = by_rid.size() == a.size();
     for (size_t k = 0; rid_step_same && k < a.size(); k++)
         rid_step_same = same_smem(by_rid[k], a[k]);
@@ -66,7 +64,7 @@ std::vector<SMEM> oracle(std::vector<SMEM> a)
     size_t i = 0;
     while (i < a.size()) {
         size_t j = i + 1;
-        while (j < a.size() && a[j].rid == a[i].rid) j++;
+        while (j < a.size() && smem_rid(&a[j]) == smem_rid(&a[i])) j++;
         ks_introsort_mem_intv1(j - i, a.data() + i);
         i = j;
     }
@@ -105,8 +103,7 @@ std::vector<SMEM> gathered(const std::vector<SMEM> &in, SmemSortScratch &scratch
 
 bool same_smem(const SMEM &x, const SMEM &y)
 {
-    return x.info == y.info && x.rid == y.rid && x.m == y.m && x.n == y.n &&
-           x.k == y.k && x.l == y.l && x.s == y.s;
+    return x.k_rid == y.k_rid && x.m == y.m && x.n == y.n && x.l == y.l && x.s == y.s;
 }
 
 // One assertion per array (not per field) keeps the large sweeps fast; on a

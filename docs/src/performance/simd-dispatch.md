@@ -78,19 +78,20 @@ Supported x86 tiers (minimum CPU for each tier's kernel path):
 | `sse41` | `-msse4.1` | Penryn (2007) / K10 (2011) |
 | `sse42` | `-msse4.2` | Nehalem (2008) / Bulldozer (2011) |
 | `avx` | `-mavx` | Sandy Bridge (2011) / Bulldozer (2011) |
-| `avx2` | `-mavx2` | Haswell (2013) / Excavator (2015) |
-| `avx512bw` | `-mavx512f -mavx512bw -mprefer-vector-width=256` | Skylake-X (2017) / Zen 4 (2022) |
+| `avx2` | `-mavx2 -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt` | Haswell (2013) / Excavator (2015); BMI1, BMI2, LZCNT, MOVBE and POPCNT |
+| `avx512bw` | `-mavx512f -mavx512bw -mprefer-vector-width=256 -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt` | Skylake-X (2017) / Zen 4 (2022); the scalar extensions above |
 
 The arch flags are the ones an `arch=<tier>` build compiles its non-kernel code with. The named
 x86 build tiers are `arch=avx2` and `arch=avx512bw`; `sse41`, `sse42` and `avx` exist only as
 kernel tiers. `arch=native` and a raw `arch=<flags>` value also build, but must enable AVX2.
 The kernel objects get their own `KERNEL_FLAGS_<tier>`, and the `avx512bw` ones
 add AVX-512VL and DQ: `-march=x86-64 -mavx -mavx2 -mavx512f -mavx512bw -mavx512vl -mavx512dq
--mpopcnt`, with no vector-width cap. So the dispatcher runs the `avx512bw` kernels only on a
-CPU that reports AVX-512BW, VL and DQ, and the `avx2` kernels on any other AVX2 host. The
-floor of an `arch=avx512bw` build needs only AVX-512BW, because its non-kernel code uses F and
-BW alone: on a CPU that reports BW without VL or DQ (only seen under a hypervisor that masks
-them) that build still runs, with the `avx2` kernels.
+-mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt`, with no vector-width cap. So the dispatcher runs the
+`avx512bw` kernels only on a CPU that reports AVX-512BW, VL and DQ, and the `avx2` kernels on
+any other AVX2 host. The floor of an `arch=avx512bw` build needs only AVX-512BW and the scalar
+extensions, because its non-kernel code uses F and BW alone: on a CPU that reports BW without
+VL or DQ (only seen under a hypervisor that masks them) that build still runs, with the `avx2`
+kernels.
 
 > **AVX2 is the runtime floor.** The `sse41` / `sse42` / `avx` kernel objects are still compiled so the dispatch vtable links on every tier, but a shipping build's non-kernel TUs require AVX2 (the host-floor precheck refuses to start below it) and the batched `kswv` mate-rescue kernel has no sub-AVX2 implementation. Automatic alignment dispatch therefore never selects those three tiers. Diagnostic commands and alignment commands differ in how they treat a forced sub-AVX2 tier: `version` / help bypass `bwamem3_enforce_host_floor()`, so an explicit `BWAMEM3_FORCE_TIER=sse41|sse42|avx` can still surface a sub-AVX2 tier name for introspection. An alignment run (`mem`) cannot: `bwamem3_enforce_host_floor()` refuses any effective tier below AVX2 up front with `exit(2)` — before any kernel dispatch — so a paired-end `mem` run never reaches the sub-AVX2 `kswv` `getScores8`/`getScores16` stubs. `avx2` and `avx512bw` are the reachable x86 alignment tiers.
 
