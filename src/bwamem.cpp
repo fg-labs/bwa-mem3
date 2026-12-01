@@ -10642,6 +10642,11 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                  * seed's alnreg. Pause the read if it was deferred. */
                 if (staged && xlast[l] >= 0 && av_v[l].a[s->aln].qb == H0_)
                     return s->aln;
+                /* After the second batch nothing is held back in this read, so a seed Pass 3
+                 * keeps on resuming must have been extended. Fires under -DNDEBUG. */
+                if (resume > 0)
+                    xassert(!staged || av_v[l].a[s->aln].qb != H0_,
+                            "staged extension: resumed Pass 3 kept a seed that was never extended");
                 bool entered_fallback = false;
                 if (!p3_fallback) {
                     const mem_alnreg_t *_kr = &av_v[l].a[s->aln];
