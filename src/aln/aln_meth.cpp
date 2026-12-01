@@ -1048,33 +1048,50 @@ static void resolve_with_sites(aln_meth_slot_t *x, const aln_meth_candidate_t &c
         resolve_one(x, candidate, query, key, n_ins, n_del, bounded);
     }
 }
-// Scores one row of hit h (SA value sa) along h's path, as the reference and each site allele.
-static void resolve_window(aln_meth_slot_t *x, const aln_meth_pend_t &h, bwtint_t sa)
+/* A row's window on the original reference, from the row's SA value (locate_row): METH_ROW_NONE no
+ * window (the row is skipped), METH_ROW_WRONG_COPY the other conversion copy (resolve_located counts
+ * it, then skips it), METH_ROW_WINDOW a window [rb, rb + span) of contig rid, hypothesis hyp, strand
+ * strand. */
+enum meth_row_kind_t { METH_ROW_NONE = 0, METH_ROW_WRONG_COPY = 1, METH_ROW_WINDOW = 2 };
+struct meth_row_loc_t { int64_t rb; int kind, rid, hyp, strand; };
+static inline meth_row_loc_t locate_row(const aln_meth_slot_t *x, int span, bwtint_t sa)
 {
-    aln_meth_group_t *g = x->grp;
-    const int span = x->len + (int)h.e.n_del - (int)h.e.n_ins;
-    if (span <= 0) return;
+    const aln_meth_group_t *g = x->grp;
+    meth_row_loc_t L{0, METH_ROW_NONE, 0, 0, 0};
+    if (span <= 0) return L;
     int strand;
     const bwtint_t pos = bwa_pos_from_sa(g->ref->conv_bns, sa, span, &strand);
-    if (pos == (bwtint_t)-1) return;
+    if (pos == (bwtint_t)-1) return L;
     const int crid = bns_pos2rid(g->ref->conv_bns, pos);
-    if (crid < 0) return;
+    if (crid < 0) return L;
     const bntann1_t &ca = g->ref->conv_bns->anns[crid];
     if (pos < (bwtint_t)ca.offset || pos - ca.offset > (bwtint_t)ca.len ||
-        (bwtint_t)span > (bwtint_t)ca.len - (pos - ca.offset)) return;
-    const int hyp = crid & 1, rid = crid >> 1;
-    if ((hyp ^ strand) != g->read_no) { ++x->res->n_wrong_copy; return; }
+        (bwtint_t)span > (bwtint_t)ca.len - (pos - ca.offset)) return L;
+    L.hyp = crid & 1, L.rid = crid >> 1, L.strand = strand;
+    if ((L.hyp ^ strand) != g->read_no) { L.kind = METH_ROW_WRONG_COPY; return L; }
+    L.kind = METH_ROW_WINDOW;
+    L.rb = g->ref->bns->anns[L.rid].offset + (pos - ca.offset);
+    return L;
+}
+// Scores one row of hit h, located at L (locate_row of its SA value, for h's reference span span),
+// along h's path, as the reference and each site allele of its window.
+static void resolve_located(aln_meth_slot_t *x, const aln_meth_pend_t &h, int span, const meth_row_loc_t &L)
+{
+    aln_meth_group_t *g = x->grp;
+    if (L.kind == METH_ROW_NONE) return;
+    if (L.kind == METH_ROW_WRONG_COPY) { ++x->res->n_wrong_copy; return; }
+    const int hyp = L.hyp, rid = L.rid, strand = L.strand;
+    const int64_t rb = L.rb;
     // --known-snvs, the ALT-window search: every distinct read-length window reaches here once or
     // more, before exact-window dedup, refinement and locus collapse can drop or move it. One
     // covering its own window's site is an ungapped ALT placement with the history's mismatches
     // (a gapped history of equal span does not give the window's mismatch count: bound it by 0).
     if (x->res->site_bound.valid && span == x->len) {
         xassert(rid >= 0 && (size_t)rid < g->ref->window_site.size(), "--known-snvs window without a recorded site");
-        const int64_t off = (int64_t)(pos - ca.offset), site = g->ref->window_site[rid];
+        const int64_t off = rb - g->ref->bns->anns[rid].offset, site = g->ref->window_site[rid];
         if (site >= off && site < off + span)
             x->res->site_bound.value = std::min(x->res->site_bound.value, h.e.n_gapo ? 0 : (int)h.e.n_mm);
     }
-    const int64_t rb = g->ref->bns->anns[rid].offset + (pos - ca.offset);
     aln_meth_win_key_t key{rid, hyp, strand, rb, rb + span, aln_meth_layout_t()};
     meth_layout(h.gap, h.e.n_gapo, x->len, strand, &key.lay);
     if (layout_span(key.lay, x->len) != span) {
@@ -1094,6 +1111,44 @@ static void resolve_window(aln_meth_slot_t *x, const aln_meth_pend_t &h, bwtint_
         fprintf(stderr, "ERROR: --meth search path (%d gaps: %#x %#x %#x %#x) is not an alignment of the %d-base read\n",
                 (int)h.e.n_gapo, h.gap[0], h.gap[1], h.gap[2], h.gap[3], x->len);
         exit(1);
+    }
+}
+// The rows resolve_rows locates (and prefetches) ahead of scoring them.
+enum { ALN_METH_LOCATE_AHEAD = 16 };
+// The two stop tests resolve_rows takes: flush_cert stops on a CIGAR stop; resolve_in_order on any stop.
+struct meth_stop_cigar_t {
+    bool operator()(const aln_meth_slot_t *x) const { return x->res->flags & ALN_METH_BIND_CIGAR; }
+};
+struct meth_stop_any_t {
+    bool operator()(const aln_meth_slot_t *x) const { return x->stop != 0; }
+};
+// Prefetches the reference bytes window [rb, rb + span) is scored from: its first byte, and the
+// last byte the block scorer may read for it (aln_meth_prefetch_end, kept inside the allocation).
+static inline void prefetch_ref_window(const uint8_t *pac, int64_t l_pac, int64_t rb, int span)
+{
+    __builtin_prefetch(pac + (rb >> 2));
+    __builtin_prefetch(pac + aln_meth_prefetch_end(rb, span, l_pac));
+}
+// Scores rows[0, n) of hit h in order, as resolve_located; each group of up to ALN_METH_LOCATE_AHEAD
+// rows is located first and the reference bytes of its windows prefetched, so that scoring does not
+// wait on them row by row. Stop: the caller's stop test, checked before each row is scored, exactly
+// where the caller's own row loop checks it, and also before each group is located (a stop between
+// groups skips locating the rest; locating rows past a stop changes nothing, as locate_row only
+// reads). Lookups are counted by the caller, as before.
+template <class Stop>
+static void resolve_rows(aln_meth_slot_t *x, const aln_meth_pend_t &h, const bwtint_t *rows, size_t n, Stop stopped)
+{
+    const int span = x->len + (int)h.e.n_del - (int)h.e.n_ins;
+    const uint8_t *pac = x->grp->ref->pac;
+    const int64_t l_pac = (int64_t)x->grp->ref->bns->l_pac;
+    meth_row_loc_t loc[ALN_METH_LOCATE_AHEAD];
+    for (size_t b = 0; b < n && !stopped(x); b += ALN_METH_LOCATE_AHEAD) {
+        const size_t m = std::min<size_t>(ALN_METH_LOCATE_AHEAD, n - b);
+        for (size_t k = 0; k < m; ++k) {
+            loc[k] = locate_row(x, span, rows[b + k]);
+            if (loc[k].kind == METH_ROW_WINDOW) prefetch_ref_window(pac, l_pac, loc[k].rb, span);
+        }
+        for (size_t k = 0; k < m && !stopped(x); ++k) resolve_located(x, h, span, loc[k]);
     }
 }
 // A --known-snvs candidate window without a path (its CIGAR is not one): refined by the window DP,
@@ -1160,7 +1215,7 @@ static void resolve_in_order(aln_meth_group_t *g, aln_meth_slot_t &x, int64_t li
         const int32_t c = x.sa_ix.find(aln_meth_kl_key_t{h.k, h.l}, &pos);
         if (c >= 0) {
             const size_t off = x.sa_ix.val[c];
-            for (bwtint_t r = 0; r < width && !x.stop; ++r) resolve_window(&x, h, x.sa_rows[off + r]);
+            resolve_rows(&x, h, x.sa_rows.data() + off, width, meth_stop_any_t());
             continue;
         }
         const int64_t remaining = limit - x.res->n_lookups;
@@ -1172,7 +1227,7 @@ static void resolve_in_order(aln_meth_group_t *g, aln_meth_slot_t &x, int64_t li
         bwt_sa_batch(g->bwt, rows, n, rows);
         x.res->n_lookups += n; // every SA value in the batch, even past a CIGAR stop below
         if ((bwtint_t)n == width) x.sa_ix.insert(aln_meth_kl_key_t{h.k, h.l}, off);
-        for (int k = 0; k < n && !x.stop; ++k) resolve_window(&x, h, x.sa_rows[off + k]);
+        resolve_rows(&x, h, x.sa_rows.data() + off, n, meth_stop_any_t());
         // A CIGAR stop on this interval's looked-up rows is final: keep it over the lookup
         // stop, which aln_meth_slot_finish lifts to resolve the ALT-window candidates.
         if ((bwtint_t)n < width) {
@@ -1305,7 +1360,8 @@ static void flush_cert(aln_meth_group_t *g, aln_meth_slot_t &x)
             const size_t off = x.sa_ix.val[c];
             for (bwtint_t done = 0; done < width && !(x.res->flags & ALN_METH_BIND_CIGAR);) {
                 const bwtint_t end = std::min<bwtint_t>(width, done + ALN_METH_CHUNK);
-                for (; done < end && !(x.res->flags & ALN_METH_BIND_CIGAR); ++done) resolve_window(&x, h, x.sa_rows[off + done]);
+                resolve_rows(&x, h, x.sa_rows.data() + off + done, end - done, meth_stop_cigar_t());
+                done = end; // past a CIGAR stop the loop ends after this chunk's certify, as row by row
                 if (aln_meth_certify(&x, s)) break;
             }
             continue;
@@ -1334,7 +1390,7 @@ static void flush_cert(aln_meth_group_t *g, aln_meth_slot_t &x)
             }
             bwt_sa_batch(g->bwt, rows, n, rows);
             x.res->n_lookups += n; // every SA value in the batch, even past a CIGAR stop below
-            for (int k = 0; k < n && !(x.res->flags & ALN_METH_BIND_CIGAR); ++k) resolve_window(&x, h, x.sa_rows[at + k]);
+            resolve_rows(&x, h, x.sa_rows.data() + at, n, meth_stop_cigar_t());
             done += n;
             if (aln_meth_certify(&x, s)) { certified = x.stop == ALN_METH_STOP_CERT; break; }
         }
@@ -1762,18 +1818,10 @@ static bool draw_row(aln_meth_slot_t *x, const aln_meth_pend_t &h, bwtint_t sa, 
 {
     aln_meth_group_t *g = x->grp;
     const int span = x->len + (int)h.e.n_del - (int)h.e.n_ins;
-    if (span <= 0) return false;
-    int strand;
-    const bwtint_t pos = bwa_pos_from_sa(g->ref->conv_bns, sa, span, &strand);
-    if (pos == (bwtint_t)-1) return false;
-    const int crid = bns_pos2rid(g->ref->conv_bns, pos);
-    if (crid < 0) return false;
-    const bntann1_t &ca = g->ref->conv_bns->anns[crid];
-    if (pos < (bwtint_t)ca.offset || pos - ca.offset > (bwtint_t)ca.len ||
-        (bwtint_t)span > (bwtint_t)ca.len - (pos - ca.offset)) return false;
-    const int hyp = crid & 1, rid = crid >> 1;
-    if ((hyp ^ strand) != g->read_no) return false;
-    const int64_t rb = g->ref->bns->anns[rid].offset + (pos - ca.offset);
+    const meth_row_loc_t L = locate_row(x, span, sa); // a wrong copy is no locus here: not counted
+    if (L.kind != METH_ROW_WINDOW) return false;
+    const int hyp = L.hyp, rid = L.rid, strand = L.strand;
+    const int64_t rb = L.rb;
     aln_meth_layout_t lay;
     meth_layout(h.gap, h.e.n_gapo, x->len, strand, &lay);
     int seed_mm = 0, seed_mirror = 0; // the genomic filters: mirror mismatches count
@@ -1888,7 +1936,7 @@ void aln_meth_slot_finish(aln_meth_slot_t *x)
             // a blind-only row is scored along its path only, and never makes the read incomplete
             if (c.blind && (!path || span > ALN_MAX_READ_LEN)) continue;
             if (!x->windows.insert(key, 0).second) continue;
-            // As in resolve_window: a span past a window's limit is dropped as unrepresentable.
+            // As in resolve_located: a span past a window's limit is dropped as unrepresentable.
             if (span > ALN_MAX_READ_LEN) {
                 ++r->n_unrepresentable;
                 x->unrep_cost = 0;

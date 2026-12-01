@@ -1190,7 +1190,7 @@ void ks_place_twins_pe_meth(const aln_opt_t *o, const bwt_t *bwt, const isize_in
 		const bwa_seq_t *q = tw[j] + t;
 		r.twin_mapq = q->type == BWA_TYPE_NO_MATCH ? 0 : q->mapQ;
 		// Unlike plain paired twins (ks_twin_pair_same_contig), the mate needs no span check: no
-		// --meth placement crosses a contig. resolve_window drops a window past its contig's end,
+		// --meth placement crosses a contig. locate_row drops a window past its contig's end,
 		// mate rescue is clipped to the anchor's contig (and stops with an error if the rescued
 		// interval leaves it), and aln_meth_realign_window rejects a contig-crossing window.
 		r.twin_same = (tres[0][t].flags || tres[1][t].flags) ? -1 :

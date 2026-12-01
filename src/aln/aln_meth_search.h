@@ -21,6 +21,15 @@ namespace bwa_aln {
 enum { ALN_METH_BIND_ROWS = 64 };
 // Rows a certificate read verifies between certificate checks (flush_cert).
 enum { ALN_METH_CHUNK = 64 };
+// The packed-reference byte resolve_rows prefetches for the end of window [rb, rb + span): pac
+// holds 4 bases per byte and the block scorer's pac_word reads 9 bytes from a block's first byte, so
+// its last word can end up to 8 bytes past the window's end byte. Clamped to the reference's last
+// byte, (l_pac - 1) >> 2, so the address stays inside the packed allocation on a short reference
+// (an ALT-window reference allocates only (l_pac >> 2) + 1 bytes).
+static inline int64_t aln_meth_prefetch_end(int64_t rb, int span, int64_t l_pac) {
+    const int64_t end = ((rb + span) >> 2) + 8, last = (l_pac - 1) >> 2;
+    return end < last ? end : last;
+}
 // A hit waiting for the next flush: its interval, entry and the path's gaps (aln_meth_hit unpacks them).
 struct aln_meth_pend_t { bwtint_t k, l; gap_entry_t e; uint32_t gap[ALN_METH_MAX_GAPS]; };
 /* A flat, open-addressed index of distinct keys (insertion order kept in key, a value per key),
