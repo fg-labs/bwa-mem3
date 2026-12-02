@@ -5107,7 +5107,263 @@ struct BlindFinish {
         return v;
     }
 };
+
+// Three off-site loci, scored through the real path scorer without building an index. G is a
+// one-deletion row; A trades four ungapped mismatches for one mismatch and a deletion; Q has
+// four mismatches, exactly one a mirror. The only known site is outside every candidate span.
+struct EligibleRowFixture {
+    bwa_aln::gap_opt_t *opt = bwa_aln::gap_init_opt();
+    bwa_aln::aln_meth_opt_t mo;
+    bntseq_t bns{};
+    bntann1_t ann{};
+    std::vector<uint8_t> pac;
+    bwa_aln::ks_sites_t sites;
+    bwa_aln::aln_meth_ref_t reference;
+    bwa_aln::aln_meth_group_t group;
+    bwa_aln::gap_job_t job{};
+    bwa_aln::aln_meth_read_t result;
+    bwa_aln::aln_meth_slot_t slot;
+    bwa_aln::aln_meth_extra_t empty;
+    const std::vector<uint32_t> ungapped{100u << 4};
+    const std::vector<uint32_t> gap20{20u << 4, (1u << 4) | 2u, 80u << 4};
+    const std::vector<uint32_t> gap40{40u << 4, (1u << 4) | 2u, 60u << 4};
+
+    explicit EligibleRowFixture(bool known = true, bool blind = true)
+    {
+        std::string read;
+        for (int i = 0; i < 20; ++i) read += "AG";
+        read += std::string(20, 'T') + std::string(20, 'A') + std::string(20, 'C');
+        const std::string g = read.substr(0, 20) + 'C' + read.substr(20);
+        std::string a = read; a[20] = 'C'; a.insert(40, 1, 'G');
+        std::string q = read; q[10] = q[12] = q[14] = 'C'; q[85] = 'T';
+        // Independent base-by-base oracle for both A paths and the mirror-free Q best.
+        int g_mm = 0, a_mm = 0, a_gap_mm = 0, q_mm = 0, q_mirror = 0;
+        for (size_t i = 0; i < read.size(); ++i) {
+            g_mm += read[i] != g[i + (i >= 20)];
+            a_mm += read[i] != a[i];
+            a_gap_mm += read[i] != a[i + (i >= 40)];
+            q_mm += read[i] != q[i];
+            q_mirror += read[i] == 'C' && q[i] == 'T';
+        }
+        REQUIRE(g_mm == 0); REQUIRE(a_mm == 4); REQUIRE(a_gap_mm == 1);
+        REQUIRE(q_mm == 4); REQUIRE(q_mirror == 1);
+        std::string text(1000, 'A');
+        text.replace(100, g.size(), g); text.replace(400, a.size(), a); text.replace(700, q.size(), q);
+        pac.assign((text.size() >> 2) + 9, 0);
+        for (size_t i = 0; i < text.size(); ++i)
+            pac[i >> 2] |= (uint8_t)(std::string("ACGT").find(text[i]) << ((3 - (i & 3)) * 2));
+        ann.len = (int)text.size(); bns.anns = &ann; bns.n_seqs = 1; bns.l_pac = text.size();
+        reference.bns = &bns; reference.pac = pac.data();
+        sites.by_contig = {{{0, 0, 1}}}; sites.n_sites = 1;
+        reference.known_snvs = known ? &sites : nullptr;
+        opt->fnr = -1; opt->max_diff = 4; opt->max_gapo = 1; opt->seed_len = 1024;
+        opt->s_mm = 3; opt->s_gapo = 12;
+        mo.m.meth_mode = 1; mo.m.meth_scoring = MEM_METH_SCORING_GENOMIC;
+        mo.m.meth_mapq = blind ? MEM_METH_MAPQ_CONVERSION_BLIND : MEM_METH_MAPQ_SCORING;
+        bwa_aln::aln_meth_opt_finish(&mo);
+        group.ref = &reference; group.mo = &mo; group.opt = opt; group.keep_strata = 1;
+        group.max_xa_hits = 1000;
+        job.opt = *opt; job.max_diff = 4; job.score_cut = bwa_aln::GAP_SCORE_LIMIT - 1;
+        slot.grp = &group; slot.res = &result; slot.job = &job; slot.len = (int)read.size();
+        slot.max_diff = 4; slot.cut = 1; slot.blind = blind; slot.keep = bwa_aln::ALN_METH_KEEP_STRATA;
+        slot.loci.clear(); slot.windows.clear(); slot.mirror_loci.clear();
+        for (char base : read) slot.rd_fwd.push_back((uint8_t)std::string("ACGT").find(base));
+        for (auto i = slot.rd_fwd.rbegin(); i != slot.rd_fwd.rend(); ++i) slot.rd_rev.push_back(3 - *i);
+        slot.extra = &empty;
+    }
+    ~EligibleRowFixture() { free(opt); }
+    bwa_aln::aln_meth_candidate_t path(int64_t rb, const std::vector<uint32_t> &cigar) const
+    {
+        int span = 0;
+        for (uint32_t op : cigar) if ((op & 15) != 1) span += op >> 4;
+        return {0, 0, 1, rb, rb + span, cigar, false};
+    }
+    void score(std::vector<bwa_aln::aln_meth_candidate_t> rows)
+    {
+        bwa_aln::aln_meth_extra_t extra; extra.rows = std::move(rows);
+        slot.extra = &extra; slot.extras_done = 0;
+        bwa_aln::aln_meth_score_extras(&slot);
+        slot.extra = &empty;
+    }
+};
 } // namespace
+
+TEST_CASE("aln_meth: a repeated blind-only candidate is scored once and does not claim its window")
+{
+    // Overlapping ALT windows can forward one blind-only path more than once.
+    EligibleRowFixture f;
+    auto blind = f.path(400, f.ungapped);
+    blind.blind = true;
+    f.score({blind});
+    // The path was scored: its mirror-free row is in the mirror table.
+    REQUIRE(f.result.mirror_rows.size() == 1);
+    CHECK(f.result.mirror_rows[0].pos == 400);
+    CHECK(f.result.mirror_rows[0].alignment.cigar == f.ungapped);
+    const auto first = f.result.mirror_rows[0];
+    // Empty the mirror table (its rows, index and byte budget) so that it cannot reject a rescored
+    // copy as identical: a row reappears only if the scorer runs on that copy again.
+    auto empty_mirror_table = [&f] {
+        f.result.mirror_rows.clear(); f.slot.mirror_loci.clear(); f.slot.mirror_bytes = 0;
+    };
+    empty_mirror_table();
+    f.score({blind, blind});
+    CHECK(f.slot.blind_keys.size() == 1); // one key for the three copies
+    CHECK(f.slot.windows.size() == 0);    // its window is not claimed
+    CHECK(f.result.occ.empty());          // a blind-only row is never a genomic row
+    CHECK(f.result.mirror_rows.empty());  // the two later copies never reached the scorer
+    {
+        // Control: with its key forgotten, the same copy is scored again and its row comes back.
+        EligibleRowFixture g;
+        g.score({blind});
+        REQUIRE(g.result.mirror_rows.size() == 1);
+        g.result.mirror_rows.clear(); g.slot.mirror_loci.clear(); g.slot.mirror_bytes = 0;
+        g.slot.blind_keys.clear();
+        g.score({blind});
+        REQUIRE(g.result.mirror_rows.size() == 1);
+        CHECK(g.result.mirror_rows[0].cost == first.cost);
+        CHECK(g.result.mirror_rows[0].n_mm == first.n_mm);
+    }
+    // A genomic candidate of the same window and path, after the blind copies, is still scored.
+    f.score({blind, f.path(400, f.ungapped)});
+    CHECK(f.slot.blind_keys.size() == 1);
+    CHECK(f.slot.windows.size() == 1);
+    bool genomic = false;
+    for (const auto &o : f.result.occ)
+        genomic |= o.pos == 400 && o.alignment.cigar == f.ungapped;
+    CHECK(genomic);
+}
+
+TEST_CASE("aln_meth: genomic row selection preserves the live mirror-free canonical alternative")
+{
+    namespace ba = bwa_aln;
+    for (bool frozen : {false, true}) {
+        CAPTURE(frozen);
+        EligibleRowFixture f;
+        f.score({f.path(100, f.gap20), f.path(400, f.ungapped), f.path(700, f.ungapped),
+                 f.path(400, f.gap40)});
+        REQUIRE(f.result.flags == 0); REQUIRE(f.result.occ.size() == 3);
+        const auto canonical = f.result.occ[1];
+        REQUIRE(canonical.pos == 400); REQUIRE(canonical.cost == 12); REQUIRE(canonical.n_mm == 4);
+        REQUIRE(canonical.n_mirror == 0); REQUIRE(canonical.alignment.cigar == f.ungapped);
+        REQUIRE(f.result.genomic_rows.size() == 1);
+        REQUIRE(f.result.genomic_rows[0].cost == 15);
+        REQUIRE(f.result.genomic_rows[0].n_mm == 1); REQUIRE(f.result.genomic_rows[0].n_gapo == 1);
+        REQUIRE(f.result.genomic_rows[0].alignment.cigar == f.gap40);
+        // A is still canonical, so only its losing gapped row was observed in the mirror table.
+        for (const auto &o : f.result.mirror_rows)
+            REQUIRE_FALSE((o.pos == 400 && o.alignment.cigar == f.ungapped));
+        if (frozen) {
+            // Preloaded rows can precede a mirror-free -R 0 stop at 10, before genomic best 12.
+            f.opt->max_top2 = f.job.opt.max_top2 = 0;
+            REQUIRE(ba::aln_meth_boundary(&f.slot, 10) == 0);
+            REQUIRE(f.slot.mf_stop == 1); REQUIRE_FALSE(f.slot.mf_occ.empty());
+        } else {
+            REQUIRE(ba::aln_meth_boundary(&f.slot, 16) == 0);
+            REQUIRE(f.job.max_diff == 2);
+            REQUIRE(f.slot.mf_stop == 0); REQUIRE(f.slot.mf_occ.empty());
+        }
+        REQUIRE(f.slot.blind_need == 0);
+        ba::aln_meth_slot_finish(&f.slot);
+        CHECK(f.result.flags == 0); CHECK(f.result.audit == 0); CHECK(f.result.blind_incomplete == 0);
+        CHECK(f.result.c1 == 1); CHECK(f.result.c2 == 1); REQUIRE(f.result.hits.size() == 2);
+        const auto &g = f.result.hits[0], &a = f.result.hits[1];
+        CHECK(g.pos == 100); CHECK(g.cost == 12); CHECK(cigar_of(f.result, g) == f.gap20);
+        CHECK(std::make_tuple(a.rid, a.hyp, a.strand, a.pos, a.span, a.cost, a.alt) ==
+              std::make_tuple(0, 1, 0, 400, 101, 15, 0));
+        CHECK(std::make_tuple(a.n_mm, a.n_gapo, a.n_gape, a.n_conv, a.n_mirror) ==
+              std::make_tuple(1, 1, 0, 0, 0));
+        CHECK(cigar_of(f.result, a) == f.gap40); // genomic identity must remain the eligible row
+        CHECK(f.result.blind_best == 9); CHECK(f.result.blind_cut == 12); CHECK(f.result.blind_ceiling == 4);
+        CHECK(f.result.blind_c1 == 1); CHECK(f.result.blind_c2 == 2);
+        const auto alt = std::find_if(f.result.blind_alt.begin(), f.result.blind_alt.end(),
+                                     [](const ba::aln_meth_blind_row_t &o) { return o.pos == 400; });
+        REQUIRE(alt != f.result.blind_alt.end());
+        CHECK(std::make_tuple(alt->rid, alt->hyp, (int)alt->strand, alt->pos, alt->span, alt->cost, alt->alt) ==
+              std::make_tuple(0, 1, 0, 400, 100, 12, 0));
+        CHECK(std::make_tuple(alt->n_mm, alt->n_gapo, alt->n_gape, (int)alt->unreached) ==
+              std::make_tuple(4, 0, 0, 0)); // gap-free span 100: the independently checked 100M row
+        CHECK(ba::aln_meth_blind_selected(f.result, a, 3, 1));
+        REQUIRE(f.result.blind_rows.size() == 1);
+        CHECK(f.result.blind_rows[0].pos == 700); CHECK(f.result.blind_rows[0].cost == 9);
+    }
+}
+
+TEST_CASE("aln_meth: unrelated known sites enable eligible off-site row retention")
+{
+    namespace ba = bwa_aln;
+    for (bool known : {false, true}) {
+        CAPTURE(known);
+        EligibleRowFixture f(known, false);
+        f.score({f.path(100, f.gap20), f.path(400, f.ungapped), f.path(400, f.gap40)});
+        REQUIRE(f.sites.n_sites == 1); REQUIRE(f.sites.by_contig[0][0].pos == 0);
+        REQUIRE(f.empty.rows.empty()); REQUIRE(f.empty.horizon == INT64_MAX);
+        REQUIRE(f.result.occ.size() == 2);
+        for (const auto &o : f.result.occ) {
+            REQUIRE(o.alignment.rb >= 100); REQUIRE(o.alt == 0); REQUIRE(o.ks_site == -1);
+        }
+        CHECK(f.result.genomic_rows.size() == (known ? 1u : 0u));
+        ba::aln_meth_slot_finish(&f.slot);
+        CHECK(f.result.flags == 0); CHECK(f.result.audit == 0);
+        CHECK(f.result.c1 == 1); CHECK(f.result.c2 == (known ? 1 : 0));
+        REQUIRE(f.result.hits.size() == (known ? 2u : 1u));
+        CHECK(f.result.hits[0].pos == 100); CHECK(f.result.hits[0].cost == 12);
+        CHECK(cigar_of(f.result, f.result.hits[0]) == f.gap20);
+        if (known) {
+            const auto &a = f.result.hits[1];
+            CHECK(std::make_tuple(a.rid, a.hyp, a.strand, a.pos, a.span, a.cost, a.alt) ==
+                  std::make_tuple(0, 1, 0, 400, 101, 15, 0));
+            CHECK(std::make_tuple(a.n_mm, a.n_gapo, a.n_gape, a.n_conv, a.n_mirror) ==
+                  std::make_tuple(1, 1, 0, 0, 0));
+            CHECK(cigar_of(f.result, a) == f.gap40);
+        } else CHECK(f.slot.genomic_bytes == 0);
+    }
+}
+
+TEST_CASE("aln_meth: accepted genomic alternatives cumulatively charge insertions and replacements")
+{
+    namespace ba = bwa_aln;
+    const uint64_t limit = 64ULL << 20;
+    const std::vector<uint32_t> gap41{41u << 4, (1u << 4) | 2u, 59u << 4};
+    const std::vector<uint32_t> gap42{42u << 4, (1u << 4) | 2u, 58u << 4};
+    EligibleRowFixture f(true, false);
+    f.opt->mode |= BWA_MODE_NONSTOP; f.job.opt.mode = f.opt->mode;
+    f.slot.cut = 0; // -N reaches the cost-18/diff-3 bucket without a best+M cut
+    f.score({f.path(400, f.ungapped)});
+    REQUIRE(f.slot.genomic_bytes == 0); REQUIRE(f.result.genomic_rows.empty());
+    f.score({f.path(400, gap42)});
+    REQUIRE(f.result.flags == 0); REQUIRE(f.result.genomic_rows.size() == 1);
+    const uint64_t first = f.slot.genomic_bytes;
+    REQUIRE(first > 0); REQUIRE(first < limit);
+    CHECK(f.result.genomic_rows[0].cost == 18); CHECK(f.result.genomic_rows[0].n_mm == 2);
+    CHECK(f.result.genomic_rows[0].n_gapo == 1); CHECK(f.result.genomic_rows[0].alignment.cigar == gap42);
+    // Same bucket and same counts: the earlier deletion is the deterministic better CIGAR.
+    f.score({f.path(400, gap41)});
+    REQUIRE(f.result.genomic_rows.size() == 1);
+    CHECK(f.result.genomic_rows[0].alignment.cigar == gap41);
+    CHECK(f.slot.genomic_loci.size() == 1);
+    REQUIRE(f.slot.genomic_bytes > first);
+    const uint64_t replacement = f.slot.genomic_bytes - first;
+    REQUIRE(replacement < limit - first);
+    f.score({f.path(400, f.gap40)});
+    REQUIRE(f.result.genomic_rows.size() == 2);
+    CHECK(f.slot.genomic_bytes > first + replacement); CHECK(f.result.flags == 0);
+
+    EligibleRowFixture bounded(true, false);
+    bounded.opt->mode |= BWA_MODE_NONSTOP; bounded.job.opt.mode = bounded.opt->mode;
+    bounded.slot.cut = 0;
+    bounded.score({bounded.path(400, bounded.ungapped)});
+    bounded.slot.genomic_bytes = limit - first - replacement + 1;
+    const uint64_t seeded = bounded.slot.genomic_bytes;
+    bounded.score({bounded.path(400, gap42)});
+    REQUIRE(bounded.result.flags == 0); REQUIRE(bounded.result.genomic_rows.size() == 1);
+    REQUIRE(bounded.slot.genomic_bytes == seeded + first); // accepted work really spends the budget
+    bounded.score({bounded.path(400, gap41)});
+    CHECK((bounded.result.flags & ba::ALN_METH_BIND_CIGAR) != 0);
+    CHECK(bounded.slot.stop == ba::ALN_METH_STOP_CIGAR); CHECK(bounded.slot.blind_need == 1);
+    CHECK(bounded.slot.genomic_bytes == seeded + first); // rejected replacement is not installed
+    REQUIRE(bounded.result.genomic_rows.size() == 1);
+    CHECK(bounded.result.genomic_rows[0].alignment.cigar == gap42);
+}
 
 TEST_CASE("aln_meth: a locus the finish's ceiling drops is a conversion-blind row")
 {
@@ -5337,6 +5593,40 @@ TEST_CASE("aln_meth: a read left incomplete past a mirror-free -R stop has unkno
         bwa_aln::aln_meth_slot_finish(&f.slot);
         CHECK(f.result.blind_incomplete == kept);
     }
+}
+
+TEST_CASE("aln_meth: equal mirror-free costs prefer fewer differences before CIGAR")
+{
+    namespace ba = bwa_aln;
+    // Default penalties: a four-base deletion and a one-base deletion plus four mismatches both
+    // cost 23. The former has four differences, so its ceiling is five, not the latter's six.
+    BlindFinish f(1);
+    f.opt->max_diff = f.slot.max_diff = 6;
+    f.add(100, 23, 0, 0, 1);
+    auto &best = f.result.occ.back();
+    best.n_gape = 3;
+    best.alignment.re = 144;
+    const std::vector<uint32_t> expected_cigar = {20u << 4, 4u << 4 | 2, 20u << 4};
+    best.alignment.cigar = best.alignment.raw_cigar = expected_cigar;
+    ba::aln_meth_occ_t loser = best;
+    loser.n_mm = 4; loser.n_gape = 0;
+    loser.alignment.re = 141;
+    loser.alignment.cigar = loser.alignment.raw_cigar = {10u << 4, 1u << 4 | 2, 30u << 4};
+    f.result.mirror_rows.push_back(loser); // its CIGAR sorts first, but its differences do not
+    f.add(200, 26, 5, 0, 1); // six differences: within B + M, outside the correct ceiling
+    ba::aln_meth_slot_finish(&f.slot);
+    CHECK(f.result.blind_best == 23);
+    CHECK(f.result.blind_c1 == 1);
+    CHECK(f.result.blind_c2 == 0);
+    CHECK(f.result.blind_rows.empty());
+    REQUIRE(f.result.hits.size() == 1);
+    const auto &hit = f.result.hits[0];
+    CHECK(hit.pos == 100); CHECK(hit.rid == 0); CHECK(hit.hyp == 1); CHECK(hit.strand == 0);
+    CHECK(hit.span == 44); CHECK(hit.cost == 23); CHECK(hit.n_mm == 0);
+    CHECK(hit.n_gapo == 1); CHECK(hit.n_gape == 3);
+    const std::vector<uint32_t> cigar(ba::aln_meth_hit_cigar(f.result, hit),
+                                      ba::aln_meth_hit_cigar(f.result, hit) + hit.n_cig);
+    CHECK(cigar == expected_cigar);
 }
 
 TEST_CASE("aln_meth: under the cuts the conversion-blind strata take the mirror-free ceiling")
@@ -6362,6 +6652,32 @@ TEST_CASE("aln_meth: a blind-only ALT-window candidate scored before the search 
     ba::bwt_destroy(bwt);
     ba::bwa_free_read_seq(n, reads);
     CHECK(ba::bwa_seq_close(input) == 0);
+}
+
+TEST_CASE("aln_meth: a locus keeps its row with the fewest differences among its equal-cost rows")
+{
+    // At one locus, five mismatches (15, five differences, no conversions) and a 2-base gap
+    // (11 + 4 = 15, two differences, three conversions). The locus keeps the gapped row, so the
+    // top-2 ceiling, taken from the stored rows, is the fewest differences at the best cost (2, so
+    // 3) whichever row the search found first.
+    namespace ba = bwa_aln;
+    ba::aln_meth_occ_t mm{}, gap{};
+    mm.cost = 15; mm.n_mm = 5; mm.alignment.cigar = {50u << 4};
+    gap.cost = 15; gap.n_gapo = 1; gap.n_gape = 1; gap.n_conv = 3;
+    gap.alignment.cigar = {20u << 4, 2u << 4 | 1, 28u << 4};
+    for (bool conv : {false, true}) for (bool gape : {false, true}) {
+        CAPTURE(conv); CAPTURE(gape);
+        CHECK(ba::aln_meth_row_better(gap, mm, conv, gape));
+        CHECK_FALSE(ba::aln_meth_row_better(mm, gap, conv, gape));
+    }
+    // cost first; equal differences: fewer conversions under the tie-break, else the CIGARs
+    ba::aln_meth_occ_t cheaper = mm;
+    cheaper.cost = 12;
+    CHECK(ba::aln_meth_row_better(cheaper, gap, true, true));
+    ba::aln_meth_occ_t gap2 = gap;
+    gap2.n_conv = 0; gap2.alignment.cigar = {30u << 4, 2u << 4 | 1, 18u << 4};
+    CHECK(ba::aln_meth_row_better(gap2, gap, true, true));
+    CHECK(ba::aln_meth_row_better(gap, gap2, false, true)); // 20M before 30M
 }
 
 TEST_CASE("aln_meth: --known-snvs takes the stock cuts in both searches but no certificates")
@@ -10661,6 +10977,47 @@ TEST_CASE("aln_meth: a path's seed gap differences are the same from its gap eve
             CHECK(ba::aln_meth_layout_seed_diffs(h.gap.data(), n_gapo, 40, strand, 10, h.gape) == h.want);
         }
     }
+}
+
+TEST_CASE("aln_meth: -R counts only the best rows the finish retains, within the ceiling it applies")
+{
+    namespace ba = bwa_aln;
+    auto *opt = ba::gap_init_opt(); // M 3, O 11, E 4, -R 30, gap extensions count as differences
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_ref_t mr;
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::gap_job_t job = ba::gap_job_t();
+    job.opt = *opt;
+    ba::aln_meth_slot_t slot;
+    slot.grp = &group; slot.job = &job;
+    ba::aln_meth_read_t result;
+    slot.res = &result;
+    // At cost 15: a two-base gap (11 + 4, two differences) and five mismatches (5 x 3, five
+    // differences). The ceiling is 3, so the finish retains only the gap rows at the best.
+    auto run = [&](int n_gap_rows, int n_mm_rows) {
+        result = ba::aln_meth_read_t();
+        job.max_diff = 5; job.score_cut = ba::GAP_SCORE_LIMIT - 1;
+        slot.gen = 0; slot.cut = 1; slot.cert = 0; slot.r_stop = 0; slot.ceil_applied = INT_MAX;
+        slot.best = 15; // the ceiling comes from the stored rows: the gap rows, so 3
+        for (int k = 0; k < n_gap_rows + n_mm_rows; ++k) {
+            ba::aln_meth_occ_t o;
+            o.rid = 0; o.hyp = 1; o.strand = 0; o.cost = 15; o.pos = 1000 * k;
+            if (k < n_gap_rows) { o.n_gapo = 1; o.n_gape = 1; }
+            else o.n_mm = 5;
+            result.occ.push_back(o);
+        }
+        return ba::aln_meth_boundary(&slot, 16);
+    };
+    // 1 retained locus and 31 over the ceiling: not more than -R, so no stop
+    CHECK(run(1, 31) == 0);
+    CHECK(slot.r_stop == 0);
+    CHECK(job.max_diff == 3);
+    // 31 retained loci: stock's -R stop
+    CHECK(run(31, 0) == 1);
+    CHECK(slot.r_stop == 1);
+    free(opt);
 }
 
 TEST_SUITE_END;

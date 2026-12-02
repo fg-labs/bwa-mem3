@@ -9,6 +9,7 @@
 #include "aln_bwt.h"
 #include "aln_meth.h"
 #include "aln_meth_realign.h"
+#include "aln_meth_search.h"
 #include "aln_alloc.h"
 #include "bwase.h"
 #include "bwtgap.h"
@@ -1235,6 +1236,17 @@ void ks_meth_candidates(const ks_windows_t *w, const bntseq_t *bns, const aln_me
 												 (int64_t)h.pos - w->bns->anns[h.rid].offset, win.len, &lead, &trail);
 		out->rows.push_back({win.rid, (int)h.strand, (int)h.hyp, rb - lead, rb + h.span + trail, std::move(path)});
 	}
+	// Genomic alternatives keep their exact raw paths, including the terminal gaps that display
+	// normalization removed from rb/re. They participate in genomic rescoring, never blind-only.
+	for (const aln_meth_occ_t &o : wres.genomic_rows) {
+		const std::vector<uint32_t> &path = o.alignment.raw_cigar;
+		const int64_t span = o.alignment.re - o.alignment.rb;
+		const int64_t rb = path.empty() ? -1 : genomic_rb(o.rid, o.alignment.rb, span);
+		if (rb < 0) continue;
+		const int64_t lead = (path.front() & 15) == 2 ? path.front() >> 4 : 0;
+		const int64_t trail = path.size() > 1 && (path.back() & 15) == 2 ? path.back() >> 4 : 0;
+		out->rows.push_back({w->win[o.rid].rid, o.strand, o.hyp, rb - lead, rb + span + trail, path, false});
+	}
 	// --meth-mapq conversion-blind: each retained lowest mirror-free window row (among the rows
 	// that cover the window's site, the only ones the table holds), including
 	// in-limit alternatives to a genomic-selected hit and rows only mirror-free limits admit.
@@ -1310,21 +1322,35 @@ gap_opt_t ks_discovery_opt(const gap_opt_t &opt)
 	return discovery;
 }
 
+int ks_meth_window_search(const aln_opt_t *o, int n, bwa_seq_t *seqs, int read_no, int64_t ord,
+                          aln_dup_state_t *dup, aln_meth_window_batch_t *out)
+{
+	*out = aln_meth_window_batch_t();
+	out->windows.resize(n);
+	out->extra.resize(n);
+	out->source.resize(n);
+	// The ALT-window search runs with the read's own options: as a candidate generator
+	// (aln_meth_boundary_gen) it takes only the cuts that hold for any final best.
+	const int shared = aln_meth_search_batch_mapped(o->ks_windows->bwt, o->ks_windows->mref, o->meth, n, seqs,
+		&o->gap, o->gap.n_threads, read_no, ord, 1, o->max_xa_hits, dup, out->windows.data(),
+		nullptr, nullptr, out->source.data());
+	for (int i = 0; i < n; ++i) if (out->source[i] == i)
+		ks_meth_candidates(o->ks_windows, o->meth_ref->bns, out->windows[i], &out->extra[i]);
+	return shared;
+}
+
 int ks_meth_search(const aln_opt_t *o, const bwt_t *bwt, int n, bwa_seq_t *seqs, int read_no, int64_t ord,
 				   int keep, aln_dup_state_t *dup, aln_dup_state_t *window_dup, aln_meth_read_t *res)
 {
-	std::vector<aln_meth_extra_t> extra;
+	aln_meth_window_batch_t batch;
 	if (o->ks_windows) {
-		// The ALT-window search runs with the read's own options: as a candidate generator
-		// (aln_meth_boundary_gen) it takes only the cuts that hold for any final best.
-		std::vector<aln_meth_read_t> windows(n);
-		aln_meth_search_batch(o->ks_windows->bwt, o->ks_windows->mref, o->meth, n, seqs, &o->gap,
-							  o->gap.n_threads, read_no, ord, 1, o->max_xa_hits, window_dup, windows.data());
-		extra.resize(n);
-		for (int i = 0; i < n; ++i) ks_meth_candidates(o->ks_windows, o->meth_ref->bns, windows[i], &extra[i]);
+		ks_meth_window_search(o, n, seqs, read_no, ord, window_dup, &batch);
+		// Exported candidates own their paths; generator storage is no longer needed.
+		std::vector<aln_meth_read_t>().swap(batch.windows);
 	}
-	return aln_meth_search_batch(bwt, o->meth_ref, o->meth, n, seqs, &o->gap, o->gap.n_threads, read_no, ord, keep,
-								 o->max_xa_hits, dup, res, extra.empty() ? nullptr : extra.data());
+	return aln_meth_search_batch_mapped(bwt, o->meth_ref, o->meth, n, seqs, &o->gap, o->gap.n_threads, read_no, ord,
+		keep, o->max_xa_hits, dup, res, batch.extra.empty() ? nullptr : batch.extra.data(),
+		batch.source.empty() ? nullptr : batch.source.data(), nullptr);
 }
 
 } // namespace bwa_aln

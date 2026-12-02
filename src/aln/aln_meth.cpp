@@ -226,14 +226,14 @@ __attribute__((noinline, cold)) int aln_meth_gap_arena(aln_meth_slot_t *x, const
  * blind_note_cert for a read that ends on a saturation certificate): the cuts, and every limit,
  * are those of --meth-mapq scoring, so the genomic result is the same. */
 static bool conv_tiebreak(const aln_meth_opt_t *mo);
-static bool mirror_free_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, int s_mm);
+static bool mirror_free_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, int s_mm, bool gape);
 // --meth-mapq conversion-blind: the read's loci so far for the mirror-free strata, each with its
 // rows (its occ row and its mirror table rows, rows[first, first + n)), its occ row (null for a
 // locus only the mirror table holds) and its lowest mirror-free row (mirror_free_better). occ loci
 // first, in occ order, then the table's other loci in table order.
 struct blind_locus_t { const aln_meth_occ_t *occ, *best; uint32_t first, n; };
 static void blind_loci(const std::vector<aln_meth_occ_t> &occ, const std::vector<aln_meth_occ_t> &mirror_rows,
-                       int s_mm, std::vector<blind_locus_t> &loci, std::vector<const aln_meth_occ_t *> &rows)
+                       int s_mm, bool gape, std::vector<blind_locus_t> &loci, std::vector<const aln_meth_occ_t *> &rows)
 {
     loci.clear(); rows.clear();
     if (mirror_rows.empty()) { // the common case: each occ row is its locus's only row
@@ -256,7 +256,7 @@ static void blind_loci(const std::vector<aln_meth_occ_t> &occ, const std::vector
         if (ins.second) loci.push_back(blind_locus_t{nullptr, &o, 0, 0});
         const uint32_t k = (uint32_t)ix.val[ins.first];
         tmp.emplace_back(k, &o);
-        if (mirror_free_better(o, *loci[k].best, s_mm)) loci[k].best = &o;
+        if (mirror_free_better(o, *loci[k].best, s_mm, gape)) loci[k].best = &o;
     }
     for (const auto &e : tmp) ++loci[e.first].n;
     uint32_t at = 0;
@@ -293,7 +293,7 @@ static __attribute__((noinline)) blind_top_t blind_top(const aln_meth_slot_t *x)
     static thread_local std::vector<blind_locus_t> bl;
     static thread_local std::vector<const aln_meth_occ_t *> rows;
     static thread_local std::vector<std::pair<int64_t, int64_t>> loci; // (mirror-free cost, differences)
-    blind_loci(x->res->occ, x->res->mirror_rows, opt.s_mm, bl, rows);
+    blind_loci(x->res->occ, x->res->mirror_rows, opt.s_mm, gape, bl, rows);
     loci.clear();
     blind_top_t t;
     for (const auto &l : bl) {
@@ -569,7 +569,6 @@ int aln_meth_boundary(aln_meth_slot_t *x, int next)
     }
     if (x->best == next) return 0;
     const bool conv = conv_tiebreak(x->grp->mo), gape = opt.mode & BWA_MODE_GAPE;
-    auto diffs = [&](const aln_meth_occ_t &o) { return (int64_t)o.n_mm + o.n_gapo + (gape ? o.n_gape : 0); };
     const int64_t ceiling = best_ceiling(x);
     // Under -e, max_diff also bounds gap discovery, including deletion length. Known-SNV main
     // searches keep that discovery budget; retention and -R still use the ceiling below. Record
@@ -578,13 +577,16 @@ int aln_meth_boundary(aln_meth_slot_t *x, int next)
         if (ceiling < job->max_diff) job->max_diff = (int)ceiling;
         x->ceil_applied = (int)std::min<int64_t>(x->ceil_applied, ceiling);
     }
-    // Count the best loci the finish keeps: those within the ceiling, and under the TAPS/5base
-    // tie-break the fewest-conversion ones of them.
-    auto kept = [&](const aln_meth_occ_t &o) { return o.cost == x->best && diffs(o) <= ceiling; };
+    // The best stratum's loci as the finish counts them (c1): rows at B within the retention
+    // ceiling (an equal-cost row with more differences is not retained), not a drawn primary, and
+    // under the TAPS/5base tie-break the fewest-conversion ones of them.
+    auto counted = [&](const aln_meth_occ_t &o) {
+        return o.cost == x->best && !o.drawn && (int64_t)o.n_mm + o.n_gapo + (gape ? o.n_gape : 0) <= ceiling;
+    };
     int fewest = INT_MAX;
-    if (conv) for (const auto &o : x->res->occ) if (kept(o)) fewest = std::min(fewest, o.n_conv);
+    if (conv) for (const auto &o : x->res->occ) if (counted(o)) fewest = std::min(fewest, o.n_conv);
     long n = 0;
-    for (const auto &o : x->res->occ) n += kept(o) && (!conv || o.n_conv == fewest);
+    for (const auto &o : x->res->occ) n += counted(o) && (!conv || o.n_conv == fewest);
     const bool stop = n > opt.max_top2;
     if (x->blind && (x->top2_next < 0 || x->need_next < 0)) blind_note(x, next, job->max_diff, stop);
     if (stop) x->r_stop = 1;
@@ -977,7 +979,8 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
         x->rd_rev[k] = std::min<ubyte_t>(p->rseq[k], 4);
     }
     x->pend.clear(); x->windows.clear(); x->intervals.clear(); x->loci.clear(); x->garena.clear();
-    x->mirror_loci.clear(); x->mirror_bytes = 0;
+    x->mirror_loci.clear(); x->mirror_bytes = 0; x->blind_keys.clear();
+    x->genomic_loci = aln_flat_index_t<aln_meth_diff_key_t>(); x->genomic_bytes = 0;
     x->sa_ix.clear(); x->sa_rows.clear();
     x->bits_ready = 0;
     x->alignment_bytes = 0; x->unrep_cost = INT64_MAX;
@@ -1022,11 +1025,17 @@ static int conv_mapq_cap(int gap)
     return gap < 10 ? 6 * gap : 60;
 }
 
-// Rank the fixed-refinement CIGAR by stock cost, not by its refinement reward.
-static bool alignment_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, bool conversions)
+// Rank the fixed-refinement CIGAR by stock cost, not by its refinement reward; then by stock
+// differences (see aln_meth_search.h).
+bool aln_meth_row_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, bool conversions, bool gape)
 {
     if (a.cost != b.cost) return a.cost < b.cost;
+    const int64_t da = (int64_t)a.n_mm + a.n_gapo + (gape ? a.n_gape : 0);
+    const int64_t db = (int64_t)b.n_mm + b.n_gapo + (gape ? b.n_gape : 0);
+    if (da != db) return da < db;
     if (conversions && a.n_conv != b.n_conv) return a.n_conv < b.n_conv;
+    // --known-snvs: the reference, then the lower (position, ALT) site allele (aln_site_key, -1 first)
+    if (a.ks_site != b.ks_site) return (uint64_t)(a.ks_site + 1) < (uint64_t)(b.ks_site + 1);
     if (a.alignment.cigar != b.alignment.cigar) return a.alignment.cigar < b.alignment.cigar;
     if (a.alignment.re != b.alignment.re) return a.alignment.re < b.alignment.re;
     return a.alignment.raw_cigar < b.alignment.raw_cigar;
@@ -1338,12 +1347,15 @@ static bool window_row_covers_site(aln_meth_slot_t *x, aln_meth_occ_t &o, const 
 // --meth-mapq conversion-blind: whether row a is a better row of its locus than b with their
 // mirror mismatches free. Under collapsed scoring a mirror mismatch is a conversion and a row's
 // CIGARs (its search path's) are the same, so this is store_row's order on mirror-free costs:
-// the cost, the site allele, then the CIGARs. The TAPS conversion count is left out
-// (conversion-blind is EM-seq only).
-static bool mirror_free_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, int s_mm)
+// cost, mirror-free differences, the site allele, then the CIGARs. The TAPS conversion count is
+// left out (conversion-blind is EM-seq only).
+static bool mirror_free_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, int s_mm, bool gape)
 {
     const int64_t ca = mirror_free_cost(a.cost, s_mm, a.n_mirror), cb = mirror_free_cost(b.cost, s_mm, b.n_mirror);
     if (ca != cb) return ca < cb;
+    const int64_t da = (int64_t)a.n_mm - a.n_mirror + a.n_gapo + (gape ? a.n_gape : 0);
+    const int64_t db = (int64_t)b.n_mm - b.n_mirror + b.n_gapo + (gape ? b.n_gape : 0);
+    if (da != db) return da < db;
     if (a.ks_site != b.ks_site) return (uint64_t)(a.ks_site + 1) < (uint64_t)(b.ks_site + 1);
     if (a.alignment.cigar != b.alignment.cigar) return a.alignment.cigar < b.alignment.cigar;
     if (a.alignment.re != b.alignment.re) return a.alignment.re < b.alignment.re;
@@ -1397,7 +1409,7 @@ static __attribute__((noinline)) void store_mirror_row(aln_meth_slot_t *x, aln_m
                                     x->cut ? (int)differences : 0};
     size_t pos;
     const int32_t at = x->mirror_loci.find(key, &pos);
-    if (at >= 0 && !mirror_free_better(o, r->mirror_rows[x->mirror_loci.val[at]], op->s_mm)) return;
+    if (at >= 0 && !mirror_free_better(o, r->mirror_rows[x->mirror_loci.val[at]], op->s_mm, op->mode & BWA_MODE_GAPE)) return;
     const uint64_t bytes = (o.alignment.raw_cigar.size() + o.alignment.cigar.size()) * sizeof(uint32_t);
     if (bytes > (64ULL << 20) - x->mirror_bytes) {
         r->blind_partial = 1;
@@ -1411,6 +1423,69 @@ static __attribute__((noinline)) void store_mirror_row(aln_meth_slot_t *x, aln_m
         x->mirror_loci.insert(key, r->mirror_rows.size());
         r->mirror_rows.push_back(o);
     }
+}
+/* Retain an already accepted, materialized loser after its winner is installed in occ. Only
+ * known-SNV flows need this store. Move the paths: store_row already charged their CIGARs once.
+ * A covering window row can matter even when a cheaper non-covering canonical row dominates it,
+ * because that canonical row is not exportable. Within each bucket keep the deterministic best. */
+static __attribute__((noinline)) void store_genomic_alternative(aln_meth_slot_t *x, aln_meth_occ_t &o)
+{
+    aln_meth_read_t *r = x->res;
+    const bool gape = x->grp->opt->mode & BWA_MODE_GAPE, conv = conv_tiebreak(x->grp->mo);
+    auto diffs = [&](const aln_meth_occ_t &a) { return a.n_mm + a.n_gapo + (gape ? a.n_gape : 0); };
+    if (!window_row_covers_site(x, o, nullptr)) return;
+    const aln_meth_diff_key_t key{{o.rid, o.hyp, o.strand, o.alignment.rb}, diffs(o)};
+    size_t pos;
+    const int32_t locus = x->loci.find(key.locus, &pos);
+    xassert(locus >= 0, "--known-snvs alternative without a canonical locus");
+    aln_meth_occ_t &canonical = r->occ[x->loci.val[locus]];
+    if (diffs(canonical) <= key.diffs && window_row_covers_site(x, canonical, nullptr)) return;
+    // Lower-difference rows of no greater cost dominate this one at every possible ceiling.
+    if (!x->genomic_loci.tab.empty()) for (int d = 0; d <= key.diffs; ++d) {
+        const int32_t at = x->genomic_loci.find(aln_meth_diff_key_t{key.locus, d}, &pos);
+        if (at < 0) continue;
+        const aln_meth_occ_t &cur = r->genomic_rows[x->genomic_loci.val[at]];
+        if (d < key.diffs ? cur.cost <= o.cost : !aln_meth_row_better(o, cur, conv, gape)) return;
+    }
+    // Charge vector/index growth conservatively as well as the moved CIGAR allocation capacities.
+    // Replacements are charged again; no refund lets churn evade the cumulative ownership bound.
+    const uint64_t bytes = 2 * (sizeof(aln_meth_occ_t) + sizeof(aln_meth_diff_key_t) + sizeof(size_t)) +
+        8 * sizeof(int32_t) + (o.alignment.raw_cigar.capacity() + o.alignment.cigar.capacity()) * sizeof(uint32_t);
+    if (bytes > (64ULL << 20) - x->genomic_bytes) {
+        r->flags |= ALN_METH_BIND_CIGAR;
+        x->stop = ALN_METH_STOP_CIGAR;
+        x->blind_need = 1; // an incomplete genomic selection cannot establish a positive blind cap
+        if (x->gen) r->horizon = std::min(r->horizon, o.cost);
+        return;
+    }
+    x->genomic_bytes += bytes;
+    const auto ins = x->genomic_loci.insert(key, r->genomic_rows.size());
+    if (ins.second) r->genomic_rows.push_back(std::move(o));
+    else r->genomic_rows[x->genomic_loci.val[ins.first]] = std::move(o);
+}
+/* Canonical rows have fixed B/cut/ceiling already. Substitute at most one admissible row per
+ * locus before blind-cap accounting and either packing path, without adding any locus/count. */
+static __attribute__((noinline)) void select_genomic_alternatives(aln_meth_slot_t *x, int64_t cut, int64_t ceiling)
+{
+    aln_meth_read_t *r = x->res;
+    const bool gape = x->grp->opt->mode & BWA_MODE_GAPE, conv = conv_tiebreak(x->grp->mo);
+    auto admissible = [&](const aln_meth_occ_t &o) {
+        return o.cost <= cut && (int64_t)o.n_mm + o.n_gapo + (gape ? o.n_gape : 0) <= ceiling;
+    };
+    for (auto &o : r->genomic_rows) {
+        if (!admissible(o)) continue;
+        size_t pos;
+        const int32_t at = x->loci.find(aln_meth_locus_key_t{o.rid, o.hyp, o.strand, o.alignment.rb}, &pos);
+        xassert(at >= 0, "--known-snvs alternative lost its canonical locus");
+        aln_meth_occ_t &cur = r->occ[x->loci.val[at]];
+        if (!admissible(cur) || aln_meth_row_better(o, cur, conv, gape)) {
+            // The displaced genomic row can still qualify under the mirror-free ceiling.
+            if (x->blind && !x->mf_stop) store_mirror_row(x, cur, 0, false, 0);
+            std::swap(cur, o);
+        }
+    }
+    std::vector<aln_meth_occ_t>().swap(r->genomic_rows);
+    x->genomic_loci = aln_flat_index_t<aln_meth_diff_key_t>();
 }
 // Applies the strict -n/-k filters and stores o as its locus's candidate (the cheaper wins).
 // seed_mirror: the mirror-cell mismatches among seed_diffs. blind_only (a row of a candidate from
@@ -1476,12 +1551,7 @@ static void store_row(aln_meth_slot_t *x, aln_meth_occ_t &o, int seed_diffs, boo
     } else {
         const size_t at = x->loci.val[ins.first];
         const aln_meth_occ_t &cur = x->res->occ[at];
-        // --known-snvs: the cheaper wins; on equal cost the reference, then the lower
-        // (position, ALT) site allele (aln_site_key order, -1 first). Two rows of the same allele
-        // (the reference, or one site allele) compare as reference rows do.
-        const bool better = o.ks_site == cur.ks_site ? alignment_better(o, cur, conv_tiebreak(g->mo))
-                          : o.cost != cur.cost ? o.cost < cur.cost
-                          : (uint64_t)(o.ks_site + 1) < (uint64_t)(cur.ks_site + 1);
+        const bool better = aln_meth_row_better(o, cur, conv_tiebreak(g->mo), gape);
         // --meth-mapq conversion-blind under the cuts: the losing row of a locus, if it has no
         // mirror mismatch (the table already holds those), for the mirror-free strata
         // (store_mirror_row). It passed the read's limits, so it passes them mirror-free too.
@@ -1489,8 +1559,10 @@ static void store_row(aln_meth_slot_t *x, aln_meth_occ_t &o, int seed_diffs, boo
         if (x->cut && x->blind && !x->mf_stop && !loser.n_mirror) store_mirror_row(x, loser, 0, false, 0);
         if (better) {
             x->cert_counts.update(&cur, o, x->res->occ.size());
-            x->res->occ[at] = std::move(o);
+            if (x->gen || g->ref->known_snvs) std::swap(x->res->occ[at], o); // keep the displaced paths
+            else x->res->occ[at] = std::move(o);
         }
+        if (x->gen || g->ref->known_snvs) store_genomic_alternative(x, o);
     }
 }
 // Scores a row along path L as the reference and, under --known-snvs, once per site allele in its
@@ -2090,7 +2162,8 @@ void aln_meth_copy_dup(aln_meth_read_t *dst, aln_meth_read_t *src, uint64_t rng,
 {
     // src is finished: its loci are stored as hits (has_copy kept them all for these draws).
     xassert(src->main < 0 || src->occ.empty(), "--meth duplicate copied before its loci were stored");
-    // Copy every field except the loci: src's are set aside for the assignment, then restored.
+    // Copy every field except the packed loci: src's are set aside, then restored. In particular,
+    // generator genomic_rows and their owned paths copy normally, just like mirror_rows.
     std::vector<aln_meth_hit_t> hits, copied;
     std::vector<uint32_t> cig, copied_cig;
     std::vector<aln_meth_blind_row_t> ties; // a copy keeps only the locus it draws (blind_pick)
@@ -2195,7 +2268,8 @@ static __attribute__((noinline)) void meth_blind_strata(aln_meth_slot_t *x, aln_
     // resolved there (mf_occ, mf_mirror), each with its row in occ now (null if none).
     static thread_local std::vector<blind_locus_t> bl;
     static thread_local std::vector<const aln_meth_occ_t *> rows;
-    blind_loci(x->mf_stop ? x->mf_occ : r->occ, x->mf_stop ? x->mf_mirror : r->mirror_rows, opt->s_mm, bl, rows);
+    blind_loci(x->mf_stop ? x->mf_occ : r->occ, x->mf_stop ? x->mf_mirror : r->mirror_rows,
+               opt->s_mm, opt->mode & BWA_MODE_GAPE, bl, rows);
     auto is_hit = [&](const aln_meth_occ_t *o) {
         return o && o->cost <= genomic_cut && (int64_t)o->n_mm + o->n_gapo + (gape ? o->n_gape : 0) <= genomic_ceiling;
     };
@@ -2264,7 +2338,7 @@ static __attribute__((noinline)) void meth_blind_strata(aln_meth_slot_t *x, aln_
             const blind_locus_t &l = bl[k];
             for (uint32_t j = l.first; j < l.first + l.n; ++j)
                 if (mf_diffs(*rows[j]) <= ceiling
-                    && (mf_diffs(*e.row) > ceiling || mirror_free_better(*rows[j], *e.row, opt->s_mm)))
+                    && (mf_diffs(*e.row) > ceiling || mirror_free_better(*rows[j], *e.row, opt->s_mm, opt->mode & BWA_MODE_GAPE)))
                     e.row = rows[j];
         }
     r->blind_best = best;
@@ -2280,7 +2354,8 @@ static __attribute__((noinline)) void meth_blind_strata(aln_meth_slot_t *x, aln_
         // a hit whose row is not its own (the table can hold a copy of the occ row), keyed as the
         // hit is (aln_meth_blind_view)
         if (e.hit && e.row != e.occ
-            && (mirror_free_better(*e.row, *e.occ, opt->s_mm) || mirror_free_better(*e.occ, *e.row, opt->s_mm)))
+            && (mirror_free_better(*e.row, *e.occ, opt->s_mm, opt->mode & BWA_MODE_GAPE)
+                || mirror_free_better(*e.occ, *e.row, opt->s_mm, opt->mode & BWA_MODE_GAPE)))
             r->blind_alt.push_back(blind_row(o, e.occ->pos, opt->s_mm));
         const int64_t c = mf(o);
         if (c > cut || mf_diffs(o) > ceiling) continue;
@@ -2420,9 +2495,10 @@ bool aln_meth_draw_place(aln_meth_slot_t *x, aln_meth_occ_t &o, int fewest, int6
     const aln_meth_locus_key_t k{o.rid, o.hyp, o.strand, o.alignment.rb};
     const auto ins = x->loci.insert(k, x->res->occ.size());
     if (!ins.second) {
-        // The locus key omits the path: the row kept there can be another same-cost path (it won
-        // the locus on conversions or CIGAR order) with more differences, which the finish drops.
-        // The draw lands on the locus only if that kept row passes the same tests.
+        // The locus key omits the path: the row kept there can be another same-cost path with more
+        // differences (the locus keeps the best of the rows the search stored, aln_meth_row_better,
+        // and a drawn row is not one of them), which the finish drops. The draw lands on the locus
+        // only if that kept row passes the same tests.
         if (!kept(x->res->occ[x->loci.val[ins.first]])) return false;
     } else {
         o.drawn = 1;
@@ -2458,9 +2534,11 @@ __attribute__((noinline)) void aln_meth_score_extras(aln_meth_slot_t *x)
             // incomplete. It does not claim its window: these rows are scored before the main
             // search's first step, and a window the search later reaches along the same path must
             // still be scored as a genomic row (resolve_located). A genomic candidate of the same
-            // window and path, scored already, covers it.
+            // window and path, scored already, covers it. Overlapping ALT windows can forward the
+            // same blind-only path more than once: blind_keys scores it once, without claiming it.
             size_t pos;
             if (!path || span > ALN_MAX_READ_LEN || x->windows.find(key, &pos) >= 0) continue;
+            if (!x->blind_keys.insert(key, 0).second) continue;
             score_row_sites(x, key.lay, c.rid, c.hyp, c.strand, c.rb, (int)span, seed_gaps, true, true);
             continue;
         }
@@ -2535,6 +2613,9 @@ static __attribute__((noinline)) void meth_gen_finish(aln_meth_slot_t *x)
     for (const order_t &k : order) keep.push_back(std::move(r->occ[k.i]));
     r->occ.swap(keep);
     r->main = draw_main(r->occ, r->n_conv_moved, x->rng);
+    r->genomic_rows.erase(std::remove_if(r->genomic_rows.begin(), r->genomic_rows.end(),
+        [&](const aln_meth_occ_t &o) { return o.cost > cut; }), r->genomic_rows.end());
+    x->genomic_loci = aln_flat_index_t<aln_meth_diff_key_t>(); // packing/trimming invalidates search indexes
     aln_meth_store_loci(r);
 }
 void aln_meth_slot_finish(aln_meth_slot_t *x)
@@ -2556,6 +2637,8 @@ void aln_meth_slot_finish(aln_meth_slot_t *x)
         if (r->n_unrepresentable) r->flags |= ALN_METH_BIND_UNREP;
         // Keep ALT-window paths; the main search can still place this end in the shadow pairing.
         meth_blind_cap(x, r, -1, -1);
+        std::vector<aln_meth_occ_t>().swap(r->genomic_rows);
+        x->genomic_loci = aln_flat_index_t<aln_meth_diff_key_t>();
         x->mf_occ.clear(); x->mf_mirror.clear();
         return;
     }
@@ -2596,6 +2679,7 @@ void aln_meth_slot_finish(aln_meth_slot_t *x)
     if (x->cut) for (const auto &o : r->occ) if (o.cost == best && !o.drawn) ceiling = std::min(ceiling, diffs(o) + 1);
     // A dropped candidate that could be a best or retained worse locus leaves X0/X1 unknown.
     if (r->n_unrepresentable && x->unrep_cost <= cut) r->flags |= ALN_METH_BIND_UNREP;
+    if (x->grp->ref && x->grp->ref->known_snvs) select_genomic_alternatives(x, cut, ceiling);
     meth_blind_cap(x, r, cut, ceiling);
     // The retained loci in (rid, hyp, strand, pos) order. On x86-64 their keys are sorted with their
     // indexes and each locus is moved once. No two retained loci share a key (occ holds one row per

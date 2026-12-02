@@ -135,13 +135,14 @@ struct aln_meth_locus_key_t {
     }
     uint64_t hash() const { return aln_flat_mix((uint64_t)rb ^ ((uint64_t)(hyp * 2 + strand) << 60) ^ (uint64_t)rid << 40); }
 };
-// --meth-mapq conversion-blind: a mirror table entry's key, a locus and (under the stock cuts) the
-// row's mirror-free differences, else 0
-struct aln_meth_mirror_key_t {
+// A locus and a difference bucket: strict differences for genomic alternatives; mirror-free
+// differences (or 0 without the cuts) for the conversion-blind observer.
+struct aln_meth_diff_key_t {
     aln_meth_locus_key_t locus; int diffs;
-    bool operator==(const aln_meth_mirror_key_t &o) const { return locus == o.locus && diffs == o.diffs; }
+    bool operator==(const aln_meth_diff_key_t &o) const { return locus == o.locus && diffs == o.diffs; }
     uint64_t hash() const { return aln_flat_mix(locus.hash() ^ (uint64_t)(uint32_t)diffs); }
 };
+using aln_meth_mirror_key_t = aln_meth_diff_key_t;
 struct aln_meth_group_t;
 enum { ALN_METH_KEEP_STRATA = 1, ALN_METH_KEEP_COPIES = 2 }; // aln_meth_slot_t::keep
 // aln_meth_slot_t::stop: why a read stopped resolving windows (0 while it has not); TOP2 is
@@ -255,6 +256,14 @@ struct aln_meth_slot_t {
     // shift those members' offsets.
     int prove = 0;
     aln_meth_ph_scratch_t ph;
+    // --known-snvs only: value indexes res->genomic_rows. Cumulative metadata/ownership charge
+    // (including replacements), separate from the accepted-CIGAR budget. Reset on slot reuse.
+    aln_flat_index_t<aln_meth_diff_key_t> genomic_loci;
+    uint64_t genomic_bytes = 0;
+    // --meth-mapq conversion-blind under --known-snvs: the window keys of the blind-only candidates
+    // already scored (aln_meth_score_extras), kept apart from windows so that they do not claim
+    // their window. Cleared per read.
+    aln_flat_index_t<aln_meth_win_key_t> blind_keys;
 };
 struct aln_meth_group_t {
     const bwt_t *bwt = nullptr;
@@ -348,6 +357,14 @@ int aln_meth_gap_arena(aln_meth_slot_t *, const gap_entry_t &p, bool ext, uint32
 // has_copy: the read has duplicate copies that will redraw over its loci.
 const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *, bwa_seq_t *, aln_meth_read_t *, int64_t, int, int has_copy);
 void aln_meth_slot_finish(aln_meth_slot_t *);
+/* Whether row a is a better row for its locus than b: lower stock cost; then fewer stock
+ * differences (mismatches and gap opens, and gap extensions under gape), so that the locus keeps,
+ * among its rows at the best cost, the fewest differences any of them has, whichever row was found
+ * first, and the top-2 ceiling taken from the stored rows (best_ceiling) is the same in any order;
+ * then, under the TAPS/5base tie-break (conversions), fewer conversions; then (--known-snvs) the
+ * reference before a site allele, and the lower aln_site_key; then the normalized and raw CIGARs and
+ * the end, for a deterministic order. */
+bool aln_meth_row_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, bool conversions, bool gape);
 /* A search path's gap differences inside the seed (above seed_off), counted from its gap events
  * (ALN_METH_GAP), and the same count from the path as a layout (meth_layout), as an ALT-window
  * candidate's CIGAR gives it. The two must agree: -k treats both kinds of row alike. */
@@ -411,6 +428,25 @@ void aln_plain_gate_set(const aln_plain_gate_t *g);
 void aln_plain_gate_attempt(int proven, int64_t ns);
 void aln_plain_gate_pass(int64_t n);
 void aln_plain_gate_probe(gap_job_t *j);
+// One ALT-window batch, owned until the main search has consumed its candidates. source maps each
+// original read to its candidate owner; per-read search accounting stays in windows.
+struct aln_meth_window_batch_t {
+    std::vector<aln_meth_read_t> windows;
+    std::vector<aln_meth_extra_t> extra;
+    std::vector<int> source;
+    const aln_meth_extra_t &candidates(int read) const { return extra[source[read]]; }
+};
+// Internal batch variant: extra_source maps original reads to immutable extra entries. With
+// window_source set, ref must be an ALT-window reference: only representatives own row vectors,
+// window_source receives their original indexes, and each result's main indexes its owner's hits.
+// The caller owns the entire result array until it has exported every representative's candidates.
+int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln_meth_opt_t *mo,
+    int n_seqs, bwa_seq_t *seqs, const gap_opt_t *opt, int n_threads, int read_no, int64_t ord0,
+    int keep_strata, int max_xa_hits, struct aln_dup_state_t *dup, aln_meth_read_t *res,
+    const aln_meth_extra_t *extra, const int *extra_source, int *window_source);
+// Runs the actual ALT-window search and exports its candidates; no main search is run here.
+int ks_meth_window_search(const struct aln_opt_t *o, int n, bwa_seq_t *seqs, int read_no, int64_t ord,
+                          struct aln_dup_state_t *dup, aln_meth_window_batch_t *out);
 void aln_meth_report(int, int, const aln_meth_read_t *);
 // Finishes a read (stores its occ as hits; see aln_meth_store_loci), then trims it to its main hit
 // (an incomplete read always; a complete one when it has more than max_xa_hits + 1 loci).
