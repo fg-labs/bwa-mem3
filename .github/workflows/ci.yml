@@ -922,15 +922,21 @@ jobs:
           UNIT_JUNIT_PREFIX="unit-results-${JOB_INDEX}" \
             bash test/run_unit_shards.sh ./test/bwa_mem3_tests_unit
 
-      - name: Exact lane stop turned off (BWA3_BSW_EXACT_STOP=0) leaves every extension field unchanged
-        # The stop is read once per process, so its off position needs a run of
-        # its own: the same cases then require that the compacting drivers stop
-        # no lane and still return every field the plain wrapper does. The AVX-512BW
-        # tier step below runs it at that tier too.
+      - name: Exact lane stop, on and turned off (BWA3_BSW_EXACT_STOP=0), leaves every extension field unchanged
+        # Integration cases (their sweeps are past the unit budget), run here on
+        # every row with the row's floor compacting tier required, as the unit
+        # step requires it. The stop is read once per process, so its off
+        # position needs a run of its own: the same cases then require that the
+        # compacting drivers stop no lane and still return every field the plain
+        # wrapper does. The AVX-512BW tier step below runs both at that tier too.
+        # Through run_unit_shards.sh, which fails when the filter selects no
+        # case (doctest itself exits 0 then), so a renamed case cannot pass here
+        # by running nothing.
         env:
           BWA_REQUIRE_COMPACTION_TIER: ${{ runner.arch == 'X64' && 'avx2' || 'neon' }}
-          BWA3_BSW_EXACT_STOP: "0"
-        run: ./test/bwa_mem3_tests_unit -tc='exact lane stop*'
+        run: |
+          BWA3_BSW_EXACT_STOP=1 bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration -tc='exact lane stop*'
+          BWA3_BSW_EXACT_STOP=0 bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration -tc='exact lane stop*'
 
       - name: Run unit tests under the compact checkpoint layout (BWA3_COMPACT_OCC=1)
         # The whole unit suite again with the occurrence checkpoints in the
@@ -1492,12 +1498,14 @@ jobs:
           # BWA_REQUIRE_COMPACTION_TIER=avx512bw and BWA_REQUIRE_SIGNED8=1 turn a
           # missing avx512bw tier into a hard failure, so these cannot pass with
           # the AVX-512BW driver or the signed instantiation unexercised.
-          BWA_REQUIRE_COMPACTION_TIER=avx512bw ./test/bwa_mem3_tests_unit -tc='lane compaction*'
+          # Through run_unit_shards.sh, which fails when a filter selects no case.
+          BWA_REQUIRE_COMPACTION_TIER=avx512bw bash test/run_unit_shards.sh ./test/bwa_mem3_tests_unit -tc='lane compaction*'
           # The AVX-512BW driver's exact lane stop, on and off, required by name
-          # for the same reason: the main unit step requires only avx2 here.
-          BWA_REQUIRE_COMPACTION_TIER=avx512bw ./test/bwa_mem3_tests_unit -tc='exact lane stop*'
+          # for the same reason: the per-row exact-stop step requires only avx2 here.
+          BWA_REQUIRE_COMPACTION_TIER=avx512bw BWA3_BSW_EXACT_STOP=1 \
+            bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration -tc='exact lane stop*'
           BWA_REQUIRE_COMPACTION_TIER=avx512bw BWA3_BSW_EXACT_STOP=0 \
-            ./test/bwa_mem3_tests_unit -tc='exact lane stop*'
+            bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration -tc='exact lane stop*'
           BWA_REQUIRE_SIGNED8=1 ./test/bwa_mem3_tests_unit -ts=unit/bandedswa-signed8
           rm -rf "$RUNNER_TEMP/avx512bw"
           # No build outputs: objects, archives, the binary, and the CMake build trees of the
