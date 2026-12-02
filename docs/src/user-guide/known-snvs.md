@@ -183,13 +183,19 @@ The twin of a paired read is a pair, so `twin_mapq` is the twin pair's paired MA
 - **Long reads.** A read fits an ALT window when its length plus `max(0, -o - 1)` plus `E` is at
   most 160, where `E` is `-e` when it is positive and 6 (the gap extensions `-e -1` allows) otherwise: 154 bases at the defaults. Its longest
   placement (its length plus a deleted base per gap open and extension allowed) then spans at most
-  161 bases, the most a window of 321 bases holds over its site. Every placement of it over a site then lies inside that site's window. Without
+  161 bases, guaranteeing that every legal placement over a site lies inside that site's window
+  of at most 321 bases. This is sufficient coverage for all placements, not a maximum length for
+  a particular contained placement. Without
   `--meth`, a read that does not fit keeps its stock search result; for paired input, pairing and
   ALT-aware mate rescue can still change the final record, for example when the mate is credited.
-  Full-read ALT-window discovery, including under `--meth`, cannot independently discover an
-  over-budget read that does not fit. Methylation genomic refinement can still credit longer reads
-  at discovered loci; paired-end rescue separately tries ALT-substituted rescue windows and is not
-  limited by that discovery width.
+  Under `--meth`, this fit rule controls the main search's cuts, not whether ALT-window discovery
+  runs ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). A particular placement contained in
+  a fixed ALT window can still be discovered and passed to genomic scoring when the read fails
+  that rule. For example, a centered 155-base read fits inside a 321-base window; with `-n 2`,
+  three differences on REF and two on ALT can make it discoverable only through the ALT window.
+  Placements extending beyond that window need genomic discovery before refinement can credit
+  the ALT. Paired-end rescue separately tries ALT-substituted rescue windows and is not limited
+  by that discovery width.
 - **Long reads under `--meth`.** With known sites loaded, a read that does not fit an ALT window
   takes none of stock's cuts in its main search, so it runs to its `-n` and a highly repetitive
   one can use up the lookup budget (MAPQ 0, no `X0`/`X1`).
@@ -201,7 +207,8 @@ The twin of a paired read is a pair, so `twin_mapq` is the twin pair's paired MA
   placements already found are still evaluated (unless the read has also reached its 64 MiB
   candidate CIGAR cap), and the read is likewise incomplete. For paired input, neither end of that
   pair can then be promoted by pairing or mate rescue, so the mate's record can change too. A
-  window-search limit hit above those costs leaves the read as it would be without it.
+  window-search limit strictly above `B + M` passes the horizon check when the read retains a
+  placement and `-N` is absent; the other audit checks and causes of incompleteness still apply.
 - **Paralogous sites.** If a site's ALT allele matches a paralog somewhere else in the genome, reads
   from the paralog carry the ALT. Crediting the ALT does not break an exact tie: a paralog read that
   matches the site and the paralog equally well gets MAPQ 0 and fails the MAPQ rule. A paralog read

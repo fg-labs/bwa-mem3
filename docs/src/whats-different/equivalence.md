@@ -16,15 +16,33 @@ Opt-in
 alternative hits at the sites, and adds `XV:Z` ([PR #770](https://github.com/fg-labs/bwa-mem3/pull/770)).
 Since [#799](https://github.com/fg-labs/bwa-mem3/pull/799), plain `--known-snvs -N -R` recovers
 competitors when an ALT adds or improves a locus, including a tie with the read's existing best;
-if no window adds or improves a locus, the stock record still stands. Plain known-SNV reruns keep
+if no window adds or improves a locus, the stock record still stands. Without `-N`, a contributing
+tied ALT can tighten the difference ceiling and remove the loci that justified an `-R` stop. If
+the retained distinct best loci no longer exceed `-R` and worse hits still fit the merged score
+window, recovery can restore `X1`/`XA` competitors and lower MAPQ; an already-`-m`-stopped read
+remains incomplete without another search ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+Plain known-SNV reruns keep
 the original discovery difference budget: under explicit `-e`, reducing it to the merged retention
 ceiling could prevent discovery of a longer deletion that still passes that ceiling. Qualifying
 original and recovered hits now contribute to the final merge, so such a deletion can remain in
-`X1`, `XA` and pairing candidates. Under `--meth --known-snvs --meth-context cpg`,
+`X1`, `XA` and pairing candidates. The `--meth --known-snvs` main search likewise keeps its
+original discovery difference budget under positive `-e`, while the top-2 ceiling still filters
+retention and `-R` counts. Tightening discovery could otherwise omit an inexpensive longer
+deletion that belongs in the retained window; ordinary searches keep their prior cut behavior
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). Known-SNV methylation main searches decide
+ALT-window fit from the requested gap limits, before the batch discovery gap-open clamp. A read
+outside that fit rule stays uncut both alone and beside longer reads. This removes batch-dependent
+fit eligibility and can change completeness and conversion-blind MAPQ; it is not an output-equivalence
+claim for those reads ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+Under `--meth --known-snvs --meth-context cpg`,
 the window generator excludes non-site-covering rows before they set a best
 or displace a covering row. This can restore a previously lost gapped ALT alignment and change
 placement, CIGAR, costs or confidence. The ordinary main search and non-CpG generator do not use
-this new coverage guard. Known-SNV generator and main searches also retain bounded same-locus
+this new coverage guard. The CpG generator also uses the original same-contig neighbor outside
+an ALT window when scoring its edge base; missing or ambiguous neighbors do not enable conversion.
+This restores genomic-context costs at synthetic boundaries, including on cache reuse, and can
+retain a competitor previously dropped by the generator's cut
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). Known-SNV generator and main searches also retain bounded same-locus
 alternatives with fewer differences. After fixing the final limits, the main search selects the
 cheapest eligible row at each locus, so a cheaper over-ceiling row cannot hide a valid gapped
 competitor ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). This can change `X1`, `XA`, MAPQ
