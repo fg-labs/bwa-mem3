@@ -110,8 +110,9 @@ struct aln_meth_alignment_t {
     std::vector<uint32_t> raw_cigar, cigar;
 };
 /* A final locus is (original contig, hypothesis, strand, normalized start). All windows
- * reaching it compete by cost, then neutral TAPS conversion count when enabled,
- * then normalized CIGAR/end and raw CIGAR for deterministic ties.
+ * reaching it compete by cost, then stock differences, then neutral TAPS conversion count when
+ * enabled, then (--known-snvs) the reference before a site allele and the lower site key, then
+ * normalized CIGAR/end and raw CIGAR for deterministic ties (aln_meth_row_better).
  * Counts/cost describe the raw scored alignment, before terminal display normalization. */
 struct aln_meth_occ_t {
     bwtint_t pos;
@@ -219,7 +220,8 @@ struct aln_meth_read_t {
     // in collapsed's order.
     std::vector<aln_meth_blind_row_t> blind_rows;
     // The hits whose locus's lowest mirror-free row is not the hit's own row (the genomic search
-    // keeps the genomically cheapest row of a locus, and on equal cost the lower CIGAR), at that
+    // keeps the genomically cheapest row of a locus, on equal cost the fewest differences, then
+    // aln_meth_row_better's other ties), at that
     // row, and the hits a mirror-free run never reaches (unreached); pos and strand name the hit,
     // sorted by them. Read through aln_meth_blind_view.
     std::vector<aln_meth_blind_row_t> blind_alt;
