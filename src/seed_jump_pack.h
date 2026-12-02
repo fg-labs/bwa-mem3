@@ -80,7 +80,10 @@ static inline uint32_t seed_run_non_acgt(const uint8_t *q, int32_t n)
     if (n >= 8) {
         using namespace seed_jump_pack_detail;
         uint64_t w = load8(q + n - 8);
-        for (int32_t i = 0; i + 8 < n; i += 8) w |= load8(q + i);
+        /* Unsigned, so i + 8 cannot overflow for n near INT32_MAX: i < n, so
+         * i + 8 < 2^31 + 8. (A signed i + 8 would; i < n - 8 is also safe but
+         * changes the release code of the jump planner.) */
+        for (uint32_t i = 0; i + 8 < (uint32_t)n; i += 8) w |= load8(q + i);
         return (w & NON_ACGT) != 0 ? 4u : 0u;
     }
 #endif
