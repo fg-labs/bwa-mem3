@@ -91,6 +91,28 @@ static inline int pwrite_all_status(int fd, const void* buf, size_t len, off_t o
     return 0;
 }
 
+// The read-side counterpart for a caller that handles the failure itself: pread
+// exactly `len` bytes at `off`, retrying EINTR and short reads, each request
+// clamped as pwrite_all_status's. True on success; false on a read error (errno
+// set) or an end of file before `len` bytes (errno 0).
+static inline bool pread_all(int fd, void* buf, size_t len, off_t off,
+                             size_t max_chunk = IO_MAX_ONCE)
+{
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    while (len > 0) {
+        ssize_t r = pread(fd, p, pwrite_request_size(len, max_chunk), off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) { errno = 0; return false; }
+        p   += (size_t)r;
+        len -= (size_t)r;
+        off += (off_t)r;
+    }
+    return true;
+}
+
 // Fatal wrapper: aborts via err_fatal on any failure. `what` names the buffer.
 static inline void pwrite_all(int fd, const void* buf, size_t len, off_t off,
                               const char* what, size_t max_chunk = IO_MAX_ONCE)

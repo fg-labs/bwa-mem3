@@ -9,10 +9,13 @@
 #      --compat=bwa-mem2);
 #   B. a run that requested no layout attaches it too, with an [M::] note;
 #      BWA3_COMPACT_OCC=1 attaches it quietly, and BWA3_COMPACT_OCC=0 (the
-#      default layout, requested) attaches it with a [W::] line;
+#      default layout, requested) attaches it with a [W::] line, as do
+#      `mem --low-memory` and BWA3_LOW_MEMORY=1 (without reading a .tsa16: these
+#      low-memory runs, here and in D, use a private copy of the index with none);
 #   C. staging the default layout over it fails (one layout per index);
 #   D. the converse: a default segment is attached quietly by a default run,
-#      and with a [W::] line by `mem --compact-occ` and BWA3_COMPACT_OCC=1;
+#      and with a [W::] line by `mem --compact-occ`, BWA3_COMPACT_OCC=1,
+#      `mem --low-memory` and BWA3_LOW_MEMORY=1;
 #      `shm --compact-occ` over it fails;
 #   E. `shm` does not read BWA3_COMPACT_OCC: with it set, `shm` stages the
 #      default layout, and `shm -u` is not refused;
@@ -20,7 +23,17 @@
 #   G. huge-page checks live in shm_compact_occ_hugepage_test.sh so a host
 #      refusal there does not mark the normal-layout checks here skipped;
 #   H. a seed-only `shm --meth --compact-occ` stage, attached by
-#      `mem --meth`, gives the disk-loaded run's SAM.
+#      `mem --meth`, gives the disk-loaded run's SAM;
+#   I. `shm --low-memory` (after `tsa16`) is listed as `compact tsa16`, and
+#      is attached by `mem --low-memory` quietly, by a run that requested no
+#      layout with an [M::] note, and by `mem --compact-occ` and
+#      BWA3_LOW_MEMORY=0 with a [W::] line, all with the disk-loaded default
+#      run's SAM; `shm` does not read BWA3_LOW_MEMORY, and `shm --low-memory`
+#      over a compact segment, without <idxbase>.tsa16, or with -u, -l or -d
+#      fails, staging nothing; and `index --low-memory` of another index with
+#      the staged one's file name is refused before it writes any index file;
+#   J. the `shm --huge-pages --low-memory` refusal lives in
+#      shm_compact_occ_hugepage_test.sh, beside G.
 # @PG is excluded from the comparisons (its CL: records argv).
 
 set -euo pipefail
@@ -42,7 +55,7 @@ fi
 source "$SCRIPT_DIR/framework/shm_registry_guard.sh"
 # shellcheck source=test/framework/shm_test_helpers.sh
 source "$SCRIPT_DIR/framework/shm_test_helpers.sh"
-shm_registry_guard "$BIN" shm_compact_occ_test phix.fa ref.fa.meth
+shm_registry_guard "$BIN" shm_compact_occ_test phix.fa ref.fa.meth lm.fa
 
 need_index=0
 for ext in .amb .ann .bwt.2bit.64 .pac; do
@@ -83,6 +96,15 @@ run() {
     "$BIN" mem "$@" "$PREFIX" "$READS" > "$WORK/$tag.sam" 2> "$WORK/$tag.err" \
         || fail "$tag: mem exited non-zero" "$WORK/$tag.err"
 }
+# run_priv <tag> <mem args...>: run, on PRIV (below), a copy of the index with no
+# <idxbase>.tsa16 under the staged name phix.fa, so a low-memory request that read
+# the sidecar would fail whatever the fixture directory holds
+run_priv() {
+    local tag=$1
+    shift
+    "$BIN" mem "$@" "$PRIV" "$READS" > "$WORK/$tag.sam" 2> "$WORK/$tag.err" \
+        || fail "$tag: mem exited non-zero" "$WORK/$tag.err"
+}
 # run_env <tag> <BWA3_COMPACT_OCC value> <mem args...>
 run_env() {
     local tag=$1 val=$2
@@ -113,7 +135,7 @@ attached_as() {
     return 0
 }
 warned() { grep -q '^\[W::load_index\] the .* checkpoint layout was requested' "$WORK/$1.err"; }
-noted() { grep -q '^\[M::load_index\] the index staged in shared memory holds the compact' "$WORK/$1.err"; }
+noted() { grep -qE '^\[M::load_index\] the index staged in shared memory holds the (compact|low-memory)' "$WORK/$1.err"; }
 quiet() {
     warned "$1" && fail "$1: unexpected layout warning" "$WORK/$1.err"
     noted "$1" && fail "$1: unexpected layout note" "$WORK/$1.err"
@@ -130,7 +152,8 @@ require_layout() {
             count++
             if ($2 ~ /^[0-9]+$/ && $2 > 0 &&
                 ((layout == "default" && NF == 2) ||
-                 (layout == "compact" && NF == 3 && $3 == "compact"))) valid++
+                 (layout == "compact" && NF == 3 && $3 == "compact") ||
+                 (layout == "lowmem" && NF == 4 && $3 == "compact" && $4 == "tsa16"))) valid++
         }
         END { exit !(count == 1 && valid == 1) }
     ' "$WORK/list.out" || fail "shm -l: expected exactly one $2 row for $1" "$WORK/list.out"
@@ -139,6 +162,12 @@ require_empty_registry() {
     list_registry
     [[ ! -s "$WORK/list.out" ]] || fail "shm -l: expected empty registry" "$WORK/list.out"
 }
+
+PRIV=$WORK/priv/phix.fa
+mkdir -p "$WORK/priv"
+for ext in "" .amb .ann .bwt.2bit.64 .pac; do
+    cp "${PREFIX}${ext}" "${PRIV}${ext}" || fail "setup: copying ${PREFIX}${ext} to $WORK/priv failed"
+done
 
 echo "[base] disk-loaded default runs"
 run disk
@@ -172,6 +201,15 @@ run_env B_env0 0
 attached_as B_env0 compact
 warned B_env0 || fail "B: BWA3_COMPACT_OCC=0 run did not warn" "$WORK/B_env0.err"
 same B_env0 disk
+# The reverse mismatch: a low-memory request attaches the compact segment with a
+# [W::] line, and never reads <idxbase>.tsa16 (the private copy has none).
+run_priv B_low --low-memory
+BWA3_LOW_MEMORY=1 run_priv B_lowenv
+for t in B_low B_lowenv; do
+    attached_as "$t" compact
+    warned "$t" || fail "$t: no warning that the requested low-memory layout is not used" "$WORK/$t.err"
+    same "$t" disk
+done
 
 echo "[C] staging the default layout over a compact segment fails"
 if "$BIN" shm "$PREFIX" > /dev/null 2> "$WORK/stageC.err"; then
@@ -194,15 +232,23 @@ same D_def disk
 run D --compact-occ
 run D_compat --compact-occ --compat=bwa-mem2
 run_env D_env1 1
-for t in D D_compat D_env1; do
+run_priv D_low --low-memory
+BWA3_LOW_MEMORY=1 run_priv D_lowenv
+for t in D D_compat D_env1 D_low D_lowenv; do
     attached_as "$t" default
     warned "$t" || fail "$t: no warning that the requested compact layout is not used" "$WORK/$t.err"
-    grep -q 'with --compact-occ added and without -u or --huge-pages' "$WORK/$t.err" \
+    case $t in
+        D_low*) advice='with --low-memory in place of any --compact-occ and without -u or --huge-pages' ;;
+        *) advice='with --compact-occ in place of any --low-memory and without -u or --huge-pages' ;;
+    esac
+    grep -qF -- "$advice" "$WORK/$t.err" \
         || fail "$t: restage advice does not say to drop -u and --huge-pages" "$WORK/$t.err"
 done
 same D disk
 same D_compat disk_compat
 same D_env1 disk
+same D_low disk
+same D_lowenv disk
 if "$BIN" shm --compact-occ "$PREFIX" > /dev/null 2> "$WORK/stageD2.err"; then
     fail "D: shm --compact-occ over a default segment succeeded" "$WORK/stageD2.err"
 fi
@@ -251,5 +297,90 @@ attached_as H compact
 quiet H
 same H H_disk
 shm_test_destroy "H: final cleanup"
+
+echo "[I] shm --low-memory, attached in its layout whatever the run requested"
+LM=$WORK/lm.fa
+cp test/fixtures/phix.fa "$LM"
+"$BIN" index "$LM" > /dev/null 2>&1 || fail "I: index failed"
+# run_lm <tag> <mem args...> on the low-memory test index
+run_lm() {
+    local tag=$1
+    shift
+    "$BIN" mem "$@" "$LM" "$READS" > "$WORK/$tag.sam" 2> "$WORK/$tag.err" \
+        || fail "$tag: mem exited non-zero" "$WORK/$tag.err"
+}
+attached_lowmem() {
+    grep -q "attached from shm.*(compact checkpoint layout, text-sampled SA)" "$WORK/$1.err" \
+        || fail "$1: did not attach the low-memory segment" "$WORK/$1.err"
+}
+if "$BIN" shm --low-memory "$LM" > /dev/null 2> "$WORK/stageI0.err"; then
+    fail "I: shm --low-memory without <idxbase>.tsa16 succeeded" "$WORK/stageI0.err"
+fi
+grep -q "bwa-mem3 tsa16" "$WORK/stageI0.err" || fail "I: the error does not name tsa16" "$WORK/stageI0.err"
+require_empty_registry
+# shm --low-memory with -u (any value), -l or -d is refused before anything is staged
+low_refused() { # low_refused <shm args...>
+    if "$BIN" shm --low-memory "$@" > /dev/null 2> "$WORK/stageIr.err"; then
+        fail "I: shm --low-memory $* succeeded" "$WORK/stageIr.err"
+    fi
+    grep -q -- "--low-memory cannot be combined with" "$WORK/stageIr.err" \
+        || fail "I: shm --low-memory $*: no refusal message" "$WORK/stageIr.err"
+    require_empty_registry
+}
+low_refused -u 2 "$LM"
+low_refused -u 6 "$LM"
+low_refused -l
+low_refused -d
+"$BIN" tsa16 "$LM" > /dev/null 2> "$WORK/tsa16.err" || fail "I: tsa16 failed" "$WORK/tsa16.err"
+BWA3_LOW_MEMORY=1 "$BIN" shm "$LM" > /dev/null 2> "$WORK/stageI1.err" \
+    || fail "I: BWA3_LOW_MEMORY=1 shm exited non-zero" "$WORK/stageI1.err"
+require_layout lm.fa default
+shm_test_destroy "I: after the env stage"
+"$BIN" shm --compact-occ "$LM" > /dev/null 2>&1 || fail "I: shm --compact-occ failed"
+if "$BIN" shm --low-memory "$LM" > /dev/null 2> "$WORK/stageI2.err"; then
+    fail "I: shm --low-memory over a compact segment succeeded" "$WORK/stageI2.err"
+fi
+grep -q "already in shm with the compact" "$WORK/stageI2.err" \
+    || fail "I: no layout-mismatch error" "$WORK/stageI2.err"
+shm_test_destroy "I: after the compact stage"
+"$BIN" shm --low-memory -t 2 "$LM" > /dev/null 2> "$WORK/stageI.err" \
+    || fail "I: shm --low-memory exited non-zero" "$WORK/stageI.err"
+require_layout lm.fa lowmem
+run_lm I --low-memory
+run_lm I_compat --low-memory --compat=bwa-mem2
+for t in I I_compat; do
+    attached_lowmem "$t"
+    quiet "$t"
+done
+same I disk
+same I_compat disk_compat
+run_lm I_none
+attached_lowmem I_none
+grep -q '^\[M::load_index\] the index staged in shared memory holds the low-memory' "$WORK/I_none.err" \
+    || fail "I: no note naming the attached low-memory layout" "$WORK/I_none.err"
+warned I_none && fail "I: warned with no layout requested" "$WORK/I_none.err"
+same I_none disk
+run_lm I_cocc --compact-occ
+BWA3_LOW_MEMORY=0 "$BIN" mem "$LM" "$READS" > "$WORK/I_env0.sam" 2> "$WORK/I_env0.err" \
+    || fail "I_env0: mem exited non-zero" "$WORK/I_env0.err"
+for t in I_cocc I_env0; do
+    attached_lowmem "$t"
+    warned "$t" || fail "$t: no warning that the requested layout is not used" "$WORK/$t.err"
+    same "$t" disk
+done
+# Staged indexes are known by file name: `index --low-memory` (which ends with tsa16,
+# refused for a staged index) of another directory's lm.fa is refused up front,
+# before it writes any index file, naming the match.
+mkdir -p "$WORK/other"
+cp test/fixtures/phix.fa "$WORK/other/lm.fa"
+if "$BIN" index --low-memory "$WORK/other/lm.fa" > /dev/null 2> "$WORK/I_idx.err"; then
+    fail "I: index --low-memory with lm.fa staged succeeded" "$WORK/I_idx.err"
+fi
+grep -q "an index named 'lm.fa' is staged in shared memory" "$WORK/I_idx.err" \
+    || fail "I: index --low-memory: no staged-name refusal" "$WORK/I_idx.err"
+for e in .amb .ann .bwt.2bit.64 .pac; do
+    [ ! -e "$WORK/other/lm.fa$e" ] || fail "I: index --low-memory wrote lm.fa$e before refusing" "$WORK/I_idx.err"
+done
+shm_test_destroy "I: final cleanup"
 
 echo "PASS: shm_compact_occ_test"

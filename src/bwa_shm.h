@@ -56,9 +56,16 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 /* The occurrence-checkpoint layout a segment holds (bwa_shm_header_t.cp_layout).
  * DEFAULT: the file's 64-byte records in FMI_CP_OCC. COMPACT (`shm
  * --compact-occ`): the 32-byte records in FMI_CP_PLANES instead, plus
- * FMI_CP_BASE and FMI_CP_LAYOUT. Any other value is refused at attach. */
+ * FMI_CP_BASE and FMI_CP_LAYOUT. LOWMEM (`shm --low-memory`): the compact
+ * sections with paired counts and the text-sampled SA (FMI_search::
+ * set_low_memory) in place of the row samples: FMI_SA_MS and FMI_SA_LS are
+ * empty, FMI_CP_PLANES holds whole 128-row pairs with the marks in each pair's
+ * second record, and FMI_TSA_RANK, FMI_TSA_VAL and FMI_TSA_META are added. Any
+ * other value is refused at attach; a release that knows only DEFAULT and
+ * COMPACT refuses a LOWMEM segment there and loads from disk. */
 #define BWA_SHM_CP_LAYOUT_DEFAULT 0u
 #define BWA_SHM_CP_LAYOUT_COMPACT 1u
+#define BWA_SHM_CP_LAYOUT_LOWMEM  2u
 #define BWA_SHM_CTL_NAME       "/bwactl"
 /* Named POSIX semaphore guarding read-modify-write sequences against
  * /bwactl. A stager holds it only for the few milliseconds of registry and
@@ -97,6 +104,14 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define BWA_SHM_SEC_FMI_CP_BASE   12u
 #define BWA_SHM_SEC_FMI_CP_LAYOUT 13u
 #define BWA_SHM_FMI_CP_LAYOUT_BYTES (sizeof(int64_t) * 2)
+/* The low-memory layout's sections (BWA_SHM_CP_LAYOUT_LOWMEM): FMI_TSA_RANK, uint32_t per
+ * 128-row pair; FMI_TSA_VAL, uint32_t SA / 16 per marked row. */
+#define BWA_SHM_SEC_FMI_TSA_RANK  14u
+#define BWA_SHM_SEC_FMI_TSA_VAL   15u
+/* FMI_TSA_META: int64_t[7], the least SA value of a row sample at each row
+ * stride 0..6 (FMI_search::tsa_vmin_all). Kind 16 is unassigned: kinds are looked
+ * up by value (bwa_shm_section_find), so the gap carries no meaning. */
+#define BWA_SHM_SEC_FMI_TSA_META  17u
 
 /* 1 GB staging (`bwa-mem3 shm --huge-pages`). /dev/shm backs a segment with
  * 2 MB pages at most, so the index goes into a System V segment created with
@@ -178,6 +193,9 @@ extern "C" {
 	 * compact: stage the 32-byte occurrence-checkpoint layout
 	 * (BWA_SHM_CP_LAYOUT_COMPACT). Not combinable with a target_sa_compx (any
 	 * value >= 0), nor with huge.
+	 * low_memory: stage the --low-memory layout (BWA_SHM_CP_LAYOUT_LOWMEM: compact
+	 * with paired counts and the text-sampled SA from <prefix>.tsa16); implies
+	 * compact, fails when the file is missing or stale.
 	 * huge: stage on 1 GB huge pages (`shm --huge-pages`, Linux only; see
 	 * BWA_SHM_HUGE_MAGIC). Fails, staging nothing, when they cannot be had; on
 	 * an AMD x86 host, where 1 GB staging measured no gain (unless
@@ -189,7 +207,8 @@ extern "C" {
 	                        int target_sa_compx = -1,
 	                        int n_threads = 1,
 	                        bool huge = false,
-	                        bool compact = false); /* loads from disk, packs, stages */
+	                        bool compact = false,
+	                        bool low_memory = false); /* loads from disk, packs, stages */
 	/* Test-only hook (see bwa_shm.cpp): bwa_shm_stage calls it with its
 	 * writable index mapping after it has registered the segment and released
 	 * the stager lock, before the pack fills it, so a unit test can inspect
@@ -213,9 +232,9 @@ extern "C" {
 	/* need_pac: the caller loads the packed reference (PAC), so a stage
 	 * without a usable one (a seed-only `shm --meth` stage) is declined (NULL)
 	 * rather than attached for a load that would exit on it.
-	 * cp_layout: a BWA_SHM_CP_LAYOUT_* the caller can use, so a segment of the
-	 * other layout is declined (NULL, with a note); -1 takes either, and the
-	 * caller reads which with bwa_shm_segment_compact. */
+	 * cp_layout: a BWA_SHM_CP_LAYOUT_* the caller can use, so a segment of
+	 * another layout is declined (NULL, with a note); -1 takes any, and the
+	 * caller reads which with bwa_shm_segment_layout. */
 	uint8_t  *bwa_shm_attach(const char *prefix, size_t *len_out,
 	                         size_t *map_len_out = NULL,
 	                         bool need_pac = false,
@@ -223,9 +242,14 @@ extern "C" {
 	void      bwa_shm_detach(uint8_t *base, size_t map_len);
 	int       bwa_shm_section_find(const uint8_t *base, uint32_t kind,
 	                               uint64_t *offset_out, uint64_t *size_out);
-	/* 1 if the attached segment at `base` holds the compact checkpoint layout
-	 * (header cp_layout BWA_SHM_CP_LAYOUT_COMPACT), 0 if the default one. */
+	/* The checkpoint layout of the attached segment at `base` (its header's
+	 * cp_layout, a BWA_SHM_CP_LAYOUT_*). bwa_shm_segment_compact: 1 if it holds
+	 * 32-byte compact records (COMPACT or LOWMEM), 0 if the default ones.
+	 * bwa_shm_cp_layout_name: a layout's name as messages give it ("default",
+	 * "compact", "low-memory", or "unknown" for any other value). */
+	unsigned  bwa_shm_segment_layout(const uint8_t *base);
 	int       bwa_shm_segment_compact(const uint8_t *base);
+	const char *bwa_shm_cp_layout_name(unsigned cp_layout);
 
 	/* The huge-page warning that `shm` (after the pack) and bwa_shm_attach (for a
 	 * segment it returns) print, at most once per process, when the segment is not
@@ -271,10 +295,16 @@ extern "C" {
 		bool      compact;                /* stage the compact checkpoint layout */
 		int64_t   cp_span_shift;          /* compact only: rows per count span, log2 */
 		int64_t   cp_wide;                /* compact only: counts are span-relative */
+		bool      tsa;                    /* --low-memory: paired counts + <prefix>.tsa16
+		                                   * (BWA_SHM_CP_LAYOUT_LOWMEM) */
+		int64_t   tsa_n;                  /* tsa only: marked rows */
+		int64_t   tsa_vmin[7];            /* tsa only: FMI_search::tsa_vmin_all */
+		uint64_t  tsa_payload;            /* tsa only: the checked file's payload hash */
+		uint64_t  tsa_pac_hash;           /* tsa only: the .pac hash its header records */
 		int64_t  ref_string_len;         /* file size of <prefix>.0123 */
 		uint64_t total_size;
 		uint32_t n_sections;
-		bwa_shm_section_t sections[16];  /* 10 (default layout) or 12 (compact) used */
+		bwa_shm_section_t sections[16];  /* 10 (default layout), 12 (compact) or 15 (low-memory) used */
 		uint64_t stager_pid;             /* header reserved[0]; 0 outside bwa_shm_stage */
 		uint64_t stage_token;            /* header reserved[1]; 0 outside bwa_shm_stage */
 	} bwa_shm_layout_t;
@@ -284,11 +314,12 @@ extern "C" {
 	 * `.0123` is not stat'd (the seed `.0123` need not exist) — see bwa_shm_stage. */
 	int  bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout,
 	                     bool bns_only = false, int target_sa_compx = -1,
-	                     int n_threads = 1, bool compact = false);
+	                     int n_threads = 1, bool compact = false, bool low_memory = false);
 
 	/* Pack the index described by `layout` into `dest`, which must be at least
 	 * layout->total_size bytes. Compact layouts require 32-byte alignment of
-	 * dest; a misaligned compact destination is rejected before any writes.
+	 * dest (the low-memory layout 64-byte); a misaligned compact destination is
+	 * rejected before any writes.
 	 * Default layouts retain their natural alignment requirements (8 bytes).
 	 * Streams cp_occ / sa_* / pac / ref_string from disk straight into dest
 	 * (no intermediate heap copy). Returns 0/-1. */

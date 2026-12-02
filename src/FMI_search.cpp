@@ -41,6 +41,11 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include <cmath>          /* sqrt/fabs/isfinite for the net-cycles z-test + parse */
 #include <cstdarg>
 #include <pthread.h>
+#include <thread>         /* the text-sampled SA's build and verify workers */
+#include <system_error>   /* tsa_parallel: a thread that cannot be spawned */
+#include <string>
+#include <memory>         /* unique_ptr: tsa_pac_hash's per-piece buffer */
+#include <new>            /* std::nothrow */
 #include <unistd.h>       /* pread, _exit */
 #include <sys/mman.h>     /* munmap */
 #include <sys/stat.h>     /* fstat */
@@ -230,8 +235,9 @@ void run_fd_workers(const char *func, int shared_fd, const char *path, std::vect
 
 // Read `nbytes` at file offset `off` of `path` into `dst` using up to
 // `nthreads` workers (run_fd_workers: chunk 0 through `shared_fd`, every other
-// chunk through its own descriptor).
-void parallel_pread(int shared_fd, const char *path, void *dst, size_t nbytes,
+// chunk through its own descriptor). Out of line, as it was with two callers, so
+// the index load (fmi_pread_from_stream, now its one caller) keeps its code.
+ATTRIBUTE((noinline)) void parallel_pread(int shared_fd, const char *path, void *dst, size_t nbytes,
                     off_t off, int nthreads)
 {
     if (nbytes == 0) return;
@@ -245,6 +251,49 @@ void parallel_pread(int shared_fd, const char *path, void *dst, size_t nbytes,
         cum += len;
     }
     run_fd_workers(__func__, shared_fd, path, chunks, pread_chunk_worker);
+}
+
+/* parallel_pread's job for a caller that recovers from a failed read: the worker
+ * records the failure (and its diagnostic) instead of exiting. */
+struct PreadStatusChunk {
+    int fd;
+    PreadChunk c;
+    bool ok;
+    char why[256];
+};
+
+void *pread_status_chunk_worker(void *arg)
+{
+    PreadStatusChunk *j = static_cast<PreadStatusChunk *>(arg);
+    j->c.fd = j->fd;
+    j->ok = pread_chunk_read(&j->c, j->why, sizeof j->why);
+    return NULL;
+}
+
+// parallel_pread, but false (with the first failed chunk's diagnostic printed) on an
+// I/O error or a short file instead of exiting.
+bool parallel_pread_status(int shared_fd, const char *path, void *dst, size_t nbytes, off_t off, int nthreads)
+{
+    if (nbytes == 0) return true;
+    nthreads = fmi_pread_worker_count(nbytes, nthreads);
+
+    std::vector<PreadStatusChunk> chunks((size_t)nthreads);
+    size_t base = nbytes / (size_t)nthreads, rem = nbytes % (size_t)nthreads, cum = 0;
+    for (int i = 0; i < nthreads; i++) {
+        size_t len = base + ((size_t)i < rem ? 1 : 0);
+        chunks[i].fd = -1;
+        chunks[i].c = PreadChunk{ -1, (char *)dst + cum, len, off + (off_t)cum };
+        chunks[i].ok = false;
+        chunks[i].why[0] = '\0';
+        cum += len;
+    }
+    run_fd_workers(__func__, shared_fd, path, chunks, pread_status_chunk_worker);
+    for (const PreadStatusChunk &j : chunks)
+        if (!j.ok) {
+            fputs(j.why, stderr);
+            return false;
+        }
+    return true;
 }
 
 }  // namespace
@@ -592,9 +641,19 @@ FMI_search::FMI_search(const char *fname)
     sa_hi = NULL;
     sa_hi_log2 = 0;
     sa_hi_mask = 1;
-    cp_compact = false;   /* the caller picks the layout (set_compact_occ) */
+    cp_compact = false;   /* the caller picks the layout (set_compact_occ, set_low_memory) */
+    cp_pair = false;
     cp_occ = NULL;
     cp_planes = NULL;
+    tsa_want = false;
+    tsa_on = false;
+    tsa_shm = false;
+    tsa_vmin = 0;
+    for (int c = 0; c < 7; c++) tsa_vmin_all[c] = 0;
+    tsa_rank_dir = NULL;
+    tsa_val = NULL;
+    tsa_n = 0;
+    tsa_n_pairs = 0;
     cp_wide = false;
     cp_span_shift = 32;
     cp_n_spans = 0;
@@ -631,6 +690,10 @@ FMI_search::~FMI_search()
         else if (cp_occ)              _mm_free(cp_occ);
         else if (cp_planes)           _mm_free(cp_planes);
     }
+    if (!tsa_shm) {
+        if (tsa_rank_dir) _mm_free(tsa_rank_dir);
+        if (tsa_val) _mm_free(tsa_val);
+    }
     free(cp_base);   /* compact layout only; process-private on both paths (copied out of an attached segment) */
     /* Process-private on both paths (never part of the shm segment). */
     if (seed_jump) _mm_free(seed_jump);
@@ -649,20 +712,32 @@ int64_t FMI_search::cp_occ_size_bytes() const {
                       : cp_occ_bytes_for(reference_seq_len);
 }
 
-bool FMI_search::compact_occ_env(bool *set)
+/* An opt-in layout switch read from `var`: on only for a value starting with '1'. A
+ * value that starts with neither '0' nor '1' ("yes", "false") is reported, once per
+ * variable (`warned`), as `[W::<func>]`, and ignored, so a typo cannot silently pick a
+ * layout. *set: the value starts with '0' or '1', so it chose a layout. */
+static bool layout_opt_in_env(const char *func, const char *var, bool *set, std::atomic<bool> &warned)
 {
-    /* An opt-in switch: on only for a value starting with '1'. A value that
-     * starts with neither '0' nor '1' ("yes", "false") is reported, once, and
-     * ignored, so a typo cannot silently pick a layout. */
-    const char *e = getenv("BWA3_COMPACT_OCC");
+    const char *e = getenv(var);
     if (set != NULL) *set = e != NULL && (e[0] == '0' || e[0] == '1');
     if (e != NULL && e[0] != '\0' && e[0] != '0' && e[0] != '1') {
-        static std::atomic<bool> warned{false};
         if (!warned.exchange(true))
-            fprintf(stderr, "[W::%s] ignoring BWA3_COMPACT_OCC=\"%s\" (not 0 or 1)\n", __func__, e);
+            fprintf(stderr, "[W::%s] ignoring %s=\"%s\" (not 0 or 1)\n", func, var, e);
         return false;
     }
     return e != NULL && e[0] == '1';
+}
+
+bool FMI_search::low_memory_env(bool *set)
+{
+    static std::atomic<bool> warned{false};
+    return layout_opt_in_env(__func__, "BWA3_LOW_MEMORY", set, warned);
+}
+
+bool FMI_search::compact_occ_env(bool *set)
+{
+    static std::atomic<bool> warned{false};
+    return layout_opt_in_env(__func__, "BWA3_COMPACT_OCC", set, warned);
 }
 
 void FMI_search::set_compact_occ(bool on)
@@ -671,7 +746,44 @@ void FMI_search::set_compact_occ(bool on)
      * flipping it on a loaded index would read the other layout's NULL table. */
     xassert(cp_occ == NULL && cp_planes == NULL && shm_base == NULL,
             "set_compact_occ called after load_index");
+    /* The layout flags form one state (load_index checks it): the paired counts and the
+     * text-sampled SA exist only on the compact layout, so turning it off clears them. */
     cp_compact = on;
+    if (!on) { cp_pair = false; tsa_want = false; }
+}
+
+void FMI_search::set_low_memory(bool on)
+{
+    /* set_compact_occ's rule: the drivers pick the paired form and the
+     * text-sampled resolver from cp_pair and tsa_on on each call. */
+    xassert(cp_occ == NULL && cp_planes == NULL && shm_base == NULL,
+            "set_low_memory called after load_index");
+    cp_compact = on || cp_compact;
+    cp_pair = on;
+    tsa_want = on;
+}
+
+void FMI_search::set_paired_counts(bool on)
+{
+    xassert(cp_occ == NULL && cp_planes == NULL && shm_base == NULL,
+            "set_paired_counts called after load_index");
+    /* the paired counts are a form of the compact layout; the text-sampled SA needs them */
+    if (on) cp_compact = true;
+    else    tsa_want = false;
+    cp_pair = on;
+}
+
+void FMI_search::set_staged_layout(unsigned cp_layout)
+{
+    /* nothing is loaded yet: the setters' checks hold */
+    set_low_memory(cp_layout == BWA_SHM_CP_LAYOUT_LOWMEM);
+    set_compact_occ(cp_layout != BWA_SHM_CP_LAYOUT_DEFAULT);
+}
+
+unsigned FMI_search::cp_layout_wanted() const
+{
+    return tsa_want ? BWA_SHM_CP_LAYOUT_LOWMEM
+         : cp_compact ? BWA_SHM_CP_LAYOUT_COMPACT : BWA_SHM_CP_LAYOUT_DEFAULT;
 }
 
 void FMI_search::prefer_staged_layout(bool requested)
@@ -1053,11 +1165,11 @@ static int seed_jump_env_depth(int dflt)
  * k <-> l, backwardExt with 3 - c, swap back). */
 void FMI_search::seed_jump_children(int L, int64_t first, int64_t n)
 {
-    if (cp_compact) seed_jump_children_t<true>(L, first, n);
-    else            seed_jump_children_t<false>(L, first, n);
+    if (cp_compact) { if (cp_pair) seed_jump_children_t<2>(L, first, n); else seed_jump_children_t<1>(L, first, n); }
+    else            seed_jump_children_t<0>(L, first, n);
 }
 
-template <bool PL>
+template <int PL>
 void FMI_search::seed_jump_children_t(int L, int64_t first, int64_t n)
 {
     const SeedJumpEntry *par = seed_jump + seed_jump_level_off(L - 1) + first;
@@ -1163,14 +1275,18 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
         fprintf(stderr, "ERROR! load_index_from_shm called with NULL base\n");
         exit(EXIT_FAILURE);
     }
-    /* The layout is chosen before the attach (set_compact_occ; load_index
-     * sets the segment's when it prefers the staged one), never switched here. */
-    if ((bwa_shm_segment_compact(base) != 0) != cp_compact) {
+    /* The layout is chosen before the attach (set_compact_occ, set_low_memory;
+     * load_index sets the segment's when it prefers the staged one), never
+     * switched here. */
+    const unsigned seg_layout = bwa_shm_segment_layout(base);
+    if (seg_layout != cp_layout_wanted()) {
         fprintf(stderr, "ERROR! load_index_from_shm: the segment holds the %s checkpoint layout "
-                "and this index was set to the %s one (set_compact_occ)\n",
-                cp_compact ? "default" : "compact", cp_compact ? "compact" : "default");
+                "and this index was set to the %s one (set_compact_occ, set_low_memory)\n",
+                bwa_shm_cp_layout_name(seg_layout),
+                bwa_shm_cp_layout_name(cp_layout_wanted()));
         exit(EXIT_FAILURE);
     }
+    const bool seg_tsa = seg_layout == BWA_SHM_CP_LAYOUT_LOWMEM;
     uint64_t off = 0, sz = 0;
 
     if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_SCALARS, &off, &sz) != 0
@@ -1240,15 +1356,59 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
             xassert(cp_base != NULL, "out of memory: checkpoint span bases");
             memcpy(cp_base, base + off, (size_t)sz);
         }
-        /* 32-byte aligned: two records per cache line, as the disk load's. */
+        if (seg_tsa && cp_wide) {
+            fprintf(stderr, "ERROR! shm FMI_CP_LAYOUT: span-relative counts in a low-memory segment\n");
+            exit(EXIT_FAILURE);
+        }
+        /* 32-byte aligned: two records per cache line, as the disk load's; the
+         * low-memory layout holds whole 128-row pairs, each pair a 64-byte line
+         * (cp_pair0). */
+        const int64_t planes_bytes = seg_tsa ? 2 * tsa_pairs_for(reference_seq_len) * (int64_t)sizeof(CP_OCC_PLANES)
+                                             : cp_occ_size_bytes();
+        const uint64_t planes_align = seg_tsa ? 2 * sizeof(CP_OCC_PLANES) : sizeof(CP_OCC_PLANES);
+        /* cp_pair0 masks the absolute address, so the low-memory planes must start on a
+         * 64-byte boundary of memory, not only of the segment */
         if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_CP_PLANES, &off, &sz) != 0
-            || (int64_t)sz != cp_occ_size_bytes() || off % sizeof(CP_OCC_PLANES) != 0) {
+            || (int64_t)sz != planes_bytes || off % planes_align != 0
+            || (uintptr_t)(base + off) % planes_align != 0) {
             fprintf(stderr, "ERROR! shm segment missing, misaligned or mis-sized FMI_CP_PLANES\n");
             exit(EXIT_FAILURE);
         }
         cp_planes = (CP_OCC_PLANES *)(base + off);
     }
 
+    if (seg_tsa) {
+        /* The text-sampled SA in place of the row samples (aliasing the segment). */
+        tsa_n_pairs = tsa_pairs_for(reference_seq_len);
+        /* one marked row per value 0, 16, 32, ... below reference_seq_len */
+        tsa_n = ((reference_seq_len - 1) >> TSA_SHIFT) + 1;
+        if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_TSA_RANK, &off, &sz) != 0
+            || sz != (uint64_t)tsa_n_pairs * sizeof(uint32_t)) {
+            fprintf(stderr, "ERROR! shm segment missing or mis-sized FMI_TSA_RANK\n");
+            exit(EXIT_FAILURE);
+        }
+        tsa_rank_dir = (uint32_t *)(base + off);
+        if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_TSA_VAL, &off, &sz) != 0
+            || sz != (uint64_t)tsa_n * sizeof(uint32_t)) {
+            fprintf(stderr, "ERROR! shm segment missing or mis-sized FMI_TSA_VAL\n");
+            exit(EXIT_FAILURE);
+        }
+        tsa_val = (uint32_t *)(base + off);
+        if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_TSA_META, &off, &sz) != 0 || sz != sizeof tsa_vmin_all) {
+            fprintf(stderr, "ERROR! shm segment missing or mis-sized FMI_TSA_META\n");
+            exit(EXIT_FAILURE);
+        }
+        memcpy(tsa_vmin_all, base + off, sizeof tsa_vmin_all);
+        for (int c = 0; c < 7; c++)
+            if (tsa_vmin_all[c] < 0 || tsa_vmin_all[c] >= reference_seq_len) {
+                fprintf(stderr, "ERROR! shm FMI_TSA_META: a least sampled value is out of bounds\n");
+                exit(EXIT_FAILURE);
+            }
+        tsa_vmin = tsa_vmin_all[sa_compx];
+        tsa_shm = true;
+        tsa_on = true;
+        tsa_check_sentinel();
+    } else {
     if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_SA_MS, &off, &sz) != 0
         || (int64_t)sz != sizes[1] || off % alignof(uint64_t) != 0) {
         fprintf(stderr, "ERROR! shm segment missing, misaligned or mis-sized FMI_SA_MS "
@@ -1263,6 +1423,7 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
         exit(EXIT_FAILURE);
     }
     sa_ls_word = (uint32_t *)(base + off);
+    }
 
     shm_base = base;
     shm_len  = map_len;   /* what the destructor unmaps */
@@ -1270,6 +1431,7 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
 
     fprintf(stderr, "* FMI attached from shm: ref_seq_len=%ld sentinel_index=%ld%s\n",
             (long)reference_seq_len, (long)sentinel_index,
+            seg_tsa ? " (compact checkpoint layout, text-sampled SA)" :
             cp_compact ? " (compact checkpoint layout)" : "");
 }
 
@@ -1452,44 +1614,63 @@ static const char kCpCorruptMsg[] =
 void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
                             bwamem_hugetlb_mode_t huge_pages)
 {
+    /* the setters keep these; a layout state outside them would size or fill the
+     * wrong table */
+    xassert((!cp_pair || cp_compact) && (!tsa_want || cp_pair),
+            "load_index: the paired counts or the text-sampled SA without the compact layout");
     /* Try the staged shm segment first. On hit, both the FMI internals
      * (cp_occ / sa_*) and the BNS+PAC are attached as views into the
      * mapping; the segment lifetime belongs to the shm-loading process.
-     * A segment holds one checkpoint layout (bwa_shm_segment_compact). A
-     * caller that prefers the staged one (main_mem: prefer_staged_layout)
-     * attaches either and takes its layout, through set_compact_occ; any other
-     * attaches only its own layout (bwa_shm_attach declines the other, and
-     * this loads from disk). */
+     * A segment holds one checkpoint layout (bwa_shm_segment_layout: default,
+     * compact or low-memory). A caller that prefers the staged one (main_mem:
+     * prefer_staged_layout) attaches any and takes its layout, through
+     * set_compact_occ and set_low_memory; any other attaches only its own
+     * layout (bwa_shm_attach declines another, and this loads from disk). The
+     * paired counts alone (set_paired_counts, the tsa16 builder, which needs
+     * the row samples) are no staged layout: that load always reads the disk. */
     LoadPhases phases;
     {
         size_t   shm_attach_len = 0, shm_map_len = 0;
-        uint8_t *shm_base_local = bwa_shm_attach(file_name, &shm_attach_len, &shm_map_len,
-                                                 /*need_pac=*/load_pac,
-                                                 cp_prefer_staged ? -1
-                                                 : cp_compact ? (int)BWA_SHM_CP_LAYOUT_COMPACT
-                                                              : (int)BWA_SHM_CP_LAYOUT_DEFAULT);
+        const bool paired_only = cp_pair && !tsa_want;
+        uint8_t *shm_base_local = paired_only ? NULL :
+            bwa_shm_attach(file_name, &shm_attach_len, &shm_map_len,
+                           /*need_pac=*/load_pac,
+                           cp_prefer_staged ? -1 : (int)cp_layout_wanted());
         phases.mark("shm_attach");
         if (shm_base_local != NULL) {
-            const bool seg_compact = bwa_shm_segment_compact(shm_base_local) != 0;
-            if (seg_compact != cp_compact) {
+            const unsigned seg_layout = bwa_shm_segment_layout(shm_base_local);
+            const unsigned want = cp_layout_wanted();
+            if (seg_layout != want) {
                 if (cp_layout_requested)
                     fprintf(stderr, "[W::load_index] the %s checkpoint layout was requested (%s), but the "
                             "index staged in shared memory holds the %s one, which this run uses "
-                            "instead (alignment records are the same in both); to use the %s layout, "
-                            "restage it: `bwa-mem3 shm -d` (drops every staged index), then the "
+                            "instead (alignment records are the same in all three for the same suffix-array "
+                            "sampling: under --compat=bwa-mem2 a denser staged table can change coordinates); "
+                            "to use the %s "
+                            "layout, restage it: `bwa-mem3 shm -d` (drops every staged index), then the "
                             "`bwa-mem3 shm` command that staged it (keeping --meth) %s\n",
-                            cp_compact ? "compact" : "default",
-                            cp_compact ? "--compact-occ or BWA3_COMPACT_OCC=1" : "BWA3_COMPACT_OCC=0",
-                            seg_compact ? "compact" : "default", cp_compact ? "compact" : "default",
-                            cp_compact ? "with --compact-occ added and without -u or --huge-pages "
-                                         "(shm refuses -u with --compact-occ, and a --huge-pages "
-                                         "1 GB stage holds the default layout only)"
-                                       : "without --compact-occ");
+                            bwa_shm_cp_layout_name(want),
+                            want == BWA_SHM_CP_LAYOUT_LOWMEM ? "--low-memory or BWA3_LOW_MEMORY=1"
+                            : want == BWA_SHM_CP_LAYOUT_COMPACT ? "--compact-occ or BWA3_COMPACT_OCC=1"
+                                                                : "BWA3_COMPACT_OCC=0 or BWA3_LOW_MEMORY=0",
+                            bwa_shm_cp_layout_name(seg_layout), bwa_shm_cp_layout_name(want),
+                            want == BWA_SHM_CP_LAYOUT_LOWMEM
+                                ? "with --low-memory in place of any --compact-occ and without -u or "
+                                  "--huge-pages (shm refuses -u with --low-memory, and a --huge-pages "
+                                  "1 GB stage holds the default layout only)"
+                            : want == BWA_SHM_CP_LAYOUT_COMPACT
+                                ? "with --compact-occ in place of any --low-memory and without -u or "
+                                  "--huge-pages (shm refuses -u with --compact-occ, and a --huge-pages "
+                                  "1 GB stage holds the default layout only)"
+                                : "without --compact-occ or --low-memory");
                 else
                     fprintf(stderr, "[M::load_index] the index staged in shared memory holds the "
-                            "%s checkpoint layout%s; using it\n", seg_compact ? "compact" : "default",
-                            seg_compact ? " (staged with `bwa-mem3 shm --compact-occ`)" : "");
-                set_compact_occ(seg_compact);   /* nothing is loaded yet */
+                            "%s checkpoint layout%s; using it\n", bwa_shm_cp_layout_name(seg_layout),
+                            seg_layout == BWA_SHM_CP_LAYOUT_LOWMEM
+                                ? " (staged with `bwa-mem3 shm --low-memory`)"
+                            : seg_layout == BWA_SHM_CP_LAYOUT_COMPACT
+                                ? " (staged with `bwa-mem3 shm --compact-occ`)" : "");
+                set_staged_layout(seg_layout);   /* nothing is loaded yet */
             }
         }
         if (shm_base_local != NULL) {
@@ -1585,6 +1766,7 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     // the tail-detection heuristic is safe). pread doesn't disturb
     // cpstream's buffered read position, so this doesn't affect the
     // sequential reads that follow.
+    int64_t cp_file_size = 0;
     {
         struct stat st;
         /* A failed fstat() must not silently fall back to file_size=0: that
@@ -1601,6 +1783,7 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
         sa_compx_mask = (1LL << sa_compx) - 1;
         if (!fmi_bwt_size_ok("load_index", cp_file_name, (int64_t)st.st_size, reference_seq_len, sa_compx, fileno(cpstream)))
             exit(EXIT_FAILURE);
+        cp_file_size = (int64_t)st.st_size;
     }
     /* Refuse inconsistent lengths before allocating or reading the large arrays.
      * The header peek is shared with the builder; the full BNS parse stays later. */
@@ -1665,12 +1848,41 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
             "FMI index: count[4] != reference_seq_len - 1 (corrupt .bwt.2bit.64?)");
     // The compact layout holds 32-byte CP_OCC_PLANES records (half the file's),
     // converted from the file's records as they are read (below).
-    int64_t cp_occ_bytes = cp_occ_size * (cp_compact ? (int64_t)sizeof(CP_OCC_PLANES) : (int64_t)sizeof(CP_OCC));
+    // A paired allocation holds whole 128-row pairs (cp_pair0): the last pair's
+    // second record, past the file's records when there is an odd number of them,
+    // is zero (the text-sampled SA reads its marks there).
+    int64_t cp_occ_bytes = cp_pair ? ((cp_occ_size + 1) & ~(int64_t)1) * (int64_t)sizeof(CP_OCC_PLANES)
+                         : cp_occ_size * (cp_compact ? (int64_t)sizeof(CP_OCC_PLANES) : (int64_t)sizeof(CP_OCC));
     const CpCompactForm cp_form = cp_compact_form(count);   /* read only when cp_compact */
     if (cp_compact) {
         cp_span_shift = cp_form.span_shift;
         cp_wide = cp_form.wide;
     }
+    if (cp_pair && cp_wide) {
+        /* tsa16 and index --low-memory refuse such an index before loading (tsa_index_ok) */
+        fprintf(stderr, "[E::load_index] --low-memory needs an index where no base occurs 2^32 times "
+                "or more (%s); run without --low-memory (and without BWA3_LOW_MEMORY=1)\n", cp_file_name);
+        exit(EXIT_FAILURE);
+    }
+    #if SA_COMPRESSION
+    /* --low-memory: check <prefix>.tsa16 against the index before the multi-GB reads, so a
+     * missing or stale file fails at once; the checked descriptor is read after the
+     * checkpoints (tsa_load), without opening or checking the file again. */
+    int tsa_fd = -1;
+    int64_t tsa_sent = -1, tsa_marked_n = 0;
+    uint64_t tsa_payload = 0;
+    if (tsa_want) {
+        const char *why = NULL;
+        /* pread_all: an EINTR or a short read is retried, not reported as corruption */
+        xassert(pread_all(fileno(cpstream), &tsa_sent, sizeof tsa_sent,
+                          (off_t)fmi_bwt2bit_layout(reference_seq_len, (int)sa_compx).off_sentinel) &&
+                tsa_sent >= 0 && tsa_sent < reference_seq_len,
+                "FMI index: sentinel_index out of bounds (corrupt .bwt.2bit.64?)");
+        tsa_fd = tsa_open_checked(file_name, fileno(cpstream), cp_file_size, reference_seq_len, tsa_sent,
+                                  &tsa_marked_n, &why, tsa_vmin_all, load_nt, &tsa_payload);
+        if (tsa_fd < 0) tsa_fail("load_index", file_name, why);
+    }
+    #endif
     // A buffer on pre-faulted 1 GB pages needs no page faults while it is
     // filled, so the read is a plain copy out of the page cache and keeps
     // scaling past the default worker cap (index_load_threads): read it, and
@@ -1694,6 +1906,9 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
             assert_not_null(cp_planes, cp_occ_bytes, index_alloc);
             bwamem_madv_hugepage(cp_planes, cp_occ_bytes);
         }
+        /* cp_pair0 finds a record's pair by masking its address to 64 bytes */
+        xassert(!cp_pair || ((uintptr_t)cp_planes & 63) == 0, "load_index: paired checkpoints not 64-byte aligned");
+        if (cp_pair && (cp_occ_size & 1)) memset(&cp_planes[cp_occ_size], 0, sizeof(CP_OCC_PLANES));
         // Each worker reads its own range of the file's records and converts
         // it, so the 64-byte records are never all resident and no thread
         // waits on another between read and convert.
@@ -1728,6 +1943,22 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     {
         count[ii] = count[ii] + 1;
     }
+    // The text-sampled SA (--low-memory, set_low_memory): its samples replace the row
+    // samples, which are then neither allocated nor read. It needs sentinel_index
+    // first (the file checks it), so that is read out of order here.
+    bool tsa_loaded = false;
+    #if SA_COMPRESSION
+    if (tsa_want) {
+        const off_t sent_off = (off_t)fmi_bwt2bit_layout(reference_seq_len, (int)sa_compx).off_sentinel;
+        sentinel_index = tsa_sent;
+        tsa_load(tsa_fd, tsa_marked_n, tsa_payload, load_nt);
+        tsa_loaded = true;
+        index_alloc += tsa_n * (int64_t)sizeof(uint32_t) + tsa_n_pairs * (int64_t)sizeof(uint32_t);
+        xassert(fseeko(cpstream, sent_off, SEEK_SET) == 0, "fseeko failed during index load");
+        phases.mark("tsa");
+    }
+    #endif
+    if (!tsa_loaded) {
     // Suffix-array sample arrays: one entry per sampled row (every row when
     // the SA is not compressed).
     #if SA_COMPRESSION
@@ -1764,6 +1995,7 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     phases.mark("sa_hi_read_pack");
     fmi_pread_from_stream(cpstream, cp_file_name, sa_ls_word, (size_t)sa_ls_bytes, load_nt);
     phases.mark("sa_ls");
+    }   /* !tsa_loaded */
 
     sentinel_index = -1;
     #if SA_COMPRESSION
@@ -1831,7 +2063,7 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     fprintf(stderr, "* Done reading Index!!\n");
 }
 
-template <bool PL>
+template <int PL>
 void FMI_search::getSMEMsOnePosOneThread_t(uint8_t *enc_qdb,
                                          int32_t *query_pos_array,
                                          int32_t *min_intv_array,
@@ -2322,7 +2554,7 @@ struct FMI_search::BatchSlot {
     uint64_t s1_tag;
 };
 
-template <bool PL>
+template <int PL>
 void FMI_search::ls_prefetch_cp_occ(const BatchSlot *s)
 {
 #ifdef ENABLE_PREFETCH
@@ -2517,7 +2749,7 @@ void FMI_search::ls_bsd_resolve(BatchSlot *s, const uint8_t *enc_qdb, int32_t p)
 // s < min_intv), transitions phase to PH_BWD_INIT. When s1_text is set and the
 // step leaves a unique match (s == 1) with at least LS_S1_MIN_REST read bases
 // to go, transitions to PH_S1_LF instead (ls_s1_lf_step, ls_s1_compare).
-template <bool PL>
+template <int PL>
 void FMI_search::ls_advance_forward_step(BatchSlot *s, const uint8_t *enc_qdb,
                                          bool s1_text)
 {
@@ -2591,10 +2823,17 @@ void FMI_search::ls_advance_forward_step(BatchSlot *s, const uint8_t *enc_qdb,
 
 // Prefetch what the next call_one_step on row p reads: the SA sample lines
 // for a sampled row, else the row's checkpoint block. A hint only.
-template <bool PL>
+template <int PL>
 inline void FMI_search::ls_prefetch_sa_row(int64_t p) const
 {
 #ifdef ENABLE_PREFETCH
+    if (pl_pair(PL) && tsa_on) {
+        /* whether p is marked is in its checkpoint line; its rank, if it is, starts
+         * in the rank directory */
+        _mm_prefetch(cp_line<PL>(p), _MM_HINT_T0);
+        _mm_prefetch((const char *)&tsa_rank_dir[p >> CP_PAIR_SHIFT], _MM_HINT_T0);
+        return;
+    }
     uintptr_t m = (uintptr_t)0 - (uintptr_t)((p & sa_compx_mask) == 0);
     BWA_OPAQUE(m);
     const uintptr_t cp = (uintptr_t)cp_line<PL>(p);
@@ -2807,7 +3046,7 @@ inline void FMI_search::ls_s1_tag_prev(BatchSlot *s)
 // position. call_one_step is the SA resolver's own step, with the exact
 // sentinel offset (drop_sentinel_offset 0) under every --compat, since the
 // position here locates text, not a reported coordinate.
-template <bool PL, bool MT>
+template <int PL, bool MT>
 void FMI_search::ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac)
 {
     int64_t v;
@@ -2914,7 +3153,7 @@ void FMI_search::ls_s1_compare(BatchSlot *s, const uint8_t *enc_qdb,
 // exit (phase 2's min_intv = s + 1 included) and the unique-match hand-off to
 // PH_S1_LF can end the run early. Otherwise the slot steps on from depth
 // jdp + 1 with the same prefetch as a forward step.
-template <bool PL>
+template <int PL>
 void FMI_search::ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
                                           bool s1_text)
 {
@@ -2985,7 +3224,7 @@ void FMI_search::ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
 // start position at read base 0, where the backward outer loop cannot run, so
 // the final prev[0] emit runs here. An N just left of the start position also
 // ends the walk on its first backward visit; that visit runs the emit.
-template <bool PL>
+template <int PL>
 void FMI_search::ls_prepare_backward(BatchSlot *s, int32_t minSeedLen)
 {
     static_assert(sizeof(void *) != 8 || sizeof(BatchSlot) == 168,
@@ -3040,14 +3279,15 @@ void FMI_search::ls_prepare_backward(BatchSlot *s, int32_t minSeedLen)
 // j < 0 after decrement, or non-ACGT at j), runs the scalar's final
 // prev[0] emit and transitions to PH_DONE.
 /* ls_advance_backward_step's numPrev == 1 step on the compact layout, for query base a
- * (backwardExt_konly_rt: no per-base dispatch). Returns numCurr (0 or 1); the caller updates
- * numPrev/j. */
+ * (backwardExt_konly_rt: no per-base dispatch) and count form P (the paired counts of
+ * --low-memory). Returns numCurr (0 or 1); the caller updates numPrev/j. */
+template <bool P>
 __attribute__((always_inline)) inline
 int32_t FMI_search::ls_backward_one(BatchSlot *s, int a, int32_t minSeedLen)
 {
     const CpView cpv = cp_view();
     SmemIntv smem = s->prev[0];
-    SmemIntv newSmem = backwardExt_konly_rt(cpv, count[a], smem, a);
+    SmemIntv newSmem = backwardExt_konly_rt<P>(cpv, count[a], smem, a);
     newSmem.m = s->j;
     if (newSmem.s < s->min_intv) {
         if ((smem.n - smem.m + 1) >= minSeedLen) {
@@ -3071,7 +3311,7 @@ int32_t FMI_search::ls_backward_one(BatchSlot *s, int a, int32_t minSeedLen)
  * prev[] store (the SMEM stores may alias them as far as it can tell). prev[]
  * and match_buf[] are driver-owned buffers that overlap neither the slot nor
  * the index, so this is byte-identical. Returns numCurr. */
-template <int A, bool WIDE>
+template <int A, int W>
 int32_t FMI_search::ls_backward_general(BatchSlot *s, SmemIntv *prev, int32_t numPrev, int32_t min_intv,
                                         int32_t j, int32_t minSeedLen, int64_t count_a, int a)
 {
@@ -3082,7 +3322,7 @@ int32_t FMI_search::ls_backward_general(BatchSlot *s, SmemIntv *prev, int32_t nu
     int p;
     for (p = 0; p < numPrev; p++) {
         SmemIntv smem = prev[p];
-        SmemIntv newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, smem, a);
+        SmemIntv newSmem = backwardExt_konly_ab<A, W>(cpv, count_a, smem, a);
         newSmem.m = j;
         if ((newSmem.s < min_intv) && ((smem.n - smem.m + 1) >= minSeedLen)) {
             s->cur_j = j;
@@ -3109,7 +3349,7 @@ int32_t FMI_search::ls_backward_general(BatchSlot *s, SmemIntv *prev, int32_t nu
         SmemIntv *w = prev + 1;
         if (w == r) {
             for (; r < end; r++) {
-                const SmemIntv newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, *r, a);
+                const SmemIntv newSmem = backwardExt_konly_ab<A, W>(cpv, count_a, *r, a);
                 if (newSmem.s == curr_s) break;
                 curr_s = newSmem.s;
                 r->k = newSmem.k;
@@ -3124,7 +3364,7 @@ int32_t FMI_search::ls_backward_general(BatchSlot *s, SmemIntv *prev, int32_t nu
             r += (r < end);
         }
         for (; r < end; r++) {
-            SmemIntv newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, *r, a);
+            SmemIntv newSmem = backwardExt_konly_ab<A, W>(cpv, count_a, *r, a);
             if (newSmem.s != curr_s) {
                 curr_s = newSmem.s;
                 newSmem.m = j;
@@ -3139,7 +3379,7 @@ int32_t FMI_search::ls_backward_general(BatchSlot *s, SmemIntv *prev, int32_t nu
     }
     for (; p < numPrev; p++) {
         SmemIntv smem = prev[p];
-        SmemIntv newSmem = backwardExt_konly_ab<A, WIDE>(cpv, count_a, smem, a);
+        SmemIntv newSmem = backwardExt_konly_ab<A, W>(cpv, count_a, smem, a);
         newSmem.m = j;
         if ((newSmem.s >= min_intv) && (newSmem.s != curr_s)) {
             curr_s = newSmem.s;
@@ -3153,7 +3393,7 @@ int32_t FMI_search::ls_backward_general(BatchSlot *s, SmemIntv *prev, int32_t nu
     return numCurr;
 }
 
-template <bool PL>
+template <int PL>
 void FMI_search::ls_advance_backward_step(BatchSlot *s,
                                           const uint8_t *enc_qdb,
                                           int32_t minSeedLen)
@@ -3173,7 +3413,7 @@ void FMI_search::ls_advance_backward_step(BatchSlot *s,
              * picks a step for the count layout and the base (on arm64, one
              * for A and one for any other base). */
             if (s->numPrev == 1) {
-                numCurr = ls_backward_one(s, a, minSeedLen);
+                numCurr = ls_backward_one<pl_pair(PL)>(s, a, minSeedLen);
                 s->numPrev = numCurr;
                 s->j--;
                 if (numCurr == 0 || s->j < 0 || enc_qdb[s->offset + s->j] > 3) goto DONE;
@@ -3184,9 +3424,9 @@ void FMI_search::ls_advance_backward_step(BatchSlot *s,
             const int32_t min_intv = s->min_intv;
             const int32_t j = s->j;
             const int64_t count_a = count[a];
-            numCurr = cp_step_dispatch<int32_t>(cp_wide, a,
-                                                LsBackwardGeneral{this, s, prev, numPrev, min_intv, j, minSeedLen,
-                                                                  count_a});
+            numCurr = cp_step_dispatch<int32_t, pl_pair(PL)>(cp_wide, a,
+                                                             LsBackwardGeneral{this, s, prev, numPrev, min_intv,
+                                                                               j, minSeedLen, count_a});
             s->numPrev = numCurr;
             s->j = j - 1;
             if (numCurr == 0 || j == 0 || enc_qdb[s->offset + j - 1] > 3) goto DONE;
@@ -3380,7 +3620,7 @@ struct LockstepBwtSeedCache {
 // The calling thread's lockstep bwtSeed cache for checkpoint layout PL, shared
 // by the forward and right-to-left drivers (both BWD instantiations), so a
 // thread that runs both keeps one match buffer per layout, not two.
-template <bool PL>
+template <int PL>
 static LockstepBwtSeedCache &lockstep_bwtseed_cache()
 {
     static thread_local LockstepBwtSeedCache cache;
@@ -3445,7 +3685,7 @@ static inline int32_t bwtseed_x_end(int32_t readlength, int32_t minSeedLen)
 // NOT smem.k. Prefetching smem.k (the un-swapped field) targets the wrong lines,
 // so every continuation-step prefetch was a no-op and each step paid full cp_occ
 // latency. smem.s is unchanged by the k<->l swap.
-template <bool PL>
+template <int PL>
 void FMI_search::bsd_prefetch_cp_occ(const BwtSeedSlot *s)
 {
 #ifdef ENABLE_PREFETCH
@@ -3596,7 +3836,7 @@ void FMI_search::bsd_init_slot(BwtSeedSlot *s,
 // to do (retired, or a jump planned for the next visit) and false when the
 // walk's first inner-j step may run; its blocks are hinted then, as
 // bsd_init_slot's caller does.
-template <bool PL, bool BWD>
+template <int PL, bool BWD>
 bool FMI_search::bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
                                 const SeedJumpEntry *jlev, int32_t jd)
 {
@@ -3623,7 +3863,7 @@ bool FMI_search::bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
 }
 
 // The cp_occ lines of the k-only backward step from smem: rows k and k + s.
-template <bool PL>
+template <int PL>
 void FMI_search::bsd_prefetch_cp_occ_k(const BwtSeedSlot *s)
 {
 #ifdef ENABLE_PREFETCH
@@ -3657,7 +3897,7 @@ void FMI_search::bsd_prefetch_cp_occ_k(const BwtSeedSlot *s)
 //       } else { break; }
 //   }
 //   x = next_x;
-template <bool PL, bool BWD>
+template <int PL, bool BWD>
 void FMI_search::bsd_advance_step(BwtSeedSlot *s,
                                   const uint8_t *enc_qdb,
                                   int32_t minSeedLen,
@@ -3875,7 +4115,7 @@ void FMI_search::getSMEMsAllPosOneThread(uint8_t *enc_qdb,
     _mm_free(query_pos_array);
 }
 
-template <bool PL, bool MT>
+template <int PL, bool MT>
 void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
                                                    int32_t *query_pos_array,
                                                    int32_t *min_intv_array,
@@ -4096,7 +4336,7 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
      * LockstepSmemCache's destructor at thread exit. */
 }
 
-template <bool PL>
+template <int PL>
 int64_t FMI_search::bwtSeedStrategyAllPosOneThread_t(uint8_t *enc_qdb,
                                                    int32_t *max_intv_array,
                                                    int32_t numReads,
@@ -4194,7 +4434,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_t(uint8_t *enc_qdb,
 // rationale. Prefetch model: same-slot T0 only, at the end of each step
 // (bsd_advance_step) and at slot init; as in the SMEM driver, there is no
 // cross-slot T1 lookahead (see the stepping pass below).
-template <bool PL, bool BWD>
+template <int PL, bool BWD>
 int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb,
                                                             int32_t *max_intv_array,
                                                             int32_t numReads,
@@ -4599,6 +4839,7 @@ __attribute__((always_inline)) inline int64_t FMI_search::sa_sample_value(int64_
  * base; the planes store it as an A, so it is tested by index, before its block is read, on a
  * branch that is nearly never taken), else sp <- LF(sp). The base at sp is two plane bits: no
  * branch on it (the bases are near uniform, so a branch would mispredict on most LF steps). */
+template <bool P>
 __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_planes(int64_t &sp) const
 {
     if (sp == sentinel_index) return false;
@@ -4608,7 +4849,7 @@ __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_planes(int64_t
     const int y = CP_MASK - (int)(sp & CP_MASK);
     const uint64_t hb = (blk.hi >> y) & 1, lb = (blk.lo >> y) & 1;
     const int b = (int)(hb << 1 | lb);
-    int64_t occ = (int64_t)blk.cp_count[b] + cp_rows(blk, sp, hb - 1, lb - 1);
+    int64_t occ = (int64_t)cp_cnt<P>(blk).cp_count[b] + cp_rows<P>(blk, sp, hb - 1, lb - 1);
     if (__builtin_expect(cp_wide, 0)) occ += cp_base[sp >> cp_span_shift][b];
     if (__builtin_expect((uint64_t)(sp - cp_sent_after) < cp_sent_len, 0)) occ -= (int64_t)(b == 0);
     sp = count[b] + occ;
@@ -4617,10 +4858,10 @@ __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_planes(int64_t
 
 /* get_sa_entry_compressed's LF step: false at the sentinel row, else sp <- LF(sp). The default
  * layout finds the base plane by plane; its sentinel row sets no plane. */
-template <bool PL>
+template <int PL>
 __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_walk(int64_t &sp) const
 {
-    if (PL) return sa_lf_step_planes(sp);
+    if (PL) return sa_lf_step_planes<pl_pair(PL)>(sp);
     int64_t occ_id_pp_ = sp >> CP_SHIFT;
     int64_t y_pp_ = CP_BLOCK_SIZE - (sp & CP_MASK) - 1;
     const uint64_t *one_hot_bwt_str = cp_occ[occ_id_pp_].one_hot_bwt_str;
@@ -4647,9 +4888,10 @@ __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_walk(int64_t &
 
 /* Walk LF from pos to the nearest sampled row: its SA value plus the steps walked, or the steps
  * walked when the walk reaches the sentinel row (SA value 0). */
-template <bool PL>
+template <int PL>
 __attribute__((always_inline)) inline int64_t FMI_search::get_sa_entry_walk(int64_t pos)
 {
+    if (pl_pair(PL) && tsa_on) return tsa_get_sa(pos);
     if ((pos & sa_compx_mask) == 0) return sa_sample_value(pos);
     int64_t offset = 0;
     int64_t sp = pos;
@@ -4666,14 +4908,21 @@ __attribute__((always_inline)) inline int64_t FMI_search::get_sa_entry_walk(int6
 int64_t FMI_search::get_sa_entry_compressed_file(int64_t pos, int tid)
 {
     (void)tid;
-    return get_sa_entry_walk<false>(pos);
+    return get_sa_entry_walk<0>(pos);
 }
 
 /* The compact layout's walk (get_sa_entry_compressed_file's contract). */
 int64_t FMI_search::get_sa_entry_compressed_planes(int64_t pos, int tid)
 {
     (void)tid;
-    return get_sa_entry_walk<true>(pos);
+    return get_sa_entry_walk<1>(pos);
+}
+
+/* The paired compact layout's walk (--low-memory; the text-sampled SA when it is on). */
+int64_t FMI_search::get_sa_entry_compressed_paired(int64_t pos, int tid)
+{
+    (void)tid;
+    return get_sa_entry_walk<2>(pos);
 }
 
 /* get_sa_entry_compressed on this object's checkpoint layout: the compact
@@ -4681,10 +4930,11 @@ int64_t FMI_search::get_sa_entry_compressed_planes(int64_t pos, int tid)
  * the default layout's by its empty one-hot planes. */
 int64_t FMI_search::get_sa_entry_compressed(int64_t pos, int tid)
 {
-    return cp_compact ? get_sa_entry_compressed_planes(pos, tid) : get_sa_entry_compressed_file(pos, tid);
+    return cp_compact ? (cp_pair ? get_sa_entry_compressed_paired(pos, tid) : get_sa_entry_compressed_planes(pos, tid))
+                      : get_sa_entry_compressed_file(pos, tid);
 }
 
-template <bool PL>
+template <int PL>
 void FMI_search::get_sa_entries_t(SMEM *smemArray, int64_t *coordArray, int32_t *coordCountArray, uint32_t count, int32_t max_occ, int tid)
 {
     
@@ -4713,10 +4963,10 @@ void FMI_search::get_sa_entries_t(SMEM *smemArray, int64_t *coordArray, int32_t 
 /* The LF step of call_one_step and of get_sa_entries_prefetch's lanes: false at the sentinel
  * row, else sp <- LF(sp). The default layout's is branch-free on the base (below), unlike the
  * walk's plane-at-a-time test. */
-template <bool PL>
+template <int PL>
 __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_one(int64_t &sp) const
 {
-    if (PL) return sa_lf_step_planes(sp);
+    if (PL) return sa_lf_step_planes<pl_pair(PL)>(sp);
     int64_t occ_id_pp_ = sp >> CP_SHIFT;
     int64_t y_pp_ = CP_BLOCK_SIZE - (sp & CP_MASK) - 1;
     const uint64_t *one_hot_bwt_str = cp_occ[occ_id_pp_].one_hot_bwt_str;
@@ -4772,11 +5022,26 @@ __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_one(int64_t &s
  * sa_entry = 0 there, dropping the walk and reporting positions within the first `offset` bases
  * of the concatenated reference up to `offset` bases too far left; that is kept only for
  * --compat=bwa-mem2 (drop_sentinel_offset), whose contract is to reproduce bwa-mem2's records. */
-template <bool PL>
+template <int PL>
 __attribute__((always_inline)) inline int64_t FMI_search::call_one_step_walk(int64_t pos, int64_t &sa_entry,
                                                                             int64_t &offset,
                                                                             int drop_sentinel_offset)
 {
+    if (pl_pair(PL) && tsa_on) {
+        /* The text-sampled walk: a marked row ends it (its rank directory line was
+         * prefetched with its checkpoint line, ls_prefetch_sa_row), the sentinel row
+         * among them; any other row takes one LF step. drop_sentinel_offset
+         * (--compat=bwa-mem2) reports 0 where the row-sampled walk would reach the
+         * sentinel row, by tsa_resolve_batch_t's rule: a value below tsa_vmin. */
+        if (tsa_marked(pos)) {
+            const int64_t v = tsa_value(tsa_rank(pos)) + offset;
+            sa_entry = (drop_sentinel_offset && v < tsa_vmin) ? 0 : v;
+            return 1;
+        }
+        sa_entry = tsa_lf(pos);
+        offset++;
+        return 0;
+    }
     if ((pos & sa_compx_mask) == 0) {
         // A sampled row: either freshly staged (offset 0) or reached by an LF
         // step on this lane's previous visit (offset = steps walked), whose
@@ -4802,21 +5067,988 @@ __attribute__((always_inline)) inline int64_t FMI_search::call_one_step_walk(int
 int64_t FMI_search::call_one_step_file(int64_t pos, int64_t &sa_entry, int64_t &offset,
                                   int drop_sentinel_offset)
 {
-    return call_one_step_walk<false>(pos, sa_entry, offset, drop_sentinel_offset);
+    return call_one_step_walk<0>(pos, sa_entry, offset, drop_sentinel_offset);
 }
 
 /* The compact layout's step (call_one_step_file's contract). */
 int64_t FMI_search::call_one_step_planes(int64_t pos, int64_t &sa_entry, int64_t &offset,
                                   int drop_sentinel_offset)
 {
-    return call_one_step_walk<true>(pos, sa_entry, offset, drop_sentinel_offset);
+    return call_one_step_walk<1>(pos, sa_entry, offset, drop_sentinel_offset);
+}
+
+/* The paired compact layout's step (--low-memory). */
+int64_t FMI_search::call_one_step_paired(int64_t pos, int64_t &sa_entry, int64_t &offset,
+                                         int drop_sentinel_offset)
+{
+    return call_one_step_walk<2>(pos, sa_entry, offset, drop_sentinel_offset);
 }
 
 int64_t FMI_search::call_one_step(int64_t pos, int64_t &sa_entry, int64_t &offset,
                                   int drop_sentinel_offset)
 {
+    if (cp_compact && cp_pair) return call_one_step_paired(pos, sa_entry, offset, drop_sentinel_offset);
     return cp_compact ? call_one_step_planes(pos, sa_entry, offset, drop_sentinel_offset)
                       : call_one_step_file(pos, sa_entry, offset, drop_sentinel_offset);
+}
+
+
+/* ---- The text-sampled suffix array (--low-memory; FMI_search.h, set_low_memory) ----
+ *
+ * `<prefix>.tsa16`: a 128-byte header, then the mark words, two per 128-row pair
+ * (tsa_n_pairs * 2 words, the pairs' second records' cp_count in memory), then
+ * tsa_n u32 values (SA / 16 of each marked row, in row order). All little-endian.
+ * The rank directory is not stored: it is one pass over the marks at load.
+ *
+ * The header binds the file to its index. The values are text positions, so the
+ * binding must cover the text: besides the row count, the sentinel row and a
+ * fingerprint of 4096 checkpoint records (which only samples the BWT), it holds a
+ * 64-bit hash of the whole `<prefix>.pac`, the text the suffix array indexes (the
+ * BWT and every SA value follow from it). Two references whose BWTs have the same
+ * shape but whose texts differ, e.g. the same contigs in another order, are told
+ * apart by the .pac hash; re-sa, which rewrites only the row samples, keeps both.
+ * The header also holds a 64-bit hash of the payload (the mark words, the values and
+ * the header's seven per-stride least sampled values, tsa_payload_hash), checked once
+ * they are read, so a corrupted value, mark or --compat=bwa-mem2 threshold that still
+ * looks plausible fails the load instead of moving a read. Earlier versions (1: no
+ * .pac hash, 2: no payload hash, 3: a payload hash without the thresholds) are
+ * refused as unsupported. */
+namespace {
+const char     TSA_MAGIC[8]   = {'B', 'W', 'A', '3', 'T', 'S', 'A', '\0'};
+const uint32_t TSA_VERSION    = 4;
+const int64_t  TSA_HDR_BYTES  = 128;
+struct TsaHeader {
+    char     magic[8];
+    uint32_t version;
+    uint32_t shift;          /* TSA_SHIFT */
+    int64_t  ref_seq_len;
+    int64_t  sentinel_index;
+    int64_t  n_marked;
+    int64_t  n_words;        /* mark words: 2 per 128-row pair */
+    uint64_t fingerprint;    /* tsa_fingerprint of the .bwt.2bit.64 */
+    uint64_t pac_hash;       /* tsa_pac_hash of <prefix>.pac */
+    /* vmin[c]: the least SA value of a row r with r % 2^c == 0, for the row-sample
+     * strides c = 0..6 (FMI_search::tsa_vmin) */
+    int64_t  vmin[7];
+    uint64_t payload_hash;   /* tsa_payload_hash of the marks, the values and vmin */
+};
+static_assert(sizeof(TsaHeader) == TSA_HDR_BYTES, "TsaHeader is 128 bytes");
+
+/* The rows a text-sampled index can hold: a value SA / 16 and a rank must fit a u32. */
+const int64_t TSA_MAX_ROWS = (int64_t)1 << 36;
+
+/* Run fn(chunk) for chunk in [0, n_chunks) on up to nthreads threads, chunks handed
+ * out in order by an atomic counter. A thread that cannot be spawned (a thread
+ * limit, or no memory for it or its slot in the list) is not retried: the threads
+ * that did start, and this one, take its chunks. So it throws only what fn throws. */
+template <class F>
+void tsa_parallel(int nthreads, int64_t n_chunks, const F &fn)
+{
+    std::atomic<int64_t> next{0};
+    auto work = [&]() {
+        for (int64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < n_chunks; ) fn(c);
+    };
+    const int T = (int)std::max<int64_t>(1, std::min<int64_t>(nthreads, n_chunks));
+    std::vector<std::thread> th;
+    for (int t = 1; t < T; t++) {
+        try {
+            th.emplace_back(work);
+        } catch (const std::system_error &) {
+            break;
+        } catch (const std::bad_alloc &) {
+            break;
+        }
+    }
+    work();
+    for (std::thread &t : th) t.join();
+}
+
+/* One mixing step (the fmix64 multiplier) of the file hashes below. */
+uint64_t tsa_mix(uint64_t h, uint64_t x)
+{
+    h = (h ^ x) * 0xff51afd7ed558ccdull;
+    return h ^ (h >> 33);
+}
+
+/* A 64-bit hash of a buffer (its length included) or of the whole of a file, in
+ * TSA_HASH_CHUNK pieces on up to nthreads threads: each piece is hashed in four
+ * interleaved lanes and the piece hashes are combined in order, so the value does not
+ * depend on the thread count, and the buffer and file forms agree for the same bytes.
+ * Never 0, the failure value: returned when the piece list cannot be allocated. */
+const int64_t TSA_HASH_CHUNK = (int64_t)4 << 20;
+uint64_t tsa_hash_piece(const uint8_t *p, int64_t len, int64_t ci)
+{
+    uint64_t l[4] = {0x243f6a8885a308d3ull ^ (uint64_t)ci, 0x13198a2e03707344ull,
+                     0xa4093822299f31d0ull, 0x082efa98ec4e6c89ull};
+    const int64_t nw = len / 8;
+    int64_t k = 0;
+    for (; k + 4 <= nw; k += 4)
+        for (int q = 0; q < 4; q++) {
+            uint64_t w;
+            memcpy(&w, p + 8 * (k + q), 8);
+            l[q] = tsa_mix(l[q], w);
+        }
+    for (; k < nw; k++) {
+        uint64_t w;
+        memcpy(&w, p + 8 * k, 8);
+        l[0] = tsa_mix(l[0], w);
+    }
+    if (len % 8) {   /* a short last word, zero-padded */
+        uint64_t w = 0;
+        memcpy(&w, p + 8 * nw, (size_t)(len % 8));
+        l[0] = tsa_mix(l[0], w);
+    }
+    return tsa_mix(tsa_mix(tsa_mix(l[0], l[1]), l[2]), l[3]);
+}
+/* The piece list of a hash of n_chunks pieces, zeroed; false (part left empty) when
+ * it cannot be allocated, so the hashes below return their failure value, 0, rather
+ * than throw to a caller that must get a value back to roll back or report. */
+bool tsa_hash_parts(std::vector<uint64_t> &part, int64_t n_chunks)
+{
+    try {
+        part.assign((size_t)n_chunks, 0);
+        return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+uint64_t tsa_hash_combine(const std::vector<uint64_t> &part, int64_t size)
+{
+    uint64_t h = tsa_mix(0x9e3779b97f4a7c15ull, (uint64_t)size);
+    for (uint64_t p : part) h = tsa_mix(h, p);
+    return h | 1;
+}
+uint64_t tsa_hash_buf(const void *buf, int64_t size, int nthreads)
+{
+    const int64_t n_chunks = (size + TSA_HASH_CHUNK - 1) / TSA_HASH_CHUNK;
+    std::vector<uint64_t> part;
+    if (!tsa_hash_parts(part, n_chunks)) return 0;
+    tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+        const int64_t off = ci * TSA_HASH_CHUNK;
+        part[(size_t)ci] = tsa_hash_piece((const uint8_t *)buf + off, std::min(TSA_HASH_CHUNK, size - off), ci);
+    });
+    return tsa_hash_combine(part, size);
+}
+
+/* tsa_hash_buf of the whole of `<prefix>.pac` (the text the suffix array indexes),
+ * read piece by piece; 0 when the file cannot be read, or with errno ENOMEM when a
+ * buffer cannot be allocated. */
+uint64_t tsa_pac_hash(const char *prefix, int nthreads)
+{
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s.pac", prefix) >= (int)sizeof(path)) return 0;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return 0; }
+    const int64_t size = (int64_t)st.st_size;
+    const int64_t n_chunks = (size + TSA_HASH_CHUNK - 1) / TSA_HASH_CHUNK;
+    std::vector<uint64_t> part;
+    if (!tsa_hash_parts(part, n_chunks)) {
+        close(fd);
+        errno = ENOMEM;
+        return 0;
+    }
+    std::atomic<int> bad{0};   /* 1: a read failed; 2: out of memory */
+    tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+        const int64_t off = ci * TSA_HASH_CHUNK, len = std::min(TSA_HASH_CHUNK, size - off);
+        std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t)len]);   /* not zeroed: read whole */
+        if (!buf) { bad = 2; return; }
+        if (!pread_all(fd, buf.get(), (size_t)len, (off_t)off)) { bad = 1; return; }
+        part[(size_t)ci] = tsa_hash_piece(buf.get(), len, ci);
+    });
+    close(fd);
+    if (bad) {
+        if (bad == 2) errno = ENOMEM;
+        return 0;
+    }
+    return tsa_hash_combine(part, size);
+}
+
+/* The payload hash: tsa_hash_buf of the mark words as the file stores them (two per
+ * pair, in pair order, gathered from the pairs' second records piece by piece) mixed
+ * with tsa_hash_buf of the values and then with the seven per-stride least sampled
+ * values (the header's vmin, which choose --compat=bwa-mem2's zero-or-coordinate
+ * branch). Computed from memory by the writer and by every reader once the file is
+ * read. Never 0 (as tsa_hash_buf), but 0 when a piece list or a worker's piece
+ * buffer cannot be allocated: it returns rather than throw, which would end the
+ * process before the shm stager could roll its segment back. */
+uint64_t tsa_payload_hash(const CP_OCC_PLANES *planes, int64_t n_pairs, const uint32_t *val, int64_t n_marked,
+                          const int64_t vmin[7], int nthreads)
+{
+    const int64_t mbytes = n_pairs * 16, per = TSA_HASH_CHUNK / 16;   /* pairs per piece */
+    const int64_t n_chunks = (mbytes + TSA_HASH_CHUNK - 1) / TSA_HASH_CHUNK;
+    std::vector<uint64_t> part;
+    if (!tsa_hash_parts(part, n_chunks)) return 0;
+    std::atomic<bool> oom{false};
+    tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+        const int64_t p0 = ci * per, np = std::min(per, n_pairs - p0);
+        std::unique_ptr<uint8_t[]> words(new (std::nothrow) uint8_t[(size_t)(np * 16)]);   /* filled whole */
+        if (!words) { oom = true; return; }
+        for (int64_t i = 0; i < np; i++) memcpy(&words[(size_t)(16 * i)], planes[2 * (p0 + i) + 1].cp_count, 16);
+        part[(size_t)ci] = tsa_hash_piece(words.get(), np * 16, ci);
+    });
+    if (oom) return 0;
+    const uint64_t hm = tsa_hash_combine(part, mbytes);
+    const uint64_t hv = tsa_hash_buf(val, n_marked * (int64_t)sizeof(uint32_t), nthreads);
+    if (hv == 0) return 0;
+    uint64_t h = tsa_mix(hm, hv);
+    for (int c = 0; c < 7; c++) h = tsa_mix(h, (uint64_t)vmin[c]);
+    return h | 1;
+}
+
+/* Whether every value val[0 .. n_marked) is below n_marked: the marked rows are the
+ * rows of SA values 0, 16, 32, ..., so the values (SA / 16) are 0 .. n_marked - 1. */
+bool tsa_values_in_range(const uint32_t *val, int64_t n_marked, int nthreads)
+{
+    const int64_t VCH = (int64_t)1 << 22;
+    std::atomic<bool> out_of_range{false};
+    tsa_parallel(nthreads, (n_marked + VCH - 1) / VCH, [&](int64_t ci) {
+        const int64_t lo = ci * VCH, hi = std::min(n_marked, lo + VCH);
+        uint32_t mx = 0;
+        for (int64_t k = lo; k < hi; k++) mx = std::max(mx, val[k]);
+        if ((int64_t)mx >= n_marked) out_of_range.store(true, std::memory_order_relaxed);
+    });
+    return !out_of_range.load();
+}
+
+/* Whether val[0 .. n) is a permutation of [0, n): every value below n and none twice,
+ * marked in a bitmap of n bits (atomic OR, so a value seen by two threads is caught).
+ * 1 yes, 0 no, -1 when the bitmap cannot be allocated. */
+int tsa_values_permutation(const uint32_t *val, int64_t n, int nthreads)
+{
+    if (!tsa_values_in_range(val, n, nthreads)) return 0;
+    const size_t n_words = (size_t)((n + 63) >> 6);
+    std::unique_ptr<uint64_t[]> seen(new (std::nothrow) uint64_t[std::max<size_t>(n_words, 1)]());
+    if (!seen) return -1;
+    const int64_t VCH = (int64_t)1 << 22;
+    std::atomic<bool> dup{false};
+    tsa_parallel(nthreads, (n + VCH - 1) / VCH, [&](int64_t ci) {
+        const int64_t lo = ci * VCH, hi = std::min(n, lo + VCH);
+        for (int64_t k = lo; k < hi && !dup.load(std::memory_order_relaxed); k++) {
+            const uint64_t bit = (uint64_t)1 << (val[k] & 63);
+            if (__atomic_fetch_or(&seen[val[k] >> 6], bit, __ATOMIC_RELAXED) & bit)
+                dup.store(true, std::memory_order_relaxed);
+        }
+    });
+    return dup.load() ? 0 : 1;
+}
+
+/* The index's ref_seq_len and raw count[5] from the head of its .bwt.2bit.64. */
+bool tsa_read_cp_header(const char *prefix, int64_t *ref_seq_len, int64_t raw_count[5])
+{
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s%s", prefix, CP_FILENAME_SUFFIX) >= (int)sizeof(path)) return false;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    int64_t h[6];
+    const bool ok = pread_all(fd, h, sizeof h, 0);
+    close(fd);
+    if (!ok) return false;
+    *ref_seq_len = h[0];
+    memcpy(raw_count, h + 1, sizeof(int64_t) * 5);
+    return true;
+}
+}  // namespace
+
+bool FMI_search::tsa_path(char *out, size_t n, const char *prefix)
+{
+    const int w = snprintf(out, n, "%s" TSA_FILENAME_SUFFIX, prefix);
+    return w > 0 && (size_t)w < n;
+}
+
+int FMI_search::tsa_index_ok(const char *prefix, const char **why)
+{
+    int64_t len = 0, raw[5];
+    if (!tsa_read_cp_header(prefix, &len, raw)) {
+        *why = "its .bwt.2bit.64 cannot be read";
+        return -1;
+    }
+    /* load_index's own bounds on the raw counts, before any arithmetic on them: in
+     * [0, len - 1], non-decreasing, and the last one exactly len - 1 (every row but the
+     * sentinel's holds a base). A corrupt header is not "too large". */
+    bool sane = len > 0 && len <= FMI_MAX_REF_SEQ_LEN;
+    for (int i = 0; sane && i < 5; i++)
+        sane = raw[i] >= 0 && raw[i] <= len - 1 && (i == 0 || raw[i] >= raw[i - 1]);
+    sane = sane && raw[4] == len - 1;
+    if (!sane) {
+        *why = "its .bwt.2bit.64 header is corrupt";
+        return -1;
+    }
+    if (len > TSA_MAX_ROWS) {
+        *why = "it has more than 2^36 rows";
+        return 1;
+    }
+    if (cp_compact_form(raw).wide) {
+        *why = "a base occurs 2^32 times or more in it (a human-scale --meth seed index is one)";
+        return 1;
+    }
+    return 0;
+}
+
+uint64_t FMI_search::tsa_fingerprint(int fd, int64_t file_size, int64_t ref_seq_len)
+{
+    /* The header (ref_seq_len, count[5]) and 4096 evenly spaced checkpoint records:
+     * a cheap check that the file belongs to this BWT. The SA samples are left out,
+     * so re-sa (a new sample rate over the same BWT) keeps the sidecar; the text
+     * itself is bound by tsa_pac_hash. */
+    const int64_t n_cp = (ref_seq_len >> CP_SHIFT) + 1;
+    const int64_t hdr = 6 * (int64_t)sizeof(int64_t);
+    uint64_t h = tsa_mix(0x9e3779b97f4a7c15ull, (uint64_t)file_size >= (uint64_t)(hdr + n_cp * 64) ? 1 : 0);
+    int64_t buf[8];
+    if (!pread_all(fd, buf, (size_t)hdr, 0)) return 0;
+    for (int i = 0; i < 6; i++) h = tsa_mix(h, (uint64_t)buf[i]);
+    const int64_t pieces = 4096;
+    for (int64_t i = 0; i < pieces; i++) {
+        const int64_t rec = n_cp * i / pieces;
+        if (!pread_all(fd, buf, sizeof(CP_OCC), (off_t)(hdr + rec * (int64_t)sizeof(CP_OCC))))
+            return 0;
+        for (int k = 0; k < 8; k++) h = tsa_mix(h, (uint64_t)buf[k]);
+    }
+    return h | 1;   /* never 0, the failure value */
+}
+
+void FMI_search::tsa_clear_marks()
+{
+    for (int64_t p = 0; p < tsa_n_pairs; p++)
+        memset(cp_planes[2 * p + 1].cp_count, 0, sizeof(cp_planes[0].cp_count));
+}
+
+int64_t FMI_search::tsa_fill_ranks(const CP_OCC_PLANES *planes, uint32_t *rank_dir, int64_t n_pairs)
+{
+    int64_t run = 0;
+    for (int64_t p = 0; p < n_pairs; p++) {
+        rank_dir[p] = (uint32_t)run;
+        const tsa_mark_word_t *m = (const tsa_mark_word_t *)planes[2 * p + 1].cp_count;
+        run += popcount64(m[0]) + popcount64(m[1]);
+    }
+    return run;
+}
+
+int64_t FMI_search::tsa_ranks()
+{
+    return tsa_fill_ranks(cp_planes, tsa_rank_dir, tsa_n_pairs);
+}
+
+int64_t FMI_search::tsa_get_sa(int64_t pos) const
+{
+    int64_t sp = pos, off = 0;
+    while (!tsa_marked(sp)) {
+        sp = tsa_lf(sp);
+        off++;
+    }
+    return tsa_value(tsa_rank(sp)) + off;
+}
+
+int64_t FMI_search::tsa_build(int nthreads)
+{
+    xassert(cp_compact && cp_pair && cp_planes != NULL && sa_ls_word != NULL && sa_hi != NULL && !tsa_on,
+            "tsa_build: needs the paired compact layout with the row samples loaded");
+    if (reference_seq_len > TSA_MAX_ROWS || cp_wide) return -1;
+    tsa_n_pairs = tsa_pairs_for(reference_seq_len);
+    if (tsa_rank_dir == NULL) {
+        tsa_rank_dir = (uint32_t *)_mm_malloc((size_t)tsa_n_pairs * sizeof(uint32_t), 64);
+        xassert(tsa_rank_dir != NULL, "tsa_build: out of memory (rank directory)");
+    }
+    tsa_clear_marks();
+    for (int c = 0; c < 7; c++) tsa_vmin_all[c] = INT64_MAX;
+
+    /* Every row is visited once: walking LF from each row sample (row & sa_compx_mask
+     * == 0, value v) to the next one visits the rows of values v, v - 1, ... down to
+     * the next sampled value, or to 0 at the sentinel row (whose LF the counts cannot
+     * give). Row 0 (the "$" suffix, value ref_seq_len - 1) is a row sample, so every
+     * value has a sample at or above it. Pass 0 sets the marks, pass 1 stores the
+     * values by rank. Each thread walks W lanes of one chunk of samples at a time. */
+    const int64_t n_samples = (reference_seq_len >> sa_compx) + 1;
+    const int64_t CH = (int64_t)1 << 16;
+    const int64_t n_chunks = (n_samples + CH - 1) / CH;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            tsa_n = tsa_ranks();
+            tsa_val = (uint32_t *)_mm_malloc((size_t)std::max<int64_t>(tsa_n, 1) * sizeof(uint32_t), 64);
+            xassert(tsa_val != NULL, "tsa_build: out of memory (values)");
+            bwamem_madv_hugepage(tsa_val, (size_t)tsa_n * sizeof(uint32_t));
+        }
+        std::mutex vmin_mx;
+        tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+            int64_t lvmin[7];
+            for (int c = 0; c < 7; c++) lvmin[c] = INT64_MAX;
+            enum { W = 16 };
+            const int64_t lo = ci * CH, hi = std::min(n_samples, lo + CH);
+            int64_t next = lo, row[W], val[W];
+            auto admit = [&](int a) -> bool {
+                while (next < hi) {
+                    const int64_t r = next++ << sa_compx;
+                    if (r >= reference_seq_len) continue;
+                    row[a] = r;
+                    val[a] = sa_sample_value(r);
+                    _mm_prefetch((const char *)&cp_planes[r >> CP_SHIFT], _MM_HINT_T0);
+                    return true;
+                }
+                return false;
+            };
+            int nact = 0;
+            while (nact < W && admit(nact)) nact++;
+            while (nact > 0) {
+                for (int a = 0; a < nact; ) {
+                    const int64_t r = row[a], v = val[a];
+                    if (pass == 0)
+                        for (int c = 0; c < 7; c++)
+                            if ((r & (((int64_t)1 << c) - 1)) == 0 && v < lvmin[c]) lvmin[c] = v;
+                    if ((v & (((int64_t)1 << TSA_SHIFT) - 1)) == 0) {
+                        tsa_mark_word_t *m = (tsa_mark_word_t *)cp_planes[((r >> CP_PAIR_SHIFT) << 1) | 1].cp_count;
+                        if (pass == 0)
+                            __atomic_fetch_or(&m[(r >> CP_SHIFT) & 1], (uint64_t)1 << (CP_MASK - (r & CP_MASK)),
+                                              __ATOMIC_RELAXED);
+                        else
+                            tsa_val[tsa_rank(r)] = (uint32_t)(v >> TSA_SHIFT);
+                    }
+                    bool ended = r == sentinel_index;
+                    if (!ended) {
+                        int64_t nr = r;
+                        sa_lf_step_planes<true>(nr);
+                        row[a] = nr;
+                        val[a] = v - 1;
+                        _mm_prefetch((const char *)&cp_planes[nr >> CP_SHIFT], _MM_HINT_T0);
+                        ended = (nr & sa_compx_mask) == 0;
+                    }
+                    if (!ended || admit(a)) {
+                        a++;
+                    } else {
+                        nact--;
+                        row[a] = row[nact];
+                        val[a] = val[nact];
+                    }
+                }
+            }
+            if (pass == 0) {
+                std::lock_guard<std::mutex> lk(vmin_mx);
+                for (int c = 0; c < 7; c++) tsa_vmin_all[c] = std::min(tsa_vmin_all[c], lvmin[c]);
+            }
+        });
+    }
+    tsa_vmin = tsa_vmin_all[sa_compx];
+    tsa_on = true;
+    return tsa_n;
+}
+
+int64_t FMI_search::tsa_verify(int nthreads)
+{
+    xassert(tsa_on && sa_ls_word != NULL && sa_hi != NULL, "tsa_verify: needs both samplings loaded");
+    /* Every walk ends at a marked row within 15 LF steps only if the sentinel row is
+     * marked: the counts do not give its LF, so a walk that passes it unmarked can
+     * circle without end (the walks below are bounded as well). */
+    if (!tsa_marked(sentinel_index) || tsa_val[tsa_rank(sentinel_index)] != 0) {
+        fprintf(stderr, "[E::tsa_verify] the text samples do not sample the sentinel row (%lld) at 0\n",
+                (long long)sentinel_index);
+        return 1;
+    }
+    std::atomic<int64_t> bad{0};
+    const int64_t CH = (int64_t)1 << 20;
+    const int64_t n_chunks = (reference_seq_len + CH - 1) / CH;
+    tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+        const int64_t lo = ci * CH, hi = std::min(reference_seq_len, lo + CH);
+        int64_t nbad = 0;
+        for (int64_t r = lo; r < hi; r++) {
+            /* the row samples' walk (get_sa_entry_walk's, without the tsa dispatch) */
+            int64_t sp = r, off = 0, want;
+            for (;;) {
+                if ((sp & sa_compx_mask) == 0) { want = sa_sample_value(sp) + off; break; }
+                if (!sa_lf_step_planes<true>(sp)) { want = off; break; }
+                off++;
+            }
+            /* tsa_get_sa's walk, bounded: a valid table marks a row within 15 LF steps
+             * (one per value 0, 16, 32, ...), so a longer walk is a mismatch (-1) */
+            int64_t tp = r, got = -1;
+            for (int64_t toff = 0; toff < ((int64_t)1 << TSA_SHIFT); toff++) {
+                if (tsa_marked(tp)) { got = tsa_value(tsa_rank(tp)) + toff; break; }
+                tp = tsa_lf(tp);
+            }
+            if (got != want) {
+                if (nbad < 4)
+                    fprintf(stderr, "[E::tsa_verify] row %lld: text samples give %lld, row samples %lld\n",
+                            (long long)r, (long long)got, (long long)want);
+                nbad++;
+            }
+        }
+        bad.fetch_add(nbad, std::memory_order_relaxed);
+    });
+    return bad.load();
+}
+
+bool FMI_search::tsa_index_identity(const char *prefix, int nthreads, uint64_t *fp, uint64_t *ph)
+{
+    *fp = *ph = 0;
+    int64_t len = 0, raw[5];
+    if (!tsa_read_cp_header(prefix, &len, raw) || len <= 0) return false;
+    char cp_path[PATH_MAX];
+    fmi_build_path(cp_path, sizeof(cp_path), prefix, CP_FILENAME_SUFFIX);
+    const int cfd = open(cp_path, O_RDONLY | O_CLOEXEC);
+    if (cfd < 0) return false;
+    struct stat st;
+    *fp = fstat(cfd, &st) == 0 ? tsa_fingerprint(cfd, (int64_t)st.st_size, len) : 0;
+    close(cfd);
+    if (*fp == 0) return false;
+    *ph = tsa_pac_hash(prefix, nthreads);
+    if (*ph == 0) {
+        *fp = 0;
+        return false;
+    }
+    return true;
+}
+
+/* A function try block: what is left that can throw (the temporary's name) is out of
+ * memory, -1 with ENOMEM as documented; TmpGuard removes a temporary on the way out. */
+int FMI_search::tsa_write(const char *path, int nthreads, uint64_t want_fp, uint64_t want_ph) const
+try {
+    errno = 0;
+    if (!tsa_on) return -1;
+    /* What every reader checks of the samples themselves (tsa_open_checked, tsa_read_into,
+     * tsa_check_sentinel), checked before anything is written, so a build from damaged
+     * row samples is not published as a file every load refuses: one marked row per
+     * value 0, 16, 32, ... below the row count, the sentinel row marked with value 0,
+     * and the thresholds in [0, rows); and, which no reader checks, that the values are
+     * the mark count's distinct values 0 .. tsa_n - 1 (a permutation: a damaged sample
+     * can repeat a value with the count unchanged). Values in the right set but on the
+     * wrong rows take --verify. */
+    {
+        bool ok = tsa_n == ((reference_seq_len - 1) >> TSA_SHIFT) + 1 && tsa_marked(sentinel_index) &&
+                  tsa_val[tsa_rank(sentinel_index)] == 0;
+        for (int c = 0; ok && c < 7; c++) ok = tsa_vmin_all[c] >= 0 && tsa_vmin_all[c] < reference_seq_len;
+        const int perm = ok ? tsa_values_permutation(tsa_val, tsa_n, nthreads) : 0;
+        if (perm < 0) {
+            errno = ENOMEM;
+            return -1;
+        }
+        if (perm == 0) return -3;
+    }
+    /* tsa_index_identity hashes the whole .pac: out of memory there (errno ENOMEM) is
+     * -1 with ENOMEM, not "the index files could not be read". */
+    auto identity = [&](uint64_t *f, uint64_t *p, bool *oom) {
+        errno = 0;
+        const bool ok = tsa_index_identity(file_name, nthreads, f, p);
+        *oom = !ok && errno == ENOMEM;
+        return ok;
+    };
+    bool oom = false;
+    /* The identity the header records: the caller's, taken before the index was
+     * loaded, or the files' now. Checked again before the rename, so a header does not
+     * name index files other than the ones that supplied the samples, unless they are
+     * replaced between that check and the rename (the two are not atomic with a
+     * rebuild: a load then refuses the file as stale). */
+    uint64_t fp = want_fp, ph = want_ph;
+    if ((fp == 0 || ph == 0) && !identity(&fp, &ph, &oom)) {
+        errno = oom ? ENOMEM : 0;
+        return -1;
+    }
+    const uint64_t payload = tsa_payload_hash(cp_planes, tsa_n_pairs, tsa_val, tsa_n, tsa_vmin_all, nthreads);
+    if (payload == 0) {
+        errno = ENOMEM;
+        return -1;
+    }
+
+    /* Never a predictable temporary name (it could truncate an unrelated file or
+     * follow a symlink): mkstemp. Its 0600 mode is widened to what the published
+     * file should have: an existing file's own mode when it is replaced, otherwise
+     * the 0644-less-umask mode a plain create gives, so other users of a shared
+     * index directory can read it. */
+    mode_t mode;
+    struct stat old;
+    if (stat(path, &old) == 0) {
+        mode = old.st_mode & 07777;
+    } else {
+        const mode_t mask = umask(0);   /* read the umask: there is no other portable way */
+        umask(mask);
+        mode = 0644 & ~mask;
+    }
+    std::string pattern = std::string(path) + ".XXXXXX";
+    std::vector<char> tmp(pattern.begin(), pattern.end());
+    tmp.push_back('\0');
+    const int fd = mkstemp(tmp.data());
+    if (fd < 0) return -1;
+    /* Removes the temporary on every way out (an exception included) until the rename
+     * publishes it, keeping errno. */
+    struct TmpGuard {
+        const char *p;
+        bool armed;
+        ~TmpGuard()
+        {
+            if (!armed) return;
+            const int e = errno;
+            unlink(p);
+            errno = e;
+        }
+    } guard{tmp.data(), true};
+    int st_rc = fchmod(fd, mode) == 0 ? 0 : -1;
+    TsaHeader h;
+    memset(&h, 0, sizeof h);
+    memcpy(h.magic, TSA_MAGIC, sizeof h.magic);
+    h.version = TSA_VERSION;
+    h.shift = (uint32_t)TSA_SHIFT;
+    h.ref_seq_len = reference_seq_len;
+    h.sentinel_index = sentinel_index;
+    h.n_marked = tsa_n;
+    h.n_words = 2 * tsa_n_pairs;
+    h.fingerprint = fp;
+    h.pac_hash = ph;
+    h.payload_hash = payload;
+    memcpy(h.vmin, tsa_vmin_all, sizeof h.vmin);
+    if (st_rc == 0) st_rc = pwrite_all_status(fd, &h, sizeof h, 0);
+    const int64_t per = (int64_t)1 << 16;   /* the marks, from the pairs' second records: pairs per 1 MiB piece */
+    std::unique_ptr<uint64_t[]> words(new (std::nothrow) uint64_t[(size_t)(2 * per)]);   /* filled per piece */
+    if (!words && st_rc == 0) { st_rc = -1; errno = ENOMEM; }   /* fails the write: the temporary is removed */
+    for (int64_t p0 = 0; st_rc == 0 && p0 < tsa_n_pairs; p0 += per) {
+        const int64_t np = std::min(per, tsa_n_pairs - p0);
+        for (int64_t i = 0; i < np; i++)
+            memcpy(&words[(size_t)(2 * i)], cp_planes[2 * (p0 + i) + 1].cp_count, 16);
+        st_rc = pwrite_all_status(fd, words.get(), (size_t)np * 16, (off_t)(TSA_HDR_BYTES + p0 * 16));
+    }
+    if (st_rc == 0)
+        st_rc = pwrite_all_status(fd, tsa_val, (size_t)tsa_n * sizeof(uint32_t),
+                                  (off_t)(TSA_HDR_BYTES + tsa_n_pairs * 16));
+    if (st_rc == 0 && fsync(fd) != 0) st_rc = -1;
+    if (close(fd) != 0) st_rc = -1;
+    if (st_rc == 0) {
+        /* the index files must still be the ones the samples came from */
+        uint64_t now_fp = 0, now_ph = 0;
+        const bool same = identity(&now_fp, &now_ph, &oom) && now_fp == fp && now_ph == ph;
+        if (oom) {
+            errno = ENOMEM;
+            return -1;
+        }
+        if (!same) {
+            errno = 0;
+            return -2;
+        }
+    }
+    if (st_rc == 0 && rename(tmp.data(), path) != 0) st_rc = -1;
+    if (st_rc == 0) guard.armed = false;
+    return st_rc == 0 ? 0 : -1;
+} catch (const std::bad_alloc &) {
+    errno = ENOMEM;
+    return -1;
+}
+
+/* Not inlined: load_index calls this form, and keeps calling it out of line. */
+__attribute__((noinline))
+int FMI_search::tsa_open_checked(const char *prefix, int cp_fd, int64_t cp_file_size, int64_t ref_seq_len,
+                                 int64_t sentinel, int64_t *n_marked, const char **why, int64_t *vmin_out,
+                                 int nthreads, uint64_t *payload_out, bool check_text)
+{
+    return tsa_open_checked(prefix, cp_fd, cp_file_size, ref_seq_len, sentinel, n_marked, why, vmin_out, nthreads,
+                            payload_out, check_text, NULL);
+}
+
+int FMI_search::tsa_open_checked(const char *prefix, int cp_fd, int64_t cp_file_size, int64_t ref_seq_len,
+                                 int64_t sentinel, int64_t *n_marked, const char **why, int64_t *vmin_out,
+                                 int nthreads, uint64_t *payload_out, bool check_text, uint64_t *pac_hash_out)
+{
+    char path[PATH_MAX];
+    *why = "the index prefix is too long";
+    if (!tsa_path(path, sizeof(path), prefix)) return -1;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        *why = "it is missing";
+        return -1;
+    }
+    auto reject = [&](const char *w) {
+        *why = w;
+        close(fd);
+        return -1;
+    };
+    if (ref_seq_len > TSA_MAX_ROWS) return reject("the index has more than 2^36 rows");
+    TsaHeader h;
+    struct stat st;
+    if (!pread_all(fd, &h, sizeof h, 0) || memcmp(h.magic, TSA_MAGIC, sizeof h.magic) != 0)
+        return reject("it is not a text-sampled SA file");
+    if (h.version != TSA_VERSION || h.shift != (uint32_t)TSA_SHIFT)
+        return reject("its version is not supported (an older release wrote it)");
+    const int64_t n_pairs = tsa_pairs_for(ref_seq_len);
+    /* one marked row per value 0, 16, 32, ... below ref_seq_len */
+    const int64_t want_marked = ((ref_seq_len - 1) >> TSA_SHIFT) + 1;
+    if (h.ref_seq_len != ref_seq_len || h.n_words != 2 * n_pairs || h.n_marked != want_marked ||
+        h.sentinel_index != sentinel)
+        return reject("it was built for another index");
+    if (fstat(fd, &st) != 0 ||
+        (int64_t)st.st_size != TSA_HDR_BYTES + n_pairs * 16 + h.n_marked * (int64_t)sizeof(uint32_t))
+        return reject("it is truncated");
+    /* 0 is tsa_fingerprint's read failure, never a fingerprint: refused before the
+     * comparison, so a header holding 0 cannot match a failed read */
+    const uint64_t fp = tsa_fingerprint(cp_fd, cp_file_size, ref_seq_len);
+    if (fp == 0) return reject("the index's .bwt.2bit.64 could not be read to check it");
+    if (h.fingerprint != fp)
+        return reject("it is stale: its fingerprint does not match the .bwt.2bit.64 (rebuilt index?)");
+    for (int c = 0; c < 7; c++)
+        if (h.vmin[c] < 0 || h.vmin[c] >= ref_seq_len) return reject("its header is corrupt");
+    if (check_text) {
+        errno = 0;
+        const uint64_t ph = tsa_pac_hash(prefix, nthreads);
+        if (ph == 0) return reject(errno == ENOMEM ? kTsaWhyNoMemory : kTsaWhyPacUnreadable);
+        if (h.pac_hash != ph)
+            return reject("it is stale: it was built from another reference text (its .pac hash does not match; "
+                          "rebuilt index?)");
+    }
+    *n_marked = h.n_marked;
+    if (vmin_out != NULL) memcpy(vmin_out, h.vmin, sizeof h.vmin);
+    if (payload_out != NULL) *payload_out = h.payload_hash;
+    if (pac_hash_out != NULL) *pac_hash_out = h.pac_hash;
+    return fd;
+}
+
+uint64_t FMI_search::tsa_pac_hash_of(const void *a, int64_t na, const void *b, int64_t nb, int nthreads)
+{
+    /* tsa_hash_buf of the concatenation: the pieces inside a are hashed in place, and
+     * a piece reaching into b (the last one or two: b is a few bytes) from a copy. */
+    const int64_t size = na + nb;
+    const int64_t n_chunks = (size + TSA_HASH_CHUNK - 1) / TSA_HASH_CHUNK;
+    std::vector<uint64_t> part;
+    if (!tsa_hash_parts(part, n_chunks)) return 0;
+    std::atomic<bool> oom{false};
+    tsa_parallel(nthreads, n_chunks, [&](int64_t ci) {
+        const int64_t off = ci * TSA_HASH_CHUNK, len = std::min(TSA_HASH_CHUNK, size - off);
+        if (off + len <= na) {
+            part[(size_t)ci] = tsa_hash_piece((const uint8_t *)a + off, len, ci);
+            return;
+        }
+        std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t)len]);   /* filled whole */
+        if (!buf) { oom = true; return; }
+        const int64_t in_a = std::max<int64_t>(0, na - off);
+        if (in_a > 0) memcpy(buf.get(), (const uint8_t *)a + off, (size_t)in_a);
+        memcpy(buf.get() + in_a, (const uint8_t *)b + (off + in_a - na), (size_t)(len - in_a));
+        part[(size_t)ci] = tsa_hash_piece(buf.get(), len, ci);
+    });
+    if (oom) return 0;
+    return tsa_hash_combine(part, size);
+}
+
+const char *const FMI_search::kTsaWhyPacUnreadable = "the index's .pac cannot be read";
+const char *const FMI_search::kTsaWhyNoMemory = "there is not enough memory to check it";
+
+void FMI_search::tsa_report(const char *func, const char *prefix, const char *why, bool mem)
+{
+    if (why == kTsaWhyPacUnreadable) {   /* the index, not the sidecar, is broken */
+        fprintf(stderr, "[E::%s] --low-memory: %s.pac cannot be read, so %s.tsa16 cannot be checked against "
+                "the reference text; the index is incomplete: restore or rebuild it\n", func, prefix, prefix);
+        return;
+    }
+    if (why == kTsaWhyNoMemory) {   /* nothing to rebuild */
+        fprintf(stderr, "[E::%s] --low-memory: out of memory checking %s" TSA_FILENAME_SUFFIX " against %s.pac\n",
+                func, prefix, prefix);
+        return;
+    }
+    char path[PATH_MAX];
+    if (!tsa_path(path, sizeof(path), prefix)) snprintf(path, sizeof(path), "<prefix>" TSA_FILENAME_SUFFIX);
+    fprintf(stderr, "[E::%s] --low-memory needs %s, and %s: build it with `bwa-mem3 tsa16 %s` "
+            "(or rebuild the index with `bwa-mem3 index --low-memory`)%s\n",
+            func, path, why, prefix,
+            mem ? ", or run without --low-memory (and without BWA3_LOW_MEMORY=1)" : "");
+}
+
+void FMI_search::tsa_fail(const char *func, const char *prefix, const char *why)
+{
+    tsa_report(func, prefix, why, true);
+    exit(EXIT_FAILURE);
+}
+
+int64_t FMI_search::tsa_pairs_for(int64_t ref_seq_len)
+{
+    return (((ref_seq_len >> CP_SHIFT) + 1) + 1) >> 1;
+}
+
+/* A function try block: the setup allocations of the reads and checks below
+ * (parallel_pread_status's chunk and thread lists, the hashes' piece lists) can
+ * throw, and the shm stager must get false back to roll its segment back. */
+bool FMI_search::tsa_read_into(int fd, const char *prefix, CP_OCC_PLANES *planes, uint32_t *rank_dir,
+                               uint32_t *val, int64_t n_pairs, int64_t n_marked, const int64_t vmin[7],
+                               int nthreads, uint64_t payload)
+try {
+    char path[PATH_MAX];
+    if (!tsa_path(path, sizeof(path), prefix)) return false;
+    /* The marks go into the pairs' second records: read in pieces, by thread. A piece
+     * buffer that cannot be allocated fails the read (a worker must not throw: that
+     * would end the process before the shm stager could roll its segment back). */
+    const int64_t per = (int64_t)1 << 16;   /* pairs per piece (1 MiB) */
+    const int64_t n_chunks = (n_pairs + per - 1) / per;
+    std::atomic<int> bad{0};   /* 1: a read failed; 2: out of memory */
+    tsa_parallel(std::min(nthreads, 16), n_chunks, [&](int64_t ci) {
+        std::unique_ptr<uint64_t[]> words(new (std::nothrow) uint64_t[(size_t)(2 * per)]);   /* read whole */
+        if (!words) { bad = 2; return; }
+        const int64_t p0 = ci * per, np = std::min(per, n_pairs - p0);
+        const size_t nb = (size_t)np * 16;
+        if (!pread_all(fd, words.get(), nb, (off_t)(TSA_HDR_BYTES + p0 * 16))) { bad = 1; return; }
+        for (int64_t i = 0; i < np; i++)
+            memcpy(planes[2 * (p0 + i) + 1].cp_count, &words[(size_t)(2 * i)], 16);
+    });
+    if (bad) {
+        fprintf(stderr, "ERROR: reading %s failed%s\n", path, bad == 2 ? ": out of memory" : "");
+        return false;
+    }
+    if (tsa_fill_ranks(planes, rank_dir, n_pairs) != n_marked) {
+        fprintf(stderr, "ERROR: %s: the marks do not match its header (corrupt file)\n", path);
+        return false;
+    }
+    /* Not parallel_pread, which exits on a failed read: the shm stager must get false
+     * back to roll its partly written segment back (the disk loader exits itself). */
+    if (!parallel_pread_status(fd, path, val, (size_t)n_marked * sizeof(uint32_t),
+                               (off_t)(TSA_HDR_BYTES + n_pairs * 16), nthreads))
+        return false;
+    /* The marked rows are the rows of SA values 0, 16, 32, ..., so the values (SA / 16)
+     * are 0 .. n_marked - 1: one out of range is a corrupt file, refused here rather
+     * than turned into a coordinate past the reference. */
+    if (!tsa_values_in_range(val, n_marked, nthreads)) {
+        fprintf(stderr, "ERROR: %s: a value is out of range (corrupt file)\n", path);
+        return false;
+    }
+    /* A corrupted mark or value that stays in range: the payload hash written with the
+     * file (one more pass over what was just read, in memory), over the thresholds the
+     * caller installs (tsa_open_checked's vmin_out), not a second read of the header,
+     * so the values checked are the values used. */
+    const uint64_t got = tsa_payload_hash(planes, n_pairs, val, n_marked, vmin, nthreads);
+    if (got == 0) {
+        fprintf(stderr, "ERROR: checking %s failed: out of memory\n", path);
+        return false;
+    }
+    if (got != payload) {
+        fprintf(stderr, "ERROR: %s: its contents do not match their checksum (corrupt file)\n", path);
+        return false;
+    }
+    return true;
+} catch (const std::bad_alloc &) {
+    fprintf(stderr, "ERROR: reading %s" TSA_FILENAME_SUFFIX " failed: out of memory\n", prefix);
+    return false;
+}
+
+void FMI_search::tsa_load(int fd, int64_t n_marked, uint64_t payload, int nthreads)
+{
+    tsa_n_pairs = tsa_pairs_for(reference_seq_len);
+    tsa_n = n_marked;
+    tsa_rank_dir = (uint32_t *)_mm_malloc((size_t)tsa_n_pairs * sizeof(uint32_t), 64);
+    tsa_val = (uint32_t *)_mm_malloc((size_t)std::max<int64_t>(tsa_n, 1) * sizeof(uint32_t), 64);
+    xassert(tsa_rank_dir != NULL && tsa_val != NULL, "load_index: out of memory (text-sampled SA)");
+    bwamem_madv_hugepage(tsa_val, (size_t)tsa_n * sizeof(uint32_t));
+    bwamem_madv_hugepage(tsa_rank_dir, (size_t)tsa_n_pairs * sizeof(uint32_t));
+    /* The checkpoints' second-record counts are overwritten as the marks go in, so a
+     * failure here has no way back to the row samples: exit (fail closed). */
+    if (!tsa_read_into(fd, file_name, cp_planes, tsa_rank_dir, tsa_val, tsa_n_pairs, tsa_n, tsa_vmin_all, nthreads,
+                       payload)) {
+        fprintf(stderr, "[E::load_index] the text-sampled SA file could not be read; rebuild it with "
+                "`bwa-mem3 tsa16 %s`\n", file_name);
+        exit(EXIT_FAILURE);
+    }
+    close(fd);
+    tsa_vmin = tsa_vmin_all[sa_compx];
+    tsa_on = true;
+    tsa_check_sentinel();
+    char path[PATH_MAX];
+    tsa_path(path, sizeof(path), file_name);
+    fprintf(stderr, "[M::load_index] text-sampled suffix array: %lld rows (%.2f GB) from %s\n",
+            (long long)tsa_n, (double)(tsa_n * 4 + tsa_n_pairs * 4) / 1e9, path);
+}
+
+void FMI_search::tsa_check_sentinel() const
+{
+    if (!tsa_marked(sentinel_index) || tsa_val[tsa_rank(sentinel_index)] != 0) {
+        fprintf(stderr, "ERROR: the text-sampled SA does not sample the sentinel row at 0 (corrupt file)\n");
+        exit(EXIT_FAILURE);
+    }
+}
+
+void FMI_search::tsa_resolve_batch(const int64_t *pos_ar, const int64_t *dst, int64_t n,
+                                   int64_t *coordArray, int drop_sentinel_offset) const
+{
+    if (drop_sentinel_offset) tsa_resolve_batch_t<true>(pos_ar, dst, n, coordArray);
+    else                      tsa_resolve_batch_t<false>(pos_ar, dst, n, coordArray);
+}
+
+template <bool DROP>
+void FMI_search::tsa_resolve_batch_t(const int64_t *pos_ar, const int64_t *dst, int64_t n,
+                                     int64_t *coordArray) const
+{
+    /* Lanes in lockstep, as the row-sampled resolver: each visit takes one LF step on a
+     * lane whose checkpoint line was prefetched when it last moved. A walk that ends on
+     * a marked row leaves its lane and goes through two prefetched queues: stage 1
+     * holds (slot, row, steps) while its rank directory line arrives, stage 2
+     * (slot, rank, steps) while its value line does. A full queue hands its older half
+     * on. The sentinel row is marked with value 0, so a walk that ends there needs
+     * neither line.
+     *
+     * DROP (--compat=bwa-mem2, drop_sentinel_offset): bwa-mem2 reports 0 for a walk
+     * that reaches the sentinel row. Its walk is the row-sampled one, which stops at
+     * the first row sample (row & sa_compx_mask == 0) it meets, the sentinel row
+     * included, so from a row of SA value v it reaches the sentinel exactly when no
+     * row of value 0 .. v is a row sample: when v is below tsa_vmin, the least value
+     * of a row sample (stored per stride in the file). So under DROP a value below
+     * tsa_vmin reports 0, and the walk itself is unchanged. */
+    /* W lanes and P-entry queues: fixed here (BWA3_SA_LANES tunes the row-sampled
+     * resolver only); a change to either is a hot-path change that needs a same-host A/B. */
+    enum { W = 48, P = 64 };
+    struct Q { int64_t dst, x, steps; };
+    Q q1[P], q2[P];
+    int n1 = 0, n2 = 0;
+    auto out2 = [&](const Q &e) {
+        const int64_t v = tsa_value(e.x) + e.steps;
+        coordArray[e.dst] = (DROP && v < tsa_vmin) ? 0 : v;
+    };
+    auto push2 = [&](int64_t d, int64_t rank, int64_t steps) {
+        if (n2 == P) {
+            for (int h = 0; h < P / 2; h++) out2(q2[h]);
+            memmove(q2, q2 + P / 2, sizeof(Q) * (P / 2));
+            n2 = P / 2;
+        }
+        _mm_prefetch((const char *)&tsa_val[rank], _MM_HINT_T0);
+        q2[n2++] = Q{d, rank, steps};
+    };
+    auto drain1 = [&](int k) {
+        for (int h = 0; h < k; h++) push2(q1[h].dst, tsa_rank(q1[h].x), q1[h].steps);
+        memmove(q1, q1 + k, sizeof(Q) * (size_t)(n1 - k));
+        n1 -= k;
+    };
+    auto push1 = [&](int64_t d, int64_t row, int64_t steps) {
+        if (row == sentinel_index) {
+            coordArray[d] = (DROP && steps < tsa_vmin) ? 0 : steps;
+            return;
+        }
+        if (n1 == P) drain1(P / 2);
+        _mm_prefetch((const char *)&tsa_rank_dir[row >> CP_PAIR_SHIFT], _MM_HINT_T0);
+        q1[n1++] = Q{d, row, steps};
+    };
+    int64_t sp[W], off[W], ld[W];
+    int64_t next = 0;
+    auto admit = [&](int a) -> bool {
+        if (next >= n) return false;
+        sp[a] = pos_ar[next];
+        ld[a] = dst[next];
+        off[a] = 0;
+        next++;
+        _mm_prefetch((const char *)&cp_planes[sp[a] >> CP_SHIFT], _MM_HINT_T0);
+        return true;
+    };
+    int nact = 0;
+    while (nact < W && admit(nact)) nact++;
+    while (nact > 0) {
+        for (int a = 0; a < nact; ) {
+            const int64_t r = sp[a];
+            const bool ended = tsa_marked(r);
+            if (ended) {
+                push1(ld[a], r, off[a]);
+            } else {
+                const int64_t nr = tsa_lf(r);
+                sp[a] = nr;
+                off[a]++;
+                _mm_prefetch((const char *)&cp_planes[nr >> CP_SHIFT], _MM_HINT_T0);
+            }
+            if (!ended || admit(a)) {
+                a++;
+            } else {
+                nact--;
+                sp[a] = sp[nact];
+                off[a] = off[nact];
+                ld[a] = ld[nact];
+            }
+        }
+    }
+    drain1(n1);
+    for (int h = 0; h < n2; h++) out2(q2[h]);
 }
 
 /* Lane count of the pipelined compressed-SA resolver (get_sa_entries_prefetch);
@@ -5197,7 +6429,7 @@ static struct KsDedupStatsDumper {
     }
 } g_ksdedup_stats_dumper;
 
-template <bool PL>
+template <int PL>
 void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
                                          int64_t *coordCountArray, int64_t count,
                                          const int32_t max_occ, int tid, int64_t &id_,
@@ -5510,6 +6742,10 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
         }
         return lanes;
     }();
+    if (pl_pair(PL) && tsa_on) {
+        if (ks_measure) ks_t_kern0 = std::chrono::steady_clock::now();
+        tsa_resolve_batch(pos_ar, ks_dst.data(), id, coordArray, drop_sentinel_offset);
+    } else {
 #if BWA3_SA_LANE_REFILL
     /* Lane state: the row each lane is walking, the LF steps it has taken, and
      * the coordArray slot its result goes to. Lanes [0, nact) are walking. */
@@ -5677,6 +6913,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
     }
 
 #endif
+    }   /* !(pl_pair(PL) && tsa_on) */
     if (ks_measure)
         ks_kernel_ns = std::chrono::duration<double, std::nano>(
                            std::chrono::steady_clock::now() - ks_t_kern0).count();
@@ -5804,12 +7041,16 @@ void FMI_search::getSMEMsOnePosOneThread(uint8_t *enc_qdb, int32_t *query_pos_ar
                                          int32_t max_readlength, int32_t minSeedLen, SMEM *matchArray,
                                          int64_t *__numTotalSmem)
 {
-    if (cp_compact)
-        getSMEMsOnePosOneThread_t<true>(enc_qdb, query_pos_array, min_intv_array, rid_array, numReads,
+    if (cp_compact && cp_pair)
+        getSMEMsOnePosOneThread_t<2>(enc_qdb, query_pos_array, min_intv_array, rid_array, numReads,
+                                     batch_size, seq_, query_cum_len_ar, max_readlength, minSeedLen,
+                                     matchArray, __numTotalSmem);
+    else if (cp_compact)
+        getSMEMsOnePosOneThread_t<1>(enc_qdb, query_pos_array, min_intv_array, rid_array, numReads,
                                         batch_size, seq_, query_cum_len_ar, max_readlength, minSeedLen,
                                         matchArray, __numTotalSmem);
     else
-        getSMEMsOnePosOneThread_t<false>(enc_qdb, query_pos_array, min_intv_array, rid_array, numReads,
+        getSMEMsOnePosOneThread_t<0>(enc_qdb, query_pos_array, min_intv_array, rid_array, numReads,
                                          batch_size, seq_, query_cum_len_ar, max_readlength, minSeedLen,
                                          matchArray, __numTotalSmem);
 }
@@ -5825,25 +7066,35 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep(uint8_t *enc_qdb, int32_t *que
      * (set_meth_s1_text) runs its own instantiation, so the plain walk's code
      * is unchanged. */
     if (!ms1_start.empty()) {
-        if (cp_compact)
-            getSMEMsOnePosOneThread_lockstep_t<true, true>(enc_qdb, query_pos_array, min_intv_array,
+        if (cp_compact && cp_pair)
+            getSMEMsOnePosOneThread_lockstep_t<2, true>(enc_qdb, query_pos_array, min_intv_array,
+                                                        rid_array, numReads, batch_size, seq_,
+                                                        query_cum_len_ar, max_readlength, minSeedLen,
+                                                        matchArray, __numTotalSmem, bsd_hint);
+        else if (cp_compact)
+            getSMEMsOnePosOneThread_lockstep_t<1, true>(enc_qdb, query_pos_array, min_intv_array,
                                                            rid_array, numReads, batch_size, seq_,
                                                            query_cum_len_ar, max_readlength, minSeedLen,
                                                            matchArray, __numTotalSmem, bsd_hint);
         else
-            getSMEMsOnePosOneThread_lockstep_t<false, true>(enc_qdb, query_pos_array, min_intv_array,
+            getSMEMsOnePosOneThread_lockstep_t<0, true>(enc_qdb, query_pos_array, min_intv_array,
                                                             rid_array, numReads, batch_size, seq_,
                                                             query_cum_len_ar, max_readlength, minSeedLen,
                                                             matchArray, __numTotalSmem, bsd_hint);
         return;
     }
-    if (cp_compact)
-        getSMEMsOnePosOneThread_lockstep_t<true>(enc_qdb, query_pos_array, min_intv_array, rid_array,
+    if (cp_compact && cp_pair)
+        getSMEMsOnePosOneThread_lockstep_t<2>(enc_qdb, query_pos_array, min_intv_array, rid_array,
+                                              numReads, batch_size, seq_, query_cum_len_ar,
+                                              max_readlength, minSeedLen, matchArray, __numTotalSmem,
+                                              bsd_hint);
+    else if (cp_compact)
+        getSMEMsOnePosOneThread_lockstep_t<1>(enc_qdb, query_pos_array, min_intv_array, rid_array,
                                                  numReads, batch_size, seq_, query_cum_len_ar,
                                                  max_readlength, minSeedLen, matchArray, __numTotalSmem,
                                                  bsd_hint);
     else
-        getSMEMsOnePosOneThread_lockstep_t<false>(enc_qdb, query_pos_array, min_intv_array, rid_array,
+        getSMEMsOnePosOneThread_lockstep_t<0>(enc_qdb, query_pos_array, min_intv_array, rid_array,
                                                   numReads, batch_size, seq_, query_cum_len_ar,
                                                   max_readlength, minSeedLen, matchArray, __numTotalSmem,
                                                   bsd_hint);
@@ -5856,7 +7107,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread(uint8_t *enc_qdb, int32_t *ma
     return cp_compact
         ? bwtSeedStrategyAllPosOneThread_compact(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
                                                  minSeedLen, matchArray)
-        : bwtSeedStrategyAllPosOneThread_t<false>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
+        : bwtSeedStrategyAllPosOneThread_t<0>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
                                                   minSeedLen, matchArray);
 }
 
@@ -5865,7 +7116,10 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_compact(uint8_t *enc_qdb, int
                                                            int32_t *query_cum_len_ar, int32_t minSeedLen,
                                                            SMEM *matchArray)
 {
-    return bwtSeedStrategyAllPosOneThread_t<true>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
+    if (cp_pair)
+        return bwtSeedStrategyAllPosOneThread_t<2>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
+                                                   minSeedLen, matchArray);
+    return bwtSeedStrategyAllPosOneThread_t<1>(enc_qdb, max_intv_array, numReads, seq_, query_cum_len_ar,
                                                   minSeedLen, matchArray);
 }
 
@@ -5885,8 +7139,9 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep(uint8_t *enc_qdb, in
 {
     /* g_bwtseed_bwd_start picks the drivers with the walks' right-to-left start
      * (bsd_plan_jump); without it the driver is the forward walk alone. Same
-     * seeds either way in (rid, m, n, k, s). The compact layout's drivers sit
-     * behind one out-of-line call (bwtSeedStrategyAllPosOneThread_lockstep_compact)
+     * seeds either way in (rid, m, n, k, s). The compact and low-memory layouts'
+     * drivers sit behind one out-of-line call
+     * (bwtSeedStrategyAllPosOneThread_lockstep_compact)
      * and the default layout's right-to-left driver behind another
      * (bwtSeedStrategyAllPosOneThread_lockstep_bwd), so this function, and so its
      * callers once the link inlines it, carries the default layout's forward
@@ -5900,7 +7155,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep(uint8_t *enc_qdb, in
         return bwtSeedStrategyAllPosOneThread_lockstep_bwd(enc_qdb, max_intv_array, numReads, seq_,
                                                             query_cum_len_ar, minSeedLen, matchArray,
                                                             max_readlength, bsd_hint);
-    return BSD_LOCKSTEP_CALL(false, false);
+    return BSD_LOCKSTEP_CALL(0, false);
 }
 
 /* The default layout's right-to-left driver, kept out of line
@@ -5912,7 +7167,7 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_bwd(uint8_t *enc_qdb
                                                                 SMEM *matchArray, int32_t max_readlength,
                                                                 const BsdFirstWalkHint *bsd_hint)
 {
-    return BSD_LOCKSTEP_CALL(false, true);
+    return BSD_LOCKSTEP_CALL(0, true);
 }
 
 int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_compact(uint8_t *enc_qdb,
@@ -5923,27 +7178,35 @@ int64_t FMI_search::bwtSeedStrategyAllPosOneThread_lockstep_compact(uint8_t *enc
                                                                     int32_t max_readlength,
                                                                     const BsdFirstWalkHint *bsd_hint)
 {
-    if (g_bwtseed_bwd_start) return BSD_LOCKSTEP_CALL(true, true);
-    return BSD_LOCKSTEP_CALL(true, false);
+    if (cp_pair) {
+        if (g_bwtseed_bwd_start) return BSD_LOCKSTEP_CALL(2, true);
+        return BSD_LOCKSTEP_CALL(2, false);
+    }
+    if (g_bwtseed_bwd_start) return BSD_LOCKSTEP_CALL(1, true);
+    return BSD_LOCKSTEP_CALL(1, false);
 }
 #undef BSD_LOCKSTEP_CALL
 
 void FMI_search::get_sa_entries(SMEM *smemArray, int64_t *coordArray, int32_t *coordCountArray, uint32_t count,
                                 int32_t max_occ, int tid)
 {
-    if (cp_compact) get_sa_entries_t<true>(smemArray, coordArray, coordCountArray, count, max_occ, tid);
-    else            get_sa_entries_t<false>(smemArray, coordArray, coordCountArray, count, max_occ, tid);
+    if (cp_compact && cp_pair) get_sa_entries_t<2>(smemArray, coordArray, coordCountArray, count, max_occ, tid);
+    else if (cp_compact) get_sa_entries_t<1>(smemArray, coordArray, coordCountArray, count, max_occ, tid);
+    else            get_sa_entries_t<0>(smemArray, coordArray, coordCountArray, count, max_occ, tid);
 }
 
 void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray, int64_t *coordCountArray,
                                          int64_t count, const int32_t max_occ, int tid, int64_t &id_,
                                          int drop_sentinel_offset, bool trust_s1_tag)
 {
-    if (cp_compact)
-        get_sa_entries_prefetch_t<true>(smemArray, coordArray, coordCountArray, count, max_occ, tid, id_,
+    if (cp_compact && cp_pair)
+        get_sa_entries_prefetch_t<2>(smemArray, coordArray, coordCountArray, count, max_occ, tid, id_,
+                                     drop_sentinel_offset, trust_s1_tag);
+    else if (cp_compact)
+        get_sa_entries_prefetch_t<1>(smemArray, coordArray, coordCountArray, count, max_occ, tid, id_,
                                         drop_sentinel_offset, trust_s1_tag);
     else
-        get_sa_entries_prefetch_t<false>(smemArray, coordArray, coordCountArray, count, max_occ, tid, id_,
+        get_sa_entries_prefetch_t<0>(smemArray, coordArray, coordCountArray, count, max_occ, tid, id_,
                                          drop_sentinel_offset, trust_s1_tag);
 }
 

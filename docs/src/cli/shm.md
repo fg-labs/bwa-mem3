@@ -146,6 +146,9 @@ otherwise why `mem` will not attach to it:
 - `compact`: a complete segment staged with
   [`--compact-occ`](#--compact-occ--stage-the-compact-checkpoint-layout); informational, `mem`
   attaches it.
+- `compact` and `tsa16` (two columns): a complete segment staged with
+  [`--low-memory`](#--low-memory--stage-the-low-memory-layout); informational, `mem`
+  attaches it.
 
 Useful to confirm that staging succeeded before launching alignment jobs.
 
@@ -178,7 +181,8 @@ data-TLB page walks of seeding below what the 2 MB pages of `/dev/shm` allow
 (see [Performance](#1-gb-pages-shm---huge-pages)). `mem`, `shm -l` and `shm -d`
 are used exactly as for any other staged index; `mem` needs no flag. A 1 GB stage
 holds the default checkpoint layout: it is refused with
-[`--compact-occ`](#--compact-occ--stage-the-compact-checkpoint-layout).
+[`--compact-occ`](#--compact-occ--stage-the-compact-checkpoint-layout) and with
+[`--low-memory`](#--low-memory--stage-the-low-memory-layout).
 
 `/dev/shm` cannot hold 1 GB pages, so the index goes into a System V shared
 memory segment created with `SHM_HUGETLB | SHM_HUGE_1GB`, and `/dev/shm` holds
@@ -372,7 +376,9 @@ used and how to restage.
 
 An index has one staged segment, in one layout: to switch, `bwa-mem3 shm -d` (which
 drops every staged index) and stage again; staging the other layout over a staged
-index is an error. Only this flag selects the layout: `shm` does not read
+index is an error. Only this flag (or
+[`--low-memory`](#--low-memory--stage-the-low-memory-layout), which implies it) selects
+the layout: `shm` does not read
 `BWA3_COMPACT_OCC`, which applies to `mem`. The conversion uses
 [`-t`](#-t---threads-int--worker-threads) workers. Not combinable with `-u` (any value),
 `-l` or `-d`, nor with
@@ -380,6 +386,23 @@ index is an error. Only this flag selects the layout: `shm` does not read
 stage holds the default checkpoint layout only, so `shm --huge-pages --compact-occ` is
 refused, staging nothing, before any host check. `BWA3_COMPACT_OCC` does not change
 `shm --huge-pages`.
+
+### `--low-memory` — stage the low-memory layout
+
+Stages the layout of [`mem --low-memory`](mem.md#--low-memory--the-smallest-memory-index-opt-in):
+the compact checkpoints with paired counts and the text-sampled suffix array from
+`<idxbase>.tsa16` in place of the row samples, about 1.5 GB less shared memory than
+`--compact-occ` on hg38. Staging fails, naming the command that builds it, if
+`<idxbase>.tsa16` is missing or stale. The packed reference (`.pac`) it stages is
+hashed once copied and compared with the hash `<idxbase>.tsa16` records, so a `.pac`
+replaced while the stage runs fails it rather than being staged beside samples of
+the old text (about 0.05 s of CPU on hg38). As for `--compact-occ`, the staged index wins:
+`mem` attaches it with or without `--low-memory`, and a run that requested another
+layout prints a `[W::load_index]` line saying the staged layout is used and how to
+restage. One layout per index (`shm -d` to switch). Only this flag selects it: `shm`
+does not read `BWA3_LOW_MEMORY`. Not combinable with `-u` (any value), `-l` or `-d`,
+nor with `--huge-pages`, which is refused for it as for `--compact-occ`, before it looks
+for `<idxbase>.tsa16`. `BWA3_LOW_MEMORY` does not change `shm --huge-pages`.
 
 ### `-u INT` — densify the staged SA sample table
 

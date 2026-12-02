@@ -60,6 +60,7 @@ int usage()
     fprintf(stderr, "  mem           alignment (add --meth for bisulfite-seq: inline c2t + BAM output)\n");
     fprintf(stderr, "  shm           load/list/drop the index in POSIX shared memory\n");
     fprintf(stderr, "  re-sa         resample an existing index's on-disk SA table to a new rate\n");
+    fprintf(stderr, "  tsa16         build an index's text-sampled SA (for mem --low-memory)\n");
     fprintf(stderr, "  version       print version number\n");
     fprintf(stderr, "Run `bwa-mem3 <command> --help` for command-specific options.\n");
     return 1;
@@ -430,6 +431,8 @@ int main(int argc, char* argv[])
     {
         return main_shm(argc - 1, argv + 1);
     }
+    else if (strcmp(argv[1], "tsa16") == 0)
+        return main_tsa16(argc - 1, argv + 1);
     else if (strcmp(argv[1], "re-sa") == 0)
     {
         return main_resa(argc - 1, argv + 1);

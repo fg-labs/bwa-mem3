@@ -52,6 +52,7 @@
 #include <signal.h>        /* kill(pid, 0) liveness probe */
 #include <time.h>
 #include <atomic>
+#include <new>             /* std::bad_alloc */
 #include <string>
 #include <vector>
 
@@ -512,7 +513,20 @@ static void ctl_remove(void *m, const char *name)
  * layout it knows. The one test every reader of a segment header makes. */
 static bool shm_header_known(const bwa_shm_header_t *h)
 {
-    return h->version == BWA_SHM_VERSION && h->cp_layout <= BWA_SHM_CP_LAYOUT_COMPACT;
+    return h->version == BWA_SHM_VERSION && h->cp_layout <= BWA_SHM_CP_LAYOUT_LOWMEM;
+}
+
+/* A known checkpoint layout (BWA_SHM_CP_LAYOUT_*) as the messages name it:
+ * bare, and with the option that selects it. */
+static const char *shm_layout_short_name(unsigned cp_layout)
+{
+    return cp_layout == BWA_SHM_CP_LAYOUT_LOWMEM  ? "low-memory" :
+           cp_layout == BWA_SHM_CP_LAYOUT_COMPACT ? "compact" : "default";
+}
+static const char *shm_layout_name(unsigned cp_layout)
+{
+    return cp_layout == BWA_SHM_CP_LAYOUT_LOWMEM  ? "low-memory (--low-memory)" :
+           cp_layout == BWA_SHM_CP_LAYOUT_COMPACT ? "compact (--compact-occ)" : "default";
 }
 
 /* Segment states, from the header (see bwa_shm_header_t). */
@@ -969,8 +983,9 @@ static uint64_t stage_token(void)
 extern "C" {
 
 int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
-                    int target_sa_compx, int n_threads, bool compact)
+                    int target_sa_compx, int n_threads, bool compact, bool low_memory)
 {
+    if (low_memory) compact = true;
     if (prefix == NULL || layout == NULL) return -1;
 
     memset(layout, 0, sizeof(*layout));
@@ -1115,7 +1130,7 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
              * a no-op one included, so the rule does not depend on the index. */
             fprintf(stderr,
                 "[E::%s] -u (SA densify) cannot be combined with the compact checkpoint layout "
-                "(--compact-occ); stage one or the other\n", __func__);
+                "(--compact-occ or --low-memory); stage one or the other\n", __func__);
             err_fclose(cp);
             bwa_shm_layout_free(layout);
             return -1;
@@ -1172,6 +1187,36 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
         return -1;
     }
 
+    /* --low-memory stages the index's text-sampled SA (FMI_search::tsa_open_checked),
+     * which must be present and match, in place of the row samples. */
+    if (low_memory) {
+        const int cfd = open(cp_path, O_RDONLY);
+        struct stat cst;
+        const char *why = "the .bwt.2bit.64 could not be read";
+        int64_t n_marked = 0;
+        int tfd = -1;
+        if (cfd >= 0 && fstat(cfd, &cst) == 0)
+            tfd = FMI_search::tsa_open_checked(prefix, cfd, (int64_t)cst.st_size, layout->reference_seq_len,
+                                               layout->sentinel_index, &n_marked, &why, layout->tsa_vmin,
+                                               layout->densify_threads, &layout->tsa_payload,
+                                               /*check_text=*/true, &layout->tsa_pac_hash);
+        if (cfd >= 0) close(cfd);
+        if (tfd < 0) {
+            FMI_search::tsa_report(__func__, prefix, why, /*mem=*/false);
+            bwa_shm_layout_free(layout);
+            return -1;
+        }
+        close(tfd);
+        layout->tsa = true;
+        layout->tsa_n = n_marked;
+    }
+    if (layout->tsa) {
+        const int64_t n_pairs = FMI_search::tsa_pairs_for(layout->reference_seq_len);
+        cp_sec_bytes = 2 * n_pairs * (int64_t)sizeof(CP_OCC_PLANES);
+        sa_ms_bytes = 0;
+        sa_ls_bytes = 0;
+    }
+
     /* 3. REF_STRING (.0123) is never staged or stat'd: `mem` fetches bases
      *    from `.pac`. (bns_only, below, separately drops PAC.) */
     layout->ref_string_len = 0;
@@ -1193,7 +1238,7 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
     int64_t pac_bytes         = bns_only ? 0 : (bns->l_pac / 4 + 1);
 
     /* 6. Lay out sections at 64-byte aligned offsets. */
-    const uint32_t N_SECTIONS = compact ? 12 : 10;
+    const uint32_t N_SECTIONS = layout->tsa ? 15 : compact ? 12 : 10;
     uint64_t cursor = sizeof(bwa_shm_header_t)
                     + (uint64_t)N_SECTIONS * sizeof(bwa_shm_section_t);
     cursor = (cursor + 63ull) & ~63ull;
@@ -1220,6 +1265,12 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
         place(BWA_SHM_SEC_FMI_CP_BASE,   cp_base_bytes,                          10);
         place(BWA_SHM_SEC_FMI_CP_LAYOUT, (int64_t)BWA_SHM_FMI_CP_LAYOUT_BYTES,   11);
     }
+    if (layout->tsa) {
+        const int64_t n_pairs = FMI_search::tsa_pairs_for(layout->reference_seq_len);
+        place(BWA_SHM_SEC_FMI_TSA_RANK, n_pairs * (int64_t)sizeof(uint32_t),        12);
+        place(BWA_SHM_SEC_FMI_TSA_VAL,  layout->tsa_n * (int64_t)sizeof(uint32_t),  13);
+        place(BWA_SHM_SEC_FMI_TSA_META, (int64_t)sizeof layout->tsa_vmin,          14);
+    }
 
     if (cursor > BWA_SHM_MAX_TOTAL_SIZE) {
         fprintf(stderr,
@@ -1235,12 +1286,20 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
     return 0;
 }
 
+/* A function try block: an allocation that throws while the sections are written
+ * (the checkpoint conversion's and the densify pass's worker lists, among others) is
+ * -1, like any other failure here, so the stager rolls its segment back rather than
+ * the process ending with it half written. The header is published last, so a
+ * throw never leaves a published segment. */
 int bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest)
-{
+try {
     if (layout == NULL || dest == NULL || layout->bns == NULL) return -1;
-    if (layout->compact && (uintptr_t)dest % alignof(CP_OCC_PLANES) != 0) {
-        fprintf(stderr, "[E::%s] compact destination must be %zu-byte aligned\n",
-                __func__, alignof(CP_OCC_PLANES));
+    /* The low-memory layout's paired counts find a record's pair by masking its
+     * address to 64 bytes (FMI_search::cp_pair0), so its destination must be 64-byte
+     * aligned (section offsets are multiples of 64 from it). */
+    const size_t dest_align = layout->tsa ? 2 * sizeof(CP_OCC_PLANES) : alignof(CP_OCC_PLANES);
+    if (layout->compact && (uintptr_t)dest % dest_align != 0) {
+        fprintf(stderr, "[E::%s] compact destination must be %zu-byte aligned\n", __func__, dest_align);
         return -1;
     }
     const bntseq_t *bns = (const bntseq_t *)layout->bns;
@@ -1283,6 +1342,7 @@ int bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest)
         err_fclose(cp);
         return -1;
     }
+    bool tsa_staged = false;   /* the text-sampled SA replaced the row samples (cp closed) */
     if (!layout->compact) {
         /* CP_OCC first (identical in both modes). */
         err_fread_noeof(dest + sec[1].offset, 1, (size_t)sec[1].size, cp);
@@ -1298,7 +1358,10 @@ int bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest)
         /* layout->count is +1-adjusted; the conversion checks the raw C[] array */
         int64_t raw_count[5];
         for (int i = 0; i < 5; ++i) raw_count[i] = layout->count[i] - 1;
-        const bool sized = (uint64_t)n_cp * sizeof(CP_OCC_PLANES) == sec[1].size;
+        /* the low-memory layout holds whole 128-row pairs: an odd record count
+         * gets a pad record, zeroed below */
+        const int64_t n_rec = layout->tsa ? 2 * FMI_search::tsa_pairs_for(layout->reference_seq_len) : n_cp;
+        const bool sized = (uint64_t)n_rec * sizeof(CP_OCC_PLANES) == sec[1].size;
         /* An allocation or read failure returns here (io_err) rather than
          * exiting, so the stage is rolled back like any other failure. */
         char io_err[256] = "";
@@ -1331,8 +1394,45 @@ int bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest)
             err_fclose(cp);
             return -1;
         }
+        if (layout->tsa) {
+            /* The text-sampled SA in place of the row samples: the pad record of an odd
+             * record count zeroed, the marks into the pairs' second records, the rank
+             * directory and the values into their sections. */
+            CP_OCC_PLANES *planes = (CP_OCC_PLANES *)(dest + sec[1].offset);
+            if (n_rec > n_cp) memset(&planes[n_cp], 0, sizeof(CP_OCC_PLANES));
+            struct stat cst;
+            int64_t n_marked = -1;
+            uint64_t payload = 0;
+            const char *why = NULL;
+            const int tfd = fstat(fileno(cp), &cst) != 0 ? -1
+                : FMI_search::tsa_open_checked(layout->prefix, fileno(cp), (int64_t)cst.st_size,
+                                               layout->reference_seq_len, layout->sentinel_index,
+                                               &n_marked, &why, NULL, layout->densify_threads, &payload,
+                                               /*check_text=*/false);
+            /* bwa_shm_compute checked the file against the text (the .pac hash); the same
+             * payload hash here says this is still that file, and tsa_read_into checks the
+             * payload against it as it reads. */
+            if (tfd < 0) FMI_search::tsa_report(__func__, layout->prefix, why ? why : "it cannot be checked",
+                                                /*mem=*/false);
+            else if (payload != layout->tsa_payload)
+                fprintf(stderr, "[E::%s] %s" TSA_FILENAME_SUFFIX " changed while it was being staged\n", __func__,
+                        layout->prefix);
+            memcpy(dest + sec[14].offset, layout->tsa_vmin, sizeof layout->tsa_vmin);
+            const bool tok = tfd >= 0 && n_marked == layout->tsa_n && payload == layout->tsa_payload &&
+                FMI_search::tsa_read_into(tfd, layout->prefix, planes, (uint32_t *)(dest + sec[12].offset),
+                                          (uint32_t *)(dest + sec[13].offset), n_rec / 2, n_marked,
+                                          layout->tsa_vmin, layout->densify_threads, payload);
+            if (tfd >= 0) close(tfd);
+            err_fclose(cp);
+            if (!tok) {
+                fprintf(stderr, "[E::%s] staging the text-sampled SA of %s failed\n", __func__, layout->prefix);
+                return -1;
+            }
+            tsa_staged = true;
+        }
     }
 
+    if (!tsa_staged) {
     const int hi_log2 = FMI_search::sa_hi_log2_for(layout->reference_seq_len);
     /* SA_MS: the packed high parts. Both branches assign every word of the section. */
     uint64_t *hi_dst = (uint64_t *)(dest + sec[2].offset);
@@ -1425,6 +1525,8 @@ int bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest)
             layout->densify_threads, layout->densify_threads == 1 ? "" : "s");
     }
 
+    }   /* !tsa_staged */
+
     /* 5. BNS_STRUCT, BNS_AMBS, BNS_ANNS — all small. SAM-A3: pos2rid_bucket is
      * a derived, process-private heap allocation that the attach path rebuilds
      * against its own anns[] (bwa_idx_load_ele_from_shm), so stage a NULL
@@ -1459,6 +1561,28 @@ int bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest)
         path_concat2(pac_path, layout->prefix, ".pac");
         FILE *fp = xopen(pac_path, "rb");
         err_fread_noeof(dest + sec[8].offset, 1, (size_t)sec[8].size, fp);
+        if (layout->tsa) {
+            /* The text-sampled SA is bound to the text it indexes: hash the bytes just
+             * copied, with the file's trailing bytes read from the same open file
+             * (a .pac ends a byte or two past the section), against the hash the
+             * checked <prefix>.tsa16 records, so a .pac replaced since bwa_shm_compute
+             * checked it is refused before the header is published. */
+            uint8_t tail[16];
+            const size_t n_tail = fread(tail, 1, sizeof tail, fp);
+            const bool more = n_tail == sizeof tail;   /* longer than any .pac of this section */
+            const uint64_t h = more ? 0 : FMI_search::tsa_pac_hash_of(dest + sec[8].offset, (int64_t)sec[8].size,
+                                                                     tail, (int64_t)n_tail, layout->densify_threads);
+            if (more || h != layout->tsa_pac_hash) {
+                if (!more && h == 0)
+                    fprintf(stderr, "[E::%s] out of memory checking %s; staging stopped\n", __func__, pac_path);
+                else
+                    fprintf(stderr, "[E::%s] %s changed while it was being staged (it no longer matches the hash "
+                            "%s" TSA_FILENAME_SUFFIX " records); staging stopped\n", __func__, pac_path,
+                            layout->prefix);
+                err_fclose(fp);
+                return -1;
+            }
+        }
         err_fclose(fp);
     }
 
@@ -1479,7 +1603,8 @@ int bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest)
     memset(&hdr, 0, sizeof(hdr));
     hdr.version     = BWA_SHM_VERSION;
     hdr.n_sections  = (uint16_t)layout->n_sections;
-    hdr.cp_layout   = layout->compact ? BWA_SHM_CP_LAYOUT_COMPACT : BWA_SHM_CP_LAYOUT_DEFAULT;
+    hdr.cp_layout   = layout->tsa ? BWA_SHM_CP_LAYOUT_LOWMEM
+                    : layout->compact ? BWA_SHM_CP_LAYOUT_COMPACT : BWA_SHM_CP_LAYOUT_DEFAULT;
     hdr.total_size  = layout->total_size;
     hdr.reserved[0] = layout->stager_pid;
     hdr.reserved[1] = layout->stage_token;
@@ -1487,6 +1612,9 @@ int bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest)
            sizeof(hdr) - sizeof(hdr.magic));
     __atomic_store_n((uint64_t *)dest, BWA_SHM_MAGIC, __ATOMIC_RELEASE);
     return 0;
+} catch (const std::bad_alloc &) {
+    fprintf(stderr, "[E::bwa_shm_pack_into] out of memory while staging the index\n");
+    return -1;
 }
 
 void bwa_shm_layout_free(bwa_shm_layout_t *layout)
@@ -1538,11 +1666,13 @@ static int list_cb(int64_t l_mem, const char *name, void * /*ctx*/)
 {
     bwa_shm_header_t hdr;
     const seg_state st = name_state(name, &hdr);
-    const bool compact = st == SEG_COMPLETE && hdr.cp_layout == BWA_SHM_CP_LAYOUT_COMPACT;
+    const bool compact = st == SEG_COMPLETE && (hdr.cp_layout == BWA_SHM_CP_LAYOUT_COMPACT ||
+                                                hdr.cp_layout == BWA_SHM_CP_LAYOUT_LOWMEM);
+    const bool tsa = st == SEG_COMPLETE && hdr.cp_layout == BWA_SHM_CP_LAYOUT_LOWMEM;
     std::printf("%s\t%lld%s\n", name, (long long)l_mem,
                 st == SEG_STAGING || st == SEG_DEAD ? "\tincomplete" :
                 st == SEG_ABSENT ? "\tmissing" : st == SEG_BAD ? "\tunusable" :
-                compact ? "\tcompact" : "");
+                tsa ? "\tcompact\ttsa16" : compact ? "\tcompact" : "");
     return 0;
 }
 
@@ -1910,21 +2040,21 @@ static bool huge_removed(int id)
  * checkpoint layout, -1 with an error if it holds the other one (one segment
  * per index; `shm -d` first to restage it). */
 static int staged_layout_check(const char *func, const char *prefix,
-                               const bwa_shm_header_t *hdr, bool compact)
+                               const bwa_shm_header_t *hdr, bool compact, bool low_memory)
 {
-    const bool staged_compact = hdr->cp_layout == BWA_SHM_CP_LAYOUT_COMPACT;
-    if (staged_compact == compact) return 0;
+    const unsigned want = low_memory ? BWA_SHM_CP_LAYOUT_LOWMEM
+                        : compact ? BWA_SHM_CP_LAYOUT_COMPACT : BWA_SHM_CP_LAYOUT_DEFAULT;
+    if (hdr->cp_layout == want) return 0;
     std::fprintf(stderr, "[E::%s] index '%s' is already in shm with the %s checkpoint layout; "
                  "run bwa-mem3 shm -d first (it drops every staged index) to stage it with the "
-                 "%s one\n", func, prefix,
-                 staged_compact ? "compact (--compact-occ)" : "default",
-                 compact ? "compact (--compact-occ)" : "default");
+                 "%s one\n", func, prefix, shm_layout_name(hdr->cp_layout), shm_layout_name(want));
     return -1;
 }
 
 int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
-                  int n_threads, bool huge, bool compact)
+                  int n_threads, bool huge, bool compact, bool low_memory)
 {
+    if (low_memory) compact = true;
     if (prefix == NULL || prefix[0] == '\0') {
         std::fprintf(stderr, "[E::%s] empty prefix\n", __func__);
         return -1;
@@ -1941,12 +2071,12 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
      * attach checks know that segment version alone. */
     if (huge && compact) {
         std::fprintf(stderr, "[E::%s] --huge-pages cannot be combined with the compact checkpoint "
-                     "layout (--compact-occ); nothing was staged\n", __func__);
+                     "layout (--compact-occ or --low-memory); nothing was staged\n", __func__);
         return -1;
     }
     if (compact && target_sa_compx >= 0) {
         std::fprintf(stderr, "[E::%s] -u (SA densify) cannot be combined with the compact checkpoint "
-                     "layout (--compact-occ); stage one or the other\n", __func__);
+                     "layout (--compact-occ or --low-memory); stage one or the other\n", __func__);
         return -1;
     }
     /* A host that cannot take a 1 GB stage refuses one whatever is staged. */
@@ -1955,12 +2085,12 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     /* 0. Already staged: skip the disk reads and the lock. Step 2 decides. */
     bwa_shm_header_t hdr;
     if (bwa_shm_test(prefix) == 1 && segment_state(idx_path, &hdr) == SEG_COMPLETE)
-        return staged_layout_check(__func__, prefix, &hdr, compact) != 0
+        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0
                ? -1 : report_already_staged(prefix, &hdr, huge);
 
     /* 1. Compute the layout (loads BNS; peeks scalars from the FMI file). */
     bwa_shm_layout_t layout;
-    if (bwa_shm_compute(prefix, &layout, bns_only, target_sa_compx, n_threads, compact) != 0) {
+    if (bwa_shm_compute(prefix, &layout, bns_only, target_sa_compx, n_threads, compact, low_memory) != 0) {
         std::fprintf(stderr, "[E::%s] failed to compute layout for '%s'\n",
                      __func__, prefix);
         return -1;
@@ -2015,7 +2145,7 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     const int probe_errno = errno;
     if (state == SEG_COMPLETE && ctl_find(g.ctl, name) != NULL) {
         g.unlock();   /* the header is copied: report without holding the stager lock */
-        return staged_layout_check(__func__, prefix, &hdr, compact) != 0
+        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0
                ? -1 : report_already_staged(prefix, &hdr, huge);
     }
     if (state == SEG_COMPLETE || state == SEG_BAD) {   /* never adopt or replace it */
@@ -2449,13 +2579,12 @@ uint8_t *bwa_shm_attach(const char *prefix, size_t *len_out, size_t *map_len_out
         return NULL;
     }
     /* A caller bound to one checkpoint layout (the seed facade, the tests)
-     * cannot use the other: decline it, so the load reads the disk. */
+     * cannot use another: decline it, so the load reads the disk. */
     if (cp_layout >= 0 && (unsigned)cp_layout != hdr.cp_layout) {
         std::fprintf(stderr, "[W::%s] '%s' is staged in shared memory with the %s checkpoint "
                      "layout and this load uses the %s one; not attaching it, so a private copy "
                      "loads from disk\n", __func__, name,
-                     hdr.cp_layout == BWA_SHM_CP_LAYOUT_COMPACT ? "compact" : "default",
-                     cp_layout == (int)BWA_SHM_CP_LAYOUT_COMPACT ? "compact" : "default");
+                     shm_layout_short_name(hdr.cp_layout), shm_layout_short_name((unsigned)cp_layout));
         bwa_shm_detach((uint8_t *)m, len);
         return NULL;
     }
@@ -2517,9 +2646,20 @@ int bwa_shm_section_find(const uint8_t *base, uint32_t kind,
     return -1;
 }
 
+unsigned bwa_shm_segment_layout(const uint8_t *base)
+{
+    return base != NULL ? ((const bwa_shm_header_t *)base)->cp_layout : BWA_SHM_CP_LAYOUT_DEFAULT;
+}
+
 int bwa_shm_segment_compact(const uint8_t *base)
 {
-    return base != NULL && ((const bwa_shm_header_t *)base)->cp_layout == BWA_SHM_CP_LAYOUT_COMPACT;
+    const unsigned l = bwa_shm_segment_layout(base);
+    return l == BWA_SHM_CP_LAYOUT_COMPACT || l == BWA_SHM_CP_LAYOUT_LOWMEM;
+}
+
+const char *bwa_shm_cp_layout_name(unsigned cp_layout)
+{
+    return cp_layout <= BWA_SHM_CP_LAYOUT_LOWMEM ? shm_layout_short_name(cp_layout) : "unknown";
 }
 
 /* Resolve the on-disk prefix for `bwa-mem3 shm --meth <idxbase>` so that
@@ -2579,21 +2719,30 @@ static int hint_missing_meth_flag(const char *prefix)
 static void print_shm_usage(void)
 {
     std::fprintf(stderr,
-        "\nUsage: bwa-mem3 shm [-d|-l|--help] [--meth] [--compact-occ] [--huge-pages] [-u INT] [-t INT] [idxbase]\n\n"
+        "\nUsage: bwa-mem3 shm [-d|-l|--help] [--meth] [--compact-occ|--low-memory] [--huge-pages] [-u INT] [-t INT] [idxbase]\n\n"
         "Options:\n"
         "  -d        destroy all indices in shared memory (matches bwa v1 behavior)\n"
         "  -l        list indices in shared memory; a third column flags\n"
-        "            incomplete, missing or unusable entries, and `compact` marks\n"
-        "            one staged with --compact-occ\n"
+        "            incomplete, missing or unusable entries, `compact` marks\n"
+        "            one staged with --compact-occ, and `compact tsa16` one staged\n"
+        "            with --low-memory\n"
         "  --meth    stage a `bwa-mem3 index --meth` index — auto-appends\n"
         "            `.meth` to <idxbase>, mirroring `mem --meth`\n"
         "  --compact-occ\n"
         "            stage the FM-index occurrence checkpoints in the 32-byte\n"
         "            compact layout (about 3 GB less shared memory on hg38); `mem`\n"
         "            attaches it with or without --compact-occ. One layout per\n"
-        "            index: run `shm -d` to restage in the other. BWA3_COMPACT_OCC\n"
+        "            index: run `shm -d` to restage in another. BWA3_COMPACT_OCC\n"
         "            does not apply to `shm`. Not with -u, -l, -d or\n"
         "            --huge-pages (a 1 GB stage holds the default layout)\n"
+        "  --low-memory\n"
+        "            stage the `mem --low-memory` layout: the compact layout with\n"
+        "            paired counts plus the text-sampled suffix array from\n"
+        "            <idxbase>.tsa16 (about 1.5 GB less again on hg38); fails if\n"
+        "            that file is missing or stale. `mem` attaches it with or\n"
+        "            without --low-memory. BWA3_LOW_MEMORY does not apply to\n"
+        "            `shm`. Not with -u, -l, -d or --huge-pages (as\n"
+        "            --compact-occ)\n"
         "  -u INT    densify the staged SA sample table to sample-rate shift INT\n"
         "            (in [0,6]) when it is denser than the on-disk rate. Trades a\n"
         "            one-time staging cost + extra shared memory for faster SA\n"
@@ -2644,6 +2793,7 @@ int main_shm(int argc, char *argv[])
     int n_threads = 1;          /* worker count for the -u densify pass / compact conversion */
     bool compact = false;       /* --compact-occ (only `mem` reads BWA3_COMPACT_OCC) */
     int huge = 0;               /* --huge-pages */
+    bool low_memory = false;    /* --low-memory (only `mem` reads BWA3_LOW_MEMORY) */
 
     /* Pre-scan for --help / -h. getopt_long would treat -h as unknown
      * (no short opt declared) and print a generic error, but the top-level
@@ -2676,6 +2826,7 @@ int main_shm(int argc, char *argv[])
     static struct option long_opts[] = {
         {"meth",    no_argument,       0, 1000},
         {"compact-occ", no_argument,   0, 1002},
+        {"low-memory", no_argument,    0, 1003},
         {"threads", required_argument, 0, 't' },
         {"huge-pages", no_argument,    0, 1001},
         {0,         0,                 0, 0   }
@@ -2686,6 +2837,7 @@ int main_shm(int argc, char *argv[])
         else if (c == 1000)  meth    = 1;
         else if (c == 1002)  compact = true;
         else if (c == 1001)  huge    = 1;
+        else if (c == 1003)  low_memory = true;
         else if (c == 't') {
             /* Worker count for the -u densify pass. Bare positive integer;
              * clamped to a sane upper bound so a fat-fingered value can't spin
@@ -2739,18 +2891,23 @@ int main_shm(int argc, char *argv[])
             "[E::%s] --threads cannot be combined with -l or -d\n", __func__);
         return 1;
     }
+    if (low_memory && (to_list || to_drop)) {
+        std::fprintf(stderr, "[E::%s] --low-memory cannot be combined with -l or -d\n", __func__);
+        return 1;
+    }
     if (compact && (to_list || to_drop)) {
         std::fprintf(stderr,
             "[E::%s] --compact-occ cannot be combined with -l or -d\n", __func__);
         return 1;
     }
-    if (compact && target_sa_compx >= 0) {
+    if ((compact || low_memory) && target_sa_compx >= 0) {
         std::fprintf(stderr,
-            "[E::%s] --compact-occ cannot be combined with -u: the densify walk reads the "
-            "index file's checkpoint layout, which a compact segment does not hold\n", __func__);
+            "[E::%s] %s cannot be combined with -u: the densify walk reads the "
+            "index file's checkpoint layout, which a compact segment does not hold\n", __func__,
+            low_memory ? "--low-memory" : "--compact-occ");
         return 1;
     }
-    if (n_threads > 1 && target_sa_compx < 0 && !compact) {
+    if (n_threads > 1 && target_sa_compx < 0 && !compact && !low_memory) {
         std::fprintf(stderr,
             "[W::%s] --threads only affects the -u densify pass and the "
             "--compact-occ conversion; ignoring without either\n", __func__);
@@ -2799,7 +2956,7 @@ int main_shm(int argc, char *argv[])
         /* --meth stages a SEED-only segment: omit PAC + REF_STRING (.0123),
          * which `mem --meth` never reads. Saves ~14.5 GB of shm on hg38. */
         if (bwa_shm_stage(user_prefix, /*bns_only=*/meth != 0, target_sa_compx,
-                          n_threads, huge != 0, compact) < 0) {
+                          n_threads, huge != 0, compact, low_memory) < 0) {
             std::fprintf(stderr,
                 "[E::%s] failed to stage '%s' in shared memory\n",
                 __func__, user_prefix);

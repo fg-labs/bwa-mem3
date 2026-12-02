@@ -1,6 +1,6 @@
 # CLI Reference Overview
 
-bwa-mem3 exposes five subcommands: `index`, `mem`, `shm`, `re-sa`, and
+bwa-mem3 exposes six subcommands: `index`, `mem`, `shm`, `re-sa`, `tsa16`, and
 `version`. Run `bwa-mem3 <subcommand> --help` to see the full option list for any
 command.
 
@@ -47,6 +47,10 @@ suffix-array table on the fly (`-u`).
 **[re-sa](re-sa.md)** resamples an existing index's on-disk suffix-array table
 to a new sample rate in place, changing the space/speed trade-off without
 rebuilding from the FASTA. It is the on-disk counterpart of `shm -u`.
+
+**[tsa16](tsa16.md)** builds `<idxbase>.tsa16`, the text-sampled suffix array that
+`mem --low-memory` reads in place of the index's row samples, from an existing
+index (`index --low-memory` writes it at build time).
 
 **[version](version.md)** prints the bwa-mem3 release version and, when
 mimalloc is compiled in, the mimalloc version.

@@ -54,6 +54,16 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 
 #define DUMMY_CHAR 6
 
+/* The paired compact layout's count granularity (--low-memory): one set of counts
+ * per pair of 64-row records, 128 rows (FMI_search::cp_pair0). */
+#define CP_PAIR_SHIFT 7
+#define CP_PAIR_ROWS  128
+/* The text-sampled SA (--low-memory, FMI_search::tsa_on): a row is sampled when
+ * its SA value is a multiple of 1 << TSA_SHIFT (16; the `.tsa16` file). */
+#define TSA_SHIFT 4
+/* Its sidecar file, <prefix> TSA_FILENAME_SUFFIX (FMI_search::tsa_path). */
+#define TSA_FILENAME_SUFFIX ".tsa16"
+
 #define assert_not_null(x, size, cur_alloc) \
         if (x == NULL) { fprintf(stderr, "Allocation of %0.2lf GB for " #x " failed.\nCurrent Allocation = %0.2lf GB\n", size * 1.0 /(1024*1024*1024), cur_alloc * 1.0 /(1024*1024*1024)); exit(EXIT_FAILURE); }
 
@@ -342,16 +352,20 @@ class FMI_search: public indexEle
      * load_index() attaches only a segment of this layout and loads from disk
      * otherwise, so a caller that never calls prefer_staged_layout() (the seed
      * facade, the tests) always gets the layout it set.
-     * set_compact_occ() after an index is loaded is refused (exit). */
+     * set_compact_occ() after an index is loaded is refused (exit).
+     * The layout setters share one state, so call order matters: set_compact_occ(false)
+     * also turns off set_low_memory() and set_paired_counts() (they need the compact
+     * layout); set_compact_occ(true) keeps them. */
     void set_compact_occ(bool on);
     bool compact_occ() const { return cp_compact; }
     /* main_mem only: load_index() attaches an index staged in shared memory
-     * whatever its checkpoint layout, which then replaces set_compact_occ()'s
-     * choice (that choice applies to a disk load). `requested`: the user chose
-     * the layout explicitly (--compact-occ or BWA3_COMPACT_OCC), so a staged
-     * index of the other layout is reported with a [W::load_index] line; with
-     * no request, attaching a compact one is noted with an [M::load_index] line.
-     * Before load_index(). */
+     * whatever its checkpoint layout (default, compact or low-memory), which
+     * then replaces set_compact_occ()'s and set_low_memory()'s choice (that
+     * choice applies to a disk load). `requested`: the user chose the layout
+     * explicitly (--compact-occ, --low-memory, BWA3_COMPACT_OCC or
+     * BWA3_LOW_MEMORY), so a staged index of another layout is reported with a
+     * [W::load_index] line; with no request, attaching a compact or low-memory
+     * one is noted with an [M::load_index] line. Before load_index(). */
     void prefer_staged_layout(bool requested);
     /* main_mem's (and the tests') reading of BWA3_COMPACT_OCC: on for a value
      * starting with '1'; a non-empty value starting with neither '0' nor '1' is
@@ -359,8 +373,118 @@ class FMI_search: public indexEle
      * '1', so it chose a layout. The library never reads it on its own. */
     static bool compact_occ_env(bool *set = NULL);
 
-    /* The compact layout's checkpoint conversion, for `shm --compact-occ`
-     * (bwa_shm.cpp), which stages what a compact load_index() holds.
+    /* --low-memory (set_low_memory; main_mem: --low-memory or BWA3_LOW_MEMORY):
+     * the compact layout with paired counts (cp_pair) and the text-sampled suffix
+     * array. A row r is sampled when SA[r] is a multiple of 16 (1 << TSA_SHIFT): its
+     * mark bit is set in the second record of r's 128-row pair (whose cp_count the
+     * paired layout never reads for a count, cp_pair0), and SA[r] / 16 is stored at
+     * r's rank among the marked rows (tsa_val). The rank is a per-pair u32
+     * (tsa_rank_dir) plus a popcount of the pair's marks before r. An LF walk then
+     * reaches a sampled row within 15 steps (mean 7.5), and the sentinel row (SA 0)
+     * is always marked, so the walk needs no sentinel test. The samples replace the
+     * file's row samples, which are then not loaded: on hg38 1.81 GB (1.61 GB of
+     * values, 0.20 GB of ranks; the marks take no memory of their own) instead of
+     * 3.32 GB. They live in the index's `<prefix>.tsa16` (bwa-mem3 tsa16, or index
+     * --low-memory), tied to the .bwt.2bit.64's checkpoints by a fingerprint;
+     * a disk load exits with an error when it is missing or does not match. A
+     * staged shm segment holds one layout (`shm --low-memory` stages this one,
+     * BWA_SHM_CP_LAYOUT_LOWMEM); load_index() attaches it as set_compact_occ()
+     * describes. Alignment output is byte-identical for the same SA sampling: as
+     * set_compact_occ() says, under --compat=bwa-mem2 a run attached to a denser
+     * staged table (a default-layout segment staged with `shm -u`) can report other
+     * coordinates than one reading the disk index. set_low_memory(true) also
+     * selects the compact layout; set_low_memory() after an index is loaded is
+     * refused (exit), as set_compact_occ() is. */
+    void set_low_memory(bool on);
+    bool low_memory() const { return tsa_want; }
+    /* main_mem's (and the tests') reading of BWA3_LOW_MEMORY, by
+     * compact_occ_env's rule. The library never reads it on its own. */
+    static bool low_memory_env(bool *set = NULL);
+    /* The paired count form alone, over the row samples (the tsa16 builder);
+     * before load_index(), as set_low_memory(). (true) also selects the compact
+     * layout; (false) also turns set_low_memory() off, which needs it. */
+    void set_paired_counts(bool on);
+    bool tsa_active() const { return tsa_on; }
+    /* `<prefix>.tsa16` into out; false if it does not fit. */
+    static bool tsa_path(char *out, size_t n, const char *prefix);
+    /* Build the samples in memory from the loaded row samples (compact layout with
+     * paired counts, row samples loaded, tsa not active), by LF walks from every row
+     * sample to the next. Returns the number of marked rows, or -1 if the index
+     * cannot hold them (more than 2^36 rows, or span-relative counts). Activates the
+     * text-sampled resolver; the row samples stay loaded (tsa_verify compares). */
+    int64_t tsa_build(int nthreads);
+    /* Every row's SA value from the text samples against the row samples' walk;
+     * returns the number of rows that differ (0 on a correct build). A walk that
+     * finds no mark within 15 LF steps counts as differing, and samples without the
+     * sentinel row marked at 0 return 1 before any walk (one could never end). */
+    int64_t tsa_verify(int nthreads);
+    /* Write the active samples to `path` (atomically: an mkstemp temporary, then
+     * rename), with the header that binds them to this index (the checkpoint
+     * fingerprint and a hash of the whole `<prefix>.pac`, read with up to nthreads
+     * threads). want_fp / want_ph: that identity as tsa_index_identity took it before
+     * the index was loaded (0: take it now). The files are checked again just before
+     * the rename, which refuses a change that check sees; the check and the rename
+     * are not atomic with a rebuild, so index files replaced between them leave a
+     * file that loads refuse as stale. 0 on success; -2 when the index files changed
+     * (nothing written); -3 when the samples fail a check every reader makes (the
+     * mark count, the sentinel row's value 0, a value or threshold out of range) or
+     * their values are not the distinct values 0 .. marks - 1: the row samples they
+     * were built from are damaged; nothing written; -1 on any other failure (errno
+     * set by the failed system call, ENOMEM when out of memory, or 0 when the index
+     * files could not be read). The temporary is removed on every failure. */
+    int tsa_write(const char *path, int nthreads = 1, uint64_t want_fp = 0, uint64_t want_ph = 0) const;
+    /* The identity a `<prefix>.tsa16` header records for the index at prefix: the
+     * fingerprint of its .bwt.2bit.64 and the hash of its whole .pac (read with up to
+     * nthreads threads). False (both 0) when either file cannot be read, with errno
+     * ENOMEM when that is for want of memory. */
+    static bool tsa_index_identity(const char *prefix, int nthreads, uint64_t *fp, uint64_t *ph);
+    /* Whether the index at prefix can hold a text-sampled SA, from its .bwt.2bit.64
+     * header alone: 0 yes; 1 no, by the format's limits (more than 2^36 rows, or a
+     * base occurring 2^32 times or more); -1 the header cannot be read or is corrupt.
+     * *why is set when not 0. tsa16 and `index --low-memory` ask before building. */
+    static int tsa_index_ok(const char *prefix, const char **why);
+    /* The 128-row pairs of an index of ref_seq_len rows (tsa_rank_dir entries;
+     * a paired allocation holds 2 records per pair). */
+    static int64_t tsa_pairs_for(int64_t ref_seq_len);
+    /* Open `<prefix>.tsa16` and check it against the index (rows, sentinel, the
+     * fingerprint of the .bwt.2bit.64 open at cp_fd, and the hash of the whole
+     * `<prefix>.pac`, read with up to nthreads threads, unless check_text is false,
+     * for a caller that checked it already): its descriptor with *n_marked (and
+     * vmin_out[7] and *payload_out, the payload hash tsa_read_into checks, when
+     * given) set; or -1 with *why set to the reason (kTsaWhyPacUnreadable when the .pac itself cannot be
+     * read, kTsaWhyNoMemory when there is no memory to hash it). Shared by the disk loader and the shm
+     * stager. */
+    static int tsa_open_checked(const char *prefix, int cp_fd, int64_t cp_file_size, int64_t ref_seq_len,
+                                int64_t sentinel, int64_t *n_marked, const char **why,
+                                int64_t *vmin_out = NULL, int nthreads = 1, uint64_t *payload_out = NULL,
+                                bool check_text = true);
+    /* The same, with *pac_hash_out set too (bwa_shm_compute: the stager checks the
+     * PAC it copies against it). */
+    static int tsa_open_checked(const char *prefix, int cp_fd, int64_t cp_file_size, int64_t ref_seq_len,
+                                int64_t sentinel, int64_t *n_marked, const char **why, int64_t *vmin_out,
+                                int nthreads, uint64_t *payload_out, bool check_text, uint64_t *pac_hash_out);
+    /* The .pac hash (the one a `<prefix>.tsa16` header records) of a file whose
+     * bytes are a[0 .. na) followed by b[0 .. nb), from memory, on up to nthreads
+     * threads; 0 when out of memory. The shm stager hashes the PAC it copied. */
+    static uint64_t tsa_pac_hash_of(const void *a, int64_t na, const void *b, int64_t nb, int nthreads);
+    static const char *const kTsaWhyPacUnreadable;
+    static const char *const kTsaWhyNoMemory;
+    /* Print the --low-memory error for `why`, naming the command that builds the
+     * file (`mem`: and how to run without the mode). */
+    static void tsa_report(const char *func, const char *prefix, const char *why, bool mem);
+    /* Read a checked file (tsa_open_checked's fd) into compact records `planes`
+     * (the marks, into the pairs' second records), fill the rank directory and
+     * read the values. False (with a message) on a read error, out of memory, marks
+     * that disagree with the header, a value out of range, or marks, values and
+     * thresholds `vmin` (the ones the caller installs: tsa_open_checked's vmin_out)
+     * that do not match `payload` (the header's payload hash, tsa_open_checked's
+     * *payload_out). */
+    static bool tsa_read_into(int fd, const char *prefix, CP_OCC_PLANES *planes, uint32_t *rank_dir,
+                              uint32_t *val, int64_t n_pairs, int64_t n_marked, const int64_t vmin[7],
+                              int nthreads, uint64_t payload);
+    /* The compact layout's checkpoint conversion, for `shm --compact-occ` and
+     * `shm --low-memory` (bwa_shm.cpp), which stage what a compact load_index()
+     * holds (the low-memory stage adds its pad record and marks after it).
      * cp_compact_form: the span size and count form a compact load picks for
      * the index whose RAW (on-disk, unadjusted) cumulative counts are
      * raw_count. cp_compact_convert: converts the checkpoint records of the
@@ -765,8 +889,89 @@ private:
          * cp_occ holds the file's CP_OCC records (default; NULL when compact),
          * cp_planes the CP_OCC_PLANES form (compact; NULL otherwise). */
         bool cp_compact;
+        /* The compact layout's paired count form (--low-memory, set_low_memory or
+         * set_paired_counts): counts read once per 128 rows (cp_pair0), so the second
+         * record of each pair is free for the text-sampled SA's marks. Only with
+         * cp_compact, and only on a narrow index (!cp_wide). */
+        bool cp_pair;
         CP_OCC *cp_occ;
         CP_OCC_PLANES *cp_planes;
+        /* The text-sampled SA (set_low_memory). tsa_on: active (compact layout, marks
+         * installed, tsa_rank_dir and tsa_val filled); the row samples are then
+         * NULL unless tsa_build made them active over the loaded row samples.
+         * tsa_rank_dir: marked rows before each 128-row pair (tsa_n_pairs
+         * entries); tsa_val: SA / 16 of each marked row, by rank (tsa_n). Both
+         * owned (_mm_malloc) unless tsa_shm, when they alias the shm segment. */
+        bool tsa_want;
+        bool tsa_on;
+        bool tsa_shm;
+        /* --compat=bwa-mem2's sentinel rule (tsa_resolve_batch_t): the least SA value
+         * of a row sample, for each row stride (tsa_vmin_all[c], c = 0..6) and for this
+         * index's (tsa_vmin). */
+        int64_t tsa_vmin;
+        int64_t tsa_vmin_all[7];
+        uint32_t *tsa_rank_dir;
+        uint32_t *tsa_val;
+        int64_t tsa_n;
+        int64_t tsa_n_pairs;
+        /* A uint64_t that may alias other types: the mark words live in the
+         * uint32_t cp_count storage of a pair's second record. */
+        typedef uint64_t __attribute__((may_alias)) tsa_mark_word_t;
+        /* The mark words of row r's pair (two words, rows 0..63 and 64..127 of
+         * the pair, bit 63 - j for row j, MSB-first like the planes). */
+        inline const tsa_mark_word_t *tsa_marks(int64_t r) const
+        {
+            return (const tsa_mark_word_t *)cp_planes[((r >> CP_PAIR_SHIFT) << 1) | 1].cp_count;
+        }
+        inline bool tsa_marked(int64_t r) const
+        {
+            return (tsa_marks(r)[(r >> CP_SHIFT) & 1] >> (CP_MASK - (r & CP_MASK))) & 1;
+        }
+        /* The index in tsa_val of marked row r. */
+        inline int64_t tsa_rank(int64_t r) const
+        {
+            const tsa_mark_word_t *m = tsa_marks(r);
+            uint64_t m0, m1;
+            cp_pair_masks(r, m0, m1);
+            return (int64_t)tsa_rank_dir[r >> CP_PAIR_SHIFT] + popcount64(m[0] & m0) + popcount64(m[1] & m1);
+        }
+        inline int64_t tsa_value(int64_t rank) const { return (int64_t)tsa_val[rank] << TSA_SHIFT; }
+        /* One LF step from row r on the paired counts (the text-sampled walks). */
+        inline int64_t tsa_lf(int64_t r) const
+        {
+            const CP_OCC_PLANES &blk = cp_planes[r >> CP_SHIFT];
+            const int b = cp_base_at(blk, r);
+            return count[b] + occ_at_t<true>(blk, r, b);
+        }
+        /* Fill rank_dir from the marks in planes' pairs (tsa_ranks: this object's);
+         * returns the marked rows. */
+        static int64_t tsa_fill_ranks(const CP_OCC_PLANES *planes, uint32_t *rank_dir, int64_t n_pairs);
+        /* tsa_report for a `mem` load, then exit non-zero. */
+        [[noreturn]] static void tsa_fail(const char *func, const char *prefix, const char *why);
+        int64_t tsa_ranks();
+        /* The fingerprint of the .bwt.2bit.64 at `fd` (`file_size` bytes): its header
+         * and 4096 evenly spaced checkpoint records. Changes with the BWT, not with
+         * the SA sample rate (re-sa keeps a sidecar valid). */
+        static uint64_t tsa_fingerprint(int fd, int64_t file_size, int64_t ref_seq_len);
+        /* Zero the marks (the pairs' second records' cp_count). */
+        void tsa_clear_marks();
+        /* Read the checked `<file_name>.tsa16` at fd (tsa_open_checked's descriptor, with
+         * n_marked marked rows; closed here) into the checkpoints, the rank directory and
+         * the values, and activate the text-sampled resolver. Exits on any failure (the
+         * marks have overwritten the second records' counts by then). */
+        void tsa_load(int fd, int64_t n_marked, uint64_t payload, int nthreads);
+        /* Exit if the sentinel row is not marked with value 0 (a corrupt file:
+         * every walk relies on it to end). */
+        void tsa_check_sentinel() const;
+        /* The text-sampled walk from row pos (pos >= 0). */
+        int64_t tsa_get_sa(int64_t pos) const;
+        /* get_sa_entries_prefetch's resolver under tsa_on: rows pos_ar[0, n) into
+         * coordArray[dst[i]]. */
+        void tsa_resolve_batch(const int64_t *pos_ar, const int64_t *dst, int64_t n,
+                               int64_t *coordArray, int drop_sentinel_offset) const;
+        template <bool DROP>
+        void tsa_resolve_batch_t(const int64_t *pos_ar, const int64_t *dst, int64_t n,
+                                 int64_t *coordArray) const;
         /* Compact layout only. cp_wide: some base occurs 2^32 times or more, so
          * a 32-bit count cannot hold it. Then each record's counts are relative
          * to the full counts at the first block of its 2^cp_span_shift-row span,
@@ -780,15 +985,19 @@ private:
         /* Compact load only: the one row below reference_seq_len whose record
          * sets no plane bit, checked against sentinel_index once it is read. */
         int64_t cp_empty_row;
-        /* Compact layout: the rows of the sentinel's block after the sentinel,
-         * the only rows whose A count the planes over-count (the sentinel row
-         * reads as A), tested as (uint64_t)(row - cp_sent_after) < cp_sent_len.
+        /* Compact layout: the rows of the sentinel's block (paired: its 128-row
+         * pair) after the sentinel, the only rows whose A count the planes
+         * over-count (the sentinel row reads as A, and a count in the pair's
+         * second record counts the whole first record), tested as
+         * (uint64_t)(row - cp_sent_after) < cp_sent_len.
          * Set by set_cp_sentinel() wherever sentinel_index is. */
         int64_t cp_sent_after;
         uint64_t cp_sent_len;
         void set_cp_sentinel() {
             cp_sent_after = sentinel_index + 1;
-            cp_sent_len = (uint64_t)(((sentinel_index >> CP_SHIFT) + 1) * CP_BLOCK_SIZE - 1 - sentinel_index);
+            cp_sent_len = cp_pair
+                ? (uint64_t)(((sentinel_index >> CP_PAIR_SHIFT) + 1) * CP_PAIR_ROWS - 1 - sentinel_index)
+                : (uint64_t)(((sentinel_index >> CP_SHIFT) + 1) * CP_BLOCK_SIZE - 1 - sentinel_index);
         }
 
         /* The compact layout's file-to-memory checkpoint transform (see
@@ -904,15 +1113,20 @@ private:
         const uint8_t       *ms1_pac = nullptr;
         int64_t              ms1_l_pac = 0;
         int32_t        seed_jump_depth;
-        /* prefer_staged_layout(): attach a staged index of either layout, and
-         * whether the layout set_compact_occ() chose was the user's request. */
+        /* prefer_staged_layout(): attach a staged index of any layout, and
+         * whether the layout set_compact_occ() / set_low_memory() chose was the
+         * user's request. */
         bool           cp_prefer_staged;
         bool           cp_layout_requested;
+        /* The staged layout (BWA_SHM_CP_LAYOUT_*) this object's choice asks for,
+         * and the switch to a staged segment's layout (before anything loads). */
+        unsigned       cp_layout_wanted() const;
+        void           set_staged_layout(unsigned cp_layout);
         static int64_t seed_jump_level_off(int L) { return (((int64_t)1 << (2 * L)) - 4) / 3; }
         static inline void seed_jump_prefetch(const SeedJumpEntry *e);
         void build_seed_jump_table(int n_threads);
         void seed_jump_children(int L, int64_t first, int64_t n);
-        template <bool PL> void seed_jump_children_t(int L, int64_t first, int64_t n);
+        template <int PL> void seed_jump_children_t(int L, int64_t first, int64_t n);
         static void *seed_jump_worker(void *arg);
 
         /* Defined inline so all hot callers (getSMEMs* and ls_advance_*)
@@ -1187,12 +1401,63 @@ private:
         static inline uint64_t cp_hx(int c) { return (uint64_t)((c >> 1) & 1) - 1; }
         static inline uint64_t cp_lx(int c) { return (uint64_t)(c & 1) - 1; }
 
-        /* Rows of `b`'s block before `pp` holding the base whose plane masks are
-         * hx/lx. On arm64 the planes and the row mask are loaded straight into d
-         * registers and only the count crosses back: arm64 has no scalar
-         * popcount, so a word built in general registers would cross twice. */
+        /* ---- The paired count layout (cp_pair, --low-memory) ----
+         * Template parameter P selects it in the primitives below (P false: the
+         * compact layout of --compact-occ, one count per 64-row record, unchanged).
+         * Paired, a count is read once per 128 rows: two records share each 64-byte
+         * line (the array is 64-byte aligned), and a count reads the line's first
+         * record's cp_count, so the second record's cp_count is free for the
+         * text-sampled SA's marks (tsa_marks). The occurrences of c before row pp are
+         * the first record's count plus c's rows of the pair before pp: all of the
+         * first record's 64 rows when pp is in the second record, and pp's own
+         * record's rows before pp. cp_pair0(b) is the line's first record (b itself
+         * for an even block); cp_pair_masks gives the row masks of the first record
+         * and of pp's record, (m0, m1): (mask, 0) for an even block, (all, mask) for
+         * an odd one, so b is read twice with m1 = 0 when it is the first record.
+         * Branch-free on the block's parity. */
+        static inline const CP_OCC_PLANES &cp_pair0(const CP_OCC_PLANES &b)
+        {
+            return *(const CP_OCC_PLANES *)((uintptr_t)&b & ~(uintptr_t)63);
+        }
+        static inline void cp_pair_masks(int64_t pp, uint64_t &m0, uint64_t &m1)
+        {
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
+            const uint64_t m = one_hot_mask_array[pp & CP_MASK];
+#else
+            const uint64_t m = occ_prefix_mask(pp & CP_MASK);
+#endif
+            const uint64_t odd = (uint64_t)0 - (uint64_t)((pp >> CP_SHIFT) & 1);
+            m0 = m | odd;
+            m1 = m & odd;
+        }
+        /* The record holding row pp's counts: b itself, or its pair's first record. */
+        template <bool P>
+        static inline const CP_OCC_PLANES &cp_cnt(const CP_OCC_PLANES &b) { return P ? cp_pair0(b) : b; }
+
+        /* Rows of `b`'s block (paired: of its 128-row pair) before `pp` holding the
+         * base whose plane masks are hx/lx. On arm64 the planes and the row mask are
+         * loaded straight into vector registers and only the count crosses back:
+         * arm64 has no scalar popcount, so a word built in general registers would
+         * cross twice. */
+        template <bool P>
         static inline int64_t cp_rows(const CP_OCC_PLANES &b, int64_t pp, uint64_t hx, uint64_t lx)
         {
+            if (P) {
+                const CP_OCC_PLANES &e = cp_pair0(b);
+                uint64_t m0, m1;
+                cp_pair_masks(pp, m0, m1);
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
+                const uint64x2_t h = vcombine_u64(vld1_u64(&e.hi), vld1_u64(&b.hi));
+                const uint64x2_t l = vcombine_u64(vld1_u64(&e.lo), vld1_u64(&b.lo));
+                const uint64x2_t m = vcombine_u64(vcreate_u64(m0), vcreate_u64(m1));
+                const uint64x2_t x = vandq_u64(vandq_u64(veorq_u64(h, vdupq_n_u64(hx)),
+                                                         veorq_u64(l, vdupq_n_u64(lx))), m);
+                return (int64_t) vaddvq_u8(vcntq_u8(vreinterpretq_u8_u64(x)));
+#else
+                return (int64_t) __builtin_popcountll((e.hi ^ hx) & (e.lo ^ lx) & m0)
+                     + (int64_t) __builtin_popcountll((b.hi ^ hx) & (b.lo ^ lx) & m1);
+#endif
+            }
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
             const uint64x1_t x = vand_u64(
                 vand_u64(veor_u64(vld1_u64(&b.hi), vcreate_u64(hx)),
@@ -1210,9 +1475,28 @@ private:
          * correction (cp_occ4_neon_sent): lanes [A, C] are ~hi & [~lo, lo] and [G, T] are
          * hi & [~lo, lo] under the row mask; cnt counts their bytes and three pairwise adds fold
          * each lane's eight bytes onto the checkpoint's 32-bit counts. A scalar popcount would
-         * cross to the vector unit and back per base. */
+         * cross to the vector unit and back per base. Paired, the two records give two-word
+         * planes H = [e.hi, b.hi] and L = [e.lo, b.lo] under M = [m0, m1] (cp_pair_masks), one
+         * vector per base, and four pairwise adds fold each base's sixteen bytes. */
+        template <bool P>
         __attribute__((always_inline)) static inline uint32x4_t cp_occ4_neon(const CP_OCC_PLANES &b, int64_t row)
         {
+            if (P) {
+                const CP_OCC_PLANES &e = cp_pair0(b);
+                uint64_t m0, m1;
+                cp_pair_masks(row, m0, m1);
+                const uint64x2_t pe = vld1q_u64(&e.hi);   /* [e.hi, e.lo] */
+                const uint64x2_t pb = vld1q_u64(&b.hi);   /* [b.hi, b.lo] */
+                const uint64x2_t h  = vzip1q_u64(pe, pb);
+                const uint64x2_t l  = vzip2q_u64(pe, pb);
+                const uint64x2_t m  = vcombine_u64(vcreate_u64(m0), vcreate_u64(m1));
+                const uint64x2_t mh = vandq_u64(m, h), mnh = vbicq_u64(m, h);
+                const uint8x16_t ac = vpaddq_u8(vcntq_u8(vreinterpretq_u8_u64(vbicq_u64(mnh, l))),
+                                                vcntq_u8(vreinterpretq_u8_u64(vandq_u64(mnh, l))));
+                const uint8x16_t gt = vpaddq_u8(vcntq_u8(vreinterpretq_u8_u64(vbicq_u64(mh, l))),
+                                                vcntq_u8(vreinterpretq_u8_u64(vandq_u64(mh, l))));
+                return vpadalq_u16(vld1q_u32(e.cp_count), vpaddlq_u8(vpaddq_u8(ac, gt)));
+            }
             const uint64x2_t flip = vcombine_u64(vcreate_u64(~0ULL), vcreate_u64(0));
             const uint64x2_t pl = vld1q_u64(&b.hi);   /* [hi, lo] */
             const uint64x2_t m  = vld1q_dup_u64(&one_hot_mask_array[row & CP_MASK]);
@@ -1225,7 +1509,7 @@ private:
             return vpadalq_u16(vld1q_u32(b.cp_count), vpaddlq_u8(bytes));
         }
         /* cp_occ4_neon's sentinel correction: the sentinel reads as A, so lane A is one less
-         * for a row after it in its block ((uint64_t)(row - sent_after) < sent_len). */
+         * for a row after it in its block or pair ((uint64_t)(row - sent_after) < sent_len). */
         __attribute__((always_inline)) static inline uint32x4_t cp_occ4_neon_sent(uint32x4_t o, int64_t row,
                                                                                 int64_t sent_after,
                                                                                 uint64_t sent_len)
@@ -1237,10 +1521,11 @@ private:
 #endif
 
         /* The occurrences of c in bwt[0, pp), `b` being pp's block. */
+        template <bool P>
         static inline int64_t cp_occ_v(const CpView &v, const CP_OCC_PLANES &b, int64_t pp, int c,
                                        uint64_t hx, uint64_t lx)
         {
-            int64_t occ = (int64_t)b.cp_count[c] + cp_rows(b, pp, hx, lx);
+            int64_t occ = (int64_t)cp_cnt<P>(b).cp_count[c] + cp_rows<P>(b, pp, hx, lx);
             if (__builtin_expect(v.wide, 0)) occ += v.base[pp >> v.span_shift][c];
             /* The range test comes before anything about c: c is the genome's own
              * base, so a branch on it would mispredict. */
@@ -1248,79 +1533,119 @@ private:
             return occ;
         }
 
-        /* cp_occ_v for a base A and a count layout fixed at compile time, for
+        /* The compact layout's count form, fixed at compile time in the per-base steps
+         * (cp_occ_t, cp_step_dispatch): narrow 32-bit counts, span-relative ("wide")
+         * counts, or paired narrow counts (cp_pair, which requires a narrow index). */
+        enum { CP_NARROW = 0, CP_WIDE = 1, CP_PAIRED = 2 };
+
+        /* cp_occ_v for a base A and a count form W fixed at compile time, for
          * loops that extend many intervals by one base (the backward SMEM
          * phase): A's rows are two and/bic ops on the planes with no plane
          * masks to apply, there is no wide test, and only an A count tests the
          * sentinel range (the sentinel reads as A, so no other base's count
          * sees it). A = CP_CGT_RUNTIME takes base C, G or T from `a` at run time
          * (never A: see CP_CGT_RUNTIME), so it skips the sentinel test too. */
-        template <int A, bool WIDE>
+        template <int A, int W>
         static inline int64_t cp_occ_t(const CpView &v, const CP_OCC_PLANES &b, int64_t pp, int a)
         {
+            constexpr bool P = W == CP_PAIRED;
             if (A == CP_CGT_RUNTIME) {
 #ifdef BWA_MEM3_DEBUG_CP_CGT_RUNTIME
                 xassert(a >= 1 && a <= 3, "cp_occ_t<CP_CGT_RUNTIME> takes base C, G or T only");
 #endif
-                int64_t occ = (int64_t)b.cp_count[a] + cp_rows(b, pp, cp_hx(a), cp_lx(a));
-                if (WIDE) occ += v.base[pp >> v.span_shift][a];
+                int64_t occ = (int64_t)cp_cnt<P>(b).cp_count[a] + cp_rows<P>(b, pp, cp_hx(a), cp_lx(a));
+                if (W == CP_WIDE) occ += v.base[pp >> v.span_shift][a];
                 return occ;
             }
             constexpr int C = A < 0 ? 0 : A;
+            int64_t occ;
+            if (P) {
+                const CP_OCC_PLANES &e = cp_pair0(b);
+                uint64_t m0, m1;
+                cp_pair_masks(pp, m0, m1);
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
-            const uint64x1_t h = vld1_u64(&b.hi), l = vld1_u64(&b.lo);
-            const uint64x1_t m = vld1_u64(&one_hot_mask_array[pp & CP_MASK]);
-            const uint64x1_t mh = (C >> 1) ? vand_u64(m, h) : vbic_u64(m, h);
-            const uint64x1_t x  = (C & 1) ? vand_u64(mh, l) : vbic_u64(mh, l);
-            int64_t occ = (int64_t)b.cp_count[C] + (int64_t)vaddv_u8(vcnt_u8(vreinterpret_u8_u64(x)));
+                const uint64x2_t h = vcombine_u64(vld1_u64(&e.hi), vld1_u64(&b.hi));
+                const uint64x2_t l = vcombine_u64(vld1_u64(&e.lo), vld1_u64(&b.lo));
+                const uint64x2_t m = vcombine_u64(vcreate_u64(m0), vcreate_u64(m1));
+                const uint64x2_t mh = (C >> 1) ? vandq_u64(m, h) : vbicq_u64(m, h);
+                const uint64x2_t x  = (C & 1) ? vandq_u64(mh, l) : vbicq_u64(mh, l);
+                occ = (int64_t)e.cp_count[C] + (int64_t)vaddvq_u8(vcntq_u8(vreinterpretq_u8_u64(x)));
 #else
-            const uint64_t m = occ_prefix_mask(pp & CP_MASK);
-            const uint64_t mh = (C >> 1) ? (m & b.hi) : (m & ~b.hi);
-            const uint64_t x  = (C & 1) ? (mh & b.lo) : (mh & ~b.lo);
-            int64_t occ = (int64_t)b.cp_count[C] + (int64_t)__builtin_popcountll(x);
+                const uint64_t mh0 = (C >> 1) ? (m0 & e.hi) : (m0 & ~e.hi);
+                const uint64_t x0  = (C & 1) ? (mh0 & e.lo) : (mh0 & ~e.lo);
+                const uint64_t mh1 = (C >> 1) ? (m1 & b.hi) : (m1 & ~b.hi);
+                const uint64_t x1  = (C & 1) ? (mh1 & b.lo) : (mh1 & ~b.lo);
+                occ = (int64_t)e.cp_count[C] + (int64_t)__builtin_popcountll(x0)
+                    + (int64_t)__builtin_popcountll(x1);
 #endif
-            if (WIDE) occ += v.base[pp >> v.span_shift][C];
+            } else {
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
+                const uint64x1_t h = vld1_u64(&b.hi), l = vld1_u64(&b.lo);
+                const uint64x1_t m = vld1_u64(&one_hot_mask_array[pp & CP_MASK]);
+                const uint64x1_t mh = (C >> 1) ? vand_u64(m, h) : vbic_u64(m, h);
+                const uint64x1_t x  = (C & 1) ? vand_u64(mh, l) : vbic_u64(mh, l);
+                occ = (int64_t)b.cp_count[C] + (int64_t)vaddv_u8(vcnt_u8(vreinterpret_u8_u64(x)));
+#else
+                const uint64_t m = occ_prefix_mask(pp & CP_MASK);
+                const uint64_t mh = (C >> 1) ? (m & b.hi) : (m & ~b.hi);
+                const uint64_t x  = (C & 1) ? (mh & b.lo) : (mh & ~b.lo);
+                occ = (int64_t)b.cp_count[C] + (int64_t)__builtin_popcountll(x);
+#endif
+            }
+            if (W == CP_WIDE) occ += v.base[pp >> v.span_shift][C];
             if (A == 0 && __builtin_expect((uint64_t)(pp - v.sent_after) < v.sent_len, 0)) occ -= 1;
             return occ;
         }
 
-        /* Return f.run<A, WIDE>(a) for base a (0..3) and count layout wide: the one
-         * (wide, a) -> <A, WIDE> table the compact layout's per-base steps are picked
-         * through (backwardExt_konly_planes, ls_advance_backward_step). F is a functor with
-         * a member template `template <int A, bool WIDE> R run(int a)`. x86 takes a copy
+        /* Return f.run<A, W>(a) for base a (0..3) and count form W: the one
+         * (P, wide, a) -> <A, W> table the compact layout's per-base steps are picked
+         * through (backwardExt_konly_planes, ls_advance_backward_step). P (the paired
+         * counts, CP_PAIRED) is a compile-time choice, the driver's PL, so the
+         * unpaired table is exactly the one without it; wide picks CP_WIDE or
+         * CP_NARROW otherwise. F is a functor with a member template
+         * `template <int A, int W> R run(int a)`. x86 takes a copy
          * per base, where each one's plane masks, count and checkpoint column are
          * constants. arm64 takes two, for A (the only base that tests the sentinel) and
          * for the other three (A = CP_CGT_RUNTIME, the base `a` at run time): the base is
          * the read's, so a four-way pick mispredicts on most rounds, and arm64 keeps the
          * run-time base's values in registers. */
-        template <class R, class F>
+        template <class R, bool P, class F>
         __attribute__((always_inline)) static inline R cp_step_dispatch(bool wide, int a, const F &f)
         {
 #if defined(__aarch64__)
             /* a == 0 must take the A copy: CP_CGT_RUNTIME skips A's sentinel correction. */
-            if (wide) return a == 0 ? f.template run<0, true>(0) : f.template run<CP_CGT_RUNTIME, true>(a);
-            return a == 0 ? f.template run<0, false>(0) : f.template run<CP_CGT_RUNTIME, false>(a);
+            if (P) return a == 0 ? f.template run<0, CP_PAIRED>(0) : f.template run<CP_CGT_RUNTIME, CP_PAIRED>(a);
+            if (wide) return a == 0 ? f.template run<0, CP_WIDE>(0) : f.template run<CP_CGT_RUNTIME, CP_WIDE>(a);
+            return a == 0 ? f.template run<0, CP_NARROW>(0) : f.template run<CP_CGT_RUNTIME, CP_NARROW>(a);
 #else
+            if (P) {
+                switch (a) {
+                case 0: return f.template run<0, CP_PAIRED>(0);
+                case 1: return f.template run<1, CP_PAIRED>(1);
+                case 2: return f.template run<2, CP_PAIRED>(2);
+                default: return f.template run<3, CP_PAIRED>(3);
+                }
+            }
             switch ((wide ? 4 : 0) | a) {
-            case 0: return f.template run<0, false>(0);
-            case 1: return f.template run<1, false>(1);
-            case 2: return f.template run<2, false>(2);
-            case 3: return f.template run<3, false>(3);
-            case 4: return f.template run<0, true>(0);
-            case 5: return f.template run<1, true>(1);
-            case 6: return f.template run<2, true>(2);
-            default: return f.template run<3, true>(3);
+            case 0: return f.template run<0, CP_NARROW>(0);
+            case 1: return f.template run<1, CP_NARROW>(1);
+            case 2: return f.template run<2, CP_NARROW>(2);
+            case 3: return f.template run<3, CP_NARROW>(3);
+            case 4: return f.template run<0, CP_WIDE>(0);
+            case 5: return f.template run<1, CP_WIDE>(1);
+            case 6: return f.template run<2, CP_WIDE>(2);
+            default: return f.template run<3, CP_WIDE>(3);
             }
 #endif
         }
 
-        /* backwardExt_konly on the compact layout for a base and count layout fixed at
+        /* backwardExt_konly on the compact layout for a base and count form fixed at
          * compile time (or base C, G or T in `a` when A is CP_CGT_RUNTIME): the step the
          * seeding drivers run (ls_backward_one, ls_backward_general) and
          * backwardExt_konly_planes. k is left stale on the s'->0 exit, so the caller must
          * discard any s' < min_intv. The one-row case tests the row's base on its planes;
          * the sentinel row reads as A there but has no base, so it extends nothing. */
-        template <int A, bool WIDE>
+        template <int A, int W>
         __attribute__((always_inline)) static inline
         SmemIntv backwardExt_konly_ab(const CpView &v, int64_t count_a, SmemIntv smem, int a)
         {
@@ -1330,7 +1655,7 @@ private:
                 /* the sentinel row reads as A: only an A extension tests it */
                 if (cp_base_at(blk, sp) == (A == CP_CGT_RUNTIME ? a : A) &&
                     (A != 0 || sp != v.sent_after - 1)) {
-                    smem.k = count_a + cp_occ_t<A, WIDE>(v, blk, sp, a);
+                    smem.k = count_a + cp_occ_t<A, W>(v, blk, sp, a);
                     smem.s = 1;
                 } else {
                     smem.s = 0;
@@ -1338,8 +1663,8 @@ private:
                 return smem;
             }
             const int64_t ep = sp + (int64_t)smem.s;
-            const int64_t occ_s = cp_occ_t<A, WIDE>(v, v.cp[sp >> CP_SHIFT], sp, a);
-            const int64_t occ_e = cp_occ_t<A, WIDE>(v, v.cp[ep >> CP_SHIFT], ep, a);
+            const int64_t occ_s = cp_occ_t<A, W>(v, v.cp[sp >> CP_SHIFT], sp, a);
+            const int64_t occ_e = cp_occ_t<A, W>(v, v.cp[ep >> CP_SHIFT], ep, a);
             smem.k = count_a + occ_s;
             smem.s = occ_e - occ_s;
             return smem;
@@ -1350,7 +1675,9 @@ private:
          * changes, so the branch predicts), instead of a dispatch on the query base, which
          * is unpredictable. For ls_backward_one, which extends a single interval, so a
          * dispatch there is not amortised over a loop. Same results as
-         * backwardExt_konly_ab<a, wide>, stale k included. */
+         * backwardExt_konly_ab<a, wide>, stale k included. P: the paired count form
+         * (cp_pair, cp_occ_v<P>), a compile-time choice like the driver's PL. */
+        template <bool P>
         __attribute__((always_inline)) static inline
         SmemIntv backwardExt_konly_rt(const CpView &v, int64_t count_a, SmemIntv smem, int a)
         {
@@ -1360,7 +1687,7 @@ private:
                 const CP_OCC_PLANES &blk = v.cp[sp >> CP_SHIFT];
                 /* the sentinel row reads as A: only an A extension tests it */
                 if ((cp_base_at(blk, sp) == a) & ((a != 0) | (sp != v.sent_after - 1))) {
-                    smem.k = count_a + cp_occ_v(v, blk, sp, a, hx, lx);
+                    smem.k = count_a + cp_occ_v<P>(v, blk, sp, a, hx, lx);
                     smem.s = 1;
                 } else {
                     smem.s = 0;
@@ -1368,39 +1695,62 @@ private:
                 return smem;
             }
             const int64_t ep = sp + (int64_t)smem.s;
-            const int64_t occ_s = cp_occ_v(v, v.cp[sp >> CP_SHIFT], sp, a, hx, lx);
-            const int64_t occ_e = cp_occ_v(v, v.cp[ep >> CP_SHIFT], ep, a, hx, lx);
+            const int64_t occ_s = cp_occ_v<P>(v, v.cp[sp >> CP_SHIFT], sp, a, hx, lx);
+            const int64_t occ_e = cp_occ_v<P>(v, v.cp[ep >> CP_SHIFT], ep, a, hx, lx);
             smem.k = count_a + occ_s;
             smem.s = occ_e - occ_s;
             return smem;
         }
 
-        inline int64_t occ_at(const CP_OCC_PLANES &b, int64_t pp, int c) const
+        template <bool P>
+        inline int64_t occ_at_t(const CP_OCC_PLANES &b, int64_t pp, int c) const
         {
             const CpView v = cp_view();
-            return cp_occ_v(v, b, pp, c, cp_hx(c), cp_lx(c));
+            return cp_occ_v<P>(v, b, pp, c, cp_hx(c), cp_lx(c));
+        }
+        /* occ_at_t on this object's count form, tested per call (tests, cold paths). */
+        inline int64_t occ_at(const CP_OCC_PLANES &b, int64_t pp, int c) const
+        {
+            return cp_pair ? occ_at_t<true>(b, pp, c) : occ_at_t<false>(b, pp, c);
         }
 
         /* The four occurrence counts of bwt[0, row), `b` being row's block, from
          * three popcounts: T is where both planes are set, G and C the rest of
          * each plane, A what remains of the rows. */
-        inline void occ4_at(const CP_OCC_PLANES &b, int64_t row, int64_t occ[4]) const
+        template <bool P>
+        inline void occ4_at_t(const CP_OCC_PLANES &b, int64_t row, int64_t occ[4]) const
         {
-            const int64_t y = row & CP_MASK;
-            const uint64_t m = occ_prefix_mask(y);
-            const int64_t t = popcount64(b.hi & b.lo & m);
-            const int64_t g = popcount64(b.hi & m) - t;
-            const int64_t c = popcount64(b.lo & m) - t;
+            const CP_OCC_PLANES &e = cp_cnt<P>(b);
+            int64_t y, t, g, c;
+            if (P) {
+                y = row & (CP_PAIR_ROWS - 1);   /* the rows of the pair before row */
+                uint64_t m0, m1;
+                cp_pair_masks(row, m0, m1);
+                t = popcount64(e.hi & e.lo & m0) + popcount64(b.hi & b.lo & m1);
+                g = popcount64(e.hi & m0) + popcount64(b.hi & m1) - t;
+                c = popcount64(e.lo & m0) + popcount64(b.lo & m1) - t;
+            } else {
+                y = row & CP_MASK;
+                const uint64_t m = occ_prefix_mask(y);
+                t = popcount64(b.hi & b.lo & m);
+                g = popcount64(b.hi & m) - t;
+                c = popcount64(b.lo & m) - t;
+            }
             int64_t a = y - t - g - c;
             if (__builtin_expect((uint64_t)(row - cp_sent_after) < cp_sent_len, 0)) a -= 1;
-            occ[0] = (int64_t)b.cp_count[0] + a;
-            occ[1] = (int64_t)b.cp_count[1] + c;
-            occ[2] = (int64_t)b.cp_count[2] + g;
-            occ[3] = (int64_t)b.cp_count[3] + t;
+            occ[0] = (int64_t)e.cp_count[0] + a;
+            occ[1] = (int64_t)e.cp_count[1] + c;
+            occ[2] = (int64_t)e.cp_count[2] + g;
+            occ[3] = (int64_t)e.cp_count[3] + t;
             if (__builtin_expect(cp_wide, 0)) {
                 const int64_t *base = cp_base[row >> cp_span_shift];
                 for (int k = 0; k < 4; k++) occ[k] += base[k];
             }
+        }
+        inline void occ4_at(const CP_OCC_PLANES &b, int64_t row, int64_t occ[4]) const
+        {
+            if (cp_pair) occ4_at_t<true>(b, row, occ);
+            else         occ4_at_t<false>(b, row, occ);
         }
 
         static inline int64_t popcount64(uint64_t x)
@@ -1413,6 +1763,7 @@ private:
         }
 
         /* The compact layout's full backward step (backwardExt_file's contract). */
+        template <bool P>
         __attribute__((always_inline)) inline
         SmemIntv backwardExt_planes(SmemIntv smem, uint8_t a) const
         {
@@ -1429,8 +1780,8 @@ private:
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
             if (__builtin_expect(!cp_wide, 1)) {
                 /* All four bases of each block in one vector (cp_occ4_neon). */
-                const uint32x4_t o_sp = cp_occ4_neon_sent(cp_occ4_neon(blk_sp, sp), sp, cp_sent_after, cp_sent_len);
-                const uint32x4_t o_ep = cp_occ4_neon_sent(cp_occ4_neon(blk_ep, ep), ep, cp_sent_after, cp_sent_len);
+                const uint32x4_t o_sp = cp_occ4_neon_sent(cp_occ4_neon<P>(blk_sp, sp), sp, cp_sent_after, cp_sent_len);
+                const uint32x4_t o_ep = cp_occ4_neon_sent(cp_occ4_neon<P>(blk_ep, ep), ep, cp_sent_after, cp_sent_len);
                 /* 32-bit lanes hold every count here (!cp_wide); widen on store. */
                 const uint32x4_t s32 = vsubq_u32(o_ep, o_sp);
                 vst1q_s64(&occ_sp[0], vreinterpretq_s64_u64(vmovl_u32(vget_low_u32(o_sp))));
@@ -1441,8 +1792,8 @@ private:
 #endif
             {
                 int64_t occ_ep[4];
-                occ4_at(blk_sp, sp, occ_sp);
-                occ4_at(blk_ep, ep, occ_ep);
+                occ4_at_t<P>(blk_sp, sp, occ_sp);
+                occ4_at_t<P>(blk_ep, ep, occ_ep);
                 for (int b = 0; b < 4; b++) s[b] = occ_ep[b] - occ_sp[b];
             }
 
@@ -1469,6 +1820,7 @@ private:
          * backwardExt builds all four k, s and l and picks one lane through the
          * stack. A one-row interval needs one block and one count: the row's own
          * base decides s, and whether it is above c (or the sentinel) moves k. */
+        template <bool P>
         __attribute__((always_inline)) inline
         SmemIntv forwardExt_planes(SmemIntv smem, uint8_t a) const
         {
@@ -1476,7 +1828,7 @@ private:
             if (__builtin_expect(cp_wide, 0)) {
                 SmemIntv r = smem;
                 r.k = smem.l; r.l = smem.k;
-                SmemIntv e = backwardExt_planes(r, (uint8_t)c);
+                SmemIntv e = backwardExt_planes<P>(r, (uint8_t)c);
                 SmemIntv out = e;
                 out.k = e.l; out.l = e.k;
                 return out;
@@ -1487,7 +1839,7 @@ private:
                 const CP_OCC_PLANES &b = cp_planes[sp >> CP_SHIFT];
                 const int sym = cp_base_at(b, sp);
                 const bool sent = sp == sentinel_index;
-                const int64_t kc = cp_occ_v(v, b, sp, c, cp_hx(c), cp_lx(c));
+                const int64_t kc = cp_occ_v<P>(v, b, sp, c, cp_hx(c), cp_lx(c));
                 smem.k = smem.k + (int64_t)(sent || sym > c);
                 smem.l = count[c] + kc;
                 smem.s = (int64_t)(!sent && sym == c);
@@ -1502,8 +1854,8 @@ private:
             {
                 /* the sentinel reads as A: only lane A is corrected, and only
                  * kc/sc read it (A is never above c) */
-                const uint32x4_t o_sp = cp_occ4_neon_sent(cp_occ4_neon(bsp, sp), sp, v.sent_after, v.sent_len);
-                const uint32x4_t o_ep = cp_occ4_neon_sent(cp_occ4_neon(bep, ep), ep, v.sent_after, v.sent_len);
+                const uint32x4_t o_sp = cp_occ4_neon_sent(cp_occ4_neon<P>(bsp, sp), sp, v.sent_after, v.sent_len);
+                const uint32x4_t o_ep = cp_occ4_neon_sent(cp_occ4_neon<P>(bep, ep), ep, v.sent_after, v.sent_len);
                 static const uint32_t lanes[4] = {0, 1, 2, 3};
                 const uint32x4_t lane = vld1q_u32(lanes);
                 const uint32x4_t cv = vdupq_n_u32((uint32_t)c);
@@ -1525,20 +1877,46 @@ private:
                     {0, 0, 0, 0, 0},                    /* T: none */
                 };
                 const uint64_t *sel = SEL[c & 3];
-                const uint64_t msp = occ_prefix_mask(sp & CP_MASK), mep = occ_prefix_mask(ep & CP_MASK);
-                kc = cp_occ_v(v, bsp, sp, c, sel[0], sel[1]);
-                sc = cp_occ_v(v, bep, ep, c, sel[0], sel[1]) - kc;
-                /* the checkpoint counts of the bases above c, as a suffix sum picked
-                 * by c rather than a loop whose trip count depends on c */
-                const uint32_t d1 = bep.cp_count[1] - bsp.cp_count[1];
-                const uint32_t d2 = bep.cp_count[2] - bsp.cp_count[2];
-                const uint32_t d3 = bep.cp_count[3] - bsp.cp_count[3];
-                const uint32_t above[4] = { d1 + d2 + d3, d2 + d3, d3, 0 };
-                const uint32_t above_cnt = above[c & 3];
-                const uint64_t ae = ((bep.hi & sel[2]) | (bep.lo & sel[3]) | (bep.hi & bep.lo & sel[4])) & mep;
-                const uint64_t as = ((bsp.hi & sel[2]) | (bsp.lo & sel[3]) | (bsp.hi & bsp.lo & sel[4])) & msp;
-                /* wrapping u32 is exact: the rows above c in [sp, ep) are at most s */
-                sgt = (int64_t)(uint32_t)(above_cnt + (uint32_t)__builtin_popcountll(ae) - (uint32_t)__builtin_popcountll(as));
+                if (P) {
+                    /* Paired: the counts are each row's pair's (cp_cnt), and the rows
+                     * above c before ep (sp) are the pair's first record's under m0 and
+                     * the row's own record's under m1 (cp_pair_masks). */
+                    kc = cp_occ_v<P>(v, bsp, sp, c, sel[0], sel[1]);
+                    sc = cp_occ_v<P>(v, bep, ep, c, sel[0], sel[1]) - kc;
+                    const CP_OCC_PLANES &csp = cp_cnt<P>(bsp), &cep = cp_cnt<P>(bep);
+                    const uint32_t d1 = cep.cp_count[1] - csp.cp_count[1];
+                    const uint32_t d2 = cep.cp_count[2] - csp.cp_count[2];
+                    const uint32_t d3 = cep.cp_count[3] - csp.cp_count[3];
+                    const uint32_t above[4] = { d1 + d2 + d3, d2 + d3, d3, 0 };
+                    const uint32_t above_cnt = above[c & 3];
+                    uint64_t msp0, msp1, mep0, mep1;
+                    cp_pair_masks(sp, msp0, msp1);
+                    cp_pair_masks(ep, mep0, mep1);
+                    const uint64_t ae0 = ((cep.hi & sel[2]) | (cep.lo & sel[3]) | (cep.hi & cep.lo & sel[4])) & mep0;
+                    const uint64_t ae1 = ((bep.hi & sel[2]) | (bep.lo & sel[3]) | (bep.hi & bep.lo & sel[4])) & mep1;
+                    const uint64_t as0 = ((csp.hi & sel[2]) | (csp.lo & sel[3]) | (csp.hi & csp.lo & sel[4])) & msp0;
+                    const uint64_t as1 = ((bsp.hi & sel[2]) | (bsp.lo & sel[3]) | (bsp.hi & bsp.lo & sel[4])) & msp1;
+                    /* wrapping u32 is exact: the rows above c in [sp, ep) are at most s */
+                    sgt = (int64_t)(uint32_t)(above_cnt + (uint32_t)__builtin_popcountll(ae0)
+                                              + (uint32_t)__builtin_popcountll(ae1)
+                                              - (uint32_t)__builtin_popcountll(as0)
+                                              - (uint32_t)__builtin_popcountll(as1));
+                } else {
+                    const uint64_t msp = occ_prefix_mask(sp & CP_MASK), mep = occ_prefix_mask(ep & CP_MASK);
+                    kc = cp_occ_v<P>(v, bsp, sp, c, sel[0], sel[1]);
+                    sc = cp_occ_v<P>(v, bep, ep, c, sel[0], sel[1]) - kc;
+                    /* the checkpoint counts of the bases above c, as a suffix sum picked
+                     * by c rather than a loop whose trip count depends on c */
+                    const uint32_t d1 = bep.cp_count[1] - bsp.cp_count[1];
+                    const uint32_t d2 = bep.cp_count[2] - bsp.cp_count[2];
+                    const uint32_t d3 = bep.cp_count[3] - bsp.cp_count[3];
+                    const uint32_t above[4] = { d1 + d2 + d3, d2 + d3, d3, 0 };
+                    const uint32_t above_cnt = above[c & 3];
+                    const uint64_t ae = ((bep.hi & sel[2]) | (bep.lo & sel[3]) | (bep.hi & bep.lo & sel[4])) & mep;
+                    const uint64_t as = ((bsp.hi & sel[2]) | (bsp.lo & sel[3]) | (bsp.hi & bsp.lo & sel[4])) & msp;
+                    /* wrapping u32 is exact: the rows above c in [sp, ep) are at most s */
+                    sgt = (int64_t)(uint32_t)(above_cnt + (uint32_t)__builtin_popcountll(ae) - (uint32_t)__builtin_popcountll(as));
+                }
             }
 #endif
             smem.k = smem.k + so + sgt;
@@ -1553,28 +1931,33 @@ private:
             const CpView &v;
             int64_t count_a;
             SmemIntv smem;
-            template <int A, bool WIDE> SmemIntv run(int a) const { return backwardExt_konly_ab<A, WIDE>(v, count_a, smem, a); }
+            template <int A, int W> SmemIntv run(int a) const { return backwardExt_konly_ab<A, W>(v, count_a, smem, a); }
         };
         SmemIntv backwardExt_konly_planes(SmemIntv smem, uint8_t a) const
         {
             const CpView v = cp_view();
-            return cp_step_dispatch<SmemIntv>(cp_wide, a, KonlyStep{v, count[a], smem});
+            return cp_pair ? cp_step_dispatch<SmemIntv, true>(false, a, KonlyStep{v, count[a], smem})
+                           : cp_step_dispatch<SmemIntv, false>(cp_wide, a, KonlyStep{v, count[a], smem});
         }
 
 
-        /* ---- One layout fixed at compile time (PL: the compact layout) ----
+        /* ---- One layout fixed at compile time (PL) ----
          * The hot drivers are templates on PL, instantiated once per layout and
          * picked once per call of a public entry point, so no lookup tests the
-         * layout. For PL = false each of these is exactly the default layout's
-         * own code. */
-        template <bool PL> inline const char *cp_line(int64_t row) const
+         * layout: PL 0 is the default (file) layout, 1 the compact layout
+         * (--compact-occ), 2 the compact layout with paired counts (--low-memory).
+         * `PL ?` tests "compact"; pl_pair(PL) the paired form. For PL = 0 each of
+         * these is exactly the default layout's own code, and for PL = 1 exactly
+         * the compact layout's. */
+        static constexpr bool pl_pair(int pl) { return pl == 2; }
+        template <int PL> inline const char *cp_line(int64_t row) const
         {
             return PL ? (const char *)&cp_planes[row >> CP_SHIFT] : (const char *)&cp_occ[row >> CP_SHIFT];
         }
-        template <bool PL> __attribute__((always_inline)) inline
+        template <int PL> __attribute__((always_inline)) inline
         SmemIntv backwardExt_t(SmemIntv smem, uint8_t a) const
         {
-            return PL ? backwardExt_planes(smem, a) : backwardExt_file(smem, a);
+            return PL ? backwardExt_planes<pl_pair(PL)>(smem, a) : backwardExt_file(smem, a);
         }
         /* Forward extension of `smem` by query base `a`: backward extension with
          * the BWT of the reverse complement (swap k <-> l, backwardExt by 3 - a,
@@ -1582,10 +1965,10 @@ private:
          * the next forward step, so the full backwardExt's l-cumulation is
          * required and backwardExt_konly does not apply. The compact layout
          * computes only what the swapped-back result reads (forwardExt_planes). */
-        template <bool PL> __attribute__((always_inline)) inline
+        template <int PL> __attribute__((always_inline)) inline
         SmemIntv forwardExt_t(SmemIntv smem, uint8_t a) const
         {
-            if (PL) return forwardExt_planes(smem, a);
+            if (PL) return forwardExt_planes<pl_pair(PL)>(smem, a);
             SmemIntv smem_ = smem;
             smem_.k = smem.l;
             smem_.l = smem.k;
@@ -1615,7 +1998,7 @@ private:
          * base's plane masks from the base (cp_occ_v), whose only branch is the
          * sentinel's range test. The span-relative compact layout (cp_wide)
          * takes the tested step out of line. */
-        template <bool PL> __attribute__((always_inline)) inline
+        template <int PL> __attribute__((always_inline)) inline
         SmemIntv bwd_step_konly_t(SmemIntv smem, uint8_t a) const
         {
             const int64_t sp = (int64_t)smem.k;
@@ -1633,8 +2016,8 @@ private:
                 CpView v = cp_view();
                 v.wide = false;
                 const uint64_t hx = cp_hx(a), lx = cp_lx(a);
-                occ_s = cp_occ_v(v, v.cp[sp >> CP_SHIFT], sp, a, hx, lx);
-                occ_e = cp_occ_v(v, v.cp[ep >> CP_SHIFT], ep, a, hx, lx);
+                occ_s = cp_occ_v<pl_pair(PL)>(v, v.cp[sp >> CP_SHIFT], sp, a, hx, lx);
+                occ_e = cp_occ_v<pl_pair(PL)>(v, v.cp[ep >> CP_SHIFT], ep, a, hx, lx);
             }
             smem.k = count[a] + occ_s;
             smem.s = occ_e - occ_s;
@@ -1646,11 +2029,13 @@ private:
          * never a hot loop. */
         SmemIntv backwardExt(SmemIntv smem, uint8_t a) const
         {
-            return cp_compact ? backwardExt_t<true>(smem, a) : backwardExt_t<false>(smem, a);
+            return cp_compact ? (cp_pair ? backwardExt_t<2>(smem, a) : backwardExt_t<1>(smem, a))
+                              : backwardExt_t<0>(smem, a);
         }
         SmemIntv forwardExt(SmemIntv smem, uint8_t a) const
         {
-            return cp_compact ? forwardExt_t<true>(smem, a) : forwardExt_t<false>(smem, a);
+            return cp_compact ? (cp_pair ? forwardExt_t<2>(smem, a) : forwardExt_t<1>(smem, a))
+                              : forwardExt_t<0>(smem, a);
         }
         SmemIntv backwardExt_konly(SmemIntv smem, uint8_t a) const
         {
@@ -1660,24 +2045,28 @@ private:
         /* The SA resolver's LF walks (FMI_search.cpp): one template body per walk, its LF
          * step the only layout-specific part, and one out-of-line entry per layout. */
         inline int64_t sa_sample_value(int64_t sp) const;
-        inline bool sa_lf_step_planes(int64_t &sp) const;
-        template <bool PL> inline bool sa_lf_step_walk(int64_t &sp) const;
-        template <bool PL> inline bool sa_lf_step_one(int64_t &sp) const;
-        template <bool PL> inline int64_t get_sa_entry_walk(int64_t pos);
-        template <bool PL> inline int64_t call_one_step_walk(int64_t pos, int64_t &sa_entry, int64_t &offset,
-                                                             int drop_sentinel_offset);
+        template <bool P> inline bool sa_lf_step_planes(int64_t &sp) const;
+        template <int PL> inline bool sa_lf_step_walk(int64_t &sp) const;
+        template <int PL> inline bool sa_lf_step_one(int64_t &sp) const;
+        template <int PL> inline int64_t get_sa_entry_walk(int64_t pos);
+        template <int PL> inline int64_t call_one_step_walk(int64_t pos, int64_t &sa_entry, int64_t &offset,
+                                                            int drop_sentinel_offset);
         int64_t get_sa_entry_compressed_file(int64_t pos, int tid);
         int64_t get_sa_entry_compressed_planes(int64_t pos, int tid);
-        template <bool PL> inline int64_t get_sa_entry_compressed_t(int64_t pos, int tid)
+        int64_t get_sa_entry_compressed_paired(int64_t pos, int tid);
+        template <int PL> inline int64_t get_sa_entry_compressed_t(int64_t pos, int tid)
         {
-            return PL ? get_sa_entry_compressed_planes(pos, tid) : get_sa_entry_compressed_file(pos, tid);
+            return pl_pair(PL) ? get_sa_entry_compressed_paired(pos, tid)
+                 : PL ? get_sa_entry_compressed_planes(pos, tid) : get_sa_entry_compressed_file(pos, tid);
         }
         int64_t call_one_step_file(int64_t pos, int64_t &sa_entry, int64_t &offset, int drop_sentinel_offset);
         int64_t call_one_step_planes(int64_t pos, int64_t &sa_entry, int64_t &offset, int drop_sentinel_offset);
-        template <bool PL> inline int64_t call_one_step_t(int64_t pos, int64_t &sa_entry, int64_t &offset,
-                                                          int drop_sentinel_offset)
+        int64_t call_one_step_paired(int64_t pos, int64_t &sa_entry, int64_t &offset, int drop_sentinel_offset);
+        template <int PL> inline int64_t call_one_step_t(int64_t pos, int64_t &sa_entry, int64_t &offset,
+                                                         int drop_sentinel_offset)
         {
-            return PL ? call_one_step_planes(pos, sa_entry, offset, drop_sentinel_offset)
+            return pl_pair(PL) ? call_one_step_paired(pos, sa_entry, offset, drop_sentinel_offset)
+                 : PL ? call_one_step_planes(pos, sa_entry, offset, drop_sentinel_offset)
                       : call_one_step_file(pos, sa_entry, offset, drop_sentinel_offset);
         }
 
@@ -1694,34 +2083,34 @@ private:
                       const int32_t *query_cum_len_ar,
                       const uint8_t *enc_qdb,
                       BsdFirstWalkHint *bsd_hint);
-    template <bool PL> void ls_prefetch_cp_occ(const BatchSlot *s);
+    template <int PL> void ls_prefetch_cp_occ(const BatchSlot *s);
     inline void ls_bsd_note(BatchSlot *s, int64_t k, int64_t l, int64_t sz);
     void ls_bsd_resolve(BatchSlot *s, const uint8_t *enc_qdb, int32_t p);
-    template <bool PL> void ls_advance_forward_step(BatchSlot *s, const uint8_t *enc_qdb,
+    template <int PL> void ls_advance_forward_step(BatchSlot *s, const uint8_t *enc_qdb,
                                  bool s1_text);
-    template <bool PL> inline void ls_prefetch_sa_row(int64_t p) const;
-    template <bool PL, bool MT = false> void ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac);
+    template <int PL> inline void ls_prefetch_sa_row(int64_t p) const;
+    template <int PL, bool MT = false> void ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac);
     static void ls_s1_tag_prev(BatchSlot *s);
     size_t ls_meth_seg(int64_t p) const;
     int32_t ls_meth_text_match(const uint8_t *q, int32_t j, int32_t rl, int64_t t) const;
     template <bool MT = false> void ls_s1_compare(BatchSlot *s, const uint8_t *enc_qdb,
                        const uint8_t *pac, int64_t l_pac);
-    template <bool PL> void ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
+    template <int PL> void ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
                                   bool s1_text);
-    template <bool PL> void ls_prepare_backward(BatchSlot *s, int32_t minSeedLen);
-    template <int A, bool WIDE>
+    template <int PL> void ls_prepare_backward(BatchSlot *s, int32_t minSeedLen);
+    template <int A, int W>
     int32_t ls_backward_general(BatchSlot *s, SmemIntv *prev, int32_t numPrev, int32_t min_intv,
                                 int32_t j, int32_t minSeedLen, int64_t count_a, int a);
-    inline int32_t ls_backward_one(BatchSlot *s, int a, int32_t minSeedLen);
+    template <bool P> inline int32_t ls_backward_one(BatchSlot *s, int a, int32_t minSeedLen);
     /* ls_backward_general as a cp_step_dispatch functor. */
     struct LsBackwardGeneral {
         FMI_search *f; BatchSlot *s; SmemIntv *prev; int32_t numPrev, min_intv, j, minSeedLen; int64_t count_a;
-        template <int A, bool WIDE> int32_t run(int a) const
+        template <int A, int W> int32_t run(int a) const
         {
-            return f->ls_backward_general<A, WIDE>(s, prev, numPrev, min_intv, j, minSeedLen, count_a, a);
+            return f->ls_backward_general<A, W>(s, prev, numPrev, min_intv, j, minSeedLen, count_a, a);
         }
     };
-    template <bool PL> void ls_advance_backward_step(BatchSlot *s,
+    template <int PL> void ls_advance_backward_step(BatchSlot *s,
                                   const uint8_t *enc_qdb,
                                   int32_t minSeedLen);
 
@@ -1736,36 +2125,37 @@ private:
                        const SeedJumpEntry *jlev, int32_t jd,
                        int32_t minSeedLen,
                        const BsdFirstWalkHint *bsd_hint);
-    template <bool PL> void bsd_prefetch_cp_occ(const BwtSeedSlot *s);
+    template <int PL> void bsd_prefetch_cp_occ(const BwtSeedSlot *s);
     template <bool BWD> void bsd_plan_jump(BwtSeedSlot *s, const uint8_t *enc_qdb,
                                            const SeedJumpEntry *jlev, int32_t jd);
-    template <bool PL, bool BWD> bool bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
+    template <int PL, bool BWD> bool bsd_start_walk(BwtSeedSlot *s, const uint8_t *enc_qdb,
                                            const SeedJumpEntry *jlev, int32_t jd);
-    template <bool PL> void bsd_prefetch_cp_occ_k(const BwtSeedSlot *s);
-    template <bool PL, bool BWD> void bsd_advance_step(BwtSeedSlot *s,
+    template <int PL> void bsd_prefetch_cp_occ_k(const BwtSeedSlot *s);
+    template <int PL, bool BWD> void bsd_advance_step(BwtSeedSlot *s,
                           const uint8_t *enc_qdb,
                           int32_t minSeedLen,
                           const SeedJumpEntry *jlev, int32_t jd);
     // ----- The public drivers, one instantiation per checkpoint layout -----
-    // (PL: the compact layout). The public entry points of the same names pick
-    // one by cp_compact, once per call.
-    template <bool PL>
+    // (PL: 0 the default layout, 1 the compact layout, 2 the compact layout with
+    // paired counts). The public entry points of the same names pick one by
+    // cp_compact and cp_pair, once per call.
+    template <int PL>
     void getSMEMsOnePosOneThread_t(uint8_t *enc_qdb, int32_t *query_pos_array, int32_t *min_intv_array,
                                    int32_t *rid_array, int32_t numReads, int32_t batch_size,
                                    const bseq1_t *seq_, int32_t *query_cum_len_ar, int32_t max_readlength,
                                    int32_t minSeedLen, SMEM *matchArray, int64_t *__numTotalSmem);
-    template <bool PL, bool MT = false>
+    template <int PL, bool MT = false>
     void getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb, int32_t *query_pos_array,
                                             int32_t *min_intv_array, int32_t *rid_array, int32_t numReads,
                                             int32_t batch_size, const bseq1_t *seq_,
                                             int32_t *query_cum_len_ar, int32_t max_readlength,
                                             int32_t minSeedLen, SMEM *matchArray, int64_t *__numTotalSmem,
                                             BsdFirstWalkHint *bsd_hint);
-    template <bool PL>
+    template <int PL>
     int64_t bwtSeedStrategyAllPosOneThread_t(uint8_t *enc_qdb, int32_t *max_intv_array, int32_t numReads,
                                              const bseq1_t *seq_, int32_t *query_cum_len_ar,
                                              int32_t minSeedLen, SMEM *matchArray);
-    template <bool PL, bool BWD>
+    template <int PL, bool BWD>
     int64_t bwtSeedStrategyAllPosOneThread_lockstep_t(uint8_t *enc_qdb, int32_t *max_intv_array,
                                                       int32_t numReads, const bseq1_t *seq_,
                                                       int32_t *query_cum_len_ar, int32_t minSeedLen,
@@ -1776,11 +2166,12 @@ private:
                                                         int32_t *query_cum_len_ar, int32_t minSeedLen,
                                                         SMEM *matchArray, int32_t max_readlength,
                                                         const BsdFirstWalkHint *bsd_hint);
-    /* The compact layout's bwtSeed drivers, kept out of line: the public entry
-     * points are inlined into mem_collect_smem, so with both layouts' drivers
-     * inlined there a change to the compact step moves the default layout's
-     * code (register allocation) too. Out of line, the compact code changes
-     * only these functions. One call per batch, so the call costs nothing. */
+    /* The compact and low-memory layouts' bwtSeed drivers, kept out of line:
+     * the public entry points are inlined into mem_collect_smem, so with every
+     * layout's drivers inlined there a change to the compact step moves the
+     * default layout's code (register allocation) too. Out of line, the compact
+     * code changes only these functions. One call per batch, so the call costs
+     * nothing. */
     __attribute__((noinline))
     int64_t bwtSeedStrategyAllPosOneThread_compact(uint8_t *enc_qdb, int32_t *max_intv_array,
                                                    int32_t numReads, const bseq1_t *seq_,
@@ -1794,10 +2185,10 @@ private:
                                                             int32_t minSeedLen, SMEM *matchArray,
                                                             int32_t max_readlength,
                                                             const BsdFirstWalkHint *bsd_hint);
-    template <bool PL>
+    template <int PL>
     void get_sa_entries_t(SMEM *smemArray, int64_t *coordArray, int32_t *coordCountArray,
                           uint32_t count, int32_t max_occ, int tid);
-    template <bool PL>
+    template <int PL>
     void get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray, int64_t *coordCountArray,
                                    int64_t count, const int32_t max_occ, int tid, int64_t &id_,
                                    int drop_sentinel_offset, bool trust_s1_tag);
