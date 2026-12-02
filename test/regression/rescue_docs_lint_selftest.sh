@@ -307,6 +307,16 @@ edit "$d/test/unit/test_rescue_x.cpp" 'TEST_CASE(' 'TEST_CASE (
 check "a unit gate whose TEST_CASE is split across lines" PASS "$d"
 
 d="$(build_fixture)"
+mkdir -p "$d/test/integration"
+mv "$d/test/unit/test_rescue_x.cpp" "$d/test/integration/test_rescue_x.cpp"
+check "a gate whose TEST_CASE is in the integration suite" PASS "$d"
+
+d="$(build_fixture)"
+mkdir -p "$d/test/integration"
+mv "$d/test/unit/test_rescue_x.cpp" "$d/test/integration/rescue_x_legacy.cpp"
+check "a gate whose TEST_CASE is only in a legacy integration source" FAIL "$d" "names the gate 'rescue x: the filter matches the reference'"
+
+d="$(build_fixture)"
 edit "$d/docs/src/developer-guide/rescue.md" '`rescue_x_run()`' '`rescue_x_comment_only`'
 printf '/* rescue_x_comment_only */\n' >> "$d/src/rescue_x.cpp"
 check "a name only a C comment spells" FAIL "$d" "'rescue_x_comment_only' is not a word anywhere"

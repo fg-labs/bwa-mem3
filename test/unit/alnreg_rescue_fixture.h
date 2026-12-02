@@ -2,10 +2,11 @@
 //
 // The record builder, the deterministic LCG, the byte-identity comparisons and
 // the mate-rescue list driver (RescueList: the production list steps next to
-// the insert-by-score-then-dedup reference), used by
-// test/unit/test_alnreg_sort_dedup.cpp and kept in a header so a test in the
-// integration binary can use them too. Everything is in an unnamed namespace,
-// so each including translation unit gets its own copy.
+// the insert-by-score-then-dedup reference), shared by
+// test/unit/test_alnreg_sort_dedup.cpp and
+// test/integration/test_rescue_list_steps.cpp, which holds the list steps'
+// random-sequence sweep (too slow for the unit budget). Everything is in an
+// unnamed namespace, so each including translation unit gets its own copy.
 #ifndef BWA_TEST_ALNREG_RESCUE_FIXTURE_H
 #define BWA_TEST_ALNREG_RESCUE_FIXTURE_H
 
