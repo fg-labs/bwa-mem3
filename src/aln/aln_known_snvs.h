@@ -129,9 +129,10 @@ struct aln_meth_read_t;
 /* --meth with --known-snvs (o->ks_windows set; without it, the genomic search alone): reads
  * [0, n) searched on the ALT-window index, a candidate generator, then on the converted index
  * `bwt` with each read's window candidates (aln_meth_extra_t: rows, horizon, flags and
- * blind_partial), scored before its first step. A read whose window search stopped below the costs it retains is
- * reported incomplete with the window search's flags (the finish-time audit). Arguments and the
- * return value are aln_meth_search_batch's; window_dup is the window search's duplicate state. */
+ * blind_partial), scored before its first step. The window horizon must be strictly above B + M
+ * even after -R; under -N or without a retained row, any finite horizon is insufficient. A failed
+ * finish-time audit reports the read incomplete with the window search's flags. Arguments and
+ * the return value are aln_meth_search_batch's; window_dup is the window search's duplicate state. */
 int ks_meth_search(const aln_opt_t *o, const bwt_t *bwt, int n, bwa_seq_t *seqs, int read_no, int64_t ord,
 				   int keep, aln_dup_state_t *dup, aln_dup_state_t *window_dup, aln_meth_read_t *res);
 

@@ -6438,6 +6438,52 @@ TEST_CASE("aln_meth: an ALT-window search's mirror-only partial state splits dup
     ba::bwa_free_read_seq(n, reads); free(gap); ba::bwt_destroy(bwt); ba::aln_meth_ref_free(&mr);
 }
 
+TEST_CASE("aln_meth: retained ALT-window boundary rows require the full genomic and mirror-free horizon")
+{
+    namespace ba = bwa_aln;
+    for (int stop : {2, 3}) for (bool mirror_stop : {false, true}) for (int horizon : {3, 4}) {
+        CAPTURE(stop); CAPTURE(mirror_stop); CAPTURE(horizon);
+        BlindFinish f(1);
+        ba::aln_meth_ref_t reference;
+        ba::ks_sites_t sites;
+        reference.known_snvs = &sites;
+        f.group.ref = &reference;
+        f.opt->max_top2 = 0;
+        f.slot.max_diff = 3;
+        f.slot.r_stop = 1;
+        f.add(100, 0, 0, 0, 0);
+        f.add(200, 3, 1, 0, 0);
+        for (auto &o : f.result.occ)
+            o.alignment.cigar = o.alignment.raw_cigar = {40u << 4};
+        if (mirror_stop) {
+            f.slot.mf_stop = true; f.slot.top2_next = stop;
+            f.slot.mf_occ = f.result.occ;
+        }
+        ba::aln_meth_extra_t extra;
+        extra.horizon = horizon; extra.flags = ba::ALN_METH_BIND_BEST;
+        f.slot.extra = &extra; f.slot.extras_done = 1; // the preloaded rows above are already scored
+        ba::aln_meth_slot_finish(&f.slot);
+        const bool incomplete = horizon <= 3;
+        CHECK(f.result.audit == (incomplete ? ba::ALN_METH_AUDIT_HORIZON : 0));
+        CHECK(f.result.flags == (incomplete ? ba::ALN_METH_BIND_BEST : 0));
+        CHECK(f.result.blind_incomplete == incomplete);
+        CHECK(f.result.c1 == 1); CHECK(f.result.c2 == 1);
+        CHECK(f.result.blind_best == 0);
+        // Normal incomplete-read cleanup keeps only best-cost hits; the pre-trim counts above
+        // still prove the boundary candidate was retained before the audit marked it incomplete.
+        REQUIRE(f.result.hits.size() == (incomplete ? 1u : 2u));
+        for (size_t i = 0; i < f.result.hits.size(); ++i) {
+            const auto &h = f.result.hits[i];
+            CHECK(h.pos == (i ? 200u : 100u)); CHECK(h.cost == (i ? 3 : 0));
+            CHECK(h.rid == 0); CHECK(h.hyp == 1); CHECK(h.strand == 0); CHECK(h.span == 40);
+            CHECK(h.n_mm == (i ? 1 : 0)); CHECK(h.n_mirror == 0);
+            CHECK(h.n_gapo == 0); CHECK(h.n_gape == 0); CHECK(h.alt == 0);
+            REQUIRE(h.n_cig == 1);
+            CHECK(*ba::aln_meth_hit_cigar(f.result, h) == (40u << 4));
+        }
+    }
+}
+
 TEST_CASE("aln_meth: the finish audits the cuts a search took on a best that was not final")
 {
     namespace ba = bwa_aln;
@@ -6488,6 +6534,32 @@ TEST_CASE("aln_meth: the finish audits the cuts a search took on a best that was
             CHECK(result.hits[result.main].pos == (bwtint_t)rb);
             slot.extra = nullptr;
         }
+    // More than -R best loci (here -R 0 and one locus). The window source must be complete through
+    // B + M = 3 whether or not the main search took an -R stop: preloaded rows can survive it.
+    opt->max_top2 = 0;
+    struct stop_t { const char *name; bool cut; int stop_next; int64_t horizon; int want; };
+    for (const stop_t &c : {stop_t{"no cuts, horizon at B + M", false, 0, 3, ba::ALN_METH_AUDIT_HORIZON},
+                            stop_t{"no cuts, horizon past B + M", false, 0, 4, 0},
+                            stop_t{"cuts, no -R stop, horizon at B + M", true, 0, 3, ba::ALN_METH_AUDIT_HORIZON},
+                            stop_t{"-R stop at 2, horizon 2", true, 2, 2, ba::ALN_METH_AUDIT_HORIZON},
+                            stop_t{"-R stop at 2, horizon 1", true, 2, 1, ba::ALN_METH_AUDIT_HORIZON},
+                            stop_t{"-R stop at 5, horizon at B + M", true, 5, 3, ba::ALN_METH_AUDIT_HORIZON},
+                            stop_t{"-R stop at 5, horizon past B + M", true, 5, 4, 0}}) {
+        const std::string name = c.name;
+        CAPTURE(name);
+        ba::aln_meth_read_t result;
+        ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 1);
+        if (!c.cut) no_cuts(slot);
+        ba::aln_meth_extra_t extra;
+        extra.rows = {{0, 0, 1, rb, rb + 50, {50u << 4}}};
+        extra.horizon = c.horizon;
+        slot.extra = &extra;
+        slot.r_stop = c.stop_next > 0;
+        ba::aln_meth_slot_finish(&slot);
+        CHECK(result.audit == c.want);
+        slot.extra = nullptr;
+    }
+    opt->max_top2 = 30;
     mr.known_snvs = nullptr;
     free(opt);
     ba::aln_meth_ref_free(&mr);
@@ -6499,8 +6571,8 @@ TEST_CASE("aln_meth: under conversion-blind the ALT-window horizon and audit fla
 {
     // --known-snvs with --meth-mapq conversion-blind. The read's one row (cost 0, no differences, no
     // mirror mismatch) comes from the ALT-window search, which found every window row below
-    // `horizon`. The mirror-free strata need every window row up to B_mf + M = 3 (B_mf = 0 with
-    // more than -R loci there, any row under -N); a shorter horizon leaves them unknown
+    // `horizon`. The mirror-free strata need every window row through B_mf + M = 3, even after an
+    // -R stop (every cost under -N); a horizon at or below that leaves them unknown
     // (blind_incomplete), whatever the genomic audit does. A read flagged by the audit after a
     // mirror-free -R stop is left unknown as a search-flagged one is.
     namespace ba = bwa_aln;
@@ -6527,16 +6599,22 @@ TEST_CASE("aln_meth: under conversion-blind the ALT-window horizon and audit fla
     slot.grp = &group;
     const int64_t rb = mr.bns->anns[0].offset + 500;
     ba::bwase_initialize();
-    struct case_t { const char *name; int64_t horizon; bool row, nonstop; int max_top2, want; };
-    for (const case_t &c : {case_t{"complete", INT64_MAX, true, false, 30, 0},
-                            case_t{"past B_mf + M", 4, true, false, 30, 0},
-                            case_t{"at B_mf + M", 3, true, false, 30, 1},
-                            case_t{"-N, any finite horizon", 1000, true, true, 30, 1},
-                            case_t{"-N, complete", INT64_MAX, true, true, 30, 0},
-                            case_t{"-R 0: past B_mf", 1, true, false, 0, 0},
-                            case_t{"-R 0: at B_mf", 0, true, false, 0, 1},
-                            case_t{"no row, complete", INT64_MAX, false, false, 30, 0},
-                            case_t{"no row, finite horizon", 3, false, false, 30, 1}}) {
+    // stop_next: the search's own -R stop, at that score (0: none); cut: whether it takes the cuts
+    struct case_t { const char *name; int64_t horizon; bool row, nonstop; int max_top2, want; bool cut; int stop_next; };
+    for (const case_t &c : {case_t{"complete", INT64_MAX, true, false, 30, 0, true, 0},
+                            case_t{"past B_mf + M", 4, true, false, 30, 0, true, 0},
+                            case_t{"at B_mf + M", 3, true, false, 30, 1, true, 0},
+                            case_t{"-N, any finite horizon", 1000, true, true, 30, 1, true, 0},
+                            case_t{"-N, complete", INT64_MAX, true, true, 30, 0, true, 0},
+                            // more than -R loci at B_mf but no -R stop: rows up to B_mf + M
+                            case_t{"-R 0, no stop: at B_mf + M", 3, true, false, 0, 1, true, 0},
+                            case_t{"-R 0, no stop: past B_mf + M", 4, true, false, 0, 0, true, 0},
+                            case_t{"-R 0, no cuts: at B_mf + M", 3, true, false, 0, 1, false, 0},
+                            // A stop at score 2 does not reduce source coverage through B_mf + M.
+                            case_t{"-R 0, stop at 2: horizon 1", 1, true, false, 0, 1, true, 2},
+                            case_t{"-R 0, stop at 2: horizon 2", 2, true, false, 0, 1, true, 2},
+                            case_t{"no row, complete", INT64_MAX, false, false, 30, 0, true, 0},
+                            case_t{"no row, finite horizon", 3, false, false, 30, 1, true, 0}}) {
         const std::string name = c.name;
         CAPTURE(name);
         if (c.nonstop) opt->mode |= BWA_MODE_NONSTOP;
@@ -6544,6 +6622,8 @@ TEST_CASE("aln_meth: under conversion-blind the ALT-window horizon and audit fla
         ba::aln_meth_read_t result;
         ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 1);
         REQUIRE(slot.blind == 1);
+        if (!c.cut) no_cuts(slot);
+        slot.r_stop = c.stop_next > 0;
         ba::aln_meth_extra_t extra;
         if (c.row) extra.rows = {{0, 0, 1, rb, rb + 50, {50u << 4}}};
         extra.horizon = c.horizon;
@@ -6650,6 +6730,62 @@ TEST_CASE("aln_meth: a blind-only ALT-window candidate scored before the search 
     free(opt);
     ba::aln_meth_ref_free(&mr);
     ba::bwt_destroy(bwt);
+    ba::bwa_free_read_seq(n, reads);
+    CHECK(ba::bwa_seq_close(input) == 0);
+}
+
+TEST_CASE("aln_meth: the finish audit fails an incomplete window search under -N and for a read with no row")
+{
+    namespace ba = bwa_aln;
+    const std::string fq = write_fq("audit-nonstop.fq", {conv(ref().c1.substr(500, 50), 'C', 'T')});
+    ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+    REQUIRE(input != nullptr);
+    int n = 0;
+    ba::bwa_seq_t *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+    REQUIRE(n == 1);
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    ba::ks_sites_t no_sites; // a --known-snvs run whose sites are elsewhere
+    no_sites.by_contig.assign(mr.bns->n_seqs, {});
+    auto *opt = ba::gap_init_opt();
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::aln_meth_slot_t slot;
+    slot.grp = &group;
+    const int64_t rb = mr.bns->anns[0].offset + 500;
+    // The window search stopped at horizon 4, above the 0 + M = 3 a read with the cuts retains:
+    // complete for it, but under -N the read keeps rows at any cost within -n. A read whose window
+    // rows were all dropped (here: none handed on) has no best to bound what it could keep.
+    struct case_t { bool nonstop, row; int64_t horizon; int want; };
+    for (const case_t &c : {case_t{false, true, 4, 0}, case_t{true, true, 4, ba::ALN_METH_AUDIT_HORIZON},
+                            case_t{true, true, INT64_MAX, 0}, case_t{false, false, 4, ba::ALN_METH_AUDIT_HORIZON},
+                            case_t{false, false, INT64_MAX, 0}})
+        for (const ba::ks_sites_t *sites : {(const ba::ks_sites_t *)nullptr, (const ba::ks_sites_t *)&no_sites}) {
+            CAPTURE(c.nonstop); CAPTURE(c.row); CAPTURE(c.horizon); CAPTURE(sites != nullptr);
+            mr.known_snvs = sites;
+            if (c.nonstop) opt->mode |= BWA_MODE_NONSTOP;
+            else opt->mode &= ~BWA_MODE_NONSTOP;
+            ba::aln_meth_read_t result;
+            ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 1);
+            ba::aln_meth_extra_t extra;
+            if (c.row) extra.rows = {{0, 0, 1, rb, rb + 50, {50u << 4}}};
+            extra.horizon = c.horizon;
+            extra.flags = c.horizon == INT64_MAX ? 0 : ba::ALN_METH_BIND_M;
+            slot.extra = &extra;
+            ba::aln_meth_slot_finish(&slot);
+            CHECK(result.audit == c.want);
+            // under --known-snvs a failed audit makes the read incomplete with the window flags
+            CHECK(result.flags == (c.want && sites ? ba::ALN_METH_BIND_M : 0));
+            CHECK((result.main >= 0) == c.row);
+            slot.extra = nullptr;
+        }
+    mr.known_snvs = nullptr;
+    free(opt);
+    ba::aln_meth_ref_free(&mr);
     ba::bwa_free_read_seq(n, reads);
     CHECK(ba::bwa_seq_close(input) == 0);
 }

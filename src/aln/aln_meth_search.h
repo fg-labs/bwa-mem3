@@ -208,7 +208,8 @@ struct aln_meth_slot_t {
     aln_meth_cert_counts_t cert_counts;
     // extras_done: --known-snvs, the ALT-window candidates (extra) are scored (aln_meth_score_extras).
     // ceil_applied: the tightest top-2 difference ceiling aln_meth_boundary applied (INT_MAX: none);
-    // r_stop: it ended the search on -R. Both for the finish-time audit.
+    // r_stop: it ended the search on -R. Both for the finish-time audit; preloaded candidates
+    // remain retained through B + M, so the stop does not reduce the required source horizon.
     int extras_done = 0, ceil_applied = INT_MAX, r_stop = 0;
     std::vector<aln_meth_pend_t> ivs;
     uint64_t perm_rng = 0;

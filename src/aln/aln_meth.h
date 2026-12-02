@@ -170,11 +170,13 @@ enum { ALN_METH_BIND_BEST = 1, ALN_METH_BIND_UNREP = 2, ALN_METH_BIND_CIGAR = 4,
  * winners. */
 enum { ALN_METH_CERT_REPEAT = 1, ALN_METH_CERT_CROWDED = 2, ALN_METH_CERT_SATURATED = 3 };
 enum { ALN_METH_CROWDED = 255, ALN_METH_SAT_ROWS = 179 };
-/* The finish-time audit of a complete read's cuts (aln_meth_slot_finish): HORIZON, the ALT-window
- * search stopped below the costs the read retains (B + M, or B when more than -R loci tie at B);
- * CEILING, the search applied a top-2 difference ceiling tighter than the final best's; REPEAT, the
- * search stopped on -R but the final best has at most -R loci. Under --known-snvs a read that fails
- * is incomplete; otherwise it is only counted (aln_meth_report). */
+/* The finish-time audit (aln_meth_slot_finish): HORIZON, the ALT-window search's horizon is at
+ * or below the highest retained cost (B + M even after an -R stop; any finite horizon under -N,
+ * or for a read with no row retained), independently of existing main-search flags.
+ * For an otherwise complete main result: CEILING, its applied top-2 difference ceiling was tighter
+ * than the final best's; REPEAT, it stopped on -R but the final best has at most -R loci.
+ * Under --known-snvs, failures add the window flags for HORIZON (BIND_BEST if none), or BIND_BEST
+ * for CEILING/REPEAT alone, without clearing existing flags. Otherwise they are only counted. */
 enum { ALN_METH_AUDIT_HORIZON = 1, ALN_METH_AUDIT_CEILING = 2, ALN_METH_AUDIT_REPEAT = 4 };
 struct aln_meth_read_t {
     // The search's candidate loci; finishing the read moves the retained ones to hits and frees it.
@@ -266,10 +268,10 @@ struct aln_meth_read_t {
     // the copy's ordinal and its main locus, which is among hits; in ascending ordinal.
     struct copy_draw_t { int64_t ord; int rid, hyp, strand; bwtint_t pos; };
     std::vector<copy_draw_t> copy_draw;
-    // The --known-snvs ALT-window search (a candidate generator): every window row that costs less
-    // than this was found (INT64_MAX: every row within the read's -n).
+    // The --known-snvs ALT-window search's exclusive completeness horizon for canonical rows
+    // and bounded eligible alternatives, not every candidate path. INT64_MAX: no finite horizon.
     int64_t horizon = INT64_MAX;
-    int audit = 0; // ALN_METH_AUDIT_*: the cuts the finished search finds it took on a best that was not final
+    int audit = 0; // ALN_METH_AUDIT_*: insufficient source coverage or cuts invalid for the final best
     // --known-snvs only: owned same-locus alternatives, cheapest per strict difference count.
     // They never count as loci. The main finish consumes them after fixing its cuts; an ALT-window
     // generator keeps their raw paths through packing and duplicate copies for genomic export.
