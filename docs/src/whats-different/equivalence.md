@@ -35,7 +35,8 @@ draws for its ends, at its single-end MAPQs and with the insert size it infers, 
 MAPQs can differ from those of earlier versions. The shadow excludes genomic hits outside the
 mirror-free score cut and evaluates pairing when mirror-free counts fit `--max-occ`, even when
 genomic counts do not. Fitting `--max-occ` is not enough on its own: both ends' mirror-free
-strata must be known (no partial mirror table, none the stock cuts may have pruned) and every row
+strata must be known (no partial mirror table, none the stock cuts or, under `--known-snvs`, the
+ALT-window search's own cuts may have left out) and every row
 the shadow admits must have a cost that fits the pairing's score field; otherwise both caps are 0.
 A changed cap can add or remove
 `YQ:i`; an existing `YQ:i` still holds the uncapped MAPQ. Under `--known-snvs`, the `XV:Z` twin
@@ -125,6 +126,10 @@ modes; the cap is 0 unless that selection is complete there, and such a read's M
 unless it is a repeat with one best locus (`-R` below 1). The
 paired-end mirror-free pairing uses only the loci of that selection, and runs even where an end's
 stock loci exceed `--max-occ` (so stock pairing does not) but its loci in that selection do not.
+Under `--known-snvs` the ALT-window search, which takes cuts of its own, also hands the read its
+mirror-free rows over a site; when it stopped below the rows that selection needs (the rule the
+finish-time audit applies to the genomic rows, on mirror-free costs), the cap is 0 as well
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
 
 **Historical measurements:** the following chr22 results predate both the best-stratum-complete
 certificate rule and the revised 179-locus count-reporting contract in #786. Their zero-cap counts, MAPQ and

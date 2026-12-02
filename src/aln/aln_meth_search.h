@@ -183,9 +183,13 @@ struct aln_meth_slot_t {
     // aln_meth_slot_start; a refined window with more differences is dropped (resolve_one).
     int len = 0, keep = 0, final_flush = 0, stop = 0, flushed_score = -1, max_diff = INT_MAX;
     // cut: the search takes stock aln's cuts from the verified best (aln_meth_boundary): set unless
-    // -N, a negative penalty or --known-snvs. best: the lowest cost of a stored row. flushed: a
-    // flush has run. blind: --meth-mapq conversion-blind, which only observes the search: the
-    // search, its cuts and its limits are those of --meth-mapq scoring (aln_meth_boundary).
+    // -N or a negative penalty; under --known-snvs set in the ALT-window search, and in the main
+    // search only for a read that fits an ALT window (ks_fits_window). best: the lowest cost of a
+    // stored row. flushed: a flush has run. gen: the --known-snvs ALT-window search, a candidate
+    // generator: it takes only the cuts that later rows of the main search cannot invalidate
+    // (aln_meth_boundary_gen) and keeps every row it found. blind: --meth-mapq conversion-blind,
+    // which only observes the search: the search, its cuts and its limits are those of
+    // --meth-mapq scoring (aln_meth_boundary).
     // need_next: the score at which the cuts first applied (the best stratum complete), -1 before;
     // top2_next: the same for a mirror-free run (its best stratum complete), whose -R stop
     // blind_note_top2 checks there; blind_need: the mirror-free strata could miss a row the cuts
@@ -195,12 +199,17 @@ struct aln_meth_slot_t {
     // best. mf_stop: a mirror-free run stopped on -R where this search goes on, and mf_occ and
     // mf_mirror hold the rows it had resolved there (res->occ and res->mirror_rows then), from
     // which meth_blind_strata takes the strata; the mirror table is not kept past that point.
-    int cut = 0, flushed = 0, blind = 0, need_next = -1, top2_next = -1, blind_need = 0, mf_stop = 0;
+    int cut = 0, flushed = 0, gen = 0, blind = 0, need_next = -1, top2_next = -1, blind_need = 0, mf_stop = 0;
     int64_t best = INT64_MAX, mf_best = INT64_MAX;
     // cert: rows are verified stratum by stratum and certificates end the read once its best
-    // stratum is complete (single-end, under cut). ivs: every hit flushed, for the draw.
+    // stratum is complete (single-end, under cut, not under --known-snvs). ivs: every hit flushed,
+    // for the draw.
     int cert = 0;
     aln_meth_cert_counts_t cert_counts;
+    // extras_done: --known-snvs, the ALT-window candidates (extra) are scored (aln_meth_score_extras).
+    // ceil_applied: the tightest top-2 difference ceiling aln_meth_boundary applied (INT_MAX: none);
+    // r_stop: it ended the search on -R. Both for the finish-time audit.
+    int extras_done = 0, ceil_applied = INT_MAX, r_stop = 0;
     std::vector<aln_meth_pend_t> ivs;
     uint64_t perm_rng = 0;
     uint64_t rng = 0, alignment_bytes = 0;
@@ -227,8 +236,8 @@ struct aln_meth_slot_t {
     aln_meth_read_bits_t bits[2];
     int bits_ready = 0;
     // --known-snvs: candidate windows from the ALT-window search, resolved before the read finishes
-    const std::vector<aln_meth_candidate_t> *extra = nullptr;
-    aln_meth_alt_bound_t alt_bound; // ALT-index lower bound (aln_meth_alt_certificate), not the genomic width
+    const aln_meth_extra_t *extra = nullptr;
+    aln_meth_alt_bound_t alt_bound; // ALT-index lower bound, not the genomic width
     // the ordinals of the read's duplicate copies (their draws are made here, aln_meth_slot_finish)
     const std::vector<int64_t> *copy_ords = nullptr;
     // Scratch: the reference window of the candidate being resolved (refined, then accounted), and
@@ -240,9 +249,10 @@ struct aln_meth_slot_t {
     std::vector<aln_meth_occ_t> mf_occ, mf_mirror;
     // prove: the search may still try the pigeonhole proof (aln_meth_prove_nohit), which
     // aln_meth_boundary does once, at the first score boundary above 0: set under the stock cuts
-    // (cut) and BWA_MODE_GAPE, for reads allowed at least ALN_METH_PH_MIN_DIFF differences, unless
-    // aln_meth_prove_enable is 0. ph: the proof's scratch. Both are kept last, after the members
-    // the search loop reads, so they do not shift those members' offsets.
+    // (cut) and BWA_MODE_GAPE outside the --known-snvs ALT-window search (gen), for reads allowed
+    // at least ALN_METH_PH_MIN_DIFF differences, unless aln_meth_prove_enable is 0. ph: the
+    // proof's scratch. Both are kept last, after the members the search loop reads, so they do not
+    // shift those members' offsets.
     int prove = 0;
     aln_meth_ph_scratch_t ph;
 };
@@ -334,6 +344,11 @@ int aln_meth_gap_arena(aln_meth_slot_t *, const gap_entry_t &p, bool ext, uint32
 // has_copy: the read has duplicate copies that will redraw over its loci.
 const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *, bwa_seq_t *, aln_meth_read_t *, int64_t, int, int has_copy);
 void aln_meth_slot_finish(aln_meth_slot_t *);
+/* --known-snvs: scores the read's ALT-window candidates (x->extra) as rows of the main search. The
+ * driver calls it once the job is started (its seed is then known) and before the search's first
+ * step, so the read's best and its cuts start from them; aln_meth_slot_finish calls it for a slot
+ * that has not (no-op once done). */
+void aln_meth_score_extras(aln_meth_slot_t *);
 /* The pigeonhole proof for the read of slot x, whose search j has found no hit in its exact stratum
  * (no interval yet): returns 1 when no search path within the read's -n differences reaches a hit
  * (aln_meth_pigeonhole), so ending the search there leaves every result as the full search would
