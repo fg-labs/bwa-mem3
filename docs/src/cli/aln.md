@@ -687,8 +687,9 @@ final best (the ceiling and `-R`) are taken only once both have delivered their 
   its rows within `B + M`, also when it stops early, and states how far they are complete.
 - The main search scores those rows before its first step, so its cuts start from them.
 - At its finish each read is audited: the window search was complete below the costs the read
-  retains (`B + M`, or `B` past `-R`), no ceiling applied was tighter than the final one, and an
-  `-R` stop left more than `-R` best loci. A read that fails is reported incomplete, with the
+  retains (`B + M`, or once the main search took its `-R` stop the costs below the score it
+  stopped at, the rows it had resolved there; any cost under `-N` or for a read with no row), no ceiling
+  applied was tighter than the final one, and an `-R` stop left more than `-R` best loci. A read that fails is reported incomplete, with the
   window search's limit (and so no TAPS/5base conversion tie-break). A window search that stopped
   early above those costs leaves the read complete. Without `--known-snvs` the audit only counts
   (shown with `-v 4`).
@@ -712,8 +713,9 @@ hands on its mirror-free rows over a site (rows within the mirror-free limits, a
 mirror mismatches), which the main search scores before its first step for the strata alone; the
 window search's cuts keep every row up to its own `B + M` on mirror-free costs too, and the strata
 need window rows only up to `B_mf + M` (at most the read's `B + M`). When the window search stopped
-short of that (below `B_mf + M`, or below `B_mf` with more than `-R` loci there, or anywhere under
-`-N`), the strata are not complete and the cap is 0, as when the cuts pruned a row they need.
+short of that (below `B_mf + M`, or after an `-R` stop, a mirror-free run's or the search's,
+below the score it stopped at; anywhere under `-N`), the strata are not complete and the cap is 0, as when the cuts
+pruned a row they need.
 
 **Saturation certificates (single-end).** Under the stock cuts, a single-end read's rows are
 verified stratum by stratum in converted score; within each flush, in converted-score order with

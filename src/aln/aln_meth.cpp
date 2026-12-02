@@ -557,7 +557,7 @@ int aln_meth_boundary(aln_meth_slot_t *x, int next)
     for (const auto &o : x->res->occ) n += counted(o) && (!conv || o.n_conv == fewest);
     const bool stop = n > opt.max_top2;
     if (x->blind && (x->top2_next < 0 || x->need_next < 0)) blind_note(x, next, job->max_diff, stop);
-    if (stop) x->r_stop = 1;
+    if (stop) { x->r_stop = 1; x->r_stop_next = next; }
     return stop;
 }
 // Out of line: called from aln_meth_boundary at most once per read.
@@ -966,7 +966,7 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
     x->blind = x->grp->mo && meth_mapq_conversion_blind(&x->grp->mo->m);
     x->need_next = x->top2_next = -1; x->blind_need = 0; x->mf_best = INT64_MAX; x->mf_stop = 0;
     x->mf_occ.clear(); x->mf_mirror.clear();
-    x->extras_done = 0; x->ceil_applied = INT_MAX; x->r_stop = 0;
+    x->extras_done = 0; x->ceil_applied = INT_MAX; x->r_stop = x->r_stop_next = 0;
     // Certificates stay off under --known-snvs (main and ALT-window search): the window search is a
     // generator whose best is not the read's, and the main search's rows below its best are final
     // only through the window search's horizon, which the finish audits, not a certificate.
@@ -2121,6 +2121,18 @@ static aln_meth_blind_row_t blind_row(const aln_meth_occ_t &o, bwtint_t pos, int
     row.n_gapo = (uint8_t)o.n_gapo; row.n_gape = (uint8_t)o.n_gape;
     return row;
 }
+/* The costs the read must have every window row of, for best cost best (genomic, or the mirror-free
+ * strata's B_mf), as the finish-time audit and the mirror-free strata check them against the
+ * ALT-window search's horizon: up to best + M, the rows the read retains, or, after an -R stop at
+ * converted score stop (only a search that takes the cuts has one; 0: none), the rows it had
+ * resolved there, those below stop (stock's top2b stop keeps them). A read with more than -R best
+ * loci whose search took no -R stop (it takes no cuts, or ran out first) retains every row up to
+ * best + M. */
+static int64_t meth_audit_need(const aln_meth_slot_t *x, int64_t best, int stop)
+{
+    const int64_t need = best + (int64_t)x->grp->opt->s_mm;
+    return x->cut && stop > 0 ? std::min<int64_t>(need, (int64_t)stop - 1) : need;
+}
 // --meth-mapq conversion-blind: the strata with the mirror cell freed, over every candidate
 // before the stock cut (a locus the cut drops can still tie or beat the main hit once its mirror
 // mismatches are free), each locus at its lowest mirror-free row among its occ row and its mirror
@@ -2255,13 +2267,15 @@ static __attribute__((noinline)) void meth_blind_strata(aln_meth_slot_t *x, aln_
     }
     // --known-snvs: the ALT-window search, a candidate generator with cuts of its own, found every
     // window row below its horizon, on mirror-free costs too (aln_meth_extra_t), and no row above
-    // it. The strata need every row up to B_mf + M, or only those at B_mf when more than -R loci
-    // are there (a mirror-free run stops on -R; its strata past that are partial, as stock's are),
-    // and under -N every row: the rule the finish-time audit applies to the genomic rows
-    // (meth_audit). A horizon short of that leaves the strata unknown, as where the cuts may have
-    // pruned a row they need (blind_need): the cap is 0.
+    // it. The strata need every row up to B_mf + M, and under -N every row; after an -R stop, a
+    // mirror-free run's (mf_stop, at top2_next) or this search's own at the same boundary (r_stop,
+    // at r_stop_next: the strata are known there only with more than -R loci at B_mf,
+    // blind_note_need), the rows resolved there, below its score: the rule the finish-time audit
+    // applies to the genomic rows (meth_audit_need). A horizon short of that leaves the strata
+    // unknown, as where the cuts may have pruned a row they need (blind_need): the cap is 0.
     if (x->extra && x->extra->horizon != INT64_MAX) {
-        const int64_t need = r->blind_c1 > opt->max_top2 ? best : best + (int64_t)opt->s_mm;
+        const int stop = !cuts ? 0 : x->mf_stop ? x->top2_next : x->r_stop ? x->r_stop_next : 0;
+        const int64_t need = meth_audit_need(x, best, stop);
         if ((opt->mode & BWA_MODE_NONSTOP) || x->extra->horizon <= need) r->blind_incomplete = 1;
     }
     std::sort(r->blind_rows.begin(), r->blind_rows.end(), blind_collapsed_order);
@@ -2449,9 +2463,15 @@ static __attribute__((noinline)) void meth_audit(aln_meth_slot_t *x, int64_t bes
     aln_meth_read_t *r = x->res;
     const gap_opt_t *opt = x->grp->opt;
     int audit = 0, wflags = 0;
-    if (x->extra) {
-        const int64_t need = r->c1 > opt->max_top2 ? best : best + opt->s_mm;
-        if (x->extra->horizon <= need) { audit |= ALN_METH_AUDIT_HORIZON; wflags = x->extra->flags; }
+    if (x->extra && x->extra->horizon != INT64_MAX) {
+        // Under -N the read keeps every row within -n, at any cost: a window search that stopped
+        // anywhere can have missed one. Otherwise it keeps rows up to B + M, more than -R best loci
+        // included when the search took no -R stop (it takes no cuts, or ran out first), and past
+        // the search's -R stop the rows it had resolved there, below the stop's score
+        // (meth_audit_need).
+        const bool nonstop = opt->mode & BWA_MODE_NONSTOP;
+        const int64_t need = meth_audit_need(x, best, x->r_stop ? x->r_stop_next : 0);
+        if (nonstop || x->extra->horizon <= need) { audit |= ALN_METH_AUDIT_HORIZON; wflags = x->extra->flags; }
     }
     if (ceiling != INT64_MAX && (int64_t)x->ceil_applied < std::min<int64_t>(x->max_diff, ceiling))
         audit |= ALN_METH_AUDIT_CEILING;
@@ -2517,6 +2537,13 @@ void aln_meth_slot_finish(aln_meth_slot_t *x)
         // Every candidate was dropped: any of them could have been the best locus. Set before
         // the strata, which read the flags after a mirror-free -R stop (as the nonempty branch).
         if (r->n_unrepresentable) r->flags |= ALN_METH_BIND_UNREP;
+        // --known-snvs: with no row retained, any window row the ALT-window search left unfound
+        // (a finite horizon) could have been the read's best, so the audit fails as meth_audit's
+        // horizon check does for a read with a best. Before the strata, which read the flags.
+        if (!r->flags && x->extra && x->extra->horizon != INT64_MAX) {
+            r->audit = ALN_METH_AUDIT_HORIZON;
+            if (x->grp->ref->known_snvs) r->flags |= x->extra->flags ? x->extra->flags : ALN_METH_BIND_BEST;
+        }
         // Keep ALT-window paths; the main search can still place this end in the shadow pairing.
         meth_blind_cap(x, r, -1, -1);
         x->mf_occ.clear(); x->mf_mirror.clear();
