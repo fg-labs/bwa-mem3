@@ -200,6 +200,33 @@ MAPQ and `YQ:i` can still change through the conversion-blind cap described abov
 unknown mirror-free strata caps both ends at 0). Output without `--meth` is byte-identical by
 construction: certificates run only in the `--meth` search.
 
+Since [#787](https://github.com/fg-labs/bwa-mem3/pull/787), an `aln --meth` search that has found
+no hit in its exact stratum can end on a proof that the read has no alignment within its
+difference limit (see [`aln`](../cli/aln.md) for the conditions: only under the stock cuts, so not
+with `-N`, a negative penalty or `--known-snvs` with at least one SNV allele, and not under a
+positive `-e`). The proof is
+tried only on a read with 1 or 2 differences to spare over the absent-substring bound of the whole
+read, or exactly 1 when its limit is 3 or 4.
+A proven read ends with no hit, as the full search would, so a read whose search used to finish is
+unchanged. A no-hit read that is proven, whose search used to stop at the `-m` work bound,
+incomplete, is now complete; one outside that spare range is not tried, so if its search stops at
+the `-m` bound it stays incomplete, as before. In paired-end runs a proven end can then be placed by
+mate rescue, which can change the rescued end's `FLAG` (including strand, unmapped,
+mate-unmapped and proper-pair bits), `RNAME`, `POS`, `CIGAR`, `MAPQ`, `SEQ`/`QUAL` orientation,
+alignment tags (`XT`, `NM`/`CM`, `MD`, `XN`, `X0`/`X1`/`XA`) and enabled `XG`/`XM` tags. Its
+mate's `MAPQ`, both ends' `SM`/`AM`, mate fields and `FLAG` can change too. Conversion-blind
+capping can also change `YQ:i` presence or value. Validated on this revision against its parent
+on hg38 with clang 19.1.7, `aln --meth=emseq -t 16`: on 1 million reads of NA12878 EM-seq, Twist
+EM-seq and simulated 2x150 EM-seq, each single-end and as pairs, and on 20,000-read mouse and
+E. coli sets of 50, 68, 100 and 150 bp, output was byte-identical (md5 of non-`@PG` lines) with
+equal incomplete counts, on x86_64 Sapphire Rapids at the AVX-512BW tier and with
+`BWAMEM3_FORCE_TIER=avx2`, and on x86_64 Zen 4 at the AVX-512BW tier (every set), and on arm64
+Graviton4 with NEON (the NA12878 and Twist pairs, and the single-end NA12878, Twist and 2x150
+reads). No pair changed on these sets. This is an observation on these inputs, not a general
+guarantee: input where proven ends meet a binding `-m` can change as described above.
+Output without `--meth` is byte-identical: the proof runs only in the `--meth`
+search.
+
 <div class="warning" style="border:3px solid #2e7d32;border-radius:8px;padding:1rem 1.25rem;margin:1.25rem 0;background:#e8f5e9;color:#1b1b1b;">
 <strong style="font-size:1.35em;display:block;margin-bottom:0.4rem;">✅ No alignment record bwa-mem2 emits is changed or removed — and on the cell re-measured for 0.7.1 its primary alignments are reproduced exactly.</strong>
 On the drop-in profile (plain <code>bwa-mem3 mem</code>, no flags), release 0.7.1 gives the <strong>same primary alignment as bwa-mem2</strong> for <strong>every</strong> read of the slice re-measured after the parity work landed (1,066,668 records, HG00096 WGS, hg38, x86): identical <code>FLAG</code>, <code>RNAME</code>, <code>POS</code>, <code>MAPQ</code>, <code>CIGAR</code>, <code>AS</code>, and <code>XS</code>. Those record bytes differ by <strong>two additive tags</strong> and nothing else:

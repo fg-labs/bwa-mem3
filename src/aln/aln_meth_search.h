@@ -10,6 +10,7 @@
 #include <tuple>
 #include "aln_meth.h"
 #include "aln_meth_realign.h"
+#include "aln_meth_prove.h"
 #include <vector>
 #include "bwtgap.h"
 #include "aln_known_snvs.h"
@@ -135,8 +136,12 @@ struct aln_meth_group_t;
 enum { ALN_METH_KEEP_STRATA = 1, ALN_METH_KEEP_COPIES = 2 }; // aln_meth_slot_t::keep
 // aln_meth_slot_t::stop: why a read stopped resolving windows (0 while it has not); TOP2 is
 // stock's -R stop under the cut (aln_meth_boundary), CERT a saturation certificate (a read with
-// aln_meth_slot_t::cert; one that gives up incomplete instead stops with LOOKUP)
-enum { ALN_METH_STOP_CIGAR = 1, ALN_METH_STOP_LOOKUP = 2, ALN_METH_STOP_TOP2 = 3, ALN_METH_STOP_CERT = 4 };
+// aln_meth_slot_t::cert; one that gives up incomplete instead stops with LOOKUP). PROVEN is the
+// no-hit proof under the cut (aln_meth_boundary): it only carries the end of the search through
+// one flush request, which resolves nothing for it (aln_meth_flush_parked), and aln_meth_resume
+// clears it as it ends the search, so a proven read finishes with stop 0, as a search that ends
+// with no hit does.
+enum { ALN_METH_STOP_CIGAR = 1, ALN_METH_STOP_LOOKUP = 2, ALN_METH_STOP_TOP2 = 3, ALN_METH_STOP_CERT = 4, ALN_METH_STOP_PROVEN = 5 };
 // Once the best stratum closes, only retained worse loci can change the certificate counts.
 // Store mutations update their old/new contribution; a best-row mutation invalidates the snapshot.
 struct aln_meth_cert_counts_t {
@@ -223,6 +228,13 @@ struct aln_meth_slot_t {
     // --meth-mapq conversion-blind: the rows a mirror-free run had resolved where it stopped on -R
     // and this search went on (mf_stop). Cleared per read.
     std::vector<aln_meth_occ_t> mf_occ, mf_mirror;
+    // prove: the search may still try the pigeonhole proof (aln_meth_prove_nohit), which
+    // aln_meth_boundary does once, at the first score boundary above 0: set under the stock cuts
+    // (cut) and BWA_MODE_GAPE, for reads allowed at least ALN_METH_PH_MIN_DIFF differences, unless
+    // aln_meth_prove_enable is 0. ph: the proof's scratch. Both are kept last, after the members
+    // the search loop reads, so they do not shift those members' offsets.
+    int prove = 0;
+    aln_meth_ph_scratch_t ph;
 };
 struct aln_meth_group_t {
     const bwt_t *bwt = nullptr;
@@ -246,8 +258,9 @@ static inline bool aln_meth_stop_eligible(const aln_meth_slot_t *x) {
 }
 bool aln_meth_can_stop(const aln_meth_slot_t *, int next_score);
 // Applies stock aln's cuts at a score boundary, for a search whose next entry has score next:
-// see aln_meth.cpp. Returns 1 when the read is done (stock's -R stop, or for a certificate read a
-// certificate, aln_meth_certify).
+// see aln_meth.cpp. At the first boundary above 0 of a read with prove set, it first tries the
+// no-hit proof. Returns 1 when the read is done (stock's -R stop, for a certificate read a
+// certificate, aln_meth_certify, or the proof, with stop ALN_METH_STOP_PROVEN).
 int aln_meth_boundary(aln_meth_slot_t *, int next);
 // A repeat certificate's drawn row o, scored: true, with its locus in *key, when the finish keeps
 // that locus as a best-cost locus (see aln_meth.cpp).
@@ -261,8 +274,9 @@ static inline int aln_meth_needs_flush(aln_meth_slot_t *x, int score) {
         if (!x->pend.empty()) return !x->flushed || score > x->flushed_score;
         if (score <= x->flushed_score) return 0;
         x->flushed_score = score;
-        // a certificate read's boundary sets its own stop (aln_meth_certify)
-        return (x->best != INT64_MAX || x->mf_best != INT64_MAX) && aln_meth_boundary(x, score)
+        // a certificate read's boundary sets its own stop (aln_meth_certify), and so does a proven
+        // one (ALN_METH_STOP_PROVEN); a read with no row calls it only while the proof is pending
+        return (x->best != INT64_MAX || x->mf_best != INT64_MAX || x->prove) && aln_meth_boundary(x, score)
             && (x->stop || (x->stop = ALN_METH_STOP_TOP2));
     }
     if (score <= x->flushed_score) return 0;
@@ -289,7 +303,11 @@ static inline void aln_meth_set_final(void *) {}
 static inline void aln_meth_flag(aln_meth_slot_t *x, int f) { x->res->flags |= f; }
 static inline void aln_meth_flag(void *, int) {}
 static inline int aln_meth_resume(aln_meth_slot_t *x, gap_job_t *j, gap_entry_t *e) {
-    if (x->final_flush || x->stop) return 1;
+    if (x->final_flush || x->stop) {
+        // a proven read ends here with no hit, and with stop 0, as a search that runs out does
+        if (x->stop == ALN_METH_STOP_PROVEN) x->stop = 0;
+        return 1;
+    }
     *e = j->e;
     const int score=(int)(e->info>>21);
     x->flushed_score=score;
@@ -306,6 +324,23 @@ int aln_meth_gap_arena(aln_meth_slot_t *, const gap_entry_t &p, bool ext, uint32
 // has_copy: the read has duplicate copies that will redraw over its loci.
 const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *, bwa_seq_t *, aln_meth_read_t *, int64_t, int, int has_copy);
 void aln_meth_slot_finish(aln_meth_slot_t *);
+/* The pigeonhole proof for the read of slot x, whose search j has found no hit in its exact stratum
+ * (no interval yet): returns 1 when no search path within the read's -n differences reaches a hit
+ * (aln_meth_pigeonhole), so ending the search there leaves every result as the full search would
+ * (no hit, row, lookup or draw). aln_meth_boundary calls it once per read with prove set, at the
+ * first score boundary above 0, and only a search under the stock cuts (aln_meth_slot_t::cut) calls
+ * aln_meth_boundary with no row: so it is not tried under -N, a negative penalty or --known-snvs
+ * (whose searches take no cuts), where the search runs as before the proof. Tried only when the
+ * read's spare differences (max_diff less the root's bound, width[len - 1].bid) number 1 to
+ * ALN_METH_PH_SPARE, or 1 to ALN_METH_PH_SPARE_SHORT for max_diff below ALN_METH_PH_LONG_DIFF: with
+ * none the search is cheap; with more, the proof mostly fails on a read that has an inexact hit and
+ * costs about as much as the search. */
+int aln_meth_prove_nohit(aln_meth_slot_t *x, const gap_job_t *j);
+/* 1 (the default): aln_meth_slot_start lets the search try the proof. A unit-test hook, not an
+ * option: 0 turns the proof off and restores ordinary discovery with its -m work-bound and mate-rescue
+ * outcomes: a no-hit end the proof would complete can then stop incomplete at -m and, in paired-end
+ * runs, go unrescued. Where -m does not bind, the output is the same either way. */
+extern int aln_meth_prove_enable;
 void aln_meth_report(int, int, const aln_meth_read_t *);
 // Finishes a read (stores its occ as hits; see aln_meth_store_loci), then trims it to its main hit
 // (an incomplete read always; a complete one when it has more than max_xa_hits + 1 loci).
