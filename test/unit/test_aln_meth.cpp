@@ -9386,6 +9386,455 @@ TEST_CASE("aln_meth: cap rescue floors a forward anchor's mate at the anchor's e
     free(pe); free(opt); ba::aln_meth_ref_free(&mr);
 }
 
+// ACGT bases as the complemented 2-bit codes a search job holds (A 3, C 2, G 1, T 0)
+static std::vector<ubyte_t> complemented_codes(const std::string &bases)
+{
+    std::vector<ubyte_t> seq(bases.size());
+    for (size_t b = 0; b < bases.size(); ++b) {
+        const char c = bases[b];
+        seq[b] = (ubyte_t)(3 - (c == 'A' ? 0 : c == 'C' ? 1 : c == 'G' ? 2 : 3));
+    }
+    return seq;
+}
+
+TEST_CASE("aln_meth: the search tries the no-hit proof only under the stock cuts, without a positive -e, from -n 3")
+{
+    namespace ba = bwa_aln;
+    bwa_tests::TempDir tmp{"aln_meth_prove_gate"}; // the read's FASTQ, removed when the case ends
+    const std::string fq = write_fq_in(tmp.path(), "prove_gate.fq", {conv(ref().c1.substr(500,50),'C','T')});
+    ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+    REQUIRE(input != nullptr);
+    int n=0;ba::bwa_seq_t *reads=ba::bwa_read_seq(input,1,&n,BWA_MODE_COMPREAD,0);
+    REQUIRE(n==1);REQUIRE(reads!=nullptr);
+    const std::string prefix=ref().fa+".meth";
+    FMI_search fmi(prefix.c_str());fmi.load_index(false,1);
+    ba::bwt_t *bwt=ba::bwt_from_fmi(&fmi);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr,ref().fa.c_str(),fmi.idx->bns,1)==0);
+    ba::gap_opt_t *opt=ba::gap_init_opt();
+    REQUIRE((opt->mode&BWA_MODE_GAPE)!=0);
+    ba::aln_meth_opt_t mo;ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;group.bwt=bwt;group.ref=&mr;group.mo=&mo;group.opt=opt;
+    group.n_slots=1;group.slot.resize(1);
+    ba::gap_slot_core_t core={};group.cores=&core;
+    auto &slot=group.slot[0];slot.grp=&group;slot.job=&core.job;
+    ba::aln_meth_read_t result;
+    auto prove=[&](int max_diff) { ba::aln_meth_slot_start(&slot,reads,&result,0,max_diff,0); return slot.prove; };
+    CHECK(prove(ba::ALN_METH_PH_MIN_DIFF)==1);
+    CHECK(slot.cut==1);
+    CHECK(prove(ba::ALN_METH_PH_MIN_DIFF-1)==0);
+    // without the stock cuts: -N, a negative penalty, --known-snvs with an SNV, and the --known-snvs
+    // ALT-window reference (no_cut). The search reaches the proof only under the cuts (see "the
+    // no-hit proof runs at the first score boundary above 0 under the cuts, ...").
+    const int s_mm=opt->s_mm;
+    ba::ks_sites_t sites;
+    sites.by_contig.assign(mr.bns->n_seqs,{});
+    sites.by_contig[0]={{520,0,1}};
+    sites.n_sites=1;
+    for (int no_cut=0;no_cut<4;++no_cut) {
+        CAPTURE(no_cut);
+        if (no_cut==0) opt->mode|=BWA_MODE_NONSTOP;
+        if (no_cut==1) opt->s_mm=-1;
+        if (no_cut==2) mr.known_snvs=&sites;
+        if (no_cut==3) mr.no_cut=1;
+        CHECK(prove(3)==0);
+        CHECK(slot.cut==0);
+        opt->mode&=~BWA_MODE_NONSTOP;opt->s_mm=s_mm;mr.known_snvs=nullptr;mr.no_cut=0;
+    }
+    // a positive -e: gap extensions are not differences
+    opt->mode&=~BWA_MODE_GAPE;
+    CHECK(prove(3)==0);
+    opt->mode|=BWA_MODE_GAPE;
+    // the unit-test switch
+    ba::aln_meth_prove_enable=0;
+    const int off=prove(3);
+    ba::aln_meth_prove_enable=1;
+    CHECK(off==0);
+    CHECK(prove(3)==1);
+    ba::aln_meth_slot_finish(&slot);
+    ba::bwa_free_read_seq(n,reads);ba::bwa_seq_close(input);
+    ba::aln_meth_ref_free(&mr);ba::bwt_destroy(bwt);free(opt);
+}
+
+TEST_CASE("aln_meth: the search tries the no-hit proof only at 1 to 2 spare differences, or 1 below -n 5")
+{
+    // aln_meth_prove_nohit's gate on the root's spare differences (max_diff less width[len - 1].bid):
+    // tried at 1 to ALN_METH_PH_SPARE from ALN_METH_PH_LONG_DIFF up, at 1 to ALN_METH_PH_SPARE_SHORT
+    // below it. A tried proof always sets ph.why; one not tried leaves it as it was. The read is
+    // random bases, so the proof completes when tried; the root bound is set by hand.
+    namespace ba = bwa_aln;
+    static_assert(ba::ALN_METH_PH_LONG_DIFF == 5 && ba::ALN_METH_PH_SPARE == 2 && ba::ALN_METH_PH_SPARE_SHORT == 1,
+                  "the cases below pin these values");
+    bwa_tests::TempDir tmp{"aln_meth_prove_spare"}; // the read's FASTQ, removed when the case ends
+    const std::string fq = write_fq_in(tmp.path(), "prove_spare.fq", {conv(ref().c1.substr(500,50),'C','T')});
+    ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+    REQUIRE(input != nullptr);
+    int n=0;ba::bwa_seq_t *reads=ba::bwa_read_seq(input,1,&n,BWA_MODE_COMPREAD,0);
+    REQUIRE(n==1);REQUIRE(reads!=nullptr);
+    const std::string prefix=ref().fa+".meth";
+    FMI_search fmi(prefix.c_str());fmi.load_index(false,1);
+    ba::bwt_t *bwt=ba::bwt_from_fmi(&fmi);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr,ref().fa.c_str(),fmi.idx->bns,1)==0);
+    ba::gap_opt_t *opt=ba::gap_init_opt();
+    ba::aln_meth_opt_t mo;ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;group.bwt=bwt;group.ref=&mr;group.mo=&mo;group.opt=opt;
+    group.n_slots=1;group.slot.resize(1);
+    ba::gap_slot_core_t core={};group.cores=&core;
+    auto &slot=group.slot[0];slot.grp=&group;slot.job=&core.job;
+    ba::aln_meth_read_t result;
+    uint32_t st=20261201;
+    std::vector<ubyte_t> seq=complemented_codes(aln_test::lcg_dna(st,100));
+    std::vector<ba::bwt_width_t> width(seq.size()+1);
+    ba::gap_job_t job={};
+    job.seq=seq.data();job.len=(int)seq.size();job.width=width.data();
+    // whether the proof is tried for a read allowed max_diff with `spare` differences to spare
+    auto tried=[&](int max_diff,int spare) {
+        ba::aln_meth_slot_start(&slot,reads,&result,0,max_diff,0);
+        REQUIRE(slot.intervals.size()==0);
+        job.max_diff=max_diff;
+        width[job.len-1].bid=max_diff-spare;
+        slot.ph.why=ba::ALN_METH_PH_NONE;
+        const int proven=ba::aln_meth_prove_nohit(&slot,&job);
+        const bool t=slot.ph.why!=ba::ALN_METH_PH_NONE;
+        if (t) CHECK(proven==1); // random bases: no hit
+        else CHECK(proven==0);
+        return t;
+    };
+    for (int max_diff : {3, 4}) {
+        CAPTURE(max_diff);
+        CHECK(!tried(max_diff,-1));
+        CHECK(!tried(max_diff,0));
+        CHECK(tried(max_diff,1));
+        CHECK(!tried(max_diff,2));
+    }
+    for (int max_diff : {5, 6, 9}) {
+        CAPTURE(max_diff);
+        CHECK(!tried(max_diff,-1));
+        CHECK(!tried(max_diff,0));
+        CHECK(tried(max_diff,1));
+        CHECK(tried(max_diff,2));
+        CHECK(!tried(max_diff,3));
+    }
+    // an empty read is not tried (and its width is not read)
+    job.len=0;
+    ba::aln_meth_slot_start(&slot,reads,&result,0,5,0);
+    slot.ph.why=ba::ALN_METH_PH_NONE;
+    CHECK(ba::aln_meth_prove_nohit(&slot,&job)==0);
+    CHECK(slot.ph.why==ba::ALN_METH_PH_NONE);
+    ba::aln_meth_slot_finish(&slot);
+    ba::bwa_free_read_seq(n,reads);ba::bwa_seq_close(input);
+    ba::aln_meth_ref_free(&mr);ba::bwt_destroy(bwt);free(opt);
+}
+
+TEST_CASE("aln_meth: the no-hit proof runs at the first score boundary above 0 under the cuts, and a proven read stops as PROVEN")
+{
+    // The proof's call site: aln_meth_needs_flush's once-per-stratum branch calls aln_meth_boundary
+    // for a read with no row while prove is set, and the boundary tries the proof at the first score
+    // above 0. A proven read asks for a flush with stop ALN_METH_STOP_PROVEN; the parked flush
+    // resolves nothing for it (no n_flushes, flushed stays 0) and aln_meth_resume ends the search,
+    // clearing the stop. The read is random bases (no hit); the root bound is set by hand. A second
+    // slot, parked in the same flush with one pending row, is flushed as usual.
+    namespace ba = bwa_aln;
+    bwa_tests::TempDir tmp{"aln_meth_prove_boundary"}; // the read's FASTQ, removed when the case ends
+    const std::string fq = write_fq_in(tmp.path(), "prove_boundary.fq", {conv(ref().c1.substr(500,50),'C','T')});
+    ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+    REQUIRE(input != nullptr);
+    int n=0;ba::bwa_seq_t *reads=ba::bwa_read_seq(input,1,&n,BWA_MODE_COMPREAD,0);
+    REQUIRE(n==1);REQUIRE(reads!=nullptr);
+    const std::string prefix=ref().fa+".meth";
+    FMI_search fmi(prefix.c_str());fmi.load_index(false,1);
+    ba::bwt_t *bwt=ba::bwt_from_fmi(&fmi);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr,ref().fa.c_str(),fmi.idx->bns,1)==0);
+    ba::gap_opt_t *opt=ba::gap_init_opt();
+    ba::aln_meth_opt_t mo;ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;group.bwt=bwt;group.ref=&mr;group.mo=&mo;group.opt=opt;
+    group.n_slots=2;group.slot.resize(2);
+    ba::gap_slot_core_t cores[2]={};group.cores=cores;
+    ba::gap_slot_core_t &core=cores[0];
+    auto &slot=group.slot[0];slot.grp=&group;slot.job=&core.job;
+    auto &other=group.slot[1];other.grp=&group;other.job=&cores[1].job;
+    ba::aln_meth_read_t result,other_result;
+    uint32_t st=20261201;
+    std::vector<ubyte_t> seq=complemented_codes(aln_test::lcg_dna(st,100));
+    std::vector<ba::bwt_width_t> width(seq.size()+1);
+    ba::gap_job_t &job=core.job;
+    job.seq=seq.data();job.len=(int)seq.size();job.width=width.data();
+    // a read allowed 5 differences with `spare` to spare at the root
+    auto start=[&](int spare) {
+        ba::aln_meth_slot_start(&slot,reads,&result,0,5,0);
+        job.max_diff=5;
+        width[job.len-1].bid=5-spare;
+        slot.ph.why=ba::ALN_METH_PH_NONE;
+    };
+    for (int keep_strata : {0, 1}) { // a certificate read, and an ordinary one
+        CAPTURE(keep_strata);
+        group.keep_strata=keep_strata;
+        start(1);
+        REQUIRE(slot.cut==1);
+        REQUIRE(slot.cert==!keep_strata);
+        REQUIRE(slot.prove==1);
+        // the exact stratum: not tried yet
+        CHECK(ba::aln_meth_needs_flush(&slot,0)==0);
+        CHECK(slot.prove==1);
+        CHECK(slot.ph.why==ba::ALN_METH_PH_NONE);
+        // the first boundary above 0: proven, the search asks to stop through a flush
+        CHECK(ba::aln_meth_needs_flush(&slot,1)==1);
+        CHECK(slot.prove==0);
+        CHECK(slot.ph.why==ba::ALN_METH_PH_PROVEN);
+        CHECK(slot.stop==ba::ALN_METH_STOP_PROVEN);
+        // the parked flush resolves nothing for it and unparks it; the slot after it, parked with
+        // one pending row, is still flushed
+        ba::aln_meth_slot_start(&other,reads,&other_result,0,5,0);
+        ba::gap_entry_t row{};
+        ba::aln_meth_hit(&other,&row,bwt->seq_len/2,bwt->seq_len/2);
+        REQUIRE(other.pend.size()==1);
+        core.state=cores[1].state=ba::GAP_SLOT_PARKED;group.n_parked=2;
+        ba::aln_meth_flush_parked(&group);
+        CHECK(core.state==ba::GAP_SLOT_SEARCH);
+        CHECK(group.n_parked==0);
+        CHECK(result.n_flushes==0);
+        CHECK(slot.flushed==0);
+        CHECK(result.n_lookups==0);
+        CHECK(result.flags==0);
+        CHECK(cores[1].state==ba::GAP_SLOT_SEARCH);
+        CHECK(other_result.n_flushes==1);
+        CHECK(other.pend.empty());
+        ba::aln_meth_slot_finish(&other);
+        // the search ends there, with stop 0, as one that runs out of entries with no hit
+        ba::gap_entry_t e{};
+        CHECK(ba::aln_meth_resume(&slot,&job,&e)==1);
+        CHECK(slot.stop==0);
+        CHECK(slot.intervals.size()==0);
+        CHECK(result.occ.empty());
+        ba::aln_meth_slot_finish(&slot);
+        CHECK(result.flags==0);
+    }
+    group.keep_strata=0;
+    // outside the spare gate: the boundary clears prove without trying, and the search goes on
+    start(3);
+    CHECK(ba::aln_meth_needs_flush(&slot,0)==0);
+    CHECK(ba::aln_meth_needs_flush(&slot,1)==0);
+    CHECK(slot.prove==0);
+    CHECK(slot.ph.why==ba::ALN_METH_PH_NONE);
+    CHECK(slot.stop==0);
+    ba::aln_meth_slot_finish(&slot);
+    // without the stock cuts (-N, a negative penalty, --known-snvs with an SNV, the ALT-window
+    // reference's no_cut) the proof is never tried, whatever the read's spare differences
+    const int s_mm=opt->s_mm;
+    ba::ks_sites_t sites;
+    sites.by_contig.assign(mr.bns->n_seqs,{});
+    sites.by_contig[0]={{520,0,1}};
+    sites.n_sites=1;
+    for (int no_cut=0;no_cut<4;++no_cut) {
+        CAPTURE(no_cut);
+        if (no_cut==0) opt->mode|=BWA_MODE_NONSTOP;
+        if (no_cut==1) opt->s_mm=-1;
+        if (no_cut==2) mr.known_snvs=&sites;
+        if (no_cut==3) mr.no_cut=1;
+        start(1);
+        REQUIRE(slot.cut==0);
+        CHECK(slot.prove==0);
+        for (int score : {0, 1, 2, 3}) {
+            CAPTURE(score);
+            ba::aln_meth_needs_flush(&slot,score);
+            CHECK(slot.ph.why==ba::ALN_METH_PH_NONE);
+            CHECK(slot.stop==0);
+        }
+        opt->mode&=~BWA_MODE_NONSTOP;opt->s_mm=s_mm;mr.known_snvs=nullptr;mr.no_cut=0;
+    }
+    ba::aln_meth_slot_finish(&slot);
+    ba::bwa_free_read_seq(n,reads);ba::bwa_seq_close(input);
+    ba::aln_meth_ref_free(&mr);ba::bwt_destroy(bwt);free(opt);
+}
+
+TEST_CASE("aln_meth: a no-hit end proven complete before the -m bound is placed by mate rescue, within the spare gate")
+{
+    // Two kinds of target pair, read 2 being its fragment's last 100 bases with seven substitutions
+    // and no alignment within -n 6. Near targets: two runs of substitutions (four and three, two
+    // bases apart), which leave 2 differences to spare at the root; far targets: one run of seven,
+    // which leaves 3 or 4. Either way the search has differences to spare and runs long: at -m 400
+    // it stops incomplete, and sampe does not rescue an incomplete end. The proof is tried on the
+    // near targets only (2 spare at -n 6 is inside the gate, 3 is not): it ends their search
+    // first, with no hit and complete, so mate rescue places them at their fragments, exactly as the
+    // search without the proof does under the default -m. A far target's search still stops at -m
+    // 400, and its end is left incomplete and unrescued, as without the proof. Two thirds of the
+    // background pairs have an end with two or three substitutions: no exact hit, so the proof is
+    // tried on some of them and must fail. The baselines run with the proof off
+    // (aln_meth_prove_enable = 0).
+    auto substitute = [](char b) { return b == 'A' ? 'C' : b == 'C' ? 'G' : b == 'G' ? 'T' : 'G'; }; // never C to T
+    bwa_tests::TempDir tmp{"aln_meth_nohit_proof"};
+    const std::string dir = tmp.path(), fa = tmp.unique_file();
+    uint32_t st = 20261130;
+    const std::string g = aln_test::lcg_dna(st, 6000);
+    REQUIRE(aln_test::write_test_fasta(fa, {{"c1", g}}));
+    std::vector<std::string> index_args = {"index", "--meth", fa};
+    std::vector<char *> argv;
+    for (auto &arg : index_args) argv.push_back(&arg[0]);
+    argv.push_back(nullptr);
+    optind = 1;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    optreset = 1;
+#endif
+    REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
+    std::vector<std::string> r1, r2, names;
+    for (int i = 0; i < 30; ++i) { // background pairs, inserts 300 to 318, for the insert size
+        const std::string f = g.substr(100 + 180 * i, 300 + (i % 7) * 3);
+        std::string e1 = f.substr(0, 100), e2 = f.substr(f.size() - 100);
+        if (i % 3 == 1) for (int k : {20, 60}) e1[k] = substitute(e1[k]);
+        if (i % 3 == 2) for (int k : {15, 50, 85}) e2[k] = substitute(e2[k]);
+        r1.push_back(conv(e1, 'C', 'T'));
+        r2.push_back(conv(aln_test::revcomp(e2), 'G', 'A'));
+        names.push_back("b" + std::to_string(i));
+    }
+    const size_t n_b = names.size();
+    // {fragment start, first substitution of the first run, of the second run (-1: one run of seven)}
+    const int targets[][3] = {{4000, 10, 50}, {200, 10, 50}, {2700, 10, 50}, {3037, 20, 60}, {1537, 20, 60},
+                              {2037, 20, 60}, {4437, 20, 60}, {537, 20, 60},
+                              {3000, 75, -1}, {1500, 50, -1}, {2000, 40, -1}, {4400, 20, -1}, {500, 10, -1},
+                              {2500, 60, -1}, {3500, 30, -1}, {1000, 5, -1}};
+    const size_t n_t = sizeof(targets) / sizeof(targets[0]);
+    auto near = [&](size_t t) { return targets[t][2] >= 0; };
+    for (const auto &t : targets) {
+        const std::string f = g.substr(t[0], 300);
+        std::string end = f.substr(200);
+        std::vector<int> at;
+        if (t[2] < 0) for (int k = 0; k < 7; ++k) at.push_back(t[1] + 2 * k);
+        else at = {t[1], t[1] + 2, t[1] + 4, t[1] + 6, t[2], t[2] + 2, t[2] + 4};
+        for (int k : at) end[k] = substitute(end[k]); // never C to T: that is a conversion, not a difference
+        r1.push_back(conv(f.substr(0, 100), 'C', 'T'));
+        r2.push_back(conv(aln_test::revcomp(end), 'G', 'A'));
+        names.push_back(std::string(t[2] < 0 ? "f" : "n") + std::to_string(t[0]));
+    }
+    auto fq = [&](const std::string &file, const std::vector<std::string> &reads) {
+        const std::string path = dir + "/" + file;
+        std::ofstream out(path);
+        for (size_t i = 0; i < reads.size(); ++i)
+            out << '@' << names[i] << '\n' << reads[i] << "\n+\n" << std::string(reads[i].size(), 'I') << '\n';
+        return path;
+    };
+    const std::string fq1 = fq("nohit1.fq", r1), fq2 = fq("nohit2.fq", r2);
+    // read 2's "; N incomplete;" from the -v 4 report
+    auto incomplete2 = [](const std::string &log) {
+        const size_t at = log.find("--meth read 2:");
+        REQUIRE(at != std::string::npos);
+        const size_t semi = log.find(" incomplete;", at);
+        REQUIRE(semi != std::string::npos);
+        const size_t num = log.rfind("; ", semi);
+        REQUIRE(num != std::string::npos);
+        return atoi(log.c_str() + num + 2);
+    };
+    const int verbose = bwa_verbose;
+    auto run = [&](std::vector<std::string> extra, bool prove, std::string *log) {
+        std::vector<std::string> args = {"--meth", "-n", "6", "-v", "4"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        std::vector<Rec> v;
+        {
+            struct restore_t { ~restore_t() { bwa_aln::aln_meth_prove_enable = 1; } } restore;
+            bwa_aln::aln_meth_prove_enable = prove;
+            bwa_tests::StderrCapture capture;
+            v = run_aln(args, {fq1, fq2}, fa, dir);
+            *log = capture.text();
+        }
+        bwa_verbose = verbose;
+        return v;
+    };
+    std::string full_log, bound_log, off_log, off_bound_log;
+    const auto full = run({}, true, &full_log);
+    const auto bound = run({"-m", "400"}, true, &bound_log);
+    const auto off = run({}, false, &off_log);
+    const auto off_bound = run({"-m", "400"}, false, &off_bound_log);
+    REQUIRE(off.size() == 2 * names.size());
+    REQUIRE(full.size() == off.size());
+    REQUIRE(bound.size() == off.size());
+    REQUIRE(off_bound.size() == off.size());
+    // every run emits each input pair in order, read 1 then read 2: its name and mate bit, checked
+    // against the input rather than another run
+    auto identity = [&](const std::vector<Rec> &v) {
+        REQUIRE(v.size() == 2 * names.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            CAPTURE(i);
+            CHECK(v[i].name == names[i / 2]);
+            CHECK((v[i].flag & 0xc1) == (i % 2 ? 0x81 : 0x41));
+        }
+    };
+    identity(full);
+    identity(bound);
+    identity(off);
+    identity(off_bound);
+    // the proof changes nothing where -m does not bind
+    CHECK(incomplete2(off_log) == 0);
+    for (size_t i = 0; i < off.size(); ++i) {
+        CAPTURE(i);
+        CHECK(full[i].raw_fields == off[i].raw_fields);
+    }
+    // the background pairs are placed (their ends with substitutions included)
+    for (size_t i = 0; i < 2 * n_b; ++i) {
+        CAPTURE(i);
+        CHECK((off[i].flag & 0x4) == 0);
+    }
+    // at -m 400, a near target pair is the search's without the proof at the default -m, byte for
+    // byte; every other record is the search's without the proof at -m 400
+    for (size_t i = 0; i < off.size(); ++i) {
+        CAPTURE(i);
+        const bool n_pair = i >= 2 * n_b && near((i - 2 * n_b) / 2);
+        CHECK(bound[i].raw_fields == (n_pair ? off : off_bound)[i].raw_fields);
+    }
+    int far_unplaced = 0;
+    for (size_t t = 0; t < n_t; ++t) {
+        const size_t e = 2 * (n_b + t) + 1; // the target's read 2
+        CAPTURE(names[e / 2]);
+        REQUIRE(bound[e].name == names[e / 2]);
+        REQUIRE(off_bound[e].name == names[e / 2]);
+        if (!near(t)) { far_unplaced += (bound[e].flag & 0x4) != 0; continue; }
+        // without the proof the bound binds: the end is incomplete and not rescued
+        CHECK((off_bound[e].flag & 0x4) != 0);
+        // placed by mate rescue within its own fragment's end (the local alignment may clip the
+        // substitutions near one end)
+        CHECK((bound[e].flag & 0x4) == 0);
+        CHECK(bound[e].rname == "c1");
+        CHECK(tag_value(bound[e], "XT:A") == "M");
+        int span = 0;
+        for (size_t c = 0, k = 0; c < bound[e].cigar.size(); ++c) {
+            const char op = bound[e].cigar[c];
+            if (op >= '0' && op <= '9') { k = k * 10 + (size_t)(op - '0'); continue; }
+            if (op == 'M' || op == 'D') span += (int)k;
+            k = 0;
+        }
+        CHECK(span >= 50);
+        CHECK(bound[e].pos >= targets[t][0] + 201);
+        CHECK(bound[e].pos + span - 1 <= targets[t][0] + 300);
+    }
+    // the far targets the bound leaves unplaced are its only incomplete ends with the proof; without
+    // it the near targets are incomplete too
+    CHECK(far_unplaced >= 4);
+    CHECK(incomplete2(bound_log) == far_unplaced);
+    int n_near = 0;
+    for (size_t t = 0; t < n_t; ++t) n_near += near(t);
+    CHECK(incomplete2(off_bound_log) == far_unplaced + n_near);
+    // -N takes no stock cuts, so the proof is not tried: at -m 400 the near targets stay incomplete
+    // and unplaced, and every record is the search's without the proof
+    std::string nonstop_log, nonstop_off_log;
+    const auto nonstop = run({"-N", "-m", "400"}, true, &nonstop_log);
+    const auto nonstop_off = run({"-N", "-m", "400"}, false, &nonstop_off_log);
+    REQUIRE(nonstop.size() == off.size());
+    REQUIRE(nonstop_off.size() == off.size());
+    identity(nonstop);
+    identity(nonstop_off);
+    for (size_t t = 0; t < n_t; ++t) {
+        const size_t e = 2 * (n_b + t) + 1;
+        CAPTURE(names[e / 2]);
+        if (near(t)) CHECK((nonstop_off[e].flag & 0x4) != 0);
+    }
+    CHECK(incomplete2(nonstop_off_log) >= n_near);
+    CHECK(incomplete2(nonstop_log) == incomplete2(nonstop_off_log));
+    for (size_t i = 0; i < off.size(); ++i) {
+        CAPTURE(i);
+        CHECK(nonstop[i].raw_fields == nonstop_off[i].raw_fields);
+    }
+}
+
 TEST_SUITE_END;
 
 TEST_CASE("aln_meth: known alleles stop at the CIGAR cap and the next read resets"

@@ -489,6 +489,18 @@ int aln_meth_boundary(aln_meth_slot_t *x, int next)
 {
     gap_job_t *job = x->job;
     const gap_opt_t &opt = job->opt;
+    // The no-hit proof, once, at the first boundary past the exact stratum. aln_meth_needs_flush
+    // calls this for a read with no row only while prove is set; the proof needs no interval
+    // (aln_meth_prove_nohit), so it only ever ends such a read. A proven read stops with
+    // ALN_METH_STOP_PROVEN: its flush resolves nothing, and aln_meth_resume ends the search.
+    if (x->prove) {
+        if (next > 0) {
+            x->prove = 0;
+            if (aln_meth_prove_nohit(x, job)) { x->stop = ALN_METH_STOP_PROVEN; return 1; }
+        }
+        // fast exit: with no row the code below also returns 0 and changes nothing
+        if (x->best == INT64_MAX && x->mf_best == INT64_MAX) return 0;
+    }
     // conversion-blind: a mirror-free run's best stratum can be complete before this search's (and
     // with no row this search stores)
     if (x->best >= next && x->blind && x->top2_next < 0 && x->mf_best < next)
@@ -523,6 +535,18 @@ int aln_meth_boundary(aln_meth_slot_t *x, int next)
     if (x->blind && (x->top2_next < 0 || x->need_next < 0)) blind_note(x, next, job->max_diff, stop);
     return stop;
 }
+// Out of line: called from aln_meth_boundary at most once per read.
+__attribute__((noinline)) int aln_meth_prove_nohit(aln_meth_slot_t *x, const gap_job_t *j)
+{
+    if (x->intervals.size()) return 0; // a hit already
+    if (j->len < 1) return 0;
+    // the spare differences at the root: 1 to ALN_METH_PH_SPARE (ALN_METH_PH_SPARE_SHORT below
+    // ALN_METH_PH_LONG_DIFF); with none the search is cheap, with more the proof mostly fails
+    const int spare = j->max_diff - j->width[j->len - 1].bid;
+    if (spare < 1 || spare > (j->max_diff >= ALN_METH_PH_LONG_DIFF ? ALN_METH_PH_SPARE : ALN_METH_PH_SPARE_SHORT)) return 0;
+    return aln_meth_pigeonhole(x->grp->bwt, *x->grp->ref, j->seq, j->len, j->max_diff, j->width, &x->ph);
+}
+int aln_meth_prove_enable = 1;
 void aln_meth_hit(aln_meth_slot_t *x, const gap_entry_t *e, bwtint_t k, bwtint_t l)
 {
     // Reaching the same interval along a path with the same gaps adds no new candidate rows; a path
@@ -560,6 +584,7 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
     const gap_opt_t *o = x->grp->opt;
     x->cut = !(o->mode & BWA_MODE_NONSTOP) && o->s_mm >= 0 && o->s_gapo >= 0 && o->s_gape >= 0 && !x->grp->ref->known_snvs &&
         !x->grp->ref->no_cut;
+    x->prove = x->cut && aln_meth_prove_enable && (o->mode & BWA_MODE_GAPE) && max_diff >= ALN_METH_PH_MIN_DIFF;
     x->best = INT64_MAX; x->flushed = 0;
     x->cert_counts = aln_meth_cert_counts_t();
     x->blind = x->grp->mo && meth_mapq_conversion_blind(&x->grp->mo->m);
@@ -1327,6 +1352,8 @@ void aln_meth_flush_parked(aln_meth_group_t *g)
     for (int i = 0; i < g->n_slots; ++i) {
         if (g->cores[i].state != GAP_SLOT_PARKED) continue;
         aln_meth_slot_t &x = g->slot[i];
+        // a proven read has no pending row: it is no flush (n_flushes, flushed), only the search's end
+        if (x.stop == ALN_METH_STOP_PROVEN) { g->cores[i].state = GAP_SLOT_SEARCH; continue; }
         ++x.res->n_flushes;
         x.flushed = 1;
         if (x.cert) {
