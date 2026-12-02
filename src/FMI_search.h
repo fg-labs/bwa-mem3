@@ -322,7 +322,9 @@ class FMI_search: public indexEle
     //int64_t beCalls;
 
     /* Read-only size accessors. Used by load_index_from_shm for section
-     * validation, and by the round-trip test for byte-equality checks. */
+     * validation, and by the round-trip test for byte-equality checks.
+     * cp_occ_size_bytes(): the bytes at cp_occ_data(), the paired layout's
+     * padding record (an odd record count rounded up to whole pairs) included. */
     int64_t cp_occ_size_bytes()      const;
     int64_t sa_sample_count()        const;
     /* The high part of each SA sample (bits 32.. of a 2L-space position) is stored packed,

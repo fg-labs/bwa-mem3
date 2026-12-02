@@ -708,8 +708,11 @@ int64_t FMI_search::sa_count_for(int64_t ref_seq_len, int64_t sa_compx) {
 }
 
 int64_t FMI_search::cp_occ_size_bytes() const {
-    return cp_compact ? ((reference_seq_len >> CP_SHIFT) + 1) * (int64_t)sizeof(CP_OCC_PLANES)
-                      : cp_occ_bytes_for(reference_seq_len);
+    if (!cp_compact) return cp_occ_bytes_for(reference_seq_len);
+    /* The paired layout holds whole 128-row pairs (load_index): an odd number of the
+     * file's records gets one more, zeroed, record. */
+    const int64_t n_rec = cp_pair ? 2 * tsa_pairs_for(reference_seq_len) : (reference_seq_len >> CP_SHIFT) + 1;
+    return n_rec * (int64_t)sizeof(CP_OCC_PLANES);
 }
 
 /* An opt-in layout switch read from `var`: on only for a value starting with '1'. A
