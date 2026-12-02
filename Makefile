@@ -1553,7 +1553,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_integration
 	BWA3_COMPACT_OCC=1 ./test/bwa_mem3_tests_unit
 	BWA3_COMPACT_OCC=1 ./test/bwa_mem3_tests_integration
-	BWA3_BSW_EXACT_STOP=0 ./test/bwa_mem3_tests_unit -tc='exact lane stop*'
+	BWA3_BSW_EXACT_STOP=0 bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration -tc='exact lane stop*'
 	MEM_SYNTH_REF=./test/mem_synth_ref ./test/regression/mem_synth_ref_check.sh
 	for t in $(STANDALONE_TESTS_IN_TEST_TARGET); do echo "./$$t"; env -u BWA3_COMPACT_OCC ./$$t || exit 1; done
 	./kvec_alloc_fail_test
