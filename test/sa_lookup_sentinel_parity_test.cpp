@@ -23,6 +23,11 @@
  *   same sweep with drop_sentinel_offset = 1 (what --compat=bwa-mem2 selects) and
  *   requires it to differ from the oracle on exactly the sentinel-reaching rows, so
  *   the bwa-mem2 arm is pinned to bwa-mem2's behaviour rather than silently fixed.
+ *   A fourth resolves one SA-tagged unique SMEM per row in both arms, with the (k, s)
+ *   dedup staging pass off and on: real tags must read the walk's coordinate on every
+ *   row, the dropped sentinel-reaching rows included, and tags planted one base off
+ *   must come back wherever a tag is used (drop 1: from the compat floor up) and
+ *   nowhere else. A fifth checks the floor's sample scan at small sample counts.
  *
  * On the oracle: get_sa_entry_compressed is a separate, straight-line implementation
  * of the same lookup (not a rearrangement of call_one_step), and it does NOT share
@@ -205,9 +210,114 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    // Witness 4 (SA tags under the --compat=bwa-mem2 arm). The floor: a walk from the
+    // row of text position q stops at a sampled row before the sentinel row whenever
+    // some sampled row holds an SA value in [1, q], so a tag q is what the drop arm's
+    // walk reports from the least such value up. floor_all restates that rule over every
+    // sampled row, read through get_sa_entry_compressed (which for a sampled row reads
+    // the same sample arrays as the resolver; Witness 5 checks the resolver's own scan).
+    const int64_t stride = fmi->sa_compx_mask + 1;
+    int64_t floor_all = INT64_MAX;
+    if ((fmi->sentinel_index & fmi->sa_compx_mask) == 0) floor_all = 0;
+    else
+        for (int64_t r = 0; r < ref_len; r += stride) {
+            const int64_t v = fmi->get_sa_entry_compressed(r);
+            if (v >= 1 && v < floor_all) floor_all = v;
+        }
+    // One tagged unique SMEM per row, resolved with trust_s1_tag, in both sentinel arms
+    // and with the (k, s) dedup staging pass off and on (the two places a tag is
+    // written). (a) Real tags (the row's exact coordinate, what the seeding walk
+    // records): each must read exactly what the untagged walk reads, the dropped
+    // sentinel-reaching rows included, where a tag that was always trusted would report
+    // their offset. (b) Planted tags one base off: the planted value must come back
+    // wherever the tag is used (every row at drop 0; at drop 1 from floor_all up) and
+    // the walk elsewhere, and at drop 1 some planted tag must be used, so the test
+    // shows tags being used, not only never misused.
+    for (const char *mode : {"off", "on"}) {
+        ks_dedup_configure(mode);
+        for (int drop = 0; drop <= 1; drop++) {
+            const std::vector<int64_t> &walk = drop ? coordArrayDrop : coordArray;
+            for (int planted = 0; planted <= 1; planted++) {
+                std::vector<SMEM> tagged((size_t)ref_len);
+                std::vector<int64_t> want((size_t)ref_len);
+                int64_t n_used = 0;
+                for (int64_t i = 0; i < ref_len; i++) {
+                    const int64_t real = coordArray[(size_t)i];
+                    const int64_t tag = !planted ? real : real + 1 < ref_len ? real + 1 : real - 1;
+                    SMEM t = {};
+                    t.k_rid = smem_k_rid(i, 0); t.m = 0; t.n = 0; t.s = 1;
+                    t.l = (int64_t)(SMEM_SA_TAG | ((uint64_t)tag & ~SMEM_SA_TAG));
+                    tagged[(size_t)i] = t;
+                    const bool used = drop == 0 || tag >= floor_all;
+                    want[(size_t)i] = used ? tag : walk[(size_t)i];
+                    n_used += used && planted && drop;
+                }
+                std::vector<int64_t> got((size_t)ref_len, -1);
+                int64_t n_got = 0, id_t = 0;
+                fmi->get_sa_entries_prefetch(tagged.data(), got.data(), &n_got, ref_len,
+                                             /*max_occ*/ 500, /*tid*/ 0, id_t, drop,
+                                             /*trust_s1_tag*/ true);
+                int64_t bad = 0;
+                for (int64_t i = 0; i < ref_len; i++) {
+                    if (got[(size_t)i] == want[(size_t)i]) continue;
+                    if (bad < 5)
+                        fprintf(stderr, "  dedup %s drop=%d %s row %lld: got %lld want %lld\n", mode,
+                                drop, planted ? "planted" : "real", (long long)i,
+                                (long long)got[(size_t)i], (long long)want[(size_t)i]);
+                    bad++;
+                }
+                if (n_got != ref_len || bad != 0 || (planted && drop && n_used == 0)) {
+                    fprintf(stderr, "FAIL: %s tags (dedup %s, drop=%d, floor %lld): %lld resolved, "
+                            "%lld rows differ (want %lld and 0), %lld planted tags used at drop 1\n",
+                            planted ? "planted" : "real", mode, drop, (long long)floor_all,
+                            (long long)n_got, (long long)bad, (long long)ref_len, (long long)n_used);
+                    return 1;
+                }
+            }
+        }
+    }
+    ks_dedup_configure(NULL);   // back to the environment's mode
+
+    // Witness 5 (the resolver's floor scan): compat_tag_floor_scan(n) must be the least
+    // SA value >= 1 among the first n row samples (rows 0, stride, 2 * stride, ...), at
+    // n = 1, 2, 3, 8, every sample and past the end, so its sample count and row index
+    // are pinned below the 2^20 cap the aligner uses (a reference large enough to reach
+    // the cap does not fit a unit test; a prefix floor is at or above floor_all, which
+    // is safe, and Witness 4 checks the aligner's floor end to end).
+    {
+        const int64_t n_samples = (ref_len >> fmi->sa_compx) + 1;
+        if ((fmi->sentinel_index & fmi->sa_compx_mask) == 0) {
+            fprintf(stderr, "FAIL: Witness 5 needs an unsampled sentinel row\n");
+            return 1;
+        }
+        for (const int64_t n : {(int64_t)1, (int64_t)2, (int64_t)3, (int64_t)8, n_samples,
+                                n_samples + 10}) {
+            int64_t want = INT64_MAX;
+            for (int64_t i = 0; i < n && i < n_samples; i++) {
+                const int64_t r = i << fmi->sa_compx;
+                if (r >= ref_len) break;
+                const int64_t v = fmi->get_sa_entry_compressed(r);
+                if (v >= 1 && v < want) want = v;
+            }
+            const int64_t got = fmi->compat_tag_floor_scan(n);
+            if (got != want) {
+                fprintf(stderr, "FAIL: compat_tag_floor_scan(%lld) = %lld, want %lld\n",
+                        (long long)n, (long long)got, (long long)want);
+                return 1;
+            }
+        }
+        if (fmi->compat_tag_floor_scan(n_samples) != floor_all) {
+            fprintf(stderr, "FAIL: compat_tag_floor_scan over every sample is %lld, floor_all %lld\n",
+                    (long long)fmi->compat_tag_floor_scan(n_samples), (long long)floor_all);
+            return 1;
+        }
+    }
+
     fprintf(stderr, "PASS: sentinel-offset branch returns the accumulated offset, all "
             "%lld rows byte-identical (get_sa_entries_prefetch == get_sa_entry_compressed), "
-            "and the --compat=bwa-mem2 arm drops exactly the %lld sentinel-reaching rows\n",
+            "the --compat=bwa-mem2 arm drops exactly the %lld sentinel-reaching rows, "
+            "SA tags are used where they equal the walk and only there (both arms, dedup off "
+            "and on), and the floor scan holds\n",
             (long long)ref_len, (long long)dropped_rows);
     return 0;
 }

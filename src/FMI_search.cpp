@@ -650,6 +650,7 @@ FMI_search::FMI_search(const char *fname)
     tsa_shm = false;
     tsa_vmin = 0;
     for (int c = 0; c < 7; c++) tsa_vmin_all[c] = 0;
+    sa_tag_floor_cache = -1;
     tsa_rank_dir = NULL;
     tsa_val = NULL;
     tsa_n = 0;
@@ -1275,6 +1276,7 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
         fprintf(stderr, "ERROR! load_index_from_shm called with NULL base\n");
         exit(EXIT_FAILURE);
     }
+    sa_tag_floor_cache = -1;   /* compat_tag_floor: a new index */
     /* The layout is chosen before the attach (set_compact_occ, set_low_memory;
      * load_index sets the segment's when it prefers the staged one), never
      * switched here. */
@@ -1405,6 +1407,7 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len)
                 exit(EXIT_FAILURE);
             }
         tsa_vmin = tsa_vmin_all[sa_compx];
+        sa_tag_floor_cache = -1;   /* compat_tag_floor reads tsa_vmin */
         tsa_shm = true;
         tsa_on = true;
         tsa_check_sentinel();
@@ -1618,6 +1621,7 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
      * wrong table */
     xassert((!cp_pair || cp_compact) && (!tsa_want || cp_pair),
             "load_index: the paired counts or the text-sampled SA without the compact layout");
+    sa_tag_floor_cache = -1;   /* compat_tag_floor: a new index */
     /* Try the staged shm segment first. On hit, both the FMI internals
      * (cp_occ / sa_*) and the BNS+PAC are attached as views into the
      * mapping; the segment lifetime belongs to the shm-loading process.
@@ -2485,7 +2489,7 @@ struct LockstepSmemCache {
 };
 
 // LISA trick #4: hybrid SoA. The per-slot "hot" state stays compact
-// (168 bytes) so the driver's pass over slots[0..N) hits a tight
+// (176 bytes) so the driver's pass over slots[0..N) hits a tight
 // L1-resident array instead of jumping 32KB strides across embedded
 // buffers. The bulk arrays (prev[], match_buf[]; ~32 KB each) live in
 // separate per-slot allocations, referenced by pointer (prev and prev_top
@@ -2527,8 +2531,12 @@ struct FMI_search::BatchSlot {
 
     // Unique-match text compare (PH_S1_LF, PH_S1_CMP): the LF walk's current
     // row and step count, then (PH_S1_CMP) the text position of read base j.
+    // lf_row_l is the walk's second row, stepped from the match's l (the same
+    // suffix on the reverse-complement strand) in the same visits; see
+    // ls_s1_lf_step.
     int64_t lf_row;
     int64_t lf_off;
+    int64_t lf_row_l;
     // The walk's first steps from the jump table (seed_jump): when read[x ..
     // x + jdp) is jdp >= 2 ACGT bases (jdp <= seed_jump_depth), jcode is their
     // 2-bit code, first base most significant, and the slot's first forward
@@ -2551,6 +2559,9 @@ struct FMI_search::BatchSlot {
     // l into the BsdFirstWalk record); ls_prepare_backward moves it into the l
     // of prev entries s1_first.. once l is dead.
     int32_t  s1_first;
+    // PH_S1_LF: the read base at which the l row's steps found the forward
+    // walk ends (INT32_MAX: not found yet); see ls_s1_lf_step.
+    int32_t  s1_end_j;
     uint64_t s1_tag;
 };
 
@@ -2801,10 +2812,13 @@ void FMI_search::ls_advance_forward_step(BatchSlot *s, const uint8_t *enc_qdb,
      * one base at a time, resolve that suffix's text position from k and
      * compare the read with the text (ls_s1_lf_step, ls_s1_compare). */
     if (s1_text && newSmem.s == 1 && s->readlength - s->j >= LS_S1_MIN_REST) {
-        s->lf_row = newSmem.k;
-        s->lf_off = 0;
-        s->phase  = PH_S1_LF;
+        s->lf_row   = newSmem.k;
+        s->lf_row_l = newSmem.l;
+        s->lf_off   = 0;
+        s->s1_end_j = INT32_MAX;
+        s->phase    = PH_S1_LF;
         ls_prefetch_sa_row<PL>(newSmem.k);
+        ls_prefetch_sa_row<PL>(newSmem.l);
         return;
     }
 #ifdef ENABLE_PREFETCH
@@ -3041,19 +3055,83 @@ inline void FMI_search::ls_s1_tag_prev(BatchSlot *s)
         s->prev_top[-1 - p].l = (int64_t)s->s1_tag;
 }
 
+/* Opt-in (BWA_MEM3_DEBUG_S1_EXIT_STATS) counters of the exits ls_s1_lf_step takes, so the
+ * lockstep parity test can require that its reads reach each one (fmi_s1_exit_stats,
+ * FMI_search.h). Off by default: S1_EXIT_COUNT then compiles to nothing. */
+#ifdef BWA_MEM3_DEBUG_S1_EXIT_STATS
+static std::atomic<uint64_t> g_s1_exit_stats[S1X_N];
+#define S1_EXIT_COUNT(cond, which) \
+    do { if (cond) g_s1_exit_stats[(which)].fetch_add(1, std::memory_order_relaxed); } while (0)
+void fmi_s1_exit_stats(uint64_t out[S1X_N])
+{
+    for (int i = 0; i < S1X_N; i++) out[i] = g_s1_exit_stats[i].load(std::memory_order_relaxed);
+}
+#else
+#define S1_EXIT_COUNT(cond, which) ((void)0)
+#endif
+
 // One pass of a unique match's SA walk: one LF step from lf_row toward a
 // sampled row, or, on a sampled (or the sentinel) row, the match's text
 // position. call_one_step is the SA resolver's own step, with the exact
 // sentinel offset (drop_sentinel_offset 0) under every --compat, since the
 // position here locates text, not a reported coordinate.
+//
+// Outside --meth the walk also steps a second row, lf_row_l, from the match's
+// l, and resolves on whichever row reaches a sampled row first (the expected
+// steps to the first of two rows, each sampled 1 in 8, are about half those to
+// one). The text is F . RC(F) . $ of length 2 * l_pac + 1: if read[m .. j)
+// starts at text position v, its reverse complement starts at
+// u = 2 * l_pac - v - (j - m), and l is that suffix's row. After d LF steps
+// from l the row's suffix starts at u - d, so a sample there gives u as
+// SA + d (call_one_step adds the steps, as for k), and v = 2 * l_pac - u -
+// (j - m). The l row's steps are also the forward walk's own steps while it
+// lasts: a forward step on s == 1 with read base a keeps s == 1 exactly when
+// the l row's BWT symbol is 3 - a, and its new l is then LF(l). So the d-th
+// step also tells whether read base j + d extends the match; the symbol is the
+// one whose rows [count[b], count[b + 1]) hold LF(l). The first base that does
+// not (a non-ACGT base, the read's end, or a mismatch) is where the forward walk
+// ends (s1_end_j); then the walk ends there once the position resolves, without
+// the text compare (ls_s1_finish). Otherwise the d steps matched read bases
+// [j, j + d) and the compare starts at j + d. A sentinel row on the l side is the
+// match reaching the text's end; it resolves (SA = 0) and the compare then stops
+// at once. Under --meth the compare reads the original pac with its seed holes,
+// so MT keeps the k-only walk.
 template <int PL, bool MT>
-void FMI_search::ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac)
+void FMI_search::ls_s1_lf_step(BatchSlot *s, const uint8_t *enc_qdb, const uint8_t *pac,
+                               int64_t l_pac)
 {
     int64_t v;
-    if (call_one_step_t<PL>(s->lf_row, v, s->lf_off, 0) == 0) {
-        s->lf_row = v;
-        ls_prefetch_sa_row<PL>(v);
-        return;
+    if (MT) {
+        if (call_one_step_t<PL>(s->lf_row, v, s->lf_off, 0) == 0) {
+            s->lf_row = v;
+            ls_prefetch_sa_row<PL>(v);
+            return;
+        }
+    } else {
+        const int64_t off = s->lf_off;
+        int64_t ok = off;
+        if (call_one_step_t<PL>(s->lf_row, v, ok, 0) == 0) {
+            int64_t vl, ol = off;
+            if (call_one_step_t<PL>(s->lf_row_l, vl, ol, 0) == 0) {
+                if (s->s1_end_j == INT32_MAX) {
+                    const int32_t jj = s->j + (int32_t)off;
+                    const int b = (int)(vl >= count[1]) + (int)(vl >= count[2]) + (int)(vl >= count[3]);
+                    const int a = jj < s->readlength ? (int)enc_qdb[s->offset + jj] : 4;
+                    if (b != 3 - a) s->s1_end_j = jj;
+                    S1_EXIT_COUNT(vl == count[1] || vl == count[2] || vl == count[3], S1X_SYM_EDGE);
+                }
+                s->lf_row   = v;
+                s->lf_row_l = vl;
+                s->lf_off   = ok;
+                ls_prefetch_sa_row<PL>(v);
+                ls_prefetch_sa_row<PL>(vl);
+                return;
+            }
+            S1_EXIT_COUNT(true, s->lf_row_l == sentinel_index ? S1X_L_SENTINEL : S1X_L_ROW);
+            v = 2 * l_pac - vl - (int64_t)(s->j - (int32_t)s->smem.m);
+        } else {
+            S1_EXIT_COUNT(true, S1X_K_ROW);
+        }
     }
     // v = SA[k], where read[m..n] starts in the text; read base j = n + 1
     // faces text base v + (j - m). Keep v for SA resolution (ls_s1_sa_tag);
@@ -3063,6 +3141,16 @@ void FMI_search::ls_s1_lf_step(BatchSlot *s, const uint8_t *pac, int64_t l_pac)
     if (s->s1_tag != 0) ls_s1_tag_prev(s);
     s->s1_tag   = ls_s1_sa_tag(v - (int64_t)s->smem.m);
     s->s1_first = s->numPrev;
+    if (!MT) {
+        if (s->s1_end_j != INT32_MAX) {
+            S1_EXIT_COUNT(true, S1X_L_FINISH);
+            S1_EXIT_COUNT(s->bsd_j != INT32_MAX && s->bsd_intv > 1 && s->bsd_j < s->s1_end_j, S1X_L_FINISH_BSD);
+            ls_s1_finish(s, enc_qdb, s->s1_end_j);
+            return;
+        }
+        // The l row's lf_off steps matched read bases [j, j + lf_off).
+        s->j += (int32_t)s->lf_off;
+    }
     const int64_t t = v + (int64_t)(s->j - (int32_t)s->smem.m);
     s->lf_row = t;
     s->phase  = PH_S1_CMP;
@@ -3119,11 +3207,24 @@ void FMI_search::ls_s1_compare(BatchSlot *s, const uint8_t *enc_qdb,
         s->phase = PH_FWD;
         return;
     }
+    ls_s1_finish(s, enc_qdb, j);
+}
+
+// The end of a unique match's forward walk at read base j, the first base that
+// does not extend it (ls_s1_compare, or ls_s1_lf_step when the l row's steps
+// found it): the read's end (next_x stays readlength), a non-ACGT read base
+// (next_x = j + 1), or a base the text does not continue with, the text's end
+// (the sentinel) included (next_x = j).
+void FMI_search::ls_s1_finish(BatchSlot *s, const uint8_t *enc_qdb, int32_t j)
+{
+    const uint8_t *q = enc_qdb + s->offset;
+    const int32_t rl = s->readlength;
     const int32_t next_x = j >= rl ? rl : q[j] > 3 ? j + 1 : j;
-    /* A pending bwtSeed walk had s = 1 on read bases s->j .. j - 1 and stops
-     * on the first of them at or past min_len - 1 when 1 < max_intv (step
-     * s->j - 1 came before min_len - 1, or ls_bsd_note would have recorded it),
-     * with this match's k as its seed; otherwise it goes on from base j. */
+    /* A pending bwtSeed walk had s = 1 on read bases from the hand-off to
+     * j - 1 and stops on the first of them at or past min_len - 1 when
+     * 1 < max_intv (the step before the hand-off came before min_len - 1, or
+     * ls_bsd_note would have recorded it), with this match's k as its seed;
+     * otherwise it goes on from base j. */
     if (s->bsd_j != INT32_MAX) {
         if (s->bsd_intv > 1 && s->bsd_j < j) {
             BsdFirstWalk *r = s->bsd;
@@ -3200,10 +3301,13 @@ void FMI_search::ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
             s->smem = cur;
             s->j = j + 1;
             s->next_x = j + 1;
-            s->lf_row = nw.k;
-            s->lf_off = 0;
-            s->phase  = PH_S1_LF;
+            s->lf_row   = nw.k;
+            s->lf_row_l = nw.l;
+            s->lf_off   = 0;
+            s->s1_end_j = INT32_MAX;
+            s->phase    = PH_S1_LF;
             ls_prefetch_sa_row<PL>(nw.k);
+            ls_prefetch_sa_row<PL>(nw.l);
             return;
         }
     }
@@ -3227,7 +3331,7 @@ void FMI_search::ls_advance_forward_table(BatchSlot *s, const uint8_t *enc_qdb,
 template <int PL>
 void FMI_search::ls_prepare_backward(BatchSlot *s, int32_t minSeedLen)
 {
-    static_assert(sizeof(void *) != 8 || sizeof(BatchSlot) == 168,
+    static_assert(sizeof(void *) != 8 || sizeof(BatchSlot) == 176,
                   "BatchSlot size changed: update the slot-size comments");
     // The forward phase is over: l is dead in every prev entry, so the ones
     // pushed under the unique-match tag take it there (ls_s1_sa_tag).
@@ -4141,7 +4245,7 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
     xassert(N >= 1 && N <= SMEM_LOCKSTEP_N_MAX,
             "g_smem_lockstep_n out of range [1, SMEM_LOCKSTEP_N_MAX]");
     // LISA trick #4: hybrid SoA layout. `slots[]` holds only the small hot
-    // state (168 B per slot: ~2.6 KB at N=16, ~5.3 KB at N=32; see BatchSlot).
+    // state (176 B per slot: ~2.8 KB at N=16, ~5.6 KB at N=32; see BatchSlot).
     // Bulk per-slot buffers (prev/match_buf) live separately and are reused
     // across calls via thread_local caches sized from the batch's
     // max_readlength so reads of any length fit (see issue #44 / PR #55).
@@ -4247,7 +4351,9 @@ void FMI_search::getSMEMsOnePosOneThread_lockstep_t(uint8_t *enc_qdb,
                     }
                     break;
                 case PH_S1_LF:
-                    ls_s1_lf_step<PL, MT>(sl, s1_pac, s1_l_pac);
+                    ls_s1_lf_step<PL, MT>(sl, enc_qdb, s1_pac, s1_l_pac);
+                    // The l row's steps can end the walk (ls_s1_finish).
+                    if (!MT && sl->phase == PH_BWD_INIT) ls_prepare_backward<PL>(sl, minSeedLen);
                     break;
                 case PH_S1_CMP:
                     ls_s1_compare<MT>(sl, enc_qdb, s1_pac, s1_l_pac);
@@ -5528,6 +5634,7 @@ int64_t FMI_search::tsa_build(int nthreads)
         });
     }
     tsa_vmin = tsa_vmin_all[sa_compx];
+    sa_tag_floor_cache = -1;   /* compat_tag_floor reads tsa_vmin */
     tsa_on = true;
     return tsa_n;
 }
@@ -5937,6 +6044,7 @@ void FMI_search::tsa_load(int fd, int64_t n_marked, uint64_t payload, int nthrea
     }
     close(fd);
     tsa_vmin = tsa_vmin_all[sa_compx];
+    sa_tag_floor_cache = -1;   /* compat_tag_floor reads tsa_vmin */
     tsa_on = true;
     tsa_check_sentinel();
     char path[PATH_MAX];
@@ -6429,6 +6537,66 @@ static struct KsDedupStatsDumper {
     }
 } g_ksdedup_stats_dumper;
 
+/* The least SA tag coordinate q that get_sa_entries_prefetch may write as is at
+ * drop_sentinel_offset 1 (--compat=bwa-mem2), where a walk that reaches the sentinel
+ * row reports 0. A walk from the row of text position q visits the rows of q, q - 1,
+ * ..., and stops at the first sampled one, so it reaches the sentinel row (text
+ * position 0) unsampled only if no row of a position in [1, q] is sampled. Any
+ * sampled row with SA value v >= 1 therefore makes every q >= v safe: the walk stops
+ * at a sampled row of a position in [v, q] and reports q, the tag's value; a tag
+ * below the floor is walked as before. 0 when the sentinel row is itself sampled (no
+ * walk ever reports 0 in place of its offset).
+ *
+ * The text-sampled --low-memory layout already holds the exact floor: tsa_vmin, the
+ * least SA value of a row sample at this index's stride, below which its own compat
+ * rule reports 0 (call_one_step_walk, tsa_resolve_batch_t), so a tag q >= tsa_vmin is
+ * what its walk reports. The row-sampled layouts take v from the first max_samples
+ * samples (rows 0, 1 << sa_compx, ...); a prefix can only give a v at or above the
+ * least over all samples, which is still safe. compat_tag_floor scans 2^20 (a few
+ * hundred bases into the text on chr21, a few thousand on hg38). INT64_MAX (no tag is
+ * used) without samples to read. Public for the sentinel parity test, which checks
+ * the prefix scan at small max_samples. */
+int64_t FMI_search::compat_tag_floor_scan(int64_t max_samples) const
+{
+#if SA_COMPRESSION
+    if (tsa_on) return tsa_vmin;
+    if (sa_ls_word == NULL) return INT64_MAX;
+    if ((sentinel_index & sa_compx_mask) == 0) return 0;
+    const int64_t n_samples = (reference_seq_len >> sa_compx) + 1;
+    const int64_t n_scan = n_samples < max_samples ? n_samples : max_samples;
+    int64_t f = INT64_MAX;
+    for (int64_t i = 0; i < n_scan; i++) {
+        const int64_t v = sa_sample_value(i << sa_compx);
+        if (v >= 1 && v < f) f = v;
+    }
+    return f;
+#else
+    (void)max_samples;
+    return INT64_MAX;
+#endif
+}
+
+/* compat_tag_floor_scan(2^20), worked out once per index and cached in
+ * sa_tag_floor_cache (-1: not yet, -2: a thread is scanning). The first caller claims
+ * the scan; a call that finds it claimed uses no tag (INT64_MAX: every tagged SMEM is
+ * walked, the pre-tag behaviour and always correct) rather than wait or scan again.
+ * The cache is cleared wherever the floor's inputs are set after construction:
+ * load_index, load_index_from_shm and tsa_vmin's three assignments. Clearing races
+ * with no reader: an index is loaded before any thread resolves against it. */
+int64_t FMI_search::compat_tag_floor()
+{
+    int64_t f = __atomic_load_n(&sa_tag_floor_cache, __ATOMIC_ACQUIRE);
+    if (f >= 0) return f;
+    if (f == -2) return INT64_MAX;
+    int64_t expect = -1;
+    if (!__atomic_compare_exchange_n(&sa_tag_floor_cache, &expect, (int64_t)-2, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expect >= 0 ? expect : INT64_MAX;
+    f = compat_tag_floor_scan((int64_t)1 << 20);
+    __atomic_store_n(&sa_tag_floor_cache, f, __ATOMIC_RELEASE);
+    return f;
+}
+
 template <int PL>
 void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
                                          int64_t *coordCountArray, int64_t count,
@@ -6540,11 +6708,15 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
      * parity tests check l >= 0 on the untagged output of every producer
      * (getSMEMsOnePosOneThread and its lockstep driver, and both
      * bwtSeedStrategyAllPosOneThread drivers). The tag holds the
-     * exact SA value, so it is used only at drop_sentinel_offset 0: under
-     * --compat=bwa-mem2 a walk that reaches the sentinel row reports 0, and
-     * how far a walk goes before it meets a sampled row is not bounded (the SA
-     * is sampled by row). */
-    const bool use_tag = trust_s1_tag && drop_sentinel_offset == 0;
+     * exact SA value. Under --compat=bwa-mem2 (drop_sentinel_offset 1) a walk
+     * that reaches the sentinel row reports 0, so there a tag is used only
+     * from tag_floor up, where the walk is known to stop at a sampled row first
+     * (compat_tag_floor); a tagged SMEM below it is staged and walked. */
+    const int64_t tag_floor = (trust_s1_tag && drop_sentinel_offset) ? compat_tag_floor() : 0;
+    const bool use_tag = trust_s1_tag && tag_floor != INT64_MAX;
+    auto tag_ok = [&](const SMEM &sm) -> bool {
+        return use_tag && ls_s1_tagged(sm) && ls_s1_sa_coord(sm) >= tag_floor;
+    };
     /* Grow-only (like the pos_ar scratch): only indices [0, id) are written
      * before they are read, so a plain resize every call would re-zero the tail
      * and thrash the allocator for no benefit. Keep the high-water capacity. */
@@ -6577,7 +6749,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
             const int64_t sk = smem_k(&smem);   // the row; rid shares its word
             if (smem.s < 0) smem.s = 0;   // clamp negative/empty interval (see mem_lim loop)
             const int64_t run_base = totalCoordCount;
-            if (use_tag && ls_s1_tagged(smem)) {
+            if (tag_ok(smem)) {
                 coordArray[run_base] = ls_s1_sa_coord(smem);
                 *coordCountArray += 1;
                 totalCoordCount += 1;
@@ -6628,7 +6800,7 @@ void FMI_search::get_sa_entries_prefetch_t(SMEM *smemArray, int64_t *coordArray,
              * SMEM of the same (k, 1) gets the same coordinate whether it
              * copies a tagged SMEM's slot (as it did while tagged SMEMs were
              * in the table) or is walked as the first of its (k, s). */
-            if (use_tag && ls_s1_tagged(smem)) {
+            if (tag_ok(smem)) {
                 coordArray[run_base] = ls_s1_sa_coord(smem);
                 *coordCountArray += 1;
                 totalCoordCount  += 1;

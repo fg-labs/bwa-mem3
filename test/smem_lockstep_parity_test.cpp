@@ -105,6 +105,37 @@ static int32_t clamp_width(int32_t w)
     return w < SMEM_LOCKSTEP_N_MAX ? w : SMEM_LOCKSTEP_N_MAX;
 }
 
+#ifdef BWA_MEM3_DEBUG_S1_EXIT_STATS
+/* The unique-match walk's exit counts (fmi_s1_exit_stats) taken by one lockstep
+ * call on reads[lo, hi) alone, each read from its pivot in qv, at min_intv 1:
+ * the counters are process-wide totals, so a delta over a call that holds only
+ * these reads cannot be met by another case's reads. */
+static void s1_exit_delta(FMI_search *fmi, const std::vector<const char *> &reads,
+                          const std::vector<int32_t> &qv, size_t lo, size_t hi,
+                          int32_t minSeedLen, uint64_t d[S1X_N])
+{
+    const int32_t n = (int32_t)(hi - lo);
+    int32_t maxl = 1;
+    for (size_t i = lo; i < hi; i++) maxl = std::max(maxl, (int32_t)strlen(reads[i]));
+    uint8_t *qdb; bseq1_t *seq; int32_t *cum;
+    encode_reads(reads.data() + lo, n, &qdb, &seq, &cum);
+    std::vector<int32_t> qpa(qv.begin() + (ptrdiff_t)lo, qv.begin() + (ptrdiff_t)hi);
+    std::vector<int32_t> mia((size_t)n, 1), rid((size_t)n);
+    for (int32_t i = 0; i < n; i++) rid[(size_t)i] = i;
+    SMEM *out = (SMEM *)alloc_or_exit(_mm_malloc((size_t)(n > 0 ? n : 1) * (size_t)maxl * sizeof(SMEM), 64),
+                                      "s1_exit_delta");
+    int64_t n_out = 0;
+    uint64_t x0[S1X_N], x1[S1X_N];
+    fmi_s1_exit_stats(x0);
+    fmi->getSMEMsOnePosOneThread_lockstep(qdb, qpa.data(), mia.data(), rid.data(), n, n, seq, cum,
+                                          maxl, minSeedLen, out, &n_out);
+    fmi_s1_exit_stats(x1);
+    for (int i = 0; i < S1X_N; i++) d[i] = x1[i] - x0[i];
+    _mm_free(out);
+    free(qdb); free(seq); free(cum);
+}
+#endif
+
 static bool run_case(FMI_search *fmi,
                      const char *case_name,
                      int32_t numReads,
@@ -253,6 +284,27 @@ static const uint64_t S1_TAG = SMEM_SA_TAG;
 static bool s1_tagged(const SMEM &a) { return smem_sa_tag(a) != 0; }
 static int64_t s1_coord(const SMEM &a) { return ls_s1_sa_coord(a); }
 
+/* The least tag get_sa_entries_prefetch may write as is under a dropped sentinel
+ * offset (--compat=bwa-mem2): a walk from the row of text position q stops at a
+ * sampled row before the sentinel row whenever some sampled row holds an SA value
+ * in [1, q]. So: 0 when the sentinel row is itself sampled, else the least SA value
+ * >= 1 of any sampled row. This restates the production rule (FMI_search::
+ * compat_tag_floor_scan) over every sample, read through get_sa_entry_compressed,
+ * which for a sampled row reads the same sample arrays; it is not an independent
+ * oracle. Production scans only the first 2^20 samples, all of them on the phiX
+ * fixture, so the two agree here; sa_lookup_sentinel_parity_test checks the scan
+ * itself (Witness 5) and the tags it admits against the walk (Witness 4). */
+static int64_t compat_floor_oracle(FMI_search *fmi)
+{
+    if ((fmi->sentinel_index & fmi->sa_compx_mask) == 0) return 0;
+    int64_t f = INT64_MAX;
+    for (int64_t r = 0; r < fmi->reference_seq_len; r += fmi->sa_compx_mask + 1) {
+        const int64_t v = fmi->get_sa_entry_compressed(r);
+        if (v >= 1 && v < f) f = v;
+    }
+    return f;
+}
+
 /* A tagged SMEM's coordinate holds its read bases in `text` (the index's text:
  * forward reference + reverse complement): s == 1, the coordinate in range, and
  * read[m..n] equal to text[coord..] except where the text is not A/C/G/T (a
@@ -305,16 +357,19 @@ struct KsDedupModeGuard {
  *      position walked), in the plain and the dedup staging paths, at
  *      max_occ 500 (the default) and 2 (so the sampled step, s / max_occ, of
  *      the SMEMs staged around the tagged ones is exercised, on extra
- *      untagged SMEMs with s >= 2 * max_occ), and must ignore the tag under a
- *      dropped sentinel offset (--compat=bwa-mem2); fails on a count or a
- *      coordinate that differs, and unless some tagged SMEM's walk reaches the
- *      sentinel row there (its dropped-offset coordinate differs from its
- *      tag), so that leg cannot pass vacuously;
+ *      untagged SMEMs with s >= 2 * max_occ), and under a dropped sentinel
+ *      offset (--compat=bwa-mem2) too, where a tag is used only from the
+ *      compat floor up; fails on a count or a coordinate that differs, and
+ *      unless some tagged SMEM's walk reaches the sentinel row there (its
+ *      dropped-offset coordinate differs from its tag), so that leg cannot
+ *      pass vacuously;
  *   3. a planted tag (see the block): every tagged SMEM in turn gets a tag one
  *      base off, staged with an untagged SMEM and as a duplicate of itself, so
  *      both staging paths see it; fails unless the trusted tag is used at
- *      drop 0 (as representative and as duplicate) and the LF walk otherwise,
- *      and unless some planted SMEM's drop-1 walk differs from its tag.
+ *      drop 0 (as representative and as duplicate) and at drop 1 from the
+ *      compat floor up (compat_floor_oracle), and the LF walk otherwise, and
+ *      unless some planted SMEM's drop-1 walk differs from its tag and some
+ *      planted tag is used at drop 1.
  * Oracles 1 and 2 agree with production by construction on real tags, so only
  * Oracle 3 fails when the tag is not read.
  * The SMEMs are made as mem_collect_smem makes them: round 1 (the lockstep SMEM
@@ -517,7 +572,9 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
      * get_sa_entries_prefetch, sa_in_prev), so these legs do not reach the
      * (k, s) table's duplicate path (sa_resolve_parity_test covers that).
      * Expected, per staging path and sentinel mode:
-     *   - trusted at drop 0: both planted slots hold the planted coordinate;
+     *   - trusted at drop 0, or trusted at drop 1 with the planted coordinate
+     *     at or above the compat floor (compat_floor_oracle): both planted
+     *     slots hold the planted coordinate;
      *   - otherwise: the LF walk, taken from a reference call on the unplanted
      *     SMEM alone (dedup off, untrusted, same drop). At drop 1 a walk that
      *     meets the sentinel row reports 0, not the real coordinate, so the
@@ -529,13 +586,13 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
      * Where an untagged SMEM shares the planted one's (k, s) (the same read
      * bases in another read, left untagged by containment), it is also staged
      * first, as the twin: it is walked, and the planted SMEM after it holds
-     * the planted coordinate whenever the tag is trusted, under dedup too (a
+     * the planted coordinate whenever the tag is used, under dedup too (a
      * trusted tag is never copied: were it, it would take the twin's walk and
      * the planted coordinate would be lost). Untrusted, the planted SMEM lies
      * inside the twin and copies the twin's walk, under off and on alike.
      * Then the reverse order, {planted, twin}: the twin lies inside the
      * planted SMEM, so both staging passes copy its coordinate from the
-     * planted SMEM's slot. Trusted at drop 0 that slot holds the planted
+     * planted SMEM's slot. Where the tag is used that slot holds the planted
      * coordinate, so the twin must hold it too; with dedup off this is the
      * plain staging pass's copy made observable (a walk would give the real
      * coordinate). Otherwise both hold the LF walk. Staged with the real tag
@@ -549,7 +606,12 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
             fmi->get_sa_entries_prefetch(&c, out, &cnt, 1, 500, 0, id, drop, false);
             return cnt;
         };
-        int64_t planted = 0, n_drop_differs = 0, n_twin = 0, n_rev_plain = 0;
+        int64_t planted = 0, n_drop_differs = 0, n_twin = 0, n_rev_plain = 0, n_drop_used = 0;
+        const int64_t floor1 = compat_floor_oracle(fmi);
+        /* The planted tag is used at drop 0, and at drop 1 from the compat floor up. */
+        auto used = [&](bool trust, int drop, int64_t fake) {
+            return trust && (drop == 0 || fake >= floor1);
+        };
         for (int64_t i = 0; i < n; i++) {
             const SMEM &a0 = smems[(size_t)i];
             if (!(a0.s == 1 && s1_tagged(a0))) continue;
@@ -611,7 +673,8 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                         ks_dedup_configure(mode);
                         fmi->get_sa_entries_prefetch(stage, coord.data(), &cnt, 3, 500, 0, id,
                                                      drop, trust);
-                        const int64_t want = (trust && drop == 0) ? fake : walk[drop];
+                        const int64_t want = used(trust, drop, fake) ? fake : walk[drop];
+                        n_drop_used += drop == 1 && used(trust, drop, fake) && mode[1] == 'f';
                         bool ok = cnt == no + 2 && coord[(size_t)no] == want &&
                                   coord[(size_t)no + 1] == want;
                         for (int64_t j = 0; ok && j < no; j++)
@@ -636,7 +699,7 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
                         ks_dedup_configure(mode);
                         fmi->get_sa_entries_prefetch(pair, pc, &pcnt, 2, 500, 0, pid, drop, trust);
                         const bool dedup_on = mode[1] == 'n';
-                        const int64_t pwant = (trust && drop == 0) ? fake : walk[drop];
+                        const int64_t pwant = used(trust, drop, fake) ? fake : walk[drop];
                         if (pcnt != 2 || pc[0] != walk[drop] || pc[1] != pwant) {
                             fprintf(stderr, "[FAIL] %s: planted tag (rid=%u m=%u n=%u) after an "
                                     "untagged twin (rid=%u, same k and s), dedup %s, drop %d, "
@@ -681,13 +744,16 @@ static bool check_s1_tags(FMI_search *fmi, const char *case_name, int32_t numRea
         /* Every tagged SMEM is planted (no cap: the expectations above hold for
          * any of them). Some must meet the sentinel row under drop 1, or the
          * reference-walk expectation went untested against a walk that differs
-         * from the tag. */
-        if (planted == 0 || n_drop_differs == 0 || n_twin == 0 || n_rev_plain == 0) {
+         * from the tag; and some planted tag must be used at drop 1, or the compat
+         * floor's "use it" side went untested. */
+        if (planted == 0 || n_drop_differs == 0 || n_twin == 0 || n_rev_plain == 0 ||
+            n_drop_used == 0) {
             fprintf(stderr, "[FAIL] %s: planted-tag check not exercised: %lld planted, %lld "
                     "whose drop-1 walk differs from the tag, %lld with an untagged twin, %lld "
-                    "twins copied from the planted tag by the plain staging pass (each must be "
-                    "> 0)\n", case_name, (long long)planted, (long long)n_drop_differs,
-                    (long long)n_twin, (long long)n_rev_plain);
+                    "twins copied from the planted tag by the plain staging pass, %lld planted "
+                    "tags used at drop 1 (each must be > 0)\n", case_name, (long long)planted,
+                    (long long)n_drop_differs, (long long)n_twin, (long long)n_rev_plain,
+                    (long long)n_drop_used);
             return false;
         }
         n_planted_twin = n_twin;
@@ -1693,6 +1759,12 @@ int main(int argc, char *argv[]) {
      *   - forward windows at the start of the text (for Case 17's dropped
      *     sentinel offset leg);
      *   - two distant loci joined (for Case 17's containment checks);
+     *   - a substitution or an N at every offset 6-24 past the pivot, so the
+     *     base that ends the walk falls on each of the unique-match walk's
+     *     first steps, where its l row's steps find it (ls_s1_lf_step);
+     *   - the text's last 60 bases from late pivots, where the l row resolves
+     *     on the sampled rows of the text's first positions, or (pivots 51-53)
+     *     reaches the sentinel row;
      * at lengths that are not multiples of 8, from pivot 0 and interior pivots.
      * Every read emits at least one SMEM: each holds an exact match of at least
      * 20 bases through its pivot, except a pivot-0 read substituted 3 or 5 bases
@@ -1788,6 +1860,45 @@ int main(int argc, char *argv[]) {
             add(R.substr(400, 45) + R.substr(2000, 45), 30, true, 1);
             add(R.substr(1200, 50) + revcomp(R.substr(3000, 50)), 0, true, 1);
             add(revcomp(R.substr(1700, 40)) + R.substr(4200, 60), 10, true, 1);
+            /* The l row's steps (ls_s1_lf_step): the unique-match walk steps the
+             * match's l row with its k row, and those steps find the base that
+             * ends the walk when it comes within the first few steps after the
+             * hand-off (the match turns unique about 7 bases past the pivot on
+             * this text). A substitution or an N at every offset 6-24 past the
+             * pivot, forward and reverse-complement, from pivots 0 and 9, puts
+             * that base at every step of the walk, before and after it resolves. */
+            const size_t lrow_lo = rv.size();
+            for (int32_t d = 6; d <= 24; d++)
+                for (int strand = 0; strand < 2; strand++)
+                    for (int kind = 0; kind < 2; kind++) {
+                        const int32_t len = strand ? 83 : 79;
+                        std::string w = R.substr((size_t)(1000 + 97 * d + 29 * strand + 13 * kind),
+                                                 (size_t)len);
+                        if (strand) w = revcomp(w);
+                        for (int32_t q : {0, 9}) {
+                            std::string m = w;
+                            const size_t at = (size_t)(q + d);
+                            m[at] = kind ? 'N' : (m[at] == 'A' ? 'G' : 'A');
+                            add(m, q, q + d >= 20, 0);
+                        }
+                    }
+            /* The l row reaching the sentinel row: the match is a prefix of the
+             * text's last 60 bases (RC(ref[0..60))), and from a late pivot its
+             * reverse complement starts u = 60 - j bases into the text at the
+             * hand-off (read base j). The l row reaches the sentinel row (text
+             * position 0) only if no position in [1, u] has a sampled row first:
+             * on this fixture's index (1 row in 8 sampled) positions 2 and 3 are
+             * sampled and 1 is not, so it needs u <= 1, a hand-off at j >= 59,
+             * which pivots 51-53 give (the earlier pivots resolve on the sampled
+             * rows of positions 2 and 3). The exit counts below require that this
+             * exit is reached (BWA_MEM3_DEBUG_S1_EXIT_STATS builds). */
+            const size_t lrow_hi = rv.size();
+            for (int32_t q = 30; q <= 50; q += 2)
+                add(tail + R.substr(1500, 40), q, true, 0);
+            const size_t sent_lo = rv.size();
+            for (int32_t q = 51; q <= 53; q++)
+                add(tail + R.substr(1500, 40), q, true, 0);
+            const size_t sent_hi = rv.size();
 
             const int32_t NR = (int32_t)rv.size();
             int32_t maxl = 0;
@@ -1814,6 +1925,51 @@ int main(int argc, char *argv[]) {
                          enc_qdb, qv.data(), mia.data(), rid.data(), seq_, cum_len,
                          /*expect_min_smem=*/n_need, need.get());
             }
+            /* The unique-match walk's exits (ls_s1_lf_step), each required of the reads
+             * written for it, run alone (s1_exit_delta), so no other read of this test
+             * can stand in for them: some of the l-row step reads' walks must end by the
+             * l row's steps, some resolve on the k row and some on the l row; some of the
+             * late pivots 30-50 must resolve on the l row (the sampled rows of positions
+             * 2 and 3); some of pivots 51-53 must take the l row to the sentinel row. */
+#ifdef BWA_MEM3_DEBUG_S1_EXIT_STATS
+            {
+                struct ExitReads {
+                    const char *what;
+                    size_t lo, hi;
+                    int need[3];   /* S1X_* exits these reads must take; -1 for none */
+                };
+                const ExitReads groups[] = {
+                    {"l-row step reads (offsets 6-24)", lrow_lo, lrow_hi,
+                     {S1X_L_FINISH, S1X_K_ROW, S1X_L_ROW}},
+                    {"text-end reads from pivots 30-50", lrow_hi, sent_lo, {S1X_L_ROW, -1, -1}},
+                    {"text-end reads from pivots 51-53", sent_lo, sent_hi, {S1X_L_SENTINEL, -1, -1}},
+                };
+                /* What a walk taking each exit did, for the FAIL line. */
+                static const char *const exit_did[S1X_N] = {
+                    "resolved on the k row", "resolved on the l row",
+                    "took the l row to the sentinel row", "ended by the l row's steps",
+                    "ended by the l row's steps with a bwtSeed record",
+                    "made a symbol-boundary l step"};
+                for (const ExitReads &g : groups) {
+                    uint64_t d[S1X_N];
+                    s1_exit_delta(fmi, reads, qv, g.lo, g.hi, 19, d);
+                    total_cases++;
+                    int missing = -1;
+                    for (int e : g.need)
+                        if (e >= 0 && d[e] == 0 && missing < 0) missing = e;
+                    fprintf(stderr, "[%s] Case 16: the %d %s alone: k row %llu, l row %llu, l row at "
+                            "the sentinel %llu, ended by the l row %llu%s%s\n",
+                            missing < 0 ? "PASS" : "FAIL", (int)(g.hi - g.lo), g.what,
+                            (unsigned long long)d[S1X_K_ROW], (unsigned long long)d[S1X_L_ROW],
+                            (unsigned long long)d[S1X_L_SENTINEL], (unsigned long long)d[S1X_L_FINISH],
+                            missing < 0 ? "" : "; no walk ", missing < 0 ? "" : exit_did[missing]);
+                    if (missing < 0) passed_cases++;
+                }
+            }
+#else
+            fprintf(stderr, "[SKIP] Case 16: unique-match walk exit counts: build with "
+                    "-DBWA_MEM3_DEBUG_S1_EXIT_STATS (libbwa.a and this test; ci.yml's opt-in macro step)\n");
+#endif
             /* Case 16r: the same reads through the full resume loop (every
              * walk from each read's start to its end, the N-containing reads
              * resuming past their N), not one call from one pivot. */

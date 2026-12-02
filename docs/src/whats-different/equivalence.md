@@ -195,6 +195,15 @@ unreachable without `-W` or an `-x pacbio`/`pbref`/`ont2d` preset, since `min_ch
 defaults to 0. Second, the suffix-array sentinel offset
 ([#469](https://github.com/fg-labs/bwa-mem3/pull/469), below): bwa-mem2 reports a hit whose
 SA walk reaches the sentinel row up to a few bases too far left, bwa does not.
+`--compat=bwa-mem2` keeps that drop and still uses the seeding walk's SA tags
+([#847](https://github.com/fg-labs/bwa-mem3/pull/847)): a unique
+match's coordinate is written from its tag, without a second walk, when the tag is at least
+the smallest SA value of 1 or more among the first 2^20 sampled rows (every tag when the
+sentinel row is itself sampled; under `--low-memory`, the least row-sample value its `.tsa16`
+file stores). The walk it replaces would then stop at a
+sampled row before the sentinel row and report the tag, so the records are unchanged; a
+smaller tag is walked. `test/sa_lookup_sentinel_parity_test.cpp` (Witness 4) and
+`test/smem_lockstep_parity_test.cpp` (Case 17) check both sides.
 
 **Verified** against a real bwa-mem2 v2.2.1 run on hg38: with `@PG` excluded on both sides —
 it still names `bwa-mem3` and is unmatchable by construction, see the caveats below — the
@@ -626,11 +635,16 @@ and only when the record's `min_len` and `max_intv` match the call's. With
 `BWA3_BWTSEED_LOCKSTEP=0` nothing is recorded and the scalar driver emits the same seeds as before.
 
 Every emitted seed has the same `(rid, m, n, k, s)` as the scalar driver's, in the same order.
-A seed taken from a record whose SMEM walk ended in the unique-match text compare can keep a
-stale `l` (the walk's last forward-step `l`). So can a seed exactly minSeedLen long that the
-lockstep walk finds right to left with k-only backward steps (`BWA3_BWTSEED_BWD_START`,
-performance.md, [#839](https://github.com/fg-labs/bwa-mem3/pull/839)): it keeps the `l` of its walk's first base. Nothing reads `l` after seeding:
-SA lookup uses `k` and `s`, the per-read sort keys on `(m, n)`, and the opt-in SMEM dedup compares
+A seed taken from a record whose SMEM walk ended in the unique-match walk (the text compare, or
+the `l`-row steps that find where the walk ends,
+[#847](https://github.com/fg-labs/bwa-mem3/pull/847)) can keep a stale `l` (the walk's last
+forward-step `l`). So can a seed exactly minSeedLen long that the lockstep walk finds right to
+left with k-only backward steps (`BWA3_BWTSEED_BWD_START`,
+performance.md, [#839](https://github.com/fg-labs/bwa-mem3/pull/839)): it keeps the `l` of its walk's first base. No stale `l` is used after seeding:
+SA lookup uses `k` and `s`; `l` is read after seeding only for a unique-match SA tag (`s` = 1
+and the tag bit set, `ls_s1_tagged`: SA resolution writes the tagged coordinate, and
+mem_collect_smem's containment pass hands the tag on), and a stale `l`, a row, never has the
+tag bit; the per-read sort keys on `(m, n)`, and the opt-in SMEM dedup compares
 `(rid, m, n, k, s)`. `test/bwtseed_lockstep_parity_test` checks this field by field on phiX
 windows. SAM output (excluding `@PG`) was identical to the base on an arm64 build (NEON tier) and
 an x86-64 build at the AVX2 tier, clang 21, with the lockstep and the scalar driver, on a 10.6 Mb
