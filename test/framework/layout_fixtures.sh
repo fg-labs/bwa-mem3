@@ -18,6 +18,7 @@
 #   order, then `rep` and `phix`. Another order gives a reference of the same size
 #   and base counts with another text.
 layout_make_ref() {
+    (($# >= 4)) || return 1
     local out=$1 syn=$2 phix=$3
     shift 3
     # shellcheck disable=SC2016 # $0 is awk's record, not a shell expansion
@@ -45,9 +46,12 @@ layout_make_ref() {
 #   both strands, whose SA rows resolve by LF walks that reach the sentinel row.
 layout_make_reads() {
     local d=$1 ref=$2 awkf=$3 seed=11 c r rc k q100
-    : > "$d/w400.fq"
-    : > "$d/se.fq"
-    : > "$d/long.fq"
+    # Each file is emptied first: the loops below append. A truncation that fails
+    # (a noclobber caller, an unwritable stale file) must fail the fixture rather
+    # than leave the reads of an earlier run in front of this run's.
+    : > "$d/w400.fq" || return 1
+    : > "$d/se.fq" || return 1
+    : > "$d/long.fq" || return 1
     for c in s1 s2 s3 s4 s5 rep phix; do
         awk -v NAME="$c" -v SEED=$seed -v NREADS=300 -v LMIN=400 -v LMAX=400 -f "$awkf" "$ref" >> "$d/w400.fq" \
             || return 1
@@ -76,9 +80,12 @@ layout_make_reads() {
     # shellcheck disable=SC2016 # $0 is awk's record, not a shell expansion
     awk '/^>/ { n++; next } n == 1 { seq = seq $0 }
          END { for (k = 0; k < 24; k++) print substr(seq, k + 1, 100) }' "$ref" > "$d/edge.seq" || return 1
-    q100=$(printf '%100s' '' | tr ' ' 'I')
+    # A failed or short quality string would write records whose quality is not
+    # the read's length: fail the fixture instead.
+    q100=$(printf '%100s' '' | tr ' ' 'I') || return 1
+    [[ ${#q100} -eq 100 && $q100 != *[!I]* ]] || return 1
     k=0
-    : > "$d/edge.fq"
+    : > "$d/edge.fq" || return 1
     while read -r r; do
         # a failed or short reverse complement must fail the fixture, not write an empty read
         rc=$(dna_revcomp "$r") || return 1

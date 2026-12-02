@@ -42,6 +42,12 @@
 #                      script with FAIL.
 #   mem_cli_seq        an out-of-range slice, or an unknown contig even for
 #                      an empty slice, returns 1 with a FAIL line.
+#   layout_make_ref    (test/framework/layout_fixtures.sh) returns non-zero
+#                      when given no contig order.
+#   layout_make_reads  writes 48 edge reads with 100-base qualities; returns
+#                      non-zero when a file it must empty cannot be truncated
+#                      (a rerun under noclobber), and when the quality string
+#                      cannot be made, rather than writing reads without it.
 #
 # Needs no bwa-mem3 build. Env: TMPDIR (optional) for the scratch directory.
 
@@ -294,6 +300,51 @@ mem_cli_seq "$work/ref.fa" nosuch 1 0 > /dev/null 2>&1 || rc=$?
 check "mem_cli_seq: an unknown contig returns 1, even for an empty slice" 1 "$rc"
 check "mem_cli_seq: and says so" "FAIL: selftest: mem_cli_seq c:6+4 is outside the reference $work/ref.fa" \
     "$(cat "$work/seq.err")"
+
+# --- layout_make_ref and layout_make_reads ----------------------------------
+# shellcheck source=test/framework/layout_fixtures.sh
+source "$framework/layout_fixtures.sh"
+rc=0
+layout_make_ref "$work/lref.fa" "$work/ref.fa" "$work/ref.fa" > /dev/null 2>&1 || rc=$?
+check "layout_make_ref: no contig order returns non-zero" 1 "$rc"
+# A small reference with the contig names layout_make_reads draws from.
+awk 'BEGIN { x = 7; split("s1 s2 s3 s4 s5 rep phix", c, " ")
+             for (k = 1; k <= 7; k++) {
+                 printf ">%s\n", c[k]
+                 for (i = 0; i < 3200; i++) {
+                     x = (x * 16807) % 2147483647; printf "%s", substr("ACGT", int(x / 2147483647 * 4) + 1, 1)
+                     if (i % 60 == 59) printf "\n"
+                 }
+                 printf "\n"
+             } }' > "$work/lay.fa"
+reads="$(cd "$framework/../fixtures" && pwd)/make_long_reads.awk"
+mkdir "$work/lay"
+rc=0
+layout_make_reads "$work/lay" "$work/lay.fa" "$reads" || rc=$?
+check "layout_make_reads: builds the fixtures" 0 "$rc"
+check "layout_make_reads: 48 edge reads, each quality 100 bases" "192 48" \
+    "$(awk 'NR % 4 == 0 && length($0) == 100 { q++ } END { print NR, q + 0 }' "$work/lay/edge.fq")"
+# A rerun over the reads of the first, under noclobber: the files it appends to
+# cannot be emptied (edge.seq, which it writes with >, is removed so that write
+# still works).
+rm "$work/lay/edge.seq"
+rc=0
+(
+    set -o noclobber
+    layout_make_reads "$work/lay" "$work/lay.fa" "$reads"
+) 2> /dev/null || rc=$?
+check "layout_make_reads: a file it cannot empty fails the fixture" 1 "$rc"
+for stub in "return 1" "printf II"; do
+    rm -rf "$work/lay"
+    mkdir "$work/lay"
+    rc=0
+    (
+        # the quality string's tr fails or comes up short; dna_revcomp's tr still works
+        eval "tr() { if [[ \$1 == ' ' ]]; then $stub; else command tr \"\$@\"; fi; }"
+        layout_make_reads "$work/lay" "$work/lay.fa" "$reads"
+    ) || rc=$?
+    check "layout_make_reads: a quality string that cannot be made fails the fixture ($stub)" 1 "$rc"
+done
 
 if ((fails > 0)); then
     echo "FAIL: mem_cli_selftest: $fails check(s) failed"

@@ -378,6 +378,11 @@ TEST_CASE("paired counts (--low-memory): every occurrence query matches the file
     const std::vector<CP_OCC> cp = cp_file_records(base.prefix().c_str(), base.fmi()->reference_seq_len);
     std::unique_ptr<FMI_search> f = load_paired(base.prefix());
     check_index(*f, cp);
+    // An odd number of the file's records: the paired table holds one more, the last
+    // pair's zeroed second record, and its size counts it.
+    REQUIRE(cp.size() % 2 == 1);
+    CHECK(f->cp_occ_size_bytes() == (int64_t)(cp.size() + 1) * (int64_t)sizeof(CP_OCC_PLANES));
+    CHECK(f->cp_occ_size_bytes() == 2 * FMI_search::tsa_pairs_for(f->reference_seq_len) * (int64_t)sizeof(CP_OCC_PLANES));
     std::unique_ptr<FMI_search> dflt = load_layout(base.prefix(), /*compact=*/false);
     check_sa_parity(*dflt, *f);
 }

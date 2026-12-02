@@ -323,7 +323,9 @@ class FMI_search: public indexEle
     //int64_t beCalls;
 
     /* Read-only size accessors. Used by load_index_from_shm for section
-     * validation, and by the round-trip test for byte-equality checks. */
+     * validation, and by the round-trip test for byte-equality checks.
+     * cp_occ_size_bytes(): the bytes at cp_occ_data(), the paired layout's
+     * padding record (an odd record count rounded up to whole pairs) included. */
     int64_t cp_occ_size_bytes()      const;
     int64_t sa_sample_count()        const;
     /* The high part of each SA sample (bits 32.. of a 2L-space position) is stored packed,
@@ -627,8 +629,8 @@ class FMI_search: public indexEle
      * evaluated against the SOURCE stride), so every synthesized sample is
      * byte-identical to what an index physically built at `dst_compx` would
      * hold. Used by `bwa-mem3 shm -u INT` to stage a denser SA table without
-     * rebuilding the on-disk index. All pointer arguments are BORROWED: they
-     * are cleared before return so this object's destructor frees nothing.
+     * rebuilding the on-disk index. All pointer arguments are BORROWED: dropped on
+     * every way out, a bad_alloc included, so this object's destructor frees none.
      * The high parts go to dst_ms (one byte per sample, the disk format) and/or
      * dst_hi (packed as sa_hi, sa_hi_words(count, sa_hi_log2_for(ref_seq_len))
      * words, written directly with no byte temporary); either may be NULL.

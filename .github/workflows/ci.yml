@@ -2835,6 +2835,16 @@ jobs:
       - name: Run integration tests
         run: ./test/bwa_mem3_tests_integration
 
+      - name: Run the shm pack round-trip test
+        # bwa_shm_pack_into's densify path (`shm -u`) and its allocation-failure
+        # unwinding are reached only from this standalone test, which packs the
+        # phiX index against an independently built denser oracle and makes each
+        # allocation of a densifying pack throw in turn. It links the
+        # instrumented libbwa.a, so its counters land in the same .gcda files.
+        run: |
+          make shm_pack_round_trip_test arch=avx2 CXX=g++ USE_MIMALLOC=0 COVERAGE=1
+          bash test/shm_pack_round_trip_test.sh
+
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a
         # single Cobertura XML that Codecov can consume directly. Limit
