@@ -18,11 +18,13 @@
 #include "FMI_search.h"
 #include "bntseq.h"
 #include "utils.h"
+#include "framework/scoped_env.h"
 #include "framework/shm_registry_guard.h"
 #include "framework/stderr_capture.h"
 #include "framework/temp_dir.h"
 
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +35,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <new>
 #include <unistd.h>
 #include <vector>
 
@@ -53,6 +56,20 @@
         std::abort(); \
     } \
 } while (0)
+
+/* Allocation failure on demand (check_densify_oom): while g_new_fail_at > 0,
+ * operator new on the thread that set it counts its calls (g_new_count), and
+ * the g_new_fail_at-th throws std::bad_alloc (LONG_MAX: only count). Other
+ * threads are never failed. */
+static thread_local long g_new_fail_at = 0, g_new_count = 0;
+void *operator new(std::size_t n) {
+    if (g_new_fail_at > 0 && ++g_new_count == g_new_fail_at) throw std::bad_alloc();
+    if (void *p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void *operator new[](std::size_t n) { return operator new(n); }
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete[](void *p) noexcept { std::free(p); }
 
 /* The .bwt.2bit.64 header before CP_OCC: reference_seq_len + count[5]. */
 static const int64_t BWT_2BIT_HEADER_BYTES = (int64_t)sizeof(int64_t) * 6;
@@ -224,6 +241,93 @@ static void check_compact_corrupt_pack(const std::string &tprefix, int64_t sent,
     }
     std::free(bbuf);
     bwa_shm_layout_free(&bl);
+}
+
+/* `shm -u` out of memory. Every allocation a densifying pack makes (the densify
+ * pass's worker lists among them) is made to throw in turn, each in a forked
+ * child: the pack must return -1 with the header unpublished, and leave the
+ * stager's buffer to the stager, which releases it once on its rollback. The
+ * densify view borrows the buffer's checkpoints, so a view whose destructor
+ * frees them hands the allocator an address inside this mmap'd buffer (the
+ * child then dies on the allocator's abort). At least one failure must land
+ * while the view exists: its constructor has run ("Entering FMI_search" on
+ * stderr) and the SA_LS section is not yet written. Afterwards a pack into the same buffer still succeeds with the same
+ * bytes. Staged without a seed jump table (BWA3_BWTSEED_JUMP=0), so no
+ * allocation follows the header. */
+static void check_densify_oom(const char *prefix, int target_sa_compx) {
+    bwa_shm_layout_t l;
+    {
+        const bwa_tests::ScopedEnv no_jump("BWA3_BWTSEED_JUMP", "0");
+        bwa_tests::QuietStderr q;
+        CHECK_EQ(bwa_shm_compute(prefix, &l, /*bns_only=*/false, target_sa_compx, /*n_threads=*/1), 0);
+    }
+    CHECK(l.sa_compx < l.disk_sa_compx);
+    const size_t len = (size_t)l.total_size;
+    uint8_t *buf = (uint8_t *)mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(buf != MAP_FAILED);
+    const auto pack = [&](long fail_at) {
+        std::memset(buf, 0, len);
+        bwa_tests::QuietStderr q;
+        g_new_count = 0;
+        g_new_fail_at = fail_at;
+        const int r = bwa_shm_pack_into(&l, buf);
+        g_new_fail_at = 0;
+        return r;
+    };
+    CHECK_EQ(pack(LONG_MAX), 0);   /* counts the pack's allocations */
+    const long n_new = g_new_count;
+    CHECK(n_new > 0);
+    const std::vector<uint8_t> want(buf, buf + len);
+    uint64_t cp_off = 0, cp_sz = 0, ls_off = 0, ls_sz = 0;
+    CHECK_EQ(bwa_shm_section_find(buf, BWA_SHM_SEC_FMI_CP_OCC, &cp_off, &cp_sz), 0);
+    CHECK_EQ(bwa_shm_section_find(buf, BWA_SHM_SEC_FMI_SA_LS, &ls_off, &ls_sz), 0);
+    const std::vector<uint8_t> zero_ls((size_t)ls_sz, 0);
+    CHECK(std::memcmp(want.data() + ls_off, zero_ls.data(), (size_t)ls_sz) != 0);
+    int bad = 0, in_densify = 0;
+    for (long k = 1; k <= n_new; ++k) {
+        std::fflush(NULL);
+        const pid_t pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            std::memset(buf, 0, len);
+            int rc;
+            std::string err;
+            {
+                bwa_tests::StderrCapture cap;
+                g_new_count = 0;
+                g_new_fail_at = k;
+                rc = bwa_shm_pack_into(&l, buf);
+                g_new_fail_at = 0;
+                err = cap.text();
+            }
+            const bool published = ((const bwa_shm_header_t *)buf)->magic == BWA_SHM_MAGIC;
+            const bool mapped = msync(buf, len, MS_ASYNC) == 0;
+            const bool inside = mapped && err.find("Entering FMI_search") != std::string::npos &&
+                                std::memcmp(buf + cp_off, want.data() + cp_off, (size_t)cp_sz) == 0 &&
+                                std::memcmp(buf + ls_off, zero_ls.data(), (size_t)ls_sz) == 0;
+            _exit(rc != -1 ? 1 : published ? 2 : !mapped ? 3 : inside ? 0 : 4);
+        }
+        int status = 0;
+        CHECK_EQ(waitpid(pid, &status, 0), pid);
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (code == 0) ++in_densify;
+        if (code == 0 || code == 4) continue;
+        ++bad;
+        std::fprintf(stderr, "operator new #%ld of %ld threw: %s\n", k, n_new,
+                     code == -1 ? "the pack crashed (the densify view released the stager's buffer?)"
+                     : code == 1 ? "the pack did not return -1"
+                     : code == 2 ? "the pack published the header"
+                     : code == 3 ? "the pack unmapped the stager's buffer"
+                     : "the child failed");
+    }
+    CHECK_EQ(bad, 0);
+    CHECK(in_densify > 0);
+    CHECK_EQ(pack(LONG_MAX), 0);
+    CHECK_EQ(std::memcmp(buf, want.data(), len), 0);
+    CHECK_EQ(munmap(buf, len), 0);
+    bwa_shm_layout_free(&l);
+    std::printf("shm_pack_round_trip_test: densify out of memory OK (%ld allocations, %d while the "
+                "densify view existed; each failed the pack and left the buffer to the stager)\n", n_new, in_densify);
 }
 
 int main(int argc, char *argv[]) {
@@ -729,6 +833,7 @@ int main(int argc, char *argv[]) {
         std::printf("shm_pack_round_trip_test: densify parity OK "
                     "(shm -u staged 1/%d == index -u %lld)\n",
                     1 << (int)oracle.sa_compx, (long long)oracle.sa_compx);
+        check_densify_oom(prefix, (int)oracle.sa_compx);
     }
 
     /* A complete-looking segment without a registry entry is not a successful

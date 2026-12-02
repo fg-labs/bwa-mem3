@@ -1483,7 +1483,16 @@ bool FMI_search::densify_sa_into(const CP_OCC *cp_occ_src, const int64_t count_s
 
     /* Borrow the source index state so get_sa_entry_compressed() resolves any
      * BWT row against the SOURCE samples (its walk terminates on the source
-     * mask). These members are cleared before return; nothing here is owned. */
+     * mask). The borrowed buffers are the caller's (bwa_shm_pack_into's cp_occ_src
+     * is the stager's segment), and the caller alone releases them. So the guard
+     * drops them, and frees the one owned temporary (sa_hi), on every way out of
+     * this function, an exception from sa_hi_pack included, before ~FMI_search
+     * could free them. */
+    struct ViewRelease {
+        FMI_search &view;
+        ~ViewRelease() { view.cp_occ = NULL; free(view.sa_hi); view.sa_hi = NULL; view.sa_ls_word = NULL; }
+    } view_release{*this};
+
     reference_seq_len = ref_seq_len;
     sentinel_index    = sentinel_idx;
     memcpy(count, count_src, sizeof(int64_t) * 5);
@@ -1494,12 +1503,6 @@ bool FMI_search::densify_sa_into(const CP_OCC *cp_occ_src, const int64_t count_s
     sa_compx_mask = (1LL << src_compx) - 1;
     /* The resolver reads the packed high parts: pack the source bytes into a temporary
      * (1/8 of the source byte array at 1 bit per sample). */
-    auto release = [&]() {   /* drop the borrowed pointers; free the one owned temporary */
-        cp_occ = NULL;
-        free(sa_hi);
-        sa_hi = NULL;
-        sa_ls_word = NULL;
-    };
     set_sa_hi_geometry();
     const int64_t src_count = (ref_seq_len >> src_compx) + 1;
     const int64_t src_words = sa_hi_words(src_count, sa_hi_log2);
@@ -1507,13 +1510,11 @@ bool FMI_search::densify_sa_into(const CP_OCC *cp_occ_src, const int64_t count_s
     if (sa_hi == NULL) {
         fprintf(stderr, "ERROR! densify_sa_into: out of memory packing %lld source SA samples\n",
                 (long long)src_count);
-        release();
         return false;
     }
     if (!sa_hi_pack(src_ms, 0, src_count, sa_hi_log2, sa_hi, n_threads)) {
         fprintf(stderr, "ERROR! densify_sa_into: a source SA sample high part does not fit in "
                         "%d bit(s) (corrupt or mismatched .bwt.2bit.64?)\n", 1 << sa_hi_log2);
-        release();
         return false;
     }
 
@@ -1574,13 +1575,12 @@ bool FMI_search::densify_sa_into(const CP_OCC *cp_occ_src, const int64_t count_s
     if (dst_hi != NULL && bad) {
         fprintf(stderr, "ERROR! densify_sa_into: a densified SA sample high part does not fit in "
                         "%d bit(s) (corrupt or mismatched .bwt.2bit.64?)\n", 1 << sa_hi_log2);
-        release();
         return false;
     }
 
-    /* Drop the borrowed pointers so ~FMI_search() frees nothing (they alias
-     * the caller's shm buffer / heap temporaries). */
-    release();
+    /* view_release drops the borrowed pointers (they alias the caller's shm
+     * buffer and heap temporaries) and frees sa_hi, so ~FMI_search() frees
+     * none of them. */
     return true;
 }
 

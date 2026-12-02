@@ -628,8 +628,8 @@ class FMI_search: public indexEle
      * evaluated against the SOURCE stride), so every synthesized sample is
      * byte-identical to what an index physically built at `dst_compx` would
      * hold. Used by `bwa-mem3 shm -u INT` to stage a denser SA table without
-     * rebuilding the on-disk index. All pointer arguments are BORROWED: they
-     * are cleared before return so this object's destructor frees nothing.
+     * rebuilding the on-disk index. All pointer arguments are BORROWED: dropped on
+     * every way out, a bad_alloc included, so this object's destructor frees none.
      * The high parts go to dst_ms (one byte per sample, the disk format) and/or
      * dst_hi (packed as sa_hi, sa_hi_words(count, sa_hi_log2_for(ref_seq_len))
      * words, written directly with no byte temporary); either may be NULL.

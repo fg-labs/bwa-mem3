@@ -1290,7 +1290,10 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
  * (the checkpoint conversion's and the densify pass's worker lists, among others) is
  * -1, like any other failure here, so the stager rolls its segment back rather than
  * the process ending with it half written. The header is published last, so a
- * throw never leaves a published segment. */
+ * throw never leaves a published segment. dest stays the stager's on every way
+ * out (it alone releases it, once); what this function opens or allocates (the
+ * .bwt.2bit.64 stream, the densify pass's disk samples) is released here on every
+ * way out, a throw included. */
 int bwa_shm_pack_into(const bwa_shm_layout_t *layout, uint8_t *dest)
 try {
     if (layout == NULL || dest == NULL || layout->bns == NULL) return -1;
@@ -1337,9 +1340,15 @@ try {
     char cp_path[PATH_MAX];
     path_concat2(cp_path, layout->prefix, CP_FILENAME_SUFFIX);
     FILE *cp = xopen(cp_path, "rb");
+    /* Closes cp when an allocation throws while it is open; every other way out
+     * closes it with err_fclose and clears it. */
+    struct CpClose {
+        FILE *&f;
+        ~CpClose() { if (f != NULL) fclose(f); }
+    } cp_close{cp};
     if (fseek(cp, (long)BWA_BWT_2BIT_HEADER_BYTES, SEEK_SET) != 0) {
         fprintf(stderr, "[E::%s] fseek on %s failed\n", __func__, cp_path);
-        err_fclose(cp);
+        err_fclose(cp); cp = NULL;
         return -1;
     }
     bool tsa_staged = false;   /* the text-sampled SA replaced the row samples (cp closed) */
@@ -1386,12 +1395,12 @@ try {
                     : sized && !ok ? "a checkpoint is not one-hot or out of range, or its counts "
                                      "are not the running totals (corrupt index?)"
                                    : "compact section sizes disagree with the layout");
-            err_fclose(cp);
+            err_fclose(cp); cp = NULL;
             return -1;
         }
         if (fseeko(cp, (off_t)BWA_BWT_2BIT_HEADER_BYTES + (off_t)n_cp * (off_t)sizeof(CP_OCC), SEEK_SET) != 0) {
             fprintf(stderr, "[E::%s] fseeko on %s failed\n", __func__, cp_path);
-            err_fclose(cp);
+            err_fclose(cp); cp = NULL;
             return -1;
         }
         if (layout->tsa) {
@@ -1423,7 +1432,7 @@ try {
                                           (uint32_t *)(dest + sec[13].offset), n_rec / 2, n_marked,
                                           layout->tsa_vmin, layout->densify_threads, payload);
             if (tfd >= 0) close(tfd);
-            err_fclose(cp);
+            err_fclose(cp); cp = NULL;
             if (!tok) {
                 fprintf(stderr, "[E::%s] staging the text-sampled SA of %s failed\n", __func__, layout->prefix);
                 return -1;
@@ -1444,7 +1453,7 @@ try {
         const off_t sa_off = ftello(cp);
         if (sa_off < 0) {
             fprintf(stderr, "[E::%s] ftello on %s failed\n", __func__, cp_path);
-            err_fclose(cp);
+            err_fclose(cp); cp = NULL;
             return -1;
         }
         /* A read failure returns here (io_err) rather than exiting, so the stage is
@@ -1454,7 +1463,7 @@ try {
                                                     hi_dst, /*nthreads=*/1, io_err, sizeof io_err);
         if (rc == 0 && fseeko(cp, sa_off + (off_t)n_s, SEEK_SET) != 0) {
             fprintf(stderr, "[E::%s] fseeko on %s failed\n", __func__, cp_path);
-            err_fclose(cp);
+            err_fclose(cp); cp = NULL;
             return -1;
         }
         if (rc != 0) {
@@ -1471,30 +1480,39 @@ try {
             else
                 fprintf(stderr, "[E::%s] SA sample high part out of range in %s "
                         "(corrupt or mismatched index?)\n", __func__, cp_path);
-            err_fclose(cp);
+            err_fclose(cp); cp = NULL;
             return -1;
         }
         err_fread_noeof(dest + sec[3].offset, 1, (size_t)sec[3].size, cp);
-        err_fclose(cp);
+        err_fclose(cp); cp = NULL;
     } else {
         const int64_t disk_count =
             (layout->reference_seq_len >> layout->disk_sa_compx) + 1;
-        int8_t   *disk_ms = (int8_t   *)malloc((size_t)disk_count * sizeof(int8_t));
-        uint32_t *disk_ls = (uint32_t *)malloc((size_t)disk_count * sizeof(uint32_t));
+        /* Freed on every way out of this block, the bad_alloc this function's
+         * handler catches included (the densify view only borrows them). */
+        struct DiskSamples {
+            int8_t   *ms;
+            uint32_t *ls;
+            ~DiskSamples() { free(ms); free(ls); }
+        } disk{ (int8_t *)malloc((size_t)disk_count * sizeof(int8_t)),
+                (uint32_t *)malloc((size_t)disk_count * sizeof(uint32_t)) };
+        int8_t   *disk_ms = disk.ms;
+        uint32_t *disk_ls = disk.ls;
         if (disk_ms == NULL || disk_ls == NULL) {
             fprintf(stderr,
                 "[E::%s] OOM allocating %lld disk SA samples for densify\n",
                 __func__, (long long)disk_count);
-            free(disk_ms); free(disk_ls);
-            err_fclose(cp);
+            err_fclose(cp); cp = NULL;
             return -1;
         }
         err_fread_noeof(disk_ms, sizeof(int8_t),   (size_t)disk_count, cp);
         err_fread_noeof(disk_ls, sizeof(uint32_t), (size_t)disk_count, cp);
-        err_fclose(cp);
+        err_fclose(cp); cp = NULL;
 
         /* Resolve the denser samples against the staged cp_occ + disk samples.
-         * The FMI_search view borrows all pointers (cleared before its dtor). */
+         * The FMI_search view borrows all pointers: densify_sa_into drops them on
+         * every way out, so its destructor frees none of them (dest is the stager's,
+         * the disk samples are freed by `disk`). */
         FMI_search fmi(layout->prefix);
         const bool densified = fmi.densify_sa_into(
             (const CP_OCC *)(dest + sec[1].offset),
@@ -1509,12 +1527,8 @@ try {
         if (!densified) {
             fprintf(stderr, "[E::%s] could not densify the SA samples of %s "
                     "(corrupt or mismatched index?)\n", __func__, cp_path);
-            free(disk_ms); free(disk_ls);
             return -1;
         }
-
-        free(disk_ms);
-        free(disk_ls);
 
         fprintf(stderr,
             "[M::%s] densified SA samples %lld -> %lld (stride shift %lld -> %lld, %d thread%s)\n",
