@@ -5862,6 +5862,68 @@ TEST_CASE("aln_meth: window cache scores spans once and caps cannot claim unique
     ba::bwa_free_read_seq(n,reads);CHECK(ba::bwa_seq_close(input)==0);
 }
 
+TEST_CASE("aln_meth: an ALT-window candidate's path counts its seed gaps toward -k")
+{
+    // A 51-base read: c1[500, 550) with one extra base inserted near one end or the other. The
+    // candidate gives that insertion as its path. Under -k 0 a seeded read drops the row whose
+    // insertion is in the seed and keeps the other; an unseeded read keeps both.
+    namespace ba = bwa_aln;
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    auto *opt = ba::gap_init_opt();
+    opt->max_seed_diff = 0;
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::gap_slot_core_t core = {};
+    ba::bwt_width_t seed_width = {};
+    const int64_t rb = mr.bns->anns[0].offset + 500;
+    const std::string window = ref().c1.substr(500, 50);
+    for (bool seeded : {false, true}) {
+        long dropped = 0;
+        for (int at : {3, 47}) {
+            CAPTURE(seeded); CAPTURE(at);
+            std::string read = window.substr(0, at) + "A" + window.substr(at);
+            const std::string fq = write_fq("seed-gap.fq", {conv(read, 'C', 'T')});
+            ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+            int n = 0;
+            ba::bwa_seq_t *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+            REQUIRE(n == 1);
+            ba::aln_meth_slot_t slot;
+            slot.grp = &group;
+            ba::aln_meth_read_t result;
+            ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 0);
+            slot.job = &core.job;
+            core.job.seed_width = seeded ? &seed_width : nullptr;
+            core.job.c.seed_off = (int)reads->len - 32;
+            ba::aln_meth_extra_t extra;
+            extra.rows = {{0, 0, 1, rb, rb + 50, {(uint32_t)at << 4, 1u << 4 | 1, (uint32_t)(50 - at) << 4}}};
+            slot.extra = &extra;
+            ba::aln_meth_score_extras(&slot);
+            // only the seeded read's insertion at 3, in its seed (the read's first 32 bases), is
+            // dropped; the one at 47 is kept, at its locus
+            const bool drop = seeded && at == 3;
+            CHECK(result.n_over_seed == (drop ? 1 : 0));
+            REQUIRE(result.occ.size() == (drop ? 0u : 1u));
+            if (!drop) {
+                CHECK(result.occ[0].alignment.rb == rb);
+                CHECK(result.occ[0].n_gapo == 1);
+            }
+            dropped += result.n_over_seed;
+            slot.extra = nullptr;
+            slot.job = nullptr;
+            ba::bwa_free_read_seq(n, reads);
+            CHECK(ba::bwa_seq_close(input) == 0);
+        }
+        CHECK(dropped == (seeded ? 1 : 0));
+    }
+    free(opt);
+    ba::aln_meth_ref_free(&mr);
+}
+
 TEST_CASE("aln_meth: stopped searches still score known-SNV extra windows unless CIGAR-capped"
           * doctest::test_suite("unit/aln_meth"))
 {
@@ -10549,6 +10611,55 @@ TEST_CASE("aln_meth: a no-hit end proven complete before the -m bound is placed 
     for (size_t i = 0; i < off.size(); ++i) {
         CAPTURE(i);
         CHECK(nonstop[i].raw_fields == nonstop_off[i].raw_fields);
+    }
+}
+
+TEST_CASE("aln_meth: a path's seed gap differences are the same from its gap events and from its layout")
+{
+    namespace ba = bwa_aln;
+    uint32_t st = 4242;
+    auto next = [&](int n) { st = st * 1103515245u + 12345u; return (int)((st >> 8) % (uint32_t)n); };
+    int checked = 0;
+    for (int trial = 0; trial < 2000; ++trial) {
+        const int len = 20 + next(140), n_gapo = 1 + next(ba::ALN_METH_MAX_GAPS);
+        uint32_t gap[ba::ALN_METH_MAX_GAPS];
+        for (int g = 0; g < n_gapo; ++g) {
+            const int del = next(2), gl = 1 + next(4);
+            // an insertion's S index i covers S bases [i - gl + 1, i]; a deletion follows S base i
+            const int i = del ? next(len - 1) : gl - 1 + next(len - gl + 1);
+            gap[g] = ALN_METH_GAP(i, gl, del);
+        }
+        const int seed_off = next(len);
+        for (int strand = 0; strand < 2; ++strand)
+            for (int gape = 0; gape < 2; ++gape) {
+                CAPTURE(trial); CAPTURE(strand); CAPTURE(gape);
+                CHECK(ba::aln_meth_layout_seed_diffs(gap, n_gapo, len, strand, seed_off, gape) ==
+                      ba::aln_meth_seed_gap_diffs(gap, n_gapo, seed_off, gape));
+                ++checked;
+            }
+    }
+    CHECK(checked == 8000);
+    // Hand-counted cases at the seed boundary (seed_off 10: an S index above 10 is in the seed), from
+    // the rule itself: a gap's open counts at its first S index i; a deletion's extensions step at i
+    // too, and an insertion's at i - 1, i - 2, ...; extensions count only when gap extensions are
+    // differences (gape). Both helpers must give these counts, not only agree with each other.
+    struct hand_t { const char *name; std::vector<uint32_t> gap; int gape, want; };
+    for (const hand_t &h : {hand_t{"insertion of 3 at 12: open and one extension in the seed", {ALN_METH_GAP(12, 3, 0)}, 1, 2},
+                            hand_t{"insertion of 3 at 11: open only", {ALN_METH_GAP(11, 3, 0)}, 1, 1},
+                            hand_t{"insertion of 2 at 10: on the boundary, none", {ALN_METH_GAP(10, 2, 0)}, 1, 0},
+                            hand_t{"deletion of 3 at 11: open and two extensions", {ALN_METH_GAP(11, 3, 1)}, 1, 3},
+                            hand_t{"deletion of 3 at 10: on the boundary, none", {ALN_METH_GAP(10, 3, 1)}, 1, 0},
+                            hand_t{"insertion of 3 at 12, no gape: open only", {ALN_METH_GAP(12, 3, 0)}, 0, 1},
+                            hand_t{"deletion of 3 at 11, no gape: open only", {ALN_METH_GAP(11, 3, 1)}, 0, 1},
+                            hand_t{"insertion of 2 at 15 and deletion of 2 at 5", {ALN_METH_GAP(15, 2, 0), ALN_METH_GAP(5, 2, 1)}, 1, 2}}) {
+        const std::string name = h.name;
+        CAPTURE(name);
+        const int n_gapo = (int)h.gap.size();
+        CHECK(ba::aln_meth_seed_gap_diffs(h.gap.data(), n_gapo, 10, h.gape) == h.want);
+        for (int strand = 0; strand < 2; ++strand) {
+            CAPTURE(strand);
+            CHECK(ba::aln_meth_layout_seed_diffs(h.gap.data(), n_gapo, 40, strand, 10, h.gape) == h.want);
+        }
     }
 }
 
