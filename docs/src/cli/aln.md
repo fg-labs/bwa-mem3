@@ -656,15 +656,21 @@ read's MAPQ is 0 already unless it is a repeat with one best locus (`-R` below 1
 changes no other certified record. With `-R` below 1 a mirror-free run's own repeat certificate can
 end it partway through a batch of rows, before the rows the cap counts are all resolved, so there
 the cap can only come out lower than `collapsed`'s MAPQ, never higher.
-These cuts apply unless `-N` is given, a penalty is negative or `--known-snvs` is
-set. Under `--known-snvs` (whose ALT haplotypes can cost less than the converted path) the
-search instead stops early only on the earlier certified bound: for current best cost `B`,
-let `T = B + M` and `k = floor(T / M)`. When `M > 0`, `T < O`, `E >= 0`, the configured
-difference ceiling admits `k` differences, `-N` is off, discovery has not hit a cap, the read is
-at most 160 bases long and the read's ALT-window search gives a lower bound, greater than `k`, on
-the mismatches of every ungapped placement over a known site with its ALT in place, the search can stop after fully evaluating converted scores
-through `M*k`; a seeded read only when `k` is also at most `-k`
-([#778](https://github.com/fg-labs/bwa-mem3/pull/778)). If any condition fails, discovery continues. This does not make discovery exhaustive or guarantee a globally optimal alignment.
+These cuts apply unless `-N` is given or a penalty is negative. Under
+`--known-snvs` they apply to the main search and to the ALT-window search alike, each from its
+own `B` (the main search scores a window with a site as both haplotypes), for a read that fits an
+ALT window (its longest placement, its length plus `-o` plus `-e`, at most 161 bases); a longer read takes no cuts. A row scored with ALT bases in place can cost less than its
+converted path, so a window whose converted path lies past `B + M` is not resolved even if its
+ALT haplotype would cost less; the ALT-window search, whose index has each site's ALT in place,
+finds such windows for a read over one site. A read over two or more sites that needs more than
+one ALT to fit within `B + M` can be missed.
+Under `--known-snvs` with `--meth-mapq conversion-blind`, the ALT-window search also hands on its mirror-free rows
+over a site (rows within the mirror-free limits, also those `-n` or `-k` would drop only for their
+mirror mismatches), which the main search scores before its first step for the strata alone; the
+window search's cuts keep every row up to its own `B + M` on mirror-free costs too, and the strata
+need window rows only up to `B_mf + M` (at most the read's `B + M`). When the window search stopped
+short of that (below `B_mf + M`, or below `B_mf` with more than `-R` loci there, or anywhere under
+`-N`), the strata are not complete and the cap is 0, as when the cuts pruned a row they need.
 
 **Saturation certificates (single-end).** Under the stock cuts, a single-end read's rows are
 verified stratum by stratum in converted score; within each flush, in converted-score order with
