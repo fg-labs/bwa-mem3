@@ -158,11 +158,6 @@ struct aln_meth_blind_row_t {
 static_assert(sizeof(aln_meth_blind_row_t) == 24, "aln_meth_blind_row_t is a 24-byte record");
 // incomplete: lookup budget, an unrepresentable competitor, CIGAR storage, -m work budget
 enum { ALN_METH_BIND_BEST = 1, ALN_METH_BIND_UNREP = 2, ALN_METH_BIND_CIGAR = 4, ALN_METH_BIND_M = 8 };
-// A same-read ALT-index lower bound; an unavailable bound must never authorize stopping.
-struct aln_meth_alt_bound_t {
-    int value = 0;
-    bool valid = false;
-};
 /* A complete read whose row work ended on a saturation certificate (aln_meth_read_t::cert), taken
  * once its best stratum is complete: REPEAT, more than -R loci at the best cost (fewest conversions
  * under the tie-break): X0 their full count, X1 omitted, MAPQ 0 with multiple best loci (a single
