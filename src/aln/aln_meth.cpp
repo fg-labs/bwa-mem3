@@ -194,7 +194,10 @@ __attribute__((noinline, cold)) int aln_meth_gap_arena(aln_meth_slot_t *x, const
  *   stop does.
  * --meth-mapq conversion-blind only observes the search (blind_note_need, blind_note_top2, and
  * blind_note_cert for a read that ends on a saturation certificate): the cuts, and every limit,
- * are those of --meth-mapq scoring, so the genomic result is the same. */
+ * are those of --meth-mapq scoring, so the genomic result is the same.
+ * "Final" holds only if every row from outside this search's own paths is in before its first
+ * step: under --known-snvs, the ALT-window candidates (aln_meth_score_extras, whose search is a
+ * generator with cuts of its own, aln_meth_boundary_gen). The finish audits it (meth_audit). */
 static bool conv_tiebreak(const aln_meth_opt_t *mo);
 static bool mirror_free_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, int s_mm, bool gape);
 // --meth-mapq conversion-blind: the read's loci so far for the mirror-free strata, each with its
@@ -971,8 +974,9 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
     x->need_next = x->top2_next = -1; x->blind_need = 0; x->mf_best = INT64_MAX; x->mf_stop = 0;
     x->mf_occ.clear(); x->mf_mirror.clear();
     x->extras_done = 0; x->ceil_applied = INT_MAX; x->r_stop = 0;
-    // Certificates stay off under --known-snvs (main and ALT-window search): a read's ALT
-    // candidates are resolved after its search, so a certificate could close it on rows that miss them.
+    // Certificates stay off under --known-snvs (main and ALT-window search): the window search is a
+    // generator whose best is not the read's, and the main search's rows below its best are final
+    // only through the window search's horizon, which the finish audits, not a certificate.
     x->cert = x->cut && !x->grp->keep_strata && !x->grp->ref->known_snvs && !x->grp->ref->ks_window;
     x->ivs.clear();
     // The verification order follows the read's bases and length only, as the search does: identical
