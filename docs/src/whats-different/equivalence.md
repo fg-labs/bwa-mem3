@@ -796,6 +796,8 @@ The following changes can move alignments, scores, or MAPQ relative to upstream,
 
 ### Methylation ALT projection
 
+Introduced in [#860](https://github.com/fg-labs/bwa-mem3/pull/860).
+
 The opt-in `--meth --alt-project {primary|keep-alt}` combination deliberately
 extends the ordinary projection contract. Without `--alt-project`, the existing
 methylation path is unchanged. With it, ALT source scores can select a different
