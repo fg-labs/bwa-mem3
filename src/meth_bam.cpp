@@ -21,6 +21,8 @@
 struct meth_bam_writer_s {
     htsFile   *fp;
     sam_hdr_t *hdr;
+    int32_t   *tid_map;
+    int        n_index_contigs;
     hts_periodic_sync_t sync; /* see hts_periodic_sync.h */
 };
 
@@ -158,6 +160,14 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
     if (path_or_dash == NULL || bns == NULL) return NULL;
     meth_bam_writer_t *w = (meth_bam_writer_t *)calloc(1, sizeof(*w));
     if (w == NULL) return NULL;
+    w->n_index_contigs = bns->n_seqs;
+    char *primary_hdr = NULL;
+    if (bwa_hdr_primary_only) {
+        int dropped = 0, ah_kept = 0, failed = 0;
+        primary_hdr = bwa_drop_alt_sq(hdr_line, bns, &dropped, &ah_kept, &failed);
+        if (failed) { free(w); return NULL; }
+        hdr_line = primary_hdr;
+    }
 
     if (compression_level < 0) compression_level = 0;
     if (compression_level > 9) compression_level = 9;
@@ -169,7 +179,7 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
     if (bam) snprintf(mode, sizeof(mode), "wb%d", compression_level);
     else     snprintf(mode, sizeof(mode), "w");
     w->fp = hts_open(path_or_dash, mode);
-    if (w->fp == NULL) { free(w); return NULL; }
+    if (w->fp == NULL) { free(primary_hdr); free(w); return NULL; }
     hts_periodic_sync_init(&w->sync);
     /* BGZF compression thread pool (BAM container only; the text path does not
      * deflate). Ordered tpool -> byte-identical compressed stream vs serial.
@@ -183,7 +193,7 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                 n_bgzf_threads);
 
     w->hdr = sam_hdr_init();
-    if (w->hdr == NULL) { hts_close(w->fp); free(w); return NULL; }
+    if (w->hdr == NULL) { hts_close(w->fp); free(primary_hdr); free(w); return NULL; }
 
     /* @HD — skip the default when the user's -H already supplies one, else
      * htslib would write two @HD lines (it does not de-dup @HD).
@@ -213,6 +223,7 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
     {
         kstring_t sq = {0, 0, NULL};
         for (int i = 0; i < bns->n_seqs; ++i) {
+            if (bwa_hdr_primary_only && bns->anns[i].is_alt) continue;
             sq.l = 0;                    /* reuse the buffer across contigs */
             if (bwa_format_sq_line(&sq, &bns->anns[i]) < 0) { free(sq.s); goto fail; }
             if (meth_append_sq_extra_tags(orig_idx_hdr_lines, bns->anns[i].name,
@@ -283,10 +294,14 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
         if (rc < 0) goto fail;
     }
 
+    if (bam_writer_build_tid_map(w->hdr, bns, &w->tid_map) < 0) goto fail;
     if (sam_hdr_write(w->fp, w->hdr) < 0) goto fail;
+    free(primary_hdr);
     return w;
 
 fail:
+    free(primary_hdr);
+    free(w->tid_map);
     sam_hdr_destroy(w->hdr);
     hts_close(w->fp);
     free(w);
@@ -296,6 +311,9 @@ fail:
 int meth_bam_writer_write(meth_bam_writer_t *w, bam1_t *b)
 {
     if (w == NULL || b == NULL) return -1;
+    /* Records retain original RIDs through XM and provenance construction. */
+    if (w->tid_map != NULL && bam_writer_apply_tid_map(b, w->tid_map, w->n_index_contigs) < 0)
+        return -1;
     if (sam_write1(w->fp, w->hdr, b) < 0) return -1;
     return hts_periodic_sync(&w->sync, w->fp);
 }
@@ -309,6 +327,7 @@ int meth_bam_writer_close(meth_bam_writer_t *w)
         if (hts_close(w->fp) < 0) rc = -1;
         w->fp = NULL;
     }
+    free(w->tid_map);
     free(w);
     return rc;
 }
@@ -622,6 +641,13 @@ int meth_mem_aln_to_bam(bam1_t *b,
         int32_t yq = (int32_t)p.yq1 - 1;
         if (qc_ceiling && yq > 1) yq = 1;
         if (yq > (int32_t)mapq && bam_aux_append(b, "YQ", 'i', sizeof(yq), (const uint8_t *)&yq) < 0) return -1;
+    }
+    if (p.alt_source_rid_plus1 > 0 && !(flag16 & BAM_FUNMAP)) {
+        const char *source = bns->anns[p.alt_source_rid_plus1 - 1].name;
+        if (bam_aux_append(b, "XL", 'Z', (int)strlen(source) + 1, (const uint8_t *)source) < 0) return -1;
+    }
+    if (p.OA != NULL) {
+        if (bam_aux_append(b, "OA", 'Z', (int)strlen(p.OA) + 1, (const uint8_t *)p.OA) < 0) return -1;
     }
     if (bwa_rg_id[0]) {
         if (bam_aux_append(b, "RG", 'Z', (int)strlen(bwa_rg_id) + 1, (const uint8_t *)bwa_rg_id) < 0) return -1;

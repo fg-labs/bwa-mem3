@@ -16,7 +16,9 @@ struct bam1_t;
 /* Native BAM emission for `bwa-mem3 mem --meth`. D3 (PR-5): alignments
  * already carry ORIGINAL chrom names/coords (PR-3 seed→original remap), so
  * the @SQ header and per-record RNAME/POS come straight from the original
- * (un-converted) bns — no f/r→chrom consolidation. Converts mem_aln_t
+ * (un-converted) bns — no f/r→chrom consolidation. Primary-only output drops
+ * ALT SQ and maps original RIDs to compact TIDs only at serialization.
+ * Converts mem_aln_t
  * records to bam1_t with the Bismark methylation tags (XR/XG/XM) and
  * chimera QC. */
 
@@ -57,7 +59,9 @@ extern const uint8_t *g_meth_orig_pac;
  * stale/foreign sidecar and is skipped), and its @CO/@PG/@RG records are
  * forwarded after @SQ, except an @RG/@PG whose ID `hdr_line` also declares
  * (the user's replaces it); its @HD and @SQ lines are dropped. Returns NULL on
- * failure. */
+ * failure. In primary-only mode, generated ALT SQ and user ALT SQ are omitted;
+ * sidecar SQ remain identity enrichment only, never an authoritative dictionary.
+ * Other user SQ conflicts retain the native methylation error behavior. */
 meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                                         const bntseq_t *bns,
                                         const char *bwa_pg,
@@ -68,7 +72,10 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                                         int compression_level,
                                         int n_bgzf_threads);
 
-/* Write one bam1_t. Returns 0 on success, -1 on error. */
+/* Write one bam1_t carrying ORIGINAL-reference RIDs. Maps tid and mtid once,
+ * in place, immediately before serialization (after all original-reference
+ * tags). Invalid/omitted RIDs fail without modification. Do not re-submit a
+ * mapped record. Returns 0 on success, -1 on error. */
 int meth_bam_writer_write(meth_bam_writer_t *w, struct bam1_t *b);
 
 /* Close the writer, flushing the BGZF EOF marker when the container is BAM.

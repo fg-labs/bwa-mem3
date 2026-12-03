@@ -11,12 +11,26 @@
  * headers are only included inside src/bam_writer.cpp. Callers get a
  * forward-declared bam1_t and opaque writer handle. */
 struct bam1_t;
+struct sam_hdr_t;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct bam_writer_s bam_writer_t;
+
+/* Build original RID -> output TID map by name/length. Omitted ALT contigs
+ * map to -1 in primary-only mode. Returns 0, or -1 on failure. *map_out is
+ * NULL for identity; otherwise caller owns the allocated map. */
+int bam_writer_build_tid_map(const struct sam_hdr_t *hdr, const bntseq_t *bns,
+                             int32_t **map_out);
+
+/* Apply a nonidentity map ONCE, just before serialization, after original-
+ * reference tags. NULL map is an identity fast path. Returns -1 for invalid
+ * or omitted record/mate RIDs without modifying either, else 0.
+ * n_index_contigs is the map length (original BNS contig count). */
+int bam_writer_apply_tid_map(struct bam1_t *record, const int32_t *map,
+                             int n_index_contigs);
 
 /* Open a BAM writer at `path` ("-" for stdout). compression_level 0 = no
  * deflate (fast, same size as SAM), 1..9 = BGZF deflate levels. The header is

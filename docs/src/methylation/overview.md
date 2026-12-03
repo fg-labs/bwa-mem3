@@ -244,6 +244,40 @@ Steps:
    command line. Output is SAM text by default and uncompressed BAM (`wb0`)
    under `--bam`; pipe either directly to `samtools sort`.
 
+## ALT projection
+
+`--meth` supports both `--alt-project primary` and `--alt-project keep-alt`.
+Projection remains opt-in. The default genomic EM-seq command keeps its
+conversion-blind MAPQ cap:
+
+```bash
+bwa-mem3 mem --meth --alt-project primary ref.fa R1.fq R2.fq > out.sam
+```
+
+ALT alignments supply placement scores, while the lifted record's CIGAR, `NM`,
+literal `MD` and `XM` describe the primary reference under the final hypothesis.
+A reverse lift flips the genomic hypothesis and alignment orientation together;
+`XR` remains the input conversion (`CT` for SE/R1, `GA` for R2), and `XG` follows
+the final genomic hypothesis. Primary context determines `XM`, including `.`
+where an ALT cytosine has no primary cytosine counterpart.
+
+Conversion-blind confidence reprices source paths before independent projection,
+grouping and SE/PE selection, including accepted real mate-rescue discoveries.
+It only lowers MAPQ at the emitted placement. This approximation does not find
+all mirror-free alignments or run independent rescue from shadow anchors. See
+[MAPQ with ALT projection](flags.md#alt-projection-and-conversion-blind-mapq)
+and the [CLI contract](../cli/mem.md#methylation-alt-projection) for effective
+policy, length eligibility, ALT-free controls and limits.
+
+`primary` drops unliftable ALT candidates before selection and omits ALT contigs
+from the output dictionary; `keep-alt` retains them. `XL` and a demoted read's
+`OA` preserve source names even when those contigs are absent from the header.
+Both `PREFIX` and `PREFIX.meth` read the original `PREFIX.alt`. Relocated indexes
+must keep that file and the original reference metadata alongside the `.meth.*`
+seed files. Native methylation [header construction](post-processing.md#sq-headers-come-from-the-original-reference)
+still generates the dictionary from original reference metadata, rather than
+using ordinary `-H` dictionary replacement.
+
 ## Index artifacts
 
 By default, `index --meth` builds a dual-purpose index that also supports ordinary alignment. `--meth-only` omits construction of the ordinary FM-index; it does not change methylation alignment or the doubled seed memory requirement. Use `-p PREFIX` to write elsewhere and pass that prefix to `mem --meth`.

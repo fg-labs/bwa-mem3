@@ -355,6 +355,8 @@ three `--meth-scoring` modes, and the non-`--meth` records (`@PG` excluded) were
 that set and on phiX. See
 [how `NM`/`MD` are computed](../methylation/overview.md#how-nmmd-are-computed-under---meth).
 [`--md short` or `--md none`](../cli/mem.md#--md-str--which-md-tag-to-write) opts out of the literal `MD`.
+The opt-in combination with ALT projection has a separate
+[contract and validation scope](#methylation-alt-projection).
 For EM-seq with `genomic` scoring, `--meth` MAPQ (of every read, unless
 `--meth-mapq-max-len` limits it) is by default capped at a conversion-blind MAPQ
 (`--meth-mapq`): only MAPQ (and the MAPQ that `MQ:i` and `SA:Z` repeat) can drop, a lowered
@@ -791,6 +793,46 @@ The following changes can move alignments, scores, or MAPQ relative to upstream,
 (The resolve→order→chain seeding refactor that backs `--seed-order` is byte-identical in its default `off` mode; it is described in the dedicated section below rather than listed here, since only its non-`off` modes are divergent.)
 
 (The `ksw_global2` global-alignment kernel — banded Gotoh with CIGAR traceback — gained per-architecture anti-diagonal (wavefront) SIMD implementations ([#418](https://github.com/fg-labs/bwa-mem3/pull/418)) for NEON, AVX2, and AVX-512, selected per tier. Each tier carries an int32 kernel plus a narrower int16 kernel with twice the lanes; the int16 kernel runs only where a runtime overflow-safety check proves the whole score range fits int16, and falls back to the int32 kernel or scalar otherwise. All of them are **byte-identical** to the scalar reference: same score, same `n_cigar`, and every CIGAR op — the narrower type is a speed choice, never a semantic one. This is unlike the divergent `kswv` mate-rescue kernel fixes above — the wavefront kernel changes *how* the alignment is computed, never *what* it emits, so it is **not** a divergence and preserves every equivalence claim on this page. It is noted here only so an audit of the SW-kernel files finds the byte-identity trail. The invariant is backed by a written proof (a comment atop `src/ksw_global2_wave.h`), a differential unit test against the scalar path (`test/unit/test_ksw_global2_wave.cpp`, run on every CI tier, exercising both the int16 and int32 kernels), and whole-aligner record-level parity in the CI byte-identity harness. That harness compares `mem` output record-by-record between the scalar and SIMD builds, at a fixed batch size (`-K`, per the *Batch size, `-t`, and why comparisons need `-K`* section below), over its WGS, single-end, and bisulfite read sets at each runtime SIMD tier it exercises (AVX-512BW, AVX2, NEON), and reports zero discordant records on those runs. Those runs were measured on Intel Sapphire Rapids (x86_64) for the AVX-512BW and AVX2 tiers and AWS Graviton4 (arm64) for the NEON tier, built with clang-19. The parity claim is scoped to those measured workloads, tiers, hosts, and batch setting — it is the harness's observation on this input, not an unbounded guarantee.)
+
+### Methylation ALT projection
+
+The opt-in `--meth --alt-project {primary|keep-alt}` combination deliberately
+extends the ordinary projection contract. Without `--alt-project`, the existing
+methylation path is unchanged. With it, ALT source scores can select a different
+primary locus, and target CIGAR, `NM`, literal `MD` and `XM` are regenerated
+against the primary reference under the final hypothesis; `AS`/`XS` remain
+source-earned. `XR` retains input conversion, `XG` follows the final hypothesis,
+and `XL`/`OA` preserve source names even when `primary` omits ALT dictionary
+entries. See the [CLI contract](../cli/mem.md#methylation-alt-projection) and
+[tag contract](../methylation/tags.md#tags-after-alt-projection).
+
+Default genomic EM-seq retains conversion-blind MAPQ. Source-path repricing
+precedes independent projection/grouping and SE/PE selection, with accepted real
+rescue discoveries and their own window evidence included. Caps only lower
+confidence at the emitted placement. The approximation is conditioned on
+candidates this run discovered and source-deduplicated; it is not exhaustive
+mirror-free discovery, independent shadow-anchor rescue or a calibrated
+posterior. Explicit scoring, collapsed normalization and the existing length
+eligibility rule are unchanged. ALT-free SE and pairs with neither source set
+touching an ALT retain the existing route, but identity requires fixed
+batch/cohort and insert-model inputs. Mixed pairs reprice both ends and have no
+identity guarantee.
+
+Validation on an Apple M2 Max (macOS, arm64, NEON; Apple clang 21.0.0) covers
+175 successful synthetic alignment/container cells and 38 expected CLI refusals.
+Construction-derived oracles check source-score versus target-tag provenance,
+mirror-free ties, forward/reverse ALT representations, target context and
+nonshiftable indels, demotion, batched/scalar rescue, SAM/BAM containers,
+threads, batches, cohorts and active methylation read-memoization exclusion.
+Fourteen preserved-baseline comparisons cover projection-off ordinary and
+methylation alignment plus ordinary projection in both modes, with nonempty
+headers/records identical except command-dependent `@PG` at fixed batching and
+insert inputs. Separate fixed-model ALT-free controls check projection on/off.
+Both index layouts pass 1028 unit and 13 integration cases, with 14 expected
+assertion failures and three Linux-only
+unit skips per layout, plus one opt-in integration skip. These results do not
+establish x86 or Linux execution, whole-genome cost, performance or biological
+accuracy for methylation ALT projection.
 
 ### Batch size, `-t`, and why comparisons need `-K`
 
