@@ -2593,6 +2593,154 @@ TEST_CASE("aln_known_snvs: an ALT window's mirror table keeps only rows that cov
     }
 }
 
+TEST_CASE("aln_known_snvs: an ALT window's mirror table tests a row's site on its displayed span"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // The read is the 50 bases after the site (REF G at 100). With -i 0 the search also reaches
+    // the path 1D50M: a deletion of the site base before the read's start. Its raw span [100, 151)
+    // holds the site, but its displayed alignment drops the terminal deletion, [101, 151), which
+    // misses it. A mirror-table row must cover the site on its displayed span: the span is tested
+    // only once the row's CIGARs, and so its displayed start, are built.
+    namespace ba = bwa_aln;
+    for (const bool mirror : {true, false}) {
+        CAPTURE(mirror);
+        bwa_tests::TempDir tmp{"ks_mirror_disp"};
+        bwa_tests::StderrCapture quiet;
+        uint32_t state = 20261201;
+        auto flank = [&]() { return aln_test::lcg_dna(state, 100); };
+        const std::string f1 = flank(), f2 = flank();
+        std::string r = aln_test::lcg_dna(state, 50);
+        std::string read = r;
+        if (mirror) { r[10] = 'T'; read[10] = 'C'; } // read C over reference T: a mirror mismatch
+        const std::string fa = tmp.unique_file();
+        REQUIRE(aln_test::write_test_fasta(fa, {{"A", f1 + "G" + r + f2}}));
+        build_meth_index(fa);
+        FMI_search fmi((fa + ".meth").c_str());
+        fmi.load_index(false, 1, false, BWAMEM_HUGETLB_OFF, false);
+        ba::aln_meth_ref_t mr;
+        REQUIRE(ba::aln_meth_ref_load(&mr, fa.c_str(), fmi.idx->bns, 1) == 0);
+        ba::ks_sites_t sites; ba::ks_windows_t windows;
+        const auto vcf = write_vcf(tmp.file("s.vcf"), {row("A", 101, 'G', "A")});
+        REQUIRE(ba::ks_load(vcf.c_str(), mr.bns, mr.pac, &sites) == 0);
+        REQUIRE(ba::ks_windows_build(&sites, mr.bns, mr.pac, 1, 1, &windows) == 0);
+        mr.known_snvs = &sites;
+        auto *gap = ba::gap_init_opt(); gap->fnr = -1; gap->seed_len = 1024; gap->max_diff = 2;
+        gap->indel_end_skip = 0; // let a deletion sit at the read's start
+        ba::aln_meth_opt_t mo; mo.m.meth_mode = 1;
+        mo.m.meth_mapq = MEM_METH_MAPQ_CONVERSION_BLIND; ba::aln_meth_opt_finish(&mo);
+        REQUIRE(mo.fast.ok); // the bit-parallel scoring path
+        const auto fq = write_fq(tmp.file("r.fq"), {{"r", read}});
+        auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
+        auto *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+        ba::bwa_seq_close(input); REQUIRE(n == 1);
+        const auto discovery = ba::ks_discovery_opt(*gap);
+        ba::aln_meth_read_t wres; ba::aln_dup_state_t dup;
+        CHECK(ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads, &discovery, 1, 1, 0,
+                                        1, 1000, &dup, &wres, nullptr, nullptr, true) == 0);
+        CHECK(wres.blind_partial == 0);
+        CHECK(!wres.hits.empty()); // the read is placed in the window
+        // Every mirror-table row covers its window's site on its own displayed span.
+        const ba::aln_meth_ref_t &wref = *windows.mref;
+        for (const auto &m : wres.mirror_rows) {
+            REQUIRE(m.rid >= 0); REQUIRE((size_t)m.rid < wref.window_site.size());
+            const int64_t off = m.alignment.rb - (int64_t)wref.bns->anns[m.rid].offset;
+            const int64_t site = wref.window_site[m.rid];
+            CHECK(site >= off);
+            CHECK(site < off + (m.alignment.re - m.alignment.rb));
+        }
+        // The table holds exactly one row, 1M1D49M at the site (the read's first base, A, over the
+        // site's G as a G>A conversion, then the read's own first reference base deleted): it covers
+        // the site on its displayed span. 1D50M, of the same cost, is not there.
+        REQUIRE(wres.mirror_rows.size() == 1);
+        const auto &kept = wres.mirror_rows[0];
+        CHECK(kept.alignment.rb - (int64_t)wref.bns->anns[kept.rid].offset == wref.window_site[kept.rid]);
+        CHECK(kept.alignment.re - kept.alignment.rb == 51);
+        CHECK(kept.strand == 0);
+        CHECK(kept.n_mirror == (mirror ? 1 : 0));
+        CHECK(kept.alignment.raw_cigar == std::vector<uint32_t>{1u << 4, 1u << 4 | 2u, 49u << 4});
+        CHECK(kept.alignment.cigar == kept.alignment.raw_cigar);
+        std::vector<ba::aln_meth_candidate_t> extra;
+        ba::ks_meth_candidates(&windows, mr.bns, wres, &extra);
+        // The one blind candidate forwarded is that row, on the main reference: contig A, forward,
+        // the row's hypothesis, [100, 151) from the site (f1 is 100 bases), along 1M1D49M.
+        std::vector<ba::aln_meth_candidate_t> blind;
+        for (const auto &c : extra) if (c.blind) blind.push_back(c);
+        REQUIRE(blind.size() == wres.mirror_rows.size());
+        const auto &bc = blind[0];
+        CHECK(bc.rid == 0);
+        CHECK(bc.strand == 0);
+        CHECK(bc.hyp == (int)kept.hyp);
+        CHECK(bc.rb == 100);
+        CHECK(bc.re == 151);
+        CHECK(bc.cig == std::vector<uint32_t>{1u << 4, 1u << 4 | 2u, 49u << 4});
+        ba::bwa_free_read_seq(1, reads); free(gap);
+        ba::ks_windows_free(&windows); ba::aln_meth_ref_free(&mr);
+    }
+}
+
+TEST_CASE("aln_known_snvs: without ALT windows the mirror table keys a row on its displayed start"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // The main-reference companion of the case above, without sites: the read is the 50 bases
+    // after a G at 100, with a mirror mismatch (read C over reference T) at its offset 10. With -i 0
+    // and no stock cuts (-N) the conversion-blind mirror table sees three rows with that mismatch:
+    // 50M at 101, 1M1D49M at 100 and 1D50M, whose raw window starts at 100 but whose displayed
+    // alignment starts at 101 (the terminal deletion is dropped). The table keys each row on its
+    // displayed start, so 1D50M competes at 101 with the cheaper 50M, not at 100 with 1M1D49M.
+    namespace ba = bwa_aln;
+    bwa_tests::TempDir tmp{"mirror_disp_main"};
+    bwa_tests::StderrCapture quiet;
+    uint32_t state = 20261201;
+    auto flank = [&]() { return aln_test::lcg_dna(state, 100); };
+    const std::string f1 = flank(), f2 = flank();
+    std::string r = aln_test::lcg_dna(state, 50);
+    std::string read = r;
+    r[10] = 'T'; read[10] = 'C';
+    const std::string fa = tmp.unique_file();
+    REQUIRE(aln_test::write_test_fasta(fa, {{"A", f1 + "G" + r + f2}}));
+    build_meth_index(fa);
+    FMI_search fmi((fa + ".meth").c_str());
+    fmi.load_index(false, 1, false, BWAMEM_HUGETLB_OFF, false);
+    ba::bwt_t *bwt = ba::bwt_from_fmi(&fmi);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr, fa.c_str(), fmi.idx->bns, 1) == 0);
+    auto *gap = ba::gap_init_opt(); gap->fnr = -1; gap->seed_len = 1024; gap->max_diff = 2;
+    gap->indel_end_skip = 0; gap->mode |= BWA_MODE_NONSTOP;
+    ba::aln_meth_opt_t mo; mo.m.meth_mode = 1;
+    mo.m.meth_mapq = MEM_METH_MAPQ_CONVERSION_BLIND; ba::aln_meth_opt_finish(&mo);
+    REQUIRE(mo.fast.ok); // the bit-parallel scoring path, which defers a row's CIGARs
+    const auto fq = write_fq(tmp.file("r.fq"), {{"r", read}});
+    auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
+    auto *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+    ba::bwa_seq_close(input); REQUIRE(n == 1);
+    ba::aln_meth_read_t res;
+    ba::aln_meth_search_batch(bwt, &mr, &mo, 1, reads, gap, 1, 1, 0, 1, 1000, nullptr, &res);
+    CHECK(res.blind_partial == 0);
+    // The genomic hits: 50M at 101 (one mirror mismatch) is the best.
+    REQUIRE(!res.hits.empty());
+    CHECK(res.hits[0].pos == 101);
+    CHECK(res.hits[0].span == 50);
+    // The mirror-free strata: best cost 0 at 101 (50M with its mirror mismatch free), and the loci
+    // up to s_mm above it. 1M1D49M at 100 is its own locus, kept for the shadow pairing; keyed on
+    // its raw start, 1D50M would take that locus and, at its displayed start 101, merge it into 50M's.
+    REQUIRE(mr.bns->anns[0].offset == 0);
+    CHECK(res.blind_best == 0);
+    CHECK(res.blind_c1 == 1);
+    CHECK(res.blind_c2 == 3);
+    REQUIRE(res.blind_rows.size() == 2);
+    const auto &d = res.blind_rows[0];
+    CHECK(d.pos == 100); CHECK(d.span == 51); CHECK(d.strand == 0);
+    CHECK(d.n_mm == 1); CHECK(d.n_gapo == 1); CHECK(d.cost == 14);
+    CHECK(d.rid == 0); CHECK(d.hyp == 1); CHECK(d.n_gape == 0);
+    // 2I48M at 103: the read's first two bases inserted, then 48 bases matching r from its offset 2
+    // with the mirror mismatch at offset 10 free, so no mismatch; one gap open and one extension,
+    // 11 + 4 = 15.
+    const auto &e = res.blind_rows[1];
+    CHECK(e.pos == 103); CHECK(e.span == 48); CHECK(e.strand == 0);
+    CHECK(e.rid == 0); CHECK(e.hyp == d.hyp);
+    CHECK(e.n_mm == 0); CHECK(e.n_gapo == 1); CHECK(e.n_gape == 1); CHECK(e.cost == 15);
+    ba::bwa_free_read_seq(1, reads); free(gap);
+    ba::bwt_destroy(bwt); ba::aln_meth_ref_free(&mr);
+}
+
 TEST_CASE("aln_known_snvs: --meth an ALT-window hit's soft-clipped insertion is scored as its search path"
           * doctest::test_suite("unit/aln_known_snvs")) {
     bwa_tests::TempDir tmp{"ks_meth_retry"}; const std::string dir = tmp.path();

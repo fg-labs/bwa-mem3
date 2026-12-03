@@ -353,6 +353,22 @@ SaturatedRef &saturated_ref()
 
 TEST_SUITE_BEGIN("unit/aln_meth");
 
+TEST_CASE("aln_meth: the window-end prefetch stays inside the packed reference")
+{
+    namespace ba = bwa_aln;
+    // A 200-base ALT-window reference packs into (200 >> 2) + 1 = 51 bytes; a row over [150, 200)
+    // would prefetch byte 58 unclamped. The address must not pass the reference's last byte.
+    const int64_t l_pac = 200;
+    for (int64_t rb = 0; rb + 50 <= l_pac; ++rb) {
+        CAPTURE(rb);
+        const int64_t end = ba::aln_meth_prefetch_end(rb, 50, l_pac);
+        CHECK(end >= (rb + 50 - 1) >> 2); // still covers the window's last byte
+        CHECK(end <= (l_pac - 1) >> 2);
+    }
+    // Far from the end of a long reference it is the window's end byte plus the 8 a block word reads.
+    CHECK(ba::aln_meth_prefetch_end(1000, 150, 1000000) == ((1000 + 150) >> 2) + 8);
+}
+
 TEST_CASE("aln_meth: SAM parser retains sequence and base qualities")
 {
     std::istringstream in{
@@ -4255,7 +4271,7 @@ TEST_CASE("aln_meth: a cached interval checks the certificates every ALN_METH_CH
         o.pos = o.alignment.rb = 1000000 + 100 * i;
         result.occ.push_back(o);
     }
-    // Count, independently of resolve_window, the wrong-copy rows among the first ALN_METH_CHUNK
+    // Count, independently of resolve_located, the wrong-copy rows among the first ALN_METH_CHUNK
     // cached rows (in the cached verification order): the cached pass must stop exactly after the
     // first chunk, so it adds the chunk's count, which differs from both a check after every row
     // (which stops after the first row, adding at most 1) and a full pass (per_pass).
@@ -5871,7 +5887,19 @@ TEST_CASE("aln_meth: the CIGAR byte cap retains an incomplete placement and the 
         ba::aln_meth_hit(&slot, &longer, row, row + 1);
         ba::aln_meth_hit(&slot, &longer, row, row);
         core.state = ba::GAP_SLOT_PARKED;
+        const size_t windows_before = slot.windows.size();
+        const long wrong_before = results[0].n_wrong_copy, rescored_before = results[0].n_rescored;
         ba::aln_meth_flush_parked(&group);
+        // Exactly one row was scored after the cap bound, and it is the interval's first (row):
+        // its window, at the leading deletion's start (the reference base before 500), is the
+        // last one inserted. A later row of the same located group, or the group scored in another
+        // order, would add a window or a wrong-copy row, or leave another window last.
+        CHECK(slot.windows.size() - windows_before == 1);
+        CHECK(results[0].n_wrong_copy == wrong_before);
+        CHECK(results[0].n_rescored == rescored_before + 1);
+        REQUIRE(slot.windows.size() > 0);
+        CHECK(slot.windows.key.back().rb == (int64_t)mr.bns->anns[0].offset + 499);
+        CHECK(slot.windows.key.back().re == (int64_t)mr.bns->anns[0].offset + 550);
     }
     CHECK(results[0].flags == ba::ALN_METH_BIND_CIGAR);
     CHECK(slot.stop == ba::ALN_METH_STOP_CIGAR);

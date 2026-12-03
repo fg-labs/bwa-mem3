@@ -347,6 +347,30 @@ static GAP_HOT void gap_cpush(gap_cstack_t *stack, int i, bwtint_t k, bwtint_t l
 	gap_cstore(stack, score, &t);
 }
 
+// Prefetches the entry gap_cpop would return now (the top of the lowest non-empty bucket). Issued at
+// every Occ4 hand-off, before the expansion's children are pushed: that entry is the next pop
+// unless a child scores at or below it, and it was usually pushed long before, so it is no longer
+// in cache. Only the stack's bookkeeping (bucket and chunk pointers) is read; the entry itself is
+// prefetched, not loaded, and nothing is changed.
+//
+// x86-64 only. On x86-64 (Sapphire Rapids) the pop's load was the search's largest stall. On
+// Graviton4 (clang 19, hg38 --meth, -t 16) the hint cost 0.8% CPU, 2.6% more instructions with no
+// stall saved, so arm64 and other targets do not compile it.
+#if defined(__x86_64__) || defined(_M_X64)
+constexpr bool GAP_PREFETCH_POP = true;
+#else
+constexpr bool GAP_PREFETCH_POP = false;
+#endif
+template <class E>
+static inline void gap_prefetch_top(const gap_cstack_t *stack)
+{
+	if (!stack->n_entries) return;
+	const gap_bucket_t *q = stack->stacks + stack->best;
+	const E *t = ((const gap_chunk_of<E>*)q->top)->e + (q->top_n - 1);
+	__builtin_prefetch(t);
+	__builtin_prefetch((const char*)t + sizeof(E) - 1);
+}
+
 template <class E = gap_entry_t>
 static GAP_HOT void gap_cpop(gap_cstack_t *stack, E *e)
 {
@@ -808,6 +832,7 @@ static GAP_HOT int gap_job_step(gap_job_t *J, const bwt_t *bwt, typename P::ext_
 			J->pending = JOB_OCC4;
 			J->e = e; J->i = i; J->m = m; J->m_seed = m_seed; J->k = k; J->l = l;
 			bwt_prefetch_2occ(bwt, k, l);
+			if constexpr (P::meth && GAP_PREFETCH_POP) gap_prefetch_top<E>(stack); // the next pop's entry (x86-64)
 			return 0;
 		}
 

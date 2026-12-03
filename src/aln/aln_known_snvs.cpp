@@ -268,7 +268,7 @@ int ks_windows_build(const ks_sites_t *sites, const bntseq_t *bns, const uint8_t
 		}
 		out->mref->no_cut = 1;
 		out->bns = out->mref->bns;
-		// One site offset per window contig: resolve_window indexes it by the original contig rid (crid >> 1).
+		// One site offset per window contig: resolve_located indexes it by the original contig rid (crid >> 1).
 		if (out->bns->n_seqs == (int)out->win.size())
 			for (const ks_window_t &w : out->win) out->mref->window_site.push_back((int32_t)(w.site_pos - w.beg));
 	} else {
