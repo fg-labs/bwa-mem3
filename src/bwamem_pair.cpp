@@ -1378,6 +1378,8 @@ struct blind_rescue_prov_t {
     int score, te;        // the window's best score and its end (window coordinates)
 };
 static thread_local bool t_rescue_prov_on = false;
+static thread_local bool t_rescue_prov_reg_on = false;
+static thread_local std::vector<mem_alnreg_t> t_rescue_prov_reg[2];
 static thread_local std::vector<blind_rescue_prov_t> t_rescue_prov[2];
 
 // Preserve the integer MAPQ until after the near-pair correction, but bound
@@ -1827,6 +1829,8 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
                       "batched meth rescue partition missed %ld of %ld pairs "
                       "(a pair carried a hypothesis outside {OT,OB})",
                       (long)(pcnt - scored), (long)pcnt);
+        if (pcnt > 0 && getenv("BWAMEM3_ALT_PROJECT_TRACE") != NULL)
+            fprintf(stderr, "[alt-project-trace]\tmeth_rescue_batched_jobs=%ld\n", (long)pcnt);
         return 1;
     }
 
@@ -1895,6 +1899,69 @@ struct blind_reprice_ctx_t {
     const mem_meth_blind_pe_t *b;
 };
 
+// Read-only per-read inputs borrowed only during the projection shadow call.
+struct blind_prepared_query_t {
+    const std::vector<int> &pc, &pg;
+    const std::vector<uint8_t> &query;
+};
+
+/* Projection's column-max approximation, retaining one deterministic winning path
+ * per reference column. Start coordinates distinguish a rescued placement (including
+ * its prefixes) from another locus; lower-scoring paths hidden by a column winner
+ * are not enumerated, just as score2 does not enumerate them. Ties prefer the
+ * earliest query start, then reference start, then query end. */
+int mem_meth_project_rescue_csub(const mem_opt_t *opt, const mem_alnreg_t *placement,
+                                int l_query, const uint8_t *query, int l_ref, const uint8_t *ref,
+                                const int8_t *mat, int64_t wrb, int64_t l_pac,
+                                bool is_rev, int score, int te)
+{
+    xassert(l_query >= 0 && l_ref >= 0, "negative projection rescue window length");
+    struct cell_t { int score = 0, qb = 0, tb = 0; };
+    auto better = [](const cell_t &a, const cell_t &b) {
+        return a.score > b.score || (a.score == b.score &&
+               (a.qb < b.qb || (a.qb == b.qb && a.tb < b.tb)));
+    };
+    std::vector<cell_t> h((size_t)l_query + 1), e(h.size());
+    int amax = 0;
+    for (int k = 0; k < 25; ++k) amax = std::max(amax, (int)mat[k]);
+    if (amax <= 0) return placement->csub;
+    const int zone = (score + amax - 1) / amax;
+    int csub = placement->csub;
+    for (int i = 0; i < l_ref; ++i) {
+        cell_t diagonal, f, column;
+        int qe = 0;
+        for (int j = 1; j <= l_query; ++j) {
+            const cell_t old = h[j];
+            cell_t open = old; open.score -= opt->o_del + opt->e_del;
+            e[j].score -= opt->e_del;
+            if (better(open, e[j])) e[j] = open;
+            open = h[j - 1]; open.score -= opt->o_ins + opt->e_ins;
+            f.score -= opt->e_ins;
+            if (better(open, f)) f = open;
+            cell_t best = diagonal;
+            if (diagonal.score == 0) { best.qb = j - 1; best.tb = i; }
+            best.score += mat[ref[i] * 5 + query[j - 1]];
+            if (better(e[j], best)) best = e[j];
+            if (better(f, best)) best = f;
+            if (best.score <= 0) best = {};
+            h[j] = best;
+            diagonal = old;
+            if (better(best, column)) { column = best; qe = j; }
+        }
+        if (column.score <= 0 || column.score < opt->min_seed_len * opt->a
+            || (i >= te - zone && i <= te + zone))
+            continue;
+        mem_alnreg_t candidate = *placement;
+        candidate.qb = is_rev ? l_query - qe : column.qb;
+        candidate.qe = is_rev ? l_query - column.qb : qe;
+        candidate.rb = is_rev ? 2 * l_pac - (wrb + i + 1) : wrb + column.tb;
+        candidate.re = is_rev ? 2 * l_pac - (wrb + column.tb) : wrb + i + 1;
+        if (!mem_alt_same_locus(opt, placement, &candidate))
+            csub = std::max(csub, column.score);
+    }
+    return csub;
+}
+
 /* --meth-mapq conversion-blind: reprice the csub of a shadow region x of end `end` that mate rescue
  * added. Its csub is the rescue window's second-best score (ksw_align2's score2: the best column
  * maximum ending outside te +- ceil(score / max) of the window's best end te), under genomic
@@ -1910,27 +1977,29 @@ struct blind_reprice_ctx_t {
  * then overtake. Under --rescue-kmer the window is the K-mer band the genomic SW ran on, not the
  * whole rescue window: csub holds no competitor from outside the band, so counting one here would
  * cap a mate that kept a C, which reaches this shadow, and not its fully converted twin, which
- * has no region that can gain and so is never repriced. Done once per region; x->dedup_re_rank
- * indexes it. */
-static void mem_meth_blind_reprice(const blind_reprice_ctx_t *rp, int end, mem_alnreg_t *x)
+ * has no region that can gain and so is never repriced. Projection reprices every accepted copy
+ * eagerly with explicit provenance, first rescoring the rescue itself and then excluding
+ * same-locus column winners (including prefixes). This remains a column-max approximation,
+ * not a search over every distinct start. The ordinary route retains its lazy index adapter. */
+static void mem_meth_blind_reprice_prov(const mem_opt_t *opt, const bntseq_t *bns,
+                                        const uint8_t *pac, const bseq1_t *s,
+                                        const blind_rescue_prov_t *pv, mem_alnreg_t *x,
+                                        const blind_prepared_query_t *prepared = NULL)
 {
-    const mem_opt_t *opt = rp->opt;
-    const int k = x->dedup_re_rank;
-    std::vector<uint8_t> &done = t_blind_repriced[end];
-    if (k < 0 || (size_t)k >= done.size() || done[k]) return;
-    done[k] = 1;
-    const mem_alnreg_t *o = &rp->b->orig[end][k];
-    const blind_rescue_prov_t *pv = NULL;
-    for (const blind_rescue_prov_t &e : t_rescue_prov[end])
-        if (e.rid == o->rid && e.rb == o->rb && e.re == o->re && e.qb == o->qb && e.qe == o->qe) { pv = &e; break; }
-    if (pv == NULL) return;
-    const bseq1_t *s = &rp->s[end];
     const int l_ms = s->l_seq;
     // the mirror cell's read base as the window's matrix sees the oriented mate: C (hyp 1) or G;
     // on the forward read, its complement when the mate is reverse-complemented
     const int mb = pv->hyp ? 1 : 2, fb = pv->is_rev ? 3 - mb : mb;
     bool any_mirror = false;
-    for (int i = 0; i < l_ms && !any_mirror; ++i) any_mirror = nst_nt4_decode((unsigned char)s->meth_orig_seq[i], 4) == fb;
+    if (prepared) {
+        xassert(l_ms >= 0 && prepared->query.size() == (size_t) l_ms
+                && prepared->pc.size() == prepared->query.size() + 1
+                && prepared->pg.size() == prepared->pc.size(),
+                "rescue repricing requires prepared original-read arrays");
+        any_mirror = (fb == 1 ? prepared->pc : prepared->pg).back() != 0;
+    } else {
+        for (int i = 0; i < l_ms && !any_mirror; ++i) any_mirror = nst_nt4_decode((unsigned char)s->meth_orig_seq[i], 4) == fb;
+    }
     if (!any_mirror) return;
     const int minsc = opt->min_seed_len * opt->a;
     int m = 5;
@@ -1947,14 +2016,24 @@ static void mem_meth_blind_reprice(const blind_reprice_ctx_t *rp, int end, mem_a
     if (wl <= 0) return;
     ref.resize((size_t)wl);
     int64_t got = 0;
-    bns_get_seq_into(rp->bns->l_pac, rp->pac, pv->wrb, pv->wre, ref.data(), &got);
+    bns_get_seq_into(bns->l_pac, pac, pv->wrb, pv->wre, ref.data(), &got);
     if (got != wl) return;
-    fwd.resize((size_t)l_ms);
+    const uint8_t *forward = NULL;
+    if (prepared) forward = prepared->query.data();
+    else {
+        fwd.resize((size_t)l_ms);
+        for (int i = 0; i < l_ms; ++i) fwd[i] = nst_nt4_decode((unsigned char)s->meth_orig_seq[i], 4);
+        forward = fwd.data();
+    }
     qry.resize((size_t)l_ms);
-    for (int i = 0; i < l_ms; ++i) fwd[i] = nst_nt4_decode((unsigned char)s->meth_orig_seq[i], 4);
-    matesw_orient(fwd.data(), l_ms, pv->is_rev, qry.data());
+    matesw_orient(forward, l_ms, pv->is_rev, qry.data());
     const int u8_shift = matesw_u8_shift_for(opt, opt->mat), u8_qmax = matesw_u8_qmax_for(opt, opt->mat);
     const int xtra = KSW_XSUBO | (matesw_use_u8(l_ms, u8_qmax, u8_shift) ? KSW_XBYTE : 0) | minsc;
+    if (prepared) {
+        x->csub = mem_meth_project_rescue_csub(opt, x, l_ms, qry.data(), (int)wl, ref.data(), mf,
+                                               pv->wrb, bns->l_pac, pv->is_rev, pv->score, pv->te);
+        return;
+    }
     const kswr_t r = ksw_align2(l_ms, qry.data(), (int)wl, ref.data(), 5, mf, opt->o_del, opt->e_del,
                                 opt->o_ins, opt->e_ins, xtra, 0);
     const int zw = (pv->score + amax - 1) / amax;
@@ -1963,6 +2042,23 @@ static void mem_meth_blind_reprice(const blind_reprice_ctx_t *rp, int end, mem_a
     if (r.score > 0 && outside(r.te)) csub = std::max(csub, r.score);
     else if (r.score2 > 0 && outside(r.te2)) csub = std::max(csub, r.score2);
     x->csub = csub;
+}
+
+// Original-index/coordinate lookup is retained only for the nonprojection route.
+static void mem_meth_blind_reprice(const blind_reprice_ctx_t *rp, int end, mem_alnreg_t *x)
+{
+    const mem_opt_t *opt = rp->opt;
+    const int k = x->dedup_re_rank;
+    std::vector<uint8_t> &done = t_blind_repriced[end];
+    if (k < 0 || (size_t)k >= done.size() || done[k]) return;
+    done[k] = 1;
+    const mem_alnreg_t *o = &rp->b->orig[end][k];
+    const blind_rescue_prov_t *pv = NULL;
+    for (const blind_rescue_prov_t &e : t_rescue_prov[end])
+        if (e.rid == o->rid && e.rb == o->rb && e.re == o->re && e.qb == o->qb && e.qe == o->qe) { pv = &e; break; }
+    if (pv == NULL) return;
+    const bseq1_t *s = &rp->s[end];
+    mem_meth_blind_reprice_prov(opt, rp->bns, rp->pac, s, pv, x);
 }
 
 /* --meth-mapq conversion-blind's shadow, in two steps around the real decision.
@@ -1978,7 +2074,7 @@ static void mem_meth_blind_reprice(const blind_reprice_ctx_t *rp, int end, mem_a
 static int mem_meth_blind_pe_prepare(const mem_opt_t *opt, const bntseq_t *bns, const bseq1_t s[2],
                                      const mem_alnreg_v a[2], mem_meth_blind_pe_t *b)
 {
-    b->on = b->paired = 0;
+    b->on = b->paired = b->placement_matching = 0;
     if (!meth_mapq_conversion_blind(opt) || s[0].meth_orig_seq == NULL || s[1].meth_orig_seq == NULL
         || !meth_mapq_blind_len(opt, s[0].l_seq < s[1].l_seq ? s[0].l_seq : s[1].l_seq))
         return 0;
@@ -1997,8 +2093,11 @@ static int mem_meth_blind_pe_prepare(const mem_opt_t *opt, const bntseq_t *bns, 
     }
     if (!any) return 0;
     for (int i = 0; i < 2; ++i) {
-        t_blind_regs[i].assign(a[i].a, a[i].a + a[i].n);
-        t_blind_orig[i].assign(a[i].a, a[i].a + a[i].n);
+        t_blind_regs[i].clear(); t_blind_orig[i].clear();
+        if (a[i].n) {
+            t_blind_regs[i].assign(a[i].a, a[i].a + a[i].n);
+            t_blind_orig[i].assign(a[i].a, a[i].a + a[i].n);
+        }
         for (size_t k = 0; k < a[i].n; ++k) {
             t_blind_regs[i][k].sub_n = 0;               // mem_mark_primary_se counts it up from 0
             t_blind_regs[i][k].dedup_re_rank = (int)k; // its region in b->orig[i]
@@ -2032,13 +2131,88 @@ static void mem_meth_blind_pe_run(const mem_opt_t *opt, const bntseq_t *bns, con
     b->on = 1;
 }
 
+/* Build both ends from source-space entries, then append accepted real rescues
+ * unprojected. No real anchors, insert model or discovery work is replayed. */
+static void mem_meth_project_pe_run(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                                     const mem_pestat_t pes[4], uint64_t id, bseq1_t s[2],
+                                     const mem_alnreg_v sources[2],
+                                     const std::vector<mem_alnreg_t> entry[2],
+                                     const int entry_capped_w[2], mem_meth_blind_pe_t *b)
+{
+    for (int end = 0; end < 2; ++end) {
+        auto &shadow = t_blind_regs[end];
+        int capped_w = entry_capped_w[end];
+        std::vector<int> pc, pg;
+        mem_meth_blind_prefix(s[end].meth_orig_seq, s[end].l_seq, &pc, &pg, &t_blind_query[end]);
+        const blind_prepared_query_t prepared{pc, pg, t_blind_query[end]};
+        if (sources[end].a) {
+            mem_meth_project_regions_prepared(opt, bns, pac, s[end].l_seq, &sources[end],
+                                              pc, pg, t_blind_query[end], &shadow);
+            capped_w = sources[end].capped_w;
+        } else {
+            shadow = entry[end];
+            for (auto &r : shadow)
+                if (mem_meth_blind_bound(opt, bns, pc, pg, &r) > 0)
+                    mem_meth_blind_rescore(opt, bns, pac, s[end].l_seq, t_blind_query[end].data(), &r);
+        }
+        // Every accepted real rescue is already on its final coordinate path.
+        // Reprice with its OWN window before dedup can destroy that identity.
+        xassert(t_rescue_prov_reg[end].size() == t_rescue_prov[end].size(),
+                "projection rescue copy/provenance mismatch");
+        for (size_t k = 0; k < t_rescue_prov_reg[end].size(); ++k) {
+            mem_alnreg_t r = t_rescue_prov_reg[end][k];
+            if (mem_meth_blind_bound(opt, bns, pc, pg, &r) > 0)
+                mem_meth_blind_rescore(opt, bns, pac, s[end].l_seq, t_blind_query[end].data(), &r);
+            mem_meth_blind_reprice_prov(opt, bns, pac, &s[end], &t_rescue_prov[end][k], &r, &prepared);
+            shadow.push_back(r); // never project a rescue a second time
+        }
+        for (auto &r : shadow) r.sub_n = 0;
+        shadow.resize(mem_sort_dedup_patch(opt, NULL, NULL, NULL, (int)shadow.size(), shadow.data()));
+        b->a[end] = {shadow.size(), shadow.size(), shadow.data(), capped_w};
+    }
+    int shadow_flag;
+    b->paired = mem_pair_decide(opt, bns, pac, pes, id, s, b->a, b->n_pri,
+                                     b->z, b->q, &shadow_flag, 0);
+    b->placement_matching = b->on = 1;
+}
+
 /* The cap for an end emitted at region L: 255 when the shadow did not run; when it paired (and
  * pair is set), its MAPQ for that end if it chose the same region, else 0; otherwise that region's
- * single-end MAPQ in the shadow (0 when it is not primary there; 255 if absent). */
-static int mem_meth_blind_pe_cap(const mem_opt_t *opt, const mem_meth_blind_pe_t *b, int end,
-                                 const mem_alnreg_t *L, bool pair = true)
+ * single-end MAPQ in the shadow. Projection uses shared locus matching and caps absent or
+ * secondary-only placements at 0; only the original-index route keeps its absent=255 policy. */
+static int meth_blind_pe_cap(const mem_opt_t *opt, const mem_meth_blind_pe_t *b, int end,
+                             const mem_alnreg_t *L, bool pair, uint8_t *placement_matched = NULL)
 {
+    if (placement_matched) *placement_matched = 0;
     if (b == NULL || !b->on) return 255;
+    if (b->placement_matching) {
+        if (pair && b->paired) {
+            const bool matched = mem_alt_same_locus(opt, L, &b->a[end].a[b->z[end]]) != 0;
+            if (placement_matched) *placement_matched = matched;
+            return matched ? b->q[end] : 0;
+        }
+        int cap = 60;
+        bool matched = false;
+        for (size_t k = 0; k < b->a[end].n; ++k) {
+            const mem_alnreg_t *x = &b->a[end].a[k];
+            if (x->secondary >= 0 || !mem_reg2sam_emits_region(opt, &b->a[end], (int)k)
+                || (b->paired && x->is_alt
+                    && (int)k != mem_pe_alt_slot(opt, &b->a[end], b->n_pri[end]))
+                || !mem_alt_same_locus(opt, L, x)) continue;
+            matched = true;
+            /* An unpaired shadow writes each end as the SE emitter does, lowering a supplementary
+             * record's MAPQ; a paired one writes its ALT record at its single-end MAPQ, zeroed
+             * under --supp-rep-hard-cap once its chain is repetitive. */
+            int q;
+            if (!b->paired) q = mem_meth_project_emitted_mapq(opt, &b->a[end], (int)k);
+            else if ((int)k != b->z[end] && opt->supp_rep_hard_cap > 0
+                     && x->chain_n_hits >= opt->supp_rep_hard_cap) q = 0;
+            else q = mem_approx_mapq_se(opt, x);
+            cap = std::min(cap, q);
+        }
+        if (placement_matched) *placement_matched = matched;
+        return matched ? cap : 0;
+    }
     auto same = [L, b, end](const mem_alnreg_t *s) {
         const mem_alnreg_t *x = &b->orig[end][s->dedup_re_rank]; // where the real decision has it
         return x->rid == L->rid && x->rb == L->rb && x->re == L->re && x->qb == L->qb && x->qe == L->qe;
@@ -2049,6 +2223,12 @@ static int mem_meth_blind_pe_cap(const mem_opt_t *opt, const mem_meth_blind_pe_t
         if (same(x)) return x->secondary < 0 ? mem_approx_mapq_se(opt, x) : 0;
     }
     return 255;
+}
+
+int mem_meth_blind_pe_cap(const mem_opt_t *opt, const mem_meth_blind_pe_t *b, int end,
+                          const mem_alnreg_t *real, bool pair)
+{
+    return meth_blind_pe_cap(opt, b, end, real, pair);
 }
 
 /* The pairing decision on an end pair's regions after mate rescue: mem_mark_primary_se, PRIMARY5,
@@ -2177,16 +2357,42 @@ static int mem_pair_decide(const mem_opt_t *opt, const bntseq_t *bns, const uint
     return 1;
 }
 
+/* --alt-project under --meth-mapq conversion-blind: what the rescue half (mem_pe_rescue_apply)
+ * hands the pairing half (mem_pe_pair_finish) for the paired source shadow
+ * (mem_meth_project_pe_run): whether this pair runs it, and each end's entry capped weight. An
+ * ALT-free end's entry regions are kept in t_project_entry. */
+struct mem_meth_project_pe_ctx_t {
+    bool projection = false;
+    int capped_w[2] = {0, 0};
+};
+static thread_local std::vector<mem_alnreg_t> t_project_entry[2];
+
 /* The rescue half of mem_sam_pe_batch_post and mem_pair_resolve_batch_post: mate rescue over the batched kswv results into
  * a[] (and its dedup). Returns the mate-rescue hit count. With blind (--meth-mapq
- * conversion-blind), mem_matesw_batch_post also records each rescued region's provenance. */
+ * conversion-blind), mem_matesw_batch_post also records each rescued region's provenance; with
+ * sources (adjacent preprojection snapshots, parallel to a[2]) it also fills pctx and captures
+ * each accepted rescue region for the paired source shadow. */
 static int mem_pe_rescue_apply(const mem_opt_t *opt, const bntseq_t *bns,
                                const uint8_t *pac, const mem_pestat_t pes[4],
                                uint64_t id, bseq1_t s[2], mem_alnreg_v a[2],
                                kswr_t **myaln, mem_cache *mmc, int32_t &gcnt, int tid,
-                               const mem_meth_blind_pe_t *blind)
+                               mem_meth_blind_pe_t *blind, const mem_alnreg_v *sources,
+                               mem_meth_project_pe_ctx_t *pctx)
 {
     (void)id;
+    const bool eligible = meth_mapq_conversion_blind(opt)
+        && meth_mapq_blind_len(opt, std::min(s[0].l_seq, s[1].l_seq));
+    const bool snapshotted = meth_mapq_conversion_blind(opt) && sources && (sources[0].a || sources[1].a);
+    const bool projection = eligible && snapshotted;
+    xassert(!projection || (blind && s[0].meth_orig_seq && s[1].meth_orig_seq),
+            "projection pair requires a consumed shadow state and original reads");
+    if (blind) *blind = {};
+    if (eligible && opt->alt_lift)
+        for (int end = 0; end < 2; ++end)
+            if (sources == NULL || sources[end].a == NULL)
+                for (size_t k = 0; k < a[end].n; ++k)
+                    xassert(a[end].a[k].alt_bw == 0 && !a[end].a[k].is_alt,
+                            "eligible ALT pair is missing its source snapshot");
     #if MATE_SORT
     extern void sort_alnreg_re(int n, mem_alnreg_t* a);
     extern void sort_alnreg_score(int n, mem_alnreg_t* a);
@@ -2199,9 +2405,20 @@ static int mem_pe_rescue_apply(const mem_opt_t *opt, const bntseq_t *bns,
 
     int n = 0, i, j;
 
+    // An ALT-free end still needs SOURCE repricing, before real rescue can dedup it.
+    pctx->projection = projection;
+    for (int end = 0; end < 2; ++end) {
+        pctx->capped_w[end] = a[end].capped_w;
+        t_project_entry[end].clear();
+        if (projection && !sources[end].a && a[end].n)
+            t_project_entry[end].assign(a[end].a, a[end].a + a[end].n);
+    }
+
     // --meth-mapq conversion-blind: record where rescued regions came from (mem_meth_blind_reprice)
     t_rescue_prov[0].clear(), t_rescue_prov[1].clear();
-    t_rescue_prov_on = blind != NULL && opt->meth_mode
+    t_rescue_prov_reg[0].clear(), t_rescue_prov_reg[1].clear();
+    t_rescue_prov_reg_on = projection;
+    t_rescue_prov_on = blind != NULL && meth_mapq_conversion_blind(opt)
                        && meth_mapq_blind_len(opt, s[0].l_seq < s[1].l_seq ? s[0].l_seq : s[1].l_seq);
 
     if (!(opt->flag & MEM_F_NO_RESCUE)) { // then perform SW for the best alignment
@@ -2325,7 +2542,8 @@ static int mem_pe_rescue_apply(const mem_opt_t *opt, const bntseq_t *bns,
         }
         #endif
     }
-    t_rescue_prov_on = false; // mem_matesw_batch_post records only for this pair's rescue
+    t_rescue_prov_on = t_rescue_prov_reg_on = false; // capture only during this pair's real rescue
+    if (snapshotted) mem_meth_project_record_rescues(t_rescue_prov_reg[0].size() + t_rescue_prov_reg[1].size());
 
     return n;
 }
@@ -2338,10 +2556,12 @@ static void mem_pe_pair_finish(const mem_opt_t *opt, const bntseq_t *bns,
                                const uint8_t *pac, const mem_pestat_t pes[4],
                                uint64_t id, bseq1_t s[2], mem_alnreg_v a[2],
                                int n_pri[2], int z[2], int q_se[2],
-                               int *extra_flag_out, int *paired_out, mem_meth_blind_pe_t *blind)
+                               int *extra_flag_out, int *paired_out, mem_meth_blind_pe_t *blind,
+                               const mem_alnreg_v *sources, const mem_meth_project_pe_ctx_t *pctx)
 {
     extern int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a);
     int i, j, extra_flag = 1;
+    const bool projection = pctx && pctx->projection;
 
     *paired_out = 0;
     *extra_flag_out = extra_flag;
@@ -2349,7 +2569,7 @@ static void mem_pe_pair_finish(const mem_opt_t *opt, const bntseq_t *bns,
      * sorts them), when a region could gain from a free mirror cell, for the same decision on them
      * rescored (mem_meth_blind_pe_run), which runs only when a record the real decision would emit
      * has a MAPQ above 0 to cap. */
-    const int prepared = blind ? mem_meth_blind_pe_prepare(opt, bns, s, a, blind) : 0;
+    const int prepared = projection ? 1 : blind ? mem_meth_blind_pe_prepare(opt, bns, s, a, blind) : 0;
     const int paired = mem_pair_decide(opt, bns, pac, pes, id, s, a, n_pri, z, q_se, &extra_flag, 1);
     if (prepared) {
         bool any_mapq = false;
@@ -2364,7 +2584,9 @@ static void mem_pe_pair_finish(const mem_opt_t *opt, const bntseq_t *bns,
                     any_mapq = a[i].a[j].secondary < 0 && mem_approx_mapq_se(opt, &a[i].a[j]) > 0;
             }
         }
-        if (any_mapq) mem_meth_blind_pe_run(opt, bns, pac, pes, id, s, blind);
+        if (any_mapq && projection) {
+            mem_meth_project_pe_run(opt, bns, pac, pes, id, s, sources, t_project_entry, pctx->capped_w, blind);
+        } else if (any_mapq) mem_meth_blind_pe_run(opt, bns, pac, pes, id, s, blind);
     }
     if (!paired) {
         *extra_flag_out = extra_flag;
@@ -2424,17 +2646,20 @@ int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                                 uint64_t id, bseq1_t s[2], mem_alnreg_v a[2],
                                 kswr_t **myaln, mem_cache *mmc, int32_t &gcnt, int tid,
                                 int n_pri[2], int z[2], int q_se[2],
-                                int *extra_flag_out, int *paired_out, mem_meth_blind_pe_t *blind)
+                                int *extra_flag_out, int *paired_out, mem_meth_blind_pe_t *blind,
+                                const mem_alnreg_v *sources)
 {
     if (blind) blind->on = 0;
-    int n = mem_pe_rescue_apply(opt, bns, pac, pes, id, s, a, myaln, mmc, gcnt, tid, blind);
+    mem_meth_project_pe_ctx_t pctx;
+    int n = mem_pe_rescue_apply(opt, bns, pac, pes, id, s, a, myaln, mmc, gcnt, tid, blind, sources, &pctx);
     /* A pending csub would read as -1 in the pairing half's MAPQ and XS, and nothing here redoes
      * the pair once score2 is known (mem_sam_pe_batch_post's lazy emit does). Unreachable unless
      * the caller began a lazy chunk (mem_pe_lazy_begin) and then called this. */
     xassert(!mem_pe_has_pending(a),
             "mem_pair_resolve_batch_post: a rescued region's score2 is pending, and this entry has "
             "no lazy emit (call it outside mem_pe_lazy_begin / mem_pe_lazy_flush)");
-    mem_pe_pair_finish(opt, bns, pac, pes, id, s, a, n_pri, z, q_se, extra_flag_out, paired_out, blind);
+    mem_pe_pair_finish(opt, bns, pac, pes, id, s, a, n_pri, z, q_se, extra_flag_out, paired_out, blind,
+                       sources, &pctx);
     return n;
 }
 
@@ -2475,27 +2700,35 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
         for (i = 0; i < 2; ++i) {
             h[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, &a[i].a[z[i]],
                                s[i].meth_orig_seq, 1, NULL, NULL, NULL, q_se[i]);
+            uint8_t matched = 0;
+            const int unc = (int)h[i].mapq;
             if (blind) { // --meth-mapq conversion-blind
-                const int cap = mem_meth_blind_pe_cap(opt, blind, i, &a[i].a[z[i]]);
+                const int cap = meth_blind_pe_cap(opt, blind, i, &a[i].a[z[i]], true, &matched);
                 if ((int)h[i].mapq > cap) { h[i].yq1 = (uint8_t)(h[i].mapq + 1); h[i].mapq = (uint32_t)cap; }
             }
 
             h[i].flag |= 0x40<<i | extra_flag;
+            if (blind && blind->on && blind->placement_matching)
+                mem_meth_project_record_emission(h[i].flag, unc, matched != 0);
             h[i].XA = XA[i]? XA[i][z[i]] : 0;
             h[i].HN = HN[i]? HN[i][z[i]] : -1;
             aa[i][n_aa[i]++] = h[i];
             if (alt[i] >= 0) { // the read has an emitted ALT hit
                 mem_alnreg_t *p = &a[i].a[alt[i]];
                 g[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, p, s[i].meth_orig_seq);
+                uint8_t alt_matched = 0;
+                int alt_unc = (int)g[i].mapq;
                 if (blind) { // --meth-mapq conversion-blind: the ALT hit at its shadow single-end MAPQ
-                    const int cap = mem_meth_blind_pe_cap(opt, blind, i, p, false);
+                    const int cap = meth_blind_pe_cap(opt, blind, i, p, false, &alt_matched);
                     if ((int)g[i].mapq > cap) { g[i].yq1 = (uint8_t)(g[i].mapq + 1); g[i].mapq = (uint32_t)cap; }
                 }
                 g[i].flag |= 0x800 | 0x40<<i | extra_flag;
                 g[i].XA = XA[i]? XA[i][alt[i]] : 0;
                 g[i].HN = HN[i]? HN[i][alt[i]] : -1;
                 if (opt->supp_rep_hard_cap > 0 && p->chain_n_hits >= opt->supp_rep_hard_cap)
-                    g[i].mapq = 0, g[i].yq1 = 0; // fg-labs: force repetitive-supp MAPQ to 0 (with or without the cap)
+                    g[i].mapq = 0, g[i].yq1 = 0, alt_unc = 0; // fg-labs: force repetitive-supp MAPQ to 0 (with or without the cap)
+                if (blind && blind->on && blind->placement_matching)
+                    mem_meth_project_record_emission(g[i].flag, alt_unc, alt_matched != 0);
                 aa[i][n_aa[i]++] = g[i];
             }
         }
@@ -2564,22 +2797,29 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
     /* --meth-mapq conversion-blind: each primary region's cap, and the mates as each record's
      * MQ:i sees them (h[] itself stays the unmodified anchor). */
     static thread_local std::vector<int> pcap[2];
+    static thread_local std::vector<uint8_t> pmatch[2];
     const int *caps[2] = { NULL, NULL };
+    const uint8_t *matches[2] = { NULL, NULL };
     mem_aln_t mate[2] = { h[0], h[1] };
     if (blind && blind->on)
         for (i = 0; i < 2; ++i) {
             pcap[i].assign(a[i].n, 255);
+            if (blind->placement_matching) {
+                pmatch[i].assign(a[i].n, 0);
+                matches[i] = pmatch[i].data();
+            }
             for (j = 0; j < (int)a[i].n; ++j)
                 // an ALT record takes its single-end cap, as on the paired path
                 if (a[i].a[j].secondary < 0)
-                    pcap[i][j] = mem_meth_blind_pe_cap(opt, blind, i, &a[i].a[j], !a[i].a[j].is_alt);
+                    pcap[i][j] = meth_blind_pe_cap(opt, blind, i, &a[i].a[j], !a[i].a[j].is_alt,
+                                                   matches[i] ? &pmatch[i][j] : NULL);
             caps[i] = pcap[i].data();
             if (which[i] >= 0 && (int)mate[i].mapq > pcap[i][which[i]]) mate[i].mapq = (uint32_t)pcap[i][which[i]];
         }
     mem_reg2sam_anchored(opt, bns, pac, &s[0], &a[0], 0x41|extra_flag, &mate[1], which[0], &h[0],
-                         oa ? &oa[0] : NULL, caps[0]);
+                         oa ? &oa[0] : NULL, caps[0], matches[0]);
     mem_reg2sam_anchored(opt, bns, pac, &s[1], &a[1], 0x81|extra_flag, &mate[0], which[1], &h[1],
-                         oa ? &oa[1] : NULL, caps[1]);
+                         oa ? &oa[1] : NULL, caps[1], matches[1]);
     if (strcmp(s[0].name, s[1].name) != 0)
         err_fatal(__func__, "paired reads have different names: \"%s\", \"%s\"\n",
                   s[0].name, s[1].name);
@@ -2712,7 +2952,7 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           uint64_t id, bseq1_t s[2], mem_alnreg_v a[2],
                           kswr_t **myaln, mem_cache *mmc,
                           int32_t &gcnt, int tid, const mem_alnreg_t *oa,
-                          mem_pe_lazy_t *lazy)
+                          mem_pe_lazy_t *lazy, const mem_alnreg_v *sources)
 {
     int z[2], n_pri[2], q_se[2], extra_flag, paired;
     /* Resolve half -- mate rescue (mem_pe_rescue_apply) then the pairing decision
@@ -2725,7 +2965,9 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     mem_meth_blind_pe_t blind_state;
     mem_meth_blind_pe_t *blind = meth_mapq_conversion_blind(opt) ? &blind_state : NULL;
     if (blind) blind->on = 0;
-    const int n = mem_pe_rescue_apply(opt, bns, pac, pes, id, s, a, myaln, mmc, gcnt, tid, blind);
+    mem_meth_project_pe_ctx_t pctx;
+    const int n = mem_pe_rescue_apply(opt, bns, pac, pes, id, s, a, myaln, mmc, gcnt, tid, blind, sources,
+                                      &pctx);
     /* A rescued region may hold a pending score2 (csub <= -2). Keep the regions as they are now:
      * if the emit below reads one, its records are dropped and the pair is redone from here at
      * the end of the chunk (mem_pe_lazy_flush), when the value is known. Which regions pairing
@@ -2738,6 +2980,9 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     xassert(!deferable || lazy != NULL,
             "mem_sam_pe_batch_post: a rescued region's score2 is pending, and no lazy emit was "
             "passed (pass the mem_pe_lazy_begin object)");
+    /* The redo (mem_pe_lazy_flush) keeps no source snapshots: --meth, the only mode with them,
+     * keeps lazy score2 off (mem_pe_lazy_on). */
+    xassert(!deferable || !pctx.projection, "mem_sam_pe_batch_post: a projection pair cannot be deferred");
     size_t noted0 = 0;
     const long demoted0 = mem_alt_primary_demoted_thread();
     const uint64_t tsn = (deferable && g_rescue_prune_stats.on) ? rescue_now_ns() : 0;
@@ -2750,7 +2995,8 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     }
     const uint64_t tpf = (deferable && g_rescue_prune_stats.on) ? rescue_now_ns() : 0;
     if (tpf) t_rescue_prune_stats.ns_lazy_snap += tpf - tsn;
-    mem_pe_pair_finish(opt, bns, pac, pes, id, s, a, n_pri, z, q_se, &extra_flag, &paired, blind);
+    mem_pe_pair_finish(opt, bns, pac, pes, id, s, a, n_pri, z, q_se, &extra_flag, &paired, blind,
+                       sources, &pctx);
     mem_pe_emit(opt, bns, pac, pes, s, a, n_pri, z, q_se, extra_flag, paired, oa, blind);
     if (deferable) {
         if (lazy->noted.size() > noted0) {
@@ -2967,7 +3213,8 @@ void mem_pe_lazy_flush(mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *
             int z[2], n_pri[2], q_se[2], extra_flag, paired;
             mem_pe_discard_records(&e.s[0]);
             mem_pe_discard_records(&e.s[1]);
-            mem_pe_pair_finish(opt, bns, pac, pes, e.id, e.s, w, n_pri, z, q_se, &extra_flag, &paired, NULL);
+            mem_pe_pair_finish(opt, bns, pac, pes, e.id, e.s, w, n_pri, z, q_se, &extra_flag, &paired, NULL,
+                               NULL, NULL);
             mem_pe_emit(opt, bns, pac, pes, e.s, w, n_pri, z, q_se, extra_flag, paired, e.oa, NULL);
             free(w[0].a);
             free(w[1].a);
@@ -3854,6 +4101,8 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                     if (g_rescue_prune_stats.on) t_rescue_prune_stats.lazy_pending++;
                 } else b.csub = aln.score2;
                 b.secondary = -1;
+                b.seedcov = (b.re - b.rb < b.qe - b.qb? b.re - b.rb : b.qe - b.qb) >> 1;
+                b.chain_n_hits = 1; // mate-rescue has no SMEM evidence; treat as unique anchor
                 if (t_rescue_prov_on && meth_won_hyp >= 0 && mate_meth_ot >= 0) {
                     /* The window the shadow re-aligns: under --rescue-kmer the part the SW ran on
                      * (its K-mer band when the anchor scan narrowed it; pruning does not run then,
@@ -3865,9 +4114,8 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                     t_rescue_prov[mate_meth_ot ^ 1].push_back({ pwb, pwe, b.rb, b.re, b.qb, b.qe, b.rid, is_rev,
                                                                  meth_won_hyp, aln.score,
                                                                  aln.te + (int)(rb - pwb) });
+                    if (t_rescue_prov_reg_on) t_rescue_prov_reg[mate_meth_ot ^ 1].push_back(b);
                 }
-                b.seedcov = (b.re - b.rb < b.qe - b.qb? b.re - b.rb : b.qe - b.qb) >> 1;
-                b.chain_n_hits = 1; // mate-rescue has no SMEM evidence; treat as unique anchor
 
                 #if !MATE_SORT
                 {

@@ -205,6 +205,12 @@ extern "C" {
 	 * `out` could not be grown. */
 	int bwa_build_sam_hdr(kstring_t *out, const bntseq_t *bns, const char *idx_hdr_lines,
 	                      const char *hdr_line, const char *pg, const compat_target_t *compat);
+	/* Allocated copy without SQ naming an is_alt contig of bns. Keeps all
+	 * other records, including non-ALT AH tags, verbatim. Adds counts to
+	 * n_dropped/n_ah_kept. Caller initializes counters/failed to zero and
+	 * frees result. NULL input returns NULL; OOM sets *failed, returns NULL. */
+	char *bwa_drop_alt_sq(const char *lines, const bntseq_t *bns,
+	                      int *n_dropped, int *n_ah_kept, int *failed);
 	/* Append the generated @SQ record for `ann` (SN, LN, and AH:* when the
 	 * contig is ALT) to `out`, without a trailing newline. The single
 	 * definition shared by the SAM-text, --bam and --meth writers. Returns 0,

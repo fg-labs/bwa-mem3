@@ -5033,7 +5033,7 @@ int mem_kernel2_core(FMI_search *fmi,
                      int tid,
                      const bntseq_t *meth_orig_bns,
                      const uint8_t  *meth_orig_pac,
-                     mem_alnreg_t *alt_oa)
+                     mem_alnreg_t *alt_oa, mem_alnreg_v *alt_src)
 {
     int i;
     /* D3 (--meth, PR-3): extension/dedup must run in ORIGINAL coords. ref_string
@@ -5161,6 +5161,10 @@ int mem_kernel2_core(FMI_search *fmi,
             mem_alnreg_t *p = &regs[l].a[i];
             if (p->rid >= 0 && aln_bns->anns[p->rid].is_alt)
                 p->is_alt = 1;
+        }
+        if (opt->alt_lift && meth_mapq_conversion_blind(opt)) {
+            xassert(alt_src != NULL, "projection/blind requires ALT source slots");
+            mem_meth_project_capture(&regs[l], &alt_src[l]);
         }
         /* --alt-project: lift ALT regions onto the primary assembly now, before
          * primary marking and pairing (and before the shrink below, since the
@@ -5315,7 +5319,8 @@ static void worker_aln(void *data, int seq_id, int batch_size, int tid)
                      mem_aln_ref_string(w),
                      tid,
                      w->meth_orig_bns, w->meth_orig_pac,
-                     w->alt_oa ? w->alt_oa + seq_id : NULL);
+                     w->alt_oa ? w->alt_oa + seq_id : NULL,
+                     w->alt_src ? w->alt_src + seq_id : NULL);
     printf_(VER, "11. Done mem_kernel2_core....\n");
 
 }
@@ -5827,10 +5832,15 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
                               gcnt,
                               tid,
                               w->alt_oa ? &w->alt_oa[i] : NULL,
-                              lazy);
+                              lazy,
+                              w->alt_src ? &w->alt_src[i] : NULL);
 
         free(w->regs[i].a);
         free(w->regs[i+1].a);
+        if (w->alt_src) {
+            mem_meth_project_release(&w->alt_src[i]);
+            mem_meth_project_release(&w->alt_src[i+1]);
+        }
     }
     //tprof[SAM3][tid] += __rdtsc() - tim;
     if (lazy)
@@ -5874,8 +5884,10 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
             mem_seed_capped_sub(&w->regs[i], w->opt->a);  /* --extend-csub (no-op when off) */
             /* D3 (--meth): emit in ORIGINAL coords/alphabet via mem_aln_bns/pac. */
             mem_reg2sam(w->opt, mem_aln_bns(w), mem_aln_pac(w), &w->seqs[i],
-                        &w->regs[i], 0, 0, w->alt_oa ? &w->alt_oa[i] : NULL, mark_id);
+                        &w->regs[i], 0, 0, w->alt_oa ? &w->alt_oa[i] : NULL, mark_id,
+                        w->alt_src ? &w->alt_src[i] : NULL);
             free(w->regs[i].a);
+            if (w->alt_src) mem_meth_project_release(&w->alt_src[i]);
         }
     }
 }
@@ -6033,6 +6045,7 @@ void mem_align_cohort_slice(mem_opt_t *opt,
     mem_pestat_t pes[4];
     mem_alnreg_v *saved_regs = w.regs;
     mem_alnreg_t *saved_alt_oa = w.alt_oa;
+    mem_alnreg_v *saved_alt_src = w.alt_src;
     int64_t       saved_np   = w.n_processed;
 
     w.opt = opt;
@@ -6041,6 +6054,7 @@ void mem_align_cohort_slice(mem_opt_t *opt,
     /* --alt-project primary: the OA:Z side array is parallel to the cohort's
      * regs, so the slice's part of it starts at the same offset. */
     if (w.alt_oa) w.alt_oa = saved_alt_oa + (regs - saved_regs);
+    if (w.alt_src) w.alt_src = saved_alt_src + (regs - saved_regs);
     w.n_processed = n_processed;
     /* [dedup-reads] the cohort-slice align path is not memoized in this version
      * (a DUP's representative can live in another slice, so the copy pass would
@@ -6079,6 +6093,7 @@ void mem_align_cohort_slice(mem_opt_t *opt,
     w.seqs = saved_seqs;
     w.regs = saved_regs;
     w.alt_oa = saved_alt_oa;
+    w.alt_src = saved_alt_src;
     w.n_processed = saved_np;
 }
 
@@ -6713,18 +6728,39 @@ void mem_aln_oa_string(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t 
 static int mem_meth_blind_se_caps(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                                   const bseq1_t *s, const mem_alnreg_v *a, int64_t id, int *cap);
 
+namespace {
+bool meth_project_trace_enabled();
+void meth_project_count_unmatched();
+}
+
 void mem_reg2sam(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                  bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
-                 const mem_alnreg_t *oa, int64_t id)
+                 const mem_alnreg_t *oa, int64_t id, const mem_alnreg_v *alt_src)
 {
     // --meth-mapq conversion-blind: each region's cap (id: the mem_mark_primary_se id)
     static thread_local std::vector<int> cap;
+    static thread_local std::vector<uint8_t> matched;
     const int *caps = NULL;
-    if (id >= 0 && meth_mapq_conversion_blind(opt)) {
+    const uint8_t *placement_matched = NULL;
+    if (meth_mapq_conversion_blind(opt) && meth_mapq_blind_len(opt, s->l_seq)) {
+        const bool has_source = alt_src != NULL && alt_src->a != NULL;
+        // A lifted destination cannot recover source scores or real grouping losers.
+        if (!has_source && opt->alt_lift)
+            for (size_t k = 0; k < a->n; ++k)
+                xassert(a->a[k].alt_bw == 0, "eligible lifted region is missing its ALT source snapshot");
         cap.assign(a->n, 255);
-        if (mem_meth_blind_se_caps(opt, bns, pac, s, a, id, cap.data())) caps = cap.data();
+        if (has_source) {
+            uint8_t *matches = NULL;
+            if (meth_project_trace_enabled()) { matched.assign(a->n, 0); matches = matched.data(); }
+            if (mem_meth_project_se_caps(opt, bns, pac, s, a, alt_src, id, cap.data(), matches)) {
+                caps = cap.data();
+                placement_matched = matches;
+            }
+        } else if (id >= 0 && mem_meth_blind_se_caps(opt, bns, pac, s, a, id, cap.data())) {
+            caps = cap.data();
+        }
     }
-    mem_reg2sam_anchored(opt, bns, pac, s, a, extra_flag, m, -1, NULL, oa, caps);
+    mem_reg2sam_anchored(opt, bns, pac, s, a, extra_flag, m, -1, NULL, oa, caps, placement_matched);
 }
 
 // TODO (future plan): group hits into a uint64_t[] array. This will be cleaner and more flexible
@@ -6738,7 +6774,8 @@ void mem_reg2sam(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
 void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                           bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
                           int anchor_k, const mem_aln_t *anchor,
-                          const mem_alnreg_t *alt_oa, const int *mapq_cap)
+                          const mem_alnreg_t *alt_oa, const int *mapq_cap,
+                          const uint8_t *placement_matched)
 {
     kstring_t str;
     kvec_t(mem_aln_t) aa;
@@ -6806,6 +6843,9 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
         if (opt->supp_rep_hard_cap > 0 && l && p->secondary < 0 &&
             p->chain_n_hits >= opt->supp_rep_hard_cap)
             q->mapq = 0, unc = 0;
+        // Share YQ's final uncapped boundary; the high supp bit serializes as secondary.
+        if (placement_matched && p->secondary < 0)
+            mem_meth_project_record_emission(q->flag, unc, placement_matched[k] != 0);
         if (mapq_cap && (int)q->mapq < unc) q->yq1 = (uint8_t)(unc + 1);
         ++l;
     }
@@ -7674,6 +7714,195 @@ void mem_meth_blind_rescore(const mem_opt_t *opt, const bntseq_t *bns, const uin
         }
     }
     if (gain > 0) { ar->score += gain; ar->truesc += gain; }
+}
+
+namespace {
+// Resource diagnostics are inert unless the existing projection trace is armed.
+struct meth_project_stats_t {
+    std::atomic<size_t> reads{0}, snapshots{0}, live{0}, peak{0}, unmatched{0};
+    std::atomic<size_t> pairs{0}, rescue_copies{0};
+};
+meth_project_stats_t meth_project_stats;
+bool meth_project_trace_enabled()
+{
+    static const bool enabled = getenv("BWAMEM3_ALT_PROJECT_TRACE") != NULL;
+    return enabled;
+}
+void meth_project_live_add(size_t bytes)
+{
+    const size_t live = meth_project_stats.live.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    size_t peak = meth_project_stats.peak.load(std::memory_order_relaxed);
+    while (live > peak && !meth_project_stats.peak.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
+}
+void meth_project_count_unmatched()
+{
+    if (meth_project_trace_enabled())
+        meth_project_stats.unmatched.fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace
+
+void mem_meth_project_record_emission(int flags, int final_uncapped_mapq, bool matched)
+{
+    if (!matched && final_uncapped_mapq > 0 && !(flags & (0x100 | 0x10000)))
+        meth_project_count_unmatched();
+}
+
+void mem_meth_project_record_rescues(size_t accepted_copies)
+{
+    if (!meth_project_trace_enabled()) return;
+    meth_project_stats.pairs.fetch_add(1, std::memory_order_relaxed);
+    meth_project_stats.rescue_copies.fetch_add(accepted_copies, std::memory_order_relaxed);
+}
+
+void mem_meth_project_account_slots(size_t old_count, size_t new_count)
+{
+    if (!meth_project_trace_enabled()) return;
+    if (new_count >= old_count) meth_project_live_add((new_count - old_count) * sizeof(mem_alnreg_v));
+    else meth_project_stats.live.fetch_sub((old_count - new_count) * sizeof(mem_alnreg_v), std::memory_order_relaxed);
+}
+
+void mem_meth_project_trace_stats(void)
+{
+    if (!meth_project_trace_enabled()) return;
+    const size_t reads = meth_project_stats.reads.load(std::memory_order_relaxed);
+    const size_t snapshots = meth_project_stats.snapshots.load(std::memory_order_relaxed);
+    const size_t pairs = meth_project_stats.pairs.load(std::memory_order_relaxed);
+    const size_t copies = meth_project_stats.rescue_copies.load(std::memory_order_relaxed);
+    fprintf(stderr, "[alt-project-trace]\tmeth_source_stats\treads=%zu\tsnapshots=%zu\tfraction=%.6f"
+                    "\tlive_bytes=%zu\tpeak_live_bytes=%zu\tunmatched=%zu"
+                    "\tsnapshotted_pairs=%zu\trescue_copies=%zu\trescue_copies_per_pair=%.6f\n",
+            reads, snapshots, reads ? (double) snapshots / reads : 0.0,
+            meth_project_stats.live.load(std::memory_order_relaxed),
+            meth_project_stats.peak.load(std::memory_order_relaxed),
+            meth_project_stats.unmatched.load(std::memory_order_relaxed),
+            pairs, copies, pairs ? (double)copies / pairs : 0.0);
+}
+
+void mem_meth_project_batch_begin(const mem_alnreg_v *slots, size_t count)
+{
+    if (!meth_project_trace_enabled()) return;
+    size_t bytes = 0;
+    for (size_t i = 0; i < count; ++i)
+        if (slots[i].a) bytes += slots[i].n * sizeof(mem_alnreg_t);
+    fprintf(stderr, "[alt-project-trace]\tmeth_source_boundary\tsource_live_bytes=%zu\n", bytes);
+}
+
+void mem_meth_project_release(mem_alnreg_v *snapshot)
+{
+    if (snapshot == NULL) return;
+    if (snapshot->a && meth_project_trace_enabled())
+        meth_project_stats.live.fetch_sub(snapshot->n * sizeof(mem_alnreg_t), std::memory_order_relaxed);
+    free(snapshot->a);
+    *snapshot = {};
+}
+
+void mem_meth_project_capture(const mem_alnreg_v *regions, mem_alnreg_v *snapshot)
+{
+    xassert(snapshot != NULL && snapshot->a == NULL, "ALT source capture requires an empty slot");
+    *snapshot = {};
+    if (meth_project_trace_enabled()) meth_project_stats.reads.fetch_add(1, std::memory_order_relaxed);
+    bool has_alt = false;
+    for (size_t i = 0; i < regions->n; ++i) has_alt |= regions->a[i].is_alt != 0;
+    if (!has_alt) return;
+    xassert(regions->n <= SIZE_MAX / sizeof(mem_alnreg_t), "ALT source snapshot size overflow");
+    snapshot->a = (mem_alnreg_t *) malloc(regions->n * sizeof(mem_alnreg_t));
+    xassert(snapshot->a != NULL, "out of memory: ALT source snapshot");
+    memcpy(snapshot->a, regions->a, regions->n * sizeof(mem_alnreg_t));
+    snapshot->n = snapshot->m = regions->n;
+    snapshot->capped_w = regions->capped_w;
+    if (meth_project_trace_enabled()) {
+        meth_project_stats.snapshots.fetch_add(1, std::memory_order_relaxed);
+        meth_project_live_add(snapshot->n * sizeof(mem_alnreg_t));
+    }
+}
+
+void mem_meth_project_regions(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                               const bseq1_t *read, const mem_alnreg_v *snapshot,
+                               std::vector<mem_alnreg_t> *out)
+{
+    out->clear();
+    if (snapshot == NULL || snapshot->a == NULL) return;
+    xassert(read->meth_orig_seq != NULL, "ALT source shadow requires the original read");
+    std::vector<int> pc, pg;
+    std::vector<uint8_t> query;
+    mem_meth_blind_prefix(read->meth_orig_seq, read->l_seq, &pc, &pg, &query);
+    mem_meth_project_regions_prepared(opt, bns, pac, read->l_seq, snapshot, pc, pg, query, out);
+}
+
+void mem_meth_project_regions_prepared(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                                       int l_query, const mem_alnreg_v *snapshot,
+                                       const std::vector<int> &pc, const std::vector<int> &pg,
+                                       const std::vector<uint8_t> &query, std::vector<mem_alnreg_t> *out)
+{
+    out->clear();
+    if (snapshot == NULL || snapshot->a == NULL) return;
+    xassert(l_query >= 0 && query.size() == (size_t) l_query
+            && pc.size() == query.size() + 1 && pg.size() == pc.size(),
+            "ALT source shadow requires prepared original-read arrays");
+    out->assign(snapshot->a, snapshot->a + snapshot->n);
+    // No real-output thresholds: even a real grouping loser can win in source space.
+    for (auto &r : *out)
+        if (mem_meth_blind_bound(opt, bns, pc, pg, &r) > 0)
+            mem_meth_blind_rescore(opt, bns, pac, l_query, query.data(), &r);
+    out->resize(mem_alt_project(opt, bns, (int) out->size(), out->data(), NULL, -1, MEM_ALT_PASS_SHADOW));
+    if (opt->alt_project_primary)
+        out->resize(mem_alt_drop_unlifted(opt, (int) out->size(), out->data(), NULL, MEM_ALT_PASS_SHADOW));
+}
+
+int mem_meth_project_emitted_mapq(const mem_opt_t *opt, const mem_alnreg_v *v, int j)
+{
+    const mem_alnreg_t *p = &v->a[j];
+    int first = -1; // the region of the first record mem_reg2sam_anchored writes
+    for (int k = 0; k < (int) v->n && first < 0; ++k)
+        if (mem_reg2sam_emits_region(opt, v, k)) first = k;
+    int q = p->secondary < 0 ? mem_approx_mapq_se(opt, p) : 0;
+    if (first < 0 || j == first) return q;
+    // The supplementary rules of mem_reg2sam_anchored, uncapped.
+    const mem_alnreg_t *f = &v->a[first];
+    const int q0 = f->secondary < 0 ? mem_approx_mapq_se(opt, f) : 0;
+#if V17
+    if (!(opt->flag & MEM_F_KEEP_SUPP_MAPQ) && !p->is_alt && q > q0) q = q0;
+#else
+    if (!p->is_alt && q > q0) q = q0;
+#endif
+    if (opt->supp_rep_hard_cap > 0 && p->secondary < 0 && p->chain_n_hits >= opt->supp_rep_hard_cap) q = 0;
+    return q;
+}
+
+int mem_meth_project_se_caps(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                              const bseq1_t *read, const mem_alnreg_v *real,
+                              const mem_alnreg_v *snapshot, int64_t id, int *cap,
+                              uint8_t *placement_matched)
+{
+    if (!meth_mapq_conversion_blind(opt) || !meth_mapq_blind_len(opt, read->l_seq)) return 0;
+    xassert(snapshot != NULL && snapshot->a != NULL && id >= 0, "missing ALT source selection provenance");
+    std::vector<mem_alnreg_t> shadow;
+    mem_meth_project_regions(opt, bns, pac, read, snapshot, &shadow);
+    for (auto &r : shadow) r.sub_n = 0;
+    mem_alnreg_v v{shadow.size(), shadow.size(), shadow.data(), snapshot->capped_w};
+    // Independent selection, with the same read ID and ordinary tie policy.
+    mem_mark_primary_se(opt, (int) v.n, v.a, id);
+#if V17
+    if (opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(opt->T, &v);
+#endif
+    mem_seed_capped_sub(&v, opt->a);
+    for (size_t k = 0; k < real->n; ++k) {
+        cap[k] = 255;
+        if (placement_matched) placement_matched[k] = 0;
+        if (real->a[k].secondary >= 0 || !mem_reg2sam_emits_region(opt, real, (int) k)) continue;
+        bool matched = false;
+        int minimum = 60;
+        for (size_t j = 0; j < v.n; ++j) {
+            if (v.a[j].secondary >= 0 || !mem_reg2sam_emits_region(opt, &v, (int) j)
+                || !mem_alt_same_locus(opt, &real->a[k], &v.a[j])) continue;
+            matched = true;
+            // What the shadow would write there: a supplementary record's MAPQ is lowered.
+            minimum = std::min(minimum, mem_meth_project_emitted_mapq(opt, &v, (int) j));
+        }
+        cap[k] = matched ? minimum : 0;
+        if (placement_matched) placement_matched[k] = matched;
+    }
+    return 1;
 }
 
 /* After mem_mark_primary_se_rec(id) (and --primary5, --extend-csub) on a -- not the public

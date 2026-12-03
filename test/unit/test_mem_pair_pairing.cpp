@@ -276,6 +276,36 @@ std::vector<int> links(const std::vector<mem_alnreg_t> &regs) {
 
 }  // namespace
 
+TEST_CASE("projection PE caps use corresponding end loci and conservative surviving SE caps"
+          * doctest::test_suite("unit/pair")) {
+    OptGuard g;
+    Bns B(1, 10000);
+    mem_meth_blind_pe_t b{};
+    std::vector<mem_alnreg_t> shadow[2] = {{B.fwd(0, 100, 100)}, {B.rev(0, 300, 100)}};
+    for (int e = 0; e < 2; ++e) b.a[e] = {1, 1, shadow[e].data(), 0};
+    b.on = b.paired = b.placement_matching = 1;
+    b.q[0] = 17; b.q[1] = 31;
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &shadow[0][0]) == 17);
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 1, &shadow[1][0]) == 31);
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &shadow[1][0]) == 0);
+    auto absent = B.fwd(0, 800, 100);
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 1, &absent) == 0);
+    b.a[1].n = 0; b.paired = 0;
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 1, &absent) == 0);
+    // A broad emitted segment overlaps two independent split survivors.
+    shadow[0] = {B.fwd(0, 100, 40, 40, 0), B.fwd(0, 160, 40, 40, 60)};
+    shadow[0][1].frac_rep = .5f;
+    b.a[0] = {2, 2, shadow[0].data(), 0};
+    auto broad = B.fwd(0, 100, 100);
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &broad, false) == 30);
+    std::reverse(shadow[0].begin(), shadow[0].end());
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &broad, false) == 30);
+    for (auto &r : shadow[0]) r.secondary = 0;
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &broad, false) == 0);
+    b.on = 0;
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &broad) == 255);
+}
+
 TEST_CASE("mem_pair: random hit sets agree with an all-pairs oracle"
           * doctest::test_suite("unit/pair")) {
     OptGuard g;

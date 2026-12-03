@@ -269,14 +269,21 @@ Caveats:
   `--skip-contained-ext` is an accepted no-op. The argument for each and the full measured scope
   (workload, host, architecture, and SIMD tier) are documented under
   [`mem` → `--keep-contained-ext`](../cli/mem.md#--keep-contained-ext--opt-out-of-the-contained-seed-extension-skip).
-- **The sidecar `@SQ` is skipped, not rewritten.** Outside `--compat` the
-  `<prefix>.hdr` / `<baseprefix>.dict` block remains authoritative and is emitted verbatim.
-  On those sidecar-honoring paths — the default profile, `--bam` and `--meth` — an index with
-  a `.alt` file needs that block to carry `AH:*` itself, because nothing re-derives it from
+- **The sidecar `@SQ` is skipped, not rewritten.** Outside `--compat` and `--meth` the
+  `<prefix>.hdr` / `<baseprefix>.dict` block remains authoritative when it supplies the
+  dictionary: its `@SQ` lines are emitted verbatim unless `-H` supplies any `@SQ`, in which
+  case the user's block is used instead and the sidecar's is ignored. `--alt-project primary`
+  first leaves out every ALT contig's `@SQ` line, from `-H` and the sidecar alike, before
+  either writer sees it, so an ALT contig left out that way needs no `AH:*`.
+  On those sidecar-honoring paths — the default profile and `--bam` — an index with
+  a `.alt` file needs each ALT `@SQ` line it emits to carry `AH:*` itself, because nothing re-derives it from
   the index; see [`@SQ` in Output](../user-guide/output.md#sq) for why, which commands warn,
   and how to regenerate the sidecar. Under **either** `--compat` target the requirement does
   not apply: both ignore the sidecar entirely and generate `AH:*` from the index (the table
-  rows above), so a sidecar missing `AH` cannot affect that output.
+  rows above), so a sidecar missing `AH` cannot affect that output. `--meth` does not apply
+  it either: it generates every `@SQ` line from the original reference, with `AH:*` on ALT
+  contigs, and takes only `M5`, `UR`, `AS` and `SP` from a matching sidecar line (see
+  [Methylation ALT projection](#methylation-alt-projection)).
 - **The two targets differ on every mated record — they are not interchangeable.** On a
   4.06 M-pair GRCh37 run, bwa 0.7.19 and bwa-mem2 v2.2.1 differ on **all 8,116,326 records**,
   and on **0** once `MQ:i` is stripped. The alignments are the same; the output surface is not.
@@ -371,6 +378,8 @@ three `--meth-scoring` modes, and the non-`--meth` records (`@PG` excluded) were
 that set and on phiX. See
 [how `NM`/`MD` are computed](../methylation/overview.md#how-nmmd-are-computed-under---meth).
 [`--md short` or `--md none`](../cli/mem.md#--md-str--which-md-tag-to-write) opts out of the literal `MD`.
+The opt-in combination with ALT projection has a separate
+[contract and validation scope](#methylation-alt-projection).
 For EM-seq with `genomic` scoring, `--meth` MAPQ (of every read, unless
 `--meth-mapq-max-len` limits it) is by default capped at a conversion-blind MAPQ
 (`--meth-mapq`): only MAPQ (and the MAPQ that `MQ:i` and `SA:Z` repeat) can drop, a lowered
@@ -808,6 +817,89 @@ The following changes can move alignments, scores, or MAPQ relative to upstream,
 (The resolve→order→chain seeding refactor that backs `--seed-order` is byte-identical in its default `off` mode; it is described in the dedicated section below rather than listed here, since only its non-`off` modes are divergent.)
 
 (The `ksw_global2` global-alignment kernel — banded Gotoh with CIGAR traceback — gained per-architecture anti-diagonal (wavefront) SIMD implementations ([#418](https://github.com/fg-labs/bwa-mem3/pull/418)) for NEON, AVX2, and AVX-512, selected per tier. Each tier carries an int32 kernel plus a narrower int16 kernel with twice the lanes; the int16 kernel runs only where a runtime overflow-safety check proves the whole score range fits int16, and falls back to the int32 kernel or scalar otherwise. All of them are **byte-identical** to the scalar reference: same score, same `n_cigar`, and every CIGAR op — the narrower type is a speed choice, never a semantic one. This is unlike the divergent `kswv` mate-rescue kernel fixes above — the wavefront kernel changes *how* the alignment is computed, never *what* it emits, so it is **not** a divergence and preserves every equivalence claim on this page. It is noted here only so an audit of the SW-kernel files finds the byte-identity trail. The invariant is backed by a written proof (a comment atop `src/ksw_global2_wave.h`), a differential unit test against the scalar path (`test/unit/test_ksw_global2_wave.cpp`, run on every CI tier, exercising both the int16 and int32 kernels), and whole-aligner record-level parity in the CI byte-identity harness. That harness compares `mem` output record-by-record between the scalar and SIMD builds, at a fixed batch size (`-K`, per the *Batch size, `-t`, and why comparisons need `-K`* section below), over its WGS, single-end, and bisulfite read sets at each runtime SIMD tier it exercises (AVX-512BW, AVX2, NEON), and reports zero discordant records on those runs. Those runs were measured on Intel Sapphire Rapids (x86_64) for the AVX-512BW and AVX2 tiers and AWS Graviton4 (arm64) for the NEON tier, built with clang-19. The parity claim is scoped to those measured workloads, tiers, hosts, and batch setting — it is the harness's observation on this input, not an unbounded guarantee.)
+
+### Methylation ALT projection
+
+The opt-in `--meth --alt-project {primary|keep-alt}` combination deliberately
+extends the ordinary projection contract. Without `--alt-project`, the existing
+methylation path is unchanged except for the long ALT name flagging below. With it, ALT source scores can select a different
+primary locus, and target CIGAR, `NM`, literal `MD` and `XM` are regenerated
+against the primary reference under the final hypothesis; `AS`/`XS` remain
+source-earned. `XR` retains input conversion, `XG` follows the final hypothesis,
+and `XL`/`OA` preserve source names even when `primary` omits ALT dictionary
+entries. See the [CLI contract](../cli/mem.md#methylation-alt-projection) and
+[tag contract](../methylation/tags.md#tags-after-alt-projection).
+
+One change reaches runs without `--alt-project`. Loading `.alt` now matches
+contig names up to the 8192-character limit of `.ann` names, so every contig an
+index can carry can be flagged ALT, and the flags agree with the contigs the
+`--alt-project` lift table reads from the same file. The reader used to stop at
+1023 characters and silently left a longer-named contig unflagged. Neither
+upstream produces output to compare with there: bwa exits with an error on a
+name that long, and bwa-mem2 writes past its 1024-byte name buffer. An ALT contig
+whose name is 1024 characters or longer is therefore now loaded as ALT in every
+run, ordinary or `--meth`, with or without projection. Unless `-j` clears the
+flags, its hits are treated as ALT hits in primary selection and MAPQ, and an
+`@SQ` line the aligner generates for it carries `AH:*`. In ordinary output an
+`@SQ` line taken from `-H` or an index header sidecar is written as supplied.
+Under `--meth` the writer always generates its `@SQ` lines from the original
+reference, adds `AH:*` on ALT contigs, and copies only `M5`, `UR`, `AS` and
+`SP` from a sidecar line whose `SN` and `LN` match, so a sidecar's own `AH` is
+not carried over. `--alt-project primary` writes no `@SQ` line for an ALT
+contig. Output for indexes whose ALT contig names are shorter than 1024
+characters is unchanged by construction, on every host and SIMD tier: the
+length of the name buffer is the only change to the reader, and it is not
+reached by a shorter name.
+
+The flags are set when the index is loaded from disk, so an ordinary run on an
+index staged in shared memory keeps the flags of the build that staged it, like
+the rest of the staged index (there is no staleness check). A `--meth` run reads
+the ALT flags it uses for chaining, primary selection, MAPQ and `--alt-project`
+from the original reference's `.ann` and `.alt` on disk on every run, so staging
+does not affect them there. No release from before this change stages a segment
+this build attaches: the segment versions differ, so the index is loaded from
+disk. An ordinary run on a segment staged by an unreleased build from before
+this change needs the segment dropped and restaged only if the index has such a
+name. `bwa-mem3 shm -d` drops **every** staged index, not just that one, so
+restage each index later runs need; see
+[Quick start: shared-memory index](../getting-started/quick-shm.md).
+
+Default genomic EM-seq retains conversion-blind MAPQ. Source-path repricing
+precedes independent projection/grouping and SE/PE selection, with accepted real
+rescue discoveries and their own window evidence included. Caps only lower
+confidence at the emitted placement, to the MAPQ the shadow would write there.
+For an eligible nonsecondary record with no matching shadow placement, the real
+placement is retained and its MAPQ is capped at zero. A paired shadow supplies an ALT cap only from the ALT slot it
+actually writes, not from another single-end-eligible ALT hit. Rescue competitor
+repricing excludes the repriced placement and its prefixes using the same locus
+rule as projection. It retains one deterministic best path per window column;
+lower-scoring or tied distinct starts hidden by that path are not enumerated.
+The approximation is conditioned on candidates this run discovered and
+source-deduplicated; it is not exhaustive mirror-free discovery, independent
+shadow-anchor rescue or a calibrated posterior. Explicit scoring, collapsed normalization and the existing length
+eligibility rule are unchanged. ALT-free SE and pairs with neither source set
+touching an ALT retain the existing route, but identity requires fixed
+batch/cohort and insert-model inputs. Mixed pairs reprice both ends and have no
+identity guarantee.
+
+Validation on an Apple M2 Max (macOS, arm64, NEON; Apple clang 21.0.0) covers
+175 successful synthetic alignment/container cells and 38 expected CLI refusals.
+The script now holds 41 refusals (three long-prefix cells were added in review);
+the whole script, with those cells, passes on an Apple M1 Max (macOS, arm64,
+NEON; Apple clang 21.0.0).
+Construction-derived oracles check source-score versus target-tag provenance,
+mirror-free ties, forward/reverse ALT representations, target context and
+nonshiftable indels, demotion, batched/scalar rescue, SAM/BAM containers,
+threads, batches, cohorts and active methylation read-memoization exclusion.
+Fourteen preserved-baseline comparisons cover projection-off ordinary and
+methylation alignment plus ordinary projection in both modes, with nonempty
+headers/records identical except command-dependent `@PG` at fixed batching and
+insert inputs. Separate fixed-model ALT-free controls check projection on/off.
+Both index layouts pass 1028 unit and 13 integration cases, with 14 expected
+assertion failures and three Linux-only
+unit skips per layout, plus one opt-in integration skip. These results do not
+establish x86 or Linux execution, whole-genome cost, performance or biological
+accuracy for methylation ALT projection.
 
 ### Batch size, `-t`, and why comparisons need `-K`
 

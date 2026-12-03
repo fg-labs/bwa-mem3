@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
@@ -161,6 +162,35 @@ TEST_CASE("metadata-only restore preserves ALT metadata and defers the position 
     CHECK(ordinary->pos2rid_bucket != nullptr);
     CHECK(ordinary->anns[0].is_alt == 1);
     bns_destroy(ordinary);
+}
+
+TEST_CASE("bns_restore flags every .alt name an index contig can carry") {
+    // The .ann reader keeps names of up to 8192 characters and the --alt-project
+    // lift loader reads .alt names whole, so the ALT flags must cover the same
+    // names. A longer .alt name cannot match a contig and flags nothing.
+    const std::string at_1024(1024, 'a'), at_8192(8192, 'b'), longer(8193, 'b');
+    IndexFixture fx("30 3 11\n0 chr1 (null)\n0 10 0\n0 " + at_1024 + " (null)\n10 10 0\n0 "
+                        + at_8192 + " (null)\n20 10 0\n",
+                    "30 3 0\n");
+    fx.dir.write("ref.alt", at_1024 + "\t0\tchr1\t1\t60\t10M\n" + at_8192 + "\n");
+    // Own each load, so a failed REQUIRE still releases it.
+    struct BnsFree {
+        void operator()(bntseq_t *b) const { bns_destroy(b); }
+    };
+    std::unique_ptr<bntseq_t, BnsFree> bns(bns_restore(fx.dir.file("ref").c_str()));
+    REQUIRE(bns != nullptr);
+    REQUIRE(bns->n_seqs == 3);
+    CHECK(bns->anns[0].is_alt == 0);
+    CHECK(bns->anns[1].is_alt == 1);
+    CHECK(bns->anns[2].is_alt == 1);
+
+    // An overlong name matches nothing, and the entry after it is still read.
+    fx.dir.write("ref.alt", longer + "\n" + at_1024 + "\n");
+    bns.reset(bns_restore(fx.dir.file("ref").c_str()));
+    REQUIRE(bns != nullptr);
+    REQUIRE(bns->n_seqs == 3);
+    CHECK(bns->anns[2].is_alt == 0); // an 8192-character prefix is not a match
+    CHECK(bns->anns[1].is_alt == 1);
 }
 
 TEST_CASE("bns_alt_path: the .alt path bns_restore and --alt-project both read") {

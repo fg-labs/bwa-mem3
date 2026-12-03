@@ -295,8 +295,11 @@ ALT projection (fg-labs extension):
                  projection; MODE primary drops it, so no record, mate, SA or XA
                  names an ALT contig and the header has no ALT @SQ: a read left with
                  no hit is written unmapped, with OA:Z giving its best ALT hit. Needs
-                 a .alt sidecar. Incompatible with -j and --meth; --compat refuses it
-                 (override with --compat-allow-divergent) [off]
+                 a .alt sidecar. With --meth, both modes use the original PREFIX.alt
+                 for PREFIX or PREFIX.meth; conversion-blind MAPQ reprices source
+                 candidates before independent projection/selection and only lowers
+                 confidence at the emitted locus. Incompatible with -j; --compat
+                 refuses it (override with --compat-allow-divergent; not with --meth) [off]
    --alt-project-exclude-bed FILE
                  with --alt-project, skip each .alt alignment whose primary-assembly
                  footprint (the full reference span of its CIGAR: POS through its

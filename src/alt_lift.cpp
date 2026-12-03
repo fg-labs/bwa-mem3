@@ -239,6 +239,7 @@ static alt_lift_t *alt_lift_load_impl(const char *path, const bntseq_t *bns,
     for (int i = 0; i < bns->n_seqs; ++i) {
         int absent;
         khint_t k = kh_put(alt_name, h, bns->anns[i].name, &absent);
+        xassert(absent >= 0, "out of memory: .alt name hash");
         kh_val(h, k) = i;
     }
 
@@ -475,7 +476,7 @@ int alt_lift_interval(const alt_lift_t *l, int rid, int64_t s, int64_t e, alt_li
  * intervals must also share more than half of the shorter one. The rid test is
  * only a fast reject: an overlap in bwa's doubled coordinates already means the
  * same contig and strand. */
-static inline int alt_project_same_locus(const mem_opt_t *opt, const mem_alnreg_t *x, const mem_alnreg_t *y)
+int mem_alt_same_locus(const mem_opt_t *opt, const mem_alnreg_t *x, const mem_alnreg_t *y)
 {
     if (x->rid != y->rid) return 0;
     const int64_t or_ = (x->re < y->re ? x->re : y->re) - (x->rb > y->rb ? x->rb : y->rb);
@@ -634,7 +635,7 @@ void mem_alt_trace_pair(const bntseq_t *bns, const char *stage,
  * handling, as without the flag.
  *
  * Then regions a lift made redundant are dropped, only ever in pairs where one
- * of the two is lifted and the two are the same locus (alt_project_same_locus);
+ * of the two is lifted and the two are the same locus (mem_alt_same_locus);
  * pairs of unlifted regions are left as the default leaves them. Regions are
  * visited in one priority order: dedup's by-score order (mem_alnreg_score_lt:
  * score descending, rb, qb), then, for regions tied on all three, the lower
@@ -688,11 +689,11 @@ void mem_alt_trace_pair(const bntseq_t *bns, const char *stage,
  * two regions, as the ALT piece and the primary piece of such a read do without
  * the flag. */
 int mem_alt_project(const mem_opt_t *opt, const bntseq_t *bns, int n, mem_alnreg_t *a,
-                    const char *read_name, int read_id)
+                    const char *read_name, int read_id, mem_alt_pass_t pass)
 {
     const alt_lift_t *L = opt->alt_lift;
     if (L == NULL) return n;
-    alt_project_trace_t trace(read_name, read_id);
+    alt_project_trace_t trace(pass == MEM_ALT_PASS_REAL ? read_name : NULL, read_id);
     trace.row("begin", "n=%d\tgap=%d\tmatch=%d", n, opt->alt_project_min_gap, opt->a);
     for (int i = 0; trace.enabled && i < n; ++i) trace.region("input", bns, i, a[i]);
     if (n <= 0) {
@@ -739,6 +740,8 @@ int mem_alt_project(const mem_opt_t *opt, const bntseq_t *bns, int n, mem_alnreg
         const int64_t toff = bns->anns[iv.trid].offset;
         if (is_rev ^ iv.rev) { p->rb = (l_pac << 1) - (toff + iv.pe); p->re = (l_pac << 1) - (toff + iv.ps); }
         else                 { p->rb = toff + iv.ps;                 p->re = toff + iv.pe; }
+        // Keep h XOR strand (meth_strand_hyp) invariant across a reverse lift.
+        if (opt->meth_mode && p->meth_hypothesis >= 0 && iv.rev) p->meth_hypothesis ^= 1;
         p->alt_source_rid = p->rid;
         p->rid = iv.trid;
         p->is_alt = 0;
@@ -761,7 +764,7 @@ int mem_alt_project(const mem_opt_t *opt, const bntseq_t *bns, int n, mem_alnreg
                 if (i == j) continue;
                 const int overlap = std::min(a[i].qe, a[j].qe) - std::max(a[i].qb, a[j].qb);
                 const int span = std::min(a[i].qe - a[i].qb, a[j].qe - a[j].qb);
-                const bool same = alt_project_same_locus(opt, &a[i], &a[j]);
+                const bool same = mem_alt_same_locus(opt, &a[i], &a[j]);
                 const bool eligible = !a[j].is_alt && a[j].rid >= 0 && overlap > 0 && 2LL * overlap > span && !same;
                 trace.row("compare", "i=%d\tj=%d\toverlap=%d\tshort_span=%d\tsame_locus=%d\teligible=%d\tdelta=%lld",
                           i, j, overlap, span, same, eligible, (long long) a[i].score - a[j].score);
@@ -779,7 +782,7 @@ int mem_alt_project(const mem_opt_t *opt, const bntseq_t *bns, int n, mem_alnreg
                 if (i == j || a[j].is_alt || a[j].rid < 0) continue;
                 const int overlap = std::min(a[i].qe, a[j].qe) - std::max(a[i].qb, a[j].qb);
                 const int span = std::min(a[i].qe - a[i].qb, a[j].qe - a[j].qb);
-                if (overlap <= 0 || 2LL * overlap <= span || alt_project_same_locus(opt, &a[i], &a[j])) continue;
+                if (overlap <= 0 || 2LL * overlap <= span || mem_alt_same_locus(opt, &a[i], &a[j])) continue;
                 if ((int64_t) a[i].score - a[j].score <= margin) {
                     e[i].kind = AP_REFUSED;
                     trace.row("veto", "i=%d\tj=%d\tdelta=%lld\tmargin=%lld", i, j,
@@ -805,7 +808,7 @@ int mem_alt_project(const mem_opt_t *opt, const bntseq_t *bns, int n, mem_alnreg
     for (int i = 0; i < n; ++i) {
         if (e[i].kind == AP_UNLIFTED) continue;
         for (int j = 0; j < n; ++j)
-            if (e[j].kind == AP_UNLIFTED && alt_project_same_locus(opt, &a[i], &a[j])
+            if (e[j].kind == AP_UNLIFTED && mem_alt_same_locus(opt, &a[i], &a[j])
                 && !alt_project_replaces(opt, &a[i], &a[j])) {
                 e[i].kind = AP_CANNOT_REPLACE;
                 trace.row("replace", "i=%d\tj=%d\tdecision=cannot_replace", i, j);
@@ -823,7 +826,7 @@ int mem_alt_project(const mem_opt_t *opt, const bntseq_t *bns, int n, mem_alnreg
         if (e[r].kind == AP_CANNOT_REPLACE) continue;
         e[r].keep = 1;
         for (int k = 0; k < r; ++k)
-            if (e[k].keep && e[k].kind == AP_CAN_REPLACE && alt_project_same_locus(opt, &a[e[k].i], &a[e[r].i])) {
+            if (e[k].keep && e[k].kind == AP_CAN_REPLACE && mem_alt_same_locus(opt, &a[e[k].i], &a[e[r].i])) {
                 e[r].keep = 0;
                 break;
             }
@@ -834,7 +837,7 @@ int mem_alt_project(const mem_opt_t *opt, const bntseq_t *bns, int n, mem_alnreg
         if (e[r].kind != AP_CANNOT_REPLACE) continue;
         e[r].keep = 1;
         for (int k = 0; k < n; ++k)
-            if (k != r && e[k].keep && alt_project_same_locus(opt, &a[e[k].i], &a[e[r].i])) {
+            if (k != r && e[k].keep && mem_alt_same_locus(opt, &a[e[k].i], &a[e[r].i])) {
                 e[r].keep = 0;
                 break;
             }
@@ -852,41 +855,45 @@ int mem_alt_project(const mem_opt_t *opt, const bntseq_t *bns, int n, mem_alnreg
     return (int) out.size();
 }
 
-int mem_alt_drop_unlifted(const mem_opt_t *opt, int n, mem_alnreg_t *a, mem_alnreg_t *oa)
+int mem_alt_drop_unlifted(const mem_opt_t *opt, int n, mem_alnreg_t *a, mem_alnreg_t *oa,
+                          mem_alt_pass_t pass)
 {
-    int best = -1;
-    oa->rid = -1;
-    for (int i = 0; i < n; ++i) {
-        const mem_alnreg_t *p = &a[i];
-        if (!p->is_alt || p->score < opt->T) continue;
-        if (best < 0) { best = i; continue; }
-        const mem_alnreg_t *b = &a[best];
-        if (p->score > b->score ||
-            (p->score == b->score && (p->rid < b->rid || (p->rid == b->rid &&
-             (p->rb < b->rb || (p->rb == b->rb && p->qb < b->qb))))))
-            best = i;
-    }
-    if (best >= 0) {
-        /* sub/sub_n as mem_mark_primary_se_core would set them on the best ALT
-         * region if the read's ALT regions were its only hits. */
-        int tmp = opt->a + opt->b;
-        tmp = opt->o_del + opt->e_del > tmp ? opt->o_del + opt->e_del : tmp;
-        tmp = opt->o_ins + opt->e_ins > tmp ? opt->o_ins + opt->e_ins : tmp;
-        *oa = a[best];
-        oa->sub = 0; oa->sub_n = 0; oa->alt_sc = 0;
-        oa->secondary = oa->secondary_all = -1;
-        for (int j = 0; j < n; ++j) {
-            if (j == best || !a[j].is_alt) continue;
-            const int b_max = a[j].qb > oa->qb ? a[j].qb : oa->qb;
-            const int e_min = a[j].qe < oa->qe ? a[j].qe : oa->qe;
-            if (e_min <= b_max) continue;
-            const int lj = a[j].qe - a[j].qb, lb = oa->qe - oa->qb;
-            const int min_l = lj < lb ? lj : lb;
-            if (e_min - b_max < min_l * opt->mask_level) continue;
-            if (a[j].score > oa->sub) oa->sub = a[j].score;
-            if (oa->score - a[j].score <= tmp) ++oa->sub_n;
+    xassert(pass == MEM_ALT_PASS_SHADOW || oa != NULL, "real ALT filtering requires OA storage");
+    if (pass == MEM_ALT_PASS_REAL) {
+        int best = -1;
+        oa->rid = -1;
+        for (int i = 0; i < n; ++i) {
+            const mem_alnreg_t *p = &a[i];
+            if (!p->is_alt || p->score < opt->T) continue;
+            if (best < 0) { best = i; continue; }
+            const mem_alnreg_t *b = &a[best];
+            if (p->score > b->score ||
+                (p->score == b->score && (p->rid < b->rid || (p->rid == b->rid &&
+                 (p->rb < b->rb || (p->rb == b->rb && p->qb < b->qb))))))
+                best = i;
         }
-    }
+        if (best >= 0) {
+            /* sub/sub_n as mem_mark_primary_se_core would set them on the best ALT
+             * region if the read's ALT regions were its only hits. */
+            int tmp = opt->a + opt->b;
+            tmp = opt->o_del + opt->e_del > tmp ? opt->o_del + opt->e_del : tmp;
+            tmp = opt->o_ins + opt->e_ins > tmp ? opt->o_ins + opt->e_ins : tmp;
+            *oa = a[best];
+            oa->sub = 0; oa->sub_n = 0; oa->alt_sc = 0;
+            oa->secondary = oa->secondary_all = -1;
+            for (int j = 0; j < n; ++j) {
+                if (j == best || !a[j].is_alt) continue;
+                const int b_max = a[j].qb > oa->qb ? a[j].qb : oa->qb;
+                const int e_min = a[j].qe < oa->qe ? a[j].qe : oa->qe;
+                if (e_min <= b_max) continue;
+                const int lj = a[j].qe - a[j].qb, lb = oa->qe - oa->qb;
+                const int min_l = lj < lb ? lj : lb;
+                if (e_min - b_max < min_l * opt->mask_level) continue;
+                if (a[j].score > oa->sub) oa->sub = a[j].score;
+                if (oa->score - a[j].score <= tmp) ++oa->sub_n;
+            }
+        }
+    } // Shadow filtering does not construct or overwrite an OA candidate.
     int m = 0;
     for (int i = 0; i < n; ++i)
         if (!a[i].is_alt) {

@@ -131,6 +131,11 @@ extern "C" {
 	/* The same for the .alt sidecar bns_restore reads the ALT contig names from
 	 * ("<prefix>.alt"); `mem --alt-project` reads the alignments from it too. */
 	void bns_alt_path(char *out, size_t outsz, const char *prefix);
+	/* The longest contig name an index carries, in characters: .ann keeps at
+	 * most this many, and bns_restore matches .alt names of up to this length,
+	 * so any contig of the index can be flagged ALT. A longer .alt name names
+	 * no contig and flags nothing. */
+#define BNS_MAX_NAME 8192
 	bntseq_t *bns_restore_core(const char *ann_filename, const char* amb_filename, const char* pac_filename);
     /* Read only the .ann header, without allocating contig records or opening
      * .pac. Returns 1 on success, 0 with a diagnostic for malformed/unreadable headers. */
