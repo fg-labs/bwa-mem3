@@ -3347,15 +3347,26 @@ jobs:
       - name: Install dependencies
         uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
         with:
-          packages: zlib1g-dev libdeflate-dev autoconf automake ccache samtools
+          packages: zlib1g-dev libdeflate-dev autoconf automake ccache samtools python3-venv
           version: 1.0
 
-      # gcovr comes from PyPI at a pinned version, not apt: the runner's apt
-      # gcovr (7.0) cannot parse gcov block lines for source lines >= 10000,
-      # where gcov drops the separating space (`%%%%%:10000-block  0`), and
-      # exits with UnknownLineType. 7.2 parses them.
-      - name: Install gcovr
-        run: pipx install 'gcovr==7.2'
+      # gcovr comes from PyPI at a pinned version, not apt. The ubuntu-24.04
+      # package (gcovr 7.0) cannot parse gcov's per-block lines for source
+      # lines past 9,999 (`6:10001-block  0`: a five-digit line number leaves
+      # no space after the colon) and exits with a parse error on any source
+      # file with executable code past that line. 7.2 is the earliest release
+      # with the fix (7.1 was withdrawn) and adds nothing else this job uses.
+      # Hash-checked, like the pinned tools in the shell-lint job; see
+      # .github/coverage-requirements.txt.
+      - name: Install pinned gcovr
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/gcovr-venv"
+          "$RUNNER_TEMP/gcovr-venv/bin/pip" install --disable-pip-version-check \
+            --require-hashes --only-binary=:all: \
+            -r .github/coverage-requirements.txt
+          echo "$RUNNER_TEMP/gcovr-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/gcovr-venv/bin/gcovr" --version
 
       # Coverage builds through ccache too: it caches the .gcno notes file with
       # the object, and the checkout path (which gcov records) is the same on
