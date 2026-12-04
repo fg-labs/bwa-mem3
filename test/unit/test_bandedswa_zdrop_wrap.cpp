@@ -22,7 +22,10 @@
 // The case runs on the runtime tier's getScores8 (make_banded_pair_wise_sw, so
 // BWAMEM3_FORCE_TIER selects it), so CI checks the lean NEON row on Linux
 // arm64, the Apple gate on macOS, and the AVX2 and (where the runner has it)
-// AVX-512BW skips on x86, each in the kernel object production runs. Each pair is scored alone, as a
+// AVX-512BW skips on x86, each in the kernel object production runs. On AMD
+// family 0x19 (Zen 4) the AVX-512BW factory sends calls of at most 64 pairs to
+// the AVX2 kernel (BWA3_BSW_SMALL_NARROW), so CI pins that off to run the
+// AVX-512BW kernel on every call, and runs it on once more. Each pair is scored alone, as a
 // batch of copies filling every lane of a group, and through the
 // lane-compaction driver where the tier has one.
 
@@ -130,6 +133,9 @@ TEST_CASE("8-bit extension z-drop gates: exact for gap extends whose drift wraps
     const int tier = bwamem3_simd_tier();
     MESSAGE("kernel tier " << std::string(bwamem3_simd_tier_name(tier)) << "; compaction superblocks run: "
             << superblocks << " (0 on tiers without a driver)");
+    if (tier == BWAMEM3_TIER_AVX512BW && bwa3_bsw_small_narrow_enabled())
+        MESSAGE("BWA3_BSW_SMALL_NARROW is on: the 1- and 64-copy calls ran on the AVX2 kernel, only the "
+                "256-copy calls on the AVX-512BW one (set BWA3_BSW_SMALL_NARROW=0 to run it on every call)");
     if (tier == BWAMEM3_TIER_NEON || tier == BWAMEM3_TIER_AVX2 || tier == BWAMEM3_TIER_AVX512BW)
         CHECK(superblocks > 0);   // this tier has a compaction driver: it must have run
 }

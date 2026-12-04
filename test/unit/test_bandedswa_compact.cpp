@@ -47,6 +47,7 @@
 #include "bandedSWA.h"
 #include "bsw_batch.h"
 #include "bsw_compact.h"
+#include "bsw_compact_tiers.h"
 #include "ext_ladder.h"
 #include "x86_tier_caps.h"
 
@@ -58,59 +59,19 @@ using bwa_tests::ExtPair;
 using bwa_tests::ExtResult;
 using bwa_tests::ExtScoring;
 
-using Factory = IBandedPairWiseSW *(*)(int, int, int, int, int, int, const int8_t *, int8_t, int8_t, int);
-
 /// A tier that compacts, with its getScores8 lane count.
-struct Tier {
-    std::string name;
-    Factory make;
-    int lanes;
-};
+using Tier = BswCompactTier;
 
 #if defined(__aarch64__)
 /* Defined by libbwa.a's bandedSWA.o: the BSW8_ROW_LEAN setting it was built with. */
 extern "C" int bsw8_row_lean_enabled(void);
-
-IBandedPairWiseSW *make_neon(int o_del, int e_del, int o_ins, int e_ins, int zdrop, int end_bonus,
-                             const int8_t *mat, int8_t a, int8_t b, int nthreads)
-{
-    return new BandedPairWiseSW(o_del, e_del, o_ins, e_ins, zdrop, end_bonus, mat, a, b, nthreads);
-}
 #endif
 
+/// The compacting tiers this host runs (bsw_compact_tiers.h: a tier this host cannot run is
+/// skipped visibly, and BWA_REQUIRE_COMPACTION_TIER makes a missing one a failure).
 std::vector<Tier> compacting_tiers()
 {
-    std::vector<Tier> ts;
-#if defined(__aarch64__)
-    ts.push_back({"neon", make_neon, 16});
-#elif defined(__x86_64__) || defined(__i386__)
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2")) ts.push_back({"avx2", make_bsw_kernel_avx2, 32});
-    if (bwa_tests::host_runs_avx512bw_kernels()) ts.push_back({"avx512bw", make_bsw_kernel_avx512bw, 64});
-#endif
-    // A tier this host cannot run is skipped, and an empty list would make every
-    // equivalence test loop over zero tiers and pass vacuously, so the skip must be
-    // visible in the test outcome rather than a silent MESSAGE: an empty list records
-    // a WARN (counted by doctest). BWA_REQUIRE_COMPACTION_TIER turns a missing tier
-    // into a hard failure, so a driver's field-by-field equivalence cannot go
-    // unchecked where it must run: set to 1 it requires some compacting tier; set
-    // to a tier name (the AVX-512 CI job sets avx512bw) it requires that tier, so a
-    // misspelled name fails rather than passing. Unset, empty or 0: no requirement.
-    const char *req = std::getenv("BWA_REQUIRE_COMPACTION_TIER");
-    if (req != nullptr && req[0] != '\0' && std::string(req) != "0") {
-        const std::string want(req);
-        const bool named = want != "1";
-        const bool found = named ? std::any_of(ts.begin(), ts.end(), [&](const Tier &t) { return t.name == want; })
-                                 : !ts.empty();
-        if (!found)
-            FAIL("lane compaction: BWA_REQUIRE_COMPACTION_TIER=" << want << " but this host has "
-                 << (named ? "no such compacting SIMD tier" : "no compacting SIMD tier")
-                 << "; the equivalence tests cannot run");
-    } else if (ts.empty()) {
-        WARN_MESSAGE(false, "lane compaction: this host has no compacting SIMD tier (needs avx2 or "
-                            "avx512bw on x86); the compacting-tier equivalence tests are skipped here");
-    }
-    return ts;
+    return bsw_compacting_tiers("lane compaction");
 }
 
 std::unique_ptr<IBandedPairWiseSW> make(Factory f, const ExtScoring &sc, int groups, int min_w)
@@ -119,15 +80,6 @@ std::unique_ptr<IBandedPairWiseSW> make(Factory f, const ExtScoring &sc, int gro
         f(sc.o_del, sc.e_del, sc.o_ins, sc.e_ins, sc.zdrop, sc.pen_clip, sc.mat, (int8_t)sc.a, (int8_t)sc.b, 1));
     k->set_lane_compaction(groups, min_w);
     return k;
-}
-
-ExtScoring scoring(int a, int b, int o_del, int e_del, int o_ins, int e_ins, int zdrop, int end_bonus)
-{
-    ExtScoring sc;
-    sc.a = a; sc.b = b; sc.o_del = o_del; sc.e_del = e_del; sc.o_ins = o_ins; sc.e_ins = e_ins;
-    sc.zdrop = zdrop; sc.pen_clip = end_bonus;
-    sc.fill_mat();
-    return sc;
 }
 
 /// `sc` with an asymmetric --meth-style matrix: kind 1 scores reference C against read T
@@ -226,9 +178,10 @@ std::vector<ExtPair> reuse_batch(std::mt19937_64 &rng, int lanes, const std::vec
 /// Score `batch` on `tier` with compaction at `groups` / `min_w` and with it off
 /// (the whole batch, then each pair alone); every field must agree. Returns the
 /// number of disagreements; adds the compacted run's counters to `moves` and
-/// `retired`.
+/// `retired`, and all four to `*all` when it is given.
 int check_batch(const Tier &tier, const ExtScoring &sc, const std::vector<ExtPair> &batch, int w, int groups,
-                int min_w, const std::string &what, uint64_t &moves, uint64_t &retired)
+                int min_w, const std::string &what, uint64_t &moves, uint64_t &retired,
+                BswCompactCounts *all = nullptr)
 {
     std::vector<const ExtPair *> ptrs;
     for (const ExtPair &p : batch) ptrs.push_back(&p);
@@ -239,6 +192,12 @@ int check_batch(const Tier &tier, const ExtScoring &sc, const std::vector<ExtPai
     const BswCompactCounts c = cmp->lane_compaction_counts();
     moves += c.moves;
     retired += c.retired;
+    if (all) {
+        all->superblocks += c.superblocks;
+        all->moves += c.moves;
+        all->retired += c.retired;
+        all->xstops += c.xstops;
+    }
     int bad = 0;
     for (size_t q = 0; q < batch.size(); q++) {
         const ExtResult alone = bwa_tests::score_bsw_batch(*plain, {ptrs[q]}, 8, w)[0];
@@ -275,6 +234,42 @@ TEST_CASE("lane compaction: staggered finishes, cascading retirements, every fie
         MESSAGE(tier.name << ": " << moves << " moves, " << retired << " groups retired by evacuation");
         CHECK(moves > 100);
         CHECK(retired > 20);
+        CHECK(bad == 0);
+    }
+}
+
+TEST_CASE("lane compaction: a call that does not compact (narrow band, one group) equals plain and alone"
+          * doctest::test_suite("unit/bandedswa")) {
+    // With compaction on, AVX2 runs such calls through the driver's lean row at one group per
+    // superblock, uncounted; the other tiers run their plain kernel on both sides. So every
+    // counter stays 0 on every tier. That the AVX2 calls took the lean row is not checked here:
+    // the uncounted run leaves no trace, and a counter for it would sit in the hot driver.
+    for (const Tier &tier : compacting_tiers()) {
+        std::mt19937_64 rng(0x1EA4F1A7ull);
+        uint64_t moves = 0, retired = 0;
+        BswCompactCounts all;
+        int bad = 0;
+        const ExtScoring scs[] = {scoring(1, 4, 6, 1, 6, 1, 100, 5), scoring(1, 4, 6, 1, 6, 1, 20, 5),
+                                  scoring(2, 5, 7, 2, 5, 3, 150, 0), scoring(1, 9, 12, 1, 3, 2, 60, 20)};
+        for (int rep = 0; rep < 6; rep++) {
+            const ExtScoring sc = with_matrix(scs[rep % 4], rep % 3);
+            const std::vector<ExtPair> batch = staggered_batch(rng, tier.lanes, 3);
+            for (int w : {8, 16, 24, 30})   // below the default floor of 31
+                bad += check_batch(tier, sc, batch, w, BSW_COMPACT_GROUPS_AVX2, BSW_COMPACT_MIN_W_DEFAULT,
+                                   "narrow band", moves, retired, &all);
+            const std::vector<ExtPair> one(batch.begin(), batch.begin() + tier.lanes);
+            const std::vector<ExtPair> part(batch.begin(), batch.begin() + tier.lanes - 5);
+            for (int w : {40, 100}) {
+                bad += check_batch(tier, sc, one, w, BSW_COMPACT_GROUPS_AVX2, BSW_COMPACT_MIN_W_DEFAULT,
+                                   "one group", moves, retired, &all);
+                bad += check_batch(tier, sc, part, w, BSW_COMPACT_GROUPS_AVX2, BSW_COMPACT_MIN_W_DEFAULT,
+                                   "partial group", moves, retired, &all);
+            }
+        }
+        CHECK(all.moves == 0);   // nothing compacts
+        CHECK(all.retired == 0);
+        CHECK(all.superblocks == 0);   // and no run is counted: the AVX2 one-group runs pass counted=false
+        CHECK(all.xstops == 0);
         CHECK(bad == 0);
     }
 }
@@ -526,7 +521,7 @@ TEST_CASE("lane compaction: the default setting, the band and batch-size gates a
             return k->lane_compaction_counts();
         };
 #if defined(__aarch64__)
-        const bool on_by_default = bsw8_row_lean_enabled() != 0;   // off on Apple silicon
+        const bool on_by_default = bsw8_row_lean_enabled() != 0;   // off only with -DBSW8_ROW_LEAN=0
         const int default_groups = on_by_default ? BSW_COMPACT_GROUPS_NEON : 0;
 #else
         const bool on_by_default = true;
@@ -536,7 +531,7 @@ TEST_CASE("lane compaction: the default setting, the band and batch-size gates a
         const uint64_t default_superblocks = default_groups > 0 ? (uint64_t)((3 + default_groups - 1) / default_groups) : 0;
         MESSAGE(tier.name << ": compaction " << std::string(on_by_default ? "on" : "off") << " by default");
         CHECK(superblocks(all, 31, -1000, 0).superblocks == default_superblocks);
-        CHECK(superblocks(all, 30, -1000, 0).superblocks == 0);          // w <= 30 keeps the plain wrapper
+        CHECK(superblocks(all, 30, -1000, 0).superblocks == 0);          // w <= 30 does not compact
         CHECK(superblocks(one_group, 100, 8, 0).superblocks == 0);       // one group: nothing to compact
         CHECK(superblocks(all, 100, 0, 0).superblocks == 0);
         CHECK(superblocks(all, 100, -5, 0).superblocks == 0);

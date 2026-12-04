@@ -13,6 +13,7 @@
 #include "doctest/doctest.h"
 #include "bandedSWA.h"
 #include "bsw_batch.h"
+#include "bsw_compact_tiers.h"
 #include "ext_ladder.h"
 #include "x86_tier_caps.h"
 
@@ -24,15 +25,6 @@ using bwa_tests::ExtPair;
 using bwa_tests::ExtResult;
 using bwa_tests::ExtScoring;
 
-ExtScoring scoring(int a, int b, int o_del, int e_del, int o_ins, int e_ins, int zdrop, int end_bonus)
-{
-    ExtScoring sc;
-    sc.a = a; sc.b = b; sc.o_del = o_del; sc.e_del = e_del; sc.o_ins = o_ins; sc.e_ins = e_ins;
-    sc.zdrop = zdrop; sc.pen_clip = end_bonus;
-    sc.fill_mat();
-    return sc;
-}
-
 /// `sc` with an asymmetric --meth-style matrix: kind 1 frees reference C against read T (the
 /// rank-1 path); kind 2 also G against A (the generic matrix path). Kind 0 is symmetric.
 ExtScoring with_matrix(ExtScoring sc, int kind)
@@ -42,10 +34,9 @@ ExtScoring with_matrix(ExtScoring sc, int kind)
     return sc;
 }
 
-using Factory = IBandedPairWiseSW *(*)(int, int, int, int, int, int, const int8_t *, int8_t, int8_t, int);
-
 /// A kernel tier, with its getScores16 lane count and its default groups per superblock (0: it
-/// does not compact the 16-bit kernel).
+/// does not compact the 16-bit kernel). Its own view of BswCompactTier, whose lane count is the
+/// 8-bit one.
 struct Tier {
     std::string name;
     Factory make;
@@ -53,41 +44,13 @@ struct Tier {
     int default_groups;
 };
 
-#if defined(__aarch64__)
-IBandedPairWiseSW *make_neon(int o_del, int e_del, int o_ins, int e_ins, int zdrop, int end_bonus,
-                             const int8_t *mat, int8_t a, int8_t b, int nthreads)
-{
-    return new BandedPairWiseSW(o_del, e_del, o_ins, e_ins, zdrop, end_bonus, mat, a, b, nthreads);
-}
-#endif
-
-/// The tiers with 16-bit compaction that this host runs. As in test_bandedswa_compact.cpp, an
-/// empty list records a WARN, and BWA_REQUIRE_COMPACTION_TIER (1, or a tier name) makes a
-/// missing tier a failure.
+/// The tiers with 16-bit compaction that this host runs (bsw_compact_tiers.h: a tier this host
+/// cannot run is skipped visibly, and BWA_REQUIRE_COMPACTION_TIER makes a missing one a failure).
 std::vector<Tier> compacting_tiers()
 {
     std::vector<Tier> ts;
-#if defined(__aarch64__)
-    ts.push_back({"neon", make_neon, 8, BSW16_COMPACT_GROUPS_NEON});
-#elif defined(__x86_64__) || defined(__i386__)
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx2")) ts.push_back({"avx2", make_bsw_kernel_avx2, 16, BSW16_COMPACT_GROUPS_AVX2});
-    if (bwa_tests::host_runs_avx512bw_kernels())
-        ts.push_back({"avx512bw", make_bsw_kernel_avx512bw, 32, BSW16_COMPACT_GROUPS_AVX512});
-#endif
-    const char *req = std::getenv("BWA_REQUIRE_COMPACTION_TIER");
-    if (req != nullptr && req[0] != '\0' && std::string(req) != "0") {
-        const std::string want(req);
-        const bool named = want != "1";
-        const bool found = named ? std::any_of(ts.begin(), ts.end(), [&](const Tier &t) { return t.name == want; })
-                                 : !ts.empty();
-        if (!found)
-            FAIL("lane compaction 16-bit: BWA_REQUIRE_COMPACTION_TIER=" << want << " but this host has "
-                 << (named ? "no such compacting SIMD tier" : "no compacting SIMD tier"));
-    } else if (ts.empty()) {
-        WARN_MESSAGE(false, "lane compaction 16-bit: this host has no compacting SIMD tier (needs avx2 or "
-                            "avx512bw on x86); the equivalence tests are skipped here");
-    }
+    for (const BswCompactTier &t : bsw_compacting_tiers("lane compaction 16-bit"))
+        ts.push_back({t.name, t.make, t.lanes / 2, t.groups16});
     return ts;
 }
 

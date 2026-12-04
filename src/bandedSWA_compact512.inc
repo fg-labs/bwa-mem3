@@ -40,7 +40,7 @@ struct Bsw8CBuf512 {
  * be allocated and faulted in again each time. */
 static thread_local Bsw8CBuf512 g_bsw8c_buf512;
 
-template <bool SIGNED8, bool CPG>
+template <bool SIGNED8, bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
                                                              uint8_t *seqBufRef,
                                                              uint8_t *seqBufQer,
@@ -124,6 +124,19 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
     const int o_del8 = (uint8_t) (int8_t) this->o_del, e_del8 = (uint8_t) (int8_t) this->e_del;
     /* band-edge write: byte penalties, as the seed row's set1_epi8 / subs_epu8 uses them */
     const int oe_ins8 = (uint8_t) (this->o_ins + this->e_ins), e_ins8 = (uint8_t) this->e_ins;
+
+    /* The exact lane stop (see bsw8_exact_stop_neon in bandedSWA_compact.inc for the bound, and its
+     * AVX2 port in bandedSWA_compact256.inc): the largest cell score any of the kernel's tables can
+     * add. A larger value only loosens the bound. The freed cell's term is redundant: its value is
+     * one of the bsw_amat_bytes_ entries (all 16 mat cells) or w_match, so the NEON and AVX2 bounds,
+     * which leave it out, are complete; it changes nothing here either. */
+    bool xs_on = bsw_exact_stop_enabled();
+    int xmaxsc = std::max((int) this->w_match, (int) this->w_ambig);
+    for (int q = 0; q < 16; q++) xmaxsc = std::max(xmaxsc, std::max((int) bsw_pmat_bytes_[q], (int) bsw_amat_bytes_[q]));
+    xmaxsc = std::max(xmaxsc, (int) bsw_fc_.value);
+    if (CPG) xmaxsc = std::max(xmaxsc, (int) this->cpg_val_);
+    if (xmaxsc < 0) xmaxsc = 0;
+    if (xmaxsc > 127) xs_on = false;
 
     uint64_t live[BSW_COMPACT_GROUPS_MAX];
     uint8_t active[BSW_COMPACT_GROUPS_MAX];
@@ -290,6 +303,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
                 cmpim = cmpim | _mm512_cmpeq_epi8_mask(tail512, head512) | _mm512_cmpgt_epi8_mask(head512, tail512);
                 exit0 = _mm512_mask_blend_epi8(cmpim, exit0, zero512);
             }
+            const bool sbt_inl = !CPG && !gen_mat;   /* see EXT13_CELL8_512_COMMON */
             if (CPG) {
                 // CpG arm (see "CpG arm"): the row split, then the per-cell score
                 __mmask64 rowcpg;
@@ -301,12 +315,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
                     _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH8), sbt11);
                 }
             } else if (!gen_mat) {
-                for (int jp = beg; jp < end; jp++) {
-                    __m512i s2 = _mm512_load_si512((__m512i *)(seq2SoA + jp * SIMD_WIDTH8));
-                    __m512i sbt11;
-                    SBT_PREPASS8_XOR(s10, s2, sbt11, pmat512);
-                    _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH8), sbt11);
-                }
+                /* no pre-pass: the cell loops form this score themselves (sbt_inl) */
             } else if (fc.rank1) {
                 __mmask64 rowfreed = _mm512_cmpeq_epi8_mask(s10, frref512);
                 for (int jp = beg; jp < end; jp++) {
@@ -334,9 +343,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
             __m512i nf_first512 = _mm512_set1_epi8(end - i);       /* see BSW8_NF_TRACK512 */
             __m512i nf_last512  = _mm512_set1_epi8(beg - 1 - i);
             /* the cell loops of smithWaterman512_8Impl, through its own macros */
-            for (j = beg; j < fast_lo; j++)   EXT13_CELL8_512_MASKED
-            for (j = fast_lo; j < fast_hi; j++) EXT13_CELL8_512_FAST
-            for (j = fast_hi; j < end; j++)   EXT13_CELL8_512_MASKED
+            if (sbt_inl) EXT13_ROW8_512(true)
+            else         EXT13_ROW8_512(false)
             {
                 __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(head512, j512) | _mm512_cmpgt_epi8_mask(j512, tail512);
                 h10 = _mm512_mask_blend_epi8(cmp1, h10, hzero512);
@@ -411,6 +419,69 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
                 __m512i index512 = _mm512_mask_mov_epi8(tail512, upd, nf_last512);
                 index512 = _mm512_add_epi8(index512, two512);
                 tail512 = _mm512_min_epi8(index512, qlen_off512);
+            }
+            /* The exact lane stop, in int32 lanes (the bound of bsw8_exact_stop_neon in
+             * bandedSWA_compact.inc, as the AVX2 driver computes it), on the unbiased score bytes.
+             * The narrowed head is at most the lane's first nonzero column, so c0 = i + head is a
+             * valid lower bound for it. Candidates: live lanes with a gscore whose row max is below
+             * their running max (B >= the row max, and B <= max is needed; B < gscore is needed,
+             * which a lane without a gscore never meets). */
+            if (xs_on) {
+                const __m512i rmU = bsw8_unbias512<SIGNED8>(maxRS1, x80_512);
+                const __m512i msU = bsw8_unbias512<SIGNED8>(maxScore512, x80_512);
+                const __mmask64 cand64 = _mm512_movepi8_mask(exit0) & _mm512_cmplt_epu8_mask(rmU, msU) & gset64;
+                if (cand64) {
+                    uint8_t rm_a[SIMD_WIDTH8] __attribute((aligned(64))), ms_a[SIMD_WIDTH8] __attribute((aligned(64)));
+                    int8_t hd_a[SIMD_WIDTH8] __attribute((aligned(64))), me_a[SIMD_WIDTH8] __attribute((aligned(64)));
+                    _mm512_store_si512((__m512i *) rm_a, rmU);
+                    _mm512_store_si512((__m512i *) ms_a, msU);
+                    _mm512_store_si512((__m512i *) hd_a, head512);
+                    _mm512_store_si512((__m512i *) me_a, maxend512);
+                    long sub = (long) o_del8 + (long) (i + 1) * e_del8;
+                    if (sub > 255) sub = 255;
+                    const __m512i z = _mm512_setzero_si512(), one = _mm512_set1_epi32(1);
+                    const __m512i vi = _mm512_set1_epi32(i), vip1 = _mm512_set1_epi32(i + 1);
+                    const __m512i sc = _mm512_set1_epi32(xmaxsc), subv = _mm512_set1_epi32((int) sub);
+                    const __m512i oev = _mm512_set1_epi32(oe_ins8), ev = _mm512_set1_epi32(e_ins8);
+                    const __m512i gb8 = gbest512;   /* gscore bytes (absolute), set on every candidate lane */
+                    uint8_t gb_a[SIMD_WIDTH8] __attribute((aligned(64)));
+                    _mm512_store_si512((__m512i *) gb_a, gb8);
+                    uint64_t stop_bits = 0;
+                    for (int g = 0; g < SIMD_WIDTH8 / 16; g++) {
+                        const int base = g * 16;
+                        const __mmask16 cg = (__mmask16) (cand64 >> base);
+                        if (!cg) continue;
+                        const __m512i rm  = _mm512_cvtepu8_epi32(_mm_load_si128((const __m128i *)(rm_a + base)));
+                        const __m512i ms  = _mm512_cvtepu8_epi32(_mm_load_si128((const __m128i *)(ms_a + base)));
+                        const __m512i hd  = _mm512_cvtepi8_epi32(_mm_load_si128((const __m128i *)(hd_a + base)));
+                        const __m512i me  = _mm512_cvtepi8_epi32(_mm_load_si128((const __m128i *)(me_a + base)));
+                        const __m512i h0v = _mm512_cvtepu8_epi32(_mm_load_si128((const __m128i *)(V.h0 + base)));
+                        const __m512i tl  = _mm512_loadu_si512((const __m512i *)(V.tlenw + base));
+                        const __m512i ql  = _mm512_loadu_si512((const __m512i *)(V.qlenw + base));
+                        const __m512i gb  = _mm512_cvtepu8_epi32(_mm_load_si128((const __m128i *)(gb_a + base)));
+                        const __m512i rows = _mm512_sub_epi32(tl, vip1);
+                        /* nonzero cells of row i, from column c0 on */
+                        const __m512i c0 = _mm512_add_epi32(hd, vi);
+                        __m512i st = _mm512_max_epi32(_mm512_min_epi32(rows, _mm512_sub_epi32(ql, c0)), z);
+                        __m512i B = _mm512_add_epi32(rm, _mm512_mullo_epi32(st, sc));
+                        /* the column -1 seed */
+                        const __m512i s1 = _mm512_max_epi32(_mm512_sub_epi32(h0v, subv), z);
+                        st = _mm512_max_epi32(_mm512_min_epi32(rows, ql), z);
+                        B = _mm512_mask_max_epi32(B, _mm512_cmpgt_epi32_mask(s1, z), B, _mm512_add_epi32(s1, _mm512_mullo_epi32(st, sc)));
+                        /* the never-computed seed row, from column clo = i + maxend - 1 on */
+                        const __m512i clo = _mm512_max_epi32(_mm512_add_epi32(me, _mm512_sub_epi32(vi, one)), one);
+                        const __m512i s2 = _mm512_max_epi32(_mm512_sub_epi32(_mm512_sub_epi32(h0v, oev),
+                                                            _mm512_mullo_epi32(_mm512_sub_epi32(clo, one), ev)), z);
+                        st = _mm512_max_epi32(_mm512_min_epi32(rows, _mm512_add_epi32(_mm512_sub_epi32(ql, clo), one)), z);
+                        B = _mm512_mask_max_epi32(B, _mm512_cmpgt_epi32_mask(s2, z), B, _mm512_add_epi32(s2, _mm512_mullo_epi32(st, sc)));
+                        const __mmask16 stop = cg & _mm512_cmpgt_epi32_mask(gb, B) & _mm512_cmple_epi32_mask(B, ms);
+                        stop_bits |= (uint64_t) stop << base;
+                    }
+                    if (stop_bits) {
+                        exit0 = _mm512_mask_blend_epi8((__mmask64) stop_bits, exit0, zero512);
+                        compact_counts_.xstops += bsw_early_stops(stop_bits, V.mlenw, i);
+                    }
+                }
             }
             maxend512 = _mm512_subs_epi8(maxend512, one512);   /* frame shift, saturating */
             head512 = _mm512_sub_epi8(head512, one512);
@@ -579,15 +650,17 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                                                          int32_t w,
                                                          int K)
 {
+    const bool sgn = bsw8_gap_bytes_fit_int8(o_del, e_del, o_ins, e_ins);
     if (cpg_) {
-        if (bsw8_gap_bytes_fit_int8(o_del, e_del, o_ins, e_ins))
-            smithWatermanBatchWrapper8CompactImpl<true, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
-        else
-            smithWatermanBatchWrapper8CompactImpl<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
-    } else if (bsw8_gap_bytes_fit_int8(o_del, e_del, o_ins, e_ins))
-        smithWatermanBatchWrapper8CompactImpl<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+        if (sgn) smithWatermanBatchWrapper8CompactImpl<true, true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+        else     smithWatermanBatchWrapper8CompactImpl<false, true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+    } else if (bsw_share_oe()) {
+        if (sgn) smithWatermanBatchWrapper8CompactImpl<true, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+        else     smithWatermanBatchWrapper8CompactImpl<false, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+    } else if (sgn)
+        smithWatermanBatchWrapper8CompactImpl<true, false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
     else
-        smithWatermanBatchWrapper8CompactImpl<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
+        smithWatermanBatchWrapper8CompactImpl<false, false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, K);
 }
 
 #endif  /* __AVX512BW__ */

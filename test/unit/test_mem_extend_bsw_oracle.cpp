@@ -52,7 +52,7 @@
 //     too narrow for the deletion, -A 2, a seed too small for the first base,
 //     and z-drop at exactly its threshold (7 stops, 8 does not, 0 is off);
 //   - the oracle against the kernels at scorings and inputs the existing
-//     comparisons do not use: -O 5,7 -E 2,1, -A 2, the --meth OT matrix, bands
+//     comparisons do not use: -O 5,7 -E 2,1, -O 5,6 -E 2,1, -A 2, the --meth OT matrix, bands
 //     of 1 and 200 (the wide-band retry), seeds of 0 or below (the --meth
 //     rescored seeds), seeds at the 8-bit kernel's score ceiling, and short
 //     queries whose band clamp decides gscore.
@@ -623,11 +623,16 @@ void check_random(const Scoring *scorings, int n_scorings, uint32_t seed) {
 
 TEST_CASE("banded SW oracle: random and adversarial pairs equal the ksw_extend2 model in every lane"
           * doctest::test_suite("unit/bandedswa")) {
+    // The kernels share one M - oe between the two gap opens when o_del + e_del == o_ins + e_ins
+    // (bsw_share_oe) and compute both otherwise, so each instantiation is covered: the defaults
+    // and -O 5,6 -E 2,1 (equal sums from unequal opens and extends) run the shared one, and
+    // -O 5,7 -E 2,1 (sums 7 and 8) the general one.
     const Scoring scorings[] = {
         scoring(1, 4, 6, 1, 6, 1, 100, 5),  // bwa-mem3 defaults
         scoring(1, 4, 5, 2, 7, 1, 30, 5),   // -O 5,7 -E 2,1 -d 30: gaps priced apart
+        scoring(1, 4, 5, 2, 6, 1, 30, 5),   // -O 5,6 -E 2,1 -d 30: equal open costs, unequal extends
     };
-    check_random(scorings, 2, 424242u);
+    check_random(scorings, 3, 424242u);
 }
 
 TEST_CASE("banded SW oracle: random pairs under -A 2 and the --meth OT matrix equal the ksw_extend2 model in every lane"
