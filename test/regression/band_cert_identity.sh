@@ -216,6 +216,11 @@ fi
 # two sides of the deletion lie on different diagonals and are both extended and
 # kept, but only one region reaches the SAM: these pairs supply most of the
 # finalized regions absent from the SAM that the check further down counts.
+# Both runs set BWA3_EXT_WIDE_MINLEN above every read length: these 271-299 bp
+# read1s are longer than its default (151), and the wider hold-back would hold
+# back the seed past the deletion, which Pass 3 then purges unextended (25 absent
+# regions instead of 217). The A/B under test is band_cert on vs off; which
+# seeds the staged extension holds back is pinned by staged_ext_byte_identity.sh.
 # The committed trace check below observes the stored band at the real selector
 # and compares each finalized score/truesc/qb/rb/qe/re/w with the full-width ladder
 # before mem_reg2aln can mask a difference. All of these long extensions land in the
@@ -318,8 +323,8 @@ def_sam="$BAND_CERT_WORK_DIR/default.sam"
 raw_sam="$BAND_CERT_WORK_DIR/no_band_cert.sam"
 def_trace="$BAND_CERT_WORK_DIR/default.trace"
 raw_trace="$BAND_CERT_WORK_DIR/no_band_cert.trace"
-BWA3_BAND_CERT_TRACE=1 "$BWA_MEM3" mem "$ref" "$r1" "$r2" > "$def_sam" 2> "$def_trace"
-BWA3_BAND_CERT_TRACE=1 "$BWA_MEM3" mem --no-band-cert "$ref" "$r1" "$r2" > "$raw_sam" 2> "$raw_trace"
+BWA3_EXT_WIDE_MINLEN=1000000 BWA3_BAND_CERT_TRACE=1 "$BWA_MEM3" mem "$ref" "$r1" "$r2" > "$def_sam" 2> "$def_trace"
+BWA3_EXT_WIDE_MINLEN=1000000 BWA3_BAND_CERT_TRACE=1 "$BWA_MEM3" mem --no-band-cert "$ref" "$r1" "$r2" > "$raw_sam" 2> "$raw_trace"
 
 # Observe the stored band at the real selector, then compare the real finalized
 # scores, region coordinates and band (score, truesc, qb, rb, qe, re, w) before

@@ -850,6 +850,18 @@ jobs:
         if: matrix.os == 'ubuntu-24.04-arm'
         run: BWA_MEM3=./bwa-mem3 bash test/regression/mem_pair_cli.sh
 
+      - name: byte-identity staged extension at the aarch64 default (three second batches)
+        # staged_ext_byte_identity.sh also runs in canonical-regressions, on x86,
+        # where the default is one second batch. aarch64 defaults to three
+        # (EXT_WAVES_DEFAULT), so this row compares the shipped aarch64 default
+        # (its default-mode runs) with --keep-contained-ext. About 15 s.
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          BWA_MEM3=./bwa-mem3 \
+          STAGED_EXT_PHIX_FA=test/fixtures/phix.fa \
+          STAGED_EXT_WORK_DIR=/tmp/staged-ext-bytes \
+          bash test/regression/staged_ext_byte_identity.sh
+
       - name: Build doctest framework and unit binary
         # Invoke via the parent `test-binaries` target so ARCH_FLAGS
         # propagate from libbwa.a's build into the test CXXFLAGS. Ensures

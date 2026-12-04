@@ -8415,15 +8415,22 @@ static inline bool ext_xdiag_seen(int64_t *h, uint64_t mask, int64_t diag)
  *  - Pass 1 DEFERS a seed that lies on the diagonal of an earlier seed of its
  *    chain (the pieces of one alignment split by mismatches, and the shorter
  *    re-seeded copies inside a long seed): the earlier seed's extension nearly
- *    always covers it. A deferred seed is not staged; its alnreg keeps the H0_
- *    coordinates Pass 1 gave it. Every other seed is staged and extended in the
- *    main batch, exactly as without staging.
+ *    always covers it. On a read longer than BWA3_EXT_WIDE_MINLEN (151 bp) it
+ *    defers every seed but the chain's first. A deferred seed is not staged;
+ *    its alnreg keeps the H0_ coordinates Pass 1 gave it. Every other seed is
+ *    staged and extended in the main batch, exactly as without staging.
  *  - Pass 3 runs unchanged over every seed. A deferred seed it purges costs
  *    nothing more. When it is about to KEEP a seed that was never extended it
  *    needs that seed's alnreg, so it pauses the read there.
- *  - The paused reads' remaining deferred seeds are staged and extended in one
- *    second batch (no more pauses are then possible), and Pass 3 resumes each
- *    read at the seed it paused on.
+ *  - The paused reads are finished in up to BWA3_EXT_WAVES second batches
+ *    (EXT_WAVES_DEFAULT: 3 on aarch64, 1 on x86; a read of at most
+ *    BWA3_EXT_WIDE_MINLEN bases always finishes in the first). Each wave but
+ *    the last extends only the seed each read paused on, and Pass 3 resumes
+ *    the read there; the next deferred seed it reaches is often contained in
+ *    that seed's alnreg, so it is purged without being extended, and the read
+ *    may pause again. The last wave extends every deferred seed the paused
+ *    reads still hold (no more pauses are then possible). A read paused for
+ *    the fallback scan below has all its deferred seeds ahead extended next.
  *
  * This is exact because the choice of which seeds to defer only moves work: a
  * seed is skipped only when Pass 3's own test, on the alnregs it has kept,
@@ -8433,13 +8440,28 @@ static inline bool ext_xdiag_seen(int64_t *h, uint64_t mask, int64_t diag)
  * that enters it with deferred seeds still ahead is paused first as well.
  *
  * BWA3_EXT_WAVES=0 defers nothing (every seed is extended in the main batch). */
+/* Default wave count: 3 on aarch64, 1 elsewhere. On long reads the later waves
+ * cut extension jobs ~1.5% and CPU ~1% on Graviton 4, but their extra small
+ * batches cost more than that on x86 (Sapphire Rapids +0.6% CPU, Zen 4 neutral). */
+#if defined(__aarch64__)
+#define EXT_WAVES_DEFAULT 3
+#else
+#define EXT_WAVES_DEFAULT 1
+#endif
+/* Default BWA3_EXT_WIDE_MINLEN (read in mem_chain2aln_across_reads_V2). */
+#define EXT_WIDE_MINLEN_DEFAULT 151
+/* BWA3_EXT_WAVES, read once: a non-negative integer (rescue_env.h's reader, so a malformed
+ * value is reported and takes the default). 0 defers nothing; n > 0 finishes the paused reads
+ * in at most n second batches. */
+static int ext_waves()
+{
+    static const int waves = rescue_env_int("BWA3_EXT_WAVES", EXT_WAVES_DEFAULT);
+    return waves;
+}
 static int ext_staged_mode()   /* -1: off (two-wave path); 0: on, defer nothing; 1: on */
 {
-    /* rescue_env.h's readers, so these parse as the other knobs do: BWA3_EXT_STAGED is off for a
-     * value starting with '0'; BWA3_EXT_WAVES is a non-negative integer (0 defers nothing, any
-     * other value is the default), and a malformed one is reported and takes the default. */
-    static const int mode = !rescue_env_on("BWA3_EXT_STAGED") ? -1
-                          : rescue_env_int("BWA3_EXT_WAVES", 1) > 0 ? 1 : 0;
+    /* BWA3_EXT_STAGED is off for a value starting with '0' (rescue_env_on). */
+    static const int mode = !rescue_env_on("BWA3_EXT_STAGED") ? -1 : ext_waves() > 0 ? 1 : 0;
     return mode;
 }
 
@@ -9370,6 +9392,11 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     const int ext_mode = ext_staged_mode();
     const bool staged = ext_mode >= 0 && opt->skip_contained_ext;
     const bool ext_defer = staged && ext_mode > 0;
+    /* Reads longer than this defer every seed but each chain's first (below) and may take
+     * more than one second batch (the wave loop); on 150 bp WGS both cost more than they
+     * save. BWA3_EXT_WIDE_MINLEN sets it: a large value turns the wider deferral off and
+     * keeps every read to one second batch, and 0 applies both to every read. */
+    static const int ext_wide_minlen = rescue_env_int("BWA3_EXT_WIDE_MINLEN", EXT_WIDE_MINLEN_DEFAULT);
     static thread_local std::vector<int32_t> xlast_tl;
     std::vector<int32_t> &xlast = xlast_tl;
     /* A chain with many distinct diagonals (a repeat) answers the seen-diagonal test from an
@@ -9646,6 +9673,17 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                  * Pass 2 and the second wave. Everything the second wave needs
                  * that Pass 1 set on `a` (meth_strand_hyp above, seedlen0, c, ...)
                  * is already in place at this point. */
+                /* On a read longer than ext_wide_minlen, defer every seed but
+                 * the chain's first, whatever its diagonal. A long read's chain
+                 * usually has seeds on other diagonals too (pieces split by an
+                 * indel, or a nearby repeat copy), and the first seed's extension
+                 * nearly always covers them, so Pass 3 purges them. Which seeds
+                 * are deferred only moves work (see ext_staged_mode). */
+                if (ext_defer && k < c->n - 1 && l_query > ext_wide_minlen) {
+                    xlast[l] = (int32_t)(av->n - 1);
+                    chain_stat(CHS_STAGED_DEFERRED);
+                    continue;
+                }
                 /* Staged extension: defer a seed on the diagonal of an earlier
                  * seed of this chain (see ext_staged_mode). Like the two-wave
                  * deferral below, it leaves the slot at H0_ with everything
@@ -10612,7 +10650,9 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
      * the read in the fallback scan while deferred seeds lie ahead. Nothing is
      * written for the seed it pauses on. A resumed call first rebuilds the
      * kept-set index and the fallback state from the slots below `resume`:
-     * srt2 marks the purged ones, lim[l] already counts the kept ones. */
+     * srt2 marks the purged ones, lim[l] already counts the kept ones. A
+     * fallback-scan pause, which needs every deferred seed ahead extended, is
+     * returned as ~slot (<= -2; see p3_pause). */
     auto p3_read = [&](int l, int resume) -> int {
         int s_start = 0, s_end = 0;
         uint32_t *srtg = srtgg + lim_g[l];
@@ -10740,8 +10780,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                  * seed's alnreg. Pause the read if it was deferred. */
                 if (staged && xlast[l] >= 0 && av_v[l].a[s->aln].qb == H0_)
                     return s->aln;
-                /* After the second batch nothing is held back in this read, so a seed Pass 3
-                 * keeps on resuming must have been extended. Fires under -DNDEBUG. */
+                /* A seed still held back paused the read just above, so one Pass 3 keeps
+                 * on resuming must have been extended. Fires under -DNDEBUG. */
                 if (resume > 0)
                     xassert(!staged || av_v[l].a[s->aln].qb != H0_,
                             "staged extension: resumed Pass 3 kept a seed that was never extended");
@@ -10759,16 +10799,23 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                  * deferred ones among them extended first. */
                 if (entered_fallback && staged && xlast[l] > s->aln) {
                     chain_stat(CHS_STAGED_FULL_READS);
-                    return s->aln + 1;
+                    return ~(s->aln + 1);
                 }
             }
         }
         return -1;
     };
 
-    /* (read, slot to resume at) of the reads Pass 3 paused on */
-    static thread_local std::vector<std::pair<int32_t, int32_t>> xpaused_tl;
-    std::vector<std::pair<int32_t, int32_t>> &xpaused = xpaused_tl;
+    /* (read, slot to resume at, whole rest of the read) of the reads Pass 3
+     * paused on */
+    struct XPause { int32_t l, at; bool full; };
+    /* p3_read's pause result -> (read, slot to resume at, whole rest of the read) */
+    auto p3_pause = [](int l, int at) -> XPause {
+        return at >= 0 ? XPause{l, at, false} : XPause{l, ~at, true};
+    };
+    static thread_local std::vector<XPause> xpaused_tl, xnext_tl;
+    std::vector<XPause> &xpaused = xpaused_tl;
+    std::vector<XPause> &xnext = xnext_tl;
     xpaused.clear();
     for (int l=0; l<nseq; l++)
     {
@@ -10776,25 +10823,35 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
          * two reads on and their first seeds one on. */
         ext_prefetch_chain_lists_ahead(chain_ar, l, nseq, 2);
         const int at = p3_read(l, 0);
-        if (at >= 0) xpaused.push_back({l, at});
+        if (at != -1) xpaused.push_back(p3_pause(l, at));
     }
 
-    /* Staged extension, second batch: extend every deferred seed the paused
-     * reads still hold (from the pause slot on; the ones below it are purged),
-     * then finish those reads. A seed is staged against its chain's window and
-     * the read's extension query re-derived as Pass 1 derived them (the same
-     * inputs, so the same bytes), and scored into its own slot, so its alnreg
-     * is the one the main batch would have produced. */
-    if (!xpaused.empty()) {
+    /* Staged extension, second batches (see ext_staged_mode). In each wave but
+     * the last, a read paused on a seed it keeps has only that seed extended; a
+     * read paused for the fallback scan, and every read in the last wave, has
+     * every deferred seed it still holds extended, as does a read no longer than
+     * ext_wide_minlen in every wave (from the pause slot on; the
+     * ones below it are purged). Then Pass 3 resumes each read, which can pause
+     * it again before the last wave. A seed is staged against its chain's
+     * window and the read's extension query re-derived as Pass 1 derived them
+     * (the same inputs, so the same bytes), and scored into its own slot, so
+     * its alnreg is the one the main batch would have produced. */
+    const int n_waves = ext_waves() > 0 ? ext_waves() : 1;
+    for (int wave = 1; !xpaused.empty(); wave++) {
+        const bool last = wave >= n_waves;
         reset_staging();
-        for (const auto &pz : xpaused) {
-            const int l = pz.first, from = pz.second;
+        for (const XPause &pz : xpaused) {
+            const int l = pz.l, from = pz.at;
             const int l_query = seq_[l].l_seq;
+            /* Short reads (<= BWA3_EXT_WIDE_MINLEN) finish in one wave: on 150 bp
+             * WGS the later waves save fewer jobs than their extra batches cost. */
+            const bool all = last || pz.full || l_query <= ext_wide_minlen;
             mem_chain_v *chn = &chain_ar[l];
             mem_alnreg_v *av = &av_v[l];
             const uint32_t *srt2 = srtgg + lim_g[l];
             const uint8_t *query = NULL;
-            for (int j = 0; j < chn->n; srt2 += chn->a[j].n, j++) {
+            bool done = false;
+            for (int j = 0; j < chn->n && !done; srt2 += chn->a[j].n, j++) {
                 mem_chain_t *c = &chn->a[j];
                 uint8_t *rseq = 0;
                 int chain_band = 0;
@@ -10804,6 +10861,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                     const mem_seed_t *ds = &c->seeds[srt2[k]];
                     mem_alnreg_t *da = &av->a[ds->aln];
                     if (ds->aln < from || da->qb != H0_) continue;
+                    if (!all && ds->aln != from) continue;
                     if (!have_window) {
                         int chain_max_n_hits = 1;
                         chain_band = derive_chain_window(c, l_query, rseq, chain_max_n_hits);
@@ -10816,18 +10874,25 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                                          opt, fp_o_min, fp_e_min, fp_x_threshold,
                                          sctx);
                     chain_stat(CHS_STAGED_LATE);
+                    if (!all) { done = true; break; }
                 }
             }
-            xlast[l] = -1;   /* nothing deferred is left in this read */
+            /* A paused-on seed is a deferred one, so a partial wave stages it. */
+            xassert(all || done, "staged extension: the seed a read paused on was not deferred");
+            if (all) xlast[l] = -1;   /* nothing deferred is left in this read */
         }
         if (numPairsLeft > 0 || numPairsRight > 0) {
             run_extension_batch();
             chain_stat(CHS_STAGED_BATCHES);
         }
-        for (const auto &pz : xpaused) {
-            const int again = p3_read(pz.first, pz.second);   /* finishes the read */
-            xassert(again < 0, "staged extension: Pass 3 paused on a read with nothing deferred left");
+        xnext.clear();
+        for (const XPause &pz : xpaused) {
+            const int at = p3_read(pz.l, pz.at);
+            xassert(!last || at == -1,
+                    "staged extension: Pass 3 paused on a read with nothing deferred left");
+            if (at != -1) xnext.push_back(p3_pause(pz.l, at));
         }
+        xpaused.swap(xnext);
     }
     /* srtgg stays with the thread (t_srtgg). */
     free(srt);
