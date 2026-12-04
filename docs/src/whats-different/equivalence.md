@@ -183,7 +183,9 @@ tags. It is counted separately from repeat, crowded and incomplete reads. Conver
 not accepted for the TAPS/neutral scoring this kind requires. An unfinished best stratum can
 also change the conversion winner and either count, so incomplete reads do not claim `X0` or
 `X1` even as lower bounds.
-Certificate-enabled reads keep the ordinary lookup budget (4,596 rows by default); it marks a read
+Certificate-enabled reads keep the ordinary lookup budget (4,596 rows) by default.
+`--meth-cert-budget` sets it; a larger budget can complete more reads, and output changes only when
+it is given ([#836](https://github.com/fg-labs/bwa-mem3/pull/836)). The budget marks a read
 incomplete when required work remains, not merely when the final interval fills it exactly. A read
 that no certificate can end within the budget's remainder binds early, as reads without certificates
 do: at most 64 more SA lookups, taken in the order its hits were found, then incomplete at MAPQ 0

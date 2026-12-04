@@ -104,6 +104,7 @@ and the name it has there when it differs.
 | `--ref-span-insert` | new | off | Measure inserts from the alignments' reference spans, not read lengths, so indels count; paired input required |
 | `--exact-rescue-window` | new | off; on under `--meth` | Round the mate-rescue window outward from the insert range instead of truncating it as sampe does (see [Mate-rescue window bounds](#mate-rescue-window-bounds)); paired input required. `--no-exact-rescue-window` turns it off, including under `--meth` |
 | `-P` | sampe | off | Accepted and ignored: the index is always in memory |
+| `--meth-cert-budget INT` | new | 4596 | SA lookups a single-end `--meth` read verified with saturation certificates may make before it ends incomplete (1-65536; requires `--meth`; single-end input only, not with `-N` or `--known-snvs`) |
 | `--known-snvs FILE` | new | off | Place reads carrying a known SNV's ALT allele as on a genome holding both alleles, and tag reads over a site with `XV:Z` (see [Known SNVs](#known-snvs---known-snvs)) |
 | `-v INT` | new | 3 | 0-2 suppress progress, 3 reports progress, 4 adds lookup/window/incomplete diagnostics; some errors and warnings still print at 0 |
 | `--bam` | new | off | Write BAM instead of SAM |
@@ -577,7 +578,8 @@ share the sparser copy, coordinate with other users of shared memory, run
 `aln --meth[=emseq|taps|5base]` aligns converted reads with the backtracking search. It takes the
 same `--meth`, `--meth-context`, `--meth-scoring` and `--meth-tags` options as
 [`mem --meth`](mem.md), with the same values, defaults and checks, plus `--set-as-failed` and
-`--meth-mapq` (below), for single-end and paired-end input. Single-end support was added in
+`--meth-mapq` (below), for single-end and paired-end input, and `--meth-cert-budget` (below) for
+single-end input only. Single-end support was added in
 [#749](https://github.com/fg-labs/bwa-mem3/pull/749); paired-end and CpG support in
 [#750](https://github.com/fg-labs/bwa-mem3/pull/750). Every chemistry requires both the original and
 converted indices written by `bwa-mem3 index --meth`; give the reference prefix
@@ -679,9 +681,12 @@ fixed-seed primary positions and placement-dependent tags need not match that ea
 Conversion-blind is rejected with TAPS/5base or neutral scoring, so this kind is not a
 conversion-blind `-R` stop.
 
-Other reads verify every row up to the same 4,596-row lookup budget as reads without the
-certificates (with `-N`, a negative penalty, `--known-snvs` or before pairing is decided for
-paired-end input). The lookup budget makes a read incomplete only when it leaves a required
+Other reads verify every row up to their lookup budget. Reads without certificates (with `-N`, a
+negative penalty, `--known-snvs` or before pairing is decided for paired-end input) have 4,596
+rows. Reads verified with certificates have `--meth-cert-budget`, the same 4,596 rows unless it is
+given, and that budget alone bounds their lookups: a read whose best stratum is still open goes on
+past 4,596 lookups when `--meth-cert-budget` is larger, until a certificate, its budget or the
+CIGAR budget ends it. The lookup budget makes a read incomplete only when it leaves a required
 interval unfinished, not merely when the last interval exactly fills the budget. A read that no
 certificate can end within the budget's remainder binds early, as reads without certificates do:
 it makes at most 64 more SA lookups, in the order its hits were found, to choose a best-known
@@ -888,8 +893,9 @@ estimate as candidate refinement and keeps its own 64 MiB cumulative CIGAR budge
 rescued end; unlike the candidate cap, exceeding it exits with an error. It
 restores trimmed tails before legacy CIGAR splitting.
 
-The per-read SA lookup budget is a single total of 4596 by default, for reads verified with
-certificates (above) too, not separate best/second-stratum budgets. Lookup or `-m` exhaustion retains a best-known
+The per-read SA lookup budget is a single total of 4596 by default (reads verified with
+certificates take `--meth-cert-budget`, above, which defaults to the same total), not separate
+best/second-stratum budgets. Lookup or `-m` exhaustion retains a best-known
 placement when available, marks it as a repeat with MAPQ 0, and omits exact
 `X0`/`X1`/`XA` claims. Without certificates, candidate rows are resolved in batches; once a
 batch holds more rows than the budget has left, the read is incomplete whatever they resolve to,
@@ -919,7 +925,9 @@ if it is within the `-n` limit and its cost is within `-M` of the best retained 
 (or with `-N`), the read is marked incomplete as above (MAPQ 0, no exact
 `X0`/`X1`/`XA`). A candidate over the `-n` limit is dropped first and never marks
 the read incomplete, even with `-N`. `-v 4` reports
-lookup, window, dropped and incomplete counts.
+lookup, window, dropped and incomplete counts, and for reads verified with certificates how many
+wide intervals (more than 256 rows) were verified in pseudo-random order, their lookups, and how
+many a certificate ended early or were verified whole.
 
 ## Notes
 

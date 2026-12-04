@@ -32,6 +32,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -636,6 +637,45 @@ TEST_CASE("aln_meth: a repeat certificate reports the full X0 and draws its prim
     for (const auto &d : drawn) chi2 += (d.second - 40.0) * (d.second - 40.0) / 40.0;
     CAPTURE(chi2);
     CHECK(chi2 < 59.7);
+}
+
+TEST_CASE("aln_meth: --meth-cert-budget bounds a certificate read's lookups")
+{
+    // read_r's 31 collapsed loci certify as a repeat under -R 5 with the default budget (X0 31). With
+    // 8 lookups the best stratum cannot close: the read ends incomplete (MAPQ 0, no X0).
+    const std::string fq = write_fq("cert-budget-cli.fq", {ref().read_r});
+    const std::vector<std::string> opts = {"--meth=taps", "--meth-scoring", "collapsed", "-n", "2", "-l", "1024", "-R", "5"};
+    auto with = [&](std::vector<std::string> extra) { auto o = opts; o.insert(o.end(), extra.begin(), extra.end()); return run_aln(o, {fq}); };
+    const auto full = with({});
+    const int verbose = bwa_verbose;
+    std::string log;
+    std::vector<Rec> tight;
+    {
+        bwa_tests::StderrCapture capture;
+        tight = with({"--meth-cert-budget", "8", "-v", "4"});
+        log = capture.text();
+    }
+    bwa_verbose = verbose;
+    REQUIRE(full.size() == 1); REQUIRE(tight.size() == 1);
+    // the one read made at most 8 SA lookups, and ended incomplete
+    const auto at = log.find(" SA lookups (");
+    REQUIRE(at != std::string::npos);
+    const auto from = log.rfind(", ", at) + 2;
+    CHECK(std::stol(log.substr(from, at - from)) <= 8);
+    CHECK(log.find("; 1 incomplete;") != std::string::npos);
+    CHECK(tag_value(full[0], "X0:i") == "31");
+    CHECK(tight[0].mapq == 0);
+    CHECK(tight[0].tag.count("X0:i") == 0);
+    CHECK(tight[0].rname == "c3");
+    // the range's ends are accepted; the largest gives the default's certificate here
+    const auto widest = with({"--meth-cert-budget", "65536"}), narrowest = with({"--meth-cert-budget", "1"});
+    REQUIRE(widest.size() == 1); REQUIRE(narrowest.size() == 1);
+    CHECK(tag_value(widest[0], "X0:i") == "31");
+    CHECK(narrowest[0].tag.count("X0:i") == 0);
+    // the default is the ordinary budget: giving it explicitly changes no record
+    const auto ordinary = with({"--meth-cert-budget", "4596"});
+    REQUIRE(ordinary.size() == 1);
+    CHECK(ordinary[0].raw_fields == full[0].raw_fields);
 }
 
 TEST_CASE("aln_meth: a repeat certificate's draws do not depend on the thread count")
@@ -2372,6 +2412,7 @@ TEST_CASE("aln_meth: a duplicate copies only the loci it keeps, and trim release
 {
     namespace ba=bwa_aln;
     ba::aln_meth_read_t src;src.main=0;src.c1=6;src.c2=4;src.hyp=1;src.n_lookups=99;
+    src.n_wide=2;src.n_wide_rows=300;src.n_wide_cert=1;src.n_wide_done=1;
     // Every locus has 64 CIGAR operations (for the capacity checks), each list its own, so a copy
     // of the wrong locus's CIGAR shows.
     std::vector<std::vector<uint32_t>> input_cigar;
@@ -2422,6 +2463,8 @@ TEST_CASE("aln_meth: a duplicate copies only the loci it keeps, and trim release
         CHECK(cigar_of(dup,dup.hits[0])==input_cigar[oracle(seed)/100]);
         CHECK(dup.c1==6);CHECK(dup.c2==4);CHECK(dup.hyp==1);CHECK(dup.flags==0);
         CHECK(dup.n_lookups==0);
+        CHECK(std::make_tuple(dup.n_wide,dup.n_wide_rows,dup.n_wide_cert,dup.n_wide_done)==std::make_tuple(0L,0L,0L,0L));
+        CHECK(src.n_wide_rows==300); // the copy's work stays with the representative
         CHECK(src.hits.size()==10);CHECK(src.cig.size()==640);CHECK(src.n_lookups==99); // the representative is untouched
 
         // Keeping strata, or a list short enough to print as XA, copies every locus.
@@ -3419,6 +3462,8 @@ TEST_CASE("aln_meth: the work report distinguishes certificates from ordinary re
     result[2].cert = ba::ALN_METH_CERT_CROWDED;
     result[3].flags = ba::ALN_METH_BIND_BEST;
     result[4].cert = ba::ALN_METH_CERT_SATURATED;
+    result[1].n_wide = 2; result[1].n_wide_rows = 300; result[1].n_wide_cert = 1;
+    result[4].n_wide = 1; result[4].n_wide_rows = 257; result[4].n_wide_done = 1;
     const int verbose = bwa_verbose;
     bwa_verbose = 4;
     std::string text;
@@ -3430,9 +3475,28 @@ TEST_CASE("aln_meth: the work report distinguishes certificates from ordinary re
     bwa_verbose = verbose;
     CHECK(text.find("; 1 incomplete;") != std::string::npos);
     CHECK(text.find("; 1 repeat certificates; 1 crowded certificates; 1 saturated certificates;") != std::string::npos);
+    CHECK(text.find("; 3 wide intervals verified in pseudo-random order (557 SA lookups; 1 ended by a certificate, 1 completed);")
+          != std::string::npos);
 }
 
-TEST_CASE("aln_meth: certificate score and ordinary-budget boundaries preserve give-up decisions")
+TEST_CASE("aln_meth: the certificate lookup cap is --meth-cert-budget, else the ordinary budget")
+{
+    namespace ba = bwa_aln;
+    ba::aln_meth_opt_t mo;
+    CHECK(mo.cert_budget == -1);
+    CHECK(ba::aln_meth_cert_cap(&mo) == 4596); // p_best + p_second
+    mo.p_best = 40; mo.p_second = 2;
+    CHECK(ba::aln_meth_cert_cap(&mo) == 42);
+    mo.p_best = -50; // a negative total is no budget at all
+    CHECK(ba::aln_meth_cert_cap(&mo) == 0);
+    for (int budget : {0, 1, 65536}) {
+        CAPTURE(budget);
+        mo.cert_budget = budget;
+        CHECK(ba::aln_meth_cert_cap(&mo) == budget);
+    }
+}
+
+TEST_CASE("aln_meth: an open best stratum neither certifies nor gives up on the ordinary budget")
 {
     namespace ba = bwa_aln;
     for (bool conversions : {false, true})
@@ -3459,13 +3523,13 @@ TEST_CASE("aln_meth: certificate score and ordinary-budget boundaries preserve g
                         row.pos = row.alignment.rb = 100 * i;
                         result.occ.push_back(row);
                     }
+                    // Past the ordinary budget or not, a tie-break repeat whose best stratum is still
+                    // open (next == 3) goes on: only its lookup budget (flush_cert) can end it.
                     const bool repeat = next > 3;
-                    // Exactly filling the ordinary budget is not past it: such a read can still complete.
-                    const bool give_up = next == 3 && conversions && lookups > budget;
-                    CHECK(ba::aln_meth_boundary(&slot, next) == (repeat || give_up));
+                    CHECK(ba::aln_meth_boundary(&slot, next) == repeat);
                     CHECK(result.cert == (repeat ? ba::ALN_METH_CERT_REPEAT : 0));
-                    CHECK(result.flags == (give_up ? ba::ALN_METH_BIND_BEST : 0));
-                    CHECK(slot.stop == (repeat ? ba::ALN_METH_STOP_CERT : give_up ? ba::ALN_METH_STOP_LOOKUP : 0));
+                    CHECK(result.flags == 0);
+                    CHECK(slot.stop == (repeat ? ba::ALN_METH_STOP_CERT : 0));
                     CHECK(result.n_lookups == lookups);
                     free(opt);
                 }
@@ -3829,6 +3893,15 @@ TEST_CASE("aln_meth: a read whose best stratum cannot close within the cap binds
         CHECK(result.n_lookups == test.lookups);
         CHECK(result.flags == (test.incomplete ? ba::ALN_METH_BIND_BEST : 0));
         CHECK(result.cert == (test.repeat ? ba::ALN_METH_CERT_REPEAT : 0));
+        // The 257-row interval is wide: verified in pseudo-random order unless the read binds
+        // (a doomed read takes its rows in the order they were found).
+        const auto wide = [&] { return std::make_tuple(result.n_wide, result.n_wide_rows, result.n_wide_cert, result.n_wide_done); };
+        const std::string name = test.name;
+        if (name == "width equals the full remainder" || name == "no best that fits the cap keeps searching" ||
+            name == "cached interval costs no further lookups")
+            CHECK(wide() == std::make_tuple(1L, 257L, 0L, 1L));
+        if (name == "closed best can still certify") CHECK(wide() == std::make_tuple(1L, 64L, 1L, 0L));
+        if (name == "open zero-cost best binds") CHECK(wide() == std::make_tuple(0L, 0L, 0L, 0L));
         if (test.cached) {
             // A different gap path reaches the fully resolved interval, not a duplicate hit.
             entry.n_mm = 0; entry.n_del = entry.n_gapo = 1;
@@ -3838,6 +3911,7 @@ TEST_CASE("aln_meth: a read whose best stratum cannot close within the cap binds
             flush();
             CHECK(result.n_lookups == 258);
             CHECK(result.flags == 0);
+            CHECK(wide() == std::make_tuple(1L, 257L, 0L, 1L)); // rows replayed from the cache are not counted
         }
         slot.keep = ba::ALN_METH_KEEP_STRATA;
         ba::aln_meth_slot_finish(&slot);
@@ -3897,9 +3971,133 @@ TEST_CASE("aln_meth: a read whose best stratum cannot close within the cap binds
     };
     SUBCASE("one interval reached along two gap paths is counted once") {
         // 2 x 257 rows exceed the 258-row cap but 257 fit: the read must not bind.
-        const auto r = run_pend(2, false, 258, {{0, bwt->seq_len, 3, 30}, {0, bwt->seq_len, 3, 29}});
+        // The 257-row interval is wide: its rows are verified in the order k + (a t + b) mod 257,
+        // each once (mapped back from their SA values independently of the search). The expected
+        // order is rebuilt apart from the search: the slot's permutation seed is recomputed from
+        // the read as slot start derives it, a and b are drawn from it by the same rule, and row t
+        // is (a t + b) mod 257 by multiplication rather than by stepping.
+        std::map<bwtint_t, bwtint_t> row_of;
+        for (bwtint_t k = 0; k <= bwt->seq_len; ++k) row_of[ba::bwt_sa(bwt, k)] = k;
+        REQUIRE(row_of.size() == 257);
+        auto splitmix = [](uint64_t *x) {
+            uint64_t z = (*x += 0x9e3779b97f4a7c15ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return z ^ (z >> 31);
+        };
+        const auto r = run_pend(2, false, 258, {{0, bwt->seq_len, 3, 30}, {0, bwt->seq_len, 3, 29}}, [&](const ba::aln_meth_slot_t &s) {
+            REQUIRE(s.sa_rows.size() == 257);
+            const int len = reads[2].len;
+            REQUIRE(s.vseq.size() >= (size_t)len);
+            uint64_t h = 0x6a09e667f3bcc909ULL ^ (uint64_t)len;
+            for (int i = 0; i < len; ++i) h = (h ^ s.vseq[i]) * 0x100000001b3ULL;
+            uint64_t rng = splitmix(&h);
+            const uint64_t width = 257;
+            uint64_t a = 1 + splitmix(&rng) % (width - 1);
+            auto gcd = [](uint64_t u, uint64_t v) { while (v) { const uint64_t t = u % v; u = v; v = t; } return u; };
+            while (gcd(a, width) != 1) a = a + 1 == width ? 1 : a + 1;
+            const uint64_t b = splitmix(&rng) % width;
+            CHECK(rng == s.perm_rng); // exactly one wide interval drew its (a, b); the repeat reused its rows
+            std::set<bwtint_t> seen;
+            for (uint64_t t = 0; t < width; ++t) {
+                const bwtint_t row = row_of.at(s.sa_rows[t]);
+                seen.insert(row);
+                CHECK_MESSAGE(row == (bwtint_t)((a * t + b) % width), "t=" << t << " a=" << a << " b=" << b);
+            }
+            CHECK(seen.size() == 257);
+        });
         CHECK(r.first == 257);
         CHECK(r.second == 0);
+    }
+    SUBCASE("an open tie-break best stratum past the ordinary budget goes on to the certificate budget") {
+        // TAPS (conversion tie-break) with a known best at converted score 0 and -R 0, then the
+        // 257-row interval at score 0: the best stratum stays open, with more best loci than -R,
+        // well past the 40-row ordinary budget. Only the 258-row certificate budget ends it, and
+        // here every row fits, so it completes rather than ending incomplete after 65 lookups.
+        auto *opt = ba::gap_init_opt();
+        opt->s_mm = 1; opt->s_gapo = 3; opt->s_gape = 1; opt->max_diff = 5; opt->max_top2 = 0;
+        ba::aln_meth_opt_t mo;
+        mo.m.meth_chem = METH_CHEM_TAPS; mo.m.meth_scoring = MEM_METH_SCORING_NEUTRAL;
+        ba::aln_meth_opt_finish(&mo);
+        mo.p_best = 40; mo.p_second = 0; mo.cert_budget = 258;
+        ba::aln_meth_group_t group;
+        group.opt = opt; group.mo = &mo; group.ref = &mr; group.bwt = bwt;
+        group.n_slots = 1; group.slot.resize(1);
+        ba::gap_slot_core_t core = {}; group.cores = &core;
+        core.job.opt = *opt; core.job.max_diff = 5; core.job.score_cut = INT_MAX;
+        auto &slot = group.slot[0]; slot.grp = &group; slot.job = &core.job;
+        ba::aln_meth_read_t result;
+        ba::aln_meth_slot_start(&slot, reads, &result, 0, 5, 0);
+        REQUIRE(slot.cert);
+        auto flush = [&] { core.state = ba::GAP_SLOT_PARKED; ba::aln_meth_flush_parked(&group); };
+        ba::gap_entry_t entry = {};
+        ba::aln_meth_hit(&slot, &entry, known, known);
+        flush();
+        REQUIRE(result.n_lookups == 1);
+        REQUIRE(slot.best == 0);
+        ba::aln_meth_hit(&slot, &entry, 0, bwt->seq_len);
+        flush();
+        CHECK(result.n_lookups == 258);
+        CHECK(result.flags == 0);
+        CHECK(result.cert == 0);
+        CHECK(slot.stop == 0);
+        CHECK(std::make_tuple(result.n_wide, result.n_wide_rows, result.n_wide_cert, result.n_wide_done) ==
+              std::make_tuple(1L, 257L, 0L, 1L));
+        slot.keep = ba::ALN_METH_KEEP_STRATA;
+        ba::aln_meth_slot_finish(&slot);
+        CHECK(result.flags == 0);
+        // Independent oracle for the finished loci: every ungapped placement of the read on the
+        // original 64-base contig, scored directly. A forward placement may read T over a
+        // reference C (a TAPS conversion), a reverse one A over G; any other difference is a
+        // mismatch. A gap costs at least s_gapo = 3, more than best + s_mm, so gapped placements
+        // cannot be retained.
+        const std::string contig = query + std::string(32, 'G');
+        auto rc = [](std::string q) {
+            std::reverse(q.begin(), q.end());
+            for (auto &c : q) c = c == 'A' ? 'T' : c == 'C' ? 'G' : c == 'G' ? 'C' : 'A';
+            return q;
+        };
+        struct Placement { bwtint_t pos; int strand, cost; };
+        std::vector<Placement> placements;
+        for (int strand = 0; strand < 2; ++strand) {
+            const std::string q = strand ? rc(query) : query;
+            for (size_t p = 0; p + q.size() <= contig.size(); ++p) {
+                int cost = 0;
+                for (size_t i = 0; i < q.size(); ++i) {
+                    const char r = contig[p + i], c = q[i];
+                    cost += c != r && !(strand == 0 && c == 'T' && r == 'C') && !(strand == 1 && c == 'A' && r == 'G');
+                }
+                placements.push_back({(bwtint_t)p, strand, cost});
+            }
+        }
+        int best = INT_MAX;
+        for (const auto &pl : placements) best = std::min(best, pl.cost);
+        std::set<std::pair<bwtint_t, int>> want;
+        int want_c2 = 0;
+        for (const auto &pl : placements) {
+            if (pl.cost == best) want.insert({pl.pos, pl.strand});
+            want_c2 += pl.cost == best + 1;
+        }
+        REQUIRE(best == 0);
+        REQUIRE(want == std::set<std::pair<bwtint_t, int>>{{0, 0}}); // the fixture's one exact placement
+        std::set<std::pair<bwtint_t, int>> got;
+        for (const auto &h : result.hits) {
+            got.insert({h.pos, (int)h.strand});
+            CHECK(h.rid == 0);
+            CHECK(h.cost == best);
+            CHECK(h.n_mm == 0);
+            CHECK(h.n_gapo + h.n_gape == 0);
+            CHECK(h.span == (int32_t)query.size());
+            CHECK(h.n_cig == 1);
+            CHECK(h.cig == ((uint32_t)query.size() << 4)); // one M operation over the read
+        }
+        CHECK(result.hits.size() == want.size());
+        CHECK(got == want);
+        CHECK(result.c1 == (int)want.size());
+        CHECK(result.c2 == want_c2);
+        REQUIRE(result.main >= 0);
+        CHECK(result.hits[(size_t)result.main].pos == 0);
+        free(opt);
     }
     SUBCASE("distinct required intervals are summed") {
         // 128 + 129 rows each fit the 200-row cap but not together: bind after 64 rows.
@@ -4182,8 +4380,54 @@ TEST_CASE("aln_meth: a read whose best stratum cannot close within the cap binds
             REQUIRE(slot.stop == ba::ALN_METH_STOP_CIGAR);
             CHECK(result.n_lookups == (cert ? (long)ba::ALN_METH_CHUNK : 257L));
             CHECK((result.flags & ba::ALN_METH_BIND_CIGAR) != 0);
+            // The wide-interval counters charge the batch as n_lookups does, and a CIGAR stop is
+            // neither a certificate nor a whole interval. The ordinary path counts no wide intervals.
+            CHECK(std::make_tuple(result.n_wide, result.n_wide_rows, result.n_wide_cert, result.n_wide_done) ==
+                  (cert ? std::make_tuple(1L, (long)ba::ALN_METH_CHUNK, 0L, 0L) : std::make_tuple(0L, 0L, 0L, 0L)));
             free(opt);
         }
+    }
+    SUBCASE("a CIGAR stop in the last batch is not a wide interval verified whole") {
+        // The walk takes the 257 rows in five batches, and the last batch holds one row. Seed 36
+        // orders the rows so that the last row the walk stores comes in that batch. With CIGAR room
+        // for every stored row but that one, the stop comes after all 257 rows were looked up: they
+        // are all charged, but the interval was not verified whole.
+        auto run = [&](uint64_t room, ba::aln_meth_read_t *result) {
+            auto *opt = ba::gap_init_opt();
+            opt->s_mm = 1; opt->s_gapo = 3; opt->s_gape = 1; opt->max_diff = 5; opt->max_top2 = 30;
+            ba::aln_meth_opt_t mo; ba::aln_meth_opt_finish(&mo);
+            mo.p_best = 300; mo.p_second = 0; mo.cert_budget = 300;
+            ba::aln_meth_group_t group;
+            group.opt = opt; group.mo = &mo; group.ref = &mr; group.bwt = bwt;
+            group.n_slots = 1; group.slot.resize(1);
+            ba::gap_slot_core_t core = {}; group.cores = &core;
+            core.job.opt = *opt; core.job.max_diff = 5; core.job.score_cut = INT_MAX;
+            auto &slot = group.slot[0]; slot.grp = &group; slot.job = &core.job;
+            ba::aln_meth_slot_start(&slot, reads, result, 0, 5, 0);
+            REQUIRE(slot.cert);
+            slot.perm_rng = 36;
+            slot.alignment_bytes = (64ULL << 20) - room;
+            ba::gap_entry_t entry = {};
+            ba::aln_meth_hit(&slot, &entry, 0, bwt->seq_len);
+            core.state = ba::GAP_SLOT_PARKED;
+            ba::aln_meth_flush_parked(&group);
+            const auto out = std::make_pair((int)slot.stop, slot.alignment_bytes - ((64ULL << 20) - room));
+            free(opt);
+            return out;
+        };
+        ba::aln_meth_read_t full;
+        const auto whole = run(64ULL << 20, &full);
+        REQUIRE(whole.first == 0);
+        REQUIRE(whole.second > 0);
+        REQUIRE(std::make_tuple(full.n_wide, full.n_wide_rows, full.n_wide_cert, full.n_wide_done) ==
+                std::make_tuple(1L, 257L, 0L, 1L));
+        ba::aln_meth_read_t stopped;
+        const auto cut_short = run(whole.second - 1, &stopped);
+        REQUIRE(cut_short.first == ba::ALN_METH_STOP_CIGAR);
+        REQUIRE(stopped.n_lookups == 257); // the stop came in the last batch
+        CHECK((stopped.flags & ba::ALN_METH_BIND_CIGAR) != 0);
+        CHECK(std::make_tuple(stopped.n_wide, stopped.n_wide_rows, stopped.n_wide_cert, stopped.n_wide_done) ==
+              std::make_tuple(1L, 257L, 0L, 0L));
     }
     ba::bwt_destroy(bwt); ba::aln_meth_ref_free(&mr);
     ba::bwa_free_read_seq(n, reads); ba::bwa_seq_close(input);
@@ -5400,7 +5644,9 @@ TEST_CASE("aln_meth: the flush that binds the lookup budget resolves only a few 
     REQUIRE(bwt->seq_len>4000);
     auto run=[&](int budget,const std::vector<std::vector<int>> &flushes) {
         mo.p_best=budget;mo.p_second=0;ba::aln_meth_opt_finish(&mo);
+        mo.cert_budget=1; // a read without certificates ignores --meth-cert-budget
         ba::aln_meth_slot_start(&slot,reads,&result,0,3,0);
+        REQUIRE(!slot.cert);
         std::vector<long> lookups;bwtint_t k=0;
         for (const auto &widths : flushes) {
             for (int w : widths) { ba::aln_meth_hit(&slot,&exact,k,k+w-1); k+=w; }
