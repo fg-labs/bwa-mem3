@@ -145,6 +145,12 @@ Methylation (shared with bwa-mem3 mem):
    aln -B is barcode length, not mem's mismatch penalty. Records carry
    XR/XG/XM:Z instead of XM:i/XO:i/XG:i.
 
+Methylation, aln only:
+  --meth-cert-budget INT
+                   SA lookups a --meth read verified with saturation certificates may
+                   make before it ends incomplete [4596] (1-65536); single-end only,
+                   not with -N or --known-snvs
+
 Known SNVs:
   --known-snvs FILE   VCF/BCF of SNVs (FILTER ignored): a read carrying a site's ALT is
                    placed as on a genome with both alleles, and every read over a site

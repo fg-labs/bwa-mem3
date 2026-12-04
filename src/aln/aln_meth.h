@@ -41,10 +41,19 @@ struct aln_meth_opt_t {
 	int8_t mat_ot[25], mat_ob[25], mat7_ot[49], mat7_ob[49];
 	aln_meth_fast_t fast; // set by aln_meth_opt_finish
 	// The row budget of a read verified with saturation certificates: -1 (the default) takes the
-	// ordinary total, p_best + p_second; a value >= 0 overrides it (flush_cert; tests use it to
-	// reach the open-stratum give-up past the ordinary budget).
+	// ordinary total, p_best + p_second; --meth-cert-budget sets a value of at least 1. Read it
+	// through aln_meth_cert_cap.
 	int cert_budget = -1;
 };
+
+/* The SA lookups a read verified with saturation certificates may make: cert_budget when set,
+ * otherwise the ordinary total, p_best + p_second (0 if negative). */
+static inline int64_t aln_meth_cert_cap(const aln_meth_opt_t *mo)
+{
+	if (mo->cert_budget >= 0) return mo->cert_budget;
+	const int64_t total = (int64_t)mo->p_best + mo->p_second;
+	return total > 0 ? total : 0;
+}
 
 /* Builds the matrices (meth_fill_mats on aln's base matrix); call once the options are final. */
 void aln_meth_opt_finish(aln_meth_opt_t *mo);
@@ -169,6 +178,11 @@ struct aln_meth_read_t {
     // Search work (aln_meth_report); zero on a duplicate that copied another read's search.
     long n_lookups = 0, n_wrong_copy = 0, n_rescored = 0, n_flushes = 0;
     long n_unrepresentable = 0; // refined windows whose counts do not fit a record
+    // Certificate reads: intervals of more than 256 rows verified in pseudo-random order (counted
+    // once their first rows are looked up), their SA lookups, and how many a certificate ended
+    // before their last row or were verified whole. An interval read again from the cache is not
+    // counted.
+    long n_wide = 0, n_wide_rows = 0, n_wide_cert = 0, n_wide_done = 0;
     // A finished read's best and retained worse-cost loci, canonical order (main indexes these).
     // An incomplete read (flags != 0) keeps only its best-cost loci, and only its main hit once
     // nothing redraws over them (no duplicate copies left to draw); c1/c2 still count every

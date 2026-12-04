@@ -1289,6 +1289,7 @@ using namespace bwa_aln;
 static int aln_usage(const aln_opt_t *o, FILE *fp)
 {
 	const gap_opt_t *g = &o->gap;
+	const aln_meth_opt_t default_meth; // --meth-cert-budget's default: the ordinary lookup budget
 	fprintf(fp, "\n");
 	fprintf(fp, "Usage:   bwa-mem3 aln [options] <prefix> <in.fq> [<in2.fq>]\n\n");
 	fprintf(fp, "Aligns short reads with bwa's backtracking algorithm and writes SAM (or BAM) in one\n");
@@ -1362,6 +1363,12 @@ static int aln_usage(const aln_opt_t *o, FILE *fp)
 	fprintf(fp, "   Lookup-cap rescue uses <=255 resolved mate loci; rescued MAPQ stays 0, not proper-pair.\n");
 	fprintf(fp, "   aln -B is barcode length, not mem's mismatch penalty. Records carry\n");
 	fprintf(fp, "   XR/XG/XM:Z instead of XM:i/XO:i/XG:i.\n");
+	fprintf(fp, "\nMethylation, aln only:\n");
+	fprintf(fp, "  --meth-cert-budget INT\n"
+	            "                   SA lookups a --meth read verified with saturation certificates may\n"
+	            "                   make before it ends incomplete [%d] (1-65536); single-end only,\n"
+	            "                   not with -N or --known-snvs\n",
+	        (int)aln_meth_cert_cap(&default_meth));
 	fprintf(fp, "\nKnown SNVs:\n");
 	fprintf(fp, "  --known-snvs FILE   VCF/BCF of SNVs (FILTER ignored): a read carrying a site's ALT is\n"
 	            "                   placed as on a genome with both alleles, and every read over a site\n"
@@ -1512,7 +1519,7 @@ static int aln_parse_double(const char *flag, const char *s, double lo, double *
 }
 
 enum { OPT_MAX_XA = 256, OPT_MAX_XA_DISC, OPT_MAX_OCC, OPT_BAM, OPT_BAM_LEVEL, OPT_HELP, OPT_SHORT_INSERT, OPT_REF_SPAN_INSERT, OPT_KNOWN_SNVS,
-	   OPT_EXACT_RESCUE_WINDOW, OPT_NO_EXACT_RESCUE_WINDOW };
+	   OPT_EXACT_RESCUE_WINDOW, OPT_NO_EXACT_RESCUE_WINDOW, OPT_METH_CERT_BUDGET };
 
 int main_aln(int argc, char *argv[])
 {
@@ -1531,6 +1538,7 @@ int main_aln(int argc, char *argv[])
 	meth_cli_t meth_cli;
 	memset(&meth_cli, 0, sizeof meth_cli);
 	meth_cli.mapq_supported = 1; // aln implements --meth-mapq (METH_LONG_OPTION_MAPQ below)
+	int cert_budget_set = 0;
 	static const struct option long_opts[] = {
 		{"max-xa-hits", required_argument, 0, OPT_MAX_XA},
 		{"max-xa-hits-discordant", required_argument, 0, OPT_MAX_XA_DISC},
@@ -1540,6 +1548,7 @@ int main_aln(int argc, char *argv[])
 		{"exact-rescue-window", no_argument, 0, OPT_EXACT_RESCUE_WINDOW},
 		{"no-exact-rescue-window", no_argument, 0, OPT_NO_EXACT_RESCUE_WINDOW},
 		{"known-snvs", required_argument, 0, OPT_KNOWN_SNVS},
+		{"meth-cert-budget", required_argument, 0, OPT_METH_CERT_BUDGET},
 		{"bam", no_argument, 0, OPT_BAM},
 		{"bam-level", required_argument, 0, OPT_BAM_LEVEL},
 		{"help", no_argument, 0, OPT_HELP},
@@ -1646,6 +1655,10 @@ int main_aln(int argc, char *argv[])
 		case OPT_EXACT_RESCUE_WINDOW: exact_rescue_window = 1; break;
 		case OPT_NO_EXACT_RESCUE_WINDOW: exact_rescue_window = 0; break;
 		case OPT_KNOWN_SNVS: ks_path = optarg; break;
+		case OPT_METH_CERT_BUDGET:
+			if (!aln_parse_int("--meth-cert-budget", optarg, 1, 65536, &meth_opt.cert_budget)) return 1;
+			cert_budget_set = 1;
+			break;
 		case OPT_BAM: bam = 1; break;
 		case OPT_BAM_LEVEL:
 			if (!aln_parse_int("--bam-level", optarg, 0, 9, &bam_level)) return 1;
@@ -1679,6 +1692,9 @@ int main_aln(int argc, char *argv[])
 		if (aln_meth_header_check(rg_line.get()) != 0) return 1;
 	} else if (meth_opt.m.meth_set_as_failed) {
 		fprintf(stderr, "[E::aln] --set-as-failed requires --meth\n");
+		return 1;
+	} else if (cert_budget_set) {
+		fprintf(stderr, "[E::aln] --meth-cert-budget requires --meth\n");
 		return 1;
 	}
 	// --meth turns the exact rescue window on unless --no-exact-rescue-window is given; plain aln
@@ -1722,6 +1738,14 @@ int main_aln(int argc, char *argv[])
 	const int paired = optind + 3 == argc;
 	if (o.pe.short_insert && !paired) {
 		fprintf(stderr, "[E::aln] --short-insert requires paired-end input\n");
+		return 1;
+	}
+	if (cert_budget_set && paired) { // paired ends are not verified with saturation certificates
+		fprintf(stderr, "[E::aln] --meth-cert-budget applies to single-end input only\n");
+		return 1;
+	}
+	if (cert_budget_set && ((opt->mode & BWA_MODE_NONSTOP) || ks_path)) { // no stock cuts: no certificates
+		fprintf(stderr, "[E::aln] --meth-cert-budget has no effect with -N or --known-snvs\n");
 		return 1;
 	}
 	if (o.pe.ref_span_insert && !paired) {

@@ -68,6 +68,12 @@ check_error stray-tags '--meth-tags' aln --meth --meth-tags XR XG "$tmp/ref.fa" 
 check_error invalid-failed "requires 'f' or 'r'" aln --meth --set-as-failed x "$tmp/ref.fa" "$tmp/r.fq"
 check_error mem-invalid-failed "requires 'f' or 'r'" mem --meth --set-as-failed x "$tmp/ref.fa" "$tmp/r.fq"
 check_error failed-without-meth '--set-as-failed requires --meth' aln --set-as-failed f "$tmp/ref.fa" "$tmp/r.fq"
+check_error cert-budget-without-meth '--meth-cert-budget requires --meth' aln --meth-cert-budget 8192 "$tmp/ref.fa" "$tmp/r.fq"
+check_error cert-budget-zero 'wants an integer from 1 to 65536' aln --meth --meth-cert-budget 0 "$tmp/ref.fa" "$tmp/r.fq"
+check_error cert-budget-over 'wants an integer from 1 to 65536' aln --meth --meth-cert-budget 65537 "$tmp/ref.fa" "$tmp/r.fq"
+check_error cert-budget-paired 'applies to single-end input only' aln --meth --meth-cert-budget 8192 "$tmp/ref.fa" "$tmp/r.fq" "$tmp/r.fq"
+check_error cert-budget-nonstop 'has no effect with -N or --known-snvs' aln --meth -N --meth-cert-budget 8192 "$tmp/ref.fa" "$tmp/r.fq"
+check_error cert-budget-known-snvs 'has no effect with -N or --known-snvs' aln --meth --known-snvs "$tmp/absent.vcf" --meth-cert-budget 8192 "$tmp/ref.fa" "$tmp/r.fq"
 for bam in '' --bam; do
     check_error "sq${bam}" 'ERROR: --meth does not accept @SQ' aln --meth ${bam:+$bam} -f "$tmp/out.sam" \
         -r '@RG\tID:x\n@SQ\tSN:chr1\tLN:56' "$tmp/ref.fa" "$tmp/r.fq"
