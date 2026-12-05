@@ -8,10 +8,10 @@
 #include "../framework/stderr_capture.h"
 #include "../framework/run_in_child.h"
 #include "../framework/temp_dir.h"
+#include "../../src/aln/aln_known_snvs.h"
 #include "../../src/aln/aln_main.h"
 #include "../../src/aln/aln_meth.h"
 #include "../../src/aln/aln_meth_search.h"
-#include "../../src/aln/aln_known_snvs.h"
 #include "../../src/aln/aln_meth_realign.h"
 #include "../../src/aln/bwaseqio.h"
 #include "../../src/aln/bwase.h"
@@ -52,6 +52,14 @@ std::vector<uint32_t> cigar_of(const bwa_aln::aln_meth_read_t &r, const bwa_aln:
 void store_pair(bwa_aln::aln_meth_read_t *r[2])
 {
     bwa_aln::aln_meth_store_loci(r[0]); bwa_aln::aln_meth_store_loci(r[1]);
+}
+
+// Turns off what slot_start set from the run's options: the stock cuts, and with them the
+// certificates and the no-hit proof. For a test that drives a slot's flushes by hand (its slot has
+// no job options), as the search without the cuts makes them.
+void no_cuts(bwa_aln::aln_meth_slot_t &slot)
+{
+    slot.cut = slot.cert = slot.prove = 0;
 }
 
 std::string conv(std::string s, char from, char to)
@@ -3045,8 +3053,8 @@ TEST_CASE("aln_meth: identical reads with different --known-snvs candidates do n
     const auto fq=write_fq("ks-dups.fq",std::vector<std::string>(n,read));
     // Only the odd copies have the window (as an incomplete window search gives one copy and not another).
     const int64_t rb=mr.bns->anns[0].offset+q-10;
-    std::vector<std::vector<ba::aln_meth_candidate_t>> extra(n);
-    for (int i=1;i<n;i+=2) extra[i]={{0,0,1,rb,rb+25}};
+    std::vector<ba::aln_meth_extra_t> extra(n);
+    for (int i=1;i<n;i+=2) extra[i].rows={{0,0,1,rb,rb+25,{}}};
     ba::aln_meth_opt_t mo; ba::aln_meth_opt_finish(&mo);
     auto *input=ba::bwa_seq_open(fq.c_str()); int got=0;
     auto *reads=ba::bwa_read_seq(input,n,&got,BWA_MODE_COMPREAD,0);
@@ -3686,8 +3694,9 @@ TEST_CASE("aln_meth: closed certificate counts follow real stored insertions and
     ba::ks_sites_t sites;
     sites.by_contig = {{{positions[258] + 20, 1, 0}}};
     sites.n_sites = 1; mr.known_snvs = &sites;
-    std::vector<ba::aln_meth_candidate_t> extra = {{0, 0, 1, positions[258], positions[258] + 32}};
-    extra[0].cig = {32u << 4};
+    ba::aln_meth_extra_t extra;
+    extra.rows = {{0, 0, 1, positions[258], positions[258] + 32}};
+    extra.rows[0].cig = {32u << 4};
     slot.extra = &extra;
     slot.keep = ba::ALN_METH_KEEP_STRATA;
     ba::aln_meth_slot_finish(&slot);
@@ -5629,8 +5638,8 @@ TEST_CASE("aln_meth: the flush that binds the lookup budget resolves only a few 
     ba::bwt_t *bwt=ba::bwt_from_fmi(&fmi);
     ba::aln_meth_ref_t mr;
     REQUIRE(ba::aln_meth_ref_load(&mr,ref().fa.c_str(),fmi.idx->bns,1)==0);
-    // The budget's binding flush is the search's without stock cuts (its slot has no job options).
-    mr.no_cut=1;
+    // The budget's binding flush is the search's without stock cuts (its slot has no job options),
+    // so each slot_start below turns the stock cuts off.
     ba::gap_opt_t *opt=ba::gap_init_opt();
     ba::aln_meth_opt_t mo;
     ba::aln_meth_group_t group;group.bwt=bwt;group.ref=&mr;group.mo=&mo;group.opt=opt;
@@ -5645,7 +5654,7 @@ TEST_CASE("aln_meth: the flush that binds the lookup budget resolves only a few 
     auto run=[&](int budget,const std::vector<std::vector<int>> &flushes) {
         mo.p_best=budget;mo.p_second=0;ba::aln_meth_opt_finish(&mo);
         mo.cert_budget=1; // a read without certificates ignores --meth-cert-budget
-        ba::aln_meth_slot_start(&slot,reads,&result,0,3,0);
+        ba::aln_meth_slot_start(&slot,reads,&result,0,3,0);no_cuts(slot);
         REQUIRE(!slot.cert);
         std::vector<long> lookups;bwtint_t k=0;
         for (const auto &widths : flushes) {
@@ -5732,7 +5741,8 @@ TEST_CASE("aln_meth: window cache scores spans once and caps cannot claim unique
     ba::bwt_t *bwt=ba::bwt_from_fmi(&fmi);
     ba::aln_meth_ref_t mr;
     REQUIRE(ba::aln_meth_ref_load(&mr,ref().fa.c_str(),fmi.idx->bns,1)==0);
-    mr.no_cut=1; // the flushes here are the search's without stock cuts (the slot has no job options)
+    // The flushes here are the search's without stock cuts (the slot has no job options), so each
+    // slot_start below turns the stock cuts off.
     ba::aln_meth_opt_t mo;ba::aln_meth_opt_finish(&mo);
     ba::gap_opt_t *opt=ba::gap_init_opt();
     ba::aln_meth_group_t group;group.bwt=bwt;group.ref=&mr;group.mo=&mo;group.opt=opt;
@@ -5740,7 +5750,7 @@ TEST_CASE("aln_meth: window cache scores spans once and caps cannot claim unique
     ba::gap_slot_core_t core={};group.cores=&core;
     auto &slot=group.slot[0];slot.grp=&group;slot.job=&core.job;
     ba::aln_meth_read_t result;
-    ba::aln_meth_slot_start(&slot,reads,&result,0,3,1);
+    ba::aln_meth_slot_start(&slot,reads,&result,0,3,1);no_cuts(slot);
     int strand=0; bwtint_t row=(bwtint_t)-1;
     // Find a row for the forward C->T copy at c1 offset 500; independent of search hit order.
     for(bwtint_t k=0;k<=bwt->seq_len;++k) {
@@ -5772,7 +5782,7 @@ TEST_CASE("aln_meth: window cache scores spans once and caps cannot claim unique
     // A terminal deletion is charged on the raw CIGAR even though display removes it.
     for (int penalty : {0, 11, INT_MAX}) {
         opt->s_gapo=penalty;
-        ba::aln_meth_slot_start(&slot,reads,&result,3,3,1);
+        ba::aln_meth_slot_start(&slot,reads,&result,3,3,1);no_cuts(slot);
         ba::aln_meth_hit(&slot,&longer,row,row);
         core.state=ba::GAP_SLOT_PARKED;ba::aln_meth_flush_parked(&group);
         REQUIRE(result.occ.size()==1);
@@ -5796,7 +5806,7 @@ TEST_CASE("aln_meth: window cache scores spans once and caps cannot claim unique
         mo.m.meth_context=context; ba::aln_meth_opt_finish(&mo);
         // The read is converted at every C, so under cpg its non-CpG conversions are strict
         // mismatches, more than -n 3 allows: a limit of its length keeps the window to inspect.
-        ba::aln_meth_slot_start(&slot,reads,&result,0,50,1);
+        ba::aln_meth_slot_start(&slot,reads,&result,0,50,1);no_cuts(slot);
         ba::aln_meth_hit(&slot,&exact,row,row); core.state=ba::GAP_SLOT_PARKED;
         ba::aln_meth_flush_parked(&group);
         REQUIRE(result.occ.size()==1);
@@ -5811,14 +5821,14 @@ TEST_CASE("aln_meth: window cache scores spans once and caps cannot claim unique
     mo.m.meth_context=METH_CTX_ALL; ba::aln_meth_opt_finish(&mo);
     mr.bns->n_holes=old_holes; mr.bns->ambs=old_ambs;
     mo.p_best=0;mo.p_second=0;
-    ba::aln_meth_slot_start(&slot,reads,&result,1,3,1);
+    ba::aln_meth_slot_start(&slot,reads,&result,1,3,1);no_cuts(slot);
     ba::aln_meth_hit(&slot,&exact,row,row);core.state=ba::GAP_SLOT_PARKED;
     ba::aln_meth_flush_parked(&group);ba::aln_meth_slot_finish(&slot);
     CHECK(result.flags!=0);CHECK(result.main==-1);CHECK(result.c1==0);
     mo.p_best=1;mo.p_second=0;
     // An interval reached again along a path with other gaps reuses its SA rows: no lookup, so it
     // cannot bind the budget.
-    ba::aln_meth_slot_start(&slot,reads,&result,2,3,1);
+    ba::aln_meth_slot_start(&slot,reads,&result,2,3,1);no_cuts(slot);
     ba::aln_meth_hit(&slot,&longer,row,row);
     ba::aln_meth_hit(&slot,&exact,row,row);
     core.state=ba::GAP_SLOT_PARKED;
@@ -5826,7 +5836,7 @@ TEST_CASE("aln_meth: window cache scores spans once and caps cannot claim unique
     CHECK(result.n_lookups==1);CHECK(result.flags==0);
     REQUIRE(result.occ.size()==1);CHECK(result.occ[0].cost==0);
     ba::aln_meth_slot_finish(&slot);
-    ba::aln_meth_slot_start(&slot,reads,&result,2,3,1);
+    ba::aln_meth_slot_start(&slot,reads,&result,2,3,1);no_cuts(slot);
     ba::aln_meth_hit(&slot,&longer,row,row); // the costlier path evaluated first
     ba::aln_meth_hit(&slot,&exact,row+1,row+1); // another interval hidden behind the cap
     core.state=ba::GAP_SLOT_PARKED;
@@ -5850,6 +5860,134 @@ TEST_CASE("aln_meth: window cache scores spans once and caps cannot claim unique
     mr.bns->n_holes=old_holes; mr.bns->ambs=old_ambs;
     ba::aln_meth_ref_free(&mr);ba::bwt_destroy(bwt);free(opt);
     ba::bwa_free_read_seq(n,reads);CHECK(ba::bwa_seq_close(input)==0);
+}
+
+TEST_CASE("aln_meth: an ALT-window candidate's path counts its seed gaps toward -k")
+{
+    // A 51-base read: c1[500, 550) with one extra base inserted near one end or the other. The
+    // candidate gives that insertion as its path. Under -k 0 a seeded read drops the row whose
+    // insertion is in the seed and keeps the other; an unseeded read keeps both.
+    namespace ba = bwa_aln;
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    auto *opt = ba::gap_init_opt();
+    opt->max_seed_diff = 0;
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::gap_slot_core_t core = {};
+    ba::bwt_width_t seed_width = {};
+    const int64_t rb = mr.bns->anns[0].offset + 500;
+    const std::string window = ref().c1.substr(500, 50);
+    for (bool seeded : {false, true}) {
+        long dropped = 0;
+        for (int at : {3, 47}) {
+            CAPTURE(seeded); CAPTURE(at);
+            std::string read = window.substr(0, at) + "A" + window.substr(at);
+            const std::string fq = write_fq("seed-gap.fq", {conv(read, 'C', 'T')});
+            ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+            int n = 0;
+            ba::bwa_seq_t *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+            REQUIRE(n == 1);
+            ba::aln_meth_slot_t slot;
+            slot.grp = &group;
+            ba::aln_meth_read_t result;
+            ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 0);
+            slot.job = &core.job;
+            core.job.seed_width = seeded ? &seed_width : nullptr;
+            core.job.c.seed_off = (int)reads->len - 32;
+            ba::aln_meth_extra_t extra;
+            extra.rows = {{0, 0, 1, rb, rb + 50, {(uint32_t)at << 4, 1u << 4 | 1, (uint32_t)(50 - at) << 4}}};
+            slot.extra = &extra;
+            ba::aln_meth_score_extras(&slot);
+            // only the seeded read's insertion at 3, in its seed (the read's first 32 bases), is
+            // dropped; the one at 47 is kept, at its locus
+            const bool drop = seeded && at == 3;
+            CHECK(result.n_over_seed == (drop ? 1 : 0));
+            REQUIRE(result.occ.size() == (drop ? 0u : 1u));
+            if (!drop) {
+                CHECK(result.occ[0].alignment.rb == rb);
+                CHECK(result.occ[0].n_gapo == 1);
+            }
+            dropped += result.n_over_seed;
+            slot.extra = nullptr;
+            slot.job = nullptr;
+            ba::bwa_free_read_seq(n, reads);
+            CHECK(ba::bwa_seq_close(input) == 0);
+        }
+        CHECK(dropped == (seeded ? 1 : 0));
+    }
+    free(opt);
+    ba::aln_meth_ref_free(&mr);
+}
+
+TEST_CASE("aln_meth: an ALT-window candidate realigned without a path counts its seed mismatches toward -k")
+{
+    // A 50-base read: c1[500, 550) with one transversion (never a conversion) near one end or the
+    // other, or c1[500, 551) with one base deleted there (a 51-base window). The candidate has no
+    // path (no CIGAR), so the window DP realigns it. Under -k 0 a seeded read drops the alignment
+    // whose difference is in the seed and keeps the other; an unseeded read keeps both, as does
+    // any read under -k 1.
+    namespace ba = bwa_aln;
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    auto *opt = ba::gap_init_opt();
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::gap_slot_core_t core = {};
+    ba::bwt_width_t seed_width = {};
+    const int64_t rb = mr.bns->anns[0].offset + 500;
+    auto transversion = [](char b) { return b == 'A' ? 'C' : b == 'C' ? 'A' : b == 'G' ? 'T' : 'G'; };
+    for (bool gap : {false, true}) for (int k : {0, 1}) for (bool seeded : {false, true}) {
+        opt->max_seed_diff = k;
+        const int span = gap ? 51 : 50;
+        const std::string window = ref().c1.substr(500, span);
+        long dropped = 0;
+        for (int at : {3, 46}) {
+            CAPTURE(gap); CAPTURE(k); CAPTURE(seeded); CAPTURE(at);
+            std::string read = window;
+            if (gap) read.erase(at, 1);
+            else read[at] = transversion(read[at]);
+            const std::string fq = write_fq("seed-dp.fq", {conv(read, 'C', 'T')});
+            ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+            int n = 0;
+            ba::bwa_seq_t *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+            REQUIRE(n == 1);
+            ba::aln_meth_slot_t slot;
+            slot.grp = &group;
+            ba::aln_meth_read_t result;
+            ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 0);
+            slot.job = &core.job;
+            core.job.seed_width = seeded ? &seed_width : nullptr;
+            core.job.c.seed_off = (int)reads->len - 32;
+            ba::aln_meth_extra_t extra;
+            extra.rows = {{0, 0, 1, rb, rb + span, {}}}; // no path: realigned by the window DP
+            slot.extra = &extra;
+            ba::aln_meth_score_extras(&slot);
+            CHECK(result.n_over_seed + (long)result.occ.size() == 1);
+            for (const auto &o : result.occ) {
+                CHECK(o.alignment.rb == rb); CHECK(o.alignment.re == rb + span);
+                CHECK(o.n_mm == (gap ? 0 : 1)); CHECK(o.n_gapo == (gap ? 1 : 0)); CHECK(o.n_del == (gap ? 1 : 0));
+            }
+            // stock aln's seed is the read's first -l (32) bases: only the difference at 3 is in it
+            if (result.n_over_seed) CHECK(at == 3);
+            dropped += result.n_over_seed;
+            slot.extra = nullptr;
+            slot.job = nullptr;
+            ba::bwa_free_read_seq(n, reads);
+            CHECK(ba::bwa_seq_close(input) == 0);
+        }
+        CHECK(dropped == (seeded && k == 0 ? 1 : 0));
+    }
+    free(opt);
+    ba::aln_meth_ref_free(&mr);
 }
 
 TEST_CASE("aln_meth: stopped searches still score known-SNV extra windows unless CIGAR-capped"
@@ -5887,8 +6025,9 @@ TEST_CASE("aln_meth: stopped searches still score known-SNV extra windows unless
         CAPTURE(path); CAPTURE(flags);
         ba::aln_meth_read_t result;
         ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 1);
-        std::vector<ba::aln_meth_candidate_t> extra{{0, 0, 1, rb, rb + 50, {}}};
-        if (path) extra[0].cig = {50u << 4};
+        ba::aln_meth_extra_t extra;
+        extra.rows = {{0, 0, 1, rb, rb + 50, {}}};
+        if (path) extra.rows[0].cig = {50u << 4};
         slot.extra = &extra;
         slot.stop = 1; // lookup budget, certificate or search-cut stop is not a CIGAR cap
         result.flags = flags;
@@ -5920,8 +6059,9 @@ TEST_CASE("aln_meth: stopped searches still score known-SNV extra windows unless
             CAPTURE(path);
             ba::aln_meth_read_t result;
             ba::aln_meth_slot_start(&slot, alt_reads, &result, 0, 3, 1);
-            std::vector<ba::aln_meth_candidate_t> extra{{0, 0, 1, rb, rb + 50, {}}};
-            if (path) extra[0].cig = {50u << 4};
+            ba::aln_meth_extra_t extra;
+            extra.rows = {{0, 0, 1, rb, rb + 50, {}}};
+            if (path) extra.rows[0].cig = {50u << 4};
             slot.extra = &extra;
             slot.stop = 1;
             ba::aln_meth_slot_finish(&slot);
@@ -6027,9 +6167,9 @@ TEST_CASE("aln_meth: past the mirror table's CIGAR budget the conversion-blind c
     CHECK(ba::bwa_seq_close(input) == 0);
 }
 
-TEST_CASE("aln_meth: incoming mirror-only partial state splits duplicate searches without changing genomic hits")
+TEST_CASE("aln_meth: an ALT-window search's mirror-only partial state splits duplicate searches without changing genomic hits")
 {
-    // Ignoring incoming partial state, sharing across unequal states, or indexing compacted
+    // Ignoring the extras' partial state, sharing across unequal states, or indexing compacted
     // metadata by the compacted ordinal instead of its source all give a confident partial read.
     namespace ba = bwa_aln;
     FMI_search fmi((ref().fa + ".meth").c_str()); fmi.load_index(false, 1);
@@ -6048,8 +6188,11 @@ TEST_CASE("aln_meth: incoming mirror-only partial state splits duplicate searche
     mo.m.meth_mapq = MEM_METH_MAPQ_CONVERSION_BLIND; ba::aln_meth_opt_finish(&mo);
     auto *gap = ba::gap_init_opt();
     ba::aln_meth_read_t result[6]; ba::aln_dup_state_t dup;
+    // the ALT-window search's state reaches each read through its extras (no candidate rows here)
+    ba::aln_meth_extra_t extra[6];
+    for (int i = 0; i < 6; ++i) extra[i].blind_partial = partial[i];
     CHECK(ba::aln_meth_search_batch(bwt, &mr, &mo, n, reads, gap, 1, 1, 0, 1, 1000, &dup,
-                                  result, nullptr, nullptr, false, nullptr, partial) == 2);
+                                  result, extra) == 2);
     for (int i = 0; i < n; ++i) {
         CAPTURE(i);
         CHECK(result[i].blind_partial == partial[i]);
@@ -6069,6 +6212,559 @@ TEST_CASE("aln_meth: incoming mirror-only partial state splits duplicate searche
     ba::aln_meth_search_batch(bwt, &mr, &mo, n, reads, gap, 1, 1, 0, 1, 1000, nullptr, result);
     for (const auto &r : result) CHECK(r.blind_partial == 0);
     ba::bwa_free_read_seq(n, reads); free(gap); ba::bwt_destroy(bwt); ba::aln_meth_ref_free(&mr);
+}
+
+TEST_CASE("aln_meth: the finish audits the cuts a search took on a best that was not final")
+{
+    namespace ba = bwa_aln;
+    const std::string fq = write_fq("audit.fq", {conv(ref().c1.substr(500, 50), 'C', 'T')});
+    ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+    REQUIRE(input != nullptr);
+    int n = 0;
+    ba::bwa_seq_t *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+    REQUIRE(n == 1);
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    ba::ks_sites_t no_sites; // a --known-snvs run whose sites are elsewhere
+    no_sites.by_contig.assign(mr.bns->n_seqs, {});
+    auto *opt = ba::gap_init_opt();
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::aln_meth_slot_t slot;
+    slot.grp = &group;
+    const int64_t rb = mr.bns->anns[0].offset + 500;
+    // The read's one row (cost 0, no differences) comes from the ALT-window search, which stopped
+    // with every window row below `horizon` found; the read retains rows up to 0 + M = 3.
+    struct case_t { int64_t horizon; int ceil_applied, r_stop, want; };
+    for (const case_t &c : {case_t{INT64_MAX, INT_MAX, 0, 0}, case_t{4, INT_MAX, 0, 0},
+                            case_t{3, INT_MAX, 0, ba::ALN_METH_AUDIT_HORIZON},
+                            case_t{4, 0, 0, ba::ALN_METH_AUDIT_CEILING}, // tighter than the final 0 + 1
+                            case_t{4, 1, 0, 0},
+                            case_t{4, INT_MAX, 1, ba::ALN_METH_AUDIT_REPEAT}}) // -R, yet one best locus
+        for (const ba::ks_sites_t *sites : {(const ba::ks_sites_t *)nullptr, (const ba::ks_sites_t *)&no_sites}) {
+            CAPTURE(c.horizon); CAPTURE(c.ceil_applied); CAPTURE(c.r_stop); CAPTURE(sites != nullptr);
+            mr.known_snvs = sites;
+            ba::aln_meth_read_t result;
+            ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 1);
+            ba::aln_meth_extra_t extra;
+            extra.rows = {{0, 0, 1, rb, rb + 50, {50u << 4}}};
+            extra.horizon = c.horizon;
+            extra.flags = c.horizon == INT64_MAX ? 0 : ba::ALN_METH_BIND_BEST;
+            slot.extra = &extra;
+            slot.ceil_applied = c.ceil_applied; slot.r_stop = c.r_stop;
+            ba::aln_meth_slot_finish(&slot);
+            CHECK(result.audit == c.want);
+            // under --known-snvs a failed audit makes the read incomplete; otherwise it is counted
+            CHECK(result.flags == (c.want && sites ? ba::ALN_METH_BIND_BEST : 0));
+            REQUIRE(result.main >= 0);
+            CHECK(result.hits[result.main].pos == (bwtint_t)rb);
+            slot.extra = nullptr;
+        }
+    // More than -R best loci (here -R 0 and one locus). A search without the cuts takes no -R stop and
+    // keeps rows up to B + M = 3, and so does one with the cuts that ran out before any -R stop: the
+    // window search must be complete through 3. Once the search took its -R stop at score s it keeps
+    // the rows it had resolved there, those below s: complete through min(s - 1, B + M).
+    opt->max_top2 = 0;
+    struct stop_t { const char *name; bool cut; int stop_next; int64_t horizon; int want; };
+    for (const stop_t &c : {stop_t{"no cuts, horizon at B + M", false, 0, 3, ba::ALN_METH_AUDIT_HORIZON},
+                            stop_t{"no cuts, horizon past B + M", false, 0, 4, 0},
+                            stop_t{"cuts, no -R stop, horizon at B + M", true, 0, 3, ba::ALN_METH_AUDIT_HORIZON},
+                            stop_t{"-R stop at 2, horizon 2", true, 2, 2, 0},
+                            stop_t{"-R stop at 2, horizon 1", true, 2, 1, ba::ALN_METH_AUDIT_HORIZON},
+                            stop_t{"-R stop at 5, horizon at B + M", true, 5, 3, ba::ALN_METH_AUDIT_HORIZON},
+                            stop_t{"-R stop at 5, horizon past B + M", true, 5, 4, 0}}) {
+        const std::string name = c.name;
+        CAPTURE(name);
+        ba::aln_meth_read_t result;
+        ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 1);
+        if (!c.cut) no_cuts(slot);
+        ba::aln_meth_extra_t extra;
+        extra.rows = {{0, 0, 1, rb, rb + 50, {50u << 4}}};
+        extra.horizon = c.horizon;
+        slot.extra = &extra;
+        slot.r_stop = c.stop_next > 0; slot.r_stop_next = c.stop_next;
+        ba::aln_meth_slot_finish(&slot);
+        CHECK(result.audit == c.want);
+        slot.extra = nullptr;
+    }
+    opt->max_top2 = 30;
+    mr.known_snvs = nullptr;
+    free(opt);
+    ba::aln_meth_ref_free(&mr);
+    ba::bwa_free_read_seq(n, reads);
+    CHECK(ba::bwa_seq_close(input) == 0);
+}
+
+TEST_CASE("aln_meth: under conversion-blind the ALT-window horizon and audit flags leave the mirror-free strata unknown")
+{
+    // --known-snvs with --meth-mapq conversion-blind. The read's one row (cost 0, no differences, no
+    // mirror mismatch) comes from the ALT-window search, which found every window row below
+    // `horizon`. The mirror-free strata need every window row up to B_mf + M = 3 (after an -R stop at
+    // score s only those below s, any row under -N); a shorter horizon leaves them unknown
+    // (blind_incomplete), whatever the genomic audit does. A read flagged by the audit after a
+    // mirror-free -R stop is left unknown as a search-flagged one is.
+    namespace ba = bwa_aln;
+    const std::string fq = write_fq("audit-blind.fq", {conv(ref().c1.substr(500, 50), 'C', 'T')});
+    ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+    REQUIRE(input != nullptr);
+    int n = 0;
+    ba::bwa_seq_t *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+    REQUIRE(n == 1);
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    ba::ks_sites_t no_sites; // a --known-snvs run whose sites are elsewhere
+    no_sites.by_contig.assign(mr.bns->n_seqs, {});
+    auto *opt = ba::gap_init_opt();
+    ba::aln_meth_opt_t mo;
+    mo.m.meth_mode = 1;
+    mo.m.meth_mapq = MEM_METH_MAPQ_CONVERSION_BLIND;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::aln_meth_slot_t slot;
+    slot.grp = &group;
+    const int64_t rb = mr.bns->anns[0].offset + 500;
+    ba::bwase_initialize();
+    // stop_next: the search's own -R stop, at that score (0: none); cut: whether it takes the cuts
+    struct case_t { const char *name; int64_t horizon; bool row, nonstop; int max_top2, want; bool cut; int stop_next; };
+    for (const case_t &c : {case_t{"complete", INT64_MAX, true, false, 30, 0, true, 0},
+                            case_t{"past B_mf + M", 4, true, false, 30, 0, true, 0},
+                            case_t{"at B_mf + M", 3, true, false, 30, 1, true, 0},
+                            case_t{"-N, any finite horizon", 1000, true, true, 30, 1, true, 0},
+                            case_t{"-N, complete", INT64_MAX, true, true, 30, 0, true, 0},
+                            // more than -R loci at B_mf but no -R stop: rows up to B_mf + M
+                            case_t{"-R 0, no stop: at B_mf + M", 3, true, false, 0, 1, true, 0},
+                            case_t{"-R 0, no stop: past B_mf + M", 4, true, false, 0, 0, true, 0},
+                            case_t{"-R 0, no cuts: at B_mf + M", 3, true, false, 0, 1, false, 0},
+                            // the search's -R stop at score 2, with more than -R loci at B_mf: only
+                            // the rows below 2
+                            case_t{"-R 0, stop at 2: horizon 1", 1, true, false, 0, 1, true, 2},
+                            case_t{"-R 0, stop at 2: horizon 2", 2, true, false, 0, 0, true, 2},
+                            case_t{"no row, complete", INT64_MAX, false, false, 30, 0, true, 0},
+                            case_t{"no row, finite horizon", 3, false, false, 30, 1, true, 0}}) {
+        const std::string name = c.name;
+        CAPTURE(name);
+        if (c.nonstop) opt->mode |= BWA_MODE_NONSTOP;
+        opt->max_top2 = c.max_top2;
+        ba::aln_meth_read_t result;
+        ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 1);
+        REQUIRE(slot.blind == 1);
+        if (!c.cut) no_cuts(slot);
+        slot.r_stop = c.stop_next > 0; slot.r_stop_next = c.stop_next;
+        ba::aln_meth_extra_t extra;
+        if (c.row) extra.rows = {{0, 0, 1, rb, rb + 50, {50u << 4}}};
+        extra.horizon = c.horizon;
+        slot.extra = &extra;
+        ba::aln_meth_slot_finish(&slot);
+        CHECK(result.blind_incomplete == c.want);
+        CHECK(result.blind_partial == 0);
+        CHECK(result.flags == 0); // without sites the genomic audit only counts
+        if (c.row) {
+            CHECK(result.blind_best == 0);
+            REQUIRE(result.main >= 0);
+            CHECK(result.hits[result.main].pos == (bwtint_t)rb);
+            if (!c.nonstop && c.max_top2 == 30) {
+                // the cap: 0 when the strata are unknown, else the genomic MAPQ (no mirror mismatch).
+                // The finish writes the record into its read, so it gets a copy of its own.
+                ba::bwa_seqio_t *again = ba::bwa_seq_open(fq.c_str());
+                int m = 0;
+                ba::bwa_seq_t *rec = ba::bwa_read_seq(again, 1, &m, BWA_MODE_COMPREAD, 0);
+                REQUIRE(m == 1);
+                ba::aln_meth_finish_se(&mr, &mo, opt, 3, 1, rec, &result);
+                CHECK((int)rec[0].mapQ == (c.want ? 0 : 37));
+                CHECK(result.yq == (c.want ? 37 : -1));
+                ba::bwa_free_read_seq(m, rec);
+                CHECK(ba::bwa_seq_close(again) == 0);
+            }
+        } else {
+            CHECK(result.main == -1);
+        }
+        slot.extra = nullptr;
+        opt->mode &= ~BWA_MODE_NONSTOP;
+        opt->max_top2 = 30;
+    }
+    // The genomic audit (here a ceiling tighter than the final one, under --known-snvs) flags the
+    // read after the strata were taken: after a mirror-free -R stop that leaves them unknown, as
+    // for a read the search flagged (meth_blind_strata's mf_stop rule); without one it does not.
+    mr.known_snvs = &no_sites;
+    for (const int mf_stop : {0, 1}) {
+        CAPTURE(mf_stop);
+        ba::aln_meth_read_t result;
+        ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 1);
+        ba::aln_meth_extra_t extra;
+        extra.rows = {{0, 0, 1, rb, rb + 50, {50u << 4}}};
+        slot.extra = &extra;
+        ba::aln_meth_score_extras(&slot);
+        REQUIRE(result.occ.size() == 1);
+        if (mf_stop) { // the mirror-free run stopped here, on the rows resolved so far
+            slot.mf_stop = 1;
+            slot.mf_occ = result.occ;
+            slot.mf_mirror = result.mirror_rows;
+        }
+        slot.ceil_applied = 0;
+        ba::aln_meth_slot_finish(&slot);
+        CHECK(result.audit == ba::ALN_METH_AUDIT_CEILING);
+        CHECK(result.flags == ba::ALN_METH_BIND_BEST);
+        CHECK(result.blind_incomplete == mf_stop);
+        slot.extra = nullptr;
+    }
+    mr.known_snvs = nullptr;
+    free(opt);
+    ba::aln_meth_ref_free(&mr);
+    ba::bwa_free_read_seq(n, reads);
+    CHECK(ba::bwa_seq_close(input) == 0);
+}
+
+TEST_CASE("aln_meth: a blind-only ALT-window candidate scored before the search does not hide the search's own row")
+{
+    // --meth-mapq conversion-blind: the ALT-window search's mirror-table rows reach the main search
+    // as blind-only candidates, scored before its first step for the mirror table alone. Such a
+    // candidate must not claim its window: the main search reaches the same window along the same
+    // path (here the read's exact converted placement) and scores it as a genomic row.
+    namespace ba = bwa_aln;
+    const std::string fq = write_fq("blind-claim.fq", {conv(ref().c1.substr(500, 50), 'C', 'T')});
+    ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+    REQUIRE(input != nullptr);
+    int n = 0;
+    ba::bwa_seq_t *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+    REQUIRE(n == 1);
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    ba::bwt_t *bwt = ba::bwt_from_fmi(&fmi);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    auto *opt = ba::gap_init_opt();
+    ba::aln_meth_opt_t mo;
+    mo.m.meth_mode = 1;
+    mo.m.meth_mapq = MEM_METH_MAPQ_CONVERSION_BLIND;
+    ba::aln_meth_opt_finish(&mo);
+    const int64_t rb = mr.bns->anns[0].offset + 500;
+    for (const bool blind : {false, true}) {
+        CAPTURE(blind);
+        ba::aln_meth_extra_t extra;
+        extra.rows = {{0, 0, 1, rb, rb + 50, {50u << 4}, blind}};
+        ba::aln_meth_read_t result;
+        ba::aln_meth_search_batch(bwt, &mr, &mo, 1, reads, opt, 1, 1, 0, 1, 1000, nullptr, &result, &extra);
+        CHECK(result.flags == 0);
+        REQUIRE(result.main >= 0);
+        REQUIRE(result.hits.size() == 1);
+        CHECK(result.hits[0].pos == (bwtint_t)rb);
+        CHECK(result.hits[0].cost == 0);
+        CHECK(result.c1 == 1);
+        CHECK(result.blind_best == 0);
+        CHECK(result.blind_c1 == 1);
+    }
+    free(opt);
+    ba::aln_meth_ref_free(&mr);
+    ba::bwt_destroy(bwt);
+    ba::bwa_free_read_seq(n, reads);
+    CHECK(ba::bwa_seq_close(input) == 0);
+}
+
+TEST_CASE("aln_meth: the finish audit fails an incomplete window search under -N and for a read with no row")
+{
+    namespace ba = bwa_aln;
+    const std::string fq = write_fq("audit-nonstop.fq", {conv(ref().c1.substr(500, 50), 'C', 'T')});
+    ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+    REQUIRE(input != nullptr);
+    int n = 0;
+    ba::bwa_seq_t *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+    REQUIRE(n == 1);
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    ba::ks_sites_t no_sites; // a --known-snvs run whose sites are elsewhere
+    no_sites.by_contig.assign(mr.bns->n_seqs, {});
+    auto *opt = ba::gap_init_opt();
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::aln_meth_slot_t slot;
+    slot.grp = &group;
+    const int64_t rb = mr.bns->anns[0].offset + 500;
+    // The window search stopped at horizon 4, above the 0 + M = 3 a read with the cuts retains:
+    // complete for it, but under -N the read keeps rows at any cost within -n. A read whose window
+    // rows were all dropped (here: none handed on) has no best to bound what it could keep.
+    struct case_t { bool nonstop, row; int64_t horizon; int want; };
+    for (const case_t &c : {case_t{false, true, 4, 0}, case_t{true, true, 4, ba::ALN_METH_AUDIT_HORIZON},
+                            case_t{true, true, INT64_MAX, 0}, case_t{false, false, 4, ba::ALN_METH_AUDIT_HORIZON},
+                            case_t{false, false, INT64_MAX, 0}})
+        for (const ba::ks_sites_t *sites : {(const ba::ks_sites_t *)nullptr, (const ba::ks_sites_t *)&no_sites}) {
+            CAPTURE(c.nonstop); CAPTURE(c.row); CAPTURE(c.horizon); CAPTURE(sites != nullptr);
+            mr.known_snvs = sites;
+            if (c.nonstop) opt->mode |= BWA_MODE_NONSTOP;
+            else opt->mode &= ~BWA_MODE_NONSTOP;
+            ba::aln_meth_read_t result;
+            ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 1);
+            ba::aln_meth_extra_t extra;
+            if (c.row) extra.rows = {{0, 0, 1, rb, rb + 50, {50u << 4}}};
+            extra.horizon = c.horizon;
+            extra.flags = c.horizon == INT64_MAX ? 0 : ba::ALN_METH_BIND_M;
+            slot.extra = &extra;
+            ba::aln_meth_slot_finish(&slot);
+            CHECK(result.audit == c.want);
+            // under --known-snvs a failed audit makes the read incomplete with the window flags
+            CHECK(result.flags == (c.want && sites ? ba::ALN_METH_BIND_M : 0));
+            CHECK((result.main >= 0) == c.row);
+            slot.extra = nullptr;
+        }
+    mr.known_snvs = nullptr;
+    free(opt);
+    ba::aln_meth_ref_free(&mr);
+    ba::bwa_free_read_seq(n, reads);
+    CHECK(ba::bwa_seq_close(input) == 0);
+}
+
+TEST_CASE("aln_meth: a locus keeps its row with the fewest differences among its equal-cost rows")
+{
+    // At one locus, five mismatches (15, five differences, no conversions) and a 2-base gap
+    // (11 + 4 = 15, two differences, three conversions). The locus keeps the gapped row, so the
+    // top-2 ceiling, taken from the stored rows, is the fewest differences at the best cost (2, so
+    // 3) whichever row the search found first.
+    namespace ba = bwa_aln;
+    ba::aln_meth_occ_t mm{}, gap{};
+    mm.cost = 15; mm.n_mm = 5; mm.alignment.cigar = {50u << 4};
+    gap.cost = 15; gap.n_gapo = 1; gap.n_gape = 1; gap.n_conv = 3;
+    gap.alignment.cigar = {20u << 4, 2u << 4 | 1, 28u << 4};
+    for (bool conv : {false, true}) for (bool gape : {false, true}) {
+        CAPTURE(conv); CAPTURE(gape);
+        CHECK(ba::aln_meth_row_better(gap, mm, conv, gape));
+        CHECK_FALSE(ba::aln_meth_row_better(mm, gap, conv, gape));
+    }
+    // cost first; equal differences: fewer conversions under the tie-break, else the CIGARs
+    ba::aln_meth_occ_t cheaper = mm;
+    cheaper.cost = 12;
+    CHECK(ba::aln_meth_row_better(cheaper, gap, true, true));
+    ba::aln_meth_occ_t gap2 = gap;
+    gap2.n_conv = 0; gap2.alignment.cigar = {30u << 4, 2u << 4 | 1, 18u << 4};
+    CHECK(ba::aln_meth_row_better(gap2, gap, true, true));
+    CHECK(ba::aln_meth_row_better(gap, gap2, false, true)); // 20M before 30M
+}
+
+TEST_CASE("aln_meth: --known-snvs takes the stock cuts in both searches but no certificates")
+{
+    namespace ba = bwa_aln;
+    const std::string fq = write_fq("ks-cuts.fq", {conv(ref().c1.substr(500, 50), 'C', 'T')});
+    ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
+    REQUIRE(input != nullptr);
+    int n = 0;
+    ba::bwa_seq_t *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0);
+    REQUIRE(n == 1);
+    FMI_search fmi((ref().fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    ba::aln_meth_ref_t mr;
+    REQUIRE(ba::aln_meth_ref_load(&mr, ref().fa.c_str(), fmi.idx->bns, 1) == 0);
+    auto *opt = ba::gap_init_opt();
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::aln_meth_slot_t slot;
+    slot.grp = &group;
+    // Only whether the run has sites matters to the slot's search settings.
+    ba::ks_sites_t site_set;
+    site_set.by_contig.assign(mr.bns->n_seqs, {});
+    site_set.by_contig[0].push_back({510, 0, 1});
+    site_set.n_sites = 1;
+    const ba::ks_sites_t *sites = &site_set;
+    struct expect_t { int cut, cert, prove; };
+    auto start = [&](const std::string &search, const ba::ks_sites_t *known, int window, int keep_strata, expect_t want) {
+        CAPTURE(search); CAPTURE(keep_strata);
+        mr.known_snvs = known; mr.ks_window = window;
+        group.keep_strata = keep_strata;
+        ba::aln_meth_read_t result;
+        ba::aln_meth_slot_start(&slot, reads, &result, 0, 3, 0);
+        CHECK(slot.cut == want.cut);
+        CHECK(slot.cert == want.cert);
+        CHECK(slot.prove == want.prove);
+        CHECK(slot.gen == window); // the ALT-window search is a candidate generator
+    };
+    for (int keep_strata : {0, 1}) {
+        // Without --known-snvs: cuts, single-end certificates and the no-hit proof.
+        start("plain", nullptr, 0, keep_strata, {1, !keep_strata, 1});
+        // --known-snvs main search: the cuts and the no-hit proof, no certificates (its best is
+        // final only through the ALT-window search's horizon, which the finish audits).
+        start("known-snvs main", sites, 0, keep_strata, {1, 0, 1});
+        // --known-snvs ALT-window search: the cuts, but no certificates and no no-hit proof.
+        start("known-snvs window", nullptr, 1, keep_strata, {1, 0, 0});
+    }
+    // -N and a negative penalty still turn the cuts (and so the certificates and the no-hit proof)
+    // off.
+    opt->mode |= BWA_MODE_NONSTOP;
+    start("-N plain", nullptr, 0, 0, {0, 0, 0});
+    start("-N known-snvs main", sites, 0, 0, {0, 0, 0});
+    start("-N known-snvs window", nullptr, 1, 0, {0, 0, 0});
+    opt->mode &= ~BWA_MODE_NONSTOP;
+    opt->s_mm = -1;
+    start("negative penalty known-snvs main", sites, 0, 0, {0, 0, 0});
+    opt->s_mm = 3;
+    // A --known-snvs read takes the cuts only when it fits an ALT window (ks_fits_window):
+    // len + max(0, max_gapo - 1) + max(0, max_gape) <= KS_WINDOW_HALF (160). For -o >= 1 that bounds
+    // its longest placement (its length plus a deleted base per gap open and extension allowed) at
+    // KS_WINDOW_HALF + 1 (161) bases; under -o 0 the rule is one base tighter. The longest fitting
+    // read is 154 bases at -o 1 -e 6 (the defaults), 153 at -o 2 -e 6 and 160 at -o 0 -e 0. The
+    // ALT-window search keeps its cuts at any length.
+    {
+        const std::vector<int> lens{153, 154, 155, 160, 161};
+        std::vector<std::string> seqs;
+        for (int len : lens) seqs.push_back(conv(ref().c1.substr(500, len), 'C', 'T'));
+        const std::string long_fq = write_fq("ks-cuts-long.fq", seqs);
+        ba::bwa_seqio_t *long_input = ba::bwa_seq_open(long_fq.c_str());
+        int n_long = 0;
+        ba::bwa_seq_t *long_reads = ba::bwa_read_seq(long_input, (int)lens.size(), &n_long, BWA_MODE_COMPREAD, 0);
+        REQUIRE(n_long == (int)lens.size());
+        group.keep_strata = 0;
+        struct gaps_t { int o, e, longest; };
+        for (const gaps_t g : {gaps_t{1, 6, 154}, gaps_t{2, 6, 153}, gaps_t{0, 0, 160}}) {
+            opt->max_gapo = g.o; opt->max_gape = g.e;
+            for (int i = 0; i < n_long; ++i) {
+                CAPTURE(g.o); CAPTURE(g.e); CAPTURE(lens[i]);
+                const bool fits = lens[i] <= g.longest;
+                CHECK(ba::ks_fits_window(lens[i], opt) == fits);
+                ba::aln_meth_read_t result;
+                mr.known_snvs = sites; mr.ks_window = 0;
+                ba::aln_meth_slot_start(&slot, long_reads + i, &result, 0, 3, 0);
+                CHECK(slot.cut == (int)fits);
+                mr.known_snvs = nullptr; mr.ks_window = 1;
+                ba::aln_meth_slot_start(&slot, long_reads + i, &result, 0, 3, 0);
+                CHECK(slot.cut == 1);
+                mr.ks_window = 0;
+                ba::aln_meth_slot_start(&slot, long_reads + i, &result, 0, 3, 0);
+                CHECK(slot.cut == 1); // without --known-snvs: stock's cuts at any length
+            }
+        }
+        opt->max_gapo = 1; opt->max_gape = 6;
+        ba::bwa_free_read_seq(n_long, long_reads);
+        CHECK(ba::bwa_seq_close(long_input) == 0);
+    }
+    mr.known_snvs = nullptr; mr.ks_window = 0;
+    free(opt);
+    ba::aln_meth_ref_free(&mr);
+    ba::bwa_free_read_seq(n, reads);
+    CHECK(ba::bwa_seq_close(input) == 0);
+}
+
+TEST_CASE("aln_meth: the ALT-window generator takes only the cuts a lower final best keeps valid")
+{
+    namespace ba = bwa_aln;
+    auto *opt = ba::gap_init_opt(); // M 3, O 11, E 4, -R 30, gap extensions count as differences
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    // 31 windows of nearby sites, each holding genomic position 5000 of contig 0 at its offset 100
+    std::vector<ba::ks_window_t> win;
+    std::vector<bntann1_t> anns(31);
+    for (int k = 0; k < 31; ++k) {
+        win.push_back({0, 4900, 321, 4950 - k, 0});
+        anns[k] = bntann1_t();
+        anns[k].offset = 321 * k; anns[k].len = 321;
+    }
+    bntseq_t wbns = bntseq_t();
+    wbns.n_seqs = 31; wbns.anns = anns.data(); wbns.l_pac = 321 * 31;
+    ba::aln_meth_ref_t mr;
+    mr.bns = &wbns; mr.ks_window = 1; mr.ks_win = win.data();
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::gap_job_t job = ba::gap_job_t();
+    job.opt = *opt;
+    ba::aln_meth_slot_t slot;
+    slot.grp = &group; slot.job = &job;
+    ba::aln_meth_read_t result;
+    slot.res = &result;
+    auto reset = [&](int64_t best) {
+        result = ba::aln_meth_read_t();
+        job.max_diff = 5; job.score_cut = ba::GAP_SCORE_LIMIT - 1;
+        slot.gen = 1; slot.cut = 1; slot.best = best;
+    };
+    auto row = [&](int window, int64_t cost) {
+        ba::aln_meth_occ_t o{};
+        o.rid = window; o.hyp = 1; o.strand = 0; o.cost = cost;
+        o.alignment.rb = anns[window].offset + 100;
+        result.occ.push_back(o);
+    };
+    // A gapped best (cost 11, one difference): the score cut 14 and the ceiling it implies,
+    // (11 + 3) / 3 = 4, not stock's 2, which a lower final best with more differences loosens.
+    reset(11);
+    row(0, 11);
+    CHECK(ba::aln_meth_boundary(&slot, 12) == 0);
+    CHECK(job.score_cut == 14);
+    CHECK(job.max_diff == 4);
+    // 31 rows at the best, all at one genomic locus: one locus for -R, so no stop.
+    reset(0);
+    for (int k = 0; k < 31; ++k) row(k, 0);
+    CHECK(ba::aln_meth_boundary(&slot, 3) == 0);
+    CHECK(job.max_diff == 1);
+    CHECK(result.horizon == INT64_MAX);
+    // 31 distinct loci: -R stops, but only once every row up to B + M is resolved (a row at B + M is
+    // one the read retains), and it records where the window search stopped.
+    reset(0);
+    for (int k = 0; k < 31; ++k) { row(k, 0); result.occ.back().alignment.rb += k; }
+    CHECK(ba::aln_meth_boundary(&slot, 2) == 0);
+    CHECK(ba::aln_meth_boundary(&slot, 3) == 0);
+    CHECK(result.horizon == INT64_MAX);
+    CHECK(ba::aln_meth_boundary(&slot, 4) == 1);
+    CHECK(result.horizon == 4);
+    // Without each window's place on the genome, each window's row is a locus of its own.
+    mr.ks_win = nullptr;
+    reset(0);
+    for (int k = 0; k < 31; ++k) row(k, 0);
+    CHECK(ba::aln_meth_boundary(&slot, 4) == 1);
+    mr.ks_win = win.data();
+    // Its finish keeps every row within B + M (no top-2 ceiling, no trim, even when it is
+    // incomplete) and states how far they are complete.
+    for (int bound : {0, 1}) {
+        CAPTURE(bound);
+        reset(11);
+        row(0, 11); row(1, 14); row(2, 15);
+        result.occ[1].alignment.rb += 7; result.occ[1].n_mm = 4; // four differences, over stock's 2
+        if (bound) { result.flags = ba::ALN_METH_BIND_BEST; result.horizon = 13; }
+        for (auto &o : result.occ) o.pos = o.alignment.rb;
+        ba::aln_meth_slot_finish(&slot);
+        REQUIRE(result.hits.size() == 2);
+        CHECK(result.hits[0].cost == 11);
+        CHECK(result.hits[1].cost == 14);
+        CHECK(result.horizon == (bound ? 13 : 15));
+        CHECK(result.flags == (bound ? ba::ALN_METH_BIND_BEST : 0));
+    }
+    // The -m work bound ends the search between two flushes: complete only below the last
+    // boundary it flushed, whatever its score cut.
+    reset(11);
+    row(0, 11);
+    result.flags = ba::ALN_METH_BIND_M;
+    slot.flushed_score = 12;
+    for (auto &o : result.occ) o.pos = o.alignment.rb;
+    ba::aln_meth_slot_finish(&slot);
+    CHECK(result.horizon == 12);
+    CHECK(result.flags == ba::ALN_METH_BIND_M);
+    slot.flushed_score = -1;
+    // A window row dropped as unrepresentable within the score cut: complete only below its cost,
+    // and the generator is incomplete (its flags reach the main search's audit).
+    reset(11);
+    row(0, 11);
+    result.n_unrepresentable = 1;
+    slot.unrep_cost = 13;
+    for (auto &o : result.occ) o.pos = o.alignment.rb;
+    ba::aln_meth_slot_finish(&slot);
+    CHECK(result.horizon == 13);
+    CHECK(result.flags == ba::ALN_METH_BIND_UNREP);
+    // Past the score cut (14) it leaves the horizon at the cut.
+    reset(11);
+    row(0, 11);
+    result.n_unrepresentable = 1;
+    slot.unrep_cost = 20;
+    for (auto &o : result.occ) o.pos = o.alignment.rb;
+    ba::aln_meth_slot_finish(&slot);
+    CHECK(result.horizon == 15);
+    CHECK(result.flags == 0);
+    slot.unrep_cost = INT64_MAX;
+    free(opt);
 }
 
 TEST_CASE("aln_meth: the CIGAR byte cap retains an incomplete placement and the next read still maps")
@@ -6153,7 +6849,8 @@ TEST_CASE("aln_meth: the CIGAR byte cap retains an incomplete placement and the 
     CHECK(results[0].n_lookups == (retained ? 3 : 1));
     CHECK(slot.pend.empty());
     // A read stopped by the CIGAR budget must not even visit later ALT-window candidates.
-    std::vector<ba::aln_meth_candidate_t> extra = {{0, 0, 1, 600, 600 + ALN_MAX_READ_LEN + 1}};
+    ba::aln_meth_extra_t extra;
+    extra.rows = {{0, 0, 1, 600, 600 + ALN_MAX_READ_LEN + 1}};
     slot.extra = &extra;
     ba::aln_meth_slot_finish(&slot);
     CHECK(results[0].n_unrepresentable == 0);
@@ -6246,7 +6943,8 @@ TEST_CASE("aln_meth: a CIGAR stop survives the lookup budget ending the same flu
     // The CIGAR stop is final: the lookup stop must not replace it.
     CHECK(slot.stop == ba::ALN_METH_STOP_CIGAR);
     // So a pending ALT-window candidate is not resolved past the CIGAR budget.
-    std::vector<ba::aln_meth_candidate_t> extra = {{0, 0, 1, 600, 600 + ALN_MAX_READ_LEN + 1}};
+    ba::aln_meth_extra_t extra;
+    extra.rows = {{0, 0, 1, 600, 600 + ALN_MAX_READ_LEN + 1}};
     slot.extra = &extra;
     ba::aln_meth_slot_finish(&slot);
     CHECK(result.n_unrepresentable == 0);
@@ -6299,7 +6997,8 @@ TEST_CASE("aln_meth: a genomic lookup-budget stop still resolves the ALT-window 
     CHECK(result.occ.empty());
     // The ALT-window search already found the read's exact window: it is still resolved.
     const int64_t rb = (int64_t)mr.bns->anns[0].offset + 500;
-    std::vector<ba::aln_meth_candidate_t> extra = {{0, 0, 1, rb, rb + 50}};
+    ba::aln_meth_extra_t extra;
+    extra.rows = {{0, 0, 1, rb, rb + 50}};
     slot.extra = &extra;
     ba::aln_meth_slot_finish(&slot);
     CHECK(result.flags == ba::ALN_METH_BIND_BEST);
@@ -6326,8 +7025,11 @@ TEST_CASE("aln_meth: a genomic lookup-budget stop still resolves the ALT-window 
     CHECK(ba::bwa_seq_close(input) == 0);
 }
 
-TEST_CASE("aln_meth: ineligible searches batch pending hits instead of flushing score boundaries")
+TEST_CASE("aln_meth: a search without the cut batches pending hits instead of flushing score boundaries")
 {
+    // Without the stock cuts (-N, a negative penalty, or a --known-snvs read that does not fit an
+    // ALT window) the search runs to its -n: it flushes to
+    // keep its batch of pending hits bounded, and where the lookup budget binds, never to stop.
     namespace ba=bwa_aln;
     ba::gap_opt_t *opt=ba::gap_init_opt();
     ba::gap_job_t job={}; job.opt=*opt;
@@ -6335,17 +7037,12 @@ TEST_CASE("aln_meth: ineligible searches batch pending hits instead of flushing 
     ba::aln_meth_group_t group; group.mo=&mo;
     ba::aln_meth_read_t result;
     ba::aln_meth_slot_t slot; slot.grp=&group; slot.job=&job; slot.res=&result;
-    ba::bwt_width_t seed={};
-    for (int mode=0;mode<7;++mode) {
+    REQUIRE(slot.cut==0);
+    for (int mode=0;mode<3;++mode) {
         CAPTURE(mode);
-        job.opt=*opt; job.seed_width=nullptr; result.flags=0;
-        if (mode==0) job.opt.mode|=BWA_MODE_NONSTOP;
-        if (mode==1) job.seed_width=&seed, job.opt.max_seed_diff=0; // seeded, no seed differences
-        if (mode==2) job.opt.s_mm=0;
-        if (mode==3) job.opt.s_gape=-1;
-        if (mode==4) result.flags=ba::ALN_METH_BIND_M;
-        if (mode==5) result.flags=ba::ALN_METH_BIND_BEST;
-        if (mode==6) job.opt.s_gapo=job.opt.s_mm;
+        job.opt=*opt; result.flags=0;
+        if (mode==1) job.opt.mode|=BWA_MODE_NONSTOP;
+        if (mode==2) job.opt.s_gape=-1;
         slot.flushed_score=3;
         slot.pend.clear();
         CHECK_FALSE(ba::aln_meth_needs_flush(&slot,6));
@@ -6355,17 +7052,12 @@ TEST_CASE("aln_meth: ineligible searches batch pending hits instead of flushing 
         CHECK(ba::aln_meth_needs_flush(&slot,6));
         CHECK(ba::aln_meth_needs_flush(&slot,3));
     }
-    // No scored candidates yet: boundary refinement must still be able to find the first best.
-    job.opt=*opt; job.seed_width=nullptr; result.flags=0;
-    slot.flushed_score=3; slot.pend.resize(1);
-    CHECK(result.occ.empty());
-    CHECK(ba::aln_meth_needs_flush(&slot,6));
-    CHECK_FALSE(ba::aln_meth_needs_flush(&slot,3));
-    // Reusing the same slot for an eligible read must not inherit a disabled gate.
-    job.opt.mode|=BWA_MODE_NONSTOP;
-    CHECK_FALSE(ba::aln_meth_needs_flush(&slot,6));
-    job.opt.mode&=~BWA_MODE_NONSTOP; slot.flushed_score=3;
-    CHECK(ba::aln_meth_needs_flush(&slot,6));
+    // A resumed search without the cut never stops at a boundary.
+    job.opt=*opt; slot.final_flush=slot.stop=0; slot.pend.clear();
+    job.e.info=(uint32_t)opt->s_mm<<21;
+    ba::gap_entry_t held={};
+    CHECK(ba::aln_meth_resume(&slot,&job,&held)==0);
+    CHECK(slot.flushed_score==opt->s_mm);
     // An already exhausted lookup budget must be detected at the original boundary,
     // before a later expansion can hit the work cap.
     job.opt.mode|=BWA_MODE_NONSTOP;
@@ -6373,7 +7065,7 @@ TEST_CASE("aln_meth: ineligible searches batch pending hits instead of flushing 
     slot.pend[0].k=10; slot.pend[0].l=11;
     slot.pend[1].k=20; slot.pend[1].l=22;
     slot.pend[2].k=30; slot.pend[2].l=33;
-    mo.p_best=9; mo.p_second=0;
+    mo.p_best=9; mo.p_second=0; slot.flushed_score=3;
     CHECK_FALSE(ba::aln_meth_needs_flush(&slot,6));
     result.n_lookups=1; slot.flushed_score=3;
     CHECK(ba::aln_meth_needs_flush(&slot,6));
@@ -6462,69 +7154,7 @@ TEST_CASE("aln_meth: mixed seed eligibility and caps survive real slot reuse and
     free(opt); ba::aln_meth_ref_free(&mr); ba::bwt_destroy(bwt);
 }
 
-TEST_CASE("aln_meth: retained-cost stop waits for complete strata and handles decreasing best costs")
-{
-    namespace ba=bwa_aln;
-    ba::gap_opt_t *opt=ba::gap_init_opt();
-    ba::aln_meth_group_t group; group.opt=opt;
-    ba::gap_job_t job={}; job.opt=*opt; job.opt.max_diff=4;
-    ba::aln_meth_read_t result;
-    ba::aln_meth_occ_t exact{}; exact.cost=0; result.occ.push_back(exact);
-    ba::aln_meth_slot_t slot; slot.grp=&group; slot.job=&job; slot.res=&result;
-    CHECK_FALSE(ba::aln_meth_can_stop(&slot,opt->s_mm));
-    CHECK(ba::aln_meth_can_stop(&slot,opt->s_mm+1));
-    job.e.info=(uint32_t)(opt->s_mm+1)<<21;
-    ba::gap_entry_t held={};
-    CHECK(ba::aln_meth_resume(&slot,&job,&held)==1);
-    CHECK(slot.flushed_score==opt->s_mm+1);
-    result.occ[0].cost=3;
-    CHECK_FALSE(ba::aln_meth_can_stop(&slot,6));
-    CHECK(ba::aln_meth_can_stop(&slot,7));
-    // A better result discovered while flushing lowers the necessary stratum boundary.
-    result.occ[0].cost=6; CHECK_FALSE(ba::aln_meth_can_stop(&slot,7));
-    CHECK(ba::aln_meth_can_stop(&slot,10));
-    result.occ[0].cost=3; CHECK(ba::aln_meth_can_stop(&slot,7));
-    job.opt.max_diff=1; CHECK_FALSE(ba::aln_meth_can_stop(&slot,7)); job.opt.max_diff=4;
-    job.opt.s_gapo=6; CHECK_FALSE(ba::aln_meth_can_stop(&slot,7)); job.opt.s_gapo=11;
-    result.occ[0].cost=INT_MAX; CHECK_FALSE(ba::aln_meth_can_stop(&slot,INT_MAX));
-    job.opt.s_mm=INT_MAX; job.opt.s_gapo=INT_MAX;
-    result.occ[0].cost=INT_MAX; CHECK_FALSE(ba::aln_meth_can_stop(&slot,INT_MAX));
-    job.opt.s_mm=3;job.opt.s_gapo=11;
-    // Completing score 3 must not suppress a later flush at 6/7 with a nonzero best.
-    slot.flushed_score=3; CHECK(ba::aln_meth_needs_flush(&slot,6));
-    job.e.info=6u<<21; result.occ[0].cost=3;
-    CHECK(ba::aln_meth_resume(&slot,&job,&held)==0);
-    CHECK_FALSE(ba::aln_meth_needs_flush(&slot,6));
-    CHECK(ba::aln_meth_needs_flush(&slot,7));
-    job.e.info=7u<<21; CHECK(ba::aln_meth_resume(&slot,&job,&held)==1);
-    result.occ[0].cost=0;
-    for (int flag : {ba::ALN_METH_BIND_BEST,ba::ALN_METH_BIND_M}) {
-        result.flags=flag; CHECK_FALSE(ba::aln_meth_can_stop(&slot,opt->s_mm+1));
-    }
-    result.flags=0;
-    // A seeded read stops only on a stratum within the seed's difference limit (-k, 2 here).
-    ba::bwt_width_t seed={}; job.seed_width=&seed; REQUIRE(job.opt.max_seed_diff==2);
-    CHECK(ba::aln_meth_can_stop(&slot,opt->s_mm+1));     // best 0: one difference
-    result.occ[0].cost=3; CHECK_FALSE(ba::aln_meth_can_stop(&slot,6));
-    CHECK(ba::aln_meth_can_stop(&slot,7));                 // best 3: two differences
-    result.occ[0].cost=6; CHECK_FALSE(ba::aln_meth_can_stop(&slot,10)); // three: past -k
-    job.seed_width=nullptr; CHECK(ba::aln_meth_can_stop(&slot,10)); job.seed_width=&seed;
-    result.occ[0].cost=0; job.opt.max_seed_diff=1;
-    CHECK(ba::aln_meth_can_stop(&slot,opt->s_mm+1));
-    result.occ[0].cost=3; CHECK_FALSE(ba::aln_meth_can_stop(&slot,7));
-    result.occ[0].cost=0; job.opt.max_seed_diff=0;
-    CHECK_FALSE(ba::aln_meth_stop_eligible(&slot)); CHECK_FALSE(ba::aln_meth_can_stop(&slot,opt->s_mm+1));
-    job.opt.max_seed_diff=2; job.seed_width=nullptr;
-    job.opt.mode|=BWA_MODE_NONSTOP; CHECK_FALSE(ba::aln_meth_can_stop(&slot,opt->s_mm+1));
-    job.opt.mode&=~BWA_MODE_NONSTOP;
-    job.opt.max_diff=0; CHECK_FALSE(ba::aln_meth_can_stop(&slot,opt->s_mm+1)); job.opt.max_diff=4;
-    job.opt.s_gapo=job.opt.s_mm; CHECK_FALSE(ba::aln_meth_can_stop(&slot,opt->s_mm+1));
-    job.opt.s_gapo=11; job.opt.s_mm=0; CHECK_FALSE(ba::aln_meth_can_stop(&slot,1));
-    job.opt.s_mm=3; job.opt.s_gape=-1; CHECK_FALSE(ba::aln_meth_can_stop(&slot,4));
-    free(opt);
-}
-
-TEST_CASE("aln_meth: ALT width capture survives slot reuse reset and duplicate compaction")
+TEST_CASE("aln_meth: per-read ALT-window candidates survive duplicate compaction")
 {
     namespace ba = bwa_aln;
     FMI_search fmi((ref().fa + ".meth").c_str()); fmi.load_index(false, 1);
@@ -6535,128 +7165,64 @@ TEST_CASE("aln_meth: ALT width capture survives slot reuse reset and duplicate c
     std::vector<std::string> queries;
     for (int i = 0; i < 36; ++i) queries.push_back(ref().c1.substr(400 + (i % 19) * 3, i % 2 ? 35 : 17));
     queries.push_back(queries[0]); queries.push_back(queries[4]);
-    const auto fq = write_fq("width-capture.fq", queries);
+    const auto fq = write_fq("extra-compaction.fq", queries);
     for (int read_no : {0, 1}) {
         opt->seed_len = 18; // seeded; the round's unseeded compaction check below sets 1024
         auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
         auto *reads = ba::bwa_read_seq(input, 100, &n, BWA_MODE_COMPREAD, 0); REQUIRE(n == (int)queries.size());
-        std::vector<int> expected(n);
-        for (int i = 0; i < n; ++i) {
-            std::vector<uint8_t> converted(reads[i].len); std::vector<ba::bwt_width_t> width(reads[i].len + 1);
-            ba::aln_meth_convert(read_no, reads[i].seq, reads[i].len, converted.data());
-            ba::bwt_cal_width(bwt, reads[i].len, converted.data(), width.data());
-            expected[i] = width[reads[i].len - 1].bid;
-            CHECK((int)width[reads[i].len].bid == expected[i] + 1); // sentinel is NOT the certificate
-        }
         std::vector<ba::aln_meth_read_t> batch(n); ba::aln_dup_state_t dup;
-        CHECK(ba::aln_meth_search_batch(bwt, &mr, &mo, n, reads, opt, 2, read_no, 0, 1, 1000,
-                                      &dup, batch.data(), nullptr, nullptr, true) >= 2);
-        for (int i = 0; i < n; ++i) {
-            CHECK(batch[i].full_width_bound.valid); CHECK(batch[i].full_width_bound.value == expected[i]);
-        }
-        // Reusing the result with capture disabled must clear old validity even on duplicate copies.
-        dup = ba::aln_dup_state_t();
-        ba::aln_meth_search_batch(bwt, &mr, &mo, n, reads, opt, 1, read_no, 0, 1, 1000, &dup, batch.data());
-        for (const auto &r : batch) CHECK_FALSE(r.full_width_bound.valid);
-        // Differing opt-in metadata prevents inappropriate sharing, and compaction uses uniq[k].
+        // Differing candidates (here, their horizons) prevent sharing. A horizon of 0 fails the
+        // finish-time audit under --known-snvs, so each read's own extra decides its flags.
         ba::ks_sites_t no_sites; no_sites.by_contig.resize(mr.bns->n_seqs); mr.known_snvs = &no_sites;
-        std::vector<ba::aln_meth_alt_bound_t> bounds(n);
-        for (int i = 0; i < n; ++i) { bounds[i].valid = true; bounds[i].value = i; }
-        dup = ba::aln_dup_state_t();
+        std::vector<ba::aln_meth_extra_t> extra(n);
+        for (int i = 0; i < n; ++i) extra[i].horizon = i;
         CHECK(ba::aln_meth_search_batch(bwt, &mr, &mo, n, reads, opt, 1, read_no, 0, 1, 1000,
-                                      &dup, batch.data(), nullptr, bounds.data()) == 0);
+                                      &dup, batch.data(), extra.data()) == 0);
         for (int i = 0; i < n; ++i) {
             ba::aln_meth_read_t single;
             ba::aln_meth_search_batch(bwt, &mr, &mo, 1, reads + i, opt, 1, read_no, i, 1, 1000,
-                                      nullptr, &single, nullptr, &bounds[i]);
+                                      nullptr, &single, &extra[i]);
             CHECK(batch[i].flags == single.flags); CHECK(batch[i].c1 == single.c1); CHECK(batch[i].c2 == single.c2);
             CHECK(batch[i].n_lookups == single.n_lookups);
         }
-        // A duplicate before later distinct reads makes uniq[k] nonidentity; mixed bounds must
-        // retain each later read's own stopping policy rather than the compacted position's.
+        // A duplicate before later distinct reads makes uniq[k] nonidentity; mixed extras must
+        // reach each later read as its own rather than the compacted position's.
         opt->seed_len = 1024;
         const auto swap_read = reads[1]; reads[1] = reads[n - 2]; reads[n - 2] = swap_read;
         std::vector<std::string> bases = queries; std::swap(bases[1], bases[n - 2]);
-        for (int i = 0; i < n; ++i) { bounds[i].valid = true; bounds[i].value = reads[i].len == 17 ? 0 : 100; }
-        // A copy repeats an earlier read's bases and bound; every other read is a representative.
+        for (int i = 0; i < n; ++i) extra[i].horizon = reads[i].len == 17 ? 0 : INT64_MAX;
+        // A copy repeats an earlier read's bases and extra; every other read is a representative.
         std::vector<bool> is_copy(n, false); int n_copies = 0;
         for (int i = 0; i < n; ++i) {
             for (int j = 0; j < i && !is_copy[i]; ++j)
-                is_copy[i] = bases[j] == bases[i] && bounds[j].value == bounds[i].value;
+                is_copy[i] = bases[j] == bases[i] && extra[j].horizon == extra[i].horizon;
             n_copies += is_copy[i];
         }
         REQUIRE(n_copies == 2); // the two repeated queries, one now before later distinct reads
         CHECK(is_copy[1]);
         dup = ba::aln_dup_state_t();
         CHECK(ba::aln_meth_search_batch(bwt, &mr, &mo, n, reads, opt, 1, read_no, 0, 1, 1000,
-                                      &dup, batch.data(), nullptr, bounds.data()) == n_copies);
+                                      &dup, batch.data(), extra.data()) == n_copies);
+        int flagged = 0;
         for (int i = 0; i < n; ++i) {
             CAPTURE(i);
             ba::aln_meth_read_t single;
             ba::aln_meth_search_batch(bwt, &mr, &mo, 1, reads + i, opt, 1, read_no, i, 1, 1000,
-                                      nullptr, &single, nullptr, &bounds[i]);
+                                      nullptr, &single, &extra[i]);
             CHECK(batch[i].flags == single.flags); CHECK(batch[i].c1 == single.c1); CHECK(batch[i].c2 == single.c2);
+            flagged += batch[i].flags != 0;
             // Duplicate copies intentionally have zero work counters; a representative's are its own.
             CHECK(batch[i].n_lookups == (is_copy[i] ? 0 : single.n_lookups));
         }
+        CHECK(flagged > 0); CHECK(flagged < n); // the premise: the extras make a difference
         mr.known_snvs = nullptr;
         ba::bwa_free_read_seq(n, reads); ba::bwa_seq_close(input);
+        opt->seed_len = 18;
     }
     free(opt); ba::aln_meth_ref_free(&mr); ba::bwt_destroy(bwt);
 }
 
-TEST_CASE("aln_meth: known-site stop requires a strict valid same-read ALT certificate")
-{
-    namespace ba = bwa_aln;
-    auto *opt = ba::gap_init_opt();
-    ba::ks_sites_t sites; ba::aln_meth_ref_t ref; ref.known_snvs = &sites;
-    ba::aln_meth_group_t group; group.ref = &ref; group.opt = opt;
-    ba::gap_job_t job = {}; job.opt = *opt; job.opt.max_diff = 3;
-    ba::aln_meth_read_t res; ba::aln_meth_occ_t best = {}; best.cost = 0; res.occ.push_back(best);
-    ba::aln_meth_slot_t slot; slot.grp = &group; slot.job = &job; slot.res = &res; slot.len = 30;
-    CHECK_FALSE(ba::aln_meth_can_stop(&slot, 4)); // unavailable is not zero candidates
-    slot.alt_bound.valid = true; slot.alt_bound.value = 1;
-    CHECK_FALSE(ba::aln_meth_can_stop(&slot, 4)); // LB == d cannot certify
-    slot.alt_bound.value = 2;
-    CHECK_FALSE(ba::aln_meth_can_stop(&slot, 3)); // next == M*d cannot certify
-    CHECK(ba::aln_meth_can_stop(&slot, 4));
-    // No extras list is consulted: a competitive ALT can lie beyond the reference horizon.
-    std::vector<ba::aln_meth_candidate_t> empty; slot.extra = &empty;
-    slot.alt_bound.value = 0; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100));
-    slot.alt_bound.value = 2;
-    for (int len : {0, 160, 161, 350}) {
-        slot.len = len; CHECK(ba::aln_meth_can_stop(&slot, 4) == (len == 160));
-    }
-    slot.len = 30;
-    for (int flag : {ba::ALN_METH_BIND_BEST, ba::ALN_METH_BIND_UNREP, ba::ALN_METH_BIND_CIGAR, ba::ALN_METH_BIND_M}) {
-        res.flags = flag; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100));
-    }
-    res.flags = 0;
-    ba::bwt_width_t seed = {}; job.seed_width = &seed;
-    CHECK(ba::aln_meth_can_stop(&slot, 4)); // d=1 fits the seed and LB=2 excludes ALT competitors
-    job.opt.max_seed_diff = 0; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100));
-    job.opt.max_seed_diff = 1; CHECK(ba::aln_meth_can_stop(&slot, 4)); // d == -k
-    slot.alt_bound.valid = false; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100));
-    slot.alt_bound.valid = true; slot.alt_bound.value = 1; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100));
-    slot.alt_bound.value = 3; res.occ[0].cost = 3; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100)); // d > -k
-    job.opt.max_seed_diff = 2; CHECK(ba::aln_meth_can_stop(&slot, 7));
-    res.occ[0].cost = 0; slot.alt_bound.value = 2;
-    for (int len : {0, 160, 161, 350}) {
-        slot.len = len; CHECK(ba::aln_meth_can_stop(&slot, 4) == (len == 160));
-    }
-    slot.len = 30; job.seed_width = nullptr;
-    job.opt.mode |= BWA_MODE_NONSTOP; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100)); job.opt.mode &= ~BWA_MODE_NONSTOP;
-    job.opt.s_gapo = 3; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100)); job.opt.s_gapo = 11;
-    for (int m : {0, -1}) { job.opt.s_mm = m; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100)); }
-    job.opt.s_mm = 3; job.opt.s_gape = -1; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100)); job.opt.s_gape = 0;
-    job.opt.max_diff = 0; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 100)); job.opt.max_diff = 3;
-    job.opt.mode &= ~BWA_MODE_GAPE; CHECK(ba::aln_meth_can_stop(&slot, 4));
-    res.occ[0].cost = 3; slot.alt_bound.value = 2; CHECK_FALSE(ba::aln_meth_can_stop(&slot, 7));
-    slot.alt_bound.value = 3; CHECK(ba::aln_meth_can_stop(&slot, 7));
-    free(opt);
-}
-
-TEST_CASE("aln_meth: known-site certificate preserves independent REF plus ALT window strata")
+TEST_CASE("aln_meth: the known-site search preserves independent REF plus ALT window strata")
 {
     namespace ba = bwa_aln;
     bwa_tests::TempDir tmp{"aln_meth_alt_stop"}; const std::string fa = tmp.path() + "/ref.fa";
@@ -6667,7 +7233,7 @@ TEST_CASE("aln_meth: known-site certificate preserves independent REF plus ALT w
         contigs.push_back({"v" + std::to_string(contigs.size()), target});
     }
     // REF cost 2*M exceeds T=M; the single ALT at base zero restores cost M.
-    // This competitor must survive even though genomic safe stopping alone could omit it.
+    // This competitor must survive even though the genomic search's cuts alone could omit it.
     std::string improved = query; improved.front() = 'C'; improved.back() = 'C';
     contigs.push_back({"alt_beyond_ref_horizon", improved});
     REQUIRE(aln_test::write_test_fasta(fa, contigs));
@@ -6704,19 +7270,11 @@ TEST_CASE("aln_meth: known-site certificate preserves independent REF plus ALT w
         const auto fq = write_fq_in(tmp.path(), "r.fq", {strand ? aln_test::revcomp(query) : query});
         auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
         auto *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0); REQUIRE(n == 1);
-        ba::gap_opt_t discovery = *opt; discovery.mode |= BWA_MODE_NONSTOP; discovery.max_top2 = INT_MAX;
-        ba::aln_meth_read_t wr;
-        ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads, &discovery, 1,
-                                  read_no, 0, 1, 1000, nullptr, &wr, nullptr, nullptr, true);
-        std::vector<ba::aln_meth_candidate_t> extra; ba::ks_meth_candidates(&windows, mr.bns, wr, &extra);
+        ba::aln_opt_t o; ba::aln_opt_init(&o); o.gap = *opt; o.gap.n_threads = 1; o.max_xa_hits = 1000;
+        o.meth = &mo; o.meth_ref = &mr; o.known_snvs = &sites; o.ks_windows = &windows;
         ba::aln_meth_read_t result;
-        // As ks_meth_search composes them: the production certificate and the window flags.
-        const ba::aln_meth_alt_bound_t certificate = ba::aln_meth_alt_certificate(wr);
-        const int wflags = wr.flags;
-        ba::aln_meth_search_batch(bwt, &mr, &mo, 1, reads, opt, 1, read_no, 0, 1, 1000,
-                                  nullptr, &result, &extra, &certificate, false, &wflags);
-        CHECK(result.flags == 0); CHECK(wr.flags == 0);
-        REQUIRE(wr.full_width_bound.valid);CHECK(wr.full_width_bound.value<=1);
+        ba::ks_meth_search(&o, bwt, 1, reads, read_no, 0, 1, nullptr, nullptr, &result);
+        CHECK(result.flags == 0);
         std::set<Key> expected, actual;
         for (int rid = 0; rid < (int)contigs.size(); ++rid) {
             int best = INT_MAX;
@@ -6759,7 +7317,7 @@ TEST_CASE("aln_meth: known-site certificate preserves independent REF plus ALT w
     free(opt); ba::ks_windows_free(&windows); ba::aln_meth_ref_free(&mr); ba::bwt_destroy(bwt);
 }
 
-TEST_CASE("aln_meth: seeded known-site searches use an actual ALT bound without losing retained loci")
+TEST_CASE("aln_meth: seeded known-site searches keep their retained loci")
 {
     namespace ba = bwa_aln;
     bwa_tests::TempDir tmp{"aln_meth_seed_alt"};
@@ -6793,16 +7351,15 @@ TEST_CASE("aln_meth: seeded known-site searches use an actual ALT bound without 
         const auto fq=write_fq_in(tmp.path(),"r.fq",{strand?aln_test::revcomp(query):query});
         auto *input=ba::bwa_seq_open(fq.c_str());int n=0;
         auto *reads=ba::bwa_read_seq(input,1,&n,BWA_MODE_COMPREAD,0);REQUIRE(n==1);
-        ba::gap_opt_t discovery=*opt;discovery.mode|=BWA_MODE_NONSTOP;discovery.max_top2=INT_MAX;
-        ba::aln_meth_read_t wr;
-        ba::aln_meth_search_batch(windows.bwt,windows.mref,&mo,1,reads,&discovery,1,read_no,0,1,1000,nullptr,&wr,nullptr,nullptr,true);
-        REQUIRE(wr.flags==0);REQUIRE(wr.full_width_bound.valid);REQUIRE(wr.full_width_bound.value>1);
-        std::vector<ba::aln_meth_candidate_t> extra;ba::ks_meth_candidates(&windows,ref.bns,wr,&extra);
-        ba::aln_meth_read_t certified,uncertified;ba::aln_meth_alt_bound_t unavailable;
-        ba::aln_meth_search_batch(bwt,&ref,&mo,1,reads,opt,1,read_no,0,1,1000,nullptr,&certified,&extra,&wr.full_width_bound);
-        ba::aln_meth_search_batch(bwt,&ref,&mo,1,reads,opt,1,read_no,0,1,1000,nullptr,&uncertified,&extra,&unavailable);
+        // The --known-snvs search, and as its control the search without the sites.
+        ba::aln_opt_t o;ba::aln_opt_init(&o);o.gap=*opt;o.gap.n_threads=1;o.max_xa_hits=1000;
+        o.meth=&mo;o.meth_ref=&ref;o.known_snvs=&sites;o.ks_windows=&windows;
+        ba::aln_meth_read_t certified,uncertified;
+        ba::ks_meth_search(&o,bwt,1,reads,read_no,0,1,nullptr,nullptr,&certified);
+        ref.known_snvs=nullptr;
+        ba::aln_meth_search_batch(bwt,&ref,&mo,1,reads,opt,1,read_no,0,1,1000,nullptr,&uncertified);
+        ref.known_snvs=&sites;
         CHECK(certified.flags==0);CHECK(uncertified.flags==0);
-        CHECK(certified.n_lookups<uncertified.n_lookups);
         std::set<Key> expected{{0,hyp,strand,0,0}},actual,control;
         for(const auto &hit:certified.hits) actual.emplace(hit.rid,hit.hyp,hit.strand,hit.pos,hit.cost);
         for(const auto &hit:uncertified.hits) control.emplace(hit.rid,hit.hyp,hit.strand,hit.pos,hit.cost);
@@ -8425,7 +8982,7 @@ TEST_CASE("aln_meth: TAPS neutral's tiebreak in pairs: the end's main hit and MA
 }
 
 
-TEST_CASE("aln_meth: incoming window flags precede neutral selection and duplicate sharing")
+TEST_CASE("aln_meth: audit-flagged window searches undo neutral selection and split duplicate sharing")
 {
     namespace ba = bwa_aln;
     FMI_search fmi((ref().fa + ".meth").c_str()); fmi.load_index(false, 1, false, BWAMEM_HUGETLB_OFF, false);
@@ -8437,24 +8994,34 @@ TEST_CASE("aln_meth: incoming window flags precede neutral selection and duplica
     const auto fq = write_fq("incoming-flags.fq", std::vector<std::string>(8, ref().read_u));
     auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
     auto *reads = ba::bwa_read_seq(input, 20, &n, BWA_MODE_COMPREAD, 0); REQUIRE(n == 8);
+    // Each read's ALT-window search: complete, or stopped with these flags below every cost (a
+    // horizon of 0), which the finish-time audit hands on to the read under --known-snvs.
     std::vector<int> flags{0, ba::ALN_METH_BIND_M, 0, ba::ALN_METH_BIND_BEST,
         ba::ALN_METH_BIND_M, ba::ALN_METH_BIND_CIGAR, ba::ALN_METH_BIND_UNREP, 0};
+    std::vector<ba::aln_meth_extra_t> extra(n);
+    for (int i = 0; i < n; ++i) if (flags[i]) { extra[i].flags = flags[i]; extra[i].horizon = 0; }
+    ba::ks_sites_t no_sites; no_sites.by_contig.resize(mr.bns->n_seqs); mr.known_snvs = &no_sites;
     std::vector<ba::aln_meth_read_t> results(n); ba::aln_dup_state_t dup;
     CHECK(ba::aln_meth_search_batch(bwt, &mr, &mo, n, reads, opt, 1, 1, 0, 1, 1000,
-          &dup, results.data(), nullptr, nullptr, false, flags.data()) == 3);
+          &dup, results.data(), extra.data()) == 3);
     for (int i = 0; i < n; ++i) {
+        CAPTURE(i);
         CHECK(results[i].flags == flags[i]);
+        // (a duplicate copy ran no search: its audit, like its work counters, stays with its first copy)
+        if (results[i].n_lookups) CHECK(results[i].audit == (flags[i] ? ba::ALN_METH_AUDIT_HORIZON : 0));
         if (flags[i]) { CHECK(results[i].n_conv_moved == 0); CHECK(results[i].conv_gap == 0); }
         else CHECK(results[i].n_conv_moved == 3);
         ba::aln_meth_read_t single;
         ba::aln_meth_search_batch(bwt, &mr, &mo, 1, reads + i, opt, 1, 1, i, 1, 1000,
-            nullptr, &single, nullptr, nullptr, false, &flags[i]);
+            nullptr, &single, &extra[i]);
         CHECK(results[i].main == single.main); CHECK(results[i].c1 == single.c1); CHECK(results[i].c2 == single.c2);
+        CHECK(results[i].n_conv_moved == single.n_conv_moved);
     }
-    // Reset with no incoming flags restores complete-state tie-breaking for every reused result.
+    // Reset with no window candidates restores complete-state tie-breaking for every reused result.
     dup = ba::aln_dup_state_t();
     ba::aln_meth_search_batch(bwt, &mr, &mo, n, reads, opt, 1, 1, 0, 1, 1000, &dup, results.data());
     for (const auto &r : results) { CHECK(r.flags == 0); CHECK(r.n_conv_moved == 3); }
+    mr.known_snvs = nullptr;
     ba::bwa_free_read_seq(n, reads); ba::bwa_seq_close(input);
     free(opt); ba::aln_meth_ref_free(&mr); ba::bwt_destroy(bwt);
 }
@@ -8498,9 +9065,9 @@ TEST_CASE("aln_meth: duplicate reads share a search only with the same candidate
     CHECK(expected[0] == std::make_pair(rb, 0));
     for (bool same : {true, false}) {
         CAPTURE(same);
-        std::vector<std::vector<ba::aln_meth_candidate_t>> extra(2);
-        extra[0].push_back({c4, 0, 1, rb, rb + len, ungapped});
-        extra[1].push_back({c4, 0, 1, rb, rb + len, same ? ungapped : gapped});
+        std::vector<ba::aln_meth_extra_t> extra(2);
+        extra[0].rows.push_back({c4, 0, 1, rb, rb + len, ungapped});
+        extra[1].rows.push_back({c4, 0, 1, rb, rb + len, same ? ungapped : gapped});
         std::vector<ba::aln_meth_read_t> results(n); ba::aln_dup_state_t dup;
         CHECK(ba::aln_meth_search_batch(bwt, &mr, &mo, n, reads, opt, 1, 1, 0, 1, 1000, &dup, results.data(),
                                         extra.data()) == (same ? 1 : 0));
@@ -8542,7 +9109,7 @@ TEST_CASE("aln_meth: duplicate reads share a search only with the same candidate
     free(opt); ba::aln_meth_ref_free(&mr); ba::bwt_destroy(bwt);
 }
 
-TEST_CASE("aln_meth: ks_meth_search applies incomplete window flags before the genomic search")
+TEST_CASE("aln_meth: ks_meth_search undoes the neutral tie-break of a read its audit flags")
 {
     namespace ba = bwa_aln;
     FMI_search fmi((ref().fa + ".meth").c_str()); fmi.load_index(false, 1, false, BWAMEM_HUGETLB_OFF, false);
@@ -8577,42 +9144,41 @@ TEST_CASE("aln_meth: ks_meth_search applies incomplete window flags before the g
     const auto fq = write_fq("ks-incoming-flags.fq", {ref().read_u});
     auto *input = ba::bwa_seq_open(fq.c_str()); int n = 0;
     auto *reads = ba::bwa_read_seq(input, 1, &n, BWA_MODE_COMPREAD, 0); REQUIRE(n == 1);
-    const ba::gap_opt_t discovery = ba::ks_discovery_opt(o.gap);
     auto window_search = [&]() {
         ba::aln_meth_read_t w;
-        ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads, &discovery, 1, 1, 0, 1, o.max_xa_hits,
-                                  nullptr, &w, nullptr, nullptr, true);
+        ba::aln_meth_search_batch(windows.bwt, windows.mref, &mo, 1, reads, &o.gap, 1, 1, 0, 1, o.max_xa_hits,
+                                  nullptr, &w);
         return w;
     };
-    // The genomic search given the window search's candidates and certificate but not its flags:
-    // what the read would get if the flags were only OR-ed into the result afterwards.
+    // The genomic search given the window search's candidates as complete (no flags, no horizon):
+    // what the read would get if the window flags were only OR-ed into the result afterwards.
     auto genomic_without_flags = [&](const ba::aln_meth_read_t &w) {
-        std::vector<ba::aln_meth_candidate_t> extra; ba::ks_meth_candidates(&windows, mr.bns, w, &extra);
-        const ba::aln_meth_alt_bound_t certificate = ba::aln_meth_alt_certificate(w);
+        ba::aln_meth_extra_t extra; ba::ks_meth_candidates(&windows, mr.bns, w, &extra);
+        extra.flags = 0; extra.horizon = INT64_MAX;
         ba::aln_meth_read_t r;
-        ba::aln_meth_search_batch(bwt, &mr, &mo, 1, reads, &o.gap, 1, 1, 0, 0, o.max_xa_hits, nullptr, &r, &extra,
-                                  &certificate);
+        ba::aln_meth_search_batch(bwt, &mr, &mo, 1, reads, &o.gap, 1, 1, 0, 0, o.max_xa_hits, nullptr, &r, &extra);
         return r;
     };
-    // Calibrate: with the budget set to the rows the genomic search needs without stopping, the
-    // window search (more rows) is bound while the genomic search alone completes.
+    // Calibrate: with the budget set to the rows the genomic search needs, the window search (more
+    // rows) is bound while the genomic search alone completes.
     const auto full_window = window_search();
     REQUIRE(full_window.flags == 0);
-    ba::aln_meth_read_t unstopped = full_window; unstopped.site_bound.valid = false; unstopped.full_width_bound.value = 0;
-    const auto full_genomic = genomic_without_flags(unstopped);
+    const auto full_genomic = genomic_without_flags(full_window);
     REQUIRE(full_genomic.flags == 0);
     REQUIRE(full_window.n_lookups > full_genomic.n_lookups);
     mo.p_best = (int)full_genomic.n_lookups; mo.p_second = 0;
     const auto bound_window = window_search();
     REQUIRE(bound_window.flags == ba::ALN_METH_BIND_BEST);
+    REQUIRE(bound_window.horizon == 0); // bound in the read's best stratum
     // Flags OR-ed in after the search would leave neutral scoring's conversion tie-break in place.
     const auto or_after = genomic_without_flags(bound_window);
     REQUIRE(or_after.flags == 0); REQUIRE(or_after.n_conv_moved == 3);
-    // ks_meth_search hands them to the genomic slot first: the read is incomplete from the start,
-    // so the tie-break (which assumes every equal-cost locus was seen) is skipped.
+    // ks_meth_search's audit finds the window search stopped below the read's costs: the read is
+    // incomplete, so the tie-break (which assumes every equal-cost locus was seen) is undone.
     ba::aln_meth_read_t res;
     ba::ks_meth_search(&o, bwt, 1, reads, 1, 0, 0, nullptr, nullptr, &res);
     CHECK(res.flags == ba::ALN_METH_BIND_BEST);
+    CHECK(res.audit == ba::ALN_METH_AUDIT_HORIZON);
     CHECK(res.n_conv_moved == 0); CHECK(res.conv_gap == 0);
     ba::bwa_free_read_seq(n, reads); ba::bwa_seq_close(input);
     mr.known_snvs = nullptr; ba::ks_windows_free(&windows); ba::aln_meth_ref_free(&mr); ba::bwt_destroy(bwt);
@@ -9244,6 +9810,57 @@ TEST_CASE("aln_meth: mate rescue drops a candidate whose counts overflow a recor
     free(pe);free(opt);ba::aln_meth_ref_free(&mr);
 }
 
+TEST_CASE("aln_meth: mate rescue ignores -k, as stock rescue does")
+{
+    // Mate rescue with a valid insert size and a unique anchor, under -k 0: the mate is 50 bases of
+    // c1 with two transversions (never conversions), one in each end's 32-base seed, so its seed
+    // holds a difference in either orientation. Stock rescue ignores -k, so the mate is rescued, with
+    // and without a known SNV in the rescue window (the site-aware rescue's trials).
+    namespace ba=bwa_aln;
+    FMI_search fmi((ref().fa+".meth").c_str());fmi.load_index(false,1);
+    ba::aln_meth_ref_t mr;REQUIRE(ba::aln_meth_ref_load(&mr,ref().fa.c_str(),fmi.idx->bns,1)==0);
+    ba::aln_meth_opt_t mo;ba::aln_meth_opt_finish(&mo);
+    auto *opt=ba::gap_init_opt();opt->max_seed_diff=0;
+    auto *pe=ba::bwa_init_pe_opt();ba::bwase_initialize();
+    const int anchor=100,start=600,span=50;
+    auto transversion=[](char b){return b=='A'?'C':b=='C'?'A':b=='G'?'T':'G';};
+    std::string seg=ref().c1.substr(start,span);
+    seg[10]=transversion(seg[10]);seg[39]=transversion(seg[39]);
+    const std::string mate=aln_test::revcomp(seg);
+    const int ref_code=(int)std::string("ACGT").find(ref().c1[start+25]);
+    REQUIRE(ref_code>=0);
+    ba::ks_sites_t sites;
+    sites.by_contig.assign(mr.bns->n_seqs,{});
+    sites.by_contig[0]={{(int64_t)start+25,(uint8_t)ref_code,(uint8_t)((ref_code+1)&3)}};
+    sites.n_sites=1;
+    for(bool site : {false,true}) {
+        CAPTURE(site);
+        mr.known_snvs=site?&sites:nullptr;
+        ba::bwa_seq_t *seqs[2];ba::bwa_seqio_t *inputs[2];int n[2];
+        for(int j=0;j<2;++j) {
+            inputs[j]=ba::bwa_seq_open(write_fq(j?"seed-rescue2.fq":"seed-rescue1.fq",{j?mate:std::string(50,'A')}).c_str());
+            seqs[j]=ba::bwa_read_seq(inputs[j],1,&n[j],BWA_MODE_COMPREAD,0);REQUIRE(n[j]==1);
+        }
+        ba::aln_meth_read_t result[2];ba::aln_meth_read_t *r[2]={result,result+1};
+        ba::aln_meth_occ_t o{};o.rid=0;o.strand=0;o.hyp=1;
+        o.pos=mr.bns->anns[0].offset+anchor;o.alignment.rb=o.pos;o.alignment.re=o.pos+50;
+        o.alignment.cigar={50u<<4};result[0].occ.push_back(o);result[0].main=0;result[0].c1=1;
+        store_pair(r);ba::aln_meth_pe_stage1(opt,1,seqs,r);
+        REQUIRE((int)seqs[0]->mapQ>=17);REQUIRE((int)seqs[1]->type==BWA_TYPE_NO_MATCH);
+        ba::isize_info_t ii={};ii.avg=start+span-anchor;ii.std=10;ii.ap_prior=1e-5;
+        ii.low=100;ii.high=2000;ii.high_bayesian=2000;
+        uint64_t total[2]={},mapped[2]={};ba::aln_meth_pe_stage2(&mr,&mo,opt,pe,&ii,1,seqs,r,total,mapped);
+        CHECK(total[1]==1);CHECK(mapped[1]==1);
+        REQUIRE((int)seqs[1]->type==BWA_TYPE_MATESW);
+        CHECK(seqs[1]->pos==(bwtint_t)(mr.bns->anns[0].offset+start));
+        CHECK((int)seqs[1]->strand==1);
+        CHECK((int)seqs[1]->n_mm==2);CHECK((int)seqs[1]->n_gapo==0);
+        for(int j=0;j<2;++j){ba::bwa_free_read_seq(1,seqs[j]);ba::bwa_seq_close(inputs[j]);}
+    }
+    mr.known_snvs=nullptr;
+    free(pe);free(opt);ba::aln_meth_ref_free(&mr);
+}
+
 TEST_CASE("aln_meth: a read with a '-' base places on both strands instead of stopping the run")
 {
     // aln reads '-' as base code 5 (bwa's own table), which the search accepts as an ambiguous
@@ -9697,24 +10314,32 @@ TEST_CASE("aln_meth: the search tries the no-hit proof only under the stock cuts
     CHECK(prove(ba::ALN_METH_PH_MIN_DIFF)==1);
     CHECK(slot.cut==1);
     CHECK(prove(ba::ALN_METH_PH_MIN_DIFF-1)==0);
-    // without the stock cuts: -N, a negative penalty, --known-snvs with an SNV, and the --known-snvs
-    // ALT-window reference (no_cut). The search reaches the proof only under the cuts (see "the
-    // no-hit proof runs at the first score boundary above 0 under the cuts, ...").
+    // without the stock cuts: -N, a negative penalty. The search reaches the proof only under the
+    // cuts (see "the no-hit proof runs at the first score boundary above 0 under the cuts, ...").
     const int s_mm=opt->s_mm;
+    for (int no_cut=0;no_cut<2;++no_cut) {
+        CAPTURE(no_cut);
+        if (no_cut==0) opt->mode|=BWA_MODE_NONSTOP;
+        if (no_cut==1) opt->s_mm=-1;
+        CHECK(prove(3)==0);
+        CHECK(slot.cut==0);
+        opt->mode&=~BWA_MODE_NONSTOP;opt->s_mm=s_mm;
+    }
+    // --known-snvs with an SNV: the main search takes the cuts for a read that fits an ALT window,
+    // and with them the proof; the ALT-window search (a candidate generator) takes the cuts but
+    // never the proof
     ba::ks_sites_t sites;
     sites.by_contig.assign(mr.bns->n_seqs,{});
     sites.by_contig[0]={{520,0,1}};
     sites.n_sites=1;
-    for (int no_cut=0;no_cut<4;++no_cut) {
-        CAPTURE(no_cut);
-        if (no_cut==0) opt->mode|=BWA_MODE_NONSTOP;
-        if (no_cut==1) opt->s_mm=-1;
-        if (no_cut==2) mr.known_snvs=&sites;
-        if (no_cut==3) mr.no_cut=1;
-        CHECK(prove(3)==0);
-        CHECK(slot.cut==0);
-        opt->mode&=~BWA_MODE_NONSTOP;opt->s_mm=s_mm;mr.known_snvs=nullptr;mr.no_cut=0;
-    }
+    mr.known_snvs=&sites;
+    CHECK(prove(3)==1);
+    CHECK(slot.cut==1);
+    mr.known_snvs=nullptr;mr.ks_window=1;
+    CHECK(prove(3)==0);
+    CHECK(slot.cut==1);
+    CHECK(slot.gen==1);
+    mr.ks_window=0;
     // a positive -e: gap extensions are not differences
     opt->mode&=~BWA_MODE_GAPE;
     CHECK(prove(3)==0);
@@ -9894,21 +10519,17 @@ TEST_CASE("aln_meth: the no-hit proof runs at the first score boundary above 0 u
     CHECK(slot.ph.why==ba::ALN_METH_PH_NONE);
     CHECK(slot.stop==0);
     ba::aln_meth_slot_finish(&slot);
-    // without the stock cuts (-N, a negative penalty, --known-snvs with an SNV, the ALT-window
-    // reference's no_cut) the proof is never tried, whatever the read's spare differences
+    // without the stock cuts (-N, a negative penalty), and in the --known-snvs ALT-window search
+    // (a candidate generator, which takes the cuts), the proof is never tried, whatever the read's
+    // spare differences
     const int s_mm=opt->s_mm;
-    ba::ks_sites_t sites;
-    sites.by_contig.assign(mr.bns->n_seqs,{});
-    sites.by_contig[0]={{520,0,1}};
-    sites.n_sites=1;
-    for (int no_cut=0;no_cut<4;++no_cut) {
+    for (int no_cut=0;no_cut<3;++no_cut) {
         CAPTURE(no_cut);
         if (no_cut==0) opt->mode|=BWA_MODE_NONSTOP;
         if (no_cut==1) opt->s_mm=-1;
-        if (no_cut==2) mr.known_snvs=&sites;
-        if (no_cut==3) mr.no_cut=1;
+        if (no_cut==2) mr.ks_window=1;
         start(1);
-        REQUIRE(slot.cut==0);
+        REQUIRE(slot.cut==(no_cut==2));
         CHECK(slot.prove==0);
         for (int score : {0, 1, 2, 3}) {
             CAPTURE(score);
@@ -9916,7 +10537,7 @@ TEST_CASE("aln_meth: the no-hit proof runs at the first score boundary above 0 u
             CHECK(slot.ph.why==ba::ALN_METH_PH_NONE);
             CHECK(slot.stop==0);
         }
-        opt->mode&=~BWA_MODE_NONSTOP;opt->s_mm=s_mm;mr.known_snvs=nullptr;mr.no_cut=0;
+        opt->mode&=~BWA_MODE_NONSTOP;opt->s_mm=s_mm;mr.ks_window=0;
     }
     ba::aln_meth_slot_finish(&slot);
     ba::bwa_free_read_seq(n,reads);ba::bwa_seq_close(input);
@@ -10107,6 +10728,96 @@ TEST_CASE("aln_meth: a no-hit end proven complete before the -m bound is placed 
         CAPTURE(i);
         CHECK(nonstop[i].raw_fields == nonstop_off[i].raw_fields);
     }
+}
+
+TEST_CASE("aln_meth: a path's seed gap differences are the same from its gap events and from its layout")
+{
+    namespace ba = bwa_aln;
+    uint32_t st = 4242;
+    auto next = [&](int n) { st = st * 1103515245u + 12345u; return (int)((st >> 8) % (uint32_t)n); };
+    int checked = 0;
+    for (int trial = 0; trial < 2000; ++trial) {
+        const int len = 20 + next(140), n_gapo = 1 + next(ba::ALN_METH_MAX_GAPS);
+        uint32_t gap[ba::ALN_METH_MAX_GAPS];
+        for (int g = 0; g < n_gapo; ++g) {
+            const int del = next(2), gl = 1 + next(4);
+            // an insertion's S index i covers S bases [i - gl + 1, i]; a deletion follows S base i
+            const int i = del ? next(len - 1) : gl - 1 + next(len - gl + 1);
+            gap[g] = ALN_METH_GAP(i, gl, del);
+        }
+        const int seed_off = next(len);
+        for (int strand = 0; strand < 2; ++strand)
+            for (int gape = 0; gape < 2; ++gape) {
+                CAPTURE(trial); CAPTURE(strand); CAPTURE(gape);
+                CHECK(ba::aln_meth_layout_seed_diffs(gap, n_gapo, len, strand, seed_off, gape) ==
+                      ba::aln_meth_seed_gap_diffs(gap, n_gapo, seed_off, gape));
+                ++checked;
+            }
+    }
+    CHECK(checked == 8000);
+    // Hand-counted cases at the seed boundary (seed_off 10: an S index above 10 is in the seed), from
+    // the rule itself: a gap's open counts at its first S index i; a deletion's extensions step at i
+    // too, and an insertion's at i - 1, i - 2, ...; extensions count only when gap extensions are
+    // differences (gape). Both helpers must give these counts, not only agree with each other.
+    struct hand_t { const char *name; std::vector<uint32_t> gap; int gape, want; };
+    for (const hand_t &h : {hand_t{"insertion of 3 at 12: open and one extension in the seed", {ALN_METH_GAP(12, 3, 0)}, 1, 2},
+                            hand_t{"insertion of 3 at 11: open only", {ALN_METH_GAP(11, 3, 0)}, 1, 1},
+                            hand_t{"insertion of 2 at 10: on the boundary, none", {ALN_METH_GAP(10, 2, 0)}, 1, 0},
+                            hand_t{"deletion of 3 at 11: open and two extensions", {ALN_METH_GAP(11, 3, 1)}, 1, 3},
+                            hand_t{"deletion of 3 at 10: on the boundary, none", {ALN_METH_GAP(10, 3, 1)}, 1, 0},
+                            hand_t{"insertion of 3 at 12, no gape: open only", {ALN_METH_GAP(12, 3, 0)}, 0, 1},
+                            hand_t{"deletion of 3 at 11, no gape: open only", {ALN_METH_GAP(11, 3, 1)}, 0, 1},
+                            hand_t{"insertion of 2 at 15 and deletion of 2 at 5", {ALN_METH_GAP(15, 2, 0), ALN_METH_GAP(5, 2, 1)}, 1, 2}}) {
+        const std::string name = h.name;
+        CAPTURE(name);
+        const int n_gapo = (int)h.gap.size();
+        CHECK(ba::aln_meth_seed_gap_diffs(h.gap.data(), n_gapo, 10, h.gape) == h.want);
+        for (int strand = 0; strand < 2; ++strand) {
+            CAPTURE(strand);
+            CHECK(ba::aln_meth_layout_seed_diffs(h.gap.data(), n_gapo, 40, strand, 10, h.gape) == h.want);
+        }
+    }
+}
+
+TEST_CASE("aln_meth: -R counts only the best rows the finish retains, within the ceiling it applies")
+{
+    namespace ba = bwa_aln;
+    auto *opt = ba::gap_init_opt(); // M 3, O 11, E 4, -R 30, gap extensions count as differences
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    ba::aln_meth_ref_t mr;
+    ba::aln_meth_group_t group;
+    group.ref = &mr; group.mo = &mo; group.opt = opt;
+    ba::gap_job_t job = ba::gap_job_t();
+    job.opt = *opt;
+    ba::aln_meth_slot_t slot;
+    slot.grp = &group; slot.job = &job;
+    ba::aln_meth_read_t result;
+    slot.res = &result;
+    // At cost 15: a two-base gap (11 + 4, two differences) and five mismatches (5 x 3, five
+    // differences). The ceiling is 3, so the finish retains only the gap rows at the best.
+    auto run = [&](int n_gap_rows, int n_mm_rows) {
+        result = ba::aln_meth_read_t();
+        job.max_diff = 5; job.score_cut = ba::GAP_SCORE_LIMIT - 1;
+        slot.gen = 0; slot.cut = 1; slot.cert = 0; slot.r_stop = 0; slot.ceil_applied = INT_MAX;
+        slot.best = 15; // the ceiling comes from the stored rows: the gap rows, so 3
+        for (int k = 0; k < n_gap_rows + n_mm_rows; ++k) {
+            ba::aln_meth_occ_t o;
+            o.rid = 0; o.hyp = 1; o.strand = 0; o.cost = 15; o.pos = 1000 * k;
+            if (k < n_gap_rows) { o.n_gapo = 1; o.n_gape = 1; }
+            else o.n_mm = 5;
+            result.occ.push_back(o);
+        }
+        return ba::aln_meth_boundary(&slot, 16);
+    };
+    // 1 retained locus and 31 over the ceiling: not more than -R, so no stop
+    CHECK(run(1, 31) == 0);
+    CHECK(slot.r_stop == 0);
+    CHECK(job.max_diff == 3);
+    // 31 retained loci: stock's -R stop
+    CHECK(run(31, 0) == 1);
+    CHECK(slot.r_stop == 1);
+    free(opt);
 }
 
 TEST_SUITE_END;

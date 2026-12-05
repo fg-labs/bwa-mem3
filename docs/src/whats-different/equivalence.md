@@ -35,7 +35,8 @@ draws for its ends, at its single-end MAPQs and with the insert size it infers, 
 MAPQs can differ from those of earlier versions. The shadow excludes genomic hits outside the
 mirror-free score cut and evaluates pairing when mirror-free counts fit `--max-occ`, even when
 genomic counts do not. Fitting `--max-occ` is not enough on its own: both ends' mirror-free
-strata must be known (no partial mirror table, none the stock cuts may have pruned) and every row
+strata must be known (no partial mirror table, none the stock cuts or, under `--known-snvs`, the
+ALT-window search's own cuts may have left out) and every row
 the shadow admits must have a cost that fits the pairing's score field; otherwise both caps are 0.
 A changed cap can add or remove
 `YQ:i`; an existing `YQ:i` still holds the uncapped MAPQ. Under `--known-snvs`, the `XV:Z` twin
@@ -56,9 +57,10 @@ candidate rows exceed its remaining SA lookup budget makes at most 64 more SA lo
 batch, without exceeding the budget, to choose its best-known placement (rows of intervals it has
 already looked up cost no lookups). Such incomplete reads have
 MAPQ 0 and omit `X0`/`X1`/`XA`; their `POS` and `CIGAR` can differ from the previous
-implementation. Incomplete ALT-window discovery under `--known-snvs` also marks the genomic result
-incomplete before confidence calculation and pairing, including the twin searches. A retained
-placement from truncated discovery therefore cannot certify a unique high-MAPQ hit.
+implementation. Under `--known-snvs`, ALT-window discovery that stopped below the costs a read
+retains also marks the genomic result incomplete before confidence calculation and pairing,
+including the twin searches. A retained placement from truncated discovery therefore cannot
+certify a unique high-MAPQ hit.
 
 Historical comparisons on ultrashort 5-base and EM-seq slices, each containing 1 million read
 pairs, found changed MAPQ-0 placements and some ends that lost their MAPQ-0 placement and became
@@ -125,6 +127,10 @@ modes; the cap is 0 unless that selection is complete there, and such a read's M
 unless it is a repeat with one best locus (`-R` below 1). The
 paired-end mirror-free pairing uses only the loci of that selection, and runs even where an end's
 stock loci exceed `--max-occ` (so stock pairing does not) but its loci in that selection do not.
+Under `--known-snvs` the ALT-window search, which takes cuts of its own, also hands the read its
+mirror-free rows over a site; when it stopped below the rows that selection needs (the rule the
+finish-time audit applies to the genomic rows, on mirror-free costs), the cap is 0 as well
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
 
 **Historical measurements:** the following chr22 results predate both the best-stratum-complete
 certificate rule and the revised 179-locus count-reporting contract in #786. Their zero-cap counts, MAPQ and
@@ -246,6 +252,14 @@ reads with 1-2 or 6-7 substitutions (an Intel Sapphire Rapids r7i.4xlarge, x86_6
 and an AWS Graviton4 r8g.4xlarge, arm64 with NEON, both built with clang 19.1.7; plain `aln` has
 no SIMD-tier dispatch; the proof on in some cells, off in others). These are observations on those
 runs, not a guarantee for other inputs.
+
+Since [#799](https://github.com/fg-labs/bwa-mem3/pull/799), `aln --meth` ranks equal-cost rows
+at a locus by fewest differences before applying the applicable TAPS/5base conversion tie-break
+and reference-before-ALT ordering. This can change the retained alignment, `MAPQ` and
+`X0`/`X1`/`XA`, including without `--known-snvs`. In the reported 1-million-pair hg19 EM-seq
+and 5-base comparisons on Sapphire Rapids (x86_64, AVX-512, clang 19.1.7), plain `--meth` output
+at `82b6ab82b` was byte-identical to #789 at `b8673682b`. Those historical observations do not
+exclude differences at other tied loci and are not a fresh validation of the current revision.
 
 <div class="warning" style="border:3px solid #2e7d32;border-radius:8px;padding:1rem 1.25rem;margin:1.25rem 0;background:#e8f5e9;color:#1b1b1b;">
 <strong style="font-size:1.35em;display:block;margin-bottom:0.4rem;">✅ No alignment record bwa-mem2 emits is changed or removed — and on the cell re-measured for 0.7.1 its primary alignments are reproduced exactly.</strong>

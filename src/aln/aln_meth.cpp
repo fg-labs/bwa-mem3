@@ -155,36 +155,6 @@ uint64_t aln_meth_draw_seed(const aln_meth_ref_t *ref, int read_no, int64_t ord)
     splitmix64(&r);
     return r;
 }
-/* For current best B, retained cost T=B+M excludes gaps when T<O and E>=0.
- * Its raw CIGAR then has <=floor(T/M) strict mismatches. Every such equal-span
- * window has an ungapped converted proposal with no more mismatches: genuine
- * matches/conversions project identically and either N counts strictly regardless
- * of PAC fill. Unseeded discovery admitting that many differences proposes every
- * surviving window by score M*floor(T/M). Refine the entire stratum before stopping.
- * Seeding (reads longer than -l) admits at most -k differences in the seed, so a seeded
- * search proposes every such window only when floor(T/M) <= -k: no proposal with that
- * many mismatches in all can have more in its seed.
- * B can only decrease, so later flushes can only narrow the required stratum.
- * This bounds equivalent proposals, NOT the cost of arbitrary search histories. */
-bool aln_meth_can_stop(const aln_meth_slot_t *x, int next_score)
-{
-    const gap_job_t *job=x->job;
-    const gap_opt_t &opt=job->opt;
-    if (!aln_meth_stop_eligible(x) || x->res->occ.empty()) return false;
-    int64_t best=INT64_MAX;
-    for (const auto &o : x->res->occ) best=std::min(best,o.cost);
-    // Stored costs fit INT_MAX; widen before adding penalties or multiplying.
-    if (best<0 || best>INT_MAX) return false;
-    const int64_t retained=best+(int64_t)opt.s_mm;
-    if (retained>=opt.s_gapo) return false;
-    const int64_t differences=retained/opt.s_mm;
-    if (job->seed_width && differences>opt.max_seed_diff) return false;
-    // Every competitive raw alignment is ungapped. A same-read ALT bound (aln_meth_alt_certificate)
-    // strictly above its mismatch allowance rules out all omitted single-allele improvements.
-    if (x->grp->ref && x->grp->ref->known_snvs && x->alt_bound.value <= differences) return false;
-    return opt.max_diff>=differences && (int64_t)next_score>differences*opt.s_mm;
-}
-
 // e's gaps (see ALN_METH_GAP) into gap[0, e.n_gapo)
 static void entry_gaps(const aln_meth_slot_t *x, const gap_entry_t &e, uint32_t *gap)
 {
@@ -224,7 +194,10 @@ __attribute__((noinline, cold)) int aln_meth_gap_arena(aln_meth_slot_t *x, const
  *   stop does.
  * --meth-mapq conversion-blind only observes the search (blind_note_need, blind_note_top2, and
  * blind_note_cert for a read that ends on a saturation certificate): the cuts, and every limit,
- * are those of --meth-mapq scoring, so the genomic result is the same. */
+ * are those of --meth-mapq scoring, so the genomic result is the same.
+ * "Final" holds only if every row from outside this search's own paths is in before its first
+ * step: under --known-snvs, the ALT-window candidates (aln_meth_score_extras, whose search is a
+ * generator with cuts of its own, aln_meth_boundary_gen). The finish audits it (meth_audit). */
 static bool conv_tiebreak(const aln_meth_opt_t *mo);
 static bool mirror_free_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, int s_mm);
 // --meth-mapq conversion-blind: the read's loci so far for the mirror-free strata, each with its
@@ -472,8 +445,68 @@ static int aln_meth_certify(aln_meth_slot_t *x, int s)
     x->stop = ALN_METH_STOP_CERT;
     return 1;
 }
+/* aln_meth_boundary for the --known-snvs ALT-window search (x->gen), a candidate generator for the
+ * main search. Its best B is not the read's: the main search can hold a cheaper row away from any
+ * site, and the read's retained rows reach B_f + M for that lower final best B_f. So it takes only
+ * the cuts that stay valid for every final best at or below B:
+ * - the score cut B + M, as the main search does;
+ * - when gap extensions count as differences (no -e), the ceiling implied by that cut,
+ *   K(B) = (B + M) / mu, where mu = min(M, O, E) is the least a difference costs: a path with more
+ *   converted differences already costs more than B + M. It prunes nothing the score cut keeps,
+ *   unlike stock's top-2 ceiling (B's differences + 1), which a lower final best with more
+ *   differences loosens;
+ * - -R only once every row up to B + M is resolved (next > B + M), counting distinct
+ *   genomic loci (windows of nearby sites overlap, so one locus is a row in several windows), and
+ *   under the TAPS/5base tie-break only loci with no conversions. A lower final best then has every
+ *   row within its own B_f + M, and the final best B itself has more than -R loci, as stock's stop.
+ * A stop records the horizon (aln_meth_read_t::horizon) the main search checks at its finish. */
+static __attribute__((noinline)) int aln_meth_boundary_gen(aln_meth_slot_t *x, int next)
+{
+    gap_job_t *job = x->job;
+    const gap_opt_t &opt = job->opt;
+    const int64_t B = x->best, M = opt.s_mm;
+    job->score_cut = std::min(job->score_cut, gap_score_cut(B, opt.s_mm));
+    // Under -e (gap extensions are not differences) the job's max_diff also gates stock's deletion
+    // extension (-d: n_gapo + n_gape < max_diff), which K(B) does not bound, so K(B) applies only
+    // when gap extensions count as differences.
+    if (opt.mode & BWA_MODE_GAPE) {
+        const int64_t mu = std::min<int64_t>(std::min<int64_t>(opt.s_mm, opt.s_gapo), opt.s_gape);
+        if (mu > 0) {
+            const int64_t k = (B + M) / mu;
+            if (k < job->max_diff) job->max_diff = (int)k;
+        }
+    }
+    if ((int64_t)next <= B + M) return 0;
+    const aln_meth_ref_t *ref = x->grp->ref;
+    const bool conv = conv_tiebreak(x->grp->mo);
+    struct locus_t {
+        int64_t pos; int rid, hs;
+        bool operator<(const locus_t &o) const { return pos != o.pos ? pos < o.pos : rid != o.rid ? rid < o.rid : hs < o.hs; }
+        bool operator==(const locus_t &o) const { return pos == o.pos && rid == o.rid && hs == o.hs; }
+    };
+    std::vector<locus_t> loci;
+    for (const auto &o : x->res->occ) {
+        if (o.cost != B || (conv && o.n_conv)) continue;
+        locus_t l{o.alignment.rb, o.rid, o.hyp * 2 + o.strand};
+        if (ref->ks_win && o.rid >= 0 && o.rid < ref->bns->n_seqs) { // the window's place on the genome
+            const ks_window_t &w = ref->ks_win[o.rid];
+            l.rid = w.rid;
+            l.pos = w.beg + (o.alignment.rb - ref->bns->anns[o.rid].offset);
+        }
+        loci.push_back(l);
+    }
+    std::sort(loci.begin(), loci.end());
+    const long n = (long)(std::unique(loci.begin(), loci.end()) - loci.begin());
+    if (n <= opt.max_top2) return 0;
+    x->res->horizon = std::min<int64_t>(x->res->horizon, next);
+    return 1;
+}
 int aln_meth_boundary(aln_meth_slot_t *x, int next)
 {
+    // The ALT-window search: with no stored row (only mirror-table rows, which set mf_best) it
+    // takes no cut yet. It never tries the no-hit proof (prove is off) or observes the mirror-free
+    // strata at its boundaries: the main search computes them.
+    if (x->gen) return x->best == INT64_MAX ? 0 : aln_meth_boundary_gen(x, next);
     gap_job_t *job = x->job;
     const gap_opt_t &opt = job->opt;
     // The no-hit proof, once, at the first boundary past the exact stratum. aln_meth_needs_flush
@@ -499,6 +532,7 @@ int aln_meth_boundary(aln_meth_slot_t *x, int next)
         if (x->best < next) {
             const int64_t ceiling = best_ceiling(x);
             if (ceiling < job->max_diff) job->max_diff = (int)ceiling;
+            x->ceil_applied = (int)std::min<int64_t>(x->ceil_applied, ceiling);
             // conversion-blind observes the cuts where they first apply. A repeat certificate here
             // is this search's -R stop; any certificate is then blind_note_cert's as well.
             if (x->blind && (x->top2_next < 0 || x->need_next < 0))
@@ -508,18 +542,22 @@ int aln_meth_boundary(aln_meth_slot_t *x, int next)
     }
     if (x->best == next) return 0;
     const bool conv = conv_tiebreak(x->grp->mo), gape = opt.mode & BWA_MODE_GAPE;
-    auto diffs = [&](const aln_meth_occ_t &o) { return (int64_t)o.n_mm + o.n_gapo + (gape ? o.n_gape : 0); };
     const int64_t ceiling = best_ceiling(x);
     if (ceiling < job->max_diff) job->max_diff = (int)ceiling;
-    // Count the best loci the finish keeps: those within the ceiling, and under the TAPS/5base
-    // tie-break the fewest-conversion ones of them.
-    auto kept = [&](const aln_meth_occ_t &o) { return o.cost == x->best && diffs(o) <= ceiling; };
+    x->ceil_applied = (int)std::min<int64_t>(x->ceil_applied, ceiling);
+    // The best stratum's loci as the finish counts them (c1): rows at B within the ceiling just
+    // applied (an equal-cost row with more differences is not retained), not a drawn primary, and
+    // under the TAPS/5base tie-break the fewest-conversion ones of them.
+    auto counted = [&](const aln_meth_occ_t &o) {
+        return o.cost == x->best && !o.drawn && (int64_t)o.n_mm + o.n_gapo + (gape ? o.n_gape : 0) <= ceiling;
+    };
     int fewest = INT_MAX;
-    if (conv) for (const auto &o : x->res->occ) if (kept(o)) fewest = std::min(fewest, o.n_conv);
+    if (conv) for (const auto &o : x->res->occ) if (counted(o)) fewest = std::min(fewest, o.n_conv);
     long n = 0;
-    for (const auto &o : x->res->occ) n += kept(o) && (!conv || o.n_conv == fewest);
+    for (const auto &o : x->res->occ) n += counted(o) && (!conv || o.n_conv == fewest);
     const bool stop = n > opt.max_top2;
     if (x->blind && (x->top2_next < 0 || x->need_next < 0)) blind_note(x, next, job->max_diff, stop);
+    if (stop) { x->r_stop = 1; x->r_stop_next = next; }
     return stop;
 }
 // Out of line: called from aln_meth_boundary at most once per read.
@@ -898,7 +936,6 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
     x->p = p; x->res = res; x->len = p->len; x->max_diff = max_diff;
     x->keep = has_copy ? ALN_METH_KEEP_COPIES : x->grp->keep_strata ? ALN_METH_KEEP_STRATA : 0;
     *res = aln_meth_read_t();
-    x->alt_bound = aln_meth_alt_bound_t();
     x->rng = aln_meth_draw_seed(x->grp->ref, x->grp->read_no, ord);
     x->vseq.resize(p->len); x->rd_fwd.resize(p->len); x->rd_rev.resize(p->len);
     aln_meth_convert(x->grp->read_no, p->seq, p->len, x->vseq.data());
@@ -916,15 +953,24 @@ const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *x, bwa_seq_t *p, aln_meth_re
     x->final_flush = x->stop = 0;
     x->flushed_score = -1;
     const gap_opt_t *o = x->grp->opt;
-    x->cut = !(o->mode & BWA_MODE_NONSTOP) && o->s_mm >= 0 && o->s_gapo >= 0 && o->s_gape >= 0 && !x->grp->ref->known_snvs &&
-        !x->grp->ref->no_cut;
-    x->prove = x->cut && aln_meth_prove_enable && (o->mode & BWA_MODE_GAPE) && max_diff >= ALN_METH_PH_MIN_DIFF;
+    // Under --known-snvs the main search's cuts rest on the ALT-window search holding every
+    // placement that covers a site (aln_meth_boundary_gen), so a read that does not fit a window
+    // takes none. The ALT-window search itself (gen) keeps its cuts at any length.
+    x->gen = x->grp->ref->ks_window;
+    x->cut = !(o->mode & BWA_MODE_NONSTOP) && o->s_mm >= 0 && o->s_gapo >= 0 && o->s_gape >= 0 &&
+        (!x->grp->ref->known_snvs || x->gen || ks_fits_window(x->len, o));
+    // The ALT-window search (a candidate generator) never tries the no-hit proof.
+    x->prove = x->cut && !x->gen && aln_meth_prove_enable && (o->mode & BWA_MODE_GAPE) && max_diff >= ALN_METH_PH_MIN_DIFF;
     x->best = INT64_MAX; x->flushed = 0;
     x->cert_counts = aln_meth_cert_counts_t();
     x->blind = x->grp->mo && meth_mapq_conversion_blind(&x->grp->mo->m);
     x->need_next = x->top2_next = -1; x->blind_need = 0; x->mf_best = INT64_MAX; x->mf_stop = 0;
     x->mf_occ.clear(); x->mf_mirror.clear();
-    x->cert = x->cut && !x->grp->keep_strata;
+    x->extras_done = 0; x->ceil_applied = INT_MAX; x->r_stop = x->r_stop_next = 0;
+    // Certificates stay off under --known-snvs (main and ALT-window search): the window search is a
+    // generator whose best is not the read's, and the main search's rows below its best are final
+    // only through the window search's horizon, which the finish audits, not a certificate.
+    x->cert = x->cut && !x->grp->keep_strata && !x->grp->ref->known_snvs && !x->grp->ref->ks_window;
     x->ivs.clear();
     // The verification order follows the read's bases and length only, as the search does: identical
     // reads verify the same rows whether or not duplicate sharing searches them once. The ordinal
@@ -945,11 +991,17 @@ static int conv_mapq_cap(int gap)
     return gap < 10 ? 6 * gap : 60;
 }
 
-// Rank the fixed-refinement CIGAR by stock cost, not by its refinement reward.
-static bool alignment_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, bool conversions)
+// Rank the fixed-refinement CIGAR by stock cost, not by its refinement reward; then by stock
+// differences (see aln_meth_search.h).
+bool aln_meth_row_better(const aln_meth_occ_t &a, const aln_meth_occ_t &b, bool conversions, bool gape)
 {
     if (a.cost != b.cost) return a.cost < b.cost;
+    const int64_t da = (int64_t)a.n_mm + a.n_gapo + (gape ? a.n_gape : 0);
+    const int64_t db = (int64_t)b.n_mm + b.n_gapo + (gape ? b.n_gape : 0);
+    if (da != db) return da < db;
     if (conversions && a.n_conv != b.n_conv) return a.n_conv < b.n_conv;
+    // --known-snvs: the reference, then the lower (position, ALT) site allele (aln_site_key, -1 first)
+    if (a.ks_site != b.ks_site) return (uint64_t)(a.ks_site + 1) < (uint64_t)(b.ks_site + 1);
     if (a.alignment.cigar != b.alignment.cigar) return a.alignment.cigar < b.alignment.cigar;
     if (a.alignment.re != b.alignment.re) return a.alignment.re < b.alignment.re;
     return a.alignment.raw_cigar < b.alignment.raw_cigar;
@@ -1100,6 +1152,35 @@ static int seed_gap_diffs(const uint32_t *gap, int n_gapo, int seed_off, bool ga
         else for (int s = i - 1; s > i - gl; --s) d += s > seed_off; // an insertion's at i-1, i-2, ...
     }
     return d;
+}
+// One gap's share of layout_seed_diffs: a gap of gl bases (a deletion when del) at query position qpos.
+static int gap_seed_diffs(int qpos, int gl, bool del, int strand, int len, int seed_off, bool gape)
+{
+    const int s0 = strand ? qpos : del ? len - qpos : len - qpos - gl;
+    const int i = del ? s0 - 1 : s0 + gl - 1; // the S index of the gap's first step
+    int d = i > seed_off; // the open
+    if (!gape) return d;
+    if (del) d += i > seed_off ? gl - 1 : 0;
+    else for (int s = i - 1; s > i - gl; --s) d += s > seed_off;
+    return d;
+}
+// seed_gap_diffs for a path given as a layout (meth_layout's inverse for each gap): an ALT-window
+// candidate's path, which comes as a CIGAR.
+static int layout_seed_diffs(const aln_meth_layout_t &L, int strand, int len, int seed_off, bool gape)
+{
+    int d = 0;
+    for (int g = 0; g < L.n; ++g) d += gap_seed_diffs(L.qpos[g], L.len[g], L.del[g], strand, len, seed_off, gape);
+    return d;
+}
+int aln_meth_seed_gap_diffs(const uint32_t *gap, int n_gapo, int seed_off, bool gape)
+{
+    return seed_gap_diffs(gap, n_gapo, seed_off, gape);
+}
+int aln_meth_layout_seed_diffs(const uint32_t *gap, int n_gapo, int len, int strand, int seed_off, bool gape)
+{
+    aln_meth_layout_t L;
+    meth_layout(gap, n_gapo, len, strand, &L);
+    return layout_seed_diffs(L, strand, len, seed_off, gape);
 }
 // Whether query position q (orientation ori: 0 rd_fwd, 1 rd_rev) is inside the seed's constrained
 // part (S index above seed_off).
@@ -1277,7 +1358,10 @@ static __attribute__((noinline)) void store_mirror_row(aln_meth_slot_t *x, aln_m
     if (bounded && !within_read_limits(x, o, true)) return;
     if (r->blind_partial) return;
     // Under the cut the mirror-free strata keep rows within M of the mirror-free best, which is at
-    // most the best so far (store_row's drop, on mirror-free costs).
+    // most the best so far (store_row's drop, on mirror-free costs). In the --known-snvs ALT-window
+    // search (a candidate generator) the read's mirror-free best is at most its final best, which
+    // is at most this search's: the main search scores this search's rows that cover a site, and
+    // the others are reference placements it reaches itself.
     if (x->cut && x->best != INT64_MAX && mirror_free_cost(o.cost, op->s_mm, o.n_mirror) > x->best + op->s_mm) return;
     // The tie-break, the budget and the key's start need the row's CIGARs: build a deferred row's
     // (on an ALT-window reference they are built above).
@@ -1362,12 +1446,7 @@ static void store_row(aln_meth_slot_t *x, aln_meth_occ_t &o, int seed_diffs, boo
     } else {
         const size_t at = x->loci.val[ins.first];
         const aln_meth_occ_t &cur = x->res->occ[at];
-        // --known-snvs: the cheaper wins; on equal cost the reference, then the lower
-        // (position, ALT) site allele (aln_site_key order, -1 first). Two rows of the same allele
-        // (the reference, or one site allele) compare as reference rows do.
-        const bool better = o.ks_site == cur.ks_site ? alignment_better(o, cur, conv_tiebreak(g->mo))
-                          : o.cost != cur.cost ? o.cost < cur.cost
-                          : (uint64_t)(o.ks_site + 1) < (uint64_t)(cur.ks_site + 1);
+        const bool better = aln_meth_row_better(o, cur, conv_tiebreak(g->mo), gape);
         // --meth-mapq conversion-blind under the cuts: the losing row of a locus, if it has no
         // mirror mismatch (the table already holds those), for the mirror-free strata
         // (store_mirror_row). It passed the read's limits, so it passes them mirror-free too.
@@ -1459,16 +1538,6 @@ static void resolve_located(aln_meth_slot_t *x, const aln_meth_pend_t &h, int sp
     if (L.kind == METH_ROW_WRONG_COPY) { ++x->res->n_wrong_copy; return; }
     const int hyp = L.hyp, rid = L.rid, strand = L.strand;
     const int64_t rb = L.rb;
-    // --known-snvs, the ALT-window search: every distinct read-length window reaches here once or
-    // more, before exact-window dedup, refinement and locus collapse can drop or move it. One
-    // covering its own window's site is an ungapped ALT placement with the history's mismatches
-    // (a gapped history of equal span does not give the window's mismatch count: bound it by 0).
-    if (x->res->site_bound.valid && span == x->len) {
-        xassert(rid >= 0 && (size_t)rid < g->ref->window_site.size(), "--known-snvs window without a recorded site");
-        const int64_t off = rb - g->ref->bns->anns[rid].offset, site = g->ref->window_site[rid];
-        if (site >= off && site < off + span)
-            x->res->site_bound.value = std::min(x->res->site_bound.value, h.e.n_gapo ? 0 : (int)h.e.n_mm);
-    }
     aln_meth_win_key_t key{rid, hyp, strand, rb, rb + span, aln_meth_layout_t()};
     meth_layout(h.gap, h.e.n_gapo, x->len, strand, &key.lay);
     if (layout_span(key.lay, x->len) != span) {
@@ -1528,8 +1597,37 @@ static void resolve_rows(aln_meth_slot_t *x, const aln_meth_pend_t &h, const bwt
         for (size_t k = 0; k < m && !stopped(x); ++k) resolve_located(x, h, span, loc[k]);
     }
 }
+/* The seed differences of a window-DP alignment o of query over win (its raw CIGAR), as the search
+ * counts them against -k for a path: strict mismatches in the seed's constrained part (score_path's
+ * seed_mm; conversions are free) plus the gap differences there (layout_seed_diffs). 0 for an
+ * unseeded read. */
+static int realigned_seed_diffs(const aln_meth_slot_t *x, const aln_meth_occ_t &o, const std::vector<uint8_t> &win,
+                                const ubyte_t *query)
+{
+    if (!(x->job && x->job->seed_width)) return 0;
+    const aln_meth_group_t *g = x->grp;
+    const int len = x->len, ori = o.strand ? 1 : 0, seed_off = x->job->c.seed_off;
+    const bool gape = g->opt->mode & BWA_MODE_GAPE;
+    int m;
+    const int8_t *mat = meth_mat(g->mo, o.hyp, &m);
+    int d = 0, q = 0, t = 0;
+    for (uint32_t item : o.alignment.raw_cigar) {
+        const int op = item & 15, n = (int)(item >> 4);
+        if (op == 0) {
+            for (int k = 0; k < n; ++k, ++q, ++t) {
+                const int read = query[q], base = win[t];
+                if ((read > 3 || mat[base * m + read] < 0) && seed_pos(q, ori, len, seed_off)) ++d;
+            }
+        } else {
+            d += gap_seed_diffs(q, n, op == 2, o.strand, len, seed_off, gape);
+            if (op == 1) q += n; else t += n;
+        }
+    }
+    return d;
+}
 // A --known-snvs candidate window without a path (its CIGAR is not one): refined by the window DP,
-// as before path costs, and filtered by store_row without -k (it has no seed).
+// as before path costs, and filtered by store_row with -k on the refined alignment's seed
+// differences (realigned_seed_diffs), as a path row is.
 static void resolve_one(aln_meth_slot_t *x, const aln_meth_candidate_t &candidate, const ubyte_t *query,
                         int64_t site, int n_ins, int n_del, bool bounded)
 {
@@ -1572,7 +1670,7 @@ static void resolve_one(aln_meth_slot_t *x, const aln_meth_candidate_t &candidat
         return;
     }
     o.pos = o.alignment.rb;
-    store_row(x, o, 0, bounded);
+    store_row(x, o, realigned_seed_diffs(x, o, win, query), bounded);
 }
 static inline int pend_score(const aln_meth_slot_t *x, const aln_meth_pend_t &h)
 {
@@ -1790,6 +1888,12 @@ static void flush_cert(aln_meth_group_t *g, aln_meth_slot_t &x)
         }
     }
 }
+// The ALT-window generator's flush bound (its budget or CIGAR cap): its rows are complete only below
+// the lowest converted score of the hits that flush held.
+static __attribute__((noinline, cold)) void meth_gen_bound(aln_meth_slot_t *x)
+{
+    for (const auto &h : x->pend) x->res->horizon = std::min<int64_t>(x->res->horizon, pend_score(x, h));
+}
 void aln_meth_flush_parked(aln_meth_group_t *g)
 {
     const int64_t budget = std::max<int64_t>(0, (int64_t)g->mo->p_best + g->mo->p_second);
@@ -1827,6 +1931,7 @@ void aln_meth_flush_parked(aln_meth_group_t *g)
         if (pending > budget - x.res->n_lookups)
             limit = std::min<int64_t>(budget, x.res->n_lookups + ALN_METH_BIND_ROWS);
         resolve_in_order(g, x, limit);
+        if (x.gen && x.res->flags) meth_gen_bound(&x);
         x.pend.clear();
         g->cores[i].state = GAP_SLOT_SEARCH;
     }
@@ -1991,6 +2096,7 @@ void aln_meth_copy_dup(aln_meth_read_t *dst, aln_meth_read_t *src, uint64_t rng,
     dst->n_lookups = dst->n_wrong_copy = dst->n_rescored = dst->n_flushes = dst->n_unrepresentable = 0;
     dst->n_wide = dst->n_wide_rows = dst->n_wide_cert = dst->n_wide_done = 0;
     dst->n_over_diff = dst->n_over_seed = 0;
+    dst->audit = 0;
     if (src->main >= 0) {
         // A repeat certificate's copy takes the draw its first copy's search made for it. copy_draw
         // is in ascending ordinal (the copies' order) and hits in (rid, hyp, strand, pos) order
@@ -2047,12 +2153,24 @@ static aln_meth_blind_row_t blind_row(const aln_meth_occ_t &o, bwtint_t pos, int
     row.n_gapo = (uint8_t)o.n_gapo; row.n_gape = (uint8_t)o.n_gape;
     return row;
 }
+/* The costs the read must have every window row of, for best cost best (genomic, or the mirror-free
+ * strata's B_mf), as the finish-time audit and the mirror-free strata check them against the
+ * ALT-window search's horizon: up to best + M, the rows the read retains, or, after an -R stop at
+ * converted score stop (only a search that takes the cuts has one; 0: none), the rows it had
+ * resolved there, those below stop (stock's top2b stop keeps them). A read with more than -R best
+ * loci whose search took no -R stop (it takes no cuts, or ran out first) retains every row up to
+ * best + M. */
+static int64_t meth_audit_need(const aln_meth_slot_t *x, int64_t best, int stop)
+{
+    const int64_t need = best + (int64_t)x->grp->opt->s_mm;
+    return x->cut && stop > 0 ? std::min<int64_t>(need, (int64_t)stop - 1) : need;
+}
 // --meth-mapq conversion-blind: the strata with the mirror cell freed, over every candidate
 // before the stock cut (a locus the cut drops can still tie or beat the main hit once its mirror
 // mismatches are free), each locus at its lowest mirror-free row among its occ row and its mirror
 // table rows (blind_loci), which also hold the loci whose every row the -n (or -k) limit dropped
 // but would keep with the mirror mismatches free. That is the row collapsed scoring keeps there.
-// The search proposed every window within the genomic best cost plus s_mm (aln_meth_can_stop); a
+// The search proposed every window within the genomic best cost plus s_mm (its score cut); a
 // mirror-free cost never exceeds the genomic cost, so every locus within s_mm of the mirror-free
 // best was proposed too. Under stock's cuts (cuts) the strata also apply stock's top-2 ceiling on
 // mirror-free differences, with each locus at the row a mirror-free run that takes the cuts keeps
@@ -2120,7 +2238,12 @@ static __attribute__((noinline)) void meth_blind_strata(aln_meth_slot_t *x, aln_
             row.unreached = 1;
             r->blind_alt.push_back(row);
         }
-    if (cand.empty()) return;
+    if (cand.empty()) {
+        // --known-snvs: with no locus at all, a window row the ALT-window search left unfound (a
+        // finite horizon) could be the mirror-free best (see below)
+        if (x->extra && x->extra->horizon != INT64_MAX) r->blind_incomplete = 1;
+        return;
+    }
     auto mf_diffs = [&](const aln_meth_occ_t &o) {
         return (int64_t)o.n_mm - o.n_mirror + o.n_gapo + (gape ? o.n_gape : 0);
     };
@@ -2173,6 +2296,19 @@ static __attribute__((noinline)) void meth_blind_strata(aln_meth_slot_t *x, aln_
         } else ++r->blind_c2;
         // store_mirror_row and account_alignment bound the cost and counts
         if (!e.hit) r->blind_rows.push_back(blind_row(o, o.alignment.rb, opt->s_mm));
+    }
+    // --known-snvs: the ALT-window search, a candidate generator with cuts of its own, found every
+    // window row below its horizon, on mirror-free costs too (aln_meth_extra_t), and no row above
+    // it. The strata need every row up to B_mf + M, and under -N every row; after an -R stop, a
+    // mirror-free run's (mf_stop, at top2_next) or this search's own at the same boundary (r_stop,
+    // at r_stop_next: the strata are known there only with more than -R loci at B_mf,
+    // blind_note_need), the rows resolved there, below its score: the rule the finish-time audit
+    // applies to the genomic rows (meth_audit_need). A horizon short of that leaves the strata
+    // unknown, as where the cuts may have pruned a row they need (blind_need): the cap is 0.
+    if (x->extra && x->extra->horizon != INT64_MAX) {
+        const int stop = !cuts ? 0 : x->mf_stop ? x->top2_next : x->r_stop ? x->r_stop_next : 0;
+        const int64_t need = meth_audit_need(x, best, stop);
+        if ((opt->mode & BWA_MODE_NONSTOP) || x->extra->horizon <= need) r->blind_incomplete = 1;
     }
     std::sort(r->blind_rows.begin(), r->blind_rows.end(), blind_collapsed_order);
     r->blind_main = blind_draw(ties.size(), x->rng);
@@ -2292,9 +2428,10 @@ bool aln_meth_draw_place(aln_meth_slot_t *x, aln_meth_occ_t &o, int fewest, int6
     const aln_meth_locus_key_t k{o.rid, o.hyp, o.strand, o.alignment.rb};
     const auto ins = x->loci.insert(k, x->res->occ.size());
     if (!ins.second) {
-        // The locus key omits the path: the row kept there can be another same-cost path (it won
-        // the locus on conversions or CIGAR order) with more differences, which the finish drops.
-        // The draw lands on the locus only if that kept row passes the same tests.
+        // The locus key omits the path: the row kept there can be another same-cost path with more
+        // differences (the locus keeps the best of the rows the search stored, aln_meth_row_better,
+        // and a drawn row is not one of them), which the finish drops. The draw lands on the locus
+        // only if that kept row passes the same tests.
         if (!kept(x->res->occ[x->loci.val[ins.first]])) return false;
     } else {
         o.drawn = 1;
@@ -2303,44 +2440,142 @@ bool aln_meth_draw_place(aln_meth_slot_t *x, aln_meth_occ_t &o, int fewest, int6
     *key = k;
     return true;
 }
+/* The ALT-window search's candidates as rows of this read's main search, as the reference and with
+ * each site allele in place (see aln_meth.h). Called before the main search's first step (bwtaln.cpp's job start), so that its
+ * best, ceiling and -R start from them: then a candidate, which the main search may not propose
+ * itself, can never lower the best after a cut was taken on a higher one. */
+__attribute__((noinline)) void aln_meth_score_extras(aln_meth_slot_t *x)
+{
+    if (x->extras_done || !x->extra) return;
+    x->extras_done = 1;
+    for (const aln_meth_candidate_t &c : x->extra->rows) {
+        // a lookup-budget stop still scores them; a CIGAR cap does not
+        if (x->res->flags & ALN_METH_BIND_CIGAR) break;
+        if ((c.hyp ^ c.strand) != x->grp->read_no) continue;
+        const int64_t span = c.re - c.rb;
+        // The window search's path (its hit's CIGAR) when it is one: scored as a search row.
+        aln_meth_win_key_t key{c.rid, c.hyp, c.strand, c.rb, c.re, aln_meth_layout_t()};
+        const bool path = !c.cig.empty() && cigar_layout(c.cig.data(), c.cig.size(), &key.lay) &&
+            layout_span(key.lay, x->len) == span;
+        if (!path) key.lay.n = -1;
+        // A path's gap differences in the seed count toward -k, as a search row's do.
+        const int seed_gaps = path && x->job && x->job->seed_width
+            ? layout_seed_diffs(key.lay, c.strand, x->len, x->job->c.seed_off, x->grp->opt->mode & BWA_MODE_GAPE) : 0;
+        if (c.blind) {
+            // --meth-mapq conversion-blind: a blind-only row (the window search's mirror table) is
+            // scored along its path only, for the mirror table alone, and never makes the read
+            // incomplete. It does not claim its window: these rows are scored before the main
+            // search's first step, and a window the search later reaches along the same path must
+            // still be scored as a genomic row (resolve_located). A genomic candidate of the same
+            // window and path, scored already, covers it.
+            size_t pos;
+            if (!path || span > ALN_MAX_READ_LEN || x->windows.find(key, &pos) >= 0) continue;
+            score_row_sites(x, key.lay, c.rid, c.hyp, c.strand, c.rb, (int)span, seed_gaps, true, true);
+            continue;
+        }
+        if (!x->windows.insert(key, 0).second) continue;
+        // As in resolve_located: a span past a window's limit is dropped as unrepresentable.
+        if (span > ALN_MAX_READ_LEN) {
+            ++x->res->n_unrepresentable;
+            x->unrep_cost = 0;
+            continue;
+        }
+        if (path) { score_row_sites(x, key.lay, c.rid, c.hyp, c.strand, c.rb, (int)span, seed_gaps, true); continue; }
+        const ubyte_t *query = c.strand ? x->rd_rev.data() : x->rd_fwd.data();
+        resolve_with_sites(x, c, query, std::max(0, x->len - (int)span), std::max(0, (int)span - x->len), true);
+    }
+}
+/* The finish-time audit (ALN_METH_AUDIT_*) of a complete main-search read whose best is best and
+ * whose final top-2 ceiling is ceiling (INT64_MAX: none): the cuts the search took on a provisional
+ * best must hold for the final one. With the ALT-window candidates scored first they do, so a
+ * failure means a candidate source broke that premise; under --known-snvs the read is then
+ * reported incomplete (the window search's flags, or the lookup budget's), never silently short. */
+static __attribute__((noinline)) void meth_audit(aln_meth_slot_t *x, int64_t best, int64_t ceiling)
+{
+    aln_meth_read_t *r = x->res;
+    const gap_opt_t *opt = x->grp->opt;
+    int audit = 0, wflags = 0;
+    if (x->extra && x->extra->horizon != INT64_MAX) {
+        // Under -N the read keeps every row within -n, at any cost: a window search that stopped
+        // anywhere can have missed one. Otherwise it keeps rows up to B + M, more than -R best loci
+        // included when the search took no -R stop (it takes no cuts, or ran out first), and past
+        // the search's -R stop the rows it had resolved there, below the stop's score
+        // (meth_audit_need).
+        const bool nonstop = opt->mode & BWA_MODE_NONSTOP;
+        const int64_t need = meth_audit_need(x, best, x->r_stop ? x->r_stop_next : 0);
+        if (nonstop || x->extra->horizon <= need) { audit |= ALN_METH_AUDIT_HORIZON; wflags = x->extra->flags; }
+    }
+    if (ceiling != INT64_MAX && (int64_t)x->ceil_applied < std::min<int64_t>(x->max_diff, ceiling))
+        audit |= ALN_METH_AUDIT_CEILING;
+    if (x->r_stop && r->c1 <= opt->max_top2) audit |= ALN_METH_AUDIT_REPEAT;
+    r->audit = audit;
+    if (audit && x->grp->ref->known_snvs) r->flags |= wflags ? wflags : ALN_METH_BIND_BEST;
+}
+/* aln_meth_slot_finish for the --known-snvs ALT-window search (x->gen): its rows are candidates for
+ * the main search, which applies the read's cuts from the final best, so they get no top-2 ceiling
+ * and are never trimmed, only the score cut from the window search's own best (a lower final best
+ * only narrows it). The horizon (aln_meth_read_t::horizon) says how far the rows are complete: a
+ * stop at the score cut leaves out rows above B + M, a stop on -R (aln_meth_boundary_gen) or a bind
+ * leaves out rows from where it stopped. */
+static __attribute__((noinline)) void meth_gen_finish(aln_meth_slot_t *x)
+{
+    aln_meth_read_t *r = x->res;
+    const gap_opt_t *opt = x->grp->opt;
+    // the -m work bound ends the search between two flushes: every row below the last boundary
+    if (r->flags & ALN_METH_BIND_M) r->horizon = std::min<int64_t>(r->horizon, std::max(0, x->flushed_score));
+    int64_t best = INT64_MAX;
+    for (const auto &o : r->occ) best = std::min(best, o.cost);
+    const bool nonstop = !x->cut;
+    const int64_t cut = nonstop || best == INT64_MAX ? INT64_MAX : best + (int64_t)opt->s_mm;
+    if (cut != INT64_MAX) r->horizon = std::min<int64_t>(r->horizon, cut + 1);
+    if (r->n_unrepresentable && x->unrep_cost <= cut) {
+        r->flags |= ALN_METH_BIND_UNREP;
+        r->horizon = std::min<int64_t>(r->horizon, x->unrep_cost);
+    }
+    struct order_t { int rid, hyp, strand; bwtint_t pos; uint32_t i; };
+    std::vector<order_t> order;
+    order.reserve(r->occ.size());
+    for (size_t i = 0; i < r->occ.size(); ++i) {
+        const aln_meth_occ_t &o = r->occ[i];
+        if (o.cost > cut) continue;
+        if (o.cost == best) ++r->c1;
+        else ++r->c2;
+        order.push_back(order_t{o.rid, o.hyp, o.strand, o.pos, (uint32_t)i});
+    }
+    std::sort(order.begin(), order.end(), [](const order_t &a, const order_t &b) {
+        return std::make_tuple(a.rid, a.hyp, a.strand, a.pos) < std::make_tuple(b.rid, b.hyp, b.strand, b.pos);
+    });
+    std::vector<aln_meth_occ_t> keep;
+    keep.reserve(order.size());
+    for (const order_t &k : order) keep.push_back(std::move(r->occ[k.i]));
+    r->occ.swap(keep);
+    r->main = r->occ.empty() ? -1 : 0;
+    aln_meth_store_loci(r);
+}
 void aln_meth_slot_finish(aln_meth_slot_t *x)
 {
     // Finishing may add, reorder or release loci; the search-only snapshot ends here.
     x->cert_counts.ready = false;
     aln_meth_read_t *r = x->res;
-    if (x->extra) { // --known-snvs: windows the ALT-window search found, resolved as any other
-        // The lookup budget ends only the genomic lookups: these windows are already found, so
-        // they are still resolved, under the CIGAR budget. ALN_METH_BIND_BEST keeps the read
-        // incomplete (MAPQ 0, no pairing promotion).
+    if (x->gen) { meth_gen_finish(x); return; }
+    // --known-snvs: candidates the job's start did not score are scored now. The lookup budget ends
+    // only the genomic lookups, so a lookup stop still scores them, under the CIGAR budget
+    // (ALN_METH_BIND_BEST keeps the read incomplete: MAPQ 0, no pairing promotion).
+    if (x->extra && !x->extras_done) {
         if (x->stop == ALN_METH_STOP_LOOKUP) x->stop = 0;
-        for (const aln_meth_candidate_t &c : *x->extra) {
-            // a lookup-budget, certificate or search-cut stop still scores them; a CIGAR cap does not
-            if (x->res->flags & ALN_METH_BIND_CIGAR) break;
-            if ((c.hyp ^ c.strand) != x->grp->read_no) continue;
-            const int64_t span = c.re - c.rb;
-            // The window search's path (its hit's CIGAR) when it is one: scored as a search row.
-            aln_meth_win_key_t key{c.rid, c.hyp, c.strand, c.rb, c.re, aln_meth_layout_t()};
-            const bool path = !c.cig.empty() && cigar_layout(c.cig.data(), c.cig.size(), &key.lay) &&
-                layout_span(key.lay, x->len) == span;
-            if (!path) key.lay.n = -1;
-            // a blind-only row is scored along its path only, and never makes the read incomplete
-            if (c.blind && (!path || span > ALN_MAX_READ_LEN)) continue;
-            if (!x->windows.insert(key, 0).second) continue;
-            // As in resolve_located: a span past a window's limit is dropped as unrepresentable.
-            if (span > ALN_MAX_READ_LEN) {
-                ++r->n_unrepresentable;
-                x->unrep_cost = 0;
-                continue;
-            }
-            if (path) { score_row_sites(x, key.lay, c.rid, c.hyp, c.strand, c.rb, (int)span, 0, true, c.blind); continue; }
-            const ubyte_t *query = c.strand ? x->rd_rev.data() : x->rd_fwd.data();
-            resolve_with_sites(x, c, query, std::max(0, x->len - (int)span), std::max(0, (int)span - x->len), true);
-        }
+        aln_meth_score_extras(x);
     }
     if (r->occ.empty()) {
         // Every candidate was dropped: any of them could have been the best locus. Set before
         // the strata, which read the flags after a mirror-free -R stop (as the nonempty branch).
         if (r->n_unrepresentable) r->flags |= ALN_METH_BIND_UNREP;
+        // --known-snvs: with no row retained, any window row the ALT-window search left unfound
+        // (a finite horizon) could have been the read's best, so the audit fails as meth_audit's
+        // horizon check does for a read with a best. Before the strata, which read the flags.
+        if (!r->flags && x->extra && x->extra->horizon != INT64_MAX) {
+            r->audit = ALN_METH_AUDIT_HORIZON;
+            if (x->grp->ref->known_snvs) r->flags |= x->extra->flags ? x->extra->flags : ALN_METH_BIND_BEST;
+        }
         // Keep ALT-window paths; the main search can still place this end in the shadow pairing.
         meth_blind_cap(x, r, -1, -1);
         x->mf_occ.clear(); x->mf_mirror.clear();
@@ -2436,6 +2671,19 @@ void aln_meth_slot_finish(aln_meth_slot_t *x)
             r->c2 += r->n_conv_moved;
         }
     }
+    if (!r->flags) {
+        meth_audit(x, best, ceiling);
+        // An audit-flagged read is incomplete and finishes as a search-flagged one: no TAPS/5base
+        // conversion tie-break (the block above runs only on a read with no flags), and, under
+        // --meth-mapq conversion-blind, the strata rule for a read flagged after a mirror-free -R
+        // stop (meth_blind_strata, which ran before the audit could set the flags).
+        if (r->flags && r->n_conv_moved) {
+            r->c1 += r->n_conv_moved;
+            r->c2 -= r->n_conv_moved;
+            r->n_conv_moved = r->conv_gap = 0;
+        }
+        if (r->flags && x->mf_stop) r->blind_incomplete = 1;
+    }
     int held = -1;
     if (repeat_draw)
         for (size_t i = 0; i < r->occ.size(); ++i) {
@@ -2451,6 +2699,7 @@ void aln_meth_report(int read_no, int n, const aln_meth_read_t *res)
     if (bwa_verbose < 4) return;
     long lookups = 0, wrong = 0, scored = 0, flushes = 0, incomplete = 0, dropped = 0, over = 0, blind = 0;
     long repeat = 0, crowded = 0, saturated = 0, wide = 0, wide_rows = 0, wide_cert = 0, wide_done = 0;
+    long audit[3] = {0, 0, 0};
     for (int i = 0; i < n; ++i) {
         lookups += res[i].n_lookups; wrong += res[i].n_wrong_copy; scored += res[i].n_rescored;
         dropped += res[i].n_unrepresentable; over += res[i].n_over_diff + res[i].n_over_seed;
@@ -2460,10 +2709,11 @@ void aln_meth_report(int read_no, int n, const aln_meth_read_t *res)
         saturated += res[i].cert == ALN_METH_CERT_SATURATED;
         wide += res[i].n_wide; wide_rows += res[i].n_wide_rows;
         wide_cert += res[i].n_wide_cert; wide_done += res[i].n_wide_done;
+        for (int b = 0; b < 3; ++b) audit[b] += res[i].audit >> b & 1;
     }
-    fprintf(stderr, "[M::aln] --meth read %d: %d reads, %ld SA lookups (%ld wrong-copy), %ld unique windows scored (%ld dropped as unrepresentable), %ld flushes; %ld incomplete; %ld rows over -n/-k dropped; %ld with mirror-free strata the cuts may have pruned or a certificate left incomplete; %ld repeat certificates; %ld crowded certificates; %ld saturated certificates; %ld wide intervals verified in pseudo-random order (%ld SA lookups; %ld ended by a certificate, %ld completed); stock cost/count MAPQ\n",
+    fprintf(stderr, "[M::aln] --meth read %d: %d reads, %ld SA lookups (%ld wrong-copy), %ld unique windows scored (%ld dropped as unrepresentable), %ld flushes; %ld incomplete; %ld rows over -n/-k dropped; %ld with mirror-free strata the cuts may have pruned or a certificate left incomplete; %ld repeat certificates; %ld crowded certificates; %ld saturated certificates; %ld wide intervals verified in pseudo-random order (%ld SA lookups; %ld ended by a certificate, %ld completed); stock cost/count MAPQ; audit: %ld horizon, %ld ceiling, %ld repeat\n",
             read_no ? 1 : 2, n, lookups, wrong, scored, dropped, flushes, incomplete, over, blind, repeat, crowded, saturated,
-            wide, wide_rows, wide_cert, wide_done);
+            wide, wide_rows, wide_cert, wide_done, audit[0], audit[1], audit[2]);
 }
 
 /* bwa_cal_md1 with NM counting only the mismatches the mode does not free (and gap lengths); MD
