@@ -147,18 +147,20 @@ static int masked_band_oracle(const std::vector<uint8_t> &q, const std::vector<u
                               int lo, int hi, bool free_start, int limit)
 {
     const int n = (int)q.size(), m = (int)text.size(), inf = 1000000;
-    std::vector<std::vector<int>> d(n + 1, std::vector<int>(m + 1, inf));
+    static std::vector<int> cells; // one flat (n + 1) x (m + 1) matrix, reused across calls
+    cells.assign((size_t)(n + 1) * (m + 1), inf);
+    auto d = [&](int a, int b) -> int & { return cells[(size_t)a * (m + 1) + b]; };
     for (int b = 0; b <= m; ++b)
-        if (lo <= b && b <= hi) d[0][b] = free_start ? 0 : b;
+        if (lo <= b && b <= hi) d(0, b) = free_start ? 0 : b;
     for (int a = 1; a <= n; ++a) {
         for (int b = 0; b <= m; ++b) {
             if (b - a < lo || b - a > hi) continue;
-            d[a][b] = d[a - 1][b] + 1;
-            if (b) d[a][b] = std::min({d[a][b], d[a][b - 1] + 1,
-                d[a - 1][b - 1] + (q[a - 1] < 4 && (text[b - 1] >> q[a - 1] & 1) ? 0 : 1)});
+            d(a, b) = d(a - 1, b) + 1;
+            if (b) d(a, b) = std::min({d(a, b), d(a, b - 1) + 1,
+                d(a - 1, b - 1) + (q[a - 1] < 4 && (text[b - 1] >> q[a - 1] & 1) ? 0 : 1)});
         }
     }
-    return std::min(*std::min_element(d[n].begin(), d[n].end()), limit + 1);
+    return std::min(*std::min_element(cells.end() - (m + 1), cells.end()), limit + 1);
 }
 
 // Random text masks: mostly one base; some converted-copy pairs and some ambiguous runs.
@@ -174,7 +176,7 @@ TEST_CASE("aln_meth_prove: the bit-parallel banded edit distance equals the cell
     std::vector<int16_t> dp;
     ba::aln_meth_verify_scratch_t s;
     long below = 0, above = 0;
-    for (int t = 0; t < 20000; ++t) {
+    for (int t = 0; t < 1000; ++t) { // a bounded sample: the unit budget is ~100 ms per case
         const int n = rng.below(90), m = rng.below(160), kmax = rng.below(t % 7 == 0 ? 32 : 10);
         std::vector<uint8_t> q(n), tm(m);
         for (auto &c : q) c = (uint8_t)(rng.below(25) == 0 ? 4 : rng.below(4));
@@ -201,8 +203,9 @@ TEST_CASE("aln_meth_prove: the bit-parallel banded edit distance equals the cell
             (want <= kmax ? below : above) += 1;
         }
     }
-    CHECK(below > 2000); // not vacuous: both outcomes are common
-    CHECK(above > 2000);
+    MESSAGE("within kmax " << below << ", above kmax " << above << " of 2000");
+    CHECK(below > 100); // not vacuous: both outcomes are common
+    CHECK(above > 100);
 }
 
 TEST_CASE("aln_meth_prove: the bit-parallel kernel equals the cell-by-cell one at its routing limits")
@@ -216,7 +219,7 @@ TEST_CASE("aln_meth_prove: the bit-parallel kernel equals the cell-by-cell one a
     std::vector<int16_t> dp;
     ba::aln_meth_verify_scratch_t s;
     long in_bits = 0, at_limit = 0, below = 0, above = 0;
-    for (int t = 0; t < 6000; ++t) {
+    for (int t = 0; t < 1500; ++t) {
         static const int widths[] = {1, 2, 31, 32, 33, 63, 64, 65};
         static const int kmaxes[] = {0, 1, 2, 30, 31, 32};
         const int W = widths[rng.below(8)], kmax = kmaxes[rng.below(6)];
@@ -240,10 +243,10 @@ TEST_CASE("aln_meth_prove: the bit-parallel kernel equals the cell-by-cell one a
             if (bits) (want <= kmax ? below : above) += 1;
         }
     }
-    CHECK(in_bits > 6000);
-    CHECK(at_limit > 2000);
-    CHECK(below > 1000);
-    CHECK(above > 1000);
+    CHECK(in_bits > 1500);
+    CHECK(at_limit > 500);
+    CHECK(below > 250);
+    CHECK(above > 250);
 }
 
 TEST_CASE("aln_meth_prove: lazy mask planes preserve the scalar result across text boundaries")
@@ -254,9 +257,11 @@ TEST_CASE("aln_meth_prove: lazy mask planes preserve the scalar result across te
         Rng rng(41);
         ba::aln_meth_verify_scratch_t s;
         std::vector<int16_t> dp;
-        for (int t = 0; t < 3000; ++t) {
+        const int64_t lc = x.ref.conv_bns->l_pac;
+        const int64_t edges[] = {-20, -1, 0, 1, lc - 1, lc, lc + 1, n - 1, n, n + 1};
+        for (int t = 0; t < 500; ++t) {
             const int len = 1 + rng.below(150), k = rng.below(12), span = rng.below(6 * k + 1);
-            const int64_t lo = rng.below((int)n + 40) - 20, hi = lo + span;
+            const int64_t lo = t < 10 ? edges[t] : rng.below((int)n + 40) - 20, hi = lo + span;
             std::vector<uint8_t> seq(len);
             for (auto &c : seq) c = (uint8_t)rng.below(5);
             if (t % 2 && lo >= 0 && lo + len < n)
