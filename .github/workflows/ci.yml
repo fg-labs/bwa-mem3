@@ -1616,6 +1616,8 @@ jobs:
         # -DNDEBUG is stripped (EXTRA_CXXFLAGS/EXTRA_CFLAGS=-DNDEBUG still pass,
         # also through pgo-generate, pgo-use and lto-build). The compiler's
         # predefined macros also pin each kernel tier under a stronger ISA default.
+        # COVERAGE=1 must reach the production C reader and both standalone
+        # reader compile/link recipes without changing their ordinary -O levels.
         # Not an -O level, but checked on the same dry-run lines: an x86 build
         # puts -falign-functions=64 on the reader, a C++ TU and a per-tier
         # kernel TU (CODE_ALIGN_FLAGS= removes it), and an arm64 build on none.
@@ -2291,12 +2293,17 @@ jobs:
         # the same message and exit status -- never as an empty run that
         # exits 0 -- an output or index that cannot be opened must not wait
         # for a held-open stdin, and a `<cmd` producer must not be started
-        # before the load.
+        # before the load. Run with the first-slice read held for the load
+        # and read during it (BWA_MEM3_PREREAD_HOLD=1 / 0), so both modes'
+        # exit paths run whatever the runner's CPU makes the default.
         run: |
-          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
-          INPUT_ERR_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
-          INPUT_ERR_WORK_DIR=/tmp/input-error-reporting \
-          bash test/regression/input_error_reporting.sh
+          for hold in 0 1; do
+            BWA_MEM3_PREREAD_HOLD=$hold \
+            BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+            INPUT_ERR_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+            INPUT_ERR_WORK_DIR="/tmp/input-error-reporting-hold$hold" \
+            bash test/regression/input_error_reporting.sh
+          done
 
       - name: A plain index rejected for its memory budget leaves the prefix intact
         # A rebuild over an existing index that fails the --max-memory check
@@ -2986,11 +2993,15 @@ jobs:
           bash test/regression/input_fail_fast.sh
           # The first-slice read-ahead frees a read it abandons, or the held
           # slice, on the early error returns and on a malformed record; run
-          # its regression against the asan binary too.
-          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
-          INPUT_ERR_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
-          INPUT_ERR_WORK_DIR=/tmp/input-error-reporting-asan \
-          bash test/regression/input_error_reporting.sh
+          # its regression against the asan binary too, with the read held for
+          # the load and read during it.
+          for hold in 0 1; do
+            BWA_MEM3_PREREAD_HOLD=$hold \
+            BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+            INPUT_ERR_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+            INPUT_ERR_WORK_DIR="/tmp/input-error-reporting-asan-hold$hold" \
+            bash test/regression/input_error_reporting.sh
+          done
 
       - name: Unit suite (ASAN)
         # Every unit test against an asan libbwa.a. A test that writes past the
@@ -3104,8 +3115,18 @@ jobs:
         # Go through the parent test-binaries target so ARCH_FLAGS_FROM_PARENT
         # propagates and the test TU sees the same __AVX2__ / __AVX512BW__
         # surface libbwa.a was compiled with. COVERAGE=1 still flows in via
-        # MAKEFLAGS.
-        run: make test-binaries arch=avx2 CXX=g++ COVERAGE=1
+        # MAKEFLAGS. Keep USE_MIMALLOC identical to the main build too: changing
+        # it rewrites the build stamp and coverage notes before counters merge.
+        run: make test-binaries arch=avx2 CXX=g++ USE_MIMALLOC=0 COVERAGE=1
+
+      - name: Run standalone reader tests with coverage
+        # These compile the production reader C sources directly, outside libbwa.a.
+        # The codec/error cases and differential parser oracle must contribute their
+        # counters to the same src/-only report as the aligner and doctest binaries.
+        run: |
+          make fast_reader_selftest fr_fastq_diff_test arch=avx2 USE_MIMALLOC=0 COVERAGE=1
+          ./fast_reader_selftest
+          ./fr_fastq_diff_test
 
       - name: Run unit tests
         # Sharded across the runner's CPUs, as on the matrix rows: with gcov
@@ -3166,6 +3187,18 @@ jobs:
           RESCUE_LAZY_REQUIRED=1 \
           bash test/regression/rescue_lazy_identity.sh
 
+      - name: Run input-error reporting with coverage
+        # Exercise preread diagnostics and cleanup in both hold modes through the
+        # instrumented aligner, using only synthetic reads and the committed phiX.
+        run: |
+          for hold in 0 1; do
+            BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+            BWA_MEM3_PREREAD_HOLD="$hold" \
+            INPUT_ERR_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+            INPUT_ERR_WORK_DIR="$RUNNER_TEMP/input-error-coverage-$hold" \
+            bash test/regression/input_error_reporting.sh
+          done
+
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a
         # single Cobertura XML that Codecov can consume directly. Report
@@ -3182,15 +3215,28 @@ jobs:
       - name: Verify production-only coverage scope
         run: |
           python3 - <<'PY'
+          from pathlib import Path
           import xml.etree.ElementTree as ET
 
-          files = {node.attrib["filename"] for node in ET.parse("coverage.xml").iter("class")}
+          classes = list(ET.parse("coverage.xml").iter("class"))
+          files = {node.attrib["filename"] for node in classes}
           unexpected = sorted(path for path in files if not path.startswith("src/"))
-          required = {"src/bwamem.cpp", "src/bwa_shm.cpp"}
+          readers = {"src/fast_reader.c", "src/fr_fastq.c", "src/fast_reader_bseq.c"}
+          required = {"src/bwamem.cpp", "src/bwa_shm.cpp"} | readers
           missing = sorted(required - files)
           if unexpected or missing:
               raise SystemExit(f"FAIL: coverage scope: unexpected={unexpected}, missing={missing}")
-          print(f"PASS: production-only coverage scope ({len(files)} source files)")
+          # A passing uninstrumented selftest must not silently lose its counters.
+          for suffix in ("gcno", "gcda"):
+              path = Path(f"fast_reader_selftest-fast_reader.{suffix}")
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise SystemExit(f"FAIL: missing standalone reader counters: {path}")
+          for path in sorted(readers):
+              hits = sum(int(line.attrib["hits"]) for node in classes
+                         if node.attrib["filename"] == path for line in node.iter("line"))
+              if hits == 0:
+                  raise SystemExit(f"FAIL: no measured production reader hits: {path}")
+          print(f"PASS: production-only coverage scope ({len(files)} source files), reader hits collected")
           PY
 
       - name: Upload coverage to Codecov

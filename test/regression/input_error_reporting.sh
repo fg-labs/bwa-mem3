@@ -3,7 +3,8 @@
 # as they were before the first slice was read ahead.
 #
 # With the fast reader and local or stdin inputs, `mem` opens its inputs and
-# reads the first slice on a helper thread while the index loads. The reader's
+# reads the first slice on a helper thread while the index loads (or, where
+# BWA_MEM3_PREREAD_HOLD holds it, as soon as the load is over). The reader's
 # messages from that read are held back and printed when the pipeline takes
 # the slice. A malformed record there does not exit at once: the reader
 # records the error and returns no reads, which looks exactly like a clean end
@@ -13,17 +14,21 @@
 # every `engaged ... yes` leg (a local file, a pair, stdin, a gzip file, a
 # BGZF file with and without BWA_MEM3_BGZF_THREADS=2, process substitution,
 # FIFOs whose writers start late), the `[0000] bgzf_threads:` checks (which
-# also need a build that prints that line), and the `read_ahead_ran` checks
-# on the truncated gzip and BGZF legs. Every other leg passes against a build
-# without the read-ahead too.
+# also need a build that prints that line), the BWA_MEM3_PREREAD_HOLD legs,
+# and the `read_ahead_ran` checks on the truncated gzip and BGZF legs. Every
+# other leg passes against a build without the read-ahead too.
 #
-#   - the read-ahead runs (its `-v 4` line) for a local file, a gzip and a
+#   - the read-ahead runs (its `-v 4` line, which says the slice was read
+#     "after the index load" when BWA_MEM3_PREREAD_HOLD or the host default
+#     held the read, and "during" it otherwise) for a local file, a gzip and a
 #     BGZF file (serial and with decode workers, whose start its `-v 4` line
 #     reports), stdin, process substitution and named FIFOs whose writers
 #     start late, and not for a `<cmd` input or under --legacy-reader, so the
 #     legs below exercise it; the process-substitution and FIFO runs give the
 #     plain files' records, and so does a BGZF block followed by a plain gzip
-#     member (serial, with decode workers, and under --legacy-reader);
+#     member, or by a member whose extra field is malformed (serial, with
+#     decode workers, and under --legacy-reader); BWA_MEM3_PREREAD_HOLD=0 and =1 give the same
+#     records, and a bad value is reported;
 #   - a malformed record in the first slice (single-end at -t 1 and -t 4,
 #     record 0 or, with -C and comments, record 5; paired-end with the bad
 #     record first in either file; on stdin; while draining the 2nd file
@@ -32,6 +37,8 @@
 #     error as the last stderr line, the SAM header on stdout and no
 #     alignment records -- never an empty run that exits 0;
 #   - a malformed record in a later batch (-K): exit 1, error last;
+#   - a malformed record in a later single-end slice of the first batch: exit
+#     1, error last, and the records of the slices before it written, in order;
 #   - --legacy-reader (no read-ahead) with a malformed first record: exit 1
 #     with bseq_read_orig's error last;
 #   - paired files with different read counts: exit 0 with the "fewer
@@ -46,10 +53,17 @@
 #   - an R2 that exists but cannot be opened: exit 1 with the open error
 #     (skipped as root);
 #   - --alt-project with a `.alt` that has no usable line, an error raised
-#     after the index load while the first slice read during it is held: exit
-#     1 with the error last. The return drops that slice and closes the
-#     readers the read-ahead opened; on the ASan build (CI) LeakSanitizer
-#     fails the run if it does not;
+#     after the index load while the first slice read during the load
+#     (BWA_MEM3_PREREAD_HOLD=0) is held: exit 1 with the error last. The
+#     return drops that slice and closes the readers the read-ahead opened;
+#     on the ASan build (CI) LeakSanitizer fails the run if it does not;
+#   - an -o file that cannot be opened while the BGZF decode workers' set-up
+#     is stalled in its fstat of the input (interposed, 8 s): the error and
+#     exit 1 come before the stall ends; with an output that opens, at -v 4,
+#     the decode-workers line waits for the stalled set-up and follows the
+#     output open, and the records match a run without the stall (where the
+#     interposer cannot replace stat or fstat, glibc before 2.33, the stat and
+#     fstat legs report SKIP:);
 #   - an output file that cannot be opened (SAM and --bam), and a missing
 #     index, while stdin stays open after its first reads: the error comes at
 #     once, not after the producer closes stdin. The read-ahead reads the
@@ -66,6 +80,9 @@
 #   INPUT_ERR_WORK_DIR  -- scratch directory (created); each run works in a
 #                          new child directory of it, so a rerun starts clean,
 #                          removed when the run passes and kept when it fails
+#   CC                  -- test-only fault-library compiler (default: cc);
+#                          interposition runs on Darwin and Linux
+#   python3             -- on PATH: runs the independent watchdog (bounded_run)
 set -euo pipefail
 # Checked explicitly rather than with ${VAR:?}, which exits with a bare shell
 # error, so the failure would carry no FAIL: line.
@@ -81,6 +98,24 @@ command -v python3 > /dev/null 2>&1 || {
     echo "FAIL: python3 is required on PATH (the independent watchdog)" >&2
     exit 1
 }
+# A sanitizer build reports a memory error or a leak with exit status 1 by
+# default, the status every error leg here expects, so a leg whose stderr
+# check also allows lines after its error (mode N or header) could pass on a
+# sanitizer report. Give such reports a status no leg expects; the options
+# given last win, so this overrides an exitcode already in the environment.
+export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}exitcode=86"
+export LSAN_OPTIONS="${LSAN_OPTIONS:+$LSAN_OPTIONS:}exitcode=86"
+# The default hold keys on the host's load-worker cap, which the -v 3 worker
+# line names only when BWA3_LOAD_THREADS does not override the count
+# (pr_lines reads it), so the override is cleared for every run here.
+unset BWA3_LOAD_THREADS
+# The pipeline settings whose defaults the legs below assume (the BGZF decode
+# workers, the read-ahead depth, streaming, and the batch and cohort-slice
+# shapes the slice and -K legs count on) are cleared too; each leg that needs
+# one sets it itself. BWA_MEM3_PREREAD_HOLD is kept (pr_lines reads it).
+# shellcheck source=test/framework/pipeline_env.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../framework" && pwd)/pipeline_env.sh"
+clear_pipeline_env
 
 # Producers this script starts; killed on any exit, including a failure.
 producer=
@@ -124,6 +159,10 @@ mkdir -p "$INPUT_ERR_WORK_DIR" || fail "create work directory"
 # A fresh child directory each run: `index` refuses to overwrite an earlier
 # run's index files, and nothing the caller keeps in the directory is touched.
 W=$(mktemp -d "$INPUT_ERR_WORK_DIR/run.XXXXXX") || fail "create a run directory"
+# The reference's file name is unique to the run too: `bwa-mem3 shm` registers
+# an index by its basename, and mem attaches any staged index of that name
+# (the shm tests stage phix.fa), which would change what the legs below see.
+REF="phix-${W##*/}.fa"
 # Negative control: prove the watchdog kills a quiet command and preserves
 # ordinary failure statuses, before relying on it for any FIFO invocation.
 rc=0
@@ -135,21 +174,21 @@ rc=0
 bounded_run 5 sh -c 'exit 23' > "$W/watchdog.out" 2> "$W/watchdog.err" || rc=$?
 [[ $rc -eq 23 ]] || fail "watchdog did not preserve exit 23"
 ok "watchdog rejects a stalled command and preserves failure statuses"
-cp "$INPUT_ERR_PHIX_FA" "$W/phix.fa" || fail "copy reference"
-"$BWA_MEM3" index "$W/phix.fa" > /dev/null 2>&1 || fail "index"
+cp "$INPUT_ERR_PHIX_FA" "$W/$REF" || fail "copy reference"
+"$BWA_MEM3" index "$W/$REF" > /dev/null 2>&1 || fail "index"
 
 # 20 error-free 100 bp reads from phix, one every 200 bases.
 awk '!/^>/ { s = s $0 } END {
     q = sprintf("%100s", ""); gsub(/ /, "I", q)
     for (i = 0; i < 20; ++i) printf "@r%d\n%s\n+\n%s\n", i, substr(s, 1 + 200 * i, 100), q
-}' "$W/phix.fa" > "$W/good.fq" || fail "generate reads"
+}' "$W/$REF" > "$W/good.fq" || fail "generate reads"
 [[ $(wc -l < "$W/good.fq") -eq 80 ]] || fail "generated read count"
 # Their mates: the same names, the next 100 bases, so a read paired with the
 # wrong mate (or with its mate's role) changes the records.
 awk '!/^>/ { s = s $0 } END {
     q = sprintf("%100s", ""); gsub(/ /, "I", q)
     for (i = 0; i < 20; ++i) printf "@r%d\n%s\n+\n%s\n", i, substr(s, 101 + 200 * i, 100), q
-}' "$W/phix.fa" > "$W/mate.fq" || fail "generate mates"
+}' "$W/$REF" > "$W/mate.fq" || fail "generate mates"
 head -n 40 "$W/mate.fq" > "$W/mate_half.fq"
 BAD=$'@bad x\nACGTACGTAC\n+\nIII\n' # quality shorter than the sequence
 {
@@ -256,7 +295,7 @@ in_order() {
     ok "$label"
 }
 
-R=$W/phix.fa
+R=$W/$REF
 E1='[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record 0)'
 E2='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd input (record 0)'
 E5='[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record 5)'
@@ -264,8 +303,40 @@ ED='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd inpu
 EL='[bseq_read_orig] malformed FASTQ record or read/decode error in the 1st input (record 0)'
 W1='[W::bseq_read_fast] the 1st file has fewer sequences.'
 W2='[W::bseq_read_fast] the 2nd file has fewer sequences.'
+# The read-ahead's -v 4 line says whether its read waited for the index load:
+# "after" when held (BWA_MEM3_PREREAD_HOLD=1, or by default on an x86-64 host
+# whose load is capped at 8 workers, which -v 3 reports as "cap 8"), "during"
+# otherwise (BWA_MEM3_PREREAD_HOLD=0, arm64, a load capped at 4). The default
+# also holds for an index staged in shared memory; the run's reference has a
+# basename unique to the run ($REF), so no staged index can match it.
+PR_DURING='[0000] first slice read during the index load'
+PR_AFTER='[0000] first slice read after the index load'
+# pr_lines -- set PR_LINE to the line the run in err.txt must print and
+# PR_OTHER to the one it must not.
+pr_lines() {
+    local hold=0
+    case ${BWA_MEM3_PREREAD_HOLD:-} in
+        0) hold=0 ;;
+        1) hold=1 ;;
+        *)
+            case $(uname -m) in
+                x86_64 | amd64)
+                    grep -qF '[M::load_index] index load worker limits:' "$W/err.txt" \
+                        || fail "no index load worker limits line to tell the default hold from"
+                    if grep -qE '^\[M::load_index\] index load worker limits:.* cap 8\)$' "$W/err.txt"; then
+                        hold=1
+                    fi
+                    ;;
+            esac
+            ;;
+    esac
+    if [[ $hold -eq 1 ]]; then
+        PR_LINE=$PR_AFTER PR_OTHER=$PR_DURING
+    else
+        PR_LINE=$PR_DURING PR_OTHER=$PR_AFTER
+    fi
+}
 # engaged <label> <yes|no> <mem args> -- whether the read-ahead ran.
-PR_LINE='[0000] first slice read during the index load'
 engaged() {
     local label=$1 want=$2
     shift 2
@@ -278,6 +349,8 @@ engaged() {
 engaged_check() {
     local label=$1 want=$2 rc=$3
     [[ $rc -eq 0 ]] || fail "$label: exit status $rc"
+    pr_lines
+    ! grep -qxF -- "$PR_OTHER" "$W/err.txt" || fail "$label: the read-ahead line names the wrong hold mode"
     if grep -qxF -- "$PR_LINE" "$W/err.txt"; then
         [[ $want == yes ]] || fail "$label: the read-ahead ran"
     else
@@ -349,6 +422,23 @@ for end in se pe; do
         ok "$label: $workers workers and plain-input records"
     done
 done
+# Holding the first-slice read for the load changes only when the slice is
+# read, never the output: a paired run gives the same records either way, and
+# the -v 4 line shows each mode ran. A bad value is reported and the default
+# kept.
+for h in 0 1; do
+    BWA_MEM3_PREREAD_HOLD=$h "$BWA_MEM3" mem -v 4 "$R" "$W/good.fq" "$W/mate.fq" \
+        > "$W/hold$h.sam" 2> "$W/hold$h.err" || fail "BWA_MEM3_PREREAD_HOLD=$h: mem failed"
+done
+grep -qxF -- "$PR_DURING" "$W/hold0.err" || fail "BWA_MEM3_PREREAD_HOLD=0: the slice was not read during the load"
+grep -qxF -- "$PR_AFTER" "$W/hold1.err" || fail "BWA_MEM3_PREREAD_HOLD=1: the slice was not read after the load"
+cmp -s "$W/hold0.sam" "$W/hold1.sam" || fail "BWA_MEM3_PREREAD_HOLD: output differs between 0 and 1"
+ok "BWA_MEM3_PREREAD_HOLD=0 and =1 give the same output"
+BWA_MEM3_PREREAD_HOLD=yes "$BWA_MEM3" mem "$R" "$W/good.fq" > "$W/holdbad.sam" 2> "$W/holdbad.err" \
+    || fail "BWA_MEM3_PREREAD_HOLD=yes: mem failed"
+grep -qE "^WARNING: BWA_MEM3_PREREAD_HOLD='yes' is not 0 or 1; ignoring it and using [01]\$" "$W/holdbad.err" \
+    || fail "BWA_MEM3_PREREAD_HOLD=yes: no warning naming the value and the default kept"
+ok "a bad BWA_MEM3_PREREAD_HOLD is reported"
 
 # Process substitution (/dev/fd pipes) and named FIFOs whose writers start
 # late are local paths, so the read-ahead opens and reads them while the
@@ -430,6 +520,7 @@ expect "malformed first record, stdin" 1 "$E1" fatal -- "$R" - < "$W/bad_first.f
 # decode workers started): the error is held back and replayed, not printed by
 # a read on the pipeline.
 read_ahead_ran() { # <label> [the -v 4 workers line]
+    pr_lines
     grep -qxF -- "$PR_LINE" "$W/err.txt" || fail "$1: the read-ahead did not run"
     [[ -z ${2:-} ]] || grep -qxF -- "$2" "$W/err.txt" || fail "$1: stderr lacks '$2'"
 }
@@ -441,6 +532,30 @@ BWA_MEM3_BGZF_THREADS=2 expect "truncated BGZF input, decode workers" 1 "$E1" fa
 read_ahead_ran "truncated BGZF input, decode workers" '[0000] bgzf_threads: 2 decode workers started'
 # -K 1000 reads 10 records a batch, so the bad record is read in batch 3.
 expect "malformed record in a later batch (-K)" 1 "$E1" last -- -K 1000 "$R" "$W/bad_last.fq"
+# A malformed record in a later slice of the first batch, single-end: each
+# slice is aligned and written as a batch of its own, so the slices before the
+# bad record are already in the output when mem exits 1. At -t 1 the write of a
+# slice ends before the next slice is read, so the prefix is exact: the reads
+# of every slice read (-v 4 "read_chunk: ..., nseq: N"), in input order. The
+# reader numbers the bad record within its slice, so the error is that record.
+label="malformed record in a later single-end slice"
+rc=0
+BWA_MEM3_COHORT_SLICE_ALL=1 "$BWA_MEM3" mem -v 4 -t 1 -K 8000 "$R" "$W/bad_last.fq" \
+    > "$W/out.sam" 2> "$W/err.txt" || rc=$?
+((rc == 1)) || fail "$label: exit status $rc, expected 1"
+n_sliced=$(awk '/^\[0000\] read_chunk: .*, slice: / {
+    for (i = 1; i < NF; ++i) if ($i == "nseq:") n += $(i + 1)
+} END { print n + 0 }' "$W/err.txt")
+((n_sliced > 0)) || fail "$label: no slice was read before it"
+n_good=$(($(wc -l < "$W/good.fq") / 4))
+((n_sliced < n_good)) || fail "$label: $n_sliced reads sliced, but only $n_good precede the bad record"
+E_SLICE="[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record $((n_good - n_sliced)))"
+[[ "$(tail -n 1 "$W/err.txt")" == "$E_SLICE" ]] || fail "$label: '$E_SLICE' is not the last stderr line"
+grep -q '^@SQ' "$W/out.sam" || fail "$label: no SAM header on stdout"
+names=$(awk '!/^@/ { printf "%s ", $1 }' "$W/out.sam")
+want=$(awk -v n="$n_sliced" 'BEGIN { for (i = 0; i < n; ++i) printf "r%d ", i }')
+[[ $names == "$want" ]] || fail "$label: records '$names', expected the $n_sliced reads before it ('$want')"
+ok "$label: the $n_sliced reads of the slices before it are written"
 expect "malformed first record, --legacy-reader" 1 "$EL" fatal -- --legacy-reader "$R" "$W/bad_first.fq"
 # R2 exists but cannot be opened: the read-ahead's failed second open, after
 # the first has succeeded, is reported after the load (as root it is readable).
@@ -456,14 +571,213 @@ fi
 # --alt-project error after the index load: the phix index under a prefix
 # whose .alt names only a contig the index lacks. --alt-project does not
 # change whether the read-ahead runs (a local file, as in the first engaged
-# leg), so the first slice was read during the load and is dropped here.
-for f in "$W"/phix.fa.*; do
-    ln -sf "$f" "$W/altphix.fa${f#"$W/phix.fa"}" || fail "link the index for the .alt leg"
+# leg). The hold is pinned off, so the first slice is read during the load
+# and the error return must free it: with the hold on, the read would be
+# released unread. Every unfinished helper gets one monotonic one-second
+# cleanup budget. This small local fixture is expected to finish within it;
+# the -v 4 drop-line assertion below proves normal join-and-free teardown ran,
+# not an _exit, which would skip LeakSanitizer and let a missing drop pass.
+# Link targets are relative to the link's own directory (both are in $W), so
+# the links resolve when INPUT_ERR_WORK_DIR is a relative path too.
+for f in "$W/$REF".*; do
+    ln -sf "${f##*/}" "$W/alt$REF${f#"$W/$REF"}" || fail "link the index for the .alt leg"
 done
-printf 'chrNotThere\t0\tphix\t1\t60\t10M\t*\t0\t0\t*\t*\n' > "$W/altphix.fa.alt"
-expect "--alt-project with no usable ALT, after the read-ahead" 1 \
-    "[E::main_mem] --alt-project: no ALT contig in $W/altphix.fa.alt has a usable alignment (see any [W::alt_lift_load] warnings above for the lines it skipped)" \
-    last -- --alt-project keep-alt "$W/altphix.fa" "$W/good.fq"
+printf 'chrNotThere\t0\tphix\t1\t60\t10M\t*\t0\t0\t*\t*\n' > "$W/alt$REF.alt"
+ALT_ERR="[E::main_mem] --alt-project: no ALT contig in $W/alt$REF.alt has a usable alignment (see any [W::alt_lift_load] warnings above for the lines it skipped)"
+BWA_MEM3_PREREAD_HOLD=0 expect "--alt-project with no usable ALT, after the read-ahead" 1 "$ALT_ERR" \
+    0 -- -v 4 --alt-project keep-alt "$W/alt$REF" "$W/good.fq"
+in_order "--alt-project with no usable ALT: the read slice is dropped after the error" "$W/err.txt" \
+    "$ALT_ERR" "[0000] first slice dropped after its read"
+# Hold the prefetch inside its 18-byte sniff, replace its FIFO pathname with
+# a regular file, then let BED validation fail. The BED is a FIFO whose open
+# orders validation after the replacement: the loader's open returns only once
+# the writer has opened it, after the replacement. The writer then sends an
+# invalid first line and keeps writing until the loader stops reading, so the
+# loader's buffered reads fill and it fails on line 1 with no end-of-file.
+# Opening the writer proves the prefetch owns the old FIFO. Cleanup must not
+# trust stat() enough to wait forever for that open.
+rm -f "$W/open.fifo" "$W/open.saved" "$W/exclude.fifo"
+mkfifo "$W/open.fifo" "$W/exclude.fifo" || fail "create unfinished-open FIFOs"
+(
+    exec 7> "$W/open.fifo"
+    mv "$W/open.fifo" "$W/open.saved" || exit 1
+    cp "$W/good.fq" "$W/open.fifo" || exit 1
+    # Ends with SIGPIPE once the loader closes the BED; fd 7 stays open.
+    {
+        printf 'invalid\n'
+        yes
+    } > "$W/exclude.fifo" 2> /dev/null || true
+    exec sleep 8
+) &
+producer=$!
+SECONDS=0
+rc=0
+BWA_MEM3_PREREAD_HOLD=0 bounded_run 15 "$BWA_MEM3" mem --alt-project keep-alt \
+    --alt-project-exclude-bed "$W/exclude.fifo" "$W/alt$REF" "$W/open.fifo" \
+    > "$W/open.sam" 2> "$W/open.err" || rc=$?
+elapsed=$SECONDS
+kill "$producer" 2> /dev/null || true
+wait "$producer" 2> /dev/null || true
+producer=
+[[ $rc -ne 124 ]] || fail "unfinished open: independent watchdog timed out"
+[[ $rc -eq 1 ]] || fail "unfinished open: exit status $rc, expected 1"
+[[ -f $W/open.fifo && -p $W/open.saved ]] || fail "unfinished open: FIFO was not replaced"
+grep -qxF -- "[E::main_mem] --alt-project-exclude-bed: $W/exclude.fifo line 1: expected tab-delimited CHROM, start, end" \
+    "$W/open.err" || fail "unfinished open: BED validation did not fail"
+[[ ! -s $W/open.sam ]] || fail "unfinished open: unexpected output"
+# Leave startup headroom, but a run that waits for the 8-second writer fails.
+((elapsed < 7)) || fail "unfinished open: waited ${elapsed}s for the FIFO writer"
+ok "unfinished input open is bounded after a pathname replacement"
+
+# Interpose only this process's input read/metadata/clock, never a real mount
+# or the host clock. The interposer holds every read of the BED, a regular
+# file named by INPUT_ERR_FAULT_GATE, until the input's read has written the
+# marker and entered its stall (at most 10 s, then exit 88), so BED validation
+# fails during the stall and each case reaches an unfinished open and a
+# published regular fd. The interposer writes <marker>.gated when it lets a
+# held BED read through; each case requires it, so a gate that never engaged
+# fails the case instead of passing on timing.
+fault_src="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/preread_cleanup_faults.c"
+case "$(uname -s)" in
+    Darwin)
+        fault_flags=(-dynamiclib)
+        fault_lib="$W/cleanup-faults.dylib"
+        fault_env=("DYLD_INSERT_LIBRARIES=$fault_lib")
+        ;;
+    Linux)
+        fault_flags=(-shared -fPIC)
+        fault_lib="$W/cleanup-faults.so"
+        # LD_PRELOAD splits on whitespace; the search path preserves spaces.
+        fault_env=("LD_PRELOAD=cleanup-faults.so" "LD_LIBRARY_PATH=$W${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
+        ;;
+    *)
+        fault_env=()
+        echo "SKIP: cleanup fault interposition requires Darwin or Linux"
+        ;;
+esac
+if [[ ${#fault_env[@]} -gt 0 ]]; then
+    if ! "${CC:-cc}" -std=gnu11 -Wall -Wextra "$fault_src" "${fault_flags[@]}" -o "$fault_lib" \
+        > "$W/fault-compile.log" 2>&1; then
+        cat "$W/fault-compile.log" >&2
+        fail "compile cleanup fault interposer"
+    fi
+    cp "$W/good.fq" "$W/stall.fq" || fail "copy stalled read fixture"
+    # fault_case <fault> <name> [<gate file>] -- run the stalled-read case
+    # with fault <fault>, its work files named $W/<name>.*, and the gate on
+    # <gate file> (default: the case's own BED). Sets the globals marker and
+    # bed (paths), sam and err (its stdout and stderr files), rc and elapsed
+    # (the run's exit status and seconds), bed_diag (1 when stderr has the BED
+    # diagnostic) and fault_ok (1 when the case passes, gate evidence
+    # included).
+    fault_case() {
+        local fault=$1 name=$2
+        marker="$W/$name.marker" bed="$W/$name.bed" sam="$W/$name.sam" err="$W/$name.err"
+        local gate=${3:-$bed}
+        # A work directory reused from a run that made $bed a FIFO would block
+        # the write below; remove it first.
+        rm -f "$marker" "$marker.gated" "$marker.hooked" "$bed"
+        printf 'invalid\n' > "$bed" || fail "write stalled-read BED"
+        SECONDS=0
+        rc=0
+        INPUT_ERR_FAULT_INPUT="$W/stall.fq" INPUT_ERR_FAULT_MARKER="$marker" INPUT_ERR_FAULT_GATE="$gate" \
+            INPUT_ERR_FAULT="$fault" BWA_MEM3_PREREAD_HOLD=0 bounded_run 15 env "${fault_env[@]}" \
+            "$BWA_MEM3" mem --alt-project keep-alt --alt-project-exclude-bed "$bed" \
+            "$W/alt$REF" "$W/stall.fq" > "$sam" 2> "$err" || rc=$?
+        elapsed=$SECONDS
+        bed_diag=0
+        grep -qxF "[E::main_mem] --alt-project-exclude-bed: $bed line 1: expected tab-delimited CHROM, start, end" \
+            "$err" && bed_diag=1
+        fault_ok=0
+        if [[ $rc -eq 1 && -s $marker && -s $marker.gated && ! -s $sam && $bed_diag -eq 1 ]] && ((elapsed < 7)); then
+            fault_ok=1
+        fi
+    }
+    fault_failed=0
+    for fault in stat clock "done"; do
+        fault_case "$fault" "stall-$fault"
+        # The interposer writes <marker>.hooked once its stat is called at
+        # all. Without it this libc's programs call no stat symbol it can
+        # replace (glibc before 2.33 calls __xstat), so the stat stall cannot
+        # engage: report that rather than judge the case.
+        if [[ $fault == stat && ! -e $marker.hooked ]]; then
+            echo "SKIP: cleanup stat fault: this libc's stat cannot be interposed (glibc before 2.33)"
+            continue
+        fi
+        if ((fault_ok)); then
+            ok "cleanup $fault fault: bounded fatal exit after injected reader stall, BED read gated"
+        else
+            echo "FAIL: cleanup $fault fault: exit=$rc elapsed=${elapsed}s (expected exit 1 before 7s, no output, injected stall, gated BED read and BED diagnostic; 88 means the gated BED read never saw the stall)" >&2
+            cat "$err" >&2
+            fault_failed=1
+        fi
+    done
+    [[ $fault_failed -eq 0 ]] || fail "bounded cleanup fault cases"
+    # Negative control: a gate keyed to a file the run never reads leaves the
+    # BED ungated. The run still fails on the BED as usual, but no
+    # <marker>.gated is written, so the evidence check above would fail it.
+    # (Whether the stall marker is written first is a race here, so it is not
+    # checked.)
+    : > "$W/stall-control.decoy"
+    fault_case "done" "stall-control" "$W/stall-control.decoy"
+    if [[ $rc -ne 1 || -s $sam || $bed_diag -ne 1 || -e $marker.gated ]]; then
+        cat "$err" >&2
+        fail "cleanup fault control: exit=$rc (expected exit 1, no output, the BED diagnostic and no gate evidence for a gate on an unread file)"
+    fi
+    ok "cleanup fault control: a mis-keyed gate leaves no gate evidence"
+    # Starting BGZF decode workers queries the input's metadata (fstat),
+    # which can stall on a network mount. The read-ahead publishes the open
+    # before that, so an output that cannot be opened is still reported at
+    # once. fstat_case stalls that fstat for 8 seconds (the interposer's
+    # fstat fault) in a run of <mem args> on the BGZF reads with two decode
+    # workers a file, writing $W/<name>.{err,marker}; it sets rc and elapsed,
+    # and returns 1 (after a SKIP: line) when this libc's programs call no
+    # fstat symbol the interposer can replace (glibc before 2.33), as the
+    # interposer's <marker>.hooked shows.
+    fstat_case() {
+        local name=$1
+        shift
+        rm -f "$W/$name.marker" "$W/$name.marker.hooked"
+        SECONDS=0
+        rc=0
+        INPUT_ERR_FAULT_INPUT="$W/good.bgzf.fq.gz" INPUT_ERR_FAULT_MARKER="$W/$name.marker" \
+            INPUT_ERR_FAULT=fstat BWA_MEM3_BGZF_THREADS=2 bounded_run 20 env "${fault_env[@]}" \
+            "$BWA_MEM3" mem "$@" "$R" "$W/good.bgzf.fq.gz" > /dev/null 2> "$W/$name.err" || rc=$?
+        elapsed=$SECONDS
+        if [[ ! -e $W/$name.marker.hooked ]]; then
+            echo "SKIP: $name: this libc's fstat cannot be interposed (glibc before 2.33)"
+            return 1
+        fi
+    }
+    # The -o error, exit 1, well before the stall ends, after the stall began.
+    if fstat_case fstat-o -o "$W/no/such/dir/fstat.sam"; then
+        if [[ $rc -ne 1 || ! -s $W/fstat-o.marker ]] || ((elapsed >= 6)) \
+            || ! grep -qxF "Error: can't open $W/no/such/dir/fstat.sam output file" "$W/fstat-o.err"; then
+            cat "$W/fstat-o.err" >&2
+            fail "stalled worker set-up: exit=$rc elapsed=${elapsed}s (expected exit 1 with the -o error before 6s, and the fstat stall marker)"
+        fi
+        ok "a stalled BGZF worker set-up does not delay the -o open error"
+    fi
+    # With an output that opens, at -v 4: the run waits for the stalled
+    # set-up before its workers line (which then reports the two workers it
+    # started, not the zero it would read before the set-up), that line comes
+    # after the output is open (after the held settings warning, which is
+    # printed there), and the records are those of a run without the stall.
+    BWA_MEM3_BGZF_THREADS=2 "$BWA_MEM3" mem "$R" "$W/good.bgzf.fq.gz" 2> /dev/null \
+        | grep -v '^@PG' > "$W/fstat-ref.sam" || fail "stalled worker set-up: reference run"
+    if BWA_MEM3_COHORT_SLICES=zz fstat_case fstat-v4 -v 4 -o "$W/fstat-v4.sam"; then
+        if [[ $rc -ne 0 || ! -s $W/fstat-v4.marker ]] || ((elapsed < 8)); then
+            cat "$W/fstat-v4.err" >&2
+            fail "stalled worker set-up, -v 4: exit=$rc elapsed=${elapsed}s (expected exit 0 after the 8-second stall, and the fstat stall marker)"
+        fi
+        in_order "stalled worker set-up, -v 4: the workers line waits for the set-up, after the output opens" \
+            "$W/fstat-v4.err" \
+            "WARNING: BWA_MEM3_COHORT_SLICES='zz' is not an integer in 0..20; ignoring it and using 6" \
+            '[0000] bgzf_threads: 2 decode workers started'
+        grep -v '^@PG' "$W/fstat-v4.sam" | cmp -s - "$W/fstat-ref.sam" \
+            || fail "stalled worker set-up, -v 4: records differ from the run without the stall"
+        ok "stalled worker set-up, -v 4: records match the run without the stall"
+    fi
+fi
 # same_as_legacy <label> <mem args> -- the records of the run just made (in
 # out.sam) are those --legacy-reader (bseq_read_orig, no read-ahead) gives for
 # the same arguments: which reads were paired, not only how many records.
@@ -537,10 +851,10 @@ held_stdin "index load failure" "ERROR! Unable to open the file: $W/noidx.fa.bwt
 # requires the pid to have been written and the process to be gone after the
 # run, "unstarted" requires that it was never started.
 mkdir -p "$W/partial" "$W/trunc"
-cp "$W/phix.fa.bwt.2bit.64" "$W/partial/p.fa.bwt.2bit.64" # the load fails on .ann
-for f in "$W"/phix.fa.*; do cp "$f" "$W/trunc/"; done
-isz=$(wc -c < "$W/phix.fa.bwt.2bit.64")
-head -c $((isz / 2)) "$W/phix.fa.bwt.2bit.64" > "$W/trunc/phix.fa.bwt.2bit.64" # a truncated index file
+cp "$W/$REF.bwt.2bit.64" "$W/partial/p.fa.bwt.2bit.64" # the load fails on .ann
+for f in "$W/$REF".*; do cp "$f" "$W/trunc/"; done
+isz=$(wc -c < "$W/$REF.bwt.2bit.64")
+head -c $((isz / 2)) "$W/$REF.bwt.2bit.64" > "$W/trunc/$REF.bwt.2bit.64" # a truncated index file
 producer_check() {
     local label=$1 want=$2 line=$3
     shift 3
@@ -581,7 +895,7 @@ producer_check "<cmd producer, index load failure" unstarted \
     "ERROR: cannot open $W/partial/p.fa.ann: No such file or directory" "$W/partial/p.fa"
 # A truncated occurrence file is rejected by the load's size check.
 producer_check "<cmd producer, truncated index file" unstarted \
-    "[E::load_index] $W/trunc/phix.fa.bwt.2bit.64 has an invalid size" "$W/trunc/phix.fa"
+    "[E::load_index] $W/trunc/$REF.bwt.2bit.64 has an invalid size" "$W/trunc/$REF"
 # R1 exists but cannot be opened: R2's producer is never started.
 if [[ "$(id -u)" -ne 0 ]]; then
     chmod 000 "$W/unreadable.fq"

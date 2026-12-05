@@ -663,6 +663,52 @@ The Zen 5 timings were taken before PR #588 raised the Zen 5 lockstep widths to
 output identity was re-checked after #588, but the Zen 5 gain was not re-measured
 at 32/32.
 
+## First input slice read after the index load on x86-64
+
+With the default reader and local or stdin inputs, `mem` opens its inputs and
+reads the first slice on a helper thread while the index loads (see
+[`mem` → Read inputs](../cli/mem.md#read-inputs)). The load runs its parallel
+phases on up to 8 workers, and each phase ends with its slowest worker. On an
+x86-64 host that caps the load at 8 workers the helper is a ninth busy thread
+during the first phase at `-t 8` and above: one worker then shares a core, and
+the phase ends 25–100 ms later, more than the 15–20 ms read saves. There the helper still opens the inputs
+during the load, so an input that cannot be opened is still found early, but
+reads the slice only once the load is over, while the pipeline is set up. On
+AMD Zen 3, whose load is capped at 4 workers, and on arm64 the extra thread
+costs the load nothing and the read stays during the load. The slice is the
+same either way, so output is byte-identical; the `-v 4` line
+`first slice read after the index load` (or `during`) says which ran.
+
+Measured on hg38 with plain FASTQ runs of 50k, 200k and 1M read pairs (`-t 16`,
+clang 19, 12 interleaved runs), together with the other input-path changes made
+with it, against the build before all of them: wall time fell 15 / 22 / 26 ms
+on Sapphire Rapids, where reading during the load instead added 25–33 ms, and
+11 / 17 / 50 ms on Zen 4 (both x86-64, AVX-512BW tier). The same build with
+`BWA_MEM3_PREREAD_HOLD=0` isolates the hold: holding was 49 / 35 / 53 ms faster
+than reading during the load on Sapphire Rapids and 27 / 30 / 48 ms faster on
+Zen 4. On Zen 3 (x86-64, AVX2 tier) and Graviton 4 (arm64, NEON tier) holding
+the read cost 27–73 ms on 5M-pair BGZF runs, so the read stays during the load
+there.
+
+The read is also held, on every host, when the index is staged in shared memory
+(`bwa-mem3 shm`, which `mem` then attaches). The attach takes next to no time, so
+reading "during the load" overlaps nothing, and the helper instead competes with
+the pipeline's threads as they start. Before it starts the helper, `mem` checks
+that the index has a complete stage in shared memory (a stage still running or
+interrupted does not count); the `-v 4` line then reads
+`first slice read after the index load (held: index staged in shared memory)`.
+Measured on AMD Zen 3 (c6a.16xlarge, x86-64, AVX2 tier) with a 5M-pair hg38 WGS
+slice as plain gzip paired-end FASTQ at `-t 64` (clang 19), the index attached
+from shared memory: reading during the load was +2.5 ± 1.0% wall time against
+the build before the input-path changes (8 interleaved rounds), and holding the
+read was −0.6% (median of 10 runs). With the index loaded from disk (warm page
+cache) at `-t 64`, and attached from shared memory at `-t 16`, holding the read
+changed wall time by less than the run-to-run spread (−0.4% and −0.3%).
+
+| Variable | Effect |
+|---|---|
+| `BWA_MEM3_PREREAD_HOLD=0\|1` | `1` makes the first-slice read-ahead read once the index load is over (the inputs are still opened during the load); `0` reads during the load. The default is `1` when the index is staged in shared memory (any host) and on an x86-64 host whose index load is capped at 8 workers (all but AMD Zen 3), and `0` otherwise (AMD Zen 3 and arm64 with a disk load). Any other non-empty value is reported on stderr (`WARNING: BWA_MEM3_PREREAD_HOLD='…' is not 0 or 1; ignoring it and using N`) and the default applies. The default keys on the host's cap, not on the workers a run's `-t` or `BWA3_LOAD_THREADS` leaves the load (measured at `-t 16`, where the two agree). Not read when the read-ahead does not run (`--legacy-reader`, `--profile`, `--huge-pages`, a `<cmd` or URL input). Output is the same either way; `test/regression/input_error_reporting.sh` checks the `-v 4` line for the mode, and `test/shm_round_trip_test.sh` checks it with a staged index. |
+
 ## Reads held two bits a base
 
 `mem` keeps more than one batch of reads in memory at once: the batch being

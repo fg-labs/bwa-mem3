@@ -40,6 +40,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <getopt.h>
 #include <cmath>      /* std::isfinite: reject non-finite -I insert-size values */
 #include <sys/stat.h> /* stat(): the pre-load input existence check */
+#include <time.h>     /* monotonic deadline and relative sleep on early-error cleanup */
 #include <memory>     /* std::unique_ptr: the --alt-project table */
 #include <errno.h>    /* errno/ERANGE: strtoll validation of the INT options */
 #include <unistd.h>   /* access(): --compat's "you passed a file" diagnostic */
@@ -943,7 +944,12 @@ static int preread_eligible(const mem_inputs_t *in)
 
 /* First-slice prefetch. main_mem fixes task_size and the cohort-slice settings
  * before it loads the index, then opens the inputs and runs the first read
- * step on a helper thread (preread_main) while the index loads. After the load
+ * step on a helper thread (preread_main) while the index loads. Where that
+ * read would slow the load or overlap nothing (preread_hold_default: by default
+ * an x86-64 host that caps the load at 8 workers, and any host whose index is
+ * staged in shared memory), the thread still opens the inputs during the load
+ * but holds the read until main_mem says the load is over (preread_go), so the
+ * read overlaps the pipeline's set-up instead. After the load
  * it waits only for the open (preread_wait_open), where it used to open the
  * inputs itself, and the pipeline adopts the thread as its worker 0
  * (preread_adopt), so the output checks, the header and the pipeline's set-up
@@ -996,6 +1002,13 @@ typedef struct {
     void       *(*adopt_fn)(void *);
     void         *adopt_arg;
     int           release;
+    /* The read waits for the index load (preread_hold): the thread opens the
+     * inputs at once, then reads only when main_mem says the load is over
+     * (preread_go, `go`, g_preread_mu), so the read overlaps the pipeline's
+     * set-up and not the load. A release that comes first skips the read. */
+    int           hold;
+    int           hold_shm; /* the default held it: the index is staged in shm */
+    int           go;
 } preread_t;
 
 /* ---- Reads held two bits a base (read_pack.h) ------------------------------
@@ -1530,7 +1543,14 @@ static void *preread_main(void *arg)
     pr->workers = 1;
     pthread_cond_broadcast(&g_preread_cv);
     pthread_mutex_unlock(&g_preread_mu);
-    if (pr->in->err == MEM_IN_OK) {
+    int read_now = (pr->in->err == MEM_IN_OK);
+    if (read_now && pr->hold) {
+        pthread_mutex_lock(&g_preread_mu);
+        while (!pr->go && !pr->release) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
+        read_now = pr->go;
+        pthread_mutex_unlock(&g_preread_mu);
+    }
+    if (read_now) {
         bseq_diag_install(&pr->diag);
         pr->ret = kt_read_step(pr->in->aux, pr);
         bseq_diag_install(NULL);
@@ -1544,6 +1564,88 @@ static void *preread_main(void *arg)
     void *fn_arg = pr->adopt_arg;
     pthread_mutex_unlock(&g_preread_mu);
     return fn != NULL ? fn(fn_arg) : NULL;
+}
+
+/* Whether the first-slice read waits for the index load to finish.
+ *
+ * The load's parallel phases run one worker per chunk (index_load_threads, 8
+ * by default) and each phase ends with its slowest worker. On an x86-64 host
+ * a ninth busy thread during the first phase leaves one worker sharing a
+ * core (an SMT sibling) long after the 15-20 ms read is over, so that phase
+ * ends 25-100 ms later, more than the read saves. There the thread opens the
+ * inputs during the load and reads once the load is over, while main_mem
+ * sets the pipeline up (which takes about as long as the read). Elsewhere,
+ * and on an x86-64 host whose load is capped below 8 workers (AMD Zen 3: 4),
+ * the read runs during the load: the extra thread costs the load nothing
+ * there, and holding a slow first read (BGZF) back would only delay it.
+ * The rule keys on the host's cap (index_load_threads_host_cap), not on the
+ * workers a run's -t or BWA3_LOAD_THREADS leaves the load: it was measured at
+ * -t 16, where the two agree. On every host the read is also held when the
+ * index is staged in shared memory (`bwa-mem3 shm`, which load_index then
+ * attaches): the attach takes next to no time, so a read "during the load"
+ * overlaps nothing and only competes with the pipeline's threads as they
+ * start (AMD Zen 3, hg38 paired gzip, -t 64: +2.5% wall against the build
+ * without the read-ahead when read during the load, -0.6% when held). That
+ * was measured on Zen 3 only; it applies on every CPU because the attach is
+ * near-instant everywhere, so there is no load for the read to overlap.
+ * BWA_MEM3_PREREAD_HOLD=0|1 overrides the default; any other non-empty value
+ * is reported on stderr and the default kept. The slice is the same either
+ * way. preread_hold_resolve is the pure rule (declared in fastmap.h for its
+ * unit test); preread_hold_default applies it to this build, host and index
+ * and reports a bad value. */
+int preread_hold_resolve(int is_x86_64, int load_cap, int shm_staged, const char *env, int *bad,
+                         int *shm_reason)
+{
+    const int dflt = shm_staged || (is_x86_64 && load_cap >= 8);
+    const int pin = bwa3_env_pin01_parse(env);
+    if (bad != NULL) *bad = (pin == -2);
+    /* The default decides, and the staged index alone makes it hold (the
+     * x86-64 cap may agree). */
+    if (shm_reason != NULL) *shm_reason = pin < 0 && shm_staged;
+    return pin >= 0 ? pin : dflt;
+}
+
+static int preread_hold_default(const char *idx_prefix, int *hold_shm)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    const int is_x86_64 = 1;
+#else
+    const int is_x86_64 = 0;
+#endif
+    /* The host's load cap is looked up only where it decides the default.
+     * main_mem calls this on its own thread before the prefetch thread starts,
+     * so the warning is printed once, before the index load. */
+    const int load_cap = is_x86_64 ? index_load_threads_host_cap() : 0;
+    /* load_index attaches a staged index only once the prefetch thread runs,
+     * so ask the shm registry now whether the index's stage is complete
+     * (bwa_shm_test_complete, the check `bwa-mem3 shm` makes for an index
+     * already staged: a registry entry for its basename whose segment header
+     * is complete; it maps only the header and the seed jump table's tag, and
+     * for a 1 GB stage attaches and detaches its segment, touching no page). A
+     * stage still in progress, interrupted or unusable does not count, as the
+     * attach would not take it. A complete stage the attach still declines (a
+     * seed-only `shm --meth` stage for a run that needs the packed reference,
+     * say) loads from disk with the read held, as BWA_MEM3_PREREAD_HOLD=1
+     * would. */
+    const int shm_staged = bwa_shm_test_complete(idx_prefix) == 1;
+    const char *e = getenv("BWA_MEM3_PREREAD_HOLD");
+    int bad = 0;
+    const int hold = preread_hold_resolve(is_x86_64, load_cap, shm_staged, e, &bad, hold_shm);
+    /* A bad value keeps the default, which is then `hold`. */
+    if (bad)
+        fprintf(stderr, "WARNING: BWA_MEM3_PREREAD_HOLD='%s' is not 0 or 1; ignoring it and using %d\n",
+                e, hold);
+    return hold;
+}
+
+/* The index load is over: a held first-slice read starts now. */
+static void preread_go(void)
+{
+    if (!g_preread.started) return;
+    pthread_mutex_lock(&g_preread_mu);
+    g_preread.go = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
 }
 
 /* Wait until the prefetch thread has opened the inputs (in->err is final). An
@@ -1620,9 +1722,13 @@ static int preread_adopt(void *(*fn)(void *), void *arg, pthread_t *tid)
 static ktp_data_t *preread_take(ktp_aux_t *aux)
 {
     /* -v 4 only, like cohort_reserve: lets a test tell that the read-ahead
-     * ran, which the output and the default stderr never show. */
+     * ran, which the output and the default stderr never show, and whether
+     * the read waited for the index load (preread_hold_default), and whether
+     * the default held it because the index is staged in shared memory. */
     if (bwa_verbose >= 4)
-        fprintf(stderr, "[0000] first slice read during the index load\n");
+        fprintf(stderr, "[0000] first slice read %s the index load%s\n",
+                g_preread.hold ? "after" : "during",
+                g_preread.hold_shm ? " (held: index staged in shared memory)" : "");
     bseq_diag_replay(&g_preread.diag);
     ktp_data_t *ret = g_preread.ret;
     if (g_preread.memo) {
@@ -1637,17 +1743,40 @@ static ktp_data_t *preread_take(ktp_aux_t *aux)
 /* Drop the prefetch on an early error return in main_mem: join the thread
  * and free the item it read, which will never reach the pipeline. A partial
  * slice leaves its arena with the cohort (aux->cohort_arena); a
- * cohort-completing one carries it. If the read is still waiting for input
- * (a slow or endless stdin or FIFO), the thread cannot be stopped, and it
- * still uses the readers, aux and opt, so exit here with the status the
- * caller would return (1). The caller has printed its error, and nothing was
+ * cohort-completing one carries it. Give both the open and read one shared
+ * monotonic deadline: even a regular file's read or metadata can stall on a
+ * network mount, so cleanup never probes the filesystem or waits indefinitely.
+ * On timeout the helper still uses the readers, aux and opt, so exit with the
+ * status the caller would return (1). The caller has printed its error, and nothing was
  * written to the output. _exit, not exit(): exit() would run atexit
  * handlers and static destructors against the live thread (see
  * pread_chunk_fail). */
 static void preread_discard(void)
 {
     if (g_preread.started) {
+        struct timespec deadline;
+        const int clock_ok = clock_gettime(CLOCK_MONOTONIC, &deadline) == 0;
+        if (clock_ok) ++deadline.tv_sec;
         pthread_mutex_lock(&g_preread_mu);
+        if (g_preread.hold && !g_preread.go) {
+            /* A held helper skips its read even if its open has not ended yet. */
+            g_preread.release = 1;
+            pthread_cond_broadcast(&g_preread_cv);
+        }
+        while (!g_preread.done && clock_ok) {
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec > deadline.tv_sec ||
+                (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) break;
+            /* Error-path only. Relative sleeps avoid platform-specific condvar
+             * clocks (Darwin lacks pthread_condattr_setclock) and wall-clock
+             * jumps. Broadcasts cannot reset the single absolute deadline. */
+            const struct timespec pause = {0, 1000000};
+            pthread_mutex_unlock(&g_preread_mu);
+            const int wait_ret = nanosleep(&pause, NULL);
+            const int wait_errno = errno;
+            pthread_mutex_lock(&g_preread_mu);
+            if (wait_ret != 0 && wait_errno != EINTR) break;
+        }
         const int done = g_preread.done;
         pthread_mutex_unlock(&g_preread_mu);
         if (!done) {
@@ -1658,6 +1787,9 @@ static void preread_discard(void)
         preread_join();
     }
     ktp_data_t *d = g_preread.pending ? g_preread.ret : NULL;
+    /* -v 4 only: lets a test tell that the slice was dropped here, by the
+     * teardown that frees it, and not left to an _exit. */
+    if (d != NULL && bwa_verbose >= 4) fprintf(stderr, "[0000] first slice dropped after its read\n");
     if (d != NULL) {
         ktp_aux_t *aux = g_preread.in->aux;
         for (int i = 0; i < d->n_seqs; ++i) release_read_record(&d->seqs[i]);
@@ -5021,6 +5153,7 @@ int main_mem(int argc, char *argv[])
         if (want_preread) {
             memset(&g_preread, 0, sizeof(g_preread));
             g_preread.in = &in;
+            g_preread.hold = preread_hold_default(ref_prefix, &g_preread.hold_shm);
             g_preread.started = (pthread_create(&g_preread.tid, NULL, preread_main, &g_preread) == 0);
         }
     }
@@ -5072,6 +5205,7 @@ int main_mem(int argc, char *argv[])
     aux.fmi->load_index(/*load_pac=*/!opt->meth_mode, /*n_threads=*/opt->n_threads,
                         /*build_seed_jump=*/true,
                         want_huge_pages ? BWAMEM_HUGETLB_ON : BWAMEM_HUGETLB_OFF);
+    preread_go();   /* a first-slice read held for the load starts here */
     aux.shm_base = aux.fmi->shm_attached_base();
     /* Report the LOADED sample rate, not the compile-time SA_COMPX default:
      * a `bwa-mem3 index -u INT`-built index (or one attached from shm) can

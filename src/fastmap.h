@@ -202,6 +202,21 @@ int kopen_is_local_path(const char *fn);   /* 0 for "-", `<cmd`, http://, ftp://
 int kclose(void *a);
 int main_mem(int argc, char *argv[]);
 
+// Whether mem's first-slice read-ahead waits for the index load to finish
+// before it reads: BWA_MEM3_PREREAD_HOLD's value `env` when it is exactly "0"
+// or "1"; otherwise the default, which holds when the index is staged in
+// shared memory (`shm_staged`: a complete stage, on any host) or on an x86-64
+// build whose host caps the index load at 8 or more workers (`load_cap`,
+// index_load_threads_host_cap, whatever -t is), and reads during the load
+// everywhere else. NULL or "" takes the default silently; any other value
+// takes it with *bad set (when `bad` is not NULL) so the caller can report it.
+// *shm_reason (when not NULL) is set to 1 when the default decided and the
+// staged index made it hold (the -v 4 line names that reason), else 0.
+// Pure, so it is unit-testable on any host. Internal: exposed for unit tests
+// (test/unit/test_preread_hold.cpp), not part of the libbwa API.
+int preread_hold_resolve(int is_x86_64, int load_cap, int shm_staged, const char *env, int *bad,
+                         int *shm_reason);
+
 // Allocate all per-worker scratch buffers (chaining arrays, BSW buffers, BWT
 // scratch) on `w`, sized for `nreads` and `nthreads`. Exposed so that
 // consumers of libbwa.a that build their own worker_t (e.g. language

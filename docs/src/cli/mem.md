@@ -62,7 +62,18 @@ opened (for example, no read permission) is still reported after the load.
 
 With the default reader, when every input is a local file or `-` (stdin), the
 inputs are opened and the first slice of reads is parsed on a separate thread
-while the index loads, so that work no longer waits for the load. This
+while the index loads, so that work no longer waits for the load. On an x86-64
+host that caps the index load at 8 workers (all but AMD Zen 3; the cap holds
+whatever `-t` is) a ninth busy thread slows the load by more than the read
+saves, so there the thread opens the inputs during the load but reads the first
+slice once the load is over, while the pipeline is set up. On every host it
+does the same when the index is staged in shared memory (`bwa-mem3 shm`): the
+attach takes next to no time, so there is no load for the read to overlap.
+`BWA_MEM3_PREREAD_HOLD=1` holds the read until the load is over on any host,
+and `0` reads during the load; any other non-empty value is reported on stderr
+(`WARNING: BWA_MEM3_PREREAD_HOLD='…' is not 0 or 1; ignoring it and using N`)
+and the default kept. Output is the same either way (see
+[Performance](../whats-different/performance.md#first-input-slice-read-after-the-index-load-on-x86-64)). This
 read-ahead is not used with `--legacy-reader`, `--profile` or `--huge-pages`,
 when an input is a `<cmd` producer or a URL, or if the thread cannot be
 started; the inputs are then opened after the load, as in bwa-mem2. Alignment
@@ -70,9 +81,12 @@ output is unchanged. Warnings and errors from reading the first slice (a
 malformed record, mates with different read counts) are printed at the same
 point as before, with the same exit status. With the read-ahead:
 
-- A local input is opened when the load starts, and stdin or a FIFO may be read
-  up to one slice, even if the load then fails.
-- The first slice is held in memory while the index loads: about 16 Mbases
+- A local input is opened when the load starts, and the first bytes of stdin
+  or a FIFO are read then to detect the format. When the read is not held for
+  the load, stdin or a FIFO may be read up to one slice, even if the load then
+  fails.
+- When it is read during the load, the first slice is held in memory while the
+  index loads: about 16 Mbases
   by default (`--cohort-ramp-first`; a slice ends at the first record boundary
   at or past that request), or a whole batch when cohort slicing is off (`-p`,
   `--cohort-slices 0`).
