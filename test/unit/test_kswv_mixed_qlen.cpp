@@ -467,9 +467,9 @@ TEST_CASE("kswv::getScores8 matches scalar on mixed-length --meth batches"
 
 // The NEON and AVX2 u8 kernels score every --meth 5-code matrix through the
 // additive code (kswv_freed_add_code: one add and one lookup per cell, no
-// freed-cell blend), so the --meth cases above run that body there; the
-// AVX-512BW u8 kernel does where BWA3_RESCUE_ADDC512 says so (the next case runs
-// it both ways). A freed cell no --meth mode makes (ref T x read C) has no
+// freed-cell blend) unless BWA3_RESCUE_ADDC=0, so the --meth cases above run that
+// body there; the AVX-512BW u8 kernel does where BWA3_RESCUE_ADDC512 says so (the
+// cases below run each switch both ways). A freed cell no --meth mode makes (ref T x read C) has no
 // additive code; it keeps the blend, and must still match scalar.
 TEST_CASE("kswv: --meth matrices take the additive-code u8 body; others keep the blend"
           * doctest::test_suite("unit/kswv")) {
@@ -504,6 +504,81 @@ TEST_CASE("kswv: --meth matrices take the additive-code u8 body; others keep the
         auto pairs = mixed_len_batch(rng, 129, 143, 151);
         compare_batch(seed, pairs, mat, mat.data(), false, 151);
     }
+}
+
+// BWA3_RESCUE_ADDC=0 sends a --meth matrix through the xor lookup and the
+// freed-cell blend in the NEON and AVX2 u8 kernels (the identity scripts'
+// reference leg runs that body), so run both bodies on every tier with a batched
+// kernel; at the AVX-512BW tier the switch reaches the small calls the AVX2
+// kernel takes (KswvSmallNarrow), and BWA3_RESCUE_ADDC512 is set with it so both
+// kernels run each body. Its batches carry N in the reference and the read
+// (3 % of bases), which reach the code's reference-N row and read-N slots that
+// N-free batches never touch, at match 1 and 2 (at 2 on mates of at most 100 bp,
+// whose best score stays in u8 range, as production's u8 gate requires). The
+// additive code is checked against scalar (every field, both phases,
+// compare_batch); the blend must then return the same records field for field.
+TEST_CASE("kswv --meth u8: BWA3_RESCUE_ADDC off and on match scalar, with N and at -A 2"
+          * doctest::test_suite("unit/kswv")) {
+    if (!batched_kswv_available()) {
+        MESSAGE("no batched kswv kernel on this tier; skipping");
+        return;
+    }
+    // ADDC reaches the NEON and AVX2 u8 kernels, ADDC512 the AVX-512BW one, so the
+    // two settings run both bodies of every kernel a tier has.
+    const std::pair<const char *, const char *> settings[] = {{"1", "1"}, {"0", "0"}};
+    struct Shape { int n, len_a, len_b, a, n_pct; };
+    // N-bearing batches only: a pair's other bases still run every non-N slot, and
+    // the N-free mixed-length --meth cases above already run the default body.
+    // The 7-pair batch is a small call (KswvSmallNarrow at the AVX-512BW tier).
+    const Shape shapes[] = {{129, 143, 151, 1, 3}, {7, 75, 151, 1, 3}, {129, 60, 100, 2, 3}};
+    const int modes[] = {MEM_METH_SCORING_GENOMIC, MEM_METH_SCORING_NEUTRAL,
+                         MEM_METH_SCORING_COLLAPSED};
+    const uint64_t seed = 1;
+    int n_batches = 0, n_pairs_with_n = 0;
+    for (int scoring : modes)
+        for (bool ot : {true, false})
+            for (const Shape &sh : shapes) {
+                const bwa_tests::ScoringMatrix mat = meth_matrix(scoring, ot, sh.a, 4 * sh.a);
+                if (!freed_kernel_available(mat)) {
+                    MESSAGE("tier has no freed-cell kswv kernel (needsScalar); skipping");
+                    return;
+                }
+                std::mt19937 rng(static_cast<unsigned>(seed * 131 + sh.len_a));
+                auto pairs = mixed_len_batch(rng, sh.n, sh.len_a, sh.len_b);
+                std::uniform_int_distribution<int> pct(0, 99);
+                for (auto &p : pairs) {
+                    convert_query_bisulfite(rng, p, ot);
+                    bool any = false;
+                    for (auto &b : p.qry) if (pct(rng) < sh.n_pct) { b = 4; any = true; }
+                    for (auto &b : p.ref) if (pct(rng) < sh.n_pct) { b = 4; any = true; }
+                    n_pairs_with_n += any;
+                }
+                CAPTURE(scoring); CAPTURE(ot); CAPTURE(sh.n); CAPTURE(sh.len_a); CAPTURE(sh.a);
+                const int max_qlen = sh.len_a > sh.len_b ? sh.len_a : sh.len_b;
+                std::vector<kswr_t> first;
+                for (const auto &st : settings) {
+                    ScopedEnv ac("BWA3_RESCUE_ADDC", st.first);
+                    ScopedEnv ac5("BWA3_RESCUE_ADDC512", st.second);
+                    CAPTURE(st.first);
+                    if (first.empty()) {
+                        compare_batch(seed, pairs, mat, mat.data(), false, max_qlen);
+                        first = run_freed_config(pairs, mat, false, max_qlen);
+                        continue;
+                    }
+                    const std::vector<kswr_t> got = run_freed_config(pairs, mat, false, max_qlen);
+                    REQUIRE(got.size() == first.size());
+                    for (size_t i = 0; i < got.size(); i++) {
+                        if (bwa_tests::kswr_all_fields_eq(first[i], got[i])) continue;
+                        CAPTURE(i);
+                        CHECK(bwa_tests::kswr_all_fields_eq(first[i], got[i]));
+                    }
+                }
+                ++n_batches;
+            }
+    // The N batches must actually carry N (else the N slots would go unexercised).
+    CHECK(n_pairs_with_n > 0);
+    MESSAGE("BWA3_RESCUE_ADDC / ADDC512 at 1 and at 0 x " << n_batches
+            << " batches; pairs with N: " << n_pairs_with_n);
 }
 
 // The AVX-512BW u8 kernel takes the additive code only where BWA3_RESCUE_ADDC512

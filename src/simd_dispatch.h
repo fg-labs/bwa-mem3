@@ -245,7 +245,8 @@ int bwa3_kswv_avx2_rowpair_host_default(void);
  * (BWA3_RESCUE_ADDC512; kswv_freed_add_code) is a measured win on AMD Zen 4 and a
  * loss on Intel Sapphire Rapids (figures with BWA3_RESCUE_ADDC512 in performance.md),
  * so it defaults on for AMD only. Output is
- * identical either way; only the time differs. NEON and AVX2 always use it. */
+ * identical either way; only the time differs. NEON and AVX2 use it unless
+ * BWA3_RESCUE_ADDC=0. */
 
 /* The host default: nonzero iff the vendor is AMD. Pure, so it is unit-testable. */
 int bwa3_kswv_avx512_addc_default(int is_amd);

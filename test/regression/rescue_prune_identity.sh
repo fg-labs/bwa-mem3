@@ -345,6 +345,9 @@ if simd_detect_tier "$BIN" 2> simd_tier.err; then host_tier="$SIMD_HOST_TIER"; f
 # fixture), so each forced-tier leg below also runs with BWA3_RESCUE_ROWPAIR=1,
 # which reaches it on every x86 host. BWA3_RESCUE_KSWV_NARROW=0 keeps every call
 # of the AVX-512BW tier on the AVX-512BW kernel (KswvSmallNarrow off).
+# BWA3_RESCUE_ADDC=0 and BWA3_RESCUE_ADDC512=0 score --meth matrices with the
+# xor lookup and the freed-cell blend in every u8 kernel instead of the additive
+# code (kswv_freed_add_code), so the --meth legs compare the code end to end.
 # BWA3_RESCUE_PADCOLS reaches only the u8 FScan bodies with USQADD on (NEON, and
 # the AVX2 and AVX-512BW signed-domain bodies), which the reference does not run,
 # so there the default legs compare any all-pad columns the fixture's lane groups
@@ -354,7 +357,8 @@ if simd_detect_tier "$BIN" 2> simd_tier.err; then host_tier="$SIMD_HOST_TIER"; f
 REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RESCUE_SKIP_REUSE=0
     BWA3_RESCUE_POST_RB_INDEX=0 BWA3_RESCUE_REPEAT=0 BWA3_RESCUE_FSCAN=0 BWA3_RESCUE_USQADD=0 BWA3_RESCUE_ROWPAIR=0
     BWA3_RESCUE_LAZYQE=0 BWA3_RESCUE_SCORE2_BITS=0 BWA3_RESCUE_PADCOLS=0
-    BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0)
+    BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0
+    BWA3_RESCUE_ADDC=0 BWA3_RESCUE_ADDC512=0)
 
 # x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86, which aarch64 ignores) admits converted copies
 # only by default, and nothing on AMD Zen 5 at the AVX-512BW tier. Every leg below runs with it at

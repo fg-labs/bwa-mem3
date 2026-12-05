@@ -714,8 +714,8 @@ private:
 	 * byte r (0-4) is recoded once per row to addc_row[r] (0-7); a cell then
 	 * scores addc_tbl[addc_row[r] + s2] for every query byte s2 the wrapper
 	 * writes (0-3, AMBQ = 8), which equals the XOR table plus the freed-cell
-	 * override. The NEON and AVX2 u8 kernels use it, and the AVX-512BW u8
-	 * kernel where BWA3_RESCUE_ADDC512 says so (by default on AMD only; see
+	 * override. The NEON and AVX2 u8 kernels use it unless BWA3_RESCUE_ADDC=0,
+	 * and the AVX-512BW u8 kernel where BWA3_RESCUE_ADDC512 says so (by default on AMD only; see
 	 * kswv512_u8). addc false: no code exists and the kernel keeps the blend.
 	 * After cpg, so every earlier member keeps its offset. */
 	bool addc = false;

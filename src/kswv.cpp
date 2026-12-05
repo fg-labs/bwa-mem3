@@ -863,12 +863,22 @@ static bool rescue_rowpair_avx2_enabled()
     });
     return on;
 }
+/* BWA3_RESCUE_ADDC (default ON): whether the NEON and AVX2 u8 kernels (kswv_u8 dispatch and
+ * kswv256_u8, so at the AVX-512BW tier also the small calls KswvSmallNarrow sends to the AVX2
+ * kernel) score a --meth matrix through the additive code (kswv_freed_add_code) instead of the
+ * xor lookup plus the freed-cell compare and blend. 0 keeps the blend: the identity scripts'
+ * reference leg sets it, so their --meth legs compare the code against the blend end to end.
+ * Read on every call, as the other toggles are, so a test can flip it. */
+__attribute__((unused))   // read by the NEON and AVX2 u8 kernels only
+static bool rescue_addc_enabled() { return rescue_env_on("BWA3_RESCUE_ADDC"); }
 /* BWA3_RESCUE_ADDC512: whether the AVX-512BW u8 kernel scores a --meth matrix through the
  * additive code (kswv512_u8; kswv_freed_add_code) instead of the xor lookup plus the freed-cell
- * compare and blend. Set, it decides (1 on, 0 off, on any host); unset, the host default, on for
+ * compare and blend. Set to 1 or 0, it decides, on any host (another value is reported and the
+ * host default kept); unset, the host default, on for
  * AMD only (bwa3_kswv_avx512_addc_host_default; clang 19.1.7, --meth pairs at -t 16, CPU: Zen 4
  * -2.3% on chr21 EM-seq and -2.9% on a 5M-pair EM-seq hg38 slice, Sapphire Rapids +2.3% and +0.9%;
- * see BWA3_RESCUE_ADDC512 in performance.md). The NEON and AVX2 u8 kernels always use the code. Read on every call, as
+ * see BWA3_RESCUE_ADDC512 in performance.md). The NEON and AVX2 u8 kernels read
+ * BWA3_RESCUE_ADDC instead (rescue_addc_enabled). Read on every call, as
  * rescue_rowpair_avx2_enabled is, so a test can flip it; the choice and its source are logged
  * once at -v 3. */
 #if defined(__AVX512BW__)
@@ -1220,7 +1230,7 @@ int kswv::kswv_neon_u8(uint8_t seq1SoA[],
     }
     /* AddC: one add and one lookup per cell instead of the XOR lookup plus
      * the freed-cell compare and blend (see kswv_freed_add_code). */
-    if (has_freed && addc) {
+    if (has_freed && addc && rescue_addc_enabled()) {
         if (usq)  return KSWV_U8_DISPATCH_FS(true, false, true, true);
         else      return KSWV_U8_DISPATCH_FS(true, false, true, false);
     }
@@ -3502,7 +3512,7 @@ int kswv::kswv256_u8(uint8_t seq1SoA[],
              : KSWV256_U8_DISPATCH(true, true, false, false, false, false);
     /* AddC: one add and one lookup per cell instead of the xor lookup plus the
      * freed-cell compare and blend (see kswv_freed_add_code). */
-    if (has_freed && addc)
+    if (has_freed && addc && rescue_addc_enabled())
         return sgn ? KSWV256_U8_DISPATCH_FS(true, false, true, true)
              : fscan ? KSWV256_U8_DISPATCH_FS(true, false, true, false)
              : KSWV256_U8_DISPATCH(true, false, true, false, false, false);

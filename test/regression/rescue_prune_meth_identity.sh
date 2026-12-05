@@ -296,7 +296,8 @@ if simd_detect_tier "$BIN" 2> simd_tier.err; then host_tier="$SIMD_HOST_TIER"; f
 REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RESCUE_SKIP_REUSE=0
     BWA3_RESCUE_POST_RB_INDEX=0 BWA3_RESCUE_REPEAT=0 BWA3_RESCUE_FSCAN=0 BWA3_RESCUE_USQADD=0 BWA3_RESCUE_ROWPAIR=0
     BWA3_RESCUE_LAZYQE=0 BWA3_RESCUE_SCORE2_BITS=0 BWA3_RESCUE_PADCOLS=0
-    BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0)
+    BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0
+    BWA3_RESCUE_ADDC=0 BWA3_RESCUE_ADDC512=0)
 
 # x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86, which aarch64 ignores) admits converted copies
 # only by default, and nothing on AMD Zen 5 at the AVX-512BW tier. Every leg below runs with it at
@@ -592,6 +593,19 @@ if [ "$host_tier" = avx512bw ] && [ "$has_simd" = 1 ]; then
     [ "$g_off" -eq 0 ] || fail "BWA3_RESCUE_BAND_512=0 still ran $g_off 64-lane band groups"
     [ "$g_on" -gt 0 ] || fail "BWA3_RESCUE_BAND_512=100000000 ran no 64-lane band group"
     note="$note; 64-lane band groups at BWA3_RESCUE_BAND_512=100000000: $g_on"
+fi
+
+# --- The AVX-512BW u8 additive --meth code (BWA3_RESCUE_ADDC512) ----------------------
+# Its default is per CPU (on for AMD, off for Intel), so the reference (ADDC512=0) and the default
+# legs leave one setting unexercised end to end on any one host: run both, against the reference.
+if [ "$host_tier" = avx512bw ]; then
+    for v in 0 1; do
+        run "em.addc512_$v" em 4 --meth -- BWA3_RESCUE_ADDC512="$v"
+        same em.full "em.addc512_$v"
+        run "tp.addc512_$v" tp 4 --meth=taps -- BWA3_RESCUE_ADDC512="$v"
+        same tp.full "tp.addc512_$v"
+    done
+    note="$note; BWA3_RESCUE_ADDC512 0 and 1"
 fi
 
 if [ "$has_simd" = 0 ]; then
