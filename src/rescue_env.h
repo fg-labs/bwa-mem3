@@ -1,8 +1,10 @@
 /* Shared readers for the BWA3_RESCUE_* knobs (kswv.cpp, rescue_prune.h, rescue_band.h), also used
  * for other env knobs (the staged extension's BWA3_EXT_STAGED / BWA3_EXT_WAVES /
- * BWA3_EXT_WIDE_MINLEN / BWA3_P3_FORCE_FALLBACK in bwamem.cpp; bwa3_env_pin01_parse, at the end,
- * for the 0/1 pins in lockstep_width.cpp and simd_dispatch.cpp). Only BWA3_RESCUE_* names belong
- * in the lint-checked knob list below.
+ * BWA3_EXT_WIDE_MINLEN / BWA3_P3_FORCE_FALLBACK, the probe rung's BWA3_PROBE_RUNG_MIN_GROUPS /
+ * BWA3_PROBE_RUNG_LANE_BAND / BWA3_BSW16_PROBE_MAXLEN in bwamem.cpp; bwa3_env_pin01_parse, at
+ * the end, for the 0/1 pins in lockstep_width.cpp and simd_dispatch.cpp; bwa3_env_int_strict for the
+ * work-item pooling knobs, which are fatal on a bad value). Only BWA3_RESCUE_* names belong in the
+ * lint-checked knob list below.
  *
  * rescue_env_int: an integer tuning knob, read once per process into a function-local static by
  * its caller. It must be a non-negative decimal integer. An unset or empty knob silently takes the
@@ -97,6 +99,10 @@
  *                                   as pass 0)
  * BWA3_RESCUE_BAND_METH       1     --meth banding (both passes, the group's matrix): 1 except on top
  *                                   of converted-copy pruning (EM-seq), 0 never, 2 or more always
+ * BWA3_RESCUE_ROUND_JOBS     256   a paired-end SAM item's mate rescue runs in rounds of whole
+ *                                   blocks; a round closes once it holds this many jobs (0: one
+ *                                   round per item)
+ * BWA3_RESCUE_ROUND_STATS     0     1 prints the rescue-round counters at exit
  * rescue-knobs:end */
 #ifndef BWA_MEM3_RESCUE_ENV_H
 #define BWA_MEM3_RESCUE_ENV_H
@@ -132,6 +138,26 @@ static inline bool rescue_env_opt_in(const char *name)
 {
     const char *e = getenv(name);
     return e && e[0] == '1';
+}
+
+/* A work-item pooling knob (BWA3_XBATCH_SAM / BWA3_XBATCH_EXT and BWA3_EXT_ROUND_SEEDS in bwamem.cpp,
+ * BWA3_BATCH_PURGE in fastmap.cpp), where a bad value is an error rather than a fallback: `e` is the
+ * knob's value (getenv). Unset or empty gives `dflt`; otherwise the whole value must be a decimal
+ * integer in [lo, hi] with a digit first (no sign or whitespace) and no overflow, else *bad is set
+ * and `dflt` returned (the caller reports the value and exits). */
+static inline long long bwa3_env_int_strict(const char *e, long long lo, long long hi, long long dflt,
+                                            bool *bad)
+{
+    *bad = false;
+    if (e == NULL || *e == '\0') return dflt;
+    char *end = NULL;
+    errno = 0;
+    const long long x = (e[0] >= '0' && e[0] <= '9') ? strtoll(e, &end, 10) : -1;
+    if (end == NULL || *end != '\0' || errno == ERANGE || x < lo || x > hi) {
+        *bad = true;
+        return dflt;
+    }
+    return x;
 }
 
 /* A 0/1 pin of a per-host default: -1 for unset or empty (take the default), 0 or 1 for exactly

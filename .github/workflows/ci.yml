@@ -866,6 +866,30 @@ jobs:
           STAGED_EXT_WORK_DIR=/tmp/staged-ext-bytes \
           bash test/regression/staged_ext_byte_identity.sh
 
+      - name: band_cert regression at 16 lanes (every small-bucket floor leg reached)
+        # band_cert_identity.sh also runs in canonical-regressions, on x86, where the
+        # fixture's buckets cannot reach every small-bucket floor leg at 32 or 64 lanes
+        # (those legs report SKIP: there). At NEON's 16 lanes they all apply.
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          BWA_MEM3=./bwa-mem3 \
+          BAND_CERT_PHIX_FA=test/fixtures/phix.fa \
+          BAND_CERT_WORK_DIR=/tmp/band-cert-bytes \
+          BAND_CERT_ROUTING_REQUIRED=1 \
+          bash test/regression/band_cert_identity.sh
+
+      - name: mimalloc purge delay at the aarch64 default (per-batch purging of pooled pairs)
+        # mimalloc_purge_delay.sh also runs in canonical-regressions, on x86. Only
+        # aarch64 Linux pools paired-end reads on a small reference by default and
+        # then purges every second batch, so only this row checks that default.
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          BWA_MEM3=./bwa-mem3 \
+          PURGE_PHIX_FA=test/fixtures/phix.fa \
+          PURGE_WORK_DIR=/tmp/mimalloc-purge-delay \
+          PURGE_MIMALLOC_REQUIRED=1 \
+          bash test/regression/mimalloc_purge_delay.sh
+
       - name: Build doctest framework and unit binary
         # Invoke via the parent `test-binaries` target so ARCH_FLAGS
         # propagate from libbwa.a's build into the test CXXFLAGS. Ensures
@@ -2292,6 +2316,13 @@ jobs:
           LOW_MEMORY_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
           LOW_MEMORY_WORK_DIR=/tmp/low-memory-bytes \
           bash test/regression/low_memory_byte_identity.sh
+
+      - name: byte-identity one block per item == pooled (mate-rescue pooling)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          XBATCH_SYN_FA="$GITHUB_WORKSPACE/test/fixtures/synthetic_1mb.fa" \
+          XBATCH_WORK_DIR=/tmp/xbatch-bytes \
+          bash test/regression/xbatch_identity.sh
 
       - name: byte-identity default==--keep-contained-ext (contained-seed skip)
         run: |

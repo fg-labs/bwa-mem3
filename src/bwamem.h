@@ -485,23 +485,13 @@ typedef struct mem_alnreg_t {
      * record sat at position r-1 of the previous dedup call's post-window
      * (reference-end ordered) array. The next dedup-only call starts its `re`
      * sort from that order; the value is never trusted for correctness (a
-     * stale or duplicate rank only costs time). Lives in what was the padding
-     * between `rid` and `c`, so the record stays 112 bytes (static_assert
-     * below). Fresh records are zero-initialised on every alignment-creation
+     * stale or duplicate rank only costs time). Fills the four bytes after `rid`
+     * that the 8-byte fields would otherwise leave as padding, so it costs the
+     * record nothing (static_assert below). Fresh records are zero-initialised on every alignment-creation
      * path (calloc at extension, memset in mate rescue), so a new record reads
      * as unranked; the --dedup-reads memo copy instead carries the
      * representative's rank, which the sort validates rather than trusts. */
     int32_t dedup_re_rank;
-    /* `c` and `hash` never live at the same time, so they share 8 bytes.
-     * c: back-pointer to the originating chain, set at alnreg creation and read
-     * only by the seedcov walks inside extension; mem_kernel2_core NULLs it at
-     * exit, after which the chain is freed. hash: the tie-break key, written
-     * first by mem_mark_primary_se in the SAM stage and read only after that.
-     * Mate rescue memsets its new records, so they start at 0 like the rest. */
-    union {
-        mem_chain_t *c;
-        uint64_t hash;
-    };
     int score;      // best local SW score
     int truesc;     // actual score corresponding to the aligned region; possibly smaller than $score
     int sub;        // 2nd best SW score
@@ -512,8 +502,26 @@ typedef struct mem_alnreg_t {
     int seedcov;    // length of seeds fully inside the region; read only by the legacy MAPQ (-Q <= 0).
                     // Extension paths recount it only under mem_want_seedcov (else it stays 0);
                     // mate rescue sets it directly
-    int secondary;  // index of the parent hit shadowing the current hit; <0 if primary
-    int secondary_all;
+    /* `c` and the secondary pair never live at the same time, so they share
+     * 8 bytes.
+     * c: back-pointer to the originating chain, set at alnreg creation and read
+     * only by the seedcov walks inside extension (mem_chain2aln_across_reads_V2).
+     * mem_kernel2_core NULLs it at exit, before anything else reads the region,
+     * and the chain is freed then. NULL is all-zero bytes, so secondary and
+     * secondary_all leave extension as 0, the value calloc gave them, as when
+     * they had storage of their own. Nothing reads or writes either during
+     * extension: mem_mark_primary_se sets both, later.
+     * secondary: index of the parent hit shadowing the current hit; <0 if primary.
+     * Mate rescue memsets its new records, so they start at 0 like the rest.
+     * (The primary-marking tie-break hash is not stored at all:
+     * mem_mark_primary_se derives it where it sorts.) */
+    union {
+        mem_chain_t *c;
+        struct {
+            int secondary;
+            int secondary_all;
+        };
+    };
     /* Extension consumes seedlen0 before projection; successful lifts reuse
      * the word for their source contig, discriminated by alt_bw != 0. */
     union { int seedlen0; int alt_source_rid; };
@@ -552,9 +560,12 @@ typedef struct mem_alnreg_t {
     float frac_rep;
 } mem_alnreg_t;
 #ifdef __cplusplus
-static_assert(sizeof(mem_alnreg_t) == 96,
-              "mem_alnreg_t must stay 96 bytes: it is held for every region of every read in a "
+static_assert(sizeof(mem_alnreg_t) == 88,
+              "mem_alnreg_t must stay 88 bytes: it is held for every region of every read in a "
               "batch, and the dedup sorts that gather it are bound by its size");
+static_assert(sizeof(((mem_alnreg_t *) 0)->c) == 2 * sizeof(int),
+              "mem_alnreg_t::c must exactly cover secondary and secondary_all, so NULLing it "
+              "leaves both at 0");
 #endif
 
 /* The dedup join: p absorbs q, so p's count grows by q's count plus one. Both
@@ -770,8 +781,8 @@ typedef struct worker_t {
     bseq1_t          *seqs;
     mem_alnreg_v     *regs;
     int64_t           n_processed;
-    /* Per-THREAD chaining scratch: nthreads * BATCH_SIZE entries, indexed by
-     * tid (see worker_alloc). Renamed from chain_ar/seedBuf when they stopped
+    /* Per-THREAD chaining scratch: nthreads * BATCH_SIZE * xbatch_ext entries,
+     * indexed by tid (see worker_alloc). Renamed from chain_ar/seedBuf when they stopped
      * being nreads-sized seq_id-indexed arrays, so that any out-of-tree code
      * still doing `w.chain_ar + seq_id` fails to compile rather than silently
      * running off the end of a much smaller allocation. */
@@ -812,7 +823,35 @@ typedef struct worker_t {
      * its record if it ends up unmapped; rid < 0 when there is none. NULL in
      * every other mode, so they carry no per-read memory or writes for it. */
     mem_alnreg_t     *alt_oa;
+    /* Blocks of BATCH_SIZE reads per align work item (mem_xbatch_ext() at
+     * worker_alloc_ref, for the run's input and reference): chain_scratch
+     * holds xbatch_ext * BATCH_SIZE entries per thread and seed_scratch
+     * xbatch_ext seed windows. 0 is read as 1. */
+    int32_t           xbatch_ext;
+    /* Blocks of BATCH_SIZE reads per paired-end SAM work item (mem_xbatch_sam() at
+     * worker_alloc_ref). 0 (a worker not sized by worker_alloc_ref) is read as
+     * mem_xbatch_sam(1, 0, 0), the reference-independent default. */
+    int32_t           xbatch_sam;
 } worker_t;
+
+/* Blocks of BATCH_SIZE reads per align work item for paired-end (is_pe != 0)
+ * or single-end reads against a reference of l_pac bases (0: unknown), see
+ * XBATCH_EXT_DEFAULT in macro.h. BWA3_XBATCH_EXT, when set, is returned for
+ * every input. */
+int mem_xbatch_ext(int is_pe, int64_t l_pac, int is_meth);
+/* Whether a Zen 3 host keeps one block per align item for these inputs: every input
+ * except paired-end reads against a reference of 1 to XBATCH_EXT_ZEN3_PE_MAX_LPAC - 1
+ * bases (macro.h). Pure; mem_xbatch_ext applies it on Zen 3 only. */
+int mem_xbatch_zen3_one_block(int is_pe, int64_t l_pac);
+/* Blocks of BATCH_SIZE reads per paired-end SAM work item for the same inputs, see
+ * XBATCH_SAM_DEFAULT in macro.h. BWA3_XBATCH_SAM, when set, is returned for every
+ * input. */
+int mem_xbatch_sam(int is_pe, int64_t l_pac, int is_meth);
+/* Whether the aarch64 small-reference pooling rule covers these inputs: paired-end
+ * reads outside --meth (is_meth == 0) against a reference of 1 to
+ * XBATCH_ARM_SMALLREF_MAX_LPAC - 1 bases (macro.h).
+ * Pure and platform-independent: callers apply it on aarch64 Linux builds only. */
+int mem_xbatch_arm_smallref(int is_pe, int64_t l_pac, int is_meth);
 
 /* D3 (--meth, PR-3) helpers. In --meth, this returns the ORIGINAL bns/pac/
  * ref_string the chaining/extension/pairing/output layers must use; outside
@@ -902,7 +941,8 @@ void mem_opt_apply_meth_defaults(mem_opt_t *opt, const mem_opt_t *opt0);
  * and reprobe are expert-only, resolved from env (BWAMEM3_DEDUP_Z default 2.0,
  * BWAMEM3_DEDUP_REPROBE default 12000000) -- no CLI flag, matching the house
  * style for BWAMEM3_* tuning knobs. Must be called before the first alignment
- * batch; invalid values are fatal. CLI(mode) > env > default. */
+ * batch. A bad --dedup, BWAMEM3_DEDUP_Z or BWAMEM3_DEDUP_REPROBE is fatal; a bad
+ * or empty BWAMEM3_DEDUP warns and the default applies. CLI(mode) > env > default. */
 void mem_dedup_configure(const char *mode_arg);
 
 // Skip-short-seed extension filter: drop seeds shorter than min_ext_len from a
@@ -1055,7 +1095,7 @@ void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArray,
                      int &numPairs1, int score_a, int w, int zdrop);
 /* The 16-bit kernel's pair order, chosen per call: len1-major (len2 ties) when strictly more
  * than half of the pairs have len1 < len2, else len2-major (len1 ties); sortPairsLen16 applies
- * it as two stable counting sorts (hist: MAX_SEQ_LEN16 + 1 slots; tempArray: count slots, not
+ * it as the order of two stable counting sorts (hist: MAX_SEQ_LEN16 + 1 slots; tempArray: count slots, not
  * overlapping pairArray). `diverted` keys len1 as max(len1, len2), the diverted 8-bit call's
  * key. Exposed for test/unit/test_bsw16_pair_order.cpp; see bwamem.cpp. */
 bool bsw16_len1_major_order(const SeqPair *pairArray, int32_t count);
@@ -1078,6 +1118,11 @@ enum BswExtCall : int { BSW_EXT_CALL_SCALAR = 0, BSW_EXT_CALL_16 = 1, BSW_EXT_CA
 enum { BSW_EXT_CALL_8_MAX_W = 124 };   /* the 8-bit tier's widest band; past it the call diverts */
 void bsw_extend_tier_call(BswExtCall tier, IBandedPairWiseSW *bsw, SeqPair *pa, uint8_t *ref,
                           uint8_t *qer, int n, int32_t w, SeqPair *sort_scratch, int32_t *hist);
+
+/* The extension dedup's job fingerprint (lengths, h0 and every byte of both sequences), as
+ * the dedup wrapper computes it. Exposed for test/unit/test_bandedswa_lane_indep.cpp; not
+ * called by the aligner. */
+uint64_t bsw_job_fingerprint(const uint8_t *target, int len1, const uint8_t *query, int len2, int h0);
 
 static void mem_mark_primary_se_core(const mem_opt_t *opt, int n, mem_alnreg_t *a, int_v *z);
 
@@ -1632,13 +1677,18 @@ void mem_pair_and_emit_cohort(mem_opt_t *opt, int64_t n_processed,
  * the clips, keyed by mem_core_key. With `reuse` they are taken from it instead of
  * computed; it must be what this region computes (an equal key). With `made` the
  * computed ops are appended to *made and the NM stored in *made_NM. Everything after
- * that step runs as usual. */
+ * that step runs as usual.
+ *
+ * `mapq_override` supplies the final MAPQ for a mapped record when nonnegative,
+ * avoiding the SE estimate when the caller already resolved paired MAPQ.
+ * The default (-1) computes MAPQ normally; unmapped records retain MAPQ 0. */
 typedef struct { const uint32_t *cigar; int n_cigar, NM; } mem_cigar_core_t;
 mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                       int l_seq, const char *seq, const mem_alnreg_t *ar,
                       const char *meth_orig_query = NULL, int want_md = 1,
                       const mem_cigar_core_t *reuse = NULL,
-                      std::vector<uint32_t> *made = NULL, int *made_NM = NULL);
+                      std::vector<uint32_t> *made = NULL, int *made_NM = NULL,
+                      int mapq_override = -1);
 
 /* What the global alignment of a region (its CIGAR ops and NM, see mem_reg2aln)
  * depends on besides the read and `opt`: two regions of one read with equal keys

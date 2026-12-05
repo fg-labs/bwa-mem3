@@ -33,6 +33,11 @@
 #      reporting path is not reached from `index`; it cannot show that the
 #      mi_option_set_default call itself stays in the `mem` branch, since a
 #      moved call would print nothing either.
+#   6. per-batch purging (BWA3_BATCH_PURGE=1 and 2, reported once on stderr)
+#      gives the same SAM over several batches; BWA3_BATCH_PURGE=0 and an
+#      explicit MIMALLOC_PURGE_DELAY (any case, or MIMALLOC_RESET_DELAY) turn it
+#      off; paired-end reads take the default every-2nd-batch purge on aarch64
+#      Linux and no purge elsewhere; bad values are rejected
 #
 # A binary built with USE_MIMALLOC=0, or one whose mimalloc does not override
 # malloc, has no purge delay to set: the script reports SKIP, unless
@@ -244,4 +249,71 @@ if ! diff -u "$PURGE_WORK_DIR/batched_never.sam" "$PURGE_WORK_DIR/batched_purge_
 fi
 echo "ok: SAM byte-identical between purge delay -1 and 0 over $n_batches batches"
 
-echo "PASS: mem defaults mimalloc purge delay to -1, env overrides it, unparseable values warn, and output is byte-identical ($n_reads reads, phix)"
+# --- Check 6: per-batch purging (BWA3_BATCH_PURGE) never changes the alignments. ---
+# BWA3_BATCH_PURGE=N returns freed pages after every Nth batch on any input (the
+# default only turns it on for aarch64 small-reference pooling, which these
+# single-end reads never use). It reports itself once on stderr, which is how the
+# runs below show it really ran; an explicit MIMALLOC_PURGE_DELAY switches it off.
+purge_line='returning freed heap pages to the OS every'
+expect_batch_purge() {
+    local name="$1" want="$2" got
+    got="$(sed -nE "s/^\[M::mem_batch_purge_setup\] $purge_line ([0-9]+) batch.*/\1/p" "$PURGE_WORK_DIR/$name.log")"
+    if [ "$got" != "$want" ]; then
+        echo "FAIL: $name: expected per-batch purge every '${want:-<off>}', got '${got:-<off>}'" >&2
+        cat "$PURGE_WORK_DIR/$name.log" >&2
+        exit 1
+    fi
+}
+expect_batch_purge batched_never ""
+for every in 1 2; do
+    run_mem "batch_purge_$every" BWA3_BATCH_PURGE=$every -- "${batch_args[@]}"
+    expect_batch_purge "batch_purge_$every" "$every"
+    expect_delay "batch_purge_$every" -1
+    if ! diff -u "$PURGE_WORK_DIR/batched_never.sam" "$PURGE_WORK_DIR/batch_purge_$every.sam" > "$PURGE_WORK_DIR/batch_purge.diff"; then
+        echo "FAIL: SAM differs between no per-batch purge and BWA3_BATCH_PURGE=$every:" >&2
+        head -40 "$PURGE_WORK_DIR/batch_purge.diff" >&2
+        exit 1
+    fi
+done
+run_mem batch_purge_off BWA3_BATCH_PURGE=0 -- "${batch_args[@]}"
+expect_batch_purge batch_purge_off ""
+run_mem batch_purge_user_delay BWA3_BATCH_PURGE=1 MIMALLOC_PURGE_DELAY=250 -- "${batch_args[@]}"
+expect_batch_purge batch_purge_user_delay ""
+# An explicit BWA3_BATCH_PURGE that is not applied says so, rather than being dropped silently.
+if ! grep -q "BWA3_BATCH_PURGE=1 not applied: an explicit MIMALLOC_PURGE_DELAY" "$PURGE_WORK_DIR/batch_purge_user_delay.log"; then
+    echo "FAIL: BWA3_BATCH_PURGE=1 with MIMALLOC_PURGE_DELAY set: no 'not applied' note" >&2
+    cat "$PURGE_WORK_DIR/batch_purge_user_delay.log" >&2
+    exit 1
+fi
+# mimalloc reads its options case-insensitively, and the legacy name too: either one
+# still turns the per-batch purge off. -1 (never purge) is the value that tells: a
+# positive delay already reads back as purging, which turns it off on its own.
+run_mem batch_purge_user_lower BWA3_BATCH_PURGE=1 mimalloc_purge_delay=-1 -- "${batch_args[@]}"
+expect_batch_purge batch_purge_user_lower ""
+run_mem batch_purge_user_reset BWA3_BATCH_PURGE=1 MIMALLOC_RESET_DELAY=-1 -- "${batch_args[@]}"
+expect_batch_purge batch_purge_user_reset ""
+# The default rule: paired-end reads against this small reference purge every 2nd
+# batch on aarch64 Linux only (the reads serve as both mates); single-end reads never.
+pe_want=""
+if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ]; then pe_want=2; fi
+if ! env -u BWA3_BATCH_PURGE -u BWA3_XBATCH_EXT -u BWA3_XBATCH_SAM "$BWA_MEM3" mem "${batch_args[@]}" "$ref" "$fq" "$fq" \
+    > "$PURGE_WORK_DIR/batch_purge_pe_default.sam" 2> "$PURGE_WORK_DIR/batch_purge_pe_default.log"; then
+    echo "FAIL: paired-end run with the default purge rule failed" >&2
+    cat "$PURGE_WORK_DIR/batch_purge_pe_default.log" >&2
+    exit 1
+fi
+expect_batch_purge batch_purge_pe_default "$pe_want"
+for bad in -1 x 2x " 2" "+2"; do
+    if env BWA3_BATCH_PURGE="$bad" "$BWA_MEM3" mem "$ref" "$fq" > /dev/null 2> "$PURGE_WORK_DIR/bad.log"; then
+        echo "FAIL: BWA3_BATCH_PURGE=$bad was accepted" >&2
+        exit 1
+    fi
+    if ! grep -q "BWA3_BATCH_PURGE must be a non-negative integer" "$PURGE_WORK_DIR/bad.log"; then
+        echo "FAIL: BWA3_BATCH_PURGE=$bad: no error message" >&2
+        cat "$PURGE_WORK_DIR/bad.log" >&2
+        exit 1
+    fi
+done
+echo "ok: SAM byte-identical with BWA3_BATCH_PURGE=1 and 2 over $n_batches batches; 0 and an explicit MIMALLOC_PURGE_DELAY (any case, or MIMALLOC_RESET_DELAY) turn it off; paired-end default purge '${pe_want:-off}' on this host; bad values are rejected"
+
+echo "PASS: mem defaults mimalloc purge delay to -1, env overrides it, unparseable values warn, and output is byte-identical with and without purging ($n_reads reads, phix)"

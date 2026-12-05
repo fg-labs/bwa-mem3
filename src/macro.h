@@ -107,6 +107,116 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define BATCH_MUL 20
 #endif /* APPLE_SILICON batch size */
 
+/* Mate-rescue pooling. A paired-end SAM work item (worker_sam) holds
+ * XBATCH_SAM_DEFAULT blocks of BATCH_SIZE reads, and its mate rescue runs in
+ * rounds that merge consecutive blocks while they hold few rescue jobs, so a
+ * batched kswv run gets the jobs of several blocks where one block would leave
+ * its lane groups mostly empty (see mem_rescue_round_jobs in bwamem.cpp).
+ * BWA3_XBATCH_SAM overrides the default (1..XBATCH_MAX). Output does not depend
+ * on it: every pair's result is independent of which pairs share an item or a
+ * round (see kt_item_layout). x86 takes 4 blocks of its 512-read BATCH_SIZE;
+ * arm64, whose blocks are already 1024 reads, keeps 1 (larger SAM items cost
+ * Graviton 4 wall time through coarser load balance). */
+#define XBATCH_MAX 8
+/* Extension pooling. An align work item (worker_bwt_aln) holds
+ * XBATCH_EXT_DEFAULT blocks of BATCH_SIZE reads: each block is seeded and
+ * chained on its own, exactly as a BATCH_SIZE item would be, and the extension
+ * then runs over several blocks' chains at once, so each banded-SW kernel call
+ * gets the jobs of several blocks. Seeding buffers stay BATCH_SIZE-shaped; the
+ * per-thread chain and seed windows hold the whole item, and the extension job
+ * buffers (which grow on demand) hold the jobs of every block extended
+ * together, which costs per-thread memory (EXT_ROUND_SEEDS_DEFAULT below
+ * bounds it). BWA3_XBATCH_EXT overrides the default (1..XBATCH_MAX). Output
+ * does not depend on it: every read's result is independent of which reads
+ * share an item (see kt_item_layout).
+ *
+ * x86 takes 4 blocks of its 512-read BATCH_SIZE. AMD Zen 3 keeps 1 at run
+ * time (mem_xbatch_ext in bwamem.cpp) except for paired-end reads against a
+ * reference shorter than XBATCH_EXT_ZEN3_PE_MAX_LPAC: there pooling measured
+ * 3% faster on chr21, while on hg38 it cost wall time (1.5% single-end, about
+ * 0.25% paired-end). arm64, whose blocks are already 1024 reads, keeps 1,
+ * except on aarch64 Linux for paired-end reads against a reference shorter than
+ * XBATCH_ARM_SMALLREF_MAX_LPAC (below). */
+#ifndef XBATCH_EXT_DEFAULT
+#if defined(APPLE_SILICON) || defined(__aarch64__) || defined(__ARM_NEON)
+#define XBATCH_EXT_DEFAULT 1
+#else
+#define XBATCH_EXT_DEFAULT 4
+#endif
+#endif
+/* Zen 3 pools paired-end extension only below this reference length in bases
+ * (bntseq_t::l_pac), see XBATCH_EXT_DEFAULT above. */
+#ifndef XBATCH_EXT_ZEN3_PE_MAX_LPAC
+#define XBATCH_EXT_ZEN3_PE_MAX_LPAC 1000000000LL
+#endif
+/* aarch64 Linux pools paired-end reads against a reference shorter than this
+ * (bntseq_t::l_pac), outside --meth: XBATCH_ARM_SMALLREF_EXT blocks per align item and
+ * XBATCH_ARM_SMALLREF_SAM blocks per SAM item (mem_xbatch_ext / mem_xbatch_sam in
+ * bwamem.cpp), instead of the arm64 default of 1. On Graviton 4 that is faster on a
+ * small reference, whose extension and rescue batches are small, and slower in wall
+ * time on hg38, where one block already fills the kernels' lane groups, and in wall
+ * time on --meth chr21 (+0.7%), which is why --meth keeps one block.
+ * BWA3_XBATCH_EXT / BWA3_XBATCH_SAM override it. */
+#ifndef XBATCH_ARM_SMALLREF_MAX_LPAC
+#define XBATCH_ARM_SMALLREF_MAX_LPAC 150000000LL
+#endif
+#ifndef XBATCH_ARM_SMALLREF_EXT
+#define XBATCH_ARM_SMALLREF_EXT 4
+#endif
+#ifndef XBATCH_ARM_SMALLREF_SAM
+#define XBATCH_ARM_SMALLREF_SAM 4
+#endif
+/* Under that rule, `mem` returns its freed heap pages to the OS after every
+ * BATCH_PURGE_ARM_SMALLREF_EVERY batches (mem_batch_purge in fastmap.cpp), so the
+ * larger items do not raise peak RSS through pages it never purges. On Graviton 4
+ * chr21 pairs every 2nd batch kept peak RSS within 5% of one block per item for
+ * 84-91% of the pooling's CPU gain on real pairs; every batch costs more system
+ * time, every 4th keeps more memory. BWA3_BATCH_PURGE overrides it (0: never). */
+#ifndef BATCH_PURGE_ARM_SMALLREF_EVERY
+#define BATCH_PURGE_ARM_SMALLREF_EVERY 2
+#endif
+/* Within an align work item of several blocks the extension runs in rounds of
+ * consecutive whole blocks, and a round closes at a block boundary once its
+ * chains hold this many seeds, so blocks are pooled only while they hold few
+ * (see worker_bwt_aln in bwamem.cpp): 8000 pools all 4 blocks of reads with a
+ * few seeds each and about 2 blocks of whole-genome reads (about 6000 seeds a
+ * block), which is where the extension's memory would otherwise grow. 0
+ * extends the whole item as one round. BWA3_EXT_ROUND_SEEDS overrides it.
+ * Output does not depend on it. */
+#ifndef EXT_ROUND_SEEDS_DEFAULT
+#define EXT_ROUND_SEEDS_DEFAULT 8000
+#endif
+/* The single-end align pass's guided item layout (mem_align_emit_se in bwamem.cpp; kt_for_guided):
+ * items shrink from a full align item to SE_GUIDED_MIN_DEFAULT reads once the reads left fall
+ * below SE_GUIDED_DIV_DEFAULT * threads full items. On 1M long single-end reads (hg38, -t 16)
+ * /4 cut wall on every host for at most ~1% more CPU on Zen 4 (2048-read items, floor 128) and
+ * Graviton 4 (1024-read items, each costing about twice an x86 one, floor 256); /8 cut a little
+ * more but cost +0.3-0.45% cycles on 5M short single-end reads, so /4 everywhere. The measured
+ * numbers are in the BWA3_SE_GUIDED row of docs/src/whats-different/performance.md. Output does
+ * not depend on either. BWA3_SE_GUIDED_DIV / BWA3_SE_GUIDED_MIN override them. */
+#ifndef SE_GUIDED_DIV_DEFAULT
+#define SE_GUIDED_DIV_DEFAULT 4
+#endif
+#ifndef SE_GUIDED_MIN_DEFAULT
+#if defined(APPLE_SILICON) || defined(__aarch64__) || defined(__ARM_NEON)
+#define SE_GUIDED_MIN_DEFAULT 256
+#else
+#define SE_GUIDED_MIN_DEFAULT 128
+#endif
+#endif
+#ifndef XBATCH_SAM_DEFAULT
+#if defined(APPLE_SILICON) || defined(__aarch64__) || defined(__ARM_NEON)
+#define XBATCH_SAM_DEFAULT 1
+#else
+#define XBATCH_SAM_DEFAULT 4
+#endif
+#endif
+/* A rescue round closes at a block boundary once it holds this many jobs
+ * (BWA3_RESCUE_ROUND_JOBS overrides it; 0 merges every block of the item). */
+#ifndef RESCUE_ROUND_JOBS_DEFAULT
+#define RESCUE_ROUND_JOBS_DEFAULT 256
+#endif
+
 /* A drained chain's ownership marker for its seed array (mem_chain_t::m): m ==
  * SEEDS_PER_CHAIN when the array is in the per-thread seed window, m >
  * SEEDS_PER_CHAIN when it is a heap array to free. Not a per-chain capacity. */

@@ -80,6 +80,8 @@ typedef struct {
 	long full_end;    /* reads [0, full_end) are full items; a multiple of batch */
 	long n_full;      /* number of full items */
 	long n_items;     /* total number of items */
+	const long *starts;  /* guided layout (kt_item_layout_guided): item k is [starts[k],
+	                      * starts[k + 1]); NULL for the full + tail layout above */
 } kt_item_layout_t;
 
 /* Internal to kt_for; exported only for test/unit/test_kt_item_layout.cpp.
@@ -90,6 +92,15 @@ void kt_item_layout(long n, int n_threads, long batch, kt_item_layout_t *L);
 /* Internal to kt_for (see above). Item k -> reads [*st, *ed). Returns 0 (and
  * leaves st/ed untouched) when k is not an item of L. */
 int kt_item_range(const kt_item_layout_t *L, long k, int *st, int *ed);
+/* Internal to kt_for (exported for test/unit/test_kt_item_layout.cpp). The guided layout: from
+ * the front, each item is the reads left over div * n_threads, rounded down to an even count and
+ * clamped to [min_batch, max_batch] (the last item takes what is left). Items shrink as the pass
+ * drains, so the last items to start are small and the workers finish close together, while the
+ * bulk of a long pass keeps full-size items; a larger div starts the shrink earlier. Points
+ * L->starts at a malloc'd array of n_items + 1 entries, which the caller frees.
+ * max_batch >= min_batch >= 2, both even; div >= 1. */
+void kt_item_layout_guided(long n, int n_threads, long max_batch, long min_batch, int div,
+                           kt_item_layout_t *L);
 
 /* L27: pad each worker to a full cache line so adjacent workers' steal counter
  * `i` (bumped with __sync_fetch_and_add during the end-of-pass steal phase) do
@@ -134,6 +145,17 @@ typedef int (*kt_prefix_f)(void *ctx, int st, int ed);
  * offered. Items still run in any order. */
 void kt_for_prefix(void (*func)(void*,int,int,int), void *data, int n, int n_threads,
                    kt_prefix_f on_prefix, void *ctx);
+/* kt_for and kt_for_prefix with full items of `batch` reads instead of
+ * BATCH_SIZE (a positive multiple of 2 * 4, as kt_item_layout requires). A
+ * callback that borrows per-tid scratch must size it for `batch` reads. */
+void kt_for_b(void (*func)(void*,int,int,int), void *data, int n, long batch);
+void kt_for_prefix_b(void (*func)(void*,int,int,int), void *data, int n, int n_threads,
+                     long batch, kt_prefix_f on_prefix, void *ctx);
+/* kt_for_b and kt_for_prefix_b (on_prefix NULL: plain kt_for_b) over the guided layout
+ * (kt_item_layout_guided) with items of max_batch down to min_batch reads and divisor div. A callback that borrows
+ * per-tid scratch must size it for max_batch reads. */
+void kt_for_guided(void (*func)(void*,int,int,int), void *data, int n, int n_threads, long max_batch,
+                   long min_batch, int div, kt_prefix_f on_prefix, void *ctx);
 /* Tear down the persistent kt_for() worker pool (joins the worker threads).
  * Call once after the last kt_for()/kt_pipeline() of a run; a no-op if the pool
  * was never created. */

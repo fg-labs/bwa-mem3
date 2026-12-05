@@ -36,6 +36,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <cmath>           /* std::isfinite: mem_pair's pair-score conversion */
 #include "kstring.h"
 #include "bwamem.h"
+#include "pair_penalty.h"
+#include "log_int.h"
 #include "bam_writer.h"
 #include "alt_lift.h"
 #include "kvec.h"
@@ -1200,6 +1202,9 @@ int mem_pair(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, cons
      * fresh kv_init'd one. The pair64_scratch wrapper frees .a at thread exit
      * (LSan-clean; see its definition above). */
     static thread_local pair64_scratch v_buf, u_buf;
+    /* The insert-size penalty terms of this thread's current batch (pair_penalty.h). */
+    static thread_local PairPenaltyMemo pen;
+    pen.reset_for(pes);
     pair64_v &v = v_buf.v, &u = u_buf.v;
     int r, i, k, y[4], ret; // y[] keeps the last hit
     int64_t l_pac = bns->l_pac;
@@ -1225,19 +1230,24 @@ int mem_pair(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, cons
         }
     }
 
-    /* Both sorts in this function run on keys that are pairwise distinct by
-     * construction: v's `y` ends in `i << 2 | strand << 1 | r`, and (i, r) is
+    /* The sort of v below and the pick over u (mem_pair_pick) both rely on keys
+     * that are pairwise distinct by construction: v's `y` ends in `i << 2 | strand << 1 | r`, and (i, r) is
      * distinct per element (score and strand ride along); u's `y` is the
      * (k, i) pair, pushed at most once per (k, i). So the sorted order is
      * unique and pdqsort gives the same array as the klib introsort it
      * replaces (faster on the sort microbench's 9-32 element bucket; measured
      * whole-aligner in the PR). Tested against ks_introsort_128 in
-     * test/unit/test_pair64_sort.cpp. The strict-order check after each sort
-     * turns a future key change that breaks distinctness into a hard failure
-     * instead of a silently different pairing on ties. */
+     * test/unit/test_pair64_sort.cpp. The strict-order check after the sort of v
+     * turns a future key change that breaks v's distinctness into a hard failure;
+     * u is not sorted, so its (k, i) distinctness rests on the push below alone. */
     if (v.n > 1) pdqsort_128(v.n, v.a);  // v.a is null when no candidates were pushed; pdqsort_128 forms a + n, UB on a null pointer
     xassert(pair64_strictly_sorted(v.n, v.a), "mem_pair: candidate keys must be pairwise distinct");
     y[0] = y[1] = y[2] = y[3] = -1;
+    /* the tie-break hash in the low 32 bits of u's x is read only between pairs that share the
+     * best score q (mem_pair_pick's sub and n_sub read the high 32 bits alone), so it is pushed
+     * as 0 and filled in after the loop for the best-scoring pairs when more than one has it:
+     * the same keys wherever they are compared */
+    int q_max = -1, n_q_max = 0;
     for (i = 0; i < v.n; ++i) {
         for (r = 0; r < 2; ++r) { // loop through direction
             int dir = r<<1 | (v.a[i].y>>1&1), which;
@@ -1247,7 +1257,6 @@ int mem_pair(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, cons
             for (k = y[which]; k >= 0; --k) { // TODO: this is a O(n^2) solution in the worst case; remember to check if this loop takes a lot of time (I doubt)
                 int64_t dist;
                 int q;
-                double ns;
                 pair64_t *p;
                 if ((v.a[k].y&3) != which) continue;
                 dist = (int64_t)v.a[i].x - v.a[k].x;
@@ -1259,7 +1268,6 @@ int mem_pair(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, cons
                 // dist==avg, so ns=0 is the right limit. Without this the divide
                 // is 0/0=NaN, the (int) cast of NaN is UB, and pairing silently
                 // collapses (q=0 for every pair).
-                ns = pes[dir].std > 0. ? (dist - pes[dir].avg) / pes[dir].std : 0.;
                 /* The scores ride in the key's high 32 bits: read them back signed. A
                  * region scores below zero only under --meth, where the seed is rescored
                  * against the per-strand matrix. A candidate with such an end scores q = 0,
@@ -1275,29 +1283,38 @@ int mem_pair(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, cons
                 const int sc_k = (int32_t)(uint32_t)(v.a[k].y >> 32);
                 if (sc_i < 0 || sc_k < 0) q = 0;
                 else {
-                    const double qd = (double)sc_i + sc_k + .721 * log(2. * erfc(fabs(ns) * M_SQRT1_2)) * opt->a + .499; // .721 = 1/log(4)
+                    /* .721 * log(2 * erfc(|ns| / sqrt 2)), ns = (dist - avg) / std (std == 0: ns = 0),
+                     * memoised per (dir, dist) for the batch; the rest of the expression stays
+                     * here so it compiles to the same operations (pair_penalty.h). .721 = 1/log(4) */
+                    const double qd = (double)sc_i + sc_k + pen.get(pes[dir], dir, dist) * opt->a + .499;
                     q = qd >= 0. && std::isfinite(qd) ? (qd >= INT32_MAX ? INT32_MAX : (int)qd) : 0;
                 }
                 p = kv_pushp(pair64_t, u);
                 p->y = (uint64_t)k<<32 | i;
-                p->x = (uint64_t)q<<32 | (hash_64(mem_pair_tie_key(p->y, id)) & 0xffffffffU);
+                p->x = (uint64_t)q<<32;
+                if (q > q_max) q_max = q, n_q_max = 1;
+                else if (q == q_max) ++n_q_max;
             }
         }
         y[v.a[i].y&3] = i;
     }
+    if (n_q_max > 1)
+        for (size_t j = 0; j < u.n; ++j)
+            if ((int) (u.a[j].x >> 32) == q_max)
+                u.a[j].x |= hash_64(mem_pair_tie_key(u.a[j].y, id)) & 0xffffffffU;
     if (u.n) { // found at least one proper pair
         int tmp = opt->a + opt->b;
         tmp = tmp > opt->o_del + opt->e_del? tmp : opt->o_del + opt->e_del;
         tmp = tmp > opt->o_ins + opt->e_ins? tmp : opt->o_ins + opt->e_ins;
-        pdqsort_128(u.n, u.a);   /* unique keys, see above */
-        xassert(pair64_strictly_sorted(u.n, u.a), "mem_pair: pair keys must be pairwise distinct");
-        i = u.a[u.n-1].y >> 32; k = u.a[u.n-1].y << 32 >> 32;
+        /* Sorted ascending, only the last key (the best pair), the one before it (whose score
+         * is sub) and the scores of all but the last were ever read, and the keys are pairwise
+         * distinct (see above), so one scan gives the same answers without the sort
+         * (mem_pair_pick, pair_penalty.h). */
+        const size_t best = mem_pair_pick(u.a, u.n, tmp, sub, n_sub);
+        i = u.a[best].y >> 32; k = u.a[best].y << 32 >> 32;
         z[v.a[i].y&1] = v.a[i].y<<32>>34; // index of the best pair
         z[v.a[k].y&1] = v.a[k].y<<32>>34;
-        ret = u.a[u.n-1].x >> 32;
-        *sub = u.n > 1? u.a[u.n-2].x>>32 : 0;
-        for (i = (long)u.n - 2, *n_sub = 0; i >= 0; --i)
-            if (*sub - (int)(u.a[i].x>>32) <= tmp) ++*n_sub;
+        ret = u.a[best].x >> 32;
 
     } else ret = 0, *sub = 0, *n_sub = 0;
     /* T5/L3: no per-call free -- v/u keep their capacity for reuse across calls;
@@ -2066,7 +2083,7 @@ static int mem_pair_decide(const mem_opt_t *opt, const bntseq_t *bns, const uint
         q_pe = raw_mapq(qdiff, opt->a);
     }
 
-    if (n_sub > 0) q_pe -= (int)(4.343 * log((double)n_sub + 1.) + .499);
+    if (n_sub > 0) q_pe -= (int)(4.343 * bwa_log_int((int64_t)n_sub + 1) + .499);  /* = log((double)n_sub + 1.) */
     if (q_pe < 0) q_pe = 0;
     if (q_pe > 60) q_pe = 60;
 
@@ -2413,8 +2430,8 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
         } else XA[0] = XA[1] = 0;
         // write SAM
         for (i = 0; i < 2; ++i) {
-            h[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, &a[i].a[z[i]], s[i].meth_orig_seq);
-            h[i].mapq = q_se[i];
+            h[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, &a[i].a[z[i]],
+                               s[i].meth_orig_seq, 1, NULL, NULL, NULL, q_se[i]);
             if (blind) { // --meth-mapq conversion-blind
                 const int cap = mem_meth_blind_pe_cap(opt, blind, i, &a[i].a[z[i]]);
                 if ((int)h[i].mapq > cap) { h[i].yq1 = (uint8_t)(h[i].mapq + 1); h[i].mapq = (uint32_t)cap; }

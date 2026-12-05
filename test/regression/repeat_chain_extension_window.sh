@@ -27,7 +27,9 @@ set -euo pipefail
 # converted strands and disables the ungapped fast path, so it stages every
 # seed). Each run must exit 0 and emit one primary record per read, mapped
 # on the poly-A run. Each run also counts the banded-extension jobs
-# (BWAMEM3_DEDUP_STATS) and requires at least 100 per read: a read on a short
+# (BWAMEM3_DEDUP_STATS, with dedup forced on: the stats count only the jobs
+# dedup sees, and the default auto can latch it off) and requires at least 100 per
+# read; dedup never changes output. A read on a short
 # chain stages a handful, so this is what shows the fixture still reaches the
 # ~500-seed chains the bug needs, rather than passing because the chains got
 # short.
@@ -105,7 +107,7 @@ mawk -v n="$N_READS" -v len="$READ_LEN" 'BEGIN {
 check_mode() {
     local label="$1"
     shift
-    if ! BWAMEM3_DEDUP_STATS=1 "$BWA_MEM3" mem "$@" -t 1 ref.fa reads.fq > "$label.sam" 2> "$label.err"; then
+    if ! BWAMEM3_DEDUP=on BWAMEM3_DEDUP_STATS=1 "$BWA_MEM3" mem "$@" -t 1 ref.fa reads.fq > "$label.sam" 2> "$label.err"; then
         grep -E '^ERROR' "$label.err" >&2 || tail -5 "$label.err" >&2
         fail "$label: mem exited nonzero on $N_READS homopolymer reads"
     fi

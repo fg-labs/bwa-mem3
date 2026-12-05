@@ -41,6 +41,7 @@ struct Call {
 struct Setup {
     bool guard = false;
     int wrapper_calls = 0;
+    int lane_slack = -1;
     int cpg[3] = {0, 0, 0};
     int lc[2] = {0, 0};
     int lc16[2] = {0, 0};
@@ -67,6 +68,8 @@ public:
         return BswScratch(const_cast<char *>(slab_), sizeof slab_);
     }
     void set_guard_overshoot(bool on) override { setup_->guard = on; }
+    void set_lane_band_slack(int s) override { setup_->lane_slack = s; }
+    int lane_band_slack() const override { return setup_->lane_slack; }
     void set_meth_cpg(int a, int b, int c) override {
         setup_->cpg[0] = a; setup_->cpg[1] = b; setup_->cpg[2] = c;
     }
@@ -173,8 +176,11 @@ TEST_CASE("BswSmallNarrow: setup made before the narrow object exists is replaye
     k.set_meth_cpg(5, 3, -2);
     k.set_lane_compaction(4, 100);
     k.set_lane_compaction16(2, 64);
+    k.set_lane_band_slack(5);
     CHECK(ws.guard);
     CHECK(!ns.guard);
+    CHECK(ws.lane_slack == 5);
+    CHECK(ns.lane_slack == -1);
 
     SeqPair pairs[1];
     uint8_t ref[1], qer[1];
@@ -188,10 +194,16 @@ TEST_CASE("BswSmallNarrow: setup made before the narrow object exists is replaye
     CHECK(ns.lc[1] == 100);
     CHECK(ns.lc16[0] == 2);
     CHECK(ns.lc16[1] == 64);
+    CHECK(ns.lane_slack == 5);
+    CHECK(k.lane_band_slack() == 5);
 
     /* Setup after the narrow object exists reaches both. */
     k.set_guard_overshoot(false);
     k.set_lane_compaction(6, 20);
+    k.set_lane_band_slack(-3);
+    CHECK(ws.lane_slack == -1);
+    CHECK(ns.lane_slack == -1);
+    CHECK(k.lane_band_slack() == -1);
     CHECK(!ws.guard);
     CHECK(!ns.guard);
     CHECK(ws.lc[0] == 6);

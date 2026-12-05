@@ -159,6 +159,48 @@ x86 hosts, `--meth`, the long-read presets (`-x pacbio`, `-x ont2d`) and
 `--hic` have not been measured, so set `MIMALLOC_PURGE_DELAY=1000` if peak RSS
 matters more than the wall-time gain there.
 
+### Per-batch purging on small references (`BWA3_BATCH_PURGE`)
+
+On aarch64 Linux, paired-end reads against a reference shorter than 150 Mbp
+(outside `--meth`) are aligned in larger work items (`BWA3_XBATCH_EXT` in
+[Performance](../whats-different/performance.md)). With the same live data,
+those items spread the allocations over more of mimalloc's memory, and since
+`mem` never purges, peak RSS rose by 0.1 to 0.35 GB on chr21 pairs. In that
+case only, `mem` returns its freed pages to the operating system after every
+second batch and reports it once on stderr:
+
+```text
+[M::mem_batch_purge_setup] returning freed heap pages to the OS every 2 batch(es)
+```
+
+The default applies only while the items are pooled: an explicit
+`BWA3_XBATCH_EXT=1` turns it off. `BWA3_BATCH_PURGE=<n>` sets the interval for
+any input: `1` purges after every batch, `0` never, as before. An explicit
+`MIMALLOC_PURGE_DELAY` (or `MIMALLOC_RESET_DELAY`) turns it off and governs on
+its own; a nonzero `BWA3_BATCH_PURGE` that is not applied, for this or because
+mimalloc is not the allocator, says so once on stderr. A value that is not a
+non-negative integer (digits only) is an error. Output does not depend on it;
+the `mimalloc_purge_delay.sh` regression compares the SAM with and without it.
+
+Measured on Graviton4 (m8g.4xlarge, 16 vCPU, neon, clang-19), chr21 paired-end
+reads, 5 interleaved runs per arm, against one block per item (the layout
+before the larger items) and against the larger items without purging:
+
+| Cell | Peak RSS, 1 block / larger items / with purging | CPU vs 1 block, larger items / with purging |
+|---|---|---|
+| real pairs, `-t 8` | 1.66 / 1.82 / 1.70 GB | −4.7 % / −4.3 % |
+| simulated pairs, `-t 8` | 1.92 / 2.28 / 2.00 GB | −0.8 % / −0.4 % |
+| real pairs, `-t 16` | 3.66 / 3.79 / 3.58 GB | −4.9 % / −4.1 % |
+| simulated pairs, `-t 16` | 3.38 / 3.59 / 3.54 GB | −0.9 % / −0.7 % |
+
+The purging costs system time only (the next batch faults the returned pages
+in again): it keeps 84 to 91 % of the larger items' CPU saving on real pairs and
+holds peak RSS within 5 % of one block per item. Purging after every batch
+brings RSS below one block per item but keeps only about 73 % of the saving at
+`-t 16`; every fourth batch keeps 92 % but leaves simulated pairs 12 % above.
+On a 5 M-read-pair hg38 slice (`-t 16`), where the larger items do not apply,
+peak RSS and CPU are unchanged (12.99 / 12.95 GB, 339.7 s both).
+
 ## Large pages for the index (Linux deployment lever)
 
 Seeding is memory-latency-bound: the FM-index and suffix-array lookups are
