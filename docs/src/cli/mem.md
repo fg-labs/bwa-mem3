@@ -552,9 +552,11 @@ postprocessing.
 Off by default. Use it when you align to a reference with ALT contigs (an
 index with an `<idxbase>.alt` sidecar, such as GRCh38 with its ALT scaffolds)
 and want reads from non-reference haplotypes placed on the primary assembly.
-ALT-aware mapping keeps a primary-assembly hit primary however well an ALT
-contig scores; ALT hits only lower MAPQ. A read whose haplotype exists only on
-an ALT is therefore placed by the primary assembly alone. `--alt-project` lifts
+Ordinary ALT-aware mapping selects among primary-assembly hits separately from
+marked ALT hits; an ALT contig's placement does not relocate a primary hit.
+Without projection, a read that matches an ALT haplotype better still needs a
+usable primary-assembly hit to be placed on that assembly. A read with only
+usable ALT hits can remain mapped to an ALT contig. `--alt-project` lifts
 alignments to ALT contigs onto the primary assembly through the `.alt` CIGAR,
 before primary marking, pairing and MAPQ, so the ALT match decides where the
 read goes, and writes lifted reads on the primary assembly.
@@ -584,7 +586,9 @@ bwa-mem3 mem -t 16 --alt-project primary \
 Models and filters trained on ordinary alignments may need reevaluation or
 retraining on projected alignments.
 
-- It cannot be combined with [`-j`](#-j--treat-alt-contigs-as-primary) or `--meth`.
+- Neither mode can be combined with [`-j`](#-j--treat-alt-contigs-as-primary)
+  or `--meth`. The `--meth` restriction applies to projection, not to
+  [ordinary ALT-aware methylation mapping](../methylation/overview.md#alt-aware-mapping).
 - It deviates from both upstreams
   ([#775](https://github.com/fg-labs/bwa-mem3/pull/775)), so it is a **hard error** with
   [`--compat`](#--compattarget--byte-identical-output-for-another-aligner)
