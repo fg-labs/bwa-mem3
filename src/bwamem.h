@@ -772,6 +772,10 @@ typedef struct worker_t {
      * its record if it ends up unmapped; rid < 0 when there is none. NULL in
      * every other mode, so they carry no per-read memory or writes for it. */
     mem_alnreg_t     *alt_oa;
+    /* Projection + effective conversion-blind only: retained ORIGINAL regions
+     * before real projection/grouping/filtering, parallel to regs/alt_oa.
+     * An a==NULL slot means no ALT candidate; each other slot owns its copy. */
+    mem_alnreg_v     *alt_src;
 } worker_t;
 
 /* D3 (--meth, PR-3) helpers. In --meth, this returns the ORIGINAL bns/pac/
@@ -894,21 +898,28 @@ int mem_chain_weight(const mem_chain_t *c);
 
 /* `oa` (--alt-project primary only, else NULL): the read's OA:Z candidate,
  * written on its record if the read ends up unmapped and oa->rid >= 0. */
-/* id >= 0: the mem_mark_primary_se id the regions were marked with, which --meth-mapq
- * conversion-blind needs to redo their selection (mem_meth_blind_se_caps); -1: no cap. */
+/* id >= 0: the mem_mark_primary_se id used for independent blind selection;
+ * -1 disables the ordinary cap. A nonempty alt_src requires that ID and original
+ * read, and routes eligible reads through source-space projection. Eligible
+ * lifted regions without their source snapshot are an invariant failure. */
 void mem_reg2sam(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                  bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
-                 const mem_alnreg_t *oa = NULL, int64_t id = -1);
+                 const mem_alnreg_t *oa = NULL, int64_t id = -1,
+                 const mem_alnreg_v *alt_src = NULL);
 /* mem_reg2sam that reuses `anchor`, the caller's unmodified mem_reg2aln of
  * a->a[anchor_k], instead of converting that region again (anchor NULL or
  * anchor_k < 0: none). The caller keeps ownership of `anchor`, whose CIGAR
  * buffer must stay valid for the call. If region anchor_k is emitted, an anchor
  * whose contig, position, strand, flag, MAPQ, scores, ALT fields or methylation
- * hypothesis disagree with that region is a fatal error (err_fatal). */
+ * hypothesis disagree with that region is a fatal error (err_fatal).
+ * placement_matched, when supplied, is parallel to a: count unmatched emitted
+ * nonsecondary records only after uncapped MAPQ passes the existing ceilings.
+ * Selection helpers never count emissions; other callers leave it NULL. */
 void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                           bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
                           int anchor_k, const mem_aln_t *anchor,
-                          const mem_alnreg_t *oa = NULL, const int *mapq_cap = NULL);
+                          const mem_alnreg_t *oa = NULL, const int *mapq_cap = NULL,
+                          const uint8_t *placement_matched = NULL);
 
 /* --meth-mapq conversion-blind (mem_meth_mapq). mapq_cap above, when non-NULL, holds each
  * region's cap (255: none): a primary or supplementary record's MAPQ above it is lowered to it,
@@ -935,6 +946,40 @@ int mem_meth_blind_bound(const mem_opt_t *opt, const bntseq_t *bns, const std::v
                          const std::vector<int> &pg, const mem_alnreg_t *ar);
 void mem_meth_blind_rescore(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                             int l_query, const uint8_t *query, mem_alnreg_t *ar);
+/* Snapshot retained ORIGINAL source regions iff one is ALT. The caller owns
+ * snapshot->a and must supply an empty slot. No read-length gate at capture. */
+void mem_meth_project_capture(const mem_alnreg_v *regions, mem_alnreg_v *snapshot);
+/* Free the owned copy and clear the slot for reuse. NULL is allowed. */
+void mem_meth_project_release(mem_alnreg_v *snapshot);
+/* Existing opt-in projection trace only: account side-array capacity changes,
+ * then report capture fraction, peak live bytes (slots + copies) and unmatched
+ * emitted nonsecondary real records with positive final uncapped output MAPQ
+ * at worker close. No counters on the shadow pass. */
+void mem_meth_project_account_slots(size_t old_count, size_t new_count);
+void mem_meth_project_trace_stats(void);
+/* Emission-only diagnostics, after the existing uncapped ceilings; cap helpers
+ * never count records. flags includes any encoded-secondary bits. */
+void mem_meth_project_record_emission(int flags, int final_uncapped_mapq, bool matched);
+/* One update per snapshotted pair, including pairs with zero accepted rescues. */
+void mem_meth_project_record_rescues(size_t accepted_copies);
+/* Independently source-reprice, project and filter; no marking or real side effects. */
+void mem_meth_project_regions(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                               const bseq1_t *read, const mem_alnreg_v *snapshot,
+                               std::vector<mem_alnreg_t> *out);
+/* Same source shadow using the unchanged original read's decoded query and C/G
+ * prefixes from mem_meth_blind_prefix. Borrows read-only arrays for this call. */
+void mem_meth_project_regions_prepared(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                                       int l_query, const mem_alnreg_v *snapshot,
+                                       const std::vector<int> &pc, const std::vector<int> &pg,
+                                       const std::vector<uint8_t> &query, std::vector<mem_alnreg_t> *out);
+/* After real SE marking: placement-matched caps from independent source selection.
+ * Returns 0 only when inactive/ineligible; otherwise fills every cap and optional
+ * placement_matched byte. Matching info is per-call emission provenance, never
+ * counter updates: a zero cap alone cannot distinguish a matched tie from absence. */
+int mem_meth_project_se_caps(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                              const bseq1_t *read, const mem_alnreg_v *real,
+                              const mem_alnreg_v *snapshot, int64_t id, int *cap,
+                              uint8_t *placement_matched = NULL);
 static inline int mem_meth_blind_tmp(const mem_opt_t *opt)
 {
     int tmp = opt->a + opt->b;
@@ -1107,7 +1152,9 @@ int mem_kernel2_core(FMI_search *fmi, const mem_opt_t *opt,
                      /* --alt-project primary: alt_oa[0, nseq), parallel to
                       * regs, receives each read's OA:Z candidate; NULL in
                       * every other mode. */
-                     mem_alnreg_t *alt_oa = NULL);
+                     mem_alnreg_t *alt_oa = NULL,
+                     /* Projection/blind: source snapshots, parallel to regs. */
+                     mem_alnreg_v *alt_src = NULL);
 
 void* _mm_realloc(void *ptr, int64_t csize, int64_t nsize, int16_t dsize);
 
@@ -1267,7 +1314,10 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           int32_t &gcnt, int tid,
                           /* --alt-project primary: the pair's two OA:Z
                            * candidates (see mem_reg2sam); NULL otherwise. */
-                          const mem_alnreg_t *oa = NULL);
+                          const mem_alnreg_t *oa = NULL,
+                          /* Adjacent preprojection snapshots, parallel to a[2].
+                           * Either owned/nonempty slot requires the paired source shadow. */
+                          const mem_alnreg_v *sources = NULL);
 
 /* The resolve half of mem_sam_pe_batch_post (rescue via mem_matesw_batch_post
  * over the kswv results, mem_mark_primary_se, PRIMARY5, mem_seed_capped_sub,
@@ -1296,23 +1346,31 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
  * from mem_pair_resolve_batch_post to emission (mem_meth_blind_pe_cap in bwamem_pair.cpp). A caller
  * of mem_pair_resolve_batch_post that emits its own records must pass one under conversion-blind
  * and cap each end itself; without it the decision is the scoring one. The regions live in
- * thread-local storage, valid until the thread's next shadow. */
+ * thread-local storage, valid until the thread's next pair resolution. Sources
+ * are the adjacent snapshots passed to mem_sam_pe_batch_post; a projection pair
+ * must supply blind even when the caller emits outside the built-in writer. */
 struct mem_meth_blind_pe_t {
     int on;           // the shadow ran (else no end is capped)
     int paired;       // the shadow paired the ends: z[] and q[] are set
+    int placement_matching; // independently projected arrays: match loci, never original indices
     int n_pri[2], z[2], q[2];
     mem_alnreg_v a[2];
     /* each end's regions as the real decision has them, by index: a shadow region's dedup_re_rank
      * (a scratch field) indexes it here, since a rescore can move its span */
     const mem_alnreg_t *orig[2];
 };
+/* Required for every external resolve/emission consumer; each end matches its
+ * own emitted locus. pair=false selects surviving single-end supplementary caps. */
+int mem_meth_blind_pe_cap(const mem_opt_t *opt, const mem_meth_blind_pe_t *blind,
+                          int end, const mem_alnreg_t *real, bool pair = true);
 int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                                 const uint8_t *pac, const mem_pestat_t pes[4],
                                 uint64_t id, bseq1_t s[2], mem_alnreg_v a[2],
                                 kswr_t **myaln, mem_cache *mmc, int32_t &gcnt, int tid,
                                 int n_pri[2], int z[2], int q_se[2],
                                 int *extra_flag_out, int *paired_out,
-                                mem_meth_blind_pe_t *blind = NULL);
+                                mem_meth_blind_pe_t *blind = NULL,
+                                const mem_alnreg_v *sources = NULL);
 
 /* Caller-owned state of one mate-rescue alnreg vector across
  * mem_matesw_batch_post calls: `fixpoint` = 1 when the vector, apart from

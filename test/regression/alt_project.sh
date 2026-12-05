@@ -66,7 +66,7 @@
 #     confidence for identical ambiguous reads, while a mate in distinct flanks
 #     resolves either locus; an asymmetric-reference negative control fails the
 #     uncertainty check, and the paired-confidence experiment keeps placement
-#   * --alt-project is refused with -j, with --meth, without a .alt and with a
+#   * --alt-project is refused with -j, without a .alt and with a
 #     .alt that has no usable line, and --compat-allow-divergent admits it under
 #     --compat (the --compat refusal itself is checked in compat_byte_identical.sh)
 #   * --alt-project-exclude-bed: help lists it; a BED that excludes a .alt line
@@ -75,7 +75,7 @@
 #     --compat-allow-divergent) and logs exact counts, while plain --alt-project
 #     logs no BED; it is refused, with a message naming the cause and no
 #     alignment record, without --alt-project, when repeated, with a missing,
-#     empty or stdin argument, with -j, --meth, --compat, a positive gap or
+#     empty or stdin argument, with -j, --compat, a positive gap or
 #     BWAMEM3_ALT_PROJECT_PAIR_GAP=1, for a missing, malformed or truncated gzip
 #     BED, a BED naming an unknown contig or an ALT contig or reaching past a
 #     contig's end (each message carries the option, the BED path and the line),
@@ -846,7 +846,7 @@ grep -q -i 'unrecognized' exclude.argument.log && fail "exclude.argument reporte
 exclude_refuse exclude.stdin 'requires a named BED file (not stdin)' --alt-project keep-alt --alt-project-exclude-bed - exclude.fa r1.fq r2.fq
 exclude_refuse exclude.emptyarg 'requires a named BED file (not stdin)' --alt-project keep-alt --alt-project-exclude-bed '' exclude.fa r1.fq r2.fq
 exclude_refuse exclude.j 'cannot be combined with -j' -j --alt-project keep-alt --alt-project-exclude-bed exclude.bed exclude.fa r1.fq r2.fq
-exclude_refuse exclude.meth 'cannot be combined with --meth' --meth --alt-project keep-alt --alt-project-exclude-bed exclude.bed exclude.fa r1.fq r2.fq
+# Methylation acceptance (including exclusion) is in meth_alt_project.sh.
 exclude_refuse exclude.compat 'mutually exclusive: --alt-project' --compat bwa-mem --alt-project keep-alt --alt-project-exclude-bed exclude.bed exclude.fa r1.fq r2.fq
 exclude_refuse exclude.gap 'positive --alt-project-min-gap' --alt-project keep-alt --alt-project-min-gap 1 --alt-project-exclude-bed exclude.bed exclude.fa r1.fq r2.fq
 BWAMEM3_ALT_PROJECT_PAIR_GAP=1 exclude_refuse exclude.pairgap 'BWAMEM3_ALT_PROJECT_PAIR_GAP=1' --alt-project keep-alt --alt-project-exclude-bed exclude.bed exclude.fa r1.fq r2.fq
@@ -1114,8 +1114,6 @@ mix_min=$(awk '{ for (i = 2; i <= NF; i++) { split($i, kv, "="); v = kv[2] + 0; 
 # Refusals
 "$BIN" mem -j --alt-project keep-alt fwd.fa r1.fq r2.fq > /dev/null 2> j.log && fail "-j --alt-project keep-alt was accepted"
 grep -q -e "cannot be combined with -j (it needs" j.log || fail "-j --alt-project keep-alt gave the wrong error"
-"$BIN" mem --meth --alt-project keep-alt fwd.fa r1.fq r2.fq > /dev/null 2> m.log && fail "--meth --alt-project keep-alt was accepted"
-grep -q -e "cannot be combined with --meth" m.log || fail "--meth --alt-project keep-alt gave the wrong error"
 "$BIN" mem --alt-project keep-alt noalt.fa r1.fq r2.fq > /dev/null 2> n.log && fail "--alt-project keep-alt without a .alt was accepted"
 grep -q "needs noalt.fa.alt" n.log || fail "--alt-project keep-alt without a .alt gave the wrong error"
 "$BIN" mem --alt-project keep-alt bad.fa r1.fq r2.fq > /dev/null 2> b.log && fail "--alt-project keep-alt with no usable .alt line was accepted"

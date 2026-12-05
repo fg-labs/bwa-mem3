@@ -25,6 +25,7 @@ struct bam_writer_s {
      * the contigs in another order (it is taken verbatim from -H or the index
      * sidecar), so they are mapped by name when written. */
     int32_t   *tid_map;
+    int        n_index_contigs;
     hts_periodic_sync_t sync; /* see hts_periodic_sync.h */
 };
 
@@ -35,7 +36,7 @@ struct bam_writer_s {
  * only name a contig the header lists, labelling it with the wrong one is not
  * an option, and an LN that differs means the header describes another
  * reference (records could extend past the length it declares). */
-static int map_index_contigs(const sam_hdr_t *hdr, const bntseq_t *bns, int32_t **map_out)
+int bam_writer_build_tid_map(const sam_hdr_t *hdr, const bntseq_t *bns, int32_t **map_out)
 {
     *map_out = NULL;
     int32_t *map = (int32_t *)malloc(sizeof(int32_t) * (size_t)(bns->n_seqs > 0 ? bns->n_seqs : 1));
@@ -82,6 +83,26 @@ static int map_index_contigs(const sam_hdr_t *hdr, const bntseq_t *bns, int32_t 
     return 0;
 }
 
+int bam_writer_apply_tid_map(bam1_t *record, const int32_t *map, int n_index_contigs)
+{
+    if (map == NULL) return 0;
+    if (record == NULL) return -1;
+    const int32_t tid = record->core.tid, mtid = record->core.mtid;
+    if (tid < -1 || mtid < -1 || tid >= n_index_contigs || mtid >= n_index_contigs) {
+        fprintf(stderr, "ERROR: record '%s' has an invalid original reference ID\n",
+                bam_get_qname(record));
+        return -1;
+    }
+    if ((tid >= 0 && map[tid] < 0) || (mtid >= 0 && map[mtid] < 0)) {
+        fprintf(stderr, "ERROR: --alt-project primary: record '%s' names an ALT contig "
+                "absent from the output header\n", bam_get_qname(record));
+        return -1;
+    }
+    if (tid >= 0) record->core.tid = map[tid];
+    if (mtid >= 0) record->core.mtid = map[mtid];
+    return 0;
+}
+
 extern char bwa_rg_id[256];
 
 extern "C" {
@@ -114,7 +135,7 @@ bam_writer_t *bam_writer_open(const char *path, const bntseq_t *bns,
         free(text.s);
         if (hdr == NULL) return NULL;
     }
-    if (map_index_contigs(hdr, bns, &tid_map) < 0) goto fail;
+    if (bam_writer_build_tid_map(hdr, bns, &tid_map) < 0) goto fail;
 
     {
         if (compression_level < 0) compression_level = 0;
@@ -139,6 +160,7 @@ bam_writer_t *bam_writer_open(const char *path, const bntseq_t *bns,
         bam_writer_t *w = (bam_writer_t *)calloc(1, sizeof(*w));
         if (w == NULL) { hts_close(fp); goto fail; }
         w->fp = fp; w->hdr = hdr; w->tid_map = tid_map;
+        w->n_index_contigs = bns->n_seqs;
         hts_periodic_sync_init(&w->sync);
         return w;
     }
@@ -151,18 +173,8 @@ fail:
 int bam_writer_write(bam_writer_t *w, struct bam1_t *b)
 {
     if (w == NULL || b == NULL) return -1;
-    if (w->tid_map != NULL) {
-        const int32_t tid = b->core.tid, mtid = b->core.mtid;
-        if (tid >= 0)  b->core.tid  = w->tid_map[tid];
-        if (mtid >= 0) b->core.mtid = w->tid_map[mtid];
-        /* Only --alt-project primary maps a contig to -1 (an ALT): a record or
-         * mate still naming one is an aligner bug, not output to write. */
-        if ((tid >= 0 && b->core.tid < 0) || (mtid >= 0 && b->core.mtid < 0)) {
-            fprintf(stderr, "ERROR: --alt-project primary: record '%s' names an ALT contig "
-                    "absent from the output header\n", bam_get_qname(b));
-            return -1;
-        }
-    }
+    if (w->tid_map != NULL && bam_writer_apply_tid_map(b, w->tid_map, w->n_index_contigs) < 0)
+        return -1;
     if (sam_write1(w->fp, w->hdr, b) < 0) return -1;
     return hts_periodic_sync(&w->sync, w->fp);
 }

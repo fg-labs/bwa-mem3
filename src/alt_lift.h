@@ -131,7 +131,12 @@ int alt_lift_interval(const alt_lift_t *l, int rid, int64_t s, int64_t e, alt_li
  * projected hit is <= that gap times -A. Decisions use one projected snapshot;
  * refused hits retain their original ALT region. Zero disables the gate.
  * The developer-only alt_project_pair_gap alternative bypasses this gate and
- * instead caps confident paired selection downstream, retaining all candidates. */
+ * instead caps confident paired selection downstream, retaining all candidates.
+ * Under methylation, bns and every RID/coordinate must be ORIGINAL-reference.
+ * A successful reverse lift toggles a valid meth_hypothesis (0/1), preserving
+ * meth_strand_hyp = meth_hypothesis XOR (rb >= bns->l_pac). Non-meth and negative
+ * hypotheses are unchanged. Query spans, score/truesc/w and read buffers are
+ * unchanged; a refused lift retains the entire original region. */
 #ifdef __cplusplus
 struct mem_opt_t;
 struct mem_alnreg_t;
@@ -140,8 +145,15 @@ struct mem_alnreg_t;
 void mem_alt_trace_pair(const bntseq_t *bns, const char *stage,
                         const char *name, int read_id, int n, const mem_alnreg_t *a,
                         int n_primary, int selected = -1, int mapq = -1);
+/* SHADOW shares geometry/grouping but never writes OA or real diagnostics. */
+enum mem_alt_pass_t { MEM_ALT_PASS_REAL, MEM_ALT_PASS_SHADOW };
+/* Existing pairwise reference redundancy + >half shorter query overlap rule.
+ * Doubled-coordinate overlap also requires the same reference strand. */
+int mem_alt_same_locus(const struct mem_opt_t *opt, const struct mem_alnreg_t *x,
+                       const struct mem_alnreg_t *y);
 int mem_alt_project(const struct mem_opt_t *opt, const bntseq_t *bns, int n, struct mem_alnreg_t *a,
-                    const char *read_name = NULL, int read_id = -1);
+                    const char *read_name = NULL, int read_id = -1,
+                    mem_alt_pass_t pass = MEM_ALT_PASS_REAL);
 
 /* --alt-project primary: remove every region of a[0..n) still on an ALT contig
  * (those mem_alt_project did not lift), keeping the others in order, and return
@@ -152,9 +164,10 @@ int mem_alt_project(const struct mem_opt_t *opt, const bntseq_t *bns, int n, str
  * computed among the read's other ALT regions as primary marking would
  * (mask_level overlap), so mem_reg2aln gives it the MAPQ it would have had if
  * those were its only hits. Only reads whose record ends up unmapped use it
- * (OA:Z). */
+ * (OA:Z). SHADOW only filters: oa may be NULL and is never written; REAL
+ * requires non-NULL OA storage. Neither pass emits records or counts demotions. */
 int mem_alt_drop_unlifted(const struct mem_opt_t *opt, int n, struct mem_alnreg_t *a,
-                          struct mem_alnreg_t *oa);
+                          struct mem_alnreg_t *oa, mem_alt_pass_t pass = MEM_ALT_PASS_REAL);
 #endif
 
 #endif
