@@ -642,7 +642,10 @@ enum ChainStat {
     CHS_P3_READS,          /* reads whose Pass 3 started on the kept-set index */
     CHS_P3_FALLBACK_READS, /* ... and fell back to the original scan mid-read */
     CHS_P3_BUCKET_WALKS,   /* index queries answered by walking hash buckets */
-    CHS_P3_LINEAR_SCANS,   /* index queries answered by scanning every member */
+    CHS_P3_LINEAR_SCANS,   /* index queries answered by scanning every member: the
+                            * candidate range spans too many buckets */
+    CHS_P3_SMALL_SCANS,    /* ... over a narrower range, because the set was too small
+                            * to have been hashed (P3KeptIndex::SMALL_N) */
     CHS_P3_HEAD_DUPS,      /* buckets skipped because their head slot was walked */
     CHS_FLAT_READS,        /* reads chained entirely on the flat index */
     CHS_FLAT_DECLINED_TIE, /* reads the flat index handed to the kbtree: equal key */
@@ -671,7 +674,7 @@ static struct ChainStatsDumper {
     ~ChainStatsDumper() {
         if (!chain_stats_on()) return;
         fprintf(stderr, "[chain-stats] p3_reads=%llu p3_fallback_reads=%llu p3_bucket_walks=%llu "
-                "p3_linear_scans=%llu p3_head_dups=%llu flat_reads=%llu flat_declined_tie=%llu "
+                "p3_linear_scans=%llu p3_small_scans=%llu p3_head_dups=%llu flat_reads=%llu flat_declined_tie=%llu "
                 "flat_declined_cap=%llu contained_deferred=%llu contained_purged=%llu "
                 "contained_extended=%llu staged_deferred=%llu staged_purged=%llu staged_late=%llu "
                 "staged_batches=%llu staged_full_reads=%llu staged_hash_chains=%llu flat_cap=%d\n",
@@ -679,6 +682,7 @@ static struct ChainStatsDumper {
                 (unsigned long long)g_chain_stats[CHS_P3_FALLBACK_READS].load(),
                 (unsigned long long)g_chain_stats[CHS_P3_BUCKET_WALKS].load(),
                 (unsigned long long)g_chain_stats[CHS_P3_LINEAR_SCANS].load(),
+                (unsigned long long)g_chain_stats[CHS_P3_SMALL_SCANS].load(),
                 (unsigned long long)g_chain_stats[CHS_P3_HEAD_DUPS].load(),
                 (unsigned long long)g_chain_stats[CHS_FLAT_READS].load(),
                 (unsigned long long)g_chain_stats[CHS_FLAT_DECLINED_TIE].load(),
@@ -697,13 +701,13 @@ static struct ChainStatsDumper {
 } g_chain_stats_dumper;
 
 /* Per-thread memo of cal_max_gap over query lengths (byte-identical). The window
- * derivation in mem_chain2aln_across_reads_V2 calls cal_max_gap twice per seed of
- * every chain, but its argument is always a query length in [0, l_query] and its
- * result depends only on that and on the opt fields cal_max_gap reads above. So
- * tabulate it once per thread for every length a batch can ask for; each entry
- * is the value cal_max_gap itself returned. Kept beside cal_max_gap so that its
- * key -- exactly the fields cal_max_gap reads -- is edited with it: a new input
- * to cal_max_gap must be added to key() below. */
+ * derivation and the containment check (pe18_seed_in_container) in
+ * mem_chain2aln_across_reads_V2 call cal_max_gap twice per seed tested, but its argument
+ * is always a query length in [0, l_query] and its result depends only on that and on the
+ * opt fields cal_max_gap reads above. So tabulate it once per thread for every length a
+ * batch can ask for; each entry is the value cal_max_gap itself returned. Kept beside
+ * cal_max_gap so that its key -- exactly the fields cal_max_gap reads -- is edited with
+ * it: a new input to cal_max_gap must be added to key() below. */
 struct CalMaxGapMemo {
     std::vector<int> tab;
     int k[6] = {0, 0, 0, 0, 0, -1};   /* -1: no key yet (w is never negative) */
@@ -3723,6 +3727,18 @@ chain_add_seed(ChainFlat &cf, const mem_opt_t *opt, int64_t l_pac,
 static_assert(CHAIN_RID_PREFETCH_AHEAD >= 1,
               "CHAIN_RID_PREFETCH_AHEAD must look at least one hit ahead");
 
+/* A thread's SA-coordinate buffer for mem_chain_seeds: cap elements at p,
+ * grown by that function and freed when the thread exits. */
+struct sa_coord_scratch_t {
+    int64_t *p = NULL;
+    int64_t  cap = 0;
+    sa_coord_scratch_t() {}
+    ~sa_coord_scratch_t() { if (p != NULL) _mm_free(p); }
+    sa_coord_scratch_t(const sa_coord_scratch_t &) = delete;
+    sa_coord_scratch_t &operator=(const sa_coord_scratch_t &) = delete;
+};
+static thread_local sa_coord_scratch_t t_sa_coord;
+
 /** NEW ONE **/
 void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                      const bntseq_t *bns,
@@ -3755,13 +3771,30 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     /* CHN-12: the per-read `int num[nseq]` counter (zeroed each batch, incremented
      * once per opened chain via a stack-passed pointer) was never read anywhere --
      * pure dead work. Removed along with chain_add_one_seed's num_seqid parameter. */
+    /* sa_coord is this thread's own buffer, kept from one work item to the
+     * next (sa_coord_scratch_t). It used to be allocated and freed per call:
+     * 24 MB at the default -c, of which a call touches a small part, so with
+     * 16 threads taking and returning such blocks the allocator handed out a
+     * different range each time and the pages touched in each stayed
+     * resident. Its contents are dead on entry (every element read is written
+     * first in this call), and capacity never reaches the output, so reusing
+     * a buffer a previous call grew changes nothing but where the data sits. */
     int smem_buf_size = 6000;
-    int64_t *sa_coord = (int64_t *) _mm_malloc(sizeof(int64_t) * opt->max_occ * smem_buf_size, 64);
+    if (t_sa_coord.p == NULL || t_sa_coord.cap < (int64_t)opt->max_occ * smem_buf_size) {
+        _mm_free(t_sa_coord.p);
+        t_sa_coord.p = (int64_t *) _mm_malloc(sizeof(int64_t) * opt->max_occ * smem_buf_size, 64);
+        xassert(t_sa_coord.p != NULL, "out of memory: sa_coord");
+        t_sa_coord.cap = (int64_t)opt->max_occ * smem_buf_size;
+    } else if (opt->max_occ > 0) {
+        /* A buffer an earlier call grew: start from the SMEM count it holds. */
+        smem_buf_size = (int)std::min<int64_t>(t_sa_coord.cap / opt->max_occ, INT_MAX / 2);
+    }
+    int64_t *sa_coord = t_sa_coord.p;
     int64_t seedBufCount = 0;
 
     /* Seed-order refactor (Phase A buffer, Spec S4): one fully-resolved seed per
      * SA hit, sized by RESOLVED-seed count (the prefetch ceiling), NOT SMEM count.
-     * Persisted across reads in this call and freed at function end with sa_coord. */
+     * Persisted across reads in this call and freed at function end. */
     seed_rec_t *recs = NULL;
     int64_t recs_cap = 0;
 
@@ -3841,7 +3874,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     int64_t mypos = 0;          /* cursor into sa_coord, relative to chunk start */
     int64_t sa_n = 0;           /* decoded entries in sa_coord (prefetch bound) */
     int64_t chunk_end = 0;      /* exclusive SMEM index resolved so far */
-    int64_t sa_cap = (int64_t)opt->max_occ * smem_buf_size;   /* sa_coord elements */
+    int64_t sa_cap = t_sa_coord.cap;   /* sa_coord elements */
 
     uint64_t tim = __rdtsc();
     /* Guard on `smem_ptr < num_smem` (unconsumed SMEMs remain), NOT the legacy
@@ -3915,6 +3948,8 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                                                (int64_t)opt->max_occ * smem_buf_size,
                                                sizeof(int64_t));
             xassert(sa_coord != NULL, "out of memory: sa_coord");
+            t_sa_coord.p = sa_coord;
+            t_sa_coord.cap = (int64_t)opt->max_occ * smem_buf_size;
         }
 
         /* Phase A buffer (Spec S4): resolved-seed records for the reorder path.
@@ -3982,6 +4017,8 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                     sa_coord = (int64_t *) _mm_realloc(sa_coord, sa_cap, need, sizeof(int64_t));
                     xassert(sa_coord != NULL, "out of memory: sa_coord");
                     sa_cap = need;
+                    t_sa_coord.p = sa_coord;
+                    t_sa_coord.cap = need;
                 }
                 uint64_t tim_sa = __rdtsc();
                 fmi->get_sa_entries_prefetch(&matchArray[smem_ptr], sa_coord, &cnt_,
@@ -4154,7 +4191,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     } // iterations over input reads
     tprof[MEM_SA_BLOCK][tid] += __rdtsc() - tim;
 
-    _mm_free(sa_coord);
+    /* sa_coord stays with the thread (t_sa_coord). */
     free(recs);
 }
 
@@ -8100,7 +8137,8 @@ struct PendingSeed {
 enum pe18_cand_result { PE18_NOT = 0, PE18_CONTAINED = 1 };
 static inline enum pe18_cand_result
 pe18_seed_in_container(const mem_seed_t *s, const mem_alnreg_t *p,
-                       int l_query, const mem_opt_t *opt)
+                       int l_query, const mem_opt_t *opt,
+                       const CalMaxGapMemo *mg)
 {
     int64_t rd;
     int qd, w, max_gap;
@@ -8113,12 +8151,15 @@ pe18_seed_in_container(const mem_seed_t *s, const mem_alnreg_t *p,
     // qd: distance ahead of the seed on query; rd: on reference
     qd = s->qbeg - p->qb; rd = s->rbeg - p->rb;
     // the maximal gap allowed in regions ahead of the seed
-    max_gap = cal_max_gap(opt, qd < rd? qd : rd);
+    /* mg: the driver's per-thread table of cal_max_gap (prepared for opt and every query
+     * length of the batch), whose lookup returns cal_max_gap's value (the two calls' double
+     * divisions are most of this check's cost on x86); nullptr computes it (P3_XCHECK). */
+    max_gap = mg ? (*mg)(opt, qd < rd? qd : rd) : cal_max_gap(opt, qd < rd? qd : rd);
     w = max_gap < p->w? max_gap : p->w; // bounded by the band width
     if (qd - rd < w && rd - qd < w) return PE18_CONTAINED; // the seed is "around" a previous hit
     // similar to the previous four lines, but this time we look at the region behind
     qd = p->qe - (s->qbeg + s->len); rd = p->re - (s->rbeg + s->len);
-    max_gap = cal_max_gap(opt, qd < rd? qd : rd);
+    max_gap = mg ? (*mg)(opt, qd < rd? qd : rd) : cal_max_gap(opt, qd < rd? qd : rd);
     w = max_gap < p->w? max_gap : p->w;
     if (qd - rd < w && rd - qd < w) return PE18_CONTAINED;
 
@@ -8241,39 +8282,59 @@ static inline void chain_ext_window_bind(ChainExtWindow &win, const mem_chain_t 
  * forces rb >= E - maxspan, so only the buckets covering [E - maxspan, S] are
  * walked. Bucket collisions only add candidates (the box test rejects them).
  * If that range spans many buckets (very long alignments) the compact `recs`
- * array is scanned instead. Boxes are copied at insertion; the alnreg fields
- * they mirror are never written again during the sweep (see above). */
+ * array is scanned instead. Most reads keep only a handful of members, so the
+ * buckets are built lazily: below SMALL_N members `recs` is always scanned and
+ * no head is written (nor cleared for the next read); the member that brings
+ * the set to SMALL_N chains all of them in. Boxes are copied at insertion; the
+ * alnreg fields they mirror are never written again during the sweep (see
+ * above). */
 struct P3KeptReg { int64_t rb, re; int32_t qb, qe; int32_t slot, next; };
 
 struct P3KeptIndex {
     static constexpr int HBITS = 12;                 /* 4096 bucket heads */
     static constexpr int P3_BUCKET_SHIFT = 10;       /* 1 kb of reference per bucket */
     static constexpr int64_t MAX_BUCKET_WALK = 32;   /* else scan recs linearly */
+    static constexpr size_t SMALL_N = 8;             /* fewer members: scan, no buckets */
     std::vector<P3KeptReg> recs;
     std::vector<int32_t> head;
     int64_t maxspan = 0;
+    bool hashed = false;                             /* recs are chained into head */
 
     static inline uint32_t hslot(int64_t bucket) {
         return (uint32_t)(((uint64_t)bucket * 0x9E3779B97F4A7C15ULL) >> (64 - HBITS));
     }
+    /* Chain recs[i] into its bucket. */
+    inline void link(size_t i) {
+        const uint32_t h = hslot(recs[i].rb >> P3_BUCKET_SHIFT);
+        recs[i].next = head[h];
+        head[h] = (int32_t)i;
+    }
     /* Empty the index for the next read: only the heads this read touched. */
     inline void clear() {
-        if (head.empty()) head.assign((size_t)1 << HBITS, -1);
-        for (const P3KeptReg &r : recs) head[hslot(r.rb >> P3_BUCKET_SHIFT)] = -1;
+        if (hashed) {
+            for (const P3KeptReg &r : recs) head[hslot(r.rb >> P3_BUCKET_SHIFT)] = -1;
+            hashed = false;
+        }
         recs.clear();
         maxspan = 0;
     }
     inline void insert(const mem_alnreg_t *p, int slot) {
-        const uint32_t h = hslot(p->rb >> P3_BUCKET_SHIFT);
-        const P3KeptReg r = { p->rb, p->re, p->qb, p->qe, (int32_t)slot, head[h] };
+        const P3KeptReg r = { p->rb, p->re, p->qb, p->qe, (int32_t)slot, -1 };
         const int64_t span = r.re - r.rb;
         if (recs.empty() || span > maxspan) maxspan = span;
-        head[h] = (int32_t)recs.size();
         recs.push_back(r);
+        if (hashed) {
+            link(recs.size() - 1);
+        } else if (recs.size() == SMALL_N) {
+            if (head.empty()) head.assign((size_t)1 << HBITS, -1);
+            for (size_t i = 0; i < SMALL_N; ++i) link(i);
+            hashed = true;
+        }
     }
     /* true iff some member satisfies pe18_seed_in_container(s, member) == CONTAINED */
     inline bool contains(const mem_seed_t *s, const mem_alnreg_t *av_a,
-                         int l_query, const mem_opt_t *opt) const {
+                         int l_query, const mem_opt_t *opt,
+                         const CalMaxGapMemo *mg) const {
         if (recs.empty()) return false;
         const int64_t S = s->rbeg, E = s->rbeg + s->len;
         const int qS = s->qbeg, qE = s->qbeg + s->len;
@@ -8282,11 +8343,11 @@ struct P3KeptIndex {
         const P3KeptReg *R = recs.data();
         auto hit = [&](const P3KeptReg &r) -> bool {
             return r.rb <= S && r.re >= E && r.qb <= qS && r.qe >= qE &&
-                   pe18_seed_in_container(s, &av_a[r.slot], l_query, opt) == PE18_CONTAINED;
+                   pe18_seed_in_container(s, &av_a[r.slot], l_query, opt, mg) == PE18_CONTAINED;
         };
         const int64_t b_lo = lo >> P3_BUCKET_SHIFT, b_hi = S >> P3_BUCKET_SHIFT;
-        if (b_hi - b_lo >= MAX_BUCKET_WALK) {
-            chain_stat(CHS_P3_LINEAR_SCANS);
+        if (!hashed || b_hi - b_lo >= MAX_BUCKET_WALK) {
+            chain_stat(b_hi - b_lo >= MAX_BUCKET_WALK ? CHS_P3_LINEAR_SCANS : CHS_P3_SMALL_SCANS);
             for (size_t t = 0, n = recs.size(); t < n; ++t) if (hit(R[t])) return true;
             return false;
         }
@@ -8424,6 +8485,7 @@ struct StageCtx {
     mem_cache *mmc;
     int      tid;
     ChainExtWindow &ext_win;  /* per-chain shared reference and query windows */
+    const UngappedX2 *x2;     /* the one-past-threshold HIT certificate's per-call guards */
 #if BWAMEM3_UGP_PROFILE
     int     &numPairsLeft128;
     int     &numPairsLeft16;
@@ -8626,7 +8688,7 @@ static inline void stage_seed_extension(
         //   TIGHT    → save sp.tight_band (--adaptive-band stop; the probe rung reads sp.probe_band).
         //   FALLBACK → use opt->w.
         /* D3 (--meth, PR-4): the ungapped fast path scores with
-         * opt->a/opt->b hardcoded (ungapped_analyze) — it CANNOT
+         * opt->a/opt->b hardcoded (ungapped_analyze_pb_x2) — it CANNOT
          * express the asymmetric OT/OB matrix, so a HIT would
          * mis-penalize every bisulfite conversion (read T at ref C)
          * as a mismatch and commit a wrong a->score. Disable it under
@@ -8635,7 +8697,7 @@ static inline void stage_seed_extension(
         if (!opt->meth_mode && sp.len1 >= sp.len2 && sp.len2 <= FP_N_MAX) {
             tprof[UGP_L_ATTEMPT][tid]++;
             int fp_score, fp_qle, fp_gscore, fp_gtle, fp_band, fp_pband;
-            int fp_st = ungapped_analyze_pb(qs, rs, sp.len2,
+            int fp_st = ungapped_analyze_pb_x2(qs, rs, sp.len2, sp.len1, ctx.x2,
                                             sp.h0, opt->a, opt->b,
                                             fp_o_min, fp_e_min,
                                             fp_x_threshold, opt->w, opt->zdrop,
@@ -8943,7 +9005,7 @@ static inline void stage_seed_extension(
             tprof[UGP_R_ATTEMPT][tid]++;
             int fp_h0 = a->score;  // the real h0 for right ext
             int fp_score, fp_qle, fp_gscore, fp_gtle, fp_band, fp_pband;
-            int fp_st = ungapped_analyze_pb(qs, rs, sp.len2,
+            int fp_st = ungapped_analyze_pb_x2(qs, rs, sp.len2, sp.len1, ctx.x2,
                                             fp_h0, opt->a, opt->b,
                                             fp_o_min, fp_e_min,
                                             fp_x_threshold, opt->w, opt->zdrop,
@@ -9045,6 +9107,17 @@ static inline void stage_seed_extension(
     (void)flag; (void)pr;   /* dead scratch retained verbatim from the inline body */
 }
 
+/* A thread's seed-order buffer for mem_chain2aln_across_reads_V2: cap elements
+ * at p, grown by that function and freed when the thread exits. */
+struct seed_order_scratch_t {
+    uint32_t *p = NULL;
+    size_t    cap = 0;
+    seed_order_scratch_t() {}
+    ~seed_order_scratch_t() { free(p); }
+    seed_order_scratch_t(const seed_order_scratch_t &) = delete;
+    seed_order_scratch_t &operator=(const seed_order_scratch_t &) = delete;
+};
+
 void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                                    const uint8_t *pac, bseq1_t *seq_, int nseq,
                                    mem_chain_v* chain_ar, mem_alnreg_v *av_v,
@@ -9110,7 +9183,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         seqBufLeftRef, seqBufRightRef, seqBufLeftQer, seqBufRightQer,
         leftRefOffset, rightRefOffset, leftQerOffset, rightQerOffset,
         numPairsLeft, numPairsRight,
-        wsize_pair, wsize_buf_ref, wsize_buf_qer, mmc, tid, ext_win
+        wsize_pair, wsize_buf_ref, wsize_buf_qer, mmc, tid, ext_win, nullptr
 #if BWAMEM3_UGP_PROFILE
         , numPairsLeft128, numPairsLeft16, numPairsLeft1
 #endif
@@ -9128,8 +9201,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 
     // Ungapped fast-path threshold, computed once per call from the scoring
     // model: the largest mismatch count X for which an ungapped diagonal is
-    // provably optimal, so ungapped_analyze may return FP_STATUS_HIT and skip
-    // the banded SW entirely.
+    // provably optimal, so ungapped_analyze_pb_x2 may return FP_STATUS_HIT and
+    // skip the banded SW entirely (at X + 1 only when UngappedX2 certifies it).
     //
     // An ungapped walk carrying X mismatches scores X*(a+b) below the all-match
     // diagonal. The cheapest gapped alternative pays at least one gap open plus
@@ -9170,7 +9243,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     // scoring scheme tested, so raising FP_N_MAX does not reopen this.
     //
     // The fast path is disabled entirely under --meth (see the three call sites
-    // below), since ungapped_analyze hardcodes symmetric opt->a/opt->b and
+    // below), since the analyzer hardcodes symmetric opt->a/opt->b and
     // cannot express the asymmetric OT/OB matrix. This bound is not consulted
     // there.
     const int fp_o_min = opt->o_del < opt->o_ins ? opt->o_del : opt->o_ins;
@@ -9179,7 +9252,12 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     // provable, or at -w below 2, where the ladder cannot accept its first rung
     // and would record a->w = 2*opt->w (HIT envelope E1, ungapped_ext.h).
     const int fp_x_threshold = ungapped_x_threshold(opt->a, opt->b, fp_o_min, fp_e_min, opt->w);
-    // (fp_o_min, fp_e_min above are reused directly by ungapped_analyze.)
+    /* One mismatch past fp_x_threshold: the shifted-diagonal HIT certificate's guards
+     * (UngappedX2, ungapped_ext.h); its T is 0 (off) for a scoring outside them. */
+    const UngappedX2 fp_x2 = ungapped_x2_make(opt->a, opt->b, opt->o_del, opt->e_del,
+                                              opt->o_ins, opt->e_ins, fp_x_threshold, opt->zdrop);
+    sctx.x2 = &fp_x2;   /* before the first stage_seed_extension call: NULL is "x2 off" */
+    // (fp_o_min, fp_e_min above are reused directly by ungapped_analyze_pb_x2.)
 
     int srt_size = MAX_SEEDS_PER_READ, fac = FAC;
     uint64_t *srt = (uint64_t *) malloc(srt_size * 8);
@@ -9192,8 +9270,21 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 #else
     const int seeds_per_read_eff = SEEDS_PER_READ;
 #endif
-    uint32_t *srtgg = (uint32_t*) malloc(nseq * seeds_per_read_eff * fac * sizeof(uint32_t));
-    xassert(srtgg != NULL, "out of memory: srtgg");
+    /* srtgg is this thread's own buffer, kept from one work item to the next
+     * (seed_order_scratch_t), for the reason given at sa_coord in
+     * mem_chain_seeds: it was a multi-megabyte block allocated and freed per
+     * call. Every element read below is written first in this call. */
+    static thread_local seed_order_scratch_t t_srtgg;
+    {
+        const size_t want = (size_t) nseq * seeds_per_read_eff * fac;
+        if (t_srtgg.p == NULL || t_srtgg.cap < want) {
+            free(t_srtgg.p);
+            t_srtgg.p = (uint32_t *) malloc(want * sizeof(uint32_t));
+            xassert(t_srtgg.p != NULL, "out of memory: srtgg");
+            t_srtgg.cap = want;
+        }
+    }
+    uint32_t *srtgg = t_srtgg.p;
 
     int spos = 0;
 
@@ -9300,7 +9391,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
      * block, so with the two-wave path off this is a pure refactor
      * (byte-identical). The `max` local is a dead write here (never read), kept
      * verbatim. */
-    /* cal_max_gap memo for derive_chain_window (byte-identical; see CalMaxGapMemo). */
+    /* cal_max_gap memo for derive_chain_window and pe18_seed_in_container (see CalMaxGapMemo). */
     static thread_local CalMaxGapMemo mg_memo;
     {
         int max_lq = 0;
@@ -9488,11 +9579,18 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                 do {
                     fac <<= 1;
                 } while ((spos + c->n) > seeds_per_read_eff * fac * nseq);
-                uint32_t *srtgg_new = (uint32_t *) realloc(srtgg, nseq * seeds_per_read_eff * fac * sizeof(uint32_t));
-                // realloc may move the block; use srtgg directly everywhere (no
-                // aliasing local pointer to go stale). Fail closed on OOM.
-                xassert(srtgg_new != NULL, "out of memory: srtgg");
-                srtgg = srtgg_new;
+                // The thread's buffer may already be that large (an earlier
+                // work item grew it); only then is there nothing to move.
+                const size_t want = (size_t) nseq * seeds_per_read_eff * fac;
+                if (want > t_srtgg.cap) {
+                    uint32_t *srtgg_new = (uint32_t *) realloc(srtgg, want * sizeof(uint32_t));
+                    // realloc may move the block; use srtgg directly everywhere (no
+                    // aliasing local pointer to go stale). Fail closed on OOM.
+                    xassert(srtgg_new != NULL, "out of memory: srtgg");
+                    srtgg = srtgg_new;
+                    t_srtgg.p = srtgg;
+                    t_srtgg.cap = want;
+                }
             }
 
             for (int i = 0; i < c->n; ++i)
@@ -10011,7 +10109,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
             // Skip pairs already analyzed at construction time (a->score
             // was non-(-1) then; UGP_R_ATTEMPT and outcome counters fired
             // there). Without this guard, those pairs would double-count.
-            // !opt->meth_mode: ungapped_analyze hardcodes symmetric opt->a/opt->b
+            // !opt->meth_mode: the analyzer hardcodes symmetric opt->a/opt->b
             // and cannot honor the per-strand asymmetric matrix, so a HIT here
             // would fill a->score / qe / re from symmetric scoring and compact
             // the pair out, bypassing the asymmetric banded SW. The two
@@ -10022,7 +10120,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                 const uint8_t *qs = seqBufRightQer + sp->idq;
                 const uint8_t *rs = seqBufRightRef + sp->idr;
                 int fp_score, fp_qle, fp_gscore, fp_gtle, fp_band, fp_pband;
-                int fp_st = ungapped_analyze_pb(qs, rs, sp->len2, sp->h0,
+                int fp_st = ungapped_analyze_pb_x2(qs, rs, sp->len2, sp->len1, &fp_x2, sp->h0,
                                                  opt->a, opt->b,
                                                  fp_o_min, fp_e_min,
                                                  fp_x_threshold, opt->w, opt->zdrop,
@@ -10433,7 +10531,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                     /* container must be a live, extended root (C1 guarantees it
                      * is never itself deferred); guard defensively. */
                     if (!(cp->qb == -1 && cp->qe == -1) &&
-                        pe18_seed_in_container(ps, cp, gl_query, opt) == PE18_CONTAINED)
+                        pe18_seed_in_container(ps, cp, gl_query, opt, &mg_memo) == PE18_CONTAINED)
                         purge = true;
                 }
                 if (purge) {
@@ -10569,14 +10667,14 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                     /* Only the boolean `v < lim[l]` of the scan below is consumed
                      * (v is reassigned before its next read), and the index
                      * evaluates exactly that. */
-                    v = p3_kept.contains(s, av->a, l_query, opt) ? 0 : lim[l];
+                    v = p3_kept.contains(s, av->a, l_query, opt, &mg_memo) ? 0 : lim[l];
 #ifdef BWA_MEM3_DEBUG_P3_XCHECK
-                    {   /* cross-check the index against the original scan */
+                    {   /* cross-check the index and the memo against the original scan */
                         int xv = 0;
                         for (int xi = 0; xi < av->n && xv < lim[l]; ++xi) {
                             const mem_alnreg_t *xp = &av->a[xi];
                             if (xp->qb == -1 && xp->qe == -1) continue;
-                            if (pe18_seed_in_container(s, xp, l_query, opt) == PE18_CONTAINED) break;
+                            if (pe18_seed_in_container(s, xp, l_query, opt, nullptr) == PE18_CONTAINED) break;
                             xv++;
                         }
                         xassert((xv < lim[l]) == (v < lim[l]), "P3 index disagrees with the scan");
@@ -10594,7 +10692,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                          * above): CONTAINED -> the seed is "around" p, stop scanning
                          * (break); NOT -> p does not contain s, count it (v++) and
                          * keep scanning. Byte-identical to the prior inline body. */
-                        if (pe18_seed_in_container(s, p, l_query, opt) == PE18_CONTAINED)
+                        if (pe18_seed_in_container(s, p, l_query, opt, &mg_memo) == PE18_CONTAINED)
                             break;
                         v++;
                     }
@@ -10731,7 +10829,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
             xassert(again < 0, "staged extension: Pass 3 paused on a read with nothing deferred left");
         }
     }
-    free(srtgg);
+    /* srtgg stays with the thread (t_srtgg). */
     free(srt);
     free(meth_qbuf);  /* D3 (--meth, PR-4): original-read 2-bit scratch; NULL outside --meth */
     // tprof[MEM_ALN2_DOWN][tid] += __rdtsc() - tim;

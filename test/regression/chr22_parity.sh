@@ -28,6 +28,12 @@
 #   CHR22_UPSTREAM_OUT — producer mode: run only the upstream-bwa side, write
 #                    its normalized form to this path and exit. BWA_MEM3 and
 #                    CHR22_FA are not needed in this mode.
+#   CHR22_EXPECT_X2_XCHECK — 1 for a BWA_MEM3 built with
+#                    BWA_MEM3_DEBUG_UNGAPPED_XCHECK: require the count that
+#                    build prints at exit ("[ungapped-x2-xcheck] rescored=N",
+#                    the one-past-threshold HITs it rescored with ksw_extend2)
+#                    to be present and > 0, so the cross-check provably ran
+#                    (the line is printed only once a HIT has been rescored).
 set -euo pipefail
 
 # Checked explicitly rather than with ${VAR:?}, which exits with a bare shell
@@ -112,4 +118,24 @@ else
     echo "FAIL: chr22 parity diff; first 40 lines:"
     diff "$upstream" "$CHR22_SIM_DIR/bwamem3.normalized.sam" | head -40
     exit 1
+fi
+
+if [[ ${CHR22_EXPECT_X2_XCHECK:-0} == 1 ]]; then
+    # `|| true`: under pipefail a missing line must reach the FAIL: below.
+    rescored=$({ grep -o '\[ungapped-x2-xcheck\] rescored=[0-9]*' "$CHR22_SIM_DIR/bwamem3.log" || true; } \
+        | tail -n 1 | cut -d= -f2)
+    if [[ -z $rescored ]]; then
+        # The count is printed only once a HIT has been rescored, so a missing line means either
+        # that or a BWA_MEM3 built without the macro.
+        echo "FAIL: CHR22_EXPECT_X2_XCHECK=1 but bwamem3.log has no [ungapped-x2-xcheck] count:" \
+            "no HIT was certified one mismatch past the threshold, or BWA_MEM3 was built" \
+            "without BWA_MEM3_DEBUG_UNGAPPED_XCHECK"
+        exit 1
+    fi
+    if [[ $rescored -eq 0 ]]; then
+        echo "FAIL: the ungapped x2 cross-check rescored no HIT (rescored=0): no extension was" \
+            "committed through the one-past-threshold certificate"
+        exit 1
+    fi
+    echo "PASS: the ungapped x2 cross-check rescored $rescored one-past-threshold HITs with ksw_extend2"
 fi

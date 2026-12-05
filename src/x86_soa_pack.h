@@ -3,8 +3,7 @@
  * (kswv mate rescue, bandedSWA extension), 8-bit lanes (x86_soa_pack) and
  * 16-bit lanes (x86_soa_pack_u16): the x86 counterpart of the tiled packing
  * the NEON batch wrappers use (neon_soa_pack.h; the headers share the same
- * contract). Its bounded tile load, x86_soa_tail16, also loads the < 16-base
- * tail of ungapped_analyze (src/ungapped_ext.h); its contract binds both.
+ * contract).
  *
  * The kernels read their sequences in SoA form: row k holds position k of
  * every lane, SIMD_WIDTH8 bytes (or SIMD_WIDTH16 halfwords) per row. The
@@ -31,9 +30,9 @@
 
 /* The first r = len - kb bytes of a boundary tile (positions [kb, len), 1 <= r <= 15) in bytes
  * [0, r) of a vector, read without touching memory outside [seq, seq + len); bytes [r, 16) are
- * unspecified. Callers: x86_soa_piece16 and ungapped_analyze (src/ungapped_ext.h). len >= 16:
- * the last r of the 16 bytes ending at seq + len, one load and one shuffle. A shorter sequence
- * (kb == 0) is read as its first and last a bytes, a the largest power of two <= len. */
+ * unspecified. Caller: x86_soa_piece16. len >= 16: the last r of the 16 bytes ending at
+ * seq + len, one load and one shuffle. A shorter sequence (kb == 0) is read as its first and last
+ * a bytes, a the largest power of two <= len (ungapped_ext.h's ungapped_short_load copies this). */
 static inline __m128i x86_soa_tail16(const uint8_t *seq, int len, int kb)
 {
     const __m128i iota = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
