@@ -4,6 +4,7 @@
 #define BWA_MEM3_ALN_METH_SEARCH_H
 #include <limits.h>
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <utility>
 #include <set>
@@ -350,6 +351,41 @@ int aln_meth_prove_nohit(aln_meth_slot_t *x, const gap_job_t *j);
  * outcomes: a no-hit end the proof would complete can then stop incomplete at -m and, in paired-end
  * runs, go unrescued. Where -m does not bind, the output is the same either way. */
 extern int aln_meth_prove_enable;
+/* Plain aln: the same pigeonhole proof on the plain index, whose text is the original pac
+ * (aln_meth_ref_t::plain). aln_plain_prove_begin sets it for a plain run's main search and
+ * aln_plain_prove_end clears it; null leaves the stock search as it was. gap_job_start tries a read
+ * with no exact occurrence before its search starts, when a gate on the proof's measured cost and
+ * saving says it is worth trying (aln_meth.cpp). A proof ends the read with no hit, which is what
+ * the stock search would end with: under BWA_MODE_GAPE every stock hit is an alignment within
+ * max_diff unit edits. Some proven reads are probes: their search runs anyway (same result) to time
+ * what a proof saves, and aln_plain_probe_done takes the sample when the read is done
+ * (j->probe_entry set). */
+extern const aln_meth_ref_t *aln_plain_prove_ref;
+/* Unit-test hooks, not options. aln_plain_prove_force: 0 (the default) lets the gate decide; 1 tries
+ * every eligible read, with no probes, so a proof ends it; -1 tries none. The output must be the
+ * same in all three. aln_plain_prove_ends counts the reads a proof ended, forced or not. */
+extern int aln_plain_prove_force;
+extern std::atomic<long> aln_plain_prove_ends;
+void aln_plain_prove_begin(const aln_meth_ref_t *ref, int n_threads);
+void aln_plain_prove_end(void);
+int aln_plain_prove_nohit(gap_job_t *j, const bwt_t *bwt);
+void aln_plain_probe_done(const gap_job_t *j);
+/* Unit-test hooks for the gate's run-level state (aln_meth.cpp), never called by the aligner:
+ * aln_plain_gate_get reads the counters (and trial() and pays() on them), aln_plain_gate_set
+ * writes them; aln_plain_gate_attempt counts one attempt in a bin that proves (proven 0 or 1, its
+ * time in ns) as aln_plain_prove_nohit does after a proof; aln_plain_gate_pass passes over n
+ * eligible reads of bins that prove, as aln_plain_prove_nohit does while the run is off;
+ * aln_plain_gate_probe makes j a probe started now on the calling thread, as aln_plain_prove_nohit
+ * does for a proven probe (j->probe_entry set when an entry is free). */
+struct aln_plain_gate_t {
+    int64_t att, tried, proven, cost, sn, saved, gave_up, wait, wait_len;
+    bool trial, pays;
+};
+aln_plain_gate_t aln_plain_gate_get(void);
+void aln_plain_gate_set(const aln_plain_gate_t *g);
+void aln_plain_gate_attempt(int proven, int64_t ns);
+void aln_plain_gate_pass(int64_t n);
+void aln_plain_gate_probe(gap_job_t *j);
 void aln_meth_report(int, int, const aln_meth_read_t *);
 // Finishes a read (stores its occ as hits; see aln_meth_store_loci), then trims it to its main hit
 // (an incomplete read always; a complete one when it has more than max_xa_hits + 1 loci).

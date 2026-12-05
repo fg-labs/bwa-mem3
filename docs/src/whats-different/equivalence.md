@@ -226,8 +226,26 @@ equal incomplete counts, on x86_64 Sapphire Rapids at the AVX-512BW tier and wit
 Graviton4 with NEON (the NA12878 and Twist pairs, and the single-end NA12878, Twist and 2x150
 reads). No pair changed on these sets. This is an observation on these inputs, not a general
 guarantee: input where proven ends meet a binding `-m` can change as described above.
-Output without `--meth` is byte-identical: the proof runs only in the `--meth`
+Output without `--meth` was byte-identical under #787, whose proof ran only in the `--meth`
 search.
+
+Since [#790](https://github.com/fg-labs/bwa-mem3/pull/790), plain `aln` (no `--meth`; not under a
+positive `-e`, nor with `--known-snvs`, nor with penalties whose search scores might not fit its
+stack) can also end a read with no exact occurrence on the same proof, run on the plain index.
+Such a read ends with no hit, as its full search would, so the output is meant to be unchanged. On
+1 million single-end reads and 1 million pairs (also with `--short-insert`) of ultrashort EM-seq
+and 5-base reads aligned unconverted to hg19 (an x86_64 host at the AVX-512BW and AVX2 tiers,
+clang 19.1.7), plain output (non-`@PG` lines) was byte-identical to #787 and to stock bwa 0.7.19
+(`aln` with `samse`/`sampe`); on 1 million synthetic pairs per chemistry on hg19 chr22 (Graviton4,
+arm64, NEON tier; compiler not recorded) it was byte-identical to #787. With the cost gate as it
+now is (decided on a trial of 4,096 attempts), plain output was byte-identical to #787 in every
+run of these cells: on hg38, 1 million single-end reads and 1 million pairs of unconverted EM-seq
+and of whole-genome reads (HG00096), with the index attached from shared memory (the single-end
+reads also with it loaded privately); and on hg38 chr22 indexed alone, 1 million synthetic 70-base
+reads with 1-2 or 6-7 substitutions (an Intel Sapphire Rapids r7i.4xlarge, x86_64 with AVX-512,
+and an AWS Graviton4 r8g.4xlarge, arm64 with NEON, both built with clang 19.1.7; plain `aln` has
+no SIMD-tier dispatch; the proof on in some cells, off in others). These are observations on those
+runs, not a guarantee for other inputs.
 
 <div class="warning" style="border:3px solid #2e7d32;border-radius:8px;padding:1rem 1.25rem;margin:1.25rem 0;background:#e8f5e9;color:#1b1b1b;">
 <strong style="font-size:1.35em;display:block;margin-bottom:0.4rem;">✅ No alignment record bwa-mem2 emits is changed or removed — and on the cell re-measured for 0.7.1 its primary alignments are reproduced exactly.</strong>

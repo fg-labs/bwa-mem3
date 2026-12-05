@@ -21,6 +21,7 @@
 #include <cerrno>
 #include <initializer_list>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1335,6 +1336,19 @@ TEST_CASE("aln_search: ALN_GROUP is 12 on every arm64 target and 8 elsewhere"
 #endif
 }
 
+// The search steps through gap_slot_core_t, whose first member is the job: plain aln's no-hit proof
+// keeps only gap_job_t::probe_entry there, in the job's tail padding, and its probe times in a
+// per-thread table, so the job stays 256 bytes and the slot 368 (64-bit targets), with the slot's
+// other members at the offsets they had before the proof. Moving the times back into the job made
+// it 272 bytes and moved ww, sw and state by 16.
+TEST_CASE("aln_search: the plain proof leaves gap_job_t and gap_slot_core_t at their sizes"
+          * doctest::test_suite("unit/aln_search")) {
+    REQUIRE(sizeof(void *) == 8); // the sizes below are for 64-bit targets
+    CHECK(sizeof(ba::gap_job_t) == 256);
+    CHECK(sizeof(ba::gap_slot_core_t) == 368);
+    CHECK(offsetof(ba::gap_slot_core_t, ww) == 256);
+}
+
 // gap_slots_run's slot states: batches smaller than, equal to and just over the group size
 // (ALN_GROUP: 8, or 12 on arm64), all within one ALN_CLAIM_CHUNK, so the first thread to
 // claim searches the whole batch and the others get no read; some slots never fill or go empty
@@ -2019,4 +2033,25 @@ TEST_CASE("aln_search: a 65535-base read that matches nothing gives no hit"
     ba::aln_search_batch(ix.bwt, b.n, b.seqs, &opt, 1);
     REQUIRE(b.n == 1);
     CHECK(b.seqs[0].n_aln == 0);
+}
+
+TEST_CASE("aln_search: gap_scores_fit holds only when no score within the limits can reach the stack bound"
+          * doctest::test_suite("unit/aln_search")) {
+    namespace ba = bwa_aln;
+    ba::gap_opt_t *o = ba::gap_init_opt();
+    REQUIRE((o->mode & BWA_MODE_GAPE) != 0);
+    o->max_diff = 4;
+    CHECK(ba::gap_scores_fit(o, ba::GAP_SCORE_LIMIT)); // the defaults
+    o->max_diff = 3; o->s_gapo = o->s_gape = 1;
+    o->s_mm = 682; CHECK(ba::gap_scores_fit(o, ba::GAP_SCORE_LIMIT));  // 3 x 682 = 2046
+    o->s_mm = 683; CHECK(!ba::gap_scores_fit(o, ba::GAP_SCORE_LIMIT)); // 3 x 683 = 2049
+    o->s_mm = 2048; CHECK(!ba::gap_scores_fit(o, ba::GAP_SCORE_LIMIT)); // one mismatch is too much
+    o->s_mm = 3; o->s_gapo = 700; CHECK(!ba::gap_scores_fit(o, ba::GAP_SCORE_LIMIT)); // gap opens too
+    o->s_gapo = 11; o->s_gape = 700; CHECK(!ba::gap_scores_fit(o, ba::GAP_SCORE_LIMIT)); // extensions too
+    // without GAPE, extensions are not differences: up to max_gape of them come on top
+    o->mode &= ~BWA_MODE_GAPE; o->s_gape = 4; o->max_gape = 6;
+    CHECK(ba::gap_scores_fit(o, 3 * 11 + 6 * 4 + 1));
+    CHECK(!ba::gap_scores_fit(o, 3 * 11 + 6 * 4));
+    o->max_diff = INT_MAX; CHECK(!ba::gap_scores_fit(o, ba::GAP_SCORE_LIMIT));
+    free(o);
 }
