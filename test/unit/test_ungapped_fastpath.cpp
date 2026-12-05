@@ -342,13 +342,13 @@ TEST_CASE("unit/ungapped_fastpath: guard E1 -- at -w 1 the ladder records a->w =
 
 TEST_CASE("unit/ungapped_fastpath: an ambiguous base anywhere, including the tail, falls back"
           * doctest::test_suite("unit/ungapped_fastpath")) {
-    // The tail (< 16 bases past the last 16-wide block) tests ambiguity apart from the
-    // blocks (one masked 16-byte step on x86 AVX2 and up, a branch-free loop that decides
-    // after the last base elsewhere), so pin it per tail position, on each side. The
+    // The tail (< 16 bases past the last 16-wide block) is its own 16-byte step (the
+    // 16 bytes ending at N, or below 16 bases two overlapping short loads), so pin
+    // ambiguity per tail position, on each side. The
     // codes cover every bit above the two base bits (4, 8, 16, 64, 128) and values whose
     // low two bits alias a real base (5, 15, 255), so a mask narrower than ~3 is caught.
-    // Below 16 bases the whole read is the tail (on AVX2, x86_soa_tail16's short-read
-    // loads); N = 16 has an empty tail, so its perfect diagonal must still be a HIT.
+    // Below 16 bases the whole read is the tail; N = 16 has an empty tail, so its
+    // perfect diagonal must still be a HIT.
     // Full blocks must reject the same unsigned ambiguous codes as the tail.
     ExtScoring sc; sc.a = 1; sc.b = 4; sc.o_del = sc.o_ins = 6; sc.e_del = sc.e_ins = 1;
     sc.pen_clip = 5; sc.zdrop = 100; sc.fill_mat();
@@ -770,4 +770,202 @@ TEST_CASE("unit/ungapped_fastpath: HIT, E2, ambiguous, too long and fast-path-of
     REQUIRE(o.status == FP_STATUS_FALLBACK);
     REQUIRE(o.pb == 0);
     REQUIRE(o.tb == kUnwritten);
+}
+
+namespace {
+
+// The analyzer as it was before the vector scan (one 16-byte step per block with an
+// ambiguity reduction and branch per block, then the tail), in its scalar form: an
+// ambiguity test and a mismatch bit per base over [0, N), the same per-base walk the
+// run walk is pinned to, and the same HIT / TIGHT / FALLBACK and probe-band logic.
+// The parity case below runs the production analyzer against it.
+int ref_analyze_pb_v0(const uint8_t *qs, const uint8_t *rs, int N, int h0, int a, int b,
+                      int o_min, int e_min, int x_threshold, int default_w, int zdrop,
+                      int *out_score, int *out_qle, int *out_gscore, int *out_gtle,
+                      int *out_tight_band, int *out_probe_band) {
+    *out_probe_band = 0;
+    if (N <= 0 || N > FP_N_MAX || x_threshold < 0) return FP_STATUS_FALLBACK;
+    uint64_t mis[FP_MIS_NWORDS] = {0};
+    int total_mis = 0;
+    for (int i = 0; i < N; ++i) {
+        if ((qs[i] | rs[i]) & ~3u) return FP_STATUS_FALLBACK;
+        if (qs[i] != rs[i]) { ++total_mis; mis[i >> 6] |= 1ULL << (i & 63); }
+    }
+    int max_sc, max_i, cur;
+    ungapped_walk_mis_perbase(mis, N, h0, a, b, &max_sc, &max_i, &cur);
+    if (total_mis > x_threshold) {
+        const int64_t numerator = (int64_t)N * a + h0 - max_sc - o_min;
+        int band;
+        if (numerator <= 0) band = 0;
+        else if (e_min <= 0) band = default_w;
+        else {
+            band = (int)((numerator + e_min - 1) / e_min);
+            if (band > default_w) band = 0;
+        }
+        *out_probe_band = numerator <= 0 ? FP_PROBE_BAND_NUM0 : band;
+        if (N > FP_TIGHT_MAX) return FP_STATUS_FALLBACK;
+        *out_tight_band = band;
+        *out_score = max_sc; *out_qle = 0; *out_gscore = 0; *out_gtle = N;
+        return FP_STATUS_TIGHT;
+    }
+    if (zdrop > 0 && (int64_t)b * total_mis > zdrop) return FP_STATUS_FALLBACK;
+    if (total_mis == 0 && h0 > 0) {
+        *out_score = *out_gscore = h0 + N * a;
+        *out_qle = *out_gtle = N;
+        *out_tight_band = 0;
+        return FP_STATUS_HIT;
+    }
+    *out_score = max_sc; *out_qle = max_i; *out_gscore = cur; *out_gtle = N;
+    *out_tight_band = 0;
+    return FP_STATUS_HIT;
+}
+
+// Every output of one analyzer call, preset to sentinels so an unwritten field compares
+// as unwritten.
+struct AllOut { int status, score, qle, gscore, gtle, tb, pb; };
+
+template <class F>
+AllOut run_all(F f, const uint8_t *q, const uint8_t *t, int N, int h0, const ExtScoring &sc, int w) {
+    AllOut o;
+    o.score = 0x11111111; o.qle = 0x22222222; o.gscore = 0x33333333; o.gtle = 0x44444444;
+    o.tb = 0x55555555; o.pb = 0x66666666;
+    o.status = f(q, t, N, h0, sc.a, sc.b, sc.o_min(), sc.e_min(), sc.x_threshold(w), w, sc.zdrop,
+                 &o.score, &o.qle, &o.gscore, &o.gtle, &o.tb, &o.pb);
+    return o;
+}
+
+// The lengths the parity cases visit: every length up to 80 and around each 16-base
+// block and 64-bit word edge after it, up to FP_N_MAX.
+std::vector<int> scan_lengths() {
+    std::vector<int> v;
+    for (int N = 1; N <= 80; ++N) v.push_back(N);
+    for (int e = 96; e <= FP_N_MAX; e += 16)
+        for (int d = -1; d <= 1; ++d)
+            if (e + d <= FP_N_MAX) v.push_back(e + d);
+    return v;
+}
+
+// A target base for position j: equal to the query's, a different base, or (rarely) an
+// ambiguous code, at mismatch rate `mr` per 1024.
+uint8_t mutate(std::mt19937_64 &rng, uint8_t qb, int mr, int amb_per_1024) {
+    static const uint8_t amb[] = {4, 5, 8, 15, 16, 64, 128, 255};
+    if ((int)(rng() % 1024) < amb_per_1024) return amb[rng() % 8];
+    return (int)(rng() % 1024) < mr ? other_base(rng, qb) : qb;
+}
+
+} // namespace
+
+TEST_CASE("unit/ungapped_fastpath: the vector scan's bitmap, count and ambiguity equal the per-base scan"
+          * doctest::test_suite("unit/ungapped_fastpath")) {
+    // ungapped_scan directly, at every length in scan_lengths(), mismatch rates from 0
+    // to every base, with and without an ambiguous code, each sequence flush against a
+    // guard page on either side (a read outside [0, N) faults). Words the scan must
+    // write are preset to a pattern; words past ceil(N / 64) must stay as preset.
+    std::mt19937_64 rng(59);
+    static const int MR[] = {0, 8, 64, 256, 768, 1024};
+    int n = 0, n_amb = 0, n_mis = 0;
+    for (const int N : scan_lengths()) {
+        for (int rep = 0; rep < 12; ++rep) {
+            const int mr = MR[rep % 6];
+            const int amb = rep >= 6 ? 6 : 0;
+            std::vector<uint8_t> q(N), t(N);
+            for (int j = 0; j < N; ++j) {
+                q[j] = (uint8_t)(rng() % 4);
+                t[j] = mutate(rng, q[j], mr, amb);
+            }
+            if (amb && rng() % 2) q[rng() % (uint64_t)N] = 128;   // also on the query side
+            uint64_t want[FP_MIS_NWORDS] = {0};
+            int want_total = 0;
+            bool want_amb = false;
+            for (int j = 0; j < N; ++j) {
+                want_amb |= ((q[j] | t[j]) & ~3u) != 0;
+                if (q[j] != t[j]) { ++want_total; want[j >> 6] |= 1ULL << (j & 63); }
+            }
+            const GuardedSeq gq(q, rep % 2 == 0), gt(t, rep % 3 != 0);
+            uint64_t mis[FP_MIS_NWORDS];
+            for (int w = 0; w < FP_MIS_NWORDS; ++w) mis[w] = 0xA5A5A5A5A5A5A5A5ULL;
+            const int got = ungapped_scan(gq.data(), gt.data(), N, mis);
+            CAPTURE(N); CAPTURE(rep);
+            if (want_amb) {
+                REQUIRE(got == -1);
+                ++n_amb;
+            } else {
+                REQUIRE(got == want_total);
+                const int nw = (N + 63) >> 6;
+                for (int w = 0; w < FP_MIS_NWORDS; ++w) {
+                    CAPTURE(w);
+                    REQUIRE(mis[w] == (w < nw ? want[w] : 0xA5A5A5A5A5A5A5A5ULL));
+                }
+                n_mis += want_total > 0;
+            }
+            ++n;
+        }
+    }
+    REQUIRE(n == (int)scan_lengths().size() * 12);
+    CHECK(n_amb > 200);
+    CHECK(n_mis > 500);
+}
+
+TEST_CASE("unit/ungapped_fastpath: the analyzer equals the previous per-base scan on randomized pairs"
+          * doctest::test_suite("unit/ungapped_fastpath")) {
+    // Every output (status, score, qle, gscore, gtle, tight_band, probe band, and
+    // which of them are written) of ungapped_analyze_pb against ref_analyze_pb_v0, over
+    // the scoring grid, the lengths in scan_lengths() and random mismatch rates, seed
+    // scores (including <= 0, where the run walk defers to the per-base walk), rare
+    // ambiguous codes, and the tie shape (a mismatch then exactly b/a matches at the
+    // end). Sequences sit on guard pages in a quarter of the runs.
+    std::mt19937_64 rng(61);
+    const std::vector<GridCell> g = grid();
+    const std::vector<int> lens = scan_lengths();
+    static const int MR[] = {0, 4, 16, 64, 256, 768};
+    static const int H0[] = {-3, 0, 1, 7, 19, 60, 200};
+    int n = 0, n_hit = 0, n_tight = 0, n_fb = 0, n_tie = 0;
+    for (size_t ic = 0; ic < g.size(); ++ic) {
+        const ExtScoring sc = scoring_of(g[ic]);
+        const int w = g[ic].w;
+        for (int rep = 0; rep < 24; ++rep) {
+            const int N = lens[rng() % lens.size()];
+            const int h0 = H0[rng() % 7];
+            ExtPair p;
+            p.h0 = h0;
+            p.query.resize(N);
+            for (int j = 0; j < N; ++j) p.query[j] = (uint8_t)(rng() % 4);
+            p.target = p.query;
+            const int mr = MR[rng() % 6];
+            const int amb = rng() % 8 == 0 ? 4 : 0;
+            for (int j = 0; j < N; ++j) p.target[j] = mutate(rng, p.query[j], mr, amb);
+            if (rep % 6 == 5 && sc.b % sc.a == 0 && N > sc.b / sc.a) {
+                // the tie: the walk returns to its record at the query end
+                const int j = N - 1 - sc.b / sc.a;
+                p.target = p.query;
+                p.target[j] = other_base(rng, p.query[j]);
+                ++n_tie;
+            }
+            const AllOut want = run_all(ref_analyze_pb_v0, p.query.data(), p.target.data(), N, h0, sc, w);
+            AllOut got;
+            if (rep % 4 == 0) {
+                const GuardedSeq gq(p.query, rep % 8 == 0), gt(p.target, rep % 8 != 0);
+                got = run_all(ungapped_analyze_pb, gq.data(), gt.data(), N, h0, sc, w);
+            } else {
+                got = run_all(ungapped_analyze_pb, p.query.data(), p.target.data(), N, h0, sc, w);
+            }
+            CAPTURE(ic); CAPTURE(rep); CAPTURE(N); CAPTURE(h0); CAPTURE(mr); CAPTURE(w);
+            REQUIRE(got.status == want.status);
+            REQUIRE(got.score == want.score);
+            REQUIRE(got.qle == want.qle);
+            REQUIRE(got.gscore == want.gscore);
+            REQUIRE(got.gtle == want.gtle);
+            REQUIRE(got.tb == want.tb);
+            REQUIRE(got.pb == want.pb);
+            n_hit += want.status == FP_STATUS_HIT;
+            n_tight += want.status == FP_STATUS_TIGHT;
+            n_fb += want.status == FP_STATUS_FALLBACK;
+            ++n;
+        }
+    }
+    REQUIRE(n == (int)g.size() * 24);
+    CHECK(n_hit > 1000);
+    CHECK(n_tight > 1000);
+    CHECK(n_fb > 1000);
+    CHECK(n_tie > 1000);
 }

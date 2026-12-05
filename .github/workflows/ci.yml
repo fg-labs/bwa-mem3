@@ -1424,14 +1424,16 @@ jobs:
       # that call the avx512bw entry points directly pick their tiers from the
       # CPU, so they run once, with the avx512bw tier required by name.
       #
-      # The ungapped analyzer's tier-specific tail is in a header compiled into
-      # non-kernel code, so only an arch=avx512bw build reaches its AVX-512BW
-      # path: build the unit binary at that tier in a copy of the tree (its
-      # objects must not replace the AVX2 ones the later steps use) and run
-      # that suite there. A light PR run (CI_DEPTH, see the top of the file)
-      # reports SKIP: the second tree is a minute of compile on the row that
-      # sets the workflow's wall time, and these bodies change only on the
-      # kernel paths that make a PR run full. The merge queue always runs it.
+      # The ungapped analyzer is in a header compiled into non-kernel code, so
+      # only an arch=avx512bw build compiles it with AVX-512BW enabled (its scan
+      # uses the same SSE4.1 intrinsics on every x86 tier, but the compiler's
+      # code for the rest differs): build the unit binary at that tier in a
+      # copy of the tree (its objects must not replace the AVX2 ones the later
+      # steps use) and run that suite there. A light PR run (CI_DEPTH, see the
+      # top of the file) reports SKIP: the second tree is a minute of compile
+      # on the row that sets the workflow's wall time, and these bodies change
+      # only on the kernel paths that make a PR run full. The merge queue
+      # always runs the step.
       - name: AVX-512BW tier unit tests (kswv, ksw_global2/CIGAR, lane compaction, z-drop gates, signed domain, ungapped; where the runner has it)
         if: matrix.canonical == true
         env:
@@ -2579,10 +2581,14 @@ jobs:
             USE_MIMALLOC=1 \
             EXTRA_CXXFLAGS="$DEBUG_MACRO_EXTRA_CXXFLAGS"
           "$GITHUB_WORKSPACE/bwa-mem3" index /tmp/chr22/chr22.fa
+          # CHR22_EXPECT_X2_XCHECK=1: BWA_MEM3_DEBUG_UNGAPPED_XCHECK rescores every
+          # HIT certified one mismatch past the threshold with ksw_extend2; the
+          # script requires that it rescored at least one on these reads.
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           CHR22_FA=/tmp/chr22/chr22.fa \
           BWA_CHR22_FA=/tmp/chr22/bwa_chr22.fa \
           CHR22_SIM_DIR=/tmp/chr22-sim \
+          CHR22_EXPECT_X2_XCHECK=1 \
           bash test/regression/chr22_parity.sh
           # The chr22 reads rarely reach the chaining / Pass-3 fast paths'
           # fallbacks, so run the fixture built to force them (equal-position

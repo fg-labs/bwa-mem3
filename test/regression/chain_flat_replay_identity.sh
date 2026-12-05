@@ -22,14 +22,20 @@
 #               pool (flat_declined_cap > 0), exercising the replay.
 #   long read   36 kb with a substitution every 1000 bases: one alignment spans
 #               the read, so the Pass-3 index answers later seeds by scanning every
-#               member rather than walking hash buckets (p3_linear_scans > 0).
-#               The scan is taken only when a member could start anywhere in 32
+#               member over a range too wide to walk (p3_linear_scans > 0).
+#               That scan is taken only when a member could start anywhere in 32
 #               or more 1 kb buckets (MAX_BUCKET_WALK, P3_BUCKET_SHIFT), i.e.
 #               the alignment outspans the seed by about 32 kb: 36 kb with ~1 kb
-#               seeds clears that by ~2 kb, where 34 kb already falls back to
-#               bucket walks. Its cost grows with seeds x read length and is
-#               nearly all of the fixture's alignment time, so there is one such
-#               read, with ~35 full scans per run.
+#               seeds clears that by ~2 kb, where 34 kb would not. Its cost
+#               grows with seeds x read length and is nearly all of the
+#               fixture's alignment time, so there is one such read, with ~35
+#               full scans per run.
+#   kept-set    ten 30-mers from distant loci: ten kept regions, past the
+#   reads       index's SMALL_N = 8, so the read's later seeds are answered by
+#               walking hash buckets (p3_bucket_walks > 0), including the step
+#               that chains the first eight in. Reads that keep fewer than eight
+#               (the tie and many-chain reads) are answered by scanning the
+#               small set (p3_small_scans > 0).
 #
 # Each fixture run is repeated with BWA3_CHAIN_FLAT_CAP=0 (every read on the
 # kbtree from its first seed), =1 (a read is replayed when its second chain
@@ -147,6 +153,11 @@ mawk 'BEGIN {
     }
     qq = ""; while (length(qq) < 36000) qq = qq q
     printf "@long0\n%s\n+\n%s\n", t, substr(qq, 1, 36000) > "reads.fq"
+    for (k = 0; k < 50; k++) {             # kept-set reads: ten distant 30-mers
+        r = ""
+        for (j = 0; j < 10; j++) r = r substr(s, int(rand() * (L - 100)) + 1, 30)
+        printf "@kept%d\n%s\n+\n%s\n", k, r, substr(q q q q, 1, length(r)) > "reads.fq"
+    }
 }' > ref.fa 2> /dev/null
 "$BWA_MEM3" index ref.fa > index.log 2>&1 || fail "bwa-mem3 index exited nonzero"
 "$BWA_MEM3" index --meth --force ref.fa > index-meth.log 2>&1 || fail "bwa-mem3 index --meth exited nonzero"
@@ -155,10 +166,16 @@ mawk 'BEGIN {
 align def ref.fa reads.fq -- BWA3_CHAIN_STATS=1
 ties=$(stat_of flat_declined_tie def.err)
 linear=$(stat_of p3_linear_scans def.err)
+small=$(stat_of p3_small_scans def.err)
+buckets=$(stat_of p3_bucket_walks def.err)
 flat=$(stat_of flat_reads def.err)
 [ -n "$ties" ] || fail "no [chain-stats] line: is BWA3_CHAIN_STATS still read?"
 [ "$ties" -gt 0 ] || fail "no read was handed to the kbtree on a tie (flat_declined_tie=0)"
 [ "$linear" -gt 0 ] || fail "the Pass-3 index never took its full scan (p3_linear_scans=0)"
+[ -n "$small" ] || fail "no p3_small_scans count in the [chain-stats] line"
+[ "$small" -gt 0 ] || fail "the Pass-3 index never scanned a set too small to hash (p3_small_scans=0)"
+[ -n "$buckets" ] || fail "no p3_bucket_walks count in the [chain-stats] line"
+[ "$buckets" -gt 0 ] || fail "the Pass-3 index never walked its hash buckets (p3_bucket_walks=0)"
 [ -n "$flat" ] || fail "no flat_reads count in the [chain-stats] line"
 [ "$flat" -gt 0 ] || fail "no read completed on the flat index (flat_reads=0)"
 [ "$(stat_of flat_cap def.err)" = 512 ] || fail "the default run did not chain with the 512-chain cap (flat_cap)"
@@ -220,7 +237,7 @@ align meth0 ref.fa reads.fq -- BWA3_CHAIN_FLAT_CAP=0 -- --meth
 same "--meth: flat index != mid-read replay (cap 3)" meth.sam meth3.sam
 same "--meth: flat index != second-chain replay (cap 1)" meth.sam meth1.sam
 same "--meth: flat index != kbtree (cap 0)" meth.sam meth0.sam
-fixture="fixture: $(grep -cv '^@' def.sam) records, $ties tie and $capped cap declines, $linear full Pass-3 scans"
+fixture="fixture: $(grep -cv '^@' def.sam) records, $ties tie and $capped cap declines, $linear full, $small small-set and $buckets bucket-walk Pass-3 queries"
 
 # --- chr22 holodeck reads (optional) -----------------------------------------
 if [ -n "${CHR22_FA:-}" ] && [ -n "${CHR22_SIM_DIR:-}" ]; then
