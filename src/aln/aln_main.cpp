@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <errno.h>
 #include <limits.h>
@@ -1374,6 +1375,8 @@ static int aln_usage(const aln_opt_t *o, FILE *fp)
 	            "                   placed as on a genome with both alleles, and every read over a site\n"
 	            "                   gets XV:Z (allele, differences elsewhere, budget, allele-swapped twin's\n"
 	            "                   placement) [off]; single-end, paired-end and --meth\n");
+	fprintf(fp, "  --known-snvs-cache FILE  keep the ALT-window index in FILE: read when it was built for\n"
+	            "                   the same windows and options, else built and (re)written [off]\n");
 	fprintf(fp, "\nNew in bwa-mem3 aln:\n");
 	fprintf(fp, "  -v INT    verbosity: 0-2 no progress reports, 3 progress, 4 diagnostics [3]\n");
 	fprintf(fp, "            (some errors and warnings still print at 0)\n");
@@ -1437,6 +1440,15 @@ static int aln_out_is_stdin(const char *out)
 	return so.st_dev == si.st_dev && so.st_ino == si.st_ino;
 }
 
+/* 1 if `path` names the regular file open on descriptor `fd` (a redirected standard stream): a
+ * rename over `path` would replace that file while the run still writes to the old one. */
+static int aln_names_fd(const char *path, int fd)
+{
+	struct stat sp, sf;
+	if (stat(path, &sp) != 0 || fstat(fd, &sf) != 0 || !S_ISREG(sf.st_mode)) return 0;
+	return sp.st_dev == sf.st_dev && sp.st_ino == sf.st_ino;
+}
+
 /* 1 if `out` names an existing file that is also the input `in`: opening -f for writing would
  * truncate the input before it is read. "-" on either side is never the same file. */
 static int aln_same_file(const char *out, const char *in)
@@ -1445,6 +1457,56 @@ static int aln_same_file(const char *out, const char *in)
 	if (!out || strcmp(out, "-") == 0 || strcmp(in, "-") == 0) return 0;
 	if (stat(out, &so) != 0 || stat(in, &si) != 0) return 0;
 	return so.st_dev == si.st_dev && so.st_ino == si.st_ino;
+}
+
+/* Resolve a destination even when its leaf does not exist. Output follows leaf symlinks;
+ * a cache rename replaces the leaf itself, so only its parent is resolved. hops, if given, gets
+ * each path the walk reaches (parent resolved, leaf not followed), in order. */
+static std::string aln_resolved_destination(const char *path, bool follow_leaf,
+											std::vector<std::string> *hops = nullptr)
+{
+	if (!path || strcmp(path, "-") == 0) return {};
+	std::string current(path);
+	for (int links = 0; links <= 40; ++links) {
+		const size_t slash = current.find_last_of('/');
+		const std::string parent = slash == std::string::npos ? "." : slash == 0 ? "/" : current.substr(0, slash);
+		const std::string leaf = current.substr(slash == std::string::npos ? 0 : slash + 1);
+		if (leaf.empty()) return {};
+		char *dir = realpath(parent.c_str(), nullptr);
+		if (!dir) return {};
+		std::string resolved(dir);
+		free(dir);
+		if (resolved != "/") resolved += '/';
+		const std::string prefix = resolved;
+		resolved += leaf;
+		if (hops) hops->push_back(resolved);
+		if (!follow_leaf) return resolved;
+		struct stat st;
+		if (lstat(resolved.c_str(), &st) != 0) return errno == ENOENT ? resolved : std::string();
+		if (!S_ISLNK(st.st_mode)) return resolved;
+		if (links == 40) return {};
+		char target[PATH_MAX];
+		const ssize_t n = readlink(resolved.c_str(), target, sizeof target);
+		if (n <= 0 || (size_t)n == sizeof target) return {};
+		const std::string to(target, (size_t)n);
+		current = to[0] == '/' ? to : prefix + to;
+	}
+	return {};
+}
+
+/* 1 if `path` would be written by a rename to the resolved destination `dest`: by its own path or
+ * by any link its leaf symlinks pass through, the last (dangling included) too. With ignore_case,
+ * letter case is ignored: on a case-insensitive filesystem a name differing only in case is the
+ * same file, and on a case-sensitive one refusing it costs only that name. */
+static int aln_destination_aliases(const std::string &dest, const char *path, bool ignore_case)
+{
+	if (dest.empty()) return 0;
+	std::vector<std::string> hops;
+	aln_resolved_destination(path, true, &hops); // a walk that fails part way keeps the hops it reached
+	for (const std::string &p : hops)
+		if (p.size() == dest.size() && (ignore_case ? strcasecmp(p.c_str(), dest.c_str()) : strcmp(p.c_str(), dest.c_str())) == 0)
+			return 1;
+	return 0;
 }
 
 /* With --bam, every @SQ line of an -r text (which replaces the index's @SQ lines, as in stock
@@ -1518,7 +1580,7 @@ static int aln_parse_double(const char *flag, const char *s, double lo, double *
 	return 1;
 }
 
-enum { OPT_MAX_XA = 256, OPT_MAX_XA_DISC, OPT_MAX_OCC, OPT_BAM, OPT_BAM_LEVEL, OPT_HELP, OPT_SHORT_INSERT, OPT_REF_SPAN_INSERT, OPT_KNOWN_SNVS,
+enum { OPT_MAX_XA = 256, OPT_MAX_XA_DISC, OPT_MAX_OCC, OPT_BAM, OPT_BAM_LEVEL, OPT_HELP, OPT_SHORT_INSERT, OPT_REF_SPAN_INSERT, OPT_KNOWN_SNVS, OPT_KNOWN_SNVS_CACHE,
 	   OPT_EXACT_RESCUE_WINDOW, OPT_NO_EXACT_RESCUE_WINDOW, OPT_METH_CERT_BUDGET };
 
 int main_aln(int argc, char *argv[])
@@ -1530,6 +1592,7 @@ int main_aln(int argc, char *argv[])
 	int exact_rescue_window = -1; // -1: not given (on under --meth, off otherwise); else the last given form
 	const char *out_path = NULL;
 	const char *ks_path = NULL;
+	const char *ks_cache_path = NULL;
 	ks_sites_t ks_sites;
 	ks_windows_t ks_windows;
 	std::unique_ptr<char, decltype(&free)> rg_line(NULL, &free);
@@ -1548,6 +1611,7 @@ int main_aln(int argc, char *argv[])
 		{"exact-rescue-window", no_argument, 0, OPT_EXACT_RESCUE_WINDOW},
 		{"no-exact-rescue-window", no_argument, 0, OPT_NO_EXACT_RESCUE_WINDOW},
 		{"known-snvs", required_argument, 0, OPT_KNOWN_SNVS},
+		{"known-snvs-cache", required_argument, 0, OPT_KNOWN_SNVS_CACHE},
 		{"meth-cert-budget", required_argument, 0, OPT_METH_CERT_BUDGET},
 		{"bam", no_argument, 0, OPT_BAM},
 		{"bam-level", required_argument, 0, OPT_BAM_LEVEL},
@@ -1655,6 +1719,7 @@ int main_aln(int argc, char *argv[])
 		case OPT_EXACT_RESCUE_WINDOW: exact_rescue_window = 1; break;
 		case OPT_NO_EXACT_RESCUE_WINDOW: exact_rescue_window = 0; break;
 		case OPT_KNOWN_SNVS: ks_path = optarg; break;
+		case OPT_KNOWN_SNVS_CACHE: ks_cache_path = optarg; break;
 		case OPT_METH_CERT_BUDGET:
 			if (!aln_parse_int("--meth-cert-budget", optarg, 1, 65536, &meth_opt.cert_budget)) return 1;
 			cert_budget_set = 1;
@@ -1849,10 +1914,10 @@ int main_aln(int argc, char *argv[])
 			return 1;
 		}
 	}
+	static const char *const idx_sfx[] = {"", ".bwt.2bit.64", ".pac", ".ann", ".amb", ".0123", ".alt",
+										  ".meth.bwt.2bit.64", ".meth.pac", ".meth.ann", ".meth.amb"};
 	{ // -f naming an index file would truncate it before (or while) the index is read; the
 	  // `.meth.*` files are an `index --meth` converted index, which `aln --meth` and `mem --meth` read
-		static const char *const idx_sfx[] = {"", ".bwt.2bit.64", ".pac", ".ann", ".amb", ".0123", ".alt",
-											  ".meth.bwt.2bit.64", ".meth.pac", ".meth.ann", ".meth.amb"};
 		for (const std::string &base : {std::string(prefix), meth_orig}) { // --meth also reads the original index
 			if (base.empty()) continue;
 			for (const char *sfx : idx_sfx) {
@@ -1892,6 +1957,57 @@ int main_aln(int argc, char *argv[])
 				out_path);
 		return 1;
 	}
+	if (ks_cache_path && !ks_path) {
+		fprintf(stderr, "[E::aln] --known-snvs-cache needs --known-snvs\n");
+		return 1;
+	}
+	if (ks_cache_path) { // FILE is replaced by a rename: it must not be a file this run reads or writes
+		if (strcmp(ks_cache_path, "-") == 0) {
+			fprintf(stderr, "[E::aln] --known-snvs-cache needs a file name, not '-'\n");
+			return 1;
+		}
+		std::vector<std::string> used = {fn_fq, ks_path};
+		if (paired) used.push_back(argv[optind + 2]);
+		for (const std::string &base : {std::string(prefix), meth_orig}) {
+			if (base.empty()) continue;
+			for (const char *sfx : idx_sfx) used.push_back(base + sfx);
+		}
+		if (!meth_orig.empty()) {
+			char *dict_path = bwa_index_dict_path(meth_orig.c_str());
+			if (dict_path == nullptr) {
+				fprintf(stderr, "[E::aln] out of memory checking --known-snvs-cache '%s'\n", ks_cache_path);
+				return 1;
+			}
+			used.push_back(meth_orig + ".hdr");
+			used.push_back(dict_path);
+			free(dict_path);
+		}
+		const char *alias = nullptr;
+		const std::string cache = aln_resolved_destination(ks_cache_path, false);
+		if (out_path && (strcmp(out_path, ks_cache_path) == 0 || aln_same_file(ks_cache_path, out_path))) alias = out_path;
+		// The output follows every link on its chain, so each one is a path the cache rename would
+		// replace. Case-sensitive: a case-only alias of the output is caught by the identity check
+		// before the output is opened (cache_alias below), after the cache is written.
+		if (out_path && !alias && aln_destination_aliases(cache, out_path, false)) alias = out_path;
+		// By path as well as by file: an optional index file (.alt) or header sidecar that does not
+		// exist yet, or a dangling link at its name, would be created by the rename, and a later run
+		// would read the cache as that file.
+		for (const std::string &u : used)
+			if (!alias && (aln_same_file(ks_cache_path, u.c_str()) || aln_destination_aliases(cache, u.c_str(), true)))
+				alias = u.c_str();
+		const bool stdin_read = strcmp(fn_fq, "-") == 0 || strcmp(ks_path, "-") == 0 ||
+								(paired && strcmp(argv[optind + 2], "-") == 0);
+		if (!alias && stdin_read && aln_out_is_stdin(ks_cache_path)) alias = "standard input";
+		// the SAM goes to standard output; diagnostics always go to standard error
+		if (!alias && (!out_path || strcmp(out_path, "-") == 0) && aln_names_fd(ks_cache_path, STDOUT_FILENO))
+			alias = "standard output";
+		if (!alias && aln_names_fd(ks_cache_path, STDERR_FILENO)) alias = "standard error";
+		if (alias) {
+			fprintf(stderr, "[E::aln] --known-snvs-cache '%s' is also '%s', which this run reads or writes; "
+					"rewriting the cache would replace it\n", ks_cache_path, alias);
+			return 1;
+		}
+	}
 	if (!aln_output_ok(out_path)) return 1;
 	FMI_search *fmi = new FMI_search(prefix);
 	// aln searches with bwt_2occ4/call_one_step and never reads mem's seed jump table, so
@@ -1929,7 +2045,8 @@ int main_aln(int argc, char *argv[])
 				o.known_snvs = &ks_sites;
 			}
 			const double t0 = realtime();
-			if (ks_windows_build(&ks_sites, ks_bns, ks_pac, opt->n_threads, o.meth != nullptr, &ks_windows) != 0) {
+			if (ks_windows_build(&ks_sites, ks_bns, ks_pac, opt->n_threads, o.meth != nullptr, &ks_windows,
+			                     ks_cache_path) != 0) {
 				free(meth_hdr_lines);
 				if (o.meth) aln_meth_ref_free(&meth_ref);
 				bwt_destroy(bwt);
@@ -1937,8 +2054,8 @@ int main_aln(int argc, char *argv[])
 				return 1;
 			}
 			if (bwa_verbose >= 3)
-				fprintf(stderr, "[M::aln] --known-snvs: indexed %zu ALT windows in %.1f s\n",
-						ks_windows.win.size(), realtime() - t0);
+				fprintf(stderr, "[M::aln] --known-snvs: %s %zu ALT windows in %.1f s\n",
+						ks_windows.from_cache ? "loaded the index of" : "indexed", ks_windows.win.size(), realtime() - t0);
 			o.known_snvs = &ks_sites;
 			o.ks_windows = &ks_windows;
 		}
@@ -1958,7 +2075,11 @@ int main_aln(int argc, char *argv[])
 	}
 	else aln_print_sam_hdr(&hdr, bns, rg_line.get(), bwa_pg);
 	free(meth_hdr_lines);
-	aln_out_t *out = (!bam || aln_bam_sq_lengths_ok(rg_line.get(), bns))
+	// Recheck after cache creation: case-insensitive names can now identify the same inode.
+	const bool cache_alias = ks_cache_path && aln_same_file(out_path, ks_cache_path);
+	if (cache_alias)
+		fprintf(stderr, "[E::aln] output '%s' would overwrite the cache '%s'\n", out_path, ks_cache_path);
+	aln_out_t *out = !cache_alias && (!bam || aln_bam_sq_lengths_ok(rg_line.get(), bns))
 		? aln_out_open(out_path, bam, bam_level, hdr.s, opt->n_threads) : NULL;
 	free(hdr.s);
 	int ret = 1;
