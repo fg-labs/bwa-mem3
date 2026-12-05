@@ -48,7 +48,15 @@ int aln_meth_band_ed(const ubyte_t *q, int n, const uint8_t *t, int m, int dlo, 
 struct aln_meth_verify_scratch_t {
     std::vector<uint8_t> text;
     std::vector<int16_t> dp;
+    std::vector<uint64_t> planes; // the text masks as bit planes (aln_meth_band_ed_bits)
 };
+
+/* aln_meth_band_ed computed on bit vectors, one 64-bit word per distance 0..kmax over the band's
+ * diagonals: the same cells, so the same result. Bands wider than 64 diagonals or kmax above
+ * ALN_METH_BITS_KMAX go to aln_meth_band_ed. aln_meth_refute_starts takes the same route. */
+enum { ALN_METH_BITS_KMAX = 31 };
+int aln_meth_band_ed_bits(const ubyte_t *q, int n, const uint8_t *t, int m, int dlo, int dhi, bool free_start, int kmax,
+                          aln_meth_verify_scratch_t *s);
 
 /* Whether S[0, len) has no alignment of at most kmax unit edits starting at a T position in
  * [y_lo, y_hi] (y_lo <= y_hi; the text after the alignment is free): the semi-global distance on the
@@ -141,8 +149,9 @@ struct aln_meth_ph_scratch_t {
  * width: the search's widths of S (bwt_cal_width order, so width[t].bid bounds S[0, t]), or null
  * (piece 0 is then walked like the others).
  * Returns 1 when the proof is complete, 0 when it is not, and s->why says which: a range that may
- * hold an alignment, more than s->max_rows candidate rows, more than s->max_steps charged lookup
- * steps, a limit of 2 * ALN_METH_PH_MAX_PIECES or more (or negative), a read shorter than
+ * hold an alignment, more than s->max_rows candidate rows (the pieces' exact occurrences alone, a
+ * subset of them, are counted first, right after the width walks), more than s->max_steps charged
+ * lookup steps, a limit of 2 * ALN_METH_PH_MAX_PIECES or more (or negative), a read shorter than
  * ALN_METH_PH_MIN_PIECE bases per piece, or a row that is not a text position. The caller then
  * searches as usual. */
 int aln_meth_pigeonhole(const bwt_t *bwt, const aln_meth_ref_t &ref, const ubyte_t *seq, int len, int kmax,
