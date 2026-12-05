@@ -20,11 +20,9 @@
 #   E. `shm` does not read BWA3_COMPACT_OCC: with it set, `shm` stages the
 #      default layout, and `shm -u` is not refused;
 #   F. `shm --compact-occ` with -u (any value), -l or -d is refused;
-#   G. huge-page checks live in shm_compact_occ_hugepage_test.sh so a host
-#      refusal there does not mark the normal-layout checks here skipped;
-#   H. a seed-only `shm --meth --compact-occ` stage, attached by
+#   G. a seed-only `shm --meth --compact-occ` stage, attached by
 #      `mem --meth`, gives the disk-loaded run's SAM;
-#   I. `shm --low-memory` (after `tsa16`) is listed as `compact tsa16`, and
+#   H. `shm --low-memory` (after `tsa16`) is listed as `compact tsa16`, and
 #      is attached by `mem --low-memory` quietly, by a run that requested no
 #      layout with an [M::] note, and by `mem --compact-occ` and
 #      BWA3_LOW_MEMORY=0 with a [W::] line, all with the disk-loaded default
@@ -32,15 +30,15 @@
 #      over a compact segment, without <idxbase>.tsa16, or with -u, -l or -d
 #      fails, staging nothing; and `index --low-memory` of another index with
 #      the staged one's file name is refused before it writes any index file;
-#   J. the `shm --huge-pages --low-memory` refusal lives in
-#      shm_compact_occ_hugepage_test.sh, beside G;
-#   K. `shm -t 2` warns that the threads are unused only when nothing takes
+#   I. `shm -t 2` warns that the threads are unused only when nothing takes
 #      them: with BWA3_BWTSEED_JUMP=0 (or 00), and not with --compact-occ (the
 #      compact conversion takes them), nor without the variable or with an
 #      invalid value (the seed jump table build takes them; the value is
 #      reported once).
 # Every attached run, in each layout, uses the seed jump table staged in the
 # segment (its `* seed jump table (depth N) attached from shm` line).
+# (`shm --huge-pages` with either compact layout: shm_stage_test, cases 13b, h14,
+# h15 and h16; its seed jump table fallback and stage state: shm_seed_jump_test.)
 # @PG is excluded from the comparisons (its CL: records argv).
 
 set -euo pipefail
@@ -252,11 +250,13 @@ for t in D D_compat D_env1 D_low D_lowenv; do
     attached_as "$t" default
     warned "$t" || fail "$t: no warning that the requested compact layout is not used" "$WORK/$t.err"
     case $t in
-        D_low*) advice='with --low-memory in place of any --compact-occ and without -u or --huge-pages' ;;
-        *) advice='with --compact-occ in place of any --low-memory and without -u or --huge-pages' ;;
+        D_low*) advice='with --low-memory in place of any --compact-occ and without -u ' ;;
+        *) advice='with --compact-occ in place of any --low-memory and without -u ' ;;
     esac
     grep -qF -- "$advice" "$WORK/$t.err" \
-        || fail "$t: restage advice does not say to drop -u and --huge-pages" "$WORK/$t.err"
+        || fail "$t: restage advice does not say to drop -u" "$WORK/$t.err"
+    grep -qF -- 'keeping --meth and --huge-pages if' "$WORK/$t.err" \
+        || fail "$t: restage advice does not say to keep --huge-pages" "$WORK/$t.err"
 done
 same D disk
 same D_compat disk_compat
@@ -297,25 +297,25 @@ for flag in -l -d; do
         || fail "F: no refusal message for $flag" "$WORK/stageF$flag.err"
 done
 
-echo "[H] shm --meth --compact-occ (seed-only), attached by mem --meth"
+echo "[G] shm --meth --compact-occ (seed-only), attached by mem --meth"
 cp test/fixtures/phix.fa "$WORK/ref.fa"
-"$BIN" index --meth "$WORK/ref.fa" > /dev/null || fail "H: index --meth failed for '$WORK/ref.fa'"
-"$BIN" mem --meth "$WORK/ref.fa" "$READS" > "$WORK/H_disk.sam" 2> "$WORK/H_disk.err" \
-    || fail "H: disk mem --meth exited non-zero" "$WORK/H_disk.err"
-"$BIN" shm --meth --compact-occ "$WORK/ref.fa" > /dev/null 2> "$WORK/stageH.err" \
-    || fail "H: shm --meth --compact-occ exited non-zero" "$WORK/stageH.err"
+"$BIN" index --meth "$WORK/ref.fa" > /dev/null || fail "G: index --meth failed for '$WORK/ref.fa'"
+"$BIN" mem --meth "$WORK/ref.fa" "$READS" > "$WORK/G_disk.sam" 2> "$WORK/G_disk.err" \
+    || fail "G: disk mem --meth exited non-zero" "$WORK/G_disk.err"
+"$BIN" shm --meth --compact-occ "$WORK/ref.fa" > /dev/null 2> "$WORK/stageG.err" \
+    || fail "G: shm --meth --compact-occ exited non-zero" "$WORK/stageG.err"
 require_layout ref.fa.meth compact
-"$BIN" mem --meth --compact-occ "$WORK/ref.fa" "$READS" > "$WORK/H.sam" 2> "$WORK/H.err" \
-    || fail "H: mem --meth --compact-occ exited non-zero" "$WORK/H.err"
-attached_as H compact
-quiet H
-same H H_disk
-shm_test_destroy "H: final cleanup"
+"$BIN" mem --meth --compact-occ "$WORK/ref.fa" "$READS" > "$WORK/G.sam" 2> "$WORK/G.err" \
+    || fail "G: mem --meth --compact-occ exited non-zero" "$WORK/G.err"
+attached_as G compact
+quiet G
+same G G_disk
+shm_test_destroy "G: final cleanup"
 
-echo "[I] shm --low-memory, attached in its layout whatever the run requested"
+echo "[H] shm --low-memory, attached in its layout whatever the run requested"
 LM=$WORK/lm.fa
 cp test/fixtures/phix.fa "$LM"
-"$BIN" index "$LM" > /dev/null 2>&1 || fail "I: index failed"
+"$BIN" index "$LM" > /dev/null 2>&1 || fail "H: index failed"
 # run_lm <tag> <mem args...> on the low-memory test index
 run_lm() {
     local tag=$1
@@ -327,58 +327,58 @@ attached_lowmem() {
     grep -q "attached from shm.*(compact checkpoint layout, text-sampled SA)" "$WORK/$1.err" \
         || fail "$1: did not attach the low-memory segment" "$WORK/$1.err"
 }
-if "$BIN" shm --low-memory "$LM" > /dev/null 2> "$WORK/stageI0.err"; then
-    fail "I: shm --low-memory without <idxbase>.tsa16 succeeded" "$WORK/stageI0.err"
+if "$BIN" shm --low-memory "$LM" > /dev/null 2> "$WORK/stageH0.err"; then
+    fail "H: shm --low-memory without <idxbase>.tsa16 succeeded" "$WORK/stageH0.err"
 fi
-grep -q "bwa-mem3 tsa16" "$WORK/stageI0.err" || fail "I: the error does not name tsa16" "$WORK/stageI0.err"
+grep -q "bwa-mem3 tsa16" "$WORK/stageH0.err" || fail "H: the error does not name tsa16" "$WORK/stageH0.err"
 require_empty_registry
 # shm --low-memory with -u (any value), -l or -d is refused before anything is staged
 low_refused() { # low_refused <shm args...>
-    if "$BIN" shm --low-memory "$@" > /dev/null 2> "$WORK/stageIr.err"; then
-        fail "I: shm --low-memory $* succeeded" "$WORK/stageIr.err"
+    if "$BIN" shm --low-memory "$@" > /dev/null 2> "$WORK/stageHr.err"; then
+        fail "H: shm --low-memory $* succeeded" "$WORK/stageHr.err"
     fi
-    grep -q -- "--low-memory cannot be combined with" "$WORK/stageIr.err" \
-        || fail "I: shm --low-memory $*: no refusal message" "$WORK/stageIr.err"
+    grep -q -- "--low-memory cannot be combined with" "$WORK/stageHr.err" \
+        || fail "H: shm --low-memory $*: no refusal message" "$WORK/stageHr.err"
     require_empty_registry
 }
 low_refused -u 2 "$LM"
 low_refused -u 6 "$LM"
 low_refused -l
 low_refused -d
-"$BIN" tsa16 "$LM" > /dev/null 2> "$WORK/tsa16.err" || fail "I: tsa16 failed" "$WORK/tsa16.err"
-BWA3_LOW_MEMORY=1 "$BIN" shm "$LM" > /dev/null 2> "$WORK/stageI1.err" \
-    || fail "I: BWA3_LOW_MEMORY=1 shm exited non-zero" "$WORK/stageI1.err"
+"$BIN" tsa16 "$LM" > /dev/null 2> "$WORK/tsa16.err" || fail "H: tsa16 failed" "$WORK/tsa16.err"
+BWA3_LOW_MEMORY=1 "$BIN" shm "$LM" > /dev/null 2> "$WORK/stageH1.err" \
+    || fail "H: BWA3_LOW_MEMORY=1 shm exited non-zero" "$WORK/stageH1.err"
 require_layout lm.fa default
-shm_test_destroy "I: after the env stage"
-"$BIN" shm --compact-occ "$LM" > /dev/null 2>&1 || fail "I: shm --compact-occ failed"
-if "$BIN" shm --low-memory "$LM" > /dev/null 2> "$WORK/stageI2.err"; then
-    fail "I: shm --low-memory over a compact segment succeeded" "$WORK/stageI2.err"
+shm_test_destroy "H: after the env stage"
+"$BIN" shm --compact-occ "$LM" > /dev/null 2>&1 || fail "H: shm --compact-occ failed"
+if "$BIN" shm --low-memory "$LM" > /dev/null 2> "$WORK/stageH2.err"; then
+    fail "H: shm --low-memory over a compact segment succeeded" "$WORK/stageH2.err"
 fi
-grep -q "already in shm with the compact" "$WORK/stageI2.err" \
-    || fail "I: no layout-mismatch error" "$WORK/stageI2.err"
-shm_test_destroy "I: after the compact stage"
-"$BIN" shm --low-memory -t 2 "$LM" > /dev/null 2> "$WORK/stageI.err" \
-    || fail "I: shm --low-memory exited non-zero" "$WORK/stageI.err"
+grep -q "already in shm with the compact" "$WORK/stageH2.err" \
+    || fail "H: no layout-mismatch error" "$WORK/stageH2.err"
+shm_test_destroy "H: after the compact stage"
+"$BIN" shm --low-memory -t 2 "$LM" > /dev/null 2> "$WORK/stageH.err" \
+    || fail "H: shm --low-memory exited non-zero" "$WORK/stageH.err"
 require_layout lm.fa lowmem
-run_lm I --low-memory
-run_lm I_compat --low-memory --compat=bwa-mem2
-for t in I I_compat; do
+run_lm H --low-memory
+run_lm H_compat --low-memory --compat=bwa-mem2
+for t in H H_compat; do
     attached_lowmem "$t"
     quiet "$t"
     staged_jump "$t" # the segment's seed jump table, staged from the low-memory checkpoints
 done
-same I disk
-same I_compat disk_compat
-run_lm I_none
-attached_lowmem I_none
-grep -q '^\[M::load_index\] the index staged in shared memory holds the low-memory' "$WORK/I_none.err" \
-    || fail "I: no note naming the attached low-memory layout" "$WORK/I_none.err"
-warned I_none && fail "I: warned with no layout requested" "$WORK/I_none.err"
-same I_none disk
-run_lm I_cocc --compact-occ
-BWA3_LOW_MEMORY=0 "$BIN" mem "$LM" "$READS" > "$WORK/I_env0.sam" 2> "$WORK/I_env0.err" \
-    || fail "I_env0: mem exited non-zero" "$WORK/I_env0.err"
-for t in I_cocc I_env0; do
+same H disk
+same H_compat disk_compat
+run_lm H_none
+attached_lowmem H_none
+grep -q '^\[M::load_index\] the index staged in shared memory holds the low-memory' "$WORK/H_none.err" \
+    || fail "H: no note naming the attached low-memory layout" "$WORK/H_none.err"
+warned H_none && fail "H: warned with no layout requested" "$WORK/H_none.err"
+same H_none disk
+run_lm H_cocc --compact-occ
+BWA3_LOW_MEMORY=0 "$BIN" mem "$LM" "$READS" > "$WORK/H_env0.sam" 2> "$WORK/H_env0.err" \
+    || fail "H_env0: mem exited non-zero" "$WORK/H_env0.err"
+for t in H_cocc H_env0; do
     attached_lowmem "$t"
     warned "$t" || fail "$t: no warning that the requested layout is not used" "$WORK/$t.err"
     same "$t" disk
@@ -388,19 +388,19 @@ done
 # before it writes any index file, naming the match.
 mkdir -p "$WORK/other"
 cp test/fixtures/phix.fa "$WORK/other/lm.fa"
-if "$BIN" index --low-memory "$WORK/other/lm.fa" > /dev/null 2> "$WORK/I_idx.err"; then
-    fail "I: index --low-memory with lm.fa staged succeeded" "$WORK/I_idx.err"
+if "$BIN" index --low-memory "$WORK/other/lm.fa" > /dev/null 2> "$WORK/H_idx.err"; then
+    fail "H: index --low-memory with lm.fa staged succeeded" "$WORK/H_idx.err"
 fi
-grep -q "an index named 'lm.fa' is staged in shared memory" "$WORK/I_idx.err" \
-    || fail "I: index --low-memory: no staged-name refusal" "$WORK/I_idx.err"
+grep -q "an index named 'lm.fa' is staged in shared memory" "$WORK/H_idx.err" \
+    || fail "H: index --low-memory: no staged-name refusal" "$WORK/H_idx.err"
 for e in .amb .ann .bwt.2bit.64 .pac; do
-    [ ! -e "$WORK/other/lm.fa$e" ] || fail "I: index --low-memory wrote lm.fa$e before refusing" "$WORK/I_idx.err"
+    [ ! -e "$WORK/other/lm.fa$e" ] || fail "H: index --low-memory wrote lm.fa$e before refusing" "$WORK/H_idx.err"
 done
-shm_test_destroy "I: final cleanup"
+shm_test_destroy "H: final cleanup"
 
-echo "[K] shm -t warns that the threads are unused only when nothing takes them"
-# stage_k <tag> <BWA3_BWTSEED_JUMP value, or - for unset> <shm args...>
-stage_k() {
+echo "[I] shm -t warns that the threads are unused only when nothing takes them"
+# stage_i <tag> <BWA3_BWTSEED_JUMP value, or - for unset> <shm args...>
+stage_i() {
     local tag=$1 jump=$2
     shift 2
     if [[ $jump == - ]]; then
@@ -411,21 +411,21 @@ stage_k() {
             || fail "$tag: shm -t 2 $* exited non-zero" "$WORK/stage$tag.err"
     fi
 }
-for k in K:- K1:1 K0c:0; do
-    tag=${k%%:*}
-    if [[ $tag == K0c ]]; then stage_k "$tag" "${k#*:}" --compact-occ; else stage_k "$tag" "${k#*:}"; fi
+for i in I:- I1:1 I0c:0; do
+    tag=${i%%:*}
+    if [[ $tag == I0c ]]; then stage_i "$tag" "${i#*:}" --compact-occ; else stage_i "$tag" "${i#*:}"; fi
     grep -q -- '--threads is used by' "$WORK/stage$tag.err" \
         && fail "$tag: -t warned as unused although a build takes it" "$WORK/stage$tag.err"
     shm_test_destroy "$tag"
 done
-[[ $(grep -c 'BWA3_BWTSEED_JUMP="1" is not 0 or an integer' "$WORK/stageK1.err") == 1 ]] \
-    || fail "K1: the invalid value is not reported exactly once" "$WORK/stageK1.err"
-for k in K0:0 K00:00; do
-    tag=${k%%:*}
-    stage_k "$tag" "${k#*:}"
+[[ $(grep -c 'BWA3_BWTSEED_JUMP="1" is not 0 or an integer' "$WORK/stageI1.err") == 1 ]] \
+    || fail "I1: the invalid value is not reported exactly once" "$WORK/stageI1.err"
+for i in I0:0 I00:00; do
+    tag=${i%%:*}
+    stage_i "$tag" "${i#*:}"
     grep -q -- '--threads is used by -u, --compact-occ, --low-memory and the seed jump table build' \
         "$WORK/stage$tag.err" \
-        || fail "$tag: no warning that -t is unused with BWA3_BWTSEED_JUMP=${k#*:}" "$WORK/stage$tag.err"
+        || fail "$tag: no warning that -t is unused with BWA3_BWTSEED_JUMP=${i#*:}" "$WORK/stage$tag.err"
     shm_test_destroy "$tag"
 done
 

@@ -275,7 +275,7 @@ stride-8 index and is the recommended speed-per-GB operating point; `-u 1`
 
 ## 1 GB pages for the staged index: `shm --huge-pages`
 
-`/dev/shm` backs a staged index with 2 MB pages at best. `bwa-mem3 shm --huge-pages <idxbase>` stages it on 1 GB pages instead: the index goes into a System V shared memory segment from the host's reserved 1 GB pool, and `mem`, `shm -l` and `shm -d` are used as for any staged index. It is Linux-only and opt-in. The stage fails, staging nothing, when the pages cannot be had (there is no fallback to `/dev/shm`), and it is refused on AMD x86 hosts, where it measured no gain. Alignment records are byte-identical to every other way of loading the index, by construction (the segment holds the same packed bytes). On hg38 with 5M read pairs of WGS at `-t 16` (clang 19, five interleaved runs per arm) against the same index in `/dev/shm` on 2 MB pages, wall time fell 1.7 % on Intel Sapphire Rapids (AVX-512BW) and 0.7 % on Graviton4 (NEON), and did not fall on AMD Zen 4 (AVX-512BW; +0.4 to +0.6 %). See [CLI → shm `--huge-pages`](../cli/shm.md#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in).
+`/dev/shm` backs a staged index with 2 MB pages at best. `bwa-mem3 shm --huge-pages <idxbase>` stages it on 1 GB pages instead: the index goes into a System V shared memory segment from the host's reserved 1 GB pool, and `mem`, `shm -l` and `shm -d` are used as for any staged index. It is Linux-only and opt-in. The stage fails, staging nothing, when the pages cannot be had (there is no fallback to `/dev/shm`), and it is refused on AMD x86 hosts, where it measured no gain. Alignment records are byte-identical to every other way of loading the index, by construction (the segment holds the same packed bytes). On hg38 with 5M read pairs of WGS at `-t 16` (clang 19, five interleaved runs per arm) against the same index in `/dev/shm` on 2 MB pages, wall time fell 1.7 % on Intel Sapphire Rapids (AVX-512BW) and 0.7 % on Graviton4 (NEON), and did not fall on AMD Zen 4 (AVX-512BW; +0.4 to +0.6 %). These figures are for the default checkpoint layout; the `--compact-occ` and `--low-memory` layouts, which can also be staged on 1 GB pages, have not been measured there. See [CLI → shm `--huge-pages`](../cli/shm.md#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in).
 
 ## `HN:i` hit count tag (PR #42)
 
@@ -737,8 +737,9 @@ anything else warned about once and ignored), and `BWA3_LOW_MEMORY=1` takes
 precedence over `--compact-occ` and `BWA3_COMPACT_OCC=1`. Only `mem` reads it. As with `--compact-occ`, the flag and
 the variable choose the layout of a disk load; `mem` attaches a staged index in the
 layout it holds (`shm --low-memory` stages this one), with a `[W::]` line when
-another layout was requested. `shm --huge-pages` is refused with `--low-memory`, as
-with `--compact-occ`.
+another layout was requested. `shm --huge-pages` stages it on 1 GB pages too, as it
+does the `--compact-occ` layout (see
+[CLI → shm `--huge-pages`](../cli/shm.md#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in)).
 
 ## Certified adaptive extension band (default on; `--no-band-cert` to disable)
 

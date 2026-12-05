@@ -14,16 +14,14 @@ Options:
             compact layout (about 3 GB less shared memory on hg38); `mem`
             attaches it with or without --compact-occ. One layout per
             index: run `shm -d` to restage in another. BWA3_COMPACT_OCC
-            does not apply to `shm`. Not with -u, -l, -d or
-            --huge-pages (a 1 GB stage holds the default layout)
+            does not apply to `shm`. Not with -u, -l or -d
   --low-memory
             stage the `mem --low-memory` layout: the compact layout with
             paired counts plus the text-sampled suffix array from
             <idxbase>.tsa16 (about 1.5 GB less again on hg38); fails if
             that file is missing or stale. `mem` attaches it with or
             without --low-memory. BWA3_LOW_MEMORY does not apply to
-            `shm`. Not with -u, -l, -d or --huge-pages (as
-            --compact-occ)
+            `shm`. Not with -u, -l or -d
   -u INT    densify the staged SA sample table to sample-rate shift INT
             (in [0,6]) when it is denser than the on-disk rate. Trades a
             one-time staging cost + extra shared memory for faster SA
@@ -39,15 +37,20 @@ Options:
             --compact-occ and --low-memory.
   --huge-pages
             stage the index on 1 GB huge pages: a System V shared memory
-            segment from the host's reserved 1 GB pool (11 pages for a
-            default hg38 stage; given 10, it stages the index without its
-            seed jump table), which `mem` attaches as usual. Cuts dTLB
-            page walks on Intel x86 and Graviton4 (arm64). Refused on AMD
-            x86, where it measured no gain. Linux only; needs CAP_IPC_LOCK
-            or membership of the vm.hugetlb_shm_group group, and one IPC
-            namespace for the stage, `mem` and `shm -d`. Fails, staging
-            nothing, when the pages cannot be had or the index is already
-            staged on other pages.
+            segment from the host's reserved 1 GB pool (on hg38 indexed at
+            the default SA stride 8, 11 pages for a default stage, 8 with
+            --compact-occ and 6 with --low-memory; one page fewer stages a
+            default or --compact-occ index without its seed jump table; an
+            index built with `index -u 2` keeps its denser samples in the
+            first two and needs more), which `mem` attaches as
+            usual. Cuts dTLB page walks on Intel x86 and Graviton4 (arm64).
+            Refused on AMD x86, where it measured no gain. (Measured with
+            the default layout; the compact layouts on 1 GB pages are not
+            measured yet.) Linux only; needs CAP_IPC_LOCK or membership of
+            the vm.hugetlb_shm_group group, and one IPC namespace for the
+            stage, `mem` and `shm -d`. Fails, staging nothing, when the
+            pages cannot be had or the index is already staged on other
+            pages.
   -h --help print this help and exit
 
 Stage with no flags: `bwa-mem3 shm <idxbase>` loads the index into

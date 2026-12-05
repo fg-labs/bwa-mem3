@@ -2,7 +2,8 @@
  * attached run takes its table from, every check the attach makes on the
  * section's header, the stage state while the table is unfilled, a table fill
  * that throws (the stager's buffer stays the stager's), and the stages that
- * leave the table out when the segment would not fit with it.
+ * leave the table out when the segment would not fit with it (on 1 GB pages,
+ * in each checkpoint layout).
  * Every case stages a copy of a small index under private per-run registry,
  * lock and segment names, so the host registry is never touched. A failed
  * check is counted and reported, never an abort; nothing forks. A case that
@@ -373,11 +374,13 @@ struct Case {
     ~Case() { cleanup(); g_owned_sysv = NULL; }
 };
 
-// Stage `prefix` at BWA3_BWTSEED_JUMP=depth; *err (if given) gets its stderr.
-int stage(const std::string &prefix, int depth, std::string *err = NULL, bool huge = false) {
+// Stage `prefix` at BWA3_BWTSEED_JUMP=depth (in the default checkpoint layout,
+// or the compact or low-memory one); *err (if given) gets its stderr.
+int stage(const std::string &prefix, int depth, std::string *err = NULL, bool huge = false,
+          bool compact = false, bool low_memory = false) {
     const DepthEnv env(depth);
     bwa_tests::StderrCapture cap;
-    const int rc = test_private_shm_stage(prefix.c_str(), false, -1, 1, huge);
+    const int rc = test_private_shm_stage(prefix.c_str(), false, -1, 1, huge, compact, low_memory);
     if (err != NULL) *err = cap.text();
     return rc;
 }
@@ -390,7 +393,8 @@ struct Got {
     std::vector<uint8_t> table;   // the table's bytes
 };
 
-Got load(const std::string &prefix, int env_depth, int verdict, int n_threads = 4) {
+Got load(const std::string &prefix, int env_depth, int verdict, int n_threads = 4,
+         unsigned cp_layout = BWA_SHM_CP_LAYOUT_DEFAULT) {
     const DepthEnv env(env_depth);
     const std::string threads = std::to_string(n_threads);
     const bwa_tests::ScopedEnv load_threads("BWA3_LOAD_THREADS", threads.c_str());
@@ -399,6 +403,8 @@ Got load(const std::string &prefix, int env_depth, int verdict, int n_threads = 
     CHECK(index_load_threads(n_threads) == n_threads);
     bwa_tests::QuietStderr quiet;
     FMI_search f(prefix.c_str());
+    if (cp_layout == BWA_SHM_CP_LAYOUT_LOWMEM) f.set_low_memory(true);
+    else if (cp_layout == BWA_SHM_CP_LAYOUT_COMPACT) f.set_compact_occ(true);
     f.load_index(/*load_pac=*/false, n_threads);
     const uint8_t *base = f.shm_attached_base();
     g.attached = base != NULL;
@@ -948,18 +954,20 @@ void check_fill_exception() {
                 n_new, failed, failed_in_fill);
 }
 
-// Independently compute the full and depth-zero layouts: dropping the table
-// also removes its directory slot, so the old table offset is not the oracle.
+// Independently compute the full and depth-zero layouts (the default checkpoint
+// layout, or the compact or low-memory one): dropping the table also removes
+// its directory slot, so the old table offset is not the oracle.
 // False (the failure counted) when either layout cannot be computed or the
 // table's section is not the last: the caller's case then stops.
-bool sizes(const std::string &prefix, int depth, uint64_t *with, uint64_t *without) {
+bool sizes(const std::string &prefix, int depth, uint64_t *with, uint64_t *without,
+           bool compact = false, bool low_memory = false) {
     *with = *without = 0;
     bwa_shm_layout_t l;
     int rc;
     {
         const DepthEnv env(depth);
         bwa_tests::QuietStderr q;
-        rc = bwa_shm_compute(prefix.c_str(), &l);
+        rc = bwa_shm_compute(prefix.c_str(), &l, false, -1, 1, compact, low_memory);
     }
     CHECK(rc == 0);
     if (rc != 0) return false;
@@ -973,7 +981,7 @@ bool sizes(const std::string &prefix, int depth, uint64_t *with, uint64_t *witho
     {
         const DepthEnv env(0);
         bwa_tests::QuietStderr q;
-        rc = bwa_shm_compute(prefix.c_str(), &l);
+        rc = bwa_shm_compute(prefix.c_str(), &l, false, -1, 1, compact, low_memory);
     }
     CHECK(rc == 0);
     if (rc != 0) return false;
@@ -1509,6 +1517,201 @@ void check_remove_probe_unreadable() {
     std::printf("ok a POSIX index whose seed jump probe cannot map: listed unusable, removed by shm -d\n");
 }
 
+// Write `prefix`.tsa16, the text-sampled SA a --low-memory stage reads, as
+// `bwa-mem3 tsa16` does.
+bool write_tsa16(const std::string &prefix) {
+    char path[PATH_MAX];
+    if (!FMI_search::tsa_path(path, sizeof path, prefix.c_str())) return false;
+    bwa_tests::QuietStderr q;
+    FMI_search fmi(prefix.c_str());
+    fmi.set_low_memory(false);
+    fmi.set_compact_occ(true);
+    fmi.set_paired_counts(true);
+    fmi.load_index(/*load_pac=*/false, /*n_threads=*/1, /*build_seed_jump=*/false);
+    return fmi.tsa_build(1) >= 0 && fmi.tsa_write(path) == 0;
+}
+
+// The header of the POSIX segment `segment` (a 1 GB stage's stub).
+bwa_shm_header_t stub_header(const std::string &segment) {
+    bwa_shm_header_t h;
+    std::memset(&h, 0, sizeof h);
+    const int fd = shm_open(segment.c_str(), O_RDONLY, 0);
+    CHECK(fd >= 0);
+    if (fd < 0) return h;
+    void *m = mmap(NULL, sizeof h, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    CHECK(m != MAP_FAILED);
+    if (m == MAP_FAILED) return h;
+    std::memcpy(&h, m, sizeof h);
+    munmap(m, sizeof h);
+    return h;
+}
+
+// A writable view of a 1 GB stage's stub that puts back the magic and stager PID it
+// found when it goes out of scope, so an exception between edits leaves the stub to
+// the fixture's ownership-checked cleanup. It restores through its own mapping, never
+// by reopening the name, and not at all once dismissed: a stage that reclaims the stub
+// owns the name from then on.
+struct StubEdit {
+    bwa_shm_header_t *stub = NULL;
+    uint64_t magic = 0, pid = 0;
+    explicit StubEdit(const std::string &segment) {
+        const int fd = shm_open(segment.c_str(), O_RDWR, 0);
+        CHECK(fd >= 0);
+        if (fd < 0) return;
+        void *m = mmap(NULL, sizeof *stub, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        CHECK(m != MAP_FAILED);
+        if (m == MAP_FAILED) return;
+        stub = (bwa_shm_header_t *)m;
+        magic = stub->magic;
+        pid = stub->reserved[0];
+    }
+    bool ok() const { return stub != NULL; }
+    void set(const uint64_t *new_magic, const uint64_t *new_pid) const {
+        if (new_magic != NULL) stub->magic = *new_magic;
+        if (new_pid != NULL) stub->reserved[0] = *new_pid;
+    }
+    void dismiss() noexcept {
+        if (stub != NULL) munmap(stub, sizeof *stub);
+        stub = NULL;
+    }
+    ~StubEdit() {
+        if (stub == NULL) return;
+        stub->magic = magic;
+        stub->reserved[0] = pid;
+        munmap(stub, sizeof *stub);
+    }
+    StubEdit(const StubEdit &) = delete;
+    StubEdit &operator=(const StubEdit &) = delete;
+};
+
+// What `shm -l` prints (bwa_shm_list's stdout).
+std::string list_text(const Case &c) {
+    const std::string path = c.dir.file("list.txt");
+    std::fflush(stdout);
+    const int saved = dup(STDOUT_FILENO);
+    const int fd = open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    CHECK(saved >= 0 && fd >= 0);
+    if (saved < 0 || fd < 0) { if (saved >= 0) close(saved); if (fd >= 0) close(fd); return ""; }
+    dup2(fd, STDOUT_FILENO);
+    close(fd);
+    bwa_shm_list();
+    std::fflush(stdout);
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+    return c.dir.read("list.txt");
+}
+
+// The 1 GB fallback and stage state in each checkpoint layout (a 1 GB stub
+// records its layout): a pool short of the table's page stages the index alone
+// on fewer pages, the stub naming that layout and that size, and attached runs
+// build their own table; while the stub is not yet complete the stage is
+// staging (its stager alive) or interrupted (dead), listed `incomplete`, and
+// the next stage reclaims it, now with the table; when leaving the table out
+// saves no page (as for a --low-memory stage of hg38: 6 pages either way), the
+// stage fails and stages nothing.
+void check_fallback_huge_layouts() {
+    struct Layout { const char *name; bool compact, low_memory; uint16_t cp_layout; const char *mark; };
+    const Layout layouts[] = {
+        {"default", false, false, BWA_SHM_CP_LAYOUT_DEFAULT, "\n"},
+        {"compact", true, false, BWA_SHM_CP_LAYOUT_COMPACT, "\tcompact\n"},
+        {"low-memory", true, true, BWA_SHM_CP_LAYOUT_LOWMEM, "\tcompact\ttsa16\n"},
+    };
+    const auto pages = [](uint64_t b) { return (b + g_huge_page - 1) / g_huge_page; };
+    // A depth-8 table (1.4 MB): the whole stage fits a System V segment where
+    // its size is capped at 4 MB (macOS's default kern.sysv.shmmax).
+    const int R = 8;
+    for (const Layout &l : layouts) {
+        Case c("hlfidx");
+        if (!c.ready()) continue;
+        if (l.low_memory) {
+            const bool tsa = write_tsa16(c.prefix);
+            CHECK(tsa);
+            if (!tsa) continue;
+        }
+        const std::vector<uint8_t> ref = disk_table(c.prefix, R);
+        uint64_t with = 0, without = 0;
+        if (!sizes(c.prefix, R, &with, &without, l.compact, l.low_memory)) continue;
+        CHECK(pages(without) < pages(with));
+        if (pages(without) >= pages(with)) continue;
+        // The largest segment this case gets is the restage's, with the table.
+        std::string why;
+        const Standin available = huge_standin_available(pages(with) * g_huge_page, &why);
+        if (available != STANDIN_AVAILABLE) {   // a failed probe cleanup is already counted
+            if (available == STANDIN_UNAVAILABLE)
+                skip(std::string("1 GB stand-in stage of the ") + l.name + " layout (" + why + ")");
+            continue;
+        }
+        const auto stage_huge = [&](int depth, std::string *err) {
+            return stage(c.prefix, depth, err, /*huge=*/true, l.compact, l.low_memory);
+        };
+        std::string err;
+        int rc = stage_huge(0, &err);   // a stand-in stage of the index alone, no cap: it must work here
+        CHECK(rc == 0);
+        if (rc != 0) {
+            std::fprintf(stderr, "  the 1 GB stand-in stage of the %s layout's index alone failed: %s\n",
+                         l.name, err.c_str());
+            continue;
+        }
+        CHECK(test_private_shm_destroy() == 0);
+
+        // short of the table's page: the index alone, its stub naming the layout
+        g_shmget_cap = (long long)(pages(without) * g_huge_page);
+        rc = stage_huge(R, &err);
+        g_shmget_cap = -1;
+        CHECK(rc == 0 && err.find("[W::") != std::string::npos &&
+              err.find("without the table") != std::string::npos);
+        bwa_shm_header_t h = stub_header(c.segment);
+        CHECK(h.magic == BWA_SHM_HUGE_MAGIC && h.cp_layout == l.cp_layout &&
+              h.total_size == without && h.reserved[2] == pages(without) * g_huge_page);
+        CHECK(registered_size(c.prefix) == (int64_t)without);
+        CHECK(list_text(c).find(std::string("\t") + std::to_string(without) + l.mark) !=
+              std::string::npos);
+        Got g = load(c.prefix, R, 1, 4, l.cp_layout);
+        CHECK(g.attached && !g.staged && g.depth == R && g.table == ref);
+
+        // not yet complete: staging while its stager lives, interrupted once dead
+        const uint64_t zero = 0, me = (uint64_t)getpid(), dead = (uint64_t)INT_MAX;
+        StubEdit edit(c.segment);
+        if (!edit.ok()) continue;
+        edit.set(&zero, &me);
+        bwa_shm_header_t st;
+        CHECK(name_state(prefix_basename(c.prefix.c_str()), &st) == SEG_STAGING);
+        CHECK(bwa_shm_test_complete(c.prefix.c_str()) == 0);
+        CHECK(list_text(c).find("\tincomplete\n") != std::string::npos);
+        edit.set(NULL, &dead);
+        CHECK(name_state(prefix_basename(c.prefix.c_str()), &st) == SEG_DEAD);
+        CHECK(list_text(c).find("\tincomplete\n") != std::string::npos);
+        edit.dismiss();             // the restage below owns the stub from here
+        rc = stage_huge(R, &err);   // reclaimed, and restaged with the table
+        CHECK(rc == 0 && err.find("reclaiming") != std::string::npos &&
+              err.find("without the table") == std::string::npos);
+        h = stub_header(c.segment);
+        CHECK(h.magic == BWA_SHM_HUGE_MAGIC && h.cp_layout == l.cp_layout &&
+              h.total_size == with && h.reserved[2] == pages(with) * g_huge_page);
+        CHECK(registered_size(c.prefix) == (int64_t)with);
+        g = load(c.prefix, R, 1, 4, l.cp_layout);
+        CHECK(g.attached && g.staged && g.in_place && g.depth == R && g.table == ref);
+        CHECK(test_private_shm_destroy() == 0);
+
+        // leaving the table out saves no page: the stage fails, staging nothing
+        uint64_t with2 = 0, without2 = 0;
+        if (!sizes(c.prefix, 2, &with2, &without2, l.compact, l.low_memory)) continue;
+        CHECK(pages(without2) == pages(with2));
+        g_shmget_cap = (long long)((pages(with2) - 1) * g_huge_page);
+        rc = stage_huge(2, &err);
+        g_shmget_cap = -1;
+        CHECK(rc != 0 && err.find("too few unreserved pages") != std::string::npos &&
+              err.find("without the table") == std::string::npos);
+        CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
+        std::printf("ok 1 GB fallback, %s layout: short of the table's page, staged without it "
+                    "on %llu pages (stub layout and size); incomplete while unfinished, "
+                    "reclaimed with the table; no page saved: refused\n", l.name,
+                    (unsigned long long)pages(without));
+    }
+}
+
 }  // namespace
 
 int main(int argc, char *argv[]) {
@@ -1559,6 +1762,7 @@ int main(int argc, char *argv[]) {
         check_fallback_huge();
         check_fallback_huge_fault();
         check_remove_probe_unreadable();
+        check_fallback_huge_layouts();
     } catch (const std::exception &e) {
         ++g_fail;
         std::fprintf(stderr, "FAIL: exception: %s\n", e.what());
