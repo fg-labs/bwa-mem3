@@ -10,6 +10,7 @@
 #include "run_in_child.h"
 #include "../../src/FMI_search.h"
 #include "../../src/aln/aln_main.h"
+#include "../../src/aln/aln_meth_search.h"
 #include "../../src/aln/bwase.h"
 #include "../../src/aln/bwaseqio.h"
 #include "../../src/bwa.h"
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <cctype>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -706,6 +708,330 @@ TEST_CASE("aln_se: a read of 65536 bases is refused at input and the run exits 1
     std::stringstream body;
     body << sam.rdbuf();
     for (const std::string &l : lines(body.str())) CHECK(l[0] == '@'); // the read is not stored, so not written
+}
+
+// Plain aln's no-hit proof ends a read with no exact occurrence before its search when the proof
+// shows it has no hit within -n unit edits (aln_plain_prove_nohit). Its cost gate keeps some proven
+// reads searching (its probes) and stops trying a read length whose reads mostly have a hit, so the
+// hook forces it: every eligible read is tried and ended on a proof. Three kinds of reads from c1,
+// with -n 6: 1 to 6 mismatches spread over the read (a hit; the proof must fail), 6 mismatches past
+// the seed in two runs two bases apart (a hit at exactly -n, with a width bound below -n so the
+// proof is tried: it must fail), and 7 to 9 in two such runs (no hit, tried: it must prove most of
+// them). The records must equal a run that never tries the proof. Then the gate itself, on the
+// reads with no hit alone: a run's first attempts are a trial, in which the proof runs for real, so
+// an ordinary run this small ends reads on a proof too, with the same records.
+TEST_CASE("aln_se: plain aln's no-hit proof leaves every record as the full search gives it"
+          * doctest::test_suite("unit/aln_se")) {
+    SeIndex &ix = index_fixture();
+    bwa_tests::TempDir scratch{"aln_se_prove"};
+    const std::string c1 = aln_test::test_contigs()[0].second;
+    uint32_t st = 790;
+    auto below = [&](uint32_t n) { st = st * 1664525u + 1013904223u; return (st >> 8) % n; };
+    const std::string acgt = "ACGT";
+    std::vector<std::string> reads;
+    std::vector<int> kind;
+    for (int i = 0; i < 180; ++i) {
+        const int len = 60 + (int)below(21);
+        std::string r = c1.substr(below((uint32_t)(c1.size() - len)), len);
+        auto change = [&](int at) { r[at] = acgt[(acgt.find(r[at]) + 1 + below(3)) % 4]; };
+        if (i % 3 == 0) { // 1 to 6 mismatches, one per slice of the read
+            const int edits = 1 + (i / 3) % 6;
+            for (int e = 0; e < edits; ++e) {
+                const int a = e * len / edits;
+                change(a + (int)below((uint32_t)((e + 1) * len / edits - a)));
+            }
+        } else if (i % 3 == 1) { // 6 at bases 34-38 and 50-54, after the 32-base seed
+            for (int at : {34, 36, 38, 50, 52, 54}) change(at);
+        } else { // 7 to 9 in two runs
+            const int edits = 7 + (i / 3) % 3;
+            for (int e = 0; e < edits; ++e) change((e % 2 ? len / 4 : 3 * len / 4) + 2 * (e / 2));
+        }
+        reads.push_back(r);
+        kind.push_back(i % 3);
+    }
+    const std::string fq = write_fastq(scratch.path(), "prove.fq", reads);
+    std::vector<std::string> nohit_reads;
+    for (size_t i = 0; i < reads.size(); ++i)
+        if (kind[i] == 2) nohit_reads.push_back(reads[i]);
+    const std::string nohit_fq = write_fastq(scratch.path(), "nohit.fq", nohit_reads);
+    auto run = [&](int force, const std::string &in, const char *tag) {
+        struct restore_t { ~restore_t() { ba::aln_plain_prove_force = 0; } } restore;
+        ba::aln_plain_prove_force = force;
+        ba::aln_opt_t o;
+        ba::aln_opt_init(&o);
+        o.gap.max_diff = 6;
+        o.gap.fnr = -1.0;
+        o.gap.n_threads = 1;
+        const std::string out_path = scratch.path() + "/prove" + tag + std::to_string(force + 1) + ".sam";
+        ba::aln_out_t *out = ba::aln_out_open(out_path.c_str(), 0, 0, "");
+        REQUIRE(out != nullptr);
+        REQUIRE(ba::aln_run_se(&o, ix.bwt, ix.bns(), ix.fmi->idx->pac, in.c_str(), out) == 0);
+        REQUIRE(ba::aln_out_close(out) == 0);
+        std::ifstream sam(out_path);
+        std::vector<std::string> recs;
+        for (std::string l; std::getline(sam, l);)
+            if (!l.empty() && l[0] != '@') recs.push_back(l);
+        return recs;
+    };
+    const std::vector<std::string> never = run(-1, fq, "");
+    ba::aln_plain_prove_ends = 0;
+    const std::vector<std::string> forced = run(1, fq, "");
+    const long ended = ba::aln_plain_prove_ends;
+    REQUIRE(never.size() == reads.size());
+    REQUIRE(forced.size() == never.size());
+    int mapped_inexact = 0, unmapped = 0;
+    for (size_t i = 0; i < never.size(); ++i) {
+        CAPTURE(i);
+        CHECK(forced[i] == never[i]);
+        std::istringstream f(never[i]);
+        std::string name;
+        int flag = 0;
+        f >> name >> flag;
+        if (kind[i] == 1) CHECK((flag & 4) == 0); // its six mismatches are a hit within -n
+        if (flag & 4) ++unmapped;
+        else mapped_inexact += never[i].find("\tNM:i:0") == std::string::npos;
+    }
+    CAPTURE(ended);
+    CAPTURE(mapped_inexact);
+    CAPTURE(unmapped);
+    CHECK(ended >= 30);          // the proof ended reads
+    CHECK(ended <= unmapped);    // and only reads the full search leaves unmapped
+    CHECK(mapped_inexact >= 90); // reads with a hit but no exact occurrence were kept
+
+    // the gate, unforced
+    const std::vector<std::string> nohit_never = run(-1, nohit_fq, "nohit");
+    ba::aln_plain_prove_ends = 0;
+    const std::vector<std::string> nohit_gated = run(0, nohit_fq, "nohit");
+    const long gate_ended = ba::aln_plain_prove_ends;
+    REQUIRE(nohit_never.size() == nohit_reads.size());
+    CHECK(nohit_gated == nohit_never);
+    CAPTURE(gate_ended);
+    CHECK(gate_ended >= 10); // the trial ran the proof for real (the rest were its probes, or not proven)
+    CHECK(gate_ended <= (long)nohit_reads.size());
+}
+
+// The plain proof gate's run-level state, driven through its test hooks (aln_meth_search.h): a
+// fresh state for a running trial, with the windows given, and the state put back as a new run
+// starts it when the case ends.
+namespace {
+ba::aln_plain_gate_t gate_state(int64_t att, int64_t sn, int64_t saved, int64_t proven, int64_t cost)
+{
+    ba::aln_plain_gate_t g{};
+    g.att = att; g.tried = proven; g.proven = proven; g.cost = cost; g.sn = sn; g.saved = saved;
+    g.gave_up = 0; g.wait = g.wait_len = 1 << 20;
+    return g;
+}
+struct gate_restore_t {
+    ~gate_restore_t() { const ba::aln_plain_gate_t g = gate_state(0, 0, 0, 0, 0); ba::aln_plain_gate_set(&g); }
+};
+} // namespace
+
+// A trial is given up in its first half, from attempt 512 (PG_TRIAL / 8) and 64 samples (PG_LEARN
+// / 4) on, once proven x saved per sample, times 4, is below the attempts' cost; never before 512
+// or from the midpoint (2,048) on, where the windows restart. Each step is one attempt that adds
+// nothing to the windows (not proven, 0 ns), so the estimate is the one given.
+TEST_CASE("aln_se: plain proof gate gives a hopeless trial up only at its bounds"
+          * doctest::test_suite("unit/aln_se")) {
+    gate_restore_t restore;
+    // 64 samples saving 1,000 ns each, 100 proven: the proof would pay at up to 100,000 ns of
+    // attempts, and is hopeless from 4 x 100,000 + 1 on
+    const int64_t hopeless = 400001, edge = 400000;
+    auto step = [](const ba::aln_plain_gate_t &before) {
+        ba::aln_plain_gate_set(&before);
+        ba::aln_plain_gate_attempt(0, 0);
+        return ba::aln_plain_gate_get();
+    };
+    SUBCASE("before attempt 512 the trial runs on") {
+        const ba::aln_plain_gate_t g = step(gate_state(510, 64, 64000, 100, hopeless));
+        CHECK(g.att == 511);
+        CHECK(g.gave_up == 0);
+        CHECK(g.trial);
+        CHECK(g.pays);
+    }
+    SUBCASE("at attempt 512 it is given up, and the run is off") {
+        const ba::aln_plain_gate_t g = step(gate_state(511, 64, 64000, 100, hopeless));
+        CHECK(g.att == 512);
+        CHECK(g.gave_up == 1);
+        CHECK_FALSE(g.trial);
+        CHECK_FALSE(g.pays);
+    }
+    SUBCASE("with 63 samples it runs on") {
+        const ba::aln_plain_gate_t g = step(gate_state(511, 63, 63000, 100, hopeless));
+        CHECK(g.gave_up == 0);
+        CHECK(g.pays);
+    }
+    SUBCASE("at exactly four times the saving it runs on") {
+        const ba::aln_plain_gate_t g = step(gate_state(511, 64, 64000, 100, edge));
+        CHECK(g.gave_up == 0);
+        CHECK(g.pays);
+    }
+    SUBCASE("the last attempt of the first half can give it up") {
+        const ba::aln_plain_gate_t g = step(gate_state(2046, 64, 64000, 100, hopeless));
+        CHECK(g.att == 2047);
+        CHECK(g.gave_up == 1);
+    }
+    SUBCASE("at the midpoint the windows restart instead") {
+        const ba::aln_plain_gate_t g = step(gate_state(2047, 64, 64000, 100, hopeless));
+        CHECK(g.att == 2048);
+        CHECK(g.gave_up == 0);
+        CHECK(g.tried == 0);
+        CHECK(g.proven == 0);
+        CHECK(g.cost == 0);
+        CHECK(g.sn == 0);
+        CHECK(g.saved == 0);
+        CHECK(g.trial);
+        CHECK(g.pays);
+    }
+    SUBCASE("in the second half it runs on to the end") {
+        const ba::aln_plain_gate_t g = step(gate_state(2048, 64, 64000, 100, hopeless));
+        CHECK(g.gave_up == 0);
+        CHECK(g.trial);
+        CHECK(g.pays);
+    }
+    SUBCASE("at the trial's end the estimate decides") {
+        // 256 samples of 1,000 ns, 100 proven: pays while the attempts took under 100,000 ns
+        const ba::aln_plain_gate_t off = step(gate_state(4095, 256, 256000, 100, 100000));
+        CHECK(off.att == 4096);
+        CHECK(off.gave_up == 0);
+        CHECK_FALSE(off.trial);
+        CHECK_FALSE(off.pays);
+        const ba::aln_plain_gate_t on = step(gate_state(4095, 256, 256000, 100, 99999));
+        CHECK_FALSE(on.trial);
+        CHECK(on.pays);
+        // and with fewer than 256 samples the trial goes on
+        const ba::aln_plain_gate_t more = step(gate_state(4095, 255, 255000, 100, 100000));
+        CHECK(more.trial);
+        CHECK(more.pays);
+    }
+}
+
+// A probe's sample counts only in the windows it started in: a probe still running when they start
+// again, at the trial's midpoint (attempt 2,048) or at a new trial, gives none. A probe started after
+// the restart gives its sample, so the path is reached.
+TEST_CASE("aln_se: plain proof gate takes no sample from a probe started before the windows restart"
+          * doctest::test_suite("unit/aln_se")) {
+    gate_restore_t restore;
+    auto sample = [](bool before, const std::function<void()> &restart) { // the samples after one probe ends with no hit
+        ba::gap_job_t j{};
+        if (before) ba::aln_plain_gate_probe(&j);
+        restart();
+        if (!before) ba::aln_plain_gate_probe(&j);
+        REQUIRE(j.probe_entry != 0);
+        REQUIRE(j.n_aln == 0);
+        ba::aln_plain_probe_done(&j);
+        return ba::aln_plain_gate_get().sn;
+    };
+    auto midpoint = [] { // the trial's attempt 2,048 (PG_TRIAL / 2) starts the windows again
+        const ba::aln_plain_gate_t g = gate_state(2047, 0, 0, 0, 0);
+        ba::aln_plain_gate_set(&g);
+        ba::aln_plain_gate_attempt(0, 0);
+        REQUIRE(ba::aln_plain_gate_get().att == 2048);
+    };
+    auto new_trial = [] { // the last read of a run left off starts a new trial
+        ba::aln_plain_gate_t g = gate_state(600, 0, 0, 0, 0);
+        g.gave_up = 1; g.wait = 1;
+        ba::aln_plain_gate_set(&g);
+        ba::aln_plain_gate_pass(1);
+        REQUIRE(ba::aln_plain_gate_get().gave_up == 0);
+    };
+    CHECK(sample(true, midpoint) == 0);
+    CHECK(sample(false, midpoint) == 1);
+    CHECK(sample(true, new_trial) == 0);
+    CHECK(sample(false, new_trial) == 1);
+}
+
+// A run the trial leaves off starts a new trial after 1,048,576 eligible reads of bins that prove
+// (PG_WAIT), each later wait twice the one before up to 16,777,216 (PG_WAIT_MAX), and the wait goes
+// back to 1,048,576 once a trial ends with the proof on. A new run starts with a trial and the
+// first wait.
+TEST_CASE("aln_se: plain proof gate retries a run left off after 1M reads, doubling to 16M"
+          * doctest::test_suite("unit/aln_se")) {
+    gate_restore_t restore;
+    const int64_t M = 1 << 20;
+    auto off = [](int64_t wait, int64_t wait_len) { // a given-up trial, with the windows it left
+        ba::aln_plain_gate_t g = gate_state(600, 64, 64000, 100, 400001);
+        g.gave_up = 1; g.wait = wait; g.wait_len = wait_len;
+        return g;
+    };
+    SUBCASE("a new run starts on a trial with the first wait") {
+        const ba::aln_plain_gate_t dirty = off(5, 8 * M);
+        ba::aln_plain_gate_set(&dirty);
+        ba::aln_plain_prove_begin(nullptr, 1);
+        const ba::aln_plain_gate_t g = ba::aln_plain_gate_get();
+        ba::aln_plain_prove_end();
+        CHECK(g.att == 0);
+        CHECK(g.gave_up == 0);
+        CHECK(g.sn == 0);
+        CHECK(g.wait == M);
+        CHECK(g.wait_len == M);
+        CHECK(g.trial);
+        CHECK(g.pays);
+    }
+    SUBCASE("the first retry comes at exactly 1,048,576 reads") {
+        const ba::aln_plain_gate_t start = off(M, M);
+        ba::aln_plain_gate_set(&start);
+        ba::aln_plain_gate_pass(M - 1);
+        ba::aln_plain_gate_t g = ba::aln_plain_gate_get();
+        CHECK(g.gave_up == 1);
+        CHECK(g.wait == 1);
+        CHECK_FALSE(g.pays);
+        ba::aln_plain_gate_pass(1);
+        g = ba::aln_plain_gate_get();
+        CHECK(g.gave_up == 0); // a new trial: its attempts and windows from zero
+        CHECK(g.att == 0);
+        CHECK(g.tried == 0);
+        CHECK(g.sn == 0);
+        CHECK(g.trial);
+        CHECK(g.pays);
+        CHECK(g.wait_len == 2 * M); // and the next wait is twice as long
+        CHECK(g.wait == 2 * M);
+    }
+    SUBCASE("each later wait doubles, up to 16,777,216") {
+        // the last read of each wait (counted down in full above), from a wait of 1M on
+        const int64_t want[] = {2 * M, 4 * M, 8 * M, 16 * M, 16 * M, 16 * M};
+        int64_t len = M;
+        for (const int64_t w : want) {
+            const ba::aln_plain_gate_t last = off(2, len);
+            ba::aln_plain_gate_set(&last);
+            ba::aln_plain_gate_pass(1);
+            CHECK(ba::aln_plain_gate_get().gave_up == 1); // one read short
+            ba::aln_plain_gate_pass(1);
+            const ba::aln_plain_gate_t g = ba::aln_plain_gate_get();
+            CAPTURE(len);
+            CHECK(g.gave_up == 0);
+            CHECK(g.wait_len == w);
+            CHECK(g.wait == w);
+            len = g.wait_len;
+        }
+    }
+    SUBCASE("a trial that ends on puts the wait back to 1,048,576") {
+        // a retry's trial at its last attempt (sn 256: paying), after waits that had grown to 8M
+        ba::aln_plain_gate_t g = gate_state(4095, 256, 256000, 100, 1000);
+        g.wait = g.wait_len = 8 * M;
+        ba::aln_plain_gate_set(&g);
+        ba::aln_plain_gate_attempt(1, 10);
+        g = ba::aln_plain_gate_get();
+        CHECK_FALSE(g.trial);
+        CHECK(g.pays);
+        CHECK(g.wait_len == M);
+        CHECK(g.wait == M);
+    }
+    SUBCASE("a trial still running, or ending off, keeps the longer wait") {
+        ba::aln_plain_gate_t g = gate_state(100, 256, 256000, 100, 1000);
+        g.wait = g.wait_len = 8 * M;
+        ba::aln_plain_gate_set(&g);
+        ba::aln_plain_gate_attempt(1, 10);
+        g = ba::aln_plain_gate_get();
+        CHECK(g.trial);
+        CHECK(g.wait_len == 8 * M);
+        g = gate_state(4095, 256, 256000, 100, 1000000);
+        g.wait = g.wait_len = 8 * M;
+        ba::aln_plain_gate_set(&g);
+        ba::aln_plain_gate_attempt(1, 10);
+        g = ba::aln_plain_gate_get();
+        CHECK_FALSE(g.pays);
+        CHECK(g.wait_len == 8 * M);
+    }
 }
 
 // The driver reads the next batch on a helper thread. A gzip read error there must not end the run
