@@ -269,8 +269,8 @@ Notes and caveats:
   by construction or proven inside a code-enforced envelope, and drops only
   output shaping. The
   [contained-seed extension skip](#--keep-contained-ext--opt-out-of-the-contained-seed-extension-skip)
-  is proven byte-identical to the reference extension path (the envelope and
-  where the code enforces it are described there), so it stays on under both
+  is byte-identical to the reference extension path by construction (the
+  argument is described there), so it stays on under both
   targets and keeps its speedup. It is not a guarded lever: `--compat
   --keep-contained-ext` is accepted and runs the reference path, and the
   deprecated `--skip-contained-ext` is accepted as a no-op.
@@ -1179,43 +1179,91 @@ state would otherwise be invisible, exactly as for `--rescue-kmer=0`).
 
 #### `--keep-contained-ext` — opt out of the contained-seed extension skip
 
-By default, `bwa-mem3 mem` skips the banded Smith-Waterman extension of a seed that is
-**strictly contained** (same diagonal, query subinterval) in a longer seed of the same chain,
-once the post-extension containment purge confirms that the container's real extended
-alignment covers it. The skip is **byte-identical** to the reference extension path on all
-read lengths, single- and paired-end, `--meth` included: the contained seed is *deferred*
-past the main extension batch rather than predicted away, the same containment test the
-purge already applies is run against the container's post-extension coordinates, and a seed
-that test does not confirm is extended in a second batch — so no alignment the reference path
-would have produced is lost, and no seed leaves the chain (seed coverage and MAPQ are
-untouched). It is a pure speed lever (measured on AWS Graviton4 (`c8g.8xlarge`, arm64, NEON SIMD
-tier), clang-19: −2.9% user-CPU on a 5M-pair WGS slice, −1.4% on a 5M-pair WES slice, −1.6% on a
-5M-pair `--meth` slice, all verified bit-for-bit identical to the reference path, records + header +
-count), which is why it is on by default.
+By default, `bwa-mem3 mem` skips the banded Smith-Waterman extension of a seed that the
+post-extension containment purge (Pass 3) is going to discard anyway. Pass 3 purges a seed when
+an earlier kept alignment contains it and no comparably long, earlier, unpurged seed of its chain
+overlaps it on another diagonal. That decision reads the seed, the alignments Pass 3 has already
+kept and the fates of the chain's earlier seeds, never the seed's own extension, so the
+extension driver **stages** the work and lets Pass 3 say which seeds it needs:
 
-The byte-identity is a proof, not only a measurement, and it has one envelope. The skip
-purges a deferred seed only when the same containment test the purge uses confirms it against
-its longest same-diagonal container's extended alignment. The reference path decides that
-seed against the alignments the purge has *kept*, and the two can only differ when the
-container itself was purged by some earlier kept alignment `X`; the proof then needs `X` to
-contain the shorter seed too, which follows for the coordinate and seed-length tests
-directly, and for the diagonal test exactly when the maximal-gap bound (`cal_max_gap`) is
-non-decreasing in the distance from the alignment's edge, which holds for every non-negative
-match score (`-A`). A negative `-A` is the one scoring outside it, and `mem` now refuses any
-`-A` below 1, so the command line cannot reach it; the extension driver
-(`mem_skip_contained_ext_sound`) still runs the reference path there whatever the flag says,
-as a guard of its own. Nothing else in the argument depends on scoring, read length, `-w`, `-L`, `-d`,
-presets or thread count, so the skip is also in force under
+- The first pass **holds back** each seed that lies on the diagonal of an earlier seed of the
+  same chain (the pieces of one alignment split by mismatches, and the shorter re-seeded copies
+  inside a long seed): the earlier seed's extension nearly always covers it. Every other seed is
+  extended in the main batch, as without staging.
+- Pass 3 then runs unchanged over every seed. A held-back seed it purges before the read pauses
+  (below) is never extended.
+  When it is about to **keep** a held-back seed, or to enter its fallback scan (taken once a
+  kept alignment has no bounds) with held-back seeds still ahead, it pauses the read there.
+- The paused reads' remaining held-back seeds, from the slot Pass 3 paused at on, whatever
+  Pass 3 will decide for them, are extended in **one second batch**, and Pass 3 resumes
+  each read where it paused; it may still purge some of those seeds.
+
+The skip is **byte-identical** to the reference extension path on all read lengths, single-
+and paired-end, `--meth` included, by construction: the choice of seeds to hold back only moves
+work. A seed is skipped only when Pass 3's own test, on the alignments it has kept, purges it,
+and every alignment Pass 3 reads has been extended. No seed leaves the chain, so seed coverage
+and MAPQ are untouched. The argument reads nothing of the scoring, read length, `-w`, `-L`, `-d`,
+presets or thread count, so no scoring envelope applies (it is the comment above
+`ext_staged_mode` in `src/bwamem.cpp`). `test/regression/staged_ext_byte_identity.sh` requires
+the default to match `--keep-contained-ext` on phiX-derived fixtures in CI (Linux x86_64, AVX2
+tier, clang-19), and `BWA3_CHAIN_STATS=1` reports how the run resolved its held-back seeds
+(`staged_deferred`, `staged_purged`, `staged_late`, `staged_batches`, `staged_full_reads`,
+`staged_hash_chains`; see
+[Performance](../whats-different/performance.md#chaining-and-extension-setup)).
+
+That argument is the design; the measured identity is narrower. On an Apple M2 Max (arm64, NEON
+tier, Apple clang 21.0.0), records matched the previous default's (the two-wave deferral, measured
+against the reference path below) on 200k real 150 bp chr21 pairs and wgsim 100 bp and
+250 bp chr21 pairs (each also run single-end), 300 1.5–8 kb chr21 reads, E. coli and phiX pairs,
+and `--meth` chr21 and phiX pairs, in both index layouts (default and `--compact-occ`), for the
+default, `-t 1`, `--keep-contained-ext`, `BWA3_EXT_STAGED=0`, `BWA3_EXT_WAVES` (`0`, `1`, `6`
+and a malformed value), `BWA3_P3_FORCE_FALLBACK=1`, `--compat=bwa-mem2` (every set but the
+`--meth` ones) and `-a` (the chr21 pairs and long reads). The hg38 timing runs below compared
+records too.
+
+It changes only which seeds are extended, never the output, which is why it is on by default.
+Against the two-wave deferral it replaced (same-host A/B, clang 19.1.7, default `mem`, CPU =
+user+sys, paired per-run medians of 12 runs on AMD Zen 4 and 6 elsewhere), on 5M 150 bp WGS
+pairs (hg38, HG00096) at `-t 16`, paired-end / single-end: AMD Zen 4 (x86-64) −0.52% / −0.71%
+at the AVX-512BW tier and −0.92% / −0.71% with the AVX2 tier forced; AMD Zen 3 (x86-64, AVX2)
+−0.78% / −1.55%; Intel Sapphire Rapids (x86-64, AVX-512BW) −0.29% / −0.65%; AWS Graviton4
+(arm64, NEON) −1.61% / −2.85%. On 2M simulated chr21 pairs at `-t 8` it saves 9–15% CPU on the
+same hosts, and with `--meth` (5M EM-seq pairs, Zen 4 and Graviton4) it is neutral within noise.
+Alignment records were identical in every run. It was not timed against the reference path
+(`--keep-contained-ext`) directly.
+
+**The two-wave deferral** (`BWA3_EXT_STAGED=0`) is the mechanism the staged extension
+replaced, kept as a reference leg for the regression tests. It defers only a seed **strictly
+contained** (same diagonal, query subinterval) in a longer seed of the same chain past the main
+extension batch, runs the same containment test the purge applies against the container's
+post-extension coordinates, and extends a seed that test does not confirm in a second batch.
+It is byte-identical too, but by a proof with one envelope. It purges a deferred seed only
+when the purge's containment test confirms it against its longest same-diagonal container's
+extended alignment. The reference path decides that seed against the alignments the purge has
+*kept*, and the two can only differ when the container itself was purged by some earlier kept
+alignment `X`; the proof then needs `X` to contain the shorter seed too, which follows for the
+coordinate and seed-length tests directly, and for the diagonal test exactly when the
+maximal-gap bound (`cal_max_gap`) is non-decreasing in the distance from the alignment's edge,
+which holds for every non-negative match score (`-A`). A negative `-A` is the one scoring
+outside it, and `mem` now refuses any `-A` below 1, so the command line cannot reach it; the
+extension driver (`mem_skip_contained_ext_sound`) still runs the reference path there under
+`BWA3_EXT_STAGED=0`, as a guard of its own. The two-wave deferral was measured against the
+reference path on AWS Graviton4 (`c8g.8xlarge`, arm64, NEON SIMD tier), clang-19: −2.9%
+user-CPU on a 5M-pair WGS slice, −1.4% on a 5M-pair WES slice, −1.6% on a 5M-pair `--meth`
+slice, all verified bit-for-bit identical to the reference path (records + header + count).
+
+The skip is also in force under
 [`--compat`](#--compattarget--byte-identical-output-for-another-aligner) (both targets), where
-it was previously switched off out of caution. Under `--compat` it was measured byte-identical
-to `--keep-contained-ext` on an Apple M3 Ultra (arm64, NEON, Apple clang 21.0.0), hg38,
-`-t 16`: 1 M HG002 WGS pairs under both targets at `-t 1` and `-t 16`, 1.86 M ~250 bp SBX
-reads, and 100 HiFi (`-x pacbio`) and 100 ONT (`-x ont2d`) reads. On 5 M HG00096 pairs
-`--compat=bwa-mem2` ran 32.10-32.20 s against 33.17-33.35 s (3 interleaved runs each; -3.4% wall
-and user CPU).
+it was previously switched off out of caution. Under `--compat` the two-wave deferral was
+measured byte-identical to `--keep-contained-ext` on an Apple M3 Ultra (arm64, NEON, Apple
+clang 21.0.0), hg38, `-t 16`: 1 M HG002 WGS pairs under both targets at `-t 1` and `-t 16`,
+1.86 M ~250 bp SBX reads, and 100 HiFi (`-x pacbio`) and 100 ONT (`-x ont2d`) reads. On 5 M
+HG00096 pairs `--compat=bwa-mem2` ran 32.10-32.20 s against 33.17-33.35 s (3 interleaved runs
+each; -3.4% wall and user CPU). The staged extension is checked under `--compat=bwa-mem2` and
+`--compat=bwa-mem` by the regression scripts.
 
 `--keep-contained-ext` opts out and runs the reference extension path (no deferral, every
-seed extended in the main batch). Output is unchanged; the run is only slower. Use it as an
+seed extended in the main batch). Output is unchanged; it only adds extension work. Use it as an
 escape hatch, or as a bit-exact A/B handle when comparing against an older binary that
 predates the default. It works the same way under `--compat`.
 

@@ -247,11 +247,24 @@ Caveats:
   `--compat` always refuses.
 - **Contained-seed extension skipping is on by default and byte-identical**, so `--compat` keeps
   it: the compat policy retains every optimization that is byte-identical by construction or
-  proven inside a code-enforced envelope, and this one is proven (the envelope is a monotonicity
-  condition on the maximal-gap bound that every non-negative match score meets; the extension
-  driver enforces it). `--keep-contained-ext` still opts out under `--compat`, and the deprecated
-  `--skip-contained-ext` is an accepted no-op. The proof sketch and the measured scope (workload,
-  host, architecture, and SIMD tier) are documented under
+  proven inside a code-enforced envelope. The default staged extension is byte-identical by
+  construction: it holds back seeds on an earlier seed's diagonal and extends a read's remaining
+  held-back seeds only once the post-extension containment purge is about to keep one of them (or to
+  enter its fallback scan with held-back seeds ahead), so
+  a seed is skipped only when the purge's own test discards it; the argument reads nothing of the
+  scoring. That is the design; the measurements are narrower. Against the previous default (the
+  two-wave deferral), the staged extension gave identical records on chr21, E. coli and phiX
+  reads on an Apple M2 Max (arm64, NEON tier, Apple clang 21.0.0), in the default mode and under
+  `--compat=bwa-mem2`, and, in the default mode with clang 19.1.7, on 5M HG00096 WGS pairs
+  (hg38, paired and single-end) on AMD Zen 4 (x86-64, AVX-512BW and forced AVX2), AMD Zen 3
+  (x86-64, AVX2), Intel Sapphire Rapids (x86-64, AVX-512BW) and AWS Graviton4 (arm64, NEON). Under `--compat` the
+  regression scripts require it to match `--keep-contained-ext` for both targets on
+  phiX-derived fixtures in CI (Linux x86_64, AVX2 tier, clang-19). The two-wave deferral it replaced survives only
+  under `BWA3_EXT_STAGED=0` and is proven inside an envelope (a monotonicity condition on the
+  maximal-gap bound that every non-negative match score meets; the extension driver enforces
+  it there). `--keep-contained-ext` still opts out under `--compat`, and the deprecated
+  `--skip-contained-ext` is an accepted no-op. The argument for each and the full measured scope
+  (workload, host, architecture, and SIMD tier) are documented under
   [`mem` → `--keep-contained-ext`](../cli/mem.md#--keep-contained-ext--opt-out-of-the-contained-seed-extension-skip).
 - **The sidecar `@SQ` is skipped, not rewritten.** Outside `--compat` the
   `<prefix>.hdr` / `<baseprefix>.dict` block remains authoritative and is emitted verbatim.

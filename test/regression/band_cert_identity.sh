@@ -195,28 +195,56 @@ fi
 # The pairs above are at most 120 bp, so no extension is longer than 128 bases and
 # the certified probe rung never sees a probe band set past FP_TIGHT_MAX (128).
 # These N_LONG pairs have a 271-299 bp read1 with two substituted bases, so the
-# ungapped fast path declines their extensions longer than 128 bases and the
-# substitution-only pairs reach the rung with a probe band. Every third read1 also
-# carries a 6 bp deletion: its long extension gets probe band 0 (no band within -w
-# is proven), so it skips the rung and only the ladder scores it.
+# ungapped fast path declines their extensions longer than 128 bases.
+#
+# In two read1s of five the substitutions split off a 110-129 bp exact end: a
+# seed at the left end (i % 5 == 3) or the right end (i % 5 == 4). That seed is
+# the read's longest, so it is extended and kept, and its 142-189 bp extension
+# through the other end's two substitutions reaches the rung with a probe band:
+# a right extension for the left-end seeds, a left extension for the right-end
+# ones. The shorter seeds between the substitutions lie on its diagonal and inside
+# its alignment, so the staged extension holds them back and Pass 3 purges them
+# without their being extended. Long probe-band extensions must come from a seed
+# that is kept: a held-back seed Pass 3 purges before its read pauses is never
+# extended.
+#
+# The other three read1s of five carry a 6 bp deletion and two substitutions
+# near the ends. Their long extension gets probe band 0 (no band within -w is
+# proven), so it skips the rung and only the ladder scores it. The seeds on the
+# two sides of the deletion lie on different diagonals and are both extended and
+# kept, but only one region reaches the SAM: these pairs supply most of the
+# finalized regions absent from the SAM that the check further down counts.
 # The committed trace check below observes the stored band at the real selector
 # and compares each finalized score/truesc/qb/rb/qe/re/w with the full-width ladder
 # before mem_reg2aln can mask a difference. All of these long extensions land in the
 # 16-bit tier; long extensions in the 8-bit tier are covered by end-to-end runs.
-N_LONG=96
+N_LONG=320
 n_long=0
 for ((i = 0; i < N_LONG; i++)); do
     LL=$((271 + (i * 7) % 29))
     off=$(((i * 41) % (${#seq} - LL - 520)))
     w="${seq:$off:$((LL + 6))}"
-    if [ $((i % 3)) -eq 0 ]; then
+    if [ $((i % 5)) -lt 3 ]; then
         w="${w:0:140}${w:146}"
     else
         w="${w:0:$LL}"
     fi
     mm="$w"
-    flip_at $((20 + i % 60))
-    flip_at $((LL - 30 - i % 50))
+    s=$((110 + i % 20))
+    case $((i % 5)) in
+        0 | 1 | 2)
+            flip_at $((20 + i % 60))
+            flip_at $((LL - 30 - i % 50))
+            ;;
+        3)
+            flip_at "$s"
+            flip_at $((s + (LL - s) / 2))
+            ;;
+        *)
+            flip_at $((LL - 1 - s))
+            flip_at $((LL - 1 - s - (LL - s) / 2))
+            ;;
+    esac
     w="$mm"
     m2fwd="${seq:$((off + 350)):150}"
     m2="$(printf '%s' "$m2fwd" | rev | tr 'ACGT' 'TGCA')"
@@ -292,10 +320,12 @@ BWA3_BAND_CERT_TRACE=1 "$BWA_MEM3" mem --no-band-cert "$ref" "$r1" "$r2" > "$raw
 # key the default run's selector saw must be among them, the full-width run must
 # finalize each key exactly once, the two key sets must be equal, and each key's
 # tuple must match, including regions that never reach the SAM.
-# Measured on the canonical Linux AVX2 CI row and macOS NEON: each side selects
-# and certifies 64 long and 128 marker extensions. These floors leave modest
-# headroom, but reject losing most of the probe work. They are extension counts,
-# not fixture pair totals: deletion-bearing long pairs deliberately skip the rung.
+# Measured on an Apple M2 Max (arm64, NEON tier, Apple clang 21.0.0): each side
+# selects and certifies 64 long (one per end-seed long pair on that side) and
+# 128 marker extensions. These floors leave
+# modest headroom, but reject losing most of the probe work. They are extension
+# counts, not fixture pair totals: deletion-bearing long pairs deliberately skip
+# the rung.
 mawk -F '\t' '
     BEGIN { min_long = 60; min_marker = 120 }
     $1 != "[band-cert-trace]" { next }
@@ -385,10 +415,12 @@ fi
 # concatenated space, so they do not map to a SAM POS directly, and a record from a
 # mate-rescued region has no trace row at all (it only lowers the count). Each
 # mapped record comes from a distinct region, so the difference never exceeds the
-# true number of absent traced regions. Measured at 185 on macOS NEON (extension
-# results, and so this count, are byte-identical across tiers); the floor of 160
-# leaves headroom but rejects a per-name count (81 here: one mate's records absorb
-# the other mate's surplus) and a fixture whose regions all reach the SAM.
+# true number of absent traced regions. Measured at 217 on an Apple M2 Max (arm64,
+# NEON tier; extension results, and so this count, are byte-identical across
+# tiers); the floor of 160 leaves headroom but rejects a per-name count (17 here: one mate's records absorb
+# the other mate's surplus) and a fixture whose regions all reach the SAM. Regions
+# of held-back seeds the staged extension never extends are never finalized, so
+# they do not count; the deletion-bearing long pairs supply 192 of the 217.
 absent_regions="$(mawk -F '\t' '
     FNR == NR {
         if ($1 == "[band-cert-trace]" && $2 == "ladder") {

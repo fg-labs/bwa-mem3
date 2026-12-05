@@ -7,9 +7,12 @@
 #
 # The compat policy is proof-based: a target keeps every optimization that is
 # byte-identical by construction or proven inside a code-enforced envelope, and
-# drops only output shaping. The two-wave skip is proven (see
-# mem_skip_contained_ext_sound in src/bwamem.cpp), so `--compat` no longer
-# forces the reference path. This pins three things:
+# drops only output shaping. The default staged extension is byte-identical by
+# construction (a held-back seed is skipped only when the post-extension purge
+# discards it), and the two-wave deferral it replaced (BWA3_EXT_STAGED=0) is
+# proven (see mem_skip_contained_ext_sound in src/bwamem.cpp), so `--compat` no
+# longer forces the reference path. Every check below runs once per skip: staged
+# (the default) and two-wave. This pins three things:
 #
 #   1. Under `--compat=bwa-mem2` and `--compat=bwa-mem`, the default (skip on)
 #      SAM is byte-identical to `--keep-contained-ext`, at -t 1 and -t 3, on
@@ -20,14 +23,16 @@
 #      also include slices of the first bases of contig 0, whose suffix-array
 #      walk reaches the sentinel row (the offset the bwa-mem2 target drops,
 #      #469), so both known port divergences run with the skip in force.
-#   2. The fixture really exercises both halves of the skip: with
-#      BWA3_CHAIN_STATS=1 every compat skip run must report
-#      contained_deferred > 0 (except --compat=bwa-mem -W 200 on the PE input,
-#      where no chain survives), and over the run set both contained_purged
-#      (seeds whose SW was skipped) and contained_extended (seeds the guard
-#      sent to the second batch) must be > 0; every --keep-contained-ext run
-#      must defer nothing. A fixture that never defers, or never extends, a
-#      seed would make (1) vacuous for that half.
+#   2. The fixture really exercises both halves of each skip: with
+#      BWA3_CHAIN_STATS=1 every compat skip run must hold seeds back
+#      (staged_deferred, or contained_deferred under two-wave; except
+#      --compat=bwa-mem -W 200 on the PE input, where no chain survives) and
+#      account for each (skipped + second batch == held back), and over each
+#      skip's run set both the seeds skipped (staged_purged /
+#      contained_purged) and the seeds extended in the second batch
+#      (staged_late / contained_extended) must be > 0; every
+#      --keep-contained-ext run must hold back nothing. A fixture that never
+#      defers, or never extends, a seed would make (1) vacuous for that half.
 #   3. The proof envelope (a >= 0) cannot be left from the CLI: main_mem
 #      refuses -A outside 1..127, so the old -A -1 (outside) and -A 0 (inside)
 #      legs are now parse refusals. The predicate itself is unit-tested in
@@ -172,28 +177,37 @@ done
 [[ $n -ge 200 && $m -ge 100 ]] || fail "fixture too small (se=$n pe=$m)"
 
 # --- Runs. --------------------------------------------------------------------
-# run <tag> <input: se|pe> <threads> [flags...]  -> $W/<tag>.sam (no @PG), $W/<tag>.err
+# The env arguments for a skip: staged (the default; BWA3_EXT_STAGED, BWA3_EXT_WAVES and
+# BWA3_P3_FORCE_FALLBACK unset, whatever the caller's environment holds) or two-wave
+# (BWA3_EXT_STAGED=0, the other two unset).
+mode_env() { # mode_env <staged|twowave> -> env arguments, space-separated (no value may contain whitespace)
+    if [[ $1 == staged ]]; then
+        echo -u BWA3_EXT_STAGED -u BWA3_EXT_WAVES -u BWA3_P3_FORCE_FALLBACK
+    else
+        echo -u BWA3_EXT_WAVES -u BWA3_P3_FORCE_FALLBACK BWA3_EXT_STAGED=0
+    fi
+}
+# run <mode> <tag> <input: se|pe> <threads> [flags...]  -> $W/<tag>.sam (no @PG), $W/<tag>.err
 run() {
-    local tag=$1 in=$2 t=$3
-    shift 3
-    local -a reads
+    local mode=$1 tag=$2 in=$3 t=$4
+    shift 4
+    local -a reads menv
     if [[ $in == se ]]; then reads=("$se"); else reads=("$r1" "$r2"); fi
-    BWA3_CHAIN_STATS=1 "$BWA_MEM3" mem -t "$t" "$@" "$W/ref.fa" "${reads[@]}" \
+    read -ra menv <<< "$(mode_env "$mode")"
+    env "${menv[@]}" BWA3_CHAIN_STATS=1 "$BWA_MEM3" mem -t "$t" "$@" "$W/ref.fa" "${reads[@]}" \
         2> "$W/$tag.err" | grep -v '^@PG' > "$W/$tag.sam" \
         || fail "$tag: mem run failed"
     [[ -s "$W/$tag.sam" ]] || fail "$tag: empty output"
 }
-# counter <err-file> <name>  -> the value of contained_<name> on the [chain-stats] line
+# counter <err-file> <name>  -> the value of <name> on the [chain-stats] line
 counter() {
     local v
-    v=$(sed -n 's/.*contained_'"$2"'=\([0-9]*\).*/\1/p' "$1" | tail -n 1)
-    [[ -n $v ]] || fail "$1: no contained_$2 counter on the [chain-stats] line"
+    v=$(sed -n 's/.*[[:space:]]'"$2"'=\([0-9][0-9]*\).*/\1/p' "$1" | tail -n 1)
+    [[ -n $v ]] || fail "$1: no $2 counter on the [chain-stats] line"
     echo "$v"
 }
 
 params=("" "-A 2 -B 8 -O 8 -E 2" "-L 0" "-d 3" "-w 20" "-W 200")
-total_purged=0
-total_extended=0
 for target in bwa-mem2 bwa-mem; do
     for p in "${params[@]}"; do
         # shellcheck disable=SC2206  # word-split the parameter set on purpose
@@ -202,34 +216,60 @@ for target in bwa-mem2 bwa-mem; do
         for in in se pe; do
             for t in 1 3; do
                 tag="${target}_${ptag:-def}_${in}_t${t}"
-                run "skip_$tag" "$in" "$t" --compat="$target" ${flags[@]+"${flags[@]}"}
-                run "keep_$tag" "$in" "$t" --compat="$target" ${flags[@]+"${flags[@]}"} --keep-contained-ext
-                cmp -s "$W/skip_$tag.sam" "$W/keep_$tag.sam" \
-                    || fail "--compat=$target ${p:-defaults} ($in, -t $t): skip != --keep-contained-ext"
-                grep -q 'contained-seed extension skip disabled' "$W/skip_$tag.err" \
-                    && fail "$tag: the skip must not be disabled inside its envelope"
-                d=$(counter "$W/skip_$tag.err" deferred)
-                pu=$(counter "$W/skip_$tag.err" purged)
-                ex=$(counter "$W/skip_$tag.err" extended)
-                kd=$(counter "$W/keep_$tag.err" deferred)
-                [[ $kd -eq 0 ]] || fail "$tag: --keep-contained-ext deferred $kd seeds (skip not off)"
-                # -W 200 drops every chain of the 150 bp PE reads; only the bwa-mem2
-                # target resurrects one, so the bwa-mem target has nothing to defer
-                # there (the SE input's longer reads keep chains and still defer).
-                if [[ $p != "-W 200" || $target == bwa-mem2 || $in == se ]]; then
-                    [[ $d -gt 0 ]] || fail "$tag: no seed deferred -- fixture does not exercise the skip"
-                fi
-                [[ $((pu + ex)) -eq "$d" ]] || fail "$tag: deferred=$d != purged=$pu + extended=$ex"
-                total_purged=$((total_purged + pu))
-                total_extended=$((total_extended + ex))
-                ok "--compat=$target ${p:-defaults} ($in, -t $t): byte-identical; deferred=$d purged=$pu extended=$ex"
+                # The reference path, which holds nothing back in either mode.
+                run staged "keep_$tag" "$in" "$t" --compat="$target" ${flags[@]+"${flags[@]}"} --keep-contained-ext
+                for c in staged_deferred contained_deferred; do
+                    kd=$(counter "$W/keep_$tag.err" "$c")
+                    [[ $kd -eq 0 ]] || fail "$tag: --keep-contained-ext reported $c=$kd (skip not off)"
+                done
             done
         done
     done
 done
-[[ $total_purged -gt 0 ]] || fail "no deferred seed was ever purged -- the skip saved nothing"
-[[ $total_extended -gt 0 ]] || fail "no deferred seed was ever extended -- the second batch was never run"
-ok "skip exercised under --compat: purged=$total_purged extended=$total_extended"
+for mode in staged twowave; do
+    if [[ $mode == staged ]]; then
+        cd_=staged_deferred cp_=staged_purged ce_=staged_late other=contained_deferred
+    else
+        cd_=contained_deferred cp_=contained_purged ce_=contained_extended other=staged_deferred
+    fi
+    total_purged=0
+    total_extended=0
+    for target in bwa-mem2 bwa-mem; do
+        for p in "${params[@]}"; do
+            # shellcheck disable=SC2206  # word-split the parameter set on purpose
+            flags=($p)
+            ptag=${p//[^A-Za-z0-9]/}
+            for in in se pe; do
+                for t in 1 3; do
+                    tag="${target}_${ptag:-def}_${in}_t${t}"
+                    run "$mode" "skip_${mode}_$tag" "$in" "$t" --compat="$target" ${flags[@]+"${flags[@]}"}
+                    cmp -s "$W/skip_${mode}_$tag.sam" "$W/keep_$tag.sam" \
+                        || fail "--compat=$target ${p:-defaults} ($in, -t $t, $mode): skip != --keep-contained-ext"
+                    grep -q "two-wave contained-seed deferral's byte-identity proof" "$W/skip_${mode}_$tag.err" \
+                        && fail "$tag ($mode): the scoring is reported outside the two-wave proof's envelope"
+                    d=$(counter "$W/skip_${mode}_$tag.err" "$cd_")
+                    pu=$(counter "$W/skip_${mode}_$tag.err" "$cp_")
+                    ex=$(counter "$W/skip_${mode}_$tag.err" "$ce_")
+                    od=$(counter "$W/skip_${mode}_$tag.err" "$other")
+                    [[ $od -eq 0 ]] || fail "$tag ($mode): the other skip ran too ($other=$od)"
+                    # -W 200 drops every chain of the 150 bp PE reads; only the bwa-mem2
+                    # target resurrects one, so the bwa-mem target has nothing to defer
+                    # there (the SE input's longer reads keep chains and still defer).
+                    if [[ $p != "-W 200" || $target == bwa-mem2 || $in == se ]]; then
+                        [[ $d -gt 0 ]] || fail "$tag ($mode): no seed held back -- fixture does not exercise the skip"
+                    fi
+                    [[ $((pu + ex)) -eq "$d" ]] || fail "$tag ($mode): $cd_=$d != $cp_=$pu + $ce_=$ex"
+                    total_purged=$((total_purged + pu))
+                    total_extended=$((total_extended + ex))
+                    ok "--compat=$target ${p:-defaults} ($in, -t $t, $mode): byte-identical; held back=$d skipped=$pu second batch=$ex"
+                done
+            done
+        done
+    done
+    [[ $total_purged -gt 0 ]] || fail "no held-back seed was ever skipped ($mode) -- the skip saved nothing"
+    [[ $total_extended -gt 0 ]] || fail "no held-back seed was ever extended ($mode) -- the second batch was never run"
+    ok "$mode skip exercised under --compat: skipped=$total_purged second batch=$total_extended"
+done
 
 # --- Proof envelope: unreachable from the CLI. --------------------------------
 # The envelope (mem_skip_contained_ext_sound: a >= 0) used to be exercised here
@@ -253,7 +293,7 @@ ok "scorings outside the proof envelope are refused at parse (-A -1, -A 0)"
 
 # --- Record-count sanity. -----------------------------------------------------
 rc=0
-cnt=$(grep -vc '^@' "$W/skip_bwa-mem2_def_se_t1.sam") || rc=$?
+cnt=$(grep -vc '^@' "$W/skip_staged_bwa-mem2_def_se_t1.sam") || rc=$?
 [[ $rc -gt 1 ]] && fail "grep read error (status $rc)"
 [[ $cnt -ge $n ]] || fail "record count $cnt < $n reads"
 ok "record count sanity ($cnt records for $n SE reads)"
