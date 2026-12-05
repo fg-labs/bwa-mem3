@@ -284,6 +284,18 @@ struct aln_meth_group_t {
     int n_slots = 0, n_active = 0, n_parked = 0, k_park = 1;
     std::vector<aln_meth_slot_t> slot;
     gap_slot_core_t *cores = nullptr;
+    // aln_meth_flush_parked: the SA rows the parked non-certificate slots' hits look up, resolved in
+    // one batch, and for each looked-up hit (slot, hit index, rows) where its rows start in
+    // flush_rows. Entries are in slot order, then hit order.
+    struct flush_plan_t { int slot; size_t hit, off; int n; };
+    std::vector<bwtint_t> flush_rows;
+    std::vector<flush_plan_t> flush_plan;
+    // Per slot: the lookup limit plan_flush computed for this flush (flush_limit), -1 when the flush
+    // did not plan the slot (plan off, not parked, a certificate slot or a stopped one). Valid only
+    // inside the aln_meth_flush_parked that planned it, which relies on the slot's pending hits, sa_ix
+    // and n_lookups staying unchanged until the slot is resolved.
+    std::vector<int64_t> flush_limits;
+    size_t flush_plan_hits = 0; // hits whose rows came from the plan: a statistic for the unit tests
 };
 // Start the slot's FM job and preload its ALT-window candidates before any search step.
 // Returns 1 when startup completes the read, as gap_job_start_meth does.
@@ -451,6 +463,10 @@ int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, co
 int ks_meth_window_search(const struct aln_opt_t *o, int n, bwa_seq_t *seqs, int read_no, int64_t ord,
                           struct aln_dup_state_t *dup, aln_meth_window_batch_t *out,
                           const int64_t *caps = nullptr);
+// Test hook: 0 leaves aln_meth_flush_parked's SA-row plan empty (each hit looks its rows up itself;
+// the output and every per-read counter are the same either way). flush_plan_hits, the group's count
+// of hits served from the plan, differs by design: it stays 0 with the plan off.
+extern int aln_meth_flush_plan_enable;
 void aln_meth_report(int, int, const aln_meth_read_t *);
 // aln_meth_report for the --known-snvs probe (aln_meth_probe_batch): its lookups, flushes and bounds.
 void aln_meth_probe_report(int, int, const aln_meth_read_t *);

@@ -22,6 +22,7 @@
 
 #include <getopt.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -7998,6 +7999,418 @@ TEST_CASE("aln_meth: a CIGAR stop survives the lookup budget ending the same flu
     ba::bwt_destroy(bwt);
     free(opt);
     ba::bwa_free_read_seq(n, reads);
+    CHECK(ba::bwa_seq_close(input) == 0);
+}
+
+TEST_CASE("aln_meth: the cross-slot SA plan changes no flush's lookups, stops, rows or draws")
+{
+    // aln_meth_flush_parked looks up the rows of every parked non-certificate slot in one batch
+    // (its plan), then resolves slot by slot as without it. Each case runs the same flushes with the
+    // plan on and forced off (aln_meth_flush_plan_enable) and compares every read's state, and checks
+    // which hits the plan held and served (entries, rows, hits copied from it, per flush).
+    namespace ba = bwa_aln;
+    // Two converted copies, each indexed in both orientations: 64 bases give 257 SA rows.
+    bwa_tests::TempDir tmp{"aln_meth_flush_plan"};
+    const std::string fa = tmp.unique_file(), query = "G" + std::string(31, 'A');
+    REQUIRE(aln_test::write_test_fasta(fa, {{"locus", query + std::string(32, 'G')}}));
+    std::vector<std::string> args = {"index", "--meth", fa};
+    std::vector<char *> argv;
+    for (auto &s : args) argv.push_back(&s[0]);
+    argv.push_back(nullptr);
+    optind = 1;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    optreset = 1;
+#endif
+    REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
+    FMI_search fmi((fa + ".meth").c_str()); fmi.load_index(false, 1, false, BWAMEM_HUGETLB_OFF, false); // private index: no shm attach, no seed-jump table
+    // Scoped owners, so that a failing REQUIRE still releases the BWT adapter, the original
+    // reference, the reads and the FASTQ handle (each release is null-safe).
+    struct bwt_owner_t { ba::bwt_t *p; ~bwt_owner_t() { ba::bwt_destroy(p); } } bwt_owner{ba::bwt_from_fmi(&fmi)};
+    auto *bwt = bwt_owner.p;
+    ba::aln_meth_ref_t mr;
+    struct ref_owner_t { ba::aln_meth_ref_t *p; ~ref_owner_t() { ba::aln_meth_ref_free(p); } } ref_owner{&mr};
+    REQUIRE(ba::aln_meth_ref_load(&mr, fa.c_str(), fmi.idx->bns, 1) == 0);
+    REQUIRE(bwt->seq_len == 256);
+    bwtint_t known = (bwtint_t)-1;
+    for (bwtint_t k = 0; k <= bwt->seq_len; ++k) {
+        int strand = 0;
+        const auto pos = ba::bwa_pos_from_sa(mr.conv_bns, ba::bwt_sa(bwt, k), 32, &strand);
+        if (pos == (bwtint_t)mr.conv_bns->anns[1].offset && !strand) known = k;
+    }
+    REQUIRE(known != (bwtint_t)-1);
+    // The second read deletes one A from the planted forward window G A^31 G (33 bases).
+    const std::string gapped_query = "G" + std::string(30, 'A') + "G";
+    const auto fq = write_fq_in(tmp.path(), "reads.fq", {query, gapped_query});
+    // input_owner closes the FASTQ unless the success path below has closed it and checked the result
+    struct input_owner_t { ba::bwa_seqio_t *p; ~input_owner_t() { if (p) ba::bwa_seq_close(p); } } input_owner{ba::bwa_seq_open(fq.c_str())};
+    auto *input = input_owner.p; int n = 0;
+    REQUIRE(input != nullptr);
+    struct reads_owner_t { ba::bwa_seq_t *p; const int &n; ~reads_owner_t() { ba::bwa_free_read_seq(n, p); } } reads_owner{ba::bwa_read_seq(input, 2, &n, BWA_MODE_COMPREAD, 0), n};
+    auto *reads = reads_owner.p;
+    REQUIRE(reads != nullptr);
+    REQUIRE(n == 2);
+    // The read slot i searches (the exact query unless a case gives slots different reads).
+    std::function<ba::bwa_seq_t *(int)> read_of = [&](int) { return reads; };
+    struct restore_t { ~restore_t() { bwa_aln::aln_meth_flush_plan_enable = 1; } } restore;
+
+    // One run's group: n_slots slots over the query read, the ordinary lookup budget, the
+    // certificate cap and -R (max_top2) given.
+    struct Run {
+        ba::gap_opt_t *opt = ba::gap_init_opt();
+        ba::aln_meth_opt_t mo;
+        ba::aln_meth_group_t group;
+        std::vector<ba::gap_slot_core_t> cores;
+        std::vector<ba::aln_meth_read_t> res;
+        std::vector<std::array<size_t, 3>> plans; // per flush: plan entries, plan rows, hits served
+        ~Run() { free(opt); }
+    };
+    using Plans = std::vector<std::array<size_t, 3>>;
+    struct Spec { int ordinary, full, top2, n_slots; };
+    // flush(parked, limits): limits[i] is the lookup limit the plan must cache for slot i, -1 for a
+    // slot it does not plan (not parked, a certificate slot or a stopped one). With the plan off
+    // every slot must read -1.
+    using Script = std::function<void(Run &, std::function<void(int, bool)>, std::function<void(int, bwtint_t, bwtint_t, int, bool)>,
+                                      std::function<void(std::vector<int>, std::vector<int64_t>)>)>;
+    // A copy of each slot's read and search state, owned after Run's slots have been destroyed. The
+    // comparison below lists aln_meth_occ_t, aln_meth_read_t and aln_meth_cert_counts_t members by
+    // hand: a member added to one of them must be added here too. The read's vectors that only a
+    // finished read fills (hits, cig, blind_rows, blind_alt, blind_ties, copy_draw) are compared by
+    // size: a flush leaves them empty.
+    struct Snap {
+        ba::aln_meth_read_t read;
+        int stop;
+        std::vector<bwtint_t> sa_rows;
+        uint64_t perm_rng, rng, alignment_bytes;
+        size_t windows;
+        ba::aln_meth_cert_counts_t cert_counts;
+    };
+    auto check_occurrences = [](const std::vector<ba::aln_meth_occ_t> &a, const std::vector<ba::aln_meth_occ_t> &b) {
+        REQUIRE(a.size() == b.size());
+        for (size_t j = 0; j < a.size(); ++j) {
+            CAPTURE(j);
+            const auto &x = a[j], &y = b[j];
+            CHECK(x.pos == y.pos); CHECK(x.rid == y.rid); CHECK(x.strand == y.strand); CHECK(x.hyp == y.hyp);
+            CHECK(x.n_mm == y.n_mm); CHECK(x.n_gapo == y.n_gapo); CHECK(x.n_gape == y.n_gape);
+            CHECK(x.n_ins == y.n_ins); CHECK(x.n_del == y.n_del); CHECK(x.n_conv == y.n_conv);
+            CHECK(x.n_mirror == y.n_mirror); CHECK(x.alt == y.alt); CHECK(x.ks_site == y.ks_site);
+            CHECK(x.drawn == y.drawn); CHECK(x.cost == y.cost);
+            CHECK(x.alignment.rb == y.alignment.rb); CHECK(x.alignment.re == y.alignment.re);
+            CHECK(x.alignment.reward == y.alignment.reward); CHECK(x.alignment.band == y.alignment.band);
+            CHECK(x.alignment.raw_cigar == y.alignment.raw_cigar); CHECK(x.alignment.cigar == y.alignment.cigar);
+        }
+    };
+    auto run = [&](int plan_on, const Spec &spec, const Script &script, Plans *plans) {
+        ba::aln_meth_flush_plan_enable = plan_on;
+        Run r;
+        r.opt->s_mm = 1; r.opt->s_gapo = 3; r.opt->s_gape = 1;
+        r.opt->max_diff = 5; r.opt->max_top2 = spec.top2;
+        ba::aln_meth_opt_finish(&r.mo);
+        r.mo.p_best = spec.ordinary; r.mo.p_second = 0; r.mo.cert_budget = spec.full;
+        r.group.opt = r.opt; r.group.mo = &r.mo; r.group.ref = &mr; r.group.bwt = bwt;
+        r.group.n_slots = spec.n_slots; r.group.slot.resize(spec.n_slots);
+        r.cores.assign(spec.n_slots, ba::gap_slot_core_t{}); r.group.cores = r.cores.data();
+        r.res.resize(spec.n_slots);
+        auto start = [&](int i, bool cert) {
+            auto &core = r.cores[i];
+            core.job.opt = *r.opt; core.job.max_diff = 5; core.job.score_cut = INT_MAX;
+            auto &slot = r.group.slot[i]; slot.grp = &r.group; slot.job = &core.job;
+            ba::aln_meth_slot_start(&slot, read_of(i), &r.res[i], i, 5, 0);
+            if (cert) REQUIRE(slot.cert);
+            else no_cuts(slot);
+        };
+        // a hit on rows [k, l] at converted score `score`, along the exact path or a one-base deletion's
+        auto hit = [&](int i, bwtint_t k, bwtint_t l, int score, bool gapped) {
+            ba::gap_entry_t e = {};
+            e.n_mm = score;
+            if (gapped) { e.n_del = e.n_gapo = 1; e.last_diff_pos = (int)ALN_METH_GAP(30, 1, 1); }
+            ba::aln_meth_hit(&r.group.slot[i], &e, k, l);
+        };
+        auto flush = [&](std::vector<int> parked, std::vector<int64_t> limits) {
+            REQUIRE(limits.size() == (size_t)spec.n_slots);
+            for (int i = 0; i < spec.n_slots; ++i) r.cores[i].state = ba::GAP_SLOT_SEARCH;
+            for (int i : parked) r.cores[i].state = ba::GAP_SLOT_PARKED;
+            const size_t before = r.group.flush_plan_hits;
+            ba::aln_meth_flush_parked(&r.group);
+            // every core is back in the search before the next flush resets it
+            for (int i = 0; i < spec.n_slots; ++i) {
+                CAPTURE(i);
+                CHECK(r.cores[i].state == ba::GAP_SLOT_SEARCH);
+            }
+            CHECK(r.group.flush_limits == (plan_on ? limits : std::vector<int64_t>(spec.n_slots, -1)));
+            r.plans.push_back({r.group.flush_plan.size(), r.group.flush_rows.size(), r.group.flush_plan_hits - before});
+        };
+        script(r, start, hit, flush);
+        std::vector<Snap> out;
+        for (int i = 0; i < spec.n_slots; ++i) {
+            const auto &x = r.group.slot[i];
+            const auto &q = r.res[i];
+            out.push_back({q, x.stop, x.sa_rows, x.perm_rng, x.rng, x.alignment_bytes,
+                           x.windows.size(), x.cert_counts});
+        }
+        *plans = r.plans;
+        return out;
+    };
+    // Runs a case both ways: the same state, a plan only with it on, and the plan held/served as given.
+    auto check = [&](const Spec &spec, const Script &script, const Plans &want) {
+        Plans on, off;
+        const auto a = run(1, spec, script, &on), b = run(0, spec, script, &off);
+        REQUIRE(a.size() == b.size());
+        for (size_t i = 0; i < a.size(); ++i) {
+            CAPTURE(i);
+            const auto &x = a[i].read, &y = b[i].read;
+            CHECK(x.n_lookups == y.n_lookups); CHECK(x.n_flushes == y.n_flushes);
+            CHECK(x.n_wrong_copy == y.n_wrong_copy); CHECK(x.n_rescored == y.n_rescored);
+            CHECK(x.n_unrepresentable == y.n_unrepresentable);
+            CHECK(x.n_over_diff == y.n_over_diff); CHECK(x.n_over_seed == y.n_over_seed);
+            CHECK(x.n_wide == y.n_wide); CHECK(x.n_wide_rows == y.n_wide_rows);
+            CHECK(x.n_wide_cert == y.n_wide_cert); CHECK(x.n_wide_done == y.n_wide_done);
+            CHECK(x.flags == y.flags); CHECK(x.horizon == y.horizon); CHECK(x.cert == y.cert);
+            CHECK(x.main == y.main); CHECK(x.c1 == y.c1); CHECK(x.c2 == y.c2); CHECK(x.hyp == y.hyp);
+            CHECK(x.n_conv_moved == y.n_conv_moved); CHECK(x.conv_gap == y.conv_gap); CHECK(x.audit == y.audit);
+            CHECK(x.ks_site == y.ks_site); CHECK(x.blind_best == y.blind_best);
+            CHECK(x.blind_c1 == y.blind_c1); CHECK(x.blind_c2 == y.blind_c2); CHECK(x.blind_main == y.blind_main);
+            CHECK(x.blind_place_pos == y.blind_place_pos); CHECK(x.blind_place_strand == y.blind_place_strand);
+            CHECK(x.blind_place_mapq == y.blind_place_mapq); CHECK(x.blind_partial == y.blind_partial);
+            CHECK(x.blind_incomplete == y.blind_incomplete); CHECK(x.blind_cut == y.blind_cut);
+            CHECK(x.blind_ceiling == y.blind_ceiling); CHECK(x.blind_cap == y.blind_cap); CHECK(x.yq == y.yq);
+            CHECK(x.hits.size() == y.hits.size()); CHECK(x.cig == y.cig);
+            CHECK(x.blind_rows.size() == y.blind_rows.size()); CHECK(x.blind_alt.size() == y.blind_alt.size());
+            CHECK(x.blind_ties.size() == y.blind_ties.size()); CHECK(x.copy_draw.size() == y.copy_draw.size());
+            check_occurrences(x.occ, y.occ);
+            check_occurrences(x.mirror_rows, y.mirror_rows);
+            CHECK(a[i].stop == b[i].stop); CHECK(a[i].sa_rows == b[i].sa_rows);
+            CHECK(a[i].perm_rng == b[i].perm_rng); CHECK(a[i].rng == b[i].rng);
+            CHECK(a[i].alignment_bytes == b[i].alignment_bytes); CHECK(a[i].windows == b[i].windows);
+            const auto &u = a[i].cert_counts, &v = b[i].cert_counts;
+            CHECK(u.best == v.best); CHECK(u.ceiling == v.ceiling); CHECK(u.cut == v.cut);
+            CHECK(u.c1 == v.c1); CHECK(u.worse == v.worse); CHECK(u.fewest == v.fewest);
+            CHECK(u.only_mm == v.only_mm); CHECK(u.n_occ == v.n_occ); CHECK(u.ready == v.ready);
+            CHECK(u.gape == v.gape); CHECK(u.nb == v.nb);
+        }
+        CHECK(on == want);
+        CHECK(off == Plans(want.size(), {0, 0, 0}));
+        return a;
+    };
+    using St = std::function<void(int, bool)>;
+    using Ht = std::function<void(int, bwtint_t, bwtint_t, int, bool)>;
+    using Fl = std::function<void(std::vector<int>, std::vector<int64_t>)>;
+    const int64_t bind = ba::ALN_METH_BIND_ROWS;
+
+    SUBCASE("unique reads: one batch serves every slot's rows") {
+        const auto s = check({40, 100, 30, 2}, [&](Run &, St start, Ht hit, Fl flush) {
+            start(0, false); start(1, false);
+            hit(0, known, known, 0, false);
+            hit(1, 20, 21, 0, false);
+            flush({0, 1}, {40, 40});
+        }, {{2, 3, 2}});
+        CHECK(s[0].read.n_lookups == 1);
+        CHECK(s[1].read.n_lookups == 2);
+        CHECK(!s[0].read.occ.empty()); // the read's own placement
+    }
+    SUBCASE("a planted deletion retains its full occurrence and owned CIGAR beside another read's rows") {
+        // Slot 0 searches the gapped read, slot 1 the exact one on other rows: the two slots' plan
+        // entries hold different rows, so serving one slot another's entry changes its state.
+        read_of = [&](int i) { return i == 0 ? reads + 1 : reads; };
+        std::string planted = query + "G";
+        planted.erase(1, 1);
+        REQUIRE(planted == gapped_query);
+        bwtint_t deletion_row = (bwtint_t)-1;
+        for (bwtint_t k = 0; k <= bwt->seq_len; ++k) {
+            int strand = 0;
+            const auto pos = ba::bwa_pos_from_sa(mr.conv_bns, ba::bwt_sa(bwt, k), 33, &strand);
+            if (pos == (bwtint_t)mr.conv_bns->anns[1].offset && !strand && bns_pos2rid(mr.conv_bns, pos) == 1)
+                deletion_row = k;
+        }
+        REQUIRE(deletion_row != (bwtint_t)-1);
+        const auto s = check({40, 100, 30, 2}, [&](Run &, St start, Ht hit, Fl flush) {
+            start(0, false); start(1, false);
+            hit(0, deletion_row, deletion_row, 0, true);
+            hit(1, 20, 21, 0, false);
+            flush({0, 1}, {40, 40});
+        }, {{2, 3, 2}});
+        CHECK(s[1].read.n_lookups == 2);
+        const std::vector<uint32_t> expected_cigar{1u << 4, 1u << 4 | 2u, 31u << 4};
+        {
+            const auto &slot = s[0];
+            REQUIRE(slot.read.occ.size() == 1);
+            const auto &o = slot.read.occ.front();
+            REQUIRE(o.rid == 0); REQUIRE(o.hyp == 1); REQUIRE(o.strand == 0);
+            REQUIRE(o.pos == 0); REQUIRE(o.alignment.rb == 0); REQUIRE(o.alignment.re == 33);
+            REQUIRE(o.n_gapo == 1); REQUIRE(o.n_del == 1); REQUIRE(o.n_gape == 0); REQUIRE(o.n_ins == 0);
+            REQUIRE(o.n_mm == 0); REQUIRE(o.n_conv == 0); REQUIRE(o.cost == 3);
+            REQUIRE(o.alignment.raw_cigar == expected_cigar); REQUIRE(o.alignment.cigar == expected_cigar);
+            CHECK(slot.read.n_lookups == 1); CHECK(slot.read.n_rescored == 1);
+            CHECK(slot.read.n_unrepresentable == 0); CHECK(slot.read.flags == 0); CHECK(slot.stop == 0);
+        }
+    }
+    SUBCASE("a later flush replays each cached interval's own rows, not an earlier interval's") {
+        // Slot 0 searches the gapped read. The first flush caches two intervals; the second flush
+        // reaches the deletion's row again along the exact path, so it reads that row from the cache.
+        // The oracle caches the same intervals in the other order, so the replayed interval sits at
+        // the start of the cache there: a replay that read another interval's rows would differ.
+        read_of = [&](int) { return reads + 1; };
+        bwtint_t deletion_row = (bwtint_t)-1;
+        for (bwtint_t k = 0; k <= bwt->seq_len; ++k) {
+            int strand = 0;
+            const auto pos = ba::bwa_pos_from_sa(mr.conv_bns, ba::bwt_sa(bwt, k), 33, &strand);
+            if (pos == (bwtint_t)mr.conv_bns->anns[1].offset && !strand && bns_pos2rid(mr.conv_bns, pos) == 1)
+                deletion_row = k;
+        }
+        REQUIRE(deletion_row != (bwtint_t)-1);
+        const bwtint_t other = deletion_row < 128 ? 200 : 20; // a two-row interval away from it
+        auto replay = [&](bool deletion_first) {
+            return check({40, 100, 30, 1}, [&](Run &, St start, Ht hit, Fl flush) {
+                start(0, false);
+                if (!deletion_first) hit(0, other, other + 1, 0, false);
+                hit(0, deletion_row, deletion_row, 0, true);
+                if (deletion_first) hit(0, other, other + 1, 0, false);
+                flush({0}, {40});
+                hit(0, deletion_row, deletion_row, 0, false); // cached: no lookup, nothing planned
+                flush({0}, {40});
+            }, {{2, 3, 2}, {0, 0, 0}});
+        };
+        const auto a = replay(false), b = replay(true);
+        const auto &x = a[0].read, &y = b[0].read;
+        CHECK(x.n_lookups == 3); CHECK(y.n_lookups == 3);
+        CHECK(x.n_wrong_copy == y.n_wrong_copy); CHECK(x.n_rescored == y.n_rescored);
+        CHECK(x.n_unrepresentable == y.n_unrepresentable); CHECK(x.flags == y.flags);
+        CHECK(a[0].windows == b[0].windows); CHECK(a[0].stop == b[0].stop);
+        auto key = [](const std::vector<ba::aln_meth_occ_t> &v) {
+            // the full occurrence record, sorted: the two orders may list the occurrences differently
+            std::vector<std::tuple<bwtint_t, int, int, int, std::vector<int64_t>, int64_t, int64_t, int64_t, std::vector<uint32_t>, std::vector<uint32_t>>> out;
+            for (const auto &o : v)
+                out.emplace_back(o.pos, (int)o.rid, (int)o.strand, (int)o.hyp,
+                                 std::vector<int64_t>{o.n_mm, o.n_gapo, o.n_gape, o.n_ins, o.n_del, o.n_conv,
+                                                      o.n_mirror, o.alt, o.ks_site, o.drawn, (int64_t)o.alignment.reward},
+                                 o.cost, (int64_t)o.alignment.rb, (int64_t)o.alignment.re,
+                                 o.alignment.raw_cigar, o.alignment.cigar);
+            std::sort(out.begin(), out.end());
+            return out;
+        };
+        CHECK(!x.occ.empty());
+        CHECK(key(x.occ) == key(y.occ));
+        CHECK(key(x.mirror_rows) == key(y.mirror_rows));
+        // Independently of the order, the planted rows themselves. The first flush scores the
+        // deletion's row along its gapped path: G A^30 G over the forward window G A^31 G at start
+        // 0 (1M1D31M, one gap open, cost 3). The second flush scores the same cached row along the
+        // exact path, which places the 32 bases one later: G A^30 G over A^31 G at start 1 (32M,
+        // one mismatch, the first base, cost 1). Only the replay of the cached row adds that row,
+        // so a replay that skipped the cache hit would leave the deletion alone.
+        const std::vector<uint32_t> deletion_cigar{1u << 4, 1u << 4 | 2u, 31u << 4}, exact_cigar{32u << 4};
+        for (const auto *r : {&x, &y}) {
+            REQUIRE(r->occ.size() == 2);
+            auto at = [&](bwtint_t pos) {
+                return std::find_if(r->occ.begin(), r->occ.end(), [&](const ba::aln_meth_occ_t &o) {
+                    return o.rid == 0 && o.hyp == 1 && o.strand == 0 && o.pos == pos;
+                });
+            };
+            const auto d = at(0), e = at(1);
+            REQUIRE(d != r->occ.end());
+            CHECK(d->cost == 3); CHECK(d->n_mm == 0); CHECK(d->n_gapo == 1); CHECK(d->n_del == 1);
+            CHECK(d->alignment.rb == 0); CHECK(d->alignment.re == 33);
+            CHECK(d->alignment.raw_cigar == deletion_cigar); CHECK(d->alignment.cigar == deletion_cigar);
+            REQUIRE(e != r->occ.end());
+            CHECK(e->cost == 1); CHECK(e->n_mm == 1); CHECK(e->n_gapo == 0); CHECK(e->n_del == 0);
+            CHECK(e->alignment.rb == 1); CHECK(e->alignment.re == 33);
+            CHECK(e->alignment.raw_cigar == exact_cigar); CHECK(e->alignment.cigar == exact_cigar);
+        }
+    }
+    SUBCASE("two paths to one uncached interval: planned and counted once") {
+        const auto s = check({40, 100, 30, 1}, [&](Run &, St start, Ht hit, Fl flush) {
+            start(0, false);
+            hit(0, 30, 34, 0, false); hit(0, 30, 34, 0, true); hit(0, 40, 44, 0, false);
+            flush({0}, {40});
+        }, {{2, 10, 2}});
+        CHECK(s[0].read.n_lookups == 10);
+    }
+    SUBCASE("an interval resolved by an earlier flush is not planned") {
+        const auto s = check({40, 100, 30, 1}, [&](Run &, St start, Ht hit, Fl flush) {
+            start(0, false);
+            hit(0, 50, 54, 0, false);
+            flush({0}, {40});
+            hit(0, 50, 54, 0, true); hit(0, 60, 64, 0, false);
+            flush({0}, {40});
+        }, {{1, 5, 1}, {1, 5, 1}});
+        CHECK(s[0].read.n_lookups == 10);
+    }
+    SUBCASE("the binding flush plans ALN_METH_BIND_ROWS rows, as it resolves them") {
+        const auto s = check({200, 100, 30, 1}, [&](Run &, St start, Ht hit, Fl flush) {
+            start(0, false);
+            hit(0, 0, 9, 0, false);
+            flush({0}, {200});
+            hit(0, 20, 29, 0, false); hit(0, 30, 250, 0, false); // 231 rows > the 190 left
+            flush({0}, {10 + bind});
+        }, {{1, 10, 1}, {2, ba::ALN_METH_BIND_ROWS, 2}});
+        CHECK(s[0].read.n_lookups == 10 + ba::ALN_METH_BIND_ROWS);
+        CHECK(s[0].read.flags == ba::ALN_METH_BIND_BEST);
+        CHECK(s[0].stop == ba::ALN_METH_STOP_LOOKUP);
+    }
+    SUBCASE("a flush wider than ALN_METH_BIND_ROWS that fits the budget does not bind") {
+        // 100 rows fit the 200 left: the limit is the budget, not the binding n_lookups + 64.
+        const auto s = check({200, 100, 30, 1}, [&](Run &, St start, Ht hit, Fl flush) {
+            start(0, false);
+            hit(0, 0, 99, 0, false);
+            flush({0}, {200});
+        }, {{1, 100, 1}});
+        CHECK(s[0].read.n_lookups == 100);
+        CHECK(s[0].read.flags == 0);
+        CHECK(s[0].stop == 0);
+    }
+    SUBCASE("no rows left at the limit: nothing planned, the hit binds") {
+        const auto s = check({10, 100, 30, 1}, [&](Run &, St start, Ht hit, Fl flush) {
+            start(0, false);
+            hit(0, 0, 9, 0, false);
+            flush({0}, {10}); // fills the budget exactly: no bind
+            hit(0, 20, 24, 0, false);
+            flush({0}, {10}); // planned, with no rows left: the limit is still cached
+        }, {{1, 10, 1}, {0, 0, 0}});
+        CHECK(s[0].read.n_lookups == 10);
+        CHECK(s[0].read.flags == ba::ALN_METH_BIND_BEST);
+    }
+    SUBCASE("a CIGAR stop on an early hit: later hits planned, not counted; a stopped slot is not planned") {
+        const auto s = check({40, 100, 30, 2}, [&](Run &r, St start, Ht hit, Fl flush) {
+            start(0, false); start(1, false);
+            // the read's own row overflows the CIGAR budget: the slot stops before its second hit
+            r.group.slot[0].alignment_bytes = (64ULL << 20) - 7;
+            hit(0, known, known, 0, false); hit(0, 100, 109, 0, false);
+            hit(1, 120, 121, 0, false);
+            flush({0, 1}, {40, 40});
+            hit(0, 130, 134, 0, false); hit(1, 140, 140, 0, false);
+            flush({0, 1}, {-1, 40}); // slot 0 stopped: not planned
+        }, {{3, 13, 2}, {1, 1, 1}});
+        CHECK(s[0].read.n_lookups == 1);
+        CHECK(s[0].read.flags == ba::ALN_METH_BIND_CIGAR);
+        CHECK(s[0].stop == ba::ALN_METH_STOP_CIGAR);
+        CHECK(s[1].read.n_lookups == 3);
+    }
+    SUBCASE("a certificate slot's wide interval is not planned: its counters and draws are unchanged") {
+        // "closed best can still certify": a repeat certificate ends the 257-row interval after 64 rows
+        const auto s = check({40, 100, 0, 2}, [&](Run &, St start, Ht hit, Fl flush) {
+            start(0, true); start(1, false);
+            hit(0, known, known, 0, false); hit(1, 150, 151, 0, false);
+            flush({0, 1}, {-1, 40});
+            hit(0, 0, bwt->seq_len, 1, false); hit(1, 160, 163, 0, false);
+            flush({0, 1}, {-1, 40});
+        }, {{1, 2, 1}, {1, 4, 1}});
+        CHECK(s[0].read.n_lookups == 65);
+        CHECK(s[0].read.n_wide == 1); CHECK(s[0].read.n_wide_rows == 64);
+        CHECK(s[0].read.n_wide_cert == 1); CHECK(s[0].read.n_wide_done == 0);
+    }
+    SUBCASE("a doomed certificate read binds through resolve_in_order without the plan") {
+        // "open zero-cost best binds": 257 rows exceed the cap's 99 left, so ALN_METH_BIND_ROWS rows
+        const auto s = check({40, 100, 30, 2}, [&](Run &, St start, Ht hit, Fl flush) {
+            start(0, true); start(1, false);
+            hit(0, known, known, 0, false); hit(1, 170, 172, 0, false);
+            flush({0, 1}, {-1, 40});
+            hit(0, 0, bwt->seq_len, 0, false); hit(1, 180, 180, 0, false);
+            flush({0, 1}, {-1, 40});
+        }, {{1, 3, 1}, {1, 1, 1}});
+        CHECK(s[0].read.n_lookups == 1 + ba::ALN_METH_BIND_ROWS);
+        CHECK(s[0].read.flags == ba::ALN_METH_BIND_BEST);
+        CHECK(s[0].read.n_wide == 0); CHECK(s[0].read.n_wide_rows == 0);
+        CHECK(s[0].read.n_wide_cert == 0); CHECK(s[0].read.n_wide_done == 0);
+    }
+    input_owner.p = nullptr;
     CHECK(ba::bwa_seq_close(input) == 0);
 }
 
