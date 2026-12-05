@@ -500,8 +500,18 @@ struct rescue_prune_stats_t {
     std::atomic<uint64_t> lazy_pending{0}, lazy_snaps{0}, lazy_pairs{0}, lazy_s2{0}, ns_lazy{0}, ns_lazy_s2{0},
         ns_lazy_waste{0}, ns_lazy_snap{0}, lazy_s2_scalar{0};
     bool on = rescue_env_opt_in("BWA3_RESCUE_PRUNE_STATS");
+    /* The x86 --meth pruning mode the run resolved (rescue_prune_meth_x86), -1 where none was:
+     * aarch64, or a run that never asked. Printed so a test can tell which mode a leg ran. */
+    std::atomic<int> meth_x86{-1};
     ~rescue_prune_stats_t() {
-        if (on) fprintf(stderr, "[RESCUE_PRUNE] jobs=%llu full=%llu b1=%llu b2=%llu rows_in=%llu rows_kept=%llu "
+        /* The x86 filter's wide-stage mask in effect (BWA3_RESCUE_PRUNE_WIDE after the host
+         * drops what it cannot run); -1 without the x86 SIMD filter. */
+#if RESCUE_PRUNE_HAVE_SIMD && !defined(__aarch64__)
+        const int wide = on ? rescue_prune_x86::x86_wide_mode() : -1;
+#else
+        const int wide = -1;
+#endif
+        if (on) fprintf(stderr, "[RESCUE_PRUNE] wide=%d meth_x86=%d jobs=%llu full=%llu b1=%llu b2=%llu rows_in=%llu rows_kept=%llu "
                         "jobs16=%llu b1_16=%llu b2_16=%llu kmer_jobs=%llu memo_hits=%llu reused=%llu probe_full=%llu filter_s=%.3f "
                         "kswv_pass0_s=%.3f band_pass0_s=%.3f kswv_pass1_s=%.3f band_pass1_s=%.3f dedup_run=%llu "
                         "dedup_skip=%llu dedup_run_regs=%llu "
@@ -509,7 +519,7 @@ struct rescue_prune_stats_t {
                         "dedup_s=%.3f post_rb_builds=%llu post_rb_probes=%llu post_rb_drops=%llu "
                         "lazy_pending=%llu lazy_snaps=%llu lazy_pairs=%llu lazy_score2=%llu lazy_s=%.3f lazy_s2_s=%.3f "
                         "lazy_waste_s=%.3f lazy_snap_s=%.3f lazy_s2_scalar=%llu\n",
-                        (unsigned long long)jobs, (unsigned long long)full, (unsigned long long)b1,
+                        wide, meth_x86.load(), (unsigned long long)jobs, (unsigned long long)full, (unsigned long long)b1,
                         (unsigned long long)b2, (unsigned long long)rows_in, (unsigned long long)rows_kept,
                         (unsigned long long)jobs16, (unsigned long long)b1_16,
                         (unsigned long long)b2_16, (unsigned long long)kmer_jobs, (unsigned long long)memo_hits,
@@ -706,25 +716,30 @@ static bool rescue_meth_rel(const mem_opt_t *opt)
  * (band_parents), the OT / OB groups that hold a narrowed window are length-sorted (meth_sort) and
  * the hit gate is the unbanded one where parents are not banded (rescue_prune_max_hits). Every one
  * of those chooses between exact paths. A value above 2 is reported and the host default used.
- * Read once; aarch64 does not read it. */
+ * Read once; aarch64 does not read it (or build it). */
+#if !defined(__aarch64__)
 static int rescue_prune_meth_x86()
 {
     static const int mode = [] {
         int v = rescue_env_int("BWA3_RESCUE_PRUNE_METH_X86", -1);
         if (v > 2) {
-            fprintf(stderr, "ERROR: BWA3_RESCUE_PRUNE_METH_X86=%d is not 0, 1 or 2; using the host default.\n", v);
+            fprintf(stderr, "WARNING: BWA3_RESCUE_PRUNE_METH_X86=%d is not 0, 1 or 2; using the host default.\n", v);
             v = -1;
         }
-        if (v >= 0) return v;
-        bwamem3_simd_init();
-        int is_amd = 0;
-        uint32_t family = 0, model = 0;
-        bwa3_host_cpu_identity(&is_amd, &family, &model);
-        return rescue_prune_meth_x86_default(bwamem3_simd_tier() == BWAMEM3_TIER_AVX512BW,
-                                             bwa3_cpu_is_amd_zen5(is_amd, family, model) != 0);
+        if (v < 0) {
+            bwamem3_simd_init();
+            int is_amd = 0;
+            uint32_t family = 0, model = 0;
+            bwa3_host_cpu_identity(&is_amd, &family, &model);
+            v = rescue_prune_meth_x86_default(bwamem3_simd_tier() == BWAMEM3_TIER_AVX512BW,
+                                              bwa3_cpu_is_amd_zen5(is_amd, family, model) != 0);
+        }
+        g_rescue_prune_stats.meth_x86.store(v);
+        return v;
     }();
     return mode;
 }
+#endif
 
 /* Whether pruning can narrow any rescue window in this run, under p = rescue_prune_params_for(opt)
  * (the per-job caller passes the p it computed): the shortcuts are on (rescue_prune_on),

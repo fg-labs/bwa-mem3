@@ -349,6 +349,13 @@ eq0() { [ "$1" -eq 0 ]; }
 # count the jobs the sampled hit count (probe_full) and the hit gate keep in full, so jobs > 0 shows
 # only that a leg reached the filter's entry; b1 + b2 > 0 shows the filter decided.
 dec() { echo $(($(pf "$1" b1) + $(pf "$1" b2))); }
+# The x86 --meth pruning mode a leg resolved (meth_x86= on its stats line; -1 on aarch64).
+mode_is() { # <leg stem> <expected mode> <what>
+    [ "$x86" = 1 ] || return 0
+    local got
+    got=$({ grep '^\[RESCUE_PRUNE\]' "$1.err" || true; } | tr ' ' '\n' | sed -n 's/^meth_x86=//p')
+    want "$3 resolved BWA3_RESCUE_PRUNE_METH_X86 to '${got:-none}', not $2" [ "${got:-}" = "$2" ]
+}
 # On this fixture the sampled hit count and the hit gate keep every converted-copy job of a default
 # EM-seq leg in full (b1 = b2 = 0), so an EM-seq leg shows its decisions on a companion run with
 # both out of the way, which only choose between exact paths.
@@ -377,6 +384,7 @@ run em em 4 --meth
 same em.full em
 want "EM-seq default leg filtered no job: $(grep RESCUE_PRUNE em.err || true)" gt0 "$(pf em jobs)"
 decided em.full em em 4 --meth
+mode_is em 2 "EM-seq default leg (the script's 2)"
 # On top of converted-copy pruning pass 1 is banded by default on x86 only (BWA3_RESCUE_BAND_METH:
 # 1 on aarch64, 3 on x86), and no parent is.
 if [ "$floor" = neon ]; then
@@ -400,9 +408,11 @@ for sfx in mx0 mxd; do
     same em.full "em.$sfx"
     if [ "$x86" = 1 ] && [ "$sfx" = mxd ] && [ "$(pf em.mxd jobs)" -gt 0 ]; then
         note="$note; EM-seq with $what acts as 1"
+        mode_is em.mxd 1 "EM-seq with $what, which filtered,"
         decided em.full em.mxd em 4 --meth -- BWA3_RESCUE_PRUNE_METH_X86=
     elif [ "$x86" = 1 ]; then
         [ "$sfx" = mxd ] && note="$note; EM-seq with $what acts as 0"
+        mode_is "em.$sfx" 0 "EM-seq with $what, which filtered nothing,"
         want "EM-seq with $what filtered jobs on x86" eq0 "$(pf "em.$sfx" jobs)"
         want "EM-seq with $what banded no pass-1 job on x86" gt0 "$(bf "em.$sfx" pass1_banded)"
     else
@@ -416,6 +426,7 @@ run em.mx1 em 4 --meth -- BWA3_RESCUE_PRUNE_METH_X86=1
 same em.full em.mx1
 want "EM-seq with BWA3_RESCUE_PRUNE_METH_X86=1 filtered no job" gt0 "$(pf em.mx1 jobs)"
 decided em.full em.mx1 em 4 --meth -- BWA3_RESCUE_PRUNE_METH_X86=1
+mode_is em.mx1 1 "EM-seq with BWA3_RESCUE_PRUNE_METH_X86=1"
 
 run em.bm0 em 4 --meth -- BWA3_RESCUE_BAND_METH=0
 same em.full em.bm0

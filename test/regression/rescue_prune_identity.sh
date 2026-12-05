@@ -433,6 +433,14 @@ case "$host_tier" in
             fi
             masks="0 768"
             [ "$w512" = 1 ] && masks="$masks 775 787"
+            # The mask a leg ran with, from its stats line (wide=), must be the one it asked for:
+            # a host that silently dropped its 512-bit stages would run 768 for 775 and 787.
+            wide_is() { # <err file> <expected mask> <what>
+                local got
+                got=$(stat_field "$(grep '^\[RESCUE_PRUNE\]' "$1" || true)" wide)
+                [ "${got:-}" = "$2" ] || fail "$3 ran the filter with wide mask '${got:-none}', not $2"
+            }
+            wide_host=$(stat_field "$(grep '^\[RESCUE_PRUNE\]' prune.t4.err || true)" wide)
             for m in $masks; do
                 run_leg 4 "wide$m.t4" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_PRUNE_WIDE="$m"
                 if ! cmp -s prune.t4.sam "wide$m.t4.sam"; then
@@ -449,17 +457,20 @@ case "$host_tier" in
                 wb1=$(stat_field "$wst" b1) wb2=$(stat_field "$wst" b2)
                 [ "$((${wb1:-0} + ${wb2:-0}))" -gt 0 ] \
                     || fail "the filter decided no rescue job (b1 + b2 = 0) at BWA3_RESCUE_PRUNE_WIDE=$m: $wst"
+                wide_is "wide$m.t4.err" "$m" "BWA3_RESCUE_PRUNE_WIDE=$m"
                 wide_note="$wide_note $m"
             done
-            run_leg 4 widebad.t4 BWA3_RESCUE_PRUNE_WIDE=x
+            run_leg 4 widebad.t4 BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_PRUNE_WIDE=x
             grep -q 'BWA3_RESCUE_PRUNE_WIDE="x" is not a non-negative integer' widebad.t4.err \
                 || fail "BWA3_RESCUE_PRUNE_WIDE=x was not reported: the x86 filter did not read the knob"
             cmp -s prune.t4.sam widebad.t4.sam || fail "BWA3_RESCUE_PRUNE_WIDE=x (the host's mask) differs from the default"
+            wide_is widebad.t4.err "$wide_host" "BWA3_RESCUE_PRUNE_WIDE=x (the host's mask)"
             # Bits no stage reads (1024 and 2048 on top of 768) are reported and dropped.
-            run_leg 4 widebits.t4 BWA3_RESCUE_PRUNE_WIDE=3840
+            run_leg 4 widebits.t4 BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_PRUNE_WIDE=3840
             grep -q 'BWA3_RESCUE_PRUNE_WIDE=3840 sets bits no stage reads (3072)' widebits.t4.err \
                 || fail "BWA3_RESCUE_PRUNE_WIDE=3840 did not report its undefined bits: $(head -3 widebits.t4.err)"
             cmp -s prune.t4.sam widebits.t4.sam || fail "BWA3_RESCUE_PRUNE_WIDE=3840 differs from the default"
+            wide_is widebits.t4.err 768 "BWA3_RESCUE_PRUNE_WIDE=3840"
             if [ "$w512" = 1 ]; then
                 run_leg 4 wide787avx2.t4 BWA3_RESCUE_PRUNE_STATS=1 BWAMEM3_FORCE_TIER=avx2 BWA3_RESCUE_PRUNE_WIDE=787
                 cmp -s full.t4.sam wide787avx2.t4.sam \
@@ -468,6 +479,7 @@ case "$host_tier" in
                 wb1=$(stat_field "$wst" b1) wb2=$(stat_field "$wst" b2)
                 [ "$((${wb1:-0} + ${wb2:-0}))" -gt 0 ] \
                     || fail "the filter decided no rescue job (b1 + b2 = 0) at BWA3_RESCUE_PRUNE_WIDE=787 under BWAMEM3_FORCE_TIER=avx2: $wst"
+                wide_is wide787avx2.t4.err 768 "BWA3_RESCUE_PRUNE_WIDE=787 under BWAMEM3_FORCE_TIER=avx2"
                 wide_note="; filter masks:$wide_note 787(avx2)"
             else
                 wide_note="; filter masks:$wide_note"
