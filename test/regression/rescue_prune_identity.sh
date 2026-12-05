@@ -368,6 +368,9 @@ REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RE
 # as 1 does.
 export BWA3_RESCUE_PRUNE_METH_X86=2
 
+# One field of a stats line ($1 = the line, $2 = the field), empty when absent.
+stat_field() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
+
 # The one-band legs (aarch64; BWA3_RESCUE_BAND_SINGLE): a hit gate of 1 leaves most windows FULL,
 # and the N-free ones run as one band; a cost gate of 1 declines every hull, which then runs as one
 # band. single0 is the cost-gate-1 leg with the routing off (every declined hull on kswv).
@@ -440,8 +443,12 @@ case "$host_tier" in
                 if grep -q 'BWA3_RESCUE_PRUNE_WIDE' "wide$m.t4.err"; then
                     fail "BWA3_RESCUE_PRUNE_WIDE=$m was not accepted: $(grep 'BWA3_RESCUE_PRUNE_WIDE' "wide$m.t4.err" | head -1)"
                 fi
-                wj=$(grep '^\[RESCUE_PRUNE\]' "wide$m.t4.err" | tr ' ' '\n' | sed -n 's/^jobs=//p')
-                [ "${wj:-0}" -gt 0 ] || fail "the filter decided no rescue job at BWA3_RESCUE_PRUNE_WIDE=$m"
+                # jobs alone would count windows the hit gate keeps in full; b1 + b2 are the
+                # filter's own decisions, which every mask must still reach.
+                wst="$(grep '^\[RESCUE_PRUNE\]' "wide$m.t4.err" || true)"
+                wb1=$(stat_field "$wst" b1) wb2=$(stat_field "$wst" b2)
+                [ "$((${wb1:-0} + ${wb2:-0}))" -gt 0 ] \
+                    || fail "the filter decided no rescue job (b1 + b2 = 0) at BWA3_RESCUE_PRUNE_WIDE=$m: $wst"
                 wide_note="$wide_note $m"
             done
             run_leg 4 widebad.t4 BWA3_RESCUE_PRUNE_WIDE=x
@@ -454,9 +461,13 @@ case "$host_tier" in
                 || fail "BWA3_RESCUE_PRUNE_WIDE=3840 did not report its undefined bits: $(head -3 widebits.t4.err)"
             cmp -s prune.t4.sam widebits.t4.sam || fail "BWA3_RESCUE_PRUNE_WIDE=3840 differs from the default"
             if [ "$w512" = 1 ]; then
-                run_leg 4 wide787avx2.t4 BWAMEM3_FORCE_TIER=avx2 BWA3_RESCUE_PRUNE_WIDE=787
+                run_leg 4 wide787avx2.t4 BWA3_RESCUE_PRUNE_STATS=1 BWAMEM3_FORCE_TIER=avx2 BWA3_RESCUE_PRUNE_WIDE=787
                 cmp -s full.t4.sam wide787avx2.t4.sam \
                     || fail "BWA3_RESCUE_PRUNE_WIDE=787 under BWAMEM3_FORCE_TIER=avx2 differs from the reference"
+                wst="$(grep '^\[RESCUE_PRUNE\]' wide787avx2.t4.err || true)"
+                wb1=$(stat_field "$wst" b1) wb2=$(stat_field "$wst" b2)
+                [ "$((${wb1:-0} + ${wb2:-0}))" -gt 0 ] \
+                    || fail "the filter decided no rescue job (b1 + b2 = 0) at BWA3_RESCUE_PRUNE_WIDE=787 under BWAMEM3_FORCE_TIER=avx2: $wst"
                 wide_note="; filter masks:$wide_note 787(avx2)"
             else
                 wide_note="; filter masks:$wide_note"
@@ -513,9 +524,8 @@ fi
 # (rescue_meth_rel), and bands both passes on top of that pruning.
 "$BIN" index --meth --force ref.fa > /dev/null 2>&1 || fail "index --meth nonzero exit"
 sc_note=""
-# A scoring label's output stem, and one field of a stats line ($1 = the line, $2 = the field).
+# A scoring label's output stem.
 sc_stem() { printf 'sc_%s' "$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '_')"; }
-stat_field() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
 check_scoring() { # $1 = label, $2 = expectation, rest = mem options
     # Expectation: simd (prunes wherever the SIMD filter runs), simdk (the same, with K-mers longer
     # than 5, which every leg whose scoring admits only 5 must not use), simd16 (the same,
@@ -838,8 +848,11 @@ check_meth_k25() { # $1 = label, $2 = read set (m or r), rest = mem options
     fi
     st="$(grep '^\[RESCUE_PRUNE\]' "$stem.err" || true)"
     sj=$(stat_field "$st" jobs)
+    sb1=$(stat_field "$st" b1) sb2=$(stat_field "$st" b2)
     if [ "$has_simd" = 1 ]; then
         [ "${sj:-0}" -gt 0 ] || fail "$label filtered no rescue job (kswv tier '$host_tier'): $st"
+        # jobs also counts windows the hit gate and the sampled hit count keep in full.
+        [ "$((${sb1:-0} + ${sb2:-0}))" -gt 0 ] || fail "$label: the filter decided no rescue job (b1 + b2 = 0; kswv tier '$host_tier'): $st"
     fi
     sc_note="$sc_note; $label: jobs=${sj:-0}"
 }

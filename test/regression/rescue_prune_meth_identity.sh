@@ -345,6 +345,29 @@ want() { # <condition description> <test...>
 }
 gt0() { [ "$1" -gt 0 ]; }
 eq0() { [ "$1" -eq 0 ]; }
+# The filter's own decisions on a leg: proven failures plus narrowed windows. A leg's jobs also
+# count the jobs the sampled hit count (probe_full) and the hit gate keep in full, so jobs > 0 shows
+# only that a leg reached the filter's entry; b1 + b2 > 0 shows the filter decided.
+dec() { echo $(($(pf "$1" b1) + $(pf "$1" b2))); }
+# On this fixture the sampled hit count and the hit gate keep every converted-copy job of a default
+# EM-seq leg in full (b1 = b2 = 0), so an EM-seq leg shows its decisions on a companion run with
+# both out of the way, which only choose between exact paths.
+# decided <reference stem> <leg stem> <read set> <threads> <mem options...> [-- <env...>]: run the
+# leg again with DEC_ENV as <leg stem>.dec, which must match the reference and decide jobs.
+DEC_ENV=(BWA3_RESCUE_PRUNE_MAX_HITS=100000 BWA3_RESCUE_PRUNE_PROBE=0)
+decided() {
+    local ref="$1" stem="$2" args=() envs=()
+    shift 2
+    while (($#)) && [ "$1" != -- ]; do
+        args+=("$1")
+        shift
+    done
+    [ "${1:-}" = -- ] && shift
+    envs=("$@")
+    run "$stem.dec" "${args[@]}" -- ${envs[@]+"${envs[@]}"} "${DEC_ENV[@]}"
+    same "$ref" "$stem.dec"
+    want "$stem with the hit gate and the sampled hit count open: the filter decided no job (b1 + b2 = 0): $(grep RESCUE_PRUNE "$stem.dec.err" || true)" gt0 "$(dec "$stem.dec")"
+}
 x86=1
 [ "$floor" = neon ] && x86=0
 
@@ -353,6 +376,7 @@ run em.full em 4 --meth -- "${REF_ENV[@]}"
 run em em 4 --meth
 same em.full em
 want "EM-seq default leg filtered no job: $(grep RESCUE_PRUNE em.err || true)" gt0 "$(pf em jobs)"
+decided em.full em em 4 --meth
 # On top of converted-copy pruning pass 1 is banded by default on x86 only (BWA3_RESCUE_BAND_METH:
 # 1 on aarch64, 3 on x86), and no parent is.
 if [ "$floor" = neon ]; then
@@ -376,12 +400,14 @@ for sfx in mx0 mxd; do
     same em.full "em.$sfx"
     if [ "$x86" = 1 ] && [ "$sfx" = mxd ] && [ "$(pf em.mxd jobs)" -gt 0 ]; then
         note="$note; EM-seq with $what acts as 1"
+        decided em.full em.mxd em 4 --meth -- BWA3_RESCUE_PRUNE_METH_X86=
     elif [ "$x86" = 1 ]; then
         [ "$sfx" = mxd ] && note="$note; EM-seq with $what acts as 0"
         want "EM-seq with $what filtered jobs on x86" eq0 "$(pf "em.$sfx" jobs)"
         want "EM-seq with $what banded no pass-1 job on x86" gt0 "$(bf "em.$sfx" pass1_banded)"
     else
         want "EM-seq with $what filtered no job on aarch64, which ignores it" gt0 "$(pf "em.$sfx" jobs)"
+        decided em.full "em.$sfx" em 4 --meth -- BWA3_RESCUE_PRUNE_METH_X86="$val"
     fi
 done
 
@@ -389,26 +415,31 @@ done
 run em.mx1 em 4 --meth -- BWA3_RESCUE_PRUNE_METH_X86=1
 same em.full em.mx1
 want "EM-seq with BWA3_RESCUE_PRUNE_METH_X86=1 filtered no job" gt0 "$(pf em.mx1 jobs)"
+decided em.full em.mx1 em 4 --meth -- BWA3_RESCUE_PRUNE_METH_X86=1
 
 run em.bm0 em 4 --meth -- BWA3_RESCUE_BAND_METH=0
 same em.full em.bm0
 want "EM-seq BAND_METH=0 filtered no job" gt0 "$(pf em.bm0 jobs)"
+decided em.full em.bm0 em 4 --meth -- BWA3_RESCUE_BAND_METH=0
 want "EM-seq BAND_METH=0 banded" eq0 "$(($(bf em.bm0 banded_parents) + $(bf em.bm0 pass1_banded)))"
 
 run em.bm1 em 4 --meth -- BWA3_RESCUE_BAND_METH=1
 same em.full em.bm1
 want "EM-seq BAND_METH=1 filtered no job" gt0 "$(pf em.bm1 jobs)"
+decided em.full em.bm1 em 4 --meth -- BWA3_RESCUE_BAND_METH=1
 want "EM-seq BAND_METH=1 banded on top of converted-copy pruning" eq0 "$(($(bf em.bm1 banded_parents) + $(bf em.bm1 pass1_banded)))"
 
 run em.bm3 em 4 --meth -- BWA3_RESCUE_BAND_METH=3 BWA3_RESCUE_BAND_COST=100000000
 same em.full em.bm3
 want "EM-seq BAND_METH=3 filtered no job" gt0 "$(pf em.bm3 jobs)"
+decided em.full em.bm3 em 4 --meth -- BWA3_RESCUE_BAND_METH=3 BWA3_RESCUE_BAND_COST=100000000
 want "EM-seq BAND_METH=3 banded no pass-1 job" gt0 "$(bf em.bm3 pass1_banded)"
 want "EM-seq BAND_METH=3 banded parents on top of converted-copy pruning" eq0 "$(bf em.bm3 banded_parents)"
 
 run em.bm2 em 4 --meth -- BWA3_RESCUE_BAND_METH=2 BWA3_RESCUE_BAND_COST=100000000
 same em.full em.bm2
 want "EM-seq BAND_METH=2 banded no parent" gt0 "$(bf em.bm2 banded_parents)"
+want "EM-seq BAND_METH=2 decided no job" gt0 "$(dec em.bm2)"
 
 run em.rel2 em 4 --meth -- BWA3_RESCUE_PRUNE_REL=2
 same em.full em.rel2
@@ -420,17 +451,20 @@ run em.pr0 em 4 --meth -- BWA3_RESCUE_PRUNE_PROBE=0
 same em.full em.pr0
 want "EM-seq PROBE=0 filtered no job" gt0 "$(pf em.pr0 jobs)"
 want "EM-seq PROBE=0 turned jobs away" eq0 "$(pf em.pr0 probe_full)"
+decided em.full em.pr0 em 4 --meth -- BWA3_RESCUE_PRUNE_PROBE=0
 run em.pr1 em 4 --meth -- BWA3_RESCUE_PRUNE_PROBE=1
 same em.full em.pr1
 run em.mh.pr1 em 4 --meth -- BWA3_RESCUE_PRUNE_MAX_HITS=100000 BWA3_RESCUE_PRUNE_PROBE=1
 same em.full em.mh.pr1
 want "EM-seq PROBE=1 turned no job away" gt0 "$(pf em.pr1 probe_full)"
 want "EM-seq MAX_HITS=100000 PROBE=1 turned no job away" gt0 "$(pf em.mh.pr1 probe_full)"
+want "EM-seq MAX_HITS=100000 PROBE=1 decided no job" gt0 "$(dec em.mh.pr1)"
 
 run em.rep0 em 4 --meth -- BWA3_RESCUE_REPEAT=0
 same em.full em.rep0
 want "EM-seq REPEAT=0 filtered no job" gt0 "$(pf em.rep0 jobs)"
 want "EM-seq REPEAT=0 answered jobs from a repeat" eq0 "$(pf em.rep0 reused)"
+decided em.full em.rep0 em 4 --meth -- BWA3_RESCUE_REPEAT=0
 
 # x86 scores a group with no narrowed window unsorted; 0 sorts every group, as aarch64 (which
 # ignores it) does. Order only, so there is no counter to check; the output must match.
@@ -442,6 +476,7 @@ same em.full em.mh.ss0
 run em.mh em 4 --meth -- BWA3_RESCUE_PRUNE_MAX_HITS=100000
 same em.full em.mh
 want "EM-seq MAX_HITS=100000 filtered no job" gt0 "$(pf em.mh jobs)"
+want "EM-seq MAX_HITS=100000 decided no job" gt0 "$(dec em.mh)"
 # On this small fixture the converted copies' hit gate sends every default-leg job to the full
 # window (b1 = b2 = 0), so the filter's decisions, 16-bit ones included, show past the gate.
 em_b1=$((em_b1 + $(pf em.mh b1))) em_b2=$((em_b2 + $(pf em.mh b2)))
@@ -451,6 +486,7 @@ run em_ab.full em 4 --meth -A 2 -- "${REF_ENV[@]}"
 run em_ab em 4 --meth -A 2
 same em_ab.full em_ab
 want "EM-seq -A 2 filtered no job" gt0 "$(pf em_ab jobs)"
+decided em_ab.full em_ab em 4 --meth -A 2
 em_b1=$((em_b1 + $(pf em_ab b1))) em_b2=$((em_b2 + $(pf em_ab b2)))
 em_16=$((em_16 + $(pf em_ab b1_16) + $(pf em_ab b2_16)))
 
@@ -459,6 +495,7 @@ run em_k25.full em 4 --meth -k 25 -- "${REF_ENV[@]}"
 run em_k25 em 4 --meth -k 25
 same em_k25.full em_k25
 want "EM-seq -k 25 filtered no job (kswv tier '$host_tier')" gt0 "$(pf em_k25 jobs)"
+decided em_k25.full em_k25 em 4 --meth -k 25
 
 # Threads and chunk size: the defaults at -t 1 and -t 16 against a reference at the same -K.
 for K in 60000 100000000; do
@@ -467,6 +504,7 @@ for K in 60000 100000000; do
         run "em_K$K.t$t" em "$t" --meth -K "$K"
         same "em_K$K.full" "em_K$K.t$t"
         want "EM-seq -K $K -t $t filtered no job" gt0 "$(pf "em_K$K.t$t" jobs)"
+        decided "em_K$K.full" "em_K$K.t$t" em "$t" --meth -K "$K"
     done
 done
 
@@ -480,6 +518,7 @@ run tp.full tp 4 --meth=taps -- "${REF_ENV[@]}"
 run tp tp 4 --meth=taps
 same tp.full tp
 want "TAPS default leg filtered no job" gt0 "$(pf tp jobs)"
+want "TAPS default leg decided no job" gt0 "$(dec tp)"
 want "TAPS default leg narrowed no window" gt0 "$(pf tp b2)"
 want "TAPS default leg banded no pass-1 job" gt0 "$(bf tp pass1_banded)"
 tp_reused=$(pf tp reused)
@@ -487,6 +526,7 @@ tp_reused=$(pf tp reused)
 run tp.band tp 4 --meth=taps -- BWA3_RESCUE_BAND_COST=100000000
 same tp.full tp.band
 want "TAPS with every bandable hull banded banded no parent" gt0 "$(bf tp.band banded_parents)"
+want "TAPS with every bandable hull banded decided no job" gt0 "$(dec tp.band)"
 
 # x86 --meth pruning off for TAPS: set to 0 (mx0), and empty (mxd), which reads as unset and takes
 # the host default, 1 or 0: neither prunes the relation.
@@ -504,6 +544,7 @@ for sfx in mx0 mxd; do
         want "TAPS with $what banded no pass-1 job on x86" gt0 "$(bf "tp.$sfx" pass1_banded)"
     else
         want "TAPS with $what filtered no job on aarch64, which ignores it" gt0 "$(pf "tp.$sfx" jobs)"
+        want "TAPS with $what decided no job on aarch64, which ignores it" gt0 "$(dec "tp.$sfx")"
     fi
 done
 
@@ -514,33 +555,40 @@ if [ "$x86" = 1 ]; then
     want "TAPS with BWA3_RESCUE_PRUNE_METH_X86=1 banded no pass-1 job on x86" gt0 "$(bf tp.mx1 pass1_banded)"
 else
     want "TAPS with BWA3_RESCUE_PRUNE_METH_X86=1 filtered no job on aarch64, which ignores it" gt0 "$(pf tp.mx1 jobs)"
+    want "TAPS with BWA3_RESCUE_PRUNE_METH_X86=1 decided no job on aarch64, which ignores it" gt0 "$(dec tp.mx1)"
 fi
 
 run tp.bm0 tp 4 --meth=taps -- BWA3_RESCUE_BAND_METH=0
 same tp.full tp.bm0
 want "TAPS BAND_METH=0 filtered no job" gt0 "$(pf tp.bm0 jobs)"
+want "TAPS BAND_METH=0 decided no job" gt0 "$(dec tp.bm0)"
 want "TAPS BAND_METH=0 banded" eq0 "$(($(bf tp.bm0 banded_parents) + $(bf tp.bm0 pass1_banded)))"
 
 run tp.bm2 tp 4 --meth=taps -- BWA3_RESCUE_BAND_METH=2 BWA3_RESCUE_BAND_COST=100000000
 same tp.full tp.bm2
 want "TAPS BAND_METH=2 banded no parent" gt0 "$(bf tp.bm2 banded_parents)"
+want "TAPS BAND_METH=2 decided no job" gt0 "$(dec tp.bm2)"
 
 run tp.rep0 tp 4 --meth=taps -- BWA3_RESCUE_REPEAT=0
 same tp.full tp.rep0
 want "TAPS REPEAT=0 answered jobs from a repeat" eq0 "$(pf tp.rep0 reused)"
+want "TAPS REPEAT=0 decided no job" gt0 "$(dec tp.rep0)"
 
 run tp.pr1 tp 4 --meth=taps -- BWA3_RESCUE_PRUNE_PROBE=1
 same tp.full tp.pr1
 want "TAPS PROBE=1 turned jobs away (the relation is never sampled)" eq0 "$(pf tp.pr1 probe_full)"
+want "TAPS PROBE=1 decided no job" gt0 "$(dec tp.pr1)"
 
 run tp.mh tp 4 --meth=taps -- BWA3_RESCUE_PRUNE_MAX_HITS=100000
 same tp.full tp.mh
 want "TAPS MAX_HITS=100000 filtered no job" gt0 "$(pf tp.mh jobs)"
+want "TAPS MAX_HITS=100000 decided no job" gt0 "$(dec tp.mh)"
 
 run tp_ab.full tp 4 --meth=taps -A 2 -- "${REF_ENV[@]}"
 run tp_ab tp 4 --meth=taps -A 2
 same tp_ab.full tp_ab
 want "TAPS -A 2 filtered no job" gt0 "$(pf tp_ab jobs)"
+want "TAPS -A 2 decided no job" gt0 "$(dec tp_ab)"
 
 want "no rescue job was answered from an identical earlier job's result (the repeat copies under OT and OB)" \
     gt0 "$((em_reused + tp_reused))"
@@ -569,6 +617,10 @@ if [ -n "${RESCUE_TIERS:-}" ]; then
         want "EM-seq under BWAMEM3_FORCE_TIER=$tier filtered no job" gt0 "$(pf "em.$tier" jobs)"
         want "EM-seq -k 25 under BWAMEM3_FORCE_TIER=$tier filtered no job" gt0 "$(pf "em_k25.$tier" jobs)"
         want "TAPS under BWAMEM3_FORCE_TIER=$tier filtered no job" gt0 "$(pf "tp.$tier" jobs)"
+        want "TAPS under BWAMEM3_FORCE_TIER=$tier decided no job" gt0 "$(dec "tp.$tier")"
+        want "TAPS fully banded under BWAMEM3_FORCE_TIER=$tier decided no job" gt0 "$(dec "tp.band.$tier")"
+        decided em.full "em.$tier" em 4 --meth -- BWAMEM3_FORCE_TIER="$tier"
+        decided em_k25.full "em_k25.$tier" em 4 --meth -k 25 -- BWAMEM3_FORCE_TIER="$tier"
         want "TAPS under BWAMEM3_FORCE_TIER=$tier banded no parent" gt0 "$(bf "tp.band.$tier" banded_parents)"
         if [ "$tier" = "$host_tier" ]; then ran="$ran $tier(host tier)"; else ran="$ran $tier"; fi
     done
