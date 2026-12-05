@@ -145,6 +145,14 @@ printf 'static int g() { return rescue_env_int("BWA3_RESCUE_GAMMA", 3); }\n' > "
 printf '/* docs/src/developer-guide/rescue.md */\n' >> "$d/src/rescue_y.cpp"
 check "src/ reads an unlisted knob" FAIL "$d" "reads BWA3_RESCUE_GAMMA, which is not in the knob list"
 
+# An unlisted integer knob has no listed default to compare; the lint must go on to
+# report the drift after it, not stop at the first failure.
+d="$(build_fixture)"
+printf 'static int g() { return rescue_env_int("BWA3_RESCUE_GAMMA", 3); }\n' > "$d/src/rescue_y.cpp"
+printf '/* docs/src/developer-guide/rescue.md */\n' >> "$d/src/rescue_y.cpp"
+edit "$d/docs/src/whats-different/performance.md" '| `BWA3_RESCUE_BETA=<n>` | threshold |' ''
+check "an unlisted knob does not hide a later failure" FAIL "$d" "has no row for BWA3_RESCUE_BETA"
+
 d="$(build_fixture)"
 edit "$d/src/rescue_x.cpp" 'rescue_env_int("BWA3_RESCUE_BETA", 7)' '7'
 bash "$gen" "$d" > "$d/docs/_generated/rescue/knobs.md"
@@ -297,6 +305,16 @@ d="$(build_fixture)"
 edit "$d/test/unit/test_rescue_x.cpp" 'TEST_CASE(' 'TEST_CASE (
     '
 check "a unit gate whose TEST_CASE is split across lines" PASS "$d"
+
+d="$(build_fixture)"
+mkdir -p "$d/test/integration"
+mv "$d/test/unit/test_rescue_x.cpp" "$d/test/integration/test_rescue_x.cpp"
+check "a gate whose TEST_CASE is in the integration suite" PASS "$d"
+
+d="$(build_fixture)"
+mkdir -p "$d/test/integration"
+mv "$d/test/unit/test_rescue_x.cpp" "$d/test/integration/rescue_x_legacy.cpp"
+check "a gate whose TEST_CASE is only in a legacy integration source" FAIL "$d" "names the gate 'rescue x: the filter matches the reference'"
 
 d="$(build_fixture)"
 edit "$d/docs/src/developer-guide/rescue.md" '`rescue_x_run()`' '`rescue_x_comment_only`'

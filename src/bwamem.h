@@ -579,6 +579,46 @@ static inline int mem_alnreg_score_lt(const mem_alnreg_t *a, const mem_alnreg_t 
 }
 
 typedef struct { size_t n, m; mem_alnreg_t *a; int capped_w; } mem_alnreg_v;
+
+/* Lazy rescue score2. A mate-rescue region whose banded pass 0 left score2 pending
+ * (RB_SCORE2_PENDING) stores csub = MEM_CSUB_PENDING(regid): <= -2, which no computed csub is
+ * (those are -1 or a score). Every csub read that can see such a region goes through mem_csub(),
+ * which passes a pending value to mem_csub_note. Once the chunk's emit has begun
+ * (mem_pe_lazy_post_begin), that returns the score2, computed on the spot from the staged rescue
+ * job; otherwise (BWA3_RESCUE_LAZY_INLINE=0, the fallback) it notes the read and returns -1, and
+ * the paired-end emit (mem_sam_pe_batch_post) then redoes the pair once the noted score2 values
+ * are computed (mem_pe_lazy_flush).
+ *
+ * Other than the lazy code's own pending checks (mem_pe_has_pending, mem_pe_lazy_flush), the raw
+ * csub reads left cannot see a pending value, each for its own reason, which a change to
+ * when lazy score2 runs must keep: the dedup patch merges (sort_dedup_patch_impl, `p->csub =
+ * max(...)`) run only with bns, and the rescue dedups pass none; the read memo's field compare
+ * (read_memo_alnreg_field_diff) runs before mate rescue; the --meth conversion-blind readers
+ * (mem_meth_blind_se_caps, mem_meth_blind_reprice) and the --alt-project trace (alt_lift.cpp) run
+ * only where mem_pe_lazy_on keeps lazy score2 off. */
+#define MEM_CSUB_PENDING(regid) (-2 - (int)(regid))
+static inline int mem_csub_regid(int csub) { return -2 - csub; }
+int mem_csub_note(int csub);
+/* > 0 while a reader whose result ignores csub runs (mem_gen_alt's XA hits without -u, whose XB
+ * entries print a MAPQ that reads csub, and its secondary hits under -u, whose MAPQ is 0; and
+ * mem_reg2sam's conversion of a secondary, printed with MAPQ 0 and no XS): a pending csub read
+ * there is not noted or computed, and reads as -1, or as its score2 if an inline read already
+ * computed it. */
+extern thread_local int g_mem_csub_quiet;
+/* Holds g_mem_csub_quiet up for its scope (when on), so no exit from a quiet reader leaves it set. */
+struct mem_csub_quiet_scope {
+    const bool on;
+    explicit mem_csub_quiet_scope(bool q = true) : on(q) { if (on) g_mem_csub_quiet++; }
+    ~mem_csub_quiet_scope() { if (on) g_mem_csub_quiet--; }
+    mem_csub_quiet_scope(const mem_csub_quiet_scope &) = delete;
+    mem_csub_quiet_scope &operator=(const mem_csub_quiet_scope &) = delete;
+};
+static inline int mem_csub(const mem_alnreg_t *a)
+{
+    const int c = a->csub;
+    if (c <= -2) return mem_csub_note(c);
+    return c;
+}
 /* One slot per read in a batch (worker_t::regs), so every byte here is paid per
  * read in every mode: keep it at 32 bytes. Per-mode extras (the --alt-project
  * primary OA:Z candidate, say) go in a side array allocated only in that mode. */
@@ -696,8 +736,8 @@ typedef struct
 
     // Per-tid rescue skip sets (the orientations an anchor needs no rescue SW for; unrelated to
     // the --rescue-skip option), indexed by anchor (gcnt / 4): mem_matesw_batch_pre records each
-    // anchor's 4-bit set (scanned, or probed from a sorted copy of the mate list) and
-    // mem_pair_resolve_batch_post hands it back to mem_matesw_batch_post while the mate list is
+    // anchor's 4-bit set (scanned, or probed from a sorted copy of the mate list) and the rescue
+    // half (mem_pe_rescue_apply) hands it back to mem_matesw_batch_post while the mate list is
     // still the one _pre scanned. Same lifetime and growth as rescue_narrow.
     uint8_t *rescue_skip_set[MAX_THREADS];
     int64_t  rescue_skip_set_cap[MAX_THREADS];
@@ -949,6 +989,12 @@ int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a) ;
  * ALT hits, summed over threads since the last reset (main_mem resets it). */
 long mem_alt_primary_demoted(void);
 void mem_alt_primary_demoted_reset(void);
+/* This thread's share of mem_alt_primary_demoted since the thread started, and
+ * the undo for records it counted that were then discarded (the lazy score2
+ * emit drops a pair's first records and emits them again: mem_sam_pe_batch_post,
+ * mem_pe_lazy_flush), so each written record counts once. */
+long mem_alt_primary_demoted_thread(void);
+void mem_alt_primary_demoted_unmark(long n);
 /* Append the OA:Z value "RNAME,POS,strand,CIGAR,MAPQ,NM;" for ALT region `ar`
  * of read `s` to `out` (POS 1-based, CIGAR soft-clipped). */
 void mem_aln_oa_string(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
@@ -1267,13 +1313,68 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           int32_t &gcnt, int tid,
                           /* --alt-project primary: the pair's two OA:Z
                            * candidates (see mem_reg2sam); NULL otherwise. */
-                          const mem_alnreg_t *oa = NULL);
+                          const mem_alnreg_t *oa = NULL,
+                          /* The chunk's deferred pairs (mem_pe_lazy_begin); NULL outside a
+                           * lazy chunk, where no region can hold a pending csub. */
+                          struct mem_pe_lazy_t *lazy = NULL);
+
+/* Lazy rescue score2 (rescue_band.h, RescueBandBatch::set_lazy): on for a chunk run between
+ * mem_pe_lazy_begin and mem_pe_lazy_flush (worker_sam's), unless --meth, BWA3_RESCUE_LAZY=0, or
+ * --alt-project with BWAMEM3_ALT_PROJECT_TRACE set. Any other caller of mem_sam_pe_batch_pre /
+ * mem_sam_pe_batch / mem_sam_pe_batch_post or mem_pair_resolve_batch_post gets eager score2: no region it sees holds
+ * a pending csub, and it need not pass a lazy object. --meth must stay off: mem_pe_lazy_flush
+ * recomputes score2 with kswv at the run's scoring, not the conversion matrix a --meth parent was
+ * banded under, and its score/te/qe cross-check aborts on the mismatch once --meth parents are
+ * banded. --alt-project may run lazy: the lift runs before rescue (mem_alt_project, per end) and
+ * reads no csub, and the one emit side effect outside the records, the --alt-project primary
+ * demoted-end count, is undone for a discarded first emit (mem_alt_primary_demoted_unmark). Only
+ * its debug trace stays eager: it prints each pair's raw csub and would trace a redone pair twice.
+ * test/regression/rescue_lazy_identity.sh pins the identities and the gates. */
+bool mem_pe_lazy_on(const mem_opt_t *opt);
+/* The pairs of one worker_sam chunk whose emit read a pending csub: their regions as they were
+ * before primary marking, and the regids read. There is one per thread, a thread-local singleton:
+ * mem_pe_lazy_begin returns it and the other mem_pe_lazy_* calls are handed it (only
+ * mem_pe_lazy_post_begin asserts that), while mem_sam_pe_batch_pre (whether to plan lazily) and
+ * mem_csub_note (a pending read) read the calling thread's directly, as they take no lazy object. So whether a call sees a lazy chunk is
+ * per-thread state that mem_pe_lazy_begin sets and mem_pe_lazy_flush clears, not an argument. */
+struct mem_pe_lazy_t;
+/* Begin a lazy chunk on this thread: returns the thread's mem_pe_lazy_t, which the chunk's
+ * mem_sam_pe_batch_post calls take, or NULL when mem_pe_lazy_on is false (then nothing is armed).
+ * Call it before the chunk's first mem_sam_pe_batch_pre, and mem_pe_lazy_flush after its last
+ * mem_sam_pe_batch_post (that disarms). */
+struct mem_pe_lazy_t *mem_pe_lazy_begin(const mem_opt_t *opt);
+/* Whether this thread is inside a lazy chunk (mem_pe_lazy_begin .. mem_pe_lazy_flush). */
+bool mem_pe_lazy_armed();
+/* Test hook: the regids of the pending csub reads this thread has noted (mem_csub_note) since its
+ * last mem_pe_lazy_flush, *n of them, in note order. Valid until the next note or flush. */
+const int32_t *mem_pe_lazy_noted(size_t *n);
+/* Turn on inline reads for the rest of the lazy chunk lz (unless BWA3_RESCUE_LAZY_INLINE=0): a
+ * pending csub read then returns its score2, computed on the spot from the chunk's staged job,
+ * instead of being noted for a redo. Call after mem_sam_pe_batch (aln holds its pcnt results) and
+ * before the chunk's first mem_sam_pe_batch_post; aln and the staging buffers must stay live until
+ * mem_pe_lazy_flush, which turns it off. */
+void mem_pe_lazy_post_begin(struct mem_pe_lazy_t *lz, const mem_opt_t *opt, mem_cache *mmc, int tid,
+                            const kswr_t *aln, int64_t pcnt);
+/* End the lazy chunk mem_pe_lazy_begin began. Under the default inline reads nothing was deferred,
+ * so it only disarms. With BWA3_RESCUE_LAZY_INLINE=0 (the snapshot-and-redo fallback) it first
+ * computes the noted score2 values on the staged rescue windows, which the chunk's buffers still
+ * hold (kswv pass 0, or the scalar ksw_align2 forward pass for a flush of fewer than
+ * BWA3_RESCUE_LAZY_SCALAR jobs), then redoes every deferred pair's pairing and emit with them.
+ * Call after the chunk's last mem_sam_pe_batch_post, with the chunk's aln (pcnt jobs) and staging
+ * buffers still live. */
+void mem_pe_lazy_flush(struct mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *bns,
+                       const uint8_t *pac, const mem_pestat_t pes[4], mem_cache *mmc, int tid,
+                       const kswr_t *aln, int64_t pcnt, int32_t maxRefLen, int32_t maxQerLen);
 
 /* The resolve half of mem_sam_pe_batch_post (rescue via mem_matesw_batch_post
  * over the kswv results, mem_mark_primary_se, PRIMARY5, mem_seed_capped_sub,
  * mem_pair, is_multi, q_pe/q_se, secondary_all switch) with emission left to the
- * caller. mem_sam_pe_batch_post itself calls this for its resolve half, so this
- * is the shipped path -- not a separate copy. Byte-identical to the former
+ * caller. mem_sam_pe_batch_post runs the same two halves (mem_pe_rescue_apply,
+ * mem_pe_pair_finish) directly, with its lazy score2 snapshot between them, so
+ * this is the shipped code -- not a separate copy -- but it has no lazy emit.
+ * Outside a lazy chunk (mem_pe_lazy_begin), which is how an external caller
+ * runs it, every rescue score2 is computed eagerly; inside one it aborts if the
+ * rescue half leaves a score2 pending. Byte-identical to the former
  * scalar mem_pair_resolve in non-meth mode; under --meth the PE MAPQ follows the
  * current hardened path (folds each end's second-best SE hit into the pair
  * MAPQ), so it differs from the removed scalar resolver there. Call after
@@ -1282,7 +1383,7 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
  * unchanged since mem_sam_pe_batch_pre: like the gar slots, the per-anchor
  * rescue skip sets _pre recorded (mem_cache::rescue_skip_set) are read back
  * here, and they are those of the mate lists _pre saw. The same holds for
- * mem_sam_pe_batch_post, which calls this.
+ * mem_sam_pe_batch_post.
  *
  * Out-param contract: n_pri[] is ALWAYS set. q_se[] is written ONLY when
  * *paired_out == 1. z[] is valid ONLY when *paired_out == 1; mem_pair may
@@ -1314,19 +1415,37 @@ int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                                 int *extra_flag_out, int *paired_out,
                                 mem_meth_blind_pe_t *blind = NULL);
 
-/* Caller-owned state of one mate-rescue alnreg vector across
- * mem_matesw_batch_post calls: `fixpoint` = 1 when the vector, apart from
- * `pushed`, is exactly the output of a dedup that reported a fixed point
- * (mem_dedup_only_fixpoint); `pushed` = index of the one record added since,
- * or -1 for none; `tie_free` = 1 when the vector, apart from `pushed`, is the
- * output of a fast mem_dedup_only_insert1 (so no two records tie on
- * (score, rb, qb)), which that function maintains itself. Start at {0, -1, 0};
- * reset it if the vector is modified elsewhere. */
+/* Caller-owned state of one mate-rescue alnreg vector `ma` across mem_matesw_batch_post calls,
+ * kept by mem_rescue_list_insert / mem_rescue_list_dedup / mem_rescue_list_finish (bwamem.cpp has
+ * the argument). Start at MEM_RESCUE_DEDUP_STATE_INIT; run mem_rescue_list_finish before anything
+ * else reads or edits the vector.
+ *  - `settled`: repeating the dedup-only pass on ma, with its `pending` hits put in by-score order,
+ *    would change nothing but the perf-only dedup_re_rank, so the pass may be skipped;
+ *  - `ins_ok`: also every record of ma is clean and no two are redundant, so a hit that is
+ *    redundant with none of them may be appended without a pass;
+ *  - `dirty`: a hit was placed that only a full pass can settle;
+ *  - `pending`: hits appended at the tail of ma since it was last in by-score order;
+ *  - `n_check`: hits checked against ma since its last full pass (its index is built from the
+ *    second on), and `ix` that index (NULL: none).
+ *
+ * The index is one object per thread (bwamem.cpp, mem_rescue_settled_ix_tls), not per state: a
+ * state holds it from its first build (a second settled check) until a refused insert (which any
+ * full pass on that list follows; the pass's own drop is defensive) or mem_rescue_list_finish,
+ * which drop it. So only one state per thread may be between a build and that drop at a time: a
+ * second state that built the index then would overwrite the first's, which would then answer its
+ * overlap checks from the other list. Drive one list to
+ * mem_rescue_list_finish before starting the next, as mem_matesw_batch_post's caller does; a build
+ * while another state holds the index aborts. */
+struct mem_rescue_settled_ix;
 typedef struct {
-    int fixpoint;
-    int pushed;
-    int tie_free;
+    int settled;
+    int ins_ok;
+    int dirty;
+    int pending;
+    int n_check;
+    struct mem_rescue_settled_ix *ix;
 } mem_rescue_dedup_state_t;
+#define MEM_RESCUE_DEDUP_STATE_INIT {0, 0, 0, 0, 0, NULL}
 
 /* The rb values of the regions one mem_matesw_batch_post call pushed into `ma` (at most one per
  * orientation), for a caller that keeps a sorted copy of ma's rb values across calls
@@ -1342,14 +1461,28 @@ typedef struct {
  * that also reports whether its output is a fixed point (src/bwamem.cpp has
  * the argument). */
 int mem_dedup_only_fixpoint(const mem_opt_t *opt, int n, mem_alnreg_t *a, int *fixpoint_out);
-/* mem_dedup_only_fixpoint when a[0, n) is a fixed-point output plus the one new
- * record a[pos], in O(n) where that is provably exact (src/bwamem.cpp). */
-/* `tie_free` (in/out, may be NULL) carries "the list without a[pos] is this
- * function's fast-path output" across calls. Precondition: pass *tie_free = 1
- * only for exactly such a list. It is set to 1 on return iff this call took
- * the fast path. */
-int mem_dedup_only_insert1(const mem_opt_t *opt, int n, mem_alnreg_t *a, int pos,
-                           int *tie_free, int *fixpoint_out, int *fast_out);
+/* The mate-rescue list steps of mem_matesw_batch_post on `ma` under state `ds` (NULL: no state,
+ * every insert placed by score and every dedup run in full). Together they leave ma, after
+ * mem_rescue_list_finish, byte-identical to inserting each hit at mem_rescue_insert_pos and running
+ * mem_sort_dedup_patch(opt, 0, 0, 0, ...) after each orientation, apart from the perf-only
+ * dedup_re_rank (bwamem.cpp has the argument).
+ *
+ * mem_rescue_list_insert adds rescued region b: appended at the tail when ds->ins_ok and
+ * mem_rescue_settled_check proves the next full pass would only place it (2), else put in by-score
+ * order and placed by score for that pass (1 when a check refused it, 0 when none ran). The check
+ * goes through an index of ma from the second check on a list of at least `index_min_regs`
+ * regions (INT_MAX: always scan). */
+int mem_rescue_list_insert(const mem_opt_t *opt, mem_alnreg_v *ma, const mem_alnreg_t *b,
+                           mem_rescue_dedup_state_t *ds, int index_min_regs);
+/* The dedup after an orientation that ran: skipped when ds says it is a no-op (returns 0), else the
+ * full dedup-only pass (returns 1). */
+int mem_rescue_list_dedup(const mem_opt_t *opt, mem_alnreg_v *ma, mem_rescue_dedup_state_t *ds);
+/* Put the pending hits in by-score order and drop the index. */
+void mem_rescue_list_finish(mem_alnreg_v *ma, mem_rescue_dedup_state_t *ds);
+
+/* Move the `pending` records at the tail of a[0, n) into the by-score order (alnreg_slt) of the
+ * sorted records before them. All (score, rb, qb) keys must be distinct. */
+void mem_rescue_settle_order(int n, mem_alnreg_t *a, int pending);
 
 /* Where mem_matesw_batch_post inserts a rescued region into the mate's
  * by-score list a[0, n): before the first record with a strictly lower score,
@@ -1363,8 +1496,9 @@ static inline int mem_rescue_insert_pos(const mem_alnreg_t *a, int n, int score)
 
 /* `dedup_state`, if non-NULL, tracks `ma` across calls (see
  * mem_rescue_dedup_state_t) so the post-rescue dedup can be skipped when it is
- * provably a no-op, or done in O(n) for a single new record. NULL dedups
- * unconditionally. Output is byte-identical either way. */
+ * provably a no-op, and a hit that provably only adds a record is appended
+ * without one (mem_rescue_list_insert). NULL dedups unconditionally. Output is
+ * byte-identical either way once the caller runs mem_rescue_list_finish. */
 int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           const uint8_t *pac, const mem_pestat_t pes[4],
                           const mem_alnreg_t *a, int l_ms, const uint8_t *ms,

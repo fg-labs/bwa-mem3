@@ -34,8 +34,9 @@
 #      same score, output, result or decision, must say
 #      `Gate:` (or `Gates:`) followed by one or more backticked gates, and every
 #      gate named anywhere must exist: `<name>.sh` is a script in test/regression/
-#      that a workflow runs; anything else is the exact name of a unit TEST_CASE
-#      under test/unit/ or of a workflow step.
+#      that a workflow runs; anything else is the exact name of a TEST_CASE
+#      under test/unit/ or test/integration/ (whose binaries make test and CI
+#      run) or of a workflow step.
 #
 # Source-only: no build, no binary. The optional argument aims the same checks
 # at another tree, which is how rescue_docs_lint_selftest.sh shows each check
@@ -88,7 +89,9 @@ if [[ -z $knob_rows ]]; then
     exit 1
 fi
 listed="$(cut -d'`' -f2 <<< "$knob_rows" | sort)"
-listed_default() { grep -F "| \`$1\` |" <<< "$knob_rows" | cut -d'`' -f4; }
+# Empty for a knob the list lacks (already a failure below), so the lint goes on to report the
+# rest rather than stopping there under pipefail.
+listed_default() { { grep -F "| \`$1\` |" <<< "$knob_rows" || true; } | cut -d'`' -f4; }
 
 if [[ ! -f $generated ]]; then
     fail "$generated is missing; run \`make docs-rescue-knobs\` and commit it"
@@ -299,11 +302,16 @@ step_names="$({ grep -E '^[[:space:]]*-[[:space:]]+name:[[:space:]]' <<< "$workf
     | sed -E -e 's/^[[:space:]]*-[[:space:]]+name:[[:space:]]*//' -e 's/[[:space:]]+$//' \
         -e 's/^"(.*)"$/\1/' -e "s/^'(.*)'\$/\1/" | sort -u)"
 # A TEST_CASE inside a comment (line or block) is not a live test.
-unit_tests=()
+# Unit sources, and the doctest integration sources (test_*.cpp; the other .cpp
+# files there are legacy standalone binaries).
+test_srcs=()
 while IFS= read -r f; do
-    [[ -n $f ]] && unit_tests+=("$f")
-done < <(find test/unit -maxdepth 1 -type f -name '*.cpp' 2> /dev/null | sort)
-test_cases="$({ strip_c_comments "${unit_tests[@]}" /dev/null | tr '\n\t' '  ' \
+    [[ -n $f ]] && test_srcs+=("$f")
+done < <({
+    find test/unit -maxdepth 1 -type f -name '*.cpp'
+    find test/integration -maxdepth 1 -type f -name 'test_*.cpp'
+} 2> /dev/null | sort)
+test_cases="$({ strip_c_comments "${test_srcs[@]}" /dev/null | tr '\n\t' '  ' \
     | grep -oE 'TEST_CASE[[:space:]]*\([[:space:]]*"[^"]+"' || true; } \
     | sed -E 's/^TEST_CASE[[:space:]]*\([[:space:]]*"(.*)"$/\1/' | sort -u)"
 
@@ -348,7 +356,7 @@ for page in "${pages[@]}"; do
         fi
         while IFS= read -r g; do
             [[ -z $g ]] && continue
-            gate_ok "$g" || fail "$page:$line names the gate '$g', which is no CI-run regression script, unit TEST_CASE or workflow step"
+            gate_ok "$g" || fail "$page:$line names the gate '$g', which is no CI-run regression script, unit or integration TEST_CASE or workflow step"
         done <<< "$gates"
     done < <(blocks "$page")
 done

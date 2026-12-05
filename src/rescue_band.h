@@ -144,6 +144,16 @@ struct rb_comp { int ub, i0, dlo, dhi, dmaxhit; };
 /* A band job in parent (hull-window) coordinates: rows [r0, r1], diagonals [dlo, dhi] (d = r - j). */
 struct rb_band { int32_t r0, r1, dlo, dhi, ub; };
 
+/* score2 of a banded pass-0 result whose second-best score was left to the caller (a lazy parent,
+ * RescueBandBatch::set_lazy): never a value kswv reports (-1 or a score >= minsc). te2 is -1. */
+enum { RB_SCORE2_PENDING = -2 };
+
+/* The best ungapped local score of query q (len2) on diagonal d (target row j + d meets query
+ * column j) of target t (len1): Kadane over +a per match and -max(b, 1) per mismatch, an N on
+ * either side counting as a mismatch. Every such segment is an alignment scoring at least this under
+ * the {a, -b, N -1} table, so the result is a lower bound on the local alignment score S. */
+int rb_ungapped_diag_score(const uint8_t *t, int len1, const uint8_t *q, int len2, int d, int a, int b);
+
 /* Enumerate the components of a filter view at threshold tau within diagonal indices [xa, xb)
  * (shifted, x = d + off). Appends to out; returns false if more than cap would be produced.
  * Exported for the exactness harness, which checks that the NEON and scalar views of one job give
@@ -179,11 +189,15 @@ static inline int32_t rb_group_key(bool exact_w, int w, int nrows)
 
 struct rescue_band_stats {
     uint64_t parents = 0, bands1 = 0, bands2 = 0, r2_band = 0, r2_kswv = 0, single = 0;
+    /* tight and lazy count a choice when plan() makes it, before the component scan, to_band and
+     * the cost model can still decline the parent: they are upper bounds on the parents banded with
+     * that choice, not exact counts (diagnostic only; output does not read them). */
     uint64_t cells_req = 0, cells_pad = 0, hull_cells = 0, groups = 0, planned_no = 0, comp_cap = 0, tight = 0;
     uint64_t p1_band = 0, p1_kswv = 0, p1_guard = 0;
     /* Pass 1's cells the kernel computed (as cells_pad for pass 0) and its lanes' widening: the sum
      * over lanes of the group's width minus the lane's own (rb_group_key). */
     uint64_t p1_cells_pad = 0, p1_wpad = 0;
+    uint64_t lazy = 0;   // parents whose T1 was raised to the ungapped floor (set_lazy), before any decline
 };
 
 /* Per-batch banding state, one per tid (mem_cache::rescue_band). mem_matesw_batch_pre plans (plan +
@@ -199,7 +213,15 @@ public:
      * not check the width itself.
      * Returns true when banding is chosen (the cost model says it beats kswv on the hull);
      * commit() then binds it to the pair's regid. */
-    bool plan(const rescue_prune_view &v, const rescue_prune_params &p, int len1, int len2, int hb, int he);
+    bool plan(const rescue_prune_view &v, const rescue_prune_params &p, int len1, int len2, int hb, int he,
+              const uint8_t *t = nullptr, const uint8_t *q = nullptr);
+    /* Lazy score2 (set before plan(); kept across reset()): a parent whose ungapped floor -- the best
+     * ungapped score on the densest hit diagonal of its strongest component, a lower bound on S --
+     * exceeds minsc runs round 1 at that floor and is final there: every alignment scoring >= S lies
+     * in a component at the floor, so S / te / qe are exact, and score2 is reported as
+     * RB_SCORE2_PENDING for the caller to compute where it reads it. Needs plan()'s t (the full
+     * window) and q (the oriented mate) and the symmetric scoring (not --meth). */
+    void set_lazy(bool on) { lazy_ = on; }
     /* The scoring of this batch's pass-0 and pass-1 band jobs (valid()); set before plan() /
      * take_pass1() and kept across reset(). */
     void set_scoring(const rb_scoring &sc) { sc_ = sc; }
@@ -243,13 +265,13 @@ public:
 
 private:
     rescue_band_stats stats_;
-    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc; };   // the batch's scoring is sc_
+    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy; };   // the batch's scoring is sc_
     struct job {
         const uint8_t *ref, *qry;
         int32_t len2, quanta, r0, nrows, dlo, w, parent, key, target;
     };
     struct pstate {
-        int32_t regid, L, S, te, qe, s2, te2, rbuf, rec, round;
+        int32_t regid, L, S, te, qe, s2, te2, rbuf, rec, round, lazy;
     };
     /* A queued pass-1 job: the prepared pair, its reversed row count and band [-imax, dmax]. */
     struct p1job {
@@ -274,6 +296,7 @@ private:
     std::vector<p1job> p1_;
     std::vector<lane_res> p1res_;
     int pending_ = -1;
+    bool lazy_ = false;
     rb_scoring sc_;
 };
 
