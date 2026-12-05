@@ -22,6 +22,77 @@ fail() {
 }
 ok() { echo "OK:   $*"; }
 skip() { echo "SKIP: $*"; }
+# Require the child's final completion summary before reporting executed checks
+# as OK. Count-only summaries with no executed checks are skips, not passes.
+run_with_skips() {
+    local name=$1 out line summary pattern ran
+    shift
+    out=$("$@" 2>&1) || {
+        printf '%s\n' "$out"
+        fail "$name"
+    }
+    printf '%s\n' "$out"
+    [[ -n "$out" ]] || fail "$name: empty output"
+    summary=${out##*$'\n'}
+    if [[ "$name" == shm_stage_test ]]; then
+        [[ "$summary" == 'shm_stage_test: OK' ]] || fail "$name: completion summary missing"
+        ran=true
+    else
+        pattern="^$name: (0|[1-9][0-9]*) passed, (0|[1-9][0-9]*) failed(, (0|[1-9][0-9]*) skipped)?$"
+        [[ "$summary" =~ $pattern ]] || fail "$name: completion summary missing"
+        [[ "${BASH_REMATCH[2]}" == 0 ]] || fail "$name: failed checks in summary"
+        if [[ "${BASH_REMATCH[1]}" != 0 ]]; then
+            ran=true
+        else
+            [[ -n "${BASH_REMATCH[4]}" && "${BASH_REMATCH[4]}" != 0 ]] || fail "$name: no checks reported"
+            ran=false
+        fi
+    fi
+    if "$ran"; then
+        ok "$name"
+    else
+        skip "$name: no checks executed"
+    fi
+    while IFS= read -r line; do
+        skip "$name: ${line#SKIP: }"
+    done < <(grep '^SKIP:' <<< "$out" || true)
+}
+
+# Optional integration producers have different completion markers. A final
+# prerequisite SKIP means nothing ran; skipped optional legs may precede success.
+run_or_skip() {
+    local name=$1 out summary expected line
+    shift
+    out=$("$@" 2>&1) || {
+        printf '%s\n' "$out"
+        fail "$name"
+    }
+    printf '%s\n' "$out"
+    [[ -n "$out" ]] || fail "$name: empty output"
+    summary=${out##*$'\n'}
+    case "$name" in
+        shm_thp_advise_test) expected='shm_thp_advise_test: OK (staging and attached segment VmFlags have hg at both ends)' ;;
+        shm_round_trip_test | shm_meth_test) expected='OK' ;;
+        shm_compact_occ_test | shm_compact_occ_hugepage_test | shm_hugepage_warn_test) expected="PASS: $name" ;;
+        libsais_chr22_diff_test) expected='OK: libsais_chr22_diff (all 5 artifacts match baseline)' ;;
+        libsais_hg38_slice_diff_test) expected='OK: libsais_hg38_slice_diff (10 Mbp slice all 5 artifacts match baseline)' ;;
+        meth_sidecar_enrich_test) expected='PASS: --meth carries original-reference @SQ identity tags (SN+LN matched) and @CO provenance' ;;
+        *) fail "$name: unknown completion protocol" ;;
+    esac
+    if [[ "$summary" == "$expected" ]]; then
+        ok "$name"
+    elif [[ "$summary" == 'SKIP: '?* ]]; then
+        : # The namespaced reasons below are the wrapper verdict for a pure skip.
+    elif [[ "$name" == meth_sidecar_enrich_test && "$summary" == 'PASS: (skipped, no samtools)' ]] \
+        && grep -q '^SKIP: .' <<< "$out"; then
+        : # This producer explicitly marks its all-skipped path with PASS.
+    else
+        fail "$name: completion summary missing"
+    fi
+    while IFS= read -r line; do
+        skip "$name: ${line#SKIP: }"
+    done < <(grep '^SKIP:' <<< "$out" || true)
+}
 
 [[ -x "$BWAMEM3" ]] || fail "bwa-mem3 not built at $BWAMEM3 (run 'make' or 'make arm64' first)"
 
@@ -40,7 +111,7 @@ fi
 
 # Build any test binaries that live outside test/Makefile (MAKE_ARGS: see the header).
 read -r -a make_args <<< "${MAKE_ARGS:-}"
-(cd "$ROOT" && make -j4 ${make_args[@]+"${make_args[@]}"} shm_section_find_test shm_pack_round_trip_test shm_lock_destroy_test shm_stage_test shm_thp_advise_test fmi_seed_api_guards_test) > /dev/null \
+(cd "$ROOT" && make -j4 ${make_args[@]+"${make_args[@]}"} shm_section_find_test shm_pack_round_trip_test shm_lock_destroy_test shm_stage_test shm_seed_jump_test shm_span_alloc_test shm_fallback_layout_test shm_thp_advise_test fmi_seed_api_guards_test) > /dev/null \
     || fail "top-level make of the shm/fmi test binaries failed (MAKE_ARGS='${MAKE_ARGS:-}')"
 
 # synthetic_1mb.fa is checked in alongside its committed baselines so the
@@ -135,8 +206,7 @@ ok "meth_rg_header_test"
 # identity tags (M5/UR/AS/SP) from that reference's .hdr/.dict sidecar
 # (matched by SN) and forward its @CO/@PG/@RG provenance, while never
 # consulting the c2t index's own sidecar.
-"$HERE/meth_sidecar_enrich_test.sh" "$BWAMEM3" "$FIXTURES" || fail "meth_sidecar_enrich_test failed"
-ok "meth_sidecar_enrich_test"
+run_or_skip meth_sidecar_enrich_test "$HERE/meth_sidecar_enrich_test.sh" "$BWAMEM3" "$FIXTURES"
 
 # --- sidecar_id_collision_test --------------------------------------------
 # A user @RG/@PG (-R/-H) must replace the index sidecar's record of the same
@@ -637,12 +707,10 @@ ok "libsais_index_diff_test"
 ok "libsais_determinism_test"
 
 # --- libsais chr22 byte-diff (skips if scratch fixture absent) -------------
-(cd "$HERE" && ./libsais_chr22_diff_test.sh) || fail "libsais_chr22_diff_test"
-ok "libsais_chr22_diff_test"
+run_or_skip libsais_chr22_diff_test "$HERE/libsais_chr22_diff_test.sh"
 
 # --- libsais 10 Mbp hg38 slice byte-diff (skips if scratch fixture absent) -
-(cd "$HERE" && ./libsais_hg38_slice_diff_test.sh) || fail "libsais_hg38_slice_diff_test"
-ok "libsais_hg38_slice_diff_test"
+run_or_skip libsais_hg38_slice_diff_test "$HERE/libsais_hg38_slice_diff_test.sh"
 
 # --- libsais --max-memory peak-RSS budget test -----------------------------
 (cd "$HERE" && ./libsais_memory_budget_test.sh) || fail "libsais_memory_budget_test"
@@ -672,8 +740,23 @@ echo "OK:   shm_lock_destroy_test"
 
 # --- shm_stage_test (unit: short stager lock, interrupted/failed stage) ------
 echo "==> shm_stage_test"
-(cd "$ROOT" && ./shm_stage_test "$FIXTURES/phix.fa")
-echo "OK:   shm_stage_test"
+stage_test() { (cd "$ROOT" && env -u BWA3_BWTSEED_JUMP ./shm_stage_test "$FIXTURES/phix.fa"); }
+run_with_skips shm_stage_test stage_test
+
+# --- shm_seed_jump_test (unit: the staged seed jump table, private names) ----
+echo "==> shm_seed_jump_test"
+seed_jump_test() { (cd "$ROOT" && env -u BWA3_BWTSEED_JUMP ./shm_seed_jump_test "$FIXTURES/phix.fa"); }
+run_with_skips shm_seed_jump_test seed_jump_test
+
+# --- shm_span_alloc_test (wide compact staging allocation rollback) --------
+echo "==> shm_span_alloc_test"
+span_alloc_test() { (cd "$ROOT" && env -u BWA3_BWTSEED_JUMP ./shm_span_alloc_test "$FIXTURES/phix.fa"); }
+run_with_skips shm_span_alloc_test span_alloc_test
+
+# --- shm_fallback_layout_test (generated index, exact 4 KiB fallback) -------
+echo "==> shm_fallback_layout_test"
+fallback_layout_test() { (cd "$ROOT" && ./shm_fallback_layout_test); }
+run_with_skips shm_fallback_layout_test fallback_layout_test
 
 # --- fmi_seed_api_guards_test (unit: fmi_seed_sa_prefetch max_occ guard) -----
 echo "==> fmi_seed_api_guards_test"
@@ -685,25 +768,8 @@ echo "OK:   fmi_seed_api_guards_test"
 ok "shm_pack_round_trip_test"
 
 # --- host-registry shm tests ---------------------------------------------------
-# Each prints a `SKIP:` line and exits 0 when it cannot run here (off Linux, no
-# THP, or a registry holding another index); report that as a skip with its
-# reason rather than as OK.
-# run_or_skip <name> <cmd>...: run cmd, echo its output, then ok/skip/fail.
-run_or_skip() {
-    local name=$1 out reason
-    shift
-    out=$("$@" 2>&1) || {
-        printf '%s\n' "$out"
-        fail "$name"
-    }
-    printf '%s\n' "$out"
-    reason=$(grep '^SKIP:' <<< "$out" | tail -n 1 || true)
-    if [[ -n "$reason" ]]; then
-        skip "${reason#SKIP: }"
-    else
-        ok "$name"
-    fi
-}
+# Prerequisite skips remain skips. Successful runs may also skip optional legs;
+# report their completion and every skipped-leg reason separately.
 
 # THP advice on the attached segment; needs the phiX index built above.
 thp_advise() { (cd "$ROOT" && ./shm_thp_advise_test "$FIXTURES/phix.fa"); }

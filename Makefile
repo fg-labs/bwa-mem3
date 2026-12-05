@@ -543,7 +543,8 @@ STANDALONE_TESTS = kswv_nrow_zero_test kswv_freed_cell_test \
                    bandedswa_high_h0_zdrop_test bandedswa_negative_h0_test \
                    shm_section_find_test \
                    shm_pack_round_trip_test shm_lock_destroy_test \
-                   shm_stage_test shm_thp_advise_test \
+                   shm_stage_test shm_seed_jump_test shm_span_alloc_test shm_thp_advise_test \
+                   shm_fallback_layout_test \
                    kt_for_pool_test bns_zero_calloc_test meth_restore_order_test \
                    index_load_timing_test \
                    err_fgets_eof_test \
@@ -556,10 +557,10 @@ STANDALONE_TESTS = kswv_nrow_zero_test kswv_freed_cell_test \
                    pwrite_all_status_test x86_soa_pack_test
 STANDALONE_TEST_OBJS = $(STANDALONE_TESTS:%=test/%.o)
 
-# shm_pack_round_trip_test, shm_stage_test and shm_thp_advise_test are excluded
+# The shm pack/stage/seed/span-allocation/THP tests below are excluded
 # from `test:` because they need a phiX index: test/run_unit_tests.sh runs them
 # after test/shm_pack_round_trip_test.sh has built it.
-STANDALONE_TESTS_IN_TEST_TARGET = $(filter-out shm_pack_round_trip_test shm_stage_test shm_thp_advise_test,$(STANDALONE_TESTS))
+STANDALONE_TESTS_IN_TEST_TARGET = $(filter-out shm_pack_round_trip_test shm_stage_test shm_seed_jump_test shm_span_alloc_test shm_thp_advise_test,$(STANDALONE_TESTS))
 
 # Scalar extensions every AVX2 CPU has (Haswell 2013+, every Zen): BMI1/BMI2
 # (andn, shlx/shrx, bzhi, ...), LZCNT, MOVBE and POPCNT. The avx2 and avx512bw
@@ -1273,6 +1274,15 @@ shm_lock_destroy_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_lock_destr
 shm_stage_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_stage_test.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_stage_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
 
+shm_seed_jump_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_seed_jump_test.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_seed_jump_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
+shm_span_alloc_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_span_alloc_test.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_span_alloc_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
+shm_fallback_layout_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_fallback_layout_test.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_fallback_layout_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
 shm_thp_advise_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_thp_advise_test.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_thp_advise_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
 
@@ -1576,6 +1586,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	./test/regression/debug_macro_flag_lint_selftest.sh
 	./test/regression/debug_macro_flag_lint.sh
 	./test/regression/time_command_selftest.sh
+	bash ./test/run_unit_tests_selftest.sh
 	./test/regression/shell_lint_selftest.sh
 	./test/regression/shell_lint.sh
 	./test/regression/regression_coverage_lint_selftest.sh
@@ -1659,6 +1670,15 @@ test/shm_lock_destroy_test.o: test/shm_lock_destroy_test.cpp
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 test/shm_stage_test.o: test/shm_stage_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+
+test/shm_seed_jump_test.o: test/shm_seed_jump_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+
+test/shm_span_alloc_test.o: test/shm_span_alloc_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+
+test/shm_fallback_layout_test.o: test/shm_fallback_layout_test.cpp
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 test/shm_thp_advise_test.o: test/shm_thp_advise_test.cpp

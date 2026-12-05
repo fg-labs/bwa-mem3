@@ -336,6 +336,7 @@ int main(int argc, char *argv[]) {
         return 2;
     }
     const char *prefix = argv[1];
+    unsetenv("BWA3_BWTSEED_JUMP");   /* the seed jump table checks use the default depth */
     if (!check_alt_oracle(prefix) || !check_pack_alignment(prefix)) return 1;
 
     /* 1. Pack from disk. */
@@ -350,7 +351,7 @@ int main(int argc, char *argv[]) {
     std::memcpy(&hdr, buf, sizeof(hdr));
     CHECK_EQ(hdr.magic,      BWA_SHM_MAGIC);
     CHECK_EQ(hdr.version,    BWA_SHM_VERSION);
-    CHECK_EQ(hdr.n_sections, 10u);
+    CHECK_EQ(hdr.n_sections, 11u);   /* 10 + SEED_JUMP */
     CHECK_EQ(hdr.total_size, buf_len);
 
     /* 3. Independently load the same index from disk for comparison. */
@@ -471,11 +472,38 @@ int main(int argc, char *argv[]) {
     CHECK_EQ(std::memcmp(buf + off, ref.idx->pac, (size_t)sz), 0);
 
     /* REF_STRING (.0123) is NEVER staged: the section slot is present (so
-     * n_sections stays 10) but always zero length. `mem` pac-fetches the
+     * n_sections stays 11) but always zero length. `mem` pac-fetches the
      * original reference from `.pac` on demand, so the unpacked `.0123` is
      * neither staged nor required on disk. */
     section(BWA_SHM_SEC_REF_STRING, &off, &sz);
     CHECK_EQ(sz, 0ull);
+
+    /* SEED_JUMP: filled (tag set) after the header, at the default depth, and
+     * entry for entry the table a disk load builds. */
+    int ref_jd = 0;
+    bool ref_jshm = true;
+    const void *ref_jump = ref.seed_jump_table_for_test(&ref_jd, &ref_jshm);
+    CHECK(ref_jump != NULL);
+    CHECK(!ref_jshm);
+    CHECK_EQ(ref_jd, FMI_search::seed_jump_depth_wanted(ref.reference_seq_len));
+    const uint64_t jump_bytes = (uint64_t)FMI_search::seed_jump_shm_section_bytes(ref_jd)
+                              - sizeof(bwa_shm_seed_jump_meta_t);
+    auto check_jump = [&](const uint8_t *seg, const char *what) {
+        uint64_t joff = 0, jsz = 0;
+        CHECK_EQ(bwa_shm_section_find(seg, BWA_SHM_SEC_SEED_JUMP, &joff, &jsz), 0);
+        CHECK_EQ(jsz, (uint64_t)FMI_search::seed_jump_shm_section_bytes(ref_jd));
+        CHECK_EQ(joff % 64, 0ull);
+        bwa_shm_seed_jump_meta_t meta;
+        std::memcpy(&meta, seg + joff, sizeof meta);
+        CHECK_EQ(meta.tag, BWA_SHM_SEED_JUMP_TAG);
+        CHECK_EQ(meta.depth, (int64_t)ref_jd);
+        CHECK_EQ(meta.entry_bytes, (int64_t)16);
+        CHECK_EQ(meta.n_entries * 16, (int64_t)jump_bytes);
+        CHECK_EQ(meta.reference_seq_len, ref.reference_seq_len);
+        CHECK_EQ(std::memcmp(seg + joff + sizeof meta, ref_jump, (size_t)jump_bytes), 0);
+        std::printf("shm_pack_round_trip_test: %s seed jump table (depth %d) OK\n", what, ref_jd);
+    };
+    check_jump(buf, "default");
 
     /* The compact layout (`shm --compact-occ`): a segment whose header records
      * the compact checkpoint layout and whose FMI_CP_PLANES section is what a
@@ -510,7 +538,7 @@ int main(int argc, char *argv[]) {
         CHECK_EQ(chdr.magic,      BWA_SHM_MAGIC);
         CHECK_EQ(chdr.version,    BWA_SHM_VERSION);
         CHECK_EQ(chdr.cp_layout,  (uint16_t)BWA_SHM_CP_LAYOUT_COMPACT);
-        CHECK_EQ(chdr.n_sections, 12u);
+        CHECK_EQ(chdr.n_sections, 13u);   /* 12 + SEED_JUMP */
         CHECK_EQ(bwa_shm_segment_compact(cbuf), 1);
         uint64_t coff = 0, csz = 0;
         CHECK(bwa_shm_section_find(cbuf, BWA_SHM_SEC_FMI_CP_OCC, &coff, &csz) != 0);
@@ -543,6 +571,9 @@ int main(int argc, char *argv[]) {
         } else {
             CHECK(cref.cp_count_base_data() == NULL);
         }
+
+        /* The jump table's intervals do not depend on the checkpoint layout. */
+        check_jump(cbuf, "compact");
 
         /* Everything else is the default segment's. */
         const uint32_t same[] = { BWA_SHM_SEC_FMI_SCALARS, BWA_SHM_SEC_FMI_SA_MS, BWA_SHM_SEC_FMI_SA_LS,
@@ -694,6 +725,10 @@ int main(int argc, char *argv[]) {
 
     /* Cleanup. */
     std::free(buf);
+    const size_t ref_jump_bytes = (size_t)jump_bytes;
+    uint8_t *ref_jump_copy = (uint8_t *)std::malloc(ref_jump_bytes);
+    CHECK(ref_jump_copy != NULL);
+    std::memcpy(ref_jump_copy, ref_jump, ref_jump_bytes);
 
     /* Chunked loads and corrupt high parts, on a scratch copy of the index. phiX needs
      * 1 bit per sample, so its high parts are all zero: set every third one to 1 (in
@@ -917,6 +952,59 @@ int main(int argc, char *argv[]) {
     CHECK_EQ(map_len, (size_t)staged_st.st_size);
     CHECK(map_len >= attached_len);
     bwa_shm_detach(attached, map_len);
+
+    /* An attached load uses the staged seed jump table: at the default depth,
+     * at a shallower one (its first levels), and not when the section is
+     * unfilled (tag 0), where it builds the same table itself. */
+    /* A staged table is read in place only from a huge-page segment; on 4 KB
+     * pages (or where that cannot be told) it is copied into private memory. */
+    auto attached_jump = [&](const char *env_depth, int want_depth, bool from_section) {
+        if (env_depth) setenv("BWA3_BWTSEED_JUMP", env_depth, 1);
+        {
+            FMI_search att(prefix);
+            att.load_index();
+            CHECK(att.shm_attached_base() != NULL);
+            int d = 0, attach_pmd = -2;
+            bool from_shm = false, staged = false;
+            const void *t = att.seed_jump_table_for_test(&d, &from_shm, &staged, &attach_pmd);
+            CHECK(t != NULL);
+            CHECK_EQ(d, want_depth);
+            CHECK_EQ(staged, from_section);   /* taken from the section, not built */
+            const bool want_shm = from_section && attach_pmd == 1;
+            CHECK_EQ(from_shm, want_shm);
+            const size_t n = (size_t)(FMI_search::seed_jump_shm_section_bytes(d)
+                                      - (int64_t)sizeof(bwa_shm_seed_jump_meta_t));
+            CHECK_EQ(std::memcmp(t, ref_jump_copy, n), 0);
+        }
+        if (env_depth) unsetenv("BWA3_BWTSEED_JUMP");
+    };
+    attached_jump(NULL, ref_jd, true);
+    CHECK(ref_jd > 2);   /* a shallower depth exists (phiX: 5) */
+    const std::string shallower = std::to_string(ref_jd - 1);
+    attached_jump(shallower.c_str(), ref_jd - 1, true);
+    {
+        const int sfd = shm_open(segment, O_RDWR, 0);
+        CHECK(sfd >= 0);
+        size_t slen = 0, smap = 0;
+        uint8_t *seg = bwa_shm_attach(prefix, &slen, &smap);
+        CHECK(seg != NULL);
+        uint64_t joff = 0, jsz = 0;
+        CHECK_EQ(bwa_shm_section_find(seg, BWA_SHM_SEC_SEED_JUMP, &joff, &jsz), 0);
+        bwa_shm_detach(seg, smap);
+        uint8_t *rw = (uint8_t *)mmap(NULL, smap, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+        CHECK(rw != MAP_FAILED);
+        uint64_t tag = 0;
+        std::memcpy(&tag, rw + joff, sizeof tag);
+        CHECK_EQ(tag, BWA_SHM_SEED_JUMP_TAG);
+        std::memset(rw + joff, 0, sizeof tag);
+        attached_jump(NULL, ref_jd, false);
+        std::memcpy(rw + joff, &tag, sizeof tag);
+        CHECK_EQ(munmap(rw, smap), 0);
+        CHECK_EQ(close(sfd), 0);
+    }
+    attached_jump(NULL, ref_jd, true);
+    std::free(ref_jump_copy);
+    std::printf("shm_pack_round_trip_test: attached seed jump table OK\n");
     CHECK_EQ(bwa_shm_destroy(), 0);
     errno = 0;
     const int leftover_fd = shm_open(segment, O_RDONLY, 0);
