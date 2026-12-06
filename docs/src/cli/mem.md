@@ -1188,15 +1188,23 @@ extension driver **stages** the work and lets Pass 3 say which seeds it needs:
 
 - The first pass **holds back** each seed that lies on the diagonal of an earlier seed of the
   same chain (the pieces of one alignment split by mismatches, and the shorter re-seeded copies
-  inside a long seed): the earlier seed's extension nearly always covers it. Every other seed is
-  extended in the main batch, as without staging.
+  inside a long seed): the earlier seed's extension nearly always covers it. On a read longer
+  than 151 bp it holds back every seed but its chain's first, whatever the diagonal: a long
+  read's chain also carries seeds on nearby diagonals (pieces split by an indel), which the first
+  seed's extension usually covers too. Every other seed is extended in the main batch, as without
+  staging.
 - Pass 3 then runs unchanged over every seed. A held-back seed it purges before the read pauses
   (below) is never extended.
   When it is about to **keep** a held-back seed, or to enter its fallback scan (taken once a
   kept alignment has no bounds) with held-back seeds still ahead, it pauses the read there.
 - The paused reads' remaining held-back seeds, from the slot Pass 3 paused at on, whatever
-  Pass 3 will decide for them, are extended in **one second batch**, and Pass 3 resumes
-  each read where it paused; it may still purge some of those seeds.
+  Pass 3 will decide for them, are extended in a **second batch**, and Pass 3 resumes
+  each read where it paused; it may still purge some of those seeds. On aarch64 a read longer
+  than 151 bp takes up to three second batches (`BWA3_EXT_WAVES`): each but the last extends
+  only the seed the read paused on (a read paused for the fallback scan has all its held-back
+  seeds ahead extended at once), so the resumed Pass 3 often purges the next held-back seed
+  inside the alignment just made; the last extends the rest. One length,
+  `BWA3_EXT_WIDE_MINLEN`, sets both this and the wider hold-back above.
 
 The skip is **byte-identical** to the reference extension path on all read lengths, single-
 and paired-end, `--meth` included, by construction: the choice of seeds to hold back only moves

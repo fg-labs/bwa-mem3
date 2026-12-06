@@ -177,14 +177,14 @@ done
 [[ $n -ge 200 && $m -ge 100 ]] || fail "fixture too small (se=$n pe=$m)"
 
 # --- Runs. --------------------------------------------------------------------
-# The env arguments for a skip: staged (the default; BWA3_EXT_STAGED, BWA3_EXT_WAVES and
-# BWA3_P3_FORCE_FALLBACK unset, whatever the caller's environment holds) or two-wave
-# (BWA3_EXT_STAGED=0, the other two unset).
+# The env arguments for a skip: staged (the default; BWA3_EXT_STAGED, BWA3_EXT_WAVES,
+# BWA3_EXT_WIDE_MINLEN and BWA3_P3_FORCE_FALLBACK unset, whatever the caller's environment
+# holds) or two-wave (BWA3_EXT_STAGED=0, the other three unset).
 mode_env() { # mode_env <staged|twowave> -> env arguments, space-separated (no value may contain whitespace)
     if [[ $1 == staged ]]; then
-        echo -u BWA3_EXT_STAGED -u BWA3_EXT_WAVES -u BWA3_P3_FORCE_FALLBACK
+        echo -u BWA3_EXT_STAGED -u BWA3_EXT_WAVES -u BWA3_EXT_WIDE_MINLEN -u BWA3_P3_FORCE_FALLBACK
     else
-        echo -u BWA3_EXT_WAVES -u BWA3_P3_FORCE_FALLBACK BWA3_EXT_STAGED=0
+        echo -u BWA3_EXT_WAVES -u BWA3_EXT_WIDE_MINLEN -u BWA3_P3_FORCE_FALLBACK BWA3_EXT_STAGED=0
     fi
 }
 # run <mode> <tag> <input: se|pe> <threads> [flags...]  -> $W/<tag>.sam (no @PG), $W/<tag>.err
