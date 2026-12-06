@@ -148,6 +148,16 @@ struct rb_band { int32_t r0, r1, dlo, dhi, ub; };
  * RescueBandBatch::set_lazy): never a value kswv reports (-1 or a score >= minsc). te2 is -1. */
 enum { RB_SCORE2_PENDING = -2 };
 
+/* Whether lazy score2 may run at this insertion gap open (mem_pe_lazy_on, and RescueBandBatch::plan
+ * for its own scoring): the pending score2 is computed by ksw_align2's forward pass
+ * (mem_pe_lazy_s2_scalar, mem_pe_lazy_score2_one), which must give kswv's score, te, qe and score2.
+ * Its 8-bit kernel (and the 16-bit one) stops the lazy-F loop once no lane's carried F, less e_ins,
+ * beats H - (o_ins + e_ins); at o_ins 0 that holds with equality right after the carried F raised H,
+ * so the loop can stop before the F crosses into the next stripe and the kernel misses insertions
+ * across a stripe boundary (test_ksw_open0_lazy_f.cpp). kswv and the band kernels score them
+ * exactly. So o_ins 0 keeps score2 eager. */
+static inline bool rb_lazy_s2_ok(int o_ins) { return o_ins > 0; }
+
 /* The best ungapped local score of query q (len2) on diagonal d (target row j + d meets query
  * column j) of target t (len1): Kadane over +a per match and -max(b, 1) per mismatch, an N on
  * either side counting as a mismatch. Every such segment is an alignment scoring at least this under
@@ -220,7 +230,8 @@ public:
      * exceeds minsc runs round 1 at that floor and is final there: every alignment scoring >= S lies
      * in a component at the floor, so S / te / qe are exact, and score2 is reported as
      * RB_SCORE2_PENDING for the caller to compute where it reads it. Needs plan()'s t (the full
-     * window) and q (the oriented mate) and the symmetric scoring (not --meth). */
+     * window) and q (the oriented mate), the symmetric scoring (not --meth) and an insertion gap open
+     * above 0 (rb_lazy_s2_ok, checked in plan() against the batch's scoring). */
     void set_lazy(bool on) { lazy_ = on; }
     /* The scoring of this batch's pass-0 and pass-1 band jobs (valid()); set before plan() /
      * take_pass1() and kept across reset(). */

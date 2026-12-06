@@ -1638,7 +1638,7 @@ jobs:
       # pass-0 banding does (the script runs an AVX-512BW runner at the avx2
       # tier, whose cost gate bands), and only the ARM64 rows band a --meth
       # rescue parent, which the --meth "lazy off" check needs. Seconds of work.
-      - name: byte-identity lazy rescue score2 == eager (default, --alt-project, -u, --meth)
+      - name: byte-identity lazy rescue score2 == eager (default, --alt-project, -u, --meth, -O x,0)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           RESCUE_LAZY_REQUIRED=1 \

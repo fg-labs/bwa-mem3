@@ -1480,7 +1480,9 @@ static bool meth_batched_rescue_enabled()
          * which scores the rescued mate under its read#-derived bisulfite matrix
          * (one SW per rescue). Set BWAMEM3_METH_BATCHED_RESCUE=0 to force the
          * scalar ksw_align2 path (same single matrix; slower, used to A/B for
-         * parity). */
+         * parity, which holds at an insertion gap open above 0: at -O x,0
+         * ksw_align2 can miss an insertion that crosses a stripe, which kswv
+         * scores exactly; test_ksw_open0_lazy_f.cpp). */
         const char *e = getenv("BWAMEM3_METH_BATCHED_RESCUE");
         return !(e != NULL && strcmp(e, "0") == 0);
     }();
@@ -2606,7 +2608,7 @@ void mem_pe_lazy_post_begin(mem_pe_lazy_t *lz, const mem_opt_t *opt, mem_cache *
 bool mem_pe_lazy_on(const mem_opt_t *opt)
 {
     static const bool env = rescue_env_on("BWA3_RESCUE_LAZY");
-    return env && !opt->meth_mode && !(opt->alt_lift && mem_alt_trace_on());
+    return env && !opt->meth_mode && rb_lazy_s2_ok(opt->o_ins) && !(opt->alt_lift && mem_alt_trace_on());
 }
 
 mem_pe_lazy_t *mem_pe_lazy_begin(const mem_opt_t *opt)
@@ -2754,7 +2756,8 @@ static int mem_pe_lazy_s2_scalar(const mem_opt_t *opt, const SeqPair &sp, const 
  * A flush holds the pending reads of one round's redone pairs, usually a handful of jobs, and a
  * kswv lane group costs the same whether it holds one job or all its lanes (16 to 64). So a flush
  * below rescue_lazy_scalar_below() jobs runs each through ksw_align2's forward pass instead: the
- * scalar kernel kswv reproduces field for field (score, te, qe, score2, te2), at about one lane's
+ * scalar kernel kswv reproduces field for field (score, te, qe, score2, te2) at every scoring lazy
+ * score2 runs at (rb_lazy_s2_ok: an insertion gap open above 0), at about one lane's
  * share of a group's work per job. Without KSW_XSTART it runs no reverse pass and leaves the
  * staged bytes as they are. */
 static void mem_pe_lazy_score2(const mem_opt_t *opt, mem_cache *mmc, int tid, const kswr_t *aln,
@@ -3111,7 +3114,8 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
      * (sp.meth_hyp, set near the enqueue below). mem_sam_pe_batch then
      * partitions the enqueued pairs by OT/OB and scores each group with the
      * matching mat-aware kswv object, byte-identical to the per-hypothesis
-     * scalar ksw_align2. The legacy scalar path (gar[gcnt+r] = -1 →
+     * scalar ksw_align2 at an insertion gap open above 0 (at -O x,0 kswv is
+     * exact and ksw_align2 is not; test_ksw_open0_lazy_f.cpp). The legacy scalar path (gar[gcnt+r] = -1 →
      * mem_matesw_batch_post re-runs ksw_align2) is retained as the escape hatch
      * (BWAMEM3_METH_BATCHED_RESCUE=0). The OT/OB matrices mem_opt_fill_meth_mat
      * produces are always expressible on a freed-cell tier (a single cell freed
@@ -3227,7 +3231,8 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
              * mat-aware (Task 2/4): make_kswv(..., mat_ot/mat_ob) installs the
              * freed-cell override for the bisulfite OT/OB matrices, so
              * the batched score matches the scalar ksw_align2 score with the
-             * asymmetric matrix. The per-pair hypothesis tag (sp.meth_hyp,
+             * asymmetric matrix (at an insertion gap open above 0; at -O x,0
+             * ksw_align2 is not exact and kswv is). The per-pair hypothesis tag (sp.meth_hyp,
              * below) drives the OT/OB partition in mem_sam_pe_batch, which runs
              * getScores8/16 once per hypothesis group with the matching object.
              * The rescued mate is scored under its OWN read# chemistry

@@ -3,8 +3,8 @@
 #
 # Lazy rescue score2 (BWA3_RESCUE_LAZY, default on) must leave the output
 # byte-identical to computing score2 eagerly (BWA3_RESCUE_LAZY=0), and must be
-# off under --meth and under the --alt-project developer trace, the two modes
-# mem_pe_lazy_on excludes:
+# off under --meth, under the --alt-project developer trace and at an insertion
+# gap open of 0, the three cases mem_pe_lazy_on excludes:
 #
 #   default PE         -> lazy on where pass-0 banding runs; the stats must show
 #                         rescued regions inserted with score2 pending, or the
@@ -43,6 +43,16 @@
 #                         recomputes score2 with the run's scoring, not the
 #                         conversion matrix the parent was banded under, and
 #                         aborts on the mismatch
+#   -O 6,0 -E 1,6      -> lazy off: no pending score2, output identical to
+#                         BWA3_RESCUE_LAZY=0, with rescue parents pruned (an
+#                         insertion extend of 6 keeps pruning on; the check
+#                         counts only where some were, as lazy score2 would
+#                         plan those). The pending score2 is computed by
+#                         ksw_align2, which is not exact at an insertion gap
+#                         open of 0 (rb_lazy_s2_ok). The leg has its own pairs
+#                         (below), whose unseedable mates also carry short
+#                         insertions, so lazy score2 there would abort
+#                         ("ksw_align2 disagrees with the banded result")
 #
 # The lazy legs compute a pending score2 where the emit reads it (inline reads):
 # no pair may be redone. The legs that leave score2 pending (default PE, the
@@ -60,7 +70,8 @@
 # and a 2 kb ALT haplotype of one of its regions (<idxbase>.alt), concordant FR
 # pairs to seed the insert-size distribution, and rescue pairs whose mate is
 # made unseedable by spaced mismatches, some drawn from the ALT haplotype; the
-# --meth legs use the same pairs as directional bisulfite reads.
+# --meth legs use the same pairs as directional bisulfite reads, and the -O 6,0
+# leg its own pairs on the same reference, with insertions in the rescued mates.
 #
 # Pass-0 banding, which is what leaves score2 pending, runs where the build has
 # the SIMD band kernel (aarch64, and x86 with an avx2 or avx512bw floor) and the
@@ -182,6 +193,29 @@ def conv(recs, f, t):
     return ''.join(out)
 with open('m1.fq', 'w') as f: f.write(conv(r1, 'C', 'T'))
 with open('m2.fq', 'w') as f: f.write(conv(r2, 'G', 'A'))
+
+# The -O 6,0 leg's fixture, on ref.fa with its own generator (the other legs'
+# reads are unchanged): concordant pairs, and rescue pairs whose unseedable mate
+# also carries 1 to 4 extra bases at about 3% of positions. ksw_align2 misses
+# some of those insertions at an insertion gap open of 0, so lazy score2 there
+# would abort ("ksw_align2 disagrees with the banded result") or change csub.
+irnd = random.Random(20261206)
+def with_insertions(m):
+    out = []
+    for b in m:
+        out.append(b)
+        if irnd.random() < 0.03:
+            out.extend(irnd.choice('ACGT') for _ in range(irnd.randint(1, 4)))
+    return ''.join(out)
+r1, r2 = [], []
+for k in range(400):
+    p = irnd.randint(0, L - INS - 1)
+    pair('c%d' % k, ref[p:p+RL], ref[p+INS-RL:p+INS])
+for k in range(600):
+    p = irnd.randint(0, L - INS - 1)
+    pair('i%d' % k, ref[p:p+RL], with_insertions(unseedable(ref[p+INS-RL:p+INS])))
+with open('i1.fq', 'w') as f: f.write(''.join(r1))
+with open('i2.fq', 'w') as f: f.write(''.join(r2))
 
 # The -u leg's fixture. Each x pair's mate R differs from its true locus by 6
 # spaced mismatches (unseedable: only rescue finds it, score 71), and the rescue
@@ -316,6 +350,14 @@ banded() {
     echo "$v"
 }
 
+# pruned <err-file> -> b2 (rescue windows narrowed to a hull) from the [RESCUE_PRUNE] line
+pruned() {
+    local v
+    v="$(sed -n 's/^\[RESCUE_PRUNE\] .*[[:space:]]b2=\([0-9][0-9]*\).*/\1/p' "$1" | tail -n 1)"
+    [ -n "$v" ] || fail "$1: no b2 counter on the [RESCUE_PRUNE] line"
+    echo "$v"
+}
+
 # demoted <err-file> -> the --alt-project primary demoted-end count
 demoted() {
     local v
@@ -342,7 +384,7 @@ total_inline=0
 total_batched=0
 total_scalar=0
 for t in 1 4; do
-    for mode in plain alt altpri altdem alttrace altxb meth methband; do
+    for mode in plain alt altpri altdem alttrace altxb meth methband ins0; do
         LEG_ENV=()
         case "$mode" in
             plain) idx=ref.fa f1=r1.fq f2=r2.fq opts=() ;;
@@ -359,6 +401,7 @@ for t in 1 4; do
                 idx=mref.fa f1=m1.fq f2=m2.fq opts=(--meth)
                 LEG_ENV=(BWA3_RESCUE_BAND_METH=2 BWA3_RESCUE_BAND_COST=100000000)
                 ;;
+            ins0) idx=ref.fa f1=i1.fq f2=i2.fq opts=(-O "6,0" -E "1,6") ;;
         esac
         tag="$mode.t$t"
         run_leg "lazy.$tag" "$t" "$idx" "$f1" "$f2" - "${opts[@]+"${opts[@]}"}"
@@ -417,6 +460,19 @@ for t in 1 4; do
                     skip "--meth lazy-off check ($tag): no --meth rescue parent was banded"
                 else
                     echo "SKIP: --meth lazy-off check ($tag): floor=$floor bands no --meth rescue parent, so lazy_pending=0 holds regardless"
+                fi
+                ;;
+            ins0)
+                # Lazy score2 would plan the pruned (B2) 8-bit parents lazily, so
+                # the check counts only where this leg pruned some.
+                [ "$pl" -eq 0 ] || fail "lazy score2 ran at insertion gap open 0 ($tag: lazy_pending=$pl)"
+                np="$(pruned "lazy.$tag.err")"
+                if [ "$expect_lazy" -eq 0 ]; then
+                    skip "-O 6,0 -E 1,6 lazy-off check ($tag): floor=$floor bands no rescue parent"
+                elif [ "$np" -gt 0 ]; then
+                    echo "PASS: no score2 pending at -O 6,0 -E 1,6 with $np rescue parents pruned ($tag)"
+                else
+                    fail "no rescue parent was pruned at -O 6,0 -E 1,6 ($tag): the lazy-off check is vacuous"
                 fi
                 ;;
         esac
