@@ -875,9 +875,9 @@ static bool rescue_addc_enabled() { return rescue_env_on("BWA3_RESCUE_ADDC"); }
  * additive code (kswv512_u8; kswv_freed_add_code) instead of the xor lookup plus the freed-cell
  * compare and blend. Set to 1 or 0, it decides, on any host (another value is reported and the
  * host default kept); unset, the host default, on for
- * AMD only (bwa3_kswv_avx512_addc_host_default; clang 19.1.7, --meth pairs at -t 16, CPU: Zen 4
- * -2.3% on chr21 EM-seq and -2.9% on a 5M-pair EM-seq hg38 slice, Sapphire Rapids +2.3% and +0.9%;
- * see BWA3_RESCUE_ADDC512 in performance.md). The NEON and AVX2 u8 kernels read
+ * AMD Zen 4 and Zen 5 only (bwa3_kswv_avx512_addc_host_default; clang 19.1.7, --meth pairs at
+ * -t 16, CPU: Zen 4 -2.3% on chr21 EM-seq and -2.9% on a 5M-pair EM-seq hg38 slice, Sapphire
+ * Rapids +2.3% and +0.9%, Zen 5 neutral-or-better; see BWA3_RESCUE_ADDC512 in performance.md). The NEON and AVX2 u8 kernels read
  * BWA3_RESCUE_ADDC instead (rescue_addc_enabled). Read on every call, as
  * rescue_rowpair_avx2_enabled is, so a test can flip it; the choice and its source are logged
  * once at -v 3. */
@@ -894,7 +894,7 @@ static bool rescue_addc512_enabled()
                             "default (%s)\n", e, on ? "on" : "off");
         if (bwa_verbose >= 3)
             fprintf(stderr, "[M::kswv512_u8] AVX-512BW u8 --meth additive code: %s (%s)\n", on ? "on" : "off",
-                    pin >= 0 ? "BWA3_RESCUE_ADDC512" : "host default: on for AMD only");
+                    pin >= 0 ? "BWA3_RESCUE_ADDC512" : "host default: on for AMD Zen 4 and Zen 5 only");
     });
     return on;
 }
@@ -5093,7 +5093,7 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
              : KSWV512_U8_DISPATCH(true, true, false, false, false, false);
     /* AddC: one add and one lookup per cell instead of the xor lookup plus the
      * freed-cell compare and blend (see kswv_freed_add_code), where
-     * rescue_addc512_enabled says so: by default on AMD only. */
+     * rescue_addc512_enabled says so: by default on AMD Zen 4 and Zen 5 only. */
     if (has_freed && addc && rescue_addc512_enabled())
         return sgn ? KSWV512_U8_DISPATCH_FS(true, false, true, true)
              : fscan ? KSWV512_U8_DISPATCH_FS(true, false, true, false)

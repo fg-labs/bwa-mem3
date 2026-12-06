@@ -238,18 +238,21 @@ void bwa3_kswv_set_ref_len(int64_t l_pac);
  * (rescue_env_toggle, in kswv.cpp's rescue_rowpair_avx2_enabled). */
 int bwa3_kswv_avx2_rowpair_host_default(void);
 
-#if defined(__x86_64__) || defined(__i386__)
 /* ---- AVX-512BW u8 kswv --meth additive code host default ----------------------
  *
  * The AVX-512BW u8 rescue kernel's additive-code cell for --meth matrices
- * (BWA3_RESCUE_ADDC512; kswv_freed_add_code) is a measured win on AMD Zen 4 and a
- * loss on Intel Sapphire Rapids (figures with BWA3_RESCUE_ADDC512 in performance.md),
- * so it defaults on for AMD only. Output is
- * identical either way; only the time differs. NEON and AVX2 use it unless
+ * (BWA3_RESCUE_ADDC512; kswv_freed_add_code) is a measured win on AMD Zen 4,
+ * neutral-or-better on Zen 5 and a loss on Intel Sapphire Rapids (figures with
+ * BWA3_RESCUE_ADDC512 in performance.md), so it defaults on for Zen 4 and Zen 5
+ * only; every other model, measured or not, keeps the blend. Output is identical
+ * either way; only the time differs. NEON and AVX2 use it unless
  * BWA3_RESCUE_ADDC=0. */
 
-/* The host default: nonzero iff the vendor is AMD. Pure, so it is unit-testable. */
-int bwa3_kswv_avx512_addc_default(int is_amd);
+/* The host default: nonzero iff the identity is AMD Zen 4 (bwa3_cpu_is_amd_zen4)
+ * or Zen 5 (bwa3_cpu_is_amd_zen5). Pure, so it is unit-testable on every build. */
+int bwa3_kswv_avx512_addc_default(int is_amd, uint32_t family, uint32_t model);
+
+#if defined(__x86_64__) || defined(__i386__)
 
 /* The setting for one call: BWA3_RESCUE_ADDC512 when it is exactly "0" or "1",
  * else host_default (unset, empty, or any other value, which the caller reports:

@@ -659,7 +659,7 @@ if [ "$host_tier" = avx512bw ] && [ "$has_simd" = 1 ]; then
 fi
 
 # --- The AVX-512BW u8 additive --meth code (BWA3_RESCUE_ADDC512) ----------------------
-# Its default is per CPU (on for AMD, off for Intel), so the reference (ADDC512=0) and the default
+# Its default is per CPU (on for AMD Zen 4 and Zen 5, off elsewhere), so the reference (ADDC512=0) and the default
 # legs leave one setting unexercised end to end on any one host: run both, against the reference.
 if [ "$host_tier" = avx512bw ]; then
     for v in 0 1; do

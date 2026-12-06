@@ -582,7 +582,7 @@ TEST_CASE("kswv --meth u8: BWA3_RESCUE_ADDC off and on match scalar, with N and 
 }
 
 // The AVX-512BW u8 kernel takes the additive code only where BWA3_RESCUE_ADDC512
-// says so, by default on AMD only, so the --meth cases above run one of its two
+// says so, by default on AMD Zen 4 and Zen 5 only, so the --meth cases above run one of its two
 // bodies, depending on the host. Run both against scalar on any AVX-512BW host.
 TEST_CASE("kswv --meth u8 at AVX-512BW: BWA3_RESCUE_ADDC512 off and on match scalar"
           * doctest::test_suite("unit/kswv")) {

@@ -105,8 +105,8 @@
  * BWA3_RESCUE_ADDC512         auto  AVX-512BW u8 kswv: score a --meth matrix with the additive
  *                                   code (one add and one lookup per cell) instead of the xor
  *                                   lookup plus the freed-cell compare and blend; auto is on for
- *                                   AMD only, off on Intel (0 or 1 forces it; NEON and AVX2:
- *                                   BWA3_RESCUE_ADDC)
+ *                                   AMD Zen 4 and Zen 5 only, off elsewhere (0 forces the blend,
+ *                                   1 the additive code; NEON and AVX2: BWA3_RESCUE_ADDC)
  * BWA3_RESCUE_LAZYQE          1     NEON kswv two-row sweep: recover the query end after the row
  *                                   instead of inline
  * BWA3_RESCUE_SCORE2_BITS     1     u8 kswv score2/te2 scan: visit only each lane's rows at or above
