@@ -1,5 +1,7 @@
 // src/simd_dispatch.cpp
 #include "simd_dispatch.h"
+#include "bsw_small_narrow.h"
+#include "rescue_env.h"   /* bwa3_env_pin01_parse */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -526,7 +528,18 @@ std::unique_ptr<IBandedPairWiseSW> make_banded_pair_wise_sw(
     switch (g_tier) {
       case BWAMEM3_TIER_AVX512BW:
         raw = make_bsw_kernel_m_avx512bw(o_del, e_del, o_ins, e_ins, zdrop, end_bonus,
-                                         mat, w_match, w_mismatch, numThreads, m); break;
+                                         mat, w_match, w_mismatch, numThreads, m);
+        if (bwa3_bsw_small_narrow_enabled())
+            raw = new BswSmallNarrow(
+                raw,
+                [=](BswScratch scratch) {
+                    return make_bsw_kernel_m_scratch_avx2(o_del, e_del, o_ins, e_ins, zdrop,
+                                                          end_bonus, mat, w_match, w_mismatch,
+                                                          numThreads, m, scratch.base,
+                                                          scratch.bytes);
+                },
+                kBswNarrowMax8, kBswNarrowMax16);
+        break;
       case BWAMEM3_TIER_AVX2:
         raw = make_bsw_kernel_m_avx2(o_del, e_del, o_ins, e_ins, zdrop, end_bonus,
                                      mat, w_match, w_mismatch, numThreads, m); break;
@@ -926,4 +939,31 @@ extern "C" int bwa3_cpu_is_zen3(int is_amd, uint32_t family, uint32_t model)
 {
     if (!is_amd || family != 0x19u) return 0;
     return model <= 0x0fu || (model >= 0x20u && model <= 0x5fu);
+}
+
+extern "C" int bwa3_cpu_splits_512(int is_amd, uint32_t family)
+{
+    return is_amd && family == 0x19u;
+}
+
+extern "C" int bwa3_bsw_small_narrow_parse_env(const char *env)
+{
+    return bwa3_env_pin01_parse(env);
+}
+
+extern "C" int bwa3_bsw_small_narrow_enabled(void)
+{
+    static const int on = [] {
+        const char *env = getenv("BWA3_BSW_SMALL_NARROW");
+        const int pinned = bwa3_bsw_small_narrow_parse_env(env);
+        if (pinned >= 0) return pinned;
+        if (pinned == -2)
+            fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_BSW_SMALL_NARROW=%s (expected 0 or 1)\n",
+                    env);
+        int is_amd = 0;
+        uint32_t family = 0, model = 0;
+        bwa3_host_cpu_identity(&is_amd, &family, &model);
+        return bwa3_cpu_splits_512(is_amd, family);
+    }();
+    return on;
 }

@@ -7685,11 +7685,11 @@ static inline void ugp_record_right_outcome(const SeqPair *sp, int tid);
 static inline void ugp_record_left_outcome(const SeqPair *sp, int a_match, int tid);
 static inline void ugp_record_right_outcome(const SeqPair *sp, int tid);
 
-/* Lanes in one SIMD group of the kernel `tier`'s calls run on at the dispatched tier
- * (BWAMEM3_FORCE_TIER included), which the bucket carry rounds to: 64 / 32 / 16 8-bit lanes
- * on AVX-512BW / AVX2 / 128-bit (SSE4.1-AVX, NEON), half for 16-bit, 1 in a scalar build.
- * Must match SIMD_WIDTH8 of each kernel make_banded_pair_wise_sw dispatches to. The final
- * `: 1` (BSW_TIER_SCALAR) arm is unreachable: the rung only passes BSW_TIER_16 / _8. */
+/* Lanes in one SIMD group at the dispatched tier (BWAMEM3_FORCE_TIER included), which the bucket
+ * carry rounds to: 64 / 32 / 16 8-bit lanes on AVX-512BW / AVX2 / 128-bit, half for 16-bit, 1 in a
+ * scalar build. Under BswSmallNarrow (Zen 4) small calls run on AVX2, whose groups divide these, so
+ * the rounding only costs time there, never output. Must match SIMD_WIDTH8 of the tier's kernel.
+ * The final `: 1` (BSW_TIER_SCALAR) arm is unreachable: the rung only passes BSW_TIER_16 / _8. */
 static int bsw_rung_group_lanes(BswMethTier tier)
 {
 #if !HAVE_BSW_VECTOR_8_16
