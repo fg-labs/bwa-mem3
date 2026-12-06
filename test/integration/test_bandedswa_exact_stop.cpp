@@ -170,15 +170,17 @@ void fit_envelope(ExtPair &p, int step)
 /// wrapper and against the pair alone; in scoring k, `n_pcts[k % size]` percent of bases are N.
 /// Checks that no field the callers read differs (no field at all with the stop turned off), that
 /// most lanes stopped (none, with the stop off) and, with the stop on, that some clipped lanes came
-/// back with other gscore / gtle (arm 2 ran; 8-bit only).
+/// back with other gscore / gtle (arm 2 ran; 8-bit only). Adds to `*unset_moved` (if given) the clipped
+/// lanes that came back without a gscore the plain wrapper found: lanes arm 2 stopped before they had one.
 /// `width` 8 runs getScores8 (the tier's lane count), 16 runs getScores16 (half as many lanes) on
 /// pairs `scale` times longer, without the 8-bit envelope fit or the unsigned-domain check.
 void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt19937_64 &rng,
-                const std::vector<int> &n_pcts, const std::vector<int> &widths, int width = 8, int scale = 1)
+                const std::vector<int> &n_pcts, const std::vector<int> &widths, int width = 8, int scale = 1,
+                long *unset_out = nullptr)
 {
     const int lanes = width == 8 ? tier.lanes : tier.lanes / 2;
     uint64_t stops = 0, unsigned_batches = 0;
-    long checked = 0, clipped_moved = 0;
+    long checked = 0, clipped_moved = 0, unset_moved = 0;
     int bad = 0, outside = 0;
     bool relaxed = false;   // some call here can take arm 2
     bool wide_gaps = false;   // a scoring the AVX-512BW driver runs in its unsigned domain
@@ -228,6 +230,7 @@ void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt199
                     if (relax_k && bwa_tests::same_for_caller(got[q], ref[q], sc.pen_clip) &&
                         bwa_tests::same_for_caller(got[q], alone, sc.pen_clip) && at_stop(ref[q]) && at_stop(alone)) {
                         clipped_moved++;   // arm 2 left a clipped lane's gscore / gtle at the stop
+                        unset_moved += got[q].gscore == -1 && ref[q].gscore >= 0;   // stopped before any gscore
                         continue;
                     }
                     if (bad++ < 6)
@@ -240,7 +243,8 @@ void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt199
         }
     }
     MESSAGE(tier.name << " " << width << "-bit: checked=" << checked << " stopped lanes=" << stops
-                      << " clipped lanes with gscore / gtle moved=" << clipped_moved);
+                      << " clipped lanes with gscore / gtle moved=" << clipped_moved << " (stopped without a gscore="
+                      << unset_moved << ")");
     CHECK(outside == 0);   // every 8-bit pair is one production could send to the 8-bit kernels
     if (width == 8 && tier.name == "avx512bw" && wide_gaps)
         CHECK(unsigned_batches > 0);   // the stop ran in the unsigned domain too
@@ -251,6 +255,7 @@ void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt199
         CHECK(stops == 0);                       // turned off: no lane stops early
     if (relaxed)
         CHECK(clipped_moved > 0);   // arm 2 ran: some clipped lanes stopped with other gscore / gtle
+    if (unset_out != nullptr) *unset_out += unset_moved;
 }
 
 /// `sc` with one cell of its matrix (target base t, query base q; codes 0-4) set to v.
@@ -328,8 +333,13 @@ TEST_CASE("exact lane stop: N bases and non-default matrices leave every field t
     };
     /* Every matrix at both N rates and every band: the pairs that tell a bound taken from -A
      * alone from one taken from the whole matrix are rare, so this case keeps its full sweep. */
-    for (const Tier &tier : bsw_compacting_tiers("exact lane stop"))
-        for (int n_pct : {2, 10}) check_stop(tier, scs, rng, {n_pct}, {31, 50, 100});
+    for (const Tier &tier : bsw_compacting_tiers("exact lane stop")) {
+        long unset_moved = 0;
+        for (int n_pct : {2, 10}) check_stop(tier, scs, rng, {n_pct}, {31, 50, 100}, 8, 1, &unset_moved);
+        /* Arm 2 also stops lanes that have no gscore yet, which arm 1 never can: the AVX2 and
+         * AVX-512BW drivers' candidate masks must not limit it to lanes with one. */
+        if (bsw_exact_stop_enabled()) CHECK(unset_moved > 0);
+    }
 }
 
 TEST_CASE("exact lane stop: a lane stopped on its last row is not counted as an early stop"
