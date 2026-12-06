@@ -258,6 +258,29 @@ By default, `index --meth` builds a dual-purpose index that also supports ordina
 
 Minimal output is seven index files plus applicable metadata; it cannot serve ordinary alignment. Existing index artifacts require `--force` for safe replacement. Conversion is always fresh in unique scratch and removed on success or handled failure unless retained; abrupt termination such as SIGKILL can leave scratch behind. See [index options and lifecycle](../cli/index-cmd.md#--meth-only--omit-the-ordinary-fm-index).
 
+## ALT-aware mapping
+
+`mem --meth` supports ordinary ALT-aware mapping when the original-reference
+index prefix has a matching `.alt` sidecar that marks its ALT contigs. Including
+ALT sequences in the FASTA alone does not enable this handling. For an index at
+`PREFIX`, the sidecar is `PREFIX.alt`, not `PREFIX.meth.alt`. Methylation
+indexing preserves applicable source metadata at the original prefix; see the
+[index relocation rules](../cli/index-cmd.md#--meth--build-a-methylation-dual-index)
+and [rebuild/replacement rules](../cli/index-cmd.md#--force--replace-existing-index-artifacts)
+before moving or rebuilding an index.
+
+Primary selection compares primary-assembly hits separately from marked ALT
+hits. An ALT duplicate is not another primary-assembly competitor, but this
+does not guarantee a particular MAPQ: genuine ambiguity between primary loci
+and other MAPQ rules still apply.
+
+Ordinary ALT awareness does not lift ALT alignments onto the primary assembly
+or restrict output to primary contigs. Both
+[`--alt-project keep-alt` and `--alt-project primary`](../cli/mem.md#--alt-project-mode--let-alt-haplotypes-decide-placement)
+remain unsupported with `--meth`. To disable ordinary ALT-aware handling, use
+[`-j`](../cli/mem.md#-j--treat-alt-contigs-as-primary), which treats ALT contigs
+as primary under `--meth` too.
+
 ## Quick-start commands
 
 ```bash
