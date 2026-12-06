@@ -1698,15 +1698,21 @@ int mem_patch_reg(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
 
 /* The window pass's redundancy test for q (earlier in `re` order) and p (later),
  * shared by both window passes (mem_dedup_patch, sort_dedup_patch_impl) and
- * mem_dedup_only_insert1's check of them, so the copies cannot drift apart. */
+ * the mate-rescue settled-insert check (mem_rescue_settled_check), so the copies
+ * cannot drift apart. The span form serves the check's index entries. */
+static inline int dedup_redundant_span(const mem_opt_t *opt, int64_t q_rb, int64_t q_re, int q_qb, int q_qe,
+                                       int64_t p_rb, int64_t p_re, int p_qb, int p_qe)
+{
+    const int64_t or_ = q_re - p_rb;                                   // overlap length on the reference
+    const int64_t oq = q_qb < p_qb ? q_qe - p_qb : p_qe - q_qb;        // overlap length on the query
+    const int64_t mr = q_re - q_rb < p_re - p_rb ? q_re - q_rb : p_re - p_rb;   // min ref len
+    const int64_t mq = q_qe - q_qb < p_qe - p_qb ? q_qe - q_qb : p_qe - p_qb;   // min qry len
+    return mem_overlap_redundant(opt, or_, mr) && mem_overlap_redundant(opt, oq, mq);
+}
+
 static inline int dedup_redundant(const mem_opt_t *opt, const mem_alnreg_t *q, const mem_alnreg_t *p)
 {
-    int64_t or_, oq, mr, mq;
-    or_ = q->re - p->rb; // overlap length on the reference
-    oq = q->qb < p->qb? q->qe - p->qb : p->qe - q->qb; // overlap length on the query
-    mr = q->re - q->rb < p->re - p->rb? q->re - q->rb : p->re - p->rb; // min ref len in alignment
-    mq = q->qe - q->qb < p->qe - p->qb? q->qe - q->qb : p->qe - p->qb; // min qry len in alignment
-    return mem_overlap_redundant(opt, or_, mr) && mem_overlap_redundant(opt, oq, mq);
+    return dedup_redundant_span(opt, q->rb, q->re, q->qb, q->qe, p->rb, p->re, p->qb, p->qe);
 }
 
 #if MATE_SORT
@@ -1765,7 +1771,8 @@ int mem_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
  * unchanged. See mem_dedup_only_fixpoint for the argument. */
 static int sort_dedup_patch_impl(const mem_opt_t *opt, const bntseq_t *bns,
                                  const uint8_t *pac, uint8_t *query, int n,
-                                 mem_alnreg_t *a, const int8_t *mat, int *fixpoint_out)
+                                 mem_alnreg_t *a, const int8_t *mat, int *fixpoint_out,
+                                 int *rids_nest_out = NULL)
 {
     /* D3 (--meth, PR-4): `mat` is the per-read OT/OB matrix and `query` the
      * original read bases (the caller threads both under --meth); outside --meth
@@ -1778,6 +1785,10 @@ static int sort_dedup_patch_impl(const mem_opt_t *opt, const bntseq_t *bns,
     int m, i, j;
     /* n <= 1 returns without touching the array, so a repeat call does too. */
     if (fixpoint_out) *fixpoint_out = (bns == NULL);
+    /* `rids_nest_out`, if non-NULL, receives 1 when no record of the window pass's `re` order ends
+     * inside a later record (re in (rb, re]) of another rid: the condition the settled-list
+     * argument (mem_rescue_list_insert) needs, checked where each record's walk stops. */
+    if (rids_nest_out) *rids_nest_out = 1;
     if (n <= 1) return n;
 
     /* The default path reorders the 112-byte records by sorting a (key,index)
@@ -1824,8 +1835,10 @@ static int sort_dedup_patch_impl(const mem_opt_t *opt, const bntseq_t *bns,
     for (i = 1; i < n; ++i)
     {
         mem_alnreg_t *p = &a[i];
-        if (p->rid != a[i-1].rid || p->rb >= a[i-1].re + opt->max_chain_gap)
+        if (p->rid != a[i-1].rid || p->rb >= a[i-1].re + opt->max_chain_gap) {
+            if (rids_nest_out && p->rid != a[i-1].rid && a[i-1].re > p->rb) *rids_nest_out = 0;
             continue; // then no need to go into the loop below
+        }
 
         for (j = i - 1; j >= 0 && p->rid == a[j].rid && p->rb < a[j].re + opt->max_chain_gap; --j) {
             mem_alnreg_t *q = &a[j];
@@ -1850,6 +1863,8 @@ static int sort_dedup_patch_impl(const mem_opt_t *opt, const bntseq_t *bns,
                 q->qb = q->qe;
             }
         }
+        /* The walk stopped at a[j] (or, with p excluded, broke at a same-rid a[j]). */
+        if (rids_nest_out && j >= 0 && a[j].rid != p->rid && a[j].re > p->rb) *rids_nest_out = 0;
     }
     for (i = 0, m = 0; i < n; ++i) // exclude identical hits
         if (a[i].qe > a[i].qb) {
@@ -1931,140 +1946,248 @@ int mem_dedup_only_fixpoint(const mem_opt_t *opt, int n, mem_alnreg_t *a, int *f
     return sort_dedup_patch_impl(opt, NULL, NULL, NULL, n, a, NULL, fixpoint_out);
 }
 
-/* mem_dedup_only_insert1's per-record body for one Z record q: the checks the
- * proof needs, in its order, then (when q passes) the count of r and the rank
- * restamp. Returns 1 when q fails a check (the caller undoes and falls back).
- * Shared by the scans of a[0, pos) and a[pos + 1, n), so the two cannot drift.
- * The caller's undo on failure reverses the restamp below for the records
- * before the failing one, so it mirrors the `re > b.re` condition here. */
-static inline __attribute__((always_inline)) int
-insert1_visit(const mem_opt_t *opt, const mem_alnreg_t &b, mem_alnreg_t *q, int z_tie_free,
-              const mem_alnreg_t *&prev, int &r)
+/* ---- The mate-rescue list: settled inserts --------------------------------------------------
+ *
+ * Mate rescue adds hits to the mate's list one orientation at a time and, after each orientation
+ * that ran, the reference behaviour reruns the dedup-only pass (mem_sort_dedup_patch with bns ==
+ * NULL: sort by re, a window pass that can only exclude, sort by (score, rb, qb)). Most hits
+ * interact with nothing, and then the pass only places them. The steps below skip the pass where
+ * that is provable, and keep such hits appended at the list's tail until their order is read.
+ *
+ * Settled lists. Let L be the output of a dedup-only pass whose input had at least two records,
+ * run with 0 <= mask_level_redun < 1 and max_chain_gap >= 0, every record of which is clean
+ * (rid >= 0, re > rb; the compaction already leaves qe > qb), and in whose `re` order no record
+ * ends inside a later record (re in (rb, re]) of another rid: true of real regions, which lie on
+ * the contig their rid names, and checked by the pass where each record's walk stops
+ * (sort_dedup_patch_impl's rids_nest_out). Then no two records of L are redundant:
+ *  - a pair disjoint on the reference has an overlap or_ <= 0, which never passes the test
+ *    (mask_level_redun >= 0);
+ *  - in a pair that overlaps, every record whose re falls between theirs, the pair's earlier one
+ *    included, ends inside the later one and so shares its rid; and the later one's rb lies below
+ *    the earlier one's re, so within max_chain_gap. The pass that made L therefore walked from
+ *    the later record to the earlier, both alive, and tested them: had the test passed, one of
+ *    them would have been excluded. On a tied re the two may have been tested in the other order,
+ *    but then the reference overlap is at least the shorter span whichever comes first, which
+ *    passes (mask_level_redun < 1), and the query overlap differs between the orders only when qb
+ *    is tied too, where it is again at least the shorter span: the test reads the same both ways.
+ * A pass on L, in any order, thus excludes nothing; and two records equal on (score, rb, qb) share
+ * rb and qb, which makes them redundant, so the closing sort's key is a strict total order on L.
+ * The pass returns L as it is, n_comp = 1 included, restamping only dedup_re_rank. That is
+ * `settled`, which mem_dedup_only_fixpoint's own fixed-point proof (no tied re, no exclusion)
+ * also gives, under any options and records.
+ *
+ * Settled inserts. Add a clean hit b to such an L. If every record overlapping b on the reference
+ * shares b's rid and fails the redundancy test against b (the later re in the later role; on a
+ * tied re either order reads the same, as above), L + b again holds only clean records, no
+ * redundant pair and no record ending inside another of another rid, so the pass would return it
+ * sorted, b in its by-score slot, and the argument repeats for the next hit. Such a hit is appended with the n_comp = 1 the pass gives it, and no
+ * pass runs. mem_rescue_settle_order moves the appended hits into their slots with one merge when
+ * the order is next read: before a hit that needs the full pass is placed by score, so that pass
+ * sees exactly the array the reference gives it, and when the caller is done with the list. A hit
+ * the check refuses goes to the full pass, placed by score as before; the check ignores how far
+ * the window pass reaches, so it may refuse a hit the pass would only have placed.
+ *
+ * dedup_re_rank, the perf-only starting order of the next pass's re sort, is not restamped by an
+ * append: the old records keep distinct ranks in [1, n] and the hits stay unranked (0), a hint
+ * that sort validates and accepts. Every other byte matches the reference. */
+
+/* Whether a record with these spans and rid lets b be appended: disjoint from b on the reference,
+ * or on b's rid and not redundant with it. */
+static inline int settled_pair_ok(const mem_opt_t *opt, const mem_alnreg_t &b, int64_t rb, int64_t re,
+                                  int32_t rid, int qb, int qe)
 {
-    if (q->re == b.re) return 1;
-    const int lt = q->re < b.re;
-    if (q->rid == b.rid) {
-        const mem_alnreg_t *lo = lt ? q : &b, *hi = lt ? &b : q;
-        if (hi->rb < lo->re + opt->max_chain_gap && dedup_redundant(opt, lo, hi)) return 1;
-    }
-    if (q->score == b.score && q->rb == b.rb && q->qb == b.qb) return 1;
-    if (!z_tie_free) {
-        if (prev != NULL && prev->score == q->score && prev->rb == q->rb && prev->qb == q->qb) return 1;
-        prev = q;
-    }
-    if (lt) ++r;
-    else ++q->dedup_re_rank;
-    return 0;
+    if (rb >= b.re || re <= b.rb) return 1;
+    if (rid != b.rid) return 0;
+    return re <= b.re ? !dedup_redundant_span(opt, rb, re, qb, qe, b.rb, b.re, b.qb, b.qe)
+                      : !dedup_redundant_span(opt, b.rb, b.re, b.qb, b.qe, rb, re, qb, qe);
 }
 
-/* mem_dedup_only_fixpoint for the one-new-record case, in O(n) when provably
- * exact. Precondition: a[0, n) minus a[pos] is Z, the unmodified array (n - 1
- * records, order kept) returned by a mem_dedup_only_fixpoint call that reported
- * a fixed point, and a[pos] is one new record b. Returns what
- * mem_dedup_only_fixpoint(opt, n, a, fixpoint_out) would, byte for byte, and
- * sets *fixpoint_out the same way; when the fast path cannot prove its result it
- * runs exactly that call. `fast_out`, if non-NULL, gets 1 when the O(n) path
- * produced the result, 0 when the full call did (stats and tests).
- *
- * Why the fast path is exact. |Z| >= 2 (checked), so Z came from a full pass:
- * it is sorted by (score desc, rb, qb), every n_comp is 1, dedup_re_rank is
- * each record's 1-based position in the `re` order X of that pass, and that
- * pass had distinct `re` and excluded nothing. The full call on Z + b:
- *  - `re` sort: with b.re distinct from every Z.re (checked) all `re` are
- *    distinct, so the order is unique: X with b inserted after the r records
- *    with smaller `re`. No tie, so fixed-point condition 1 holds.
- *  - window pass (bns == NULL: only the redundancy branch can act). With no
- *    exclusion, p's scan visits the contiguous run before it with p's rid and
- *    p.rb < a[j].re + max_chain_gap (`re` falls going back, so the gap test
- *    stays false once false). Inserting b into X can only cut a Z record's run
- *    short (a rid change), never extend it, so every Z-Z pair it evaluates was
- *    evaluated by Z's own pass, and found non-redundant (else an exclusion). A
- *    pair with b is evaluated only if the two share a rid and the later (by
- *    `re`) has rb < the earlier's re + max_chain_gap; we check every such pair
- *    with the pass's own predicate (dedup_redundant) and require b.qe > b.qb (the
- *    compaction drops a record with qe <= qb). So nothing is excluded -- the
- *    first exclusion would need a redundant evaluated pair -- and condition 2
- *    holds: the result is a fixed point.
- *  - the pass leaves n_comp = 1 on every record and ranks = `re` positions:
- *    b's is r + 1, a Z record's old rank plus 1 if its re > b.re.
- *  - by-score sort: if no two records share (score, rb, qb) (Z checked by its
- *    adjacent pairs, or known tie-free, see below; b against every record) the
- *    sorted order is unique, so every sort path returns Z with b inserted at
- *    its (score, rb, qb) position.
- * Any failed check -> the full call. Covered by
- * test/unit/test_alnreg_sort_dedup.cpp against the full call.
- *
- *
- * `tie_free` (in/out, may be NULL): a fast insert's result has no two records
- * tied on (score, rb, qb) at all (Z had no adjacent tie and b ties no record),
- * so the next insert into that list cannot fail the adjacent-tie check on Z.
- * On input, *tie_free = 1 asserts that Z is exactly such a result -- the output
- * of this function with *tie_free set to 1, unmodified since apart from the one
- * new record -- and skips that check; the decision and result are the same.
- * On output, *tie_free is 1 exactly when this call took the fast path. */
-int mem_dedup_only_insert1(const mem_opt_t *opt, int n, mem_alnreg_t *a, int pos,
-                           int *tie_free, int *fixpoint_out, int *fast_out)
+namespace {
+struct SettledIxEntry { int64_t re, rb; int32_t rid, qb, qe; };
+static inline bool settled_ix_re_lt(const SettledIxEntry &x, const SettledIxEntry &y) { return x.re < y.re; }
+}  // namespace
+
+/* A settled list's spans by re, for the overlap query of mem_rescue_settled_check: the regions
+ * overlapping b are those with re > b.rb and rb < b.re, and rb >= re - max_len. It is not a
+ * rescue_rb_index (the sorted mate-rb copy): the key (re, not rb), the payload (the spans, rid
+ * and query span the redundancy test reads), the query (an overlap range bounded by max_len, not
+ * four orientation windows) and the update (a batched unsorted tail, since appends come between
+ * queries) all differ. One per thread (mem_rescue_settled_ix_tls): only one list state may hold it
+ * at a time (mem_rescue_dedup_state_t). */
+struct mem_rescue_settled_ix {
+    std::vector<SettledIxEntry> s;     /* sorted by re */
+    std::vector<SettledIxEntry> tail;  /* added since the last merge, unsorted */
+    int64_t max_len = 0;
+    int live = 0;
+    void drop() { live = 0; s.clear(); tail.clear(); max_len = 0; }
+    void add(const mem_alnreg_t &q) {
+        tail.push_back(SettledIxEntry{ q.re, q.rb, q.rid, q.qb, q.qe });
+        if (q.re - q.rb > max_len) max_len = q.re - q.rb;
+        if (tail.size() > 16) {
+            std::sort(tail.begin(), tail.end(), settled_ix_re_lt);
+            const size_t m = s.size();
+            s.insert(s.end(), tail.begin(), tail.end());
+            std::inplace_merge(s.begin(), s.begin() + (std::ptrdiff_t)m, s.end(), settled_ix_re_lt);
+            tail.clear();
+        }
+    }
+};
+
+mem_rescue_settled_ix *mem_rescue_settled_ix_tls(void)
 {
-    const int z_tie_free = tie_free != NULL && *tie_free;
-    if (tie_free) *tie_free = 0;
-    xassert(pos >= 0 && pos < n, "mem_dedup_only_insert1: pos out of range");
-    const mem_alnreg_t b = a[pos];
-    if (!(n - 1 >= 2 && b.qe > b.qb)) {
-        if (fast_out) *fast_out = 0;
-        return mem_dedup_only_fixpoint(opt, n, a, fixpoint_out);
-    }
-    /* One pass over Z, as a[0, pos) then a[pos + 1, n) (Z in order, b skipped
-     * without a per-record test): the checks, in the order and on the records
-     * the proof above needs, and on a record that passes them, the counting of r
-     * and the rank restamp (re > b.re); see insert1_visit. With z_tie_free, Z is
-     * known to hold no adjacent (score, rb, qb) tie, so that check cannot fail
-     * and is skipped. A failed check undoes the restamps made so far, so the
-     * full call sees exactly the input it would have. */
-    int r = 0;          /* records of Z with re < b.re */
-    int stop = -1;
-    const mem_alnreg_t *prev = NULL;   /* previous Z record in by-score order */
-    for (int i = 0; i < pos; ++i)
-        if (insert1_visit(opt, b, &a[i], z_tie_free, prev, r)) { stop = i; break; }
-    if (stop < 0)
-        for (int i = pos + 1; i < n; ++i)
-            if (insert1_visit(opt, b, &a[i], z_tie_free, prev, r)) { stop = i; break; }
-    if (stop >= 0) {
-        for (int i = 0; i < stop; ++i)
-            if (i != pos && a[i].re > b.re) --a[i].dedup_re_rank;
-        if (fast_out) *fast_out = 0;
-        return mem_dedup_only_fixpoint(opt, n, a, fixpoint_out);
-    }
-    if (fast_out) *fast_out = 1;
-    if (tie_free) *tie_free = 1;
-
-    /* b's by-score position k among Z: the first q with alnreg_slt(b, q), or
-     * n - 1 if none. Z is sorted under alnreg_slt (the precondition: it is a
-     * dedup's output, ordered by its by-score sort), and every check passed, so
-     * it has no (score, rb, qb) tie and is strictly ascending. alnreg_slt being
-     * a strict weak order, alnreg_slt(b, q) is then false and then true along
-     * Z, so the first true is the partition point found here by binary search.
-     * Position j among Z is a[j < pos ? j : j + 1]. */
-    int k_lo = 0, k_hi = n - 1;
-    while (k_lo < k_hi) {
-        const int mid = k_lo + ((k_hi - k_lo) >> 1);
-        const mem_alnreg_t &q = a[mid < pos ? mid : mid + 1];
-        if (alnreg_slt(b, q)) k_hi = mid;
-        else k_lo = mid + 1;
-    }
-    const int k = k_lo;
-
-    /* Removing b from pos and reinserting it at k among the others is the same
-     * array as moving b from pos to k in place: shift only the records between
-     * the two (the rescue push puts b next to its by-score slot, so few move). */
-    if (k < pos) memmove(&a[k + 1], &a[k], (size_t)(pos - k) * sizeof(*a));
-    else if (k > pos) memmove(&a[pos], &a[pos + 1], (size_t)(k - pos) * sizeof(*a));
-    a[k] = b;
-    a[k].n_comp = 1;
-    a[k].dedup_re_rank = r + 1;
-    if (fixpoint_out) *fixpoint_out = 1;
-    return n;
+    static thread_local mem_rescue_settled_ix ix;
+    return &ix;
 }
 
+void mem_rescue_settled_ix_build(mem_rescue_settled_ix *ix, int n, const mem_alnreg_t *a)
+{
+    /* Every state that held the index dropped it (live = 0), so a live one belongs to another
+     * state still between its build and drop, whose checks would read this list's spans. */
+    xassert(!ix->live, "mem_rescue_list_insert: another mate list's state still holds this thread's "
+                       "settled-list index (finish one list before starting the next)");
+    ix->drop();
+    ix->s.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const mem_alnreg_t &q = a[i];
+        ix->s.push_back(SettledIxEntry{ q.re, q.rb, q.rid, q.qb, q.qe });
+        if (q.re - q.rb > ix->max_len) ix->max_len = q.re - q.rb;
+    }
+    std::sort(ix->s.begin(), ix->s.end(), settled_ix_re_lt);
+    ix->live = 1;
+}
+
+/* Whether the full dedup-only pass on a[0, n) plus b would exclude nothing, when a[0, n) holds no
+ * redundant pair and only clean records (rid >= 0, re > rb, qe > qb): b is clean, and every record
+ * overlapping it on the reference shares its rid and is not redundant with it. `ix`, if non-NULL
+ * and built, answers the overlap query instead of a scan. Only mem_rescue_list_insert calls it (as
+ * it does the two above), so none of the three is in bwamem.h. */
+int mem_rescue_settled_check(const mem_opt_t *opt, int n, const mem_alnreg_t *a, const mem_alnreg_t *b,
+                             const mem_rescue_settled_ix *ix)
+{
+    if (n < 1 || b->rid < 0 || b->re <= b->rb || b->qe <= b->qb) return 0;
+    if (ix == NULL || !ix->live) {
+        for (int i = 0; i < n; ++i)
+            if (!settled_pair_ok(opt, *b, a[i].rb, a[i].re, a[i].rid, a[i].qb, a[i].qe)) return 0;
+        return 1;
+    }
+    const std::vector<SettledIxEntry> &s = ix->s;
+    size_t i = (size_t)(std::upper_bound(s.begin(), s.end(), SettledIxEntry{ b->rb, 0, 0, 0, 0 },
+                                         settled_ix_re_lt) - s.begin());
+    for (; i < s.size() && s[i].re - ix->max_len < b->re; ++i)
+        if (!settled_pair_ok(opt, *b, s[i].rb, s[i].re, s[i].rid, s[i].qb, s[i].qe)) return 0;
+    for (const SettledIxEntry &e : ix->tail)
+        if (!settled_pair_ok(opt, *b, e.rb, e.re, e.rid, e.qb, e.qe)) return 0;
+    return 1;
+}
+
+void mem_rescue_settle_order(int n, mem_alnreg_t *a, int pending)
+{
+    if (pending <= 0) return;
+    xassert(pending <= n, "mem_rescue_settle_order: more pending records than records");
+    static thread_local std::vector<mem_alnreg_t> hits;
+    const int m = n - pending;
+    hits.assign(a + m, a + n);
+    std::sort(hits.begin(), hits.end(),
+              [](const mem_alnreg_t &x, const mem_alnreg_t &y) { return mem_alnreg_score_lt(&x, &y); });
+    /* Backward merge: each hit goes after every record that sorts before it. Written out rather
+     * than std::inplace_merge, which allocates a temporary buffer per call; the hits' own copy is
+     * the thread-local `hits`, whose capacity is kept. */
+    int i = m - 1, k = n - 1;
+    for (int j = pending - 1; j >= 0; --j) {
+        const mem_alnreg_t &h = hits[(size_t)j];
+        while (i >= 0 && mem_alnreg_score_lt(&h, &a[i])) a[k--] = a[i--];
+        a[k--] = h;
+    }
+}
+
+/* mem_rescue_insert_pos on a list whose scores do not increase (a dedup's by-score output), by
+ * binary search: the same first index with a strictly lower score. */
+static inline int mem_rescue_insert_pos_sorted(const mem_alnreg_t *a, int n, int score)
+{
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        if (a[mid].score < score) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo;
+}
+
+/* Whether these options admit the settled-list argument above. */
+static inline int rescue_settled_opts_ok(const mem_opt_t *opt)
+{
+    return opt->mask_level_redun >= 0.0f && opt->mask_level_redun < 1.0f && opt->max_chain_gap >= 0;
+}
+
+int mem_rescue_list_insert(const mem_opt_t *opt, mem_alnreg_v *ma, const mem_alnreg_t *b,
+                           mem_rescue_dedup_state_t *ds, int index_min_regs)
+{
+    int ret = 0;
+    if (ds && ds->ins_ok) {
+        ret = 1;
+        if (ds->ix == NULL && ds->n_check >= 1 && index_min_regs >= 0 && ma->n >= (size_t)index_min_regs) {
+            ds->ix = mem_rescue_settled_ix_tls();
+            mem_rescue_settled_ix_build(ds->ix, (int)ma->n, ma->a);
+        }
+        ++ds->n_check;
+        if (mem_rescue_settled_check(opt, (int)ma->n, ma->a, b, ds->ix)) {
+            kv_push(mem_alnreg_t, *ma, *b);
+            ma->a[ma->n - 1].n_comp = 1;
+            if (ds->ix) ds->ix->add(*b);
+            ++ds->pending;
+            return 2;
+        }
+    }
+    /* Placed for a full pass: on the array the reference has here, the pending hits in place. */
+    if (ds && ds->pending) {
+        mem_rescue_settle_order((int)ma->n, ma->a, ds->pending);
+        ds->pending = 0;
+    }
+    /* A settled list is in by-score order, so its slot is a binary search away. */
+    const bool sorted = ds && ds->settled && !ds->dirty;
+    kv_push(mem_alnreg_t, *ma, *b);
+    int i = (int)ma->n - 1;
+    const int k = sorted ? mem_rescue_insert_pos_sorted(ma->a, i, b->score)
+                         : mem_rescue_insert_pos(ma->a, i, b->score);
+    if (i > k) { memmove(&ma->a[k + 1], &ma->a[k], (size_t)(i - k) * sizeof(*ma->a)); i = k; }
+    ma->a[i] = *b;
+    if (ds) {
+        ds->dirty = 1;
+        ds->ins_ok = 0;
+        if (ds->ix) { ds->ix->drop(); ds->ix = NULL; }
+    }
+    return ret;
+}
+
+int mem_rescue_list_dedup(const mem_opt_t *opt, mem_alnreg_v *ma, mem_rescue_dedup_state_t *ds)
+{
+    if (ds && ds->settled && !ds->dirty) return 0;
+    xassert(ds == NULL || ds->pending == 0, "mem_rescue_list_dedup: a full pass over unplaced hits");
+    const int n_in = (int)ma->n;
+    int fp = 0, nest = 0;
+    ma->n = (size_t)sort_dedup_patch_impl(opt, NULL, NULL, NULL, n_in, ma->a, NULL, &fp, &nest);
+    if (ds) {
+        int ok = n_in >= 2 && nest && rescue_settled_opts_ok(opt);
+        for (size_t i = 0; ok && i < ma->n; ++i)
+            if (ma->a[i].rid < 0 || ma->a[i].re <= ma->a[i].rb) ok = 0;
+        ds->ins_ok = ok;
+        ds->settled = ok || fp;
+        ds->dirty = 0;
+        ds->n_check = 0;
+        if (ds->ix) { ds->ix->drop(); ds->ix = NULL; }
+    }
+    return 1;
+}
+
+void mem_rescue_list_finish(mem_alnreg_v *ma, mem_rescue_dedup_state_t *ds)
+{
+    if (ds == NULL) return;
+    if (ds->pending) {
+        mem_rescue_settle_order((int)ma->n, ma->a, ds->pending);
+        ds->pending = 0;
+    }
+    if (ds->ix) { ds->ix->drop(); ds->ix = NULL; }
+}
 
 // return 1 if the seed is merged into the chain
 static int test_and_merge(const mem_opt_t *opt, int64_t l_pac, mem_chain_t *c,
@@ -4932,6 +5055,10 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
          * runs (see mem_prefetch_rescue_pac). */
         const int RESCUE_PF_DIST = 2;
         const int rescue_pf = !(w->opt->flag & MEM_F_NO_RESCUE);
+        /* Lazy rescue score2: _pre plans banded parents lazily only inside a lazy chunk. From
+         * mem_pe_lazy_post_begin on, a pending score2 is computed where the emit reads it; only
+         * with BWA3_RESCUE_LAZY_INLINE=0 are those pairs redone by mem_pe_lazy_flush below. */
+        mem_pe_lazy_t *lazy = mem_pe_lazy_begin(w->opt);
         for (int i=start; i< end; i+=2)
         {
             if (rescue_pf && i + 2 * RESCUE_PF_DIST < end)
@@ -4965,6 +5092,7 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
         gcnt = 0;
         pos = start >> 1;
         kswr_t *myaln = aln;
+        if (lazy) mem_pe_lazy_post_begin(lazy, w->opt, &w->mmc, tid, aln, pcnt);
         for (int i=start; i< end; i+=2)
         {
             /* Look-ahead: prefetch the next pair's two emit windows (both mates)
@@ -4990,12 +5118,16 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
                                   &w->mmc,
                                   gcnt,
                                   tid,
-                                  w->alt_oa ? &w->alt_oa[i] : NULL);
+                                  w->alt_oa ? &w->alt_oa[i] : NULL,
+                                  lazy);
 
             free(w->regs[i].a);
             free(w->regs[i+1].a);
         }
         //tprof[SAM3][tid] += __rdtsc() - tim;
+        if (lazy)
+            mem_pe_lazy_flush(lazy, w->opt, mem_aln_bns(w), mem_aln_pac(w), w->pes, &w->mmc, tid,
+                              aln, pcnt, maxRefLen, maxQerLen);
         _mm_free(aln);  // kswr_t
     }
     else
@@ -5594,7 +5726,7 @@ int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a)
 {
     int mapq, l, sub = a->sub? a->sub : opt->min_seed_len * opt->a;
     double identity;
-    sub = a->csub > sub? a->csub : sub;
+    { const int cs = mem_csub(a); sub = cs > sub? cs : sub; }
     if (sub >= a->score) return 0;
     l = a->qe - a->qb > a->re - a->rb? a->qe - a->qb : a->re - a->rb;
     identity = 1. - (double)((int64_t)l * opt->a - a->score) / (opt->a + opt->b) / l;
@@ -5659,7 +5791,7 @@ static int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
     const int64_t pos = anchor->pos + bns->anns[p->rid].offset;
     return anchor->is_rev == (uint32_t)is_rev && pos >= start && pos < start + (p->re - p->rb) &&
            anchor->flag == flag && anchor->mapq == (uint32_t)mapq &&
-           anchor->score == p->score && anchor->sub == (p->sub > p->csub ? p->sub : p->csub) &&
+           anchor->score == p->score && anchor->sub == std::max(p->sub, mem_csub(p)) &&
            anchor->is_alt == (uint32_t)p->is_alt && anchor->alt_sc == p->alt_sc &&
            anchor->alt_source_rid_plus1 == (opt->alt_lift && p->alt_bw ? p->alt_source_rid + 1 : 0) &&
            anchor->meth_hypothesis == p->meth_hypothesis;
@@ -5670,10 +5802,20 @@ static int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
  * ends demoted counts 2. Summed over all worker threads; the count does not
  * depend on the thread count or batch layout. */
 static std::atomic<long> g_alt_primary_demoted{0};
+static thread_local long t_alt_primary_demoted = 0;
 
 long mem_alt_primary_demoted(void)
 {
     return g_alt_primary_demoted.load(std::memory_order_relaxed);
+}
+
+long mem_alt_primary_demoted_thread(void) { return t_alt_primary_demoted; }
+
+void mem_alt_primary_demoted_unmark(long n)
+{
+    if (n == 0) return;
+    t_alt_primary_demoted -= n;
+    g_alt_primary_demoted.fetch_sub(n, std::memory_order_relaxed);
 }
 
 void mem_alt_primary_demoted_reset(void)
@@ -5767,7 +5909,12 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
         q = kv_pushp(mem_aln_t, aa);
 
         if (anchor && k == anchor_k) {
-            if (!mem_aln_is_conversion_of(opt, bns, anchor, p))
+            /* Quiet: a pending csub read here is not one the emit makes (the anchor's own
+             * conversion already noted it), so it must not add to the lazy redo set. */
+            g_mem_csub_quiet++;
+            const int conv_ok = mem_aln_is_conversion_of(opt, bns, anchor, p);
+            g_mem_csub_quiet--;
+            if (!conv_ok)
                 err_fatal(__func__, "the anchor (rid %d, pos %ld, %s strand, score %d) is not "
                           "the conversion of region %d (rid %d, rb %ld, re %ld, score %d) of read \"%s\"",
                           anchor->rid, (long)anchor->pos, anchor->is_rev ? "reverse" : "forward",
@@ -5775,6 +5922,9 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
             *q = *anchor;
             borrowed = aa.n - 1;
         } else {
+            /* A secondary (-a) is printed with MAPQ 0 and no XS (its sub is reset below), so its
+             * conversion's csub read is quiet: a pending score2 is neither computed nor noted. */
+            const mem_csub_quiet_scope secondary_quiet(p->secondary >= 0);
             *q = mem_reg2aln(opt, bns, pac, s->l_seq, s->seq, p, s->meth_orig_seq);
         }
         assert(q->rid >= 0); // this should not happen with the new code
@@ -5819,6 +5969,7 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
             mem_aln_oa_string(opt, bns, pac, s, alt_oa, &oa);
             t.OA = oa.s;
             g_alt_primary_demoted.fetch_add(1, std::memory_order_relaxed);
+            t_alt_primary_demoted++;
         }
         mem_aln2sam(opt, bns, &str, s, 1, &t, 0, m);
         free(oa.s);
@@ -6395,7 +6546,7 @@ mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *
     assert(a.rid == bns_pos2rid(bns, pos));
 #endif
     a.pos = pos - bns->anns[a.rid].offset;
-    a.score = ar->score; a.sub = ar->sub > ar->csub? ar->sub : ar->csub;
+    a.score = ar->score; { const int cs = mem_csub(ar); a.sub = ar->sub > cs? ar->sub : cs; }
     a.is_alt = ar->is_alt; a.alt_sc = ar->alt_sc;
     if (opt->alt_lift && ar->alt_bw) a.alt_source_rid_plus1 = ar->alt_source_rid + 1;
     return a;

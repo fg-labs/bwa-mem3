@@ -40,8 +40,8 @@
  * BWA3_RESCUE_PRUNE_STATS     0     1 prints the RESCUE_PRUNE and RESCUE_BAND counters and stage
  *                                   times at exit (counted per thread: no shared-counter
  *                                   contention in an instrumented run)
- * BWA3_RESCUE_DEDUP_SKIP      1     skip a post-rescue dedup proven to be a no-op, and add a
- *                                   single new region in one pass where that is provably exact
+ * BWA3_RESCUE_DEDUP_SKIP      1     skip a post-rescue dedup proven to be a no-op, and append a
+ *                                   new region without one where that is provably exact
  * BWA3_RESCUE_SKIP_REUSE      1     reuse a rescue skip set instead of scanning the mate list: the
  *                                   set the pre step recorded, after the kernels while the list is
  *                                   unchanged, and binary searches of a sorted list many anchors
@@ -51,6 +51,10 @@
  *                                   up to date across the calls (16 or more anchors left, 64 or
  *                                   more mate regions) instead of scanning the list; needs
  *                                   BWA3_RESCUE_SKIP_REUSE=1
+ * BWA3_RESCUE_REG_INDEX       1     mem_rescue_list_insert's settled-list overlap check: from the
+ *                                   second check on a list of 32 or more regions, answer it from
+ *                                   an index of the list sorted by re instead of scanning the list
+ *                                   (0: always scan)
  * BWA3_RESCUE_REPEAT          1     a rescue job repeating one of the last eight filtered jobs byte
  *                                   for byte reads that job's result instead of being enqueued again
  * BWA3_RESCUE_FSCAN           1     the 11-op kswv rescue cell in every SIMD body; 0 also selects
@@ -76,6 +80,12 @@
  *                                   32-lane band kernel, 100 on aarch64 (NEON), else 85
  * BWA3_RESCUE_BAND_R2         1     run round 2 banded (0: kswv on the hull)
  * BWA3_RESCUE_BAND_TIGHT      8     threshold offset of the tight top band (0: off)
+ * BWA3_RESCUE_LAZY            1     lazy score2: band at the ungapped floor, score2 where emit reads it (0: off)
+ * BWA3_RESCUE_LAZY_INLINE     1     lazy score2: compute a pending score2 where emit first reads it (0:
+ *                                   snapshot the pair and redo it at the end of the chunk)
+ * BWA3_RESCUE_LAZY_SCALAR     8     lazy score2, redo path: a flush of fewer pending jobs than this
+ *                                   scores each with the scalar kernel instead of one kswv lane group
+ *                                   (0: always kswv)
  * BWA3_RESCUE_BAND_P1         2     pass-1 banding: 0 none, 1 banded parents only, 2 every
  *                                   eligible 8-bit job
  * BWA3_RESCUE_BAND_P1_COST    130   band a pass-1 job iff its per-row cells cost less than this %

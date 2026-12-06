@@ -407,3 +407,65 @@ TEST_CASE("mem_io reg2sam: --md none drops MD and --md short keeps it without --
     CHECK(none == expected);
     CHECK(none.find("\tNM:i:1\t") != std::string::npos);
 }
+
+namespace {
+
+size_t lazy_noted() {
+    size_t n = 0;
+    mem_pe_lazy_noted(&n);
+    return n;
+}
+
+// Drops what a case noted, as the chunk's flush would.
+void clear_lazy_noted(const mem_opt_t *opt) {
+    if (!mem_pe_lazy_on(opt)) return;
+    mem_pe_lazy_t *lz = mem_pe_lazy_begin(opt);
+    mem_pe_lazy_flush(lz, opt, NULL, NULL, NULL, NULL, 0, NULL, 0, 0, 0);
+}
+
+}  // namespace
+
+TEST_CASE("mem_io reg2sam: a secondary's pending csub is not read where its sub is never output"
+          * doctest::test_suite("unit/mem_io")) {
+    // A pending csub (lazy rescue score2) read outside a quiet scope is noted, and with
+    // BWA3_RESCUE_LAZY_INLINE=0 a noted read redoes the whole pair. A secondary's sub is never
+    // output: -a prints it with MAPQ 0 and no XS, and an -u entry prints a secondary's MAPQ as 0
+    // and no sub. So neither may note a secondary's pending csub, and each record is the one a
+    // computed csub gives.
+    UseFixture use;
+    OptGuard g;
+    Read r("r1", fixture().read1);
+    const std::string head = "r1\t0\tc1\t101\t0\t60M\t*\t0\t0\t" + r.bases + "\t" + r.qual
+                             + "\tNM:i:0\tMD:Z:60\tAS:i:60\tXS:i:60";
+    std::vector<mem_alnreg_t> regs = read1_regions(g.opt);
+    regs[1].csub = MEM_CSUB_PENDING(3);
+    regs[2].csub = MEM_CSUB_PENDING(4);
+    clear_lazy_noted(g.opt);
+    const size_t n0 = lazy_noted();
+
+    SUBCASE("-a") {
+        g.opt->flag |= MEM_F_ALL;
+        CHECK(emit(g.opt, r, regs)
+              == head + "\n"
+                 + "r1\t256\tc2\t201\t0\t60M\t*\t0\t0\t*\t*\tNM:i:1\tMD:Z:" + c2_md()
+                 + "\tAS:i:55\n"
+                 + "r1\t272\tc3\t51\t0\t60M\t*\t0\t0\t*\t*\tNM:i:0\tMD:Z:60\tAS:i:60\n");
+        CHECK(lazy_noted() == n0);
+    }
+    SUBCASE("-u") {
+        g.opt->flag |= MEM_F_XB;
+        std::string out = emit(g.opt, r, regs);
+        const size_t xb = out.find("\tXB:Z:");
+        if (xb != std::string::npos) out.replace(xb, 6, "\tXA:Z:");
+        CHECK(out == head + "\tXA:Z:c2,+201,60M,1,55,0;c3,-51,60M,0,60,0;\tHN:i:2\n");
+        CHECK(lazy_noted() == n0);
+    }
+    SUBCASE("a primary's pending csub is still read (the guard is not vacuous)") {
+        std::vector<mem_alnreg_t> pri = read1_regions(g.opt);
+        pri[0].csub = MEM_CSUB_PENDING(5);
+        g.opt->flag |= MEM_F_XB;
+        emit(g.opt, r, pri);
+        CHECK(lazy_noted() > n0);
+    }
+    clear_lazy_noted(g.opt);
+}

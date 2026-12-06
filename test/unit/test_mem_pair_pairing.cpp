@@ -42,6 +42,8 @@
 #include "bwamem.h"
 #include "bntseq.h"
 #include "wang_hash64.h"
+#include "run_in_child.h"
+#include "temp_dir.h"
 
 #include <algorithm>
 #include <cmath>
@@ -625,5 +627,38 @@ TEST_CASE("mem_pair_resolve_batch_post: --meth caps q_pe by both ends' second hi
         CHECK(regs[1][0].score == 100);
         CHECK(links(regs[0]) == std::vector<int>({-1, 0}));
         CHECK(links(regs[1]) == std::vector<int>({-1, 0}));
+    }
+}
+
+TEST_CASE("mem_pair_resolve_batch_post: refuses a pending rescue score2"
+          * doctest::test_suite("unit/pair")) {
+    // It has no lazy emit (mem_sam_pe_batch_post's snapshot and mem_pe_lazy_flush),
+    // so a region whose csub is still MEM_CSUB_PENDING would read as -1 in the
+    // pairing half's MAPQ and XS with nothing to redo the pair. It must abort
+    // instead; the same regions with a computed csub resolve as usual.
+    bwa_tests::TempDir dir{"resolve_pending"};
+    const std::string err = dir.file("err");
+    for (int pending = 0; pending <= 1; ++pending) {
+        CAPTURE(pending);
+        const int status = bwa_tests::run_in_child(
+            [pending] {
+                OptGuard g;
+                Bns B(1, 100000);
+                mem_pestat_t pes[4];
+                pes_i300(pes);
+                std::vector<mem_alnreg_t> regs[2];
+                regs[0].push_back(B.fwd(0, 1000, 100));
+                regs[1].push_back(B.rev(0, 1200, 100));
+                regs[1][0].csub = pending ? MEM_CSUB_PENDING(0) : -1;
+                (void)resolve(g.o, B, pes, regs, 1);
+            },
+            err.c_str());
+        if (pending) {
+            CHECK_FALSE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+            CHECK(dir.read("err").find("score2 is pending") != std::string::npos);
+        } else {
+            CHECK(WIFEXITED(status));
+            CHECK(WEXITSTATUS(status) == 0);
+        }
     }
 }

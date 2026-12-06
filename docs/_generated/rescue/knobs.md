@@ -8,9 +8,10 @@
 | `BWA3_RESCUE_PRUNE_KMAX` | `auto` | `src/bwamem_pair.cpp` | the longest K-mer the filter may use where the scoring admits it (5 to 8); auto is 8 on aarch64 and the x86 AVX2 / AVX-512BW builds, else 5; --meth included |
 | `BWA3_RESCUE_PRUNE_REL` | `1` | `src/bwamem_pair.cpp` | --meth genomic / neutral scoring, aarch64 (x86 --meth is not pruned): 1 filter TAPS under the exact relation (EM-seq and collapsed scoring match converted copies), 0 converted copies only (TAPS not pruned), 2 or more the relation for every genomic / neutral run |
 | `BWA3_RESCUE_PRUNE_STATS` | `0` | `src/bwamem_pair.cpp`, `src/rescue_band.cpp` | 1 prints the RESCUE_PRUNE and RESCUE_BAND counters and stage times at exit (counted per thread: no shared-counter contention in an instrumented run) |
-| `BWA3_RESCUE_DEDUP_SKIP` | `1` | `src/bwamem_pair.cpp` | skip a post-rescue dedup proven to be a no-op, and add a single new region in one pass where that is provably exact |
+| `BWA3_RESCUE_DEDUP_SKIP` | `1` | `src/bwamem_pair.cpp` | skip a post-rescue dedup proven to be a no-op, and append a new region without one where that is provably exact |
 | `BWA3_RESCUE_SKIP_REUSE` | `1` | `src/bwamem_pair.cpp` | reuse a rescue skip set instead of scanning the mate list: the set the pre step recorded, after the kernels while the list is unchanged, and binary searches of a sorted list many anchors rescue into |
 | `BWA3_RESCUE_POST_RB_INDEX` | `1` | `src/bwamem_pair.cpp` | once a rescue has changed the mate list, answer the later anchors' skip sets from a sorted copy of its rb values kept up to date across the calls (16 or more anchors left, 64 or more mate regions) instead of scanning the list; needs BWA3_RESCUE_SKIP_REUSE=1 |
+| `BWA3_RESCUE_REG_INDEX` | `1` | `src/bwamem_pair.cpp` | mem_rescue_list_insert's settled-list overlap check: from the second check on a list of 32 or more regions, answer it from an index of the list sorted by re instead of scanning the list (0: always scan) |
 | `BWA3_RESCUE_REPEAT` | `1` | `src/bwamem_pair.cpp` | a rescue job repeating one of the last eight filtered jobs byte for byte reads that job's result instead of being enqueued again |
 | `BWA3_RESCUE_FSCAN` | `1` | `src/kswv.cpp`, `src/rescue_band.cpp` | the 11-op kswv rescue cell in every SIMD body; 0 also selects the banded DP's original cell |
 | `BWA3_RESCUE_USQADD` | `1` | `src/kswv.cpp` | u8 kswv: one saturating add per cell instead of the biased add / subtract pair (NEON; the AVX2 and AVX-512BW FScan bodies do it in the signed H - 128 domain, at open-plus-extend sums up to 127) |
@@ -23,6 +24,9 @@
 | `BWA3_RESCUE_BAND_COST` | `auto` | `src/rescue_band.cpp` | band a pass-0 parent iff its band cells cost less than this % of the hull's; auto is 0 (no pass-0 banding) where kswv runs at the AVX-512BW tier, whose 64-lane hull undercuts the 32-lane band kernel, 100 on aarch64 (NEON), else 85 |
 | `BWA3_RESCUE_BAND_R2` | `1` | `src/rescue_band.cpp` | run round 2 banded (0: kswv on the hull) |
 | `BWA3_RESCUE_BAND_TIGHT` | `8` | `src/rescue_band.cpp` | threshold offset of the tight top band (0: off) |
+| `BWA3_RESCUE_LAZY` | `1` | `src/bwamem_pair.cpp` | lazy score2: band at the ungapped floor, score2 where emit reads it (0: off) |
+| `BWA3_RESCUE_LAZY_INLINE` | `1` | `src/bwamem_pair.cpp` | lazy score2: compute a pending score2 where emit first reads it (0: snapshot the pair and redo it at the end of the chunk) |
+| `BWA3_RESCUE_LAZY_SCALAR` | `8` | `src/bwamem_pair.cpp` | lazy score2, redo path: a flush of fewer pending jobs than this scores each with the scalar kernel instead of one kswv lane group (0: always kswv) |
 | `BWA3_RESCUE_BAND_P1` | `2` | `src/rescue_band.cpp` | pass-1 banding: 0 none, 1 banded parents only, 2 every eligible 8-bit job |
 | `BWA3_RESCUE_BAND_P1_COST` | `130` | `src/rescue_band.cpp` | band a pass-1 job iff its per-row cells cost less than this % of kswv's |
 | `BWA3_RESCUE_BAND_KERNEL` | `2` | `src/rescue_band.cpp` | banded-DP kernel while BWA3_RESCUE_FSCAN is on: 0 original cell, 1 fused cell, 2 fused cell on two rows per step |

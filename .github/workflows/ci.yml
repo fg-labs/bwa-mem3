@@ -457,7 +457,11 @@ jobs:
       # Runs first, for the same reason as the jobs above: an extraction that
       # has stopped extracting satisfies every check over what it extracted.
       - name: Rescue docs lint still detects drift
-        run: bash test/regression/rescue_docs_lint_selftest.sh
+        # The self-test reads no environment (README: source-only lints) and
+        # reports SKIP: without python3, so require python3 here instead.
+        run: |
+          command -v python3 > /dev/null || { echo "FAIL: python3 is not on PATH" >&2; exit 1; }
+          bash test/regression/rescue_docs_lint_selftest.sh
 
       - name: Rescue docs match the source (pages, knob list, gates)
         run: bash test/regression/rescue_docs_lint.sh
@@ -1627,7 +1631,18 @@ jobs:
       - name: Exact rescue pruning == full-window rescue (generated PE fixture)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          RESCUE_PRUNE_PYTHON_REQUIRED=1 \
           bash test/regression/rescue_prune_identity.sh
+
+      # Every row, like the pruning identity above: lazy score2 runs wherever
+      # pass-0 banding does (the script runs an AVX-512BW runner at the avx2
+      # tier, whose cost gate bands), and only the ARM64 rows band a --meth
+      # rescue parent, which the --meth "lazy off" check needs. Seconds of work.
+      - name: byte-identity lazy rescue score2 == eager (default, --alt-project, -u, --meth)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          RESCUE_LAZY_REQUIRED=1 \
+          bash test/regression/rescue_lazy_identity.sh
 
       # The SIMD rescue-pruning filter against the scalar one on generated jobs:
       # decisions, the per-diagonal view band planning reads, the component
@@ -1747,7 +1762,8 @@ jobs:
       # On x86 the kswv reference runs at the runner's tier,
       # which the harness prints ("kswv tier:"). Longer runs and real dumps are
       # manual. As above, a negative control (one banded job's te shifted) must
-      # fail first, and a 16-bit one (one narrowed job's te shifted) too.
+      # fail first, a 16-bit one (one narrowed job's te shifted) too, and under
+      # RB_LAZY one whose shifted pending score2 the lazy check must report.
       - name: Banded rescue == kswv (rescue_band_harness, generated jobs)
         env:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
@@ -1765,6 +1781,11 @@ jobs:
             cat rb_nc16.log; echo "::error::16-bit negative control exited 0: the check missed an injected disagreement"; exit 1
           fi
           grep -q 'MISMATCHES=[1-9]' rb_nc16.log || { cat rb_nc16.log; echo "::error::16-bit negative control failed without reporting a MISMATCH"; exit 1; }
+          if BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_NEGATIVE_CONTROL=1 ./rescue_band_harness eq 3000 1 > rb_nclz.log 2>&1; then
+            cat rb_nclz.log; echo "::error::lazy negative control exited 0: the check missed an injected disagreement"; exit 1
+          fi
+          grep -q 'MISMATCHES=[1-9]' rb_nclz.log || { cat rb_nclz.log; echo "::error::lazy negative control failed without reporting a MISMATCH"; exit 1; }
+          grep -q '^LAZY job=' rb_nclz.log || { cat rb_nclz.log; echo "::error::lazy negative control did not trip the pending score2 check"; exit 1; }
           # The pass-1 grouping knob leaves every output unchanged, so the eq runs cannot tell
           # whether run_jobs honours it. The grouping counters can: chunking jobs sorted by exact
           # width minimises the sum of the groups' widths, so on the same jobs pass 1 must widen its
@@ -1825,6 +1846,9 @@ jobs:
           BWA3_RESCUE_BAND_COST=100000000 RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 23
           BWA3_RESCUE_BAND_COST=100000000 RB_KMAX=6 RB_SCORING=1,8,6,1,6,1 ./rescue_band_harness eq 10000 26
           BWA3_RESCUE_BAND_COST=100000000 RB_METH=random RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 27
+          BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCALAR_STRIDE=7 ./rescue_band_harness eq 30000 32
+          BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCORING=random ./rescue_band_harness eq 30000 33
+          BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_MINSC=30 ./rescue_band_harness eq 10000 34
           EOF
           # Without the full kernel sweep, each run keeps its configuration and
           # seed and takes a fifth of its jobs, at least two batches, or three
@@ -2056,6 +2080,7 @@ jobs:
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           RESCUE_TIERS="avx2 avx512bw" \
+          RESCUE_PRUNE_PYTHON_REQUIRED=1 \
           bash test/regression/rescue_prune_identity.sh
 
       - name: --bam-threads byte-identity (chr22, serial vs threaded BGZF)
@@ -2659,6 +2684,7 @@ jobs:
           # every list with an anchor left, so here the default leg builds and probes it, the
           # XCHECK asserts the copy and every probed skip set, and the script requires both.
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" RESCUE_EXPECT_POST_RB_INDEX=1 \
+          RESCUE_PRUNE_PYTHON_REQUIRED=1 \
           bash test/regression/rescue_prune_identity.sh
           # BWA_MEM3_DEBUG_S1_EXIT_STATS counts the unique-match walk's exits; the
           # two lockstep parity tests, built against this libbwa.a with the same
@@ -2942,6 +2968,17 @@ jobs:
           STAGED_EXT_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
           STAGED_EXT_WORK_DIR=/tmp/staged-ext-coverage \
           bash test/regression/staged_ext_byte_identity.sh
+
+      - name: Run the lazy rescue score2 byte-identity regression
+        # Lazy rescue score2 (the pending csub reads, the inline computation and the
+        # snapshot-and-redo fallback in src/bwamem.cpp and src/bwamem_pair.cpp) runs only
+        # inside `bwa-mem3 mem` on a mate rescue whose pass 0 is banded. This regression
+        # drives each of those paths with the instrumented binary and fails if any of its
+        # legs leaves no score2 pending, so their counters land in libbwa.a's .gcda files.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          RESCUE_LAZY_REQUIRED=1 \
+          bash test/regression/rescue_lazy_identity.sh
 
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a
