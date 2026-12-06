@@ -175,6 +175,14 @@ TEST_CASE("BswSmallNarrow: setup made before the narrow object exists is replaye
     k.set_lane_compaction16(2, 64);
     CHECK(ws.guard);
     CHECK(!ns.guard);
+    /* The wide object gets every setup argument at once, before the narrow one exists. */
+    CHECK(ws.cpg[0] == 5);
+    CHECK(ws.cpg[1] == 3);
+    CHECK(ws.cpg[2] == -2);
+    CHECK(ws.lc[0] == 4);
+    CHECK(ws.lc[1] == 100);
+    CHECK(ws.lc16[0] == 2);
+    CHECK(ws.lc16[1] == 64);
 
     SeqPair pairs[1];
     uint8_t ref[1], qer[1];
@@ -195,15 +203,19 @@ TEST_CASE("BswSmallNarrow: setup made before the narrow object exists is replaye
     CHECK(!ws.guard);
     CHECK(!ns.guard);
     CHECK(ws.lc[0] == 6);
+    CHECK(ws.lc[1] == 20);
     CHECK(ns.lc[0] == 6);
     CHECK(ns.lc[1] == 20);
     k.set_meth_cpg(1, 2, 3);
     CHECK(ws.cpg[0] == 1);
+    CHECK(ws.cpg[1] == 2);
+    CHECK(ws.cpg[2] == 3);
     CHECK(ns.cpg[0] == 1);
     CHECK(ns.cpg[1] == 2);
     CHECK(ns.cpg[2] == 3);
     k.set_lane_compaction16(3, 32);
     CHECK(ws.lc16[0] == 3);
+    CHECK(ws.lc16[1] == 32);
     CHECK(ns.lc16[0] == 3);
     CHECK(ns.lc16[1] == 32);
 }
@@ -270,10 +282,15 @@ TEST_CASE("BandedPairWiseSW: a kernel borrows a scratch slab only when it fits a
     CHECK(kernel_in(base, need + 64)->scratch().base == base);
     CHECK(kernel_in(base, need + 64)->scratch().bytes == need);
     /* One byte short: its layout would run past the end, so it allocates its own. */
-    CHECK(kernel_in(base, need - 1)->scratch().base != base);
+    const std::unique_ptr<IBandedPairWiseSW> short_loan = kernel_in(base, need - 1);
+    REQUIRE(short_loan->scratch().base != nullptr);
+    CHECK(short_loan->scratch().base != base);
+    CHECK(short_loan->scratch().bytes == need);
     /* Not 64-byte aligned: the kernels load and store the slab aligned, so it allocates its own. */
     const std::unique_ptr<IBandedPairWiseSW> misaligned = kernel_in(base + 1, need);
+    REQUIRE(misaligned->scratch().base != nullptr);
     CHECK(misaligned->scratch().base != base + 1);
+    CHECK(misaligned->scratch().bytes == need);
     CHECK((reinterpret_cast<uintptr_t>(misaligned->scratch().base) & 63) == 0);
     /* A size without an address, or neither: it allocates its own. */
     CHECK(kernel_in(nullptr, need)->scratch().base != nullptr);
@@ -321,14 +338,26 @@ TEST_CASE("BswSmallNarrow: the AVX-512BW kernel around the AVX2 one equals the A
         static const int fill[] = {0xFF, 0x80, 0x7F, 0x01, 0xA5, 0x00};
         memset(s.base, fill[scribbles++ % 6], s.bytes);
     };
+    /* Two legs. With lane compaction at its default, the compaction drivers score most calls in
+     * their own thread-local buffers, not in the slab. With it off on both objects (and on the
+     * reference), every call runs the plain kernels, which keep their DP rows in the slab, so the
+     * AVX2 object scores in the AVX-512BW object's scribbled slab. */
+    for (bool compact : {true, false})
     for (int width : {8, 16}) {
         const int bound = width == 8 ? kBswNarrowMax8 : kBswNarrowMax16;
         BswSmallNarrow k(make(avx512), make_avx2_in, kBswNarrowMax8, kBswNarrowMax16);
         const std::unique_ptr<IBandedPairWiseSW> plain(make(avx512));
+        if (!compact) {
+            k.set_lane_compaction(0, BSW_COMPACT_MIN_W_DEFAULT);
+            k.set_lane_compaction16(0, BSW16_COMPACT_ROWS_DEFAULT);
+            plain->set_lane_compaction(0, BSW_COMPACT_MIN_W_DEFAULT);
+            plain->set_lane_compaction16(0, BSW16_COMPACT_ROWS_DEFAULT);
+        }
         REQUIRE(k.scratch().base != nullptr);
         /* Small and large calls alternate, so each kernel runs in a slab the other one (and the
          * scribble) has just written. */
         for (int n : {1, bound + 1, bound / 2, 200, bound, bound + 1, 3}) {
+            CAPTURE(compact);
             CAPTURE(width);
             CAPTURE(n);
             std::vector<const bwa_tests::ExtPair *> ptrs;
@@ -344,6 +373,11 @@ TEST_CASE("BswSmallNarrow: the AVX-512BW kernel around the AVX2 one equals the A
         }
         CHECK(k.has_narrow());   // the small calls ran on the AVX2 object
         CHECK(k.narrow_shares_scratch());   // ... in the AVX-512BW object's slab, not one of its own
+        if (!compact) {
+            /* No compaction driver ran, so every call scored in the slab. */
+            CHECK(k.lane_compaction_counts().superblocks == 0);
+            CHECK(k.lane_compaction16_counts().superblocks == 0);
+        }
     }
 }
 
