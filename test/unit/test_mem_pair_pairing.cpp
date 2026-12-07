@@ -306,6 +306,67 @@ TEST_CASE("projection PE caps use corresponding end loci and conservative surviv
     CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &broad) == 255);
 }
 
+TEST_CASE("original-index PE caps use the MAPQ an unpaired shadow writes for each region"
+          * doctest::test_suite("unit/pair")) {
+    OptGuard g;
+    Bns B(1, 10000);
+    // The shadow emits X first (MAPQ 30) and Y, the real end's region, as a supplementary record:
+    // the SE emitter lowers Y's single-end MAPQ (60) to X's.
+    std::vector<mem_alnreg_t> real = {B.fwd(0, 160, 40, 40, 60), B.fwd(0, 100, 40, 40, 0)};
+    std::vector<mem_alnreg_t> shadow = {B.fwd(0, 100, 40, 40, 0), B.fwd(0, 160, 40, 40, 60)};
+    shadow[0].frac_rep = .5f;
+    shadow[0].dedup_re_rank = 1;
+    shadow[1].dedup_re_rank = 0;
+    mem_meth_blind_pe_t b{};
+    b.on = 1;
+    b.a[0] = {2, 2, shadow.data(), 0};
+    b.orig[0] = real.data();
+    REQUIRE(mem_approx_mapq_se(g.o, &shadow[0]) == 30);
+    REQUIRE(mem_approx_mapq_se(g.o, &shadow[1]) == 60);
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[1], false) == 30);
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[0], false) == 30);
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[0], true) == 30);
+    g.o->flag |= MEM_F_KEEP_SUPP_MAPQ; // -q: the supplementary keeps its own MAPQ
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[0], false) == 60);
+    g.o->flag &= ~MEM_F_KEEP_SUPP_MAPQ;
+    g.o->supp_rep_hard_cap = 3;
+    shadow[1].chain_n_hits = 3; // a repetitive supplementary is written at 0
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[0], false) == 0);
+    // A paired shadow writes its ALT record (pair=false is the ALT record's call) at the
+    // single-end MAPQ, not lowered, or 0 once hard-capped; its selected end keeps its own.
+    shadow[0].is_alt = shadow[1].is_alt = real[0].is_alt = real[1].is_alt = 1;
+    b.paired = 1;
+    b.z[0] = 0;
+    b.n_pri[0] = 1; // region 1 is the ALT slot the paired shadow writes
+    REQUIRE(mem_pe_alt_slot(g.o, &b.a[0], b.n_pri[0]) == 1);
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[0], false) == 0);
+    // A hard-capped ALT region that is not the shadow's ALT slot is not written by the shadow:
+    // it keeps its single-end MAPQ.
+    b.n_pri[0] = 2;
+    REQUIRE(mem_pe_alt_slot(g.o, &b.a[0], b.n_pri[0]) == -1);
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[0], false) == 60);
+    b.n_pri[0] = 1;
+    shadow[0].chain_n_hits = 3;
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[1], false) == 30);
+    g.o->supp_rep_hard_cap = 0;
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[0], false) == 60);
+    b.paired = 0;
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[0], false) == 60); // an ALT record is not lowered
+    shadow[0].is_alt = shadow[1].is_alt = real[0].is_alt = real[1].is_alt = 0;
+    // A region the shadow does not write (below -T) keeps its single-end MAPQ: it is not lowered
+    // to the first record's.
+    g.o->T = 45;
+    shadow[0].score = shadow[0].truesc = 50;
+    shadow[1].score = shadow[1].truesc = 42;
+    const int below = mem_approx_mapq_se(g.o, &shadow[1]);
+    REQUIRE(below > mem_approx_mapq_se(g.o, &shadow[0]));
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[0], false) == below);
+    shadow[0].score = shadow[0].truesc = shadow[1].score = shadow[1].truesc = 40;
+    g.o->T = 30;
+    shadow[0].secondary = 0; // a secondary match still caps at 0
+    CHECK(mem_meth_blind_pe_cap(g.o, &b, 0, &real[1], false) == 0);
+}
+
 TEST_CASE("mem_pair: random hit sets agree with an all-pairs oracle"
           * doctest::test_suite("unit/pair")) {
     OptGuard g;

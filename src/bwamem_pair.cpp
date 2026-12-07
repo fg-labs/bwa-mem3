@@ -2180,9 +2180,10 @@ static void mem_meth_project_pe_run(const mem_opt_t *opt, const bntseq_t *bns, c
 }
 
 /* The cap for an end emitted at region L: 255 when the shadow did not run; when it paired (and
- * pair is set), its MAPQ for that end if it chose the same region, else 0; otherwise that region's
- * single-end MAPQ in the shadow. Projection uses shared locus matching and caps absent or
- * secondary-only placements at 0; only the original-index route keeps its absent=255 policy. */
+ * pair is set), its MAPQ for that end if it chose the same region, else 0; otherwise the MAPQ the
+ * shadow writes for that region (mem_meth_blind_emitted_mapq when it did not pair). Projection
+ * uses shared locus matching and caps absent or secondary-only placements at 0; only the
+ * original-index route keeps its absent=255 policy. */
 static int meth_blind_pe_cap(const mem_opt_t *opt, const mem_meth_blind_pe_t *b, int end,
                              const mem_alnreg_t *L, bool pair, uint8_t *placement_matched = NULL)
 {
@@ -2207,7 +2208,7 @@ static int meth_blind_pe_cap(const mem_opt_t *opt, const mem_meth_blind_pe_t *b,
              * record's MAPQ; a paired one writes its ALT record at its single-end MAPQ, zeroed
              * under --supp-rep-hard-cap once its chain is repetitive. */
             int q;
-            if (!b->paired) q = mem_meth_project_emitted_mapq(opt, &b->a[end], (int)k);
+            if (!b->paired) q = mem_meth_blind_emitted_mapq(opt, &b->a[end], (int)k);
             else if ((int)k != b->z[end] && opt->supp_rep_hard_cap > 0
                      && x->chain_n_hits >= opt->supp_rep_hard_cap) q = 0;
             else q = mem_approx_mapq_se(opt, x);
@@ -2223,7 +2224,21 @@ static int meth_blind_pe_cap(const mem_opt_t *opt, const mem_meth_blind_pe_t *b,
     if (pair && b->paired) return same(&b->a[end].a[b->z[end]]) ? b->q[end] : 0;
     for (size_t k = 0; k < b->a[end].n; ++k) {
         const mem_alnreg_t *x = &b->a[end].a[k];
-        if (same(x)) return x->secondary < 0 ? mem_approx_mapq_se(opt, x) : 0;
+        if (!same(x)) continue;
+        if (x->secondary >= 0) return 0;
+        /* The MAPQ the shadow writes for the region: as the SE emitter when it did not pair (a
+         * supplementary record's lowered one; a region below -T it does not write keeps its
+         * single-end MAPQ), else its ALT record's single-end MAPQ, zeroed under
+         * --supp-rep-hard-cap once its chain is repetitive, as mem_pe_emit writes it. A paired
+         * shadow writes only one ALT record (mem_pe_alt_slot); any other region keeps its
+         * single-end MAPQ. */
+        if (!b->paired)
+            return mem_reg2sam_emits_region(opt, &b->a[end], (int)k)
+                       ? mem_meth_blind_emitted_mapq(opt, &b->a[end], (int)k)
+                       : mem_approx_mapq_se(opt, x);
+        if ((int)k == mem_pe_alt_slot(opt, &b->a[end], b->n_pri[end]) && opt->supp_rep_hard_cap > 0
+            && x->chain_n_hits >= opt->supp_rep_hard_cap) return 0;
+        return mem_approx_mapq_se(opt, x);
     }
     return 255;
 }

@@ -7849,7 +7849,7 @@ void mem_meth_project_regions_prepared(const mem_opt_t *opt, const bntseq_t *bns
         out->resize(mem_alt_drop_unlifted(opt, (int) out->size(), out->data(), NULL, MEM_ALT_PASS_SHADOW));
 }
 
-int mem_meth_project_emitted_mapq(const mem_opt_t *opt, const mem_alnreg_v *v, int j)
+int mem_meth_blind_emitted_mapq(const mem_opt_t *opt, const mem_alnreg_v *v, int j)
 {
     const mem_alnreg_t *p = &v->a[j];
     int first = -1; // the region of the first record mem_reg2sam_anchored writes
@@ -7897,7 +7897,7 @@ int mem_meth_project_se_caps(const mem_opt_t *opt, const bntseq_t *bns, const ui
                 || !mem_alt_same_locus(opt, &real->a[k], &v.a[j])) continue;
             matched = true;
             // What the shadow would write there: a supplementary record's MAPQ is lowered.
-            minimum = std::min(minimum, mem_meth_project_emitted_mapq(opt, &v, (int) j));
+            minimum = std::min(minimum, mem_meth_blind_emitted_mapq(opt, &v, (int) j));
         }
         cap[k] = matched ? minimum : 0;
         if (placement_matched) placement_matched[k] = matched;
@@ -7969,8 +7969,9 @@ static int mem_meth_blind_se_caps(const mem_opt_t *opt, const bntseq_t *bns, con
     if (opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(opt->T, &v);
 #endif
     mem_seed_capped_sub(&v, opt->a);
+    // each region at the MAPQ the shadow writes for it (a supplementary record's lowered one)
     for (int j = 0; j < n; ++j)
-        cap[c[j].dedup_re_rank] = c[j].secondary < 0 ? mem_approx_mapq_se(opt, &c[j]) : 0;
+        cap[c[j].dedup_re_rank] = mem_meth_blind_emitted_mapq(opt, &v, j);
     return 1;
 }
 

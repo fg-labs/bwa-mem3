@@ -405,6 +405,21 @@ only the K-mer band the rescue SW ran on, not the whole rescue window, so a mate
 methylated C and its fully converted twin get the same MAPQ
 ([#825](https://github.com/fg-labs/bwa-mem3/pull/825)); without `--rescue-kmer` nothing changes.
 
+Without shadow pairing (a single read, an end the shadow leaves unpaired, or an ALT record), the
+conversion-blind cap of an alignment is the MAPQ the shadow would write for it, not its
+single-end MAPQ. Where the shadow writes the alignment as a supplementary record behind a
+different first record, that record's MAPQ lowers the cap (not under `-q`, `-5` or `--hic`, nor
+for an ALT record), and a shadow supplementary record, or a paired shadow's ALT record, whose
+chain is repetitive past `--supp-rep-hard-cap` caps at 0. This can only lower MAPQ, and only
+where the shadow writes the alignment differently from the real run: its rescoring reorders the
+read's first record, it leaves unpaired an end the real run paired, or it zeroes a hard-capped
+ALT record the real run writes first. Otherwise the real record's own supplementary rules
+already gave the same MAPQ. Measured on NA12878 EM-seq (SRR10532145) against hg38 on an Apple M2
+Max (macOS, arm64, NEON tier; clang 21): 200 k single-end reads (read 1 cut to 20–50 bp, `-k 14 -T 18`) were
+byte-identical, and of 200 k pairs (2×99 bp, and with read 1 cut to 25 bp) one pair changed in
+each set, an end the shadow leaves unpaired lowered from MAPQ 60 to 32 (`YQ:i:60`, with the
+mate's `MQ:i` following).
+
 `--meth-context` ([#663](https://github.com/fg-labs/bwa-mem3/pull/663)) is opt-in and changes
 nothing by default: with `all`, or without the option, alignment records are byte-identical to
 the previous build (`@PG` excluded). Measured without `--meth` and with `--meth=5base` on

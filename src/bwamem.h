@@ -1086,10 +1086,11 @@ int mem_meth_project_se_caps(const mem_opt_t *opt, const bntseq_t *bns, const ui
                               const mem_alnreg_v *snapshot, int64_t id, int *cap,
                               uint8_t *placement_matched = NULL);
 /* The MAPQ the SE / no-pair emitter (mem_reg2sam_anchored) writes, before any cap, for region j
- * of a projection shadow v that it emits: the single-end MAPQ, lowered as a supplementary
- * record's is (to the first emitted record's MAPQ unless MEM_F_KEEP_SUPP_MAPQ or an ALT record,
- * and to 0 under --supp-rep-hard-cap). v is in emission order, after mem_mark_primary_se. */
-int mem_meth_project_emitted_mapq(const mem_opt_t *opt, const mem_alnreg_v *v, int j);
+ * of a conversion-blind shadow v (projection or original-index) that it emits: the single-end
+ * MAPQ, lowered as a supplementary record's is (to the first emitted record's MAPQ unless
+ * MEM_F_KEEP_SUPP_MAPQ or an ALT record, and to 0 under --supp-rep-hard-cap). v is in emission
+ * order, after mem_mark_primary_se. */
+int mem_meth_blind_emitted_mapq(const mem_opt_t *opt, const mem_alnreg_v *v, int j);
 static inline int mem_meth_blind_tmp(const mem_opt_t *opt)
 {
     int tmp = opt->a + opt->b;
