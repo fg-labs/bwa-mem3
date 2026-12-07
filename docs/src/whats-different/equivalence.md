@@ -418,7 +418,7 @@ already gave the same MAPQ. Measured on NA12878 EM-seq (SRR10532145) against hg3
 Max (macOS, arm64, NEON tier; clang 21): 200 k single-end reads (read 1 cut to 20–50 bp, `-k 14 -T 18`) were
 byte-identical, and of 200 k pairs (2×99 bp, and with read 1 cut to 25 bp) one pair changed in
 each set, an end the shadow leaves unpaired lowered from MAPQ 60 to 32 (`YQ:i:60`, with the
-mate's `MQ:i` following).
+mate's `MQ:i` following) ([#869](https://github.com/fg-labs/bwa-mem3/pull/869)).
 
 `--meth-context` ([#663](https://github.com/fg-labs/bwa-mem3/pull/663)) is opt-in and changes
 nothing by default: with `all`, or without the option, alignment records are byte-identical to
