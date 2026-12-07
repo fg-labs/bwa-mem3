@@ -57,6 +57,60 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "stage_prof.h"
 #include "seed_order.h"
 #include "kstring.h"   /* kstring_t/kputs: the --compat divergence-guard flag list */
+#include "mimalloc_env.h" /* bwa3_mi_batch_purge_arm / _collect: set by main.cpp in a mimalloc build */
+#include "rescue_env.h"    /* bwa3_env_int_strict: BWA3_BATCH_PURGE */
+/* Per-batch release of freed heap pages (aarch64 small-reference pooling).
+ *
+ * `mem` never purges by default (mem_set_mimalloc_defaults in main.cpp): the allocator keeps every
+ * page it has freed, so the next batch reuses them without page faults. Under the aarch64
+ * small-reference pooling rule (mem_xbatch_arm_smallref) an align item is XBATCH_ARM_SMALLREF_EXT
+ * blocks of 1024 reads, and the same live data spreads over more of mimalloc's arena: on chr21
+ * pairs peak RSS grew by 0.1-0.35 GB with no more live memory. Returning the freed ranges every
+ * BATCH_PURGE_ARM_SMALLREF_EVERY batches gives that back for a little system time (re-faults).
+ *
+ * mem_batch_purge_setup makes frees mark their ranges for purging with a delay that never expires
+ * (under mimalloc's default -1 nothing is marked); mem_batch_purge returns the marked ranges,
+ * process-wide, after every Nth write step. An explicit MIMALLOC_PURGE_DELAY or MIMALLOC_RESET_DELAY,
+ * in any case, wins, as in main.cpp; so does mimalloc not overriding malloc. BWA3_BATCH_PURGE=N sets N
+ * for any input (0: never); an explicit N that does not take effect is reported. Output does not change.
+ * The mimalloc calls themselves are in main.cpp, behind the two hooks below, so libbwa.a never
+ * references the mimalloc API: test binaries link it without mimalloc (some interpose calloc). */
+const char *(*bwa3_mi_batch_purge_arm)(void) = NULL;   /* NULL: not mimalloc, or not overriding malloc */
+void (*bwa3_mi_batch_purge_collect)(void) = NULL;
+static long g_batch_purge_every = 0;   /* 0: off; N: after every Nth batch */
+
+static void mem_batch_purge_setup(bool pooled)
+{
+    g_batch_purge_every = 0;   /* off unless armed below: a setup never inherits an earlier one's N */
+    const char *e = getenv("BWA3_BATCH_PURGE");
+    bool bad = false;   /* strict (rescue_env.h): a digit first, the whole string, no overflow */
+    const long every = (long) bwa3_env_int_strict(e, 0, LONG_MAX, pooled ? BATCH_PURGE_ARM_SMALLREF_EVERY : 0,
+                                                  &bad);
+    if (bad) err_fatal(__func__, "BWA3_BATCH_PURGE must be a non-negative integer, got '%s'", e);
+    const bool user = e != NULL && *e != '\0' && every > 0;   /* explicit: say so when it is not applied */
+#ifdef USE_MIMALLOC
+    /* main.cpp's arm hook returns NULL once frees mark their pages for purging, else why it did
+     * not; it stays NULL where mimalloc is linked but not overriding malloc */
+    const char *why = every == 0 ? "" : bwa3_mi_batch_purge_arm == NULL ? "mimalloc is not overriding malloc"
+        : bwa3_mi_batch_purge_arm();
+    if (why != NULL) {
+        if (user) fprintf(stderr, "[M::%s] BWA3_BATCH_PURGE=%s not applied: %s\n", __func__, e, why);
+        return;
+    }
+    g_batch_purge_every = every;
+    fprintf(stderr, "[M::%s] returning freed heap pages to the OS every %ld batch(es)\n", __func__, every);
+#else
+    if (user) fprintf(stderr, "[W::%s] BWA3_BATCH_PURGE=%s has no effect: this build does not use mimalloc\n", __func__, e);
+#endif
+}
+
+static inline void mem_batch_purge(void)
+{
+#ifdef USE_MIMALLOC
+    static long n = 0;   /* write steps run one at a time, in order; armed only with both hooks set */
+    if (g_batch_purge_every > 0 && ++n % g_batch_purge_every == 0) bwa3_mi_batch_purge_collect();
+#endif
+}
 #include "version.h"
 #include <sys/resource.h>
 #include "bwa_shm.h"
@@ -281,6 +335,12 @@ int HTStatus()
 // allocation sequence instead of re-implementing it and drifting out of sync.
 void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads)
 {
+    worker_alloc_ref(opt, w, nreads, nthreads, 0);
+}
+
+void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads,
+                      int64_t l_pac)
+{
     /* Exported entry point (library consumers build a worker_t through it),
      * so opt is caller input rather than something this file constructs, and
      * it is dereferenced throughout. Keep the NULL check live in every build.
@@ -343,9 +403,9 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
      * in the item before returning, so both buffers are dead the moment a work
      * item ends and a thread can reuse its own window for the next item.
      *
-     * kt_for dispatches items of at most BATCH_SIZE reads and never hands the
-     * same tid to two concurrent invocations, so nthreads windows of BATCH_SIZE
-     * entries each is exactly sufficient.
+     * kt_for dispatches align items of at most xbatch_ext * BATCH_SIZE reads and
+     * never hands the same tid to two concurrent invocations, so nthreads windows
+     * of xbatch_ext * BATCH_SIZE entries each are exactly sufficient (see below).
      *
      * At -t 64 and the default -K this takes seed_scratch from 13.1 GB to 67 MB
      * and chain_scratch from 204.8 MB to 1.0 MB. The old sizing came off the
@@ -356,13 +416,24 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
      *
      * Those new figures are for BATCH_SIZE 512; arm64 uses 1024, so double them
      * there (134 MB / 2.1 MB). The old figures do not depend on BATCH_SIZE.
-     *
      * Both are sized from nthreads, so PIPE-F24's memSize == 0 deferral does not
      * apply to them: that exists so an nreads-shaped buffer is not sized before
      * the read count is known, and neither of these is nreads-shaped any more.
      * They are allocated unconditionally, and the reallocation in kt_pipeline
-     * step 1 correspondingly regrows only regs. */
-    const int64_t scratch_reads = (int64_t) nthreads * BATCH_SIZE;
+     * step 1 correspondingly regrows only regs.
+     *
+     * Under cross-item extension pooling (XBATCH_MAX in macro.h) an align item
+     * is up to xbatch_ext blocks of BATCH_SIZE reads, each seeded into its own
+     * BATCH_SIZE seed window, so each thread owns xbatch_ext windows. */
+    w.xbatch_ext = mem_xbatch_ext((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0);
+    w.xbatch_sam = mem_xbatch_sam_default((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0);
+    /* The process-wide batch purge: a run's worker only (memoryAlloc; l_pac 0 is library worker_alloc). */
+#if defined(__aarch64__) && defined(__linux__)
+    if (l_pac > 0) mem_batch_purge_setup(w.xbatch_ext > 1 && mem_xbatch_arm_smallref((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0));
+#else
+    if (l_pac > 0) mem_batch_purge_setup(false);
+#endif
+    const int64_t scratch_reads = (int64_t) nthreads * BATCH_SIZE * w.xbatch_ext;
     w.chain_scratch = (mem_chain_v*) malloc (scratch_reads * sizeof(mem_chain_v));
     w.seed_scratch  = (mem_seed_t *) calloc(scratch_reads * AVG_SEEDS_PER_READ,
                                             sizeof(mem_seed_t));
@@ -370,7 +441,7 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
     xassert(w.seed_scratch  != NULL, "out of memory: w.seed_scratch");
     xassert(w.chain_scratch != NULL, "out of memory: w.chain_scratch");
 
-    /* Size of ONE thread's seed window. */
+    /* Size of ONE seed window (one block of BATCH_SIZE reads). */
     w.seed_scratch_size = BATCH_SIZE * AVG_SEEDS_PER_READ;
 
     /*** printing ***/
@@ -452,8 +523,8 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
     // SMEM buffers (matchArray / min_intv_ar / query_pos_ar / enc_qdb / rid)
     // and the lockstep-batch slot buffers are sized from the observed max
     // read length on each batch in mem_collect_smem; they're NULL here and
-    // grow on first use. `lim` is still a fixed BATCH_SIZE+32 allocation
-    // because its size does not depend on read length.
+    // grow on first use. `lim` is still a fixed allocation (BATCH_SIZE *
+    // xbatch_ext + 32) because its size does not depend on read length.
     for (int l=0; l<nthreads; l++)
     {
         w.mmc.wsize_mem[l]     = 0;
@@ -465,8 +536,9 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
         w.mmc.query_pos_ar[l]  = NULL;
         w.mmc.enc_qdb[l]       = NULL;
         w.mmc.rid[l]           = NULL;
-        w.mmc.lim[l]           = (int32_t *) _mm_malloc((BATCH_SIZE + 32) * sizeof(int32_t), 64);
-
+        /* Indexed by the extension's read slot, so sized for a whole align item. */
+        w.mmc.lim[l]           = (int32_t *) _mm_malloc(((int64_t) BATCH_SIZE * w.xbatch_ext + 32) * sizeof(int32_t), 64);
+        xassert(w.mmc.lim[l] != NULL, "out of memory: w.mmc.lim[l]");
         w.mmc.lockstep_prev[l]      = NULL;
         w.mmc.lockstep_match_buf[l] = NULL;
         w.mmc.lockstep_buf_cap[l]   = 0;
@@ -479,9 +551,9 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
         w.mmc.smem_sort_scratch[l].pairsCap = 0;
     }
 
-    allocMem = nthreads * (BATCH_SIZE + 32) * sizeof(int32_t);
+    allocMem = nthreads * ((int64_t) BATCH_SIZE * w.xbatch_ext + 32) * sizeof(int32_t);
     fprintf(stderr, "3. Memory pre-allocation for BWT (lazy SMEM buffers, %ld B fixed): %0.4lf MB\n",
-            (long)(nthreads * (BATCH_SIZE + 32) * sizeof(int32_t)), allocMem/1e6);
+            (long) allocMem, allocMem/1e6);
     fprintf(stderr, "------------------------------------------\n");
 }
 
@@ -540,7 +612,7 @@ void worker_free(worker_t &w, int32_t nthreads)
 // Back-compat wrapper used by the bwa-mem3 pipeline.
 void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
 {
-    worker_alloc(aux->opt, w, nreads, nthreads);
+    worker_alloc_ref(aux->opt, w, nreads, nthreads, aux->fmi->idx->bns->l_pac);
 }
 
 /* Copy the compute step's --profile counters out of the per-thread kt_for
@@ -1059,7 +1131,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * zeroing, and why dropping the whole-array calloc is output-neutral.
          *
          * Only regs is sized by the read count. chain_scratch/seed_scratch are
-         * per-thread windows sized by nthreads * BATCH_SIZE and are unaffected
+         * per-thread windows sized by nthreads * BATCH_SIZE * xbatch_ext, unaffected
          * by how many reads a chunk turns out to hold. */
         int32_t regs_want = aux->cohort_n + ret->n_seqs;
         if (w.nreads < regs_want)
@@ -1091,7 +1163,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         }
 
         /* The per-thread chaining scratch must never be resized per chunk: it is
-         * sized from nthreads * BATCH_SIZE in worker_alloc and indexed by tid, so
+         * sized from nthreads * BATCH_SIZE * xbatch_ext (worker_alloc), indexed by tid, so
          * an nreads-shaped reallocation here would give back the memory this
          * sizing reclaimed, and a SMALLER one would hand two threads overlapping
          * windows.
@@ -1464,6 +1536,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * batches 1, 2, 4, 8, ... (plus one retry after an incomplete sample);
          * stderr-only, never touches output. See bwa_thp.h. */
         bwa_thp_check_batch(&aux->thp);
+        mem_batch_purge();
 
         return 0;
     } // step 2
@@ -3267,7 +3340,7 @@ int main_mem(int argc, char *argv[])
                 __func__, opt->n_threads, MAX_THREADS, MAX_THREADS);
         opt->n_threads = MAX_THREADS;
     }
-    mem_dedup_configure(dedup_mode_arg);   /* --dedup CLI > env BWAMEM3_DEDUP > default 'auto'; fatal on bad value */
+    mem_dedup_configure(dedup_mode_arg);   /* --dedup CLI (fatal on bad value) > env BWAMEM3_DEDUP (warns on bad value) > default 'auto' */
     mem_dedup_reads_configure(dedup_reads_mode_arg); /* --dedup-reads CLI > env BWAMEM3_DEDUP_READS > default 'auto'; fatal on bad value */
     ks_dedup_configure(ks_dedup_mode_arg);           /* --ks-dedup CLI > env BWA3_KS_DEDUP > default 'auto'; fatal on bad value */
     /* A stray word on the command line slides silently into a positional slot.
@@ -4416,6 +4489,12 @@ int main_mem(int argc, char *argv[])
             opt->flag |= MEM_F_PE;
         }
     }
+
+    /* Reject a bad SAM-item override before opening output or aligning ordinary
+     * paired input. Smart pairing may classify every read as single-end, so it
+     * resolves the override only if a classified PE pass actually needs it. */
+    if (!(opt->flag & MEM_F_SMARTPE) && !mem_cohort_emits_in_align(opt, aux.pes0))
+        (void) mem_xbatch_sam_resolve(0);
 
     /* Look up optional per-index header records (<prefix>.hdr or
      * <baseprefix>.dict) once and route them into both output paths. The

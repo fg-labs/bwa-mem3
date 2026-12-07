@@ -3,7 +3,7 @@
 #
 # Regression: the chaining scratch buffers (worker_t::chain_scratch and
 # worker_t::seed_scratch) must be sized PER THREAD, i.e. by
-# nthreads * BATCH_SIZE, and must NOT scale with the batch size (-K) or with
+# nthreads * BATCH_SIZE * blocks per align item, and must NOT scale with -K or with
 # the read count of a chunk.
 #
 # Why this needs its own test. These buffers were originally sized by
@@ -23,7 +23,7 @@
 # Method: worker_alloc reports the scratch allocation separately from the
 # per-read `regs` array:
 #   "   per-thread chaining scratch: <N> MB (<T> threads)"
-# Because that figure depends only on nthreads and BATCH_SIZE, three things must
+# Because that figure depends only on nthreads, BATCH_SIZE and the blocks per align item (BWA3_XBATCH_EXT), these must
 # hold, and the test checks all three:
 #
 #   1. It is EXACTLY equal across a 16x change in -K. Asserting equality rather
@@ -34,7 +34,8 @@
 #      that fragility.
 #   2. It is EXACTLY linear in -t. Without this, a sizing that mixed in a
 #      constant, or scaled with something other than the thread count, would
-#      still pass (1).
+#      still pass (1).  It is EXACTLY linear in the blocks per align item as well, or
+#      threads' seed windows would overlap with no change in the SAM.
 #   3. The scratch is never resized per chunk. This one cannot be checked from
 #      the figures at all: worker_alloc prints them before the first chunk is
 #      parsed, so a reallocation in kt_pipeline step 1 -- which is exactly where
@@ -79,7 +80,7 @@ PY
 
 # Report the isolated per-thread scratch allocation, in MB, for a given -t / -K.
 scratch_mb_for() {
-    local t="$1" k="$2" err="$WORK/t$1k$2.err"
+    local t="$1" k="$2" x="${3:-}" err="$WORK/t$1k$2x${3:-d}.err"
     local rc=0 mb
 
     # The exit status is asserted, not assumed, for two reasons. worker_alloc
@@ -87,7 +88,7 @@ scratch_mb_for() {
     # would otherwise yield a perfectly comparable number from a failed run. And
     # the per-chunk resize guard in kt_pipeline step 1 reports a violation by
     # exiting non-zero -- see the note below on why that guard exists.
-    "$BWA_MEM3" mem -t "$t" -K "$k" "$CHR22_FA" \
+    env ${x:+BWA3_XBATCH_EXT=$x} "$BWA_MEM3" mem -t "$t" -K "$k" "$CHR22_FA" \
         "$WORK/r1.fq.gz" "$WORK/r2.fq.gz" > /dev/null 2> "$err" || rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "FAIL: 'bwa-mem3 mem -t $t -K $k' exited $rc" >&2
@@ -116,7 +117,8 @@ echo "per-thread chaining scratch:  -K 4M => ${SMALL} MB    -K 64M => ${LARGE} M
 
 if [ "$SMALL" != "$LARGE" ]; then
     echo "FAIL: chaining scratch changed with -K (${SMALL} MB -> ${LARGE} MB)." >&2
-    echo "      It must depend only on nthreads * BATCH_SIZE, never on the read" >&2
+    echo "      It must depend only on nthreads * BATCH_SIZE * blocks per align" >&2
+    echo "      item (BWA3_XBATCH_EXT), never on the read" >&2
     echo "      count or batch size. See worker_alloc() in src/fastmap.cpp." >&2
     exit 1
 fi
@@ -136,7 +138,24 @@ awk -v a="$SMALL" -v b="$T8" 'BEGIN {
 }' || {
     echo "FAIL: chaining scratch is not linear in -t (${SMALL} MB at -t 4," >&2
     echo "      ${T8} MB at -t 8; expected exactly 2x). The sizing must be" >&2
-    echo "      nthreads * BATCH_SIZE. See worker_alloc() in src/fastmap.cpp." >&2
+    echo "      nthreads * BATCH_SIZE * blocks per align item (BWA3_XBATCH_EXT)." >&2
+    echo "      See worker_alloc() in src/fastmap.cpp." >&2
+    exit 1
+}
+
+# --- 2b. Exactly linear in the blocks per align item -------------------------
+# Each thread runs a whole align item of BWA3_XBATCH_EXT blocks, one seed window
+# per block, so 8 blocks must take exactly 8x the scratch of 1: a sizing that
+# dropped the factor would let threads' windows overlap, with no change in the SAM.
+X1=$(scratch_mb_for 4 4000000 1)
+X8=$(scratch_mb_for 4 4000000 8)
+
+echo "per-thread chaining scratch:  BWA3_XBATCH_EXT=1 => ${X1} MB    =8 => ${X8} MB"
+
+awk -v a="$X1" -v b="$X8" 'BEGIN { exit !(a > 0 && b > 0 && (b / a) > 7.998 && (b / a) < 8.002) }' || {
+    echo "FAIL: chaining scratch is not linear in the blocks per align item" >&2
+    echo "      (${X1} MB at BWA3_XBATCH_EXT=1, ${X8} MB at 8; expected exactly 8x)." >&2
+    echo "      See worker_alloc() in src/fastmap.cpp." >&2
     exit 1
 }
 
@@ -153,4 +172,4 @@ if grep -l "per-thread seed scratch was resized" "$WORK"/*.err > /dev/null 2>&1;
     exit 1
 fi
 
-echo "PASS: chaining scratch is per-thread ($SMALL MB at -t 4), invariant across a 16x -K change, exactly linear in -t, and never resized per chunk."
+echo "PASS: chaining scratch is per-thread ($SMALL MB at -t 4), invariant across a 16x -K change, exactly linear in -t and in the blocks per align item, and never resized per chunk."

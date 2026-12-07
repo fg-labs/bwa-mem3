@@ -33,3 +33,5 @@
 | `BWA3_RESCUE_BAND_SHIFT` | `1` | `src/rescue_band.cpp` | shift each lane's band so a lane group's query offsets align |
 | `BWA3_RESCUE_BAND_P1_EXACT` | `1` | `src/rescue_band.cpp` | group pass-1 band lanes by exact band width (0: by width class, as pass 0) |
 | `BWA3_RESCUE_BAND_METH` | `1` | `src/bwamem_pair.cpp` | --meth banding (both passes, the group's matrix): 1 except on top of converted-copy pruning (EM-seq), 0 never, 2 or more always |
+| `BWA3_RESCUE_ROUND_JOBS` | `256` | `src/bwamem.cpp` | a paired-end SAM item's mate rescue runs in rounds of whole blocks; a round closes once it holds this many jobs (0: one round per item) |
+| `BWA3_RESCUE_ROUND_STATS` | `0` | `src/bwamem.cpp` | 1 prints the rescue-round counters at exit |

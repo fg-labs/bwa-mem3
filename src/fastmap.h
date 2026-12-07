@@ -204,14 +204,22 @@ int main_mem(int argc, char *argv[]);
 //     chunk (`seq_id`). It must stay live from the align pass through pairing
 //     and SAM emission.
 //   * `w.chain_scratch` and `w.seed_scratch` are PER-THREAD scratch, sized by
-//     `nthreads * BATCH_SIZE` and indexed by `tid`, NOT by `seq_id`. Thread
-//     `tid` owns `chain_scratch[tid * BATCH_SIZE ..]` and
-//     `seed_scratch[tid * BATCH_SIZE * AVG_SEEDS_PER_READ ..]` and may reuse
+//     `nthreads * BATCH_SIZE * w.xbatch_ext` and indexed by `tid`, NOT by
+//     `seq_id`. With X = `w.xbatch_ext` (blocks per align item), thread `tid`
+//     owns `chain_scratch[tid * BATCH_SIZE * X ..]` and
+//     `seed_scratch[tid * X * BATCH_SIZE * AVG_SEEDS_PER_READ ..]` (X seed
+//     windows of `BATCH_SIZE * AVG_SEEDS_PER_READ`, one per block) and may reuse
 //     that window for every work item it runs, because mem_kernel2_core frees
 //     every chain in the item before returning. Indexing either by `seq_id`
 //     (as bwa-mem3 did before these buffers were shrunk) now runs off the end
 //     of the allocation and corrupts other threads' windows.
 void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads);
+// worker_alloc for a reference of `l_pac` bases (bntseq_t::l_pac; 0 if
+// unknown, which is what worker_alloc passes). The pooling defaults depend on
+// it on AMD Zen 3 and on aarch64 Linux (XBATCH_EXT_DEFAULT and
+// XBATCH_ARM_SMALLREF_* in macro.h), and so does the BWA3_BATCH_PURGE default.
+void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads,
+                      int64_t l_pac);
 
 // Release all per-worker scratch buffers previously allocated by
 // worker_alloc. `nthreads` must match the value passed to the paired

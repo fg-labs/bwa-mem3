@@ -9,7 +9,7 @@
 // never below the byte max. A negative h0 breaks that assumption: a lane whose
 // cells never score above 0 was lifted from h0 to 0 exactly when a neighbouring
 // lane advanced, so its score depended on which pairs were batched with it.
-// Because the extension-DP dedup (default `auto`, latched ON/OFF from measured
+// Because the extension-DP dedup (`--dedup`; `auto` latches ON/OFF from measured
 // wall time) changes that grouping, --meth output differed from run to run.
 //
 // Checks, for every tier the host builds natively (-march=native):

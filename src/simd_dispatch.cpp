@@ -516,6 +516,10 @@ void bwamem3_simd_init(void)
 #include "ksw.h"
 #include "sam_encode.h"
 
+/* See bandedSWA.h: defined here, in a TU built once (not per tier), so every kernel copy shares them. */
+__thread uint64_t bsw_lane_band_narrow = 0;
+void bsw_lane_band_note_narrow(void) { bsw_lane_band_narrow++; }
+
 #if defined(__x86_64__) || defined(__i386__)
 
 std::unique_ptr<IBandedPairWiseSW> make_banded_pair_wise_sw(

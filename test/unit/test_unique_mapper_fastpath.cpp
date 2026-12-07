@@ -17,7 +17,6 @@
 
 #include "bwamem.h"
 #include "compat_target.h"
-#include "utils.h"  // hash_64
 
 // mem_chain_flt is a non-static (external) symbol in bwamem.cpp but is not
 // declared in bwamem.h; forward-declare it here with the matching C++
@@ -154,12 +153,11 @@ TEST_CASE("mem_mark_primary_se: single-region fast path normalizes the sole hit"
         mem_alnreg_t a{};
         a.is_alt = is_alt ? 1 : 0;
         // Sentinels: the fast path must overwrite sub/alt_sc/secondary/
-        // secondary_all/hash and must leave sub_n untouched.
+        // secondary_all and must leave sub_n untouched.
         a.sub = 999;
         a.alt_sc = 999;
         a.secondary = 999;
         a.secondary_all = 999;
-        a.hash = 0;
         a.sub_n = 42;
 
         int ret = mem_mark_primary_se(opt, 1, &a, id);
@@ -169,7 +167,6 @@ TEST_CASE("mem_mark_primary_se: single-region fast path normalizes the sole hit"
         CHECK(a.alt_sc == 0);
         CHECK(a.secondary == -1);
         CHECK(a.secondary_all == -1);
-        CHECK(a.hash == hash_64((uint64_t)id));  // id, not id + rank
         CHECK(a.sub_n == 42);                    // untouched by the fast path
     }
 

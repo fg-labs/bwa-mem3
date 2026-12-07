@@ -385,22 +385,33 @@ three values:
 
 - `off` — always run the kernel on every job (the pre-feature behavior).
 - `on` — always dedup identical `(query, target, h0)` jobs within each batch.
-- `auto` — **the default**: measure the net benefit at runtime (the bookkeeping
-  dedup adds versus the kernel time it removes), latch ON or OFF from the measured
-  sign, and periodically re-probe. Because the default is `auto`, dedup can run
-  without any flag; alignment records stay byte-identical either way (headers excluded).
+- `auto` — measure the net benefit at runtime (the bookkeeping dedup adds versus
+  the kernel time it removes), latch ON or OFF from the measured sign, and
+  periodically re-probe.
 
-Any value other than `off`/`on`/`auto` — including an empty `--dedup=` — is
-rejected with a non-zero exit; there is no silent fallback. An explicit `--dedup`
-value takes precedence over `BWAMEM3_DEDUP`, and when the flag is set an invalid
-`BWAMEM3_DEDUP` mode is ignored rather than fatal.
+The default is **`auto`** on every architecture. On a 5M-pair WGS sample (hg38,
+`-t 16`), forced on versus off, dedup cut wall time 1.6% on Graviton 4 (measured
+before the in-place scoring, every-byte fingerprint and open table). On x86
+(clang 19, `--compat=bwa-mem2`, 4–8 interleaved runs per cell with an off-versus-off
+control, output identical; Sapphire Rapids, Zen 3, Zen 4 at AVX2 and AVX-512) `auto` latches on for WGS,
+where it is within noise to 0.7% faster than `off` (0.7% less CPU on Sapphire
+Rapids single-end), and on a low-duplicate input (chr21 real reads) it latches off
+within the first 24 batches, so it avoids the ~1% that forcing dedup on costs
+there. `off` and `on` remain available. Alignment records are byte-identical in
+every mode (headers excluded).
 
-Three expert env knobs tune the `auto` controller (env-only, no CLI flag). Each is
-full-string parsed: a malformed or out-of-range value is fatal, and trailing
+Any `--dedup` value other than `off`/`on`/`auto` — including an empty `--dedup=` —
+is rejected with a non-zero exit. An explicit `--dedup` value takes precedence over
+`BWAMEM3_DEDUP`.
+
+Three env knobs (env-only, no CLI flag) set the mode and tune the `auto`
+controller. The two numeric ones are full-string parsed: a malformed or out-of-range value is fatal, and trailing
 non-numeric junk (`2x`, `12M`) is rejected rather than accepted as a numeric prefix.
 
 - `BWAMEM3_DEDUP` — override the mode (`off`/`on`/`auto`); same values as the flag.
-  An unrecognized mode is fatal (unless an explicit `--dedup` flag overrides it).
+  An unrecognized or empty value prints a warning and the default (`auto`)
+  applies. It is the only mode knob that warns: a bad `BWAMEM3_DEDUP_READS` or
+  `BWA3_KS_DEDUP` still exits.
 - `BWAMEM3_DEDUP_Z` — the z-score confidence threshold for latching and for
   confirming a re-probe (a number > 0). Reversing an existing latch needs a
   higher bar, `BWAMEM3_DEDUP_Z + 1`, so noise near break-even cannot flap the

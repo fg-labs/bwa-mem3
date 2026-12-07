@@ -393,6 +393,60 @@ TEST_CASE("mem_pair: the pair window is inclusive at both ends"
     }
 }
 
+TEST_CASE("mem_pair: many tied hits and batches that reuse or nudge the statistics agree with the oracle"
+          * doctest::test_suite("unit/pair")) {
+    // mem_pair memoises the insert-size term per thread and batch (PairPenaltyMemo) and picks
+    // the best pair in one scan (mem_pair_pick). Here consecutive calls on this thread keep the
+    // same statistics (memo hits) or change exactly one field of one orientation (the memo must
+    // re-key), and the ends hold many hits whose scores come from a small set, so the
+    // candidate list is long and its scores tie heavily: sub and n_sub then depend on every
+    // candidate, not just the top two.
+    OptGuard g;
+    Bns B(2, 50000);
+    std::mt19937_64 rng(20261117);
+    mem_pestat_t pes[4];
+    for (int d = 0; d < 4; ++d) {
+        pes[d].failed = d == 0;
+        pes[d].avg = 300 + 40 * d;
+        pes[d].std = d == 3 ? 0. : 25. + 10 * d;
+        pes[d].low = 120;
+        pes[d].high = 520 + 30 * d;
+    }
+    int many = 0, tied = 0;
+    for (int iter = 0; iter < 300; ++iter) {
+        CAPTURE(iter);
+        if (iter % 3 == 2) {   // nudge one field of one orientation; the others keep their slots
+            const int d = 1 + (int)(rng() % 3);
+            switch (rng() % 4) {
+            case 0: pes[d].low = 100 + (int)(rng() % 60); break;
+            case 1: pes[d].high = 450 + (int)(rng() % 200); break;
+            case 2: pes[d].avg += (double)(rng() % 7) - 3.; break;
+            default: pes[d].std = (double)(rng() % 50); break;   // 0 included
+            }
+        }
+        std::vector<mem_alnreg_t> regs[2];
+        for (int r = 0; r < 2; ++r) {
+            const int n = 8 + (int)(rng() % 40);
+            for (int i = 0; i < n; ++i) {
+                const int rid = (int)(rng() % 2);
+                const int64_t pos = 2000 + (int64_t)(rng() % 1500);
+                const int score = 90 + 2 * (int)(rng() % 4);
+                regs[r].push_back(rng() % 2 ? B.rev(rid, pos, score) : B.fwd(rid, pos, score));
+            }
+        }
+        const int n_pri[2] = {(int)regs[0].size(), (int)regs[1].size()};
+        const int id = (int)(rng() % 1000000);
+        const PairResult want = oracle_pair(g.o, B, pes, regs, id, n_pri);
+        const PairResult got = run_pair(g.o, B, pes, regs, id, n_pri);
+        check_pair(got, want);
+        many += want.n_sub >= 10;
+        tied += want.ret > 0 && want.sub == want.ret;
+    }
+    // The long, tied lists must actually occur.
+    CHECK(many > 100);
+    CHECK(tied > 30);
+}
+
 TEST_CASE("mem_proper_pair_extra_flag: the unpaired rule's window is inclusive"
           * doctest::test_suite("unit/pair")) {
     // When no pair is resolved (an end with two primary hits, or no pair in the

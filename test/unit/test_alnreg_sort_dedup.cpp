@@ -49,6 +49,7 @@
 #include "alnreg_rescue_fixture.h"
 #include "run_in_child.h"   // forked death test
 #include "temp_dir.h"
+#include "wang_hash64.h"  // the oracle's own copy of hash_64, so a change to the library's is caught
 
 namespace {
 
@@ -289,20 +290,20 @@ extern void bwamem3_dedup_incr_re_stats(unsigned long *calls, unsigned long *bud
 extern void bwamem3_dedup_incremental_set(int on);
 extern void bwamem3_dedup_incr_stats(unsigned long *calls, unsigned long *budget_exhausted,
                                      unsigned long *tie_fallback, unsigned long *moves, int reset);
-// The primary-marking sorts (mem_mark_primary_se): the same tie-detected
-// pdqsort scheme on the (score, is_alt, hash) comparators, against the
-// unconditional introsort they must reproduce. As for every sort here, the
-// contract under test is the RESULT; whether the pdqsort fast path was engaged
-// (rather than the introsort it must equal) is not observable from the array
-// and is covered by the whole-aligner throughput measurement, not by this file.
-extern void bwamem3_primary_sort_by_hash(int n, mem_alnreg_t *a);
-extern void bwamem3_primary_sort_by_hash_exact(int n, mem_alnreg_t *a);
-extern void bwamem3_primary_sort_by_hash_alt(int n, mem_alnreg_t *a);
-extern void bwamem3_primary_sort_by_hash_alt_exact(int n, mem_alnreg_t *a);
+// The primary-marking sorts (mem_mark_primary_se): (key, hash, index) pair
+// sorts on the (score, is_alt, hash) comparators, the hash derived from the read
+// id and each region's entry index rather than stored in the region, against
+// the klib introsort over (region, hash) records they must reproduce, and the
+// whole of mem_mark_primary_se against the stored-hash form it replaced.
+extern void bwamem3_primary_sort_hlt(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out);
+extern void bwamem3_primary_sort_hlt_capped(int n, mem_alnreg_t *a, int64_t id, uint64_t *hash_out,
+                                            int hash_cap);
+extern void bwamem3_primary_sort_hlt2(int n, mem_alnreg_t *a, uint64_t *hash);
+extern void bwamem3_primary_sort_ref(int n, mem_alnreg_t *a, uint64_t *hash, int alt);
+extern int bwamem3_mark_primary_se_ref(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id);
 // The orders the fast sorts use (the branch-free by-score spelling, the packed
 // primary-marking keys) against the comparators they stand in for.
-extern int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b);
-extern void bwamem3_primary_sort_stats(unsigned long *fast, unsigned long *fallback, int reset);
+extern int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b, uint64_t ha, uint64_t hb);
 
 namespace {
 
@@ -542,25 +543,20 @@ bool incr_agrees_scattered(Rng &rng, const std::vector<mem_alnreg_t> &in, bool *
         if (tied_by_score(e[i - 1], e[i])) { *saw_tie = true; break; }
     return same_records(f, e);
 }
-// A tie under either primary-marking comparator: equal score, is_alt and hash.
-bool tied_by_hash(const mem_alnreg_t &x, const mem_alnreg_t &y) {
-    return x.score == y.score && x.is_alt == y.is_alt && x.hash == y.hash;
-}
-
-// Regions as mem_mark_primary_se sees them: random score/is_alt, and a hash
-// that is either distinct per region (`hash_pool == 0`, the production case:
-// hash_64(id + i) is distinct per i) or drawn from a small pool so that ties
-// -- which in production need a 64-bit collision -- are common. seedcov is the
-// input index so a wrong permutation among tied records is observable.
-std::vector<mem_alnreg_t> primary_regs(Rng &rng, int n, int hash_pool) {
+// Regions as mem_mark_primary_se sees them: random score/is_alt from small
+// ranges, so equal (score, is_alt) runs are long and the order inside them is
+// decided by the tie-break hash alone. seedcov is the input index so a wrong
+// permutation is observable. `alt_pct` is the chance of an ALT hit; at 0 the
+// read has no ALT hit and the ALT re-sort does not run. Overlapping query
+// spans (q in [0, 150)) make mem_mark_primary_se_core mark secondaries.
+std::vector<mem_alnreg_t> primary_regs(Rng &rng, int n, int alt_pct = 50) {
     std::vector<mem_alnreg_t> v = random_regs(rng, n, 0);
     for (int i = 0; i < n; ++i) {
         mem_alnreg_t &r = v[static_cast<size_t>(i)];
         r.score = rng.in(30, 34);   // few distinct scores: long equal-score runs
-        r.is_alt = rng.in(0, 1);   // both comparators order on is_alt
-        r.hash = hash_pool > 0 ? 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(1 + rng.in(0, hash_pool - 1))
-                               : rng.next();
+        r.is_alt = rng.in(0, 99) < alt_pct ? 1 : 0;
         r.seedcov = i;
+        r.sub_n = rng.in(0, 2);     // mem_mark_primary_se adds to it, never resets it
     }
     return v;
 }
@@ -726,53 +722,161 @@ TEST_CASE("mem_sort_dedup_patch on a rescue sequence is byte-identical with the 
     CHECK(re_moves > 0);
     free(opt);
 }
-TEST_CASE("the primary-marking sorts are byte-identical to unconditional ks_introsort"
+TEST_CASE("mem_alnreg_t: the chain pointer covers exactly the secondary pair, and clearing it leaves both at 0"
           * doctest::test_suite("unit/alnreg_sort_dedup")) {
-    // Each variant is its own named SUBCASE so doctest reports and
-    // --subcase-filters them independently. A shared lambda holds the three
-    // hash regimes; the seed rides on with_alt so each variant draws its own
-    // inputs (vi=0 plain / vi=1 alt). Two distinctly-named subcases
-    // (not a loop of same-named ones) compose correctly with doctest's
-    // re-enter-per-subcase model.
-    struct Variant { sort_fn fast, exact; bool with_alt; };
-    auto check_variant = [](const Variant &v) {
-        const uint64_t s = v.with_alt ? 1u : 0u;
-        unsigned long fast = 0, fallback = 0;
-        {   // distinct hashes: the production shape (no ties, pdqsort path)
-            Rng rng(0x9e370010ULL + s);
-            bool saw_tie = false;
-            bwamem3_primary_sort_stats(NULL, NULL, 1);
-            for (int t = 0; t < 150; ++t)
-                CHECK(agrees(primary_regs(rng, 1 + t, 0), v.fast, v.exact, tied_by_hash, &saw_tie));
-            CHECK_FALSE(saw_tie);
-            // Every call from DEDUP_SORT_PDQ_MIN (9) regions up kept the fast path.
-            bwamem3_primary_sort_stats(&fast, &fallback, 1);
-            CHECK(fast == 150UL - 8UL);
-            CHECK(fallback == 0UL);
+    // Extension parks the chain pointer in the bytes of secondary and
+    // secondary_all, and mem_kernel2_core NULLs it at exit. The record must then
+    // read as calloc left it, with every other field untouched.
+    static mem_chain_t chain;
+    mem_alnreg_t a;
+    memset(&a, 0, sizeof a);
+    a.rid = 3, a.dedup_re_rank = 0, a.score = 77, a.truesc = 70, a.sub = 0, a.alt_sc = 0;
+    a.seedcov = 5, a.seedlen0 = 19, a.chain_n_hits = 2, a.frac_rep = 0.5f;
+    const mem_alnreg_t before = a;
+    a.c = &chain;
+    CHECK(a.c == &chain);
+    a.c = NULL;
+    CHECK(a.secondary == 0);
+    CHECK(a.secondary_all == 0);
+    CHECK(memcmp(&a, &before, sizeof a) == 0);
+    CHECK(sizeof(mem_alnreg_t) == 88);
+}
+
+TEST_CASE("the primary-marking sorts give the introsort's array, deriving the hashes from the read id"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // Every size from 1 to 150 and both sorts. The reference is the klib
+    // introsort over (region, hash) records with hash_64(id + i) beside region
+    // i, the array bwa-mem2 sorted when the hash lived in the region. Both the
+    // regions (byte for byte) and the hashes that come back must match.
+    Rng rng(0x9e370010ULL);
+    const int64_t ids[] = {0, 1, 7, 1000003, INT64_C(1) << 40, INT64_MAX - 200};
+    for (int t = 0; t < 150; ++t) {
+        const int n = 1 + t;
+        const int64_t id = ids[t % 6];
+        CAPTURE(n);
+        CAPTURE(id);
+        const std::vector<mem_alnreg_t> in = primary_regs(rng, n);
+        // The hashes on entry, as the stored-hash code stamped them.
+        std::vector<uint64_t> h_in(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) h_in[static_cast<size_t>(i)] = bwa_tests::wang_hash64(static_cast<uint64_t>(id + i));
+        {
+            std::set<uint64_t> distinct(h_in.begin(), h_in.end());
+            REQUIRE(distinct.size() == h_in.size());   // the hash is a bijection
         }
-        {   // colliding hashes: the introsort fallback
-            Rng rng(0x9e370020ULL + s);
-            bool saw_tie = false;
-            for (int t = 0; t < 150; ++t)
-                CHECK(agrees(primary_regs(rng, 1 + t, 3), v.fast, v.exact, tied_by_hash, &saw_tie));
-            CHECK(saw_tie);
-            bwamem3_primary_sort_stats(&fast, &fallback, 1);
-            CHECK(fallback > 0UL);
-        }
-        {   // mixed
-            Rng rng(0x9e370030ULL + s);
-            bool saw_tie = false;
-            for (int t = 0; t < 150; ++t)
-                CHECK(agrees(primary_regs(rng, 1 + t, 1 + t), v.fast, v.exact, tied_by_hash, &saw_tie));
-            CHECK(saw_tie);
-        }
-    };
-    SUBCASE("plain primary-marking sort (by hash)") {
-        check_variant({bwamem3_primary_sort_by_hash, bwamem3_primary_sort_by_hash_exact, false});
+        // First sort.
+        std::vector<mem_alnreg_t> f(in), e(in);
+        std::vector<uint64_t> hf(static_cast<size_t>(n)), he(h_in);
+        bwamem3_primary_sort_hlt(n, f.data(), id, hf.data());
+        bwamem3_primary_sort_ref(n, e.data(), he.data(), 0);
+        CHECK(same_records(f, e));
+        CHECK(hf == he);
+        // The ALT re-sort, from where the first left the regions and hashes.
+        bwamem3_primary_sort_hlt2(n, f.data(), hf.data());
+        bwamem3_primary_sort_ref(n, e.data(), he.data(), 1);
+        CHECK(same_records(f, e));
+        CHECK(hf == he);
     }
-    SUBCASE("alt-aware primary-marking sort (by hash)") {
-        check_variant({bwamem3_primary_sort_by_hash_alt, bwamem3_primary_sort_by_hash_alt_exact, true});
+}
+
+TEST_CASE("the primary-marking sorts order long tie runs and extreme keys by hash"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // The sorts order one (key, position) word per region and then put each run
+    // of equal (score, is_alt) in hash order. Cover runs of every length up to
+    // the whole call (one score), the extreme scores, and all four values of the
+    // signed 2-bit is_alt.
+    Rng rng(0x9e370012ULL);
+    const int scores[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
+    for (int t = 0; t < 240; ++t) {
+        // The second half stays at 2..6 regions, across the small-call path's bound.
+        const int n = t < 120 ? 2 + static_cast<int>(rng.next() % 300) : 2 + t % 5;
+        const int n_scores = 1 + t % 4, n_alts = 1 + (t / 4) % 4;
+        const int64_t id = static_cast<int64_t>(rng.next() >> 1) - (INT64_C(1) << 62);
+        CAPTURE(n);
+        CAPTURE(t);
+        std::vector<mem_alnreg_t> f = primary_regs(rng, n);
+        for (mem_alnreg_t &r : f) {
+            r.score = scores[(t + static_cast<int>(rng.next() % n_scores)) % 7];
+            r.is_alt = static_cast<int>(rng.next() % n_alts) - 2;
+        }
+        std::vector<mem_alnreg_t> e(f);
+        std::vector<uint64_t> hf(static_cast<size_t>(n)), he(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) he[static_cast<size_t>(i)] = bwa_tests::wang_hash64(static_cast<uint64_t>(id + i));
+        bwamem3_primary_sort_hlt(n, f.data(), id, hf.data());
+        bwamem3_primary_sort_ref(n, e.data(), he.data(), 0);
+        CHECK(same_records(f, e));
+        CHECK(hf == he);
+        bwamem3_primary_sort_hlt2(n, f.data(), hf.data());
+        bwamem3_primary_sort_ref(n, e.data(), he.data(), 1);
+        CHECK(same_records(f, e));
+        CHECK(hf == he);
     }
+}
+
+TEST_CASE("the primary-marking first sort keeps the full-hash order when truncated hashes tie"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // The first sort orders 64-bit words holding only the top bits of each hash,
+    // and falls back to the 128-bit words when two words tie above the position.
+    // Capping the hash bits (1..20) makes those ties common; uncapped (64) covers
+    // the normal path with key ranges from one value to the full 34 bits. Every
+    // call must give the introsort's array and hashes.
+    Rng rng(0x9e370014ULL);
+    const int scores[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
+    const int caps[] = {1, 2, 3, 5, 8, 12, 20, 64};
+    for (int t = 0; t < 480; ++t) {
+        const int n = 5 + static_cast<int>(rng.next() % 200);
+        const int cap = caps[t % 8];
+        const int64_t id = static_cast<int64_t>(rng.next() >> 1) - (INT64_C(1) << 62);
+        CAPTURE(n);
+        CAPTURE(cap);
+        std::vector<mem_alnreg_t> f = primary_regs(rng, n);
+        if (t % 3 == 1)
+            for (mem_alnreg_t &r : f) r.score = scores[rng.next() % 7];
+        if (t % 3 == 2)
+            for (mem_alnreg_t &r : f) r.score = 40 + static_cast<int>(rng.next() % 3);
+        std::vector<mem_alnreg_t> e(f);
+        std::vector<uint64_t> hf(static_cast<size_t>(n)), he(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) he[static_cast<size_t>(i)] = bwa_tests::wang_hash64(static_cast<uint64_t>(id + i));
+        bwamem3_primary_sort_hlt_capped(n, f.data(), id, hf.data(), cap);
+        bwamem3_primary_sort_ref(n, e.data(), he.data(), 0);
+        CHECK(same_records(f, e));
+        CHECK(hf == he);
+    }
+}
+
+TEST_CASE("mem_mark_primary_se is field-for-field the stored-hash form on equal-score, ALT and overlapping hits"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // The whole marking, not just the sorts: secondary, secondary_all, sub,
+    // sub_n, alt_sc, the order of the regions and the n_pri return, compared
+    // byte for byte against the stored-hash reference on the same input. The
+    // fixtures cover reads with no ALT hit, all-ALT reads (n_pri == 0), mixed
+    // reads (the re-sort and the second marking round), and n == 1.
+    mem_opt_t *opt = mem_opt_init();
+    Rng rng(0x9e370011ULL);
+    const int alt_pcts[] = {0, 100, 30, 70};
+    int mixed = 0, all_alt = 0, no_alt = 0, with_secondary = 0;
+    for (int t = 0; t < 600; ++t) {
+        const int n = 1 + static_cast<int>(rng.next() % 40);
+        const int alt_pct = alt_pcts[t % 4];
+        const int64_t id = static_cast<int64_t>(rng.next() >> 2);
+        CAPTURE(t);
+        std::vector<mem_alnreg_t> f = primary_regs(rng, n, alt_pct);
+        std::vector<mem_alnreg_t> e(f);
+        const int nf = mem_mark_primary_se(opt, n, f.data(), id);
+        const int ne = bwamem3_mark_primary_se_ref(opt, n, e.data(), id);
+        CHECK(nf == ne);
+        CHECK(same_records(f, e));
+        if (ne > 0 && ne < n) ++mixed;
+        else if (ne == 0) ++all_alt;
+        else ++no_alt;
+        for (const mem_alnreg_t &r : f)
+            if (r.secondary >= 0) { ++with_secondary; break; }
+    }
+    // Each branch of the marking ran.
+    CHECK(mixed > 0);
+    CHECK(all_alt > 0);
+    CHECK(no_alt > 0);
+    CHECK(with_secondary > 0);
+    free(opt);
 }
 
 namespace {
@@ -892,6 +996,44 @@ TEST_CASE("the incremental `re` sort takes the introsort fallback on equal-`re` 
     unsigned long tie = 0;
     bwamem3_dedup_incr_re_stats(NULL, NULL, &tie, NULL, NULL, 1);
     CHECK(tie > 0);
+}
+
+TEST_CASE("the `re` sorts keep the pair order when an `re` cannot be packed into a word"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // Both `re` permutation sorts order packed words, (re + 2^39) << 24 | index,
+    // which need -2^39 <= re < 2^39. Any other `re` must send the call to the pair
+    // sort with the same array out; and the values just inside must sort right.
+    const int64_t B = INT64_C(1) << 39;
+    const int64_t bad[] = {B, B + 37, INT64_MAX, -B - 1, INT64_MIN};
+    const int64_t edge[] = {-B, B - 1, -1};
+    Rng rng(0x9e370070ULL);
+    for (int pool = 0; pool <= 4; pool += 4) {   // tie-free, then tie-heavy
+        bool saw_tie = false;
+        for (int t = 0; t < 120; ++t) {
+            std::vector<mem_alnreg_t> a = random_regs(rng, 9 + t, pool);
+            const int64_t v = (t % 2) ? bad[t % 5] : edge[t % 3];
+            mem_alnreg_t &r = a[static_cast<size_t>(rng.in(0, static_cast<int>(a.size()) - 1))];
+            r.re = v;
+            r.rb = v;   // only `re` is read by these sorts; v - 30 would overflow at INT64_MIN
+            CHECK(agrees(a, bwamem3_dedup_perm_sort_by_re, bwamem3_dedup_sort_by_re_exact,
+                         tied_by_re, &saw_tie));
+            CHECK(agrees(a, bwamem3_dedup_incr_sort_by_re, bwamem3_dedup_sort_by_re_exact,
+                         tied_by_re, &saw_tie));
+        }
+        CHECK(saw_tie == (pool > 0));
+    }
+    // The incremental sort counts only the calls it runs itself: an unpackable
+    // `re` hands the call to the permutation sort.
+    bwamem3_dedup_incr_re_stats(NULL, NULL, NULL, NULL, NULL, 1);
+    std::vector<mem_alnreg_t> ok = random_regs(rng, 40, 0), out = ok;
+    out[7].re = B;
+    std::vector<mem_alnreg_t> x(ok);
+    bwamem3_dedup_incr_sort_by_re(static_cast<int>(x.size()), x.data());
+    x = out;
+    bwamem3_dedup_incr_sort_by_re(static_cast<int>(x.size()), x.data());
+    unsigned long calls = 0;
+    bwamem3_dedup_incr_re_stats(&calls, NULL, NULL, NULL, NULL, 1);
+    CHECK(calls == 1);
 }
 
 TEST_CASE("the dedup-only pass's fixed-point report is exact"
@@ -1229,7 +1371,7 @@ TEST_CASE("each fast-sort order agrees with the comparator it stands in for"
     // is_alt field.
     Rng rng(0x9e370040ULL);
     const int64_t rbs[] = {0, 1, 2, INT64_MAX, INT64_MIN};
-    const uint64_t hashes[] = {0, 1, 2, UINT64_MAX};
+    const uint64_t hashes[] = {0, 1, 2, UINT64_MAX};   // the hash rides beside the region
     const int scores[] = {INT_MIN, INT_MIN + 1, -2, -1, 0, 1, INT_MAX - 1, INT_MAX};
     int n = 0;
     for (int t = 0; t < 20000; ++t) {
@@ -1237,11 +1379,265 @@ TEST_CASE("each fast-sort order agrees with the comparator it stands in for"
         memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
         a.score = scores[rng.next() % 8];     b.score = scores[rng.next() % 8];
         a.is_alt = (int)(rng.next() % 4) - 2; b.is_alt = (int)(rng.next() % 4) - 2;
-        a.hash = hashes[rng.next() % 4];      b.hash = hashes[rng.next() % 4];
+        const uint64_t ha = hashes[rng.next() % 4], hb = hashes[rng.next() % 4];
         a.rb = rbs[rng.next() % 5];           b.rb = rbs[rng.next() % 5];
         a.qb = (int)(rng.next() % 3);         b.qb = (int)(rng.next() % 3);
-        CHECK(bwamem3_sort_orders_agree(&a, &b));
+        CHECK(bwamem3_sort_orders_agree(&a, &b, ha, hb));
         ++n;
     }
     CHECK(n == 20000);
+}
+
+TEST_CASE("the by-score sorts keep the pair order when an rb cannot be packed into a word"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // Both by-score permutation sorts order packed 64-bit words when the call's
+    // field ranges fit, else packed 128-bit words (score, rb + 2^39, qb, index),
+    // which need -2^39 <= rb < 2^39. Any other call goes to the pair sort with the
+    // same array out; values just inside, and the full range of score and qb, must
+    // sort right. Ties are forced (equal (score, rb, qb), a distinct seedcov) so
+    // the fallback runs too.
+    const int64_t B = INT64_C(1) << 39;
+    const int64_t bad[] = {B, B + 37, INT64_MAX, -B - 1, INT64_MIN};
+    const int64_t edge[] = {-B, B - 1, -1, 0};
+    const int qbs[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
+    const int scores[] = {INT_MIN, -1, 0, 1, INT_MAX};
+    Rng rng(0x9e370090ULL);
+    bool saw_tie = false;
+    for (int t = 0; t < 160; ++t) {
+        std::vector<mem_alnreg_t> a = random_regs(rng, 9 + t, 4);
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (rng.in(0, 3) == 0) a[i].qb = qbs[rng.in(0, 6)];
+            if (rng.in(0, 3) == 0) a[i].score = scores[rng.in(0, 4)];
+            if (rng.in(0, 5) == 0) a[i].rb = edge[rng.in(0, 3)];
+        }
+        if (t % 2) a[static_cast<size_t>(rng.in(0, static_cast<int>(a.size()) - 1))].rb = bad[t % 5];
+        if (t % 3 == 0)
+            for (size_t i = 1; i < a.size(); i += 4) { a[i] = a[i - 1]; a[i].seedcov = a[i - 1].seedcov + 1; }
+        CHECK(agrees(a, bwamem3_dedup_perm_sort_by_score, bwamem3_dedup_sort_by_score_exact,
+                     tied_by_score, &saw_tie));
+        CHECK(incr_agrees(a, &saw_tie));
+        CHECK(incr_agrees_scattered(rng, a, &saw_tie));
+    }
+    CHECK(saw_tie);
+    // The incremental sort counts only the calls it runs itself: an rb that fits
+    // neither word (outside the 128-bit word's range, and so far from the others
+    // that the 64-bit word's rb field alone needs 63 bits) hands the call to the
+    // permutation sort.
+    bwamem3_dedup_incr_stats(NULL, NULL, NULL, NULL, 1);
+    std::vector<mem_alnreg_t> ok = random_regs(rng, 40, 0), out = ok;
+    out[7].rb = INT64_MAX;
+    bool unused = false;
+    CHECK(incr_agrees(ok, &unused));
+    CHECK(incr_agrees(out, &unused));
+    unsigned long calls = 0;
+    bwamem3_dedup_incr_stats(&calls, NULL, NULL, NULL, 1);
+    CHECK(calls == 1);
+}
+
+TEST_CASE("the 64-bit by-score words sort right at every field width, up to and past 63 bits"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // The 64-bit word stores score, rb and qb as offsets from the call's extreme
+    // values in just the bits each range needs, plus the index. Pin each range to
+    // an exact width (both ends drawn), at total widths around the 63-bit limit,
+    // so calls on both sides of it run; bases sit anywhere in the field's type,
+    // negative included. Every call must give the exact sort's array.
+    Rng rng(0x9e3700b0ULL);
+    bool saw_tie = false;
+    long fits_63 = 0;
+    for (int t = 0; t < 3000; ++t) {
+        const int n = rng.in(9, 70);
+        int wi = 0;
+        while ((1 << wi) < n) ++wi;                       // bits for the index n - 1
+        const int total = rng.in(58, 66);                // around the 63-bit limit
+        int ws = rng.in(0, 32), wq = rng.in(0, 32);
+        if (ws + wq + wi > total) { ws = (total - wi) / 2; wq = total - wi - ws; }
+        if (ws > 32) ws = 32;
+        if (wq > 32) wq = 32;
+        int wr = total - wi - ws - wq;
+        if (wr < 0) wr = 0;
+        if (wr > 63) wr = 63;
+        if (ws + wq + wr + wi <= 63) ++fits_63;
+        // A field of width w spans [base, base + 2^w - 1] (width 0: one value),
+        // with the base drawn so the span fits the field's type.
+        auto span = [](int w) { return w == 0 ? UINT64_C(0) : (UINT64_C(1) << w) - 1; };
+        auto r64 = [&rng]() { return rng.next() << 11 ^ rng.next(); };
+        auto below = [&r64](uint64_t m) { return m == 0 ? r64() : r64() % m; };   // [0, m), m == 0 for 2^64
+        const uint64_t ss = span(ws), sq = span(wq), sr = span(wr);
+        const int64_t sbase = INT_MIN + static_cast<int64_t>(below((UINT64_C(1) << 32) - ss));
+        const int64_t qbase = INT_MIN + static_cast<int64_t>(below((UINT64_C(1) << 32) - sq));
+        const uint64_t rbase = static_cast<uint64_t>(INT64_MIN) + below(0 - sr);
+        std::vector<mem_alnreg_t> a = random_regs(rng, n, 0);
+        for (int i = 0; i < n; ++i) {
+            // Records 1, 2 and 3 take the top of the score, qb and rb spans, so
+            // each range is exactly its width.
+            const uint64_t ds = i == 1 ? ss : i == 0 ? 0 : below(ss + 1);
+            const uint64_t dq = i == 2 ? sq : i == 0 ? 0 : below(sq + 1);
+            const uint64_t dr = i == 3 ? sr : i == 0 ? 0 : below(sr + 1);
+            mem_alnreg_t &r = a[static_cast<size_t>(i)];
+            r.score = static_cast<int>(sbase + static_cast<int64_t>(ds));
+            r.qb = static_cast<int>(qbase + static_cast<int64_t>(dq));
+            r.rb = static_cast<int64_t>(rbase + dr);
+        }
+        for (int i = n - 1; i > 0; --i) std::swap(a[static_cast<size_t>(i)], a[static_cast<size_t>(rng.in(0, i))]);
+        if (t % 3 == 0)
+            for (size_t i = 1; i < a.size(); i += 5) { a[i] = a[i - 1]; a[i].seedcov = a[i - 1].seedcov + 1; }
+        CHECK(agrees(a, bwamem3_dedup_perm_sort_by_score, bwamem3_dedup_sort_by_score_exact,
+                     tied_by_score, &saw_tie));
+        CHECK(incr_agrees(a, &saw_tie));
+        CHECK(incr_agrees_scattered(rng, a, &saw_tie));
+    }
+    CHECK(saw_tie);
+    CHECK(fits_63 > 500);
+    CHECK(fits_63 < 2500);
+}
+
+TEST_CASE("the packed by-score words order as the comparator over the full score and qb range"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    Rng rng(0x9e3700a0ULL);
+    const int64_t B = INT64_C(1) << 39;
+    const int64_t rbs[] = {-B, -B + 1, -1, 0, 1, B - 2, B - 1};
+    const int qbs[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
+    const int scores[] = {INT_MIN, INT_MIN + 1, -1, 0, 1, INT_MAX - 1, INT_MAX};
+    for (int t = 0; t < 20000; ++t) {
+        mem_alnreg_t a, b;
+        memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+        a.score = scores[rng.next() % 7]; b.score = scores[rng.next() % 7];
+        a.rb = rbs[rng.next() % 7];       b.rb = rbs[rng.next() % 7];
+        a.qb = qbs[rng.next() % 7];       b.qb = qbs[rng.next() % 7];
+        CHECK(bwamem3_sort_orders_agree(&a, &b, 0, 1));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The whole pass against a reference built from the exact sorts, merges on
+// ---------------------------------------------------------------------------
+//
+// mem_sort_dedup_patch's sorts are checked one by one above. This drives the
+// whole pass with a real reference and query, so the window pass's colinear
+// merge (mem_patch_reg, bns != NULL) runs, against the pass written plainly:
+// klib introsort by `re`, the window pass, compaction, ranks, klib introsort by
+// score. Inputs mix pieces of one gapped alignment (mergeable), copies sharing an
+// end (`re` ties), near-copies (redundant) and unrelated loci.
+
+extern int mem_patch_reg(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                         uint8_t *query, const mem_alnreg_t *a, const mem_alnreg_t *b,
+                         int *_w, const int8_t *mat);
+
+namespace {
+
+// The pass as bwa-mem2 runs it, record for record (the window pass is the one
+// in src/bwamem.cpp; only the sorts differ in how they are run).
+int ref_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                         uint8_t *query, int n, mem_alnreg_t *a, bool *saw_re_tie) {
+    if (n <= 1) return n;
+    bwamem3_dedup_sort_by_re_exact(n, a);
+    for (int i = 1; i < n; ++i) if (a[i].re == a[i - 1].re) *saw_re_tie = true;
+    for (int i = 0; i < n; ++i) a[i].n_comp = 1;
+    for (int i = 1; i < n; ++i) {
+        mem_alnreg_t *p = &a[i];
+        if (p->rid != a[i - 1].rid || p->rb >= a[i - 1].re + opt->max_chain_gap) continue;
+        for (int j = i - 1; j >= 0 && p->rid == a[j].rid && p->rb < a[j].re + opt->max_chain_gap; --j) {
+            mem_alnreg_t *q = &a[j];
+            int score, w;
+            if (q->qe == q->qb) continue;
+            const int64_t or_ = q->re - p->rb;
+            const int64_t oq = q->qb < p->qb ? q->qe - p->qb : p->qe - q->qb;
+            const int64_t mr = std::min(q->re - q->rb, p->re - p->rb);
+            const int64_t mq = std::min(q->qe - q->qb, p->qe - p->qb);
+            if (mem_overlap_redundant(opt, or_, mr) && mem_overlap_redundant(opt, oq, mq)) {
+                if (p->score < q->score) { p->qe = p->qb; break; }
+                else q->qe = q->qb;
+            } else if (q->rb < p->rb &&
+                       (score = mem_patch_reg(opt, bns, pac, query, q, p, &w, opt->mat)) > 0) {
+                mem_alnreg_add_comp(p, q);
+                p->seedcov = std::max(p->seedcov, q->seedcov);
+                p->sub = std::max(p->sub, q->sub);
+                p->csub = std::max(p->csub, q->csub);
+                p->qb = q->qb, p->rb = q->rb;
+                p->truesc = p->score = score;
+                p->w = w;
+                q->qb = q->qe;
+            }
+        }
+    }
+    int m = 0;
+    for (int i = 0; i < n; ++i)
+        if (a[i].qe > a[i].qb) a[m++] = a[i];
+    for (int i = 0; i < m; ++i) a[i].dedup_re_rank = i + 1;
+    bwamem3_dedup_sort_by_score_exact(m, a);
+    return m;
+}
+
+}  // namespace
+
+TEST_CASE("mem_sort_dedup_patch with merges on matches the plain pass built from the exact sorts"
+          * doctest::test_suite("unit/alnreg_sort_dedup")) {
+    // A random 6 kb forward strand. The read is ref[2000, 2100) + ref[2103, 2203):
+    // one alignment with a 3 bp deletion at query 100, so pieces from either side
+    // are colinear and mem_patch_reg merges them (score 200 - 9 vs 200 predicted).
+    const int64_t L = 6000;
+    Rng rng(0x9e370080ULL);
+    std::vector<uint8_t> ref((size_t)L), pac((size_t)(L + 3) / 4, 0);
+    for (int64_t i = 0; i < L; ++i) {
+        ref[(size_t)i] = (uint8_t)(rng.next() & 3);
+        pac[(size_t)(i >> 2)] |= (uint8_t)(ref[(size_t)i] << ((~i & 3) << 1));
+    }
+    std::vector<uint8_t> query;
+    for (int64_t i = 2000; i < 2100; ++i) query.push_back(ref[(size_t)i]);
+    for (int64_t i = 2103; i < 2203; ++i) query.push_back(ref[(size_t)i]);
+    bntseq_t bns;
+    memset(&bns, 0, sizeof bns);
+    bns.l_pac = L;
+    mem_opt_t *opt = mem_opt_init();
+
+    // A piece of the true alignment: query [qb, qe) on one side of the deletion.
+    auto piece = [&](int qb, int qe) {
+        const int64_t off = qb < 100 ? 2000 : 2003;
+        return reg(off + qb, off + qe, qb, qe, qe - qb);
+    };
+    int merged = 0, trials_with_tie = 0;
+    for (int t = 0; t < 400; ++t) {
+        std::vector<mem_alnreg_t> in;
+        const int n = 2 + t % 40;
+        bool tie = false;
+        while ((int)in.size() < n) {
+            const int kind = rng.in(0, 5);
+            if (kind <= 1) {   // a piece left or right of the deletion
+                const int left = rng.in(0, 1);
+                const int lo = left ? 0 : 100, hi = left ? 100 : 200;
+                const int qb = rng.in(lo, hi - 30), qe = rng.in(qb + 20, hi);
+                in.push_back(piece(qb, qe));
+            } else if (kind == 2 && !in.empty()) {   // shares an end with an earlier record
+                mem_alnreg_t b = in[(size_t)rng.in(0, (int)in.size() - 1)];
+                const int cut = rng.in(1, 15);
+                if (b.qe - b.qb > cut + 5) { b.qb += cut; b.rb += cut; b.score -= cut; }
+                b.score += rng.in(-2, 2);
+                in.push_back(b);
+            } else if (kind == 3 && !in.empty()) {   // near-copy: redundant with it
+                mem_alnreg_t b = in[(size_t)rng.in(0, (int)in.size() - 1)];
+                b.score = rng.in(5, 120);
+                in.push_back(b);
+            } else {   // an unrelated locus, sometimes overlapping another one
+                const int64_t rb = rng.in(0, 3) ? 3000 + 37 * rng.in(0, 60) : 2000 + rng.in(0, 150);
+                const int len = rng.in(20, 120), qb = rng.in(0, 200 - len);
+                in.push_back(reg(rb, rb + len, qb, qb + len, rng.in(5, 120)));
+            }
+            in.back().seedcov = rng.in(0, 1000);   // tells copies apart byte-wise
+        }
+        std::vector<mem_alnreg_t> got(in), want(in);
+        std::vector<uint8_t> q1(query), q2(query);
+        const int ng = mem_sort_dedup_patch(opt, &bns, pac.data(), q1.data(), (int)got.size(),
+                                            got.data(), NULL);
+        const int nw = ref_sort_dedup_patch(opt, &bns, pac.data(), q2.data(), (int)want.size(),
+                                            want.data(), &tie);
+        REQUIRE(ng == nw);
+        got.resize((size_t)ng);
+        want.resize((size_t)nw);
+        CHECK(same_records(got, want));
+        for (int i = 0; i < nw; ++i) merged += want[(size_t)i].n_comp > 1;
+        trials_with_tie += tie;
+    }
+    CHECK(merged > 0);           // the patch branch really ran
+    CHECK(trials_with_tie > 0);  // and equal-`re` ties reached the window pass
+    free(opt);
 }

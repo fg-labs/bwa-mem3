@@ -479,8 +479,8 @@ path rebuilds the same value at the result store: `max(h0, final byte maximum)` 
 whose maximum ever advanced, and `h0` otherwise.)
 
 Negative seed scores occur only under **`--meth`**, where a seed found in converted space is
-rescored in original space. There the extension-DP dedup (`--dedup`, default `auto`) latches
-on or off from measured wall time and changes which pairs share a group, so identical
+rescored in original space. There, before the fix, the extension-DP dedup's state (`--dedup`,
+default `auto`, which latches on or off from measured wall time) changed which pairs share a group, so identical
 `--meth` runs could place a few MAPQ-0 multi-mapper pairs differently (`XA`/`HN` changing,
 occasionally the pair moving to another contig). With the fix, `--meth` output no longer
 depends on the dedup state, the thread count, or the SIMD tier (AVX2 matches AVX-512BW).

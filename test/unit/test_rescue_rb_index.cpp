@@ -12,12 +12,14 @@
 //   - removals, which must discard the copy;
 //   - a removal masked by a push (n unchanged, so not a count match), which must also discard it,
 //     and whose stale copy would have answered wrongly.
-// The last cases run mem_matesw_batch_post itself on a one-contig fixture. They check the rb values
+// The next cases run mem_matesw_batch_post itself on a one-contig fixture. They check the rb values
 // it reports in mem_rescue_pushed_rb_t against the regions it inserted:
 //   - one rescue, and two rescues in one call;
 //   - existing regions outside the skip windows, which must be kept;
 //   - an existing region outside the window that the rescued region makes redundant, which the
 //     call's dedup drops, so the count check must discard the copy.
+// The last case runs mem_matesw_batch_pre on the same fixture: the pair arrays must grow for the
+// four orientation slots (gar) of every anchor, including one that queues no rescue job.
 // Fixtures are built in memory.
 #include "doctest/doctest.h"
 
@@ -25,6 +27,7 @@ extern "C" {
 #include "bntseq.h"
 }
 #include "bwamem.h"
+#include "rescue_band.h"
 #include "rescue_rb_index.h"
 
 #include <algorithm>
@@ -382,5 +385,127 @@ TEST_CASE("mem_matesw_batch_post reports the rb of each region it pushes (mem_re
         CHECK(pushed_rb.n == 0);
         CHECK(ma.n == 0);
         free(ma.a);
+    }
+}
+
+// Every anchor takes four gar slots (gar[gcnt .. gcnt + 3], this tid's seqPairArrayAux read as
+// int32_t), including an anchor that queues no SW job. mem_matesw_batch_pre must grow the pair
+// arrays for those slots too, not only for the jobs it queues: a rescue round whose anchors are
+// all skipped would otherwise write past the arrays. The arrays here are allocated larger than
+// wsize claims, so the old code's writes stay inside them and the checks are on the grown
+// capacity. The second case grows the arrays and then queues a job in the same call, so the job
+// must land in the grown (moved) Left128 array and its regid in the grown gar.
+TEST_CASE("mem_matesw_batch_pre grows the pair arrays for the gar slots of an anchor with no job"
+          * doctest::test_suite("unit/matesw_capacity"))
+{
+    PostFixture f;
+    // Frees what the calls below grow or create, also when a REQUIRE throws.
+    struct Release {
+        mem_cache &m;
+        ~Release()
+        {
+            free(m.seqPairArrayAux[0]);
+            free(m.seqPairArrayLeft128[0]);
+            free(m.seqPairArrayRight128[0]);
+            free(m.rescue_skip_set[0]);
+            free(m.rescue_narrow[0]);
+            rescue_band_batch_free(m.rescue_band[0]);
+        }
+    } release{f.mmc};
+    const int64_t per_pair = (int64_t)(sizeof(SeqPair) / sizeof(int32_t));
+    const int64_t wsize0 = 4;
+    const int32_t gcnt = (int32_t)((wsize0 + MAX_LINE_LEN) * per_pair);   // first slot past wsize0
+    const size_t real_pairs = (size_t)((gcnt + 4 + per_pair - 1) / per_pair) + MAX_LINE_LEN;
+    const int64_t buf_len = 4096;
+    std::vector<uint8_t> ref_buf((size_t)buf_len + MAX_LINE_LEN), qer_buf((size_t)buf_len + MAX_LINE_LEN);
+    f.mmc.wsize[0] = wsize0;
+    f.mmc.seqPairArrayAux[0] = (SeqPair *) calloc(real_pairs, sizeof(SeqPair));
+    f.mmc.seqPairArrayLeft128[0] = (SeqPair *) calloc(real_pairs, sizeof(SeqPair));
+    f.mmc.seqPairArrayRight128[0] = (SeqPair *) calloc(real_pairs, sizeof(SeqPair));
+    REQUIRE(f.mmc.seqPairArrayAux[0] != nullptr);
+    REQUIRE(f.mmc.seqPairArrayLeft128[0] != nullptr);
+    REQUIRE(f.mmc.seqPairArrayRight128[0] != nullptr);
+    f.mmc.seqBufLeftRef[0] = ref_buf.data();
+    f.mmc.seqBufLeftQer[0] = qer_buf.data();
+    f.mmc.wsize_buf_ref[0] = buf_len;
+    f.mmc.wsize_buf_qer[0] = buf_len;
+    const mem_alnreg_t a = PostFixture::anchor_at(300);
+    const std::vector<uint8_t> ms = f.mate_at(400);
+    mem_alnreg_v ma;
+    std::memset(&ma, 0, sizeof(ma));
+    int32_t maxRefLen = 0, maxQerLen = 0;
+    // Every array must really hold the wsize it reports: writing all of it trips ASAN (CI's
+    // sanitizer unit run) if a grow updated wsize without reallocating one of them.
+    auto touch_all = [&]() {
+        const size_t bytes = (size_t)(f.mmc.wsize[0] + MAX_LINE_LEN) * sizeof(SeqPair);
+        std::memset(f.mmc.seqPairArrayAux[0], 0, bytes);
+        std::memset(f.mmc.seqPairArrayLeft128[0], 0, bytes);
+        std::memset(f.mmc.seqPairArrayRight128[0], 0, bytes);
+    };
+    SUBCASE("an anchor that skips every orientation (no job)")
+    {
+        // known_skip 15: every orientation's distribution failed, so no job is queued.
+        const int pcnt = mem_matesw_batch_pre(f.opt, &f.bns, f.pac.data(), f.pes, &a, PostFixture::l_ms,
+                                              ms.data(), nullptr, &ma, &f.mmc, 0, gcnt, maxRefLen, maxQerLen,
+                                              0, -1, 15);
+        CHECK(pcnt == 0);
+        CHECK((f.mmc.wsize[0] + MAX_LINE_LEN) * per_pair >= (int64_t)gcnt + 4);
+        const int32_t *gar = (const int32_t *) f.mmc.seqPairArrayAux[0];
+        for (int r = 0; r < 4; ++r) CHECK(gar[gcnt + r] == -1);
+        REQUIRE(f.mmc.rescue_skip_set_cap[0] > (gcnt >> 2));
+        CHECK(f.mmc.rescue_skip_set[0][gcnt >> 2] == 15);
+        touch_all();
+        // The next anchor's slots fit what the grow left: no second grow, nothing moves.
+        const int64_t wsize1 = f.mmc.wsize[0];
+        const SeqPair *aux1 = f.mmc.seqPairArrayAux[0], *left1 = f.mmc.seqPairArrayLeft128[0];
+        const SeqPair *right1 = f.mmc.seqPairArrayRight128[0];
+        CHECK(mem_matesw_batch_pre(f.opt, &f.bns, f.pac.data(), f.pes, &a, PostFixture::l_ms, ms.data(),
+                                   nullptr, &ma, &f.mmc, 0, gcnt + 4, maxRefLen, maxQerLen, 0, -1, 15) == 0);
+        CHECK(f.mmc.wsize[0] == wsize1);
+        CHECK(f.mmc.seqPairArrayAux[0] == aux1);
+        CHECK(f.mmc.seqPairArrayLeft128[0] == left1);
+        CHECK(f.mmc.seqPairArrayRight128[0] == right1);
+    }
+    SUBCASE("a gar-triggered grow preserves earlier orientation slots and queued jobs")
+    {
+        int32_t *old_gar = (int32_t *) f.mmc.seqPairArrayAux[0];
+        for (int32_t i = 0; i < gcnt; ++i) old_gar[i] = 17 + i;
+        const int queued = 3;
+        std::vector<SeqPair> old_left(queued), old_right(queued);
+        for (int i = 0; i < queued; ++i) {
+            std::memset(&old_left[i], 0x31 + i, sizeof(SeqPair));
+            std::memset(&old_right[i], 0x41 + i, sizeof(SeqPair));
+            std::memcpy(&f.mmc.seqPairArrayLeft128[0][i], &old_left[i], sizeof(SeqPair));
+            std::memcpy(&f.mmc.seqPairArrayRight128[0][i], &old_right[i], sizeof(SeqPair));
+        }
+        CHECK(mem_matesw_batch_pre(f.opt, &f.bns, f.pac.data(), f.pes, &a, PostFixture::l_ms,
+                                   ms.data(), nullptr, &ma, &f.mmc, queued, gcnt, maxRefLen, maxQerLen,
+                                   0, -1, 15) == queued);
+        CHECK(f.mmc.wsize[0] > wsize0);
+        const int32_t *gar = (const int32_t *) f.mmc.seqPairArrayAux[0];
+        for (int32_t i = 0; i < gcnt; ++i) CHECK(gar[i] == 17 + i);
+        for (int r = 0; r < 4; ++r) CHECK(gar[gcnt + r] == -1);
+        for (int i = 0; i < queued; ++i) {
+            CHECK(std::memcmp(&f.mmc.seqPairArrayLeft128[0][i], &old_left[i], sizeof(SeqPair)) == 0);
+            CHECK(std::memcmp(&f.mmc.seqPairArrayRight128[0][i], &old_right[i], sizeof(SeqPair)) == 0);
+        }
+        touch_all();
+    }
+    SUBCASE("an anchor that queues one job after the grow")
+    {
+        f.pes[0].failed = 0;
+        // known_skip 14: only orientation 0 (mate forward, at a larger coordinate) is rescued; the
+        // mate's bases are the reference at 400, inside that window, so the job is queued, and it
+        // must land in the grown (moved) Left128 array, its index in the grown gar.
+        const int pcnt = mem_matesw_batch_pre(f.opt, &f.bns, f.pac.data(), f.pes, &a, PostFixture::l_ms,
+                                              ms.data(), nullptr, &ma, &f.mmc, 0, gcnt, maxRefLen, maxQerLen,
+                                              0, -1, 14);
+        CHECK(pcnt == 1);
+        CHECK((f.mmc.wsize[0] + MAX_LINE_LEN) * per_pair >= (int64_t)gcnt + 4);
+        const int32_t *gar = (const int32_t *) f.mmc.seqPairArrayAux[0];
+        CHECK(gar[gcnt + 0] == 0);
+        for (int r = 1; r < 4; ++r) CHECK(gar[gcnt + r] == -1);
+        CHECK(f.mmc.seqPairArrayLeft128[0][0].len2 == (int) PostFixture::l_ms);
+        touch_all();
     }
 }

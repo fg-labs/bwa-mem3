@@ -25,6 +25,7 @@ struct alignas(32) Bsw8CVec256 {
     int32_t h0_raw[SIMD_WIDTH8], qlenw[SIMD_WIDTH8], mlenw[SIMD_WIDTH8], tlenw[SIMD_WIDTH8];
     SeqPair *pair[SIMD_WIDTH8];
     int nbeg, nend, ncol, minq;
+    int wg;   /* the group's band: w, or its widest band need under set_lane_band_slack */
     uint8_t *seq1, *seq2;
     int8_t *H, *F;
 };
@@ -260,6 +261,13 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
             const uint8_t *seq1p[SIMD_WIDTH8], *seq2p[SIMD_WIDTH8];
             int len1a[SIMD_WIDTH8], len2a[SIMD_WIDTH8];
             int vcol = 0, minq = 10000000;
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at its
+             * widest pair's need, as the batch wrappers' groups do (bsw_group_band). A lane moved
+             * in later keeps the band it started with (move_lane). */
+            const int wg = lane_band_slack_ >= 0
+                         ? bsw_group_band(w, p, std::min(SIMD_WIDTH8, numPairs - (sb0 + v * SIMD_WIDTH8)), lane_band_slack_)
+                         : w;
+            V.wg = wg;
             for (int l = 0; l < SIMD_WIDTH8; l++) {
                 int h0p = p[l].h0; if (h0p < 0) h0p = 0; if (h0p > 255) h0p = 255;
                 V.h0[l] = (uint8_t) h0p;
@@ -271,7 +279,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                 const int reach = p[l].len2 * maxsc + eb;
                 int max_ins = (int) ((double) (reach - o_ins) / e_ins + 1.0); if (max_ins < 1) max_ins = 1;
                 int max_del = (int) ((double) (reach - o_del) / e_del + 1.0); if (max_del < 1) max_del = 1;
-                int band = w; if (max_ins < band) band = max_ins; if (max_del < band) band = max_del;
+                int band = wg;
+                if (max_ins < band) band = max_ins; if (max_del < band) band = max_del;
                 V.myband[l] = (uint8_t) band;
                 V.tlenw[l] = p[l].len1; V.qlenw[l] = p[l].len2;
                 int ml = p[l].len2 + V.myband[l]; if (ml > p[l].len1) ml = p[l].len1;
@@ -302,6 +311,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
         auto row = [&](Bsw8CVec256 &V, const int i) -> uint64_t {
             int8_t *H_h = V.H, *F = V.F;
             const uint8_t *seq2SoA = V.seq2;
+            const int wr = V.wg;   /* the group's band: every lane's myband is at most this */
             const int minq = V.minq, vncol = V.ncol;
             __m256i head256     = _mm256_load_si256((const __m256i *) V.head);
             __m256i tail256     = _mm256_load_si256((const __m256i *) V.tail);
@@ -318,8 +328,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
             __m256i h00, h11, h10;
             __m256i s10 = _mm256_load_si256((const __m256i *) (V.seq1 + i * SIMD_WIDTH8));
             int beg = V.nbeg, end = V.nend;
-            if (beg < i - w) beg = i - w;
-            if (end > i + w + 1) end = i + w + 1;
+            if (beg < i - wr) beg = i - wr;
+            if (end > i + wr + 1) end = i + wr + 1;
             if (end > vncol) end = vncol;
             /* column -1: the h0-prefix deletion seed the plain wrapper keeps in H2 */
             h10 = zero256;
@@ -334,7 +344,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
             __m256i hqe256 = zero256, qfire256 = zero256;
 
             __m256i qlen_off256, qlen_valid256, cmpim_len256;
-            bsw8_row_lanes256(V.qlenw, V.mlenw, i, w, qlen_off256, qlen_valid256, cmpim_len256);
+            bsw8_row_lanes256(V.qlenw, V.mlenw, i, wr, qlen_off256, qlen_valid256, cmpim_len256);
 
             __m256i phead256 = head256, ptail256 = tail256;
             head256 = _mm256_max_epi8(head256, _mm256_sub_epi8(zero256, myband256));
@@ -623,6 +633,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
             for (int rr = r; rr < Sv.tlenw[sl]; rr++)
                 D.seq1[rr * SIMD_WIDTH8 + dl] = Sv.seq1[rr * SIMD_WIDTH8 + sl];
             if (Sv.nbeg < D.nbeg) D.nbeg = Sv.nbeg;
+            /* the receiving group's range must cover the lane's band, which it brought along */
+            if (Sv.wg > D.wg) D.wg = Sv.wg;
             if (Sv.nend > D.nend) D.nend = Sv.nend;
             for (int c = D.nbeg < 0 ? 0 : D.nbeg; c < ha; c++) {   /* see move_lane in bandedSWA_compact.inc */
                 D.H[c * SIMD_WIDTH8 + dl] = 0;

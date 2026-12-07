@@ -37,13 +37,8 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 #ifdef USE_MIMALLOC
 #include <stdlib.h>  /* strtol: MIMALLOC_PURGE_DELAY check */
 #include <string.h>  /* strlen */
-#include <strings.h> /* strncasecmp */
 #include <mimalloc.h>
-#if defined(__APPLE__)
-#include <crt_externs.h> /* _NSGetEnviron */
-#else
-extern "C" char **environ;
-#endif
+#include "mimalloc_env.h" /* mimalloc_env_entry */
 #endif
 
 
@@ -109,25 +104,6 @@ static void append_pg_cl_arg(kstring_t *pg, const char *arg)
 }
 
 #ifdef USE_MIMALLOC
-// The environment entry ("NAME=value") that mimalloc reads for option NAME, or
-// NULL when there is none. On POSIX mimalloc scans `environ` itself rather than
-// calling getenv(): it matches the name case-insensitively and takes the first
-// matching entry, so `mimalloc_purge_delay=1s` is read (and rejected) just like
-// the upper-case spelling. getenv() would miss it, so mirror the scan here.
-static const char *mimalloc_env_entry(const char *name)
-{
-#if defined(__APPLE__)
-    char **env = *_NSGetEnviron();
-#else
-    char **env = environ;
-#endif
-    const size_t len = strlen(name);
-    for (; env != NULL && *env != NULL; env++) {
-        if (strncasecmp(*env, name, len) == 0 && (*env)[len] == '=') return *env;
-    }
-    return NULL;
-}
-
 // Turn off mimalloc's page purging for `mem`, unless the user chose a purge
 // delay themselves.
 //
@@ -195,21 +171,24 @@ static void mem_set_mimalloc_defaults(int mimalloc_active)
             delay);
 }
 
-// Whether mimalloc is actually intercepting the standard allocator, not merely
-// linked. mi_version() resolves as long as libmimalloc is on the link line, so
-// linkage alone is a false-positive signal: a build that links a libmimalloc
-// which exports only the mi_* API (e.g. some distro/conda libmimalloc.so built
-// without the malloc override) still sends every real malloc/free to the
-// system allocator. Probe by allocating through the standard malloc and asking
-// mimalloc whether the pointer lives in one of its heap regions -- true only
-// when malloc was routed to mimalloc.
-static int mimalloc_overrides_malloc(void)
+// mimalloc_overrides_malloc (whether mimalloc intercepts malloc, not merely is
+// linked) is in mimalloc_env.h.
+
+// fastmap.cpp's per-batch purge (mem_batch_purge_setup / mem_batch_purge) calls these through
+// bwa3_mi_batch_purge_arm / _collect, so libbwa.a holds no mimalloc reference. Arm: make frees
+// mark their ranges for purging with a delay that never expires, unless an explicit
+// MIMALLOC_PURGE_DELAY or MIMALLOC_RESET_DELAY (any case) is set or mimalloc already purges;
+// returns NULL when armed, else why not.
+static const char *mem_mi_batch_purge_arm(void)
 {
-    void *probe = malloc(64);
-    int active = (probe != NULL) && mi_is_in_heap_region(probe);
-    free(probe);
-    return active;
+    if (mimalloc_env_entry("MIMALLOC_PURGE_DELAY") || mimalloc_env_entry("MIMALLOC_RESET_DELAY"))
+        return "an explicit MIMALLOC_PURGE_DELAY / MIMALLOC_RESET_DELAY wins";
+    if (mi_option_get(mi_option_purge_delay) >= 0) return "mimalloc already purges freed pages";
+    mi_option_set(mi_option_purge_delay, 1000L * 3600 * 24 * 365);  /* mark, never expire */
+    return NULL;
 }
+
+static void mem_mi_batch_purge_collect(void) { mi_collect(true); }
 #endif
 
 int main(int argc, char* argv[])
@@ -336,7 +315,12 @@ int main(int argc, char* argv[])
         fprintf(stderr, "-----------------------------\n");
 #ifdef USE_MIMALLOC
         // Before main_mem, so the index load and every batch run under it.
-        mem_set_mimalloc_defaults(mimalloc_overrides_malloc());
+        const int mimalloc_active = mimalloc_overrides_malloc();
+        mem_set_mimalloc_defaults(mimalloc_active);
+        if (mimalloc_active) {   // the batch purge's hooks (fastmap.cpp); left NULL otherwise
+            bwa3_mi_batch_purge_arm = mem_mi_batch_purge_arm;
+            bwa3_mi_batch_purge_collect = mem_mi_batch_purge_collect;
+        }
 #endif
 
         // The "SA compression enabled" banner used to print here, but that's
