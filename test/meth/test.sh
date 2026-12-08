@@ -91,12 +91,15 @@ if [[ "${ACTUAL_EOF%$'\n'}" != "${EXPECT_EOF}" ]]; then
 fi
 
 HDR="$("$SAMTOOLS" view -H "$BAM" 2>&1)"
-if echo "$HDR" | grep -qi 'truncated\|EOF marker is absent'; then
+# A herestring, not `echo "$HDR" | grep -q`: under pipefail a writer still
+# writing when grep -q exits at its first match dies of SIGPIPE (a race below
+# the pipe buffer, certain beyond it), and the 141 reads a match as a miss.
+if grep -qi 'truncated\|EOF marker is absent' <<< "$HDR"; then
     echo "FAIL: samtools reports truncated BAM"
     echo "$HDR"
     exit 1
 fi
-if ! echo "$HDR" | grep -q 'ID:bwa-mem3-meth'; then
+if ! grep -q 'ID:bwa-mem3-meth' <<< "$HDR"; then
     echo "FAIL: @PG ID:bwa-mem3-meth missing"
     exit 1
 fi

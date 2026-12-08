@@ -64,7 +64,7 @@ run() { # run <out.bam> <bam-threads>
     # comparison below pass without ever testing the thread pool.
     err="$("$BWA_MEM3" mem --bam=6 --bam-threads="$2" "$CHR22_FA" \
         reads.r1.fastq.gz reads.r2.fastq.gz 2>&1 > "$1")"
-    if [ "$2" -gt 0 ] && printf '%s' "$err" | grep -q "could not be applied"; then
+    if [ "$2" -gt 0 ] && [[ $err == *"could not be applied"* ]]; then
         echo "FAIL: --bam-threads=$2 fell back to serial compression: $err" >&2
         exit 1
     fi
@@ -144,7 +144,7 @@ mrun() { # mrun <out-basename> <bam-threads>
     # and fail if a positive --bam-threads silently degraded to serial.
     err="$("$BWA_MEM3" mem --meth --meth-scoring genomic -t 1 --bam=6 --bam-threads="$2" \
         "$METH_DIR/ref.fa" "$METH_DIR/r1.fq" "$METH_DIR/r2.fq" 2>&1 > "$METH_DIR/$1")"
-    if [ "$2" -gt 0 ] && printf '%s' "$err" | grep -q "could not be applied"; then
+    if [ "$2" -gt 0 ] && [[ $err == *"could not be applied"* ]]; then
         echo "FAIL: --meth --bam-threads=$2 fell back to serial compression: $err" >&2
         exit 1
     fi

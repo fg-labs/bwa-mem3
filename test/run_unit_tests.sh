@@ -132,25 +132,30 @@ if [[ ! -s "$FIXTURES/phix.fa.bwt.2bit.64" ||
     "$BWAMEM3" index --force "$FIXTURES/phix.fa" > /dev/null 2>&1 || fail "bwa-mem3 index on phix.fa failed"
 fi
 
+# Captured output is searched with a herestring, not `echo "$OUT" | grep -q`:
+# under pipefail, a writer still writing when grep -q exits at its first match
+# dies of SIGPIPE (a race below the pipe buffer, certain beyond it), and the
+# pipeline's 141 reads a match as a miss.
+
 # --- fmi_test --------------------------------------------------------------
 OUT="$(cd "$HERE" && ./fmi_test "$FIXTURES/phix.fa" "$FIXTURES/reads.fa" 10 19 1 2>&1)"
-echo "$OUT" | grep -q 'numReads = 10' || fail "fmi_test: numReads line missing"
-echo "$OUT" | grep -q 'totalSmems =' || fail "fmi_test: totalSmems line missing"
-echo "$OUT" | grep -qE '\[[0-9]+,[0-9]+\]' || fail "fmi_test: no SMEM output (PRINT_OUTPUT patch not applied?)"
+grep -q 'numReads = 10' <<< "$OUT" || fail "fmi_test: numReads line missing"
+grep -q 'totalSmems =' <<< "$OUT" || fail "fmi_test: totalSmems line missing"
+grep -qE '\[[0-9]+,[0-9]+\]' <<< "$OUT" || fail "fmi_test: no SMEM output (PRINT_OUTPUT patch not applied?)"
 ok "fmi_test"
 
 # --- smem2_test ------------------------------------------------------------
 OUT="$(cd "$HERE" && ./smem2_test "$FIXTURES/phix.fa" "$FIXTURES/smem2_input.txt" 5 50 19 1 2>&1)"
-echo "$OUT" | grep -q 'numReads = 5' || fail "smem2_test: numReads line missing"
-echo "$OUT" | grep -q 'totalSmems =' || fail "smem2_test: totalSmems line missing"
+grep -q 'numReads = 5' <<< "$OUT" || fail "smem2_test: numReads line missing"
+grep -q 'totalSmems =' <<< "$OUT" || fail "smem2_test: totalSmems line missing"
 ok "smem2_test"
 
 # --- bwt_seed_strategy_test ------------------------------------------------
 # Note: unlike fmi_test and smem2_test, this binary doesn't emit a
 # "numReads = N" line. Only assert the post-SW totalSmems marker.
 OUT="$(cd "$HERE" && ./bwt_seed_strategy_test "$FIXTURES/phix.fa" "$FIXTURES/bwt_seed_input.fa" 5 50 19 20 2>&1)"
-echo "$OUT" | grep -q 'minSeedLen =' || fail "bwt_seed_strategy_test: minSeedLen line missing (read-parsing broken?)"
-echo "$OUT" | grep -q 'totalSmems =' || fail "bwt_seed_strategy_test: totalSmems line missing"
+grep -q 'minSeedLen =' <<< "$OUT" || fail "bwt_seed_strategy_test: minSeedLen line missing (read-parsing broken?)"
+grep -q 'totalSmems =' <<< "$OUT" || fail "bwt_seed_strategy_test: totalSmems line missing"
 ok "bwt_seed_strategy_test"
 
 # --- sa2ref_test -----------------------------------------------------------
@@ -344,7 +349,7 @@ for t in smem_lockstep_parity_test bwtseed_lockstep_parity_test; do
     DEF="$(printf '%s\n' "$DEF_OUT" | jump_case_lines)"
     # A default run that printed no case lines would make every comparison
     # below pass vacuously.
-    printf '%s\n' "$DEF" | grep -qE '^[0-9]+ / [0-9]+ cases passed$' \
+    grep -qE '^[0-9]+ / [0-9]+ cases passed$' <<< "$DEF" \
         || {
             echo "$DEF_OUT"
             fail "$t (default depth): no case summary to compare the other depths with"
@@ -368,7 +373,7 @@ for t in smem_lockstep_parity_test bwtseed_lockstep_parity_test; do
                 echo "$OUT"
                 fail "$t (BWA3_BWTSEED_JUMP=$bad): non-zero exit"
             }
-        printf '%s\n' "$OUT" | grep -qF "BWA3_BWTSEED_JUMP=\"$bad\" is not 0 or an integer in [2, 12]; ignoring it and using the default depth " \
+        grep -qF "BWA3_BWTSEED_JUMP=\"$bad\" is not 0 or an integer in [2, 12]; ignoring it and using the default depth " <<< "$OUT" \
             || {
                 echo "$OUT"
                 fail "$t (BWA3_BWTSEED_JUMP=$bad): no invalid-value message"
@@ -387,7 +392,7 @@ done
 # of block offsets, locking the s==1 MSB-first bit path (bit CP_MASK-pos), which
 # had a real byte-identity bug during development.
 if OUT="$(cd "$HERE" && ./backwardext_konly_parity_test "$FIXTURES/phix.fa" 2>&1)"; then
-    echo "$OUT" | grep -q "backwardExt_konly PARITY PASS" \
+    grep -q "backwardExt_konly PARITY PASS" <<< "$OUT" \
         || fail "backwardext_konly_parity_test: no PASS line"
     ok "backwardext_konly_parity_test"
 else
@@ -402,7 +407,7 @@ fi
 # the first few bases of the concatenated reference too far left); this sweep
 # catches that row and is byte-identical elsewhere.
 if OUT="$(cd "$HERE" && ./sa_lookup_sentinel_parity_test "$FIXTURES/phix.fa" 2>&1)"; then
-    echo "$OUT" | grep -q "^PASS:" \
+    grep -q "^PASS:" <<< "$OUT" \
         || fail "sa_lookup_sentinel_parity_test: no PASS line"
     ok "sa_lookup_sentinel_parity_test"
 else
@@ -416,7 +421,7 @@ fi
 # gates the arm64 vector occurrence path lane by lane, including the suffix
 # sum that feeds l.
 if OUT="$(cd "$HERE" && ./backwardext_parity_test "$FIXTURES/phix.fa" 2>&1)"; then
-    echo "$OUT" | grep -q "backwardExt PARITY PASS" \
+    grep -q "backwardExt PARITY PASS" <<< "$OUT" \
         || fail "backwardext_parity_test: no PASS line"
     ok "backwardext_parity_test"
 else
@@ -431,7 +436,7 @@ fi
 # strided multi-occurrence intervals; gates the branchless symbol select (NEON
 # and x86 arms) and the NEON occurrence popcount in that step.
 if OUT="$(cd "$HERE" && env -u BWA3_SA_LANES ./sa_resolve_parity_test "$FIXTURES/phix.fa" 2>&1)"; then
-    if echo "$OUT" | grep -q "SA resolve PARITY PASS"; then
+    if grep -q "SA resolve PARITY PASS" <<< "$OUT"; then
         ok "sa_resolve_parity_test"
     else
         echo "$OUT"
@@ -447,7 +452,7 @@ fi
 # knob only -- coordinates are stored by position -- so a PASS here against the
 # same scalar oracle pins that "the lane count does not affect results".
 if OUT="$(cd "$HERE" && BWA3_SA_LANES=1 ./sa_resolve_parity_test "$FIXTURES/phix.fa" 2>&1)"; then
-    if echo "$OUT" | grep -q "SA resolve PARITY PASS"; then
+    if grep -q "SA resolve PARITY PASS" <<< "$OUT"; then
         ok "sa_resolve_parity_test (BWA3_SA_LANES=1)"
     else
         echo "$OUT"
@@ -463,7 +468,7 @@ fi
 # knob only -- coordinates are stored by position -- so a PASS here against the
 # same scalar oracle pins that "the lane count does not affect results".
 if OUT="$(cd "$HERE" && BWA3_SA_LANES=64 ./sa_resolve_parity_test "$FIXTURES/phix.fa" 2>&1)"; then
-    if echo "$OUT" | grep -q "SA resolve PARITY PASS"; then
+    if grep -q "SA resolve PARITY PASS" <<< "$OUT"; then
         ok "sa_resolve_parity_test (BWA3_SA_LANES=64)"
     else
         echo "$OUT"
@@ -479,7 +484,7 @@ fi
 # no-env run above pins only whichever default this build compiled in.
 for lanes in 48 40; do
     if OUT="$(cd "$HERE" && BWA3_SA_LANES=$lanes ./sa_resolve_parity_test "$FIXTURES/phix.fa" 2>&1)"; then
-        if echo "$OUT" | grep -q "SA resolve PARITY PASS"; then
+        if grep -q "SA resolve PARITY PASS" <<< "$OUT"; then
             ok "sa_resolve_parity_test (BWA3_SA_LANES=$lanes)"
         else
             echo "$OUT"
@@ -515,7 +520,7 @@ for t in smem_lockstep_parity_test bwtseed_lockstep_parity_test seed_jump_table_
         fail "$t (default layout): did not report the default checkpoint layout"
     }
     DEF="$(printf '%s\n' "$DEF_OUT" | compact_case_lines)"
-    printf '%s\n' "$DEF" | grep -qE '^[0-9]+ / [0-9]+ cases passed$' \
+    grep -qE '^[0-9]+ / [0-9]+ cases passed$' <<< "$DEF" \
         || {
             echo "$DEF_OUT"
             fail "$t (default layout): no case summary to compare the compact layout with"
@@ -562,7 +567,7 @@ for spec in "backwardext_konly_parity_test:backwardExt_konly PARITY PASS" \
     t="${spec%%:*}"
     marker="${spec#*:}"
     if OUT="$(cd "$HERE" && env -u BWA3_SA_LANES BWA3_COMPACT_OCC=1 ./"$t" "$FIXTURES/phix.fa" 2>&1)"; then
-        echo "$OUT" | grep -qF "$marker" \
+        grep -qF "$marker" <<< "$OUT" \
             || {
                 echo "$OUT"
                 fail "$t (BWA3_COMPACT_OCC=1): no PASS line"
