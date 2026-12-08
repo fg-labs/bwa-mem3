@@ -836,6 +836,11 @@ jobs:
         # ERROR: message rather than silently mis-aligning.
         run: BWA_MEM3=./bwa-mem3 bash test/regression/arg_range_validation.sh
 
+      - name: -v 4 debug messages each start their own line
+        # The global-alignment dump used to be written a base at a time, so at
+        # -t 8 other threads' messages landed mid-line.
+        run: BWA_MEM3=./bwa-mem3 bash test/regression/verbose_debug_whole_lines.sh
+
       - name: mem CLI helpers still fail on bad input
         # The self-test of the shell helpers the mem CLI scripts are built on,
         # run first: a helper that stopped failing would make them pass without

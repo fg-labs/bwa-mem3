@@ -1626,6 +1626,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_seed_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_extend_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_pair_cli.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/verbose_debug_whole_lines.sh
 	d="$$(mktemp -d)" && { BWA_MEM3="$(CURDIR)/bwa-mem3" COMPACT_OCC_SYN_FA="$(CURDIR)/test/fixtures/synthetic_1mb.fa" \
 		COMPACT_OCC_PHIX_FA="$(CURDIR)/test/fixtures/phix.fa" \
 		COMPACT_OCC_WORK_DIR="$$d" ./test/regression/compact_occ_byte_identity.sh; s=$$?; rm -rf "$$d"; exit $$s; }
