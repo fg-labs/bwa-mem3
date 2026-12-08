@@ -36,6 +36,7 @@
 
 #include "doctest/doctest.h"
 #include "bandedSWA.h"
+#include "bsw_batch.h"   /* bsw8_may_stop */
 #include "ext_result.h"
 
 #if HAVE_BSW_VECTOR_8_16
@@ -112,6 +113,7 @@ long trial(int a, int b, int o, int e, int zdrop, int w, int end_bonus,
     std::vector<SeqPair> ap(round_adm);
     for (long k = 0; k < adm; ++k) ap[k] = pairs[idx[k]];
     bsw.getScores8(ap.data(), ref.data(), qer.data(), (int32_t)adm, 1, w);
+    const bool stops = bwa_tests::bsw8_may_stop(bsw);   // see bwa_tests::same_result
 
     long diffs = 0;
     for (long k = 0; k < adm; ++k) {
@@ -125,10 +127,16 @@ long trial(int a, int b, int o, int e, int zdrop, int w, int end_bonus,
          * branch and cannot reach a SAM record; the vector's row loop stops at
          * mlenw = min(qlen+myband, tlen) while the scalar runs to its dynamic m==0
          * break, so it legitimately misses trailing all-zero query-end rows. Anything
-         * with gscore > 0 on either side IS observable and must match exactly. */
+         * with gscore > 0 on either side IS observable and must match exactly, unless
+         * the call's compaction driver stopped lanes and both sides are clipped
+         * (gscore <= score - end_bonus), which the callers also never read past and that
+         * stop's clip-bound arm relies on (bwa_tests::same_result). */
         const bool local_differs = g.score != O.score || g.tle != O.tle ||
                                    g.qle != O.qle || g.max_off != O.max_off;
-        const bool toend_observable = g.gscore > 0 || O.gscore > 0;
+        const bool toend_observable = (g.gscore > 0 || O.gscore > 0) &&
+                                      !(bwa_tests::clip_stop_may_move(stops, end_bonus) &&
+                                        bwa_tests::clipped_for_caller(bwa_tests::ext_result_of(g), end_bonus) &&
+                                        bwa_tests::clipped_for_caller(O, end_bonus));
         const bool toend_differs = toend_observable &&
                                    (g.gscore != O.gscore || g.gtle != O.gtle);
         if (local_differs || toend_differs) {

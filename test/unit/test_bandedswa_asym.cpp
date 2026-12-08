@@ -18,6 +18,7 @@
 
 #include "doctest/doctest.h"
 #include "bandedSWA.h"
+#include "bsw_batch.h"   /* bsw8_may_stop */
 #include "ext_result.h"
 #include "simd_dispatch.h"
 
@@ -48,16 +49,19 @@ using bwa_tests::ExtResult;
 // plus sparse real mismatches) and compare getScores<width> to scalarBandedSWA
 // under the given matrix. Returns the number of pairs whose SIMD result record
 // differs from the scalar oracle on ANY field (score, tle, gtle, qle, gscore,
-// max_off) -- an ambiguous-base regression can perturb a secondary field while
-// leaving score intact, so score alone is not a sufficient parity gate. When
+// max_off), and where the 8-bit call may have stopped lanes as the callers
+// read it (bwa_tests::same_result: gscore / gtle need not match where both are clipped) -- an ambiguous-base regression can perturb a
+// secondary field while leaving score intact, so score alone is not a sufficient
+// parity gate. When
 // `out` is given it receives the kernel's result records (pairs [0, n)); a
 // `compact_groups` >= 0 sets the 8-bit lane compaction (0 = off) instead of the
 // tier's default. With `compare_scalar` false the scalar oracle is skipped and 0 is
-// returned (for an output-only call whose records are compared elsewhere).
+// returned (for an output-only call whose records are compared elsewhere). `*stops`, when given,
+// is set to whether the call may have stopped lanes on the clip bound (bwa_tests::bsw8_may_stop).
 int score_mismatches(int width, const int8_t mat[25], int a, int b,
                      int n, int maxlen, unsigned long seed, int n_pct = 0,
                      std::vector<SeqPair> *out = nullptr, int compact_groups = -1,
-                     bool compare_scalar = true) {
+                     bool compare_scalar = true, bool *stops_out = nullptr) {
     const int ambig = -1, o = 6, e = 1, end_bonus = 5, w = 100, zdrop = 100;
     const int STRIDE = maxlen + 256;
     BandedPairWiseSW bsw(o, e, o, e, zdrop, end_bonus, const_cast<int8_t*>(mat), a, b, 1);
@@ -103,16 +107,16 @@ int score_mismatches(int width, const int8_t mat[25], int a, int b,
     }
     if (width == 8) bsw.getScores8(pairs.data(), ref.data(), qer.data(), (int32_t)n, 1, w);
     else            bsw.getScores16(pairs.data(), ref.data(), qer.data(), (int32_t)n, 1, w);
+    const bool stops = bwa_tests::bsw8_may_stop(bsw, width);
+    if (stops_out) *stops_out = stops;
 
     if (out) out->assign(pairs.begin(), pairs.begin() + n);
     if (!compare_scalar) return 0;
     int diff = 0;
     for (int c = 0; c < n; ++c) {
-        const SeqPair &p = pairs[c];
-        const ExtResult &o = oracle[c];
-        if (p.score != o.score || p.tle != o.tle || p.gtle != o.gtle ||
-            p.qle != o.qle || p.gscore != o.gscore || p.max_off != o.max_off)
-            ++diff;
+        // as the callers read it where the call stopped 8-bit lanes (the clip-bound stop may leave a
+        // clipped lane's gscore / gtle at the stop), else every field
+        if (!bwa_tests::same_result(bwa_tests::ext_result_of(pairs[c]), oracle[c], end_bonus, stops)) ++diff;
     }
     return diff;
 }
@@ -209,15 +213,18 @@ TEST_CASE("bandedSWA getScores8 (NEON) keeps the pre-existing -128 substitution 
         // The -128 run is compared to the zero-penalty run, not to the scalar oracle (which
         // subtracts the full 128); the zero-penalty run is itself checked against the oracle,
         // so two identically wrong kernel runs cannot pass.
+        bool stops128 = false, stops0 = false;
         (void) score_mismatches(8, m128, 1, 128, 256, 200, 6 + arm, /*n_pct=*/5, &r128, groups,
-                                /*compare_scalar=*/false);
-        CHECK(score_mismatches(8, m0, 1, 0, 256, 200, 6 + arm, /*n_pct=*/5, &r0, groups) == 0);
+                                /*compare_scalar=*/false, &stops128);
+        CHECK(score_mismatches(8, m0, 1, 0, 256, 200, 6 + arm, /*n_pct=*/5, &r0, groups, true, &stops0) == 0);
         int diff = 0, scored = 0;
         for (size_t c = 0; c < r0.size(); ++c) {
             const SeqPair &x = r128[c], &y = r0[c];
             scored += y.score > 0;
-            diff += x.score != y.score || x.tle != y.tle || x.gtle != y.gtle ||
-                    x.qle != y.qle || x.gscore != y.gscore || x.max_off != y.max_off;
+            // every field, or as the callers read them where either call may have stopped lanes on
+            // the clip bound (end bonus 5, as score_mismatches scores)
+            diff += !bwa_tests::same_result(bwa_tests::ext_result_of(x), bwa_tests::ext_result_of(y), 5,
+                                            stops128 || stops0);
         }
         CHECK(scored > 0);
         CHECK(diff == 0);

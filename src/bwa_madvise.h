@@ -46,6 +46,29 @@ static inline size_t bwamem_page_align_inward(uintptr_t p, size_t sz, size_t pag
     return (size_t)(end - start);
 }
 
+// madvise(advice) on the page-aligned interior of [p, p + sz) (bwamem_page_align_inward), the
+// shared body of the two helpers below: a no-op off Linux, on an empty range, or when no whole
+// page fits; a failure is reported (as `caller`, naming `advice_name`) only at -v 4.
+static inline void bwamem_madvise_inward(void *p, size_t sz, int advice, const char *caller,
+                                         const char *advice_name)
+{
+#if defined(__linux__)
+    if (p == NULL || sz == 0) return;
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return;
+    uintptr_t start = 0;
+    const size_t len = bwamem_page_align_inward((uintptr_t)p, sz, (size_t)page, &start);
+    if (len == 0) return;
+    if (madvise((void *)start, len, advice) != 0 && bwa_verbose >= 4) {
+        const int e = errno;
+        fprintf(stderr, "[M::%s] madvise(%s, %zu bytes) failed: %s\n",
+                caller, advice_name, len, strerror(e));
+    }
+#else
+    (void)p; (void)sz; (void)advice; (void)caller; (void)advice_name;
+#endif
+}
+
 // Request transparent huge pages on a large allocation. The bwa-mem3 hg38
 // index runtime working set is ~9.7 GB at the default 1/8 SA sample rate
 // (cp_occ ~6.4 GB, the packed SA-sample high parts sa_hi ~0.1 GB, sa_ls_word
@@ -58,17 +81,21 @@ static inline size_t bwamem_page_align_inward(uintptr_t p, size_t sz, size_t pag
 static inline void bwamem_madv_hugepage(void *p, size_t sz)
 {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (p == NULL || sz == 0) return;
-    const long page = sysconf(_SC_PAGESIZE);
-    if (page <= 0) return;
-    uintptr_t start = 0;
-    const size_t len = bwamem_page_align_inward((uintptr_t)p, sz, (size_t)page, &start);
-    if (len == 0) return;
-    if (madvise((void *)start, len, MADV_HUGEPAGE) != 0 && bwa_verbose >= 4) {
-        const int e = errno;
-        fprintf(stderr, "[M::%s] madvise(MADV_HUGEPAGE, %zu bytes) failed: %s\n",
-                __func__, len, strerror(e));
-    }
+    bwamem_madvise_inward(p, sz, MADV_HUGEPAGE, __func__, "MADV_HUGEPAGE");
+#else
+    (void)p; (void)sz;
+#endif
+}
+
+// Ask the kernel NOT to back [p, p + sz) with transparent huge pages, so only
+// the 4 KB pages actually touched become resident (bwa_sparse_buf.cpp's
+// mappings: buffers sized for a worst case but touched near their start).
+// Best-effort, as bwamem_madv_hugepage: a no-op off Linux and on kernels without
+// THP; a failure is reported only at -v 4 and never changes output.
+static inline void bwamem_madv_nohugepage(void *p, size_t sz)
+{
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+    bwamem_madvise_inward(p, sz, MADV_NOHUGEPAGE, __func__, "MADV_NOHUGEPAGE");
 #else
     (void)p; (void)sz;
 #endif

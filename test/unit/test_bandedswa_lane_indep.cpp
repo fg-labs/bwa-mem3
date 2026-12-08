@@ -4,8 +4,11 @@
 // bandedSWA.cpp). A pair's result must not depend on which other pairs share its
 // SIMD lane group: scored inside any batch, every pair must return what it
 // returns scored alone, and both must equal the scalar reference
-// (scalarBandedSWA, bwa's ksw_extend2), on all six result fields. See the
-// lane-independence note at the top of bandedSWA.cpp for the mechanism.
+// (scalarBandedSWA, bwa's ksw_extend2), on all six result fields, except where an
+// 8-bit call may have stopped lanes (the exact lane stop on and the compaction
+// driver in use), which are compared as the callers read them (bwa_tests::same_result: gscore / gtle need not match
+// where both results are clipped, which that stop's clip-bound arm allows). See the lane-independence note at the top of bandedSWA.cpp for the
+// mechanism.
 //
 // Kernel copies checked: on x86 every tier the CPU supports (sse41, sse42, avx,
 // avx2, avx512bw; the ones it lacks are reported); on aarch64 NEON with both
@@ -190,14 +193,20 @@ int check_against_partners(IBandedPairWiseSW &bsw, const std::string &kname, con
                            const ExtPair &p, int width, int w, const ExtResult &want, std::mt19937_64 &rng)
 {
     int bad = 0;
+    bool stops = false;   // whether the last call may have stopped 8-bit lanes (same_result)
+    auto score = [&](const std::vector<const ExtPair *> &batch) {
+        std::vector<ExtResult> r = bwa_tests::score_bsw_batch(bsw, batch, width, w);
+        stops = bwa_tests::bsw8_may_stop(bsw, width);
+        return r;
+    };
     auto expect = [&](const ExtResult &got, const std::string &how) {
-        if (got == want) return;
+        if (bwa_tests::same_result(got, want, sc.pen_clip, stops)) return;   // as the callers read it
         if (bad++ < 3)
             MESSAGE(kname << " getScores" << width << " " << how << ": " << show(got) << " vs expected "
                           << show(want) << " (len1=" << p.target.size() << " len2=" << p.query.size()
                           << " h0=" << p.h0 << " w=" << w << "; score/tle/qle/gscore/gtle/max_off)");
     };
-    expect(bwa_tests::score_bsw_batch(bsw, {&p}, width, w)[0], "alone");
+    expect(score({&p})[0], "alone");
     const int lanes = width == 8 ? 64 : 32;
     std::vector<ExtPair> partners;
     for (int q = 0; q < lanes - 1; q++) partners.push_back(wide_partner(rng, sc, p, width));
@@ -205,7 +214,7 @@ int check_against_partners(IBandedPairWiseSW &bsw, const std::string &kname, con
         std::vector<const ExtPair *> batch;
         for (const ExtPair &x : partners) batch.push_back(&x);
         batch.insert(batch.begin() + slot, &p);
-        expect(bwa_tests::score_bsw_batch(bsw, batch, width, w)[slot],
+        expect(score(batch)[slot],
                "next to wide partners, slot " + std::to_string(slot));
     }
     return bad;
@@ -398,10 +407,11 @@ void check_generated(int width, uint64_t seed, int nbatch)
                     std::vector<const ExtPair *> sub;
                     for (size_t q = s; q < std::min(order.size(), s + len); q++) sub.push_back(&batch[order[q]]);
                     const std::vector<ExtResult> got = bwa_tests::score_bsw_batch(*bsw, sub, width, w);
+                    const bool stops = bwa_tests::bsw8_may_stop(*bsw, width);
                     for (size_t q = 0; q < sub.size(); q++) {
                         const int id = order[s + q];
                         pairs++;
-                        if (got[q] == want[id]) continue;
+                        if (bwa_tests::same_result(got[q], want[id], sc.pen_clip, stops)) continue;
                         if (bad++ < 5)
                             MESSAGE(k.name << " getScores" << width << " batch " << bi << " grouping " << g
                                            << ": " << show(got[q]) << " vs expected " << show(want[id])
@@ -506,10 +516,11 @@ TEST_CASE("bandedSWA lane independence: 8-bit lanes on opposite diagonals score 
             std::vector<const ExtPair *> ptrs;
             for (const ExtPair &p : batch) ptrs.push_back(&p);
             const std::vector<ExtResult> got = bwa_tests::score_bsw_batch(*bsw, ptrs, 8, w);
+            const bool stops = bwa_tests::bsw8_may_stop(*bsw);
             for (size_t q = 0; q < batch.size(); q++) {
                 const ExtResult want = bwa_tests::run_mem3_scalar(sc, batch[q], w);
                 pairs++;
-                if (got[q] == want) continue;
+                if (bwa_tests::same_result(got[q], want, sc.pen_clip, stops)) continue;
                 if (bad++ < 5)
                     MESSAGE(k.name << " batch " << bi << " pair " << q << ": " << show(got[q])
                                    << " vs scalar " << show(want) << " (w=" << w << ")");
@@ -560,6 +571,7 @@ public:
     BswScoreDomainCounts bsw8_score_domain_counts() const override { return inner_->bsw8_score_domain_counts(); }
     void set_lane_compaction16(int g, int r) override { inner_->set_lane_compaction16(g, r); }
     BswCompactCounts lane_compaction16_counts() const override { return inner_->lane_compaction16_counts(); }
+    bool lane_compaction8_ran() const override { return inner_->lane_compaction8_ran(); }
 
 private:
     std::unique_ptr<IBandedPairWiseSW> inner_;
@@ -637,6 +649,7 @@ TEST_CASE("bandedSWA 8-bit tier dispatch past the int8 band limit gives the scal
                 for (const Kernel &k : kernels) {
                     CountingBsw bsw(k.make(sc));
                     const std::vector<ExtResult> got = bwa_tests::score_bsw_tier_call(bsw, batch, BSW_EXT_CALL_8, w);
+                    const bool stops = bwa_tests::bsw8_may_stop(bsw);
                     // One kernel call; with dedup on (and n >= 2) it scores only the distinct
                     // jobs, so the scalar comparison below also covers each repeat's copied
                     // result. At this seed no two generated jobs coincide (random bases, lengths, h0).
@@ -648,7 +661,7 @@ TEST_CASE("bandedSWA 8-bit tier dispatch past the int8 band limit gives the scal
                     for (int q = 0; q < n; q++) {
                         const ExtResult &want = want_job[job_of[q]];
                         checked++;
-                        if (got[q] == want) continue;
+                        if (bwa_tests::same_result(got[q], want, sc.pen_clip, stops)) continue;
                         if (bad++ < 3)
                             MESSAGE(k.name << " dedup=" << std::string(dedup) << " w=" << w << " n=" << n << " pair " << q
                                            << ": " << show(got[q]) << " vs scalar " << show(want));
@@ -995,6 +1008,7 @@ TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group'
                         bsw->set_lane_band_slack(on ? slack : -1);
                         if (width == 8) bsw->getScores8(c.sp.data(), c.ref.data(), c.qer.data(), n, 1, w);
                         else            bsw->getScores16(c.sp.data(), c.ref.data(), c.qer.data(), n, 1, w);
+                        const bool stops = bwa_tests::bsw8_may_stop(*bsw, width);
                         bsw->set_lane_band_slack(-1);
                         const std::vector<ExtResult> got = bwa_tests::read_bsw_results(
                             c.sp, batch, "getScores", [](const SeqPair &p) { return p.id; });
@@ -1007,18 +1021,24 @@ TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group'
                             REQUIRE(wg <= w);
                             narrowed += wg < w;
                             const ExtResult want_g = bwa_tests::score_bsw_batch(*bsw, {batch[q]}, width, wg)[0];
+                            const bool stops_g = bwa_tests::bsw8_may_stop(*bsw, width);
                             const ExtResult want_l = wl == wg ? want_g
                                                               : bwa_tests::score_bsw_batch(*bsw, {batch[q]}, width, wl)[0];
+                            const bool stops_l = wl == wg ? stops_g : bwa_tests::bsw8_may_stop(*bsw, width);
+                            /* every call that may have stopped a lane relaxes the comparisons it is in */
+                            const bool rel_g = stops || stops_g, rel_l = stops || stops_l;
+                            /* whether the result can tell the two widths apart under those comparisons */
+                            const bool differ = !bwa_tests::same_result(want_g, want_l, sc.pen_clip, rel_g || rel_l);
                             checked++;
                             /* AVX2 getScores8 (plain wrapper or compaction driver): the group's width only */
                             const bool group_only = avx2 && width == 8;
-                            if (got[q] == want_g) {
-                                at_group += !(want_g == want_l);
-                                avx2_group += group_only && !(want_g == want_l);
-                                tells += !(want_g == want_l);
+                            if (bwa_tests::same_result(got[q], want_g, sc.pen_clip, rel_g)) {
+                                at_group += differ;
+                                avx2_group += group_only && differ;
+                                tells += differ;
                                 continue;
                             }
-                            if (!group_only && got[q] == want_l) { at_own++; tells++; continue; }
+                            if (!group_only && bwa_tests::same_result(got[q], want_l, sc.pen_clip, rel_l)) { at_own++; tells++; continue; }
                             if (bad++ < 3)
                                 MESSAGE(k.name << " getScores" << width << " w=" << w << " slack=" << (on ? slack : -1)
                                                << " probe_band=" << b.sp[q].probe_band << " own w=" << wl
@@ -1136,14 +1156,11 @@ TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group'
                 raw->set_lane_band_slack(5);
                 if (width == 8) raw->getScores8(c.sp.data(), c.ref.data(), c.qer.data(), n, 1, 30);
                 else            raw->getScores16(c.sp.data(), c.ref.data(), c.qer.data(), n, 1, 30);
+                const bool stops = bwa_tests::bsw8_may_stop(*raw, width);
                 raw->set_lane_band_slack(-1);
                 INFO("getScores" << width << " of " << n << " pair(s)");
-                for (int q = 0; q < n; q++) {
-                    ExtResult o;
-                    o.score = c.sp[q].score; o.qle = c.sp[q].qle; o.tle = c.sp[q].tle;
-                    o.gtle = c.sp[q].gtle; o.gscore = c.sp[q].gscore; o.max_off = c.sp[q].max_off;
-                    CHECK(o == (n == 2 ? wide : narrow));
-                }
+                for (int q = 0; q < n; q++)
+                    CHECK(bwa_tests::same_result(bwa_tests::ext_result_of(c.sp[q]), (n == 2 ? wide : narrow), sc.pen_clip, stops));
             }
         }
         /* The 16-bit lane-compaction driver runs each pair at its own need, not its group's:
@@ -1192,6 +1209,7 @@ TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group'
                 const uint64_t sb0 = raw->lane_compaction_counts().superblocks;
                 raw->set_lane_band_slack(5);
                 raw->getScores8(c.sp.data(), c.ref.data(), c.qer.data(), n, 1, 30);
+                const bool stops = bwa_tests::bsw8_may_stop(*raw, 8);
                 raw->set_lane_band_slack(-1);
                 INFO("getScores8 of " << n << " pairs, 8-bit compaction groups " << groups);
                 CHECK((raw->lane_compaction_counts().superblocks > sb0) == (groups > 0));
@@ -1199,7 +1217,8 @@ TEST_CASE("bandedSWA band needs: each lane scores as it does alone at its group'
                     c.sp, copies, "getScores8", [](const SeqPair &sp) { return sp.id; });
                 for (int q = 0; q < n; q++) {
                     INFO("pair " << q << ": " << show(got8[q]));
-                    CHECK(got8[q] == (q == 0 && groups > 0 ? narrow : wide));
+                    /* as the callers read it: the exact lane stop may leave a clipped lane's gscore / gtle */
+                    CHECK(bwa_tests::same_result(got8[q], (q == 0 && groups > 0 ? narrow : wide), sc.pen_clip, stops));
                 }
             }
         }
@@ -1254,28 +1273,44 @@ TEST_CASE("bandedSWA band needs: a lane moved into a group does not widen the gr
         const BswCompactCounts before = bsw->lane_compaction_counts();
         bsw->set_lane_band_slack(0);
         bsw->getScores8(c.sp.data(), c.ref.data(), c.qer.data(), 64, 1, 31);   // 31: the compaction floor
+        const bool stops = bwa_tests::bsw8_may_stop(*bsw);
         bsw->set_lane_band_slack(-1);
         const BswCompactCounts after = bsw->lane_compaction_counts();
         const std::vector<ExtResult> got = bwa_tests::read_bsw_results(
             c.sp, batch, "getScores8", [](const SeqPair &p) { return p.id; });
-        const ExtResult at5 = bwa_tests::score_bsw_batch(*bsw, {batch[0]}, 8, 5)[0];
-        const ExtResult at6 = bwa_tests::score_bsw_batch(*bsw, {batch[0]}, 8, 6)[0];
+        /* `q` scored alone at band `w`, and whether that call may have stopped it on the clip bound */
+        auto alone = [&](int q, int w, bool *alone_stops) {
+            const ExtResult r = bwa_tests::score_bsw_batch(*bsw, {batch[q]}, 8, w)[0];
+            *alone_stops = bwa_tests::bsw8_may_stop(*bsw);
+            return r;
+        };
+        bool s5 = false, s6 = false;
+        const ExtResult at5 = alone(0, 5, &s5);
+        const ExtResult at6 = alone(0, 6, &s6);
         INFO("kernel " << k.name << ": pair 0 " << show(got[0]) << " vs alone at 5 " << show(at5)
                        << ", at 6 " << show(at6));
         REQUIRE(!(at5 == at6));               // non-vacuity: one more column changes pair 0
+        /* ... in a field the callers read, so the relaxed comparison below can tell them apart */
+        REQUIRE(!bwa_tests::same_for_caller(at5, at6, sc.pen_clip));
         REQUIRE(after.moves > before.moves);  // non-vacuity: the wide lane was moved
-        CHECK(got[0] == at5);
+        /* as the callers read it where a call may have stopped lanes: the exact lane stop may leave a
+         * clipped lane's gscore / gtle at the stop */
+        CHECK(bwa_tests::same_result(got[0], at5, sc.pen_clip, stops || s5));
         for (int q = 1; q < 64; q++) {
             if (q == 32) continue;
-            CHECK(got[q] == bwa_tests::score_bsw_batch(*bsw, {batch[q]}, 8, 5)[0]);
+            bool sq = false;
+            const ExtResult want = alone(q, 5, &sq);
+            CHECK(bwa_tests::same_result(got[q], want, sc.pen_clip, stops || sq));
         }
-        /* the scalar kernel, an oracle independent of the AVX2 driver */
+        /* the scalar kernel, an oracle independent of the AVX2 driver (it never stops a lane) */
         const ExtResult moved_at5 = bwa_tests::run_mem3_scalar(sc, jobs[32], 5);
         const ExtResult moved_at20 = bwa_tests::run_mem3_scalar(sc, jobs[32], 20);
         INFO("pair 32 " << show(got[32]) << " vs alone at 5 " << show(moved_at5) << ", at 20 "
                         << show(moved_at20));
         REQUIRE(!(moved_at5 == moved_at20));   // non-vacuity: the moved pair's width shows
-        CHECK(got[32] == moved_at20);
+        /* ... in a field the callers read, so the relaxed comparison below can tell them apart */
+        REQUIRE(!bwa_tests::same_for_caller(moved_at5, moved_at20, sc.pen_clip));
+        CHECK(bwa_tests::same_result(got[32], moved_at20, sc.pen_clip, stops));
         checked++;
     }
     if (checked == 0) MESSAGE("moved-lane widening: no AVX2 lane-compacting kernel on this CPU; not checked here");

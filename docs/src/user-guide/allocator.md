@@ -201,6 +201,37 @@ brings RSS below one block per item but keeps only about 73 % of the saving at
 On a 5 M-read-pair hg38 slice (`-t 16`), where the larger items do not apply,
 peak RSS and CPU are unchanged (12.99 / 12.95 GB, 339.7 s both).
 
+## Extension kernel buffers
+
+Each banded-extension kernel object holds a DP scratch slab sized for the longest
+sequences the kernels accept (1088 positions per lane for the 8-bit kernels, 32768 for
+the 16-bit ones: about 2.1 MiB per object on NEON, 4.1 MiB on AVX2 and 8.3 MiB on
+AVX-512BW), and each 16-bit kernel call two staging buffers 32768 positions deep, while
+a short-read call touches only the first few KiB of each. Since
+[#862](https://github.com/fg-labs/bwa-mem3/pull/862) these buffers come from
+private anonymous mappings (advised `MADV_NOHUGEPAGE` on Linux), not from the
+allocator, so only the pages a call touches become resident; from the allocator's
+huge-page-backed memory, touching the start of a buffer could make a whole 2 MB page
+resident. A freed buffer goes back to a process-wide pool and is reused by the next
+request it fits best, so the steady state maps no new memory; nothing is unmapped or
+released before the process exits, so pages a long-read call touched stay resident
+for the buffer's next user. A reused buffer still holds its last user's data; the
+kernels write every cell they read before reading it, so output is unchanged
+(`src/bwa_sparse_buf.h`; `test/unit/test_bwa_sparse_buf.cpp` checks the pool, and
+`test/integration/test_bwa_sparse_buf_poison.cpp` that the plain 8- and 16-bit
+kernels, built on and run with buffers filled with junk, score as on fresh ones).
+Where a mapping fails (for example at an address-space or `vm.max_map_count`
+limit), and on platforms other than Linux and macOS, the buffer comes from the heap
+instead, so it can again land on huge pages; `-v 4` reports the first such failure.
+
+Measured against the same tree without this allocator (the DP buffers from the heap
+as before; clang 19.1.7, `-t 16`, 6 to 8 interleaved runs, each host at its default
+dispatch tier, SAM identical between the two builds on every host), peak RSS on the
+hg38 5M paired-end slice dropped by 0.12 GB on Graviton 4 (NEON), 0.23 GB on Zen 3
+(AVX2), 0.40 GB on Zen 4 (AVX-512BW) and 0.29 GB on Sapphire Rapids (AVX-512BW); on
+the 5M single-end slice by 0.12, 0.32, 0.57 and 0.35 GB. CPU time was unchanged within
+run-to-run noise.
+
 ## Large pages for the index (Linux deployment lever)
 
 Seeding is memory-latency-bound: the FM-index and suffix-array lookups are

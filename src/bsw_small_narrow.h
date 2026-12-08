@@ -27,7 +27,9 @@ constexpr int32_t kBswNarrowMax16 = 32;
  * the AVX2 kernel. simd_dispatch.cpp decides whether the host is one of them.
  *
  * Byte-identical: each pair's result depends only on that pair (the kernels are lane-parallel, and
- * every tier gives the same result), and both objects are built from the same arguments and get
+ * every tier gives the same result as the callers read it: gscore and gtle may differ only on a lane
+ * the 8-bit compaction drivers' exact lane stop retires once every caller is bound to clip it, see
+ * IBandedPairWiseSW::set_lane_compaction), and both objects are built from the same arguments and get
  * the same setup calls. The AVX2 object is built on the first small call, so a batch without one
  * pays nothing; setup calls made before then are recorded and replayed onto it.
  *
@@ -76,12 +78,14 @@ public:
     void getScores8(SeqPair *pa, uint8_t *ref, uint8_t *qer, int32_t n, uint16_t nthreads,
                     int32_t w) override
     {
-        (narrow8(n) ? narrow() : wide_.get())->getScores8(pa, ref, qer, n, nthreads, w);
+        last_ = narrow8(n) ? narrow() : wide_.get();
+        last_->getScores8(pa, ref, qer, n, nthreads, w);
     }
     void getScores16(SeqPair *pa, uint8_t *ref, uint8_t *qer, int32_t n, uint16_t nthreads,
                      int32_t w) override
     {
-        (narrow16(n) ? narrow() : wide_.get())->getScores16(pa, ref, qer, n, nthreads, w);
+        last_ = narrow16(n) ? narrow() : wide_.get();
+        last_->getScores16(pa, ref, qer, n, nthreads, w);
     }
     uint64_t sw_cells() const override
     {
@@ -140,6 +144,11 @@ public:
         wide_->set_lane_compaction16(groups, rows);
         if (narrow_) narrow_->set_lane_compaction16(groups, rows);
     }
+    /* The object the last call ran on answers for it. */
+    bool lane_compaction8_ran() const override
+    {
+        return last_ != nullptr && last_->lane_compaction8_ran();
+    }
     BswCompactCounts lane_compaction16_counts() const override
     {
         return sum(wide_->lane_compaction16_counts(),
@@ -170,6 +179,7 @@ private:
 
     /* Order matters: narrow_ may run in wide_'s scratch slab, so it must be destroyed first. */
     std::unique_ptr<IBandedPairWiseSW> wide_, narrow_;
+    IBandedPairWiseSW *last_ = nullptr;   // the object the last getScores8 / getScores16 call ran on
     Factory make_narrow_;
     int32_t max8_, max16_;
     bool guard_ = false, cpg_set_ = false, lc_set_ = false, lc16_set_ = false;

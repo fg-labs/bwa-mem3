@@ -11,7 +11,10 @@
  * per-group struct only at block ends. See bandedSWA_compact16.inc for why the driver is exact.
  *
  * The row body is smithWaterman256_16's row; any change to one must be mirrored in the other
- * (test/unit/test_bandedswa_compact16.cpp compares the two field by field). */
+ * (test/unit/test_bandedswa_compact16.cpp compares the two field by field). As on NEON, the exact
+ * lane stop (bsw16_exact_stop) is this driver's alone: it retires a lane once none of its result
+ * fields can change, so the plain kernel, which runs every row, gives the same fields
+ * (test/integration/test_bandedswa_exact_stop.cpp). */
 #if ((!__AVX512BW__) && (__AVX2__))
 
 #include <algorithm>
@@ -92,6 +95,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
     const __m256i oe_ins256_s = _mm256_set1_epi16(this->o_ins + this->e_ins);   /* the pack's seed row */
     const __m256i e_ins256_s  = _mm256_set1_epi16(this->e_ins);
     const __m256i zero256_s   = _mm256_setzero_si256();
+
+    /* the exact lane stop's settings (bsw16_xstop_params, bsw16_exact_stop) */
+    const Bsw16XStop xs = bsw16_xstop_params(this->w_match, this->w_mismatch, this->w_ambig, bsw_pmat_bytes_,
+                                             bsw_amat_bytes_, CPG ? (int) this->cpg_val_ : 0, this->o_del,
+                                             this->e_del, this->o_ins, this->e_ins);
 
     uint64_t live[BSW_COMPACT_GROUPS_MAX];
     uint8_t active[BSW_COMPACT_GROUPS_MAX];
@@ -283,7 +291,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 cmpim = _mm256_or_si256(cmpim, _mm256_cmpgt_epi16(head256, tail256));
                 exit0 = _mm256_andnot_si256(cmpim, exit0);
             }
-            /* the score pre-pass for [beg, end) */
+            /* the score pre-pass for [beg, end); the symmetric matrix (!CPG && !gen_mat) scores
+             * in the cell instead (C16_SBT_SYM), which saves the pre-pass loop and a store and a
+             * load per column: the same expression on the same inputs */
+            const bool sbt_inline = !CPG && !gen_mat;
             if (CPG) {
                 const __m256i cpgref256 = _mm256_set1_epi16(this->cpg_ref_code_);
                 const __m256i cpgread256 = _mm256_set1_epi16(this->cpg_read_);
@@ -297,13 +308,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     BSW_CPG_OVERRIDE16_256(s2, rowcpg, sbt11, cpgval256, cpgread256);
                     _mm256_store_si256((__m256i *)(sbt_buf + jp * SIMD_WIDTH16), sbt11);
                 }
-            } else if (!gen_mat) {
-                for (int jp = beg; jp < end; jp++) {
-                    __m256i s2 = _mm256_load_si256((const __m256i *)(seq2SoA + jp * SIMD_WIDTH16));
-                    __m256i sbt11;
-                    SBT_PREPASS16_SYM(s10, s2, sbt11, mismatch256, match256, w_ambig_256);
-                    _mm256_store_si256((__m256i *)(sbt_buf + jp * SIMD_WIDTH16), sbt11);
-                }
+            } else if (sbt_inline) {
+                /* scored in the cell */
             } else if (fc.rank1) {
                 const __m256i frref256 = _mm256_set1_epi16(fc.ref), frread256 = _mm256_set1_epi16(fc.read);
                 __m256i alt10 = _mm256_blendv_epi8(s10, frread256, _mm256_cmpeq_epi16(s10, frref256));
@@ -323,10 +329,22 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     _mm256_store_si256((__m256i *)(sbt_buf + jp * SIMD_WIDTH16), sbt11);
                 }
             }
-#define C16_CELL256(QCAP) \
+#define C16_SBT_BUF(S) __m256i S = _mm256_load_si256((__m256i *)(sbt_buf + j * SIMD_WIDTH16));
+/* SBT_PREPASS16_SYM with its row half hoisted. An N (0xFFFF) on either side scores w_ambig; the
+ * SoA codes are 0-3, DUMMY1 / DUMMY2 (< 128) or 0xFFFF, so a code has a byte with its top bit set
+ * exactly when it is N, which is what the macro's blendv on max(t, q) tests. With the row's target
+ * N folded into the match and mismatch scores (mrow256 / xrow256), a cell tests equality and blends
+ * on the query code itself: three vector operations instead of four, the same score for every
+ * input. */
+#define C16_SBT_SYM(S) \
+                __m256i S; \
+                { __m256i s2_ = _mm256_load_si256((const __m256i *)(seq2SoA + j * SIMD_WIDTH16)); \
+                  S = _mm256_blendv_epi8(xrow256, mrow256, _mm256_cmpeq_epi16(s10, s2_)); \
+                  S = _mm256_blendv_epi8(S, w_ambig_256, s2_); }
+#define C16_CELL256(QCAP, SBT) \
             { \
                 __m256i f11, f21; \
-                __m256i sbt11 = _mm256_load_si256((__m256i *)(sbt_buf + j * SIMD_WIDTH16)); \
+                SBT(sbt11) \
                 h00 = _mm256_load_si256((__m256i *)(H_h + j * SIMD_WIDTH16)); \
                 f11 = _mm256_load_si256((__m256i *)(F + j * SIMD_WIDTH16)); \
                 __m256i pj256 = j256; \
@@ -350,14 +368,52 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 h10 = h11; \
                 if (QCAP) hqe256 = _mm256_blendv_epi8(hqe256, h11, _mm256_cmpeq_epi16(j256, qlen256)); \
             }
+            /* C16_CELL256 with its band masks folded away; see C16_CELL_FAST in bandedSWA_compact16.inc
+             * for why this is exact. */
+#define C16_CELL256_FAST(QCAP, SBT) \
+            { \
+                __m256i f11, f21; \
+                SBT(sbt11) \
+                h00 = _mm256_load_si256((__m256i *)(H_h + j * SIMD_WIDTH16)); \
+                f11 = _mm256_load_si256((__m256i *)(F + j * SIMD_WIDTH16)); \
+                j256 = _mm256_add_epi16(j256, one256); \
+                MAIN_CODE16_CORE(sbt11, h00, h11, e11, f11, f21, zero256, \
+                                 e_ins256, oe_ins256, e_del256, oe_del256); \
+                maxRS1 = _mm256_max_epi16(maxRS1, h11); \
+                y1_256 = _mm256_blendv_epi8(y1_256, j256, _mm256_cmpeq_epi16(maxRS1, h11)); \
+                _mm256_store_si256((__m256i *)(F + j * SIMD_WIDTH16), f21); \
+                _mm256_store_si256((__m256i *)(H_h + j * SIMD_WIDTH16), h10); \
+                h10 = h11; \
+                if (QCAP) hqe256 = _mm256_blendv_epi8(hqe256, h11, _mm256_cmpeq_epi16(j256, qlen256)); \
+            }
             j256 = _mm256_set1_epi16(beg);
             __m256i hqe256 = zero256;
             {
+                /* [fast_lo, fast_hi): the columns every live lane has in band (head <= j < tail) */
+                int fast_lo, fast_hi;
+                {
+                    const __m256i hd = _mm256_blendv_epi8(_mm256_set1_epi16(INT16_MIN), head256, exit0);
+                    const __m256i tl = _mm256_blendv_epi8(_mm256_set1_epi16(INT16_MAX), tail256, exit0);
+                    fast_lo = bsw16_hmax_epi16(hd);
+                    fast_hi = bsw16_hmin_epi16(tl);
+                }
+                fast_lo = std::min(std::max(fast_lo, beg), end);
+                fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
-                for (j = beg; j < jq_; j++) C16_CELL256(0)
-                for (j = jq_; j < end; j++) C16_CELL256(1)
+#define C16_RUN(SBT) BSW16C_RUN(C16_CELL256, C16_CELL256_FAST, SBT)   /* bsw_compact.h */
+                if (sbt_inline) {
+                    const __m256i tn256 = _mm256_cmpeq_epi16(s10, ff256);
+                    const __m256i mrow256 = _mm256_blendv_epi8(match256, w_ambig_256, tn256);
+                    const __m256i xrow256 = _mm256_blendv_epi8(mismatch256, w_ambig_256, tn256);
+                    C16_RUN(C16_SBT_SYM)
+                }
+                else            { C16_RUN(C16_SBT_BUF) }
+#undef C16_RUN
             }
+#undef C16_CELL256_FAST
 #undef C16_CELL256
+#undef C16_SBT_SYM
+#undef C16_SBT_BUF
             {
                 __m256i cmp1 = _mm256_or_si256(_mm256_cmpgt_epi16(j256, tail256), _mm256_cmpgt_epi16(head256, j256));
                 h10 = _mm256_andnot_si256(cmp1, h10);
@@ -438,6 +494,33 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 }
                 index256 = _mm256_add_epi16(index256, two256);
                 tail256 = _mm256_min_epi16(index256, qlen256);
+            }
+            if (xs.on) {   /* the exact lane stop: candidates are live with a gscore above the row max */
+                const __m256i cand = _mm256_and_si256(exit0, _mm256_cmpgt_epi16(gscore, maxRS1));
+                if (!_mm256_testz_si256(cand, cand)) {
+                    /* c0: the scan above left head at the first nonzero column for a lane whose
+                     * column beg is zero; a lane nonzero there starts at beg */
+                    const __m256i hf = _mm256_or_si256(_mm256_load_si256((const __m256i *) (H_h + beg * SIMD_WIDTH16)),
+                                                       _mm256_load_si256((const __m256i *) (F + beg * SIMD_WIDTH16)));
+                    const __m256i c0 = _mm256_blendv_epi8(_mm256_set1_epi16(beg), head256, _mm256_cmpeq_epi16(hf, zero256));
+                    int16_t rm_a[16] __attribute((aligned(32))), ms_a[16] __attribute((aligned(32)));
+                    int16_t gs_a[16] __attribute((aligned(32))), c0_a[16] __attribute((aligned(32)));
+                    int16_t me_a[16] __attribute((aligned(32)));
+                    _mm256_store_si256((__m256i *) rm_a, maxRS1);
+                    _mm256_store_si256((__m256i *) ms_a, maxScore256);
+                    _mm256_store_si256((__m256i *) gs_a, gscore);
+                    _mm256_store_si256((__m256i *) c0_a, c0);
+                    _mm256_store_si256((__m256i *) me_a, maxend256);
+                    const uint32_t stop = bsw16_exact_stop(bsw16c_lane_mask256(cand), rm_a, ms_a, gs_a, c0_a, me_a,
+                                                           V.h0, V.qlen, V.tlenw, V.myband, i, xs);
+                    if (stop) {
+                        const __m256i bits = _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048,
+                                                               4096, 8192, 16384, (int16_t) 0x8000);
+                        const __m256i sv = _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16((int16_t) stop), bits), bits);
+                        exit0 = _mm256_andnot_si256(sv, exit0);
+                        compact16_counts_.xstops += bsw16_early_stops(stop, V.mlen, i);
+                    }
+                }
             }
             if (bsw16c_lane_mask256(exit0) == 0) break;
             }   /* rows */

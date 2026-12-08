@@ -19,11 +19,13 @@
  * the whole slot right of the lane's head, widens the receiving group's column range to cover the
  * moved lane ([nbeg, nend] union with the donor group's, ncol up to and minq down to the lane's
  * query length), and clears the receiving slot left of the head (see move_run), so every pair's
- * six result fields equal the plain kernel's. That holds for every input the 8-bit kernel is
+ * six result fields equal the plain kernel's, except gscore / gtle on a lane the exact lane stop's
+ * arm 2 retires (one every caller clips; see bsw8_exact_stop_neon). That holds for every input the 8-bit kernel is
  * defined on: pairs inside the routing envelope, w <= BSW8_MAX_W (124), gap extends >= 1.
  *
  * Any change to the row body here must be mirrored in smithWaterman128_8's BSW8_ROW_LEAN path
- * (and vice versa); test/unit/test_bandedswa_compact.cpp compares the two field by field. */
+ * (and vice versa); test/unit/test_bandedswa_compact.cpp compares the two field by field, as the
+ * callers read gscore / gtle where the exact lane stop may have moved them (bwa_tests::same_result). */
 #if defined(__aarch64__)
 
 #include <algorithm>
@@ -74,7 +76,15 @@ static thread_local Bsw8CBuf g_bsw8c_buf;
  * later cell scores at most B, the largest of those three bounds. maxScore moves only on a strict
  * increase and the query-end capture (gscore, gtle) on >=, so once B <= maxScore and B < gscore
  * none of the six result fields can change again, and the lane can stop: the same fields, fewer
- * rows. Returns 0xFF on the candidate lanes (cand) that may stop. All terms in int16: steps are
+ * rows (arm 1). Arm 2: once B <= maxScore - end_bonus, every later query-end cell scores at most
+ * maxScore - end_bonus, so whether the lane stops now or runs on, its final gscore is at most
+ * maxScore - end_bonus (it is the current one, which arm 1 failing puts at <= B, or a later cell's,
+ * <= B). Every caller then clips: they all read gscore / gtle only when gscore > score - pen_clip,
+ * with pen_clip the end_bonus this kernel object was built with (left pen_clip5, right pen_clip3)
+ * or the smaller of the two (band_cert_accept), and score = maxScore. So arm 2 may leave gscore /
+ * gtle at their current values (a different query-end capture than the full run's, on a lane every
+ * caller clips), and score, qle, tle and max_off unchanged. Returns 0xFF on the candidate lanes
+ * (cand) that may stop. All terms in int16 (k.eb comes clamped to [0, 256]): steps are
  * clamped to [0, 255] and xmaxsc to <= 127 (the caller disables the stop otherwise), so B stays
  * under 255 + 255 * 127. The step clamp is not exact (an 8-bit query can be up to 1087 bases long,
  * so a lane can have more than 255 diagonal steps left) and it is still safe, because it can only
@@ -82,9 +92,9 @@ static thread_local Bsw8CBuf g_bsw8c_buf;
  * 0 the steps do not enter B at all), and gscore is at most 255 (an 8-bit score), so B < gscore
  * fails and the lane runs on. The other clamps (sub and the seed row's gap count, to 255) only
  * raise B. */
-struct Bsw8XStop { int on, maxsc, o_del8, e_del8, oe_ins8, e_ins8; };
+struct Bsw8XStop { int on, maxsc, o_del8, e_del8, oe_ins8, e_ins8, eb; };
 static inline uint8x16_t bsw8_exact_stop_neon(uint8x16_t cand, uint8x16_t rm, uint8x16_t ms,
-                                              uint8x16_t gb, int8x16_t first_rel, int8x16_t maxend_rel,
+                                              uint8x16_t gb, uint8x16_t gs, int8x16_t first_rel, int8x16_t maxend_rel,
                                               uint8x16_t h0, const int32_t *tlen, const int32_t *qlen,
                                               int i, const Bsw8XStop &k)
 {
@@ -94,6 +104,7 @@ static inline uint8x16_t bsw8_exact_stop_neon(uint8x16_t cand, uint8x16_t rm, ui
     const int16x8_t ip1 = vdupq_n_s16((int16_t) (i + 1)), iv = vdupq_n_s16((int16_t) i);
     const int16x8_t sc = vdupq_n_s16((int16_t) k.maxsc), subv = vdupq_n_s16((int16_t) sub);
     const uint16x8_t oe_ins = vdupq_n_u16((uint16_t) k.oe_ins8), e_ins = vdupq_n_u16((uint16_t) k.e_ins8);
+    const int16x8_t ebv = vdupq_n_s16((int16_t) k.eb);
     uint16x8_t res[2];
     for (int h = 0; h < 2; h++) {
         const int16x8_t tl = vcombine_s16(vmovn_s32(vld1q_s32(tlen + 8 * h)), vmovn_s32(vld1q_s32(tlen + 8 * h + 4)));
@@ -101,6 +112,7 @@ static inline uint8x16_t bsw8_exact_stop_neon(uint8x16_t cand, uint8x16_t rm, ui
         const uint8x8_t rm8 = h ? vget_high_u8(rm) : vget_low_u8(rm);
         const uint8x8_t ms8 = h ? vget_high_u8(ms) : vget_low_u8(ms);
         const uint8x8_t gb8 = h ? vget_high_u8(gb) : vget_low_u8(gb);
+        const uint8x8_t gs8 = h ? vget_high_u8(gs) : vget_low_u8(gs);
         const uint8x8_t h08 = h ? vget_high_u8(h0) : vget_low_u8(h0);
         const int8x8_t fr8 = h ? vget_high_s8(first_rel) : vget_low_s8(first_rel);
         const int8x8_t me8 = h ? vget_high_s8(maxend_rel) : vget_low_s8(maxend_rel);
@@ -120,8 +132,11 @@ static inline uint8x16_t bsw8_exact_stop_neon(uint8x16_t cand, uint8x16_t rm, ui
         const int16x8_t s2 = vreinterpretq_s16_u16(vqsubq_u16(vqsubq_u16(vmovl_u8(h08), oe_ins), vmulq_u16(kk, e_ins)));
         st = vminq_s16(vmaxq_s16(vminq_s16(rows, vaddq_s16(vsubq_s16(ql, clo), one)), zero), c255);
         B = vbslq_s16(vcgtzq_s16(s2), vmaxq_s16(B, vmlaq_s16(s2, st, sc)), B);
-        res[h] = vandq_u16(vcleq_s16(B, vreinterpretq_s16_u16(vmovl_u8(ms8))),
-                           vcltq_s16(B, vreinterpretq_s16_u16(vmovl_u8(gb8))));
+        const int16x8_t msv = vreinterpretq_s16_u16(vmovl_u8(ms8));
+        const uint16x8_t arm1 = vandq_u16(vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(gs8))),
+                                          vcltq_s16(B, vreinterpretq_s16_u16(vmovl_u8(gb8))));
+        const uint16x8_t arm2 = vcleq_s16(B, vsubq_s16(msv, ebv));
+        res[h] = vandq_u16(vcleq_s16(B, msv), vorrq_u16(arm1, arm2));
     }
     return vandq_u8(cand, vcombine_u8(vmovn_u16(res[0]), vmovn_u16(res[1])));
 }
@@ -213,7 +228,14 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
     const int oe_ins8 = (uint8_t) (this->o_ins + this->e_ins), e_ins8 = (uint8_t) this->e_ins;
 
     /* the exact lane stop (bsw8_exact_stop_neon): the largest cell score any table can add */
-    Bsw8XStop xs = {bsw_exact_stop_enabled() ? 1 : 0, 0, o_del8, e_del8, oe_ins8, e_ins8};
+    /* eb clamped to [0, 256] for bsw8_exact_stop_neon's int16 arm 2 (-L is any int, and a bare
+     * (int16_t) cast wraps): eb < 0 leaves B <= maxScore, which the stop needs anyway, and eb > 255
+     * makes the 8-bit maxScore - eb negative, below every B, exactly as the unclamped values do. */
+    Bsw8XStop xs = {bsw_exact_stop_enabled() ? 1 : 0, 0, o_del8, e_del8, oe_ins8, e_ins8,
+                    eb < 0 ? 0 : (eb > 256 ? 256 : eb)};
+    /* arm 2 needs B <= maxScore - eb with B >= the row max, so its candidates have
+     * rm <= maxScore - eb: maxScore -sat eb (the byte) is the cut; -L < 0 clamps to 0 (rm <= maxScore anyway). */
+    const __m128i eb128 = _mm_set1_epi8((int8_t) (uint8_t) (eb < 0 ? 0 : (eb > 255 ? 255 : eb)));
     {
         int mx = std::max((int) this->w_match, (int) this->w_ambig);
         for (int q = 0; q < 16; q++) mx = std::max(mx, std::max((int) bsw_pmat_bytes_[q], (int) bsw_amat_bytes_[q]));
@@ -522,14 +544,25 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                  * cell loops (BSW8_NF_TRACK) */
                 const __m128i first128 = _mm_add_epi8(_mm_set1_epi8(end - i), nf_acc128);
                 const __m128i last128  = nf_last128;
-                if (xs.on) {   /* the exact lane stop: candidates have a gscore above the row max */
-                    const uint8x16_t gb = vld1q_u8(gbest8);
+                if (xs.on) {   /* the exact lane stop: arm 1 candidates have a gscore above the row max,
+                                * arm 2 candidates a row max at most maxScore - eb */
+                    const uint8x16_t gb = vld1q_u8(gbest8), gs = vld1q_u8(gset8);
                     const uint8x16_t rm = vreinterpretq_u8_m128i(maxRS1);
-                    const uint8x16_t cand = vandq_u8(vandq_u8(vreinterpretq_u8_m128i(exit0), vld1q_u8(gset8)),
-                                                     vcltq_u8(rm, gb));
+                    const uint8x16_t ms = vreinterpretq_u8_m128i(maxScore128);
+                    /* arm 2 is tested on every fourth row only: its candidates (a row max at least eb
+                     * below the max) are most live lanes past their best cell, and the bound costs
+                     * more than the rows it saves when tested on all of them. Any subset of rows is
+                     * exact (a lane it misses stops later or runs to its end). On other rows the
+                     * arm-1 candidates (gs, rm < gb) still reach bsw8_exact_stop_neon, which tests
+                     * both arms for them: the x86 drivers test arm 2 on every fourth row only, so the
+                     * tiers can stop different clipped lanes (their gscore / gtle no caller reads). */
+                    const uint8x16_t a2 = (i & 3) == 3 ? vcleq_u8(rm, vqsubq_u8(ms, vreinterpretq_u8_m128i(eb128)))
+                                                       : vdupq_n_u8(0);
+                    const uint8x16_t cand = vandq_u8(vreinterpretq_u8_m128i(exit0),
+                                                     vorrq_u8(vandq_u8(gs, vcltq_u8(rm, gb)), a2));
                     if (vmaxvq_u8(cand)) {
                         const uint8x16_t stop = bsw8_exact_stop_neon(
-                            cand, rm, vreinterpretq_u8_m128i(maxScore128), gb,
+                            cand, rm, ms, gb, gs,
                             vreinterpretq_s8_m128i(first128), vreinterpretq_s8_m128i(maxend128),
                             vld1q_u8(V.h0), V.tlenw, V.qlenw, i, xs);
                         exit0 = _mm_andnot_si128(vreinterpretq_m128i_u8(stop), exit0);

@@ -16,7 +16,10 @@
  * compact.
  *
  * The row body is smithWaterman128_16's row; any change to one must be mirrored in the other
- * (test/unit/test_bandedswa_compact16.cpp compares the two field by field). Exactness rests on lane
+ * (test/unit/test_bandedswa_compact16.cpp compares the two field by field). One addition is this
+ * driver's alone: the exact lane stop (bsw16_exact_stop), which retires a lane once none of its
+ * result fields can change, so the plain kernel, which runs every row, gives the same fields
+ * (test/integration/test_bandedswa_exact_stop.cpp). Exactness rests on lane
  * independence (the note at the top of bandedSWA.cpp): a lane's result depends only on its own
  * slot and on the group's column range covering its band. A dead lane (exit0 clear) has frozen
  * results: maxScore / x / y / max_off are only updated under exit0, the query-end fold needs
@@ -103,6 +106,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
     const __m128i oe_ins128_s = _mm_set1_epi16(this->o_ins + this->e_ins);   /* the pack's seed row */
     const __m128i e_ins128_s  = _mm_set1_epi16(this->e_ins);
     const __m128i zero128_s   = _mm_setzero_si128();
+
+    /* the exact lane stop's settings (bsw16_xstop_params, bsw16_exact_stop) */
+    const Bsw16XStop xs = bsw16_xstop_params(this->w_match, this->w_mismatch, this->w_ambig, bsw_pmat_bytes_,
+                                             bsw_amat_bytes_, CPG ? (int) this->cpg_val_ : 0, this->o_del,
+                                             this->e_del, this->o_ins, this->e_ins);
 
     uint64_t live[BSW_COMPACT_GROUPS_MAX];
     uint8_t active[BSW_COMPACT_GROUPS_MAX];
@@ -296,7 +304,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 cmpim = _mm_or_si128(cmpim, _mm_cmpgt_epi16(head128, tail128));
                 exit0 = _mm_blendv_epi16(exit0, zero128, cmpim);
             }
-            /* the score pre-pass for [beg, end) */
+            /* the score pre-pass for [beg, end); the symmetric matrix (!CPG && !gen_mat) scores
+             * in the cell instead (C16_SBT_SYM), which saves the pre-pass loop and a store and a
+             * load per column: the same expression on the same inputs */
+            const bool sbt_inline = !CPG && !gen_mat;
             if (CPG) {
                 const __m128i cpgref128 = _mm_set1_epi16(this->cpg_ref_code_);
                 const __m128i cpgread128 = _mm_set1_epi16(this->cpg_read_);
@@ -310,13 +321,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     BSW_CPG_OVERRIDE16_128(s2, rowcpg, sbt11, cpgval128, cpgread128);
                     _mm_store_si128((__m128i *)(sbt_row + jp * SIMD_WIDTH16), sbt11);
                 }
-            } else if (!gen_mat) {
-                for (int jp = beg; jp < end; jp++) {
-                    __m128i s2 = _mm_load_si128((const __m128i *)(seq2SoA + jp * SIMD_WIDTH16));
-                    __m128i sbt11;
-                    SBT_PREPASS16_SYM(s10, s2, sbt11, mismatch128, match128, w_ambig_128, ff128);
-                    _mm_store_si128((__m128i *)(sbt_row + jp * SIMD_WIDTH16), sbt11);
-                }
+            } else if (sbt_inline) {
+                /* scored in the cell */
             } else if (fc.rank1) {
                 const __m128i frref128 = _mm_set1_epi16(fc.ref), frread128 = _mm_set1_epi16(fc.read);
                 __m128i alt10 = _mm_blendv_epi16(s10, frread128, _mm_cmpeq_epi16(s10, frref128));
@@ -336,10 +342,19 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                     _mm_store_si128((__m128i *)(sbt_row + jp * SIMD_WIDTH16), sbt11);
                 }
             }
-#define C16_CELL(QCAP) \
+#define C16_SBT_BUF(S) __m128i S = _mm_load_si128((__m128i *)(sbt_row + j * SIMD_WIDTH16));
+/* SBT_PREPASS16_SYM with its row half hoisted: an N (0xFFFF) on either side scores w_ambig, so with
+ * the row's target N folded into the match and mismatch scores (mrow128 / xrow128) a cell tests
+ * only equality and a query N */
+#define C16_SBT_SYM(S) \
+                __m128i S; \
+                { __m128i s2_ = _mm_load_si128((const __m128i *)(seq2SoA + j * SIMD_WIDTH16)); \
+                  S = _mm_blendv_epi16(xrow128, mrow128, _mm_cmpeq_epi16(s10, s2_)); \
+                  S = _mm_blendv_epi16(S, w_ambig_128, _mm_cmpeq_epi16(s2_, ff128)); }
+#define C16_CELL(QCAP, SBT) \
             { \
                 __m128i f11, f21; \
-                __m128i sbt11 = _mm_load_si128((__m128i *)(sbt_row + j * SIMD_WIDTH16)); \
+                SBT(sbt11) \
                 h00 = _mm_load_si128((__m128i *)(H_h + j * SIMD_WIDTH16)); \
                 f11 = _mm_load_si128((__m128i *)(F + j * SIMD_WIDTH16)); \
                 __m128i pj128 = j128; \
@@ -361,14 +376,57 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 h10 = h11; \
                 if (QCAP) hqe128 = _mm_blendv_epi16(hqe128, h11, _mm_cmpeq_epi16(j128, qlen128)); \
             }
+            /* C16_CELL with its band masks folded away: in a column j where every live lane has
+             * head <= j and j + 1 <= tail, both masks are all-zero in those lanes, so h10 and f21
+             * pass unchanged, y1 takes the column on a tie with the new row max and maxRS1 keeps
+             * it: exactly what the masked body computes there. A dead lane (exit0 clear) may get
+             * other values in these columns. Its result fields are frozen (every one of them is
+             * updated only under exit0), and moving a lane into its slot overwrites every column
+             * the moved lane reads, so only the group's column range (the narrowing scans see
+             * every lane) can differ: it can only grow, and no lane's result depends on it (lane
+             * independence). The all-zero-row exit can then be skipped for a row whose live lanes
+             * are all zero, which clears their exit0 without changing a field all the same. */
+#define C16_CELL_FAST(QCAP, SBT) \
+            { \
+                __m128i f11, f21; \
+                SBT(sbt11) \
+                h00 = _mm_load_si128((__m128i *)(H_h + j * SIMD_WIDTH16)); \
+                f11 = _mm_load_si128((__m128i *)(F + j * SIMD_WIDTH16)); \
+                j128 = _mm_add_epi16(j128, one128); \
+                MAIN_CODE16_CORE(sbt11, h00, h11, e11, f11, f21, zero128, \
+                                 e_ins128, oe_ins128, e_del128, oe_del128); \
+                maxRS1 = _mm_max_epi16(maxRS1, h11); \
+                y1_128 = _mm_blendv_epi16(y1_128, j128, _mm_cmpeq_epi16(maxRS1, h11)); \
+                _mm_store_si128((__m128i *)(F + j * SIMD_WIDTH16), f21); \
+                _mm_store_si128((__m128i *)(H_h + j * SIMD_WIDTH16), h10); \
+                h10 = h11; \
+                if (QCAP) hqe128 = _mm_blendv_epi16(hqe128, h11, _mm_cmpeq_epi16(j128, qlen128)); \
+            }
             j128 = _mm_set1_epi16(beg);
             __m128i hqe128 = zero128;
             {
+                /* [fast_lo, fast_hi): the columns every live lane has in band (head <= j < tail) */
+                const int16x8_t live = vreinterpretq_s16_m128i(exit0);
+                const int16x8_t hd = vbslq_s16(vreinterpretq_u16_s16(live), vreinterpretq_s16_m128i(head128), vdupq_n_s16(INT16_MIN));
+                const int16x8_t tl = vbslq_s16(vreinterpretq_u16_s16(live), vreinterpretq_s16_m128i(tail128), vdupq_n_s16(INT16_MAX));
+                int fast_lo = vmaxvq_s16(hd), fast_hi = vminvq_s16(tl);
+                fast_lo = std::min(std::max(fast_lo, beg), end);
+                fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
-                for (j = beg; j < jq_; j++) C16_CELL(0)
-                for (j = jq_; j < end; j++) C16_CELL(1)
+#define C16_RUN(SBT) BSW16C_RUN(C16_CELL, C16_CELL_FAST, SBT)   /* bsw_compact.h */
+                if (sbt_inline) {
+                    const __m128i tn128 = _mm_cmpeq_epi16(s10, ff128);
+                    const __m128i mrow128 = _mm_blendv_epi16(match128, w_ambig_128, tn128);
+                    const __m128i xrow128 = _mm_blendv_epi16(mismatch128, w_ambig_128, tn128);
+                    C16_RUN(C16_SBT_SYM)
+                }
+                else            { C16_RUN(C16_SBT_BUF) }
+#undef C16_RUN
             }
+#undef C16_CELL_FAST
 #undef C16_CELL
+#undef C16_SBT_SYM
+#undef C16_SBT_BUF
             {
                 __m128i cmp1 = _mm_or_si128(_mm_cmpgt_epi16(head128, j128), _mm_cmpgt_epi16(j128, tail128));
                 h10 = _mm_andnot_si128(cmp1, h10);
@@ -453,6 +511,32 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 }
                 index128 = _mm_add_epi16(index128, two128);
                 tail128 = _mm_min_epi16(index128, qlen128);
+            }
+            if (xs.on) {   /* the exact lane stop: candidates are live with a gscore above the row max */
+                const __m128i cand = _mm_and_si128(exit0, _mm_cmpgt_epi16(gscore, maxRS1));
+                if (any_lane_set8(cand)) {
+                    /* c0: the scan above left head at the first nonzero column for a lane whose
+                     * column beg is zero; a lane nonzero there starts at beg */
+                    const __m128i hf = _mm_or_si128(_mm_load_si128((const __m128i *) (H_h + beg * SIMD_WIDTH16)),
+                                                    _mm_load_si128((const __m128i *) (F + beg * SIMD_WIDTH16)));
+                    const __m128i c0 = _mm_blendv_epi16(_mm_set1_epi16(beg), head128, _mm_cmpeq_epi16(hf, zero128));
+                    int16_t rm_a[8] __attribute((aligned(16))), ms_a[8] __attribute((aligned(16)));
+                    int16_t gs_a[8] __attribute((aligned(16))), c0_a[8] __attribute((aligned(16)));
+                    int16_t me_a[8] __attribute((aligned(16)));
+                    _mm_store_si128((__m128i *) rm_a, maxRS1);
+                    _mm_store_si128((__m128i *) ms_a, maxScore128);
+                    _mm_store_si128((__m128i *) gs_a, gscore);
+                    _mm_store_si128((__m128i *) c0_a, c0);
+                    _mm_store_si128((__m128i *) me_a, maxend128);
+                    const uint32_t stop = bsw16_exact_stop(bsw16c_lane_mask(cand), rm_a, ms_a, gs_a, c0_a, me_a,
+                                                           V.h0, V.qlen, V.tlenw, V.myband, i, xs);
+                    if (stop) {
+                        static const uint16_t bits[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+                        const uint16x8_t sv = vtstq_u16(vdupq_n_u16((uint16_t) stop), vld1q_u16(bits));
+                        exit0 = _mm_andnot_si128(vreinterpretq_m128i_u16(sv), exit0);
+                        compact16_counts_.xstops += bsw16_early_stops(stop, V.mlen, i);
+                    }
+                }
             }
             if (bsw16c_lane_mask(exit0) == 0) break;
             }   /* rows */

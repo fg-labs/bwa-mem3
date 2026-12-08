@@ -10,7 +10,8 @@
 //   - a SMALL zdrop, so z-drop early-exit actually FIRES for many pairs, and
 //   - ASYMMETRIC, non-unit gap-extend (e_del != e_ins, both > 1), so the
 //     deletion vs insertion branch of the weighted term is exercised.
-// getScores8 must remain byte-identical to the scalar oracle for every pair the
+// getScores8 must remain byte-identical to the scalar oracle (but for the end-bonus
+// clip below, where the exact lane stop retired lanes) for every pair the
 // routing gate (bsw8_envelope_ok, mirrored here) would admit. Deterministic
 // (fixed RNG seed); exits non-zero on any score-field mismatch.
 
@@ -20,6 +21,7 @@
 #include <random>
 
 #include "bandedSWA.h"
+#include "../framework/bsw_may_stop.h"
 #include "../framework/ext_result.h"
 
 namespace {
@@ -96,6 +98,7 @@ long run_config(const char *name, int o_del, int e_del, int o_ins, int e_ins,
     }
 
     bsw.getScores8(pairs.data(), ref.data(), qer.data(), (int32_t)n, 1, w);
+    const bool stops = bwa_tests::bsw8_may_stop(bsw);
 
     long admitted = 0, diffs = 0, gpos = 0;
     for (long c = 0; c < n; ++c) {
@@ -117,9 +120,16 @@ long run_config(const char *name, int o_del, int e_del, int o_ins, int e_ins,
         // change widens the divergence into the gscore > 0 regime (the consumed
         // one), this fails. The gscore == 0 tail is intentionally not compared.
         const bool gtle_must_match = (O.gscore > 0);
+        /* Where the call's 8-bit compaction driver stopped lanes, its exact lane stop's second
+         * arm may also leave gscore / gtle at their value at the stop where both results are
+         * clipped (gscore <= score - end_bonus), which the callers read no further either
+         * (bwa_tests::same_result). */
+        const bool both_clipped = bwa_tests::clip_stop_may_move(stops, end_bonus) && O.score == q.score &&
+                                  bwa_tests::clipped_for_caller(O, end_bonus) &&
+                                  bwa_tests::clipped_for_caller(bwa_tests::ext_result_of(q), end_bonus);
         if (O.score != q.score || O.tle != q.tle ||
-            O.qle != q.qle || O.gscore != q.gscore || O.max_off != q.max_off ||
-            (gtle_must_match && O.gtle != q.gtle)) {
+            O.qle != q.qle || (!both_clipped && O.gscore != q.gscore) || O.max_off != q.max_off ||
+            (gtle_must_match && !both_clipped && O.gtle != q.gtle)) {
             if (diffs < 10)
                 fprintf(stderr,
                     "[zdrop-eweight:%s] DIFF c=%ld len1=%d len2=%d h0=%d | scalar %d/%d/%d/%d/%d/%d | 8 %d/%d/%d/%d/%d/%d\n",

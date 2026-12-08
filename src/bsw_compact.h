@@ -73,13 +73,21 @@ static inline int bsw_compact_plan(uint64_t *live, uint8_t *active, int nv, int 
     return nm;
 }
 
-/* Whether the 8-bit lane-compaction drivers stop a lane as soon as none of its six result fields
- * can change again (the exact lane stop; results are unchanged either way). On unless the
- * environment sets BWA3_BSW_EXACT_STOP to a value starting with '0' (rescue_env_on). Read once
- * per kernel tier: static inline, since bandedSWA.cpp is compiled once per tier with that tier's
- * ISA flags, and a shared (external) inline copy would be one arbitrary tier's code for all of
- * them. Every copy reads the same environment. Here rather than in bandedSWA.h so the rescue
- * knob readers stay out of the kernel interface header; only the drivers and their test use it. */
+/* Whether the lane-compaction drivers stop a lane early (the exact lane stop). It has two arms;
+ * the docs call arm 1 the six-field stop and arm 2 the clip-bound stop.
+ *   - Arm 1: a lane stops as soon as none of its six result fields can change again.
+ *   - Arm 2 (8-bit drivers only): a lane stops as soon as its final gscore is bound to be at most
+ *     score - end_bonus, so every caller clips it and reads neither gscore nor gtle. Tested on
+ *     every fourth row; NEON also tests it on other rows for the lanes it tests for arm 1 (see
+ *     bsw8_exact_stop_neon).
+ * Score, qle, tle and max_off are unchanged either way; gscore and gtle can differ only on lanes
+ * arm 2 stops. The 16-bit drivers have arm 1 only (bsw16_exact_stop), so their six fields are
+ * always unchanged. On unless the environment sets BWA3_BSW_EXACT_STOP to a value starting with
+ * '0' (rescue_env_on), which turns off both arms in every driver. Read once per kernel tier:
+ * static inline, since bandedSWA.cpp is compiled once per tier with that tier's ISA flags, and a
+ * shared (external) inline copy would be one arbitrary tier's code for all of them. Every copy
+ * reads the same environment. Here rather than in bandedSWA.h so the rescue knob readers stay out
+ * of the kernel interface header; only the drivers and their tests use it. */
 #include "rescue_env.h"   /* rescue_env_on: the env knob reader */
 
 static inline bool bsw_exact_stop_enabled()
@@ -98,6 +106,29 @@ static inline uint64_t bsw_early_stops(uint64_t stop_bits, const int32_t *mlenw,
     uint64_t n = 0;
     for (; stop_bits; stop_bits &= stop_bits - 1)
         n += i + 1 < mlenw[__builtin_ctzll(stop_bits)];
+    return n;
+}
+
+/* One row of a 16-bit compaction driver's cell loop over [beg, end), with the columns every live
+ * lane has in band, [fast_lo, fast_hi), on the unmasked cell CELL_FAST and the rest on CELL (the
+ * tier's cell macros, CELL(QCAP, SBT)); within each segment the columns before jq_ (the first one
+ * that can be a query end) take QCAP 0 and the rest 1. SBT loads the score row. Expanded inside
+ * the drivers, where j, jq_, beg, end, fast_lo and fast_hi are in scope; the three tiers share it. */
+#define BSW16C_SEG(LO, HI, CELL, SBT) \
+                { const int m_ = jq_ < (LO) ? (LO) : (jq_ > (HI) ? (HI) : jq_); \
+                  for (j = (LO); j < m_; j++) CELL(0, SBT) \
+                  for (j = m_; j < (HI); j++) CELL(1, SBT) }
+#define BSW16C_RUN(CELL, CELL_FAST, SBT) \
+                BSW16C_SEG(beg, fast_lo, CELL, SBT) \
+                BSW16C_SEG(fast_lo, fast_hi, CELL_FAST, SBT) \
+                BSW16C_SEG(fast_hi, end, CELL, SBT)
+
+/* The same for the 16-bit drivers, whose per-lane mlen is int16 (compared as their row loop does). */
+static inline uint64_t bsw16_early_stops(uint32_t stop_bits, const int16_t *mlen, int i)
+{
+    uint64_t n = 0;
+    for (; stop_bits; stop_bits &= stop_bits - 1)
+        n += i + 1 < mlen[__builtin_ctz(stop_bits)];
     return n;
 }
 

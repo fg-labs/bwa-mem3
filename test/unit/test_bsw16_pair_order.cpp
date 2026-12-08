@@ -254,6 +254,7 @@ public:
     BswScoreDomainCounts bsw8_score_domain_counts() const override { return {}; }
     void set_lane_compaction16(int, int) override {}
     BswCompactCounts lane_compaction16_counts() const override { return {}; }
+    bool lane_compaction8_ran() const override { return false; }
 
 private:
     void record(Entry e, SeqPair *pa, int n, int32_t w_) {

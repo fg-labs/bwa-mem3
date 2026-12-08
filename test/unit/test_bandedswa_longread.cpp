@@ -20,10 +20,12 @@
 
 #include <cstdint>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "doctest/doctest.h"
 #include "bandedSWA.h"
+#include "bsw_batch.h"   /* bsw8_may_stop */
 #include "ext_result.h"
 
 #if HAVE_BSW_VECTOR_8_16
@@ -108,6 +110,7 @@ int run_parity(int width, int n, int maxlen, unsigned long seed, int zdrop,
         bsw.getScores8(pairs.data(), seqBufRef.data(), seqBufQer.data(), (int32_t)n, 1, w);
     else
         bsw.getScores16(pairs.data(), seqBufRef.data(), seqBufQer.data(), (int32_t)n, 1, w);
+    const bool stops = bwa_tests::bsw8_may_stop(bsw, width);
 
     int bad = 0;
     bs = bt = bg = bq = bgs = bm = 0;
@@ -115,6 +118,12 @@ int run_parity(int width, int n, int maxlen, unsigned long seed, int zdrop,
         const ExtResult &O = oracle[c]; const SeqPair &p = pairs[c];
         bool sd = O.score != p.score, td = O.tle != p.tle, gd = O.gtle != p.gtle,
              qd = O.qle != p.qle, gsd = O.gscore != p.gscore, md = O.max_off != p.max_off;
+        /* where the 8-bit call may have stopped lanes, gscore / gtle as the callers read
+         * them: not where both results are clipped, which that stop's clip-bound arm relies on
+         * (bwa_tests::same_result) */
+        if (bwa_tests::clip_stop_may_move(stops, end_bonus) && !sd && bwa_tests::clipped_for_caller(O, end_bonus) &&
+            bwa_tests::clipped_for_caller(bwa_tests::ext_result_of(p), end_bonus))
+            gd = gsd = false;
         if (sd) bs++; if (td) bt++; if (gd) bg++; if (qd) bq++; if (gsd) bgs++; if (md) bm++;
         if (sd || td || gd || qd || gsd || md) bad++;
     }
@@ -223,21 +232,21 @@ RepeatStats run_repeat_parity(int n, int maxlen, int maxh0, unsigned long seed) 
     }
 
     bsw.getScores8(p8.data(), ref.data(), qer.data(), (int32_t)n, 1, w);
+    const bool stops8 = bwa_tests::bsw8_may_stop(bsw);
     bsw.getScores16(p16.data(), ref.data(), qer.data(), (int32_t)n, 1, w);
 
     RepeatStats st{0, 0, 0, 0, 0};
     for (int c = 0; c < n; ++c) {
         const ExtResult &O = oracle[c];
         const SeqPair &q8 = p8[c], &q16 = p16[c];
-        auto diff = [&](const SeqPair &p) {
-            return O.score != p.score || O.tle != p.tle || O.gtle != p.gtle ||
-                   O.qle != p.qle || O.gscore != p.gscore || O.max_off != p.max_off;
+        auto diff = [&](const SeqPair &p, bool stops) {   // bwa_tests::same_result
+            return !bwa_tests::same_result(bwa_tests::ext_result_of(p), O, end_bonus, stops);
         };
-        if (diff(q16)) st.bad16_all++;
+        if (diff(q16, false)) st.bad16_all++;
         if (envelope_ok_8(q8.len1, q8.len2, q8.h0)) {
             st.n_in_env++;
             if (O.score >= 128 && O.score <= 254) st.n_in_env_hi++;
-            if (diff(q8)) st.bad8_in_env++;
+            if (diff(q8, stops8)) st.bad8_in_env++;
         } else {
             st.n_out_env++;
         }
@@ -338,11 +347,18 @@ TEST_CASE("bandedSWA 8-bit byte-identical to scalar on repeat-rich, large-h0 rea
 // 0 (gscore==0). scalar records that row's gscore before its m==0 break; the 8-bit
 // kernel's zero-row break used to exit BEFORE folding the capture into the wide
 // gbest_abs/ierow, so getScores8 reported gtle from an early row (1) instead of the
-// scalar row (67). Benign for symmetric scoring (gscore==0 gtle is unused), but
-// consumed under --meth, where it produced spurious soft-clips / placement drift.
+// scalar row (67). The callers read gtle only for a lane they do not clip, so the
+// drift reached output only once a query-end capture that matters went missing too;
+// under --meth it produced spurious soft-clips / placement drift.
 //
 // The captured pair (from a 1M-pair meth slice) scores with the bisulfite params
 // a=1, b=2, gap open/extend 6/1, end_bonus (pen_clip) 10, band 100, seed h0 27.
+// Its query-end gscore is 0, so the callers clip it, and an 8-bit call that runs a
+// compaction driver (the AVX2 driver runs even for one pair) may stop the lane
+// before that row (the exact lane stop's clip-bound arm, see set_lane_compaction).
+// So the kernel without the driver is held to every field, pinning the zero-row
+// capture itself, and the default kernel to bwa_tests::same_result, which is every
+// field too wherever no lane can stop (the driver not taken, or BWA3_BSW_EXACT_STOP=0).
 TEST_CASE("bandedSWA 8-bit query-end gscore/gtle byte-identical to scalar under an"
           " asymmetric --meth (OT) matrix (zero-score-row break capture)"
           * doctest::test_suite("unit/bandedswa")) {
@@ -360,6 +376,8 @@ TEST_CASE("bandedSWA 8-bit query-end gscore/gtle byte-identical to scalar under 
     const int len2 = (int)(sizeof(qer) / sizeof(qer[0]));
 
     BandedPairWiseSW bsw(o, e, o, e, zdrop, end_bonus, mat, a, b, 1);
+    BandedPairWiseSW plain(o, e, o, e, zdrop, end_bonus, mat, a, b, 1);
+    plain.set_lane_compaction(0, BSW_COMPACT_MIN_W_DEFAULT);   // the plain wrapper on every tier
 
     const int STRIDE = len1 + MAX_LINE_LEN;
     std::vector<uint8_t> seqRef(STRIDE, 0), seqQer(STRIDE, 0);
@@ -371,24 +389,36 @@ TEST_CASE("bandedSWA 8-bit query-end gscore/gtle byte-identical to scalar under 
                                        &oracle.qle, &oracle.tle, &oracle.gtle,
                                        &oracle.gscore, &oracle.max_off);
 
-    std::vector<SeqPair> pairs(padPairs(1));
-    pairs[0].id = 0; pairs[0].len1 = len1; pairs[0].len2 = len2; pairs[0].h0 = h0;
-    pairs[0].idr = 0; pairs[0].idq = 0; pairs[0].seqid = 0; pairs[0].regid = 0;
-    pairs[0].score = pairs[0].tle = pairs[0].gtle = pairs[0].qle =
-        pairs[0].gscore = pairs[0].max_off = -1;
-    bsw.getScores8(pairs.data(), seqRef.data(), seqQer.data(), 1, 1, w);
+    auto run = [&](BandedPairWiseSW &k) {
+        std::vector<SeqPair> pairs(padPairs(1));
+        pairs[0].id = 0; pairs[0].len1 = len1; pairs[0].len2 = len2; pairs[0].h0 = h0;
+        pairs[0].idr = 0; pairs[0].idq = 0; pairs[0].seqid = 0; pairs[0].regid = 0;
+        pairs[0].score = pairs[0].tle = pairs[0].gtle = pairs[0].qle =
+            pairs[0].gscore = pairs[0].max_off = -1;
+        k.getScores8(pairs.data(), seqRef.data(), seqQer.data(), 1, 1, w);
+        return bwa_tests::ext_result_of(pairs[0]);
+    };
+    const ExtResult got_plain = run(plain);
+    REQUIRE(!plain.lane_compaction8_ran());
+    const ExtResult got = run(bsw);
+    const bool stops = bwa_tests::bsw8_may_stop(bsw);
 
     MESSAGE("meth-OT query-end: scalar gtle=" << oracle.gtle << " gscore=" << oracle.gscore
-            << " | get8 gtle=" << pairs[0].gtle << " gscore=" << pairs[0].gscore);
-    CHECK(pairs[0].score   == oracle.score);
-    CHECK(pairs[0].qle     == oracle.qle);
-    CHECK(pairs[0].tle     == oracle.tle);
-    CHECK(pairs[0].gtle    == oracle.gtle);    // was 1 vs scalar 67 before the fix
-    CHECK(pairs[0].gscore  == oracle.gscore);
-    CHECK(pairs[0].max_off == oracle.max_off);
+            << " | plain get8 gtle=" << got_plain.gtle << " gscore=" << got_plain.gscore
+            << " | default get8 gtle=" << got.gtle << " gscore=" << got.gscore << " (lane stops "
+            << std::string(stops ? "possible)" : "off)"));
+    CHECK(got_plain.score   == oracle.score);
+    CHECK(got_plain.qle     == oracle.qle);
+    CHECK(got_plain.tle     == oracle.tle);
+    CHECK(got_plain.gtle    == oracle.gtle);    // was 1 vs scalar 67 before the fix
+    CHECK(got_plain.gscore  == oracle.gscore);
+    CHECK(got_plain.max_off == oracle.max_off);
+    CHECK(bwa_tests::same_result(got, oracle, end_bonus, stops));
     // Non-vacuity: this input genuinely exercises the query-end tail (gtle deep in
-    // the target, well past the local end) so the check is not trivially satisfied.
+    // the target, well past the local end) so the check is not trivially satisfied,
+    // and the lane is one the callers clip, which is what lets a lane stop move it.
     CHECK(oracle.gtle > oracle.tle + 10);
+    CHECK(bwa_tests::clipped_for_caller(oracle, end_bonus));
 }
 
 // Regression test for the --meth per-hypothesis sub-slice overshoot bug.

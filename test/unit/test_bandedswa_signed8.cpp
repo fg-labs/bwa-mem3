@@ -193,8 +193,12 @@ TEST_CASE("bsw8: both score-domain instantiations match the scalar reference on 
                                                             sc.pen_clip, sc.mat, (int8_t) sc.a, (int8_t) sc.b, 1));
                 if (!compact) k->set_lane_compaction(0, BSW_COMPACT_MIN_W_DEFAULT);   // else the tier's default
                 const std::vector<ExtResult> got = score_bsw_batch(*k, pp, 8, kW);
+                // every field, or where the compaction driver may have stopped lanes as the callers read it
+                // (bwa_tests::same_result: the clip-bound stop may leave a clipped lane's gscore /
+                // gtle at their value at the stop)
+                const bool stops = bwa_tests::bsw8_may_stop(*k);
                 int diff = 0;
-                for (int c = 0; c < kPairs; ++c) diff += !(got[c] == ref[c]);
+                for (int c = 0; c < kPairs; ++c) diff += !bwa_tests::same_result(got[c], ref[c], sc.pen_clip, stops);
                 CHECK_MESSAGE(diff == 0, "tier " << t.name << ", " << r.what << ", compaction "
                               << (compact ? "default" : "off") << ": " << diff << " of " << kPairs
                               << " pairs differ from the scalar reference");

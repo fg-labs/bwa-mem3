@@ -192,7 +192,9 @@ cap, so the drop-in path is **byte-identical** — verified by a records-only
 (header-excluded) whole-aligner md5 on a 2×150 bp WGS workload, where `-w 100` output
 is identical to `main`. A `getScores8` characterization test
 (`test/unit/test_bandedswa_longread.cpp`, all six result fields vs the scalar
-`scalarBandedSWA` oracle across the SIMD tiers exercised in CI) is byte-identical at
+`scalarBandedSWA` oracle across the SIMD tiers exercised in CI; since the 8-bit exact
+lane stop's clip-bound rule, `gscore` / `gtle` are compared only where the callers read
+them) is byte-identical at
 the `w = 124` bound and diverges at `w = 127`, locking the reason for the cap; at
 `-w 127` this branch's records-only md5 matches an all-16-bit reference while `main`'s
 8-bit tier differs.
@@ -491,7 +493,8 @@ unchanged on that sample. For `h0 >= 0` the masked update is the identity, so **
 output is byte-identical by construction**, corroborated by identical md5s on 5 M-pair WGS
 and WES slices with the dedup at `auto` and forced on. Pinned by
 `test/bandedswa_negative_h0_test.cpp`, which compares every result field against the scalar
-oracle and against the pair scored alone.
+oracle and against the pair scored alone (`gscore` / `gtle` only where the callers read them,
+since the 8-bit exact lane stop's clip-bound rule).
 
 ## Extension retry ladder stopped early on the ungapped band bound (PR #540)
 
@@ -730,7 +733,9 @@ the lanes that need it does the write. The `smithWaterman512_16` range assignmen
 row start, as in the other kernels. In the 128-bit (NEON and SSE) kernels and the AVX2 8-bit
 kernel the gap store drops a redundant mask OR per masked cell; in the AVX2 16-bit and AVX-512
 kernels its operation count is unchanged. Every lane now returns what it returns scored alone, which is
-the scalar result, on every tier.
+the scalar result, on every tier (`gscore`/`gtle` only as the callers read them in the 8-bit
+lane-compaction drivers since their exact lane stop's clip-bound arm: see
+[Equivalence](equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture)).
 
 The coupling needs a highly divergent pair, whose band shrinks and then regrows by two columns
 in one row, next to a wider pair. In generated 8-bit batches with 0 to 70 % mismatches, each
@@ -752,7 +757,8 @@ so the fix applies under both `--compat` targets as well; see [Equivalence](equi
 Pinned by `test/unit/test_bandedswa_lane_indep.cpp`, which scores pairs that were coupled in
 the old kernels (among them a 16-bit pair with `len1=8 len2=28 h0=29 w=20`) next to a full
 group of wide partners, and generated batches in several groupings, on every tier the host
-supports, and requires every pair to equal its scalar result (a negative seed on the 8-bit
+supports, and requires every pair to equal its scalar result (8-bit results as the callers read
+them: `gscore`/`gtle` exact unless both are clipped; a negative seed on the 8-bit
 kernel, where the vector and scalar seeding differ as described under PR #528, must equal its
 result scored alone). It fails without the fix.
 

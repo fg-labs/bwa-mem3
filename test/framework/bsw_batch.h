@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "bandedSWA.h"
+#include "bsw_may_stop.h"   // bsw8_may_stop, for the tests that include this header
 #include "bwamem.h"   // bsw_extend_tier_call
 #include "ext_ladder.h"
 
@@ -77,9 +78,7 @@ inline std::vector<ExtResult> read_bsw_results(const std::vector<SeqPair> &sp,
             throw std::logic_error(what + ": slot " + std::to_string(q) + " lost pair " +
                                    std::to_string(i) + "'s dimensions");
         seen[i] = 1;
-        ExtResult &o = out[i];
-        o.score = p.score; o.qle = p.qle; o.tle = p.tle; o.gtle = p.gtle;
-        o.gscore = p.gscore; o.max_off = p.max_off;
+        out[i] = ext_result_of(p);
     }
     return out;
 }

@@ -30,6 +30,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kernel_dispatch.h"
 #include "bandedSWA.h"
 #include "utils.h"   /* xassert */
+#include "bwa_sparse_buf.h"   /* bwa_sparse_alloc: the DP slab and 16-bit SoA buffers */
+#include <algorithm>   /* bsw16_exact_stop */
+#include "bsw_compact.h"   /* bsw_exact_stop_enabled: bsw16_xstop_params */
 
 /* Lane independence of the banded-extension kernels (8/16-bit, every tier).
  *
@@ -60,7 +63,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * lane never reads those cells as part of its band again (they can still widen
  * the group's range, which no lane's result depends on). With these two rules
  * every lane's result equals its result when scored alone, and the scalar
- * reference, whatever pairs share its group. */
+ * reference, whatever pairs share its group. (With the exact lane stop on, an
+ * 8-bit compaction driver may leave gscore / gtle at their value at the stop on a
+ * lane every caller clips, whatever its group: see bsw_compact.h.) */
 /* The h0-prefix insertion seed at query column c >= 1 (H(-1, c-1)): what the wrappers
  * write to H_h[c] and scalar's eh[c].h holds until first computed. */
 static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
@@ -68,6 +73,127 @@ static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
     long v = (long) h0 - oe_ins - (long) (c - 1) * e_ins;
     return v > 0 ? (int) v : 0;
 }
+/* Exact lane stop, the bound of bsw8_exact_stop_neon (bandedSWA_compact.inc) in absolute int16
+ * columns. At the end of row i every cell of a later row descends, through steps worth at most
+ * maxsc each and gap steps that only cost, from one of:
+ *   - a nonzero stored cell of row i (H or F), at most the row max rm, from column c0 on: c0 is the
+ *     lane's first column in [beg, end] whose stored H or F is nonzero (every readable column left
+ *     of it is zero), so at most min(tlen - 1 - i, qlen - c0) diagonal steps are left;
+ *   - the column -1 seed, the int16 value the row would load, h0 - o_del - (i + 1) e_del floored
+ *     at 0, from row i on (nonincreasing only while o_del + (r + 1) e_del, and h0 minus it, fit
+ *     int16 on the rows r the lane's band lets see it, so a lane where they do not never stops),
+ *     with at most
+ *     min(tlen - 1 - i, qlen) diagonal steps;
+ *   - the never-computed seed row (bsw_seed_row), right of the lane's furthest tail, so at column
+ *     c_lo = maxend - 1 or beyond (two columns of slack, as the 8-bit bound), with at most
+ *     min(tlen - 1 - i, qlen - c_lo + 1) diagonal steps.
+ * So every later cell scores at most B, the largest of those. maxScore, x, y and max_off move only
+ * on a strict increase and the query-end capture (gscore, gtle) on >=, so once B <= maxScore and
+ * B < gscore none of the six result fields can change again: the lane can stop. (No input found so
+ * far needs the two seed terms to keep a stop exact, the row max covering them wherever probed, but
+ * the bound is only sound with them, so they stay.) All in int. Called
+ * for the candidate lanes only (live, gscore above the row max); returns the lanes that stop. Shared
+ * by the 16-bit compaction drivers (bandedSWA_compact16.inc, _256.inc, _512.inc); lanes l < 32. */
+struct Bsw16XStop { int on, maxsc, o_del, e_del, oe_ins, e_ins; };
+
+/* The settings one 16-bit driver call runs the stop with: on unless BWA3_BSW_EXACT_STOP=0
+ * (bsw_exact_stop_enabled), a gap cost does not fit int16 or a gap open can wrap (below), the gap
+ * costs, and maxsc, the largest cell score any of the row's score tables can add (the match,
+ * mismatch and N scores, both 16-entry tables, and cpg_val for the CpG arm; pass 0 without it), at
+ * least 0. The bound is sound only if maxsc covers every table a row can score from, so the three
+ * drivers take it from here. (The 8-bit drivers' maxsc leaves out the mismatch score; taking it
+ * here only ever loosens the bound.) */
+static inline Bsw16XStop bsw16_xstop_params(int w_match, int w_mismatch, int w_ambig, const int8_t *pmat16,
+                                            const int8_t *amat16, int cpg_val, int o_del, int e_del,
+                                            int o_ins, int e_ins)
+{
+    int mx = std::max({w_match, w_mismatch, w_ambig, cpg_val});
+    int mn = std::min({w_match, w_mismatch, w_ambig, cpg_val});
+    for (int q = 0; q < 16; q++) {
+        mx = std::max(mx, std::max((int) pmat16[q], (int) amat16[q]));
+        mn = std::min(mn, std::min((int) pmat16[q], (int) amat16[q]));
+    }
+    /* The kernels load the gap costs as int16, so a cost past INT16_MAX (-O and -E take up to 2^29)
+     * narrows, possibly to a negative one that raises the score with each gap step, which the
+     * bound (gap steps only cost) does not cover: no stop then. A cost that fits can still raise
+     * the score on the 128-bit tier, which opens a gap from m = h + the cell score without flooring
+     * m at 0 and subtracts without saturating: with h >= 1 (a cell from h = 0 is zeroed) and a cell
+     * score as low as mn, m - (o + e) stays above INT16_MIN only while o + e <= INT16_MAX + 2 + mn,
+     * so no stop past that either (the 256- and 512-bit tiers floor m and saturate, but take the
+     * same settings). */
+    auto fits = [](long v) { return v >= 0 && v <= INT16_MAX; };
+    const long oe_max = (long) INT16_MAX + 2 + std::min(mn, 0);
+    const bool gaps_fit = fits(o_del) && fits(e_del) && fits(o_ins) && fits(e_ins)
+                       && fits((long) o_del + e_del) && fits((long) o_ins + e_ins)
+                       && (long) o_del + e_del <= oe_max && (long) o_ins + e_ins <= oe_max;
+    return Bsw16XStop{bsw_exact_stop_enabled() && gaps_fit ? 1 : 0, mx < 0 ? 0 : mx, o_del, e_del, o_ins + e_ins, e_ins};
+}
+__attribute__((noinline, unused))   /* the SSE4.1 tier has no 16-bit compaction driver */
+static uint32_t bsw16_exact_stop(uint32_t cand, const int16_t *rm, const int16_t *ms, const int16_t *gs,
+                                 const int16_t *c0, const int16_t *maxend, const int16_t *h0,
+                                 const int16_t *qlen, const int *tlen, const int16_t *band, int i,
+                                 const Bsw16XStop &k)
+{
+    const int16_t sub = (int16_t) ((long) k.o_del + (long) (i + 1) * k.e_del);   /* as the row's deletion seed */
+    uint32_t stop = 0;
+    for (uint32_t c = cand; c; c &= c - 1) {
+        const int l = __builtin_ctz(c);
+        /* The rows compute their deletion seed h0 - (o_del + (r + 1) e_del) in int16: the
+         * subtrahend wraps past INT16_MAX, and with a negative h0 the difference can wrap past
+         * INT16_MIN, so a later row could load a larger seed than this one. A lane sees the seed
+         * column only on rows r <= its band (head >= r - band masks column 0 after), and both only
+         * grow with r, so: no stop where the last of those rows would wrap either. */
+        const long sub_max = (long) k.o_del + ((long) std::min(tlen[l] - 1, (int) band[l]) + 1) * k.e_del;
+        if (sub_max > INT16_MAX || (long) h0[l] - sub_max < INT16_MIN) continue;
+        const int rows = tlen[l] - 1 - i, ql = qlen[l];
+        int st = std::max(std::min(rows, ql - c0[l]), 0);
+        long B = (long) rm[l] + (long) st * k.maxsc;
+        const int16_t s1 = std::max((int16_t) (h0[l] - sub), (int16_t) 0);
+        if (s1 > 0) {
+            st = std::max(std::min(rows, ql), 0);
+            B = std::max(B, (long) s1 + (long) st * k.maxsc);
+        }
+        const int clo = std::max(maxend[l] - 1, 1);
+        const int s2 = bsw_seed_row(h0[l], k.oe_ins, k.e_ins, clo);
+        if (s2 > 0) {
+            st = std::max(std::min(rows, ql - clo + 1), 0);
+            B = std::max(B, (long) s2 + (long) st * k.maxsc);
+        }
+        if (B <= ms[l] && B < gs[l]) stop |= 1u << l;
+    }
+    return stop;
+}
+#if defined(__AVX2__)
+/* Signed 16-bit horizontal max / min for the x86 16-bit compaction drivers, through the unsigned
+ * _mm_minpos_epu16 (SSE4.1): x ^ 0x7FFF reverses the signed order, x ^ 0x8000 keeps it. The wider
+ * forms fold to 128 bits first. */
+static inline int bsw16_hmax_epi16(__m128i v)
+{
+    return (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(v, _mm_set1_epi16(0x7FFF)))) ^ 0x7FFF);
+}
+static inline int bsw16_hmin_epi16(__m128i v)
+{
+    return (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(v, _mm_set1_epi16((int16_t) 0x8000)))) ^ 0x8000);
+}
+static inline int bsw16_hmax_epi16(__m256i v)
+{
+    return bsw16_hmax_epi16(_mm_max_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+}
+static inline int bsw16_hmin_epi16(__m256i v)
+{
+    return bsw16_hmin_epi16(_mm_min_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+}
+#endif
+#if defined(__AVX512BW__)
+static inline int bsw16_hmax_epi16(__m512i v)
+{
+    return bsw16_hmax_epi16(_mm256_max_epi16(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1)));
+}
+static inline int bsw16_hmin_epi16(__m512i v)
+{
+    return bsw16_hmin_epi16(_mm256_min_epi16(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1)));
+}
+#endif
 #if defined(__ARM_NEON) || defined(__aarch64__)
 /* neon_soa_pack.h remaps the nt4 ambiguity code to the kernels' query-N code.
  * These names live in kswv.cpp; this translation unit needs them too, so define
@@ -433,7 +559,7 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
     if (borrowed.base != NULL && borrowed.bytes >= total && ((uintptr_t)borrowed.base & 63) == 0) {
         dp_slab_ = borrowed.base;
     } else {
-        dp_slab_ = _mm_malloc(total, 64);
+        dp_slab_ = bwa_sparse_alloc(total);   // at least 128-byte aligned (page aligned when mapped); see bwa_sparse_buf.h
         if (UNLIKELY(dp_slab_ == NULL)) {
             fprintf(stderr, "BSW DP-scratch slab allocation failed (%zu bytes)\n", total);
             exit(EXIT_FAILURE);
@@ -511,7 +637,7 @@ void BandedPairWiseSW::set_meth_cpg(int fr_ref_base, int fr_read, int fr_val)
 
 // destructor
 BandedPairWiseSW::~BandedPairWiseSW() {
-    if (dp_slab_owned_) _mm_free(dp_slab_);
+    if (dp_slab_owned_) bwa_sparse_free(dp_slab_);
     F8_ = H8_ = H8__ = NULL;
     F16_ = H16_ = H16__ = NULL;
     sbt8_ = NULL;
@@ -973,6 +1099,7 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH8, guard_overshoot_);
         /* same-row lane compaction (bandedSWA_compact256.inc; see set_lane_compaction) */
+        compact8_ran_ = compact_groups_ > 0;   // the driver runs every call below, one group or more
         if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
         {
             if (cpg_)                smithWatermanBatchWrapper8Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
@@ -2062,6 +2189,7 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
 
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
+        compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
         /* same-row lane compaction (bandedSWA_compact16_256.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
             if (cpg_)                smithWatermanBatchWrapper16Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
@@ -2100,8 +2228,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
 
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
+    uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
 
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
@@ -2289,8 +2417,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
 
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    bwa_sparse_free(seq1SoA);
+    bwa_sparse_free(seq2SoA);
 
     return;
 }
@@ -3094,7 +3222,8 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH8, guard_overshoot_);
         /* same-row lane compaction (bandedSWA_compact512.inc; see set_lane_compaction) */
-        if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
+        compact8_ran_ = compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8;
+        if (compact8_ran_)
             smithWatermanBatchWrapper8Compact(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
         else
             smithWatermanBatchWrapper8(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -4192,6 +4321,7 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
 
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
+        compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
         /* same-row lane compaction (bandedSWA_compact16_512.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
             if (cpg_)                smithWatermanBatchWrapper16Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
@@ -4230,8 +4360,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
 
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
+    uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
 
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
@@ -4429,8 +4559,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
 
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    bwa_sparse_free(seq1SoA);
+    bwa_sparse_free(seq2SoA);
 
     return;
 }
@@ -5262,6 +5392,7 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
     xassert(this->m != 7 || cpg_, "bandedSWA: a 7-code kernel object needs set_meth_cpg before getScores");
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
+        compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
 #if defined(__aarch64__)
         /* same-row lane compaction (bandedSWA_compact16.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
@@ -5302,8 +5433,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
 
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
+    uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
         exit(EXIT_FAILURE);
@@ -5536,8 +5667,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
 
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    bwa_sparse_free(seq1SoA);
+    bwa_sparse_free(seq2SoA);
 
     return;
 }
@@ -6648,10 +6779,12 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
     static_assert(SIMD_WIDTH8 == 16 && SIMD_WIDTH16 == 8, "SSE/NEON kernel requires 16x8-bit and 8x16-bit lanes");
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH8, guard_overshoot_);
+        compact8_ran_ = false;
 #if defined(__aarch64__)
         /* same-row lane compaction (bandedSWA_compact.inc; see set_lane_compaction) */
         if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
         {
+            compact8_ran_ = true;
             if (cpg_)                smithWatermanBatchWrapper8Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
             else if (bsw_share_oe()) smithWatermanBatchWrapper8Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
             else                     smithWatermanBatchWrapper8Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);

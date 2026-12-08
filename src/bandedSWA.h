@@ -397,7 +397,7 @@ typedef struct {
  * superblocks run, lanes moved, and groups retired by evacuation (a group whose lanes all
  * finished is not counted), and lanes stopped early by the exact lane stop (xstops; see
  * bsw_exact_stop_enabled; a lane stopped on its last row, which would have ended there anyway,
- * is not counted: bsw_early_stops). Never reset. */
+ * is not counted: bsw_early_stops, bsw16_early_stops). Never reset. */
 struct BswCompactCounts {
     uint64_t superblocks = 0, moves = 0, retired = 0, xstops = 0;
 };
@@ -582,7 +582,9 @@ public:
      * fr_val, which must not exceed w_match (the band clamp and the 8-bit
      * envelope bound a cell by w_match). The targets it scores are
      * CpG-labelled windows (codes 0..3, 5, 6).
-     * Every result equals scalarBandedSWA's on the same object. OT passes
+     * Every result equals scalarBandedSWA's on the same object, except gscore and gtle on a
+     * lane the 8-bit compaction drivers' exact lane stop retires once every caller is bound to
+     * clip it (see set_lane_compaction). OT passes
      * (METH_C, METH_T, mat7_ot's C5 x T cell), OB (METH_G, METH_A, mat7_ob's
      * G6 x A cell). Set once at setup, before any getScores call; there is no
      * way back. */
@@ -591,8 +593,11 @@ public:
     /* Same-row lane compaction in getScores8 (NEON, AVX2 and AVX-512BW tiers; a no-op on the
      * others). A batch runs in superblocks of `groups` lane groups in row lockstep, and the
      * live lanes of a group are moved into dead lanes of the others once they fit, so finished
-     * pairs stop costing vector rows. Every result field equals the plain wrapper's (exact by
-     * lane independence; see bandedSWA_compact.inc). `groups` <= 0 runs the plain wrapper;
+     * pairs stop costing vector rows. Score, qle, tle and max_off equal the plain wrapper's
+     * (exact by lane independence; see bandedSWA_compact.inc), and so do gscore and gtle except
+     * on a lane the exact lane stop retires once its final gscore is bound to be clipped by
+     * every caller (gscore <= score - end bonus; bsw_exact_stop_enabled in bsw_compact.h), where
+     * they are the query-end capture at the stop. `groups` <= 0 runs the plain wrapper;
      * larger values are capped at BSW_COMPACT_GROUPS_MAX. Only bands w >= `min_w` compact, and
      * only batches of more than one lane group (with compaction on, AVX2 runs the calls that do
      * not compact on the driver's lean row, one group per superblock). The defaults are the
@@ -622,6 +627,13 @@ public:
 
     /* This object's 16-bit compaction totals since construction (all zero without it). */
     virtual BswCompactCounts lane_compaction16_counts() const = 0;
+
+    /* Whether this object's last getScores8 / getScores16 call ran an 8-bit compaction driver
+     * (false after a getScores16 call, a plain-wrapper call, or none yet). Only those drivers
+     * take the exact lane stop's clip-bound arm, which may leave gscore / gtle at their value at
+     * the stop on a lane every caller clips, so a result from any other call is exact in every
+     * field. Not read on the alignment path. */
+    virtual bool lane_compaction8_ran() const = 0;
 };
 
 /* Factory: returns a per-tier concrete BandedPairWiseSW. Construction
@@ -731,11 +743,13 @@ public:
     // (unused elsewhere). The constructor sets the tier's default; see set_lane_compaction.
     int compact_groups_ = 0;
     int compact_min_w_  = BSW_COMPACT_MIN_W_DEFAULT;
+    bool compact8_ran_  = false;   // lane_compaction8_ran: set by every getScores8 / getScores16 call
     void set_lane_compaction(int groups, int min_w) override {
         compact_groups_ = groups <= 0 ? 0 : (groups > BSW_COMPACT_GROUPS_MAX ? BSW_COMPACT_GROUPS_MAX : groups);
         compact_min_w_  = min_w;
     }
     BswCompactCounts lane_compaction_counts() const override { return compact_counts_; }
+    bool lane_compaction8_ran() const override { return compact8_ran_; }
     BswScoreDomainCounts bsw8_score_domain_counts() const override { return domain_counts_; }
 
     // Scalar code section

@@ -34,6 +34,7 @@
 
 #include "bandedSWA.h"
 #include "bwamem.h"
+#include "framework/bsw_may_stop.h"
 #include "framework/ext_result.h"
 
 namespace {
@@ -44,7 +45,10 @@ using bwa_tests::ExtResult;
 enum Kernel { SCALAR, K8, K16 };
 
 // Score `pairs` in one batch with `kernel`; results in input order.
-std::vector<ExtResult> score_with(BandedPairWiseSW &bsw, const std::vector<Pair> &pairs, Kernel kernel, int w)
+// `*stopped`, when given, is set to whether the call may have stopped lanes on the clip bound
+// (bwa_tests::bsw8_may_stop: an 8-bit call that ran an 8-bit compaction driver).
+std::vector<ExtResult> score_with(BandedPairWiseSW &bsw, const std::vector<Pair> &pairs, Kernel kernel, int w,
+                                  bool *stopped = nullptr)
 {
     std::vector<uint8_t> ref, qer;
     const int n = (int)pairs.size();
@@ -65,6 +69,7 @@ std::vector<ExtResult> score_with(BandedPairWiseSW &bsw, const std::vector<Pair>
     if (kernel == SCALAR)  bsw.scalarBandedSWAWrapper(sp.data(), ref.data(), qer.data(), n, 1, w);
     else if (kernel == K8) bsw.getScores8(sp.data(), ref.data(), qer.data(), n, 1, w);
     else                   bsw.getScores16(sp.data(), ref.data(), qer.data(), n, 1, w);
+    if (stopped) *stopped = kernel != SCALAR && bwa_tests::bsw8_may_stop(bsw, kernel == K8 ? 8 : 16);
     std::vector<ExtResult> out(n);
     for (int i = 0; i < n; i++) {
         const SeqPair &p = sp[i];
@@ -75,9 +80,10 @@ std::vector<ExtResult> score_with(BandedPairWiseSW &bsw, const std::vector<Pair>
     return out;
 }
 
-std::vector<ExtResult> score(BandedPairWiseSW &bsw, const std::vector<Pair> &pairs, bool scalar, int w)
+std::vector<ExtResult> score(BandedPairWiseSW &bsw, const std::vector<Pair> &pairs, bool scalar, int w,
+                             bool *stopped = nullptr)
 {
-    return score_with(bsw, pairs, scalar ? SCALAR : K8, w);
+    return score_with(bsw, pairs, scalar ? SCALAR : K8, w, stopped);
 }
 
 Pair make_pair(std::mt19937 &rng, int h0, int len1, int len2, bool copy)
@@ -150,11 +156,17 @@ int main()
             const int h0 = (rng() % 3 == 0) ? -(int)(1 + rng() % 30) : (int)(1 + rng() % 40);
             v.push_back(make_pair(rng, h0, len1, len2, rng() % 2 == 0));
         }
-        const std::vector<ExtResult> got = score(bsw, v, false, w);
+        bool stops = false;
+        const std::vector<ExtResult> got = score(bsw, v, false, w, &stops);
         const std::vector<ExtResult> oracle = score(bsw, v, true, w);
         for (int i = 0; i < n; i++) {
-            const ExtResult alone = score(bsw, {v[i]}, false, w)[0];
-            if (!(got[i] == oracle[i]) || !(got[i] == alone)) {
+            bool alone_stops = false;
+            const ExtResult alone = score(bsw, {v[i]}, false, w, &alone_stops)[0];
+            /* every field, or where a call's 8-bit compaction driver stopped lanes as the callers
+             * read it (bwa_tests::same_result): its exact lane stop may leave a clipped lane's
+             * gscore / gtle at their value at the stop */
+            if (!bwa_tests::same_result(got[i], oracle[i], end_bonus, stops) ||
+                !bwa_tests::same_result(got[i], alone, end_bonus, stops || alone_stops)) {
                 fprintf(stderr, "round %d pair %d (h0=%d len1=%zu len2=%zu): batch score=%d gscore=%d tle=%d qle=%d, "
                         "alone score=%d gscore=%d tle=%d qle=%d, scalar score=%d gscore=%d tle=%d qle=%d\n",
                         round, i, v[i].h0, v[i].ref.size(), v[i].qer.size(),
@@ -190,10 +202,11 @@ int main()
             for (const std::vector<Pair> *v : {&v8, &v16}) {
                 if (v->empty()) continue;
                 const Kernel k = v == &v8 ? K8 : K16;
-                const std::vector<ExtResult> got = score_with(rbsw, *v, k, w);
+                bool stops = false;
+                const std::vector<ExtResult> got = score_with(rbsw, *v, k, w, &stops);
                 const std::vector<ExtResult> oracle = score_with(rbsw, *v, SCALAR, w);
                 for (size_t i = 0; i < v->size(); i++) {
-                    if (got[i] == oracle[i]) continue;
+                    if (bwa_tests::same_result(got[i], oracle[i], end_bonus, stops)) continue;
                     fprintf(stderr, "routed a=%d h0=%d pair %zu (len1=%zu len2=%zu) on %s: score=%d qle=%d tle=%d gscore=%d, "
                             "scalar score=%d qle=%d tle=%d gscore=%d\n", ra, h0, i, (*v)[i].ref.size(), (*v)[i].qer.size(),
                             k == K8 ? "getScores8" : "getScores16", got[i].score, got[i].qle, got[i].tle, got[i].gscore,
