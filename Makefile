@@ -1638,6 +1638,8 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_long_window.sh
 	./test/regression/ndebug_gate_lint_selftest.sh
 	./test/regression/ndebug_gate_lint.sh
+	./test/regression/simd_aligned_load_lint_selftest.sh
+	./test/regression/simd_aligned_load_lint.sh
 	./test/regression/calloc_interpose_flag_lint_selftest.sh
 	./test/regression/calloc_interpose_flag_lint.sh
 	./test/regression/debug_macro_flag_lint_selftest.sh

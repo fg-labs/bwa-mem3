@@ -21,10 +21,10 @@ which builds the canonical row's configuration (Linux x86_64, avx2, clang-19)
 three more ways -- every opt-in debug macro on (rerunning `chr22_parity.sh`
 against it), `TESTING_BUILD=1`, and `ASAN=1` (rerunning `header_parity.sh` and other
 memory-safety checks against it, and the whole unit suite) -- in parallel with the matrix rather than at the end of the
-canonical row; and the `ndebug_gate_lint*`, `debug_macro_flag_lint*`,
+canonical row; and the `ndebug_gate_lint*`, `simd_aligned_load_lint*`, `debug_macro_flag_lint*`,
 `calloc_interpose_flag_lint*`, `shell_lint*`, `regression_coverage_lint*`,
 `readme_contract_lint*` and `rescue_docs_lint*` pairs need no binary at all and
-run from `ndebug-gate-lint`, `debug-macro-flag-lint`, `calloc-interpose-flag-lint`,
+run from `ndebug-gate-lint`, `simd-aligned-load-lint`, `debug-macro-flag-lint`, `calloc-interpose-flag-lint`,
 `shell-lint`, `regression-coverage-lint`, `readme-contract-lint` and
 `rescue-docs-lint` respectively. Each script:
 
@@ -151,6 +151,8 @@ parity or byte-identity, so nothing here scopes it.)
 | `make_htscodecs_guard.sh`    | the root Makefile refuses to build htslib over an overwritten `ext/htslib/htscodecs_bundled.mk` and prints how to restore it: `make check-htscodecs-fragment` passes on a healthy tree, fails with the hint once the fragment is overwritten the way htslib's recipe does, and passes again after it is put back (restored on every exit path). Env: optional `MAKE`, `MAKE_ARGS` | "Makefile htscodecs-fragment guard check" |
 | `ndebug_gate_lint.sh`        | no `#if`/`#ifdef`/`#ifndef`/`#elif` NDEBUG gates in `src/` — nothing here defines NDEBUG, so they never compile out | "No NDEBUG preprocessor gates in src/"              |
 | `ndebug_gate_lint_selftest.sh` | the lint above still flags real gates, so its `PASS` means something | "NDEBUG gate lint still detects gates"              |
+| `simd_aligned_load_lint.sh`  | every local array in `src/` (recursively) that a kernel accesses with an aligned SIMD load, store or stream (`_mm_load_si128`, `_mm256_store_si256`, `_mm512_load_si512`, `_mm512_store_epi32`, `_mm_load_ps`, ...) or through a vector pointer (`*(__m256i *) a`, `((__m128i *) a)[i]`) is declared, in the same function and an enclosing scope, with `aligned(N)` or `alignas(N)` of at least the access width; a declaration is recognised when its statement starts with an integer or floating element type (`int`, `short`, `long`, `char`, `float`, `double`, `[u]intN_t` or `size_t`, the last two with or without `std::`), and other element types (a typedef, a struct) are not checked; every declarator of a declaration is checked, with or without an initializer, a block's declaration stops shadowing an outer namesake when the block closes, an access whose operand is on the next line is followed there, and comments are ignored; a plain stack array is only element-aligned, and an `-O0` build that left the 16-bit banded SW kernels' `tlen` off a 32-byte boundary crashed in the load; fails if it finds no sources | "Arrays accessed with aligned SIMD loads and stores are declared aligned" |
+| `simd_aligned_load_lint_selftest.sh` | the lint above still flags an array aligned below the aligned access that reads or writes it (each operand, cast and access form, a call or cast split across lines, a `std::`-qualified element type, initialized and comma-list declarations, `aligned` only in a comment or identifier, a subdirectory, a declaration in another function, a namesake declared in an inner block), accepts sufficiently aligned ones, and fails on a tree with no sources, so its `PASS` means something | "Aligned-load lint still detects unaligned arrays" |
 | `debug_macro_flag_lint.sh`   | the opt-in macro build's `-D` list and the `BWA_MEM3_DEBUG_*` macros in `src/` still name each other | "Opt-in macro -D list matches the macros in src/"   |
 | `debug_macro_flag_lint_selftest.sh` | the lint above still detects a drifted list, so its `PASS` means something | "Macro list lint still detects drift"               |
 | `calloc_interpose_flag_lint.sh` | every `test/` source that defines its own `calloc` is compiled with `$(CALLOC_INTERPOSE_CXXFLAGS)`, so GCC cannot fold its malloc + memset into a call to itself | "Calloc-defining tests pass CALLOC_INTERPOSE_CXXFLAGS" |
@@ -194,6 +196,7 @@ at.
 | Lint | Positional argument | Self-test |
 |------|---------------------|-----------|
 | `ndebug_gate_lint.sh`         | directory to scan (default `src/`)                  | `ndebug_gate_lint_selftest.sh`         |
+| `simd_aligned_load_lint.sh`   | directory to scan (default `src/`)                  | `simd_aligned_load_lint_selftest.sh`   |
 | `debug_macro_flag_lint.sh`    | repository root to check (default: this repository) | `debug_macro_flag_lint_selftest.sh`    |
 | `calloc_interpose_flag_lint.sh` | repository root to check (default: this repository) | `calloc_interpose_flag_lint_selftest.sh` |
 | `regression_coverage_lint.sh` | repository root to check (default: this repository) | `regression_coverage_lint_selftest.sh` |

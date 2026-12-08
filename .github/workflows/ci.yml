@@ -92,6 +92,32 @@ jobs:
       - name: No NDEBUG preprocessor gates in src/
         run: bash test/regression/ndebug_gate_lint.sh
 
+  # Source-only lint; no toolchain, no build. Its own job so the failure reads as
+  # "an array is accessed with an aligned SIMD load or store it is not aligned
+  # for": a plain stack array is only element-aligned, so such an access faults
+  # in a build whose frame leaves it off the boundary (-O0, say).
+  simd-aligned-load-lint:
+    name: Aligned SIMD access lint (src/)
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    # Source-only lint that reports in seconds; a generous ceiling so only a
+    # genuinely hung runner trips it, never a slow-but-normal one.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Runs first: the lint's PASS is indistinguishable from the PASS a lint
+      # whose matcher has stopped matching prints, so the step below only means
+      # something once the matcher has been shown to still flag unaligned arrays.
+      - name: Aligned-load lint still detects unaligned arrays
+        run: bash test/regression/simd_aligned_load_lint_selftest.sh
+
+      - name: Arrays accessed with aligned SIMD loads and stores are declared aligned
+        run: bash test/regression/simd_aligned_load_lint.sh
+
   avx2-floor-lint:
     name: AVX2 floor (pre-AVX2 x86 refused)
     if: github.event_name != 'push'
