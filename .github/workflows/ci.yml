@@ -2944,6 +2944,18 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" RESCUE_EXPECT_POST_RB_INDEX=1 \
           RESCUE_PRUNE_PYTHON_REQUIRED=1 \
           bash test/regression/rescue_prune_identity.sh
+          # The unit cases against this libbwa.a: the checks above trap there too
+          # (BSW8_ASSERT_ENVELOPE on a case that hands getScores8 a pair outside
+          # the routing envelope, say), and nothing else runs the unit binary in
+          # this build. test/Makefile appends EXTRA_CXXFLAGS to the test objects'
+          # flags as well, so the header-inline checks (ungapped_ext.h,
+          # FMI_search.h) are on in the unit cases that call them directly.
+          make -j"$(nproc)" arch=avx2 \
+            CXX=clang++-19 \
+            USE_MIMALLOC=1 \
+            EXTRA_CXXFLAGS="$DEBUG_MACRO_EXTRA_CXXFLAGS" \
+            test-binaries
+          bash test/run_unit_shards.sh ./test/bwa_mem3_tests_unit
           # BWA_MEM3_DEBUG_S1_EXIT_STATS counts the unique-match walk's exits; the
           # two lockstep parity tests, built against this libbwa.a with the same
           # flags, then require that their reads reach every exit they were

@@ -25,7 +25,8 @@
 
 #include "doctest/doctest.h"
 #include "bandedSWA.h"
-#include "bsw_batch.h"   /* bsw8_may_stop */
+#include "bsw_batch.h"   /* bsw8_may_stop, bsw8_disabled */
+#include "bwamem.h"      /* bsw8_envelope_ok */
 #include "ext_result.h"
 
 #if HAVE_BSW_VECTOR_8_16
@@ -166,17 +167,6 @@ void check_width(int width, int n, int maxlen, unsigned long seed, int zdrop = 1
 //   * getScores16 is byte-identical to scalar over the WHOLE set (it has no
 //     re-baseline); the out-of-envelope repeat pairs route to it.
 
-// Mirror of bwamem.cpp:bsw8_envelope_ok for the fixed scoring used here
-// (a=1 => max_step=1, zdrop=100, w=100). Keep in sync with bwamem.cpp.
-bool envelope_ok_8(int len1, int len2, int h0) {
-    const int a = 1, zdrop = 100, w = 100, max_step = 1;
-    int shorter = len1 < len2 ? len1 : len2;
-    int max_score = h0 + shorter * a;
-    return len1 < MAX_SEQ_LEN8 && len2 < MAX_SEQ_LEN8 && len1 >= len2 &&
-           w <= 124 && zdrop + max_step <= 127 &&
-           h0 <= zdrop + 1 && max_score < 255 - max_step;
-}
-
 struct RepeatStats {
     int bad8_in_env;   // 8-bit mismatches among envelope-admitted pairs (must be 0)
     int bad16_all;     // 16-bit mismatches over all pairs (must be 0)
@@ -231,7 +221,17 @@ RepeatStats run_repeat_parity(int n, int maxlen, int maxh0, unsigned long seed) 
                                       &O.qle, &O.tle, &O.gtle, &O.gscore, &O.max_off);
     }
 
-    bsw.getScores8(p8.data(), ref.data(), qer.data(), (int32_t)n, 1, w);
+    // getScores8 takes only the pairs the production routing gate,
+    // bsw8_envelope_ok, admits (its contract, which debug builds with
+    // BSW8_ASSERT_ENVELOPE trap), so score just those and put each result back in
+    // its pair's slot.
+    std::vector<int> in8;
+    for (int c = 0; c < n; ++c)
+        if (bsw8_envelope_ok(p8[c].len1, p8[c].len2, w, a, zdrop, p8[c].h0)) in8.push_back(c);
+    std::vector<SeqPair> p8in(padPairs((int)in8.size()));
+    for (size_t k = 0; k < in8.size(); ++k) p8in[k] = p8[in8[k]];
+    bsw.getScores8(p8in.data(), ref.data(), qer.data(), (int32_t)in8.size(), 1, w);
+    for (size_t k = 0; k < in8.size(); ++k) p8[in8[k]] = p8in[k];
     const bool stops8 = bwa_tests::bsw8_may_stop(bsw);
     bsw.getScores16(p16.data(), ref.data(), qer.data(), (int32_t)n, 1, w);
 
@@ -243,7 +243,7 @@ RepeatStats run_repeat_parity(int n, int maxlen, int maxh0, unsigned long seed) 
             return !bwa_tests::same_result(bwa_tests::ext_result_of(p), O, end_bonus, stops);
         };
         if (diff(q16, false)) st.bad16_all++;
-        if (envelope_ok_8(q8.len1, q8.len2, q8.h0)) {
+        if (bsw8_envelope_ok(q8.len1, q8.len2, w, a, zdrop, q8.h0)) {
             st.n_in_env++;
             if (O.score >= 128 && O.score <= 254) st.n_in_env_hi++;
             if (diff(q8, stops8)) st.bad8_in_env++;
@@ -291,11 +291,19 @@ TEST_CASE("bandedSWA getScores8 byte-identical to scalar at the w=124 band bound
 // same envelope as the w=124 case above; only the band widens by 3.)
 TEST_CASE("bandedSWA getScores8 diverges from scalar at w=127 (why BSW8_MAX_W=124)"
           * doctest::test_suite("unit/bandedswa")) {
+#ifdef BSW8_ASSERT_ENVELOPE
+    // This case calls getScores8 outside its contract on purpose (w > BSW8_MAX_W),
+    // which a build with BSW8_ASSERT_ENVELOPE exists to trap; whether one of its
+    // checks fires on the wrapped band depends on the tier, and is not what this
+    // case characterizes.
+    MESSAGE("BSW8_ASSERT_ENVELOPE build: skipped (w=127 is outside getScores8's contract)");
+#else
     int bs, bt, bg, bq, bgs, bm;
     const int bad = run_parity(8, 4000, 140, 0xC1B0, /*zdrop=*/100,
                                bs, bt, bg, bq, bgs, bm, /*w=*/127);
     MESSAGE("getScores8 w=127 mismatches vs scalar: " << bad << "/4000 (expected > 0)");
     CHECK(bad > 0);
+#endif
 }
 
 TEST_CASE("bandedSWA getScores16 byte-identical to scalar (short + long reads)"
@@ -319,6 +327,7 @@ TEST_CASE("bandedSWA getScores16 byte-identical to scalar past MAX_SEQ_LEN8 + hi
 TEST_CASE("bandedSWA 8-bit byte-identical to scalar on repeat-rich, large-h0 reads"
           " within the routing envelope (re-baseline regression)"
           * doctest::test_suite("unit/bandedswa")) {
+    if (bwa_tests::bsw8_disabled()) { MESSAGE("BWAMEM3_DISABLE_BSW8 is set: skipped"); return; }
     RepeatStats st = run_repeat_parity(10000, 450, 300, 1);
     MESSAGE("repeat-rich parity: in_env=" << st.n_in_env
             << " (hi-score[128,254]=" << st.n_in_env_hi << ")"

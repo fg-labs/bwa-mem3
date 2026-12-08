@@ -47,6 +47,7 @@
 
 #include "doctest/doctest.h"
 #include "bandedSWA.h"
+#include "bwamem.h"   /* bsw8_envelope_ok */
 #include "bsw_batch.h"
 #include "bsw_compact.h"
 #include "bsw_compact_tiers.h"
@@ -162,6 +163,21 @@ std::vector<ExtPair> staggered_batch(std::mt19937_64 &rng, int lanes, int groups
     return v;
 }
 
+/// The pairs of `batch` that bsw8_envelope_ok admits under `sc` at every band
+/// the callers use (all <= BSW8_MAX_W, where the band does not enter the test).
+/// getScores8 is defined only on those, and a debug build with
+/// BSW8_ASSERT_ENVELOPE traps a pair whose row max reaches the byte ceiling:
+/// staggered_batch's longest perfect matches do under a match score of 2. Under
+/// the dev A/B hook BWAMEM3_DISABLE_BSW8 it admits nothing, so the cases that use
+/// it skip there.
+std::vector<ExtPair> admitted(const std::vector<ExtPair> &batch, const ExtScoring &sc)
+{
+    std::vector<ExtPair> v;
+    for (const ExtPair &p : batch)
+        if (bsw8_envelope_ok((int)p.target.size(), (int)p.query.size(), 100, sc.a, sc.zdrop, p.h0)) v.push_back(p);
+    return v;
+}
+
 /// Slot reuse, in superblocks of two groups. Group 0: the incoming lanes and
 /// short pairs that finish by row 4. Group 1: the `dead` lanes and long perfect
 /// matches seeded with `h0_long`. Once the dead lanes finish, the live lanes fit
@@ -223,6 +239,7 @@ int check_batch(const Tier &tier, const ExtScoring &sc, const std::vector<ExtPai
 
 TEST_CASE("lane compaction: staggered finishes, cascading retirements, every field equals plain and alone"
           * doctest::test_suite("unit/bandedswa")) {
+    if (bwa_tests::bsw8_disabled()) { MESSAGE("BWAMEM3_DISABLE_BSW8 is set: skipped"); return; }
     for (const Tier &tier : compacting_tiers()) {
         std::mt19937_64 rng(0xC0A1E5CEull);
         uint64_t moves = 0, retired = 0;
@@ -233,7 +250,8 @@ TEST_CASE("lane compaction: staggered finishes, cascading retirements, every fie
             for (int rep = 0; rep < 6; rep++) {
                 // every scoring with each matrix kind (symmetric, rank-1, generic) across the reps
                 const ExtScoring sc = with_matrix(scs[rep % 4], rep % 3);
-                const std::vector<ExtPair> batch = staggered_batch(rng, tier.lanes, groups);
+                const std::vector<ExtPair> batch = admitted(staggered_batch(rng, tier.lanes, groups), sc);
+                REQUIRE(batch.size() >= (size_t)tier.lanes * groups / 2);   // the filter keeps most pairs
                 for (int w : {100, 40})
                     bad += check_batch(tier, sc, batch, w, groups, 31, "staggered", moves, retired);
                 bad += check_batch(tier, sc, batch, 12, groups, 0, "staggered, every band", moves, retired);
@@ -252,6 +270,7 @@ TEST_CASE("lane compaction: a call that does not compact (narrow band, one group
     // superblock, uncounted; the other tiers run their plain kernel on both sides. So every
     // counter stays 0 on every tier. That the AVX2 calls took the lean row is not checked here:
     // the uncounted run leaves no trace, and a counter for it would sit in the hot driver.
+    if (bwa_tests::bsw8_disabled()) { MESSAGE("BWAMEM3_DISABLE_BSW8 is set: skipped"); return; }
     for (const Tier &tier : compacting_tiers()) {
         std::mt19937_64 rng(0x1EA4F1A7ull);
         uint64_t moves = 0, retired = 0;
@@ -261,7 +280,8 @@ TEST_CASE("lane compaction: a call that does not compact (narrow band, one group
                                   scoring(2, 5, 7, 2, 5, 3, 150, 0), scoring(1, 9, 12, 1, 3, 2, 60, 20)};
         for (int rep = 0; rep < 6; rep++) {
             const ExtScoring sc = with_matrix(scs[rep % 4], rep % 3);
-            const std::vector<ExtPair> batch = staggered_batch(rng, tier.lanes, 3);
+            const std::vector<ExtPair> batch = admitted(staggered_batch(rng, tier.lanes, 3), sc);
+            REQUIRE(batch.size() >= (size_t)tier.lanes);   // `one` and `part` below take a full group
             for (int w : {8, 16, 24, 30})   // below the default floor of 31
                 bad += check_batch(tier, sc, batch, w, BSW_COMPACT_GROUPS_AVX2, BSW_COMPACT_MIN_W_DEFAULT,
                                    "narrow band", moves, retired, &all);

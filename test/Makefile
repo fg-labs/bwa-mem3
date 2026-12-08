@@ -161,6 +161,14 @@ ifneq ($(ARCH_FLAGS_FROM_PARENT),)
     CXXFLAGS := $(filter-out -march=native -mtune=native,$(CXXFLAGS)) $(ARCH_FLAGS_FROM_PARENT)
 endif
 
+# EXTRA_CXXFLAGS: the parent's extra C++ flags (`make EXTRA_CXXFLAGS=...` on the
+# parent's command line reaches this sub-make through MAKEFLAGS). The test
+# objects take them too, so a macro that changes a header-inline function (the
+# BWA_MEM3_DEBUG_* checks in ungapped_ext.h and FMI_search.h, say) is compiled
+# the same way here as in libbwa.a: the unit cases that call such a function
+# directly run its checks, and the link sees one definition of it, not two.
+CXXFLAGS += $(EXTRA_CXXFLAGS)
+
 # COVERAGE=1 augments CXXFLAGS/LDFLAGS with --coverage and overrides -O2 with
 # $(COVERAGE_OPT): -O0 by default, so gcov line numbers correspond 1:1 with
 # source; the CI `coverage` job sets -O1. Matches the parent Makefile's coverage

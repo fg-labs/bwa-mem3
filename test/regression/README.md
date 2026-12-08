@@ -18,7 +18,7 @@ others. The exceptions are the scripts wired to a job of
 their own: `profile_slice_cpu.sh` runs from `profiling-build` (see below);
 `host_floor_enforce.sh`, `stream_output_order.sh` and `short_read_smoke.sh` run from `rebuild-variants`,
 which builds the canonical row's configuration (Linux x86_64, avx2, clang-19)
-three more ways -- every opt-in debug macro on (rerunning `chr22_parity.sh`
+three more ways -- every opt-in debug macro on (rerunning `chr22_parity.sh` and the unit suite
 against it), `TESTING_BUILD=1`, and `ASAN=1` (rerunning `header_parity.sh` and other
 memory-safety checks against it, and the whole unit suite) -- in parallel with the matrix rather than at the end of the
 canonical row; and the `ndebug_gate_lint*`, `simd_aligned_load_lint*`, `debug_macro_flag_lint*`,
