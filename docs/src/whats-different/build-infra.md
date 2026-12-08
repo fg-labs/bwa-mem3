@@ -30,7 +30,8 @@ PR #34 establishes the long-term test infrastructure for bwa-mem3:
 - A `coverage` CI job builds `libbwa.a` and both test binaries with
   `COVERAGE=1` (`--coverage`, at `-O1` in CI via `COVERAGE_OPT`; `-O0` by
   default), runs both test binaries, collects Cobertura
-  XML via `gcovr`, and uploads to Codecov via `codecov/codecov-action`.
+  XML for production `src/` files only via `gcovr` (excluding test sources
+  and vendored code), and uploads to Codecov via `codecov/codecov-action`.
 
 ## `PACKAGE_VERSION` from `git describe` (PR #52)
 
