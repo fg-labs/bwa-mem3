@@ -49,9 +49,12 @@
  * The truth kswv runs with the batch's scoring and matrix; pass 0 is banded at every scoring the
  * filter admits and pass 1 at every scoring the band kernels take (rb_scoring::valid), under --meth
  * with the batch's matrix (rb_scoring::set_matrix). RB_LAZY=1 (harness-only) plans with lazy
- * score2 (RescueBandBatch::set_lazy, outside --meth): a lazy parent reports its score2 pending, and
+ * score2 (RescueBandBatch::set_lazy, outside --meth as mem_pe_lazy_on; plan() itself keeps an
+ * insertion gap open of 0 eager, rb_lazy_s2_ok): a lazy parent reports its score2 pending, and
  * the check scores it as production later does (ksw_align2's forward pass on the staged window,
- * mem_pe_lazy_score2) and compares that with kswv's; a run that leaves no score2 pending fails.
+ * mem_pe_lazy_score2) and compares that with kswv's; a run that leaves no score2 pending fails,
+ * as does any score2 left pending at insertion gap open 0. A run whose every batch is at
+ * insertion gap open 0 (a fixed RB_SCORING) can leave none, and reports the lazy check SKIP:.
  * RB_NEGATIVE_CONTROL=1 (harness-only) shifts the production te of the first banded passing job
  * by one (under RB_16BIT, the first narrowed one), or under RB_LAZY the first pending job's
  * computed score2, so a working comparison must report a MISMATCH and exit 1 (CI runs it first).
@@ -164,7 +167,8 @@ static int scalar_score2(const std::vector<int> &R, int S, int te, int minsc)
 /* ---------------------------------------------------------------------------------------- */
 static std::mt19937_64 rng;
 static bool g_16 = false;   // RB_16BIT
-/* RB_LAZY: plan with lazy score2 (RescueBandBatch::set_lazy, outside --meth). A lazy parent's
+/* RB_LAZY: plan with lazy score2 (RescueBandBatch::set_lazy, outside --meth as mem_pe_lazy_on; at
+ * an insertion gap open of 0 plan() keeps score2 eager, rb_lazy_s2_ok). A lazy parent's
  * score2 is RB_SCORE2_PENDING (te2 -1); every other field must still be kswv's, and the score2
  * production computes later must be too (run_eq). */
 static bool g_lazy = false;
@@ -658,6 +662,7 @@ static rescue_prune_params draw_params(int k_default)
 static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int scalar_stride)
 {
     long mism = 0, n = 0, npass = 0, nfull = 0, nb1 = 0, nb2 = 0, nb2_long = 0, nband = 0, scal_mm = 0, te2_diff = 0, npend = 0;
+    long nlazy_s2_ok = 0, npend_ins0 = 0;   // RB_LAZY batches lazy score2 may run in; score2 left pending at o_ins 0
     long nbatch = 0, nvalid = 0, nbandable = 0, np1able = 0, ntrunc = 0, nk[rescue_prune_scratch_kmax + 1] = {0}, n12_band = 0, nmeth[4] = {0};
     long nview = 0, view_mm = 0, r2 = 0, ccap = 0, nrel_b2 = 0, nrel_view = 0, nmeth_klong_b2 = 0, nrel_klong_view = 0;
     std::unique_ptr<rescue_prune_scratch> sscratch(new rescue_prune_scratch());
@@ -691,8 +696,11 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int s
         const bool p1_any = !g_16 && rescue_band_enabled() && bsc.valid();
         if (rescue_band_enabled()) {
             rescue_band_batch().set_scoring(bsc);
+            /* As mem_pe_lazy_on; RescueBandBatch::plan itself keeps an insertion gap open of 0 eager
+             * (rb_lazy_s2_ok), which npend_ins0 checks. */
             rescue_band_batch().set_lazy(g_lazy && !meth);
         }
+        nlazy_s2_ok += g_lazy && !meth && !g_16 && rescue_band_enabled() && rb_lazy_s2_ok(pp.o_ins);
         nbatch++; nvalid += pp.valid; nbandable += band; np1able += p1_any;
         if (pp.valid) nk[pp.K]++;
         /* This batch's jobs: a mate too long for the 8-bit kernels at this a is cut to a random
@@ -870,6 +878,7 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int s
                                     b.score, b.te + off[t], b.qe, b.te2, a.score2);
                     }
                     npend += pend;
+                    if (!rb_lazy_s2_ok(pp.o_ins)) npend_ins0 += pend;
                     ok = a.score == b.score && a.te == b.te + off[t] && a.qe == b.qe
                          && (pend ? lazy_ok : a.score2 == b.score2)
                          && a.tb == b.tb + off[t] && a.qb == b.qb;
@@ -977,14 +986,22 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits, int s
     if (vacuous_meth_k)
         fprintf(stderr, "FAIL: RB_KMAX=%d under RB_METH narrowed no --meth job at K > 5, or checked no relation "
                         "view at K > 5 (b2=%ld, relation views=%ld)\n", g_kmax, nmeth_klong_b2, nrel_klong_view);
-    /* RB_LAZY outside --meth must have left some parent's score2 pending. */
-    const bool vacuous_lazy = g_lazy && g_meth == METH_NONE && !g_16 && npend == 0;
+    /* Lazy score2 never runs at an insertion gap open of 0 (rb_lazy_s2_ok): ksw_align2, which
+     * computes the pending score2, is not exact there. */
+    if (npend_ins0) fprintf(stderr, "FAIL: %ld score2 left pending at insertion gap open 0\n", npend_ins0);
+    /* RB_LAZY outside --meth must have left some parent's score2 pending, unless every batch was drawn
+     * at an insertion gap open of 0 (a fixed RB_SCORING), where the check above is the whole test. */
+    const bool lazy_gated_off = g_lazy && g_meth == METH_NONE && !g_16 && rescue_band_enabled() && nlazy_s2_ok == 0;
+    if (lazy_gated_off && !npend_ins0)
+        fprintf(stderr, "SKIP: RB_LAZY: every batch is at insertion gap open 0, where lazy score2 is off "
+                        "(rb_lazy_s2_ok); checked only that none was left pending\n");
+    const bool vacuous_lazy = g_lazy && g_meth == METH_NONE && !g_16 && !lazy_gated_off && npend == 0;
     if (vacuous_lazy) fprintf(stderr, "FAIL: RB_LAZY left no score2 pending\n");
     /* A requested negative control that found no job to shift tested nothing. */
     const bool control_missed = negative_control && !injected;
     if (control_missed) fprintf(stderr, "FAIL: RB_NEGATIVE_CONTROL found no job to shift\n");
     return mism || scal_mm || view_mm || vacuous || vacuous16 || vacuous_rel || ceiling_vacuous || p1_guard
-                   || g_admitted_bad || modes_missing || vacuous_k || vacuous_meth_k || vacuous_lazy
+                   || g_admitted_bad || modes_missing || vacuous_k || vacuous_meth_k || vacuous_lazy || npend_ins0
                    || control_missed
                ? 1 : 0;
 }
@@ -1135,6 +1152,12 @@ int main(int argc, char **argv)
             char tail = 0;
             if (sscanf(sc, "%d,%d,%d,%d,%d,%d%c", &f.a, &f.b, &f.o_del, &f.e_del, &f.o_ins, &f.e_ins, &tail) != 6) {
                 fprintf(stderr, "RB_SCORING: want random or a,b,o_del,e_del,o_ins,e_ins\n");
+                return 2;
+            }
+            /* The lazy negative control shifts a pending score2, and a fixed scoring at insertion gap
+             * open 0 leaves none (rb_lazy_s2_ok). */
+            if (g_lazy && rescue_env_opt_in("RB_NEGATIVE_CONTROL") && !rb_lazy_s2_ok(f.o_ins)) {
+                fprintf(stderr, "RB_NEGATIVE_CONTROL under RB_LAZY needs pending score2: not at insertion gap open 0\n");
                 return 2;
             }
         }
