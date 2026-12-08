@@ -3023,19 +3023,30 @@ jobs:
 
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a
-        # single Cobertura XML that Codecov can consume directly. Limit
-        # to src/ and test/ (skip vendored htslib / mimalloc / etc.).
-        # `--filter` patterns are regular expressions matched against
-        # paths relative to `--root` and are NOT implicitly anchored, so
-        # prefix each with `^` to scope them to the project root and
-        # cleanly exclude anything under ext/ that happens to share a
-        # subpath (e.g. ext/htslib/test/).
+        # single Cobertura XML that Codecov can consume directly. Report
+        # production src/ only, excluding test sources and vendored code.
+        # `--filter` is a regular expression matched against paths relative
+        # to `--root` and is NOT implicitly anchored, so `^` also excludes
+        # vendored subpaths such as ext/htslib/src/.
         run: |
           gcovr --root . \
-                --filter '^src/' --filter '^test/framework/' \
-                --filter '^test/unit/' --filter '^test/integration/' \
+                --filter '^src/' \
                 --print-summary \
                 --xml coverage.xml
+
+      - name: Verify production-only coverage scope
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          files = {node.attrib["filename"] for node in ET.parse("coverage.xml").iter("class")}
+          unexpected = sorted(path for path in files if not path.startswith("src/"))
+          required = {"src/bwamem.cpp", "src/bwa_shm.cpp"}
+          missing = sorted(required - files)
+          if unexpected or missing:
+              raise SystemExit(f"FAIL: coverage scope: unexpected={unexpected}, missing={missing}")
+          print(f"PASS: production-only coverage scope ({len(files)} source files)")
+          PY
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@57e3a136b779b570ffcdbf80b3bdc90e7fab3de2 # v6.0.0
