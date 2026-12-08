@@ -636,12 +636,14 @@ ok "bwa-mem3 mem ultralong ${LR_LEN}bp (> 32767, mapped)"
 # Bugs covered:
 #  - Empty/zero-length-read batches (which a malformed FASTQ that bseq parses
 #    as a single 0-bp record would trigger) used to fall through the lazy-init
-#    grow checks in mem_collect_smem with NULL per-thread buffers and SEGV in
-#    the populate loop. mem_collect_smem now early-returns on zero-base batches.
+#    grow checks with NULL per-thread buffers and SEGV in the populate loop.
+#    mem_kernel1_core now returns before seeding a zero-base block.
 #  - The OLD `tot_len >= mmc->wsize_mem[tid]` grow block in mem_kernel1_core
 #    used to fire when both sides were 0, calling _mm_realloc(NULL, 0, 0, ...)
-#    which returns NULL and then exit(1) on the post-collect check. That block
-#    is gone; mem_collect_smem owns all SMEM-family sizing.
+#    which returns NULL and then exit(1) on the post-collect check. The
+#    seeding buffers are now sized per block by mem_seed_scratch_reserve
+#    (called only for a block with bases), each with its own capacity, and
+#    mem_collect_smem grows matchArray further for rounds 2 and 3.
 PE_TMP="$(mktemp -d)"
 # Append to (don't replace) the EXIT trap installed earlier for OUT_FILE /
 # FKSW / HEADER_OUT — overwriting it would leak those paths once this block

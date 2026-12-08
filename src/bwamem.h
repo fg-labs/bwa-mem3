@@ -700,24 +700,19 @@ typedef struct
     int32_t *query_pos_ar[MAX_THREADS];
     uint8_t *enc_qdb[MAX_THREADS];
     
+    // matchArray capacity, in SMEM entries.
     int64_t wsize_mem[MAX_THREADS];
-    int64_t wsize_mem_s[MAX_THREADS];
-    int64_t wsize_mem_r[MAX_THREADS];
+    // Capacity, in int32_t entries, of min_intv_ar, query_pos_ar and rid. Separate from
+    // wsize_mem, which mem_collect_smem grows for matchArray alone: a shared gate stopped
+    // growing these arrays after a thread's first block. Sized per block by
+    // mem_seed_scratch_reserve to at least max(bases, reads).
+    int64_t wsize_seed_ar[MAX_THREADS];
     // enc_qdb byte-size tracker. Separate from wsize_mem because
     // mem_collect_smem repurposes wsize_mem as an SMEM-entry count, which
     // breaks the byte-count invariant for enc_qdb on short-read workloads
     // (≤50 bp aDNA), where SMEM count >> tot_len bytes can leave enc_qdb
     // silently undersized between batches.
     int64_t wsize_qdb[MAX_THREADS];
-
-    // Lockstep SMEM batching per-slot state. One pair of contiguous SMEM
-    // buffers per thread, each of size SMEM_LOCKSTEP_N * lockstep_buf_cap[tid].
-    // Per-slot views are stride-offset into these at lockstep driver entry.
-    // Grown on demand when the batch's max_readlength exceeds the per-slot
-    // capacity.
-    SMEM    *lockstep_prev[MAX_THREADS];
-    SMEM    *lockstep_match_buf[MAX_THREADS];
-    int64_t  lockstep_buf_cap[MAX_THREADS];
 
     // Reusable per-thread scratch for smem_sort_rid_mn_gather's rid counting
     // sort (audit SEED-15). Owned here so the count/offset, (key, idx) and
@@ -771,6 +766,26 @@ typedef struct
 /* Grow all three per-thread pair arrays to new_wsize plus MAX_LINE_LEN, preserving
  * their live contents. Updates wsize; callers must reload every pointer alias. */
 void matesw_pair_arrays_grow(mem_cache *mmc, int32_t tid, int64_t new_wsize);
+
+/* Size thread tid's seeding buffers for a block of nseq reads and tot_len bases (> 0):
+ * enc_qdb (tot_len bytes), matchArray (>= tot_len SMEMs, round 1's bound) and the
+ * per-read int arrays (>= max(tot_len, nseq) entries). Each has its own capacity. */
+void mem_seed_scratch_reserve(mem_cache *mmc, int tid, int nseq, int64_t tot_len);
+
+/* Free thread tid's seeding buffers (matchArray, the per-read int arrays, enc_qdb and
+ * smem_sort_scratch) and zero their capacities. NULL-safe: a thread that never seeded a
+ * block holds only NULLs. */
+void mem_seed_scratch_free(mem_cache *mmc, int tid);
+
+/* Seed one block of nseq reads (rounds 1-3) on thread tid's buffers, which
+ * mem_seed_scratch_reserve sized for it; seed_ar_cap is the capacity of min_intv_ar,
+ * query_pos_ar and rid. Returns the SMEMs (tot_smem of them) sorted by (rid, m, n),
+ * in thread tid's sort scratch or matchArray: valid until the thread seeds its next block.
+ * mem_kernel1_core is the production caller. */
+SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt, const bseq1_t *seq_, int nseq,
+                       SMEM *matchArray, int32_t *min_intv_ar, int32_t *query_pos_ar,
+                       uint8_t *enc_qdb, int32_t *rid, int64_t seed_ar_cap, mem_cache *mmc,
+                       int64_t &tot_smem, int tid);
 
 struct read_memo_state;     /* read_memo.h */
 struct read_memo_handoff;   /* read_memo.h */
