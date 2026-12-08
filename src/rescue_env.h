@@ -1,5 +1,5 @@
-/* Shared readers for the BWA3_RESCUE_* knobs (kswv.cpp, rescue_prune.h, rescue_band.h), also used
- * for other env knobs (the staged extension's BWA3_EXT_STAGED / BWA3_EXT_WAVES /
+/* Shared readers for the BWA3_RESCUE_* knobs (kswv.cpp, rescue_prune.h, rescue_band.h,
+ * simd_dispatch.cpp), also used for other env knobs (the staged extension's BWA3_EXT_STAGED / BWA3_EXT_WAVES /
  * BWA3_EXT_WIDE_MINLEN / BWA3_P3_FORCE_FALLBACK, the probe rung's BWA3_PROBE_RUNG_MIN_GROUPS /
  * BWA3_PROBE_RUNG_LANE_BAND / BWA3_BSW16_PROBE_MAXLEN in bwamem.cpp; bwa3_env_pin01_parse, at
  * the end, for the 0/1 pins in lockstep_width.cpp and simd_dispatch.cpp; bwa3_env_int_strict for the
@@ -9,7 +9,9 @@
  * rescue_env_int: an integer tuning knob, read once per process into a function-local static by
  * its caller. It must be a non-negative decimal integer. An unset or empty knob silently takes the
  * default; anything else (a sign, leading or trailing characters, overflow) is reported to stderr
- * and the default used, so a typo cannot silently set a knob.
+ * and the default used, so a typo cannot silently set a knob. A caller whose default is computed
+ * at run time passes a negative default as its "not set" sentinel; the report then says the
+ * default is used rather than naming the sentinel.
  *
  * rescue_env_on: an on/off toggle, default on; a value starting with '0' turns it off and
  * anything else leaves it on. Not reported and not cached: kswv reads its toggles on every call so
@@ -17,6 +19,12 @@
  * callers that want the value once wrap it in a function-local static.
  *
  * rescue_env_opt_in: a diagnostic switch, default off; only a value starting with '1' turns it on.
+ *
+ * rescue_env_raw: the knob's raw value (NULL when unset), for a caller whose default is computed
+ * at run time (e.g. per CPU) and that parses the value itself. Not reported and not cached.
+ *
+ * rescue_env_toggle: rescue_env_on's grammar for such a raw value, with the caller's default for
+ * an unset or empty knob: a value starting with '0' turns it off and any other value on.
  *
  * The knobs, one per line between the markers: name, default, meaning (continuation lines are
  * indented past the name column). scripts/rescue_knobs.sh renders this list as
@@ -29,8 +37,10 @@
  *                                   AVX-512BW builds; scope: rescue-pruning.md); 0 also turns
  *                                   the banded passes off
  * BWA3_RESCUE_PRUNE_MAX_HITS  auto  keep the full window above this many K-mer hits; auto is 1000
- *                                   on aarch64 with banding on, unless a --meth run leaves its
- *                                   pruned windows unbanded (EM-seq by default); else 400
+ *                                   where pruned pass-0 parents are banded (banding on, a pass-0
+ *                                   cost gate above 0 and, on x86, each gap type's open plus
+ *                                   extend at most 127), unless a --meth run leaves its pruned
+ *                                   windows unbanded (EM-seq by default); else 400
  * BWA3_RESCUE_PRUNE_KMAX      auto  the longest K-mer the filter may use where the scoring admits
  *                                   it (5 to 8); auto is 8 on aarch64 and the x86 AVX2 /
  *                                   AVX-512BW builds, else 5; --meth included
@@ -65,23 +75,34 @@
  *                                   add / subtract pair (NEON; the AVX2 and AVX-512BW FScan bodies
  *                                   do it in the signed H - 128 domain, at open-plus-extend sums
  *                                   up to 127)
- * BWA3_RESCUE_ROWPAIR         1     NEON kswv (8- and 16-bit) and the AVX-512BW u8 kswv FScan body:
- *                                   sweep two target rows per pass
+ * BWA3_RESCUE_ROWPAIR         1     NEON kswv (8- and 16-bit) and the AVX2 and AVX-512BW u8 kswv
+ *                                   FScan bodies: sweep two target rows per pass (0: one). In the
+ *                                   AVX2 body (also the AVX-512BW tier's small calls,
+ *                                   BWA3_RESCUE_KSWV_NARROW) unset is a per-CPU default instead: on
+ *                                   for AMD, and on Intel only for a reference of at least 100 Mbp;
+ *                                   a set value forces it there too (0: one row)
  * BWA3_RESCUE_LAZYQE          1     NEON kswv two-row sweep: recover the query end after the row
  *                                   instead of inline
  * BWA3_RESCUE_SCORE2_BITS     1     u8 kswv score2/te2 scan: visit only each lane's rows at or above
  *                                   minsc (0: walk every row)
- * BWA3_RESCUE_PADCOLS         1     NEON u8 kswv: take the diagonal as is in a lane group's all-pad
+ * BWA3_RESCUE_PADCOLS         1     u8 kswv (the NEON body and the AVX2 and AVX-512BW signed-domain
+ *                                   FScan bodies): take the diagonal as is in a lane group's all-pad
  *                                   query columns, where the score is provably 0 (0: gather it)
- * BWA3_RESCUE_QE_REVSCAN      1     NEON kswv (8- and 16-bit): rescan a query-end block last to first
+ * BWA3_RESCUE_QE_REVSCAN      1     kswv lazy query-end rescan (NEON 8- and 16-bit, AVX-512BW u8,
+ *                                   AVX2 8- and 16-bit): rescan a query-end block last to first
  *                                   (0: first to last with a found mask)
- * BWA3_RESCUE_BAND            1     run rescue jobs as diagonal bands (NEON or AVX2 kernel)
+ * BWA3_RESCUE_KSWV_NARROW     1     at the AVX-512BW tier, run a kswv call of at most 32 8-bit (16
+ *                                   16-bit) pairs on the AVX2 kernel (KswvSmallNarrow; 0: every
+ *                                   call on the AVX-512BW kernel; 16-bit calls mixing stop targets,
+ *                                   or past the int16 gap bound, always run on the AVX-512BW one)
+ * BWA3_RESCUE_BAND            1     run rescue jobs as diagonal bands (NEON, AVX2 or 64-lane
+ *                                   AVX-512BW kernel)
  * BWA3_RESCUE_BAND_COST       auto  band a pass-0 parent iff its band cells cost less than this %
- *                                   of the hull's; auto is 0 (no pass-0 banding) where kswv runs
- *                                   at the AVX-512BW tier, whose 64-lane hull undercuts the
- *                                   32-lane band kernel, 100 on aarch64 (NEON), else 85
+ *                                   of the hull's; auto is 100 on aarch64 (NEON), else 60
  * BWA3_RESCUE_BAND_R2         1     run round 2 banded (0: kswv on the hull)
  * BWA3_RESCUE_BAND_TIGHT      8     threshold offset of the tight top band (0: off)
+ * BWA3_RESCUE_BAND_SINGLE     1     aarch64: run a declined hull or an N-free FULL window as one band
+ *                                   on the band kernel (0: kswv)
  * BWA3_RESCUE_LAZY            1     lazy score2: band at the ungapped floor, score2 where emit reads it (0: off)
  * BWA3_RESCUE_LAZY_INLINE     1     lazy score2: compute a pending score2 where emit first reads it (0:
  *                                   snapshot the pair and redo it at the end of the chunk)
@@ -95,6 +116,9 @@
  * BWA3_RESCUE_BAND_KERNEL     2     banded-DP kernel while BWA3_RESCUE_FSCAN is on: 0 original
  *                                   cell, 1 fused cell, 2 fused cell on two rows per step
  * BWA3_RESCUE_BAND_SHIFT      1     shift each lane's band so a lane group's query offsets align
+ * BWA3_RESCUE_BAND_512        auto  at the AVX-512BW tier, run a band group of 64 lanes iff 100 x its
+ *                                   cells <= this x the two 32-lane groups' (0: always 32); auto 82,
+ *                                   or 0 on Zen 4 (AMD family 0x19)
  * BWA3_RESCUE_BAND_P1_EXACT   1     group pass-1 band lanes by exact band width (0: by width class,
  *                                   as pass 0)
  * BWA3_RESCUE_BAND_METH       1     --meth banding (both passes, the group's matrix): 1 except on top
@@ -122,7 +146,10 @@ static inline int rescue_env_int(const char *name, int dflt)
     /* strtol skips leading whitespace and takes a sign, so require a digit first. */
     const long x = (e[0] >= '0' && e[0] <= '9') ? strtol(e, &end, 10) : -1;
     if (x < 0 || errno || *end || x > INT_MAX) {
-        fprintf(stderr, "ERROR: %s=\"%s\" is not a non-negative integer; using %d.\n", name, e, dflt);
+        /* A negative dflt is the caller's "not set" sentinel for a default it computes at run time
+         * (per tier or CPU), so name that instead of the sentinel. */
+        if (dflt < 0) fprintf(stderr, "ERROR: %s=\"%s\" is not a non-negative integer; using the default.\n", name, e);
+        else fprintf(stderr, "ERROR: %s=\"%s\" is not a non-negative integer; using %d.\n", name, e, dflt);
         return dflt;
     }
     return (int)x;
@@ -170,6 +197,14 @@ static inline int bwa3_env_pin01_parse(const char *env)
     if (strcmp(env, "0") == 0) return 0;
     if (strcmp(env, "1") == 0) return 1;
     return -2;
+}
+
+static inline const char *rescue_env_raw(const char *name) { return getenv(name); }
+
+static inline int rescue_env_toggle(const char *raw, int dflt)
+{
+    if (raw == NULL || raw[0] == '\0') return dflt != 0;
+    return raw[0] != '0';
 }
 
 #endif

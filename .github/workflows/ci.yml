@@ -1508,7 +1508,21 @@ jobs:
               exit 1
             fi
             echo "::group::kernel suites at the $tier tier"
-            BWAMEM3_FORCE_TIER="$tier" ./test/bwa_mem3_tests_unit -ts=unit/kswv,unit/ksw_global2,unit/cigar
+            # BWA_REQUIRE_KSWV_AVX512=1: the AVX2-vs-AVX-512BW kswv agreement cases and the
+            # KswvSmallNarrow kernel cases (test_kswv_tier_agreement.cpp) must run here, not
+            # skip. unit/kswv_cpg runs the --meth-context cpg kswv cases: at the avx512bw tier
+            # make_kswv returns a KswvSmallNarrow, whose AVX2 kernel the other steps never
+            # build from a cpg matrix.
+            BWA_REQUIRE_KSWV_AVX512=1 BWAMEM3_FORCE_TIER="$tier" \
+              ./test/bwa_mem3_tests_unit -ts=unit/kswv,unit/kswv_cpg,unit/ksw_global2,unit/cigar
+            # BWA3_RESCUE_KSWV_NARROW=0: at the avx512bw tier make_kswv otherwise sends every
+            # call of at most 32 8-bit (16 16-bit) pairs to the AVX2 kernel, so the kswv
+            # cases' small calls (the capacity guard's included) would never reach the
+            # AVX-512BW kernel. Inert at the avx2 tier.
+            if [ "$tier" = avx512bw ]; then
+              BWAMEM3_FORCE_TIER="$tier" BWA3_RESCUE_KSWV_NARROW=0 \
+                ./test/bwa_mem3_tests_unit -ts=unit/kswv,unit/kswv_cpg
+            fi
             # BWA3_BSW_SMALL_NARROW=0: on AMD family 0x19 (Zen 4) the AVX-512BW
             # factory otherwise sends the case's 1- and 64-pair calls to the AVX2
             # kernel; pinned off, every call runs the forced tier's own kernel.
@@ -1754,7 +1768,8 @@ jobs:
       # matrices. Runs 17-19 (RB_16BIT) send every job through kswv's 16-bit
       # kernels, pruned but never banded as in production, with mates up to
       # 1024 bp: at the default scoring, and with the hit gate opened (x86's
-      # default gate of 400 sends most mates over 250 bp to the full window) at a
+      # default gate, 400 where pass-0 banding is off, sends most mates over 250 bp
+      # to the full window) at a
       # random scoring per batch and at random --meth matrices. Runs 20-21
       # (RB_METH_REL=expand) filter the genomic and neutral --meth batches under
       # the exact relation (TAPS, where production bands pass 0 on top of
@@ -1774,9 +1789,20 @@ jobs:
       # (BWA3_RESCUE_BAND_P1_EXACT=0), instead of by exact width. The
       # trailing argument is the job generator's seed. Run 1 is 100000 jobs,
       # runs 2-11 30000, runs 12-16 10000, run 17 30000, runs 18-29 10000 and
-      # run 30 30000 with the full kernel sweep (KERNEL_SWEEP: a kernel_sweep
+      # run 30 30000, runs 35-38 (the 64-lane AVX-512BW group forced on,
+      # plain, under --meth and under the relation, checked below) 30000 and
+      # 10000, run 39 (random scoring over 35 batches, enough for the sixth
+      # fixed category, MODE_SIGNED_GAP, to be drawn on both sides of the x86
+      # kernels' signed gap bound; it fails if a draw at or below the bound
+      # banded nothing, or on x86 if one above it was admitted) 70000, runs
+      # 40-41 (one-band routing, RB_SINGLE=1, at the default cost gate and at
+      # BWA3_RESCUE_BAND_COST=1, where the plan declines most hulls; each fails
+      # unless both a declined hull and a FULL window took one band; one-band
+      # routing is compiled on aarch64 only, so x86 builds print SKIP and pass)
+      # 30000, with the full kernel sweep (KERNEL_SWEEP: a kernel_sweep
       # "full" row on a full-depth run); every other row, and every row on a
-      # light PR run, runs the same thirty at a fifth of those counts, but at
+      # light PR run, runs the same runs at a fifth of those counts (except
+      # run 39, which keeps its 70000 jobs: fewer never draw MODE_SIGNED_GAP), but at
       # least two of the harness's 2048-job batches
       # (4096 jobs), so a run that draws its scoring, matrix or K cap per batch
       # draws more than once and a random scoring under RB_KMAX reaches its
@@ -1873,13 +1899,23 @@ jobs:
           BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCALAR_STRIDE=7 ./rescue_band_harness eq 30000 32
           BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCORING=random ./rescue_band_harness eq 30000 33
           BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_MINSC=30 ./rescue_band_harness eq 10000 34
+          BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 ./rescue_band_harness eq 30000 35
+          BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random ./rescue_band_harness eq 10000 36
+          BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random RB_METH_REL=expand ./rescue_band_harness eq 10000 37
+          BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random RB_METH_REL=expand RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 38
+          BWA3_RESCUE_BAND_COST=100000000 RB_SCORING=random ./rescue_band_harness eq 70000 39
+          RB_SINGLE=1 ./rescue_band_harness eq 30000 40
+          BWA3_RESCUE_BAND_COST=1 RB_SINGLE=1 ./rescue_band_harness eq 30000 41
           EOF
           # Without the full kernel sweep, each run keeps its configuration and
           # seed and takes a fifth of its jobs, at least two batches, or three
-          # under RB_METH=random (see above).
+          # under RB_METH=random (see above). Run 39 keeps all its jobs: at a
+          # fifth it never draws MODE_SIGNED_GAP, so its signed-gap check would
+          # pass without checking anything (about 11 s).
           if [ "${KERNEL_SWEEP:-full}" != full ]; then
             while read -r line; do
               seed="${line##* }"; rest="${line% *}"; n="${rest##* }"
+              [ "$seed" != 39 ] || { echo "$line"; continue; }
               case "$line" in *RB_METH=random*) floor=6144 ;; *) floor=4096 ;; esac
               m=$((n / 5)); [ "$floor" -le "$n" ] || floor=$n; [ "$m" -ge "$floor" ] || m=$floor
               echo "${rest% *} $m $seed"
@@ -1907,13 +1943,29 @@ jobs:
               status=1
             fi
           done < rb_runs.txt
+          # Runs 35-38 take the 64-lane AVX-512BW band group whenever more than 32 jobs are left
+          # (BWA3_RESCUE_BAND_512=100000000), plain and under --meth (converted copies and the
+          # relation): where the harness ran at the AVX-512BW tier they must have run 64-lane groups;
+          # elsewhere that kernel does not exist and they repeat 32-lane rows, reported SKIP.
+          for seed in 35 36 37 38; do
+            log="rb_run_$seed.log"
+            [ -f "$log" ] || continue
+            if grep -q '^kswv tier: avx512bw' "$log"; then
+              grep -q 'groups512=[1-9]' "$log" \
+                || { echo "::error::rescue_band_harness run $seed ran no 64-lane band group at the AVX-512BW tier"; status=1; }
+            else
+              echo "SKIP: rescue_band_harness run $seed ran at the $(sed -n 's/^kswv tier: //p' "$log" | head -1) tier, which has no 64-lane band kernel"
+            fi
+          done
           exit "$status"
 
-      # The NEON banded kernels against each other below the end results: the two-row kernel
+      # The banded rescue kernels against each other below the end results, the NEON kernels on
+      # arm64 and the AVX2 kernels on x86 (avx2 or avx512bw floor): the two-row kernel
       # (rb_dp_wave2, the default) and the one-row fused kernel (rb_dp_core<true>) must agree on
       # every row maximum, gmax, te and query end, over random band geometries in all three
-      # scoring forms. On x86 the binary reports SKIP (an error on an arm64 runner). As above,
-      # negative controls (kernel 2's te, then its query end, shifted in one lane) must fail first.
+      # scoring forms. Only an x86 floor without the AVX2 band kernel reports SKIP (an error on an
+      # arm64 runner). As above, negative controls (kernel 2's te, then its query end, shifted in
+      # one lane) must fail first.
       - name: Banded rescue kernels agree (rescue_band_kernel_eq)
         env:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
@@ -1932,11 +1984,26 @@ jobs:
             exit 0
           fi
           grep -q 'MISMATCHES=[1-9]' rbk_nc.log || { cat rbk_nc.log; echo "::error::negative control failed without reporting a MISMATCH"; exit 1; }
-          # The same for the query-end check (only reached on arm64: the step exits above on a SKIP).
+          # The same for the query-end check (only reached where the build has a band kernel, NEON or
+          # AVX2: the step exits above on a SKIP).
           if RB_NEGATIVE_CONTROL_QE=1 ./rescue_band_kernel_eq 2000 1 > rbk_ncqe.log 2>&1; then
             cat rbk_ncqe.log; echo "::error::query-end negative control exited 0: the check missed an injected disagreement"; exit 1
           fi
           grep -q 'MISMATCHES=[1-9]' rbk_ncqe.log || { cat rbk_ncqe.log; echo "::error::query-end negative control failed without reporting a MISMATCH"; exit 1; }
+          # The 64-lane AVX-512BW kernel's check runs only where the runner is at the AVX-512BW tier
+          # (elsewhere it prints a SKIP 512 line); there its own negative controls (te and query end)
+          # must fail too, and it also runs at gap open-plus-extend sums up to 127. The probe's exit
+          # status is not used: one group may compare no query end, which fails the run.
+          ./rescue_band_kernel_eq 1 1 > rbk_512probe.log 2>&1 || true
+          if grep -q '^rescue_band_kernel_eq 512:' rbk_512probe.log; then
+            for nc in RB_NEGATIVE_CONTROL_512 RB_NEGATIVE_CONTROL_QE_512; do
+              if env "$nc=1" ./rescue_band_kernel_eq 2000 1 > rbk_nc512.log 2>&1; then
+                cat rbk_nc512.log; echo "::error::AVX-512BW negative control $nc exited 0: the check missed an injected disagreement"; exit 1
+              fi
+              grep -q '^rescue_band_kernel_eq 512: .*MISMATCHES=[1-9]' rbk_nc512.log || { cat rbk_nc512.log; echo "::error::AVX-512BW negative control $nc failed without reporting a MISMATCH"; exit 1; }
+            done
+            RB_LARGE_GAPS_512=1 ./rescue_band_kernel_eq 20000 3
+          fi
           ./rescue_band_kernel_eq 20000 1
           ./rescue_band_kernel_eq 20000 2
 

@@ -143,6 +143,35 @@ int bwa3_host_cpu_is_intel(void);
  * Zen 4 share the family, so the model tells them apart. Pure for unit tests. */
 int bwa3_cpu_is_zen3(int is_amd, uint32_t family, uint32_t model);
 
+/* ---- AVX2 u8 kswv two-row sweep host default ----------------------------------
+ *
+ * The AVX2 u8 rescue kernel's two-row sweep (BWA3_RESCUE_ROWPAIR) is a measured
+ * win on AMD (Zen 3 natively, Zen 4 on the AVX2 tier). On Intel it wins on
+ * whole-genome references (hg38 paired-end) but costs some small-reference
+ * workloads (chr21), so there it defaults on only for a reference of at least
+ * KSWV_AVX2_ROWPAIR_INTEL_MIN_LPAC bases (100 Mbp: measured a win from chr1, 249 Mbp, up to
+ * hg38 and a loss on chr21, 47 Mbp). Output is identical either way; only the
+ * time differs. NEON and the AVX-512BW kernel are not affected; at the AVX-512BW
+ * tier the small calls KswvSmallNarrow sends to the AVX2 kernel take this default
+ * too. */
+
+/* Smallest reference (l_pac, forward-strand bases) for which Intel takes the two-row sweep. */
+#define KSWV_AVX2_ROWPAIR_INTEL_MIN_LPAC 100000000LL
+
+/* The host default: nonzero for an AMD vendor, and for any other vendor when
+ * l_pac >= KSWV_AVX2_ROWPAIR_INTEL_MIN_LPAC (l_pac <= 0 means unknown: off).
+ * Pure, so it is unit-testable. */
+int bwa3_kswv_avx2_rowpair_default(int is_amd, int64_t l_pac);
+
+/* Record the loaded reference's l_pac for bwa3_kswv_avx2_rowpair_host_default
+ * (worker_alloc_ref calls it; until then, or with l_pac <= 0, the size is unknown). */
+void bwa3_kswv_set_ref_len(int64_t l_pac);
+
+/* bwa3_kswv_avx2_rowpair_default for this host (CPU identity resolved once) and the
+ * reference recorded by bwa3_kswv_set_ref_len; a set BWA3_RESCUE_ROWPAIR overrides it
+ * (rescue_env_toggle, in kswv.cpp's rescue_rowpair_avx2_enabled). */
+int bwa3_kswv_avx2_rowpair_host_default(void);
+
 /* ---- AVX-512BW extension small-call routing (BswSmallNarrow) -----------------
  *
  * On a host that runs each 512-bit operation as two 256-bit halves, the AVX-512BW
@@ -165,6 +194,18 @@ int bwa3_bsw_small_narrow_parse_env(const char *env);
  * host. Resolved once. Says nothing about the tier; only the AVX-512BW factory
  * consults it. */
 int bwa3_bsw_small_narrow_enabled(void);
+
+/* ---- AVX-512BW rescue small-call routing (KswvSmallNarrow) -------------------
+ *
+ * At the AVX-512BW tier make_kswv wraps the kswv kernel in KswvSmallNarrow, which
+ * sends a call of at most 32 8-bit (16 16-bit) pairs to the AVX2 kernel
+ * (kswv_small_narrow.h). Default on for every AVX-512BW host;
+ * BWA3_RESCUE_KSWV_NARROW=0 keeps every call on the AVX-512BW kernel. Results are
+ * identical either way; only the time differs. */
+
+/* BWA3_RESCUE_KSWV_NARROW, resolved once: off if it starts with '0', else on (unset
+ * or empty included; rescue_env_toggle). Only the AVX-512BW kswv factory consults it. */
+int bwa3_kswv_small_narrow_enabled(void);
 
 #ifdef __cplusplus
 }

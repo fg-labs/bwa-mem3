@@ -21,6 +21,7 @@
 #include "doctest/doctest.h"
 #include "bsw_small_narrow.h"
 #include "simd_dispatch.h"
+#include "rescue_env.h"   /* rescue_env_toggle */
 
 #include <cstring>
 #include <memory>
@@ -268,6 +269,33 @@ TEST_CASE("bwa3_cpu_splits_512: only AMD family 0x19 (Zen 4)"
     CHECK_FALSE(bwa3_cpu_splits_512(0, 0x6u));    // Intel
 }
 
+TEST_CASE("bwa3_kswv_avx2_rowpair: on for AMD, size-gated on Intel, BWA3_RESCUE_ROWPAIR overrides both ways"
+          * doctest::test_suite("unit/kswv")) {
+    const int64_t gate = KSWV_AVX2_ROWPAIR_INTEL_MIN_LPAC;
+    CHECK(bwa3_kswv_avx2_rowpair_default(1, 0));             // AMD: on whatever the reference
+    CHECK(bwa3_kswv_avx2_rowpair_default(1, 46709983));
+    CHECK(bwa3_kswv_avx2_rowpair_default(1, 3099922541LL));
+    CHECK_FALSE(bwa3_kswv_avx2_rowpair_default(0, 0));       // Intel, reference unknown: off
+    CHECK_FALSE(bwa3_kswv_avx2_rowpair_default(0, -1));
+    CHECK_FALSE(bwa3_kswv_avx2_rowpair_default(0, 46709983)); // Intel, chr21: off
+    CHECK_FALSE(bwa3_kswv_avx2_rowpair_default(0, gate - 1));
+    CHECK(bwa3_kswv_avx2_rowpair_default(0, gate));           // Intel, at the gate: on
+    CHECK(bwa3_kswv_avx2_rowpair_default(0, 3099922541LL));   // Intel, hg38: on
+    /* kswv.cpp reads BWA3_RESCUE_ROWPAIR over this default with rescue_env_toggle. */
+    CHECK(rescue_env_toggle(nullptr, 1) == 1);   // unset: the host default
+    CHECK(rescue_env_toggle(nullptr, 0) == 0);
+    CHECK(rescue_env_toggle("", 1) == 1);        // empty: the host default
+    CHECK(rescue_env_toggle("", 0) == 0);
+    for (const char *on : {"1", "2", "on", "off", " 0", "10"}) {   // not starting with '0': on
+        CHECK(rescue_env_toggle(on, 0) == 1);   // forced on, on Intel
+        CHECK(rescue_env_toggle(on, 1) == 1);
+    }
+    for (const char *off : {"0", "00", "01", "0 "}) {   // starting with '0': off, as rescue_env_on
+        CHECK(rescue_env_toggle(off, 1) == 0);   // forced off, on AMD
+        CHECK(rescue_env_toggle(off, 0) == 0);
+    }
+}
+
 TEST_CASE("bwa3_bsw_small_narrow_parse_env" * doctest::test_suite("unit/bsw")) {
     CHECK(bwa3_bsw_small_narrow_parse_env(nullptr) == -1);
     CHECK(bwa3_bsw_small_narrow_parse_env("") == -1);
@@ -328,6 +356,15 @@ TEST_CASE("BandedPairWiseSW: a kernel borrows a scratch slab only when it fits a
     CHECK((reinterpret_cast<uintptr_t>(misaligned->scratch().base) & 63) == 0);
     /* A size without an address, or neither: it allocates its own. */
     CHECK(kernel_in(nullptr, need)->scratch().base != nullptr);
+}
+
+TEST_CASE("BWA3_RESCUE_KSWV_NARROW's grammar: on unless it starts with '0'"
+          * doctest::test_suite("unit/kswv")) {
+    /* bwa3_kswv_small_narrow_enabled reads it once as rescue_env_toggle(value, 1). */
+    CHECK(rescue_env_toggle(nullptr, 1) == 1);   // unset: on
+    CHECK(rescue_env_toggle("", 1) == 1);        // empty: on
+    for (const char *on : {"1", "2", "off", "no", " 0"}) CHECK(rescue_env_toggle(on, 1) == 1);
+    for (const char *off : {"0", "00", "0x"}) CHECK(rescue_env_toggle(off, 1) == 0);
 }
 
 #if HAVE_BSW_VECTOR_8_16 && (defined(__x86_64__) || defined(__i386__))

@@ -519,7 +519,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/bwa_shm.o src/bwa_hugepages.o src/bwa_thp.o src/bwa_sparse_buf.o src/simd_dispatch.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
-			src/alt_lift.o
+			src/rescue_band_avx512.o src/alt_lift.o
 
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
 # and linked directly via KERNEL_TIER_OBJS_LINK. The dispatch wrappers in
@@ -1011,6 +1011,14 @@ src/%.avx2.o: src/%.cpp
 src/%.avx512bw.o: src/%.cpp
 	$(CXX) -c $(BASE_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx512bw) $(CPPFLAGS) -DKERNEL_VARIANT=_avx512bw $(INCLUDES) $(DEPFLAGS) $< -o $@
 
+# The 64-lane AVX-512BW banded rescue kernel (src/rescue_band_avx512.h): one object in $(OBJS),
+# built at the AVX-512BW tier's ISA on x86 whatever the floor, since rescue_band.cpp calls it
+# only when the process runs at that tier. On arm64 it compiles to nothing (the generic rule).
+ifeq ($(IS_ARM),)
+src/rescue_band_avx512.o: src/rescue_band_avx512.cpp
+	$(CXX) -c $(BASE_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx512bw) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+endif
+
 NATIVE_KERNEL_OBJS = src/kswv.native.o src/bandedSWA.native.o
 
 # Extra compile flags for a test TU that defines its own calloc (today
@@ -1375,9 +1383,11 @@ rescue_band_harness: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE
 test/rescue_band_harness.o: test/rescue_band_harness.cpp $(FLAGS_STAMP)
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
-# Kernel-level differential of the NEON banded rescue kernels (rb_dp_wave2 vs rb_dp_core<true>,
-# every row maximum, gmax and te). It #includes src/rescue_band.cpp to reach the static kernels;
-# libbwa.a supplies everything else. On x86 it builds to a SKIP.
+# Kernel-level differential of the banded rescue kernels (rb_dp_wave2 vs rb_dp_core<true>, every
+# row maximum, gmax, te and query end): the NEON kernels on aarch64 and the AVX2 kernels on x86
+# with an avx2 or avx512bw floor. It #includes src/rescue_band.cpp to reach the static kernels;
+# libbwa.a supplies everything else. It builds to a SKIP only on an x86 floor without the AVX2
+# band kernel.
 .PHONY: rescue-band-kernel-eq
 rescue-band-kernel-eq: rescue_band_kernel_eq
 rescue_band_kernel_eq: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) test/rescue_band_kernel_eq.o

@@ -73,15 +73,13 @@
 # --meth legs use the same pairs as directional bisulfite reads, and the -O 6,0
 # leg its own pairs on the same reference, with insertions in the rescued mates.
 #
-# Pass-0 banding, which is what leaves score2 pending, runs where the build has
-# the SIMD band kernel (aarch64, and x86 with an avx2 or avx512bw floor) and the
-# x86 cost gate admits it. The AVX-512BW kswv tier's default gate bands nothing,
-# so lazy score2 never runs there; on such a host every leg runs at the avx2 tier
-# (BWAMEM3_FORCE_TIER=avx2), where it does. Below an avx2 floor the non-vacuity
-# checks are reported SKIP:. The --meth "lazy off" check can only fail where a
-# --meth rescue parent is banded, which x86 never does: the methband leg must
-# report banded parents for it to count, and it is reported SKIP: where it bands
-# none. The identities run everywhere.
+# Pass-0 banding, which is what leaves score2 pending, runs wherever the build
+# has the SIMD band kernel (aarch64, and x86 with an avx2 or avx512bw floor): the
+# default pass-0 cost gate is above 0 at every kswv tier, AVX-512BW included.
+# Below an avx2 floor the non-vacuity checks are reported SKIP:. The --meth
+# "lazy off" check can only fail where a --meth rescue parent is banded, which
+# x86 never does: the methband leg must report banded parents for it to count,
+# and it is reported SKIP: where it bands none. The identities run everywhere.
 #
 # Inputs:
 #   BWA_MEM3 — path to the bwa-mem3 binary under test
@@ -114,9 +112,6 @@ esac
     echo "FAIL: BWA_MEM3 ($BIN) is not executable" >&2
     exit 1
 }
-
-# shellcheck source=test/framework/simd_tiers.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../framework" && pwd)/simd_tiers.sh"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -321,7 +316,7 @@ run_leg() {
 # pending <err-file> -> lazy_pending from the [RESCUE_PRUNE] line
 pending() {
     local v
-    v="$(sed -n 's/^\[RESCUE_PRUNE\] .* lazy_pending=\([0-9]*\) .*/\1/p' "$1" | tail -n 1)"
+    v="$(sed -n 's/^\[RESCUE_PRUNE\] .*[[:space:]]lazy_pending=\([0-9][0-9]*\).*/\1/p' "$1" | tail -n 1)"
     [ -n "$v" ] || fail "$1: no lazy_pending counter on the [RESCUE_PRUNE] line"
     echo "$v"
 }
@@ -368,14 +363,6 @@ demoted() {
 
 floor="$("$BIN" version 2>&1 | sed -n 's/^SIMD floor: \([a-z0-9]*\).*/\1/p' | head -1 || true)"
 [ -n "$floor" ] || fail "could not read the SIMD floor from \`$BIN version\`"
-host_tier=""
-if simd_detect_tier "$BIN" 2> simd_tier.err; then host_tier="$SIMD_HOST_TIER"; fi
-if [ "$host_tier" = avx512bw ]; then
-    # The AVX-512BW kswv tier's default cost gate bands no pass-0 parent, so lazy
-    # score2 never runs there: run every leg at the avx2 tier instead.
-    export BWAMEM3_FORCE_TIER=avx2
-    echo "NOTE: kswv tier avx512bw bands no pass-0 parent, so every leg runs at BWAMEM3_FORCE_TIER=avx2"
-fi
 expect_lazy=1
 case "$floor" in sse41 | sse42 | avx | scalar) expect_lazy=0 ;; esac
 
@@ -521,5 +508,5 @@ if [ "$expect_lazy" -eq 1 ]; then
         || fail "a lazy leg computed no pending score2 (inline $total_inline, batched $total_batched, scalar $total_scalar) -- its identity is vacuous"
     echo "PASS: pending score2 values computed: $total_inline inline, $total_batched through the batched kernel, $total_scalar through the scalar kernel"
 else
-    skip "pending-score2 non-vacuity (floor=$floor: no pass-0 banding below avx2)"
+    skip "pending-score2 non-vacuity (floor=$floor: no SIMD band kernel, so pass-0 banding is off)"
 fi

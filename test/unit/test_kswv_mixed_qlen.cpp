@@ -630,23 +630,25 @@ TEST_CASE("kswv --meth freed cell: BWA3_RESCUE_FSCAN off == on, and FSCAN matche
         }
         const int max_qlen = 151;
 
-        // avx512_u8: the config differs from the default only on the AVX-512BW
-        // u8 body, so elsewhere it would re-run the same kernel.
-        struct Config { const char *name, *rowpair, *lazyqe; bool oracle, avx512_u8; };
+        // x86_u8: the config differs from the default only on the AVX2 and
+        // AVX-512BW u8 bodies, so elsewhere it would re-run the same kernel.
+        struct Config { const char *name, *rowpair, *lazyqe; bool oracle, x86_u8; };
         const Config configs[] = {
 #if defined(__ARM_NEON) || defined(__aarch64__)
             {"one-row",        "0", "1", false, false},
             {"two-row inline", "1", "0", false, false},
             {"two-row lazy",   "1", "1", true,  false},   // the production default
 #else
-            // ROWPAIR reaches the AVX-512BW u8 FScan body only; LAZYQE is NEON-only.
+            // ROWPAIR reaches the AVX2 and AVX-512BW u8 FScan bodies only (the AVX2
+            // default is per CPU, so both sweeps are pinned); LAZYQE is NEON-only.
             {"x86 one-row",    "0", "1", false, true},
-            {"x86",            "1", "1", true,  false},   // the production default
+            {"x86 two-row",    "1", "1", true,  false},   // the AVX-512BW default
 #endif
         };
-        const bool avx512_u8 = !use16 && bwamem3_simd_tier() == BWAMEM3_TIER_AVX512BW;
+        const int tier = bwamem3_simd_tier();
+        const bool x86_u8 = !use16 && (tier == BWAMEM3_TIER_AVX2 || tier == BWAMEM3_TIER_AVX512BW);
         for (const Config &c : configs) {
-            if (c.avx512_u8 && !avx512_u8) continue;
+            if (c.x86_u8 && !x86_u8) continue;
             ScopedEnv rp("BWA3_RESCUE_ROWPAIR", c.rowpair);
             ScopedEnv lq("BWA3_RESCUE_LAZYQE", c.lazyqe);
             std::vector<kswr_t> off, on;

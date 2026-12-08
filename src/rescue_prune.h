@@ -466,33 +466,33 @@ static inline uint64_t rescue_prune_memo_hits()
 #endif
 }
 
-/* The default hit gate (BWA3_RESCUE_PRUNE_MAX_HITS unset), for a run with banding on or off, and
- * meth: a --meth pruning run whose pruned windows are not banded. 400 for the hull path. On
- * aarch64, 1000 when banding is on and the run's pruned windows are banded: banding turns more of
- * the pruned windows into savings, which pays for the filter on the denser windows (best of {400,
- * 1000, 3000, 10^4, 10^9} measured on WGS-like data at minsc 19). The SIMD filter runs at every
- * minsc, so the gate does not depend on it; 16-bit jobs (pruned but never banded) and scorings the
- * scalar filter decides (a > 16) take 1000 on aarch64 too. The 16-bit pruning figures (Graviton 4,
- * prune on vs off, -t 16, wgs-5M / wes-5M: -A 2 -10.0 / -14.9 %, -A 3 -B 12 -O 18 -E 3 -9.3 /
- * -13.3 %, every job 16-bit) are whole runs at that gate; 400 for those jobs has not been measured.
- * A --meth pruning run on converted copies (EM-seq) does not band its pruned windows by default
+/* The default hit gate (BWA3_RESCUE_PRUNE_MAX_HITS unset). pass0_banded: this run bands its pruned
+ * pass-0 parents (banding on, a pass-0 cost gate above 0, rescue_band_pass0_on, and a scoring the
+ * band kernels take, rb_scoring::valid); meth: a --meth
+ * pruning run whose pruned windows are not banded. 1000 when pruned windows are banded, else 400.
+ *
+ * The gate trades the filter's work on dense windows against the DP rows it saves. Where the
+ * pruned windows run as bands, more of them turn into savings, which pays for the filter on the
+ * denser windows; where they run on the hull (a pass-0 cost gate of 0, and --meth runs that do not
+ * band), 400 stays best. Measured, -t 16, 5M-pair WGS slice, interleaved, output
+ * identical at every value:
+ *   aarch64 (Graviton 4): best of {400, 1000, 3000, 10^4, 10^9} at minsc 19 is 1000.
+ *   x86 AVX2, with lazy score2 (round 1 at the ungapped floor, which makes a banded parent much
+ *   cheaper than when 400 was chosen there): Zen 3 400 / 1000 / 2000 CPU 730.1 / 676.3 / 680.0 s
+ *   (-7.4 % at 1000); Zen 4 forced to AVX2 415.5 / 397.1 / 395.9 s (-4.4 %); full-window jobs
+ *   9.65 M -> 1.67 M of 13.46 M.
+ *   x86 AVX-512BW on the hull (pass-0 cost gate 0): Zen 4 400 / 1000 CPU 395.3 / 402.0 s, so
+ *   400 on the hull; banded with the 1000 gate (at a cost gate of 85 then; 60 now,
+ *   rescue_band_cost_pct_default) the same host takes 383.3 s.
+ * --meth: a pruning run on converted copies (EM-seq) does not band its pruned windows by default
  * (rescue_band_meth_on), so it takes 400 (Graviton 4, EM-seq panel 5 M pairs, wall, 400 vs 1000:
- * genomic -3.3 %, collapsed -B 4 flat); a relation run (TAPS) bands them and takes 1000, the gate
- * its figures in rescue_prune_cost_ok were measured at, and 400 loses there (Graviton 4, TAPS 1 M
- * pairs, wall, 400 vs 1000: neutral +2.6 %, genomic +2.7 %, 10 reps, p < 1e-4). On x86, 400 with banding too: the x86
- * kswv kernels are cheap enough that the extra filter work on dense windows does not pay (prune +
- * band, wall, 1000 vs 400: Zen 3 AVX2 wgs-5M 74.52 vs 73.57 s, wes-5M 38.57 vs 37.65 s; Zen 5
- * AVX-512 wgs-5M 27.53 vs 26.73 s). Re-measured at the AVX-512BW tier after the u8 kswv kernel's
- * two-row sweep (#646) made a hull cell cheaper (Zen 4, wgs-5M, -t 16, 5 interleaved reps, wall):
- * 400 31.57 s, 1000 31.58 s, 2000 31.73 s, so 400 stays. Output is identical at every value. */
-static inline int rescue_prune_max_hits_default(bool banding, bool meth)
+ * genomic -3.3 %, collapsed -B 4 flat); a relation run (TAPS) bands them and takes 1000 (Graviton
+ * 4, TAPS 1 M pairs, wall, 400 vs 1000: neutral +2.6 %, genomic +2.7 %, 10 reps, p < 1e-4). The
+ * 16-bit pruning figures (Graviton 4, prune on vs off, -t 16, 5M-pair WGS slice / 5M-pair WES slice: -A 2 -10.0 /
+ * -14.9 %, -A 3 -B 12 -O 18 -E 3 -9.3 / -13.3 %, every job 16-bit) are whole runs at 1000. */
+static inline int rescue_prune_max_hits_default(bool pass0_banded, bool meth)
 {
-#if defined(__aarch64__)
-    return banding && !meth ? 1000 : 400;
-#else
-    (void)banding; (void)meth;
-    return 400;
-#endif
+    return pass0_banded && !meth ? 1000 : 400;
 }
 
 /* Whether a --meth matrix (mat_ot / mat_ob, mem_opt_fill_meth_mat's 5 x 5 [ref * 5 + read] table)
@@ -519,7 +519,7 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
  * converted copies, or any run filtering under the relation, set_meth_rel), whose kswv runs at the
  * AVX-512BW tier (avx512) or not.
  * On aarch64 everywhere but --meth with other chemistry on converted copies, the scalar filter
- * included (Graviton 4, prune on vs off, wall, wes-5M / wgs-5M: -B 6 -13.9 / -5.7 %, -O 8 -E 2
+ * included (Graviton 4, prune on vs off, wall, 5M-pair WES slice / 5M-pair WGS slice: -B 6 -13.9 / -5.7 %, -O 8 -E 2
  * -6.9 / -2.9 %, -x intractg -6.4 / -1.1 %). The converted-copy filter (set_meth) fits reads whose
  * unmethylated C's are converted; TAPS reads are mostly unconverted, so collapsing them to three
  * letters leaves little to prune (EM-seq panel, 5 M pairs: genomic -9.0 %, collapsed -B 4 -10.1 %;
@@ -534,13 +534,13 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
  * -E 2 -2.6 / -7.2 %, -x intractg -0.3 / -6.2 %; Zen 5: all within 1 %), and not at the AVX-512BW
  * tier from seed length 25 (-k 25; minsc >= 25 a, since minsc = min_seed_len * a): there
  * the 64-lane kswv is cheap and few rescues pass at a long seed length, so the filter costs more
- * than it saves (Zen 5 wgs-5M: +1.0 / +2.4 / +1.2 / +1.3 % at -k 25 / 28 / 32 / 40; wes-5M
+ * than it saves (Zen 5 5M-pair WGS slice: +1.0 / +2.4 / +1.2 / +1.3 % at -k 25 / 28 / 32 / 40; 5M-pair WES slice
  * -1.3 / +0.9 / -0.8 / -1.2 %). Re-measured after the two-row u8 kswv sweep (#646): dropping the
- * gate still loses (Zen 4 wgs-5M, 5 interleaved reps, wall: +0.7 % at -k 25, +0.6 % at -k 32; the
- * filter's 12-13 thread-s exceed the 7-10 thread-s of kswv it saves). AVX2 still wins at -k 32 (Zen 3 wes-5M -3.8 %). The gate is on the
+ * gate still loses (Zen 4 5M-pair WGS slice, 5 interleaved reps, wall: +0.7 % at -k 25, +0.6 % at -k 32; the
+ * filter's 12-13 thread-s exceed the 7-10 thread-s of kswv it saves). AVX2 still wins at -k 32 (Zen 3 5M-pair WES slice -3.8 %). The gate is on the
  * seed length, not on minsc: scaling a scales every score and the threshold alike, so -A 2 at the
- * default -k 19 prunes like -A 1 does (Zen 5 AVX-512BW, prune on vs off, -t 16, 3 reps, wgs-5M:
- * -A 2 -2.5 %, -A 2 -B 8 -O 12 -E 2 -2.2 %, -A 3 -B 12 -O 18 -E 3 -1.7 %; wes-5M flat). The gate
+ * default -k 19 prunes like -A 1 does (Zen 5 AVX-512BW, prune on vs off, -t 16, 3 reps, 5M-pair WGS slice:
+ * -A 2 -2.5 %, -A 2 -B 8 -O 12 -E 2 -2.2 %, -A 3 -B 12 -O 18 -E 3 -1.7 %; 5M-pair WES slice flat). The gate
  * covers 16-bit jobs too, which every job at -A 2 with 150 bp mates is: the same filter decides
  * them, and the kswv they save is the 16-bit kernel, which has half the lanes. The Zen 5 AVX-512BW
  * figures were measured on the one-row u8 kswv body; its two-row sweep (BWA3_RESCUE_ROWPAIR) makes
@@ -571,7 +571,7 @@ static inline bool rescue_prune_cost_ok(const rescue_prune_params &p, bool meth,
  *               (rescue_prune_view); left empty (nd = -1) otherwise */
 /* With the SIMD filter inlined into it this is a few thousand instructions, and whether the aligner's
  * per-job caller (mem_matesw_batch_pre) should hold it or call it differs by architecture, each way
- * measured against the other in one interleaved round (-t 16, 12 reps, wgs-5M / wes-5M, output
+ * measured against the other in one interleaved round (-t 16, 12 reps, 5M-pair WGS slice / 5M-pair WES slice, output
  * identical): on aarch64 the call is faster (Graviton 4, inlined vs called: wall +0.12 % / +0.08 %,
  * user CPU +0.14 % / +0.18 %), on x86 the inlined body is (Zen 5 AVX-512BW, called vs inlined: wall
  * +0.70 % / +1.21 %, user CPU +0.77 % / +0.82 %). The attribute pins each. */

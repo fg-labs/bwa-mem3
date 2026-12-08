@@ -23,6 +23,15 @@
 #   BWA3_RESCUE_BAND_COST=100000000
 #                        -> the cost gate opened: every B2 hull that can be banded is,
 #                           so the banded kernel runs whatever the cost model says
+#   BWA3_RESCUE_PRUNE_MAX_HITS=1 (single), BWA3_RESCUE_BAND_COST=1 (declined)
+#                        -> aarch64 one-band routing (BWA3_RESCUE_BAND_SINGLE): at a
+#                           hit gate of 1 most windows stay whole and the N-free ones
+#                           run as one band; at a cost gate of 1 every hull is declined
+#                           and runs as one band. single0 is the declined leg with the
+#                           routing off. On aarch64 the [RESCUE_BAND] counters must show
+#                           single_full > 0 (single), single_declined > 0 (declined) and
+#                           both 0 (single0); elsewhere the legs run kswv and only the
+#                           output is compared
 #
 # The unit tests pin the filter's decisions against ksw_align2; this pins the
 # plumbing around them, which no unit test reaches: the not-enqueued sentinel
@@ -307,24 +316,36 @@ if simd_detect_tier "$BIN" 2> simd_tier.err; then host_tier="$SIMD_HOST_TIER"; f
 # check it against the scalar ksw_align2. BWA3_RESCUE_USQADD reaches the NEON u8
 # body and the AVX2 and AVX-512BW FScan bodies, so the reference's USQADD=0
 # checks each tier's signed-domain body end to end; BWA3_RESCUE_ROWPAIR reaches
-# the NEON kswv bodies and the AVX-512BW u8 FScan bodies, so ROWPAIR=0 checks
-# their two-row sweeps the same way.
-# BWA3_RESCUE_PADCOLS reaches only the NEON u8 FScan body with USQADD on, which
-# the reference does not run, so there the default legs compare any all-pad
-# columns the fixture's lane groups have against the original body's gathered
-# score; test_kswv_pad_columns.cpp checks those columns directly.
+# the NEON kswv bodies and the AVX2 and AVX-512BW u8 FScan bodies, so ROWPAIR=0
+# checks their two-row sweeps the same way. The AVX2 sweep's default is per CPU
+# (on for AMD; on Intel only for a reference of at least 100 Mbp, so off on this
+# fixture), so each forced-tier leg below also runs with BWA3_RESCUE_ROWPAIR=1,
+# which reaches it on every x86 host. BWA3_RESCUE_KSWV_NARROW=0 keeps every call
+# of the AVX-512BW tier on the AVX-512BW kernel (KswvSmallNarrow off).
+# BWA3_RESCUE_PADCOLS reaches only the u8 FScan bodies with USQADD on (NEON, and
+# the AVX2 and AVX-512BW signed-domain bodies), which the reference does not run,
+# so there the default legs compare any all-pad columns the fixture's lane groups
+# have against the original body's gathered score; test_kswv_pad_columns.cpp
+# checks those columns directly. BWA3_RESCUE_QE_REVSCAN reaches the lazy query-end
+# rescan of the NEON kernels, the AVX-512BW u8 kernel and both AVX2 kernels.
 REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RESCUE_SKIP_REUSE=0
     BWA3_RESCUE_POST_RB_INDEX=0 BWA3_RESCUE_REPEAT=0 BWA3_RESCUE_FSCAN=0 BWA3_RESCUE_USQADD=0 BWA3_RESCUE_ROWPAIR=0
     BWA3_RESCUE_LAZYQE=0 BWA3_RESCUE_SCORE2_BITS=0 BWA3_RESCUE_PADCOLS=0
-    BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0)
+    BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0)
 
-LEGS="dedup hull prune band"
+# The one-band legs (aarch64; BWA3_RESCUE_BAND_SINGLE): a hit gate of 1 leaves most windows FULL,
+# and the N-free ones run as one band; a cost gate of 1 declines every hull, which then runs as one
+# band. single0 is the cost-gate-1 leg with the routing off (every declined hull on kswv).
+LEGS="dedup hull prune band single declined single0"
 for t in 1 4; do
     run_leg "$t" "full.t$t" BWA3_RESCUE_PRUNE_STATS=1 "${REF_ENV[@]}"
     run_leg "$t" "dedup.t$t" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0
     run_leg "$t" "hull.t$t" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND=0
     run_leg "$t" "prune.t$t" BWA3_RESCUE_PRUNE_STATS=1
     run_leg "$t" "band.t$t" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000
+    run_leg "$t" "single.t$t" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_PRUNE_MAX_HITS=1
+    run_leg "$t" "declined.t$t" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=1
+    run_leg "$t" "single0.t$t" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=1 BWA3_RESCUE_BAND_SINGLE=0
     for leg in $LEGS; do
         if ! cmp -s "full.t$t.sam" "$leg.t$t.sam"; then
             echo "FAIL: rescue leg '$leg' differs from the reference rescue at -t $t:" >&2
@@ -333,6 +354,23 @@ for t in 1 4; do
         fi
     done
 done
+case "$floor" in
+    neon)
+        band_stat() { # <err file> <counter>: the counter from the [RESCUE_BAND] line, empty if absent
+            { grep '^\[RESCUE_BAND\]' "$1" || true; } | tr ' ' '\n' | sed -n "s/^$2=//p"
+        }
+        sf=$(band_stat single.t4.err single_full)
+        sd=$(band_stat declined.t4.err single_declined)
+        s0d=$(band_stat single0.t4.err single_declined)
+        s0f=$(band_stat single0.t4.err single_full)
+        [ -n "$sf" ] && [ -n "$sd" ] && [ -n "$s0d" ] && [ -n "$s0f" ] \
+            || fail "a one-band leg printed no [RESCUE_BAND] single_full / single_declined counters"
+        [ "$sf" -gt 0 ] || fail "no N-free FULL window ran as one band at a hit gate of 1"
+        [ "$sd" -gt 0 ] || fail "no declined hull ran as one band at a cost gate of 1"
+        [ "$s0d" -eq 0 ] && [ "$s0f" -eq 0 ] \
+            || fail "BWA3_RESCUE_BAND_SINGLE=0 still ran jobs as one band (declined $s0d, full $s0f)"
+        ;;
+esac
 
 # A seed length other than the default -k 19, so the filters run at another threshold: at the
 # AVX-512BW kswv tier pruning's cost gate turns pruning off there (rescue_prune_cost_ok) while
@@ -597,7 +635,8 @@ if [ -n "${RESCUE_TIERS:-}" ]; then
         for t in 1 4; do
             run_leg "$t" "full.$tier.t$t" BWAMEM3_FORCE_TIER="$tier" "${REF_ENV[@]}"
             run_leg "$t" "prune.$tier.t$t" BWAMEM3_FORCE_TIER="$tier"
-            for leg in full prune; do
+            run_leg "$t" "rp1.$tier.t$t" BWAMEM3_FORCE_TIER="$tier" BWA3_RESCUE_ROWPAIR=1
+            for leg in full prune rp1; do
                 # An ignored force would run the host tier and compare equal.
                 if grep -q 'ignoring BWAMEM3_FORCE_TIER' "$leg.$tier.t$t.err"; then
                     fail "the dispatcher ignored BWAMEM3_FORCE_TIER=$tier: $(grep 'ignoring BWAMEM3_FORCE_TIER' "$leg.$tier.t$t.err" | head -1)"

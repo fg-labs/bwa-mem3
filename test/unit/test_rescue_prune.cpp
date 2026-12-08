@@ -904,7 +904,7 @@ TEST_CASE("rescue prune: the SIMD filter's repeat memo and component list match 
                 return false;
         return true;
     };
-    int n_b2 = 0, n_over_cap = 0;
+    int n_b2 = 0, n_over_cap = 0, n_sub = 0;
     std::vector<rb_comp> listed, rescanned;
     for (size_t i = 0; i < jobs.size(); i++) {
         const Job &jb = jobs[i];
@@ -956,25 +956,49 @@ TEST_CASE("rescue prune: the SIMD filter's repeat memo and component list match 
                 CHECK(same(listed, rescanned));
             }
         }
+        /* The rescan reads the filter's bitsets a 64-diagonal word at a time (NEON and the x86
+         * band-kernel builds). Without the bitsets it tests one diagonal at a time: the two must list
+         * the same components for the sub-ranges and thresholds band planning asks for (one
+         * component's diagonals at a threshold above the filter's), at every cap. Ranges: the whole
+         * view, an unaligned start, one that ends just past a word boundary, one shorter than a
+         * word, and each listed component's own diagonals. */
+        rescue_prune_view plain = hidden;
+        plain.mw = plain.hw = nullptr;
+        std::vector<std::pair<int, int>> ranges = {{0, v.nd}, {std::min(v.nd - 1, 3), v.nd},
+                                                   {61, std::min(v.nd, 131)},
+                                                   {std::min(v.nd - 1, 70), std::min(v.nd, 70 + 23)}};
+        for (int k = 0; k < std::min(v.ncomp, comp_cap); k++) ranges.push_back({v.comps[k].a, v.comps[k].b});
+        for (const int tau : {kSimdMinsc, kSimdMinsc + 1, kSimdMinsc + 6, 30, 45, 70, 120})
+            for (const auto &r : ranges) {
+                if (r.first >= r.second) continue;
+                for (const int cap : {1 << 20, 1, 2}) {
+                    CAPTURE(tau); CAPTURE(r.first); CAPTURE(r.second); CAPTURE(cap);
+                    listed.clear(); rescanned.clear();
+                    const bool ok_b = rescue_band_components(hidden, tau, r.first, r.second, listed, cap);
+                    const bool ok_p = rescue_band_components(plain, tau, r.first, r.second, rescanned, cap);
+                    CHECK(ok_b == ok_p);
+                    if (ok_b && ok_p) CHECK(same(listed, rescanned));
+                    n_sub += !listed.empty();
+                }
+            }
     }
-    MESSAGE("component list: " << n_b2 << " B2 jobs, " << n_over_cap << " with more than COMP_CAP components");
+    MESSAGE("component list: " << n_b2 << " B2 jobs, " << n_over_cap << " with more than COMP_CAP components, "
+            << n_sub << " non-empty sub-range scans");
     CHECK(n_b2 > 50);
     CHECK(n_over_cap > 0);
+    CHECK(n_sub > 500);
 #endif
 }
 
 TEST_CASE("rescue band: the pass-0 cost gate's default follows the kswv tier"
           * doctest::test_suite("unit/pair")) {
-    // Where kswv sweeps 64 lanes (the AVX-512BW tier) the 32-lane band kernel cannot undercut the
-    // hull, so the default bands no pass-0 parent there; NEON bands at a 100 % margin, and every
-    // other tier keeps 85 % (rescue_band.cpp, rescue_band_cost_pct_default). BWA3_RESCUE_BAND_COST
-    // overrides any of them.
-    CHECK(rescue_band_cost_pct_default(BWAMEM3_TIER_AVX512BW) == 0);
+    // NEON bands at a 100 % margin and every other tier, AVX-512BW included, at 60 %
+    // (rescue_band.cpp, rescue_band_cost_pct_default). BWA3_RESCUE_BAND_COST overrides any of them.
     CHECK(rescue_band_cost_pct_default(BWAMEM3_TIER_NEON) == 100);
     for (const int tier : {BWAMEM3_TIER_NONE, BWAMEM3_TIER_SSE41, BWAMEM3_TIER_SSE42, BWAMEM3_TIER_AVX,
-                           BWAMEM3_TIER_AVX2}) {
+                           BWAMEM3_TIER_AVX2, BWAMEM3_TIER_AVX512BW}) {
         CAPTURE(tier);
-        CHECK(rescue_band_cost_pct_default(tier) == 85);
+        CHECK(rescue_band_cost_pct_default(tier) == 60);
     }
 }
 
@@ -1021,20 +1045,16 @@ TEST_CASE("rescue prune: the cost gate per architecture, --meth chemistry and ks
 }
 
 // The default hit gate (rescue_prune_max_hits_default): like the cost gate, every value gives the
-// same output, so it is pinned here. aarch64 takes 1000 only where banding can turn the pruned
-// windows into savings (banding on, and not a --meth run that leaves its pruned windows unbanded);
-// everything else, and all of x86, takes 400.
-TEST_CASE("rescue prune: the default hit gate per architecture, banding and --meth"
+// same output, so it is pinned here. 1000 only where the pruned pass-0 parents are banded (banding
+// on with a pass-0 cost gate above 0, and not a --meth run that leaves its pruned windows
+// unbanded); 400 everywhere else. The same on every architecture and tier.
+TEST_CASE("rescue prune: the default hit gate by pass-0 banding and --meth"
           * doctest::test_suite("unit/pair")) {
-    for (const bool banding : {false, true})
+    for (const bool banded : {false, true})
         for (const bool meth : {false, true}) {
-            CAPTURE(banding);
+            CAPTURE(banded);
             CAPTURE(meth);
-#if defined(__aarch64__)
-            CHECK(rescue_prune_max_hits_default(banding, meth) == (banding && !meth ? 1000 : kDefaultMaxHits));
-#else
-            CHECK(rescue_prune_max_hits_default(banding, meth) == kDefaultMaxHits);
-#endif
+            CHECK(rescue_prune_max_hits_default(banded, meth) == (banded && !meth ? 1000 : kDefaultMaxHits));
         }
 }
 
@@ -1052,5 +1072,25 @@ TEST_CASE("rescue prune: scorings past kswv's 8-bit gap byte are refused"
         rb_scoring r;
         r.o_del = od; r.e_del = ed; r.o_ins = oi; r.e_ins = ei;
         CHECK(!r.valid());
+    }
+}
+
+// The x86 band kernels compute in signed bytes (rescue_band_kernel_x86.h), so on x86
+// rb_scoring::valid() also caps each gap type's open plus extend at 127; aarch64 bands up to
+// kswv's byte (255).
+TEST_CASE("rescue band: x86 refuses a gap open plus extend past 127, aarch64 does not"
+          * doctest::test_suite("unit/pair")) {
+    for (const int s : {0, 1}) {
+        CAPTURE(s);
+        rb_scoring at, past;
+        at.o_del = s ? 6 : 126; at.o_ins = s ? 126 : 6;   // e_del = e_ins = 1: open plus extend 127
+        past = at;
+        (s ? past.o_ins : past.o_del) = 127;   // open plus extend 128
+        CHECK(at.valid());
+#if defined(__x86_64__) || defined(__i386__)
+        CHECK(!past.valid());
+#else
+        CHECK(past.valid());
+#endif
     }
 }

@@ -47,9 +47,23 @@ struct rb_score2_scan {
 static const int RB_L = 16;
 static const int RB_PAD = 16;
 static const uint8_t RB_QPAD = 0x40;   // query pad code (see the NEON kernel section)
+/* Rows of H rb_dp_wave2 keeps, row x in slot x % RB_RING (a power of two): a row's qe scan waits
+ * until the row is about to be overwritten (see rb_dp_wave2_pass). */
+static const int RB_RING = 16;
 #elif defined(__AVX2__)
 #define RB_KERNEL_X86_FROM_RESCUE_BAND_CPP 1
 #include "rescue_band_kernel_x86.h"   // RB_L = 32, the AVX2 kernel and run_jobs helpers
+#include "rescue_band_avx512.h"       // the 64-lane AVX-512BW group (its own TU)
+static_assert(RB512_SC_DFLT == RB_SC_DFLT && RB512_SC_SYM == RB_SC_SYM && RB512_SC_GEN == RB_SC_GEN,
+              "rescue_band_avx512.h's scoring forms must be rescue_band.h's");
+#endif
+#if RB_HAVE_SIMD
+/* The most lanes a group of run_jobs can hold: RB_L, or the AVX-512BW group's 64 on x86. */
+#if defined(RB_X86)
+static const int RB_LMAX = RB512_L;
+#else
+static const int RB_LMAX = RB_L;
+#endif
 #endif
 
 /* ------------------------------------------------------------------------------------------ */
@@ -75,27 +89,42 @@ bool rescue_band_enabled()
  * band kernel's 32, so a hull cell costs about half a band cell and the gate as written no longer
  * measures what it claims. In whole runs there (Zen 5, -t 16) the band pass cost more thread-s
  * than the kswv time it removed at every pct measured (kswv pass 0 saved vs band pass 0 spent:
- * wgs-5M 2.0 vs 2.9 at 85, 0.5 vs 0.7 at 40; wes-5M 3.7 vs 4.5 and 0.9 vs 1.0), and wall was best
- * with no pass-0 band at all (10 interleaved reps, vs the 85 default: wes-5M -0.9 %, p = 0.015;
- * wgs-5M level), while forcing the AVX2 kswv tier on the same host restores the band's win (band
- * harness, per job: -4.4 % at 85, -5.2 % at 100). So the default is 0 exactly where kswv runs 64
+ * 5M-pair WGS slice 2.0 vs 2.9 at 85, 0.5 vs 0.7 at 40; 5M-pair WES slice 3.7 vs 4.5 and 0.9 vs 1.0), and wall was best
+ * with no pass-0 band at all (10 interleaved reps, vs the 85 default: 5M-pair WES slice -0.9 %, p = 0.015;
+ * 5M-pair WGS slice level), while forcing the AVX2 kswv tier on the same host restores the band's win (band
+ * harness, per job: -4.4 % at 85, -5.2 % at 100). So the default was 0 exactly where kswv runs 64
  * lanes; pruning and banded pass 1 (whose cost model compares a band against kswv on the same rows,
  * take_pass1) are unchanged there. The single-thread band harness over WGS dumps still shows a
  * small per-job pass-0 win at that tier (3.79 -> 3.71 us at 85), so this is a whole-run finding to
  * revisit with a 64-lane band kernel. Re-measured after the two-row u8 kswv sweep (#646) made a hull
- * cell cheaper still (Zen 4, wgs-5M, -t 16, 5 interleaved reps, wall vs 0): 40 +0.07 %, 85 -0.06 %,
+ * cell cheaper still (Zen 4, 5M-pair WGS slice, -t 16, 5 interleaved reps, wall vs 0): 40 +0.07 %, 85 -0.06 %,
  * 100 -0.08 %, all inside the 0.6 s round spread, the band pass spending about what it saved in kswv
- * pass 0 (1.0 / 4.1 / 5.6 thread-s), so 0 stays. On NEON the default is 100: since the two-row band kernel
+ * pass 0 (1.0 / 4.1 / 5.6 thread-s), so 0 stayed, until lazy score2 (below). On NEON the default is 100: since the two-row band kernel
  * (rb_dp_wave2) a band cell costs no more than a kswv hull cell, and in whole runs on Graviton4
- * (-t 16, interleaved reps) 100 beat 85 on wgs-5M by 0.7 % wall (3 reps; 120 and 150 within
- * 0.15 % of 100, 60 worse than 85) and on wes-5M by 0.5 % (3 reps). The AVX2 tier keeps 85: on
- * Zen 5 forced to it, 100 was -0.5 % on wgs-5M but mixed on wes-5M. Output is the same at every
+ * (-t 16, interleaved reps) 100 beat 85 on 5M-pair WGS slice by 0.7 % wall (3 reps; 120 and 150 within
+ * 0.15 % of 100, 60 worse than 85) and on 5M-pair WES slice by 0.5 % (3 reps). The AVX2 tier kept 85 then: on
+ * Zen 5 forced to it, 100 was -0.5 % on 5M-pair WGS slice but mixed on 5M-pair WES slice. Output is the same at every
  * value: the gate only picks which of two exact kernels runs. The AVX-512BW measurements predate
- * the u8 kswv's two-row sweep (BWA3_RESCUE_ROWPAIR), which makes a hull cell cheaper still, so
- * re-measure against it before retuning that tier's default. */
+ * the u8 kswv's two-row sweep (BWA3_RESCUE_ROWPAIR), which makes a hull cell cheaper still (the
+ * re-sweep below is after it).
+ *
+ * Lazy score2 (round 1 at the ungapped floor, no row maxima, no round 2 for most parents) then cut
+ * a banded parent's cost well below what those measurements saw, and the pruned windows it bands
+ * (with the hit gate at 1000, rescue_prune_max_hits_default) now beat the 64-lane hull on the
+ * AVX-512BW tier as well (Zen 4, 5M-pair WGS slice, -t 16, interleaved, CPU = user + sys, against the old
+ * default of no pass-0 banding and a 400 gate, 395.3 s): 60 383.4 s, 85 383.3 s (-3.0 %), 100
+ * 382.4 s (-3.3 %); rescue pass-0 kswv 61 -> 14 thread-s. So the AVX-512BW tier took 85, as AVX2
+ * did (100 and 85 are inside the run spread there), until the re-sweep below.
+ *
+ * Re-swept on both x86 tiers after the AVX2 u8 kswv two-row sweep and the later rescue levers
+ * (5M-pair WGS slice, -t 16, CPU = user + sys, paired against 85 on the same host, interleaved, 6 reps,
+ * 8 on Zen 4): 100 and 120 were worse on every host and tier (+0.2 to +1.5 %), and 60 was better or
+ * level on every one: Sapphire Rapids at AVX-512BW -0.44 % and -0.5 % (two runs, every rep), forced
+ * to AVX2 -0.22 % (two runs, every rep), Zen 3 -0.2 % and -0.3 %, Zen 4 at AVX-512BW and forced to
+ * AVX2 inside the run spread. 50 and 40 were no better than 60. So both x86 tiers take 60. */
 int rescue_band_cost_pct_default(int tier)
 {
-    return tier == BWAMEM3_TIER_AVX512BW ? 0 : tier == BWAMEM3_TIER_NEON ? 100 : 85;
+    return tier == BWAMEM3_TIER_NEON ? 100 : 60;
 }
 /* BWA3_RESCUE_BAND_COST, else rescue_band_cost_pct_default for the kswv tier this process runs.
  * Read once; the tier is fixed once bwamem3_simd_init has run (idempotent, so calling it here
@@ -110,6 +139,23 @@ static int rb_cost_pct()
     }();
     return v;
 }
+bool rescue_band_pass0_on()
+{
+    return rescue_band_enabled() && rb_cost_pct() > 0;
+}
+/* One-band routing (BWA3_RESCUE_BAND_SINGLE, NEON only): a hull parent the plan declines (cost gate,
+ * component cap, no component) and an N-free FULL window run as ONE band holding every cell of
+ * their rows instead of going to kswv. A band of every row x every live diagonal holds every cell of
+ * the plain DP of those rows, so it is that DP, final in round 1 (T1 = minsc); on NEON a band cell
+ * costs no more than a kswv hull cell (see the cost gate above). Off on x86, where a kswv cell is
+ * cheaper than a band cell at the AVX-512BW tier. The caller enables it per run (set_single). */
+#if RB_SINGLE
+bool rescue_band_single_on()   // RB_SINGLE implies aarch64, where the NEON kernel is always built
+{
+    static const bool on = rescue_env_on("BWA3_RESCUE_BAND_SINGLE");
+    return on;
+}
+#endif
 static const int RB_OVH = 8;          // per-row fixed cost of a band lane, in cell units
 static const int RB_COMP_CAP = 64;    // more components than this: keep the hull (kswv)
 
@@ -180,6 +226,34 @@ static bool rb_p1_exact_on()
     return on;
 }
 
+#if defined(RB_X86)
+/* The 64-lane AVX-512BW kernel's cost gate (rescue_band_avx512.h; run_jobs): 0 when run_jobs runs
+ * every group on the 32-lane AVX2 kernel, else pct, and a 64-lane group runs when 100 * its cells
+ * <= pct * the cells of the two 32-lane groups it replaces. pct is 50 x the 64-lane kernel's
+ * speedup per lane cell over the AVX2 one (rescue_band_kernel_eq time: 1.64x on Zen 5, 1.13x on
+ * Sapphire Rapids, 1.23x on Zen 4). The gate is 0 unless the process runs at the AVX-512BW tier
+ * (so not under BWAMEM3_FORCE_TIER=avx2) and the band kernel is rb_dp_wave2 (kernels 0 and 1 have
+ * no 64-lane form). BWA3_RESCUE_BAND_512 sets pct (0: off). Unset, it is 82 except on a host that
+ * splits 512-bit operations in two (bwa3_cpu_splits_512: Zen 4), where it is 0: there the 64-lane
+ * kernel cut no rescue time at gates 82 or 61, while Zen 5 and Sapphire Rapids cut the banded
+ * rescue stage 7 % and 4 %. Every value gives the same output. */
+static int rb_band512_pct()
+{
+    static const int v = [] {
+        if (rb_kernel() < 2) return 0;
+        bwamem3_simd_init();
+        if (bwamem3_simd_tier() != BWAMEM3_TIER_AVX512BW) return 0;
+        const int e = rescue_env_int("BWA3_RESCUE_BAND_512", -1);   // -1: the host default below
+        if (e >= 0) return e;
+        int is_amd = 0;
+        uint32_t family = 0, model = 0;
+        bwa3_host_cpu_identity(&is_amd, &family, &model);
+        return bwa3_cpu_splits_512(is_amd, family) ? 0 : 82;
+    }();
+    return v;
+}
+#endif
+
 static bool rb_stats_on()
 {
     static const bool on = rescue_env_opt_in("BWA3_RESCUE_PRUNE_STATS");
@@ -191,7 +265,10 @@ namespace {
 struct rb_global_stats {
     std::atomic<uint64_t> parents{0}, bands1{0}, bands2{0}, r2_band{0}, r2_kswv{0}, single{0};
     std::atomic<uint64_t> cells_req{0}, cells_pad{0}, hull_cells{0}, groups{0}, planned_no{0}, comp_cap{0}, tight{0}, lazy{0};
-    std::atomic<uint64_t> p1_band{0}, p1_kswv{0}, p1_guard{0}, p1_cells_pad{0}, p1_wpad{0};
+    std::atomic<uint64_t> p1_band{0}, p1_kswv{0}, p1_guard{0}, p1_cells_pad{0}, p1_wpad{0}, groups512{0};
+#if RB_SINGLE
+    std::atomic<uint64_t> single_dec{0}, single_full{0};
+#endif
     ~rb_global_stats()
     {
         if (!rb_stats_on()) return;
@@ -199,18 +276,34 @@ struct rb_global_stats {
                         "bands_r1=%llu single_band=%llu round2_banded=%llu round2_kswv=%llu bands_r2=%llu "
                         "groups=%llu cells_req=%llu cells_padded=%llu hull_cells_replaced=%llu "
                         "pass1_banded=%llu pass1_kswv=%llu pass1_guard_fallback=%llu pass1_cells_padded=%llu "
-                        "pass1_width_pad=%llu lazy_floor_planned=%llu\n",
+                        "pass1_width_pad=%llu lazy_floor_planned=%llu groups512=%llu"
+#if RB_SINGLE
+                        " single_declined=%llu single_full=%llu"
+#endif
+                        "\n",
                 (unsigned long long)parents, (unsigned long long)tight, (unsigned long long)planned_no,
                 (unsigned long long)comp_cap, (unsigned long long)bands1, (unsigned long long)single,
                 (unsigned long long)r2_band, (unsigned long long)r2_kswv, (unsigned long long)bands2,
                 (unsigned long long)groups, (unsigned long long)cells_req,
                 (unsigned long long)cells_pad, (unsigned long long)hull_cells,
                 (unsigned long long)p1_band, (unsigned long long)p1_kswv, (unsigned long long)p1_guard,
-                (unsigned long long)p1_cells_pad, (unsigned long long)p1_wpad, (unsigned long long)lazy);
+                (unsigned long long)p1_cells_pad, (unsigned long long)p1_wpad, (unsigned long long)lazy,
+                (unsigned long long)groups512
+#if RB_SINGLE
+                , (unsigned long long)single_dec, (unsigned long long)single_full
+#endif
+                );
     }
 };
 rb_global_stats g_rb_stats;
 }  // namespace
+
+RescueBandBatch::~RescueBandBatch()
+{
+#if defined(RB_X86)
+    rescue_band_state512_free(s512_);
+#endif
+}
 
 RescueBandBatch *rescue_band_batch_new() { return new RescueBandBatch(); }
 void rescue_band_batch_free(RescueBandBatch *b) { delete b; }
@@ -368,6 +461,98 @@ static bool rb_components_neon(const rescue_prune_view &v, int tau, int xa, int 
 }
 #endif
 
+#if defined(RB_X86)
+/* The x86 filter's view (bnd16 + the same mw / hw bitsets as the NEON filter's, rescue_prune_x86.h),
+ * scanned as rb_components_neon scans the NEON one and for the same reasons: every component at
+ * tau >= v.minsc lies inside one run of mw, where hw is exactly the "has a hit" set, so dmaxhit is
+ * the last hw bit of the component, and ub / i0 are a vector max / masked min over its diagonals.
+ * The arrays are FilterScratch's on both architectures, so the same loads stay inside them: cnt
+ * and minrow at least 32 entries past nd, bnd16 at least 64 (VIEW_PAD); lanes and bits outside the
+ * range asked for are masked. */
+static inline void rb_run_ub_i0_x86(const rescue_prune_view &v, int a, int b, int &ub, int &i0)
+{
+    const __m128i IO = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m128i big = _mm_set1_epi16(32767), small = _mm_set1_epi16(-32768), zero = _mm_setzero_si128();
+    const __m128i A1 = _mm_set1_epi16((int16_t)(a - 1)), B = _mm_set1_epi16((int16_t)b);
+    __m128i mx = small, mn = big, mx2 = small, mn2 = big;
+    auto ld = [](const void *p) { return _mm_loadu_si128((const __m128i *)p); };
+    /* one block of 8 diagonals; in = lanes inside [a, b) */
+    auto edge = [&](int x) {
+        const __m128i pos = _mm_add_epi16(IO, _mm_set1_epi16((int16_t)x));
+        const __m128i in = _mm_and_si128(_mm_cmpgt_epi16(pos, A1), _mm_cmpgt_epi16(B, pos));
+        const __m128i hit = _mm_andnot_si128(_mm_cmpeq_epi16(ld(v.cnt + x), zero), in);
+        mx = _mm_max_epi16(mx, _mm_blendv_epi8(small, ld(v.bnd16 + x), in));
+        mn = _mm_min_epi16(mn, _mm_blendv_epi8(big, ld(v.minrow + x), hit));
+    };
+    /* inner blocks lie wholly inside [a, b): two independent accumulator pairs */
+    auto inner = [&](int x, __m128i &MX, __m128i &MN) {
+        MX = _mm_max_epi16(MX, ld(v.bnd16 + x));
+        MN = _mm_min_epi16(MN, _mm_blendv_epi8(ld(v.minrow + x), big, _mm_cmpeq_epi16(ld(v.cnt + x), zero)));
+    };
+    const int x0 = a & ~7, x1 = b & ~7;
+    edge(x0);
+    int x = x0 + 8;
+    for (; x + 8 < x1; x += 16) { inner(x, mx, mn); inner(x + 8, mx2, mn2); }
+    if (x < x1) inner(x, mx, mn);
+    if (x1 > x0 && x1 < b) edge(x1);
+    mx = _mm_max_epi16(mx, mx2);
+    mn = _mm_min_epi16(mn, mn2);
+    /* signed max / min of the 8 lanes through PHMINPOSUW (an unsigned min): 32767 - v and
+     * v + 32768 both map the int16 range onto [0, 65535], the first reversing the order */
+    ub = 32767 - (int)(uint16_t)_mm_extract_epi16(_mm_minpos_epu16(_mm_sub_epi16(big, mx)), 0);
+    i0 = (int)(uint16_t)_mm_extract_epi16(_mm_minpos_epu16(_mm_xor_si128(mn, small)), 0) - 32768;
+}
+
+static bool rb_components_x86(const rescue_prune_view &v, int tau, int xa, int xb,
+                              std::vector<rb_comp> &out, int cap)
+{
+    using rescue_prune_neon::bitset_next;
+    using rescue_prune_neon::bitset_last;
+    auto emit = [&](int a, int b) -> bool {
+        const int dm = bitset_last(v.hw, a, b);
+        if (dm < 0) return true;   // no hit: dropped
+        if ((int)out.size() >= cap) return false;
+        rb_comp k;
+        rb_run_ub_i0_x86(v, a, b, k.ub, k.i0);
+        k.dlo = a - v.off; k.dhi = b - 1 - v.off; k.dmaxhit = dm - v.off;
+        out.push_back(k);
+        return true;
+    };
+    if (tau == v.minsc) {   // the runs of mw (a whole view with a component list is answered before this)
+        for (int d = bitset_next(v.mw, xa, xb, 0); d < xb;) {
+            const int b = bitset_next(v.mw, d, xb, ~0ull);
+            if (!emit(d, b)) return false;
+            d = bitset_next(v.mw, b, xb, 0);
+        }
+        return true;
+    }
+    /* tau > v.minsc: runs of bnd >= tau inside [xa, xb), 64 diagonals per bitmask word; run starts
+     * and ends are the bit transitions of the word (a branch per run, not per diagonal). */
+    static_assert(rescue_prune_neon::FilterScratch<false>::VIEW_PAD >= 64, "a 64-diagonal word must stay in bnd16");
+    const __m128i T = _mm_set1_epi16((int16_t)tau);
+    int run = -1;   // start of the open run, or -1
+    for (int x = xa; x < xb; x += 64) {
+        const int16_t *src = v.bnd16 + x;
+        uint64_t m = 0;   // bit k: bnd16[x + k] >= tau
+        for (int q = 0; q < 4; q++) {
+            const __m128i lt0 = _mm_cmpgt_epi16(T, _mm_loadu_si128((const __m128i *)(src + 16 * q)));
+            const __m128i lt1 = _mm_cmpgt_epi16(T, _mm_loadu_si128((const __m128i *)(src + 16 * q + 8)));
+            m |= (uint64_t)(~(unsigned)_mm_movemask_epi8(_mm_packs_epi16(lt0, lt1)) & 0xFFFFu) << (16 * q);
+        }
+        if (xb - x < 64) m &= (1ull << (xb - x)) - 1;
+        uint64_t t = m ^ ((m << 1) | (run >= 0 ? 1u : 0u));   // bit k: the state changes at x + k
+        while (t) {
+            const int k = __builtin_ctzll(t);
+            t &= t - 1;
+            if (run < 0) run = x + k;
+            else { if (!emit(run, x + k)) return false; run = -1; }
+        }
+    }
+    if (run >= 0 && !emit(run, xb)) return false;
+    return true;
+}
+#endif
+
 bool rescue_band_components(const rescue_prune_view &v, int tau, int xa, int xb,
                             std::vector<rb_comp> &out, int cap)
 {
@@ -378,11 +563,14 @@ bool rescue_band_components(const rescue_prune_view &v, int tau, int xa, int xb,
         bool ok;
         if (rb_components_listed(v, tau, xa, xb, out, cap, &ok)) return ok;   // the x86 filter's list
     }
+#if defined(RB_X86)
+    if (v.bnd16 && v.mw && v.hw && tau >= v.minsc) return rb_components_x86(v, tau, xa, xb, out, cap);
 #endif
-    /* A NEON view always carries mw / hw, and plan() asks only for tau >= the filter call's minsc, so
-     * on aarch64 it always takes the branch above. What reaches here is the rest of an x86 filter's
-     * view (bnd16, the bound precomputed: a sub-range, or a threshold above v.minsc) or a scalar view
-     * (fwd / bwd). */
+#endif
+    /* A SIMD filter's view always carries mw / hw, and plan() asks only for tau >= the filter
+     * call's minsc, so those views always take a branch above (aarch64, and the x86 builds with a
+     * band kernel). What reaches here is a scalar view (fwd / bwd), or an x86 filter's view in a
+     * build without one. */
     if (v.bnd16) {
         const int16_t *b16 = v.bnd16;
         return rb_components_scalar(v, [b16](int x) { return (int)b16[x]; }, tau, xa, xb, out, cap);
@@ -402,6 +590,26 @@ bool rescue_band_components(const rescue_prune_view &v, int tau, int xa, int xb,
 /* ------------------------------------------------------------------------------------------ */
 /* Planning (mem_matesw_batch_pre)                                                             */
 /* ------------------------------------------------------------------------------------------ */
+
+/* The first index in [lo, hi] (lo <= hi) holding the largest value of c[lo .. hi]. Two passes with
+ * no dependency from one element to the next, which the compiler turns into vector code: the
+ * largest value, then the first block of 16 that holds it (one compare-and-reduce per block) and
+ * the element inside that block. A single pass carrying (largest so far, its index) costs a
+ * compare and two selects per element in one dependency chain; plan() runs this over every
+ * diagonal of a lazy parent's strongest component. Reads only [lo, hi]. */
+static inline int rb_first_max_u16(const uint16_t *c, int lo, int hi)
+{
+    uint16_t top = 0;
+    for (int x = lo; x <= hi; x++) top = std::max(top, c[x]);
+    int x = lo;
+    for (; x + 16 <= hi + 1; x += 16) {
+        unsigned any = 0;
+        for (int k = 0; k < 16; k++) any |= (unsigned)(c[x + k] == top);
+        if (any) break;
+    }
+    while (c[x] != top) x++;   // top is the value of some element of [x, hi]
+    return x;
+}
 
 /* Not ungapped_scan / ungapped_walk_mis (ungapped_ext.h): those extend from an h0 seed and stop at
  * 0 rather than restart, treat an N against an N as a match (this floor must count it a mismatch),
@@ -447,12 +655,12 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
     /* The view's components are at the filter call's minsc, which must be pp's (the filter ran
      * with pp). minsc <= 255 is the kernels' u8 range (and kswv's score2 threshold byte). */
     const int minsc = pp.minsc;
-    if (v.nd < 0 || !pp.valid || v.minsc != minsc || minsc > 255) return false;
+    if (v.nd < 0 || !pp.valid || !sc_ok_ || v.minsc != minsc || minsc > 255) return false;
     /* pp's costs must be the batch's (set_scoring, called by the caller before planning; under
      * --meth the batch's matrix is the group's, set_matrix): bands planned for one scoring and run
      * under another would not be exact, so a mismatch is a caller bug, not a decline. */
     xassert(sc_.same_costs(pp), "band plan: the filter's scoring is not the batch's");
-    /* A cost gate of 0 (the default where kswv runs at the AVX-512BW tier, rb_cost_pct) declines
+    /* A cost gate of 0 (BWA3_RESCUE_BAND_COST=0; no tier's default, rb_cost_pct) declines
      * every parent, so skip the component work it would decline afterwards; counted as declined by
      * the cost model, which is what the gate below would do. */
     if (rb_cost_pct() == 0) { stats_.planned_no++; return false; }
@@ -472,11 +680,12 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
             else if (K.ub > ub2) ub2 = K.ub;
         }
 #if RB_X86
-        /* The x86 cell's biased add is exact only while every H + a + shift <= 255
-         * (rescue_band_kernel_x86.h). A band H is a local alignment score, so at most len2 * a;
-         * the 8-bit kernel path admits len2 * a + shift <= 254 (matesw_use_u8), which leaves room
-         * for H + shift but not always for the extra a. So refuse len2 * a + a + shift > 255 here
-         * (at the default scoring len2 > 250, which the 8-bit admission already excludes). */
+        /* The x86 kernels' former biased cell was exact only while every H + a + shift <= 255; the
+         * signed cell they run now has no such bound (rescue_band_kernel_x86.h), but the refusal
+         * is kept so x86 bands exactly the jobs it did. A band H is a local alignment score, so at
+         * most len2 * a; the 8-bit kernel path admits len2 * a + shift <= 254 (matesw_use_u8), so
+         * this refuses len2 * a + a + shift > 255 (at the default scoring len2 > 250, which the
+         * 8-bit admission already excludes). */
         if (len2 * sc_.a + sc_.a + sc_.shift() > 255) ok = false;
 #endif
         T1 = std::max(minsc, ub2 / 2);
@@ -490,9 +699,7 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
             int d = K.dmaxhit;
             if (v.cnt) {
                 const int lo = std::max(0, K.dlo + v.off), hi = std::min(v.nd - 1, K.dhi + v.off);
-                int top = -1;
-                for (int x = lo; x <= hi; x++)
-                    if ((int)v.cnt[x] > top) { top = v.cnt[x]; d = x - v.off; }
+                if (lo <= hi) d = rb_first_max_u16(v.cnt, lo, hi) - v.off;
             }
             const int floor = rb_ungapped_diag_score(t, len1, q, len2, d, sc_.a, sc_.b);
             if (floor > minsc) { T1 = floor; lazy = true; stats_.lazy++; }
@@ -565,6 +772,14 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
     }
     if (!ok) {
         bands_.resize(b0);
+#if RB_SINGLE
+        /* One-band routing: a parent declined past the hard checks above runs its hull as one band. */
+        if (single_ && v.off == quanta && H > 0) {
+            push_single(H, quanta, minsc);
+            stats_.single_dec++;
+            return true;
+        }
+#endif
     } else {
         parent_rec r;
         r.b0 = (int32_t)b0; r.nb = (int32_t)(c0 - b0);
@@ -575,6 +790,48 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
     }
     return ok;
 }
+
+#if RB_SINGLE
+void RescueBandBatch::push_single(int H, int quanta, int minsc)
+{
+    rb_band b;
+    b.r0 = 0; b.r1 = H - 1;
+    b.dlo = -(quanta - 1); b.dhi = H - 1;
+    b.ub = 0;
+    parent_rec r;
+    r.b0 = (int32_t)bands_.size(); r.nb = 1;
+    r.c0 = r.b0 + 1; r.nc = 0;
+    r.T1 = minsc; r.minsc = minsc; r.lazy = 0;
+    bands_.push_back(b);
+    pending_ = (int)recs_.size();
+    recs_.push_back(r);
+}
+
+bool RescueBandBatch::plan_full(const rescue_prune_params &pp, int len1, int len2, const uint8_t *t,
+                                const uint8_t *q)
+{
+    pending_ = -1;
+    const int minsc = pp.minsc;
+    if (!single_ || !pp.valid || !sc_ok_ || minsc > 255 || len1 <= 0 || rb_cost_pct() == 0) return false;
+    /* The band (len1 + quanta - 1 diagonals) must fit rb_qe_scan's query-end encoding (k = chunk * 255
+     * + off - 1, one byte each, so k <= RB_QE_MAX_W - 1): a wider one would wrap the chunk byte and
+     * misplace qe. Pruned windows never come near it (WCAP rows plus QCAP query bases, both in
+     * rescue_prune.h), but a FULL window has any height. */
+    if ((long) len1 + kswv_query_quantum8(len2) - 1 > RB_QE_MAX_W) return false;
+    /* A window taller than RB_FULL_MAX_ROWS stays on kswv: its int16 end row and score2 zone can
+     * wrap there, and the band must report what kswv reports. */
+    if (len1 > RB_FULL_MAX_ROWS) return false;
+    xassert(sc_.same_costs(pp), "band plan: the filter's scoring is not the batch's");
+    /* The band kernel holds no N (the filter's FULL also covers windows with one). */
+    uint8_t orv = 0;
+    for (int k = 0; k < len1; k++) orv |= t[k];
+    for (int k = 0; k < len2; k++) orv |= q[k];
+    if (orv & 0xFC) return false;
+    push_single(len1, kswv_query_quantum8(len2), minsc);
+    stats_.single_full++;
+    return true;
+}
+#endif
 
 void RescueBandBatch::commit(int regid)
 {
@@ -609,6 +866,10 @@ void RescueBandBatch::reset()
         g_rb_stats.p1_band += stats_.p1_band; g_rb_stats.p1_kswv += stats_.p1_kswv;
         g_rb_stats.p1_guard += stats_.p1_guard;
         g_rb_stats.p1_cells_pad += stats_.p1_cells_pad; g_rb_stats.p1_wpad += stats_.p1_wpad;
+        g_rb_stats.groups512 += stats_.groups512;
+#if RB_SINGLE
+        g_rb_stats.single_dec += stats_.single_dec; g_rb_stats.single_full += stats_.single_full;
+#endif
         stats_ = rescue_band_stats();
     }
     /* regid2parent_ entries are rewritten by commit() for every regid of the next batch. */
@@ -653,6 +914,10 @@ struct rb_work {
     alignas(16) uint8_t gmax[16];
     /* Per-lane early-exit target (pass 1: the pass-0 score S; 0 for empty lanes). */
     alignas(16) uint8_t target[16];
+    /* Per-lane qe threshold (rb_dp_wave2): qe is read off H only for a lane whose gmax reaches it,
+     * since a lower result is never read for its qe (pass 0: the parent's minsc; pass 1: the
+     * target S). 0 reads every lane's. */
+    alignas(16) uint8_t thr[16];
     /* rb_dp_wave2's qe: band index of the lane's qe cell, k = kb_chunk * 255 + kb_off - 1
      * (rb_qe_scan); the other kernels leave it unset and snapshot the H row instead (SNAP). */
     alignas(16) uint8_t kb_chunk[16], kb_off[16];
@@ -867,11 +1132,11 @@ static long rb_dp_core(rb_work &w, int W, int NR, int omax, int ominq, int omask
 /* qe of the lanes in msk, read off row `row` (H in Hrow; gmax is those lanes' gmax, which this row
  * reached): the largest band index k in the row's computed range [klo, khi] whose live cell holds
  * gmax -- the same cell rb_snapshot + lane_result find, without copying the row. Cells outside the
- * range are never read: above khi they were never written (zero), and below klo they are stale from
- * earlier rows but dead for every lane (j >= quanta), cells the snapshot masks out.
+ * range are never read (in rb_dp_wave2's ring they hold another row's values or the one-cell zero;
+ * in the snapshot, cells above khi are j < 0 and those below klo dead, j >= quanta).
  * The index is kept as two bytes, k = chunk * 255 + off - 1: within a chunk of 255 indices the
  * position kv = 1..255 of the last match is kept by one select per cell, scanning k upward, so 0
- * means no match; the last matching chunk wins. A flushed lane always matches: its row max over live
+ * means no match; the last matching chunk wins. A scanned lane always matches: its row max over live
  * cells was gmax in this row (FScan: the row max over H equals the row max over G, RB_CELL1).
  * Lanes outside msk keep their values.
  *  - No live mask: every dead cell of a lane (j >= quanta, k <= row + o_l - quanta_l) lies below every
@@ -915,20 +1180,33 @@ static inline void rb_qe_scan(rb_work &w, const uint8_t *Hrow, int row, int W, i
  * (r, k + 1), the previous step's ha) from registers, so per two cells the step loads A, E and Hp
  * once and stores H twice (row r's, for the qe scan) and E once (row r + 1's, for the next pair):
  * 22 ops + 3 loads + 3 stores against 24 + 6 + 4 for RB_CELL2, with two independent F chains.
- * H rotates through three buffers (rows r - 1, r, r + 1) so the qe of a run ending at row r - 1
- * (flushed at r) and one ending at r (flushed at r + 1) both still have their rows. Row r + 1's
+ * H lives in a ring of RB_RING rows (row x in slot x % RB_RING; row -1's slot, the DP's zero row,
+ * is cleared per group). Row r + 1's
  * range is row r's shifted by one, clipped to [0, W - 1]: the top cell (r, W - 1) has no partner
  * when row r already reaches W - 1 (its E_out would feed (r + 1, W), nonexistent), and the bottom
  * cell (r + 1, 0) has none when both rows start at 0 (its E predecessor is slot 0, which is never
  * written: 0, as in the one-row kernel). E slot k + 2, written by (r + 1, k + 1), was last read by
  * (r, k + 2) two steps earlier, so the in-place E buffer is safe. Every value each cell reads is the
  * one the one-row kernel reads (same buffers or the register copy of the same value), the row maxima
- * and the imp / flush bookkeeping are the same per row (te: see set_te), the early exit is tested
- * after each row (row r + 1's updates are discarded when row r already qualifies), and qe comes from
- * rb_qe_scan on the same row the snapshot would use. Pass 1 additionally flushes only
- * lanes whose gmax already equals the target S: gmax never exceeds S (rescue_band.h), so a run
- * ending below S is superseded by the run that reaches S, and a lane that never reaches it fails
- * run_pass1's guard and is rerun through kswv, as before. */
+ * and the imp / te bookkeeping are the same per row, the early exit is tested after each row (row
+ * r + 1's updates are discarded when row r already qualifies), and qe comes from rb_qe_scan on row
+ * te, the row the snapshot would use.
+ * qe is not read where a run of improving rows ends but where the ring is about to overwrite a row
+ * (due): row x is scanned, before row x + RB_RING takes its slot, for the lanes whose te is still x
+ * and whose gmax reached their threshold w.thr (pm, set on the improving row). A lane's (te, qe) is
+ * that of its last improving row, so a lane that improved again by then has a later te and is
+ * scanned at that row instead (a mismatch costs a run a few rows, so most runs resume within the
+ * ring), with the same gmax and the same H row as the run-end scan, so the same qe. Every earlier
+ * row was scanned the same way, so a pm lane's te is at least the first row due and below it plus
+ * 256: te's low byte names it. Below its threshold a lane's qe is never read: pass 0's is the
+ * parent's minsc, and a parent scoring below minsc has no qe consumer (pass 1 and
+ * mem_matesw_batch_post both drop it); pass 1's is the target S, which gmax never exceeds
+ * (rescue_band.h), and a lane that does not reach S fails run_pass1's guard and is rerun through
+ * kswv. Such a lane's kb_chunk / kb_off are left as they were. Rows still unscanned when the loop
+ * ends are scanned then. A row reads the row above at most one cell past that row's top (the band
+ * climbs a diagonal per row) and nothing else of a slot it did not write, so after each row the
+ * kernel stores the DP's zero in that one cell of its slot (none past W - 1, where no later row
+ * reads), instead of clearing whole slots. */
 /* EARLY (pass 1) is a template parameter: each pass gets its own copy, without the other's tests
  * (rb_dp_wave2 below picks one, with the x86 kernel's signature). */
 template <int SC, bool EARLY>
@@ -940,45 +1218,47 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
     const rb_consts<SC> K(w);
     const uint8x16_t tbl = K.tbl, vOI = K.vOI, vEI = K.vEI, vOD = K.vOD, vED = K.vED;
     const uint8x16_t v80 = vdupq_n_u8(0x80);
-    uint8_t *Hp = w.H.data(), *Ha = Hp + (size_t)W * 16, *Hb = Hp + (size_t)W * 32, *E = w.E.data();
+    uint8_t *const H0 = w.H.data(), *E = w.E.data();
+    const size_t hs = (size_t)W * 16;
+    /* Row x's H (x = -1: slot RB_RING - 1, the DP's zero row, cleared here). */
+    auto slot = [H0, hs](int x) { return H0 + (size_t)(x & (RB_RING - 1)) * hs; };
     const uint8_t *A = w.A.data(), *QL = w.QL.data(), *REF = w.REF.data();
     uint8_t *Rout = w.R.data();
-    memset(Hp, 0, (size_t)W * 48);
+    memset(slot(-1), 0, hs);
     memset(E, 0, (size_t)(W + 2) * 16);
-    uint8x16_t gmax = vdupq_n_u8(0), pend = vdupq_n_u8(0);
-    const uint8x16_t tgt = vld1q_u8(w.target);
-    int rlast = NR - 1;
-    /* te, the last row a lane improved on, as its low and high bytes. Pass 0 writes it where each run
-     * of improving rows ends (flush_run): at the row that does not improve (flush, the run's last row
-     * being row - 1) or, for a run still open, at the end (pend, rlast). A lane's writes come in row
-     * order (two flushes of one row pair are disjoint: a lane in row r's did not improve at r, so it is
-     * not in r + 1's), so its last one is its last improvement, the value a write on every improving
-     * row leaves.
-     * Pass 1 filters flush by the target and can stop early, so it keeps the write on every improving
+    uint8x16_t gmax = vdupq_n_u8(0), pm = vdupq_n_u8(0);
+    const uint8x16_t tgt = vld1q_u8(w.target), thr = vld1q_u8(w.thr);
+    int rlast = -1;   // the last row whose bookkeeping ran
+    int dued = 0;     // the first row whose qe scan (due) has not run
+    /* te, the last row a lane improved on, as its low and high bytes, written on every improving
      * row. Rows only grow, so the high byte stays 0 until the first write at a row >= 256. */
     uint8x16_t te_lo8 = vdupq_n_u8(0), te_hi8 = vdupq_n_u8(0);
-    auto set_te = [&](uint8x16_t m, int row) {
-        te_lo8 = vbslq_u8(m, vdupq_n_u8((uint8_t)row), te_lo8);
-        if (row >= 256) te_hi8 = vbslq_u8(m, vdupq_n_u8((uint8_t)(row >> 8)), te_hi8);
-    };
-    /* The lanes in m whose improving run ended at `row` (H in Hrow, best g): their te (pass 0) and
-     * qe. Every flush goes through here, so the te write cannot be left out of one. */
-    auto flush_run = [&](uint8x16_t m, int row, const uint8_t *Hrow, uint8x16_t g) {
-        if (!early) set_te(m, row);
-        rb_qe_scan(w, Hrow, row, W, omax, ominq, m, g);
-    };
-    /* Row-level update for `row` with row max rmax: R, imp, gmax, te, pend; returns the flush mask
-     * (lanes whose improving run ended at row - 1; pass 1: only those already at their target). */
-    auto row_update = [&](int row, uint8x16_t rmax, uint8x16_t rref) -> uint8x16_t {
+    /* Row-level update for `row` with row max rmax: R, imp, gmax, te, and pm for the improving lanes
+     * at their threshold. */
+    auto row_update = [&](int row, uint8x16_t rmax, uint8x16_t rref) {
         vst1q_u8(Rout + (size_t)row * 16, rmax);
         const uint8x16_t imp = vandq_u8(vcgtq_u8(rmax, gmax), vcltq_u8(rref, v80));
-        uint8x16_t flush = vbicq_u8(pend, imp);
-        if (early) flush = vandq_u8(flush, vceqq_u8(gmax, tgt));
         gmax = vbslq_u8(imp, rmax, gmax);
-        if (early) set_te(imp, row);
-        pend = imp;
+        te_lo8 = vbslq_u8(imp, vdupq_n_u8((uint8_t)row), te_lo8);
+        if (row >= 256) te_hi8 = vbslq_u8(imp, vdupq_n_u8((uint8_t)(row >> 8)), te_hi8);
+        pm = vorrq_u8(pm, vandq_u8(imp, vcgeq_u8(rmax, thr)));
         rlast = row;
-        return flush;
+    };
+    /* qe off rows [dued, end) for the pm lanes whose te is one of them (n = end - dued <= RB_RING
+     * + 1, so te's low byte names the row; see above). */
+    auto due = [&](int end) {
+        const int x0 = dued, n = end - x0;
+        if (n <= 0) return;
+        dued = end;
+        const uint8x16_t off = vsubq_u8(te_lo8, vdupq_n_u8((uint8_t)x0));
+        if (!rb_mask16(vandq_u8(vcltq_u8(off, vdupq_n_u8((uint8_t)n)), pm))) return;
+        for (int x = x0; x < end; x++) {
+            const uint8x16_t m = vandq_u8(vceqq_u8(te_lo8, vdupq_n_u8((uint8_t)x)), pm);
+            if (rb_mask16(m)) {
+                rb_qe_scan(w, slot(x), x, W, omax, ominq, m, gmax);
+                pm = vbicq_u8(pm, m);
+            }
+        }
     };
     /* One row on its own (the last row of an odd count, or a row whose pair has an empty range):
      * RB_CELL1 with Hp -> Ha and E in place. The kernel constants are captured by value: captured
@@ -986,6 +1266,9 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
      * may alias anything) would then force the paired-row loop to reload them from the stack on
      * every step (six vector loads per two cells, measured on Graviton 4). */
     auto single_row = [&, tbl, vOI, vEI, vOD, vED](int r) -> bool {
+        due(r - RB_RING + 1);   // row r takes row r - RB_RING's slot
+        const uint8_t *const Hp = slot(r - 1);
+        uint8_t *const Ha = slot(r);
         const uint8x16_t rref = vld1q_u8(REF + (size_t)r * 16);
         uint8x16_t f = vdupq_n_u8(0), rmax = vdupq_n_u8(0);
         const int khi = std::min(W - 1, r + omax), klo = std::max(0, r + ominq);
@@ -1002,9 +1285,8 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
             vst1q_u8(E + (k + 1) * 16, vmaxq_u8(hd, vqsubq_u8(e, vED)));
             f = vmaxq_u8(h07, vqsubq_u8(f, vEI));
         }
-        const uint8x16_t flush = row_update(r, rmax, rref);
-        if (rb_mask16(flush)) flush_run(flush, r - 1, Hp, gmax);
-        std::swap(Hp, Ha);
+        if (khi + 1 >= 0 && khi + 1 < W) vst1q_u8(Ha + (khi + 1) * 16, vdupq_n_u8(0));   // row r + 1's top
+        row_update(r, rmax, rref);
         return early && vminvq_u8(vcgeq_u8(gmax, tgt)) == 0xFF;
     };
     int r = 0;
@@ -1015,10 +1297,14 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
         /* A row whose computed range is empty (r + omax < 0, or r + ominq > W - 1: the row lies wholly
          * outside every lane's live columns) has no cells to pair with; run both rows one at a time,
          * which for the empty one is just the row update, as in rb_dp_core. Both bounds move with r,
-         * so empty rows form only a leading run (every H buffer still zero) or a trailing one (no
-         * later row reads H), never a gap a later row reads across. The generated harness classes
+         * so empty rows form only a leading run (each stores the zero its next row reads, at
+         * index khi + 1 <= 0) or a trailing one (no later row reads H), never a gap a later row
+         * reads across. The generated harness classes
          * do not reach this; it is kept exact rather than asserted unreachable. */
         if (khi_a < klo_a || khi_b < klo_b) { stop = single_row(r) || single_row(r + 1); continue; }
+        due(r - RB_RING + 2);   // rows r, r + 1 take rows r - RB_RING, r - RB_RING + 1's slots
+        const uint8_t *const Hp = slot(r - 1);
+        uint8_t *const Ha = slot(r), *const Hb = slot(r + 1);
         const uint8x16_t rref_a = vld1q_u8(REF + (size_t)r * 16), rref_b = vld1q_u8(REF + (size_t)(r + 1) * 16);
         uint8x16_t fa = vdupq_n_u8(0), fb = vdupq_n_u8(0), rmax_a = vdupq_n_u8(0), rmax_b = vdupq_n_u8(0);
         uint8x16_t diag = vdupq_n_u8(0);   // H of (r, k + 1); zero above row r's range, never written
@@ -1140,31 +1426,21 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
             vst1q_u8(E + (klo_a + 1) * 16, vqsubq_u8(h0b, vOD));
             rmax_b = vmaxq_u8(rmax_b, vandq_u8(h0b, vld1q_u8(qp)));
         }
+        if (khi_b + 1 < W) vst1q_u8(Hb + (khi_b + 1) * 16, vdupq_n_u8(0));   // row r + 2's top
         computed += khi_a - klo_a + 1;
-        /* Row r, then row r + 1; one cross-domain test covers both flush masks (and, in pass 1, one
-         * the early exit, with row r re-tested only when the pair qualifies). */
-        const uint8x16_t flush_a = row_update(r, rmax_a, rref_a);
-        const uint8x16_t gmax_a = gmax;
-        if (early && vminvq_u8(vcgeq_u8(gmax_a, tgt)) == 0xFF) {
-            if (rb_mask16(flush_a)) flush_run(flush_a, r - 1, Hp, gmax_a);
-            std::swap(Hp, Ha);
+        /* Row r, then row r + 1 (in pass 1, the early exit after each, with row r re-tested only when
+         * the pair qualifies). */
+        row_update(r, rmax_a, rref_a);
+        if (early && vminvq_u8(vcgeq_u8(gmax, tgt)) == 0xFF) {
             stop = true;
             break;
         }
         computed += khi_b - klo_b + 1;
-        const uint8x16_t flush_b = row_update(r + 1, rmax_b, rref_b);
-        if (rb_mask16(vorrq_u8(flush_a, flush_b))) {
-            // disjoint: a lane in flush_a did not improve at row r, so it is not pending at r + 1
-            if (rb_mask16(flush_a)) flush_run(flush_a, r - 1, Hp, gmax_a);
-            if (rb_mask16(flush_b)) flush_run(flush_b, r, Ha, gmax);
-        }
-        uint8_t *t = Hp; Hp = Hb; Hb = Ha; Ha = t;
+        row_update(r + 1, rmax_b, rref_b);
         stop = early && vminvq_u8(vcgeq_u8(gmax, tgt)) == 0xFF;
     }
     if (!stop && r < NR) single_row(r);
-    uint8x16_t fin = pend;   // the runs still open at the last row (pass 0: all of them)
-    if (early) fin = vandq_u8(fin, vceqq_u8(gmax, tgt));
-    if (rb_mask16(fin)) flush_run(fin, rlast, Hp, gmax);
+    due(rlast + 1);   // the rows still unscanned
     vst1q_u16(w.te, vreinterpretq_u16_u8(vzip1q_u8(te_lo8, te_hi8)));
     vst1q_u16(w.te + 8, vreinterpretq_u16_u8(vzip2q_u8(te_lo8, te_hi8)));
     vst1q_u8(w.gmax, gmax);
@@ -1260,10 +1536,11 @@ static long __attribute__((noinline)) rb_kernel_run_general(int form, int kern, 
 }
 #endif
 
-/* Run jobs_ in groups of RB_L lanes. Pass 0 (pass1 == false) merges each lane into its parent
- * (ps_[parent]); pass 1 only needs each lane's gmax / first row / first column, stored in
- * p1res_[parent], and skips the row-max transpose. Stage counters cover pass 0, except pass 1's
- * computed cells and lane widening (p1_cells_pad, p1_wpad). */
+/* Run jobs_ in groups of RB_L lanes (or 64 on the AVX-512BW kernel, rb_band512_pct). Pass 0
+ * (pass1 == false) merges each lane into its parent (ps_[parent]); pass 1 only needs each lane's
+ * gmax / first row / first column, stored in p1res_[parent], and skips the row-max transpose. Stage
+ * counters cover pass 0, except pass 1's computed cells and lane widening (p1_cells_pad, p1_wpad)
+ * and the 64-lane groups of both passes (groups512). */
 void RescueBandBatch::run_jobs(bool pass1)
 {
 #if RB_HAVE_SIMD
@@ -1281,9 +1558,64 @@ void RescueBandBatch::run_jobs(bool pass1)
     }
     std::sort(order_.begin(), order_.end(), [this](int a, int b) { return jobs_[a].key < jobs_[b].key; });
     const bool st = rb_stats_on() && !pass1, st1 = rb_stats_on() && pass1;
-    for (int g = 0; g < n; g += RB_L) {
-        const int nl = std::min(RB_L, n - g);
-        const job *L[RB_L];
+    /* A lane's qe threshold (rb_work::thr): pass 0 the parent's minsc, pass 1 the target S. */
+    auto lane_thr = [&](const job &J) -> uint8_t {
+        return (uint8_t)(pass1 ? J.target : std::min(255, recs_[ps_[J.parent].rec].minsc));
+    };
+#if defined(RB_X86)
+    const int pct512 = rb_band512_pct();
+    if (pct512 > 0 && !s512_) s512_ = rescue_band_state512_new();
+    rb512_group *const G512 = s512_ ? &rescue_band_state512_group(s512_) : nullptr;
+    /* The cells per lane a group of the m jobs from order_[g0] computes (the kernels' per-row
+     * range, as the group body below derives it: W, NR, the band shift, omax and ominq). */
+    auto group_cells = [&](int g0, int m) -> long {
+        int W = 1, NR = 1, om = INT_MIN;
+        for (int l = 0; l < m; l++) {
+            const job &J = jobs_[order_[g0 + l]];
+            W = std::max(W, J.w);
+            NR = std::max(NR, J.nrows);
+            om = std::max(om, J.r0 - J.dlo);
+        }
+        int omax = INT_MIN, ominq = INT_MAX;
+        for (int l = 0; l < m; l++) {
+            const job &J = jobs_[order_[g0 + l]];
+            const int o = J.r0 - J.dlo, e = rb_shift_on() ? o + std::min(om - o, W - J.w) : o;
+            omax = std::max(omax, e);
+            ominq = std::min(ominq, e - J.quanta + 1);
+        }
+        long c = 0;
+        for (int r = 0; r < NR; r++) {
+            const int khi = std::min(W - 1, r + omax), klo = std::max(0, r + ominq);
+            if (khi >= klo) c += khi - klo + 1;
+        }
+        return c;
+    };
+#endif
+    int nl = 0;
+    for (int g = 0; g < n; g += nl) {
+        nl = std::min(RB_L, n - g);
+#if defined(RB_X86)
+        /* A 64-lane group computes its lanes' union range for all 64; two 32-lane groups each
+         * compute their own, which is narrower when the two halves differ (they are sorted by
+         * rb_group_key, but 64 jobs span more width classes and row counts than 32). So take the
+         * next 64 jobs as one AVX-512BW group only when its cells, at the 64-lane kernel's cost
+         * per lane cell, undercut the 32-lane groups': 100 * c64 <= pct512 * (c0 + c1), pct512 =
+         * 50 x the per-cell speedup (rb_band512_pct). Otherwise the next 32 run on the AVX2
+         * kernel and the choice is made again from the job after them. A short tail (<= 32 jobs)
+         * always runs at 32. Every choice gives the same output (a lane's results do not depend
+         * on its group). */
+        bool g512 = false;
+        if (pct512 > 0 && n - g > RB_L) {
+            const int m = std::min(RB512_L, n - g);
+            const long c64 = group_cells(g, m), c0 = group_cells(g, RB_L), c1 = group_cells(g + RB_L, m - RB_L);
+            if (100 * c64 <= (long)pct512 * (c0 + c1)) { g512 = true; nl = m; }
+            if (g512 && (st || st1)) stats_.groups512++;
+        }
+        const int GL = g512 ? RB512_L : RB_L;
+#else
+        const int GL = RB_L;
+#endif
+        const job *L[RB_LMAX];
         int W = 1, NR = 1;
         for (int l = 0; l < nl; l++) {
             L[l] = &jobs_[order_[g + l]];
@@ -1296,14 +1628,6 @@ void RescueBandBatch::run_jobs(bool pass1)
             stats_.groups++;
             for (int l = 0; l < nl; l++) stats_.cells_req += (uint64_t)std::min(L[l]->w, L[l]->quanta) * L[l]->nrows;
         }
-        /* ---- SoA build ---- */
-        const int C = W - 1, P = NR + W - 1;
-        const int Pp = (P + RB_PAD - 1) & ~(RB_PAD - 1), NRp = (NR + RB_PAD - 1) & ~(RB_PAD - 1);
-        const int stride = std::max(Pp, NRp);
-        rb_work::fit(w.A, (size_t)Pp * RB_L); rb_work::fit(w.QL, (size_t)Pp * RB_L);
-        rb_work::fit(w.REF, (size_t)NRp * RB_L); rb_work::fit(w.H, (size_t)W * 3 * RB_L);
-        rb_work::fit(w.E, (size_t)(W + 2) * RB_L); rb_work::fit(w.R, (size_t)NRp * RB_L);
-        rb_work::fit(w.SNAP, (size_t)W * RB_L); rb_work::fit(w.ST, (size_t)stride * RB_L);
         /* Band shift: a lane narrower than the group is widened to W anyway; put the spare
          * diagonals BELOW its band (dlo - delta) rather than above whenever that moves its query
          * offset o = r0 - dlo up toward the group's largest, so the lanes' live column ranges
@@ -1311,7 +1635,7 @@ void RescueBandBatch::run_jobs(bool pass1)
          * pass-0 cells on real jobs. Exact: the lane's cells are a superset of its band's, which
          * rescue_band.h shows keeps every property the merge relies on, and the pass-1 band
          * [-Imax, Dmax] only gets more insertion diagonals. oe[l] replaces o everywhere below. */
-        int oe[RB_L];
+        int oe[RB_LMAX];
         {
             int om = INT_MIN;
             for (int l = 0; l < nl; l++) om = std::max(om, L[l]->r0 - L[l]->dlo);
@@ -1320,44 +1644,16 @@ void RescueBandBatch::run_jobs(bool pass1)
                 oe[l] = rb_shift_on() ? o + std::min(om - o, W - L[l]->w) : o;
             }
         }
-        uint8_t *ST = w.ST.data();
-        for (int l = 0; l < RB_L; l++) {
-            uint8_t *row = ST + (size_t)l * stride;
-            memset(row, 0xC0, Pp);
-            if (l >= nl) continue;
-            const job &J = *L[l];
-            const int pq0 = C - oe[l];   // p where j = 0
-            const int a = std::max(0, pq0), b = std::min(P, pq0 + J.len2);
-            const uint8_t *q = J.qry - pq0;
-            for (int p = a; p < b; p++) { const uint8_t c = q[p]; row[p] = c < 4 ? c : 8; }
-            const int c0 = std::max(0, pq0 + J.len2), c1 = std::min(P, pq0 + J.quanta);
-            if (c1 > c0) memset(row + c0, RB_QPAD, c1 - c0);
-        }
-        rb_transpose_to(ST, stride, P, w.A.data());
-        rb_build_ql(w.A.data(), w.QL.data(), P);
-        for (int l = 0; l < RB_L; l++) {
-            uint8_t *row = ST + (size_t)l * stride;
-            int rows = 0;
-            if (l < nl) {
-                const job &J = *L[l];
-                rows = J.nrows;
-                const uint8_t *src = J.ref + J.r0;
-                /* Asymmetric (--meth) table: REF holds r << 2, so the kernels' q ^ REF indexes it
-                 * (rb_scoring::asym); no N can reach here. */
-                if (sc_.asym) for (int r = 0; r < rows; r++) row[r] = (uint8_t)(src[r] << 2);
-                else for (int r = 0; r < rows; r++) row[r] = src[r] < 4 ? src[r] : 4;
+        /* Prefetch the next group's reference windows (staged by _pre, possibly out of L1/L2);
+         * each path calls it once its own SoA build is done. */
+        auto prefetch_next = [&] {
+            for (int l = 0; l < GL && g + GL + l < n; l++) {
+                const job &J = jobs_[order_[g + GL + l]];
+                for (int r = 0; r < J.nrows; r += 64) __builtin_prefetch(J.ref + J.r0 + r, 0, 1);
+                __builtin_prefetch(J.qry, 0, 1);
+                __builtin_prefetch(J.qry + 64, 0, 1);
             }
-            if (NRp > rows) memset(row + rows, 0x80, NRp - rows);
-        }
-        rb_transpose_to(ST, stride, NR, w.REF.data());
-        /* Prefetch the next group's reference windows (staged by _pre, possibly out of L1/L2). */
-        for (int l = 0; l < RB_L && g + RB_L + l < n; l++) {
-            const job &J = jobs_[order_[g + RB_L + l]];
-            for (int r = 0; r < J.nrows; r += 64) __builtin_prefetch(J.ref + J.r0 + r, 0, 1);
-            __builtin_prefetch(J.qry, 0, 1);
-            __builtin_prefetch(J.qry + 64, 0, 1);
-        }
-        /* ---- DP ---- */
+        };
         int omax = INT_MIN, ominq = INT_MAX, omaskq = INT_MIN;
         for (int l = 0; l < nl; l++) {
             const int o = oe[l];
@@ -1365,15 +1661,90 @@ void RescueBandBatch::run_jobs(bool pass1)
             ominq = std::min(ominq, o - L[l]->quanta + 1);
             omaskq = std::max(omaskq, o - L[l]->quanta + 1);
         }
-        for (int l = 0; l < RB_L; l++) w.target[l] = pass1 && l < nl ? (uint8_t)L[l]->target : 0;
         const int kern = rb_kernel();
-        const long computed = form == RB_SC_DFLT ? rb_kernel_run<RB_SC_DFLT>(kern, w, W, NR, omax, ominq, omaskq, pass1)
-                                                 : rb_kernel_run_general(form, kern, w, W, NR, omax, ominq, omaskq, pass1);
-        if (st) stats_.cells_pad += (uint64_t)RB_L * computed;
-        if (st1) stats_.p1_cells_pad += (uint64_t)RB_L * computed;
+        const int NRp = (NR + RB_PAD - 1) & ~(RB_PAD - 1);
+        long computed;
+#if defined(RB_X86)
+        if (g512) {   // SoA build, DP and the row-max transpose in the AVX-512BW TU
+            rb512_group &G = *G512;
+            G.nl = nl; G.W = W; G.NR = NR; G.omax = omax; G.ominq = ominq; G.omaskq = omaskq;
+            G.early = pass1; G.asym = sc_.asym; G.rows = !pass1;
+            memcpy(G.sc.tbl, w.tbl, 16);
+            G.sc.oe_del = w.oe_del; G.sc.e_del = w.e_del; G.sc.oe_ins = w.oe_ins; G.sc.e_ins = w.e_ins;
+            G.sc.form = form;
+            for (int l = 0; l < nl; l++) {
+                const job &J = *L[l];
+                G.lane[l] = rb512_lane{J.qry, J.ref + J.r0, J.len2, J.quanta, J.nrows, oe[l],
+                                       (uint8_t)(pass1 ? J.target : 0), lane_thr(J)};
+            }
+            prefetch_next();   // the SoA build reads this group's sequences first
+            computed = rescue_band_group512(s512_);
+        } else
+#endif
+        {
+            /* ---- SoA build ---- */
+            const int C = W - 1, P = NR + W - 1;
+            const int Pp = (P + RB_PAD - 1) & ~(RB_PAD - 1);
+            const int stride = std::max(Pp, NRp);
+            rb_work::fit(w.A, (size_t)Pp * RB_L); rb_work::fit(w.QL, (size_t)Pp * RB_L);
+            rb_work::fit(w.REF, (size_t)NRp * RB_L); rb_work::fit(w.H, (size_t)W * RB_RING * RB_L);
+            rb_work::fit(w.E, (size_t)(W + 2) * RB_L); rb_work::fit(w.R, (size_t)NRp * RB_L);
+            rb_work::fit(w.SNAP, (size_t)W * RB_L); rb_work::fit(w.ST, (size_t)stride * RB_L);
+            uint8_t *ST = w.ST.data();
+            for (int l = 0; l < RB_L; l++) {
+                uint8_t *row = ST + (size_t)l * stride;
+                memset(row, 0xC0, Pp);
+                if (l >= nl) continue;
+                const job &J = *L[l];
+                const int pq0 = C - oe[l];   // p where j = 0
+                const int a = std::max(0, pq0), b = std::min(P, pq0 + J.len2);
+                const uint8_t *q = J.qry - pq0;
+                for (int p = a; p < b; p++) { const uint8_t c = q[p]; row[p] = c < 4 ? c : 8; }
+                const int c0 = std::max(0, pq0 + J.len2), c1 = std::min(P, pq0 + J.quanta);
+                if (c1 > c0) memset(row + c0, RB_QPAD, c1 - c0);
+            }
+            rb_transpose_to(ST, stride, P, w.A.data());
+            rb_build_ql(w.A.data(), w.QL.data(), P);
+            for (int l = 0; l < RB_L; l++) {
+                uint8_t *row = ST + (size_t)l * stride;
+                int rows = 0;
+                if (l < nl) {
+                    const job &J = *L[l];
+                    rows = J.nrows;
+                    const uint8_t *src = J.ref + J.r0;
+                    /* Asymmetric (--meth) table: REF holds r << 2, so the kernels' q ^ REF indexes it
+                     * (rb_scoring::asym); no N can reach here. */
+                    if (sc_.asym) for (int r = 0; r < rows; r++) row[r] = (uint8_t)(src[r] << 2);
+                    else for (int r = 0; r < rows; r++) row[r] = src[r] < 4 ? src[r] : 4;
+                }
+                if (NRp > rows) memset(row + rows, 0x80, NRp - rows);
+            }
+            rb_transpose_to(ST, stride, NR, w.REF.data());
+            prefetch_next();
+            /* ---- DP ---- */
+            for (int l = 0; l < RB_L; l++) {
+                w.target[l] = pass1 && l < nl ? (uint8_t)L[l]->target : 0;
+                w.thr[l] = l < nl ? lane_thr(*L[l]) : 0;
+            }
+            computed = form == RB_SC_DFLT ? rb_kernel_run<RB_SC_DFLT>(kern, w, W, NR, omax, ominq, omaskq, pass1)
+                                          : rb_kernel_run_general(form, kern, w, W, NR, omax, ominq, omaskq, pass1);
+        }
+        if (st) stats_.cells_pad += (uint64_t)GL * computed;
+        if (st1) stats_.p1_cells_pad += (uint64_t)GL * computed;
         /* Lane l's gmax, the first row reaching it and the first column holding it there. */
         auto lane_result = [&](int l) {
             const job &J = *L[l];
+#if defined(RB_X86)
+            if (g512) {
+                const rb512_group &G = *G512;
+                lane_res x{G.gmax[l], -1, 0};
+                if (x.g > 0) {
+                    x.te = J.r0 + G.te[l];
+                    x.qe = G.te[l] - G.kq[l] + oe[l];
+                }
+                return x;
+            }
+#endif
             lane_res x{w.gmax[l], -1, 0};
             if (x.g > 0) {
                 const int rt = w.te[l];
@@ -1392,19 +1763,27 @@ void RescueBandBatch::run_jobs(bool pass1)
         /* ---- merge into the parents ---- */
         /* R back to lane-major, each lane's rows past its range zeroed, so per-lane work below is
          * contiguous vector code. */
-        const int rls = NRp + 32;
-        rb_work::fit(w.RL, (size_t)rls * RB_L);
+        int rls = NRp + 32;
+        const uint8_t *RL;
+#if defined(RB_X86)
+        if (g512) {   // rescue_band_group512 transposed them (G.rows)
+            RL = G512->RL;
+            rls = G512->rls;
+        } else
+#endif
         {
+            rb_work::fit(w.RL, (size_t)rls * RB_L);
             int nrows[RB_L];
             for (int l = 0; l < nl; l++) nrows[l] = L[l]->nrows;
             rb_rows_to_lane_major(w.R.data(), NR, nl, nrows, w.RL.data(), rls);
+            RL = w.RL.data();
         }
         for (int l = 0; l < nl; l++) {
             const job &J = *L[l];
             pstate &p = ps_[J.parent];
             const lane_res x = lane_result(l);
             const int g8 = x.g, te = x.te, qe = x.qe;
-            const uint8_t *Rl = w.RL.data() + (size_t)l * rls;
+            const uint8_t *Rl = RL + (size_t)l * rls;
             if (p.lazy) {   // no row maxima: S / te / qe by the merge rule below, score2 left pending
                 if (g8 > p.S || (g8 == p.S && g8 > 0 && (te < p.te || (te == p.te && qe < p.qe)))) {
                     p.S = g8; p.te = te; p.qe = qe;
@@ -1573,10 +1952,11 @@ bool RescueBandBatch::take_pass1(const SeqPair &sp, const kswr_t &r, bool banded
                                  const uint8_t *seqBufRef, const uint8_t *seqBufQer)
 {
 #if RB_HAVE_SIMD
-    if (rb_p1_mode() < (banded_parent ? 1 : 2)) return false;
+    if (rb_p1_mode() < (banded_parent ? 1 : 2) || !sc_ok_) return false;
     const int S = r.score, te = r.te, qe = r.qe;
-    /* 8-bit and unsaturated (kswv's 255 sentinel is S + shift >= 255), and a real end. On x86 the
-     * biased cell also needs every H + a + shift <= 255, and H <= S here. */
+    /* 8-bit and unsaturated (kswv's 255 sentinel is S + shift >= 255), and a real end. On x86
+     * S + a + shift <= 255 too: the bound of the former biased cell, kept so x86 bands exactly the
+     * jobs it did (see plan()). */
     const int sh = sc_.shift();
     if (S <= 0 || S + sh >= 255 || te < 0 || qe < 0 || sp.len2 != qe + 1) { stats_.p1_kswv++; return false; }
 #if RB_X86

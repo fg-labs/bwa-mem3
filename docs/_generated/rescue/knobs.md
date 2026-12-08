@@ -4,7 +4,7 @@
 | Variable | Default | Read in | Meaning |
 |---|---|---|---|
 | `BWA3_RESCUE_PRUNE` | `1` | `src/bwamem_pair.cpp` | exact K-mer pruning of rescue windows (aarch64 and x86 AVX2 / AVX-512BW builds; scope: rescue-pruning.md); 0 also turns the banded passes off |
-| `BWA3_RESCUE_PRUNE_MAX_HITS` | `auto` | `src/bwamem_pair.cpp` | keep the full window above this many K-mer hits; auto is 1000 on aarch64 with banding on, unless a --meth run leaves its pruned windows unbanded (EM-seq by default); else 400 |
+| `BWA3_RESCUE_PRUNE_MAX_HITS` | `auto` | `src/bwamem_pair.cpp` | keep the full window above this many K-mer hits; auto is 1000 where pruned pass-0 parents are banded (banding on, a pass-0 cost gate above 0 and, on x86, each gap type's open plus extend at most 127), unless a --meth run leaves its pruned windows unbanded (EM-seq by default); else 400 |
 | `BWA3_RESCUE_PRUNE_KMAX` | `auto` | `src/bwamem_pair.cpp` | the longest K-mer the filter may use where the scoring admits it (5 to 8); auto is 8 on aarch64 and the x86 AVX2 / AVX-512BW builds, else 5; --meth included |
 | `BWA3_RESCUE_PRUNE_REL` | `1` | `src/bwamem_pair.cpp` | --meth genomic / neutral scoring, aarch64 (x86 --meth is not pruned): 1 filter TAPS under the exact relation (EM-seq and collapsed scoring match converted copies), 0 converted copies only (TAPS not pruned), 2 or more the relation for every genomic / neutral run |
 | `BWA3_RESCUE_PRUNE_STATS` | `0` | `src/bwamem_pair.cpp`, `src/rescue_band.cpp` | 1 prints the RESCUE_PRUNE and RESCUE_BAND counters and stage times at exit (counted per thread: no shared-counter contention in an instrumented run) |
@@ -15,15 +15,17 @@
 | `BWA3_RESCUE_REPEAT` | `1` | `src/bwamem_pair.cpp` | a rescue job repeating one of the last eight filtered jobs byte for byte reads that job's result instead of being enqueued again |
 | `BWA3_RESCUE_FSCAN` | `1` | `src/kswv.cpp`, `src/rescue_band.cpp` | the 11-op kswv rescue cell in every SIMD body; 0 also selects the banded DP's original cell |
 | `BWA3_RESCUE_USQADD` | `1` | `src/kswv.cpp` | u8 kswv: one saturating add per cell instead of the biased add / subtract pair (NEON; the AVX2 and AVX-512BW FScan bodies do it in the signed H - 128 domain, at open-plus-extend sums up to 127) |
-| `BWA3_RESCUE_ROWPAIR` | `1` | `src/kswv.cpp` | NEON kswv (8- and 16-bit) and the AVX-512BW u8 kswv FScan body: sweep two target rows per pass |
+| `BWA3_RESCUE_ROWPAIR` | `1` | `src/kswv.cpp` | NEON kswv (8- and 16-bit) and the AVX2 and AVX-512BW u8 kswv FScan bodies: sweep two target rows per pass (0: one). In the AVX2 body (also the AVX-512BW tier's small calls, BWA3_RESCUE_KSWV_NARROW) unset is a per-CPU default instead: on for AMD, and on Intel only for a reference of at least 100 Mbp; a set value forces it there too (0: one row) |
 | `BWA3_RESCUE_LAZYQE` | `1` | `src/kswv.cpp` | NEON kswv two-row sweep: recover the query end after the row instead of inline |
 | `BWA3_RESCUE_SCORE2_BITS` | `1` | `src/kswv.cpp` | u8 kswv score2/te2 scan: visit only each lane's rows at or above minsc (0: walk every row) |
-| `BWA3_RESCUE_PADCOLS` | `1` | `src/kswv.cpp` | NEON u8 kswv: take the diagonal as is in a lane group's all-pad query columns, where the score is provably 0 (0: gather it) |
-| `BWA3_RESCUE_QE_REVSCAN` | `1` | `src/kswv.cpp` | NEON kswv (8- and 16-bit): rescan a query-end block last to first (0: first to last with a found mask) |
-| `BWA3_RESCUE_BAND` | `1` | `src/rescue_band.cpp` | run rescue jobs as diagonal bands (NEON or AVX2 kernel) |
-| `BWA3_RESCUE_BAND_COST` | `auto` | `src/rescue_band.cpp` | band a pass-0 parent iff its band cells cost less than this % of the hull's; auto is 0 (no pass-0 banding) where kswv runs at the AVX-512BW tier, whose 64-lane hull undercuts the 32-lane band kernel, 100 on aarch64 (NEON), else 85 |
+| `BWA3_RESCUE_PADCOLS` | `1` | `src/kswv.cpp` | u8 kswv (the NEON body and the AVX2 and AVX-512BW signed-domain FScan bodies): take the diagonal as is in a lane group's all-pad query columns, where the score is provably 0 (0: gather it) |
+| `BWA3_RESCUE_QE_REVSCAN` | `1` | `src/kswv.cpp` | kswv lazy query-end rescan (NEON 8- and 16-bit, AVX-512BW u8, AVX2 8- and 16-bit): rescan a query-end block last to first (0: first to last with a found mask) |
+| `BWA3_RESCUE_KSWV_NARROW` | `1` | `src/simd_dispatch.cpp` | at the AVX-512BW tier, run a kswv call of at most 32 8-bit (16 16-bit) pairs on the AVX2 kernel (KswvSmallNarrow; 0: every call on the AVX-512BW kernel; 16-bit calls mixing stop targets, or past the int16 gap bound, always run on the AVX-512BW one) |
+| `BWA3_RESCUE_BAND` | `1` | `src/rescue_band.cpp` | run rescue jobs as diagonal bands (NEON, AVX2 or 64-lane AVX-512BW kernel) |
+| `BWA3_RESCUE_BAND_COST` | `auto` | `src/rescue_band.cpp` | band a pass-0 parent iff its band cells cost less than this % of the hull's; auto is 100 on aarch64 (NEON), else 60 |
 | `BWA3_RESCUE_BAND_R2` | `1` | `src/rescue_band.cpp` | run round 2 banded (0: kswv on the hull) |
 | `BWA3_RESCUE_BAND_TIGHT` | `8` | `src/rescue_band.cpp` | threshold offset of the tight top band (0: off) |
+| `BWA3_RESCUE_BAND_SINGLE` | `1` | `src/rescue_band.cpp` | aarch64: run a declined hull or an N-free FULL window as one band on the band kernel (0: kswv) |
 | `BWA3_RESCUE_LAZY` | `1` | `src/bwamem_pair.cpp` | lazy score2: band at the ungapped floor, score2 where emit reads it (0: off) |
 | `BWA3_RESCUE_LAZY_INLINE` | `1` | `src/bwamem_pair.cpp` | lazy score2: compute a pending score2 where emit first reads it (0: snapshot the pair and redo it at the end of the chunk) |
 | `BWA3_RESCUE_LAZY_SCALAR` | `8` | `src/bwamem_pair.cpp` | lazy score2, redo path: a flush of fewer pending jobs than this scores each with the scalar kernel instead of one kswv lane group (0: always kswv) |
@@ -31,6 +33,7 @@
 | `BWA3_RESCUE_BAND_P1_COST` | `130` | `src/rescue_band.cpp` | band a pass-1 job iff its per-row cells cost less than this % of kswv's |
 | `BWA3_RESCUE_BAND_KERNEL` | `2` | `src/rescue_band.cpp` | banded-DP kernel while BWA3_RESCUE_FSCAN is on: 0 original cell, 1 fused cell, 2 fused cell on two rows per step |
 | `BWA3_RESCUE_BAND_SHIFT` | `1` | `src/rescue_band.cpp` | shift each lane's band so a lane group's query offsets align |
+| `BWA3_RESCUE_BAND_512` | `auto` | `src/rescue_band.cpp` | at the AVX-512BW tier, run a band group of 64 lanes iff 100 x its cells <= this x the two 32-lane groups' (0: always 32); auto 82, or 0 on Zen 4 (AMD family 0x19) |
 | `BWA3_RESCUE_BAND_P1_EXACT` | `1` | `src/rescue_band.cpp` | group pass-1 band lanes by exact band width (0: by width class, as pass 0) |
 | `BWA3_RESCUE_BAND_METH` | `1` | `src/bwamem_pair.cpp` | --meth banding (both passes, the group's matrix): 1 except on top of converted-copy pruning (EM-seq), 0 never, 2 or more always |
 | `BWA3_RESCUE_ROUND_JOBS` | `256` | `src/bwamem.cpp` | a paired-end SAM item's mate rescue runs in rounds of whole blocks; a round closes once it holds this many jobs (0: one round per item) |
