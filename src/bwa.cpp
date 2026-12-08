@@ -1106,6 +1106,33 @@ static int count_SQ(const char *lines)
 #include "khash.h"
 KHASH_MAP_INIT_STR(sqname, int)
 
+/* The names of the ALT contigs of `bns`, each mapped to its contig index, or
+ * NULL if an allocation fails (a partly built set is destroyed first). Keys are
+ * borrowed from bns->anns, so kh_destroy must not free them -- same ownership
+ * as the .alt parser in bntseq.cpp. Each caller reports a NULL its own way. */
+static khash_t(sqname) *alt_name_set(const bntseq_t *bns)
+{
+    khash_t(sqname) *alt = kh_init(sqname);
+    if (alt == NULL) return NULL;
+    for (int i = 0; i < bns->n_seqs; ++i) {
+        if (!bns->anns[i].is_alt) continue;
+        int absent;
+        khiter_t k = kh_put(sqname, alt, bns->anns[i].name, &absent);
+        if (absent < 0) { kh_destroy(sqname, alt); return NULL; } /* k is not a writable slot */
+        kh_val(alt, k) = i;
+    }
+    return alt;
+}
+
+/* bwa_warn_sidecar_missing_AH ran out of memory and skipped its check. Gated on
+ * bwa_verbose >= 2 like the file's other [W::] warnings. */
+static void warn_sidecar_AH_oom(void)
+{
+    if (bwa_verbose >= 2)
+        fprintf(stderr, "[W::bwa_warn_sidecar_missing_AH] out of memory checking the sidecar "
+                "for ALT/AH; check skipped.\n");
+}
+
 /* Scan one @SQ record for its SN value and whether it carries an AH tag.
  * `line`/`line_len` delimit the record (no trailing newline). On a match sets
  * *sn/*sn_len to the SN value (pointing into `line`) and *has_ah, and returns
@@ -1153,16 +1180,16 @@ void bwa_warn_sidecar_missing_AH(const bntseq_t *bns, const char *idx_hdr_lines,
      * block per contig: on hg38 (~3.4k records, ~800 ALT contigs, most of them
      * at the end of the file) that measured ~500x more work, and it was paid
      * even when every record already carries AH and nothing is reported.
-     * Keys are borrowed from bns->anns, so kh_destroy must not free them --
-     * same ownership as the .alt parser in bntseq.cpp. */
-    khash_t(sqname) *alt = kh_init(sqname);
-    for (int i = 0; i < bns->n_seqs; ++i) {
-        if (!bns->anns[i].is_alt) continue;
-        int absent;
-        khiter_t k = kh_put(sqname, alt, bns->anns[i].name, &absent);
-        if (absent < 0) continue;        /* kh_resize failed: skip, don't write past vals */
-        kh_val(alt, k) = i;              /* recover the stable name below */
-    }
+     * The set maps each name to its contig index, to recover the stable name
+     * below.
+     *
+     * Out of memory, here or in the name buffer below, skips the check and
+     * says so: this function only produces a diagnostic, so failing the run
+     * over it would be worse than losing it. A set missing the one contig
+     * whose insert failed would instead keep checking and could miss the
+     * warning it exists to give, without saying so. */
+    khash_t(sqname) *alt = alt_name_set(bns);
+    if (alt == NULL) { warn_sidecar_AH_oom(); return; }
     if (kh_size(alt) == 0) { kh_destroy(sqname, alt); return; }
 
     /* Counts only ALT contigs that the sidecar actually HAS an @SQ for. An ALT
@@ -1188,12 +1215,7 @@ void bwa_warn_sidecar_missing_AH(const bntseq_t *bns, const char *idx_hdr_lines,
             if (sn_len + 1 > name_cap) {
                 char *tmp = (char *)realloc(name, sn_len + 1);
                 if (tmp == NULL) {
-                    /* Degrade rather than abort: this function only produces a
-                     * diagnostic, so failing the run over it would be worse than
-                     * losing it. Say that it was lost. */
-                    if (bwa_verbose >= 2)
-                        fprintf(stderr, "[W::%s] out of memory checking the "
-                                "sidecar for ALT/AH; check skipped.\n", __func__);
+                    warn_sidecar_AH_oom();
                     free(name);
                     kh_destroy(sqname, alt);
                     return;
@@ -1283,15 +1305,8 @@ static char *drop_alt_SQ(const char *lines, const bntseq_t *bns, int *n_dropped,
                          int *failed)
 {
     if (lines == NULL) return NULL;
-    khash_t(sqname) *alt = kh_init(sqname);
+    khash_t(sqname) *alt = alt_name_set(bns);
     if (alt == NULL) { *failed = 1; return NULL; }
-    for (int i = 0; i < bns->n_seqs; ++i) {
-        if (!bns->anns[i].is_alt) continue;
-        int absent;
-        khiter_t k = kh_put(sqname, alt, bns->anns[i].name, &absent);
-        if (absent < 0) { kh_destroy(sqname, alt); *failed = 1; return NULL; }
-        kh_val(alt, k) = i;
-    }
     kstring_t out = {0, 0, NULL};
     kstring_t key = {0, 0, NULL};
     const char *p = lines;

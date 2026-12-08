@@ -1297,6 +1297,19 @@ jobs:
           fi
           ./cli_arg_safety_test
 
+      - name: Sidecar warning and primary-only header allocation failures
+        # The test includes the real header implementation with TU-local hooks;
+        # no process allocator interposition or index fixture is needed.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          arch="${MATRIX_ARCH_FLAG:-$MATRIX_BASELINE_ARCH}"
+          make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" sidecar_oom_test \
+            arch="$arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          ./sidecar_oom_test
+
       - name: -H header ingestion (seekable, non-seekable pipe, oversize)
         # bwa_insert_header_file: covers the batched @-line assembly, the
         # non-seekable-stream path (a pipe, where the old fseek/ftell sizing
@@ -3041,6 +3054,15 @@ jobs:
       - name: Run integration tests
         run: ./test/bwa_mem3_tests_integration
 
+      - name: Run sidecar warning success and allocation-failure tests
+        # Run the index regression directly against the instrumented executable,
+        # not its rebuilding wrapper. The standalone test's inclusion of bwa.cpp
+        # attributes its allocation-failure counters to production src/bwa.cpp.
+        run: |
+          bash test/index_alt_sidecar_warn_test.sh ./bwa-mem3
+          make sidecar_oom_test arch=avx2 CXX=g++ USE_MIMALLOC=0 COVERAGE=1
+          ./sidecar_oom_test
+
       - name: Run the shm pack round-trip test
         # bwa_shm_pack_into's densify path (`shm -u`) and its allocation-failure
         # unwinding are reached only from this standalone test, which packs the
@@ -3463,7 +3485,7 @@ jobs:
             bseq_read_truncated_gzip_test fr_fastq_diff_test x86_soa_pack_test \
             kopen_pipe_status_test cli_arg_safety_test pwrite_all_status_test index_load_timing_test \
             bandedswa_negative_h0_test kt_for_pool_test bam_rec_scratch_test detect_sa_compx_test \
-            nst_nt4_decode_test srtgg_grow_multi_test meth_restore_order_test \
+            nst_nt4_decode_test srtgg_grow_multi_test meth_restore_order_test sidecar_oom_test \
             rescue-prune-eq rescue-band-harness rescue-band-kernel-eq \
             arch="$row_arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
           make -C test header_insert_test CXX="$CXX"
