@@ -3367,6 +3367,14 @@ jobs:
           BWA_MEM3_METH_PREFORMAT=1 BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/meth_alt_project.sh
 
+      - name: Run the argument range validation regression
+        # mem's option parsing and its effective-scoring checks in src/fastmap.cpp run
+        # only inside `bwa-mem3 mem`, and the regressions above pass few options. This
+        # one rejects each out-of-range value with its ERROR: message and accepts the
+        # bounds, with the instrumented binary, so main_mem's parse and reject paths
+        # land in fastmap.cpp's .gcda file.
+        run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/arg_range_validation.sh
+
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a
         # single Cobertura XML that Codecov can consume directly. Report

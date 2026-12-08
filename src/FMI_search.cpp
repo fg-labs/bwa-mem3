@@ -4032,8 +4032,9 @@ struct FMI_search::BwtSeedSlot {
 // step whose length n - m + 1 is at least minSeedLen, and its last possible
 // step ends at the read's last base, so a walk starting at
 // x >= readlength - minSeedLen + 1 never emits, nor does any walk after it.
-// minSeedLen <= 1 (-k 0 or below) keeps the read end as the bound, so no walk
-// starts past the read. Shared by the scalar and lockstep drivers.
+// minSeedLen <= 1 keeps the read end as the bound, so no walk starts past the
+// read. -k is parsed to 1..65535, so from the CLI only -k 1 takes that branch;
+// a library caller can still pass 0 or below. Shared by the scalar and lockstep drivers.
 static inline int32_t bwtseed_x_end(int32_t readlength, int32_t minSeedLen)
 {
     return minSeedLen > 1 ? readlength - minSeedLen + 1 : readlength;
