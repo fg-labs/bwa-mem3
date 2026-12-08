@@ -1,0 +1,112 @@
+name: rolling-glibc
+
+# Weekly canary against the newest glibc and libstdc++. The ci.yml rows run on
+# Ubuntu LTS runners, whose glibc trails upstream by a year or more, so a
+# start-up break that only a new glibc triggers reaches users first (issue #781:
+# glibc 2.44 crashed every invocation before main(); see
+# test/mimalloc_free_before_init_test.c). Arch Linux ships each glibc release
+# within weeks, so building and running bwa-mem3 there each week surfaces the
+# next such break before a distro does.
+#
+# Not run on push or on ordinary pull requests: a failure here usually means the
+# rolling image moved, not that the change under review broke something, and it
+# must not block a merge. A scheduled or manual failure opens (or comments on)
+# the "rolling-glibc canary failed" issue. Run it by hand (workflow_dispatch) to
+# check a fix; that trigger only works once this file is on the default branch.
+on:
+  schedule:
+    # Mondays 06:17 UTC, off the top of the hour when scheduled runs pile up.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  # TEMPORARY: remove before merge. Runs the canary once on the PR that adds
+  # this file, since neither trigger above can run before it is on main.
+  pull_request:
+    paths:
+      - .github/workflows/rolling-glibc.yml
+
+# actions/checkout is the only consumer of the token in the build job; the
+# report job widens it to issues: write for itself only.
+permissions:
+  contents: read
+
+jobs:
+  arch-latest:
+    name: build + smoke (archlinux:latest)
+    runs-on: ubuntu-latest
+    # Deliberately unpinned: the point of the job is the newest glibc and
+    # toolchain, so a digest pin would defeat it.
+    container: archlinux:latest # zizmor: ignore[unpinned-images]
+    # A cold build with full LTO is about 10 minutes on a 4-vCPU runner.
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # git must be in the image before checkout, or actions/checkout falls back
+      # to the REST API tarball, which has no submodules. clang (Arch's current
+      # release, above the Makefile's clang-19 floor), lld for the LTO link,
+      # openmp for libsais, autoconf/automake (base-devel) for htslib, cmake
+      # for mimalloc and zlib-ng. htslib is configured without bz2, lzma and
+      # curl, so those libraries are not needed.
+      - name: Install toolchain
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git clang lld openmp cmake zlib libdeflate
+          ldd --version
+          clang --version
+
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Build
+        run: |
+          # The container runs as root over a workspace the runner created;
+          # without this, `git describe` refuses the repository and the version
+          # line falls back.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          make -j"$(nproc)" CC=clang CXX=clang++ USE_MIMALLOC=1
+
+      - name: bwa-mem3 version
+        # The canary is only meaningful with the static override linked in and
+        # active, which the script checks.
+        run: |
+          ./bwa-mem3 version
+          test/mimalloc_loaded_test.sh ./bwa-mem3
+
+      # The end-to-end script's checks are only as good as the shared
+      # comparison helpers; prove they still reject wrong output first.
+      - name: mem CLI helpers still fail on bad input
+        run: bash test/regression/mem_cli_selftest.sh
+
+      - name: index + mem end-to-end
+        run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/mem_cli_basics.sh
+
+  report-failure:
+    name: open or update the canary issue
+    needs: arch-latest
+    # Not on the (temporary) pull_request trigger: a PR run reports on the PR.
+    if: failure() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open or comment on the "rolling-glibc canary failed" issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="rolling-glibc canary failed"
+          body="The weekly rolling-glibc canary (archlinux:latest) failed: $RUN_URL"
+          # The search is fuzzy, so keep only an exact title match.
+          number="$(gh issue list --state open --search "\"$title\" in:title" \
+            --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

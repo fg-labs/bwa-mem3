@@ -38,7 +38,7 @@ make -C test -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 ./test/bwa_mem3_tests_unit --success
 ```
 
-The `make test` target is a convenience shortcut that builds and runs the unit and integration binaries plus the two legacy standalone regression tests (`kswv_nrow_zero_test` and `shm_section_find_test`):
+The `make test` target is a convenience shortcut that builds and runs the unit and integration binaries, the standalone regression tests (see [Standalone regression tests](#standalone-regression-tests)) and a set of regression scripts:
 
 ```bash
 make test
@@ -122,10 +122,11 @@ JUnit artifacts are uploaded per CI matrix row (artifacts `unit-results-<row>` a
 
 ## Standalone regression tests
 
-Three standalone regression tests live outside the doctest harness because they predated it. The two binaries are built and run by `make test`; the third is script-driven:
+Some regression tests live outside the doctest harness, as standalone binaries. Most are built and run by `make test`; a few are script-driven. Among them:
 
 - `kswv_nrow_zero_test` — binary; exercises the all-len1==0 batch path in every SIMD kswv variant. Catches the nrow==0 rowMax store overrun from issue #38 / upstream bwa-mem2 PR #289.
 - `shm_section_find_test` — binary; exercises the shared-memory index section-find logic.
+- `mimalloc_free_before_init_test` — binary; calls `free(NULL)` from the executable's `.preinit_array`, before mimalloc is initialised, and fails if the static mimalloc override crashes there (issue #781). Linux with `USE_MIMALLOC=1` only; other builds print SKIP.
 - `shm_pack_round_trip_test` — script-driven, invoked via `test/shm_pack_round_trip_test.sh`, which builds the phiX index first.
 
 Additional integration shell scripts in `test/`:
@@ -140,6 +141,8 @@ Additional integration shell scripts in `test/`:
 | `proc_freq_calibration_test.sh` | startup does not sleep to calibrate `proc_freq`; `mem` reports a tick rate inside a generous MHz band, and at `-v 4` that it came from CNTFRQ_EL0 (aarch64) or the run window rather than a sleep; `index` prints a finite "Total time taken" no longer than the wall time measured around it (the branches of `proc_freq_resolve()` are unit-tested in `test/unit/test_proc_freq.cpp`) |
 | `bam_compress_warn_test.sh` | the `--bam=N` single-writer-thread warning fires once, for the resolved level only |
 | `libsais_*.sh` | libsais index correctness vs. BWA / determinism |
+
+The weekly `rolling-glibc` workflow builds bwa-mem3 in an `archlinux:latest` container, which tracks new glibc releases far sooner than the CI runners, and runs `mimalloc_loaded_test.sh`, the helper self-test `test/regression/mem_cli_selftest.sh` and `test/regression/mem_cli_basics.sh` there. A failure opens an issue titled "rolling-glibc canary failed", or comments on it if it is already open.
 
 ## Benchmark harness (`bench/`)
 

@@ -125,16 +125,28 @@ thresholds for A/B testing.
 
 ## Vendored mimalloc allocator (PR #19)
 
-bwa-mem3 vendors [mimalloc v3.3.0](https://github.com/microsoft/mimalloc) as a
+bwa-mem3 vendors [mimalloc v3.4.5](https://github.com/microsoft/mimalloc) as a
 pinned submodule at `ext/mimalloc` and links it into every binary by default
 (`USE_MIMALLOC=1`). On Linux, static linkage uses `--whole-archive`; on macOS,
 dyld-interposed shared linkage is used.
+
+Keep the pin at v3.4.4 or later: earlier v3 releases segfault at startup on
+glibc 2.44 and newer, which calls `free(NULL)` before mimalloc has initialised
+(issue #781).
 
 Measured on AWS c7g.4xlarge (Graviton3, 16 threads, 29M 150 bp paired-end
 exome-capture reads vs hg38, page cache dropped between iterations):
 **−24.5% wall-clock time** (528.6 s → 424.7 s) compared to the same build
 with `USE_MIMALLOC=0`. No user-visible interface change; no runtime
-configuration required.
+configuration required. That comparison predates the v3.4.5 pin (it was made
+with an earlier mimalloc). The v3.3.0 → v3.4.5 bump (issue #781) was measured
+separately: on a 5M-read WGS slice (HG00096) vs hg38 at `-t 16`, built with
+clang 19.1.7, on AWS c6a (AVX2), c7i (AVX-512BW) and c8g (Graviton4, NEON),
+the SAM output is byte-identical apart from the `@PG` header line (the
+comparison covers every alignment record and the other header lines) and wall
+and CPU time are unchanged (within ±0.15%) on all three; peak RSS is +0.4–0.6%
+on AVX2, −0.4–0.7% on AVX-512BW and flat on NEON, and bare process start-up is
+about 40–80 µs (1–2%) slower on every tier.
 
 `USE_MIMALLOC=0` is a supported best-effort opt-out and is CI-gated on Linux
 x86. `bwa-mem3 version` prints the mimalloc version string when it is active.

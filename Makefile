@@ -1570,6 +1570,15 @@ kvec_alloc_fail_test: test/kvec_alloc_fail_test.c src/kvec.h
 # accessors the test never calls.
 klib_alloc_fail_test: test/klib_alloc_fail_test.c src/kbtree.h src/kseq.h src/ksort.h
 	$(CC) -O2 -Wall -Wextra -Wno-unused-function -Isrc test/klib_alloc_fail_test.c -o $@
+# mimalloc_free_before_init_test -- issue #781; see the test's header. It has a
+# body only on Linux with USE_MIMALLOC=1 (the static override and ELF's
+# .preinit_array); any other build compiles a stub that prints SKIP, so it is
+# safe to build and run everywhere. $(FLAGS_STAMP) is a prerequisite because
+# USE_MIMALLOC selects the body: it changes CPPFLAGS (-DUSE_MIMALLOC=1), so
+# switching it rewrites the stamp and rebuilds this test, instead of keeping a
+# stub under USE_MIMALLOC=1 or the real test under USE_MIMALLOC=0.
+mimalloc_free_before_init_test: test/mimalloc_free_before_init_test.c $(FLAGS_STAMP) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB))
+	$(CC) -O2 -Wall -Wextra $(if $(filter 1,$(USE_MIMALLOC)),-DUSE_MIMALLOC=1 -I$(MIMALLOC_SRC)/include) test/mimalloc_free_before_init_test.c $(MIMALLOC_LDFLAGS) -lpthread -o $@
 
 test/shm_pack_round_trip_test.o: test/shm_pack_round_trip_test.cpp
 
@@ -1587,7 +1596,7 @@ test/shm_pack_round_trip_test.o: test/shm_pack_round_trip_test.cpp
 # Note: depends on `bwa-mem3` so version_banner.sh has a binary to grep —
 # previously `test:` only built the test harness binaries, not the main
 # executable.
-test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib_alloc_fail_test bwa-mem3
+test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test bwa-mem3
 	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_unit
 	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_integration
 	BWA3_COMPACT_OCC=1 ./test/bwa_mem3_tests_unit
@@ -1598,6 +1607,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	for t in $(STANDALONE_TESTS_IN_TEST_TARGET); do echo "./$$t"; env -u BWA3_COMPACT_OCC ./$$t || exit 1; done
 	./kvec_alloc_fail_test
 	./klib_alloc_fail_test
+	./mimalloc_free_before_init_test
 	BWA_MEM3=./bwa-mem3 ./test/regression/version_banner.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/meth_index_output.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_budget_preflight.sh
@@ -1863,15 +1873,34 @@ $(LIBSAIS_DIR)/src/%.o: $(LIBSAIS_DIR)/src/%.c
 	fi
 	$(CC) -c $(CPPFLAGS) $(CFLAGS) $(LTO_CFLAGS) $(ASAN_FLAGS) $(LIBSAIS_CFLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(DEPFLAGS) $< -o $@
 
-# Build mimalloc via its own CMake system. Shells out to cmake once and
-# caches the build tree under ext/mimalloc/build. This rule always builds
-# when invoked; USE_MIMALLOC=0 consumers simply don't depend on it.
-$(MIMALLOC_LIB):
+# Records which mimalloc source the cached build tree was made from: the
+# checked-out submodule commit (or, with no git metadata, e.g. a source tarball,
+# the MI_MALLOC_VERSION line of its header) plus the CMake flags. Rewritten only
+# when that changes, the same write-only-if-changed trick as $(FLAGS_STAMP), so
+# bumping the submodule (`git submodule update`) rebuilds the library instead of
+# relinking the old one. With the submodule not checked out it writes nothing,
+# and the rule below prints the submodule hint.
+MIMALLOC_STAMP = $(MIMALLOC_BUILD)/.bwa-mem3-source
+$(MIMALLOC_STAMP): FORCE
+	@if [ -f $(MIMALLOC_SRC)/CMakeLists.txt ]; then \
+		mkdir -p $(MIMALLOC_BUILD); \
+		if [ -e $(MIMALLOC_SRC)/.git ]; then src=$$(git -C $(MIMALLOC_SRC) rev-parse HEAD); \
+		else src=$$(grep '^#define MI_MALLOC_VERSION ' $(MIMALLOC_SRC)/include/mimalloc.h); fi; \
+		printf '%s\n' "$$src" '$(strip $(MIMALLOC_CMAKE_FLAGS))' > $@.tmp; \
+		if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi; \
+	fi
+
+# Build mimalloc via its own CMake system and cache the build tree under
+# ext/mimalloc/build. Runs when the library is missing or $(MIMALLOC_STAMP)
+# changed; it then starts from an empty build tree (keeping only the stamp), so
+# a CMake cache from another mimalloc version is never reused. USE_MIMALLOC=0
+# consumers simply don't depend on it.
+$(MIMALLOC_LIB): $(MIMALLOC_STAMP)
 	@if [ ! -f $(MIMALLOC_SRC)/CMakeLists.txt ]; then \
 		echo "ERROR: $(MIMALLOC_SRC) is empty. Run: git submodule update --init --recursive"; \
 		exit 1; \
 	fi
-	mkdir -p $(MIMALLOC_BUILD)
+	find $(MIMALLOC_BUILD) -mindepth 1 -maxdepth 1 ! -name $(notdir $(MIMALLOC_STAMP)) -exec rm -rf {} +
 	cd $(MIMALLOC_BUILD) && cmake $(MIMALLOC_CMAKE_FLAGS) .. && $(MAKE)
 
 # Build zlib-ng via its own CMake system, mirroring the mimalloc rule above.
@@ -1888,7 +1917,7 @@ $(ZLIBNG_LIB):
 	cd $(ZLIBNG_BUILD) && cmake $(ZLIBNG_CMAKE_FLAGS) .. && $(MAKE)
 
 clean: pgo-clean profile-clean lto-clean
-	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
+	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
 	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test
 	rm -f $(LIBSAIS_OBJS) $(LIBSAIS_OBJS:.o=.d)
 	rm -f src/*.gcno src/*.gcda
