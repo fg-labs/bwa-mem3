@@ -1,4 +1,5 @@
-/* fr_fastq: a single-copy FASTQ/FASTA parser over a fast_reader byte source.
+/* fr_fastq: a single-copy FASTQ/FASTA parser over a fast_reader byte source,
+ * or over a caller-supplied byte source (fr_fastq_init_src).
  *
  * Replaces the kseq layer on the read hot path. kseq copies every field twice
  * (codec buffer -> kstring_t, then kstring_t -> bseq1_t); this parser slices
@@ -23,6 +24,7 @@
 #define FR_FASTQ_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "fast_reader.h"
 
@@ -48,7 +50,75 @@ typedef struct {
  * outlive the parser and is NOT closed by fr_fastq_destroy. Aborts on OOM. */
 fr_fastq_t *fr_fastq_init(fast_reader_t *fr);
 
-/* Free the parser's buffers. `p` may be NULL. Does not close the fast_reader. */
+/* Return value of an fr_src_read_f: the bytes returned so far end at a record
+ * boundary that closes a segment, and more input may follow. */
+#define FR_SRC_BREAK (-3)
+
+/* A caller-supplied byte source, read like gzread: fill buf with up to len
+ * bytes (len > 0) of decompressed text. Returns
+ *   > 0           the number of bytes written to buf (at most len);
+ *   0             the end of all input (the parser does not call the source
+ *                 again);
+ *   -1            an error (fr_fastq_next then returns -2), as is any other
+ *                 negative value or a count greater than len (the latter is
+ *                 also reported on stderr, as a bug in the source); after an
+ *                 error the parser does not call the source again;
+ *   FR_SRC_BREAK  the bytes returned so far end a segment. The parser treats
+ *                 this as end of input for the record in hand: it returns every
+ *                 record left in its buffer, finishing the last one as it
+ *                 would at end of input, before it calls the source again. So
+ *                 a record at the end of a segment is never held back waiting
+ *                 for bytes of the next segment, and every record a segment
+ *                 holds is returned before the source is asked for more.
+ * The parser calls the source again, before it parses, until the space it
+ * asked for is full or the source returns anything but a byte count (as a
+ * file is read), so a source that returns a few bytes a call is not rescanned
+ * after each. A source that blocks for its next bytes therefore holds back
+ * the records it has already served until it returns; where they must come
+ * back first, end the segment there (a record end) with FR_SRC_BREAK.
+ * The source must eventually return 0 or an error: a source that returns
+ * FR_SRC_BREAK forever keeps fr_fastq_next calling it. Breaks may come in a
+ * row (empty segments), and one may come before the first byte.
+ *
+ * Segments must be cut at record ends (fr_fastq_tell offsets), so that each
+ * one parses alone to the records it holds in the whole input. The parser
+ * checks the start of every segment that follows a break: its bytes before the
+ * first header may only be blank lines ('\n', '\r'), and anything else makes
+ * fr_fastq_next return -2. That catches a break inside a record: the bytes
+ * after it would otherwise be skipped as junk before a header (dropping the
+ * rest of the record, or turning a quality line holding '@' into a record),
+ * while the record before it is returned cut short (a FASTQ record cut before
+ * its '+' line comes back with no quality; one cut after it gives -2). Two
+ * consequences:
+ *   - input with other bytes between records (which kseq skips) cannot be
+ *     cut just before them: such a segment fails the check;
+ *   - the first segment is checked only if a break comes before it, so a
+ *     source whose first segment is not the start of the input should return
+ *     FR_SRC_BREAK before its first byte (the start of the input may hold
+ *     junk before the first header, and must not follow a break).
+ * A break inside a header line just before a '@' or '>' byte of the name or
+ * comment is not caught: the bytes after it start with what looks like a
+ * header. Called on the thread that calls fr_fastq_next. */
+typedef int (*fr_src_read_f)(void *ctx, void *buf, int len);
+
+/* Bind a parser to a caller-supplied byte source instead of a fast_reader.
+ * `read_fn` must be non-NULL (aborts with a message otherwise); `ctx` is passed to every call
+ * of `read_fn` and is borrowed. Parsing is the same as for fr_fastq_init: the
+ * parser does not see where its bytes come from, except at an FR_SRC_BREAK.
+ * Aborts on OOM. */
+fr_fastq_t *fr_fastq_init_src(fr_src_read_f read_fn, void *ctx);
+
+/* Decompressed bytes of input consumed by the records returned so far: right
+ * after a call of fr_fastq_next that returned 1, the offset of the byte that
+ * follows that record in the input (for a FASTQ record, the byte after its last
+ * quality line's newline; for a FASTA record, the first byte of the next
+ * header). 0 before the first record. After a call that returned 0 it is the
+ * length of the input. For a source with breaks, offsets count the bytes of
+ * every segment in the order they were served. */
+uint64_t fr_fastq_tell(const fr_fastq_t *p);
+
+/* Free the parser's buffers. `p` may be NULL. Does not close the fast_reader,
+ * or release the source context, it was bound to. */
 void fr_fastq_destroy(fr_fastq_t *p);
 
 /* Parse the next record into *rec.
@@ -56,11 +126,22 @@ void fr_fastq_destroy(fr_fastq_t *p);
  *   returns 0  -> clean end of input
  *   returns -2 -> either a malformed record (matches kseq_read's -2: a '+' line
  *                 with no quality, or a quality string whose length never reaches
- *                 the sequence length) OR an upstream decode/read failure from the
- *                 underlying fast_reader. The caller cannot distinguish the two and
- *                 stops the batch in both cases, as the kseq path did via
- *                 `kseq_read(...) >= 0`. */
+ *                 the sequence length) OR an upstream read failure: a decode/read
+ *                 error of the underlying fast_reader, or, for a caller-supplied
+ *                 source, an error or out-of-contract count from the source or a
+ *                 segment that does not start at a record (see fr_src_read_f).
+ *                 The caller cannot distinguish them and stops the batch in every
+ *                 case, as the kseq path did via `kseq_read(...) >= 0`. The handle
+ *                 must not be read again after a -2 (one bound to a source
+ *                 returns -2 again without calling the source). */
 int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec);
+
+#ifdef FR_TEST_SCAN_COUNTS
+/* Compiled only into standalone tests (-DFR_TEST_SCAN_COUNTS); the aligner's
+ * build has none of these. The number of buffer refills so far: each is
+ * followed by a rescan of the record in hand. */
+size_t fr_fastq_test_refills(const fr_fastq_t *p);
+#endif
 
 #ifdef __cplusplus
 }

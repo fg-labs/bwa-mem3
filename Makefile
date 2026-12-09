@@ -1490,6 +1490,12 @@ ifeq ($(ZLIBNG_USE_VENDORED),1)
 else
     FAST_READER_TEST_ZLIBNG = -lz-ng
 endif
+# These binaries compile the reader sources directly (no .d files), so the
+# headers those sources and the tests include directly are listed by hand as
+# prerequisites: a change to one rebuilds them. The headers that bwa.h pulls in
+# (bntseq.h, bwt.h, ...) are not listed; a clean build picks those up.
+FAST_READER_TEST_HDRS = src/fast_reader.h src/fr_fastq.h src/fast_reader_bseq.h src/read_arena.h \
+                        src/stage_prof.h src/utils.h src/bwa.h src/read_pack.h
 ifeq ($(UNAME_S),Darwin)
     FAST_READER_TEST_INC += -I$(LIBDEFLATE_PREFIX)/include
     FAST_READER_TEST_LIB += -L$(LIBDEFLATE_PREFIX)/lib
@@ -1500,46 +1506,60 @@ ifeq ($(UNAME_S),Darwin)
 endif
 # Keep the standalone default -O2; coverage flags apply to both compilation and
 # linking in this single driver invocation. The stamp rebuilds on mode changes.
-fast_reader_selftest: src/fast_reader.c src/fast_reader.h src/stage_prof.h test/fast_reader_selftest.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+fast_reader_selftest: src/fast_reader.c test/fast_reader_selftest.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
 	$(CC) -O2 -Wall -Wextra $(if $(COVERAGE),$(COVERAGE_FLAGS)) -DFR_TEST_SCAN_COUNTS $(FAST_READER_TEST_INC) test/fast_reader_selftest.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Differential test: fr_fastq vs kseq, byte-identical record parsing. Links only
 # zlib + zlib-ng + libdeflate (kseq.h is header-only), so it needs no bwa-mem3 build.
 # Built with $(SRC_CFLAGS), the flags the aligner's reader TUs get, so it checks
 # the parser at the shipped optimization level and ISA flags.
-fr_fastq_diff_test: src/fr_fastq.c src/fr_fastq.h src/fast_reader.c src/fast_reader.h src/stage_prof.h src/kseq.h test/fr_fastq_diff_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+fr_fastq_diff_test: src/fr_fastq.c src/fast_reader.c test/fr_fastq_diff_test.c test/fr_fastq_corpus.h test/reader_link_stubs.h test/framework/temp_path.h src/kseq.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
 	$(CC) $(CFLAGS) $(SRC_CFLAGS) $(CPPFLAGS) -Wall -Wextra $(FAST_READER_TEST_INC) test/fr_fastq_diff_test.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Read+parse microbenchmark: kseq vs fr_fastq on a real FASTQ (no index/align).
 # Usage: ./fr_fastq_bench {kseq|frfastq} reads.fq[.gz] [reps]
-fr_fastq_bench: src/fr_fastq.c src/fast_reader.c test/fr_fastq_bench.c $(FAST_READER_TEST_DEP)
+fr_fastq_bench: src/fr_fastq.c src/fast_reader.c test/fr_fastq_bench.c test/reader_link_stubs.h src/kseq.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
 	$(CC) -O2 -Wall -Wextra $(FAST_READER_TEST_INC) test/fr_fastq_bench.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
-# The three bseq_read_* tests below compile their test and the reader TUs in
-# one step, where $(DEPFLAGS) -MF would keep only the last TU's dependencies.
+# The three bseq_read_* tests below, and fr_fastq_src_test, compile their test
+# and the reader TUs in one step, where $(DEPFLAGS) -MF would keep only the last TU's dependencies.
 # Each recipe instead writes test/<target>.d first, with one -MM pass over all
 # of its sources (the `-include test/*.d` below picks it up, `clean` removes
 # it), so a change to any header they include, directly or not, rebuilds them.
 # A binary with no .d (built before this rule) is rebuilt once: BSEQ_TEST_NO_D
 # adds FORCE while test/<target>.d is missing. `clean` removes the binaries
-# with their .d.
+# with their .d. A recipe that compiles with more preprocessing flags than
+# its -I list passes them as the call's argument, so a header those flags name
+# (CPPFLAGS=-include <header>, say) is in the .d too:
+# $(call BSEQ_TEST_DEPS,<flags>).
 BSEQ_TEST_SRCS = src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c
-BSEQ_TEST_DEPS = $(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c $(BSEQ_TEST_SRCS) > test/$@.d
+BSEQ_TEST_DEPS = $(CC) -MM -MP -MT $@ $(1) $(FAST_READER_TEST_INC) test/$@.c $(BSEQ_TEST_SRCS) > test/$@.d
 BSEQ_TEST_NO_D = $(if $(wildcard test/$(1).d),,FORCE)
+
+# fr_fastq over a caller-supplied byte source (fr_fastq_init_src) against the
+# same parser over a file: records, fr_fastq_tell offsets, FR_SRC_BREAK segments
+# served in any order, and bseq_read_fast over sources. Reader TUs only, built
+# with the reader's shipped flags like fr_fastq_diff_test, plus
+# -DFR_TEST_SCAN_COUNTS for the parser's refill count. Its sources are
+# BSEQ_TEST_SRCS, so it writes its test/<target>.d the same way (it includes
+# bwa.h, whose own headers the list here does not name).
+fr_fastq_src_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,fr_fastq_src_test) test/fr_fastq_src_test.c test/fr_fastq_corpus.h test/reader_link_stubs.h test/framework/temp_path.h src/kvec.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+	$(call BSEQ_TEST_DEPS,$(CFLAGS) $(SRC_CFLAGS) $(CPPFLAGS) -DFR_TEST_SCAN_COUNTS)
+	$(CC) $(CFLAGS) $(SRC_CFLAGS) $(CPPFLAGS) -Wall -Wextra -DFR_TEST_SCAN_COUNTS $(FAST_READER_TEST_INC) test/fr_fastq_src_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Regression: bseq_read_fast must not overrun its buffer in paired-end mode when
 # the initial capacity estimate is odd (a paired iteration writes two records
 # but capacity is checked once). Always built with ASan so the overflowing write
 # aborts on regression; links only the reader TUs (no bwa-mem3 build), like
 # fr_fastq_diff_test. Built and run per-row by the CI matrix (ci.yml).
-bseq_read_pe_oob_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_pe_oob_test) test/bseq_read_pe_oob_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP)
+bseq_read_pe_oob_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_pe_oob_test) test/bseq_read_pe_oob_test.c test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
 	$(BSEQ_TEST_DEPS)
 	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_pe_oob_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Coverage for bseq_read_fast's copy_comment/-C gate (bseq1_t.comment set only
 # when the caller asked AND the record had a comment), across SE/PE. The parser
 # is covered by fr_fastq_diff_test; this drives the adapter. Reader TUs only.
-bseq_read_comment_copy_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_comment_copy_test) test/bseq_read_comment_copy_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP)
+bseq_read_comment_copy_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_comment_copy_test) test/bseq_read_comment_copy_test.c test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
 	$(BSEQ_TEST_DEPS)
 	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_comment_copy_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
@@ -1548,7 +1568,7 @@ bseq_read_comment_copy_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_c
 # bseq_read_fast chain over a mid-member-truncated .fq.gz; the forked child must
 # die by SIGABRT rather than reach a clean n==0 EOF. Reader TUs only (no
 # bwa-mem3 build), like bseq_read_comment_copy_test. Built and run in ci.yml.
-bseq_read_truncated_gzip_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_truncated_gzip_test) test/bseq_read_truncated_gzip_test.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP)
+bseq_read_truncated_gzip_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_truncated_gzip_test) test/bseq_read_truncated_gzip_test.c test/gz_test_util.h test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
 	$(BSEQ_TEST_DEPS)
 	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_truncated_gzip_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 # kvec_alloc_fail_test -- forces the backing realloc to fail and asserts kvec.h's
@@ -1926,7 +1946,8 @@ $(ZLIBNG_LIB):
 
 clean: pgo-clean profile-clean lto-clean
 	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
-	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test
+	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test \
+	    fr_fastq_src_test fr_fastq_diff_test fast_reader_selftest fr_fastq_bench
 	rm -f $(LIBSAIS_OBJS) $(LIBSAIS_OBJS:.o=.d)
 	rm -f src/*.gcno src/*.gcda
 	$(MAKE) -C test clean

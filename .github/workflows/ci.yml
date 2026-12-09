@@ -1191,7 +1191,7 @@ jobs:
       - name: Fast-reader batch reader safety and coverage
         # Standalone tests for the fast_reader stack and bseq_read_fast adapter,
         # which no workflow ran until now (they were reachable only from
-        # `make test`). Four checks:
+        # `make test`). Six checks:
         #   - fast_reader_selftest: codec round-trips (plain/gzip/multi-member
         #     gzip/BGZF) plus the truncated-stream contract -- a mid-member
         #     truncation must surface fast_reader_read == -1, never a short clean
@@ -1208,10 +1208,18 @@ jobs:
         #     corruption as clean EOF. Forked: the child must die by SIGABRT.
         #   - fr_fastq_diff_test: fr_fastq vs kseq, byte-identical record parsing,
         #     built with the reader's shipped flags (-O3 plus the arch flags).
+        #   - fr_fastq_src_test: fr_fastq over a caller-supplied byte source vs
+        #     over a file -- records, fr_fastq_tell offsets, segments served in
+        #     any order with FR_SRC_BREAK, bseq_read_fast over sources, source
+        #     errors anywhere in the stream, a break off a record end
+        #     reported as -2 rather than silently changing the records, and a
+        #     source that returns a byte a call read on without a rescan per
+        #     byte. Same flags as fr_fastq_diff_test, plus -DFR_TEST_SCAN_COUNTS
+        #     for the parser's refill count.
         # Reader TUs only (no libbwa link); run on every row for toolchain
-        # coverage. fr_fastq_diff_test compiles with the row's arch flags and
-        # depends on .build-flags, so the row's arch= and USE_MIMALLOC are passed:
-        # it then checks the reader at the row's shipped ISA, and the stamp stays
+        # coverage. fr_fastq_{diff,src}_test compile with the row's arch flags and
+        # depend on .build-flags, so the row's arch= and USE_MIMALLOC are passed:
+        # they then check the reader at the row's shipped ISA, and the stamp stays
         # at the row's flags instead of a bare make's defaults.
         env:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
@@ -1220,12 +1228,14 @@ jobs:
         run: |
           if [ "$MATRIX_ARCH_FLAG" = "" ]; then row_arch="$MATRIX_BASELINE_ARCH"; else row_arch="$MATRIX_ARCH_FLAG"; fi
           make fast_reader_selftest bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test fr_fastq_diff_test \
+            fr_fastq_src_test \
             arch="$row_arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
           ./fast_reader_selftest
           ./bseq_read_pe_oob_test
           ./bseq_read_comment_copy_test
           ./bseq_read_truncated_gzip_test
           ./fr_fastq_diff_test
+          ./fr_fastq_src_test
       - name: SoA pack matches the scalar fill (x86 8-bit batch wrappers)
         # Header-only standalone doctest binary: for randomized lane groups it
         # builds the AVX2 (and, on an AVX-512BW host, the AVX-512BW) 8-bit SoA
@@ -3856,7 +3866,7 @@ jobs:
           make -j"$jobs" bns_zero_calloc_test read_arena_overflow_test packed_text_neg_nbases_test \
             packed_text_overflow_nbases_test mem_gen_alt_zero_calloc_test err_fgets_eof_test \
             fast_reader_selftest bseq_read_pe_oob_test bseq_read_comment_copy_test \
-            bseq_read_truncated_gzip_test fr_fastq_diff_test x86_soa_pack_test \
+            bseq_read_truncated_gzip_test fr_fastq_diff_test fr_fastq_src_test x86_soa_pack_test \
             kopen_pipe_status_test cli_arg_safety_test pwrite_all_status_test index_load_timing_test \
             bandedswa_negative_h0_test kt_for_pool_test bam_rec_scratch_test detect_sa_compx_test \
             nst_nt4_decode_test srtgg_grow_multi_test meth_restore_order_test sidecar_oom_test \

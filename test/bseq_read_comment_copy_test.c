@@ -23,15 +23,7 @@
 #include <string.h>
 #include <unistd.h>
 
-/* stage_prof + err_fatal stubs so this links without the bwa-mem3 object graph. */
-int    sp_enabled(void) { return 0; }
-double sp_wall(void) { return 0.0; }
-void   sp_read_add(int which, double seconds) { (void)which; (void)seconds; }
-void   sp_read_bytes(long fd_bytes, long bgzf_blocks) { (void)fd_bytes; (void)bgzf_blocks; }
-void   sp_read_get(double *disk, double *decomp, double *parse)
-{ if (disk) *disk = 0; if (decomp) *decomp = 0; if (parse) *parse = 0; }
-void   err_fatal(const char *header, const char *fmt, ...)
-{ (void)header; (void)fmt; fprintf(stderr, "err_fatal\n"); abort(); }
+#include "reader_link_stubs.h"   /* stage_prof + err_fatal stubs */
 
 static int g_fail = 0;
 
