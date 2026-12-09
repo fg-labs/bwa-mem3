@@ -363,12 +363,14 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
     // paired call and the per-thread loops can never walk past the slots
     // populated here.
     w.nthreads = nthreads;
+    w.nreads = nreads;
 
     int32_t memSize = nreads;
 
     /* Mem allocation section for core kernels */
     w.regs = NULL; w.chain_scratch = NULL; w.seed_scratch = NULL;
     w.alt_oa = NULL;  /* --alt-project primary only; grows with regs */
+    w.alt_src = NULL; /* projection/blind only; grows with regs */
     w.memo = NULL;   /* [dedup-reads] armed per-chunk by mem_process_seqs when the
                       * controller latches ON; NULL elsewhere (unarmed = no memo) */
     w.emit_prefix = NULL; w.emit_prefix_ctx = NULL;   /* no output streaming
@@ -393,6 +395,11 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
         if (opt->alt_project_primary) {
             w.alt_oa = (mem_alnreg_t *) calloc(memSize, sizeof(mem_alnreg_t));
             xassert(w.alt_oa != NULL, "out of memory: w.alt_oa");
+        }
+        if (opt->alt_lift && meth_mapq_conversion_blind(opt)) {
+            w.alt_src = (mem_alnreg_v *) calloc(memSize, sizeof(mem_alnreg_v));
+            xassert(w.alt_src != NULL, "out of memory: w.alt_src");
+            mem_meth_project_account_slots(0, memSize);
         }
     }
 
@@ -573,6 +580,13 @@ void worker_free(worker_t &w, int32_t nthreads)
     free(w.regs);
     free(w.alt_oa);
     w.alt_oa = NULL;
+    if (w.alt_src) {
+        for (int i = 0; i < w.nreads; ++i) mem_meth_project_release(&w.alt_src[i]);
+        free(w.alt_src);
+        w.alt_src = NULL;
+        mem_meth_project_account_slots(w.nreads, 0);
+        mem_meth_project_trace_stats();
+    }
     free(w.seed_scratch);
 
     for(int l=0; l<nthreads; l++) {
@@ -1135,6 +1149,8 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * Only regs is sized by the read count. chain_scratch/seed_scratch are
          * per-thread windows sized by nthreads * BATCH_SIZE * xbatch_ext, unaffected
          * by how many reads a chunk turns out to hold. */
+        if (w.alt_src && aux->cohort_n == 0)
+            mem_meth_project_batch_begin(w.alt_src, (size_t) w.nreads);
         int32_t regs_want = aux->cohort_n + ret->n_seqs;
         if (w.nreads < regs_want)
         {
@@ -1160,6 +1176,15 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                     err_fatal(__func__, "failed to grow the cohort's OA:Z array to %d reads",
                               regs_want);
                 w.alt_oa = oa_tmp;
+            }
+            if (opt->alt_lift && meth_mapq_conversion_blind(opt)) {
+                mem_alnreg_v *src_tmp = (mem_alnreg_v *) realloc(w.alt_src,
+                                                (size_t) regs_want * sizeof(mem_alnreg_v));
+                xassert(src_tmp != NULL, "out of memory: cohort ALT source slots");
+                // Preserve earlier slices and initialize only the newly grown slots.
+                memset(src_tmp + w.nreads, 0, (size_t) (regs_want - w.nreads) * sizeof(mem_alnreg_v));
+                w.alt_src = src_tmp;
+                mem_meth_project_account_slots(w.nreads, regs_want);
             }
             w.nreads = regs_want;
         }
@@ -2125,8 +2150,11 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                 projection; MODE primary drops it, so no record, mate, SA or XA\n");
     fprintf(stderr, "                 names an ALT contig and the header has no ALT @SQ: a read left with\n");
     fprintf(stderr, "                 no hit is written unmapped, with OA:Z giving its best ALT hit. Needs\n");
-    fprintf(stderr, "                 a .alt sidecar. Incompatible with -j and --meth; --compat refuses it\n");
-    fprintf(stderr, "                 (override with --compat-allow-divergent) [off]\n");
+    fprintf(stderr, "                 a .alt sidecar. With --meth, both modes use the original PREFIX.alt\n");
+    fprintf(stderr, "                 for PREFIX or PREFIX.meth; conversion-blind MAPQ reprices source\n");
+    fprintf(stderr, "                 candidates before independent projection/selection and only lowers\n");
+    fprintf(stderr, "                 confidence at the emitted locus. Incompatible with -j; --compat\n");
+    fprintf(stderr, "                 refuses it (override with --compat-allow-divergent; not with --meth) [off]\n");
     fprintf(stderr, "   --alt-project-exclude-bed FILE\n");
     fprintf(stderr, "                 with --alt-project, skip each .alt alignment whose primary-assembly\n");
     fprintf(stderr, "                 footprint (the full reference span of its CIGAR: POS through its\n");
@@ -3381,9 +3409,9 @@ int main_mem(int argc, char *argv[])
         if (out_opened) fclose(aux.fp);
         return 1;
     }
-    if (alt_project && (ignore_alt || opt->meth_mode)) {
-        fprintf(stderr, "[E::%s] --alt-project cannot be combined with %s\n", __func__,
-                ignore_alt ? "-j (it needs the ALT contigs)" : "--meth");
+    if (alt_project && ignore_alt) {
+        fprintf(stderr, "[E::%s] --alt-project cannot be combined with -j "
+                        "(it needs the ALT contigs)\n", __func__);
         free(opt);
         if (out_opened)
             fclose(aux.fp);
@@ -3417,6 +3445,56 @@ int main_mem(int argc, char *argv[])
             return 1;
         }
     }
+    /* In --meth (D3) the canonical UX is "bwa-mem3 mem --meth ref.fa": we
+     * auto-append ".meth" to find the converted SEED FM-index built by
+     * "bwa-mem3 index --meth" (the original-alphabet index lives at the bare
+     * prefix and supplies BNS+PAC via FMI_search::set_meth_ref_prefix below).
+     * If the user already passed the ".meth" path directly, use it as-is. */
+    char c2t_ref[PATH_MAX];
+    char orig_ref_buf[PATH_MAX];
+    /* In --meth, the ORIGINAL (un-projected) reference prefix: supplies BNS+PAC
+     * for extension/coords (dual-index, set_meth_ref_prefix) and the
+     * .hdr/.dict sidecar for @SQ M5/UR enrichment. NULL outside --meth. */
+    const char *meth_orig_ref_prefix = NULL;
+    const char *ref_prefix = argv[optind];
+    const auto resolve_ref_prefix = [&]() {
+        if (opt->meth_mode) {
+            const char *suffix = ".meth";
+            size_t slen = strlen(suffix);
+            size_t alen = strlen(argv[optind]);
+            int already_c2t = (alen >= slen) &&
+                              (strcmp(argv[optind] + alen - slen, suffix) == 0);
+            if (!already_c2t) {
+                int n = snprintf(c2t_ref, sizeof(c2t_ref), "%s%s", argv[optind], suffix);
+                if (n <= 0 || (size_t)n >= sizeof(c2t_ref)) {
+                    fprintf(stderr, "ERROR: ref path too long for --meth\n");
+                    exit(EXIT_FAILURE);
+                }
+                ref_prefix = c2t_ref;
+                meth_orig_ref_prefix = argv[optind];
+            } else {
+                /* User passed the ".meth" seed-index path directly; recover the
+                 * original reference prefix by stripping the suffix so its
+                 * sidecar (not the seed index's) supplies @SQ identity tags. */
+                size_t base = alen - slen;
+                if (base < sizeof(orig_ref_buf)) {
+                    memcpy(orig_ref_buf, argv[optind], base);
+                    orig_ref_buf[base] = '\0';
+                    meth_orig_ref_prefix = orig_ref_buf;
+                } else {
+                    /* Every --meth run loads the original reference's bns and pac
+                     * (and --alt-project its .alt), so it cannot run without the
+                     * original prefix. */
+                    fprintf(stderr, "ERROR: reference path too long to derive the original "
+                                    "prefix that %s needs\n", alt_project ? "--alt-project" : "--meth");
+                    exit(EXIT_FAILURE);
+                }
+            }
+        }
+    };
+    // Projection needs the original prefix for preflight; other runs keep the old error order.
+    if (alt_project) resolve_ref_prefix();
+
     /* --alt-project reads <idxbase>.alt after the index loads (it needs the contig
      * names); check that the file is there first so a missing sidecar fails fast. */
     char alt_path[PATH_MAX];
@@ -3425,11 +3503,19 @@ int main_mem(int argc, char *argv[])
     bwa_hdr_primary_only = alt_project == 2;
     mem_alt_primary_demoted_reset();
     if (alt_project) {
-        bns_alt_path(alt_path, sizeof(alt_path), argv[optind]);  /* the path bns_restore reads */
+        // Projection and extension share the original namespace, never the doubled seed BNS.
+        const char *alt_prefix = opt->meth_mode ? meth_orig_ref_prefix : ref_prefix;
+        if (alt_prefix == NULL) {
+            fprintf(stderr, "[E::%s] --alt-project requires the original reference prefix\n", __func__);
+            free(opt);
+            if (out_opened) fclose(aux.fp);
+            return 1;
+        }
+        bns_alt_path(alt_path, sizeof(alt_path), alt_prefix);  /* the path bns_restore reads */
         if (access(alt_path, R_OK) != 0) {
             fprintf(stderr, "[E::%s] --alt-project needs %s.alt: %s (it reads the ALT contigs' "
                     "alignments to the primary assembly from that file, which must sit next to "
-                    "the index; drop --alt-project to align without it)\n", __func__, argv[optind],
+                    "the index; drop --alt-project to align without it)\n", __func__, alt_prefix,
                     strerror(errno));
             free(opt);
             if (out_opened)
@@ -3929,52 +4015,7 @@ int main_mem(int argc, char *argv[])
                 __func__);
     }
 
-    /* In --meth (D3) the canonical UX is "bwa-mem3 mem --meth ref.fa": we
-     * auto-append ".meth" to find the converted SEED FM-index built by
-     * "bwa-mem3 index --meth" (the original-alphabet index lives at the bare
-     * prefix and supplies BNS+PAC via FMI_search::set_meth_ref_prefix below).
-     * If the user already passed the ".meth" path directly, use it as-is. */
-    char c2t_ref[PATH_MAX];
-    char orig_ref_buf[PATH_MAX];
-    /* In --meth, the ORIGINAL (un-projected) reference prefix: supplies BNS+PAC
-     * for extension/coords (dual-index, set_meth_ref_prefix) and the
-     * .hdr/.dict sidecar for @SQ M5/UR enrichment. NULL outside --meth. */
-    const char *meth_orig_ref_prefix = NULL;
-    const char *ref_prefix = argv[optind];
-    if (opt->meth_mode) {
-        const char *suffix = ".meth";
-        size_t slen = strlen(suffix);
-        size_t alen = strlen(argv[optind]);
-        int already_c2t = (alen >= slen) &&
-                          (strcmp(argv[optind] + alen - slen, suffix) == 0);
-        if (!already_c2t) {
-            int n = snprintf(c2t_ref, sizeof(c2t_ref), "%s%s", argv[optind], suffix);
-            if (n <= 0 || (size_t)n >= sizeof(c2t_ref)) {
-                fprintf(stderr, "ERROR: ref path too long for --meth\n");
-                exit(EXIT_FAILURE);
-            }
-            ref_prefix = c2t_ref;
-            meth_orig_ref_prefix = argv[optind];
-        } else {
-            /* User passed the ".meth" seed-index path directly; recover the
-             * original reference prefix by stripping the suffix so its
-             * sidecar (not the seed index's) supplies @SQ identity tags. */
-            size_t base = alen - slen;
-            if (base < sizeof(orig_ref_buf)) {
-                memcpy(orig_ref_buf, argv[optind], base);
-                orig_ref_buf[base] = '\0';
-                meth_orig_ref_prefix = orig_ref_buf;
-            } else {
-                /* Degenerate: the prefix doesn't fit. The original sidecar is
-                 * optional (the c2t index alone aligns), so warn and continue
-                 * without @SQ M5/UR enrichment rather than aborting. */
-                fprintf(stderr,
-                        "[bwa-mem3:--meth] WARNING: reference path too long to "
-                        "derive the original prefix; @SQ M5/UR enrichment "
-                        "skipped.\n");
-            }
-        }
-    }
+    if (!alt_project) resolve_ref_prefix();
 
     if (opt->seed_emit_order != SEED_ORDER_OFF)
         fprintf(stderr, "[M::%s] seed order: %s\n", __func__, seed_order_to_str(opt->seed_emit_order));
@@ -4324,10 +4365,19 @@ int main_mem(int argc, char *argv[])
      * opt->alt_lift only points at it. */
     std::unique_ptr<alt_lift_t, decltype(&alt_lift_destroy)> alt_lift(nullptr, alt_lift_destroy);
     if (alt_project) {
+        const bntseq_t *alt_bns = opt->meth_mode ? aux.meth_orig_bns : aux.fmi->idx->bns;
+        if (alt_bns == NULL) {
+            fprintf(stderr, "[E::%s] --alt-project requires the original reference metadata\n", __func__);
+            meth_orig_ref_free_handles(&aux);
+            delete aux.fmi;
+            free(opt);
+            if (out_opened) fclose(aux.fp);
+            return 1;
+        }
         alt_lift_exclude_stats_t exclude_stats = {};
         if (alt_project_exclude_bed) {
             char exclude_error[512];
-            alt_lift.reset(alt_lift_load_excluded(alt_path, aux.fmi->idx->bns, alt_project_exclude_bed,
+            alt_lift.reset(alt_lift_load_excluded(alt_path, alt_bns, alt_project_exclude_bed,
                                                   &exclude_stats, exclude_error, sizeof(exclude_error)));
             bool refused = true;
             if (!alt_lift)
@@ -4355,6 +4405,7 @@ int main_mem(int argc, char *argv[])
             else
                 refused = false;
             if (refused) {
+                meth_orig_ref_free_handles(&aux);
                 delete aux.fmi;
                 free(opt);
                 if (out_opened)
@@ -4362,7 +4413,7 @@ int main_mem(int argc, char *argv[])
                 return 1;
             }
         } else {
-            alt_lift.reset(alt_lift_load(alt_path, aux.fmi->idx->bns));
+            alt_lift.reset(alt_lift_load(alt_path, alt_bns));
         }
         if (!alt_lift || alt_lift->n_lift == 0) {
             if (!alt_lift)
@@ -4371,6 +4422,7 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "[E::%s] --alt-project: no ALT contig in %s has a usable alignment "
                         "(see any [W::alt_lift_load] warnings above for the lines it skipped)\n",
                         __func__, alt_path);
+            meth_orig_ref_free_handles(&aux);
             delete aux.fmi;
             free(opt);
             if (out_opened)

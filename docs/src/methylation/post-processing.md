@@ -27,10 +27,27 @@ Unmapped records keep the `rid = -1` sentinel `mem_reg2aln` gives them.
 original reference's order — and enriches each line with the `M5`/`UR`/`AS`/`SP`
 identity tags from that reference's `.hdr`/`.dict` sidecar when one is present.
 
-Per record, `meth_mem_aln_to_bam` sets RNAME and RNEXT from `p.rid` and
-`mp->rid` directly. `SA:Z` names are looked up in `bns->anns` and `XA:Z` is
-emitted verbatim. There is no name rewriting and no contig-index translation
-anywhere on the path.
+This is native methylation header construction, not the ordinary writer's
+`-H` dictionary-replacement rule. Sidecar `@SQ` lines enrich matching original
+names and lengths with `M5`/`UR`/`AS`/`SP`; they do not replace the generated
+dictionary. Conflicting user `@SQ` records remain errors. Other header records
+retain the native handling.
+
+With `--alt-project primary`, the generated dictionary omits ALT contigs and
+ALT `@SQ` entries supplied through `-H` are filtered out. Sidecar ALT or foreign
+`@SQ` entries cannot add dictionary entries. `keep-alt` retains the original
+dictionary. ALT status comes from the original `.alt`, not from arbitrary `AH`
+tags.
+
+Alignment and tag construction use original reference IDs throughout:
+`meth_mem_aln_to_bam` takes RNAME and RNEXT from `p.rid` and `mp->rid`, `SA`
+names come from `bns->anns`, and `XA`/`XB` retain their existing formats.
+Immediately before serialization, the writer maps both BAM `tid` and `mtid`
+by name and length onto the output dictionary. This map is identity without
+omissions; with interleaved ALT entries removed it compacts the remaining IDs
+and rejects coordinate references to omitted contigs. Only provenance tags
+`XL`/`OA` may name those omitted ALTs. The same mapping applies to SAM and BAM
+containers; reference fetching and methylation calls never use compacted IDs.
 
 > **Historical note**
 >

@@ -93,6 +93,31 @@ The string is in SEQ orientation (matches the BAM SEQ field): for reads
 with the `0x10` flag set, both SEQ and `XM:Z` are reverse-complemented
 relative to FASTQ-original orientation.
 
+## Tags after ALT projection
+
+With `--meth --alt-project`, a lifted record keeps its source-earned `AS`/`XS`
+and placement evidence, but regenerates CIGAR, `NM`, `MD` and `XM` against the
+primary reference under the final genomic hypothesis. The default `--md full`
+remains literal; `NM` follows the selected target scoring matrix and context.
+`AS` can therefore exceed what the target CIGAR and `NM` imply. `--md short`
+and `--md none` retain their usual behavior.
+
+`XR` remains the input conversion direction (`CT` for SE/R1, `GA` for R2).
+A reverse ALT lift flips both alignment orientation and genomic hypothesis,
+preserving their strand-adjusted conversion class. `XG` reports the final
+hypothesis, which may differ from the source ALT hypothesis described above.
+`XM` uses primary context: an ALT CpG projected onto primary CHH is called as
+CHH, and an ALT-only C over a primary T gives `.`. Unlifted `keep-alt` records
+use their ALT context instead. Tag selection through `--meth-tags` is unchanged.
+
+`XL:Z` names the selected source ALT of a mapped lifted record. It is not
+inherited by a rescued mate. `OA:Z` on a demoted unmapped record describes its
+source ALT alignment; that record retains `XR` but no mapped-only `NM`, `MD`,
+`XG` or `XM`. In `primary` mode `XL`/`OA` may name omitted ALT contigs as
+provenance, while RNAME, RNEXT, `SA` and `XA`/`XB` cannot. See
+[ALT projection output](../cli/mem.md#alt-projection-output) and
+[conversion-blind confidence](flags.md#alt-projection-and-conversion-blind-mapq).
+
 ## Computation
 
 Under `--meth`, the **original** 4-letter reference is loaded directly alongside

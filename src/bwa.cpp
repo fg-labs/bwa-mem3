@@ -1279,7 +1279,7 @@ static int build_sam_hdr_core(kstring_t *out, const bntseq_t *bns, const char *i
  * (the .alt decides what is ALT); those are added to *n_ah_kept. Returns NULL
  * for NULL `lines`, and on allocation failure sets *failed. The caller frees
  * the result. */
-static char *drop_alt_SQ(const char *lines, const bntseq_t *bns, int *n_dropped, int *n_ah_kept,
+char *bwa_drop_alt_sq(const char *lines, const bntseq_t *bns, int *n_dropped, int *n_ah_kept,
                          int *failed)
 {
     if (lines == NULL) return NULL;
@@ -1354,8 +1354,8 @@ int bwa_build_sam_hdr(kstring_t *out, const bntseq_t *bns, const char *idx_hdr_l
     int n_seqs_out = bns->n_seqs;
     if (bwa_hdr_primary_only) {
         int dropped = 0, ah_kept = 0, failed = 0;
-        hdr_line_pri = drop_alt_SQ(hdr_line, bns, &dropped, &ah_kept, &failed);
-        idx_hdr_pri = failed ? NULL : drop_alt_SQ(idx_hdr_lines, bns, &dropped, &ah_kept, &failed);
+        hdr_line_pri = bwa_drop_alt_sq(hdr_line, bns, &dropped, &ah_kept, &failed);
+        idx_hdr_pri = failed ? NULL : bwa_drop_alt_sq(idx_hdr_lines, bns, &dropped, &ah_kept, &failed);
         if (failed) { free(hdr_line_pri); free(idx_hdr_pri); return -1; }
         if (hdr_line) hdr_line = hdr_line_pri;
         if (idx_hdr_lines) idx_hdr_lines = idx_hdr_pri;

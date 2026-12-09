@@ -355,20 +355,25 @@ If `STR` begins with `@`, it is injected verbatim as a header line. Otherwise
 `STR` is treated as a path and every line in the file is injected. Useful for
 adding `@CO` comments or custom `@RG` / `@PG` entries.
 
-As in bwa, `-H` `@SQ` records replace the index's `@SQ` block (and the
+Without `--meth`, as in bwa, `-H` `@SQ` records replace the index's `@SQ` block (and the
 `<prefix>.hdr` / `<baseprefix>.dict` sidecar is then ignored), verbatim and in
 the order given. At most one `@HD` is written, always as the first line: the
 first one in `-H`, else the sidecar's, else the default, which
 `--compat=bwa-mem2` suppresses (that target then writes no `@HD`). SAM requires
 `@RG` and `@PG` IDs to be unique, so a sidecar `@RG` or `@PG` whose type and
 `ID` an `-R`/`-H` record also declares is dropped and only the user's record is
-written; the sidecar's other records are kept, in order. This holds with and
-without `--meth`. SAM text
+written; the sidecar's other records are kept, in order. Native `--meth` instead
+generates its dictionary from the original reference and uses the sidecar only
+to enrich matching `@SQ` lines with identity tags; `-H` does not replace that
+dictionary and conflicting user `@SQ` entries are rejected. With
+`--alt-project primary`, ALT `@SQ` entries are omitted, including user-supplied
+ones. See [methylation header construction](../methylation/post-processing.md#sq-headers-come-from-the-original-reference).
+SAM text
 and `--bam` get the same header, except that each run's `@PG` line records its
 own command line. A `--bam` record refers to its contig by position in the
 header's `@SQ` list, so `--bam` maps each contig by name onto the `@SQ` block
-and fails at startup, naming the contig, if an index contig has no `@SQ` record
-there or its record's `LN` is not the contig's length.
+and fails at startup, naming the contig, if an index contig retained by the mode
+has no `@SQ` record there or its record's `LN` is not the contig's length.
 
 #### `-p` — smart pairing
 
@@ -586,9 +591,9 @@ bwa-mem3 mem -t 16 --alt-project primary \
 Models and filters trained on ordinary alignments may need reevaluation or
 retraining on projected alignments.
 
-- Neither mode can be combined with [`-j`](#-j--treat-alt-contigs-as-primary)
-  or `--meth`. The `--meth` restriction applies to projection, not to
-  [ordinary ALT-aware methylation mapping](../methylation/overview.md#alt-aware-mapping).
+- Neither mode can be combined with [`-j`](#-j--treat-alt-contigs-as-primary).
+- Both modes support `--meth`, including default genomic EM-seq with
+  conversion-blind MAPQ; see [methylation ALT projection](#methylation-alt-projection).
 - It deviates from both upstreams
   ([#775](https://github.com/fg-labs/bwa-mem3/pull/775)), so it is a **hard error** with
   [`--compat`](#--compattarget--byte-identical-output-for-another-aligner)
@@ -690,6 +695,71 @@ allele group whose contigs align to several primary loci (HLA-DRB1's paralogs,
 for example) lifts each hit to its own contig's locus, and reads that match an
 allele best are written there instead of on the allele contig. HLA typing that
 reads hits on the allele contigs needs a run without `--alt-project`.
+
+##### Methylation ALT projection
+
+Both `primary` and `keep-alt` accept `--meth` without changing its scoring or
+MAPQ defaults. For genomic EM-seq, this command keeps conversion-blind MAPQ:
+
+```bash
+bwa-mem3 mem --meth --alt-project primary ref.fa R1.fq R2.fq > out.sam
+```
+
+Explicit `--meth-mapq conversion-blind` and `--meth-mapq scoring` are supported.
+The latter bypasses the conversion-blind cap; it is not required for projection.
+Collapsed scoring normalizes conversion-blind to scoring, since its mirror cell
+is already free. TAPS, 5-base and neutral scoring retain their existing
+scoring-only MAPQ policy. The existing `--meth-mapq-max-len` rule still applies:
+0 caps every length, and a positive limit includes both ends when either end
+qualifies. There is no projection-specific length restriction.
+
+For `PREFIX` or `PREFIX.meth`, projection reads **`PREFIX.alt`**, alongside the
+original `.ann`/`.amb`/`.pac`, never `PREFIX.meth.alt`. With relocated indexes,
+keep the original metadata, original `.alt` and `.meth.*` seed files together at
+the relocated prefix. Header enrichment also uses the original prefix's
+`.hdr`/`.dict`. The `.alt` usability checks and exclusion-BED constraints above
+and below still apply. `--compat` remains incompatible with `--meth`, even with
+`--compat-allow-divergent`.
+
+For effective conversion-blind projection, the aligner snapshots source
+candidates only for reads whose source set touches an ALT. It reprices those
+source paths with the mirror cell free **before** independently projecting,
+grouping and selecting the shadow candidates. For a mixed pair, it also reprices
+the ALT-free end. Pair selection uses the real insert-size model and includes
+accepted discoveries from real mate rescue, with their own rescue-window
+competitor evidence. It does not run independent rescue from shadow anchors.
+The cap matches the real emitted placement to the independently selected shadow
+placement, at the MAPQ the shadow would write there (a shadow supplementary
+record's lowered MAPQ included); a missing or differently selected placement
+gives a zero cap. It can only lower confidence, not move the real alignment or
+raise MAPQ. This is a source-path-consistent approximation conditioned on discovered,
+source-deduplicated candidates and real rescue discoveries, not an exhaustive
+mirror-free search or a calibrated posterior probability. See
+[MAPQ policy details](../methylation/flags.md#alt-projection-and-conversion-blind-mapq).
+
+Placement evidence (`AS`/`XS` and scoring MAPQ) remains source-earned. A lifted
+record's CIGAR, `NM`, literal `MD` (default `--md full`) and `XM` are regenerated
+against the primary reference under its final genomic hypothesis. Reverse lifts
+flip that hypothesis with the alignment orientation while preserving the input
+conversion class: `XR` stays `CT` for SE/R1 and `GA` for R2; `XG` follows the final
+hypothesis. Context labels follow primary bases, so an ALT-only C over a primary
+T produces `XM` `.` rather than an ALT cytosine call. Unlifted `keep-alt`
+records use their ALT reference; unmapped records retain `XR` but no mapped-only
+`XG`/`XM`. See [projected tags](../methylation/tags.md#tags-after-alt-projection).
+
+In `primary` mode the output dictionary omits ALT contigs. BAM `tid` and `mtid`
+are compacted only at serialization; alignment and tag construction still use
+original reference IDs. RNAME, RNEXT, `SA` and `XA`/`XB` cannot name omitted
+contigs, but `XL` and a demoted read's `OA` preserve source ALT names as
+provenance. Native methylation [header rules](../methylation/post-processing.md#sq-headers-come-from-the-original-reference)
+still apply; ordinary `-H` dictionary replacement does not apply here.
+
+ALT-free single reads and pairs where neither source set touches an ALT retain
+the existing path with no source snapshots. Identity comparisons must hold
+batch/cohort inputs and insert-size parameters fixed: projected reads can change
+an inferred insert model for other pairs. A mixed ALT/ALT-free pair is repriced
+on both ends and has no identity guarantee. Whole-genome cost and biological
+accuracy of methylation projection have not been measured.
 
 ##### ALT projection rules (reference)
 
@@ -802,7 +872,7 @@ reported, in this order: a `.alt` with no usable line in the first place (and
 nothing excluded) gives the ordinary `--alt-project` error; then the empty BED;
 then the no-effect BED; then the all-excluded BED.
 
-The `-j`, `--meth` and missing-`.alt` errors of `--alt-project` still apply,
+The `-j` and missing-`.alt` errors of `--alt-project` still apply,
 and `--compat` refuses it as it refuses `--alt-project` (overridable via
 `--compat-allow-divergent`). The startup log names the BED and reports its
 nonempty input, merged and zero-width interval counts and the number of usable
@@ -1478,6 +1548,9 @@ unchanged, as is every other tag except the MAPQ that `MQ:i` and `SA:Z` repeat, 
 capped MAPQ; a lowered record keeps its uncapped MAPQ in `YQ:i`. `scoring` restores the
 uncapped MAPQ, and is the default (and the only value accepted) for `--meth=taps`, `--meth=5base` and
 `--meth-scoring neutral`; under `collapsed` the two are the same. Only meaningful with `--meth`.
+With `--alt-project`, repricing uses the source paths before independent
+projection and selection, rather than the regenerated primary alignment; see
+[methylation ALT projection](#methylation-alt-projection).
 See [Flags → --meth-mapq](../methylation/flags.md#--meth-mapq-conversion-blindscoring).
 
 #### `--meth-mapq-max-len INT` — read length the conversion-blind MAPQ applies to

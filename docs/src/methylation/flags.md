@@ -207,7 +207,7 @@ The CPU costs in this section and the next were measured on an AWS c8g.8xlarge (
 vCPUs; Linux, arm64, NEON tier; clang 19), `-t 32`. The accuracy numbers were measured on an
 Apple M2 Max (arm64, NEON tier) and reproduced exactly on that host.
 
-**How it is computed.** After a read's alignments are selected, they are copied and
+**Computation without ALT projection.** After a read's alignments are selected, they are copied and
 each one is rescored with the mirror cell free: it gains `A+B` for each mirror
 mismatch on the path its score was taken from (its diagonal when it is certainly
 gap-free, else its alignment, made with the same band as the emitted CIGAR), and it may then
@@ -253,6 +253,61 @@ every read is capped), MAPQ ≥ 20 and
 correct is 0.9217 with the cap vs 0.9234 under `genomic` (`collapsed`: 0.9097),
 misplaced at MAPQ ≥ 20 is 46 vs 55 per million, and wrong at MAPQ 60 is 8 in both
 (`collapsed`: 177).
+
+### ALT projection and conversion-blind MAPQ
+
+Both `--alt-project primary` and `--alt-project keep-alt` use the effective
+`--meth-mapq` policy above. Default genomic EM-seq keeps conversion-blind;
+explicit `scoring` bypasses the cap. Collapsed scoring normalizes blind to
+scoring. Neutral, TAPS and 5-base retain their existing scoring-only policy.
+The length rule below is unchanged, including eligibility of both ends when
+only one is short enough.
+
+With projection, the shadow starts from source-deduplicated candidates captured
+before projection/grouping can discard them. The aligner frees the mirror cell
+on each candidate's source path, using that source's reference, interval and
+hypothesis. It then projects, groups and selects the repriced candidates
+independently. Repricing the regenerated primary CIGAR instead would lose the
+ALT-earned evidence. This route does not prune candidates by their relevance
+under the real projected scores.
+
+For pairs with an ALT-touching source set on either end, both ends are repriced,
+even if the other end is ALT-free. Accepted real mate-rescue discoveries are
+copied before real deduplication can discard them; each copy uses its own source
+path and rescue-window competitor evidence. Shadow pairing uses the real insert
+model, options and tie policy. It does not search from independently selected
+shadow anchors. The candidate set is limited to this run's discovered,
+source-deduplicated candidates plus accepted real rescue discoveries, not an
+exhaustive mirror-free search over seeds, gaps or rescue anchors.
+
+Caps match the actual emitted placement, not a candidate's array index. When
+the shadow pairs, each non-ALT record takes the shadow MAPQ of the corresponding
+shadow-selected end, even when real pairing falls back to unpaired output. ALT
+records, and every record when the shadow does not pair, use the surviving
+nonsecondary shadow matches at the same locus and take the minimum if several
+match. Each such match counts at the MAPQ the shadow would write for it: a
+non-ALT shadow supplementary record is lowered to the shadow's first record, as
+in ordinary output (not under `-q`, `-5` or `--hic`), and a shadow supplementary
+or ALT record whose chain is repetitive past `--supp-rep-hard-cap` counts as
+zero, so it caps the matching real record at zero. A shadow that pairs writes
+its ALT record at its single-end MAPQ. An absent, secondary-only or differently
+selected placement gives zero.
+The cap cannot raise MAPQ or change real selection; conditional `YQ`, mate `MQ`
+and `SA` confidence follow the existing emission rules. This is a
+source-path-consistent confidence approximation, not a calibrated posterior or
+an accuracy guarantee.
+
+Only effective conversion-blind projection snapshots ALT-touching source sets.
+Capture is independent of `--meth-mapq-max-len`; that limit controls cap
+eligibility, not snapshot allocation. Scoring and normalized collapsed runs do
+not capture sources. ALT-free SE and pairs with neither source set touching ALT
+keep the existing route. Identity requires fixed batch/cohort and insert-model
+inputs; projected reads can change an inferred model for other pairs. Mixed
+pairs have no identity guarantee. Existing CPU and methylation-bias measurements
+on this page did not measure methylation ALT projection; no whole-genome cost or
+biological-accuracy result is available for the combination. See the
+[CLI contract](../cli/mem.md#methylation-alt-projection) and
+[projected tag semantics](tags.md#tags-after-alt-projection).
 
 ## `--meth-mapq-max-len INT`
 

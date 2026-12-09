@@ -25,6 +25,8 @@
 #include "alt_lift.h"
 #include "bntseq.h"
 #include "bwamem.h"
+#include "meth_model.h"
+#include "meth_xm.h"
 
 #include <algorithm>
 #include <atomic>
@@ -354,6 +356,163 @@ TEST_CASE("mem_alt_project: a lifted hit and a primary hit at one locus reduce t
         CHECK(a[0].rb == l2 - 3150);
         CHECK(a[0].re == l2 - 3000);
         CHECK(int(a[0].is_alt) == 0);
+    }
+}
+
+// A reverse lift must flip the genome hypothesis, not the extension matrix.
+TEST_CASE("mem_alt_project: methylation hypotheses follow the lifted strand" * doctest::test_suite("unit/alt_lift")) {
+    FakeBns fb({{"decoy", 700, 0}, {"chr1", 10000, 0}, {"fwd", 200, 1}, {"rev", 200, 1}});
+    TmpFile f("fwd\t0\tchr1\t1001\t60\t200M\nrev\t16\tchr1\t1001\t60\t200M\n");
+    LiftGuard lift(alt_lift_load(f.path.c_str(), &fb.bns));
+    REQUIRE(lift.l != nullptr);
+    OptGuard o;
+    o.o->alt_lift = lift.l;
+    o.o->meth_mode = 1;
+    const int64_t l2 = 2 * fb.bns.l_pac;
+    // Source [20,170) maps to local [1020,1170) or [1030,1180),
+    // plus chr1's 700-base offset in the ORIGINAL reference.
+    const int64_t begin[] = {1720, 1730}, end[] = {1870, 1880};
+    for (int s : {0, 1}) for (int h : {0, 1}) for (int v : {0, 1}) for (int order : {0, 1}) {
+        CAPTURE(s); CAPTURE(h); CAPTURE(v); CAPTURE(order);
+        auto source = reg(fb, 2 + v, 20, 170, s, 137, 1, 7, 157);
+        source.meth_hypothesis = h;
+        source.meth_strand_hyp = h ^ s;
+        source.truesc = 131; source.w = 73;
+        source.sub = 17; source.csub = 13; source.alt_sc = 11; source.sub_n = 3;
+        source.seedlen0 = 19; source.chain_n_hits = 5; source.n_comp = 3;
+        source.frac_rep = 0.25f; source.dedup_re_rank = 9;
+        auto expected = source;
+        expected.rb = (s ^ v) ? l2 - end[v] : begin[v];
+        expected.re = (s ^ v) ? l2 - begin[v] : end[v];
+        expected.meth_hypothesis = h ^ v;
+        expected.alt_source_rid = 2 + v;
+        expected.rid = 1; expected.is_alt = 0; expected.alt_bw = 1; expected.dedup_re_rank = 0;
+        const auto rival = reg(fb, 1, 5000, 5150, 0, 120, 2, 7, 157);
+        mem_alnreg_t a[] = {source, rival};
+        if (order) std::swap(a[0], a[1]);
+        REQUIRE(mem_alt_project(o.o, &fb.bns, 2, a) == 2);
+        CHECK((a[0].rb >= fb.bns.l_pac) == (s ^ v));
+        CHECK(a[0].rb == expected.rb);
+        CHECK(a[0].re == expected.re);
+        CHECK(int(a[0].meth_hypothesis) == (h ^ v));
+        CHECK(int(a[0].meth_strand_hyp) == (h ^ s));
+        CHECK((a[0].meth_hypothesis ^ (a[0].rb >= fb.bns.l_pac)) == int(a[0].meth_strand_hyp));
+        CHECK(a[0].qb == 7); CHECK(a[0].qe == 157);
+        CHECK(a[0].score == 137); CHECK(a[0].truesc == 131); CHECK(a[0].w == 73);
+        CHECK(memcmp(&a[0], &expected, sizeof(expected)) == 0);
+        CHECK(memcmp(&a[1], &rival, sizeof(rival)) == 0);
+    }
+}
+
+TEST_CASE("mem_alt_project: nonmeth and invalid hypotheses are not toggled" * doctest::test_suite("unit/alt_lift")) {
+    FakeBns fb(kCtgs);
+    TmpFile f(kAlt);
+    LiftGuard lift(alt_lift_load(f.path.c_str(), &fb.bns));
+    REQUIRE(lift.l != nullptr);
+    OptGuard o;
+    o.o->alt_lift = lift.l;
+    for (int meth : {0, 1}) for (int h : {-2, -1, 0, 1}) for (int s : {0, 1}) for (int v : {0, 1}) {
+        if (meth && h >= 0) continue; // Valid methylation hypotheses are covered above.
+        CAPTURE(meth); CAPTURE(h); CAPTURE(s); CAPTURE(v);
+        o.o->meth_mode = meth;
+        auto a = reg(fb, v ? ALT_REV : ALT_FWD, 100, 250, s, 137, 1, 7, 157);
+        a.meth_hypothesis = h;
+        a.meth_strand_hyp = h < 0 ? -1 : h ^ s;
+        const int k = a.meth_strand_hyp;
+        REQUIRE(mem_alt_project(o.o, &fb.bns, 1, &a) == 1);
+        REQUIRE(a.rid == CHR1);
+        CHECK(int(a.alt_bw) == 1);
+        CHECK(int(a.meth_hypothesis) == h);
+        CHECK(int(a.meth_strand_hyp) == k);
+        CHECK((a.rb >= fb.bns.l_pac) == (s ^ v));
+    }
+}
+
+TEST_CASE("mem_alt_project: methylation geometry refusals preserve the entire region" * doctest::test_suite("unit/alt_lift")) {
+    FakeBns fb(kCtgs);
+    TmpFile f(kAlt);
+    LiftGuard lift(alt_lift_load(f.path.c_str(), &fb.bns));
+    REQUIRE(lift.l != nullptr);
+    OptGuard o;
+    o.o->alt_lift = lift.l;
+    o.o->meth_mode = 1;
+    struct Case { int rid, begin, end; };
+    const Case cases[] = {{ALT_REV, 1900, 2000}, {ALT_CLIP, 0, 100},
+                          {ALT_BAL, 102, 232}, {ALT_B40, 50, 200}, {ALT_BIGDEL, 25, 175}};
+    for (const auto &c : cases) for (int s : {0, 1}) for (int h : {0, 1}) {
+        CAPTURE(c.rid); CAPTURE(s); CAPTURE(h);
+        auto a = reg(fb, c.rid, c.begin, c.end, s, 137, 1, 7, 157);
+        a.meth_hypothesis = h; a.meth_strand_hyp = h ^ s;
+        a.truesc = 131; a.w = 73; a.seedlen0 = 19; a.dedup_re_rank = 9;
+        const auto original = a;
+        REQUIRE(mem_alt_project(o.o, &fb.bns, 1, &a) == 1);
+        CHECK(memcmp(&a, &original, sizeof(a)) == 0);
+    }
+}
+
+TEST_CASE("mem_alt_project: methylation gap refusal restores the entire reverse-lifted region" * doctest::test_suite("unit/alt_lift")) {
+    FakeBns fb(kCtgs);
+    TmpFile f(kAlt);
+    LiftGuard lift(alt_lift_load(f.path.c_str(), &fb.bns));
+    REQUIRE(lift.l != nullptr);
+    OptGuard o;
+    o.o->alt_lift = lift.l;
+    o.o->meth_mode = 1;
+    for (int s : {0, 1}) for (int h : {0, 1}) for (int order : {0, 1}) {
+        CAPTURE(s); CAPTURE(h); CAPTURE(order);
+        auto source = reg(fb, ALT_REV, 400, 550, s, 137, 1, 7, 157);
+        source.meth_hypothesis = h; source.meth_strand_hyp = h ^ s;
+        source.truesc = 131; source.w = 73; source.seedlen0 = 19;
+        source.sub = 17; source.csub = 13; source.alt_sc = 11; source.sub_n = 3;
+        source.n_comp = 3; source.frac_rep = 0.25f; source.dedup_re_rank = 9;
+        // The reverse lift spans a 3D: without the gap veto it really lifts.
+        auto accepted = source;
+        o.o->alt_project_min_gap = 0;
+        REQUIRE(mem_alt_project(o.o, &fb.bns, 1, &accepted) == 1);
+        REQUIRE(accepted.rid == CHR1);
+        CHECK(int(accepted.alt_bw) == 4);
+        CHECK(int(accepted.meth_hypothesis) == (h ^ 1));
+        const auto rival = reg(fb, CHR1, 10000, 10150, 0, 136, 2, 7, 157);
+        mem_alnreg_t a[] = {source, rival};
+        if (order) std::swap(a[0], a[1]);
+        o.o->alt_project_min_gap = 2;
+        REQUIRE(mem_alt_project(o.o, &fb.bns, 2, a) == 2);
+        CHECK(memcmp(&a[0], &source, sizeof(source)) == 0);
+        CHECK(memcmp(&a[1], &rival, sizeof(rival)) == 0);
+    }
+}
+
+// The lift gate reads opt->mat[0]; no supported model needs a different match.
+TEST_CASE("mem_alt_project: the band gate match equals every supported methylation model" * doctest::test_suite("unit/alt_lift")) {
+    struct Model { int chem, context, scoring; };
+    const Model models[] = {
+        {METH_CHEM_EMSEQ, METH_CTX_ALL, MEM_METH_SCORING_COLLAPSED},
+        {METH_CHEM_EMSEQ, METH_CTX_ALL, MEM_METH_SCORING_GENOMIC},
+        {METH_CHEM_EMSEQ, METH_CTX_ALL, MEM_METH_SCORING_NEUTRAL},
+        {METH_CHEM_TAPS, METH_CTX_ALL, MEM_METH_SCORING_COLLAPSED},
+        {METH_CHEM_TAPS, METH_CTX_ALL, MEM_METH_SCORING_GENOMIC},
+        {METH_CHEM_TAPS, METH_CTX_ALL, MEM_METH_SCORING_NEUTRAL},
+        {METH_CHEM_TAPS, METH_CTX_CPG, MEM_METH_SCORING_GENOMIC},
+        {METH_CHEM_TAPS, METH_CTX_CPG, MEM_METH_SCORING_NEUTRAL},
+    };
+    for (const auto &model : models) for (int match : {1, 2, 3}) {
+        CAPTURE(model.chem); CAPTURE(model.context); CAPTURE(model.scoring); CAPTURE(match);
+        OptGuard o;
+        o.o->meth_mode = 1; o.o->meth_chem = model.chem;
+        o.o->meth_context = model.context; o.o->meth_scoring = model.scoring;
+        meth_cli_t cli = {};
+        cli.set_scoring = 1;
+        REQUIRE(meth_opts_check(o.o, &cli) == nullptr);
+        o.o->a = match;
+        bwa_fill_scmat(o.o->a, o.o->b, o.o->mat);
+        mem_opt_fill_meth_mat(o.o);
+        for (int k : {0, 1}) {
+            int m = 0;
+            const int8_t *mat = meth_model_mat(o.o, k, &m);
+            CHECK(m == (model.context == METH_CTX_CPG ? 7 : 5));
+            CHECK(mat[METH_A * m + METH_A] == match);
+            CHECK(o.o->mat[0] == mat[METH_A * m + METH_A]);
+        }
     }
 }
 

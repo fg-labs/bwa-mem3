@@ -133,7 +133,8 @@ void bns_dump(const bntseq_t *bns, const char *prefix)
 static bntseq_t *bns_restore_core_impl(const char *ann_filename, const char* amb_filename,
                                       const char* pac_filename, bool build_pos2rid)
 {
-	char str[8193];
+	char str[BNS_MAX_NAME + 1];
+	static_assert(BNS_MAX_NAME == 8192, "the %8192s widths below read at most BNS_MAX_NAME characters");
 	FILE *fp;
 	const char *fname;
 	bntseq_t *bns;
@@ -328,7 +329,9 @@ static bntseq_t *bns_restore_impl(const char *prefix, bool build_pos2rid)
 	if (bns == 0) return 0;
 	bns_alt_path(alt_filename, sizeof(alt_filename), prefix);
 	if ((fp = fopen(alt_filename, "r")) != 0) { // read .alt file if present
-		char str[1024];
+		/* As long as the longest name .ann keeps, so every contig the index
+		 * can carry, and the --alt-project lift table can name, is flagged. */
+		char str[BNS_MAX_NAME + 1];
 		khash_t(str) *h;
 		int c, i, absent;
 		khint_t k;
@@ -336,6 +339,7 @@ static bntseq_t *bns_restore_impl(const char *prefix, bool build_pos2rid)
         xassert(h != NULL, "out of memory: bns name hash");
 		for (i = 0; i < bns->n_seqs; ++i) {
 			k = kh_put(str, h, bns->anns[i].name, &absent);
+			xassert(absent >= 0, "out of memory: bns name hash");
 			kh_val(h, k) = i;
 		}
 		i = 0;
