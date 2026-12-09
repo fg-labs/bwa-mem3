@@ -816,9 +816,9 @@ bool RescueBandBatch::plan_full(const rescue_prune_params &pp, int len1, int len
     /* The band (len1 + quanta - 1 diagonals) must fit rb_qe_scan's query-end encoding (k = chunk * 255
      * + off - 1, one byte each, so k <= RB_QE_MAX_W - 1): a wider one would wrap the chunk byte and
      * misplace qe. Pruned windows never come near it (WCAP rows plus QCAP query bases, both in
-     * rescue_prune.h), and in the aligner neither does a FULL window: mem_matesw_batch_pre enqueues
-     * only windows that pass kswv_window_fits (rows plus mate length at most 32768), so this binds
-     * only for a direct caller (the band harness, unit tests). */
+     * rescue_prune.h). In the aligner a FULL window reaches it only past about 65,000 rows
+     * (kswv_window_fits admits up to KSWV_MAX_LEN1), which RB_FULL_MAX_ROWS below declines too, so
+     * this binds first only for a direct caller (the band harness, unit tests). */
     if ((long) len1 + kswv_query_quantum8(len2) - 1 > RB_QE_MAX_W) return false;
     /* A window taller than RB_FULL_MAX_ROWS runs kswv (see RB_FULL_MAX_ROWS). */
     if (len1 > RB_FULL_MAX_ROWS) return false;

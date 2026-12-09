@@ -159,6 +159,11 @@
  *                                   blocks; a round closes once it holds this many jobs (0: one
  *                                   round per item)
  * BWA3_RESCUE_ROUND_STATS     0     1 prints the rescue-round counters at exit
+ * BWA3_RESCUE_LONG_STAGE_MB   1023  MiB of rescue windows the current rescue round may have staged
+ *                                   (each thread stages its own), counting a window of 32768 to
+ *                                   65535 rows that arrives: within it the window runs on the batched
+ *                                   kernels, else on scalar ksw_align2, with the same result (at
+ *                                   most 1023; 0: always scalar)
  * rescue-knobs:end */
 #ifndef BWA_MEM3_RESCUE_ENV_H
 #define BWA_MEM3_RESCUE_ENV_H
