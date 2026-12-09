@@ -44,6 +44,9 @@ bwa-mem3 mem --meth -t 16 \
 
 `in1.fq` and `in2.fq` may be plain or gzip-compressed FASTQ/FASTA files, `-` for
 stdin, a `<cmd` producer whose stdout is read, or an `http://` / `ftp://` URL.
+A `<cmd` input runs `cmd` with the caller's permissions; wrappers that accept
+untrusted file names should reject names whose first non-whitespace character
+is `<`.
 
 Before the index is loaded, each input named as a file is checked with
 `stat()`. If the check confirms a missing path (`ENOENT` or `ENOTDIR`), or
