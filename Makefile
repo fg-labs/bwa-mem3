@@ -553,7 +553,7 @@ STANDALONE_TESTS = kswv_nrow_zero_test kswv_freed_cell_test \
                    read_arena_overflow_test packed_text_neg_nbases_test \
                    packed_text_overflow_nbases_test \
                    mem_gen_alt_zero_calloc_test srtgg_grow_multi_test \
-                   kopen_pipe_status_test cli_arg_safety_test \
+                   kopen_pipe_status_test cli_arg_safety_test sidecar_oom_test \
                    pwrite_all_status_test x86_soa_pack_test
 STANDALONE_TEST_OBJS = $(STANDALONE_TESTS:%=test/%.o)
 
@@ -1317,6 +1317,16 @@ kopen_pipe_status_test: $(BWA_LIB) $(HTS_LIB) test/kopen_pipe_status_test.o
 # bseq_classify; exercises -R/-H escape and the -p empty-batch path. No arch.
 cli_arg_safety_test: $(BWA_LIB) $(HTS_LIB) test/cli_arg_safety_test.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/cli_arg_safety_test.o $(BWA_LIB) $(LIBS) -o $@
+
+# Includes bwa.cpp with TU-local allocation hooks; its production-source coverage
+# merges with libbwa.a's counters without interposing on other tests.
+# The test defines every bwa.cpp symbol itself (via #include), so it links only
+# because the archive member bwa.o is never pulled from libbwa.a.
+sidecar_oom_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/sidecar_oom_test.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/sidecar_oom_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
+test/sidecar_oom_test.o: test/sidecar_oom_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 # pwrite_all_status_test: header-only io_utils.h contract; links libbwa for err_fatal.
 pwrite_all_status_test: $(BWA_LIB) $(HTS_LIB) test/pwrite_all_status_test.o

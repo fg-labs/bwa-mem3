@@ -238,9 +238,13 @@ for mode in plain meth; do
                 || fail "$tag: no mapped secondary split record (SA:Z)"
         fi
         # Every mapped record, primary or not, carries NM and MD by default.
-        if awk -F'\t' '$3 != "*" && !(/\tNM:i:/ && /\tMD:Z:/)' "$def" | grep -q .; then
-            fail "$tag: a mapped record lacks NM or MD"
-        fi
+        # Each scan below is captured before it is tested, not piped into
+        # grep -q: under pipefail a writer still writing when grep -q exits at
+        # its first match dies of SIGPIPE (a race below the pipe buffer, certain
+        # beyond it), and the 141 reads a match as a miss. Capturing also keeps
+        # a failed scan from reading as a pass.
+        bad=$(awk -F'\t' '$3 != "*" && !(/\tNM:i:/ && /\tMD:Z:/)' "$def") || fail "$tag: scanning $def failed"
+        [[ -z $bad ]] || fail "$tag: a mapped record lacks NM or MD"
         same "$def" "$full" "$tag: --md full differs from the default"
         if grep -q 'MD:Z:' "$none"; then fail "$tag: --md none still has MD"; fi
         def_nomd=$(nomd "np.$mode.def.$fmt")
@@ -251,13 +255,17 @@ for mode in plain meth; do
             same "$def" "$short" "$tag: --md short without --meth differs from full"
         else
             # The reads carry no real variant, so short leaves out every
-            # conversion: each MD is a bare match length.
-            if grep -o 'MD:Z:[^[:space:]]*' "$short" | grep -qv '^MD:Z:[0-9]*$'; then
-                fail "$tag: --md short lists a mismatch: $(grep -o 'MD:Z:[^[:space:]]*' "$short" | tr '\n' ' ')"
+            # conversion: each MD is a bare match length. Every mapped short
+            # record must carry an MD first, or the bare-length check below
+            # would pass on records that have none.
+            bad=$(awk -F'\t' '$3 != "*" && !/\tMD:Z:/' "$short") || fail "$tag: scanning $short failed"
+            [[ -z $bad ]] || fail "$tag: a mapped --md short record lacks MD"
+            short_md=$(grep -o 'MD:Z:[^[:space:]]*' "$short") || fail "$tag: --md short has no MD:Z"
+            if grep -qv '^MD:Z:[0-9]*$' <<< "$short_md"; then
+                fail "$tag: --md short lists a mismatch: $(tr '\n' ' ' <<< "$short_md")"
             fi
-            if ! grep -o 'MD:Z:[^[:space:]]*' "$def" | grep -qv '^MD:Z:[0-9]*$'; then
-                fail "$tag: --md full lists no conversion"
-            fi
+            def_md=$(grep -o 'MD:Z:[^[:space:]]*' "$def") || fail "$tag: --md full has no MD:Z"
+            grep -qv '^MD:Z:[0-9]*$' <<< "$def_md" || fail "$tag: --md full lists no conversion"
         fi
     done
     for out in def short none; do
