@@ -1767,6 +1767,14 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/rescue_long_window.sh
 
+      # Every row, like the long-window check above: the 16-bit kswv kernels run
+      # on every tier, and the routing that keeps saturating jobs off them is
+      # tier-independent, so each row checks its own kernels. Seconds of work.
+      - name: mate rescue keeps saturating 16-bit jobs on ksw_align2
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/rescue_i16_saturation.sh
+
       # Every row, like the pruning identity above: lazy score2 runs wherever
       # pass-0 banding does (the script runs an AVX-512BW runner at the avx2
       # tier, whose cost gate bands), and only the ARM64 rows band a --meth

@@ -17,7 +17,8 @@
 // narrowest lane count).
 //
 // A second case is a witness of where kswv and ksw_align2 part, which mem_matesw_batch_pre's routing
-// (kswv_matches_ksw_align2) keeps long windows away from: the 16-bit kernels add with wraparound
+// keeps every window away from (kswv_i16_score_fits, on a window of any length, and on a long window
+// also the padded-length bound in kswv_matches_ksw_align2): the 16-bit kernels add with wraparound
 // where ksw_align2's ksw_i16 saturates, so a mate whose score can pass INT16_MAX gets a different
 // result.
 //
@@ -45,7 +46,7 @@
 #include "seqpair.h"
 
 #include "bwamem.h"  // MEM_METH_SCORING_GENOMIC
-#include "kswv.h"    // KSWV_MAX_LEN1, kswv_matches_ksw_align2
+#include "kswv.h"    // KSWV_MAX_LEN1, kswv_i16_score_fits, kswv_matches_ksw_align2
 
 #if BWA_TESTS_HAVE_KSWV
 
@@ -97,11 +98,8 @@ std::vector<TestPair> long_window_batch(int l2, uint32_t seed) {
 // the same matrix, gaps and xtra.
 void check_long_batch(const std::vector<TestPair> &pairs, const bwa_tests::ScoringMatrix &mat,
                       const int8_t *mat25, int xtra, bool use16) {
-    int32_t max_ref = 0, max_qry = 0;
-    for (const auto &p : pairs) {
-        if ((int32_t)p.ref.size() > max_ref) max_ref = (int32_t)p.ref.size();
-        if ((int32_t)p.qry.size() > max_qry) max_qry = (int32_t)p.qry.size();
-    }
+    const bwa_tests::PairDims dims = bwa_tests::max_pair_dims(pairs);
+    const int32_t max_ref = dims.max_ref, max_qry = dims.max_qry;
     const std::vector<kswr_t> got = bwa_tests::run_kswv_batch_runtime(pairs, mat, xtra, max_ref, max_qry,
                                                                       mat25, use16);
     REQUIRE(got.size() == pairs.size());
@@ -165,9 +163,9 @@ TEST_CASE("kswv on windows of up to 65535 rows equals ksw_align2 field for field
 // A witness, not a contract: kswv's 16-bit kernels add with wraparound where ksw_align2's ksw_i16
 // saturates, so once a local score can pass INT16_MAX the two report different results. Here -A 5
 // with a 6600-base mate (an exact copy scores 33000) against a 6500-base one (32500, which neither
-// saturates). kswv_matches_ksw_align2 is false for the first, so mem_matesw_batch_pre never moves such
-// a window from ksw_align2 to the kernels. If the saturating job stops differing, the kernels
-// saturate as ksw_i16 does, and kswv_matches_ksw_align2 can drop its score bound.
+// saturates). kswv_i16_score_fits and kswv_matches_ksw_align2 are both false for the first, so
+// mem_matesw_batch_pre sends such a job to ksw_align2 on a window of any length. If the saturating
+// job stops differing, the kernels saturate as ksw_i16 does, and both bounds can go.
 TEST_CASE("known defect: kswv's 16-bit kernels differ from ksw_align2 once a score saturates"
           * doctest::test_suite("integration/kswv")
           * doctest::skip(!bwa_tests::runtime_tier_has_batched_kswv())) {
@@ -181,6 +179,8 @@ TEST_CASE("known defect: kswv's 16-bit kernels differ from ksw_align2 once a sco
     pairs.push_back(bwa_tests::planted_pair(rng, fits, 8000, {{7000, 0}}, "6500-base mate, exact copy"));
     REQUIRE_FALSE(kswv_matches_ksw_align2((int)big.size(), a, open_ins, 1, 6, 1, false));
     REQUIRE(kswv_matches_ksw_align2((int)fits.size(), a, open_ins, 1, 6, 1, false));
+    REQUIRE_FALSE(kswv_i16_score_fits((int)big.size(), a));
+    REQUIRE(kswv_i16_score_fits((int)fits.size(), a));
     const std::vector<kswr_t> got = bwa_tests::run_kswv_batch_runtime(pairs, mat, xtra, 8000, 6600, nullptr,
                                                                       /*use16=*/true);
     REQUIRE(got.size() == pairs.size());
@@ -193,7 +193,8 @@ TEST_CASE("known defect: kswv's 16-bit kernels differ from ksw_align2 once a sco
     CHECK(bwa_tests::kswr_all_fields_eq(want_fits, got[1]));   // below the bound they agree
     CHECK_MESSAGE(!bwa_tests::kswr_all_fields_eq(want_big, got[0]),
                   "kswv matched ksw_align2 on a saturating score: if the kernels now saturate as ksw_i16 "
-                  "does, drop the score bound from kswv_matches_ksw_align2 and invert this check");
+                  "does, drop kswv_i16_score_fits and the score bound from kswv_matches_ksw_align2 and "
+                  "invert this check");
 }
 
 TEST_CASE("long-window rescue routing equals ksw_align2 at the signed gap-state boundary"

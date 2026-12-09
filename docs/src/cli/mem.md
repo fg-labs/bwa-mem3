@@ -1087,7 +1087,10 @@ doing far less DP. A narrowed window whose rows plus the read length still pass 
 takes a `--rescue-band` of about 16 kb or more) runs the scalar `ksw_align2` over the full
 window instead, so it is not banded: the scalar route, which also takes the long windows the
 kernels cannot hold or have no staging room for, never narrows, so always routing a narrowed
-long window the same way keeps its result from depending on what else is staged.
+long window the same way keeps its result from depending on what else is staged. A window of
+any length whose read's score could pass 32767 (the read length times the match score above
+32767, never at the default `-A 1`) also runs the scalar `ksw_align2` over the full window, since
+the 16-bit kernels would wrap its score, so it is not banded either.
 
 The anchor index keeps one query position per K-mer, so each window K-mer casts a single
 diagonal vote. Chaining every occurrence instead would never miss a vote on the true

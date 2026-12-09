@@ -3787,29 +3787,30 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
             int u8_shift = matesw_u8_shift_for(opt, opt->mat);
             int u8_qmax = matesw_u8_qmax_for(opt, opt->mat);
             const bool use8 = matesw_use_u8(l_ms, u8_qmax, u8_shift);
-            /* Route the window. kswv_window_fits is what the kernels can hold. Within it, a window whose
-             * best row plus score2 zone stays within 16 bits (kswv_window_short) is batched, as it always
-             * was. A longer one is batched only where the route cannot change its result and depends on
-             * nothing but the window and the run's options: kswv must give ksw_align2's result at this
-             * mate length and scoring (kswv_matches_ksw_align2: an insertion gap open above 0, and no
-             * 16-bit score that can saturate or gap cost/state that can overflow its selected width), and the
-             * window must not be --rescue-kmer narrowed (the
-             * scalar route scores the full window, so a narrowed window would get a different answer on
-             * each route). A window of more than INT16_MAX rows is also batched only while the current
-             * round's staging buffer holds less than rescue_long_stage_max(), counting this window.
-             * Anything else runs ksw_align2 over the full window in mem_matesw_batch_post (gar -1), as
-             * bwa does, with no pruning, banding or narrowing: what every such window got while the
-             * kernels took 16-bit row counts. Decided before pruning, so no banding plan or reuse is
-             * recorded for a job that is not enqueued. */
+            /* Route the window (kswv_rescue_admits). kswv_window_fits is what the kernels can hold, and
+             * kswv_i16_score_fits keeps off them, on a window of any length, a mate whose 16-bit score
+             * can pass INT16_MAX (len2 * qmax > INT16_MAX, never at -A 1): the 16-bit kernels wrap where
+             * ksw_align2 saturates, so such a job could get another score, end or score2. Within that, a
+             * window whose best row plus score2 zone stays within 16 bits (kswv_window_short) is batched,
+             * as it always was. A longer one is batched only where the route cannot change its result
+             * and depends on nothing but the window and the run's options: kswv must give ksw_align2's
+             * result at this mate length and scoring (kswv_matches_ksw_align2: an insertion gap open
+             * above 0, the saturation bound on the mate's padded length, and gap costs/states that fit
+             * the selected width),
+             * and the window must not be --rescue-kmer narrowed (the scalar route scores the full
+             * window, so a narrowed window would get a different answer on each route). A window of
+             * more than INT16_MAX rows is also batched only while the current round's staging buffer
+             * holds less than rescue_long_stage_max(), counting this window. Anything else runs
+             * ksw_align2 over the full window in mem_matesw_batch_post (gar -1), as bwa does, with no
+             * pruning, banding or narrowing: what every such window got while the kernels took 16-bit
+             * row counts. Decided before pruning, so no banding plan or reuse is recorded for a job
+             * that is not enqueued. */
             {
                 const int64_t len1 = re - rb;
-                bool batch = kswv_window_fits(len1, l_ms);
-                if (batch && !kswv_window_short(len1, l_ms))
-                    batch = !kmer_narrowed
-                         && kswv_matches_ksw_align2(l_ms, u8_qmax,
-                                                     opt->o_ins, opt->e_ins, opt->o_del, opt->e_del, use8)
-                         && (len1 <= INT16_MAX
-                             || matesw_staged_ref_bytes(seqPairArray, pcnt) + len1 <= rescue_long_stage_max());
+                const bool batch = kswv_rescue_admits(len1, l_ms, u8_qmax,
+                                                     opt->o_ins, opt->e_ins, opt->o_del, opt->e_del, use8, kmer_narrowed)
+                                && (len1 <= INT16_MAX
+                                    || matesw_staged_ref_bytes(seqPairArray, pcnt) + len1 <= rescue_long_stage_max());
                 if (!batch) {
                     gar[gcnt + r] = -1;
                     continue;
@@ -4123,10 +4124,13 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
      * kernel cannot express, or any freed-cell matrix on a tier without the
      * override). All three --meth-scoring modes are expressible, so on a
      * freed-cell tier the current OT/OB matrices never trigger this. On every
-     * run, --meth or not, it is also the route of a window kswv cannot hold
-     * (kswv_window_fits false in _pre: a window whose rows plus the mate's
-     * length pass 32768, or a mate that pads past 32767 columns), which it
-     * scores over the full window as bwa does. */
+     * run, --meth or not, it is also the route of every job _pre's routing
+     * refuses (kswv_rescue_admits false, or a window of more than 32767 rows
+     * past the staging budget): a window of more than 65535 rows, a mate that
+     * pads past 32767 columns, a mate whose 16-bit score can pass 32767
+     * (kswv_i16_score_fits) on a window of any length, and a window whose rows
+     * plus the mate's length pass 32768 where kswv need not give ksw_align2's
+     * result. It scores each over the full window, as bwa does. */
     const int8_t *sw_mat = mat ? mat : opt->mat;
     #if MATE_SORT    
     extern int mem_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,

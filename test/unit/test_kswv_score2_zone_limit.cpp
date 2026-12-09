@@ -16,7 +16,8 @@
 //
 // The kernels still take a lane group's padded mate length as an int16_t column count; a case below
 // puts a mate that pads past it in a lane group with short jobs and scores only the jobs
-// kswv_window_fits admits, as mem_matesw_batch_pre does.
+// kswv_window_fits admits, the part of mem_matesw_batch_pre's routing (kswv_rescue_admits) that
+// bounds the padded mate; at -A 1 the rest admits every short job.
 //
 // Run through make_kswv as production runs it (both phases, the runtime tier: BWAMEM3_FORCE_TIER
 // selects it), with symmetric scoring and with a --meth freed-cell matrix.
@@ -156,11 +157,8 @@ std::vector<TestPair> zone_batch(int l2, uint32_t seed, bool all_windows) {
 // on at least `min_past` jobs.
 void check_zone_batch(const std::vector<TestPair> &pairs, const bwa_tests::ScoringMatrix &mat,
                       const int8_t *mat25, int xtra, bool use16, int min_past) {
-    int32_t max_ref = 0, max_qry = 0;
-    for (const auto &p : pairs) {
-        if ((int32_t)p.ref.size() > max_ref) max_ref = (int32_t)p.ref.size();
-        if ((int32_t)p.qry.size() > max_qry) max_qry = (int32_t)p.qry.size();
-    }
+    const bwa_tests::PairDims dims = bwa_tests::max_pair_dims(pairs);
+    const int32_t max_ref = dims.max_ref, max_qry = dims.max_qry;
     const std::vector<kswr_t> kern = bwa_tests::run_kswv_batch_runtime(pairs, mat, xtra, max_ref, max_qry,
                                                                        mat25, use16);
     REQUIRE(kern.size() == pairs.size());
@@ -197,8 +195,9 @@ void check_zone_batch(const std::vector<TestPair> &pairs, const bwa_tests::Scori
 // A mate of more than 32,760 bases pads (16-bit quantum) to 32768 columns, which the kernels take as a
 // negative int16_t ncol: no columns run and every job of its lane group loses its rescue. The batch
 // puts such a job (on a 7-row window) first, so it shares the first lane group with short jobs on
-// every tier, and scores on the kernels only the jobs kswv_window_fits admits, as
-// mem_matesw_batch_pre does.
+// every tier, and scores on the kernels only the jobs kswv_window_fits admits, the part of
+// mem_matesw_batch_pre's routing (kswv_rescue_admits) that bounds the padded mate (at -A 1 its
+// score bound holds for every mate the kernels hold, and these windows are short).
 TEST_CASE("kswv_window_fits keeps a mate that pads past 32767 columns off the kernels"
           * doctest::test_suite("unit/kswv")
           * doctest::skip(!bwa_tests::runtime_tier_has_batched_kswv())) {
@@ -224,11 +223,8 @@ TEST_CASE("kswv_window_fits keeps a mate that pads past 32767 columns off the ke
     for (const auto &p : pairs)
         if (kswv_window_fits((int64_t)p.ref.size(), (int)p.qry.size())) batch.push_back(p);
     REQUIRE(batch.size() >= 9);
-    int32_t max_ref = 0, max_qry = 0;
-    for (const auto &p : batch) {
-        if ((int32_t)p.ref.size() > max_ref) max_ref = (int32_t)p.ref.size();
-        if ((int32_t)p.qry.size() > max_qry) max_qry = (int32_t)p.qry.size();
-    }
+    const bwa_tests::PairDims dims = bwa_tests::max_pair_dims(batch);
+    const int32_t max_ref = dims.max_ref, max_qry = dims.max_qry;
     const std::vector<kswr_t> kern = bwa_tests::run_kswv_batch_runtime(batch, mat, xtra, max_ref + 1, max_qry + 16,
                                                                        nullptr, /*use16=*/true);
     REQUIRE(kern.size() == batch.size());

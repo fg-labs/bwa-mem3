@@ -24,6 +24,22 @@ struct TestPair {
     std::string          tag;
 };
 
+// The longest reference and the longest query of a batch, raw (callers add their own kernel
+// capacity slack), for sizing a batched kernel call.
+struct PairDims {
+    int32_t max_ref = 0;
+    int32_t max_qry = 0;
+};
+
+inline PairDims max_pair_dims(const std::vector<TestPair> &pairs) {
+    PairDims d;
+    for (const auto &p : pairs) {
+        if ((int32_t)p.ref.size() > d.max_ref) d.max_ref = (int32_t)p.ref.size();
+        if ((int32_t)p.qry.size() > d.max_qry) d.max_qry = (int32_t)p.qry.size();
+    }
+    return d;
+}
+
 } // namespace bwa_tests
 
 #endif
