@@ -102,6 +102,18 @@ fr_fastq_t *fr_fastq_init(fast_reader_t *fr);
  * header. Called on the thread that calls fr_fastq_next. */
 typedef int (*fr_src_read_f)(void *ctx, void *buf, int len);
 
+/* The segment-start rule above, one byte at a time: 0 for a blank-line byte
+ * ('\n', '\r'), which may come before the first header of a segment that
+ * follows a break; 1 for a byte that starts a header ('@', '>'); -1 for any
+ * other byte, which means the segment does not start at a record. The parser
+ * checks a segment's start with it, and so does a source that checks it
+ * itself to name the cause (read_source.c), so the two cannot drift apart. */
+static inline int fr_segment_head_byte(unsigned char c)
+{
+    if (c == '\n' || c == '\r') return 0;
+    return (c == '@' || c == '>') ? 1 : -1;
+}
+
 /* Bind a parser to a caller-supplied byte source instead of a fast_reader.
  * `read_fn` must be non-NULL (aborts with a message otherwise); `ctx` is passed to every call
  * of `read_fn` and is borrowed. Parsing is the same as for fr_fastq_init: the

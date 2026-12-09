@@ -31,7 +31,9 @@
  *
  * The reader's warnings go to stderr, which is redirected to a file once for
  * the whole run; each call reads what was appended. Failures are printed on
- * the real stderr.
+ * the real stderr. The harness (CHECK, the capture, reader_call) is
+ * reader_call_test_util.h's, and the inputs and their drivers
+ * reader_gen_test_util.h's, shared with read_source_test.c.
  *
  * Build: `make cohort_border_test` (reader TUs only, no bwa-mem3 link).
  */
@@ -42,156 +44,20 @@
 #include "fr_fastq.h"
 #include "framework/temp_path.h"
 #include "fr_fastq_corpus.h"
+#include "reader_call_test_util.h"   /* also the reader link stubs, and this test's err_fatal */
+#include "reader_gen_test_util.h"
 #include "read_arena.h"
 
 #include <assert.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <setjmp.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-/* stage_prof stubs so the reader TUs link without the bwa-mem3 object graph.
- * err_fatal is this test's own: it keeps its message and jumps back to the
- * test, which compares the text with the scan's error. */
-#define READER_LINK_STUBS_NO_ERR_FATAL
-#include "reader_link_stubs.h"
-
-static jmp_buf g_fatal_jmp;
-static char    g_fatal_msg[512];
-
-void err_fatal(const char *header, const char *fmt, ...)
-{
-    (void)header;
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(g_fatal_msg, sizeof g_fatal_msg, fmt, ap);
-    va_end(ap);
-    longjmp(g_fatal_jmp, 1);
-}
-
-static int g_fail = 0;
-static long g_checks = 0;
-static FILE *g_err;   /* the real stderr; fd 2 goes to the capture file while the test runs */
-
-#define CHECK(cond, ...) do {                                         \
-        g_checks++;                                                   \
-        if (!(cond)) {                                                \
-            g_fail = 1;                                               \
-            fprintf(g_err, "FAIL %s:%d: ", __FILE__, __LINE__);       \
-            fprintf(g_err, __VA_ARGS__);                              \
-            fprintf(g_err, "\n");                                     \
-        }                                                             \
-    } while (0)
-
-static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) abort(); return p; }
-static void *xrealloc(void *p, size_t n) { void *q = realloc(p, n ? n : 1); if (!q) abort(); return q; }
-
-/* ---- text building ---------------------------------------------------------------- */
-
-typedef struct { char *buf; size_t len, cap; } sb_t;
-
-static void sb_put(sb_t *b, const char *s, size_t n)
-{
-    if (b->len + n + 1 > b->cap) {
-        size_t c = b->cap ? b->cap : 4096;
-        while (c < b->len + n + 1) c *= 2;
-        b->buf = (char *)xrealloc(b->buf, c);
-        b->cap = c;
-    }
-    memcpy(b->buf + b->len, s, n);
-    b->len += n;
-    b->buf[b->len] = '\0';
-}
-
-static void sb_puts(sb_t *b, const char *s) { sb_put(b, s, strlen(s)); }
-
-/* `len` characters from `alphabet`, wrapped at `wrap` (0: one line), each line
- * ended with `eol`. An empty run is one empty line. */
-static void put_wrapped(sb_t *b, const char *alphabet, size_t len, size_t wrap, const char *eol)
-{
-    const size_t na = strlen(alphabet);
-    size_t done = 0;
-    do {
-        size_t line = (wrap == 0 || len - done < wrap) ? len - done : wrap;
-        for (size_t i = 0; i < line; i++) { char c = alphabet[rnd((unsigned)na)]; sb_put(b, &c, 1); }
-        sb_puts(b, eol);
-        done += line;
-    } while (done < len);
-}
-
-typedef struct {
-    int junk;        /* lines before the first header */
-    int no_final_nl; /* drop the last line ending */
-    int mate;        /* 0: plain names; 1 or 2: "/1" or "/2" on most names */
-} gen_opts_t;
-
-/* `nrec` random records: mostly FASTQ, some
- * FASTA and some empty FASTA records; most reads 1-200 bases, about one in fifty
- * 1-30 kb; occasional comments, CRLF, wrapped lines and blank lines. */
-static void gen_input(sb_t *b, int nrec, const gen_opts_t *o)
-{
-    static const char BASES[] = "ACGTNacgt";
-    static const char QUALS[] = "!#$%&()*+,-./0123456789:;<=>?@ABCDEFGHIJ";
-    if (o->junk) sb_puts(b, "; leading junk\n# more\n\n");
-    for (int i = 0; i < nrec; i++) {
-        const int empty = rnd(40) == 0;
-        const int fasta = empty || rnd(8) == 0;
-        const char *eol = rnd(10) == 0 ? "\r\n" : "\n";
-        size_t len = empty ? 0 : (rnd(50) == 0 ? 1000 + rnd(29001) : 1 + rnd(200));
-        size_t wrap = rnd(4) == 0 ? 1 + rnd(80) : 0;
-        char name[64];
-        if (o->mate && rnd(5) != 0) snprintf(name, sizeof name, "%c%d/%d", o->mate == 2 && rnd(3) == 0 ? 'q' : 'r', i, o->mate);
-        else snprintf(name, sizeof name, "%c%d", o->mate == 2 ? 'q' : 'r', i);
-        sb_puts(b, fasta ? ">" : "@");
-        sb_puts(b, name);
-        if (rnd(4) == 0) sb_puts(b, " some comment 1:N:0");
-        sb_puts(b, eol);
-        if (fasta) {
-            if (len > 0) put_wrapped(b, BASES, len, wrap, eol);
-        } else {
-            put_wrapped(b, BASES, len, wrap, eol);
-            sb_puts(b, "+");
-            sb_puts(b, eol);
-            put_wrapped(b, QUALS, len, rnd(2) ? wrap : 0, eol);
-        }
-        if (rnd(25) == 0) sb_puts(b, eol);
-    }
-    if (o->no_final_nl) {
-        while (b->len > 0 && (b->buf[b->len - 1] == '\n' || b->buf[b->len - 1] == '\r')) b->len--;
-        b->buf[b->len] = '\0';
-    }
-}
-
 /* ---- files and parsers ------------------------------------------------------------ */
-
-typedef struct {
-    const char *buf; size_t len; char *path;
-    int gaps;   /* has bytes other than blank lines between records, which the reader skips */
-} input_t;
-
-typedef struct { fast_reader_t *fr; fr_fastq_t *fp; } fd_parser_t;
-
-static void fdp_open(fd_parser_t *p, const input_t *in)
-{
-    int fd = open(in->path, O_RDONLY);
-    assert(fd >= 0);
-    const char *err = NULL;
-    p->fr = fast_reader_dopen(fd, &err);
-    assert(p->fr != NULL);
-    p->fp = fr_fastq_init(p->fr);
-}
-
-static void fdp_close(fd_parser_t *p)
-{
-    if (p->fp) fr_fastq_destroy(p->fp);
-    if (p->fr) fast_reader_close(p->fr);
-    memset(p, 0, sizeof(*p));
-}
 
 /* Every record end of an input (fr_fastq_tell after each record), plus its
  * length (at, sorted; n entries), and the bases of the first k records (bases[k],
@@ -201,7 +67,7 @@ typedef struct { uint64_t *at; int64_t *bases; int n; } ends_t;
 static void record_ends(const input_t *in, ends_t *e)
 {
     fd_parser_t p;
-    fdp_open(&p, in);
+    fdp_open(&p, in->path);
     int cap = 64;
     e->at = (uint64_t *)xmalloc((size_t)cap * sizeof(uint64_t));
     e->bases = (int64_t *)xmalloc((size_t)cap * sizeof(int64_t));
@@ -272,8 +138,8 @@ static int check_range(const input_t *in, uint64_t beg, uint64_t end, const bseq
     int k = 0, rc, lead_ok = 1;
     if (beg > 0 && in->gaps) {
         uint64_t i = beg;
-        while (i < end && (in->buf[i] == '\n' || in->buf[i] == '\r')) i++;
-        lead_ok = i == end || in->buf[i] == '@' || in->buf[i] == '>';
+        while (i < end && fr_segment_head_byte((unsigned char)in->buf[i]) == 0) i++;
+        lead_ok = i == end || fr_segment_head_byte((unsigned char)in->buf[i]) > 0;
     }
     if (!lead_ok) {
         mem_src_t g = { in->buf + beg, (size_t)(end - beg), 0, &lead, 1, 0 };
@@ -308,8 +174,7 @@ static int check_range(const input_t *in, uint64_t beg, uint64_t end, const bseq
     fr_fastq_destroy(fp);
 
     if (beg > 0 && beg + 1 < end) {
-        const char c = in->buf[beg + 1];
-        if (c != '@' && c != '>' && c != '\n' && c != '\r') {
+        if (fr_segment_head_byte((unsigned char)in->buf[beg + 1]) < 0) {
             mem_src_t sh = { in->buf + beg + 1, (size_t)(end - beg - 1), 0, &lead, 1, 0 };
             fp = fr_fastq_init_src(mem_src_read, &sh);
             while ((rc = fr_fastq_next(fp, &r)) == 1) {}
@@ -342,60 +207,7 @@ static void check_breaks(const input_t *in, const ends_t *e, const uint64_t *brk
     fr_fastq_destroy(fp);
 }
 
-/* ---- the reader, with its stderr and err_fatal captured ----------------------------- */
-
-/* fd 2 is a dup of g_cap_fd for the whole run, so the two share one file offset:
- * what the reader prints in a call is the bytes appended to the file meanwhile. */
-static int g_cap_fd = -1;
-static char *g_cap_path = NULL;
-
-typedef struct {
-    bseq1_t *seqs; int n; int64_t size; read_arena_t *arena;
-    int fatal;           /* err_fatal was called; message in g_fatal_msg */
-    char warn[256];      /* what it printed to stderr */
-} reader_call_t;
-
-static void reader_call(int64_t chunk, void *k1, void *k2, reader_call_t *c)
-{
-    memset(c, 0, sizeof(*c));
-    fflush(stderr);
-    const off_t b0 = lseek(g_cap_fd, 0, SEEK_END);
-    if (b0 < 0) abort();
-    g_fatal_msg[0] = '\0';
-    if (setjmp(g_fatal_jmp) == 0) {
-        c->seqs = bseq_read_fast(chunk, &c->n, k1, k2, &c->size, &c->arena, 0);
-    } else {
-        /* The reader's partial batch is abandoned, as at a real abort: the
-         * longjmp skips its cleanup, so its record array and arena leak until
-         * the test exits (one partial batch per call that aborts). Accepted
-         * rather than install a bseq_diag_t sink, which would route BSEQ_FATAL
-         * away from err_fatal and stop this from testing the abort path. */
-        c->fatal = 1;
-        c->seqs = NULL; c->n = 0; c->arena = NULL;
-    }
-    fflush(stderr);
-    const off_t sz = lseek(g_cap_fd, 0, SEEK_END);
-    size_t want = sz > b0 ? (size_t)(sz - b0) : 0;
-    if (want >= sizeof c->warn) want = sizeof c->warn - 1;
-    ssize_t got = want ? pread(g_cap_fd, c->warn, want, b0) : 0;
-    c->warn[got > 0 ? got : 0] = '\0';
-}
-
-/* reader_call passes copy_comment = 0, so no read has a comment to free. */
-static void reader_free(reader_call_t *c)
-{
-    free(c->seqs);
-    if (c->arena) read_arena_destroy(c->arena);
-}
-
 /* ---- one run ------------------------------------------------------------------------ */
-
-typedef struct {
-    const char *name;
-    input_t in[2];
-    int paired;
-    ends_t ends[2];
-} corpus_t;
 
 static long g_batches = 0, g_runs = 0, g_warns = 0, g_errors = 0, g_cut_mid = 0, g_last = 0;
 /* Warnings by kind: [0] the 2nd file ran out, [1] the 1st did; with a batch, or at the end. */
@@ -418,13 +230,13 @@ static int advance(fd_parser_t *a, fd_parser_t *b, int k)
 /* One scan and one reader, batch by batch. With skip > 0 both start after the
  * first `skip` records (pairs) of the input, and the scan is given NULL err and
  * warn: then the reader's warning decides the dropped records. */
-static void run_one(const corpus_t *c, int64_t task, int bufsz, int skip)
+static void run_one(const corpus_t *c, const ends_t *ends, int64_t task, int bufsz, int skip)
 {
     char what[256];
     fd_parser_t s1, s2, r1, r2;
     memset(&s2, 0, sizeof s2); memset(&r2, 0, sizeof r2);
-    fdp_open(&s1, &c->in[0]); fdp_open(&r1, &c->in[0]);
-    if (c->paired) { fdp_open(&s2, &c->in[1]); fdp_open(&r2, &c->in[1]); }
+    fdp_open(&s1, c->in[0].path); fdp_open(&r1, c->in[0].path);
+    if (c->paired) { fdp_open(&s2, c->in[1].path); fdp_open(&r2, c->in[1].path); }
     if (skip > 0 && !(advance(&s1, &s2, skip) && advance(&r1, &r2, skip))) {
         fdp_close(&s1); fdp_close(&s2); fdp_close(&r1); fdp_close(&r2);
         return;
@@ -450,23 +262,23 @@ static void run_one(const corpus_t *c, int64_t task, int bufsz, int skip)
         const char *err = (const char *)1, *warn = (const char *)1;
         int rs = nullp ? cohort_scan_next(scan, task, &d, NULL, NULL) : cohort_scan_next(scan, task, &d, &err, &warn);
         reader_call_t rc;
-        reader_call(task, r1.fp, c->paired ? r2.fp : NULL, &rc);
+        reader_call(task, r1.fp, c->paired ? r2.fp : NULL, 0, &rc);
 
         /* Status, error and warning. */
         if (rc.fatal) {
             g_errors++;
-            if (strstr(g_fatal_msg, "while draining") != NULL) {
+            if (strstr(rc.fatal_msg, "while draining") != NULL) {
                 g_err_site[2]++;
                 /* Records of the 1st input were left at the start of this call. */
-                const ends_t *e = &c->ends[0];
+                const ends_t *e = &ends[0];
                 if (e->n > 1 && prev_end[0] < e->at[e->n - 2]) g_err_drain_reads++;
             } else {
-                g_err_site[strstr(g_fatal_msg, "2nd input") != NULL]++;
+                g_err_site[strstr(rc.fatal_msg, "2nd input") != NULL]++;
             }
             fatal = 1;
-            CHECK(rs == -2, "%s: the reader aborted (\"%s\"), the scan returned %d", what, g_fatal_msg, rs);
-            CHECK(nullp || rs != -2 || (err && strcmp(err, g_fatal_msg) == 0), "%s: scan error \"%s\", reader \"%s\"",
-                  what, err ? err : "(null)", g_fatal_msg);
+            CHECK(rs == -2, "%s: the reader aborted (\"%s\"), the scan returned %d", what, rc.fatal_msg, rs);
+            CHECK(nullp || rs != -2 || (err && strcmp(err, rc.fatal_msg) == 0), "%s: scan error \"%s\", reader \"%s\"",
+                  what, err ? err : "(null)", rc.fatal_msg);
             reader_free(&rc);
             break;
         }
@@ -513,7 +325,7 @@ static void run_one(const corpus_t *c, int64_t task, int bufsz, int skip)
         for (int f = 0; f < n_inputs; f++) {
             CHECK(d.ubeg[f] == prev_end[f], "%s: ubeg[%d] %llu, want %llu", what, f,
                   (unsigned long long)d.ubeg[f], (unsigned long long)prev_end[f]);
-            CHECK(d.uend[f] >= d.ubeg[f] && d.uend[f] <= c->in[f].len && is_end(&c->ends[f], d.uend[f]),
+            CHECK(d.uend[f] >= d.ubeg[f] && d.uend[f] <= c->in[f].len && is_end(&ends[f], d.uend[f]),
                   "%s: uend[%d] %llu is not a record end", what, f, (unsigned long long)d.uend[f]);
         }
         if (!c->paired) CHECK(d.ubeg[1] == 0 && d.uend[1] == 0, "%s: a range for a 2nd input", what);
@@ -553,7 +365,7 @@ static void run_one(const corpus_t *c, int64_t task, int bufsz, int skip)
             char w2[300];
             snprintf(w2, sizeof w2, "%s, task %lld, bufsz %d, skip %d, input %d", c->name, (long long)task, bufsz,
                      skip, f + 1);
-            check_breaks(&c->in[f], &c->ends[f], brk[f], nbrk[f], w2);
+            check_breaks(&c->in[f], &ends[f], brk[f], nbrk[f], w2);
             g_seg_breaks += nbrk[f];
         }
         free(brk[f]);
@@ -571,12 +383,14 @@ static void add_task(int64_t *t, int *nt, int64_t v)
 
 static void run_corpus(corpus_t *c)
 {
+    ends_t ends[2];
+    memset(ends, 0, sizeof ends);
     for (int f = 0; f < (c->paired ? 2 : 1); f++) {
         c->in[f].path = bwa_test_write_temp("cohort_border", c->in[f].buf, c->in[f].len);
-        record_ends(&c->in[f], &c->ends[f]);
+        record_ends(&c->in[f], &ends[f]);
     }
     /* Record counts and bases, as the reader sees them (an error ends the count). */
-    const ends_t *e1 = &c->ends[0], *e2 = &c->ends[1];
+    const ends_t *e1 = &ends[0], *e2 = &ends[1];
     const int n1 = e1->n - 1, n2 = c->paired ? e2->n - 1 : 0;
     const int64_t total = e1->bases[n1] + (c->paired ? e2->bases[n2] : 0), nrec = n1 + n2;
     /* Bases of the first k pairs (or 2k reads): a batch size the input meets
@@ -609,31 +423,26 @@ static void run_corpus(corpus_t *c)
     for (size_t b = 0; b < sizeof BUFSZ / sizeof BUFSZ[0]; b++) {
         if (BUFSZ[b] == 0) unsetenv("FR_FASTQ_TEST_BUFSZ");
         else { char v[32]; snprintf(v, sizeof v, "%d", BUFSZ[b]); setenv("FR_FASTQ_TEST_BUFSZ", v, 1); }
-        for (int t = 0; t < nt; t++) run_one(c, tasks[t], BUFSZ[b], 0);
+        for (int t = 0; t < nt; t++) run_one(c, ends, tasks[t], BUFSZ[b], 0);
     }
     unsetenv("FR_FASTQ_TEST_BUFSZ");
     /* Scans that start past the first record, or half of the input, with NULL err and warn. */
     const int skips[2] = { 1, min_n / 2 };
     for (int k = 0; k < 2; k++) {
         if (skips[k] < 1 || (k == 1 && skips[1] == skips[0])) continue;
-        run_one(c, 1, 0, skips[k]);
-        run_one(c, tasks[1], 0, skips[k]);
-        run_one(c, exact_h > 0 ? exact_h : 7, 0, skips[k]);
+        run_one(c, ends, 1, 0, skips[k]);
+        run_one(c, ends, tasks[1], 0, skips[k]);
+        run_one(c, ends, exact_h > 0 ? exact_h : 7, 0, skips[k]);
     }
     for (int f = 0; f < (c->paired ? 2 : 1); f++) {
         unlink(c->in[f].path); free(c->in[f].path); c->in[f].path = NULL;
-        free(c->ends[f].at); free(c->ends[f].bases);
+        free(ends[f].at); free(ends[f].bases);
     }
 }
 
 static void run_text_gaps(const char *name, const char *t1, size_t l1, const char *t2, size_t l2, int gaps)
 {
-    corpus_t c;
-    memset(&c, 0, sizeof c);
-    c.name = name;
-    c.in[0].buf = t1; c.in[0].len = l1; c.in[0].gaps = gaps;
-    if (t2) { c.paired = 1; c.in[1].buf = t2; c.in[1].len = l2; c.in[1].gaps = gaps; }
-    run_corpus(&c);
+    run_text_with(run_corpus, name, t1, l1, t2, l2, gaps);
 }
 
 static void run_text(const char *name, const char *t1, size_t l1, const char *t2, size_t l2)
@@ -643,27 +452,13 @@ static void run_text(const char *name, const char *t1, size_t l1, const char *t2
 
 static void run_generated(const char *name, int n1, int n2, int paired, gen_opts_t o1, gen_opts_t o2)
 {
-    sb_t a = { 0 }, b = { 0 };
-    gen_input(&a, n1, &o1);
-    if (paired) gen_input(&b, n2, &o2);
-    run_text(name, a.buf, a.len, paired ? b.buf : NULL, paired ? b.len : 0);
-    free(a.buf); free(b.buf);
+    run_generated_with(run_corpus, name, n1, n2, paired, o1, o2);
 }
 
 int main(void)
 {
-    g_err = stderr;
-    char cap_tmpl[BWA_TEST_PATH_MAX];
-    g_cap_fd = bwa_test_mkstemp(cap_tmpl, sizeof cap_tmpl, "cohort_border_stderr");
-    if (g_cap_fd < 0) return 2;
-    g_cap_path = cap_tmpl;
     /* Send fd 2 to the capture file for the run, and failures to the real stderr. */
-    fflush(stderr);
-    const int real_err = dup(2);
-    if (real_err < 0 || dup2(g_cap_fd, 2) < 0) return 2;
-    g_err = fdopen(real_err, "w");
-    if (g_err == NULL) return 2;
-    setvbuf(g_err, NULL, _IOLBF, 0);
+    if (capture_begin("cohort_border_stderr") != 0) return 2;
 
     /* FNV-1a reference values. */
     CHECK(cohort_name_hash("", 0) == 0xcbf29ce484222325ULL, "FNV-1a of the empty name");
@@ -682,30 +477,18 @@ int main(void)
     }
 
     /* The shared corpus, single-end, and each case as both files of a pair. */
-    for (size_t i = 0; i < sizeof CASES / sizeof CASES[0]; i++) {
-        run_text(CASES[i].name, CASES[i].payload, CASES[i].len, NULL, 0);
-        char nm[128];
-        snprintf(nm, sizeof nm, "%s (paired with itself)", CASES[i].name);
-        run_text(nm, CASES[i].payload, CASES[i].len, CASES[i].payload, CASES[i].len);
-    }
-    {
-        static char fuzz[64 * 1024];
-        size_t n = make_fuzz_payload(fuzz, sizeof fuzz);
-        run_text("fuzz payload", fuzz, n, NULL, 0);
-    }
+    run_shared_cases(run_corpus);
 
     /* Generated inputs. */
-    const gen_opts_t plain = { 0, 0, 0 }, junky = { 1, 1, 0 };
-    const gen_opts_t m1 = { 0, 0, 1 }, m2 = { 0, 0, 2 }, m1j = { 1, 0, 1 }, m2n = { 0, 1, 2 };
-    run_generated("single-end, odd count", 301, 0, 0, plain, plain);
-    run_generated("single-end, even count, junk, no final newline", 300, 0, 0, junky, junky);
-    run_generated("interleaved", 400, 0, 0, m1, m1);
-    run_generated("paired, equal", 300, 300, 1, m1, m2);
-    run_generated("paired, equal, junk and no final newline", 250, 250, 1, m1j, m2n);
-    run_generated("paired, 1st shorter by 1", 200, 201, 1, m1, m2);
-    run_generated("paired, 1st shorter by 9", 200, 209, 1, m1, m2);
-    run_generated("paired, 2nd shorter by 1", 201, 200, 1, m1, m2);
-    run_generated("paired, 2nd shorter by 9", 209, 200, 1, m1, m2);
+    run_generated("single-end, odd count", 301, 0, 0, GEN_PLAIN, GEN_PLAIN);
+    run_generated("single-end, even count, junk, no final newline", 300, 0, 0, GEN_JUNKY, GEN_JUNKY);
+    run_generated("interleaved", 400, 0, 0, GEN_M1, GEN_M1);
+    run_generated("paired, equal", 300, 300, 1, GEN_M1, GEN_M2);
+    run_generated("paired, equal, junk and no final newline", 250, 250, 1, GEN_M1J, GEN_M2N);
+    run_generated("paired, 1st shorter by 1", 200, 201, 1, GEN_M1, GEN_M2);
+    run_generated("paired, 1st shorter by 9", 200, 209, 1, GEN_M1, GEN_M2);
+    run_generated("paired, 2nd shorter by 1", 201, 200, 1, GEN_M1, GEN_M2);
+    run_generated("paired, 2nd shorter by 9", 209, 200, 1, GEN_M1, GEN_M2);
     {
         /* Both files end in empty records and the 2nd is longer: a batch of
          * empty pairs that reaches the end of the 1st file has no bases, so
@@ -772,16 +555,11 @@ int main(void)
           "borders served as breaks %ld times, shifted %ld times, before skipped bytes %ld times",
           g_seg_breaks, g_seg_shift, g_gap_rejects);
 
-    fflush(stderr);
-    dup2(real_err, 2);
-    close(g_cap_fd);
-    unlink(g_cap_path);
+    capture_end();
     if (g_fail) {
-        fprintf(g_err, "cohort_border_test: FAILED (%ld checks)\n", g_checks);
-        fclose(g_err);
+        fprintf(g_out, "cohort_border_test: FAILED (%ld checks)\n", g_checks);
         return 1;
     }
-    fclose(g_err);
     printf("cohort_border_test: PASS (%ld checks, %ld runs (%ld started mid-input), %ld batches, %ld warnings, "
            "%ld reader errors, %ld borders served as breaks, %ld shifted borders rejected)\n",
            g_checks, g_runs, g_skip_runs, g_batches, g_warns, g_errors, g_seg_breaks, g_seg_shift);

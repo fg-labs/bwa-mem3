@@ -358,6 +358,25 @@ reviews:
         test/cohort_border_test.c is the differential check against
         bseq_read_fast and serves the ranges with breaks at the borders;
         confirm it still covers the change.
+    - path: "src/read_source.{c,h}"
+      instructions: >-
+        The byte source that serves a queue of segments (batch byte ranges) to
+        the FASTQ parser. Flag: a segment's end not followed by FR_SRC_BREAK
+        before the callback is asked for the next segment (the parser would
+        then wait on the callback, which may block, to finish the batch it is
+        reading); a first segment not marked input_start served without a
+        leading break; a pread that fails with anything but EINTR, or a file
+        that ends inside a segment (pread returning 0 before the segment's bytes
+        are all read), treated as anything but an error (retrying EINTR, and
+        looping over short reads until every requested byte has arrived, as
+        rs_copy does, are correct); a memory buffer not released
+        exactly once; the callback called again after RS_SEG_END or an error; a
+        segment after one marked input_end read on instead of rejected; the
+        segment-start check not done with the parser's fr_segment_head_byte.
+        test/read_source_test.c serves batches from cohort_scan_next in any
+        subset and order (batch 0 first and a last batch last, as the contract
+        requires) and compares them with the reader's; confirm it still covers
+        the change.
     - path: "src/fast_reader_bseq.c"
       instructions: >-
         cohort_scan_next (src/cohort_border.c) copies the batch loop of
