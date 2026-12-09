@@ -1056,8 +1056,8 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
     if (vacuous_meth_k)
         fprintf(stderr, "FAIL: RB_KMAX=%d under RB_METH narrowed no --meth job at K > 5, or checked no relation "
                         "view at K > 5 (b2=%ld, relation views=%ld)\n", g_kmax, nmeth_klong_b2, nrel_klong_view);
-    /* Lazy score2 never runs at an insertion gap open of 0 (rb_lazy_s2_ok): ksw_align2, which
-     * computes the pending score2, is not exact there. */
+    /* Lazy score2 never runs at an insertion gap open of 0 (rb_lazy_s2_ok), which keeps it eager
+     * there until lazy score2 at o_ins 0 is validated on its own. */
     if (npend_ins0) fprintf(stderr, "FAIL: %ld score2 left pending at insertion gap open 0\n", npend_ins0);
     /* RB_LAZY outside --meth must have left some parent's score2 pending, unless every batch was drawn
      * at an insertion gap open of 0 (a fixed RB_SCORING), where the check above is the whole test. */

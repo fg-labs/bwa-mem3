@@ -1,28 +1,28 @@
 // test/unit/test_ksw_open0_lazy_f.cpp
 //
-// Insertion gap open 0 (-O x,0): the scalar ksw_align2 8-bit kernel against an
-// exact local Smith-Waterman (Gotoh, asymmetric gaps) and against kswv.
+// Insertion gap open 0 (-O x,0): the scalar ksw_align2 kernels against an exact
+// local Smith-Waterman (Gotoh, asymmetric gaps) and against kswv.
 //
-// ksw_u8's lazy-F loop stops once no lane's carried F, extended once more, beats
-// H - (o_ins + e_ins). With o_ins = 0 that test is met with equality right after
-// the carried F raised H, so the loop can stop before the F has crossed into the
-// next segment, and the kernel misses alignments whose best path runs an
-// insertion across a stripe boundary (ksw_i16 has the same stop test). kswv (and
-// the rescue band kernels, which match kswv) score them exactly. Lazy rescue
-// score2 (mem_pe_lazy_s2_scalar, mem_pe_lazy_score2_one) needs ksw_align2's
-// forward pass to reproduce kswv field for field, which fails at o_ins = 0, so
-// rb_lazy_s2_ok keeps lazy score2 off there. The kernels match upstream's, so the
-// other ksw_align2 callers stay as upstream scores them.
+// ksw_u8's and ksw_i16's lazy-F loops stop once no lane's carried F, extended once
+// more, beats H - (o_ins + e_ins). That test must use H as stored before this
+// pass's carried F raised it: against the raised H, an insertion gap open of 0
+// meets the test with equality, the loop stops before the F has crossed into the
+// next segment, and the kernel misses alignments whose best path runs an insertion
+// across a stripe boundary. These cases pin ksw_align2 to kswv field for field
+// (score, te, qe, score2, te2, tb, qb) at o_ins 0 as well as above it; kswv (and the rescue
+// band kernels, which match kswv) score them exactly.
 
 #include <algorithm>
 #include <cstdint>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "doctest/doctest.h"
 
 #include "ksw.h"
 #include "ksw_runner.h"
+#include "kswr_cmp.h"
 #include "kswv_runner.h"
 #include "scoring.h"
 #include "seqpair.h"
@@ -89,33 +89,44 @@ bwa_tests::TestPair mutated_pair(std::mt19937 &rng, int qlen, int rlen)
 
 struct Gaps { int a, b, o_del, e_del, o_ins, e_ins; };
 
-// Returns how many pairs ksw_align2's forward pass reports differently from kswv
-// (score, te, qe, score2 or te2); kswv must match the exact score on every pair.
-int scalar_vs_kswv(const Gaps &g)
+std::vector<bwa_tests::TestPair> mutated_pairs(int n)
 {
-    auto mat = bwa_tests::build_scoring_matrix(g.a, g.b, 1);
     std::mt19937 rng(20261206);
     std::vector<bwa_tests::TestPair> pairs;
-    for (int i = 0; i < 300; ++i) {
+    for (int i = 0; i < n; ++i) {
         const int qlen = draw(rng, 60, 150);
         pairs.push_back(mutated_pair(rng, qlen, qlen + draw(rng, 20, 400)));
     }
+    return pairs;
+}
+
+// Returns how many pairs ksw_align2 (forward and reverse pass) reports differently
+// from kswv (score, te, qe, score2, te2, tb or qb); kswv must match the exact score on every pair.
+// use16 runs both at 16 bits (ksw_i16 and getScores16) instead of 8 (ksw_u8 and
+// getScores8), on the first 150 pairs (the 16-bit kernels are slower; that keeps
+// the case in the unit budget).
+int scalar_vs_kswv(const Gaps &g, bool use16 = false)
+{
+    auto mat = bwa_tests::build_scoring_matrix(g.a, g.b, 1);
+    const auto pairs = mutated_pairs(use16 ? 150 : 300);
     const int minsc = 30 * g.a;
-    const int xtra = KSW_XSUBO | KSW_XBYTE | minsc;
-    const auto v = bwa_tests::run_kswv_batch_gaps(pairs, mat, g.o_del, g.e_del, g.o_ins, g.e_ins, xtra);
+    // KSW_XSTART: the reverse pass too (the --meth scalar rescue runs it), so tb and qb are compared;
+    // below minsc both skip it (kswr_coords_eq).
+    const int xtra = KSW_XSUBO | KSW_XSTART | (use16 ? 0 : KSW_XBYTE) | minsc;
+    const auto v = bwa_tests::run_kswv_batch_gaps(pairs, mat, g.o_del, g.e_del, g.o_ins, g.e_ins, xtra, use16);
     REQUIRE(v.size() == pairs.size());
     int kswv_bad = 0, scalar_bad = 0;
     for (size_t i = 0; i < pairs.size(); ++i) {
         const auto &p = pairs[i];
         const int ex = exact_sw(p.qry, p.ref, mat.data(), g.o_del, g.e_del, g.o_ins, g.e_ins);
-        if (ex + std::max(g.b, g.a) >= 250) continue;   // past the 8-bit kernels' exact range
+        if (!use16 && ex + std::max(g.b, g.a) >= 250) continue;   // past the 8-bit kernels' exact range
         const kswr_t s = bwa_tests::run_scalar_ksw_gaps(p, mat, g.o_del, g.e_del, g.o_ins, g.e_ins, xtra);
         kswv_bad += v[i].score != ex;
         scalar_bad += s.score != ex || s.te != v[i].te || s.qe != v[i].qe || s.score2 != v[i].score2
-                      || s.te2 != v[i].te2;
+                      || s.te2 != v[i].te2 || !bwa_tests::kswr_coords_eq(s, v[i], minsc);
     }
-    MESSAGE("o_del=" << g.o_del << " o_ins=" << g.o_ins << " e_ins=" << g.e_ins << ": kswv score != exact: "
-            << kswv_bad << ", ksw_align2 (score, te, qe, score2, te2) != kswv: " << scalar_bad << " of "
+    MESSAGE(std::string(use16 ? "16-bit" : "8-bit") << " o_del=" << g.o_del << " o_ins=" << g.o_ins << " e_ins=" << g.e_ins << ": kswv score != exact: "
+            << kswv_bad << ", ksw_align2 (score, te, qe, score2, te2, tb, qb) != kswv: " << scalar_bad << " of "
             << pairs.size());
     CHECK(kswv_bad == 0);
     return scalar_bad;
@@ -127,10 +138,10 @@ TEST_SUITE_BEGIN("unit/rescue_lazy");
 
 // The lazy score2 scalar path's contract (mem_pe_lazy_s2_scalar,
 // mem_pe_lazy_score2_one): ksw_align2's forward pass equals kswv field for field
-// (score, te, qe, score2, te2). It holds wherever the insertion gap open is
-// positive, a deletion open of 0 included (E has no lazy loop), on mates with
-// insertions, deletions, mismatches and N; test_kswv_correctness.cpp covers the
-// default scoring.
+// (score, te, qe, score2, te2; tb and qb from the reverse pass too). It holds at a positive insertion gap open, a
+// deletion open of 0 included (E has no lazy loop), on mates with insertions,
+// deletions, mismatches and N, and at an insertion gap open of 0 (the next case);
+// test_kswv_correctness.cpp covers the default scoring.
 TEST_CASE("ksw_align2 reproduces kswv at a positive insertion gap open")
 {
     for (const Gaps g : {Gaps{1, 9, 10, 3, 1, 5}, Gaps{1, 4, 0, 1, 1, 1}}) {
@@ -139,21 +150,27 @@ TEST_CASE("ksw_align2 reproduces kswv at a positive insertion gap open")
     }
 }
 
-// A witness of a known kernel defect, not a contract: at o_ins 0 ksw_align2 is not
-// exact (kswv is), which is why rb_lazy_s2_ok keeps lazy score2 off there; the gate
-// itself is checked in test_mem_pe_lazy_arm.cpp. Only the e_ins 1 scoring, where a
-// fifth of the pairs differ, is asserted; at 1,9,10,3,0,5 (the scoring that showed
-// the defect in CI) few do, so that count is reported, not asserted. If the check
-// fails, either the lazy-F stop was made exact at o_ins 0 (then invert this case and
-// lift the gate) or the generator stopped making stripe-crossing insertions (then fix
-// the generator).
-TEST_CASE("known defect: ksw_align2 is not exact at insertion gap open 0, so lazy score2 stays off there")
+// Insertion gap open 0: the lazy-F stop test compares against H before the
+// carried F raised it, so an insertion that crosses a stripe boundary keeps
+// propagating. Before that fix 102 of these 300 pairs differed at 1,4,6,1,0,1
+// and 2 at 1,9,10,3,0,5, the scoring that showed the defect in CI.
+TEST_CASE("ksw_align2 reproduces kswv at an insertion gap open of 0")
 {
-    scalar_vs_kswv(Gaps{1, 9, 10, 3, 0, 5});
-    CHECK_MESSAGE(scalar_vs_kswv(Gaps{1, 4, 6, 1, 0, 1}) > 0,
-                  "ksw_align2 matched kswv on every pair at o_ins 0: if the kernel is now exact there, "
-                  "invert this case and lift rb_lazy_s2_ok; otherwise the generator lost its "
-                  "stripe-crossing insertions");
+    for (const Gaps g : {Gaps{1, 9, 10, 3, 0, 5}, Gaps{1, 4, 6, 1, 0, 1}}) {
+        CAPTURE(g.o_del); CAPTURE(g.o_ins); CAPTURE(g.e_ins);
+        CHECK(scalar_vs_kswv(g) == 0);
+    }
+}
+
+// The same stop test in ksw_i16, which ksw_align2 runs without KSW_XBYTE, against
+// kswv's 16-bit kernel, field for field. Before the fix 30 of the 150 pairs
+// differed at 1,4,6,1,0,1.
+TEST_CASE("ksw_align2's 16-bit kernel reproduces kswv at insertion gap opens of 0 and above")
+{
+    for (const Gaps g : {Gaps{1, 4, 6, 1, 0, 1}, Gaps{1, 4, 6, 1, 6, 1}}) {
+        CAPTURE(g.o_del); CAPTURE(g.o_ins); CAPTURE(g.e_ins);
+        CHECK(scalar_vs_kswv(g, true) == 0);
+    }
 }
 
 TEST_SUITE_END();

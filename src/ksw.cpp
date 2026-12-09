@@ -43,6 +43,7 @@
     #include "simd_compat.h"
 #else
     #include <emmintrin.h>
+    #include <smmintrin.h>   /* _mm_testz_si128 (SSE4.1, the x86 floor) */
     #if defined(__SSSE3__)
         #include <tmmintrin.h>
     #endif
@@ -155,7 +156,7 @@ static kswr_t ksw_u8(kswq_t *q, int tlen, const uint8_t *target,
 	}
 	// the core loop
 	for (i = 0; i < tlen; ++i) {
-		int j, k, cmp, imax;
+		int j, k, imax;
 		__m128i e, h, t, f = zero, max = zero, *S = q->qp + target[i] * slen; // s is the 1st score vector
 		h = _mm_load_si128(H0 + slen - 1); // h={2,5,8,11,14,17,-1,-1} in the above example
 		h = _mm_slli_si128(h, 1); // h=H(i-1,-1); << instead of >> because x64 is little-endian
@@ -186,16 +187,30 @@ static kswr_t ksw_u8(kswq_t *q, int tlen, const uint8_t *target,
 			h = _mm_load_si128(H0 + j); // h=H'(i-1,j)
 		}
 		// NB: we do not need to set E(i,j) as we disallow adjecent insertion and then deletion
+		/* The lazy-F loop stops once no lane's carried F, less e_ins, beats H - (o_ins + e_ins),
+		 * with H as stored before this pass's carried F raises it (the main loop's H, or one an
+		 * earlier pass raised): that H's own F was already carried forward, so the carried F has
+		 * nothing left to add. Testing against the raised H instead gives the same answer when
+		 * o_ins > 0 (with o_ins + e_ins within the lane), but at o_ins == 0 it holds with equality
+		 * right after F raised H and stops before F crosses into the next stripe. */
 		for (k = 0; LIKELY(k < 16); ++k) { // this block mimics SWPS3; NB: H(i,j) updated in the lazy-F loop cannot exceed max
 			f = _mm_slli_si128(f, 1);
 			for (j = 0; LIKELY(j < slen); ++j) {
 				h = _mm_load_si128(H1 + j);
-				h = _mm_max_epu8(h, f); // h=H'(i,j)
-				_mm_store_si128(H1 + j, h);
+				_mm_store_si128(H1 + j, _mm_max_epu8(h, f)); // H'(i,j)
 				h = _mm_subs_epu8(h, oe_ins);
 				f = _mm_subs_epu8(f, e_ins);
-				cmp = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_subs_epu8(f, h), zero));
-				if (UNLIKELY(cmp == 0xffff)) goto end_loop16;
+				/* Stop when the saturating F - (H - (o_ins + e_ins)) is zero in every lane. Both forms
+				 * below test exactly that; which is faster depends on the tier (measured with clang 19:
+				 * the ptest form is faster on NEON and on most SSE4.1/AVX2 hosts; AVX-512BW keeps
+				 * compare-and-movemask, which clang lowers to a mask compare and kortest and which was
+				 * faster on Sapphire Rapids, though Zen 4 preferred ptest there). */
+#if defined(__AVX512BW__)
+				if (UNLIKELY(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_subs_epu8(f, h), zero)) == 0xffff)) goto end_loop16;
+#else
+				t = _mm_subs_epu8(f, h);
+				if (UNLIKELY(_mm_testz_si128(t, t))) goto end_loop16;
+#endif
 			}
 		}
 end_loop16:
@@ -297,10 +312,9 @@ static kswr_t ksw_i16(kswq_t *q, int tlen, const uint8_t *target, int _o_del, in
 		}
 		for (k = 0; LIKELY(k < 16); ++k) {
 			f = _mm_slli_si128(f, 2);
-			for (j = 0; LIKELY(j < slen); ++j) {
+			for (j = 0; LIKELY(j < slen); ++j) { // the stop test uses H before F raises it; see ksw_u8
 				h = _mm_load_si128(H1 + j);
-				h = _mm_max_epi16(h, f);
-				_mm_store_si128(H1 + j, h);
+				_mm_store_si128(H1 + j, _mm_max_epi16(h, f));
 				h = _mm_subs_epu16(h, oe_ins);
 				f = _mm_subs_epu16(f, e_ins);
 				if(UNLIKELY(!_mm_movemask_epi8(_mm_cmpgt_epi16(f, h)))) goto end_loop8;

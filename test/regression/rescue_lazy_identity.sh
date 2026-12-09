@@ -47,12 +47,13 @@
 #                         BWA3_RESCUE_LAZY=0, with rescue parents pruned (an
 #                         insertion extend of 6 keeps pruning on; the check
 #                         counts only where some were, as lazy score2 would
-#                         plan those). The pending score2 is computed by
-#                         ksw_align2, which is not exact at an insertion gap
-#                         open of 0 (rb_lazy_s2_ok). The leg has its own pairs
-#                         (below), whose unseedable mates also carry short
-#                         insertions, so lazy score2 there would abort
-#                         ("ksw_align2 disagrees with the banded result")
+#                         plan those). rb_lazy_s2_ok keeps lazy score2 off at
+#                         an insertion gap open of 0; before ksw_align2, which
+#                         computes a pending score2, was made exact there
+#                         (#883), lazy score2 on this leg's own pairs (below),
+#                         whose unseedable mates also carry short insertions,
+#                         aborted ("ksw_align2 disagrees with the banded
+#                         result")
 #
 # The lazy legs compute a pending score2 where the emit reads it (inline reads):
 # no pair may be redone. The legs that leave score2 pending (default PE, the
@@ -191,9 +192,10 @@ with open('m2.fq', 'w') as f: f.write(conv(r2, 'G', 'A'))
 
 # The -O 6,0 leg's fixture, on ref.fa with its own generator (the other legs'
 # reads are unchanged): concordant pairs, and rescue pairs whose unseedable mate
-# also carries 1 to 4 extra bases at about 3% of positions. ksw_align2 misses
-# some of those insertions at an insertion gap open of 0, so lazy score2 there
-# would abort ("ksw_align2 disagrees with the banded result") or change csub.
+# also carries 1 to 4 extra bases at about 3% of positions. Before ksw_align2
+# was made exact at an insertion gap open of 0 (#883) it missed some of those
+# insertions there, so lazy score2 aborted ("ksw_align2 disagrees with the
+# banded result") or changed csub; the leg keeps checking the gate stays off.
 irnd = random.Random(20261206)
 def with_insertions(m):
     out = []

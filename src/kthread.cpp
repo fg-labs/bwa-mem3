@@ -100,8 +100,8 @@ static int get_pcore_count() {
  *    pair's result independently of its lane group: the banded extension
  *    kernels since PR #565 (test_bandedswa_lane_indep.cpp), and the kswv
  *    mate-rescue kernels, which score every pair of mixed-length and partial
- *    batches exactly, as the scalar ksw_align2 does at an insertion gap open
- *    above 0 (test_kswv_correctness.cpp, test_ksw_open0_lazy_f.cpp,
+ *    batches exactly, as the scalar ksw_align2 does
+ *    (test_kswv_correctness.cpp, test_ksw_open0_lazy_f.cpp,
  *    test_kswv_mixed_qlen.cpp) and whose banded rescue path is exact per job
  *    (rescue_band.h). The 8-bit vs 16-bit choice is made per pair in both.
  * Measured: unsorted output at -t 1, 7 and 16 with a fixed -K was identical on

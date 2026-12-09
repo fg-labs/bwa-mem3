@@ -882,16 +882,17 @@ explicit `-I`, or a very long mate) and a mate of more than 32,752 bases, which 
 column count cannot hold once padded, run the scalar `ksw_align2` over the whole window, as bwa
 does. A window whose row count plus the mate's length is more than 32768 runs on the kernels only
 where that gives `ksw_align2`'s result whatever else is staged: at an insertion gap open above 0
-(at `-O x,0` `ksw_align2` can miss an insertion that crosses a stripe,
-[#867](https://github.com/fg-labs/bwa-mem3/issues/867), so there every such window keeps
-`ksw_align2`'s scores, which bwa's are too), with a mate short enough that no 16-bit score can
+(at `-O x,0` every such window still keeps the scalar route; its scores are now exact
+since [#886](https://github.com/fg-labs/bwa-mem3/pull/886), but this eligibility gate is unchanged), with a mate short enough that no 16-bit score can
 saturate, with insertion and deletion costs that fit the selected byte or word gap representation, and not narrowed
 by `--rescue-kmer`; a window of more than 32767 rows also needs room in
 the current rescue round's staging budget (`BWA3_RESCUE_LONG_STAGE_MB`, see the knob table in
 [performance](performance.md)). Every other such window runs `ksw_align2` over the whole window, as
-it did before this change. So the route never changes the result: bwa's, on every path (default
-and both `--compat` targets), and bwa-mem2's on every tier but AVX-512BW, where bwa-mem2 v2.2.1
-loses the same rescues or crashes. Only runs whose proper-pair range plus twice the read length
+it did before this change. So the route never changes the scalar result, on every path (default
+and both `--compat` targets). At `-O x,0` the scalar scores can now be higher than bwa's because
+`ksw_align2` no longer misses stripe-crossing insertions (see the section below); at default scoring
+they match bwa's and bwa-mem2's on every tier but AVX-512BW, where bwa-mem2 v2.2.1 loses the same
+rescues or crashes. Only runs whose proper-pair range plus twice the read length
 passes 32768 (a range of about 32.5 kb for 2x150 reads, less for longer reads) have such windows;
 every window at ordinary insert sizes is unchanged. Reported on interleaved targeted sequencing
 reads of the chr10 centromeric satellite (an RF proper-pair bound of 34 kb on hg19), where 0.18.0
@@ -904,6 +905,63 @@ scoring, at `-O x,0` and under `--rescue-kmer`, which compare staging budgets by
 `ksw_align2` on windows of up to 65535 rows) and `test/unit/test_kswv_score2_zone_limit.cpp` (the
 same on windows near 32767 rows whose zone passes row 32767, and the routing predicates), which
 fail without the fix.
+
+## Scalar local SW missed stripe-crossing insertions at an insertion gap open of 0 (PR #886)
+
+`ksw_align2`'s striped kernels, `ksw_u8` and `ksw_i16`, finish each target row with a lazy-F
+loop that carries the insertion score F down the query stripes until it can no longer raise H.
+It stopped once no lane's carried F, less `e_ins`, beat `H - (o_ins + e_ins)`, with H read back
+after the carried F had already raised it. With `o_ins > 0` that is the same test as against the
+H stored before the raise. With `o_ins = 0` (`-O x,0`) it holds with equality right after F raised
+H, so the loop stopped before F crossed into the next stripe, and an alignment whose best path
+runs an insertion across a stripe boundary was scored low (or got a different end or second-best
+score). The stop test now compares against H as stored before this pass's carried F raises it
+(the main loop's H, or one an earlier pass raised): that H's own F was already carried forward,
+so the carried F has nothing left to add once it no longer beats it. kswv and the banded rescue kernels already scored these alignments
+exactly.
+
+`ksw_u8` tests the stop condition (the saturating `F - (H - (o_ins + e_ins))` is zero in every
+lane) as a saturating subtract plus `ptest` on NEON, SSE4.1 and AVX2, and as compare plus
+movemask in the AVX-512BW build, where that form measured faster on Sapphire Rapids. Measured on
+20,000 synthetic mate-rescue pairs per read length through `ksw_align2` (genomic `--meth`
+scoring) against `main` (clang 19, 100/150/250 bp, median of 5 interleaved rounds): +17% to +21%
+at 100 and 150 bp and +4.8% at 250 bp on Graviton4, +0.1% to +6% on Zen 3 and on Sapphire Rapids
+at SSE4.1 and AVX2, -0.3% to +0.5% at 100 and 150 bp and +2.3% at 250 bp on Sapphire Rapids at
+AVX-512BW, and -0.6% to +0.8% on Zen 4 (-0.5% to -1.7% at AVX-512BW, a tier whose `--meth`
+rescue runs on kswv; on default paired-end short reads `ksw_u8` runs only for the inline lazy
+`score2`, about 0.5% of paired-end CPU).
+
+Scope: **`-O x,0` only when insertion gap costs fit the kernel's unsigned lane** (any deletion
+open, an insertion open of 0). At a positive insertion open the stop decision is the same test
+as before, lane for lane, so output is byte-identical by construction, as long as `o_ins + e_ins`
+is below 256 on the 8-bit kernel, 65536 on the 16-bit one. Larger gap costs wrap in the lane;
+positive-open output can change there too, and this fix does not correct that pre-existing
+wrapping. Upstream bwa and bwa-mem2 have the same kernels and keep the early stop, and the
+fix applies under both `--compat` targets. The callers that can change:
+
+- `--meth` scalar mate rescue (the default on the x86 tiers without freed-cell kswv kernels, and
+  `BWAMEM3_METH_BATCHED_RESCUE=0` elsewhere), which now matches the batched kswv rescue at
+  `-O x,0` too. On 200k synthetically converted WGS pairs (HG00096, hg38, Apple silicon, NEON, clang 21) at
+  `--meth -O 6,0` with the scalar rescue, 8,973 of 400,542 records changed, and the output is now
+  byte-identical to the batched rescue's, which it differed from on those same records before.
+- the `--meth-mapq conversion-blind` reprice of a rescued mate;
+- `mem_seed_sw`, the short-seed screen, which at default `-W` runs only on reads longer than 724 bp;
+- mate rescue on a window kswv cannot hold, with or without `--meth` (`kswv_window_fits`
+  false: more than 65535 rows, or a mate of more than 32,752 bases), and on a window whose rows
+  plus the mate's length pass 32768 that the long-window eligibility gate keeps scalar; at
+  `-O x,0` every such window still runs `ksw_align2` over the whole window (see the section above).
+
+Every other non-`--meth` mate rescue runs on kswv, so default paired-end and single-end output of
+short reads at ordinary insert sizes is unchanged at `-O x,0` as well (byte-identical on 1M HG00096 WGS pairs against hg38, PE and SE,
+Apple silicon, NEON, clang 21). Lazy rescue
+`score2` stays off at `-O x,0` (`rb_lazy_s2_ok`) until it is validated there on its own. Pinned
+by `test/unit/test_ksw_open0_lazy_f.cpp`, which checks `ksw_align2`'s 8-bit kernel against kswv
+and its 16-bit kernel against kswv's 16-bit kernel, field for field (score, ends, starts and
+second-best), with kswv checked against an
+exact Gotoh local alignment, at insertion opens of 0 and above; without the fix 102 of its 300
+pairs differ at `-A1 -B4 -O6,0 -E1,1` on the 8-bit kernel, and 30 of 150 on the 16-bit one.
+`test/regression/meth_rescue_batched_identical.sh` checks the scalar and batched `--meth` rescue
+agree end to end at `-O 6,0` on rescue mates carrying insertions; it fails without the fix.
 
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
@@ -961,6 +1019,7 @@ shipped, because parity with that release is its contract (see
 | Suffix-array sentinel offset in the prefetch lookup | [#469](https://github.com/fg-labs/bwa-mem3/pull/469) | — | fork-only; `--compat=bwa-mem2` reproduces bwa-mem2 |
 | A read base `-` is scored as `N` | [#639](https://github.com/fg-labs/bwa-mem3/pull/639) | — | fork-only, also under `--compat` (reads containing `-` only; upstream scores it by an out-of-row matrix read and prints a NUL in SEQ; input with no `-` byte-identical by construction; other pairs in a batch with `-` reads can change only through the insert-size estimate) |
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
+| Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 
 ---
 
