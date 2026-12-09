@@ -1571,6 +1571,19 @@ bseq_read_comment_copy_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_c
 bseq_read_truncated_gzip_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_truncated_gzip_test) test/bseq_read_truncated_gzip_test.c test/gz_test_util.h test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
 	$(BSEQ_TEST_DEPS)
 	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_truncated_gzip_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+# cohort_border_test -- cohort_scan_next (the batch-border search) against
+# bseq_read_fast, batch by batch: read and base counts, warnings and errors,
+# name hashes, byte ranges that parse alone to the batch's reads, and borders
+# that pass the parser's segment-start check when served as breaks. Reader TUs
+# plus cohort_border.c only (no bwa-mem3 build), like bseq_read_comment_copy_test.
+# Also run by `make test`: cohort_scan_next copies bseq_read_fast's batch loop,
+# and this is the check that an edit to one was made to the other. It writes
+# its test/<target>.d like the bseq_read_* tests above (one -MM pass over all
+# of its sources, cohort_border.c included), so a header it reaches only
+# through bwa.h (kstring.h, say) rebuilds it too.
+cohort_border_test: src/cohort_border.c $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,cohort_border_test) src/cohort_border.h test/cohort_border_test.c test/fr_fastq_corpus.h test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
+	$(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c src/cohort_border.c $(BSEQ_TEST_SRCS) > test/$@.d
+	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/cohort_border_test.c src/cohort_border.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 # kvec_alloc_fail_test -- forces the backing realloc to fail and asserts kvec.h's
 # growth macros abort loudly (SIGABRT + an out-of-memory diagnostic) instead of
 # leaking the old buffer and writing through the NULL that realloc returns.
@@ -1616,7 +1629,7 @@ test/shm_pack_round_trip_test.o: test/shm_pack_round_trip_test.cpp
 # Note: depends on `bwa-mem3` so version_banner.sh has a binary to grep —
 # previously `test:` only built the test harness binaries, not the main
 # executable.
-test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test bwa-mem3
+test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test bwa-mem3
 	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_unit
 	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_integration
 	BWA3_COMPACT_OCC=1 ./test/bwa_mem3_tests_unit
@@ -1628,6 +1641,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	./kvec_alloc_fail_test
 	./klib_alloc_fail_test
 	./mimalloc_free_before_init_test
+	./cohort_border_test
 	BWA_MEM3=./bwa-mem3 ./test/regression/version_banner.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/meth_index_output.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_budget_preflight.sh
@@ -1945,7 +1959,7 @@ $(ZLIBNG_LIB):
 	cd $(ZLIBNG_BUILD) && cmake $(ZLIBNG_CMAKE_FLAGS) .. && $(MAKE)
 
 clean: pgo-clean profile-clean lto-clean
-	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
+	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
 	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test \
 	    fr_fastq_src_test fr_fastq_diff_test fast_reader_selftest fr_fastq_bench
 	rm -f $(LIBSAIS_OBJS) $(LIBSAIS_OBJS:.o=.d)

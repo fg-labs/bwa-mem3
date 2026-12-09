@@ -337,6 +337,35 @@ reviews:
         test/fr_fastq_src_test.c checks all three. The input's first segment,
         with no break before it, may hold junk before its first header (the
         start of the input, as kseq allows): do not flag that.
+        fr_trim_readno_len (fr_fastq.h) sets both the name
+        bseq_read_fast stores and the name cohort_scan_next hashes; its edges
+        are pinned by test/bseq_read_comment_copy_test.c and
+        test/cohort_border_test.c.
+    - path: "src/cohort_border.{c,h}"
+      instructions: >-
+        The batch-border search: cohort_scan_next copies the batch loop of
+        bseq_read_fast (src/fast_reader_bseq.c) without building reads, and a
+        border it gets wrong changes which reads mem_pestat sees together, so
+        output silently differs. Flag any difference from that loop (records
+        consumed, the size-and-parity cut, where each error and warning is
+        raised, the record dropped when one file of a pair runs out), and any
+        edit to that loop not made here too. The name hash must be taken over
+        the name as the reader stores it and its users read it (a trailing
+        "/<digit>" removed by the shared fr_trim_readno_len, then cut at its
+        first NUL byte, as the stored name is a C string), and
+        each reported border must stay a record end (fr_fastq_tell), so a range
+        served after an FR_SRC_BREAK passes the parser's segment-start check.
+        test/cohort_border_test.c is the differential check against
+        bseq_read_fast and serves the ranges with breaks at the borders;
+        confirm it still covers the change.
+    - path: "src/fast_reader_bseq.c"
+      instructions: >-
+        cohort_scan_next (src/cohort_border.c) copies the batch loop of
+        bseq_read_fast to find batch borders without building reads. Flag an
+        edit to that loop (records consumed, the size-and-parity cut, where
+        each error and warning is raised, the record dropped when one file of a
+        pair runs out) not made in cohort_scan_next too.
+        test/cohort_border_test.c checks the two agree.
     - path: "src/{kthread,profiling,stage_prof}.{cpp,h}"
       instructions: >-
         This is the worker-thread pool and profiling instrumentation. Flag: work

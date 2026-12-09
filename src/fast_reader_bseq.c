@@ -19,15 +19,6 @@
  * kstring_t intermediate. The public handle names below are kept for the
  * pipeline's call sites; the opaque handle is now an fr_fastq_t*. */
 
-/* Strip a trailing /<digit> from the name, matching bwa's trim_readno. It used
- * to mutate the kseq kstring_t in place before the copy; here it just shortens
- * the length we copy out of the (const) record slice. */
-static inline size_t fr_trim_readno_len(const char *name, size_t l)
-{
-    if (l > 2 && name[l - 2] == '/' && isdigit((unsigned char)name[l - 1])) return l - 2;
-    return l;
-}
-
 /* Length-aware field copy: malloc(len+1)+memcpy using the parser-known length,
  * avoiding strdup's internal strlen scan on the hot path. The source slice is
  * not assumed NUL-terminated; we set dst[len] explicitly. Aborts on OOM to
@@ -61,6 +52,10 @@ static inline void fr_rec_to_bseq1(const fr_fastq_rec_t *r, bseq1_t *s, read_are
      * memset above would otherwise leave it 0, which the seed-chemistry filter
      * reads as OB. --meth ingest overwrites it with the read-number 0/1. */
     s->meth_base_ot = -1;
+    /* Strip a trailing /<digit> from the name (fr_trim_readno_len, fr_fastq.h,
+     * shared with cohort_scan_next's name hashes). It used to mutate the kseq
+     * kstring_t in place before the copy; here it just shortens the length we
+     * copy out of the (const) record slice. */
     size_t name_l = fr_trim_readno_len(r->name, r->name_l);
     /* PIPE-F6: name/seq/qual are carved from the per-chunk bump arena instead
      * of individually malloc'd. read_arena_dup does the same length-known
@@ -208,6 +203,11 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
      * slices is what keeps that one arena, destroyed once, correct. */
     const int arena_created_here = (*arena_out == NULL);
     read_arena_t *arena = arena_created_here ? read_arena_create() : *arena_out;
+    /* cohort_scan_next (cohort_border.c) copies this loop, without the copies of
+     * the reads, to find batch borders ahead of the reader: which records are
+     * consumed, the cut test, and where each error and warning is raised. An
+     * edit to this loop must be made there too; test/cohort_border_test.c
+     * checks the two agree. */
     for (;;) {
         /* Tokenize the next record(s). fr_fastq_next scans record boundaries and
          * pulls bytes through the codec layer, which charges its read()/inflate
