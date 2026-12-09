@@ -215,7 +215,13 @@ extend past where the genomic extension stopped, within the read and its contig;
 gains takes the span of that path. The same primary
 selection and MAPQ then run on the copies. For a pair, the copies go through the same pairing (with the batch's
 insert-size estimate); an end that pairing places where the real one does is capped
-at the MAPQ it gives that end, any other end at 0. A single read rescores its primaries and only
+at the MAPQ it gives that end, any other end at 0. Otherwise (a single read, an end the
+copies leave unpaired, or an ALT record) an alignment is capped at the MAPQ the copies
+would write for it: when they emit it as a supplementary record behind a different first
+record, that record's MAPQ lowers it, as in ordinary output (not under `-q`, `-5` or
+`--hic`, nor for an ALT record), and a supplementary record (or, when the copies
+pair, an ALT record) whose chain is repetitive past `--supp-rep-hard-cap` gives 0.
+A single read rescores its primaries and only
 the other alignments a mirror-free gain could bring within reach of a primary; a pair rescores every alignment that can
 gain, since the pairing MAPQ counts near-ties of the second-best pair, which can lie far below
 the chosen one. A mate found by mate rescue also takes its rescue window's second-best alignment

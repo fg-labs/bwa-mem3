@@ -2182,4 +2182,56 @@ TRACED_CASE("unmatched diagnostics use final uncapped emitted MAPQ: M-flagged su
 TRACED_CASE("unmatched diagnostics use final uncapped emitted MAPQ: extra-flagged secondary records do not count",
             unmatched_diagnostics_case(Unmatched::forced_secondary))
 
+// Non-projection conversion-blind caps: a real primary whose region the shadow emits as a
+// supplementary record is capped at that record's lowered MAPQ, not its raw single-end MAPQ.
+TEST_CASE("SE conversion-blind cap uses the MAPQ the shadow writes for a supplementary region") {
+    ProjectFixture f;
+    // P: read [0,70) on primary:100, only A/G, an exact match (score 70, MAPQ 60). F: read
+    // [70,150) on primary:500, A/G except three read Cs over reference Ts (mirror cells): 65 under
+    // genomic scoring, 80 conversion-blind, so the shadow sorts F first and emits P supplementary.
+    std::string q(150, 'A');
+    for (int i = 0; i < 150; ++i) q[i] = (i * 7 % 3) ? 'A' : 'G';
+    for (int i = 0; i < 70; ++i) f.base(100 + i, q[i]);
+    for (int i = 70; i < 150; ++i) f.base(430 + i, q[i]);
+    for (int i : {90, 110, 130}) { q[i] = 'C'; f.base(430 + i, 'T'); }
+    f.query = q;
+    f.read.seq = f.read.meth_orig_seq = &f.query[0];
+    auto p = f.region(0, 100, 70, 0, 70);
+    auto x = f.region(0, 500, 65, 70, 150);
+    x.frac_rep = 0.5f; // the shadow's first record then has MAPQ 30
+    std::vector<mem_alnreg_t> real = {p, x};
+    REQUIRE(mem_approx_mapq_se(f.opt, &real[0]) == 60);
+    mem_alnreg_v v{real.size(), real.size(), real.data(), 0};
+    int want = 30;
+    SUBCASE("lowered to the shadow's first record") {}
+    SUBCASE("-q keeps the supplementary MAPQ") { want = 60; f.opt->flag |= MEM_F_KEEP_SUPP_MAPQ; }
+    SUBCASE("--supp-rep-hard-cap zeroes a repetitive supplementary") {
+        want = 0; // the real first record is never hard-capped; the shadow's supplementary is
+        f.opt->supp_rep_hard_cap = 3;
+        real[0].chain_n_hits = p.chain_n_hits = 3;
+    }
+    mem_reg2sam(f.opt, &f.ref.bns, f.ref.pac.data(), &f.read, &v, 0, nullptr, nullptr, 17);
+    REQUIRE(f.read.n_bams == 2);
+    const bam1_t *b = (bam1_t *) f.read.bams[0];
+    CHECK(b->core.pos == 100);
+    CHECK((b->core.flag & BAM_FSUPPLEMENTARY) == 0);
+    CHECK(b->core.qual == want);
+    CHECK((bam_aux_get(b, "YQ") != nullptr) == (want != 60));
+    // Oracle: the ordinary emitter on the mirror-free scores (F at 80, sorted first) writes P's
+    // record at the same MAPQ.
+    f.clear_records();
+    f.opt->meth_mapq = MEM_METH_MAPQ_SCORING;
+    auto freed = x;
+    freed.score = freed.truesc = 80;
+    std::vector<mem_alnreg_t> blind = {freed, p};
+    mem_alnreg_v bv{blind.size(), blind.size(), blind.data(), 0};
+    mem_reg2sam(f.opt, &f.ref.bns, f.ref.pac.data(), &f.read, &bv, 0, nullptr, nullptr, 17);
+    REQUIRE(f.read.n_bams == 2);
+    CHECK(((bam1_t *) f.read.bams[0])->core.pos == 500);
+    const bam1_t *o = (bam1_t *) f.read.bams[1];
+    REQUIRE(o->core.pos == 100);
+    CHECK((o->core.flag & BAM_FSUPPLEMENTARY) != 0);
+    CHECK(o->core.qual == want);
+}
+
 }
