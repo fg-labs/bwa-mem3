@@ -23,9 +23,9 @@
 #include "aln_meth_search.h"
 #include "../kthread.h"
 
-#include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
@@ -139,6 +139,18 @@ int read_claim_t::claim(int *end)
 
 int (*aln_thread_create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) = pthread_create;
 
+int aln_meth_job_start(aln_meth_slot_t *x, const bwt_t *bwt)
+{
+	const int done = gap_job_start_meth(x->job, bwt);
+	// Preload candidates before the first FM step, so cuts start from their scores.
+	if (x->extra) aln_meth_score_extras(x);
+	if (x->stop == ALN_METH_STOP_CIGAR) {
+		gap_release_cstack(x->job->stack);
+		return 1;
+	}
+	return done;
+}
+
 /* The group driver's per-policy steps. AlnStock's are the stock driver's own expressions, so its
  * instantiation is the stock driver (test/tools/disasm_identity.sh checks it); another policy (aln
  * --meth) specialises this with its own. ctx_t is what the batch passes each
@@ -160,7 +172,6 @@ template <> struct gap_group<AlnStock> {
 	static inline void slot_start(gap_slot_core_t *, bwa_seq_t *, int) {}
 	// the bases slot c's width walks and search run on, read at each use as the stock driver does
 	static inline const ubyte_t *seq(const gap_slot_core_t *, const bwa_seq_t *p) { return p->seq; }
-	static inline void widths_done(gap_slot_core_t *) {}
 	static inline int job_start(gap_job_t *j, const bwt_t *bwt) { return gap_job_start(j, bwt); }
 	// steps the slots to the next one whose widths or search are done (gap_slots_run); a policy
 	// that parks slots (aln --meth) also flushes them in here, so the driver never sees a parked one
@@ -180,18 +191,16 @@ template <> struct gap_group<AlnMeth> {
 	struct ctx_t {
 		const aln_meth_ref_t *ref;
 		const aln_meth_opt_t *mo;
+		const gap_opt_t *fit_opt;
 		int read_no, keep_strata, max_xa_hits;
 		const int64_t *ord;      // per read of the (possibly compacted) batch: its ordinal in the stream
 		const uint8_t *keep;     // per read: keep both strata (others share its search), or null
 		aln_meth_read_t *res;    // per read of the (possibly compacted) batch
-		// extra, alt_bounds and incoming state are per read of the caller's batch: read r of a
-		// compacted batch reads entry src[r] of each (src null: entry r).
+		// src maps compacted positions to original reads (null: identity); extra_source then
+		// maps original reads to candidate owners independently of the main search's compaction.
 		const int *src;
-		const std::vector<aln_meth_candidate_t> *extra; // per read: --known-snvs candidates, or null
-		const aln_meth_alt_bound_t *alt_bounds;
-		bool capture_full_width;
-		const int *incoming_flags;
-		const int *incoming_blind_partial;
+		const aln_meth_extra_t *extra; // --known-snvs candidates, or null
+		const int *extra_source; // original read -> window candidate owner, or null for one per read
 		const std::vector<std::vector<int64_t>> *copies; // per read: its duplicate copies' ordinals, or null
 	};
 
@@ -204,6 +213,7 @@ template <> struct gap_group<AlnMeth> {
 		{
 			group = &grp;
 			grp.bwt = bwt; grp.ref = ctx->ref; grp.mo = ctx->mo; grp.opt = opt; grp.read_no = ctx->read_no;
+			grp.fit_opt = ctx->fit_opt;
 
 			grp.keep_strata = ctx->keep_strata; grp.max_xa_hits = ctx->max_xa_hits;
 			grp.n_slots = n; grp.k_park = (n + 1) / 2;
@@ -222,31 +232,20 @@ template <> struct gap_group<AlnMeth> {
 		const int max_diff = opt->fnr > 0.0 ? bwa_cal_maxdiff(p->len, BWA_AVG_ERR, opt->fnr) : opt->max_diff;
 		aln_meth_slot_start(slot(c), p, ctx->res + r, ctx->ord[r], max_diff, ctx->keep ? ctx->keep[r] : 0);
 		const int s = ctx->src ? ctx->src[r] : r;
-		slot(c)->extra = ctx->extra ? ctx->extra + s : nullptr;
-		if (ctx->incoming_flags) slot(c)->res->flags |= ctx->incoming_flags[s];
-		if (ctx->incoming_blind_partial) slot(c)->res->blind_partial = ctx->incoming_blind_partial[s];
-		if (ctx->alt_bounds) slot(c)->alt_bound = ctx->alt_bounds[s];
+		const int e = ctx->extra_source ? ctx->extra_source[s] : s;
+		slot(c)->extra = ctx->extra ? ctx->extra + e : nullptr;
+		// --meth-mapq conversion-blind: the ALT-window search's mirror table outgrew its budget, so the
+		// read's mirror-free strata are unknown (its cap is 0); the genomic search is unaffected
+		if (slot(c)->extra && slot(c)->extra->blind_partial) slot(c)->res->blind_partial = 1;
 		slot(c)->copy_ords = ctx->copies ? &(*ctx->copies)[r] : nullptr;
 	}
 	static const ubyte_t *seq(const gap_slot_core_t *c, const bwa_seq_t *) { return slot(c)->vseq.data(); }
-	static void widths_done(gap_slot_core_t *c)
+	static int job_start(gap_job_t *j, const bwt_t *bwt)
 	{
-		aln_meth_slot_t *x = slot(c);
-		if (ctx->capture_full_width && x->len > 0) {
-			x->res->full_width_bound.value = c->job.width[x->len - 1].bid;
-			x->res->full_width_bound.valid = true;
-			if (!x->grp->ref->window_site.empty()) {
-				// An unbound search proposes every ungapped window of at most this many
-				// mismatches: its difference limit, and the seed's when the read is seeded.
-				// -n and -k accept INT_MAX: saturate there, as gap_job_start and bwt_match_gap do.
-				const gap_job_t &j = c->job;
-				const int horizon = j.seed_width ? std::min(j.opt.max_diff, j.opt.max_seed_diff) : j.opt.max_diff;
-				x->res->site_bound.value = horizon == INT_MAX ? INT_MAX : std::max(horizon, -1) + 1;
-				x->res->site_bound.valid = true;
-			}
-		}
+		// The job is its core's first member; preload before the first search step.
+		aln_meth_slot_t *x = slot(reinterpret_cast<const gap_slot_core_t *>(reinterpret_cast<const char *>(j) - offsetof(gap_slot_core_t, job)));
+		return aln_meth_job_start(x, bwt);
 	}
-	static int job_start(gap_job_t *j, const bwt_t *bwt) { return gap_job_start_meth(j, bwt); }
 	static int run(gap_slot_core_t *cores, int n, int *pos, const bwt_t *bwt)
 	{
 		// Count after refill so the last active slots cannot wait forever for a larger flush.
@@ -310,7 +309,7 @@ static void bwa_cal_sa_reg_gap_group(read_claim_t *claim, const bwt_t *bwt, int 
 			return 0;
 		}
 		bwa_seq_t *p = seqs + r;
-		p->sa = 0; p->type = BWA_TYPE_NO_MATCH; p->c1 = p->c2 = 0; p->n_aln = 0; p->aln = 0;
+		p->sa = 0; p->type = BWA_TYPE_NO_MATCH; p->c1 = p->c2 = 0; p->n_aln = 0; p->aln = 0; p->top2b = 0;
 		H::slot_start(s.c, p, r);
 		if ((int)s.w.size() < p->len + 1) s.w.resize(p->len + 1);
 		width_walk_init(&s.c->ww, bwt, p->len, H::seq(s.c, p), s.w.data());
@@ -343,7 +342,6 @@ static void bwa_cal_sa_reg_gap_group(read_claim_t *claim, const bwt_t *bwt, int 
 		j->width = s.w.data();
 		j->seed_width = p->len <= opt->seed_len? 0 : s.seed_w.data();
 		s.c->state = GAP_SLOT_SEARCH;
-		H::widths_done(s.c); // capture full width before mutable search shadowing
 		return H::job_start(j, bwt);
 	};
 	for (gap_slot_t &s : slots)
@@ -352,7 +350,7 @@ static void bwa_cal_sa_reg_gap_group(read_claim_t *claim, const bwt_t *bwt, int 
 	while (n_active) {
 		gap_slot_t &s = slots[H::run(cores.data(), G, &pos, bwt)];
 		if (s.c->state == GAP_SLOT_WIDTHS && !start(s)) continue; // its search runs in the next turns
-		s.p->aln = s.c->job.aln; s.p->n_aln = s.c->job.n_aln; // the read is done
+		s.p->aln = s.c->job.aln; s.p->n_aln = s.c->job.n_aln; s.p->top2b = s.c->job.top2b; // the read is done
 		if (s.c->job.probe_entry) aln_plain_probe_done(&s.c->job); // a plain no-hit proof's probe (bwtgap.h)
 		H::finish(s.c, s.p);
 		if (!fill(s)) --n_active;
@@ -748,25 +746,54 @@ int aln_search_batch(const bwt_t *bwt, int n_seqs, bwa_seq_t *seqs, const gap_op
 			const size_t n = q->n_aln > 0? q->n_aln : 1;
 			d->aln = (bwt_aln1_t*)aln_malloc(n * sizeof(bwt_aln1_t));
 			if (q->n_aln > 0) memcpy(d->aln, q->aln, q->n_aln * sizeof(bwt_aln1_t));
-			d->n_aln = q->n_aln;
+			d->n_aln = q->n_aln; d->top2b = q->top2b;
 			d->search_incomplete = q->search_incomplete;
 		});
 }
 
 
-int aln_meth_search_batch(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln_meth_opt_t *mo, int n_seqs,
+// Generator-only copies retain independent scalar state and draws, but their original-index
+// representative owns every row/path. Copying runs after all search workers have joined.
+static void meth_copy_window_dup(aln_meth_read_t *dst, aln_meth_read_t *src, uint64_t rng)
+{
+	xassert(src->occ.empty() && src->blind_rows.empty() && src->blind_alt.empty() && src->blind_ties.empty() &&
+			src->copy_draw.empty() && !src->cert, "ALT-window copy has main-search-only state");
+	std::vector<aln_meth_hit_t> hits;
+	std::vector<uint32_t> cig;
+	std::vector<aln_meth_occ_t> genomic, mirror;
+	hits.swap(src->hits); cig.swap(src->cig);
+	genomic.swap(src->genomic_rows); mirror.swap(src->mirror_rows);
+	*dst = *src;
+	src->hits.swap(hits); src->cig.swap(cig);
+	src->genomic_rows.swap(genomic); src->mirror_rows.swap(mirror);
+	std::vector<aln_meth_hit_t>().swap(dst->hits);
+	std::vector<uint32_t>().swap(dst->cig);
+	std::vector<aln_meth_occ_t>().swap(dst->genomic_rows);
+	std::vector<aln_meth_occ_t>().swap(dst->mirror_rows);
+	// Borrow the hits only for the existing draw routine; the chosen index remains per read.
+	src->hits.swap(dst->hits);
+	aln_meth_redraw_hits(dst, rng);
+	src->hits.swap(dst->hits);
+	dst->n_lookups = dst->n_wrong_copy = dst->n_rescored = dst->n_flushes = dst->n_unrepresentable = 0;
+	dst->n_wide = dst->n_wide_rows = dst->n_wide_cert = dst->n_wide_done = 0;
+	dst->n_over_diff = dst->n_over_seed = 0;
+	dst->audit = 0;
+}
+
+int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln_meth_opt_t *mo, int n_seqs,
 						  bwa_seq_t *seqs, const gap_opt_t *opt, int n_threads, int read_no, int64_t ord0,
 						  int keep_strata, int max_xa_hits, aln_dup_state_t *dup, aln_meth_read_t *res,
-						  const std::vector<aln_meth_candidate_t> *extra,
-						  const aln_meth_alt_bound_t *alt_bounds, bool capture_full_width, const int *incoming_flags,
-                          const int *incoming_blind_partial)
+						  const aln_meth_extra_t *extra, const int *extra_source, int *window_source)
 {
+	xassert(!window_source || ref->ks_window, "shared generator rows require an ALT-window reference");
+	xassert(!extra_source || extra, "candidate owner map requires candidates");
+	if (window_source) for (int i = 0; i < n_seqs; ++i) window_source[i] = i;
 	gap_opt_t bopt = batch_opt(n_seqs, seqs, opt);
 	gap_group<AlnMeth>::ctx_t mc;
 	mc.ref = ref; mc.mo = mo; mc.read_no = read_no; mc.keep_strata = keep_strata; mc.max_xa_hits = max_xa_hits;
+	mc.fit_opt = opt; // fit eligibility uses requested limits, not batch_opt's discovery clamp
 	mc.keep = nullptr; mc.src = nullptr;
-	mc.extra = extra; mc.alt_bounds = alt_bounds; mc.capture_full_width = capture_full_width;
-	mc.incoming_flags = incoming_flags; mc.incoming_blind_partial = incoming_blind_partial;
+	mc.extra = extra; mc.extra_source = extra_source;
 	mc.copies = nullptr;
 	std::vector<int64_t> ord(n_seqs);
 	std::vector<uint8_t> has_copy(n_seqs, 0);
@@ -799,21 +826,26 @@ int aln_meth_search_batch(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln
 			d->sa = 0; d->type = BWA_TYPE_NO_MATCH; d->c1 = d->c2 = 0; d->n_aln = 0; d->aln = nullptr;
 			// res[first] is not trimmed yet (has_copy kept its loci for these draws); it is trimmed
 			// after this loop. Pairing never reads an incomplete read past its main hit.
-			// a repeat certificate's copy takes the draw its first copy's search made for it (copy_draw)
-			aln_meth_copy_dup(&res[i], &res[first], aln_meth_draw_seed(ref, read_no, ord[i]),
-							  keep_strata && !res[first].flags, max_xa_hits, ord[i]);
+			// a repeat certificate's copy takes the draw its first copy's search made for it (copy_draw).
+			// An ALT-window generator keeps every retained row, even when incomplete. The arena
+			// references those rows by representative; legacy callers still receive owned copies.
+			if (window_source) {
+				window_source[i] = first;
+				meth_copy_window_dup(&res[i], &res[first], aln_meth_draw_seed(ref, read_no, ord[i]));
+			} else aln_meth_copy_dup(&res[i], &res[first], aln_meth_draw_seed(ref, read_no, ord[i]),
+									ref->ks_window || (keep_strata && !res[first].flags), max_xa_hits, ord[i]);
 		},
-		// --known-snvs: a copy shares only with the same candidate windows and paths (an incomplete
-		// window search keeps each copy's own drawn hit, so copies' candidates can differ; one
-		// window reached along two paths scores differently)
+		// --known-snvs: a copy shares only with the same candidate windows and paths (blind ones
+		// included), horizon, flags and blind_partial (one window reached along two paths scores
+		// differently)
 		[&](int i, int first) {
-			if (incoming_flags && incoming_flags[i] != incoming_flags[first]) return false;
-			if (incoming_blind_partial && incoming_blind_partial[i] != incoming_blind_partial[first]) return false;
-			if (alt_bounds && (alt_bounds[i].valid != alt_bounds[first].valid ||
-					(alt_bounds[i].valid && alt_bounds[i].value != alt_bounds[first].value))) return false;
 			if (!extra) return true;
-			const std::vector<aln_meth_candidate_t> &a = extra[i], &b = extra[first];
-			return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+			const aln_meth_extra_t &a = extra[extra_source ? extra_source[i] : i];
+			const aln_meth_extra_t &b = extra[extra_source ? extra_source[first] : first];
+			if (&a == &b) return true; // one immutable candidate owner: no per-copy path comparison
+			return a.horizon == b.horizon && a.flags == b.flags && a.blind_partial == b.blind_partial &&
+				a.rows.size() == b.rows.size() &&
+				std::equal(a.rows.begin(), a.rows.end(), b.rows.begin(),
 				[](const aln_meth_candidate_t &x, const aln_meth_candidate_t &y) {
 					return x.rid == y.rid && x.strand == y.strand && x.hyp == y.hyp && x.rb == y.rb && x.re == y.re &&
 						x.cig == y.cig && x.blind == y.blind;
@@ -821,12 +853,21 @@ int aln_meth_search_batch(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln
 		});
 	for (int i = 0; i < n_seqs; ++i) {
 		if (!has_copy[i]) continue;
-		if (!keep_strata || res[i].flags) aln_meth_trim(&res[i], max_xa_hits);
+		if (!ref->ks_window && (!keep_strata || res[i].flags)) aln_meth_trim(&res[i], max_xa_hits);
 		// --meth-mapq conversion-blind: the copies have drawn; the read keeps only its own pick
 		std::vector<aln_meth_blind_row_t>().swap(res[i].blind_ties);
 	}
 	aln_meth_report(read_no, n_seqs, res);
 	return n_dups;
+}
+
+int aln_meth_search_batch(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln_meth_opt_t *mo, int n_seqs,
+                          bwa_seq_t *seqs, const gap_opt_t *opt, int n_threads, int read_no, int64_t ord0,
+                          int keep_strata, int max_xa_hits, aln_dup_state_t *dup, aln_meth_read_t *res,
+                          const aln_meth_extra_t *extra)
+{
+	return aln_meth_search_batch_mapped(bwt, ref, mo, n_seqs, seqs, opt, n_threads, read_no, ord0,
+										keep_strata, max_xa_hits, dup, res, extra, nullptr, nullptr);
 }
 
 } // namespace bwa_aln

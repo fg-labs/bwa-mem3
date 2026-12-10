@@ -285,50 +285,86 @@ How it works:
   a hit at the same reference position with the ALT credited, and the cheaper of the two costs
   wins. Then MAPQ, the primary hit and the alternative hits are recomputed with `aln`'s usual
   cuts. The stock primary is kept while it is still among the best.
+- Without `--meth`, the window search takes no cuts. The main search takes stock's cuts from its own first hit.
+  Without `-N`, once a window contributes a locus or lowers a locus's cost, a looser merged
+  difference ceiling triggers a reference re-search. A lower merged best also triggers one if the main
+  search ended on its `-R` stop and the merged best plus `-M` exceeds the main search's best.
+  A lower best alone is not sufficient. The re-search uses the merged score cut and the original
+  read's discovery budget. A contributing tied ALT can also tighten the ceiling and remove the loci that justified
+  an `-R` stop. When the retained distinct best loci no longer exceed `-R` and the merged score
+  window can still retain worse hits, the search is repeated under the same rules.
+  The merged difference ceiling filters retention, not deletion discovery: explicit `-e`
+  also makes stock's discovery budget a deletion-length bound. Qualifying original and recovered
+  hits are combined under recomputed final cuts. A second search that reaches the `-m` bound leaves the read as when it
+  has too many loci (below); a read whose search already stopped there is not searched again
+  ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+- Under `-N`, a merge that credits an ALT keeps every hit within `-n` and does not trim to `-R`.
+  If a window adds a locus or improves its cost and the merged best is no higher than the main
+  search's best, a main search stopped on `-R` (`-N -R k`) is searched again with no score cut.
+  This includes an ALT that ties the read's existing best.
+  A window that adds no locus and improves no locus cost leaves the stock result unchanged;
+  an ALT tied with REF at the same locus does not by itself trigger that second search
+  ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
 - Paired end: the insert size is estimated from stock placements first. Mate rescue also aligns
   the mate against its window with each site allele substituted alone, every other site at REF,
-  for at most the window's first 32 site alleles in position order (later ones stay at REF), so at
+  for at most the window's first 32 site alleles in position order (later ones stay at REF; the
+  first window holding more prints a warning, once per run), so at
   most 33 alignments per window. It keeps the best score. An alignment that `--short-insert` rules
   out of the fragment never replaces another, and equal best scores at loci that do not overlap
   leave the mate unrescued, whether they come from two alignments or from one window whose best is
   tied: a pick survives only if it scores above every such tie.
-- `--meth`: the converted search also resolves the windows that the ALT-window search finds. Each
-  candidate window holding a site is scored along the ALT-window search's path to it (its gaps,
-  including a gap at either end of the read, as the converted search scores its own rows), against
+- `--meth`: the ALT-window search runs first, and the converted search starts from the windows
+  it finds (see [Discovery, refinement and accounting](#discovery-refinement-and-accounting)).
+  Each candidate window holding a site is scored along the ALT-window search's path to it (its
+  gaps, including a gap at either end of the read, as the converted search scores its own rows).
+  Every row over a site, whether the search or the ALT-window search found it, is scored against
   the reference and then once per site allele (each ALT of a multi-allelic site separately) with
-  only that ALT in place, under the same 32-allele cap. A candidate whose path cannot be recovered,
-  and each mate-rescue window holding a site, is realigned instead, the same way (a mate-rescue
-  window counts only the sites on its anchor's contig, since rescue never aligns past that
-  contig). The locus keeps the cheapest alignment; on a tie the reference wins, then the lower
-  (position, ALT). An alignment in a window that only the ALT-window search proposed is kept only
-  within the read's difference limit, as the read's own search would be. When a realigned
+  only that ALT in place, under the same 32-allele cap. A candidate whose path cannot be
+  recovered, and each mate-rescue window holding a site, is realigned instead, the same way (a
+  mate-rescue window counts only the sites on its anchor's contig, since rescue never aligns past
+  that contig). Within the final cost and difference limits, the locus keeps its best row:
+  the lowest cost, then the fewest differences, then
+  (under the neutral TAPS/5base tie-break) the fewest conversions, then the reference, then the
+  lower (position, ALT). An alignment in a window that only the ALT-window search proposed is kept
+  only within the read's difference limit, as the read's own search would be. A realigned
+  candidate is also held to `-k`: its differences inside the seed are counted as a path's are,
+  and over `-k` it is dropped. A mate-rescue window ignores `-k`, as stock rescue does
+  ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). When a realigned
   candidate's best-scoring alignment breaks the read's `-n`, `-o` or `-e` limits, the window is
   realigned once more with its indels held to the window's own extent (ungapped when the window is
   the read's length), and that alignment is kept if it is within the limits. A pair whose
   placement assumes an ALT is left out of the insert-size estimate.
-- Without `--meth`, reads longer than about 160 bases, reads with more than 256 candidate
-  loci, and reads whose genomic or ALT-window search stopped at the `-m` limit (it may have
-  missed equal-best loci) keep their stock search result. For paired input that end still goes
-  through pairing and ALT-aware mate rescue with its mate, so its final record can still differ
-  from stock's, for example when its mate is credited. Under `--meth` those override limits do not apply to genomic
+- Without `--meth`, reads that do not fit an ALT window (length plus `max(0, -o - 1)` plus `E`
+  over 160, where `E` is `-e` when it is positive and 6 (the gap extensions `-e -1` allows) otherwise: longer than 154 bases at the defaults), reads with more than 256 candidate loci, and reads
+  whose genomic or ALT-window search stopped at the `-m` limit (it may have missed equal-best
+  loci) keep their stock search result. For paired input that end still goes through pairing and
+  ALT-aware mate rescue with its mate, so its final record can still differ from stock's, for
+  example when its mate is credited. Under `--meth` those override limits do not apply to genomic
   refinement: discovered loci can receive ALT credit under the converted search's own limits
-  (its SA lookup budget and `-m`). Full-read ALT-window discovery still requires the read to fit
-  inside a fixed window of at most 321 bases; it cannot independently discover an over-budget
-  long read that does not fit. Genomic refinement can credit longer reads at discovered loci,
-  and paired-end mate rescue separately tries ALT-substituted rescue windows, not these fixed
+  (its SA lookup budget and `-m`). The conservative fit rule controls the methylation main
+  search's cuts, not whether its ALT-window generator runs: a particular placement contained
+  in a fixed window of at most 321 bases can still be discovered and passed to genomic scoring
+  when the read fails that rule ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). A placement
+  extending beyond the window needs genomic discovery before refinement can credit the ALT.
+  Paired-end mate rescue separately tries ALT-substituted rescue windows, not these fixed
   discovery windows.
 
 CIGAR is refined against the selected ALT-substituted reference. MD and NM remain against the
 original reference, so they include the ALT difference (with the usual conversion accounting
 under `--meth`). Without `--meth`, `XM:i` is the mismatch count with the ALT credited; under `--meth`, `XM:Z` is the
 methylation call string as usual, and no record carries an ALT-credited mismatch count (`XV:Z`'s
-`away` field gives the differences outside each site). A read is unchanged when none of its
-candidate placements covers a site, with three exceptions under `--meth`: batch-wide
-insert-size effects for paired input; a read whose ALT-window search hit a work limit is reported
-as incomplete (MAPQ 0, and for pairs neither end can be promoted by pairing or rescue); and an
-unseeded read over 160 bases cannot stop early (see
-[what it does not handle](../user-guide/known-snvs.md#what-it-does-not-handle)). For paired input
-that must hold for both mates: when one mate is placed, moved or rescued
+`away` field gives the differences outside each site). Without `--meth`, a read is unchanged
+when none of its candidate placements covers a site. Under `--meth`, off-site reads can also
+change through batch-wide insert-size effects for paired input; an exclusive ALT-window horizon
+at or below `B + M` (any finite horizon under `-N` or when no row was retained), which makes the
+read incomplete; or a read that does not fit an ALT window (length plus `max(0, -o - 1)` plus `E`
+over 160, as above), which takes no cuts in its main search (see
+[what it does not handle](../user-guide/known-snvs.md#what-it-does-not-handle)). Known-SNV mode
+also preserves higher-cost/fewer-difference rows at every genomic locus, not just at sites:
+recovering an eligible off-site competitor can change `X1`, `XA` and MAPQ, and exhausting that
+alternative storage makes the read incomplete ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+An incomplete read has MAPQ 0, and neither end of its pair can be promoted by pairing or rescue.
+For paired input the no-site condition must hold for both mates: when one mate is placed, moved or rescued
 at a site, its mate's flags, mate fields and MAPQ change with it. Under paired `--meth`, excluding
 ALT-credited pairs from the insert-size estimate can also change pairing or mate rescue for other
 pairs in the batch, even when neither mate's candidates cover a site.
@@ -656,15 +692,92 @@ read's MAPQ is 0 already unless it is a repeat with one best locus (`-R` below 1
 changes no other certified record. With `-R` below 1 a mirror-free run's own repeat certificate can
 end it partway through a batch of rows, before the rows the cap counts are all resolved, so there
 the cap can only come out lower than `collapsed`'s MAPQ, never higher.
-These cuts apply unless `-N` is given, a penalty is negative or `--known-snvs` is
-set. Under `--known-snvs` (whose ALT haplotypes can cost less than the converted path) the
-search instead stops early only on the earlier certified bound: for current best cost `B`,
-let `T = B + M` and `k = floor(T / M)`. When `M > 0`, `T < O`, `E >= 0`, the configured
-difference ceiling admits `k` differences, `-N` is off, discovery has not hit a cap, the read is
-at most 160 bases long and the read's ALT-window search gives a lower bound, greater than `k`, on
-the mismatches of every ungapped placement over a known site with its ALT in place, the search can stop after fully evaluating converted scores
-through `M*k`; a seeded read only when `k` is also at most `-k`
-([#778](https://github.com/fg-labs/bwa-mem3/pull/778)). If any condition fails, discovery continues. This does not make discovery exhaustive or guarantee a globally optimal alignment.
+These cuts apply unless `-N` is given, a penalty is negative, or, under `--known-snvs`,
+the read does not fit an ALT window (see the fit rule below; 154 bases at the default gap limits).
+A non-fitting read's main search takes no cuts, while the ALT-window generator still takes its cuts
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). At equal cost a
+locus keeps its row with the fewest differences, so the top-2 ceiling is the fewest differences
+of any row found at `B` plus one, capped at the read's `-n`, regardless of discovery order
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+
+Under `--known-snvs`, the ALT-window search runs first and its candidates are scored before the
+main search's first step. When cuts are enabled for a read that fits an ALT window, the main
+search applies the score cut during discovery and the ceiling and `-R` once its best stratum is
+complete. A finish audit checks source coverage and the applied cuts against the final best
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+With positive `-e`, gap extensions do not count as differences, but stock's discovery budget also
+limits deletion extension. The known-SNV main search therefore keeps the original discovery
+budget instead of tightening it to the top-2 ceiling. That ceiling still filters retained rows
+and counts for `-R`; the score cut still applies when cuts are enabled. Otherwise a longer deletion could
+pass retention but never be discovered. Ordinary searches without known SNVs keep their existing
+cut behavior.
+
+- The ALT-window search runs first, as a candidate generator. It takes only the cuts that stay
+  valid for any lower final best: the score cut, its induced ceiling `(B + M)/min(M,O,E)` only
+  when gap extensions count as differences and that minimum is positive, and `-R` once every window row up to `B + M` is
+  found, counting each genomic locus once however many overlapping windows hold it (under the
+  TAPS/5base tie-break, only loci with no conversions). It keeps canonical rows and bounded
+  eligible same-locus alternatives within `B + M`, including after an early stop, and records an
+  exclusive completeness horizon for those representatives. It can discard dominated paths,
+  including worse paths with the same difference count.
+  In CpG mode, only rows whose displayed span covers the window's ALT site can set that best or
+  occupy a candidate locus. An off-span ALT can otherwise relabel a terminal CpG and make a
+  non-covering row artificially cheap, hiding a legal covering row at the same start.
+  An edge base uses its original same-contig neighbor outside the synthetic window for CpG
+  context, including when the index is loaded from cache. A true contig end or an ambiguity at
+  either CpG base does not permit conversion ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+- The main search scores those rows before its first step, so its cuts start from them.
+- At its finish each read is audited: the window horizon must be strictly above `B + M`, including
+  after an `-R` stop, because preloaded candidates can remain at that stop or beyond it. Any finite
+  horizon is insufficient under `-N` or for a read with no retained row. No ceiling applied may be
+  tighter than the final one, and an `-R` stop must leave more than `-R` best loci. The horizon
+  check runs even when the main search already has a limit flag; the ceiling and `-R` checks apply
+  only to an otherwise complete main result. A failing audit makes the read incomplete, without
+  the TAPS/5base conversion tie-break. A horizon failure adds the window search's flags, or
+  `ALN_METH_BIND_BEST` when it has none, without clearing existing main-search flags; a ceiling-only
+  or repeat-only failure uses `ALN_METH_BIND_BEST`. With a retained row and without `-N`, a horizon
+  strictly above `B + M` passes only the horizon check; the other audit checks and causes of
+  incompleteness still apply. Without `--known-snvs`, the audit only counts (shown with `-v 4`).
+- The main search takes the cuts only for a read that fits an ALT window: its length plus
+  `max(0, -o - 1)` plus `E` at most 160, where `E` is `-e` when it is positive and 6 (the gap extensions `-e -1` allows) otherwise (154 bases at
+  the defaults). This fit decision uses the requested `-o` and `-e` limits, before the batch's
+  discovery gap-open clamp, so adding a longer read to the batch cannot change it. Its longest
+  placement (its length plus a deleted base per gap open and extension allowed) then spans at most
+  161 bases, so that every placement of it over a site lies inside
+  that site's window. A longer read's main search runs to its `-n`; the
+  ALT-window search still takes its cuts.
+
+The one-ALT model specifies scoring, not equal output to a search on a combined reference
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). Each discovered row over a site is scored on
+the reference and once per site allele with only that ALT in place, for at most the window's first
+32 site alleles in position order (later ones stay at REF). A read is credited at most
+one ALT: a second ALT on the same read counts as a difference against that one-ALT window.
+Reference and ALT-window rows collapse to one original genomic locus; a search on a reference
+with appended ALT contigs can count them separately, changing `X0` and MAPQ. Retained candidates
+can differ even for a read that fits a window: an ordinary search can stop on `-R` before reaching
+a worse row at `B + M`, whereas the known-SNV search can preload and retain that row from the
+ALT-window generator. Stock's deletion rule (`-d`) and its bounds can also differ between the
+reference, the windows and one combined index. Mate rescue scores each site allele alone in
+the same way.
+
+Known-SNV searches preserve higher-cost rows with fewer differences through both candidate
+export and genomic rescoring ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). The cheapest
+canonical rows establish the final best, cost cut and difference ceiling; each locus then keeps
+its cheapest eligible row. Otherwise a cheaper row over the final ceiling could hide a valid
+gapped competitor. Alternatives do not count as additional loci, and exhausting their bounded
+storage makes the read incomplete. Without known SNVs, the existing cost-first locus selection
+is unchanged.
+
+Under `--known-snvs` with `--meth-mapq conversion-blind` ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)), the ALT-window search also
+hands on its mirror-free rows over a site (rows within the mirror-free limits, also those `-n` or `-k` would drop only for their
+mirror mismatches), which the main search scores before its first step for the strata alone. The
+window search retains mirror-free representatives, not every path. For a path on the generator's
+indexed ALT haplotype, converted path score is at most mirror-free cost, so its score cut and
+induced ceiling cannot prune a path whose mirror-free cost is at most its own `B + M`. The strata
+need window rows only up to `B_mf + M` (at most the read's `B + M`). When the window search stopped
+with a horizon at or below `B_mf + M`, the strata are not complete and the cap is 0, including
+after a genomic or mirror-free `-R` stop. Under `-N`, any finite horizon leaves them unknown, as
+when the cuts pruned a row they need.
 
 **Saturation certificates (single-end).** Under the stock cuts, a single-end read's rows are
 verified stratum by stratum in converted score; within each flush, in converted-score order with
@@ -703,6 +816,8 @@ The saturated kind uses a different draw algorithm from the earlier 179-as-repea
 fixed-seed primary positions and placement-dependent tags need not match that earlier revision.
 Conversion-blind is rejected with TAPS/5base or neutral scoring, so this kind is not a
 conversion-blind `-R` stop.
+The certificates are off under `--known-snvs`, in both searches: a certificate rests on a best
+that later rows cannot lower, which the main search has only once the ALT-window rows are in.
 
 Other reads verify every row up to their lookup budget. Reads without certificates (with `-N`, a
 negative penalty, `--known-snvs` or before pairing is decided for paired-end input) have 4,596
@@ -729,8 +844,9 @@ MAPQ 0. While the best stratum is open, later conversion ties can increase the b
 lower-conversion locus can decrease it, so the provisional `X0` and `X1` are not claimed even as
 lower bounds.
 
-**No-hit proof.** Under the stock cuts above (the default; not with `-N`, a negative penalty or
-`--known-snvs` with at least one SNV allele, whose searches run as without the proof), and unless
+**No-hit proof.** Under the stock cuts above (the default; not with `-N` or a negative penalty;
+under `--known-snvs`, only in the main search of a read that fits an ALT window, the one that takes
+the cuts, never in the ALT-window search or for a longer read), and unless
 `-e` is given a positive value (which stops counting gap extensions as differences), a read allowed
 at least three differences, with no hit in its exact stratum, is checked for any hit at all as its
 search enters the next score stratum, when its spare differences (its limit less the

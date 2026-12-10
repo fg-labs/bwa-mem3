@@ -220,11 +220,13 @@ typedef struct {
 	// results
 	bwt_aln1_t *aln;
 	int n_aln;
+	// The two fields below share the struct's tail padding (with n_aln): the job is the first member
+	// of gap_slot_core_t, so a larger job would move the slot's other members and its stride, which
+	// the stock search steps through. Both are small, so they are bytes.
 	// plain aln's no-hit proof (aln_plain_prove_nohit): 1 + the probe's entry in its thread's table
-	// (where its start time is kept), else 0. Read when the job ends. It sits in the struct's tail
-	// padding: the job is the first member of gap_slot_core_t, so a larger job would move the
-	// slot's other members and its stride, which the stock search steps through.
-	int probe_entry;
+	// (where its start time is kept), else 0 (at most ALN_GROUP). Read when the job ends.
+	uint8_t probe_entry;
+	uint8_t top2b; // the -R (top2b) stop ended the search: hits past its best stratum were left out
 } gap_job_t;
 int gap_job_start(gap_job_t *j, const bwt_t *bwt);
 int gap_job_run(gap_job_t *j, const bwt_t *bwt);
