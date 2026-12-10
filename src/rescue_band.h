@@ -238,8 +238,11 @@ struct rescue_band_stats {
 enum : int { RB_QE_MAX_W = 255 * 256 };
 /* The tallest FULL window plan_full() runs as one band. The NEON 8-bit kswv kernel keeps a window's
  * end row te1 and its score2 exclusion zone te1 -/+ val (val = ceil(score / qmax) <= 255) in int16_t,
- * so on a taller window they can wrap and kswv reports a different te / score2 than an exact DP.
- * Taller windows stay on kswv, so its output for them is unchanged. */
+ * and this is the tallest window on which they stay in range for every 8-bit job; one-band routing is
+ * measured and gated up to it. mem_matesw_batch_pre enqueues a window only when kswv_window_fits holds
+ * (at most INT16_MAX + 1 - l_ms rows), so a window taller than this that reaches plan_full has at
+ * most that many rows and runs kswv, which gives the band's result on it; a longer one never reaches
+ * the planner and runs the scalar ksw_align2. */
 enum : int { RB_FULL_MAX_ROWS = INT16_MAX - 255 + 1 };
 
 class RescueBandBatch {

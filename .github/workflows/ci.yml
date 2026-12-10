@@ -1699,6 +1699,15 @@ jobs:
           RESCUE_PRUNE_PYTHON_REQUIRED=1 \
           bash test/regression/rescue_prune_identity.sh
 
+      # Every row, like the pruning identity above: the routing that keeps a
+      # window kswv cannot hold off the kernels runs on every kswv tier (and
+      # ahead of the aarch64 one-band routing), so each row checks its own.
+      # Seconds of work.
+      - name: mate rescue scores windows longer than 32767 rows
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/rescue_long_window.sh
+
       # Every row, like the pruning identity above: lazy score2 runs wherever
       # pass-0 banding does (the script runs an AVX-512BW runner at the avx2
       # tier, whose cost gate bands), and only the ARM64 rows band a --meth
@@ -3007,6 +3016,10 @@ jobs:
           # (single-end and -p paired).
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/seed_scratch_mixed_blocks.sh
+          # A rescue window kswv cannot hold is fetched and scored over its full
+          # length (~34 kb) on the scalar route; asan checks those copies.
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/rescue_long_window.sh
           # Re-run the CLI-input safety test against the SAME asan binary. Its
           # bwa_escape trailing-backslash cases are a heap over-read inside
           # libbwa; on the plain (non-asan) build on the canonical row the read
@@ -3286,6 +3299,18 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
           bash test/regression/bam_writer_fault_injection.sh
+
+      - name: Run the long rescue window regression
+        # mem_matesw_batch_pre routes a rescue window kswv cannot hold
+        # (kswv_window_fits false) to the scalar ksw_align2 in
+        # mem_matesw_batch_post, which runs only inside a paired-end `bwa-mem3 mem`
+        # with a proper-pair range past about 32 kb. This regression aligns windows
+        # past the row limit and windows whose score2 zone would wrap with the
+        # instrumented binary, so that route's counters land in libbwa.a's .gcda
+        # files.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/rescue_long_window.sh
 
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a

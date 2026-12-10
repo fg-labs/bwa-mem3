@@ -34,6 +34,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <stdint.h>
 #include <assert.h>
 #include "macro.h"
+#include "kswv_quantum.h"  // kswv_query_quantum8 (kswv_window_fits)
 
 #if !MAINY
 #include "ksw.h"
@@ -50,6 +51,34 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 
 #define MAX_SEQ_LEN_REF_SAM 2048
 #define MAX_SEQ_LEN_QER_SAM 512
+
+/* The longest reference window (rows) a kswv job may have. The 8- and 16-bit kernels take a lane
+ * group's row count, its longest window, as a 16-bit integer (nrow): for a longer window the count is
+ * that length cast to int16_t, negative (no rows run) when the length mod 65536 is 32768 or more and
+ * otherwise a truncated count (no hit past it), so every job in the group, however short its own
+ * window, loses its rescue or the part of it past that row. Each lane's best row (te) is a signed
+ * 16-bit lane too. bwa's ksw_align2 has no such limit, so mem_matesw_batch_pre scores a longer window
+ * (a wide insert-size distribution) with the scalar ksw_align2 instead, which also keeps it out of
+ * every lane group. kswv_window_fits adds the score2 bound. */
+#define KSWV_MAX_LEN1 INT16_MAX
+
+/* Whether a rescue job of len1 reference rows against a len2-base mate gives ksw_align2's result on
+ * kswv. Besides the row limit, every kernel keeps each lane's score2 exclusion zone, its best row te
+ * plus or minus val = ceil(score / qmax), in int16_t (low / high). te <= len1 - 1, and val <= len2,
+ * since a local score is at most len2 * qmax, so the zone fits whenever len1 - 1 + len2 <= INT16_MAX.
+ * On a longer window whose best hit ends within val rows of row 32767, high wraps negative, the zone
+ * excludes nothing, and a weaker hit inside it (or the best hit itself) is reported as score2 (XS).
+ * ksw_align2 keeps the zone in int, so mem_matesw_batch_pre scores such a window with it.
+ * The kernels also take a lane group's column count, its longest padded mate (the query quantum,
+ * len2 rounded up to 16 for the 8-bit kernels and to 8 for the 16-bit ones), as int16_t (ncol): a
+ * mate of more than 32,760 bases pads to 32768, the count wraps negative, no columns run and every
+ * job in the group loses its rescue. The bound above alone admits such a mate on a window of at most
+ * 7 rows (reachable with -k <= 7 at a contig edge), so the padded length is bounded too; the 8-bit
+ * quantum is never less than the 16-bit one, so bounding it covers both widths (len2 <= 32752). */
+static inline bool kswv_window_fits(int64_t len1, int len2)
+{
+    return len1 <= KSWV_MAX_LEN1 && len1 - 1 + len2 <= INT16_MAX && kswv_query_quantum8(len2) <= INT16_MAX;
+}
 
 #if MAINY
 #define KSW_XBYTE  0x10000

@@ -38,6 +38,12 @@ namespace bwa_tests {
 int kswv_batch_tier();
 const char *kswv_batch_tier_name();
 
+// Whether the runtime tier itself (bwamem3_simd_tier(), no raise to avx2) has a
+// batched kswv kernel, i.e. whether make_kswv returns one: AVX2, AVX-512BW or NEON.
+// Safe to call when a test case registers (it initializes the dispatcher), so it
+// can feed doctest::skip; a BWAMEM3_FORCE_TIER override must already be set.
+bool runtime_tier_has_batched_kswv();
+
 // Run getScores8 over `pairs`, at kswv_batch_tier(), through the full two-pass
 // sequence production uses for mate rescue. Returns one kswr_t per pair (same order
 // as input). xtra_flags = 0 is a sentinel meaning "derive from mat[0]" via
@@ -64,14 +70,16 @@ std::vector<kswr_t> run_kswv_batch_gaps(const std::vector<TestPair> &pairs,
 // As run_kswv_batch_gaps with the default gaps, but built through make_kswv:
 // the kernel is whichever one make_kswv picks for the runtime tier, with no raise
 // to avx2 (callers gate on the tier), and a non-null mat25 selects the mat-aware
-// (--meth freed-cell) kernel. maxRefLen / maxQerLen are the kswv capacities.
+// (--meth freed-cell) kernel. maxRefLen / maxQerLen are the kswv capacities;
+// use16 drives both phases through getScores16 instead of getScores8.
 // Returns {} when the kernel reports needsScalar(), so callers must REQUIRE the
 // result's size.
 std::vector<kswr_t> run_kswv_batch_runtime(const std::vector<TestPair> &pairs,
                                            const ScoringMatrix &mat,
                                            int xtra_flags,
                                            int32_t maxRefLen, int32_t maxQerLen,
-                                           const int8_t *mat25 = nullptr);
+                                           const int8_t *mat25 = nullptr,
+                                           bool use16 = false);
 
 } // namespace bwa_tests
 
