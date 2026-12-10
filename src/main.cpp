@@ -264,7 +264,7 @@ int main(int argc, char* argv[])
         // with `=`, so a following --help token is not consumed as their value.
         static const char *const MEM_LONG_OPTS_WITH_ARG[] = {
             "--min-ext-len", "--max-extend-chains", "--dedup", "--dedup-reads",
-            "--chunk-cap", "--cohort-slices", "--rescue-band",
+            "--chunk-cap", "--cohort-slices", "--rescue-band", "--max-rescue-window",
             "--cohort-ramp-ratio", "--cohort-ramp-first", "--meth-scoring",
             "--meth-tags", "--meth-context", "--meth-mapq", "--meth-mapq-max-len",
             "--set-as-failed", "--supp-rep-hard-cap",

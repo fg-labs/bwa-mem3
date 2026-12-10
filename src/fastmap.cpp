@@ -2972,6 +2972,12 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                  as a positional). When enabled, requires --rescue-kmer. Drops\n");
     fprintf(stderr, "                  rescues rather than shortening them, so it can lose alignments;\n");
     fprintf(stderr, "                  NOT part of --fast [off]\n");
+    fprintf(stderr, "    --max-rescue-window INT  skip each mate rescue whose reference window (the\n");
+    fprintf(stderr, "                  insert-size range plus the mate's length) is longer than INT bp;\n");
+    fprintf(stderr, "                  insert-size inference is unchanged. Drops rescues, so it can lose\n");
+    fprintf(stderr, "                  alignments; opt-in, NOT byte-identical, refused by --compat\n");
+    fprintf(stderr, "                  (0 = no cap) [%d]\n",
+            opt->max_rescue_window);
     fprintf(stderr, "    -S            skip mate rescue\n");
     fprintf(stderr, "    -P            skip pairing; mate rescue performed unless -S also in use\n");
     fprintf(stderr, "    --hic         map Hi-C reads; equivalent to -5SP (note: -P alone still runs\n");
@@ -3003,8 +3009,8 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                  (run-specific); exclude it when comparing.\n");
     fprintf(stderr, "                  To stay byte-identical, --compat refuses bwa-mem3-only levers that\n");
     fprintf(stderr, "                  change alignments/MAPQ (--smem-dedup, --adaptive-band, --max-extend-chains,\n");
-    fprintf(stderr, "                  --min-ext-len, --rescue-kmer, --seed-order, --tie-break name,\n");
-    fprintf(stderr, "                  --alt-project), --md none\n");
+    fprintf(stderr, "                  --min-ext-len, --rescue-kmer, --max-rescue-window, --seed-order,\n");
+    fprintf(stderr, "                  --tie-break name, --alt-project), --md none\n");
     fprintf(stderr, "                  (the targets always write MD), and -u under bwa-mem2 (no XB:Z before\n");
     fprintf(stderr, "                  bwa 0.7.18); --fast and --meth are always refused.\n");
     fprintf(stderr, "                  Override the forceable ones with --compat-allow-divergent.\n");
@@ -3480,6 +3486,7 @@ int main_mem(int argc, char *argv[])
         OPT_RESCUE_KMER,
         OPT_RESCUE_BAND,
         OPT_RESCUE_SKIP,
+        OPT_MAX_RESCUE_WINDOW,
         OPT_COHORT_RAMP_RATIO,
         OPT_COHORT_RAMP_FIRST,
         OPT_HIC,
@@ -3518,6 +3525,7 @@ int main_mem(int argc, char *argv[])
         {"rescue-kmer",              optional_argument, 0, OPT_RESCUE_KMER},
         {"rescue-band",              required_argument, 0, OPT_RESCUE_BAND},
         {"rescue-skip",              optional_argument, 0, OPT_RESCUE_SKIP},
+        {"max-rescue-window",        required_argument, 0, OPT_MAX_RESCUE_WINDOW},
         {"cohort-ramp-ratio",        required_argument, 0, OPT_COHORT_RAMP_RATIO},
         {"cohort-ramp-first",        required_argument, 0, OPT_COHORT_RAMP_FIRST},
         {"extend-tie-frac",          required_argument, 0, OPT_EXTEND_TIE_FRAC},
@@ -4186,6 +4194,21 @@ int main_mem(int argc, char *argv[])
             opt->rescue_skip = v;
             opt0.rescue_skip = 1;
         }
+        else if (c == OPT_MAX_RESCUE_WINDOW) {
+            /* Validated like --rescue-band: an atoi would read a typo or a negative as 0, which
+             * here means "no cap", so a run meant to drop long rescue windows would silently drop
+             * none. 0 is accepted as the explicit off. */
+            int64_t w = 0;
+            if (parse_bounded_i64(optarg, 0, MEM_MAX_RESCUE_WINDOW_MAX, &w) != 0) {
+                fprintf(stderr, "ERROR: --max-rescue-window requires an integer in "
+                                "0..%d bp (0 = no cap), got '%s'\n",
+                        MEM_MAX_RESCUE_WINDOW_MAX, optarg);
+                free(opt);
+                if (out_opened) fclose(aux.fp);
+                return 1;
+            }
+            opt->max_rescue_window = (int)w;
+        }
         else if (c == OPT_CHUNK_CAP) {
             /* Validated the same way as --supp-rep-hard-cap below rather than via
              * a bare atoll, which maps every unparseable value to 0 -- and 0 here
@@ -4753,6 +4776,7 @@ int main_mem(int argc, char *argv[])
             { opt->smem_dedup != 0,                   "--smem-dedup" },
             { opt->band_start != 0,                   "--adaptive-band" },
             { opt->rescue_kmer != 0,                  "--rescue-kmer" },
+            { opt->max_rescue_window != 0,            "--max-rescue-window" },
             { opt->supp_rep_hard_cap != 0,            "--supp-rep-hard-cap" },
             { opt->seed_emit_order != SEED_ORDER_OFF, "--seed-order" },
             { chunk_cap_set && chunk_cap > 0,         "--chunk-cap" },

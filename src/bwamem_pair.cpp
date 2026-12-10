@@ -52,6 +52,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "seq_reverse.h"
 #include "rescue_env.h"
 #include "rescue_rb_index.h"
+#include "rescue_window.h"   /* rescue window bounds and the --max-rescue-window cap */
 #include "meth_xm.h"   /* meth_chem_t: exact rescue pruning under --meth is EM-seq only */
 #include "meth_model.h" /* --meth-context cpg: the 7-code rescue matrices and window labelling */
 #include <chrono>
@@ -499,6 +500,11 @@ struct rescue_prune_stats_t {
      * lazy_pairs / lazy_snaps is the share of snapshotted pairs that were redone. */
     std::atomic<uint64_t> lazy_pending{0}, lazy_snaps{0}, lazy_pairs{0}, lazy_s2{0}, ns_lazy{0}, ns_lazy_s2{0},
         ns_lazy_waste{0}, ns_lazy_snap{0}, lazy_s2_scalar{0};
+    /* Rescue SWs --max-rescue-window dropped because their window was longer than the cap
+     * (rescue_window.h): counted in mem_matesw_batch_post where the job would otherwise have run,
+     * after the skip set, the contig check and the min_seed_len length check, so each is one SW
+     * the uncapped run would have attempted. */
+    std::atomic<uint64_t> window_drops{0};
     bool on = rescue_env_opt_in("BWA3_RESCUE_PRUNE_STATS");
     /* The x86 --meth pruning mode the run resolved (rescue_prune_meth_x86), -1 where none was:
      * aarch64, or a run that never asked. Printed so a test can tell which mode a leg ran. */
@@ -518,7 +524,7 @@ struct rescue_prune_stats_t {
                         "dedup_skip_regs=%llu dedup_settled_checks=%llu dedup_appended=%llu dedup_checks_with_appended=%llu "
                         "dedup_s=%.3f post_rb_builds=%llu post_rb_probes=%llu post_rb_drops=%llu "
                         "lazy_pending=%llu lazy_snaps=%llu lazy_pairs=%llu lazy_score2=%llu lazy_s=%.3f lazy_s2_s=%.3f "
-                        "lazy_waste_s=%.3f lazy_snap_s=%.3f lazy_s2_scalar=%llu\n",
+                        "lazy_waste_s=%.3f lazy_snap_s=%.3f lazy_s2_scalar=%llu window_drops=%llu\n",
                         wide, meth_x86.load(), (unsigned long long)jobs, (unsigned long long)full, (unsigned long long)b1,
                         (unsigned long long)b2, (unsigned long long)rows_in, (unsigned long long)rows_kept,
                         (unsigned long long)jobs16, (unsigned long long)b1_16,
@@ -534,7 +540,8 @@ struct rescue_prune_stats_t {
                         (unsigned long long)lazy_pending, (unsigned long long)lazy_snaps,
                         (unsigned long long)lazy_pairs,
                         (unsigned long long)lazy_s2, ns_lazy * 1e-9, ns_lazy_s2 * 1e-9, ns_lazy_waste * 1e-9,
-                        ns_lazy_snap * 1e-9, (unsigned long long)lazy_s2_scalar);
+                        ns_lazy_snap * 1e-9, (unsigned long long)lazy_s2_scalar,
+                        (unsigned long long)window_drops);
     }
 };
 static inline uint64_t rescue_now_ns()
@@ -560,6 +567,7 @@ struct rescue_prune_tstats_t {
     uint64_t post_rb_builds = 0, post_rb_probes = 0, post_rb_drops = 0;
     uint64_t lazy_pending = 0, lazy_snaps = 0, lazy_pairs = 0, lazy_s2 = 0, ns_lazy = 0, ns_lazy_s2 = 0,
         ns_lazy_waste = 0, ns_lazy_snap = 0, lazy_s2_scalar = 0;
+    uint64_t window_drops = 0;
     ~rescue_prune_tstats_t() {
         rescue_prune_stats_t &g = g_rescue_prune_stats;
         g.jobs += jobs; g.full += full; g.b1 += b1; g.b2 += b2; g.rows_in += rows_in;
@@ -575,6 +583,7 @@ struct rescue_prune_tstats_t {
         g.lazy_pending += lazy_pending; g.lazy_snaps += lazy_snaps; g.lazy_pairs += lazy_pairs;
         g.lazy_s2 += lazy_s2; g.ns_lazy += ns_lazy; g.ns_lazy_s2 += ns_lazy_s2;
         g.ns_lazy_waste += ns_lazy_waste; g.ns_lazy_snap += ns_lazy_snap; g.lazy_s2_scalar += lazy_s2_scalar;
+        g.window_drops += window_drops;
     }
 };
 static thread_local rescue_prune_tstats_t t_rescue_prune_stats;
@@ -3680,6 +3689,13 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
             gar[gcnt + r] = -1;
             continue;
         }
+        /* --max-rescue-window: a window longer than the cap is dropped before it is fetched,
+         * scanned or staged. mem_matesw_batch_post makes the same decision from the same inputs
+         * and never reads this slot for it (it treats the job as a proven failure). */
+        if (mem_rescue_window_dropped(opt->max_rescue_window, pes[r].low, pes[r].high, l_ms)) {
+            gar[gcnt + r] = -1;
+            continue;
+        }
         is_rev = (r>>1 != (r&1)); // whether to reverse complement the mate
         is_larger = !(r>>1); // whether the mate has larger coordinate
 
@@ -3691,14 +3707,8 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
          * likewise copies $ms directly. Byte-identical to the old rev buffer
          * (see the enqueue copy below for the equivalence argument). */
 
-        if (!is_rev) {
-            rb = is_larger? a->rb + pes[r].low : a->rb - pes[r].high;
-            re = (is_larger? a->rb + pes[r].high: a->rb - pes[r].low) + l_ms; // if on the same strand, end position should be larger to make room for the seq length
-        }
-        else {
-            rb = (is_larger? a->rb + pes[r].low : a->rb - pes[r].high) - l_ms; // similarly on opposite strands
-            re = is_larger? a->rb + pes[r].high: a->rb - pes[r].low;
-        }
+        // the unclipped window (rescue_window.h; the same arithmetic in both halves and the cap)
+        mem_rescue_window_bounds(r, a->rb, pes[r].low, pes[r].high, l_ms, &rb, &re);
 
         if (rb < 0) rb = 0;
         if (re > l_pac<<1) re = l_pac<<1;
@@ -4186,13 +4196,8 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
         // only by the scalar ksw_align2 fallback (index == -1); the batched kswv
         // path reads its result out of *myaln and never touches `seq`. Defer the
         // malloc + fill into that branch so the common batched path skips it.
-        if (!is_rev) {
-            rb = is_larger? a->rb + pes[r].low : a->rb - pes[r].high;
-            re = (is_larger? a->rb + pes[r].high: a->rb - pes[r].low) + l_ms; // if on the same strand, end position should be larger to make room for the seq length
-        } else {
-            rb = (is_larger? a->rb + pes[r].low : a->rb - pes[r].high) - l_ms; // similarly on opposite strands
-            re = is_larger? a->rb + pes[r].high: a->rb - pes[r].low;
-        }
+        // the unclipped window (rescue_window.h; the same arithmetic in both halves and the cap)
+        mem_rescue_window_bounds(r, a->rb, pes[r].low, pes[r].high, l_ms, &rb, &re);
         if (rb < 0) rb = 0;
         if (re > l_pac<<1) re = l_pac<<1;
         // Only the clamped window bounds and rid are needed here: the bases are
@@ -4218,7 +4223,16 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
 
             //aln = **myaln;
             //(*myaln)++;
-            int index = gar[gcnt + r];
+            /* --max-rescue-window: _pre dropped this job. It takes the proven-failure path
+             * (MATESW_GAR_PROVEN_FAIL below): no SW and no region, but the gate fails, ++n fires
+             * and the orientation's dedup at the bottom of the loop runs, exactly as for a job that
+             * ran and found nothing. Decided from pes and l_ms, not from the slot, so a slot _pre
+             * left for an orientation it skipped (one a dedup has since reopened) cannot send a
+             * dropped window to the scalar SW. */
+            const bool window_dropped =
+                mem_rescue_window_dropped(opt->max_rescue_window, pes[r].low, pes[r].high, l_ms);
+            if (window_dropped && g_rescue_prune_stats.on) t_rescue_prune_stats.window_drops++;
+            int index = window_dropped ? MATESW_GAR_PROVEN_FAIL : gar[gcnt + r];
             /* --rescue-skip: _pre found no anchor worth an SW for this orientation
              * and did not enqueue it. Nothing to read back -- `rev` and `ref_rw`
              * are not allocated yet, so this leaves nothing to unwind.
@@ -4424,8 +4438,10 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
         #if !MATE_SORT
         /* `n` counts SW attempts across orientations AND is never reset, so this
          * dedup also runs for every orientation that added nothing -- a failed or
-         * proven-failed (MATESW_GAR_PROVEN_FAIL) SW, a declined one, or a later
-         * orientation after any earlier attempt -- and, via the caller's state, on
+         * proven-failed (MATESW_GAR_PROVEN_FAIL) SW, a job --max-rescue-window dropped
+         * (which takes the proven-failure path), or a later orientation after any
+         * earlier attempt; a --rescue-skip declined one bumps n but its `continue`
+         * skips its own pass, leaving it to the next orientation -- and, via the caller's state, on
          * the next anchor's orientations too. With the state (exact, see
          * mem_rescue_list_insert in src/bwamem.cpp) it is skipped where it would
          * change nothing: on a settled list, nothing placed for it since. Without

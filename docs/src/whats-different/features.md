@@ -637,6 +637,26 @@ for the full speed/recall characterization.
 
 ---
 
+## `--max-rescue-window` skip mate rescue over long windows
+
+`--max-rescue-window INT` skips each mate rescue whose reference window, the orientation's
+proper-pair insert-size range plus the mate's length before clipping to the contig, is longer than
+`INT` bases. It was added for paired reads whose inferred insert-size range is tens of kilobases
+wide, such as the centromeric-satellite pairs of
+[#810](https://github.com/fg-labs/bwa-mem3/issues/810) (an RF bound of 34 kb), where every rescue
+in that orientation aligns the mate against a window that long. Insert-size inference and the
+proper-pair bounds are unchanged. A skipped rescue counts as one that found nothing, so a mate
+only it would have placed stays unmapped, and the pairing, flags and MAPQ that would have used
+that placement change with it. **Off by default** (`0`, no cap,
+byte-identical to a run without the option, excluding `@PG`); a nonzero cap **can change output**,
+but leaves output excluding `@PG` unchanged if every window fits. `--compat` refuses any nonzero
+cap unless `--compat-allow-divergent`, even when no window exceeds it.
+
+See [CLI → mem `--max-rescue-window`](../cli/mem.md#--max-rescue-window-int--skip-mate-rescue-over-long-windows-opt-in-not-byte-identical)
+for how the window is measured.
+
+---
+
 ## `--seed-order` seed reordering before chaining
 
 `--seed-order <mode>` reorders each read's SA-resolved seeds before chaining. The default
@@ -950,6 +970,7 @@ Alignment output is unchanged. Details: [`mem` → Read inputs](../cli/mem.md#re
 | `--ks-dedup` cross-read SA-interval deduplication | [#511](https://github.com/fg-labs/bwa-mem3/pull/511) | — | fork-only (on by default via `auto`; alignment records byte-identical in every mode; resolves each distinct `(k,s)` suffix-array interval once per SA-resolve chunk) |
 | `--min-ext-len` short-seed extension filter | _pending_ | — | fork-only (opt-in, off by default) |
 | `--rescue-skip[=true\|false]` drop hopeless mate rescues | [#349](https://github.com/fg-labs/bwa-mem3/pull/349), [#472](https://github.com/fg-labs/bwa-mem3/pull/472) | — | fork-only (opt-in, off by default; not byte-identical when enabled; `=false` opt-out requires no `--rescue-kmer`) |
+| `--max-rescue-window INT` skip mate rescue over long windows | [#892](https://github.com/fg-labs/bwa-mem3/pull/892) | — | fork-only (opt-in, off by default (`0`); can change output with a nonzero cap: a rescue whose window, insert-size range plus mate length, is longer than `INT` is skipped; any nonzero cap is refused under `--compat` unless `--compat-allow-divergent`) |
 | `--seed-order` seed reordering | [#186](https://github.com/fg-labs/bwa-mem3/pull/186) | — | fork-only (opt-in, off by default) |
 | Contained-seed extension skip (`--keep-contained-ext` opts out) | [#192](https://github.com/fg-labs/bwa-mem3/pull/192), [#850](https://github.com/fg-labs/bwa-mem3/pull/850) | — | fork-only (**on by default**, `--compat` included; byte-identical to the reference extension path by design, for any read length, `--meth` included: the default staged extension by construction, and the two-wave deferral it replaced (`BWA3_EXT_STAGED=0`) by a proof whose envelope the extension driver enforces; measured identical only on the workloads, hosts, architectures and SIMD tiers listed under [`--keep-contained-ext`](../cli/mem.md#--keep-contained-ext--opt-out-of-the-contained-seed-extension-skip); `--keep-contained-ext` runs the reference path; `--skip-contained-ext` is deprecated and accepted as a no-op) |
 | `--max-extend-chains` chain-extension cap | [#193](https://github.com/fg-labs/bwa-mem3/pull/193) | — | fork-only (opt-in, not byte-identical) |
