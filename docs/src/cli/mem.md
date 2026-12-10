@@ -1083,7 +1083,10 @@ rescue SW to that diagonal ± `--rescue-band` (default 50 bp), falling back to t
 window when no anchor is found — or when the banded window would come out shorter than
 the read, which cannot host a full-length rescue alignment. The `kswv` kernel is
 unchanged — it is simply handed a shorter reference window — so the speedup comes from
-doing far less DP.
+doing far less DP. A window that is still too long for `kswv` after narrowing (its rows plus
+the read length over 32768, which takes a `--rescue-band` of about 16 kb or more) runs the
+scalar `ksw_align2` over the full window instead, as every such window does, so it is not
+banded.
 
 The anchor index keeps one query position per K-mer, so each window K-mer casts a single
 diagonal vote. Chaining every occurrence instead would never miss a vote on the true

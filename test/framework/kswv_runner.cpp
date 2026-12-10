@@ -23,6 +23,12 @@ int kswv_batch_tier() {
 #endif
 }
 
+bool runtime_tier_has_batched_kswv() {
+    bwamem3_simd_init();
+    const int tier = bwamem3_simd_tier();
+    return tier == BWAMEM3_TIER_AVX2 || tier == BWAMEM3_TIER_AVX512BW || tier == BWAMEM3_TIER_NEON;
+}
+
 const char *kswv_batch_tier_name() {
     switch (kswv_batch_tier()) {
         case BWAMEM3_TIER_AVX512BW: return "AVX-512BW";
@@ -168,16 +174,19 @@ std::vector<kswr_t> run_kswv_batch_runtime(const std::vector<TestPair> &pairs,
                                            const ScoringMatrix &mat,
                                            int xtra_flags,
                                            int32_t maxRefLen, int32_t maxQerLen,
-                                           const int8_t *mat25) {
+                                           const int8_t *mat25, bool use16) {
     BatchBuffers bb(pairs, xtra_flags);
     std::unique_ptr<Ikswv> pwsw = make_kswv(DEFAULT_GAP_OPEN, DEFAULT_GAP_EXTEND,
                                             DEFAULT_GAP_OPEN, DEFAULT_GAP_EXTEND,
                                             mat[0], mat[1], 1, maxRefLen, maxQerLen, mat25);
     if (pwsw->needsScalar()) return {};
-    pwsw->getScores8(bb.pairs(), bb.ref_buf(), bb.qer_buf(), bb.aln(), bb.n(), 1, 0);
+    auto scores = [&](int n, int phase) {
+        if (use16) pwsw->getScores16(bb.pairs(), bb.ref_buf(), bb.qer_buf(), bb.aln(), n, 1, phase);
+        else       pwsw->getScores8(bb.pairs(), bb.ref_buf(), bb.qer_buf(), bb.aln(), n, 1, phase);
+    };
+    scores(bb.n(), 0);
     const int survivors = bb.prepare_phase1();
-    if (survivors > 0)
-        pwsw->getScores8(bb.pairs(), bb.ref_buf(), bb.qer_buf(), bb.aln(), survivors, 1, 1);
+    if (survivors > 0) scores(survivors, 1);
     // aln() stays indexed by input order; prepare_phase1 compacts only pairs().
     return std::vector<kswr_t>(bb.aln(), bb.aln() + pairs.size());
 }

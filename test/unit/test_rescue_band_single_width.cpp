@@ -1,10 +1,11 @@
 /* RescueBandBatch::plan_full (src/rescue_band.h, aarch64 one-band routing): a FULL window is admitted
- * as one band only while it is at most RB_FULL_MAX_ROWS rows tall (taller, the NEON 8-bit kswv
- * kernel's int16 row bookkeeping can wrap, and the band would report a different te / score2 than
- * kswv) and the band fits the NEON query-end encoding (RB_QE_MAX_W diagonals; a wider band would
- * wrap the qe scan's chunk byte and return a wrong query end). Pruned windows are capped far below
- * both (WCAP rows, QCAP query bases); only a FULL window of a very large insert-size bound can
- * reach them. Elsewhere (no RB_SINGLE) a skip. */
+ * as one band only while it is at most RB_FULL_MAX_ROWS rows tall (the height one-band routing is
+ * measured and gated at; a taller window the aligner enqueues runs kswv) and the band fits the NEON
+ * query-end encoding (RB_QE_MAX_W diagonals; a wider band would wrap the qe scan's chunk byte and
+ * return a wrong query end). Pruned windows are capped far below both (WCAP rows, QCAP query bases).
+ * In the aligner only a FULL window of a very large insert-size bound reaches RB_FULL_MAX_ROWS, and
+ * none reaches RB_QE_MAX_W, since mem_matesw_batch_pre enqueues only windows that pass
+ * kswv_window_fits; the query-end case below is a direct call. Elsewhere (no RB_SINGLE) a skip. */
 #include <cstdint>
 #include <vector>
 
@@ -32,7 +33,7 @@ bool admits(int len1, int len2)
 #endif
 }   // namespace
 
-TEST_CASE("RescueBandBatch::plan_full declines a window taller than kswv's int16 rows"
+TEST_CASE("RescueBandBatch::plan_full declines a FULL window taller than RB_FULL_MAX_ROWS"
           * doctest::test_suite("unit/rescue_band"))
 {
     CHECK(RB_FULL_MAX_ROWS == INT16_MAX - 254);

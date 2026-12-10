@@ -3624,6 +3624,19 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                     narrow_ob = anc.ob;
                 }
             }
+            /* A window longer than kswv's row limit (KSWV_MAX_LEN1) would give its lane group a 16-bit
+             * row count that is negative or truncated, losing the rescues of every job in the group;
+             * a window within the limit but longer than INT16_MAX + 1 - l_ms rows can wrap its 16-bit
+             * score2 zone, and a mate that pads past INT16_MAX columns wraps the group's column count
+             * (kswv_window_fits). Any of these runs the scalar ksw_align2 over the full window
+             * in mem_matesw_batch_post (gar -1) instead, as bwa does. Decided before pruning, so no
+             * banding plan or reuse is recorded for a job that is not enqueued, and after the
+             * --rescue-kmer anchor scan, whose narrowing such a job drops: _post scores the full
+             * window, so a narrowed window still too long for kswv gets the unnarrowed result. */
+            if (!kswv_window_fits(re - rb, l_ms)) {
+                gar[gcnt + r] = -1;
+                continue;
+            }
             //kswr_t aln;
             //mem_alnreg_t b;
             int u8_shift = matesw_u8_shift_for(opt, opt->mat);
@@ -3912,14 +3925,17 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     /* D3 (--meth, A1/PR-6, B3): meth mate rescue is now scored by the BATCHED
      * kswv kernel (via the OT/OB hypothesis partition in mem_sam_pe_batch) by
      * default — _pre enqueues each pair and tags it with sp.meth_hyp ∈ {0,1}.
-     * The scalar ksw_align2 path below (index == -1) is the ESCAPE HATCH: it
-     * is reached only when BWAMEM3_METH_BATCHED_RESCUE=0 forces the legacy
-     * scalar path (gar[gcnt+r] == -1 from _pre), or for any matrix where the
-     * kswv object reports needsScalar() (an asymmetric matrix the kernel cannot
-     * express, or any freed-cell matrix on a tier without the override). All
-     * three --meth-scoring modes are expressible, so on a freed-cell tier the
-     * current OT/OB matrices never trigger this. The path is retained as a
-     * safety net, not the primary route. */
+     * The scalar ksw_align2 path below (index == -1) is the ESCAPE HATCH for
+     * --meth: there it is reached only when BWAMEM3_METH_BATCHED_RESCUE=0 forces
+     * the legacy scalar path (gar[gcnt+r] == -1 from _pre), or for any matrix
+     * where the kswv object reports needsScalar() (an asymmetric matrix the
+     * kernel cannot express, or any freed-cell matrix on a tier without the
+     * override). All three --meth-scoring modes are expressible, so on a
+     * freed-cell tier the current OT/OB matrices never trigger this. On every
+     * run, --meth or not, it is also the route of a window kswv cannot hold
+     * (kswv_window_fits false in _pre: a window whose rows plus the mate's
+     * length pass 32768, or a mate that pads past 32767 columns), which it
+     * scores over the full window as bwa does. */
     const int8_t *sw_mat = mat ? mat : opt->mat;
     #if MATE_SORT    
     extern int mem_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
@@ -4027,7 +4043,8 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             if (index == MATESW_GAR_DECLINED) { ++n; continue; }
             /* --rescue-kmer or pruning: apply the same narrowing offset _pre stored
              * for this regid, so aln.tb/te map against the narrowed window start
-             * (batched pairs only; index==-1 scalar-fallback pairs were never narrowed). */
+             * (batched pairs only; an index==-1 scalar-fallback pair scores the full window,
+             * dropping any --rescue-kmer narrowing _pre found for it). */
             const int64_t wrb = rb; // the window before narrowing
             if (narrowed && index >= 0)
                 rb += mmc->rescue_narrow[tid][index].off;
@@ -4041,8 +4058,9 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 // "gcnt: %d, look into pre.\n", gcnt + r);
                 // Fetch the window's bases only on this scalar path. [rb, re) is
                 // already clamped to one contig on one strand (rb is not narrowed
-                // for index == -1), so this is the same window bns_fetch_seq_v2_rid
-                // returned before.
+                // for index == -1, even where _pre narrowed it before routing the job
+                // here), so this is the same window bns_fetch_seq_v2_rid returned
+                // before narrowing.
                 {
                     int64_t ref_len_got = 0;
                     ref = bns_get_seq_v2(l_pac, pac, rb, re, &ref_len_got, mmc->ref_string, NULL);
@@ -4145,7 +4163,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                      * (its K-mer band when the anchor scan narrowed it; pruning does not run then,
                      * rescue_prune_applies), so csub and the shadow see the same columns; else the
                      * whole window, which exact pruning's narrowing leaves the genomic result of.
-                     * The scalar route (index -1) is never narrowed. */
+                     * The scalar route (index -1) scores, and so shadows, the whole window. */
                     const bool kmer = narrowed && index >= 0 && opt->rescue_kmer;
                     const int64_t pwb = kmer ? rb : wrb, pwe = kmer ? rb + mmc->rescue_narrow[tid][index].len : re;
                     t_rescue_prov[mate_meth_ot ^ 1].push_back({ pwb, pwe, b.rb, b.re, b.qb, b.qe, b.rid, is_rev,
