@@ -427,6 +427,29 @@ reviews:
         reports a short count only at fclose), cuts on another thread while
         one thread writes, and freeing a sink whose stream is still open;
         confirm it still covers the change.
+    - path: "src/cohort_coord.{cpp,h}"
+      instructions: >-
+        The coordinator of a run split over several processes: a state machine
+        (events in, actions out; no I/O, MPI, threads or locks) that assigns
+        batches to ranks and turns their reported lengths into output offsets.
+        Its mistakes reorder or corrupt output silently. Flag: a batch
+        assigned twice, out of index order, past the window, or after the batch
+        with cohort_desc_t.last; a CA_PLACE or CA_SEND_TEXT issued before the
+        length of that batch and of every earlier one is known, or at an offset
+        other than the header length plus the lengths of all earlier batches
+        (not the batch's own); in stream mode, two
+        batches asked for at once; CA_NO_MORE before the scan ended or while a
+        batch is unassigned; CA_FINISH before every batch is written and every
+        rank has had CA_NO_MORE, or more than once; a warning or error from
+        cohort_scan_next not forwarded (CA_WARN, CA_FAIL) or its text changed;
+        an impossible event (a batch reported twice, an unknown index, a rank
+        reporting a batch it was not given) accepted instead of returning -1;
+        any action queued after -1 or CA_FAIL; an unchecked 64-bit sum.
+        test/unit/test_cohort_coord.cpp simulates random runs (rank counts,
+        out-of-order completion, message delays, zero-length and last batches,
+        scan warnings and errors) against an output built in memory, and
+        checks every action as it is popped; confirm it still covers the
+        change.
     - path: "src/fast_reader_bseq.c"
       instructions: >-
         cohort_scan_next (src/cohort_border.c) copies the batch loop of
