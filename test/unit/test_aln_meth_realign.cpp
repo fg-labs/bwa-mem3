@@ -431,4 +431,102 @@ TEST_CASE("aln_realign: the equal-span bit-parallel scorer equals the base-by-ba
     CHECK(!f.ok);
 }
 
+TEST_CASE("aln_realign: the hole bins give the ambiguity bits the run search gives") {
+    // A reference over several bins, with runs inside one bin, ending just before a bin edge, over whole bins
+    // and at the reference end; bins and windows are checked against the reference without bins.
+    const int64_t B = 1LL << ba::ALN_METH_HOLE_SHIFT;
+    const int64_t L = 5 * B + 777;
+    std::vector<uint8_t> bases((size_t)L, 0);
+    Ref with(bases), without(bases);
+    std::vector<bntamb1_t> ambs = {{B / 2, 7, 'N'}, {2 * B - 12, 9, 'N'}, {3 * B + 10, (int32_t)(B + 20), 'N'},
+                                   {L - 4, 4, 'N'}};
+    for (Ref *r : {&with, &without}) { r->bns.n_holes = (int)ambs.size(); r->bns.ambs = ambs.data(); }
+    ba::aln_meth_ref_index_holes(&with.ref);
+    REQUIRE(!with.ref.hole_bins.empty());
+    CHECK(without.ref.hole_bins.empty());
+    // bins 0, 1, 3, 4 and 5 hold a run, bin 2 does not
+    for (int64_t b = 0; b <= 5; ++b) CHECK((with.ref.hole_bins[0] >> b & 1) == (b == 2 ? 0u : 1u));
+    uint64_t rng = 99;
+    auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+    std::vector<int64_t> starts;
+    for (const auto &a : ambs) for (int64_t d = -160; d <= 160; d += 7) starts.push_back(a.offset + d);
+    for (int64_t b = 1; b <= 5; ++b) for (int64_t d = -160; d <= 40; d += 9) starts.push_back(b * B + d);
+    for (int k = 0; k < 2000; ++k) starts.push_back((int64_t)(next() % (uint64_t)L));
+    for (int64_t rb : starts) {
+        if (rb < 0 || rb >= L) continue;
+        const int len = (int)std::min<int64_t>(1 + (int64_t)(next() % 300), L - rb);
+        std::vector<uint64_t> a, b;
+        ba::aln_meth_amb_bits(with.ref, rb, len, &a);
+        ba::aln_meth_amb_bits(without.ref, rb, len, &b);
+        CHECK(a == b);
+    }
+    // a run before the reference start (malformed): no bins, so every window searches the runs
+    std::vector<bntamb1_t> bad = {{-5, 20, 'N'}, {3 * B + 10, 9, 'N'}};
+    Ref neg(bases), neg_without(bases);
+    for (Ref *r : {&neg, &neg_without}) { r->bns.n_holes = (int)bad.size(); r->bns.ambs = bad.data(); }
+    ba::aln_meth_ref_index_holes(&neg.ref);
+    CHECK(neg.ref.hole_bins.empty());
+    for (int64_t rb : {(int64_t)0, (int64_t)10, 3 * B}) {
+        std::vector<uint64_t> a, b;
+        ba::aln_meth_amb_bits(neg.ref, rb, 64, &a);
+        ba::aln_meth_amb_bits(neg_without.ref, rb, 64, &b);
+        CHECK(a == b);
+    }
+    // no runs: no bins, and nothing to find
+    Ref clear(bases);
+    ba::aln_meth_ref_index_holes(&clear.ref);
+    CHECK(clear.ref.hole_bins.empty());
+}
+
+TEST_CASE("aln_realign: hole bins cross a bitmap word without reference storage") {
+    // These functions read only l_pac and the sorted ambiguity runs: no PAC, contigs or index.
+    const int64_t B = 1LL << ba::ALN_METH_HOLE_SHIFT;
+    // Hand-specified half-open ambiguity ranges within each short window, independent of the run
+    // iterator and the bin builder.
+    struct Window { int64_t rb; int len, amb_begin, amb_end; };
+    // Builds the bins for runs over a reference of l_pac bases, checks the two bitmap words, then
+    // checks every window with the bins (indexed) and without them (scalar: the runs are searched).
+    auto check = [&](std::vector<bntamb1_t> ambs, int64_t l_pac, uint64_t word0, uint64_t word1,
+                     const std::vector<Window> &windows) {
+        bntseq_t bns = {};
+        bns.l_pac = l_pac; bns.n_holes = (int)ambs.size(); bns.ambs = ambs.data();
+        ba::aln_meth_ref_t with, without; // without: bins never built
+        with.bns = without.bns = &bns;
+        ba::aln_meth_ref_index_holes(&with);
+        REQUIRE(with.hole_bins.size() == 2);
+        CHECK(with.hole_bins[0] == word0);
+        CHECK(with.hole_bins[1] == word1);
+        for (const auto &w : windows) {
+            CAPTURE(w.rb); CAPTURE(w.len);
+            std::vector<uint64_t> expected(((size_t)w.len + 31) / 32, 0);
+            for (int p = w.amb_begin; p < w.amb_end; ++p)
+                expected[p / 32] |= 1ULL << (62 - 2 * (p % 32));
+            std::vector<uint64_t> indexed, scalar;
+            ba::aln_meth_amb_bits(with, w.rb, w.len, &indexed);
+            ba::aln_meth_amb_bits(without, w.rb, w.len, &scalar);
+            CHECK(indexed == expected);
+            CHECK(scalar == expected);
+        }
+    };
+    SUBCASE("a run straddling the 63/64 word edge, and one in bin 65") {
+        // bin 63 (bin 62 clear); bins 64 and 65 (bin 66 clear). Includes clipped runs.
+        check({{64 * B - 5, 12, 'N'}, {65 * B + 17, 40, 'N'}}, 67 * B, 1ULL << 63, 3ULL, {
+            {62 * B + 13, 97, 0, 0}, {63 * B - 32, 64, 0, 0}, {63 * B, 65, 0, 0},
+            {64 * B - 40, 96, 35, 47}, {64 * B - 6, 1, 0, 0}, {64 * B - 5, 1, 0, 1},
+            {64 * B - 5, 12, 0, 12}, {64 * B - 1, 2, 0, 2}, {64 * B, 64, 0, 7},
+            {64 * B + 6, 2, 0, 1}, {64 * B + 7, 65, 0, 0},
+            {65 * B - 20, 96, 37, 77}, {65 * B + 17, 40, 0, 40},
+            {65 * B + 57, 33, 0, 0}, {66 * B, 97, 0, 0}
+        });
+    }
+    SUBCASE("a run in the first bin of the second word, after a clear bin 63") {
+        // Windows that start in the clear bin 63 and reach the run in bin 64: a scan of only a
+        // window's first bin, or one that stops before its last, misses the run.
+        check({{64 * B, 12, 'N'}}, 66 * B, 0ULL, 1ULL, {
+            {64 * B - 40, 96, 40, 52}, {64 * B - 1, 2, 1, 2}, {64 * B - 64, 64, 0, 0},
+            {64 * B + 11, 3, 0, 1}, {64 * B + 12, 40, 0, 0}
+        });
+    }
+}
+
 TEST_SUITE_END;
