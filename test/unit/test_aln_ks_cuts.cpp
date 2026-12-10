@@ -10,11 +10,15 @@
 #include "../framework/stderr_capture.h"
 #include "../framework/temp_dir.h"
 #include "../../src/aln/aln_main.h"
+#include "../../src/aln/aln_known_snvs.h"
+#include "../../src/aln/bwtgap.h"
 #include "../../src/bwa.h"
 
 #include <getopt.h>
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -55,7 +59,7 @@ struct site_t {
  * reference (c1 with each site's `oracle` base in place), each with a plain and a --meth index. */
 struct KsCase {
     bwa_tests::TempDir tmp{"aln_ks_cuts_unit"};
-    std::string dir = tmp.path(), ref, oracle, vcf, fq;
+    std::string dir = tmp.path(), ref, oracle, vcf, fq, fq2; // fq2: read 2, for a paired case
     size_t n_reads = 0; // reads r0, r1, ... in order
 
     KsCase(const std::string &c1, const std::vector<site_t> &sites, const std::vector<std::string> &reads)
@@ -81,6 +85,17 @@ struct KsCase {
         REQUIRE(fp != nullptr);
         for (size_t i = 0; i < reads.size(); ++i)
             fprintf(fp, "@r%zu\n%s\n+\n%s\n", i, reads[i].c_str(), std::string(reads[i].size(), 'I').c_str());
+        REQUIRE(fclose(fp) == 0);
+    }
+
+    // Makes the case paired: mates[i] is read 2 of reads[i].
+    void pair_with(const std::vector<std::string> &mates)
+    {
+        fq2 = dir + "/r2.fq";
+        FILE *fp = fopen(fq2.c_str(), "w");
+        REQUIRE(fp != nullptr);
+        for (size_t i = 0; i < mates.size(); ++i)
+            fprintf(fp, "@r%zu\n%s\n+\n%s\n", i, mates[i].c_str(), std::string(mates[i].size(), 'I').c_str());
         REQUIRE(fclose(fp) == 0);
     }
 
@@ -118,6 +133,7 @@ struct KsCase {
         a.insert(a.end(), args.begin(), args.end());
         a.push_back(reference);
         a.push_back(fq);
+        if (!fq2.empty()) a.push_back(fq2);
         std::vector<char *> argv;
         for (std::string &s : a) argv.push_back(&s[0]);
         argv.push_back(nullptr);
@@ -289,6 +305,101 @@ void window_overlap_case(bool meth)
     const KsCase k(c1, sites, {read});
     const std::string want = "0 c1:" + pos1(p) + " 100M MAPQ 23 X0 1 X1 1 XA c1,+" + pos1(q) + ",100M";
     check_against_oracle(k, meth, {"-n", "5"}, {want});
+}
+
+/* A read with no exact-stratum row (no probe row) runs its ALT-window search unbounded:
+ * P: R with two mismatches, no site: 6, the read's best.
+ * Q: R with four mismatches, one at a site whose ALT is R's base: 9 with the ALT (three
+ *    differences), retained (9 = 6 + M, ceiling 3), and proposed only by the ALT-window search.
+ * A finite seed for a read with no bound (a seed of M stops at 6) loses Q. */
+void no_probe_row_case()
+{
+    uint32_t st = 1618;
+    const std::string read = no_c(st, 100);
+    std::string c1 = aln_test::lcg_dna(st, 9000);
+    const int p = 2000, q = 6000;
+    c1.replace(p, 100, with_mm(read, {45, 75}));
+    const std::string seg_q = with_mm(read, {40, 50, 60, 80});
+    c1.replace(q, 100, seg_q);
+    const KsCase k(c1, {{q + 60, seg_q[60], std::string(1, read[60]), read[60]}}, {read});
+    const std::string want = "0 c1:" + pos1(p) + " 100M MAPQ 23 X0 1 X1 1 XA c1,+" + pos1(q) + ",100M";
+    check_against_oracle(k, true, {"-n", "5"}, {want});
+}
+
+/* A read whose own search stops on -R retains the rows it found and the ALT-window search's
+ * candidates, so the window search must reach every row within B + M that a window holds:
+ * A1, A2: two best loci for R (more than -R 1). The probe verifies one, at cost U: R exact (U = 0),
+ *    or, with c_over_t, R with one C over a reference T (exact once converted; U = M on the
+ *    original reference).
+ * C: R with U / M + 1 mismatches (B + M), never at R's C. R carries the REF of a site under C, so C
+ *    costs U + 2M in that site's ALT window.
+ * R's search stops on -R at its best stratum, before C; only the window search proposes C, which it
+ * delivers only when it reaches U + 2M: a seed of U, or U taken as the converted score (0), loses
+ * it. */
+struct RstopCase {
+    std::string read, c1;
+    int a1 = 1000, a2 = 4000, c = 8000, site = 8060;
+};
+RstopCase rstop_case(bool c_over_t)
+{
+    RstopCase r;
+    uint32_t st = 2718;
+    r.read = no_c(st, 100);
+    r.c1 = aln_test::lcg_dna(st, 12000);
+    std::string a = r.read;
+    if (c_over_t) {
+        r.read[30] = 'C';
+        a[30] = 'T';
+    }
+    r.c1.replace(r.a1, 100, a);
+    r.c1.replace(r.a2, 100, a);
+    r.c1.replace(r.c, 100, c_over_t ? with_mm(r.read, {50, 70}) : with_mm(r.read, {30}));
+    return r;
+}
+// The site under C: its REF is R's base there, its ALT a mismatch.
+std::vector<site_t> rstop_sites(const RstopCase &r)
+{
+    const char ref = r.c1[r.site];
+    return {{r.site, ref, std::string(1, mm_base(r.read[r.site - r.c])), ref}};
+}
+
+/* The paired form: R's mate lies 300 bases downstream of C, and pairing places R at C, a proper
+ * pair with its mate. */
+void rstop_pair_case()
+{
+    const RstopCase r = rstop_case(false);
+    const int c = r.c;
+    const std::string mate = aln_test::revcomp(r.c1.substr(c + 300, 100));
+    KsCase k(r.c1, rstop_sites(r), {r.read});
+    k.pair_with({mate});
+    const auto got = k.run({"--meth", "-n", "5", "-R", "1", "--known-snvs", k.vcf}, k.ref, "pe");
+    REQUIRE(got.size() == 2);
+    const int f0 = std::stoi(got[0][1]), f1 = std::stoi(got[1][1]);
+    // one record is read 1 and the other read 2, by their flags
+    REQUIRE((f0 & 0xC0) != 0);
+    REQUIRE((f0 & 0xC0) != 0xC0);
+    REQUIRE((f0 & 0xC0) + (f1 & 0xC0) == 0xC0);
+    const auto &r1 = (f0 & 0x40) ? got[0] : got[1];
+    const auto &r2 = (f0 & 0x40) ? got[1] : got[0];
+    CAPTURE(summary(r1));
+    CAPTURE(summary(r2));
+    const int g1 = std::stoi(r1[1]), g2 = std::stoi(r2[1]);
+    // read 1 forward at C, read 2 reverse 300 bases downstream: a proper pair, each naming the other
+    CHECK(r1[2] == "c1");
+    CHECK(r1[3] == pos1(c));
+    CHECK(r1[5] == "100M");
+    CHECK((g1 & 0x10) == 0);
+    CHECK(r2[2] == "c1");
+    CHECK(r2[3] == pos1(c + 300));
+    CHECK(r2[5] == "100M");
+    CHECK((g2 & 0x10) != 0);
+    for (const auto *r : {&r1, &r2}) CHECK((std::stoi((*r)[1]) & 0xF) == 0x3); // paired, proper, both mapped
+    CHECK((g1 & 0x20) != 0);
+    CHECK((g2 & 0x20) == 0);
+    CHECK(r1[6] == "=");
+    CHECK(r1[7] == r2[3]);
+    CHECK(r2[6] == "=");
+    CHECK(r2[7] == r1[3]);
 }
 
 } // namespace
@@ -613,6 +724,90 @@ TEST_CASE("aln_ks_cuts: neutral conversion ties retain the better one-ALT haplot
         const std::vector<std::string> both = {locus(a, "60M"), locus(b, "60M")};
         CHECK(loci(oracle[0]) == both);
         CHECK(loci(got[0]) == both);
+    }
+}
+
+TEST_CASE("aln_ks_cuts: --meth: a read with no probe row runs its ALT-window search unbounded")
+{
+    no_probe_row_case();
+}
+
+TEST_CASE("aln_ks_cuts: --meth: the ALT-window seed is U + M for every bounded read")
+{
+    bwa_aln::gap_opt_t *o = bwa_aln::gap_init_opt();
+    const int fits = KS_WINDOW_HALF - (o->max_gapo - 1) - o->max_gape; // the longest read that fits a window
+    REQUIRE(bwa_aln::ks_fits_window(fits, o));
+    CHECK(bwa_aln::ks_meth_window_seed(4, 100, o) == 4 + o->s_mm);
+    CHECK(bwa_aln::ks_meth_window_seed(0, 100, o) == o->s_mm);
+    CHECK(bwa_aln::ks_meth_window_seed(INT64_MAX, 100, o) == INT64_MAX); // no probe row
+    CHECK(bwa_aln::ks_meth_window_seed(4, fits, o) == 4 + o->s_mm);
+    CHECK(bwa_aln::ks_meth_window_seed(4, fits + 1, o) == INT64_MAX);    // past its window
+    free(o);
+}
+
+TEST_CASE("aln_ks_cuts: --meth: a paired read stopped on -R pairs on a window row at U + 2M")
+{
+    rstop_pair_case();
+}
+
+/* The single-end form of rstop_case: a read whose own search stops on -R prints the other loci it
+ * retains as XA. Its best is C over a reference T, so U = M on the original reference while the
+ * converted score is 0: C costs 3M = U + 2M in its window, and the record lists all three loci only
+ * when the window search is seeded at U + M with U taken on the original reference. */
+TEST_CASE("aln_ks_cuts: --meth: a single-end read stopped on -R lists a window row at U + 2M as XA")
+{
+    const RstopCase r = rstop_case(true);
+    const KsCase k(r.c1, rstop_sites(r), {r.read});
+    const auto got = k.run({"--meth", "-n", "5", "-R", "1", "--known-snvs", k.vcf}, k.ref, "se");
+    REQUIRE(got.size() == 1);
+    CAPTURE(summary(got[0]));
+    CHECK(tag(got[0], "X0:i") == "2");
+    CHECK(got[0][4] == "0");
+    // the two best loci, either one primary, and C as an alternative
+    std::vector<std::string> all = {locus(r.a1, "100M"), locus(r.a2, "100M"), locus(r.c, "100M")};
+    std::sort(all.begin(), all.end());
+    CHECK(loci(got[0]) == all);
+}
+
+/* The bound cuts the ALT-window search's work, so under a small -m it can finish where an unbounded
+ * search runs out of entries: 200 kb of reference with a site every 400 bases, and two reads, each
+ * exact (once converted) at one locus, so the probe gives U = 0. At -m 640 the bounded window search
+ * finishes and both reads are complete (MAPQ 37); an unbounded one runs out of entries, its horizon
+ * fails the finish audit, and both reads come out incomplete (MAPQ 0). At the default -m both
+ * searches finish. */
+TEST_CASE("aln_ks_cuts: --meth: the bounded ALT-window search finishes within a small -m")
+{
+    uint32_t st = 31415;
+    const std::string c1 = aln_test::lcg_dna(st, 200000);
+    std::vector<site_t> sites;
+    for (int p = 100; p < 199900; p += 400) {
+        const char r = c1[p];
+        sites.push_back({p, r, std::string(1, r == 'A' ? 'G' : r == 'G' ? 'T' : r == 'T' ? 'A' : 'G'), r});
+    }
+    const int at[2] = {79797, 87773};
+    std::vector<std::string> reads;
+    for (int p : at) {
+        std::string r = c1.substr(p, 100);
+        for (char &c : r)
+            if (c == 'C') c = 'T'; // read 1, every C converted
+        reads.push_back(r);
+    }
+    const KsCase k(c1, sites, reads);
+    for (const std::string m : {"640", "2000000"}) {
+        CAPTURE(m);
+        const auto got = k.run({"--meth", "-n", "5", "-m", m, "--known-snvs", k.vcf}, k.ref, "m" + m);
+        REQUIRE(got.size() == 2);
+        for (int i = 0; i < 2; ++i) {
+            CAPTURE(i);
+            CAPTURE(summary(got[i]));
+            // read i at its planted locus, forward, 100M, unique, no alternatives
+            CHECK(got[i][0] == "r" + std::to_string(i));
+            CHECK(got[i][1] == "0");
+            CHECK(got[i][2] == "c1");
+            CHECK(got[i][3] == pos1(at[i]));
+            CHECK(got[i][5] == "100M");
+            CHECK(summary(got[i]) == "0 c1:" + pos1(at[i]) + " 100M MAPQ 37 X0 1 X1 0 XA");
+        }
     }
 }
 

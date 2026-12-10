@@ -313,8 +313,9 @@ How it works:
   out of the fragment never replaces another, and equal best scores at loci that do not overlap
   leave the mate unrescued, whether they come from two alignments or from one window whose best is
   tied: a pick survives only if it scores above every such tie.
-- `--meth`: the ALT-window search runs first, and the converted search starts from the windows
-  it finds (see [Discovery, refinement and accounting](#discovery-refinement-and-accounting)).
+- `--meth`: the ALT-window search runs first, bounded by a quick probe of the converted search,
+  and the converted search starts from the windows it finds (see
+  [Discovery, refinement and accounting](#discovery-refinement-and-accounting)).
   Each candidate window holding a site is scored along the ALT-window search's path to it (its
   gaps, including a gap at either end of the read, as the converted search scores its own rows).
   Every row over a site, whether the search or the ALT-window search found it, is scored against
@@ -726,6 +727,23 @@ cut behavior.
   An edge base uses its original same-contig neighbor outside the synthetic window for CpG
   context, including when the index is loaded from cache. A true contig end or an ambiguity at
   either CpG base does not permit conversion ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+- Before it, a probe of the main search runs the read's exact stratum (converted score 0) and
+  verifies at most 32 rows. A verified row is one the main search keeps or beats, so its cost `U`
+  bounds the final best from above, and the window search stops at `U + 2M` for every bounded
+  read. A window differs from the reference at one base, so a row
+  costs at most `M` more there than on the reference, and a row credited that ALT costs the same. A
+  read's own search finds its reference rows unless it stops at `-R`. The read then has only the
+  rows it found and the window search's, and it retains every one within `B + M`: paired-end
+  pairing uses them and single-end output lists them as `XA`. A window can hold such a row at up
+  to `U + 2M`, and a window row above that gives no row the read retains. The bounded search does
+  less work, so under a small `-m` it can finish where an unbounded search would run out of
+  entries and leave the read incomplete ([#800](https://github.com/fg-labs/bwa-mem3/pull/800)).
+  A read whose own search runs out of `-m` entries before it finishes its exact stratum can end
+  with a best above `U`; it is incomplete either way, and the bound can change the placement it
+  reports. A read with no probe row, a read that does not
+  fit an ALT window, and every read under `--meth-context cpg` (where an ALT can change the CpG
+  context of its neighbour) run the window search unbounded. Under `-N` or a negative penalty there
+  is no probe and no bound.
 - The main search scores those rows before its first step, so its cuts start from them.
 - At its finish each read is audited: the window horizon must be strictly above `B + M`, including
   after an `-R` stop, because preloaded candidates can remain at that stop or beyond it. Any finite
@@ -777,7 +795,13 @@ induced ceiling cannot prune a path whose mirror-free cost is at most its own `B
 need window rows only up to `B_mf + M` (at most the read's `B + M`). When the window search stopped
 with a horizon at or below `B_mf + M`, the strata are not complete and the cap is 0, including
 after a genomic or mirror-free `-R` stop. Under `-N`, any finite horizon leaves them unknown, as
-when the cuts pruned a row they need.
+when the cuts pruned a row they need. A window search bounded by the probe
+([#800](https://github.com/fg-labs/bwa-mem3/pull/800)) keeps these rows too: its seed is at least
+the final best, which is at least `B_mf`, so its cut and its horizon stay past `B_mf + M`. For a
+read whose main search completes, the bound leaves no strata unknown that an unbounded window
+search leaves known. A read the main search leaves incomplete with no row at all (so no final best
+bounds `U`) has unknown strata (cap 0) when its bounded window search found no row either, since
+rows past the bounded search's stop were not searched.
 
 **Saturation certificates (single-end).** Under the stock cuts, a single-end read's rows are
 verified stratum by stratum in converted score; within each flush, in converted-score order with

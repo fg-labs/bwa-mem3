@@ -263,6 +263,13 @@ struct aln_meth_slot_t {
     // already scored (aln_meth_score_extras), kept apart from windows so that they do not claim
     // their window. Cleared per read.
     aln_flat_index_t<aln_meth_win_key_t> blind_keys;
+    // cap_best: the --known-snvs ALT-window generator's seed, an upper bound on the read's final best
+    // known before its search (INT64_MAX: none). The generator's best starts there, so its score
+    // cut, K(B), -R, mirror-table cut and horizon (aln_meth_boundary_gen, store_mirror_row,
+    // meth_gen_finish) use min(cap_best, its own best) from the first entry, before it has a row.
+    // Unset (INT64_MAX) on any other search. Read only at a read's start and finish, so it is kept
+    // after the members the search loop reads.
+    int64_t cap_best = INT64_MAX;
 };
 struct aln_meth_group_t {
     const bwt_t *bwt = nullptr;
@@ -271,6 +278,9 @@ struct aln_meth_group_t {
     const gap_opt_t *opt = nullptr;
     const gap_opt_t *fit_opt = nullptr; // requested gap limits, before the batch discovery clamp; null uses opt
     int read_no = 1, keep_strata = 0, max_xa_hits = 3;
+    // probe: the --known-snvs probe of the main search (aln_meth_probe_batch): its exact stratum only,
+    // at most ALN_METH_PROBE_ROWS rows, giving each read an upper bound on its final best.
+    int probe = 0;
     int n_slots = 0, n_active = 0, n_parked = 0, k_park = 1;
     std::vector<aln_meth_slot_t> slot;
     gap_slot_core_t *cores = nullptr;
@@ -341,7 +351,9 @@ static inline void aln_meth_hit(void *, const gap_entry_t *, bwtint_t, bwtint_t)
 // longer (ext), or plus the new gap w. Returns the list's index.
 int aln_meth_gap_arena(aln_meth_slot_t *, const gap_entry_t &p, bool ext, uint32_t w);
 // has_copy: the read has duplicate copies that will redraw over its loci.
-const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *, bwa_seq_t *, aln_meth_read_t *, int64_t, int, int has_copy);
+// cap_best: the ALT-window generator's seed (aln_meth_slot_t::cap_best); ignored by other searches.
+const ubyte_t *aln_meth_slot_start(aln_meth_slot_t *, bwa_seq_t *, aln_meth_read_t *, int64_t, int, int has_copy,
+                                   int64_t cap_best = INT64_MAX);
 void aln_meth_slot_finish(aln_meth_slot_t *);
 /* Whether row a is a better row for its locus than b: lower stock cost; then fewer stock
  * differences (mismatches and gap opens, and gap extensions under gape), so that the locus keeps,
@@ -426,14 +438,22 @@ struct aln_meth_window_batch_t {
 // window_source set, ref must be an ALT-window reference: only representatives own row vectors,
 // window_source receives their original indexes, and each result's main indexes its owner's hits.
 // The caller owns the entire result array until it has exported every representative's candidates.
+// caps (ref must then be an ALT-window reference): per original read, an upper bound on its final
+// best (INT64_MAX: none), the seed its generator search starts from (aln_meth_slot_t::cap_best), or
+// null.
 int aln_meth_search_batch_mapped(const bwt_t *bwt, const aln_meth_ref_t *ref, const aln_meth_opt_t *mo,
     int n_seqs, bwa_seq_t *seqs, const gap_opt_t *opt, int n_threads, int read_no, int64_t ord0,
     int keep_strata, int max_xa_hits, struct aln_dup_state_t *dup, aln_meth_read_t *res,
-    const aln_meth_extra_t *extra, const int *extra_source, int *window_source);
+    const aln_meth_extra_t *extra, const int *extra_source, int *window_source,
+    const int64_t *caps = nullptr);
 // Runs the actual ALT-window search and exports its candidates; no main search is run here.
+// caps: per read, the seed of its ALT-window search (ks_meth_window_seed), or null for none.
 int ks_meth_window_search(const struct aln_opt_t *o, int n, bwa_seq_t *seqs, int read_no, int64_t ord,
-                          struct aln_dup_state_t *dup, aln_meth_window_batch_t *out);
+                          struct aln_dup_state_t *dup, aln_meth_window_batch_t *out,
+                          const int64_t *caps = nullptr);
 void aln_meth_report(int, int, const aln_meth_read_t *);
+// aln_meth_report for the --known-snvs probe (aln_meth_probe_batch): its lookups, flushes and bounds.
+void aln_meth_probe_report(int, int, const aln_meth_read_t *);
 // Finishes a read (stores its occ as hits; see aln_meth_store_loci), then trims it to its main hit
 // (an incomplete read always; a complete one when it has more than max_xa_hits + 1 loci).
 void aln_meth_trim(aln_meth_read_t *, int);
