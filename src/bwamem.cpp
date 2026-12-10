@@ -3654,10 +3654,16 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                        int32_t *query_pos_ar,
                        uint8_t *enc_qdb,
                        int32_t *rid,
+                       int64_t seed_ar_cap,
                        mem_cache *mmc,
                        int64_t &tot_smem,
                        int tid)
 {
+    /* min_intv_ar, query_pos_ar and rid hold seed_ar_cap entries; the caller sizes them
+     * to max(bases, reads) for the block (mem_seed_scratch_reserve). The message text is
+     * matched by test/unit/test_mem_seed_oracle.cpp. */
+    xassert(nseq <= seed_ar_cap,
+            "seeding: the block has more reads than the per-thread seed arrays hold");
     int64_t pos = 0;
     int split_len = (int)(opt->min_seed_len * opt->split_factor + .499);
     int64_t num_smem1 = 0, num_smem2 = 0, num_smem3 = 0;
@@ -3715,6 +3721,13 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                                  seq_, query_cum_len_ar, max_readlength, opt->min_seed_len,
                                  matchArray, &num_smem1, bsd_hint);
 
+    /* pos <= num_smem1 (one increment per iteration at most), so this bounds every write
+     * below. Round 1 emits at most one SMEM per query base, and the caller sizes the arrays
+     * to the block's bases, so this cannot fire unless that bound is broken. The message
+     * text is matched by test/unit/test_mem_seed_oracle.cpp. */
+    xassert(num_smem1 <= seed_ar_cap,
+            "seeding: round 1 emitted more SMEMs than the per-thread seed arrays hold");
+
     for (int64_t i=0; i<num_smem1; i++)
     {
         SMEM *p = &matchArray[i];
@@ -3732,6 +3745,17 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
 
         min_intv_ar[pos] = p->s + 1;
         pos ++;
+    }
+
+    /* Per-block seeding trace. test/regression/seed_scratch_mixed_blocks.sh parses it
+     * (the "seeding block:" prefix and the key=value fields) to show its fixture still
+     * needs more of the per-read arrays than an earlier block's sizing gave: keep the
+     * wording, or update the script with it. smem_cap is matchArray's capacity at this
+     * point, before the round 2 and 3 grows below. */
+    if (bwa_verbose >= 4) {
+        fprintf(stderr, "[%0.4d] seeding block: reads=%d bases=%d smem_cap=%" PRId64
+                " reseed=%" PRId64 " seed_ar_cap=%" PRId64 "\n",
+                tid, nseq, offset, mmc->wsize_mem[tid], pos, seed_ar_cap);
     }
 
     #if 1
@@ -4803,6 +4827,91 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     free(recs);
 }
 
+void mem_seed_scratch_reserve(mem_cache *mmc, int tid, int nseq, int64_t tot_len)
+{
+    // enc_qdb is sized in *bytes* (= tot_len). Track its capacity via the
+    // dedicated wsize_qdb so it stays correct independent of wsize_mem,
+    // which mem_collect_smem grows in *SMEM-entry* units. On short-read
+    // workloads (≤50 bp aDNA), the post-mem_collect_smem wsize_mem in SMEM
+    // units can exceed tot_len in bytes, which would make the legacy
+    // `if (tot_len >= wsize_mem)` gate skip the enc_qdb realloc on
+    // subsequent batches even when enc_qdb is undersized.
+    if (tot_len > mmc->wsize_qdb[tid]) {
+        int64_t tmp = mmc->wsize_qdb[tid];
+        uint8_t *new_enc_qdb = (uint8_t *) realloc(mmc->enc_qdb[tid],
+                                                   tot_len * sizeof(uint8_t));
+        if (new_enc_qdb == NULL) err_fatal(__func__, "out of memory growing enc_qdb");
+        mmc->enc_qdb[tid] = new_enc_qdb;
+        mmc->wsize_qdb[tid] = tot_len;
+        if (bwa_verbose >= 4) {
+            fprintf(stderr, "[%0.4d] Re-allocating enc_qdb: "
+                    "%" PRId64 " -> %" PRId64 "\n",
+                    tid, tmp, mmc->wsize_qdb[tid]);
+        }
+    }
+
+    // matchArray only: round 1 emits at most one SMEM per query base, so tot_len entries
+    // hold it; mem_collect_smem grows it before rounds 2 and 3 and raises wsize_mem with it.
+    // Strictly greater: at equality the buffer already fits, and _mm_realloc to the same
+    // size only prints a spurious "Shringking not supported yet." and returns it unchanged.
+    if (tot_len > mmc->wsize_mem[tid])
+    {
+        int64_t tmp = mmc->wsize_mem[tid];
+        mmc->wsize_mem[tid] = tot_len;
+        if (bwa_verbose >= 4) {
+            fprintf(stderr, "[%0.4d] Re-allocating SMEM scratch: "
+                    "%" PRId64 " -> %" PRId64 "\n",
+                    tid, tmp, mmc->wsize_mem[tid]);
+        }
+        mmc->matchArray[tid]   = (SMEM *) _mm_realloc(mmc->matchArray[tid],
+                                                      tmp, mmc->wsize_mem[tid], sizeof(SMEM));
+    }
+
+    // The per-read int arrays. mem_collect_smem writes [0, nseq) (rounds 1 and 3) and
+    // [0, pos) (round 2), with pos <= num_smem1 <= tot_len. nseq can exceed tot_len when
+    // the block holds zero-length reads. Own capacity: wsize_mem grows with matchArray.
+    // Contents need not survive a grow: mem_collect_smem rewrites every entry it reads.
+    const int64_t need = tot_len > nseq ? tot_len : (int64_t)nseq;
+    if (need > mmc->wsize_seed_ar[tid])
+    {
+        const int64_t old = mmc->wsize_seed_ar[tid];
+        const size_t bytes = (size_t)need * sizeof(int32_t);
+        int32_t *p;
+        if ((p = (int32_t *) realloc(mmc->min_intv_ar[tid], bytes)) == NULL)
+            err_fatal(__func__, "out of memory growing min_intv_ar");
+        mmc->min_intv_ar[tid] = p;
+        if ((p = (int32_t *) realloc(mmc->query_pos_ar[tid], bytes)) == NULL)
+            err_fatal(__func__, "out of memory growing query_pos_ar");
+        mmc->query_pos_ar[tid] = p;
+        if ((p = (int32_t *) realloc(mmc->rid[tid], bytes)) == NULL)
+            err_fatal(__func__, "out of memory growing rid");
+        mmc->rid[tid] = p;
+        mmc->wsize_seed_ar[tid] = need;     /* after all three succeeded */
+        if (bwa_verbose >= 4) {
+            fprintf(stderr, "[%0.4d] Re-allocating seed arrays: "
+                    "%" PRId64 " -> %" PRId64 "\n",
+                    tid, old, need);
+        }
+    }
+}
+
+void mem_seed_scratch_free(mem_cache *mmc, int tid)
+{
+    _mm_free(mmc->matchArray[tid]);
+    free(mmc->min_intv_ar[tid]);
+    free(mmc->query_pos_ar[tid]);
+    free(mmc->enc_qdb[tid]);
+    free(mmc->rid[tid]);
+    _mm_free(mmc->smem_sort_scratch[tid].cnt);
+    _mm_free(mmc->smem_sort_scratch[tid].tmp);
+    _mm_free(mmc->smem_sort_scratch[tid].pairs);
+    mmc->matchArray[tid] = NULL;
+    mmc->min_intv_ar[tid] = mmc->query_pos_ar[tid] = mmc->rid[tid] = NULL;
+    mmc->enc_qdb[tid] = NULL;
+    mmc->smem_sort_scratch[tid] = SmemSortScratch();
+    mmc->wsize_mem[tid] = mmc->wsize_seed_ar[tid] = mmc->wsize_qdb[tid] = 0;
+}
+
 int mem_kernel1_core(FMI_search *fmi,
                      const mem_opt_t *opt,
                      bseq1_t *seq_,
@@ -4840,9 +4949,10 @@ int mem_kernel1_core(FMI_search *fmi,
         }
     }
     // Empty-batch fast path: a 0-base batch (e.g. malformed FASTQ parsed as a
-    // single zero-length record) tripped the lazy-init grow block below with
+    // single zero-length record) used to reach the seeding-buffer sizing with
     // tot_len(0) >= wsize_mem(0), routing through _mm_realloc(NULL, 0, 0, …)
-    // and exiting via the post-collect overflow check. With no bases, there
+    // and exiting via the post-collect overflow check. The sizing
+    // (mem_seed_scratch_reserve, below) needs tot_len > 0. With no bases, there
     // are no SMEMs to collect — initialize chain_ar to empty so mem_kernel2_core
     // (which walks chain_ar unconditionally and free()s chain_ar[l].a) sees
     // a valid empty state, then let downstream stages emit unmapped records.
@@ -4856,60 +4966,7 @@ int mem_kernel1_core(FMI_search *fmi,
         }
         return 1;
     }
-    // enc_qdb is sized in *bytes* (= tot_len). Track its capacity via the
-    // dedicated wsize_qdb so it stays correct independent of wsize_mem,
-    // which mem_collect_smem grows in *SMEM-entry* units. On short-read
-    // workloads (≤50 bp aDNA), the post-mem_collect_smem wsize_mem in SMEM
-    // units can exceed tot_len in bytes, which would make the legacy
-    // `if (tot_len >= wsize_mem)` gate skip the enc_qdb realloc on
-    // subsequent batches even when enc_qdb is undersized.
-    if (tot_len > mmc->wsize_qdb[tid]) {
-        int64_t tmp = mmc->wsize_qdb[tid];
-        uint8_t *new_enc_qdb = (uint8_t *) realloc(mmc->enc_qdb[tid],
-                                                   tot_len * sizeof(uint8_t));
-        if (new_enc_qdb == NULL) err_fatal(__func__, "out of memory growing enc_qdb");
-        mmc->enc_qdb[tid] = new_enc_qdb;
-        mmc->wsize_qdb[tid] = tot_len;
-        if (bwa_verbose >= 4) {
-            fprintf(stderr, "[%0.4d] Re-allocating enc_qdb: "
-                    "%" PRId64 " -> %" PRId64 "\n",
-                    tid, tmp, mmc->wsize_qdb[tid]);
-        }
-    }
-    // tot_len *= N_SMEM_KERNEL;
-    // fprintf(stderr, "wsize: %d, tot_len: %d\n", mmc->wsize_mem[tid], tot_len);
-    // This covers matchArray and the per-read int arrays. enc_qdb is grown
-    // separately above (wsize_qdb).
-    if (tot_len >= mmc->wsize_mem[tid])
-    {
-        int64_t tmp = mmc->wsize_mem[tid];
-        mmc->wsize_mem[tid] = tot_len;
-        if (bwa_verbose >= 4) {
-            fprintf(stderr, "[%0.4d] Re-allocating SMEM scratch: "
-                    "%" PRId64 " -> %" PRId64 "\n",
-                    tid, tmp, mmc->wsize_mem[tid]);
-        }
-        mmc->wsize_mem_s[tid] = tot_len;
-        mmc->wsize_mem_r[tid] = tot_len;
-        mmc->matchArray[tid]   = (SMEM *) _mm_realloc(mmc->matchArray[tid],
-                                                      tmp, mmc->wsize_mem[tid], sizeof(SMEM));
-            //realloc(mmc->matchArray[tid], mmc->wsize_mem[tid] *   sizeof(SMEM));
-        int32_t *new_min_intv_ar = (int32_t *) realloc(mmc->min_intv_ar[tid],
-                                                       mmc->wsize_mem[tid] * sizeof(int32_t));
-        if (new_min_intv_ar == NULL) err_fatal(__func__, "out of memory growing min_intv_ar");
-        mmc->min_intv_ar[tid] = new_min_intv_ar;
-
-        int32_t *new_query_pos_ar = (int32_t *) realloc(mmc->query_pos_ar[tid],
-                                                        mmc->wsize_mem[tid] * sizeof(int32_t));
-        if (new_query_pos_ar == NULL) err_fatal(__func__, "out of memory growing query_pos_ar");
-        mmc->query_pos_ar[tid] = new_query_pos_ar;
-
-        int32_t *new_rid = (int32_t *) realloc(mmc->rid[tid],
-                                               mmc->wsize_mem[tid] * sizeof(int32_t));
-        if (new_rid == NULL) err_fatal(__func__, "out of memory growing rid");
-        mmc->rid[tid] = new_rid;
-        // w.mmc.lim[l]        = (int32_t *) _mm_malloc((BATCH_SIZE + 32) * sizeof(int32_t), 64);
-    }
+    mem_seed_scratch_reserve(mmc, tid, nseq, tot_len);
 
     SMEM    *matchArray   = mmc->matchArray[tid];
     int32_t *min_intv_ar  = mmc->min_intv_ar[tid];
@@ -4929,6 +4986,7 @@ int mem_kernel1_core(FMI_search *fmi,
                                   query_pos_ar,
                                   enc_qdb,
                                   rid,
+                                  mmc->wsize_seed_ar[tid],
                                   mmc,
                                   num_smem,
                                   tid);
@@ -8007,6 +8065,7 @@ void seqbuf_capacity_fatal(const char *buf_name, const char *func,
 void* _mm_realloc(void *ptr, int64_t csize, int64_t nsize, int16_t dsize) {
     if (nsize <= csize)
     {
+        /* test_mem_seed_oracle.cpp matches this text (misspelling included). */
         fprintf(stderr, "Shringking not supported yet.\n");
         return ptr;
     }

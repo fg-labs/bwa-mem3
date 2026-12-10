@@ -2247,6 +2247,16 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/repeat_chain_extension_window.sh
 
+      - name: Seeding arrays hold every block's reads and re-seed positions (mixed-length, mostly-empty)
+        # The per-read seeding arrays kept a thread's first block's size, so a
+        # later block of long low-complexity reads after short ones, or a block
+        # of mostly zero-length reads (single-end and -p paired), wrote past
+        # them (#837). The fixture is generated inline; the ASAN=1 step of
+        # rebuild-variants reruns it.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/seed_scratch_mixed_blocks.sh
+
       - name: Cohort slicing does not change output
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
@@ -2903,6 +2913,12 @@ jobs:
           # a plain build can survive, so asan checks it on the 8-block item.
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/rescue_gar_capacity.sh
+          # The per-read seeding arrays must hold every block's reads and re-seed
+          # positions (#837). An overrun there can corrupt nothing visible on a
+          # plain build, so asan checks the mixed-length and mostly-empty blocks
+          # (single-end and -p paired).
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/seed_scratch_mixed_blocks.sh
           # Re-run the CLI-input safety test against the SAME asan binary. Its
           # bwa_escape trailing-backslash cases are a heap over-read inside
           # libbwa; on the plain (non-asan) build on the canonical row the read

@@ -530,15 +530,14 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
     fprintf(stderr, "2. Memory pre-allocation for BSW: %0.4lf MB\n", allocMem/1e6);
 
     // SMEM buffers (matchArray / min_intv_ar / query_pos_ar / enc_qdb / rid)
-    // and the lockstep-batch slot buffers are sized from the observed max
-    // read length on each batch in mem_collect_smem; they're NULL here and
-    // grow on first use. `lim` is still a fixed allocation (BATCH_SIZE *
+    // are sized per block in mem_kernel1_core (mem_seed_scratch_reserve), with
+    // matchArray grown further in mem_collect_smem. They're NULL here and grow
+    // on first use. `lim` is still a fixed allocation (BATCH_SIZE *
     // xbatch_ext + 32) because its size does not depend on read length.
     for (int l=0; l<nthreads; l++)
     {
         w.mmc.wsize_mem[l]     = 0;
-        w.mmc.wsize_mem_s[l]   = 0;
-        w.mmc.wsize_mem_r[l]   = 0;
+        w.mmc.wsize_seed_ar[l] = 0;
         w.mmc.wsize_qdb[l]     = 0;
         w.mmc.matchArray[l]    = NULL;
         w.mmc.min_intv_ar[l]   = NULL;
@@ -548,9 +547,6 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
         /* Indexed by the extension's read slot, so sized for a whole align item. */
         w.mmc.lim[l]           = (int32_t *) _mm_malloc(((int64_t) BATCH_SIZE * w.xbatch_ext + 32) * sizeof(int32_t), 64);
         xassert(w.mmc.lim[l] != NULL, "out of memory: w.mmc.lim[l]");
-        w.mmc.lockstep_prev[l]      = NULL;
-        w.mmc.lockstep_match_buf[l] = NULL;
-        w.mmc.lockstep_buf_cap[l]   = 0;
 
         w.mmc.smem_sort_scratch[l].cnt    = NULL;
         w.mmc.smem_sort_scratch[l].cntCap = 0;
@@ -609,19 +605,8 @@ void worker_free(worker_t &w, int32_t nthreads)
     // workers that never ran a batch leave them as NULL. _mm_free / free
     // are both well-defined on NULL.
     for(int l=0; l<nthreads; l++) {
-        _mm_free(w.mmc.matchArray[l]);
-        free(w.mmc.min_intv_ar[l]);
-        free(w.mmc.query_pos_ar[l]);
-        free(w.mmc.enc_qdb[l]);
-        free(w.mmc.rid[l]);
+        mem_seed_scratch_free(&w.mmc, l);
         _mm_free(w.mmc.lim[l]);
-
-        _mm_free(w.mmc.lockstep_prev[l]);
-        _mm_free(w.mmc.lockstep_match_buf[l]);
-
-        _mm_free(w.mmc.smem_sort_scratch[l].cnt);
-        _mm_free(w.mmc.smem_sort_scratch[l].tmp);
-        _mm_free(w.mmc.smem_sort_scratch[l].pairs);
     }
 }
 

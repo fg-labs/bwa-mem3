@@ -65,7 +65,10 @@
 // --smem-dedup meets equal SMEMs of different reads).
 
 #include "doctest/doctest.h"
+#include "run_in_child.h"
 #include "scoped_env.h"
+#include "stderr_capture.h"
+#include "temp_dir.h"
 #include "temp_index.h"
 
 #include <algorithm>
@@ -77,18 +80,13 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <sys/wait.h>
 #include <vector>
 
 #include "FMI_search.h"
 #include "bntseq.h"
 #include "bwamem.h"
 #include "lockstep_width.h"
-
-// Defined in src/bwamem.cpp, where mem_kernel1_core is its only caller; there
-// is no header declaration to include.
-SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt, const bseq1_t *seq_, int nseq,
-                       SMEM *matchArray, int32_t *min_intv_ar, int32_t *query_pos_ar,
-                       uint8_t *enc_qdb, int32_t *rid, mem_cache *mmc, int64_t &tot_smem, int tid);
 
 namespace {
 
@@ -392,22 +390,35 @@ const std::vector<std::pair<int, int>> &maximal_of(Fixture &f, size_t rid, int64
     return it->second;
 }
 
-// Round 1 for read rid: every maximal exact match of length >= min_len.
-std::vector<Smem> oracle_round1(Fixture &f, size_t rid, int min_len) {
+// Round 1 for read q (number rid), given its maximal intervals at t = 1: every
+// maximal exact match of length >= min_len.
+std::vector<Smem> round1_of(const Brute &bf, uint32_t rid, const std::vector<uint8_t> &q,
+                            const std::vector<std::pair<int, int>> &maximal1, int min_len) {
     std::vector<Smem> out;
-    for (const std::pair<int, int> &iv : maximal_of(f, rid, 1))
-        if (iv.second - iv.first + 1 >= min_len)
-            out.push_back(make_smem(f.bf, (uint32_t)rid, f.reads[rid], iv.first, iv.second));
+    for (const std::pair<int, int> &iv : maximal1)
+        if (iv.second - iv.first + 1 >= min_len) out.push_back(make_smem(bf, rid, q, iv.first, iv.second));
     return out;
 }
 
-// Round 2 on read rid at position x with threshold t: the maximal intervals through x.
-std::vector<Smem> oracle_round2(Fixture &f, size_t rid, int x, int64_t t, int min_len) {
+// Round 2 on read q (number rid) at position x, given its maximal intervals at the
+// threshold t: the ones through x.
+std::vector<Smem> round2_of(const Brute &bf, uint32_t rid, const std::vector<uint8_t> &q,
+                            const std::vector<std::pair<int, int>> &maximal_t, int x, int min_len) {
     std::vector<Smem> out;
-    for (const std::pair<int, int> &iv : maximal_of(f, rid, t))
+    for (const std::pair<int, int> &iv : maximal_t)
         if (iv.first <= x && x <= iv.second && iv.second - iv.first + 1 >= min_len)
-            out.push_back(make_smem(f.bf, (uint32_t)rid, f.reads[rid], iv.first, iv.second));
+            out.push_back(make_smem(bf, rid, q, iv.first, iv.second));
     return out;
+}
+
+// Round 1 for the fixture's read rid.
+std::vector<Smem> oracle_round1(Fixture &f, size_t rid, int min_len) {
+    return round1_of(f.bf, (uint32_t)rid, f.reads[rid], maximal_of(f, rid, 1), min_len);
+}
+
+// Round 2 on the fixture's read rid at position x with threshold t.
+std::vector<Smem> oracle_round2(Fixture &f, size_t rid, int x, int64_t t, int min_len) {
+    return round2_of(f.bf, (uint32_t)rid, f.reads[rid], maximal_of(f, rid, t), x, min_len);
 }
 
 // Round 3 for one read: the forward walk described in the header.
@@ -537,43 +548,62 @@ std::vector<Smem> run_round3(FMI_search *fmi, Batch &b, int32_t max_intv, int mi
     return observable(out.data(), n_out, true);
 }
 
-// mem_collect_smem with the buffers sized the way mem_kernel1_core sizes them
-// (tot_len entries), so an overrun is an overrun here too (and an AddressSanitizer
-// build reports it). The result is the returned array; freeing the per-thread
-// cache follows the current layout of mem_cache.
-std::vector<Smem> run_collect(FMI_search *fmi, Batch &b, const mem_opt_t *opt) {
-    int64_t tot_len = 0;
-    for (const bseq1_t &s : b.seqs) tot_len += s.l_seq;
-    REQUIRE(tot_len > 0);
-    std::unique_ptr<mem_cache, void (*)(void *)> mmc((mem_cache *)calloc(1, sizeof(mem_cache)), free);
-    REQUIRE(mmc != nullptr);
-    mmc->wsize_mem[0] = tot_len;
-    mmc->matchArray[0] = (SMEM *)_mm_malloc((size_t)tot_len * sizeof(SMEM), 64);
-    REQUIRE(mmc->matchArray[0] != nullptr);
-    std::vector<int32_t> min_intv((size_t)tot_len), qpos((size_t)tot_len), rid((size_t)tot_len);
-    std::vector<uint8_t> enc((size_t)tot_len);
-    int64_t tot = 0;
-    SMEM *res = mem_collect_smem(fmi, opt, b.seqs.data(), b.size(), mmc->matchArray[0], min_intv.data(),
-                                 qpos.data(), enc.data(), rid.data(), mmc.get(), tot, 0);
-    REQUIRE(res != nullptr);
-    std::vector<Smem> v = observable(res, tot, false);
-    _mm_free(mmc->matchArray[0]);
-    _mm_free(mmc->smem_sort_scratch[0].cnt);
-    _mm_free(mmc->smem_sort_scratch[0].tmp);
-    _mm_free(mmc->smem_sort_scratch[0].pairs);
-    return v;
+// A per-thread seeding cache as fastmap.cpp starts one (every buffer NULL, every
+// capacity 0), freed on scope exit by the same mem_seed_scratch_free worker_free calls.
+struct SeedCache {
+    mem_cache *mmc;
+    SeedCache() : mmc((mem_cache *)calloc(1, sizeof(mem_cache))) { REQUIRE(mmc != nullptr); }
+    ~SeedCache() {
+        mem_seed_scratch_free(mmc, 0);
+        free(mmc);
+    }
+    SeedCache(const SeedCache &) = delete;
+    SeedCache &operator=(const SeedCache &) = delete;
+};
+
+int64_t total_bases(const Batch &b) {
+    int64_t n = 0;
+    for (const bseq1_t &s : b.seqs) n += s.l_seq;
+    return n;
 }
 
-// The oracle for mem_collect_smem: rounds 1-3 as the header describes, sorted
-// by (rid, m, n) (ties are identical), adjacent duplicates removed under
-// --smem-dedup.
+// One block through the seeding stage as mem_kernel1_core runs it on thread 0:
+// mem_seed_scratch_reserve sizes the cache for the block, then mem_collect_smem
+// runs on the cache's buffers and capacity. Returns the SMEMs in output order.
+std::vector<Smem> collect_block(mem_cache *mmc, FMI_search *fmi, Batch &b, const mem_opt_t *opt) {
+    const int64_t tot_len = total_bases(b);
+    REQUIRE(tot_len > 0);   // mem_kernel1_core returns before seeding an empty block
+    mem_seed_scratch_reserve(mmc, 0, b.size(), tot_len);
+    int64_t tot = 0;
+    SMEM *res = mem_collect_smem(fmi, opt, b.seqs.data(), b.size(), mmc->matchArray[0], mmc->min_intv_ar[0],
+                                 mmc->query_pos_ar[0], mmc->enc_qdb[0], mmc->rid[0], mmc->wsize_seed_ar[0], mmc,
+                                 tot, 0);
+    REQUIRE(res != nullptr);
+    return observable(res, tot, false);
+}
+
+// mem_collect_smem on one block, on a fresh thread cache sized by the production
+// mem_seed_scratch_reserve (exact sizes on a thread's first block, so an overrun is
+// an overrun here too and an AddressSanitizer build reports it).
+std::vector<Smem> run_collect(FMI_search *fmi, Batch &b, const mem_opt_t *opt) {
+    SeedCache cache;
+    return collect_block(cache.mmc, fmi, b, opt);
+}
+
+// The oracle for mem_collect_smem on reads[]: rounds 1-3 as the header
+// describes, sorted by (rid, m, n) (ties are identical), adjacent duplicates
+// removed under --smem-dedup. maximal(r, t) gives read r's maximal intervals at
+// the threshold t (maximal_intervals, or the fixture's cache of it).
 // n_round[] counts what each round contributed, so a case can show that the
 // round it varies ran.
-std::vector<Smem> oracle_collect(Fixture &f, const mem_opt_t *opt, int split_len, size_t n_round[3]) {
+template <class Maximal>
+std::vector<Smem> oracle_collect_reads(const Brute &bf, const std::vector<std::vector<uint8_t>> &reads,
+                                       const mem_opt_t *opt, int split_len, size_t n_round[3], Maximal maximal) {
     std::vector<Smem> all;
     n_round[0] = n_round[1] = n_round[2] = 0;
-    for (size_t r = 0; r < f.reads.size(); ++r) {
-        const std::vector<Smem> r1 = oracle_round1(f, r, opt->min_seed_len);
+    for (size_t r = 0; r < reads.size(); ++r) {
+        const std::vector<uint8_t> &q = reads[r];
+        const std::vector<Smem> r1 = round1_of(bf, (uint32_t)r, q, maximal(r, 1), opt->min_seed_len);
         all.insert(all.end(), r1.begin(), r1.end());
         n_round[0] += r1.size();
         for (const Smem &p : r1) {
@@ -584,14 +614,14 @@ std::vector<Smem> oracle_collect(Fixture &f, const mem_opt_t *opt, int split_len
             // header). With -s at most a few dozen and every base frequent in
             // the fixture that always holds; check it, so a -k 1 case cannot
             // compare against a model that does not apply.
-            if (opt->min_seed_len <= 1) REQUIRE(make_smem(f.bf, (uint32_t)r, f.reads[r], x, x).s >= p.s + 1);
-            const std::vector<Smem> r2 = oracle_round2(f, r, x, p.s + 1, opt->min_seed_len);
+            if (opt->min_seed_len <= 1) REQUIRE(make_smem(bf, (uint32_t)r, q, x, x).s >= p.s + 1);
+            const std::vector<Smem> r2 = round2_of(bf, (uint32_t)r, q, maximal(r, p.s + 1), x, opt->min_seed_len);
             all.insert(all.end(), r2.begin(), r2.end());
             n_round[1] += r2.size();
         }
         if (opt->max_mem_intv > 0) {
             const std::vector<Smem> r3 =
-                oracle_round3(f.bf, (uint32_t)r, f.reads[r], (int64_t)opt->max_mem_intv, opt->min_seed_len + 1);
+                oracle_round3(bf, (uint32_t)r, q, (int64_t)opt->max_mem_intv, opt->min_seed_len + 1);
             all.insert(all.end(), r3.begin(), r3.end());
             n_round[2] += r3.size();
         }
@@ -599,6 +629,22 @@ std::vector<Smem> oracle_collect(Fixture &f, const mem_opt_t *opt, int split_len
     std::sort(all.begin(), all.end());
     if (opt->smem_dedup) all.erase(std::unique(all.begin(), all.end()), all.end());
     return all;
+}
+
+// The oracle over the fixture's reads, through its cache of maximal intervals.
+std::vector<Smem> oracle_collect(Fixture &f, const mem_opt_t *opt, int split_len, size_t n_round[3]) {
+    return oracle_collect_reads(f.bf, f.reads, opt, split_len, n_round,
+                                [&f](size_t r, int64_t t) -> const std::vector<std::pair<int, int>> & {
+                                    return maximal_of(f, r, t);
+                                });
+}
+
+// The oracle over any reads (no cache), with the default split length.
+std::vector<Smem> oracle_collect_any(const Brute &bf, const std::vector<std::vector<uint8_t>> &reads,
+                                     const mem_opt_t *opt, size_t n_round[3]) {
+    const int split_len = (int)(opt->min_seed_len * opt->split_factor + .499);
+    return oracle_collect_reads(bf, reads, opt, split_len, n_round,
+                                [&](size_t r, int64_t t) { return maximal_intervals(bf, reads[r], t); });
 }
 
 int64_t count_base(const Brute &bf, int c) {
@@ -1011,4 +1057,272 @@ TEST_CASE("mem_collect_smem: the three rounds sorted equal the oracle under -k -
     // and equal SMEMs of different reads to keep.
     CHECK(n_dups_removed > 0);
     CHECK(n_cross_read_equal > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Seeding scratch capacity across blocks (#837). mem_collect_smem writes the
+// per-read int arrays (min_intv_ar, query_pos_ar, rid) at [0, nseq) and at
+// [0, pos), pos being the round-2 re-seed count, so they need max(nseq, pos)
+// entries in every block; pos is at most the round-1 SMEM count, which is at
+// most the block's bases.
+
+namespace {
+
+// Two unique 60-base slices of ctgA joined by an N, so round 1 finds exactly
+// the SMEMs [0, 59] and [61, 120], each occurring once: two re-seed positions
+// per read under the defaults (length 60 >= split 28, s = 1 <= -s 10).
+std::string two_seed_read(const Fixture &f, int r) {
+    const std::string &A = f.ref[0].seq;
+    return A.substr((size_t)(r % 40), 60) + "N" + A.substr((size_t)(500 + (r * 7) % 40), 60);
+}
+
+bool has_smem(const std::vector<Smem> &v, uint32_t rid, uint32_t m, uint32_t n, int64_t max_s) {
+    for (const Smem &x : v)
+        if (x.rid == rid && x.m == m && x.n == n && x.s <= max_s) return true;
+    return false;
+}
+
+}  // namespace
+
+TEST_CASE("mem seeding scratch: a later block with more re-seed positions than the first block's bases fits"
+          * doctest::test_suite("unit/mem_seed")) {
+    Fixture &f = fixture();
+    FMI_search *fmi = index_at(3);
+    std::unique_ptr<mem_opt_t, void (*)(void *)> opt(mem_opt_init(), free);   // -k 19 -r 1.5 -y 20 -s 10
+    SeedCache cache;
+    mem_cache *mmc = cache.mmc;
+
+    // Block 1: one 150-base random read and 149 one-base reads (299 bases, 150
+    // reads). Round 3's pre-walk grow raises the matchArray capacity to at
+    // least nseq * max_readlength = 22,500 SMEMs.
+    std::mt19937 rng(837u);
+    std::vector<std::vector<uint8_t>> reads1(1, bwa_tests::nt4(random_bases(rng, 150)));
+    for (int i = 0; i < 149; ++i) reads1.push_back(bwa_tests::nt4(random_bases(rng, 1)));
+    Batch b1(reads1);
+    size_t n_round[3];
+    CHECK(first_diff(collect_block(mmc, fmi, b1, opt.get()), oracle_collect_any(f.bf, reads1, opt.get(), n_round))
+          == "");
+    const int64_t cap1 = mmc->wsize_seed_ar[0], wsize_mem1 = mmc->wsize_mem[0];
+    CHECK(cap1 == 299);
+    CHECK(wsize_mem1 >= 22500);
+
+    // Block 2: 175 reads of 121 bases, two re-seed positions each (350 in all).
+    // Fewer bases than the matchArray capacity (so a gate on that capacity
+    // would not resize anything) and fewer reads than the first block's int
+    // arrays hold, but more re-seed positions than that.
+    std::vector<std::vector<uint8_t>> reads2;
+    for (int r = 0; r < 175; ++r) reads2.push_back(bwa_tests::nt4(two_seed_read(f, r)));
+    for (int r = 0; r < 40; ++r) {   // each slice occurs once in the indexed text (both strands)
+        int64_t k, n_occ;
+        const std::vector<uint8_t> &q = reads2[(size_t)r];
+        f.bf.interval(q.data(), 60, k, n_occ);
+        REQUIRE(n_occ == 1);
+        f.bf.interval(q.data() + 61, 60, k, n_occ);
+        REQUIRE(n_occ == 1);
+    }
+    Batch b2(reads2);
+    const int64_t tot_len2 = total_bases(b2);
+    CHECK(tot_len2 == 175 * 121);
+    CHECK(tot_len2 < wsize_mem1);
+    CHECK((int64_t)b2.size() <= cap1);
+    CHECK(350 > cap1);
+    const std::vector<Smem> got = collect_block(mmc, fmi, b2, opt.get());
+    // The whole block's output, round 2 (which reads the re-seed entries at
+    // [cap1, 350)) and round 3 included, equals the oracle.
+    CHECK(first_diff(got, oracle_collect_any(f.bf, reads2, opt.get(), n_round)) == "");
+    // Both round-1 SMEMs of every read are there and qualify for re-seeding, so
+    // the re-seed list reached 350 entries.
+    int64_t n_reseed = 0;
+    for (uint32_t r = 0; r < 175; ++r) {
+        CAPTURE(r);
+        const bool left = has_smem(got, r, 0, 59, opt->split_width);
+        const bool right = has_smem(got, r, 61, 120, opt->split_width);
+        CHECK(left);
+        CHECK(right);
+        n_reseed += left + right;
+    }
+    CHECK(n_reseed == 350);
+    CHECK(mmc->wsize_seed_ar[0] >= tot_len2);
+}
+
+TEST_CASE("mem seeding scratch: a block with more reads than bases (zero-length reads) fits"
+          * doctest::test_suite("unit/mem_seed")) {
+    Fixture &f = fixture();
+    FMI_search *fmi = index_at(3);
+    std::unique_ptr<mem_opt_t, void (*)(void *)> opt(mem_opt_init(), free);
+    SeedCache cache;
+    // One 8-base read and 39 empty ones: 8 bases, 40 reads.
+    std::vector<std::vector<uint8_t>> reads(1, bwa_tests::nt4(f.ref[0].seq.substr(0, 8)));
+    for (int i = 0; i < 39; ++i) reads.push_back(std::vector<uint8_t>());
+    Batch b(reads);
+    REQUIRE(total_bases(b) == 8);
+    // The one read is shorter than -k 19, so no round emits anything.
+    CHECK(collect_block(cache.mmc, fmi, b, opt.get()).empty());
+    CHECK(cache.mmc->wsize_seed_ar[0] >= 40);
+    CHECK(cache.mmc->wsize_qdb[0] == 8);
+}
+
+TEST_CASE("mem seeding scratch: -v 4 traces each grow and each block, and -v 3 prints neither"
+          * doctest::test_suite("unit/mem_seed")) {
+    Fixture &f = fixture();
+    FMI_search *fmi = index_at(3);
+    std::unique_ptr<mem_opt_t, void (*)(void *)> opt(mem_opt_init(), free);
+    struct Verbose {   // restores bwa_verbose even if a REQUIRE throws
+        int saved;
+        explicit Verbose(int v) : saved(bwa_verbose) { bwa_verbose = v; }
+        ~Verbose() { bwa_verbose = saved; }
+    };
+    // Four reads of 121 bases with two re-seed positions each: 484 bases, 8 re-seeds.
+    std::vector<std::vector<uint8_t>> reads;
+    for (int r = 0; r < 4; ++r) reads.push_back(bwa_tests::nt4(two_seed_read(f, r)));
+    Batch b(reads);
+    REQUIRE(total_bases(b) == 484);
+
+    SeedCache cache;
+    std::string text;
+    {
+        Verbose v(4);
+        bwa_tests::StderrCapture cap;
+        collect_block(cache.mmc, fmi, b, opt.get());
+        text = cap.text();
+    }
+    // A fresh cache grows all three buffers to the block's bases, and the block line
+    // reports the sizes mem_collect_smem saw (smem_cap before the round 2/3 grows).
+    // test/regression/seed_scratch_mixed_blocks.sh parses the "seeding block:" fields.
+    CHECK(text.find("[0000] Re-allocating enc_qdb: 0 -> 484\n") != std::string::npos);
+    CHECK(text.find("[0000] Re-allocating SMEM scratch: 0 -> 484\n") != std::string::npos);
+    CHECK(text.find("[0000] Re-allocating seed arrays: 0 -> 484\n") != std::string::npos);
+    CHECK(text.find("[0000] seeding block: reads=4 bases=484 smem_cap=484 reseed=8 seed_ar_cap=484\n")
+          != std::string::npos);
+
+    // Below -v 4 the same work on a fresh cache prints nothing.
+    SeedCache quiet;
+    {
+        Verbose v(3);
+        bwa_tests::StderrCapture cap;
+        collect_block(quiet.mmc, fmi, b, opt.get());
+        text = cap.text();
+    }
+    CHECK(text == "");
+    CHECK(quiet.mmc->wsize_seed_ar[0] == 484);
+}
+
+TEST_CASE("mem_collect_smem: stops with an error when the reads or the round-1 SMEMs exceed the seed arrays"
+          * doctest::test_suite("unit/mem_seed")) {
+    Fixture &f = fixture();
+    FMI_search *fmi = index_at(3);
+    std::unique_ptr<mem_opt_t, void (*)(void *)> opt(mem_opt_init(), free);
+    // Two reads with two round-1 SMEMs each: 2 reads, 4 round-1 SMEMs.
+    std::vector<std::vector<uint8_t>> reads;
+    for (int r = 0; r < 2; ++r) reads.push_back(bwa_tests::nt4(two_seed_read(f, r)));
+    Batch b(reads);
+    bwa_tests::TempDir dir("mem_seed_cap");
+
+    // Every buffer really holds far more than any block here needs, so only the
+    // capacity passed in can stop the call: without the checks the child returns.
+    auto run = [&](int64_t seed_ar_cap, const std::string &log) {
+        return bwa_tests::run_in_child([&] {
+            mem_cache *mmc = (mem_cache *)calloc(1, sizeof(mem_cache));
+            const int64_t big = 1 << 16;
+            mmc->wsize_mem[0] = big;
+            mmc->matchArray[0] = (SMEM *)_mm_malloc((size_t)big * sizeof(SMEM), 64);
+            std::vector<int32_t> min_intv((size_t)big), qpos((size_t)big), rid((size_t)big);
+            std::vector<uint8_t> enc((size_t)big);
+            int64_t tot = 0;
+            mem_collect_smem(fmi, opt.get(), b.seqs.data(), b.size(), mmc->matchArray[0], min_intv.data(),
+                             qpos.data(), enc.data(), rid.data(), seed_ar_cap, mmc, tot, 0);
+        }, dir.file(log).c_str());
+    };
+
+    int status = run(b.size() - 1, "reads.log");
+    CHECK_FALSE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+    CHECK(dir.read("reads.log").find("the block has more reads than the per-thread seed arrays hold")
+          != std::string::npos);
+
+    status = run(b.size(), "smems.log");
+    CHECK_FALSE((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+    CHECK(dir.read("smems.log").find("round 1 emitted more SMEMs than the per-thread seed arrays hold")
+          != std::string::npos);
+}
+
+TEST_CASE("mem_seed_scratch_reserve: capacities only grow, and a grown buffer holds its whole capacity"
+          * doctest::test_suite("unit/mem_seed")) {
+    SeedCache cache;
+    mem_cache *mmc = cache.mmc;
+    // Writes every entry each capacity claims (an AddressSanitizer build reports
+    // a capacity raised without a matching allocation).
+    auto touch_all = [&] {
+        for (int64_t i = 0; i < mmc->wsize_seed_ar[0]; ++i) {
+            mmc->min_intv_ar[0][i] = 1;
+            mmc->query_pos_ar[0][i] = 2;
+            mmc->rid[0][i] = 3;
+        }
+        std::memset(mmc->enc_qdb[0], 0, (size_t)mmc->wsize_qdb[0]);
+        std::memset((void *)mmc->matchArray[0], 0, (size_t)mmc->wsize_mem[0] * sizeof(SMEM));
+    };
+
+    mem_seed_scratch_reserve(mmc, 0, 10, 1000);
+    CHECK(mmc->wsize_seed_ar[0] == 1000);
+    CHECK(mmc->wsize_qdb[0] == 1000);
+    CHECK(mmc->wsize_mem[0] == 1000);
+    touch_all();
+
+    // More reads than bases: the int arrays follow the read count.
+    mem_seed_scratch_reserve(mmc, 0, 3000, 500);
+    CHECK(mmc->wsize_seed_ar[0] == 3000);
+    CHECK(mmc->wsize_qdb[0] == 1000);
+    touch_all();
+
+    // A smaller block changes nothing.
+    const int32_t *mi = mmc->min_intv_ar[0], *qp = mmc->query_pos_ar[0], *rd = mmc->rid[0];
+    const uint8_t *eq = mmc->enc_qdb[0];
+    const SMEM *ma = mmc->matchArray[0];
+    mem_seed_scratch_reserve(mmc, 0, 5, 200);
+    CHECK(mmc->wsize_seed_ar[0] == 3000);
+    CHECK(mmc->wsize_qdb[0] == 1000);
+    CHECK(mmc->wsize_mem[0] == 1000);
+    CHECK(mmc->min_intv_ar[0] == mi);
+    CHECK(mmc->query_pos_ar[0] == qp);
+    CHECK(mmc->rid[0] == rd);
+    CHECK(mmc->enc_qdb[0] == eq);
+    CHECK(mmc->matchArray[0] == ma);
+
+    // The int arrays keep their own capacity when matchArray has grown past the
+    // block (as mem_collect_smem grows it): a larger block still grows them.
+    mmc->matchArray[0] = (SMEM *)_mm_realloc(mmc->matchArray[0], mmc->wsize_mem[0], 100000, sizeof(SMEM));
+    mmc->wsize_mem[0] = 100000;
+    mem_seed_scratch_reserve(mmc, 0, 100, 5000);
+    CHECK(mmc->wsize_mem[0] == 100000);
+    CHECK(mmc->wsize_seed_ar[0] == 5000);
+    CHECK(mmc->wsize_qdb[0] == 5000);
+    touch_all();
+}
+
+TEST_CASE("mem_seed_scratch_reserve: a block whose bases equal the matchArray capacity keeps the buffer silently"
+          * doctest::test_suite("unit/mem_seed")) {
+    // _mm_realloc to the same size prints "Shringking not supported yet." and returns the
+    // buffer; the reserve must not call it when the capacity already fits the block.
+    bwa_tests::TempDir dir("mem_seed_reserve_eq");
+    const int status = bwa_tests::run_in_child([] {
+        // No doctest assertions in the child (SeedCache's REQUIRE included); it exits.
+        mem_cache *mmc = (mem_cache *)calloc(1, sizeof(mem_cache));
+        if (mmc == nullptr) _exit(3);
+        mem_seed_scratch_reserve(mmc, 0, 10, 1000);
+        const SMEM *ma = mmc->matchArray[0];
+        mem_seed_scratch_reserve(mmc, 0, 10, 1000);
+        if (mmc->matchArray[0] != ma || mmc->wsize_mem[0] != 1000) _exit(2);
+    }, dir.file("eq.log").c_str());
+    CHECK((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+    CHECK(dir.read("eq.log").find("Shringking") == std::string::npos);
+
+    // Control: a same-size _mm_realloc does print the message, so the absence check
+    // above is not vacuous (it would be if the message were reworded).
+    const int control = bwa_tests::run_in_child([] {
+        void *p = _mm_realloc(nullptr, 0, 10, sizeof(SMEM));
+        if (p == nullptr) _exit(3);
+        if (_mm_realloc(p, 10, 10, sizeof(SMEM)) != p) _exit(2);
+        _mm_free(p);
+    }, dir.file("control.log").c_str());
+    CHECK((WIFEXITED(control) && WEXITSTATUS(control) == 0));
+    CHECK(dir.read("control.log").find("Shringking") != std::string::npos);
 }

@@ -704,6 +704,9 @@ class FMI_search: public indexEle
      *   - getSMEMsOnePosOneThread, getSMEMsOnePosOneThread_lockstep,
      *     getSMEMsAllPosOneThread:   numReads * max_readlength SMEMs,
      *     where max_readlength is the function parameter passed in.
+     *     getSMEMsAllPosOneThread's tight bound is sum_i(seq_[i].l_seq): it
+     *     emits at most one SMEM per query base, which is what
+     *     mem_seed_scratch_reserve provides for round 1.
      *
      *   - bwtSeedStrategyAllPosOneThread:   numReads * max_seq_length SMEMs,
      *     where max_seq_length = max_i(seq_[i].l_seq), computed by the
