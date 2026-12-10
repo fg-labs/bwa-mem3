@@ -407,8 +407,6 @@ void kt_for(void (*func)(void*, int, int, int), void *data, int n)
 	kt_for_nt(func, data, n, ((worker_t*) data)->nthreads);
 }
 
-static void kt_for_nt_b(void (*func)(void*, int, int, int), void *data, int n, int n_threads, long batch);
-
 void kt_for_b(void (*func)(void*, int, int, int), void *data, int n, long batch)
 {
 	kt_for_nt_b(func, data, n, ((worker_t*) data)->nthreads, batch);
@@ -483,8 +481,7 @@ static void kt_run_layout(void (*func)(void*, int, int, int), void *data, int n_
 	kt_pool_harvest(n_threads);
 }
 
-/* kt_for_nt with full items of `batch` reads (kt_for_b's body; kt_for_nt passes BATCH_SIZE). */
-static void kt_for_nt_b(void (*func)(void*, int, int, int), void *data, int n, int n_threads, long batch)
+void kt_for_nt_b(void (*func)(void*, int, int, int), void *data, int n, int n_threads, long batch)
 {
 	if (n_threads < 1) n_threads = 1;  /* nthreads is int16_t; never spin up a 0/negative pool */
 	kt_pool_ensure(n_threads);

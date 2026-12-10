@@ -310,7 +310,7 @@ reviews:
         not visible (another IPC namespace); and an attach that maps a length
         it has not checked against the segment's real size. shm_stage_test's
         `h` cases cover these.
-    - path: "src/{fast_reader,fast_reader_bseq,fr_fastq}.{c,h}"
+    - path: "src/{fast_reader,fast_reader_bseq,fr_fastq,read_pack}.{c,h}"
       instructions: >-
         This is the hand-rolled FASTQ reader — plain C, parsing untrusted input,
         on the hot path. Flag: any length or offset taken from the input without
@@ -321,7 +321,14 @@ reviews:
         desynchronization (a truncated file must fail loudly, never silently pair
         the wrong reads). Output must match the reference reader byte-for-byte —
         confirm the differential test (test/fr_fastq_diff_test.c) still covers
-        the change.
+        the change. src/read_pack.h holds the reader's two-bits-a-base pack and
+        unpack, hand-written SSSE3 and NEON 16-wide loops beside the scalar
+        ones: each ISA path must accept exactly uppercase A/C/G/T and give back
+        the exact bytes, on every byte value in every vector lane.
+        test/unit/test_read_pack.cpp is the oracle (scalar table, every byte in
+        every lane) and test/regression/reads_2bit_identity.sh the
+        whole-pipeline packed == unpacked compare; flag a vector-path change
+        neither would exercise.
     - path: "src/{kthread,profiling,stage_prof}.{cpp,h}"
       instructions: >-
         This is the worker-thread pool and profiling instrumentation. Flag: work

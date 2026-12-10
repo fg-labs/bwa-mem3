@@ -663,6 +663,211 @@ The Zen 5 timings were taken before PR #588 raised the Zen 5 lockstep widths to
 output identity was re-checked after #588, but the Zen 5 gain was not re-measured
 at 32/32.
 
+## First input slice read after the index load on x86-64
+
+With the default reader and local or stdin inputs, `mem` opens its inputs and
+reads the first slice on a helper thread while the index loads (see
+[`mem` → Read inputs](../cli/mem.md#read-inputs)). The load runs its parallel
+phases on up to 8 workers, and each phase ends with its slowest worker. On an
+x86-64 host that caps the load at 8 workers the helper is a ninth busy thread
+during the first phase at `-t 8` and above: one worker then shares a core, and
+the phase ends 25–100 ms later, more than the 15–20 ms read saves. There the helper still opens the inputs
+during the load, so an input that cannot be opened is still found early, but
+reads the slice only once the load is over, while the pipeline is set up. On
+AMD Zen 3, whose load is capped at 4 workers, and on arm64 the extra thread
+costs the load nothing and the read stays during the load. The slice is the
+same either way, so output is byte-identical; the `-v 4` line
+`first slice read after the index load` (or `during`) says which ran.
+
+Measured on hg38 with plain FASTQ runs of 50k, 200k and 1M read pairs (`-t 16`,
+clang 19, 12 interleaved runs), together with the other input-path changes made
+with it, against the build before all of them: wall time fell 15 / 22 / 26 ms
+on Sapphire Rapids, where reading during the load instead added 25–33 ms, and
+11 / 17 / 50 ms on Zen 4 (both x86-64, AVX-512BW tier). The same build with
+`BWA_MEM3_PREREAD_HOLD=0` isolates the hold: holding was 49 / 35 / 53 ms faster
+than reading during the load on Sapphire Rapids and 27 / 30 / 48 ms faster on
+Zen 4. On Zen 3 (x86-64, AVX2 tier) and Graviton 4 (arm64, NEON tier) holding
+the read cost 27–73 ms on 5M-pair BGZF runs, so the read stays during the load
+there.
+
+The read is also held, on every host, when the index is staged in shared memory
+(`bwa-mem3 shm`, which `mem` then attaches). The attach takes next to no time, so
+reading "during the load" overlaps nothing, and the helper instead competes with
+the pipeline's threads as they start. Before it starts the helper, `mem` checks
+that the index has a complete stage in shared memory (a stage still running or
+interrupted does not count); the `-v 4` line then reads
+`first slice read after the index load (held: index staged in shared memory)`.
+Measured on AMD Zen 3 (c6a.16xlarge, x86-64, AVX2 tier) with a 5M-pair hg38 WGS
+slice as plain gzip paired-end FASTQ at `-t 64` (clang 19), the index attached
+from shared memory: reading during the load was +2.5 ± 1.0% wall time against
+the build before the input-path changes (8 interleaved rounds), and holding the
+read was −0.6% (median of 10 runs). With the index loaded from disk (warm page
+cache) at `-t 64`, and attached from shared memory at `-t 16`, holding the read
+changed wall time by less than the run-to-run spread (−0.4% and −0.3%).
+
+| Variable | Effect |
+|---|---|
+| `BWA_MEM3_PREREAD_HOLD=0\|1` | `1` makes the first-slice read-ahead read once the index load is over (the inputs are still opened during the load); `0` reads during the load. The default is `1` when the index is staged in shared memory (any host) and on an x86-64 host whose index load is capped at 8 workers (all but AMD Zen 3), and `0` otherwise (AMD Zen 3 and arm64 with a disk load). Any other non-empty value is reported on stderr (`WARNING: BWA_MEM3_PREREAD_HOLD='…' is not 0 or 1; ignoring it and using N`) and the default applies. The default keys on the host's cap, not on the workers a run's `-t` or `BWA3_LOAD_THREADS` leaves the load (measured at `-t 16`, where the two agree). Not read when the read-ahead does not run (`--legacy-reader`, `--profile`, `--huge-pages`, a `<cmd` or URL input). Output is the same either way; `test/regression/input_error_reporting.sh` checks the `-v 4` line for the mode, and `test/shm_round_trip_test.sh` checks it with a staged index. |
+
+## Reads held two bits a base
+
+`mem` keeps more than one batch of reads in memory at once: the batch being
+aligned, the one the reader has ready, and, while it is written, the one before.
+Each read's bases take one byte a base for that whole time. With
+`BWA3_READS_2BIT=1` the reader stores a read whose bases are all uppercase `A`, `C`, `G` or `T` at two bits a
+base, a quarter of the bytes. Any other read (one with an `N`, an IUPAC code, a
+lowercase base, a `-` or a control byte) keeps the bytes it was read with. Just
+before a batch is aligned, its packed reads are unpacked in parallel back to the
+exact ASCII the reader saw, and that copy is freed once the batch's records are
+built. The batch waiting to be aligned and the one being written therefore hold
+a quarter of a byte a base for their packed reads, while the batch being aligned
+holds a quarter more than before. Every consumer of a read's bases sees the
+same bytes as before, so output is byte-identical by construction. The two
+read-step consumers that run before the unpack handle the packed form exactly:
+the `--meth` C→T / G→A projection, and the `--dedup-reads` pre-pass, which
+groups the same pairs because packing is a bijection on those four bytes.
+`--legacy-reader` never packs. `test/regression/reads_2bit_identity.sh`
+compares `BWA3_READS_2BIT=1` with `BWA3_READS_2BIT=0` on N-rich reads in every
+mode.
+
+It is off by default on every architecture. Measured with
+`BWA3_READS_2BIT=1` against `=0` on the same binary (hg38 5M paired-end and
+single-end at 16 threads, chr21 real and simulated reads at 8 threads; Graviton
+4 (arm64, NEON tier), Zen 3 (x86-64, AVX2 tier), Zen 4 (x86-64, AVX-512BW tier
+and forced AVX2), Sapphire Rapids (x86-64, AVX-512BW tier); clang 19), peak RSS was
+0.04–0.21 GB lower on every host and workload, the most on chr21 real reads
+(0.12–0.21 GB of 1.7–1.9 GB). On the x86 hosts CPU time rose 0.1–1.2%, the
+most on chr21 real reads. On Graviton 4 a later same-host A/B (hg38 5M
+paired-end and single-end and 1M paired-end at 16 threads, 6 interleaved reps,
+clang 19.1.7) put the cost at 0.1–0.2% CPU time for 0.3–0.7% lower peak RSS, so
+it is off there too.
+
+| Variable | Effect |
+|---|---|
+| `BWA3_READS_2BIT=0\|1` | `1` holds a read of only uppercase `A`/`C`/`G`/`T` two bits a base until its batch is aligned; `0` holds every read's bases as the ASCII it was read with, one byte a base, as before. The default is `0` on every architecture. Any other value is reported (`[W::bwa-mem3] ignoring BWA3_READS_2BIT=… (expected 0 or 1)`) and the default applies. The variable is read only by the default reader: under `--legacy-reader`, which never packs, it is ignored and not checked. `1` lowers peak RSS by 0.04–0.21 GB for 0.1–1.2% more CPU time on x86 (AVX2 and AVX-512BW tiers) and 0.1–0.2% more on Graviton 4 (NEON tier). Output is the same either way by design; `test/regression/reads_2bit_identity.sh` compares the two byte for byte and checks the default and the warning. |
+
+## One batch of read-ahead for paired-end input
+
+`mem` runs three pipeline threads when it has more than two worker threads:
+they take turns reading a batch, aligning it and writing it. With all three
+busy, one batch was being aligned, a second had been read and was waiting for
+the align step, and a third was being read behind it, so three batches of reads
+were in memory. For paired-end input the third buys nothing: a batch takes
+several times longer to align than to read, and the second is already waiting.
+The reader now starts the next paired-end batch only once the waiting batch
+has entered the align step, which still overlaps every read with a batch's
+compute and keeps one batch of reads fewer in memory. Single-end input keeps
+the second batch of read-ahead: a single-end batch aligns in about the time it
+takes to read one from compressed input, and the extra batch absorbs the
+reader's variation. The same reads go through the same steps in the same order,
+so output is unchanged; `test/regression/thread_determinism.sh` compares the
+two settings for both kinds of input.
+
+Measured against the previous read-ahead at 16 threads on hg38 with 5M
+paired-end reads (`-K 100000000`, clang 19): peak RSS 0.14 GB lower on
+Graviton 4 (arm64, NEON tier) and 0.20 GB lower on Zen 4 (x86-64, AVX-512BW
+tier), CPU and wall time unchanged within noise. With the bound applied to
+single-end input as well, single-end wall time rose 1.3% on Graviton 4, which is
+why it is not. Far above 16 threads the bound costs some wall time: on a 96-core
+Graviton 4 (arm64, NEON tier; the same paired-end reads as
+BGZF, decoded on one thread), `BWA_MEM3_READ_AHEAD=2` ran 0.8% faster at
+`-t 64` and 0.6% faster at `-t 96` for 0.02–0.05 GB more peak RSS, and was
+neutral at `-t 32`.
+
+| Variable | Effect |
+|---|---|
+| `BWA_MEM3_READ_AHEAD=1\|2` | Batches the reader may run ahead of the align step: `1` reads one batch ahead, `2` lets a second batch be read behind it. The default is `1` for paired-end input and `2` for single-end. Digits only (`01` is `1`); any other non-empty value is reported on stderr (`WARNING: BWA_MEM3_READ_AHEAD='…' is not 1 or 2; ignoring it and using N`, N the default) and the default kept. Output is the same either way. |
+
+## BGZF input decoded on several threads
+
+A BGZF file (what `bgzip` writes) is a run of independent deflate blocks of at
+most 64 KB each. The reader used to inflate them one at a time on its own
+thread, which stopped keeping up above about 32 threads: on a 96-core Graviton
+4 (arm64, NEON tier; hg38, 5M reads, `-K 100000000`), the same reads given as plain text ran 30%
+faster single-end and 7.3% faster paired-end at `-t 96` (14% and 2.9% at
+`-t 64`). Above `-t 16`, the reader now hands blocks to worker threads, which
+inflate them and check their CRCs, while it parses the block headers and takes
+the inflated blocks back in file order. When it is ahead of the workers, it
+inflates the next queued block itself instead of waiting. With the default
+workers it holds 32 blocks in flight a file (each slot 64 KB in and 64 KB out,
+4 MB); more workers set by `BWA_MEM3_BGZF_THREADS` get 8 slots each, up to 256
+(32 MB). `-1` keeps decoding on the reader's thread, even with an explicit
+worker setting. Plain gzip has no block structure to split and decodes on one
+thread; a long extra field, or one malformed after its `BC` subfield, can
+temporarily start workers before the first read identifies it as plain gzip,
+as described below. Plain text stays on one thread.
+On a pipe or stdin, where a read can wait on the writer, the
+reader reads more input only when the next block is not already queued, as the
+one-thread reader does; once a block is queued, it queues only the complete
+blocks already in its buffer, so the workers add no read the one-thread reader
+would not make. A refill, on either reader, still reads until its 256 KB buffer
+is full or the input ends: a writer that sends one block and then waits for the
+aligner to consume it before sending more is not served until it has written
+enough to fill that buffer or has closed the stream.
+
+The bytes are the same blocks inflated by the same code, in the same order, so
+output is byte-identical between the updated serial and parallel paths. Those
+paths report damaged or truncated input on the same read call, after the same
+bytes; `fast_reader_selftest` compares them call by call. Both reject inputs
+the previous reader accepted: an empty (zero-ISIZE) block whose payload does not
+inflate to nothing with CRC 0, which it skipped unread; a block whose deflate
+data ends before the end its BSIZE gives (a BSIZE spanning two members, say),
+whose remaining bytes it skipped; a block with a reserved header flag bit set,
+which now goes to the gzip decoder (zlib-ng's inflate), and that rejects
+reserved flag bits as RFC 1952 requires, as zlib's `gzread` under
+`--legacy-reader` does (not every `gzip` tool does).
+A file whose first member has `BC` only after another subfield, which the
+previous reader read as plain gzip, is now recognized as BGZF and goes through
+the same block checks as any other BGZF block: a well-formed one still decodes,
+and one that fails a check is reported as damaged input. Separately,
+`test/regression/thread_determinism.sh` compares `mem` output on BGZF input
+with each setting against the plain-text run.
+
+BGZF is multi-member gzip with a block size in each member's header, and a file
+can mix the two: `cat reads.bgzf.gz more.fastq.gz` is a valid gzip stream. The
+reader decodes block by block, on the workers if there are any, up to the first
+member that is not a BGZF block. From that member on the gzip decoder reads the
+rest of the stream on one thread, BGZF blocks included, so such a file gives the
+bytes `gzip -dc` gives, with the fast reader and with `--legacy-reader`. Before
+[#864](https://github.com/fg-labs/bwa-mem3/pull/864) the fast reader stopped
+with a decode error at that member. A member is a BGZF block when its extra
+field has the `BC` subfield, first or after other subfields, and its header has
+no other optional field (file name, comment or header CRC) ahead of the deflate
+data; a member with one goes to the gzip decoder, which reads past those fields.
+A member whose extra field does not parse as subfields (a partial subfield
+header, or a subfield running past the extra field's length, before or after
+`BC`) is not a BGZF block either and goes to the gzip decoder, which still
+checks its deflate data, CRC32 and size. Opening an input
+reads its first 18 bytes only, so on a pipe the open does not wait for a long
+extra field; if those bytes cannot tell whether `BC` follows another subfield,
+or hold `BC` but not the subfields after it, the first read decides, and the
+workers started for a file that turns out to be plain gzip stop there.
+
+The reader also refills its input buffer only when the next block is not all in
+it. Before, it refilled before every block, moving the rest of a 256 KB buffer
+each time. On its own that makes reading a BGZF file single-threaded about 9%
+faster on Graviton 4 (arm64, NEON tier).
+
+Reading and parsing 5M reads (one file, 750 Mbp) on a Graviton 4 m8g.4xlarge
+(arm64, NEON tier), without aligning (clang 19): 1.95 s before, 1.78 s with the refill change alone, and 0.93,
+0.62, 0.46 and 0.37 s with 1 to 4 workers. The same reads as plain text take
+0.41 s, so more workers add nothing. At `-t 16` the reader keeps up on one
+thread, and whole runs (5M paired and single-end, clang 19; Graviton 4 (arm64,
+NEON tier), Zen 4 and Sapphire Rapids (x86-64, AVX-512BW tier)) were unchanged in
+wall time, CPU time and peak RSS.
+
+Whole runs on the 96-core Graviton 4 (arm64, NEON tier; hg38, 5M reads as BGZF, `-K 100000000`,
+clang 19, 6 interleaved runs a setting, medians of paired ratios): wall time
+fell 14.4% single-end and 2.8% paired-end at `-t 64`, and 25.7% and 5.5% at
+`-t 96`, with CPU time within 0.4% and peak RSS 0.1–0.37 GB higher; at `-t 16`
+and `-t 32` the change was within 0.8%. With the workers,
+`BWA_MEM3_READ_AHEAD=2` gained paired-end runs 0.1 point more at `-t 64` and
+1.1 points more at `-t 96`; the default read-ahead was kept.
+
+| Variable | Effect |
+|---|---|
+| `BWA_MEM3_BGZF_THREADS=N` | BGZF decode workers for each input file, 0 to 64, digits only; `0` inflates on the reader's own thread. The default is none up to `-t 16`; above that, each file gets `-t`/16 divided by the number of input files, rounded up, at most 4 (`-t 48` paired-end: 2 a file). The setting is ignored under `-1` and `--legacy-reader`; otherwise any other value, a sign or a space included, is reported on stderr (`WARNING: BWA_MEM3_BGZF_THREADS='…' is not a number from 0 to 64; ignoring it and using N`, N the default) and the default kept. `-1` keeps decoding serial regardless of this setting. Plain text is unaffected; plain gzip decodes serially, but an extra field longer than the 18-byte sniff can provisionally start workers, which stop when the full header contains no `BC` subfield or a malformed extra field. Output is the same either way. |
+
 ## Huge pages for the shared-memory index ([PR #657](https://github.com/fg-labs/bwa-mem3/pull/657))
 
 On Linux, an index loaded from disk is advised `MADV_HUGEPAGE`, so the FM-index

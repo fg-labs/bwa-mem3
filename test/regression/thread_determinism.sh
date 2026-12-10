@@ -16,11 +16,14 @@
 #     --dedup-reads on, so the duplicate-pair memo (whose representative and
 #     duplicates can land in different items) is exercised too; on and off must
 #     also agree.
+#  3. Output streaming, the read-ahead bound and parallel BGZF decode leave the
+#     output unchanged (see each block below).
 #
 # Inputs:
 #   BWA_MEM3       — path to bwa-mem3 binary
 #   CHR22_FA       — path to chr22.fa (pre-indexed with bwa-mem3 by caller)
 #   CHR22_SIM_DIR  — directory containing holodeck reads.r[12].fastq.gz
+#   python3        — optional: without it only the parallel BGZF group is skipped
 set -euo pipefail
 
 # Checked explicitly rather than with ${VAR:?}, which exits with a bare shell
@@ -31,7 +34,12 @@ for v in BWA_MEM3 CHR22_FA CHR22_SIM_DIR; do
         exit 1
     fi
 done
-
+# The pipeline settings whose defaults the checks below assume (the read-ahead
+# depth, the BGZF decode workers, streaming, and the batch and cohort-slice
+# shapes the -K legs count on) are cleared; each leg that needs one sets it.
+# shellcheck source=test/framework/pipeline_env.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../framework" && pwd)/pipeline_env.sh"
+clear_pipeline_env
 cd "$CHR22_SIM_DIR"
 "$BWA_MEM3" mem -t 1 "$CHR22_FA" \
     reads.r1.fastq.gz reads.r2.fastq.gz 2> /dev/null \
@@ -177,6 +185,35 @@ for end in pe se; do
         done
     done
 done
+# Single-end input with every cohort sliced: each slice is aligned and written
+# as a batch of its own (its own read arena, through mem_process_seqs and the
+# write step, which streams), so the output must equal the unsliced run's, and
+# each slice read must have its own stream_output line with its read count
+# (sam_armed sums slices into cohorts, which fits paired-end slices only).
+se_slices_streamed() { # <tag>
+    awk '/read_chunk:/ {
+             n = $0; sub(/.*nseq: /, "", n); n += 0
+             if (n > 0) expected[++nb] = n
+         }
+         /stream_output:/ {
+             actual[++ns] = $5
+             if ($3 < 0 || $3 > $5) bad = 1
+         }
+         END {
+             if (nb < 2 || ns != nb || bad) exit 1
+             for (i = 1; i <= nb; i++) if (expected[i] != actual[i]) exit 1
+         }' "so.$1.err" || fail "streaming $1: not one stream_output line per single-end slice, with its read count"
+}
+for sink in file stall; do
+    if [[ $sink == file ]]; then fx=fk; else fx=sk; fi
+    tag="se.slice.$sink"
+    so "$tag" "$sink" BWA_MEM3_COHORT_SLICE_ALL=1 -- -t 3 "$CHR22_FA" "$fx.r1.fq"
+    grep -q 'slicing every' "so.$tag.err" || fail "streaming $tag: the cohorts were not sliced"
+    [[ $(grep -c 'read_chunk: .*, slice: ' "so.$tag.err" || true) -gt 1 ]] \
+        || fail "streaming $tag: fewer than two single-end slices were read"
+    cmp -s "so.se.$fx.off.sam" "so.$tag.sam" || fail "streaming $tag (every single-end slice a batch) differs from off"
+    se_slices_streamed "$tag"
+done
 for sink in file stall; do
     if [[ $sink == file ]]; then fx=fk; else fx=sk; fi
     tag="pe.slice.$sink"
@@ -185,6 +222,123 @@ for sink in file stall; do
     cmp -s "so.pe.$fx.off.sam" "so.$tag.sam" || fail "streaming $tag (every cohort sliced) differs from off"
     sam_armed "$tag"
 done
+# Read-ahead bound (BWA_MEM3_READ_AHEAD): the read step runs one batch ahead of
+# the process step for paired-end input and two for single-end; the variable
+# sets either. Only when a read starts differs, so the output must be the
+# same: each end with the setting that is not its default, over all of fk (8
+# and 4 batches), at -t 3 and 4 (three pipeline threads, the only depth the
+# bound changes), and paired with every cohort sliced. A value other than 1 or
+# 2 is reported, naming the default it keeps. Output equality holds at any
+# depth, so each run is at -v 4, which reports the depth in effect: the
+# default (sk, unset), the override and the kept default must each be it.
+ra_depth() { sed -n 's/^\[0000\] read_ahead: //p' "so.$1.err"; }
+for end in pe se; do
+    set_in fk "$end"
+    other=2 dflt=1
+    [[ $end == se ]] && other=1 dflt=2
+    set_in sk "$end"
+    so "$end.ra.def" file -- -v 4 -t 3 "$CHR22_FA" "${in[@]}"
+    [[ $(ra_depth "$end.ra.def") == "$dflt" ]] \
+        || fail "read-ahead $end: the default depth is '$(ra_depth "$end.ra.def")', expected $dflt"
+    set_in fk "$end"
+    for t in 3 4; do
+        so "$end.ra.t$t" file BWA_MEM3_READ_AHEAD="$other" -- -v 4 -t "$t" "$CHR22_FA" "${in[@]}"
+        cmp -s "so.$end.t$t.file.sam" "so.$end.ra.t$t.sam" \
+            || fail "read-ahead $end -t $t: BWA_MEM3_READ_AHEAD=$other differs from the default"
+        [[ $(grep -c 'BWA_MEM3_READ_AHEAD' "so.$end.ra.t$t.err" || true) -eq 0 ]] \
+            || fail "read-ahead $end -t $t: BWA_MEM3_READ_AHEAD=$other was reported as invalid"
+        [[ $(ra_depth "$end.ra.t$t") == "$other" ]] \
+            || fail "read-ahead $end -t $t: BWA_MEM3_READ_AHEAD=$other ran at depth '$(ra_depth "$end.ra.t$t")'"
+    done
+done
+so pe.ra.slice file BWA_MEM3_READ_AHEAD=2 BWA_MEM3_COHORT_SLICE_ALL=1 -- -v 4 -t 3 "$CHR22_FA" fk.r1.fq fk.r2.fq
+cmp -s so.pe.slice.file.sam so.pe.ra.slice.sam \
+    || fail "read-ahead (every cohort sliced): BWA_MEM3_READ_AHEAD=2 differs from the default"
+grep -q 'slicing every' so.pe.ra.slice.err || fail "read-ahead (every cohort sliced): the cohorts were not sliced"
+[[ $(ra_depth pe.ra.slice) == 2 ]] \
+    || fail "read-ahead (every cohort sliced): BWA_MEM3_READ_AHEAD=2 ran at depth '$(ra_depth pe.ra.slice)'"
+for v in 0 3 two; do
+    so "pe.ra.bad" file BWA_MEM3_READ_AHEAD="$v" -- -v 4 -t 3 "$CHR22_FA" sk.r1.fq sk.r2.fq
+    grep -q "WARNING: BWA_MEM3_READ_AHEAD='$v' is not 1 or 2; ignoring it and using 1" so.pe.ra.bad.err \
+        || fail "read-ahead: BWA_MEM3_READ_AHEAD=$v was not reported on stderr (paired)"
+    [[ $(ra_depth pe.ra.bad) == 1 ]] || fail "read-ahead: BWA_MEM3_READ_AHEAD=$v did not keep depth 1 (paired)"
+done
+so "se.ra.bad" file BWA_MEM3_READ_AHEAD=0 -- -v 4 -t 3 "$CHR22_FA" sk.r1.fq
+grep -q "WARNING: BWA_MEM3_READ_AHEAD='0' is not 1 or 2; ignoring it and using 2" so.se.ra.bad.err \
+    || fail "read-ahead: BWA_MEM3_READ_AHEAD=0 was not reported on stderr (single-end)"
+[[ $(ra_depth se.ra.bad) == 2 ]] || fail "read-ahead: BWA_MEM3_READ_AHEAD=0 did not keep depth 2 (single-end)"
+echo "PASS: BWA_MEM3_READ_AHEAD: the other setting == the default (paired, single-end, sliced cohorts); invalid values reported"
+# Parallel BGZF decode (BWA_MEM3_BGZF_THREADS): the fast reader inflates BGZF
+# blocks on worker threads and hands them out in file order. The output must
+# equal the plain-text run's: all of fk written as BGZF in 20000-byte blocks
+# (python3 writes it; the CI images have no bgzip), paired and single-end at
+# -t 3 with 0 (the serial reader), 1 and 4 workers a file, and paired at -t 17,
+# whose default gives each file a worker. Each leg runs at -v 4, which reports
+# the workers each reader started, so a reader that stayed serial cannot pass
+# for the parallel one. A value that is not digits only, from 0 to 64, is
+# reported, naming the default it keeps: 0 at -t 3, and one a file at -t 17,
+# where it starts those workers and the output is still the plain-text run's.
+if command -v python3 > /dev/null 2>&1; then
+    to_bgzf() { # <in> <out>
+        python3 - "$1" "$2" << 'PY'
+import struct, sys, zlib
+src = open(sys.argv[1], "rb").read()
+out = open(sys.argv[2], "wb")
+def block(data):
+    c = zlib.compressobj(6, zlib.DEFLATED, -15)
+    cdata = c.compress(data) + c.flush()
+    out.write(b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00BC\x02\x00"
+              + struct.pack("<H", 18 + len(cdata) + 8 - 1) + cdata
+              + struct.pack("<II", zlib.crc32(data) & 0xffffffff, len(data)))
+for i in range(0, len(src), 20000):
+    block(src[i:i + 20000])
+block(b"")
+PY
+    }
+    to_bgzf fk.r1.fq bk.r1.fq.gz
+    to_bgzf fk.r2.fq bk.r2.fq.gz
+    [[ $(gzip -dc bk.r1.fq.gz | cmp - fk.r1.fq && echo same) == same ]] || fail "BGZF fixture does not decode to fk"
+    # The -v 4 report: "<n>" (one input) or "<n> and <n>" (two).
+    bgzf_workers() { sed -n 's/^\[0000\] bgzf_threads: \(.*\) decode workers started$/\1/p' "so.$1.err"; }
+    for end in pe se; do
+        in=(bk.r1.fq.gz)
+        [[ $end == se ]] || in+=(bk.r2.fq.gz)
+        for n in 0 1 4; do
+            so "$end.bgzf.n$n" file BWA_MEM3_BGZF_THREADS="$n" -- -v 4 -t 3 "$CHR22_FA" "${in[@]}"
+            cmp -s "so.$end.t3.file.sam" "so.$end.bgzf.n$n.sam" \
+                || fail "parallel BGZF $end: BWA_MEM3_BGZF_THREADS=$n differs from the plain-text run"
+            want=$n
+            [[ $end == se ]] || want="$n and $n"
+            got=$(bgzf_workers "$end.bgzf.n$n")
+            [[ $got == "$want" ]] \
+                || fail "parallel BGZF $end: BWA_MEM3_BGZF_THREADS=$n started '$got' decode workers, expected '$want'"
+        done
+    done
+    so pe.bgzf.t17 file -- -v 4 -t 17 "$CHR22_FA" bk.r1.fq.gz bk.r2.fq.gz
+    cmp -s so.pe.t3.file.sam so.pe.bgzf.t17.sam || fail "parallel BGZF: -t 17 (default workers) differs from the plain-text run"
+    got=$(bgzf_workers pe.bgzf.t17)
+    [[ $got == "1 and 1" ]] || fail "parallel BGZF: -t 17 started '$got' decode workers, expected one a file"
+    # An invalid value keeps the default for the -t given: 0 at -t 3, the same
+    # as a value read as 0, and one worker a file at -t 17, which tells the
+    # two apart. The warning names it, the workers started match it, and the
+    # output is still the plain-text run's.
+    bad_value() { # <-t> <default a file> <value>
+        local t=$1 dflt=$2 v=$3
+        so "pe.bgzf.bad" file BWA_MEM3_BGZF_THREADS="$v" -- -v 4 -t "$t" "$CHR22_FA" bk.r1.fq.gz bk.r2.fq.gz
+        grep -q "WARNING: BWA_MEM3_BGZF_THREADS='$v' is not a number from 0 to 64; ignoring it and using $dflt" so.pe.bgzf.bad.err \
+            || fail "parallel BGZF: BWA_MEM3_BGZF_THREADS=$v at -t $t was not reported with the default it keeps ($dflt)"
+        got=$(bgzf_workers pe.bgzf.bad)
+        [[ $got == "$dflt and $dflt" ]] \
+            || fail "parallel BGZF: invalid value '$v' at -t $t started '$got' workers, expected $dflt and $dflt"
+        cmp -s so.pe.t3.file.sam so.pe.bgzf.bad.sam \
+            || fail "parallel BGZF: invalid value '$v' at -t $t differs from the plain-text run"
+    }
+    for v in -1 65 x +4 " 4" 4x; do bad_value 3 0 "$v"; done
+    for v in 65 x; do bad_value 17 1 "$v"; done
+    echo "PASS: parallel BGZF decode: 0, 1 and 4 workers and the -t 17 default == plain text (paired, single-end); invalid values reported, keeping the default (0 at -t 3, one a file at -t 17)"
+else
+    echo "SKIP: parallel BGZF decode checks (python3 is not on PATH)"
+fi
 # --bam=0 streams the LAST batch only (the one whose read hit end of input);
 # earlier batches, every batch at --bam>=1 and every batch at -t 1 are
 # written by the write step alone. The hard gate is the BAM file: streaming on

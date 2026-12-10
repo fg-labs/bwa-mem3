@@ -3,10 +3,12 @@
 #
 # Regression: `mem` reports an input it cannot read before it loads the index.
 #
-# The inputs are opened after the index load, which can take minutes on a large
-# reference, so a typo in a read path used to cost a full load before the error.
-# A stat() check now runs before the load; the real open and the reader's format
-# sniff stay after it.
+# The inputs used to be opened only after the index load, which can take
+# minutes on a large reference, so a typo in a read path cost a full load
+# before the error. A stat() check now runs before the load. The real open and
+# the reader's format sniff run on a read-ahead thread during the load (or
+# after it, e.g. under --legacy-reader), and an open failure is still reported
+# after the load.
 #
 # Most legs give a MISSING INDEX on purpose: whichever check runs first decides
 # the error, so "input error" means the input was rejected before the load and
@@ -17,7 +19,8 @@
 #      Under --meth too: the input is reported before the missing seed index.
 #   2. A directory input is reported the same way.
 #   3. The check does not open the input: with a FIFO that has no writer, the
-#      index error must appear promptly (an open() would block forever; the run
+#      index error must appear promptly (an open() before the load would block
+#      forever; the read-ahead thread's open blocks only that thread; the run
 #      is bounded by `timeout`).
 #   4. Names kopen() handles itself are not checked -- http:// and ftp:// as
 #      R1, http:// and '-' as R2, and under -p a missing second positional all
@@ -177,9 +180,9 @@ if command -v timeout > /dev/null 2>&1; then
     rc=0
     timeout 20 "$BWA_MEM3" mem "$noidx" "$mdir/nowriter.fifo" > /dev/null 2> "$mdir/e.err" || rc=$?
     if [[ "$rc" -eq 1 ]] && grep -qF "$noidx" "$mdir/e.err"; then
-        echo "  ok: a FIFO with no writer is not opened before the load (index error at once)"
+        echo "  ok: a FIFO with no writer does not hold up the load (index error at once)"
     elif [[ "$rc" -eq 124 ]]; then
-        fail "a FIFO with no writer blocked the run for 20 s: the pre-load check opened it"
+        fail "a FIFO with no writer blocked the run for 20 s: its open held up the load"
         show "$rc" "$mdir/e.err"
     else
         fail "a FIFO with no writer: expected the index error (exit 1)"
@@ -433,5 +436,5 @@ fi
 if [[ "$skips" -ne 0 ]]; then
     echo "PASS: input fail-fast ($skips check(s) skipped; see SKIP: above)"
 else
-    echo "PASS: a missing input or a directory is reported before the index load; FIFOs, stdin, <cmd, URLs, -p and unreadable files are left to the open after it"
+    echo "PASS: a missing input or a directory is reported before the index load; FIFOs, stdin, <cmd, URLs, -p and unreadable files are not checked, and an open failure is reported after it"
 fi

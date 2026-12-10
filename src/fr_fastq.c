@@ -17,6 +17,7 @@
 #include "fr_fastq.h"
 
 #include <ctype.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -122,6 +123,38 @@ static inline size_t find_nl(const unsigned char *b, size_t from, size_t end)
     return nl ? (size_t)(nl - b) : end;
 }
 
+/* Index of the first byte of b[from..end) for which isspace() is true, or
+ * `end` if there is none: the end of a read name (kseq KS_SEP_SPACE).
+ *
+ * A name is ~20-40 printable bytes, so testing one byte a step was most of the
+ * header's cost. Eight bytes are loaded as one word and reduced to a mask of
+ * the bytes that could be whitespace, namely those below 0x21 or with the top
+ * bit set; isspace() then decides each such byte, so the result is the byte
+ * loop's under any locale (in the C locale only 0x09-0x0D and 0x20 are
+ * whitespace, and every one of them is in the mask). In the mask a borrow can
+ * only mark a byte above a true candidate, so its lowest set bit is exact.
+ * Little-endian only: the lowest byte of the word must be the first in
+ * memory. */
+static inline size_t find_space(const unsigned char *b, size_t from, size_t end)
+{
+    size_t i = from;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (i + 8 <= end) {
+        uint64_t w;
+        memcpy(&w, b + i, 8);
+        uint64_t m = (((w - 0x2121212121212121ULL) & ~w) | w) & 0x8080808080808080ULL;
+        while (m != 0) {
+            const size_t j = i + ((size_t)__builtin_ctzll(m) >> 3);
+            if (isspace(b[j])) return j;
+            m &= m - 1;
+        }
+        i += 8;
+    }
+#endif
+    while (i < end && !isspace(b[i])) i++;
+    return i;
+}
+
 /* Attempt to parse one record entirely out of the resident buffer.
  *   1           -> *rec filled, *new_beg = byte after the record
  *   0           -> clean EOF
@@ -142,7 +175,7 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
 
     /* name: up to the first whitespace (kseq KS_SEP_SPACE). */
     size_t name_s = i;
-    while (i < end && !isspace(b[i])) i++;
+    i = find_space(b, i, end);
     if (i >= end && !p->eof) return FR_UNDERRUN;
     size_t name_e = i;
 

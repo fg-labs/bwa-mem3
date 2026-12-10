@@ -16,9 +16,10 @@
 #   1. output must still equal BWA_MEM3_STREAM_OUTPUT=0 byte for byte
 #      (paired and single-end, -t 2, 3 and 4) -- writing without the turn
 #      would put a batch ahead of the one before it;
-#   2. without the delay, every batch writes early (paired, single-end and sliced
-#      cohorts at -t 2, 3 and 4; BWA_MEM3_STREAM_STATS=1 reports it per batch), so
-#      streaming is engaged and (1) is not vacuous.
+#   2. without the delay, every batch writes early (paired, single-end, sliced
+#      paired cohorts and sliced single-end input, whose every slice is a batch
+#      of its own, at -t 2, 3 and 4; BWA_MEM3_STREAM_STATS=1 reports it per
+#      batch), so streaming is engaged and (1) is not vacuous.
 #      BWAMEM3_TESTING_HOLD_LAST_ITEM keeps each pass's last item from leaving
 #      until a prefix has been written, so this does not depend on the caller
 #      running before every item has finished.
@@ -140,8 +141,8 @@ for end in pe se; do
 done
 # Engagement is a hard gate here, not in the uncontrolled release-binary runs:
 # hold the last item until a prefix is consumed, for every thread count and path.
-for end in pe se slice; do
-    if [[ $end == se ]]; then in=(r1.fq); else in=(r1.fq r2.fq); fi
+for end in pe se slice seslice; do
+    if [[ $end == se* ]]; then in=(r1.fq); else in=(r1.fq r2.fq); fi
     baseline=$end
     slice=0
     expected=8
@@ -150,14 +151,31 @@ for end in pe se slice; do
         baseline=pe
         slice=1
     fi
+    guided=()
+    if [[ $end == seslice ]]; then
+        # Single-end slices are batches of their own: more than the 4 cohorts.
+        # A slice's pass streams only if it has two or more work items (the
+        # hold keeps the last one back), and the single-end pass's items are
+        # at least BWA3_SE_GUIDED_MIN reads (128 on x86, 256 on arm64), more than
+        # the ramp's first slices hold; the floor of 2 gives every slice
+        # several items. It moves only item boundaries, never the output.
+        baseline=se
+        slice=1
+        expected=$(($(batches se.hold.t2) + 1))
+        guided=(BWA3_SE_GUIDED_MIN=2)
+    fi
     for t in 2 3 4; do
         tag="$end.hold.t$t"
-        run "$tag" BWAMEM3_TESTING_HOLD_LAST_ITEM=1 BWA_MEM3_COHORT_SLICE_ALL="$slice" -- -t "$t" "${in[@]}"
+        run "$tag" BWAMEM3_TESTING_HOLD_LAST_ITEM=1 BWA_MEM3_COHORT_SLICE_ALL="$slice" ${guided[@]+"${guided[@]}"} -- -t "$t" "${in[@]}"
         cmp -s "$baseline.off.sam" "$tag.sam" || fail "$tag: streamed output differs from unstreamed"
         [[ $slice -eq 0 ]] || grep -q 'slicing every' "$tag.err" || fail "$tag: cohorts were not sliced"
         n=$(batches "$tag")
         e=$(early_batches "$tag")
-        [[ $n -eq $expected && $e -eq $n ]] || fail "$tag: $e of $n batches wrote early with the last item held; expected $expected armed and streaming batches"
+        if [[ $end == seslice ]]; then
+            [[ $n -ge $expected && $e -eq $n ]] || fail "$tag: $e of $n batches wrote early with the last item held; expected more than $((expected - 1)) slices, every one armed and streaming"
+        else
+            [[ $n -eq $expected && $e -eq $n ]] || fail "$tag: $e of $n batches wrote early with the last item held; expected $expected armed and streaming batches"
+        fi
     done
 done
 # (3) --bam=0, paired. One fixed -o name for every run so the headers match.
@@ -182,4 +200,4 @@ bam_run bam0.hold BWAMEM3_TESTING_HOLD_LAST_ITEM=1
 cmp -s bam0.off.bam bam0.hold.bam || fail "bam0.hold: streamed BAM differs from unstreamed"
 [[ $(batches bam0.hold) -eq 1 && $(early_batches bam0.hold) -eq 1 ]] \
     || fail "bam0.hold: the last batch did not write early with its last item held ($(early_batches bam0.hold) of $(batches bam0.hold))"
-echo "PASS: stream_output_order (output unchanged with delayed writes; every paired, single-end and sliced batch streams with its last item held at -t 2, 3 and 4; --bam=0 last batch unchanged and streamed)"
+echo "PASS: stream_output_order (output unchanged with delayed writes; every paired, single-end, sliced paired and sliced single-end batch streams with its last item held at -t 2, 3 and 4; --bam=0 last batch unchanged and streamed)"

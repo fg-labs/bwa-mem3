@@ -99,6 +99,25 @@ static inline unsigned char nst_nt4_decode(unsigned char c, unsigned char limit)
     return c < limit ? c : nst_nt4_table[c];
 }
 
+/* nst_nt4_decode(c, 4) over the n bytes at s, in place. The table maps only
+ * A/C/G/T of either case to 0..3 and every other byte to 4, so the code is
+ * computed from compares instead of a table read per base: clearing bit 5
+ * folds a lowercase letter onto its uppercase one and moves no other byte
+ * onto A, C, G or T. A loop of compares and selects is vector code; a loop of
+ * table reads is not. A byte below 4 passes through, as in nst_nt4_decode. */
+static inline void nst_nt4_decode4_inplace(unsigned char *s, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = s[i];
+        const unsigned char u = (unsigned char)(c & 0xDF);
+        unsigned char r = 4;
+        r = u == 'A' ? 0 : r;
+        r = u == 'C' ? 1 : r;
+        r = u == 'G' ? 2 : r;
+        r = u == 'T' ? 3 : r;
+        s[i] = c < 4 ? c : r;
+    }
+}
+
 /* 2-bit pac primitives — published so callers in other TUs (e.g. the
  * meth XM:Z slice path) can decode bases inline without going through
  * the malloc'ing bns_get_seq path. `pac` is the standard 2-bit packed

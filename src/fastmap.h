@@ -108,6 +108,15 @@ typedef struct {
 	int      cohort_n;          /* reads accumulated so far */
 	int      cohort_cap;        /* capacity of cohort_seqs, in reads */
 	int64_t  cohort_first_id;   /* global id of the cohort's first read */
+	/* Reads held two bits a base between ingest and the process step
+	 * (read_pack.h; BWA3_READS_2BIT=1, off by default). Set once before the
+	 * pipeline starts; the fast reader only (--legacy-reader never packs). */
+	int      pack_reads;
+	/* The process step's unpacked bases for the cohort in flight: every packed
+	 * read of a slice is unpacked here at the top of step 1, and the arena is
+	 * destroyed once the cohort's last slice has been aligned, paired and its
+	 * records built. Owned by step 1; NULL between cohorts. */
+	read_arena_t *seq_unpack_arena;
 	FILE *fp;
 	uint8_t *ref_string;
 	int      ref_string_is_shm;   /* 1 if ref_string aliases shm pages; do not _mm_free. */
@@ -163,10 +172,13 @@ typedef struct {
 	 * output is written. NULL when the chunk carried no reads (clean EOF). */
 	read_arena_t *read_arena;
 	prof_chunk_t prof;   /* stage_prof: per-chunk read/process/write timing (--profile) */
-	/* Set by the read step when this slice completes a pestat cohort (either it
-	 * reached task_size or the input ran out). Until then the process step
-	 * aligns the slice and returns an empty item, which the pipeline passes
-	 * through harmlessly -- returning NULL would retire the worker. */
+	/* Set by the read step when this item is a whole batch for the process
+	 * step: a slice that completes a pestat cohort (it reached task_size or
+	 * the input ran out), or any single-end slice, which is aligned and
+	 * written as a batch of its own. A paired-end slice that does not
+	 * complete its cohort leaves it 0: the process step aligns that slice and
+	 * returns an empty item, which the pipeline passes through harmlessly --
+	 * returning NULL would retire the worker. */
 	int cohort_complete;
 	/* [dedup-reads] read-memo pre-pass run by step 0 for this item (when
 	 * has_memo), consumed and freed by step 1. ktp_data_t is calloc'd, so an
@@ -189,6 +201,21 @@ void *kopen(const char *fn, int *_fd);
 int kopen_is_local_path(const char *fn);   /* 0 for "-", `<cmd`, http://, ftp:// */
 int kclose(void *a);
 int main_mem(int argc, char *argv[]);
+
+// Whether mem's first-slice read-ahead waits for the index load to finish
+// before it reads: BWA_MEM3_PREREAD_HOLD's value `env` when it is exactly "0"
+// or "1"; otherwise the default, which holds when the index is staged in
+// shared memory (`shm_staged`: a complete stage, on any host) or on an x86-64
+// build whose host caps the index load at 8 or more workers (`load_cap`,
+// index_load_threads_host_cap, whatever -t is), and reads during the load
+// everywhere else. NULL or "" takes the default silently; any other value
+// takes it with *bad set (when `bad` is not NULL) so the caller can report it.
+// *shm_reason (when not NULL) is set to 1 when the default decided and the
+// staged index made it hold (the -v 4 line names that reason), else 0.
+// Pure, so it is unit-testable on any host. Internal: exposed for unit tests
+// (test/unit/test_preread_hold.cpp), not part of the libbwa API.
+int preread_hold_resolve(int is_x86_64, int load_cap, int shm_staged, const char *env, int *bad,
+                         int *shm_reason);
 
 // Allocate all per-worker scratch buffers (chaining arrays, BSW buffers, BWT
 // scratch) on `w`, sized for `nreads` and `nthreads`. Exposed so that
@@ -231,5 +258,12 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
 // counterpart to worker_alloc so external consumers don't need to duplicate
 // the teardown logic.
 void worker_free(worker_t &w, int32_t nthreads);
+
+// The default number of BGZF decode workers mem starts per input file
+// (BWA_MEM3_BGZF_THREADS overrides it): 0 up to -t 16, then -t/16 divided by
+// the number of files (`n_files`, 1 or 2), rounded up, at most 4. Pure.
+// Internal: exposed for unit tests (test/unit/test_bgzf_decode_threads.cpp),
+// not part of the libbwa API.
+int bgzf_decode_threads_default(int n_threads, int n_files);
 
 #endif

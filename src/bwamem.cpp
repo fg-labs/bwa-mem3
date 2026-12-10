@@ -4943,10 +4943,7 @@ int mem_kernel1_core(FMI_search *fmi,
         int len = seq_[l].l_seq;
         tot_len += len;
 
-        for (i = 0; i < len; ++i) {
-            unsigned char ch = (unsigned char) seq[i];
-            seq[i] = nst_nt4_decode(ch, 4); //nst_nt4??
-        }
+        if (len > 0) nst_nt4_decode4_inplace((unsigned char *) seq, (size_t) len);
     }
     // Empty-batch fast path: a 0-base batch (e.g. malformed FASTQ parsed as a
     // single zero-length record) used to reach the seeding-buffer sizing with

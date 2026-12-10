@@ -134,7 +134,7 @@ Additional integration shell scripts in `test/`:
 |---|---|
 | `pg_cl_escape_test.sh` | `@PG CL:` tab/newline escape in SAM headers |
 | `mimalloc_loaded_test.sh` | mimalloc override is active when `USE_MIMALLOC=1` |
-| `shm_round_trip_test.sh` | `bwa-mem3 shm` load / list / drop cycle |
+| `shm_round_trip_test.sh` | `bwa-mem3 shm` load / list / drop cycle; with the index staged, the first-slice read-ahead is held until the attach by default (`BWA_MEM3_PREREAD_HOLD=0\|1` overrides), each such run exiting 0 with the disk run's records |
 | `shm_meth_test.sh` | `--meth` index compatibility with `shm` |
 | `help_prescan_test.sh` | `--help` prints without running alignment |
 | `proc_freq_calibration_test.sh` | startup does not sleep to calibrate `proc_freq`; `mem` reports a tick rate inside a generous MHz band, and at `-v 4` that it came from CNTFRQ_EL0 (aarch64) or the run window rather than a sleep; `index` prints a finite "Total time taken" no longer than the wall time measured around it (the branches of `proc_freq_resolve()` are unit-tested in `test/unit/test_proc_freq.cpp`) |

@@ -1675,6 +1675,8 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
  * Align a batch of sequences and generate the alignments in the SAM format
  *
  * This routine requires $seqs[i].{l_seq,seq,name} and write $seqs[i].sam.
+ * $seqs[i].seq must be ASCII (seq_packed != BSEQ_SEQ_PACKED): a read that
+ * bseq_read_fast_ex packed must be unpacked first, as mem's pipeline does.
  * Note that $seqs[i].sam may consist of several SAM lines if the
  * corresponding sequence has multiple primary hits.
  *

@@ -8,16 +8,29 @@
  *   mode kseq    : kseq_read + (trim_readno + per-field copy), then free
  *   mode frfastq : fr_fastq_next + (trim_readno + per-field copy), then free
  *
- * Build:
- *   cc -O2 -Wall -Wextra -Isrc test/fr_fastq_bench.c src/fr_fastq.c src/fast_reader.c \
- *      -lz -ldeflate -o fr_fastq_bench
- * Run:  ./fr_fastq_bench {kseq|frfastq} reads.fq.gz [reps]
+ * Build:  make fr_fastq_bench   (supplies the zlib-ng include and link flags)
+ * Run:    ./fr_fastq_bench {kseq|frfastq} reads.fq.gz [reps]
+ * FR_BENCH_THREADS=N gives the fr_* modes N BGZF decode workers
+ * (fast_reader_set_threads); unset or 0 keeps the serial reader. N must be a
+ * whole number from 0 to FAST_READER_MAX_THREADS (64); any other value ends the
+ * run with an error. The kseq mode always reads serially, so leave
+ * FR_BENCH_THREADS unset when comparing it with an fr_* mode: with workers the
+ * delta includes the decode, not only the parse. Each rep reports the workers
+ * that started, and a rep that started fewer than asked for (input not BGZF, or
+ * a thread that failed to start) ends the run with an error rather than be
+ * timed as a threaded result. A worker run also rejects a switch to serial
+ * gzip, including a provisionally detected first member or a mixed stream.
+ * A parse error the selected parser reports, or a
+ * read or decode error, ends the run with an error too, rather than be timed as
+ * a run over the reads before it. Neither parser checks all FASTQ syntax: a
+ * last record with no '+' line or qualities, for one, is read as a record.
  */
 #include "fast_reader.h"
 #include "fr_fastq.h"
 #include "kseq.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -26,7 +39,17 @@
 #include <time.h>
 #include <unistd.h>
 
-KSEQ_INIT(fast_reader_t *, fast_reader_read)
+/* This kseq does not stop on a negative read (it would read again forever), so
+ * the kseq mode reads through a wrapper that ends the stream on an error and
+ * records it, for run_kseq to report. */
+static int g_kseq_read_err;
+static int kseq_fr_read(fast_reader_t *fr, void *buf, int len)
+{
+    const int r = fast_reader_read(fr, buf, len);
+    if (r < 0) { g_kseq_read_err = 1; return 0; }
+    return r;
+}
+KSEQ_INIT(fast_reader_t *, kseq_fr_read)
 
 int    sp_enabled(void) { return 0; }
 double sp_wall(void) { return 0.0; }
@@ -63,8 +86,10 @@ static long run_kseq(const char *path, long *bases)
     fast_reader_t *fr = fast_reader_dopen(fd, &err);
     if (!fr) { fprintf(stderr, "open fail: %s\n", err ? err : "?"); exit(2); }
     kseq_t *ks = kseq_init(fr);
+    g_kseq_read_err = 0;
     long n = 0, bp = 0;
-    while (kseq_read(ks) >= 0) {
+    long st;
+    while ((st = (long)kseq_read(ks)) >= 0) {
         size_t nl = trim_readno_len(ks->name.s, ks->name.l);
         char *name = dup_field(ks->name.s, nl);
         char *comment = ks->comment.l ? dup_field(ks->comment.s, ks->comment.l) : NULL;
@@ -74,6 +99,10 @@ static long run_kseq(const char *path, long *bases)
         free(name); free(comment); free(seq); free(qual);
     }
     kseq_destroy(ks); fast_reader_close(fr);
+    if (st != -1 || g_kseq_read_err) {
+        fprintf(stderr, "%s: %s error after %ld reads\n", path, g_kseq_read_err ? "read or decode" : "parse", n);
+        exit(2);
+    }
     *bases = bp; return n;
 }
 
@@ -89,17 +118,46 @@ static void alloc_field(size_t l)
 }
 
 /* level: 0 = scan only, 1 = scan + alloc (no copy), 2 = scan + alloc + copy. */
-static long run_frfastq(const char *path, long *bases, int level)
+static long run_frfastq(const char *path, long *bases, int level, int *workers)
 {
+    const char *nt = getenv("FR_BENCH_THREADS");
+    int want = 0;
+    if (nt) {
+        char *end = NULL;
+        errno = 0;
+        const long v = strtol(nt, &end, 10);
+        if (errno != 0 || end == nt || *end != '\0' || v < 0 || v > FAST_READER_MAX_THREADS) {
+            fprintf(stderr, "FR_BENCH_THREADS=%s: not a whole number from 0 to %d\n", nt, FAST_READER_MAX_THREADS);
+            exit(2);
+        }
+        want = (int)v;
+    }
     int fd = open(path, O_RDONLY);
     if (fd < 0) { perror("open"); exit(2); }
     const char *err = NULL;
     fast_reader_t *fr = fast_reader_dopen(fd, &err);
     if (!fr) { fprintf(stderr, "open fail: %s\n", err ? err : "?"); exit(2); }
+    *workers = want > 0 ? fast_reader_set_threads(fr, want) : 0;
+    if (*workers < want) {
+        fprintf(stderr, "FR_BENCH_THREADS=%s: started %d of %d BGZF decode workers (is the input BGZF?)\n",
+                nt, *workers, want);
+        exit(2);
+    }
     fr_fastq_t *p = fr_fastq_init(fr);
     long n = 0, bp = 0;
     fr_fastq_rec_t r;
-    while (fr_fastq_next(p, &r) == 1) {
+    int st;
+    for (;;) {
+        st = fr_fastq_next(p, &r);
+        /* The 18-byte sniff can only provisionally identify BGZF. A member
+         * without BC switches to serial gzip on the first read, or later in a
+         * mixed stream; neither is a BGZF-worker measurement. */
+        if (want > 0 && fast_reader_format(fr) != FR_BGZF) {
+            fprintf(stderr, "%s: BGZF decode workers requested, but input switched to serial gzip\n", path);
+            fr_fastq_destroy(p); fast_reader_close(fr);
+            exit(2);
+        }
+        if (st != 1) break;
         size_t nl = trim_readno_len(r.name, r.name_l);
         if (level == 2) {
             char *name = dup_field(r.name, nl);
@@ -118,6 +176,7 @@ static long run_frfastq(const char *path, long *bases, int level)
         bp += (long)r.seq_l; n++;
     }
     fr_fastq_destroy(p); fast_reader_close(fr);
+    if (st != 0) { fprintf(stderr, "%s: read or parse error (fr_fastq_next %d) after %ld reads\n", path, st, n); exit(2); }
     *bases = bp; return n;
 }
 
@@ -146,10 +205,11 @@ int main(int argc, char **argv)
     double best = 1e30; long n = 0, bp = 0;
     for (int i = 0; i < reps; i++) {
         double t0 = now();
-        n = use_kseq ? run_kseq(path, &bp) : run_frfastq(path, &bp, level);
+        int workers = 0;
+        n = use_kseq ? run_kseq(path, &bp) : run_frfastq(path, &bp, level, &workers);
         double dt = now() - t0;
         if (dt < best) best = dt;
-        fprintf(stderr, "  rep %d: %.4fs  (%.1f Mreads/s)\n", i, dt, n / dt / 1e6);
+        fprintf(stderr, "  rep %d: %.4fs  (%.1f Mreads/s)  workers=%d\n", i, dt, n / dt / 1e6, workers);
     }
     fprintf(stdout, "%-8s best=%.4fs  reads=%ld  bp=%ld  %.2f Mreads/s  %.1f MB/s\n",
             mode, best, n, bp, n / best / 1e6, bp / best / 1e6);

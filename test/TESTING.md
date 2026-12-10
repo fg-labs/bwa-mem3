@@ -289,3 +289,4 @@ For a test using `std::mt19937(seed)`, reproduce locally by editing the seed and
 | `framework/simd_tiers.sh`        | `simd_sweep_tiers`: the SIMD tiers a regression script sweeps; `simd_detect_tier`, `simd_tier_rank`: the tier a binary dispatches to, and tier order |
 | `framework/dna.sh`               | `dna_revcomp`: the reverse complement regression scripts build reads with |
 | `framework/mem_cli.sh`           | Source-only shell helpers for the `mem` CLI regression scripts |
+| `framework/pipeline_env.sh`      | `clear_pipeline_env`: unsets the `BWA_MEM3_*` pipeline settings (BGZF workers, read-ahead, streaming, batch and cohort-slice shape) whose defaults `input_error_reporting.sh` and `thread_determinism.sh` check |

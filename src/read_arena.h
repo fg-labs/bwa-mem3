@@ -126,6 +126,18 @@ static inline char *read_arena_dup(read_arena_t *a, const char *src, size_t len)
 	return dst;
 }
 
+/* Give back the arena's most recent allocation, `p` of `n` bytes, when nothing
+ * has been carved since (the reader's packed-bases attempt for a read that
+ * turns out to hold a base two bits cannot store). Aborts if `p` is not the
+ * newest allocation, which would hand out live bytes twice. */
+static inline void read_arena_unalloc_last(read_arena_t *a, const void *p, size_t n)
+{
+	read_arena_block_t *b = a->head;
+	if (b == NULL || n > b->used || (const char *)p != b->data + (b->used - n))
+		err_fatal(__func__, "returned bytes are not the arena's newest allocation");
+	b->used -= n;
+}
+
 /* Free the arena and every block it owns. NULL is a no-op. */
 static inline void read_arena_destroy(read_arena_t *a)
 {

@@ -21,7 +21,9 @@
 #
 #   1. BWA_MEM3_COHORT_SLICE_ALL=1 slices EVERY cohort rather than only the
 #      first (which is all production does), so a short run produces dozens of
-#      partial slices instead of a handful.
+#      partial slices instead of a handful. The reads are paired: a
+#      single-end slice is aligned and written as a batch of its own, so only
+#      paired-end input has partial cohorts that take the early exit.
 #
 #   2. The assertion is a boolean, not a threshold: every chunk that read bases
 #      must report proc_cpu > 0. A slice that ran kt_for cannot legitimately
@@ -78,27 +80,41 @@ cp "$src_ref" "$ref"
 # Reads are generated here rather than committed. They must come FROM the
 # reference so they align and the aligner does real per-slice work -- a slice
 # whose reads all fail to seed would report near-zero CPU for honest reasons.
-READS="$WORK/reads.fa"
+# Pairs, because only paired-end cohorts are sliced into partial cohorts: each
+# mate is the reverse complement of the reference 200 bases past its read's
+# end, a 400-base insert.
+READS="$WORK/r1.fa"
+MATES="$WORK/r2.fa"
 READ_LEN=100
 N_READS=20000
-awk -v len="$READ_LEN" -v n="$N_READS" '
+INSERT=400
+awk -v len="$READ_LEN" -v n="$N_READS" -v ins="$INSERT" -v r2="$MATES" '
+    function rc(s,    i, o, c) {
+        o = ""
+        for (i = length(s); i > 0; i--) {
+            c = substr(s, i, 1)
+            o = o (c == "A" ? "T" : c == "C" ? "G" : c == "G" ? "C" : c == "T" ? "A" : "N")
+        }
+        return o
+    }
     /^>/  { next }
-          { seq = seq $0 }
+          { seq = seq toupper($0) }
     END {
-        if (length(seq) < len * 2) { print "reference too short" > "/dev/stderr"; exit 1 }
+        if (length(seq) < ins * 2) { print "reference too short" > "/dev/stderr"; exit 1 }
         # Walk the reference with a stride, wrapping around, so the reads are
         # spread over the whole sequence instead of piling onto one locus.
-        span   = length(seq) - len
+        span   = length(seq) - ins
         stride = 7
         pos    = 1
         for (i = 0; i < n; i++) {
             printf(">r%d\n%s\n", i, substr(seq, pos, len))
+            printf(">r%d\n%s\n", i, rc(substr(seq, pos + ins - len, len))) > r2
             pos += stride
             if (pos > span) pos = (pos % span) + 1
         }
     }
 ' "$ref" > "$READS"
-[[ -s "$READS" ]] || {
+[[ -s "$READS" && -s "$MATES" ]] || {
     echo "FAIL: read generation produced nothing" >&2
     exit 1
 }
@@ -111,7 +127,7 @@ align() { # $1 = tag, $2 = --cohort-slices, $3 = slice-every-cohort (0/1)
     local tag="$1" slices="$2" all="$3"
     BWA_MEM3_COHORT_SLICE_ALL="$all" \
         "$BWA_MEM3" mem -t 4 -K "$K" --cohort-slices "$slices" \
-        --profile "$WORK/$tag.tsv" "$ref" "$READS" \
+        --profile "$WORK/$tag.tsv" "$ref" "$READS" "$MATES" \
         > "$WORK/$tag.sam" 2> "$WORK/$tag.err" \
         || {
             echo "FAIL: $tag exited nonzero" >&2

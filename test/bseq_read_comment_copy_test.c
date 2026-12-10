@@ -9,9 +9,7 @@
  * values, present/absent comments, and single- vs paired-end.
  *
  * Build (standalone — only the reader TUs, no bwa-mem3 link):
- *   cc -I src test/bseq_read_comment_copy_test.c \
- *      src/fast_reader_bseq.c src/fr_fastq.c src/fast_reader.c \
- *      -lz -ldeflate -o bseq_read_comment_copy_test
+ *   make bseq_read_comment_copy_test   (supplies the zlib-ng include and link flags)
  */
 #include "bwa.h"
 #include "fast_reader.h"

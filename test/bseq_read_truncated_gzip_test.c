@@ -15,9 +15,7 @@
  * abort()) rather than reach a clean n == 0 EOF.
  *
  * Build (standalone -- only the reader TUs, no bwa-mem3 link):
- *   cc -O2 -I src test/bseq_read_truncated_gzip_test.c \
- *      src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c \
- *      -lz -ldeflate -o bseq_read_truncated_gzip_test
+ *   make bseq_read_truncated_gzip_test   (supplies the zlib-ng include and link flags)
  */
 #include "bwa.h"
 #include "fast_reader.h"

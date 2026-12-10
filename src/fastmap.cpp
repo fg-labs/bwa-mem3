@@ -40,6 +40,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <getopt.h>
 #include <cmath>      /* std::isfinite: reject non-finite -I insert-size values */
 #include <sys/stat.h> /* stat(): the pre-load input existence check */
+#include <time.h>     /* monotonic deadline and relative sleep on early-error cleanup */
 #include <memory>     /* std::unique_ptr: the --alt-project table */
 #include <errno.h>    /* errno/ERANGE: strtoll validation of the INT options */
 #include <unistd.h>   /* access(): --compat's "you passed a file" diagnostic */
@@ -116,6 +117,7 @@ static inline void mem_batch_purge(void)
 #include "bwa_shm.h"
 #include "bwa_hugepages.h"
 #include "fast_reader_bseq.h"
+#include "read_pack.h"   /* reads held two bits a base (BWA3_READS_2BIT) */
 #include "rescue_band.h"
 #include "simd_dispatch.h" /* bwa3_kswv_set_ref_len: the AVX2 kswv two-row default */
 #include "alt_lift.h"   /* --alt-project */
@@ -160,8 +162,9 @@ static const int64_t cohort_ramp_first_default = 16000000;
  * implementation each removes both failure modes.
  *
  * Both return 0 on success and -1 on rejection, leaving *out untouched, so the
- * caller keeps its own choice of fatal (CLI, nothing loaded yet) versus warn
- * and carry on (env, index already read). */
+ * caller keeps its own choice of fatal (the CLI options) versus warn and carry
+ * on (the environment variables, where the documented default still applies).
+ * Both are parsed before the index load. */
 
 /* Reject unless `s` is a complete decimal integer within [min, max]. */
 static int parse_bounded_i64(const char *s, int64_t min, int64_t max, int64_t *out)
@@ -769,12 +772,337 @@ static void stream_disarm(worker_t &w)
     w.emit_prefix_ctx = NULL;
 }
 
-ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w)
-{
-    ktp_aux_t *aux = (ktp_aux_t*) shared;
-    ktp_data_t *ret = (ktp_data_t*) data;
+/* main_mem's query inputs, opened by mem_open_inputs. MEM_IN_OPEN1 also
+ * covers a gzdopen failure on the first file (--legacy-reader), which gets the
+ * same message; MEM_IN_GZ2 is that failure on the second file, whose message
+ * differs from MEM_IN_OPEN2's. */
+enum { MEM_IN_OK = 0, MEM_IN_OPEN1, MEM_IN_READER1, MEM_IN_OPEN2, MEM_IN_READER2, MEM_IN_GZ2 };
 
-    if (step == 0)
+typedef struct {
+    ktp_aux_t  *aux;
+    const char *fn1, *fn2;     /* the query files; fn2 NULL when there is one */
+    void       *ko, *ko2;
+    gzFile      fp, fp2;       /* --legacy-reader only */
+    int         err;           /* MEM_IN_*: which step failed */
+    const char *fr_err;        /* the fast reader's reason, for MEM_IN_READER1/2 */
+    int         pe_ignored;    /* -p with a second file: it is ignored */
+    int         bgzf_threads;  /* BGZF decode workers a file (bgzf_decode_threads) */
+    int         bgzf_started[2];   /* workers each reader started (-v 4 report) */
+} mem_inputs_t;
+
+/* Open the query files and their readers into aux, and set MEM_F_PE for a
+ * second file. On a failure everything opened here is closed again and err
+ * names the step; the caller reports it. It may run on the prefetch thread
+ * while the index loads, so it leaves the error and the -p warning to the
+ * caller, which prints them after the load, where main_mem always printed
+ * them. The prefetch thread runs it only for local files and stdin
+ * (preread_eligible), whose open neither prints nor starts a process. */
+static void mem_open_inputs_raw(mem_inputs_t *in);
+
+/* Worker threads, per input file, that inflate BGZF blocks for the fast
+ * reader (fast_reader_set_threads). Up to -t 16 the reader keeps up on one
+ * thread, so it stays serial; above that each file gets -t/16 divided by the
+ * number of files, rounded up (at least 1, since -t/16 is then at least 1),
+ * and at most 4 (on Graviton 4, 4 workers read a BGZF file as fast as the same
+ * reads as plain text). Pure, declared in fastmap.h for its unit test. */
+int bgzf_decode_threads_default(int n_threads, int n_files)
+{
+    if (n_threads <= 16 || n_files < 1) return 0;
+    const int dflt = (n_threads / 16 + n_files - 1) / n_files;
+    return dflt > 4 ? 4 : dflt;   /* 4 workers reach plain-text read speed */
+}
+
+/* bgzf_decode_threads_default, unless BWA_MEM3_BGZF_THREADS=N sets the
+ * per-file count instead (0 keeps the serial reader): digits only, from 0 to
+ * FAST_READER_MAX_THREADS (bwa3_env_int_strict); any other value is reported
+ * on stderr and the default kept. Output is the same either way. main_mem
+ * calls this before the inputs are opened, so the warning is printed on its
+ * thread, not on the prefetch thread. */
+static int bgzf_decode_threads(int n_threads, int n_files)
+{
+    const int dflt = bgzf_decode_threads_default(n_threads, n_files);
+    const char *e = getenv("BWA_MEM3_BGZF_THREADS");
+    bool bad = false;
+    const int v = (int)bwa3_env_int_strict(e, 0, FAST_READER_MAX_THREADS, dflt, &bad);
+    if (bad)
+        fprintf(stderr, "WARNING: BWA_MEM3_BGZF_THREADS='%s' is not a number from 0 to %d; ignoring it and using %d\n",
+                e, FAST_READER_MAX_THREADS, dflt);
+    return v;
+}
+
+/* Start each fast reader's BGZF decode workers (in->bgzf_threads), once both
+ * files are open, so a `<cmd` input's fork never runs beside the workers. */
+static void mem_start_bgzf_workers(mem_inputs_t *in)
+{
+    ktp_aux_t *aux = in->aux;
+    if (in->err != MEM_IN_OK || aux->legacy_reader || in->bgzf_threads <= 0) return;
+    in->bgzf_started[0] = fast_reader_set_threads(aux->fr1, in->bgzf_threads);
+    if (aux->fr2) in->bgzf_started[1] = fast_reader_set_threads(aux->fr2, in->bgzf_threads);
+}
+
+/* Open the inputs (mem_open_inputs_raw), then start their BGZF decode
+ * workers. The prefetch thread runs the two steps itself, publishing the open
+ * between them (preread_main). */
+static void mem_open_inputs(mem_inputs_t *in)
+{
+    mem_open_inputs_raw(in);
+    mem_start_bgzf_workers(in);
+}
+
+static void mem_open_inputs_raw(mem_inputs_t *in)
+{
+    ktp_aux_t *aux = in->aux;
+    int fd = -1, fd2 = -1;
+    in->ko = kopen(in->fn1, &fd);
+    if (in->ko == 0) { in->err = MEM_IN_OPEN1; return; }
+    if (aux->legacy_reader) {
+        in->fp = gzdopen(fd, "r");
+        if (in->fp == NULL) {
+            close(fd);   // gzdopen failed, so nothing else owns fd; kclose does not close it
+            kclose(in->ko);
+            in->err = MEM_IN_OPEN1;
+            return;
+        }
+        aux->ks = kseq_init(in->fp);
+    } else {
+        aux->fr1 = fast_reader_dopen(fd, &in->fr_err);
+        if (aux->fr1 == NULL) {
+            kclose(in->ko);
+            in->err = MEM_IN_READER1;
+            return;
+        }
+        aux->frks = fast_kseq_init(aux->fr1);
+    }
+
+    // PAIRED_END
+    /* Handling Paired-end reads */
+    aux->ks2 = 0;
+    if (in->fn2 == NULL) return;
+    if (aux->opt->flag & MEM_F_PE) { in->pe_ignored = 1; return; }
+    in->ko2 = kopen(in->fn2, &fd2);
+    if (in->ko2 == 0) {
+        // kclose(ko) below owns and frees the handle; a free(ko) here
+        // would make that a use-after-free + double free.
+        if (aux->legacy_reader) { err_gzclose(in->fp); kseq_destroy(aux->ks); }
+        else { fast_kseq_destroy(aux->frks); fast_reader_close(aux->fr1); }
+        kclose(in->ko);
+        in->err = MEM_IN_OPEN2;
+        return;
+    }
+    if (aux->legacy_reader) {
+        in->fp2 = gzdopen(fd2, "r");
+        if (in->fp2 == NULL) {
+            err_gzclose(in->fp); kseq_destroy(aux->ks);
+            kclose(in->ko);
+            close(fd2);   // gzdopen failed, so nothing else owns fd2; kclose does not close it
+            kclose(in->ko2);
+            in->err = MEM_IN_GZ2;
+            return;
+        }
+        aux->ks2 = kseq_init(in->fp2);
+    } else {
+        aux->fr2 = fast_reader_dopen(fd2, &in->fr_err);
+        if (aux->fr2 == NULL) {
+            fast_kseq_destroy(aux->frks); fast_reader_close(aux->fr1);
+            kclose(in->ko); kclose(in->ko2);
+            in->err = MEM_IN_READER2;
+            return;
+        }
+        aux->frks2 = fast_kseq_init(aux->fr2);
+    }
+    aux->opt->flag |= MEM_F_PE;
+}
+
+/* Whether the inputs mem_open_inputs would open can be opened on the
+ * prefetch thread: every one is a local path or stdin ("-"). A `<cmd` input's
+ * open forks a producer, which then must not outlive a run that fails during
+ * the load, and a URL's open prints its own lookup and connect errors; both
+ * are opened after the load, as before. The second input counts only when it
+ * is opened (not under -p). */
+static int preread_eligible(const mem_inputs_t *in)
+{
+    if (!kopen_is_local_path(in->fn1) && strcmp(in->fn1, "-") != 0) return 0;
+    if (in->fn2 != NULL && !(in->aux->opt->flag & MEM_F_PE)
+        && !kopen_is_local_path(in->fn2) && strcmp(in->fn2, "-") != 0) return 0;
+    return 1;
+}
+
+/* First-slice prefetch. main_mem fixes task_size and the cohort-slice settings
+ * before it loads the index, then opens the inputs and runs the first read
+ * step on a helper thread (preread_main) while the index loads. Where that
+ * read would slow the load or overlap nothing (preread_hold_default: by default
+ * an x86-64 host that caps the load at 8 workers, and any host whose index is
+ * staged in shared memory), the thread still opens the inputs during the load
+ * but holds the read until main_mem says the load is over (preread_go), so the
+ * read overlaps the pipeline's set-up instead. After the load
+ * it waits only for the open (preread_wait_open), where it used to open the
+ * inputs itself, and the pipeline adopts the thread as its worker 0
+ * (preread_adopt), so the output checks, the header and the pipeline's set-up
+ * do not wait for input any longer than they did. Opening and reading use only
+ * the options, the readers and those settings: main_mem sets them all before
+ * the thread starts and does not change them until the pipeline adopts it,
+ * and the thread is the readers' only user until then, so the slice is the
+ * one the pipeline would have read itself: same request, same boundary, same
+ * order. The
+ * pipeline's first read step returns it (preread_take). That call is the first
+ * step-0 call of the run: worker 0 takes step 0 first, and step 0 runs one
+ * worker at a time (ktp_worker).
+ *
+ * Everything else the read step does is put off to preread_take, so that what
+ * a run prints, writes and exits with is unchanged:
+ *  - its stderr lines (the read step's own and bseq_read_fast's warnings) are
+ *    held back on a bseq_diag_t and printed there, in order;
+ *  - a malformed first record does not exit during the index load, before the
+ *    SAM header is written: bseq_read_fast holds the error back and returns no
+ *    reads, and preread_take raises it with the same message;
+ *  - the read-memo pre-pass on a whole first cohort (an input that fits in the
+ *    first slice) runs there, on the pipeline thread, as before. Its module map
+ *    is a C++ static, and when the index load or a later setup step fails the
+ *    main thread calls exit() while this thread may still be running (or
+ *    blocked on a quiet stdin; preread_discard); the thread must not touch
+ *    anything exit() tears down.
+ * Only the fast reader reads ahead, and only from local files and stdin
+ * (preread_eligible): --legacy-reader's reader prints and exits on its own, so
+ * with it there is no prefetch, and main_mem opens the inputs after the load
+ * and the pipeline reads the first slice, as before. */
+typedef struct {
+    mem_inputs_t *in;
+    ktp_data_t   *ret;      /* the first read step's item; NULL at clean EOF */
+    bseq_diag_t   diag;     /* its stderr lines and any input error, held back */
+    int           memo;     /* the read-memo pre-pass is due on ret */
+    int           pending;  /* the read step ran, and ret is not yet handed to
+                             * the pipeline; read only after the join */
+    pthread_t     tid;
+    int           started;  /* the thread runs, or has not been joined yet */
+    int           opened;   /* mem_open_inputs_raw returned (g_preread_mu) */
+    int           workers;  /* and the BGZF decode workers were started, so
+                             * in->bgzf_started is final (g_preread_mu) */
+    int           done;     /* the read is over (g_preread_mu) */
+    /* After the read the thread waits (g_preread_mu) to be adopted as the
+     * pipeline's worker 0 (preread_adopt: it then runs adopt_fn(adopt_arg)
+     * and the pipeline joins it) or released (preread_join: it returns).
+     * Its allocator heap holds the first slice, so it stays alive as a
+     * pipeline thread that frees and reuses that memory, as a pipeline
+     * reader would; a thread that exits leaves its heap's pages behind. */
+    void       *(*adopt_fn)(void *);
+    void         *adopt_arg;
+    int           release;
+    /* The read waits for the index load (preread_hold): the thread opens the
+     * inputs at once, then reads only when main_mem says the load is over
+     * (preread_go, `go`, g_preread_mu), so the read overlaps the pipeline's
+     * set-up and not the load. A release that comes first skips the read. */
+    int           hold;
+    int           hold_shm; /* the default held it: the index is staged in shm */
+    int           go;
+} preread_t;
+
+/* ---- Reads held two bits a base (read_pack.h) ------------------------------
+ * The reader packs every read of only uppercase A/C/G/T; step 1 unpacks a
+ * slice's packed reads into aux->seq_unpack_arena before anything reads their
+ * bases, and frees that arena once the cohort's records are built. So a batch
+ * waiting for step 1, and one being written, hold a quarter of a byte a base
+ * for those reads instead of a byte.
+ *
+ * The unpack runs on the step-1 pool in two passes over groups of reads: count
+ * each group's bytes, prefix-sum the groups (serial, one entry per group), then
+ * unpack each group into its own range of one buffer. */
+enum { SEQ_UNPACK_GROUP = 256 };
+
+typedef struct {
+    bseq1_t *seqs;
+    int      n;
+    int64_t *off;     /* per group: bytes, then (after the prefix sum) offset */
+    char    *buf;
+} seq_unpack_ctx_t;
+
+static void seq_unpack_count(void *data, int g0, int ng, int /*tid*/)
+{
+    seq_unpack_ctx_t *c = (seq_unpack_ctx_t *) data;
+    for (int g = g0; g < g0 + ng; ++g) {
+        const int e = (g + 1) * SEQ_UNPACK_GROUP < c->n ? (g + 1) * SEQ_UNPACK_GROUP : c->n;
+        int64_t bytes = 0;
+        for (int i = g * SEQ_UNPACK_GROUP; i < e; ++i)
+            if (c->seqs[i].seq_packed == BSEQ_SEQ_PACKED) bytes += (int64_t) c->seqs[i].l_seq + 1;
+        c->off[g] = bytes;
+    }
+}
+
+static void seq_unpack_fill(void *data, int g0, int ng, int /*tid*/)
+{
+    seq_unpack_ctx_t *c = (seq_unpack_ctx_t *) data;
+    for (int g = g0; g < g0 + ng; ++g) {
+        const int e = (g + 1) * SEQ_UNPACK_GROUP < c->n ? (g + 1) * SEQ_UNPACK_GROUP : c->n;
+        char *dst = c->buf + c->off[g];
+        for (int i = g * SEQ_UNPACK_GROUP; i < e; ++i) {
+            bseq1_t *s = &c->seqs[i];
+            if (s->seq_packed != BSEQ_SEQ_PACKED) continue;
+            read_unpack_acgt((const uint8_t *) s->seq, (size_t) s->l_seq, dst);
+            s->seq = dst;
+            s->seq_packed = BSEQ_SEQ_UNPACKED;
+            dst += (size_t) s->l_seq + 1;
+        }
+    }
+}
+
+/* n_threads: the step-1 pool's size (worker_t.nthreads), so these passes reuse
+ * the pool kt_for runs mem_process_seqs on rather than resizing it. */
+static void seq_unpack_slice(ktp_aux_t *aux, bseq1_t *seqs, int n, int n_threads)
+{
+    if (!aux->pack_reads || aux->legacy_reader || n <= 0) return;
+    const int ng = (n + SEQ_UNPACK_GROUP - 1) / SEQ_UNPACK_GROUP;
+    seq_unpack_ctx_t c = { seqs, n, NULL, NULL };
+    c.off = (int64_t *) malloc((size_t) ng * sizeof(int64_t));
+    if (c.off == NULL) err_fatal(__func__, "failed to allocate %d unpack offsets", ng);
+    kt_for_nt_b(seq_unpack_count, &c, ng, n_threads, 8);
+    int64_t total = 0;
+    for (int g = 0; g < ng; ++g) {
+        const int64_t b = c.off[g];
+        c.off[g] = total;
+        total += b;
+    }
+    if (total > 0) {
+        if (aux->seq_unpack_arena == NULL) aux->seq_unpack_arena = read_arena_create();
+        c.buf = (char *) read_arena_alloc(aux->seq_unpack_arena, (size_t) total);
+        kt_for_nt_b(seq_unpack_fill, &c, ng, n_threads, 8);
+    }
+    free(c.off);
+}
+
+/* Free the cohort's unpacked bases once its records are built. A read marked
+ * BSEQ_SEQ_UNPACKED keeps a dangling seq from here on; nothing reads it (the
+ * write step reads only sam/bams, see its read_arena_destroy). Not walked to
+ * NULL the pointers: that would be one more pass over the cohort, and a pool
+ * pass here would also replace mem_process_seqs' as the one --profile's
+ * balance stats describe. */
+static void seq_unpack_release(ktp_aux_t *aux)
+{
+    read_arena_destroy(aux->seq_unpack_arena);
+    aux->seq_unpack_arena = NULL;
+}
+
+/* BWA3_READS_2BIT: 1 packs, 0 holds every read as ASCII; unset or empty takes
+ * the default, 0 on every architecture. Packing lowers peak RSS by 0.04-0.21
+ * GB but costs CPU: 0.1-1.2% on x86, and 0.1-0.2% on Graviton 4 (arm64), where
+ * it saved 0.3-0.7% of peak RSS. Any other value is reported and the default
+ * kept, so a typo cannot silently pick a path. */
+#define MEM_READS_2BIT_DEFAULT 0
+static int mem_reads_2bit_enabled(void)
+{
+    const char *e = getenv("BWA3_READS_2BIT");
+    const int pin = bwa3_env_pin01_parse(e);
+    if (pin >= 0) return pin;
+    if (pin == -2) fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_READS_2BIT=%s (expected 0 or 1)\n", e);
+    return MEM_READS_2BIT_DEFAULT;
+}
+
+/* The pipeline's read step (step 0): read the next slice, or the next whole
+ * cohort, into a new item. With pr (the first-slice prefetch, on its thread,
+ * with pr->diag installed), a held-back input error abandons the read (NULL)
+ * and the read-memo pre-pass is left to preread_take (pr->memo). Its stderr
+ * lines go through bseq_diag_printf, which prints them at once on the
+ * pipeline's threads. */
+static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
+{
     {
         ktp_data_t *ret = (ktp_data_t *) calloc(1, sizeof(ktp_data_t));
         xassert(ret != NULL, "out of memory: ret");
@@ -904,7 +1232,13 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         ret->read_arena = aux->cohort_arena;
         ret->seqs = aux->legacy_reader
             ? bseq_read_orig(slice_target, &ret->n_seqs, aux->ks, aux->ks2, &sz, &ret->read_arena)
-            : bseq_read_fast(slice_target, &ret->n_seqs, aux->frks, aux->frks2, &sz, &ret->read_arena, aux->copy_comment);
+            : bseq_read_fast_ex(slice_target, &ret->n_seqs, aux->frks, aux->frks2, &sz, &ret->read_arena, aux->copy_comment,
+                                aux->pack_reads);
+        if (pr != NULL && pr->diag.fatal) {
+            /* A malformed record, held back: preread_take raises it. */
+            free(ret);
+            return NULL;
+        }
         aux->cohort_arena = ret->read_arena;
 
         /* A short read means the input ran out, which ends the cohort early. */
@@ -916,7 +1250,19 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * only step 0 touches it: step 0 and step 1 run concurrently on different
          * items, and cohort_n belongs to step 1. Captured before the bookkeeping
          * below resets it. */
-        const int mid_cohort = (aux->cohort_slice > 0);
+        /* Single-end input: a slice of the ramp is a batch of its own. Nothing
+         * about a single-end read depends on which reads share its batch (there
+         * is no insert-size estimate to make from the whole cohort), so a slice
+         * need not wait for the rest: it goes through the process and write
+         * steps as a complete batch, on the path every later batch takes
+         * (mem_process_seqs, which for single-end builds and writes each work
+         * item's records as it is aligned). Held back as part of a cohort, its
+         * regions stayed in memory until the cohort's last slice had been
+         * aligned, which made the first cohort the run's memory peak. The ramp
+         * itself is unchanged: the same slices are read at the same sizes, and
+         * the reads reach the output in the same order. */
+        const int standalone = !(aux->opt->flag & MEM_F_PE);
+        const int mid_cohort = (aux->cohort_slice > 0) && !standalone;
         /* The input ran out during (or before) this read. Not set when the
          * input ends exactly where a read is satisfied: that read is full, and
          * EOF only shows on the next, empty read. For an unsliced cohort that
@@ -924,14 +1270,21 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * --bam=0, not streamed); a sliced cohort is flushed by an empty item,
          * which is marked. */
         ret->input_ended = (sz < slice_target) || (ret->seqs == NULL) || (ret->n_seqs == 0);
-        ret->cohort_complete = ret->input_ended || (aux->cohort_bases >= aux->task_size);
-        if (ret->cohort_complete) {
+        const int ramp_done = ret->input_ended || (aux->cohort_bases >= aux->task_size);
+        ret->cohort_complete = ramp_done || standalone;
+        if (ramp_done) {
             aux->cohort_bases = 0;
             aux->cohort_slice = 0;
             aux->ramp_prev_target = 0;
             aux->cohort_index++;
             /* This item carries the cohort's arena to the write stage, which
              * destroys it. Drop our reference so the NEXT cohort starts fresh. */
+            aux->cohort_arena = NULL;
+        } else if (standalone) {
+            /* A single-end slice: the ramp goes on (cohort_bases, cohort_slice
+             * and ramp_prev_target carry to the next read), but this item is a
+             * whole batch and owns its arena, which its write step destroys. */
+            aux->cohort_slice++;
             aux->cohort_arena = NULL;
         } else {
             aux->cohort_slice++;
@@ -968,12 +1321,12 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * at the first whole-record boundary at or past the request, so delivered
          * and requested differ). */
         if (slice_target != aux->task_size)
-            fprintf(stderr, "[0000] read_chunk: %lld, slice: %lld, work_chunk_size: %lld, nseq: %d%s\n",
+            bseq_diag_printf("[0000] read_chunk: %lld, slice: %lld, work_chunk_size: %lld, nseq: %d%s\n",
                     (long long)aux->task_size, (long long)slice_target,
                     (long long)sz, ret->n_seqs,
                     ret->cohort_complete ? "" : " (cohort slice)");
         else
-            fprintf(stderr, "[0000] read_chunk: %lld, work_chunk_size: %lld, nseq: %d%s\n",
+            bseq_diag_printf("[0000] read_chunk: %lld, work_chunk_size: %lld, nseq: %d%s\n",
                     (long long)aux->task_size, (long long)sz, ret->n_seqs,
                     ret->cohort_complete ? "" : " (cohort slice)");
 
@@ -989,7 +1342,9 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
             free(ret);
             return 0;
         }
-        if (!aux->copy_comment){
+        /* The fast reader was told copy_comment and left every comment NULL
+         * without it, so only the legacy reader's comments need this pass. */
+        if (!aux->copy_comment && aux->legacy_reader){
             for (int i = 0; i < ret->n_seqs; ++i){
                 free(ret->seqs[i].comment);
                 ret->seqs[i].comment = 0;
@@ -1035,6 +1390,23 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                 char from_lo = is_r2 ? 'g' : 'c';
                 char to   = is_r2 ? 'A' : 'T';
                 int l = s->l_seq;
+                if (s->seq_packed == BSEQ_SEQ_PACKED) {
+                    /* A packed read (read_pack.h) holds only uppercase
+                     * A/C/G/T, so the ASCII path below would change no
+                     * control byte and touch no lowercase base: it would copy
+                     * the bases to meth_orig_seq and replace `from` by `to`.
+                     * Do exactly that on the packed form -- unpacking gives
+                     * the same ASCII copy, and the projected read is still
+                     * all A/C/G/T, so it stays packed and unpacks in step 1
+                     * to the bytes the ASCII projection writes. */
+                    read_arena_t *orig_arena = ret->read_arena ? ret->read_arena : aux->cohort_arena;
+                    xassert(orig_arena != NULL, "--meth: no read arena for meth_orig_seq");
+                    s->meth_orig_seq = (char *)read_arena_alloc(orig_arena, (size_t)l + 1);
+                    read_unpack_acgt((const uint8_t *)s->seq, (size_t)l, s->meth_orig_seq);
+                    s->meth_base_ot = is_r2 ? 0 : 1;
+                    read_pack_replace((uint8_t *)s->seq, (size_t)l, is_r2 ? 2u : 1u, is_r2 ? 0u : 3u);
+                    continue;
+                }
                 /* The fast FASTQ reader keeps a sequence line's full parsed
                  * length even when it holds a control byte (0, TAB, CR, ...).
                  * Everything below treats s->seq as l_seq ASCII bases, and such
@@ -1075,12 +1447,27 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                 }
             }
         }
+        /* -v 4 only, like cohort_reserve: lets a test tell that the reader
+         * packed reads (and kept others as ASCII), which output never shows. */
+        if (bwa_verbose >= 4 && aux->pack_reads && !aux->legacy_reader) {
+            int n_packed = 0;
+            for (int i = 0; i < ret->n_seqs; ++i) n_packed += ret->seqs[i].seq_packed == BSEQ_SEQ_PACKED;
+            bseq_diag_printf("[0000] reads_2bit: %d of %d reads packed\n", n_packed, ret->n_seqs);
+        }
         {
-            int64_t size = 0;
-            for (int i = 0; i < ret->n_seqs; ++i) size += ret->seqs[i].l_seq;
+            /* The fast reader's sz is this sum already (it adds each record's
+             * l_seq as it stores it, and nothing above changes l_seq), so only
+             * the legacy reader's batch is walked for it. */
+            int64_t size = sz;
+            if (aux->legacy_reader) {
+                size = 0;
+                for (int i = 0; i < ret->n_seqs; ++i) size += ret->seqs[i].l_seq;
+            }
 
-            fprintf(stderr, "\t[0000][ M::%s] read %d sequences (%ld bp)...\n",
-                    __func__, ret->n_seqs, (long)size);
+            /* Named for kt_pipeline, as before the read step became its own
+             * function, so the line reads the same. */
+            bseq_diag_printf("\t[0000][ M::%s] read %d sequences (%ld bp)...\n",
+                             "kt_pipeline", ret->n_seqs, (long)size);
         }
 
         /* [dedup-reads] Run the read-memo pre-pass here, on the read step, for an
@@ -1103,19 +1490,337 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * (flag, meth_mode: fixed for the run). */
         if (ret->cohort_complete && !mid_cohort && !(aux->opt->flag & MEM_F_SMARTPE)
             && mem_read_memo_prepass_eligible(aux->opt, ret->n_seqs)) {
-            ret->memo.r = read_memo_prepass(aux->opt, ret->seqs, ret->n_seqs, &ret->memo.st);
-            ret->has_memo = 1;
-            /* read_wall was sampled above; extend it over the pre-pass, which
-             * is now part of the read step's serial time. */
-            if (sp_enabled()) ret->prof.read_wall = sp_wall() - sp_r0;
+            if (pr != NULL) {
+                pr->memo = 1;
+            } else {
+                ret->memo.r = read_memo_prepass(aux->opt, ret->seqs, ret->n_seqs, &ret->memo.st);
+                ret->has_memo = 1;
+                /* read_wall was sampled above; extend it over the pre-pass, which
+                 * is now part of the read step's serial time. */
+                if (sp_enabled()) ret->prof.read_wall = sp_wall() - sp_r0;
+            }
         }
 
         return ret;
     } // Step 0
+}
+
+static preread_t g_preread;
+/* Outside g_preread, which is cleared with memset. */
+static pthread_mutex_t g_preread_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_preread_cv = PTHREAD_COND_INITIALIZER;
+
+static void *preread_main(void *arg)
+{
+    preread_t *pr = (preread_t *) arg;
+    /* Publish the open before starting the BGZF decode workers: their set-up
+     * queries the input's metadata (fstat), which can stall on a network
+     * mount, and main_mem waits for the open (preread_wait_open) before it
+     * opens -o, whose error must not wait for that. The -v 4 workers line
+     * waits for `workers` instead (preread_wait_workers). */
+    mem_open_inputs_raw(pr->in);
+    pthread_mutex_lock(&g_preread_mu);
+    pr->opened = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+    mem_start_bgzf_workers(pr->in);
+    pthread_mutex_lock(&g_preread_mu);
+    pr->workers = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+    int read_now = (pr->in->err == MEM_IN_OK);
+    if (read_now && pr->hold) {
+        pthread_mutex_lock(&g_preread_mu);
+        while (!pr->go && !pr->release) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
+        read_now = pr->go;
+        pthread_mutex_unlock(&g_preread_mu);
+    }
+    if (read_now) {
+        bseq_diag_install(&pr->diag);
+        pr->ret = kt_read_step(pr->in->aux, pr);
+        bseq_diag_install(NULL);
+        pr->pending = 1;
+    }
+    pthread_mutex_lock(&g_preread_mu);
+    pr->done = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    while (pr->adopt_fn == NULL && !pr->release) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
+    void *(*fn)(void *) = pr->adopt_fn;
+    void *fn_arg = pr->adopt_arg;
+    pthread_mutex_unlock(&g_preread_mu);
+    return fn != NULL ? fn(fn_arg) : NULL;
+}
+
+/* Whether the first-slice read waits for the index load to finish.
+ *
+ * The load's parallel phases run one worker per chunk (index_load_threads, 8
+ * by default) and each phase ends with its slowest worker. On an x86-64 host
+ * a ninth busy thread during the first phase leaves one worker sharing a
+ * core (an SMT sibling) long after the 15-20 ms read is over, so that phase
+ * ends 25-100 ms later, more than the read saves. There the thread opens the
+ * inputs during the load and reads once the load is over, while main_mem
+ * sets the pipeline up (which takes about as long as the read). Elsewhere,
+ * and on an x86-64 host whose load is capped below 8 workers (AMD Zen 3: 4),
+ * the read runs during the load: the extra thread costs the load nothing
+ * there, and holding a slow first read (BGZF) back would only delay it.
+ * The rule keys on the host's cap (index_load_threads_host_cap), not on the
+ * workers a run's -t or BWA3_LOAD_THREADS leaves the load: it was measured at
+ * -t 16, where the two agree. On every host the read is also held when the
+ * index is staged in shared memory (`bwa-mem3 shm`, which load_index then
+ * attaches): the attach takes next to no time, so a read "during the load"
+ * overlaps nothing and only competes with the pipeline's threads as they
+ * start (AMD Zen 3, hg38 paired gzip, -t 64: +2.5% wall against the build
+ * without the read-ahead when read during the load, -0.6% when held). That
+ * was measured on Zen 3 only; it applies on every CPU because the attach is
+ * near-instant everywhere, so there is no load for the read to overlap.
+ * BWA_MEM3_PREREAD_HOLD=0|1 overrides the default; any other non-empty value
+ * is reported on stderr and the default kept. The slice is the same either
+ * way. preread_hold_resolve is the pure rule (declared in fastmap.h for its
+ * unit test); preread_hold_default applies it to this build, host and index
+ * and reports a bad value. */
+int preread_hold_resolve(int is_x86_64, int load_cap, int shm_staged, const char *env, int *bad,
+                         int *shm_reason)
+{
+    const int dflt = shm_staged || (is_x86_64 && load_cap >= 8);
+    const int pin = bwa3_env_pin01_parse(env);
+    if (bad != NULL) *bad = (pin == -2);
+    /* The default decides, and the staged index alone makes it hold (the
+     * x86-64 cap may agree). */
+    if (shm_reason != NULL) *shm_reason = pin < 0 && shm_staged;
+    return pin >= 0 ? pin : dflt;
+}
+
+static int preread_hold_default(const char *idx_prefix, int *hold_shm)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    const int is_x86_64 = 1;
+#else
+    const int is_x86_64 = 0;
+#endif
+    /* The host's load cap is looked up only where it decides the default.
+     * main_mem calls this on its own thread before the prefetch thread starts,
+     * so the warning is printed once, before the index load. */
+    const int load_cap = is_x86_64 ? index_load_threads_host_cap() : 0;
+    /* load_index attaches a staged index only once the prefetch thread runs,
+     * so ask the shm registry now whether the index's stage is complete
+     * (bwa_shm_test_complete, the check `bwa-mem3 shm` makes for an index
+     * already staged: a registry entry for its basename whose segment header
+     * is complete; it maps only the header and the seed jump table's tag, and
+     * for a 1 GB stage attaches and detaches its segment, touching no page). A
+     * stage still in progress, interrupted or unusable does not count, as the
+     * attach would not take it. A complete stage the attach still declines (a
+     * seed-only `shm --meth` stage for a run that needs the packed reference,
+     * say) loads from disk with the read held, as BWA_MEM3_PREREAD_HOLD=1
+     * would. */
+    const int shm_staged = bwa_shm_test_complete(idx_prefix) == 1;
+    const char *e = getenv("BWA_MEM3_PREREAD_HOLD");
+    int bad = 0;
+    const int hold = preread_hold_resolve(is_x86_64, load_cap, shm_staged, e, &bad, hold_shm);
+    /* A bad value keeps the default, which is then `hold`. */
+    if (bad)
+        fprintf(stderr, "WARNING: BWA_MEM3_PREREAD_HOLD='%s' is not 0 or 1; ignoring it and using %d\n",
+                e, hold);
+    return hold;
+}
+
+/* The index load is over: a held first-slice read starts now. */
+static void preread_go(void)
+{
+    if (!g_preread.started) return;
+    pthread_mutex_lock(&g_preread_mu);
+    g_preread.go = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+}
+
+/* Wait until the prefetch thread has opened the inputs (in->err is final). An
+ * input that blocks on open (a FIFO with no writer yet) blocks here, where the
+ * open used to run. */
+static void preread_wait_open(void)
+{
+    pthread_mutex_lock(&g_preread_mu);
+    while (!g_preread.opened) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
+    pthread_mutex_unlock(&g_preread_mu);
+}
+
+/* Wait until the prefetch thread has started the BGZF decode workers (or
+ * found none to start), so in->bgzf_started is final. No-op without it. */
+static void preread_wait_workers(void)
+{
+    if (!g_preread.started) return;
+    pthread_mutex_lock(&g_preread_mu);
+    while (!g_preread.workers) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
+    pthread_mutex_unlock(&g_preread_mu);
+}
+
+/* Join `tid`, or report the failure as `[who] pthread_join failed` and _exit:
+ * a failed join can leave the thread running, and exit() would run atexit
+ * handlers and static destructors against it (see pread_chunk_fail). Shared
+ * by process() for the pipeline's workers and by preread_join. */
+static void join_or_die(pthread_t tid, const char *who)
+{
+    const int join_ret = pthread_join(tid, NULL);
+    if (join_ret != 0) {
+        fprintf(stderr, "[%s] pthread_join failed: %s\n", who, strerror(join_ret));
+        fflush(stderr);
+        _exit(EXIT_FAILURE);
+    }
+}
+
+/* Release and join the prefetch thread; no-op when it is not running (or the
+ * pipeline adopted it, preread_adopt). */
+static void preread_join(void)
+{
+    if (!g_preread.started) return;
+    pthread_mutex_lock(&g_preread_mu);
+    g_preread.release = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+    join_or_die(g_preread.tid, __func__);
+    g_preread.started = 0;
+}
+
+/* Hand the prefetch thread to the pipeline as worker 0: once its read is over
+ * it runs fn(arg), and the caller joins *tid like a worker it created. Returns
+ * 0 (and changes nothing) when no prefetch thread is running. Worker 0 is the
+ * pipeline's first reader (ktp_worker), so the first step-0 call, which takes
+ * the slice (kt_pipeline), runs on the thread that read it. */
+static int preread_adopt(void *(*fn)(void *), void *arg, pthread_t *tid)
+{
+    if (!g_preread.started) return 0;
+    *tid = g_preread.tid;
+    pthread_mutex_lock(&g_preread_mu);
+    /* Clear `started` before the thread can wake: as worker 0 it reaches the
+     * first step-0 call (kt_pipeline), which would otherwise see it set and
+     * join itself (EDEADLK). The pipeline joins it now. */
+    g_preread.started = 0;
+    g_preread.adopt_fn = fn;
+    g_preread.adopt_arg = arg;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+    return 1;
+}
+
+/* The pipeline's first read step: print what the read held back (and exit
+ * there on a malformed record, as the read itself would have), run the
+ * read-memo pre-pass if it is due, and hand over the item. */
+static ktp_data_t *preread_take(ktp_aux_t *aux)
+{
+    /* -v 4 only, like cohort_reserve: lets a test tell that the read-ahead
+     * ran, which the output and the default stderr never show, and whether
+     * the read waited for the index load (preread_hold_default), and whether
+     * the default held it because the index is staged in shared memory. */
+    if (bwa_verbose >= 4)
+        fprintf(stderr, "[0000] first slice read %s the index load%s\n",
+                g_preread.hold ? "after" : "during",
+                g_preread.hold_shm ? " (held: index staged in shared memory)" : "");
+    bseq_diag_replay(&g_preread.diag);
+    ktp_data_t *ret = g_preread.ret;
+    if (g_preread.memo) {
+        ret->memo.r = read_memo_prepass(aux->opt, ret->seqs, ret->n_seqs, &ret->memo.st);
+        ret->has_memo = 1;
+    }
+    bseq_diag_free(&g_preread.diag);
+    memset(&g_preread, 0, sizeof(g_preread));
+    return ret;
+}
+
+/* Drop the prefetch on an early error return in main_mem: join the thread
+ * and free the item it read, which will never reach the pipeline. A partial
+ * slice leaves its arena with the cohort (aux->cohort_arena); a
+ * cohort-completing one carries it. Give both the open and read one shared
+ * monotonic deadline: even a regular file's read or metadata can stall on a
+ * network mount, so cleanup never probes the filesystem or waits indefinitely.
+ * On timeout the helper still uses the readers, aux and opt, so exit with the
+ * status the caller would return (1). The caller has printed its error, and nothing was
+ * written to the output. _exit, not exit(): exit() would run atexit
+ * handlers and static destructors against the live thread (see
+ * pread_chunk_fail). */
+static void preread_discard(void)
+{
+    if (g_preread.started) {
+        struct timespec deadline;
+        const int clock_ok = clock_gettime(CLOCK_MONOTONIC, &deadline) == 0;
+        if (clock_ok) ++deadline.tv_sec;
+        pthread_mutex_lock(&g_preread_mu);
+        if (g_preread.hold && !g_preread.go) {
+            /* A held helper skips its read even if its open has not ended yet. */
+            g_preread.release = 1;
+            pthread_cond_broadcast(&g_preread_cv);
+        }
+        while (!g_preread.done && clock_ok) {
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec > deadline.tv_sec ||
+                (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) break;
+            /* Error-path only. Relative sleeps avoid platform-specific condvar
+             * clocks (Darwin lacks pthread_condattr_setclock) and wall-clock
+             * jumps. Broadcasts cannot reset the single absolute deadline. */
+            const struct timespec pause = {0, 1000000};
+            pthread_mutex_unlock(&g_preread_mu);
+            const int wait_ret = nanosleep(&pause, NULL);
+            const int wait_errno = errno;
+            pthread_mutex_lock(&g_preread_mu);
+            if (wait_ret != 0 && wait_errno != EINTR) break;
+        }
+        const int done = g_preread.done;
+        pthread_mutex_unlock(&g_preread_mu);
+        if (!done) {
+            fflush(stdout);
+            fflush(stderr);
+            _exit(EXIT_FAILURE);
+        }
+        preread_join();
+    }
+    ktp_data_t *d = g_preread.pending ? g_preread.ret : NULL;
+    /* -v 4 only: lets a test tell that the slice was dropped here, by the
+     * teardown that frees it, and not left to an _exit. */
+    if (d != NULL && bwa_verbose >= 4) fprintf(stderr, "[0000] first slice dropped after its read\n");
+    if (d != NULL) {
+        ktp_aux_t *aux = g_preread.in->aux;
+        for (int i = 0; i < d->n_seqs; ++i) release_read_record(&d->seqs[i]);
+        read_arena_destroy(d->read_arena);
+        read_arena_destroy(aux->cohort_arena);
+        aux->cohort_arena = NULL;
+        free(d->seqs);
+        free(d);
+    }
+    bseq_diag_free(&g_preread.diag);
+    memset(&g_preread, 0, sizeof(g_preread));
+}
+
+ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w)
+{
+    ktp_aux_t *aux = (ktp_aux_t*) shared;
+    ktp_data_t *ret = (ktp_data_t*) data;
+
+    if (step == 0) {
+        /* The first step-0 call takes the first-slice prefetch's item, so
+         * nothing before the pipeline's first read waits for input. process()
+         * adopts a running prefetch thread as worker 0 (preread_adopt, which
+         * clears `started` before creating any other worker), and worker 0
+         * takes step 0 first, so that call runs on the prefetch thread itself,
+         * after preread_main set `done`: there is nothing to join or wait for.
+         * Later step-0 calls come after it in pipeline order. */
+        xassert(!g_preread.started, "kt_pipeline: the first-slice prefetch thread was not adopted");
+        return g_preread.pending ? preread_take(aux) : kt_read_step(aux, NULL);
+    }
     else if (step == 1)  /* Step 2: Main processing-engine */
     {
         static int task = 0;
         ret->seq = aux->items_processed++;   /* step 1 runs items in pipeline order */
+        /* --profile: the process step's wall and CPU start here, so they
+         * include the unpack below (its two pool passes add to proc_cpu); the
+         * balance stats are the last pool pass's, mem_process_seqs'. */
+        double sp_p0 = 0.0;
+        if (sp_enabled()) {
+            sp_chunk_init(&g_ktfor);          /* reset balance + encode accumulator */
+            g_ktfor.encode = 0.0;             /* accumulate (sp_chunk_init left it NaN) */
+            sp_p0 = sp_wall();
+        }
+        /* Before anything reads this slice's bases (the smart-pair split, the
+         * cohort accumulator and mem_process_seqs all copy or read seq): give
+         * every packed read its ASCII bytes back. */
+        seq_unpack_slice(aux, ret->seqs, ret->n_seqs, w.nthreads);
         stream_ctx_t stream_ctx;
         /* regs must hold the whole COHORT, not just the reads this item carries.
          * A sliced cohort aligns each slice as it arrives and keeps the results
@@ -1197,13 +1902,6 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         }
 
         fprintf(stderr, "[0000] Calling mem_process_seqs.., task: %d\n", task++);
-
-        double sp_p0 = 0.0;
-        if (sp_enabled()) {
-            sp_chunk_init(&g_ktfor);          /* reset balance + encode accumulator */
-            g_ktfor.encode = 0.0;             /* accumulate (sp_chunk_init left it NaN) */
-            sp_p0 = sp_wall();
-        }
 
         uint64_t tim = __rdtsc();
         if (opt->flag & MEM_F_SMARTPE)
@@ -1298,11 +1996,13 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                  *
                  * Deliberately NOT projected on the cohort's first slice, even
                  * though that is where the reallocs would be saved. On the first
-                 * slice "more is coming" is not yet known: a file that ends
-                 * exactly at the slice boundary returns sz == slice_target with
-                 * seqs != NULL, which fails every cohort_complete test, so the
-                 * slice looks mid-cohort and EOF only surfaces on the next read
-                 * as the empty flush item (see the memcpy guard below). Projecting
+                 * slice "more is coming" is not yet known: a paired-end file
+                 * that ends exactly at the slice boundary returns sz ==
+                 * slice_target with seqs != NULL, which fails every
+                 * cohort_complete test, so the slice looks mid-cohort and EOF
+                 * only surfaces on the next read as the empty flush item (see
+                 * the memcpy guard below). A single-end slice is a batch of its
+                 * own (cohort_complete), so it never accumulates here. Projecting
                  * there would reserve a whole task_size -- ~330 MB for what turns
                  * out to be one ~16 Mbase slice, strictly worse than the doubling
                  * this replaces. Waiting for cohort_n > 0 makes a second slice the
@@ -1411,6 +2111,9 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
             ret->n_seqs = aux->cohort_n;
             aux->cohort_seqs = NULL; aux->cohort_n = 0; aux->cohort_cap = 0;
         }
+        /* The cohort is complete and every record is built: its unpacked
+         * bases are dead (the write step reads only sam/bams). */
+        seq_unpack_release(aux);
         tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
 
         /* Release step 0's pre-pass now that mem_process_seqs has finished with
@@ -1556,6 +2259,32 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
     return 0;
 }
 
+/* How many items the read step may run ahead of the process step: 1, the item
+ * that is read while the one before it is aligned, or 2, a second item read
+ * behind that one, which keeps one more batch of reads in memory.
+ *
+ * The default is 1 for paired-end input and 2 for single-end. A paired-end
+ * batch takes several times longer to align than to read, so the second
+ * batch of read-ahead never shortens a run and only holds memory. A
+ * single-end batch aligns in about the time it takes to read one from
+ * compressed input, and there the second batch absorbs the reader's
+ * variation: without it single-end wall time rose 1.3% on Graviton 4.
+ *
+ * BWA_MEM3_READ_AHEAD=1|2 overrides the default for either (digits only,
+ * bwa3_env_int_strict, so "01" is 1); any other non-empty value is reported
+ * on stderr and the default kept. Output is the same either way:
+ * the same reads go through the same steps in the same order; only when a
+ * read starts changes. */
+static int ktp_read_ahead(int paired)
+{
+    const int dflt = paired ? 1 : 2;
+    const char *e = getenv("BWA_MEM3_READ_AHEAD");
+    bool bad = false;
+    const int v = (int)bwa3_env_int_strict(e, 1, 2, dflt, &bad);
+    if (bad) fprintf(stderr, "WARNING: BWA_MEM3_READ_AHEAD='%s' is not 1 or 2; ignoring it and using %d\n", e, dflt);
+    return v;
+}
+
 static void *ktp_worker(void *data)
 {
     ktp_worker_t *w = (ktp_worker_t*) data;
@@ -1574,8 +2303,31 @@ static void *ktp_worker(void *data)
                 if (p->workers[i].step <= w->step && p->workers[i].index < w->index)
                     break;
             }
+            /* Read-ahead bound (ktp_read_ahead): with three workers, one item
+             * can be in the process step, a second read and waiting for it,
+             * and a third being read behind that, so three batches of reads
+             * are resident. At read_ahead 1 (the paired-end default) the next
+             * read does not start
+             * while an item that has been read is still waiting for the
+             * process step. That item starts as soon as the step is free,
+             * and the read then overlaps its compute as before; only the
+             * second batch of read-ahead goes. The waiting item has the
+             * smaller index, so it never waits on this worker. */
+            if (i == p->n_workers && w->step == 0 && p->read_ahead < 2) {
+                for (i = 0; i < p->n_workers; ++i) {
+                    if (w == &p->workers[i]) continue;
+                    if (p->workers[i].step == 1 && !p->workers[i].running)
+                        break;
+                }
+            }
             if (i == p->n_workers) break; // no workers with smaller indices are doing w->step or the previous steps
             pthread_ret = pthread_cond_wait(&p->cv, &p->mutex);
+            assert(pthread_ret == 0);
+        }
+        w->running = 1;
+        /* A worker holding back its read waits for exactly this. */
+        if (w->step == 1 && p->read_ahead < 2) {
+            pthread_ret = pthread_cond_broadcast(&p->cv);
             assert(pthread_ret == 0);
         }
         pthread_ret = pthread_mutex_unlock(&p->mutex);
@@ -1588,6 +2340,7 @@ static void *ktp_worker(void *data)
         // update step and let other workers know
         pthread_ret = pthread_mutex_lock(&p->mutex);
         assert(pthread_ret == 0);
+        w->running = 0;
         w->step = w->step == p->n_steps - 1 || w->data? (w->step + 1) % p->n_steps : p->n_steps;
 
         if (w->step == 0) w->index = p->index++;
@@ -1718,6 +2471,13 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
     // w.memSize = nreads;
 
     aux_.n_workers = p_nt;
+    /* The inputs are open by now (the read-ahead thread or main_mem opened
+     * them), so MEM_F_PE says whether the input is paired. */
+    aux_.read_ahead = ktp_read_ahead((opt->flag & MEM_F_PE) != 0);
+    /* -v 4 only, like cohort_reserve: lets a test tell which read-ahead bound
+     * is in effect, which the output and the default stderr never show. */
+    if (bwa_verbose >= 4)
+        fprintf(stderr, "[0000] read_ahead: %d\n", aux_.read_ahead);
     aux_.n_steps = n_steps;
     aux_.shared = aux;
     aux_.index = 0;
@@ -1732,7 +2492,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
 
     for (int i = 0; i < p_nt; ++i) {
         ktp_worker_t *wr = &aux_.workers[i];
-        wr->step = 0; wr->pl = &aux_; wr->data = 0;
+        wr->step = 0; wr->pl = &aux_; wr->data = 0; wr->running = 0;
         wr->index = aux_.index++;
         wr->i = i;
         wr->opt = opt;
@@ -1746,6 +2506,9 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
      * _exit, not err_fatal's exit(): exit() would run atexit handlers and
      * static destructors against live threads (see pread_chunk_fail). */
     for (int i = 0; i < p_nt; ++i) {
+        /* Worker 0 runs on the first-slice prefetch thread when there is one
+         * (preread_adopt), so the slice's memory stays with a live thread. */
+        if (i == 0 && preread_adopt(ktp_worker, (void*) &aux_.workers[0], &ptid[0])) continue;
         pthread_ret = pthread_create(&ptid[i], 0, ktp_worker, (void*) &aux_.workers[i]);
         if (pthread_ret != 0) {
             fprintf(stderr, "[%s] pthread_create failed: %s\n", __func__, strerror(pthread_ret));
@@ -1754,14 +2517,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
         }
     }
 
-    for (int i = 0; i < p_nt; ++i) {
-        pthread_ret = pthread_join(ptid[i], 0);
-        if (pthread_ret != 0) {
-            fprintf(stderr, "[%s] pthread_join failed: %s\n", __func__, strerror(pthread_ret));
-            fflush(stderr);
-            _exit(EXIT_FAILURE);
-        }
-    }
+    for (int i = 0; i < p_nt; ++i) join_or_die(ptid[i], __func__);
 
     /* Every worker has been joined and the handles are valid, so a destroy
      * failure (EBUSY, EINVAL) can only be a program bug: assert, not an error. */
@@ -2241,14 +2997,19 @@ static void meth_orig_ref_free_handles(ktp_aux_t *aux)
 }
 
 /* Close the SE (and, if opened, PE) input readers that main_mem set up, so an
- * early error return taken *after* the readers are open does not leak them.
+ * early error return taken *after* the readers are open does not leak them --
+ * or exit: see below.
  * Mirrors the normal end-of-function teardown exactly; safe with the
  * zero-initialized handles (ko/ko2/fp/fp2 = 0, aux memset to 0), and the PE
  * branch is guarded on the PE reader actually existing. This runs on the
- * main thread during setup, before any worker threads spawn. */
-static void mem_close_input_readers(ktp_aux_t &aux, gzFile fp, gzFile fp2,
+ * main thread during setup, before any worker threads spawn. It first drops
+ * the first-slice prefetch (preread_discard), which does not return -- it
+ * _exits with status 1 -- if the prefetch is still reading, so callers run it
+ * after printing their error and before freeing opt. */
+static void mem_drop_inputs_or_exit(ktp_aux_t &aux, gzFile fp, gzFile fp2,
                                     void *ko, void *ko2)
 {
+    preread_discard();
     if (aux.legacy_reader) { kseq_destroy(aux.ks); err_gzclose(fp); }
     else { fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1); }
     kclose(ko);
@@ -2257,6 +3018,20 @@ static void mem_close_input_readers(ktp_aux_t &aux, gzFile fp, gzFile fp2,
         else { fast_kseq_destroy(aux.frks2); fast_reader_close(aux.fr2); }
         kclose(ko2);
     }
+}
+
+/* An error return from main_mem after the first-slice prefetch may have
+ * started and before main_mem opens the inputs itself: drop the prefetch
+ * (which may _exit, see preread_discard), then close the inputs it opened.
+ * The drop joins the thread before in.err and in.ko are read, which it
+ * writes, so it cannot be left to mem_drop_inputs_or_exit's own (then a
+ * no-op): reading them first would race with the thread. Callers run it after
+ * printing their error and before freeing opt, which the thread reads. */
+static void mem_drop_preread_or_exit(ktp_aux_t &aux, mem_inputs_t &in)
+{
+    preread_discard();
+    if (in.err == MEM_IN_OK && in.ko != NULL)
+        mem_drop_inputs_or_exit(aux, in.fp, in.fp2, in.ko, in.ko2);
 }
 
 /* BWA3_METH_S1_TEXT: 1 (default) lets --meth seeding compare unique matches
@@ -2394,7 +3169,6 @@ int main_mem(int argc, char *argv[])
     mem_opt_t    *opt, opt0;
     gzFile        fp = 0, fp2 = 0;
     void         *ko = 0, *ko2 = 0;
-    int           fd, fd2;
     mem_pestat_t  pes[4];
     ktp_aux_t     aux;
     bool          is_o       = 0;
@@ -4069,10 +4843,11 @@ int main_mem(int argc, char *argv[])
      * inode), so leave them to the real open. Only names kopen() opens as
      * paths are checked: "-", a `<cmd`, http:// and ftp:// are left to it, and
      * under -p the second positional is ignored as before. The check opens
-     * nothing -- the real open and the reader's format sniff stay after the
-     * load, so stdin, a `<cmd` or a FIFO that is slow to start never holds the
-     * load up -- and a file that exists but cannot be opened (permissions) is
-     * still reported after the load.
+     * nothing -- the real open and the reader's format sniff run on the
+     * first-slice prefetch thread alongside the load (preread_main), or after
+     * the load without it, so stdin or a FIFO that is slow to start never holds
+     * the load up -- and a file that exists but cannot be opened (permissions)
+     * is still reported after the load.
      *
      * The messages and exit status are the ones the opens below use, so for a
      * confirmed missing path only the timing changes, and with it which
@@ -4130,6 +4905,244 @@ int main_mem(int argc, char *argv[])
         }
     }
 
+    /* BWA3_READS_2BIT is read once the options are parsed, so a bad value is
+     * reported only where it applies (--legacy-reader never packs, and a usage
+     * error stops first), and before the first-slice prefetch below, whose
+     * read step packs. */
+    if (!aux.legacy_reader) aux.pack_reads = mem_reads_2bit_enabled();
+
+    /* READS file operations: the inputs are opened by mem_open_inputs, on the
+     * first-slice prefetch thread while the index loads (preread_main), or on
+     * this thread after the load. Either way an open failure is reported after
+     * the load, where it always was; a missing path or a directory has already
+     * been reported above. */
+    mem_inputs_t in;
+    memset(&in, 0, sizeof(in));
+    in.aux = &aux;
+    in.fn1 = argv[optind + 1];
+    in.fn2 = (optind + 2 < argc) ? argv[optind + 2] : NULL;
+    /* -1 overrides both the default and an explicit decode-worker setting. */
+    if (!aux.legacy_reader && !no_mt_io)
+        in.bgzf_threads = bgzf_decode_threads(opt->n_threads,
+                                              (in.fn2 != NULL && !(opt->flag & MEM_F_PE)) ? 2 : 1);
+
+    /* The batch and cohort-slice settings. They depend only on the options, and
+     * they are fixed here, before the index load, because the first read step
+     * (preread_main) needs them. Their notices and warnings are held back
+     * (bseq_diag_printf) and printed where main_mem always printed them, after
+     * the output header. */
+    bseq_diag_t settings_notes;
+    memset(&settings_notes, 0, sizeof(settings_notes));
+    /* Freed on every return, including the early error returns below, which
+     * leave the notes unprinted as before (bseq_diag_free is idempotent). */
+    struct settings_notes_guard {
+        bseq_diag_t *d;
+        ~settings_notes_guard() { bseq_diag_free(d); }
+    } settings_notes_free = { &settings_notes };
+    bseq_diag_install(&settings_notes);
+    if (fixed_chunk_size > 0) {
+        /* -K: the user pinned the batch size (for reproducibility) — honor it
+         * exactly, never cap. */
+        aux.task_size = fixed_chunk_size;
+    } else {
+        /* Default batch size is chunk_size (~10M bases) per thread -- byte-for-byte
+         * the same formula as bwa (fastmap.c: `opt->chunk_size * opt->n_threads`)
+         * and bwa-mem2 v2.2.1 (fastmap.cpp: same), with NO cap.
+         *
+         * A cap is tempting: at very high -t a single chunk becomes enormous
+         * (10M * 192 ~= 1.9G bases), so the input is only ~3-4 chunks and the
+         * pipeline starves -- the first chunk's read and the last chunk's write
+         * overlap nothing (fill/drain). Measured on c8g.16xlarge / a
+         * 5M-read WGS slice, that costs ~1.6s of a 25.8s PROCESS() at -t 64.
+         *
+         * But capping RE-PARTITIONS THE INPUT, and the partition is not an
+         * implementation detail: mem_pestat() infers the insert-size distribution
+         * from whatever reads land in a batch (bwamem.cpp), and those percentile
+         * bounds feed pairing, mate rescue and MAPQ. Different batches => different
+         * pes => different output. Everything else in the aligner is batch-invariant
+         * (read ids come from the global n_processed counter, so the hash_64 tie
+         * breaks are stable), which makes mem_pestat the single reason a cap is
+         * observable at all -- and it is enough.
+         *
+         * A default cap of 256M therefore silently broke byte-identity with
+         * bwa/bwa-mem2 for every -t >= 26 (10M * 26 > 256M) -- ordinary production
+         * settings -- while looking safe because the benchmark aligns at -t 16,
+         * where the cap never engaged. So the cap is now OPT-IN:
+         *
+         *   default            no cap; identical batching to bwa/bwa-mem2 at any -t
+         *   --chunk-cap N      cap at N bases (0 = off)
+         *   --fast             implies --chunk-cap 256000000 (--fast already does
+         *                      not promise byte-identical output)
+         *   BWA_MEM3_CHUNK_CAP env override, for sweeps; wins over both
+         *
+         * If you want a specific batch size AND reproducibility, use -K: it pins
+         * the size exactly and is never capped (see the branch above), which also
+         * makes output independent of -t. */
+        int64_t cap = chunk_cap;
+        /* An unset or EMPTY value leaves the CLI/--fast cap alone -- atoll("") is
+         * 0, which would otherwise read as "no cap" and silently switch an
+         * explicit --chunk-cap off. A malformed value is reported rather than
+         * silently treated as 0 for the same reason: this variable changes how
+         * the input is partitioned, so a typo in it must not quietly change the
+         * output. Reported, not fatal -- unlike the --chunk-cap flag: an
+         * unusable sweep value should not stop a run when the documented
+         * default is still correct. */
+        const char *cap_env = getenv("BWA_MEM3_CHUNK_CAP");
+        if (cap_env && *cap_env) {
+            if (parse_bounded_i64(cap_env, 0, INT64_MAX, &cap) != 0)
+                bseq_diag_printf("WARNING: BWA_MEM3_CHUNK_CAP='%s' is not a "
+                                "non-negative integer; ignoring it and using "
+                                "chunk cap %lld\n", cap_env, (long long)cap);
+        }
+        int64_t scaled = (int64_t)opt->chunk_size * (int64_t)opt->n_threads;
+        aux.task_size = (cap > 0 && scaled > cap) ? cap : scaled;
+        if (cap > 0 && scaled > cap)
+            bseq_diag_printf("[M::%s] chunk cap engaged: batch %lld -> %lld bases; "
+                    "output is NOT byte-identical to bwa/bwa-mem2 at this -t\n",
+                    __func__, (long long)scaled, (long long)cap);
+    }
+    tprof[MISC][1] = opt->chunk_size = aux.actual_chunk_size = aux.task_size;
+
+    /* Cohort slicing. The first batch's read overlaps nothing -- the compute
+     * pipeline has nothing to chew on until it lands -- and with the cap now
+     * opt-in that first read is `chunk_size * n_threads` bases, the largest
+     * single unhidden cost in the run. Reading the FIRST cohort as a geometric
+     * ramp lets compute start on the first slice -- cohort_ramp_first bases,
+     * 16 Mbase by default, independent of -t -- while the rest is still
+     * arriving.
+     *
+     * This does not move the cohort boundary, so mem_pestat sees exactly the
+     * read set it would have seen otherwise and the output is unchanged. See
+     * the slice-target clamp in the read step for why the boundary is preserved
+     * even though each read overshoots its request.
+     *
+     * Steady-state cohorts stay single-slice: once the pipeline is full,
+     * read(N+1) already overlaps compute(N), so slicing them would only add
+     * kt_for passes and shrink the SIMD batches for no overlap gain. */
+    {
+        int64_t slices = cohort_slices;
+        /* Validated like BWA_MEM3_CHUNK_CAP, and non-fatal for the same reason
+         * (the documented default still applies): a bare atoll turns a typo into 0,
+         * which means "no slicing" -- silently disabling the thing the variable
+         * was set to configure. An empty value leaves the CLI/default alone. */
+        const char *cs_env = getenv("BWA_MEM3_COHORT_SLICES");
+        if (cs_env && *cs_env) {
+            if (parse_bounded_i64(cs_env, 0, COHORT_SLICES_MAX, &slices) != 0)
+                bseq_diag_printf("WARNING: BWA_MEM3_COHORT_SLICES='%s' is not an "
+                                "integer in 0..%d; ignoring it and using %lld\n",
+                        cs_env, (int)COHORT_SLICES_MAX, (long long)slices);
+        }
+        /* -p re-derives pairing from adjacency across the WHOLE array
+         * (bseq_classify carries has_last state), so a slice boundary between
+         * two mates would classify them as two SEs, change n_sep[], and shift
+         * the read-id base handed to the second mem_process_seqs. Classification
+         * must therefore precede alignment, which is incompatible with aligning
+         * slices early. Fall back to un-sliced cohorts. */
+        if (opt->flag & MEM_F_SMARTPE) {
+            if (slices > 0)
+                bseq_diag_printf("[M::%s] -p (smart pairing) is incompatible with "
+                        "cohort slicing; reading each batch in one slice\n", __func__);
+            slices = 0;
+        }
+        aux.cohort_slices = slices > 0 ? slices : 0;
+        /* Stress knob for test/regression/cohort_slice_identity.sh: slice every
+         * cohort, not just the first, so a small input exercises the accumulator
+         * and the boundary clamp many times over. Deliberately env-only -- it
+         * trades throughput for coverage and is not a mode users should pick. */
+        const char *sa_env = getenv("BWA_MEM3_COHORT_SLICE_ALL");
+        aux.cohort_slice_all = (sa_env && *sa_env && strcmp(sa_env, "0") != 0) ? 1 : 0;
+        if (aux.cohort_slice_all && aux.cohort_slices > 0)
+            bseq_diag_printf("[M::%s] BWA_MEM3_COHORT_SLICE_ALL set: slicing every "
+                    "cohort (stress mode; slower)\n", __func__);
+
+        /* Ramp growth ratio. Env override for sweeps, as with the slice count.
+         * A ratio at or below 1 would shrink the ramp rather than grow it, so it
+         * cannot reach the cohort at all; that is user error, not a mode, and the
+         * default is restored rather than reading the input in equal dribbles. */
+        double ramp_ratio = cohort_ramp_ratio;
+        const char *rr_env = getenv("BWA_MEM3_COHORT_RAMP_RATIO");
+        if (rr_env && *rr_env) {
+            /* Parsed exactly like --cohort-ramp-ratio, and for the same reason:
+             * atof() accepts a prefix, so '1.5x' silently becomes 1.5 and
+             * 'abc' becomes 0.0. The 0.0 case would at least surface via the
+             * `<= 1` guard below, but as a ratio the user never typed. Only
+             * PARSEABILITY is checked here -- the `<= 1` range check stays
+             * below, shared with the CLI value, because it is a documented
+             * fallback rather than an error. */
+            if (parse_full_double(rr_env, &ramp_ratio) != 0)
+                bseq_diag_printf("WARNING: BWA_MEM3_COHORT_RAMP_RATIO='%s' is not "
+                                "a number; ignoring it and using %.2f\n",
+                        rr_env, ramp_ratio);
+        }
+        /* Spelled as the negation of the ACCEPT condition, not `<= 1.0`, so NaN
+         * lands here too: strtod("nan") parses cleanly and every comparison
+         * against NaN is false, so `<= 1.0` would wave it through as a valid
+         * ratio. It would then poison the ramp -- prev * NaN is NaN, which is
+         * neither >= task_size nor convertible to int64_t, putting the ramp back
+         * on the undefined conversion the saturation in the read step exists to
+         * avoid. A ratio that cannot grow the ramp is user error either way. */
+        if (!(ramp_ratio > 1.0)) {
+            bseq_diag_printf("[M::%s] a cohort ramp ratio of %.3f would never grow "
+                    "the ramp to the cohort; using %.2f\n",
+                    __func__, ramp_ratio, cohort_ramp_ratio_default);
+            ramp_ratio = cohort_ramp_ratio_default;
+        }
+        aux.cohort_ramp_ratio = ramp_ratio;
+
+        /* First-slice size, also env-overridable for sweeps. 0 selects the old
+         * fractional shape (task_size / ratio^depth), which is what makes an
+         * exact A/B against the pre-absolute behaviour possible; negative is
+         * meaningless, so it is treated as 0 rather than silently clamped. */
+        int64_t ramp_first = cohort_ramp_first;
+        const char *rf_env = getenv("BWA_MEM3_COHORT_RAMP_FIRST");
+        if (rf_env && *rf_env) {
+            /* Validated exactly like --cohort-ramp-first. Without this, the env
+             * spelling reintroduces the bug the flag's validation exists to
+             * prevent: atoll("16M") is 16, a positive value, so
+             * BWA_MEM3_COHORT_RAMP_FIRST=16M would silently request a SIXTEEN
+             * BYTE first slice instead of 16 Mbases. Non-fatal here, unlike the
+             * flag -- the same choice BWA_MEM3_CHUNK_CAP and
+             * BWA_MEM3_COHORT_SLICES make above. */
+            if (parse_bounded_i64(rf_env, 0, INT64_MAX, &ramp_first) != 0)
+                bseq_diag_printf("WARNING: BWA_MEM3_COHORT_RAMP_FIRST='%s' is not "
+                                "a non-negative integer number of bases; ignoring "
+                                "it and using %lld\n",
+                        rf_env, (long long)ramp_first);
+        }
+        aux.cohort_ramp_first = ramp_first > 0 ? ramp_first : 0;
+    }
+    bseq_diag_install(NULL);
+
+    /* First-slice prefetch: open the inputs and run the first read step now,
+     * on their own thread, so both overlap the index load (preread_main;
+     * joined by the pipeline's first read step). Without the thread the inputs
+     * are opened after the load and the pipeline reads the first slice itself,
+     * as before. It is not used:
+     *  - under --legacy-reader, whose reader prints and exits on its own
+     *    (preread_t);
+     *  - under --profile: the stage profiler is armed after the load, and the
+     *    first chunk's read must be timed by it like every other;
+     *  - under --huge-pages: mimalloc's 1 GB-page reservation is sized for the
+     *    index and is open to every thread's allocations, so read buffers
+     *    allocated while the index loads could take pages meant for it.
+     *  - when an input is a `<cmd` producer or a URL (preread_eligible): their
+     *    open starts a process or prints, so it stays after the load.
+     * The invariant: a failed index load calls exit(), which runs static
+     * destructors while the thread may still be parsing (or blocked on a
+     * quiet input), so the thread must not touch anything exit() tears down. */
+    {
+        int want_preread = !aux.legacy_reader && !want_huge_pages && preread_eligible(&in);
+#ifdef STAGE_PROF
+        if (profile_path && profile_path[0]) want_preread = 0;
+#endif
+        if (want_preread) {
+            memset(&g_preread, 0, sizeof(g_preread));
+            g_preread.in = &in;
+            g_preread.hold = preread_hold_default(ref_prefix, &g_preread.hold_shm);
+            g_preread.started = (pthread_create(&g_preread.tid, NULL, preread_main, &g_preread) == 0);
+        }
+    }
+
     /* Load bwt2/FMI index */
     uint64_t tim = __rdtsc();
     const double wall_index0 = realtime();
@@ -4177,6 +5190,7 @@ int main_mem(int argc, char *argv[])
     aux.fmi->load_index(/*load_pac=*/!opt->meth_mode, /*n_threads=*/opt->n_threads,
                         /*build_seed_jump=*/true,
                         want_huge_pages ? BWAMEM_HUGETLB_ON : BWAMEM_HUGETLB_OFF);
+    preread_go();   /* a first-slice read held for the load starts here */
     aux.shm_base = aux.fmi->shm_attached_base();
     /* Report the LOADED sample rate, not the compile-time SA_COMPX default:
      * a `bwa-mem3 index -u INT`-built index (or one attached from shm) can
@@ -4261,6 +5275,7 @@ int main_mem(int argc, char *argv[])
                                        aux.fmi->idx->bns, aux.shm_base != NULL,
                                        &aux.meth_orig_bns, &aux.meth_orig_pac,
                                        index_load_threads(opt->n_threads)) != 0) {
+            mem_drop_preread_or_exit(aux, in);
             delete aux.fmi;
             free(opt);
             if (out_opened) fclose(aux.fp);
@@ -4353,6 +5368,7 @@ int main_mem(int argc, char *argv[])
         const bntseq_t *alt_bns = opt->meth_mode ? aux.meth_orig_bns : aux.fmi->idx->bns;
         if (alt_bns == NULL) {
             fprintf(stderr, "[E::%s] --alt-project requires the original reference metadata\n", __func__);
+            mem_drop_preread_or_exit(aux, in);
             meth_orig_ref_free_handles(&aux);
             delete aux.fmi;
             free(opt);
@@ -4390,6 +5406,7 @@ int main_mem(int argc, char *argv[])
             else
                 refused = false;
             if (refused) {
+                mem_drop_preread_or_exit(aux, in);
                 meth_orig_ref_free_handles(&aux);
                 delete aux.fmi;
                 free(opt);
@@ -4407,6 +5424,7 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "[E::%s] --alt-project: no ALT contig in %s has a usable alignment "
                         "(see any [W::alt_lift_load] warnings above for the lines it skipped)\n",
                         __func__, alt_path);
+            mem_drop_preread_or_exit(aux, in);
             meth_orig_ref_free_handles(&aux);
             delete aux.fmi;
             free(opt);
@@ -4436,98 +5454,31 @@ int main_mem(int argc, char *argv[])
         for (i = 0; i < aux.meth_orig_bns->n_seqs; ++i)
             aux.meth_orig_bns->anns[i].is_alt = 0;
 
-    /* READS file operations */
-    ko = kopen(argv[optind + 1], &fd);
-	if (ko == 0) {
-		fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, argv[optind + 1]);
+    /* READS file operations: open the inputs here, after the index and the
+     * --meth original reference have loaded, as main_mem always has, or take
+     * them from the prefetch thread, which opened them during the load
+     * (mem_open_inputs), and report a failure. */
+    if (g_preread.started) preread_wait_open();
+    else mem_open_inputs(&in);
+    ko = in.ko; ko2 = in.ko2; fp = in.fp; fp2 = in.fp2;
+    if (in.err != MEM_IN_OK) {
+        preread_join();   /* the thread returns once the open fails */
+        if (in.err == MEM_IN_OPEN1)
+            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, in.fn1);
+        else if (in.err == MEM_IN_OPEN2)
+            fprintf(stderr, "[E::%s] failed to open file `%s'.\n", __func__, in.fn2);
+        else if (in.err == MEM_IN_GZ2)
+            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, in.fn2);
+        else   /* MEM_IN_READER1, MEM_IN_READER2 */
+            fprintf(stderr, "[E::%s] %s\n", __func__, in.fr_err ? in.fr_err : "failed to open input");
         free(opt);
-        if (out_opened)
-            fclose(aux.fp);
+        if (out_opened) fclose(aux.fp);
         delete aux.fmi;
-        // kclose(ko);
         return 1;
     }
-    // fp = gzopen(argv[optind + 1], "r");
-    if (aux.legacy_reader) {
-        fp = gzdopen(fd, "r");
-        if (fp == NULL) {
-            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, argv[optind + 1]);
-            free(opt);
-            if (out_opened) fclose(aux.fp);
-            delete aux.fmi;
-            close(fd);   // gzdopen failed, so nothing else owns fd; kclose does not close it
-            kclose(ko);
-            return 1;
-        }
-        aux.ks = kseq_init(fp);
-    } else {
-        const char *fr_err = NULL;
-        aux.fr1 = fast_reader_dopen(fd, &fr_err);
-        if (aux.fr1 == NULL) {
-            fprintf(stderr, "[E::%s] %s\n", __func__, fr_err ? fr_err : "failed to open input");
-            free(opt);
-            if (out_opened) fclose(aux.fp);
-            delete aux.fmi;
-            kclose(ko);
-            return 1;
-        }
-        aux.frks = fast_kseq_init(aux.fr1);
-    }
-
-    // PAIRED_END
-    /* Handling Paired-end reads */
-    aux.ks2 = 0;
-    if (optind + 2 < argc) {
-        if (opt->flag & MEM_F_PE) {
-            fprintf(stderr, "[W::%s] when '-p' is in use, the second query file is ignored.\n",
-                    __func__);
-        }
-        else
-        {
-            ko2 = kopen(argv[optind + 2], &fd2);
-            if (ko2 == 0) {
-                fprintf(stderr, "[E::%s] failed to open file `%s'.\n", __func__, argv[optind + 2]);
-                free(opt);
-                // kclose(ko) below owns and frees the handle; a free(ko) here
-                // would make that a use-after-free + double free.
-                if (aux.legacy_reader) { err_gzclose(fp); kseq_destroy(aux.ks); }
-                else { fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1); }
-                if (out_opened)
-                    fclose(aux.fp);
-                delete aux.fmi;
-                kclose(ko);
-                // kclose(ko2);
-                return 1;
-            }
-            if (aux.legacy_reader) {
-                fp2 = gzdopen(fd2, "r");
-                if (fp2 == NULL) {
-                    fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, argv[optind + 2]);
-                    free(opt);
-                    err_gzclose(fp); kseq_destroy(aux.ks);
-                    if (out_opened) fclose(aux.fp);
-                    delete aux.fmi; kclose(ko);
-                    close(fd2);   // gzdopen failed, so nothing else owns fd2; kclose does not close it
-                    kclose(ko2);
-                    return 1;
-                }
-                aux.ks2 = kseq_init(fp2);
-            } else {
-                const char *fr_err2 = NULL;
-                aux.fr2 = fast_reader_dopen(fd2, &fr_err2);
-                if (aux.fr2 == NULL) {
-                    fprintf(stderr, "[E::%s] %s\n", __func__, fr_err2 ? fr_err2 : "failed to open input");
-                    free(opt);
-                    fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1);
-                    if (out_opened) fclose(aux.fp);
-                    delete aux.fmi; kclose(ko); kclose(ko2);
-                    return 1;
-                }
-                aux.frks2 = fast_kseq_init(aux.fr2);
-            }
-            opt->flag |= MEM_F_PE;
-        }
-    }
+    if (in.pe_ignored)
+        fprintf(stderr, "[W::%s] when '-p' is in use, the second query file is ignored.\n",
+                __func__);
 
     /* Reject a bad SAM-item override before opening output or aligning ordinary
      * paired input. Smart pairing may classify every read as single-end, so it
@@ -4604,9 +5555,9 @@ int main_mem(int argc, char *argv[])
          * silently corrupt coordinates. */
         if (aux.meth_orig_bns == NULL || aux.meth_orig_pac == NULL) {
             fprintf(stderr, "ERROR: meth: original reference (bns/pac) not loaded\n");
+            mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
             delete aux.fmi;
-            mem_close_input_readers(aux, fp, fp2, ko, ko2);
             return 1;
         }
         g_meth_orig_pac = aux.meth_orig_pac;
@@ -4626,9 +5577,9 @@ int main_mem(int argc, char *argv[])
          * un-converted ref fold. */
         if (aux.meth_orig_bns == NULL || aux.meth_orig_pac == NULL) {
             fprintf(stderr, "ERROR: meth: original reference (bns/pac) not loaded\n");
+            mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
             delete aux.fmi;
-            mem_close_input_readers(aux, fp, fp2, ko, ko2);
             return 1;
         }
         g_meth_orig_pac = aux.meth_orig_pac;
@@ -4647,9 +5598,9 @@ int main_mem(int argc, char *argv[])
             fprintf(stderr, "ERROR: meth: failed to open %s writer for '%s'\n",
                     opt->bam_mode ? "BAM" : "SAM", meth_out_path);
             g_meth_orig_pac = NULL;
+            mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
             delete aux.fmi;
-            mem_close_input_readers(aux, fp, fp2, ko, ko2);
             return 1;
         }
     } else if (opt->bam_mode) {
@@ -4663,9 +5614,9 @@ int main_mem(int argc, char *argv[])
                                      opt->bam_threads);
         if (bam_writer == NULL) {
             fprintf(stderr, "ERROR: failed to open BAM writer at '%s'\n", bam_path);
+            mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
             delete aux.fmi;
-            mem_close_input_readers(aux, fp, fp2, ko, ko2);
             return 1;
         }
         aux.bam_writer = bam_writer;
@@ -4675,9 +5626,9 @@ int main_mem(int argc, char *argv[])
             aux.fp = fopen(out_path, "w");
             if (aux.fp == NULL) {
                 fprintf(stderr, "Error: can't open %s output file\n", out_path);
+                mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
                 free(opt);
                 delete aux.fmi;
-                mem_close_input_readers(aux, fp, fp2, ko, ko2);
                 return 1;
             }
             out_opened = true;
@@ -4687,176 +5638,22 @@ int main_mem(int argc, char *argv[])
     }
 #endif
 
-    if (fixed_chunk_size > 0) {
-        /* -K: the user pinned the batch size (for reproducibility) — honor it
-         * exactly, never cap. */
-        aux.task_size = fixed_chunk_size;
-    } else {
-        /* Default batch size is chunk_size (~10M bases) per thread -- byte-for-byte
-         * the same formula as bwa (fastmap.c: `opt->chunk_size * opt->n_threads`)
-         * and bwa-mem2 v2.2.1 (fastmap.cpp: same), with NO cap.
-         *
-         * A cap is tempting: at very high -t a single chunk becomes enormous
-         * (10M * 192 ~= 1.9G bases), so the input is only ~3-4 chunks and the
-         * pipeline starves -- the first chunk's read and the last chunk's write
-         * overlap nothing (fill/drain). Measured on c8g.16xlarge / a
-         * 5M-read WGS slice, that costs ~1.6s of a 25.8s PROCESS() at -t 64.
-         *
-         * But capping RE-PARTITIONS THE INPUT, and the partition is not an
-         * implementation detail: mem_pestat() infers the insert-size distribution
-         * from whatever reads land in a batch (bwamem.cpp), and those percentile
-         * bounds feed pairing, mate rescue and MAPQ. Different batches => different
-         * pes => different output. Everything else in the aligner is batch-invariant
-         * (read ids come from the global n_processed counter, so the hash_64 tie
-         * breaks are stable), which makes mem_pestat the single reason a cap is
-         * observable at all -- and it is enough.
-         *
-         * A default cap of 256M therefore silently broke byte-identity with
-         * bwa/bwa-mem2 for every -t >= 26 (10M * 26 > 256M) -- ordinary production
-         * settings -- while looking safe because the benchmark aligns at -t 16,
-         * where the cap never engaged. So the cap is now OPT-IN:
-         *
-         *   default            no cap; identical batching to bwa/bwa-mem2 at any -t
-         *   --chunk-cap N      cap at N bases (0 = off)
-         *   --fast             implies --chunk-cap 256000000 (--fast already does
-         *                      not promise byte-identical output)
-         *   BWA_MEM3_CHUNK_CAP env override, for sweeps; wins over both
-         *
-         * If you want a specific batch size AND reproducibility, use -K: it pins
-         * the size exactly and is never capped (see the branch above), which also
-         * makes output independent of -t. */
-        int64_t cap = chunk_cap;
-        /* An unset or EMPTY value leaves the CLI/--fast cap alone -- atoll("") is
-         * 0, which would otherwise read as "no cap" and silently switch an
-         * explicit --chunk-cap off. A malformed value is reported rather than
-         * silently treated as 0 for the same reason: this variable changes how
-         * the input is partitioned, so a typo in it must not quietly change the
-         * output. Reported, not fatal -- unlike the --chunk-cap flag, the index
-         * is already loaded here, and an unusable sweep value should not throw
-         * that work away when the documented default is still correct. */
-        const char *cap_env = getenv("BWA_MEM3_CHUNK_CAP");
-        if (cap_env && *cap_env) {
-            if (parse_bounded_i64(cap_env, 0, INT64_MAX, &cap) != 0)
-                fprintf(stderr, "WARNING: BWA_MEM3_CHUNK_CAP='%s' is not a "
-                                "non-negative integer; ignoring it and using "
-                                "chunk cap %lld\n", cap_env, (long long)cap);
-        }
-        int64_t scaled = (int64_t)opt->chunk_size * (int64_t)opt->n_threads;
-        aux.task_size = (cap > 0 && scaled > cap) ? cap : scaled;
-        if (cap > 0 && scaled > cap)
-            fprintf(stderr, "[M::%s] chunk cap engaged: batch %lld -> %lld bases; "
-                    "output is NOT byte-identical to bwa/bwa-mem2 at this -t\n",
-                    __func__, (long long)scaled, (long long)cap);
-    }
-    tprof[MISC][1] = opt->chunk_size = aux.actual_chunk_size = aux.task_size;
+    /* The batch and cohort-slice notices, held back above. */
+    bseq_diag_replay(&settings_notes);
+    bseq_diag_free(&settings_notes);
 
-    /* Cohort slicing. The first batch's read overlaps nothing -- the compute
-     * pipeline has nothing to chew on until it lands -- and with the cap now
-     * opt-in that first read is `chunk_size * n_threads` bases, the largest
-     * single unhidden cost in the run. Reading the FIRST cohort as a geometric
-     * ramp lets compute start on the first slice -- cohort_ramp_first bases,
-     * 16 Mbase by default, independent of -t -- while the rest is still
-     * arriving.
-     *
-     * This does not move the cohort boundary, so mem_pestat sees exactly the
-     * read set it would have seen otherwise and the output is unchanged. See
-     * the slice-target clamp in the read step for why the boundary is preserved
-     * even though each read overshoots its request.
-     *
-     * Steady-state cohorts stay single-slice: once the pipeline is full,
-     * read(N+1) already overlaps compute(N), so slicing them would only add
-     * kt_for passes and shrink the SIMD batches for no overlap gain. */
-    {
-        int64_t slices = cohort_slices;
-        /* Validated like BWA_MEM3_CHUNK_CAP, and non-fatal for the same reason
-         * (the index is already loaded here): a bare atoll turns a typo into 0,
-         * which means "no slicing" -- silently disabling the thing the variable
-         * was set to configure. An empty value leaves the CLI/default alone. */
-        const char *cs_env = getenv("BWA_MEM3_COHORT_SLICES");
-        if (cs_env && *cs_env) {
-            if (parse_bounded_i64(cs_env, 0, COHORT_SLICES_MAX, &slices) != 0)
-                fprintf(stderr, "WARNING: BWA_MEM3_COHORT_SLICES='%s' is not an "
-                                "integer in 0..%d; ignoring it and using %lld\n",
-                        cs_env, (int)COHORT_SLICES_MAX, (long long)slices);
-        }
-        /* -p re-derives pairing from adjacency across the WHOLE array
-         * (bseq_classify carries has_last state), so a slice boundary between
-         * two mates would classify them as two SEs, change n_sep[], and shift
-         * the read-id base handed to the second mem_process_seqs. Classification
-         * must therefore precede alignment, which is incompatible with aligning
-         * slices early. Fall back to un-sliced cohorts. */
-        if (opt->flag & MEM_F_SMARTPE) {
-            if (slices > 0)
-                fprintf(stderr, "[M::%s] -p (smart pairing) is incompatible with "
-                        "cohort slicing; reading each batch in one slice\n", __func__);
-            slices = 0;
-        }
-        aux.cohort_slices = slices > 0 ? slices : 0;
-        /* Stress knob for test/regression/cohort_slice_identity.sh: slice every
-         * cohort, not just the first, so a small input exercises the accumulator
-         * and the boundary clamp many times over. Deliberately env-only -- it
-         * trades throughput for coverage and is not a mode users should pick. */
-        const char *sa_env = getenv("BWA_MEM3_COHORT_SLICE_ALL");
-        aux.cohort_slice_all = (sa_env && *sa_env && strcmp(sa_env, "0") != 0) ? 1 : 0;
-        if (aux.cohort_slice_all && aux.cohort_slices > 0)
-            fprintf(stderr, "[M::%s] BWA_MEM3_COHORT_SLICE_ALL set: slicing every "
-                    "cohort (stress mode; slower)\n", __func__);
-
-        /* Ramp growth ratio. Env override for sweeps, as with the slice count.
-         * A ratio at or below 1 would shrink the ramp rather than grow it, so it
-         * cannot reach the cohort at all; that is user error, not a mode, and the
-         * default is restored rather than reading the input in equal dribbles. */
-        double ramp_ratio = cohort_ramp_ratio;
-        const char *rr_env = getenv("BWA_MEM3_COHORT_RAMP_RATIO");
-        if (rr_env && *rr_env) {
-            /* Parsed exactly like --cohort-ramp-ratio, and for the same reason:
-             * atof() accepts a prefix, so '1.5x' silently becomes 1.5 and
-             * 'abc' becomes 0.0. The 0.0 case would at least surface via the
-             * `<= 1` guard below, but as a ratio the user never typed. Only
-             * PARSEABILITY is checked here -- the `<= 1` range check stays
-             * below, shared with the CLI value, because it is a documented
-             * fallback rather than an error. */
-            if (parse_full_double(rr_env, &ramp_ratio) != 0)
-                fprintf(stderr, "WARNING: BWA_MEM3_COHORT_RAMP_RATIO='%s' is not "
-                                "a number; ignoring it and using %.2f\n",
-                        rr_env, ramp_ratio);
-        }
-        /* Spelled as the negation of the ACCEPT condition, not `<= 1.0`, so NaN
-         * lands here too: strtod("nan") parses cleanly and every comparison
-         * against NaN is false, so `<= 1.0` would wave it through as a valid
-         * ratio. It would then poison the ramp -- prev * NaN is NaN, which is
-         * neither >= task_size nor convertible to int64_t, putting the ramp back
-         * on the undefined conversion the saturation in the read step exists to
-         * avoid. A ratio that cannot grow the ramp is user error either way. */
-        if (!(ramp_ratio > 1.0)) {
-            fprintf(stderr, "[M::%s] a cohort ramp ratio of %.3f would never grow "
-                    "the ramp to the cohort; using %.2f\n",
-                    __func__, ramp_ratio, cohort_ramp_ratio_default);
-            ramp_ratio = cohort_ramp_ratio_default;
-        }
-        aux.cohort_ramp_ratio = ramp_ratio;
-
-        /* First-slice size, also env-overridable for sweeps. 0 selects the old
-         * fractional shape (task_size / ratio^depth), which is what makes an
-         * exact A/B against the pre-absolute behaviour possible; negative is
-         * meaningless, so it is treated as 0 rather than silently clamped. */
-        int64_t ramp_first = cohort_ramp_first;
-        const char *rf_env = getenv("BWA_MEM3_COHORT_RAMP_FIRST");
-        if (rf_env && *rf_env) {
-            /* Validated exactly like --cohort-ramp-first. Without this, the env
-             * spelling reintroduces the bug the flag's validation exists to
-             * prevent: atoll("16M") is 16, a positive value, so
-             * BWA_MEM3_COHORT_RAMP_FIRST=16M would silently request a SIXTEEN
-             * BYTE first slice instead of 16 Mbases. Non-fatal here, unlike the
-             * flag, because the index is already loaded by this point -- same
-             * choice BWA_MEM3_CHUNK_CAP and BWA_MEM3_COHORT_SLICES make above. */
-            if (parse_bounded_i64(rf_env, 0, INT64_MAX, &ramp_first) != 0)
-                fprintf(stderr, "WARNING: BWA_MEM3_COHORT_RAMP_FIRST='%s' is not "
-                                "a non-negative integer number of bases; ignoring "
-                                "it and using %lld\n",
-                        rf_env, (long long)ramp_first);
-        }
-        aux.cohort_ramp_first = ramp_first > 0 ? ramp_first : 0;
+    /* -v 4 only, like cohort_reserve: lets a test tell that the BGZF decode
+     * workers started (or not), which the output and the default stderr never
+     * show. Printed here, on this thread, after the output is open: the
+     * prefetch thread may still be starting them (preread_wait_workers), and
+     * an -o error must not wait for that. */
+    if (bwa_verbose >= 4 && !aux.legacy_reader) {
+        preread_wait_workers();
+        if (aux.fr2 != NULL)
+            fprintf(stderr, "[0000] bgzf_threads: %d and %d decode workers started\n",
+                    in.bgzf_started[0], in.bgzf_started[1]);
+        else
+            fprintf(stderr, "[0000] bgzf_threads: %d decode workers started\n", in.bgzf_started[0]);
     }
 
     /* Pipeline depth. The 3-step pipeline (read / process / write) is gated by

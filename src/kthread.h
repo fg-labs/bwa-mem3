@@ -53,12 +53,14 @@ typedef struct {
 	worker_t *w;
 	mem_opt_t *opt;
 	int i;
+	int running;	/* inside kt_pipeline() for `step` (guarded by ktp_t.mutex) */
 } ktp_worker_t;
 
 typedef struct ktp_t {
 	void *shared;
 	int64_t index;
 	int n_workers, n_steps;
+	int read_ahead;	/* items a read may run ahead of the process step (1 or 2) */
 	ktp_worker_t *workers;
 	pthread_mutex_t mutex;
 	pthread_cond_t cv;
@@ -145,10 +147,11 @@ typedef int (*kt_prefix_f)(void *ctx, int st, int ed);
  * offered. Items still run in any order. */
 void kt_for_prefix(void (*func)(void*,int,int,int), void *data, int n, int n_threads,
                    kt_prefix_f on_prefix, void *ctx);
-/* kt_for and kt_for_prefix with full items of `batch` reads instead of
- * BATCH_SIZE (a positive multiple of 2 * 4, as kt_item_layout requires). A
+/* kt_for, kt_for_nt and kt_for_prefix with full items of `batch` reads instead
+ * of BATCH_SIZE (a positive multiple of 2 * 4, as kt_item_layout requires). A
  * callback that borrows per-tid scratch must size it for `batch` reads. */
 void kt_for_b(void (*func)(void*,int,int,int), void *data, int n, long batch);
+void kt_for_nt_b(void (*func)(void*,int,int,int), void *data, int n, int n_threads, long batch);
 void kt_for_prefix_b(void (*func)(void*,int,int,int), void *data, int n, int n_threads,
                      long batch, kt_prefix_f on_prefix, void *ctx);
 /* kt_for_b and kt_for_prefix_b (on_prefix NULL: plain kt_for_b) over the guided layout

@@ -93,7 +93,25 @@ typedef struct {
 	 * (R1 = 1 = OT/C->T, R2 = 0 = OB/G->A; SE = R1). -1 for non-meth. Used by the
 	 * seed-chemistry filter in meth_seed_to_orig to drop cross-chemistry seeds. */
 	int8_t meth_base_ot;
+	/* How `seq` holds the bases (BSEQ_SEQ_*, defined after the struct; the
+	 * packing is in read_pack.h): BSEQ_SEQ_ASCII (0, as read),
+	 * BSEQ_SEQ_PACKED (two bits a base, set only by mem's reader, between
+	 * ingest and the process step) or BSEQ_SEQ_UNPACKED (ASCII again, in the
+	 * process step's scratch, which is freed once the read's records are
+	 * built: seq dangles after that). Code tests only for BSEQ_SEQ_PACKED;
+	 * BSEQ_SEQ_UNPACKED is a marker, so a debugger can tell a read whose seq
+	 * points into that scratch from one the reader kept as ASCII. Every
+	 * producer zeroes the struct, so 0 is the default; only mem's pipeline sets
+	 * the others. Fits in the padding after
+	 * meth_base_ot, so sizeof(bseq1_t) is unchanged. */
+	uint8_t seq_packed;
 } bseq1_t;
+
+/* bseq1_t.seq_packed values. */
+#define BSEQ_SEQ_ASCII    0  /* seq: l_seq ASCII bytes + NUL, as read */
+#define BSEQ_SEQ_PACKED   1  /* seq: read_pack_bytes(l_seq) packed bytes, all A/C/G/T */
+#define BSEQ_SEQ_UNPACKED 2  /* seq: ASCII again, in the process step's scratch
+                              * (a marker only: no code tests for it) */
 
 extern int bwa_verbose;
 extern char bwa_rg_id[256];
