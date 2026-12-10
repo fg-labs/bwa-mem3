@@ -10,6 +10,18 @@ namespace bwa_aln {
 // only for mirror mismatches or an in-limit alternative to the genomic hit. Only conversion-blind
 // strata count it; it never becomes a genomic locus. Brace-initialize: an omitted blind is false.
 struct aln_meth_candidate_t { int rid, strand, hyp; int64_t rb, re; std::vector<uint32_t> cig; bool blind; };
+/* --known-snvs: one read's site-covering ALT-window candidates (ks_meth_candidates): canonical
+ * rows and bounded eligible genomic and mirror-free representatives, not every path. The horizon
+ * is exclusive: those representatives are complete below it; INT64_MAX means no finite horizon.
+ * For a path on the generator's indexed ALT haplotype, converted score is at most both its genomic
+ * and mirror-free cost. flags: the window search's ALN_METH_BIND_* (0 when it ran to its end).
+ * blind_partial: its mirror table outgrew its CIGAR budget (aln_meth_read_t::blind_partial), so the
+ * read's conversion-blind strata are unknown. */
+struct aln_meth_extra_t {
+    std::vector<aln_meth_candidate_t> rows;
+    int64_t horizon = INT64_MAX;
+    int flags = 0, blind_partial = 0;
+};
 enum class aln_meth_eval_status { ok, invalid_input, resource_error, no_alignment };
 /* Fetch a validated forward-reference window (length <=65535), masking .amb runs to code N
  * before CpG labelling. Used only by aln's methylation refinement, accounting and emission. */

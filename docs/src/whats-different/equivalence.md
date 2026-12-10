@@ -13,7 +13,44 @@ instead of truncating it and can change rescued mates, their CIGARs, MAPQ and pr
 ([#779](https://github.com/fg-labs/bwa-mem3/pull/779)).
 Opt-in
 `aln --known-snvs` credits known SNV ALT alleles and can change placement, MAPQ, flags and
-alternative hits at the sites, and adds `XV:Z` ([PR #770](https://github.com/fg-labs/bwa-mem3/pull/770)). Opt-in `aln --meth` ([#749](https://github.com/fg-labs/bwa-mem3/pull/749), [#750](https://github.com/fg-labs/bwa-mem3/pull/750)) changes search,
+alternative hits at the sites, and adds `XV:Z` ([PR #770](https://github.com/fg-labs/bwa-mem3/pull/770)).
+Since [#799](https://github.com/fg-labs/bwa-mem3/pull/799), plain `--known-snvs -N -R` recovers
+competitors when an ALT adds or improves a locus, including a tie with the read's existing best;
+if no window adds or improves a locus, the stock record still stands. Without `-N`, a contributing
+tied ALT can tighten the difference ceiling and remove the loci that justified an `-R` stop. If
+the retained distinct best loci no longer exceed `-R` and worse hits still fit the merged score
+window, recovery can restore `X1`/`XA` competitors and lower MAPQ; an already-`-m`-stopped read
+remains incomplete without another search ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+Plain known-SNV reruns keep
+the original discovery difference budget: under explicit `-e`, reducing it to the merged retention
+ceiling could prevent discovery of a longer deletion that still passes that ceiling. Qualifying
+original and recovered hits now contribute to the final merge, so such a deletion can remain in
+`X1`, `XA` and pairing candidates. The `--meth --known-snvs` main search likewise keeps its
+original discovery difference budget under positive `-e`, while the top-2 ceiling still filters
+retention and `-R` counts. Tightening discovery could otherwise omit an inexpensive longer
+deletion that belongs in the retained window; ordinary searches keep their prior cut behavior
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). Known-SNV methylation main searches decide
+ALT-window fit from the requested gap limits, before the batch discovery gap-open clamp. A read
+outside that fit rule stays uncut both alone and beside longer reads. This removes batch-dependent
+fit eligibility and can change completeness and conversion-blind MAPQ; it is not an output-equivalence
+claim for those reads ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+Under `--meth --known-snvs --meth-context cpg`,
+the window generator excludes non-site-covering rows before they set a best
+or displace a covering row. This can restore a previously lost gapped ALT alignment and change
+placement, CIGAR, costs or confidence. The ordinary main search and non-CpG generator do not use
+this new coverage guard. The CpG generator also uses the original same-contig neighbor outside
+an ALT window when scoring its edge base; missing or ambiguous neighbors do not enable conversion.
+This restores genomic-context costs at synthetic boundaries, including on cache reuse, and can
+retain a competitor previously dropped by the generator's cut
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). Known-SNV generator and main searches also retain bounded same-locus
+alternatives with fewer differences. After fixing the final limits, the main search selects the
+cheapest eligible row at each locus, so a cheaper over-ceiling row cannot hide a valid gapped
+competitor ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). This can change `X1`, `XA`, MAPQ
+and pairing candidates even when no candidate covers a site; alternatives do not multiply locus
+counts. Exhausting their storage also marks an off-site read incomplete. Ordinary `--meth`
+without known SNVs keeps cost-first selection.
+
+Opt-in `aln --meth` ([#749](https://github.com/fg-labs/bwa-mem3/pull/749), [#750](https://github.com/fg-labs/bwa-mem3/pull/750)) changes search,
 refinement, accounting and tags and is not stock or MEM-equivalent. The MEM
 methylation accuracy/performance evidence on this site does not establish those
 properties for the rewritten `aln --meth` path. Its stock-shaped MAPQ is a heuristic
@@ -35,7 +72,8 @@ draws for its ends, at its single-end MAPQs and with the insert size it infers, 
 MAPQs can differ from those of earlier versions. The shadow excludes genomic hits outside the
 mirror-free score cut and evaluates pairing when mirror-free counts fit `--max-occ`, even when
 genomic counts do not. Fitting `--max-occ` is not enough on its own: both ends' mirror-free
-strata must be known (no partial mirror table, none the stock cuts may have pruned) and every row
+strata must be known (no partial mirror table, none the stock cuts or, under `--known-snvs`, the
+ALT-window search's own cuts may have left out) and every row
 the shadow admits must have a cost that fits the pairing's score field; otherwise both caps are 0.
 A changed cap can add or remove
 `YQ:i`; an existing `YQ:i` still holds the uncapped MAPQ. Under `--known-snvs`, the `XV:Z` twin
@@ -56,8 +94,11 @@ candidate rows exceed its remaining SA lookup budget makes at most 64 more SA lo
 batch, without exceeding the budget, to choose its best-known placement (rows of intervals it has
 already looked up cost no lookups). Such incomplete reads have
 MAPQ 0 and omit `X0`/`X1`/`XA`; their `POS` and `CIGAR` can differ from the previous
-implementation. Incomplete ALT-window discovery under `--known-snvs` also marks the genomic result
-incomplete before confidence calculation and pairing, including the twin searches. A retained
+implementation. Under `--known-snvs`, an ALT-window horizon at or below `B + M` marks the genomic
+result incomplete before confidence calculation and pairing, including the twin searches
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)). Rows at the horizon may be missing. This
+check applies even after an `-R` stop because preloaded candidates can remain at that stop or
+beyond it; under `-N` or without a retained row, any finite horizon is insufficient. A retained
 placement from truncated discovery therefore cannot certify a unique high-MAPQ hit.
 
 Historical comparisons on ultrashort 5-base and EM-seq slices, each containing 1 million read
@@ -125,6 +166,11 @@ modes; the cap is 0 unless that selection is complete there, and such a read's M
 unless it is a repeat with one best locus (`-R` below 1). The
 paired-end mirror-free pairing uses only the loci of that selection, and runs even where an end's
 stock loci exceed `--max-occ` (so stock pairing does not) but its loci in that selection do not.
+Under `--known-snvs` the ALT-window search, which takes cuts of its own, also hands the read its
+mirror-free rows over a site. A horizon at or below `B_mf + M` leaves those strata unknown and
+caps MAPQ at 0, even after a genomic or mirror-free `-R` stop; under `-N` any finite horizon does
+so. As for genomic rows, rows at the horizon may be missing
+([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
 
 **Historical measurements:** the following chr22 results predate both the best-stratum-complete
 certificate rule and the revised 179-locus count-reporting contract in #786. Their zero-cap counts, MAPQ and
@@ -246,6 +292,14 @@ reads with 1-2 or 6-7 substitutions (an Intel Sapphire Rapids r7i.4xlarge, x86_6
 and an AWS Graviton4 r8g.4xlarge, arm64 with NEON, both built with clang 19.1.7; plain `aln` has
 no SIMD-tier dispatch; the proof on in some cells, off in others). These are observations on those
 runs, not a guarantee for other inputs.
+
+Since [#799](https://github.com/fg-labs/bwa-mem3/pull/799), `aln --meth` ranks equal-cost rows
+at a locus by fewest differences before applying the applicable TAPS/5base conversion tie-break
+and reference-before-ALT ordering. This can change the retained alignment, `MAPQ` and
+`X0`/`X1`/`XA`, including without `--known-snvs`. In the reported 1-million-pair hg19 EM-seq
+and 5-base comparisons on Sapphire Rapids (x86_64, AVX-512, clang 19.1.7), plain `--meth` output
+at `82b6ab82b` was byte-identical to #789 at `b8673682b`. Those historical observations do not
+exclude differences at other tied loci and are not a fresh validation of the current revision.
 
 <div class="warning" style="border:3px solid #2e7d32;border-radius:8px;padding:1rem 1.25rem;margin:1.25rem 0;background:#e8f5e9;color:#1b1b1b;">
 <strong style="font-size:1.35em;display:block;margin-bottom:0.4rem;">✅ No alignment record bwa-mem2 emits is changed or removed — and on the cell re-measured for 0.7.1 its primary alignments are reproduced exactly.</strong>
