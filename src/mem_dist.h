@@ -75,8 +75,9 @@ struct mem_dist_ops_t {
      * path, or NULL for standard output. NULL on failure. */
     FILE *(*open_output)(void *ctx, const char *out_path);
     /* Called once the SAM header has been written to that stream, on every
-     * rank: the root writes it out, and every rank may use its length (where
-     * the first batch starts) or check that it matches the root's. */
+     * rank: the root writes it out (here, or in run once the ranks have been
+     * compared), and every rank may use its length (where the first batch
+     * starts) or check that it matches the root's. */
     int   (*header_done)(void *ctx);
     /* Install the readers and hooks in r->aux, call r->run_pipeline, and
      * return when this process's batches are all aligned and their text
@@ -110,9 +111,19 @@ struct mem_dist_ops_t {
     int   (*finish)(void *ctx);
 };
 
+/* What main_mem prints when it cannot open the -o file (a printf format with
+ * one %s, the path), for a driver that reports the same failure. */
+#define MEM_OUT_OPEN_ERROR "Error: can't open %s output file\n"
+
 /* The driver of this process, or NULL in an ordinary run (the default). Set
  * before main_mem is called; main_mem reads it once. */
 extern const mem_dist_ops_t *g_mem_dist;
+
+/* Set by main_mem when it refused a split run's mode on more than one rank
+ * (mem_dist_select): every rank refuses alike, and rank 0 has said why, so a
+ * driver ends the run as a failure all ranks agreed on, with nothing of a
+ * rank's own to report. */
+extern int g_mem_dist_refused;
 
 /* The policy main_mem's split-run check applies (mem_dist_select in
  * fastmap.cpp), declared here so the unit tests can check it directly. */

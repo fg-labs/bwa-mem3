@@ -3,6 +3,8 @@
 *.d
 *.dSYM
 .build-flags
+.build-flags-mpi
+.build-link-mpi
 .test-build-flags
 .*.swp
 a.out
@@ -16,6 +18,7 @@ src/version.h
 # negation above.
 /bwa-mem3
 /bwa-mem3.arm64
+/bwa-mem3.mpi
 
 # Standalone test and benchmark binaries (see the `clean` targets in Makefile
 # and test/Makefile). /*_test covers the doctest and regression binaries; the

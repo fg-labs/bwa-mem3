@@ -102,6 +102,12 @@ void bseq_diag_install(bseq_diag_t *d);      /* this thread's sink; NULL removes
 void bseq_diag_printf(const char *fmt, ...); /* to the thread's sink, or stderr */
 void bseq_diag_replay(const bseq_diag_t *d); /* print the held text; err_fatal on a held error */
 void bseq_diag_free(bseq_diag_t *d);
+/* The name bseq_read_fast's warnings and errors carry ("[W::bseq_read_fast]
+ * ...", and err_fatal's "[bseq_read_fast] ..."). A driver that reports the
+ * reader's warning or error for it (src/mpi_mem.cpp, src/mem_dist_local.cpp)
+ * prints the same prefix. */
+#define BSEQ_READ_FAST_TAG "bseq_read_fast"
+
 
 #ifdef __cplusplus
 }
