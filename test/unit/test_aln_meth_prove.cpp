@@ -142,6 +142,206 @@ TEST_CASE("aln_meth_prove: the banded edit distance equals full dynamic programm
     }
 }
 
+// Independent full matrix oracle: no rolling diagonals or early termination.
+static int masked_band_oracle(const std::vector<uint8_t> &q, const std::vector<uint8_t> &text,
+                              int lo, int hi, bool free_start, int limit)
+{
+    const int n = (int)q.size(), m = (int)text.size(), inf = 1000000;
+    static std::vector<int> cells; // one flat (n + 1) x (m + 1) matrix, reused across calls
+    cells.assign((size_t)(n + 1) * (m + 1), inf);
+    auto d = [&](int a, int b) -> int & { return cells[(size_t)a * (m + 1) + b]; };
+    for (int b = 0; b <= m; ++b)
+        if (lo <= b && b <= hi) d(0, b) = free_start ? 0 : b;
+    for (int a = 1; a <= n; ++a) {
+        for (int b = 0; b <= m; ++b) {
+            if (b - a < lo || b - a > hi) continue;
+            d(a, b) = d(a - 1, b) + 1;
+            if (b) d(a, b) = std::min({d(a, b), d(a, b - 1) + 1,
+                d(a - 1, b - 1) + (q[a - 1] < 4 && (text[b - 1] >> q[a - 1] & 1) ? 0 : 1)});
+        }
+    }
+    return std::min(*std::min_element(cells.end() - (m + 1), cells.end()), limit + 1);
+}
+
+// Random text masks: mostly one base; some converted-copy pairs and some ambiguous runs.
+static uint8_t random_mask(Rng &rng)
+{
+    const int r = rng.below(20);
+    return r == 0 ? (uint8_t)0xf : r <= 2 ? (uint8_t)(1 << 1 | 1 << 3) : r == 3 ? (uint8_t)(1 << 0 | 1 << 2) : (uint8_t)(1 << rng.below(4));
+}
+
+TEST_CASE("aln_meth_prove: the bit-parallel banded edit distance equals the cell-by-cell one")
+{
+    Rng rng(13);
+    std::vector<int16_t> dp;
+    ba::aln_meth_verify_scratch_t s;
+    long below = 0, above = 0;
+    for (int t = 0; t < 1000; ++t) { // a bounded sample: the unit budget is ~100 ms per case
+        const int n = rng.below(90), m = rng.below(160), kmax = rng.below(t % 7 == 0 ? 32 : 10);
+        std::vector<uint8_t> q(n), tm(m);
+        for (auto &c : q) c = (uint8_t)(rng.below(25) == 0 ? 4 : rng.below(4));
+        for (auto &b : tm) b = random_mask(rng);
+        if (rng.below(3) && n > 0) { // a near copy of the query somewhere in the text
+            const int at = rng.below(m + 1);
+            for (int a = 0; a < n && at + a < m; ++a)
+                if (q[a] < 4 && rng.below(8)) tm[at + a] = (uint8_t)(1 << q[a]);
+        }
+        // bands like the refutations' (around a start offset), and arbitrary ones up to 72 wide
+        int lo, hi;
+        if (rng.below(2)) {
+            const int c = rng.below(40), span = rng.below(6 * std::max(kmax, 1) + 1);
+            lo = -kmax - c; hi = span + kmax - c;
+        } else {
+            lo = -rng.below(n + 30); hi = lo + rng.below(72);
+        }
+        for (bool free_start : {false, true}) {
+            const int want = ba::aln_meth_band_ed(q.data(), n, tm.data(), m, lo, hi, free_start, kmax, &dp);
+            const int got = ba::aln_meth_band_ed_bits(q.data(), n, tm.data(), m, lo, hi, free_start, kmax, &s);
+            INFO("t=" << t << " n=" << n << " m=" << m << " kmax=" << kmax << " band=[" << lo << "," << hi << "] free=" << free_start);
+            REQUIRE(got == want);
+            REQUIRE(got == masked_band_oracle(q, tm, lo, hi, free_start, kmax));
+            (want <= kmax ? below : above) += 1;
+        }
+    }
+    MESSAGE("within kmax " << below << ", above kmax " << above << " of 2000");
+    CHECK(below > 100); // not vacuous: both outcomes are common
+    CHECK(above > 100);
+}
+
+TEST_CASE("aln_meth_prove: the bit-parallel kernel equals the cell-by-cell one at its routing limits")
+{
+    // Bands of 1 to 65 diagonals (64 is the widest the bit kernel takes) at kmax 0, 1, 30, 31 (its
+    // largest) and 32, texts of every length mod 8 (the planes are filled 8 masks at a time), and
+    // queries near a copy of the text, so that every limit is met with distances below, at and above
+    // kmax. Past either limit aln_meth_band_ed_bits routes to aln_meth_band_ed, so equality there is
+    // trivial; the cases that matter are the ones at W <= 64 and kmax <= 31.
+    Rng rng(97);
+    std::vector<int16_t> dp;
+    ba::aln_meth_verify_scratch_t s;
+    long in_bits = 0, at_limit = 0, below = 0, above = 0;
+    for (int t = 0; t < 1500; ++t) {
+        static const int widths[] = {1, 2, 31, 32, 33, 63, 64, 65};
+        static const int kmaxes[] = {0, 1, 2, 30, 31, 32};
+        const int W = widths[rng.below(8)], kmax = kmaxes[rng.below(6)];
+        const int n = rng.below(100), m = rng.below(140);
+        std::vector<uint8_t> q(n), tm(m);
+        for (auto &b : tm) b = random_mask(rng);
+        const int at = rng.below(m + 1);
+        for (int a = 0; a < n; ++a) { // a copy of the text from `at`, with sparse edits
+            q[a] = at + a < m ? (uint8_t)__builtin_ctz(tm[at + a]) : (uint8_t)rng.below(4);
+            if (rng.below(kmax > 2 ? 6 : 30) == 0) q[a] = (uint8_t)(rng.below(15) == 0 ? 4 : rng.below(4));
+        }
+        const int lo = at - rng.below(W) - (rng.below(4) ? 0 : rng.below(20)), hi = lo + W - 1;
+        for (bool free_start : {false, true}) {
+            const int want = ba::aln_meth_band_ed(q.data(), n, tm.data(), m, lo, hi, free_start, kmax, &dp);
+            const int got = ba::aln_meth_band_ed_bits(q.data(), n, tm.data(), m, lo, hi, free_start, kmax, &s);
+            INFO("t=" << t << " n=" << n << " m=" << m << " kmax=" << kmax << " band=[" << lo << "," << hi << "] free=" << free_start);
+            REQUIRE(got == want);
+            const bool bits = W <= 64 && kmax <= ba::ALN_METH_BITS_KMAX;
+            in_bits += bits;
+            at_limit += bits && (W == 64 || kmax == ba::ALN_METH_BITS_KMAX);
+            if (bits) (want <= kmax ? below : above) += 1;
+        }
+    }
+    CHECK(in_bits > 1500);
+    CHECK(at_limit > 500);
+    CHECK(below > 250);
+    CHECK(above > 250);
+}
+
+TEST_CASE("aln_meth_prove: lazy mask planes preserve the scalar result across text boundaries")
+{
+    for (auto *xp : {&prove_index(), &prove_index_plain()}) {
+        auto &x = *xp;
+        const int64_t n = (int64_t)x.bwt->seq_len;
+        Rng rng(41);
+        ba::aln_meth_verify_scratch_t s;
+        std::vector<int16_t> dp;
+        const int64_t lc = x.ref.conv_bns->l_pac;
+        const int64_t edges[] = {-20, -1, 0, 1, lc - 1, lc, lc + 1, n - 1, n, n + 1};
+        for (int t = 0; t < 500; ++t) {
+            const int len = 1 + rng.below(150), k = rng.below(12), span = rng.below(6 * k + 1);
+            const int64_t lo = t < 10 ? edges[t] : rng.below((int)n + 40) - 20, hi = lo + span;
+            std::vector<uint8_t> seq(len);
+            for (auto &c : seq) c = (uint8_t)rng.below(5);
+            if (t % 2 && lo >= 0 && lo + len < n)
+                std::copy(x.text.begin() + lo, x.text.begin() + lo + len, seq.begin());
+            const int64_t w0 = std::max<int64_t>(0, lo), w1 = std::min<int64_t>(n, hi + len + k);
+            int want = 1;
+            if (w1 > w0 && hi >= w0) {
+                std::vector<uint8_t> masks(w1 - w0);
+                ba::aln_meth_text_masks(x.ref, w0, w1, masks.data());
+                const int c = (int)(w0 - lo), dlo = -k - c, dhi = span + k - c;
+                want = ba::aln_meth_band_ed(seq.data(), len, masks.data(), (int)masks.size(), dlo, dhi, true, k, &dp) > k;
+                REQUIRE(want == (masked_band_oracle(seq, masks, dlo, dhi, true, k) > k));
+            }
+            INFO("plain=" << x.ref.plain << " t=" << t << " len=" << len << " k=" << k << " lo=" << lo << " hi=" << hi);
+            REQUIRE(ba::aln_meth_refute_starts(x.ref, n, seq.data(), len, lo, hi, k, &s) == want);
+        }
+    }
+}
+
+TEST_CASE("aln_meth_prove: an early refutation leaves unread scratch words untouched")
+{
+    auto &x = prove_index();
+    const int len = 4096, k = 3;
+    const int64_t lo = 256, n = (int64_t)x.bwt->seq_len;
+    const uint64_t poison = ~0ULL;
+    const std::vector<uint8_t> seq(len, 4); // every row costs one edit: reject after four rows
+    for (int span : {6, 64}) { // bit kernel, then scalar fallback; both consume only a short prefix
+        CAPTURE(span);
+        const int m = (int)(std::min(n, lo + span + len + k) - lo);
+        std::vector<uint8_t> masks(m);
+        ba::aln_meth_text_masks(x.ref, lo, lo + m, masks.data());
+        std::vector<int16_t> dp;
+        REQUIRE(ba::aln_meth_band_ed(seq.data(), len, masks.data(), m, -k, span + k, true, k, &dp) > k);
+        ba::aln_meth_verify_scratch_t s;
+        s.text.assign(8192, 0xa5);
+        s.planes.assign(4096, poison);
+        REQUIRE(ba::aln_meth_refute_starts(x.ref, n, seq.data(), len, lo, lo + span, k, &s) == 1);
+        CHECK(s.text.size() == 8192);
+        CHECK(std::equal(masks.begin(), masks.begin() + 32, s.text.begin()));
+        CHECK(s.text[256] == 0xa5); // unread text must not be cleared on each candidate
+        CHECK(s.planes[5] == poison); // nor words beyond the readable plane prefix/sentinel
+        for (int j = 0; j < 8; ++j) CHECK(s.text[m + j] == 0);
+    }
+}
+
+TEST_CASE("aln_meth_prove: reused scratch isolates poisoned chunks and changing plane strides")
+{
+    for (auto *xp : {&prove_index(), &prove_index_plain()}) {
+        auto &x = *xp;
+        const int64_t n = (int64_t)x.bwt->seq_len, lc = x.ref.conv_bns->l_pac;
+        ba::aln_meth_verify_scratch_t s;
+        s.text.resize(8192);
+        s.planes.resize(4096);
+        std::vector<int16_t> dp;
+        Rng rng(127);
+        for (int i = 0; i < 36; ++i) {
+            static const int lengths[] = {1200, 17, 633, 7, 2048, 33, 257, 1500, 1, 65, 511, 129};
+            static const int limits[] = {0, 1, 3, 7, 8};
+            const int len = lengths[i % 12], k = limits[i % 5], span = 6 * k;
+            const int64_t lo = i % 2 ? lc - len / 2 : 64;
+            const int m = (int)(std::min(n, lo + span + len + k) - lo);
+            if (i % 4 == 0) {
+                std::fill(s.text.begin(), s.text.end(), 0xa5);
+                std::fill(s.planes.begin(), s.planes.end(), ~0ULL);
+            }
+            std::vector<uint8_t> seq(x.text.begin() + lo, x.text.begin() + lo + len), masks(m);
+            if (i % 3 == 1) { // reach several words before rejecting, or use the full successful path
+                for (int j = len / 2; j < len; j += 5) seq[j] = (uint8_t)((seq[j] + 1) & 3);
+            } else if (i % 3 == 2) {
+                for (auto &c : seq) c = (uint8_t)rng.below(4);
+            }
+            ba::aln_meth_text_masks(x.ref, lo, lo + m, masks.data());
+            const int want = ba::aln_meth_band_ed(seq.data(), len, masks.data(), m, -k, span + k, true, k, &dp);
+            INFO("plain=" << x.ref.plain << " i=" << i << " len=" << len << " k=" << k);
+            REQUIRE(ba::aln_meth_refute_starts(x.ref, n, seq.data(), len, lo, lo + span, k, &s) == (want > k));
+            REQUIRE(ba::aln_meth_band_ed_bits(seq.data(), len, masks.data(), m, -k, span + k, true, k, &s) == want);
+        }
+    }
+}
+
 // The fewest edits of q against t[s, e) over every start s <= w and end e, by one dynamic
 // programming pass: full_ed(q, t[s, ...), true, true) minimised over s, as row 0's cost of reaching
 // column b is the deletions past the latest allowed start, max(0, b - w). An alignment within kmax
@@ -728,6 +928,40 @@ TEST_CASE("aln_meth_prove: the proof uses the search's widths for its first piec
         std::vector<int> pa, pe;
         pieces(L, kmax, &pa, &pe);
         CHECK(s2 - s1 == pa[1]);
+    }
+}
+
+TEST_CASE("aln_meth_prove: exact-count precheck abandons capped attempts without proving planted hits")
+{
+    // A read copied from the text: every piece occurs exactly, so with max_rows 0 the exact
+    // occurrences alone pass the row cap right after the width walks. The proof gives up there
+    // (ROWS_CAP, no enumeration lookups) even though the read has a hit, and the lookup cap keeps
+    // its precedence: past max_steps the same attempt ends NODES_CAP instead.
+    auto &x = prove_index();
+    ba::aln_meth_ph_scratch_t scratch;
+    scratch.max_rows = 0;
+    for (int k : {3, 4, 5, 6, 7}) {
+        CAPTURE(k);
+        const int len = 120, p0 = len / ((k + 2) / 2); // piece 0's length
+        std::vector<uint8_t> seq(x.text.begin() + 100, x.text.begin() + 100 + len), complement(len);
+        for (int a = 0; a < len; ++a) complement[a] = (uint8_t)(3 - seq[a]);
+        std::vector<ba::bwt_width_t> width(len + 1);
+        ba::bwt_cal_width(x.bwt, len, complement.data(), width.data());
+        REQUIRE(ba::aln_meth_pigeonhole(x.bwt, x.ref, seq.data(), len, k, width.data(), &scratch) == 0);
+        const long walked = scratch.steps, counted = scratch.rows_seen;
+        CHECK(scratch.why == ba::ALN_METH_PH_ROWS_CAP);
+        CHECK(counted > 0);
+        CHECK(walked == len - p0); // only width walks, no approximate frontier
+        CHECK(ba::aln_meth_pigeonhole(x.bwt, x.ref, seq.data(), len, k, nullptr, &scratch) == 0);
+        CHECK(scratch.why == ba::ALN_METH_PH_ROWS_CAP);
+        CHECK(scratch.rows_seen == counted);
+        CHECK(scratch.steps == walked + p0);
+        // the lookup cap is checked first
+        scratch.max_steps = walked - 1;
+        CHECK(ba::aln_meth_pigeonhole(x.bwt, x.ref, seq.data(), len, k, width.data(), &scratch) == 0);
+        CHECK(scratch.why == ba::ALN_METH_PH_NODES_CAP);
+        CHECK(scratch.rows_seen == 0);
+        scratch.max_steps = ba::ALN_METH_PH_NODES;
     }
 }
 

@@ -78,19 +78,43 @@ int aln_meth_ref_load(aln_meth_ref_t *r, const char *orig_prefix, const bntseq_t
 {
 	r->conv_bns = conv_bns;
 	if (meth_orig_ref_load(orig_prefix, &r->bns, &r->pac, n_threads < 1 ? 1 : n_threads) != 0) return -1;
-	return meth_ref_check(r, orig_prefix, conv_bns, "; rebuild with `bwa-mem3 index --meth`");
+	if (meth_ref_check(r, orig_prefix, conv_bns, "; rebuild with `bwa-mem3 index --meth`") != 0) return -1;
+	aln_meth_ref_index_holes(r);
+	return 0;
 }
 
 int aln_meth_ref_adopt(aln_meth_ref_t *r, bntseq_t *orig_bns, uint8_t *orig_pac, const bntseq_t *conv_bns)
 {
 	r->bns = orig_bns;
 	r->pac = orig_pac;
-	return meth_ref_check(r, "(in-memory windows)", conv_bns, " (internal error: the in-memory window references are inconsistent)");
+	if (meth_ref_check(r, "(in-memory windows)", conv_bns, " (internal error: the in-memory window references are inconsistent)") != 0)
+		return -1;
+	aln_meth_ref_index_holes(r);
+	return 0;
+}
+
+void aln_meth_ref_index_holes(aln_meth_ref_t *r)
+{
+	r->hole_bins.clear();
+	if (!r->bns || r->bns->n_holes <= 0) return; // no run to find: aln_meth_amb_bits searches none
+	const uint64_t n_bins = ((uint64_t)r->bns->l_pac >> ALN_METH_HOLE_SHIFT) + 1;
+	r->hole_bins.assign((n_bins + 63) / 64, 0);
+	for (int i = 0; i < r->bns->n_holes; ++i) {
+		const bntamb1_t &a = r->bns->ambs[i];
+		if (a.len <= 0) continue; // no bases
+		// A run before the reference start is malformed: leave the bins unbuilt so that every window
+		// searches the runs, as it does without them, rather than miss that run's bases.
+		if (a.offset < 0) { r->hole_bins.clear(); return; }
+		const uint64_t first = (uint64_t)a.offset >> ALN_METH_HOLE_SHIFT;
+		const uint64_t last = std::min<uint64_t>(((uint64_t)a.offset + (uint64_t)a.len - 1) >> ALN_METH_HOLE_SHIFT, n_bins - 1);
+		for (uint64_t b = first; b <= last; ++b) r->hole_bins[b >> 6] |= 1ULL << (b & 63);
+	}
 }
 
 void aln_meth_ref_free(aln_meth_ref_t *r)
 {
 	meth_orig_ref_free(&r->bns, &r->pac);
+	std::vector<uint64_t>().swap(r->hole_bins);
 }
 
 int aln_meth_header_check(const char *rg_line)
@@ -1636,7 +1660,13 @@ static void resolve_located(aln_meth_slot_t *x, const aln_meth_pend_t &h, int sp
     if (layout_span(key.lay, x->len) != span) {
         fprintf(stderr, "ERROR: --meth search path's gaps (%d) do not give its reference span\n", (int)h.e.n_gapo); exit(1);
     }
-    if (!x->windows.insert(key, 0).second) return;
+    // An ungapped row's window cannot repeat within a read: the read's ungapped hits are distinct
+    // strings of its length (aln_meth_hit keeps one per interval), so their SA rows, and the windows
+    // those rows locate, are distinct; and a gapped key never equals an ungapped one. Under
+    // --known-snvs the read's ALT-window candidates are scored first (aln_meth_score_extras) and
+    // their keys are in the set, so there every row's key is checked against it and kept.
+    const bool dedup = key.lay.n != 0 || g->ref->known_snvs || g->ref->ks_window;
+    if (dedup && !x->windows.insert(key, 0).second) return;
     // A 65535-base read with a deletion spans more than a window holds. Drop the window as
     // unrepresentable, with cost 0 as its bound: any retained placement is then incomplete.
     if (span > ALN_MAX_READ_LEN) {
@@ -1777,13 +1807,19 @@ static inline int pend_score(const aln_meth_slot_t *x, const aln_meth_pend_t &h)
     const gap_opt_t *o = x->grp->opt;
     return (int)((int64_t)o->s_mm * h.e.n_mm + (int64_t)o->s_gapo * h.e.n_gapo + (int64_t)o->s_gape * h.e.n_gape);
 }
+// A slot's place in aln_meth_flush_parked's plan (g->flush_plan): the slot and its next entry.
+struct flush_cursor_t { int slot; size_t at; };
 // Resolve a flush's pending hits in the order they were found, rows k..l in turn, up to limit
 // lookups in all (the ordinary flush, and a doomed certificate read's bind). An interval already
 // resolved (reached again along a path with other gaps) reuses its SA rows: it costs no lookups.
-// A hit left short of its rows marks the read incomplete (ALN_METH_BIND_BEST).
-static void resolve_in_order(aln_meth_group_t *g, aln_meth_slot_t &x, int64_t limit)
+// A hit left short of its rows marks the read incomplete (ALN_METH_BIND_BEST). With a plan cursor,
+// a hit whose rows the plan looked up (same hit, same count) copies them; any other hit looks its
+// rows up here. The plan only caches SA values, each of which depends on its row alone: the count,
+// the lookups charged and every stop are decided here as without it.
+static void resolve_in_order(aln_meth_group_t *g, aln_meth_slot_t &x, int64_t limit, flush_cursor_t *plan = nullptr)
 {
-    for (const auto &h : x.pend) {
+    for (size_t j = 0; j < x.pend.size(); ++j) {
+        const aln_meth_pend_t &h = x.pend[j];
         if (x.stop) break;
         const bwtint_t width = h.l - h.k + 1;
         size_t pos;
@@ -1798,9 +1834,23 @@ static void resolve_in_order(aln_meth_group_t *g, aln_meth_slot_t &x, int64_t li
         const size_t off = x.sa_rows.size();
         x.sa_rows.resize(off + n);
         bwtint_t *rows = x.sa_rows.data() + off;
-        for (int k = 0; k < n; ++k) rows[k] = h.k + k;
-        bwt_sa_batch(g->bwt, rows, n, rows);
-        x.res->n_lookups += n; // every SA value in the batch, even past a CIGAR stop below
+        const aln_meth_group_t::flush_plan_t *e = nullptr;
+        if (plan) {
+            const auto &fp = g->flush_plan;
+            while (plan->at < fp.size() && fp[plan->at].slot == plan->slot && fp[plan->at].hit < j) ++plan->at;
+            if (plan->at < fp.size() && fp[plan->at].slot == plan->slot && fp[plan->at].hit == j && fp[plan->at].n == n)
+                e = &fp[plan->at++];
+        }
+        if (e) {
+            std::copy_n(g->flush_rows.data() + e->off, n, rows);
+            ++g->flush_plan_hits;
+        } else { // no plan, or not as planned (or no rows): look them up here
+            for (int k = 0; k < n; ++k) rows[k] = h.k + k;
+            bwt_sa_batch(g->bwt, rows, n, rows);
+        }
+        // Every SA value in the batch, even past a CIGAR stop below. Rows the flush's plan looked up
+        // for hits this loop never reaches (a CIGAR stop on an earlier hit) are not counted.
+        x.res->n_lookups += n;
         if ((bwtint_t)n == width) x.sa_ix.insert(aln_meth_kl_key_t{h.k, h.l}, off);
         resolve_rows(&x, h, x.sa_rows.data() + off, n, meth_stop_any_t());
         // A CIGAR stop on this interval's looked-up rows is final: keep it over the lookup
@@ -1994,10 +2044,84 @@ static __attribute__((noinline, cold)) void meth_gen_bound(aln_meth_slot_t *x)
 {
     for (const auto &h : x->pend) x->res->horizon = std::min<int64_t>(x->res->horizon, pend_score(x, h));
 }
+// The fresh intervals of parked slot x's flush (pending hits not yet resolved, each (k, l) once,
+// sorted) and its lookup limit (budget: the read's lookup budget). A flush whose pending rows exceed
+// what is left of the budget binds it: the read ends incomplete (ALN_METH_BIND_BEST) whatever those
+// rows resolve to, keeping only a MAPQ-0 best-known placement. Resolve just ALN_METH_BIND_ROWS more
+// rows for that placement rather than the rest of the budget. Earlier flushes are unchanged, so the
+// same reads end incomplete. An interval already resolved (reached again along a path with other
+// gaps) reuses its SA rows: it costs no lookups, so it does not count toward the budget. Two paths
+// can reach one uncached interval in the same flush: its rows are looked up once, so they count once.
+// plan_flush computes it once per planned slot and caches it in g->flush_limits for the flush; the
+// flush computes it here only for a slot the plan skipped.
+static int64_t flush_limit(const aln_meth_slot_t &x, int64_t budget,
+                           const std::vector<std::pair<bwtint_t, bwtint_t>> **fresh_out = nullptr)
+{
+    static thread_local std::vector<std::pair<bwtint_t, bwtint_t>> fresh;
+    fresh.clear();
+    for (const auto &h : x.pend) {
+        size_t pos;
+        if (x.sa_ix.find(aln_meth_kl_key_t{h.k, h.l}, &pos) < 0) fresh.emplace_back(h.k, h.l);
+    }
+    std::sort(fresh.begin(), fresh.end());
+    fresh.erase(std::unique(fresh.begin(), fresh.end()), fresh.end());
+    if (fresh_out) *fresh_out = &fresh;
+    int64_t pending = 0;
+    for (const auto &kl : fresh) pending += (int64_t)(kl.second - kl.first + 1);
+    return pending > budget - x.res->n_lookups ? std::min<int64_t>(budget, x.res->n_lookups + ALN_METH_BIND_ROWS) : budget;
+}
+// Test hook: 0 leaves aln_meth_flush_parked's plan empty, so every hit looks its rows up itself.
+int aln_meth_flush_plan_enable = 1;
+// The rows parked slot i's flush will look up, hit by hit, as resolve_in_order decides them (a hit
+// whose interval is resolved by then needs none), appended to g->flush_rows and g->flush_plan. It
+// cannot foresee a CIGAR stop part way: rows planned past one are looked up but never reached, so
+// never counted (resolve_in_order checks each hit against the plan).
+static void plan_flush(aln_meth_group_t *g, int i, int64_t budget)
+{
+    const aln_meth_slot_t &x = g->slot[i];
+    if (x.stop) return;
+    const std::vector<std::pair<bwtint_t, bwtint_t>> *fresh = nullptr;
+    const int64_t limit = flush_limit(x, budget, &fresh);
+    g->flush_limits[i] = limit;
+    // planned[t]: fresh interval t is looked up in full earlier in this flush, so resolve_in_order
+    // finds it in sa_ix by then. An interval outside fresh is in sa_ix already. Every hit planned
+    // before the current one has all its rows: the plan ends at the first hit left short.
+    static thread_local std::vector<uint8_t> planned;
+    planned.assign(fresh->size(), 0);
+    int64_t lookups = x.res->n_lookups;
+    for (size_t j = 0; j < x.pend.size(); ++j) {
+        const aln_meth_pend_t &h = x.pend[j];
+        const auto it = std::lower_bound(fresh->begin(), fresh->end(), std::make_pair(h.k, h.l));
+        if (it == fresh->end() || *it != std::make_pair(h.k, h.l)) continue; // resolved before this flush
+        uint8_t &done = planned[it - fresh->begin()];
+        if (done) continue;
+        done = 1;
+        const bwtint_t width = h.l - h.k + 1;
+        const int n = (int)std::min<uint64_t>(width, (uint64_t)std::max<int64_t>(0, limit - lookups));
+        if (n > 0) {
+            g->flush_plan.push_back({i, j, g->flush_rows.size(), n});
+            for (int k = 0; k < n; ++k) g->flush_rows.push_back(h.k + k);
+        }
+        lookups += n;
+        if ((bwtint_t)n < width) break;
+    }
+}
 void aln_meth_flush_parked(aln_meth_group_t *g)
 {
     const int64_t budget = g->probe ? (int64_t)ALN_METH_PROBE_ROWS : std::max<int64_t>(0, (int64_t)g->mo->p_best + g->mo->p_second);
     if (budget > 65536) { fprintf(stderr, "ERROR: --meth lookup budget exceeds 65536 rows per read\n"); exit(1); }
+    // The SA rows of every parked slot's hits are looked up in one batch first, so that slots whose
+    // flush holds a row or two (a unique read) overlap their walks. Certificate slots are not planned:
+    // which of their hits are visited, and so their perm_rng draws, depends on the certificates their
+    // earlier chunks fire. Rows are scored, and lookups counted, slot by slot and hit by hit as before.
+    g->flush_rows.clear();
+    g->flush_plan.clear();
+    g->flush_limits.assign(g->n_slots, -1);
+    if (aln_meth_flush_plan_enable)
+        for (int i = 0; i < g->n_slots; ++i)
+            if (g->cores[i].state == GAP_SLOT_PARKED && !g->slot[i].cert) plan_flush(g, i, budget);
+    if (!g->flush_rows.empty()) bwt_sa_batch(g->bwt, g->flush_rows.data(), (int64_t)g->flush_rows.size(), g->flush_rows.data());
+    size_t plan = 0;
     for (int i = 0; i < g->n_slots; ++i) {
         if (g->cores[i].state != GAP_SLOT_PARKED) continue;
         aln_meth_slot_t &x = g->slot[i];
@@ -2011,26 +2135,15 @@ void aln_meth_flush_parked(aln_meth_group_t *g)
             g->cores[i].state = GAP_SLOT_SEARCH;
             continue;
         }
-        // A flush whose pending rows exceed what is left of the budget binds it: the read ends
-        // incomplete (ALN_METH_BIND_BEST) whatever those rows resolve to, keeping only a MAPQ-0
-        // best-known placement. Resolve just ALN_METH_BIND_ROWS more rows for that placement
-        // rather than the rest of the budget. Earlier flushes are unchanged, so the same reads
-        // end incomplete.
-        // An interval already resolved costs no lookups, so it does not count toward the budget;
-        // two paths can reach one uncached interval in the same flush: its rows are looked up once.
-        static thread_local std::vector<std::pair<bwtint_t, bwtint_t>> fresh;
-        fresh.clear();
-        for (const auto &h : x.pend) {
-            size_t pos;
-            if (x.sa_ix.find(aln_meth_kl_key_t{h.k, h.l}, &pos) < 0) fresh.emplace_back(h.k, h.l);
-        }
-        std::sort(fresh.begin(), fresh.end());
-        fresh.erase(std::unique(fresh.begin(), fresh.end()), fresh.end());
-        int64_t limit = budget, pending = 0;
-        for (const auto &kl : fresh) pending += (int64_t)(kl.second - kl.first + 1);
-        if (pending > budget - x.res->n_lookups)
-            limit = std::min<int64_t>(budget, x.res->n_lookups + ALN_METH_BIND_ROWS);
-        resolve_in_order(g, x, limit);
+        while (plan < g->flush_plan.size() && g->flush_plan[plan].slot < i) ++plan; // hits never reached
+        flush_cursor_t cur{i, plan};
+        // The limit plan_flush cached is the one flush_limit would give now: it depends only on this
+        // slot's pending hits, sa_ix and n_lookups, which the batched SA lookup leaves unchanged, and
+        // resolving slots j < i touches only their own state. A stopped slot resolves nothing
+        // (resolve_in_order ends at once), so its limit is never read.
+        const int64_t limit = x.stop ? 0 : g->flush_limits[i] >= 0 ? g->flush_limits[i] : flush_limit(x, budget);
+        resolve_in_order(g, x, limit, &cur);
+        plan = cur.at;
         if (x.gen && x.res->flags) meth_gen_bound(&x);
         x.pend.clear();
         g->cores[i].state = GAP_SLOT_SEARCH;
