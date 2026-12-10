@@ -450,6 +450,45 @@ reviews:
         scan warnings and errors) against an output built in memory, and
         checks every action as it is popped; confirm it still covers the
         change.
+    - path: "src/{cohort_engine,mem_dist,mem_dist_local}.{cpp,h}"
+      instructions: >-
+        The split-run seam in main_mem (mem_dist.h: g_mem_dist, NULL in an
+        ordinary run), the rank-side engine and the test-only single-process
+        driver. A rank aligns some of the input's batches with the unchanged
+        pipeline, so its output is right only if each batch's reads are
+        numbered from the batch's place in the whole input and its text is cut
+        whole. Flag: any change to what an ordinary run (g_mem_dist NULL) does,
+        beyond a pointer test per site; aux->n_processed set on an item other
+        than a batch's first item that carries reads (a later slice, or the
+        read-less item that flushes a sliced batch); a paired batch's text cut
+        or handed on other than on the item whose item_written count is the
+        batch's whole read count, or a count other than that (a cohort the
+        reader cut elsewhere than the border search) not stopping the run; a
+        single-end batch's text cut or handed on other than after the item
+        that brings its items' summed item_written counts to the batch's read
+        count (each slice is a whole item, mem_slices_are_items in fastmap.h),
+        or a sum that passes the batch's count not stopping the run; the
+        engine deciding paired or single-end other than by that helper; an
+        item larger than its batch's remaining reads, or a first or last read
+        whose name hash differs from the descriptor's, not stopping the run; next_batch called after a batch
+        with cohort_desc_t.last, or any wait for the driver before the reader
+        has finished the batch in hand (a coordinator can hold the next batch
+        back until this one is written, so that deadlocks); state shared by the
+        read, process and write steps touched without the engine's lock; a
+        memory segment not released exactly once; a mode the split cannot
+        reproduce (--bam, --meth, --legacy-reader, --profile) accepted on more
+        than one rank; a driver or main_mem relying on finish after a failure
+        inside the pipeline, which ends the process through err_fatal (see
+        "Failures" in mem_dist.h); and any of the engine or driver objects
+        pulled into the default bwa-mem3 binary
+        (test/regression/dist_objects_unlinked.sh). test/unit/test_cohort_engine.cpp
+        drives the hooks and sources against the test's own batches (rebases,
+        cuts, batches queued ahead of the write step, failures, and the reader
+        asking for a batch only after the one before), and
+        test/regression/dist_subset_identity.sh compares 1 to 4 processes'
+        merged and jointly written output with the ordinary run's, including
+        a leg whose requests for a batch wait for the earlier batches; confirm
+        both still cover the change.
     - path: "src/fast_reader_bseq.c"
       instructions: >-
         cohort_scan_next (src/cohort_border.c) copies the batch loop of
