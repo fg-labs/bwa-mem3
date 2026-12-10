@@ -1436,6 +1436,18 @@ jobs:
         if: matrix.use_mimalloc == '1'
         run: test/mimalloc_loaded_test.sh ./bwa-mem3
 
+      - name: free(NULL) before mimalloc's first allocation
+        # Issue #781; see test/mimalloc_free_before_init_test.c. Runs on every
+        # row: the test itself decides whether it applies (Linux with
+        # USE_MIMALLOC=1) and prints SKIP otherwise, so the row's USE_MIMALLOC
+        # is passed. It does not depend on .build-flags, so arch= is not needed.
+        # CC comes from the job-level env.
+        env:
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          make mimalloc_free_before_init_test USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          ./mimalloc_free_before_init_test
+
       - name: Verify mimalloc is NOT linked (when disabled)
         if: matrix.use_mimalloc == '0'
         run: |

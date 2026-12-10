@@ -41,7 +41,7 @@ Note the version string has **no leading `v`** (it mirrors `version.txt`, e.g. `
 ./bwa-mem3 version
 # Example output on a release tag:
 # 0.4.0
-# mimalloc 3.3.0        ← if USE_MIMALLOC=1
+# mimalloc 3.4.5 (active)  ← if USE_MIMALLOC=1
 ```
 
 On a commit past the tag the string carries the short SHA suffix:

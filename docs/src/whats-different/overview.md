@@ -25,7 +25,7 @@ The exhaustive per-PR record is git history and the [GitHub PR list](https://git
 
 ## Notable fork-level changes
 
-- **Vendored mimalloc allocator**: `ext/mimalloc` is pinned at `v3.3.0` and
+- **Vendored mimalloc allocator**: `ext/mimalloc` is pinned at `v3.4.5` and
   linked into every binary by default (`USE_MIMALLOC=1`). Linux uses
   `--whole-archive` static linkage; macOS uses dyld-interposed shared linkage.
   `USE_MIMALLOC=1` is the supported and recommended default on all
