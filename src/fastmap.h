@@ -103,6 +103,16 @@ typedef struct {
 	void (*item_written)(void *ctx, int n_seqs);
 } ktp_item_hooks_t;
 
+/* Whether the read step writes each slice of a sliced batch as a whole item of
+ * its own: for single-end input, where nothing about a read depends on which
+ * reads share its batch. A paired batch's slices stay one batch until the item
+ * that completes it. The read step and a layer that counts a batch's items
+ * (cohort_engine) both decide by this one rule. */
+static inline int mem_slices_are_items(const mem_opt_t *opt)
+{
+	return !(opt->flag & MEM_F_PE);
+}
+
 typedef struct {
 	kseq_t *ks, *ks2;
 	/* Fast-path reader (default). When legacy_reader is set, the gzFile/kseq

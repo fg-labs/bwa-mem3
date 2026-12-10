@@ -507,12 +507,18 @@ endif
 LIBS    += $(HTSLIB_static_LIBS)
 LDFLAGS += $(HTSLIB_static_LDFLAGS)
 # Non-kernel objects: always compiled once at the baseline ISA and linked into
-# libbwa.a on every build (arm64 and x86 alike). src/offset_writer.o,
-# src/text_chunks.o (the offset writer for a run split over several processes,
-# and the buffer list it writes from), src/cohort_sink.o (the in-memory SAM
-# text stream for such a run) and src/cohort_coord.o (the run's coordinator)
-# are used by no code in bwa-mem3 yet, so the linker leaves them out of the
-# binary; they are in the library for the unit tests, which link libbwa.a.
+# libbwa.a on every build (arm64 and x86 alike). The objects of a run split
+# over several processes -- src/offset_writer.o and src/text_chunks.o (the
+# offset writer and the buffer list it writes from), src/cohort_sink.o (the
+# in-memory SAM text stream), src/cohort_coord.o (the coordinator),
+# src/cohort_border.o (the batch-border search), src/read_source.o (the
+# segment byte source), src/cohort_engine.o (the rank side) and
+# src/mem_dist_local.o (the test-only single-process driver, empty unless
+# TESTING_BUILD=1) -- are reached from main_mem only through g_mem_dist, which
+# an ordinary build never sets, so the linker leaves them out of the default
+# binary (test/regression/dist_objects_unlinked.sh checks it with nm). They are
+# in the library for the unit tests, which link libbwa.a, and a TESTING_BUILD=1
+# binary links them through the test-only driver.
 OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/kstring.o src/bntseq.o src/bwamem.o src/seed_order.o src/profiling.o \
 			src/compat_target.o \
@@ -525,7 +531,8 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
 			src/rescue_band_avx512.o src/alt_lift.o src/offset_writer.o src/text_chunks.o src/cohort_sink.o \
-			src/cohort_coord.o
+			src/cohort_coord.o src/cohort_border.o src/read_source.o src/cohort_engine.o \
+			src/mem_dist_local.o
 
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
 # and linked directly via KERNEL_TIER_OBJS_LINK. The dispatch wrappers in
@@ -1660,6 +1667,8 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	./cohort_border_test
 	./read_source_test
 	BWA_MEM3=./bwa-mem3 ./test/regression/version_banner.sh
+	if [ -z "$(TESTING_BUILD)" ]; then BWA_MEM3=./bwa-mem3 ./test/regression/dist_objects_unlinked.sh; \
+	else echo "SKIP: dist_objects_unlinked.sh checks a default build only (TESTING_BUILD is set)"; fi
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/meth_index_output.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_budget_preflight.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_overwrite.sh
@@ -1722,7 +1731,8 @@ shell-fix:
 # Regression tests that require a binary built with TESTING_BUILD=1
 # (enables the BWAMEM3_TESTING_HOST_TIER, BWAMEM3_TESTING_WRITE_DELAY_MS,
 # BWAMEM3_TESTING_HOLD_LAST_ITEM, BWAMEM3_TESTING_READ_ID_BASE and
-# BWAMEM3_TESTING_ITEM_LOG env-var injection hooks). Not invoked by
+# BWAMEM3_TESTING_ITEM_LOG env-var injection hooks, and the BWAMEM3_TESTING_DIST
+# single-process driver of a split run). Not invoked by
 # the default `test` target because it requires a non-production build.
 # CI invokes this target on the canonical row, after rebuilding in-row with
 # TESTING_BUILD=1 (see "SIMD floor enforcement" in .github/workflows/ci.yml).
@@ -1735,6 +1745,7 @@ test-injection: bwa-mem3
 		./test/regression/host_floor_enforce.sh
 	BWA_MEM3_TESTING=./bwa-mem3 ./test/regression/stream_output_order.sh
 	BWA_MEM3_TESTING=./bwa-mem3 ./test/regression/item_hooks.sh
+	BWA_MEM3_TESTING=./bwa-mem3 ./test/regression/dist_subset_identity.sh
 
 test/kswv_nrow_zero_test.o: test/kswv_nrow_zero_test.cpp
 	$(CXX) -c $(BASE_CXXFLAGS) -march=native $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
