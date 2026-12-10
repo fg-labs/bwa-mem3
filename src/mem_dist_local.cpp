@@ -44,6 +44,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <cstdarg>
+#include <cstdio>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -58,6 +60,7 @@
 #include "cohort_border.h"
 #include "cohort_engine.h"
 #include "fast_reader.h"
+#include "fast_reader_bseq.h"
 #include "fr_fastq.h"
 #include "io_utils.h"
 #include "offset_writer.h"
@@ -111,7 +114,23 @@ struct local_t {
  * destructors (src/mem_dist.h, "Failures"). */
 local_t &g_local = *new local_t;
 
-#define LOCAL_ERR(...) (fprintf(stderr, "[E::mem_dist_local] " __VA_ARGS__), fputc('\n', stderr), -1)
+/* "[E::mem_dist_local] <message>" and its newline in one write, since the
+ * other ranks' processes may share this stderr; -1, so `return LOCAL_ERR(...)`. */
+__attribute__((format(printf, 1, 2))) int local_err(const char *fmt, ...)
+{
+    char line[4096];
+    const int pre = snprintf(line, sizeof(line), "[E::mem_dist_local] ");
+    va_list ap;
+    va_start(ap, fmt);
+    const int got = vsnprintf(line + pre, sizeof(line) - (size_t)pre - 1, fmt, ap);
+    va_end(ap);
+    size_t n = (size_t)pre + (got < 0 ? 0 : (size_t)got);
+    if (n > sizeof(line) - 2) n = sizeof(line) - 2;
+    line[n++] = '\n';
+    fwrite(line, 1, n, stderr);
+    return -1;
+}
+#define LOCAL_ERR(...) local_err(__VA_ARGS__)
 
 bool pass2(const local_t &l) { return !l.lengths_path.empty(); }
 
@@ -388,7 +407,7 @@ int scan_inputs(local_t *l, const mem_dist_run_t *r, std::vector<cohort_desc_t> 
              * the rank that reads it; one after the last batch (a 2nd input
              * longer than the 1st) is read by no rank, so rank 0 says it. */
             if (warn != NULL && got == 0 && l->rank == 0)
-                fprintf(stderr, "[W::bseq_read_fast] %s\n", warn);
+                fprintf(stderr, "[W::" BSEQ_READ_FAST_TAG "] %s\n", warn);
             if (got == 1) {
                 all->push_back(d);
                 continue;

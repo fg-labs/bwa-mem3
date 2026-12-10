@@ -75,8 +75,9 @@ struct mem_dist_ops_t {
      * path, or NULL for standard output. NULL on failure. */
     FILE *(*open_output)(void *ctx, const char *out_path);
     /* Called once the SAM header has been written to that stream, on every
-     * rank: the root writes it out, and every rank may use its length (where
-     * the first batch starts) or check that it matches the root's. */
+     * rank: the root writes it out (here, or in run once the ranks have been
+     * compared), and every rank may use its length (where the first batch
+     * starts) or check that it matches the root's. */
     int   (*header_done)(void *ctx);
     /* Install the readers and hooks in r->aux, call r->run_pipeline, and
      * return when this process's batches are all aligned and their text
@@ -109,6 +110,10 @@ struct mem_dist_ops_t {
      * "Failures" above). */
     int   (*finish)(void *ctx);
 };
+
+/* What main_mem prints when it cannot open the -o file (a printf format with
+ * one %s, the path), for a driver that reports the same failure. */
+#define MEM_OUT_OPEN_ERROR "Error: can't open %s output file\n"
 
 /* The driver of this process, or NULL in an ordinary run (the default). Set
  * before main_mem is called; main_mem reads it once. */

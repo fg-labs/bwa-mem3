@@ -191,7 +191,7 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
                            read_arena_t **arena_out, int copy_comment, int pack_seq)
 {
     /* Messages keep the name bseq_read_fast had before pack_seq was added. */
-    static const char bseq_fn[] = "bseq_read_fast";
+    static const char bseq_fn[] = BSEQ_READ_FAST_TAG;
     fr_fastq_t *p1 = (fr_fastq_t *)ks1_, *p2 = (fr_fastq_t *)ks2_;
     int64_t size = 0, m, n;
     bseq1_t *seqs;

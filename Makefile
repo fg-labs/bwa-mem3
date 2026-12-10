@@ -514,7 +514,10 @@ LDFLAGS += $(HTSLIB_static_LDFLAGS)
 # src/cohort_border.o (the batch-border search), src/read_source.o (the
 # segment byte source), src/cohort_engine.o (the rank side) and
 # src/mem_dist_local.o (the test-only single-process driver, empty unless
-# TESTING_BUILD=1) -- are reached from main_mem only through g_mem_dist, which
+# TESTING_BUILD=1), src/dist_fingerprint.o (what the processes of a split
+# run compare before they start) and src/mpi_mem_util.o (the MPI driver's
+# MPI-free parts) -- are reached from main_mem only through g_mem_dist (or,
+# for the last, only from bwa-mem3.mpi's driver), which
 # an ordinary build never sets, so the linker leaves them out of the default
 # binary (test/regression/dist_objects_unlinked.sh checks it with nm). They are
 # in the library for the unit tests, which link libbwa.a, and a TESTING_BUILD=1
@@ -532,7 +535,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
 			src/rescue_band_avx512.o src/alt_lift.o src/offset_writer.o src/text_chunks.o src/cohort_sink.o \
 			src/cohort_coord.o src/cohort_border.o src/read_source.o src/cohort_engine.o \
-			src/mem_dist_local.o
+			src/mem_dist_local.o src/dist_fingerprint.o src/mpi_mem_util.o
 
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
 # and linked directly via KERNEL_TIER_OBJS_LINK. The dispatch wrappers in
@@ -995,7 +998,7 @@ endif
 # target as permanently out of date, so listing them relinked all nine on every
 # invocation. Their own rules (and the generated .d header deps this Makefile
 # now emits) already decide when a relink is needed.
-.PHONY:all myall arm64 clean single all-single print-mimalloc-config test test-injection FORCE pgo-generate pgo-use pgo-clean profile-build profile-clean lto-build lto-clean docs docs-serve docs-cli docs-rescue-knobs docs-clean docs-install-tools
+.PHONY:all myall arm64 clean single all-single print-mimalloc-config test test-injection test-mpi FORCE pgo-generate pgo-use pgo-clean profile-build profile-clean lto-build lto-clean docs docs-serve docs-cli docs-rescue-knobs docs-clean docs-install-tools
 .SUFFIXES:.cpp .c .o
 
 .cpp.o:
@@ -1093,7 +1096,79 @@ $(FLAGS_STAMP): FORCE
 
 src/main.o $(OBJS) $(KERNEL_TIER_OBJS) $(NATIVE_KERNEL_OBJS) $(STANDALONE_TEST_OBJS) $(LIBSAIS_OBJS): $(FLAGS_STAMP)
 
-all:$(EXE)
+# ---- The MPI flavour: bwa-mem3.mpi -----------------------------------------
+# A second executable, built from the same objects as bwa-mem3 plus two of its
+# own: src/main.mpi.o (src/main.cpp compiled with -DUSE_MPI) and src/mpi_mem.o
+# (the MPI driver, the only code that includes <mpi.h>). It aligns one run's
+# batches on several MPI ranks and writes what bwa-mem3 writes
+# (docs/src/user-guide/mpi.md). bwa-mem3 itself never links MPI.
+#
+#   USE_MPI unset   build bwa-mem3.mpi too when an MPI compiler wrapper
+#                   ($(MPICC), default mpicc) is found and its flags build an
+#                   MPI program; skip it otherwise (with a note when the
+#                   flags do not work)
+#   USE_MPI=1       build it, and fail when no MPI is found
+#   USE_MPI=0       never build it
+#
+# The flags come from MPI_CPPFLAGS and MPI_LIBS when either is set, else from
+# the wrapper (scripts/mpi_flags.sh: Open MPI's --showme, MPICH's -compile_info
+# / -link_info, or pkg-config). Only flags are taken from the wrapper: the MPI
+# objects are compiled and linked with this tree's $(CXX) and flags, so the
+# two executables differ only in those two objects. The MPI flags are kept out
+# of FLAGS_SIG and get a stamp of their own, so building one flavour after the
+# other recompiles only the two MPI objects.
+MPI_EXE     := bwa-mem3.mpi
+MPICC       ?= mpicc
+MPI_FLAGS_STAMP = .build-flags-mpi
+MPI_OBJS    = src/main.mpi.o src/mpi_mem.o
+ifneq ($(USE_MPI),0)
+ifeq ($(ENFORCE_COMPILER_FLOOR),1)
+ifeq ($(strip $(MPI_CPPFLAGS)$(MPI_LIBS)),)
+    MPI_CPPFLAGS := $(shell sh scripts/mpi_flags.sh compile '$(MPICC)' 2>/dev/null)
+    MPI_LIBS     := $(shell sh scripts/mpi_flags.sh link '$(MPICC)' 2>/dev/null)
+endif
+endif
+endif
+MPI_FOUND := $(if $(strip $(MPI_LIBS)),1)
+# The flags are a C wrapper's, so they link only the C library (-lmpi). An MPI
+# built with its deprecated C++ bindings (Debian's Open MPI, for one) pulls them
+# in from <mpi.h> when it is compiled as C++, and the link then fails on their
+# symbols; these keep <mpi.h> to the C API, which is all mpi_mem.cpp uses.
+MPI_SKIP_CXX := -DOMPI_SKIP_MPICXX=1 -DMPICH_SKIP_MPICXX=1
+# Unset USE_MPI only builds bwa-mem3.mpi when those flags work: a test program
+# that calls MPI_Init must compile and link with $(CXX). A stale or broken MPI
+# on PATH is then skipped with a note instead of failing the default build;
+# USE_MPI=1 skips the probe, so a broken MPI fails there with the real error.
+ifeq ($(USE_MPI),)
+ifeq ($(MPI_FOUND),1)
+ifeq ($(ENFORCE_COMPILER_FLOOR),1)
+    MPI_PROBE := $(shell printf '\043include <mpi.h>\nint main(int c, char **v) { MPI_Init(&c, &v); return MPI_Finalize(); }\n' | $(CXX) -x c++ $(MPI_SKIP_CXX) $(MPI_CPPFLAGS) - -o /dev/null -x none $(MPI_LIBS) > /dev/null 2>&1 && echo ok)
+    ifneq ($(MPI_PROBE),ok)
+        $(info NOTE: not building $(MPI_EXE): '$(MPICC)' gives MPI flags that $(CXX) cannot build an MPI program with; make USE_MPI=1 shows the error, USE_MPI=0 skips this check.)
+        MPI_FOUND :=
+    endif
+endif
+endif
+endif
+ifeq ($(USE_MPI),1)
+ifeq ($(ENFORCE_COMPILER_FLOOR),1)
+ifneq ($(MPI_FOUND),1)
+    $(error USE_MPI=1, but no MPI was found: '$(MPICC)' is not an MPI compiler wrapper this build can ask for flags (Open MPI or MPICH). Install one, set MPICC=<path to mpicc>, or set MPI_CPPFLAGS and MPI_LIBS)
+endif
+endif
+endif
+# What `all` (and the x86 single-binary build) builds besides bwa-mem3: the
+# MPI flavour unless USE_MPI=0, when MPI was found. The PGO, profiling and LTO
+# builds pass USE_MPI=0, as bwa-mem3.mpi has a fixed name their EXE does not
+# change, so their flags would land in the ordinary bwa-mem3.mpi.
+MPI_ALL := $(if $(filter 0,$(USE_MPI)),,$(if $(MPI_FOUND),$(MPI_EXE)))
+export MPI_FLAGS_SIG := MPI_CPPFLAGS=$(MPI_SKIP_CXX) $(MPI_CPPFLAGS)|MPI_LIBS=$(MPI_LIBS)
+
+$(MPI_FLAGS_STAMP): FORCE
+	@printf '%s\n' "$$MPI_FLAGS_SIG" > $@.tmp
+	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
+
+all:$(EXE) $(MPI_ALL)
 
 # Note: simd_dispatch.cpp is compiled at the regular BASELINE_ARCH like
 # every other non-kernel TU. An earlier draft of this PR compiled it at
@@ -1161,7 +1236,7 @@ endif
 # Internal: builds the single binary with the BASELINE_ARCH tier for
 # non-kernel TUs and links all KERNEL_TIER_OBJS_LINK on top.
 .PHONY: all-single
-all-single: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) $(KERNEL_TIER_OBJS_LINK) src/main.o
+all-single: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) $(KERNEL_TIER_OBJS_LINK) src/main.o $(MPI_ALL)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(KERNEL_TIER_OBJS_LINK) $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $(EXE)
 
 # ARM64/Apple Silicon build target - single binary, no multi-binary launcher needed
@@ -1173,6 +1248,23 @@ arm64:
 
 $(EXE):$(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) src/main.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
+
+# The MPI flavour (see "The MPI flavour" above): linked as bwa-mem3 is (with
+# the x86 single-binary build's per-tier kernels when that build asks for it),
+# with the two MPI objects in place of src/main.o and the MPI library last.
+$(MPI_EXE): $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) $(KERNEL_TIER_OBJS_LINK) $(MPI_OBJS)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) $(MPI_OBJS) $(KERNEL_TIER_OBJS_LINK) $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) $(MPI_LIBS) -o $@
+
+$(MPI_OBJS): $(FLAGS_STAMP) $(MPI_FLAGS_STAMP) src/version.h
+MPI_REQUIRE = @if [ -z '$(strip $(MPI_LIBS))' ]; then echo "error: building $@ needs MPI: install Open MPI or MPICH, set MPICC=<path to mpicc>, or set MPI_CPPFLAGS and MPI_LIBS" >&2; exit 1; fi
+
+src/main.mpi.o: src/main.cpp
+	$(MPI_REQUIRE)
+	$(CXX) -c $(CXXFLAGS) $(LTO_CFLAGS) $(CPPFLAGS) -DUSE_MPI $(MPI_SKIP_CXX) $(INCLUDES) $(MPI_CPPFLAGS) $(DEPFLAGS) $< -o $@
+
+src/mpi_mem.o: src/mpi_mem.cpp
+	$(MPI_REQUIRE)
+	$(CXX) -c $(CXXFLAGS) $(LTO_CFLAGS) $(CPPFLAGS) -DUSE_MPI $(MPI_SKIP_CXX) $(INCLUDES) $(MPI_CPPFLAGS) $(DEPFLAGS) $< -o $@
 
 # Regression test for issue 38 / upstream PR 289: exercises an all-len1==0
 # batch that drives each SIMD kswv kernel through the nrow==0 path. Without
@@ -1708,6 +1800,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	./test/regression/debug_macro_flag_lint_selftest.sh
 	./test/regression/debug_macro_flag_lint.sh
 	./test/regression/time_command_selftest.sh
+	bash ./test/regression/mpi_build_config.sh
 	bash ./test/run_unit_tests_selftest.sh
 	./test/regression/shell_lint_selftest.sh
 	./test/regression/shell_lint.sh
@@ -1746,6 +1839,13 @@ test-injection: bwa-mem3
 	BWA_MEM3_TESTING=./bwa-mem3 ./test/regression/stream_output_order.sh
 	BWA_MEM3_TESTING=./bwa-mem3 ./test/regression/item_hooks.sh
 	BWA_MEM3_TESTING=./bwa-mem3 ./test/regression/dist_subset_identity.sh
+
+# The MPI flavour against the default binary built from the same tree: 1 to 4
+# ranks must write what one process writes (test/regression/mpi_identity.sh).
+# Needs an MPI launcher: MPIRUN (default mpirun) and MPIRUN_FLAGS are passed
+# through from the environment. Not part of `test`, which needs no MPI.
+test-mpi: bwa-mem3 $(MPI_EXE)
+	BWA_MEM3=./bwa-mem3 BWA_MEM3_MPI=./$(MPI_EXE) ./test/regression/mpi_identity.sh
 
 test/kswv_nrow_zero_test.o: test/kswv_nrow_zero_test.cpp
 	$(CXX) -c $(BASE_CXXFLAGS) -march=native $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
@@ -1990,6 +2090,7 @@ clean: pgo-clean profile-clean lto-clean
 	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test read_source_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
 	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test \
 	    fr_fastq_src_test fr_fastq_diff_test fast_reader_selftest fr_fastq_bench
+	rm -f $(MPI_EXE) $(MPI_FLAGS_STAMP)
 	rm -f $(LIBSAIS_OBJS) $(LIBSAIS_OBJS:.o=.d)
 	rm -f src/*.gcno src/*.gcda
 	$(MAKE) -C test clean
@@ -2097,13 +2198,13 @@ endif
 
 pgo-generate:
 	rm -f src/*.o $(BWA_LIB)
-	$(MAKE) arch=$(PGO_ARCH) EXE=$(PGO_INSTR_EXE) EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) -fprofile-generate=$(PGO_PROFILE_DIR)" CXX="$(CXX)" all
+	$(MAKE) arch=$(PGO_ARCH) EXE=$(PGO_INSTR_EXE) EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) -fprofile-generate=$(PGO_PROFILE_DIR)" CXX="$(CXX)" USE_MPI=0 all
 	@echo "PGO instrumented binary built: $(PGO_INSTR_EXE) (arch=$(PGO_ARCH), profile dir=$(PGO_PROFILE_DIR))"
 	@echo "Run training workload with $(PGO_INSTR_EXE), then: make pgo-use PGO_ARCH=$(PGO_ARCH) PGO_PROFILE_DIR=$(PGO_PROFILE_DIR)"
 
 pgo-use:
 	rm -f src/*.o $(BWA_LIB)
-	$(MAKE) arch=$(PGO_ARCH) EXE=$(PGO_FINAL_EXE) EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) -fprofile-use=$(PGO_PROFILE_DIR) -fprofile-correction" CXX="$(CXX)" all
+	$(MAKE) arch=$(PGO_ARCH) EXE=$(PGO_FINAL_EXE) EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) -fprofile-use=$(PGO_PROFILE_DIR) -fprofile-correction" CXX="$(CXX)" USE_MPI=0 all
 	@echo "PGO optimized binary built: $(PGO_FINAL_EXE) (arch=$(PGO_ARCH))"
 
 pgo-clean:
@@ -2132,7 +2233,7 @@ endif
 #        ./bwa-mem3.profile mem -t N idx r1.fq.gz r2.fq.gz
 profile-build:
 	rm -f src/*.o $(BWA_LIB)
-	$(MAKE) arch=$(PROFILE_ARCH) EXE=bwa-mem3.profile EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) -DDISABLE_OUTPUT" CXX="$(CXX)" all
+	$(MAKE) arch=$(PROFILE_ARCH) EXE=bwa-mem3.profile EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) -DDISABLE_OUTPUT" CXX="$(CXX)" USE_MPI=0 all
 	@echo "Compute-only profile binary: bwa-mem3.profile (arch=$(PROFILE_ARCH), output I/O skipped)"
 	# Drop variant-flagged objects from the shared cache so a subsequent
 	# `make all` doesn't relink stale -DDISABLE_OUTPUT objects.
@@ -2210,7 +2311,7 @@ lto-build:
 	  case "$$CXX_VERSION" in *clang*) LTO_FLAG=-flto=thin ;; *) LTO_FLAG=-flto=$$LTO_JOBS ;; esac; \
 	  echo "LTO_FLAG=$$LTO_FLAG (cxx: $$CXX_VERSION, arch: $(LTO_ARCH), lto-jobs: $$LTO_JOBS)"; \
 	  MAKEFLAGS= MAKEOVERRIDES= \
-	    $(MAKE) -j1 arch=$(LTO_ARCH) EXE=bwa-mem3.lto BWA_LTO_MODE=off EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) $$LTO_FLAG -fno-semantic-interposition" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" CXX="$(CXX)" all
+	    $(MAKE) -j1 arch=$(LTO_ARCH) EXE=bwa-mem3.lto BWA_LTO_MODE=off EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) $$LTO_FLAG -fno-semantic-interposition" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" CXX="$(CXX)" USE_MPI=0 all
 	@echo "LTO binary: bwa-mem3.lto (arch=$(LTO_ARCH))"
 	# Drop variant-flagged objects from the shared cache so a subsequent
 	# `make all` doesn't relink stale -flto / -fno-semantic-interposition

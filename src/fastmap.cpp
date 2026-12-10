@@ -6246,7 +6246,7 @@ reads_opened:
         } else if (is_o) {
             aux.fp = fopen(out_path, "w");
             if (aux.fp == NULL) {
-                fprintf(stderr, "Error: can't open %s output file\n", out_path);
+                fprintf(stderr, MEM_OUT_OPEN_ERROR, out_path);
                 mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
                 free(opt);
                 delete aux.fmi;

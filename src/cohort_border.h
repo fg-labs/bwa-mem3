@@ -112,6 +112,12 @@ void cohort_scan_free(cohort_scan_t *s);
  * that is the hash in cohort_desc_t's first_name_hash and last_name_hash. */
 uint64_t cohort_name_hash(const char *name, size_t len);
 
+/* The same hash continued from `h`, for a text held in pieces: start from
+ * COHORT_FNV_OFFSET and pass each piece's result on to the next.
+ * cohort_name_hash(name, len) is cohort_fnv1a(COHORT_FNV_OFFSET, name, len). */
+#define COHORT_FNV_OFFSET 0xcbf29ce484222325ULL
+uint64_t cohort_fnv1a(uint64_t h, const void *data, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

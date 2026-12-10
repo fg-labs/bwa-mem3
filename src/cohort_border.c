@@ -46,14 +46,19 @@ void cohort_scan_free(cohort_scan_t *s)
  * test/cohort_border_test.c). mem_tie_break_id (bwamem.cpp) hashes names with
  * the same constants but a different function (to the first NUL, then
  * hash_64), so the two are not shared. */
-uint64_t cohort_name_hash(const char *name, size_t len)
+uint64_t cohort_fnv1a(uint64_t h, const void *data, size_t len)
 {
-    uint64_t h = 0xcbf29ce484222325ULL;
+    const unsigned char *p = (const unsigned char *)data;
     for (size_t i = 0; i < len; i++) {
-        h ^= (unsigned char)name[i];
+        h ^= p[i];
         h *= 0x100000001b3ULL;
     }
     return h;
+}
+
+uint64_t cohort_name_hash(const char *name, size_t len)
+{
+    return cohort_fnv1a(COHORT_FNV_OFFSET, name, len);
 }
 
 /* The hash of a name as the reader stores it: bseq_read_fast copies the name

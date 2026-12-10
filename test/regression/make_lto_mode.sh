@@ -580,13 +580,15 @@ else
             fi
             # Run outside the project so no flags stamp, version header or
             # production object can be modified by these synthetic overrides.
+            # USE_MPI=0: on a host with MPI, all-single would also build
+            # bwa-mem3.mpi, from a src/main.cpp the fixture does not have.
             if ! (
                 cd "$collision"
                 "$collision_make" -f "$root/Makefile" -o ext/htslib/htslib_static.mk \
                     -o .build-flags -o src/main.o -o "$collision/empty.a" \
                     "$goal" "CXX=$collision_cxx" "CC=$collision_cc" \
                     UNAME_M=x86_64 UNAME_S=Linux arch=avx2 ARM_TUNE= \
-                    VERSION_STRING=collision EXE=collision-bin USE_MIMALLOC=0 ZLIBNG_USE_VENDORED=0 \
+                    VERSION_STRING=collision EXE=collision-bin USE_MIMALLOC=0 ZLIBNG_USE_VENDORED=0 USE_MPI=0 \
                     "BWA_LIB=$collision/empty.a" "HTS_LIB=$collision/empty.a" OBJS= \
                     LIBSAIS_OBJS= KERNEL_TIER_OBJS= "${tier[@]}" \
                     CXXFLAGS=-O2 CPPFLAGS= 'LDFLAGS=-v -Wl,-t' \

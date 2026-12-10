@@ -489,6 +489,54 @@ reviews:
         merged and jointly written output with the ordinary run's, including
         a leg whose requests for a batch wait for the earlier batches; confirm
         both still cover the change.
+    - path: "src/{mpi_mem,mpi_mem_util,dist_fingerprint}.{cpp,h}"
+      instructions: >-
+        The MPI driver (bwa-mem3.mpi only, make USE_MPI=1) and the settings
+        fingerprint every rank compares with rank 0's. Rank 0 scans the input,
+        the coordinator (src/cohort_coord.h) places each batch, and every rank
+        aligns its batches through the engine; the output must be the
+        single-process output byte for byte. Flag: an MPI call from any thread
+        but the main one (MPI_THREAD_FUNNELED), or a blocking MPI call that can
+        wait on a rank that is itself blocked (every data send is MPI_Isend;
+        the receive for a batch's data must follow its header); a byte range
+        written by two ranks, or a block written by a rank other than the one
+        the out_plan rule gives it; the temporary output renamed before every
+        rank reported a clean close and the file size matched the
+        coordinator's total, or left behind on a failure rank 0 sees; the
+        default bwa-mem3 changed or linking MPI or this driver
+        (test/regression/dist_objects_unlinked.sh); an atexit or signal
+        handler that waits, locks, allocates or touches a C++ object with a
+        destructor (see "Failures" in src/mem_dist.h); a rank other than 0
+        printing anything but its real errors, without its rank prefix; a
+        setting that changes batch borders or alignment (argv, task_size,
+        flags, threads, the header, the reference, word size, byte order)
+        not in the fingerprint, or a mismatch not stopping the run before
+        alignment; the output opened, truncated or written (header included)
+        before the ranks have been compared; successful opening of an output
+        path treated as shared-file identity without a fresh marker read through
+        the actual retained regular descriptor, peer writes before that check,
+        or the marker removed before every peer checked it; loaded contig names,
+        annotations, effective ALT flags or ALT projection/exclusion table
+        contents omitted because a supplied -H header happens to match.
+        The knob parsers
+        (BWA_MEM3_MPI_OUT_BLOCK, _WINDOW, _FSYNC) read on rank 0 only must
+        reject malformed values with a warning and the default. Logic that
+        needs no MPI belongs in src/mpi_mem_util.cpp, where unit tests reach
+        it. test/unit/test_dist_fingerprint.cpp and
+        test/unit/test_mpi_mem_util.cpp check the MPI-free parts, and
+        test/regression/mpi_identity.sh compares 1 to 4 ranks with the
+        single-process run over input, output and failure cases (CI job
+        mpi-identity, Open MPI and MPICH); confirm both still cover the change.
+    - path: "scripts/mpi_flags.sh"
+      instructions: >-
+        Asks an MPI compiler wrapper for its compile or link flags (Open MPI
+        --showme, MPICH -compile_info/-link_info) so the Makefile compiles
+        bwa-mem3.mpi with its own compiler. Flag: the wrapper's compiler name
+        kept in the flags, link flags in the compile set or the reverse, a
+        missing rpath for a non-system -L directory, a non-zero exit when MPI
+        was found or a zero exit when it was not (the Makefile's auto-detect
+        and USE_MPI=1 error rely on it), and syntax beyond POSIX sh (it runs
+        under /bin/sh).
     - path: "src/fast_reader_bseq.c"
       instructions: >-
         cohort_scan_next (src/cohort_border.c) copies the batch loop of
@@ -710,6 +758,10 @@ reviews:
           linters ShellCheck and shfmt (pinned in
           test/regression/shell_lint.sh), including their in-file directives
           such as `# shellcheck disable=SC2034` and `# shellcheck source=common.sh`,
+          the public MPI implementations and launchers the optional MPI build
+          (docs/src/user-guide/mpi.md) is built and run with (Open MPI, MPICH
+          and its Hydra launcher, Intel MPI, Cray MPICH) and the public cluster
+          workload managers that start its ranks (Slurm),
           and standard OS or cloud instance-type designations.
           Any other proper-noun tool, harness, bucket, fleet, queue, or internal
           project name is a FAIL. (2) An object-store URL (`s3://`, `gs://`,

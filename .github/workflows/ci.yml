@@ -1706,6 +1706,10 @@ jobs:
           MAKE_ARGS="CXX=$CXX USE_MIMALLOC=$MATRIX_USE_MIMALLOC" \
             bash test/regression/make_default_goal.sh
 
+      - name: MPI build configuration without an MPI installation
+        if: matrix.canonical == true
+        run: bash test/regression/mpi_build_config.sh
+
       - name: Makefile -O levels (reader C TUs, C++/kernel TUs, CPPFLAGS)
         # Dry-run flag checks plus native differential-reader compilation and
         # execution (profiling off/on); requires the selected compression deps
@@ -2925,6 +2929,136 @@ jobs:
             || { echo "FAIL: python3 not on PATH; meth_context_identity would SKIP"; exit 1; }
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/meth_context_identity.sh
+
+      - name: ccache statistics
+        if: always()
+        run: ccache --show-stats || true
+
+  # The MPI flavour (bwa-mem3.mpi, docs/src/user-guide/mpi.md): one alignment
+  # run spread over MPI ranks must write what the default binary writes as one
+  # process. Both binaries come from one tree, built the canonical row's way
+  # (Linux x86_64, avx2, clang-19, mimalloc, so the canonical compiler cache
+  # serves them), and the regression runs 1 to 4 ranks on this one host. One
+  # row per MPI family: Open MPI, and MPICH, which Intel MPI and Cray MPICH
+  # derive from. Not a required check until it has been stable. MPICH runs on
+  # ubuntu-22.04: on 24.04 its packages (4.2.0, UCX transport) failed in CI,
+  # MPI_Init on a cache hit and every process a rank 0 of 1 under
+  # mpirun.mpich on a miss.
+  mpi-identity:
+    name: Linux x86_64 AVX2 (${{ matrix.mpi.name }}) — multi-rank identity
+    if: github.event_name != 'push'
+    runs-on: ${{ matrix.mpi.os }}
+    # Two builds from a warm compiler cache, the chr22 fixture and index, and
+    # about 40 short MPI launches. Ceiling catches a hung runner only.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mpi:
+          # The wrapper and launcher by their family names, so the row cannot
+          # pick up another MPI's mpicc or mpirun through update-alternatives.
+          - name: Open MPI
+            os: ubuntu-24.04
+            slug: openmpi
+            packages: libopenmpi-dev openmpi-bin
+            mpicc: mpicc.openmpi
+            mpirun: mpirun.openmpi
+            mpirun_flags: --oversubscribe --bind-to none
+          - name: MPICH
+            os: ubuntu-22.04
+            slug: mpich
+            packages: libmpich-dev mpich
+            mpicc: mpicc.mpich
+            mpirun: mpirun.mpich
+            mpirun_flags: -bind-to none
+            # 22.04's MPICH 4.0 runs over libfabric, whose EFA provider aborts
+            # the job when rank 0 forks for a <cmd input (the cmdin legs)
+            # unless RDMAV_FORK_SAFE is set. Exported only for this row: the
+            # variable is read when set at all, even empty.
+            rdmav_fork_safe: "1"
+    env:
+      CXX: clang++-19
+      CC: clang-19
+      ALLOW_UNSUPPORTED_COMPILER: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install dependencies (Linux)
+        # The matrix rows' package set (its own cache version, so the shared
+        # one is not replaced). The MPI packages are installed by apt in the
+        # next step instead.
+        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        with:
+          packages: zlib1g-dev libdeflate-dev bwa autoconf automake samtools libomp-dev ccache
+          # The runner image in the version too: the rows run on different
+          # Ubuntu releases, whose .debs must not be restored on each other.
+          version: mpi-2-${{ matrix.mpi.slug }}-${{ matrix.mpi.os }}
+
+      - name: Install the row's MPI (apt)
+        # Not through the cache action: a cache hit restores the files but runs
+        # no install scripts, and some of the runtime's library links come from
+        # them (22.04's libpsm-infinipath1 provides libpsm_infinipath.so.1 only
+        # through update-alternatives), so bwa-mem3.mpi failed to load.
+        env:
+          MPI_PACKAGES: ${{ matrix.mpi.packages }}
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086 # a space-separated package list
+          sudo apt-get install -y --no-install-recommends $MPI_PACKAGES
+
+      - name: Install clang-19 (Linux)
+        uses: ./.github/actions/install-clang-19
+
+      - name: Set up ccache
+        uses: ./.github/actions/setup-ccache
+        with:
+          config: linux-x86_64-avx2-mimalloc
+          max-size: 300M
+
+      - name: Build bwa-mem3 (the oracle) and bwa-mem3.mpi from the same tree and flags
+        # The canonical row's command, with USE_MPI=1: the same objects, plus
+        # the two MPI ones and the second link.
+        env:
+          MPICC: ${{ matrix.mpi.mpicc }}
+        run: |
+          make -j"$(nproc)" \
+            arch=avx2 \
+            CXX="$CXX" USE_MIMALLOC=1 USE_MPI=1 MPICC="$MPICC"
+
+      - name: The default binary links no split-run or MPI code
+        # Here the MPI objects and flags sit beside bwa-mem3, so the nm check
+        # is not vacuous (the matrix rows build no MPI). mpi_identity.sh
+        # checks the version lines and ldd.
+        run: |
+          ./bwa-mem3.mpi version
+          BWA_MEM3=./bwa-mem3 bash test/regression/dist_objects_unlinked.sh
+
+      - name: Stage chr22 fixture (reference, bwa index, simulated reads)
+        uses: ./.github/actions/chr22-fixture
+
+      - name: Build chr22 FMI index
+        run: |
+          cd /tmp/chr22
+          "$GITHUB_WORKSPACE/bwa-mem3" index chr22.fa
+
+      - name: 1 to 4 ranks write the single-process output
+        env:
+          MPIRUN: ${{ matrix.mpi.mpirun }}
+          MPIRUN_FLAGS: ${{ matrix.mpi.mpirun_flags }}
+          ROW_RDMAV_FORK_SAFE: ${{ matrix.mpi.rdmav_fork_safe }}
+        run: |
+          if [ -n "$ROW_RDMAV_FORK_SAFE" ]; then
+            export RDMAV_FORK_SAFE="$ROW_RDMAV_FORK_SAFE"
+          fi
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          BWA_MEM3_MPI="$GITHUB_WORKSPACE/bwa-mem3.mpi" \
+          MPI_IDENTITY_REQUIRE_TOOLS=1 \
+          CHR22_FA=/tmp/chr22/chr22.fa CHR22_SIM_DIR=/tmp/chr22-sim \
+          bash test/regression/mpi_identity.sh
 
       - name: ccache statistics
         if: always()
