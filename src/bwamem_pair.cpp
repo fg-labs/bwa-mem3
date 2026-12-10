@@ -3059,7 +3059,7 @@ void mem_pe_lazy_post_begin(mem_pe_lazy_t *lz, const mem_opt_t *opt, mem_cache *
 bool mem_pe_lazy_on(const mem_opt_t *opt)
 {
     static const bool env = rescue_env_on("BWA3_RESCUE_LAZY");
-    return env && !opt->meth_mode && rb_lazy_s2_ok(opt->o_ins) && !(opt->alt_lift && mem_alt_trace_on());
+    return env && !opt->meth_mode && !(opt->alt_lift && mem_alt_trace_on());
 }
 
 mem_pe_lazy_t *mem_pe_lazy_begin(const mem_opt_t *opt)
@@ -3237,7 +3237,7 @@ static int mem_pe_lazy_s2_scalar(const mem_opt_t *opt, const SeqPair &sp, const 
  * kswv lane group costs the same whether it holds one job or all its lanes (16 to 64). So a flush
  * below rescue_lazy_scalar_below() jobs runs each through ksw_align2's forward pass instead: the
  * scalar kernel kswv reproduces field for field (score, te, qe, score2, te2) at every scoring lazy
- * score2 runs at (rb_lazy_s2_ok: an insertion gap open above 0), at about one lane's
+ * score2 runs at (every gap open, an insertion gap open of 0 included), at about one lane's
  * share of a group's work per job. Without KSW_XSTART it runs no reverse pass and leaves the
  * staged bytes as they are. */
 static void mem_pe_lazy_score2(const mem_opt_t *opt, mem_cache *mmc, int tid, const kswr_t *aln,

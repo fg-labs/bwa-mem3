@@ -692,9 +692,8 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
         /* Lazy score2 (set_lazy): the ungapped floor of the strongest component (the first with the
          * largest bound), on its densest hit diagonal (the first with the most hits; the highest hit
          * diagonal without the counts). Which diagonal is taken only affects how narrow the bands
-         * get: any segment on any diagonal is an alignment, so the floor never exceeds S. Never at an
-         * insertion gap open of 0 (rb_lazy_s2_ok), whatever set_lazy was given. */
-        if (ok && lazy_ && t && q && !sc_.asym && rb_lazy_s2_ok(sc_.o_ins)) {
+         * get: any segment on any diagonal is an alignment, so the floor never exceeds S. */
+        if (ok && lazy_ && t && q && !sc_.asym) {
             const rb_comp &K = c19_[k1];
             int d = K.dmaxhit;
             if (v.cnt) {

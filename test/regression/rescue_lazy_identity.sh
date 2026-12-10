@@ -3,8 +3,8 @@
 #
 # Lazy rescue score2 (BWA3_RESCUE_LAZY, default on) must leave the output
 # byte-identical to computing score2 eagerly (BWA3_RESCUE_LAZY=0), and must be
-# off under --meth, under the --alt-project developer trace and at an insertion
-# gap open of 0, the three cases mem_pe_lazy_on excludes:
+# off under --meth and under the --alt-project developer trace, the two cases
+# mem_pe_lazy_on excludes:
 #
 #   default PE         -> lazy on where pass-0 banding runs; the stats must show
 #                         rescued regions inserted with score2 pending, or the
@@ -43,17 +43,15 @@
 #                         recomputes score2 with the run's scoring, not the
 #                         conversion matrix the parent was banded under, and
 #                         aborts on the mismatch
-#   -O 6,0 -E 1,6      -> lazy off: no pending score2, output identical to
-#                         BWA3_RESCUE_LAZY=0, with rescue parents pruned (an
-#                         insertion extend of 6 keeps pruning on; the check
-#                         counts only where some were, as lazy score2 would
-#                         plan those). rb_lazy_s2_ok keeps lazy score2 off at
-#                         an insertion gap open of 0; before ksw_align2, which
-#                         computes a pending score2, was made exact there
-#                         (#883), lazy score2 on this leg's own pairs (below),
-#                         whose unseedable mates also carry short insertions,
-#                         aborted ("ksw_align2 disagrees with the banded
-#                         result")
+#   -O 6,0 -E 1,6      -> lazy on at an insertion gap open of 0: score2 left
+#                         pending and computed where the emit reads it, output
+#                         identical to BWA3_RESCUE_LAZY=0 (an insertion extend
+#                         of 6 keeps pruning on). Lazy score2 was kept off here
+#                         (#868) until ksw_align2, which computes a pending
+#                         score2, was made exact at o_ins 0 (#883): before that,
+#                         lazy score2 on this leg's own pairs (below), whose
+#                         unseedable mates also carry short insertions, aborted
+#                         ("ksw_align2 disagrees with the banded result")
 #
 # The lazy legs compute a pending score2 where the emit reads it (inline reads):
 # no pair may be redone. The legs that leave score2 pending (default PE, the
@@ -195,7 +193,7 @@ with open('m2.fq', 'w') as f: f.write(conv(r2, 'G', 'A'))
 # also carries 1 to 4 extra bases at about 3% of positions. Before ksw_align2
 # was made exact at an insertion gap open of 0 (#883) it missed some of those
 # insertions there, so lazy score2 aborted ("ksw_align2 disagrees with the
-# banded result") or changed csub; the leg keeps checking the gate stays off.
+# banded result") or changed csub; the leg checks it now matches eager score2.
 irnd = random.Random(20261206)
 def with_insertions(m):
     out = []
@@ -347,14 +345,6 @@ banded() {
     echo "$v"
 }
 
-# pruned <err-file> -> b2 (rescue windows narrowed to a hull) from the [RESCUE_PRUNE] line
-pruned() {
-    local v
-    v="$(sed -n 's/^\[RESCUE_PRUNE\] .*[[:space:]]b2=\([0-9][0-9]*\).*/\1/p' "$1" | tail -n 1)"
-    [ -n "$v" ] || fail "$1: no b2 counter on the [RESCUE_PRUNE] line"
-    echo "$v"
-}
-
 # demoted <err-file> -> the --alt-project primary demoted-end count
 demoted() {
     local v
@@ -404,9 +394,9 @@ for t in 1 4; do
         pe="$(pending "eager.$tag.err")"
         [ "$pe" -eq 0 ] || fail "BWA3_RESCUE_LAZY=0 left score2 pending ($tag: lazy_pending=$pe)"
         case "$mode" in
-            plain)
+            plain | ins0)
                 [ "$expect_lazy" -eq 0 ] || [ "$pl" -gt 0 ] \
-                    || fail "no score2 left pending in the default PE leg ($tag): the identity is vacuous"
+                    || fail "no score2 left pending in the $mode leg ($tag): the identity is vacuous"
                 total=$((total + pl))
                 ;;
             alt | altpri | altdem)
@@ -451,25 +441,12 @@ for t in 1 4; do
                     echo "SKIP: --meth lazy-off check ($tag): floor=$floor bands no --meth rescue parent, so lazy_pending=0 holds regardless"
                 fi
                 ;;
-            ins0)
-                # Lazy score2 would plan the pruned (B2) 8-bit parents lazily, so
-                # the check counts only where this leg pruned some.
-                [ "$pl" -eq 0 ] || fail "lazy score2 ran at insertion gap open 0 ($tag: lazy_pending=$pl)"
-                np="$(pruned "lazy.$tag.err")"
-                if [ "$expect_lazy" -eq 0 ]; then
-                    skip "-O 6,0 -E 1,6 lazy-off check ($tag): floor=$floor bands no rescue parent"
-                elif [ "$np" -gt 0 ]; then
-                    echo "PASS: no score2 pending at -O 6,0 -E 1,6 with $np rescue parents pruned ($tag)"
-                else
-                    fail "no rescue parent was pruned at -O 6,0 -E 1,6 ($tag): the lazy-off check is vacuous"
-                fi
-                ;;
         esac
         pr="$(redone "lazy.$tag.err")"
         [ "$pr" -eq 0 ] || fail "inline score2 reads redid $pr pairs ($tag)"
         echo "PASS: lazy == eager score2 ($tag); lazy_pending=$pl"
         case "$mode" in
-            plain | alt | altpri | altdem | altxb)
+            plain | alt | altpri | altdem | altxb | ins0)
                 ci="$(computed "lazy.$tag.err")"
                 [ "$expect_lazy" -eq 0 ] || [ "$ci" -gt 0 ] \
                     || fail "inline reads computed no pending score2 ($tag): the identity is vacuous"
@@ -504,8 +481,8 @@ for t in 1 4; do
     done
 done
 if [ "$expect_lazy" -eq 1 ]; then
-    [ "$total" -gt 0 ] || fail "no rescued region was left with score2 pending in the default and --alt-project legs -- the identity is vacuous"
-    echo "PASS: default and --alt-project legs left $total rescued score2 values pending"
+    [ "$total" -gt 0 ] || fail "no rescued region was left with score2 pending in the default, --alt-project and -O 6,0 legs -- the identity is vacuous"
+    echo "PASS: default, --alt-project and -O 6,0 legs left $total rescued score2 values pending"
     [ "$total_inline" -gt 0 ] && [ "$total_batched" -gt 0 ] && [ "$total_scalar" -gt 0 ] \
         || fail "a lazy leg computed no pending score2 (inline $total_inline, batched $total_batched, scalar $total_scalar) -- its identity is vacuous"
     echo "PASS: pending score2 values computed: $total_inline inline, $total_batched through the batched kernel, $total_scalar through the scalar kernel"

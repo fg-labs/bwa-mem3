@@ -954,7 +954,7 @@ fix applies under both `--compat` targets. The callers that can change:
 Every other non-`--meth` mate rescue runs on kswv, so default paired-end and single-end output of
 short reads at ordinary insert sizes is unchanged at `-O x,0` as well (byte-identical on 1M HG00096 WGS pairs against hg38, PE and SE,
 Apple silicon, NEON, clang 21). Lazy rescue
-`score2` stays off at `-O x,0` (`rb_lazy_s2_ok`) until it is validated there on its own. Pinned
+`score2`, kept off at `-O x,0` while this defect stood (#868), runs there again since [#887](https://github.com/fg-labs/bwa-mem3/pull/887). Pinned
 by `test/unit/test_ksw_open0_lazy_f.cpp`, which checks `ksw_align2`'s 8-bit kernel against kswv
 and its 16-bit kernel against kswv's 16-bit kernel, field for field (score, ends, starts and
 second-best), with kswv checked against an

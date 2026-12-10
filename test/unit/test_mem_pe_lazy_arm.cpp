@@ -9,7 +9,6 @@
 
 #include "alt_lift.h"
 #include "bwamem.h"
-#include "rescue_band.h"
 
 #include <cstdlib>
 #include <thread>
@@ -59,24 +58,22 @@ TEST_CASE("mem_pe_lazy_begin: a thread is armed only inside a begun chunk")
     CHECK_FALSE(mem_pe_lazy_armed());
 }
 
-// rb_lazy_s2_ok: lazy score2 is off at an insertion gap open of 0 and unchanged at any other gap
-// open, a deletion open of 0 included. Before ksw_align2 was made exact at o_ins 0 (#883,
-// test_ksw_open0_lazy_f.cpp) lazy score2 there aborted in mem_pe_lazy_score2_one ("ksw_align2
-// disagrees with the banded result") where the score differed, and changed csub (MAPQ, XS) where
-// only score2 did; the gate stays until lazy score2 at o_ins 0 is validated on its own.
-TEST_CASE("mem_pe_lazy_on is off at insertion gap open 0")
+// Lazy score2 runs at every gap open, an insertion or deletion gap open of 0 included. It was kept
+// off at an insertion gap open of 0 (#868) while ksw_align2, which computes a pending score2, missed
+// stripe-crossing insertions there; it is exact there since #883 (test_ksw_open0_lazy_f.cpp), and
+// lazy score2 at o_ins 0 is checked against eager score2 by rescue_band_harness (RB_LAZY) and
+// rescue_lazy_identity.sh's -O 6,0 leg.
+TEST_CASE("mem_pe_lazy_on is on at insertion gap open 0")
 {
-    CHECK_FALSE(rb_lazy_s2_ok(0));
-    CHECK(rb_lazy_s2_ok(1));
     Opt opt;   // the defaults, -O 6,6
     if (!mem_pe_lazy_on(opt.o)) {
         MESSAGE("skipped: lazy score2 is off in this environment (BWA3_RESCUE_LAZY=0)");
         return;
     }
     opt.o->o_ins = 0;
-    CHECK_FALSE(mem_pe_lazy_on(opt.o));
+    CHECK(mem_pe_lazy_on(opt.o));
     mem_pe_lazy_t *lz = mem_pe_lazy_begin(opt.o);
-    CHECK(lz == NULL);
+    CHECK(lz != NULL);
     if (lz) flush_empty(lz, opt.o);   // disarm, so a failure here does not leak into later cases
     opt.o->o_ins = 6;
     opt.o->o_del = 0;
