@@ -390,6 +390,10 @@ struct rescue_prune_view {
      * (rescue_prune_neon.h whash / qhash). */
     bool keyed = false;
     uint64_t key = 0;
+    /* The sampled hit count (rescue_prune_window's probe_hits) kept the full window before the
+     * filter ran: keyed and key are set (from the job's inputs, as for a filtered job), nothing
+     * else of the view is. */
+    bool probed = false;
     int minsc = 0;   // the filter call's threshold
     int base = 5, a = 1, c = 1;   // the call's bound constants: bnd = base + fwd + bwd - (a cnt - c)
     const uint16_t *cnt = nullptr;
@@ -432,6 +436,11 @@ static inline rescue_prune_neon::Kind rescue_prune_simd_lean(const rescue_prune_
 {
     return rescue_prune_neon::lean_neon(jb, s, hb, he, max_hits, minsc, wt, relx);
 }
+static inline bool rescue_prune_simd_probe_over(const uint8_t *ref, int len1, const uint8_t *q, int len2, int f,
+                                                int t, long thr, rescue_prune_neon::ProbeScratch &ps)
+{
+    return rescue_prune_neon::probe_over(ref, len1, q, len2, f, t, thr, ps);
+}
 #elif defined(__AVX2__)
 #define RESCUE_PRUNE_HAVE_SIMD 1
 typedef rescue_prune_x86::X86Scratch rescue_prune_simd_scratch_t;
@@ -441,6 +450,11 @@ static inline rescue_prune_neon::Kind rescue_prune_simd_lean(const rescue_prune_
                                                              const rescue_prune_neon::Wt &wt, int relx)
 {
     return rescue_prune_x86::lean_x86(jb, s, hb, he, max_hits, minsc, wt, relx);
+}
+static inline bool rescue_prune_simd_probe_over(const uint8_t *ref, int len1, const uint8_t *q, int len2, int f,
+                                                int t, long thr, rescue_prune_neon::ProbeScratch &ps)
+{
+    return rescue_prune_x86::probe_over(ref, len1, q, len2, f, t, thr, ps);
 }
 #else
 #define RESCUE_PRUNE_HAVE_SIMD 0
@@ -513,11 +527,21 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
     return true;
 }
 
+/* BWA3_RESCUE_PRUNE_METH_X86's host default (rescue_prune_meth_x86 in bwamem_pair.cpp): 1, except
+ * 0 on AMD Zen 5 when kswv runs at the AVX-512BW tier, where the filter costs more than the 64-lane
+ * kswv it saves (figures with rescue_prune_cost_ok below). Pure, so the unit tests pin it. */
+static inline int rescue_prune_meth_x86_default(bool avx512, bool zen5)
+{
+    return avx512 && zen5 ? 0 : 1;
+}
+
 /* Whether pruning pays for the scoring and threshold p (the cost gate beside the exactness
  * preconditions, p.valid among them, which the caller checks), for a run under --meth (meth) or not,
  * where meth_fits says the run's --meth filter fits its reads (EM-seq / bisulfite chemistry on
  * converted copies, or any run filtering under the relation, set_meth_rel), whose kswv runs at the
- * AVX-512BW tier (avx512) or not.
+ * AVX-512BW tier (avx512) or not, and meth_x86 is whether x86's --meth switch admits the run
+ * (BWA3_RESCUE_PRUNE_METH_X86: 1 a run on converted copies, 2 one under the relation too;
+ * aarch64 ignores it).
  * On aarch64 everywhere but --meth with other chemistry on converted copies, the scalar filter
  * included (Graviton 4, prune on vs off, wall, 5M-pair WES slice / 5M-pair WGS slice: -B 6 -13.9 / -5.7 %, -O 8 -E 2
  * -6.9 / -2.9 %, -x intractg -6.4 / -1.1 %). The converted-copy filter (set_meth) fits reads whose
@@ -525,9 +549,25 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
  * letters leaves little to prune (EM-seq panel, 5 M pairs: genomic -9.0 %, collapsed -B 4 -10.1 %;
  * TAPS -0.1 %), while the relation keeps 72 % of TAPS rescue rows where converted copies keep 96 %
  * and pays with banding (TAPS, 1 M pairs, prune + band vs neither: neutral -3.8 %, genomic -4.2 %).
- * On x86 no --meth, where the cheaper kswv leaves nothing to win (Zen 5, EM-seq genomic
- * +0.1 %, collapsed -B 4 +1.6 %, TAPS +5.0 %; the relation filter, single thread over 5.57 M TAPS
- * rescue jobs, costs 8.0 s to save about 5 thread-s of kswv), and only where the SIMD filter runs
+ * On x86 --meth only where BWA3_RESCUE_PRUNE_METH_X86 admits the run (unset: 1, converted copies,
+ * except 0 on AMD Zen 5 at the AVX-512BW tier), then where its filter fits
+ * (meth_fits, as on aarch64) and the SIMD filter runs, at any seed length (the AVX-512BW
+ * seed-length gate below was measured on runs without --meth and does not apply). With the
+ * pass-1 band kept, the hit sample in front of the filter and the length sort limited to groups
+ * holding a narrowed window: -t 16, CPU (user + sys), 1 vs 0, same binary, 6 to 10 interleaved
+ * reps, output identical. EM-seq, 5.18 M pairs of 68 bp reads on hg38, genomic scoring: Zen 3 AVX2
+ * -3.5 %, Zen 4 AVX-512BW -2.9 % and forced AVX2 -3.5 %, Sapphire Rapids AVX-512BW -3.7 %, Zen 5
+ * forced AVX2 -4.0 %, Zen 5 AVX-512BW +2.3 % (so its default is 0); at -k 25 Zen 4 -3.6 %, Sapphire
+ * Rapids -5.4 %, Zen 5 AVX-512BW -0.8 %. Simulated 150 bp EM-seq, 2 M pairs on chr21: -0.5 to +0.6 %
+ * on those four hosts (-0.01 % pooled, 28 paired reps), nearly every window kept full by the
+ * sample's size gate. TAPS under the relation (2): +5.1 to +10.2 % on every host, so 1 leaves it
+ * out. On Zen 5 at the AVX-512BW tier the filter costs more per job than the 64-lane kswv it saves
+ * (thread-s on the hg38 set: filter 21.7, kswv pass 0 42.7 -> 25.5). As first measured (both
+ * chemistries, pass 1 unbanded on top of EM-seq pruning, no sample) it lost: hg38 EM-seq -2.0 to
+ * +5.0 %, chr21 EM-seq +3.8 to +6.8 %, TAPS +5.3 to +9.5 %. Earlier x86 --meth runs, measured
+ * before the later AVX2 and AVX-512BW kswv changes, gained nothing either (Zen 5, EM-seq genomic +0.1 %, collapsed -B 4 +1.6 %, TAPS
+ * +5.0 %; the relation filter, single thread over 5.57 M TAPS rescue jobs, cost 8.0 s to save
+ * about 5 thread-s of kswv). Without --meth, x86 prunes only where the SIMD filter runs
  * (simd_ok: K = 5 to 8, a <= 16): the scalar filter costs more than it
  * saves against the cheaper x86 kswv (Zen 5 AVX-512, prune on vs off, scalar-filtered: -O 8 -E 2 +13.3 / +4.7 %, -x intractg
  * +14.6 / +4.9 %), while the SIMD filter at those scorings wins or breaks even (Zen 3 AVX2: -O 8
@@ -545,14 +585,15 @@ static inline bool rescue_meth_rel_matrix_ok(const int8_t *mat, int hyp, int a, 
  * them, and the kswv they save is the 16-bit kernel, which has half the lanes. The Zen 5 AVX-512BW
  * figures were measured on the one-row u8 kswv body; its two-row sweep (BWA3_RESCUE_ROWPAIR) makes
  * each kswv cell cheaper, which moves both break-evens, so re-measure against it before retuning. */
-static inline bool rescue_prune_cost_ok(const rescue_prune_params &p, bool meth, bool meth_fits, bool avx512)
+static inline bool rescue_prune_cost_ok(const rescue_prune_params &p, bool meth, bool meth_fits, bool avx512,
+                                        bool meth_x86)
 {
 #if defined(__aarch64__)
-    (void)p; (void)avx512;
+    (void)p; (void)avx512; (void)meth_x86;
     return !meth || meth_fits;
 #else
-    (void)meth_fits;
-    return !meth && p.simd_ok() && !(avx512 && p.minsc >= 25 * p.a);
+    if (meth) return meth_x86 && meth_fits && p.simd_ok();
+    return p.simd_ok() && !(avx512 && p.minsc >= 25 * p.a);
 #endif
 }
 
@@ -568,7 +609,12 @@ static inline bool rescue_prune_cost_ok(const rescue_prune_params &p, bool meth,
  *               would cost more than the DP rows it can save
  *   hb, he      inclusive sub-window rows, set for RESCUE_PRUNE_B2
  *   view        optional: for RESCUE_PRUNE_B2, the per-diagonal arrays the decision came from
- *               (rescue_prune_view); left empty (nd = -1) otherwise */
+ *               (rescue_prune_view); left empty (nd = -1) otherwise
+ *   probe_hits  --meth converted copies at K = 5 only (ignored elsewhere, and without a SIMD
+ *               filter); 0: off. Above 0, a sampled hit count (rescue_prune_simd_probe_over) is
+ *               taken first, and a job whose estimate exceeds probe_hits returns FULL without
+ *               running the filter (view->probed).
+ *               FULL is exact for any job, so this moves no output, only which jobs are filtered. */
 /* With the SIMD filter inlined into it this is a few thousand instructions, and whether the aligner's
  * per-job caller (mem_matesw_batch_pre) should hold it or call it differs by architecture, each way
  * measured against the other in one interleaved round (-t 16, 12 reps, 5M-pair WGS slice / 5M-pair WES slice, output
@@ -582,10 +628,11 @@ static inline bool rescue_prune_cost_ok(const rescue_prune_params &p, bool meth,
 #endif
 static RESCUE_PRUNE_WINDOW_INLINE int rescue_prune_window(const uint8_t *ref, int len1, const uint8_t *q, int len2,
                                                           const rescue_prune_params &p, int max_hits, int *hb, int *he,
-                                                          rescue_prune_view *view = nullptr)
+                                                          rescue_prune_view *view = nullptr, int probe_hits = 0)
 {
     if (view) *view = rescue_prune_view();
     *hb = *he = -1;
+    (void)probe_hits;   // read where a SIMD filter is built
     // An invalid p (at the defaults, minsc < 5: the base term 5 already reaches the threshold, so
     // nothing is provable) keeps the full window.
     if (!p.valid || len1 < 5 || len2 < 5 || len2 > rescue_prune_scratch::QCAP
@@ -601,6 +648,27 @@ static RESCUE_PRUNE_WINDOW_INLINE int rescue_prune_window(const uint8_t *ref, in
          * the same pass and skip the filter call that would return FULL for it. The filters below
          * then run on the copies; nothing they read of p depends on the conversion. (Not a
          * recursive call, so the function stays one straight path.) */
+#if RESCUE_PRUNE_HAVE_SIMD
+        /* The sampled hit count, before anything is copied: a job it puts over probe_hits keeps
+         * its full window, as one over the hit gate does. */
+        if (probe_hits > 0 && p.K == 5) {
+            static thread_local rescue_prune_neon::ProbeScratch ps;
+            if (rescue_prune_simd_probe_over(ref, len1, q, len2, f, t, probe_hits, ps)) {
+                /* Keyed like a filtered job, so a job repeating this one byte for byte can still
+                 * read its result (the caller compares the bytes): equal inputs take this branch
+                 * alike and get equal keys, from the window (the probe answers true only for
+                 * windows of 132 rows and up, so the key's 48 bytes are inside it), the mate, the
+                 * conversion and the threshold. */
+                if (view) {
+                    view->probed = view->keyed = true;
+                    view->key = (rescue_prune_neon::filter_window_key(ref, len1) ^ (ps.qhash * 0x9E3779B97F4A7C15ULL))
+                                + (uint64_t)probe_hits * 0xD6E8FEB86659FD93ULL + (uint64_t)(f + 1) * 0xA24BAED4963EE407ULL
+                                + 0xC2B2AE3D27D4EB4FULL;
+                }
+                return RESCUE_PRUNE_FULL;
+            }
+        }
+#endif
         uint8_t orv = 0;
         for (int i = 0; i < len1; i++) { orv |= ref[i]; cref[i] = ref[i] == f ? t : ref[i]; }
         for (int j = 0; j < len2; j++) { orv |= q[j]; cq[j] = q[j] == f ? t : q[j]; }

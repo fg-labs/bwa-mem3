@@ -6,7 +6,8 @@
 # kernel that it can use on this host (BWAMEM3_FORCE_TIER), so that every such
 # script parses the dispatcher, ranks tiers and sweeps them the same way. Used
 # by all_tiers_parity.sh, band_cert_identity.sh, dash_read_as_n.sh,
-# meth_context_identity.sh, rescue_prune_identity.sh and, through
+# meth_context_identity.sh, rescue_prune_identity.sh,
+# rescue_prune_meth_identity.sh and, through
 # test/framework/mem_cli.sh, every script that sources that (mem_cli_basics.sh
 # and the mem_*_cli.sh scripts). Keeps to bash 3.2 (macOS /bin/bash).
 #

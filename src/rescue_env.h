@@ -44,11 +44,28 @@
  * BWA3_RESCUE_PRUNE_KMAX      auto  the longest K-mer the filter may use where the scoring admits
  *                                   it (5 to 8); auto is 8 on aarch64 and the x86 AVX2 /
  *                                   AVX-512BW builds, else 5; --meth included
- * BWA3_RESCUE_PRUNE_REL       1     --meth genomic / neutral scoring, aarch64 (x86 --meth is not
- *                                   pruned): 1 filter TAPS under the exact relation (EM-seq and
- *                                   collapsed scoring match converted copies), 0 converted copies
- *                                   only (TAPS not pruned), 2 or more the relation for every
- *                                   genomic / neutral run
+ * BWA3_RESCUE_PRUNE_REL       1     --meth genomic / neutral scoring: 1 filter TAPS under the
+ *                                   exact relation (EM-seq and collapsed scoring match converted
+ *                                   copies), 0 converted copies only (TAPS not pruned), 2 or more
+ *                                   the relation for every genomic / neutral run
+ * BWA3_RESCUE_PRUNE_METH_X86  auto  x86 --meth pruning where the SIMD filter runs, at any -k: 0
+ *                                   none (and so pass 1 banded, BWA3_RESCUE_BAND_METH); 1 runs on
+ *                                   converted copies (EM-seq); 2 runs under the relation too
+ *                                   (TAPS); auto is 1, except 0 on AMD Zen 5 at the AVX-512BW
+ *                                   tier; values above 2 are reported, auto used; aarch64
+ *                                   ignores it
+ * BWA3_RESCUE_PRUNE_PROBE     auto  --meth pruning on converted copies at K = 5: keep the full
+ *                                   window, unfiltered, when a sampled count of the job's 5-mer
+ *                                   hits puts it above this % of the hit gate (0: filter every
+ *                                   job); auto is 80 on x86, 120 on aarch64
+ * BWA3_RESCUE_PRUNE_WIDE      auto  x86 filter stages run wider than 128 bits, a bit mask: 1
+ *                                   hit-row scan at 512 bits, 2 first hit layer at 512 bits, 4
+ *                                   later layers at 512 bits, 16 first layer without gathers, 256
+ *                                   hit-row scan at 256 bits, 512 Kadane scans at 256 bits; 0 the
+ *                                   128-bit filter; the 512-bit bits need AVX-512 VBMI2 at the
+ *                                   avx512bw tier; auto is 768, plus 7 on Intel Sapphire
+ *                                   Rapids and 19 on AMD Zen 4 (the measured models; other
+ *                                   AVX-512 hosts keep 768)
  * BWA3_RESCUE_PRUNE_STATS     0     1 prints the RESCUE_PRUNE and RESCUE_BAND counters and stage
  *                                   times at exit (counted per thread: no shared-counter
  *                                   contention in an instrumented run)
@@ -81,6 +98,15 @@
  *                                   BWA3_RESCUE_KSWV_NARROW) unset is a per-CPU default instead: on
  *                                   for AMD, and on Intel only for a reference of at least 100 Mbp;
  *                                   a set value forces it there too (0: one row)
+ * BWA3_RESCUE_ADDC            1     NEON and AVX2 u8 kswv (also the AVX-512BW tier's small calls,
+ *                                   BWA3_RESCUE_KSWV_NARROW): score a --meth matrix with the
+ *                                   additive code (0: the xor lookup plus the freed-cell compare and
+ *                                   blend)
+ * BWA3_RESCUE_ADDC512         auto  AVX-512BW u8 kswv: score a --meth matrix with the additive
+ *                                   code (one add and one lookup per cell) instead of the xor
+ *                                   lookup plus the freed-cell compare and blend; auto is on for
+ *                                   AMD Zen 4 and Zen 5 only, off elsewhere (0 forces the blend,
+ *                                   1 the additive code; NEON and AVX2: BWA3_RESCUE_ADDC)
  * BWA3_RESCUE_LAZYQE          1     NEON kswv two-row sweep: recover the query end after the row
  *                                   instead of inline
  * BWA3_RESCUE_SCORE2_BITS     1     u8 kswv score2/te2 scan: visit only each lane's rows at or above
@@ -121,8 +147,14 @@
  *                                   or 0 on Zen 4 (AMD family 0x19)
  * BWA3_RESCUE_BAND_P1_EXACT   1     group pass-1 band lanes by exact band width (0: by width class,
  *                                   as pass 0)
- * BWA3_RESCUE_BAND_METH       1     --meth banding (both passes, the group's matrix): 1 except on top
- *                                   of converted-copy pruning (EM-seq), 0 never, 2 or more always
+ * BWA3_RESCUE_BAND_METH       auto  --meth banding (the group's matrix): 0 never; 1 both passes
+ *                                   except on top of converted-copy pruning (EM-seq); 3 as 1, and
+ *                                   pass 1 on top of converted-copy pruning too; 2, or 4 and up,
+ *                                   always; auto is 1 on aarch64 and 3 on x86
+ * BWA3_RESCUE_METH_SORT_SKIP  1     x86 --meth: score an OT / OB rescue group with no narrowed
+ *                                   window in enqueue order (0: length-sort every group, as
+ *                                   aarch64 does, in a run that sorts at all: pruning or
+ *                                   --rescue-kmer); aarch64 ignores it
  * BWA3_RESCUE_ROUND_JOBS     256   a paired-end SAM item's mate rescue runs in rounds of whole
  *                                   blocks; a round closes once it holds this many jobs (0: one
  *                                   round per item)

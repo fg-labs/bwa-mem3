@@ -1711,6 +1711,18 @@ jobs:
           RESCUE_PRUNE_PYTHON_REQUIRED=1 \
           bash test/regression/rescue_prune_identity.sh
 
+      # The same for --meth on the input classes the fixture above lacks (mates up to 1024 bp,
+      # contig ends on both strands, ALT contigs, OT and OB repeat copies, overlapping mates, N,
+      # homopolymers), with the --meth rescue knobs crossed, on every row: the script exports
+      # BWA3_RESCUE_PRUNE_METH_X86=2 so x86 prunes under the relation too (the default is 1,
+      # converted copies only; 0 on Zen 5 at the AVX-512BW tier), which also moves its banding
+      # and job order, and checks the default too.
+      - name: Exact --meth rescue pruning == full-window rescue (generated input classes)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          RESCUE_PRUNE_PYTHON_REQUIRED=1 \
+          bash test/regression/rescue_prune_meth_identity.sh
+
       # Every row, like the pruning identity above: the routing that keeps a
       # window kswv cannot hold off the kernels runs on every kswv tier (and
       # ahead of the aarch64 one-band routing), so each row checks its own.
@@ -2216,11 +2228,17 @@ jobs:
         # host has: the reference and default legs under BWAMEM3_FORCE_TIER must
         # equal the unforced reference. On a runner without AVX-512BW the script
         # reports that tier SKIP:. Seconds of work: a 60 kb generated fixture.
+        # The second script does the same for --meth (EM-seq and TAPS, which x86
+        # prunes with BWA3_RESCUE_PRUNE_METH_X86=2, as the script sets) on its input-class fixture, -k 25 included.
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           RESCUE_TIERS="avx2 avx512bw" \
           RESCUE_PRUNE_PYTHON_REQUIRED=1 \
           bash test/regression/rescue_prune_identity.sh
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          RESCUE_TIERS="avx2 avx512bw" \
+          RESCUE_PRUNE_PYTHON_REQUIRED=1 \
+          bash test/regression/rescue_prune_meth_identity.sh
 
       - name: --bam-threads byte-identity (chr22, serial vs threaded BGZF)
         run: |
@@ -3169,7 +3187,7 @@ jobs:
       - name: Install dependencies
         uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
         with:
-          packages: zlib1g-dev libdeflate-dev autoconf automake ccache
+          packages: zlib1g-dev libdeflate-dev autoconf automake ccache samtools
           version: 1.0
 
       # gcovr comes from PyPI at a pinned version, not apt: the runner's apt
@@ -3323,6 +3341,31 @@ jobs:
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/rescue_long_window.sh
+
+      - name: Run the --dedup-reads byte-identity regression with coverage
+        # The memo's armed path (the pre-pass, the copy pass, VERIFY and the
+        # per-chunk --meth auto decision and its stats line) runs only inside
+        # `bwa-mem3 mem` with duplicate pairs, which no step above feeds it.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          DEDUP_READS_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          DEDUP_READS_WORK_DIR="$RUNNER_TEMP/dedup-reads-coverage" \
+          bash test/regression/dedup_reads_byte_identity.sh
+
+      - name: Run the --meth output and ALT projection regressions with coverage
+        # The worker-pool --meth SAM formatting is aarch64's default; this x86
+        # lane reaches it through BWA_MEM3_METH_PREFORMAT=1, which
+        # meth_sam_output.sh sets for its own 0-vs-1 legs, and which the ALT
+        # projection regression runs under here so the preformat path also maps
+        # original-reference IDs for --alt-project primary. Both need samtools
+        # (installed above).
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          METH_SAM_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          METH_SAM_WORK_DIR="$RUNNER_TEMP/meth-sam-coverage" \
+          bash test/regression/meth_sam_output.sh
+          BWA_MEM3_METH_PREFORMAT=1 BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/meth_alt_project.sh
 
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a

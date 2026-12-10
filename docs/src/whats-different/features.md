@@ -470,6 +470,15 @@ copied. This is a by-construction invariant, verified by an in-repo regression
 (`test/regression/dedup_reads_byte_identity.sh`) that asserts `off`==`on`==`auto`
 on dup-rich, low-dup, and N+lowercase phix-derived PE reads, single- and
 multi-threaded, on one host/binary — not a cross-host or cross-tier measurement.
+It also applies under `--meth` (paired-end): there a pair is a duplicate only when
+both mates' **original** (unconverted) bases and read numbers match, because
+extension scores the original read rather than the C→T / G→A projection used for
+seeding; the same regression covers `--meth-scoring collapsed` and `genomic`,
+including pairs whose projected bases match but whose original bases do not.
+`--meth` together with `--alt-project` is not memoized: there each read keeps its
+own pre-projection ALT source regions for pairing, which a duplicate would not
+get, so those runs align every pair (`test/regression/meth_alt_project.sh` checks
+that no pair enters the pre-pass).
 It accepts three values:
 
 - `off` — always align every pair (the pre-feature behavior).
@@ -478,6 +487,15 @@ It accepts three values:
   runtime (align work avoided versus fingerprint/copy overhead), latch ON or OFF
   from the measured sign, and periodically re-probe. Alignment records stay
   byte-identical either way.
+  Under `--meth`, `auto` instead memoizes a chunk when at least 2% of its pairs
+  are duplicates (EM-seq libraries run about 3% within a chunk; a methylation
+  run has too few chunks for the measured A/B to settle).
+  With or without `--meth`, a chunk with under 0.5% duplicate pairs is never
+  memoized and does not feed the A/B (WGS chunks carry well under 0.1%), and
+  `auto` then skips the duplicate search for the next re-probe period
+  (`BWAMEM3_DEDUP_READS_REPROBE` pairs; at `0`, for the rest of the run).
+  A skipped chunk aligns every pair, so its pairs count as unique in the stats
+  line below, whose duplicate rate then reads low.
 
 The dedup window is one align invocation (the `-K` chunk): duplicates are
 collapsed within a chunk only, because the alignment result depends on chunk-scoped
@@ -491,11 +509,13 @@ knobs tune the `auto` controller (env-only, full-string parsed, malformed values
 fatal): `BWAMEM3_DEDUP_READS` (override the mode), `BWAMEM3_DEDUP_READS_Z` (z-score
 latch threshold, > 0; reversing a latch needs `+ 1`), and
 `BWAMEM3_DEDUP_READS_REPROBE` (re-probe cadence in read-pairs; `0` disables).
-`BWAMEM3_DEDUP_READS_STATS=1` dumps the duplicate rate and final latch state at
-exit. `BWAMEM3_DEDUP_READS_VERIFY=1` is a correctness diagnostic: it aligns
+`BWAMEM3_DEDUP_READS_STATS=1` dumps the duplicate rate, the final latch state and
+how many chunks were memoized (`armed_chunks=<memoized>/<chunks>`) at exit. `BWAMEM3_DEDUP_READS_VERIFY=1` is a correctness diagnostic: it aligns
 duplicate pairs normally (no work is skipped) and asserts each duplicate's
 alignment regions match its representative's field-by-field, aborting on any
-divergence — the position-invariance guarantee, checked on real data.
+divergence — the position-invariance guarantee, checked on real data. It compares
+on every chunk with duplicates, memoized or not (auto below its duplicate floor,
+latched off, or mode `off`), and the stats line then adds `verified=<pairs>`.
 `BWAMEM3_DEDUP_READS_CHECK_BASES=1` is a second diagnostic, for the armed path
 itself: before copying a representative's regions to a duplicate, it asserts the
 two reads' 2-bit encoded bases are identical, aborting on any difference — so each

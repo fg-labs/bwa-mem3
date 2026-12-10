@@ -26,6 +26,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <string>
 #include <vector>
 
 #if HAVE_BSW_VECTOR_8_16 && (defined(__x86_64__) || defined(__i386__))
@@ -295,6 +296,38 @@ TEST_CASE("bwa3_kswv_avx2_rowpair: on for AMD, size-gated on Intel, BWA3_RESCUE_
         CHECK(rescue_env_toggle(off, 0) == 0);
     }
 }
+
+// The AVX-512BW u8 --meth additive code defaults on for the AMD models it was measured on only:
+// Zen 4 and Zen 5. Pure, so it runs on every build.
+TEST_CASE("bwa3_kswv_avx512_addc_default: on for AMD Zen 4 and Zen 5 only"
+          * doctest::test_suite("unit/kswv")) {
+    CHECK(bwa3_kswv_avx512_addc_default(1, 0x19, 0x11));          // Zen 4 (EPYC 9R14, measured)
+    CHECK(bwa3_kswv_avx512_addc_default(1, 0x19, 0x61));          // Zen 4 client
+    CHECK(bwa3_kswv_avx512_addc_default(1, 0x1A, 0x02));          // Zen 5 (measured)
+    CHECK(bwa3_kswv_avx512_addc_default(1, 0x1A, 0x44));          // Zen 5 client
+    CHECK_FALSE(bwa3_kswv_avx512_addc_default(1, 0x19, 0x01));    // Zen 3: no AVX-512
+    CHECK_FALSE(bwa3_kswv_avx512_addc_default(1, 0x1A, 0x50));    // Zen 6: not measured
+    CHECK_FALSE(bwa3_kswv_avx512_addc_default(1, 0x17, 0x31));    // Zen 2: not measured
+    CHECK_FALSE(bwa3_kswv_avx512_addc_default(0, 6, 0x8F));       // Sapphire Rapids: a loss
+    CHECK_FALSE(bwa3_kswv_avx512_addc_default(0, 0x19, 0x11));    // not AMD
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+TEST_CASE("bwa3_kswv_avx512_addc: BWA3_RESCUE_ADDC512 overrides the host default both ways"
+          * doctest::test_suite("unit/kswv")) {
+    CHECK(bwa3_kswv_avx512_addc_resolve(nullptr, 1) == 1);  // unset: the host default
+    CHECK(bwa3_kswv_avx512_addc_resolve(nullptr, 0) == 0);
+    CHECK(bwa3_kswv_avx512_addc_resolve("", 1) == 1);       // empty: the host default
+    CHECK(bwa3_kswv_avx512_addc_resolve("", 0) == 0);
+    CHECK(bwa3_kswv_avx512_addc_resolve("1", 0) == 1);      // forced on, on Intel
+    CHECK(bwa3_kswv_avx512_addc_resolve("0", 1) == 0);      // forced off, on AMD
+    for (const char *bad : {"2", "yes", "00", "1 ", "on"}) {  // not exactly 0 or 1: the host default
+        CAPTURE(std::string(bad));
+        CHECK(bwa3_kswv_avx512_addc_resolve(bad, 0) == 0);
+        CHECK(bwa3_kswv_avx512_addc_resolve(bad, 1) == 1);
+    }
+}
+#endif
 
 TEST_CASE("bwa3_bsw_small_narrow_parse_env" * doctest::test_suite("unit/bsw")) {
     CHECK(bwa3_bsw_small_narrow_parse_env(nullptr) == -1);

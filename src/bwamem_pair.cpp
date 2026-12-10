@@ -417,6 +417,35 @@ static int rescue_prune_max_hits(const mem_opt_t *opt, bool band_parents, bool b
     if (env >= 0) return env;
     return rescue_prune_max_hits_default(rescue_band_pass0_on() && band_ok, opt->meth_mode && !band_parents);
 }
+/* The sampled hit count in front of the filter (rescue_prune_simd_probe_over): its threshold in
+ * hits for a run whose hit gate is max_hits, 0 for none. BWA3_RESCUE_PRUNE_PROBE is that threshold
+ * as a percentage of the hit gate: a job whose sampled estimate of its 5-mer hits exceeds it keeps
+ * the full window without being filtered, 0 turns the probe off, and unset it is
+ * rescue_prune_probe_pct_default. --meth runs on converted copies only (rescue_run): there the
+ * three-letter copies put most jobs over or near the hit gate, where the filter has little left to
+ * prove. On x86 the filter's scan of such a job costs about a third of the kswv job it cannot save,
+ * so 80 % turns away jobs near the gate too. On aarch64 the NEON filter is cheaper next to its
+ * kswv, and a job near the gate is still worth filtering: Graviton 4, -t 16, genomic scoring,
+ * filter + kswv thread-s at 80 / 100 / 120 / 150 / 200 % against no probe: EM-seq 68 bp on hg38
+ * +8.1 / +0.3 / -0.3 / +1.0 / +2.8 (the probe turns away jobs the filter would prune; above 120 %
+ * it samples jobs it then filters), simulated 150 bp on chr21 (99 % of jobs over the gate) -2.8 /
+ * -2.8 / -2.7 / -2.3 / -1.7. It only chooses which jobs are filtered, each exact either way. Read
+ * once. */
+#if defined(__aarch64__)
+static const int rescue_prune_probe_pct_default = 120;
+#else
+static const int rescue_prune_probe_pct_default = 80;
+#endif
+static int rescue_prune_probe_hits(int max_hits)
+{
+    static const int pct = [] {
+        const int e = rescue_env_int("BWA3_RESCUE_PRUNE_PROBE", -1);
+        return e >= 0 ? e : rescue_prune_probe_pct_default;
+    }();
+    if (pct == 0) return 0;
+    const long h = (long)max_hits * pct / 100;
+    return (int)std::max(1L, std::min(h, (long)INT_MAX));
+}
 /* Whether the exact rescue shortcuts are built and enabled at all: they need a SIMD filter (NEON on
  * aarch64, its SSE4.1 / SSSE3 port on the AVX2 and AVX-512 builds; RESCUE_PRUNE_HAVE_SIMD), since
  * the portable scalar filter alone costs more than it saves against the kswv kernels, and
@@ -427,13 +456,15 @@ static bool rescue_prune_on()
 }
 /* BWA3_RESCUE_PRUNE_STATS=1 prints the rescue shortcuts' counters to stderr at exit as one line,
  * "[RESCUE_PRUNE] jobs=.. full=.. b1=.. b2=.. rows_in=.. rows_kept=.. jobs16=.. b1_16=.. b2_16=..
- * kmer_jobs=.. memo_hits=.. reused=.. <stage times> dedup_run=.. dedup_skip=.. dedup_run_regs=..
+ * kmer_jobs=.. memo_hits=.. reused=.. probe_full=.. <stage times> dedup_run=.. dedup_skip=.. dedup_run_regs=..
  * dedup_skip_regs=.. dedup_settled_checks=.. dedup_appended=.. dedup_checks_with_appended=.. dedup_s=..
  * post_rb_builds=.. post_rb_probes=.. post_rb_drops=..". The first fields are the
  * filter's: jobs filtered, and of them how many kept the full window, were proven to fail (b1, not
  * enqueued) or were narrowed to a hull (b2), with the reference rows before and after, the calls the
  * SIMD filter answered from its repeat memo, and of those the jobs answered from an identical
- * earlier job's result instead of being enqueued (reused, BWA3_RESCUE_REPEAT). They are the
+ * earlier job's result instead of being enqueued (reused, BWA3_RESCUE_REPEAT), and the jobs the
+ * sampled hit count kept at the full window before the filter ran (probe_full, counted in jobs and
+ * full too; BWA3_RESCUE_PRUNE_PROBE). They are the
  * non-vacuity check for the identity A/B: identical output must come with a nonzero number of
  * pruned rows. jobs16 counts the 16-bit rescue jobs, and b1_16 / b2_16 (included in b1 / b2) the
  * filter's B1 and B2 decisions on them: the same check for the 16-bit kswv kernels. kmer_jobs
@@ -447,7 +478,7 @@ static bool rescue_prune_on()
  * shortcut. */
 struct rescue_prune_stats_t {
     std::atomic<uint64_t> jobs{0}, full{0}, b1{0}, b2{0}, rows_in{0}, rows_kept{0}, jobs16{0}, b1_16{0},
-        b2_16{0}, kmer_jobs{0}, memo_hits{0}, reused{0};
+        b2_16{0}, kmer_jobs{0}, memo_hits{0}, reused{0}, probe_full{0};
     /* Thread-summed wall time of the rescue stages (ns): filter + band planning in _pre, kswv
      * pass 0 (8-bit + 16-bit), the banded pass 0, kswv pass 1 and the banded pass 1. Only measured
      * when stats are on. */
@@ -469,20 +500,30 @@ struct rescue_prune_stats_t {
     std::atomic<uint64_t> lazy_pending{0}, lazy_snaps{0}, lazy_pairs{0}, lazy_s2{0}, ns_lazy{0}, ns_lazy_s2{0},
         ns_lazy_waste{0}, ns_lazy_snap{0}, lazy_s2_scalar{0};
     bool on = rescue_env_opt_in("BWA3_RESCUE_PRUNE_STATS");
+    /* The x86 --meth pruning mode the run resolved (rescue_prune_meth_x86), -1 where none was:
+     * aarch64, or a run that never asked. Printed so a test can tell which mode a leg ran. */
+    std::atomic<int> meth_x86{-1};
     ~rescue_prune_stats_t() {
-        if (on) fprintf(stderr, "[RESCUE_PRUNE] jobs=%llu full=%llu b1=%llu b2=%llu rows_in=%llu rows_kept=%llu "
-                        "jobs16=%llu b1_16=%llu b2_16=%llu kmer_jobs=%llu memo_hits=%llu reused=%llu filter_s=%.3f "
+        /* The x86 filter's wide-stage mask in effect (BWA3_RESCUE_PRUNE_WIDE after the host
+         * drops what it cannot run); -1 without the x86 SIMD filter. */
+#if RESCUE_PRUNE_HAVE_SIMD && !defined(__aarch64__)
+        const int wide = on ? rescue_prune_x86::x86_wide_mode() : -1;
+#else
+        const int wide = -1;
+#endif
+        if (on) fprintf(stderr, "[RESCUE_PRUNE] wide=%d meth_x86=%d jobs=%llu full=%llu b1=%llu b2=%llu rows_in=%llu rows_kept=%llu "
+                        "jobs16=%llu b1_16=%llu b2_16=%llu kmer_jobs=%llu memo_hits=%llu reused=%llu probe_full=%llu filter_s=%.3f "
                         "kswv_pass0_s=%.3f band_pass0_s=%.3f kswv_pass1_s=%.3f band_pass1_s=%.3f dedup_run=%llu "
                         "dedup_skip=%llu dedup_run_regs=%llu "
                         "dedup_skip_regs=%llu dedup_settled_checks=%llu dedup_appended=%llu dedup_checks_with_appended=%llu "
                         "dedup_s=%.3f post_rb_builds=%llu post_rb_probes=%llu post_rb_drops=%llu "
                         "lazy_pending=%llu lazy_snaps=%llu lazy_pairs=%llu lazy_score2=%llu lazy_s=%.3f lazy_s2_s=%.3f "
                         "lazy_waste_s=%.3f lazy_snap_s=%.3f lazy_s2_scalar=%llu\n",
-                        (unsigned long long)jobs, (unsigned long long)full, (unsigned long long)b1,
+                        wide, meth_x86.load(), (unsigned long long)jobs, (unsigned long long)full, (unsigned long long)b1,
                         (unsigned long long)b2, (unsigned long long)rows_in, (unsigned long long)rows_kept,
                         (unsigned long long)jobs16, (unsigned long long)b1_16,
                         (unsigned long long)b2_16, (unsigned long long)kmer_jobs, (unsigned long long)memo_hits,
-                        (unsigned long long)reused,
+                        (unsigned long long)reused, (unsigned long long)probe_full,
                         ns_filter * 1e-9, ns_k0 * 1e-9, ns_band * 1e-9,
                         ns_k1 * 1e-9, ns_b1 * 1e-9, (unsigned long long)dedup_run,
                         (unsigned long long)dedup_skip, (unsigned long long)dedup_run_regs,
@@ -512,7 +553,7 @@ static rescue_prune_stats_t g_rescue_prune_stats;
  * plain adds. */
 struct rescue_prune_tstats_t {
     uint64_t jobs = 0, full = 0, b1 = 0, b2 = 0, rows_in = 0, rows_kept = 0, jobs16 = 0, b1_16 = 0,
-        b2_16 = 0, kmer_jobs = 0, memo_hits = 0, reused = 0;
+        b2_16 = 0, kmer_jobs = 0, memo_hits = 0, reused = 0, probe_full = 0;
     uint64_t ns_filter = 0, ns_k0 = 0, ns_band = 0, ns_k1 = 0, ns_b1 = 0;
     uint64_t dedup_run = 0, dedup_skip = 0, dedup_run_regs = 0, dedup_skip_regs = 0, dedup_settled_checks = 0,
         dedup_appended = 0, dedup_checks_with_appended = 0, ns_dedup = 0;
@@ -523,7 +564,7 @@ struct rescue_prune_tstats_t {
         rescue_prune_stats_t &g = g_rescue_prune_stats;
         g.jobs += jobs; g.full += full; g.b1 += b1; g.b2 += b2; g.rows_in += rows_in;
         g.rows_kept += rows_kept; g.jobs16 += jobs16; g.b1_16 += b1_16; g.b2_16 += b2_16;
-        g.kmer_jobs += kmer_jobs; g.memo_hits += memo_hits; g.reused += reused;
+        g.kmer_jobs += kmer_jobs; g.memo_hits += memo_hits; g.reused += reused; g.probe_full += probe_full;
         g.ns_filter += ns_filter; g.ns_k0 += ns_k0; g.ns_band += ns_band; g.ns_k1 += ns_k1; g.ns_b1 += ns_b1;
         g.dedup_run += dedup_run; g.dedup_skip += dedup_skip; g.dedup_run_regs += dedup_run_regs;
         g.dedup_skip_regs += dedup_skip_regs; g.dedup_settled_checks += dedup_settled_checks;
@@ -582,6 +623,18 @@ static bool rescue_repeat_enabled()
     static const bool on = rescue_env_on("BWA3_RESCUE_REPEAT");
     return on;
 }
+
+#if !defined(__aarch64__)
+/* x86 --meth: score a rescue group (OT / OB) in which _pre narrowed no window in enqueue order
+ * instead of length-sorting it (mem_sam_pe_batch). Default ON; BWA3_RESCUE_METH_SORT_SKIP=0
+ * sorts every group, as aarch64 does, in a run that sorts at all (rescue_run's record_narrow:
+ * pruning or --rescue-kmer). Order only: each result is keyed by regid. */
+static bool rescue_meth_sort_skip_enabled()
+{
+    static const bool on = rescue_env_on("BWA3_RESCUE_METH_SORT_SKIP");
+    return on;
+}
+#endif
 
 /* The largest filter K for this run (rescue_prune_params::from takes the largest valid K up to
  * this): BWA3_RESCUE_PRUNE_KMAX (clamped to [5, rescue_prune_scratch_kmax]), else 8 wherever a SIMD
@@ -651,13 +704,51 @@ static bool rescue_meth_rel(const mem_opt_t *opt)
            && rescue_meth_rel_matrix_ok(opt->mat_ob, 0, opt->a, opt->b);
 }
 
+/* x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86): 0 keeps x86 --meth on the unpruned rescue path;
+ * 1 lets a run on converted copies (EM-seq) prune where the filter fits (rescue_prune_cost_ok); 2
+ * lets a run filtering under the relation (TAPS, or any run at BWA3_RESCUE_PRUNE_REL=2) prune too.
+ * Unset, the host default (rescue_prune_meth_x86_default): 1, except 0 on AMD Zen 5 when kswv runs
+ * at the AVX-512BW tier, where the filter costs more than the 64-lane kswv it saves (figures in the
+ * rescue_prune_cost_ok comment). The relation loses on every host measured, which is why the
+ * default leaves it out. It couples more than the filter: with pruning on, an EM-seq run on
+ * converted copies keeps its pass-1 banding (rescue_band_meth_on: x86's default; at
+ * BWA3_RESCUE_BAND_METH=1 it stops banding), a relation run bands its pruned parents at pass 0
+ * (band_parents), the OT / OB groups that hold a narrowed window are length-sorted (meth_sort) and
+ * the hit gate is the unbanded one where parents are not banded (rescue_prune_max_hits). Every one
+ * of those chooses between exact paths. A value above 2 is reported and the host default used.
+ * Read once; aarch64 does not read it (or build it). */
+#if !defined(__aarch64__)
+static int rescue_prune_meth_x86()
+{
+    static const int mode = [] {
+        int v = rescue_env_int("BWA3_RESCUE_PRUNE_METH_X86", -1);
+        if (v > 2) {
+            fprintf(stderr, "WARNING: BWA3_RESCUE_PRUNE_METH_X86=%d is not 0, 1 or 2; using the host default.\n", v);
+            v = -1;
+        }
+        if (v < 0) {
+            bwamem3_simd_init();
+            int is_amd = 0;
+            uint32_t family = 0, model = 0;
+            bwa3_host_cpu_identity(&is_amd, &family, &model);
+            v = rescue_prune_meth_x86_default(bwamem3_simd_tier() == BWAMEM3_TIER_AVX512BW,
+                                              bwa3_cpu_is_amd_zen5(is_amd, family, model) != 0);
+        }
+        g_rescue_prune_stats.meth_x86.store(v);
+        return v;
+    }();
+    return mode;
+}
+#endif
+
 /* Whether pruning can narrow any rescue window in this run, under p = rescue_prune_params_for(opt)
  * (the per-job caller passes the p it computed): the shortcuts are on (rescue_prune_on),
  * a scoring the lemma holds for (rescue_prune_params::valid; under --meth the collapsed
- * scoring is refused there), and the cost gate (rescue_prune_cost_ok in rescue_prune.h: --meth on
- * aarch64 with EM-seq chemistry or under the relation (rescue_meth_rel), and on x86 no --meth,
- * only where the SIMD filter runs, and not at the AVX-512BW tier from seed length 25, -k 25 and up
- * at any -A). Keys the length sort
+ * scoring is refused there), and the cost gate (rescue_prune_cost_ok in rescue_prune.h: --meth
+ * with EM-seq chemistry or under the relation (rescue_meth_rel), on x86 only where the SIMD filter
+ * runs and BWA3_RESCUE_PRUNE_METH_X86 admits the run (1 converted copies, 2 the relation too); without --meth on aarch64 always, and on x86 only
+ * where the SIMD filter runs and not at the AVX-512BW tier from seed length 25, -k 25 and up at
+ * any -A). Keys the length sort
  * (both the non-meth and the per-OT/OB meth batch) and the narrow-offset record / read (each OR'd
  * with --rescue-kmer, which narrows on its own), so a run that cannot prune runs the pre-pruning
  * rescue path, apart from banded pass 1 where rescue_band_runs allows it. */
@@ -672,26 +763,52 @@ static bool rescue_prune_runs(const mem_opt_t *opt, const rescue_prune_params &p
      * repeat reuse compares the unlabelled window with a staged, CpG-labelled one. (The cost
      * gate refuses every cpg run anyway: cpg excludes EM-seq and the relation.) */
     if (meth_cpg_on(opt)) return false;
+#if defined(__aarch64__)
+    const bool meth_x86 = false;
+#else
+    /* x86's --meth switch: 1 admits a run on converted copies, 2 one under the relation too. */
+    const bool meth_x86 = opt->meth_mode && rescue_prune_meth_x86() >= (rescue_meth_rel(opt) ? 2 : 1);
+#endif
     return rescue_prune_on() && p.valid
         && rescue_prune_cost_ok(p, opt->meth_mode != 0,
-                                opt->meth_chem == METH_CHEM_EMSEQ || rescue_meth_rel(opt), avx512);
+                                opt->meth_chem == METH_CHEM_EMSEQ || rescue_meth_rel(opt), avx512, meth_x86);
 }
 
-/* --meth banding (both passes, the group's matrix) where --meth pruning is off or filters under the
- * relation (TAPS): there the band pays, while on top of converted-copy pruning (EM-seq) it costs more
- * than it saves. Pass 0 bands pruned parents, so at the default mode it runs only in the relation
- * case (mode 2 also bands converted-copy pruned parents). Wall, 5 reps,
- * -t 16, band vs no band: m8g (Graviton 4, NEON) EM-seq 5 M genomic +1.1 %, -B 4 +1.5 % (a pass-0
- * band forced on for the measurement and pass 1 alone both lose), collapsed -0.7 %, TAPS 1 M
- * unpruned -3.3 %; m8a (Zen 5, AVX-512BW; x86 --meth never prunes) EM-seq genomic -3.5 %, collapsed
+/* --meth banding (the group's matrix) where --meth pruning is off or filters under the relation
+ * (TAPS): there the band pays in both passes. On top of converted-copy pruning (EM-seq) pass 0 never
+ * bands by default, and pass 1 (pass1) does on x86 only. Pass 0 bands pruned parents, so at the
+ * default it runs only in the relation case (mode 2 also bands converted-copy pruned parents). Wall,
+ * 5 reps, -t 16, band vs no band: m8g (Graviton 4, NEON) EM-seq 5 M genomic +1.1 %, -B 4 +1.5 % (a
+ * pass-0 band forced on for the measurement and pass 1 alone both lose), collapsed -0.7 %, TAPS 1 M
+ * unpruned -3.3 %; m8a (Zen 5, AVX-512BW; x86 --meth unpruned then) EM-seq genomic -3.5 %, collapsed
  * -2.9 %, -B 4 and TAPS flat; TAPS 1 M on m8g under relation pruning, with vs without banding:
- * neutral -3.4 % (pass 1 only -3.5 %), genomic -3.8 % (pass 1 only -3.2 %). BWA3_RESCUE_BAND_METH
- * makes the choice A/B-able: 1 as above, 0 never, 2 or more always (as far as the BAND_* knobs
- * allow). Like every shortcut it needs rescue_prune_on (a SIMD build, BWA3_RESCUE_PRUNE), and
- * banding (BWA3_RESCUE_BAND). run_prunes is rescue_prune_runs(opt), which the callers hold. */
-static bool rescue_band_meth_on(const mem_opt_t *opt, bool run_prunes)
+ * neutral -3.4 % (pass 1 only -3.5 %), genomic -3.8 % (pass 1 only -3.2 %). x86 on top of EM-seq
+ * pruning (BWA3_RESCUE_PRUNE_METH_X86=1), pass 1 banded vs not, CPU, 4 reps, EM-seq 5.18 M pairs on
+ * hg38 / 2 M simulated pairs on chr21: Zen 3 -1.4 / -3.5 %, Sapphire Rapids -1.8 / -4.0 %, Zen 4
+ * AVX-512BW -0.8 / -2.5 % (pass 1 on Sapphire Rapids: 3 thread-s banded, 10 through kswv).
+ * BWA3_RESCUE_BAND_METH makes the choice A/B-able: 0 never; 1 everywhere but on top of
+ * converted-copy pruning; 3 as 1, with pass 1 also on top of converted-copy pruning; 2, or 4 and
+ * up, always (as far as the BAND_* knobs allow); unset, 1 on aarch64 and 3 on x86. Like every
+ * shortcut it needs rescue_prune_on (a SIMD build, BWA3_RESCUE_PRUNE), and banding
+ * (BWA3_RESCUE_BAND). run_prunes is rescue_prune_runs(opt), which the callers hold; pass1 asks for
+ * pass 1 alone (mem_sam_pe_batch, which also runs any pass-0 plans _pre made), false for the pass-0
+ * plans (rescue_run's band_parents). */
+static int rescue_band_meth_mode()
 {
-    static const int mode = rescue_env_int("BWA3_RESCUE_BAND_METH", 1);
+    static const int mode = [] {
+        const int e = rescue_env_int("BWA3_RESCUE_BAND_METH", -1);
+        if (e >= 0) return e;
+#if defined(__aarch64__)
+        return 1;
+#else
+        return 3;
+#endif
+    }();
+    return mode;
+}
+static bool rescue_band_meth_on(const mem_opt_t *opt, bool run_prunes, bool pass1)
+{
+    const int mode = rescue_band_meth_mode();
     if (!rescue_prune_on() || !rescue_band_enabled() || mode == 0) return false;
     /* --meth-context cpg: the band kernels score 5-code matrices only and have no
      * CpG gate, so a cpg rescue runs through kswv alone (its Cpg arm) or, on a tier
@@ -700,6 +817,7 @@ static bool rescue_band_meth_on(const mem_opt_t *opt, bool run_prunes)
     /* Pruning applies only without --rescue-kmer (rescue_prune_applies), so a --rescue-kmer run
      * (--fast sets it) prunes nothing and bands as an unpruned run does. */
     const bool prunes = run_prunes && !opt->rescue_kmer;
+    if (mode == 3) return pass1 || !prunes || rescue_meth_rel(opt);
     return mode >= 2 || !prunes || rescue_meth_rel(opt);
 }
 
@@ -721,8 +839,9 @@ static bool rescue_prune_applies(const mem_opt_t *opt, bool run_prunes)
  * each hypothesis takes (pp_ot / pp_ob: the relation, set_meth_rel, or the conversion, set_meth),
  * whether pruned parents are banded (band_parents: always without --meth; under --meth where
  * rescue_band_meth_on holds), the scoring the band kernels take (rescue_band_scoring_for; _pre sets
- * it on its batch before planning), whether banded pass 1 runs (rescue_band_runs) and the hit gate
- * (rescue_prune_max_hits). Deriving them per _pre call cost 0.18 % of the cycles of a default run
+ * it on its batch before planning), whether banded pass 1 runs (rescue_band_runs), the hit gate
+ * (rescue_prune_max_hits) and, for a --meth run on converted copies, the sampled hit count's
+ * threshold (rescue_prune_probe_hits; 0: no probe). Deriving them per _pre call cost 0.18 % of the cycles of a default run
  * (an aarch64 host at the NEON tier, wes-5M, -t 16, perf: rescue_prune_params::from's divisions
  * and rescue_prune_runs, once per anchor and before the orientation check that returns most calls
  * early), the regression #541 left at the default scoring. */
@@ -737,7 +856,7 @@ struct rescue_run_t {
     rescue_prune_params pp, pp_ot, pp_ob;
     rb_scoring band_sc;
     bool prunes = false, record_narrow = false, meth_rel = false, band_parents = false, band_runs = false;
-    int max_hits = 0;
+    int max_hits = 0, probe_hits = 0;
 };
 static void rescue_run_key(const mem_opt_t *opt, int key[rescue_run_t::RESCUE_RUN_KEYS])
 {
@@ -756,10 +875,11 @@ static void rescue_run_derive(rescue_run_t &r, const mem_opt_t *opt, const int k
     r.record_narrow = opt->rescue_kmer || r.prunes;
     r.meth_rel = rescue_meth_rel(opt);
     r.band_parents = r.prunes && rescue_band_enabled()
-                     && (!opt->meth_mode || rescue_band_meth_on(opt, r.prunes));
+                     && (!opt->meth_mode || rescue_band_meth_on(opt, r.prunes, false));
     r.band_sc = rb_scoring::from(r.pp);
     r.band_runs = rescue_band_runs(opt);
     r.max_hits = r.prunes ? rescue_prune_max_hits(opt, r.band_parents, r.band_sc.valid()) : 0;
+    r.probe_hits = r.prunes && opt->meth_mode && !r.meth_rel ? rescue_prune_probe_hits(r.max_hits) : 0;
     r.pp_ot = r.pp; r.pp_ob = r.pp;
     if (r.meth_rel) { r.pp_ot.set_meth_rel(1); r.pp_ob.set_meth_rel(0); }
     else if (opt->meth_mode) { r.pp_ot.set_meth(1); r.pp_ob.set_meth(0); }
@@ -1776,11 +1896,12 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
                       "(neither a single freed cell nor a collapsed mirror pair)");
 
         /* Run-constant (rescue_run): the length sort (with --rescue-kmer or pruning) and --meth
-         * banding, both passes (rescue_band_meth_on, at a scoring the band kernels take). */
+         * banding, pass 1 and any pass-0 plans _pre made (rescue_band_meth_on, at a scoring the band
+         * kernels take). */
         const rescue_run_t &run = rescue_run(opt);
         const bool meth_sort = run.record_narrow;
         const rb_scoring &meth_band_sc = run.band_sc;
-        const bool meth_band = rescue_band_meth_on(opt, run.prunes) && meth_band_sc.valid();
+        const bool meth_band = rescue_band_meth_on(opt, run.prunes, true) && meth_band_sc.valid();
         // hyp == 1 -> OT (mat_ot / pwsw_ot); hyp == 0 -> OB (mat_ob / pwsw_ob).
         // -1 (non-meth) cannot occur here: every enqueued pair under meth_mode
         // was tagged with a real hypothesis in mem_matesw_batch_pre. Process
@@ -1799,8 +1920,20 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
              * here). The batch is not created here: one that does not exist yet has no plans. */
             const RescueBandBatch *pb = meth_band ? mmc->rescue_band[tid] : NULL;
             int64_t group_pcnt8 = 0, group_banded = 0;
+            /* On x86 a group in which _pre narrowed no window (every job kept its full window: the
+             * probe's size gate on long mates, the probe, or the filter's FULL) is scored in enqueue
+             * order, as an unpruned run scores it: the sort has nothing to group there, which is
+             * nearly every group on 150 bp EM-seq mates. aarch64 keeps the sort, and so does x86 at
+             * BWA3_RESCUE_METH_SORT_SKIP=0. Order only: each pair's result is keyed by regid
+             * (matesw_order). */
+#if defined(__aarch64__)
+            const bool group_sort = meth_sort;
+#else
+            const bool group_sort = meth_sort && (!rescue_meth_sort_skip_enabled()
+                                                  || ((mmc->rescue_meth_narrowed[tid] >> hyp) & 1u));
+#endif
             const int64_t group_pcnt =
-                matesw_order(seqPairArray, pcnt, hyp, meth_sort, pb != NULL && pb->has_plans(),
+                matesw_order(seqPairArray, pcnt, hyp, group_sort, pb != NULL && pb->has_plans(),
                              [pb](int regid) { return pb->banded(regid); }, scratch,
                              &group_pcnt8, &group_banded);
             scored += group_pcnt;
@@ -3461,6 +3594,8 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
     int64_t *wsize_pair = &(mmc->wsize[tid]);
     int64_t *wsize_buf_ref = &(mmc->wsize_buf_ref[tid*CACHE_LINE]);
     int64_t *wsize_buf_qer = &(mmc->wsize_buf_qer[tid*CACHE_LINE]);
+    /* A new batch: no window narrowed yet in either --meth group (mem_cache::rescue_meth_narrowed). */
+    if (pcnt == 0) mmc->rescue_meth_narrowed[tid] = 0;
     
     int64_t l_pac = bns->l_pac;
     int i, r, skip[4], rid = -1;
@@ -3497,6 +3632,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
 #endif
     }
     const int run_max_hits = run.max_hits;
+    const int run_probe_hits = run.probe_hits;
 
     /* D3 (--meth): score the ORIGINAL (unconverted) mate bases, exactly as
      * mem_matesw_batch_post's scalar path does. Without this the batched kernel
@@ -3509,10 +3645,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
     if (ms_orig != NULL) {
         ms2 = (uint8_t*) malloc(l_ms);
         xassert(ms2 != NULL, "out of memory: ms2");
-        for (int k = 0; k < l_ms; ++k) {
-            unsigned char c = (unsigned char) ms_orig[k];
-            ms2[k] = nst_nt4_decode(c, 4);
-        }
+        if (l_ms > 0) nst_nt4_decode4_copy(ms2, (const unsigned char *) ms_orig, (size_t) l_ms);
         ms = ms2;
     }
 
@@ -3597,6 +3730,10 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
              * mem_matesw_batch_post applies the same offset, so coords stay
              * consistent; narrow_ob (0 = full window) is recorded at enqueue. */
             int narrow_ob = 0;
+            /* The full window's length: a job counts as narrowed (for the x86 --meth group sort,
+             * below) only when --rescue-kmer or a hull left it shorter, not when either covered the
+             * whole window. */
+            const int64_t full_len = re - rb;
             if (opt->rescue_kmer) {
                 int collapse = 0;
                 if (opt->meth_mode) { int hyp = (mate_meth_ot ^ is_rev) & 1; collapse = hyp ? 1 : 2; }
@@ -3673,7 +3810,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                 rescue_prune_view view;
                 const uint64_t tf0 = g_rescue_prune_stats.on ? rescue_now_ns() : 0;
                 const int kind = rescue_prune_window(ref, (int)(re - rb), oq.data(), l_ms, pp,
-                                                     run_max_hits, &hb, &he, &view);
+                                                     run_max_hits, &hb, &he, &view, run_probe_hits);
                 /* A job repeating one of the last filtered ones byte for byte (the same mate
                  * against an identical window, which anchors in identical repeat copies produce)
                  * has that job's kswv result: the kernel is a function of the staged bytes, the
@@ -3721,6 +3858,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                     t_rescue_prune_stats.kmer_jobs += pp.K > 5 && view.keyed;   // the SIMD filter decided
                     t_rescue_prune_stats.memo_hits += view.repeat;
                     t_rescue_prune_stats.reused += reuse >= 0;
+                    t_rescue_prune_stats.probe_full += view.probed;
                     t_rescue_prune_stats.rows_in += re - rb;
                     (kind == RESCUE_PRUNE_B1 ? t_rescue_prune_stats.b1 : kind == RESCUE_PRUNE_B2 ? t_rescue_prune_stats.b2 : t_rescue_prune_stats.full)++;
                     t_rescue_prune_stats.rows_kept += kind == RESCUE_PRUNE_B1 ? 0 : kind == RESCUE_PRUNE_B2 ? he - hb + 1 : re - rb;
@@ -3897,6 +4035,16 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                 if (record_narrow) {   /* record narrow offset and window length by regid for _post */
                     *matesw_narrow_slot(mmc, tid, pcnt) = { narrow_ob, (int32_t)(re - rb) };
                 }
+#if !defined(__aarch64__)   /* only x86's group sort reads it */
+                if (re - rb < full_len && opt->meth_mode) {
+                    /* Stored only when the bit is new, at most twice a batch: the per-tid bytes
+                     * share cache lines across threads. */
+                    const uint8_t bit = (uint8_t)(1u << (sp.meth_hyp & 1));
+                    if (!(mmc->rescue_meth_narrowed[tid] & bit)) mmc->rescue_meth_narrowed[tid] |= bit;
+                }
+#else
+                (void)full_len;
+#endif
                 if (rescue_band_enabled()) matesw_band(mmc, tid).commit(pcnt);
                 seqPairArray[pcnt++] = sp;
             }
@@ -3975,10 +4123,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     if (ms_orig != NULL) {
         ms2 = (uint8_t*) malloc(l_ms);
         xassert(ms2 != NULL, "out of memory: ms2");
-        for (int k = 0; k < l_ms; ++k) {
-            unsigned char c = (unsigned char) ms_orig[k];
-            ms2[k] = nst_nt4_decode(c, 4);
-        }
+        if (l_ms > 0) nst_nt4_decode4_copy(ms2, (const unsigned char *) ms_orig, (size_t) l_ms);
         ms = ms2;
     }
 

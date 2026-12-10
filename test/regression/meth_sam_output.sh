@@ -49,7 +49,7 @@ command -v samtools > /dev/null 2>&1 || {
 mkdir -p "$METH_SAM_WORK_DIR"
 cd "$METH_SAM_WORK_DIR"
 # Remove only this script's own artifacts (never `rm -rf` a caller-supplied path).
-rm -f phix.fa phix.fa.* phix.dict phix.meth.* r1.fq pe1.fq pe2.fq ./*.sam ./*.bam ./*.log ./*.err ./records-*.txt
+rm -f phix.fa phix.fa.* phix.dict phix.meth.* phix10.fa phix10.fa.* phix10.meth.* r1.fq pe1.fq pe2.fq pe-il.fq ./*.sam ./*.bam ./*.log ./*.err ./records-*.txt
 
 cp "$METH_SAM_PHIX_FA" phix.fa
 ref=phix.fa
@@ -273,4 +273,109 @@ grep -q "WARNING: BWA_MEM3_OUT_BUFFER='abc' is not 0 or a byte count" obufbad.er
         exit 1
     }
 
-echo "PASS: --meth defaults to SAM text; --meth --bam emits identical records as BGZF (SE $sam_records, PE $pe_records); the SAM output buffer size leaves the file unchanged"
+# SAM text records are formatted on the worker pool under BWA_MEM3_METH_PREFORMAT=1 (the
+# default on aarch64); =0 (the default on x86) formats them one at a time in the write step through htslib. The whole file must be the
+# same either way, single- and multi-threaded, on both read layouts, and a malformed value
+# must be reported and the default kept.
+for t in 1 4; do
+    for layout in "se:r1.fq" "pe:pe1.fq pe2.fq"; do
+        name=${layout%%:*}
+        read -r -a reads <<< "${layout#*:}"
+        for v in 0 1; do
+            BWA_MEM3_METH_PREFORMAT="$v" "$BWA_MEM3" mem --meth -t "$t" "$ref" "${reads[@]}" \
+                > "meth-$name-pf$v-t$t.sam" 2> "meth-$name-pf$v-t$t.err" \
+                || {
+                    echo "FAIL: mem --meth $name -t $t under BWA_MEM3_METH_PREFORMAT=$v exited non-zero" >&2
+                    exit 1
+                }
+            # Each leg must have taken the path it asked for, or the comparison below could
+            # compare the write-step path with itself.
+            if [ "$v" = 1 ]; then want="worker pool"; else want="write step"; fi
+            grep -q -- "--meth record formatting: $want" "meth-$name-pf$v-t$t.err" \
+                || {
+                    echo "FAIL: mem --meth $name -t $t under BWA_MEM3_METH_PREFORMAT=$v did not format on the $want" >&2
+                    exit 1
+                }
+        done
+        cmp -s "meth-$name-pf0-t$t.sam" "meth-$name-pf1-t$t.sam" \
+            || {
+                echo "FAIL: --meth $name -t $t SAM differs between BWA_MEM3_METH_PREFORMAT=0 and 1" >&2
+                diff "meth-$name-pf0-t$t.sam" "meth-$name-pf1-t$t.sam" | head -20 >&2 || true
+                exit 1
+            }
+    done
+done
+BWA_MEM3_METH_PREFORMAT=x "$BWA_MEM3" mem --meth -t 4 "$ref" pe1.fq pe2.fq > meth-pe-pfbad.sam 2> pfbad.err \
+    || {
+        echo "FAIL: mem --meth PE under BWA_MEM3_METH_PREFORMAT=x exited non-zero" >&2
+        exit 1
+    }
+cmp -s meth-pe-pf0-t4.sam meth-pe-pfbad.sam || {
+    echo "FAIL: --meth SAM differs under BWA_MEM3_METH_PREFORMAT=x" >&2
+    exit 1
+}
+grep -q "WARNING: BWA_MEM3_METH_PREFORMAT='x' is not 0 or 1" pfbad.err \
+    || {
+        echo "FAIL: --meth does not report a malformed BWA_MEM3_METH_PREFORMAT" >&2
+        exit 1
+    }
+
+# Worker-side formatting crossed with the other output options, PE at -t 4, each at 0 and 1:
+# BAM output (which the worker pool never formats, so both legs take the write step), -o, the
+# smallest output buffer, interleaved input (-p), many small batches (-K), and -a, whose
+# multi-record groups take the formatter's heap buffer. The file (decoded records and header
+# for BAM) must be the same at 0 and 1.
+awk 'NR == FNR { a[FNR] = $0; next } { b[FNR] = $0 }
+     END { for (i = 1; i <= FNR; i += 4) { for (j = 0; j < 4; j++) print a[i + j]; for (j = 0; j < 4; j++) print b[i + j] } }' \
+    pe1.fq pe2.fq > pe-il.fq
+pf_cross() { # <tag> <path at 1: worker pool | write step> <out: stdout | file | bam> <mem arguments...>
+    local tag="$1" want1="$2" out="$3" v want dst
+    shift 3
+    for v in 0 1; do
+        dst="meth-x-$tag-pf$v.sam"
+        if [ "$out" = file ]; then
+            BWA_MEM3_METH_PREFORMAT="$v" "$BWA_MEM3" mem --meth -o meth-x-o.sam "$@" 2> "meth-x-$tag-pf$v.err" \
+                && mv meth-x-o.sam "$dst"
+        elif [ "$out" = bam ]; then
+            BWA_MEM3_METH_PREFORMAT="$v" "$BWA_MEM3" mem --meth --bam "$@" 2> "meth-x-$tag-pf$v.err" \
+                | samtools view -h --no-PG - > "$dst"
+        else
+            BWA_MEM3_METH_PREFORMAT="$v" "$BWA_MEM3" mem --meth "$@" > "$dst" 2> "meth-x-$tag-pf$v.err"
+        fi || {
+            echo "FAIL: mem --meth ($tag) under BWA_MEM3_METH_PREFORMAT=$v failed" >&2
+            exit 1
+        }
+        if [ "$v" = 1 ]; then want="$want1"; else want="write step"; fi
+        grep -q -- "--meth record formatting: $want" "meth-x-$tag-pf$v.err" \
+            || {
+                echo "FAIL: mem --meth ($tag) under BWA_MEM3_METH_PREFORMAT=$v did not format on the $want" >&2
+                exit 1
+            }
+    done
+    cmp -s "meth-x-$tag-pf0.sam" "meth-x-$tag-pf1.sam" \
+        || {
+            echo "FAIL: --meth ($tag) output differs between BWA_MEM3_METH_PREFORMAT=0 and 1" >&2
+            diff "meth-x-$tag-pf0.sam" "meth-x-$tag-pf1.sam" | head -20 >&2 || true
+            exit 1
+        }
+}
+pf_cross bam "write step" bam -t 4 "$ref" pe1.fq pe2.fq
+pf_cross o "worker pool" file -t 4 "$ref" pe1.fq pe2.fq
+BWA_MEM3_OUT_BUFFER=4096 pf_cross obuf "worker pool" stdout -t 4 "$ref" pe1.fq pe2.fq
+pf_cross p "worker pool" stdout -t 4 -p "$ref" pe-il.fq
+pf_cross K "worker pool" stdout -t 4 -K 2000 "$ref" pe1.fq pe2.fq
+# -a on ten copies of the reference: each pair is a group of about 20 records.
+awk '/^>/ { next } { s = s $0 "\n" } END { for (i = 1; i <= 10; i++) printf ">phix_%d\n%s", i, s }' "$ref" > phix10.fa
+"$BWA_MEM3" index --meth phix10.fa > index-meth10.log 2>&1 \
+    || {
+        echo "FAIL: bwa-mem3 index --meth on the ten-copy reference failed" >&2
+        exit 1
+    }
+pf_cross a "worker pool" stdout -t 4 -a phix10.fa pe1.fq pe2.fq
+[ "$(grep -cv '^@' meth-x-a-pf1.sam)" -gt "$((8 * $(grep -cv '^@' meth-pe-pf1-t4.sam)))" ] \
+    || {
+        echo "FAIL: --meth -a on ten reference copies wrote too few records for groups of more than 8" >&2
+        exit 1
+    }
+
+echo "PASS: --meth defaults to SAM text; --meth --bam emits identical records as BGZF (SE $sam_records, PE $pe_records); the SAM output buffer size and worker-side formatting leave the file unchanged"

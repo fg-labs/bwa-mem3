@@ -3,7 +3,8 @@
  * See read_memo.h for the design. This module deliberately mirrors the shipped
  * extension-DP dedup controller in bwamem.cpp ("#415"): same off|on|auto surface,
  * same self-calibrating net-cycles controller, same ends-only word fingerprint
- * with full-byte verify. Byte-identity is structural in Phase 1 (nothing reads
+ * (under --meth, a whole-read one over the original bases) with full-byte
+ * verify. Byte-identity is structural in Phase 1 (nothing reads
  * role[]/rep_pair[]). */
 
 #include "read_memo.h"
@@ -22,6 +23,7 @@
 #include "bwa.h"          /* bseq1_t */
 #include "utils.h"        /* xassert (survives an EXTRA_CXXFLAGS=-DNDEBUG opt-out build) */
 #include "robin_hood.h"
+#include "bwamem.h"      /* mem_opt_t::meth_mode */
 
 extern int bwa_verbose;   /* from utils */
 
@@ -99,22 +101,38 @@ static const ReadMemoCfg &readmemo_cfg(void)
 int read_memo_mode(void) { return readmemo_cfg().mode; }
 
 /* ------------------------------------------------------------------------- *
- * Fingerprint: ends-only word hash (a copy of the scheme the extension job
- *   dedup in bwamem.cpp used before it fingerprinted every byte; kept here: the
- *   pairs it hunts are exact duplicates, which share every byte). Collisions are
- *   harmless -- every hit is byte-verified before a pair is marked DUP.
+ * Fingerprint: ends-only word hash (the scheme the extension job dedup in
+ *   bwamem.cpp used before it fingerprinted every byte, plus a per-word
+ *   xorshift; kept here: the pairs it hunts are exact duplicates, which share
+ *   every byte). Under --meth the original bases are hashed whole instead
+ *   (readmemo_hash_read). Collisions are harmless -- every hit is
+ *   byte-verified before a pair is marked DUP.
  * ------------------------------------------------------------------------- */
+
+/* One word into the fingerprint. The multiply carries bits only upward, so on
+ * its own it would leave a difference in a word's high byte in the top 8 bits of
+ * h for good (reads differing only at every 8th base would share at most 256
+ * fingerprints); the xorshift folds the high half back into the low one so the
+ * next multiply spreads it. Each step is a bijection of h. */
+static inline void readmemo_hash_word(uint64_t &h, uint64_t v)
+{
+    h ^= v;
+    h *= 1099511628211ULL;
+    h ^= h >> 32;
+}
+
+static inline void readmemo_hash_mix(uint64_t &h, const uint8_t *p, int n)
+{
+    int k = 0;
+    for (; k + 8 <= n; k += 8) { uint64_t v; memcpy(&v, p + k, 8); readmemo_hash_word(h, v); }
+    if (k < n) { uint64_t v = 0; for (int i = 0; k + i < n; i++) v |= (uint64_t)p[k + i] << (8 * i); readmemo_hash_word(h, v); }
+}
 
 static inline void readmemo_hash_fold(uint64_t &h, const uint8_t *s, int len)
 {
     const int LIMIT = 32;
-    auto mix = [&](const uint8_t *p, int n) {
-        int k = 0;
-        for (; k + 8 <= n; k += 8) { uint64_t v; memcpy(&v, p + k, 8); h ^= v; h *= 1099511628211ULL; }
-        if (k < n) { uint64_t v = 0; for (int i = 0; k + i < n; i++) v |= (uint64_t)p[k + i] << (8 * i); h ^= v; h *= 1099511628211ULL; }
-    };
-    if (len <= 2 * LIMIT) mix(s, len);
-    else { mix(s, LIMIT); mix(s + len - LIMIT, LIMIT); }
+    if (len <= 2 * LIMIT) readmemo_hash_mix(h, s, len);
+    else { readmemo_hash_mix(h, s, LIMIT); readmemo_hash_mix(h, s + len - LIMIT, LIMIT); }
 }
 
 /* The bytes `seq` holds: l_seq ASCII bytes, or the packed form's
@@ -125,14 +143,45 @@ static inline size_t readmemo_seq_bytes(const bseq1_t *r)
     return r->seq_packed == BSEQ_SEQ_PACKED ? read_pack_bytes((size_t)r->l_seq) : (size_t)r->l_seq;
 }
 
+/* The bytes a read's fingerprint covers. Under --meth, the original
+ * (unconverted) bases: extension and the chained-seed SW score meth_orig_seq,
+ * not the projected `seq`, so two reads alike in projected bases but not in
+ * original ones can align differently. The projected read is a function of the
+ * original one and the read number (C->T on R1, G->A on R2), so equal original
+ * bases and equal meth_base_ot imply equal projected bases.
+ * The original bases are hashed whole, not ends-only: converted pairs from one
+ * amplicon share their ends and differ at internal C/T sites, so an ends-only
+ * key would put them all in one chain, and the pre-pass would byte-compare
+ * each new pair with every earlier one, quadratic in the chunk. */
+static inline void readmemo_hash_read(uint64_t &h, const bseq1_t *r)
+{
+    if (r->meth_orig_seq != NULL)
+        readmemo_hash_mix(h, (const uint8_t *)r->meth_orig_seq, r->l_seq);
+    else
+        readmemo_hash_fold(h, (const uint8_t *)r->seq, (int)readmemo_seq_bytes(r));
+}
+
 static inline uint64_t readmemo_pair_hash(const bseq1_t *r1, const bseq1_t *r2)
 {
     uint64_t h = 1469598103934665603ULL;                 /* FNV-1a offset basis */
     h ^= ((uint64_t)(uint32_t)r1->l_seq << 32) | (uint32_t)r2->l_seq;
     h *= 1099511628211ULL;
-    readmemo_hash_fold(h, (const uint8_t *)r1->seq, (int)readmemo_seq_bytes(r1));
-    readmemo_hash_fold(h, (const uint8_t *)r2->seq, (int)readmemo_seq_bytes(r2));
+    readmemo_hash_read(h, r1);
+    readmemo_hash_read(h, r2);
     return h;
+}
+
+/* --meth: the per-read inputs kernel1/kernel2 read besides `seq` are the
+ * original bases (meth_orig_seq: extension, the chained-seed SW and the
+ * dedup-patch score them) and the read number (meth_base_ot: the seed
+ * chemistry filter). Both must match for two reads to align alike. NULL
+ * meth_orig_seq (non-meth) on both sides compares equal. */
+static inline bool readmemo_meth_eq(const bseq1_t *a, const bseq1_t *b)
+{
+    if ((a->meth_orig_seq == NULL) != (b->meth_orig_seq == NULL)) return false;
+    if (a->meth_orig_seq == NULL) return true;
+    return a->meth_base_ot == b->meth_base_ot
+        && memcmp(a->meth_orig_seq, b->meth_orig_seq, (size_t)a->l_seq) == 0;
 }
 
 /* Equal ASCII bases, packed or not. Two reads whose seq_packed differ never
@@ -145,7 +194,8 @@ static inline bool readmemo_read_eq(const bseq1_t *a, const bseq1_t *b)
 {
     return a->l_seq == b->l_seq
         && (a->seq_packed == BSEQ_SEQ_PACKED) == (b->seq_packed == BSEQ_SEQ_PACKED)
-        && memcmp(a->seq, b->seq, readmemo_seq_bytes(a)) == 0;
+        && memcmp(a->seq, b->seq, readmemo_seq_bytes(a)) == 0
+        && readmemo_meth_eq(a, b);
 }
 
 static inline bool readmemo_pair_eq(const bseq1_t *a1, const bseq1_t *a2,
@@ -219,7 +269,52 @@ void read_memo_teardown(void)
     g_chain_cap  = 0;
 }
 
-read_memo_result read_memo_prepass(const mem_opt_t * /*opt*/, const bseq1_t *seqs,
+/* --meth auto rule. A --meth duplicate saves less than a whole pair (the SAM
+ * stage, rescue and the meth tags still run per read) and EM-seq runs have few,
+ * large chunks, so the net-cycles A/B controller spends most of a run
+ * measuring. Under --meth, auto therefore arms a chunk on its own duplicate
+ * rate, which the pre-pass has just counted: at READMEMO_METH_ARM_PCT % or more
+ * (EM-seq libraries are ~3% within a chunk). After a chunk below
+ * READMEMO_AUTO_MIN_PER_MILLE per mille (simulated or deduplicated input) the
+ * pre-pass itself is skipped for the next re-probe period of pairs, so such
+ * input does not pay the fingerprint pass on every chunk; the same floor and
+ * skip apply to auto without --meth (below). Output is unchanged either way:
+ * an unarmed or skipped chunk aligns every pair. */
+static const int READMEMO_METH_ARM_PCT       = 2;
+/* Duplicate-rate floor for auto, --meth or not. A chunk below it is never armed
+ * and does not feed the A/B controller, and the pre-pass is then skipped for the
+ * next re-probe period of pairs. Below ~5 per mille (WGS has ~0.06 per mille in
+ * a chunk) the memo cannot repay its own pre-pass and compaction, and the
+ * controller's A/B would only measure noise: it latched ON in 1 to 2 of 12-16
+ * WGS runs per host. Panel and exome chunks carry ~20 per mille and are still
+ * decided by the A/B. Output is unchanged: an unarmed chunk aligns every pair. */
+static const int READMEMO_AUTO_MIN_PER_MILLE = 5;
+static inline bool readmemo_below_floor(int64_t dup_pairs, int64_t pairs)
+{
+    return dup_pairs * 1000 < pairs * READMEMO_AUTO_MIN_PER_MILLE;
+}
+/* Pairs left to skip. Read and written by read_memo_prepass, which runs once per
+ * chunk under g_prepass_mtx, so a plain integer suffices, and reset by
+ * read_memo_reset_for_testing, between runs. */
+static int64_t g_auto_skip_left = 0;
+/* Byte-compares the last pre-pass made walking fingerprint chains (0 for a
+ * skipped one); written under g_prepass_mtx, read only by
+ * read_memo_last_compares_for_testing. */
+static uint64_t g_last_compares = 0;
+
+static inline bool readmemo_meth_auto(const mem_opt_t *opt)
+{
+    return opt != NULL && opt->meth_mode && readmemo_cfg().mode == READMEMO_AUTO;
+}
+
+int read_memo_meth_should_arm(const read_memo_result &r)
+{
+    return r.pairs > 0 && r.dup_pairs * 100 >= r.pairs * READMEMO_METH_ARM_PCT;
+}
+
+int read_memo_meth_auto(const mem_opt_t *opt) { return readmemo_meth_auto(opt) ? 1 : 0; }
+
+read_memo_result read_memo_prepass(const mem_opt_t *opt, const bseq1_t *seqs,
                                    int n, read_memo_state *st)
 {
     /* PE-only, even n: the sole caller (bwamem.cpp) gates on
@@ -236,10 +331,21 @@ read_memo_result read_memo_prepass(const mem_opt_t * /*opt*/, const bseq1_t *seq
     const int npairs = n >> 1;
     readmemo_state_grow(st, npairs);
     st->npairs = npairs;
+    const bool auto_floor = readmemo_cfg().mode == READMEMO_AUTO && !read_memo_verify();
+    if (auto_floor && g_auto_skip_left > 0) {
+        /* Skipped (see READMEMO_AUTO_MIN_PER_MILLE): every pair a REP, no DUP,
+         * and no byte-compares. */
+        g_auto_skip_left -= npairs;
+        g_last_compares = 0;
+        memset(st->role, READ_MEMO_ROLE_REP, (size_t)npairs);
+        memset(st->rep_pair, 0xff, (size_t)npairs * sizeof(int32_t));
+        return read_memo_result{ (int64_t)npairs, 0, 0 };
+    }
     g_map.clear();                     /* retains capacity; reserve is a no-op after chunk 1 */
     g_map.reserve((size_t)npairs);
 
     int64_t dup = 0;
+    uint64_t compares = 0;
     for (int i = 0; i < npairs; i++) {
         const bseq1_t *r1 = &seqs[2 * i], *r2 = &seqs[2 * i + 1];
         const uint64_t fp = readmemo_pair_hash(r1, r2);
@@ -247,6 +353,7 @@ read_memo_result read_memo_prepass(const mem_opt_t * /*opt*/, const bseq1_t *seq
         auto it = g_map.find(fp);
         if (it != g_map.end()) {
             for (int32_t c = it->second; c >= 0; c = g_chain_next[c]) {
+                compares++;
                 if (readmemo_pair_eq(&seqs[2 * c], &seqs[2 * c + 1], r1, r2)) { rep = c; break; }
             }
         }
@@ -260,6 +367,13 @@ read_memo_result read_memo_prepass(const mem_opt_t * /*opt*/, const bseq1_t *seq
             g_chain_next[i] = (it != g_map.end()) ? it->second : -1;
             g_map[fp] = i;                               /* new chain head */
         }
+    }
+
+    g_last_compares = compares;
+
+    if (auto_floor && readmemo_below_floor(dup, (int64_t)npairs)) {
+        const int64_t period = readmemo_cfg().reprobe_pairs;
+        g_auto_skip_left = period > 0 ? period : INT64_MAX;
     }
 
     const uint64_t probe_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -316,7 +430,9 @@ static uint64_t    g_meas_pairs = 0;   /* pairs measured this window (for the ca
 static uint64_t    g_meas_arm   = 0;   /* arm-alternation counter while measuring  */
 
 /* STATS accounting (BWAMEM3_DEDUP_READS_STATS=1). */
-static std::atomic<uint64_t> g_stat_pairs{0}, g_stat_dups{0};
+static std::atomic<uint64_t> g_stat_pairs{0}, g_stat_dups{0}, g_stat_armed{0}, g_stat_chunks{0};
+/* Duplicate pairs BWAMEM3_DEDUP_READS_VERIFY compared with their representative. */
+static std::atomic<uint64_t> g_stat_verified{0};
 static inline bool readmemo_stats_on(void)
 {
     static const bool on = []() { const char *e = getenv("BWAMEM3_DEDUP_READS_STATS"); return e && *e && !(e[0]=='0'&&e[1]=='\0'); }();
@@ -330,6 +446,11 @@ int read_memo_verify(void)
         return (e && *e && !(e[0] == '0' && e[1] == '\0')) ? 1 : 0;
     }();
     return on;
+}
+
+void read_memo_note_verified(uint64_t pairs)
+{
+    g_stat_verified.fetch_add(pairs, std::memory_order_relaxed);
 }
 
 int read_memo_check_bases(void)
@@ -358,12 +479,13 @@ static void readmemo_reprobe(int64_t pairs)
     g_net_state.store(NET_MEASURING, std::memory_order_relaxed);
 }
 
-int read_memo_should_arm(int64_t dup_pairs)
+int read_memo_should_arm(int64_t dup_pairs, int64_t pairs)
 {
     const int mode = readmemo_cfg().mode;
     if (mode == READMEMO_OFF) return 0;
     if (dup_pairs <= 0)       return 0;      /* nothing to memoize this chunk */
     if (mode == READMEMO_ON)  return 1;
+    if (pairs > 0 && readmemo_below_floor(dup_pairs, pairs)) return 0;  /* auto floor */
     /* auto: honor the latch; while measuring, alternate so the A/B gets both
      * armed and unarmed samples on comparable (dup-bearing) chunks. */
     const int st = g_net_state.load(std::memory_order_relaxed);
@@ -376,14 +498,17 @@ int read_memo_should_arm(int64_t dup_pairs)
 }
 
 void read_memo_controller_observe(const read_memo_result &r, uint64_t align_ns,
-                                  uint64_t copy_ns, bool armed)
+                                  uint64_t copy_ns, bool armed, bool meth_rule)
 {
     if (readmemo_stats_on()) {
         g_stat_pairs.fetch_add((uint64_t)r.pairs, std::memory_order_relaxed);
         g_stat_dups.fetch_add((uint64_t)r.dup_pairs, std::memory_order_relaxed);
+        g_stat_chunks.fetch_add(1, std::memory_order_relaxed);
+        if (armed) g_stat_armed.fetch_add(1, std::memory_order_relaxed);
     }
     if (r.pairs <= 0) return;
     if (readmemo_cfg().mode != READMEMO_AUTO) return;   /* forced on/off: controller inert */
+    if (meth_rule) return;                              /* --meth: the rate rule decided */
 
     /* Advance the work-based re-probe counter first; this may reset a latched
      * state back to MEASURING within this call. */
@@ -399,6 +524,9 @@ void read_memo_controller_observe(const read_memo_result &r, uint64_t align_ns,
      * accumulates nothing, stays MEASURING (== auto OFF), and never arms -- zero
      * measuring-phase exposure there. */
     if (r.dup_pairs <= 0) return;
+    /* A chunk below the auto floor is never armed (read_memo_should_arm), so it
+     * stays out of the A/B for the same reason. */
+    if (readmemo_below_floor(r.dup_pairs, r.pairs)) return;
 
     /* Realized per-pair total cost of THIS chunk (see the header comment): the
      * pre-pass, the align phase (armed => REP-only + compaction; unarmed => full),
@@ -447,16 +575,32 @@ void read_memo_controller_observe(const read_memo_result &r, uint64_t align_ns,
     }
 }
 
+uint64_t read_memo_last_compares_for_testing(void)
+{
+    std::lock_guard<std::mutex> lk(g_prepass_mtx);
+    return g_last_compares;
+}
+
 void read_memo_reset_for_testing(void)
 {
-    std::lock_guard<std::mutex> lk(g_net_mtx);
-    g_net_state.store(NET_MEASURING, std::memory_order_relaxed);
-    g_net_incumbent.store(0, std::memory_order_relaxed);
-    g_net_since_latch.store(0, std::memory_order_relaxed);
-    g_on = ReadMemoAcc{0, 0.0, 0.0}; g_off = ReadMemoAcc{0, 0.0, 0.0};
-    g_meas_pairs = 0; g_meas_arm = 0;
-    g_stat_pairs.store(0, std::memory_order_relaxed);
-    g_stat_dups.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_net_mtx);
+        g_net_state.store(NET_MEASURING, std::memory_order_relaxed);
+        g_net_incumbent.store(0, std::memory_order_relaxed);
+        g_net_since_latch.store(0, std::memory_order_relaxed);
+        g_on = ReadMemoAcc{0, 0.0, 0.0}; g_off = ReadMemoAcc{0, 0.0, 0.0};
+        g_meas_pairs = 0; g_meas_arm = 0;
+        g_stat_pairs.store(0, std::memory_order_relaxed);
+        g_stat_dups.store(0, std::memory_order_relaxed);
+        g_stat_armed.store(0, std::memory_order_relaxed);
+        g_stat_chunks.store(0, std::memory_order_relaxed);
+        g_stat_verified.store(0, std::memory_order_relaxed);
+    }
+    /* The pre-pass reads the skip counter under g_prepass_mtx, not g_net_mtx;
+     * taken after g_net_mtx is released, so the two locks never nest. */
+    std::lock_guard<std::mutex> plk(g_prepass_mtx);
+    g_auto_skip_left = 0;
+    g_last_compares = 0;
 }
 
 int read_memo_active(void)
@@ -474,9 +618,13 @@ struct ReadMemoStatsDump {
         if (!readmemo_stats_on()) return;
         const uint64_t p = g_stat_pairs.load(), d = g_stat_dups.load();
         if (p == 0) return;
-        fprintf(stderr, "[dedup-reads-stats] pairs=%llu dup=%llu rate=%.2f%% final=%s\n",
+        fprintf(stderr, "[dedup-reads-stats] pairs=%llu dup=%llu rate=%.2f%% final=%s armed_chunks=%llu/%llu",
                 (unsigned long long)p, (unsigned long long)d, 100.0 * (double)d / (double)p,
-                read_memo_active() == READMEMO_ON ? "ON" : "OFF");
+                read_memo_active() == READMEMO_ON ? "ON" : "OFF",
+                (unsigned long long)g_stat_armed.load(), (unsigned long long)g_stat_chunks.load());
+        /* Under VERIFY only, so the line is unchanged otherwise. */
+        if (read_memo_verify()) fprintf(stderr, " verified=%llu", (unsigned long long)g_stat_verified.load());
+        fputc('\n', stderr);
     }
 };
 static ReadMemoStatsDump g_readmemo_stats_dump;

@@ -382,7 +382,10 @@ TEST_CASE("read_memo pre-pass: packed reads group exactly as their ASCII does" *
         }
     }
     read_memo_state sa{0, nullptr, nullptr, 0}, sp{0, nullptr, nullptr, 0};
+    // Clear auto's pre-pass skip so neither pass inherits an earlier case's.
+    read_memo_reset_for_testing();
     const read_memo_result ra = read_memo_prepass(nullptr, ascii.data(), n, &sa);
+    read_memo_reset_for_testing();
     const read_memo_result rp = read_memo_prepass(nullptr, packed.data(), n, &sp);
     CHECK(ra.dup_pairs == rp.dup_pairs);
     CHECK(ra.dup_pairs > 0);

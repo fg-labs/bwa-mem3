@@ -124,6 +124,29 @@ BWAMEM3_DEDUP_READS_VERIFY=1 "$BWA_MEM3" mem --dedup-reads on -t 4 "$W/phix.fa" 
 cmp "$W/off_dup_t4.sam" "$W/verify.sam" || fail "VERIFY output != off"
 ok "regs-invariance VERIFY holds (duplicate regs == representative regs)"
 
+# VERIFY on a chunk the memo does not arm: one duplicate pair among 4801 is below
+# auto's duplicate floor (5 per mille), so auto leaves the chunk unarmed, and
+# VERIFY must still compare that duplicate (verified=1 on the stats line).
+for m in 1 2; do
+    {
+        cat "$W/uniq_$m.fq"
+        head -n 4 "$W/uniq_$m.fq" | awk 'NR == 1 { sub(/^@/, "@sparse_dup_") } { print }'
+    } \
+        > "$W/sparse_$m.fq" || fail "generate sparse-duplicate R$m"
+done
+run "off_sparse_t4" off 4 "$W/sparse"
+BWAMEM3_DEDUP_READS_VERIFY=1 BWAMEM3_DEDUP_READS_STATS=1 "$BWA_MEM3" mem --dedup-reads auto -t 4 \
+    "$W/phix.fa" "$W/sparse_1.fq" "$W/sparse_2.fq" 2> "$W/sparse_verify.err" \
+    | grep -v '^@PG' > "$W/sparse_verify.sam" \
+    || fail "sparse VERIFY run failed: $(tail -1 "$W/sparse_verify.err")"
+cmp "$W/off_sparse_t4.sam" "$W/sparse_verify.sam" || fail "sparse VERIFY output != off"
+sstats=$(grep 'dedup-reads-stats' "$W/sparse_verify.err") || fail "sparse VERIFY: no stats line"
+sarm=$(awk -F'armed_chunks=' '{split($2, a, "/"); print a[1]}' <<< "$sstats")
+sver=$(awk -F'verified=' '{split($2, a, " "); print a[1] + 0}' <<< "$sstats")
+[[ "$sarm" == 0 ]] || fail "sparse VERIFY: auto armed $sarm chunks below its floor; the leg needs an unarmed chunk ($sstats)"
+[[ "$sver" == 1 ]] || fail "sparse VERIFY compared $sver duplicate pairs on the unarmed chunk, expected 1 ($sstats)"
+ok "VERIFY compares the duplicate on a chunk auto leaves unarmed (verified=$sver)"
+
 # Multi-batch: a small -K splits the dup fixture into ~9 batches, so the
 # pre-pass the pipeline's read step runs for each batch is handed to that
 # batch's alignment while the previous one is still aligning. A batch given
@@ -169,6 +192,137 @@ for p in dash nlow; do
     cmp "$W/off_${p}_t4.sam" "$W/check_$p.sam" || fail "CHECK_BASES output != off ($p)"
     ok "seed-stage conversion CHECK_BASES holds ($p: duplicate bases == representative bases)"
 done
+
+# --meth: the memo also runs under --meth, keyed on each read's ORIGINAL bases
+# and read number (extension scores meth_orig_seq, not the projected read
+# kernel1 seeds on). Reads are bisulfite-converted deterministically (R1 C->T
+# except CpG, R2 G->A except CpG), the same way in every repeat, so repeats stay
+# duplicate pairs. The "mix" fixture leaves R1 unconverted in every other
+# record: those pairs have the SAME projected bases as their converted repeats
+# but different original bases, so a key on the projected read alone would
+# wrongly group them. Both scorings; off == on == auto, VERIFY, CHECK_BASES and
+# non-vacuity, as above.
+cp "$W/phix.fa" "$W/phixm.fa" || fail "copy meth reference"
+"$BWA_MEM3" index --meth "$W/phixm.fa" > /dev/null 2>&1 || fail "index --meth"
+bsconv() { # <in.fq> <out.fq> <r1|r2> <all|even> : deterministic bisulfite conversion
+    awk -v mate="$3" -v which="$4" 'NR % 4 == 2 {
+        rec = (NR - 2) / 4
+        if (which == "even" && rec % 2 == 1) { print; next }
+        n = length($0); o = ""
+        for (i = 1; i <= n; i++) {
+            c = substr($0, i, 1)
+            if (mate == "r1" && c == "C" && substr($0, i + 1, 1) != "G") c = "T"
+            if (mate == "r2" && c == "G" && substr($0, i - 1, 1) != "C") c = "A"
+            o = o c
+        }
+        print o
+        next
+    } { print }' "$1" > "$2"
+}
+bsconv "$W/dup_1.fq" "$W/mdup_1.fq" r1 all || fail "generate meth R1"
+bsconv "$W/dup_2.fq" "$W/mdup_2.fq" r2 all || fail "generate meth R2"
+bsconv "$W/dup_1.fq" "$W/mmix_1.fq" r1 even || fail "generate meth mix R1"
+cp "$W/mdup_2.fq" "$W/mmix_2.fq" || fail "generate meth mix R2"
+# The N / lowercase and '-' mangles on top of the conversion, so the --meth key's original bases
+# and its compare encode run on non-ACGT bytes too.
+for r in 1 2; do
+    mangle "$W/mdup_$r.fq" "$W/mnlow_$r.fq" || fail "generate meth N/lowercase R$r"
+    dash "$W/mdup_$r.fq" "$W/mdash_$r.fq" || fail "generate meth '-' R$r"
+done
+mrun() { # mrun <tag> <mode> <threads> <prefix> <scoring> [env...]
+    local tag=$1 mode=$2 t=$3 p=$4 sc=$5
+    shift 5
+    env "$@" "$BWA_MEM3" mem --meth --meth-scoring "$sc" --dedup-reads "$mode" -t "$t" "$W/phixm.fa" \
+        "${p}_1.fq" "${p}_2.fq" 2> "$W/$tag.err" | grep -v '^@PG' > "$W/$tag.sam" \
+        || fail "$tag: mem --meth run failed: $(tail -1 "$W/$tag.err")"
+    [[ -s "$W/$tag.sam" ]] || fail "$tag: empty output"
+}
+for sc in collapsed genomic; do
+    for p in mdup mmix mnlow mdash; do
+        for t in 1 4; do
+            mrun "m_off_${p}_${sc}_t$t" off "$t" "$W/$p" "$sc"
+            mrun "m_on_${p}_${sc}_t$t" on "$t" "$W/$p" "$sc"
+            mrun "m_auto_${p}_${sc}_t$t" auto "$t" "$W/$p" "$sc"
+            cmp "$W/m_off_${p}_${sc}_t$t.sam" "$W/m_on_${p}_${sc}_t$t.sam" || fail "--meth on!=off ($p, $sc, -t $t)"
+            cmp "$W/m_off_${p}_${sc}_t$t.sam" "$W/m_auto_${p}_${sc}_t$t.sam" || fail "--meth auto!=off ($p, $sc, -t $t)"
+        done
+        cmp "$W/m_on_${p}_${sc}_t1.sam" "$W/m_on_${p}_${sc}_t4.sam" || fail "--meth on -t1 != -t4 ($p, $sc)"
+        mrun "m_verify_${p}_$sc" on 4 "$W/$p" "$sc" BWAMEM3_DEDUP_READS_VERIFY=1
+        cmp "$W/m_off_${p}_${sc}_t4.sam" "$W/m_verify_${p}_$sc.sam" || fail "--meth VERIFY output != off ($p, $sc)"
+        mrun "m_check_${p}_$sc" on 4 "$W/$p" "$sc" BWAMEM3_DEDUP_READS_CHECK_BASES=1
+        cmp "$W/m_off_${p}_${sc}_t4.sam" "$W/m_check_${p}_$sc.sam" || fail "--meth CHECK_BASES output != off ($p, $sc)"
+        ok "--meth byte-identity off==on==auto, -t1==-t4, VERIFY, CHECK_BASES ($p, $sc)"
+    done
+done
+# Non-vacuity: mdup's 8 repeats per window collapse to one; in mmix the
+# unconverted-R1 records are their own group, so it has fewer duplicates than
+# mdup (2 representatives per window instead of 1) -- the original bases split
+# pairs whose projected bases match.
+mdupn() { # mdupn <prefix> -> duplicate pairs reported in on-mode
+    BWAMEM3_DEDUP_READS_STATS=1 "$BWA_MEM3" mem --meth --dedup-reads on -t 1 "$W/phixm.fa" \
+        "${1}_1.fq" "${1}_2.fq" 2>&1 > /dev/null | grep 'dedup-reads-stats' \
+        | awk -F'dup=' '{split($2, a, " "); print a[1]}'
+}
+md=$(mdupn "$W/mdup") || fail "--meth stats run failed (mdup)"
+mm=$(mdupn "$W/mmix") || fail "--meth stats run failed (mmix)"
+mn=$(mdupn "$W/mnlow") || fail "--meth stats run failed (mnlow)"
+mh=$(mdupn "$W/mdash") || fail "--meth stats run failed (mdash)"
+[[ "${md:-0}" -eq 4200 ]] || fail "--meth memo: expected 4200 duplicate pairs on mdup, got ${md:-0}"
+[[ "${mm:-0}" -eq 3600 ]] || fail "--meth memo: expected 3600 duplicate pairs on mmix (original bases split groups), got ${mm:-0}"
+# The mangles are the same in every repeat, so the repeats stay duplicate pairs.
+[[ "${mn:-0}" -eq 4200 ]] || fail "--meth memo: expected 4200 duplicate pairs on mnlow, got ${mn:-0}"
+[[ "${mh:-0}" -eq 4200 ]] || fail "--meth memo: expected 4200 duplicate pairs on mdash, got ${mh:-0}"
+ok "--meth memoize path exercised (mdup $md, mmix $mm, mnlow $mn, mdash $mh duplicate pairs)"
+# --meth auto arms a chunk on its own duplicate rate (>= 2%) instead of the
+# net-cycles A/B, so on the dup-rich fixture it arms from the first chunk; and
+# after a near-duplicate-free chunk it skips the pre-pass for a while. Both
+# keep the output equal to off: a dup-rich multi-chunk run (armed chunks) and a
+# duplicate-free one (skipped chunks).
+mauto=""
+if ! mauto=$(BWAMEM3_DEDUP_READS_STATS=1 "$BWA_MEM3" mem --meth -t 1 "$W/phixm.fa" \
+    "$W/mdup_1.fq" "$W/mdup_2.fq" 2>&1 > /dev/null | grep 'dedup-reads-stats'); then
+    fail "--meth auto stats run failed"
+fi
+marm=$(awk -F'armed_chunks=' '{split($2, a, "/"); print a[1]}' <<< "$mauto")
+[[ "${marm:-0}" -ge 1 ]] || fail "--meth auto did not arm on the dup-rich fixture ($mauto)"
+bsconv "$W/uniq_1.fq" "$W/muniq_1.fq" r1 all || fail "generate meth unique R1"
+bsconv "$W/uniq_2.fq" "$W/muniq_2.fq" r2 all || fail "generate meth unique R2"
+for p in mdup muniq; do
+    for mode in off auto; do
+        "$BWA_MEM3" mem --meth -K "$KS" --dedup-reads "$mode" -t 4 "$W/phixm.fa" "$W/${p}_1.fq" "$W/${p}_2.fq" \
+            2> "$W/mk_${p}_$mode.err" | grep -v '^@PG' > "$W/mk_${p}_$mode.sam" \
+            || fail "--meth -K $KS $p $mode: $(tail -1 "$W/mk_${p}_$mode.err")"
+    done
+    cmp "$W/mk_${p}_off.sam" "$W/mk_${p}_auto.sam" || fail "--meth multi-chunk auto != off ($p)"
+done
+ok "--meth auto rule (armed $marm chunk(s) on mdup; multi-chunk auto == off on mdup and muniq)"
+# The skip itself, not only its output: duplicate-free chunks, then dup-rich ones. The first chunk
+# is under the 5 per mille floor, so auto skips the pre-pass for the default re-probe period (far
+# longer than this run) and memoizes no chunk, though the later ones are mostly duplicates. Probing
+# again after every skipped chunk (BWAMEM3_DEDUP_READS_REPROBE=1) memoizes some of them, so the
+# input can arm, and a run that stopped skipping would too.
+cat "$W/muniq_1.fq" "$W/mdup_1.fq" > "$W/mud_1.fq" || fail "build the unique-then-dup R1"
+cat "$W/muniq_2.fq" "$W/mdup_2.fq" > "$W/mud_2.fq" || fail "build the unique-then-dup R2"
+mudrun() { # mudrun <tag> [env...]: SAM to $W/mud_<tag>.sam, stderr (stats line) to $W/mud_<tag>.err
+    local tag=$1
+    shift
+    env BWAMEM3_DEDUP_READS_STATS=1 "$@" "$BWA_MEM3" mem --meth -K "$KS" -t 1 "$W/phixm.fa" \
+        "$W/mud_1.fq" "$W/mud_2.fq" 2> "$W/mud_$tag.err" | grep -v '^@PG' > "$W/mud_$tag.sam" \
+        || fail "--meth unique-then-dup $tag run failed: $(tail -1 "$W/mud_$tag.err")"
+}
+armed_of() { awk -F'armed_chunks=' '{split($2, a, "/"); print a[1]}' <<< "$1"; }
+chunks_of() { awk -F'armed_chunks=' '{split($2, a, "/"); print a[2] + 0}' <<< "$1"; }
+mudrun off BWAMEM3_DEDUP_READS=off
+mudrun skip BWAMEM3_DEDUP_READS=auto
+mudrun probe BWAMEM3_DEDUP_READS=auto BWAMEM3_DEDUP_READS_REPROBE=1
+mskip=$(grep 'dedup-reads-stats' "$W/mud_skip.err") || fail "--meth unique-then-dup: no stats line"
+mprobe=$(grep 'dedup-reads-stats' "$W/mud_probe.err") || fail "--meth unique-then-dup REPROBE=1: no stats line"
+[[ $(chunks_of "$mskip") -gt 1 ]] || fail "--meth unique-then-dup: expected several chunks ($mskip)"
+[[ $(armed_of "$mskip") -eq 0 ]] || fail "--meth auto memoized after a duplicate-free chunk ($mskip)"
+[[ $(armed_of "$mprobe") -ge 1 ]] || fail "--meth auto at REPROBE=1 never memoized the dup-rich chunks ($mprobe)"
+cmp "$W/mud_off.sam" "$W/mud_skip.sam" || fail "--meth unique-then-dup auto != off"
+cmp "$W/mud_off.sam" "$W/mud_probe.sam" || fail "--meth unique-then-dup auto REPROBE=1 != off"
+ok "--meth auto skips the pre-pass after a duplicate-free chunk ($mskip; at REPROBE=1: $mprobe)"
 
 # CLI validation: a bad value and an explicit-but-empty value are both fatal
 # (the empty form must NOT silently inherit the env), and usage advertises the

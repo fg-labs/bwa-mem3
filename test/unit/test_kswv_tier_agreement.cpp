@@ -111,6 +111,7 @@ public:
         k_->getScores16(p, r, q, a, n, t, phase);
     }
     bool needsScalar() const override { return k_->needsScalar(); }
+    bool freedAddCode() const override { return k_->freedAddCode(); }
 
 private:
     std::unique_ptr<Ikswv> k_;

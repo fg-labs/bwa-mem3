@@ -30,7 +30,8 @@
  * The design mirrors the shipped extension-DP dedup controller (BWAMEM3_DEDUP /
  * --dedup, "#415") deliberately: same off|on|auto surface, same net-cycles
  * self-calibrating controller (no user-facing dup-rate threshold), same
- * ends-only word-fingerprint + full-byte-verify, same env-knob family.
+ * ends-only word-fingerprint (under --meth, whole-read over the original bases)
+ * + full-byte-verify, same env-knob family.
  */
 
 #include "bwa.h"        /* bseq1_t (anonymous-struct typedef; cannot be fwd-declared) */
@@ -101,8 +102,10 @@ void read_memo_convert_non_reps(const read_memo_state *st, bseq1_t *seqs, int se
  * pairs. OFF mode / no duplicates -> 0; ON mode -> 1; auto -> the current latch,
  * except while measuring, when it alternates so the A/B controller gathers both
  * armed and unarmed samples. Call exactly once per invocation (it advances the
- * alternation counter) and pass the same value to read_memo_controller_observe. */
-int read_memo_should_arm(int64_t dup_pairs);
+ * alternation counter) and pass the same value to read_memo_controller_observe.
+ * `pairs` (the chunk's pair count, 0 = unknown) applies auto's duplicate-rate
+ * floor: below 5 per mille auto does not arm. */
+int read_memo_should_arm(int64_t dup_pairs, int64_t pairs = 0);
 
 /* Feed one invocation's pre-pass result, its measured align-phase cost (WORKER10
  * delta, ns), and -- when armed -- the measured regs copy-pass cost (ns) into the
@@ -110,9 +113,17 @@ int read_memo_should_arm(int64_t dup_pairs);
  * (probe + align + copy) into the ON or OFF accumulator (per `armed`, which MUST
  * match read_memo_should_arm) and latches on the measured mean difference, so the
  * copy/compaction overhead is charged rather than assumed away. `copy_ns` is
- * ignored when `armed` is false (no copy pass ran). Controller runs in auto only. */
+ * ignored when `armed` is false (no copy pass ran). Controller runs in auto only;
+ * `meth_rule` (the --meth auto rule decided `armed`) records the stats only. */
 void read_memo_controller_observe(const read_memo_result &r, uint64_t align_ns,
-                                  uint64_t copy_ns, bool armed);
+                                  uint64_t copy_ns, bool armed,
+                                  bool meth_rule = false);
+
+/* --meth under auto (see read_memo.cpp): whether this run uses the --meth
+ * rule instead of the net-cycles controller, and the rule's arm decision for a
+ * chunk the pre-pass just counted (its duplicate rate is at least 2%). */
+int read_memo_meth_auto(const mem_opt_t *opt);
+int read_memo_meth_should_arm(const read_memo_result &r);
 
 /* Current controller decision for the memoize path:
  * READMEMO_ON while auto is latched-on or mode==on; READMEMO_OFF otherwise. */
@@ -124,6 +135,11 @@ int read_memo_active(void);
  * i.e. it executes the position-invariance claim on real data. Non-zero only
  * when the env knob is set; production runs it off. Returns 1 if set. */
 int read_memo_verify(void);
+
+/* VERIFY bookkeeping: `pairs` duplicate pairs were compared with their
+ * representative. The BWAMEM3_DEDUP_READS_STATS line reports the total
+ * (verified=N) under VERIFY. */
+void read_memo_note_verified(uint64_t pairs);
 
 /* Diagnostic: BWAMEM3_DEDUP_READS_CHECK_BASES=1 makes the armed copy pass assert
  * that each duplicate read's 2-bit bases equal its representative's before it
@@ -143,5 +159,10 @@ void read_memo_teardown(void);
  * (unlatched, MEASURING) state so a unit test does not depend on prior state or
  * case ordering. Not used in production. */
 void read_memo_reset_for_testing(void);
+
+/* Test-only: how many candidate pairs the last read_memo_prepass byte-compared
+ * against while walking fingerprint chains. Pins that pairs differing anywhere
+ * in their bases rarely share a fingerprint, so the walk stays linear. */
+uint64_t read_memo_last_compares_for_testing(void);
 
 #endif /* READ_MEMO_H */

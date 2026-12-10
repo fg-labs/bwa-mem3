@@ -2940,10 +2940,7 @@ void mem_flt_chained_seeds(const mem_opt_t *opt, const bntseq_t *bns, const uint
                 meth_qbuf = meth_qbuf_new;
             }
             const char *os = seq_[c->seqid].meth_orig_seq;
-            for (int q = 0; q < l_query; ++q) {
-                unsigned char ch = (unsigned char) os[q];
-                meth_qbuf[q] = nst_nt4_decode(ch, 4);
-            }
+            if (l_query > 0) nst_nt4_decode4_copy(meth_qbuf, (const unsigned char *) os, (size_t) l_query);
             query = meth_qbuf;
             /* D3 (--meth, fix): strand-adjusted hypothesis — this chain's seeds
              * are single-strand; a reverse chain (seeds[0].rbeg >= l_pac) extends
@@ -4713,10 +4710,11 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                  * otherwise miss on a random line of the ~0.75 MB table. The
                  * look-ahead runs across SMEMs (and reads of the same chunk);
                  * in the !SA_COMPRESSION build sa_coord holds one SMEM, so it
-                 * only fires on SMEMs with more hits than the distance. The
-                 * --meth path remaps coordinates first and was not measured,
-                 * so it is left alone. */
-                if (!meth_remap && cur + CHAIN_RID_PREFETCH_AHEAD < sa_n)
+                 * only fires on SMEMs with more hits than the distance. Under
+                 * --meth, bns is the seed index's and meth_seed_to_orig's
+                 * bns_pos2rid reads the same bucket of its (twice as large)
+                 * table first, so the same hint serves its remap. */
+                if (cur + CHAIN_RID_PREFETCH_AHEAD < sa_n)
                     bns_prefetch_rid_bucket(bns, sa_coord[cur + CHAIN_RID_PREFETCH_AHEAD]);
 
                 s.qbeg = p->m;
@@ -5192,10 +5190,7 @@ int mem_kernel2_core(FMI_search *fmi,
                 xassert(dd_qbuf != NULL, "out of memory: dd_qbuf");
             }
             const char *os = seq_[l].meth_orig_seq;
-            for (int q = 0; q < l_query; ++q) {
-                unsigned char ch = (unsigned char) os[q];
-                dd_qbuf[q] = nst_nt4_decode(ch, 4);
-            }
+            if (l_query > 0) nst_nt4_decode4_copy(dd_qbuf, (const unsigned char *) os, (size_t) l_query);
             dd_query = dd_qbuf;
             /* per-read STRAND-ADJUSTED hypothesis (see meth_strand_hyp); take the
              * first alnreg's (dedup-patch shares one matrix across the read). */
@@ -5697,6 +5692,7 @@ static void worker_copy_regs(void *data, int seq_id, int batch_size, int tid)
     const read_memo_state *memo = w->memo;
     const int verify = read_memo_verify();
     const int check_bases = read_memo_check_bases();
+    uint64_t verified = 0;
     for (int l = 0; l < batch_size; l += 2) {
         const int gr = seq_id + l;                 /* global read index (pair R1) */
         if (memo->role[gr >> 1] != READ_MEMO_ROLE_DUP) continue;
@@ -5706,6 +5702,7 @@ static void worker_copy_regs(void *data, int seq_id, int batch_size, int tid)
             read_memo_check_read_bases(&w->seqs[gr + 1], &w->seqs[rep_r1 + 1], gr + 1);
         }
         if (verify) {
+            ++verified;
             read_memo_verify_regs(&w->regs[gr],     &w->regs[rep_r1],     gr);
             read_memo_verify_regs(&w->regs[gr + 1], &w->regs[rep_r1 + 1], gr + 1);
             if (w->alt_oa) {
@@ -5722,6 +5719,7 @@ static void worker_copy_regs(void *data, int seq_id, int batch_size, int tid)
             }
         }
     }
+    if (verified) read_memo_note_verified(verified);
     (void) tid;
 }
 
@@ -6221,8 +6219,13 @@ void mem_readmemo_teardown(void)
 
 int mem_read_memo_prepass_eligible(const mem_opt_t *opt, int n)
 {
+    /* --meth is eligible: the pre-pass keys a pair on its original bases and
+     * read numbers (read_memo.cpp, readmemo_meth_eq), which with the projected
+     * bases are every per-read input kernel1/kernel2 read under --meth. --meth
+     * with --alt-project is not: worker_bwt keeps each read's pre-projection ALT
+     * source snapshot (alt_src) for pairing, which a duplicate would not get. */
     return (read_memo_mode() != READMEMO_OFF || read_memo_verify()) && (opt->flag & MEM_F_PE)
-           && !opt->meth_mode && n > 0 && (n & 1) == 0;
+           && !(opt->meth_mode && opt->alt_lift) && n > 0 && (n & 1) == 0;
 }
 
 void mem_process_seqs(mem_opt_t *opt,
@@ -6254,14 +6257,14 @@ void mem_process_seqs(mem_opt_t *opt,
      * returns the latch (auto/on) and, while auto is measuring, alternates the arm
      * decision so the A/B controller gathers both armed and unarmed samples; the
      * measured realized cost of this chunk (align + copy) is fed back below.
-     * PE + non-meth + even n only; the cohort-slice entry paths are not memoized
+     * PE + even n only (--meth included); the cohort-slice entry paths are not memoized
      * in this version (they stay byte-identical, unarmed).
      * EXIT GATE: a regression pinning `--dedup-reads off == on == auto == baseline`
      * SAM byte-identity (compat_byte_identical.sh / cohort_slice_identity.sh
      * style), plus the BWAMEM3_DEDUP_READS_VERIFY regs-invariance instrument. */
     /* g_readmemo_state is now file-scope (see above) so it can be freed at
      * shutdown by mem_readmemo_teardown(); same single-instance lifetime. */
-    read_memo_result rm_r; bool rm_measure = false, rm_arm = false;
+    read_memo_result rm_r; bool rm_measure = false, rm_arm = false, rm_meth_rule = false;
     /* VERIFY (BWAMEM3_DEDUP_READS_VERIFY) is a correctness instrument, not a
      * memoization mode: it must run whenever the prepass can identify DUP pairs,
      * independently of whether the memo is armed. Force the prepass on under
@@ -6272,8 +6275,10 @@ void mem_process_seqs(mem_opt_t *opt,
     const read_memo_state *rm_st = &g_readmemo_state;
     if (mem_read_memo_prepass_eligible(opt, n_)) {
         /* The pipeline's read step usually ran the pre-pass on these same reads
-         * already (fastmap.cpp step 0). It is a pure function of the reads' bases
-         * and order, so its result is the one computing it here would give. */
+         * already (fastmap.cpp step 0). Its roles are a function of the reads' bases
+         * and order; whether auto runs it at all also reads the process-wide skip
+         * counter (read_memo.cpp), which only disarms, so its result is the one
+         * computing it here would give, or none, and output is the same either way. */
         if (pre != NULL) {
             xassert(pre->r.pairs == n_ / 2 && pre->st.npairs == n_ / 2,
                     "read-memo pre-pass from the read step does not match this chunk");
@@ -6283,7 +6288,11 @@ void mem_process_seqs(mem_opt_t *opt,
             rm_r = read_memo_prepass(opt, seqs, n_, &g_readmemo_state);
         }
         rm_measure = true;
-        rm_arm = read_memo_should_arm(rm_r.dup_pairs) != 0;
+        /* --meth under auto arms on the chunk's duplicate rate (read_memo.cpp);
+         * everything else goes through the net-cycles controller. */
+        rm_meth_rule = read_memo_meth_auto(opt) != 0;
+        rm_arm = rm_meth_rule ? read_memo_meth_should_arm(rm_r) != 0
+                              : read_memo_should_arm(rm_r.dup_pairs, rm_r.pairs) != 0;
     }
     /* Set w.memo (so the per-pair pass can find DUP/REP roles) when the memo is
      * armed OR when VERIFY needs to compare unarmed DUP pairs. Under VERIFY the
@@ -6341,9 +6350,15 @@ void mem_process_seqs(mem_opt_t *opt,
         kt_for(worker_copy_regs, &w, n_);
         rm_copy_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                          std::chrono::steady_clock::now() - rm_c0).count();
+    } else if (rm_run_pairs) {
+        /* VERIFY on an unarmed chunk (auto below its floor or latched OFF, or
+         * mode off): every pair was aligned, so the pass only compares each
+         * duplicate's regs with its representative's and copies nothing. Not
+         * timed: the controller charges copy time to armed chunks only. */
+        kt_for(worker_copy_regs, &w, n_);
     }
     if (rm_measure)
-        read_memo_controller_observe(rm_r, rm_align_ns, rm_copy_ns, rm_arm);
+        read_memo_controller_observe(rm_r, rm_align_ns, rm_copy_ns, rm_arm, rm_meth_rule);
 
 
     // PAIRED_END
@@ -8372,8 +8387,9 @@ void sortPairsLen16(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32
  * A worker batch interleaves R1 (OT, C->T) and R2 (OB, G->A) reads, so a single
  * per-object substitution matrix cannot score every pair in the batch correctly
  * (the PR-3 placeholder fell back to the SYMMETRIC matrix for mixed batches).
- * bsw_run_tier() partitions a tier's pair array in place by the owning alnreg's
- * meth_hypothesis (OT = odd, OB = even, none = <0) and runs the matching SW
+ * bsw_run_tier() partitions a tier's pair array in place by each pair's own
+ * strand-adjusted hypothesis (SeqPair::meth_hyp, copied at staging from the
+ * owning alnreg's meth_strand_hyp; OT = odd, OB = even, none = <0) and runs the matching SW
  * object on each contiguous run, so each pair is scored in original space with
  * its asymmetric OT/OB matrix. Each run is single-hypothesis, so the kernel's
  * rank-1 fast path still applies. The kernel re-sorts pairs by length internally
@@ -9143,7 +9159,6 @@ void bsw_extend_tier_call(BswExtCall tier, IBandedPairWiseSW *bsw, SeqPair *pa, 
  * `meth_scratch` (= the retry loop's pair_ar_aux, always distinct from pair_ar)
  * as the sort scratch. */
 static inline void bsw_run_tier(BswMethTier tier, const mem_opt_t *opt,
-        const mem_alnreg_v *av_v,
         IBandedPairWiseSW *sym, IBandedPairWiseSW *ot, IBandedPairWiseSW *ob,
         SeqPair *pair_ar, uint8_t *ref, uint8_t *qer, int nump,
         int nthreads, int32_t w,
@@ -9167,7 +9182,10 @@ static inline void bsw_run_tier(BswMethTier tier, const mem_opt_t *opt,
         /* strand-adjusted hypothesis (see mem_alnreg_t.meth_strand_hyp): the
          * extension matrix must match the conversion direction AS SEEN against
          * the (possibly RC) reference window, not the raw genome-strand hypothesis. */
-        int h = av_v[sp->seqid].a[sp->regid].meth_strand_hyp;
+        /* Both staging sites copy it into the pair (sp.meth_hyp), so the key
+         * is read from the pair being moved rather than through its read's
+         * region array, two dependent loads a pair on every tier call. */
+        const int h = sp->meth_hyp;
         int key = (h < 0) ? 2 : ((h & 1) ? 0 : 1);
         if (key == 0)      { SeqPair t = pair_ar[lo]; pair_ar[lo]  = pair_ar[mid]; pair_ar[mid] = t; lo++; mid++; }
         else if (key == 1) { mid++; }
@@ -9559,7 +9577,7 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
           if (ob) ob->set_lane_band_slack(lane_slack);
       }
       const uint64_t narrow0 = bsw_lane_band_narrow;   /* this thread's kernels; see bandedSWA.h */
-      bsw_run_tier(tier, opt, av_v, sym, ot, ob,
+      bsw_run_tier(tier, opt, sym, ot, ob,
                    bkt, ref, qer, cnt[b], nthreads, Wb, scratch, scratch, hist);
       const uint64_t narrow = bsw_lane_band_narrow - narrow0;
       if (lane_slack >= 0) {
@@ -10306,6 +10324,7 @@ static inline void stage_seed_extension(
          * deltas). Deriving regid from `a` keeps both waves byte-identical to
          * flag-OFF. Mirrored on the RIGHT side below. */
         sp.regid = (int)(a - av->a);
+        sp.meth_hyp = (int8_t) a->meth_strand_hyp;   /* bsw_run_tier's partition key */
 
         if (numPairsLeft >= *wsize_pair) {
             matesw_pair_arrays_grow(mmc, tid, *wsize_pair + numPairsLeft + 2048);
@@ -10588,6 +10607,7 @@ static inline void stage_seed_extension(
         sp.h0 = H0_; //random number
         sp.seqid = c->seqid;
         sp.regid = (int)(a - av->a);   /* see the LEFT-side note: the alnreg's own slot */
+        sp.meth_hyp = (int8_t) a->meth_strand_hyp;   /* bsw_run_tier's partition key */
 
         if (numPairsRight >= *wsize_pair)
         {
@@ -11031,10 +11051,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
             meth_qbuf = meth_qbuf_new;
         }
         const char *os = seq_[l].meth_orig_seq;
-        for (int i = 0; i < lq; ++i) {
-            unsigned char c = (unsigned char) os[i];
-            meth_qbuf[i] = nst_nt4_decode(c, 4);
-        }
+        if (lq > 0) nst_nt4_decode4_copy(meth_qbuf, (const unsigned char *) os, (size_t) lq);
         return meth_qbuf;
     };
 
@@ -11053,7 +11070,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
      * len*a outside --meth. Shared VERBATIM by Pass 1 and the two-wave second
      * pass so a deferred seed's h0 matches what Pass 1 would have staged. */
     auto seed_ext_score = [&](const mem_seed_t *sd, const mem_alnreg_t *ar,
-                              const uint8_t *rseq_w, const uint8_t *query_w) -> int {
+                              const uint8_t *rseq_w, const uint8_t *query_w, int lq) -> int {
         int sc = sd->len * opt->a;
         if (opt->meth_mode && ar->meth_strand_hyp >= 0) {
             /* Under --meth-context cpg the 7-code matrix: the window is labelled
@@ -11061,9 +11078,17 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
             int sm;
             const int8_t *seed_mat = meth_model_mat(opt, ar->meth_strand_hyp, &sm);
             const int64_t roff = sd->rbeg - rmax[0];
-            sc = 0;
-            for (int _i = 0; _i < sd->len; ++_i)
-                sc += seed_mat[ rseq_w[roff + _i] * sm + query_w[sd->qbeg + _i] ];
+            if (sm == 5) {
+                /* 5x5 matrix: the vector column sum, with the seed's place in the read
+                 * (lq bases) and in the window [rmax[0], rmax[1]) as the readable bytes. */
+                sc = bwa_diag_score5_in(seed_mat, sd->len, query_w + sd->qbeg, rseq_w + roff,
+                                        sd->qbeg, lq - sd->qbeg, (int) roff,
+                                        (int) (rmax[1] - sd->rbeg));
+            } else {
+                sc = 0;
+                for (int _i = 0; _i < sd->len; ++_i)
+                    sc += seed_mat[ rseq_w[roff + _i] * sm + query_w[sd->qbeg + _i] ];
+            }
         }
         return sc;
     };
@@ -11414,7 +11439,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                  * see seed_ext_score. Computed after the deferral check so a
                  * deferred seed's score is derived in the second wave, against
                  * the same window, only if it is actually extended. */
-                const int meth_seed_sc = seed_ext_score(s, a, rseq, query);
+                const int meth_seed_sc = seed_ext_score(s, a, rseq, query, l_query);
 
                 /* Per-seed extension staging (C3a): extracted verbatim into
                  * stage_seed_extension() so the second passes reuse the identical
@@ -11566,7 +11591,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     {
         int32_t w = BAND_WIDTH(init_w, i);
         // uint64_t tim = __rdtsc();
-        bsw_run_tier(BSW_TIER_SCALAR, opt, av_v,
+        bsw_run_tier(BSW_TIER_SCALAR, opt,
                      bswLeft.get(), bswLeftOt.get(), bswLeftOb.get(),
                      pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -11659,7 +11684,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         SeqPair *const run_ar = pair_ar + skip;
         const int run_n = nump - skip;
         // int64_t tim = __rdtsc();
-        bsw_run_tier(BSW_TIER_16, opt, av_v,
+        bsw_run_tier(BSW_TIER_16, opt,
                      bswLeft.get(), bswLeftOt.get(), bswLeftOb.get(),
                      run_ar, seqBufLeftRef, seqBufLeftQer, run_n, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -11746,7 +11771,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
          * iteration to the 16-bit kernel rather than feeding getScores8 an
          * unrepresentable band. The ladder's stop test is unaffected (it reads
          * the kernel's outputs, not which kernel ran). */
-        bsw_run_tier(BSW_TIER_8, opt, av_v,
+        bsw_run_tier(BSW_TIER_8, opt,
                      bswLeft.get(), bswLeftOt.get(), bswLeftOb.get(),
                      pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -11976,7 +12001,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     {
         int32_t w = BAND_WIDTH(init_w, i);
         // tim = __rdtsc();
-        bsw_run_tier(BSW_TIER_SCALAR, opt, av_v,
+        bsw_run_tier(BSW_TIER_SCALAR, opt,
                      bswRight.get(), bswRightOt.get(), bswRightOb.get(),
                      pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -12055,7 +12080,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         SeqPair *const run_ar = pair_ar + skip;
         const int run_n = nump - skip;
         // uint64_t tim = __rdtsc();
-        bsw_run_tier(BSW_TIER_16, opt, av_v,
+        bsw_run_tier(BSW_TIER_16, opt,
                      bswRight.get(), bswRightOt.get(), bswRightOb.get(),
                      run_ar, seqBufRightRef, seqBufRightQer, run_n, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -12138,7 +12163,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         /* See the LEFT int8 loop: bsw_run_tier (BSW_TIER_8) diverts w >= 128
          * retry iterations to the 16-bit kernel (the diagonal-offset int8 band
          * can't represent it). The ladder's stop test is unaffected. */
-        bsw_run_tier(BSW_TIER_8, opt, av_v,
+        bsw_run_tier(BSW_TIER_8, opt,
                      bswRight.get(), bswRightOt.get(), bswRightOb.get(),
                      pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
@@ -12304,7 +12329,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                     gquery = extension_query(gl, gl_query);
                     gwin = true;
                 }
-                const int meth_seed_sc = seed_ext_score(ps, pa, grseq, gquery);
+                const int meth_seed_sc = seed_ext_score(ps, pa, grseq, gquery, gl_query);
                 stage_seed_extension(ps, pa, gc, gav, gquery, grseq, rmax,
                                      gchain_band, meth_seed_sc, gl_query,
                                      opt, fp_o_min, fp_e_min, fp_x_threshold,
@@ -12575,7 +12600,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                         if (query == NULL) query = extension_query(l, l_query);
                         have_window = true;
                     }
-                    const int meth_seed_sc = seed_ext_score(ds, da, rseq, query);
+                    const int meth_seed_sc = seed_ext_score(ds, da, rseq, query, l_query);
                     stage_seed_extension(ds, da, c, av, query, rseq, rmax,
                                          chain_band, meth_seed_sc, l_query,
                                          opt, fp_o_min, fp_e_min, fp_x_threshold,

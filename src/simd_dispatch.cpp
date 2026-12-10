@@ -156,21 +156,8 @@ const char *bwamem3_simd_tier_name(int tier)
 
 int bwamem3_simd_tier(void) { return g_tier; }
 
-/* Internal: parse the same strings bwamem3_simd_tier_name returns. */
-static int parse_tier_name(const char *name)
-{
-    if (name == NULL || name[0] == '\0') return -1;
-    if (!strcmp(name, "avx512bw")) return BWAMEM3_TIER_AVX512BW;
-    if (!strcmp(name, "avx2"))     return BWAMEM3_TIER_AVX2;
-    if (!strcmp(name, "avx"))      return BWAMEM3_TIER_AVX;
-    if (!strcmp(name, "sse42"))    return BWAMEM3_TIER_SSE42;
-    if (!strcmp(name, "sse4.2"))   return BWAMEM3_TIER_SSE42;
-    if (!strcmp(name, "sse41"))    return BWAMEM3_TIER_SSE41;
-    if (!strcmp(name, "sse4.1"))   return BWAMEM3_TIER_SSE41;
-    if (!strcmp(name, "neon"))     return BWAMEM3_TIER_NEON;
-    if (!strcmp(name, "scalar"))   return BWAMEM3_TIER_NONE;
-    return -1;
-}
+/* Internal: parse the same strings bwamem3_simd_tier_name returns (bwamem3_parse_tier_name). */
+static int parse_tier_name(const char *name) { return bwamem3_parse_tier_name(name); }
 
 /* Pure helper: returns 1 if host_tier can run a binary built at build_tier.
  * x86 tiers and NEON are orthogonal — a binary built for NEON cannot run on
@@ -993,6 +980,31 @@ extern "C" int bwa3_kswv_avx2_rowpair_host_default(void)
     return bwa3_kswv_avx2_rowpair_default(host_cpu_cached().is_amd,
                                           g_kswv_ref_len.load(std::memory_order_relaxed));
 }
+
+extern "C" int bwa3_kswv_avx512_addc_default(int is_amd, uint32_t family, uint32_t model)
+{
+    return bwa3_cpu_is_amd_zen4(is_amd, family, model) || bwa3_cpu_is_amd_zen5(is_amd, family, model);
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+
+extern "C" int bwa3_kswv_avx512_addc_resolve(const char *env, int host_default)
+{
+    const int pin = bwa3_env_pin01_parse(env);
+    return pin >= 0 ? pin : host_default != 0;
+}
+
+extern "C" int bwa3_kswv_avx512_addc_host_default(void)
+{
+    static const int on = [] {
+        int is_amd = 0;
+        uint32_t family = 0, model = 0;
+        bwa3_host_cpu_identity(&is_amd, &family, &model);
+        return bwa3_kswv_avx512_addc_default(is_amd, family, model);
+    }();
+    return on;
+}
+#endif
 
 extern "C" int bwa3_cpu_splits_512(int is_amd, uint32_t family)
 {

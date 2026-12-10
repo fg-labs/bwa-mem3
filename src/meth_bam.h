@@ -83,6 +83,26 @@ void meth_bam_writer_set_text_buffer(meth_bam_writer_t *w, long bytes);
  * mapped record. Returns 0 on success, -1 on error. */
 int meth_bam_writer_write(meth_bam_writer_t *w, struct bam1_t *b);
 
+/* Non-zero when `w` serializes records as plain SAM text on the calling thread
+ * (no BGZF, no htslib thread pool). Only then is a record's output exactly
+ * sam_format1()'s text plus '\n', which meth_bam_format_group can produce ahead
+ * of the write step, on any thread. */
+int meth_bam_writer_preformat_ok(const meth_bam_writer_t *w);
+
+/* Turn one QNAME group's records into SAM text: the `n` reads s[0..n-1] (a
+ * pair, or one read) as the write step groups them. Applies
+ * meth_bam_group_propagate_qcfail across the group's records, frees the
+ * bam1_t, and sets s[0].sam (and l_sam) to the whole group's text, byte for
+ * byte what meth_bam_writer_write would print for its records in order; the
+ * other reads keep sam NULL, as does a group with no records. Reads only `w`'s header, so distinct
+ * groups may be formatted concurrently. Requires meth_bam_writer_preformat_ok.
+ * Returns 0 on success, -1 on error. */
+int meth_bam_format_group(const meth_bam_writer_t *w, bseq1_t *s, int n);
+
+/* Write text produced by meth_bam_format_group, through the same htslib file
+ * as meth_bam_writer_write. Returns 0 on success, -1 on error. */
+int meth_bam_writer_write_text(meth_bam_writer_t *w, const char *text, size_t len);
+
 /* Close the writer, flushing the BGZF EOF marker when the container is BAM.
  * Frees internal hdr and htsFile. Returns 0 on success, -1 on error. */
 int meth_bam_writer_close(meth_bam_writer_t *w);

@@ -57,7 +57,7 @@ static inline uint32_t bsw16c_lane_mask(__m128i m)
     return (uint32_t) vaddvq_u16(b);
 }
 
-template <bool CPG, bool SHARE_OE>
+template <bool CPG, bool SHARE_OE, bool OVR>
 void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                                           uint8_t *seqBufRef,
                                                           uint8_t *seqBufQer,
@@ -103,6 +103,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
 
     const bool gen_mat = bsw_gen_mat_;
     const BswFreedCell fc = bsw_fc_;
+    const BswRowFree rf = bsw_rf_;
     const __m128i oe_ins128_s = _mm_set1_epi16(this->o_ins + this->e_ins);   /* the pack's seed row */
     const __m128i e_ins128_s  = _mm_set1_epi16(this->e_ins);
     const __m128i zero128_s   = _mm_setzero_si128();
@@ -304,25 +305,30 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 cmpim = _mm_or_si128(cmpim, _mm_cmpgt_epi16(head128, tail128));
                 exit0 = _mm_blendv_epi16(exit0, zero128, cmpim);
             }
-            /* the score pre-pass for [beg, end); the symmetric matrix (!CPG && !gen_mat) scores
-             * in the cell instead (C16_SBT_SYM), which saves the pre-pass loop and a store and a
-             * load per column: the same expression on the same inputs */
-            const bool sbt_inline = !CPG && !gen_mat;
+            /* the score pre-pass for [beg, end), or none: the symmetric matrix (!CPG && !gen_mat)
+             * scores in the cell (C16_SBT_SYM), and so does a CpG or row-free matrix (C16_SBT_OVR:
+             * the symmetric score overridden on the row's freed read code), which saves the
+             * pre-pass loop and a store and a load per column: the same score on the same inputs */
+            /* OVR: a CpG or row-free matrix (the caller's dispatch); its own instantiation, so the
+             * symmetric one compiles as before */
+            const bool sbt_inline = !OVR && !gen_mat;
+            const bool sbt_ovr = OVR;
+            __m128i ovr_read128 = zero128, ovr_val128 = zero128;   /* the row's freed read code and value */
             if (CPG) {
                 const __m128i cpgref128 = _mm_set1_epi16(this->cpg_ref_code_);
-                const __m128i cpgread128 = _mm_set1_epi16(this->cpg_read_);
-                const __m128i cpgval128 = _mm_set1_epi16(this->cpg_val_);
                 __m128i rowcpg;
                 BSW_CPG_ROW16_128(s10, rowcpg, cpgref128);
-                for (int jp = beg; jp < end; jp++) {
-                    __m128i s2 = _mm_load_si128((const __m128i *)(seq2SoA + jp * SIMD_WIDTH16));
-                    __m128i sbt11;
-                    SBT_PREPASS16_SYM(s10, s2, sbt11, mismatch128, match128, w_ambig_128, ff128);
-                    BSW_CPG_OVERRIDE16_128(s2, rowcpg, sbt11, cpgval128, cpgread128);
-                    _mm_store_si128((__m128i *)(sbt_row + jp * SIMD_WIDTH16), sbt11);
-                }
+                ovr_read128 = _mm_blendv_epi16(_mm_set1_epi16(BSW16_OVR_NONE), _mm_set1_epi16(this->cpg_read_), rowcpg);
+                ovr_val128 = _mm_set1_epi16(this->cpg_val_);
             } else if (sbt_inline) {
                 /* scored in the cell */
+            } else if (sbt_ovr) {
+                ovr_read128 = _mm_set1_epi16(BSW16_OVR_NONE);
+                for (int k = 0; k < rf.n; k++) {
+                    const __m128i rr = _mm_cmpeq_epi16(s10, _mm_set1_epi16(rf.ref[k]));
+                    ovr_read128 = _mm_blendv_epi16(ovr_read128, _mm_set1_epi16(rf.read[k]), rr);
+                    ovr_val128 = _mm_blendv_epi16(ovr_val128, _mm_set1_epi16(rf.val[k]), rr);
+                }
             } else if (fc.rank1) {
                 const __m128i frref128 = _mm_set1_epi16(fc.ref), frread128 = _mm_set1_epi16(fc.read);
                 __m128i alt10 = _mm_blendv_epi16(s10, frread128, _mm_cmpeq_epi16(s10, frref128));
@@ -351,6 +357,15 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 { __m128i s2_ = _mm_load_si128((const __m128i *)(seq2SoA + j * SIMD_WIDTH16)); \
                   S = _mm_blendv_epi16(xrow128, mrow128, _mm_cmpeq_epi16(s10, s2_)); \
                   S = _mm_blendv_epi16(S, w_ambig_128, _mm_cmpeq_epi16(s2_, ff128)); }
+/* C16_SBT_SYM, then the row's override: a read code equal to the row's freed read code (never
+ * N, a pad or BSW16_OVR_NONE) takes the freed value, after the N test as the pre-pass arms
+ * (BSW_CPG_OVERRIDE16_128 after SBT_PREPASS16_SYM; RANK1 / AMAT score the same cells) */
+#define C16_SBT_OVR(S) \
+                __m128i S; \
+                { __m128i s2_ = _mm_load_si128((const __m128i *)(seq2SoA + j * SIMD_WIDTH16)); \
+                  S = _mm_blendv_epi16(xrow128, mrow128, _mm_cmpeq_epi16(s10, s2_)); \
+                  S = _mm_blendv_epi16(S, w_ambig_128, _mm_cmpeq_epi16(s2_, ff128)); \
+                  S = _mm_blendv_epi16(S, ovr_val128, _mm_cmpeq_epi16(s2_, ovr_read128)); }
 #define C16_CELL(QCAP, SBT) \
             { \
                 __m128i f11, f21; \
@@ -414,11 +429,12 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                 fast_hi = std::min(std::max(fast_hi, fast_lo), end);
                 const int jq_ = minq < beg ? beg : (minq > end ? end : minq);
 #define C16_RUN(SBT) BSW16C_RUN(C16_CELL, C16_CELL_FAST, SBT)   /* bsw_compact.h */
-                if (sbt_inline) {
+                if (sbt_inline || sbt_ovr) {
                     const __m128i tn128 = _mm_cmpeq_epi16(s10, ff128);
                     const __m128i mrow128 = _mm_blendv_epi16(match128, w_ambig_128, tn128);
                     const __m128i xrow128 = _mm_blendv_epi16(mismatch128, w_ambig_128, tn128);
-                    C16_RUN(C16_SBT_SYM)
+                    if (sbt_ovr) { C16_RUN(C16_SBT_OVR) }
+                    else         { C16_RUN(C16_SBT_SYM) }
                 }
                 else            { C16_RUN(C16_SBT_BUF) }
 #undef C16_RUN
@@ -426,6 +442,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
 #undef C16_CELL_FAST
 #undef C16_CELL
 #undef C16_SBT_SYM
+#undef C16_SBT_OVR
 #undef C16_SBT_BUF
             {
                 __m128i cmp1 = _mm_or_si128(_mm_cmpgt_epi16(head128, j128), _mm_cmpgt_epi16(j128, tail128));

@@ -1086,7 +1086,10 @@ def check_memo_smoke(root: Path) -> None:
     ]
     # The existing dumper suppresses its entire line when eligible pairs == 0.
     # A same-binary, same-reads control must first prove the armed diagnostic works.
-    assert lines == ["[dedup-reads-stats] pairs=4 dup=2 rate=50.00% final=ON"], (memo, lines)
+    assert lines == ["[dedup-reads-stats] pairs=4 dup=2 rate=50.00% final=ON armed_chunks=1/1"], (
+        memo,
+        lines,
+    )
     for route in ("off", "on"):
         path = memo / f"{route}.sam"
         check_cell(memo, path, "pe", "primary")

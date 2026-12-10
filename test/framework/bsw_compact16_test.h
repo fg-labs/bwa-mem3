@@ -25,12 +25,21 @@ using bwa_tests::ExtPair;
 using bwa_tests::ExtResult;
 using bwa_tests::ExtScoring;
 
-/// `sc` with an asymmetric --meth-style matrix: kind 1 frees reference C against read T (the
-/// rank-1 path); kind 2 also G against A (the generic matrix path). Kind 0 is symmetric.
+/// The matrix kinds with_matrix builds: symmetric, then four asymmetric --meth-style ones.
+constexpr int kMatrixKinds = 5;
+
+/// `sc` with an asymmetric --meth-style matrix. Kind 0 is symmetric. Kind 1 frees reference C
+/// against read T to a match (one freed cell, the rank-1 path); kind 2 also G against A (one
+/// freed cell per reference row, the per-row inline override at a match: the all-match test on
+/// AVX2); kind 3 frees C against T to 0 (TAPS's and --meth neutral scoring: the per-row override
+/// at a non-match value); kind 4 frees C against both T and A (two cells in one reference row,
+/// which only the generic score-buffer pre-pass scores).
 ExtScoring with_matrix(ExtScoring sc, int kind)
 {
-    if (kind >= 1) sc.mat[1 * 5 + 3] = (int8_t)sc.a;
-    if (kind >= 2) sc.mat[2 * 5 + 0] = (int8_t)sc.a;
+    if (kind == 1 || kind == 2) sc.mat[1 * 5 + 3] = (int8_t)sc.a;
+    if (kind == 2) sc.mat[2 * 5 + 0] = (int8_t)sc.a;
+    if (kind == 3) sc.mat[1 * 5 + 3] = 0;
+    if (kind == 4) sc.mat[1 * 5 + 3] = sc.mat[1 * 5 + 0] = (int8_t)sc.a;
     return sc;
 }
 

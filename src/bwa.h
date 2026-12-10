@@ -204,6 +204,12 @@ extern "C" {
 							 int64_t rb, int64_t re, int *score,
 							 int *n_cigar, int *NM, int nm_from_mat, int want_md);
 
+	/* The sum of mat[rseq[k] * 5 + query[k]] over k in [0, L) (bases 0..4, mat 5x5 target-major),
+	 * vectorised; query has q_before bytes before it and q_after from its start to its end in
+	 * readable memory, rseq r_before / r_after likewise. The --meth seed start score. */
+	int bwa_diag_score5_in(const int8_t *mat, int L, const uint8_t *query, const uint8_t *rseq,
+						   int q_before, int q_after, int r_before, int r_after);
+
 	/* emit_unpacked_ref=0 (the default) skips writing `<prefix>.0123`. `mem`
 	 * pac-fetches the original reference from `<prefix>.pac` on demand
 	 * (bns_get_seq_v2), so the unpacked `.0123` (~8x the `.pac`) is never read

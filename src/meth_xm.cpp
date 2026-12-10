@@ -112,14 +112,28 @@ void orig_ref_slice(const bntseq_t *bns, const uint8_t *pac,
     }
     int64_t chrom_len = bns->anns[real_tid].len;
     int64_t off       = bns->anns[real_tid].offset;
-    for (int64_t i = 0; i < out_len; ++i) {
-        int64_t p = st + i;
-        if (p < 0 || p >= chrom_len) { dst[i] = 'N'; continue; }
-        uint8_t b = (uint8_t)_get_pac(pac, off + p);
-        dst[i] = (b <= 3) ? (uint8_t)NT_ASCII[b] : 'N';
-    }
     int64_t st_clipped = (st < 0 ? 0 : st);
     int64_t en_clipped = (en > chrom_len ? chrom_len : en);
+    /* N outside the contig; inside it, the 2-bit pac bases as ASCII, a whole pac byte (four
+     * bases, first base in the high bits, as _get_pac reads them) at a time where aligned. */
+    if (en_clipped <= st_clipped) {
+        std::memset(dst, 'N', (size_t)out_len);
+    } else {
+        if (st_clipped > st) std::memset(dst, 'N', (size_t)(st_clipped - st));
+        if (en > en_clipped) std::memset(dst + (en_clipped - st), 'N', (size_t)(en - en_clipped));
+        uint8_t *o = dst + (st_clipped - st);
+        int64_t g = off + st_clipped;
+        const int64_t g_end = off + en_clipped;
+        for (; g < g_end && (g & 3); ++g) *o++ = (uint8_t)NT_ASCII[_get_pac(pac, g)];
+        for (; g + 4 <= g_end; g += 4, o += 4) {
+            const uint8_t byte = pac[g >> 2];
+            o[0] = (uint8_t)NT_ASCII[byte >> 6];
+            o[1] = (uint8_t)NT_ASCII[(byte >> 4) & 3];
+            o[2] = (uint8_t)NT_ASCII[(byte >> 2) & 3];
+            o[3] = (uint8_t)NT_ASCII[byte & 3];
+        }
+        for (; g < g_end; ++g) *o++ = (uint8_t)NT_ASCII[_get_pac(pac, g)];
+    }
     int64_t pac_len = en_clipped - st_clipped;
     if (pac_len > 0) {
         n_mask_ctx ctx = { dst, off, st, out_len };
@@ -183,39 +197,35 @@ char *meth_build_xm(const bntseq_t *bns, const uint8_t *pac, int real_tid,
             case 0: /* M */
             case 7: /* = */
             case 8: /* X */
-                for (int k = 0; k < len && r < l_emit; ++k) {
-                    int64_t ref_idx = t + 2;  /* into ref_buf (which starts -2) */
-                    char rb = (char)ref_buf[ref_idx];
-                    char read_b = seq_text[r];
-                    if (rb != c_marker) {
-                        xm[r] = '.';
-                    } else {
-                        int64_t ctx1_idx = is_top_strand ? ref_idx + 1 : ref_idx - 1;
-                        int64_t ctx2_idx = is_top_strand ? ref_idx + 2 : ref_idx - 2;
-                        char ctx1 = (ctx1_idx >= 0 && ctx1_idx < buf_len)
-                                        ? (char)ref_buf[ctx1_idx] : 'N';
-                        char ctx2 = (ctx2_idx >= 0 && ctx2_idx < buf_len)
-                                        ? (char)ref_buf[ctx2_idx] : 'N';
-                        char meth_state;
-                        if (read_b == meth_marker)        meth_state = 'M';
-                        else if (read_b == unmeth_marker) meth_state = 'U';
-                        else                              meth_state = '.';
-                        if (meth_state == '.') {
-                            xm[r] = '.';
-                        } else if (ctx1 == 'N' || ctx1 == 'X') {
-                            xm[r] = (meth_state == 'M') ? 'U' : 'u';
-                        } else if (ctx1 == cpg_marker) {
-                            xm[r] = (meth_state == 'M') ? 'Z' : 'z';
-                        } else if (ctx2 == 'N' || ctx2 == 'X') {
-                            xm[r] = (meth_state == 'M') ? 'U' : 'u';
-                        } else if (ctx2 == cpg_marker) {
-                            xm[r] = (meth_state == 'M') ? 'X' : 'x';
-                        } else {
-                            xm[r] = (meth_state == 'M') ? 'H' : 'h';
-                        }
+                {
+                    /* One M run as a branch-free select per base, so the loop vectorises. The
+                     * reference base is ref_buf[t + 2 + k] and its two context bases sit one and
+                     * two further along the strand (right on top, left on bottom); all three are
+                     * inside ref_buf (t + k < rlen for every base of the run, and buf_len = rlen + 4,
+                     * so t + 2 + k +/- 2 lies in [0, buf_len)), so no bounds test. */
+                    const int n = (len < l_emit - r) ? len : l_emit - r;
+                    const uint8_t *rp = ref_buf + t + 2;
+                    const uint8_t *c1p = rp + (is_top_strand ? 1 : -1);
+                    const uint8_t *c2p = rp + (is_top_strand ? 2 : -2);
+                    const uint8_t *qp = (const uint8_t *)seq_text + r;
+                    uint8_t *op = (uint8_t *)xm + r;
+                    const uint8_t cm = (uint8_t)c_marker, mm = (uint8_t)meth_marker,
+                                  um = (uint8_t)unmeth_marker, gm = (uint8_t)cpg_marker;
+                    for (int k = 0; k < n; ++k) {
+                        const uint8_t c1 = c1p[k], c2 = c2p[k], q = qp[k];
+                        const bool n1 = (c1 == 'N') | (c1 == 'X');
+                        const bool n2 = (c2 == 'N') | (c2 == 'X');
+                        uint8_t letter = (c2 == gm) ? (uint8_t)'X' : (uint8_t)'H';
+                        letter = n2 ? (uint8_t)'U' : letter;
+                        letter = (c1 == gm) ? (uint8_t)'Z' : letter;
+                        letter = n1 ? (uint8_t)'U' : letter;
+                        /* Upper case methylated; | 0x20 lowers U, Z, X, H. */
+                        const uint8_t call = (q == mm) ? letter : (uint8_t)(letter | 0x20);
+                        const bool hit = (rp[k] == cm) & ((q == mm) | (q == um));
+                        op[k] = hit ? call : (uint8_t)'.';
                     }
-                    ++r;
-                    ++t;
+                    r += n;
+                    t += n;
                 }
                 break;
             case 1: /* I */

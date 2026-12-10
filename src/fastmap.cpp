@@ -519,6 +519,7 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
         w.mmc.wsize[l] = wsize;
         w.mmc.rescue_narrow[l] = NULL;   // grown on demand by mem_matesw_batch_pre
         w.mmc.rescue_narrow_cap[l] = 0;
+        w.mmc.rescue_meth_narrowed[l] = 0;
         w.mmc.rescue_skip_set[l] = NULL;     // grown on demand by mem_matesw_batch_pre
         w.mmc.rescue_skip_set_cap[l] = 0;
         w.mmc.rescue_band[l] = NULL;         // created on demand by mem_matesw_batch_pre
@@ -1198,6 +1199,50 @@ static void seq_unpack_slice(ktp_aux_t *aux, bseq1_t *seqs, int n, int n_threads
     free(c.off);
 }
 
+/* --meth SAM text: format a batch's records on the step-1 pool.
+ *
+ * The --meth records are bam1_t, which the write step used to hand to htslib
+ * one at a time (sam_write1 formats each to text on that one thread). On a
+ * 16-thread run that serial formatting outlasted the next batch's compute, so
+ * the workers idled about half of the run. Here the batch is cut into the
+ * write step's QNAME groups (the same rule: under paired-end input two adjacent
+ * reads with one name), and each group's records are formatted to text in
+ * parallel (meth_bam_format_group: QC-fail propagation, then sam_format1 +
+ * '\n' per record, in record order). The write step then writes the text in
+ * read order. Byte-identical: the same records, the same text, the same order;
+ * only the thread that formats them changes. */
+typedef struct {
+    bseq1_t                 *seqs;
+    const int               *gst;   /* group g is reads [gst[g], gst[g+1]) */
+    const meth_bam_writer_t *bw;
+} meth_fmt_ctx_t;
+
+static void meth_fmt_groups(void *data, int g0, int ng, int /*tid*/)
+{
+    meth_fmt_ctx_t *c = (meth_fmt_ctx_t *) data;
+    for (int g = g0; g < g0 + ng; ++g)
+        if (meth_bam_format_group(c->bw, &c->seqs[c->gst[g]], c->gst[g + 1] - c->gst[g]) < 0)
+            err_fatal(__func__, "failed to format meth SAM record for read \"%s\"",
+                      c->seqs[c->gst[g]].name);
+}
+
+static void meth_preformat_item(ktp_aux_t *aux, bseq1_t *seqs, int n, int n_threads)
+{
+    if (n <= 0) return;
+    const int pe = (aux->opt->flag & MEM_F_PE) != 0;
+    int *gst = (int *) malloc(((size_t) n + 1) * sizeof(int));
+    if (gst == NULL) err_fatal(__func__, "failed to allocate %d meth group starts", n + 1);
+    int ng = 0;
+    for (int i = 0; i < n; ) {
+        gst[ng++] = i;
+        i += (pe && i + 1 < n && strcmp(seqs[i].name, seqs[i + 1].name) == 0) ? 2 : 1;
+    }
+    gst[ng] = n;
+    meth_fmt_ctx_t c = { seqs, gst, g_meth_bam_writer };
+    kt_for_nt_b(meth_fmt_groups, &c, ng, n_threads, 64);
+    free(gst);
+}
+
 /* Free the cohort's unpacked bases once its records are built. A read marked
  * BSEQ_SEQ_UNPACKED keeps a dangling seq from here on; nothing reads it (the
  * write step reads only sam/bams, see its read_arena_destroy). Not walked to
@@ -1607,11 +1652,14 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          * per 1M-read chunk) ran with the whole kt_for pool idle; here it
          * overlaps the previous chunk's alignment instead.
          *
-         * Same result: the pre-pass is a pure function of this item's read bases
+         * Same result: the pre-pass's roles are a function of this item's read bases
          * and their order (a pair's role is "first pair with these exact bases"
-         * or "duplicate of pair j"), and nothing changes those bases between here
+         * or "duplicate of pair j"; under auto, whether it runs also reads a
+         * process-wide skip counter that only disarms, which never changes
+         * output), and nothing changes those bases between here
          * and mem_process_seqs -- the --meth projection above is the only edit,
-         * runs first, and --meth is not eligible anyway.
+         * and it runs first (the pre-pass keys --meth reads on meth_orig_seq,
+         * which the projection fills).
          *
          * Thread safety: this item is owned by step 0 until it is handed to step
          * 1 through the pipeline's mutex, which orders the writes to ret->memo
@@ -2243,6 +2291,12 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
             ret->n_seqs = aux->cohort_n;
             aux->cohort_seqs = NULL; aux->cohort_n = 0; aux->cohort_cap = 0;
         }
+        /* --meth SAM text: format the records here, on the pool, rather than
+         * one at a time in the write step (meth_preformat_item). */
+        if (aux->meth_preformat) {
+            meth_preformat_item(aux, ret->seqs, ret->n_seqs, w.nthreads);
+            ret->meth_text = 1;
+        }
         /* The cohort is complete and every record is built: its unpacked
          * bases are dead (the write step reads only sam/bams). */
         seq_unpack_release(aux);
@@ -2313,7 +2367,21 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                 group_size = 2;
             }
 
-            if (out_meth_mode && out_meth_bw != NULL) {
+            if (ret->meth_text) {
+                /* Step 1 already formatted the group (meth_preformat_item). */
+                for (int k = 0; k < group_size; ++k) {
+                    const bseq1_t *r = &ret->seqs[i+k];
+                    const char *t = r->sam;
+#ifndef DISABLE_OUTPUT
+                    errno = 0;
+                    if (t != NULL && meth_bam_writer_write_text(out_meth_bw, t, sam_text_len(r)) < 0)
+                        err_fatal(__func__, "failed to write the --meth output: %s",
+                                  bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
+#else
+                    (void) t; (void) r;
+#endif
+                }
+            } else if (out_meth_mode && out_meth_bw != NULL) {
                 /* Gather all bam1_t* in the QNAME group, propagate QC fail, emit. */
                 int total = 0;
                 for (int k = 0; k < group_size; ++k) total += ret->seqs[i+k].n_bams;
@@ -2584,6 +2652,35 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
         aux->stream_stats = ss_env && *ss_env && strcmp(ss_env, "0") != 0;
         aux->items_processed = 0;
         aux->items_written = 0;
+        /* --meth SAM text: format records on the step-1 pool (meth_preformat_item).
+         * On by default on aarch64, where the write step's formatting held the
+         * pipeline back (Graviton 4 --meth wall -2%); off by default on x86,
+         * where it moved no wall time and cost CPU (Zen 4 +1.1..+1.4%,
+         * Sapphire Rapids +0.5%).
+         * BWA_MEM3_METH_PREFORMAT=1|0 turns it on or off on any host (A/B
+         * runs); the output is the same either way. */
+#if defined(__aarch64__)
+        const int mp_dflt = 1;
+#else
+        const int mp_dflt = 0;
+#endif
+        const char *mp_env = getenv("BWA_MEM3_METH_PREFORMAT");
+        int mp_on = mp_dflt;
+        if (mp_env && *mp_env) {
+            if (strcmp(mp_env, "0") == 0) mp_on = 0;
+            else if (strcmp(mp_env, "1") == 0) mp_on = 1;
+            else
+                fprintf(stderr, "WARNING: BWA_MEM3_METH_PREFORMAT='%s' is not 0 or 1; "
+                                "ignoring it and keeping the default (%d)\n", mp_env, mp_dflt);
+        }
+        aux->meth_preformat = mp_on && opt->meth_mode && g_meth_bam_writer != NULL
+                              && meth_bam_writer_preformat_ok(g_meth_bam_writer);
+        /* Which path the run took, not only what was asked: =1 also needs SAM text that
+         * meth_bam_writer_preformat_ok accepts, and meth_sam_output.sh checks this line so
+         * its 0-vs-1 comparison cannot pass with both legs on the write-step path. */
+        if (opt->meth_mode && bwa_verbose >= 3)
+            fprintf(stderr, "[M::%s] --meth record formatting: %s\n", __func__,
+                    aux->meth_preformat ? "worker pool" : "write step");
     }
 
     w.ref_string = aux->ref_string;

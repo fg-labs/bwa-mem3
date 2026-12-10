@@ -506,6 +506,120 @@ TEST_CASE("rescue prune: --meth decisions reproduce ksw_align2 with the meth mat
     }
 }
 
+// The sampled hit count in front of the --meth filter (rescue_prune_simd_probe_over: the NEON or the
+// SSE probe_over; rescue_prune_window's probe_hits). It may only turn a job away to the full window, which is exact
+// for every job, so two things are pinned: its answer equals a scalar count over the same sampled
+// rows (conversion, 5-mer codes, the early stop at twice the threshold, N in the mate or in a
+// sampled row, short windows, the size gate in front of the sample), and
+// through rescue_prune_window a job is either marked probed and FULL or decided exactly as without
+// the probe.
+#if RESCUE_PRUNE_HAVE_SIMD
+static bool scalar_probe_over(const std::vector<uint8_t> &ref, const std::vector<uint8_t> &q, int f, int t, long thr)
+{
+    const int len1 = (int)ref.size(), len2 = (int)q.size();
+    namespace pn = rescue_prune_neon;
+    const int nrows = len1 - 4, nseg = nrows / pn::PROBE_SEG;
+    if (len2 < 5 || len2 > 1024 || nseg < 2) return false;
+    for (const uint8_t b : q)
+        if (b > 3) return true;
+    if ((long)nrows * (len2 - 4) > pn::PROBE_CELLS * thr) return true;   // the size gate
+    std::vector<long> occ(1024, 0);
+    for (int j = 4; j < len2; j++) {
+        int c = 0;
+        for (int k = j - 4; k <= j; k++) c = (c << 2) | (q[(size_t)k] == f ? t : q[(size_t)k]);
+        occ[(size_t)c]++;
+    }
+    long cnt = 0;
+    for (int k = 0; k < nseg; k++) {
+        const int r0 = 4 + k * pn::PROBE_SEG + pn::PROBE_OFF;
+        for (int i = r0 - 4; i < r0 + pn::PROBE_ROWS; i++)
+            if (ref[(size_t)i] > 3) return true;
+        for (int r = r0; r < r0 + pn::PROBE_ROWS; r++) {
+            int c = 0;
+            for (int i = r - 4; i <= r; i++) c = (c << 2) | (ref[(size_t)i] == f ? t : ref[(size_t)i]);
+            cnt += occ[(size_t)c];
+        }
+        if (k >= 1 && cnt * nrows > 2 * thr * pn::PROBE_ROWS * (k + 1)) return true;
+    }
+    return cnt * nrows > thr * pn::PROBE_ROWS * nseg;
+}
+#endif
+TEST_CASE("rescue prune: the --meth sampled hit count matches a scalar count and only keeps full windows"
+          * doctest::test_suite("unit/pair")) {
+#if !RESCUE_PRUNE_HAVE_SIMD
+    MESSAGE("skipped: the sampled hit count runs where a SIMD filter is built");
+    return;
+#else
+    std::mt19937 rng(7474);
+    auto jobs = build_jobs(rng);
+    const auto n_jobs = build_n_jobs(rng);
+    jobs.insert(jobs.end(), n_jobs.begin(), n_jobs.end());
+    std::unique_ptr<rescue_prune_neon::ProbeScratch> ps(new rescue_prune_neon::ProbeScratch());
+    int over = 0, under = 0, probed = 0, filtered = 0, pruned = 0;
+    for (size_t i = 0; i < jobs.size(); i++) {
+        const int hyp = (int)(i & 1);
+        Job jb = jobs[i];
+        if (i < jobs.size() - n_jobs.size()) rescue_convert_mate(jb.q, hyp, 2, rng);
+        rescue_prune_params p = rescue_prune_params::defaults(kSimdMinsc);
+        p.set_meth(hyp);
+        const int len1 = (int)jb.ref.size(), len2 = (int)jb.q.size();
+        const std::string tag(jb.tag);
+        CAPTURE(tag); CAPTURE(i); CAPTURE(len1); CAPTURE(len2);
+        if (len2 <= 1024) {
+            // both conversions per job, so one mate is counted under each (the table is per conversion)
+            for (int h = 0; h < 2; h++) {
+                const int f = h ? 1 : 2, t = h ? 3 : 0;
+                for (const long thr : {1L, 20L, 100L, 400L, 2000L, (long)kNoGate}) {
+                    CAPTURE(h); CAPTURE(thr);
+                    const bool want = scalar_probe_over(jb.ref, jb.q, f, t, thr);
+                    CHECK(rescue_prune_simd_probe_over(jb.ref.data(), len1, jb.q.data(), len2, f, t, thr, *ps) == want);
+                    (want ? over : under)++;
+                }
+            }
+        }
+        int hb0 = -2, he0 = -2;
+        rescue_prune_view v0;
+        const int k0 = rescue_prune_window(jb.ref.data(), len1, jb.q.data(), len2, p, kDefaultMaxHits, &hb0, &he0, &v0);
+        CHECK(!v0.probed);
+        pruned += k0 != RESCUE_PRUNE_FULL;
+        for (const int thr : {0, 1, 100, 400, kNoGate}) {
+            CAPTURE(thr);
+            int hb = -2, he = -2;
+            rescue_prune_view v;
+            const int k = rescue_prune_window(jb.ref.data(), len1, jb.q.data(), len2, p, kDefaultMaxHits, &hb, &he,
+                                              &v, thr);
+            if (v.probed) {
+                CHECK(thr > 0);
+                CHECK(k == RESCUE_PRUNE_FULL);
+                CHECK(hb == -1);
+                CHECK(he == -1);
+                // keyed for the repeat lookup: the same inputs give the same key
+                CHECK(v.keyed);
+                int hb2 = -2, he2 = -2;
+                rescue_prune_view v2;
+                CHECK(rescue_prune_window(jb.ref.data(), len1, jb.q.data(), len2, p, kDefaultMaxHits, &hb2, &he2, &v2,
+                                          thr) == RESCUE_PRUNE_FULL);
+                CHECK(v2.probed);
+                CHECK(v2.key == v.key);
+                probed++;
+            } else {
+                CHECK(k == k0);
+                CHECK(hb == hb0);
+                CHECK(he == he0);
+                filtered++;
+            }
+        }
+    }
+    MESSAGE("sampled hit count: over=" << over << " under=" << under << " probed=" << probed << " filtered="
+            << filtered << " pruned without it=" << pruned);
+    CHECK(over > 0);
+    CHECK(under > 0);
+    CHECK(probed > 0);
+    CHECK(filtered > 0);
+    CHECK(pruned > 0);
+#endif
+}
+
 // The --meth relation (set_meth_rel): a read T relates to a reference T or C (OT), a read A to a
 // reference A or G (OB), every other pair only to itself -- the exact match cells of the genomic
 // matrix and a superset of the neutral one's. Mates mostly unconverted (a TAPS-like 5 % conversion),
@@ -1004,10 +1118,11 @@ TEST_CASE("rescue band: the pass-0 cost gate's default follows the kswv tier"
 
 // The run-level cost gate (rescue_prune_cost_ok): every outcome gives the same output, so no identity
 // check can see a wrong one; pinned here per architecture. aarch64 prunes everywhere but --meth with
-// chemistry other than EM-seq (TAPS) on converted copies, which prunes under the relation; x86 never
-// under --meth, relation or not, only where the SIMD filter takes the
-// weights (K = 5, a <= 16), and not at the AVX-512BW tier from seed length 25 (minsc >= 25 a), so
-// -A 2 at the default -k 19 (minsc 38) still prunes there and -A 2 -k 25 (minsc 50) does not.
+// chemistry other than EM-seq (TAPS) on converted copies, which prunes under the relation, and
+// ignores x86's --meth switch (meth_x86, BWA3_RESCUE_PRUNE_METH_X86). x86 prunes only where the SIMD
+// filter takes the weights (K = 5, a <= 16); under --meth where the filter fits and meth_x86 is on,
+// at any seed length; without --meth not at the AVX-512BW tier from seed length 25 (minsc >= 25 a),
+// so -A 2 at the default -k 19 (minsc 38) still prunes there and -A 2 -k 25 (minsc 50) does not.
 TEST_CASE("rescue prune: the cost gate per architecture, --meth chemistry and kswv tier"
           * doctest::test_suite("unit/pair")) {
     const rescue_prune_params dflt = rescue_prune_params::defaults(19);
@@ -1023,25 +1138,44 @@ TEST_CASE("rescue prune: the cost gate per architecture, --meth chemistry and ks
     REQUIRE(a2k25.simd_ok());
     // meth_fits: the run's --meth filter fits its reads (EM-seq on converted copies, or the relation).
     for (const bool avx512 : {false, true}) {
-        CAPTURE(avx512);
+        for (const bool mx : {false, true}) {
+            CAPTURE(avx512);
+            CAPTURE(mx);
 #if defined(__aarch64__)
-        CHECK(rescue_prune_cost_ok(dflt, false, false, avx512));
-        CHECK(rescue_prune_cost_ok(dflt, true, true, avx512));    // --meth: EM-seq, or TAPS under the relation
-        CHECK(!rescue_prune_cost_ok(dflt, true, false, avx512));  // --meth=taps on converted copies
-        CHECK(rescue_prune_cost_ok(k25, false, false, avx512));
-        CHECK(rescue_prune_cost_ok(a17, false, false, avx512));   // the scalar filter pays here
-        CHECK(rescue_prune_cost_ok(a2k25, false, false, avx512));
+            CHECK(rescue_prune_cost_ok(dflt, false, false, avx512, mx));
+            CHECK(rescue_prune_cost_ok(dflt, true, true, avx512, mx));    // --meth: EM-seq, or TAPS under the relation
+            CHECK(!rescue_prune_cost_ok(dflt, true, false, avx512, mx));  // --meth=taps on converted copies
+            CHECK(rescue_prune_cost_ok(k25, true, true, avx512, mx));
+            CHECK(rescue_prune_cost_ok(k25, false, false, avx512, mx));
+            CHECK(rescue_prune_cost_ok(a17, false, false, avx512, mx));   // the scalar filter pays here
+            CHECK(rescue_prune_cost_ok(a17, true, true, avx512, mx));
+            CHECK(rescue_prune_cost_ok(a2k25, false, false, avx512, mx));
 #else
-        CHECK(rescue_prune_cost_ok(dflt, false, false, avx512));
-        CHECK(!rescue_prune_cost_ok(dflt, true, true, avx512));   // no --meth pruning on x86, fitting or not
-        CHECK(!rescue_prune_cost_ok(dflt, true, false, avx512));
-        CHECK(rescue_prune_cost_ok(k25, false, false, avx512) == !avx512);
-        CHECK(rescue_prune_cost_ok(rescue_prune_params::defaults(24), false, false, avx512));
-        CHECK(!rescue_prune_cost_ok(a17, false, false, avx512));  // the scalar filter would decide
-        CHECK(rescue_prune_cost_ok(a2, false, false, avx512));    // -A 2 -k 19: the seed length gates
-        CHECK(rescue_prune_cost_ok(a2k25, false, false, avx512) == !avx512);
+            CHECK(rescue_prune_cost_ok(dflt, false, false, avx512, mx));
+            // --meth: where the filter fits and the switch is on, at any seed length and tier
+            CHECK(rescue_prune_cost_ok(dflt, true, true, avx512, mx) == mx);
+            CHECK(!rescue_prune_cost_ok(dflt, true, false, avx512, mx));  // --meth=taps on converted copies
+            CHECK(rescue_prune_cost_ok(k25, true, true, avx512, mx) == mx);
+            CHECK(rescue_prune_cost_ok(a2k25, true, true, avx512, mx) == mx);
+            CHECK(!rescue_prune_cost_ok(a17, true, true, avx512, mx));    // the scalar filter would decide
+            CHECK(rescue_prune_cost_ok(k25, false, false, avx512, mx) == !avx512);
+            CHECK(rescue_prune_cost_ok(rescue_prune_params::defaults(24), false, false, avx512, mx));
+            CHECK(!rescue_prune_cost_ok(a17, false, false, avx512, mx));  // the scalar filter would decide
+            CHECK(rescue_prune_cost_ok(a2, false, false, avx512, mx));    // -A 2 -k 19: the seed length gates
+            CHECK(rescue_prune_cost_ok(a2k25, false, false, avx512, mx) == !avx512);
 #endif
+        }
     }
+}
+
+// BWA3_RESCUE_PRUNE_METH_X86's host default: on (1, converted copies) everywhere except AMD Zen 5
+// with kswv at the AVX-512BW tier, so Zen 5 forced to AVX2 prunes and other AVX-512BW hosts do.
+TEST_CASE("rescue_prune_meth_x86_default: 0 only on Zen 5 at the AVX-512BW tier"
+          * doctest::test_suite("unit/pair")) {
+    CHECK(rescue_prune_meth_x86_default(false, false) == 1);
+    CHECK(rescue_prune_meth_x86_default(false, true) == 1);
+    CHECK(rescue_prune_meth_x86_default(true, false) == 1);
+    CHECK(rescue_prune_meth_x86_default(true, true) == 0);
 }
 
 // The default hit gate (rescue_prune_max_hits_default): like the cost gate, every value gives the
@@ -1094,3 +1228,84 @@ TEST_CASE("rescue band: x86 refuses a gap open plus extend past 127, aarch64 doe
 #endif
     }
 }
+
+// The x86 filter's 512-bit stages default on for the models they were measured on only: Intel
+// Sapphire Rapids (gathered) and AMD Zen 4 (row by row); every other model keeps the 256-bit stages.
+// Pure, so it runs on every build.
+TEST_CASE("bwa3_rescue_prune_wide512_default: the 512-bit stages on the measured models only"
+          * doctest::test_suite("unit/pair")) {
+    CHECK(bwa3_rescue_prune_wide512_default(0, 1, 6, 0x8F) == BWA3_WIDE512_GATHER);    // Sapphire Rapids
+    for (uint32_t m : {0x10u, 0x11u, 0x1Fu, 0x61u, 0x75u, 0xA0u, 0xAFu}) {              // Zen 4
+        CAPTURE(m);
+        CHECK(bwa3_rescue_prune_wide512_default(1, 0, 0x19, m) == BWA3_WIDE512_ROWWISE);
+    }
+    for (uint32_t m : {0x01u, 0x21u, 0x50u, 0xB0u}) {   // Zen 3 (no AVX-512) and unlisted models
+        CAPTURE(m);
+        CHECK(bwa3_rescue_prune_wide512_default(1, 0, 0x19, m) == BWA3_WIDE512_NONE);
+    }
+    for (uint32_t m : {0x02u, 0x11u, 0x44u, 0x60u}) {   // Zen 5: not measured
+        CAPTURE(m);
+        CHECK(bwa3_rescue_prune_wide512_default(1, 0, 0x1A, m) == BWA3_WIDE512_NONE);
+    }
+    // Emerald Rapids, Granite Rapids, Ice Lake, Rocket Lake: not measured.
+    for (uint32_t m : {0xCFu, 0xADu, 0xAEu, 0x6Au, 0x6Cu, 0x7Du, 0x7Eu, 0xA7u}) {
+        CAPTURE(m);
+        CHECK(bwa3_rescue_prune_wide512_default(0, 1, 6, m) == BWA3_WIDE512_NONE);
+    }
+    CHECK(bwa3_rescue_prune_wide512_default(1, 0, 6, 0x8F) == BWA3_WIDE512_NONE);      // vendor matters
+    CHECK(bwa3_rescue_prune_wide512_default(0, 1, 0x19, 0x11) == BWA3_WIDE512_NONE);
+}
+
+#if defined(__AVX2__)
+// The x86 filter's 512-bit stages follow BWAMEM3_FORCE_TIER as the dispatcher applies it (a value it
+// ignores leaves the run at avx512bw, and so the stages on), and by default run on the measured
+// models only (bwa3_rescue_prune_wide512_default): gathered on Sapphire Rapids, row by row on Zen 4,
+// and not at all elsewhere; a set BWA3_RESCUE_PRUNE_WIDE decides on any host.
+TEST_CASE("x86 filter: BWAMEM3_FORCE_TIER as the dispatcher reads it, and the per-model wide mask"
+          * doctest::test_suite("unit/pair")) {
+    using namespace rescue_prune_x86;
+    CHECK_FALSE(x86_force_tier_below_512(NULL));
+    CHECK_FALSE(x86_force_tier_below_512(""));
+    CHECK_FALSE(x86_force_tier_below_512("avx512bw"));
+    CHECK_FALSE(x86_force_tier_below_512("bogus"));   // unknown: the dispatcher ignores it
+    CHECK_FALSE(x86_force_tier_below_512("neon"));    // ignored on x86
+    CHECK_FALSE(x86_force_tier_below_512("AVX2"));    // tier names are case-sensitive
+    for (const char *t : {"avx2", "avx", "sse42", "sse4.2", "sse41", "sse4.1", "scalar"}) {
+        CAPTURE(t);
+        CHECK(x86_force_tier_below_512(t));
+        CHECK(bwamem3_parse_tier_name(t) >= 0);
+    }
+    const int gather = XW_ROWS512 | XW_L1_512 | XW_LAYERS512, rowwise = XW_ROWS512 | XW_L1_512 | XW_STAGE512;
+    CHECK(x86_wide512_default_bits(0, 1, 6, 0x8F) == gather);     // Sapphire Rapids (measured)
+    CHECK(x86_wide512_default_bits(1, 0, 0x19, 0x11) == rowwise); // Zen 4 (measured)
+    CHECK(x86_wide512_default_bits(1, 0, 0x1A, 0x02) == 0);       // Zen 5 (not measured)
+    // Emerald and Granite Rapids, Ice Lake, Rocket Lake and others: not measured.
+    for (unsigned m : {0xCFu, 0xADu, 0xAEu, 0x6Au, 0x6Cu, 0x7Du, 0x7Eu, 0xA7u}) {
+        CAPTURE(m);
+        CHECK(x86_wide512_default_bits(0, 1, 6, m) == 0);
+    }
+    const int base = XW_ROWS256 | XW_KADANE256;
+    CHECK(x86_wide_mode_resolve(true, gather, -1) == (base | gather));    // unset: the default
+    CHECK(x86_wide_mode_resolve(true, 0, -1) == base);                    // an unmeasured model
+    CHECK(x86_wide_mode_resolve(false, gather, -1) == base);              // cannot run 512 bits
+    CHECK(x86_wide_mode_resolve(true, 0, base | gather) == (base | gather));    // forced on, unmeasured
+    CHECK(x86_wide_mode_resolve(true, gather, 0) == 0);                   // forced to 128 bits
+    CHECK(x86_wide_mode_resolve(false, 0, base | rowwise) == base);       // 512-bit bits dropped
+    // 16 (layer 1 row by row) only modifies 2 (layer 1 at 512 bits): alone it is dropped, so stats
+    // and the equivalence harness's expected stages do not report a stage that never runs.
+    CHECK(x86_wide_mode_resolve(true, 0, XW_STAGE512) == 0);
+    CHECK(x86_wide_mode_resolve(true, 0, XW_ROWS512 | XW_STAGE512) == XW_ROWS512);
+    CHECK(x86_wide_mode_resolve(true, 0, XW_L1_512 | XW_STAGE512) == (XW_L1_512 | XW_STAGE512));   // 18
+    // The 512-bit stages run only at the avx512bw tier, which needs BW, VL and DQ
+    // (bwamem3_x86_kernel_tier), plus VBMI and VBMI2 for the stages themselves.
+    CHECK(x86_wide512_flags(true, true, true, true, true, NULL));
+    CHECK_FALSE(x86_wide512_flags(true, true, false, true, true, NULL));   // DQ masked: the avx2 tier
+    CHECK(bwamem3_x86_kernel_tier(1, 1, 0, 1, 1, 1, 1) == BWAMEM3_TIER_AVX2);
+    CHECK_FALSE(x86_wide512_flags(false, true, true, true, true, NULL));
+    CHECK_FALSE(x86_wide512_flags(true, false, true, true, true, NULL));
+    CHECK_FALSE(x86_wide512_flags(true, true, true, false, true, NULL));
+    CHECK_FALSE(x86_wide512_flags(true, true, true, true, false, NULL));
+    CHECK_FALSE(x86_wide512_flags(true, true, true, true, true, "avx2"));
+    CHECK(x86_wide512_flags(true, true, true, true, true, "bogus"));       // ignored by the dispatcher
+}
+#endif

@@ -884,3 +884,29 @@ TEST_CASE("bwa_gen_cigar_band: the band bwa_gen_cigar4 gives a gapped region" * 
         free(o.cigar);
     }
 }
+
+// bwa_diag_score5_in (the --meth seed start score): the vector column sum over a stretch inside
+// longer buffers must equal the scalar mat[r*5 + q] sum for every length and every amount of
+// room before and after the stretch, i.e. through each remainder path (load ending at L, load
+// from the remainder's start, scalar tail). The bytes outside the stretch hold bases 0..4, as
+// the read and the chain window do; the buffers are exactly as long as the room says, so a read
+// past them is a heap overflow under ASan.
+TEST_CASE("bwa_diag_score5_in equals the scalar column sum at every length and room"
+          * doctest::test_suite("unit/gen_cigar")) {
+    std::mt19937 rng(20261122);
+    std::uniform_int_distribution<int> base(0, 4), val(-12, 12);
+    for (int trial = 0; trial < 4000; ++trial) {
+        int8_t mat[25];
+        for (int8_t &m : mat) m = (int8_t) val(rng);
+        const int L = (int) (rng() % 90);
+        const int qb = (int) (rng() % 40), qa = L + (int) (rng() % 40);
+        const int rb = (int) (rng() % 40), ra = L + (int) (rng() % 40);
+        std::vector<uint8_t> q((size_t) (qb + qa)), r((size_t) (rb + ra));
+        for (uint8_t &x : q) x = (uint8_t) base(rng);
+        for (uint8_t &x : r) x = (uint8_t) base(rng);
+        int want = 0;
+        for (int k = 0; k < L; ++k) want += mat[r[(size_t) (rb + k)] * 5 + q[(size_t) (qb + k)]];
+        CAPTURE(L); CAPTURE(qb); CAPTURE(qa); CAPTURE(rb); CAPTURE(ra);
+        CHECK(bwa_diag_score5_in(mat, L, q.data() + qb, r.data() + rb, qb, qa, rb, ra) == want);
+    }
+}

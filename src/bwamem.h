@@ -740,6 +740,14 @@ typedef struct
     rescue_narrow_t *rescue_narrow[MAX_THREADS];
     int64_t  rescue_narrow_cap[MAX_THREADS];
 
+    // Per-tid, per --meth strand group (bit 1 OT, bit 0 OB): whether mem_matesw_batch_pre
+    // enqueued any window narrower than its full window in the current batch (an exact-pruning
+    // hull or --rescue-kmer). Cleared when _pre starts a batch (pcnt == 0); mem_sam_pe_batch
+    // reads it to skip the x86 --meth length sort of a group with nothing narrowed (set on x86
+    // only, at most twice a batch, since the per-tid bytes share cache lines). Any value is
+    // safe: it only picks the order a group is scored in.
+    uint8_t  rescue_meth_narrowed[MAX_THREADS];
+
     // Per-tid rescue skip sets (the orientations an anchor needs no rescue SW for; unrelated to
     // the --rescue-skip option), indexed by anchor (gcnt / 4): mem_matesw_batch_pre records each
     // anchor's 4-bit set (scanned, or probed from a sorted copy of the mate list) and the rescue
