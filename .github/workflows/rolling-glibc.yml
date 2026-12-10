@@ -8,7 +8,7 @@ name: rolling-glibc
 # within weeks, so building and running bwa-mem3 there each week surfaces the
 # next such break before a distro does.
 #
-# Not run on push or on ordinary pull requests: a failure here usually means the
+# Not run on push or on pull requests: a failure here usually means the
 # rolling image moved, not that the change under review broke something, and it
 # must not block a merge. A scheduled or manual failure opens (or comments on)
 # the "rolling-glibc canary failed" issue. Run it by hand (workflow_dispatch) to
@@ -18,11 +18,6 @@ on:
     # Mondays 06:17 UTC, off the top of the hour when scheduled runs pile up.
     - cron: "17 6 * * 1"
   workflow_dispatch:
-  # TEMPORARY: remove before merge. Runs the canary once on the PR that adds
-  # this file, since neither trigger above can run before it is on main.
-  pull_request:
-    paths:
-      - .github/workflows/rolling-glibc.yml
 
 # actions/checkout is the only consumer of the token in the build job; the
 # report job widens it to issues: write for itself only.
@@ -87,8 +82,7 @@ jobs:
   report-failure:
     name: open or update the canary issue
     needs: arch-latest
-    # Not on the (temporary) pull_request trigger: a PR run reports on the PR.
-    if: failure() && github.event_name != 'pull_request'
+    if: failure()
     runs-on: ubuntu-latest
     permissions:
       issues: write
