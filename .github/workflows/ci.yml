@@ -64,7 +64,7 @@ env:
   # inline in the step so warm-caches compiles the identical configuration for
   # the compiler cache; test/regression/debug_macro_flag_lint.sh keeps this one
   # list and the macros in src/ in step.
-  DEBUG_MACRO_EXTRA_CXXFLAGS: "-DBWA_MEM3_DEBUG_CHN_FLT_XCHECK -DBWA_MEM3_DEBUG_RID_CHECK -DBWA_MEM3_DEBUG_UNGAPPED_XCHECK -DBSW8_ASSERT_ENVELOPE -DBWA_MEM3_DEBUG_POISON -DBWAMEM3_UGP_PROFILE=1 -DBWA_MEM3_DEBUG_RESCUE_STATS -DBWA_MEM3_DEBUG_SRTGG_TINY -DBWA_MEM3_DEBUG_P3_XCHECK -DBWA_MEM3_DEBUG_RESCUE_SKIP_XCHECK -DBWA_MEM3_DEBUG_RIGHT_H0_XCHECK -DBWA_MEM3_DEBUG_CP_CGT_RUNTIME -DBWA_MEM3_DEBUG_S1_EXIT_STATS"
+  DEBUG_MACRO_EXTRA_CXXFLAGS: "-DBWA_MEM3_DEBUG_CHN_FLT_XCHECK -DBWA_MEM3_DEBUG_RID_CHECK -DBWA_MEM3_DEBUG_UNGAPPED_XCHECK -DBSW8_ASSERT_ENVELOPE -DBWA_MEM3_DEBUG_POISON -DBWAMEM3_UGP_PROFILE=1 -DBWA_MEM3_DEBUG_RESCUE_STATS -DBWA_MEM3_DEBUG_SRTGG_TINY -DBWA_MEM3_DEBUG_P3_XCHECK -DBWA_MEM3_DEBUG_RESCUE_SKIP_XCHECK -DBWA_MEM3_DEBUG_RIGHT_H0_XCHECK -DBWA_MEM3_DEBUG_ANCHOR_CHECK -DBWA_MEM3_DEBUG_CP_CGT_RUNTIME -DBWA_MEM3_DEBUG_S1_EXIT_STATS"
 
 jobs:
   # Source-only lint; no toolchain, no build. Kept as its own job so the
@@ -2309,6 +2309,24 @@ jobs:
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
           bash test/regression/input_fail_fast.sh
 
+      - name: BAM write and sync failures fail the run (injected faults)
+        # Only compressed BAM output is synced. A write or sync error must still
+        # exit non-zero with an error naming it, from the multithreaded writer
+        # and from the single-threaded writer's periodic sync (--bam-threads 0
+        # at a compressing level, on output past the 32 MiB sync interval, so
+        # the sync that fails is the mid-run one, not close's). SAM, --meth and
+        # BAM output to a full disk must fail. Plain SAM output must get its
+        # BWA_MEM3_OUT_BUFFER-sized buffer. FAULT_INJECTION_REQUIRED=1 turns
+        # every SKIP: into a failure: the runner has /dev/full, and the tmpfs
+        # for the real-ENOSPC legs is mounted with its passwordless sudo where
+        # unprivileged user namespaces are refused.
+        env:
+          FAULT_INJECTION_REQUIRED: "1"
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+          bash test/regression/bam_writer_fault_injection.sh
+
       - name: First-slice input errors and warnings are reported as before the read-ahead
         # mem reads the first slice of a local or stdin input on a helper
         # thread while the index loads. Its reader warnings and a malformed
@@ -2881,6 +2899,15 @@ jobs:
           (cd test && ./bwtseed_lockstep_parity_test "$s1_ref")
           rm -f test/smem_lockstep_parity_test test/smem_lockstep_parity_test.o \
             test/bwtseed_lockstep_parity_test test/bwtseed_lockstep_parity_test.o
+          # BWA_MEM3_DEBUG_ANCHOR_CHECK turns on mem_reg2sam_anchored's own check
+          # of its anchor. Build the unit tests against this libbwa.a with the
+          # same flags and run the anchored-record cases, so the death test that
+          # a mismatched anchor is fatal fails through that check (other builds
+          # stand in for it in the test). Cleaned afterwards, as above.
+          CXXFLAGS="-std=c++11 -O2 -fopenmp -mavx2 $DEBUG_MACRO_EXTRA_CXXFLAGS" \
+            make -C test -j"$(nproc)" CXX=clang++-19 unit
+          ./test/bwa_mem3_tests_unit -tc='reg2sam_anchored*'
+          make -C test clean
 
       - name: SIMD floor enforcement (TESTING_BUILD, injected below-floor tier)
         # What happens when the binary lands on a host older than the floor it
@@ -3237,6 +3264,29 @@ jobs:
             bash test/regression/input_error_reporting.sh
           done
 
+      - name: Run the mem input/output CLI checks with coverage
+        # The SAM output buffer (BWA_MEM3_OUT_BUFFER, its accepted range and the
+        # warning for any other value) and the -o and stdout writers run only
+        # inside `bwa-mem3 mem`. This regression drives them with the
+        # instrumented binary on the committed synthetic reference. Without
+        # samtools its --bam decode check reports SKIP:; the matrix rows run it.
+        run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/mem_io_cli.sh
+
+      - name: Run output write and sync failures with coverage
+        # The SAM, --meth and --bam writers' write, open and close error paths
+        # and the BAM pool default run only inside `bwa-mem3 mem` on a failing
+        # output (/dev/full, a capped tmpfs, injected sync errors). The matrix
+        # rows run this script with FAULT_INJECTION_REQUIRED=1; here it runs on
+        # the instrumented binary for its counters, without the RLIMIT_FSIZE
+        # leg (FAULT_INJECTION_FSIZE=0), whose 64 KiB cap would also truncate
+        # the .gcda files the binary writes at exit.
+        env:
+          FAULT_INJECTION_FSIZE: "0"
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+          bash test/regression/bam_writer_fault_injection.sh
+
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a
         # single Cobertura XML that Codecov can consume directly. Report
@@ -3244,9 +3294,15 @@ jobs:
         # `--filter` is a regular expression matched against paths relative
         # to `--root` and is NOT implicitly anchored, so `^` also excludes
         # vendored subpaths such as ext/htslib/src/.
+        # The instrumented aligner runs at -t 4 in several steps above, and gcov's
+        # counters are not atomic, so two threads in the same inline function can
+        # leave a branch count gcov derives as negative (gcc bug 68080); gcovr then
+        # stops. negative_hits.warn_once_per_file counts such a branch as not
+        # taken and warns once per file, instead of failing the collection.
         run: |
           gcovr --root . \
                 --filter '^src/' \
+                --gcov-ignore-parse-errors=negative_hits.warn_once_per_file \
                 --print-summary \
                 --xml coverage.xml
 

@@ -2717,7 +2717,7 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
         // write SAM
         for (i = 0; i < 2; ++i) {
             h[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, &a[i].a[z[i]],
-                               s[i].meth_orig_seq, 1, NULL, NULL, NULL, q_se[i]);
+                               s[i].meth_orig_seq, 1, q_se[i]);
             uint8_t matched = 0;
             const int unc = (int)h[i].mapq;
             if (blind) { // --meth-mapq conversion-blind
@@ -2729,7 +2729,8 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
             if (blind && blind->on && blind->placement_matching)
                 mem_meth_project_record_emission(h[i].flag, unc, matched != 0);
             h[i].XA = XA[i]? XA[i][z[i]] : 0;
-            h[i].HN = HN[i]? HN[i][z[i]] : -1;
+            // -a builds no XA and no counts (HN absent); otherwise a NULL array is all zeros
+            h[i].HN = (opt->flag & MEM_F_ALL) ? -1 : mem_gen_alt_hn(HN[i], z[i]);
             aa[i][n_aa[i]++] = h[i];
             if (alt[i] >= 0) { // the read has an emitted ALT hit
                 mem_alnreg_t *p = &a[i].a[alt[i]];
@@ -2742,7 +2743,7 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
                 }
                 g[i].flag |= 0x800 | 0x40<<i | extra_flag;
                 g[i].XA = XA[i]? XA[i][alt[i]] : 0;
-                g[i].HN = HN[i]? HN[i][alt[i]] : -1;
+                g[i].HN = (opt->flag & MEM_F_ALL) ? -1 : mem_gen_alt_hn(HN[i], alt[i]);
                 if (opt->supp_rep_hard_cap > 0 && p->chain_n_hits >= opt->supp_rep_hard_cap)
                     g[i].mapq = 0, g[i].yq1 = 0, alt_unc = 0; // fg-labs: force repetitive-supp MAPQ to 0 (with or without the cap)
                 if (blind && blind->on && blind->placement_matching)
@@ -2758,11 +2759,11 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
              * s->bams, leaving str untouched. Skip the str.s dance. Note this
              * is NOT opt->bam_mode — --meth without --bam still builds bam1_t
              * and would hit the `assert(str.s != 0)` below. */
-            s[0].sam = NULL;
+            s[0].sam = NULL; s[0].l_sam = 0;
             str.l = 0;
             for (i = 0; i < n_aa[1]; ++i)
                 mem_aln2sam(opt, bns, &str, &s[1], n_aa[1], aa[1], i, &h[0]);
-            s[1].sam = NULL;
+            s[1].sam = NULL; s[1].l_sam = 0;
             free(str.s); str.s = NULL; str.m = 0;
         } else {
             /* Hand each mate's kstring buffer straight to s[i].sam (the
@@ -2770,11 +2771,13 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
              * 1's text and reusing the buffer for mate 2: same bytes, no copy. */
             assert(str.s != 0);
             s[0].sam = str.s;
+            s[0].l_sam = bseq_sam_len(str.l);
             str.l = str.m = 0; str.s = 0;
             for (i = 0; i < n_aa[1]; ++i)
                 mem_aln2sam(opt, bns, &str, &s[1], n_aa[1], aa[1], i, &h[0]);
             assert(str.s != 0);
             s[1].sam = str.s;
+            s[1].l_sam = bseq_sam_len(str.l);
         }
         if (strcmp(s[0].name, s[1].name) != 0) err_fatal(__func__, "paired reads have different names: \"%s\", \"%s\"\n", s[0].name, s[1].name);
         // free
@@ -2961,6 +2964,7 @@ static void mem_pe_discard_records(bseq1_t *s)
 {
     free(s->sam);
     s->sam = NULL;
+    s->l_sam = 0;
     for (int j = 0; j < s->n_bams; ++j) bam_writer_free((struct bam1_t *) s->bams[j]);
     s->n_bams = 0;
 }

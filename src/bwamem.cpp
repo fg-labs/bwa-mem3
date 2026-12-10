@@ -6700,8 +6700,10 @@ void mem_reorder_primary5(int T, mem_alnreg_v *a)
  * Every field mem_reg2aln copies or derives from the region alone must match,
  * and the position must fall inside the region's reference span (mem_reg2aln
  * moves it past a leading deletion, which stays inside that span). Only the
- * CIGAR, NM and MD, which need the alignment itself, go unchecked. */
-static int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
+ * CIGAR, NM and MD, which need the alignment itself, go unchecked.
+ * mem_reg2sam_anchored calls it only under BWA_MEM3_DEBUG_ANCHOR_CHECK; it is
+ * built in every configuration so the unit tests can check it directly. */
+int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
                                     const mem_aln_t *anchor, const mem_alnreg_t *p)
 {
     int is_rev;
@@ -6757,7 +6759,7 @@ void mem_aln_oa_string(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t 
      * 10 digits and its letter), or '*', plus the NUL and one more byte, since
      * an append grows when the result would exactly fill the buffer. The appends
      * below then never grow. */
-    const size_t name_len = strlen(bns->anns[o.rid].name);
+    const size_t name_len = bns_name_len(bns, o.rid);
     const size_t need = out->l + name_len + 6 + 20 + 1 + 11 + 11 + (size_t) o.n_cigar * 11 + 1 + 2;
     if (need > out->m) {
         char *grown = (char *) realloc(out->s, need);
@@ -6824,8 +6826,9 @@ void mem_reg2sam(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
  * emitted (anchor NULL or anchor_k < 0: none). mem_reg2aln is deterministic,
  * so the output is unchanged. The record borrows the anchor's CIGAR buffer rather than copying
  * it: the caller still owns `anchor` (and may keep reading it), so that entry
- * is not freed here. An anchor that fails mem_aln_is_conversion_of is a fatal
- * error (err_fatal) rather than emitting another region's alignment. */
+ * is not freed here. Under BWA_MEM3_DEBUG_ANCHOR_CHECK an anchor that fails
+ * mem_aln_is_conversion_of is a fatal error (err_fatal) rather than emitting
+ * another region's alignment. */
 void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                           bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
                           int anchor_k, const mem_aln_t *anchor,
@@ -6852,6 +6855,12 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
         q = kv_pushp(mem_aln_t, aa);
 
         if (anchor && k == anchor_k) {
+#ifdef BWA_MEM3_DEBUG_ANCHOR_CHECK
+            /* Every caller passes the conversion of a->a[anchor_k] it has just made
+             * (mem_pe_emit's no-pair block), so this holds by construction. The check
+             * recomputes the region's depos and MAPQ for every anchored record, so it
+             * is opt-in, like the other BWA_MEM3_DEBUG_* cross-checks; CI's debug-macro
+             * build keeps it running over the test suite. */
             /* Quiet: a pending csub read here is not one the emit makes (the anchor's own
              * conversion already noted it), so it must not add to the lazy redo set. */
             g_mem_csub_quiet++;
@@ -6862,6 +6871,7 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
                           "the conversion of region %d (rid %d, rb %ld, re %ld, score %d) of read \"%s\"",
                           anchor->rid, (long)anchor->pos, anchor->is_rev ? "reverse" : "forward",
                           anchor->score, k, p->rid, (long)p->rb, (long)p->re, p->score, s->name);
+#endif
             *q = *anchor;
             borrowed = aa.n - 1;
         } else {
@@ -6876,7 +6886,8 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
         int unc = (int)q->mapq;
         if (mapq_cap && p->secondary < 0 && (int)q->mapq > mapq_cap[k]) q->mapq = (uint32_t)mapq_cap[k];
         q->XA = XA? XA[k] : 0;
-        q->HN = HN? HN[k] : -1;
+        // -a builds no XA and no counts (HN absent); otherwise a NULL array is all zeros
+        q->HN = (opt->flag & MEM_F_ALL) ? -1 : mem_gen_alt_hn(HN, k);
         q->flag |= extra_flag; // flag secondary
         if (p->secondary >= 0) q->sub = -1; // don't output sub-optimal score
         if (l && p->secondary < 0) // if supplementary
@@ -6927,6 +6938,7 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
         free(aa.a);
     }
     s->sam = str.s;
+    s->l_sam = bseq_sam_len(str.l);
     if (XA) {
         for (k = 0; k < a->n; ++k) free(XA[k]);
         free(XA);
@@ -7016,16 +7028,16 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
         md_len = strlen((const char*)(p->cigar + p->n_cigar));
     /* RNAME/RNEXT contig names can be very long (T2T-style assemblies).
      * Mate CIGAR (MC:Z) under V17 is also written via add_cigar(). */
-    size_t rname_len = (p->rid >= 0) ? strlen(bns->anns[p->rid].name) : 1;
+    size_t rname_len = (p->rid >= 0) ? bns_name_len(bns, p->rid) : 1;
     size_t rnext_len = (m && m->rid >= 0 && m->rid != p->rid)
-                       ? strlen(bns->anns[m->rid].name) : 1;
+                       ? bns_name_len(bns, m->rid) : 1;
     {
         size_t comm_len = s->comment ? strlen(s->comment) : 0;
         size_t anno_len = ((opt->flag & MEM_F_REF_HDR) && p->rid >= 0
                            && bns->anns[p->rid].anno && bns->anns[p->rid].anno[0])
                           ? strlen(bns->anns[p->rid].anno) : 0;
         size_t xl_len = p->alt_source_rid_plus1 > 0 && !(p->flag & 4)
-                      ? strlen(bns->anns[p->alt_source_rid_plus1 - 1].name) + 6 : 0;
+                      ? bns_name_len(bns, p->alt_source_rid_plus1 - 1) + 6 : 0;
         size_t oa_len = p->OA ? strlen(p->OA) + 6 : 0;
         size_t xa_len   = p->XA ? strlen(p->XA) : 0;
         size_t rg_len   = bwa_rg_id[0] ? strlen(bwa_rg_id) : 0;
@@ -7037,7 +7049,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
         size_t sa_need = 16;
         for (int j = 0; j < n; ++j) {
             if (j == which || (list[j].flag&0x100)) continue;
-            sa_need += strlen(bns->anns[list[j].rid].name) + 32 + list[j].n_cigar * 16;
+            sa_need += bns_name_len(bns, list[j].rid) + 32 + list[j].n_cigar * 16;
         }
         size_t need = (size_t)l_name
                     + (size_t)s->l_seq * 2     /* SEQ + QUAL */
@@ -7147,7 +7159,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
                 const mem_aln_t *r = &list[i];
                 int k;
                 if (i == which || (r->flag&0x100)) continue;
-                kputs_u(bns->anns[r->rid].name, str); kputc_u(',', str);
+                kputsn_u(bns->anns[r->rid].name, (int)bns_name_len(bns, r->rid), str); kputc_u(',', str);
                 kputl_u(r->pos+1, str); kputc_u(',', str);
                 kputc_u("+-"[r->is_rev], str); kputc_u(',', str);
                 for (k = 0; k < r->n_cigar; ++k) {
@@ -7172,7 +7184,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
     /* -u adds each hit's score and MAPQ to the list and, as in bwa, names it XB. */
     if (p->alt_source_rid_plus1 > 0 && !(p->flag & 4)) {
         kputsn_u("\tXL:Z:", 6, str);
-        kputs_u(bns->anns[p->alt_source_rid_plus1 - 1].name, str);
+        kputsn_u(bns->anns[p->alt_source_rid_plus1 - 1].name, (int)bns_name_len(bns, p->alt_source_rid_plus1 - 1), str);
     }
     if (p->OA) { kputsn_u("\tOA:Z:", 6, str); kputs_u(p->OA, str); }
     if (p->XA) { kputsn_u((opt->flag & MEM_F_XB)? "\tXB:Z:" : "\tXA:Z:", 6, str); kputs_u(p->XA, str); }
@@ -7411,19 +7423,16 @@ static void mem_reg2aln_global(const mem_opt_t *opt, const bntseq_t *bns, const 
     /* query is the reused thread-local nt4 scratch -- no free here. */
 }
 
-mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query, const char *query_, const mem_alnreg_t *ar, const char *meth_orig_query, int want_md, const mem_cigar_core_t *reuse, std::vector<uint32_t> *made, int *made_NM, int mapq_override)
+mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query, const char *query_, const mem_alnreg_t *ar, const char *meth_orig_query, int want_md, int mapq_override)
 {
     mem_aln_t a;
     int qb, qe, NM, is_rev, l_MD;
     int64_t pos, rb, re;
 
-    xassert(!(reuse || made) || !want_md, "mem_reg2aln: reuse/made need want_md 0");
     /* --md: a caller's want_md 1 asks for the record's MD, whose form opt->md_mode
      * picks (mem_md_mode is numbered as want_md): none builds none, and the
      * writers, which test the same opt->md_mode, then emit no MD:Z. */
     if (want_md) want_md = opt->md_mode;
-    xassert(!made == !made_NM, "mem_reg2aln: made and made_NM go together");
-    xassert(!(reuse && made), "mem_reg2aln: reuse and made are exclusive");
     memset(&a, 0, sizeof(mem_aln_t));
     a.HN = -1; // sentinel: HN not computed unless caller fills from mem_gen_alt out_hn
     a.meth_hypothesis = -1; // non-meth default; overwritten below from ar
@@ -7437,19 +7446,15 @@ mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *
     a.mapq = mapq_override >= 0 ? mapq_override
         : (ar->secondary < 0 ? mem_approx_mapq_se(opt, ar) : 0);
     if (ar->secondary >= 0) a.flag |= 0x100; // secondary alignment
-    if (reuse) { // the caller's earlier result for an equal mem_core_key
-        a.n_cigar = reuse->n_cigar; NM = reuse->NM;
-        a.cigar = (uint32_t*) malloc(4 * (a.n_cigar > 0 ? a.n_cigar : 1));
-        xassert(a.cigar != NULL, "out of memory: a.cigar");
-        memcpy(a.cigar, reuse->cigar, 4 * a.n_cigar);
-    } else {
-        mem_reg2aln_global(opt, bns, pac, l_query, query_, ar, meth_orig_query, want_md, &a, &NM);
-        if (made) made->insert(made->end(), a.cigar, a.cigar + a.n_cigar), *made_NM = NM;
-    }
+    mem_reg2aln_global(opt, bns, pac, l_query, query_, ar, meth_orig_query, want_md, &a, &NM);
     l_MD = want_md? strlen((char*)(a.cigar + a.n_cigar)) + 1 : 0; // no MD: the moves below carry only the CIGAR
     a.NM = NM;
     pos = bns_depos(bns, rb < bns->l_pac? rb : re - 1, &is_rev);
     a.is_rev = is_rev;
+    /* mem_reg2xa_append repeats the squeeze and the clips below on the XA entries'
+     * ops, without building a mem_aln_t: a change to either must be made there too
+     * (test_xa_regen_reuse.cpp compares the two). They are not shared through a
+     * helper because every form tried changed this function's code. */
     if (a.n_cigar > 0) { // squeeze out leading or trailing deletions
         if ((a.cigar[0]&0xf) == 2) {
             pos += a.cigar[0]>>4;
@@ -7497,6 +7502,68 @@ mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *
     a.is_alt = ar->is_alt; a.alt_sc = ar->alt_sc;
     if (opt->alt_lift && ar->alt_bw) a.alt_source_rid_plus1 = ar->alt_source_rid + 1;
     return a;
+}
+
+int mem_reg2aln_core(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query,
+                     const char *query, const mem_alnreg_t *ar, const char *meth_orig_query,
+                     std::vector<uint32_t> *ops)
+{
+    mem_aln_t a;
+    int NM;
+    a.cigar = 0; a.n_cigar = 0;
+    mem_reg2aln_global(opt, bns, pac, l_query, query, ar, meth_orig_query, /*want_md=*/0, &a, &NM);
+    ops->insert(ops->end(), a.cigar, a.cigar + a.n_cigar);
+    free(a.cigar);
+    return NM;
+}
+
+void mem_reg2xa_append(const mem_opt_t *opt, const bntseq_t *bns, int l_query, const mem_alnreg_t *ar,
+                       const uint32_t *ops, int n_ops, int NM, kstring_t *xs)
+{
+    /* mem_reg2aln's steps after the global alignment, on the ops in place: the
+     * end-deletion squeeze (a leading D moves the position), the 5'/3' soft clips
+     * in output order, and the position on the contig. A copy of mem_reg2aln's:
+     * keep the two in step. */
+    int is_rev, k;
+    int64_t pos = bns_depos(bns, ar->rb < bns->l_pac ? ar->rb : ar->re - 1, &is_rev);
+    if (n_ops > 0) {
+        if ((ops[0] & 0xf) == 2) pos += ops[0] >> 4, ++ops, --n_ops;
+        else if ((ops[n_ops - 1] & 0xf) == 2) --n_ops;
+    }
+    int clip5 = 0, clip3 = 0;
+    if (ar->qb != 0 || ar->qe != l_query) {
+        clip5 = is_rev ? l_query - ar->qe : ar->qb;
+        clip3 = is_rev ? ar->qb : l_query - ar->qe;
+    }
+    const int rid = ar->rid;
+    pos -= bns->anns[rid].offset;
+    /* Reserve the entry's worst case once (the name; ",", strand, a signed
+     * 20-digit POS and ","; then per op, clips included, 10 digits and a letter;
+     * ",", an 11-char NM; under -u two more ",<11 chars>"; ";" and the NUL), then
+     * write without bound checks. */
+    const size_t name_len = bns_name_len(bns, rid);
+    ks_resize(xs, xs->l + name_len + 24 + (size_t)(n_ops + 2) * 11 + 12 + 24 + 2);
+    xassert(xs->s != NULL, "out of memory: XA tag"); /* ks_resize does not report a failed realloc */
+    kputsn_u(bns->anns[rid].name, (int)name_len, xs);
+    kputc_u(',', xs); kputc_u("+-"[is_rev], xs); kputl_u(pos + 1, xs);
+    kputc_u(',', xs);
+    if (clip5) { kputw_u(clip5, xs); kputc_u('S', xs); }
+    for (k = 0; k < n_ops; ++k) {
+        kputw_u(ops[k] >> 4, xs);
+        kputc_u("MIDSHN"[ops[k] & 0xf], xs);
+    }
+    if (clip3) { kputw_u(clip3, xs); kputc_u('S', xs); }
+    kputc_u(',', xs); kputw_u(NM & 0x3fffff, xs); /* as mem_aln_t's 22-bit NM field held it */
+    if (opt->flag & MEM_F_XB) {
+        /* mem_reg2aln's MAPQ, and its read of the region's csub for `sub`: under -u a
+         * pending csub read here is noted, as it was through mem_reg2aln. */
+        const int mapq = ar->secondary < 0 ? mem_approx_mapq_se(opt, ar) : 0;
+        (void)mem_csub(ar);
+        kputc_u(',', xs); kputw_u(ar->score, xs);
+        kputc_u(',', xs); kputw_u(mapq, xs);
+    }
+    kputc_u(';', xs);
+    xs->s[xs->l] = 0;
 }
 
 /*****************************

@@ -226,4 +226,51 @@ if ! cmp -s text-hdr.sam bam-hdr.sam; then
     exit 1
 fi
 
-echo "PASS: --meth defaults to SAM text; --meth --bam emits identical records as BGZF (SE $sam_records, PE $pe_records)"
+# The SAM text output buffer (BWA_MEM3_OUT_BUFFER, 1 MiB by default, also under --meth) changes
+# only how the bytes are cut into writes: the whole file, header included, must be the same at
+# the C library's size (0), at the smallest and largest sizes (each accepted with no warning),
+# through -o (beyond @PG), and with a malformed value, which must also be reported. The PE run
+# writes the most records, so it crosses buffer boundaries.
+for v in 0 4096 268435456; do
+    BWA_MEM3_OUT_BUFFER="$v" "$BWA_MEM3" mem --meth "$ref" pe1.fq pe2.fq > "meth-pe-obuf$v.sam" 2> "obuf$v.err" \
+        || {
+            echo "FAIL: mem --meth PE under BWA_MEM3_OUT_BUFFER=$v exited non-zero" >&2
+            exit 1
+        }
+    cmp -s meth-pe.sam "meth-pe-obuf$v.sam" \
+        || {
+            echo "FAIL: --meth SAM differs under BWA_MEM3_OUT_BUFFER=$v" >&2
+            exit 1
+        }
+    if grep -q "WARNING: BWA_MEM3_OUT_BUFFER" "obuf$v.err"; then
+        echo "FAIL: --meth reports the valid BWA_MEM3_OUT_BUFFER=$v" >&2
+        exit 1
+    fi
+done
+"$BWA_MEM3" mem --meth -o meth-pe-o.sam "$ref" pe1.fq pe2.fq 2> /dev/null \
+    || {
+        echo "FAIL: mem --meth -o exited non-zero" >&2
+        exit 1
+    }
+# -o is recorded in the @PG CL: field, so that one line is left out of this compare.
+cmp -s <(grep -v '^@PG' meth-pe.sam) <(grep -v '^@PG' meth-pe-o.sam) \
+    || {
+        echo "FAIL: --meth -o SAM differs from the stdout SAM (beyond @PG)" >&2
+        exit 1
+    }
+BWA_MEM3_OUT_BUFFER=abc "$BWA_MEM3" mem --meth "$ref" pe1.fq pe2.fq > meth-pe-obufbad.sam 2> obufbad.err \
+    || {
+        echo "FAIL: mem --meth PE under BWA_MEM3_OUT_BUFFER=abc exited non-zero" >&2
+        exit 1
+    }
+cmp -s meth-pe.sam meth-pe-obufbad.sam || {
+    echo "FAIL: --meth SAM differs under BWA_MEM3_OUT_BUFFER=abc" >&2
+    exit 1
+}
+grep -q "WARNING: BWA_MEM3_OUT_BUFFER='abc' is not 0 or a byte count" obufbad.err \
+    || {
+        echo "FAIL: --meth does not report a malformed BWA_MEM3_OUT_BUFFER" >&2
+        exit 1
+    }
+
+echo "PASS: --meth defaults to SAM text; --meth --bam emits identical records as BGZF (SE $sam_records, PE $pe_records); the SAM output buffer size leaves the file unchanged"

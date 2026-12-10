@@ -9,7 +9,9 @@
 # is pinned here rather than left to manual checking.
 #
 # Also checks: the threaded output is deterministic (same compressed bytes across
-# runs), and the --bam-threads parser rejects malformed / out-of-range values.
+# runs), the --bam-threads parser rejects malformed / out-of-range values, and
+# the default pool reaches the writer at its documented size (`-v 4` reports
+# it: 4 at --bam=6 -t 1, 2 at --bam=1 -t 1), since the records cannot show it.
 #
 # Uses the chr22 holodeck fixture (multi-block BAM — a single BGZF block would
 # not exercise the ordered-tpool block-ordering path).
@@ -85,6 +87,36 @@ threaded_n=$(samtools view -c threaded_a.bam)
 if [ "$serial_md5" != "$threaded_md5" ] || [ "$serial_n" != "$threaded_n" ]; then
     echo "FAIL: --bam-threads=4 records differ from serial" \
         "(serial $serial_n/$serial_md5 vs threaded $threaded_n/$threaded_md5)" >&2
+    exit 1
+fi
+
+# expect_pool <stderr file> <label> <threads> <level> <-t>: the run's `-v 4` line
+# reports the default pool bam_threads_resolve gives (the records are the same
+# for every pool size, so only this shows the default reached the writer), and
+# that the pool was applied: a failed hts_set_threads falls back to serial
+# compression with the same records, as run() rejects for an explicit pool.
+expect_pool() {
+    local want="[0000] bam_threads: $3 (--bam=$4, -t $5, default)"
+    if ! grep -qF "$want" "$1"; then
+        echo "FAIL: $2: expected '$want' on stderr, got: $(grep -F '[0000] bam_threads:' "$1" || echo none)" >&2
+        exit 1
+    fi
+    if grep -qF "could not be applied" "$1"; then
+        echo "FAIL: $2: the default --bam-threads pool fell back to serial compression" >&2
+        exit 1
+    fi
+}
+
+# 1b. The default pool (no --bam-threads; sized from the level and -t, so 4
+#     threads at --bam=6 -t 1, the default -t) decodes to the same records too.
+"$BWA_MEM3" mem -v 4 --bam=6 "$CHR22_FA" reads.r1.fastq.gz reads.r2.fastq.gz \
+    > auto.bam 2> auto.err
+expect_pool auto.err "--bam=6, default pool" 4 6 1
+samtools quickcheck auto.bam
+auto_md5=$(samtools view auto.bam | md5sum | cut -d' ' -f1)
+if [ "$serial_md5" != "$auto_md5" ]; then
+    echo "FAIL: default --bam-threads records differ from serial" \
+        "($serial_md5 vs $auto_md5)" >&2
     exit 1
 fi
 
@@ -171,6 +203,22 @@ if ! cmp -s "$METH_DIR/meth_threaded_a.bam" "$METH_DIR/meth_threaded_b.bam"; the
     echo "FAIL: two --meth --bam-threads=4 runs produced different compressed BAM (ordering race)" >&2
     exit 1
 fi
+
+# 4c. The --meth default pool (no --bam-threads: 4 threads at --bam=6 -t 1)
+#     reaches the --meth writer and decodes to the serial records; at --bam=1
+#     -t 1 the default is 2.
+"$BWA_MEM3" mem -v 4 --meth --meth-scoring genomic -t 1 --bam=6 \
+    "$METH_DIR/ref.fa" "$METH_DIR/r1.fq" "$METH_DIR/r2.fq" > "$METH_DIR/meth_auto.bam" 2> "$METH_DIR/meth_auto.err"
+expect_pool "$METH_DIR/meth_auto.err" "--meth --bam=6, default pool" 4 6 1
+samtools quickcheck "$METH_DIR/meth_auto.bam"
+meth_auto_md5=$(samtools view "$METH_DIR/meth_auto.bam" | md5sum | cut -d' ' -f1)
+if [ "$meth_serial_md5" != "$meth_auto_md5" ]; then
+    echo "FAIL: --meth default --bam-threads records differ from serial ($meth_serial_md5 vs $meth_auto_md5)" >&2
+    exit 1
+fi
+"$BWA_MEM3" mem -v 4 --meth --meth-scoring genomic -t 1 --bam=1 \
+    "$METH_DIR/ref.fa" "$METH_DIR/r1.fq" "$METH_DIR/r2.fq" > "$METH_DIR/meth_auto1.bam" 2> "$METH_DIR/meth_auto1.err"
+expect_pool "$METH_DIR/meth_auto1.err" "--meth --bam=1, default pool" 2 1 1
 
 echo "PASS: --bam-threads byte-identical to serial (standard $serial_n records," \
     "--meth $meth_serial_n records), deterministic, and range-validated"

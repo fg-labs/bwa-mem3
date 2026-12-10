@@ -281,7 +281,7 @@ typedef struct mem_opt_t {
                             // picks the container, on every mode alike.
     int    bam_level;       // 0..9, BGZF deflate level (0 = uncompressed)
     int    bam_threads;     // BGZF deflate threads for --bam output (--bam-threads).
-                            // -1 = unset -> auto (n_threads/8 when bam_level>0);
+                            // -1 = unset -> auto (bam_threads_resolve, by level and -t);
                             // 0 = serial on the writer thread; N = that many.
     int    meth_mode;       // 1 = bisulfite mode (--meth)
     int    meth_scoring;    // bisulfite matrix mode (--meth-scoring):
@@ -1017,12 +1017,22 @@ void mem_reg2sam(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                  bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
                  const mem_alnreg_t *oa = NULL, int64_t id = -1,
                  const mem_alnreg_v *alt_src = NULL);
+/* Whether `anchor` can be mem_reg2aln's unmodified conversion of region `p`
+ * (the anchored-record check; see bwamem.cpp). Exported for the unit tests: the
+ * aligner calls it only under BWA_MEM3_DEBUG_ANCHOR_CHECK. */
+int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
+                             const mem_aln_t *anchor, const mem_alnreg_t *p);
 /* mem_reg2sam that reuses `anchor`, the caller's unmodified mem_reg2aln of
  * a->a[anchor_k], instead of converting that region again (anchor NULL or
  * anchor_k < 0: none). The caller keeps ownership of `anchor`, whose CIGAR
- * buffer must stay valid for the call. If region anchor_k is emitted, an anchor
- * whose contig, position, strand, flag, MAPQ, scores, ALT fields or methylation
- * hypothesis disagree with that region is a fatal error (err_fatal).
+ * buffer must stay valid for the call. The caller must pass mem_reg2aln's
+ * unmodified conversion of a->a[anchor_k]: under BWA_MEM3_DEBUG_ANCHOR_CHECK,
+ * if region anchor_k is emitted, an anchor whose contig, position, strand, flag,
+ * MAPQ, scores, ALT fields or methylation hypothesis disagree with that region
+ * is a fatal error (err_fatal); other builds do not check, and a wrong anchor
+ * there emits another region's alignment without a diagnostic. So every new
+ * caller of the anchored path must be covered by the BWA_MEM3_DEBUG_ANCHOR_CHECK
+ * build (CI's debug-macro job runs the test suite with it).
  * placement_matched, when supplied, is parallel to a: count unmatched emitted
  * nonsecondary records only after uncapped MAPQ passes the existing ceilings.
  * Selection helpers never count emissions; other callers leave it NULL. */
@@ -1250,8 +1260,8 @@ static inline int mem_reg2sam_emits_region(const mem_opt_t *opt, const mem_alnre
 }
 
 /* ONLY work after mem_mark_primary_se(); out_hn may be NULL.
- * `meth_orig_query` is forwarded to mem_reg2aln for each XA sub-entry so they
- * regenerate under the same NM/MD policy as the primary record (see
+ * `meth_orig_query` is forwarded to mem_reg2aln_core for each XA sub-entry so
+ * they regenerate under the same NM policy as the primary record (see
  * mem_reg2aln). NULL (the default) keeps the legacy literal regen.
  * `want0`/`want1`: when want0 >= 0, only the XA strings of primaries want0 and
  * want1 are built (the others stay NULL); the hit counts in *out_hn still cover
@@ -1262,6 +1272,13 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
                    const mem_alnreg_v *a, int l_query, const char *query,
                    int **out_hn, const char *meth_orig_query = NULL,
                    int want0 = -1, int want1 = -1, bool emitted_only = false);
+/* Primary k's hit count from the array mem_gen_alt stored in *out_hn. The array is
+ * NULL when no region of the read belongs to an XA group; every count is then 0.
+ * Under -a (MEM_F_ALL) mem_gen_alt is not called and the array is NULL too, but
+ * there HN:i is absent (-1), not 0: every caller tests MEM_F_ALL first, as the emit
+ * sites in mem_reg2sam_anchored and mem_pe_emit do. (Folding that test in here
+ * changed mem_pe_emit's code, so it stays at the call sites.) */
+static inline int mem_gen_alt_hn(const int *hn, int k) { return hn ? hn[k] : 0; }
 /* Per-thread count of XA hits whose global alignment mem_gen_alt took from an
  * earlier duplicate hit of the same read (mem_core_key) instead of computing it.
  * Nothing in the aligner reads it: it lets the unit tests see that reuse happened,
@@ -1781,30 +1798,21 @@ void mem_pair_and_emit_cohort(mem_opt_t *opt, int64_t n_processed,
  *
  * `want_md` 0 builds no MD string: the returned cigar holds only the n_cigar
  * ops, so the result must not be passed to anything that reads MD after them
- * (mem_aln2sam). NM, the CIGAR and everything else are unchanged. Used for the
- * XA hits in mem_gen_alt, which read only the CIGAR and NM. `want_md` 1 (the
+ * (mem_aln2sam). NM, the CIGAR and everything else are unchanged. Only the unit
+ * tests pass 0 (the XA entries take mem_reg2aln_core's ops instead); the
+ * parameter stays because dropping it changes this function's code. `want_md` 1 (the
  * default) asks for the MD that `opt->md_mode` selects, which under --md none
  * is no MD at all: whether MD bytes follow the ops is recorded nowhere in the
  * returned aln, so a writer must test the same `opt->md_mode != MEM_MD_NONE`
  * before reading them, as mem_aln2sam, mem_aln_to_bam and meth_mem_aln_to_bam
  * do.
  *
- * `reuse` and `made` (want_md 0 only) let mem_gen_alt compute the global alignment
- * of duplicate hits once: the CIGAR ops and NM before the end-deletion squeeze and
- * the clips, keyed by mem_core_key. With `reuse` they are taken from it instead of
- * computed; it must be what this region computes (an equal key). With `made` the
- * computed ops are appended to *made and the NM stored in *made_NM. Everything after
- * that step runs as usual.
- *
  * `mapq_override` supplies the final MAPQ for a mapped record when nonnegative,
  * avoiding the SE estimate when the caller already resolved paired MAPQ.
  * The default (-1) computes MAPQ normally; unmapped records retain MAPQ 0. */
-typedef struct { const uint32_t *cigar; int n_cigar, NM; } mem_cigar_core_t;
 mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                       int l_seq, const char *seq, const mem_alnreg_t *ar,
                       const char *meth_orig_query = NULL, int want_md = 1,
-                      const mem_cigar_core_t *reuse = NULL,
-                      std::vector<uint32_t> *made = NULL, int *made_NM = NULL,
                       int mapq_override = -1);
 
 /* What the global alignment of a region (its CIGAR ops and NM, see mem_reg2aln)
@@ -1815,6 +1823,18 @@ typedef struct { int qb, qe, rev, truesc, w, hyp, alt_bw; int64_t rlen, fb; } me
 int mem_core_key(const bntseq_t *bns, const mem_alnreg_t *ar, mem_core_key_t *k);
 int mem_core_key_equal(const bntseq_t *bns, const uint8_t *pac, const mem_core_key_t *x,
                        const mem_core_key_t *y);
+/* The global alignment step of mem_reg2aln alone, with no MD: appends region ar's
+ * CIGAR ops (before the end-deletion squeeze and the clips) to *ops and returns
+ * its NM. mem_gen_alt computes it once per mem_core_key for the XA hits
+ * (mem_reg2xa_append). */
+int mem_reg2aln_core(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query,
+                     const char *query, const mem_alnreg_t *ar, const char *meth_orig_query,
+                     std::vector<uint32_t> *ops);
+/* Append region ar's XA (or, under -u, XB) entry to *xs from its global-alignment
+ * ops and NM (mem_reg2aln_core, or a reused equal-key result): the bytes
+ * mem_gen_alt used to write from mem_reg2aln's mem_aln_t, without building one. */
+void mem_reg2xa_append(const mem_opt_t *opt, const bntseq_t *bns, int l_query, const mem_alnreg_t *ar,
+                       const uint32_t *ops, int n_ops, int NM, kstring_t *xs);
 
 
 /**

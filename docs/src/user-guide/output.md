@@ -12,24 +12,33 @@ default when `--bam` is given without an argument, which is optimal when piping
 to a downstream `samtools sort`.
 
 For compressed BAM (`--bam=1..9`), the BGZF deflate is parallelized and
-auto-scaled from `-t` (`--bam-threads`, default integer `-t/8`), so compression is
-not a throughput bottleneck out of the box at `-t >= 8`. Below `-t 8` the integer
-`-t/8` is 0, so the pool is empty and compression stays serial. The compressed record stream is
+auto-scaled from the level and `-t` (`--bam-threads`, default `max(2, -t/8)` at
+`--bam=1..3` and `max(4, -t/4)` at `--bam=4..9`; integer division), so compression
+is not a throughput bottleneck out of the box. The compressed record stream is
 byte-identical to serial: records decode identically and the compressed record
 bytes match, after excluding the `@PG CL:` line (it records the `--bam-threads`
 value, so it differs between a serial and an explicit-thread invocation). Override
 with `--bam-threads N` (and `--bam-threads 0` to force the old single-threaded
 deflate).
 
-When `-o` names a regular file, htslib fdatasync()s it as the writer closes. The
-multithreaded writer spreads those syncs through the run on its own; the
-single-threaded one (the default at `--bam=0`, and below `-t 8` at
-`--bam=1..9`, unless a positive `--bam-threads N` is set) now does the same.
-`--bam-threads 0` explicitly retains the serial writer. It syncs every 32 MiB
-of output from the write step, so the run
-does not end with the whole file being flushed to disk while every compute thread
-waits. The output bytes are unchanged, and writing to a pipe (`-o -`) never syncs.
-`BWA_MEM3_BAM_PERIODIC_SYNC=0` turns the periodic sync off, for A/B timing.
+SAM output (`--meth` SAM included) and uncompressed BAM (`--bam=0`, with or
+without `--meth`) are not fsynced: they are written to the operating system
+without forcing them to disk, as bwa and bwa-mem2 do (samtools, through htslib,
+syncs a file output at close), and the system writes the file to disk in the
+background after the run, so waiting for the disk is not part of the run's wall
+time. Compressed BAM (`--bam=1` and up, with or without `--meth`) is synced as
+before: when `-o` names a regular file, the multithreaded writer fdatasync()s it
+every 512 blocks on its own thread and again as it closes, and the
+single-threaded writer (`--bam-threads 0`) fdatasync()s every 32 MiB of output
+as it goes and again at close, so the file is on disk when the run ends.
+`BWA_MEM3_BAM_PERIODIC_SYNC=0` turns the single-threaded writer's periodic
+sync off, for A/B timing. Compressed output is small enough that the
+syncs keep up with alignment; uncompressed output is not. Every write is
+checked: a write, flush, sync or close that fails (for example a full disk)
+prints an error and the run exits non-zero. For output that is not synced,
+bwa-mem3 cannot see an error the system hits after it has exited, while writing
+its cache back to disk; if the file must be on disk before the next step, run
+`sync` (or `sync -f out.bam`) after the run.
 
 ```bash
 # SAM (default)

@@ -197,6 +197,22 @@ TEST_CASE("bns_build_pos2rid: is idempotent") {
     CHECK(fake.bns.pos2rid_bucket == first); // second call must not reallocate
 }
 
+TEST_CASE("bns_build_pos2rid: packs the contig offsets after the name lengths"
+          * doctest::test_suite("unit/bns_pos2rid")) {
+    // Odd and even n_seqs, so both roundings of bns_rid_off_index are exercised.
+    for (int n : {1, 2, 7, 64}) {
+        FakeBns fake(uniform_contigs(n, kBucketWidth / 3 + 5));
+        bns_build_pos2rid(&fake.bns);
+        REQUIRE(fake.bns.pos2rid_bucket != NULL);
+        const int64_t *off = bns_rid_off(&fake.bns);
+        CHECK(((uintptr_t)off & 7) == 0);
+        CHECK((const int32_t *)off >= fake.bns.pos2rid_bucket
+              + (fake.bns.l_pac >> BNS_POS2RID_SHIFT) + 2 + n); // past the name lengths
+        for (int i = 0; i < n; ++i) CHECK(off[i] == fake.anns[i].offset);
+        CHECK(off[n] == INT64_MAX);
+    }
+}
+
 // --- bns_intv2rid --------------------------------------------------------
 //
 // bns_intv2rid maps a packed interval [rb, re) to the single contig covering
@@ -409,4 +425,22 @@ TEST_CASE("bns_rid_bucket: names the bucket bns_intv2rid reads first, on both st
     }
     CHECK(n_rev >= 6);     // the reverse-strand mapping is actually exercised
     CHECK(n_empty >= 6);   // and so is the bns_intv2rid comparison
+}
+
+TEST_CASE("bns_name_len: the lengths stored with the table match strlen, with or without it"
+          * doctest::test_suite("unit/bns_pos2rid")) {
+    // Names of assorted lengths, including an empty one, over a layout dense
+    // enough that the name lengths start right after a multi-bucket table.
+    const std::vector<int64_t> lens = {100000, 3, 70000, 1, 250000};
+    const char *names[] = {"chr1", "", "chrUn_KI270302v1_alt", "x", "HLA-A*01:01:01:01"};
+    FakeBns fake(lens);
+    for (size_t i = 0; i < lens.size(); ++i) fake.anns[i].name = const_cast<char *>(names[i]);
+    for (int rid = 0; rid < fake.bns.n_seqs; ++rid)
+        CHECK(bns_name_len(&fake.bns, rid) == std::strlen(names[rid]));   // unbuilt: measured
+    bns_build_pos2rid(&fake.bns);
+    REQUIRE(fake.bns.pos2rid_bucket != NULL);
+    for (int rid = 0; rid < fake.bns.n_seqs; ++rid) {
+        CAPTURE(rid);
+        CHECK(bns_name_len(&fake.bns, rid) == std::strlen(names[rid]));   // built: stored
+    }
 }

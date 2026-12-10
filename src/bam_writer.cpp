@@ -4,15 +4,20 @@
  * (they share the KSTRING_H include guard). */
 #include "htslib/sam.h"
 #include "htslib/kstring.h"
+#include "htslib/hts_log.h"
+#include "htslib/bgzf.h"
+#include "htslib/hfile.h"
 
 #include "bam_rec_scratch.h"
+#include "bam_seq_pack.h"
 #include "bam_writer.h"
 #include "cigar_util.h"
+#include "hts_output.h"
 #include "hts_periodic_sync.h"
-#include "sam_encode.h"
 #include "utils.h"
 
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,7 +31,7 @@ struct bam_writer_s {
      * sidecar), so they are mapped by name when written. */
     int32_t   *tid_map;
     int        n_index_contigs;
-    hts_periodic_sync_t sync; /* see hts_periodic_sync.h */
+    hts_periodic_sync_t sync; /* see hts_periodic_sync.h; off below BAM_SYNC_MIN_LEVEL */
 };
 
 /* Map every index contig to the header's @SQ record of the same name. Returns
@@ -117,7 +122,10 @@ bam_writer_t *bam_writer_open(const char *path, const bntseq_t *bns,
                               const compat_target_t *compat,
                               int n_bgzf_threads)
 {
-    if (path == NULL || bns == NULL) return NULL;
+    /* A failure that is not an I/O error sets errno itself (EINVAL: a header that
+     * cannot be built or does not match the index), so the caller's message never
+     * shows an errno a successful call left behind. */
+    if (path == NULL || bns == NULL) { errno = EINVAL; return NULL; }
     if (compat == NULL) compat = &COMPAT_TARGET_OFF;
 
     // The header is the SAM-text writer's, built by the same function, so the
@@ -129,20 +137,25 @@ bam_writer_t *bam_writer_open(const char *path, const bntseq_t *bns,
         kstring_t text = {0, 0, NULL};
         if (bwa_build_sam_hdr(&text, bns, idx_hdr_lines, hdr_line, bwa_pg, compat) < 0) {
             free(text.s);
+            errno = EINVAL;
             return NULL;
         }
         hdr = sam_hdr_parse(text.l, text.s);
         free(text.s);
-        if (hdr == NULL) return NULL;
+        if (hdr == NULL) { errno = EINVAL; return NULL; }
     }
-    if (bam_writer_build_tid_map(hdr, bns, &tid_map) < 0) goto fail;
+    if (bam_writer_build_tid_map(hdr, bns, &tid_map) < 0) { errno = EINVAL; goto fail; }
 
     {
         if (compression_level < 0) compression_level = 0;
         if (compression_level > 9) compression_level = 9;
         char mode[8];
         snprintf(mode, sizeof(mode), "wb%d", compression_level);
-        htsFile *fp = hts_open(path, mode);
+        /* Below BAM_SYNC_MIN_LEVEL, written without a forced sync, like SAM
+         * output (hts_output.h). From it up, synced as before: htslib's syncs,
+         * and the single-threaded writer's periodic sync (hts_periodic_sync.h). */
+        const int synced = compression_level >= BAM_SYNC_MIN_LEVEL;
+        htsFile *fp = hts_open_output(path, mode, synced);
         if (fp == NULL) goto fail;
         /* Attach a BGZF compression thread pool. htslib's ordered tpool
          * emits blocks in dispatch order, so the compressed byte stream is
@@ -156,17 +169,22 @@ bam_writer_t *bam_writer_open(const char *path, const bntseq_t *bns,
                     "thread-pool setup failed); compressing BGZF on the single "
                     "writer thread.\n",
                     n_bgzf_threads);
-        if (sam_hdr_write(fp, hdr) < 0) { hts_close(fp); goto fail; }
+        if (sam_hdr_write(fp, hdr) < 0) { const int e = errno; hts_close(fp); errno = e; goto fail; }
         bam_writer_t *w = (bam_writer_t *)calloc(1, sizeof(*w));
-        if (w == NULL) { hts_close(fp); goto fail; }
+        if (w == NULL) { hts_close(fp); errno = ENOMEM; goto fail; }
         w->fp = fp; w->hdr = hdr; w->tid_map = tid_map;
         w->n_index_contigs = bns->n_seqs;
         hts_periodic_sync_init(&w->sync);
+        if (!synced) w->sync.off = 1;
         return w;
     }
 fail:
-    free(tid_map);
-    sam_hdr_destroy(hdr);
+    {
+        const int e = errno;
+        free(tid_map);
+        sam_hdr_destroy(hdr);
+        errno = e;
+    }
     return NULL;
 }
 
@@ -274,6 +292,22 @@ static int append_sam_aux_tokens(struct bam1_t *b, const char *s, int meth_mode)
     return 0;
 }
 
+/* One aux field appended to the record with no capacity check: the bytes
+ * bam_aux_append writes (the tag, the type, then `len` bytes of `data`), for a
+ * field whose room the caller reserved through bam_set1's l_aux (mem_aln_to_bam
+ * checks the reserve once, after bam_set1). */
+static inline void aux_put_reserved(bam1_t *b, char t0, char t1, char type, const void *data, size_t len)
+{
+    uint8_t *cp = b->data + b->l_data;
+    cp[0] = (uint8_t)t0; cp[1] = (uint8_t)t1; cp[2] = (uint8_t)type;
+    memcpy(cp + 3, data, len);
+    b->l_data += (int)(3 + len);
+}
+static inline void aux_put_reserved_i32(bam1_t *b, char t0, char t1, int32_t v)
+{
+    aux_put_reserved(b, t0, t1, 'i', &v, sizeof(v));
+}
+
 int mem_aln_to_bam(struct bam1_t *b,
                    const mem_opt_t *opt, const bntseq_t *bns,
                    const bseq1_t *s, int n_alns,
@@ -353,52 +387,82 @@ int mem_aln_to_bam(struct bam1_t *b,
 
     int emit_seq = !(p.flag & 0x100);
     size_t l_emit = 0;
-    char *seq_text = NULL;
-    char *qual_bin = NULL;
-    if (emit_seq && qe > qb) {
-        l_emit = (size_t)(qe - qb);
-        seq_text = bs.ensure_seq(l_emit + 1);
-        if (seq_text == NULL) return -1;
-        /* C3: reuse the SAM path's SIMD SEQ encoders. Byte-identical to the
-         * scalar "ACGTN"/"TGCAN" loops (CLAMP4 is a no-op for valid 0..4 bases);
-         * for the reverse case src is s->seq+qb (the encoder reverses it, so
-         * dst[i] == "TGCAN"[s->seq[qe-1-i]]). QUAL keeps its scalar -33 subtract
-         * (the SAM reverse-copy encoder doesn't subtract). */
-        if (!p.is_rev) {
-            sam_encode_seq_fwd(seq_text, (const uint8_t *)(s->seq + qb), (int)l_emit);
-        } else {
-            sam_encode_seq_rev(seq_text, (const uint8_t *)(s->seq + qb), (int)l_emit);
+    if (emit_seq && qe > qb) l_emit = (size_t)(qe - qb);
+
+    /* SEQ and QUAL are written into the record below, straight from the read's
+     * nt4 codes and quality bytes, so bam_set1 is given no sequence (l_seq 0)
+     * and room for them as spare capacity. It would have checked a mapped
+     * record's sequence against its CIGAR; those two checks are made here
+     * instead, with its messages. */
+    if (!(flag16 & BAM_FUNMAP) && l_emit > 0) {
+        if (bam_n_cigar == 0) {
+            hts_log_error("Mapped query must have a CIGAR");
+            errno = EINVAL;
+            return -1;
         }
-        seq_text[l_emit] = '\0';
-        if (s->qual) {
-            qual_bin = bs.ensure_qual(l_emit);
-            if (qual_bin == NULL) return -1;
-            if (!p.is_rev) {
-                for (size_t i = 0; i < l_emit; ++i) qual_bin[i] = (char)((unsigned char)s->qual[qb + (int)i] - 33);
-            } else {
-                for (size_t i = 0; i < l_emit; ++i) qual_bin[i] = (char)((unsigned char)s->qual[qe - 1 - (int)i] - 33);
-            }
+        if ((size_t)bam_cigar2qlen((int)bam_n_cigar, bam_cigar) != l_emit) {
+            hts_log_error("CIGAR and query sequence are of different length");
+            errno = EINVAL;
+            return -1;
         }
     }
-
+    const size_t l_seq_bytes = (l_emit + 1) / 2;
+    /* Room for the tags every record starts with, so they are written without a
+     * capacity check each (aux_put_reserved): NM, MD, MC (at most 11 bytes per
+     * mate op), MQ, AS, XS and RG, each with its 3-byte tag and type and a
+     * string's NUL. An upper bound; the tags after them grow the record as
+     * before. */
+    const char *md = NULL;
+    size_t md_len = 0;
+    if (p.n_cigar > 0 && opt->md_mode != MEM_MD_NONE) { // --md none: no MD after the CIGAR
+        md = (const char *)(p.cigar + p.n_cigar);
+        md_len = strlen(md);
+    }
+    const size_t rg_len = bwa_rg_id[0] ? strlen(bwa_rg_id) : 0;
+    const size_t l_lead_aux = 7 + (md ? 3 + md_len + 1 : 0)
+                            + (mp && mp->n_cigar > 0 ? 3 + (size_t)mp->n_cigar * 12 + 1 : 0)
+                            + 7 + 7 + 7 + (rg_len ? 3 + rg_len + 1 : 0);
     int ret = bam_set1(b,
                        strlen(s->name), s->name,
                        flag16, p.rid, (hts_pos_t)p.pos, p.mapq,
                        bam_n_cigar, bam_cigar,
                        mp ? mp->rid : -1, mp ? (hts_pos_t)mp->pos : -1, tlen,
-                       l_emit, seq_text, qual_bin,
-                       /* l_aux */ 0);
-    /* bam_cigar/seq_text/qual_bin are the reused thread-local scratch (C2) — no
-     * free here; bam_set1 has already copied them into b->data. */
+                       /* l_seq */ 0, NULL, NULL,
+                       /* l_aux: spare room, for SEQ, QUAL and the leading tags */
+                       l_seq_bytes + l_emit + l_lead_aux);
+    /* bam_cigar is the reused thread-local scratch (C2) — no free here;
+     * bam_set1 has already copied it into b->data. */
     if (ret < 0) return -1;
+    xassert((size_t)b->m_data - (size_t)b->l_data >= l_seq_bytes + l_emit + l_lead_aux,
+            "bam_set1 left less spare room than l_aux asked for");
+    if (l_emit > 0) {
+        /* The record ends after the CIGAR and has room for l_seq_bytes + l_emit
+         * more bytes (bam_set1's l_aux). The bytes are the ones bam_set1 writes
+         * from the SAM text: the packed bases (bam_seq_pack.h; for the reverse
+         * strand base i is the complement of s->seq[qe - 1 - i]), then the
+         * qualities less 33, or 0xff for each base of a read without them. */
+        uint8_t *cp = b->data + b->l_data;
+        const uint8_t *src = (const uint8_t *)(s->seq + qb);
+        if (!p.is_rev) bwamem3::bam_pack_seq_fwd(cp, src, l_emit);
+        else           bwamem3::bam_pack_seq_rev(cp, src, l_emit);
+        cp += l_seq_bytes;
+        if (s->qual) {
+            const uint8_t *q = (const uint8_t *)s->qual;
+            if (!p.is_rev) {
+                for (size_t i = 0; i < l_emit; ++i) cp[i] = (uint8_t)(q[(size_t)qb + i] - 33);
+            } else {
+                for (size_t i = 0; i < l_emit; ++i) cp[i] = (uint8_t)(q[(size_t)qe - 1 - i] - 33);
+            }
+        } else {
+            memset(cp, 0xff, l_emit);
+        }
+        b->core.l_qseq = (int32_t)l_emit;
+        b->l_data += (int)(l_seq_bytes + l_emit);
+    }
 
     if (p.n_cigar > 0) {
-        int32_t nm = (int32_t)p.NM;
-        if (bam_aux_append(b, "NM", 'i', sizeof(nm), (const uint8_t *)&nm) < 0) return -1;
-        if (opt->md_mode != MEM_MD_NONE) { // --md none: no MD after the CIGAR
-            const char *md = (const char *)(p.cigar + p.n_cigar);
-            if (bam_aux_append(b, "MD", 'Z', (int)strlen(md) + 1, (const uint8_t *)md) < 0) return -1;
-        }
+        aux_put_reserved_i32(b, 'N', 'M', (int32_t)p.NM);
+        if (md) aux_put_reserved(b, 'M', 'D', 'Z', md, md_len + 1);
     }
     if (mp && mp->n_cigar > 0) {
         /* Dynamic buffer: CIGARs with >~800 ops would silently truncate a
@@ -419,25 +483,13 @@ int mem_aln_to_bam(struct bam1_t *b,
             kputw(len, mc);
             kputc("MIDSH"[op], mc);
         }
-        if (mc->l > 0)
-            if (bam_aux_append(b, "MC", 'Z', (int)mc->l + 1, (const uint8_t *)mc->s) < 0) return -1;
+        if (mc->l > 0) aux_put_reserved(b, 'M', 'C', 'Z', mc->s, mc->l + 1);
         /* no free: bs.mc.s persists across records, freed on thread exit */
     }
-    if (mp && opt->compat->emit_mq) {
-        int32_t mq = (int32_t)mp->mapq;
-        if (bam_aux_append(b, "MQ", 'i', sizeof(mq), (const uint8_t *)&mq) < 0) return -1;
-    }
-    if (p.score >= 0) {
-        int32_t as = (int32_t)p.score;
-        if (bam_aux_append(b, "AS", 'i', sizeof(as), (const uint8_t *)&as) < 0) return -1;
-    }
-    if (p.sub >= 0) {
-        int32_t xs = (int32_t)p.sub;
-        if (bam_aux_append(b, "XS", 'i', sizeof(xs), (const uint8_t *)&xs) < 0) return -1;
-    }
-    if (bwa_rg_id[0]) {
-        if (bam_aux_append(b, "RG", 'Z', (int)strlen(bwa_rg_id) + 1, (const uint8_t *)bwa_rg_id) < 0) return -1;
-    }
+    if (mp && opt->compat->emit_mq) aux_put_reserved_i32(b, 'M', 'Q', (int32_t)mp->mapq);
+    if (p.score >= 0) aux_put_reserved_i32(b, 'A', 'S', (int32_t)p.score);
+    if (p.sub >= 0) aux_put_reserved_i32(b, 'X', 'S', (int32_t)p.sub);
+    if (rg_len) aux_put_reserved(b, 'R', 'G', 'Z', bwa_rg_id, rg_len + 1);
     /* SA:Z (other primary hits) and pa:f — mirrors mem_aln2sam, which emits
      * both only for non-secondary records and in this order. */
     if (!(p.flag & 0x100)) {
@@ -454,13 +506,13 @@ int mem_aln_to_bam(struct bam1_t *b,
             size_t max_sa_len = 0;
             for (int i = 0; i < n_alns; ++i) {
                 if (i == which || (list[i].flag & 0x100)) continue;
-                max_sa_len += strlen(bns->anns[list[i].rid].name) + (size_t)list[i].n_cigar * 12 + 64;
+                max_sa_len += bns_name_len(bns, list[i].rid) + (size_t)list[i].n_cigar * 12 + 64;
             }
             if (ks_resize(sa, max_sa_len + 1) < 0) return -1;
             for (int i = 0; i < n_alns; ++i) {
                 const mem_aln_t *r = &list[i];
                 if (i == which || (r->flag & 0x100)) continue;
-                kputs(bns->anns[r->rid].name, sa); kputc(',', sa);
+                kputsn(bns->anns[r->rid].name, (int)bns_name_len(bns, r->rid), sa); kputc(',', sa);
                 kputl(r->pos + 1, sa); kputc(',', sa);
                 kputc("+-"[r->is_rev], sa); kputc(',', sa);
                 for (int k = 0; k < r->n_cigar; ++k) {
@@ -485,7 +537,7 @@ int mem_aln_to_bam(struct bam1_t *b,
     }
     if (p.alt_source_rid_plus1 > 0 && !(flag16 & BAM_FUNMAP)) {
         const char *source = bns->anns[p.alt_source_rid_plus1 - 1].name;
-        if (bam_aux_append(b, "XL", 'Z', (int) strlen(source) + 1, (const uint8_t *) source) < 0) return -1;
+        if (bam_aux_append(b, "XL", 'Z', (int) bns_name_len(bns, p.alt_source_rid_plus1 - 1) + 1, (const uint8_t *) source) < 0) return -1;
     }
     if (p.OA != NULL) {   /* --alt-project primary: a demoted read's ALT hit */
         if (bam_aux_append(b, "OA", 'Z', (int) strlen(p.OA) + 1, (const uint8_t *) p.OA) < 0) return -1;

@@ -9,11 +9,17 @@
 #include "bam_rec_scratch.h"
 #include "bam_writer.h"
 #include "cigar_util.h"
+#include "hts_output.h"
 #include "hts_periodic_sync.h"
 #include "meth_xm.h"
 #include "version.h"
 
+#include <cerrno>
+#include <climits>
 #include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 
@@ -23,8 +29,29 @@ struct meth_bam_writer_s {
     sam_hdr_t *hdr;
     int32_t   *tid_map;
     int        n_index_contigs;
-    hts_periodic_sync_t sync; /* see hts_periodic_sync.h */
+    hts_periodic_sync_t sync; /* see hts_periodic_sync.h; off for SAM text and below BAM_SYNC_MIN_LEVEL */
+    int        tty;  /* the output is a terminal: SAM text keeps htslib's buffer */
 };
+
+/* Whether the output `path_or_dash` ("-": stdout) is a terminal. A path is only
+ * opened again (write-only, never created or truncated, O_NOCTTY so it never
+ * becomes the controlling terminal) when it names a character device; a device
+ * that allows one open at a time fails that open and reads as not a terminal.
+ * The descriptor htslib already holds would avoid the second open, but htslib
+ * has no public accessor for it, and treating every named path as not a
+ * terminal would keep the 1 MiB buffer (output shown late) on -o /dev/tty or
+ * -o /dev/stdout. */
+static int meth_output_is_tty(const char *path_or_dash)
+{
+    if (strcmp(path_or_dash, "-") == 0) return isatty(STDOUT_FILENO);
+    struct stat st;
+    if (stat(path_or_dash, &st) != 0 || !S_ISCHR(st.st_mode)) return 0;
+    const int fd = open(path_or_dash, O_WRONLY | O_NOCTTY);
+    if (fd < 0) return 0;
+    const int tty = isatty(fd);
+    close(fd);
+    return tty;
+}
 
 /* Declared in src/bwa.h (without extern "C"); match that linkage here. */
 extern char bwa_rg_id[256];
@@ -157,15 +184,19 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                                         int compression_level,
                                         int n_bgzf_threads)
 {
-    if (path_or_dash == NULL || bns == NULL) return NULL;
+    /* A failure that is not an I/O error sets errno itself (EINVAL: a header that
+     * cannot be built; ENOMEM), so the caller's message never shows an errno a
+     * successful call left behind. `err` is what a `goto fail` reports. */
+    if (path_or_dash == NULL || bns == NULL) { errno = EINVAL; return NULL; }
     meth_bam_writer_t *w = (meth_bam_writer_t *)calloc(1, sizeof(*w));
-    if (w == NULL) return NULL;
+    if (w == NULL) { errno = ENOMEM; return NULL; }
+    int err = EINVAL;
     w->n_index_contigs = bns->n_seqs;
     char *primary_hdr = NULL;
     if (bwa_hdr_primary_only) {
         int dropped = 0, ah_kept = 0, failed = 0;
         primary_hdr = bwa_drop_alt_sq(hdr_line, bns, &dropped, &ah_kept, &failed);
-        if (failed) { free(w); return NULL; }
+        if (failed) { free(w); errno = EINVAL; return NULL; }
         hdr_line = primary_hdr;
     }
 
@@ -178,9 +209,16 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
     char mode[8];
     if (bam) snprintf(mode, sizeof(mode), "wb%d", compression_level);
     else     snprintf(mode, sizeof(mode), "w");
-    w->fp = hts_open(path_or_dash, mode);
-    if (w->fp == NULL) { free(primary_hdr); free(w); return NULL; }
+    /* SAM text and BAM below BAM_SYNC_MIN_LEVEL are written without a forced
+     * sync, like plain SAM output (hts_output.h); compressed BAM is synced as
+     * the --bam writer's is: htslib's syncs, and the single-threaded writer's
+     * periodic sync (hts_periodic_sync.h). */
     hts_periodic_sync_init(&w->sync);
+    const int synced = bam && compression_level >= BAM_SYNC_MIN_LEVEL;
+    if (!synced) w->sync.off = 1;
+    w->fp = hts_open_output(path_or_dash, mode, synced);
+    if (w->fp == NULL) { const int e = errno; free(primary_hdr); free(w); errno = e; return NULL; }
+    if (!bam) w->tty = meth_output_is_tty(path_or_dash);
     /* BGZF compression thread pool (BAM container only; the text path does not
      * deflate). Ordered tpool -> byte-identical compressed stream vs serial.
      * Non-fatal if it fails; the writer stays serial, but warn so the user
@@ -193,7 +231,7 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                 n_bgzf_threads);
 
     w->hdr = sam_hdr_init();
-    if (w->hdr == NULL) { hts_close(w->fp); free(primary_hdr); free(w); return NULL; }
+    if (w->hdr == NULL) { err = ENOMEM; goto fail; }
 
     /* @HD — skip the default when the user's -H already supplies one, else
      * htslib would write two @HD lines (it does not de-dup @HD).
@@ -294,8 +332,8 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
         if (rc < 0) goto fail;
     }
 
-    if (bam_writer_build_tid_map(w->hdr, bns, &w->tid_map) < 0) goto fail;
-    if (sam_hdr_write(w->fp, w->hdr) < 0) goto fail;
+    if (bam_writer_build_tid_map(w->hdr, bns, &w->tid_map) < 0) { err = EINVAL; goto fail; }
+    if (sam_hdr_write(w->fp, w->hdr) < 0) { err = errno; goto fail; }
     free(primary_hdr);
     return w;
 
@@ -305,7 +343,18 @@ fail:
     sam_hdr_destroy(w->hdr);
     hts_close(w->fp);
     free(w);
+    errno = err;
     return NULL;
+}
+
+void meth_bam_writer_set_text_buffer(meth_bam_writer_t *w, long bytes)
+{
+    if (w == NULL || w->fp == NULL || w->tty || bytes <= 0 || bytes > INT_MAX) return;
+    if (w->fp->format.format != sam || w->fp->format.compression != no_compression) return;
+    /* hfile_set_blksize refuses (and htslib logs a warning) a size below what the
+     * buffer holds, but nothing is buffered here: sam_hdr_write hflush()es the SAM
+     * text header it writes, so this always applies. */
+    hts_set_opt(w->fp, HTS_OPT_BLOCK_SIZE, (int)bytes);
 }
 
 int meth_bam_writer_write(meth_bam_writer_t *w, bam1_t *b)

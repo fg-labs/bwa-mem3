@@ -709,6 +709,34 @@ changed wall time by less than the run-to-run spread (−0.4% and −0.3%).
 |---|---|
 | `BWA_MEM3_PREREAD_HOLD=0\|1` | `1` makes the first-slice read-ahead read once the index load is over (the inputs are still opened during the load); `0` reads during the load. The default is `1` when the index is staged in shared memory (any host) and on an x86-64 host whose index load is capped at 8 workers (all but AMD Zen 3), and `0` otherwise (AMD Zen 3 and arm64 with a disk load). Any other non-empty value is reported on stderr (`WARNING: BWA_MEM3_PREREAD_HOLD='…' is not 0 or 1; ignoring it and using N`) and the default applies. The default keys on the host's cap, not on the workers a run's `-t` or `BWA3_LOAD_THREADS` leaves the load (measured at `-t 16`, where the two agree). Not read when the read-ahead does not run (`--legacy-reader`, `--profile`, `--huge-pages`, a `<cmd` or URL input). Output is the same either way; `test/regression/input_error_reporting.sh` checks the `-v 4` line for the mode, and `test/shm_round_trip_test.sh` checks it with a staged index. |
 
+## SAM output buffer
+
+Output streaming writes each finished work item's SAM text from one thread, one
+write per record into the output `FILE`'s buffer. Through the C library's
+default buffer (4 KiB for a file or pipe) that is a `write(2)` per 4 KiB, and as
+the SAM pass got faster the streamer fell behind it: records it had not written
+by the end of the pass stayed in memory until the batch's write step, which set
+peak RSS on short runs. The SAM output (stdout or `-o`) now gets a 1 MiB buffer
+before the header is written. The same bytes go out in the same order, so output
+is byte-identical; only the size of each `write(2)` changes. A terminal keeps
+the writer's existing buffering: the C library's line buffering for plain SAM,
+and htslib's buffer, which is not flushed at each newline, for `--meth` SAM.
+
+Measured on a 2×150 bp chr21 paired-end sample at `-t 8` (5 interleaved reps,
+clang 19, each host's default SIMD tier): CPU time 0.3–2.7% lower on AWS
+Graviton 4 (NEON), AMD Zen 3 (AVX2), AMD Zen 4 and Intel Sapphire Rapids
+(AVX-512BW) (about 1.2 s less system time on x86), peak RSS 0.07 GB
+lower on Zen 4 and 0.11 GB on Zen 3, flat elsewhere. On a 5M-read WGS slice
+(HG00096, hg38) at `-t 16` (3 reps, same compiler and tiers), CPU / wall time
+paired-end: −1.2% / −1.5% on Zen 4, −1.4% / −1.2% on Zen 3, −0.0% / −0.2% on
+Sapphire Rapids and −0.0% / −0.3% on Graviton 4; single-end: within ±0.1% CPU and
+−0.1% to −0.6% wall on all four; peak RSS within the per-rep spread (at most
++0.07 GB on a 13 GB peak).
+
+| Variable | Effect |
+|---|---|
+| `BWA_MEM3_OUT_BUFFER=<bytes>` | Size of the SAM text output buffer (also the `--meth` SAM writer's; a BAM container keeps its own): `0` keeps the C library's (under `--meth`, htslib's) buffer, otherwise 4096 to 268435456 bytes (default 1048576). Any other value is reported on stderr and the default kept. Output is the same at any size; `test/regression/mem_io_cli.sh` and, under `--meth`, `test/regression/meth_sam_output.sh` check this and the warning. |
+
 ## Reads held two bits a base
 
 `mem` keeps more than one batch of reads in memory at once: the batch being

@@ -1,15 +1,17 @@
 // test/unit/test_gen_cigar_no_md.cpp — the MD-free CIGAR regen used for XA hits.
 //
-// mem_gen_alt formats each XA hit from mem_reg2aln's CIGAR and NM and never
-// reads the MD string mem_reg2aln builds after the CIGAR, so it asks for none
-// (want_md 0). That is only a performance change if everything the XA entry
-// reads is what the MD-building form gives. These tests run both forms on the
-// same inputs and require the same score, CIGAR words and NM, from
+// mem_gen_alt formats each XA hit from the global alignment's CIGAR and NM
+// (mem_reg2aln_core, then mem_reg2xa_append) and never reads an MD string, so
+// it builds none (want_md 0). That is only a performance change if everything
+// the XA entry reads is what the MD-building form gives. These tests run both
+// forms on the same inputs and require the same score, CIGAR words and NM, from
 // bwa_gen_cigar4 (both strands, the ungapped path and the global DP, leading
 // and trailing deletions, query Ns, and the --meth NM rule that skips columns
-// the matrix does not penalise) and from mem_reg2aln (the deletion squeeze and
-// the clipping moves, which carry no MD bytes in the MD-free form while the MD
-// form still carries its MD through them, with and without the --meth regen).
+// the matrix does not penalise) and from mem_reg2aln's want_md 0 and 1 forms
+// (the deletion squeeze and the clipping moves, which carry no MD bytes in the
+// MD-free form while the MD form still carries its MD through them, with and
+// without the --meth regen). test_xa_regen_reuse.cpp checks the XA entries
+// mem_reg2xa_append writes against mem_reg2aln's.
 // Both forms share one NM rule, so hand-built alignments pin the NM values
 // themselves, and mem_gen_alt's XA string is checked against one written out
 // by hand. Both forms' score and NM, and the MD form's MD, are also checked
@@ -630,7 +632,7 @@ TEST_CASE("bwa_gen_cigar4: want_md 0 NM values on hand-built alignments" *
     }
 }
 
-// Both mem_reg2aln forms of `r` must agree on every field mem_gen_alt reads,
+// Both mem_reg2aln forms of `r` must agree on every field an XA entry carries,
 // and the MD form must still carry its MD through the squeeze and clip moves.
 // Returns the NM.
 int check_reg2aln_forms(const mem_opt_t *opt, const meth_test::OrigRefFixture &fx,
@@ -663,7 +665,7 @@ int check_reg2aln_forms(const mem_opt_t *opt, const meth_test::OrigRefFixture &f
     return nm;
 }
 
-TEST_CASE("mem_reg2aln: want_md 0 matches the MD form in every field the XA entry reads" *
+TEST_CASE("mem_reg2aln: want_md 0 matches the MD form in every field an XA entry carries" *
           doctest::test_suite("unit/gen_cigar")) {
     const std::string ref = make_reference(kRefLen);
     meth_test::OrigRefFixture fx(ref);

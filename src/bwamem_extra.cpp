@@ -91,7 +91,9 @@ static thread_local xa6_stats_t xa6_stats;
 
 // Okay, returning strings is bad, but this has happened a lot elsewhere. If I have time, I need serious code cleanup.
 // When out_hn is non-NULL, it is set to a newly-allocated int[a->n] of per-primary
-// hit counts (cnt[r]) so callers can emit the HN:i tag; caller owns the buffer.
+// hit counts (cnt[r]) so callers can emit the HN:i tag; caller owns the buffer. It is
+// set to NULL when no region of the read belongs to an XA group: every count is then 0
+// and nothing is allocated (read it through mem_gen_alt_hn).
 char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, const mem_alnreg_v *a, int l_query, const char *query, int **out_hn, const char *meth_orig_query, int want0, int want1, bool emitted_only) // ONLY work after mem_mark_primary_se()
 {
 	/* XA hits never use a hit's sub (mem_reg2aln's max(sub, csub)): a pending csub read here
@@ -103,7 +105,7 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
 	 * read is quiet (hit_quiet below). */
 	const mem_csub_quiet_scope csub_quiet(!(opt->flag & MEM_F_XB));
 	int i, k, r, *cnt, tot;
-	kstring_t *aln = 0, str = {0,0,0};
+	kstring_t *aln = 0;
 	char **XA = 0, *has_alt;
 	/* mem_gen_alt runs once per read (twice per pair) and, for the common
 	 * unique-mapper case, exits early at `tot == 0` after only allocating these
@@ -121,14 +123,20 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
     const bool stats_on = want0 < 0;
 #endif
 
-	cnt = (int *) calloc(a->n, sizeof(int));
-    xassert(cnt != NULL || a->n == 0, "out of memory: cnt");  /* calloc(0) may return NULL; cnt unused when a->n==0 */
+	/* The counts are allocated at the first region that has an XA group. Most reads have
+	 * none (a unique mapper), and for them cnt stays NULL, which the callers read as all
+	 * zeros (mem_gen_alt_hn): no calloc/free round trip per read. */
+	cnt = NULL;
 	has_alt = a->n <= HAS_ALT_STACK_N ? has_alt_stack : (char *) malloc(a->n);
     xassert(has_alt != NULL, "out of memory: has_alt");
 	memset(has_alt, 0, a->n);
 	for (i = 0, tot = 0; i < a->n; ++i) {
 		r = get_pri_idx(opt->XA_drop_ratio, a->a, i);
 		if (r >= 0) {
+			if (cnt == NULL) {
+				cnt = (int *) calloc(a->n, sizeof(int));
+				xassert(cnt != NULL, "out of memory: cnt");
+			}
 			++cnt[r], ++tot;
 			if (a->a[i].is_alt) has_alt[r] = 1;
 		}
@@ -144,9 +152,9 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
     xassert(aln != NULL, "out of memory: aln");
 	static thread_local std::vector<xa_memo_t> t_memo;
 	static thread_local std::vector<uint32_t> t_memo_ops;
+	static thread_local std::vector<uint32_t> t_ops; // an unkeyed hit's ops
 	t_memo.clear(); t_memo_ops.clear();
 	for (i = 0; i < a->n; ++i) {
-		mem_aln_t t;
 		if ((r = get_pri_idx(opt->XA_drop_ratio, a->a, i)) < 0) continue;
 		if (want0 >= 0 && r != want0 && r != want1) continue; // XA[r] is never read: leave it NULL
 		if (emitted_only && !mem_reg2sam_emits_region(opt, a, r)) continue;
@@ -155,11 +163,13 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
 		 * NM/MD policy as the primary record. Omitting it silently falls back to
 		 * the literal predicate, so one record would report matrix-derived NM:i:
 		 * on the primary and conversion-counting NM inside its own XA:Z.
-		 * The XA entry takes only the CIGAR and NM, so build no MD (want_md 0). */
+		 * The XA entry takes only the CIGAR and NM, so no MD is built. */
 		{
 			/* Duplicate hits (an ALT contig or a segmental duplication repeating the
 			 * same bases) are common: reuse the global alignment of an earlier hit
-			 * with an equal key instead of recomputing it. */
+			 * with an equal key instead of recomputing it. The entry is written from
+			 * the global alignment's ops and NM directly (mem_reg2xa_append), without
+			 * building the hit's mem_aln_t. */
 			const mem_alnreg_t *p = &a->a[i];
 			/* Under -u, a secondary's entry prints MAPQ 0 and no sub: its csub read is quiet. */
 			const mem_csub_quiet_scope hit_quiet((opt->flag & MEM_F_XB) && p->secondary >= 0);
@@ -178,48 +188,36 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
             if (stats_on && !hit)
                 ++xa6_stats.fresh[stats_pe][!mem_reg2sam_emits_region(opt, a, r)];
 #endif
+			const uint32_t *ops;
+			int n_ops, NM;
 			if (hit) {
-				const mem_cigar_core_t core = { t_memo_ops.data() + hit->off, hit->n_cigar, hit->NM };
-				t = mem_reg2aln(opt, bns, pac, l_query, query, p, meth_orig_query, /*want_md=*/0, &core);
+				ops = t_memo_ops.data() + hit->off; n_ops = hit->n_cigar; NM = hit->NM;
 				++mem_gen_alt_n_reused;
 			} else if (keyed && t_memo.size() < XA_MEMO_MAX) {
 				xa_memo_t e = { key, 0, 0, t_memo_ops.size() };
-				t = mem_reg2aln(opt, bns, pac, l_query, query, p, meth_orig_query, /*want_md=*/0, 0, &t_memo_ops, &e.NM);
+				e.NM = mem_reg2aln_core(opt, bns, pac, l_query, query, p, meth_orig_query, &t_memo_ops);
 				e.n_cigar = (int)(t_memo_ops.size() - e.off);
 				t_memo.push_back(e);
-			} else t = mem_reg2aln(opt, bns, pac, l_query, query, p, meth_orig_query, /*want_md=*/0);
-		}
-		str.l = 0;
-		kputs(bns->anns[t.rid].name, &str);
-		kputc(',', &str); kputc("+-"[t.is_rev], &str); kputl(t.pos + 1, &str);
-		kputc(',', &str);
-		//{ //deb block
-		//	char *tt = strstr(str.s, "-161728"); // delete,debug
-		//	if (tt) {
-		//		printf("Before %s, ncigar: %d\n", str.s, t.n_cigar);
-		//		for (k = 0; k < t.n_cigar; ++k) printf("%d\n", t.cigar[k]>>4);
-		//	}
-		//}
-		for (k = 0; k < t.n_cigar; ++k) {
-			kputw(t.cigar[k]>>4, &str);
-			kputc("MIDSHN"[t.cigar[k]&0xf], &str);
-		}
-		kputc(',', &str); kputw(t.NM, &str);
-		if (opt->flag & MEM_F_XB) {
-			kputc(',', &str); kputw(t.score, &str);
-			kputc(',', &str); kputw(t.mapq, &str);
-		}
-		kputc(';', &str);
-		free(t.cigar);
+				ops = t_memo_ops.data() + e.off; n_ops = e.n_cigar; NM = e.NM;
+			} else {
+				t_ops.clear();
+				NM = mem_reg2aln_core(opt, bns, pac, l_query, query, p, meth_orig_query, &t_ops);
+				ops = t_ops.data(); n_ops = (int)t_ops.size();
+			}
+			kstring_t *xs = &aln[r];
 #ifdef BWA_XA6_STATS
-        if (stats_on) {
-            const int discard = !mem_reg2sam_emits_region(opt, a, r);
-            ++xa6_stats.entries[stats_pe][discard];
-            xa6_stats.bytes[stats_pe][discard] += str.l;
-            if (aln[r].l == 0) ++xa6_stats.tags[stats_pe][discard];
-        }
+			const size_t entry0 = xs->l;
 #endif
-		kputsn(str.s, str.l, &aln[r]);
+			mem_reg2xa_append(opt, bns, l_query, p, ops, n_ops, NM, xs);
+#ifdef BWA_XA6_STATS
+			if (stats_on) {
+				const int discard = !mem_reg2sam_emits_region(opt, a, r);
+				++xa6_stats.entries[stats_pe][discard];
+				xa6_stats.bytes[stats_pe][discard] += xs->l - entry0;
+				if (entry0 == 0) ++xa6_stats.tags[stats_pe][discard];
+			}
+#endif
+		}
 	}
 	XA = (char**) calloc(a->n, sizeof(char*));
     xassert(XA != NULL, "out of memory: XA");
@@ -229,6 +227,6 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
 end_gen_alt:
 	if (has_alt != has_alt_stack) free(has_alt);
 	if (!out_hn) free(cnt); // else cnt was handed to *out_hn; caller frees it
-	free(aln); free(str.s);
+	free(aln);
 	return XA;
 }

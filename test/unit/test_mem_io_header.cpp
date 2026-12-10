@@ -18,18 +18,25 @@
 //     and then the basename's last dotted suffix; carriage returns and trailing
 //     newlines removed; NULL when the file is empty.
 //   - bwa_print_sam_hdr2: @HD, the @SQ block, the sidecar's other lines, the
-//     -H/-R lines, then @PG.
+//     -H/-R lines, then @PG; a failed write of the header is fatal and names
+//     the output (out_name, "-" when NULL), as a failed record write does,
+//     also when the write returned its full length but left the stream's
+//     error flag set.
 
 #include "doctest/doctest.h"
+#include "run_in_child.h"
 #include "stderr_capture.h"
 #include "temp_dir.h"
 
 #include "bwa.h"
 
+#include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 
 // The @PG line main() builds (src/bwa.cpp defines it; bwa.h does not declare it).
 extern char *bwa_pg;
@@ -154,7 +161,7 @@ TEST_CASE("mem_io header: the SAM header orders sidecar lines, then -H/-R lines,
         size_t len = 0;
         FILE *fp = open_memstream(&buf, &len);
         REQUIRE(fp != NULL);
-        bwa_print_sam_hdr2(&bns, sidecar, hdr, fp, NULL);
+        bwa_print_sam_hdr2(&bns, sidecar, hdr, fp, NULL, NULL);
         REQUIRE(fclose(fp) == 0);
         std::string text(buf, len);
         free(buf);
@@ -166,4 +173,85 @@ TEST_CASE("mem_io header: the SAM header orders sidecar lines, then -H/-R lines,
           == "@HD\tVN:1.5\tSO:unsorted\tGO:query\n@SQ\tSN:chrA\tLN:1000\tM5:aa\n@SQ\tSN:chrB\tLN:500\n"
              "@CO\tsidecar\n@CO\tone\n@CO\ttwo\n@RG\tID:g\tSM:s\n" + pg);
     free(hdr);
+}
+
+TEST_CASE("mem_io header: a failed header write is fatal and names the output"
+          * doctest::test_suite("unit/mem_io")) {
+    // A header larger than the output's 4096-byte buffer reaches the
+    // descriptor from bwa_print_sam_hdr2 itself, before any record (with
+    // BWA_MEM3_OUT_BUFFER=4096, for instance). Portable, unlike /dev/full: a
+    // pipe whose reader has gone fails that write with EPIPE once SIGPIPE is
+    // ignored.
+    GlobalsGuard guard;
+    bntann1_t ann;
+    memset(&ann, 0, sizeof(ann));
+    ann.len = 1000;
+    ann.name = const_cast<char *>("chrA");
+    ann.anno = const_cast<char *>("");
+    bntseq_t bns;
+    memset(&bns, 0, sizeof(bns));
+    bns.l_pac = 1000;
+    bns.n_seqs = 1;
+    bns.anns = &ann;
+    std::string pg = "@PG\tID:bwa-mem3\tPN:bwa-mem3\tVN:test\n";
+    bwa_pg = const_cast<char *>(pg.c_str());
+    const std::string co = "@CO\t" + std::string(8192, 'x');
+
+    bwa_tests::TempDir dir;
+    const std::string err = dir.file("err.txt");
+    auto write_hdr_in_child = [&](const char *out_name) {
+        return bwa_tests::run_in_child([&] {
+            signal(SIGPIPE, SIG_IGN);
+            sigset_t pipe_only;
+            sigemptyset(&pipe_only);
+            sigaddset(&pipe_only, SIGPIPE);
+            if (sigprocmask(SIG_UNBLOCK, &pipe_only, nullptr) != 0) _exit(8);
+            int fds[2];
+            if (pipe(fds) != 0) _exit(4);
+            close(fds[0]);
+            FILE *fp = fdopen(fds[1], "w");
+            if (fp == NULL) _exit(5);
+            if (setvbuf(fp, NULL, _IOFBF, 4096) != 0) _exit(6);
+            bwa_print_sam_hdr2(&bns, NULL, co.c_str(), fp, NULL, out_name);
+            _exit(9);  // reached only when the header write was not reported
+        }, err.c_str());
+    };
+    auto err_text = [&] {
+        FILE *fp = fopen(err.c_str(), "rb");
+        REQUIRE(fp != NULL);
+        fclose(fp);
+        return dir.read("err.txt");
+    };
+    SUBCASE("an -o path is named") {
+        const int st = write_hdr_in_child("out.sam");
+        REQUIRE(WIFEXITED(st));
+        CHECK(WEXITSTATUS(st) == EXIT_FAILURE);
+        CHECK(err_text() == std::string("[bwa_print_sam_hdr2] failed to write SAM output 'out.sam': ")
+                                + strerror(EPIPE) + "\n");
+    }
+    SUBCASE("stdout (NULL) is named \"-\"") {
+        const int st = write_hdr_in_child(NULL);
+        REQUIRE(WIFEXITED(st));
+        CHECK(WEXITSTATUS(st) == EXIT_FAILURE);
+        CHECK(err_text() == std::string("[bwa_print_sam_hdr2] failed to write SAM output '-': ")
+                                + strerror(EPIPE) + "\n");
+    }
+    SUBCASE("a write that returns its full length but sets the stream's error flag") {
+        // glibc's line-buffered fwrite can take every byte while its flush
+        // fails (EFBIG past RLIMIT_FSIZE), leaving only the error flag set;
+        // the later flush and close then succeed. Here the flag is set first
+        // (a read from a write-only stream) and the header fits the buffer,
+        // so fwrite returns the full length and only ferror shows the error.
+        const int st = bwa_tests::run_in_child([&] {
+            FILE *fp = fopen(dir.file("flag.sam").c_str(), "w");
+            if (fp == NULL) _exit(5);
+            if (fgetc(fp) != EOF || !ferror(fp)) _exit(6);
+            bwa_print_sam_hdr2(&bns, NULL, NULL, fp, NULL, "flag.sam");
+            _exit(9);  // reached only when the stream error was not reported
+        }, err.c_str());
+        REQUIRE(WIFEXITED(st));
+        CHECK(WEXITSTATUS(st) == EXIT_FAILURE);
+        const std::string want = "[bwa_print_sam_hdr2] failed to write SAM output 'flag.sam': ";
+        CHECK(err_text().compare(0, want.size(), want) == 0);
+    }
 }

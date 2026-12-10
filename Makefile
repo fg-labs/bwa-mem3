@@ -512,7 +512,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/kstring.o src/bntseq.o src/bwamem.o src/seed_order.o src/profiling.o \
 			src/compat_target.o \
 			src/FMI_search.o src/fmi_seed_api.o src/read_index_ele.o src/bwamem_pair.o src/bwa.o \
-			src/bwamem_extra.o src/kopen.o src/bam_writer.o src/meth_bam.o \
+			src/bwamem_extra.o src/kopen.o src/bam_writer.o src/hts_output.o src/meth_bam.o \
 			src/meth_xm.o src/meth_opts.o src/meth_model.o \
 			src/packed_text.o src/fm_index_writer.o src/index_prelude.o \
 			src/system.o src/libsais_build.o \
@@ -1608,6 +1608,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3=./bwa-mem3 ./test/regression/repeat_chain_extension_window.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/seed_scratch_mixed_blocks.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/thp_check_smoke.sh
+	BWA_MEM3=./bwa-mem3 FIXTURES=./test/fixtures ./test/regression/bam_writer_fault_injection.sh
 	./test/help_prescan_test.sh --list-only
 	./test/regression/mem_cli_selftest.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_cli_basics.sh

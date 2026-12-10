@@ -50,8 +50,14 @@
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
 #           the file's non-header line appears nowhere in the output.
 #   --bam   --bam=6 with -C and -R, decoded with samtools, equals the SAM text.
+#           --bam -o into a missing directory exits 1 naming the path, and -v 4
+#           -t 20 --bam=6 reports the default deflate pool, 5 threads.
 #   -V      against a copy of the reference whose ctg1 header carries the
 #           description "first contig<TAB>desc": XR:Z:first contig desc.
+#   OUT_BUFFER  BWA_MEM3_OUT_BUFFER=0 (the C library's buffer), =4096 and
+#           =268435456 (the accepted range's ends) give the default run's SAM with
+#           no warning, as does -o; a value that is not 0 or a byte count in
+#           4096..268435456 is reported on stderr and the default kept.
 #   -p      interleaved pairs with a single-end read between them: the single
 #           read stays in its input position as a single-end record; without
 #           it, -p on one interleaved file equals the two-file run byte for
@@ -391,10 +397,57 @@ else
     mem_cli_skip "--bam=6 decodes to the SAM text" "samtools not installed"
 fi
 
+# A --bam output that cannot be opened is a failed run naming the path, and -v 4
+# reports the default deflate pool (levels 4-9: max(4, -t / 4)). Neither needs
+# samtools: no BAM is read back.
+mem_cli_mem_status "$tier" "$work/bam_open.out" --bam -o "$work/no/such/dir/x.bam" "$ref" "$work/fmt.fq"
+mem_cli_expect "--bam to an unopenable -o path exits 1" 1 "$MEM_CLI_STATUS"
+bam_open_err=no
+grep -qxF "ERROR: failed to open BAM writer at '$work/no/such/dir/x.bam': No such file or directory" \
+    "$work/bam_open.out.err" && bam_open_err=yes
+mem_cli_expect "--bam to an unopenable -o path names it and the cause" yes "$bam_open_err"
+mem_cli_mem "$tier" "$work/bam_pool.bam" -v 4 -t 20 --bam=6 "$ref" "$work/fmt.fq"
+mem_cli_expect "-v 4 reports the default --bam=6 pool at -t 20" \
+    "[0000] bam_threads: 5 (--bam=6, -t 20, default)" \
+    "$(grep -F '[0000] bam_threads:' "$work/bam_pool.bam.err" || echo none)"
+
 # --- -V --------------------------------------------------------------------------
 mem_cli_mem "$tier" "$(out v_opt)" -V "$vref" "$work/fmt.fq"
 mem_cli_expect "-V XR from the ctg1 description, TAB as space" "first contig desc" \
     "$(mem_cli_tag "$(mem_cli_primary "$(out v_opt)" exact)" XR)"
+
+# --- BWA_MEM3_OUT_BUFFER -------------------------------------------------------------
+# The SAM output buffer size changes only how the bytes are cut into writes.
+BWA_MEM3_OUT_BUFFER=0 mem_cli_mem "$tier" "$(out obuf0)" "$ref" "$work/fmt.fq"
+mem_cli_same_file "BWA_MEM3_OUT_BUFFER=0 (C library buffer) gives the default SAM" "$sam" "$(out obuf0)"
+# The 4096-byte leg needs output several times the buffer, so records are cut
+# across buffer flushes: the four reads, 32 times over.
+for _ in $(seq 32); do cat "$work/fmt.fq"; done > "$work/fmt32.fq"
+mem_cli_mem "$tier" "$(out obuf_big)" "$ref" "$work/fmt32.fq"
+BWA_MEM3_OUT_BUFFER=4096 mem_cli_mem "$tier" "$(out obuf4k)" "$ref" "$work/fmt32.fq"
+obuf_big_bytes=$(wc -c < "$(out obuf_big)" | tr -d ' ')
+mem_cli_expect "the BWA_MEM3_OUT_BUFFER=4096 leg's output spans several buffers" yes \
+    "$([ "$obuf_big_bytes" -gt 16384 ] && echo yes || echo "no ($obuf_big_bytes bytes)")"
+mem_cli_same_file "BWA_MEM3_OUT_BUFFER=4096 gives the default SAM" "$(out obuf_big)" "$(out obuf4k)"
+BWA_MEM3_OUT_BUFFER=268435456 mem_cli_mem "$tier" "$(out obuf_max)" "$ref" "$work/fmt.fq"
+mem_cli_same_file "BWA_MEM3_OUT_BUFFER=268435456 gives the default SAM" "$sam" "$(out obuf_max)"
+# A valid size is used, not reported: a range check that rejected an end of the
+# range would fall back to the default with the same bytes, so only the absence
+# of the warning shows it.
+for leg in obuf0:0 obuf4k:4096 obuf_max:268435456; do
+    obuf_warn=no
+    grep -q "WARNING: BWA_MEM3_OUT_BUFFER" "$(out "${leg%%:*}").err" && obuf_warn=yes
+    mem_cli_expect "BWA_MEM3_OUT_BUFFER=${leg#*:} is accepted without a warning" no "$obuf_warn"
+done
+mem_cli_mem "$tier" "$work/obuf.log" -o "$work/obuf_o.sam" "$ref" "$work/fmt.fq"
+mem_cli_same_file "-o with the default buffer gives the stdout SAM" "$sam" "$work/obuf_o.sam"
+for v in abc 4095 -1 268435457; do
+    BWA_MEM3_OUT_BUFFER="$v" mem_cli_mem "$tier" "$(out obuf_bad)" "$ref" "$work/fmt.fq"
+    mem_cli_same_file "BWA_MEM3_OUT_BUFFER=$v keeps the default: same SAM" "$sam" "$(out obuf_bad)"
+    obuf_warn=no
+    grep -q "WARNING: BWA_MEM3_OUT_BUFFER='$v' is not 0 or a byte count" "$(out obuf_bad).err" && obuf_warn=yes
+    mem_cli_expect "BWA_MEM3_OUT_BUFFER=$v is reported on stderr" yes "$obuf_warn"
+done
 
 # --- -p ----------------------------------------------------------------------------
 pr="$(out pairs)"

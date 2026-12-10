@@ -142,14 +142,16 @@ Emit BAM instead of SAM. `N` controls BGZF compression: `0` (default when
 CPU and is the recommended mode for piping to `samtools sort`. Values `1`–`9`
 select increasing BGZF deflate levels; use `--bam=6` or `--bam=9` only when
 writing directly to final storage without a downstream sort step.
+Uncompressed BAM, like SAM, is not synced to disk when the run ends;
+compressed BAM is (see [Output → Output format](../user-guide/output.md#output-format)).
 
 For compressed output (`--bam=1..9`) the BGZF deflate is parallelized across a
-thread pool sized by `--bam-threads`, which defaults to the integer `-t/8`; at
-`-t >= 8` this keeps serial compression from being the throughput bottleneck on
-the measured WGS workload (the benefit is workload- and platform-dependent — the
+thread pool sized by `--bam-threads`, which defaults to `max(2, -t/8)` at
+`--bam=1..3` and `max(4, -t/4)` at `--bam=4..9` (integer division; 0 at
+`--bam=0`); this keeps serial compression from being the throughput bottleneck on
+the measured workloads (the benefit is workload- and platform-dependent — the
 feature notes record the benchmark's workload, host, architecture, and SIMD tier).
-Below `-t 8` the integer `-t/8` is 0, so serial compression remains the default
-there. The decoded
+The decoded
 alignment records and the compressed record bytes stay byte-identical to the
 single-threaded path (with identical batching), after excluding the `@PG CL:`
 line, which records the `--bam-threads` value and so differs between a serial and
@@ -1736,6 +1738,25 @@ other value is reported on stderr and ignored. `BWA_MEM3_STREAM_STATS=1` prints,
 for each batch that streams (every batch for SAM text, the last batch at
 `--bam=0`), how many of its reads were written early (`[0000] stream_output: N
 of M reads written early`); measurement only, the output is unchanged.
+
+SAM text goes out through a 1 MiB output buffer instead of the C library's
+default (4 KiB for a file or a pipe), so each `write(2)` carries up to 1 MiB.
+Streaming runs on one thread, and with 4 KiB writes it fell behind the faster
+SAM pass, so a larger share of each batch's records stayed in memory until the
+batch's write step. On a 2x150 bp chr21 sample at `-t 8` (clang 19, each host's
+default SIMD tier: AVX-512BW on Zen 4 and Sapphire Rapids, AVX2 on Zen 3, NEON
+on Graviton4) the larger buffer raised the share of reads written early from 44%
+to 66% (Zen 4), 65% to 71% (Sapphire Rapids), 38% to 59% (Zen 3) and 87% to 96%
+(Graviton4), cut peak RSS by 0.07 GB (Zen 4) and 0.11 GB (Zen 3), and cut CPU
+time by 0.3–2.7% on all four (about 1.2 s less system time on x86).
+`BWA_MEM3_OUT_BUFFER` sets the size in bytes: `0` keeps the C library's buffer
+(htslib's, under `--meth`), and any value from 4096 to 268435456 is used as
+given; the default is 1048576 (1 MiB). Any other value is reported on stderr and
+the default kept. Plain SAM to a terminal keeps the C library's line buffering.
+The output is byte-identical at any size. `--meth` SAM text, which htslib writes
+(also in 4 KiB pieces by default), gets the same buffer, except on a terminal,
+where it keeps htslib's own buffer, which is not flushed at each newline;
+`--meth --bam` keeps htslib's.
 
 ### Memory
 
