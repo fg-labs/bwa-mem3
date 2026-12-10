@@ -1300,8 +1300,8 @@ TEST_CASE("mem_seed_scratch_reserve: capacities only grow, and a grown buffer ho
 
 TEST_CASE("mem_seed_scratch_reserve: a block whose bases equal the matchArray capacity keeps the buffer silently"
           * doctest::test_suite("unit/mem_seed")) {
-    // _mm_realloc to the same size prints "Shringking not supported yet." and returns the
-    // buffer; the reserve must not call it when the capacity already fits the block.
+    // The reserve must not call _mm_realloc when the capacity already fits the block,
+    // and must not warn about shrinking it.
     bwa_tests::TempDir dir("mem_seed_reserve_eq");
     const int status = bwa_tests::run_in_child([] {
         // No doctest assertions in the child (SeedCache's REQUIRE included); it exits.
@@ -1313,16 +1313,16 @@ TEST_CASE("mem_seed_scratch_reserve: a block whose bases equal the matchArray ca
         if (mmc->matchArray[0] != ma || mmc->wsize_mem[0] != 1000) _exit(2);
     }, dir.file("eq.log").c_str());
     CHECK((WIFEXITED(status) && WEXITSTATUS(status) == 0));
-    CHECK(dir.read("eq.log").find("Shringking") == std::string::npos);
+    CHECK(dir.read("eq.log").find("shrinking") == std::string::npos);
 
-    // Control: a same-size _mm_realloc does print the message, so the absence check
+    // Control: a shrinking _mm_realloc does print the warning, so the absence check
     // above is not vacuous (it would be if the message were reworded).
     const int control = bwa_tests::run_in_child([] {
         void *p = _mm_realloc(nullptr, 0, 10, sizeof(SMEM));
         if (p == nullptr) _exit(3);
-        if (_mm_realloc(p, 10, 10, sizeof(SMEM)) != p) _exit(2);
+        if (_mm_realloc(p, 10, 5, sizeof(SMEM)) != p) _exit(2);
         _mm_free(p);
     }, dir.file("control.log").c_str());
     CHECK((WIFEXITED(control) && WEXITSTATUS(control) == 0));
-    CHECK(dir.read("control.log").find("Shringking") != std::string::npos);
+    CHECK(dir.read("control.log").find("shrinking") != std::string::npos);
 }
