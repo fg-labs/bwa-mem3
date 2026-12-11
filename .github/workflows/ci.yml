@@ -92,6 +92,32 @@ jobs:
       - name: No NDEBUG preprocessor gates in src/
         run: bash test/regression/ndebug_gate_lint.sh
 
+  # Source-only lint; no toolchain, no build. Its own job so the failure reads as
+  # "an array is accessed with an aligned SIMD load or store it is not aligned
+  # for": a plain stack array is only element-aligned, so such an access faults
+  # in a build whose frame leaves it off the boundary (-O0, say).
+  simd-aligned-load-lint:
+    name: Aligned SIMD access lint (src/)
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    # Source-only lint that reports in seconds; a generous ceiling so only a
+    # genuinely hung runner trips it, never a slow-but-normal one.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Runs first: the lint's PASS is indistinguishable from the PASS a lint
+      # whose matcher has stopped matching prints, so the step below only means
+      # something once the matcher has been shown to still flag unaligned arrays.
+      - name: Aligned-load lint still detects unaligned arrays
+        run: bash test/regression/simd_aligned_load_lint_selftest.sh
+
+      - name: Arrays accessed with aligned SIMD loads and stores are declared aligned
+        run: bash test/regression/simd_aligned_load_lint.sh
+
   avx2-floor-lint:
     name: AVX2 floor (pre-AVX2 x86 refused)
     if: github.event_name != 'push'
@@ -809,6 +835,11 @@ jobs:
         # (inexact SIMD Smith-Waterman) must be rejected at parse with an
         # ERROR: message rather than silently mis-aligning.
         run: BWA_MEM3=./bwa-mem3 bash test/regression/arg_range_validation.sh
+
+      - name: -v 4 debug messages each start their own line
+        # The global-alignment dump used to be written a base at a time, so at
+        # -t 8 other threads' messages landed mid-line.
+        run: BWA_MEM3=./bwa-mem3 bash test/regression/verbose_debug_whole_lines.sh
 
       - name: mem CLI helpers still fail on bad input
         # The self-test of the shell helpers the mem CLI scripts are built on,
@@ -2918,6 +2949,18 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" RESCUE_EXPECT_POST_RB_INDEX=1 \
           RESCUE_PRUNE_PYTHON_REQUIRED=1 \
           bash test/regression/rescue_prune_identity.sh
+          # The unit cases against this libbwa.a: the checks above trap there too
+          # (BSW8_ASSERT_ENVELOPE on a case that hands getScores8 a pair outside
+          # the routing envelope, say), and nothing else runs the unit binary in
+          # this build. test/Makefile appends EXTRA_CXXFLAGS to the test objects'
+          # flags as well, so the header-inline checks (ungapped_ext.h,
+          # FMI_search.h) are on in the unit cases that call them directly.
+          make -j"$(nproc)" arch=avx2 \
+            CXX=clang++-19 \
+            USE_MIMALLOC=1 \
+            EXTRA_CXXFLAGS="$DEBUG_MACRO_EXTRA_CXXFLAGS" \
+            test-binaries
+          bash test/run_unit_shards.sh ./test/bwa_mem3_tests_unit
           # BWA_MEM3_DEBUG_S1_EXIT_STATS counts the unique-match walk's exits; the
           # two lockstep parity tests, built against this libbwa.a with the same
           # flags, then require that their reads reach every exit they were
@@ -3366,6 +3409,14 @@ jobs:
           bash test/regression/meth_sam_output.sh
           BWA_MEM3_METH_PREFORMAT=1 BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/meth_alt_project.sh
+
+      - name: Run the argument range validation regression
+        # mem's option parsing and its effective-scoring checks in src/fastmap.cpp run
+        # only inside `bwa-mem3 mem`, and the regressions above pass few options. This
+        # one rejects each out-of-range value with its ERROR: message and accepts the
+        # bounds, with the instrumented binary, so main_mem's parse and reject paths
+        # land in fastmap.cpp's .gcda file.
+        run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/arg_range_validation.sh
 
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a

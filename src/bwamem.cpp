@@ -4850,8 +4850,7 @@ void mem_seed_scratch_reserve(mem_cache *mmc, int tid, int nseq, int64_t tot_len
 
     // matchArray only: round 1 emits at most one SMEM per query base, so tot_len entries
     // hold it; mem_collect_smem grows it before rounds 2 and 3 and raises wsize_mem with it.
-    // Strictly greater: at equality the buffer already fits, and _mm_realloc to the same
-    // size only prints a spurious "Shringking not supported yet." and returns it unchanged.
+    // Strictly greater: at equality the buffer already fits, so there is nothing to grow.
     if (tot_len > mmc->wsize_mem[tid])
     {
         int64_t tmp = mmc->wsize_mem[tid];
@@ -8142,10 +8141,17 @@ void seqbuf_capacity_fatal(const char *buf_name, const char *func,
 }
 
 void* _mm_realloc(void *ptr, int64_t csize, int64_t nsize, int16_t dsize) {
-    if (nsize <= csize)
+    /* Equal size: the buffer already holds nsize elements, so there is nothing
+     * to do and nothing to report. In-tree callers grow only past the current
+     * capacity, but a capacity that matches a thread's block exactly depends on
+     * which thread took which block, so a message here would make stderr vary
+     * between identical runs for any caller that regrows at equality. */
+    if (nsize == csize) return ptr;
+    if (nsize < csize)
     {
-        /* test_mem_seed_oracle.cpp matches this text (misspelling included). */
-        fprintf(stderr, "Shringking not supported yet.\n");
+        fprintf(stderr, "[W::%s] shrinking a buffer from %lld to %lld elements is not supported; "
+                        "keeping the current buffer.\n",
+                __func__, (long long)csize, (long long)nsize);
         return ptr;
     }
     void *nptr = _mm_malloc(nsize * dsize, 64);

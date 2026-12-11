@@ -9,11 +9,14 @@
 
 #include "doctest/doctest.h"
 #include "../../src/bwamem.h"
+#include "stderr_capture.h"
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 
-TEST_CASE("_mm_realloc: int64 buffer growth preserves every element") {
+TEST_CASE("_mm_realloc: int64 buffer growth preserves every element"
+          * doctest::test_suite("unit/bwamem")) {
     // csize/nsize are element counts in the caller convention (see
     // bwamem.cpp:903 sa_coord realloc). dsize is sizeof(int64_t) = 8.
     const int64_t csize = 4;     // 4 int64 elements pre-grow
@@ -37,7 +40,8 @@ TEST_CASE("_mm_realloc: int64 buffer growth preserves every element") {
     _mm_free(grown);
 }
 
-TEST_CASE("_mm_realloc: lazy-init from NULL with csize=0 is safe") {
+TEST_CASE("_mm_realloc: lazy-init from NULL with csize=0 is safe"
+          * doctest::test_suite("unit/bwamem")) {
     // Mirrors bwamem.cpp:1061 first-grow path: matchArray[tid] starts NULL
     // with wsize_mem[tid]=0, then grows to a positive count. _mm_realloc
     // must not segfault on memcpy(nptr, NULL, 0) and must return a usable
@@ -55,7 +59,8 @@ TEST_CASE("_mm_realloc: lazy-init from NULL with csize=0 is safe") {
     _mm_free(grown);
 }
 
-TEST_CASE("_mm_realloc: byte-buffer growth (dsize=1) preserves elements") {
+TEST_CASE("_mm_realloc: byte-buffer growth (dsize=1) preserves elements"
+          * doctest::test_suite("unit/bwamem")) {
     // dsize=1 hits an arm of the bug-free path (csize == csize*dsize) — sanity
     // check that the fix doesn't regress the seqBuf* callsites that pass
     // sizeof(uint8_t).
@@ -72,4 +77,49 @@ TEST_CASE("_mm_realloc: byte-buffer growth (dsize=1) preserves elements") {
     for (int64_t i = 0; i < csize; ++i) CHECK(grown[i] == (uint8_t)(0xA0 + i));
 
     _mm_free(grown);
+}
+
+TEST_CASE("_mm_realloc: a regrow to the current size is a silent no-op"
+          * doctest::test_suite("unit/bwamem")) {
+    // A regrow to the current size used to print "Shringking not supported yet."
+    // When the SMEM scratch regrew at equality, the count on stderr depended on
+    // which thread took which block. Equal size must return the buffer unchanged
+    // and print nothing.
+    const int64_t n = 16;
+    const int16_t dsize = sizeof(int64_t);
+    int64_t *buf = (int64_t *)_mm_malloc((size_t)n * dsize, 64);
+    REQUIRE(buf != nullptr);
+    for (int64_t i = 0; i < n; ++i) buf[i] = i * 3;
+
+    bwa_tests::StderrCapture capture;
+    int64_t *same = (int64_t *)_mm_realloc(buf, n, n, dsize);
+    const std::string err = capture.text();
+
+    CHECK(same == buf);
+    CHECK(err.empty());
+    for (int64_t i = 0; i < n; ++i) CHECK(same[i] == i * 3);
+
+    _mm_free(same);
+}
+
+TEST_CASE("_mm_realloc: a shrink keeps the buffer and says so"
+          * doctest::test_suite("unit/bwamem")) {
+    // Shrinking is not implemented: the buffer comes back unchanged, with one
+    // warning naming the function and both sizes.
+    const int64_t n = 16;
+    const int16_t dsize = sizeof(int64_t);
+    int64_t *buf = (int64_t *)_mm_malloc((size_t)n * dsize, 64);
+    REQUIRE(buf != nullptr);
+    for (int64_t i = 0; i < n; ++i) buf[i] = i * 5;
+
+    bwa_tests::StderrCapture capture;
+    int64_t *kept = (int64_t *)_mm_realloc(buf, n, n / 2, dsize);
+    const std::string err = capture.text();
+
+    CHECK(kept == buf);
+    CHECK(err == "[W::_mm_realloc] shrinking a buffer from 16 to 8 elements is not supported; "
+                 "keeping the current buffer.\n");
+    for (int64_t i = 0; i < n; ++i) CHECK(kept[i] == i * 5);
+
+    _mm_free(kept);
 }

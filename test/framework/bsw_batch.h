@@ -9,6 +9,7 @@
 #define BWA_TESTS_BSW_BATCH_H
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -28,6 +29,15 @@ extern "C" IBandedPairWiseSW *make_bsw_kernel_rowalt(int, int, int, int, int, in
 #endif
 
 namespace bwa_tests {
+
+/// Whether the dev A/B hook BWAMEM3_DISABLE_BSW8 is set for this process, parsed
+/// as bsw8_envelope_ok parses it: then that function admits no pair, so a case
+/// that scores only the pairs it admits has nothing to score and skips.
+inline bool bsw8_disabled()
+{
+    const char *e = std::getenv("BWAMEM3_DISABLE_BSW8");
+    return e && std::atoi(e);
+}
 
 /// A batch of extension jobs laid out as the kernels read it: pair q has id q, and seqid
 /// 1000 + q / regid 7q + 3 (distinct, so a caller that permutes the array can be read back by

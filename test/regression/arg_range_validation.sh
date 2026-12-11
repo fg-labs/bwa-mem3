@@ -3,12 +3,15 @@
 #
 # Asserts that `mem` rejects, at parse time and with a clear ERROR: message, a
 # non-positive gap-extension penalty (-E), a non-positive insert-size standard
-# deviation (-I mean,std), a negative gap-open penalty (-O) and a band width
-# (-w) outside 0..536870911:
+# deviation (-I mean,std), a minimum seed length (-k) outside 1..65535, a negative
+# gap-open penalty (-O) and a band width (-w) outside 0..536870911:
 #   - -E 0 divides by zero in cal_max_gap; the (int) cast of the inf/NaN result
 #     is UB that resolves differently per architecture (arch-divergent bands).
 #   - -I mean,0 divides by zero in mem_pair; the NaN collapses every pair score
 #     to 0 and silently disables pair-aware placement.
+#   - -k 0 lets mate rescue keep an empty score-0 hit, which aborts in
+#     mem_reg2aln, and a -k times -A above 65535 spills out of the 16-bit
+#     rescue threshold field (see the -k checks below).
 #   - -O -1 makes a gap open cheaper than an extension, which the SIMD
 #     Smith-Waterman kernels do not compute exactly (see the -O checks below).
 #   - -w -1 inverts the reference window and aborts; -w -50 lets the banded
@@ -150,6 +153,22 @@ check_reject "-c -1" "ERROR: -c max occurrences must be a positive integer" -c -
 check_reject "-c 5abc" "ERROR: -c max occurrences must be a positive integer" -c 5abc
 check_reject "-c 4294967297" "ERROR: -c max occurrences must be a positive integer" -c 4294967297
 
+# -k is the minimum seed length, and mate rescue keeps a hit whose score reaches
+# it, so at -k 0 the rescue kept the empty score-0 hit of an unalignable mate
+# and mem_reg2aln aborted on its zero-length region. atoi() accepted 0, negative
+# values and trailing garbage; reject them at parse.
+check_reject "-k 0" "ERROR: -k minimum seed length must be a positive integer" -k 0
+check_reject "-k -1" "ERROR: -k minimum seed length must be a positive integer" -k -1
+check_reject "-k 19abc" "ERROR: -k minimum seed length must be a positive integer" -k 19abc
+check_reject "-k 4294967315" "ERROR: -k minimum seed length must be a positive integer" -k 4294967315
+# The rescue passes -k times -A to ksw in the low 16 bits of a flag word, so a
+# larger product would spill into the flags: -k is capped at 65535, and the
+# effective product is checked after -A; that refusal names both factors and
+# the largest -k the effective -A allows.
+check_reject "-k 65536" "ERROR: -k minimum seed length must be a positive integer" -k 65536
+check_reject "-k 517 -A 127 -B 4" "ERROR: the mate-rescue score threshold (-k times -A) is 65659 (-k 517 times -A 127); it must be at most 65535, the largest threshold the alignment kernels carry, so at -A 127 -k can be at most 516" -k 517 -A 127 -B 4
+check_reject "-k 32768 -A 2" "ERROR: the mate-rescue score threshold (-k times -A) is 65536" -k 32768 -A 2
+
 # check_accept <description> <mem-args...>: the options pass validation. The
 # run still fails (the /dev/null index does not exist), so require evidence it
 # got as far as loading the index -- an error naming one of the index files
@@ -228,6 +247,9 @@ check_reject "-E 536870906" "ERROR: the effective gap open plus extension penalt
 # The last accepted values, the shipped presets and --meth's scaled defaults
 # pass validation.
 check_accept "defaults"
+check_accept "-k 1" -k 1
+check_accept "-k 65535" -k 65535
+check_accept "-k 516 -A 127 -B 4" -k 516 -A 127 -B 4
 check_accept "-A 1" -A 1
 check_accept "-A 2" -A 2
 check_accept "-A 32" -A 32
@@ -284,4 +306,4 @@ if [[ ${got%% *} != 4 ]]; then
     exit 1
 fi
 
-echo "PASS: arg_range_validation (-E, -I, and -c reject non-positive, -O rejects negative, -w rejects values outside 0..536870911, -A, -B, -d, -U and the effective gap penalties are range-checked, -T must be an int and is applied to output, -O and -I reject a first value with no digits, and all reject non-finite, out-of-range, and trailing-garbage values)"
+echo "PASS: arg_range_validation (-E, -I, -c and -k reject non-positive, -k and -k times -A are capped at 65535, -O rejects negative, -w rejects values outside 0..536870911, -A, -B, -d, -U and the effective gap penalties are range-checked, -T must be an int and is applied to output, -O and -I reject a first value with no digits, and all reject non-finite, out-of-range, and trailing-garbage values)"

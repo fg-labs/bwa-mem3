@@ -437,10 +437,10 @@ does not hold, so each such hit is regenerated on its own. Every other hit is re
 
 ## Degenerate numeric inputs (fail-fast, not silent)
 
-Six kinds of degenerate command line that upstream bwa/bwa-mem2 accept but then mishandle
+Seven kinds of degenerate command line that upstream bwa/bwa-mem2 accept but then mishandle
 are now rejected at parse; for the first two the underlying divides are also guarded defensively
 ([#460](https://github.com/fg-labs/bwa-mem3/pull/460)).
-All six change behavior **only** on these degenerate inputs (one exception in the scoring item, noted there); all valid inputs are
+All seven change behavior **only** on these degenerate inputs (one exception in the scoring item, noted there); all valid inputs are
 byte-identical — the full byte-identity suite (the `wgs-5M` / `wes-5M` / `hic-1M`
 alignment-record streams on x86 with the `c6a`/`c8g` cross-architecture check
 described above, plus the CI record-level phiX paired-end regression on the
@@ -508,6 +508,23 @@ non-degenerate input:
   trailing characters (`-T 30x`) silently keeps its numeric prefix, and a
   value outside `int` wraps. `-T` must now be a complete integer in the `int`
   range; negative values are still accepted.
+- **A `-k` outside 1..65535, or a `-k` times `-A` above 65535**
+  ([#655](https://github.com/fg-labs/bwa-mem3/issues/655), fixed in
+  [#882](https://github.com/fg-labs/bwa-mem3/pull/882)): upstream parses
+  `-k` (the minimum seed length) with `atoi`, so `-k 0`, negative values,
+  non-numeric values and trailing characters (`-k 19abc`) are accepted. The
+  minimum seed length also gates mate rescue, which keeps a Smith-Waterman hit
+  whose score reaches it. At `-k 0` this aligner's rescue kept the empty
+  score-0 hit of an unalignable mate (an all-`N` read), which became a
+  zero-length region that `mem_reg2aln` could not give a CIGAR, and the run
+  aborted. The rescue also passes `-k` times `-A` to the kernels in the low 16
+  bits of a flag word, as upstream does, so a larger product spills into the
+  flag bits above it (`0x10000` selects the 8-bit kernel) and leaves a
+  different threshold behind. `-k` must now be a complete integer in
+  1..65535, and the effective `-k` times `-A` at most 65535; the refusal names
+  both factors and the largest `-k` the effective `-A` allows. Independently,
+  the rescue now never turns an empty score-0 hit into a region, which cannot
+  change output at any `-k` of 1 or more.
 
 ## What is preserved
 

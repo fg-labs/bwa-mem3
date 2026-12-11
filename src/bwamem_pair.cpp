@@ -3917,7 +3917,8 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                  * staged seqBufRef/seqBufQer below, so a negative value here
                  * is a heap overrun rather than a wrong answer. re > rb holds
                  * only through the enclosing `re - rb >= opt->min_seed_len`
-                 * guard, and -k is an unvalidated atoi, so keep the check live
+                 * guard, and a library caller can set min_seed_len to anything
+                 * (the -k parser holds it to 1..65535), so keep the check live
                  * in every build (cf. the post-grow capacity xasserts below). */
                 xassert(sp.len1 >= 0 && sp.len2 >= 0,
                         "mate rescue: negative reference-window or mate length");
@@ -4268,7 +4269,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 aln = *(*myaln + index);
 
             memset(&b, 0, sizeof(mem_alnreg_t));
-            if (aln.score >= opt->min_seed_len && aln.qb >= 0 && aln.qe < l_ms) { // something goes wrong if aln.qb < 0, or if aln.qe runs past the read
+            if (matesw_hit_usable(aln, opt->min_seed_len, l_ms)) { // something goes wrong if aln.qb < 0, or if aln.qe runs past the read
                 b.rid = a->rid;
                 b.is_alt = a->is_alt;
                 b.qb = is_rev? l_ms - (aln.qe + 1) : aln.qb;

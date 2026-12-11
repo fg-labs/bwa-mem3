@@ -2816,6 +2816,12 @@ static void update_a(mem_opt_t *opt, const mem_opt_t *opt0)
  *   - o + e: cells outside ksw_global2's band hold MINUS_INF (-2^30), and a gap
  *     state derived from one subtracts o + e twice more before it is discarded,
  *     so -2^30 - 2 * (o + e) must stay in int: o + e <= 2^29 - 1.
+ *   - min_seed_len * a: the mate-rescue score threshold, which the rescue
+ *     passes to ksw/kswv in the low 16 bits of the xtra word (KSW_XSUBO |
+ *     KSW_XSTART | minsc). A larger product spills into the flag bits above it
+ *     (0x10000 is KSW_XBYTE) and leaves a different threshold in the low bits,
+ *     so it must be at most 0xffff. -k is parsed to 1..0xffff and is not
+ *     scaled by -A, but the product still depends on both.
  * The sign constraints need no check here: -O >= 0, -E >= 1, -d >= 0 and
  * -U >= 0 hold at parse, the -x presets and --meth defaults set positive
  * values, and update_a() only multiplies by a positive -A. */
@@ -2837,6 +2843,14 @@ static int check_effective_scoring(const mem_opt_t *opt)
                         "alignment kernels' gap scores stay in range (check -O, -E and -A)\n",
                 (long long)opt->o_del + opt->e_del, (long long)opt->o_ins + opt->e_ins,
                 (long long)oe_max);
+        return -1;
+    }
+    if ((int64_t)opt->min_seed_len * opt->a > 0xffff) {
+        fprintf(stderr, "ERROR: the mate-rescue score threshold (-k times -A) is %lld (-k %d times "
+                        "-A %d); it must be at most %d, the largest threshold the alignment kernels "
+                        "carry, so at -A %d -k can be at most %d\n",
+                (long long)opt->min_seed_len * opt->a, opt->min_seed_len, opt->a, 0xffff, opt->a,
+                0xffff / opt->a);
         return -1;
     }
     return 0;
@@ -2916,7 +2930,8 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "    -t INT        number of threads, up to %d; values above %d are\n"
                      "                  clamped to %d [%d]\n",
             MAX_THREADS, MAX_THREADS, MAX_THREADS, opt->n_threads);
-    fprintf(stderr, "    -k INT        minimum seed length [%d]\n", opt->min_seed_len);
+    fprintf(stderr, "    -k INT        minimum seed length, 1..%d; -k times -A at most %d [%d]\n",
+            0xffff, 0xffff, opt->min_seed_len);
     fprintf(stderr, "    -w INT        band width for banded alignment, 0..%d [%d]\n", INT_MAX >> 2, opt->w);
     fprintf(stderr, "    -d INT        off-diagonal X-dropoff, non-negative [%d]\n", opt->zdrop);
     fprintf(stderr, "    -r FLOAT      look for internal seeds inside a seed longer than {-k} * FLOAT [%g]\n", opt->split_factor);
@@ -3537,7 +3552,27 @@ int main_mem(int argc, char *argv[])
     while ((c = getopt_long(argc, argv, "51qpaMCSPVYjuk:c:v:s:r:t:R:A:B:O:E:U:w:L:d:T:Q:D:m:I:N:W:x:G:h:y:K:X:H:o:f:z:",
                             long_opts, NULL)) >= 0)
     {
-        if (c == 'k') opt->min_seed_len = atoi(optarg), opt0.min_seed_len = 1;
+        if (c == 'k') {
+            /* -k is the minimum seed length, and min_seed_len also gates mate
+             * rescue (a hit is kept when its score reaches it). atoi() let 0,
+             * negatives and garbage through: at -k 0 the rescue kept an empty
+             * score-0 hit, which reached mem_reg2aln as a zero-length region
+             * and aborted. Reject anything that is not a complete positive
+             * integer. The upper bound is the rescue threshold's: -k times -A
+             * travels in the low 16 bits of ksw's xtra word, so check
+             * effective scoring holds the product to 0xffff, and nothing
+             * above 0xffff passes at any -A. */
+            int64_t v;
+            if (parse_bounded_i64(optarg, 1, 0xffff, &v) != 0) {
+                fprintf(stderr, "ERROR: -k minimum seed length must be a positive integer in 1..%d (got %s)\n",
+                        0xffff, optarg);
+                free(opt);
+                if (out_opened) fclose(aux.fp);
+                return 1;
+            }
+            opt->min_seed_len = (int)v;
+            opt0.min_seed_len = 1;
+        }
         else if (c == OPT_MIN_EXT_LEN) opt->min_ext_len = atoi(optarg), opt0.min_ext_len = 1;
         else if (c == OPT_MAX_EXTEND_CHAINS) opt->max_extend_chains = atoi(optarg), opt0.max_extend_chains = 1;
         else if (c == OPT_EXTEND_TIE_FRAC) {

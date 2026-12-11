@@ -850,9 +850,29 @@ static uint32_t *bwa_gen_cigar4_m(const int8_t *mat, const bntseq_t *bns, int o_
         } else {
             // NW alignment
             if (bwa_verbose >= 4) {
-                fprintf(stderr, "* Global bandwidth: %d\n", w);
-                fprintf(stderr, "* Global ref:   "); for (i = 0; i < rlen; ++i) fputc("ACGTN"[(int)bwa_ref_base<M>(rseq[i])], stderr); fputc('\n', stderr);
-                fprintf(stderr, "* Global query: "); for (i = 0; i < l_query; ++i) fputc("ACGTN"[(int)query[i]], stderr); fputc('\n', stderr);
+                /* Format the three lines, then write them in one call: stdio locks
+                 * stderr per call, so a base-by-base fputc let other threads'
+                 * messages land mid-line. The buffer is sized exactly and its
+                 * allocation checked (bwa's kstring appends do not check theirs);
+                 * if the allocation fails the dump is skipped with a one-line note
+                 * (debug output only). */
+                static const char mid[] = "\n* Global query: ";
+                char head[64];
+                const int hl = snprintf(head, sizeof head, "* Global bandwidth: %d\n* Global ref:   ", w);
+                const size_t need = (size_t)hl + (size_t)rlen + (sizeof mid - 1) + (size_t)l_query + 1;
+                char *dbg = (char *)malloc(need);
+                if (dbg) {
+                    char *o = dbg;
+                    memcpy(o, head, (size_t)hl); o += hl;
+                    for (i = 0; i < rlen; ++i) *o++ = "ACGTN"[(int)bwa_ref_base<M>(rseq[i])];
+                    memcpy(o, mid, sizeof mid - 1); o += sizeof mid - 1;
+                    for (i = 0; i < l_query; ++i) *o++ = "ACGTN"[(int)query[i]];
+                    *o++ = '\n';
+                    fwrite(dbg, 1, (size_t)(o - dbg), stderr);
+                    free(dbg);
+                } else {
+                    fprintf(stderr, "* Global alignment dump skipped: out of memory\n");
+                }
             }
             *score = ksw_global2(l_query, query, rlen, rseq, M, mat, o_del, e_del, o_ins, e_ins, w, n_cigar, &cigar);
         }

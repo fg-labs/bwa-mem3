@@ -2079,7 +2079,11 @@ on how the input is batched. Single-end output needs nothing else.
 #### `-k INT` — minimum seed length
 
 Minimum exact-match seed length. Shorter seeds increase sensitivity but raise
-runtime. The default (19) is calibrated for 100–150 bp Illumina reads.
+runtime. The default (19) is calibrated for 100–150 bp Illumina reads. Must be
+an integer in 1..65535; `0`, a negative value, a larger value or a token that
+is not a complete integer is rejected at parse. `-k` times `-A` is also the
+mate-rescue score threshold, which must not exceed 65535 either (at `-A 127`,
+`-k` up to 516).
 
 #### `-w INT` — band width
 

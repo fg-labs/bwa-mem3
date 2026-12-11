@@ -6038,7 +6038,8 @@ int kswv::kswv512_16_impl(int16_t seq1SoA[],
                      int phase)
 {
     int m_b, n_b;
-    int16_t minsc[SIMD_WIDTH16] = {0}, endsc[SIMD_WIDTH16] = {0};
+    int16_t minsc[SIMD_WIDTH16] __attribute__((aligned(64))) = {0};
+    int16_t endsc[SIMD_WIDTH16] __attribute__((aligned(64))) = {0};
     uint64_t *b;
     int limit = nrow;
     

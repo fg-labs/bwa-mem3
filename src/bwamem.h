@@ -1475,6 +1475,21 @@ static inline uint64_t mem_pair_tie_key(uint64_t y, int id)
     return y ^ (uint64_t)(int64_t)(int32_t)((uint32_t)id << 8);
 }
 
+/* Whether a mate-rescue Smith-Waterman result becomes a region: its score
+ * reaches min_seed_len, it is not empty (score > 0), and its query span lies in
+ * the l_ms-base read (qb is -1 when ksw computed no start). The score > 0 term
+ * is implied by the first for any min_seed_len >= 1, which the -k parser
+ * enforces; it keeps an empty score-0 hit (tb = 0, te = -1), which would become
+ * a zero-length region that mem_reg2aln cannot give a CIGAR, out of the region
+ * list should min_seed_len ever be 0. That can still happen: mem_opt_t is
+ * public, and a library caller sets min_seed_len after mem_opt_init without
+ * passing the parser, so the guard sits here, on the one path that turns a hit
+ * into a region, rather than in the parser alone. */
+static inline bool matesw_hit_usable(const kswr_t &aln, int min_seed_len, int l_ms)
+{
+    return aln.score >= min_seed_len && aln.score > 0 && aln.qb >= 0 && aln.qe < l_ms;
+}
+
 int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
                      int64_t &pcnt, int64_t &pcnt8, kswr_t *aln,
                      int32_t, int32_t, int tid);
