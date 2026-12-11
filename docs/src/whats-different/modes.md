@@ -15,15 +15,15 @@ Keeping those two straight is the whole point of this page.
 | **`--compat=bwa-mem`** | reproduces **bwa 0.7.19**'s alignment records — *including its divergences from bwa-mem2* | `HN` suppressed, `MQ` kept | matches bwa 0.7.19 except `@PG` (still `bwa-mem3`) |
 | **`--fast`** | perf-driven — reshuffles the low-confidence tail (details below) | bwa-mem3 tags | bwa-mem3 header |
 
-`--compat` rejects any bwa-mem3-only lever that changes alignments or MAPQ, since the upstream has
-no such knob and so cannot reproduce the output at any setting. `--fast` and `--meth` are **always**
+`--compat` rejects any bwa-mem3-only lever that can change alignments or MAPQ, since the upstream has
+no such knob to reproduce its behavior. `--fast` and `--meth` are **always**
 refused — category errors, not divergences: `--fast` is an opaque multi-flag bundle, and no target
 has a bisulfite mode. The rest — `--smem-dedup`, `--adaptive-band`, `--max-extend-chains`,
-`--min-ext-len`, `--extend-tie-frac`, `--rescue-kmer`, `--supp-rep-hard-cap`, `--seed-order`,
+`--min-ext-len`, `--extend-tie-frac`, `--rescue-kmer`, `--max-rescue-window`, `--supp-rep-hard-cap`, `--seed-order`,
 `--chunk-cap`, `--proper-pair-from-emitted`, `--tie-break name` and `--alt-project` — are a hard error too, as is
 the output-only `--md none` (both targets always write `MD`), but they
 can be forced with **`--compat-allow-divergent`**, which keeps the target's output *conventions*
-with a lever engaged (output is then not byte-identical). Shared knobs the upstream also has
+with a lever engaged (byte-identity is then no longer guaranteed). Shared knobs the upstream also has
 (scoring, seeding widths, `-T`, …) are **not** guarded — changing one moves both sides to the same
 operating point.
 

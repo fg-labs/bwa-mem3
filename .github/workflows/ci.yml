@@ -2502,6 +2502,17 @@ jobs:
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
           bash test/regression/rescue_skip_options.sh
 
+      - name: --max-rescue-window drops rescues over windows longer than N
+        # Opt-in: off (unset or 0) must leave the output unchanged. A cap below
+        # a fixture's RF rescue windows must drop exactly those rescues (an
+        # exact window_drops count, with the dedup passes unchanged), and on
+        # this fixture the FR rescues, the insert-size bounds and every other
+        # record stay the same. The drop is decided from the insert-size bounds
+        # before any kernel runs, so one tier covers it.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/rescue_max_window.sh
+
       - name: --supp-rep-hard-cap repetitive-seed regression
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \

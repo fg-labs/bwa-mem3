@@ -47,6 +47,11 @@ Options:
                   as a positional). When enabled, requires --rescue-kmer. Drops
                   rescues rather than shortening them, so it can lose alignments;
                   NOT part of --fast [off]
+    --max-rescue-window INT  skip each mate rescue whose reference window (the
+                  insert-size range plus the mate's length) is longer than INT bp;
+                  insert-size inference is unchanged. Drops rescues, so it can lose
+                  alignments; opt-in, NOT byte-identical, refused by --compat
+                  (0 = no cap) [0]
     -S            skip mate rescue
     -P            skip pairing; mate rescue performed unless -S also in use
     --hic         map Hi-C reads; equivalent to -5SP (note: -P alone still runs
@@ -78,8 +83,8 @@ Options:
                   (run-specific); exclude it when comparing.
                   To stay byte-identical, --compat refuses bwa-mem3-only levers that
                   change alignments/MAPQ (--smem-dedup, --adaptive-band, --max-extend-chains,
-                  --min-ext-len, --rescue-kmer, --seed-order, --tie-break name,
-                  --alt-project), --md none
+                  --min-ext-len, --rescue-kmer, --max-rescue-window, --seed-order,
+                  --tie-break name, --alt-project), --md none
                   (the targets always write MD), and -u under bwa-mem2 (no XB:Z before
                   bwa 0.7.18); --fast and --meth are always refused.
                   Override the forceable ones with --compat-allow-divergent.

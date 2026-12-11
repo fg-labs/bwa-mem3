@@ -236,11 +236,11 @@ Caveats:
   byte-identity and for a deliberate deviation from it at once.
 - **Every other bwa-mem3-only alignment lever is likewise rejected** — a hard error naming the
   offending flags. `--smem-dedup`, `--adaptive-band`, `--max-extend-chains`, `--min-ext-len`,
-  `--extend-tie-frac`, `--rescue-kmer`, `--supp-rep-hard-cap`, `--seed-order`,
-  `--chunk-cap`, `--tie-break name` and `--alt-project` each change alignments or MAPQ in a way no upstream can
+  `--extend-tie-frac`, `--rescue-kmer`, `--max-rescue-window`, `--supp-rep-hard-cap`, `--seed-order`,
+  `--chunk-cap`, `--tie-break name` and `--alt-project` can each change alignments or MAPQ in a way no upstream can
   express, so they cannot coexist with a byte-identity target. **`--compat-allow-divergent`** downgrades this (and the
   `--proper-pair-from-emitted` case above) to a warning for a user who knowingly wants the target's
-  output conventions with a bwa-mem3 lever engaged; the output is then not byte-identical. It does
+  output conventions with a bwa-mem3 lever engaged; byte-identity is then no longer guaranteed. It does
   not relax `--fast` or `--meth`, which are category errors rather than divergences.
 - **`--compat` refuses `--md none`** ([#754](https://github.com/fg-labs/bwa-mem3/pull/754)) — it moves no alignment, but both targets always write
   `MD:Z`, so the stream cannot match them. `--compat-allow-divergent` relaxes it like the levers

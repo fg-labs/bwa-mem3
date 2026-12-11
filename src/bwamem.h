@@ -70,6 +70,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * `anchor_diagonal + read_length + band` arithmetic clear of int overflow. */
 #define MEM_RESCUE_KMER_MAX 16
 #define MEM_RESCUE_BAND_MAX 1000000
+/* Largest --max-rescue-window (mem_opt_t.max_rescue_window is an int). */
+#define MEM_MAX_RESCUE_WINDOW_MAX 2147483647
 /* K used by both bare `--rescue-kmer` and the --fast preset (the measured
  * wall-time optimum); named so the two parse sites and the help text cannot
  * drift apart. The band default is named for the same reason: mem_opt_init sets
@@ -251,6 +253,7 @@ typedef struct mem_opt_t {
     int rescue_kmer;        // k-mer-anchored banded mate rescue: 0=off, else anchor k-mer length in [1,MEM_RESCUE_KMER_MAX] (opt-in, not byte-identical)
     int rescue_band;        // half-width (bp) of the band around the k-mer anchor diagonal, in [1,MEM_RESCUE_BAND_MAX]
     int rescue_skip;        // 1 = skip the mate-rescue SW outright when no k-mer anchor clears the vote floor; requires rescue_kmer (opt-in, not byte-identical)
+    int max_rescue_window;  // --max-rescue-window: drop a mate-rescue job whose window, insert-size range plus mate length before clipping, is longer than this; 0 = no cap (opt-in, not byte-identical; rescue_window.h)
     int max_XA_hits, max_XA_hits_alt; // if there are max_hits or fewer, output them all
     int8_t mat[25];         // scoring matrix; mat[0] == 0 if unset
     /* D3 (--meth): per-hypothesis substitution matrices, built from `mat` by

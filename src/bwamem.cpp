@@ -818,6 +818,7 @@ mem_opt_t *mem_opt_init()
     o->rescue_kmer = 0;      /* off by default (opt-in, not byte-identical) */
     o->rescue_band = MEM_RESCUE_BAND_DEFAULT;
     o->rescue_skip = 0;      /* off by default; requires rescue_kmer (opt-in) */
+    o->max_rescue_window = 0; /* no cap by default (opt-in, not byte-identical) */
     o->mask_level_redun = 0.95;
     o->min_chain_weight = 0;
     o->max_chain_extend = 1<<30;

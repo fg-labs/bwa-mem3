@@ -292,8 +292,9 @@ Notes and caveats:
   Any bwa-mem3-only option that changes alignments or MAPQ is a hard error under
   `--compat`, because the upstream has no such knob and so cannot reproduce the
   output at any setting: `--smem-dedup`, `--adaptive-band`, `--max-extend-chains`,
-  `--min-ext-len`, `--extend-tie-frac`, `--rescue-kmer`, `--supp-rep-hard-cap`,
-  `--seed-order`, `--chunk-cap`,
+  `--min-ext-len`, `--extend-tie-frac`, `--rescue-kmer`,
+  [`--max-rescue-window`](#--max-rescue-window-int--skip-mate-rescue-over-long-windows-opt-in-not-byte-identical),
+  `--supp-rep-hard-cap`, `--seed-order`, `--chunk-cap`,
   [`--proper-pair-from-emitted`](#--proper-pair-from-emitted--derive-flag-0x2-from-the-emitted-alignment),
   [`--tie-break name`](#--tie-break-str--what-seeds-equal-score-tie-breaks)
   and [`--alt-project`](#--alt-project-mode--let-alt-haplotypes-decide-placement).
@@ -1158,6 +1159,48 @@ as a speed/recall trade to evaluate on your own read length, not a free win.
 **Not part of [`--fast`](#--fast--speed-preset-opt-in-not-byte-identical)**, which is a
 characterized speed preset rather than a recall trade. Combining them explicitly
 (`--fast --rescue-skip`) is supported, and the `--fast` audit line then names it.
+
+#### `--max-rescue-window INT` — skip mate rescue over long windows (opt-in, not byte-identical)
+
+Mate rescue searches, for each anchor and each pair orientation not already satisfied, a
+reference window as long as that orientation's proper-pair insert-size range plus the mate's
+length. When the range is wide, the window is too: on paired reads in a repeat such as a
+centromeric satellite, inference can give an orientation a range of tens of kilobases
+([#810](https://github.com/fg-labs/bwa-mem3/issues/810): an RF bound of 34 kb), and every rescue
+in that orientation then aligns the mate against a window that long, at a large cost in time and
+memory for reads that are often artifacts. `--max-rescue-window INT` skips each such rescue whose
+window is longer than `INT` bases, before its reference is fetched or any Smith-Waterman runs.
+
+- The window length is the insert-size range plus the mate's length, `high - low + mate length`,
+  measured **before** the window is clipped to the contig ends, so it depends only on the
+  orientation and the mate's length: within a batch the cap skips the same orientations for
+  anchors with equally long mates, wherever they lie. Different mate lengths can produce
+  different cap decisions. The bounds are inferred per batch (unless `-I` sets them), so an
+  orientation can be skipped in one batch and kept in another, and which one can move with `-K`.
+  A window exactly `INT` long is kept.
+- It is measured **before** `--rescue-kmer` narrows a window: narrowing needs the window fetched
+  and scanned, the work this option exists to avoid, so a window longer than `INT` is skipped
+  even where `--rescue-kmer` would have banded it shorter.
+- A skipped rescue is handled as one whose Smith-Waterman found nothing: it adds no region to the
+  mate's list, and the rest of mate rescue (the list's dedup, the other orientations and anchors)
+  runs as it would after such a failure. Insert-size inference and the proper-pair bounds are
+  unchanged. A mate that only such a rescue would have placed stays unmapped (or keeps its other
+  placements), and whatever used the missing region can change with it: the pair's pairing,
+  proper-pair flag, mate fields and MAPQ, and which later rescues for that mate are skipped as
+  already covered.
+- `0`, the default, sets no cap, and output excluding `@PG` is byte-identical to a run without the option. Values
+  run `0…2147483647`; anything else is an error.
+
+**Off by default; a nonzero cap can change output.** A mate that only a skipped rescue would
+have placed stays unmapped, so the output may differ from the uncapped run, bwa and bwa-mem2.
+A nonzero cap that keeps every window leaves output excluding `@PG` unchanged. `--compat`
+refuses any nonzero cap (unless `--compat-allow-divergent`), even when no window exceeds it.
+It has no effect on single-end input or with `-S`. With `BWA3_RESCUE_PRUNE_STATS=1` the
+`[RESCUE_PRUNE]` line counts over-cap candidates as `window_drops`: one per anchor and
+orientation passing the post-pass same-contig and minimum-length guard. A window the
+contig-end clip leaves too short to align, or one off the anchor's contig, is not counted.
+The cap is checked before `--rescue-skip` can decline a candidate before SW, so this count
+is not necessarily the number of avoided Smith-Waterman calls.
 
 #### `-S` — skip mate rescue
 

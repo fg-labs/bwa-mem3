@@ -226,6 +226,12 @@ For other data with genuinely large but real inserts (e.g. some long-fragment or
 mate-pair libraries), mate rescue is still meaningful — keep it, but lower `-K`
 to bound the per-batch working set rather than disabling rescue.
 
+Where only the reads with the widest inferred ranges are the problem (the centromeric-satellite
+pairs of [#810](https://github.com/fg-labs/bwa-mem3/issues/810), say, whose RF range is 34 kb),
+[`--max-rescue-window`](../cli/mem.md#--max-rescue-window-int--skip-mate-rescue-over-long-windows-opt-in-not-byte-identical)
+skips the rescues whose window is longer than a cap and runs the rest. It is opt-in and can
+change output; if every window fits, output excluding `@PG` is unchanged.
+
 > **Don't reach for `-I` here.** `-I` sets the FR distribution and skips
 > inference for the rest, so on an RF library it disables mate rescue for
 > exactly the orientation you care about. Bound the per-batch working set with
