@@ -7752,6 +7752,53 @@ TEST_CASE("aln_meth: the --known-snvs probe bounds each read's best by a verifie
     CHECK(ba::bwa_seq_close(input) == 0);
 }
 
+TEST_CASE("aln_meth: the --known-snvs probe keeps its cheapest row when that row is neither first nor last")
+{
+    // Five copies of one 50-base locus, identical once converted: the read's C at base 20 lies over
+    // a reference C (cost 0) at the third copy and over a reference T (cost M) at the other four. The
+    // probe verifies all five rows, and with this seed the exact copy's row is neither the first nor
+    // the last it verifies, so a probe that kept its first or its last verified row would bound the
+    // read at M, not 0. (In the test above the cheapest row of the two-row read is also its last.)
+    namespace ba = bwa_aln;
+    uint32_t st = 3;
+    std::string read = aln_test::lcg_dna(st, 50);
+    read[20] = 'C';
+    std::string over_t = read;
+    over_t[20] = 'T';
+    std::string contig = aln_test::lcg_dna(st, 100);
+    for (const std::string &copy : {over_t, over_t, read, over_t, over_t}) contig += copy + aln_test::lcg_dna(st, 100);
+    bwa_tests::TempDir tmp{"aln_meth_probe_mid"};
+    const std::string fa = tmp.path() + "/ref.fa";
+    REQUIRE(aln_test::write_test_fasta(fa, {{"copies", contig}}));
+    std::vector<std::string> args{"index", "--meth", fa};
+    std::vector<char *> argv;
+    for (auto &a : args) argv.push_back(&a[0]);
+    argv.push_back(nullptr);
+    bwa_tests::reset_getopt();
+    REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
+    const std::string fq = write_fq_in(tmp.path(), "probe.fq", {read});
+    FMI_search fmi((fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    struct bwt_owner_t { ba::bwt_t *p; ~bwt_owner_t() { ba::bwt_destroy(p); } } bwt_owner{ba::bwt_from_fmi(&fmi)};
+    ba::aln_meth_ref_t mr;
+    struct ref_owner_t { ba::aln_meth_ref_t *p; ~ref_owner_t() { ba::aln_meth_ref_free(p); } } ref_owner{&mr};
+    REQUIRE(ba::aln_meth_ref_load(&mr, fa.c_str(), fmi.idx->bns, 1) == 0);
+    std::unique_ptr<ba::gap_opt_t, decltype(&free)> opt_owner(ba::gap_init_opt(), &free);
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    struct input_owner_t { ba::bwa_seqio_t *p; ~input_owner_t() { if (p) ba::bwa_seq_close(p); } } input_owner{ba::bwa_seq_open(fq.c_str())};
+    REQUIRE(input_owner.p != nullptr);
+    int n = 0;
+    struct reads_owner_t { ba::bwa_seq_t *p; const int &n; ~reads_owner_t() { ba::bwa_free_read_seq(n, p); } } reads_owner{ba::bwa_read_seq(input_owner.p, 1, &n, BWA_MODE_COMPREAD, 0), n};
+    REQUIRE(n == 1);
+    int64_t upper = -1;
+    ba::aln_meth_probe_batch(bwt_owner.p, &mr, &mo, n, reads_owner.p, opt_owner.get(), 1, 1, 0, &upper);
+    CHECK(upper == 0);
+    ba::bwa_seqio_t *input = input_owner.p;
+    input_owner.p = nullptr;
+    CHECK(ba::bwa_seq_close(input) == 0);
+}
+
 TEST_CASE("aln_meth: the CIGAR byte cap retains an incomplete placement and the next read still maps")
 {
     namespace ba = bwa_aln;
