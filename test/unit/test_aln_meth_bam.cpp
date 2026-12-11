@@ -3,6 +3,7 @@
 #include "htslib/kstring.h"
 #include "doctest/doctest.h"
 #include "aln_test_ref.h"
+#include "getopt_reset.h"
 #include "temp_dir.h"
 #include "../../src/aln/aln_main.h"
 #include "../../src/main.h"
@@ -20,10 +21,7 @@ int invoke(std::vector<std::string> args, bool index = false) {
     std::vector<char *> argv;
     for (auto &a : args) argv.push_back(&a[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     return index ? bwa_index((int)args.size(), argv.data()) : main_aln((int)args.size(), argv.data());
 }
 std::vector<std::string> records(const std::string &path) {

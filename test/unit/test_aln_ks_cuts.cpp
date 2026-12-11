@@ -7,6 +7,7 @@
 #include "doctest/doctest.h"
 
 #include "aln_test_ref.h"
+#include "getopt_reset.h"
 #include "../framework/stderr_capture.h"
 #include "../framework/temp_dir.h"
 #include "../../src/aln/aln_main.h"
@@ -112,14 +113,7 @@ struct KsCase {
         std::vector<char *> argv;
         for (std::string &s : a) argv.push_back(&s[0]);
         argv.push_back(nullptr);
-        // BSD getopt resets with optreset; glibc needs optind = 0 for a full reset (a stale parse
-        // from an earlier aln call in this process would otherwise leak into this one).
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-        optind = 1;
-        optreset = 1;
-#else
-        optind = 0;
-#endif
+        bwa_tests::reset_getopt();
         REQUIRE(bwa_index((int)a.size(), argv.data()) == 0);
         return fa;
     }

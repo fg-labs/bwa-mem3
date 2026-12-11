@@ -13,6 +13,7 @@
 #include "doctest/doctest.h"
 
 #include "aln_test_ref.h"
+#include "getopt_reset.h"
 #include "../framework/temp_dir.h"
 #include "../../src/aln/aln_bwt.h"
 #include "../../src/aln/aln_meth.h"
@@ -91,10 +92,7 @@ struct ProveIndex {
         std::vector<char *> argv;
         for (std::string &s : a) argv.push_back(&s[0]);
         argv.push_back(nullptr);
-        optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-        optreset = 1;
-#endif
+        bwa_tests::reset_getopt();
         REQUIRE(bwa_index((int)a.size(), argv.data()) == 0);
         fmi.reset(new FMI_search((plain ? fa : fa + ".meth").c_str()));
         fmi->load_index(plain, 1);
