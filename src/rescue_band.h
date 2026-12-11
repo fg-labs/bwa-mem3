@@ -159,11 +159,10 @@ enum { RB_SCORE2_PENDING = -2 };
 /* Whether lazy score2 may run at this insertion gap open (mem_pe_lazy_on, and RescueBandBatch::plan
  * for its own scoring): the pending score2 is computed by ksw_align2's forward pass
  * (mem_pe_lazy_s2_scalar, mem_pe_lazy_score2_one), which must give kswv's score, te, qe and score2.
- * Its 8-bit kernel (and the 16-bit one) stops the lazy-F loop once no lane's carried F, less e_ins,
- * beats H - (o_ins + e_ins); at o_ins 0 that holds with equality right after the carried F raised H,
- * so the loop can stop before the F crosses into the next stripe and the kernel misses insertions
- * across a stripe boundary (test_ksw_open0_lazy_f.cpp). kswv and the band kernels score them
- * exactly. So o_ins 0 keeps score2 eager. */
+ * It does at every gap open, o_ins 0 included (test_ksw_open0_lazy_f.cpp), since its lazy-F loops
+ * stop on H as stored before the carried F raises it (#883); before that fix they could stop early at o_ins 0 and
+ * miss an insertion across a stripe boundary. o_ins 0 still keeps score2 eager until lazy score2
+ * there is validated on its own. */
 static inline bool rb_lazy_s2_ok(int o_ins) { return o_ins > 0; }
 
 /* The best ungapped local score of query q (len2) on diagonal d (target row j + d meets query

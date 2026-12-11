@@ -59,11 +59,11 @@ TEST_CASE("mem_pe_lazy_begin: a thread is armed only inside a begun chunk")
     CHECK_FALSE(mem_pe_lazy_armed());
 }
 
-// rb_lazy_s2_ok: lazy score2 is off at an insertion gap open of 0, where ksw_align2 (which computes
-// the pending score2) is not exact (test_ksw_open0_lazy_f.cpp), and unchanged at any other gap open,
-// a deletion open of 0 included. Without it production aborts in mem_pe_lazy_score2_one ("ksw_align2
-// disagrees with the banded result") where the score differs, and changes csub (MAPQ, XS) where only
-// score2 does.
+// rb_lazy_s2_ok: lazy score2 is off at an insertion gap open of 0 and unchanged at any other gap
+// open, a deletion open of 0 included. Before ksw_align2 was made exact at o_ins 0 (#883,
+// test_ksw_open0_lazy_f.cpp) lazy score2 there aborted in mem_pe_lazy_score2_one ("ksw_align2
+// disagrees with the banded result") where the score differed, and changed csub (MAPQ, XS) where
+// only score2 did; the gate stays until lazy score2 at o_ins 0 is validated on its own.
 TEST_CASE("mem_pe_lazy_on is off at insertion gap open 0")
 {
     CHECK_FALSE(rb_lazy_s2_ok(0));
