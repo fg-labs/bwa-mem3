@@ -3177,6 +3177,28 @@ static int rescue_lazy_scalar_below()
     return v;
 }
 
+/* How many bytes of rescue windows the current rescue round may have staged for the batched kernels,
+ * counting a window longer than INT16_MAX rows that arrives; past that, the window takes the scalar
+ * ksw_align2 (mem_matesw_batch_pre). Each thread stages a round's jobs in its own buffer, from offset
+ * 0. BWA3_RESCUE_LONG_STAGE_MB sets it in MiB; values above RESCUE_LONG_STAGE_MB_MAX (1023) act as
+ * 1023, and 0 (or less) sends every long window to the scalar path. The buffer is addressed by
+ * int32_t offsets and grows on demand up to INT32_MAX bytes (seqbuf_grow_capacity_to), so a round
+ * whose long windows fill the budget still leaves its other windows more than 1 GiB, which is
+ * more than the whole round could use before long windows were staged (1 GiB). */
+static int64_t rescue_long_stage_max()
+{
+    static const int64_t v = (int64_t)std::max(0, std::min(rescue_env_int("BWA3_RESCUE_LONG_STAGE_MB", 1023),
+                                                           RESCUE_LONG_STAGE_MB_MAX)) << 20;
+    return v;
+}
+
+/* The bytes of reference the current round has staged: the end of the last staged window (staging
+ * is contiguous from offset 0), which is where the next window's copy starts. */
+static inline int64_t matesw_staged_ref_bytes(const SeqPair *staged, int64_t pcnt)
+{
+    return pcnt ? (int64_t)staged[pcnt - 1].idr + staged[pcnt - 1].len1 : 0;
+}
+
 /* pos[regid] = the index of regid's job in the staged pairs staged[0, pcnt), -1 if none: they are in
  * sort_classify's order (8-bit first), each with its regid. */
 static void mem_pe_lazy_pos_map(const SeqPair *staged, int64_t pcnt, std::vector<int32_t> &pos)
@@ -3734,6 +3756,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
              * below) only when --rescue-kmer or a hull left it shorter, not when either covered the
              * whole window. */
             const int64_t full_len = re - rb;
+            bool kmer_narrowed = false;
             if (opt->rescue_kmer) {
                 int collapse = 0;
                 if (opt->meth_mode) { int hyp = (mate_meth_ot ^ is_rev) & 1; collapse = hyp ? 1 : 2; }
@@ -3759,26 +3782,43 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                     int64_t rb_full = rb;
                     ref += anc.ob; rb = rb_full + anc.ob; re = rb_full + anc.oe;
                     narrow_ob = anc.ob;
+                    kmer_narrowed = true;
                 }
             }
-            /* A window longer than kswv's row limit (KSWV_MAX_LEN1) would give its lane group a 16-bit
-             * row count that is negative or truncated, losing the rescues of every job in the group;
-             * a window within the limit but longer than INT16_MAX + 1 - l_ms rows can wrap its 16-bit
-             * score2 zone, and a mate that pads past INT16_MAX columns wraps the group's column count
-             * (kswv_window_fits). Any of these runs the scalar ksw_align2 over the full window
-             * in mem_matesw_batch_post (gar -1) instead, as bwa does. Decided before pruning, so no
-             * banding plan or reuse is recorded for a job that is not enqueued, and after the
-             * --rescue-kmer anchor scan, whose narrowing such a job drops: _post scores the full
-             * window, so a narrowed window still too long for kswv gets the unnarrowed result. */
-            if (!kswv_window_fits(re - rb, l_ms)) {
-                gar[gcnt + r] = -1;
-                continue;
+            int u8_shift = matesw_u8_shift_for(opt, opt->mat);
+            int u8_qmax = matesw_u8_qmax_for(opt, opt->mat);
+            const bool use8 = matesw_use_u8(l_ms, u8_qmax, u8_shift);
+            /* Route the window. kswv_window_fits is what the kernels can hold. Within it, a window whose
+             * best row plus score2 zone stays within 16 bits (kswv_window_short) is batched, as it always
+             * was. A longer one is batched only where the route cannot change its result and depends on
+             * nothing but the window and the run's options: kswv must give ksw_align2's result at this
+             * mate length and scoring (kswv_matches_ksw_align2: an insertion gap open above 0, and no
+             * 16-bit score that can saturate or gap cost/state that can overflow its selected width), and the
+             * window must not be --rescue-kmer narrowed (the
+             * scalar route scores the full window, so a narrowed window would get a different answer on
+             * each route). A window of more than INT16_MAX rows is also batched only while the current
+             * round's staging buffer holds less than rescue_long_stage_max(), counting this window.
+             * Anything else runs ksw_align2 over the full window in mem_matesw_batch_post (gar -1), as
+             * bwa does, with no pruning, banding or narrowing: what every such window got while the
+             * kernels took 16-bit row counts. Decided before pruning, so no banding plan or reuse is
+             * recorded for a job that is not enqueued. */
+            {
+                const int64_t len1 = re - rb;
+                bool batch = kswv_window_fits(len1, l_ms);
+                if (batch && !kswv_window_short(len1, l_ms))
+                    batch = !kmer_narrowed
+                         && kswv_matches_ksw_align2(l_ms, u8_qmax,
+                                                     opt->o_ins, opt->e_ins, opt->o_del, opt->e_del, use8)
+                         && (len1 <= INT16_MAX
+                             || matesw_staged_ref_bytes(seqPairArray, pcnt) + len1 <= rescue_long_stage_max());
+                if (!batch) {
+                    gar[gcnt + r] = -1;
+                    continue;
+                }
             }
             //kswr_t aln;
             //mem_alnreg_t b;
-            int u8_shift = matesw_u8_shift_for(opt, opt->mat);
-            int u8_qmax = matesw_u8_qmax_for(opt, opt->mat);
-            int xtra = KSW_XSUBO | KSW_XSTART | (matesw_use_u8(l_ms, u8_qmax, u8_shift)? KSW_XBYTE : 0) | (opt->min_seed_len * opt->a);
+            int xtra = KSW_XSUBO | KSW_XSTART | (use8 ? KSW_XBYTE : 0) | (opt->min_seed_len * opt->a);
 
             /* Exact rescue pruning (rescue_prune.h), decided before anything is staged: a proven
              * failure is not enqueued at all (MATESW_GAR_PROVEN_FAIL), and a narrowed window moves
@@ -3891,11 +3931,11 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
             int n_hyp = 1;
             for (int hi = 0; hi < n_hyp; ++hi)
             {
-                int qerOffset = 0, refOffset = 0;
+                const int refOffset = (int)matesw_staged_ref_bytes(seqPairArray, pcnt);
+                int qerOffset = 0;
                 if (pcnt != 0)
                 {
-                    SeqPair prev = seqPairArray[pcnt - 1];
-                    refOffset = prev.idr + prev.len1;
+                    const SeqPair &prev = seqPairArray[pcnt - 1];
                     qerOffset = prev.idq + prev.len2;
                 }
                 SeqPair sp;
@@ -3922,15 +3962,18 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                  * in every build (cf. the post-grow capacity xasserts below). */
                 xassert(sp.len1 >= 0 && sp.len2 >= 0,
                         "mate rescue: negative reference-window or mate length");
-                if (refOffset + sp.len1 >= *wsize_buf_ref)
+                /* Grow on demand: doubling, with the last step stopping at INT32_MAX (the int32 offset
+                 * range), so the long windows rescue_long_stage_max() admits cannot crowd the round's
+                 * other windows out of the buffer. The sums are int64 so they cannot wrap near it. */
+                if ((int64_t)refOffset + sp.len1 >= *wsize_buf_ref)
                 {
-                    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating (doubling) seqBufRefs in %s\n",
+                    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating (growing) seqBufRefs in %s\n",
                             tid, __func__);
                     int64_t tmp = *wsize_buf_ref;
-                    *wsize_buf_ref = seqbuf_grow_capacity(tmp);
+                    *wsize_buf_ref = seqbuf_grow_capacity_to(tmp, (int64_t)refOffset + sp.len1 + 1);
                     if (*wsize_buf_ref == SEQBUF_CAPACITY_OVERFLOW)
                         seqbuf_capacity_fatal("seqBufRef", __func__, tmp);
-                    xassert(*wsize_buf_ref >= refOffset + sp.len1,
+                    xassert(*wsize_buf_ref > (int64_t)refOffset + sp.len1,
                             "mate rescue: reference window exceeds seqBufRef capacity after grow");
 
                     uint8_t *seqBufRef_ = (uint8_t*)
@@ -3943,15 +3986,15 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                     mmc->seqBufRightRef[tid*CACHE_LINE] = seqBufRef_;               
                 }
             
-                if (qerOffset + sp.len2 >= *wsize_buf_qer)
+                if ((int64_t)qerOffset + sp.len2 >= *wsize_buf_qer)
                 {
-                    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating (doubling) seqBufQers in %s\n",
+                    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating (growing) seqBufQers in %s\n",
                             tid, __func__);
                     int64_t tmp = *wsize_buf_qer;
-                    *wsize_buf_qer = seqbuf_grow_capacity(tmp);
+                    *wsize_buf_qer = seqbuf_grow_capacity_to(tmp, (int64_t)qerOffset + sp.len2 + 1);
                     if (*wsize_buf_qer == SEQBUF_CAPACITY_OVERFLOW)
                         seqbuf_capacity_fatal("seqBufQer", __func__, tmp);
-                    xassert(*wsize_buf_qer >= qerOffset + sp.len2,
+                    xassert(*wsize_buf_qer > (int64_t)qerOffset + sp.len2,
                             "mate rescue: mate query exceeds seqBufQer capacity after grow");
 
                     uint8_t *seqBufQer_ = (uint8_t*)

@@ -236,13 +236,13 @@ struct rescue_band_stats {
 /* The widest band (in diagonals) whose query end the NEON qe scan (rb_qe_scan) can encode: the band
  * index k is kept as k + 1 = chunk * 255 + off, chunk and off one byte each, so k <= 255 * 256 - 1. */
 enum : int { RB_QE_MAX_W = 255 * 256 };
-/* The tallest FULL window plan_full() runs as one band. The NEON 8-bit kswv kernel keeps a window's
- * end row te1 and its score2 exclusion zone te1 -/+ val (val = ceil(score / qmax) <= 255) in int16_t,
- * and this is the tallest window on which they stay in range for every 8-bit job; one-band routing is
- * measured and gated up to it. mem_matesw_batch_pre enqueues a window only when kswv_window_fits holds
- * (at most INT16_MAX + 1 - l_ms rows), so a window taller than this that reaches plan_full has at
- * most that many rows and runs kswv, which gives the band's result on it; a longer one never reaches
- * the planner and runs the scalar ksw_align2. */
+/* The tallest FULL window plan_full() runs as one band. The limit dates from when the NEON 8-bit kswv
+ * kernel kept a window's end row te and its score2 exclusion zone te -/+ val (val = ceil(score / qmax)
+ * <= 255) in int16_t, where a taller window could wrap them; one-band routing is measured and gated up
+ * to it. kswv now reads te as a row up to KSWV_MAX_LEN1 - 1 and keeps the zone in int, so a taller
+ * window that reaches plan_full runs kswv, which gives the band's result on it. A window kswv cannot
+ * hold, or a long one mem_matesw_batch_pre keeps off the kernels, never reaches the planner and runs
+ * the scalar ksw_align2. */
 enum : int { RB_FULL_MAX_ROWS = INT16_MAX - 255 + 1 };
 
 class RescueBandBatch {

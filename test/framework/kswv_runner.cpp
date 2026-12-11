@@ -7,7 +7,9 @@
 #include <cstdlib>
 #include <memory>
 
+#include "bwamem.h"        // MEM_METH_SCORING_GENOMIC
 #include "kswv.h"
+#include "meth_scoring.h"
 #include "seqpair_batch.h"
 #include "simd_dispatch.h"  // make_kswv
 
@@ -27,6 +29,14 @@ bool runtime_tier_has_batched_kswv() {
     bwamem3_simd_init();
     const int tier = bwamem3_simd_tier();
     return tier == BWAMEM3_TIER_AVX2 || tier == BWAMEM3_TIER_AVX512BW || tier == BWAMEM3_TIER_NEON;
+}
+
+bool runtime_tier_has_freed_cell_kswv() {
+    if (!runtime_tier_has_batched_kswv()) return false;
+    const auto mat = meth_scoring_matrix(MEM_METH_SCORING_GENOMIC, /*ot=*/true, 1, 4);
+    auto probe = make_kswv(DEFAULT_GAP_OPEN, DEFAULT_GAP_EXTEND, DEFAULT_GAP_OPEN, DEFAULT_GAP_EXTEND,
+                           mat[0], mat[1], 1, 1024, 128, mat.data());
+    return !probe->needsScalar();
 }
 
 const char *kswv_batch_tier_name() {

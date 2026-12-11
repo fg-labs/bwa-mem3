@@ -1046,6 +1046,8 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
                 if (maxLen1 < sp.len1) maxLen1 = sp.len1;
                 if (maxLen2 < quant[j]) maxLen2 = quant[j];
             }
+            xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+            xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
             neon_soa_pack16(mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1,
                             0xFF, 0xFF, /*remap4to8=*/false);
             neon_soa_pack16(mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1,
@@ -1191,7 +1193,7 @@ static bool rescue_lazyqe_enabled() { return rescue_env_on("BWA3_RESCUE_LAZYQE")
  * byte-identical to the pre-issue-173 kernel for symmetric (non-meth) matrices. */
 int kswv::kswv_neon_u8(uint8_t seq1SoA[],
                        uint8_t seq2SoA[],
-                       int16_t nrow,
+                       int32_t nrow,
                        int16_t ncol,
                        SeqPair *p,
                        kswr_t *aln,
@@ -1251,7 +1253,7 @@ int kswv::kswv_neon_u8(uint8_t seq1SoA[],
 template<bool HasFreed, bool Cpg, bool AddC, bool USQADD, bool RowPair, bool LazyQE, bool FScan>
 int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                             uint8_t seq2SoA[],
-                            int16_t nrow,
+                            int32_t nrow,
                             int16_t ncol,
                             SeqPair *p,
                             kswr_t *aln,
@@ -1539,7 +1541,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
         const uint8x16_t __imax = (EPI_IMAX);                                   \
         uint8_t *const __bmax = (EPI_BLOCKMAX);                                 \
         const uint8_t *const __hbase = (EPI_HBASE);                             \
-        int16x8_t i_vec = vdupq_n_s16(__row);                                   \
+        int16x8_t i_vec = vdupq_n_s16((int16_t)__row);   /* row mod 2^16 */     \
         /* Close the final (possibly partial) block for the lazy scan; the      \
          * inline-argmax path neither fills the checkpoints nor scans them. */  \
         if (!(EPI_INLINE_QE))                                                    \
@@ -2328,11 +2330,12 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
     vst1q_s16(te1, te_vec_lo);       // pairs 0-7
     vst1q_s16(te1 + 8, te_vec_hi);   // pairs 8-15
     vst1q_u8(qe, qe_vec);
+    int te[SIMD_WIDTH8];   /* the te lanes as rows, up to 65534 */
+    for (int l = 0; l < SIMD_WIDTH8; l++) te[l] = kswv_te_row(te1[l]);
 
     int live = 0;
     for (int l = 0; l < SIMD_WIDTH8 && (po_ind + l) < numPairs; l++) {
         int ind = po_ind + l;
-        int16_t *te = te1;
 #if !MAINY
         ind = p[l].regid;
         if (phase) {
@@ -2388,12 +2391,12 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
         kswv_score2_none(p, aln, po_ind, numPairs, SIMD_WIDTH8);
         return 1;
     }
-    int16_t low[SIMD_WIDTH8]  __attribute__((aligned(64)));
-    int16_t high[SIMD_WIDTH8] __attribute__((aligned(64)));
+    int low[SIMD_WIDTH8]  __attribute__((aligned(64)));
+    int high[SIMD_WIDTH8] __attribute__((aligned(64)));
     for (int j = 0; j < SIMD_WIDTH8; j++) {
         int val = (score[j] + qmax - 1) / qmax;
-        low[j]  = te1[j] - val;
-        high[j] = te1[j] + val;
+        low[j]  = te[j] - val;
+        high[j] = te[j] + val;
     }
 
     /* rowMax entries produced: i == limit on normal completion, and
@@ -2524,6 +2527,8 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
                 if (maxLen1 < sp.len1) maxLen1 = sp.len1;
                 if (maxLen2 < quant[j]) maxLen2 = quant[j];
             }
+            xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+            xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
             neon_soa_pack8_u16(mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1,
                                0xFFFF, 0xFFFF, AMBR16);
             neon_soa_pack8_u16(mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1,
@@ -2549,7 +2554,7 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
  * no biased/USQADD split here: int16 has no bias). */
 int kswv::kswv_neon_16(int16_t seq1SoA[],
                        int16_t seq2SoA[],
-                       int16_t nrow,
+                       int32_t nrow,
                        int16_t ncol,
                        SeqPair *p,
                        kswr_t *aln,
@@ -2583,7 +2588,7 @@ int kswv::kswv_neon_16(int16_t seq1SoA[],
 template<bool HasFreed, bool Cpg, bool RowPair, bool LazyQE, bool FScan>
 int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
                             int16_t seq2SoA[],
-                            int16_t nrow,
+                            int32_t nrow,
                             int16_t ncol,
                             SeqPair *p,
                             kswr_t *aln,
@@ -3199,6 +3204,8 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
     vst1q_s16(score, gmax_vec);
     vst1q_s16(te1,   te_vec);
     vst1q_s16(qe,    qe_vec);
+    int te[SIMD_WIDTH16];   /* the te lanes as rows, up to 65534 */
+    for (int l = 0; l < SIMD_WIDTH16; l++) te[l] = kswv_te_row(te1[l]);
 
     int live = 0;
     for (int l = 0; l < SIMD_WIDTH16 && (po_ind + l) < numPairs; l++) {
@@ -3207,18 +3214,18 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
         ind = p[l].regid;
         if (phase) {
             if (aln[ind].score == score[l]) {
-                aln[ind].tb = aln[ind].te - te1[l];
+                aln[ind].tb = aln[ind].te - te[l];
                 aln[ind].qb = aln[ind].qe - qe[l];
             }
         } else {
             aln[ind].score = score[l];
-            aln[ind].te    = te1[l];
+            aln[ind].te    = te[l];
             aln[ind].qe    = qe[l];
             if (score[l] > 0) { qe[l] = 1; live++; } else qe[l] = 0;
         }
 #else
         aln[ind].score = score[l];
-        aln[ind].te    = te1[l];
+        aln[ind].te    = te[l];
         aln[ind].qe    = qe[l];
         if (score[l] > 0) { qe[l] = 1; live++; } else qe[l] = 0;
 #endif
@@ -3240,12 +3247,12 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
         kswv_score2_none(p, aln, po_ind, numPairs, SIMD_WIDTH16);
         return 1;
     }
-    int16_t low[SIMD_WIDTH16]  __attribute((aligned(128)));
-    int16_t high[SIMD_WIDTH16] __attribute((aligned(128)));
+    int low[SIMD_WIDTH16]  __attribute((aligned(128)));
+    int high[SIMD_WIDTH16] __attribute((aligned(128)));
     for (int j = 0; j < SIMD_WIDTH16; j++) {
         int val = (score[j] + qmax - 1) / qmax;
-        low[j]  = te1[j] - val;
-        high[j] = te1[j] + val;
+        low[j]  = te[j] - val;
+        high[j] = te[j] + val;
     }
 
     /* rowMax entries produced: i == nrow on normal completion, and
@@ -3484,7 +3491,7 @@ static inline __m256i avx2_cmpge_s16(__m256i a, __m256i b)
  * fscan_scoring_ok admits the gap costs. Mirrors kswv_neon_u8. */
 int kswv::kswv256_u8(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -3534,7 +3541,7 @@ int kswv::kswv256_u8(uint8_t seq1SoA[],
 template<bool HasFreed, bool Cpg, bool AddC, bool FScan, bool Sgn, bool RowPair>
 int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -4126,15 +4133,15 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
     int live = 0;
     for (int l = 0; l < SIMD_WIDTH8 && (po_ind + l) < numPairs; l++) {
         int ind = p[l].regid;
-        int16_t *te = te1;
+        const int te_l = kswv_te_row(te1[l]);   /* the te lane as a row, up to 65534 */
         if (phase) {
             if (aln[ind].score == score[l]) {
-                aln[ind].tb = aln[ind].te - te[l];
+                aln[ind].tb = aln[ind].te - te_l;
                 aln[ind].qb = aln[ind].qe - qe[l];
             }
         } else {
             aln[ind].score = score[l] + shift < 255 ? score[l] : 255;
-            aln[ind].te = te[l];
+            aln[ind].te = te_l;
             aln[ind].qe = qe[l];
             if (aln[ind].score != 255) { qe[l] = 1; live++; }
             else qe[l] = 0;
@@ -4163,14 +4170,6 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
         kswv_score2_none(p, aln, po_ind, numPairs, SIMD_WIDTH8);
         return 1;
     }
-    int16_t low[SIMD_WIDTH8]  __attribute__((aligned(64)));
-    int16_t high[SIMD_WIDTH8] __attribute__((aligned(64)));
-    for (int j = 0; j < SIMD_WIDTH8; j++) {
-        int val = (score[j] + qmax - 1) / qmax;
-        low[j]  = te1[j] - val;
-        high[j] = te1[j] + val;
-    }
-
     /* rowMax entries produced: i == limit on normal completion, and
      * i == limit + 1 after early exit (limit = i++ stores old i). Using i
      * directly gives a single expression that covers both exit paths and
@@ -4202,9 +4201,12 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
 
         const int len1_l = (int)p[l].len1;
         const int nrows  = processed_rows < len1_l ? processed_rows : len1_l;
+        /* The exclusion zone around the best row, in int as ksw_align2 keeps it. */
+        const int te_l = kswv_te_row(te1[l]);
+        const int val  = (score[l] + qmax - 1) / qmax;
         int score2, te2;
         kswv_score2_scan_bits_u8<SIMD_WIDTH8>(rowMax, score2Bits, nrows, l, (int)minsc[l],
-                                              (int)low[l], (int)high[l], &score2, &te2);
+                                              te_l - val, te_l + val, &score2, &te2);
         aln[ind].score2 = score2;
         aln[ind].te2    = te2;
     }
@@ -4274,11 +4276,13 @@ void kswv::kswvBatchWrapper8_avx2(SeqPair *pairArray,
             if (maxLen1 < sp.len1) maxLen1 = sp.len1;
             if (maxLen2 < quant[j]) maxLen2 = quant[j];
         }
+        xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+        xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
         x86_soa_pack<SIMD_WIDTH8>(mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1, 0xFF, 0xFF, false, AMBIG_, AMBR);
         x86_soa_pack<SIMD_WIDTH8>(mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1, X86_QPAD8, 0xFF, true, AMBIG_, AMBQ);
 
         kswv256_u8(mySeq1SoA, mySeq2SoA,
-                   (int16_t)maxLen1, (int16_t)maxLen2,
+                   maxLen1, (int16_t)maxLen2,
                    pairArray + i, aln, i, tid,
                    numPairs, phase);
     }
@@ -4328,7 +4332,7 @@ void kswv::getScores8(SeqPair *pairArray,
  * against the int16 lane (fscan_scoring_ok). */
 int kswv::kswv256_16(int16_t seq1SoA[],
                      int16_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -4354,7 +4358,7 @@ int kswv::kswv256_16(int16_t seq1SoA[],
 template<bool HasFreed, bool Cpg, bool FScan>
 int kswv::kswv256_16_impl(int16_t seq1SoA[],
                      int16_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -4656,18 +4660,20 @@ int kswv::kswv256_16_impl(int16_t seq1SoA[],
     _mm256_storeu_si256((__m256i*)score, gmax_vec);
     _mm256_storeu_si256((__m256i*)te1,   te_vec);
     _mm256_storeu_si256((__m256i*)qe,    qe_vec);
+    int te[SIMD_WIDTH16];   /* the te lanes as rows, up to 65534 */
+    for (int l = 0; l < SIMD_WIDTH16; l++) te[l] = kswv_te_row(te1[l]);
 
     int live = 0;
     for (int l = 0; l < SIMD_WIDTH16 && (po_ind + l) < numPairs; l++) {
         int ind = p[l].regid;
         if (phase) {
             if (aln[ind].score == score[l]) {
-                aln[ind].tb = aln[ind].te - te1[l];
+                aln[ind].tb = aln[ind].te - te[l];
                 aln[ind].qb = aln[ind].qe - qe[l];
             }
         } else {
             aln[ind].score = score[l];
-            aln[ind].te    = te1[l];
+            aln[ind].te    = te[l];
             aln[ind].qe    = qe[l];
             if (score[l] > 0) { qe[l] = 1; live++; } else qe[l] = 0;
         }
@@ -4686,12 +4692,12 @@ int kswv::kswv256_16_impl(int16_t seq1SoA[],
         kswv_score2_none(p, aln, po_ind, numPairs, SIMD_WIDTH16);
         return 1;
     }
-    int16_t low[SIMD_WIDTH16]  __attribute__((aligned(64)));
-    int16_t high[SIMD_WIDTH16] __attribute__((aligned(64)));
+    int low[SIMD_WIDTH16]  __attribute__((aligned(64)));
+    int high[SIMD_WIDTH16] __attribute__((aligned(64)));
     for (int j = 0; j < SIMD_WIDTH16; j++) {
         int val = (score[j] + qmax - 1) / qmax;
-        low[j]  = te1[j] - val;
-        high[j] = te1[j] + val;
+        low[j]  = te[j] - val;
+        high[j] = te[j] + val;
     }
 
     const int processed_rows = i;
@@ -4808,11 +4814,13 @@ void kswv::kswvBatchWrapper16_avx2(SeqPair *pairArray,
             if (maxLen1 < sp.len1) maxLen1 = sp.len1;
             if (maxLen2 < quant[j]) maxLen2 = quant[j];
         }
+        xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+        xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
         x86_soa_pack_u16<SIMD_WIDTH16>((uint16_t *)mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1, 0xFFFF, 0xFFFF, AMBIG_, AMBR16);
         x86_soa_pack_u16<SIMD_WIDTH16>((uint16_t *)mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1, DUMMY3, 0xFFFF, AMBIG_, AMBQ16);
 
         kswv256_16(mySeq1SoA, mySeq2SoA,
-                   (int16_t)maxLen1, (int16_t)maxLen2,
+                   maxLen1, (int16_t)maxLen2,
                    pairArray + i, aln, i, tid,
                    numPairs, phase);
     }
@@ -5008,6 +5016,8 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
                 if(maxLen1 < sp.len1) maxLen1 = sp.len1;
                 if(maxLen2 < quant[j]) maxLen2 = quant[j];
             }
+            xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+            xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
             x86_soa_pack<SIMD_WIDTH8>(mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1, 0xFF, 0xFF, false, AMBIG_, AMBR);
             x86_soa_pack<SIMD_WIDTH8>(mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1, X86_QPAD8, 0xFF, true, AMBIG_, AMBQ);
 
@@ -5065,7 +5075,7 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
 /* Thin dispatcher: see kswv256_u8 / kswv_neon_u8. */
 int kswv::kswv512_u8(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -5112,7 +5122,7 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
 template<bool HasFreed, bool Cpg, bool AddC, bool FScan, bool Sgn, bool RowPair>
 int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -5331,7 +5341,7 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
         const int __row = (EPI_ROW);                                        \
         __m512i __imax = (EPI_IMAX);                                        \
         uint8_t *const __bmax = (EPI_BLOCKMAX);                             \
-        const __m512i __i512 = _mm512_set1_epi16(__row);                    \
+        const __m512i __i512 = _mm512_set1_epi16((int16_t)__row);           \
         /* Close the final (possibly partial) block; see kswv_neon_u8_impl. */ \
         _mm512_store_si512((__m512i *)(__bmax + ((ncol - 1) / QE_BLK) * SIMD_WIDTH8), \
                            __imax);                                         \
@@ -5690,13 +5700,12 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
     _mm512_store_si512((__m512i *) te1, te512);
     _mm512_store_si512((__m512i *) (te1 + SIMD_WIDTH16), te512_);
     _mm512_store_si512((__m512i *) qe, qe512);
+    int te[SIMD_WIDTH8];   /* the te lanes as rows, up to 65534 */
+    for (int l = 0; l < SIMD_WIDTH8; l++) te[l] = kswv_te_row(te1[l]);
 
     int live = 0;
     for (int l=0; l<SIMD_WIDTH8 && (po_ind + l) < numPairs; l++) {
         int ind = po_ind + l;
-        int16_t *te;
-        if (i < SIMD_WIDTH16) te = te1;
-        else te = te1;
 #if !MAINY
         ind = p[l].regid;    // index of corr. aln
         if (phase) {
@@ -5752,12 +5761,12 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
         kswv_score2_none(p, aln, po_ind, numPairs, SIMD_WIDTH8);
         return 1;
     }
-    int16_t low[SIMD_WIDTH8]  __attribute__((aligned(64)));
-    int16_t high[SIMD_WIDTH8] __attribute__((aligned(64)));
+    int low[SIMD_WIDTH8]  __attribute__((aligned(64)));
+    int high[SIMD_WIDTH8] __attribute__((aligned(64)));
     for (int j = 0; j < SIMD_WIDTH8; j++) {
         int val = (score[j] + qmax - 1) / qmax;
-        low[j]  = te1[j] - val;
-        high[j] = te1[j] + val;
+        low[j]  = te[j] - val;
+        high[j] = te[j] + val;
     }
 
     /* rowMax entries produced: i == limit on normal completion, and
@@ -5946,6 +5955,8 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
                 if(maxLen1 < sp.len1) maxLen1 = sp.len1;
                 if(maxLen2 < quant[j]) maxLen2 = quant[j];
             }
+            xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+            xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
             x86_soa_pack_u16<SIMD_WIDTH16>((uint16_t *)mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1, 0xFFFF, 0xFFFF, AMBIG_, AMBR16);
             x86_soa_pack_u16<SIMD_WIDTH16>((uint16_t *)mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1, DUMMY3, 0xFFFF, AMBIG_, AMBQ16);
 
@@ -6002,7 +6013,7 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
  * against the int16 lane (fscan_scoring_ok). */
 int kswv::kswv512_16(int16_t seq1SoA[],
                      int16_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -6028,7 +6039,7 @@ int kswv::kswv512_16(int16_t seq1SoA[],
 template<bool HasFreed, bool Cpg, bool FScan>
 int kswv::kswv512_16_impl(int16_t seq1SoA[],
                      int16_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -6267,13 +6278,15 @@ int kswv::kswv512_16_impl(int16_t seq1SoA[],
     /******************* DP loop over *****************************/
     /*************** Partial output setting ***************/
     int16_t score[SIMD_WIDTH16] __attribute((aligned(64)));
-    int16_t te[SIMD_WIDTH16] __attribute((aligned(64)));
+    int16_t te1[SIMD_WIDTH16] __attribute((aligned(64)));
     int16_t qe[SIMD_WIDTH16] __attribute((aligned(64)));
-    int16_t low[SIMD_WIDTH16] __attribute((aligned(64)));
-    int16_t high[SIMD_WIDTH16] __attribute((aligned(64)));  
+    int low[SIMD_WIDTH16] __attribute((aligned(64)));
+    int high[SIMD_WIDTH16] __attribute((aligned(64)));
     _mm512_store_si512((__m512i *) score, gmax512); 
-    _mm512_store_si512((__m512i *) te, te512);
+    _mm512_store_si512((__m512i *) te1, te512);
     _mm512_store_si512((__m512i *) qe, qe512);
+    int te[SIMD_WIDTH16];   /* the te lanes as rows, up to 65534 */
+    for (int l = 0; l < SIMD_WIDTH16; l++) te[l] = kswv_te_row(te1[l]);
 
     int live = 0;
     for (int l=0; l<SIMD_WIDTH16 && (po_ind + l) < numPairs; l++) {

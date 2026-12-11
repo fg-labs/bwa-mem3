@@ -475,10 +475,11 @@ void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t
 
     /* SWA mem allocation.
      *
-     * These are a STARTING size, not a bound: seqBufRef/Qer double via
-     * seqbuf_grow_capacity() and the seqPairArrays realloc on demand, both in
-     * mem_chain2aln_across_reads_V2 and the batched mate-rescue path. So the
-     * only thing the initial value buys is avoiding a few early reallocs.
+     * These are a STARTING size, not a bound: seqBufRef/Qer double on demand
+     * (seqbuf_grow_capacity() in mem_chain2aln_across_reads_V2;
+     * seqbuf_grow_capacity_to() in the batched mate-rescue path, which may take
+     * the last step to INT32_MAX) and the seqPairArrays realloc on demand. So
+     * the only thing the initial value buys is avoiding a few early reallocs.
      *
      * It used to start at BATCH_SIZE * SEEDS_PER_READ. SEEDS_PER_READ is 500 --
      * a worst-case seeds-per-read bound -- but these arrays hold extension

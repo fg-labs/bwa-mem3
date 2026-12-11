@@ -1583,6 +1583,11 @@ jobs:
             # build from a cpg matrix.
             BWA_REQUIRE_KSWV_AVX512=1 BWAMEM3_FORCE_TIER="$tier" \
               ./test/bwa_mem3_tests_unit -ts=unit/kswv,unit/kswv_cpg,unit/ksw_global2,unit/cigar
+            # kswv on windows of 32768 to 65535 rows (test_kswv_long_window.cpp) at this tier,
+            # whatever tier the runner's own CPU would pick. Through run_unit_shards.sh, which
+            # fails when the filter selects no case.
+            BWAMEM3_FORCE_TIER="$tier" bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration \
+              -ts=integration/kswv
             # BWA3_RESCUE_KSWV_NARROW=0: at the avx512bw tier make_kswv otherwise sends every
             # call of at most 32 8-bit (16 16-bit) pairs to the AVX2 kernel, so the kswv
             # cases' small calls (the capacity guard's included) would never reach the
@@ -1754,10 +1759,9 @@ jobs:
           RESCUE_PRUNE_PYTHON_REQUIRED=1 \
           bash test/regression/rescue_prune_meth_identity.sh
 
-      # Every row, like the pruning identity above: the routing that keeps a
-      # window kswv cannot hold off the kernels runs on every kswv tier (and
+      # Every row, like the pruning identity above: the routing of long rescue
+      # windows between the kernels and ksw_align2 runs on every kswv tier (and
       # ahead of the aarch64 one-band routing), so each row checks its own.
-      # Seconds of work.
       - name: mate rescue scores windows longer than 32767 rows
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
@@ -3089,8 +3093,8 @@ jobs:
           # (single-end and -p paired).
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/seed_scratch_mixed_blocks.sh
-          # A rescue window kswv cannot hold is fetched and scored over its full
-          # length (~34 kb) on the scalar route; asan checks those copies.
+          # Long rescue windows are staged for the kernels (~34-60 kb) and fetched
+          # for the scalar route (~34-70 kb); asan checks those copies.
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/rescue_long_window.sh
           # Re-run the CLI-input safety test against the SAME asan binary. Its
@@ -3380,7 +3384,9 @@ jobs:
         # with a proper-pair range past about 32 kb. This regression aligns windows
         # past the row limit and windows whose score2 zone would wrap with the
         # instrumented binary, so that route's counters land in libbwa.a's .gcda
-        # files.
+        # files. Its fixture G also stages enough rescue jobs in one round to
+        # grow mem_matesw_batch_pre's staging buffers (seqBufRef, seqBufQer),
+        # once at -v 4 and once without, so both sides of the log line run.
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/rescue_long_window.sh

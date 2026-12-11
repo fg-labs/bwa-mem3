@@ -44,3 +44,4 @@
 | `BWA3_RESCUE_METH_SORT_SKIP` | `1` | `src/bwamem_pair.cpp` | x86 --meth: score an OT / OB rescue group with no narrowed window in enqueue order (0: length-sort every group, as aarch64 does, in a run that sorts at all: pruning or --rescue-kmer); aarch64 ignores it |
 | `BWA3_RESCUE_ROUND_JOBS` | `256` | `src/bwamem.cpp` | a paired-end SAM item's mate rescue runs in rounds of whole blocks; a round closes once it holds this many jobs (0: one round per item) |
 | `BWA3_RESCUE_ROUND_STATS` | `0` | `src/bwamem.cpp` | 1 prints the rescue-round counters at exit |
+| `BWA3_RESCUE_LONG_STAGE_MB` | `1023` | `src/bwamem_pair.cpp` | MiB of rescue windows the current rescue round may have staged (each thread stages its own), counting a window of 32768 to 65535 rows that arrives: within it the window runs on the batched kernels, else on scalar ksw_align2, with the same result (at most 1023; 0: always scalar) |

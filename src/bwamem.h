@@ -1330,8 +1330,8 @@ int mem_kernel2_core(FMI_search *fmi, const mem_opt_t *opt,
 
 void* _mm_realloc(void *ptr, int64_t csize, int64_t nsize, int16_t dsize);
 
-/* Sentinel returned by seqbuf_grow_capacity() when the doubled capacity could
- * no longer be addressed by an int32 offset. */
+/* Sentinel returned by seqbuf_grow_capacity() and seqbuf_grow_capacity_to() when
+ * the grown capacity could no longer be addressed by an int32 offset. */
 #define SEQBUF_CAPACITY_OVERFLOW ((int64_t)-1)
 
 /* Double a seqBuf* capacity, refusing to exceed the int32 offset range.
@@ -1350,6 +1350,28 @@ static inline int64_t seqbuf_grow_capacity(int64_t current) {
     if (current > ((int64_t)INT32_MAX) / 2) return SEQBUF_CAPACITY_OVERFLOW;
     return current * 2;
 }
+
+/* Grow a seqBuf* capacity to at least `need` bytes for mate rescue staging: double, but let the
+ * step that would pass INT32_MAX stop at INT32_MAX, so the buffer can use the whole int32 offset
+ * range. seqbuf_grow_capacity stops one doubling short of it (at 2^30 from the power-of-two
+ * initial sizes), which halves what the buffer can hold. A `current` of 0 or less doubles from 1,
+ * so the loop always ends. Returns SEQBUF_CAPACITY_OVERFLOW only when `need` exceeds INT32_MAX:
+ * no int32 offset can then address the data. */
+static inline int64_t seqbuf_grow_capacity_to(int64_t current, int64_t need) {
+    if (need > (int64_t)INT32_MAX) return SEQBUF_CAPACITY_OVERFLOW;
+    int64_t cap = current > 0 ? current : 1;
+    while (cap < need)
+        cap = cap > (int64_t)INT32_MAX / 2 ? (int64_t)INT32_MAX : cap * 2;
+    return cap;
+}
+
+/* Most MiB of windows of more than INT16_MAX rows a rescue round may stage for the batched kernels
+ * (BWA3_RESCUE_LONG_STAGE_MB clamps to it). With seqbuf_grow_capacity_to, the staging buffer can
+ * reach INT32_MAX bytes, so a round that stages this much of long windows still has more than the
+ * 1 GiB that the rescue windows of a round could use before long windows were batched. */
+#define RESCUE_LONG_STAGE_MB_MAX 1023
+static_assert(((int64_t)RESCUE_LONG_STAGE_MB_MAX << 20) + ((int64_t)1 << 30) <= (int64_t)INT32_MAX,
+              "the long-window staging budget must leave the round's other windows 1 GiB of int32 offsets");
 
 /* Report an unrepresentable seqBuf* growth and abort.
  *

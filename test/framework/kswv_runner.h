@@ -44,6 +44,10 @@ const char *kswv_batch_tier_name();
 // can feed doctest::skip; a BWAMEM3_FORCE_TIER override must already be set.
 bool runtime_tier_has_batched_kswv();
 
+// Whether the runtime tier has the freed-cell (--meth) kswv kernel: make_kswv with a freed-cell
+// matrix does not fall back to scalar. Safe when a test case registers, like the predicate above.
+bool runtime_tier_has_freed_cell_kswv();
+
 // Run getScores8 over `pairs`, at kswv_batch_tier(), through the full two-pass
 // sequence production uses for mate rescue. Returns one kswr_t per pair (same order
 // as input). xtra_flags = 0 is a sentinel meaning "derive from mat[0]" via

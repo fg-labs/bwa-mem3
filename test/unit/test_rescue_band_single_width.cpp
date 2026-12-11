@@ -4,8 +4,9 @@
  * query-end encoding (RB_QE_MAX_W diagonals; a wider band would wrap the qe scan's chunk byte and
  * return a wrong query end). Pruned windows are capped far below both (WCAP rows, QCAP query bases).
  * In the aligner only a FULL window of a very large insert-size bound reaches RB_FULL_MAX_ROWS, and
- * none reaches RB_QE_MAX_W, since mem_matesw_batch_pre enqueues only windows that pass
- * kswv_window_fits; the query-end case below is a direct call. Elsewhere (no RB_SINGLE) a skip. */
+ * only one of more than about 65,000 rows (kswv_window_fits admits up to KSWV_MAX_LEN1) reaches
+ * RB_QE_MAX_W, which RB_FULL_MAX_ROWS declines first; the query-end case below is a direct call.
+ * Elsewhere (no RB_SINGLE) a skip. */
 #include <cstdint>
 #include <vector>
 

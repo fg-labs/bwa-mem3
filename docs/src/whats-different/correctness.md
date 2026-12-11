@@ -870,35 +870,40 @@ v2.2.1 runs the scalar path too except on AVX-512BW, which uses the same kernel.
 share a group depends on how reads are grouped into work items, and the last items of the input
 are split by thread count, so the output also depended on `-t`.
 
-The kernels also keep each job's score2 exclusion zone, its best row plus or minus the score over
+The kernels also kept each job's score2 exclusion zone, its best row plus or minus the score over
 the largest match score, in 16 bits. On a window of at most 32767 rows whose best hit ended within
 that distance of row 32767, the zone wrapped, excluded nothing, and a weaker hit inside it (or the
 best hit itself) could be reported as score2 (`XS`, and through it `MAPQ`).
 
-A rescue window runs the scalar `ksw_align2` over the whole window whenever its row count plus the
-mate's length is more than 32768 (`kswv_window_fits`: longer than `KSWV_MAX_LEN1`, 32767, or close
-enough to it for the zone to wrap; or a mate of more than 32,752 bases, which the kernels' 16-bit
-column count cannot hold once padded), on every path (default and both `--compat` targets): that is
-bwa's answer and bwa-mem2's on every tier but AVX-512BW, where bwa-mem2 v2.2.1 loses the same
-rescues or crashes. Only runs whose proper-pair range plus twice the read length passes 32768
-(a range of about 32.5 kb for 2x150 reads, less for longer reads) take the scalar route, and only
-those runs change: the long windows, and a shorter window that shared a lane group with one, which
-now gets back the rescue the group lost. A run at ordinary insert sizes is unchanged. The long
-windows pay scalar Smith-Waterman, as in bwa, with no pruning or banding (and no `--rescue-kmer`
-narrowing): on the file below the scalar route took five to seven times the wall time of the 0.18.0
-run that lost the rescues, still below bwa 0.7.17's. At an insertion gap open of 0 (`-O x,0`) these
-windows get `ksw_align2`'s scores, which bwa's are too, and which can miss an insertion that crosses
-a stripe ([#867](https://github.com/fg-labs/bwa-mem3/issues/867)).
-
-Reported on interleaved targeted sequencing reads of the chr10 centromeric satellite (an RF
-proper-pair bound of 34 kb on hg19), where 0.18.0 differed from bwa 0.7.17 on about a fifth of the
-pairs; after the fix the output there matches bwa 0.7.17 (see the issue for the measurement).
-Pinned by `test/regression/rescue_long_window.sh` (whole runs on windows longer than 32767 rows,
-and on 32767-row windows whose best hit ends where the zone wraps, which assert `MAPQ` 60 and an
-`XS` below `AS`, so the aligner's own routing is checked for both halves of `kswv_window_fits`)
-and `test/unit/test_kswv_score2_zone_limit.cpp` (every kernel result field against `ksw_align2`
-on windows near 32767 rows, for the jobs `kswv_window_fits` admits, and the kernel differing from
-`ksw_align2` on several it rejects); both fail without the fix.
+The kernels now take the row count as a 32-bit integer, read each job's best row, still a 16-bit
+lane, as unsigned, which is exact up to `KSWV_MAX_LEN1` (65535) rows, and keep the score2 zone in
+32 bits. A longer window (an insert-size bound far beyond ordinary libraries, for example an
+explicit `-I`, or a very long mate) and a mate of more than 32,752 bases, which the kernels' 16-bit
+column count cannot hold once padded, run the scalar `ksw_align2` over the whole window, as bwa
+does. A window whose row count plus the mate's length is more than 32768 runs on the kernels only
+where that gives `ksw_align2`'s result whatever else is staged: at an insertion gap open above 0
+(at `-O x,0` `ksw_align2` can miss an insertion that crosses a stripe,
+[#867](https://github.com/fg-labs/bwa-mem3/issues/867), so there every such window keeps
+`ksw_align2`'s scores, which bwa's are too), with a mate short enough that no 16-bit score can
+saturate, with insertion and deletion costs that fit the selected byte or word gap representation, and not narrowed
+by `--rescue-kmer`; a window of more than 32767 rows also needs room in
+the current rescue round's staging budget (`BWA3_RESCUE_LONG_STAGE_MB`, see the knob table in
+[performance](performance.md)). Every other such window runs `ksw_align2` over the whole window, as
+it did before this change. So the route never changes the result: bwa's, on every path (default
+and both `--compat` targets), and bwa-mem2's on every tier but AVX-512BW, where bwa-mem2 v2.2.1
+loses the same rescues or crashes. Only runs whose proper-pair range plus twice the read length
+passes 32768 (a range of about 32.5 kb for 2x150 reads, less for longer reads) have such windows;
+every window at ordinary insert sizes is unchanged. Reported on interleaved targeted sequencing
+reads of the chr10 centromeric satellite (an RF proper-pair bound of 34 kb on hg19), where 0.18.0
+differed from bwa 0.7.17 on about a fifth of the pairs; after the fix the output there matches bwa
+0.7.17 (see the issue for the measurement). Pinned by `test/regression/rescue_long_window.sh`
+(whole runs on windows on the kernels, past the staging budget and past `KSWV_MAX_LEN1`, at default
+scoring, at `-O x,0` and under `--rescue-kmer`, which compare staging budgets byte for byte, and on
+32767-row windows whose best hit ends where the old zone wrapped, which assert `MAPQ` 60 and an
+`XS` below `AS`), `test/integration/test_kswv_long_window.cpp` (every kernel result field against
+`ksw_align2` on windows of up to 65535 rows) and `test/unit/test_kswv_score2_zone_limit.cpp` (the
+same on windows near 32767 rows whose zone passes row 32767, and the routing predicates), which
+fail without the fix.
 
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 

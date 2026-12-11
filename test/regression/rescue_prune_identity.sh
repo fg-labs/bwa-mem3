@@ -354,11 +354,14 @@ if simd_detect_tier "$BIN" 2> simd_tier.err; then host_tier="$SIMD_HOST_TIER"; f
 # have against the original body's gathered score; test_kswv_pad_columns.cpp
 # checks those columns directly. BWA3_RESCUE_QE_REVSCAN reaches the lazy query-end
 # rescan of the NEON kernels, the AVX-512BW u8 kernel and both AVX2 kernels.
+# BWA3_RESCUE_LONG_STAGE_MB=0 scores every window of more than 32767 rows with
+# the scalar ksw_align2 instead of the kernels; this fixture's windows are
+# shorter, and test/regression/rescue_long_window.sh compares the two routes.
 REF_ENV=(BWA3_RESCUE_PRUNE=0 BWA3_RESCUE_BAND=0 BWA3_RESCUE_DEDUP_SKIP=0 BWA3_RESCUE_SKIP_REUSE=0
     BWA3_RESCUE_POST_RB_INDEX=0 BWA3_RESCUE_REPEAT=0 BWA3_RESCUE_FSCAN=0 BWA3_RESCUE_USQADD=0 BWA3_RESCUE_ROWPAIR=0
     BWA3_RESCUE_LAZYQE=0 BWA3_RESCUE_SCORE2_BITS=0 BWA3_RESCUE_PADCOLS=0
     BWA3_RESCUE_QE_REVSCAN=0 BWA3_RESCUE_REG_INDEX=0 BWA3_RESCUE_LAZY=0 BWA3_RESCUE_KSWV_NARROW=0
-    BWA3_RESCUE_ADDC=0 BWA3_RESCUE_ADDC512=0)
+    BWA3_RESCUE_ADDC=0 BWA3_RESCUE_ADDC512=0 BWA3_RESCUE_LONG_STAGE_MB=0)
 
 # x86 --meth pruning (BWA3_RESCUE_PRUNE_METH_X86, which aarch64 ignores) admits converted copies
 # only by default, and nothing on AMD Zen 5 at the AVX-512BW tier. Every leg below runs with it at
