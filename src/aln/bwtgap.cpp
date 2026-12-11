@@ -20,7 +20,8 @@
  * packing, in both stacks (gap_cscore for gap_cstack_t), and score arithmetic is widened to avoid
  * integer overflow (gap_score_cut for the job's precomputed stop score). Under AlnMeth a child
  * entry also carries its path's gap events in last_diff_pos (gap_meth_child), which only the stock
- * hit reads. */
+ * hit reads. gap_job_hit also honours BWA_MODE_KEEP_DIFF (bwtaln.h), a bwa-mem3 mode bit that
+ * bwt_match_gap does not read. */
 #include "bwtgap.h"
 #include "aln_alloc.h"
 #include "aln_meth_search.h"
@@ -608,7 +609,7 @@ bwt_aln1_t *bwt_match_gap(bwt_t *const bwt, int len, const ubyte_t *seq, bwt_wid
  * A driver that rotates among several reads' jobs then has several reads' cache misses in
  * flight at once. Each job owns its stack, widths and options, and its steps are
  * bwt_match_gap's steps in the same order, so a job's hits are exactly bwt_match_gap's for
- * the same read.
+ * the same read, except under BWA_MODE_KEEP_DIFF (bwtaln.h), which only gap_job_hit reads.
  * --------------------------------------------------------------------------------------- */
 
 template <class P>
@@ -658,8 +659,9 @@ static GAP_HOT int gap_job_start_t(gap_job_t *j, const bwt_t *bwt)
 
 int gap_job_start(gap_job_t *j, const bwt_t *bwt) { return gap_job_start_t<AlnStock>(j, bwt); }
 
-/* bwt_match_gap's action for a found hit (entry e, SA interval [k, l]). Returns 1 where
- * bwt_match_gap breaks out of its loop (top2b behaviour). */
+/* bwt_match_gap's action for a found hit (entry e, SA interval [k, l]), except that under
+ * BWA_MODE_KEEP_DIFF the first hit leaves max_diff as it is. Returns 1 where bwt_match_gap
+ * breaks out of its loop (top2b behaviour). */
 template <class P>
 static GAP_COLD int gap_job_hit(gap_job_t *J, const bwt_t *bwt, const gap_entry_t *e, bwtint_t k, bwtint_t l)
 {
@@ -671,7 +673,12 @@ static GAP_COLD int gap_job_hit(gap_job_t *J, const bwt_t *bwt, const gap_entry_
 		if (!(opt->mode & BWA_MODE_NONSTOP)) J->score_cut = gap_score_cut(score, opt->s_mm);
 		J->best_diff = e->n_mm + e->n_gapo;
 		if (opt->mode & BWA_MODE_GAPE) J->best_diff += e->n_gape;
-		if (!(opt->mode & BWA_MODE_NONSTOP))
+		// BWA_MODE_KEEP_DIFF (not in upstream, so bwt_match_gap does not read it): under positive -e
+		// the budget also bounds a long deletion's extension once its partial match has at least -d
+		// occurrences (gap_job_step; -e bounds it too), so a search whose hits are filtered by the
+		// ceiling afterwards (the plain --known-snvs ALT-window search) keeps the read's original
+		// budget.
+		if (!(opt->mode & (BWA_MODE_NONSTOP | BWA_MODE_KEEP_DIFF)))
 			J->max_diff = (J->best_diff + 1 > opt->max_diff)? opt->max_diff : J->best_diff + 1; // top2 behaviour
 	}
 	if (score == J->best_score) J->best_cnt += l - k + 1;

@@ -2055,3 +2055,90 @@ TEST_CASE("aln_search: gap_scores_fit holds only when no score within the limits
     o->max_diff = INT_MAX; CHECK(!ba::gap_scores_fit(o, ba::GAP_SCORE_LIMIT));
     free(o);
 }
+
+// BWA_MODE_KEEP_DIFF (the plain --known-snvs ALT-window search under positive -e, ks_window_opt):
+// the first hit leaves the read's difference budget as it is instead of tightening it to the top-2
+// ceiling, but still sets the score cut (best + M) and counts toward the -R stop.
+TEST_CASE("aln_search: BWA_MODE_KEEP_DIFF skips only the top-2 ceiling; the score cut and -R stop still apply"
+          * doctest::test_suite("unit/aln_search")) {
+    uint32_t st = 4242;
+    const std::string a = aln_test::lcg_dna(st, 60), b = aln_test::lcg_dna(st, 60);
+    auto mutate = [](std::string s, std::initializer_list<int> at) {
+        for (int q : at) s[q] = std::string("CATG")[std::string("ACGT").find(s[q])];
+        return s;
+    };
+    char gap_base = 'A';
+    for (char base : std::string("ACGT"))
+        if (base != a[29] && base != a[30]) { gap_base = base; break; }
+    // Read a: P (a with one base deleted after base 30), G (five mismatches), H (six mismatches).
+    // Read b: two exact copies and one with a mismatch. start[i] is segment i's 0-based start.
+    std::string text = aln_test::lcg_dna(st, 300);
+    std::vector<int64_t> start;
+    for (const std::string &seg : {a.substr(0, 30) + gap_base + a.substr(30), mutate(a, {5, 15, 25, 35, 45}),
+                                   mutate(a, {4, 14, 24, 34, 44, 54}), b, b, mutate(b, {30})}) {
+        start.push_back((int64_t)text.size());
+        text += seg + aln_test::lcg_dna(st, 300);
+    }
+    enum { P, G, H, B1, B2, B_MM };
+    SearchIndex ix({{"k1", text}});
+    auto search = [&](const std::string &read, const ba::gap_opt_t &opt) {
+        std::unique_ptr<Batch> batch(new Batch(std::vector<std::string>{read}));
+        REQUIRE(ba::aln_search_batch(ix.bwt, batch->n, batch->seqs, &opt, 1) == 0);
+        return batch;
+    };
+    // Checks every count of alignment x (and its score); its SA rows are checked separately.
+    auto check_counts = [](const ba::bwt_aln1_t &x, int n_mm, int n_del, int score) {
+        CHECK((int)x.n_mm == n_mm); CHECK((int)x.n_gapo == (n_del > 0));
+        CHECK((int)x.n_gape == (n_del > 1 ? n_del - 1 : 0));
+        CHECK((int)x.n_ins == 0); CHECK((int)x.n_del == n_del); CHECK((int)x.score == score);
+    };
+
+    SUBCASE("the score cut from the first hit still bounds the search") {
+        // -M 1 -O 4 -E 1, -n 6, positive -e. P is the first hit: 4, one difference, so the top-2
+        // ceiling is 2 and the score cut 5. G (5, five differences) is within the score cut but past
+        // the ceiling: only the budget-keeping search finds it. H (6, six differences) is within -n
+        // but past the score cut, which must still drop it.
+        ba::gap_opt_t opt = make_opt(6, 1);
+        opt.s_mm = 1; opt.s_gapo = 4; opt.s_gape = 1; opt.seed_len = 1024;
+        opt.mode &= ~BWA_MODE_GAPE; opt.max_gape = 5;
+        const auto stock = search(a, opt);
+        REQUIRE(stock->seqs[0].n_aln == 1);
+        check_counts(stock->seqs[0].aln[0], 0, 1, 4);
+        check_planted(ix.bwt, stock->seqs[0].aln[0], start[P], 61); // P: the read plus one deleted base
+        opt.mode |= BWA_MODE_KEEP_DIFF;
+        const auto keep = search(a, opt);
+        const ba::bwa_seq_t &s = keep->seqs[0];
+        // P and G only, in score order: H (score 6) is past the score cut.
+        REQUIRE(s.n_aln == 2);
+        CHECK(same_aln(s.aln[0], stock->seqs[0].aln[0]));
+        check_counts(s.aln[1], 5, 0, 5); // G: the ceiling was not taken
+        check_planted(ix.bwt, s.aln[1], start[G], 60);
+        CHECK(s.top2b == 0);
+    }
+    SUBCASE("the -R stop still ends the search") {
+        // Default penalties, -n 3, -R 1, positive -e: b's two exact copies (one interval of width
+        // 2) pass -R 1, so the one-mismatch copy, within the score cut and the ceiling, ends the
+        // search on -R before it is added, as without the bit.
+        ba::gap_opt_t opt = make_opt(3, 1);
+        opt.seed_len = 1024; opt.max_top2 = 1;
+        opt.mode &= ~BWA_MODE_GAPE; opt.max_gape = 5;
+        const auto stock = search(b, opt);
+        opt.mode |= BWA_MODE_KEEP_DIFF;
+        const auto keep = search(b, opt);
+        // b's two exact copies, one SA interval of width 2: the read's forward strand at each.
+        const int64_t l_pac = (int64_t)ix.bwt->seq_len / 2;
+        std::vector<int64_t> copies = {2 * l_pac - (start[B1] + 60), 2 * l_pac - (start[B2] + 60)};
+        std::sort(copies.begin(), copies.end());
+        for (const ba::bwa_seq_t *s : {&stock->seqs[0], &keep->seqs[0]}) {
+            CHECK(s->top2b == 1);
+            REQUIRE(s->n_aln == 1);
+            check_counts(s->aln[0], 0, 0, 0);
+            REQUIRE(s->aln[0].l - s->aln[0].k + 1 == 2);
+            std::vector<int64_t> rows = {(int64_t)ba::bwt_sa(ix.bwt, s->aln[0].k),
+                                         (int64_t)ba::bwt_sa(ix.bwt, s->aln[0].l)};
+            std::sort(rows.begin(), rows.end());
+            CHECK(rows == copies);
+        }
+        CHECK(same_aln(keep->seqs[0].aln[0], stock->seqs[0].aln[0]));
+    }
+}

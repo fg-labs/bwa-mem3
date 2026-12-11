@@ -285,23 +285,59 @@ How it works:
   a hit at the same reference position with the ALT credited, and the cheaper of the two costs
   wins. Then MAPQ, the primary hit and the alternative hits are recomputed with `aln`'s usual
   cuts. The stock primary is kept while it is still among the best.
-- Without `--meth`, the window search takes no cuts. The main search takes stock's cuts from its own first hit.
-  Without `-N`, once a window contributes a locus or lowers a locus's cost, a looser merged
-  difference ceiling triggers a reference re-search. A lower merged best also triggers one if the main
-  search ended on its `-R` stop and the merged best plus `-M` exceeds the main search's best.
-  A lower best alone is not sufficient. The re-search uses the merged score cut and the original
-  read's discovery budget. A contributing tied ALT can also tighten the ceiling and remove the loci that justified
-  an `-R` stop. When the retained distinct best loci no longer exceed `-R` and the merged score
-  window can still retain worse hits, the search is repeated under the same rules.
-  The merged difference ceiling filters retention, not deletion discovery: explicit `-e`
-  also makes stock's discovery budget a deletion-length bound. Qualifying original and recovered
-  hits are combined under recomputed final cuts. A second search that reaches the `-m` bound leaves the read as when it
-  has too many loci (below); a read whose search already stopped there is not searched again
-  ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
+- Without `--meth`, both searches take stock's cuts from their own first hit. With a positive `-e`,
+  the window search keeps the read's full difference budget on its first hit, as the `--meth`
+  searches do under `--known-snvs`: it still takes its score cut from its first hit and its `-R`
+  stop on its best stratum, but no top-2 ceiling, since a positive `-e` also makes that budget a
+  deletion-length bound and the merge counts a longer deletion as one difference. Its `-R` count
+  can therefore include best-score rows past the ceiling, which the merge drops. The merged ceiling
+  then filters the hits the merge retains; its rows beyond that ceiling still count toward the
+  256-locus cap (below), and it can stop on `-m` where a search with the ceiling would not.
+- The main search's first pass keeps stock's first-hit ceiling under a positive `-e` too, and none
+  of the rules below for searching it again looks for a deletion that ceiling cut short. So the ALT
+  windows keep the discovery budget for a credited read's long-deletion competitors (the first
+  window search, or after an `-R` stop its second search, below), while on the reference the read
+  keeps stock's first-pass bound: a deletion longer than the main search's own ceiling allows
+  (where stock bounds it, at a partial match with at least `-d` occurrences) is found only if it
+  lies in a site's window, so `X1`, `XA` and MAPQ can depend on where such a competitor lies. What
+  either index finds then passes the merged cuts: without `-N`, with more than `-R` loci at the
+  merged best only that stratum is kept, as stock keeps it, so a worse competitor is dropped
+  wherever it was found.
+  A hit whose reference span holds a site counts as covering it, so a site among a deletion's
+  deleted bases can add that deletion as a competitor on its own. A follow-up is planned that
+  searches the main index again under a positive `-e` for reads a window contributes to
+  ([#815](https://github.com/fg-labs/bwa-mem3/pull/815)).
+- The window search is checked first. Its cuts can have left out hits the merged set keeps when the
+  merged difference ceiling is looser than the one it took from its first hit (never, with a
+  positive `-e`); when its own best lies below the merged best (a row running from one window into
+  the next, which the merge drops); or when it stopped on `-R` with its best below the merged best
+  plus `-M`, since its `-R` counts a locus once per window holding it. It is then searched again
+  before the main search is checked; a second window search's rows are held to the 256-locus cap
+  (below) on their own, and its covering hits join the first's
+  ([#815](https://github.com/fg-labs/bwa-mem3/pull/815)).
+- For the main search, without `-N`, once a window contributes a locus or lowers a locus's cost, a
+  looser merged difference ceiling triggers a reference re-search. A lower merged best also
+  triggers one if the main search ended on its `-R` stop and the merged best plus `-M` exceeds the
+  main search's best. A lower best alone is not sufficient. A contributing tied ALT can also
+  tighten the ceiling and remove the loci that justified an `-R` stop. When the retained distinct
+  best loci no longer exceed `-R` and the merged score window can still retain worse hits, the
+  search is repeated under the same rules.
+- Every second search, on either index, uses the merged score cut (none under `-N`), no `-R`
+  stop and the read's original discovery budget. The merged difference ceiling filters retention,
+  not deletion discovery: explicit `-e` also makes stock's discovery budget a deletion-length
+  bound. Qualifying original and recovered main hits are combined under recomputed final cuts. A
+  second search that reaches the `-m` bound leaves the read as when it has too many loci (below);
+  a read (or a paired-end twin pair) whose genomic or ALT-window search, on either end, already
+  stopped there is not searched again on either index, and a single-end twin it stopped is not
+  placed
+  ([#799](https://github.com/fg-labs/bwa-mem3/pull/799),
+  [#815](https://github.com/fg-labs/bwa-mem3/pull/815)).
+- Without `-N`, every credited merge applies `-R` to the merged loci, each counted once.
 - Under `-N`, a merge that credits an ALT keeps every hit within `-n` and does not trim to `-R`.
-  If a window adds a locus or improves its cost and the merged best is no higher than the main
-  search's best, a main search stopped on `-R` (`-N -R k`) is searched again with no score cut.
-  This includes an ALT that ties the read's existing best.
+  The window search also takes no `-R` stop under `-N` and runs to `-n` (or `-m`), so it is never
+  searched again. If a window adds a locus or improves its cost and the merged best is no higher than the
+  main search's best, a main search stopped on `-R` (`-N -R k`) is searched again with no score
+  cut. This includes an ALT that ties the read's existing best.
   A window that adds no locus and improves no locus cost leaves the stock result unchanged;
   an ALT tied with REF at the same locus does not by itself trigger that second search
   ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).

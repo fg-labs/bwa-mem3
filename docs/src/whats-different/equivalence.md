@@ -23,7 +23,20 @@ window, recovery can restore `X1`/`XA` competitors and lower MAPQ; an already-`-
 remains incomplete without another search ([#799](https://github.com/fg-labs/bwa-mem3/pull/799)).
 Plain known-SNV reruns keep
 the original discovery difference budget: under explicit `-e`, reducing it to the merged retention
-ceiling could prevent discovery of a longer deletion that still passes that ceiling. Qualifying
+ceiling could prevent discovery of a longer deletion that still passes that ceiling. Since
+[#815](https://github.com/fg-labs/bwa-mem3/pull/815), a second ALT-window search follows the same
+rule, and under positive `-e` the first ALT-window search also keeps that budget on its first hit
+(it still takes its score cut and `-R` stop, though its `-R` count can include best-score rows
+past the ceiling, which the merge drops). A longer deletion within the merged ceiling is then
+within the window search's discovery budget, though that search can still stop on `-R` before it
+reaches the deletion; a stop within the merged best plus `-M` runs the window search again. The
+main search's first pass keeps stock's first-hit ceiling, and no rule searches it again for a
+deletion that ceiling cut short, so on the reference such a deletion is found only where stock
+finds it: the windows keep the discovery budget for a credited read's long-deletion competitors
+and the reference does not, and a site among a deletion's deleted bases can add that deletion as
+a competitor on its own. Either way the merged cuts decide what is retained: without `-N`, with
+more than `-R` loci at the merged best only that stratum is kept, as stock keeps it, so a worse
+deletion found on either index is dropped. A follow-up will search the main index again in that case. Qualifying
 original and recovered hits now contribute to the final merge, so such a deletion can remain in
 `X1`, `XA` and pairing candidates. The `--meth --known-snvs` main search likewise keeps its
 original discovery difference budget under positive `-e`, while the top-2 ceiling still filters
@@ -318,6 +331,23 @@ clang 19.1.7) found byte-identical records at the default `-m` with and without 
 (paired and single-end, EM-seq and 5-base, `--meth-mapq` conversion-blind and scoring). At
 `-m 2000`, 85,883 of 2,000,000 records changed, on every tier alike: 48,752 records that were
 incomplete (`MAPQ` 0, no `X0`) became complete and 13 went the other way.
+
+Since [#815](https://github.com/fg-labs/bwa-mem3/pull/815), plain `aln --known-snvs` without
+`--meth` applies the user's cuts to the ALT-window search (without the top-2 ceiling under a
+positive `-e`) and searches again when those cuts could omit retained hits. Compared with its parent, [#801](https://github.com/fg-labs/bwa-mem3/pull/801),
+a repeat read's `X0`/`X1`, its primary alignment (position, strand, `CIGAR` and alignment tags),
+`XT`, `MAPQ` and the `XV` twin fields can change; paired-end pairing and ALT-aware mate rescue
+use the changed hits, so a mate's fields and flags can change too. Measured before #815 was
+rebased onto #801, against its parent then (r7i.4xlarge, Sapphire Rapids, x86-64, AVX-512 with
+AVX2 spot checks, clang 19, paired end, `-t 16`): on 1M-pair 5-base and EM-seq slices (hg19) with
+a real 48,000-site list and a dense 256,000-site list, 0.008%-0.26% of records differed, almost
+all a repeat read's `X0` or `X1` one higher (a site-crediting locus the merge now counts where the
+uncut window search had exceeded the 256-locus cap and kept the stock record); 4-7
+placements per dense-list run moved to the ALT-credited unique locus, and up to 39 `MAPQ`s
+dropped on 5-base with the dense list. On a 5M-pair HG00096 WGS slice (hg38) with 2.17M sites, 76
+of 9.98M records differed, none in placement. Output did not depend on the SIMD tier, and
+without `--known-snvs` it was identical. These are historical observations, not new runtime
+validation of this documentation change.
 
 <div class="warning" style="border:3px solid #2e7d32;border-radius:8px;padding:1rem 1.25rem;margin:1.25rem 0;background:#e8f5e9;color:#1b1b1b;">
 <strong style="font-size:1.35em;display:block;margin-bottom:0.4rem;">✅ No alignment record bwa-mem2 emits is changed or removed — and on the cell re-measured for 0.7.1 its primary alignments are reproduced exactly.</strong>

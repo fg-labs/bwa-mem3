@@ -5,7 +5,8 @@
  * MODIFIED from the original: the types and constants are moved into namespace bwa_aln, and
  * bwa_cigar_t is widened from 16 to 32 bits; the .sai/BAM-input declarations and the
  * extern "C" block are dropped. Known-SNV metadata extends alternative hits, and reads
- * carry plain-search work-limit completeness. See README.md. */
+ * carry plain-search work-limit completeness. An internal mode bit (BWA_MODE_KEEP_DIFF) lets the
+ * plain known-SNV ALT-window search keep its difference budget. See README.md. */
 #ifndef BWA_MEM3_ALN_BWTALN_H
 #define BWA_MEM3_ALN_BWTALN_H
 
@@ -127,6 +128,13 @@ typedef struct {
 #define BWA_MODE_BAM_READ1  0x80
 #define BWA_MODE_BAM_READ2  0x100
 #define BWA_MODE_IL13       0x200
+// Internal, never a user option (ks_window_opt sets it under positive -e): the search's first hit
+// sets its score cut as usual and best-score hits still count toward the -R stop, but it does not
+// tighten its difference budget to the top-2 ceiling, so the read's original budget keeps bounding
+// a long deletion (-d). The -R count can therefore include best-score hits past that ceiling,
+// which the ceiling would have pruned. The caller applies the ceiling to the hits it retains. Read
+// by gap_job_hit only; upstream's bwt_match_gap ignores it.
+#define BWA_MODE_KEEP_DIFF  0x400
 
 typedef struct {
 	int s_mm, s_gapo, s_gape;

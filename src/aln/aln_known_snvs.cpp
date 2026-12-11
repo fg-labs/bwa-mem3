@@ -620,6 +620,14 @@ int read_max_diff(const gap_opt_t *opt, int len)
 	return opt->fnr > 0.0 ? bwa_cal_maxdiff(len, BWA_AVG_ERR, opt->fnr) : opt->max_diff;
 }
 
+/* The lowest score among a search's hits a/n (INT32_MAX for none). */
+int ks_lowest_score(const bwt_aln1_t *a, int n)
+{
+	int lowest = INT32_MAX;
+	for (int k = 0; k < n; ++k) lowest = std::min(lowest, (int)a[k].score);
+	return lowest;
+}
+
 /* The merged hit set of one read: kept hits sorted best first, c1 of them at the best score. */
 struct ks_merged_t {
 	std::vector<ks_hit_t> kept;
@@ -681,20 +689,32 @@ void ks_final_cuts(const std::vector<ks_hit_t> &win_hits, const bwt_aln1_t *aln,
 
 } // namespace
 
-bool ks_cuts_too_tight(const gap_opt_t *opt, int max_diff, const bwt_aln1_t *a, int n, bool top2b, int best, int cap)
+bool ks_cuts_too_tight(const gap_opt_t *opt, int max_diff, const bwt_aln1_t *a, int n, bool top2b, int best, int cap,
+					   ks_search_t search)
 {
 	if (n <= 0) return false; // no hit: it ran to -n
-	int own = INT32_MAX;
-	for (int k = 0; k < n; ++k) own = std::min(own, (int)a[k].score);
+	const bool window = search == KS_WINDOW_SEARCH;
+	const int own = ks_lowest_score(a, n);
 	// -N takes no top-2 ceiling and no score cut, and the merge keeps every hit within -n; stock's
-	// -R stop (which -R turns on under -N too) still drops every hit past the search's own best
-	// stratum. A merged best at or below its own still retains those worse competitors.
-	if (opt->mode & BWA_MODE_NONSTOP) return top2b && best <= own;
-	const int first = aln_diffs(opt, a[0]);
-	const int ceiling = first + 1 > max_diff ? max_diff : first + 1;
-	if (cap > ceiling) return true;
+	// -R stop (which -R turns on under -N too) still drops every hit past the main search's own best
+	// stratum. A merged best at or below its own still retains those worse competitors. The window
+	// search takes no -R stop under -N (ks_window_opt), so it is never run again there.
+	if (opt->mode & BWA_MODE_NONSTOP) return !window && top2b && best <= own;
+	// A window search's own best can lie below the merged best: the window index holds the windows
+	// back to back, and a row that runs from one window into the next (in no window alone, so the
+	// merge drops it) can be its first hit. Its score cut then dropped hits the merge keeps.
+	if (window && own < best) return true;
+	// Under positive -e the window search took no ceiling (ks_window_keeps_diff, ks_window_opt).
+	if (!window || !ks_window_keeps_diff(opt)) {
+		const int first = aln_diffs(opt, a[0]);
+		const int ceiling = first + 1 > max_diff ? max_diff : first + 1;
+		if (cap > ceiling) return true;
+	}
 	// With the score cut, the merged set keeps only hits within best + M: a stop past it lost none.
-	return top2b && (int64_t)best + opt->s_mm > own && best < own;
+	// A window search's -R counts a locus once per window holding it, so its stop can fire on a
+	// stratum the merge counts as fewer loci than -R, and the merge then keeps the hits past it:
+	// any such stop counts, also when the merged best is its own.
+	return top2b && (int64_t)best + opt->s_mm > own && (window || best < own);
 }
 
 namespace {
@@ -743,31 +763,68 @@ bwt_aln1_t *ks_research(const bwt_t *bwt, const gap_opt_t *opt, const ubyte_t *s
 	return j.aln;
 }
 
-/* Merges a read's main hits (aln/n_aln, its main search) with its window hits (win_aln/win_n).
- * seq: the read's bases as both searches were given them. The main search took stock's cuts from
- * its own first hit. If a window adds a locus or improves its cost, a lower merged best, a looser
- * ceiling, or under -N -R a tied best can require hits those cuts left out. Without -N, a tied ALT
+/* Merges a read's main hits (aln/n_aln, its main search; top2b: it ended on its -R stop) with its
+ * window hits (win_aln/win_n; win_top2b likewise). seq: the read's bases as both searches were
+ * given them. Each search took stock's cuts from its own first hit, except that under positive -e
+ * the window search took no top-2 ceiling (ks_window_opt: its first hit leaves it the read's full
+ * difference budget, which also bounds its deletions, and this merge applies the ceiling to the
+ * hits it retains). The window search is checked first: when the merged ceiling is looser than
+ * its own (if it took one), the merged best is above its own (a row across two windows, which the
+ * merge drops), or it stopped on -R within the merged best + M, its
+ * cuts can have left out covering hits, and it is run again before the main search is checked.
+ * For the main search, if a window adds a locus or improves its cost, a lower merged best, a looser
+ * ceiling, or under -N -R a tied best can require hits its cuts left out. Without -N, a tied ALT
  * can instead tighten the ceiling and remove the distinct best loci that justified -R; recovery
  * is needed when that stop no longer holds and worse scores remain inside the merged window.
- * Recovery uses the merged score cut and original discovery budget (ks_research), unless stopped
- * (the read's search stopped at -m: then KS_INCOMPLETE, as ks_override returns for it).
- * Returns KS_UNTOUCHED (no window hit
- * covers its site), KS_SAME (they change no hit), KS_INCOMPLETE (too many loci or too long for the
- * window), or KS_CREDITED with `m` filled. */
+ * Either second search uses the merged score cut and the read's original difference budget
+ * (ks_research), unless stopped (the read's first genomic or ALT-window search stopped at -m: then
+ * neither index is searched again and the read is KS_INCOMPLETE, as ks_override returns for it).
+ * Returns KS_UNTOUCHED (no window hit covers its site), KS_SAME (they change no hit), KS_INCOMPLETE
+ * (too many loci, too long for the window, a search run again stopped at -m, or stopped with cuts
+ * too tight), or KS_CREDITED with `m` filled. */
 ks_outcome_t ks_merge(const ks_windows_t *w, const bntseq_t *bns, const bwt_t *bwt, const gap_opt_t *opt,
 					  int len, const ubyte_t *seq, const bwt_aln1_t *aln, int n_aln, bool top2b,
-					  const bwt_aln1_t *win_aln, int win_n, ks_merged_t *m, bool stopped)
+					  const bwt_aln1_t *win_aln, int win_n, bool win_top2b, ks_merged_t *m, bool stopped)
 {
-	if (win_n <= 0) return KS_UNTOUCHED;
+	if (win_n <= 0) return KS_UNTOUCHED; // a search with no hit took no cuts
 	std::vector<ks_hit_t> win_hits;
 	if (!ks_window_hits(w, bns, len, win_aln, win_n, &win_hits)) return KS_INCOMPLETE;
-	if (win_hits.empty()) return KS_UNTOUCHED;
-	if (!ks_fits_window(len, opt)) return KS_INCOMPLETE;
 	const int max_diff = read_max_diff(opt, len);
 	const bool nonstop = opt->mode & BWA_MODE_NONSTOP;
 	int best, cap;
 	ks_final_cuts(win_hits, aln, n_aln, max_diff, opt, &best, &cap);
-	bool rerun = ks_cuts_too_tight(opt, max_diff, aln, n_aln, top2b, best, cap);
+	// A read too long for a window with a covering hit keeps its stock result whatever is run again.
+	if (!win_hits.empty() && !ks_fits_window(len, opt)) return KS_INCOMPLETE;
+	// The window search first: its cuts may have left out every hit that covers a site, so this runs
+	// before the empty-hit check, also for a read too long for a window (whose outcome, untouched or
+	// incomplete, a twin's placement reads). Its second search takes the merged score cut and, like
+	// the main search's below, the read's original difference budget (ks_research): under explicit
+	// -e that budget also bounds deletion extension, so a tighter one could miss a longer deletion.
+	// It is bounded by -m (the read is then incomplete) and its rows by KS_MAX_LOCI. ks_window_hits
+	// counts a search's rows before the merged score cut drops any, as the first window search's
+	// were counted, so a read can be incomplete on rows the merge would drop.
+	std::unique_ptr<bwt_aln1_t, decltype(&free)> win_again(nullptr, &free);
+	if (ks_cuts_too_tight(opt, max_diff, win_aln, win_n, win_top2b, best, cap, KS_WINDOW_SEARCH)) {
+		// A read whose search stopped at -m keeps its stock result whatever this search finds (see the
+		// main search's gate below), and without it whether a window hit covers a site is unknown.
+		if (stopped) return KS_INCOMPLETE;
+		int n;
+		// (nonstop never holds here: ks_cuts_too_tight runs no window search again under -N)
+		win_again.reset(ks_research(w->bwt, opt, seq, len, nonstop ? INT32_MAX : best, &n));
+		if (n < 0) return KS_INCOMPLETE;
+		std::vector<ks_hit_t> first_hits = std::move(win_hits);
+		if (!ks_window_hits(w, bns, len, win_again.get(), n, &win_hits)) return KS_INCOMPLETE;
+		// Keep the first search's covering hits too, as the main search's rerun does below: stock's
+		// search shadows SA intervals it has found, so which rows a search reports depends on its
+		// order, and discovery must not erase a qualifying original hit. The merge takes the lower
+		// score per locus, and the final count of loci is capped again (KS_MAX_LOCI).
+		win_hits.insert(win_hits.end(), first_hits.begin(), first_hits.end());
+		// it can find a covering hit below the merged best, which lowers the cuts
+		ks_final_cuts(win_hits, aln, n_aln, max_diff, opt, &best, &cap);
+	}
+	if (win_hits.empty()) return KS_UNTOUCHED;
+	if (!ks_fits_window(len, opt)) return KS_INCOMPLETE;
+	bool rerun = ks_cuts_too_tight(opt, max_diff, aln, n_aln, top2b, best, cap, KS_MAIN_SEARCH);
 	// Preserve the stopped-read guard before touching the main index, even for a possible tie.
 	if (rerun && stopped) return KS_INCOMPLETE;
 
@@ -878,14 +935,14 @@ int approx_mapq(int c1, int c2, int n_mm, int max_diff)
 } // namespace
 
 ks_outcome_t ks_override(const ks_windows_t *w, const bntseq_t *bns, const bwt_t *bwt, const gap_opt_t *opt,
-						 int max_xa_hits, bwa_seq_t *s, const bwt_aln1_t *win_aln, int win_n, int64_t *alt_site,
-						 std::vector<pe_hit_t> *hits, bool stopped)
+						 int max_xa_hits, bwa_seq_t *s, const bwt_aln1_t *win_aln, int win_n, bool win_top2b,
+						 int64_t *alt_site, std::vector<pe_hit_t> *hits, bool stopped)
 {
 	*alt_site = -1;
 	if (hits) hits->clear();
 	ks_merged_t m;
-	const ks_outcome_t r = ks_merge(w, bns, bwt, opt, s->len, s->seq, s->aln, s->n_aln, s->top2b, win_aln, win_n, &m,
-									stopped);
+	const ks_outcome_t r = ks_merge(w, bns, bwt, opt, s->len, s->seq, s->aln, s->n_aln, s->top2b, win_aln, win_n,
+									win_top2b, &m, stopped);
 	if (r != KS_CREDITED) return r;
 	if (stopped) return KS_INCOMPLETE; // a search that stopped at -m may lack competitors
 	std::vector<ks_hit_t> &kept = m.kept;
@@ -978,13 +1035,13 @@ bool ks_twin_pair_same_contig(const bntseq_t *bns, const bwa_seq_t *twin, const 
 }
 
 int ks_twin_place(const ks_windows_t *w, const bntseq_t *bns, const bwt_t *bwt, const gap_opt_t *opt,
-				  const bwa_seq_t *t, const bwt_aln1_t *win_aln, int win_n, int64_t pos, int strand,
-				  int *mapq)
+				  const bwa_seq_t *t, const bwt_aln1_t *win_aln, int win_n, bool win_top2b, int64_t pos,
+				  int strand, int *mapq)
 {
 	*mapq = 0;
 	ks_merged_t m;
-	const ks_outcome_t r = ks_merge(w, bns, bwt, opt, t->len, t->seq, t->aln, t->n_aln, t->top2b, win_aln, win_n, &m,
-									false);
+	const ks_outcome_t r = ks_merge(w, bns, bwt, opt, t->len, t->seq, t->aln, t->n_aln, t->top2b, win_aln, win_n,
+									win_top2b, &m, false);
 	if (r == KS_INCOMPLETE) return -1;
 	if (r == KS_CREDITED) {
 		const ks_hit_t &b = m.kept[0];
@@ -1327,12 +1384,17 @@ void ks_aln2seq_nodraw(const bntseq_t *bns, bwa_seq_t *s)
 	s->type = s->c1 > 1 ? BWA_TYPE_REPEAT : BWA_TYPE_UNIQUE;
 }
 
-gap_opt_t ks_discovery_opt(const gap_opt_t &opt)
+gap_opt_t ks_window_opt(const gap_opt_t &opt)
 {
-	gap_opt_t discovery = opt;
-	discovery.mode |= BWA_MODE_NONSTOP;
-	discovery.max_top2 = INT_MAX;
-	return discovery;
+	gap_opt_t window = opt;
+	if (opt.mode & BWA_MODE_NONSTOP) window.max_top2 = INT_MAX;
+	// Positive -e: stock's deletion extension is bounded by the search's difference budget, which
+	// its first hit tightens to the top-2 ceiling. The merge retains a longer deletion as one
+	// difference, and ks_cuts_too_tight cannot see it missing (the two ceilings can be equal), so
+	// the window search keeps the read's original budget, as ks_research does and as the --meth
+	// searches do under --known-snvs (aln_meth_boundary). The merge applies the ceiling.
+	if (ks_window_keeps_diff(&opt)) window.mode |= BWA_MODE_KEEP_DIFF;
+	return window;
 }
 
 int ks_meth_window_search(const aln_opt_t *o, int n, bwa_seq_t *seqs, int read_no, int64_t ord,
