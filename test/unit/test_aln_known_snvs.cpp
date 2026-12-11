@@ -7,6 +7,7 @@
 #include "doctest/doctest.h"
 
 #include "aln_test_ref.h"
+#include "getopt_reset.h"
 #include "../framework/run_in_child.h"
 #include "../framework/stderr_capture.h"
 #include "../../src/aln/aln_main.h"
@@ -6060,10 +6061,7 @@ TEST_CASE("aln_known_snvs: incomplete ALT-window discovery cannot claim unique m
     std::vector<char *> argv;
     for (auto &a : args) argv.push_back(&a[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     const std::string vcf = tmp.path() + "/sites.vcf";
     fp = fopen(vcf.c_str(), "w");

@@ -5,6 +5,7 @@
 #include "doctest/doctest.h"
 
 #include "aln_test_ref.h"
+#include "getopt_reset.h"
 #include "../framework/stderr_capture.h"
 #include "../framework/run_in_child.h"
 #include "../framework/temp_dir.h"
@@ -184,10 +185,7 @@ struct MethRef {
         std::vector<char *> argv;
         for (std::string &s : a) argv.push_back(&s[0]);
         argv.push_back(nullptr);
-        optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-        optreset = 1;
-#endif
+        bwa_tests::reset_getopt();
         REQUIRE(bwa_index((int)a.size(), argv.data()) == 0);
     }
 };
@@ -346,10 +344,7 @@ struct SaturatedRef {
         std::vector<char *> argv;
         for (auto &arg : args) argv.push_back(&arg[0]);
         argv.push_back(nullptr);
-        optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-        optreset = 1;
-#endif
+        bwa_tests::reset_getopt();
         REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     }
 };
@@ -733,10 +728,7 @@ TEST_CASE("aln_meth: a gapped best row's ceiling drops equal-cost mismatch loci 
     std::vector<char *> argv;
     for (auto &arg : index_args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
     const int n = 256; // copies with their own draw seeds: none may draw a dropped locus
     const auto v = run_aln({"--meth", "-n", "5", "-l", "1024", "-R", "5"},
@@ -785,10 +777,7 @@ TEST_CASE("aln_meth: a certificate counts only the best rows within the top-2 ce
     std::vector<char *> argv;
     for (auto &arg : index_args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
     // -v 4 reports the certificates: three best loci within -R 5 must not end the search as a repeat
     // (counting the six dropped loci would, and the finish would then hide it behind the same SAM).
@@ -838,10 +827,7 @@ TEST_CASE("aln_meth: a certificate waits for the best stratum to be complete")
     std::vector<char *> argv;
     for (auto &arg : index_args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
     const auto v = run_aln({"--meth", "-n", "6", "-l", "1024", "-R", "5"},
                            {write_fq_in(dir, "cert-stratum.fq", {read})}, fa, dir);
@@ -1337,10 +1323,7 @@ TEST_CASE("aln_meth: a refined window over the read's -n limit is not a locus")
     std::vector<char *> argv;
     for (auto &arg : index_args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
 
     const std::string fq_r = write_fq_in(dir, "strict-n-r.fq", {r});
@@ -1442,10 +1425,7 @@ TEST_CASE("aln_meth: the conversion-blind MAPQ takes each locus at its lowest mi
         std::vector<char *> argv;
         for (auto &arg : index_args) argv.push_back(&arg[0]);
         argv.push_back(nullptr);
-        optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-        optreset = 1;
-#endif
+        bwa_tests::reset_getopt();
         REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
         const std::string fq = write_fq_in(dir, "blind-row.fq", {r});
         const std::vector<std::string> base = {"--meth", "-n", "5", "-l", "1024"};
@@ -1657,10 +1637,7 @@ TEST_CASE("aln_meth: the conversion-blind strata are collapsed's selection, locu
     std::vector<char *> argv;
     for (auto &s : args) argv.push_back(&s[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     FMI_search fmi((fa + ".meth").c_str());
     fmi.load_index(false, 1, true, BWAMEM_HUGETLB_OFF, false);
@@ -1957,10 +1934,7 @@ TEST_CASE("aln_meth: the conversion-blind pair MAPQ is collapsed's pairing's, ca
     std::vector<char *> argv;
     for (auto &arg : index_args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
     auto fq = [&](const std::string &file, const std::vector<std::string> &reads) {
         const std::string path = dir + "/" + file;
@@ -2120,10 +2094,7 @@ TEST_CASE("aln_meth: the conversion-blind pair MAPQs are collapsed's, capped at 
     std::vector<char *> argv;
     for (auto &arg : index_args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
     auto fq = [&](const std::string &file, const std::vector<std::string> &reads) {
         const std::string path = dir + "/" + file;
@@ -2236,10 +2207,7 @@ TEST_CASE("aln_meth: the conversion-blind pair MAPQ follows collapsed's mate res
     std::vector<char *> argv;
     for (auto &arg : index_args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
     auto fq = [&](const std::string &file, const std::vector<std::string> &reads) {
         const std::string path = dir + "/" + file;
@@ -2329,10 +2297,7 @@ TEST_CASE("aln_meth: rows are scored along their search path, and -k limits the 
     std::vector<char *> argv;
     for (auto &arg : index_args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
     const std::string fq = write_fq_in(dir, "strict-k.fq", {w});
     const auto k1 = run_aln({"--meth", "-n", "3", "-l", "20", "-k", "1"}, {fq}, fa, dir);
@@ -3602,10 +3567,7 @@ TEST_CASE("aln_meth: closed certificate counts follow real stored insertions and
     std::vector<char *> argv;
     for (auto &s : args) argv.push_back(&s[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     FMI_search fmi((fa + ".meth").c_str()); fmi.load_index(false, 1, true, BWAMEM_HUGETLB_OFF, false); // private index: no shm attach
     auto *bwt = ba::bwt_from_fmi(&fmi);
@@ -3814,10 +3776,7 @@ TEST_CASE("aln_meth: a read whose best stratum cannot close within the cap binds
     std::vector<char *> argv;
     for (auto &s : args) argv.push_back(&s[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     FMI_search fmi((fa + ".meth").c_str()); fmi.load_index(false, 1, true, BWAMEM_HUGETLB_OFF, false); // private index: no shm attach
     auto *bwt = ba::bwt_from_fmi(&fmi);
@@ -4461,10 +4420,7 @@ TEST_CASE("aln_meth: a cached interval checks the certificates every ALN_METH_CH
     std::vector<char *> argv;
     for (auto &a : args) argv.push_back(&a[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     FMI_search fmi((fa + ".meth").c_str()); fmi.load_index(false, 1, true, BWAMEM_HUGETLB_OFF, false); // private index: no shm attach
     auto *bwt = ba::bwt_from_fmi(&fmi);
@@ -5821,10 +5777,7 @@ TEST_CASE("aln_meth: under the cuts the conversion-blind strata are collapsed's 
     std::vector<char *> argv;
     for (auto &s : args) argv.push_back(&s[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     FMI_search fmi((fa + ".meth").c_str());
     fmi.load_index(false, 1, true, BWAMEM_HUGETLB_OFF, false);
@@ -6956,10 +6909,7 @@ TEST_CASE("aln_meth: a blind-only ALT-window candidate scored before the search 
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     const std::string fq = write_fq_in(tmp.path(), "claim.fq", {query});
     ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
@@ -7193,10 +7143,7 @@ TEST_CASE("aln_meth: known-SNV main discovery retains an explicit-e deletion aft
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     const std::string fq = write_fq_in(tmp.path(), "r.fq", {query});
     ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
@@ -7455,10 +7402,7 @@ TEST_CASE("aln_meth: requested ALT-window fit is independent of the batch discov
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     const std::string fq = write_fq_in(tmp.path(), "fit.fq", queries);
     ba::bwa_seqio_t *input = ba::bwa_seq_open(fq.c_str());
@@ -7808,6 +7752,53 @@ TEST_CASE("aln_meth: the --known-snvs probe bounds each read's best by a verifie
     CHECK(ba::bwa_seq_close(input) == 0);
 }
 
+TEST_CASE("aln_meth: the --known-snvs probe keeps its cheapest row when that row is neither first nor last")
+{
+    // Five copies of one 50-base locus, identical once converted: the read's C at base 20 lies over
+    // a reference C (cost 0) at the third copy and over a reference T (cost M) at the other four. The
+    // probe verifies all five rows, and with this seed the exact copy's row is neither the first nor
+    // the last it verifies, so a probe that kept its first or its last verified row would bound the
+    // read at M, not 0. (In the test above the cheapest row of the two-row read is also its last.)
+    namespace ba = bwa_aln;
+    uint32_t st = 3;
+    std::string read = aln_test::lcg_dna(st, 50);
+    read[20] = 'C';
+    std::string over_t = read;
+    over_t[20] = 'T';
+    std::string contig = aln_test::lcg_dna(st, 100);
+    for (const std::string &copy : {over_t, over_t, read, over_t, over_t}) contig += copy + aln_test::lcg_dna(st, 100);
+    bwa_tests::TempDir tmp{"aln_meth_probe_mid"};
+    const std::string fa = tmp.path() + "/ref.fa";
+    REQUIRE(aln_test::write_test_fasta(fa, {{"copies", contig}}));
+    std::vector<std::string> args{"index", "--meth", fa};
+    std::vector<char *> argv;
+    for (auto &a : args) argv.push_back(&a[0]);
+    argv.push_back(nullptr);
+    bwa_tests::reset_getopt();
+    REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
+    const std::string fq = write_fq_in(tmp.path(), "probe.fq", {read});
+    FMI_search fmi((fa + ".meth").c_str());
+    fmi.load_index(false, 1);
+    struct bwt_owner_t { ba::bwt_t *p; ~bwt_owner_t() { ba::bwt_destroy(p); } } bwt_owner{ba::bwt_from_fmi(&fmi)};
+    ba::aln_meth_ref_t mr;
+    struct ref_owner_t { ba::aln_meth_ref_t *p; ~ref_owner_t() { ba::aln_meth_ref_free(p); } } ref_owner{&mr};
+    REQUIRE(ba::aln_meth_ref_load(&mr, fa.c_str(), fmi.idx->bns, 1) == 0);
+    std::unique_ptr<ba::gap_opt_t, decltype(&free)> opt_owner(ba::gap_init_opt(), &free);
+    ba::aln_meth_opt_t mo;
+    ba::aln_meth_opt_finish(&mo);
+    struct input_owner_t { ba::bwa_seqio_t *p; ~input_owner_t() { if (p) ba::bwa_seq_close(p); } } input_owner{ba::bwa_seq_open(fq.c_str())};
+    REQUIRE(input_owner.p != nullptr);
+    int n = 0;
+    struct reads_owner_t { ba::bwa_seq_t *p; const int &n; ~reads_owner_t() { ba::bwa_free_read_seq(n, p); } } reads_owner{ba::bwa_read_seq(input_owner.p, 1, &n, BWA_MODE_COMPREAD, 0), n};
+    REQUIRE(n == 1);
+    int64_t upper = -1;
+    ba::aln_meth_probe_batch(bwt_owner.p, &mr, &mo, n, reads_owner.p, opt_owner.get(), 1, 1, 0, &upper);
+    CHECK(upper == 0);
+    ba::bwa_seqio_t *input = input_owner.p;
+    input_owner.p = nullptr;
+    CHECK(ba::bwa_seq_close(input) == 0);
+}
+
 TEST_CASE("aln_meth: the CIGAR byte cap retains an incomplete placement and the next read still maps")
 {
     namespace ba = bwa_aln;
@@ -8017,10 +8008,7 @@ TEST_CASE("aln_meth: the cross-slot SA plan changes no flush's lookups, stops, r
     std::vector<char *> argv;
     for (auto &s : args) argv.push_back(&s[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     FMI_search fmi((fa + ".meth").c_str()); fmi.load_index(false, 1, false, BWAMEM_HUGETLB_OFF, false); // private index: no shm attach, no seed-jump table
     // Scoped owners, so that a failing REQUIRE still releases the BWT adapter, the original
@@ -8725,10 +8713,8 @@ TEST_CASE("aln_meth: the known-site search preserves independent REF plus ALT wi
     contigs.push_back({"alt_beyond_ref_horizon", improved});
     REQUIRE(aln_test::write_test_fasta(fa, contigs));
     std::vector<std::string> args{"index", "--meth", fa}; std::vector<char *> argv;
-    for (auto &a : args) argv.push_back(&a[0]); argv.push_back(nullptr); optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    for (auto &a : args) argv.push_back(&a[0]); argv.push_back(nullptr);
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     FMI_search fmi((fa + ".meth").c_str()); fmi.load_index(false, 1, true, BWAMEM_HUGETLB_OFF, false);
     auto *bwt = ba::bwt_from_fmi(&fmi); ba::aln_meth_ref_t mr;
@@ -8818,10 +8804,8 @@ TEST_CASE("aln_meth: seeded known-site searches keep their retained loci")
     }
     REQUIRE(aln_test::write_test_fasta(fa,contigs));
     std::vector<std::string> args{"index","--meth",fa};std::vector<char *> argv;
-    for(auto &arg:args) argv.push_back(&arg[0]);argv.push_back(nullptr);optind=1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset=1;
-#endif
+    for(auto &arg:args) argv.push_back(&arg[0]);argv.push_back(nullptr);
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(),argv.data())==0);
     FMI_search fmi((fa+".meth").c_str());fmi.load_index(false,1,true,BWAMEM_HUGETLB_OFF,false);
     auto *bwt=ba::bwt_from_fmi(&fmi);ba::aln_meth_ref_t ref;
@@ -8880,10 +8864,8 @@ TEST_CASE("aln_meth: zero-cost stopping preserves an independently enumerated ti
     }
     REQUIRE(aln_test::write_test_fasta(fa,contigs));
     std::vector<std::string> args={"index","--meth",fa};std::vector<char*> argv;
-    for(auto &s:args)argv.push_back(&s[0]);argv.push_back(nullptr);optind=1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset=1;
-#endif
+    for(auto &s:args)argv.push_back(&s[0]);argv.push_back(nullptr);
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(),argv.data())==0);
     FMI_search fmi((fa+".meth").c_str());fmi.load_index(false,1,true,BWAMEM_HUGETLB_OFF,false);
     auto *bwt=ba::bwt_from_fmi(&fmi);ba::aln_meth_ref_t mr;
@@ -8943,10 +8925,8 @@ TEST_CASE("aln_meth: nonzero stopping preserves independent candidate strata wit
     }
     REQUIRE(aln_test::write_test_fasta(fa,contigs));
     std::vector<std::string> args={"index","--meth",fa};std::vector<char*> argv;
-    for(auto &s:args)argv.push_back(&s[0]);argv.push_back(nullptr);optind=1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset=1;
-#endif
+    for(auto &s:args)argv.push_back(&s[0]);argv.push_back(nullptr);
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(),argv.data())==0);
     FMI_search fmi((fa+".meth").c_str());fmi.load_index(false,1,true,BWAMEM_HUGETLB_OFF,false);
     auto *bwt=ba::bwt_from_fmi(&fmi);ba::aln_meth_ref_t mr;
@@ -9710,10 +9690,7 @@ TEST_CASE("aln_meth: short-insert rescues a reverse mate whose overhang runs pas
         std::vector<char *> argv;
         for (auto &x : cmd) argv.push_back(&x[0]);
         argv.push_back(nullptr);
-        optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-        optreset = 1;
-#endif
+        bwa_tests::reset_getopt();
         REQUIRE(bwa_index((int)cmd.size(), argv.data()) == 0);
     }
     const std::string adapter = "ACACTCTTTCCCTACACGACGCTCTTCCGATCT"; // 33 bases
@@ -9847,10 +9824,7 @@ TEST_CASE("aln_meth: short-insert cap rescue skips nonrepresentable likelihoods 
     std::vector<char *> argv;
     for (auto &arg : index_args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
     std::vector<std::string> reads[2];
     for (int i = 0; i < 22; ++i) {
@@ -10379,10 +10353,7 @@ TEST_CASE("aln_meth: CpG edge and original ambiguity tags never borrow neighbor 
     REQUIRE(aln_test::write_test_fasta(fa,{{"left",left},{"right",right},{"ambiguous",ambiguous}}));
     std::vector<std::string> cmd={"index","--meth",fa};std::vector<char*> argv;
     for(auto &x:cmd)argv.push_back(&x[0]);argv.push_back(nullptr);
-    optind=1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset=1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)cmd.size(),argv.data())==0);
     std::string l=left;l.back()='T';
     std::string r=right;r[0]='A';r=aln_test::revcomp(r);
@@ -11222,10 +11193,7 @@ TEST_CASE("aln_meth: a refined window whose counts overflow a record is dropped,
     std::vector<char *> argv;
     for (auto &s : args) argv.push_back(&s[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     const std::string polyc(150, 'C');
     const std::string adapter = "GAAGAGCACACGTCTGAACTCCAGTCACATGTAAGTATCTAGTGTGTCGTCTTTTTTTTT";
@@ -11410,10 +11378,7 @@ TEST_CASE("aln_meth: a window longer than the realigner accepts is dropped, not 
     std::vector<char *> argv;
     for (auto &s : args) argv.push_back(&s[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)args.size(), argv.data()) == 0);
     std::string longest = contig.substr(1000, 65536);
     longest.erase(30000, 1); // one deletion in the read: 65535 bases over 65536
@@ -12065,10 +12030,7 @@ TEST_CASE("aln_meth: a no-hit end proven complete before the -m bound is placed 
     std::vector<char *> argv;
     for (auto &arg : index_args) argv.push_back(&arg[0]);
     argv.push_back(nullptr);
-    optind = 1;
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    optreset = 1;
-#endif
+    bwa_tests::reset_getopt();
     REQUIRE(bwa_index((int)index_args.size(), argv.data()) == 0);
     std::vector<std::string> r1, r2, names;
     for (int i = 0; i < 30; ++i) { // background pairs, inserts 300 to 318, for the insert size
