@@ -169,21 +169,33 @@ aligner uses. How a rank then gets a batch's reads depends on the input:
   change during the run. Rank 0 reads the input again on a separate thread to
   compute these checksums, decompressing BGZF ranges there; it also reads the
   batches it aligns itself.
-- **Anything else** (ordinary gzip, standard input, `<cmd`, a URL): rank 0
-  sends each batch's text to the rank that aligns it. An ordinary gzip file
-  can only be read from its start, so rank 0 decompresses all of it and sends
-  it on; recompress it with `bgzip` (`zcat reads.fq.gz | bgzip -@ 8 >
-  reads.fq.bgz`) to let the ranks read it themselves. A file is BGZF when its
-  first gzip member is a BGZF block (a `BC` subfield in its extra field, also
-  after another subfield); rank 0 checks that member's whole header before
-  the other ranks are asked to open the file, so gzip whose extra field holds
-  other subfields only is fed like any gzip.
+- **An ordinary gzip file with a checkpoint index:** every rank opens the
+  compressed source, and rank 0 sends each batch's restart point and used
+  dictionary (at most 32 KiB), not its text. Rank 0 alone loads the sidecar;
+  peers do not need it. Every rank, including rank 0, still checks the CRC-32
+  of the batch's decompressed bytes. See [Indexed gzip](#indexed-gzip).
+- **Anything else** (ordinary gzip without an index, standard input, `<cmd`, a
+  URL): rank 0 sends each batch's text to the rank that aligns it. Ordinary
+  gzip needs a reusable checkpoint to restart inside a compressed stream;
+  create one explicitly as below, or recompress with `bgzip` (`zcat
+  reads.fq.gz | bgzip -@ 8 > reads.fq.bgz`) to let the ranks read directly.
+  A file is BGZF when its first gzip member is a BGZF block (a `BC` subfield
+  in its extra field, also after another subfield); rank 0 checks that
+  member's whole header before the other ranks are asked to open the file, so
+  gzip whose extra field holds other subfields only is ordinary gzip.
 
 At the start rank 0 says which it chose for each input, and why it sends one:
 
 ```text
 [M::mpi] input 1 (r1.fq.bgz): read directly by every rank (BGZF)
-[M::mpi] input 2 (r2.fq.gz): fed by rank 0 (gzip, not BGZF)
+[M::mpi] input 2 (r2.fq.gz): fed by rank 0 (gzip has no checkpoint index; build one with bwa-mem3 gzip-index)
+```
+
+and, for an ordinary gzip file with a sidecar, which sidecar it loaded:
+
+```text
+[M::mpi] input 1 (r1.fq.gz): read directly by every rank (indexed gzip)
+[M::mpi] gzip index for input 1: r1.fq.gz.bwa-mem3.gzi
 ```
 
 A file can start with BGZF blocks and go on with a gzip member that is not a
@@ -215,8 +227,8 @@ ERROR: rank 2 cannot read its batches of the input itself: input 1 (`r1.fq'): No
 
 A rank whose copy has the same size but other content (a stale copy, another
 sample) stops the run at the first batch whose checksum differs, before that
-batch is written. BGZF block checksums alone cannot catch this: two files
-can both contain valid blocks while holding different reads. The one exception
+batch is written. BGZF block checksums and gzip member trailers alone cannot
+catch this: two files can both be valid while holding different reads. The one exception
 is the input's last batch of read 2, when the reader stops before the end of
 its range (read 1 ended first): the rest of that range is then checked when the
 rank's pipeline ends. A mismatch there still fails the run: a temporary `-o`
@@ -263,6 +275,73 @@ records of every input. It can bound how fast the ranks together align, so rank
 ```text
 [M::mpi] rank 0 scanned 100000000 reads in 120 batches in 85.31 s of reading (1172195 reads/s)
 ```
+
+### Indexed gzip
+
+Create the index once, before alignment; `mem` never builds one implicitly:
+
+```bash
+bwa-mem3 gzip-index r1.fq.gz
+bwa-mem3 gzip-index r2.fq.gz
+mpirun -np 4 --bind-to none bwa-mem3.mpi mem -t 32 -K 100000000 \
+    -o sample.sam ref.fa r1.fq.gz r2.fq.gz
+```
+
+Both executables provide `gzip-index` (see [gzip-index](../cli/gzip-index.md)
+for its options and rules); it does not use MPI. It checks every member of
+the file and writes `INPUT.bwa-mem3.gzi` atomically, with checkpoints about
+every 16 MiB of text by default (`-s`).
+
+Use `-o PATH` for a custom sidecar, and select it on rank 0:
+
+```bash
+bwa-mem3 gzip-index -s 8388608 -o reads-1.gzi r1.fq.gz
+BWA_MEM3_MPI_GZIP_INDEX1=reads-1.gzi mpirun -np 4 --bind-to none \
+    bwa-mem3.mpi mem -t 32 -K 100000000 -o sample.sam ref.fa r1.fq.gz r2.fq.gz
+```
+
+`BWA_MEM3_MPI_GZIP_INDEX1` and `BWA_MEM3_MPI_GZIP_INDEX2` select the sidecars
+for the first and second physical input files. Their paths are resolved on
+rank 0 only and need not exist on other nodes. They are not compared as
+alignment settings at startup: rank 0's chosen mode and checkpoints are
+sent to every rank. Each input can independently be indexed gzip, plain,
+BGZF or fed text. A file that starts with BGZF retains the BGZF route, even
+if followed by ordinary gzip members; these selectors apply only to inputs
+initially detected as ordinary gzip.
+
+Without an override, an absent default sidecar (or one whose name would be
+too long for the file system) means fed text. A present but
+unreadable, malformed or stale sidecar is an error with a rebuild/fed hint,
+not a silent fallback. An explicit missing or empty selector is also an
+error, as is a selector for plain/BGZF/stream input or for absent input 2.
+`BWA_MEM3_MPI_INPUT=fed` overrides all of this: it neither discovers indices
+nor validates selectors, so it also bypasses a broken sidecar.
+
+Loading an index checks the CRC-32 and Adler-32 of the whole compressed
+source, adding a full compressed-file read on rank 0 before scanning. Both are
+needed: a stored (uncompressed) gzip member edited in place with its trailer
+rewritten keeps the file's CRC-32. These checksums detect accidental changes;
+they are not authentication. A sidecar damaged on disk or in transit fails
+its own CRC-32. One altered deliberately, with that CRC recomputed, could
+point the ranks at the wrong bytes, and the batch checksum would not catch it:
+rank 0 computes it from the same restart. Such a batch is still refused when
+it no longer starts at a record or its read count or first and last read names
+differ from rank 0's scan, but that is not guaranteed, so use sidecars from
+the same trusted place as the inputs. Inputs must remain unchanged during the
+run; a change of permissions, owner or links alone does not count. Rank 0 still scans all records and separately re-inflates each indexed
+batch from its selected restart to hash its decompressed bytes. Each aligning
+rank also inflates its range, including the prefix from its restart. A partial
+range does not check later gzip trailers, so the per-batch expected-byte CRC
+is required even when each gzip member has a valid trailer.
+
+This saves sending batch text; it does not remove scanning, decompression
+or checksum work. No multi-node throughput benefit has been measured. Choose
+spacing with that extra restart work and root memory in mind: the loaded
+index retains small metadata plus up to 32 KiB of used dictionary per
+checkpoint, including metadata for every member start. Dictionaries for
+outstanding batches share the existing bounded batch window. The sidecar's
+versioned little-endian format is independent of host word size and byte
+order; rebuild it if the source or supported format changes.
 
 ## Output
 
@@ -362,23 +441,29 @@ batch is written only once the lengths of all earlier batches are known. Rank 0
 stops handing out batches when a window of them (by default `2 × ranks + 2`) is
 outstanding, which bounds that. For an input it sends, rank 0 also holds the
 text of the batches it has read and not yet handed out (up to the same window);
-for an input every rank reads itself, it holds none. For a BGZF input rank 0
+for an input every rank reads itself, it holds no batch text. Indexed gzip
+adds the root-owned checkpoint table described above. For a BGZF input rank 0
 also keeps where each BGZF block starts, from the block it last handed out up
-to the one it is reading, a few bytes per 64 KiB block. Both scale with the
-batch size, so `-K` is the control; at `-t 192` without `-K` a batch is about
+to the one it is reading, a few bytes per 64 KiB block. The text queues and
+rolling BGZF map scale with the batch size, so `-K` controls those; the loaded
+gzip checkpoint table does not. At `-t 192` without `-K` a batch is about
 1.9 Gbases, several GB of SAM text.
 
 ## Settings
 
 These are read on rank 0, which passes them on, so they need not be forwarded
-to the other nodes. A malformed value is reported and the default used.
+to the other nodes. Malformed numeric/input-mode values warn and use their
+defaults; malformed or inapplicable gzip index selectors are errors, unless
+forced fed bypasses them.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `BWA_MEM3_MPI_OUT_BLOCK` | 1048576 | the block size of the rule above (a power of two, 65536 to 67108864); use the file system's block or stripe size |
 | `BWA_MEM3_MPI_WINDOW` | `2 × ranks + 2` | batches handed out and not yet written, at most (1 to 1048576). Lower it to hold less SAM and input text (see [Memory](#memory)); a window below the number of ranks leaves ranks idle |
 | `BWA_MEM3_MPI_FSYNC` | 0 | 1: every rank flushes a regular output file to stable storage before closing it, so a write error a network file system reports only then is caught (a FIFO, a device or standard output is not flushed) |
-| `BWA_MEM3_MPI_INPUT` | `auto` | `auto`: every rank reads its batches of an uncompressed or BGZF input file itself (see [Input](#input)); `fed`: rank 0 sends the text of every input |
+| `BWA_MEM3_MPI_GZIP_INDEX1` | `INPUT1.bwa-mem3.gzi` | rank-0-side index path for ordinary gzip input 1; an explicit path is required to be valid |
+| `BWA_MEM3_MPI_GZIP_INDEX2` | `INPUT2.bwa-mem3.gzi` | the same for physical input 2; without input 2, setting this is an error unless forced fed |
+| `BWA_MEM3_MPI_INPUT` | `auto` | `auto`: every rank reads its batches of a plain, BGZF or indexed gzip file itself (see [Input](#input)); `fed`: rank 0 sends the text of every input |
 
 ## Messages and failures
 
@@ -414,13 +499,14 @@ and `CXX` naming the compilers for test-only probes) compares
 `bwa-mem3.mpi` on 1 to 4 ranks with `bwa-mem3` built from the same tree, on a
 synthetic fixture whose equal-score placements make a misnumbered read
 visible: paired, interleaved, single-end and FASTA input; plain and BGZF
-(direct or forced fed), gzip, mixed, BGZF blocks followed by a plain gzip
-member (read directly up to it and fed after it, with one warning per input
-at any verbosity), two BGZF files joined with a reserved header flag on the
-second's first block (stopping the run with the reader's error, as it stops
-one process), `<cmd`, a FIFO and standard input (a small input on every launcher that
-forwards it, a large one only where the launcher has flow control); a rank
-whose plain input is missing, smaller, larger, non-regular, or the same size with different
+(direct or forced fed), ordinary gzip with and without checkpoint indices,
+mixed, BGZF blocks followed by a plain gzip member (read directly up to it and
+fed after it, with one warning per input at any verbosity), two BGZF files
+joined with a reserved header flag on the second's first block (stopping the
+run with the reader's error, as it stops one process), `<cmd`, a FIFO and
+standard input (a small input on every launcher that forwards it, a large
+one only where the launcher has flow control); a rank whose plain input is
+missing, smaller, larger, non-regular, or the same size with different
 content; a rank that cannot open a BGZF input, or whose same-size BGZF copy
 has other content; batches and texts over one 16 MiB message; `-o` to a new
 and to an existing file, a long destination name (still failure-atomic, with
@@ -431,7 +517,10 @@ of the same name (a regular file with the same SAM header, a FIFO, a symbolic
 link), also when only one of two peers has one; ranks with different contig
 names, annotations, ALT contigs or ALT mappings behind the same `-H` header, or
 with the reference's bytes reordered, are refused, and the same configuration
-on every rank runs; every batch read in slices; `--compat=bwa-mem2`; and the
+on every rank runs; every batch read in slices; `--compat=bwa-mem2`; real `gzip-index` dispatch in both binaries, custom
+sidecar paths, rank-0-only sidecars, an absent default, invalid or stale
+sidecars and forced-fed bypass, indexed batches that send no text, and a
+same-size changed gzip file that fails the decompressed batch checksum; and the
 refusals above, which leave the output as it was, including a launch whose
 launcher says it started more processes than MPI sees. CI runs it
 on Linux x86_64 (AVX2 tier) with Open MPI (Ubuntu 24.04's packages) and with

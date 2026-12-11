@@ -1262,8 +1262,8 @@ jobs:
         # last batch last, as the contract requires) through read_source into
         # bseq_read_fast, equal the reader's batches over the whole input
         # read for read, with the same warnings; plus the source's breaks, end
-        # and errors. Reader TUs plus cohort_border.c and read_source.c only
-        # (no libbwa link), built at -O2 like cohort_border_test.
+        # and errors. Reader TUs plus cohort_border.c, read_source.c and
+        # gzip_index.c (no libbwa link), built at -O2 like cohort_border_test.
         run: |
           make read_source_test
           ./read_source_test
@@ -1274,11 +1274,19 @@ jobs:
         # for an offset, entered through a read_source BGZF segment, reads the
         # whole stream's bytes from that offset; the walk stops at the gzip
         # member and at malformed or cut-short blocks; plus read_source's BGZF
-        # errors. Reader TUs plus bgzf_block_walk.c and read_source.c only (no
-        # libbwa link), built at -O2 like read_source_test.
+        # errors. Reader TUs plus bgzf_block_walk.c, read_source.c and
+        # gzip_index.c (no libbwa link), built at -O2 like read_source_test.
         run: |
           make bgzf_block_walk_test
           ./bgzf_block_walk_test
+      - name: Indexed gzip checkpoints, utility and segment CRCs
+        # Generated concatenated-member fixtures, bounded dictionaries and
+        # malformed/stale sidecars; these standalone binaries link no MPI.
+        run: |
+          make gzip_index_test gzip_index_cli_test read_source_gzip_test
+          ./gzip_index_test
+          ./gzip_index_cli_test
+          ./read_source_gzip_test
       - name: SoA pack matches the scalar fill (x86 8-bit batch wrappers)
         # Header-only standalone doctest binary: for randomized lane groups it
         # builds the AVX2 (and, on an AVX-512BW host, the AVX-512BW) 8-bit SoA
@@ -4046,7 +4054,7 @@ jobs:
           make -j"$jobs" bns_zero_calloc_test read_arena_overflow_test packed_text_neg_nbases_test \
             packed_text_overflow_nbases_test mem_gen_alt_zero_calloc_test err_fgets_eof_test \
             fast_reader_selftest bseq_read_pe_oob_test bseq_read_comment_copy_test \
-            bseq_read_truncated_gzip_test fr_fastq_diff_test fr_fastq_src_test cohort_border_test read_source_test bgzf_block_walk_test x86_soa_pack_test \
+            bseq_read_truncated_gzip_test fr_fastq_diff_test fr_fastq_src_test cohort_border_test read_source_test bgzf_block_walk_test gzip_index_test gzip_index_cli_test read_source_gzip_test x86_soa_pack_test \
             kopen_pipe_status_test cli_arg_safety_test pwrite_all_status_test index_load_timing_test \
             bandedswa_negative_h0_test kt_for_pool_test bam_rec_scratch_test detect_sa_compx_test \
             nst_nt4_decode_test srtgg_grow_multi_test meth_restore_order_test sidecar_oom_test \

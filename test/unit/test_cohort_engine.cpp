@@ -842,6 +842,68 @@ TEST_CASE("cohort_engine: a checked segment the reader stopped short of is check
     }
 }
 
+TEST_CASE("cohort_engine: indexed-gzip owners are released on unused, queued and rejected input" *
+          doctest::test_suite("unit/cohort_engine"))
+{
+    for (int mode = 0; mode < 3; ++mode) {
+        CAPTURE(mode);
+        struct owner_client_t {
+            int released[2] = {0, 0};  // each owner's own count: one call each
+            bool paired;
+            bool reject;
+        } owner;
+        owner.paired = mode != 0;
+        owner.reject = mode == 2;
+        cohort_client_t client = {};
+        client.ctx = &owner;
+        client.next_batch = [](void *ctx, cohort_desc_t *d, rs_segment_t seg[2]) -> int {
+            auto *c = static_cast<owner_client_t *>(ctx);
+            const batch_t b = make_batch(0, 1, 0, true, c->paired);
+            *d = b.d;
+            seg[0] = mem_segment(b.text[0]);
+            seg[1].kind = RS_SEG_FILE_GZIP;
+            seg[1].len = 1;
+            seg[1].buf_ctx = &c->released[1];
+            seg[1].free_buf = [](void *p) { ++*static_cast<int *>(p); };
+            if (c->reject) {
+                // A returned batch the engine rejects (no reads): it owns
+                // both segments then, and must release each owner once.
+                seg[0].free_buf(seg[0].buf_ctx);
+                seg[0] = seg[1];
+                seg[0].buf_ctx = &c->released[0];
+                d->n_reads = 0;
+            }
+            // No inflater is opened: these owners are discarded before any
+            // read, so no real checkpoint/descriptor is needed for this test.
+            return 1;
+        };
+        client.batch_done = [](void *, const cohort_desc_t *, text_chunks_t &&) -> int { return 0; };
+        {
+            cohort_engine engine(client);
+            REQUIRE(engine.ok());
+            mem_opt_t opt;
+            ktp_aux_t aux;
+            bind_opt(&aux, &opt, owner.paired);
+            engine.install(&aux, owner.paired);
+            rs_segment_t first = {};
+            if (owner.reject) {
+                CHECK(engine.next_segment(0, &first) == -1);
+                CHECK(owner.released[0] == 1);
+                CHECK(owner.released[1] == 1);
+            } else {
+                REQUIRE(engine.next_segment(0, &first) == 0);
+                REQUIRE(first.kind == RS_SEG_MEM);
+                if (first.free_buf != NULL) first.free_buf(first.buf_ctx);
+                CHECK(owner.released[0] == 0);
+                CHECK(owner.released[1] == (owner.paired ? 0 : 1));
+            }
+            engine.uninstall(&aux);
+        }
+        CHECK(owner.released[0] == (owner.reject ? 1 : 0));
+        CHECK(owner.released[1] == 1);
+    }
+}
+
 // The policy main_mem's split-run check applies (src/mem_dist.h).
 TEST_CASE("mem_dist: the modes a split run refuses, and when it carries the insert-size estimate" *
           doctest::test_suite("unit/cohort_engine"))

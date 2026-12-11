@@ -11,23 +11,25 @@
  * offsets.
  *
  * Input. Each input is read one of two ways, which rank 0 decides at the start
- * (setup_inputs). Direct: a regular file, plain text or BGZF, which every rank
+ * (setup_inputs). Direct: a regular plain, BGZF or indexed gzip file, which every rank
  * opens itself; a batch is handed over as its byte range and the CRC-32 of
  * its decompressed bytes from rank 0's file. Every rank checks that CRC in
  * read_source before returning the segment's final bytes. The rank reads
  * the range itself: with pread for plain text, and for BGZF with a reader of
  * its own opened at the BGZF block that holds the range's start (the entry
  * point rank 0 sends with the batch: the block's file offset and the bytes to
- * skip in it, from a walk of the block headers, src/bgzf_block_walk.h). Fed:
- * anything else (gzip, standard input, a `<cmd`, a URL, or
+ * skip in it, from a walk of the block headers, src/bgzf_block_walk.h);
+ * indexed gzip restarts at the selected deflate checkpoint with its residual
+ * bits and used dictionary bytes. Fed: anything else (unindexed gzip,
+ * standard input, a `<cmd`, a URL, or
  * BWA_MEM3_MPI_INPUT=fed); rank 0 keeps the text it scans and sends each
  * batch's text with the batch. A BGZF file that goes on with a gzip member
  * that is not a BGZF block, which the reader hands to its gzip decoder for
  * the rest of the stream (the block walk stops at the same member: both ask
  * fr_bgzf_header), is read directly up to that member and fed from the first
  * batch that starts at or past it (mpi_input_spool_t); rank 0 warns once for
- * each such input. A member the reader cannot decode stops the run with the reader's
- * error, as it stops a single process.
+ * each such input. A member the reader cannot decode stops the run with the
+ * reader's error, as it stops a single process.
  *
  * Threads and MPI. Only the main thread calls MPI (MPI_THREAD_FUNNELED). The
  * pipeline, the scanner and the writer thread post events to the main thread's
@@ -106,6 +108,7 @@
 #include "fast_reader_bseq.h"
 #include "fastmap.h"
 #include "fr_fastq.h"
+#include "gzip_index.h"
 #include "io_utils.h"
 #include "mem_dist.h"
 #include "mpi_mem_util.h"
@@ -123,10 +126,11 @@ namespace {
  * build on the same byte order and word size: the fingerprint checks it).
  *
  *   rank -> 0   T_REQUEST    the next batch, please (empty)
- *   0 -> rank   T_ASSIGN     m_assign_t, then len[0] and len[1] bytes of T_DATA
- *                            (len[i] is 0 for a batch of an input the rank
- *                            reads itself: in[i] says how, and for BGZF where
- *                            to enter the file; crc[i] checks the decompressed range)
+ *   0 -> rank   T_ASSIGN     m_assign_t, then for each input in order:
+ *                            indexed gzip dictionary_length bytes of T_DATA,
+ *                            then len[i] fed-text bytes (0 for direct input).
+ *                            in[i] says how/where to restart; crc[i] checks
+ *                            the decompressed batch, never compressed bytes.
  *   0 -> rank   T_NO_MORE    no more batches (empty)
  *   rank -> 0   T_DONE       m_batch_t: batch `index`'s text is `len` bytes
  *   0 -> rank   T_PLACE      m_batch_t: write batch `index` at `offset` (file mode)
@@ -144,8 +148,9 @@ enum tag_t {
 const uint64_t DATA_PIECE = (uint64_t)16 << 20;
 
 /* How a batch's range of an input is read (mpi_mem_util.h). */
-const int IN_FED = MPI_IN_FED, IN_PLAIN = MPI_IN_PLAIN, IN_BGZF = MPI_IN_BGZF;
-const char *const IN_HOW_NAME[] = {"fed by rank 0", "read directly (plain)", "read directly (BGZF)"};
+const int IN_FED = MPI_IN_FED, IN_PLAIN = MPI_IN_PLAIN, IN_BGZF = MPI_IN_BGZF, IN_GZIP = MPI_IN_GZIP;
+const char *const IN_HOW_NAME[] = {"fed by rank 0", "read directly (plain)", "read directly (BGZF)",
+                                   "read directly (indexed gzip)"};
 typedef mpi_in_entry_t in_entry_t;
 
 struct m_assign_t {
@@ -154,6 +159,7 @@ struct m_assign_t {
     uint32_t crc[2];      /* direct input: CRC-32 of rank 0's decompressed range */
     in_entry_t in[2];
 };
+static_assert(sizeof(m_assign_t) <= 4096, "assignment metadata must stay a small control message");
 struct m_batch_t {
     int64_t index;
     uint64_t offset;
@@ -186,6 +192,7 @@ struct event_t {
     uint64_t len[2] = {0, 0};
     uint32_t crc[2] = {0, 0};                 /* EV_SCAN_BATCH: a direct input's range */
     in_entry_t in[2] = {};
+    std::shared_ptr<gzip_checkpoint_t> gzip[2];
     bool has_msg = false;                     /* EV_SCAN_BATCH: a warning; EV_SCAN_END: its text */
     std::string msg;
 };
@@ -208,6 +215,7 @@ struct scanned_t {
     uint64_t len[2];
     uint32_t crc[2];
     in_entry_t in[2];
+    std::shared_ptr<gzip_checkpoint_t> gzip[2];
 };
 
 void free_bufs(scanned_t *s)
@@ -261,6 +269,10 @@ struct mpi_t {
     int in_mode[2] = {IN_FED, IN_FED};
     int in_fd[2] = {-1, -1};
     int hash_fd[2] = {-1, -1};                /* rank 0 BGZF: independent offset, hasher only */
+    uint64_t in_size[2] = {0, 0}, in_usize[2] = {0, 0};
+    gzip_index_t *gzip_index[2] = {NULL, NULL}; /* rank 0 only; immutable until threads end */
+    std::string gzip_path[2];
+    struct stat gzip_stamp[2] = {};           /* rank 0 source identity at index validation */
     bool fed_only = false;                    /* rank 0: BWA_MEM3_MPI_INPUT=fed */
 
     /* Rank 0, with a direct input: the hasher thread's queue, which the
@@ -837,10 +849,19 @@ void coord_check(mpi_t *m, int rc)
     if (rc != 0) fatal("coordinator: %s", m->coord->error().c_str());
 }
 
+/* Every rank checks a received entry (mpi_in_entry_error) before it takes
+ * the entry's dictionary off the wire or opens a source for it. */
+void check_input_entry(const mpi_t *m, const cohort_desc_t &d, const in_entry_t &entry, int input)
+{
+    const char *why = mpi_in_entry_error(entry, d.ubeg[input], d.uend[input], m->in_size[input], m->in_usize[input]);
+    if (why != NULL) fatal("batch %" PRId64 " input %d came with %s", d.index, input + 1, why);
+}
+
 /* Answer this process's pipeline: batch `d`, with its text (taken) for a range
  * that is fed and where to read it in the file for one read directly (`in`),
  * checked against crc[i], or no more. */
-void answer(mpi_t *m, const cohort_desc_t *d, char *buf[2], const uint64_t len[2], const uint32_t crc[2], const in_entry_t in[2])
+void answer(mpi_t *m, const cohort_desc_t *d, char *buf[2], const uint64_t len[2], const uint32_t crc[2],
+            const in_entry_t in[2], const std::shared_ptr<gzip_checkpoint_t> gzip[2])
 {
     m->request_out = false;
     if (d == NULL) {
@@ -862,6 +883,26 @@ void answer(mpi_t *m, const cohort_desc_t *d, char *buf[2], const uint64_t len[2
             m->ans_d = *d;
             memset(m->ans_seg, 0, sizeof(m->ans_seg));
             for (int i = 0; i < (paired ? 2 : 1); ++i) {
+                if (in[i].how == IN_GZIP) {
+                    /* Rank 0 copied this checkpoint from its index; a peer
+                     * built it from an entry it checked before receiving the
+                     * dictionary (on_message), and gzip_range_open checks it
+                     * again before any read. */
+                    if (gzip == NULL || !gzip[i]) fatal("batch %" PRId64 " input %d has no gzip checkpoint", d->index, i + 1);
+                    auto *owner = new std::shared_ptr<gzip_checkpoint_t>(gzip[i]);
+                    m->ans_seg[i].kind = RS_SEG_FILE_GZIP;
+                    m->ans_seg[i].fd = m->in_fd[i];
+                    m->ans_seg[i].offset = d->ubeg[i];
+                    m->ans_seg[i].len = (size_t)(d->uend[i] - d->ubeg[i]);
+                    m->ans_seg[i].gzip_checkpoint = owner->get();
+                    m->ans_seg[i].gzip_compressed_size = m->in_size[i];
+                    m->ans_seg[i].gzip_uncompressed_size = m->in_usize[i];
+                    m->ans_seg[i].free_buf = [](void *p) { delete static_cast<std::shared_ptr<gzip_checkpoint_t> *>(p); };
+                    m->ans_seg[i].buf_ctx = owner;
+                    m->ans_seg[i].check_crc = 1;
+                    m->ans_seg[i].crc = crc[i];
+                    continue;
+                }
                 if (in[i].how == IN_PLAIN) {
                     m->ans_seg[i].kind = RS_SEG_FILE_PLAIN;
                     m->ans_seg[i].fd = m->in_fd[i];
@@ -1026,19 +1067,25 @@ void drain_actions(mpi_t *m)
                 m->warn_for.erase(w);
             }
             if (a.rank == 0) {
-                answer(m, &a.d, s->buf, s->len, s->crc, s->in);
+                answer(m, &a.d, s->buf, s->len, s->crc, s->in, s->gzip);
                 free_bufs(s);
             } else {
                 std::shared_ptr<void> keep(s, [](void *p) { free_bufs((scanned_t *)p); });
                 m->input_sent += s->len[0] + s->len[1];
                 isend_ctrl(m, m_assign_t{a.d, {s->len[0], s->len[1]}, {s->crc[0], s->crc[1]}, {s->in[0], s->in[1]}}, a.rank, T_ASSIGN);
-                isend_data(m, s->buf[0], s->len[0], a.rank, keep);
-                isend_data(m, s->buf[1], s->len[1], a.rank, keep);
+                for (int i = 0; i < 2; ++i) {
+                    if (s->in[i].how == IN_GZIP) {
+                        if (!s->gzip[i]) fatal("batch %" PRId64 " has no gzip dictionary for input %d", a.index, i + 1);
+                        isend_data(m, reinterpret_cast<const char *>(s->gzip[i]->dictionary),
+                                   s->in[i].dictionary_length, a.rank, keep);
+                    }
+                    isend_data(m, s->buf[i], s->len[i], a.rank, keep);
+                }
             }
             break;
         }
         case CA_NO_MORE:
-            if (a.rank == 0) answer(m, NULL, NULL, NULL, NULL, NULL);
+            if (a.rank == 0) answer(m, NULL, NULL, NULL, NULL, NULL, NULL);
             else isend_empty(m, a.rank, T_NO_MORE);
             break;
         case CA_PLACE:
@@ -1114,7 +1161,8 @@ void on_event(mpi_t *m, event_t &e)
         }
         break;
     case EV_SCAN_BATCH: {
-        scanned_t *s = new scanned_t{{e.buf[0], e.buf[1]}, {e.len[0], e.len[1]}, {e.crc[0], e.crc[1]}, {e.in[0], e.in[1]}};
+        scanned_t *s = new scanned_t{{e.buf[0], e.buf[1]}, {e.len[0], e.len[1]}, {e.crc[0], e.crc[1]},
+                                     {e.in[0], e.in[1]}, {e.gzip[0], e.gzip[1]}};
         m->scanned[e.d.index] = s;
         m->scan_reads += (uint64_t)e.d.n_reads;
         ++m->scan_batches;
@@ -1142,32 +1190,45 @@ void on_message(mpi_t *m, int src, int tag)
         case T_ASSIGN: {
             m_assign_t a = recv_ctrl<m_assign_t>(src, T_ASSIGN);
             char *buf[2] = {NULL, NULL};
+            std::shared_ptr<gzip_checkpoint_t> gzip[2];
             for (int i = 0; i < 2; ++i) {
                 /* A BGZF input's batches past its blocks are fed. */
                 const int32_t how = a.in[i].how;
                 const bool how_ok = how == m->in_mode[i] || (how == IN_FED && m->in_mode[i] == IN_BGZF);
+                if (a.d.uend[i] < a.d.ubeg[i]) fatal("batch %" PRId64 " input %d has a reversed range", a.d.index, i + 1);
                 const uint64_t range = a.d.uend[i] - a.d.ubeg[i];
                 if (!how_ok || a.len[i] != (how == IN_FED ? range : 0))
                     fatal("rank 0 assigned input %d of batch %" PRId64 " as %s with %" PRIu64 " bytes of text, "
                           "but this rank reads that input %s, so it expects %s",
-                          i + 1, a.d.index, how >= IN_FED && how <= IN_BGZF ? IN_HOW_NAME[how] : "read in an unknown way",
+                          i + 1, a.d.index, how >= IN_FED && how <= IN_GZIP ? IN_HOW_NAME[how] : "read in an unknown way",
                           a.len[i], m->in_mode[i] == IN_FED ? "as rank 0 feeds it" : "itself",
                           m->in_mode[i] == IN_FED ? "the whole range as text"
                                                   : "no text, or the whole range for a BGZF batch past its block map");
+                check_input_entry(m, a.d, a.in[i], i);
+                if (how == IN_GZIP) {
+                    gzip[i] = std::make_shared<gzip_checkpoint_t>();
+                    gzip[i]->compressed_offset = a.in[i].coff;
+                    gzip[i]->uncompressed_offset = a.d.ubeg[i] - a.in[i].skip;
+                    gzip[i]->member_bytes = a.in[i].member_bytes;
+                    gzip[i]->member_crc32 = a.in[i].member_crc32;
+                    gzip[i]->dictionary_length = a.in[i].dictionary_length;
+                    gzip[i]->bits = a.in[i].bits;
+                    recv_data(0, reinterpret_cast<char *>(gzip[i]->dictionary), a.in[i].dictionary_length);
+                }
                 if (a.len[i] == 0) continue;
                 if (a.len[i] > SIZE_MAX) fatal("batch %" PRId64 " does not fit in memory", a.d.index);
                 buf[i] = (char *)malloc((size_t)a.len[i]);
                 if (buf[i] == NULL) fatal("out of memory for batch %" PRId64 " (%" PRIu64 " bytes)", a.d.index, a.len[i]);
                 recv_data(0, buf[i], a.len[i]);
             }
-            answer(m, &a.d, buf, a.len, a.crc, a.in);
+            answer(m, &a.d, buf, a.len, a.crc, a.in, gzip);
             free(buf[0]);   /* NULL unless the batch had a segment the reader does not read */
             free(buf[1]);
             break;
         }
         case T_NO_MORE:
             recv_empty(0, T_NO_MORE);
-            answer(m, NULL, NULL, NULL, NULL, NULL);
+            answer(m, NULL, NULL, NULL, NULL, NULL, NULL);
             break;
         case T_PLACE: {
             const m_batch_t b = recv_ctrl<m_batch_t>(0, T_PLACE);
@@ -1317,13 +1378,19 @@ int tee_read(void *ctx, void *dst, int n)
 }
 
 /* The next batch's range [ubeg, uend) of the input: its text when it is fed
- * (*in IN_FED), else NULL with *in saying where its rank reads it. */
-char *spool_take(spool_t *s, uint64_t ubeg, uint64_t uend, in_entry_t *in)
+ * (*in IN_FED), else NULL with *in saying where its rank reads it; for an
+ * indexed gzip range, *gzip gets the checkpoint copied from the index (it is
+ * reset otherwise). */
+char *spool_take(spool_t *s, uint64_t ubeg, uint64_t uend, in_entry_t *in,
+                 std::shared_ptr<gzip_checkpoint_t> *gzip)
 {
     char *out = NULL;
     std::string err;
-    if (mpi_input_spool_take(&s->in, ubeg, uend, in, &out, &err) != 0)
+    gzip->reset();
+    if (s->in.gzip != NULL) *gzip = std::make_shared<gzip_checkpoint_t>();
+    if (mpi_input_spool_take(&s->in, ubeg, uend, in, &out, &err, gzip->get()) != 0)
         fatal("input %d (`%s'): %s", s->input + 1, s->name, err.c_str());
+    if (in->how != IN_GZIP) gzip->reset();
     return out;
 }
 
@@ -1383,10 +1450,44 @@ uint32_t crc_bgzf_range(int fd, const in_entry_t &entry, uint64_t len, int input
     return crc;
 }
 
+/* Rank 0's indexed gzip source must stay the file it validated the index
+ * against (gzip_index_same_source: content identity, not metadata). */
+void check_gzip_source(const mpi_t *m, int input)
+{
+    struct stat now;
+    if (fstat(m->in_fd[input], &now) != 0 || !gzip_index_same_source(&m->gzip_stamp[input], &now))
+        fatal("input %d: the gzip file changed after its index was validated; keep inputs unchanged during alignment",
+              input + 1);
+}
+
+/* Hash an indexed gzip batch from the restart rank 0 chose for it (pread on
+ * in_fd, which no reader seeks). This inflates the batch again, including
+ * the part of the member between the restart and the batch's start. */
+uint32_t crc_gzip_range(mpi_t *m, const cohort_desc_t &d, const std::shared_ptr<gzip_checkpoint_t> &point, int input)
+{
+    check_gzip_source(m, input);
+    if (!point) fatal("input %d: no indexed gzip checkpoint for its checksum range", input + 1);
+    rs_segment_t seg = {};
+    seg.kind = RS_SEG_FILE_GZIP;
+    seg.fd = m->in_fd[input];
+    seg.offset = d.ubeg[input];
+    seg.len = (size_t)(d.uend[input] - d.ubeg[input]);
+    seg.gzip_checkpoint = point.get();
+    seg.gzip_compressed_size = m->in_size[input];
+    seg.gzip_uncompressed_size = m->in_usize[input];
+    uint32_t crc = 0;
+    if (mpi_crc_segment(seg, &crc) != 0)
+        fatal("input %d: reading its decompressed indexed gzip range to checksum it failed", input + 1);
+    check_gzip_source(m, input);
+    return crc;
+}
+
 /* Rank 0, with a direct input: take the CRC-32 of each batch's range of each
  * direct input, from rank 0's own file (its page cache, as the scanner has
  * just read it), and pass the scanner's events on in order. A thread of its
- * own, so the serial scan, which bounds the run, does not pay for it. */
+ * own with the same bounded batch window. BGZF/gzip ranges are decompressed
+ * again here (including their skipped prefixes); moving that work off the
+ * scanner does not eliminate its CPU or I/O cost. */
 void hasher_main(mpi_t *m)
 {
     std::vector<unsigned char> buf((size_t)1 << 20);
@@ -1404,6 +1505,8 @@ void hasher_main(mpi_t *m)
                     e.crc[i] = crc_range(m->in_fd[i], e.d.ubeg[i], e.d.uend[i], i, buf);
                 else if (e.in[i].how == IN_BGZF)
                     e.crc[i] = crc_bgzf_range(m->hash_fd[i], e.in[i], e.d.uend[i] - e.d.ubeg[i], i);
+                else if (e.in[i].how == IN_GZIP)
+                    e.crc[i] = crc_gzip_range(m, e.d, e.gzip[i], i);
             }
         }
         const bool end = e.kind == EV_SCAN_END;
@@ -1422,6 +1525,7 @@ void scanner_main(mpi_t *m, scan_in_t in, int64_t task_size)
     for (int i = 0; i < n_in; ++i) {
         sp[i].fr = in.fr[i];
         sp[i].in.walk = in.walk[i];
+        sp[i].in.gzip = m->gzip_index[i];
         sp[i].walk_fd = in.walk_fd[i];
         sp[i].in.keep_from = m->in_mode[i] == IN_FED ? 0 : UINT64_MAX;
         sp[i].input = i;
@@ -1445,7 +1549,7 @@ void scanner_main(mpi_t *m, scan_in_t in, int64_t task_size)
             e.kind = EV_SCAN_BATCH;
             e.d = d;
             for (int i = 0; i < n_in; ++i) {
-                e.buf[i] = spool_take(&sp[i], d.ubeg[i], d.uend[i], &e.in[i]);
+                e.buf[i] = spool_take(&sp[i], d.ubeg[i], d.uend[i], &e.in[i], &e.gzip[i]);
                 e.len[i] = e.in[i].how == IN_FED ? d.uend[i] - d.ubeg[i] : 0;
             }
             if (warn != NULL) {
@@ -1894,9 +1998,11 @@ void print_settings(const mpi_t *m)
  * pread. Returns NULL, or why the input is fed instead.
  * The reader's BGZF is provisional for a gzip member whose extra field runs
  * past its 18-byte sniff (fr_open_format: BC may follow another subfield), and
- * such a member without BC is read by its gzip decoder. So the walk checks the
- * whole first member here, before every rank is asked to read the file
- * itself: when it is not a BGZF block the input is gzip, and fed. */
+ * such a member without BC is read by its gzip decoder. setup_inputs settles
+ * that from the member's whole header first (first_member_format), so it is
+ * ordinary gzip by then; the walk's check of the first member here is a
+ * backstop that keeps a file whose first member is not a BGZF block off the
+ * BGZF path, before every rank is asked to read the file itself. */
 const char *open_bgzf_root(mpi_t *m, scan_in_t *in, int i, const char *fn, int fd, const struct stat *st)
 {
     const int w = fcntl(fd, F_DUPFD_CLOEXEC, 0);
@@ -1926,22 +2032,90 @@ const char *open_bgzf_root(mpi_t *m, scan_in_t *in, int i, const char *fn, int f
     return NULL;
 }
 
+static const char *const GZIP_INDEX_KNOB[2] = {"BWA_MEM3_MPI_GZIP_INDEX1", "BWA_MEM3_MPI_GZIP_INDEX2"};
+
+/* What a reader opened on fd, a regular file read from its start, reads it
+ * as, when fast_reader_dopen said FR_BGZF. That answer rests on the first
+ * FR_HDR_PEEK bytes: a first member whose extra field runs past them with no
+ * BC subfield in them starts as BGZF only provisionally (fr_open_format), and
+ * the reader's first read hands an ordinary gzip file with a long extra field
+ * and no BC subfield (dictzip's, say) to its gzip decoder. Decided here as that
+ * read decides, from the member's whole header (fr_bgzf_header): FR_BGZF for a
+ * BGZF block, FR_GZIP for a member the reader hands to its gzip decoder. A
+ * header that cannot be read whole, or one the reader fails on, stays FR_BGZF,
+ * whose path leaves the reader's own error to stop the run, as it stops one
+ * process. pread leaves the descriptor's offset where the reader has it. */
+fr_format_t first_member_format(int fd)
+{
+    std::vector<unsigned char> h(12 + 65535);
+    size_t need = FR_HDR_PEEK, got = 0;
+    for (;;) {
+        while (got < need) {
+            const ssize_t r = pread(fd, h.data() + got, need - got, (off_t)got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return FR_BGZF;
+            got += (size_t)r;
+        }
+        unsigned xlen = 0, bsize = 0;
+        const fr_bgzf_hdr_t c = fr_bgzf_header(h.data(), got, &xlen, &bsize);
+        if (c == FR_BH_SHORT && need < 12 + (size_t)xlen) {
+            need = 12 + (size_t)xlen;
+            continue;
+        }
+        if (c == FR_BH_BLOCK) return FR_BGZF;
+        return fr_bh_is_gzip(c) ? FR_GZIP : FR_BGZF;
+    }
+}
+
+/* Only root loads an index. A default sidecar that does not exist (or whose
+ * name is too long to exist) means the input is fed; an explicit sidecar, or
+ * a default one that exists but cannot be read or is invalid, stops the run
+ * instead of silently changing modes. */
+const char *open_gzip_root(mpi_t *m, int input, const char *name, int fd, const struct stat &st, const char *override_path)
+{
+    if (override_path != NULL && override_path[0] == '\0')
+        fatal("%s must name a non-empty index path; unset it or set BWA_MEM3_MPI_INPUT=fed", GZIP_INDEX_KNOB[input]);
+    m->gzip_path[input] = override_path != NULL ? override_path : std::string(name) + GZIP_INDEX_SUFFIX;
+    struct stat sidecar;
+    if (lstat(m->gzip_path[input].c_str(), &sidecar) != 0) {
+        if ((errno == ENOENT || errno == ENAMETOOLONG) && override_path == NULL)
+            return "gzip has no checkpoint index; build one with bwa-mem3 gzip-index";
+        fatal("input %d (`%s'): cannot access gzip index `%s'%s%s: %s; build it with bwa-mem3 gzip-index or set "
+              "BWA_MEM3_MPI_INPUT=fed", input + 1, name, m->gzip_path[input].c_str(),
+              override_path != NULL ? " selected by " : "", override_path != NULL ? GZIP_INDEX_KNOB[input] : "", strerror(errno));
+    }
+    gzip_index_error_t error;
+    m->gzip_index[input] = gzip_index_load(fd, m->gzip_path[input].c_str(), &error);
+    if (m->gzip_index[input] == NULL)
+        fatal("input %d (`%s'): gzip index `%s' is invalid or stale: %s; rebuild it with bwa-mem3 gzip-index or set "
+              "BWA_MEM3_MPI_INPUT=fed", input + 1, name, m->gzip_path[input].c_str(), error.message);
+    m->in_fd[input] = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (m->in_fd[input] < 0)
+        fatal("input %d (`%s'): cannot duplicate its descriptor for indexed gzip reads: %s; set BWA_MEM3_MPI_INPUT=fed",
+              input + 1, name, strerror(errno));
+    m->gzip_stamp[input] = st;
+    check_gzip_source(m, input);
+    return NULL;
+}
+
 struct in_cfg_t {
     int32_t mode[2];   /* mpi_in_how_t */
     uint64_t size[2];
+    uint64_t usize[2]; /* indexed gzip: source size in decompressed bytes */
 };
 
 /* Decide, with every rank, how each input is read (see the top of this file).
  * Rank 0 opens the inputs for its scanner (into *in) and picks direct for a
  * file named by a path that is a regular file opened at its start and that its
- * reader reads as plain text or BGZF, unless BWA_MEM3_MPI_INPUT=fed. Every
- * rank then opens each direct input itself (rank 0 keeps a duplicate for plain
- * input, or reopens BGZF as the same file with descriptions of its own) and
- * checks it is a regular file of the size rank 0 found; when any rank cannot,
- * the run stops with every input each rank failed on, naming
- * BWA_MEM3_MPI_INPUT=fed. (The content is checked batch by batch: see the top
- * of this file.) A failure to open an input on rank 0 ends the run as main_mem
- * would. */
+ * reader reads as plain text, BGZF or ordinary gzip with a checkpoint index
+ * (loaded on rank 0 only; a missing default index means fed), unless
+ * BWA_MEM3_MPI_INPUT=fed. Every rank then opens each direct input itself
+ * (rank 0 keeps a duplicate for plain and indexed gzip input, or reopens BGZF
+ * as the same file with descriptions of its own) and checks it is a regular
+ * file of the size rank 0 found; when any rank cannot, the run stops with
+ * every input each rank failed on, naming BWA_MEM3_MPI_INPUT=fed. (The content
+ * is checked batch by batch: see the top of this file.) A failure to open an
+ * input on rank 0 ends the run as main_mem would. */
 int setup_inputs(mpi_t *m, const mem_dist_run_t *r, scan_in_t *in)
 {
     const char *fn[2] = {r->fn1, r->fn2};
@@ -1950,9 +2124,24 @@ int setup_inputs(mpi_t *m, const mem_dist_run_t *r, scan_in_t *in)
     memset(&cfg, 0, sizeof(cfg));
     const char *why[2] = {NULL, NULL};
     if (m->rank == 0) {
+        const char *index_path[2] = {NULL, NULL};
+        if (!m->fed_only) {
+            for (int i = 0; i < 2; ++i) index_path[i] = getenv(GZIP_INDEX_KNOB[i]);
+            if (n_in == 1 && index_path[1] != NULL)
+                fatal("%s was set but there is no second input file; unset it or set BWA_MEM3_MPI_INPUT=fed", GZIP_INDEX_KNOB[1]);
+        }
         in->n_in = n_in;
         for (int i = 0; i < n_in; ++i) {
             in->fn[i] = fn[i];
+            /* Reject an inapplicable override before opening a FIFO/stream:
+             * waiting for its producer just to reject the selector can hang. */
+            if (index_path[i] != NULL) {
+                struct stat named;
+                if (!kopen_is_local_path(fn[i]) ||
+                    (stat(fn[i], &named) == 0 && !S_ISREG(named.st_mode)))
+                    fatal("%s was set for input %d (`%s'), but an index override requires an ordinary gzip file "
+                          "(not a stream); unset it or set BWA_MEM3_MPI_INPUT=fed", GZIP_INDEX_KNOB[i], i + 1, fn[i]);
+            }
             int fd = -1;
             in->ko[i] = kopen(fn[i], &fd);
             if (in->ko[i] == NULL) fatal("fail to open file `%s'.", fn[i]);
@@ -1967,25 +2156,36 @@ int setup_inputs(mpi_t *m, const mem_dist_run_t *r, scan_in_t *in)
             const char *err = NULL;
             in->fr[i] = fast_reader_dopen(fd, &err);
             if (in->fr[i] == NULL) fatal("%s: %s", fn[i], err != NULL ? err : "failed to open input");
-            const fr_format_t fmt = fast_reader_format(in->fr[i]);
+            fr_format_t fmt = fast_reader_format(in->fr[i]);
+            if (fmt == FR_BGZF && regular && at_start) fmt = first_member_format(fd);
+            if (index_path[i] != NULL && (!local || !regular || !at_start || fmt != FR_GZIP))
+                fatal("%s was set for input %d (`%s'), but an index override requires an ordinary gzip file read from "
+                      "its start (not plain, BGZF or a stream); unset it or set BWA_MEM3_MPI_INPUT=fed",
+                      GZIP_INDEX_KNOB[i], i + 1, fn[i]);
             if (m->fed_only) why[i] = "BWA_MEM3_MPI_INPUT=fed";
             else if (!local) why[i] = "not a file";
             else if (!regular) why[i] = "not a regular file";
             else if (!at_start) why[i] = "not read from its start";
-            else if (fmt != FR_PLAIN && fmt != FR_BGZF) why[i] = "gzip, not BGZF";
+            else if (fmt == FR_GZIP) why[i] = open_gzip_root(m, i, fn[i], fd, st, index_path[i]);
             else if (fmt == FR_PLAIN) {
                 if ((m->in_fd[i] = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) why[i] = "its descriptor cannot be duplicated";
             } else {
                 why[i] = open_bgzf_root(m, in, i, fn[i], fd, &st);
             }
-            cfg.mode[i] = why[i] != NULL ? IN_FED : fmt == FR_PLAIN ? IN_PLAIN : IN_BGZF;
+            cfg.mode[i] = why[i] != NULL ? IN_FED : fmt == FR_PLAIN ? IN_PLAIN : fmt == FR_BGZF ? IN_BGZF : IN_GZIP;
             cfg.size[i] = cfg.mode[i] != IN_FED ? (uint64_t)st.st_size : 0;
+            cfg.usize[i] = cfg.mode[i] == IN_GZIP ? gzip_index_uncompressed_size(m->gzip_index[i]) : 0;
         }
     }
     MPI_Bcast(&cfg, sizeof(cfg), MPI_BYTE, 0, MPI_COMM);
     std::string bad;
     for (int i = 0; i < n_in; ++i) {
+        if (cfg.mode[i] < IN_FED || cfg.mode[i] > IN_GZIP || cfg.size[i] > INT64_MAX ||
+            (cfg.mode[i] != IN_GZIP && cfg.usize[i] != 0))
+            fatal("input %d has invalid shared input configuration", i + 1);
         m->in_mode[i] = cfg.mode[i];
+        m->in_size[i] = cfg.size[i];
+        m->in_usize[i] = cfg.usize[i];
         if (m->in_mode[i] == IN_FED || m->rank == 0) continue;
         const std::string w = mpi_open_direct(fn[i], cfg.size[i], &m->in_fd[i]);
         if (!w.empty())
@@ -2013,7 +2213,10 @@ int setup_inputs(mpi_t *m, const mem_dist_run_t *r, scan_in_t *in)
                     fprintf(stderr, "[M::mpi] input %d (%s): read directly by every rank\n", i + 1, fn[i]);
                 else if (m->in_mode[i] == IN_BGZF)
                     fprintf(stderr, "[M::mpi] input %d (%s): read directly by every rank (BGZF)\n", i + 1, fn[i]);
-                else fprintf(stderr, "[M::mpi] input %d (%s): fed by rank 0 (%s)\n", i + 1, fn[i], why[i]);
+                else if (m->in_mode[i] == IN_GZIP) {
+                    fprintf(stderr, "[M::mpi] input %d (%s): read directly by every rank (indexed gzip)\n", i + 1, fn[i]);
+                    fprintf(stderr, "[M::mpi] gzip index for input %d: %s\n", i + 1, m->gzip_path[i].c_str());
+                } else fprintf(stderr, "[M::mpi] input %d (%s): fed by rank 0 (%s)\n", i + 1, fn[i], why[i]);
             }
         }
     }
@@ -2028,6 +2231,22 @@ void close_inputs(mpi_t *m)
         if (m->in_fd[i] >= 0) close(m->in_fd[i]);
         if (m->hash_fd[i] >= 0) close(m->hash_fd[i]);
         m->in_fd[i] = m->hash_fd[i] = -1;
+        gzip_index_free(m->gzip_index[i]);
+        m->gzip_index[i] = NULL;
+    }
+}
+
+void close_scan_inputs(scan_in_t *in)
+{
+    for (int i = 0; i < 2; ++i) {
+        if (in->fr[i] != NULL) fast_reader_close(in->fr[i]);
+        in->fr[i] = NULL;
+        bgzf_walk_free(in->walk[i]);
+        in->walk[i] = NULL;
+        if (in->walk_fd[i] >= 0) close(in->walk_fd[i]);
+        in->walk_fd[i] = -1;
+        if (in->ko[i] != NULL) kclose(in->ko[i]);
+        in->ko[i] = NULL;
     }
 }
 
@@ -2037,12 +2256,7 @@ void close_inputs(mpi_t *m)
  * kclose ends one that keeps running; without this it would outlive the run. */
 void abandon_inputs(mpi_t *m, scan_in_t *in)
 {
-    for (int i = 0; i < 2; ++i) {
-        fast_reader_close(in->fr[i]);
-        in->fr[i] = NULL;
-        if (in->ko[i] != NULL) kclose(in->ko[i]);
-        in->ko[i] = NULL;
-    }
+    close_scan_inputs(in);
     close_inputs(m);
 }
 
@@ -2055,6 +2269,9 @@ int run(void *ctx, mem_dist_run_t *r)
      * producer that writes an input FIFO before it opens the output FIFO is
      * served (rank 0's open of a FIFO waits for its writer). */
     scan_in_t in;
+    /* Scanner inputs, root indices and descriptors are released here when
+     * either startup step fails: the scanner thread that would own them has
+     * not started. */
     if (setup_inputs(m, r, &in) != 0 || open_out(m) != 0) {
         abandon_inputs(m, &in);
         return -1;

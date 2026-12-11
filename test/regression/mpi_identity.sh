@@ -31,8 +31,9 @@
 #      FIFO at 2 ranks; gzip whose first member's extra field runs past the
 #      reader's 18-byte sniff with no BC subfield, fed at 2 ranks where the
 #      last rank has no copy (the reader starts it as BGZF, provisionally).
-#      Plain files (legs 1 to 3) are read directly by every
-#      rank; anything else is fed by rank 0. From rank 0's stderr, each input
+#      Plain files (legs 1 to 3) are read directly by every rank, as are BGZF
+#      and indexed gzip below; other input is fed by rank 0.
+#      From rank 0's stderr, each input
 #      is read the way the leg expects, and rank 0 sent no input text when
 #      every input is read directly (some when one is fed, on 2 or more
 #      ranks). The last rank started in another directory, where a plain
@@ -60,6 +61,14 @@
 #      single process's. Two bgzip outputs joined, the second's first block
 #      with a reserved header flag: the gzip decoder rejects that member, and
 #      the run stops with the reader's error, as the single process does.
+#      Ordinary gzip checkpoints at 1 to 4 ranks, real gzip-index dispatch in
+#      both executables, per-input custom paths, mixed direct/fed inputs,
+#      root-only sidecars and invalid/stale selectors with forced-fed bypass.
+#      A gzip whose first member has a long extra field with no BC subfield
+#      (which the reader opens as BGZF only until its first read) is read
+#      through its default index and through an explicit one at 2 ranks.
+#      With bgzip: same-size changed gzip must fail the decompressed batch CRC
+#      without replacing output, even though its member trailers are valid.
 #   5. Output kinds: two batches of long-named reads whose input and SAM text
 #      each pass one 16 MiB message, at 2 ranks to standard output and to a
 #      file with a 64 MiB block (an individual rank-1 fragment exceeds 16 MiB,
@@ -163,6 +172,7 @@ command -v "$MPIRUN" > /dev/null || {
 # The BWA_MEM3_MPI_* settings come only from the legs that test them: a value
 # in the caller's environment would change every default this checks.
 unset BWA_MEM3_MPI_OUT_BLOCK BWA_MEM3_MPI_WINDOW BWA_MEM3_MPI_FSYNC BWA_MEM3_MPI_INPUT
+unset BWA_MEM3_MPI_GZIP_INDEX1 BWA_MEM3_MPI_GZIP_INDEX2
 read -r -a MPIRUN_ARGS <<< "${MPIRUN_FLAGS:-}"
 TIMEOUT_S=${MPI_IDENTITY_TIMEOUT:-180}
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -358,8 +368,8 @@ settings_check() {
 }
 
 # input_check <tag> <np> <input 1> [<input 2>]: rank 0's stderr says how each
-# input was read, `direct`, `bgzf` (direct, entered at BGZF blocks) or the
-# reason it was fed (e.g. `gzip, not BGZF`), and how much input text rank 0
+# input was read: `direct` (plain), `bgzf` (block entry), `indexed` (gzip
+# checkpoint), or the reason it was fed, and how much input text rank 0
 # sent: none when every input is read directly, some when one is fed and there
 # are other ranks.
 input_check() {
@@ -371,6 +381,8 @@ input_check() {
             want="read directly by every rank"
         elif [[ $how == bgzf ]]; then
             want="read directly by every rank (BGZF)"
+        elif [[ $how == indexed ]]; then
+            want="read directly by every rank (indexed gzip)"
         else
             want="fed by rank 0 ($how)"
             fed=1
@@ -399,6 +411,8 @@ awk 'NR % 4 == 1 { print ">" substr($0, 2) } NR % 4 == 2 { print }' r1.fq > r1.f
 gzip -c r1.fq > r1.fq.gz
 gzip -c r2.fq > r2.fq.gz
 KPE=120000
+# Why rank 0 feeds an ordinary gzip input that has no checkpoint index.
+NOINDEX="gzip has no checkpoint index; build one with bwa-mem3 gzip-index"
 KSE=60000
 
 # oracle <tag> <mem args...>: the single-process output, @PG removed, in <tag>.ord.nopg.
@@ -498,9 +512,9 @@ echo 'PASS: empty/one/two-batch inputs terminate with four ranks and window1; en
 
 # --- 4. input kinds -------------------------------------------------------------------
 leg gz pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq.gz
-input_check gz.np3 3 "gzip, not BGZF" "gzip, not BGZF"
+input_check gz.np3 3 "$NOINDEX" "$NOINDEX"
 leg mixed pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq r2.fq.gz
-input_check mixed.np3 3 direct "gzip, not BGZF"
+input_check mixed.np3 3 direct "$NOINDEX"
 leg fed pe "3" any BWA_MEM3_MPI_INPUT=fed -- -K "$KPE" -o @OUT@ ref.fa r1.fq r2.fq
 input_check fed.np3 3 BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_INPUT=fed
 echo "PASS: plain files are read directly by every rank, and anything else, or BWA_MEM3_MPI_INPUT=fed, is fed by rank 0"
@@ -660,7 +674,7 @@ wait "$pipe_writer" || fail "pipe: the writer of the FIFO failed"
 pipe_writer=""
 input_check pipe.np2 2 "not a regular file" direct
 leg gzdirect pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq
-input_check gzdirect.np3 3 "gzip, not BGZF" direct
+input_check gzdirect.np3 3 "$NOINDEX" direct
 # gzip whose first member's extra field runs past the reader's 18-byte sniff
 # with no BC subfield (one XY subfield): the reader starts it on its BGZF path
 # and hands it to its gzip decoder at the first member, so rank 0 must find it
@@ -684,7 +698,7 @@ same_as pe.ord.nopg xy.ord.sam "xy: one process reads the XY gzip as other reads
 elsewhere xy.np2 1 "$PWD/nofiles" -- -t 2 -K "$KPE" -o "$PWD/xy.np2.sam" "$PWD/ref.fa" r1.xy.gz r2.xy.gz \
     || fail "xy.np2: exit status $?" xy.np2.err
 same_as pe.ord.nopg xy.np2.sam "xy.np2: 2 ranks differ from one process" xy.np2.err
-input_check xy.np2 2 "gzip, not BGZF" "gzip, not BGZF"
+input_check xy.np2 2 "$NOINDEX" "$NOINDEX"
 leg sefed se "3" any BWA_MEM3_MPI_INPUT=fed -- -K "$KSE" -o @OUT@ ref.fa r1.fq
 input_check sefed.np3 3 BWA_MEM3_MPI_INPUT=fed
 echo "PASS: a FIFO is fed, input 1 fed with input 2 read directly, gzip whose extra field has no BC past the sniff fed (also to a rank with no copy), and single-end input fed, each write the single-process output"
@@ -704,7 +718,7 @@ if command -v "$BGZIP" > /dev/null; then
     leg bgzfil il "2" any -- -K "$KPE" -o @OUT@ -p ref.fa il.fq.bgz
     input_check bgzfil.np2 2 bgzf
     leg bgzfgz pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.bgz r2.fq.gz
-    input_check bgzfgz.np3 3 bgzf "gzip, not BGZF"
+    input_check bgzfgz.np3 3 bgzf "$NOINDEX"
     leg bgzffed pe "3" any BWA_MEM3_MPI_INPUT=fed -- -K "$KPE" -o @OUT@ ref.fa r1.fq.bgz r2.fq.bgz
     input_check bgzffed.np3 3 BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_INPUT=fed
     rc=0
@@ -834,6 +848,190 @@ elif [[ ${MPI_IDENTITY_REQUIRE_TOOLS:-0} == 1 ]]; then
 else
     echo "SKIP: bgzf: no '$BGZIP' to write BGZF input (set BGZIP; MPI_IDENTITY_REQUIRE_TOOLS=1 makes this a FAIL)"
 fi
+
+# Ordinary gzip checkpoints: exercise the real command dispatch of both
+# executables without an MPI launcher. Index creation is always explicit.
+"$BWA_MEM3" gzip-index -s 65536 r1.fq.gz > gzi.cli.out 2> gzi.cli.err || fail "gzip-index: default executable" gzi.cli.err
+"$BWA_MEM3_MPI" gzip-index -s 65536 r2.fq.gz > gzi.mpicli.out 2> gzi.mpicli.err || fail "gzip-index: MPI executable" gzi.mpicli.err
+[[ ! -s gzi.cli.out && ! -s gzi.mpicli.out ]] || fail "gzip-index wrote to stdout"
+if grep -aq 'M::mpi\]' gzi.mpicli.err; then fail "gzip-index entered the MPI mem driver" gzi.mpicli.err; fi
+leg indexed pe "1 2 3 4" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq.gz
+for np in 1 2 3 4; do input_check "indexed.np$np" "$np" indexed indexed; done
+leg indexedfed pe "3" any BWA_MEM3_MPI_INPUT=fed -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq.gz
+input_check indexedfed.np3 3 BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_INPUT=fed
+leg indexedplain pe "2" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq
+input_check indexedplain.np2 2 indexed direct
+# One compressed input can be indexed while the other remains fed.
+cp r2.fq.gz r2.noindex.gz
+leg indexedmixed pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.noindex.gz
+input_check indexedmixed.np3 3 indexed "$NOINDEX"
+leg plainindexed pe "2" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq r2.fq.gz
+input_check plainindexed.np2 2 direct indexed
+if [[ -f r2.fq.bgz ]]; then
+    leg indexedbgzf pe "2" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq.bgz
+    input_check indexedbgzf.np2 2 indexed bgzf
+else
+    echo "SKIP: indexedbgzf: no BGZF fixture (needs '$BGZIP')"
+fi
+leg indexedse se "2" any -- -K "$KSE" -o @OUT@ ref.fa r1.fq.gz
+input_check indexedse.np2 2 indexed
+# A default sidecar name too long for the file system (the input's own name
+# fits) cannot exist: the input is fed, as one with no index is.
+name_max=$(getconf NAME_MAX .)
+long_stem=$(printf 'g%.0s' $(seq 1 $((name_max - 3 - 5))))
+cp r1.fq.gz "$long_stem.fq.gz"
+leg longgz se "2" any -- -K "$KSE" -o @OUT@ ref.fa "$long_stem.fq.gz"
+input_check longgz.np2 2 "$NOINDEX"
+rm -f "$long_stem.fq.gz"
+
+# A custom CLI output has a real per-input consumer. No default sidecar is
+# present for this input; selectors are read on rank 0 alone.
+cp r1.fq.gz r1.custom.gz
+"$BWA_MEM3" gzip-index -s 65536 -o custom.gzi r1.custom.gz > custom.cli.out 2> custom.cli.err || fail "gzip-index: custom output" custom.cli.err
+leg customindex pe "2" any BWA_MEM3_MPI_GZIP_INDEX1="$PWD/custom.gzi" -- -K "$KPE" -o @OUT@ ref.fa r1.custom.gz r2.fq.gz
+input_check customindex.np2 2 indexed indexed
+leg customindex2 pe "2" any BWA_MEM3_MPI_GZIP_INDEX2="$PWD/r2.fq.gz.bwa-mem3.gzi" -- -K "$KPE" -o @OUT@ ref.fa r1.fq r2.fq.gz
+input_check customindex2.np2 2 direct indexed
+
+# An ordinary gzip file whose first member has a long extra field with no BC
+# subfield (an 'RA' subfield, as dictzip writes): its first 18 bytes leave
+# BGZF open, so the reader starts on its BGZF path and its first read hands the
+# file to the gzip decoder. Rank 0 must decide from the whole header, as that
+# read does: the file is ordinary gzip, read through its checkpoint index (no
+# input text sent), and an explicit index for it is accepted.
+gzip -nc < r1.fq > ra.tmp.gz
+flg=$(od -An -t x1 -j 3 -N 1 ra.tmp.gz | tr -d ' ')
+[[ $flg == 00 ]] || fail "ra: gzip's header has FLG $flg, not 00"
+{
+    dd if=ra.tmp.gz bs=1 count=3 2> /dev/null
+    printf '\004'
+    dd if=ra.tmp.gz bs=1 skip=4 count=6 2> /dev/null
+    printf '\024\000RA\020\000' # XLEN 20: subfield RA of 16 bytes
+    printf '0123456789abcdef'
+    tail -c +11 ra.tmp.gz
+} > r1.ra.gz
+rm -f ra.tmp.gz
+oracle ra -K "$KPE" ref.fa r1.ra.gz r2.fq.gz
+cmp -s ra.ord.nopg pe.ord.nopg || fail "ra: the single process reads the long-extra-field gzip as other reads"
+"$BWA_MEM3" gzip-index -s 65536 r1.ra.gz > ra.cli.out 2> ra.cli.err || fail "gzip-index: long extra field" ra.cli.err
+leg raindexed pe "2" any -- -K "$KPE" -o @OUT@ ref.fa r1.ra.gz r2.fq.gz
+input_check raindexed.np2 2 indexed indexed
+cp r1.ra.gz r1.ra2.gz
+"$BWA_MEM3" gzip-index -s 65536 -o ra.gzi r1.ra2.gz > ra2.cli.out 2> ra2.cli.err || fail "gzip-index: long extra field, custom output" ra2.cli.err
+leg raoverride pe "2" any BWA_MEM3_MPI_GZIP_INDEX1="$PWD/ra.gzi" -- -K "$KPE" -o @OUT@ ref.fa r1.ra2.gz r2.fq.gz
+input_check raoverride.np2 2 indexed indexed
+echo "PASS: ra: a gzip whose first member has a long extra field with no BC subfield is read through its index, also an explicit one"
+
+# Startup refusals must not replace an existing output or merely time out.
+# index_refusal <tag> <diagnostic regexp> <env...> -- <input paths...>
+index_refusal() {
+    local tag=$1 want=$2 rc=0
+    shift 2
+    local envs=()
+    while [[ $1 != -- ]]; do
+        envs+=("$1")
+        shift
+    done
+    shift
+    printf 'existing output must survive an indexed-gzip startup failure\n' > "$tag.sam"
+    cp "$tag.sam" "$tag.before"
+    mpi 2 "$tag" ${envs[@]+"${envs[@]}"} -- -t 2 -K "$KPE" -o "$tag.sam" ref.fa "$@" || rc=$?
+    [[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 && $rc -ne 143 ]] || fail "$tag: exit status $rc, expected a refusal" "$tag.err"
+    grep -aqE "$want" "$tag.err" || fail "$tag: no expected index diagnostic" "$tag.err"
+    if grep -aq 'M::mem_process_seqs\] Processed' "$tag.err"; then fail "$tag: aligned before refusing index" "$tag.err"; fi
+    cmp -s "$tag.before" "$tag.sam" || fail "$tag: changed existing output"
+    if ls ./*.mpi-tmp.* > /dev/null 2>&1; then fail "$tag: a temporary output file was left"; fi
+}
+index_refusal gzi.missing 'BWA_MEM3_MPI_GZIP_INDEX1.*BWA_MEM3_MPI_INPUT=fed' BWA_MEM3_MPI_GZIP_INDEX1="$PWD/no-index-here" -- r1.fq.gz r2.fq.gz
+index_refusal gzi.empty 'BWA_MEM3_MPI_GZIP_INDEX1.*empty' BWA_MEM3_MPI_GZIP_INDEX1= -- r1.fq.gz r2.fq.gz
+index_refusal gzi.plain 'BWA_MEM3_MPI_GZIP_INDEX1.*ordinary gzip' BWA_MEM3_MPI_GZIP_INDEX1="$PWD/custom.gzi" -- r1.fq r2.fq
+index_refusal gzi.fifo 'BWA_MEM3_MPI_GZIP_INDEX1.*ordinary gzip' BWA_MEM3_MPI_GZIP_INDEX1="$PWD/custom.gzi" -- r1.pipe r2.fq
+index_refusal gzi.stdin 'BWA_MEM3_MPI_GZIP_INDEX1.*ordinary gzip' BWA_MEM3_MPI_GZIP_INDEX1="$PWD/custom.gzi" -- -
+index_refusal gzi.noinput2 'BWA_MEM3_MPI_GZIP_INDEX2.*no second input' BWA_MEM3_MPI_GZIP_INDEX2="$PWD/custom.gzi" -- r1.fq.gz
+if [[ -f r1.fq.bgz ]]; then
+    index_refusal gzi.bgzf 'BWA_MEM3_MPI_GZIP_INDEX1.*ordinary gzip' BWA_MEM3_MPI_GZIP_INDEX1="$PWD/custom.gzi" -- r1.fq.bgz r2.fq
+else
+    echo "SKIP: gzi.bgzf: no BGZF fixture (needs '$BGZIP')"
+fi
+cp r1.fq.gz.bwa-mem3.gzi gzi.good
+printf 'broken sidecar\n' > r1.fq.gz.bwa-mem3.gzi
+index_refusal gzi.corrupt 'gzip index.*BWA_MEM3_MPI_INPUT=fed' -- r1.fq.gz r2.fq.gz
+index_refusal gzi.explicitcorrupt 'gzip index.*BWA_MEM3_MPI_INPUT=fed' BWA_MEM3_MPI_GZIP_INDEX1="$PWD/r1.fq.gz.bwa-mem3.gzi" -- r1.fq.gz r2.fq.gz
+# Forced fed bypasses corrupt default and invalid explicit selectors entirely.
+leg indexbypass pe "2" any BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_GZIP_INDEX1="$PWD/no-index-here" BWA_MEM3_MPI_GZIP_INDEX2= -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq.gz
+input_check indexbypass.np2 2 BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_INPUT=fed
+leg indexbypassse se "2" any BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_GZIP_INDEX2="$PWD/no-index-here" -- -K "$KSE" -o @OUT@ ref.fa r1.fq.gz
+input_check indexbypassse.np2 2 BWA_MEM3_MPI_INPUT=fed
+mv gzi.good r1.fq.gz.bwa-mem3.gzi
+cp r1.fq.gz.bwa-mem3.gzi gzi.unreadable
+chmod 000 gzi.unreadable
+if [[ ! -r gzi.unreadable ]]; then
+    index_refusal gzi.unreadable-refusal 'gzip index.*BWA_MEM3_MPI_INPUT=fed' BWA_MEM3_MPI_GZIP_INDEX1="$PWD/gzi.unreadable" -- r1.fq.gz r2.fq.gz
+else
+    echo "SKIP: index permissions do not prevent this user reading a mode-000 file"
+fi
+chmod 600 gzi.unreadable
+# Non-regular sidecars must fail without waiting for a FIFO writer.
+mkfifo gzi.fifo-index
+index_refusal gzi.fifo-index-refusal 'gzip index.*BWA_MEM3_MPI_INPUT=fed' BWA_MEM3_MPI_GZIP_INDEX1="$PWD/gzi.fifo-index" -- r1.fq.gz r2.fq.gz
+# A dangling default is present but unusable, not an absent optional index.
+cp r1.fq.gz r1.dangling.gz
+ln -s no-index-here r1.dangling.gz.bwa-mem3.gzi
+index_refusal gzi.dangling 'gzip index.*BWA_MEM3_MPI_INPUT=fed' -- r1.dangling.gz r2.fq.gz
+rc=0
+elsewhere away.gzi 1 "$PWD/nofiles" -- -t 2 -K "$KPE" -o "$PWD/away.gzi.sam" "$PWD/ref.fa" r1.fq.gz r2.fq.gz || rc=$?
+[[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 && $rc -ne 143 ]] || fail "away.gzi: exit status $rc, expected a refusal" away.gzi.err
+grep -aq 'rank 1 cannot read its batches.*BWA_MEM3_MPI_INPUT=fed' away.gzi.err || fail "away.gzi: no source accessibility refusal" away.gzi.err
+[[ ! -e away.gzi.sam ]] || fail "away.gzi: an output file was left"
+if ls ./*.mpi-tmp.* > /dev/null 2>&1; then fail "away.gzi: a temporary output file was left"; fi
+
+# Peers receive checkpoints, not paths to sidecars: this directory has none.
+mkdir gzip-noindex
+cp r1.fq.gz r2.fq.gz gzip-noindex/
+elsewhere gzi.rootonly 1 "$PWD/gzip-noindex" BWA_MEM3_MPI_GZIP_INDEX1="$PWD/custom.gzi" -- -t 2 -K "$KPE" -o "$PWD/gzi.rootonly.sam" "$PWD/ref.fa" r1.fq.gz r2.fq.gz || fail "gzi.rootonly: peer needed a sidecar" gzi.rootonly.err
+same_as pe.ord.nopg gzi.rootonly.sam "gzi.rootonly: changed output" gzi.rootonly.err
+input_check gzi.rootonly 2 indexed indexed
+
+if [[ -f r2.crc.bgz ]]; then
+    # Strip only the first BGZF header's BC extra field: the first member is
+    # now ordinary gzip, later BGZF members remain legal concatenated gzip.
+    # Stored deflate keeps equal-length changed reads at equal compressed size.
+    mkdir samegzip
+    for dir in . samebgzf; do
+        stored_dir=.
+        [[ $dir == . ]] || stored_dir=samegzip
+        {
+            printf '\037\213\010\000\000\000\000\000\000\377'
+            tail -c +19 "$dir/r2.crc.bgz"
+        } > "$stored_dir/r2.stored.gz"
+    done
+    cp r1.fq.gz samegzip/r1.fq.gz
+    gzip -cd samegzip/r2.stored.gz > samegzip/decoded.fq
+    cmp -s samegzip/decoded.fq samesize/r2.fq || fail "gzicrc: altered gzip does not decode to changed reads"
+    [[ $(bytes r2.stored.gz) -eq $(bytes samegzip/r2.stored.gz) ]] || fail "gzicrc: compressed sizes differ"
+    "$BWA_MEM3" gzip-index -s 65536 r2.stored.gz > stored.cli.out 2> stored.cli.err || fail "gzip-index: stored member fixture" stored.cli.err
+    leg gzicrc pe "2" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.stored.gz
+    input_check gzicrc.np2 2 indexed indexed
+    printf 'existing output must survive a gzip batch checksum failure\n' > away.gzicrc.sam
+    cp away.gzicrc.sam away.gzicrc.before
+    rc=0
+    elsewhere away.gzicrc 1 "$PWD/samegzip" -- -t 2 -K "$KPE" -o "$PWD/away.gzicrc.sam" "$PWD/ref.fa" r1.fq.gz r2.stored.gz || rc=$?
+    [[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 && $rc -ne 143 ]] || fail "away.gzicrc: exit status $rc, expected a checksum failure" away.gzicrc.err
+    grep -aqE '^\[rank 1\] ERROR: read_source: the bytes of gzip segment .* are not the ones it was made from \(CRC-32 [0-9a-f]{8}, expected [0-9a-f]{8}\)' away.gzicrc.err || fail "away.gzicrc: no decompressed batch CRC refusal" away.gzicrc.err
+    cmp -s away.gzicrc.before away.gzicrc.sam || fail "away.gzicrc: changed existing output"
+    if ls ./*.mpi-tmp.* > /dev/null 2>&1; then fail "away.gzicrc: a temporary output file was left"; fi
+    elsewhere away.gzicrcfed 1 "$PWD/samegzip" BWA_MEM3_MPI_INPUT=fed -- -t 2 -K "$KPE" -o "$PWD/away.gzicrcfed.sam" "$PWD/ref.fa" r1.fq.gz r2.stored.gz || fail "away.gzicrcfed: fed launch failed" away.gzicrcfed.err
+    same_as pe.ord.nopg away.gzicrcfed.sam "away.gzicrcfed: changed output" away.gzicrcfed.err
+    # Root must reject a stale sidecar even when the new source size is equal.
+    cp r2.stored.gz stored.good
+    cp samegzip/r2.stored.gz r2.stored.gz
+    index_refusal gzi.stale 'gzip index.*BWA_MEM3_MPI_INPUT=fed' -- r1.fq.gz r2.stored.gz
+    mv stored.good r2.stored.gz
+    echo "PASS: indexed gzip same-size changed source and decompressed batch CRC refusals preserve existing output"
+else
+    echo "SKIP: indexed gzip same-size changed-source and batch-CRC fixtures require bgzip"
+fi
+echo "PASS: indexed gzip selection, mixed modes, zero fed text, root-only indices, a too-long default name and index refusals"
 
 # Standard input reaches rank 0 only through the launcher, which not every
 # launcher build forwards (Open MPI 5 on macOS delivers no end of input).
