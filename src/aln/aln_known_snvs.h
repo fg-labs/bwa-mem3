@@ -167,18 +167,23 @@ void ks_windows_free(ks_windows_t *w);
 /* The options a read's plain (not --meth) ALT-window search runs with: the user's, so it takes
  * stock's cuts (score cut, top-2 ceiling and -R stop) from its own first hit, and ks_merge runs it
  * again when those cuts may have left out hits the merged set keeps (ks_cuts_too_tight). Under -N,
- * which takes no ceiling or score cut, it also takes no -R stop and runs to -n. Under positive -e
- * it takes no ceiling either (BWA_MODE_KEEP_DIFF): the ceiling would also shorten the deletions
- * it can find, which the merged set counts as one difference; the merge applies the ceiling. */
+ * which takes no ceiling or score cut, it also takes no -R stop and runs to -n. Under positive -e,
+ * without -N, it takes no ceiling either (BWA_MODE_KEEP_DIFF): the ceiling would also shorten the
+ * deletions it can find, which the merged set counts as one difference; the merge applies the
+ * ceiling. Under -N the options are stock's but for -R: the merge keeps every hit within -n there,
+ * so stock's duplicate check and interval shadowing hold as they are. */
 gap_opt_t ks_window_opt(const gap_opt_t &opt);
 
 /* Whether a read's plain ALT-window search, under the user's options opt, keeps the read's
  * difference budget on its first hit instead of taking the top-2 ceiling: under positive -e
- * (BWA_MODE_GAPE clear). The one rule for both sides: ks_window_opt sets BWA_MODE_KEEP_DIFF from
- * it, and ks_cuts_too_tight counts no ceiling against such a window search. */
+ * (BWA_MODE_GAPE clear) without -N. Under -N no search takes a ceiling and the merge keeps every
+ * hit within -n, so there is nothing to keep and stock's hit rules stay as they are. The one rule
+ * for every side: ks_window_opt sets BWA_MODE_KEEP_DIFF from it, ks_cuts_too_tight counts no
+ * ceiling against such a window search, ks_research sets the bit from it, and ks_merge runs the
+ * main search again for a contributing read whose first hit took a ceiling below its -n. */
 static inline bool ks_window_keeps_diff(const gap_opt_t *opt)
 {
-	return !(opt->mode & BWA_MODE_GAPE);
+	return !(opt->mode & (BWA_MODE_GAPE | BWA_MODE_NONSTOP));
 }
 
 struct aln_opt_t;
@@ -222,7 +227,9 @@ bool ks_cuts_too_tight(const gap_opt_t *opt, int max_diff, const bwt_aln1_t *a, 
 /* What ks_override did to a read. */
 enum ks_outcome_t {
 	KS_UNTOUCHED = 0,   // no window hit within the searches' cuts covers its site: stock result
-	KS_SAME,            // window hits cover a site but change no hit's cost: stock result
+	KS_SAME,            // window hits cover a site but change no hit's cost (under positive -e,
+	                    // also those of a second main search run only for the deletion bound,
+	                    // ks_merge): stock result
 	KS_CREDITED,        // placement, counts and MAPQ recomputed with the ALT credited
 	KS_INCOMPLETE,      // too many hits to expand, a read too long for its window, or a genomic or
 	                    // window search (or one run again) stopped at -m: stock result. A read whose

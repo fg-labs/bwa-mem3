@@ -293,20 +293,43 @@ How it works:
   can therefore include best-score rows past the ceiling, which the merge drops. The merged ceiling
   then filters the hits the merge retains; its rows beyond that ceiling still count toward the
   256-locus cap (below), and it can stop on `-m` where a search with the ceiling would not.
-- The main search's first pass keeps stock's first-hit ceiling under a positive `-e` too, and none
-  of the rules below for searching it again looks for a deletion that ceiling cut short. So the ALT
-  windows keep the discovery budget for a credited read's long-deletion competitors (the first
-  window search, or after an `-R` stop its second search, below), while on the reference the read
-  keeps stock's first-pass bound: a deletion longer than the main search's own ceiling allows
-  (where stock bounds it, at a partial match with at least `-d` occurrences) is found only if it
-  lies in a site's window, so `X1`, `XA` and MAPQ can depend on where such a competitor lies. What
+- The main search's first pass keeps stock's first-hit ceiling under a positive `-e` too, so it
+  can miss a deletion longer than that ceiling allows (where stock bounds it, at a partial match
+  with at least `-d` occurrences). So with a positive `-e` and without `-N`, a read a window
+  contributes to is searched again on the reference whenever its first hit's ceiling is below
+  `-n`: with the read's full `-n`, the merged score cut and no ceiling, as the other second
+  searches below. The reference search then runs with the same difference budget as the window
+  searches (the first window search, or after an `-R` stop its second search, below). If that was
+  the only reason for the second search and the windows then add nothing to what it finds, the
+  read keeps its stock record. A read no window contributes to keeps stock's first pass. What
   either index finds then passes the merged cuts: without `-N`, with more than `-R` loci at the
   merged best only that stratum is kept, as stock keeps it, so a worse competitor is dropped
-  wherever it was found.
-  A hit whose reference span holds a site counts as covering it, so a site among a deletion's
-  deleted bases can add that deletion as a competitor on its own. A follow-up is planned that
-  searches the main index again under a positive `-e` for reads a window contributes to
-  ([#815](https://github.com/fg-labs/bwa-mem3/pull/815)).
+  wherever it was found. A hit whose reference span holds a site counts as covering it, so a site
+  among a deletion's deleted bases makes the windows contribute that deletion; the second main
+  search then finds it at the same cost and the read keeps its stock record. Each read searched
+  again costs one more search of the main index.
+- The same budget does not make the two indexes find the same long deletions, so `X1`, `XA` and
+  MAPQ can still depend on whether such a competitor lies under a window, in two cases. First,
+  stock lets the budget bound a deletion's extension only where the partial match occurs at least
+  `-d` times in the index being searched. The window index is far smaller than the genome, so a
+  partial match that is frequent on the reference is usually rare there, and a window search can
+  extend a deletion past what `-n` allows (up to `-e`) where the reference search cannot. Second,
+  a main search that ended on its `-R` stop is not searched again for the deletion bound while
+  the merged best still has more than `-R` loci. Only the best stratum is kept then, so the
+  search could add only best-score deletions to a count stock itself cuts short at `-R`; and a
+  second search takes no `-R` stop, so it would enumerate the repeat that stop skips and could
+  leave the read incomplete (`-m`, or the 256-locus cap below) where the stop left it credited.
+  Such a read keeps the reference deletions its first pass found.
+- With a positive `-e` and without `-N`, the window search and every second search report rows
+  past their own ceiling (their first hit's differences plus one), which a stock search does not.
+  Such a row does not hide a row within that ceiling that shares its suffix-array interval (in a
+  tandem repeat, two alignments ending at the same reference base, one gapped and one not, can):
+  stock's duplicate check and its narrowing of found intervals assume the first row found is
+  kept, and the merge can drop it. A row within the search's own ceiling keeps stock's rules, so
+  two such alignments are reported once. The merged ceiling can be tighter than a search's own,
+  and a row between the two, which a search's first hit can be, still hides what stock's rules
+  let it hide. Under `-N` every search keeps stock's rules: the merge keeps every hit within
+  `-n` there.
 - The window search is checked first. Its cuts can have left out hits the merged set keeps when the
   merged difference ceiling is looser than the one it took from its first hit (never, with a
   positive `-e`); when its own best lies below the merged best (a row running from one window into
