@@ -153,17 +153,13 @@ struct rb_comp { int ub, i0, dlo, dhi, dmaxhit; };
 struct rb_band { int32_t r0, r1, dlo, dhi, ub; };
 
 /* score2 of a banded pass-0 result whose second-best score was left to the caller (a lazy parent,
- * RescueBandBatch::set_lazy): never a value kswv reports (-1 or a score >= minsc). te2 is -1. */
+ * RescueBandBatch::set_lazy): never a value kswv reports (-1 or a score >= minsc). te2 is -1.
+ * The caller computes it with ksw_align2's forward pass (mem_pe_lazy_s2_scalar,
+ * mem_pe_lazy_score2_one), which must give kswv's score, te, qe and score2. It does at every gap
+ * open, o_ins 0 included (test_ksw_open0_lazy_f.cpp), since its lazy-F loops stop on H as stored
+ * before the carried F raises it (#883); before that fix they could stop early at o_ins 0 and miss
+ * an insertion across a stripe boundary, so lazy score2 was kept off there (#868) until #887. */
 enum { RB_SCORE2_PENDING = -2 };
-
-/* Whether lazy score2 may run at this insertion gap open (mem_pe_lazy_on, and RescueBandBatch::plan
- * for its own scoring): the pending score2 is computed by ksw_align2's forward pass
- * (mem_pe_lazy_s2_scalar, mem_pe_lazy_score2_one), which must give kswv's score, te, qe and score2.
- * It does at every gap open, o_ins 0 included (test_ksw_open0_lazy_f.cpp), since its lazy-F loops
- * stop on H as stored before the carried F raises it (#883); before that fix they could stop early at o_ins 0 and
- * miss an insertion across a stripe boundary. o_ins 0 still keeps score2 eager until lazy score2
- * there is validated on its own. */
-static inline bool rb_lazy_s2_ok(int o_ins) { return o_ins > 0; }
 
 /* The best ungapped local score of query q (len2) on diagonal d (target row j + d meets query
  * column j) of target t (len1): Kadane over +a per match and -max(b, 1) per mismatch, an N on
@@ -261,8 +257,7 @@ public:
      * exceeds minsc runs round 1 at that floor and is final there: every alignment scoring >= S lies
      * in a component at the floor, so S / te / qe are exact, and score2 is reported as
      * RB_SCORE2_PENDING for the caller to compute where it reads it. Needs plan()'s t (the full
-     * window) and q (the oriented mate), the symmetric scoring (not --meth) and an insertion gap open
-     * above 0 (rb_lazy_s2_ok, checked in plan() against the batch's scoring). */
+     * window) and q (the oriented mate) and the symmetric scoring (not --meth). */
     void set_lazy(bool on) { lazy_ = on; }
     /* One-band routing (rescue_band_single_on; set before plan() / plan_full(), kept across reset()):
      * plan() then runs a hull it declines past its hard checks as one band of every hull cell, and

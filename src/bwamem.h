@@ -1532,9 +1532,8 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           const mem_alnreg_v *sources = NULL);
 
 /* Lazy rescue score2 (rescue_band.h, RescueBandBatch::set_lazy): on for a chunk run between
- * mem_pe_lazy_begin and mem_pe_lazy_flush (worker_sam's), unless --meth, BWA3_RESCUE_LAZY=0, an
- * insertion gap open of 0 (rb_lazy_s2_ok: kept off there until lazy score2 at o_ins 0 is validated on
- * its own), or --alt-project with BWAMEM3_ALT_PROJECT_TRACE set. Any other caller of mem_sam_pe_batch_pre /
+ * mem_pe_lazy_begin and mem_pe_lazy_flush (worker_sam's), unless --meth, BWA3_RESCUE_LAZY=0, or
+ * --alt-project with BWAMEM3_ALT_PROJECT_TRACE set. Any other caller of mem_sam_pe_batch_pre /
  * mem_sam_pe_batch / mem_sam_pe_batch_post or mem_pair_resolve_batch_post gets eager score2: no region it sees holds
  * a pending csub, and it need not pass a lazy object. --meth must stay off: mem_pe_lazy_flush
  * recomputes score2 with kswv at the run's scoring, not the conversion matrix a --meth parent was

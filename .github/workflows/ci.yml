@@ -1931,6 +1931,11 @@ jobs:
           fi
           grep -q 'MISMATCHES=[1-9]' rb_nclz.log || { cat rb_nclz.log; echo "::error::lazy negative control failed without reporting a MISMATCH"; exit 1; }
           grep -q '^LAZY job=' rb_nclz.log || { cat rb_nclz.log; echo "::error::lazy negative control did not trip the pending score2 check"; exit 1; }
+          if BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_NEGATIVE_CONTROL=1 RB_SCORING=1,4,6,1,0,6 ./rescue_band_harness eq 3000 1 > rb_nclz0.log 2>&1; then
+            cat rb_nclz0.log; echo "::error::lazy negative control at insertion gap open 0 exited 0: the check missed an injected disagreement"; exit 1
+          fi
+          grep -q 'MISMATCHES=[1-9]' rb_nclz0.log || { cat rb_nclz0.log; echo "::error::lazy negative control at insertion gap open 0 failed without reporting a MISMATCH"; exit 1; }
+          grep -q '^LAZY job=' rb_nclz0.log || { cat rb_nclz0.log; echo "::error::lazy negative control at insertion gap open 0 did not trip the pending score2 check"; exit 1; }
           # The pass-1 grouping knob leaves every output unchanged, so the eq runs cannot tell
           # whether run_jobs honours it. The grouping counters can: chunking jobs sorted by exact
           # width minimises the sum of the groups' widths, so on the same jobs pass 1 must widen its
@@ -1994,6 +1999,7 @@ jobs:
           BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCALAR_STRIDE=7 ./rescue_band_harness eq 30000 32
           BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCORING=random ./rescue_band_harness eq 30000 33
           BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_MINSC=30 ./rescue_band_harness eq 10000 34
+          BWA3_RESCUE_BAND_COST=100000000 RB_LAZY=1 RB_SCORING=1,4,6,1,0,6 ./rescue_band_harness eq 20000 42
           BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 ./rescue_band_harness eq 30000 35
           BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random ./rescue_band_harness eq 10000 36
           BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_512=100000000 RB_METH=random RB_METH_REL=expand ./rescue_band_harness eq 10000 37
@@ -2052,6 +2058,12 @@ jobs:
               echo "SKIP: rescue_band_harness run $seed ran at the $(sed -n 's/^kswv tier: //p' "$log" | head -1) tier, which has no 64-lane band kernel"
             fi
           done
+          # Run 42 plans lazy score2 at an insertion gap open of 0 (#887): some score2 must have gone
+          # pending there, or its lazy == kswv check compared nothing.
+          if [ -f rb_run_42.log ]; then
+            grep -q 'lazy_pending_ins0=[1-9]' rb_run_42.log \
+              || { echo "::error::rescue_band_harness run 42 left no score2 pending at insertion gap open 0: the lazy check is vacuous"; status=1; }
+          fi
           exit "$status"
 
       # The banded rescue kernels against each other below the end results, the NEON kernels on
