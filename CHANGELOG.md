@@ -1,5 +1,76 @@
 # Changelog
 
+## [0.19.0](https://github.com/fg-labs/bwa-mem3/compare/v0.18.0...v0.19.0) (2026-12-11)
+
+
+### Features
+
+* **index:** add an opt-in 32-byte occurrence checkpoint layout (--compact-occ) ([#830](https://github.com/fg-labs/bwa-mem3/issues/830)) ([45b5615](https://github.com/fg-labs/bwa-mem3/commit/45b5615d9d6a7416c2bb456718bb71c980230ef8))
+* **mem:** --low-memory, a text-sampled suffix array on the compact layout ([#846](https://github.com/fg-labs/bwa-mem3/issues/846)) ([02d0a32](https://github.com/fg-labs/bwa-mem3/commit/02d0a32479378212b4d2cd3994b4f0af67857f5e))
+* **mem:** --max-rescue-window skips mate rescue over windows longer than N ([#892](https://github.com/fg-labs/bwa-mem3/issues/892)) ([d16f71b](https://github.com/fg-labs/bwa-mem3/commit/d16f71b9088df2246e8e69ab411a539ce4913498))
+* **mem:** conversion-blind --meth MAPQ (--meth-mapq) ([#817](https://github.com/fg-labs/bwa-mem3/issues/817)) ([c55fb39](https://github.com/fg-labs/bwa-mem3/commit/c55fb3984b00d3346f0e570553d7813adcdbaf63))
+* **meth:** add meth_opts_check, the --meth cross-option checks without exit ([#806](https://github.com/fg-labs/bwa-mem3/issues/806)) ([39d1c28](https://github.com/fg-labs/bwa-mem3/commit/39d1c28de37b8e96e0f7baa7e1756db4bbbc1a09)), closes [#805](https://github.com/fg-labs/bwa-mem3/issues/805)
+* **meth:** support ALT projection with consistent MAPQ ([#860](https://github.com/fg-labs/bwa-mem3/issues/860)) ([1b1a434](https://github.com/fg-labs/bwa-mem3/commit/1b1a434a84e9e1be2ce7a2739132af390e0a2e77))
+* **seed:** size the seed jump table depth by the reference, 12 on hg38 ([#844](https://github.com/fg-labs/bwa-mem3/issues/844)) ([3613181](https://github.com/fg-labs/bwa-mem3/commit/36131819a32dc4c226e601570dfd866038ec9ac1))
+* **shm:** stage compact-occ and low-memory indexes on 1 GB huge pages ([#849](https://github.com/fg-labs/bwa-mem3/issues/849)) ([2426dc7](https://github.com/fg-labs/bwa-mem3/commit/2426dc7e52fbeedc80c119851074e2e6d6bb8700))
+* **shm:** stage the compact checkpoint layout, and warn when a staged index is not on huge pages ([#831](https://github.com/fg-labs/bwa-mem3/issues/831)) ([5c0f281](https://github.com/fg-labs/bwa-mem3/commit/5c0f2817f09e092d91eeab17c55678b2ae9dd612))
+* **shm:** stage the index on 1 GB huge pages with shm --huge-pages ([#814](https://github.com/fg-labs/bwa-mem3/issues/814)) ([c9ab06e](https://github.com/fg-labs/bwa-mem3/commit/c9ab06ee2c2ee628f9b5cea805d439085ae19ffe))
+* **simd:** build the avx512bw kernels with AVX-512VL and DQ ([#828](https://github.com/fg-labs/bwa-mem3/issues/828)) ([e14cca8](https://github.com/fg-labs/bwa-mem3/commit/e14cca89c293fd0d106cf579488998a74212c856))
+
+
+### Bug Fixes
+
+* give the per-read seeding arrays their own capacity ([#837](https://github.com/fg-labs/bwa-mem3/issues/837)) ([#880](https://github.com/fg-labs/bwa-mem3/issues/880)) ([18ced46](https://github.com/fg-labs/bwa-mem3/commit/18ced460a998a1e075f7da1f805a5d6b509ea9da))
+* **index:** check the memory budget before writing any index file ([#818](https://github.com/fg-labs/bwa-mem3/issues/818)) ([917fff7](https://github.com/fg-labs/bwa-mem3/commit/917fff73e4c107e282198ac2834a37cfe1f4ed2d))
+* **index:** validate index structure and require explicit overwrites ([#832](https://github.com/fg-labs/bwa-mem3/issues/832)) ([d8f6ff2](https://github.com/fg-labs/bwa-mem3/commit/d8f6ff22d380bfa506ed3432d71158c6e2976a3f))
+* **ksw:** score stripe-crossing insertions exactly at an insertion gap open of 0 ([#886](https://github.com/fg-labs/bwa-mem3/issues/886)) ([b6decc5](https://github.com/fg-labs/bwa-mem3/commit/b6decc5fdfbebe4b415053e0bca93cca9dad916a)), closes [#867](https://github.com/fg-labs/bwa-mem3/issues/867) [#883](https://github.com/fg-labs/bwa-mem3/issues/883)
+* **mem:** reprice a --rescue-kmer mate on its K-mer band only ([#825](https://github.com/fg-labs/bwa-mem3/issues/825)) ([f4654b5](https://github.com/fg-labs/bwa-mem3/commit/f4654b5b3f260d93697b5970993c07e3292d1bd2))
+* **mem:** reprice every rescued mate in the --meth MAPQ cap ([#824](https://github.com/fg-labs/bwa-mem3/issues/824)) ([ba42a1a](https://github.com/fg-labs/bwa-mem3/commit/ba42a1a1dfe9085e3b384cb726b0ba93cab0cf68))
+* **meth:** cap conversion-blind MAPQ at the shadow's emitted MAPQ ([#869](https://github.com/fg-labs/bwa-mem3/issues/869)) ([c74cdb0](https://github.com/fg-labs/bwa-mem3/commit/c74cdb0f1697c18bdfdf0259ade9b181b7e78128))
+* **mimalloc:** bump to v3.4.5 to fix startup segfault on glibc 2.44 ([#881](https://github.com/fg-labs/bwa-mem3/issues/881)) ([0d47b48](https://github.com/fg-labs/bwa-mem3/commit/0d47b482f0e720bf078dcc7aa7f1f248533edbfe))
+* report an out-of-memory ALT/AH sidecar check, and stop grep -q pipes reading a match as a miss ([#873](https://github.com/fg-labs/bwa-mem3/issues/873)) ([a0481cb](https://github.com/fg-labs/bwa-mem3/commit/a0481cb2458cfd434fc7ba6e8459e12e8211ccd2))
+* **rescue:** keep 16-bit rescue jobs that can saturate on ksw_align2 ([#891](https://github.com/fg-labs/bwa-mem3/issues/891)) ([b80905c](https://github.com/fg-labs/bwa-mem3/commit/b80905cce92f1faffcd367ea34ec83b98f9c1e82))
+* **rescue:** keep lazy score2 off at an insertion gap open of 0 ([#868](https://github.com/fg-labs/bwa-mem3/issues/868)) ([887e6bc](https://github.com/fg-labs/bwa-mem3/commit/887e6bc9a75351b1367a5c6cb7f837f402f4986a))
+* **rescue:** score rescue windows longer than 32767 rows with ksw_align2 ([#884](https://github.com/fg-labs/bwa-mem3/issues/884)) ([c3cc278](https://github.com/fg-labs/bwa-mem3/commit/c3cc278754962b8343389228004bf0e61a3440d4)), closes [#810](https://github.com/fg-labs/bwa-mem3/issues/810)
+* seed_run_non_acgt overflow bound, layout fixture write checks, paired cp_occ_size_bytes ([#853](https://github.com/fg-labs/bwa-mem3/issues/853)) ([c172dc4](https://github.com/fg-labs/bwa-mem3/commit/c172dc4a0687dfb717c43a74fb65983868b490de))
+* **shm:** keep the registry lock single-holder across shm -d ([#819](https://github.com/fg-labs/bwa-mem3/issues/819)) ([07f7251](https://github.com/fg-labs/bwa-mem3/commit/07f72515c46d52985a1e4d90c21926c5e5ce0a87))
+* **shm:** roll back staging after SA sample read failures ([#834](https://github.com/fg-labs/bwa-mem3/issues/834)) ([4c5961c](https://github.com/fg-labs/bwa-mem3/commit/4c5961c550e45400615f1a38b096891876fca7ed))
+
+
+### Performance
+
+* **bandedSWA:** stop 8-bit extension lanes once final, and leaner 8-bit kernels on AVX2, AVX-512BW and Apple silicon ([#854](https://github.com/fg-labs/bwa-mem3/issues/854)) ([3874241](https://github.com/fg-labs/bwa-mem3/commit/387424116b616514aa6a0f8ead77f8e733310e12))
+* **bandedSWA:** stop 8-bit lanes every caller clips, and faster 16-bit extension kernels ([#862](https://github.com/fg-labs/bwa-mem3/issues/862)) ([0bd4345](https://github.com/fg-labs/bwa-mem3/commit/0bd434531f930a9806eaecc9085a1bcf42a9062c))
+* **bwtseed:** find a walk's first minSeedLen bases right to left, per CPU ([#839](https://github.com/fg-labs/bwa-mem3/issues/839)) ([2fa889a](https://github.com/fg-labs/bwa-mem3/commit/2fa889a41f5c57795002ad5fe8db21130a9f35f3))
+* **extend:** hold back non-first chain seeds on long reads ([#852](https://github.com/fg-labs/bwa-mem3/issues/852)) ([b86745c](https://github.com/fg-labs/bwa-mem3/commit/b86745cd6933640fafdd810a9200a9636fa4f2fa))
+* **extend:** skip extending the seeds the containment purge discards ([#850](https://github.com/fg-labs/bwa-mem3/issues/850)) ([522b218](https://github.com/fg-labs/bwa-mem3/commit/522b2189959541190e00bc9c2dd6ed717bbe6f24))
+* **extend:** vector ungapped scan, wider ungapped HIT certificate, leaner Pass 3 ([#851](https://github.com/fg-labs/bwa-mem3/issues/851)) ([27e3204](https://github.com/fg-labs/bwa-mem3/commit/27e320482feb8968a67b7eaac3846963208c07b1))
+* **index:** pack SA-sample high parts to 1 bit on GRCh38-sized references ([#829](https://github.com/fg-labs/bwa-mem3/issues/829)) ([5d1416f](https://github.com/fg-labs/bwa-mem3/commit/5d1416f4419bc281aae411b9dc07795c483734c4))
+* **index:** use 4 index-load workers on Zen 3 and report timings at -v 4 ([#833](https://github.com/fg-labs/bwa-mem3/issues/833)) ([511e924](https://github.com/fg-labs/bwa-mem3/commit/511e924a84f5102970231293d0ea28c6f7f6b526))
+* **mem:** pool work items, dedup and pack the extension sorts, and narrow probe-rung lanes ([#857](https://github.com/fg-labs/bwa-mem3/issues/857)) ([d97eb45](https://github.com/fg-labs/bwa-mem3/commit/d97eb45d223a51d10f02df152c5b30a66dd6bce8))
+* **meth:** compare unique seed matches with the seed text read through the original pac ([#842](https://github.com/fg-labs/bwa-mem3/issues/842)) ([bf5d41d](https://github.com/fg-labs/bwa-mem3/commit/bf5d41d754689b93d4ae60b53c355e323c310c91))
+* **meth:** faster --meth seeding, mate rescue, 16-bit extension, read memo and SAM output ([#866](https://github.com/fg-labs/bwa-mem3/issues/866)) ([c282466](https://github.com/fg-labs/bwa-mem3/commit/c282466fbcd091fbe8908fb9cbbf86612795709a))
+* **output:** faster SAM, XA and BAM writing, and unsynced SAM-like BAM/--meth output ([#865](https://github.com/fg-labs/bwa-mem3/issues/865)) ([c8a4398](https://github.com/fg-labs/bwa-mem3/commit/c8a43988bdd2a39079746751d17fcde4459d4363))
+* **reader:** read ahead during the index load, hold reads two bits a base, and inflate BGZF on worker threads ([#864](https://github.com/fg-labs/bwa-mem3/issues/864)) ([a5fd070](https://github.com/fg-labs/bwa-mem3/commit/a5fd070813a2a3b5f95beec6fad9a837bf5808a1))
+* **rescue:** faster mate-rescue kernels on x86 and NEON (banding on x86, 64-lane band groups, AVX2 small calls at AVX-512BW) ([#863](https://github.com/fg-labs/bwa-mem3/issues/863)) ([ea3e579](https://github.com/fg-labs/bwa-mem3/commit/ea3e5793789e41afe0b627c90e9d3405827aac62))
+* **rescue:** merge rescued regions into the mate list once and compute rescue score2 only where SAM emit reads it ([#855](https://github.com/fg-labs/bwa-mem3/issues/855)) ([d1c099d](https://github.com/fg-labs/bwa-mem3/commit/d1c099d1ac21ca932c311ae51101abb765c35bc8))
+* **rescue:** run lazy rescue score2 at an insertion gap open of 0 ([#887](https://github.com/fg-labs/bwa-mem3/issues/887)) ([d21af05](https://github.com/fg-labs/bwa-mem3/commit/d21af0577ea4ecfe9fe0de26b787ad4dbb130f50)), closes [#867](https://github.com/fg-labs/bwa-mem3/issues/867)
+* **rescue:** run rescue windows of up to 65535 rows through the batched kernels ([#885](https://github.com/fg-labs/bwa-mem3/issues/885)) ([006c8b9](https://github.com/fg-labs/bwa-mem3/commit/006c8b92f3d7ab20496fc9f8bc31bfb936b04ad5))
+* **sa:** retire SA walks early and reuse SMEM coordinates ([#841](https://github.com/fg-labs/bwa-mem3/issues/841)) ([e8a637f](https://github.com/fg-labs/bwa-mem3/commit/e8a637fa96a2003dda410af1c4053d45e3e3bb99))
+* **sa:** walk a unique match's l row and use unique-match SA tags under --compat=bwa-mem2 ([#847](https://github.com/fg-labs/bwa-mem3/issues/847)) ([cb8c3e2](https://github.com/fg-labs/bwa-mem3/commit/cb8c3e2d9a6584f55d4f321b361d80c34f0526dc))
+* **seed:** pack the seed jump table and its lookups, hint refills, skip the SMEM copy-back ([#843](https://github.com/fg-labs/bwa-mem3/issues/843)) ([71b06d5](https://github.com/fg-labs/bwa-mem3/commit/71b06d5051a7fe542763670ed01aaef62b4fa5f5))
+* **seed:** shrink the SMEM record to 32 bytes and tighten the x86 occurrence steps ([#845](https://github.com/fg-labs/bwa-mem3/issues/845)) ([de47b8a](https://github.com/fg-labs/bwa-mem3/commit/de47b8ac7977eb432deae11fdd9f6131536c1d7f))
+* **shm:** stage the seed jump table in the shm segment ([#848](https://github.com/fg-labs/bwa-mem3/issues/848)) ([1526ecc](https://github.com/fg-labs/bwa-mem3/commit/1526ecc3a6564854bacaf4f086831b492511f668))
+* **smem:** end SMEM walks and backward steps sooner ([#835](https://github.com/fg-labs/bwa-mem3/issues/835)) ([832dcd8](https://github.com/fg-labs/bwa-mem3/commit/832dcd8aff89f51d972d6dafa3e0e2e3c310ba7f))
+
+
+### Documentation
+
+* **mem:** note that a &lt;cmd read input runs a command ([#872](https://github.com/fg-labs/bwa-mem3/issues/872)) ([5932d95](https://github.com/fg-labs/bwa-mem3/commit/5932d95de3e5fcb6f95c15b4ba9e0d46e7dbe51a)), closes [#693](https://github.com/fg-labs/bwa-mem3/issues/693)
+* **meth:** clarify ALT-aware mapping and projection limits ([#858](https://github.com/fg-labs/bwa-mem3/issues/858)) ([436ef05](https://github.com/fg-labs/bwa-mem3/commit/436ef05ed469ab34225f0497578ebfb26e54e11a))
+* **readme:** update performance tables for v0.18.0 ([#804](https://github.com/fg-labs/bwa-mem3/issues/804)) ([6a68ee1](https://github.com/fg-labs/bwa-mem3/commit/6a68ee16da2b26be6ab3b7ce8d507baa62784e68))
+* state bwa-mem2 index compatibility and the --meth memory floor ([#813](https://github.com/fg-labs/bwa-mem3/issues/813)) ([1814595](https://github.com/fg-labs/bwa-mem3/commit/18145958ad75202057a002c40cb145bd9c322964))
+
 ## [0.18.0](https://github.com/fg-labs/bwa-mem3/compare/v0.17.0...v0.18.0) (2026-11-16)
 
 
