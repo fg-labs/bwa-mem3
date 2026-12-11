@@ -583,7 +583,15 @@ On hg38 (3.2 Gbp with alternate contigs and decoys) `aln` holds about 10.5 GiB o
 index: the occurrence table (6.0 GiB), the suffix-array samples at one row in 8
 (3.75 GiB) and the packed reference (0.75 GiB). A run adds about 0.4-1 GiB to that
 with the default options at `-t 16`, and more on deep searches such as
-`-l 1024 -n 0.04 -o 2`.
+`-l 1024 -n 0.04 -o 2`. Those run figures were measured with mimalloc's stock
+purge delay, before `aln` kept freed pages committed (below), so a run may now
+hold somewhat more.
+
+With an active mimalloc build (the default), `aln` keeps freed heap pages
+committed between batches, as `mem` does, for less CPU time and somewhat more
+resident memory; alignments are unchanged. `MIMALLOC_PURGE_DELAY=1000` restores
+mimalloc's stock delay. Measurements and caveats are in
+[Memory allocator: page purging](../user-guide/allocator.md#aln).
 
 To run several `aln` jobs on one machine, for example one sample split into
 chunks, stage the index once in shared memory with [`shm`](shm.md) (Linux only).

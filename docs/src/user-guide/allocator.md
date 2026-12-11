@@ -94,13 +94,13 @@ Reasons to opt out:
 ## Page purging (`MIMALLOC_PURGE_DELAY`)
 
 mimalloc returns freed memory to the operating system once it has sat unused
-for its *purge delay* (1000 ms by default in mimalloc v3). `bwa-mem3 mem` frees
-and reallocates the same large per-batch buffers on every batch, so with the
-stock delay those pages are handed back and then page-faulted straight back in
-by the next batch.
+for its *purge delay* (1000 ms by default in mimalloc v3). Both `bwa-mem3 mem`
+and `bwa-mem3 aln` free and reallocate large per-batch buffers, so with the
+stock delay those pages can be handed back and then page-faulted straight back
+in by the next batch.
 
-`bwa-mem3 mem` therefore sets the purge delay to **-1 (never purge)**, and
-reports the value in effect on stderr:
+Both aligners therefore set the purge delay to **-1 (never purge)**, and
+report the value in effect on stderr:
 
 ```text
 [M::main] mimalloc purge delay: -1 ms (-1 = never purge; set MIMALLOC_PURGE_DELAY to override)
@@ -123,16 +123,20 @@ reads the value itself, and two kinds of input do not mean what they look like:
   `false` mean 0 (purge immediately, the opposite of the default); `on`, `yes`,
   `true` and an empty value mean 1 ms.
 - **Anything else that is not an integer is ignored**, for example `1s` or
-  `250ms`. `mem` then keeps its -1 rather than mimalloc's own 1000 ms, and warns:
+  `250ms`. Either aligner then keeps its -1 rather than mimalloc's own
+  1000 ms, and warns:
 
   ```text
   [W::main] ignoring MIMALLOC_PURGE_DELAY='1s': mimalloc could not parse it; give whole milliseconds, or -1 to never purge
   ```
 
-Only `mem` changes the default; `index` and the other subcommands run with
-mimalloc's own. A `USE_MIMALLOC=0` build has no purge delay and prints no line,
-and a build whose mimalloc is linked but not overriding `malloc` says the delay
-has no effect.
+Only `mem` and `aln` change the default; `index` and the other subcommands run
+with mimalloc's own. A `USE_MIMALLOC=0` build has no purge delay and prints no
+line, and a build whose mimalloc is linked but not overriding `malloc` says
+the delay has no effect. `mem --help` and `aln --help` print their usage
+without this line.
+
+### `mem`
 
 Measured on a 5 M-read-pair short-read paired-end WGS slice (HG00096, hg38);
 host Graviton4, 32 vCPU; SIMD tier neon; built with clang-19; index warm in the
@@ -158,6 +162,30 @@ resident for reuse. That cost has been measured only for the workload above:
 x86 hosts, `--meth`, the long-read presets (`-x pacbio`, `-x ont2d`) and
 `--hic` have not been measured, so set `MIMALLOC_PURGE_DELAY=1000` if peak RSS
 matters more than the wall-time gain there.
+
+### `aln`
+
+`aln` frees and reallocates its per-batch read and search buffers the same way.
+Measured on paired-end reads from the same 5 M-read-pair WGS slice (HG00096,
+hg38), built with clang 19.1.7, at 16 threads, on Sapphire Rapids (AVX-512BW
+and AVX2 tiers) and Graviton4 (neon tier): after the move to mimalloc 3.4.5
+([#881](https://github.com/fg-labs/bwa-mem3/pull/881)), timed purging left
+`aln` using more CPU than before, and never purging removed most of that:
+
+| `aln` cell | AVX-512BW | AVX2 | neon |
+|---|---:|---:|---:|
+| Paired-end, stock 1000 ms delay | +3.5 % | +3.8 % | +1.8 % |
+| Paired-end `--known-snvs` (48k sites), stock delay | +2.3 % | +2.5 % | +1.7 % |
+| Either, never purging | +0.3 – 0.7 % | +0.3 – 0.7 % | ≈ 0 |
+
+CPU time against the build before the mimalloc upgrade. Page faults fell from
+about 4.5 M with timed purging to 0.23 M without it. The SAM output was
+byte-identical between the builds on every cell, and the CI regression checks
+`aln`'s SAM between never purging and purging immediately over two batches of
+phix-derived reads. The upgrade had also lowered `aln`'s peak RSS by 1–6 %;
+never purging gives back part of that saving, so set
+`MIMALLOC_PURGE_DELAY=1000` where peak RSS matters more than CPU time.
+`aln` does not use `mem`'s per-batch purging below.
 
 ### Per-batch purging on small references (`BWA3_BATCH_PURGE`)
 

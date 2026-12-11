@@ -1,43 +1,48 @@
 #!/usr/bin/env bash
 # test/regression/mimalloc_purge_delay.sh
 #
-# Regression: `bwa-mem3 mem` turns off mimalloc's page purging by default
+# Regression: `bwa-mem3 mem` and `aln` turn off mimalloc's page purging by default
 # (purge_delay = -1), an explicit MIMALLOC_PURGE_DELAY still wins, a value
 # mimalloc cannot parse is reported rather than silently dropped, and the
 # setting never changes the alignments.
 #
 # mimalloc v3 decommits freed pages after `purge_delay` ms (1000 by default).
-# `mem` frees and reallocates the same large per-batch buffers every batch, so
+# Both aligners free and reallocate large per-batch buffers every batch, so
 # that purge turns buffer reuse into repeated page faults and system time;
-# `mem` therefore defaults it to -1 (never purge) through
+# both default it to -1 (never purge) through
 # mi_option_set_default, which yields to a value mimalloc already read from
 # the environment. The `[M::main] mimalloc purge delay: <N> ms` stderr line
 # reports the value in effect (read back with mi_option_get after the default
 # is applied), which is what the checks below observe.
 #
-# Checks:
-#   1. default `mem` runs with purge delay -1
-#   2. MIMALLOC_PURGE_DELAY=250 overrides it to 250, and so do the legacy
+# Checks, in the order they run:
+#   1. `index` does not print the purge-delay line. This shows the aligners'
+#      reporting path is not reached from `index`; it cannot show that the
+#      mi_option_set_default call itself stays in the alignment branches, since a
+#      moved call would print nothing either.
+#   2. default `mem` runs with purge delay -1
+#   3. MIMALLOC_PURGE_DELAY=250 overrides it to 250, and so do the legacy
 #      alias MIMALLOC_RESET_DELAY=250 and the lower-case spelling
 #      mimalloc_purge_delay=250 (bwa-mem3 reads the same names for its
 #      warning, so the two must agree)
-#   3. an unparseable value (`1s`) falls back to -1 WITH a `[W::main]`
+#   4. an unparseable value (`1s`) falls back to -1 WITH a `[W::main]`
 #      warning naming it, including under a lower-case variable name (mimalloc
 #      matches names case-insensitively), while an explicit -1 and a boolean
 #      word mimalloc does accept (`off` -> 0) produce no warning
-#   4. the SAM is byte-identical between the default (never purge) and
+#   5. the SAM is byte-identical between the default (never purge) and
 #      MIMALLOC_PURGE_DELAY=0 (purge immediately, the opposite extreme), over
 #      several batches (`-K`), so buffers really are freed and reused between
 #      batches in both arms
-#   5. `index` does not print the purge-delay line. This shows the `mem`
-#      reporting path is not reached from `index`; it cannot show that the
-#      mi_option_set_default call itself stays in the `mem` branch, since a
-#      moved call would print nothing either.
 #   6. per-batch purging (BWA3_BATCH_PURGE=1 and 2, reported once on stderr)
 #      gives the same SAM over several batches; BWA3_BATCH_PURGE=0 and an
 #      explicit MIMALLOC_PURGE_DELAY (any case, or MIMALLOC_RESET_DELAY) turn it
 #      off; paired-end reads take the default every-2nd-batch purge on aarch64
 #      Linux and no purge elsewhere; bad values are rejected
+#   7. `aln` has the same default, overrides and warnings, direct `aln --help`
+#      skips the setup, and its SAM is byte-identical between purge delay -1 and
+#      0 over at least two of its fixed 0x40000-read batches (a generated
+#      FASTQ of distinct reads one past that size), so its per-batch buffers are
+#      freed and reused in both arms
 #
 # A binary built with USE_MIMALLOC=0, or one whose mimalloc does not override
 # malloc, has no purge delay to set: the script reports SKIP, unless
@@ -46,7 +51,8 @@
 # there cannot pass as a skip.
 #
 # Fixture (deterministic, no PRNG): single-end reads sliced from the committed
-# phix.fa.
+# phix.fa, plus, for check 7, a larger FASTQ of distinct phix reads generated
+# with awk.
 #
 # Inputs (env vars):
 #   BWA_MEM3         — path to the bwa-mem3 binary under test
@@ -118,7 +124,7 @@ if [ "$n_reads" -lt 10 ]; then
     exit 1
 fi
 
-# --- Check 5: `index` does not reach the `mem` reporting path. ---
+# --- Check 1: `index` does not reach the aligners' reporting path. ---
 index_log="$PURGE_WORK_DIR/index.log"
 if ! "$BWA_MEM3" index "$ref" > "$index_log" 2>&1; then
     echo "FAIL: bwa-mem3 index exited nonzero" >&2
@@ -126,33 +132,41 @@ if ! "$BWA_MEM3" index "$ref" > "$index_log" 2>&1; then
     exit 1
 fi
 if grep -q 'mimalloc purge delay' "$index_log"; then
-    echo "FAIL: \`index\` reports a mimalloc purge delay; the default is meant for \`mem\` only" >&2
+    echo "FAIL: \`index\` reports a mimalloc purge delay; the default is meant for the aligners only" >&2
     cat "$index_log" >&2
     exit 1
 fi
 
-# run_mem NAME [VAR=VALUE ...] [-- MEM_ARG ...]
-# Run `mem` with the given environment assignments and extra `mem` arguments,
-# writing the SAM to NAME.sam and stderr to NAME.log. Exits on a nonzero status.
-# The `--` keeps the two lists apart: assignments go to `env`, arguments to `mem`.
-run_mem() {
-    local name="$1"
-    shift
-    local -a env_args=() mem_args=()
+# run_bwa SUBCOMMAND NAME FASTQ [VAR=VALUE ...] [-- ARG ...]
+# Run `bwa-mem3 SUBCOMMAND` on FASTQ with the given environment assignments and
+# extra arguments, writing the SAM to NAME.sam and stderr to NAME.log. Exits on a
+# nonzero status. The `--` keeps the two lists apart: assignments go to `env`,
+# arguments to the subcommand.
+run_bwa() {
+    local sub="$1" name="$2" reads="$3"
+    shift 3
+    local -a env_args=() sub_args=()
     while (($# > 0)) && [ "$1" != "--" ]; do
         env_args+=("$1")
         shift
     done
     if (($# > 0)); then
         shift
-        mem_args=("$@")
+        sub_args=("$@")
     fi
-    if ! env ${env_args[@]+"${env_args[@]}"} "$BWA_MEM3" mem ${mem_args[@]+"${mem_args[@]}"} "$ref" "$fq" \
+    if ! env ${env_args[@]+"${env_args[@]}"} "$BWA_MEM3" "$sub" ${sub_args[@]+"${sub_args[@]}"} "$ref" "$reads" \
         > "$PURGE_WORK_DIR/$name.sam" 2> "$PURGE_WORK_DIR/$name.log"; then
-        echo "FAIL: bwa-mem3 mem ($name) exited nonzero" >&2
+        echo "FAIL: bwa-mem3 $sub ($name) exited nonzero" >&2
         cat "$PURGE_WORK_DIR/$name.log" >&2
         exit 1
     fi
+}
+
+# run_mem NAME [VAR=VALUE ...] [-- MEM_ARG ...]: `mem` on the small fixture.
+run_mem() {
+    local name="$1"
+    shift
+    run_bwa mem "$name" "$fq" "$@"
 }
 
 # Assert that run $1 reported purge delay $2.
@@ -181,12 +195,12 @@ expect_warning() {
     fi
 }
 
-# --- Check 1: the default. ---
+# --- Check 2: mem's default. ---
 run_mem default
 expect_delay default -1
 expect_warning default no
 
-# --- Check 2: both environment names override it. ---
+# --- Check 3: both environment names override it. ---
 run_mem env_override MIMALLOC_PURGE_DELAY=250
 expect_delay env_override 250
 expect_warning env_override no
@@ -197,7 +211,7 @@ run_mem lowercase_override mimalloc_purge_delay=250
 expect_delay lowercase_override 250
 expect_warning lowercase_override no
 
-# --- Check 3: values mimalloc cannot parse are reported, not silently dropped. ---
+# --- Check 4: values mimalloc cannot parse are reported, not silently dropped. ---
 run_mem malformed MIMALLOC_PURGE_DELAY=1s
 expect_delay malformed -1
 expect_warning malformed yes
@@ -225,7 +239,7 @@ run_mem boolean_word MIMALLOC_PURGE_DELAY=off
 expect_delay boolean_word 0
 expect_warning boolean_word no
 
-# --- Check 4: the purge setting never changes the alignments. ---
+# --- Check 5: the purge setting never changes the alignments. ---
 # A small -K splits the fixture into several batches, so each arm frees the
 # per-batch buffers and allocates them again; one batch would never exercise
 # the reuse this default exists for.
@@ -318,4 +332,73 @@ for bad in -1 x 2x " 2" "+2"; do
 done
 echo "ok: SAM byte-identical with BWA3_BATCH_PURGE=1 and 2 over $n_batches batches; 0 and an explicit MIMALLOC_PURGE_DELAY (any case, or MIMALLOC_RESET_DELAY) turn it off; paired-end default purge '${pe_want:-off}' on this host; bad values are rejected"
 
-echo "PASS: mem defaults mimalloc purge delay to -1, env overrides it, unparseable values warn, and output is byte-identical with and without purging ($n_reads reads, phix)"
+# --- Check 7: aln has the same default, and its output never depends on it. ---
+# run_aln NAME FASTQ WANT_RECORDS [VAR=VALUE ...]: `aln` (single end, one SAM
+# record per read) with the given environment, checking the record count.
+run_aln() {
+    local name="$1" reads="$2" want="$3"
+    shift 3
+    run_bwa aln "$name" "$reads" "$@" -- -t 2
+    if [ "$(grep -vc '^@' "$PURGE_WORK_DIR/$name.sam")" -ne "$want" ]; then
+        echo "FAIL: aln ($name) emitted the wrong number of records for $want reads" >&2
+        exit 1
+    fi
+}
+run_aln aln_default "$fq" "$n_reads"
+expect_delay aln_default -1
+expect_warning aln_default no
+for env_name in MIMALLOC_PURGE_DELAY MIMALLOC_RESET_DELAY mimalloc_purge_delay; do
+    run_aln "aln_${env_name}_override" "$fq" "$n_reads" "$env_name=250"
+    expect_delay "aln_${env_name}_override" 250
+    expect_warning "aln_${env_name}_override" no
+    run_aln "aln_${env_name}_malformed" "$fq" "$n_reads" "$env_name=1s"
+    expect_delay "aln_${env_name}_malformed" -1
+    expect_warning "aln_${env_name}_malformed" yes
+done
+if ! "$BWA_MEM3" aln --help > "$PURGE_WORK_DIR/aln_help.log" 2>&1; then
+    echo "FAIL: aln --help exited nonzero" >&2
+    exit 1
+fi
+if grep -q 'mimalloc purge delay' "$PURGE_WORK_DIR/aln_help.log"; then
+    echo "FAIL: aln --help reached the allocator setup" >&2
+    exit 1
+fi
+# aln reads a fixed 0x40000 reads per batch, with no option to shrink it, so
+# reaching a second batch takes one more read than that. Every 100-mer of phix
+# with one substitution, its place and base stepped with the read number, keeps
+# the reads distinct, so aln's sharing of identical reads cannot shrink the
+# per-batch allocations this check is about.
+aln_batch_reads=$((0x40000 + 1))
+aln_fq="$PURGE_WORK_DIR/aln_batches.fq"
+awk -v seq="$seq" -v n="$aln_batch_reads" -v L="$L" -v q="$q" 'BEGIN {
+    m = length(seq) - L + 1
+    split("A C G T", b, " ")
+    for (i = 0; i < n; i++) {
+        off = i % m
+        k = int(i / m)
+        s = substr(seq, off + 1, L)
+        p = (k * 7) % L + 1
+        c = substr(s, p, 1)
+        j = (k % 3) + 1
+        for (x = 1; x <= 4 && j > 0; x++) if (b[x] != c && --j == 0) c = b[x]
+        printf "@aln%d\n%s%s%s\n+\n%s\n", i, substr(s, 1, p - 1), c, substr(s, p + 1), q
+    }
+}' > "$aln_fq"
+run_aln aln_batched_never "$aln_fq" "$aln_batch_reads"
+expect_delay aln_batched_never -1
+run_aln aln_batched_purge_now "$aln_fq" "$aln_batch_reads" MIMALLOC_PURGE_DELAY=0
+expect_delay aln_batched_purge_now 0
+aln_batches="$(grep -c '^\[M::aln\] [0-9]* sequences have been processed' "$PURGE_WORK_DIR/aln_batched_never.log" || true)"
+if [ "$aln_batches" -lt 2 ]; then
+    echo "FAIL: $aln_batch_reads reads gave $aln_batches aln batch(es); the identity check needs several" >&2
+    cat "$PURGE_WORK_DIR/aln_batched_never.log" >&2
+    exit 1
+fi
+if ! diff -q "$PURGE_WORK_DIR/aln_batched_never.sam" "$PURGE_WORK_DIR/aln_batched_purge_now.sam" > /dev/null; then
+    echo "FAIL: aln SAM differs between purge delay -1 and 0:" >&2
+    diff -u "$PURGE_WORK_DIR/aln_batched_never.sam" "$PURGE_WORK_DIR/aln_batched_purge_now.sam" | head -40 >&2 || true
+    exit 1
+fi
+echo "ok: aln defaults to -1, env overrides and warnings as mem, --help skips setup, SAM byte-identical between purge delay -1 and 0 over $aln_batches batches"
+
+echo "PASS: mem and aln default mimalloc purge delay to -1, env overrides it, unparseable values warn, and output is byte-identical with and without purging (mem: $n_reads reads over $n_batches batches; aln: $aln_batch_reads reads over $aln_batches batches; phix)"

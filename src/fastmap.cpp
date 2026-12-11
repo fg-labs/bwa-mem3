@@ -65,7 +65,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "rescue_env.h"    /* bwa3_env_int_strict: BWA3_BATCH_PURGE */
 /* Per-batch release of freed heap pages (aarch64 small-reference pooling).
  *
- * `mem` never purges by default (mem_set_mimalloc_defaults in main.cpp): the allocator keeps every
+ * `mem` never purges by default (set_mimalloc_purge_default in main.cpp): the allocator keeps every
  * page it has freed, so the next batch reuses them without page faults. Under the aarch64
  * small-reference pooling rule (mem_xbatch_arm_smallref) an align item is XBATCH_ARM_SMALLREF_EXT
  * blocks of 1024 reads, and the same live data spreads over more of mimalloc's arena: on chr21
