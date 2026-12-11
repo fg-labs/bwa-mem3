@@ -1637,6 +1637,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 		XBATCH_WORK_DIR="$$d" ./test/regression/xbatch_identity.sh; s=$$?; rm -rf "$$d"; exit $$s; }
 	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_gar_capacity.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_long_window.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_i16_saturation.sh
 	./test/regression/ndebug_gate_lint_selftest.sh
 	./test/regression/ndebug_gate_lint.sh
 	./test/regression/simd_aligned_load_lint_selftest.sh

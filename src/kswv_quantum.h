@@ -7,10 +7,11 @@
  *
  * It is its own header because more than the kernels depend on it: the exact
  * rescue-pruning filter (rescue_prune.h) bounds how far past its last hit an
- * alignment can extend by the pad columns, which score like matches, so its hull
- * must use at least the quantum the kernel pads to. It uses the 8-bit quantum on
- * jobs of both widths, which is never less than the 16-bit one. Both read it from
- * here. */
+ * alignment can extend by the pad columns, which it counts as matches (the
+ * kernels' pad columns add 0, as ksw_align2's profile padding does, so this only
+ * over-counts), so its hull must use at least the quantum the kernel pads to. It
+ * uses the 8-bit quantum on jobs of both widths, which is never less than the
+ * 16-bit one. Both read it from here. */
 #ifndef BWA_MEM3_KSWV_QUANTUM_H
 #define BWA_MEM3_KSWV_QUANTUM_H
 

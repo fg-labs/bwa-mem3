@@ -894,7 +894,8 @@ and both `--compat` targets). At `-O x,0` the scalar scores can now be higher th
 they match bwa's and bwa-mem2's on every tier but AVX-512BW, where bwa-mem2 v2.2.1 loses the same
 rescues or crashes. Only runs whose proper-pair range plus twice the read length
 passes 32768 (a range of about 32.5 kb for 2x150 reads, less for longer reads) have such windows;
-every window at ordinary insert sizes is unchanged. Reported on interleaved targeted sequencing
+this change leaves every window at ordinary insert sizes unchanged (the next section changes a few
+of them: jobs whose 16-bit score can pass 32767). Reported on interleaved targeted sequencing
 reads of the chr10 centromeric satellite (an RF proper-pair bound of 34 kb on hg19), where 0.18.0
 differed from bwa 0.7.17 on about a fifth of the pairs; after the fix the output there matches bwa
 0.7.17 (see the issue for the measurement). Pinned by `test/regression/rescue_long_window.sh`
@@ -947,7 +948,8 @@ fix applies under both `--compat` targets. The callers that can change:
 - the `--meth-mapq conversion-blind` reprice of a rescued mate;
 - `mem_seed_sw`, the short-seed screen, which at default `-W` runs only on reads longer than 724 bp;
 - mate rescue on a window kswv cannot hold, with or without `--meth` (`kswv_window_fits`
-  false: more than 65535 rows, or a mate of more than 32,752 bases), and on a window whose rows
+  false: more than 65535 rows, or a mate of more than 32,752 bases), on a job whose 16-bit
+  score can pass 32767 (`kswv_i16_score_fits` false), and on a window whose rows
   plus the mate's length pass 32768 that the long-window eligibility gate keeps scalar; at
   `-O x,0` every such window still runs `ksw_align2` over the whole window (see the section above).
 
@@ -962,6 +964,41 @@ exact Gotoh local alignment, at insertion opens of 0 and above; without the fix 
 pairs differ at `-A1 -B4 -O6,0 -E1,1` on the 8-bit kernel, and 30 of 150 on the 16-bit one.
 `test/regression/meth_rescue_batched_identical.sh` checks the scalar and batched `--meth` rescue
 agree end to end at `-O 6,0` on rescue mates carrying insertions; it fails without the fix.
+
+## Mate rescue wrapped a 16-bit score on a short window ([#890](https://github.com/fg-labs/bwa-mem3/issues/890)) {#mate-rescue-i16-saturation}
+
+The 16-bit batched mate-rescue kernels (`kswv`, every tier) add scores with wraparound, where bwa's
+scalar `ksw_align2` saturates at 32767. A rescue job's score can pass 32767 only when its mate is
+long enough at a large enough match score: `len2 * A > 32767`, which never happens at the default
+`-A 1` (the kernels hold mates of at most 32,752 bases) and needs a mate of 16,384 bases or more
+at `-A 2`, 10,923 at `-A 3` and 6,554 at `-A 5`. On such a job the kernel's diagonal term wrapped
+negative, so the cell fell back to its gap-state score and climbed again; the kernel then reported
+a different best score or end row (often a later row, at up to 32767), where `ksw_align2` reports
+32767 at the first row that reaches it, and the rescued mate got a different end, start, CIGAR and
+`XS`, or no rescue at all. The routing for windows whose rows plus the mate's length pass 32768
+already kept such jobs on `ksw_align2` (see the long-window rescue section above); a shorter window still went to
+the kernels. By inspection of its source (not measured), bwa-mem2 v2.2.1 has the same wraparound:
+its batched rescue, built only for AVX-512BW, adds the 16-bit substitution scores with a wrapping
+add.
+
+`mem_matesw_batch_pre` now runs `ksw_align2` over the whole window, as bwa does, on every job whose
+16-bit score can pass 32767 (`kswv_i16_score_fits`), whatever its window length; under
+`--rescue-kmer` that includes a narrowed short window, which then loses its narrowing. The bound is
+exact for the kernels: each query column adds at most the largest substitution score, the pad
+columns past the mate add 0, and the gap states never exceed the cell they open from, so a job
+within it cannot wrap and still runs on the kernels. Output changes only for such jobs, and there
+it matches bwa 0.7.19 (measured on a generated fixture at `-A 5`, see
+[equivalence](equivalence.md)); default scoring is byte-identical by construction, since at `-A 1`
+every mate the kernels hold is within the bound. At `-O x,0` such a job now gets the scalar scores corrected by
+[#886](https://github.com/fg-labs/bwa-mem3/pull/886): within that fix's unsigned-lane gap-cost
+bounds, stripe-crossing insertions are exact and can score above upstream bwa (see the scalar
+local SW section above). Pinned by
+`test/regression/rescue_i16_saturation.sh` (whole runs at `-A 10` with 4,000-base mates, where
+short windows must give the same output as a reference that runs every job on `ksw_align2`),
+`test/unit/test_kswv_i16_saturation.cpp` and `test/integration/test_kswv_i16_saturation.cpp`
+(every field of each job the routing batches against `ksw_align2`, at `-A 50`, `-A 5` and `-A 2`,
+symmetric and `--meth` freed-cell, and at `-A 7`, where an admitted job scores exactly 32767),
+which fail without the fix.
 
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 

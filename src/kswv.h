@@ -81,8 +81,8 @@ static inline bool kswv_window_fits(int64_t len1, int len2)
 /* Whether a window's last row plus its mate's length stays within INT16_MAX (len1 - 1 + len2 <=
  * INT16_MAX): the windows the kernels scored while they kept the row count, te and the score2 zone in
  * 16 bits, when every other window ran on ksw_align2. mem_matesw_batch_pre batches these
- * whenever kswv_window_fits holds, and a longer window only when the route cannot change its result
- * (kswv_matches_ksw_align2). */
+ * whenever kswv_window_fits and kswv_i16_score_fits hold, and a longer window only when the route
+ * cannot change its result (kswv_matches_ksw_align2; see kswv_rescue_admits). */
 static inline bool kswv_window_short(int64_t len1, int len2)
 {
     return len1 - 1 + len2 <= INT16_MAX;
@@ -97,14 +97,35 @@ static inline bool kswv_i16_gap_fits(int open, int extend)
         && (int64_t)open + 2 * (int64_t)extend <= -(int64_t)INT16_MIN;
 }
 
+/* Whether no 16-bit score of a rescue job on a len2-base mate can pass INT16_MAX, under a matrix whose
+ * largest entry is qmax: len2 * qmax <= INT16_MAX. The 16-bit kernels add with wraparound where
+ * ksw_align2's ksw_i16 saturates, so on a job whose score can pass 32767 the two can report a
+ * different score, te, qe and score2, on a window of any length. A cell's score is at most len2 *
+ * qmax: each real query column adds at most qmax, the pad columns from len2 to the 16-bit quantum
+ * add 0 (as ksw_i16's do), and the gap states never exceed the cell scores they come from. So at
+ * the default -A 1 this always holds within kswv_window_fits (len2 <= 32752); it fails from 16,384
+ * bases at -A 2, 10,923 at -A 3, 6,554 at -A 5. Every 8-bit job passes (matesw_use_u8 admits only
+ * len2 * qmax + shift <= 254). mem_matesw_batch_pre batches no job for which it fails. The routing
+ * is the only enforcement: the 16-bit batch wrappers assert kswv_window_fits but not this bound (the
+ * 8-bit ones do assert theirs, kswv_u8_saturation_guard), since the tests that witness the
+ * wraparound stage such jobs on purpose, so a new caller of the 16-bit kernels must apply it too. */
+static inline bool kswv_i16_score_fits(int len2, int qmax)
+{
+    return (int64_t)len2 * qmax <= INT16_MAX;
+}
+
 /* Whether kswv gives ksw_align2's result, field for field, on any window it can hold, for a len2-base
  * mate under a matrix whose largest entry is qmax and the supplied insertion/deletion gap costs:
  *   - o_ins > 0: at 0, ksw_align2's lazy-F loop can stop early and miss an insertion that crosses a
  *     stripe, which kswv scores (the condition rb_lazy_s2_ok tests, for the same reason; #867);
  *   - no 16-bit score can pass INT16_MAX: the 16-bit kernels add with wraparound where ksw_align2's
  *     ksw_i16 saturates, so once a score can reach 32767 the two report different ends and score2. A
- *     local score, the pad columns that score like matches included, is at most the quantum times
- *     qmax. (The 8-bit jobs are far below it.)
+ *     local score is at most len2 * qmax (kswv_i16_score_fits, which every batched window must
+ *     pass); this term bounds the padded quantum instead, which is stricter by up to 15 bases.
+ *     Inside kswv_rescue_admits it is redundant but for those 15 bases, so a long window whose
+ *     mate is that close to the bound runs ksw_align2 where kswv would give the same result. It is
+ *     kept so that this predicate holds on its own, as its tests and the long-window routing
+ *     (#810) were measured with it. (The 8-bit jobs are far below it.)
  *   - at the selected width (use8 is the final matesw_use_u8 decision), both open-plus-extend
  *     constants fit uint8_t, or both signed gap states stay in range (kswv_i16_gap_fits).
  *     Otherwise a byte constant truncates, or a negative word gap state wraps positive.
@@ -116,6 +137,21 @@ static inline bool kswv_matches_ksw_align2(int len2, int qmax, int o_ins, int e_
     return o_ins > 0 && (int64_t)kswv_query_quantum8(len2) * qmax <= INT16_MAX
         && (use8 ? (int64_t)o_ins + e_ins <= UINT8_MAX && (int64_t)o_del + e_del <= UINT8_MAX
                  : kswv_i16_gap_fits(o_ins, e_ins) && kswv_i16_gap_fits(o_del, e_del));
+}
+
+/* Whether mem_matesw_batch_pre may batch a rescue window of len1 rows for a len2-base mate under a
+ * matrix whose largest entry is qmax, the selected width and gap costs, and kmer_narrowed if --rescue-kmer
+ * narrowed the window: the kernels hold it (kswv_window_fits), no 16-bit score can wrap
+ * (kswv_i16_score_fits), and a window that is not kswv_window_short is also un-narrowed and on
+ * scoring where kswv gives ksw_align2's result (kswv_matches_ksw_align2). The caller adds the
+ * staging budget for a window of more than INT16_MAX rows; every window refused here runs
+ * ksw_align2. */
+static inline bool kswv_rescue_admits(int64_t len1, int len2, int qmax, int o_ins, int e_ins,
+                                      int o_del, int e_del, bool use8, bool kmer_narrowed)
+{
+    if (!kswv_window_fits(len1, len2) || !kswv_i16_score_fits(len2, qmax)) return false;
+    return kswv_window_short(len1, len2)
+        || (!kmer_narrowed && kswv_matches_ksw_align2(len2, qmax, o_ins, e_ins, o_del, e_del, use8));
 }
 
 #if MAINY
