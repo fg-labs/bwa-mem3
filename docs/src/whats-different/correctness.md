@@ -881,10 +881,10 @@ lane, as unsigned, which is exact up to `KSWV_MAX_LEN1` (65535) rows, and keep t
 explicit `-I`, or a very long mate) and a mate of more than 32,752 bases, which the kernels' 16-bit
 column count cannot hold once padded, run the scalar `ksw_align2` over the whole window, as bwa
 does. A window whose row count plus the mate's length is more than 32768 runs on the kernels only
-where that gives `ksw_align2`'s result whatever else is staged: at an insertion gap open above 0
-(at `-O x,0` every such window still keeps the scalar route; its scores are now exact
-since [#886](https://github.com/fg-labs/bwa-mem3/pull/886), but this eligibility gate is unchanged; removing it is
-[#896](https://github.com/fg-labs/bwa-mem3/issues/896)), with a mate short enough that no 16-bit score can
+where that gives `ksw_align2`'s result whatever else is staged: at any insertion gap open
+(at `-O x,0` such windows kept the scalar route until [#896](https://github.com/fg-labs/bwa-mem3/issues/896)
+removed that eligibility term, once [#886](https://github.com/fg-labs/bwa-mem3/pull/886) had made
+`ksw_align2` exact there; output is unchanged by it), with a mate short enough that no 16-bit score can
 saturate, with insertion and deletion costs that fit the selected byte or word gap representation
 (since [#895](#mate-rescue-gap-costs) a condition on every window), and not narrowed
 by `--rescue-kmer`; a window of more than 32767 rows also needs room in
@@ -905,7 +905,8 @@ differed from bwa 0.7.17 on about a fifth of the pairs; after the fix the output
 scoring, at `-O x,0` and under `--rescue-kmer`, which compare staging budgets byte for byte, and on
 32767-row windows whose best hit ends where the old zone wrapped, which assert `MAPQ` 60 and an
 `XS` below `AS`), `test/integration/test_kswv_long_window.cpp` (every kernel result field against
-`ksw_align2` on windows of up to 65535 rows) and `test/unit/test_kswv_score2_zone_limit.cpp` (the
+`ksw_align2` on windows of up to 65535 rows, at default scoring and at `-O x,0` on mates carrying
+insertions) and `test/unit/test_kswv_score2_zone_limit.cpp` (the
 same on windows near 32767 rows whose zone passes row 32767, and the routing predicates), which
 fail without the fix.
 
@@ -954,8 +955,8 @@ fix applies under both `--compat` targets. The callers that can change:
   score can pass 32767 (`kswv_i16_score_fits` false), on a job whose gap costs do not fit the
   selected byte or word width (`kswv_gap_costs_fit` false, see [#895](#mate-rescue-gap-costs)),
   and on a window whose rows plus the mate's length pass 32768 that the long-window eligibility
-  gate keeps scalar; at `-O x,0` every such window still runs `ksw_align2` over the whole window
-  (see the section above).
+  gate keeps scalar (see the section above; until [#896](https://github.com/fg-labs/bwa-mem3/issues/896)
+  that was every such window at `-O x,0`).
 
 Every other non-`--meth` mate rescue runs on kswv, so default paired-end and single-end output of
 short reads at ordinary insert sizes is unchanged at `-O x,0` as well (byte-identical on 1M HG00096 WGS pairs against hg38, PE and SE,

@@ -23,6 +23,7 @@
 #include "ksw.h"
 #include "ksw_runner.h"
 #include "kswr_cmp.h"
+#include "kswv_planted.h"  // draw
 #include "kswv_runner.h"
 #include "scoring.h"
 #include "seqpair.h"
@@ -56,10 +57,7 @@ int exact_sw(const std::vector<uint8_t> &q, const std::vector<uint8_t> &t, const
     return best;
 }
 
-// A draw in [lo, hi] from mt19937's raw output, which the standard fixes, so the pairs
-// (and the counts the cases report) are the same with every standard library; the
-// std:: distributions are implementation-defined.
-int draw(std::mt19937 &rng, int lo, int hi) { return lo + (int)(rng() % (uint32_t)(hi - lo + 1)); }
+using bwa_tests::draw;   // portable across standard libraries (kswv_planted.h)
 
 // A mate copied from a random stretch of the reference with edits every 8 to 40
 // bases: mostly runs of 1 to 12 extra query bases (insertions, so the best path

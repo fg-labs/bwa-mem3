@@ -67,11 +67,13 @@ TEST_CASE("kswv_i16_score_fits bounds the mate length by the largest match score
     CHECK(kswv_i16_score_fits(16370, 2));
     CHECK(kswv_rescue_admits(16000, 16370, 2, 6, 1, 6, 1, false, false));
     CHECK_FALSE(kswv_rescue_admits(40000, 16370, 2, 6, 1, 6, 1, false, false));
-    // The rest of the routing is unchanged: a short window is batched at -O x,0 and narrowed, a
-    // longer one only un-narrowed with an insertion gap open above 0, and the kernels' limits hold.
+    // The rest of the routing: a short window is batched narrowed, a longer one only un-narrowed, at
+    // any insertion gap open (0 included since fg-labs/bwa-mem3#896), and the kernels' limits hold.
     CHECK(kswv_rescue_admits(1000, 151, 1, 0, 1, 6, 1, true, true));
     CHECK(kswv_rescue_admits(40000, 151, 1, 6, 1, 6, 1, true, false));
-    CHECK_FALSE(kswv_rescue_admits(40000, 151, 1, 0, 1, 6, 1, true, false));
+    CHECK(kswv_rescue_admits(40000, 151, 1, 0, 1, 6, 1, true, false));
+    CHECK(kswv_rescue_admits(65535, 251, 1, 0, 1, 6, 1, false, false));
+    CHECK_FALSE(kswv_rescue_admits(40000, 151, 1, 0, 1, 6, 1, true, true));
     CHECK_FALSE(kswv_rescue_admits(40000, 151, 1, 6, 1, 6, 1, true, true));
     CHECK_FALSE(kswv_rescue_admits(KSWV_MAX_LEN1 + 1, 151, 1, 6, 1, 6, 1, true, false));
     CHECK_FALSE(kswv_rescue_admits(7, 32753, 1, 6, 1, 6, 1, false, false));

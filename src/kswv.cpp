@@ -924,7 +924,8 @@ static bool kswv_u8_signed_ok(bool fscan, int o_ins, int e_ins)
  * deletion open-plus-extend sums (o + e; the opens themselves may differ) to be
  * equal and to fit the lane (oe_max: 255 for u8, INT16_MAX for i16), and its
  * proof (point 1 at KSWV_NEON_U8_CELL_PAIR_FS) needs oe >= e for both gaps, so
- * every o and e must be non-negative (-O accepts a negative open). Anything
+ * every o and e must be non-negative (the -O parser rejects a negative open,
+ * so this guards other callers). Anything
  * else takes the original bodies; bwa's defaults and presets all qualify. */
 static inline bool fscan_scoring_ok(int o_del, int e_del, int o_ins, int e_ins, int oe_max)
 {

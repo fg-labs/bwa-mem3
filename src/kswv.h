@@ -125,10 +125,13 @@ static inline bool kswv_i16_score_fits(int len2, int qmax)
 }
 
 /* Whether kswv gives ksw_align2's result, field for field, on any window it can hold, for a len2-base
- * mate under a matrix whose largest entry is qmax and the supplied insertion/deletion gap costs:
- *   - o_ins > 0: at an insertion open of 0, ksw_align2's lazy-F loop used to stop early and miss a
- *     stripe-crossing insertion that kswv scores (#867). #886 made ksw_align2 exact at -O x,0 within
- *     its unsigned-lane gap-cost bounds; dropping this term is a separate, measured change (#896);
+ * mate under a matrix whose largest entry is qmax and the supplied insertion/deletion gap costs, at
+ * any insertion gap open, 0 included. ksw_align2's lazy-F loop used to stop early at -O x,0 and miss
+ * a stripe-crossing insertion that kswv scores (#867); #886 made it exact there within the gap costs
+ * the last term below admits, so long windows at -O x,0 are batched too (#896). Precondition: both
+ * gap opens are non-negative and both extends positive, which the -O and -E parsers enforce (-O
+ * rejects a negative open, -E an extend below 1, and the presets set neither); at a negative open
+ * kswv and ksw_align2 can differ, and nothing here checks for one. Given that, it holds when:
  *   - no 16-bit score can pass INT16_MAX: the 16-bit kernels add with wraparound where ksw_align2's
  *     ksw_i16 saturates, so once a score can reach 32767 the two report different ends and score2. A
  *     local score is at most len2 * qmax (kswv_i16_score_fits, which every batched window must
@@ -144,7 +147,7 @@ static inline bool kswv_i16_score_fits(int len2, int qmax)
 static inline bool kswv_matches_ksw_align2(int len2, int qmax, int o_ins, int e_ins, int o_del, int e_del,
                                           bool use8)
 {
-    return o_ins > 0 && (int64_t)kswv_query_quantum8(len2) * qmax <= INT16_MAX
+    return (int64_t)kswv_query_quantum8(len2) * qmax <= INT16_MAX
         && kswv_gap_costs_fit(o_ins, e_ins, o_del, e_del, use8);
 }
 
