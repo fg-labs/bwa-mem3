@@ -22,6 +22,14 @@
 // where ksw_align2's ksw_i16 saturates, so a mate whose score can pass INT16_MAX gets a different
 // result.
 //
+// The last three cases pin the selected-width gap-cost bound (kswv_gap_costs_fit): a byte
+// open-plus-extend constant must fit 255, and a word gap state must stay at or above INT16_MIN
+// (kswv_i16_gap_fits), or the kernels truncate or wrap where ksw_align2 does not. Two check it on
+// long windows, inside kswv_matches_ksw_align2; the third on short windows (kswv_window_short, rows
+// plus mate length within 32768), where kswv_rescue_admits applies it before the short-window
+// shortcut (fg-labs/bwa-mem3#895). Each admitted job must equal ksw_align2, a refused one runs it,
+// and raw kernel results at refused costs witness the divergence the routing avoids.
+//
 // An integration test: ksw_align2 scores every job, and windows of up to 65535 rows take about a
 // second over the configurations, past the unit-test budget.
 //
@@ -31,6 +39,7 @@
 #include <cstdint>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "doctest/doctest.h"
@@ -325,6 +334,112 @@ TEST_CASE("long-window rescue routing uses gap constants at the final selected w
     MESSAGE(std::string(bwa_tests::kswv_batch_tier_name()) << ": " << byte_batches << " byte batches, "
             << word_batches << " word batches, " << scalar_batches << " scalar batches, "
             << witnesses << " raw byte-constant witnesses");
+}
+
+TEST_CASE("short-window rescue admits only representable selected-width gap costs"
+          * doctest::test_suite("integration/kswv")
+          * doctest::skip(!bwa_tests::runtime_tier_has_batched_kswv())) {
+    struct Gaps { int od, ed, oi, ei; bool byte_safe, word_safe; };
+    const Gaps gaps[] = {
+        {6, 1, 6, 1, true, true},
+        {6, 249, 6, 1, true, true}, {6, 1, 6, 249, true, true},
+        {6, 249, 6, 249, true, true},
+        {6, 250, 6, 1, false, true}, {6, 1, 6, 250, false, true},
+        {6, 250, 6, 250, false, true},
+        {6, 16381, 6, 1, false, true}, {6, 1, 6, 16381, false, true},
+        {6, 16381, 6, 16381, false, true}, // o + 2e == 32768 fits
+        {7, 16381, 6, 1, false, false}, {6, 1, 7, 16381, false, false},
+        {7, 16381, 7, 16381, false, false},
+        {32766, 1, 6, 1, false, true}, {6, 1, 32766, 1, false, true},
+        {32767, 1, 6, 1, false, false}, {6, 1, 32767, 1, false, false},
+        {6, 20000, 6, 1, false, false}, {6, 1, 6, 20000, false, false}
+    };
+    // Counted from what the route returns, not from the table: a batch counts as admitted only if
+    // kswv_rescue_admits takes every job and the kernel matches ksw_align2 on each, as refused only
+    // if it refuses every job.
+    int legs = 0, admitted_batches = 0, refused_batches = 0, byte_witnesses = 0, word_witnesses = 0;
+    for (bool freed : {false, true}) {
+        if (freed && !bwa_tests::runtime_tier_has_freed_cell_kswv()) continue;
+        ++legs;
+        for (const auto config : {std::pair<int, int>{100, 1}, {100, 3}, {300, 1}}) {
+            const int len = config.first, match = config.second;
+            const auto mat = freed
+                ? bwa_tests::meth_scoring_matrix(MEM_METH_SCORING_GENOMIC, true, match, 4)
+                : bwa_tests::build_scoring_matrix(match, 4, 1);
+            const int qmax = matesw_u8_qmax(mat.data()), shift = matesw_u8_shift(mat.data());
+            const bool use8 = matesw_use_u8(len, qmax, shift);
+            REQUIRE(use8 == (len == 100 && match == 1));
+            const int xtra = KSW_XSUBO | KSW_XSTART | (use8 ? KSW_XBYTE : 0)
+                           | (bwa_tests::DEFAULT_MIN_SEED_LEN * match);
+            std::mt19937 rng(919);
+            const auto query = bwa_tests::random_query(rng, len);
+            std::vector<TestPair> pairs;
+            // 35 jobs, 34 with a hit: both phases have partial groups, and admitted AVX-512
+            // calls stay above the factory's small-call AVX2 cutoff (32 byte / 16 word jobs).
+            for (int k = 0; k < 35; ++k) {
+                pairs.push_back(bwa_tests::planted_pair(rng, query, 1000, {{600, k % 3}},
+                                                       "short job " + std::to_string(k)));
+                if (k % 4 == 0) pairs.back().ref.insert(pairs.back().ref.begin() + 550, 3, 0);
+                if (k % 4 == 1) pairs.back().qry.insert(pairs.back().qry.begin() + 50, 3, 1);
+                pairs.back().qry.resize(len);
+            }
+            pairs.back().qry.assign(len, 4); // no positive scalar score; wrapped gaps can invent one
+            REQUIRE(pairs.size() % 8 != 0);
+            REQUIRE((pairs.size() - 1) % 8 != 0);
+            for (const char *fscan : {"0", "1"}) {
+                bwa_tests::ScopedKswvRescueEnv env({{"BWA3_RESCUE_FSCAN", fscan}});
+                for (const auto &g : gaps) {
+                    CAPTURE(freed); CAPTURE(len); CAPTURE(match); CAPTURE(fscan);
+                    CAPTURE(g.od); CAPTURE(g.ed); CAPTURE(g.oi); CAPTURE(g.ei);
+                    const bool safe = use8 ? g.byte_safe : g.word_safe;
+                    const auto raw = bwa_tests::run_kswv_batch_runtime(pairs, mat, xtra, 1004, len + 16,
+                                                                        freed ? mat.data() : nullptr, !use8,
+                                                                        g.od, g.ed, g.oi, g.ei);
+                    REQUIRE(raw.size() == pairs.size());
+                    size_t n_admitted = 0, n_matched = 0;
+                    for (size_t i = 0; i < pairs.size(); ++i) {
+                        const auto &p = pairs[i];
+                        REQUIRE(kswv_window_short((int64_t)p.ref.size(), (int)p.qry.size()));
+                        const bool admitted = kswv_rescue_admits((int64_t)p.ref.size(), (int)p.qry.size(),
+                                                                qmax, g.oi, g.ei, g.od, g.ed, use8, false);
+                        CHECK(admitted == safe);
+                        if (admitted) ++n_admitted;
+                        const auto want = bwa_tests::run_scalar_ksw_gaps(p, mat, g.od, g.ed, g.oi, g.ei, xtra);
+                        if (i == pairs.size() - 1) REQUIRE(want.score == 0);
+                        else REQUIRE(want.score >= bwa_tests::DEFAULT_MIN_SEED_LEN * match);
+                        const bool same = bwa_tests::kswr_all_fields_eq(raw[i], want);
+                        if (!safe && !same) {
+                            if (use8) ++byte_witnesses; else ++word_witnesses;
+                        }
+                        // Assert the route independently; never replace a refused raw result with its oracle.
+                        if (admitted) {
+                            CHECK_MESSAGE(same, p.tag);
+                            if (same) ++n_matched;
+                        }
+                    }
+                    if (n_admitted == pairs.size() && n_matched == pairs.size()) ++admitted_batches;
+                    else if (n_admitted == 0) ++refused_batches;
+                }
+            }
+        }
+    }
+    // Per leg (symmetric, and freed-cell where the tier has it) and FScan setting: the byte
+    // configuration admits the 4 byte-safe rows and refuses 15; each of the two word configurations
+    // admits the 12 word-safe rows and refuses 7.
+    CHECK(legs == (bwa_tests::runtime_tier_has_freed_cell_kswv() ? 2 : 1));
+    CHECK(admitted_batches == legs * 2 * (4 + 2 * 12));
+    CHECK(refused_batches == legs * 2 * (15 + 2 * 7));
+    // Every tier's 16-bit kernels (NEON, AVX2, AVX-512BW, FScan or not) subtract gap costs with
+    // wrapping vsubq_s16 / _mm256_sub_epi16 / _mm512_sub_epi16 where ksw_i16 saturates, so the
+    // no-hit job's gap state wraps positive at the word-unsafe rows on each.
+    CHECK(word_witnesses > 0);
+    // The reassociated NEON byte cell drops E -> E; x86's unfused byte cell can still match
+    // ksw_u8 after a constant truncates (both truncate it the same way), so only NEON owns this
+    // witness, as in the long-window byte case above.
+    if (bwa_tests::kswv_batch_tier() == BWAMEM3_TIER_NEON) CHECK(byte_witnesses > 0);
+    MESSAGE(std::string(bwa_tests::kswv_batch_tier_name()) << ": " << admitted_batches
+            << " safe short batches, " << refused_batches << " refused short batches, "
+            << byte_witnesses << " raw byte witnesses, " << word_witnesses << " raw word witnesses");
 }
 
 #endif  // BWA_TESTS_HAVE_KSWV
