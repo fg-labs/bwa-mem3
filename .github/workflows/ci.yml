@@ -1775,6 +1775,14 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/rescue_i16_saturation.sh
 
+      # Every row, like the saturation check above: each kswv tier has its own
+      # 8- and 16-bit kernels, and the routing that keeps jobs whose gap costs do
+      # not fit the selected width off them is tier-independent. Seconds of work.
+      - name: mate rescue keeps jobs whose gap costs overflow the kernel width on ksw_align2
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/rescue_gap_costs.sh
+
       # Every row, like the pruning identity above: lazy score2 runs wherever
       # pass-0 banding does (the script runs an AVX-512BW runner at the avx2
       # tier, whose cost gate bands), and only the ARM64 rows band a --meth

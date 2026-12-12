@@ -883,8 +883,10 @@ column count cannot hold once padded, run the scalar `ksw_align2` over the whole
 does. A window whose row count plus the mate's length is more than 32768 runs on the kernels only
 where that gives `ksw_align2`'s result whatever else is staged: at an insertion gap open above 0
 (at `-O x,0` every such window still keeps the scalar route; its scores are now exact
-since [#886](https://github.com/fg-labs/bwa-mem3/pull/886), but this eligibility gate is unchanged), with a mate short enough that no 16-bit score can
-saturate, with insertion and deletion costs that fit the selected byte or word gap representation, and not narrowed
+since [#886](https://github.com/fg-labs/bwa-mem3/pull/886), but this eligibility gate is unchanged; removing it is
+[#896](https://github.com/fg-labs/bwa-mem3/issues/896)), with a mate short enough that no 16-bit score can
+saturate, with insertion and deletion costs that fit the selected byte or word gap representation
+(since [#895](#mate-rescue-gap-costs) a condition on every window), and not narrowed
 by `--rescue-kmer`; a window of more than 32767 rows also needs room in
 the current rescue round's staging budget (`BWA3_RESCUE_LONG_STAGE_MB`, see the knob table in
 [performance](performance.md)). Every other such window runs `ksw_align2` over the whole window, as
@@ -949,9 +951,11 @@ fix applies under both `--compat` targets. The callers that can change:
 - `mem_seed_sw`, the short-seed screen, which at default `-W` runs only on reads longer than 724 bp;
 - mate rescue on a window kswv cannot hold, with or without `--meth` (`kswv_window_fits`
   false: more than 65535 rows, or a mate of more than 32,752 bases), on a job whose 16-bit
-  score can pass 32767 (`kswv_i16_score_fits` false), and on a window whose rows
-  plus the mate's length pass 32768 that the long-window eligibility gate keeps scalar; at
-  `-O x,0` every such window still runs `ksw_align2` over the whole window (see the section above).
+  score can pass 32767 (`kswv_i16_score_fits` false), on a job whose gap costs do not fit the
+  selected byte or word width (`kswv_gap_costs_fit` false, see [#895](#mate-rescue-gap-costs)),
+  and on a window whose rows plus the mate's length pass 32768 that the long-window eligibility
+  gate keeps scalar; at `-O x,0` every such window still runs `ksw_align2` over the whole window
+  (see the section above).
 
 Every other non-`--meth` mate rescue runs on kswv, so default paired-end and single-end output of
 short reads at ordinary insert sizes is unchanged at `-O x,0` as well (byte-identical on 1M HG00096 WGS pairs against hg38, PE and SE,
@@ -986,7 +990,8 @@ add.
 `--rescue-kmer` that includes a narrowed short window, which then loses its narrowing. The bound is
 exact for the kernels: each query column adds at most the largest substitution score, the pad
 columns past the mate add 0, and the gap states never exceed the cell they open from, so a job
-within it cannot wrap and still runs on the kernels. Output changes only for such jobs, and there
+within it cannot wrap and still runs on the kernels (when its gap costs also fit the selected
+width; see [#895](#mate-rescue-gap-costs)). Output changes only for such jobs, and there
 it matches bwa 0.7.19 (measured on a generated fixture at `-A 5`, see
 [equivalence](equivalence.md)); default scoring is byte-identical by construction, since at `-A 1`
 every mate the kernels hold is within the bound. At `-O x,0` such a job now gets the scalar scores corrected by
@@ -999,6 +1004,41 @@ short windows must give the same output as a reference that runs every job on `k
 (every field of each job the routing batches against `ksw_align2`, at `-A 50`, `-A 5` and `-A 2`,
 symmetric and `--meth` freed-cell, and at `-A 7`, where an admitted job scores exactly 32767),
 which fail without the fix.
+
+## Mate rescue accepted unsafe gap costs on short windows ([#895](https://github.com/fg-labs/bwa-mem3/issues/895), [#897](https://github.com/fg-labs/bwa-mem3/pull/897)) {#mate-rescue-gap-costs}
+
+The batched mate-rescue kernels (`kswv`) hold gap costs at the width `matesw_use_u8` selects for
+the job. The 8-bit kernels keep each open-plus-extend constant in a byte, so a sum above 255
+truncates (`-O 6 -E 250` gives 0, a free gap open). The 16-bit kernels subtract gap costs with
+wraparound; a gap state opens at no less than `-(open + extend)` and its next extension reaches
+`-(open + 2 * extend)`, so each gap needs `open + extend <= 32767` and
+`open + 2 * extend <= 32768` (`-32768` itself is representable), or a negative state wraps
+positive and invents a score. `mem_matesw_batch_pre` checked these bounds only on windows whose
+rows plus the mate's length pass 32768; a shorter window, every window at ordinary insert sizes,
+went to the kernels at any cost.
+
+`kswv_rescue_admits` now checks them (`kswv_gap_costs_fit`, summed in 64 bits) on a window of any
+length, before the short-window shortcut, at the final width, including a short mate whose score
+or bias selects the 16-bit path. A job that fails runs `ksw_align2` over the full window, as bwa
+does, also under both `--compat` targets and `--meth`, and without its `--rescue-kmer`
+narrowing. This gives the scalar result, which is not an exact affine-gap score where
+`ksw_align2`'s own unsigned gap constants overflow (an 8-bit sum above 255, a 16-bit one above
+65535).
+
+Output can change only at those costs, never at the defaults: through the rescued mate's position,
+CIGAR, `AS`/`XS`, pairing and `MAPQ`. Runs whose gap costs fit the selected width keep their
+routing and output by construction. The row and query capacity, score-saturation, long-window
+zero-insertion-open, narrowing and staging-budget restrictions are unchanged. Pinned by
+`test/regression/rescue_gap_costs.sh` (whole runs on short windows at `-O 6 -E 20000` and
+`-O 6,6 -E 1,20000`, against a reference that runs every job on `ksw_align2`, and under `--meth`
+at `-O 6 -E 250` and `-O 6,6 -E 1,250`, against the scalar `--meth` rescue on the same windows,
+each with and without `--rescue-kmer`; before the fix every comparison failed on Apple M1 Max
+(NEON), clang 21, with 12 or 13 of the 24 read 2 records differing in each),
+`short-window rescue admits only representable selected-width gap costs` in
+`test/integration/test_kswv_long_window.cpp` (every result field of each admitted job against
+`ksw_align2`, both widths, FScan on and off, partial lane groups and the `--meth` freed-cell
+matrices where the tier has them) and the unit boundary gate
+`kswv_rescue_admits checks selected-width gap bounds on short and long windows`.
 
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
@@ -1056,6 +1096,7 @@ shipped, because parity with that release is its contract (see
 | Suffix-array sentinel offset in the prefetch lookup | [#469](https://github.com/fg-labs/bwa-mem3/pull/469) | — | fork-only; `--compat=bwa-mem2` reproduces bwa-mem2 |
 | A read base `-` is scored as `N` | [#639](https://github.com/fg-labs/bwa-mem3/pull/639) | — | fork-only, also under `--compat` (reads containing `-` only; upstream scores it by an out-of-row matrix read and prints a NUL in SEQ; input with no `-` byte-identical by construction; other pairs in a batch with `-` reads can change only through the insert-size estimate) |
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
+| Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 
 ---

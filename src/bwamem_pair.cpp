@@ -3800,21 +3800,23 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
             /* Route the window (kswv_rescue_admits). kswv_window_fits is what the kernels can hold, and
              * kswv_i16_score_fits keeps off them, on a window of any length, a mate whose 16-bit score
              * can pass INT16_MAX (len2 * qmax > INT16_MAX, never at -A 1): the 16-bit kernels wrap where
-             * ksw_align2 saturates, so such a job could get another score, end or score2. Within that, a
-             * window whose best row plus score2 zone stays within 16 bits (kswv_window_short) is batched,
-             * as it always was. A longer one is batched only where the route cannot change its result
-             * and depends on nothing but the window and the run's options: kswv must give ksw_align2's
-             * result at this mate length and scoring (kswv_matches_ksw_align2: an insertion gap open
-             * above 0, the saturation bound on the mate's padded length, and gap costs/states that fit
-             * the selected width),
-             * and the window must not be --rescue-kmer narrowed (the scalar route scores the full
-             * window, so a narrowed window would get a different answer on each route). A window of
-             * more than INT16_MAX rows is also batched only while the current round's staging buffer
-             * holds less than rescue_long_stage_max(), counting this window. Anything else runs
-             * ksw_align2 over the full window in mem_matesw_batch_post (gar -1), as bwa does, with no
-             * pruning, banding or narrowing: what every such window got while the kernels took 16-bit
-             * row counts. Decided before pruning, so no banding plan or reuse is recorded for a job
-             * that is not enqueued. */
+             * ksw_align2 saturates, so such a job could get another score, end or score2. Likewise, on
+             * a window of any length, kswv_gap_costs_fit keeps off them gap costs that do not fit the
+             * selected width (use8): a byte constant would truncate, or a word gap state wrap. Within
+             * those bounds, a window whose best row plus score2 zone stays within 16 bits
+             * (kswv_window_short) is batched. A longer one is batched only where the route cannot
+             * change its result and depends on nothing but the window and the run's options: kswv must
+             * give ksw_align2's result at this mate length and scoring (kswv_matches_ksw_align2: an
+             * insertion gap open above 0, kept from before #886 made ksw_align2 exact at -O x,0, its
+             * removal tracked as #896; the saturation bound on the mate's padded length; and gap costs
+             * that fit the selected width), and the window must not be --rescue-kmer narrowed (the
+             * scalar route scores the full window, so a narrowed window would get a different answer
+             * on each route). A window of more than INT16_MAX rows is also batched only while the
+             * current round's staging buffer holds less than rescue_long_stage_max(), counting this
+             * window. Anything else runs ksw_align2 over the full window in mem_matesw_batch_post
+             * (gar -1), as bwa does, with no pruning, banding or narrowing: what every such window got
+             * while the kernels took 16-bit row counts. Decided before pruning, so no banding plan or
+             * reuse is recorded for a job that is not enqueued. */
             {
                 const int64_t len1 = re - rb;
                 const bool batch = kswv_rescue_admits(len1, l_ms, u8_qmax,
@@ -4138,9 +4140,10 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
      * refuses (kswv_rescue_admits false, or a window of more than 32767 rows
      * past the staging budget): a window of more than 65535 rows, a mate that
      * pads past 32767 columns, a mate whose 16-bit score can pass 32767
-     * (kswv_i16_score_fits) on a window of any length, and a window whose rows
-     * plus the mate's length pass 32768 where kswv need not give ksw_align2's
-     * result. It scores each over the full window, as bwa does. */
+     * (kswv_i16_score_fits) or gap costs that do not fit the selected width
+     * (kswv_gap_costs_fit), each on a window of any length, and a window whose
+     * rows plus the mate's length pass 32768 where kswv need not give
+     * ksw_align2's result. It scores each over the full window, as bwa does. */
     const int8_t *sw_mat = mat ? mat : opt->mat;
     #if MATE_SORT    
     extern int mem_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
