@@ -19,6 +19,7 @@
 // it refuses some jobs, and ksw_align2 saturates on each. test/integration/test_kswv_i16_saturation.cpp
 // does the same at -A 2, -A 5 and -A 7 (a score of exactly 32767).
 
+#include <climits>
 #include <cstdint>
 #include <vector>
 
@@ -76,17 +77,28 @@ TEST_CASE("kswv_i16_score_fits bounds the mate length by the largest match score
     CHECK_FALSE(kswv_rescue_admits(7, 32753, 1, 6, 1, 6, 1, false, false));
 }
 
-TEST_CASE("kswv_rescue_admits forwards selected-width gap bounds only for long windows"
+TEST_CASE("kswv_rescue_admits checks selected-width gap bounds on short and long windows"
           * doctest::test_suite("unit/kswv")) {
-    CHECK(kswv_rescue_admits(40000, 100, 1, 6, 249, 6, 249, true, false));
-    CHECK_FALSE(kswv_rescue_admits(40000, 100, 1, 6, 250, 6, 1, true, false));
-    CHECK_FALSE(kswv_rescue_admits(40000, 100, 1, 6, 1, 6, 250, true, false));
-    CHECK(kswv_rescue_admits(40000, 300, 1, 6, 16381, 6, 16381, false, false));
-    CHECK_FALSE(kswv_rescue_admits(40000, 300, 1, 7, 16381, 6, 1, false, false));
-    CHECK_FALSE(kswv_rescue_admits(40000, 300, 1, 6, 1, 7, 16381, false, false));
-    // This restack must not silently fix preexisting short-window gap-cost behavior.
-    CHECK(kswv_rescue_admits(1000, 100, 1, 6, 250, 6, 250, true, false));
-    CHECK(kswv_rescue_admits(1000, 300, 1, 6, 20000, 6, 20000, false, false));
+    for (int rows : {1000, 40000}) {
+        CAPTURE(rows);
+        CHECK(kswv_rescue_admits(rows, 100, 1, 6, 249, 6, 249, true, false));
+        CHECK_FALSE(kswv_rescue_admits(rows, 100, 1, 6, 250, 6, 1, true, false));
+        CHECK_FALSE(kswv_rescue_admits(rows, 100, 1, 6, 1, 6, 250, true, false));
+        CHECK_FALSE(kswv_rescue_admits(rows, 100, 1, INT_MAX, INT_MAX, 6, 1, true, false));
+        CHECK_FALSE(kswv_rescue_admits(rows, 100, 1, 6, 1, INT_MAX, INT_MAX, true, false));
+        CHECK(kswv_rescue_admits(rows, 300, 1, 6, 16381, 6, 16381, false, false));
+        CHECK_FALSE(kswv_rescue_admits(rows, 300, 1, 7, 16381, 6, 1, false, false));
+        CHECK_FALSE(kswv_rescue_admits(rows, 300, 1, 6, 1, 7, 16381, false, false));
+        CHECK(kswv_rescue_admits(rows, 300, 1, 32766, 1, 32766, 1, false, false));
+        CHECK_FALSE(kswv_rescue_admits(rows, 300, 1, 32767, 1, 6, 1, false, false));
+        CHECK_FALSE(kswv_rescue_admits(rows, 300, 1, 6, 1, 32767, 1, false, false));
+        CHECK_FALSE(kswv_rescue_admits(rows, 300, 1, INT_MAX, INT_MAX, 6, 1, false, false));
+        CHECK_FALSE(kswv_rescue_admits(rows, 300, 1, 6, 1, INT_MAX, INT_MAX, false, false));
+    }
+    // A short narrowed window retains its shortcut only when the final width's costs fit.
+    CHECK(kswv_rescue_admits(1000, 100, 3, 6, 250, 6, 250, false, true));
+    CHECK_FALSE(kswv_rescue_admits(1000, 100, 1, 6, 250, 6, 250, true, true));
+    CHECK_FALSE(kswv_rescue_admits(1000, 300, 1, 6, 20000, 6, 20000, false, true));
 }
 
 #if BWA_TESTS_HAVE_KSWV

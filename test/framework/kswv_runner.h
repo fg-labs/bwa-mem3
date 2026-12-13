@@ -71,7 +71,7 @@ std::vector<kswr_t> run_kswv_batch_gaps(const std::vector<TestPair> &pairs,
                                         int xtra_flags = 0,
                                         bool use16     = false);
 
-// As run_kswv_batch_gaps with the default gaps, but built through make_kswv:
+// As run_kswv_batch_gaps, but built through make_kswv:
 // the kernel is whichever one make_kswv picks for the runtime tier, with no raise
 // to avx2 (callers gate on the tier), and a non-null mat25 selects the mat-aware
 // (--meth freed-cell) kernel. maxRefLen / maxQerLen are the kswv capacities;
@@ -83,7 +83,11 @@ std::vector<kswr_t> run_kswv_batch_runtime(const std::vector<TestPair> &pairs,
                                            int xtra_flags,
                                            int32_t maxRefLen, int32_t maxQerLen,
                                            const int8_t *mat25 = nullptr,
-                                           bool use16 = false);
+                                           bool use16 = false,
+                                           int o_del = DEFAULT_GAP_OPEN,
+                                           int e_del = DEFAULT_GAP_EXTEND,
+                                           int o_ins = DEFAULT_GAP_OPEN,
+                                           int e_ins = DEFAULT_GAP_EXTEND);
 
 } // namespace bwa_tests
 

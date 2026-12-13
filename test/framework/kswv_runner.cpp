@@ -184,10 +184,10 @@ std::vector<kswr_t> run_kswv_batch_runtime(const std::vector<TestPair> &pairs,
                                            const ScoringMatrix &mat,
                                            int xtra_flags,
                                            int32_t maxRefLen, int32_t maxQerLen,
-                                           const int8_t *mat25, bool use16) {
+                                           const int8_t *mat25, bool use16,
+                                           int o_del, int e_del, int o_ins, int e_ins) {
     BatchBuffers bb(pairs, xtra_flags);
-    std::unique_ptr<Ikswv> pwsw = make_kswv(DEFAULT_GAP_OPEN, DEFAULT_GAP_EXTEND,
-                                            DEFAULT_GAP_OPEN, DEFAULT_GAP_EXTEND,
+    std::unique_ptr<Ikswv> pwsw = make_kswv(o_del, e_del, o_ins, e_ins,
                                             mat[0], mat[1], 1, maxRefLen, maxQerLen, mat25);
     if (pwsw->needsScalar()) return {};
     auto scores = [&](int n, int phase) {
