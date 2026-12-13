@@ -2,6 +2,7 @@
 #include "mpi_mem_util.h"
 
 #include <cctype>
+#include <cinttypes>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -133,10 +134,37 @@ int mpi_knob_value(const char *value, long long lo, long long hi, long long dflt
     return 0;
 }
 
-std::string mpi_dir_of(const std::string &path)
+int mpi_knob_choice(const char *value, const char *const *choices, int n, int *out)
 {
-    const size_t slash = path.rfind('/');
-    return slash == std::string::npos ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+    *out = 0;
+    if (value == NULL || *value == '\0') return 0;
+    for (int k = 0; k < n; ++k) {
+        if (strcmp(value, choices[k]) == 0) {
+            *out = k;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+std::string mpi_open_direct(const char *fn, uint64_t size, int *fd)
+{
+    /* O_NONBLOCK: the path may be a FIFO here, whose open would wait for a
+     * writer (it is rejected below as not a regular file). */
+    *fd = open(fn, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    if (*fd < 0 || fstat(*fd, &st) != 0) return strerror(errno);
+    if (!S_ISREG(st.st_mode)) return "not a regular file here";
+    if ((uint64_t)st.st_size != size) {
+        char b[96];
+        snprintf(b, sizeof(b), "%" PRIu64 " bytes here, %" PRIu64 " on rank 0", (uint64_t)st.st_size, size);
+        return b;
+    }
+    /* Read as rank 0 reads, through a blocking descriptor. */
+    const int fl = fcntl(*fd, F_GETFL);
+    if (fl < 0 || fcntl(*fd, F_SETFL, fl & ~O_NONBLOCK) != 0)
+        return std::string("cannot make its descriptor blocking: ") + strerror(errno);
+    return "";
 }
 
 int (*mpi_fsync_fn)(int fd) = fsync;
@@ -163,36 +191,8 @@ int mpi_redirect_stderr(int fd, int *saved)
     return 0;
 }
 
-int mpi_tmp_remove(char *path)
-{
-    if (path[0] == '\0') return 0;
-    const int saved = errno;
-    int err = 0;
-    if (unlink(path) != 0 && errno != ENOENT) err = errno;
-    else path[0] = '\0';
-    errno = saved;
-    return err;
-}
-
 void (*mpi_retry_hook)(void *ctx) = NULL;
 void *mpi_retry_hook_ctx = NULL;
-
-bool mpi_tmp_name(const std::string &out, long pid, long name_max, size_t path_max, std::string *tmp)
-{
-    const std::string t = out + ".mpi-tmp." + std::to_string(pid);
-    const size_t slash = t.rfind('/');
-    const size_t base = slash == std::string::npos ? t.size() : t.size() - slash - 1;
-    if (name_max > 0 && base > (size_t)name_max) return false;
-    if (t.size() >= path_max) return false;
-    *tmp = t;
-    return true;
-}
-
-bool mpi_output_tmp_name(const std::string &out, long pid, long name_max, size_t path_max, std::string *tmp)
-{
-    return mpi_tmp_name(out, pid, name_max, path_max, tmp) ||
-           mpi_tmp_name(mpi_dir_of(out) + "/bwa-mem3", pid, name_max, path_max, tmp);
-}
 
 namespace {
 
@@ -311,6 +311,19 @@ int mpi_output_cookie_write(int fd, const mpi_output_cookie_t &cookie)
 {
     const int err = pwrite_all_status(fd, cookie.bytes, sizeof(cookie.bytes), 0);
     return err < 0 ? EIO : err;
+}
+
+int (*mpi_close_fn)(int fd) = close;
+
+mpi_output_close_t mpi_output_close(int fd, bool flush, bool peer)
+{
+    mpi_output_close_t result;
+    if (fd >= 0) {
+        if (flush) result.flush_error = mpi_out_fsync(fd);
+        if (mpi_close_fn(fd) != 0) result.close_error = errno;
+    }
+    if (peer && result.ok()) mpi_tmp_disarm();
+    return result;
 }
 
 int mpi_output_cookie_await(int fd, const char *path, const mpi_output_cookie_t &cookie, double wait_s,

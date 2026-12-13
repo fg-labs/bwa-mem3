@@ -155,9 +155,53 @@ line.
 
 Every input `bwa-mem3 mem` reads works: plain, gzip and BGZF FASTQ or FASTA,
 standard input (`-`, which the launcher gives to rank 0) and `<cmd`. Rank 0
-reads the input once, finds the batch borders with the same parser the aligner
-uses, and sends each batch's text to the rank that aligns it. A `<cmd` input
-whose command fails (`ERROR: input command ... exited with status ...`) stops
+scans the input once to find the batch borders, with the same parser the
+aligner uses. How a rank then gets a batch's reads depends on the input:
+
+- **An uncompressed file** (a regular file, named by a path): every rank opens
+  the file itself, and rank 0 tells it only where the batch is and the
+  checksum (CRC-32) of those bytes in rank 0's file; the rank reads them from
+  its file and checks them. The file must be on a file system every node
+  sees, at the same path (a relative path is taken from each rank's working
+  directory), and it must not change during the run. Rank 0 reads each such
+  file twice: once to scan it, and again, usually from its page cache, for
+  the checksums (on a thread of its own, so the scan does not wait for
+  them) and for the batches it aligns itself.
+- **Anything else** (gzip, BGZF, standard input, `<cmd`, a URL): rank 0 sends
+  each batch's text to the rank that aligns it.
+
+At the start rank 0 says which it chose for each input, and why it sends one:
+
+```text
+[M::mpi] input 1 (r1.fq): read directly by every rank
+[M::mpi] input 2 (r2.fq.gz): fed by rank 0 (compressed)
+```
+
+When a rank cannot open an uncompressed input, or finds it of another size
+than rank 0 does, the run stops before opening the output or writing its
+header (and ends any `<cmd` input rank 0 has started), naming the inputs the
+rank cannot read:
+
+```text
+ERROR: rank 2 cannot read its batches of the input itself: input 1 (`r1.fq'): No such file or directory; set BWA_MEM3_MPI_INPUT=fed to have rank 0 send them
+```
+
+A rank whose copy has the same size but other content (a stale copy, another
+sample) stops the run at the first batch whose checksum differs, before that
+batch is written. The one exception is the input's last batch of read 2, when
+the reader stops before the end of its range (read 1 ended first): the rest of
+that range is then checked when the rank's pipeline ends. A mismatch there
+still fails the run: a temporary `-o` file is discarded, leaving the
+destination unchanged, but a stream may already contain that batch's records:
+
+```text
+[rank 1] ERROR: read_source: the bytes of file segment 1 (124400 bytes at offset 0) are not the ones it was made from (CRC-32 1f2e3d4c, expected 5a6b7c8d): the file differs from the one the batch was found in
+```
+
+`BWA_MEM3_MPI_INPUT=fed` makes rank 0 send the text of every input, for nodes
+that do not share the file. The output is the same either way.
+
+A `<cmd` input whose command fails (`ERROR: input command ... exited with status ...`) stops
 the run. A temporary `-o` file is discarded, leaving the destination unchanged;
 a stream may already contain partial output. A single process writes what it
 read and then exits with status 1.
@@ -194,21 +238,37 @@ records of every input. It can bound how fast the ranks together align, so rank
 ## Output
 
 - **`-o` a regular file (or a new one):** every rank writes its batches into a
-  temporary file next to it, `<out>.mpi-tmp.<pid>`, and rank 0 renames it to
-  `<out>` once every rank has closed its part without an error. If that name
-  exceeds the file system's limits, the same directory's shorter
-  `bwa-mem3.mpi-tmp.<pid>` is used instead; a preexisting temporary name is
-  refused, never overwritten. A run that fails before the rename leaves
-  `<out>` as it was. A rank can still fail after rank 0 has renamed the
-  finished file into place and before the job ends, so a run that exits with
-  an error may leave the new, complete `<out>`; `<out>` is never partial. The
-  temporary file is readable and writable by its owner only until the rename,
-  which then gives `<out>` the mode a single process leaves: an existing
-  `<out>`'s own mode, or for a new one the default (`umask`). An existing
-  `<out>` is still replaced, not rewritten in place: the new file belongs to
-  the user who ran the job, keeps the old one's group when that user is in
-  it, and does not keep the old one's ACLs; other hard links to the old one
-  keep the old contents. Each rank writes only whole
+  temporary file next to it, `<out>.mpi-tmp.<pid>.<nonce>`, and rank 0 renames
+  it to `<out>` once every rank has closed its part without an error. Rank 0
+  generates a fresh, unpredictable 256-bit nonce for each run and shares the
+  chosen name with every rank. If that name exceeds the file system's limits,
+  the same directory's shorter `bwa-mem3.mpi-tmp.<pid>.<nonce>` is used instead,
+  keeping the nonce; a preexisting temporary name is refused with exclusive
+  creation, never overwritten. A run that fails before the rename leaves
+  `<out>` as it was. A rank that fails removes the temporary file before
+  ending the job: rank 0, or any rank that shares the file and has not yet
+  closed its part of it without an error (a rank whose own flush or close
+  fails still does), so the file goes even under a launcher that ends rank 0
+  with `SIGKILL` (MPICH's Hydra does). Cleanup retains a descriptor to prevent
+  inode reuse and checks the pathname's device and inode before unlinking it;
+  a replacement already present at that check is left alone. The random nonce
+  makes name reuse by cooperating jobs negligibly likely, even when their
+  rank-0 PIDs agree across hosts. The check and unlink are not atomic: this
+  does not protect against arbitrary external renames or replacements between
+  them. Signal and exit cleanup generates no names or entropy, allocates no
+  memory, takes no locks, and performs no waits. When rank 0 writes the whole output (below), only
+  rank 0 removes it; then, and when the launcher or a scheduler kills the job
+  outright with no rank failing first, the temporary file can be left. A rank
+  can still fail after rank 0 has renamed the finished file into place and
+  before the job ends, so a run that exits with an error may leave the new,
+  complete `<out>`; `<out>` is never partial. The temporary file is readable
+  and writable by its owner only until the rename, which then gives `<out>`
+  the mode a single process leaves: an existing `<out>`'s own mode, or for a
+  new one the default (`umask`). An existing `<out>` is still replaced, not
+  rewritten in place: the new file belongs to the user who ran the job, keeps
+  the old one's group when that user is in it, and does not keep the old
+  one's ACLs; other hard links to the old one keep the old contents. Each rank
+  writes only whole
   aligned 1 MiB blocks of its batches; the partial block at each end of a batch
   goes to rank 0, which writes it, so no block of the file is written by two
   nodes. Each peer must open rank 0's actual file as a regular file (not a
@@ -224,7 +284,7 @@ records of every input. It can bound how fast the ranks together align, so rank
   name and followed by the same rename; the output is the same either way:
 
   ```text
-  [W::mpi] 1 of 4 ranks could not verify the shared output file out.sam.mpi-tmp.4242 (rank 3: cannot open it: No such file or directory); rank 0 writes the whole output
+  [W::mpi] 1 of 4 ranks could not verify the shared output file out.sam.mpi-tmp.4242.<nonce> (rank 3: cannot open it: No such file or directory); rank 0 writes the whole output
   ```
 
   The reason is `not a regular file`, `the path is a symbolic link`, `a
@@ -238,7 +298,7 @@ records of every input. It can bound how fast the ranks together align, so rank
   whole output:
 
   ```text
-  [W::mpi] cannot write the output identity marker to out.sam.mpi-tmp.4242: <error>; rank 0 writes the whole output
+  [W::mpi] cannot write the output identity marker to out.sam.mpi-tmp.4242.<nonce>: <error>; rank 0 writes the whole output
   ```
 
 - **Anything else** (standard output, a FIFO, a device, a symbolic link, or an
@@ -262,7 +322,7 @@ At the start (at the default `-v 3`) rank 0 says how the output is written and
 which settings are in force:
 
 ```text
-[M::mpi] 4 ranks; every rank writes its batches to out.sam.mpi-tmp.4242, renamed to out.sam at the end; window 10 batches; output block 1048576 bytes; fsync off
+[M::mpi] 4 ranks; every rank writes its batches to out.sam.mpi-tmp.4242.<nonce>, renamed to out.sam at the end; window 10 batches; output block 1048576 bytes; fsync off
 ```
 
 ## Memory
@@ -271,8 +331,9 @@ Each rank holds the index and one batch's working set, as a single process
 does, plus the SAM text of the batches it has aligned but not yet written: a
 batch is written only once the lengths of all earlier batches are known. Rank 0
 stops handing out batches when a window of them (by default `2 × ranks + 2`) is
-outstanding, which bounds that. Rank 0 also holds the input text of the batches
-it has read and not yet handed out (up to the same window). Both scale with the
+outstanding, which bounds that. For an input it sends, rank 0 also holds the
+text of the batches it has read and not yet handed out (up to the same window);
+for an input every rank reads itself, it holds none. Both scale with the
 batch size, so `-K` is the control; at `-t 192` without `-K` a batch is about
 1.9 Gbases, several GB of SAM text.
 
@@ -286,6 +347,7 @@ to the other nodes. A malformed value is reported and the default used.
 | `BWA_MEM3_MPI_OUT_BLOCK` | 1048576 | the block size of the rule above (a power of two, 65536 to 67108864); use the file system's block or stripe size |
 | `BWA_MEM3_MPI_WINDOW` | `2 × ranks + 2` | batches handed out and not yet written, at most (1 to 1048576). Lower it to hold less SAM and input text (see [Memory](#memory)); a window below the number of ranks leaves ranks idle |
 | `BWA_MEM3_MPI_FSYNC` | 0 | 1: every rank flushes a regular output file to stable storage before closing it, so a write error a network file system reports only then is caught (a FIFO, a device or standard output is not flushed) |
+| `BWA_MEM3_MPI_INPUT` | `auto` | `auto`: every rank reads its batches of an uncompressed input file itself (see [Input](#input)); `fed`: rank 0 sends the text of every input |
 
 ## Messages and failures
 
@@ -295,8 +357,11 @@ the rank (`[rank 3] ...`), each with the hint lines that follow it; each
 holds the rest in an unlinked file in `$TMPDIR` (or `/tmp`), and a rank that
 can make that file in neither stops the run with its error. At the end
 rank 0 prints a line per rank (at the default `-v 3`; a lower `-v` omits it):
+It also reports how many bytes of input text rank 0 sent to other ranks
+(0 when they read every input themselves).
 
 ```text
+[M::mpi] rank 0 sent 0 bytes of input text to the other ranks
 [M::mpi] rank 1 of 4 aligned 30 batches; wrote 401653760 bytes itself and 1863452 through rank 0
 ```
 
@@ -313,14 +378,16 @@ so that the other ranks are ended too. When rank 0 is killed outright
 ## What is tested
 
 The regression `test/regression/mpi_identity.sh` (`make test-mpi`, with
-`MPIRUN` and `MPIRUN_FLAGS` naming the launcher and its flags) compares
+`MPIRUN` and `MPIRUN_FLAGS` naming the launcher and its flags, plus `MPICC`
+and `CXX` naming the compilers for test-only probes) compares
 `bwa-mem3.mpi` on 1 to 4 ranks with `bwa-mem3` built from the same tree, on a
 synthetic fixture whose equal-score placements make a misnumbered read
-visible: paired, interleaved, single-end and FASTA input; plain, gzip, mixed,
-`<cmd` and standard input (a small input on every launcher that forwards it, a
-large one only where the launcher has flow control); batches and texts over one 16 MiB message; `-o` to a
+visible: paired, interleaved, single-end and FASTA input; plain (direct or forced fed), gzip, mixed,
+`<cmd`, a FIFO and standard input (a small input on every launcher that forwards
+it, a large one only where the launcher has flow control); a rank whose plain input is missing,
+smaller, larger, non-regular, or the same size with different content; batches and texts over one 16 MiB message; `-o` to a
 new and to an existing file, a long destination name (still failure-atomic,
-with file and symbolic-link collisions at its compact temporary name refused),
+with file and symbolic-link collisions at both normal and compact nonce-bearing temporary names refused),
 a FIFO, a symbolic link and `/dev/stdout`, standard output, 64 KiB blocks, a
 window of one batch, a rank that cannot see the `-o` file, a node-local file of
 the same name (a regular file with the same SAM header, a FIFO, a symbolic

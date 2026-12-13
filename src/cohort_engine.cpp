@@ -135,8 +135,20 @@ int cohort_engine::run_batches(mem_dist_run_t *r)
 {
     install(r->aux, r->fn2 != NULL);
     r->run_pipeline(r->aux, r->pipe_workers);
+    int rc = check_drained();
+    /* A drained run: a checked segment the parser stopped short of (the
+     * reader can stop before the end of the last batch's 2nd-input range) is
+     * hashed to its end here, so its bytes are checked like every other
+     * segment's. */
+    bool unchecked = false;
+    for (int i = 0; rc == 0 && i < 2; ++i)
+        if (read_source_finish(src_[i]) != 0) unchecked = true;
     uninstall(r->aux);
-    return check_drained();
+    if (unchecked) {
+        std::lock_guard<std::mutex> lk(mu_);
+        rc = fail("the input's bytes differ from the ones a batch was found in");
+    }
+    return rc;
 }
 
 int cohort_engine::next_segment(int input, rs_segment_t *seg)
