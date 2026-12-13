@@ -23,16 +23,8 @@
 #endif
 
 #define FR_CIN_CAP   (1u << 18)   /* 256 KiB compressed/raw input buffer      */
-#define FR_BOUT_CAP  (1u << 16)   /* 64 KiB: max BGZF block uncompressed size */
-#define FR_HDR_PEEK  18           /* bytes needed to reach BGZF BSIZE         */
+#define FR_BOUT_CAP  FR_BGZF_ISIZE_MAX   /* 64 KiB: max BGZF block uncompressed size (fast_reader.h) */
 #define FR_EMPTY_SCAN 64          /* empty blocks a pool fill skips once one is queued */
-
-/* The FLG byte of a gzip member that can be a BGZF block: FEXTRA, and no
- * FNAME, FCOMMENT, FHCRC or reserved bit (FTEXT changes nothing). The block
- * parser reads the deflate data right after the extra field, so a member
- * with any of those header fields between them is left to the gzip decoder,
- * which skips them. */
-static inline int fr_bgzf_flg(unsigned char flg) { return (flg & 0xfe) == 0x04; }
 
 typedef struct fr_pool fr_pool_t;
 
@@ -102,6 +94,22 @@ fr_format_t fr_detect(const unsigned char *h, size_t n)
     return FR_PLAIN;
 }
 
+fr_format_t fr_open_format(const unsigned char *h, size_t n)
+{
+    fr_format_t fmt = fr_detect(h, n);
+    /* A gzip header whose extra field runs past the 18 bytes, with no BC
+     * subfield so far: BC may follow another subfield. Start on the BGZF
+     * path, which looks at the whole extra field of every member when it
+     * reads it, and hands the stream to the gzip decoder at the first member
+     * that has no BC or a malformed extra field (fr_bgzf_to_gzip), here the
+     * first one if so. A header with BC in the 18 bytes is provisional the
+     * same way: the subfields after BC are checked on the first read. */
+    if (fmt == FR_GZIP && n == FR_HDR_PEEK && h[2] == 0x08 && fr_bgzf_flg(h[3]) &&
+        12 + ((size_t)h[10] | ((size_t)h[11] << 8)) > FR_HDR_PEEK)
+        fmt = FR_BGZF;
+    return fmt;
+}
+
 /* Refill the input buffer from fd, preserving unconsumed bytes at the front.
  * Returns 0 on success, -1 on read error. */
 static int fr_fill(fast_reader_t *fr)
@@ -160,17 +168,7 @@ fast_reader_t *fast_reader_dopen(int fd, const char **err)
         got += (size_t)r;
     }
 
-    fr_format_t fmt = fr_detect(cin, got);
-    /* A gzip header whose extra field runs past the 18 bytes, with no BC
-     * subfield so far: BC may follow another subfield. Start on the BGZF
-     * path, which looks at the whole extra field of every member when it
-     * reads it, and hands the stream to the gzip decoder at the first member
-     * that has no BC or a malformed extra field (fr_bgzf_to_gzip), here the
-     * first one if so. A header with BC in the 18 bytes is provisional the
-     * same way: the subfields after BC are checked on the first read. */
-    if (fmt == FR_GZIP && got == FR_HDR_PEEK && cin[2] == 0x08 && fr_bgzf_flg(cin[3]) &&
-        12 + ((size_t)cin[10] | ((size_t)cin[11] << 8)) > FR_HDR_PEEK)
-        fmt = FR_BGZF;
+    const fr_format_t fmt = fr_open_format(cin, got);
     if (fmt == FR_UNSUPPORTED) {
         free(cin);
         FR_DOPEN_FAIL("unsupported compression format; bwa-mem3 supports plain, gzip, and BGZF");
@@ -288,7 +286,9 @@ typedef struct {
  * comment or header CRC, is not a block: FR_NOT_BGZF, with nothing consumed,
  * and the caller hands the stream to the gzip decoder, which still checks the
  * member's deflate data, CRC32 and ISIZE. The whole extra field is buffered
- * before any subfield is looked at, so the answer never rests on part of it. */
+ * before any subfield is looked at, so the answer never rests on part of it.
+ * The header rules themselves are fr_bgzf_header's (fast_reader.h), which
+ * bgzf_block_walk.c applies too: change them there, not here. */
 static int fr_try_bgzf_block(fast_reader_t *fr, fr_bgzf_blk_t *b)
 {
 #ifdef FR_TEST_SCAN_COUNTS
@@ -299,31 +299,12 @@ static int fr_try_bgzf_block(fast_reader_t *fr, fr_bgzf_blk_t *b)
     if (avail < FR_HDR_PEEK) return fr->eof_in ? -1 : FR_NEED_MORE;  /* truncated header */
 
     const unsigned char *p = fr->cin + fr->cin_pos;
-    if (!(p[0] == 0x1f && p[1] == 0x8b && p[2] == 0x08)) return -1;
-    if (!fr_bgzf_flg(p[3])) return FR_NOT_BGZF;          /* no extra field, or other header fields */
-
-    unsigned xlen = (unsigned)p[10] | ((unsigned)p[11] << 8);
-    unsigned end = 12 + xlen;
-    /* xlen is attacker-controlled (up to 65535); the extra field must lie
-     * entirely within the bytes actually read, or the scan below could
-     * over-read past `avail` into uninitialized / out-of-bounds memory. */
-    if (end > avail) return fr->eof_in ? -1 : FR_NEED_MORE;   /* extra field overruns input */
-    unsigned bsize = 0; int found = 0;
-    unsigned off = 12;
-    while (off < end) {                                  /* check all subfields, even after BC */
-        if (end - off < 4) return FR_NOT_BGZF;           /* partial subfield header */
-        unsigned slen = (unsigned)p[off + 2] | ((unsigned)p[off + 3] << 8);
-        if (slen > end - off - 4) return FR_NOT_BGZF;     /* subfield overruns XLEN */
-        if (!found && p[off] == 'B' && p[off + 1] == 'C' && slen == 2) {
-            bsize = (unsigned)p[off + 4] | ((unsigned)p[off + 5] << 8);
-            found = 1;
-        }
-        off += 4 + slen;
-    }
-    if (!found) return FR_NOT_BGZF;                      /* no BC subfield */
+    unsigned xlen = 0, bsize = 0;
+    const fr_bgzf_hdr_t h = fr_bgzf_header(p, avail, &xlen, &bsize);
+    if (h == FR_BH_SHORT) return fr->eof_in ? -1 : FR_NEED_MORE;    /* extra field overruns input */
+    if (h != FR_BH_BLOCK) return fr_bh_is_gzip(h) ? FR_NOT_BGZF : -1;
 
     size_t block_len = (size_t)bsize + 1;
-    if (block_len < (size_t)(12 + xlen + 8)) return -1;  /* malformed */
     if (avail < block_len) return fr->eof_in ? -1 : FR_NEED_MORE;   /* truncated block */
 
     size_t cdata_off = 12 + xlen;
