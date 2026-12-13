@@ -8,10 +8,12 @@
  * MPI flavour compiles it. The default bwa-mem3 links neither.
  *
  * mpi_mem.cpp is a driver for the seam in src/mem_dist.h. Rank 0 finds the
- * batch borders (cohort_scan_next) on a scanner thread, sends each batch's
- * text to the rank that asks for it, and assigns output offsets
- * (cohort_coord); every rank, rank 0 included, aligns its batches with the
- * unchanged pipeline (cohort_engine) and writes them at those offsets. Only
+ * batch borders (cohort_scan_next) on a scanner thread, hands each batch to
+ * the rank that asks for it (as its byte range of a plain input file, with a
+ * checksum, which every rank reads itself, or with its text for any other
+ * input), and assigns output offsets (cohort_coord); every rank, rank 0
+ * included, aligns its batches with the unchanged pipeline (cohort_engine)
+ * and writes them at those offsets. Only
  * the main thread calls MPI (MPI_THREAD_FUNNELED). See
  * docs/src/user-guide/mpi.md for what a user sees.
  */
