@@ -512,7 +512,8 @@ LDFLAGS += $(HTSLIB_static_LDFLAGS)
 # offset writer and the buffer list it writes from), src/cohort_sink.o (the
 # in-memory SAM text stream), src/cohort_coord.o (the coordinator),
 # src/cohort_border.o (the batch-border search), src/read_source.o (the
-# segment byte source), src/cohort_engine.o (the rank side) and
+# segment byte source), src/bgzf_block_walk.o (the BGZF block map a byte
+# source enters a BGZF input by), src/cohort_engine.o (the rank side) and
 # src/mem_dist_local.o (the test-only single-process driver, empty unless
 # TESTING_BUILD=1), src/dist_fingerprint.o (what the processes of a split
 # run compare before they start) and src/mpi_mem_util.o / src/mpi_tmp_util.o (the MPI driver's
@@ -534,7 +535,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
 			src/rescue_band_avx512.o src/alt_lift.o src/offset_writer.o src/text_chunks.o src/cohort_sink.o \
-			src/cohort_coord.o src/cohort_border.o src/read_source.o src/cohort_engine.o \
+			src/cohort_coord.o src/cohort_border.o src/read_source.o src/bgzf_block_walk.o src/cohort_engine.o \
 			src/mem_dist_local.o src/dist_fingerprint.o src/mpi_mem_util.o src/mpi_tmp_util.o
 
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
@@ -1626,8 +1627,8 @@ fr_fastq_diff_test: src/fr_fastq.c src/fast_reader.c test/fr_fastq_diff_test.c t
 fr_fastq_bench: src/fr_fastq.c src/fast_reader.c test/fr_fastq_bench.c test/reader_link_stubs.h src/kseq.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
 	$(CC) -O2 -Wall -Wextra $(FAST_READER_TEST_INC) test/fr_fastq_bench.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
-# The three bseq_read_* tests below, fr_fastq_src_test, cohort_border_test and
-# read_source_test compile their test and the reader TUs in one step, where $(DEPFLAGS) -MF would keep only the last TU's dependencies.
+# The three bseq_read_* tests below, fr_fastq_src_test, cohort_border_test,
+# read_source_test and bgzf_block_walk_test compile their test and the reader TUs in one step, where $(DEPFLAGS) -MF would keep only the last TU's dependencies.
 # Each recipe instead writes test/<target>.d first, with one -MM pass over all
 # of its sources (the `-include test/*.d` below picks it up, `clean` removes
 # it), so a change to any header they include, directly or not, rebuilds them.
@@ -1699,6 +1700,18 @@ cohort_border_test: src/cohort_border.c $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,
 read_source_test: src/read_source.c src/cohort_border.c $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,read_source_test) src/read_source.h src/cohort_border.h test/read_source_test.c test/fr_fastq_corpus.h test/reader_gen_test_util.h test/reader_call_test_util.h test/test_alloc_util.h test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
 	$(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c src/read_source.c src/cohort_border.c $(BSEQ_TEST_SRCS) > test/$@.d
 	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/read_source_test.c src/read_source.c src/cohort_border.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+# bgzf_block_walk_test -- bgzf_block_walk (the BGZF block map, from headers and
+# trailers alone) and read_source's BGZF segments: on generated BGZF files
+# (blocks from tiny to 64 KiB, empty blocks, the EOF marker, extra subfields
+# before BC, a plain gzip member appended), entering at the walk's answer for
+# an offset and reading through read_source gives the bytes of the whole stream
+# from that offset; the walk stops at the gzip member; plus the errors.
+# Reader TUs plus bgzf_block_walk.c and read_source.c only (no bwa-mem3 build).
+# The test includes bgzf_block_walk.c to count its allocation requests.
+# Writes its test/<target>.d like cohort_border_test.
+bgzf_block_walk_test: $(call BSEQ_TEST_NO_D,bgzf_block_walk_test) src/bgzf_block_walk.c src/bgzf_block_walk.h src/read_source.c src/read_source.h src/fr_fastq.c src/fast_reader.c test/bgzf_block_walk_test.c test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
+	$(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c src/read_source.c src/fr_fastq.c src/fast_reader.c > test/$@.d
+	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bgzf_block_walk_test.c src/read_source.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 # kvec_alloc_fail_test -- forces the backing realloc to fail and asserts kvec.h's
 # growth macros abort loudly (SIGABRT + an out-of-memory diagnostic) instead of
 # leaking the old buffer and writing through the NULL that realloc returns.
@@ -1744,7 +1757,7 @@ test/shm_pack_round_trip_test.o: test/shm_pack_round_trip_test.cpp
 # Note: depends on `bwa-mem3` so version_banner.sh has a binary to grep —
 # previously `test:` only built the test harness binaries, not the main
 # executable.
-test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test read_source_test bwa-mem3
+test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test read_source_test bgzf_block_walk_test bwa-mem3
 	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_unit
 	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_integration
 	BWA3_COMPACT_OCC=1 ./test/bwa_mem3_tests_unit
@@ -1758,6 +1771,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	./mimalloc_free_before_init_test
 	./cohort_border_test
 	./read_source_test
+	./bgzf_block_walk_test
 	BWA_MEM3=./bwa-mem3 ./test/regression/version_banner.sh
 	if [ -z "$(TESTING_BUILD)" ]; then BWA_MEM3=./bwa-mem3 ./test/regression/dist_objects_unlinked.sh; \
 	else echo "SKIP: dist_objects_unlinked.sh checks a default build only (TESTING_BUILD is set)"; fi
@@ -2088,7 +2102,7 @@ $(ZLIBNG_LIB):
 	cd $(ZLIBNG_BUILD) && cmake $(ZLIBNG_CMAKE_FLAGS) .. && $(MAKE)
 
 clean: pgo-clean profile-clean lto-clean
-	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test read_source_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
+	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test read_source_test bgzf_block_walk_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
 	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test \
 	    fr_fastq_src_test fr_fastq_diff_test fast_reader_selftest fr_fastq_bench
 	rm -f $(MPI_EXE) $(MPI_FLAGS_STAMP)
