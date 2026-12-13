@@ -488,10 +488,18 @@ TEST_CASE("aln_known_snvs: the plain ALT-window search takes the user's cuts (no
         CHECK(w.max_gapo == opt->max_gapo); CHECK(w.max_gape == opt->max_gape);
         CHECK(w.max_entries == opt->max_entries);
     }
-    // Positive -e (BWA_MODE_GAPE cleared): the window search keeps the read's difference budget
-    // (no top-2 ceiling, which would also bound its deletions); nothing else differs, and
+    // Positive -e (BWA_MODE_GAPE cleared) without -N: the window search keeps the read's difference
+    // budget (no top-2 ceiling, which would also bound its deletions); nothing else differs, and
     // ks_cuts_too_tight then never counts a ceiling against it. Without -e the options are the
-    // user's exactly, and a looser merged ceiling runs the window search again.
+    // user's exactly, and a looser merged ceiling runs the window search again. Under -N with a
+    // positive -e the bit stays clear: no ceiling is taken there anyway, and the bit would change
+    // stock's duplicate check and interval shadowing.
+    {
+        ba::gap_opt_t o = *opt; // still -N
+        o.mode &= ~BWA_MODE_GAPE;
+        CHECK(ba::ks_window_opt(o).mode == o.mode);
+        CHECK(ba::ks_window_opt(o).max_top2 == INT_MAX);
+    }
     opt->mode &= ~BWA_MODE_NONSTOP;
     CHECK((ba::ks_window_opt(*opt).mode & BWA_MODE_KEEP_DIFF) == 0);
     std::vector<ba::bwt_aln1_t> a(1);
@@ -519,7 +527,7 @@ TEST_CASE("aln_known_snvs: the plain ALT-window search takes the user's cuts (no
             o.mode &= ~(BWA_MODE_GAPE | BWA_MODE_NONSTOP);
             if (gape) o.mode |= BWA_MODE_GAPE;
             if (nonstop) o.mode |= BWA_MODE_NONSTOP;
-            CHECK(ba::ks_window_keeps_diff(&o) == !gape);
+            CHECK(ba::ks_window_keeps_diff(&o) == (!gape && !nonstop));
             CHECK(((ba::ks_window_opt(o).mode & BWA_MODE_KEEP_DIFF) != 0) == ba::ks_window_keeps_diff(&o));
             if (!nonstop) // -N returns before the ceiling test
                 CHECK(ba::ks_cuts_too_tight(&o, 3, a.data(), 1, false, 3, 3, ba::KS_WINDOW_SEARCH) == gape);
@@ -1481,29 +1489,28 @@ TEST_CASE("aln_known_snvs: the first ALT-window search keeps deletions within th
     CHECK(align(true, false, "plain_credited") == align(false, false, "plain_stock"));
 }
 
-TEST_CASE("aln_known_snvs: under positive -e the main search's first pass keeps its ceiling (pinned asymmetry)"
+TEST_CASE("aln_known_snvs: under positive -e a read a window contributes to is searched again on the main index"
           * doctest::test_suite("unit/aln_known_snvs")) {
-    // Pins today's asymmetry. Under positive -e the first ALT-window search keeps the read's -n as
-    // its difference budget (BWA_MODE_KEEP_DIFF), but the main search's first pass keeps stock's
-    // first-hit tightening to the top-2 ceiling, and with a merged ceiling equal to its own it is
-    // not run again. So the ALT-window search keeps the discovery budget for a credited read's
-    // long-deletion competitors, but the reference does not. These expectations flip when the
-    // follow-up that searches the main index again under positive -e lands: update them then. The
-    // first subcase flips with the re-search itself (X1:i:2, D2 in XA). In the second the re-search
-    // finds L on the reference at the same cost, so its record flips (to stock's) only if the
-    // follow-up also reports a read whose windows then add nothing as unchanged.
-    // -n 6 -o 1 -e 5 -d 0 -M 3 -O 4 -E 1. P: R with two mismatches (6, two differences), the best
-    // on both indexes, with a site 30 bases before it, so it is also the window search's first hit:
-    // ceiling 3, score cut 9. A six-base deletion costs 4 + 5 = 9 with one difference, inside both
-    // cuts, but under -d 0 a budget of 3 extends a deletion to three bases only.
+    // Under positive -e the main search's first pass keeps stock's first-hit tightening to the top-2
+    // ceiling, which under -d also bounds a deletion's extension, while the first ALT-window search
+    // keeps the read's -n (BWA_MODE_KEEP_DIFF). So for a read a window contributes to, ks_merge
+    // searches the main index again with the read's -n whenever that ceiling is below it (unless
+    // its -R stop still holds, tested below), and the reference search then has the window
+    // search's difference budget. If that is the only reason for the second search and the windows
+    // then add nothing, the read keeps its stock record.
+    // -n 6 -o 1 -e 5 -d 0 -M 3 -O 4 -E 1 -v 3. P: R with two mismatches (6, two differences), the
+    // best on both indexes, with a site 30 bases before it, so it is also the window search's first
+    // hit: ceiling 3, score cut 9. A six-base deletion costs 4 + 5 = 9 with one difference, inside
+    // both cuts, but under -d 0 a budget of 3 extends a deletion to three bases only.
     const std::vector<std::string> opts = {"-n", "6", "-o", "1", "-e", "5", "-d", "0", "-M", "3", "-O", "4",
-        "-E", "1", "-l", "1024"};
-    SUBCASE("an equal-cost long deletion on the reference is not a competitor") {
+        "-E", "1", "-l", "1024", "-v", "3"};
+    SUBCASE("an equal-cost long deletion on the reference is a competitor") {
         // D: R with six deleted bases and a mismatch at a site whose ALT is R's base (9 with the ALT,
         // one difference), found by the window search. D2: R with the same six deleted bases and no
         // site (9 on the reference, one difference), which the main search's first pass cannot
-        // reach. The merge would keep D2 as it keeps D (after the follow-up: X1:i:2, both in XA).
-        KsDeletionGenome g("ks_e_asymmetry_reference");
+        // reach. D makes the window contribute, so the main index is searched again and D2 is found:
+        // the merge keeps both.
+        KsDeletionGenome g("ks_e_research_reference");
         const int p = g.add(g.with({20, 70}));
         const int d = g.add_deletion(g.with({75}), 6);
         const int d2 = g.add_deletion(g.read, 6);
@@ -1512,22 +1519,36 @@ TEST_CASE("aln_known_snvs: under positive -e the main search's first pass keeps 
             {g.site(p - 30), g.site(KsDeletionGenome::deletion_pos(d, 75, 6), g.read[75])});
         const auto stock = g.align(opts, "", "stock");
         REQUIRE(stock[3] == std::to_string(p + 1)); REQUIRE(stock[5] == "100M");
+        REQUIRE(tag(stock, "X0:i:") == "X0:i:1");
         REQUIRE(tag(stock, "X1:i:") == "X1:i:0"); // stock finds neither deletion
-        const auto got = g.align(opts, vcf, "credited");
+        REQUIRE(stock[4] == "37");
+        std::string err;
+        const auto got = g.align(opts, vcf, "credited", &err);
         CAPTURE(tag(got, "XA:Z:")); CAPTURE(d2);
+        CHECK(err.find(" 1 reads credited, 0 at a site with no change, 0 kept stock") != std::string::npos);
+        // The complete record: stock's with D and D2 as competitors (X1:i:2, MAPQ 20 from
+        // bwa_approx_mapQ with c2 = 2), each XA entry with its reference edit distance.
+        const std::string xa = "XA:Z:c1,+" + std::to_string(d + 1) + ",50M6D50M,7;c1,+" + std::to_string(d2 + 1) +
+            ",50M6D50M,6;";
         CHECK(got[3] == std::to_string(p + 1)); CHECK(got[5] == "100M");
-        CHECK(tag(got, "X0:i:") == "X0:i:1");
-        CHECK(tag(got, "X1:i:") == "X1:i:1");
-        CHECK(got[4] == "23");
-        CHECK(tag(got, "XA:Z:") == "XA:Z:c1,+" + std::to_string(d + 1) + ",50M6D50M,7;"); // D, not D2
+        CHECK(tag(got, "X1:i:") == "X1:i:2");
+        CHECK(got[4] == "20");
+        CHECK(tag(got, "XA:Z:") == xa);
+        std::vector<std::string> want = stock;
+        want[4] = "20";
+        set_tag(want, "X1:i:2");
+        REQUIRE(tag(stock, "XA:Z:").empty());
+        want.push_back(xa); // XA is the last tag
+        CHECK(got == want);
     }
-    SUBCASE("a site inside a deleted segment adds the deletion on its own") {
+    SUBCASE("a window that then adds nothing leaves the stock record") {
         // L: R with six deleted bases and no mismatch (9 on the reference, one difference), which
         // the main search's first pass cannot reach. A site among L's deleted bases changes no cost,
         // but the window search finds L in that site's window, and a row whose reference span holds
-        // the site counts as covering it (ks_window_hits), so L becomes a competitor. Without that
-        // site the read keeps its stock record. (After the follow-up the main index finds L itself.)
-        KsDeletionGenome g("ks_e_asymmetry_inside");
+        // the site counts as covering it (ks_window_hits), so the window contributes L. The main
+        // index is searched again and finds L at the same cost, so the window adds nothing: the read
+        // is a site with no change and keeps its stock record, as without that site.
+        KsDeletionGenome g("ks_e_research_inside");
         const int p = g.add(g.with({20, 70}));
         const int l = g.add_deletion(g.read, 6);
         g.build();
@@ -1536,13 +1557,343 @@ TEST_CASE("aln_known_snvs: under positive -e the main search's first pass keeps 
         const auto stock = g.align(opts, "", "stock");
         REQUIRE(stock[3] == std::to_string(p + 1)); REQUIRE(tag(stock, "X1:i:") == "X1:i:0");
         CHECK(g.align(opts, outside, "outside") == stock);
-        const auto got = g.align(opts, inside, "inside");
-        CAPTURE(tag(got, "XA:Z:"));
-        CHECK(got[3] == std::to_string(p + 1)); CHECK(got[5] == "100M");
+        std::string err;
+        const auto got = g.align(opts, inside, "inside", &err);
+        CAPTURE(tag(got, "XA:Z:")); CAPTURE(l);
+        CHECK(err.find(" 0 reads credited, 1 at a site with no change, 0 kept stock") != std::string::npos);
+        CHECK(got == stock);
+    }
+}
+
+TEST_CASE("aln_known_snvs: a second main search the other rules call for keeps a credited read credited"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // Only a second main search run for the positive -e deletion bound alone falls back to the stock
+    // record when the windows then add nothing. One the other rules call for (here -N with a main
+    // search that ended on its -R stop) installs what it recovers even if it also finds the window's
+    // row at the same cost. -N -R 1 -n 2 -v 3 (-n 2 keeps out gapped variants of P that -N would
+    // otherwise also list):
+    // P: two exact copies of R, one SA interval of width 2: the best, two loci against -R 1.
+    // Y: R with a mismatch at a site whose ALT is neither R's base nor the reference's (3 on both
+    //    indexes). Finding it ends the main search on -R, before it is added.
+    // The window search takes no -R stop under -N and finds Y, a locus the main search lacks; under
+    // -N an -R stop with a merged best at or below the main search's own runs that search again
+    // without it. It finds Y on the reference at the same cost, so the window then adds nothing, but
+    // the read stays credited with the recovered set: under -N the merge keeps every hit within -n,
+    // so Y joins as a competitor. The same holds under positive -e, where -N rules out the deletion
+    // rerun.
+    std::vector<std::string> extra;
+    SUBCASE("default -e") {}
+    SUBCASE("positive -e") { extra = {"-e", "5"}; }
+    KsDeletionGenome g("ks_research_nonstop_same");
+    const int p1 = g.add(g.read), p2 = g.add(g.read);
+    const int y = g.add(g.with({75}));
+    g.build();
+    const char ref = g.genome[y + 75], alt = other(ref, g.read[75]);
+    REQUIRE(alt != g.read[75]);
+    const std::string vcf = write_vcf(g.dir + "/s.vcf", {g.site(y + 75, alt)});
+    std::vector<std::string> opts = {"-N", "-R", "1", "-n", "2", "-l", "1024", "-v", "3"};
+    opts.insert(opts.end(), extra.begin(), extra.end());
+    const auto stock = g.align(opts, "", "stock");
+    CAPTURE(p1); CAPTURE(p2); CAPTURE(y); CAPTURE(tags_of(stock));
+    REQUIRE((stock[3] == std::to_string(p1 + 1) || stock[3] == std::to_string(p2 + 1)));
+    REQUIRE(stock[5] == "100M");
+    REQUIRE(tag(stock, "X0:i:") == "X0:i:2"); REQUIRE(tag(stock, "XT:A:") == "XT:A:R");
+    REQUIRE(tag(stock, "X1:i:").empty()); // a repeat's record has no X1
+    const std::string other_p = stock[3] == std::to_string(p1 + 1) ? std::to_string(p2 + 1) : std::to_string(p1 + 1);
+    REQUIRE(tag(stock, "XA:Z:") == "XA:Z:c1,+" + other_p + ",100M,0;");
+    std::string err;
+    const auto got = g.align(opts, vcf, "credited", &err);
+    CAPTURE(tags_of(got));
+    CHECK(err.find(" 1 reads credited, 0 at a site with no change, 0 kept stock") != std::string::npos);
+    // The complete record: stock's with Y as a competitor (its XA entry after the other P).
+    std::vector<std::string> want = stock;
+    set_tag(want, "XA:Z:c1,+" + other_p + ",100M,0;c1,+" + std::to_string(y + 1) + ",100M,1;");
+    CHECK(got == want);
+}
+
+TEST_CASE("aln_known_snvs: a second main search for a lapsed -R stop keeps a credited read credited"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // The same without -N, under positive -e, where the deletion rule could also apply (the first
+    // hit's ceiling is below -n): a second main search that another rule called for keeps the read
+    // credited when it finds the window's row at the same cost.
+    // -n 6 -o 1 -e 5 -M 2 -O 3 -E 3 -R 1 -v 3; a deletion of L bases costs 3 + 3(L - 1) with one
+    // difference:
+    // G: R with three mismatches (6, three differences), the main search's first hit: ceiling 4.
+    //    (It is found before D because -E is above -M: the search takes its entries by score, the
+    //    latest first, and G's last mismatch is pushed from score 4, after D's extension from 3.)
+    // D: R with two deleted bases (6, one difference). Two best loci against -R 1.
+    // Y: R with two deleted bases and a mismatch at a site whose ALT is neither R's base nor the
+    //    reference's (8 on both indexes, two differences). Finding it ends the main search on -R,
+    //    before it is added.
+    // Stock's record is the repeat G, D. The window search finds Y, a locus the main search lacks.
+    // The merged ceiling is 2 (D's difference + 1), which drops G: one best locus is left, so the
+    // -R stop no longer holds and the main index is searched again. That search finds Y at the
+    // same cost, so the window then adds nothing, but the read stays credited: D, unique, with Y
+    // as its competitor.
+    KsDeletionGenome g("ks_research_lapsed_r_same");
+    const int gg = g.add(g.with({20, 45, 70}));
+    const int d = g.add_deletion(g.read, 2);
+    const int y = g.add_deletion(g.with({75}), 2);
+    g.build();
+    const int y_site = KsDeletionGenome::deletion_pos(y, 75, 2);
+    const char alt = other(g.genome[y_site], g.read[75]);
+    REQUIRE(alt != g.read[75]);
+    const std::string vcf = write_vcf(g.dir + "/s.vcf", {g.site(y_site, alt)});
+    const std::vector<std::string> opts = {"-n", "6", "-o", "1", "-e", "5", "-M", "2", "-O", "3", "-E", "3",
+        "-R", "1", "-l", "1024", "-v", "3"};
+    const auto stock = g.align(opts, "", "stock");
+    CAPTURE(gg); CAPTURE(d); CAPTURE(y); CAPTURE(tags_of(stock));
+    REQUIRE((stock[3] == std::to_string(gg + 1) || stock[3] == std::to_string(d + 1)));
+    REQUIRE(tag(stock, "X0:i:") == "X0:i:2"); REQUIRE(tag(stock, "XT:A:") == "XT:A:R");
+    REQUIRE(stock[4] == "0");
+    std::string err;
+    const auto got = g.align(opts, vcf, "credited", &err);
+    CAPTURE(tags_of(got));
+    CHECK(err.find(" 1 reads credited, 0 at a site with no change, 0 kept stock") != std::string::npos);
+    CHECK(got[3] == std::to_string(d + 1)); CHECK(got[5] == "50M2D50M");
+    CHECK(tag(got, "XT:A:") == "XT:A:U");
+    CHECK(tag(got, "X0:i:") == "X0:i:1");
+    CHECK(tag(got, "X1:i:") == "X1:i:1");
+    CHECK(got[4] == "23"); // bwa_approx_mapQ: a unique best and one competitor (c2 = 1)
+    // Y alone, with its reference edit distance (two deleted bases and the site's mismatch).
+    CHECK(tag(got, "XA:Z:") == "XA:Z:c1,+" + std::to_string(y + 1) + ",50M2D50M,3;");
+}
+
+TEST_CASE("aln_known_snvs: under positive -e a main search whose -R stop still holds is not searched again"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // The positive -e deletion rule does not run the main search again when that search ended on its
+    // -R stop and the merged best still has more than -R loci: only the best stratum is then kept,
+    // and a second search takes no -R stop, so it would walk the whole repeat and could leave the
+    // read incomplete where the stop left it credited. -n 4 -o 1 -e 5 -R 1 -v 3, default penalties:
+    // P: two exact copies of R (0), two loci against -R 1; the first hit's ceiling (1) is below -n.
+    // X: R with a mismatch at a site whose ALT is R's base: 0 with the ALT, a third best locus.
+    // Q: 260 copies of R with one mismatch each (3, within the merged score cut and ceiling). The
+    //    first one found ends the main search on -R. A second search without that stop returns all
+    //    of them, past the 256-locus cap, and the read would keep its stock record.
+    KsDeletionGenome g("ks_e_r_stop_holds");
+    const int p1 = g.add(g.read), p2 = g.add(g.read);
+    const int x = g.add(g.with({75}));
+    for (int k = 0; k < 260; ++k) g.add(g.with({k % 70})); // never base 75
+    g.build();
+    const std::string vcf = write_vcf(g.dir + "/s.vcf", {g.site(x + 75, g.read[75])});
+    const std::vector<std::string> opts = {"-n", "4", "-o", "1", "-e", "5", "-R", "1", "-l", "1024", "-v", "3"};
+    const auto stock = g.align(opts, "", "stock");
+    CAPTURE(p1); CAPTURE(p2); CAPTURE(x); CAPTURE(tags_of(stock));
+    REQUIRE((stock[3] == std::to_string(p1 + 1) || stock[3] == std::to_string(p2 + 1)));
+    REQUIRE(tag(stock, "X0:i:") == "X0:i:2"); REQUIRE(tag(stock, "XT:A:") == "XT:A:R");
+    const std::string other_p = stock[3] == std::to_string(p1 + 1) ? std::to_string(p2 + 1) : std::to_string(p1 + 1);
+    REQUIRE(tag(stock, "XA:Z:") == "XA:Z:c1,+" + other_p + ",100M,0;");
+    std::string err;
+    const auto got = g.align(opts, vcf, "credited", &err);
+    CAPTURE(tags_of(got));
+    CHECK(err.find(" 1 reads credited, 0 at a site with no change, 0 kept stock") != std::string::npos);
+    // The complete record: stock's with X tied at the best (X0:i:3, its XA entry after the other P).
+    std::vector<std::string> want = stock;
+    set_tag(want, "X0:i:3");
+    set_tag(want, "XA:Z:c1,+" + other_p + ",100M,0;c1,+" + std::to_string(x + 1) + ",100M,1;");
+    CHECK(got == want);
+}
+
+namespace {
+
+// A tandem repeat in which a gapped and an ungapped alignment of the read end at the same reference
+// base, so they share one SA row. Makes R's first 60 bases periodic with period 4 except at bases
+// 5, 15 and 25 (its last 40 stay random) and adds, in this order:
+// P: n_p copies of R with two bases deleted after its base 80 (one gap open, two deleted bases).
+// T: R with R[56..60) inserted after its base 60, and at read base 75 a mismatch (T's base s_off).
+//    Two alignments end at T's end: B, R from T's start with those four bases deleted (plus the
+//    mismatch), and A, R ungapped over T's last 100 bases (from t_at + 4), with mismatches at the
+//    three breaks in the period (plus the mismatch at base 75).
+// Call before g.build(); a site at t_at + s_off whose ALT is R's base removes the mismatch, and
+// t_mismatch false leaves it out. p_seg is P's sequence.
+struct KsTandem {
+    std::vector<int> p;
+    std::string p_seg;
+    int t_at = 0;
+    static const int s_off = 4 + 75; // read base 75 in T
+
+    KsTandem(KsDeletionGenome &g, int n_p, bool t_mismatch = true)
+    {
+        std::string r = g.read;
+        for (int q = 55; q >= 0; --q) {
+            r[q] = r[q + 4];
+            if (q == 5 || q == 15 || q == 25) r[q] = std::string("CATG")[std::string("ACGT").find(r[q])];
+        }
+        g.read = r;
+        char p_gap = 'A'; // neither R's base 79 nor 80, so P's deletion has one place
+        for (char base : std::string("ACGT"))
+            if (base != r[79] && base != r[80]) { p_gap = base; break; }
+        p_seg = r.substr(0, 80) + std::string(2, p_gap) + r.substr(80);
+        for (int k = 0; k < n_p; ++k) p.push_back(g.add(p_seg));
+        std::string t = r.substr(0, 60) + r.substr(56, 4) + r.substr(60);
+        if (t_mismatch) t[s_off] = std::string("CATG")[std::string("ACGT").find(r[75])];
+        t_at = g.add(t);
+        int a_mm = 0;
+        for (int q = 0; q < 100; ++q) a_mm += q != 75 && r[q] != t[4 + q];
+        REQUIRE(a_mm == 3);
+    }
+};
+
+} // namespace
+
+TEST_CASE("aln_known_snvs: under positive -e a window row past the window search's own ceiling hides no row within it"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // A window search under positive -e keeps the read's -n (BWA_MODE_KEEP_DIFF), so it can find a
+    // row past its own top-2 ceiling (its first hit's differences + 1), which stock's search would
+    // not have reported, before a row at the same SA interval within it. Stock's duplicate check
+    // would then drop the second row. -n 4 -o 1 -e 5 -M 2 -O 4 -E 1 -v 3; a deletion of L bases
+    // costs 4 + (L - 1) with one difference (KsTandem):
+    // P: 5, one difference: the read's best, with a site 30 bases before it, so it is in a window
+    //    and is the window search's first hit too (ceiling 2, as the merged ceiling; score cut 7).
+    // T, with a site at its mismatch whose ALT is R's base: B is 7 with the ALT (one difference;
+    //    9 on the reference, past the main search's score cut), and A is 6 with the ALT (three
+    //    differences, past both ceilings).
+    // The window search finds P, then A, then B at A's row. With B the window contributes a
+    // competitor (X1:i:1); without it, only A, which the merged ceiling drops, so the read would
+    // keep its stock record.
+    // The guarantee is relative to the window search's own ceiling only. Without the site before
+    // P, A is the window search's first hit, so it is within its own ceiling (4), keeps stock's
+    // rules and drops B as its duplicate, though the merged ceiling (2, from P on the reference)
+    // then drops A: that read keeps its stock record (second subcase).
+    KsDeletionGenome g("ks_e_window_duplicate");
+    const KsTandem f(g, 1);
+    const int p = f.p[0], t_at = f.t_at;
+    g.build();
+    const std::string t_site = g.site(t_at + KsTandem::s_off, g.read[75]);
+    const std::vector<std::string> opts = {"-n", "4", "-o", "1", "-e", "5", "-M", "2", "-O", "4", "-E", "1",
+        "-l", "1024", "-v", "3"};
+    const auto stock = g.align(opts, "", "stock");
+    REQUIRE(stock[3] == std::to_string(p + 1)); REQUIRE(stock[5] == "80M2D20M");
+    REQUIRE(tag(stock, "X0:i:") == "X0:i:1"); REQUIRE(tag(stock, "X1:i:") == "X1:i:0");
+    REQUIRE(stock[4] == "37");
+    std::string err;
+    SUBCASE("a row past the window search's own ceiling") {
+        const std::string vcf = write_vcf(g.dir + "/s.vcf", {g.site(p - 30), t_site});
+        const auto got = g.align(opts, vcf, "credited", &err);
+        CAPTURE(tag(got, "XA:Z:")); CAPTURE(t_at);
+        CHECK(err.find(" 1 reads credited, 0 at a site with no change, 0 kept stock") != std::string::npos);
+        CHECK(got[1] == "0"); CHECK(got[3] == std::to_string(p + 1)); CHECK(got[5] == "80M2D20M");
         CHECK(tag(got, "X0:i:") == "X0:i:1");
         CHECK(tag(got, "X1:i:") == "X1:i:1");
-        CHECK(got[4] == "23");
-        CHECK(tag(got, "XA:Z:") == "XA:Z:c1,+" + std::to_string(l + 1) + ",50M6D50M,6;");
+        CHECK(got[4] == "23"); // bwa_approx_mapQ: a unique best and one competitor (c2 = 1)
+        // B alone, from T's start, with its reference edit distance (four deleted bases and the
+        // site's mismatch); refinement places its deletion just after the period's last break (read
+        // base 25).
+        const std::string xa = "XA:Z:c1,+" + std::to_string(t_at + 1) + ",26M4D74M,5;";
+        CHECK(tag(got, "XA:Z:") == xa);
+        // The complete record: stock's with B as a competitor.
+        std::vector<std::string> want = stock;
+        want[4] = "23";
+        set_tag(want, "X1:i:1");
+        REQUIRE(tag(stock, "XA:Z:").empty());
+        want.push_back(xa); // XA is the last tag
+        CHECK(got == want);
+    }
+    SUBCASE("a first hit within its own ceiling keeps stock's duplicate rule") {
+        const std::string vcf = write_vcf(g.dir + "/t.vcf", {t_site});
+        CHECK(g.align(opts, vcf, "first_hit", &err) == stock);
+        CHECK(err.find(" 0 reads credited, 1 at a site with no change, 0 kept stock") != std::string::npos);
+    }
+}
+
+TEST_CASE("aln_known_snvs: under positive -e a second main search's row past its own ceiling hides no row within it"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // The same for a second search of the main index (ks_research sets BWA_MODE_KEEP_DIFF under
+    // positive -e). -n 4 -o 1 -e 5 -d 0 -M 2 -O 4 -E 1 -v 3 (KsTandem, T without its mismatch):
+    // P: 5, one difference, the read's best and the main search's first hit: ceiling 2, score cut 7.
+    // C: P with a mismatch at read base 90, at a site whose ALT is R's base: 7 on the reference
+    //    (stock's first pass finds it, which the test requires) and 5 with the ALT, so the window
+    //    contributes and, the ceiling being below -n, the main index is searched again.
+    // A: 6, three differences, past the ceiling: only the second search reports it.
+    // B: 7, one difference, at A's SA row. Under -d 0 a budget of 2 extends a deletion to two bases
+    //    only, so the first pass cannot reach B's four; the second search finds it after A.
+    // With B the read has a competitor (X1:i:1); under stock's duplicate rule A would hide it, and
+    // the merged ceiling then drops A.
+    KsDeletionGenome g("ks_e_research_duplicate");
+    const KsTandem f(g, 1, false);
+    const int p = f.p[0];
+    std::string c_seg = f.p_seg;
+    const int c_off = 90 + 2; // read base 90, after the two deleted bases
+    c_seg[c_off] = std::string("CATG")[std::string("ACGT").find(c_seg[c_off])];
+    const int c = g.add(c_seg);
+    g.build();
+    const std::string vcf = write_vcf(g.dir + "/s.vcf", {g.site(c + c_off, g.read[90])});
+    const std::vector<std::string> opts = {"-n", "4", "-o", "1", "-e", "5", "-d", "0", "-M", "2", "-O", "4",
+        "-E", "1", "-l", "1024", "-v", "3"};
+    const auto stock = g.align(opts, "", "stock");
+    CAPTURE(tags_of(stock)); CAPTURE(p); CAPTURE(c); CAPTURE(f.t_at);
+    REQUIRE(stock[3] == std::to_string(p + 1)); REQUIRE(stock[5] == "80M2D20M");
+    REQUIRE(tag(stock, "X0:i:") == "X0:i:1"); REQUIRE(tag(stock, "X1:i:") == "X1:i:1");
+    const std::string c_xa = "c1,+" + std::to_string(c + 1) + ",80M2D20M,3;"; // two deleted bases and the site
+    REQUIRE(tag(stock, "XA:Z:") == "XA:Z:" + c_xa); // stock's first pass finds C but not B
+    std::string err;
+    const auto got = g.align(opts, vcf, "credited", &err);
+    CAPTURE(tags_of(got));
+    CHECK(err.find(" 1 reads credited, 0 at a site with no change, 0 kept stock") != std::string::npos);
+    // The complete record: stock's with C tied at the best (X0:i:2, a repeat, MAPQ 0) and B as the
+    // one competitor, from T's start with its reference edit distance (four deleted bases).
+    std::vector<std::string> want = stock;
+    want[4] = "0";
+    set_tag(want, "XT:A:R");
+    set_tag(want, "X0:i:2");
+    set_tag(want, "X1:i:1");
+    set_tag(want, "XA:Z:" + c_xa + "c1,+" + std::to_string(f.t_at + 1) + ",26M4D74M,4;");
+    CHECK(got == want);
+}
+
+TEST_CASE("aln_known_snvs: under -N a positive -e leaves stock's duplicate rule in both searches"
+          * doctest::test_suite("unit/aln_known_snvs")) {
+    // Under -N no search takes a ceiling and the merge keeps every hit within -n, so neither the
+    // window search nor a second search sets BWA_MODE_KEEP_DIFF: in a tandem repeat the gapped row
+    // that stock drops as a duplicate of the ungapped row at its SA interval stays dropped. With the
+    // bit it would be added as a second, overlapping locus (one more X1/XA entry, a lower MAPQ).
+    // -N -n 4 -o 1 -e 5 -M 2 -O 4 -E 1 -v 3 (KsTandem): on the reference A is 8 (four mismatches)
+    // and B 9 (two differences); with the site's ALT A is 6 (three) and B 7 (one). Every search
+    // finds A before B.
+    std::vector<std::string> opts = {"-N", "-n", "4", "-o", "1", "-e", "5", "-M", "2", "-O", "4", "-E", "1",
+        "-l", "1024", "-v", "3"};
+    int n_p = 1;
+    SUBCASE("the window search") {
+        // One P (5), the best. The main search runs to -n and finds A; the window search finds A at
+        // a lower cost, so the window contributes, and nothing is searched again.
+    }
+    // A site 30 bases before P puts it in a window, so P (one difference) is the window search's
+    // first hit too and A is past the ceiling P would set: the case the bit changes.
+    SUBCASE("a second main search") {
+        // -R 1 and two copies of P: the main search ends on its -R stop before A, and the window's A
+        // has it run again without the stop (ks_research), which finds A and then B's row.
+        n_p = 2;
+        opts.insert(opts.end(), {"-R", "1"});
+    }
+    KsDeletionGenome g("ks_e_nonstop_duplicate");
+    const KsTandem f(g, n_p);
+    g.build();
+    const std::string vcf = write_vcf(g.dir + "/s.vcf",
+        {g.site(f.p[0] - 30), g.site(f.t_at + KsTandem::s_off, g.read[75])});
+    const auto stock = g.align(opts, "", "stock");
+    CAPTURE(tags_of(stock)); CAPTURE(f.t_at);
+    const std::string a_xa = "c1,+" + std::to_string(f.t_at + 4 + 1) + ",100M,4;"; // A: three breaks and the site
+    std::string err;
+    const auto got = g.align(opts, vcf, "credited", &err);
+    CAPTURE(tags_of(got));
+    CHECK(err.find(" 1 reads credited, 0 at a site with no change, 0 kept stock") != std::string::npos);
+    CHECK(tag(got, "XA:Z:").find(",26M4D74M,") == std::string::npos); // no B
+    if (n_p == 1) {
+        // Stock's record already has A as P's one competitor; crediting only lowers A's cost.
+        REQUIRE(stock[3] == std::to_string(f.p[0] + 1)); REQUIRE(stock[5] == "80M2D20M");
+        REQUIRE(tag(stock, "X0:i:") == "X0:i:1"); REQUIRE(tag(stock, "X1:i:") == "X1:i:1");
+        REQUIRE(tag(stock, "XA:Z:") == "XA:Z:" + a_xa);
+        CHECK(got == stock);
+    } else {
+        // Stock's record is the two P; the second search adds A as their one competitor.
+        REQUIRE(tag(stock, "X0:i:") == "X0:i:2"); REQUIRE(tag(stock, "XT:A:") == "XT:A:R");
+        const std::string p1 = std::to_string(f.p[0] + 1), p2 = std::to_string(f.p[1] + 1);
+        REQUIRE((stock[3] == p1 || stock[3] == p2));
+        const std::string other_p = "c1,+" + (stock[3] == p1 ? p2 : p1) + ",80M2D20M,2;";
+        REQUIRE(tag(stock, "XA:Z:") == "XA:Z:" + other_p);
+        std::vector<std::string> want = stock;
+        set_tag(want, "XA:Z:" + other_p + a_xa);
+        CHECK(got == want);
     }
 }
 

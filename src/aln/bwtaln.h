@@ -6,7 +6,7 @@
  * bwa_cigar_t is widened from 16 to 32 bits; the .sai/BAM-input declarations and the
  * extern "C" block are dropped. Known-SNV metadata extends alternative hits, and reads
  * carry plain-search work-limit completeness. An internal mode bit (BWA_MODE_KEEP_DIFF) lets the
- * plain known-SNV ALT-window search keep its difference budget. See README.md. */
+ * plain known-SNV ALT-window search and second searches keep their difference budget. See README.md. */
 #ifndef BWA_MEM3_ALN_BWTALN_H
 #define BWA_MEM3_ALN_BWTALN_H
 
@@ -128,12 +128,19 @@ typedef struct {
 #define BWA_MODE_BAM_READ1  0x80
 #define BWA_MODE_BAM_READ2  0x100
 #define BWA_MODE_IL13       0x200
-// Internal, never a user option (ks_window_opt sets it under positive -e): the search's first hit
-// sets its score cut as usual and best-score hits still count toward the -R stop, but it does not
-// tighten its difference budget to the top-2 ceiling, so the read's original budget keeps bounding
-// a long deletion (-d). The -R count can therefore include best-score hits past that ceiling,
-// which the ceiling would have pruned. The caller applies the ceiling to the hits it retains. Read
-// by gap_job_hit only; upstream's bwt_match_gap ignores it.
+// Internal, never a user option (ks_window_opt and ks_research set it under positive -e without
+// the user's -N): the search's first hit sets its score cut as usual and best-score hits still
+// count toward the -R stop, but it does not tighten its difference budget to the top-2 ceiling, so
+// the read's original budget keeps bounding a long deletion (-d). The -R count can therefore
+// include best-score hits past that ceiling, which the ceiling would have pruned. The caller
+// applies a ceiling to the hits it retains, so the search reports hits stock's would not, and
+// stock's duplicate check and interval shadowing would let those hide hits the caller keeps. A hit
+// past the search's own ceiling (its first hit's differences + 1) therefore shadows nothing, and
+// makes a later gapped hit at its SA interval a duplicate only if it has no more differences. Hits
+// within that ceiling keep stock's rules. The guarantee is relative to the search's own ceiling,
+// not the caller's: where the caller's is tighter, a hit between the two (the first hit can be
+// one) still hides what stock's rules let it hide. Read by gap_job_hit only; upstream's
+// bwt_match_gap ignores it.
 #define BWA_MODE_KEEP_DIFF  0x400
 
 typedef struct {

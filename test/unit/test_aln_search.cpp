@@ -28,6 +28,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <tuple>
 #include <random>
 #include <map>
 #include <memory>
@@ -2056,10 +2057,12 @@ TEST_CASE("aln_search: gap_scores_fit holds only when no score within the limits
     free(o);
 }
 
-// BWA_MODE_KEEP_DIFF (the plain --known-snvs ALT-window search under positive -e, ks_window_opt):
-// the first hit leaves the read's difference budget as it is instead of tightening it to the top-2
-// ceiling, but still sets the score cut (best + M) and counts toward the -R stop.
-TEST_CASE("aln_search: BWA_MODE_KEEP_DIFF skips only the top-2 ceiling; the score cut and -R stop still apply"
+// BWA_MODE_KEEP_DIFF (under positive -e without -N: the plain --known-snvs ALT-window search,
+// ks_window_opt, and the second searches, ks_research, which also set NONSTOP and so take no cut
+// from their own hits anyway): the first hit leaves the read's difference budget as it is instead
+// of tightening it to the top-2 ceiling, but still sets the score cut (best + M) and counts toward
+// the -R stop. What the bit changes for hits past that ceiling is in the tests below.
+TEST_CASE("aln_search: BWA_MODE_KEEP_DIFF takes no top-2 ceiling; the score cut and -R stop still apply"
           * doctest::test_suite("unit/aln_search")) {
     uint32_t st = 4242;
     const std::string a = aln_test::lcg_dna(st, 60), b = aln_test::lcg_dna(st, 60);
@@ -2141,4 +2144,220 @@ TEST_CASE("aln_search: BWA_MODE_KEEP_DIFF skips only the top-2 ceiling; the scor
         }
         CHECK(same_aln(keep->seqs[0].aln[0], stock->seqs[0].aln[0]));
     }
+}
+
+namespace {
+
+// One read's search as a job (gap_job_start/gap_job_run), prepared as bwa_cal_sa_reg_gap does,
+// with the widths gap_shadow left behind when it ended.
+struct KeepDiffRun {
+    std::vector<ba::bwt_aln1_t> aln;
+    std::vector<ba::bwt_width_t> width;
+};
+
+KeepDiffRun run_job(const ba::bwt_t *bwt, const std::string &read, const ba::gap_opt_t &opt)
+{
+    const std::vector<uint8_t> codes = to_codes(read);
+    const int len = (int)codes.size();
+    REQUIRE(len <= opt.seed_len); // no seeding
+    KeepDiffRun out;
+    out.width.resize(len + 1);
+    ba::bwt_cal_width(bwt, len, codes.data(), out.width.data());
+    std::vector<uint8_t> cseq(len + 1);
+    for (int k = 0; k < len; ++k) cseq[k] = codes[k] > 3 ? 4 : 3 - codes[k];
+    ba::gap_job_t j;
+    memset(&j, 0, sizeof j);
+    j.opt = opt;
+    j.opt.seed_len = 0x7fffffff;
+    j.len = len;
+    j.seq = cseq.data();
+    j.width = out.width.data();
+    j.seed_width = nullptr;
+    ba::gap_pool_t pool;
+    ba::gap_init_pool(&pool, ba::ALN_POOL_KEEP);
+    j.stack = ba::gap_init_cstack(opt.max_diff, opt.max_gapo, opt.max_gape, &opt, &pool);
+    if (!ba::gap_job_start(&j, bwt)) {
+        int guard = 0;
+        while (!ba::gap_job_run(&j, bwt)) REQUIRE(++guard < 100000000);
+    }
+    out.aln.assign(j.aln, j.aln + j.n_aln);
+    free(j.aln);
+    ba::gap_destroy_cstack(j.stack);
+    ba::gap_destroy_pool(&pool);
+    return out;
+}
+
+// A tandem repeat in which a gapped and an ungapped alignment of the read end at the same reference
+// base, so they share one SA row. The read r is 60 bases: its first 40 are periodic with period 4
+// except at the bases in `breaks`, its last 20 random. The text holds:
+// P: r with p_deleted extra bases after its base 50 (a deletion in the read's alignment).
+// T: r with r[36..40) inserted after its base 40. Two alignments end at T's end: B, r from T's
+//    start with those four bases deleted, and A, r ungapped over T's last 60 bases (from
+//    t_start + 4), which mismatches only at the breaks in the period.
+struct TandemText {
+    std::string r, text;
+    int64_t p_start = 0, t_start = 0;
+
+    explicit TandemText(std::initializer_list<int> breaks, int p_deleted = 2)
+    {
+        uint32_t st = 9091;
+        r.assign(60, 'A');
+        const std::string unit = aln_test::lcg_dna(st, 4), tail = aln_test::lcg_dna(st, 20);
+        for (int q = 0; q < 4; ++q) r[36 + q] = unit[q];
+        for (int q = 35; q >= 0; --q) {
+            r[q] = r[q + 4];
+            if (std::find(breaks.begin(), breaks.end(), q) != breaks.end())
+                r[q] = std::string("CATG")[std::string("ACGT").find(r[q])];
+        }
+        for (int q = 0; q < 20; ++q) r[40 + q] = tail[q];
+        text = aln_test::lcg_dna(st, 300);
+        p_start = (int64_t)text.size();
+        text += r.substr(0, 50) + aln_test::lcg_dna(st, p_deleted) + r.substr(50) + aln_test::lcg_dna(st, 300);
+        t_start = (int64_t)text.size();
+        const std::string t = r.substr(0, 40) + r.substr(36, 4) + r.substr(40);
+        text += t + aln_test::lcg_dna(st, 300);
+        int a_mm = 0;
+        for (int q = 0; q < 60; ++q) a_mm += r[q] != t[4 + q];
+        REQUIRE(a_mm == (int)breaks.size());
+    }
+};
+
+std::tuple<int, int, int, int, int, int> hit_counts(const ba::bwt_aln1_t &x)
+{
+    return std::make_tuple((int)x.n_mm, (int)x.n_gapo, (int)x.n_gape, (int)x.n_ins, (int)x.n_del, (int)x.score);
+}
+
+bool same_widths(const KeepDiffRun &a, const KeepDiffRun &b)
+{
+    if (a.width.size() != b.width.size()) return false;
+    for (size_t i = 0; i < a.width.size(); ++i)
+        if (a.width[i].w != b.width[i].w || a.width[i].bid != b.width[i].bid) return false;
+    return true;
+}
+
+} // namespace
+
+// BWA_MODE_KEEP_DIFF searches (the plain --known-snvs ALT-window search and the second searches,
+// under positive -e without -N) keep the read's difference budget, so they report hits past their
+// own top-2 ceiling (their first hit's differences + 1), which stock's search would not, and the
+// caller then filters their hits by a difference cap. Stock's duplicate check drops a gapped hit
+// whose SA interval an earlier hit has, and gap_shadow narrows the widths for the bases an added
+// hit matched after its last difference; both assume the earlier hit is kept. So a hit past the
+// search's own ceiling must not hide one within it.
+TEST_CASE("aln_search: under BWA_MODE_KEEP_DIFF a hit past the search's own ceiling hides no hit within it"
+          * doctest::test_suite("unit/aln_search")) {
+    // -n 3 -o 1, positive -e (-e 5), -M 2 -O 4 -E 1, default -d: a deletion of L bases costs
+    // 4 + (L - 1) with one difference. TandemText with breaks at bases 5, 15 and 25:
+    // P: 5, one difference: the first hit, so the top-2 ceiling is 2 and the score cut 7.
+    // B: 7, one difference; within the ceiling.
+    // A: 6, three differences; past the ceiling. Its third difference uses up the budget, so it
+    //    ends on the exact-match tail, the only way a hit reaches gap_shadow with bases left after
+    //    its last difference (a child pushed on a match resets last_diff_pos to 0).
+    // Stock's search takes the ceiling: it finds P and B. A budget-keeping search also finds A, at a
+    // lower score than B: B must still be added, and A, which the caller will drop, must not narrow
+    // the widths.
+    const TandemText f({5, 15, 25});
+    const std::string &r = f.r;
+    const int64_t p_start = f.p_start, t_start = f.t_start;
+    SearchIndex ix({{"k1", f.text}});
+    ba::gap_opt_t opt = make_opt(3, 1);
+    opt.s_mm = 2; opt.s_gapo = 4; opt.s_gape = 1; opt.seed_len = 1024;
+    opt.mode &= ~BWA_MODE_GAPE; opt.max_gape = 5;
+    auto counts = hit_counts;
+    const auto p_counts = std::make_tuple(0, 1, 1, 0, 2, 5), mm3_counts = std::make_tuple(3, 0, 0, 0, 0, 6),
+               b_counts = std::make_tuple(0, 1, 3, 0, 4, 7);
+    const KeepDiffRun stock = run_job(ix.bwt, r, opt);
+    // gap_job_run without the bit is bwt_match_gap (the parity tests): P, then B.
+    REQUIRE(stock.aln.size() == 2);
+    CHECK(counts(stock.aln[0]) == p_counts);
+    check_planted(ix.bwt, stock.aln[0], p_start, 62);
+    CHECK(counts(stock.aln[1]) == b_counts);
+    check_planted(ix.bwt, stock.aln[1], t_start, 64);
+    opt.mode |= BWA_MODE_KEEP_DIFF;
+    const KeepDiffRun keep = run_job(ix.bwt, r, opt);
+    // P, A, then B, though B shares A's SA row (stock's duplicate check would have dropped B).
+    REQUIRE(keep.aln.size() == 3);
+    CHECK(same_aln(keep.aln[0], stock.aln[0]));
+    CHECK(counts(keep.aln[1]) == mm3_counts);
+    check_planted(ix.bwt, keep.aln[1], t_start + 4, 60);
+    CHECK(same_aln(keep.aln[2], stock.aln[1]));
+    CHECK(keep.aln[1].k == keep.aln[2].k); CHECK(keep.aln[1].l == keep.aln[2].l);
+    // The widths are as the stock search left them: A, past the ceiling, did not narrow them.
+    CHECK(same_widths(keep, stock));
+    // Control: a search that takes no ceiling but keeps stock's rules (NONSTOP alone, which also
+    // takes no score cut, so it can go on to hits past the score cut) finds P and then A as its
+    // first two hits, and never adds a gapped hit at A's SA row: B is dropped as A's duplicate. Its
+    // widths end up narrower than the stock search's; A's shadow is one cause, but the hits it adds
+    // after A shadow too, so the widths alone do not show which.
+    ba::gap_opt_t nonstop = opt;
+    nonstop.mode = (nonstop.mode & ~BWA_MODE_KEEP_DIFF) | BWA_MODE_NONSTOP;
+    const KeepDiffRun ctl = run_job(ix.bwt, r, nonstop);
+    REQUIRE(ctl.aln.size() >= 2);
+    CHECK(same_aln(ctl.aln[0], keep.aln[0]));
+    CHECK(same_aln(ctl.aln[1], keep.aln[1]));
+    bool ctl_b = false;
+    for (const ba::bwt_aln1_t &x : ctl.aln) ctl_b |= x.k == keep.aln[2].k && x.l == keep.aln[2].l && x.n_gapo > 0;
+    CHECK_FALSE(ctl_b);
+    CHECK_FALSE(same_widths(ctl, stock));
+}
+
+TEST_CASE("aln_search: under BWA_MODE_KEEP_DIFF a hit within the search's own ceiling keeps stock's duplicate rule"
+          * doctest::test_suite("unit/aln_search")) {
+    // Two alignments that end at the same reference base are reported once when the earlier one is
+    // within the search's own top-2 ceiling, as stock reports them, whatever their differences:
+    // the caller's cap can keep both, and they would then count as two loci.
+    // -n 3 -o 1, positive -e (-e 5), -M 3 -O 4 -E 1. TandemText with breaks at bases 5 and 15:
+    // P: 5, one difference: the first hit, so the top-2 ceiling is 2 and the score cut 8.
+    // A: 6, two differences; within the ceiling.
+    // B: 7, one difference, fewer than A, at A's SA row.
+    // Stock's search finds P and A and drops B as A's duplicate. So does a budget-keeping search:
+    // its hits are stock's. (Its widths need not be: stock's A spends the last of the tightened
+    // budget and ends on the exact-match tail, so it shadows, while here A has budget left and
+    // ends on a match child, whose last_diff_pos is 0.)
+    const TandemText f({5, 15});
+    SearchIndex ix({{"k1", f.text}});
+    ba::gap_opt_t opt = make_opt(3, 1);
+    opt.s_mm = 3; opt.s_gapo = 4; opt.s_gape = 1; opt.seed_len = 1024;
+    opt.mode &= ~BWA_MODE_GAPE; opt.max_gape = 5;
+    const KeepDiffRun stock = run_job(ix.bwt, f.r, opt);
+    REQUIRE(stock.aln.size() == 2);
+    CHECK(hit_counts(stock.aln[0]) == std::make_tuple(0, 1, 1, 0, 2, 5)); // P
+    check_planted(ix.bwt, stock.aln[0], f.p_start, 62);
+    CHECK(hit_counts(stock.aln[1]) == std::make_tuple(2, 0, 0, 0, 0, 6)); // A
+    check_planted(ix.bwt, stock.aln[1], f.t_start + 4, 60);
+    opt.mode |= BWA_MODE_KEEP_DIFF;
+    const KeepDiffRun keep = run_job(ix.bwt, f.r, opt);
+    CAPTURE(keep.aln.size());
+    REQUIRE(keep.aln.size() == 2);
+    CHECK(same_aln(keep.aln[0], stock.aln[0]));
+    CHECK(same_aln(keep.aln[1], stock.aln[1]));
+}
+
+TEST_CASE("aln_search: under BWA_MODE_KEEP_DIFF a past-ceiling hit still hides a gapped hit with more differences"
+          * doctest::test_suite("unit/aln_search")) {
+    // Count gap extensions as differences (GAPE), -n 4 -o 1, -M 3 -O 7 -E 1:
+    // P: 7, one deleted base, one difference: the first hit, so the ceiling is 2 and score cut 10.
+    // A: 9, three mismatches, past the ceiling.
+    // B: 10, four deleted bases, four differences, at A's SA row; A must still suppress it.
+    const TandemText f({5, 15, 25}, 1);
+    SearchIndex ix({{"k1", f.text}});
+    ba::gap_opt_t opt = make_opt(4, 1);
+    opt.s_mm = 3; opt.s_gapo = 7; opt.s_gape = 1; opt.seed_len = 1024;
+    opt.mode |= BWA_MODE_GAPE; opt.max_gape = 5;
+    const KeepDiffRun stock = run_job(ix.bwt, f.r, opt);
+    REQUIRE(stock.aln.size() == 1); // Both A and B are past stock's tightened difference budget.
+    CHECK(hit_counts(stock.aln[0]) == std::make_tuple(0, 1, 0, 0, 1, 7));
+    check_planted(ix.bwt, stock.aln[0], f.p_start, 61);
+    opt.mode |= BWA_MODE_KEEP_DIFF;
+    const KeepDiffRun keep = run_job(ix.bwt, f.r, opt);
+    REQUIRE(keep.aln.size() >= 2);
+    CHECK(same_aln(keep.aln[0], stock.aln[0]));
+    CHECK(hit_counts(keep.aln[1]) == std::make_tuple(3, 0, 0, 0, 0, 9));
+    check_planted(ix.bwt, keep.aln[1], f.t_start + 4, 60);
+    for (const ba::bwt_aln1_t &x : keep.aln) {
+        INFO("mm=" << x.n_mm << " gapo=" << x.n_gapo << " gape=" << x.n_gape
+             << " del=" << x.n_del << " score=" << x.score);
+        CHECK_FALSE((x.k == keep.aln[1].k && x.l == keep.aln[1].l && x.n_gapo > 0));
+    }
+    CHECK(keep.aln.size() == 2); // P, then A; B is a duplicate even though A is past the ceiling.
 }

@@ -30,14 +30,27 @@ rule, and under positive `-e` the first ALT-window search also keeps that budget
 past the ceiling, which the merge drops). A longer deletion within the merged ceiling is then
 within the window search's discovery budget, though that search can still stop on `-R` before it
 reaches the deletion; a stop within the merged best plus `-M` runs the window search again. The
-main search's first pass keeps stock's first-hit ceiling, and no rule searches it again for a
-deletion that ceiling cut short, so on the reference such a deletion is found only where stock
-finds it: the windows keep the discovery budget for a credited read's long-deletion competitors
-and the reference does not, and a site among a deletion's deleted bases can add that deletion as
-a competitor on its own. Either way the merged cuts decide what is retained: without `-N`, with
-more than `-R` loci at the merged best only that stratum is kept, as stock keeps it, so a worse
-deletion found on either index is dropped. A follow-up will search the main index again in that case. Qualifying
-original and recovered hits now contribute to the final merge, so such a deletion can remain in
+main search's first pass keeps stock's first-hit ceiling, so since [#894](https://github.com/fg-labs/bwa-mem3/pull/894), under positive `-e`, without `-N`, a
+read a window contributes to is searched again on the reference with its full difference budget (the
+merged score cut, no ceiling) whenever that ceiling is below `-n`; the reference search then runs
+with the same difference budget as the window searches. If only that rule ran the second search and
+the windows then add nothing to it, the read keeps its stock record, so a site among a deletion's
+deleted bases, which counts as covered, no longer adds that deletion on its own. Reads no window
+contributes to keep stock's first pass. The two indexes can still find different long deletions in
+two cases. The budget bounds a deletion's extension only where the partial match occurs at least
+`-d` times in the index being searched, so the much smaller window index can extend a deletion past
+what `-n` allows where the reference cannot. And a main search that ended on its `-R` stop is not
+searched again for the deletion bound while the merged best still has more than `-R` loci: only that
+stratum is kept, and a second search, which takes no `-R` stop, could leave the read incomplete
+(`-m`, the 256-locus cap) where the stop left it credited. Under positive `-e` without `-N`, the
+window search and every second search also let no row past their own ceiling (their first hit's
+differences plus one) hide a row within it that shares its suffix-array interval, as two alignments
+ending at the same reference base do; stock's duplicate check and interval shadowing assume the
+first row is kept. Rows within a search's own ceiling keep stock's rules, also where the merged
+ceiling is tighter, and under `-N` every search keeps them. On either index the merged cuts decide
+what is retained: without `-N`, with more than `-R` loci at the merged best only that stratum is
+kept, as stock keeps it, so a worse deletion is dropped wherever it was found. Qualifying original
+and recovered hits now contribute to the final merge, so such a deletion can remain in
 `X1`, `XA` and pairing candidates. The `--meth --known-snvs` main search likewise keeps its
 original discovery difference budget under positive `-e`, while the top-2 ceiling still filters
 retention and `-R` counts. Tightening discovery could otherwise omit an inexpensive longer

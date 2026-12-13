@@ -659,9 +659,11 @@ static GAP_HOT int gap_job_start_t(gap_job_t *j, const bwt_t *bwt)
 
 int gap_job_start(gap_job_t *j, const bwt_t *bwt) { return gap_job_start_t<AlnStock>(j, bwt); }
 
-/* bwt_match_gap's action for a found hit (entry e, SA interval [k, l]), except that under
- * BWA_MODE_KEEP_DIFF the first hit leaves max_diff as it is. Returns 1 where bwt_match_gap
- * breaks out of its loop (top2b behaviour). */
+/* bwt_match_gap's action for a found hit (entry e, SA interval [k, l]), except under
+ * BWA_MODE_KEEP_DIFF: the first hit leaves max_diff as it is, and a hit past the search's own
+ * top-2 ceiling (its first hit's differences + 1) shadows nothing and makes a later gapped hit at
+ * its interval a duplicate only if it has no more differences than that hit (below). Returns 1
+ * where bwt_match_gap breaks out of its loop (top2b behaviour). */
 template <class P>
 static GAP_COLD int gap_job_hit(gap_job_t *J, const bwt_t *bwt, const gap_entry_t *e, bwtint_t k, bwtint_t l)
 {
@@ -676,21 +678,41 @@ static GAP_COLD int gap_job_hit(gap_job_t *J, const bwt_t *bwt, const gap_entry_
 		// BWA_MODE_KEEP_DIFF (not in upstream, so bwt_match_gap does not read it): under positive -e
 		// the budget also bounds a long deletion's extension once its partial match has at least -d
 		// occurrences (gap_job_step; -e bounds it too), so a search whose hits are filtered by the
-		// ceiling afterwards (the plain --known-snvs ALT-window search) keeps the read's original
-		// budget.
+		// ceiling afterwards (the plain --known-snvs ALT-window search without -N; ks_research,
+		// which takes no ceiling anyway under NONSTOP) keeps the read's original budget.
 		if (!(opt->mode & (BWA_MODE_NONSTOP | BWA_MODE_KEEP_DIFF)))
 			J->max_diff = (J->best_diff + 1 > opt->max_diff)? opt->max_diff : J->best_diff + 1; // top2 behaviour
 	}
 	if (score == J->best_score) J->best_cnt += l - k + 1;
 	else if (J->best_cnt > opt->max_top2) { J->top2b = 1; return 1; } // top2b behaviour
+	// BWA_MODE_KEEP_DIFF: the caller filters this search's hits by a difference cap afterwards,
+	// which can be tighter than the budget the search ran with. Stock's duplicate check and
+	// gap_shadow both assume an earlier hit is kept, so a hit that cap drops could hide one it
+	// keeps at the same SA interval (gapped rows in a tandem repeat). Under the bit, a hit past the
+	// search's own top-2 ceiling (its first hit's differences + 1, which stock's search would never
+	// have reported) does not shadow its rows, and makes a later gapped hit a duplicate only if it
+	// has no more differences than that hit (any cap that keeps the later hit then keeps it too).
+	// A hit within that ceiling keeps stock's rules, so two alignments that end at the same
+	// reference base are still reported once when both would pass. That is the whole guarantee:
+	// the ceiling is this search's own, not the caller's cap, which this search cannot know (it
+	// depends on the other index's hits and on what this search finds later). So where the cap is
+	// tighter than this ceiling, a hit between the two, which the first hit can be, still hides
+	// what stock's rules let it hide.
+	const int keep = opt->mode & BWA_MODE_KEEP_DIFF;
+	const int gape = (opt->mode & BWA_MODE_GAPE) != 0;
+	const int diffs = e->n_mm + e->n_gapo + (gape ? e->n_gape : 0);
 	if (e->n_gapo) { // check whether the hit has been found. this may happen when a gap occurs in a tandem repeat
-		for (j = 0; j != J->n_aln; ++j)
-			if (J->aln[j].k == k && J->aln[j].l == l) break;
+		for (j = 0; j != J->n_aln; ++j) {
+			if (J->aln[j].k != k || J->aln[j].l != l) continue;
+			const int prev_diffs = J->aln[j].n_mm + J->aln[j].n_gapo + (gape ? J->aln[j].n_gape : 0);
+			if (!keep || prev_diffs <= diffs || prev_diffs <= J->best_diff + 1) break;
+		}
 		if (j < J->n_aln) do_add = 0;
 	}
 	if (do_add) { // append
 		bwt_aln1_t *p;
-		gap_shadow(l - k + 1, J->len, bwt->seq_len, e->last_diff_pos, J->width);
+		if (!keep || diffs <= J->best_diff + 1)
+			gap_shadow(l - k + 1, J->len, bwt->seq_len, e->last_diff_pos, J->width);
 		if (J->n_aln == J->m_aln) {
 			J->m_aln <<= 1;
 			J->aln = (bwt_aln1_t*)aln_realloc(J->aln, J->m_aln * sizeof(bwt_aln1_t));

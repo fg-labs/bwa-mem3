@@ -721,8 +721,10 @@ namespace {
 
 /* Reruns one read's stock search with fixed score cut best + M (none for INT32_MAX) and no -R
  * stop. Keep the read's original difference budget: stock's deletion extension also uses it as
- * a length bound when explicit -e makes extensions free. The merge applies its difference cap
- * only to retention. Returns caller-owned hits and *n, or null with *n = -1 on the -m bound. */
+ * a length bound when positive -e makes extensions free. The merge applies its difference cap
+ * only to retention; under positive -e, unless the user gave -N (the merge then has no cap), the
+ * search runs with BWA_MODE_KEEP_DIFF, so a hit past its own top-2 ceiling does not hide one within
+ * it (gap_job_hit). Returns caller-owned hits and *n, or null with *n = -1 on the -m bound. */
 bwt_aln1_t *ks_research(const bwt_t *bwt, const gap_opt_t *opt, const ubyte_t *seq, int len, int best, int *n)
 {
 	gap_job_t j = gap_job_t();
@@ -730,6 +732,10 @@ bwt_aln1_t *ks_research(const bwt_t *bwt, const gap_opt_t *opt, const ubyte_t *s
 	if (opt->fnr > 0.0) j.opt.max_diff = bwa_cal_maxdiff(len, BWA_AVG_ERR, opt->fnr);
 	j.opt.seed_len = opt->seed_len < len ? opt->seed_len : 0x7fffffff;
 	j.opt.mode |= BWA_MODE_NONSTOP; // its hits do not move the cuts set here
+	// Positive -e without the user's -N (opt, not j.opt, which is NONSTOP for every read): a row
+	// past its own top-2 ceiling must not hide a row within it (bwtaln.h). Never at the default -e
+	// or under -N, where the merge has no cap, so those second searches keep stock's hit rules.
+	if (ks_window_keeps_diff(opt)) j.opt.mode |= BWA_MODE_KEEP_DIFF;
 	j.opt.max_top2 = INT_MAX;
 	// A gap open is a difference, so this is the original batch's (aln_batch_max_gapo) cap.
 	if (j.opt.max_diff < j.opt.max_gapo) j.opt.max_gapo = j.opt.max_diff;
@@ -776,6 +782,11 @@ bwt_aln1_t *ks_research(const bwt_t *bwt, const gap_opt_t *opt, const ubyte_t *s
  * ceiling, or under -N -R a tied best can require hits its cuts left out. Without -N, a tied ALT
  * can instead tighten the ceiling and remove the distinct best loci that justified -R; recovery
  * is needed when that stop no longer holds and worse scores remain inside the merged window.
+ * Under positive -e, without -N, the main search is also run again for a read a window
+ * contributes to whenever its first hit's ceiling is below the read's -n, since that ceiling also
+ * bounded its deletions, unless it ended on its -R stop and the merged best still has more than
+ * -R loci (only that stratum is then kept); if that is the only reason and the windows then add
+ * nothing, the read keeps its stock record (KS_SAME).
  * Either second search uses the merged score cut and the read's original difference budget
  * (ks_research), unless stopped (the read's first genomic or ALT-window search stopped at -m: then
  * neither index is searched again and the read is KS_INCOMPLETE, as ks_override returns for it).
@@ -881,6 +892,7 @@ ks_outcome_t ks_merge(const ks_windows_t *w, const bntseq_t *bns, const bwt_t *b
 	};
 	if (!collect_main(aln, n_aln)) return KS_INCOMPLETE;
 	if (!merge_windows()) return KS_SAME;
+	bool r_stop_holds = false; // the main search ended on -R and the merged best still has more than -R loci
 	if (!rerun && !nonstop && top2b && n_aln > 0) {
 		// A tied ALT can lower the ceiling and remove the loci that justified the -R stop.
 		// Count the retained genomic loci after filtering and merging, not the original SA rows.
@@ -890,8 +902,26 @@ ks_outcome_t ks_merge(const ks_windows_t *w, const bntseq_t *bns, const bwt_t *b
 			int own = INT32_MAX;
 			for (int k = 0; k < n_aln; ++k) own = std::min(own, (int)aln[k].score);
 			rerun = (int64_t)best + opt->s_mm > own;
+		} else {
+			r_stop_holds = true;
 		}
 	}
+	// Positive -e (ks_window_keeps_diff), without -N: the main search's first hit tightened its
+	// difference budget to its top-2 ceiling, and under positive -e that budget also bounds a
+	// deletion's extension (-d), so the main index can lack a long deletion the merged cuts keep,
+	// which the window search (BWA_MODE_KEEP_DIFF) would have found. A read a window contributes to
+	// is searched again with the read's budget whenever that ceiling is below it; an uncredited
+	// read keeps stock's first pass. A read searched again for this reason alone keeps its stock
+	// record if its windows then add nothing (below).
+	// Not when the main search's -R stop still holds (r_stop_holds): only the best stratum is then
+	// kept (hits.resize(c1) below), so the search could add only best-score deletions to a count
+	// stock itself cuts short at -R, and ks_research takes no -R stop, so it would enumerate the
+	// repeat that stop exists to skip and could leave the read incomplete (-m, KS_MAX_LOCI) where
+	// the stop left it credited.
+	bool keep_diff_only = false;
+	if (!rerun && !nonstop && !r_stop_holds && n_aln > 0 && ks_window_keeps_diff(opt) &&
+		aln_diffs(opt, aln[0]) + 1 < max_diff)
+		rerun = keep_diff_only = true;
 	std::unique_ptr<bwt_aln1_t, decltype(&free)> main_again(nullptr, &free);
 	if (rerun) {
 		if (stopped) return KS_INCOMPLETE;
@@ -903,9 +933,12 @@ ks_outcome_t ks_merge(const ks_windows_t *w, const bntseq_t *bns, const bwt_t *b
 		ks_final_cuts(win_hits, aln, n_aln, max_diff, opt, &best, &cap, main_again.get(), n);
 		hits.clear();
 		if (!collect_main(aln, n_aln) || !collect_main(main_again.get(), n)) return KS_INCOMPLETE;
-		// The window changed the original set; install recovered competitors even if the second
-		// reference search also finds an equal-cost row at that window's locus.
-		merge_windows();
+		// After a rerun the other rules call for, the window changed the original set: install
+		// recovered competitors even if the second reference search also finds an equal-cost row at
+		// that window's locus. After one only for the -e deletion bound, the second search stands
+		// in for the main search's first pass: if the windows add nothing to it, the read is not
+		// credited and keeps its stock record.
+		if (!merge_windows() && keep_diff_only) return KS_SAME;
 	}
 	if (hits.size() > KS_MAX_LOCI) return KS_INCOMPLETE;
 	std::stable_sort(hits.begin(), hits.end(), [](const ks_hit_t &a, const ks_hit_t &b) {
@@ -1392,7 +1425,9 @@ gap_opt_t ks_window_opt(const gap_opt_t &opt)
 	// its first hit tightens to the top-2 ceiling. The merge retains a longer deletion as one
 	// difference, and ks_cuts_too_tight cannot see it missing (the two ceilings can be equal), so
 	// the window search keeps the read's original budget, as ks_research does and as the --meth
-	// searches do under --known-snvs (aln_meth_boundary). The merge applies the ceiling.
+	// searches do under --known-snvs (aln_meth_boundary). The merge applies the ceiling. Not under
+	// -N: no ceiling is taken there, and the bit would only change stock's duplicate check and
+	// interval shadowing (gap_job_hit), which the merge's -n filter needs unchanged.
 	if (ks_window_keeps_diff(&opt)) window.mode |= BWA_MODE_KEEP_DIFF;
 	return window;
 }
