@@ -1071,6 +1071,28 @@ arm, lane compaction off and on: the 128-bit kernel on arm64, the build's AVX2 o
 kernel on x86) and `test/regression/mem_extend_cli.sh` (`-B 128` clips a mismatch three bases
 from either end of the read, on both strands).
 
+## `-p` split a pair at a batch boundary after an unpaired read (PR #919)
+
+With `-p` (smart pairing), bwa, bwa-mem2 and bwa-mem3 cut a batch at the first even record count
+past the batch size, and `bseq_classify` pairs reads by name inside each batch only. Once an odd
+number of unpaired reads had gone by in an interleaved file, every later cut fell between two
+mates: both were written as single-end records (no `0x1`, RNEXT `*`), and under `--meth` the
+second mate took the read-1 conversion. Which pairs broke depended on `-t`, through the batch
+size. Upstream: [lh3/bwa#403](https://github.com/lh3/bwa/issues/403).
+
+Under `-p`, both readers (`bseq_read_fast_ex`, and `bseq_read_orig` for `--legacy-reader`) now
+track `bseq_classify`'s state and cut only where no read waits for its mate. A batch that reaches
+twice the batch size with no pair completed is cut anyway at an even record count (where the old
+cut would also fall), so input with no pairs still makes batches; only such a cut can still split
+a pair. Interleaved input with only pairs cuts at the
+same reads as before and is byte-identical, as is every run without `-p`. With unpaired reads,
+the pairs that were split are now paired, and the moved cuts can change other pairs of those
+batches through the insert-size estimate (`mem_pestat`, fixed by `-I`). This applies under both
+`--compat` targets too.
+
+Pinned by `test/unit/test_mem_io_reader.cpp` (the cut, for both readers) and the `-p -K 300`
+legs of `test/regression/mem_io_cli.sh` (with both readers and under `--meth`).
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1130,6 +1152,7 @@ shipped, because parity with that release is its contract (see
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
+| `-p` split a pair at a batch boundary after an unpaired read | [#919](https://github.com/fg-labs/bwa-mem3/pull/919) | [bwa#403](https://github.com/lh3/bwa/issues/403) | fork-only, also under `--compat` (`-p` input with unpaired reads only; interleaved input with only pairs, and every run without `-p`, byte-identical) |
 
 ---
 

@@ -438,6 +438,11 @@ has no `@SQ` record there or its record's `LN` is not the contig's length.
 
 Reads interleaved paired-end data from a single FASTQ file (`in1.fq`) rather
 than two separate files. The second positional argument (`in2.fq`) is ignored.
+Two adjacent reads with the same name (a trailing `/<digit>` dropped) are a
+pair; any other read is aligned as single-end. A batch is cut only between
+pairs, so unpaired reads in the input never split a pair across two batches;
+only a stretch of more than one batch size with no pair in it is cut anyway,
+at an even read count.
 
 #### `-5` — leftmost-coordinate primary
 

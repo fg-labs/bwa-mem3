@@ -234,7 +234,7 @@ std::vector<Read> read_all(const std::string &f1, const std::string &f2, int pac
         int n = 0;
         int64_t size = 0;
         read_arena_t *arena = NULL;
-        bseq1_t *seqs = bseq_read_fast_ex(1 << 20, &n, k1, k2, &size, &arena, 0, pack_seq);
+        bseq1_t *seqs = bseq_read_fast_ex(1 << 20, &n, k1, k2, &size, &arena, 0, pack_seq, 0);
         if (n == 0) break;
         for (int i = 0; i < n; ++i) {
             const bseq1_t &s = seqs[i];

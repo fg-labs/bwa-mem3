@@ -59,9 +59,14 @@ bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
  * exactly as bseq_read_fast returns it. Only mem's pipeline passes 1: it
  * unpacks a batch's reads before aligning them. A packed read must not reach
  * any other consumer of bseq1_t.seq: mem_process_seqs and the rest of libbwa
- * read seq as ASCII and do not unpack it. bseq_read_fast is pack_seq 0. */
+ * read seq as ASCII and do not unpack it. bseq_read_fast is pack_seq 0.
+ * smart_pair (-p, interleaved input with unpaired reads): instead of the even
+ * record count, cut only where no read waits for its mate under
+ * bseq_classify's rule, so a pair is never split between batches; past
+ * 2 x chunk_size with no pair completed, cut anyway at an even record count.
+ * bseq_read_fast is smart_pair 0. */
 bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
-                           read_arena_t **arena_out, int copy_comment, int pack_seq);
+                           read_arena_t **arena_out, int copy_comment, int pack_seq, int smart_pair);
 
 /* Held-back stderr, a per-thread sink that is not reader-specific: it was made
  * for a read that runs ahead of its turn (mem's first slice, read while the
