@@ -165,12 +165,13 @@ void bseq_diag_free(bseq_diag_t *d)
 
 /* A malformed-input error in bseq_read_fast: err_fatal, exactly as before,
  * unless the thread holds its diagnostics back; then record it and abandon
- * the read (label `held_fatal`). */
-#define BSEQ_FATAL(...) do {                                           \
-        if (tl_diag == NULL) err_fatal(bseq_fn, __VA_ARGS__);          \
-        diag_hold_fatal(bseq_fn, __VA_ARGS__);                         \
+ * the read (label `held_fatal`). BSEQ_FATAL_AT names the err_fatal header. */
+#define BSEQ_FATAL_AT(where, ...) do {                                 \
+        if (tl_diag == NULL) err_fatal(where, __VA_ARGS__);            \
+        diag_hold_fatal(where, __VA_ARGS__);                           \
         goto held_fatal;                                               \
     } while (0)
+#define BSEQ_FATAL(...) BSEQ_FATAL_AT(bseq_fn, __VA_ARGS__)
 
 void *fast_kseq_init(fast_reader_t *fr) { return fr_fastq_init(fr); }
 
@@ -222,7 +223,17 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
         }
         if (g1 == -2)
             BSEQ_FATAL("malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
-        if (g1 != 1) break;                              /* clean EOF (g1 == 0) */
+        if (g1 != 1) {                                   /* clean EOF (g1 == 0) */
+            /* Check the 2nd file ends too, in this call, so a 1st file that
+             * runs out mid-batch fails before its last batch is aligned. */
+            fr_fastq_rec_t rr;
+            int gp = p2 ? fr_fastq_next(p2, &rr) : 0;
+            if (gp == -2)
+                BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended");
+            if (gp == 1)
+                BSEQ_FATAL_AT("E::bseq_read_fast", "the 1st file has fewer sequences");
+            break;
+        }
         /* -p, with the batch full and its last read still waiting: this record
          * decides. If it is the mate, it joins the batch and the cut below
          * follows. If not, the last read is a lone read, so the batch ends
@@ -241,10 +252,8 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
         }
         if (p2 && g2 == -2)
             BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
-        if (p2 && g2 != 1) {                             /* 2nd file has fewer (g2 == 0) */
-            bseq_diag_printf("[W::%s] the 2nd file has fewer sequences.\n", bseq_fn);
-            break;
-        }
+        if (p2 && g2 != 1)                               /* 2nd file has fewer (g2 == 0) */
+            BSEQ_FATAL_AT("E::bseq_read_fast", "the 2nd file has fewer sequences");
         /* Reject a >=2 GiB record before it is copied or narrowed: l_seq is an
          * int and the capacity/chunk-budget math below is all int, so a negative
          * l_seq would corrupt the batch. Validated here -- before fr_rec_to_bseq1
@@ -316,14 +325,6 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
          * otherwise at an even record count. Input with only pairs cuts at the
          * same reads either way. */
         if (size >= chunk_size && (smart ? !pending : (n & 1) == 0)) break;
-    }
-    if (size == 0) {                                      /* 1st file has fewer */
-        fr_fastq_rec_t rr;
-        int gp = p2 ? fr_fastq_next(p2, &rr) : 0;
-        if (gp == -2)
-            BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended");
-        if (gp == 1)
-            bseq_diag_printf("[W::%s] the 1st file has fewer sequences.\n", bseq_fn);
     }
     /* PIPE-F6: hand the arena (backing every read's name/seq/qual) to the caller,
      * which destroys it in the write stage once everything it backs is consumed.
