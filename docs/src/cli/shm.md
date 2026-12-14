@@ -452,12 +452,12 @@ staged in `/dev/shm` in every arm.
 ### `--compact-occ` — stage the compact checkpoint layout
 
 Stages the FM-index occurrence checkpoints in the 32-byte compact layout that
-[`mem --compact-occ`](mem.md#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-opt-in)
+[`mem --compact-occ`](mem.md#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-default)
 uses, converted while staging: about 3 GB less shared memory on hg38. The staged
 index wins: `mem` attaches a staged segment in the layout it holds, with or without
 `--compact-occ`. The design contract is byte-identical alignment records for the same
 reads and run settings: the compact layout is a lossless representation, not a change
-in alignment policy. The [`mem --compact-occ` validation scope](mem.md#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-opt-in)
+in alignment policy. The [`mem --compact-occ` validation scope](mem.md#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-default)
 describes the fixture-based correctness evidence, not a guarantee across all inputs,
 hosts or SIMD tiers. `shm_compact_occ_test.sh` checks staged alignment parity on
 phiX and a generated seed-only fixture; `shm_pack_round_trip_test` validates compact

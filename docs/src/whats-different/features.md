@@ -721,7 +721,7 @@ runs use the same suffix-array sampling (the `--compat=bwa-mem2` exception is
 below): the compact layout losslessly represents the same counts and bases,
 including sentinel handling. Only the `@PG` `CL:` field differs because it
 records the flag.
-See [`mem` → `--compact-occ`](../cli/mem.md#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-opt-in)
+See [`mem` → `--compact-occ`](../cli/mem.md#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-default)
 for the loading contract and the scope of the retained macOS arm64 correctness
 run (NEON runtime, clang 21.0.0). That fixture-based evidence is not exhaustive
 validation across inputs, hosts or SIMD tiers. PR #830 records historical
