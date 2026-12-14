@@ -235,11 +235,15 @@ endif
 # first copying the dylib. For distribution, the @executable_path rpath
 # resolves first and the abspath is harmlessly ignored (or can be removed
 # with `install_name_tool -delete_rpath`).
+# The abspath rpath is passed as its own -Xlinker argument, single-quoted
+# (embedded ' escaped), so a checkout path with spaces, commas or `$` reaches
+# the linker verbatim: -Wl, would split it at commas and double quotes would
+# let the shell expand `$`.
 ifeq ($(USE_MIMALLOC),1)
     ifeq ($(UNAME_S),Darwin)
         MIMALLOC_LDFLAGS = -L$(MIMALLOC_BUILD) -lmimalloc \
                            -Wl,-rpath,@executable_path/. \
-                           -Wl,-rpath,$(abspath $(MIMALLOC_BUILD))
+                           -Xlinker -rpath -Xlinker '$(subst ','\'',$(abspath $(MIMALLOC_BUILD)))'
     else
         MIMALLOC_LDFLAGS = -Wl,--whole-archive $(MIMALLOC_LIB) -Wl,--no-whole-archive
     endif
