@@ -22,7 +22,7 @@ By default `PGO_ARCH` is set to `arm64` on Apple Silicon / aarch64 hosts and `na
 make pgo-generate PGO_ARCH=avx2
 ```
 
-This produces a binary named `bwa-mem3.pgo-instr` (or `bwa-mem3.pgo-instr.avx2` for non-default arch). Profiles are written to the directory `pgo_profiles/` by default. Override with `PGO_PROFILE_DIR`:
+This produces a binary named `bwa-mem3.pgo-instr` on arm64 hosts and `bwa-mem3.pgo-instr.native` on x86 hosts (`bwa-mem3.pgo-instr.<arch>` for any other `PGO_ARCH`, e.g. `bwa-mem3.pgo-instr.avx2`). Profiles are written to the directory `pgo_profiles/` by default. Override with `PGO_PROFILE_DIR`:
 
 ```bash
 make pgo-generate PGO_ARCH=avx2 PGO_PROFILE_DIR=/scratch/pgo-profiles-avx2
@@ -33,7 +33,7 @@ make pgo-generate PGO_ARCH=avx2 PGO_PROFILE_DIR=/scratch/pgo-profiles-avx2
 Run a workload that is representative of your production use. A single-end or paired-end alignment run against the same reference and similar read length is sufficient. A larger training run produces more stable profiles but 5–10 million read pairs is generally enough.
 
 ```bash
-./bwa-mem3.pgo-instr mem -t 16 ref.fa R1.fq.gz R2.fq.gz > /dev/null
+./bwa-mem3.pgo-instr mem -t 16 ref.fa R1.fq.gz R2.fq.gz > /dev/null   # bwa-mem3.pgo-instr.native on x86
 ```
 
 The run discards output so you are measuring the alignment work alone.
@@ -54,7 +54,9 @@ Or with matching arch and profile dir:
 make pgo-use PGO_ARCH=avx2 PGO_PROFILE_DIR=/scratch/pgo-profiles-avx2
 ```
 
-This produces `bwa-mem3.pgo` (or `bwa-mem3.pgo.avx2`). The binary is ready to use in production.
+With clang, `pgo-use` first merges the raw profiles (`*.profraw`) into `default.profdata` in the profile directory, which is the file clang reads, with the `llvm-profdata` installed beside the compiler (set `LLVM_PROFDATA` to use another).
+
+This produces `bwa-mem3.pgo` (`bwa-mem3.pgo.native` on x86 hosts, `bwa-mem3.pgo.avx2` for `PGO_ARCH=avx2`). The binary is ready to use in production.
 
 ### Step 4: Clean up instrumentation artifacts
 
