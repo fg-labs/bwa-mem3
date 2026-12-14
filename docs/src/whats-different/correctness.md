@@ -882,7 +882,7 @@ explicit `-I`, or a very long mate) and a mate of more than 32,752 bases, which 
 column count cannot hold once padded, run the scalar `ksw_align2` over the whole window, as bwa
 does. A window whose row count plus the mate's length is more than 32768 runs on the kernels only
 where that gives `ksw_align2`'s result whatever else is staged: at any insertion gap open
-(at `-O x,0` such windows kept the scalar route until [#896](https://github.com/fg-labs/bwa-mem3/issues/896)
+(at `-O x,0` such windows kept the scalar route until [#896](https://github.com/fg-labs/bwa-mem3/issues/896) (PR [#898](https://github.com/fg-labs/bwa-mem3/pull/898))
 removed that eligibility term, once [#886](https://github.com/fg-labs/bwa-mem3/pull/886) had made
 `ksw_align2` exact there; output is unchanged by it), with a mate short enough that no 16-bit score can
 saturate, with insertion and deletion costs that fit the selected byte or word gap representation
@@ -955,7 +955,7 @@ fix applies under both `--compat` targets. The callers that can change:
   score can pass 32767 (`kswv_i16_score_fits` false), on a job whose gap costs do not fit the
   selected byte or word width (`kswv_gap_costs_fit` false, see [#895](#mate-rescue-gap-costs)),
   and on a window whose rows plus the mate's length pass 32768 that the long-window eligibility
-  gate keeps scalar (see the section above; until [#896](https://github.com/fg-labs/bwa-mem3/issues/896)
+  gate keeps scalar (see the section above; until [#896](https://github.com/fg-labs/bwa-mem3/issues/896) (PR [#898](https://github.com/fg-labs/bwa-mem3/pull/898))
   that was every such window at `-O x,0`).
 
 Every other non-`--meth` mate rescue runs on kswv, so default paired-end and single-end output of
