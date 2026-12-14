@@ -187,16 +187,17 @@ void fast_kseq_destroy(void *p) { fr_fastq_destroy((fr_fastq_t *)p); }
 bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
                         read_arena_t **arena_out, int copy_comment)
 {
-    return bseq_read_fast_ex(chunk_size, n_, ks1_, ks2_, s, arena_out, copy_comment, 0);
+    return bseq_read_fast_ex(chunk_size, n_, ks1_, ks2_, s, arena_out, copy_comment, 0, 0);
 }
 
 bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
-                           read_arena_t **arena_out, int copy_comment, int pack_seq)
+                           read_arena_t **arena_out, int copy_comment, int pack_seq, int smart_pair)
 {
     /* Messages keep the name bseq_read_fast had before pack_seq was added. */
     static const char bseq_fn[] = "bseq_read_fast";
     fr_fastq_t *p1 = (fr_fastq_t *)ks1_, *p2 = (fr_fastq_t *)ks2_;
     int64_t size = 0, m, n;
+    int pending = 0;   /* -p: the last read waits for its mate, as in bseq_classify */
     bseq1_t *seqs;
     m = n = 0; seqs = 0;
     /* `arena_out` is in/out: NULL in means "create a fresh arena", non-NULL means
@@ -295,7 +296,13 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
             size += seqs[n++].l_seq;
         }
         if (sp_enabled()) sp_read_add(SP_READ_PARSE, sp_wall() - _tp);
-        if (size >= chunk_size && (n & 1) == 0) break;   /* even-parity cut, all modes */
+        if (smart_pair) pending = !(pending && strcmp(seqs[n - 1].name, seqs[n - 2].name) == 0);
+        /* -p cuts only between pairs, so bseq_classify never splits one.
+         * shortcut: past 2x chunk_size with no pair completed, cut anyway at an
+         * even count (where the even-count cut would have), so input with no
+         * pairs still makes batches; the read cut there may have its mate next. */
+        if (size >= chunk_size
+            && (smart_pair ? !pending || (size >= 2 * chunk_size && (n & 1) == 0) : (n & 1) == 0)) break;
     }
     if (size == 0) {                                      /* 1st file has fewer */
         fr_fastq_rec_t rr;

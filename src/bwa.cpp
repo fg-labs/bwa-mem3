@@ -197,10 +197,11 @@ bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
 }
 
 bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
-                        read_arena_t **arena_out)
+                        read_arena_t **arena_out, int smart_pair)
 {
     kseq_t *ks = (kseq_t*)ks1_, *ks2 = (kseq_t*)ks2_;
     int64_t size = 0, m, n;
+    int pending = 0;   // -p: the last read waits for its mate, as in bseq_classify
     bseq1_t *seqs;
     m = n = 0; seqs = 0;
     /* In/out: see bseq_read_fast. NULL in = fresh arena; non-NULL = keep carving
@@ -249,10 +250,9 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
             seqs[n].id = n;
             size += seqs[n++].l_seq;
         }
-        if (size >= chunk_size && (n&1) == 0) break;
-        // if (size >= chunk_size) {
-        //  break;
-        // }
+        if (smart_pair) pending = !(pending && strcmp(seqs[n-1].name, seqs[n-2].name) == 0);
+        // -p cuts only between pairs, with the same 2x fallback as bseq_read_fast_ex.
+        if (size >= chunk_size && (smart_pair ? !pending || (size >= 2*chunk_size && (n&1) == 0) : (n&1) == 0)) break;
     }
     // The loop exits on r1 < 0; distinguish EOF (-1) from a malformed 1st-input
     // record (< -1) so truncated input fails loudly instead of ending at exit 0.
@@ -280,7 +280,7 @@ bseq1_t *bseq_read_one_fasta_file(int64_t chunk_size, int *n_, gzFile fp, int64_
                                   read_arena_t **arena_out)
 {
     kseq_t *ks = kseq_init(fp);
-    bseq1_t *seq = bseq_read_orig(chunk_size, n_, ks, NULL, s, arena_out);
+    bseq1_t *seq = bseq_read_orig(chunk_size, n_, ks, NULL, s, arena_out, 0);
     kseq_destroy(ks);
     return seq;
 }

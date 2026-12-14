@@ -69,7 +69,9 @@
 #   -p      interleaved pairs with a single-end read between them: the single
 #           read stays in its input position as a single-end record; without
 #           it, -p on one interleaved file equals the two-file run byte for
-#           byte.
+#           byte. With -K 300 the batch reaches its size at the single read, an
+#           odd count; it is not cut between qq/1 and qq/2, with either reader,
+#           and under --meth qq/2 keeps the read-2 conversion (XR:Z:GA).
 #
 # Inputs (env vars):
 #   BWA_MEM3       path to the bwa-mem3 binary under test
@@ -540,6 +542,23 @@ mem_cli_expect "-p keeps the single read in place, single-end" "pp pp single qq 
 mem_cli_mem "$tier" "$(out pairs_nosingle)" -p -I 300,30 "$ref" "$work/pairs_nosingle.fq"
 mem_cli_mem "$tier" "$(out pairs_2file)" -I 300,30 "$ref" "$work/pairs_r1.fq" "$work/pairs_r2.fq"
 mem_cli_same_file "-p interleaved equals two files" "$(out pairs_2file)" "$(out pairs_nosingle)"
+# -K 300: 300 bases at the single read (3 reads), so the even-count cut fell between qq/1 and qq/2.
+mem_cli_mem "$tier" "$(out pairs_k)" -p -K 300 -I 300,30 "$ref" "$work/pairs.fq"
+mem_cli_expect "-p -K 300 splits no pair at the batch cut: only the single read lacks 0x1" "single " \
+    "$(mem_cli_records "$(out pairs_k)" | awk -F '\t' '$2 % 2 == 0 { printf "%s ", $1 }')"
+mem_cli_mem "$tier" "$(out pairs_k_legacy)" --legacy-reader -p -K 300 -I 300,30 "$ref" "$work/pairs.fq"
+mem_cli_same_file "--legacy-reader -p -K 300 gives the default reader's SAM" \
+    "$(out pairs_k)" "$(out pairs_k_legacy)"
+# --meth tags read 1 and read 2 by adjacency within a batch, so a split mate took read 1's.
+mref="$work/mref/$(mem_cli_ref_name mref)"
+mkdir -p "$work/mref"
+cp "$ref" "$mref"
+mem_cli_index "$mref" --meth
+mem_cli_mem "$tier" "$(out pairs_meth)" --meth -p -K 300 -I 300,30 "$mref" "$work/pairs.fq"
+mem_cli_expect "--meth -p -K 300: only the single read lacks 0x1" "single " \
+    "$(mem_cli_records "$(out pairs_meth)" | awk -F '\t' '$2 % 2 == 0 { printf "%s ", $1 }')"
+mem_cli_expect "--meth -p -K 300: qq/2 is converted as read 2" GA \
+    "$(mem_cli_tag "$(mem_cli_primary "$(out pairs_meth)" qq 2)" XR)"
 
 if mem_cli_verdict; then
     echo "PASS: $MEM_CLI_VERDICT"

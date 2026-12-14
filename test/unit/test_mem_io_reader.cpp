@@ -29,7 +29,8 @@
 //   - bwa's trim_readno drops a trailing "/<digit>" from a name longer than two
 //     characters;
 //   - a batch stops once its bases reach the chunk size AND it holds an even
-//     number of records; paired files are read in lockstep, interleaved (end 1,
+//     number of records (under -p, smart_pair: AND no read waits for its mate,
+//     or at twice the chunk size); paired files are read in lockstep, interleaved (end 1,
 //     end 2, ...), and stop at the shorter file, with a warning on stderr;
 //   - a quality string of the wrong length, in either file of a pair, is a
 //     fatal error, and so is a gzip or BGZF stream cut at a member or block
@@ -137,7 +138,7 @@ std::vector<Rec> drain(bseq1_t *seqs, int n, read_arena_t *arena) {
 // Every batch of the --legacy-reader path (kseq over zlib's gzFile), until EOF.
 // This reader always keeps the comment (mem frees it afterwards unless -C).
 std::vector<std::vector<Rec> > read_legacy(const std::string &f1, const std::string &f2,
-                                           int64_t chunk) {
+                                           int64_t chunk, int smart_pair = 0) {
     gzFile g1 = gzopen(f1.c_str(), "r");
     REQUIRE(g1 != NULL);
     gzFile g2 = f2.empty() ? NULL : gzopen(f2.c_str(), "r");
@@ -148,7 +149,7 @@ std::vector<std::vector<Rec> > read_legacy(const std::string &f1, const std::str
         int n = 0;
         int64_t size = 0;
         read_arena_t *arena = NULL;
-        bseq1_t *seqs = bseq_read_orig(chunk, &n, k1, k2, &size, &arena);
+        bseq1_t *seqs = bseq_read_orig(chunk, &n, k1, k2, &size, &arena, smart_pair);
         if (n == 0) {
             CHECK(seqs == NULL);
             CHECK(arena == NULL);
@@ -217,9 +218,9 @@ std::string bgzf_bytes(const std::string &text, size_t step = 0) {
 }
 
 // Every batch of the default reader (fast_reader_dopen -> fast_kseq_init ->
-// bseq_read_fast), until EOF.
+// bseq_read_fast_ex, unpacked), until EOF.
 std::vector<std::vector<Rec> > read_fast(const std::string &f1, const std::string &f2, int64_t chunk,
-                                         int copy_comment) {
+                                         int copy_comment, int smart_pair = 0) {
     const char *err = NULL;
     fast_reader_t *r1 = fast_reader_dopen(open(f1.c_str(), O_RDONLY), &err);
     CAPTURE(std::string(err ? err : ""));
@@ -236,7 +237,7 @@ std::vector<std::vector<Rec> > read_fast(const std::string &f1, const std::strin
         int n = 0;
         int64_t size = 0;
         read_arena_t *arena = NULL;
-        bseq1_t *seqs = bseq_read_fast(chunk, &n, k1, k2, &size, &arena, copy_comment);
+        bseq1_t *seqs = bseq_read_fast_ex(chunk, &n, k1, k2, &size, &arena, copy_comment, 0, smart_pair);
         if (n == 0) {
             CHECK(seqs == NULL);
             CHECK(arena == NULL);
@@ -398,6 +399,47 @@ TEST_CASE("mem_io reader: batches end at the chunk size on an even record count"
     check_readers(dir.file("in.fq"), 20, b20);
 }
 
+TEST_CASE("mem_io reader: -p cuts a batch only where no read waits for its mate"
+          * doctest::test_suite("unit/mem_io")) {
+    // 2-base reads. smart_pair keeps bseq_classify's state across the batch: a
+    // read waits until the next read has its name, and the third read of a name
+    // waits again.
+    bwa_tests::TempDir dir;
+    std::string text;
+    const char *names[] = {"s", "a/1", "a/2", "b/1", "b/2", "w", "x", "y", "z"};
+    for (const char *nm : names) text += std::string("@") + nm + "\nAC\n+\nII\n";
+    dir.write("in.fq", text);
+    // Chunk 4: the even-count cut would end the first batch between a/1 and
+    // a/2; here it ends after a/2 (odd count), then after b/2; w..z hold no
+    // pair, so that batch ends at 8 bases, twice the chunk.
+    const std::vector<std::vector<Rec> > by_pair{
+        {rec("s", NULL, "AC", "II", 0), rec("a", NULL, "AC", "II", 1), rec("a", NULL, "AC", "II", 2)},
+        {rec("b", NULL, "AC", "II", 0), rec("b", NULL, "AC", "II", 1)},
+        {rec("w", NULL, "AC", "II", 0), rec("x", NULL, "AC", "II", 1), rec("y", NULL, "AC", "II", 2),
+         rec("z", NULL, "AC", "II", 3)}};
+    CHECK(show(read_legacy(dir.file("in.fq"), "", 4, 1)) == show(by_pair));
+    CHECK(show(read_fast(dir.file("in.fq"), "", 4, 1, 1)) == show(by_pair));
+
+    // Chunk 6 on c/1 c/2 c/3 d/1 d/2: c/3 waits after the pair c/1 c/2 closes,
+    // so the batch runs on to d/2.
+    dir.write("tri.fq", "@c/1\nAC\n+\nII\n@c/2\nAC\n+\nII\n@c/3\nAC\n+\nII\n"
+                        "@d/1\nAC\n+\nII\n@d/2\nAC\n+\nII\n");
+    const std::vector<std::vector<Rec> > tri{
+        {rec("c", NULL, "AC", "II", 0), rec("c", NULL, "AC", "II", 1), rec("c", NULL, "AC", "II", 2),
+         rec("d", NULL, "AC", "II", 3), rec("d", NULL, "AC", "II", 4)}};
+    CHECK(show(read_legacy(dir.file("tri.fq"), "", 6, 1)) == show(tri));
+    CHECK(show(read_fast(dir.file("tri.fq"), "", 6, 1, 1)) == show(tri));
+
+    // Chunk 1, below one read's length: pairs only still give one pair per
+    // batch, as the even-count cut does (the 2x fallback waits for an even count).
+    dir.write("pairs.fq", "@a/1\nAC\n+\nII\n@a/2\nAC\n+\nII\n@b/1\nAC\n+\nII\n@b/2\nAC\n+\nII\n");
+    const std::vector<std::vector<Rec> > one_pair_each{
+        {rec("a", NULL, "AC", "II", 0), rec("a", NULL, "AC", "II", 1)},
+        {rec("b", NULL, "AC", "II", 0), rec("b", NULL, "AC", "II", 1)}};
+    CHECK(show(read_legacy(dir.file("pairs.fq"), "", 1, 1)) == show(one_pair_each));
+    CHECK(show(read_fast(dir.file("pairs.fq"), "", 1, 1, 1)) == show(one_pair_each));
+}
+
 TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
           * doctest::test_suite("unit/mem_io")) {
     bwa_tests::TempDir dir;
@@ -468,7 +510,7 @@ int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = ""
             gzFile g1 = gzopen(f1.c_str(), "r"), g2 = f2.empty() ? NULL : gzopen(f2.c_str(), "r");
             if (g1 == NULL || (!f2.empty() && g2 == NULL)) _exit(4);
             kseq_t *k1 = kseq_init(g1), *k2 = g2 ? kseq_init(g2) : NULL;
-            while (bseq_read_orig(1 << 20, &n, k1, k2, &size, &arena) != NULL && n > 0) arena = NULL;
+            while (bseq_read_orig(1 << 20, &n, k1, k2, &size, &arena, 0) != NULL && n > 0) arena = NULL;
             kseq_destroy(k1);
             err_gzclose(g1);
             if (k2) {

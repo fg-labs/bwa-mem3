@@ -1133,6 +1133,28 @@ Pinned by the `sidecar comment` and `sidecar BOM` cases of
 sidecar is <prefix>.hdr or else <baseprefix>.dict` case in `test/unit/test_mem_io_header.cpp`, and
 the comment-line case of `test/meth_sidecar_enrich_test.sh`.
 
+## `-p` split a pair at a batch boundary after an unpaired read (PR #919)
+
+With `-p` (smart pairing), bwa, bwa-mem2 and bwa-mem3 cut a batch at the first even record count
+past the batch size, and `bseq_classify` pairs reads by name inside each batch only. Once an odd
+number of unpaired reads had gone by in an interleaved file, every later cut fell between two
+mates: both were written as single-end records (no `0x1`, RNEXT `*`), and under `--meth` the
+second mate took the read-1 conversion. Which pairs broke depended on `-t`, through the batch
+size. Upstream: [lh3/bwa#403](https://github.com/lh3/bwa/issues/403).
+
+Under `-p`, both readers (`bseq_read_fast_ex`, and `bseq_read_orig` for `--legacy-reader`) now
+track `bseq_classify`'s state and cut only where no read waits for its mate. A batch that reaches
+twice the batch size with no pair completed is cut anyway at an even record count (where the old
+cut would also fall), so input with no pairs still makes batches; only such a cut can still split
+a pair. Interleaved input with only pairs cuts at the
+same reads as before and is byte-identical, as is every run without `-p`. With unpaired reads,
+the pairs that were split are now paired, and the moved cuts can change other pairs of those
+batches through the insert-size estimate (`mem_pestat`, fixed by `-I`). This applies under both
+`--compat` targets too.
+
+Pinned by `test/unit/test_mem_io_reader.cpp` (the cut, for both readers) and the `-p -K 300`
+legs of `test/regression/mem_io_cli.sh` (with both readers and under `--meth`).
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1194,6 +1216,7 @@ shipped, because parity with that release is its contract (see
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
 | An empty read was written with an empty SEQ column | [#1008](https://github.com/fg-labs/bwa-mem3/pull/1008) | — | fork-only, also under `--compat` (zero-length reads only: SEQ is now `*`, as `--bam` already wrote, where bwa and bwa-mem2 write an empty column that htsjdk rejects; every read with bases byte-identical) |
 | A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header | [#1011](https://github.com/fg-labs/bwa-mem3/pull/1011) | — | fork-only, not under `--compat` (which ignores the sidecar); only a sidecar with a line that does not start with `@`, or that starts with a UTF-8 byte-order mark, changes; an all-`@` sidecar, and every run without one, byte-identical |
+| `-p` split a pair at a batch boundary after an unpaired read | [#919](https://github.com/fg-labs/bwa-mem3/pull/919) | [bwa#403](https://github.com/lh3/bwa/issues/403) | fork-only, also under `--compat` (`-p` input with unpaired reads only; interleaved input with only pairs, and every run without `-p`, byte-identical) |
 
 ---
 
