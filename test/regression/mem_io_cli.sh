@@ -46,7 +46,9 @@
 #           default run's SAM. A gzip file cut short after a whole member makes
 #           mem exit nonzero with --legacy-reader, which reads the cut as end of
 #           file, so the failure comes from main_mem closing the input.
-#   -C      appends the comment verbatim after the tags.
+#   -C      appends the comment verbatim after the tags, leaving out a token
+#           whose tag the record already has (NM:i:5 after the aligner's NM),
+#           in SAM text and in --bam.
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
 #           the file's non-header line appears nowhere in the output.
 #   --bam   --bam=6 with -C and -R, decoded with samtools, equals the SAM text.
@@ -199,6 +201,7 @@ q_lower="$(qual_string 100 3)"
 q_iupac="$(qual_string 100 4)"
 q_revn="$(qual_string 100 15)"
 c_exact="BC:Z:ACGT${tab}RX:Z:AAC"
+c_dup="NM:i:5${tab}XY:Z:keep${tab}AS:i:7"
 
 {
     mem_cli_fq "exact/1 $c_exact" "$s_exact" "$q_exact"
@@ -405,6 +408,10 @@ mem_cli_expect_fail "a gzip file cut short makes mem exit nonzero (--legacy-read
 mem_cli_mem "$tier" "$(out c_opt)" -C "$ref" "$work/fmt.fq"
 mem_cli_expect "-C appends the comment after the tags" "${t100}${tab}${c_exact}" \
     "$(mem_cli_tags "$(mem_cli_primary "$(out c_opt)" exact)")"
+mem_cli_fq "exact $c_dup" "$s_exact" "$q_exact" > "$work/c_dup.fq"
+mem_cli_mem "$tier" "$(out c_dup)" -C "$ref" "$work/c_dup.fq"
+mem_cli_expect "-C leaves out a comment tag the record already has" "${t100}${tab}XY:Z:keep" \
+    "$(mem_cli_tags "$(mem_cli_primary "$(out c_dup)" exact)")"
 mem_cli_mem "$tier" "$(out rh)" -R '@RG\tID:grp1\tSM:s1' -H "$work/hdr.txt" "$ref" "$work/fmt.fq"
 mem_cli_expect "the -H file's @-lines and the -R line reach the header" \
     "@CO from file 1|@CO from file 2|@RG ID:grp1 SM:s1|" \
@@ -422,6 +429,9 @@ if need_samtools "--bam=6 decodes to the SAM text"; then
     mem_cli_mem "$tier" "$(out rhc)" -C -R '@RG\tID:grp1\tSM:s1' "$ref" "$work/fmt.fq"
     mem_cli_mem "$tier" "$work/out.bam" --bam=6 -C -R '@RG\tID:grp1\tSM:s1' "$ref" "$work/fmt.fq"
     bam_same_as_sam "--bam=6 decodes to the SAM text" "$(out rhc)" "$work/out.bam"
+    mem_cli_mem "$tier" "$work/c_dup.bam" --bam -C "$ref" "$work/c_dup.fq"
+    mem_cli_expect "--bam -C leaves out a comment tag the record already has" "${t100}${tab}XY:Z:keep" \
+        "$(mem_cli_tags "$(samtools view "$work/c_dup.bam")")"
 fi
 
 # A --bam output that cannot be opened is a failed run naming the path, and -v 4
