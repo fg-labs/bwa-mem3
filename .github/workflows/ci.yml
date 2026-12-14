@@ -2610,6 +2610,11 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/index_overwrite.sh
 
+      - name: mem -o refuses a file the run reads (read inputs, index files)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/mem_output_is_input.sh
+
       - name: Inconsistent index sets refused at load (generated small references)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \

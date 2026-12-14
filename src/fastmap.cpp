@@ -5172,6 +5172,56 @@ int main_mem(int argc, char *argv[])
         }
     }
 
+    /* -o (or -f) naming a file this run reads would truncate it when the output
+     * opens: a query input before its first record is read, an index file for
+     * every later run (#875). Compared by device and inode, so a
+     * symlink or hard link counts, against both read positionals (the second
+     * also under -p, which ignores it) and every file mem may read at each index
+     * prefix -- a superset of what one run reads (the .tsa16 is read only under
+     * --low-memory, none of them from an index attached from shm); mem never
+     * reads a .0123. An output that does not exist yet, or is not a regular file
+     * (/dev/null, a pipe), truncates nothing. Checked before the index load, so
+     * the refusal does not wait for it, and before anything is opened. */
+    if (is_o) {
+        /* --bam and --meth hand the path to htslib's hts_open, which drops a
+         * "##idx##" suffix, opens preload:p as p (truncating it, then failing),
+         * file:///p and file://localhost/p as /p, and "-" as stdout. */
+        std::string out_file = out_path;
+        if (opt->bam_mode || opt->meth_mode) {
+            out_file = out_file.substr(0, out_file.find("##idx##"));
+            while (strncasecmp(out_file.c_str(), "preload:", 8) == 0) out_file.erase(0, 8);
+            if (out_file.compare(0, 17, "file://localhost/") == 0) out_file.erase(0, 16);
+            else if (out_file.compare(0, 8, "file:///") == 0) out_file.erase(0, 7);
+            if (out_file == "-") out_file.clear();
+        }
+        struct stat out_st;
+        if (stat(out_file.c_str(), &out_st) == 0 && S_ISREG(out_st.st_mode)) {
+            std::vector<std::string> reads;
+            for (int k = optind + 1; k < argc; ++k)
+                if (kopen_is_local_path(argv[k])) reads.push_back(argv[k]);
+            for (const char *prefix : {ref_prefix, meth_orig_ref_prefix}) {
+                if (prefix == NULL) continue;
+                for (const char *suffix : {".ann", ".amb", ".pac", CP_FILENAME_SUFFIX,
+                                           TSA_FILENAME_SUFFIX, ".alt", ".hdr"})
+                    reads.push_back(std::string(prefix) + suffix);
+                char *dict = bwa_dict_path(prefix);   /* the sidecar read when .hdr is absent */
+                reads.push_back(dict);
+                free(dict);
+            }
+            for (const std::string &fn : reads) {
+                struct stat st;
+                if (stat(fn.c_str(), &st) == 0 && st.st_dev == out_st.st_dev &&
+                    st.st_ino == out_st.st_ino) {
+                    fprintf(stderr, "[E::%s] the output `%s' is the same file as `%s', which this "
+                            "run reads; refusing to overwrite it.\n", __func__, out_path, fn.c_str());
+                    free(opt);
+                    if (out_opened) fclose(aux.fp);
+                    return 1;
+                }
+            }
+        }
+    }
+
     /* D3: fail fast with an actionable message if the `.meth` seed index is
      * absent — distinguishing a never-built index from a stale D1 `.bwameth.c2t`
      * index (the format changed; the user must re-run `index --meth`). It runs

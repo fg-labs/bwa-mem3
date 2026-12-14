@@ -1612,6 +1612,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/meth_index_output.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_budget_preflight.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_overwrite.sh
+	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/mem_output_is_input.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_set_consistency.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/meth_rescue_batched_identical.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/meth_s1_text_identity.sh
