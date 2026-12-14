@@ -239,7 +239,7 @@ ifeq ($(USE_MIMALLOC),1)
     ifeq ($(UNAME_S),Darwin)
         MIMALLOC_LDFLAGS = -L$(MIMALLOC_BUILD) -lmimalloc \
                            -Wl,-rpath,@executable_path/. \
-                           -Wl,-rpath,$(abspath $(MIMALLOC_BUILD))
+                           -Wl,-rpath,"$(abspath $(MIMALLOC_BUILD))"
     else
         MIMALLOC_LDFLAGS = -Wl,--whole-archive $(MIMALLOC_LIB) -Wl,--no-whole-archive
     endif
