@@ -1106,6 +1106,14 @@ int bwa_idx_build(const char *fa, const char *prefix, int emit_unpacked_ref, int
 		// The FM-index build runs this same check over the same doubled length.
 		rc = libsais_check_budget(2 * l_pac, libsais_build_opts_from_env());
 		if (rc != 0) { pack_staging_cleanup(); return rc; }
+		// An old .bwt.2bit.64 left beside the new .pac by a failed build would load
+		// (for a same-length reference) and align against the old text.
+		const std::string stale_bwt = std::string(prefix) + ".bwt.2bit.64";
+		if (unlink(stale_bwt.c_str()) != 0 && errno != ENOENT) {
+			fprintf(stderr, "ERROR: cannot remove %s: %s\n", stale_bwt.c_str(), strerror(errno));
+			pack_staging_cleanup();
+			return 1;
+		}
 		for (const char *suffix : kPackSuffixes) {
 			std::string from = staged + suffix, to = std::string(prefix) + suffix;
 			if (rename(from.c_str(), to.c_str()) != 0) {

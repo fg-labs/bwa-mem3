@@ -144,4 +144,25 @@ index --meth --low-memory t-meth/ref.fa
 index --meth --force t-meth/ref.fa
 [[ ! -e t-meth/ref.fa.tsa16 && ! -e t-meth/ref.fa.meth.tsa16 ]] || fail "index --meth --force kept an old sidecar"
 echo 'PASS: .tsa16 is a checked output, removed by a committed --force rebuild only'
+
+# A --force rebuild that fails in the FM-index build, after the new .pac/.ann/.amb
+# are in place (here past a 4 KiB RLIMIT_FSIZE, below the ~10 KiB .bwt.2bit.64),
+# must not leave the old .bwt.2bit.64 beside them: for a reference of the same
+# length (re-masked) that mix loads and aligns. The half-built index must fail to load.
+mkdir stale-bwt
+cp a.fa stale-bwt/ref.fa
+index stale-bwt/ref.fa
+sed '2s/[ACGT]/N/g' a.fa > stale-bwt/ref.fa
+index -p stale-bwt/fresh stale-bwt/ref.fa
+if (
+    trap '' XFSZ
+    ulimit -f 4
+    exec "$BIN" index --force -t 1 stale-bwt/ref.fa
+) > fsize.out 2> fsize.err; then fail "index --force succeeded past a 4 KiB file-size limit"; fi
+for suffix in amb ann pac; do cmp "stale-bwt/ref.fa.$suffix" "stale-bwt/fresh.$suffix" || fail "the failed rebuild did not install the new $suffix"; done
+[[ ! -e stale-bwt/ref.fa.bwt.2bit.64 ]] || fail "a failed --force rebuild kept the old .bwt.2bit.64"
+bases=$(sed -n 3p a.fa)
+printf '@r\n%s\n+\n%s\n' "$bases" "${bases//?/I}" > r.fq
+if "$BIN" mem -t 1 stale-bwt/ref.fa r.fq > mixed.sam 2> mixed.err; then fail "mem aligned against a half-rebuilt index"; fi
+echo 'PASS: a failed --force rebuild leaves an index that fails to load, not a mixed one'
 echo 'PASS: index_overwrite'
