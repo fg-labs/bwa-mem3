@@ -57,6 +57,9 @@
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #include "framework/temp_path.h"
 
@@ -117,14 +120,20 @@ static int check_empty_cmd_rejected(const char *spec)
 }
 
 /* `<sleep 30 &` backgrounds a descendant and the shell that spawned it exits
- * almost immediately with status 0 -- reparenting `sleep` away from us before
- * kclose ever runs. kclose only knows the shell's own pid; without also
+ * almost immediately with status 0 -- orphaning `sleep` before kclose ever
+ * runs. kclose only knows the shell's own pid; without also
  * signalling the shell's process group, `sleep` survives kclose entirely.
  * The shell captures the descendant's pid to a temp file (`echo $!`) before
  * it exits so this test can poll for that pid's actual death afterward --
  * proving the descendant was terminated, not just that kclose returned. */
 static int check_process_group_cleanup(void)
 {
+#ifdef __linux__
+    /* Adopt the orphaned `sleep` so the poll below can reap it once killed: a
+     * PID 1 that does not reap orphans (a container started without an init)
+     * would keep it a zombie, which kill(pid, 0) still finds. */
+    prctl(PR_SET_CHILD_SUBREAPER, 1);
+#endif
     char pidfile[BWA_TEST_PATH_MAX];
     int pf = bwa_test_mkstemp(pidfile, sizeof pidfile, "kopen_pgtest");
     if (pf < 0) {
@@ -191,6 +200,7 @@ static int check_process_group_cleanup(void)
      * poll briefly to give the kernel a short window to finish reaping under
      * load rather than asserting instantaneously. */
     for (int i = 0; i < 20; ++i) {
+        waitpid((pid_t)bg_pid, NULL, WNOHANG);  /* reaps it if adopted and dead */
         if (kill((pid_t)bg_pid, 0) != 0) return 0;  /* gone: PASS */
         struct timespec ts = {0, 20 * 1000 * 1000};  /* 20ms */
         nanosleep(&ts, NULL);
