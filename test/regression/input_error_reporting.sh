@@ -41,14 +41,14 @@
 #     1, error last, and the records of the slices before it written, in order;
 #   - --legacy-reader (no read-ahead) with a malformed first record: exit 1
 #     with bseq_read_orig's error last;
-#   - paired files with different read counts: exit 0 with the "fewer
-#     sequences" warning and the records --legacy-reader (no read-ahead)
-#     gives, so the pairing, not only the count; with an empty 1st file (the
-#     warning comes from the read-ahead itself), the header only;
+#   - paired files with different read counts, either file shorter, with
+#     and without --legacy-reader, and with an empty 1st file (the error
+#     comes from the read-ahead itself): exit 1 with the "fewer sequences"
+#     error last, the SAM header and no records; when the 2nd file ends at a
+#     -K batch boundary: exit 1, error last;
 #   - where the held lines print: a settings warning after the index load
-#     and before the pipeline set-up ends, the first-slice warning and the
-#     first `read_chunk` line after it, and the `[M::kt_pipeline] read N
-#     sequences` line text unchanged;
+#     and before the pipeline set-up ends, the first `read_chunk` line, and
+#     the `[M::kt_pipeline] read N sequences` line text unchanged;
 #   - -p with a second file: the "second query file is ignored" warning;
 #   - an R2 that exists but cannot be opened: exit 1 with the open error
 #     (skipped as root);
@@ -301,8 +301,8 @@ E2='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd inpu
 E5='[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record 5)'
 ED='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended'
 EL='[bseq_read_orig] malformed FASTQ record or read/decode error in the 1st input (record 0)'
-W1='[W::bseq_read_fast] the 1st file has fewer sequences.'
-W2='[W::bseq_read_fast] the 2nd file has fewer sequences.'
+F1='[E::bseq_read_fast] the 1st file has fewer sequences'
+F2='[E::bseq_read_fast] the 2nd file has fewer sequences'
 # The read-ahead's -v 4 line says whether its read waited for the index load:
 # "after" when held (BWA_MEM3_PREREAD_HOLD=1, or by default on an x86-64 host
 # whose load is capped at 8 workers, which -v 3 reports as "cap 8"), "during"
@@ -778,28 +778,21 @@ if [[ ${#fault_env[@]} -gt 0 ]]; then
         ok "stalled worker set-up, -v 4: records match the run without the stall"
     fi
 fi
-# same_as_legacy <label> <mem args> -- the records of the run just made (in
-# out.sam) are those --legacy-reader (bseq_read_orig, no read-ahead) gives for
-# the same arguments: which reads were paired, not only how many records.
-same_as_legacy() {
-    local label=$1
-    shift
-    grep -v '^@PG' "$W/out.sam" > "$W/fast.sam" || fail "$label: no output"
-    "$BWA_MEM3" mem --legacy-reader "$@" > "$W/legacy.out" 2> /dev/null || fail "$label: the --legacy-reader run failed"
-    grep -v '^@PG' "$W/legacy.out" > "$W/legacy.sam" || fail "$label: no --legacy-reader output"
-    cmp -s "$W/fast.sam" "$W/legacy.sam" || fail "$label: records differ from --legacy-reader's"
-    ok "$label: records match --legacy-reader's"
-}
-expect "2nd file has fewer reads" 0 "$W2" 20 -- "$R" "$W/good.fq" "$W/mate_half.fq"
-same_as_legacy "2nd file has fewer reads" "$R" "$W/good.fq" "$W/mate_half.fq"
-expect "1st file has fewer reads" 0 "$W1" 20 -- "$R" "$W/half.fq" "$W/mate.fq"
-same_as_legacy "1st file has fewer reads" "$R" "$W/half.fq" "$W/mate.fq"
+expect "2nd file has fewer reads" 1 "$F2" fatal -- "$R" "$W/good.fq" "$W/mate_half.fq"
+expect "1st file has fewer reads" 1 "$F1" fatal -- "$R" "$W/half.fq" "$W/mate.fq"
+expect "2nd file has fewer reads, --legacy-reader" 1 "${F2/fast/orig}" fatal -- \
+    --legacy-reader "$R" "$W/good.fq" "$W/mate_half.fq"
+expect "1st file has fewer reads, --legacy-reader" 1 "${F1/fast/orig}" fatal -- \
+    --legacy-reader "$R" "$W/half.fq" "$W/mate.fq"
+# -K 2000 is 10 pairs a batch: the 2nd file ends with the 1st batch, and the
+# next read fails while that batch may already be aligned and written.
+expect "2nd file ends at a -K batch boundary" 1 "$F2" last -- -t 1 -K 2000 "$R" "$W/good.fq" "$W/mate_half.fq"
 expect "-p ignores a second file" 0 "[W::main_mem] when '-p' is in use, the second query file is ignored." 20 -- \
     -p "$R" "$W/good.fq" "$W/good.fq"
 
-expect "empty 1st file" 0 "$W1" header -- -t 1 "$R" "$W/empty.fq" "$W/good.fq"
-in_order "empty 1st file: warning where the first read prints it" "$W/err.txt" \
-    '* Done reading Index!!' '* Threads used (compute): 1' "$W1" '[0000] read_chunk: '
+expect "empty 1st file" 1 "$F1" fatal -- -t 1 "$R" "$W/empty.fq" "$W/good.fq"
+in_order "empty 1st file: error where the first read prints it" "$W/err.txt" \
+    '* Done reading Index!!' '* Threads used (compute): 1' "$F1"
 
 rc=0
 BWA_MEM3_COHORT_SLICES=zz "$BWA_MEM3" mem -t 1 "$R" "$W/good.fq" > "$W/out.sam" 2> "$W/err.txt" || rc=$?

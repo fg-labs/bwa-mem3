@@ -219,10 +219,8 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
             int r2 = kseq_read(ks2);
             if (r2 < -1)
                 err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
-            if (r2 < 0) { // -1 EOF: the 2nd file has fewer reads
-                fprintf(stderr, "[W::%s] the 2nd file has fewer sequences.\n", __func__);
-                break;
-            }
+            if (r2 < 0) // -1 EOF
+                err_fatal("E::bseq_read_orig", "the 2nd file has fewer sequences");
         }
         if (n >= m) {
             bseq1_t *tmp;
@@ -258,13 +256,13 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
     // record (< -1) so truncated input fails loudly instead of ending at exit 0.
     if (r1 < -1)
         err_fatal(__func__, "malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
-    if (size == 0) { // test if the 2nd file is finished
+    if (r1 < 0) { // the 1st file ended: the 2nd must end too
         if (ks2) {
             int r2 = kseq_read(ks2);
             if (r2 < -1)
                 err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
             if (r2 >= 0)
-                fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", __func__);
+                err_fatal("E::bseq_read_orig", "the 1st file has fewer sequences");
         }
     }
     /* PIPE-F6: see bseq_read above — hand off, or free the empty arena at EOF,
