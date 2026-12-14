@@ -1041,6 +1041,23 @@ each with and without `--rescue-kmer`; before the fix every comparison failed on
 matrices where the tier has them) and the unit boundary gate
 `kswv_rescue_admits checks selected-width gap bounds on short and long windows`.
 
+## `-C` integer tags of 2^31 and above wrapped in `--bam` and `--meth` (PR #910)
+
+`-C` copies FASTQ comment tokens into each record. The SAM text path appends the comment verbatim,
+but `--bam` and `--meth` (both containers) parse each token into a BAM tag, and an `i` value was cast
+to `int32_t`. SAM's `i` spans -2^31..2^32-1, so a comment `XI:i:3000000000` came out as
+`XI:i:-1294967296`, `4294967295` as `-1` and `2147483648` as `-2147483648`.
+
+A value in -2^31..2^31-1 is still stored as a 4-byte `i`, so those records are byte-identical. A
+value in 2^31..2^32-1 is now stored as `I` (uint32), as htslib stores it, and reads back unchanged;
+a value outside the SAM range is skipped like other malformed tokens (SAM text still carries it
+verbatim). Plain SAM text output is unchanged, so `--compat` SAM text is byte-identical, and
+`--compat --bam` gets the same fix. bwa 0.7.19 has no BAM writer and appends the comment as text,
+like the SAM path.
+
+Pinned by `aux: -C integer tags keep their value across the whole SAM range` in
+`test/unit/test_bam_aux_append_propagation.cpp`.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1099,6 +1116,7 @@ shipped, because parity with that release is its contract (see
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
+| `-C` integer tags of 2^31 and above wrapped in `--bam` and `--meth` | [#910](https://github.com/fg-labs/bwa-mem3/pull/910) | — | fork-only, also under `--compat --bam` (`--bam` and `--meth` output of `-C` comment tags with an `i` value of 2^31 or more, now `I`; values in int32 range and plain SAM text output byte-identical) |
 
 ---
 
