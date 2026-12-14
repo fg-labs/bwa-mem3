@@ -1052,8 +1052,10 @@ individual flags are unaffected.
 Specifies the mean, standard deviation (default: 10% of mean), maximum
 (default: 4 sigma above mean), and minimum of the insert size distribution for
 FR-orientation paired-end reads. By default bwa-mem3 infers these parameters
-from the first batch of reads. Provide them explicitly for speed or when the
-reference is short and inference may be inaccurate.
+from each batch of reads separately, so the estimate can differ between batches
+(see [`-K`](#-k-int--fixed-batch-size)). Provide them explicitly for speed, to
+use one distribution for every batch, or when the reference is short and
+inference may be inaccurate.
 
 > **`-I` replaces inference; it does not seed it.** Only the FR distribution is
 > set, and the estimation pass is skipped, so FF/RF/RR are left without one for
