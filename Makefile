@@ -1543,10 +1543,10 @@ bseq_read_comment_copy_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_c
 	$(BSEQ_TEST_DEPS)
 	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_comment_copy_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
-# Regression: bseq_read_fast must abort (err_fatal), not swallow a truncated
+# Regression: bseq_read_fast must fail (exit 1), not swallow a truncated
 # gzip member as clean EOF. Drives the full fast_reader -> fr_fastq ->
 # bseq_read_fast chain over a mid-member-truncated .fq.gz; the forked child must
-# die by SIGABRT rather than reach a clean n==0 EOF. Reader TUs only (no
+# exit 1 rather than reach a clean n==0 EOF. Reader TUs only (no
 # bwa-mem3 build), like bseq_read_comment_copy_test. Built and run in ci.yml.
 bseq_read_truncated_gzip_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_truncated_gzip_test) test/bseq_read_truncated_gzip_test.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP)
 	$(BSEQ_TEST_DEPS)

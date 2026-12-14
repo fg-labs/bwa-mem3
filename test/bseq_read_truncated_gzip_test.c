@@ -4,15 +4,15 @@
  * This exercises the full chain end to end:
  *   fast_reader (fr_read_gzip returns -1 once a member is left mid-decode at
  *   source EOF) -> fr_fastq (maps a codec error to -2) -> bseq_read_fast
- *   (err_fatal on a -2). A silent EOF anywhere in that chain drops every read
+ *   (exit 1 on a -2). A silent EOF anywhere in that chain drops every read
  *   after the corruption point and exits 0 -- exactly the failure this guards.
  *
- * Two shapes, since bseq_read_fast has separate err_fatal call sites per mate:
+ * Two shapes, since bseq_read_fast has separate fatal call sites per mate:
  *   - SE: a single truncated input hits the 1st-input decode-error path.
  *   - PE: a full 1st input paired with a truncated 2nd input hits the
  *     2nd-input decode-error path (g1 == 1 while g2 == -2).
- * Each is a forked child that must die by SIGABRT (err_fatal, stubbed to
- * abort()) rather than reach a clean n == 0 EOF.
+ * Each is a forked child that must exit with EXIT_FAILURE (bseq_read_fast's
+ * error exit) rather than reach a clean n == 0 EOF.
  *
  * Build (standalone -- only the reader TUs, no bwa-mem3 link):
  *   make bseq_read_truncated_gzip_test   (supplies the zlib-ng include and link flags)
@@ -34,8 +34,7 @@
 #include <unistd.h>
 
 /* stage_prof + err_fatal stubs so this links without the bwa-mem3 object graph.
- * err_fatal is stubbed to abort() so the expected death is an observable
- * SIGABRT rather than a plain exit. */
+ * err_fatal is stubbed to abort(), so it cannot pass for the reader's exit 1. */
 int    sp_enabled(void) { return 0; }
 double sp_wall(void) { return 0.0; }
 void   sp_read_add(int which, double s) { (void)which; (void)s; }
@@ -59,8 +58,8 @@ static char *write_temp(const unsigned char *buf, size_t len)
 }
 
 /* Run bseq_read_fast to completion (or abort) over the given input file(s) in a
- * forked child, and return 1 iff the child died by SIGABRT (the err_fatal path).
- * A clean n == 0 EOF, or any other exit, is a failure. */
+ * forked child, and return 1 iff the child exited with EXIT_FAILURE (the reader's
+ * error exit). A clean n == 0 EOF, or any other exit, is a failure. */
 static int child_aborts(const char *p1, const char *p2)
 {
     pid_t pid = fork();
@@ -85,13 +84,13 @@ static int child_aborts(const char *p1, const char *p2)
     }
     int st = 0;
     assert(waitpid(pid, &st, 0) == pid);
-    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) return 1;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == EXIT_FAILURE) return 1;
     if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
         fprintf(stderr, "  reached clean EOF instead of aborting\n");
     else if (WIFEXITED(st))
         fprintf(stderr, "  child exited %d (test setup, not the death path)\n", WEXITSTATUS(st));
     else
-        fprintf(stderr, "  child died by signal %d (not SIGABRT)\n", WIFSIGNALED(st) ? WTERMSIG(st) : -1);
+        fprintf(stderr, "  child died by signal %d\n", WIFSIGNALED(st) ? WTERMSIG(st) : -1);
     return 0;
 }
 
@@ -127,22 +126,22 @@ int main(void)
     size_t n; unsigned char *fq = make_fastq(&n);
     size_t gl; unsigned char *gz = gzip_all(fq, n, &gl);
 
-    /* SE: single truncated input -> 1st-input decode-error err_fatal. */
+    /* SE: single truncated input -> 1st-input decode-error exit. */
     {
         char *p = write_temp(gz, gl - GZ_TRUNCATE_TAIL_DROP);
         int ok = child_aborts(p, NULL);
-        fprintf(stderr, "%s: SE truncated gzip -> abort\n", ok ? "PASS" : "FAIL");
+        fprintf(stderr, "%s: SE truncated gzip -> exit 1\n", ok ? "PASS" : "FAIL");
         if (!ok) fails = 1;
         unlink(p); free(p);
     }
 
     /* PE: full 1st input + truncated 2nd input -> 2nd-input decode-error
-     * err_fatal (g1 == 1 while g2 == -2). */
+     * exit (g1 == 1 while g2 == -2). */
     {
         char *p1 = write_temp(gz, gl);                              /* full, valid */
         char *p2 = write_temp(gz, gl - GZ_TRUNCATE_TAIL_DROP);      /* truncated 2nd mate */
         int ok = child_aborts(p1, p2);
-        fprintf(stderr, "%s: PE truncated 2nd input -> abort\n", ok ? "PASS" : "FAIL");
+        fprintf(stderr, "%s: PE truncated 2nd input -> exit 1\n", ok ? "PASS" : "FAIL");
         if (!ok) fails = 1;
         unlink(p1); free(p1);
         unlink(p2); free(p2);
