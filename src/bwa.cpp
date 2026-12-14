@@ -89,7 +89,7 @@ static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s, read_arena_t *arena)
     if (ks->comment.l) xassert(s->comment != NULL, "out of memory: comment");
     s->seq = read_arena_dup(arena, ks->seq.s, ks->seq.l);
     s->qual = ks->qual.l? read_arena_dup(arena, ks->qual.s, ks->qual.l) : 0;
-    s->l_seq = strlen(s->seq);
+    s->l_seq = ks->seq.l;   // not strlen: a NUL byte in the read must not cut it
 }
 
 /* Customized for MPI processing */
