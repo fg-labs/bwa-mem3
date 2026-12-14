@@ -66,7 +66,7 @@ static inline void trim_readno(kstring_t *s)
 
 static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s, read_arena_t *arena)
 {
-    // bseq_read/bseq_read_orig grow `seqs` with realloc, which leaves the
+    // bseq_read_orig grows `seqs` with realloc, which leaves the
     // new entries uninitialized. Zero first so sam/bams/n_bams/cap_bams
     // start well-defined — the output loop at fastmap.cpp free()s them
     // unconditionally, so garbage from realloc would otherwise be freed.
@@ -90,110 +90,6 @@ static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s, read_arena_t *arena)
     s->seq = read_arena_dup(arena, ks->seq.s, ks->seq.l);
     s->qual = ks->qual.l? read_arena_dup(arena, ks->qual.s, ks->qual.l) : 0;
     s->l_seq = strlen(s->seq);
-}
-
-/* Customized for MPI processing */
-bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
-                   FILE* fpp, int len, int64_t *s, read_arena_t **arena_out)
-{
-    kseq_t *ks = (kseq_t*)ks1_, *ks2 = (kseq_t*)ks2_;
-    int64_t size = 0, m, n, size2 = 0;
-    bseq1_t *seqs;
-    m = n = 0; seqs = 0;
-    /* In/out: see bseq_read_fast. NULL in = fresh arena; non-NULL = keep carving
-     * from the caller's, so one cohort read in several slices ends up with one
-     * arena whose lifetime spans them all. */
-    const int arena_created_here = (*arena_out == NULL);
-    read_arena_t *arena = arena_created_here ? read_arena_create() : *arena_out;
-    char buf[len];
-    
-    while (kseq_read(ks) >= 0)
-    {
-        if (ks2 && kseq_read(ks2) < 0) { // the 2nd file has fewer reads
-            fprintf(stderr, "[W::%s] the 2nd file has fewer sequences.\n", __func__);
-            break;
-        }
-        if (n >= m) {
-            m = m? m<<1 : 256;
-            seqs = (bseq1_t*) realloc(seqs, m * sizeof(bseq1_t));
-        }
-        trim_readno(&ks->name);
-        kseq2bseq1(ks, &seqs[n], arena);
-        seqs[n].id = n;
-        {
-            //kseq_t *ksd = ks;
-            //kstream_t *kst = ksd->f;
-#if 0
-            //printf("Check D..\n%s\n%s\n%s\n%s\n",
-            //     seqs[n].name, seqs[n].seq,
-            //     seqs[n].comment, seqs[n].qual);
-            
-            if (seqs[n].name != NULL)
-                size += strlen(seqs[n].name);
-            //printf("%d ", strlen(seqs[n].name)+strlen(seqs[n].comment)+1);
-            if (seqs[n].comment != NULL) {
-                size += strlen(seqs[n].comment);
-                std::string str = seqs[n].comment;
-                std::size_t found = str.find("length");
-                if (found != std::string::npos) {
-                    size += strlen(seqs[n].comment) + strlen(seqs[n].name) + 1;
-                }
-            }
-            else
-                size += 1;
-            
-            if (seqs[n].qual != NULL)
-                size += strlen(seqs[n].qual);
-
-            size += 7; // non accounted chars
-#else
-            //kstring_t kstr;
-            //printf("%d\n", ks_getuntil2(kst, KS_SEP_LINE, &kstr, 0, 0));
-            err_fgets((char*) buf, len, fpp);
-            size2 += strlen((char*) buf);
-            // printf("First line: %d, %s\n", strlen(buf), buf);
-            err_fgets((char*) buf, len, fpp);
-            size2 += strlen((char*) buf);
-            if (seqs[n].qual != NULL) {
-                err_fgets((char*) buf, len, fpp);
-                size2 += strlen((char*) buf);
-                err_fgets((char*) buf, len, fpp);
-                size2 += strlen((char*) buf);
-            }
-#endif
-        }
-        //size += seqs[n++].l_seq;
-        size = size2;       n++;
-        
-        //printf("size: %d, size2: %d\n", size, size2);
-        //static int cnt = 0;
-        //if (cnt++ == 4)exit(0);
-        
-        if (ks2) {
-            trim_readno(&ks2->name);
-            kseq2bseq1(ks2, &seqs[n], arena);
-            seqs[n].id = n;
-            n++;
-            // size += seqs[n++].l_seq;
-        }
-        //if (size >= chunk_size && (n&1) == 0) break;
-        if (size >= chunk_size) {
-            break;
-        }
-    }
-    if (size == 0) { // test if the 2nd file is finished
-        if (ks2 && kseq_read(ks2) >= 0)
-            fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", __func__);
-    }
-    /* PIPE-F6: hand the arena to the caller, or destroy it if this batch carved
-     * nothing (n == 0 → seqs stays NULL and the pipeline treats it as clean EOF,
-     * freeing nothing). Only an arena created here may be destroyed here; a
-     * carried one still backs earlier slices of an in-flight cohort. */
-    if (n == 0 && arena_created_here) { read_arena_destroy(arena); arena = NULL; }
-    *arena_out = arena;
-    *n_ = n;
-    *s = size;
-    return seqs;
 }
 
 bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
@@ -267,8 +163,10 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
                 fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", __func__);
         }
     }
-    /* PIPE-F6: see bseq_read above — hand off, or free the empty arena at EOF,
-     * but only when this call created it. */
+    /* PIPE-F6: hand the arena to the caller, or destroy it if this batch carved
+     * nothing (n == 0 → seqs stays NULL and the pipeline treats it as clean EOF,
+     * freeing nothing). Only an arena created here may be destroyed here; a
+     * carried one still backs earlier slices of an in-flight cohort. */
     if (n == 0 && arena_created_here) { read_arena_destroy(arena); arena = NULL; }
     *arena_out = arena;
     *n_ = n;

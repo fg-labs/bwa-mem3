@@ -184,14 +184,13 @@ extern "C" {
 	 * sequence substitution may pass. */
 	const char *bns_meth_seed_mismatch(const bntseq_t *seed, const bntseq_t *orig);
 	void bns_destroy(bntseq_t *bns);
-	int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only);
+	int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix);
 	int bns_pos2rid(const bntseq_t *bns, int64_t pos_f);
 	/* SAM-A3: build the coarse position->rid bucket table (see bntseq_t).
 	 * Idempotent and safe on NULL: a no-op if bns is NULL, the table is
 	 * already built, or l_pac/n_seqs are non-positive (bns_pos2rid then
 	 * transparently falls back to the exact binary search). */
 	void bns_build_pos2rid(bntseq_t *bns);
-	int bns_cnt_ambi(const bntseq_t *bns, int64_t pos_f, int len, int *ref_id);
 	/* Where bns_build_pos2rid's allocation keeps the contig-name lengths, in
 	 * int32 units from pos2rid_bucket: after the n_buckets + 1 bucket entries. */
 	static inline size_t bns_name_len_index(int64_t l_pac)
