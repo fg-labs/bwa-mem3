@@ -10,7 +10,7 @@
 // and the @HD/@SQ precedence rules by test_sam_hdr_emit.cpp.
 //
 //   - bwa_set_rg: the line must start with "@RG" and carry "\tID:"; the ID (up
-//     to the next TAB or newline, at most 255 characters) becomes bwa_rg_id,
+//     to the next TAB or newline, 1 to 255 characters) becomes bwa_rg_id,
 //     the RG:Z value of every record; a bad line returns NULL and clears the
 //     ID (bwa's model).
 //   - bwa_load_hdr_from_index (src/bwa.cpp header comment): "<prefix>.hdr" if it
@@ -101,6 +101,13 @@ TEST_CASE("mem_io header: -R sets the read-group line and the RG:Z ID"
         REQUIRE(set_rg("@RG\tID:keep", &id) == "@RG\tID:keep");
         CHECK(set_rg("@CO\tID:x", &id) == "<null>");
         CHECK(id == "");
+    }
+    SUBCASE("an empty ID is refused, before a TAB, a newline or the end") {
+        for (const char *arg : {"@RG\\tID:\\tSM:x", "@RG\tSM:x\tID:", "@RG\tID:\n@CO\tx"}) {
+            REQUIRE(set_rg("@RG\tID:keep", &id) == "@RG\tID:keep");
+            CHECK(set_rg(arg, &id) == "<null>");
+            CHECK(id == "");
+        }
     }
 }
 
