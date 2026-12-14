@@ -117,7 +117,7 @@ make pgo-use                                   # builds bwa-mem3.pgo
 make pgo-use PGO_ARCH=avx2                     # matching arch
 ```
 
-`PGO_ARCH` accepts the same values as `arch=`. `PGO_PROFILE_DIR` defaults to `pgo_profiles/` but can be overridden. Output binaries are named `bwa-mem3.pgo` (default arch) or `bwa-mem3.pgo.<arch>` when a non-default arch is specified, so multiple arch builds coexist.
+`PGO_ARCH` accepts the same values as `arch=`. `PGO_PROFILE_DIR` defaults to `pgo_profiles/` but can be overridden. Output binaries are named `bwa-mem3.pgo` for `PGO_ARCH=arm64` (the default on arm64 hosts) and `bwa-mem3.pgo.<arch>` otherwise (`bwa-mem3.pgo.native` by default on x86), so multiple arch builds coexist. With clang, `pgo-use` first merges the raw profiles into `default.profdata` with `llvm-profdata` (`LLVM_PROFDATA` overrides it).
 
 Clean up instrumented objects and profile data:
 
