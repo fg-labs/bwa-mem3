@@ -71,14 +71,6 @@ FILE *err_xopen_core(const char *func, const char *fn, const char *mode)
 	return fp;
 }
 
-FILE *err_xreopen_core(const char *func, const char *fn, const char *mode, FILE *fp)
-{
-	if (freopen(fn, mode, fp) == 0) {
-		err_fatal(func, "fail to open file '%s' : %s", fn, strerror(errno));
-	}
-	return fp;
-}
-
 gzFile err_xzopen_core(const char *func, const char *fn, const char *mode)
 {
 	gzFile fp;
@@ -103,17 +95,6 @@ void err_fatal(const char *header, const char *fmt, ...)
 	fprintf(stderr, "\n");
 	va_end(args);
 	exit(EXIT_FAILURE);
-}
-
-void err_fatal_core(const char *header, const char *fmt, ...)
-{
-	va_list args;
-	va_start(args, fmt);
-	fprintf(stderr, "[%s] ", header);
-	vfprintf(stderr, fmt, args);
-	fprintf(stderr, " Abort!\n");
-	va_end(args);
-	abort();
 }
 
 void _err_fatal_simple(const char *func, const char *msg)
@@ -160,38 +141,6 @@ int err_gzread(gzFile file, void *ptr, unsigned int len)
 	return ret;
 }
 
-int err_fseek(FILE *stream, long offset, int whence)
-{
-	int ret = fseek(stream, offset, whence);
-	if (0 != ret)
-	{
-		_err_fatal_simple("fseek", strerror(errno));
-	}
-	return ret;
-}
-
-long err_ftell(FILE *stream)
-{
-	long ret = ftell(stream);
-	if (-1 == ret)
-	{
-		_err_fatal_simple("ftell", strerror(errno));
-	}
-	return ret;
-}
-
-int err_printf(const char *format, ...) 
-{
-	va_list arg;
-	int done;
-	va_start(arg, format);
-	done = vfprintf(stdout, format, arg);
-	int saveErrno = errno;
-	va_end(arg);
-	if (done < 0) _err_fatal_simple("vfprintf(stdout)", strerror(saveErrno));
-	return done;
-}
-
 int err_fprintf(FILE *stream, const char *format, ...) 
 {
 	va_list arg;
@@ -204,17 +153,6 @@ int err_fprintf(FILE *stream, const char *format, ...)
 	return done;
 }
 
-int err_fputc(int c, FILE *stream)
-{
-	int ret = putc(c, stream);
-	if (EOF == ret)
-	{
-		_err_fatal_simple("fputc", strerror(errno));
-	}
-
-	return ret;
-}
-
 char* err_fgets(char *str, int size, FILE *stream)
 {
 	char* ret = fgets(str, size, stream );
@@ -225,28 +163,6 @@ char* err_fgets(char *str, int size, FILE *stream)
 		 * misleading cause on a truncated input. Distinguish the two the way
 		 * err_fread_noeof does. */
 		_err_fatal_simple("fgets", ferror(stream) ? strerror(errno) : "Unexpected end of file");
-	}
-
-	return ret;
-}
-
-int err_fputs(const char *s, FILE *stream)
-{
-	int ret = fputs(s, stream);
-	if (EOF == ret)
-	{
-		_err_fatal_simple("fputs", strerror(errno));
-	}
-
-	return ret;
-}
-
-int err_puts(const char *s)
-{
-	int ret = puts(s);
-	if (EOF == ret)
-	{
-		_err_fatal_simple("puts", strerror(errno));
 	}
 
 	return ret;

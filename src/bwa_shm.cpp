@@ -1473,10 +1473,6 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
         sa_ls_bytes = 0;
     }
 
-    /* 3. REF_STRING (.0123) is never staged or stat'd: `mem` fetches bases
-     *    from `.pac`. (bns_only, below, separately drops PAC.) */
-    layout->ref_string_len = 0;
-
     /* 4. BNS_NAMES section size: walk anns[]. */
     int64_t bns_names_bytes = 0;
     for (int i = 0; i < bns->n_seqs; ++i) {
@@ -1524,7 +1520,9 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
     place(BWA_SHM_SEC_BNS_ANNS,    bns_anns_bytes,    6);
     place(BWA_SHM_SEC_BNS_NAMES,   bns_names_bytes,   7);
     place(BWA_SHM_SEC_PAC,         pac_bytes,         8);
-    place(BWA_SHM_SEC_REF_STRING,  layout->ref_string_len, 9);
+    /* REF_STRING (.0123) is never staged: `mem` fetches bases from `.pac`. The
+     * slot stays, at size 0, so the section indices do not move. */
+    place(BWA_SHM_SEC_REF_STRING,  0,                 9);
     if (compact) {
         place(BWA_SHM_SEC_FMI_CP_BASE,   cp_base_bytes,                          10);
         place(BWA_SHM_SEC_FMI_CP_LAYOUT, (int64_t)BWA_SHM_FMI_CP_LAYOUT_BYTES,   11);
@@ -1911,17 +1909,6 @@ try {
                 return -1;
             }
         }
-        err_fclose(fp);
-    }
-
-    /* 8. REF_STRING: stream <prefix>.0123. Skipped for a bns_only (D3 --meth
-     * seed) segment — the REF_STRING section is zero-length and the seed
-     * `.0123` need not exist on disk. */
-    if (sec[9].size > 0) {
-        char zer_path[PATH_MAX];
-        path_concat2(zer_path, layout->prefix, ".0123");
-        FILE *fp = xopen(zer_path, "rb");
-        err_fread_noeof(dest + sec[9].offset, 1, (size_t)sec[9].size, fp);
         err_fclose(fp);
     }
 
