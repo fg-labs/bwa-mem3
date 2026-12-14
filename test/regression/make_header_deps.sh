@@ -2,7 +2,8 @@
 # test/regression/make_header_deps.sh
 #
 # Regression: every object the root Makefile builds is recompiled when a header
-# it includes changes.
+# it includes changes, and every vendored archive (htslib, zlib-ng, mimalloc) is
+# rebuilt when its submodule moves.
 #
 # Was: header dependencies came from a checked-in `makedepend` block regenerated
 # by hand, which listed nothing for any test/*.o and nothing for four src TUs.
@@ -16,7 +17,8 @@
 # and clamped the pool to one worker, and the test failed claiming the worker pool
 # was not persistent — pointing at threading rather than at the build.
 #
-# Two checks, because they fail in different ways:
+# Two checks, because they fail in different ways, plus the same guarantee for the
+# vendored archives (check 3, below):
 #
 #   coverage — every object in the Makefile's own object lists has a .d naming at
 #     least one header. Enumerated via `make print-<VAR>` rather than a copy of
@@ -180,8 +182,85 @@ else
     restore_header
 fi
 
+# ---------------------------------------------------------------------------
+# Check 3: vendored archives — each is rebuilt when its submodule moves.
+# ---------------------------------------------------------------------------
+# A submodule bump changes no file an archive rule names, so each vendored
+# archive depends on a source stamp (the submodule commit) that a FORCE rule
+# rewrites only when it differs. Per archive: it depends on its stamp (read from
+# make's database, so no recipe runs); making the stamp on an unchanged tree
+# leaves it alone (else every build rebuilds the library); and a stale stamp, as
+# after a bump, is rewritten (for htslib also dropping config.mk and libhts.a, so
+# configure reruns). `-o ext/htslib/htslib_static.mk` stops make from remaking
+# that -include'd file, and libhts.a with it, for real. The files the stale case
+# changes are copied aside first and put back with their mtimes.
+SAVED="$(mktemp -d)"
+SAVED_FILES=()
+save_file() {
+    cp -p "$1" "$SAVED/${1//\//_}"
+    SAVED_FILES+=("$1")
+}
+restore_vendored() {
+    local f
+    for f in ${SAVED_FILES[@]+"${SAVED_FILES[@]}"}; do cp -p "$SAVED/${f//\//_}" "$f"; done
+    SAVED_FILES=()
+}
+trap 'restore_header; restore_vendored; rm -rf "$MTIME_REF" "$SAVED"' EXIT
+
+vendored=0
+for var in HTS ZLIBNG MIMALLOC; do
+    lib="$(run_make -s "print-${var}_LIB" | tail -n 1)"
+    stamp="$(run_make -s "print-${var}_STAMP" | tail -n 1)"
+    if [[ ! -f "$lib" ]]; then
+        echo "vendored: ${var}_LIB ($lib) not built, skipped" # USE_MIMALLOC=0, ZLIBNG_USE_VENDORED=0
+        continue
+    fi
+    vendored=$((vendored + 1))
+    db="$(run_make -s -p -q -o FORCE -o ext/htslib/htslib_static.mk -o check-htscodecs-fragment -o "$lib" "$lib" 2>&1 || true)"
+    rule="$(grep -F "$lib: " <<< "$db" || true)"
+    if [[ -z "$stamp" || " ${rule#*: } " != *" $stamp "* ]]; then
+        echo "FAIL: $lib does not depend on a source stamp (${var}_STAMP='$stamp'), so a submodule bump links the old archive"
+        fail=1
+        continue
+    fi
+    if [[ ! -s "$stamp" ]]; then
+        echo "FAIL: $lib is built but its source stamp $stamp is missing or empty"
+        fail=1
+        continue
+    fi
+
+    stamp_mtime="$(mtime_sec "$stamp")"
+    run_make -s -o ext/htslib/htslib_static.mk "$stamp" > /dev/null
+    if [[ "$(mtime_sec "$stamp")" != "$stamp_mtime" ]]; then
+        echo "FAIL: $stamp was rewritten although the $var source did not change, so every build rebuilds $lib"
+        fail=1
+    fi
+
+    save_file "$stamp"
+    if [[ $var == HTS ]]; then
+        save_file "$lib"
+        save_file ext/htslib/config.mk
+    fi
+    echo stale > "$stamp"
+    run_make -s -o ext/htslib/htslib_static.mk "$stamp" > /dev/null
+    if ! cmp -s "$stamp" "$SAVED/${stamp//\//_}"; then
+        echo "FAIL: a stale $stamp (as after a submodule bump) was not rewritten, so $lib would not be rebuilt"
+        fail=1
+    elif [[ $var == HTS && (-e "$lib" || -e ext/htslib/config.mk) ]]; then
+        echo "FAIL: a stale $stamp kept $lib or ext/htslib/config.mk, so configure would not rerun"
+        fail=1
+    else
+        echo "vendored: $lib depends on $stamp, which is rewritten only when the $var source moves"
+    fi
+    restore_vendored
+done
+if ((vendored == 0)); then
+    echo "FAIL: no vendored archive built — run this against a built tree"
+    fail=1
+fi
+
 if ((fail != 0)); then
-    echo "FAIL: root Makefile header dependencies are incomplete"
+    echo "FAIL: root Makefile header or vendored-archive dependencies are incomplete"
     exit 1
 fi
-echo "PASS: header dependencies generated and wired for all built objects"
+echo "PASS: header dependencies generated and wired for all built objects; vendored archives rebuilt on a submodule bump"
