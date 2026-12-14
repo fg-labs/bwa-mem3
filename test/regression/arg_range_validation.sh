@@ -269,6 +269,31 @@ check_accept "--meth" --meth
 check_accept "--meth -A 2" --meth -A 2
 check_accept "--meth-scoring genomic -A 32" --meth --meth-scoring genomic -A 32
 
+# The options that were still read with a bare atoi/atol/atof/strtol (#876):
+# garbage, negatives and non-finite values are now rejected, every value that
+# parsed cleanly before is still accepted with the same meaning.
+for f in m s G N W K Q y; do
+    check_reject "-$f abc" "ERROR: -$f must be an integer in 0.." -$f abc
+    check_reject "-$f -1" "ERROR: -$f must be an integer in 0.." -$f -1
+    check_accept "-$f 0" -$f 0
+done
+check_reject "-m 2147483648" "ERROR: -m must be an integer in 0..2147483647" -m 2147483648
+for f in r D X z; do
+    check_reject "-$f abc" "ERROR: -$f must be a finite number >= 0" -$f abc
+    check_reject "-$f -0.5" "ERROR: -$f must be a finite number >= 0" -$f -0.5
+    check_reject "-$f inf" "ERROR: -$f must be a finite number >= 0" -$f inf
+    check_reject "-$f nan" "ERROR: -$f must be a finite number >= 0" -$f nan
+    check_accept "-$f 0.5" -$f 0.5
+done
+for f in h L; do
+    check_reject "-$f abc" "ERROR: -$f must be INT or INT,INT" -$f abc
+    check_reject "-$f -1" "ERROR: -$f must be INT or INT,INT" -$f -1
+    check_reject "-$f 5,x" "ERROR: -$f must be INT or INT,INT" -$f 5,x
+    check_reject "-$f 5,10junk" "ERROR: -$f must be INT or INT,INT" -$f 5,10junk
+    check_accept "-$f 5" -$f 5
+    check_accept "-$f 5,10" -$f 5,10
+done
+
 # An accepted -T must reach the output filter, not just get past parsing: a
 # 100 bp read copied from phiX scores exactly 100 at the default scoring, so it
 # is reported at -T 100 and unmapped (flag 0x4) at -T 101.
@@ -306,4 +331,4 @@ if [[ ${got%% *} != 4 ]]; then
     exit 1
 fi
 
-echo "PASS: arg_range_validation (-E, -I, -c and -k reject non-positive, -k and -k times -A are capped at 65535, -O rejects negative, -w rejects values outside 0..536870911, -A, -B, -d, -U and the effective gap penalties are range-checked, -T must be an int and is applied to output, -O and -I reject a first value with no digits, and all reject non-finite, out-of-range, and trailing-garbage values)"
+echo "PASS: arg_range_validation (-E, -I, -c and -k reject non-positive, -k and -k times -A are capped at 65535, -O rejects negative, -w rejects values outside 0..536870911, -A, -B, -d, -U and the effective gap penalties are range-checked, -T must be an int and is applied to output, -O and -I reject a first value with no digits, -m -s -G -N -W -K -Q -y -r -D -X -z -h -L reject garbage and negatives, and all reject non-finite, out-of-range, and trailing-garbage values)"

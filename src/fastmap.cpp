@@ -196,6 +196,46 @@ static int parse_full_double(const char *s, double *out)
     return 0;
 }
 
+/* The mem options that were still read with a bare atoi/atol/atof/strtol, so
+ * "-k abc" style typos and negatives ran silently (#876). Each prints its
+ * ERROR: line and returns -1 on rejection; the caller exits like the options
+ * above. Only garbage, negatives, non-finite values and ints the field cannot
+ * hold are rejected: every value that parsed cleanly before keeps its meaning. */
+static int mem_opt_count(char flag, const char *s, int64_t max, int64_t *out)
+{
+    if (parse_bounded_i64(s, 0, max, out) == 0) return 0;
+    fprintf(stderr, "ERROR: -%c must be an integer in 0..%lld (got %s)\n", flag, (long long)max, s);
+    return -1;
+}
+
+static int mem_opt_ratio(char flag, const char *s, double *out)
+{
+    if (parse_full_double(s, out) == 0 && std::isfinite(*out) && *out >= 0.0) return 0;
+    fprintf(stderr, "ERROR: -%c must be a finite number >= 0 (got %s)\n", flag, s);
+    return -1;
+}
+
+/* -h and -L: INT, or INT<punct>INT as before, both in 0..INT_MAX. */
+static int mem_opt_count_pair(char flag, const char *s, int *a, int *b)
+{
+    char *p = NULL;
+    errno = 0;
+    const long long x = strtoll(s, &p, 10);
+    long long y = x;
+    bool ok = p != s && errno != ERANGE;
+    if (ok && *p && ispunct((unsigned char)*p) && isdigit((unsigned char)p[1])) {
+        const char *q = p + 1;
+        y = strtoll(q, &p, 10);
+        ok = errno != ERANGE;
+    }
+    if (ok && *p == '\0' && x >= 0 && x <= INT_MAX && y >= 0 && y <= INT_MAX) {
+        *a = (int)x, *b = (int)y;
+        return 0;
+    }
+    fprintf(stderr, "ERROR: -%c must be INT or INT,INT with each in 0..%d (got %s)\n", flag, INT_MAX, s);
+    return -1;
+}
+
 /* Round an insert-size double the way the -I option's (int) casts do, and
  * reject any value the cast cannot represent -- (int) of an out-of-range (or
  * non-finite) double is undefined behaviour. NaN/inf fail the range comparison
@@ -3558,6 +3598,9 @@ int main_mem(int argc, char *argv[])
     const char *dedup_mode_arg = NULL; /* --dedup <off|on|auto>; resolved via mem_dedup_configure after getopt */
     const char *dedup_reads_mode_arg = NULL; /* --dedup-reads <off|on|auto>; resolved via mem_dedup_reads_configure after getopt */
     const char *ks_dedup_mode_arg = NULL; /* --ks-dedup <off|on|auto>; resolved via ks_dedup_configure after getopt */
+    bool bad_num_opt = false; /* set by the mem_opt_* parses below; exits at the end of the loop body */
+    int64_t num_v = 0;
+    double num_d = 0.0;
     while ((c = getopt_long(argc, argv, "51qpaMCSPVYjuk:c:v:s:r:t:R:A:B:O:E:U:w:L:d:T:Q:D:m:I:N:W:x:G:h:y:K:X:H:o:f:z:",
                             long_opts, NULL)) >= 0)
     {
@@ -3790,35 +3833,63 @@ int main_mem(int argc, char *argv[])
         }
         else if (c == 'v') bwa_verbose = atoi(optarg);
         else if (c == 'j') ignore_alt = 1;
-        else if (c == 'r')
-            opt->split_factor = atof(optarg), opt0.split_factor = 1.;
-        else if (c == 'D') opt->drop_ratio = atof(optarg), opt0.drop_ratio = 1.;
-        else if (c == 'm') opt->max_matesw = atoi(optarg), opt0.max_matesw = 1;
-        else if (c == 's') opt->split_width = atoi(optarg), opt0.split_width = 1;
-        else if (c == 'G')
-            opt->max_chain_gap = atoi(optarg), opt0.max_chain_gap = 1;
-        else if (c == 'N')
-            opt->max_chain_extend = atoi(optarg), opt0.max_chain_extend = 1;
-        else if (c == 'W')
-            opt->min_chain_weight = atoi(optarg), opt0.min_chain_weight = 1;
-        else if (c == 'y')
-            opt->max_mem_intv = atol(optarg), opt0.max_mem_intv = 1;
+        else if (c == 'r') {
+            if (!(bad_num_opt = mem_opt_ratio('r', optarg, &num_d)))
+                opt->split_factor = (float)num_d, opt0.split_factor = 1.;
+        }
+        else if (c == 'D') {
+            if (!(bad_num_opt = mem_opt_ratio('D', optarg, &num_d)))
+                opt->drop_ratio = (float)num_d, opt0.drop_ratio = 1.;
+        }
+        else if (c == 'm') {
+            if (!(bad_num_opt = mem_opt_count('m', optarg, INT_MAX, &num_v)))
+                opt->max_matesw = (int)num_v, opt0.max_matesw = 1;
+        }
+        else if (c == 's') {
+            if (!(bad_num_opt = mem_opt_count('s', optarg, INT_MAX, &num_v)))
+                opt->split_width = (int)num_v, opt0.split_width = 1;
+        }
+        else if (c == 'G') {
+            if (!(bad_num_opt = mem_opt_count('G', optarg, INT_MAX, &num_v)))
+                opt->max_chain_gap = (int)num_v, opt0.max_chain_gap = 1;
+        }
+        else if (c == 'N') {
+            if (!(bad_num_opt = mem_opt_count('N', optarg, INT_MAX, &num_v)))
+                opt->max_chain_extend = (int)num_v, opt0.max_chain_extend = 1;
+        }
+        else if (c == 'W') {
+            if (!(bad_num_opt = mem_opt_count('W', optarg, INT_MAX, &num_v)))
+                opt->min_chain_weight = (int)num_v, opt0.min_chain_weight = 1;
+        }
+        else if (c == 'y') {
+            if (!(bad_num_opt = mem_opt_count('y', optarg, INT64_MAX, &num_v)))
+                opt->max_mem_intv = (uint64_t)num_v, opt0.max_mem_intv = 1;
+        }
         else if (c == 'C') aux.copy_comment = 1;
-        else if (c == 'K') fixed_chunk_size = atoi(optarg);
-        else if (c == 'X') opt->mask_level = atof(optarg);
+        else if (c == 'K') {
+            if (!(bad_num_opt = mem_opt_count('K', optarg, INT_MAX, &num_v)))
+                fixed_chunk_size = (int)num_v;
+        }
+        else if (c == 'X') {
+            if (!(bad_num_opt = mem_opt_ratio('X', optarg, &num_d)))
+                opt->mask_level = (float)num_d;
+        }
         else if (c == 'h')
         {
-            opt0.max_XA_hits = opt0.max_XA_hits_alt = 1;
-            opt->max_XA_hits = opt->max_XA_hits_alt = strtol(optarg, &p, 10);
-            if (*p != 0 && ispunct(*p) && isdigit(p[1]))
-                opt->max_XA_hits_alt = strtol(p+1, &p, 10);
+            if (!(bad_num_opt = mem_opt_count_pair('h', optarg, &opt->max_XA_hits, &opt->max_XA_hits_alt)))
+                opt0.max_XA_hits = opt0.max_XA_hits_alt = 1;
         }
-        else if (c == 'z') opt->XA_drop_ratio = atof(optarg);
+        else if (c == 'z') {
+            if (!(bad_num_opt = mem_opt_ratio('z', optarg, &num_d)))
+                opt->XA_drop_ratio = (float)num_d;
+        }
         else if (c == 'Q')
         {
-            opt0.mapQ_coef_len = 1;
-            opt->mapQ_coef_len = atoi(optarg);
-            opt->mapQ_coef_fac = opt->mapQ_coef_len > 0? log(opt->mapQ_coef_len) : 0;
+            if (!(bad_num_opt = mem_opt_count('Q', optarg, INT_MAX, &num_v))) {
+                opt0.mapQ_coef_len = 1;
+                opt->mapQ_coef_len = (int)num_v;
+                opt->mapQ_coef_fac = opt->mapQ_coef_len > 0? log(opt->mapQ_coef_len) : 0;
+            }
         }
         else if (c == 'O')
         {
@@ -3893,10 +3964,8 @@ int main_mem(int argc, char *argv[])
         }
         else if (c == 'L')
         {
-            opt0.pen_clip5 = opt0.pen_clip3 = 1;
-            opt->pen_clip5 = opt->pen_clip3 = strtol(optarg, &p, 10);
-            if (*p != 0 && ispunct(*p) && isdigit(p[1]))
-                opt->pen_clip3 = strtol(p+1, &p, 10);
+            if (!(bad_num_opt = mem_opt_count_pair('L', optarg, &opt->pen_clip5, &opt->pen_clip3)))
+                opt0.pen_clip5 = opt0.pen_clip3 = 1;
         }
         else if (c == 'R')
         {
@@ -4400,6 +4469,11 @@ int main_mem(int argc, char *argv[])
             free(opt);
             if (out_opened)
                 fclose(aux.fp);
+            return 1;
+        }
+        if (bad_num_opt) {
+            free(opt);
+            if (out_opened) fclose(aux.fp);
             return 1;
         }
     }
