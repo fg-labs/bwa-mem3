@@ -5739,6 +5739,14 @@ int main_mem(int argc, char *argv[])
         if (opt->alt_project_pair_gap)
             fprintf(stderr, "[M::%s] experimental alt-project: paired confidence gap\n", __func__);
     }
+    /* The spec30 prune keeps a read's longest seed, which for a read from an ALT
+     * copy is its exact match there, and drops the shorter seeds it shares with
+     * the primary assembly, so the primary hit is never found. With a .alt (read
+     * before -j clears it below), the --meth default is no prune; an explicit
+     * --meth-seed-prune still applies. */
+    if (opt->meth_mode && !meth_cli.set_seed_prune && aux.meth_orig_bns != NULL)
+        for (i = 0; i < aux.meth_orig_bns->n_seqs; ++i)
+            if (aux.meth_orig_bns->anns[i].is_alt) { opt->meth_seed_prune = MEM_METH_PRUNE_OFF; break; }
     /* D3 (--meth, PR-3): --ignore-alt clears is_alt on the SEED bns above, but
      * --meth chaining/extension/output read is_alt from the ORIGINAL bns
      * (aux.meth_orig_bns) — mirror the clear there so --ignore-alt takes effect

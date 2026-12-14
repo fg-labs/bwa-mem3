@@ -94,7 +94,8 @@ retained rather than chasing the last of the spurious tail.
 prefetch, resolve loop and chaining all see the pruned set), always keeping each
 read's longest SMEM so a read is never left seedless. Modes:
 
-- `spec30` (**default under `--meth`**, recommended): a per-read two-regime rule.
+- `spec30` (**default under `--meth`**, recommended; not with a `.alt`, see below): a per-read
+  two-regime rule.
   Let `M` be the read's longest SMEM length. If `M < 30` the read is in the
   3-letter random-match regime (nothing trustworthy) → keep all seeds; otherwise
   keep seeds with `len ≥ 25`, or unique (`SA-count == 1`) and `len ≥ 22`.
@@ -122,6 +123,15 @@ a change that is byte-identical for every batch with ≥ 2 SMEMs — i.e. all
 realistic non-`--meth` input; see [equivalence](equivalence.md)). Env
 `BWAMEM3_METH_SEED_PRUNE` / `BWAMEM3_METH_PRUNE_{T,L,U,KB}` override the flag and
 thresholds for A/B testing.
+
+The accuracy figures above do not account for ALT contigs. **When the index has a `.alt`, the
+`--meth` default is `off`.** A read from an ALT copy matches it exactly, so its
+longest seed is the ALT one, while the seeds it shares with the primary assembly can all be
+short and repetitive: `spec30` drops them and the primary hit is never found. With an ALT copy at
+about 2% divergence that `.alt` lists without a lift, both ends of such a pair land on the ALT at
+MAPQ 60 with `XS:i:0`, and `--alt-project primary` writes them unmapped. An explicit
+`--meth-seed-prune` (or the env override) still applies, so `--meth-seed-prune=spec30` buys the
+speed back on such an index at that cost.
 
 ## Vendored mimalloc allocator (PR #19)
 

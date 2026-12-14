@@ -344,7 +344,7 @@ for the flag reference.
 
 Because `--meth` has no upstream reference to preserve, its default seeding is **not** frozen
 the way the plain path is: `--meth` now enables the `--meth-seed-prune=spec30` seed prune by
-default ([#441](https://github.com/fg-labs/bwa-mem3/pull/441); see
+default, except on an index with a `.alt` ([#441](https://github.com/fg-labs/bwa-mem3/pull/441); see
 [features](features.md#--meth-seed-prune-bisulfite-seed-prune)), so its
 output is not byte-identical to pre-prune `--meth` releases. This is a deliberate `--meth`-only
 default (like the `--fast` levers, but scoped to bisulfite); truth-based accuracy is unchanged
@@ -999,7 +999,7 @@ The divergences described above are tracked as a structured [registry](../perfor
 | id | pr | affected | samples | budget_% | summary |
 | --- | --- | --- | --- | --- | --- |
 | FG-PRIMARY-DRIFT | fg-labs/bwa-mem3#123 | primary_alignment | wgs-5M, wes-5M, panel-twist-5M, smoke-1M | 0.1000 | Per-architecture SIMD score2/MAPQ convergence (#21, #26, #28-#31) and deterministic tie-break ordering (#123) shift MAPQ, CIGAR, or position on a small fraction of primary alignments relative to bwa-mem2 v2.2.1. Where each read maps is preserved; the affected reads differ in placement detail, and the set varies by SIMD architecture. |
-| FG-METH-DIVERGENCE | fg-labs/bwa-mem3#90 | meth_alignment | meth-twist-emseq-5M, smoke-meth | 1.5000 | Bisulfite (--meth) mode against the bwameth.py baseline diverges beyond the ignored YD/XM/XG tag set (Bismark-compatible XR/XG/XM tags and C->T/G->A conversion handling), giving a larger but still-bounded concordance drift on methylation workloads. `--meth` also defaults to the `--meth-seed-prune=spec30` seed prune ([#441](https://github.com/fg-labs/bwa-mem3/pull/441); see [features](features.md#--meth-seed-prune-bisulfite-seed-prune)), so its output is not byte-identical to pre-prune `--meth` releases; truth-based accuracy is unchanged at `mapq ≥ 20`, and `--meth-seed-prune=off` restores the pre-prune seeding. |
+| FG-METH-DIVERGENCE | fg-labs/bwa-mem3#90 | meth_alignment | meth-twist-emseq-5M, smoke-meth | 1.5000 | Bisulfite (--meth) mode against the bwameth.py baseline diverges beyond the ignored YD/XM/XG tag set (Bismark-compatible XR/XG/XM tags and C->T/G->A conversion handling), giving a larger but still-bounded concordance drift on methylation workloads. `--meth` also defaults to the `--meth-seed-prune=spec30` seed prune, except on an index with a `.alt` ([#441](https://github.com/fg-labs/bwa-mem3/pull/441); see [features](features.md#--meth-seed-prune-bisulfite-seed-prune)), so its output is not byte-identical to pre-prune `--meth` releases; truth-based accuracy is unchanged at `mapq ≥ 20`, and `--meth-seed-prune=off` restores the pre-prune seeding. |
 | FG-SUPP-ADDITIONS | RESOLVED | supplementary_alignment | all | 0.0000 | Earlier builds emitted additional supplementary (split/chimeric) alignments vs bwa-mem2 v2.2.1 (e.g. wes-5M: 5123 vs 5118). Re-measured 2026-07-24 on `e722ed0`: **+0** on wgs-5M, wes-5M and hic-1M (x86; the other samples have not been re-measured), with the complete alignment-record stream byte-identical (MQ/HN stripped; header lines not compared) across 22.5 M records incl. 436 k supplementary. Primary alignments were unchanged throughout. |
 <!-- FG-DIVERGENCE-CATALOG:end -->
 

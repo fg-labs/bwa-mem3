@@ -1934,7 +1934,9 @@ def resource_expectations(root: Path) -> dict[str, ResourceExpectation]:
         for model in ("fixed", "inferred"):
             expected[f"inferred/{mode}.{model}.log"] = cohort_counts
         for label in ("exclude", "gap"):
-            expected[f"refuse.{mode}.{label}.log"] = core_counts["pe"]
+            # Measured: with the seed prune off (the --meth default on an index with a .alt),
+            # the refused runs accept 12 rescue copies; with --meth-seed-prune=spec30, none.
+            expected[f"refuse.{mode}.{label}.log"] = core_counts["pe"][:3] + (12, 0)
         expected[f"demote.{mode}.pe.excluded.log"] = expected[f"demote.{mode}.pe.log"]
     for representation in ("forward", "reverse"):
         for layout in ("se", "pe"):
@@ -2302,5 +2304,77 @@ for route in off on calibration; do
 done
 python3 -I core.py check-memo core
 python3 -I core.py check-resources "core"
+
+# The seed prune and an unlifted ALT. chr1_alt4 is a copy of 2 kb of chr1 with 42 transversions
+# (about 2%, seen under either conversion) that .alt lists without a lift; chr2_alt, lifted, keeps
+# --alt-project usable. The pair comes from chr1_alt4, and each read has two differences 21 bases
+# apart around its middle. spec30 keeps a read's longest seed, its exact ALT match, and drops the
+# shorter seeds it shares with chr1, so chr1 is never found: both ends land on the ALT at MAPQ 60
+# (with -j, without chr1 in XA), and --alt-project primary writes them unmapped. With a .alt the
+# --meth default is no prune, and an explicit --meth-seed-prune=spec30 still prunes.
+mkdir prune
+python3 -I - << 'PY'
+import random
+from pathlib import Path
+
+rng = random.Random(90831)
+
+
+def dna(n: int) -> str:
+    return "".join(rng.choice("ACGT") for _ in range(n))
+
+
+chr1 = dna(6000)
+# One every 50 bases, and two 21 apart around each read's middle (ALT 675 and 875).
+subs = {p for p in range(25, 2000, 50) if not 640 <= p <= 710 and not 840 <= p <= 910}
+subs |= {664, 685, 864, 885}
+alt = list(chr1[2000:4000])
+for p in subs:
+    alt[p] = alt[p].translate(str.maketrans("ACGT", "TGCA"))
+alt = "".join(alt)
+chr2 = dna(3000)
+Path("prune/ref.fa").write_text(
+    f">chr1\n{chr1}\n>chr1_alt4\n{alt}\n>chr2\n{chr2}\n>chr2_alt\n{chr2[1000:2000]}\n"
+)
+Path("prune/ref.fa.alt").write_text(
+    "chr1_alt4\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*\nchr2_alt\t0\tchr2\t1001\t60\t1000M\t*\t0\t0\t*\t*\n"
+)
+# A fully converted fragment of ALT 600..950, which is chr1 2600..2950.
+frag = alt[600:950].replace("C", "T")
+mate = frag.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+qual = "I" * 150
+Path("prune/r1.fq").write_text(f"@alt\n{frag[:150]}\n+\n{qual}\n")
+Path("prune/r2.fq").write_text(f"@alt\n{mate[:150]}\n+\n{qual}\n")
+Path("prune/expected.txt").write_text(f"alt chr1 {2000 + 600 + 1}\nalt chr1 {2000 + 800 + 1}\n")
+PY
+"$BIN" index --meth prune/ref.fa > prune/index.log 2>&1
+prune_run() { # label mem-options...
+    local label=$1
+    shift
+    "$BIN" mem --meth -t 1 "$@" prune/ref.fa prune/r1.fq prune/r2.fq > "prune/$label.sam" 2> "prune/$label.log"
+    grep -v '^@PG' "prune/$label.sam" > "prune/$label.body"
+}
+prune_run default
+prune_run off --meth-seed-prune=off
+prune_run spec30 --meth-seed-prune=spec30
+prune_run j -j
+prune_run j.off -j --meth-seed-prune=off
+prune_run primary --alt-project primary
+prune_run primary.off --alt-project primary --meth-seed-prune=off
+for label in default j primary; do
+    off=$label.off
+    [[ $label != default ]] || off=off
+    cmp -s "prune/$label.body" "prune/$off.body" \
+        || fail "seed prune: $label differs from --meth-seed-prune=off on an index with a .alt"
+done
+if cmp -s prune/spec30.body prune/off.body; then
+    fail "seed prune: an explicit --meth-seed-prune=spec30 no longer prunes"
+fi
+for label in default primary; do
+    awk '!/^@/ && int($2 / 256) % 2 == 0 && int($2 / 2048) % 2 == 0 { print $1, $3, $4 }' \
+        "prune/$label.body" > "prune/$label.placed"
+    cmp -s "prune/$label.placed" prune/expected.txt \
+        || fail "seed prune: $label does not place both ends on chr1 (prune/$label.placed)"
+done
 
 echo "PASS: meth_alt_project CLI/prefix/policy, independent projection/context/indel/source/rescue gates, identity and ownership"
