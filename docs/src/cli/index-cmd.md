@@ -6,6 +6,10 @@ alongside the input FASTA and are reused for all subsequent alignment jobs.
 Existing index artifacts require `--force` before replacement (see the flag reference).
 Pass `--meth` to build a dual index — the normal index plus a converted `.meth`
 seed index — for bisulfite-seq alignment.
+A FASTA with an empty record or a name used twice is refused before any output is
+written: SAM allows neither an `@SQ` line with `LN:0` nor two with one `SN`. Loading an
+index refuses the same names, and a `.ann` whose contig offsets and lengths do not
+tile the reference.
 
 ## Synopsis
 
