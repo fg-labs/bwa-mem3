@@ -41,6 +41,11 @@
 #     1, error last, and the records of the slices before it written, in order;
 #   - --legacy-reader (no read-ahead) with a malformed first record: exit 1
 #     with bseq_read_orig's error last;
+#   - a FASTQ that ends inside a record's header or sequence line, before its
+#     '+' line (single-end, the 2nd file of a pair, after complete records in
+#     a later batch, each also under --legacy-reader): exit 1 with the
+#     reader's error last, as for a cut inside the quality line (#874); a
+#     FASTQ and a FASTA whose last line has no newline: exit 0, every record;
 #   - paired files with different read counts: exit 0 with the "fewer
 #     sequences" warning and the records --legacy-reader (no read-ahead)
 #     gives, so the pairing, not only the count; with an empty 1st file (the
@@ -301,6 +306,7 @@ E2='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd inpu
 E5='[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record 5)'
 ED='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended'
 EL='[bseq_read_orig] malformed FASTQ record or read/decode error in the 1st input (record 0)'
+EL2='[bseq_read_orig] malformed FASTQ record or read/decode error in the 2nd input (record 0)'
 W1='[W::bseq_read_fast] the 1st file has fewer sequences.'
 W2='[W::bseq_read_fast] the 2nd file has fewer sequences.'
 # The read-ahead's -v 4 line says whether its read waited for the index load:
@@ -557,6 +563,39 @@ want=$(awk -v n="$n_sliced" 'BEGIN { for (i = 0; i < n; ++i) printf "r%d ", i }'
 [[ $names == "$want" ]] || fail "$label: records '$names', expected the $n_sliced reads before it ('$want')"
 ok "$label: the $n_sliced reads of the slices before it are written"
 expect "malformed first record, --legacy-reader" 1 "$EL" fatal -- --legacy-reader "$R" "$W/bad_first.fq"
+# A FASTQ cut off at EOF inside a record's header or sequence line (#874):
+# an '@' record that ends before its '+' line is malformed, not a FASTA record
+# with no quality. Cut inside the sequence, at the end of its line, after the
+# header line, inside the header, and at the '@'.
+i=0
+for cut in '@cut x\nACGTACGTAC' '@cut x\nACGTACGTAC\n' '@cut x\n' '@cu' '@'; do
+    i=$((i + 1))
+    printf '%b' "$cut" > "$W/cut$i.fq"
+    label="FASTQ cut before its '+' line ($cut)"
+    expect "$label, SE" 1 "$E1" fatal -- "$R" "$W/cut$i.fq"
+    expect "$label, PE R2" 1 "$E2" fatal -- "$R" "$W/good.fq" "$W/cut$i.fq"
+    expect "$label, --legacy-reader" 1 "$EL" fatal -- --legacy-reader "$R" "$W/cut$i.fq"
+    expect "$label, PE R2, --legacy-reader" 1 "$EL2" fatal -- --legacy-reader "$R" "$W/good.fq" "$W/cut$i.fq"
+done
+# The issue's shape: complete records, then one cut inside its sequence line.
+# -K 1000 reads 10 records a batch, so the cut record is read in batch 3.
+{
+    cat "$W/good.fq"
+    printf '@cut x\nACGTACGTAC'
+} > "$W/cut_last.fq"
+expect "FASTQ cut inside its last sequence line (-K)" 1 "$E1" last -- -K 1000 "$R" "$W/cut_last.fq"
+expect "FASTQ cut inside its last sequence line (-K), --legacy-reader" 1 "$EL" last -- \
+    --legacy-reader -K 1000 "$R" "$W/cut_last.fq"
+# A last line with no newline is not a cut: a FASTQ ending in its quality line
+# and a FASTA ending in its sequence line keep every record.
+printf '%s' "$(cat "$W/good.fq")" > "$W/good_nonl.fq"
+printf '%s' "$(awk 'NR % 4 == 1 { print ">" substr($0, 2) } NR % 4 == 2' "$W/good.fq")" > "$W/good_nonl.fa"
+for f in good_nonl.fq good_nonl.fa; do
+    for reader in "" --legacy-reader; do
+        expect "$f, no final newline${reader:+, $reader}" 0 $'\t[0000][ M::kt_pipeline] read 20 sequences (2000 bp)...' 20 -- \
+            ${reader:+"$reader"} "$R" "$W/$f"
+    done
+done
 # R2 exists but cannot be opened: the read-ahead's failed second open, after
 # the first has succeeded, is reported after the load (as root it is readable).
 if [[ "$(id -u)" -ne 0 ]]; then

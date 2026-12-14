@@ -56,10 +56,11 @@ void fr_fastq_destroy(fr_fastq_t *p);
  *   returns 0  -> clean end of input
  *   returns -2 -> either a malformed record (matches kseq_read's -2: a '+' line
  *                 with no quality, or a quality string whose length never reaches
- *                 the sequence length) OR an upstream decode/read failure from the
- *                 underlying fast_reader. The caller cannot distinguish the two and
- *                 stops the batch in both cases, as the kseq path did via
- *                 `kseq_read(...) >= 0`. */
+ *                 the sequence length; and the legacy reader's kseq_read_reads: an
+ *                 '@' record that ends at EOF before its '+' line) OR an upstream
+ *                 decode/read failure from the underlying fast_reader. The caller
+ *                 cannot distinguish the two and stops the batch in both cases, as
+ *                 the kseq path did via `kseq_read(...) >= 0`. */
 int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec);
 
 #ifdef __cplusplus

@@ -196,6 +196,18 @@ bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
     return seqs;
 }
 
+/* kseq_read for reads: an '@' record that reaches EOF before its '+' line was cut
+ * off inside its header or sequence, so it is malformed (-2), as in fr_fastq, not a
+ * FASTA record. kseq leaves a header char in last_char only after a record with no
+ * '+' line: that record's own if it ended at EOF, else the next one's, which reads
+ * as -1 (EOF) when the file ends right after it. */
+static int64_t kseq_read_reads(kseq_t *ks)
+{
+    int64_t r = kseq_read(ks);
+    if (ks->last_char == '@' && (r == -1 || (r >= 0 && ks_eof(ks->f)))) return -2;
+    return r;
+}
+
 bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
                         read_arena_t **arena_out)
 {
@@ -213,10 +225,10 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
     // seq/qual length mismatch. Fail loudly on that, matching the default reader
     // (bseq_read_fast, fixed in the same change), or --legacy-reader silently
     // truncates a corrupt input and exits 0.
-    while ((r1 = kseq_read(ks)) >= 0)
+    while ((r1 = kseq_read_reads(ks)) >= 0)
     {
         if (ks2) {
-            int r2 = kseq_read(ks2);
+            int r2 = kseq_read_reads(ks2);
             if (r2 < -1)
                 err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
             if (r2 < 0) { // -1 EOF: the 2nd file has fewer reads
@@ -260,7 +272,7 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
         err_fatal(__func__, "malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
     if (size == 0) { // test if the 2nd file is finished
         if (ks2) {
-            int r2 = kseq_read(ks2);
+            int r2 = kseq_read_reads(ks2);
             if (r2 < -1)
                 err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
             if (r2 >= 0)

@@ -20,8 +20,8 @@
 //   - the name runs to the first whitespace; the comment is the rest of that
 //     line, absent when empty, with a trailing '\r' removed only when the line
 //     is longer than it (kseq's rule), so a comment that is just '\r' is "\r";
-//   - a record that ends after its sequence (EOF, or the next header, before a
-//     '+' line) has no quality, as a FASTA record;
+//   - a record that ends after its sequence (at the next header, or at EOF for
+//     a '>' record, before a '+' line) has no quality, as a FASTA record;
 //   - the sequence is every line up to the next header or '+', newlines (and
 //     CRLF) removed, bases kept as given (case, IUPAC);
 //   - FASTQ quality lines are read until they reach the sequence length, so a
@@ -32,10 +32,11 @@
 //     number of records; paired files are read in lockstep, interleaved (end 1,
 //     end 2, ...), and stop at the shorter file, with a warning on stderr;
 //   - a quality string of the wrong length, in either file of a pair, is a
-//     fatal error, and so is a gzip or BGZF stream cut at a member or block
-//     boundary: the default reader fails as it reads, the legacy one when
-//     `mem` closes the input (err_gzclose), since zlib's gzread reports the
-//     cut as end of file.
+//     fatal error, and so is an '@' record that reaches EOF before its '+'
+//     line (a FASTQ cut inside a header or sequence line), and a gzip or BGZF
+//     stream cut at a member or block boundary: the default reader fails as it
+//     reads, the legacy one when `mem` closes the input (err_gzclose), since
+//     zlib's gzread reports the cut as end of file.
 //
 // The two readers differ in one documented way: the default reader keeps a
 // record's comment only when asked to (copy_comment, set by -C), since `mem`
@@ -349,7 +350,7 @@ TEST_CASE("mem_io reader: FASTA and multi-line records and CRLF and blank lines"
                          {{rec("a", NULL, "AC", "II", 0), rec("b", NULL, "GT", "JJ", 1)}});
     }
     SUBCASE("a record that ends after its sequence has no quality") {
-        check_all_codecs("@a\nAC\n+\nII\n@b\nACGT\n@c\n", kWholeFile,
+        check_all_codecs("@a\nAC\n+\nII\n@b\nACGT\n>c\n", kWholeFile,
                          {{rec("a", NULL, "AC", "II", 0), rec("b", NULL, "ACGT", NULL, 1),
                            rec("c", NULL, "", NULL, 2)}});
     }
@@ -493,10 +494,13 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
     const std::string good = "@a\nAC\n+\nII\n@b\nACGT\n+\nIIII\n";
     dir.write("good.fq", good);
     // A quality shorter than its sequence at the end of input, a '+' line with
-    // nothing after it, and a quality longer than its sequence.
+    // nothing after it, a quality longer than its sequence, and input that
+    // ends inside a sequence line or a header, before the '+' line.
     dir.write("short_qual.fq", "@a\nACGT\n+\nII\n");
     dir.write("no_qual.fq", "@a\nAC\n+\nII\n@b\nACGT\n+");
     dir.write("long_qual.fq", "@a\nAC\n+\nIIII\n");
+    dir.write("cut_seq.fq", "@a\nAC\n+\nII\n@b\nAC");
+    dir.write("cut_header.fq", "@a\nAC\n+\nII\n@b");
     // Streams cut right after a complete member or block, so what does decode
     // is whole records: only the cut itself can fail the read. The gzip file
     // is a member of 400 records and the 10-byte header of a second one; the
@@ -508,7 +512,8 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
     dir.write("cut.fq.gz", gzip_bytes({many}) + gzip_bytes({many}).substr(0, 10));
     dir.write("whole.fq.bgz", bgzf_bytes(many + many, many.size()));
     dir.write("cut.fq.bgz", bgzf_block(many) + bgzf_block(many).substr(0, 18));
-    const char *bad[] = {"short_qual.fq", "no_qual.fq", "long_qual.fq", "cut.fq.gz", "cut.fq.bgz"};
+    const char *bad[] = {"short_qual.fq", "no_qual.fq", "long_qual.fq", "cut_seq.fq", "cut_header.fq",
+                         "cut.fq.gz", "cut.fq.bgz"};
     const char *ok_files[] = {"good.fq", "whole.fq.gz", "whole.fq.bgz"};
     const bool legacy[] = {false, true};
     for (bool leg : legacy) {
@@ -521,7 +526,7 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
         }
         // The same faults in the second file of a pair: at its first record,
         // and after the first file has ended (the reader drains the second).
-        const char *bad_mates[] = {"short_qual.fq", "long_qual.fq"};
+        const char *bad_mates[] = {"short_qual.fq", "long_qual.fq", "cut_seq.fq", "cut_header.fq"};
         for (const char *f : bad_mates) {
             CAPTURE(std::string(f));
             const int st = read_in_child(leg, dir.file("good.fq"), dir.file(f));

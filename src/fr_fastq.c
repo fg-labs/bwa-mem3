@@ -13,6 +13,9 @@
  * field -- both fields strip CRLF per-line via the same line_content_len
  * path) are out of scope; the
  * --legacy-reader path retains exact kseq behavior for anyone who needs it.
+ * One deliberate difference: an '@' record that reaches EOF before its '+'
+ * line is malformed here, where kseq returns it as a FASTA record;
+ * --legacy-reader applies the same rule (kseq_read_reads in bwa.cpp).
  */
 #include "fr_fastq.h"
 
@@ -158,7 +161,7 @@ static inline size_t find_space(const unsigned char *b, size_t from, size_t end)
 /* Attempt to parse one record entirely out of the resident buffer.
  *   1           -> *rec filled, *new_beg = byte after the record
  *   0           -> clean EOF
- *   -2          -> malformed (matches kseq_read's -2)
+ *   -2          -> malformed (kseq_read's -2, or an '@' record cut before '+')
  *   FR_UNDERRUN -> the record is not fully buffered yet (caller refills) */
 static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
 {
@@ -229,7 +232,9 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
     rec->seq_l = seq_len;
 
     if (term != '+') {            /* FASTA (or EOF): no quality */
-        (void)is_fastq_marker;
+        /* A FASTQ record that reaches EOF before its '+' line was cut off
+         * inside its header or sequence (bwa.cpp kseq_read_reads: same rule). */
+        if (term == 0 && is_fastq_marker) return -2;
         rec->qual = NULL; rec->qual_l = 0;
         *new_beg = k;             /* leave the next header unconsumed */
         return 1;
