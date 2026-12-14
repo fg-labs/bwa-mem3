@@ -181,18 +181,11 @@ TEST_CASE("bandedSWA getScores16 matches scalar with ambiguous (N) bases (contro
     CHECK(score_mismatches(16, mat, 1, 4, 512, 400, 5, /*n_pct=*/10) == 0);
 }
 
-#if defined(__aarch64__)
-// Byte-identity guard for the aarch64 diagonal, not a statement of the intended score. The
-// 128-bit 8-bit kernel (SSE4.1 and NEON) has always added a cell's substitution score s as the
-// SBT_SPLIT8 halves (max(s, 0), max(-s, 0)), which split s = -128 into (0, 0): a -128 score adds
-// nothing. On aarch64 it now adds s with one USQADD instead, and maps -128 to 0 up front to keep
-// that pre-existing result (BSW8_SCORES_NOMIN8 in bandedSWA.cpp, used by both 8-bit drivers).
-// Pin it in each matrix arm, with lane compaction off and on: a matrix whose mismatch cells are
-// -128 (-B 128) scores every pair as the one whose mismatch cells are 0.
-// (The scalar oracle, the 16-bit kernel and the AVX2 / AVX-512 8-bit kernels subtract the full
-// 128. That pre-existing divergence of the 128-bit 8-bit kernel at -B 128 is out of scope here;
-// changing it is a deliberate output change that must update this test.)
-TEST_CASE("bandedSWA getScores8 (NEON) keeps the pre-existing -128 substitution result (0) in every matrix arm"
+// -B 128 gives the mismatch cells of the int8 matrix the value -128. Every 8-bit matrix arm (the
+// XOR LUT, RANK1, AMAT), with lane compaction off and on, must subtract the full 128 there, as the
+// scalar oracle does. The 128-bit 8-bit kernel (SSE4.1 and NEON) once split -128 into (0, 0), so a
+// mismatch cost nothing at -B 128; aarch64 kept that result on purpose until it was fixed.
+TEST_CASE("bandedSWA getScores8 scores a -128 substitution like the scalar oracle in every matrix arm"
           * doctest::test_suite("unit/bandedswa-asym")) {
     // the arms: symmetric (XOR LUT), one freed cell (RANK1), two freed cells (AMAT)
     for (int compact = 0; compact < 2; ++compact)
@@ -210,26 +203,13 @@ TEST_CASE("bandedSWA getScores8 (NEON) keeps the pre-existing -128 substitution 
         const int groups = compact ? BSW_COMPACT_GROUPS_NEON : 0;
         REQUIRE(m128[0 * 5 + 1] == -128);
         std::vector<SeqPair> r128, r0;
-        // The -128 run is compared to the zero-penalty run, not to the scalar oracle (which
-        // subtracts the full 128); the zero-penalty run is itself checked against the oracle,
-        // so two identically wrong kernel runs cannot pass.
-        bool stops128 = false, stops0 = false;
-        (void) score_mismatches(8, m128, 1, 128, 256, 200, 6 + arm, /*n_pct=*/5, &r128, groups,
-                                /*compare_scalar=*/false, &stops128);
-        CHECK(score_mismatches(8, m0, 1, 0, 256, 200, 6 + arm, /*n_pct=*/5, &r0, groups, true, &stops0) == 0);
-        int diff = 0, scored = 0;
-        for (size_t c = 0; c < r0.size(); ++c) {
-            const SeqPair &x = r128[c], &y = r0[c];
-            scored += y.score > 0;
-            // every field, or as the callers read them where either call may have stopped lanes on
-            // the clip bound (end bonus 5, as score_mismatches scores)
-            diff += !bwa_tests::same_result(bwa_tests::ext_result_of(x), bwa_tests::ext_result_of(y), 5,
-                                            stops128 || stops0);
-        }
-        CHECK(scored > 0);
-        CHECK(diff == 0);
+        CHECK(score_mismatches(8, m128, 1, 128, 256, 200, 6 + arm, /*n_pct=*/5, &r128, groups) == 0);
+        // The penalty is exercised: the same pairs at -B 0 score differently somewhere.
+        (void) score_mismatches(8, m0, 1, 0, 256, 200, 6 + arm, /*n_pct=*/5, &r0, groups, /*compare_scalar=*/false);
+        int differ = 0;
+        for (size_t c = 0; c < r0.size(); ++c) differ += r128[c].score != r0[c].score;
+        CHECK(differ > 0);
     }
 }
-#endif
 
 #endif // HAVE_BSW_VECTOR_8_16
