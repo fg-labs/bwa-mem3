@@ -404,7 +404,8 @@ them to the `@PG CL:` field, preventing header corruption (fix for issue #45).
 
 If `STR` begins with `@`, it is injected verbatim as a header line. Otherwise
 `STR` is treated as a path and every line in the file is injected. Useful for
-adding `@CO` comments or custom `@RG` / `@PG` entries.
+adding `@CO` comments or custom `@RG` / `@PG` entries. A path that cannot be
+opened is an error (exit 1).
 
 Without `--meth`, as in bwa, `-H` `@SQ` records replace the index's `@SQ` block (and the
 `<prefix>.hdr` / `<baseprefix>.dict` sidecar is then ignored), verbatim and in

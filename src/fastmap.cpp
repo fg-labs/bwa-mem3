@@ -3917,6 +3917,12 @@ int main_mem(int argc, char *argv[])
                     hdr_line = bwa_insert_header_file(fp, hdr_line);
                     fclose(fp);
                 }
+                else
+                {
+                    fprintf(stderr, "[E::%s] -H %s: cannot open: %s\n", __func__, optarg, strerror(errno));
+                    free(opt);
+                    return 1;
+                }
             } else hdr_line = bwa_insert_header(optarg, hdr_line);
         }
         else if (c == OPT_BAM) {

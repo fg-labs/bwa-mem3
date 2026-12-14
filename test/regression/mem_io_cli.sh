@@ -48,7 +48,8 @@
 #           file, so the failure comes from main_mem closing the input.
 #   -C      appends the comment verbatim after the tags.
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
-#           the file's non-header line appears nowhere in the output.
+#           the file's non-header line appears nowhere in the output. An -H
+#           file that cannot be opened exits 1 naming the path and the cause.
 #   --bam   --bam=6 with -C and -R, decoded with samtools, equals the SAM text.
 #           --bam -o into a missing directory exits 1 naming the path, and -v 4
 #           -t 20 --bam=6 reports the default deflate pool, 5 threads.
@@ -381,6 +382,12 @@ rh_line_count="$(grep -c 'not a header line' "$(out rh)")" || {
 }
 mem_cli_expect "the -H file's non-header line is nowhere in the output" 0 \
     "$rh_line_count"
+mem_cli_mem_status "$tier" "$work/h_open.out" -H "$work/no/such/hdr.txt" "$ref" "$work/fmt.fq"
+mem_cli_expect "-H with a file that cannot be opened exits 1" 1 "$MEM_CLI_STATUS"
+h_open_err=no
+grep -qxF "[E::main_mem] -H $work/no/such/hdr.txt: cannot open: No such file or directory" \
+    "$work/h_open.out.err" && h_open_err=yes
+mem_cli_expect "-H with a file that cannot be opened names it and the cause" yes "$h_open_err"
 
 # --- --bam -----------------------------------------------------------------------
 if command -v samtools > /dev/null 2>&1; then
