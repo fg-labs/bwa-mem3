@@ -2746,18 +2746,21 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
             const unsigned long long with = huge_bytes / BWA_SHM_HUGE_PAGE;
             layout_drop_seed_jump(&layout);
             huge_bytes = huge_bytes_for(layout.total_size);
-            std::fprintf(stderr, "[W::%s] the 1 GB pool cannot give the %llu pages '%s' takes "
-                         "with its seed jump table; staging it without the table on %llu "
-                         "pages, so each attached run builds its own. Add a page to the pool "
-                         "and restage to include it: bwa-mem3 shm -d (it drops every staged index), "
-                         "then this same bwa-mem3 shm --huge-pages command (its layout, -u and --meth options too)\n", __func__, with, name,
-                         (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE));
             first->total_size  = layout.total_size;
             first->reserved[2] = huge_bytes;
             const int64_t l_mem_now = (int64_t)layout.total_size;   /* the entry's size too */
             std::memcpy(entry, &l_mem_now, sizeof(int64_t));
             g.shmid = BWA_SHM_SHMGET(huge_key(layout.stage_token), (size_t)huge_bytes,
                                      IPC_CREAT | IPC_EXCL | BWA_SHM_HUGE_FLAGS | 0644);
+            /* Only once the smaller segment exists: if it cannot be made either,
+             * the error below says why and nothing is staged. */
+            if (g.shmid >= 0)
+                std::fprintf(stderr, "[W::%s] the 1 GB pool cannot give the %llu pages '%s' takes "
+                             "with its seed jump table; staging it without the table on %llu "
+                             "pages, so each attached run builds its own. Add a page to the pool "
+                             "and restage to include it: bwa-mem3 shm -d (it drops every staged index), "
+                             "then this same bwa-mem3 shm --huge-pages command (its layout, -u and --meth options too)\n", __func__, with, name,
+                             (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE));
         }
         /* Recorded at once: until it is, only the kernel's record of the
          * creating PID ties the segment to this stub (huge_segment). */
