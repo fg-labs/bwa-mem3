@@ -406,6 +406,22 @@ compat_err "no methylation mode" --compat=bwa-mem2 --meth --compat-allow-diverge
 # Hatch is a harmless no-op without --compat, and with --compat but no lever.
 compat_ok --compat-allow-divergent --smem-dedup
 compat_ok --compat=bwa-mem2 --compat-allow-divergent
+# An insertion gap open of 0 is the upstreams' own -O, so it is not refused, but
+# their ksw_align2 under-scores a stripe-crossing insertion there and mate rescue
+# here does not: it warns, naming the -O value, under either target and with -O 0.
+compat_warn "insertion gap open of 0 (-O 6,0)" --compat=bwa-mem -O 6,0
+compat_warn "insertion gap open of 0 (-O 6,0)" --compat=bwa-mem2 -O 6,0
+compat_warn "insertion gap open of 0 (-O 0,0)" --compat=bwa-mem2 -O 0
+# A positive insertion open, or no --compat, gives the upstreams' scores: silent.
+for args in "--compat=bwa-mem -O 0,6" "-O 6,0"; do
+    # shellcheck disable=SC2086 # word-split on purpose: each string is a set of flags
+    compat_ok $args
+    if grep -q "insertion gap open of 0" "$COMPAT_WORK_DIR/cli.log"; then
+        echo "FAIL: 'mem $args' warned about an insertion gap open of 0:" >&2
+        cat "$COMPAT_WORK_DIR/cli.log" >&2
+        exit 1
+    fi
+done
 echo "PASS: --compat enum grammar (=/space, alias, off, both targets, unknown, exactness)"
 
 # --- Source guard: both proper-pair sites share one derivation. --------------
