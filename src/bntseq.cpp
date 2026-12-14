@@ -28,6 +28,7 @@
 */
 
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -491,7 +492,15 @@ int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only)
 	bns_build_path(name, sizeof(name), prefix, ".pac");
 	fp = xopen(name, "wb");
 	// read sequences
-	while (kseq_read(seq) >= 0) pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
+	while (kseq_read(seq) >= 0) {
+		// Whitespace inside a sequence line is not a base: add1 would make it a hole that
+		// the .amb cannot hold (its reader stops at whitespace), so no index could load.
+		size_t n = 0;
+		for (size_t k = 0; k < seq->seq.l; ++k)
+			if (!isspace((unsigned char)seq->seq.s[k])) seq->seq.s[n++] = seq->seq.s[k];
+		seq->seq.l = n;
+		pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
+	}
 	if (!for_only) { // add the reverse complemented sequence
 		m_pac = (bns->l_pac * 2 + 3) / 4 * 4;
 		/* temp + check so a failed grow doesn't leak the old pac before aborting. */

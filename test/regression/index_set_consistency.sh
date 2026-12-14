@@ -38,6 +38,8 @@ for remainder in range(4):
     Path('r%d.fa' % remainder).write_text('>chrR\n' + a[:12000 + remainder] + '\n')
 Path('empty-name.fa').write_text('>\n' + a[:1200] + '\n')
 Path('long-name.fa').write_text('>' + 'x' * 9000 + '\n' + a[:1200] + '\n')
+# A blank CRLF first sequence line, a space and a tab: none of them is a base.
+Path('whitespace.fa').write_bytes(b'>chrW\r\n\r\n' + (a[:400] + ' ' + a[400:800] + '\t' + a[800:1200] + '\r\n').encode())
 with open('r.fq', 'w') as out:
     for i in range(50):
         p = rng.randint(0, len(a) - 150)
@@ -53,6 +55,13 @@ index b.fa
 "$BIN" mem -t 1 a.fa r.fq > good.raw 2> good.err || fail 'valid disk load'
 records good.raw good.sam
 [[ $(grep -cv '^@' good.sam) -eq 50 ]] || fail 'valid load wrote fewer than 50 records'
+index -p ws whitespace.fa
+[[ $(sed -n 3p ws.ann) == '0 1200 0' ]] || fail "whitespace in sequence lines indexed as bases: $(sed -n 3p ws.ann)"
+"$BIN" mem -t 1 ws r.fq > ws.sam 2> ws.err || {
+    tail -8 ws.err >&2
+    fail 'index of a FASTA with whitespace in sequence lines does not load'
+}
+echo 'PASS: whitespace in sequence lines is not indexed'
 mkset() {
     mkdir -p "$1"
     cp "$2.bwt.2bit.64" "$1/$BASE.bwt.2bit.64"
@@ -219,12 +228,12 @@ grep -qF 'index --meth --force' meth-staged.err || fail 'meth mismatch omitted -
 refused meth-disk 'inconsistent reference length' --meth "meth/$BASE" r.fq
 if "$BIN" shm --meth "meth/$BASE" > /dev/null 2> meth-bad-shm.err; then fail 'staged mismatched meth metadata'; fi
 grep -qF 'inconsistent reference length' meth-bad-shm.err || fail 'meth stage mismatch diagnostic'
-for name in empty-name long-name; do
+for name in empty-name long-name whitespace; do
     index --meth "$name.fa"
     "$BIN" mem --meth -t 1 "$name.fa" r.fq > "$name.sam" 2> "$name.err" || {
         tail -8 "$name.err" >&2
         fail "valid $name meth load"
     }
 done
-echo 'PASS: meth metadata mismatch refused, valid upstream name round trips accepted'
+echo 'PASS: meth metadata mismatch refused, valid upstream name round trips and whitespace accepted'
 echo 'PASS: index_set_consistency'
