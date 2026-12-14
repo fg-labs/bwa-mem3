@@ -191,7 +191,7 @@ int main()
             for (int i = 0; i < 100; i++) {
                 const int len2 = 20 + (int)(rng() % 20), len1 = len2 + (int)(rng() % 20);
                 Pair p = make_pair(rng, h0, len1, len2, true);
-                (bsw8_envelope_ok(len1, len2, w, ra, zdrop, h0) ? v8 : v16).push_back(p);
+                (bsw8_envelope_ok(len1, len2, w, ra, zdrop, h0, o, e, o, e) ? v8 : v16).push_back(p);
             }
             // The gate rejects every negative seed by design, but must admit the
             // h0 = 0 control, or the check below never reaches getScores8.
@@ -233,7 +233,7 @@ int main()
             sp[i] = p;
         }
         int n8 = -1, n16 = -1, n1 = -1;
-        sortPairsLenExt(sp.data(), 3, tmp.data(), n8, n16, n1, ra, w, zdrop);
+        sortPairsLenExt(sp.data(), 3, tmp.data(), n8, n16, n1, ra, w, zdrop, o, e, o, e);
         if (n8 != 1 || n16 != 1 || n1 != 1) {
             fprintf(stderr, "classifier: tier counts 8-bit=%d 16-bit=%d scalar=%d, expected 1/1/1\n", n8, n16, n1);
             fails++;

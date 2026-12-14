@@ -207,6 +207,9 @@ KSORT_INIT(mem_intv1, SMEM, intv_lt1)
  *     and was dropped in EXT-4 (see bsw8_envelope_ok below).
  *   - h0 >= 0 : the seed byte cannot hold a negative h0 (--meth), and clamping
  *     it to 0 turns the seed's diagonal into a local restart.
+ *   - o + e <= 255 for each gap : the kernel broadcasts o + e and e into a byte
+ *     (_mm_set1_epi8), so 256 would wrap to 0, a free gap open (mate rescue's
+ *     8-bit kernels have the same bound, kswv_gap_costs_fit).
  *
  * NOTE: minval (= h0 + min(len)*a) decides only between the 16-bit and scalar
  * tiers in sortPairsLenExt; it is NOT the 8-bit tier decision. Pairs failing
@@ -229,7 +232,8 @@ KSORT_INIT(mem_intv1, SMEM, intv_lt1)
                                           second role is moot, so this bound is now conservative
                                           rather than tight. See smithWaterman128_8 h0-prefix seed. */
 
-int bsw8_envelope_ok(int len1, int len2, int w, int score_a, int zdrop, int h0)
+int bsw8_envelope_ok(int len1, int len2, int w, int score_a, int zdrop, int h0,
+                     int o_del, int e_del, int o_ins, int e_ins)
 {
     /* Dev A/B hook: BWAMEM3_DISABLE_BSW8=1 forces every pair off the 8-bit path
      * onto the 16-bit (then scalar) buckets. Used to validate that the 8-bit
@@ -290,7 +294,18 @@ int bsw8_envelope_ok(int len1, int len2, int w, int score_a, int zdrop, int h0)
             * it. With a match score above 1, h0 in (-a, 0) then lets those start
             * a positive diagonal that the 8-bit kernel cannot, so the pair goes
             * to 16-bit (test/bandedswa_negative_h0_test.cpp). */
-           h0 >= 0;
+           h0 >= 0 &&
+           (int64_t)o_del + e_del <= UINT8_MAX && (int64_t)o_ins + e_ins <= UINT8_MAX;
+}
+
+/* Whether the 16-bit extension kernel can take a gap of open o and extend e on a pair seeded at h0.
+ * It opens a gap from a diagonal score as low as min(h0, 1) + INT8_MIN (a live predecessor scores at
+ * least 1, the first cell's is h0, which --meth can make negative, and a matrix entry is an int8) by
+ * subtracting o + e in a wrapping int16, so that must not pass INT16_MIN: past it the gap opens near
+ * INT16_MAX. Pairs whose gaps do not fit go to the scalar tier. */
+static inline bool bsw16_gap_fits(int o, int e, int h0)
+{
+    return (int64_t)(h0 < 1 ? h0 : 1) + INT8_MIN - ((int64_t)o + e) >= INT16_MIN;
 }
 
 /* ---------------------------------------------------------------------------
@@ -8175,12 +8190,13 @@ void* _mm_realloc(void *ptr, int64_t csize, int64_t nsize, int16_t dsize) {
  *
  * A pair's tier is decided once: 8-bit when bsw8_envelope_ok holds, else
  * 16-bit when its lengths and minval (= h0 + min(len1, len2)*a) fit the 16-bit
- * range, else scalar. The order inside a tier is not the kernels' packing
- * order: bsw_score_batch counting-sorts every vector call by its own key
- * (len2 for an 8-bit kernel call, len1 for a 16-bit-tier call, and max(len1,
- * len2) — which is len1 there — for an 8-bit-tier batch diverted to the 16-bit
- * kernel; see sortPairsLen), and the certified probe rung buckets its pairs
- * before that, so the order left here is only those sorts' tie-break.
+ * range and both gaps fit it (bsw16_gap_fits), else scalar. The order inside a
+ * tier is not the kernels' packing order: bsw_score_batch counting-sorts every
+ * vector call by its own key (len2 for an 8-bit kernel call, len1 for a
+ * 16-bit-tier call, and max(len1, len2) — which is len1 there — for an 8-bit-tier
+ * batch diverted to the 16-bit kernel; see sortPairsLen), and the certified probe
+ * rung buckets its pairs before that, so the order left here is only those sorts'
+ * tie-break.
  * Each pair's result is computed in its own lane and scattered back by its
  * (seqid, regid), so the output does not depend on it.
  *
@@ -8195,7 +8211,8 @@ void* _mm_realloc(void *ptr, int64_t csize, int64_t nsize, int16_t dsize) {
  * count == 0 leaves pairArray untouched too (test_ext_tier_partition.cpp). */
 void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArray,
                      int &numPairs128, int &numPairs16,
-                     int &numPairs1, int score_a, int w, int zdrop)
+                     int &numPairs1, int score_a, int w, int zdrop,
+                     int o_del, int e_del, int o_ins, int e_ins)
 {
     numPairs128 = numPairs16 = numPairs1 = 0;
     if (count <= 0) return;   /* empty extension side: nothing to partition/count */
@@ -8214,14 +8231,15 @@ void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArray,
     for (int32_t i = 0; i < count; i++)
     {
         const SeqPair &sp = pairArray[i];
-        if (bsw8_envelope_ok(sp.len1, sp.len2, w, score_a, zdrop, sp.h0)) {
+        if (bsw8_envelope_ok(sp.len1, sp.len2, w, score_a, zdrop, sp.h0, o_del, e_del, o_ins, e_ins)) {
             if (dumping) bsw_dump_pair(dump_buf, sp, w, 8);
             if (n8 != i) pairArray[n8] = sp;   /* n8 < i: a slot already read */
             n8++;
             continue;
         }
         const int64_t minval = (int64_t)sp.h0 + (int64_t)min_(sp.len1, sp.len2) * (int64_t)score_a;
-        if (sp.len1 < MAX_SEQ_LEN16 && sp.len2 < MAX_SEQ_LEN16 && minval >= 0 && minval < MAX_SEQ_LEN16) {
+        if (sp.len1 < MAX_SEQ_LEN16 && sp.len2 < MAX_SEQ_LEN16 && minval >= 0 && minval < MAX_SEQ_LEN16 &&
+            bsw16_gap_fits(o_del, e_del, sp.h0) && bsw16_gap_fits(o_ins, e_ins, sp.h0)) {
             if (dumping) bsw_dump_pair(dump_buf, sp, w, 16);
             tempArray[n16++] = sp;
         }
@@ -10548,10 +10566,12 @@ static inline void stage_seed_extension(
             int t_tier;
             /* Hand copy of sortPairsLenExt's tier rule (initial band
              * opt->w): keep it in sync with that function's rule. */
-            if (bsw8_envelope_ok(sp.len1, sp.len2, opt->w, opt->a, opt->zdrop, sp.h0)) {
+            if (bsw8_envelope_ok(sp.len1, sp.len2, opt->w, opt->a, opt->zdrop, sp.h0,
+                                 opt->o_del, opt->e_del, opt->o_ins, opt->e_ins)) {
                 numPairsLeft128++; t_tier = 0;
             }
-            else if (sp.len1 < MAX_SEQ_LEN16 && sp.len2 < MAX_SEQ_LEN16 && minval >= 0 && minval < MAX_SEQ_LEN16){
+            else if (sp.len1 < MAX_SEQ_LEN16 && sp.len2 < MAX_SEQ_LEN16 && minval >= 0 && minval < MAX_SEQ_LEN16 &&
+                     bsw16_gap_fits(opt->o_del, opt->e_del, sp.h0) && bsw16_gap_fits(opt->o_ins, opt->e_ins, sp.h0)){
                 numPairsLeft16++;  t_tier = 1;
             }
             else {
@@ -11477,7 +11497,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     /* Stable [8-bit | 16-bit | scalar] tier partition; the kernels' sorts pack the lanes */
     sortPairsLenExt(seqPairArrayLeft128, numPairsLeft, seqPairArrayAux,
                     numPairsLeft128, numPairsLeft16, numPairsLeft1, opt->a,
-                    opt->w, opt->zdrop);
+                    opt->w, opt->zdrop, opt->o_del, opt->e_del, opt->o_ins, opt->e_ins);
     assert(numPairsLeft == (numPairsLeft128 + numPairsLeft16 + numPairsLeft1));
 
 #if BWAMEM3_UGP_PROFILE
@@ -11946,7 +11966,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 
     sortPairsLenExt(seqPairArrayRight128, numPairsRight, seqPairArrayAux,
                     numPairsRight128, numPairsRight16, numPairsRight1, opt->a,
-                    opt->w, opt->zdrop);
+                    opt->w, opt->zdrop, opt->o_del, opt->e_del, opt->o_ins, opt->e_ins);
 
     assert(numPairsRight == (numPairsRight128 + numPairsRight16 + numPairsRight1));
 
