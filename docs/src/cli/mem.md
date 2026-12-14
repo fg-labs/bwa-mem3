@@ -132,8 +132,8 @@ bwa-mem2 ([#645](https://github.com/fg-labs/bwa-mem3/pull/645)):
 
 Write output to `STR` instead of stdout. Honored for both SAM and `--bam`
 output; the path is opened lazily so BAM mode can hand it to htslib instead of
-truncating it as a SAM-text file. Stdout redirection (`>`) remains an
-alternative.
+truncating it as a SAM-text file. `-o -` is stdout for every output format.
+Stdout redirection (`>`) remains an alternative.
 
 #### `--bam[=N]` — emit BAM
 
