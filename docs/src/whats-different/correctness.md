@@ -1133,6 +1133,23 @@ Pinned by the `sidecar comment` and `sidecar BOM` cases of
 sidecar is <prefix>.hdr or else <baseprefix>.dict` case in `test/unit/test_mem_io_header.cpp`, and
 the comment-line case of `test/meth_sidecar_enrich_test.sh`.
 
+## `-C` integer tags of 2^31 and above wrapped in `--bam` and `--meth` (PR #1018)
+
+`-C` copies FASTQ comment tokens into each record. The SAM text path appends the comment verbatim,
+but `--bam` and `--meth` (both containers) parse each token into a BAM tag, and an `i` value was cast
+to `int32_t`. SAM's `i` spans -2^31..2^32-1, so a comment `XI:i:3000000000` came out as
+`XI:i:-1294967296`, `4294967295` as `-1` and `2147483648` as `-2147483648`.
+
+A value in -2^31..2^31-1 is still stored as a 4-byte `i`, so those records are byte-identical. A
+value in 2^31..2^32-1 is now stored as `I` (uint32), as htslib stores it, and reads back unchanged;
+a value outside the SAM range is skipped like other malformed tokens (SAM text still carries it
+verbatim). Plain SAM text output is unchanged, so `--compat` SAM text is byte-identical, and
+`--compat --bam` gets the same fix. bwa 0.7.19 has no BAM writer and appends the comment as text,
+like the SAM path.
+
+Pinned by `aux: -C integer tags keep their value across the whole SAM range` in
+`test/unit/test_bam_aux_append_propagation.cpp`.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1194,6 +1211,7 @@ shipped, because parity with that release is its contract (see
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
 | An empty read was written with an empty SEQ column | [#1008](https://github.com/fg-labs/bwa-mem3/pull/1008) | — | fork-only, also under `--compat` (zero-length reads only: SEQ is now `*`, as `--bam` already wrote, where bwa and bwa-mem2 write an empty column that htsjdk rejects; every read with bases byte-identical) |
 | A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header | [#1011](https://github.com/fg-labs/bwa-mem3/pull/1011) | — | fork-only, not under `--compat` (which ignores the sidecar); only a sidecar with a line that does not start with `@`, or that starts with a UTF-8 byte-order mark, changes; an all-`@` sidecar, and every run without one, byte-identical |
+| `-C` integer tags of 2^31 and above wrapped in `--bam` and `--meth` | [#1018](https://github.com/fg-labs/bwa-mem3/pull/1018) | — | fork-only, also under `--compat --bam` (`--bam` and `--meth` output of `-C` comment tags with an `i` value of 2^31 or more, now `I`; values in int32 range and plain SAM text output byte-identical) |
 
 ---
 
