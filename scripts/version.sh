@@ -33,7 +33,11 @@ sha=""
 dirty=""
 at_target_tag=false
 
+# Only this tree's own git metadata counts: a .git directory, or a .git file in a
+# worktree or submodule. Without that check git searches upward, so a release
+# tarball unpacked inside another work tree would take that tree's commit.
 if command -v git > /dev/null 2>&1 \
+    && [ -e "${here}/../.git" ] \
     && git -C "${here}/.." rev-parse --git-dir > /dev/null 2>&1; then
     if sha="$(git -C "${here}/.." rev-parse --short=7 HEAD 2> /dev/null)"; then
         if ! git -C "${here}/.." diff --quiet HEAD 2> /dev/null; then

@@ -2,7 +2,9 @@
 # test/regression/version_banner.sh
 #
 # Asserts that 'bwa-mem3 version' prints the SIMD floor and runtime banner
-# lines added by the multi-arch-deployment plan.
+# lines added by the multi-arch-deployment plan, and that scripts/version.sh,
+# which makes the version string the banner starts with, takes a commit only
+# from the source tree's own git metadata.
 #
 # Inputs:
 #   BWA_MEM3        — path to the bwa-mem3 binary under test
@@ -21,7 +23,8 @@ if [[ -z ${BWA_MEM3:-} ]]; then
 fi
 
 OUT="$(mktemp -t bwamem3-version-XXXXXX)"
-trap 'rm -f "$OUT"' EXIT
+SCRATCH="$(mktemp -d -t bwamem3-version-XXXXXX)"
+trap 'rm -rf "$OUT" "$SCRATCH"' EXIT
 
 # --- Scenario 1: default invocation prints floor + runtime, no warning ---
 "$BWA_MEM3" version > "$OUT" 2>&1
@@ -98,7 +101,45 @@ if [[ -n "${EXPECTED_FLOOR:-}" ]]; then
     fi
 fi
 
-# --- Scenario 2: BWAMEM3_FORCE_TIER downgrades the runtime line ---
+# --- Scenario 2: scripts/version.sh reads only this tree's own git metadata ---
+#
+# git searches upward, so a tree with no .git of its own (a release tarball)
+# unpacked inside another work tree must not take that tree's commit, while a
+# tree whose .git is a file (a worktree or submodule) keeps its own. Both run a
+# copy of version.sh and version.txt in a scratch repository with one commit.
+if command -v git > /dev/null 2>&1; then
+    root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+    base="$(cat "$root/version.txt")"
+    git_t() {
+        git -c user.name=version-test -c user.email=version-test@example.invalid \
+            -c commit.gpgsign=false "$@"
+    }
+    git_t init -q "$SCRATCH/outer"
+    git_t -C "$SCRATCH/outer" commit -q --allow-empty -m outer
+    git_t -C "$SCRATCH/outer" worktree add -q --detach "$SCRATCH/worktree"
+    for tree in "$SCRATCH/outer/tarball" "$SCRATCH/worktree"; do
+        mkdir -p "$tree/scripts"
+        cp "$root/scripts/version.sh" "$tree/scripts/"
+        cp "$root/version.txt" "$tree/"
+    done
+
+    got="$(bash "$SCRATCH/outer/tarball/scripts/version.sh")"
+    if [[ $got != "$base" ]]; then
+        echo "FAIL: version.sh in a tree with no .git inside another repository printed '$got', expected '$base'" >&2
+        exit 1
+    fi
+    want="$base-$(git -C "$SCRATCH/worktree" rev-parse --short=7 HEAD)"
+    got="$(bash "$SCRATCH/worktree/scripts/version.sh")"
+    if [[ $got != "$want" ]]; then
+        echo "FAIL: version.sh in a worktree (.git is a file) printed '$got', expected '$want'" >&2
+        exit 1
+    fi
+    echo "version.sh: '$base' inside an unrelated repository, '$want' in a worktree"
+else
+    echo "SKIP: git not found, scripts/version.sh scenario not run"
+fi
+
+# --- Scenario 3: BWAMEM3_FORCE_TIER downgrades the runtime line ---
 #
 # Proves that the runtime line reads g_tier (FORCE_TIER-influenced) while
 # the warning reads g_host_capability (raw host capability). The forced

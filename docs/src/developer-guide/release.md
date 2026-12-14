@@ -233,7 +233,8 @@ Releases are not tagged by hand. The [`.github/workflows/release.yml`](https://g
 > A source tarball has no git history, so `scripts/version.sh` cannot append a
 > dev suffix — but it still reads the git-tracked `version.txt`, so a `make`
 > from the tarball prints the bare base version (e.g. `0.4.0`) with no further
-> action needed.
+> action needed. This holds even when the tarball is unpacked inside another
+> git work tree: the script only uses a `.git` at the source root.
 
 ## Post-release verification
 
