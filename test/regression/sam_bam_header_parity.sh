@@ -25,6 +25,10 @@
 #   -H @PG           a supplied @PG, including a tag following its CL field
 #   -H order         a -H @SQ block listing them in reverse
 #   sidecar @HD      a sidecar whose @HD follows an @CO; @HD is the first line
+#   sidecar comment  a sidecar with a line that does not start with @: the line
+#                    is dropped (as from an -H file), so samtools reads the SAM
+#                    text; it used to be copied into the header, and --bam refused
+#                    the sidecar
 #   -H @HD           -H text whose @HD follows an @RG; @HD is the first line
 #   --compat -H @HD  the same -H under --compat=bwa-mem warns (SAM text only)
 #   -H partial       a -H @SQ block missing a contig: SAM text still runs, and
@@ -241,6 +245,15 @@ if run_both sidecar_hd; then
     contigs_right sidecar_hd
     expect "sidecar @HD: the first line" $'@HD\tVN:1.6\tSO:unsorted' "$(head -1 sidecar_hd.sam)"
 fi
+rm -f ref.fa.hdr
+
+printf '# made by a tool\n%s\n' "$rev_sq" > ref.fa.hdr
+if run_both sidecar_comment; then
+    same sidecar_comment
+    sq_order sidecar_comment
+fi
+expect "sidecar comment: samtools reads all 252 records of the SAM text" 252 \
+    "$(samtools view -c sidecar_comment.sam 2> /dev/null || echo error)"
 rm -f ref.fa.hdr
 
 if run_both h_hd -H $'@RG\tID:rg1\tSM:s1\n@HD\tVN:1.6\tSO:unsorted'; then

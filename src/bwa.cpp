@@ -1590,9 +1590,14 @@ char *bwa_load_hdr_from_index(const char *prefix)
     char *out = NULL;
     if (fp) {
         kstring_t buf = { 0, 0, NULL };
-        int c;
-        while ((c = getc(fp)) != EOF)
-            if (c != '\r') kputc(c, &buf);
+        int c, at_start = 1, keep = 0;
+        while ((c = getc(fp)) != EOF) {
+            if (c == '\r') continue;
+            // Only header records (@-lines) are kept, as the -H FILE reader keeps them.
+            if (at_start) keep = (c == '@');
+            if (keep) kputc(c, &buf);
+            at_start = (c == '\n');
+        }
         fclose(fp);
 
         while (buf.l > 0 && buf.s[buf.l - 1] == '\n') --buf.l;

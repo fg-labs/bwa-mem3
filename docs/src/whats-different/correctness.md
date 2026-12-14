@@ -1041,6 +1041,22 @@ each with and without `--rescue-kmer`; before the fix every comparison failed on
 matrices where the tier has them) and the unit boundary gate
 `kswv_rescue_admits checks selected-width gap bounds on short and long windows`.
 
+## A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header (PR #918)
+
+`mem` picks up the index's `<prefix>.hdr` / `<baseprefix>.dict` sidecar and copied every line of it
+into the output header. A comment such as `# made by a tool` in `ref.fa.hdr` became line 2 of the
+SAM: `mem` exited 0 and `samtools view` then failed with `Parse error at line 2`, while `--bam`
+refused the same sidecar at startup.
+
+The sidecar loader (`bwa_load_hdr_from_index`) now keeps only lines that start with `@`, as the
+`-H FILE` reader already did; such a sidecar now gives a readable SAM, and `--bam` accepts it. A
+sidecar made only of `@` lines (a `.dict` from `samtools dict`, say) gives byte-identical output, as
+does every run without a sidecar. `--compat` ignores the sidecar,
+so its output is byte-identical; bwa 0.7.19 has no sidecar at all.
+
+Pinned by the `sidecar comment` case of `test/regression/sam_bam_header_parity.sh` and the
+`a line that does not start with @ is dropped` subcase in `test/unit/test_mem_io_header.cpp`.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1099,6 +1115,7 @@ shipped, because parity with that release is its contract (see
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
+| A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header | [#918](https://github.com/fg-labs/bwa-mem3/pull/918) | — | fork-only, not under `--compat` (which ignores the sidecar); only a sidecar with a line that does not start with `@` changes; an all-`@` sidecar, and every run without one, byte-identical |
 
 ---
 
