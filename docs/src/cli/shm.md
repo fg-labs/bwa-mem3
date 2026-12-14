@@ -512,7 +512,11 @@ a benchmarked measurement, so it holds independent of host, architecture, or SIM
 tier; it is enforced by the shm densify-parity test (`test/shm_pack_round_trip_test.sh`),
 which checks the staged table against an independent `index -u` build.
 `INT` must be in `[0, 6]`; a value that is not strictly denser than the on-disk
-rate is ignored with a warning (the disk rate is staged unchanged). The extra
+rate is ignored with a warning (the disk rate is staged unchanged). On an index
+that is already staged, `-u` must give the rate it is staged with: another one
+fails, naming both, and the staged index is left as it is; to change it, run
+`shm -d` (which removes every staged index) and stage again. A stage without `-u`
+of an index that is already staged succeeds whatever rate it holds. The extra
 memory is real: on hg38, `-u 2` adds ~3.3 GB to the staged segment (4.125 bytes
 per added sample: a 4-byte low word and a 1-bit high part).
 

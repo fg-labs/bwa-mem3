@@ -2407,6 +2407,46 @@ static int staged_layout_check(const char *func, const char *prefix,
     return -1;
 }
 
+/* The SA sample-rate shift (FMI_SCALARS' sa_compx) of the complete segment at
+ * idx_path, whose header is hdr (a 1 GB stub's: its System V segment is read);
+ * -1 if it cannot be read. */
+static int64_t staged_sa_compx(const char *idx_path, const bwa_shm_header_t *hdr)
+{
+    void *m = MAP_FAILED;   /* (void *)-1, also huge_attach's failure */
+    const char *why;
+    if (is_huge_stub(hdr)) {
+        m = huge_attach(hdr, NULL, &why);
+    } else {
+        const int fd = shm_open(idx_path, O_RDONLY, 0);
+        if (fd >= 0) {
+            m = mmap(NULL, (size_t)hdr->total_size, PROT_READ, MAP_SHARED, fd, 0);
+            close(fd);
+        }
+    }
+    if (m == MAP_FAILED) return -1;
+    int64_t sa_compx = -1;
+    uint64_t off = 0, size = 0;
+    if (bwa_shm_section_find((const uint8_t *)m, BWA_SHM_SEC_FMI_SCALARS, &off, &size) == 0 &&
+        size == BWA_SHM_FMI_SCALARS_BYTES)
+        std::memcpy(&sa_compx, (const uint8_t *)m + off + 7 * sizeof(int64_t), sizeof sa_compx);
+    bwa_shm_detach((uint8_t *)m, (size_t)hdr->total_size);
+    return sa_compx;
+}
+
+/* With -u, a complete segment already staged must hold the SA sample rate this
+ * stage would stage (`want`, the computed layout's): 0 if `have` is it, -1 with
+ * an error if not (one segment per index; `shm -d` first to restage it). */
+static int staged_sa_check(const char *func, const char *prefix, int64_t have, int64_t want)
+{
+    if (have == want) return 0;
+    char got[24] = "unknown";
+    if (have >= 0) std::snprintf(got, sizeof got, "%lld", (long long)have);
+    std::fprintf(stderr, "[E::%s] index '%s' is already in shm with SA sample-rate shift %s; "
+                 "run bwa-mem3 shm -d first (it drops every staged index) to stage it with "
+                 "shift %lld\n", func, prefix, got, (long long)want);
+    return -1;
+}
+
 int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
                   int n_threads, bool huge, bool compact, bool low_memory)
 {
@@ -2431,9 +2471,12 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     /* A host that cannot take a 1 GB stage refuses one whatever is staged. */
     if (huge && huge_refused()) return -1;
 
-    /* 0. Already staged: skip the disk reads and the lock. Step 2 decides. */
+    /* 0. Already staged: skip the disk reads and the lock. Step 2 decides. With
+     *    -u, step 2 checks the staged SA rate against the one computed in step 1
+     *    from the disk rate (a -u that is not denser stages the disk rate). */
     bwa_shm_header_t hdr;
-    if (bwa_shm_test(prefix) == 1 && segment_state(idx_path, &hdr) == SEG_COMPLETE)
+    if (target_sa_compx < 0 && bwa_shm_test(prefix) == 1 &&
+        segment_state(idx_path, &hdr) == SEG_COMPLETE)
         return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0
                ? -1 : report_already_staged(prefix, &hdr, huge);
 
@@ -2498,8 +2541,12 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     }
     const int probe_errno = errno;
     if (state == SEG_COMPLETE && ctl_find(g.ctl, name) != NULL) {
+        /* Read under the lock, so the segment read is the one judged. */
+        const int64_t staged_sa = target_sa_compx < 0 ? layout.sa_compx
+                                                      : staged_sa_compx(idx_path, &hdr);
         g.unlock();   /* the header is copied: report without holding the stager lock */
-        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0
+        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0 ||
+               staged_sa_check(__func__, prefix, staged_sa, layout.sa_compx) != 0
                ? -1 : report_already_staged(prefix, &hdr, huge);
     }
     if (state == SEG_COMPLETE || state == SEG_BAD) {   /* never adopt or replace it */
