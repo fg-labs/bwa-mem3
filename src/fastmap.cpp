@@ -33,9 +33,6 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h> /* strcasecmp(): POSIX declares it here, not in string.h */
-#if NUMA_ENABLED
-#include <numa.h>
-#endif
 #include <sstream>
 #include <getopt.h>
 #include <cmath>      /* std::isfinite: reject non-finite -I insert-size values */
@@ -2565,30 +2562,9 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
     int32_t nthreads = opt->n_threads; // global variable for profiling!
     w.nthreads = opt->n_threads;
 
-#if NUMA_ENABLED
-    int  deno = 1;
-    int tc = numa_num_task_cpus();
-    int tn = numa_num_task_nodes();
-    int tcc = numa_num_configured_cpus();
-    fprintf(stderr, "num_cpus: %d, num_numas: %d, configured cpus: %d\n", tc, tn, tcc);
-    int ht = HTStatus();
-    if (ht) deno = 2;
-
-    if (nthreads < tcc/tn/deno) {
-        fprintf(stderr, "Enabling single numa domain...\n\n");
-        // numa_set_preferred(0);
-        // bitmask mask(0);
-        struct bitmask *mask = numa_bitmask_alloc(numa_num_possible_nodes());
-        numa_bitmask_clearall(mask);
-        numa_bitmask_setbit(mask, 0);
-        numa_bind(mask);
-        numa_bitmask_free(mask);
-    }
-#else
     /* Report platform info on non-NUMA systems (e.g., macOS/Apple Silicon) */
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
     HTStatus();
-#endif
 #endif
 
     /* PIPE-F24: do NOT pre-size the read-count-sized scratch from a

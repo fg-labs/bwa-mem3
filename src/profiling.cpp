@@ -434,37 +434,10 @@ int display_stats(int nthreads)
     fprintf(stderr, "\t--WORKER_SAM avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
     
-#if HIDE
-    find_opt(tprof[SAM1], 1, &max, &min, &avg);
-    fprintf(stderr, "\t\tWORKER_SAM1 avg: %0.2lf, (%0.2lf, %0.2lf)\n",
-            avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-    find_opt(tprof[SAM2], 1, &max, &min, &avg);
-    fprintf(stderr, "\t\tWORKER_SAM2 avg: %0.2lf, (%0.2lf, %0.2lf)\n",
-            avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-    
-    find_opt(tprof[ALIGN1], 1, &max, &min, &avg);
-    fprintf(stderr, "\t\t\tWORKER_ALIGN1 avg: %0.2lf, (%0.2lf, %0.2lf)\n",
-            avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-    
-    find_opt(tprof[SAM3], 1, &max, &min, &avg);
-    fprintf(stderr, "\t\tWORKER_SAM3 avg: %0.2lf, (%0.2lf, %0.2lf)\n",
-            avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-#endif
-    
     fprintf(stderr, "\n\tKernels' compute time (sec):\n");
     find_opt(tprof[WORKER10], 1, &max, &min, &avg);
     fprintf(stderr, "\tTotal kernel (smem+sal+bsw) time avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-    
-#if HIDE
-    find_opt(tprof[MEM_ALN_M1], nthreads, &max, &min, &avg);
-    fprintf(stderr, "\t\tMEM_ALN_CHAIN_FLT avg: %0.2lf, (%0.2lf, %0.2lf)\n",
-            avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-    
-    find_opt(tprof[MEM_ALN_M2], nthreads, &max, &min, &avg);
-    fprintf(stderr, "\t\tMEM_ALN_CHAIN_SEED avg: %0.2lf, (%0.2lf, %0.2lf)\n",
-            avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-#endif
     
     find_opt(tprof[MEM_COLLECT], nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tSMEM compute avg: %0.2lf, (%0.2lf, %0.2lf)\n",
@@ -700,78 +673,6 @@ int display_stats(int nthreads)
     }
     } /* end bwa_verbose >= 4 gate for diagnostic histograms */
 
-    #if HIDE
-    /* The seed-buffer re-alloc report that used to live here read tprof[PE11],
-     * [PE12] and [PE13]. Those counters were removed from the chaining path (they
-     * were never reported outside this disabled block and caused cross-thread
-     * false sharing), so the report is gone with its writers rather than left to
-     * print a permanent zero. */
-    double res = 0.0, max_ = 0, min_=1e10;
-    for (int i=0; i<nthreads; i++) {
-        double val = (tprof[ALIGN1][i]*1.0) / tprof[MEM_CHAIN][i];
-        res += val;
-        if (max_ < val) max_ = val;
-        if (min_ > val) min_ = val;
-    }
-    fprintf(stderr, "\tAvg. FM-index traversal per get_sa_entry(): avg: %lf, max: %lf, min: %lf\n",
-            res/nthreads, max_, min_);
-
-    int64_t tot_inst1 = 0, tot_inst2 = 0;
-    for (int i=0; i<nthreads; i++) {
-        tot_inst1 += tprof[SAM1][i];
-        tot_inst2 += tprof[SAM2][i];
-    }
-    
-    fprintf(stderr, "\ttot_inst1: %ld, tot_inst2: %ld, over %d threads\n",
-            tot_inst1, tot_inst2, nthreads);
-    #endif
-    
-#if HIDE
-    fprintf(stderr, "\n BSW Perf.:\n");
-    find_opt(tprof[MEM_ALN2_B], 1, &max, &min, &avg);
-    fprintf(stderr, "\tLeft 16-bit time avg: %0.2lf, (%0.2lf, %0.2lf)\n",
-            avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-    find_opt(tprof[MEM_ALN2_D], 1, &max, &min, &avg);
-    fprintf(stderr, "\tLeft 8-bit time avg: %0.2lf, (%0.2lf, %0.2lf)\n",
-            avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-    find_opt(tprof[MEM_ALN2_C], 1, &max, &min, &avg);
-    fprintf(stderr, "\tRight 16-bit time avg: %0.2lf, (%0.2lf, %0.2lf)\n",
-            avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-    find_opt(tprof[MEM_ALN2_E], 1, &max, &min, &avg);
-    fprintf(stderr, "\tRight 8-bit time avg: %0.2lf, (%0.2lf, %0.2lf)\n",
-            avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
-#endif
-
-#if HIDE
-    fprintf(stderr, "\nSTATSV\n");
-    fprintf(stderr, "%0.2lf\n", tprof[PROCESS][0]*1.0/proc_freq);
-    find_opt(tprof[MEM_PROCESS2], 1, &max, &min, &avg);
-    fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    find_opt(tprof[WORKER10], 1, &max, &min, &avg);
-    fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    find_opt(tprof[MEM_COLLECT], nthreads, &max, &min, &avg);
-    fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    find_opt(tprof[MEM_SA_BLOCK], nthreads, &max, &min, &avg);
-    fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    find_opt(tprof[MEM_SA], nthreads, &max, &min, &avg);
-    fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    double val = 0;
-    find_opt(tprof[MEM_ALN2_UP], nthreads, &max, &min, &avg);
-    fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    val += avg;
-    find_opt(tprof[CLEFT], nthreads, &max, &min, &avg);
-    fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    val += avg;
-    find_opt(tprof[CRIGHT], nthreads, &max, &min, &avg);
-    fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    val += avg;
-    find_opt(tprof[MEM_ALN2_DOWN], nthreads, &max, &min, &avg);
-    fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    val += avg;
-    fprintf(stderr, "%0.2lf\n", val*1.0/proc_freq);
-    fprintf(stderr, "%0.2lf\n", (tprof[REF_IO][0] + tprof[FMI][0])*1.0/proc_freq);
-    fprintf(stderr, "%0.2lf\n", tprof[READ_IO][0]*1.0/proc_freq);
-#endif
     // printf("\tMemory usage (GB):\n");
     // printf("\tAvg: %0.2lf, Peak: %0.2lf\n", tprof[PE21][0]*1.0/1e9, tprof[PE22][0]*1.0/1e9);
 
