@@ -40,6 +40,8 @@
 #include <vector>
 
 static char private_control[32], private_lock[32], private_index[32];
+// The old (upstream bwa's) names, as `shm -d` removes an older release's stages under them.
+static char private_legacy_control[32], private_legacy_lock[32], private_legacy_index[32];
 // The wait deadline and the /dev/shm probe are test-controlled: a child sets
 // g_wait_s before staging, and g_fake_free_bytes >= 0 makes the probe report
 // that many free bytes (otherwise it fails, so the preflight is skipped).
@@ -150,12 +152,21 @@ static int test_credit_fstat(int fd, struct stat *st) {
 #define BWA_SHM_CTL_NAME private_control
 #define BWA_SHM_LOCK_NAME private_lock
 #define BWA_SHM_IDX_PREFIX private_index
+#undef BWA_SHM_LEGACY_CTL_NAME
+#undef BWA_SHM_LEGACY_LOCK_NAME
+#undef BWA_SHM_LEGACY_IDX_PREFIX
+#define BWA_SHM_LEGACY_CTL_NAME private_legacy_control
+#define BWA_SHM_LEGACY_LOCK_NAME private_legacy_lock
+#define BWA_SHM_LEGACY_IDX_PREFIX private_legacy_index
 #include "../src/bwa_shm.cpp"
 #undef mmap
 #undef fstat
 #undef BWA_SHM_CTL_NAME
 #undef BWA_SHM_LOCK_NAME
 #undef BWA_SHM_IDX_PREFIX
+#undef BWA_SHM_LEGACY_CTL_NAME
+#undef BWA_SHM_LEGACY_LOCK_NAME
+#undef BWA_SHM_LEGACY_IDX_PREFIX
 #undef bwa_shm_stage
 #undef bwa_shm_destroy
 
@@ -181,6 +192,9 @@ struct Names {
         snprintf(private_control, sizeof private_control, "/ss%sc", token.c_str());
         snprintf(private_lock, sizeof private_lock, "/ss%sl", token.c_str());
         snprintf(private_index, sizeof private_index, "/ss%s-", token.c_str());
+        snprintf(private_legacy_control, sizeof private_legacy_control, "/ss%sC", token.c_str());
+        snprintf(private_legacy_lock, sizeof private_legacy_lock, "/ss%sL", token.c_str());
+        snprintf(private_legacy_index, sizeof private_legacy_index, "/ss%s_", token.c_str());
         for (const char *base : bases) segments.push_back(std::string(private_index) + base);
         segment = segments.at(0);
         const int fd = shm_open(private_control, O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -196,6 +210,8 @@ struct Names {
         for (const std::string &seg : segments) shm_unlink(seg.c_str());
         shm_unlink(private_control);
         sem_unlink(private_lock);
+        shm_unlink(private_legacy_control);
+        sem_unlink(private_legacy_lock);
     }
     // An index prefix named `base` in this case's directory: symlinks to the
     // source index files, or copies when the case alters them.
@@ -2552,6 +2568,51 @@ void check_huge_cli() {
     std::printf("ok h9 shm --huge-pages on the command line\n");
 }
 
+// 9b. `shm -d` also removes an index that an older release staged under the
+//     old names (upstream bwa's), which the new names do not attach; a segment
+//     there without bwa-mem3's magic (upstream bwa's) stays, and so does the old
+//     registry while an entry names one. Once none does, -d removes the old
+//     registry and its lock; an empty old registry stays.
+void check_legacy_names() {
+    Names n({"cur"});
+    const std::string cur = n.prefix("cur"), old = n.prefix("old");
+    const std::string old_seg = std::string(private_legacy_index) + "old";
+    const std::string bwa_seg = std::string(private_legacy_index) + "bwa";
+    n.segments.push_back(old_seg);   // unlinked by ~Names if a check fails
+    n.segments.push_back(bwa_seg);
+    auto swap_names = [] {
+        std::swap(private_control, private_legacy_control);
+        std::swap(private_lock, private_legacy_lock);
+        std::swap(private_index, private_legacy_index);
+    };
+    swap_names();   // stage as an older release, beside an upstream bwa index
+    CHECK(!has(stage_stderr(n, old, /*huge=*/false, 0), "[E::"));
+    make_segment(bwa_seg, 4096, 0x1234, 0, 0);   // upstream bwa's start with its bwt_t
+    register_entry("bwa", 4096);
+    swap_names();
+    CHECK(bwa_shm_attach(old.c_str(), NULL) == NULL);
+    CHECK(!has(stage_stderr(n, cur, /*huge=*/false, 0), "[E::"));
+    std::string err;
+    CHECK(run_shm(n, {"-d"}, &err) == 0);
+    CHECK(has(err, "removed 1 index staged by an older bwa-mem3"));
+    CHECK(!segment_exists(n.segment) && !segment_exists(old_seg) && segment_exists(bwa_seg));
+    CHECK(segment_exists(private_legacy_control));
+    CHECK(shm_unlink(bwa_seg.c_str()) == 0);
+    CHECK(run_shm(n, {"-d"}, &err) == 0 && !has(err, "older bwa-mem3"));
+    CHECK(!segment_exists(private_legacy_control));
+    CHECK(sem_open(private_legacy_lock, 0) == SEM_FAILED && errno == ENOENT);
+    // An empty old registry stays: upstream bwa creates it before it registers.
+    swap_names();
+    int fd = -1;
+    void *m = ctl_open_rw(&fd);
+    swap_names();
+    CHECK(m != NULL);
+    ctl_close(m, fd);
+    CHECK(run_shm(n, {"-d"}, &err) == 0 && segment_exists(private_legacy_control));
+    std::printf("ok 9b shm -d removes an older release's stages under upstream bwa's names, "
+                "and only those\n");
+}
+
 // The System V segment id that the stub `name` records (CHECKs it does).
 int segment_id(const std::string &name) {
     const bwa_shm_header_t stub = read_header(name);
@@ -3264,6 +3325,7 @@ int main(int argc, char *argv[]) {
         check_attach_need_pac();
         check_compact_warns_only_on_complete();
         check_layout_sections();
+        check_legacy_names();
         // Expects its segment gone, so it runs even where the kernel removes
         // segments at exit.
         check_sa_read_rollback();

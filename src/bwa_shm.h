@@ -68,16 +68,24 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define BWA_SHM_CP_LAYOUT_DEFAULT 0u
 #define BWA_SHM_CP_LAYOUT_COMPACT 1u
 #define BWA_SHM_CP_LAYOUT_LOWMEM  2u
-#define BWA_SHM_CTL_NAME       "/bwactl"
+/* The names are bwa-mem3's own. Earlier releases used upstream bwa's (`bwa
+ * shm`), the BWA_SHM_LEGACY_* names below, so each tool read and removed the
+ * other's state. */
+#define BWA_SHM_CTL_NAME       "/bwa3ctl"
 /* Named POSIX semaphore guarding read-modify-write sequences against
- * /bwactl. A stager holds it only for the few milliseconds of registry and
+ * /bwa3ctl. A stager holds it only for the few milliseconds of registry and
  * segment bookkeeping, never while packing the index. Created on first use and
  * unlinked by bwa_shm_destroy alongside the registry, so `bwa-mem3 shm -d`
  * recovers from a stager killed inside that window (POSIX semaphores have no
  * SEM_UNDO). Public so a test that cleans up its own staged index takes the
  * same lock. */
-#define BWA_SHM_LOCK_NAME      "/bwactl_lock"
-#define BWA_SHM_IDX_PREFIX     "/bwaidx-"
+#define BWA_SHM_LOCK_NAME      "/bwa3ctl_lock"
+#define BWA_SHM_IDX_PREFIX     "/bwa3idx-"
+/* The old names: `bwa-mem3 shm -d` also removes the segments an older bwa-mem3
+ * staged under them (those with its magic), never upstream bwa's. */
+#define BWA_SHM_LEGACY_CTL_NAME   "/bwactl"
+#define BWA_SHM_LEGACY_LOCK_NAME  "/bwactl_lock"
+#define BWA_SHM_LEGACY_IDX_PREFIX "/bwaidx-"
 #define BWA_SHM_CTL_SIZE       0x10000   /* 64 KiB registry segment */
 
 /* FMI_SCALARS section: int64_t reference_seq_len, count[5], sentinel_index,
@@ -153,7 +161,7 @@ typedef struct {
 
 /* 1 GB staging (`bwa-mem3 shm --huge-pages`). /dev/shm backs a segment with
  * 2 MB pages at most, so the index goes into a System V segment created with
- * SHM_HUGETLB | SHM_HUGE_1GB, and the POSIX segment `/bwaidx-<name>` holds only
+ * SHM_HUGETLB | SHM_HUGE_1GB, and the POSIX segment `/bwa3idx-<name>` holds only
  * a stub: one bwa_shm_header_t whose reserved[2] is the System V segment's
  * size in bytes (non-zero marks a stub) and whose `magic`, published last, is
  * BWA_SHM_HUGE_MAGIC ("BWAHUGE\0", little-endian). The registry entry, the
