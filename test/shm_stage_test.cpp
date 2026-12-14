@@ -394,6 +394,8 @@ std::string g_break_path;
 off_t g_truncate_to = 0;
 // When set, a stage child's stderr goes to this file (see stage_stderr).
 std::string g_child_stderr;
+// The -u a stage child passes (-1: none).
+int g_sa_target = -1;
 // The ids of the System V segments this test's children created, recorded
 // by wait_status as each child is reaped (the creator then is that child,
 // whose PID nothing else can hold yet): the teardown of a 1 GB case removes
@@ -448,8 +450,8 @@ pid_t spawn_stage(const std::string &prefix, HookMode mode, bool huge = false,
             _exit(94);
         g_mode = mode;
         bwa_shm_stage_map_hook = stage_hook;
-        const int rc = test_private_shm_stage(prefix.c_str(), false, -1, 1, huge, compact,
-                                              low_memory);
+        const int rc = test_private_shm_stage(prefix.c_str(), false, g_sa_target, 1, huge,
+                                              compact, low_memory);
         fflush(NULL);
         _exit(rc == 0 ? 0 : 1);
     }
@@ -1681,8 +1683,8 @@ bool killed_huge_stage(int status, const std::string &segment) {
 
 // h1. A 1 GB stage leaves a stub and the index in the System V segment the
 //     stub names, of whole pages; attach follows it; a restage changes nothing
-//     and warns about the other page kind; a stub whose segment was removed is
-//     reclaimed; -d removes both.
+//     and warns about the other page kind, and one with -u for another SA rate
+//     fails; a stub whose segment was removed is reclaimed; -d removes both.
 void check_huge_stage() {
     uint64_t total = 0;
     {
@@ -1723,6 +1725,17 @@ void check_huge_stage() {
             const std::string err = stage_stderr(n, prefix, huge, 0);
             CHECK(has(err, "is already in shm") && !has(err, "[W::") && !has(err, "[E::"));
             CHECK(has(err, "is already in shm (on 1 GB pages)") == !huge);
+            const bwa_shm_header_t again = read_header(n.segment);
+            CHECK(std::memcmp(&again, &stub, sizeof stub) == 0 && huge_segment(&again) == id);
+        }
+        // With -u, a restage must ask for the SA rate in the segment (phiX's
+        // disk rate, 3, which a -u that is not denser stages): -u 1 is refused.
+        for (const int u : {1, 3}) {
+            g_sa_target = u;
+            c.fresh();
+            const std::string err = stage_stderr(n, prefix, /*huge=*/true, u == 1 ? 1 : 0);
+            g_sa_target = -1;
+            CHECK(has(err, "is already in shm with SA sample-rate shift 3;") == (u == 1));
             const bwa_shm_header_t again = read_header(n.segment);
             CHECK(std::memcmp(&again, &stub, sizeof stub) == 0 && huge_segment(&again) == id);
         }
