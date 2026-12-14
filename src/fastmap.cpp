@@ -1406,10 +1406,11 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          * items partial slices return, freeing the strings the cohort still
          * references. */
         ret->read_arena = aux->cohort_arena;
+        const int smart_pair = (aux->opt->flag & MEM_F_SMARTPE) != 0;
         ret->seqs = aux->legacy_reader
-            ? bseq_read_orig(slice_target, &ret->n_seqs, aux->ks, aux->ks2, &sz, &ret->read_arena)
+            ? bseq_read_orig(slice_target, &ret->n_seqs, aux->ks, aux->ks2, &sz, &ret->read_arena, smart_pair)
             : bseq_read_fast_ex(slice_target, &ret->n_seqs, aux->frks, aux->frks2, &sz, &ret->read_arena, aux->copy_comment,
-                                aux->pack_reads);
+                                aux->pack_reads, smart_pair);
         if (pr != NULL && pr->diag.fatal) {
             /* A malformed record, held back: preread_take raises it. */
             free(ret);
