@@ -1931,11 +1931,12 @@ Hold the FM-index occurrence checkpoints in a 32-byte compact layout instead of
 the index file's 64-byte records: two bit planes of the base codes and 32-bit
 counts per 64 BWT rows, converted while the index loads. This halves the storage
 for the checkpoint records, not the whole index or the process's peak RSS: on
-hg38, 500k GIAB HG002 pairs at `-t 8` on Apple M4 Max peak at 8.9 GB rather than
-12.0 GB, for about 1% more cycles and the same wall time. **On by default**, so
-the flag only names it; `BWA3_COMPACT_OCC=0` keeps the index file's 64-byte
-records. It is a memory/runtime trade-off: on a host where seeding is the
-bottleneck, measure both.
+hg38, 500k GIAB HG002 pairs at `-t 8` on Apple M4 Max (macOS arm64, NEON tier)
+peak at 8.9 GB rather than 12.0 GB, for about 1% more cycles and the same wall
+time ([#902](https://github.com/fg-labs/bwa-mem3/issues/902)); not yet measured
+on x86. **On by default**, so the flag only names it; `BWA3_COMPACT_OCC=0` keeps
+the index file's 64-byte records. It is a memory/runtime trade-off: on a host
+where seeding is the bottleneck, measure both.
 
 The design contract is **byte-identical alignment records** for the same reads
 and run settings when both runs use the same suffix-array sampling (under
