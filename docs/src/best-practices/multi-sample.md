@@ -110,8 +110,8 @@ parallelism to match available cores.
 > **Warning — Stale segment footgun**
 >
 > If you need to re-index the reference (e.g. after updating it), always run
-> `bwa-mem3 shm -d` before `bwa-mem3 index`. There is no automatic staleness
-> check. See [Anti-patterns](anti-patterns.md) for details.
+> `bwa-mem3 shm -d` before `bwa-mem3 index`. Otherwise `mem` loads the rebuilt
+> index from disk until you restage it. See [Anti-patterns](anti-patterns.md) for details.
 
 ---
 

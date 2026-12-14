@@ -1236,6 +1236,68 @@ static uint64_t stage_token(void)
     return x | 1;
 }
 
+/* `st` as a SOURCE entry. */
+static bwa_shm_file_id_t file_id(const struct stat *st)
+{
+    return bwa_shm_file_id_t{ (uint64_t)st->st_dev, (uint64_t)st->st_ino,
+                              (int64_t)st->st_size, (int64_t)st->st_mtime };
+}
+
+/* Whether the index at `base` was staged from other files than `prefix`'s: its
+ * SOURCE section names another file than one of `prefix`'s two that exists.
+ * False without a SOURCE section (an earlier release staged it) or when the
+ * files are missing. */
+static bool staged_from_other_files(const uint8_t *base, const char *prefix)
+{
+    bwa_shm_file_id_t staged[2];
+    uint64_t off = 0, size = 0;
+    if (bwa_shm_section_find(base, BWA_SHM_SEC_SOURCE, &off, &size) != 0 || size != sizeof staged)
+        return false;
+    std::memcpy(staged, base + off, sizeof staged);
+    const char *const suffix[2] = { CP_FILENAME_SUFFIX, ".pac" };
+    for (int i = 0; i < 2; ++i) {
+        char path[PATH_MAX];
+        path_concat2(path, prefix, suffix[i]);
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+        const bwa_shm_file_id_t now = file_id(&st);
+        if (std::memcmp(&now, &staged[i], sizeof now) != 0) return true;
+    }
+    return false;
+}
+
+/* A complete segment already staged for `prefix` (at idx_path, header hdr):
+ * -1 with an error if it was staged from other files than `prefix`'s
+ * (staged_from_other_files), else 0, also when that cannot be told (the
+ * segment cannot be mapped, or was staged anew since hdr was read). */
+static int staged_source_check(const char *func, const char *prefix, const char *idx_path,
+                               const bwa_shm_header_t *hdr)
+{
+    void *m = MAP_FAILED;   /* (void *)-1, also huge_attach's failure */
+    const char *why;
+    if (is_huge_stub(hdr)) {
+        m = huge_attach(hdr, NULL, &why);
+    } else {
+        const int fd = shm_open(idx_path, O_RDONLY, 0);
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && (uint64_t)st.st_size >= hdr->total_size)
+            m = mmap(NULL, (size_t)hdr->total_size, PROT_READ, MAP_SHARED, fd, 0);
+        if (fd >= 0) close(fd);
+        if (m != MAP_FAILED && std::memcmp(m, hdr, sizeof *hdr) != 0) {
+            munmap(m, (size_t)hdr->total_size);
+            m = MAP_FAILED;
+        }
+    }
+    if (m == MAP_FAILED) return 0;
+    const bool other = staged_from_other_files((const uint8_t *)m, prefix);
+    bwa_shm_detach((uint8_t *)m, (size_t)hdr->total_size);
+    if (!other) return 0;
+    std::fprintf(stderr, "[E::%s] index '%s' is already in shm, staged from other index files of "
+                 "that file name (another directory's, or these before they were rebuilt); run "
+                 "bwa-mem3 shm -d first (it drops every staged index) to stage it\n", func, prefix);
+    return -1;
+}
+
 extern "C" {
 
 int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
@@ -1352,6 +1414,12 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
             return -1;
         }
         layout->disk_sa_compx = detect_sa_compx(fileno(cp), (int64_t)st.st_size, layout->reference_seq_len, SA_COMPX);
+        /* SOURCE: the files staged (a seed-only stage's .pac may be missing: zero). */
+        layout->source[0] = file_id(&st);
+        char src_pac[PATH_MAX];
+        path_concat2(src_pac, prefix, ".pac");
+        struct stat pst;
+        if (stat(src_pac, &pst) == 0) layout->source[1] = file_id(&pst);
         /* A mixed index set (e.g. an interrupted `bwa-mem3 index`) must not be staged: the
          * segment would carry it to every `mem` that attaches. */
         bool ok = fmi_bwt_size_ok(__func__, cp_path, (int64_t)st.st_size, layout->reference_seq_len,
@@ -1500,9 +1568,10 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
      * depth 0. */
     const int jump_depth = FMI_search::seed_jump_depth_wanted(layout->reference_seq_len);
     const bool jump = jump_depth >= 2;
-    const uint32_t N_SECTIONS = (layout->tsa ? 15 : compact ? 12 : 10) + (jump ? 1 : 0);
-    static_assert(15 + 1 <= sizeof layout->sections / sizeof layout->sections[0],
-                  "sections[] holds the low-memory layout's 15 sections plus SEED_JUMP");
+    const uint32_t N_INDEX = layout->tsa ? 15 : compact ? 12 : 10;
+    const uint32_t N_SECTIONS = N_INDEX + 1 + (jump ? 1 : 0);   /* + SOURCE, SEED_JUMP */
+    static_assert(15 + 2 <= sizeof layout->sections / sizeof layout->sections[0],
+                  "sections[] holds the low-memory layout's 15 sections plus SOURCE and SEED_JUMP");
     uint64_t cursor = sizeof(bwa_shm_header_t)
                     + (uint64_t)N_SECTIONS * sizeof(bwa_shm_section_t);
     cursor = (cursor + 63ull) & ~63ull;
@@ -1535,6 +1604,7 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
         place(BWA_SHM_SEC_FMI_TSA_VAL,  layout->tsa_n * (int64_t)sizeof(uint32_t),  13);
         place(BWA_SHM_SEC_FMI_TSA_META, (int64_t)sizeof layout->tsa_vmin,          14);
     }
+    place(BWA_SHM_SEC_SOURCE, (int64_t)sizeof layout->source, N_INDEX);
     layout->seed_jump_depth = 0;
     layout->seed_jump_sec   = -1;
     if (jump) {
@@ -1636,6 +1706,9 @@ try {
         memcpy(scratch + 56,   &layout->sa_compx,          sizeof(int64_t));
         memcpy(dest + sec[0].offset, scratch, sizeof(scratch));
     }
+    for (uint32_t i = 0; i < layout->n_sections; ++i)
+        if (sec[i].kind == BWA_SHM_SEC_SOURCE)
+            memcpy(dest + sec[i].offset, layout->source, sizeof layout->source);
 
     /* 4. CP_OCC + SA_MS + SA_LS from <prefix>.bwt.2bit.64.
      *
@@ -2434,7 +2507,8 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     /* 0. Already staged: skip the disk reads and the lock. Step 2 decides. */
     bwa_shm_header_t hdr;
     if (bwa_shm_test(prefix) == 1 && segment_state(idx_path, &hdr) == SEG_COMPLETE)
-        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0
+        return staged_source_check(__func__, prefix, idx_path, &hdr) != 0 ||
+               staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0
                ? -1 : report_already_staged(prefix, &hdr, huge);
 
     /* 1. Compute the layout (loads BNS; peeks scalars from the FMI file). */
@@ -2498,8 +2572,11 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     }
     const int probe_errno = errno;
     if (state == SEG_COMPLETE && ctl_find(g.ctl, name) != NULL) {
+        /* Checked under the lock, so the segment read is the one judged. */
+        const int source = staged_source_check(__func__, prefix, idx_path, &hdr);
         g.unlock();   /* the header is copied: report without holding the stager lock */
-        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0
+        return source != 0 ||
+               staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0
                ? -1 : report_already_staged(prefix, &hdr, huge);
     }
     if (state == SEG_COMPLETE || state == SEG_BAD) {   /* never adopt or replace it */
@@ -3046,6 +3123,18 @@ uint8_t *bwa_shm_attach(const char *prefix, size_t *len_out, size_t *map_len_out
         std::fprintf(stderr, "[E::%s] header total_size=%llu exceeds segment size %llu in %s\n",
                      __func__, (unsigned long long)hdr.total_size,
                      (unsigned long long)len, idx_path);
+        bwa_shm_detach((uint8_t *)m, len);
+        return NULL;
+    }
+    /* Another index of the same file name (another directory's, or these files
+     * rebuilt since the stage) is not this load's: decline it, so the load
+     * reads the disk. */
+    if (staged_from_other_files((const uint8_t *)m, prefix)) {
+        std::fprintf(stderr, "[W::%s] '%s' is staged in shared memory from other index files "
+                     "than '%s' (another directory's index of that file name, or these files "
+                     "before they were rebuilt); not attaching it, so a private copy loads from "
+                     "disk. To share this index, run bwa-mem3 shm -d (which drops every staged "
+                     "index) and stage it again\n", __func__, name, prefix);
         bwa_shm_detach((uint8_t *)m, len);
         return NULL;
     }

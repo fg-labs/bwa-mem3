@@ -102,9 +102,10 @@ run() {
     "$BIN" mem "$@" "$PREFIX" "$READS" > "$WORK/$tag.sam" 2> "$WORK/$tag.err" \
         || fail "$tag: mem exited non-zero" "$WORK/$tag.err"
 }
-# run_priv <tag> <mem args...>: run, on PRIV (below), a copy of the index with no
-# <idxbase>.tsa16 under the staged name phix.fa, so a low-memory request that read
-# the sidecar would fail whatever the fixture directory holds
+# run_priv <tag> <mem args...>: run, on PRIV (below), links to the index files with
+# no <idxbase>.tsa16 under the staged name phix.fa, so a low-memory request that read
+# the sidecar would fail whatever the fixture directory holds (links, not copies:
+# a copy is other files than the staged ones, which mem does not attach)
 run_priv() {
     local tag=$1
     shift
@@ -178,7 +179,7 @@ require_empty_registry() {
 PRIV=$WORK/priv/phix.fa
 mkdir -p "$WORK/priv"
 for ext in "" .amb .ann .bwt.2bit.64 .pac; do
-    cp "${PREFIX}${ext}" "${PRIV}${ext}" || fail "setup: copying ${PREFIX}${ext} to $WORK/priv failed"
+    ln -s "$PWD/${PREFIX}${ext}" "${PRIV}${ext}" || fail "setup: linking ${PREFIX}${ext} into $WORK/priv failed"
 done
 
 echo "[base] disk-loaded default runs"

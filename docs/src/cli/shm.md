@@ -148,8 +148,8 @@ equivalence contract's batch-size qualification applies as to any run
 ### `-d` — destroy all segments
 
 Removes every registered bwa-mem3 shared-memory segment on the machine. This is
-the correct clean-up command after a batch job and the required step before
-re-building the index (see the footgun warning below).
+the correct clean-up command after a batch job and the step after re-building
+the index, to share the new one (see the warning below).
 The exceptions are segments it cannot safely remove: one whose unlink fails
 (another user's, for example), one whose header cannot be read, and a
 `--huge-pages` segment that cannot be removed or identified (another user's,
@@ -644,12 +644,18 @@ above).
 
 ## Notes / Gotchas
 
-> **Warning — No staleness check — always destroy before re-indexing**
+> **Warning — Re-indexing a staged index**
 >
-> There is no staleness check. If you re-run `bwa-mem3 index ref.fa` after
-> staging, the on-disk index files will not match the in-memory segment, but
-> `bwa-mem3 mem` will still attach to the stale segment and silently produce
-> incorrect alignments. Always run `bwa-mem3 shm -d` before re-indexing.
+> A stage records the files it read: the device, inode, size and modification
+> time of `<idxbase>.bwt.2bit.64` and `<idxbase>.pac`. When `mem` is given an
+> index whose files exist and are not those (you re-ran `bwa-mem3 index ref.fa`
+> after staging, or another directory holds another `ref.fa`), it prints a
+> `[W::bwa_shm_attach]` line and loads the index from disk rather than attach
+> the segment staged under that file name, and `shm` of that index fails. Run
+> `bwa-mem3 shm -d` and stage it again to share it. When the files are absent,
+> `mem` attaches the staged index without that check. A segment staged by an
+> earlier release holds no such record and is attached by file name alone, so
+> run `bwa-mem3 shm -d` before re-indexing an index such a release staged.
 >
 > **Note — Platform limits**
 >

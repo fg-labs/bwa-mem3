@@ -128,6 +128,19 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * as still being staged, although its magic is set: a live stager is waited for
  * and its unwritten bytes reserved, a dead one's segment is reclaimed. */
 #define BWA_SHM_SEC_SEED_JUMP     18u
+/* SOURCE: the index files the segment was staged from, two bwa_shm_file_id_t:
+ * <prefix>.bwt.2bit.64's, then <prefix>.pac's (all zero when it was missing).
+ * A load whose own file of the two exists and is another one (an index of the
+ * same file name in another directory, or the files rebuilt since the stage)
+ * does not attach the segment, and `shm` of that prefix fails; a missing file
+ * is not compared. Optional, like SEED_JUMP, and not a change of
+ * BWA_SHM_VERSION: a reader that does not know the kind skips it, and a
+ * segment without it (an earlier release's) is attached as before. */
+#define BWA_SHM_SEC_SOURCE        19u
+typedef struct {
+	uint64_t dev, ino;           /* st_dev, st_ino */
+	int64_t  size, mtime;        /* st_size, st_mtime (seconds) */
+} bwa_shm_file_id_t;          /* 32 bytes */
 /* The entry layout of SEED_JUMP (FMI_search::SeedJumpEntry: the 16-byte packed
  * k, l, s; levels 1..depth at FMI_search::seed_jump_level_off). Bump it when
  * the entry encoding, the level order or what an entry means changes: a reader
@@ -369,8 +382,9 @@ extern "C" {
 		uint32_t n_sections;
 		int32_t   seed_jump_depth;        /* SEED_JUMP's depth; 0 when not staged */
 		int32_t   seed_jump_sec;          /* SEED_JUMP's index in sections[], or -1 */
-		bwa_shm_section_t sections[16];  /* 10 (default layout), 12 (compact) or 15
-		                                  * (low-memory) used, plus SEED_JUMP */
+		bwa_shm_section_t sections[17];  /* 10 (default layout), 12 (compact) or 15
+		                                  * (low-memory) used, plus SOURCE and SEED_JUMP */
+		bwa_shm_file_id_t source[2];     /* SOURCE's payload */
 		uint64_t stager_pid;             /* header reserved[0]; 0 outside bwa_shm_stage */
 		uint64_t stage_token;            /* header reserved[1]; 0 outside bwa_shm_stage */
 	} bwa_shm_layout_t;

@@ -5,7 +5,10 @@
 # (c) `diff` between the two SAM outputs produces no output, (c2) with the
 # index staged, the first-slice read-ahead is held until the attach by default
 # (its -v 4 line says so) and BWA_MEM3_PREREAD_HOLD=0|1 overrides that, each
-# run exiting 0 with the disk run's records, and (d) after `shm -d` the run
+# run exiting 0 with the disk run's records, (c3) another index with the
+# staged one's file name (phix.fa in another directory, with 100 bases
+# inserted) is not given the staged segment: its run warns and gives its own
+# disk run's records, and `shm` of it fails, and (d) after `shm -d` the run
 # loads from disk and its -v 4 line no longer cites shm.
 
 set -euo pipefail
@@ -60,6 +63,19 @@ trap 'rm -f "$DISK_SAM" "$SHM_SAM" "$DISK_ERR" "$SHM_ERR"; "$BIN" shm -d >/dev/n
 echo "[run] disk baseline"
 "$BIN" mem "$PREFIX" "$READS" > "$DISK_SAM" 2> "$DISK_ERR"
 
+# (c3)'s other phix.fa, indexed in its own directory, and its disk run.
+OTHER_DIR=$(mktemp -d -t shm_other.XXXXXX)
+trap 'rm -rf "$OTHER_DIR"; rm -f "$DISK_SAM" "$SHM_SAM" "$DISK_ERR" "$SHM_ERR"; "$BIN" shm -d >/dev/null 2>&1 || true' EXIT
+OTHER=$OTHER_DIR/phix.fa
+awk 'NR == 1 { print; next } { s = s $0 }
+    END {
+        for (i = 0; i < 25; i++) ins = ins "GATC"
+        s = substr(s, 1, 2700) ins substr(s, 2701)
+        for (i = 1; i <= length(s); i += 60) print substr(s, i, 60)
+    }' "$PREFIX" > "$OTHER"
+"$BIN" index "$OTHER" > /dev/null 2>&1
+"$BIN" mem "$OTHER" "$READS" 2> /dev/null | grep -v '^@PG' > "$OTHER_DIR/disk.sam"
+
 echo "[run] stage and re-align"
 "$BIN" shm "$PREFIX"
 "$BIN" mem "$PREFIX" "$READS" > "$SHM_SAM" 2> "$SHM_ERR"
@@ -95,7 +111,7 @@ fi
 LEG_SAM=$(mktemp -t shm_leg_sam.XXXXXX)
 LEG_ERR=$(mktemp -t shm_leg_err.XXXXXX)
 grep -v '^@PG' "$DISK_SAM" > "$DISK_SAM.nopg"
-trap 'rm -f "$DISK_SAM" "$DISK_SAM.nopg" "$SHM_SAM" "$DISK_ERR" "$SHM_ERR" "$LEG_SAM" "$LEG_ERR"; "$BIN" shm -d >/dev/null 2>&1 || true' EXIT
+trap 'rm -rf "$OTHER_DIR"; rm -f "$DISK_SAM" "$DISK_SAM.nopg" "$SHM_SAM" "$DISK_ERR" "$SHM_ERR" "$LEG_SAM" "$LEG_ERR"; "$BIN" shm -d >/dev/null 2>&1 || true' EXIT
 # preread_leg <label> <hold: "" for unset> -- run mem -v 4 into LEG_SAM and
 # LEG_ERR; fail on a non-zero exit or records that differ from the disk run's.
 # Sets PR_GOT to its first-slice line.
@@ -129,6 +145,30 @@ for leg in "|[0000] first slice read after the index load (held: index staged in
         exit 1
     fi
 done
+
+# (c3) Another index with the staged one's file name: its run is not given the
+# staged segment (it says so and loads from disk), and staging it fails.
+"$BIN" mem "$OTHER" "$READS" 2> "$OTHER_DIR/run.err" | grep -v '^@PG' > "$OTHER_DIR/run.sam"
+if grep -q "attached from shm" "$OTHER_DIR/run.err" \
+    || ! grep -q "staged in shared memory from other index files" "$OTHER_DIR/run.err"; then
+    echo "FAIL: another phix.fa was given the staged segment, or no warning said it was not" >&2
+    tail -40 "$OTHER_DIR/run.err" >&2
+    exit 1
+fi
+if ! grep -q '^@SQ.*LN:5486' "$OTHER_DIR/run.sam" || ! cmp -s "$OTHER_DIR/disk.sam" "$OTHER_DIR/run.sam"; then
+    echo "FAIL: another phix.fa's records differ from its disk run's" >&2
+    diff -u "$OTHER_DIR/disk.sam" "$OTHER_DIR/run.sam" | head -40 >&2
+    exit 1
+fi
+if "$BIN" shm "$OTHER" 2> "$OTHER_DIR/stage.err"; then
+    echo "FAIL: shm of another phix.fa succeeded with phix.fa staged" >&2
+    exit 1
+fi
+grep -q "staged from other index files" "$OTHER_DIR/stage.err" || {
+    echo "FAIL: shm of another phix.fa did not say why it failed" >&2
+    cat "$OTHER_DIR/stage.err" >&2
+    exit 1
+}
 
 # (d) After dropping the segment, mem reverts to the disk path, and the
 # read-ahead's -v 4 line is there, names its mode and no longer cites a

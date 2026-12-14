@@ -59,9 +59,9 @@ bwa-mem3 mem -t 16 ref.fa R1.fq.gz R2.fq.gz | samtools sort -@ 4 -o sample.bam -
 bwa-mem3 shm -d
 ```
 
-> **Warning — No staleness check**
+> **Warning — Drop before re-indexing**
 >
-> `bwa-mem3 shm` does not detect whether the on-disk index has changed after the segment was loaded. Always run `bwa-mem3 shm -d` before re-indexing a reference and re-loading with `bwa-mem3 shm`. Failing to do so results in alignments against a stale index.
+> After you re-index a staged reference, `mem` no longer attaches its segment (the stage records which `.bwt.2bit.64` and `.pac` it read): it warns and loads from disk until you run `bwa-mem3 shm -d` and stage again. A segment staged by an earlier release records no files and is still attached, so always run `bwa-mem3 shm -d` before re-indexing.
 
 See [Getting Started — Shared-memory index](../getting-started/quick-shm.md) and [Best Practices — Multi-sample workflows](multi-sample.md) for complete workflows.
 

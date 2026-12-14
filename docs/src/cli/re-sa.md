@@ -153,13 +153,13 @@ lower memory for slightly more CPU per resolve.
 >
 > **Warning — drop any staged shared-memory segment first**
 >
-> Shared memory has no staleness check. If the index is currently staged
-> (`bwa-mem3 shm <idxbase>`), `mem` keeps attaching to that segment, which still
-> serves the **old** SA sample rate — so after `re-sa` you silently keep the
-> previous rate and its performance characteristics (not the new rate) until you
-> re-stage. Alignments stay correct either way, since `re-sa` changes only the
-> sample rate and that is alignment-invariant; it is the speed that fails to
-> update. `re-sa` detects a staged index and prints a warning when it rewrites
+> If the index is currently staged (`bwa-mem3 shm <idxbase>`), `mem` stops
+> attaching that segment once `re-sa` has replaced the `.bwt.2bit.64` it was
+> staged from: it prints a `[W::bwa_shm_attach]` line and loads the index from
+> disk on every run until you re-stage. (A segment staged by an earlier release
+> records no files, so `mem` keeps attaching it and its **old** SA sample rate.)
+> Alignments stay correct either way, since `re-sa` changes only the sample rate
+> and that is alignment-invariant. `re-sa` detects a staged index and prints a warning when it rewrites
 > one, but it still proceeds — run `bwa-mem3 shm -d` before re-aligning, then
 > re-stage to pick up the new rate.
 

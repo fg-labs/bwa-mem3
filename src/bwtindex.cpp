@@ -740,8 +740,9 @@ static void resa_usage(void)
 	        "  -h, --help         print this help message and exit\n\n"
 	        "The write is atomic (temp file + rename), so a failed run never leaves a\n"
 	        "partial index. re-sa warns if the index is currently staged in shared\n"
-	        "memory (there is no staleness check): run `bwa-mem3 shm -d` before\n"
-	        "re-aligning, or the stale segment will keep serving the old SA rate.\n");
+	        "memory: `mem` then loads it from disk (a segment an earlier release\n"
+	        "staged keeps serving the old SA rate) until `bwa-mem3 shm -d` and a\n"
+	        "new stage.\n");
 }
 
 // Rewrite an existing index's SA sample table at a new rate. See resa_usage()
@@ -920,18 +921,18 @@ int main_resa(int argc, char *argv[]) // the "re-sa" command
 		return 0;
 	}
 
-	// From here we will mutate the on-disk index. Shared memory has no staleness
-	// check, so a live segment would keep serving the OLD SA rate. Alignments
-	// stay correct (the rate change is alignment-invariant); the cost is that the
-	// new rate's performance is silently not picked up until the segment is
-	// re-staged. Warn (best-effort) but proceed -- consistent with how the
-	// `index`/`shm` footgun is handled.
+	// From here we will mutate the on-disk index. A live segment then no longer
+	// matches the files (`mem` loads from disk), or, staged by an earlier release
+	// that recorded no files, keeps serving the OLD SA rate. Alignments stay
+	// correct (the rate change is alignment-invariant); the cost is speed until
+	// the segment is re-staged. Warn (best-effort) but proceed.
 	if (bwa_shm_test(prefix) == 1) {
 		fprintf(stderr,
 		        "[re-sa] WARNING: '%s' is currently staged in shared memory. This "
-		        "rewrite will NOT update the staged segment; run `bwa-mem3 shm -d` "
-		        "(and re-stage if desired) or `mem` will keep serving the old SA "
-		        "rate.\n", prefix);
+		        "rewrite will NOT update the staged segment: until you run `bwa-mem3 "
+		        "shm -d` (and re-stage if desired), `mem` loads the index from disk "
+		        "(or, from a segment an earlier release staged, keeps serving the old "
+		        "SA rate).\n", prefix);
 	}
 
 	// Section offsets in the DISK layout (disk stride), from the shared layout

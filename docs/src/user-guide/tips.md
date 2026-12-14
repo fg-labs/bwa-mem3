@@ -12,7 +12,7 @@ full rationale.
   unsorted BAM. See [Best Practices → Output format](../best-practices/output-format.md).
 
 - **Stage the index in shared memory for batch workloads** (`bwa-mem3 shm`), and
-  always `shm -d` before re-indexing — there is no staleness check. See
+  `shm -d` and restage after re-indexing: until then `mem` loads the rebuilt index from disk. See
   [Quick start: shared-memory index](../getting-started/quick-shm.md) and
   [Anti-patterns](../best-practices/anti-patterns.md).
 

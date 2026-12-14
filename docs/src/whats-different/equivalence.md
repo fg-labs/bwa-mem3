@@ -897,7 +897,7 @@ reached by a shorter name.
 
 The flags are set when the index is loaded from disk, so an ordinary run on an
 index staged in shared memory keeps the flags of the build that staged it, like
-the rest of the staged index (there is no staleness check). A `--meth` run reads
+the rest of the staged index (only its `.bwt.2bit.64` and `.pac` are checked). A `--meth` run reads
 the ALT flags it uses for chaining, primary selection, MAPQ and `--alt-project`
 from the original reference's `.ann` and `.alt` on disk on every run, so staging
 does not affect them there. No release from before this change stages a segment

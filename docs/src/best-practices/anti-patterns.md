@@ -20,9 +20,12 @@ unnecessary failures when using bwa-mem3.
 >   bwa-mem3 shm ref.fa
 > ```
 >
-> There is no automatic staleness check in the implementation. The segment name
-> is derived from the reference basename only; no content hash or modification
-> timestamp is stored.
+> The segment name is derived from the reference basename only. The stage also
+> records the device, inode, size and modification time of `.bwt.2bit.64` and
+> `.pac`, so `mem` on a rebuilt index, or on another index of the same file name,
+> warns and loads from disk rather than attach the old segment, and `shm` of it
+> fails. No content hash is stored, and a segment staged by an earlier release
+> records nothing.
 
 To confirm that no stale segments are staged, use `bwa-mem3 shm -l` before
 running any indexing step.

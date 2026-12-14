@@ -351,7 +351,7 @@ int main(int argc, char *argv[]) {
     std::memcpy(&hdr, buf, sizeof(hdr));
     CHECK_EQ(hdr.magic,      BWA_SHM_MAGIC);
     CHECK_EQ(hdr.version,    BWA_SHM_VERSION);
-    CHECK_EQ(hdr.n_sections, 11u);   /* 10 + SEED_JUMP */
+    CHECK_EQ(hdr.n_sections, 12u);   /* 10 + SOURCE + SEED_JUMP */
     CHECK_EQ(hdr.total_size, buf_len);
 
     /* 3. Independently load the same index from disk for comparison. */
@@ -472,7 +472,7 @@ int main(int argc, char *argv[]) {
     CHECK_EQ(std::memcmp(buf + off, ref.idx->pac, (size_t)sz), 0);
 
     /* REF_STRING (.0123) is NEVER staged: the section slot is present (so
-     * n_sections stays 11) but always zero length. `mem` pac-fetches the
+     * n_sections stays 12) but always zero length. `mem` pac-fetches the
      * original reference from `.pac` on demand, so the unpacked `.0123` is
      * neither staged nor required on disk. */
     section(BWA_SHM_SEC_REF_STRING, &off, &sz);
@@ -538,7 +538,7 @@ int main(int argc, char *argv[]) {
         CHECK_EQ(chdr.magic,      BWA_SHM_MAGIC);
         CHECK_EQ(chdr.version,    BWA_SHM_VERSION);
         CHECK_EQ(chdr.cp_layout,  (uint16_t)BWA_SHM_CP_LAYOUT_COMPACT);
-        CHECK_EQ(chdr.n_sections, 13u);   /* 12 + SEED_JUMP */
+        CHECK_EQ(chdr.n_sections, 14u);   /* 12 + SOURCE + SEED_JUMP */
         CHECK_EQ(bwa_shm_segment_compact(cbuf), 1);
         uint64_t coff = 0, csz = 0;
         CHECK(bwa_shm_section_find(cbuf, BWA_SHM_SEC_FMI_CP_OCC, &coff, &csz) != 0);

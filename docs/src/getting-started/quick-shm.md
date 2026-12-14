@@ -106,12 +106,13 @@ It provides little benefit when:
   index on 1 GB pages instead; see
   [`shm` → `--huge-pages`](../cli/shm.md#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in).
 
-> **Warning — No staleness check — always drop before re-indexing**
+> **Warning — Drop before re-indexing**
 >
-> `bwa-mem3 shm` does not detect whether the on-disk index files have changed after staging. If
-> you run `bwa-mem3 index ref.fa` again (e.g. to rebuild after a reference update), the
-> shared-memory segment is not invalidated. Subsequent `mem` invocations will attach to the stale
-> segment and produce silently incorrect alignments.
+> A stage records which `ref.fa.bwt.2bit.64` and `ref.fa.pac` it read. If you run
+> `bwa-mem3 index ref.fa` again (e.g. to rebuild after a reference update), the shared-memory
+> segment no longer matches: `mem` warns and loads the rebuilt index from disk on every run,
+> and `shm ref.fa` fails, until you drop the segment and stage again. A segment staged by an
+> earlier release records no files and is still attached, giving silently wrong alignments.
 >
 > Always drop the segment before re-indexing:
 >
