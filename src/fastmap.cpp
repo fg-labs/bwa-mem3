@@ -5172,6 +5172,40 @@ int main_mem(int argc, char *argv[])
         }
     }
 
+    /* Refuse an -o/-f path that is one of the files named on the command line
+     * (#875): the reference FASTA (the index prefix argument) or a read file.
+     * The output is truncated when it is opened, so `-o $R1` or `-o $REF` in
+     * place of `-o $OUT` would destroy that file and exit 0. Files are compared
+     * by device and inode, so a symlink or hard link is refused too. Only an
+     * existing regular file can be destroyed this way: opening /dev/null, a
+     * FIFO or a tty for writing truncates nothing, so those are left alone.
+     * Every positional is compared, including a second read file that -p
+     * ignores; names kopen() does not open as local paths ("-", `<cmd`, URLs)
+     * are skipped. The index components and the -H file are not checked. Under
+     * --bam and --meth, `-o -` is stdout (htslib), not a file named "-", so it
+     * is not checked; plain SAM fopen()s "-" as a literal name and is. Like
+     * the check above this runs before the index load and opens nothing. */
+    if (is_o && !((opt->bam_mode || opt->meth_mode) && strcmp(out_path, "-") == 0)) {
+        struct stat out_st;
+        if (stat(out_path, &out_st) == 0 && S_ISREG(out_st.st_mode)) {
+            for (int k = optind; k < argc && k <= optind + 2; ++k) {
+                const char *fn = argv[k];
+                struct stat st;
+                if (k > optind && !kopen_is_local_path(fn)) continue;
+                if (stat(fn, &st) != 0) continue;
+                if (st.st_dev == out_st.st_dev && st.st_ino == out_st.st_ino) {
+                    fprintf(stderr, "ERROR: the output file '%s' (-o/-f) is the same file as "
+                                    "the %s '%s'; refusing to overwrite it. Choose another "
+                                    "output path.\n",
+                            out_path, k == optind ? "reference" : "input", fn);
+                    free(opt);
+                    if (out_opened) fclose(aux.fp);
+                    return 1;
+                }
+            }
+        }
+    }
+
     /* D3: fail fast with an actionable message if the `.meth` seed index is
      * absent — distinguishing a never-built index from a stale D1 `.bwameth.c2t`
      * index (the format changed; the user must re-run `index --meth`). It runs
