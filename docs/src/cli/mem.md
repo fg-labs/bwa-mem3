@@ -48,6 +48,12 @@ A `<cmd` input runs `cmd` with the caller's permissions; wrappers that accept
 untrusted file names should reject names whose first non-whitespace character
 is `<`.
 
+`in1.fq` and `in2.fq` must hold the same number of reads. When one ends first,
+`mem` stops with `[E::bseq_read_fast] the 1st file has fewer sequences` (or
+`2nd`) and exits 1, also under `--compat`; bwa and bwa-mem2 warn instead and
+exit 0 with the pairs read so far. Records of earlier batches already written
+stay in the output, as for a malformed record.
+
 Before the index is loaded, each input named as a file is checked with
 `stat()`. If the check confirms a missing path (`ENOENT` or `ENOTDIR`), or
 finds a directory, `mem` exits with status 1 and reports `fail to open file`
@@ -80,8 +86,8 @@ and the default kept. Output is the same either way (see
 read-ahead is not used with `--legacy-reader`, `--profile` or `--huge-pages`,
 when an input is a `<cmd` producer or a URL, or if the thread cannot be
 started; the inputs are then opened after the load, as in bwa-mem2. Alignment
-output is unchanged. Warnings and errors from reading the first slice (a
-malformed record, mates with different read counts) are printed at the same
+output is unchanged. Errors from reading the first slice (a malformed record,
+mates with different read counts) are printed at the same
 point as before, with the same exit status. With the read-ahead:
 
 - A local input is opened when the load starts, and the first bytes of stdin

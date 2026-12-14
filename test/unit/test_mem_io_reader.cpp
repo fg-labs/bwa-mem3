@@ -32,13 +32,14 @@
 //     characters;
 //   - a batch stops once its bases reach the chunk size AND it holds an even
 //     number of records; paired files are read in lockstep, interleaved (end 1,
-//     end 2, ...), and stop at the shorter file, with a warning on stderr;
+//     end 2, ...);
 //   - under -p (smart pairing) a batch instead stops after the first template
 //     that brings its bases to the chunk size, a template being a pair or a
 //     lone read as bseq_classify finds them over the whole input, so the
 //     batches classify read for read as the whole input does;
 //   - a quality string of the wrong length, in either file of a pair, is a
-//     fatal error, and so is a gzip or BGZF stream cut at a member or block
+//     fatal error, and so are paired files with different read counts and a
+//     gzip or BGZF stream cut at a member or block
 //     boundary: the default reader fails as it reads, the legacy one when
 //     `mem` closes the input (err_gzclose), since zlib's gzread reports the
 //     cut as end of file.
@@ -309,15 +310,6 @@ void check_all_codecs(const std::string &text, int64_t chunk,
 }
 
 const int64_t kWholeFile = 1 << 30;
-
-// How many times `text` repeats `line`, or -1 if it holds anything else: a
-// reader called again after a paired input ran short warns again.
-int warning_lines(const std::string &text, const std::string &line) {
-    int n = 0;
-    for (size_t at = 0; at < text.size(); at += line.size(), ++n)
-        if (text.compare(at, line.size(), line) != 0) return -1;
-    return n;
-}
 
 }  // namespace
 
@@ -780,7 +772,6 @@ TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
     bwa_tests::TempDir dir;
     dir.write("r1.fq", "@p1/1 x\nAAAA\n+\nIIII\n@p2/1\nCCCC\n+\nJJJJ\n@p3/1\nGG\n+\nKK\n");
     dir.write("r2.fq", "@p1/2 y\nTTTT\n+\n5555\n@p2/2\nGGGG\n+\n6666\n@p3/2\nTT\n+\n77\n");
-    dir.write("short.fq", "@p1/2\nTTTT\n+\n5555\n");
     const std::vector<std::vector<Rec> > pairs{{
         rec("p1", "x", "AAAA", "IIII", 0), rec("p1", "y", "TTTT", "5555", 1),
         rec("p2", NULL, "CCCC", "JJJJ", 2), rec("p2", NULL, "GGGG", "6666", 3),
@@ -799,40 +790,10 @@ TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
     CHECK(show(read_legacy(dir.file("r1.fq"), dir.file("r2.fq"), 5)) == show(one_pair_each));
     CHECK(show(read_fast(dir.file("r1.fq"), dir.file("r2.fq"), 5, 1)) == show(one_pair_each));
 
-    // A shorter file ends the input at its last record, either way round, and
-    // the reader says which file ran short: that warning is the only sign that
-    // the longer file's remaining records were dropped.
-    const std::vector<std::vector<Rec> > first_pair{
-        {rec("p1", "x", "AAAA", "IIII", 0), rec("p1", NULL, "TTTT", "5555", 1)}};
-    const std::vector<std::vector<Rec> > first_pair_swapped{
-        {rec("p1", NULL, "TTTT", "5555", 0), rec("p1", "x", "AAAA", "IIII", 1)}};
-    struct Case {
-        const char *f1, *f2, *which;
-    };
-    const Case cases[] = {{"r1.fq", "short.fq", "2nd"}, {"short.fq", "r1.fq", "1st"}};
-    for (const Case &c : cases) {
-        CAPTURE(std::string(c.f1));
-        const std::vector<std::vector<Rec> > &want = c.which[0] == '2' ? first_pair : first_pair_swapped;
-        const std::string warning = std::string(" the ") + c.which + " file has fewer sequences.\n";
-        {
-            bwa_tests::StderrCapture err;
-            const std::string got = show(read_legacy(dir.file(c.f1), dir.file(c.f2), kWholeFile));
-            CHECK(warning_lines(err.text(), "[W::bseq_read_orig]" + warning) > 0);
-            CHECK(got == show(want));
-        }
-        {
-            bwa_tests::StderrCapture err;
-            const std::string got = show(read_fast(dir.file(c.f1), dir.file(c.f2), kWholeFile, 1));
-            CHECK(warning_lines(err.text(), "[W::bseq_read_fast]" + warning) > 0);
-            CHECK(got == show(want));
-        }
-    }
-
     // A file of the pair that ends in a lone '@' or '>' (its last byte) has
     // no extra record, so the files stay the same length: both readers give
-    // every pair and print nothing on stderr (no "fewer sequences" warning).
-    // The check is on the whole of stderr, not warning_lines, which also
-    // returns 0 for empty text.
+    // every pair and print nothing on stderr (no "fewer sequences" error,
+    // which would also end this process).
     const char *const tails[] = {"@", ">"};
     for (const char *t : tails) {
         dir.write("r1_tail.fq", "@p1/1 x\nAAAA\n+\nIIII\n@p2/1\nCCCC\n+\nJJJJ\n@p3/1\nGG\n+\nKK\n" + std::string(t));
@@ -908,7 +869,7 @@ int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = ""
 
 }  // namespace
 
-TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF stream is fatal"
+TEST_CASE("mem_io reader: a wrong-length quality string, a cut gzip or BGZF stream or uneven mate files are fatal"
           * doctest::test_suite("unit/mem_io")) {
     bwa_tests::TempDir dir;
     const std::string good = "@a\nAC\n+\nII\n@b\nACGT\n+\nIIII\n";
@@ -954,6 +915,14 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
         const int drained = read_in_child(leg, dir.file("one.fq"), dir.file("good_then_bad.fq"));
         CHECK(WIFEXITED(drained));
         CHECK(WEXITSTATUS(drained) == EXIT_FAILURE);
+        // Mate files with different read counts, either way round.
+        const char *uneven[][2] = {{"good.fq", "one.fq"}, {"one.fq", "good.fq"}};
+        for (const auto &u : uneven) {
+            CAPTURE(std::string(u[0]));
+            const int st = read_in_child(leg, dir.file(u[0]), dir.file(u[1]));
+            CHECK(WIFEXITED(st));
+            CHECK(WEXITSTATUS(st) == EXIT_FAILURE);
+        }
         // The controls: well-formed files read to the end and exit 0.
         for (const char *f : ok_files) {
             CAPTURE(std::string(f));
