@@ -76,11 +76,14 @@ TEST_CASE("kswv_window_fits bounds the row count and the padded mate length"
     CHECK_FALSE(kswv_window_short(INT16_MAX + 2 - 100, 100));
     CHECK_FALSE(kswv_window_short(40000, 100));
 
-    // kswv_matches_ksw_align2: an insertion gap open above 0, and no 16-bit score past INT16_MAX
-    // (padded mate times the largest match score).
+    // kswv_matches_ksw_align2: no 16-bit score past INT16_MAX (padded mate times the largest match
+    // score), at any insertion gap open, 0 included (fg-labs/bwa-mem3#896).
     CHECK(kswv_matches_ksw_align2(151, 1, 6, 1, 6, 1, true));
     CHECK(kswv_matches_ksw_align2(151, 1, 1, 1, 6, 1, true));
-    CHECK_FALSE(kswv_matches_ksw_align2(151, 1, 0, 1, 6, 1, true));
+    CHECK(kswv_matches_ksw_align2(151, 1, 0, 1, 6, 1, true));
+    CHECK(kswv_matches_ksw_align2(151, 1, 0, 1, 6, 1, false));
+    CHECK(kswv_matches_ksw_align2(151, 1, 0, 1, 0, 1, true));
+    CHECK_FALSE(kswv_matches_ksw_align2(16369, 2, 0, 1, 6, 1, false));   // the score bound still applies
     CHECK(kswv_matches_ksw_align2(32752, 1, 6, 1, 6, 1, false));         // 32752 * 1
     CHECK(kswv_matches_ksw_align2(16368, 2, 6, 1, 6, 1, false));         // 16368 * 2 = 32736
     CHECK_FALSE(kswv_matches_ksw_align2(16369, 2, 6, 1, 6, 1, false));   // pads to 16384: 32768

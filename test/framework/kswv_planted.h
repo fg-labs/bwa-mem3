@@ -3,6 +3,8 @@
 // Rescue jobs with planted hits, for the kswv window tests
 // (test/unit/test_kswv_score2_zone_limit.cpp, test/integration/test_kswv_long_window.cpp):
 // a random reference window holding copies of the mate whose last base sits on a chosen row.
+// Also draw, the portable random draw test_kswv_long_window.cpp and test/unit/test_ksw_open0_lazy_f.cpp
+// share.
 
 #ifndef BWA_TESTS_KSWV_PLANTED_H
 #define BWA_TESTS_KSWV_PLANTED_H
@@ -17,6 +19,11 @@
 #include "seqpair.h"
 
 namespace bwa_tests {
+
+// A draw in [lo, hi] from mt19937's raw output, which the standard fixes, so a fixture built only
+// from such draws (and the counts a case reports over it) is the same with every standard library;
+// the std:: distributions are implementation-defined.
+inline int draw(std::mt19937 &rng, int lo, int hi) { return lo + (int)(rng() % (uint32_t)(hi - lo + 1)); }
 
 // A hit: a copy of the query whose last base is on reference row `end`, with `mism` substitutions
 // spread over it (0: exact).

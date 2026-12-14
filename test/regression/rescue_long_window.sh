@@ -13,8 +13,9 @@
 #
 # The kernels now hold windows of up to 65535 rows. A window whose rows plus the
 # mate's length pass 32768 runs on them only where that gives ksw_align2's
-# result whatever else is staged (an insertion gap open above 0, no 16-bit
-# saturation, no --rescue-kmer narrowing) and, past 32767 rows, while the
+# result whatever else is staged (no 16-bit saturation, gap costs that fit the
+# selected width, no --rescue-kmer narrowing; at any insertion gap open, 0
+# included since #896) and, past 32767 rows, while the
 # rescue round's staging budget (BWA3_RESCUE_LONG_STAGE_MB) has room; every
 # other such window, and every window of more than 65535 rows, runs bwa's
 # scalar ksw_align2 over the whole window.
@@ -36,8 +37,11 @@
 #      past the kernels' row limit (the scalar path):
 #        x_* pairs: insert 68,800..69,260 (hit ends near row 69,000)
 #   O: A's contig, read 2 also carrying 2-7 inserted bases every 25 bases,
-#      aligned at -O 6,0 -E 1,1 (insertion gap open 0, where ksw_align2 can miss
-#      a stripe-crossing insertion that the kernels score).
+#      aligned at -O 6,0 -E 1,1 (insertion gap open 0, where, until #886,
+#      ksw_align2 missed stripe-crossing insertions that the kernels score).
+#   P: A's layout, read 2 carrying one insertion of 1-3 bases after its 50th
+#      base, aligned at -O 6,0 -E 1,6: also an insertion gap open of 0, but at
+#      a scoring where the rescue pruning filter runs (it does not at O's).
 #   K: one 150 kb contig, -I 30000,10000,60000,1 (~60.1 kb windows), read 2's
 #      true hit 25 kb into the window and a weaker copy (5 more substitutions)
 #      30 kb past it, aligned with --rescue-kmer=6 --rescue-band 17000, which
@@ -59,10 +63,20 @@
 #     hold only long windows, so they do not reproduce the -t dependence a
 #     mixed group had); on A, BWA3_RESCUE_LONG_STAGE_MB=0 (every long window on
 #     ksw_align2) and =1 (a budget that fills part-way) must match the default.
-#   - O and K, by default, at -t 1 and -t 4: budgets 0, 1 and the default give
-#     the same output, and -t 4 the same as -t 1. Each K read 2 must report the
-#     weaker copy (XS 35, the whole window's score2), as ksw_align2 over the
-#     unnarrowed window does.
+#   - O, P and K, by default, at -t 1 and -t 4: budgets 0, 1 and the default
+#     give the same output, and -t 4 the same as -t 1. Every O and P read 2
+#     has a mapped primary record, and at least one carries an insertion (I) in
+#     its CIGAR. On supported batched rescue tiers, O stages its long windows
+#     for the kernels by default and none at budget 0 (BWA3_RESCUE_ROUND_STATS
+#     jobs; pruning does not run at its scoring, so rows_kept cannot show it),
+#     and P's long windows reach the pruning filter and the kernels by default
+#     and not at budget 0 (BWA3_RESCUE_PRUNE_STATS jobs and rows_kept). The
+#     filter keeps every row of P's windows (rows_kept equals rows_in), so no
+#     window is proven empty or banded and no score2 is left pending: those
+#     shortcuts are not exercised at an insertion gap open of 0 here. Budget 1
+#     is identity-only for O and P: their 24 pairs can fit inside 1 MiB. Each
+#     K read 2 must report the weaker copy (XS 35, the whole window's score2),
+#     as ksw_align2 over the unnarrowed window does.
 #   - G: with pruning off (BWA3_RESCUE_PRUNE=0, so every window is staged in
 #     full), -v 4 logs that mem_matesw_batch_pre grew both staging buffers; the
 #     output at -v 4, at the default verbosity and with pruning on is the same,
@@ -73,7 +87,8 @@
 # more rows for the kernels by default than at budget 1, and more at budget 1
 # than at 0, so the default sends long windows to the kernels and budget 1
 # splits them between the routes. Before the routing fix, O's and K's budgets
-# gave different output.
+# gave different output; before #896, O's default run staged no job and P's
+# filtered none (jobs and rows_kept 0).
 #
 # Any early exit fails: the script prints a FAIL: line and exits nonzero unless
 # it reached its last check, so an abort that bash 3.2 would report as status 0
@@ -121,12 +136,13 @@ fail() {
     exit 1
 }
 
-# make_fixture <dir> <contig length> <-I max> <insertions 0/1> <class:base-insert:step>...:
+# make_fixture <dir> <contig length> <-I max> <insertions 0/1/2> <class:base-insert:step>...:
 # writes <dir>/ref.fa, r1.fq and r2.fq, 24 pairs per class, and indexes the contig.
 # Read 1 starts early enough that its whole rescue window (-I max plus the read
 # length) lies inside the contig, so no window is clipped short. With
 # insertions 1, read 2 also carries 2-7 random inserted bases after every 25th
-# base (trimmed back to 100 bp). Read names carry the expected 1-based POS of
+# base, and with insertions 2 one insertion of 1-3 random bases after its 50th
+# base (either trimmed back to 100 bp). Read names carry the expected 1-based POS of
 # read 2 and of read 1: <class>_<k>_<pos2>_<pos1>.
 make_fixture() {
     local dir=$1 len=$2 wmax=$3 inserts=$4
@@ -159,8 +175,10 @@ make_fixture() {
                 for (i = 1; i <= 100; i++) {
                     b = substr(frag, i, 1)
                     mut = mut (i % 12 == 6 ? sub_[b] : b)
-                    if (inserts && i % 25 == 13)
+                    if (inserts == 1 && i % 25 == 13)
                         for (m = 2 + int(rand() * 6); m > 0; m--) mut = mut B[int(rand() * 4) + 1]
+                    if (inserts == 2 && i == 50)
+                        for (m = 1 + int(rand() * 3); m > 0; m--) mut = mut B[int(rand() * 4) + 1]
                 }
                 mut = substr(mut, 1, 100)
                 rc = ""
@@ -349,10 +367,41 @@ same_at_budgets() {
 # left for the kernels to run (empty when the line is missing).
 rows_kept() { sed -n 's/^\[RESCUE_PRUNE\] .*rows_kept=\([0-9]*\).*/\1/p' "$1"; }
 
+# The jobs= counter of a run's [RESCUE_PRUNE] line: rescue jobs the pruning
+# filter saw (empty when the line is missing).
+pruned_jobs() { sed -n 's/^\[RESCUE_PRUNE\] .* jobs=\([0-9]*\) .*/\1/p' "$1"; }
+
+# check_rescued <sam> <class>: every read-2 primary of <class> (24) is mapped,
+# and at least one carries an insertion in its CIGAR; sets rescued_ins to that
+# count.
+check_rescued() {
+    local sam=$1 cls=$2 res n unmapped
+    res=$(awk -F '\t' -v cls="$cls" '
+        /^@/ { next }
+        int($2 / 128) % 2 == 1 && int($2 / 256) % 2 == 0 && int($2 / 2048) % 2 == 0 {
+            split($1, f, "_")
+            if (f[1] != cls) next
+            n++
+            if (int($2 / 4) % 2 == 1) unmapped++
+            else if ($6 ~ /I/) ins++
+        }
+        END { print n + 0, unmapped + 0, ins + 0 }' "$sam")
+    read -r n unmapped rescued_ins <<< "$res"
+    [ "$n" -eq 24 ] && [ "$unmapped" -eq 0 ] \
+        || fail "$sam: $n read-2 primaries of class $cls with $unmapped unmapped; expected 24, all mapped by rescue"
+    [ "$rescued_ins" -gt 0 ] \
+        || fail "$sam: no read-2 primary of class $cls aligned with an insertion (the leg tested nothing)"
+}
+
+# The jobs= counter of a run's [rescue-rounds] line: rescue jobs staged for the
+# kernels (empty when the line is missing).
+staged_jobs() { sed -n 's/^\[rescue-rounds\] .* jobs=\([0-9]*\) .*/\1/p' "$1"; }
+
 make_fixture A 60000 34000 0 l:33000:20 s:20000:20
 make_fixture Z 60000 32668 0 z:32620:2
 make_fixture B 150000 70000 0 x:68800:20
 make_fixture O 60000 34000 1 o:33000:20
+make_fixture P 60000 34000 2 p:33000:20
 make_kmer_fixture K
 make_grow_fixture G
 
@@ -378,12 +427,21 @@ for mode in default bwa-mem bwa-mem2; do
     check_placed "Z/pe_$mode.sam" 1 z
 done
 
-# The routes must agree at an insertion gap open of 0 and under --rescue-kmer.
+# The routes must agree at an insertion gap open of 0 (with pruning off at O's
+# scoring and on at P's) and under --rescue-kmer.
+O_ARGS="-O 6,0 -E 1,1 -I 20000,6000,34000,1"
+P_ARGS="-O 6,0 -E 1,6 -I 20000,6000,34000,1"
 for t in 1 4; do
-    same_at_budgets "O/pe_t$t" O "$t" "-O 6,0 -E 1,1 -I 20000,6000,34000,1"
+    same_at_budgets "O/pe_t$t" O "$t" "$O_ARGS"
+    same_at_budgets "P/pe_t$t" P "$t" "$P_ARGS"
     same_at_budgets "K/pe_t$t" K "$t" "--rescue-kmer=6 --rescue-band 17000 -I 30000,10000,60000,1"
 done
 cmp -s O/pe_t1.sam O/pe_t4.sam || fail "O (-O 6,0): -t 4 output differs from -t 1"
+cmp -s P/pe_t1.sam P/pe_t4.sam || fail "P (-O 6,0 -E 1,6): -t 4 output differs from -t 1"
+check_rescued O/pe_t1.sam o
+o_ins=$rescued_ins
+check_rescued P/pe_t1.sam p
+p_ins=$rescued_ins
 cmp -s K/pe_t1.sam K/pe_t4.sam || fail "K (--rescue-kmer): -t 4 output differs from -t 1"
 bad=$(awk -F '\t' '
     /^@/ { next }
@@ -426,7 +484,27 @@ done
 rd=$(rows_kept A/stats_default.err)
 r1=$(rows_kept A/stats_1.err)
 r0=$(rows_kept A/stats_0.err)
+# O's long windows at -O 6,0 go to the kernels by default and none at budget 0
+# (#896). Pruning does not run at -O 6,0 -E 1,1 (rows_kept stays 0), so this
+# counts the rescue jobs staged for the kernels instead; P's scoring prunes, so
+# its long windows must reach the filter by default and not at budget 0.
+# Budget 1 stays identity-only: O's and P's 24 pairs can fit inside 1 MiB.
+run_mem O/stats_default O r1.fq r2.fq 1 default "$O_ARGS" BWA3_RESCUE_ROUND_STATS=1
+run_mem O/stats_0 O r1.fq r2.fq 1 default "$O_ARGS" BWA3_RESCUE_ROUND_STATS=1 BWA3_RESCUE_LONG_STAGE_MB=0
+cmp -s O/pe_t1.sam O/stats_default.sam || fail "O (-O 6,0): output with rescue round statistics differs"
+cmp -s O/pe_t1.sam O/stats_0.sam || fail "O (-O 6,0): budget 0 output with rescue round statistics differs"
+od=$(staged_jobs O/stats_default.err)
+o0=$(staged_jobs O/stats_0.err)
+run_mem P/stats_default P r1.fq r2.fq 1 default "$P_ARGS" BWA3_RESCUE_PRUNE_STATS=1
+run_mem P/stats_0 P r1.fq r2.fq 1 default "$P_ARGS" BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_LONG_STAGE_MB=0
+cmp -s P/pe_t1.sam P/stats_default.sam || fail "P (-O 6,0 -E 1,6): output with rescue pruning statistics differs"
+cmp -s P/pe_t1.sam P/stats_0.sam || fail "P (-O 6,0 -E 1,6): budget 0 output with rescue pruning statistics differs"
+pjd=$(pruned_jobs P/stats_default.err)
+pj0=$(pruned_jobs P/stats_0.err)
+prd=$(rows_kept P/stats_default.err)
+pr0=$(rows_kept P/stats_0.err)
 route_note="the kernels up to 65535 rows, split by the staging budget"
+open0_note="also at -O x,0 (on the kernels, through the pruning filter at -E 1,6)"
 simd_detect_tier "$BIN" || fail "could not determine the runtime SIMD tier for the route check"
 case "$SIMD_HOST_TIER" in
     neon | avx2 | avx512bw)
@@ -434,12 +512,21 @@ case "$SIMD_HOST_TIER" in
             || fail "$SIMD_HOST_TIER: default long-window kernel activity is ${rd:-missing}; expected positive rows_kept"
         [ -n "$r1" ] && [ -n "$r0" ] && [ "$rd" -gt "$r1" ] && [ "$r1" -gt "$r0" ] \
             || fail "rows the kernels kept: default $rd, budget 1 ${r1:-none}, budget 0 ${r0:-none}; expected default > 1 > 0 (long windows on the kernels, split by the budget)"
+        [ -n "$od" ] && [ "$od" -gt 0 ] \
+            || fail "$SIMD_HOST_TIER: O (-O 6,0) staged ${od:-missing} rescue jobs for the kernels by default; expected its long windows there"
+        [ -n "$o0" ] && [ "$o0" -eq 0 ] \
+            || fail "$SIMD_HOST_TIER: O (-O 6,0) staged ${o0:-missing} rescue jobs for the kernels at budget 0; expected none"
+        [ -n "$pjd" ] && [ "$pjd" -gt 0 ] && [ -n "$prd" ] && [ "$prd" -gt 0 ] \
+            || fail "$SIMD_HOST_TIER: P (-O 6,0 -E 1,6) filtered ${pjd:-missing} rescue jobs keeping ${prd:-missing} rows by default; expected its long windows through the pruning filter to the kernels"
+        [ -n "$pj0" ] && [ "$pj0" -eq 0 ] && [ -n "$pr0" ] && [ "$pr0" -eq 0 ] \
+            || fail "$SIMD_HOST_TIER: P (-O 6,0 -E 1,6) filtered ${pj0:-missing} rescue jobs keeping ${pr0:-missing} rows at budget 0; expected none"
         ;;
     *)
         echo "SKIP: tier $SIMD_HOST_TIER has no supported batched rescue kernel, so the kernel-route check does not apply"
         route_note="route check skipped"
+        open0_note="also at -O x,0"
         ;;
 esac
 
 completed=1
-echo "PASS: mate rescue scores windows past 32767 rows ($route_note; ksw_align2 past 65535), and the 32767-row zone (default, --compat=bwa-mem, --compat=bwa-mem2; -t 1 == -t 4; budgets 0 == 1 == default, also at -O x,0 and under --rescue-kmer); the rescue staging buffers grow mid-round with the same output"
+echo "PASS: mate rescue scores windows past 32767 rows ($route_note; ksw_align2 past 65535), and the 32767-row zone (default, --compat=bwa-mem, --compat=bwa-mem2; -t 1 == -t 4; budgets 0 == 1 == default, $open0_note with $o_ins and $p_ins insertion-bearing rescued read 2s, and under --rescue-kmer); the rescue staging buffers grow mid-round with the same output"

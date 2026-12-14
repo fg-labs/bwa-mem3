@@ -14,9 +14,11 @@
 // primary's exclusion zone, two equal hits (te must be the first), a long window sharing a lane
 // group with short ones, a window just under 32768 rows whose exclusion zone runs past row 32767,
 // and a final lane group that is partial on every tier (the job count is not a multiple of 8, the
-// narrowest lane count).
+// narrowest lane count). A second set does the same at an insertion gap open of 0 (-O x,0) on mates
+// carrying insertions, and requires kswv_rescue_admits to batch every one of those jobs, the long
+// windows included (fg-labs/bwa-mem3#896: an insertion gap open above 0 used to be required).
 //
-// A second case is a witness of where kswv and ksw_align2 part, which mem_matesw_batch_pre's routing
+// Another case is a witness of where kswv and ksw_align2 part, which mem_matesw_batch_pre's routing
 // keeps every window away from (kswv_i16_score_fits, on a window of any length, and on a long window
 // also the padded-length bound in kswv_matches_ksw_align2): the 16-bit kernels add with wraparound
 // where ksw_align2's ksw_i16 saturates, so a mate whose score can pass INT16_MAX gets a different
@@ -31,11 +33,13 @@
 // and raw kernel results at refused costs witness the divergence the routing avoids.
 //
 // An integration test: ksw_align2 scores every job, and windows of up to 65535 rows take about a
-// second over the configurations, past the unit-test budget.
+// second over the first case's configurations and three over the insertion-gap-open-0 case's, past
+// the unit-test budget.
 //
 // Run through make_kswv as production runs it (both phases, the runtime tier: BWAMEM3_FORCE_TIER
 // selects it), with symmetric scoring and with a --meth freed-cell matrix.
 
+#include <algorithm>
 #include <cstdint>
 #include <random>
 #include <string>
@@ -62,6 +66,31 @@
 namespace {
 
 using bwa_tests::TestPair;
+using bwa_tests::draw;
+
+// Reports, field by field, every job whose kernel result `got` differs from ksw_align2's `want`, and
+// returns how many do.
+int report_kswr_mismatches(const std::vector<TestPair> &pairs, const std::vector<kswr_t> &want,
+                           const std::vector<kswr_t> &got) {
+    REQUIRE(want.size() == pairs.size());
+    REQUIRE(got.size() == pairs.size());
+    int bad = 0;
+    for (size_t i = 0; i < pairs.size(); i++) {
+        if (bwa_tests::kswr_all_fields_eq(want[i], got[i])) continue;
+        ++bad;
+        CAPTURE(i);
+        CAPTURE(pairs[i].tag);
+        CAPTURE(pairs[i].ref.size());
+        CHECK(want[i].score == got[i].score);
+        CHECK(want[i].te == got[i].te);
+        CHECK(want[i].qe == got[i].qe);
+        CHECK(want[i].score2 == got[i].score2);
+        CHECK(want[i].te2 == got[i].te2);
+        CHECK(want[i].tb == got[i].tb);
+        CHECK(want[i].qb == got[i].qb);
+    }
+    return bad;
+}
 
 // The jobs of one batch, in the order the kernel's lane groups take them. The first group holds a
 // 40000-row window and short windows (the coupling 0.18.0 had: every lane of that group lost its
@@ -111,25 +140,14 @@ void check_long_batch(const std::vector<TestPair> &pairs, const bwa_tests::Scori
     const int32_t max_ref = dims.max_ref, max_qry = dims.max_qry;
     const std::vector<kswr_t> got = bwa_tests::run_kswv_batch_runtime(pairs, mat, xtra, max_ref, max_qry,
                                                                       mat25, use16);
-    REQUIRE(got.size() == pairs.size());
-    int bad = 0, long_hits = 0;
-    for (size_t i = 0; i < pairs.size(); i++) {
-        const kswr_t want = bwa_tests::run_scalar_ksw(pairs[i], mat, bwa_tests::DEFAULT_GAP_OPEN,
-                                                      bwa_tests::DEFAULT_GAP_EXTEND, xtra);
-        long_hits += want.te > INT16_MAX;
-        if (bwa_tests::kswr_all_fields_eq(want, got[i])) continue;
-        ++bad;
-        CAPTURE(i);
-        CAPTURE(pairs[i].tag);
-        CAPTURE(pairs[i].ref.size());
-        CHECK(want.score == got[i].score);
-        CHECK(want.te == got[i].te);
-        CHECK(want.qe == got[i].qe);
-        CHECK(want.score2 == got[i].score2);
-        CHECK(want.te2 == got[i].te2);
-        CHECK(want.tb == got[i].tb);
-        CHECK(want.qb == got[i].qb);
+    std::vector<kswr_t> want;
+    int long_hits = 0;
+    for (const TestPair &p : pairs) {
+        want.push_back(bwa_tests::run_scalar_ksw(p, mat, bwa_tests::DEFAULT_GAP_OPEN,
+                                                 bwa_tests::DEFAULT_GAP_EXTEND, xtra));
+        long_hits += want.back().te > INT16_MAX;
     }
+    const int bad = report_kswr_mismatches(pairs, want, got);
     const std::string what = std::string(bwa_tests::kswv_batch_tier_name()) + (use16 ? " 16-bit" : " 8-bit")
                            + (mat25 ? " freed-cell" : "");
     MESSAGE(what << ": " << bad << " of " << pairs.size() << " jobs differ from ksw_align2");
@@ -168,6 +186,140 @@ TEST_CASE("kswv on windows of up to 65535 rows equals ksw_align2 field for field
         }
     }
 }
+
+namespace {
+
+// A copy of qry with a run of 2 to 9 query bases dropped every 12 to 20 bases (so the mate aligns to
+// it with insertions, F runs along the query, many of them crossing a stripe boundary) and, after
+// every third run, 1 to 3 extra reference bases (a deletion).
+std::vector<uint8_t> insertion_copy(std::mt19937 &rng, const std::vector<uint8_t> &qry) {
+    std::vector<uint8_t> copy;
+    int runs = 0;
+    for (size_t i = 0; i < qry.size();) {
+        const int keep = draw(rng, 12, 20);
+        for (int k = 0; k < keep && i < qry.size(); ++k) copy.push_back(qry[i++]);
+        i += (size_t)draw(rng, 2, 9);
+        if (++runs % 3 == 0)
+            for (int k = draw(rng, 1, 3); k > 0; --k) copy.push_back((uint8_t)draw(rng, 0, 3));
+    }
+    return copy;
+}
+
+// A random reference of len1 bases with an insertion-bearing copy of qry (insertion_copy) ending on
+// each row of `ends`; a copy listed twice in `same` is reused, so the two hits score the same.
+TestPair insertion_pair(std::mt19937 &rng, const std::vector<uint8_t> &qry, int len1,
+                        const std::vector<int> &ends, bool same, const std::string &tag) {
+    TestPair p;
+    p.qry = qry;
+    p.ref.resize((size_t)len1);
+    for (auto &b : p.ref) b = (uint8_t)draw(rng, 0, 3);
+    std::vector<uint8_t> copy = insertion_copy(rng, qry);
+    for (const int end : ends) {
+        const int start = end - (int)copy.size() + 1;
+        REQUIRE(start >= 0);
+        REQUIRE(end < len1);
+        std::copy(copy.begin(), copy.end(), p.ref.begin() + start);
+        if (!same) copy = insertion_copy(rng, qry);
+    }
+    p.tag = tag;
+    return p;
+}
+
+// As long_window_batch, with insertion-bearing hits: a 40000-row window sharing its lane group with
+// 63 short ones, hits ending on either side of row 32768 up to row 65534, a second hit across that
+// row from the primary, two equal hits, and a final group that is partial on every tier. Every base
+// comes from draw, so the batch is the same with every standard library.
+std::vector<TestPair> open0_long_window_batch(int l2, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> qry((size_t)l2);
+    for (auto &b : qry) b = (uint8_t)draw(rng, 0, 3);
+    std::vector<TestPair> pairs;
+    pairs.push_back(insertion_pair(rng, qry, 40000, {35000}, false, "group: long window, hit at 35000"));
+    for (int k = 1; k < 64; k++)
+        pairs.push_back(insertion_pair(rng, qry, 1000, {500 + k}, false, "group: short window"));
+    for (const int len1 : {32768, 40000, 65535})
+        for (const int end : {1000, 32766, 32768, 39999, 65534})
+            if (end < len1)
+                pairs.push_back(insertion_pair(rng, qry, len1, {end}, false,
+                                               "len1 " + std::to_string(len1) + ", hit ends at " + std::to_string(end)));
+    pairs.push_back(insertion_pair(rng, qry, 40000, {32000, 34000}, false, "hits 32000 and 34000"));
+    pairs.push_back(insertion_pair(rng, qry, 65535, {20000, 65534}, false, "hits 20000 and 65534"));
+    pairs.push_back(insertion_pair(rng, qry, 40000, {30000, 36000}, true, "equal hits 30000 and 36000"));
+    for (int k = 0; k < 6; k++)
+        pairs.push_back(insertion_pair(rng, qry, 2000 + k, {1500 + k}, false, "tail: short window"));
+    REQUIRE(pairs.size() % 8 != 0);
+    return pairs;
+}
+
+}  // namespace
+
+// Long windows at an insertion gap open of 0 (-O x,0), fg-labs/bwa-mem3#896. kswv_rescue_admits must
+// batch every job here, the long windows included, and every job's result on the runtime tier's
+// kernels must equal ksw_align2's field for field, at 8 and 16 bits, with symmetric scoring and the
+// --meth freed-cell matrix, with FScan and the two-row sweep on and off, at a gap scoring FScan
+// refuses (-O 6,0 -E 1,1) and two it takes (equal open-plus-extend sums: -O 1,0 -E 1,2 and -O 0,0
+// -E 1,1). Not vacuous: many primaries end past row 32767, and on many jobs ksw_align2 scores
+// differently with an insertion gap open of 6, so their best paths carry insertions.
+TEST_CASE("kswv on windows of up to 65535 rows equals ksw_align2 at an insertion gap open of 0"
+          * doctest::test_suite("integration/kswv")
+          * doctest::skip(!bwa_tests::runtime_tier_has_batched_kswv())) {
+    struct Gaps { int od, ed, oi, ei; };
+    const Gaps gaps[] = {{6, 1, 0, 1}, {1, 1, 0, 2}, {0, 1, 0, 1}};
+    const bool freed = bwa_tests::runtime_tier_has_freed_cell_kswv();
+    if (!freed) MESSAGE("tier has no freed-cell kswv kernel; the --meth configurations are skipped");
+    int legs = 0, long_admitted = 0, long_hits = 0, insertion_paths = 0;
+    for (const bool is_freed : {false, true}) {
+        if (is_freed && !freed) continue;
+        for (const int l2 : {100, 251}) {
+            const auto mat = is_freed ? bwa_tests::meth_scoring_matrix(MEM_METH_SCORING_GENOMIC, /*ot=*/true, 1, 4)
+                                      : bwa_tests::build_scoring_matrix(1, 4, 1);
+            const int qmax = matesw_u8_qmax(mat.data()), shift = matesw_u8_shift(mat.data());
+            const bool use8 = matesw_use_u8(l2, qmax, shift);
+            REQUIRE(use8 == (l2 == 100));
+            const int xtra = KSW_XSUBO | KSW_XSTART | (use8 ? KSW_XBYTE : 0) | bwa_tests::DEFAULT_MIN_SEED_LEN;
+            const std::vector<TestPair> pairs = open0_long_window_batch(l2, 896 + (uint32_t)l2 + (is_freed ? 1 : 0));
+            const bwa_tests::PairDims dims = bwa_tests::max_pair_dims(pairs);
+            for (const Gaps &g : gaps) {
+                CAPTURE(is_freed); CAPTURE(l2); CAPTURE(g.od); CAPTURE(g.ed); CAPTURE(g.oi); CAPTURE(g.ei);
+                std::vector<kswr_t> want;
+                for (size_t i = 0; i < pairs.size(); ++i) {
+                    const TestPair &p = pairs[i];
+                    // The routing: every job is batched, long windows included (fg-labs/bwa-mem3#896).
+                    const bool admitted = kswv_rescue_admits((int64_t)p.ref.size(), l2, qmax,
+                                                             g.oi, g.ei, g.od, g.ed, use8, false);
+                    CHECK_MESSAGE(admitted, p.tag);
+                    if (admitted && !kswv_window_short((int64_t)p.ref.size(), l2)) ++long_admitted;
+                    want.push_back(bwa_tests::run_scalar_ksw_gaps(p, mat, g.od, g.ed, g.oi, g.ei, xtra));
+                    REQUIRE(want.back().score > 0);
+                    long_hits += want.back().te > INT16_MAX;
+                    if (g.od == 6) {
+                        const kswr_t opened = bwa_tests::run_scalar_ksw_gaps(p, mat, g.od, g.ed, 6, g.ei, xtra);
+                        insertion_paths += opened.score != want.back().score;
+                    }
+                }
+                for (const char *fscan : {"1", "0"})
+                    for (const char *rowpair : {"1", "0"}) {
+                        bwa_tests::ScopedKswvRescueEnv env({{"BWA3_RESCUE_FSCAN", fscan},
+                                                            {"BWA3_RESCUE_ROWPAIR", rowpair}});
+                        CAPTURE(fscan); CAPTURE(rowpair);
+                        const std::vector<kswr_t> got = bwa_tests::run_kswv_batch_runtime(
+                            pairs, mat, xtra, dims.max_ref, dims.max_qry, is_freed ? mat.data() : nullptr, !use8,
+                            g.od, g.ed, g.oi, g.ei);
+                        CHECK(report_kswr_mismatches(pairs, want, got) == 0);
+                        ++legs;
+                    }
+            }
+        }
+    }
+    MESSAGE(std::string(bwa_tests::kswv_batch_tier_name()) << ": " << legs << " batches, " << long_admitted
+            << " long jobs admitted, " << long_hits << " primaries past row 32767, " << insertion_paths
+            << " jobs whose score depends on the insertion open");
+    CHECK(legs == (freed ? 2 : 1) * 2 * 3 * 4);
+    CHECK(long_admitted >= (freed ? 2 : 1) * 2 * 3 * 15);
+    CHECK(long_hits >= (freed ? 2 : 1) * 2 * 3 * 4);
+    CHECK(insertion_paths >= (freed ? 2 : 1) * 2 * 20);
+}
+
 
 // A witness, not a contract: kswv's 16-bit kernels add with wraparound where ksw_align2's ksw_i16
 // saturates, so once a local score can pass INT16_MAX the two report different results. Here -A 5

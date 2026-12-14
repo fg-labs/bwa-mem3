@@ -3806,10 +3806,9 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
              * those bounds, a window whose best row plus score2 zone stays within 16 bits
              * (kswv_window_short) is batched. A longer one is batched only where the route cannot
              * change its result and depends on nothing but the window and the run's options: kswv must
-             * give ksw_align2's result at this mate length and scoring (kswv_matches_ksw_align2: an
-             * insertion gap open above 0, kept from before #886 made ksw_align2 exact at -O x,0, its
-             * removal tracked as #896; the saturation bound on the mate's padded length; and gap costs
-             * that fit the selected width), and the window must not be --rescue-kmer narrowed (the
+             * give ksw_align2's result at this mate length and scoring (kswv_matches_ksw_align2: the
+             * saturation bound on the mate's padded length, and gap costs that fit the selected width,
+             * at any insertion gap open), and the window must not be --rescue-kmer narrowed (the
              * scalar route scores the full window, so a narrowed window would get a different answer
              * on each route). A window of more than INT16_MAX rows is also batched only while the
              * current round's staging buffer holds less than rescue_long_stage_max(), counting this
