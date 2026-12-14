@@ -4,8 +4,8 @@
  * which builds the phix index first.
  *
  * Calls bwa_shm_destroy before and after the orphan check. That drops every
- * registered staged index this user can unlink, plus /bwactl and /bwactl_lock,
- * on this host (unregistered /bwaidx-* objects are left alone). So the test
+ * registered staged index this user can unlink, plus /bwa3ctl and /bwa3ctl_lock,
+ * on this host (unregistered /bwa3idx-* objects are left alone). So the test
  * first reads the registry and fails, dropping nothing, if it lists any index
  * other than the fixture. An index staged concurrently after that check can
  * still be dropped; run it where nothing else stages an index.

@@ -57,7 +57,7 @@
 #include <string>
 #include <vector>
 
-/* /bwactl layout: 16-bit n_entries, 16-bit next_write_offset, then packed
+/* /bwa3ctl layout: 16-bit n_entries, 16-bit next_write_offset, then packed
  * (int64_t l_mem, char[] basename) entries. The header is 4 bytes total
  * (two uint16_t fields). next_write_offset starts at 4 on a fresh segment. */
 #define BWA_SHM_CTL_HEADER_BYTES 4
@@ -211,7 +211,7 @@ static void path_concat2(char out[PATH_MAX], const char *a, const char *b)
 }
 
 /* The cross-process lock that serializes read-modify-write sequences on
- * /bwactl. POSIX named semaphores work on both Linux and macOS (unlike
+ * /bwa3ctl. POSIX named semaphores work on both Linux and macOS (unlike
  * flock(2) on POSIX shm fds, which macOS rejects with EOPNOTSUPP).
  *
  * The lock is taken by name on every try, not by waiting on one handle:
@@ -275,7 +275,7 @@ static void ctl_lock_release(sem_t *s)
     sem_close(s);
 }
 
-/* Map `/bwactl` read-write (callers hold the lock); `*fd_out` is closed with
+/* Map `/bwa3ctl` read-write (callers hold the lock); `*fd_out` is closed with
  * ctl_close. With create, a missing or short registry is created empty; without
  * it, either fails with ENOENT, so a registry `shm -d` removed stays removed.
  * On failure errno is the failing call's. */
@@ -3133,6 +3133,53 @@ const char *bwa_shm_cp_layout_name(unsigned cp_layout)
     return cp_layout <= BWA_SHM_CP_LAYOUT_LOWMEM ? shm_layout_short_name(cp_layout) : "unknown";
 }
 
+/* `shm -d`, after bwa_shm_destroy: remove the segments an older bwa-mem3 staged
+ * under the names upstream bwa uses (BWA_SHM_LEGACY_*), so an upgrade strands
+ * no memory. Only a segment with this tool's magic is removed (a 1 GB stub with
+ * its System V segment, as segment_remove does); upstream bwa's are left. The
+ * old registry is only read: it and its lock go once it has entries and none
+ * names a segment that is still there (upstream bwa creates it before it fills
+ * and registers its segment, so an empty one may be in use). -1 if one of ours
+ * could not be removed. */
+namespace { struct legacy_result { int seen = 0, removed = 0, kept = 0, failed = 0; }; }
+static int destroy_legacy(void)
+{
+    const int fd = shm_open(BWA_SHM_LEGACY_CTL_NAME, O_RDONLY, 0);
+    if (fd < 0) return 0;
+    struct stat st;
+    void *m = fstat(fd, &st) == 0 && (size_t)st.st_size >= BWA_SHM_CTL_SIZE
+            ? mmap(NULL, BWA_SHM_CTL_SIZE, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (m == MAP_FAILED) return 0;
+    legacy_result r;
+    ctl_walk_map(m, [](int64_t, const char *name, void *ctx) {
+        legacy_result *r = (legacy_result *)ctx;
+        ++r->seen;
+        char path[PATH_MAX];
+        path_concat2(path, BWA_SHM_LEGACY_IDX_PREFIX, name);
+        bwa_shm_header_t hdr;
+        if (segment_state(path, &hdr, NULL, /*judge_huge=*/false, /*probe_jump=*/false) == SEG_ABSENT)
+            return 0;
+        if (hdr.magic != BWA_SHM_MAGIC && !(hdr.magic == BWA_SHM_HUGE_MAGIC && is_huge_stub(&hdr)))
+            ++r->kept;   /* upstream bwa's, or a stage not finished */
+        else if (segment_remove(path, name) == 0)
+            ++r->removed;
+        else
+            ++r->kept, ++r->failed;
+        return 0;
+    }, &r);
+    munmap(m, BWA_SHM_CTL_SIZE);
+    if (r.seen != 0 && r.kept == 0) {
+        shm_unlink(BWA_SHM_LEGACY_CTL_NAME);
+        sem_unlink(BWA_SHM_LEGACY_LOCK_NAME);
+    }
+    if (r.removed != 0)
+        std::fprintf(stderr, "[M::%s] removed %d index%s staged by an older bwa-mem3 under the "
+                     "names upstream bwa uses (%s)\n", __func__, r.removed,
+                     r.removed == 1 ? "" : "es", BWA_SHM_LEGACY_CTL_NAME);
+    return r.failed != 0 ? -1 : 0;
+}
+
 /* Resolve the on-disk prefix for `bwa-mem3 shm --meth <idxbase>` so that
  * the registry basename matches what `bwa-mem3 mem --meth <idxbase>` will
  * later look up. Mirrors fastmap.cpp's D3 seed-suffix resolution: append
@@ -3444,6 +3491,7 @@ int main_shm(int argc, char *argv[])
     }
     if (to_list)  ret |= (bwa_shm_list()    < 0) ? 1 : 0;
     if (to_drop)  ret |= (bwa_shm_destroy() < 0) ? 1 : 0;
+    if (to_drop)  ret |= (destroy_legacy()  < 0) ? 1 : 0;
     return ret;
 }
 
