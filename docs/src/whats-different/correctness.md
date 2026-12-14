@@ -1041,6 +1041,27 @@ each with and without `--rescue-kmer`; before the fix every comparison failed on
 matrices where the tier has them) and the unit boundary gate
 `kswv_rescue_admits checks selected-width gap bounds on short and long windows`.
 
+## A `-C` comment tag the record already had was written twice (PR #926)
+
+`-C` copies the FASTQ comment after the aligner's own tags. A comment carrying a tag the aligner
+also writes gave that tag twice: a read whose comment is `NM:i:5` came out with
+`NM:i:0 ... NM:i:5`, in SAM text, in `--bam` and in `--meth` (which turns `-C` on). SAM allows
+each tag once, and a reader that keeps the last value gets the stale one; re-aligned reads that
+carry their old `NM`, `MD` or `AS` in the comment hit this. bwa 0.7.19 appends the duplicate the
+same way.
+
+Both writers now leave out a comment token whose two-letter tag the record already holds
+(`mem_aln2sam` for SAM text, `append_sam_aux_tokens` for `--bam` and `--meth`) and copy every
+other token as before. Only such comments change: `-C` on 2000 reads whose comments mix
+`BC:Z`/`RX:Z` tags, a `1:N:0:ATCACG` read-header comment, empty and trailing-TAB tokens is
+md5-identical to the previous build in SAM text and in `--bam`, as are runs without `-C` (2000
+single-end reads, 1000 pairs, and the pairs under `--compat=bwa-mem`; SAM minus `@PG`). This
+applies under both `--compat` targets too. With `-V`, the aligner writes `XR:Z` after the comment
+(bwa's order), so a comment `XR:Z` is still written twice.
+
+Pinned by the `-C` legs of `test/regression/mem_io_cli.sh`: a comment `NM:i:5 XY:Z:keep AS:i:7`
+gives the aligner's `NM` and `AS` and keeps `XY`, in SAM text and in `--bam`.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1099,6 +1120,7 @@ shipped, because parity with that release is its contract (see
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
+| A `-C` comment tag the record already had was written twice | [#926](https://github.com/fg-labs/bwa-mem3/pull/926) | — | fork-only, also under `--compat` (`-C` and `--meth` comments that repeat a tag of the record only: the repeat is left out; every other comment, and every run without `-C` or `--meth`, byte-identical) |
 
 ---
 

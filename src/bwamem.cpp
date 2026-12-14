@@ -6976,6 +6976,14 @@ static inline void add_cigar(const mem_opt_t *opt, mem_aln_t *p, kstring_t *str,
     } else kputc_u('*', str); // having a coordinate but unaligned (e.g. when copy_mate is true)
 }
 
+/* Does the TAB-led field list [b, e) hold a field whose tag is tag[0..1]? */
+static inline bool sam_has_tag(const char *b, const char *e, const char *tag)
+{
+    for (; e - b > 3; ++b)
+        if (b[0] == '\t' && b[1] == tag[0] && b[2] == tag[1] && b[3] == ':') return true;
+    return false;
+}
+
 void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
                  bseq1_t *s, int n, const mem_aln_t *list, int which, const mem_aln_t *m_)
 {
@@ -7151,6 +7159,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
     }
 
     // print optional tags
+    const size_t tags_beg = str->l;  // the TAB before the first tag
     if (p->n_cigar) {
         kputsn_u("\tNM:i:", 6, str); kputw_u(p->NM, str);
         if (opt->md_mode != MEM_MD_NONE) {
@@ -7205,7 +7214,18 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
     if (p->XA) { kputsn_u((opt->flag & MEM_F_XB)? "\tXB:Z:" : "\tXA:Z:", 6, str); kputs_u(p->XA, str); }
     if (p->HN >= 0 && opt->compat->emit_hn) { kputsn_u("\tHN:i:", 6, str); kputw_u(p->HN, str); }
 
-    if (s->comment) { kputc_u('\t', str); kputs_u(s->comment, str); }
+    if (s->comment) {
+        /* -C: a comment token whose tag the record already has (a stale NM:i:5
+         * after the aligner's NM) is left out, as --bam does; SAM allows each
+         * tag once. Every other token, tag or not, is copied verbatim. */
+        for (const char *t = s->comment, *e;; t = e + 1) {
+            e = t + strcspn(t, "\t");
+            if (!(e - t >= 3 && t[2] == ':' && sam_has_tag(str->s + tags_beg, str->s + str->l, t))) {
+                kputc_u('\t', str); kputsn_u(t, (int)(e - t), str);
+            }
+            if (!*e) break;
+        }
+    }
     if ((opt->flag&MEM_F_REF_HDR) && !opt->meth_mode && p->rid >= 0 && bns->anns[p->rid].anno != 0 && bns->anns[p->rid].anno[0] != 0) {
         /* Suppressed under --meth: that mode repurposes XR:Z for the Bismark
          * read-conversion direction (see docs/src/methylation/tags.md). */
