@@ -17,6 +17,8 @@
 //
 //   - outside a record, the reader skips to the next '>' or '@'; text before
 //     the first header and blank lines are skipped;
+//   - a '>' or '@' that is the last byte of the input starts no record; with
+//     any byte after it, even '\n', it starts a record, empty name included;
 //   - the name runs to the first whitespace; the comment is the rest of that
 //     line, absent when empty, with a trailing '\r' removed only when the line
 //     is longer than it (kseq's rule), so a comment that is just '\r' is "\r";
@@ -353,6 +355,21 @@ TEST_CASE("mem_io reader: FASTA and multi-line records and CRLF and blank lines"
                          {{rec("a", NULL, "AC", "II", 0), rec("b", NULL, "ACGT", NULL, 1),
                            rec("c", NULL, "", NULL, 2)}});
     }
+    SUBCASE("a record-start byte as the last byte of the input is no record") {
+        // kseq finds no name after it and stops; with any byte after it, even
+        // just a newline, the record is read, empty name included.
+        const char *const tails[] = {"@", ">"};
+        for (const char *t : tails) {
+            CAPTURE(std::string(t));
+            check_all_codecs(std::string("@a\nAC\n+\nII\n") + t, kWholeFile,
+                             {{rec("a", NULL, "AC", "II", 0)}});
+            check_all_codecs(std::string(">a\nAC\n") + t, kWholeFile,
+                             {{rec("a", NULL, "AC", NULL, 0)}});
+            check_all_codecs(std::string(">a\nAC\n") + t + "\n", kWholeFile,
+                             {{rec("a", NULL, "AC", NULL, 0), rec("", NULL, "", NULL, 1)}});
+            check_all_codecs(t, kWholeFile, {});
+        }
+    }
     SUBCASE("a long record") {
         std::string seq, qual;
         for (int i = 0; i < 300000; ++i) {
@@ -449,6 +466,40 @@ TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
             CHECK(warning_lines(err.text(), "[W::bseq_read_fast]" + warning) > 0);
             CHECK(got == show(want));
         }
+    }
+
+    // A file of the pair that ends in a lone '@' or '>' (its last byte) has
+    // no extra record, so the files stay the same length: both readers give
+    // every pair and print nothing on stderr (no "fewer sequences" warning).
+    // The check is on the whole of stderr, not warning_lines, which also
+    // returns 0 for empty text.
+    const char *const tails[] = {"@", ">"};
+    for (const char *t : tails) {
+        dir.write("r1_tail.fq", "@p1/1 x\nAAAA\n+\nIIII\n@p2/1\nCCCC\n+\nJJJJ\n@p3/1\nGG\n+\nKK\n" + std::string(t));
+        dir.write("r2_tail.fq", "@p1/2 y\nTTTT\n+\n5555\n@p2/2\nGGGG\n+\n6666\n@p3/2\nTT\n+\n77\n" + std::string(t));
+        const char *const files[][2] = {{"r1.fq", "r2_tail.fq"}, {"r1_tail.fq", "r2.fq"}};
+        for (const auto &f : files) {
+            CAPTURE(std::string(t));
+            CAPTURE(std::string(f[0]));
+            CAPTURE(std::string(f[1]));
+            {
+                bwa_tests::StderrCapture err;
+                const std::string got = show(read_legacy(dir.file(f[0]), dir.file(f[1]), kWholeFile));
+                CHECK(err.text() == "");
+                CHECK(got == show(pairs));
+            }
+            {
+                bwa_tests::StderrCapture err;
+                const std::string got = show(read_fast(dir.file(f[0]), dir.file(f[1]), kWholeFile, 1));
+                CHECK(err.text() == "");
+                CHECK(got == show(pairs));
+            }
+        }
+        // -p: the pairs interleaved in one file, then the lone header char.
+        dir.write("inter_tail.fq", "@p1/1 x\nAAAA\n+\nIIII\n@p1/2 y\nTTTT\n+\n5555\n"
+                                   "@p2/1\nCCCC\n+\nJJJJ\n@p2/2\nGGGG\n+\n6666\n"
+                                   "@p3/1\nGG\n+\nKK\n@p3/2\nTT\n+\n77\n" + std::string(t));
+        check_readers(dir.file("inter_tail.fq"), kWholeFile, pairs);
     }
 }
 
