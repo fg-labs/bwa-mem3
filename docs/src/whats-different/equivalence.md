@@ -238,7 +238,11 @@ Caveats:
   offending flags. `--smem-dedup`, `--adaptive-band`, `--max-extend-chains`, `--min-ext-len`,
   `--extend-tie-frac`, `--rescue-kmer`, `--max-rescue-window`, `--supp-rep-hard-cap`, `--seed-order`,
   `--chunk-cap`, `--tie-break name` and `--alt-project` can each change alignments or MAPQ in a way no upstream can
-  express, so they cannot coexist with a byte-identity target. **`--compat-allow-divergent`** downgrades this (and the
+  express, so they cannot coexist with a byte-identity target. So can an `--insert-size-file` in which FF, RF or RR
+  is estimated: the targets' `-I` sets the FR distribution alone, so they cannot be given the others. So can one
+  whose FR standard deviation is 0: the targets divide by it (the `-I mean,0` case below), where `mem_pair` counts
+  every in-bounds insert at the mean. A file with only FR estimated, with a positive standard deviation, is that
+  `-I` with the same four values and is allowed, like `-I`. **`--compat-allow-divergent`** downgrades this (and the
   `--proper-pair-from-emitted` case above) to a warning for a user who knowingly wants the target's
   output conventions with a bwa-mem3 lever engaged; byte-identity is then no longer guaranteed. It does
   not relax `--fast` or `--meth`, which are category errors rather than divergences.

@@ -411,7 +411,7 @@ byte-identical by construction. In paired-end input with `-` reads, another pair
 batch can still change indirectly, because a `-` pair whose alignment moves can shift the
 insert-size estimate (`mem_pestat`) that pairing, mate rescue and MAPQ use for the whole
 batch, and that an auto `--extend-mate-concordant` window carries into the next batch's chain
-cap (not with `-I`, which fixes the estimate). This
+cap (not with `-I` or `--insert-size-file`, which fix the estimate). This
 holds under both `--compat` targets too: bwa and bwa-mem2 score a `-` by the out-of-row
 matrix read above (and bwa-mem2's x86 8-bit mate rescue as query padding), and both print a NUL
 byte in SEQ for it, so no record with a `-` was byte-identical to either upstream before this

@@ -1,16 +1,16 @@
 # CLI Reference Overview
 
-bwa-mem3 exposes six subcommands: `index`, `mem`, `shm`, `re-sa`, `tsa16`, and
-`version`. Run `bwa-mem3 <subcommand> --help` to see the full option list for any
-command.
+bwa-mem3 exposes seven subcommands: `index`, `mem`, `shm`, `re-sa`, `tsa16`,
+`pestat`, and `version`. Run `bwa-mem3 <subcommand> --help` to see the full
+option list for any command.
 
 `bwa-mem3 mem` is **command-line compatible with `bwa mem` and `bwa-mem2 mem`**
 — every existing flag is accepted, so an existing invocation runs unchanged. The
 fork-added flags are `--bam[=N]`, `--meth` (with `--meth-scoring`,
 `--set-as-failed`, `--chimera-qc`), `--supp-rep-hard-cap`, `--min-ext-len`,
-`--proper-pair-from-emitted`, `--tie-break`, `--alt-project`, and
-`--legacy-reader`; all are off or output-neutral by default. See
-[Coming from bwa or bwa-mem2](../getting-started/migrating.md).
+`--proper-pair-from-emitted`, `--tie-break`, `--alt-project`,
+`--insert-size-file`, and `--legacy-reader`; all are off or output-neutral by
+default. See [Coming from bwa or bwa-mem2](../getting-started/migrating.md).
 
 ## How this section is structured
 
@@ -51,6 +51,11 @@ rebuilding from the FASTA. It is the on-disk counterpart of `shm -u`.
 **[tsa16](tsa16.md)** builds `<idxbase>.tsa16`, the text-sampled suffix array that
 `mem --low-memory` reads in place of the index's row samples, from an existing
 index (`index --low-memory` writes it at build time).
+
+**[pestat](pestat.md)** estimates the paired-end insert-size distribution once,
+from a read-name-hash sample of the whole input, and writes it for
+`mem --insert-size-file`, so the distribution `mem` pairs against no longer
+depends on `-K`, `-t` or input order.
 
 **[version](version.md)** prints the bwa-mem3 release version and, when
 mimalloc is compiled in, the mimalloc version.
