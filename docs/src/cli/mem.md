@@ -2224,6 +2224,11 @@ regime sweep and rationale, see
 Read input with the legacy `gzFile`/`kseq` reader instead of the default
 content-detecting fast reader. An escape hatch for A/B baselining or working
 around an input the fast reader mishandles; not needed in normal use.
+On well-formed input both readers give the same records. Both reject one input
+that plain kseq accepts: an `@` record cut before its `+` line, once the file has
+given a record with a `+` line, is an error rather than a read with no quality
+(see
+[What's different → Malformed reads input](../whats-different/equivalence.md#malformed-reads-input)).
 
 ## Notes / Gotchas
 

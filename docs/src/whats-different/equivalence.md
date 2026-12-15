@@ -580,6 +580,20 @@ non-degenerate input:
   the rescue now never turns an empty score-0 hit into a region, which cannot
   change output at any `-k` of 1 or more.
 
+## Malformed reads input (fail-fast, not silent) {#malformed-reads-input}
+
+bwa and bwa-mem2 read FASTQ through kseq, and both of these damaged inputs pass through them without an error. When bwa-mem3 `mem` reads such a record, under either of its readers (the default one or `--legacy-reader`), it exits 1 with
+
+- `malformed FASTQ record or read/decode error in the 1st input (record N)`, or `in the 2nd input (record N)` for the second file of a pair;
+- with the default reader, `malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended`, with no record number, when the bad record is in the second file and is read after the first file has ended (`--legacy-reader` reports that case as `in the 2nd input (record 0)`).
+
+N is the number of records already read in the current read call (counting both files' records, for a pair; a batch can be read in several calls), so it is neither the bad record's line or record position in the file nor, for the 2nd input, its own index. On input with no such record, `--legacy-reader` returns kseq's own records, by construction (it reads through kseq), and `test/fr_fastq_diff_test.c` checks on its corpus and fuzz inputs that the default reader returns the same ones.
+
+The check covers the records `mem` reads, not every byte of both files. When one file of a pair ends before the other, `mem` warns that it `has fewer sequences`, stops soon after without reading the rest of the longer file, and exits 0, so damage further on in the longer file is not reported. An exit status of 0 with that warning does not show that both files are whole.
+
+- **A FASTQ record cut inside its quality** ([#459](https://github.com/fg-labs/bwa-mem3/pull/459)). kseq returns an error for a `+` line with nothing after it and for a quality string whose length differs from the sequence's, but bwa and bwa-mem2 read every kseq error as the end of the input: they stop there and exit 0 with the records before it.
+- **A FASTQ cut before a record's `+` line** ([#874](https://github.com/fg-labs/bwa-mem3/issues/874), first proposed in [#905](https://github.com/fg-labs/bwa-mem3/pull/905), fixed in [#975](https://github.com/fg-labs/bwa-mem3/pull/975)). When a plain-text FASTQ ends inside a record's header or sequence line, kseq returns that record as a sequence with no quality, and bwa and bwa-mem2 align it with QUAL `*` and exit 0. bwa-mem3 applies one rule on top of kseq: once a file has given a record with a `+` line, an `@` record that reaches the end of the input before its own `+` line (cut inside its sequence, at the end of a sequence line, after its header line, inside its header, or right after the `@`) is malformed. Before any record with a `+` line, kseq's reading stands, so a file of `@`-headed records with no `+` lines (FASTA content under FASTQ headers) is read as before; the cost is that a FASTQ whose only record is cut is still accepted, since it cannot be told apart from such a file. An `@` record without a `+` line that the next header ends, not the end of the input, is also read as before, and so is a `>` record. A file cut exactly between two records cannot be detected by any reader. The rule applies to each file of a pair on its own, including the one record of the second file that is read after the first file has ended, and to `-p`, for plain, gzip and BGZF input. `index` reads its reference without this rule.
+
 ## What is preserved
 
 The figures in this section were measured **before** the 0.7.1 parity restoration and so
