@@ -206,12 +206,14 @@ about 40–80 µs (1–2%) slower on every tier.
 `USE_MIMALLOC=0` is a supported best-effort opt-out and is CI-gated on Linux
 x86. `bwa-mem3 version` prints the mimalloc version string when it is active.
 
-`bwa-mem3 mem` also sets mimalloc's purge delay to -1 (never return freed pages
-to the OS) unless `MIMALLOC_PURGE_DELAY` is set, so the per-batch buffers it
-frees and reallocates are not faulted back in on every batch. Alignment output
-is byte-identical; the cost is +0.3–0.5 GB peak RSS on human short-read
-paired-end WGS, for about −0.5 % wall (Graviton4, neon tier). Other modes and
-x86 hosts have not been measured. See
+`bwa-mem3 mem` and `bwa-mem3 aln` also set mimalloc's purge delay to -1 (never
+return freed pages to the OS) unless `MIMALLOC_PURGE_DELAY` is set, so per-batch
+buffers stay resident for reuse rather than being faulted back in. This only
+changes when freed pages return to the OS, not the alignment computation. On
+paired-end human WGS (HG00096, hg38, clang-19), `mem` gains about −0.5 % wall
+for +0.3–0.5 GB peak RSS (Graviton4, neon), and `aln` avoids most of a
+1.7–3.8 % CPU increase that timed purging caused under mimalloc 3.4.5
+(Sapphire Rapids AVX-512BW and AVX2, Graviton4 neon). Hosts, tiers and caveats are in
 [Memory allocator → Page purging](../user-guide/allocator.md#page-purging-mimalloc_purge_delay).
 
 ## `--supp-rep-hard-cap` supplementary MAPQ rescoring (PR #56)
@@ -1012,7 +1014,7 @@ Alignment output is unchanged. Details: [`mem` → Read inputs](../cli/mem.md#re
 |------|-------------|-------------------|--------|
 | `--meth` bisulfite alignment mode | [#13](https://github.com/fg-labs/bwa-mem3/pull/13) | — | fork-only |
 | Vendored mimalloc allocator | [#19](https://github.com/fg-labs/bwa-mem3/pull/19) | — | fork-only |
-| mimalloc purge delay off for `mem` | [#523](https://github.com/fg-labs/bwa-mem3/pull/523) | — | fork-only (on by default; `MIMALLOC_PURGE_DELAY` overrides; SAM byte-identical on a 5M-read-pair WGS slice, Graviton4, neon tier, and in the phix-derived CI regression, x86-64 Linux, avx2 build) |
+| mimalloc purge delay off for `mem` and `aln` | [#523](https://github.com/fg-labs/bwa-mem3/pull/523) (`mem`), [#964](https://github.com/fg-labs/bwa-mem3/pull/964) (`aln`) | — | fork-only (on by default; `MIMALLOC_PURGE_DELAY` overrides; `mem` SAM byte-identical on a 5M-read-pair WGS slice, Graviton4, neon tier; `aln` SAM byte-identical on paired-end reads from that slice across AVX-512BW, AVX2 and neon; both checked in the phix-derived CI regression, x86-64 Linux, avx2 build) |
 | `--supp-rep-hard-cap` MAPQ rescoring | [#56](https://github.com/fg-labs/bwa-mem3/pull/56) | [bwa-mem2#260](https://github.com/bwa-mem2/bwa-mem2/issues/260) | fork-only (upstream issue open) |
 | `--proper-pair-from-emitted` `FLAG` `0x2` source | [#363](https://github.com/fg-labs/bwa-mem3/pull/363) | — | fork-only (opt-in, off by default; default matches both upstreams) |
 | `--md` MD tag form | [#754](https://github.com/fg-labs/bwa-mem3/pull/754) | — | fork-only (opt-in; the default `full` is unchanged output) |

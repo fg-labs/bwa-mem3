@@ -118,17 +118,23 @@ static void build_pg_line(kstring_t *pg, int argc, char *argv[])
 }
 
 #ifdef USE_MIMALLOC
-// Turn off mimalloc's page purging for `mem`, unless the user chose a purge
+// Turn off mimalloc's page purging for the aligners, unless the user chose a purge
 // delay themselves.
 //
 // mimalloc v3 returns freed pages to the OS (decommit / MADV_DONTNEED) once
-// they have sat unused for `purge_delay` ms (1000 by default). `mem` frees and
-// reallocates the same large per-batch buffers every batch, so on a
-// multi-second batch cadence those pages are purged and then faulted straight
-// back in: seconds of system time on a human WGS run, for memory the very
-// next batch needs again. Never purging keeps them committed. Output is
-// unaffected (the allocator does not change what is computed); the trade is a
-// few hundred MB more peak RSS on human WGS for about 0.5% less wall time.
+// they have sat unused for `purge_delay` ms (1000 by default). Both aligners
+// free and reallocate large per-batch buffers, so on a multi-second batch
+// cadence those pages are purged and then faulted straight back in: seconds of
+// system time on a human WGS run, for memory the very next batch needs again.
+// Never purging keeps them committed. Output is unaffected (the allocator does
+// not change what is computed); the trade is resident memory:
+//   - `mem`: a few hundred MB more peak RSS on human WGS for about 0.5% less
+//     wall time (Graviton4, neon).
+//   - `aln`: on paired-end human WGS after the move to mimalloc 3.4.5, timed
+//     purging left it 1.7-3.8% above its earlier CPU (about 4.5M page faults
+//     against 0.23M without it) across AVX-512BW, AVX2 and NEON; never purging
+//     cuts that to 0.7% or less, and gives back part of the 1-6% lower peak RSS
+//     that mimalloc 3.4.5 brought.
 //
 // mi_option_set_default only replaces the value when the option was NOT set
 // from the environment: mimalloc parses MIMALLOC_PURGE_DELAY (and its legacy
@@ -146,10 +152,10 @@ static void build_pg_line(kstring_t *pg, int argc, char *argv[])
 // value is still our -1 and the variable does not itself spell -1. Warn then.
 // The [M::main] line always reports the effective value.
 //
-// Scoped to `mem`, the one workload measured. `index` allocates and frees
+// Scoped to `mem` and `aln`, where the per-batch reuse was measured. `index` allocates and frees
 // very large, differently-sized arrays across its build phases, where keeping
 // every freed page committed could raise the peak rather than just holding it.
-static void mem_set_mimalloc_defaults(int mimalloc_active)
+static void set_mimalloc_purge_default(int mimalloc_active)
 {
     if (!mimalloc_active) {
         // A libmimalloc that exports only the mi_* API: malloc/free still go to
@@ -332,7 +338,7 @@ int main(int argc, char* argv[])
 #ifdef USE_MIMALLOC
         // Before main_mem, so the index load and every batch run under it.
         const int mimalloc_active = mimalloc_overrides_malloc();
-        mem_set_mimalloc_defaults(mimalloc_active);
+        set_mimalloc_purge_default(mimalloc_active);
         if (mimalloc_active) {   // the batch purge's hooks (fastmap.cpp); left NULL otherwise
             bwa3_mi_batch_purge_arm = mem_mi_batch_purge_arm;
             bwa3_mi_batch_purge_collect = mem_mi_batch_purge_collect;
@@ -357,6 +363,9 @@ int main(int argc, char* argv[])
         // setup. main_aln, like main_mem, is BASELINE_ARCH code: this keeps the help path short,
         // it does not make it safe on a host below the floor.
         if (wants_help) return main_aln(argc-1, argv+1);
+#ifdef USE_MIMALLOC
+        set_mimalloc_purge_default(mimalloc_overrides_malloc());
+#endif
         extern char *bwa_pg;
         kstring_t pg = {0,0,0};
         build_pg_line(&pg, argc, argv);
