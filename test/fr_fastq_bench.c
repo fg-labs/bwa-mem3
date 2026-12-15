@@ -27,9 +27,9 @@
  */
 #include "fast_reader.h"
 #include "fr_fastq.h"
+#include "bseq_pairing.h"   /* bseq_trim_readno_len: the readers' trim, header-only */
 #include "kseq.h"
 
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -70,11 +70,6 @@ static char *dup_field(const char *s, size_t l)
     memcpy(d, s, l); d[l] = '\0';
     return d;
 }
-static size_t trim_readno_len(const char *name, size_t l)
-{
-    if (l > 2 && name[l - 2] == '/' && isdigit((unsigned char)name[l - 1])) return l - 2;
-    return l;
-}
 
 /* Consume one batch's worth of allocations exactly as the pipeline would: name,
  * comment, seq, qual malloc'd then freed. Returns reads + bases via *nb. */
@@ -90,7 +85,7 @@ static long run_kseq(const char *path, long *bases)
     long n = 0, bp = 0;
     long st;
     while ((st = (long)kseq_read(ks)) >= 0) {
-        size_t nl = trim_readno_len(ks->name.s, ks->name.l);
+        size_t nl = bseq_trim_readno_len(ks->name.s, ks->name.l);
         char *name = dup_field(ks->name.s, nl);
         char *comment = ks->comment.l ? dup_field(ks->comment.s, ks->comment.l) : NULL;
         char *seq = dup_field(ks->seq.s, ks->seq.l);
@@ -158,7 +153,7 @@ static long run_frfastq(const char *path, long *bases, int level, int *workers)
             exit(2);
         }
         if (st != 1) break;
-        size_t nl = trim_readno_len(r.name, r.name_l);
+        size_t nl = bseq_trim_readno_len(r.name, r.name_l);
         if (level == 2) {
             char *name = dup_field(r.name, nl);
             char *comment = r.comment_l ? dup_field(r.comment, r.comment_l) : NULL;
