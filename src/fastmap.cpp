@@ -34,6 +34,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <string.h>
 #include <strings.h> /* strcasecmp(): POSIX declares it here, not in string.h */
 #include <sstream>
+#include <vector>
 #include <getopt.h>
 #include <cmath>      /* std::isfinite: reject non-finite -I insert-size values */
 #include <sys/stat.h> /* stat(): the pre-load input existence check */
@@ -122,6 +123,7 @@ static inline void mem_batch_purge(void)
 #include "rescue_band.h"
 #include "simd_dispatch.h" /* bwa3_kswv_set_ref_len: the AVX2 kswv two-row default */
 #include "alt_lift.h"   /* --alt-project */
+#include "pestat.h"     /* --insert-size-file */
 
 /* --cohort-slices / BWA_MEM3_COHORT_SLICES. Named here rather than repeated at
  * each site because the value is needed in four places -- the ramp's shift
@@ -3017,7 +3019,8 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                  To stay byte-identical, --compat refuses bwa-mem3-only levers that\n");
     fprintf(stderr, "                  change alignments/MAPQ (--smem-dedup, --adaptive-band, --max-extend-chains,\n");
     fprintf(stderr, "                  --min-ext-len, --rescue-kmer, --max-rescue-window, --seed-order,\n");
-    fprintf(stderr, "                  --tie-break name, --alt-project), --md none\n");
+    fprintf(stderr, "                  --tie-break name, --alt-project, an --insert-size-file with FF, RF\n");
+    fprintf(stderr, "                  or RR estimated or FR std 0), --md none\n");
     fprintf(stderr, "                  (the targets always write MD), and -u under bwa-mem2 (no XB:Z before\n");
     fprintf(stderr, "                  bwa 0.7.18); --fast and --meth are always refused.\n");
     fprintf(stderr, "                  Override the forceable ones with --compat-allow-divergent.\n");
@@ -3105,6 +3108,16 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                 positive), max (4 sigma from the mean if absent) and min of the insert size distribution.\n");
     fprintf(stderr, "                 Sets the FR distribution only and skips inference, so FF/RF/RR get none:\n");
     fprintf(stderr, "                 no proper-pair flag or mate rescue there. As in bwa/bwa-mem2. [inferred]\n");
+    fprintf(stderr, "   --insert-size-file FILE\n");
+    fprintf(stderr, "                 use the insert-size distribution `bwa-mem3 pestat` wrote to FILE (all four\n");
+    fprintf(stderr, "                 orientations) for every batch, instead of estimating it per batch, so the\n");
+    fprintf(stderr, "                 distribution, proper-pair bounds and rescue windows do not depend on -K,\n");
+    fprintf(stderr, "                 -t or input order (equal-score ties still follow input order unless\n");
+    fprintf(stderr, "                 --tie-break name). Under --meth, give a file from `pestat --meth`.\n");
+    fprintf(stderr, "                 --compat takes a file with only FR estimated, std above 0 (as -I), and\n");
+    fprintf(stderr, "                 refuses one with FF, RF or RR estimated or FR std 0 (override with\n");
+    fprintf(stderr, "                 --compat-allow-divergent). Given twice, the last file is used (with a\n");
+    fprintf(stderr, "                 warning); unused for single-end input (a warning). Not with -I [inferred]\n");
     fprintf(stderr, "Methylation (--meth) options:\n");
     meth_opts_usage_shared(stderr);
     meth_opts_usage_mapq(stderr);
@@ -3631,6 +3644,14 @@ int main_mem(int argc, char *argv[])
     gzFile        fp = 0, fp2 = 0;
     void         *ko = 0, *ko2 = 0;
     mem_pestat_t  pes[4];
+    /* -I and --insert-size-file both set pes; which ones were given, so that
+     * passing both is refused whatever their order. */
+    bool          insert_size_I_given = false;
+    const char   *insert_size_file = NULL;
+    const char   *insert_size_file_mode = "";   /* its `mode` value (the file requires one) */
+    /* Every --insert-size-file read, not only the one used, so the -o check
+     * below protects each. */
+    std::vector<const char *> insert_size_files_read;
     ktp_aux_t     aux;
     bool          is_o       = 0;
     const char   *out_path   = NULL;   /* -o/-f path; opened lazily so --bam can claim it */
@@ -3704,6 +3725,7 @@ int main_mem(int argc, char *argv[])
         OPT_DEDUP,
         OPT_DEDUP_READS,
         OPT_KS_DEDUP,
+        OPT_INSERT_SIZE_FILE,
         OPT_HELP,
     };
     static struct option long_opts[] = {
@@ -3751,6 +3773,7 @@ int main_mem(int argc, char *argv[])
         {"compat-allow-divergent",   no_argument,       0, OPT_COMPAT_ALLOW_DIVERGENT},
         {"legacy-reader",            no_argument,       0, OPT_LEGACY_READER},
         {"hic",                      no_argument,       0, OPT_HIC},
+        {"insert-size-file",         required_argument, 0, OPT_INSERT_SIZE_FILE},
 #ifdef STAGE_PROF
         {"profile",                  required_argument, 0, OPT_PROFILE},
 #endif
@@ -4514,8 +4537,29 @@ int main_mem(int argc, char *argv[])
             if (out_opened) fclose(aux.fp);
             return 0;
         }
+        else if (c == OPT_INSERT_SIZE_FILE) {
+            /* The distribution `bwa-mem3 pestat` wrote, all four orientations, used
+             * for every batch in place of the per-batch estimate. Read and checked
+             * here, before the index load. */
+            char err[512];
+            /* Given again, the last one wins, as a repeated -I does; say so,
+             * since a file names a whole distribution. */
+            if (insert_size_file != NULL)
+                fprintf(stderr, "[W::%s] --insert-size-file given more than once; using the last, "
+                                "%s, not %s\n", __func__, optarg, insert_size_file);
+            if (pestat_read_file(optarg, pes, &insert_size_file_mode, err, sizeof(err)) != 0) {
+                fprintf(stderr, "ERROR: --insert-size-file: %s\n", err);
+                free(opt);
+                if (out_opened) fclose(aux.fp);
+                return 1;
+            }
+            aux.pes0 = pes;
+            insert_size_file = optarg;
+            insert_size_files_read.push_back(optarg);
+        }
         else if (c == 'I')
         {
+            insert_size_I_given = true;
             aux.pes0 = pes;
             pes[1].failed = 0;
             pes[1].avg = strtod(optarg, &p);
@@ -4609,6 +4653,25 @@ int main_mem(int argc, char *argv[])
                 fclose(aux.fp);
             return 1;
         }
+    }
+
+    if (insert_size_file != NULL && insert_size_I_given) {
+        fprintf(stderr, "ERROR: -I and --insert-size-file both set the insert-size distribution; "
+                        "give one of them\n");
+        free(opt);
+        if (out_opened) fclose(aux.fp);
+        return 1;
+    }
+    if (insert_size_file != NULL && bwa_verbose >= 3) {
+        fprintf(stderr, "[M::%s] insert-size distribution from %s:", __func__, insert_size_file);
+        for (i = 0; i < 4; ++i) {
+            if (pes[i].failed)
+                fprintf(stderr, " %s none;", pestat_orientation_name(i));
+            else
+                fprintf(stderr, " %s mean %.2f std %.2f proper %d-%d;", pestat_orientation_name(i),
+                        pes[i].avg, pes[i].std, pes[i].low, pes[i].high);
+        }
+        fputc('\n', stderr);
     }
 
     /* Check output file name */
@@ -4987,6 +5050,17 @@ int main_mem(int argc, char *argv[])
             { opt->proper_pair_from_emitted != 0,     "--proper-pair-from-emitted" },
             { opt->tie_break_mode == MEM_TIE_BREAK_NAME, "--tie-break name" },
             { alt_project != 0,                       "--alt-project" },
+            /* By value, like the rows above: a file with only FR estimated, with
+             * a positive std, is -I with the same four numbers, which both
+             * targets take. FF, RF or RR estimated is a distribution their -I
+             * cannot set (it sets FR alone and marks the rest failed), so their
+             * output cannot match. Nor can FR std 0 (one fragment length): the
+             * targets divide by it (a NaN or infinite pair score) where mem_pair
+             * counts every in-bounds insert at the mean, and -I refuses it. */
+            { insert_size_file != NULL && (!pes[0].failed || !pes[2].failed || !pes[3].failed),
+              "--insert-size-file (FF/RF/RR estimated)" },
+            { insert_size_file != NULL && !pes[1].failed && !(pes[1].std > 0.),
+              "--insert-size-file (FR std 0)" },
             /* Output, not alignment: both targets always write MD. --md short
              * needs no row: without --meth (which --compat refuses) it is full. */
             { opt->md_mode == MEM_MD_NONE,            "--md none" },
@@ -5188,6 +5262,36 @@ int main_mem(int argc, char *argv[])
     }
     if (opt->meth_mode) aux.copy_comment = 1;   /* -C, so FASTQ comment tags pass through */
 
+    /* The file's `mode` line says how pestat aligned the sample; compare it with
+     * this run's, now that the --meth scoring mode is resolved. An estimate from
+     * standard alignment does not describe a --meth run (bisulfite reads mostly
+     * fail to align without the conversion), nor the reverse, so that mismatch
+     * is refused. Under --meth the mode names the chemistry and the scoring mode
+     * (--meth-scoring, or the chemistry's default), which decide how conversions
+     * score; the file still describes the library when either differs, so that
+     * warns. Nothing else is recorded: pestat aligns with mem's defaults. */
+    if (insert_size_file != NULL) {
+        const char *run_mode = pestat_mode_name(opt);
+        if (pestat_mode_is_meth(insert_size_file_mode) != (opt->meth_mode != 0)) {
+            fprintf(stderr, "ERROR: --insert-size-file %s was estimated with mode %s, but this run "
+                            "is %s; run `bwa-mem3 pestat%s` to estimate it for this run\n",
+                    insert_size_file, insert_size_file_mode, opt->meth_mode ? "--meth" : "not --meth",
+                    opt->meth_mode ? " --meth" : "");
+            free(opt);
+            if (out_opened) fclose(aux.fp);
+            return 1;
+        }
+        if (strcmp(insert_size_file_mode, run_mode) != 0)
+            fprintf(stderr, "[W::%s] --insert-size-file %s was estimated with mode %s; this run is "
+                            "%s\n", __func__, insert_size_file, insert_size_file_mode, run_mode);
+        /* Single-end input has no pairs to place, so the file is read and checked
+         * but changes nothing; say so rather than accept it silently. */
+        if (optind + 3 != argc && !(opt->flag & MEM_F_PE))
+            fprintf(stderr, "[W::%s] --insert-size-file %s is not used: the input is single-end "
+                            "(give <in2.fq>, or -p for interleaved pairs)\n", __func__,
+                    insert_size_file);
+    }
+
     if (!alt_project) resolve_ref_prefix();
 
     if (opt->seed_emit_order != SEED_ORDER_OFF)
@@ -5297,10 +5401,11 @@ int main_mem(int argc, char *argv[])
      * FIFO or a tty for writing truncates nothing, so those are left alone.
      * Every positional is compared, including a second read file that -p
      * ignores; names kopen() does not open as local paths ("-", `<cmd`, URLs)
-     * are skipped. The index components and the -H file are not checked.
-     * `-o -` is stdout in every output format and leaves is_o unset at parse
-     * time, so it is never checked as a file named "-". Like the check above
-     * this runs before the index load and opens nothing. */
+     * are skipped. Every --insert-size-file given is checked too. The index
+     * components and the -H file are not checked. `-o -` is stdout in every
+     * output format and leaves is_o unset at parse time, so it is never checked
+     * as a file named "-". Like the check above this runs before the index load
+     * and opens nothing. */
     if (is_o) {
         struct stat out_st;
         if (stat(out_path, &out_st) == 0 && S_ISREG(out_st.st_mode)) {
@@ -5314,6 +5419,20 @@ int main_mem(int argc, char *argv[])
                                     "the %s '%s'; refusing to overwrite it. Choose another "
                                     "output path.\n",
                             out_path, k == optind ? "reference" : "input", fn);
+                    free(opt);
+                    if (out_opened) fclose(aux.fp);
+                    return 1;
+                }
+            }
+            /* Each --insert-size-file was read during option parsing, the ones
+             * a later one overrode too; a later run would find it truncated. */
+            for (const char *isf : insert_size_files_read) {
+                struct stat st;
+                if (stat(isf, &st) == 0 && st.st_dev == out_st.st_dev &&
+                    st.st_ino == out_st.st_ino) {
+                    fprintf(stderr, "ERROR: the output file '%s' (-o/-f) is the same file as the "
+                                    "--insert-size-file '%s'; refusing to overwrite it. Choose "
+                                    "another output path.\n", out_path, isf);
                     free(opt);
                     if (out_opened) fclose(aux.fp);
                     return 1;

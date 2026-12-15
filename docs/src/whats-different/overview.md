@@ -115,6 +115,19 @@ The exhaustive per-PR record is git history and the [GitHub PR list](https://git
   `--compat` (overridable via `--compat-allow-divergent`). See
   [CLI → mem `--alt-project`](../cli/mem.md#--alt-project-mode--let-alt-haplotypes-decide-placement).
 
+- **`bwa-mem3 pestat` and `mem --insert-size-file FILE`** (opt-in, default off):
+  `pestat` estimates the paired-end insert-size distribution once, from a
+  read-name-hash sample of the whole input, and `--insert-size-file` makes every
+  batch use it instead of its own per-batch estimate, so the distribution, and the
+  proper-pair bounds and mate-rescue windows it sets, do not depend on `-K`, `-t`
+  or input order. Equal-score pairings still follow input position unless
+  `--tie-break name` is also given. A file with
+  only FR estimated (positive std) is allowed with `--compat`, and is `-I` for
+  values `-I` accepts (every file `pestat` writes); one with
+  FF, RF or RR estimated, or FR std 0, is a hard error there (overridable via
+  `--compat-allow-divergent`). See [CLI → pestat](../cli/pestat.md) and
+  [CLI → mem `--insert-size-file`](../cli/mem.md#--insert-size-file-file--insert-size-distribution-from-pestat).
+
 ## Version stamping
 
 `PACKAGE_VERSION` (the value reported by `bwa-mem3 version` and written to

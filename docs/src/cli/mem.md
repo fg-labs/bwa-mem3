@@ -141,10 +141,11 @@ redirection (`>`) remains an alternative.
 `mem` exits 1 before loading the index, without writing anything, if `STR`
 is an existing regular file that is also the reference FASTA or a read file
 named on the command line (including a second read file that `-p` ignores),
-directly or through a symlink or hard link: a typo such as `-o $R1` would
-otherwise replace that file with the output. The index components and the
-`-H` file are not checked, nor is `-o -`, which names stdout in every output
-format.
+or an [`--insert-size-file`](#--insert-size-file-file--insert-size-distribution-from-pestat)
+(every one given, not only the last, which is the one used), directly or
+through a symlink or hard link: a typo such as `-o $R1` would otherwise replace
+that file with the output. The index components and the `-H` file are not
+checked, nor is `-o -`, which names stdout in every output format.
 
 #### `--bam[=N]` — emit BAM
 
@@ -319,8 +320,13 @@ Notes and caveats:
   [`--max-rescue-window`](#--max-rescue-window-int--skip-mate-rescue-over-long-windows-opt-in-not-byte-identical),
   `--supp-rep-hard-cap`, `--seed-order`, `--chunk-cap`,
   [`--proper-pair-from-emitted`](#--proper-pair-from-emitted--derive-flag-0x2-from-the-emitted-alignment),
-  [`--tie-break name`](#--tie-break-str--what-seeds-equal-score-tie-breaks)
-  and [`--alt-project`](#--alt-project-mode--let-alt-haplotypes-decide-placement).
+  [`--tie-break name`](#--tie-break-str--what-seeds-equal-score-tie-breaks),
+  [`--alt-project`](#--alt-project-mode--let-alt-haplotypes-decide-placement)
+  and an [`--insert-size-file`](#--insert-size-file-file--insert-size-distribution-from-pestat)
+  with FF, RF or RR estimated, or with FR standard deviation 0 (a file with only
+  FR estimated, with a positive standard deviation, is allowed, and for values
+  `-I` accepts, which include every file `pestat` writes, it is the upstreams'
+  `-I`).
   [`--md none`](#--md-str--which-md-tag-to-write) is refused the same way: it
   changes no alignment, but both upstreams always write `MD`.
   The error names the offending flags (`--compat and these levers are mutually
@@ -1122,6 +1128,84 @@ inference may be inaccurate.
 > The non-FR gap matters most where such an orientation is genuinely populated
 > (Hi-C, mate-pair). bwa and bwa-mem2 handle `-I` the same way; `--compat` does
 > not affect it.
+
+To fix the distribution for the whole run without these limits, estimate it once
+with [`pestat`](pestat.md) and pass it with `--insert-size-file` (below).
+
+#### `--insert-size-file FILE` — insert-size distribution from pestat
+
+Uses the insert-size distribution that [`bwa-mem3 pestat`](pestat.md) wrote to
+`FILE`, all four orientations (FF, FR, RF, RR), for every batch, in place of the
+per-batch estimate. By default `mem` estimates the distribution from each `-K`
+batch alone, so on an input ordered by position (or any input whose insert sizes
+change along the file) proper-pair flags, pairing, mate rescue and MAPQ can
+depend on `-K`, `-t` and input order. With the file the distribution does not:
+every batch is paired against the same one, with the same proper-pair bounds and
+mate-rescue windows. Where two placements or pairings score the same, the one
+emitted still follows the read's position in the input under the default
+[`--tie-break index`](#--tie-break-str--what-seeds-equal-score-tie-breaks); add
+`--tie-break name` so that each read's records do not depend on input order.
+The records still come out in input order, so reordering the reads reorders
+them, and the `@PG` command line names the files given. Off by
+default; without the option the output is unchanged (alignment records and
+stderr compared with a build from before the option, on generated 2x100
+libraries, standard and `--meth`, on macOS arm64, NEON: an Apple M1 Max).
+
+The file goes through the same path as `-I`: an orientation the file marks
+failed gets no proper pairs and no mate rescue, as under `-I`, and a file in
+which only FR is estimated, with a positive standard deviation, gives the same
+alignment records (the `@PG` command line aside) as `-I` with the four values
+`pestat` prints and the same other options. That holds by construction, since both set the same four FR numbers
+and mark the other orientations failed, so on every SIMD tier; the regression
+test checks it on a generated 12,000-pair 2x100 library at default settings and
+under `--compat=bwa-mem2`, and on 3,000 bisulfite pairs under `--meth` (CI:
+Linux x86-64, AVX2, on a GitHub-hosted Ubuntu 24.04 runner; also macOS arm64,
+NEON, on an Apple M1 Max). Unlike `-I`, FF, RF and RR keep their own distributions
+when the file has them estimated. The file is read and checked before the
+index loads; a malformed file, a format line other than
+`# bwa-mem3 pestat format 1`, a missing `mode` line, a missing or repeated
+orientation, a `low` or `high` that is not an integer, an `avg` or `std` that is
+not a finite number, a `failed` other than `0` or `1`, or, in an estimated
+orientation (`failed` 0), bounds that do not satisfy `1 <= low <= high` or a
+negative standard deviation is an error, as is giving `-I` too. A failed
+orientation needs the same integers and finite numbers but not those two range
+checks (`pestat` writes `0` for each value of an orientation with too few pairs
+to estimate, and the values it computed for one it marks failed because it has
+under 5% of the most common orientation's pairs). Given more than once, the
+last file is used, as the last `-I` is, with a warning naming both. With
+single-end input the file is read and checked but has nothing to pair, and
+`mem` warns that it is not used. A standard
+deviation of 0, which `pestat` writes for a library of one fragment length, is
+accepted (`-I` refuses it). Under `--meth`, give a file from `pestat --meth`:
+the file's `mode` line records how its sample was aligned, and `mem` refuses a
+file estimated without `--meth` for a `--meth` run and the reverse. Under
+`--meth` the line names the chemistry and the scoring mode `pestat` aligned
+with, and `mem` warns, and uses the file, when its own chemistry or
+`--meth-scoring` mode is not the file's. No other option is recorded:
+[`pestat`](pestat.md#output) aligns with `mem`'s defaults.
+
+Under [`--compat`](#--compattarget--byte-identical-output-for-another-aligner) a
+file in which only FR is estimated, with a positive standard deviation, is
+allowed, like `-I`: for the values `pestat` writes, and any other FR row whose
+mean and standard deviation `-I` accepts, it is `-I` with the same four values,
+an input both upstreams take, so the output is the target's output with that
+`-I`, with the same exceptions as any `--compat` run (the correctness fixes that
+apply under `--compat` too, such as how a [`-p`](#-p--smart-pairing) batch
+ends on input that mixes pairs and unpaired reads). An FR row `-I` would refuse
+(a mean and standard deviation whose mean ± 4 standard deviations leaves the
+integer range) has no `-I` equivalent. A file with FF, RF or RR
+estimated sets a distribution the upstreams' `-I` cannot (it sets FR alone), and
+a file with FR standard deviation 0 is one no `-I` can give (bwa-mem3's `-I`
+refuses it, and the upstreams divide by it, so their pair scores are not
+numbers, where `mem` counts every in-bounds insert at the mean). `--compat`
+refuses either with the other bwa-mem3-only levers, and
+`--compat-allow-divergent` downgrades that to a warning. To keep `--compat`'s
+output with FF, RF or RR estimated, pass the `-I` value `pestat` prints instead,
+or mark the FF, RF and RR rows failed. Both need FR estimated with a positive
+standard deviation: `pestat` prints no `-I` value when FR was not estimated (an
+RF-only library, say) or has standard deviation 0, and marking the other rows
+failed in a file without FR leaves every orientation failed, a file `mem`
+refuses. Such a library has no `--compat` equivalent.
 
 #### `-m INT` — mate rescue rounds
 
@@ -2167,11 +2251,15 @@ FASTQ) simply share a seed.
 Paired-end output also depends on the insert-size distribution, which bwa-mem3
 estimates per batch (as bwa and bwa-mem2 do), so for output independent of how
 the input is batched, fix the distribution with
-[`-I`](#-i-floatfloatintint--insert-size-distribution) as well. With `-I`, the auto
-mate window of `--fast` and `--extend-mate-concordant` uses `-I`'s bound from the
-first batch on, whether or not that batch is read in slices. Without `-I`, that
-window uses a fallback until the first successful insert-size estimate, so it depends
-on how the input is batched. Single-end output needs nothing else.
+[`-I`](#-i-floatfloatintint--insert-size-distribution) or
+[`--insert-size-file`](#--insert-size-file-file--insert-size-distribution-from-pestat)
+as well. With either, the auto mate window of `--fast` and
+`--extend-mate-concordant` uses its FR bound from the first batch on, whether or
+not that batch is read in slices; with a file in which FR is not estimated (an
+RF-only library, say) there is no FR bound, and the window uses its fallback for
+every batch, which likewise does not depend on the batching. Without either, that
+window uses the fallback until the first successful insert-size estimate, so it
+depends on how the input is batched. Single-end output needs nothing else.
 
 `name` deviates from both upstreams, so it is a **hard error** with
 [`--compat`](#--compattarget--byte-identical-output-for-another-aligner)
