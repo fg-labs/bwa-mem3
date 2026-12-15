@@ -55,6 +55,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "meth_opts.h"
 #include "meth_xm.h"   /* meth_chem_t for --meth=emseq|taps|5base */
 #include "stage_prof.h"
+#include "strict_parse.h" /* parse_bounded_i64, parse_full_double */
 #include "seed_order.h"
 #include "kstring.h"   /* kstring_t/kputs: the --compat divergence-guard flag list */
 #include "mimalloc_env.h" /* bwa3_mi_batch_purge_arm / _collect: set by main.cpp in a mimalloc build */
@@ -146,53 +147,6 @@ static inline void mem_batch_purge(void)
  * them inside the ARM branch would leave them undeclared on x86. */
 static const double  cohort_ramp_ratio_default = 1.6;
 static const int64_t cohort_ramp_first_default = 16000000;
-
-/* Strict parsers shared by the batch-shaping options (--chunk-cap,
- * --cohort-slices, --cohort-ramp-ratio, --cohort-ramp-first) and by each one's
- * BWA_MEM3_* env override.
- *
- * Every one of those options had to reject what atoll()/atof() silently accept:
- * a typo parses as 0, and 0 means "off" or "use the default" for all of them,
- * so an unvalidated parse quietly disables the very thing the option was set to
- * configure -- and atoll("16M") is 16, a SIXTEEN-BYTE first slice rather than
- * 16 Mbases. That made every site carry the same errno/end-pointer/range
- * checks, which is how one site once shipped a bare atoll() while its siblings
- * were already hardened, and how the env spelling of --cohort-slices came to
- * hardcode its upper bound instead of naming COHORT_SLICES_MAX. One
- * implementation each removes both failure modes.
- *
- * Both return 0 on success and -1 on rejection, leaving *out untouched, so the
- * caller keeps its own choice of fatal (the CLI options) versus warn and carry
- * on (the environment variables, where the documented default still applies).
- * Both are parsed before the index load. */
-
-/* Reject unless `s` is a complete decimal integer within [min, max]. */
-static int parse_bounded_i64(const char *s, int64_t min, int64_t max, int64_t *out)
-{
-    char *end = NULL;
-    errno = 0;
-    const long long v = strtoll(s, &end, 10);
-    if (end == s || end == NULL || *end != '\0' || errno == ERANGE ||
-        (int64_t)v < min || (int64_t)v > max)
-        return -1;
-    *out = (int64_t)v;
-    return 0;
-}
-
-/* Reject unless `s` is a complete floating-point number. Range is deliberately
- * NOT checked: the ramp-ratio sites share a documented `<= 1` fallback that
- * reports and substitutes the default rather than failing, so only parseability
- * belongs here. */
-static int parse_full_double(const char *s, double *out)
-{
-    char *end = NULL;
-    errno = 0;
-    const double v = strtod(s, &end);
-    if (end == s || end == NULL || *end != '\0' || errno == ERANGE)
-        return -1;
-    *out = v;
-    return 0;
-}
 
 /* Round an insert-size double the way the -I option's (int) casts do, and
  * reject any value the cast cannot represent -- (int) of an out-of-range (or
@@ -1211,6 +1165,72 @@ static int mem_reads_2bit_enabled(void)
     return MEM_READS_2BIT_DEFAULT;
 }
 
+/* --meth: project one read in place for seeding, as bwameth's `c2t` does: C->T
+ * on R1 (`is_r2` 0), G->A on R2. Keeps the original bases in s->meth_orig_seq,
+ * carved from `orig_arena` (mem passes the batch's read arena, or the cohort's
+ * while a cohort is still being sliced), and sets s->meth_base_ot (R1=OT=1,
+ * R2=OB=0); a control byte in an ASCII read is first written as N. Shared by
+ * mem's read ingest and `pestat`, so both align the same projected reads. */
+void mem_meth_project_read(bseq1_t *s, int is_r2, read_arena_t *orig_arena)
+{
+    char from = is_r2 ? 'G' : 'C';
+    char from_lo = is_r2 ? 'g' : 'c';
+    char to   = is_r2 ? 'A' : 'T';
+    int l = s->l_seq;
+    if (s->seq_packed == BSEQ_SEQ_PACKED) {
+        /* A packed read (read_pack.h) holds only uppercase
+         * A/C/G/T, so the ASCII path below would change no
+         * control byte and touch no lowercase base: it would copy
+         * the bases to meth_orig_seq and replace `from` by `to`.
+         * Do exactly that on the packed form -- unpacking gives
+         * the same ASCII copy, and the projected read is still
+         * all A/C/G/T, so it stays packed and unpacks in step 1
+         * to the bytes the ASCII projection writes. */
+        xassert(orig_arena != NULL, "--meth: no read arena for meth_orig_seq");
+        s->meth_orig_seq = (char *)read_arena_alloc(orig_arena, (size_t)l + 1);
+        read_unpack_acgt((const uint8_t *)s->seq, (size_t)l, s->meth_orig_seq);
+        s->meth_base_ot = is_r2 ? 0 : 1;
+        read_pack_replace((uint8_t *)s->seq, (size_t)l, is_r2 ? 2u : 1u, is_r2 ? 0u : 3u);
+        return;
+    }
+    /* The fast FASTQ reader keeps a sequence line's full parsed
+     * length even when it holds a control byte (0, TAB, CR, ...).
+     * Everything below treats s->seq as l_seq ASCII bases, and such
+     * a byte would be scored as base code 0-3 by extension while
+     * SEQ printed N. Write each as N before any copy is taken, so
+     * seeding, extension, SEQ and meth_orig_seq all see one base. */
+    for (int j = 0; j < l; ++j)
+        if ((unsigned char)s->seq[j] < 0x20) s->seq[j] = 'N';
+    /* No carrier comment: XR:Z is derived from meth_base_ot (set
+     * below) and the original bases live in meth_orig_seq, so the
+     * read's FASTQ comment (copy_comment is forced on under --meth,
+     * so -C barcode/UMI tags pass through) is left as the reader
+     * produced it. */
+    /* Retain the ORIGINAL (unconverted) read bases as a first-class
+     * field BEFORE the in-place projection below overwrites s->seq.
+     * Same orientation/order as s->seq (original read order, ASCII);
+     * downstream consumers must RC it wherever they RC s->seq — see
+     * the bseq1_t.meth_orig_seq orientation contract in bwa.h.
+     * Copy exactly l_seq bytes rather than strdup: every consumer
+     * reads l_seq bytes of this copy, and l_seq, not a terminator,
+     * is the read's length (a strdup stopped at an embedded 0 byte
+     * before the normalization above existed). Carved from the
+     * cohort's read arena like s->seq (released with it by the
+     * write step), so it costs no malloc of its own. */
+    xassert(orig_arena != NULL, "--meth: no read arena for meth_orig_seq");
+    s->meth_orig_seq = (char *)read_arena_alloc(orig_arena, (size_t)l + 1);
+    memcpy(s->meth_orig_seq, s->seq, (size_t)l);
+    s->meth_orig_seq[l] = '\0';
+    /* --meth: read-number chemistry (R1=OT=1, R2=OB=0) for the
+     * seed-chemistry filter in meth_seed_to_orig. */
+    s->meth_base_ot = is_r2 ? 0 : 1;
+    /* Project in place. */
+    for (int j = 0; j < l; ++j) {
+        char c = s->seq[j];
+        if (c == from || c == from_lo) s->seq[j] = to;
+    }
+}
+
 /* The pipeline's read step (step 0): read the next slice, or the next whole
  * cohort, into a new item. With pr (the first-slice prefetch, on its thread,
  * with pr->diag installed), a held-back input error abandons the read (NULL)
@@ -1502,65 +1522,7 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
                     prev_is_r1 = bseq_pair_waits(prev_is_r1, ret->seqs, (int64_t)i + 1);
                     is_r2 = !prev_is_r1;
                 }
-                char from = is_r2 ? 'G' : 'C';
-                char from_lo = is_r2 ? 'g' : 'c';
-                char to   = is_r2 ? 'A' : 'T';
-                int l = s->l_seq;
-                if (s->seq_packed == BSEQ_SEQ_PACKED) {
-                    /* A packed read (read_pack.h) holds only uppercase
-                     * A/C/G/T, so the ASCII path below would change no
-                     * control byte and touch no lowercase base: it would copy
-                     * the bases to meth_orig_seq and replace `from` by `to`.
-                     * Do exactly that on the packed form -- unpacking gives
-                     * the same ASCII copy, and the projected read is still
-                     * all A/C/G/T, so it stays packed and unpacks in step 1
-                     * to the bytes the ASCII projection writes. */
-                    read_arena_t *orig_arena = ret->read_arena ? ret->read_arena : aux->cohort_arena;
-                    xassert(orig_arena != NULL, "--meth: no read arena for meth_orig_seq");
-                    s->meth_orig_seq = (char *)read_arena_alloc(orig_arena, (size_t)l + 1);
-                    read_unpack_acgt((const uint8_t *)s->seq, (size_t)l, s->meth_orig_seq);
-                    s->meth_base_ot = is_r2 ? 0 : 1;
-                    read_pack_replace((uint8_t *)s->seq, (size_t)l, is_r2 ? 2u : 1u, is_r2 ? 0u : 3u);
-                    continue;
-                }
-                /* The fast FASTQ reader keeps a sequence line's full parsed
-                 * length even when it holds a control byte (0, TAB, CR, ...).
-                 * Everything below treats s->seq as l_seq ASCII bases, and such
-                 * a byte would be scored as base code 0-3 by extension while
-                 * SEQ printed N. Write each as N before any copy is taken, so
-                 * seeding, extension, SEQ and meth_orig_seq all see one base. */
-                for (int j = 0; j < l; ++j)
-                    if ((unsigned char)s->seq[j] < 0x20) s->seq[j] = 'N';
-                /* No carrier comment: XR:Z is derived from meth_base_ot (set
-                 * below) and the original bases live in meth_orig_seq, so the
-                 * read's FASTQ comment (copy_comment is forced on under --meth,
-                 * so -C barcode/UMI tags pass through) is left as the reader
-                 * produced it. */
-                /* Retain the ORIGINAL (unconverted) read bases as a first-class
-                 * field BEFORE the in-place projection below overwrites s->seq.
-                 * Same orientation/order as s->seq (original read order, ASCII);
-                 * downstream consumers must RC it wherever they RC s->seq — see
-                 * the bseq1_t.meth_orig_seq orientation contract in bwa.h.
-                 * Copy exactly l_seq bytes rather than strdup: every consumer
-                 * reads l_seq bytes of this copy, and l_seq, not a terminator,
-                 * is the read's length (a strdup stopped at an embedded 0 byte
-                 * before the normalization above existed). Carved from the
-                 * cohort's read arena like s->seq (released with it by the
-                 * write step), so it costs no malloc of its own. While a cohort
-                 * is still being sliced the arena is held by aux, not ret. */
-                read_arena_t *orig_arena = ret->read_arena ? ret->read_arena : aux->cohort_arena;
-                xassert(orig_arena != NULL, "--meth: no read arena for meth_orig_seq");
-                s->meth_orig_seq = (char *)read_arena_alloc(orig_arena, (size_t)l + 1);
-                memcpy(s->meth_orig_seq, s->seq, (size_t)l);
-                s->meth_orig_seq[l] = '\0';
-                /* --meth: read-number chemistry (R1=OT=1, R2=OB=0) for the
-                 * seed-chemistry filter in meth_seed_to_orig. */
-                s->meth_base_ot = is_r2 ? 0 : 1;
-                /* Project in place. */
-                for (int j = 0; j < l; ++j) {
-                    char c = s->seq[j];
-                    if (c == from || c == from_lo) s->seq[j] = to;
-                }
+                mem_meth_project_read(s, is_r2, ret->read_arena ? ret->read_arena : aux->cohort_arena);
             }
         }
         /* -v 4 only, like cohort_reserve: lets a test tell that the reader
@@ -2776,6 +2738,131 @@ static int check_effective_scoring(const mem_opt_t *opt)
     return 0;
 }
 
+/* The tail of mem's option finishing, run once every option is parsed and the
+ * first effective-scoring check has passed: the --meth cross-option checks and
+ * defaults (and the scoring re-check they need), the scoring matrices and the
+ * certified-band envelope. `opt0` holds the options the user set (a default must
+ * not override them) and `meth_cli` the --meth family's. main_mem calls it, and
+ * `pestat` through mem_opt_finalize_defaults, so both align with options finished
+ * by the same code. `who` names the caller in the band-envelope note. Returns 0,
+ * or -1 after printing an ERROR: line. */
+static int mem_opt_finish_scoring(mem_opt_t *opt, const mem_opt_t *opt0, const meth_cli_t *meth_cli,
+                           const char *who)
+{
+    /* Meth-mode default tuning. bwameth.py runs bwa as
+     * `bwa mem -T 40 -B 2 -L 10 -CM`, adding `-U 100 -p` for paired-end. We adopt
+     * the soft-clip (-L 10), unpaired (-U 100), output-threshold (-T 40), -M and
+     * -C defaults for ALL THREE --meth-scoring modes; the ONLY mode-dependent knob
+     * is the mismatch penalty (the leniency gate):
+     *   COLLAPSED (bwameth drop-in): -B 2 — bwameth's lenient mismatch. Combined
+     *     with the two-cell matrix (C/T and G/A free both ways) this reproduces
+     *     bwameth's collapsed-space placement.
+     *   GENOMIC (variant-aware): keep bwa's default -B 4 — the full-hg38 variant
+     *     A/B with the asymmetric matrix showed b=4 places better and is better
+     *     MAPQ-calibrated than b=2 (placement 92.6 vs 92.5, discordant MAPQ
+     *     1.8 vs 2.1).
+     *   NEUTRAL (variant-aware, the --meth=taps|5base default): also keeps -B 4. It
+     *     differs from GENOMIC only in the freed cell's VALUE (0 vs +a), not in
+     *     the leniency gate, so the same b=4 argument applies unchanged.
+     * pen_unpaired is only consulted for paired-end rescue, so setting it
+     * unconditionally is a no-op for single-end. -A/-B always override and reach
+     * the matrices (mem_opt_fill_meth_mat below).
+     * NB: those constants are quoted at bwameth's match score (a == 1) and are
+     * scaled by opt->a inside mem_opt_apply_meth_defaults — see bwamem.h. Before
+     * that, they were applied flat and silently discarded -A. */
+    /* Cross-option checks and the chemistry defaults (TAPS -> neutral scoring,
+     * spec30 seed pruning); runs before the scored defaults below read the
+     * resolved scoring mode. */
+    meth_opts_finalize(opt, meth_cli);
+    if (opt->meth_mode) {
+        /* Scored defaults live in mem_opt_apply_meth_defaults so they scale with
+         * -A (bwameth's constants assume a==1) and can be unit-tested. */
+        mem_opt_apply_meth_defaults(opt, opt0);
+        /* The certified adaptive band is a non-meth optimization: --meth extension
+         * scores against the original 4-letter reference through per-strand
+         * asymmetric matrices, and its reads are short (no band win to reclaim), so
+         * keep the exact full-width ladder here rather than reason about the
+         * certificate under the meth matrices. (Also avoids the safety-envelope
+         * downgrade note firing on every --meth run.) */
+        opt->band_cert = 0;
+    }
+
+    /* The --meth defaults just applied scale -B (--meth-scoring collapsed: 2 * -A, so -A 65
+     * gives 130) and -U by -A as well, so check the effective scoring again
+     * now that every score-derived default is final. */
+    if (opt->meth_mode && check_effective_scoring(opt) != 0) return -1;
+
+    /* Under --meth, NM is derived from the scoring matrix (an aligned column
+     * is an edit iff the matrix penalizes it; indels always count), so a
+     * non-positive -B makes every substitution cell non-negative and silently
+     * collapses NM to 0 -- hiding real variants, not just conversions. Refuse
+     * it rather than emit output that looks clean because scoring is degenerate.
+     * check_effective_scoring() has already refused a negative penalty on every
+     * path, so only -B 0 reaches this; the bound stays `<= 0` so the guard does
+     * not depend on that order (a NEGATIVE -B would reward every substitution,
+     * which hides real variants at least as thoroughly as -B 0 does).
+     * The message reports the EFFECTIVE penalty, like the other scoring checks.
+     * The non-meth path keeps the literal comparison and is unaffected. */
+    if (opt->meth_mode && opt->b <= 0) {
+        fprintf(stderr, "ERROR: --meth requires a positive mismatch penalty, but the "
+                        "effective penalty is %d; a non-positive penalty makes every "
+                        "substitution free or rewarded, which collapses NM to zero "
+                        "and hides real variants (check -B and -A)\n", opt->b);
+        return -1;
+    }
+
+    /* Matrix for SWA */
+    bwa_fill_scmat(opt->a, opt->b, opt->mat);
+    /* D3 (--meth): re-derive the per-hypothesis asymmetric matrices from the matrix
+     * we just rebuilt, so -A/-B and the -x presets reach meth scoring (they set
+     * opt->a/opt->b above; without this the meth matrices keep init-time defaults). */
+    mem_opt_fill_meth_mat(opt);
+
+    /* Certified adaptive band: apply the narrow probe only inside the parameter
+     * envelope where the extension kernel's early-termination heuristics are
+     * provably quiescent (see mem_band_cert_params_safe). Outside it -- small
+     * -d/zdrop, large -L clip penalties, a custom -A/-B matrix scoring above the
+     * match reward -- fall back to the exact full-width ladder so output stays
+     * byte-identical for any parameters. Default parameters are inside the
+     * envelope, so this never fires on a plain run. Checked after the matrices are
+     * final because the envelope depends on max(mat). */
+    if (opt->band_cert && !mem_band_cert_params_safe(opt)) {
+        opt->band_cert = 0;
+        fprintf(stderr, "[M::%s] extension parameters (-d/-L/-A/-B/-O/-E) are outside the "
+                        "certified-band safety envelope; using exact full-width extension\n",
+                who);
+    }
+    return 0;
+}
+
+/* Finish an option set that holds mem_opt_init()'s defaults, plus n_threads (in
+ * 1..MAX_THREADS), the paired-end flag and, for --meth, what meth_opts_parse
+ * set, the way main_mem finishes the options of a command line that sets
+ * nothing else: resolve the dedup modes, update_a and the first
+ * effective-scoring check, then mem_opt_finish_scoring, the tail main_mem runs
+ * too. For `pestat`, which aligns with mem's defaults.
+ *
+ * The steps before mem_opt_finish_scoring mirror main_mem's, which are spread
+ * through its option handling (the dedup configure calls after getopt, update_a
+ * or the -x preset, check_effective_scoring): a default added there that
+ * changes which reads align belongs here too. Returns 0, or -1 after printing an
+ * ERROR: line. */
+int mem_opt_finalize_defaults(mem_opt_t *opt, const meth_cli_t *meth_cli, const char *who)
+{
+    xassert(opt->n_threads >= 1 && opt->n_threads <= MAX_THREADS, "n_threads out of range");
+    mem_dedup_configure(NULL);
+    /* The read memo is off: the caller aligns through mem_align_cohort_slice,
+     * which never arms it (same regions either way), and has no --dedup-reads
+     * option for that path's "has no effect here" note to be about. */
+    mem_dedup_reads_configure("off");
+    ks_dedup_configure(NULL);
+    mem_opt_t opt0;
+    memset(&opt0, 0, sizeof(opt0));   /* nothing set by the user */
+    update_a(opt, &opt0);
+    if (check_effective_scoring(opt) != 0) return -1;
+    return mem_opt_finish_scoring(opt, &opt0, meth_cli, who);
+}
+
 /* True if `p` names something on disk, or is the base of a bwa index (the
  * <idxbase> argument is a prefix, not a file: "ref.fa" with "ref.fa.amb"
  * alongside it). Used only to decide whether a positional that *looks* like an
@@ -3222,6 +3309,204 @@ static bool meth_s1_text_enabled()
     if (v == -2)
         fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_METH_S1_TEXT=%s (expected 0 or 1)\n", e);
     return v != 0;
+}
+
+/* --meth: whether <idxbase> names the `.meth` seed index itself rather than the
+ * original reference beside it. Returns 1 and sets *orig_len to the length of
+ * the original prefix (<idxbase> without the suffix, which may be empty) when it
+ * does; returns 0 otherwise, when the seed index is <idxbase>.meth and the
+ * original prefix <idxbase>. The one rule main_mem and `pestat` both resolve
+ * their prefixes by; each keeps its own buffers and errors. */
+int mem_meth_idxbase_is_seed(const char *idxbase, size_t *orig_len)
+{
+    const char *suffix = ".meth";
+    const size_t slen = strlen(suffix), alen = strlen(idxbase);
+    if (alen < slen || strcmp(idxbase + alen - slen, suffix) != 0) return 0;
+    *orig_len = alen - slen;
+    return 1;
+}
+
+/* --meth: check that the seed index `seed_prefix` is there. Returns 0, or -1
+ * after an ERROR: line that tells a never-built index from a stale
+ * `.bwameth.c2t` one beside `orig_prefix` (the format changed; the user must
+ * re-run `index --meth`). Shared by main_mem and `pestat`. */
+int mem_meth_check_seed_index(const char *seed_prefix, const char *orig_prefix)
+{
+    char probe[PATH_MAX];
+    snprintf(probe, sizeof(probe), "%s%s", seed_prefix, ".bwt.2bit.64");
+    if (access(probe, F_OK) == 0) return 0;
+    char old_probe[PATH_MAX];
+    snprintf(old_probe, sizeof(old_probe), "%s.bwameth.c2t.bwt.2bit.64", orig_prefix);
+    if (access(old_probe, F_OK) == 0)
+        fprintf(stderr,
+                "ERROR: --meth found a legacy '.bwameth.c2t' index, but the "
+                "format changed. Re-run: bwa-mem3 index --meth %s\n", orig_prefix);
+    else
+        fprintf(stderr,
+                "ERROR: --meth seed index '%s.*' not found. Run: "
+                "bwa-mem3 index --meth %s\n", seed_prefix, orig_prefix);
+    return -1;
+}
+
+/* Whether a read input can be ruled out before the index loads: 0 when `fn` is
+ * not a local path (stdin, `<cmd`, a URL) or may be openable, ENOENT or ENOTDIR
+ * when it is missing, EISDIR when it is a directory. Any other stat error is
+ * left to the open. Shared by main_mem and `pestat`; each prints its own
+ * message. */
+int mem_input_precheck(const char *fn)
+{
+    struct stat st;
+    if (!kopen_is_local_path(fn)) return 0;
+    if (stat(fn, &st) != 0) return (errno == ENOENT || errno == ENOTDIR) ? errno : 0;
+    return S_ISDIR(st.st_mode) ? EISDIR : 0;
+}
+
+/* Construct the FM index for `prefix` and choose its occurrence layout, before
+ * load_index: --low-memory or BWA3_LOW_MEMORY, else --compact-occ or
+ * BWA3_COMPACT_OCC, else the default. `who` names the caller in the report lines.
+ * Shared by main_mem and `pestat`; the caller runs load_index.
+ *
+ * Opt-in --compact-occ (or BWA3_COMPACT_OCC) and --low-memory (or
+ * BWA3_LOW_MEMORY), read here and nowhere else in the library. --compact-occ
+ * holds the occurrence checkpoints in the 32-byte compact layout;
+ * --low-memory is that plus the index's text-sampled suffix array,
+ * <prefix>.tsa16 (load_index exits with an error naming the command that
+ * builds it when the file is missing or stale). Chosen before load_index,
+ * for a disk load: an index staged in shared memory is attached in
+ * whichever layout it holds (load_index says so when that is not the
+ * requested one). Alignment records are byte-identical in all three for the
+ * same suffix-array sampling (see FMI_search::set_compact_occ). */
+FMI_search *mem_fmi_open(const char *prefix, bool want_low_memory, bool want_compact_occ,
+                         const char *who)
+{
+    fprintf(stderr, "* Ref file: %s\n", prefix);
+    FMI_search *fmi = new FMI_search(prefix);
+    bool compact_env_set = false, low_env_set = false;
+    const bool low_env = FMI_search::low_memory_env(&low_env_set);
+    const bool compact_env = FMI_search::compact_occ_env(&compact_env_set);
+    if (low_env || want_low_memory) {
+        fmi->set_low_memory(true);
+        fprintf(stderr, "[M::%s] low-memory index: compact checkpoints + text-sampled suffix array (%s)\n",
+                who, want_low_memory ? "--low-memory" : "BWA3_LOW_MEMORY");
+    } else if (compact_env || want_compact_occ) {
+        fmi->set_compact_occ(true);
+        fprintf(stderr, "[M::%s] occurrence checkpoints: compact layout (%s)\n", who,
+                want_compact_occ ? "--compact-occ" : "BWA3_COMPACT_OCC");
+    }
+    fmi->prefer_staged_layout(/*requested=*/want_compact_occ || compact_env_set ||
+                              want_low_memory || low_env_set);
+    return fmi;
+}
+
+/* The --meth seed prune's ALT realign (worker_meth_alt_realign) needs to know
+ * which contigs the .alt lists. Shared by main_mem and `pestat`. */
+std::unique_ptr<uint8_t[]> mem_meth_prune_alt_marks(const mem_opt_t *opt, const bntseq_t *orig_bns)
+{
+    std::unique_ptr<uint8_t[]> marks;
+    if (!opt->meth_mode || orig_bns == NULL) return marks;
+    bool any = false;
+    for (int i = 0; i < orig_bns->n_seqs && !any; ++i) any = orig_bns->anns[i].is_alt != 0;
+    if (!any) return marks;
+    marks.reset(new uint8_t[orig_bns->n_seqs]);
+    for (int i = 0; i < orig_bns->n_seqs; ++i) marks[i] = orig_bns->anns[i].is_alt != 0;
+    return marks;
+}
+
+/* --meth: load the ORIGINAL reference's bns and pac from `orig_prefix` next to
+ * the just-loaded seed index `fmi` (from `seed_prefix`), and point seeding's
+ * unique-match text compare at them. Shared by main_mem and `pestat`. Returns 0
+ * with *bns and *pac set (the caller frees them), or -1 after printing an error. */
+int mem_meth_attach_orig_ref(FMI_search *fmi, const char *orig_prefix, const char *seed_prefix,
+                             int n_threads, bntseq_t **bns, uint8_t **pac, const char *who)
+{
+    if (meth_orig_ref_load_handles(orig_prefix, seed_prefix, fmi->idx->bns,
+                                   fmi->shm_attached_base() != NULL, bns, pac,
+                                   index_load_threads(n_threads)) != 0)
+        return -1;
+    fprintf(stderr,
+            "[bwa-mem3:--meth] original reference bns/pac loaded for "
+            "extension (%d contig(s)).\n", (*bns)->n_seqs);
+    /* Seeding's unique-match text compare reads the seed text through the
+     * original pac (FMI_search::set_meth_s1_text), so the seed pac stays
+     * unloaded. BWA3_METH_S1_TEXT=0 steps every walk instead. */
+    if (meth_s1_text_enabled()) {
+        const char *why = nullptr;
+        if (fmi->set_meth_s1_text(*bns, *pac, &why)) {
+            if (bwa_verbose >= 4)
+                fprintf(stderr, "[M::%s] --meth seed text compare: on (original pac)\n", who);
+        } else if (bwa_verbose >= 2) {
+            fprintf(stderr, "[W::%s] --meth seed text compare off: %s; every seed walk "
+                    "steps the FM index (same output, slower)\n", who, why);
+        }
+    }
+    return 0;
+}
+
+/* Resolve the seeding lockstep widths and modes for a just-loaded index, before
+ * the seeding workers spawn. Scheduling only, never output. `who` names the
+ * caller in the -v 3 report lines. Shared by main_mem and `pestat`. */
+void mem_init_lockstep(FMI_search *fmi, int n_threads, const char *who)
+{
+    (void)fmi; (void)n_threads; (void)who;   /* unused when both lockstep drivers are compiled out */
+#if SMEM_LOCKSTEP_N > 1
+    /* Resolve the phase-2 SMEM lockstep width once, before the seeding workers
+     * spawn: how many reads' FM-index walks the driver keeps in flight. Defaults
+     * to the per-CPU host default (lockstep_width.h: 32 on AMD Zen 5, the
+     * compile-time SMEM_LOCKSTEP_N on Intel, 12 on other hosts, never below
+     * SMEM_LOCKSTEP_N); BWA3_SMEM_LOCKSTEP_N pins an explicit value, and
+     * BWA3_SMEM_LOCKSTEP_PROBE opts into a startup memory-level-parallelism
+     * probe (floored at 16) that chases the just-loaded cp_occ checkpoint array
+     * (opaque here: base, block count, block stride, and the byte offset of a
+     * 64-bit word per block). Width changes scheduling only, never output. */
+    {
+        const bool cpc = fmi->compact_occ();
+        const size_t rec = cpc ? sizeof(CP_OCC_PLANES) : sizeof(CP_OCC);
+        const size_t woff = cpc ? offsetof(CP_OCC_PLANES, hi) : offsetof(CP_OCC, one_hot_bwt_str);
+        bwa3_init_smem_lockstep_width(fmi->cp_occ_data(),
+                                      fmi->cp_occ_size_bytes() / (int64_t)rec, rec, woff);
+    }
+    if (bwa_verbose >= 3)
+        fprintf(stderr, "[M::%s] phase-2 SMEM lockstep width: %d (width source: %s)\n",
+                who, g_smem_lockstep_n,
+                bwa3_lockstep_width_source_name(bwa3_smem_lockstep_n_source()));
+#endif
+
+#if BWTSEED_LOCKSTEP_N > 1
+    /* Resolve the third-pass bwtseed lockstep on/off once, before the seeding
+     * workers spawn (policy: lockstep_width.h). Scheduling only, never output. */
+    {
+        bwa3_init_bwtseed_lockstep();
+        /* Resolve the lockstep WIDTH too (the compile-time or host-tuned default,
+         * or a BWA3_BWTSEED_LOCKSTEP_N pin): how many reads' cp_occ misses the driver
+         * overlaps. Scheduling only. */
+        bwa3_init_bwtseed_lockstep_width();
+        /* Whether the lockstep walks find their first minSeedLen bases right to
+         * left (a per-CPU and per-layout default, or a BWA3_BWTSEED_BWD_START
+         * pin; lockstep_width.h). Same seeds. */
+        bwa3_init_bwtseed_bwd_start(fmi->compact_occ() ? 1 : 0);
+        if (bwa_verbose >= 3) {
+            const int32_t pin = bwa3_bwtseed_lockstep_parse_env(getenv("BWA3_BWTSEED_LOCKSTEP"));
+            /* The start is a lockstep-driver feature that reads the seed jump
+             * table: say so when neither runs, rather than report a setting that
+             * cannot take effect. */
+            char bwd[96];
+            if (!g_bwtseed_lockstep)
+                snprintf(bwd, sizeof bwd, "n/a (scalar driver)");
+            else
+                snprintf(bwd, sizeof bwd, "%s (%s%s)", g_bwtseed_bwd_start ? "on" : "off",
+                         bwa3_bwtseed_bwd_start_pinned() ? "BWA3_BWTSEED_BWD_START" : "host default",
+                         g_bwtseed_bwd_start && !fmi->seed_jump_built()
+                             ? "; inactive: no seed jump table" : "");
+            fprintf(stderr, "[M::%s] third-pass bwtseed lockstep: %s (%s), width %d (width source: %s), threads %d, "
+                    "right-to-left start: %s\n",
+                    who, g_bwtseed_lockstep ? "on" : "off",
+                    (pin == 0 || pin == 1) ? "BWA3_BWTSEED_LOCKSTEP" : "default",
+                    g_bwtseed_lockstep_n,
+                    bwa3_lockstep_width_source_name(bwa3_bwtseed_lockstep_n_source()),
+                    n_threads, bwd);
+        }
+    }
+#endif
 }
 
 int main_mem(int argc, char *argv[])
@@ -4344,6 +4629,8 @@ int main_mem(int argc, char *argv[])
                 __func__, opt->n_threads, MAX_THREADS, MAX_THREADS);
         opt->n_threads = MAX_THREADS;
     }
+    /* mem_opt_finalize_defaults (for `pestat`) resolves these three for a command
+     * line that sets none of them; keep it in step. */
     mem_dedup_configure(dedup_mode_arg);   /* --dedup CLI (fatal on bad value) > env BWAMEM3_DEDUP (warns on bad value) > default 'auto' */
     mem_dedup_reads_configure(dedup_reads_mode_arg); /* --dedup-reads CLI > env BWAMEM3_DEDUP_READS > default 'auto'; fatal on bad value */
     ks_dedup_configure(ks_dedup_mode_arg);           /* --ks-dedup CLI > env BWA3_KS_DEDUP > default 'auto'; fatal on bad value */
@@ -4433,13 +4720,9 @@ int main_mem(int argc, char *argv[])
     const char *ref_prefix = argv[optind];
     const auto resolve_ref_prefix = [&]() {
         if (opt->meth_mode) {
-            const char *suffix = ".meth";
-            size_t slen = strlen(suffix);
-            size_t alen = strlen(argv[optind]);
-            int already_c2t = (alen >= slen) &&
-                              (strcmp(argv[optind] + alen - slen, suffix) == 0);
-            if (!already_c2t) {
-                int n = snprintf(c2t_ref, sizeof(c2t_ref), "%s%s", argv[optind], suffix);
+            size_t base = 0;
+            if (!mem_meth_idxbase_is_seed(argv[optind], &base)) {
+                int n = snprintf(c2t_ref, sizeof(c2t_ref), "%s%s", argv[optind], ".meth");
                 if (n <= 0 || (size_t)n >= sizeof(c2t_ref)) {
                     fprintf(stderr, "ERROR: ref path too long for --meth\n");
                     exit(EXIT_FAILURE);
@@ -4450,7 +4733,6 @@ int main_mem(int argc, char *argv[])
                 /* User passed the ".meth" seed-index path directly; recover the
                  * original reference prefix by stripping the suffix so its
                  * sidecar (not the seed index's) supplies @SQ identity tags. */
-                size_t base = alen - slen;
                 if (base < sizeof(orig_ref_buf)) {
                     memcpy(orig_ref_buf, argv[optind], base);
                     orig_ref_buf[base] = '\0';
@@ -4899,96 +5181,12 @@ int main_mem(int argc, char *argv[])
         opt->extend_csub = 1;
     }
 
-    /* Meth-mode default tuning. bwameth.py runs bwa as
-     * `bwa mem -T 40 -B 2 -L 10 -CM`, adding `-U 100 -p` for paired-end. We adopt
-     * the soft-clip (-L 10), unpaired (-U 100), output-threshold (-T 40), -M and
-     * -C defaults for ALL THREE --meth-scoring modes; the ONLY mode-dependent knob
-     * is the mismatch penalty (the leniency gate):
-     *   COLLAPSED (bwameth drop-in): -B 2 — bwameth's lenient mismatch. Combined
-     *     with the two-cell matrix (C/T and G/A free both ways) this reproduces
-     *     bwameth's collapsed-space placement.
-     *   GENOMIC (variant-aware): keep bwa's default -B 4 — the full-hg38 variant
-     *     A/B with the asymmetric matrix showed b=4 places better and is better
-     *     MAPQ-calibrated than b=2 (placement 92.6 vs 92.5, discordant MAPQ
-     *     1.8 vs 2.1).
-     *   NEUTRAL (variant-aware, the --meth=taps|5base default): also keeps -B 4. It
-     *     differs from GENOMIC only in the freed cell's VALUE (0 vs +a), not in
-     *     the leniency gate, so the same b=4 argument applies unchanged.
-     * pen_unpaired is only consulted for paired-end rescue, so setting it
-     * unconditionally is a no-op for single-end. -A/-B always override and reach
-     * the matrices (mem_opt_fill_meth_mat below).
-     * NB: those constants are quoted at bwameth's match score (a == 1) and are
-     * scaled by opt->a inside mem_opt_apply_meth_defaults — see bwamem.h. Before
-     * that, they were applied flat and silently discarded -A. */
-    /* Cross-option checks and the chemistry defaults (TAPS -> neutral scoring,
-     * spec30 seed pruning); runs before the scored defaults below read the
-     * resolved scoring mode. */
-    meth_opts_finalize(opt, &meth_cli);
-    if (opt->meth_mode) {
-        /* Scored defaults live in mem_opt_apply_meth_defaults so they scale with
-         * -A (bwameth's constants assume a==1) and can be unit-tested. */
-        mem_opt_apply_meth_defaults(opt, &opt0);
-        aux.copy_comment = 1;          /* -C, so FASTQ comment tags pass through */
-        /* The certified adaptive band is a non-meth optimization: --meth extension
-         * scores against the original 4-letter reference through per-strand
-         * asymmetric matrices, and its reads are short (no band win to reclaim), so
-         * keep the exact full-width ladder here rather than reason about the
-         * certificate under the meth matrices. (Also avoids the safety-envelope
-         * downgrade note firing on every --meth run.) */
-        opt->band_cert = 0;
-    }
-
-    /* The --meth defaults just applied scale -B (--meth-scoring collapsed: 2 * -A, so -A 65
-     * gives 130) and -U by -A as well, so check the effective scoring again
-     * now that every score-derived default is final. */
-    if (opt->meth_mode && check_effective_scoring(opt) != 0) {
+    if (mem_opt_finish_scoring(opt, &opt0, &meth_cli, __func__) != 0) {
         free(opt);
         if (out_opened) fclose(aux.fp);
         return 1;
     }
-
-    /* Under --meth, NM is derived from the scoring matrix (an aligned column
-     * is an edit iff the matrix penalizes it; indels always count), so a
-     * non-positive -B makes every substitution cell non-negative and silently
-     * collapses NM to 0 -- hiding real variants, not just conversions. Refuse
-     * it rather than emit output that looks clean because scoring is degenerate.
-     * check_effective_scoring() has already refused a negative penalty on every
-     * path, so only -B 0 reaches this; the bound stays `<= 0` so the guard does
-     * not depend on that order (a NEGATIVE -B would reward every substitution,
-     * which hides real variants at least as thoroughly as -B 0 does).
-     * The message reports the EFFECTIVE penalty, like the other scoring checks.
-     * The non-meth path keeps the literal comparison and is unaffected. */
-    if (opt->meth_mode && opt->b <= 0) {
-        fprintf(stderr, "ERROR: --meth requires a positive mismatch penalty, but the "
-                        "effective penalty is %d; a non-positive penalty makes every "
-                        "substitution free or rewarded, which collapses NM to zero "
-                        "and hides real variants (check -B and -A)\n", opt->b);
-        free(opt);
-        if (out_opened) fclose(aux.fp);
-        return 1;
-    }
-
-    /* Matrix for SWA */
-    bwa_fill_scmat(opt->a, opt->b, opt->mat);
-    /* D3 (--meth): re-derive the per-hypothesis asymmetric matrices from the matrix
-     * we just rebuilt, so -A/-B and the -x presets reach meth scoring (they set
-     * opt->a/opt->b above; without this the meth matrices keep init-time defaults). */
-    mem_opt_fill_meth_mat(opt);
-
-    /* Certified adaptive band: apply the narrow probe only inside the parameter
-     * envelope where the extension kernel's early-termination heuristics are
-     * provably quiescent (see mem_band_cert_params_safe). Outside it -- small
-     * -d/zdrop, large -L clip penalties, a custom -A/-B matrix scoring above the
-     * match reward -- fall back to the exact full-width ladder so output stays
-     * byte-identical for any parameters. Default parameters are inside the
-     * envelope, so this never fires on a plain run. Checked after the matrices are
-     * final because the envelope depends on max(mat). */
-    if (opt->band_cert && !mem_band_cert_params_safe(opt)) {
-        opt->band_cert = 0;
-        fprintf(stderr, "[M::%s] extension parameters (-d/-L/-A/-B/-O/-E) are outside the "
-                        "certified-band safety envelope; using exact full-width extension\n",
-                __func__);
-    }
+    if (opt->meth_mode) aux.copy_comment = 1;   /* -C, so FASTQ comment tags pass through */
 
     if (!alt_project) resolve_ref_prefix();
 
@@ -5080,11 +5278,7 @@ int main_mem(int argc, char *argv[])
         int n_in = (optind + 2 < argc && !(opt->flag & MEM_F_PE)) ? 2 : 1;
         for (int k = 1; k <= n_in; ++k) {
             const char *fn = argv[optind + k];
-            struct stat st;
-            if (!kopen_is_local_path(fn)) continue;
-            int stat_rc = stat(fn, &st);
-            if ((stat_rc != 0 && (errno == ENOENT || errno == ENOTDIR)) ||
-                (stat_rc == 0 && S_ISDIR(st.st_mode))) {
+            if (mem_input_precheck(fn) != 0) {
                 fprintf(stderr, "[E::%s] %s to open file `%s'.\n", __func__,
                         k == 1 ? "fail" : "failed", fn);
                 free(opt);
@@ -5133,26 +5327,12 @@ int main_mem(int argc, char *argv[])
      * index (the format changed; the user must re-run `index --meth`). It runs
      * after the input check above, so a missing input is reported before a
      * missing seed index, as it is before any other index error. */
-    if (opt->meth_mode) {
-        char probe[PATH_MAX];
-        snprintf(probe, sizeof(probe), "%s%s", ref_prefix, ".bwt.2bit.64");
-        if (access(probe, F_OK) != 0) {
-            const char *orig = (meth_orig_ref_prefix != NULL) ? meth_orig_ref_prefix
-                                                              : argv[optind];
-            char old_probe[PATH_MAX];
-            snprintf(old_probe, sizeof(old_probe), "%s.bwameth.c2t.bwt.2bit.64", orig);
-            if (access(old_probe, F_OK) == 0)
-                fprintf(stderr,
-                        "ERROR: --meth found a legacy '.bwameth.c2t' index, but the "
-                        "format changed. Re-run: bwa-mem3 index --meth %s\n", orig);
-            else
-                fprintf(stderr,
-                        "ERROR: --meth seed index '%s.*' not found. Run: "
-                        "bwa-mem3 index --meth %s\n", ref_prefix, orig);
-            free(opt);
-            if (out_opened) fclose(aux.fp);
-            return 1;
-        }
+    if (opt->meth_mode &&
+        mem_meth_check_seed_index(ref_prefix, meth_orig_ref_prefix != NULL ? meth_orig_ref_prefix
+                                                                           : argv[optind]) != 0) {
+        free(opt);
+        if (out_opened) fclose(aux.fp);
+        return 1;
     }
 
     /* BWA3_READS_2BIT is read once the options are parsed, so a bad value is
@@ -5402,32 +5582,7 @@ int main_mem(int argc, char *argv[])
     uint64_t tim = __rdtsc();
     const double wall_index0 = realtime();
 
-    fprintf(stderr, "* Ref file: %s\n", ref_prefix);
-    aux.fmi = new FMI_search(ref_prefix);
-    /* Opt-in --compact-occ (or BWA3_COMPACT_OCC) and --low-memory (or
-     * BWA3_LOW_MEMORY), read here and nowhere else in the library. --compact-occ
-     * holds the occurrence checkpoints in the 32-byte compact layout;
-     * --low-memory is that plus the index's text-sampled suffix array,
-     * <prefix>.tsa16 (load_index exits with an error naming the command that
-     * builds it when the file is missing or stale). Chosen before load_index,
-     * for a disk load: an index staged in shared memory is attached in
-     * whichever layout it holds (load_index says so when that is not the
-     * requested one). Alignment records are byte-identical in all three for the
-     * same suffix-array sampling (see FMI_search::set_compact_occ). */
-    bool compact_env_set = false, low_env_set = false;
-    const bool low_env = FMI_search::low_memory_env(&low_env_set);
-    const bool compact_env = FMI_search::compact_occ_env(&compact_env_set);
-    if (low_env || want_low_memory) {
-        aux.fmi->set_low_memory(true);
-        fprintf(stderr, "[M::%s] low-memory index: compact checkpoints + text-sampled suffix array (%s)\n",
-                __func__, want_low_memory ? "--low-memory" : "BWA3_LOW_MEMORY");
-    } else if (compact_env || want_compact_occ) {
-        aux.fmi->set_compact_occ(true);
-        fprintf(stderr, "[M::%s] occurrence checkpoints: compact layout (%s)\n", __func__,
-                want_compact_occ ? "--compact-occ" : "BWA3_COMPACT_OCC");
-    }
-    aux.fmi->prefer_staged_layout(/*requested=*/want_compact_occ || compact_env_set ||
-                                  want_low_memory || low_env_set);
+    aux.fmi = mem_fmi_open(ref_prefix, want_low_memory != 0, want_compact_occ != 0, __func__);
     /* D3 dual-index: the FM-index AND its BNS/PAC come from the `.meth` SEED prefix.
      * The seed BNS is required to decode seed positions into (seed contig, local pos,
      * strand): the seed reference has the f/r-doubled contig layout (r0,f0,r1,f1,...).
@@ -5458,65 +5613,7 @@ int main_mem(int argc, char *argv[])
     tprof[FMI][0] += __rdtsc() - tim;
     const double wall_index1 = realtime();
 
-#if SMEM_LOCKSTEP_N > 1
-    /* Resolve the phase-2 SMEM lockstep width once, before the seeding workers
-     * spawn: how many reads' FM-index walks the driver keeps in flight. Defaults
-     * to the per-CPU host default (lockstep_width.h: 32 on AMD Zen 5, the
-     * compile-time SMEM_LOCKSTEP_N on Intel, 12 on other hosts, never below
-     * SMEM_LOCKSTEP_N); BWA3_SMEM_LOCKSTEP_N pins an explicit value, and
-     * BWA3_SMEM_LOCKSTEP_PROBE opts into a startup memory-level-parallelism
-     * probe (floored at 16) that chases the just-loaded cp_occ checkpoint array
-     * (opaque here: base, block count, block stride, and the byte offset of a
-     * 64-bit word per block). Width changes scheduling only, never output. */
-    {
-        const bool cpc = aux.fmi->compact_occ();
-        const size_t rec = cpc ? sizeof(CP_OCC_PLANES) : sizeof(CP_OCC);
-        const size_t woff = cpc ? offsetof(CP_OCC_PLANES, hi) : offsetof(CP_OCC, one_hot_bwt_str);
-        bwa3_init_smem_lockstep_width(aux.fmi->cp_occ_data(),
-                                      aux.fmi->cp_occ_size_bytes() / (int64_t)rec, rec, woff);
-    }
-    if (bwa_verbose >= 3)
-        fprintf(stderr, "[M::%s] phase-2 SMEM lockstep width: %d (width source: %s)\n",
-                __func__, g_smem_lockstep_n,
-                bwa3_lockstep_width_source_name(bwa3_smem_lockstep_n_source()));
-#endif
-
-#if BWTSEED_LOCKSTEP_N > 1
-    /* Resolve the third-pass bwtseed lockstep on/off once, before the seeding
-     * workers spawn (policy: lockstep_width.h). Scheduling only, never output. */
-    {
-        bwa3_init_bwtseed_lockstep();
-        /* Resolve the lockstep WIDTH too (the compile-time or host-tuned default,
-         * or a BWA3_BWTSEED_LOCKSTEP_N pin): how many reads' cp_occ misses the driver
-         * overlaps. Scheduling only. */
-        bwa3_init_bwtseed_lockstep_width();
-        /* Whether the lockstep walks find their first minSeedLen bases right to
-         * left (a per-CPU and per-layout default, or a BWA3_BWTSEED_BWD_START
-         * pin; lockstep_width.h). Same seeds. */
-        bwa3_init_bwtseed_bwd_start(aux.fmi->compact_occ() ? 1 : 0);
-        if (bwa_verbose >= 3) {
-            const int32_t pin = bwa3_bwtseed_lockstep_parse_env(getenv("BWA3_BWTSEED_LOCKSTEP"));
-            /* The start is a lockstep-driver feature that reads the seed jump
-             * table: say so when neither runs, rather than report a setting that
-             * cannot take effect. */
-            char bwd[96];
-            if (!g_bwtseed_lockstep)
-                snprintf(bwd, sizeof bwd, "n/a (scalar driver)");
-            else
-                snprintf(bwd, sizeof bwd, "%s (%s%s)", g_bwtseed_bwd_start ? "on" : "off",
-                         bwa3_bwtseed_bwd_start_pinned() ? "BWA3_BWTSEED_BWD_START" : "host default",
-                         g_bwtseed_bwd_start && !aux.fmi->seed_jump_built()
-                             ? "; inactive: no seed jump table" : "");
-            fprintf(stderr, "[M::%s] third-pass bwtseed lockstep: %s (%s), width %d (width source: %s), threads %d, "
-                    "right-to-left start: %s\n",
-                    __func__, g_bwtseed_lockstep ? "on" : "off",
-                    (pin == 0 || pin == 1) ? "BWA3_BWTSEED_LOCKSTEP" : "default",
-                    g_bwtseed_lockstep_n,
-                    bwa3_lockstep_width_source_name(bwa3_bwtseed_lockstep_n_source()),
-                    opt->n_threads, bwd);
-        }
-    }
-#endif
+    mem_init_lockstep(aux.fmi, opt->n_threads, __func__);
 
     /* D3: load the ORIGINAL reference's bns/pac as resident handles for the
      * (future) extension/scoring phase — distinct from the seed FM-index above.
@@ -5526,31 +5623,13 @@ int main_mem(int argc, char *argv[])
      * consumer yet (extension is behind the meth-mode checkpoint below); this is
      * a load-only building block. Freed on every exit path the seed index is. */
     if (opt->meth_mode && meth_orig_ref_prefix != NULL) {
-        if (meth_orig_ref_load_handles(meth_orig_ref_prefix, ref_prefix,
-                                       aux.fmi->idx->bns, aux.shm_base != NULL,
-                                       &aux.meth_orig_bns, &aux.meth_orig_pac,
-                                       index_load_threads(opt->n_threads)) != 0) {
+        if (mem_meth_attach_orig_ref(aux.fmi, meth_orig_ref_prefix, ref_prefix, opt->n_threads,
+                                     &aux.meth_orig_bns, &aux.meth_orig_pac, __func__) != 0) {
             mem_drop_preread_or_exit(aux, in);
             delete aux.fmi;
             free(opt);
             if (out_opened) fclose(aux.fp);
             return 1;
-        }
-        fprintf(stderr,
-                "[bwa-mem3:--meth] original reference bns/pac loaded for "
-                "extension (%d contig(s)).\n", aux.meth_orig_bns->n_seqs);
-        /* Seeding's unique-match text compare reads the seed text through the
-         * original pac (FMI_search::set_meth_s1_text), so the seed pac stays
-         * unloaded. BWA3_METH_S1_TEXT=0 steps every walk instead. */
-        if (meth_s1_text_enabled()) {
-            const char *why = nullptr;
-            if (aux.fmi->set_meth_s1_text(aux.meth_orig_bns, aux.meth_orig_pac, &why)) {
-                if (bwa_verbose >= 4)
-                    fprintf(stderr, "[M::%s] --meth seed text compare: on (original pac)\n", __func__);
-            } else if (bwa_verbose >= 2) {
-                fprintf(stderr, "[W::%s] --meth seed text compare off: %s; every seed walk "
-                        "steps the FM index (same output, slower)\n", __func__, why);
-            }
         }
     }
 
@@ -5700,21 +5779,10 @@ int main_mem(int argc, char *argv[])
         if (opt->alt_project_pair_gap)
             fprintf(stderr, "[M::%s] experimental alt-project: paired confidence gap\n", __func__);
     }
-    /* The --meth seed prune's ALT realign (worker_meth_alt_realign) needs to know
-     * which contigs the .alt lists. Snapshot the marks here, before -j clears
-     * them below: the prune loses the primary-assembly hit of a read from an ALT
-     * copy either way. Left NULL when the .alt lists none. */
-    std::unique_ptr<uint8_t[]> meth_prune_alt;
-    if (opt->meth_mode && aux.meth_orig_bns != NULL) {
-        const bntseq_t *ob = aux.meth_orig_bns;
-        bool any = false;
-        for (i = 0; i < ob->n_seqs && !any; ++i) any = ob->anns[i].is_alt != 0;
-        if (any) {
-            meth_prune_alt.reset(new uint8_t[ob->n_seqs]);
-            for (i = 0; i < ob->n_seqs; ++i) meth_prune_alt[i] = ob->anns[i].is_alt != 0;
-            opt->meth_prune_alt = meth_prune_alt.get();
-        }
-    }
+    /* Snapshot the --meth .alt marks before -j clears them below: the prune loses
+     * the primary-assembly hit of a read from an ALT copy either way. */
+    std::unique_ptr<uint8_t[]> meth_prune_alt = mem_meth_prune_alt_marks(opt, aux.meth_orig_bns);
+    opt->meth_prune_alt = meth_prune_alt.get();
     /* D3 (--meth, PR-3): --ignore-alt clears is_alt on the SEED bns above, but
      * --meth chaining/extension/output read is_alt from the ORIGINAL bns
      * (aux.meth_orig_bns) — mirror the clear there so --ignore-alt takes effect

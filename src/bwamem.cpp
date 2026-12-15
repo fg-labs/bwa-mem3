@@ -5445,7 +5445,7 @@ static void worker_aln(void *data, int seq_id, int batch_size, int tid, uint8_t 
  * unless BWAMEM3_METH_PRUNE_ALT_REALIGN is off or 0. */
 static inline bool worker_meth_alt_realign_on(const worker_t *w)
 {
-    /* main_mem sets meth_prune_alt only under --meth with an original bns. */
+    /* main_mem and pestat set meth_prune_alt only under --meth with an original bns. */
     int T, L, U, Kb;
     return w->opt->meth_prune_alt != NULL
         && meth_seed_prune_mode(w->opt, &T, &L, &U, &Kb) != MEM_METH_PRUNE_OFF

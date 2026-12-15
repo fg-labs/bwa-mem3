@@ -45,6 +45,9 @@
 #     --dedup-reads off; BWA3_XBATCH_EXT=8 and BWA3_EXT_ROUND_SEEDS=0 make each
 #     work item (a quarter of 8 blocks here, as the item layout's tail) one
 #     round.
+#  9. pestat --meth realigns as mem --meth does: over every pair (-s 1) its
+#     estimate equals one mem --meth batch's, which here differs from the bare
+#     prune's (the realign changes the pairs the estimator sees).
 #
 # The reference is one 120 kb primary contig and four ALT contigs, each a copy
 # of 3 kb of it. Two differ from it every 16 to 22 bases, so a read from them
@@ -397,4 +400,18 @@ xb_split=$(stat alt6.xb alt_split_rounds)
     || fail "chunked path: the two layouts realigned a different number of reads"
 cmp -s alt6.xb.body alt6.one.body || fail "chunked path: the split rounds differ from one-block rounds"
 
-echo "PASS: meth_seed_prune_alt (each template equals prune-off or the bare prune, PE/SE/baseline/-j; fired=$fired realigned=$realigned; -t1==-t4; --dedup-reads on==off; no .alt: nothing realigned$note; $xb_split rounds realigned in several calls)"
+# 9: pestat --meth estimates over the pairs mem --meth aligns, realign included.
+pe_lines() { { grep '\[PE\]' "$1" || [[ $? -eq 1 ]]; } | { grep -v '17 digits' || [[ $? -eq 1 ]]; } > "$1.pe"; }
+"$BIN" mem --meth -v 5 -t 4 -K 100000000 alt/ref.fa r1.fq r2.fq > /dev/null 2> est.mem.log || fail "mem --meth -K 100000000 failed"
+[[ $(grep -c 'Inferring insert size' est.mem.log) -eq 1 ]] || fail "mem --meth -K 100000000 did not estimate once"
+env "$RAW" "$BIN" mem --meth -v 5 -t 4 -K 100000000 alt/ref.fa r1.fq r2.fq > /dev/null 2> est.raw.log || fail "bare-prune mem --meth -K 100000000 failed"
+"$BIN" pestat --meth -s 1 -t 4 -o est.tsv alt/ref.fa r1.fq r2.fq 2> est.pestat.log || fail "pestat --meth failed: $(tail -1 est.pestat.log)"
+for f in est.mem.log est.raw.log est.pestat.log; do pe_lines "$f"; done
+[[ -s est.mem.log.pe && -s est.pestat.log.pe ]] || fail "pestat or mem printed no [PE] lines"
+cmp -s est.mem.log.pe est.raw.log.pe && fail "the realign does not change mem --meth's estimate here; the pestat check would be vacuous"
+cmp -s est.pestat.log.pe est.mem.log.pe || {
+    diff est.pestat.log.pe est.mem.log.pe >&2 || true
+    fail "pestat --meth -s 1 estimated another distribution than one mem --meth batch (the ALT realign is not applied)"
+}
+
+echo "PASS: meth_seed_prune_alt (each template equals prune-off or the bare prune, PE/SE/baseline/-j; fired=$fired realigned=$realigned; -t1==-t4; --dedup-reads on==off; no .alt: nothing realigned$note; $xb_split rounds realigned in several calls; pestat --meth estimates as one mem --meth batch)"
