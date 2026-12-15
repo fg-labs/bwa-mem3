@@ -208,6 +208,35 @@ int kopen_is_local_path(const char *fn);   /* 0 for "-", `<cmd`, http://, ftp://
 int kclose(void *a);
 int main_mem(int argc, char *argv[]);
 
+/* Shared by main_mem and `pestat` (fastmap.cpp has the full contracts). */
+struct meth_cli_t;
+/* Finish an option set holding mem's defaults (plus -t in 1..MAX_THREADS, the
+ * paired-end flag and any --meth family options) as main_mem would; 0, or -1
+ * after an ERROR: line. */
+int mem_opt_finalize_defaults(mem_opt_t *opt, const meth_cli_t *meth_cli, const char *who);
+/* --meth: 1 if <idxbase> ends in ".meth" (it names the seed index; *orig_len is
+ * then the original prefix's length), 0 if the seed index is <idxbase>.meth. */
+int mem_meth_idxbase_is_seed(const char *idxbase, size_t *orig_len);
+/* --meth: 0 if the seed index is there, or -1 after an ERROR: line that tells a
+ * missing index from a legacy one beside `orig_prefix`. */
+int mem_meth_check_seed_index(const char *seed_prefix, const char *orig_prefix);
+/* 0 if the read input `fn` may be openable (or is not a local path), else ENOENT
+ * or ENOTDIR (missing) or EISDIR (a directory). */
+int mem_input_precheck(const char *fn);
+/* Construct the FM index for `prefix` with its occurrence layout chosen from the
+ * flags and the environment; the caller runs load_index. */
+FMI_search *mem_fmi_open(const char *prefix, bool want_low_memory, bool want_compact_occ,
+                         const char *who);
+/* --meth: load the original reference's bns and pac beside the seed index;
+ * 0, or -1 after an error message. */
+int mem_meth_attach_orig_ref(FMI_search *fmi, const char *orig_prefix, const char *seed_prefix,
+                             int n_threads, bntseq_t **bns, uint8_t **pac, const char *who);
+/* --meth: project one read in place for seeding (C->T on R1, G->A on R2). */
+void mem_meth_project_read(bseq1_t *s, int is_r2, read_arena_t *orig_arena);
+/* Resolve the seeding lockstep widths and modes for a just-loaded index; `who`
+ * names the caller in the -v 3 report lines. Scheduling only, never output. */
+void mem_init_lockstep(FMI_search *fmi, int n_threads, const char *who);
+
 // Whether mem's first-slice read-ahead waits for the index load to finish
 // before it reads: BWA_MEM3_PREREAD_HOLD's value `env` when it is exactly "0"
 // or "1"; otherwise the default, which holds when the index is staged in

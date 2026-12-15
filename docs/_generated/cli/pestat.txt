@@ -1,0 +1,44 @@
+Usage: bwa-mem3 pestat [options] <idxbase> <in1.fq> <in2.fq>
+
+Estimate the paired-end insert-size distribution once, from a sample of the
+whole input, and write it for `bwa-mem3 mem --insert-size-file`. mem otherwise
+estimates it per batch, so its estimate can depend on -K, -t and input order.
+
+Pairs are chosen by the read-name hash `samtools view -s` uses, so the sample
+does not depend on input order. The sampled pairs are aligned with mem's
+default settings, and mem's estimator runs once over all of them.
+
+Options:
+  -n INT          sample the INT pairs with the lowest name hash, 1 to
+                  1073741823 [100000]
+  -s FLOAT        sample the fraction FLOAT of pairs, in (0, 1], by the
+                  `samtools view -s` rule; every sampled pair (names and
+                  bases) is held in memory. Not with -n
+  --seed INT      hash seed, -2147483648 to 4294967295, taken modulo 2^32 [0].
+                  At 0, -s keeps exactly the pairs `samtools view -s 0.FRAC`
+                  keeps; samtools replaces any other seed with the C library's
+                  rand(), which differs by platform
+  --meth[=MODE]   align the sample as `mem --meth[=MODE]` does (the <idxbase>.meth
+                  index, the read conversion and the --meth scoring defaults),
+                  for `mem --meth --insert-size-file`. MODE: emseq (default), taps
+                  or 5base
+  -t INT          number of threads for the alignment, 1 to 256; the input is
+                  read and sampled on one thread [1]
+  -o FILE         write the insert-size file to FILE; - for stdout [stdout]
+  -h, --help      print this help message and exit
+
+The output lists all four orientations (FF, FR, RF, RR) with their proper-pair
+bounds, mean, standard deviation and whether too few pairs were found. The
+equivalent FR-only `-I` option is printed to stderr. Inputs are read once, in
+one pass, so a pipe or stdin works; the two files must list the same pairs in
+the same order.
+
+-o FILE is written to a temporary file beside it (beside the file a symlink
+points to, for a symlink) and renamed over it, so a run that fails, even
+while writing, leaves an existing FILE as it was. The replaced file keeps its
+permission bits, not its owner, group, ACLs or other hard links. A device or
+FIFO, or a path in /dev or /proc such as /dev/stdout, is written in place. A
+FILE whose directory refuses a temporary file is an error. FILE is checked
+again just before the rename: if it has become read-only or not a regular
+file, or now leads to another file (a symlink retargeted), the run fails and
+replaces nothing.

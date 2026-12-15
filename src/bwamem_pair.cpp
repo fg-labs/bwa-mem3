@@ -1224,6 +1224,11 @@ static void mem_pestat_from_counts(int max_ins, int64_t *const cnt[4], const int
                 r->std += (lo - r->avg) * (lo - r->avg);
         r->std = sqrt(r->std / x);
         fprintf(stderr, "[0000][PE] mean and std.dev: (%.2f, %.2f)\n", r->avg, r->std);
+        /* -v 5: the same two doubles exactly (17 digits, as `pestat` writes them),
+         * so a test can compare an estimate bit for bit; -v 4 output is unchanged. */
+        if (bwa_verbose >= 5)
+            fprintf(stderr, "[0000][PE] %c%c mean and std.dev, 17 digits: (%.17g, %.17g)\n",
+                    "FR"[d>>1&1], "FR"[d&1], r->avg, r->std);
         r->low  = (int)(p25 - MAPPING_BOUND * (p75 - p25) + .499);
         r->high = (int)(p75 + MAPPING_BOUND * (p75 - p25) + .499);
         if (r->low  > r->avg - MAX_STDDEV * r->std) r->low  = (int)(r->avg - MAX_STDDEV * r->std + .499);
