@@ -1071,7 +1071,7 @@ arm, lane compaction off and on: the 128-bit kernel on arm64, the build's AVX2 o
 kernel on x86) and `test/regression/mem_extend_cli.sh` (`-B 128` clips a mismatch three bases
 from either end of the read, on both strands).
 
-## `-p` split a pair at a batch boundary after an unpaired read (PR #919)
+## `-p` split a pair at a batch boundary after an unpaired read (PR #971)
 
 With `-p` (smart pairing), bwa, bwa-mem2 and bwa-mem3 cut a batch at the first even record count
 past the batch size, and `bseq_classify` pairs reads by name inside each batch only. Once an odd
@@ -1081,17 +1081,55 @@ second mate took the read-1 conversion. Which pairs broke depended on `-t`, thro
 size. Upstream: [lh3/bwa#403](https://github.com/lh3/bwa/issues/403).
 
 Under `-p`, both readers (`bseq_read_fast_ex`, and `bseq_read_orig` for `--legacy-reader`) now
-track `bseq_classify`'s state and cut only where no read waits for its mate. A batch that reaches
-twice the batch size with no pair completed is cut anyway at an even record count (where the old
-cut would also fall), so input with no pairs still makes batches; only such a cut can still split
-a pair. Interleaved input with only pairs cuts at the
-same reads as before and is byte-identical, as is every run without `-p`. With unpaired reads,
-the pairs that were split are now paired, and the moved cuts can change other pairs of those
-batches through the insert-size estimate (`mem_pestat`, fixed by `-I`). This applies under both
-`--compat` targets too.
+cut a batch only between templates. A template is what `bseq_classify` makes of the input read
+from its start, pairing left to right: a read pairs with the read after it when both have the
+same name and the first is not already the second read of a pair, and a read left without a mate
+next to it is a single read (the third of three adjacent reads of one name; four make two
+pairs). A batch ends after the first template that brings it to the batch size. If its last read
+completes a pair, the cut follows it; if that read
+is still waiting for a mate, the reader looks at the next record, which either is the mate and
+joins the batch, or is not, and then starts the next batch (the default reader gives the record
+back to its parser, `fr_fastq_unget`; the legacy reader leaves it in its `kseq_t`). The invariant:
+every batch holds whole templates, so classifying the batches one by one gives each read the role
+it has in the whole input, at any batch size, and no pair is split. A batch is never larger than
+the template that fills it requires, with or without pairs in the input.
 
-Pinned by `test/unit/test_mem_io_reader.cpp` (the cut, for both readers) and the `-p -K 300`
-legs of `test/regression/mem_io_cli.sh` (with both readers and under `--meth`).
+What changes, by input:
+
+- **Only pairs, or no `-p`:** nothing. The cuts fall at the same reads and the output is
+  byte-identical.
+- **`-p` with no pair at all:** the cuts move (a batch now ends at the first read that fills it,
+  not at an even count), the records do not. With no pair there is no insert-size estimate, and
+  a single read's default tie-break id is its index in the whole input, so nothing in a record
+  depends on the cut.
+- **`-p` with both pairs and unpaired reads:** the pairs that were split are now paired, and
+  since the cuts move, two more things can change. The pairs of the batches on either side of a
+  moved cut can change through the insert-size estimate (`mem_pestat`, fixed by `-I`). And
+  default tie-break ids can change, as described next.
+
+A batch aligns its single reads before its pairs and numbers them in that order, so the default
+tie-break id (`--tie-break index`) of a read in a batch that holds both kinds depends on what
+shares its batch. With `g` the read's index in the whole input (the first mate's, for a pair), a
+pair's id is `(g + s) >> 1`, where `s` counts the single reads that follow it in its batch, and a
+single read's id is `g - 2p`, where `p` counts the pairs that precede it in its batch. So a pair
+followed by no single read in its batch, and a single read preceded by no pair in its batch,
+keep the same id at any cut, as does every read of a batch of only pairs or only single reads.
+For the others the id moves with the batch size, which was already so before this fix. A read
+with several equal-score placements can then get another of them as primary, and another order
+of its `XA` entries: a choice among equal-score placements, not a change of score.
+`--tie-break name` seeds that choice from the read name instead, which no cut can move.
+
+This applies under both `--compat` targets too: there, `-p` input that holds both pairs and
+unpaired reads (for example after trimming dropped some mates) differs from bwa and bwa-mem2,
+which split its pairs; `-p` input with only pairs or with no pair, and every run without `-p`,
+give the upstream's records as before.
+
+Pinned by `test/unit/test_mem_io_reader.cpp` (hand-worked cuts and a property test over random
+input with single reads, triples and repeated pairs at a sweep of batch sizes, for both readers:
+the batches classify as the whole input does) and the `-p -K 300` and `-p -K 50` legs of
+`test/regression/mem_io_cli.sh` (with both readers and under `--meth`; also `-p` input with no
+pair, one read of it with three equal-score placements, at `-K 50` against one batch). `test/fr_fastq_diff_test.c` and the unit test give records
+back to the parser at buffer sizes below a record.
 
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
@@ -1152,7 +1190,7 @@ shipped, because parity with that release is its contract (see
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
-| `-p` split a pair at a batch boundary after an unpaired read | [#919](https://github.com/fg-labs/bwa-mem3/pull/919) | [bwa#403](https://github.com/lh3/bwa/issues/403) | fork-only, also under `--compat` (`-p` input with unpaired reads only; interleaved input with only pairs, and every run without `-p`, byte-identical) |
+| `-p` split a pair at a batch boundary after an unpaired read | [#971](https://github.com/fg-labs/bwa-mem3/pull/971) | [bwa#403](https://github.com/lh3/bwa/issues/403) | fork-only, also under `--compat` (`-p` input with both pairs and unpaired reads only; interleaved input with only pairs, `-p` input with no pair, and every run without `-p`, byte-identical) |
 
 ---
 

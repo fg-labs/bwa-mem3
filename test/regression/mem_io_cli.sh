@@ -63,7 +63,15 @@
 #           it, -p on one interleaved file equals the two-file run byte for
 #           byte. With -K 300 the batch reaches its size at the single read, an
 #           odd count; it is not cut between qq/1 and qq/2, with either reader,
-#           and under --meth qq/2 keeps the read-2 conversion (XR:Z:GA).
+#           and under --meth qq/2 keeps the read-2 conversion (XR:Z:GA). With
+#           -K 50, below one read's length, every batch is one template (a pair
+#           or the single read), so qq is still a pair: the same SAM as -K 300
+#           (both under --tie-break name, as the default ids move with the
+#           cut), with either reader, and still a pair under --meth. On input
+#           with no pair (pp, qq, then inR with its three equal-score
+#           placements), -K 50 gives the one-batch SAM with either reader at
+#           the default tie-break: a single read's id is its index in the
+#           whole input, not in its batch.
 #
 # Inputs (env vars):
 #   BWA_MEM3       path to the bwa-mem3 binary under test
@@ -125,6 +133,12 @@ check_fields() {
 # record_of <sam> <qname> <flag>: the record of <qname> with exactly <flag>.
 record_of() {
     awk -F '\t' -v q="$2" -v f="$3" '!/^@/ && $1 == q && $2 == f' "$1"
+}
+
+# unpaired_names <sam>: the names of the records without 0x1, in output order,
+# each followed by a space.
+unpaired_names() {
+    mem_cli_records "$1" | awk -F '\t' '$2 % 2 == 0 { printf "%s ", $1 }'
 }
 
 # overhang_clean <ref-bases> <read-bases>
@@ -460,10 +474,14 @@ mem_cli_mem "$tier" "$(out pairs_nosingle)" -p -I 300,30 "$ref" "$work/pairs_nos
 mem_cli_mem "$tier" "$(out pairs_2file)" -I 300,30 "$ref" "$work/pairs_r1.fq" "$work/pairs_r2.fq"
 mem_cli_same_file "-p interleaved equals two files" "$(out pairs_2file)" "$(out pairs_nosingle)"
 # -K 300: 300 bases at the single read (3 reads), so the even-count cut fell between qq/1 and qq/2.
-mem_cli_mem "$tier" "$(out pairs_k)" -p -K 300 -I 300,30 "$ref" "$work/pairs.fq"
+# The four runs compared below (-K 300 and -K 50, each with both readers) use --tie-break name:
+# the default tie-break ids move with the cut on input that mixes pairs and single reads, so
+# only the name-seeded ids make their SAMs equal by construction, not just because these reads
+# each have one best placement.
+mem_cli_mem "$tier" "$(out pairs_k)" -p -K 300 --tie-break name -I 300,30 "$ref" "$work/pairs.fq"
 mem_cli_expect "-p -K 300 splits no pair at the batch cut: only the single read lacks 0x1" "single " \
-    "$(mem_cli_records "$(out pairs_k)" | awk -F '\t' '$2 % 2 == 0 { printf "%s ", $1 }')"
-mem_cli_mem "$tier" "$(out pairs_k_legacy)" --legacy-reader -p -K 300 -I 300,30 "$ref" "$work/pairs.fq"
+    "$(unpaired_names "$(out pairs_k)")"
+mem_cli_mem "$tier" "$(out pairs_k_legacy)" --legacy-reader -p -K 300 --tie-break name -I 300,30 "$ref" "$work/pairs.fq"
 mem_cli_same_file "--legacy-reader -p -K 300 gives the default reader's SAM" \
     "$(out pairs_k)" "$(out pairs_k_legacy)"
 # --meth tags read 1 and read 2 by adjacency within a batch, so a split mate took read 1's.
@@ -473,9 +491,41 @@ cp "$ref" "$mref"
 mem_cli_index "$mref" --meth
 mem_cli_mem "$tier" "$(out pairs_meth)" --meth -p -K 300 -I 300,30 "$mref" "$work/pairs.fq"
 mem_cli_expect "--meth -p -K 300: only the single read lacks 0x1" "single " \
-    "$(mem_cli_records "$(out pairs_meth)" | awk -F '\t' '$2 % 2 == 0 { printf "%s ", $1 }')"
+    "$(unpaired_names "$(out pairs_meth)")"
 mem_cli_expect "--meth -p -K 300: qq/2 is converted as read 2" GA \
     "$(mem_cli_tag "$(mem_cli_primary "$(out pairs_meth)" qq 2)" XR)"
+# -K 50, below the read length: a batch is full at its first read. The cut then falls after
+# that read's mate, or before the next read when it has none (the single read), never
+# between qq/1 and qq/2. -I fixes the insert size and --tie-break name the tie-break ids, the
+# two things a cut can change, so the records are those of -K 300.
+mem_cli_mem "$tier" "$(out pairs_k50)" -p -K 50 --tie-break name -I 300,30 "$ref" "$work/pairs.fq"
+mem_cli_expect "-p -K 50 splits no pair: only the single read lacks 0x1" "single " \
+    "$(unpaired_names "$(out pairs_k50)")"
+mem_cli_same_file "-p -K 50 gives the -K 300 SAM" "$(out pairs_k)" "$(out pairs_k50)"
+mem_cli_mem "$tier" "$(out pairs_k50_legacy)" --legacy-reader -p -K 50 --tie-break name -I 300,30 "$ref" "$work/pairs.fq"
+mem_cli_same_file "--legacy-reader -p -K 50 gives the default reader's SAM" \
+    "$(out pairs_k50)" "$(out pairs_k50_legacy)"
+mem_cli_mem "$tier" "$(out pairs_meth_k50)" --meth -p -K 50 -I 300,30 "$mref" "$work/pairs.fq"
+mem_cli_expect "--meth -p -K 50: only the single read lacks 0x1" "single " \
+    "$(unpaired_names "$(out pairs_meth_k50)")"
+mem_cli_expect "--meth -p -K 50: qq/2 is converted as read 2" GA \
+    "$(mem_cli_tag "$(mem_cli_primary "$(out pairs_meth_k50)" qq 2)" XR)"
+# -p on input with no pair: the read-1 file (pp and qq, once each), then inR, the read with
+# three equal-score placements (block R). At -K 50 the reader looks at the next record after
+# every read and ends the batch before it; at the default size the file is one batch. The
+# records are the same: with no pair there is no insert-size estimate, and a single read's
+# default tie-break id is its index in the whole input (2 for inR), wherever the batches are
+# cut. inR is what checks the id: at -K 50 it is the first read of its batch, so an id counted
+# within the batch would be 0 and would seed another choice among its placements. Default
+# tie-break on purpose (no --tie-break name).
+cat "$work/pairs_r1.fq" "$work/xa.fq" > "$work/lone.fq"
+mem_cli_mem "$tier" "$(out lone)" -p "$ref" "$work/lone.fq"
+mem_cli_expect "-p with no pair: every read is single-end" "pp qq inR " "$(unpaired_names "$(out lone)")"
+mem_cli_mem "$tier" "$(out lone_k50)" -p -K 50 "$ref" "$work/lone.fq"
+mem_cli_same_file "-p -K 50 with no pair gives the one-batch SAM" "$(out lone)" "$(out lone_k50)"
+mem_cli_mem "$tier" "$(out lone_k50_legacy)" --legacy-reader -p -K 50 "$ref" "$work/lone.fq"
+mem_cli_same_file "--legacy-reader -p -K 50 with no pair gives the one-batch SAM" \
+    "$(out lone)" "$(out lone_k50_legacy)"
 
 if mem_cli_verdict; then
     echo "PASS: $MEM_CLI_VERDICT"

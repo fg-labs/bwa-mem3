@@ -29,9 +29,12 @@
 //   - bwa's trim_readno drops a trailing "/<digit>" from a name longer than two
 //     characters;
 //   - a batch stops once its bases reach the chunk size AND it holds an even
-//     number of records (under -p, smart_pair: AND no read waits for its mate,
-//     or at twice the chunk size); paired files are read in lockstep, interleaved (end 1,
+//     number of records; paired files are read in lockstep, interleaved (end 1,
 //     end 2, ...), and stop at the shorter file, with a warning on stderr;
+//   - under -p (smart pairing) a batch instead stops after the first template
+//     that brings its bases to the chunk size, a template being a pair or a
+//     lone read as bseq_classify finds them over the whole input, so the
+//     batches classify read for read as the whole input does;
 //   - a quality string of the wrong length, in either file of a pair, is a
 //     fatal error, and so is a gzip or BGZF stream cut at a member or block
 //     boundary: the default reader fails as it reads, the legacy one when
@@ -55,9 +58,11 @@
 
 #include "../gz_test_util.h"
 
+#include "bseq_pairing.h"
 #include "bwa.h"
 #include "fast_reader.h"
 #include "fast_reader_bseq.h"
+#include "fr_fastq.h"
 #include "kseq.h"
 #include "read_arena.h"
 #include "utils.h"
@@ -71,6 +76,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -99,6 +106,16 @@ std::string show(const std::vector<std::vector<Rec> > &batches) {
 }
 
 const char *kNull = "<null>";
+
+// Sets FR_FASTQ_TEST_BUFSZ, the size of the default reader's parser buffer
+// (read when a parser is made), for its scope; unset again on any exit from
+// it, a failed REQUIRE's throw included, so no later case inherits it.
+struct ParserBufferSize {
+    explicit ParserBufferSize(const char *bytes) { setenv("FR_FASTQ_TEST_BUFSZ", bytes, 1); }
+    ~ParserBufferSize() { unsetenv("FR_FASTQ_TEST_BUFSZ"); }
+    ParserBufferSize(const ParserBufferSize &) = delete;
+    ParserBufferSize &operator=(const ParserBufferSize &) = delete;
+};
 
 Rec rec(const char *name, const char *comment, const char *seq, const char *qual, int id) {
     Rec r;
@@ -145,11 +162,12 @@ std::vector<std::vector<Rec> > read_legacy(const std::string &f1, const std::str
     if (!f2.empty()) REQUIRE(g2 != NULL);
     kseq_t *k1 = kseq_init(g1), *k2 = g2 ? kseq_init(g2) : NULL;
     std::vector<std::vector<Rec> > batches;
+    int held = 0;  // the reader's -p state for k1, kept across the calls
     for (int guard = 0; guard < 1000; ++guard) {
         int n = 0;
         int64_t size = 0;
         read_arena_t *arena = NULL;
-        bseq1_t *seqs = bseq_read_orig(chunk, &n, k1, k2, &size, &arena, smart_pair);
+        bseq1_t *seqs = bseq_read_orig(chunk, &n, k1, k2, &size, &arena, smart_pair, &held);
         if (n == 0) {
             CHECK(seqs == NULL);
             CHECK(arena == NULL);
@@ -366,6 +384,47 @@ TEST_CASE("mem_io reader: FASTA and multi-line records and CRLF and blank lines"
     SUBCASE("an empty file") { check_all_codecs("", kWholeFile, {}); }
 }
 
+TEST_CASE("mem_io reader: the plain entry points read as the readers they wrap"
+          * doctest::test_suite("unit/mem_io")) {
+    // bseq_read_fast is bseq_read_fast_ex with -p off and no prefetch, and
+    // bseq_read_one_fasta_file is bseq_read_orig over one file: both give the
+    // records read_fast and read_legacy give, in one batch.
+    bwa_tests::TempDir dir;
+    const std::string text = "@a c1\nACGT\n+\nIIII\n@b\nGG\n+\n##\n@c\nT\n+\nI\n";
+    dir.write("in.fq", text);
+    const std::vector<std::vector<Rec> > expected{{
+        rec("a", "c1", "ACGT", "IIII", 0),
+        rec("b", NULL, "GG", "##", 1),
+        rec("c", NULL, "T", "I", 2),
+    }};
+
+    const char *err = NULL;
+    fast_reader_t *r = fast_reader_dopen(open(dir.file("in.fq").c_str(), O_RDONLY), &err);
+    CAPTURE(std::string(err ? err : ""));
+    REQUIRE(r != NULL);
+    void *k = fast_kseq_init(r);
+    int n = 0;
+    int64_t size = 0;
+    read_arena_t *arena = NULL;
+    bseq1_t *seqs = bseq_read_fast(1 << 20, &n, k, NULL, &size, &arena, 1);
+    CHECK(size == 7);
+    const std::vector<std::vector<Rec> > fast{drain(seqs, n, arena)};
+    fast_kseq_destroy(k);
+    fast_reader_close(r);
+    CHECK_MESSAGE(show(fast) == show(expected), show(fast));
+
+    gzFile g = gzopen(dir.file("in.fq").c_str(), "r");
+    REQUIRE(g != NULL);
+    n = 0;
+    size = 0;
+    arena = NULL;
+    seqs = bseq_read_one_fasta_file(1 << 20, &n, g, &size, &arena);
+    gzclose(g);
+    CHECK(size == 7);
+    const std::vector<std::vector<Rec> > legacy{drain(seqs, n, arena)};
+    CHECK_MESSAGE(show(legacy) == show(expected), show(legacy));
+}
+
 TEST_CASE("mem_io reader: batches end at the chunk size on an even record count"
           * doctest::test_suite("unit/mem_io")) {
     // Batching sits above the codec, so plain input is enough.
@@ -399,45 +458,305 @@ TEST_CASE("mem_io reader: batches end at the chunk size on an even record count"
     check_readers(dir.file("in.fq"), 20, b20);
 }
 
-TEST_CASE("mem_io reader: -p cuts a batch only where no read waits for its mate"
+namespace {
+
+// What bseq_classify makes of each read of `recs`, in input order: 'S' for a
+// single-end read, '1' and '2' for the two reads of a pair.
+std::string classify_roles(const std::vector<Rec> &recs) {
+    const int n = (int)recs.size();
+    std::vector<bseq1_t> seqs((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        memset(&seqs[(size_t)i], 0, sizeof(bseq1_t));
+        seqs[(size_t)i].name = const_cast<char *>(recs[(size_t)i].name.c_str());
+        seqs[(size_t)i].id = i;
+    }
+    int m[2] = {0, 0};
+    bseq1_t *sep[2] = {NULL, NULL};
+    bseq_classify(n, seqs.data(), m, sep);
+    std::string roles((size_t)n, '?');
+    for (int i = 0; i < m[0]; ++i) roles[(size_t)sep[0][i].id] = 'S';
+    for (int i = 0; i < m[1]; ++i) roles[(size_t)sep[1][i].id] = (i & 1) ? '2' : '1';
+    free(sep[0]);
+    free(sep[1]);
+    return roles;
+}
+
+std::vector<Rec> concat(const std::vector<std::vector<Rec> > &batches) {
+    std::vector<Rec> all;
+    for (const std::vector<Rec> &b : batches) all.insert(all.end(), b.begin(), b.end());
+    return all;
+}
+
+// name|seq of every read, in order: the reads themselves, without the
+// per-batch ids.
+std::string reads_of(const std::vector<Rec> &recs) {
+    std::string out;
+    for (const Rec &r : recs) out += r.name + "|" + r.seq + "\n";
+    return out;
+}
+
+// Interleaved FASTQ of `n_templates` random templates with reads of 1 to 9
+// bases: a pair (name/1, name/2), a lone read, three reads of one name, or
+// two pairs of one name in a row. `lone_per_8` of 8 templates are not a plain
+// pair (0: pairs only).
+std::string random_interleaved(unsigned seed, int n_templates, int lone_per_8) {
+    std::mt19937 rng(seed);
+    std::string text;
+    int serial = 0;
+    const auto read = [&](const std::string &name) {
+        const size_t len = 1 + rng() % 9;
+        std::string seq;
+        for (size_t i = 0; i < len; ++i) seq += "ACGT"[rng() % 4];
+        text += "@" + name + "\n" + seq + "\n+\n" + std::string(len, 'I') + "\n";
+    };
+    for (int t = 0; t < n_templates; ++t) {
+        const std::string name = "r" + std::to_string(serial++);
+        const unsigned kind = (int)(rng() % 8) < lone_per_8 ? 1 + rng() % 3 : 0;
+        if (kind == 1) {
+            read(name);  // a lone read
+        } else {
+            read(name + "/1");
+            read(name + "/2");
+            if (kind == 2) read(name + "/3");  // the third read of a name
+            if (kind == 3) {                    // the same name again, as a pair
+                read(name + "/1");
+                read(name + "/2");
+            }
+        }
+    }
+    return text;
+}
+
+}  // namespace
+
+TEST_CASE("mem_io reader: -p cuts a batch only between templates"
           * doctest::test_suite("unit/mem_io")) {
-    // 2-base reads. smart_pair keeps bseq_classify's state across the batch: a
-    // read waits until the next read has its name, and the third read of a name
-    // waits again.
+    // 2-base reads. Under -p a batch ends after the template that fills it: a
+    // pair, or a lone read, which the reader recognizes by the record after it.
     bwa_tests::TempDir dir;
     std::string text;
     const char *names[] = {"s", "a/1", "a/2", "b/1", "b/2", "w", "x", "y", "z"};
     for (const char *nm : names) text += std::string("@") + nm + "\nAC\n+\nII\n";
     dir.write("in.fq", text);
     // Chunk 4: the even-count cut would end the first batch between a/1 and
-    // a/2; here it ends after a/2 (odd count), then after b/2; w..z hold no
-    // pair, so that batch ends at 8 bases, twice the chunk.
-    const std::vector<std::vector<Rec> > by_pair{
+    // a/2; here it ends after a/2 (odd count), then after b/2. w..z are lone
+    // reads: each batch ends with the read that fills it, at the chunk size.
+    const std::vector<std::vector<Rec> > by_template{
         {rec("s", NULL, "AC", "II", 0), rec("a", NULL, "AC", "II", 1), rec("a", NULL, "AC", "II", 2)},
         {rec("b", NULL, "AC", "II", 0), rec("b", NULL, "AC", "II", 1)},
-        {rec("w", NULL, "AC", "II", 0), rec("x", NULL, "AC", "II", 1), rec("y", NULL, "AC", "II", 2),
-         rec("z", NULL, "AC", "II", 3)}};
-    CHECK(show(read_legacy(dir.file("in.fq"), "", 4, 1)) == show(by_pair));
-    CHECK(show(read_fast(dir.file("in.fq"), "", 4, 1, 1)) == show(by_pair));
+        {rec("w", NULL, "AC", "II", 0), rec("x", NULL, "AC", "II", 1)},
+        {rec("y", NULL, "AC", "II", 0), rec("z", NULL, "AC", "II", 1)}};
+    CHECK(show(read_legacy(dir.file("in.fq"), "", 4, 1)) == show(by_template));
+    CHECK(show(read_fast(dir.file("in.fq"), "", 4, 1, 1)) == show(by_template));
 
-    // Chunk 6 on c/1 c/2 c/3 d/1 d/2: c/3 waits after the pair c/1 c/2 closes,
-    // so the batch runs on to d/2.
+    // Chunk 1, below one read's length, after a lone read: one template per
+    // batch, and no pair is split (cutting at an even count, or after a fixed
+    // number of further reads, splits every pair here).
+    const std::vector<std::vector<Rec> > one_template_each{
+        {rec("s", NULL, "AC", "II", 0)},
+        {rec("a", NULL, "AC", "II", 0), rec("a", NULL, "AC", "II", 1)},
+        {rec("b", NULL, "AC", "II", 0), rec("b", NULL, "AC", "II", 1)},
+        {rec("w", NULL, "AC", "II", 0)},
+        {rec("x", NULL, "AC", "II", 0)},
+        {rec("y", NULL, "AC", "II", 0)},
+        {rec("z", NULL, "AC", "II", 0)}};
+    CHECK(show(read_legacy(dir.file("in.fq"), "", 1, 1)) == show(one_template_each));
+    CHECK(show(read_fast(dir.file("in.fq"), "", 1, 1, 1)) == show(one_template_each));
+
+    // Chunk 6 on c/1 c/2 c/3 d/1 d/2: the pair c/1 c/2 does not fill the
+    // batch, c/3 does and is a lone read (d/1 follows), so the batch ends there.
     dir.write("tri.fq", "@c/1\nAC\n+\nII\n@c/2\nAC\n+\nII\n@c/3\nAC\n+\nII\n"
                         "@d/1\nAC\n+\nII\n@d/2\nAC\n+\nII\n");
     const std::vector<std::vector<Rec> > tri{
-        {rec("c", NULL, "AC", "II", 0), rec("c", NULL, "AC", "II", 1), rec("c", NULL, "AC", "II", 2),
-         rec("d", NULL, "AC", "II", 3), rec("d", NULL, "AC", "II", 4)}};
+        {rec("c", NULL, "AC", "II", 0), rec("c", NULL, "AC", "II", 1), rec("c", NULL, "AC", "II", 2)},
+        {rec("d", NULL, "AC", "II", 0), rec("d", NULL, "AC", "II", 1)}};
     CHECK(show(read_legacy(dir.file("tri.fq"), "", 6, 1)) == show(tri));
     CHECK(show(read_fast(dir.file("tri.fq"), "", 6, 1, 1)) == show(tri));
 
-    // Chunk 1, below one read's length: pairs only still give one pair per
-    // batch, as the even-count cut does (the 2x fallback waits for an even count).
-    dir.write("pairs.fq", "@a/1\nAC\n+\nII\n@a/2\nAC\n+\nII\n@b/1\nAC\n+\nII\n@b/2\nAC\n+\nII\n");
-    const std::vector<std::vector<Rec> > one_pair_each{
-        {rec("a", NULL, "AC", "II", 0), rec("a", NULL, "AC", "II", 1)},
-        {rec("b", NULL, "AC", "II", 0), rec("b", NULL, "AC", "II", 1)}};
-    CHECK(show(read_legacy(dir.file("pairs.fq"), "", 1, 1)) == show(one_pair_each));
-    CHECK(show(read_fast(dir.file("pairs.fq"), "", 1, 1, 1)) == show(one_pair_each));
+    // A record left for the next batch keeps its name as first read: only one
+    // "/<digit>" is removed from a/1/2, so it still pairs with a/1/1.
+    dir.write("suffix.fq", "@q\nAC\n+\nII\n@a/1/2\nAC\n+\nII\n@a/1/1\nAC\n+\nII\n");
+    const std::vector<std::vector<Rec> > suffix{
+        {rec("q", NULL, "AC", "II", 0)},
+        {rec("a/1", NULL, "AC", "II", 0), rec("a/1", NULL, "AC", "II", 1)}};
+    CHECK(show(read_legacy(dir.file("suffix.fq"), "", 1, 1)) == show(suffix));
+    CHECK(show(read_fast(dir.file("suffix.fq"), "", 1, 1, 1)) == show(suffix));
+}
+
+TEST_CASE("mem_io reader: -p batches classify as the whole input does, at any chunk size"
+          * doctest::test_suite("unit/mem_io")) {
+    // The property the -p cut exists for: bseq_classify sees one batch at a
+    // time, so a read's role (single-end, first or second of a pair) must be
+    // the same batch by batch as over the whole input. Random input with lone
+    // reads, triples and repeated pairs; chunk sizes from below one read to
+    // above the input; both readers.
+    bwa_tests::TempDir dir;
+    const int64_t chunks[] = {1, 2, 3, 5, 8, 9, 10, 13, 21, 34, 100, kWholeFile};
+    for (unsigned seed = 1; seed <= 6; ++seed) {
+        const int lone_per_8 = seed == 6 ? 8 : (int)seed;  // seed 6: no plain pair at all
+        dir.write("mixed.fq", random_interleaved(seed, 120, lone_per_8));
+        const std::vector<Rec> whole = concat(read_fast(dir.file("mixed.fq"), "", kWholeFile, 0, 1));
+        const std::string whole_roles = classify_roles(whole);
+        REQUIRE(whole.size() >= 120);
+        for (const int64_t chunk : chunks) {
+            CAPTURE(seed);
+            CAPTURE(chunk);
+            const std::vector<std::vector<Rec> > fast = read_fast(dir.file("mixed.fq"), "", chunk, 0, 1);
+            const std::vector<std::vector<Rec> > legacy =
+                without_comments(read_legacy(dir.file("mixed.fq"), "", chunk, 1));
+            // The two readers cut at the same reads.
+            CHECK(show(legacy) == show(fast));
+            // So does the default reader when its parser's buffer is smaller
+            // than a record, a few records, or a batch: a record given back
+            // was then read across refills, which move the buffer under it.
+            // Two inputs and three chunk sizes (a record given back at every
+            // read, at some reads, at none) keep this within the unit budget.
+            if (seed <= 2 && (chunk == 1 || chunk == 13 || chunk == kWholeFile)) {
+                for (const char *bufsz : {"7", "64", "300"}) {
+                    CAPTURE(std::string(bufsz));
+                    const ParserBufferSize small(bufsz);
+                    CHECK(show(read_fast(dir.file("mixed.fq"), "", chunk, 0, 1)) == show(fast));
+                }
+            }
+            // No read is lost, repeated or moved by the cut.
+            CHECK(reads_of(concat(fast)) == reads_of(whole));
+            // Batch by batch, every read has the role it has in the whole input.
+            std::string roles;
+            for (const std::vector<Rec> &b : fast) roles += classify_roles(b);
+            CHECK(roles == whole_roles);
+            // A batch is no larger than it must be: every batch but the last
+            // reaches the chunk size, and none does without its last template.
+            size_t at = 0;
+            REQUIRE(roles.size() == whole_roles.size());
+            for (size_t b = 0; b < fast.size(); ++b) {
+                REQUIRE(!fast[b].empty());
+                int64_t bases = 0, last_template = 0;
+                for (size_t i = 0; i < fast[b].size(); ++i) bases += fast[b][i].l_seq;
+                const size_t last = fast[b].size() - 1;
+                last_template = fast[b][last].l_seq;
+                // last > 0: a batch that starts with the second read of a pair
+                // (a split pair) fails the roles check above, not this index.
+                if (last > 0 && whole_roles[at + last] == '2') last_template += fast[b][last - 1].l_seq;
+                if (b + 1 < fast.size()) CHECK(bases >= chunk);
+                CHECK(bases - last_template < chunk);
+                at += fast[b].size();
+            }
+        }
+    }
+    // Input with only pairs is cut where the even-count rule cuts it.
+    dir.write("pairs.fq", random_interleaved(7, 120, 0));
+    for (const int64_t chunk : chunks) {
+        CAPTURE(chunk);
+        const std::string even_count = show(read_fast(dir.file("pairs.fq"), "", chunk, 0, 0));
+        CHECK(show(read_fast(dir.file("pairs.fq"), "", chunk, 0, 1)) == even_count);
+        CHECK(show(without_comments(read_legacy(dir.file("pairs.fq"), "", chunk, 1))) == even_count);
+        CHECK(show(without_comments(read_legacy(dir.file("pairs.fq"), "", chunk, 0))) == even_count);
+    }
+}
+
+TEST_CASE("mem_io reader: a record's name is compared with a stored name as strcmp compares stored names"
+          * doctest::test_suite("unit/mem_io")) {
+    // bseq_name_is_stored takes the record's name by length (no NUL after it).
+    CHECK(bseq_name_is_stored("abc", "abcXYZ", 3));
+    CHECK_FALSE(bseq_name_is_stored("abc", "abcXYZ", 4));  // the stored name is a prefix
+    CHECK_FALSE(bseq_name_is_stored("abc", "abcXYZ", 2));  // the record's name is a prefix
+    CHECK_FALSE(bseq_name_is_stored("abc", "abd", 3));
+    CHECK(bseq_name_is_stored("", "x", 0));
+    CHECK_FALSE(bseq_name_is_stored("", "x", 1));
+    // A name with a NUL byte is stored, and compared, up to that byte.
+    const char with_nul[] = {'a', 'b', '\0', 'c', 'd'};
+    CHECK(bseq_name_is_stored("ab", with_nul, sizeof(with_nul)));
+    CHECK_FALSE(bseq_name_is_stored("ab\0cd", "abc", 3));
+    CHECK_FALSE(bseq_name_is_stored("a", with_nul, sizeof(with_nul)));
+}
+
+TEST_CASE("mem_io reader: the shared -p rules: the read-number trim and bseq_classify's state"
+          * doctest::test_suite("unit/mem_io")) {
+    // One "/<digit>" comes off a name longer than two bytes, and nothing else.
+    CHECK(bseq_trim_readno_len("ab/1", 4) == 2);
+    CHECK(bseq_trim_readno_len("a/1/2", 5) == 3);
+    CHECK(bseq_trim_readno_len("/1", 2) == 2);
+    CHECK(bseq_trim_readno_len("a/x", 3) == 3);
+    CHECK(bseq_trim_readno_len("a1", 2) == 2);
+    CHECK(bseq_trim_readno_len("", 0) == 0);
+    // bseq_pair_waits follows bseq_classify read by read: the reads it leaves
+    // waiting when the next read has another name (or there is none) are the
+    // single-end ones. Four reads of one name are two pairs; three are a pair
+    // and a single read.
+    const char *names[] = {"a", "a", "b", "c", "c", "c", "d", "d", "d", "d", "e"};
+    const int n = 11;
+    std::vector<Rec> recs;
+    std::vector<bseq1_t> seqs((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        recs.push_back(rec(names[i], NULL, "A", "I", i));
+        memset(&seqs[(size_t)i], 0, sizeof(bseq1_t));
+        seqs[(size_t)i].name = const_cast<char *>(names[i]);
+    }
+    std::string roles;
+    int waits = 0;
+    for (int i = 0; i < n; ++i) {
+        const int before = waits;
+        waits = bseq_pair_waits(waits, seqs.data(), i + 1);
+        if (before && waits) roles[roles.size() - 1] = 'S';  // the read before had no mate
+        roles += waits ? '1' : '2';
+    }
+    if (waits) roles[roles.size() - 1] = 'S';
+    CHECK(roles == "12S12S1212S");
+    CHECK(roles == classify_roles(recs));
+}
+
+TEST_CASE("mem_io reader: fr_fastq_unget gives back one record, once"
+          * doctest::test_suite("unit/mem_io")) {
+    bwa_tests::TempDir dir;
+    // Three records of 400 bases, longer than the largest buffer below. The
+    // second record's sequence and quality span two lines, so its slices are
+    // in the parser's scratch when it is given back.
+    const std::string sa(400, 'A'), sb1(250, 'C'), sb2(150, 'G'), sc(400, 'T');
+    const std::string qa(400, 'I'), qb1(250, 'J'), qb2(150, 'K'), qc(400, 'L');
+    dir.write("in.fq", "@a x\n" + sa + "\n+\n" + qa + "\n@b\n" + sb1 + "\n" + sb2 + "\n+\n" + qb1 + "\n" + qb2
+                           + "\n@c\n" + sc + "\n+\n" + qc + "\n");
+    const std::string a = "a|x|" + sa + "|" + qa, b = "b||" + sb1 + sb2 + "|" + qb1 + qb2, c = "c||" + sc + "|" + qc;
+    const auto text = [](const fr_fastq_rec_t &x) {
+        return std::string(x.name, x.name_l) + "|" + std::string(x.comment, x.comment_l) + "|"
+               + std::string(x.seq, x.seq_l) + "|" + std::string(x.qual, x.qual_l);
+    };
+    // At the default buffer the file is read at once. With a buffer of 7, 64
+    // or 300 bytes (the parser reads the size at init) every record is scanned
+    // across refills, which move the bytes already read: the record given
+    // back must be found where they moved to.
+    for (const char *bufsz : {"", "7", "64", "300"}) {
+        CAPTURE(std::string(bufsz));
+        const char *err = NULL;
+        fast_reader_t *fr = fast_reader_dopen(open(dir.file("in.fq").c_str(), O_RDONLY), &err);
+        REQUIRE(fr != NULL);
+        // The guard only has to cover the init, where the size is read.
+        std::unique_ptr<ParserBufferSize> small(*bufsz ? new ParserBufferSize(bufsz) : nullptr);
+        fr_fastq_t *p = fr_fastq_init(fr);
+        small.reset();
+        fr_fastq_rec_t r;
+        CHECK(fr_fastq_unget(p) == 0);  // nothing read yet
+        REQUIRE(fr_fastq_next(p, &r) == 1);
+        CHECK(text(r) == a);
+        CHECK(fr_fastq_unget(p) == 1);
+        CHECK(fr_fastq_unget(p) == 0);  // one level: already given back
+        REQUIRE(fr_fastq_next(p, &r) == 1);
+        CHECK(text(r) == a);
+        REQUIRE(fr_fastq_next(p, &r) == 1);
+        CHECK(text(r) == b);
+        CHECK(fr_fastq_unget(p) == 1);
+        REQUIRE(fr_fastq_next(p, &r) == 1);
+        CHECK(text(r) == b);
+        REQUIRE(fr_fastq_next(p, &r) == 1);
+        CHECK(text(r) == c);
+        CHECK(fr_fastq_unget(p) == 1);  // the last record of the input
+        REQUIRE(fr_fastq_next(p, &r) == 1);
+        CHECK(text(r) == c);
+        CHECK(fr_fastq_next(p, &r) == 0);
+        CHECK(fr_fastq_unget(p) == 0);  // the last call returned no record
+        CHECK(fr_fastq_next(p, &r) == 0);
+        fr_fastq_destroy(p);
+        fast_reader_close(fr);
+    }
 }
 
 TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
@@ -500,8 +819,11 @@ namespace {
 // silenced, no core file) and closes the input as `mem` does, and returns the
 // child's wait status: a reader that rejects the input, or an input whose
 // close reports an error (err_gzclose, for the legacy reader), exits with
-// EXIT_FAILURE.
-int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = "") {
+// EXIT_FAILURE. With first_batch_only the child instead exits with
+// kFirstBatchReturned as soon as a call returns a batch.
+const int kFirstBatchReturned = 9;
+int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = "", int64_t chunk = 1 << 20,
+                  int smart_pair = 0, bool first_batch_only = false) {
     return bwa_tests::run_in_child([&] {
         int n = 0;
         int64_t size = 0;
@@ -510,7 +832,11 @@ int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = ""
             gzFile g1 = gzopen(f1.c_str(), "r"), g2 = f2.empty() ? NULL : gzopen(f2.c_str(), "r");
             if (g1 == NULL || (!f2.empty() && g2 == NULL)) _exit(4);
             kseq_t *k1 = kseq_init(g1), *k2 = g2 ? kseq_init(g2) : NULL;
-            while (bseq_read_orig(1 << 20, &n, k1, k2, &size, &arena, 0) != NULL && n > 0) arena = NULL;
+            int held = 0;
+            while (bseq_read_orig(chunk, &n, k1, k2, &size, &arena, smart_pair, &held) != NULL && n > 0) {
+                if (first_batch_only) _exit(kFirstBatchReturned);
+                arena = NULL;
+            }
             kseq_destroy(k1);
             err_gzclose(g1);
             if (k2) {
@@ -522,7 +848,10 @@ int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = ""
             fast_reader_t *r2 = f2.empty() ? NULL : fast_reader_dopen(open(f2.c_str(), O_RDONLY), NULL);
             if (r1 == NULL || (!f2.empty() && r2 == NULL)) _exit(4);
             void *k1 = fast_kseq_init(r1), *k2 = r2 ? fast_kseq_init(r2) : NULL;
-            while (bseq_read_fast(1 << 20, &n, k1, k2, &size, &arena, 1) != NULL && n > 0) arena = NULL;
+            while (bseq_read_fast_ex(chunk, &n, k1, k2, &size, &arena, 1, 0, smart_pair) != NULL && n > 0) {
+                if (first_batch_only) _exit(kFirstBatchReturned);
+                arena = NULL;
+            }
         }
     });
 }
@@ -585,6 +914,19 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
         const int pair_ok = read_in_child(leg, dir.file("good.fq"), dir.file("good.fq"));
         CHECK(WIFEXITED(pair_ok));
         CHECK(WEXITSTATUS(pair_ok) == 0);
+        // Under -p at chunk 1, s fills its batch and waits, so the reader looks
+        // at the next record to settle it. That record is malformed: the
+        // error is fatal there, before the batch with s is returned (it is not
+        // put off to the next call). With a good second record the first
+        // batch is returned.
+        dir.write("lookahead_bad.fq", "@s\nAC\n+\nII\n@t\nACGT\n+\nII\n");
+        dir.write("lookahead_ok.fq", "@s\nAC\n+\nII\n@t\nACGT\n+\nIIII\n");
+        const int ahead_bad = read_in_child(leg, dir.file("lookahead_bad.fq"), "", 1, 1, true);
+        CHECK(WIFEXITED(ahead_bad));
+        CHECK(WEXITSTATUS(ahead_bad) == EXIT_FAILURE);  // not kFirstBatchReturned
+        const int ahead_ok = read_in_child(leg, dir.file("lookahead_ok.fq"), "", 1, 1, true);
+        CHECK(WIFEXITED(ahead_ok));
+        CHECK(WEXITSTATUS(ahead_ok) == kFirstBatchReturned);
     }
 }
 

@@ -104,7 +104,7 @@ static void check(const char *label, int copy_comment, int paired, const char *e
     if (p2) { unlink(p2); free(p2); }
 }
 
-/* Drive the readno-suffix trim (fr_trim_readno_len) through the adapter, which
+/* Drive the readno-suffix trim (bseq_trim_readno_len, src/bseq_pairing.h) through the adapter, which
  * fr_fastq_diff_test never does (the parser doesn't trim). Boundaries: a bare
  * trailing "/<digit>" is stripped ("a/1" -> "a"), but a name too short to have
  * anything before the suffix is kept ("/1", length 2, l>2 guard fails), and a

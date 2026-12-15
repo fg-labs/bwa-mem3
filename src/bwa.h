@@ -140,10 +140,17 @@ extern "C" {
      * and must read_arena_destroy() it after the chunk is fully consumed. At
      * EOF (return NULL) *arena_out is set to NULL and there is nothing to free.
      * See read_arena.h and the PIPE-F6 note for the ownership contract.
-     * smart_pair (-p): cut only where no read waits for its mate (see
-     * bseq_read_fast_ex). */
+     *
+     * smart_pair (-p, one interleaved input): cut the batch only between
+     * templates, as bseq_read_fast_ex documents; 0 is the even-record-count
+     * cut. With it, `held` must point to this reader's state for ks1_: an int
+     * the caller owns, sets to 0 before the first call and passes to every
+     * call on the same ks1_ (kseq_t has no room for it). *held is 1 between
+     * two calls when ks1_ still holds a record the earlier call read and left
+     * for the next batch. `held` is not read when smart_pair is 0, and
+     * smart_pair has no effect with a second input (ks2_ != NULL). */
     bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
-                            read_arena_t **arena_out, int smart_pair);
+                            read_arena_t **arena_out, int smart_pair, int *held);
 
     bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_,
                        void *ks2_, FILE* fpp, int len,

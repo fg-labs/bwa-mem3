@@ -17,7 +17,8 @@
  *     sequence length.
  *
  * Slice pointers returned by fr_fastq_next() reference parser-internal storage
- * and are valid only until the next fr_fastq_next() / fr_fastq_destroy() call.
+ * and are valid only until the next fr_fastq_next() / fr_fastq_unget() /
+ * fr_fastq_destroy() call.
  */
 #ifndef FR_FASTQ_H
 #define FR_FASTQ_H
@@ -61,6 +62,20 @@ void fr_fastq_destroy(fr_fastq_t *p);
  *                 stops the batch in both cases, as the kseq path did via
  *                 `kseq_read(...) >= 0`. */
 int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec);
+
+/* Give back the record the last fr_fastq_next() call returned, so that the
+ * next call returns it again (parsed again from the same bytes: the caller
+ * sees the same record, at new slice pointers). For a caller that must look at
+ * one record to decide where a batch ends, and leave that record to the next
+ * batch.
+ *
+ * One level only: it applies to the latest fr_fastq_next() call on `p`, which
+ * must have returned 1, and a record can be given back once. Returns 1 when
+ * the record was given back, 0 when there is none to give back (no call yet,
+ * the last call did not return a record, or it was already given back); the
+ * parser is then unchanged. The slices of the record given back are no longer
+ * valid. */
+int fr_fastq_unget(fr_fastq_t *p);
 
 #ifdef __cplusplus
 }
