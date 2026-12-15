@@ -523,7 +523,8 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/bwa_shm.o src/bwa_hugepages.o src/bwa_thp.o src/bwa_sparse_buf.o src/simd_dispatch.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o src/fatal_exit.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
-			src/rescue_band_avx512.o src/alt_lift.o src/fastq_list.o
+			src/rescue_band_avx512.o src/alt_lift.o src/pestat.o src/pestat_file.o \
+			src/fastq_list.o
 
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
 # and linked directly via KERNEL_TIER_OBJS_LINK. The dispatch wrappers in
@@ -1357,6 +1358,7 @@ src/version.h: FORCE
 
 src/main.o: src/version.h
 src/fastmap.o: src/version.h
+src/pestat.o: src/version.h
 
 # Baseline ISA tier for non-kernel TUs in the x86 single-binary build.
 # avx2 is the minimum (and default): every host that runs bwa-mem3 in
@@ -2293,7 +2295,7 @@ clean: pgo-clean profile-clean lto-clean
 #   - the `SIMD floor:` / `SIMD runtime:` lines (vary by build arch and host
 #     CPU: avx2/avx512bw on x86, neon on arm64).
 # Any future host-dependent line must be added here too.
-DOCS_CLI_SUBCMDS := index mem shm re-sa tsa16 version
+DOCS_CLI_SUBCMDS := index mem shm re-sa tsa16 pestat version
 
 docs:
 	cd docs && mdbook build

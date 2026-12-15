@@ -34,6 +34,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <stdint.h>
 #include <stddef.h>
 #include <limits.h>   /* PATH_MAX */
+#include <sys/stat.h>
 
 /* "BWAMEM2\0" interpreted as a little-endian uint64_t:
  *   'B'=0x42 'W'=0x57 'A'=0x41 'M'=0x4D 'E'=0x45 'M'=0x4D '2'=0x32 '\0'=0x00
@@ -229,6 +230,10 @@ extern "C" {
 	 * given load can attach it: bwa_shm_attach also refuses, e.g., a seed-only
 	 * stage when the load needs the packed reference. */
 	int       bwa_shm_test_complete(const char *prefix);
+	/* The identity of the POSIX segment `prefix`'s basename is staged as, for
+	 * a caller that must not write over it (`pestat -o`). 0 with *st set, or
+	 * -1 when there is none. */
+	int       bwa_shm_segment_stat(const char *prefix, struct stat *st);
 	/* bns_only=true stages a SEED-only segment (D3 --meth): the FM-index + BNS
 	 * are packed, but PAC is omitted (a zero-length section) because
 	 * `mem --meth` never reads the seed pac. REF_STRING (.0123) is zero-length

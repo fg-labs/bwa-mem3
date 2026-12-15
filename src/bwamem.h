@@ -306,7 +306,8 @@ typedef struct mem_opt_t {
      * non---meth run). A snapshot rather than bntseq's is_alt because -j clears
      * that, and the prune loses the primary-assembly hit of a read from an ALT
      * copy whether or not ALT contigs are treated as such afterwards. Owned by
-     * the caller (main_mem); mem_opt_t only points at it. */
+     * the caller (main_mem or pestat, via mem_meth_prune_alt_marks); mem_opt_t
+     * only points at it. */
     const uint8_t *meth_prune_alt;
     int    meth_chem;       // methylation chemistry (--meth=emseq|taps|5base): meth_chem_t.
                             // Selects the XM:Z call polarity and the defaults that
