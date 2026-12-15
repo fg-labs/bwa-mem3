@@ -145,11 +145,76 @@ run of the hg38 150 bp WGS A/B on Graviton4 (NEON) and Zen 4 (AVX-512BW). The
 equivalence contract's batch-size qualification applies as to any run
 ([equivalence](../whats-different/equivalence.md)).
 
+#### Staged index checked against the disk
+
+A segment is named by the basename of `<idxbase>` only, so `ref.fa` in two
+directories, or one directory's files rebuilt from another reference, map to the
+same segment. To tell them apart, `mem` compares the segment's content with the
+index files on disk before attaching:
+
+- from `.ann`, `.amb` and `.alt`: the reference length, the contig names,
+  descriptions (the text after a name, which `mem -V` writes as `XR:Z`),
+  offsets and lengths, the ambiguous-base (N) runs and the ALT flags;
+- from `<idxbase>.bwt.2bit.64`: the reference length, the base counts, the
+  sentinel row, and 256 suffix-array samples at rows spread evenly over the
+  index.
+
+When they differ, `mem` prints a `[W::bwa_shm_attach] the index staged in shared
+memory as '<name>' does not match the index files at '<idxbase>' (...) ... Not
+attaching it, so a private copy loads from disk` warning naming the difference
+and loads the index from disk: that run aligns to the files on disk, with its
+own copy. Likewise `bwa-mem3 shm <idxbase>`, when the segment of that basename
+does not match, fails (exit 1) with `[E::bwa_shm_stage] an index named as
+'<idxbase>' is already in shm and does not match the index files at that prefix
+(...) ... Run bwa-mem3 shm -d first` rather than reporting it already staged.
+
+Because content is compared, not file identity, an identical copy of the index
+in another directory, files that were only touched, and the same files through
+another mount all attach. The check needs no change to the segment, so it
+applies to segments staged by earlier releases too. Each `mem` process that
+attaches parses `.ann` and `.amb`, which takes time in proportion to the number
+of contigs and N runs, and makes a fixed number of small reads of
+`.bwt.2bit.64` (a few hundred, whatever the size of the index). Each of those
+reads can be its own disk or network read when the file is not in the page
+cache. The SA sample rate is not compared (the samples are compared
+at rows both rates hold): after [`re-sa`](re-sa.md), or under a `shm -u` stage,
+a staged segment is still attached and keeps serving its own rate, so drop and
+restage to use a new one. Alignment records do not depend on the rate, except
+under `--compat=bwa-mem2`, where a read whose suffix-array walk reaches the
+sentinel row can be placed elsewhere at another rate (see
+[`mem --compact-occ`](mem.md#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-opt-in)).
+
+The check is a safety net, not a guarantee, so the rule stays: run
+`bwa-mem3 shm -d` before re-building an index. What it does and does not see:
+
+- It sees another reference, and a rebuild that changes a contig name,
+  description, length or order, an N run, an ALT flag, the reference length or
+  its G+C count (any substitution other than A↔T or C↔G changes that count).
+- The suffix-array samples see nearly every other change of sequence (an A↔T
+  or C↔G substitution, a contig reverse-complemented or rotated in place):
+  even one changed base moves many rows of the index. They are a sample, not a
+  digest of the reference, so a change of a base or two can, rarely, fall
+  between the compared rows and go unseen; the stale segment is then attached.
+- A segment staged with `--low-memory` holds no row samples (it stages the
+  text-sampled suffix array, which the check does not compare), so for it a
+  change that keeps the contigs, the length and the G+C count is not seen.
+- Files that are missing or unreadable are not compared: without
+  `.bwt.2bit.64` only the contigs are compared, and without `.ann`, `.amb` or
+  `.pac` only the FM-index. A prefix with no index files at all (the files
+  were removed after staging, or the path is mistyped) attaches whatever
+  segment has its basename. A `.bwt.2bit.64` that is cut short, its trailing
+  SA-rate tag included, does not match.
+- A missing `.alt` is compared as it loads, as naming no ALT contig: a segment
+  staged with ALT contigs is not attached at a prefix without the `.alt`, and
+  the reverse. An `.alt` that exists but cannot be opened leaves the ALT flags
+  uncompared. Like the rest of the contig table, it is compared only when
+  `.ann`, `.amb` and `.pac` are readable.
+
 ### `-d` — destroy all segments
 
 Removes every registered bwa-mem3 shared-memory segment on the machine. This is
-the correct clean-up command after a batch job and the required step before
-re-building the index (see the footgun warning below).
+the correct clean-up command after a batch job and the step to take before
+re-building the index (see the warning below).
 The exceptions are segments it cannot safely remove: one whose unlink fails
 (another user's, for example), one whose header cannot be read, and a
 `--huge-pages` segment that cannot be removed or identified (another user's,
@@ -649,12 +714,17 @@ above).
 
 ## Notes / Gotchas
 
-> **Warning — No staleness check — always destroy before re-indexing**
+> **Warning — Drop and restage when you re-index**
 >
-> There is no staleness check. If you re-run `bwa-mem3 index ref.fa` after
-> staging, the on-disk index files will not match the in-memory segment, but
-> `bwa-mem3 mem` will still attach to the stale segment and silently produce
-> incorrect alignments. Always run `bwa-mem3 shm -d` before re-indexing.
+> If you re-run `bwa-mem3 index ref.fa` after staging, the on-disk index files
+> no longer match the in-memory segment. Always run `bwa-mem3 shm -d` before
+> re-indexing, then stage again so runs share the new index. As a safety net,
+> `bwa-mem3 mem` compares a staged segment with the files on disk (see
+> [Staged index checked against the disk](#staged-index-checked-against-the-disk))
+> and, when it sees a difference, does not attach the segment and loads its own
+> copy from disk, so every run pays for the load and the memory. The comparison
+> samples the index and is not a guarantee: a stale segment it does not tell
+> apart is attached, and reads are aligned to the old reference.
 >
 > **Note — Platform limits**
 >

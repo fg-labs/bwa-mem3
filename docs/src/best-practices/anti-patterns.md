@@ -5,14 +5,20 @@ unnecessary failures when using bwa-mem3.
 
 ## Re-indexing without dropping the shared-memory segment
 
-> **Warning — Footgun**
+> **Warning — Drop the segment before you re-index**
 >
-> `bwa-mem3 shm` does not detect stale segments. If you re-run `bwa-mem3 index`
-> after a shared-memory segment is already staged, the on-disk index files will
-> not match the in-memory segment. `bwa-mem3 mem` will attach to the stale
-> segment and produce incorrect alignments without any warning.
+> If you re-run `bwa-mem3 index` after a shared-memory segment is already
+> staged, the on-disk index files no longer match the in-memory segment.
+> `bwa-mem3 mem` compares the two before attaching and, when it sees a
+> difference, prints a `[W::bwa_shm_attach] ... Not attaching it` warning and
+> loads the index from disk: that run aligns to the files on disk, but every
+> such run pays for its own private copy (more memory, slower start).
+> Restaging the prefix without dropping fails with an `[E::bwa_shm_stage]`
+> error. The comparison is a safety net, not a guarantee (see below): a segment
+> it takes for the index on disk is attached, and reads are then aligned to
+> the old reference with no warning.
 >
-> Always run `bwa-mem3 shm -d` before re-indexing:
+> Always run `bwa-mem3 shm -d` before re-indexing, then stage again:
 >
 > ```bash
 > bwa-mem3 shm -d &&
@@ -20,12 +26,29 @@ unnecessary failures when using bwa-mem3.
 >   bwa-mem3 shm ref.fa
 > ```
 >
-> There is no automatic staleness check in the implementation. The segment name
-> is derived from the reference basename only; no content hash or modification
-> timestamp is stored.
+> The segment name is derived from the index prefix's basename only. No content
+> hash or modification time is stored; instead, `mem` compares the staged
+> contig names, descriptions, offsets, lengths, ambiguous-base runs and ALT
+> flags with `.ann`, `.amb` and `.alt`, and the staged reference length, base
+> counts, sentinel row and a fixed sample of suffix-array values with
+> `<prefix>.bwt.2bit.64`. Because content is compared, not file identity, an
+> identical copy of the index in another directory, or files that were only
+> touched, still attach. `re-sa` changes none of the compared content, so a
+> staged segment is still attached after it and keeps serving the old SA
+> sample rate.
+>
+> What the comparison does not see: it samples the FM-index and never reads
+> the reference sequence itself, so a rebuild that keeps every contig name and
+> length and changes only a base or two can, rarely, go unnoticed (and, for a
+> segment staged with `--low-memory`, which holds no row samples, so
+> can any same-length change that keeps the G+C count). Index files that are
+> missing or unreadable are not compared (a missing `.alt` is compared as
+> naming no ALT contig), and a prefix with no index files at all attaches
+> whatever segment has its basename. See
+> [`shm`](../cli/shm.md#staged-index-checked-against-the-disk).
 
-To confirm that no stale segments are staged, use `bwa-mem3 shm -l` before
-running any indexing step.
+To see which indexes are staged, use `bwa-mem3 shm -l` before running any
+indexing step.
 
 ## Forgetting to initialize submodules
 

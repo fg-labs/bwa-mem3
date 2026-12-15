@@ -60,8 +60,11 @@ auto-attach instead of re-reading from disk. For meth indices, pass
 the same plain `<idxbase>` to all three commands plus `--meth` on
 `index`, `shm`, and `mem` (the c2t suffix is auto-appended).
 
-Footgun: if you re-build the index, run `bwa-mem3 shm -d` first.
-There is no staleness check -- a stale segment will silently mis-align.
+Re-indexing: run `bwa-mem3 shm -d` first, then stage the new index.
+`mem` compares a staged index with the files at its prefix (contigs,
+length, base counts, a sample of the suffix array) and loads from
+disk with a warning when they differ; that is a safety net, not a
+digest of the reference.
 
 Interrupted stage: `shm -l` marks it `incomplete` and `mem` loads
        from disk; rerun `bwa-mem3 shm <idxbase>` to reclaim and restage.

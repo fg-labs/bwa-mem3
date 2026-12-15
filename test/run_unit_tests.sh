@@ -73,7 +73,7 @@ run_or_skip() {
     case "$name" in
         shm_thp_advise_test) expected='shm_thp_advise_test: OK (staging and attached segment VmFlags have hg at both ends)' ;;
         shm_round_trip_test | shm_meth_test) expected='OK' ;;
-        shm_compact_occ_test | shm_compact_occ_hugepage_test | shm_hugepage_warn_test) expected="PASS: $name" ;;
+        shm_compact_occ_test | shm_compact_occ_hugepage_test | shm_hugepage_warn_test | shm_staged_identity_test) expected="PASS: $name" ;;
         libsais_chr22_diff_test) expected='OK: libsais_chr22_diff (all 5 artifacts match baseline)' ;;
         libsais_hg38_slice_diff_test) expected='OK: libsais_hg38_slice_diff (10 Mbp slice all 5 artifacts match baseline)' ;;
         meth_sidecar_enrich_test) expected='PASS: --meth carries original-reference @SQ identity tags (SN+LN matched) and @CO provenance' ;;
@@ -787,6 +787,8 @@ run_or_skip shm_round_trip_test "$HERE/shm_round_trip_test.sh"
 run_or_skip shm_meth_test "$HERE/shm_meth_test.sh"
 # shm --compact-occ (stage, attach, layout mismatches) against the disk path.
 run_or_skip shm_compact_occ_test "$HERE/shm_compact_occ_test.sh"
+# A staged index is not used for another index of its basename (content check).
+run_or_skip shm_staged_identity_test "$HERE/shm_staged_identity_test.sh"
 # The shm small-pages warning (Linux; SKIP elsewhere) against the host's mount.
 run_or_skip shm_hugepage_warn_test "$HERE/shm_hugepage_warn_test.sh"
 

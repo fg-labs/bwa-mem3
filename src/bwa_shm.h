@@ -253,7 +253,15 @@ extern "C" {
 	 * BWAMEM3_SHM_HUGE_PAGES_AMD=1 is set); where kernel.shm_rmid_forced
 	 * would remove the segment when the stager exits, or cannot be read; and
 	 * when the index is
-	 * already staged on other pages (it is left as it is). */
+	 * already staged on other pages (it is left as it is).
+	 * Already staged: returns 0 without staging again when the complete
+	 * segment of the prefix's basename holds the requested layout and matches
+	 * the index files at `prefix`; -1, leaving it as it is, when it holds
+	 * another layout or does not match them (the comparison bwa_shm_attach
+	 * makes: another directory's index of that file name, or these files
+	 * rebuilt since the stage). When the staged segment cannot be mapped for
+	 * that comparison, returns 0 with a warning that it was not compared (a
+	 * later attach still compares it). */
 	int       bwa_shm_stage(const char *prefix, bool bns_only = false,
 	                        int target_sa_compx = -1,
 	                        int n_threads = 1,
@@ -285,11 +293,28 @@ extern "C" {
 	 * rather than attached for a load that would exit on it.
 	 * cp_layout: a BWA_SHM_CP_LAYOUT_* the caller can use, so a segment of
 	 * another layout is declined (NULL, with a note); -1 takes any, and the
-	 * caller reads which with bwa_shm_segment_layout. */
+	 * caller reads which with bwa_shm_segment_layout.
+	 * The segment is found by the basename of `prefix`, and the index files at
+	 * `prefix` say whether it is theirs: the call reads <prefix>.bwt.2bit.64
+	 * (its header, sentinel row and a fixed number of SA samples) and parses
+	 * <prefix>.ann, .amb and .alt, and declines (NULL, with a
+	 * [W::bwa_shm_attach] line) a segment whose contigs, reference length, base
+	 * counts, sentinel row or sampled SA values differ from them. It compares
+	 * content, not file identity, and samples the FM-index: it is not a digest
+	 * of the reference. Of each sampled SA value only the low 32 bits are
+	 * compared, and a `--low-memory` stage holds no row samples, so none are
+	 * compared for it: an attach does not show that the full SA values at the
+	 * sampled rows match. A missing or unreadable .bwt.2bit.64 is not compared,
+	 * nor is the contig table unless .ann, .amb and .pac all open (with none of
+	 * them, any segment of that basename is attached); a missing .alt is
+	 * compared as naming no ALT contig, so a segment staged with ALT contigs is
+	 * declined, and an .alt that exists and does not open leaves the ALT flags
+	 * uncompared. A
+	 * malformed .ann or .amb ends the process, as a disk load of it does. */
 	uint8_t  *bwa_shm_attach(const char *prefix, size_t *len_out,
 	                         size_t *map_len_out = NULL,
 	                         bool need_pac = false,
-	                         int cp_layout = -1);                    /* NULL if not staged */
+	                         int cp_layout = -1);                    /* NULL if not staged or declined */
 	void      bwa_shm_detach(uint8_t *base, size_t map_len);
 	/* Whether the range [addr, addr + len) of an attached segment's mapping
 	 * (map_len bytes at map) is on huge pages: 1 if the mapping is a hugetlb

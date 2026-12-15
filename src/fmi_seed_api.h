@@ -195,7 +195,9 @@ FmiSeed       *fmi_seed_open(const char *prefix);
  * when it holds the layout the call names; a stage of the other layout (`shm
  * --compact-occ`, or a default stage under FMI_SEED_LAYOUT_COMPACT) is not
  * attached, and the index loads from disk, next to the stage, with a
- * [W::bwa_shm_attach] line on stderr. */
+ * [W::bwa_shm_attach] line on stderr. The same holds for a stage that does not
+ * match the index files at `prefix` (another index of that file name: see
+ * bwa_shm_attach). */
 FmiSeed       *fmi_seed_open_layout(const char *prefix, int layout);
 void           fmi_seed_close(FmiSeed *h);                   /* delete */
 /* The checkpoints, one record per 64 rows ((ref_seq_len >> 6) + 1 of them), in

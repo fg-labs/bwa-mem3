@@ -31,6 +31,7 @@
 #include "macro.h"         /* SA_COMPX */
 #include "bntseq.h"        /* bntseq_t, bns_restore, bns_destroy */
 #include "utils.h"         /* err_fread_noeof, err_fclose, xopen */
+#include "io_utils.h"      /* pread_all */
 #include "bwa_madvise.h"   /* bwamem_madv_hugepage */
 #include "simd_dispatch.h" /* bwa3_host_cpu_identity */
 #include "bwa_thp.h"       /* bwa_smaps_vma_*, bwa_proc_read_stream: the shared smaps reader */
@@ -2418,6 +2419,354 @@ static int staged_layout_check(const char *func, const char *prefix,
     return -1;
 }
 
+/* How many suffix-array samples staged_fmi_differs compares, at rows spread
+ * evenly over the index: that many 4-byte reads of the file, whatever its size
+ * (each possibly its own page on a cold cache), of values that depend on the
+ * whole text. A changed base changes the rank of
+ * the suffixes that start at or just before it, and every row between a
+ * suffix's old and new rank then holds another suffix, so even one
+ * substitution moves runs of rows: from under 1% to over half of all rows in
+ * the single-base edits tried on a small reference, a tenth or more in most.
+ * 256 rows saw every one of those edits (64 missed about one in fifteen); the
+ * shortest runs can still fall between two compared rows. */
+#define BWA_SHM_IDENTITY_SA_ROWS 256
+
+/* <prefix><suffix> into `out` (PATH_MAX bytes): false when it does not fit.
+ * The staged-index comparison skips such a file, where path_concat2 would end
+ * the run on a prefix that a load can still attach. */
+static bool staged_cmp_path(char *out, const char *prefix, const char *suffix)
+{
+    const int n = std::snprintf(out, PATH_MAX, "%s%s", prefix, suffix);
+    return n >= 0 && n < PATH_MAX;
+}
+
+/* Whether the FM-index staged at `base` differs from <prefix>.bwt.2bit.64:
+ * true, with the reason in `why`, when the file's reference length, base
+ * counts or sentinel row differ from the segment's FMI_SCALARS, when a base
+ * count is out of range, when one of BWA_SHM_IDENTITY_SA_ROWS suffix-array
+ * samples differs, or when the file is not complete: its size is neither the
+ * tagged layout's nor, at the default SA rate, the untagged legacy one's (a
+ * file cut short, a partial SA-rate tag), or a read ends before that size.
+ *
+ * The scalars alone do not fix the indexed text. It is the reference followed
+ * by its reverse complement, so the counts record only its length and its G+C
+ * count, and the sentinel row (the rank of the whole text) moves only for a
+ * change near the start of the first contig: an A<->T or C<->G substitution,
+ * or a contig reverse-complemented or rotated in place, keeps all seven. The
+ * samples are what tells those apart. They are compared at rows that both
+ * sample rates hold (a row's SA value does not depend on the rate), so a
+ * segment densified by `shm -u`, or a file rewritten by `re-sa` since the
+ * stage, still matches; only the low 32 bits of a sample are compared (the
+ * section the segment stores as the file does). A `shm --low-memory` segment
+ * holds no row samples, so for it the scalars are all that is compared. The
+ * check samples the index and is not a digest of it: a change that leaves the
+ * scalars and every compared row alone (a single substituted base, rarely) is
+ * not seen.
+ *
+ * The SA sample rate itself is not compared, and the staged one is used.
+ * Alignment records do not depend on it, except under --compat=bwa-mem2,
+ * where a read whose LF walk reaches the sentinel row can be placed elsewhere
+ * at another rate (see docs/src/cli/mem.md, --compact-occ). False when the
+ * file cannot be opened or read (missing, unreadable, an I/O error, or a path
+ * too long: nothing to compare, so the run uses the segment, as it always
+ * has) or the segment has no usable scalars (the load reports that). Never
+ * exits: the SA rate is found as detect_sa_compx finds it, without its exit on
+ * a failed read. */
+static bool staged_fmi_differs(const uint8_t *base, const char *prefix, char *why, size_t why_len)
+{
+    uint64_t off = 0, size = 0;
+    if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_SCALARS, &off, &size) != 0 ||
+        size != BWA_SHM_FMI_SCALARS_BYTES)
+        return false;
+    /* reference_seq_len, count[5] (+1-adjusted), sentinel_index, sa_compx */
+    int64_t staged[8];
+    static_assert(sizeof staged == BWA_SHM_FMI_SCALARS_BYTES, "FMI_SCALARS is eight int64_t");
+    std::memcpy(staged, base + off, sizeof staged);
+
+    char path[PATH_MAX];
+    if (!staged_cmp_path(path, prefix, CP_FILENAME_SUFFIX)) return false;
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    /* A read that fails on an I/O error leaves the file uncompared, as one
+     * that cannot be opened is; one that ends before the size fstat gave means
+     * the file is not complete. */
+    enum { READ_OK, READ_ERROR, READ_SHORT } state = READ_OK;
+    auto read_at = [&](void *buf, size_t len, int64_t at) {
+        if (state != READ_OK) return false;
+        if (pread_all(fd, buf, len, (off_t)at)) return true;
+        state = errno != 0 ? READ_ERROR : READ_SHORT;
+        return false;
+    };
+    struct stat st;
+    int64_t disk[7];
+    int64_t compx = SA_COMPX;   /* the file's SA sample rate shift */
+    Bwt2bitLayout file = {};
+    if (fstat(fd, &st) != 0)
+        state = READ_ERROR;
+    else if (read_at(disk, 6 * sizeof(int64_t), 0) &&
+             (disk[0] <= 0 || disk[0] > BWA_SHM_MAX_REF_SEQ_LEN))
+        state = READ_SHORT;
+    if (state == READ_OK) {
+        /* The rate and the exact layout, as detect_sa_compx and fmi_bwt_size_ok
+         * find them for a disk load: a trailing tag that gives a layout of
+         * exactly the file's size, or else the untagged legacy layout at the
+         * default rate. Any other size, a tag cut short included, is a file a
+         * disk load refuses. */
+        const int64_t file_size = (int64_t)st.st_size;
+        int64_t tag = -1;
+        if (file_size >= (int64_t)(2 * sizeof(int64_t)) &&
+            read_at(&tag, sizeof tag, file_size - (int64_t)sizeof tag) && tag >= 0 &&
+            tag <= CP_SHIFT && fmi_bwt2bit_layout(disk[0], (int)tag).total_bytes == file_size)
+            compx = tag;
+        file = fmi_bwt2bit_layout(disk[0], (int)compx);
+        if (state == READ_OK && file.total_bytes != file_size &&
+            !(compx == SA_COMPX && file.off_sa_compx_tag == file_size))
+            state = READ_SHORT;
+        read_at(&disk[6], sizeof(int64_t), file.off_sentinel);
+    }
+    bool differs = false;
+    if (state == READ_OK) {
+        /* A raw count is in [0, reference_seq_len - 1], as bwa_shm_compute
+         * requires of a fresh stage; checked before the +1 so that an
+         * out-of-range one cannot overflow. */
+        for (int i = 1; i <= 5 && !differs; ++i) {
+            if (disk[i] < 0 || disk[i] > disk[0] - 1) {
+                std::snprintf(why, why_len, "%s holds a base count out of range (%lld, for "
+                              "%lld bases)", path, (long long)disk[i], (long long)disk[0]);
+                differs = true;
+            }
+        }
+    }
+    if (state == READ_OK && !differs) {
+        for (int i = 1; i <= 5; ++i) disk[i] += 1;   /* as staged: see bwa_shm_compute */
+        if (disk[0] != staged[0]) {
+            std::snprintf(why, why_len, "%s indexes %lld bases and the staged index %lld", path,
+                          (long long)disk[0], (long long)staged[0]);
+            differs = true;
+        } else if (std::memcmp(disk, staged, sizeof disk) != 0) {
+            std::snprintf(why, why_len, "%s and the staged index hold other base counts or "
+                          "another sentinel row (another reference of the same length)", path);
+            differs = true;
+        }
+    }
+    /* The samples, when the segment holds row samples of the size its scalars
+     * give (the load reports one that does not). */
+    uint64_t off_ls = 0, sz_ls = 0;
+    const int64_t staged_compx = staged[7];
+    if (state == READ_OK && !differs &&
+        bwa_shm_section_find(base, BWA_SHM_SEC_FMI_SA_LS, &off_ls, &sz_ls) == 0 && sz_ls != 0 &&
+        staged_compx >= 0 && staged_compx <= CP_SHIFT &&
+        sz_ls == (uint64_t)((staged[0] >> staged_compx) + 1) * sizeof(uint32_t)) {
+        const int64_t shift = std::max(compx, staged_compx);   /* rows both rates sample */
+        const int64_t n_rows = (staged[0] >> shift) + 1;
+        int64_t last = -1;
+        for (int k = 0; k < BWA_SHM_IDENTITY_SA_ROWS && state == READ_OK && !differs; ++k) {
+            /* Mid-interval rows: row 0 is the sentinel suffix, whose value the
+             * length comparison above has already fixed. */
+            const int64_t i = n_rows * (2 * k + 1) / (2 * BWA_SHM_IDENTITY_SA_ROWS);
+            if (i == last) continue;   /* fewer rows than samples asked for */
+            last = i;
+            const int64_t row = i << shift;
+            uint32_t on_disk = 0, in_shm = 0;
+            const bool got = read_at(&on_disk, sizeof on_disk,
+                                     file.off_ls_word + (row >> compx) * (int64_t)sizeof(uint32_t));
+            std::memcpy(&in_shm, base + off_ls + (uint64_t)(row >> staged_compx) * sizeof(uint32_t),
+                        sizeof in_shm);
+            if (got && on_disk != in_shm) {
+                std::snprintf(why, why_len, "%s and the staged index hold other suffix-array "
+                              "samples (another reference of the same length and base "
+                              "composition)", path);
+                differs = true;
+            }
+        }
+    }
+    close(fd);
+    if (state == READ_ERROR) return false;
+    if (state == READ_SHORT) {
+        std::snprintf(why, why_len, "%s is not a complete FM-index file", path);
+        return true;
+    }
+    return differs;
+}
+
+/* Whether the contig table staged at `base` differs from <prefix>.ann, .amb
+ * and .alt: true, with the reason in `why`, when the reference length, seed,
+ * a contig's name, description (the text after the name, which `mem -V`
+ * writes as XR:Z), offset, length, hole count or ALT flag, or a hole, differs.
+ * An .alt that is missing is compared as it loads, as one that names no
+ * contig: a run at a prefix without it is not ALT-aware, so a segment staged
+ * with ALT contigs is not the index that run would load. An .alt that exists
+ * and cannot be opened is not: its ALT flags are not compared. False when
+ * .ann, .amb or .pac cannot be opened (missing, unreadable or a path too long:
+ * nothing to compare, so the run uses the segment, as it always has) or when
+ * the segment's contig table is unusable (the load reports that). The files
+ * are opened here and parsed from those streams, so one that goes away
+ * between the two does not end the run. A malformed .ann or .amb ends the run
+ * in bns_restore_metadata_fp, as a disk load of it would. */
+static bool staged_bns_differs(const uint8_t *base, const char *prefix, char *why, size_t why_len)
+{
+    uint64_t off_bns = 0, sz_bns = 0, off_ambs = 0, sz_ambs = 0, off_anns = 0, sz_anns = 0,
+             off_names = 0, sz_names = 0;
+    if (bwa_shm_section_find(base, BWA_SHM_SEC_BNS_STRUCT, &off_bns, &sz_bns) != 0 ||
+        sz_bns != sizeof(bntseq_t) ||
+        bwa_shm_section_find(base, BWA_SHM_SEC_BNS_AMBS, &off_ambs, &sz_ambs) != 0 ||
+        bwa_shm_section_find(base, BWA_SHM_SEC_BNS_ANNS, &off_anns, &sz_anns) != 0 ||
+        bwa_shm_section_find(base, BWA_SHM_SEC_BNS_NAMES, &off_names, &sz_names) != 0)
+        return false;
+    bntseq_t staged;
+    std::memcpy(&staged, base + off_bns, sizeof staged);
+    if (!indexEle::shm_bns_ok(&staged, sz_ambs, sz_anns, NULL, 0)) return false;
+    std::vector<bntann1_t> anns((size_t)staged.n_seqs);
+    if (staged.n_seqs > 0) std::memcpy(anns.data(), base + off_anns, (size_t)sz_anns);
+    if (!indexEle::shm_names_walk((const char *)(base + off_names), sz_names, staged.n_seqs,
+                                  anns.data(), NULL, 0))
+        return false;
+    std::vector<bntamb1_t> ambs((size_t)staged.n_holes);
+    if (staged.n_holes > 0) std::memcpy(ambs.data(), base + off_ambs, (size_t)sz_ambs);
+
+    /* Opened after the allocations above, which can throw. */
+    struct Streams {
+        FILE *f[4] = { NULL, NULL, NULL, NULL };   /* .ann, .amb, .pac, .alt */
+        ~Streams() { for (FILE *fp : f) if (fp != NULL) std::fclose(fp); }
+    } in;
+    static const char *const suffixes[4] = { ".ann", ".amb", ".pac", ".alt" };
+    char paths[2][PATH_MAX];   /* .ann and .amb, for bns_restore_metadata_fp's messages */
+    char path[PATH_MAX];
+    for (int k = 0; k < 3; ++k) {
+        char *p = k < 2 ? paths[k] : path;
+        if (!staged_cmp_path(p, prefix, suffixes[k]) || (in.f[k] = std::fopen(p, "r")) == NULL)
+            return false;
+    }
+    /* Compare the ALT flags when the .alt opens or is missing; not when it
+     * exists and cannot be opened (its contents are unknown). */
+    bool alt_known = staged_cmp_path(path, prefix, suffixes[3]);
+    if (alt_known && (in.f[3] = std::fopen(path, "r")) == NULL) alt_known = errno == ENOENT;
+
+    bntseq_t *disk = bns_restore_metadata_fp(paths[0], in.f[0], paths[1], in.f[1], in.f[3]);
+    if (disk == NULL) return false;
+    const char *const ann_path = paths[0];
+    bool differs = true;
+    if (disk->l_pac != staged.l_pac || disk->n_seqs != staged.n_seqs) {
+        std::snprintf(why, why_len, "%s describes %d contigs of %lld bases and the staged index "
+                      "%d of %lld", ann_path, disk->n_seqs, (long long)disk->l_pac, staged.n_seqs,
+                      (long long)staged.l_pac);
+    } else if (disk->seed != staged.seed || disk->n_holes != staged.n_holes) {
+        std::snprintf(why, why_len, "%s and the staged index hold other ambiguous-base runs",
+                      ann_path);
+    } else {
+        differs = false;
+        for (int i = 0; i < staged.n_seqs && !differs; ++i) {
+            const bntann1_t &d = disk->anns[i], &s = anns[(size_t)i];
+            if (d.len != s.len || std::strcmp(d.name, s.name) != 0) {
+                std::snprintf(why, why_len, "contig %d is '%s' (%d bases) in %s and '%s' (%d "
+                              "bases) in the staged index", i + 1, d.name, d.len, ann_path, s.name,
+                              s.len);
+                differs = true;
+            } else if (d.offset != s.offset || d.n_ambs != s.n_ambs || d.gi != s.gi ||
+                       std::strcmp(d.anno, s.anno) != 0) {
+                std::snprintf(why, why_len, "contig '%s' has another offset, ambiguous-base "
+                              "count, GI or description in %s than in the staged index", d.name,
+                              ann_path);
+                differs = true;
+            } else if (alt_known && d.is_alt != 0 && s.is_alt == 0) {
+                std::snprintf(why, why_len, "contig '%s' is an ALT contig in %s.alt and not in "
+                              "the staged index", d.name, prefix);
+                differs = true;
+            } else if (alt_known && d.is_alt == 0 && s.is_alt != 0) {
+                std::snprintf(why, why_len, "contig '%s' is an ALT contig in the staged index "
+                              "and %s.alt does not name it, or is missing", d.name, prefix);
+                differs = true;
+            }
+        }
+        for (int i = 0; i < staged.n_holes && !differs; ++i) {
+            const bntamb1_t &d = disk->ambs[i], &s = ambs[(size_t)i];
+            if (d.offset != s.offset || d.len != s.len || d.amb != s.amb) {
+                std::snprintf(why, why_len, "%s.amb and the staged index hold other "
+                              "ambiguous-base runs", prefix);
+                differs = true;
+            }
+        }
+    }
+    bns_destroy(disk);
+    return differs;
+}
+
+/* Whether the index staged at `base` is another index than the one on disk at
+ * `prefix`: the segment is found by the basename of the prefix alone, so
+ * another directory's index of that file name, or these files rebuilt from
+ * another reference since the stage, would otherwise be used in their place.
+ * Compares content, not file identity: an identical copy, a touched file or
+ * another mount of the same files still matches. What cannot be read is not
+ * compared: the FM-index when .bwt.2bit.64 is missing or unreadable (an I/O
+ * error), the contig table when .ann, .amb or .pac is, the ALT flags when an
+ * .alt exists and cannot be opened, so a prefix with no index files at all
+ * matches any segment of its basename. A .bwt.2bit.64 that opens and is cut
+ * short does not match. Returns true, with the reason in `why`, when they
+ * differ. */
+static bool staged_differs_from_disk(const uint8_t *base, const char *prefix, char *why,
+                                     size_t why_len)
+{
+    return staged_fmi_differs(base, prefix, why, why_len) ||
+           staged_bns_differs(base, prefix, why, why_len);
+}
+
+/* staged_differs_from_disk, releasing the mapping `m` of `len` bytes before
+ * rethrowing when it throws (std::bad_alloc), so a caller that catches it does
+ * not keep the mapping. */
+static bool staged_differs_from_disk_or_detach(uint8_t *m, size_t len, const char *prefix,
+                                               char *why, size_t why_len)
+{
+    try {
+        return staged_differs_from_disk(m, prefix, why, why_len);
+    } catch (...) {
+        bwa_shm_detach(m, len);
+        throw;
+    }
+}
+
+/* For the complete segment of `prefix` at idx_path, whose header the caller
+ * read as `hdr`: -1 with an error when it holds another index than the one on
+ * disk at `prefix` (staged_differs_from_disk), else 0. Also 0, with a warning
+ * that it was not compared, when that cannot be told: the segment cannot be
+ * mapped, or was staged anew since hdr was read. A `mem` that cannot map it
+ * loads from disk, and one that can makes this check itself. */
+static int staged_content_check(const char *func, const char *prefix, const char *idx_path,
+                                const bwa_shm_header_t *hdr)
+{
+    void *m = (void *)-1;   /* MAP_FAILED, and huge_attach's failure */
+    const char *unused;
+    if (is_huge_stub(hdr)) {
+        m = huge_attach(hdr, NULL, &unused);
+    } else {
+        const int fd = shm_open(idx_path, O_RDONLY, 0);
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && (uint64_t)st.st_size >= hdr->total_size)
+            m = mmap(NULL, (size_t)hdr->total_size, PROT_READ, MAP_SHARED, fd, 0);
+        if (fd >= 0) close(fd);
+        if (m != MAP_FAILED && std::memcmp(m, hdr, sizeof *hdr) != 0) {
+            munmap(m, (size_t)hdr->total_size);
+            m = MAP_FAILED;
+        }
+    }
+    if (m == MAP_FAILED) {
+        std::fprintf(stderr, "[W::%s] an index named as '%s' is already in shm and could not be "
+                     "mapped to compare it with the index files at that prefix; leaving it as it "
+                     "is (bwa-mem3 mem compares it before attaching it)\n", func, prefix);
+        return 0;
+    }
+    char why[512];
+    const bool differs = staged_differs_from_disk_or_detach((uint8_t *)m,
+                                                            (size_t)hdr->total_size, prefix, why,
+                                                            sizeof why);
+    bwa_shm_detach((uint8_t *)m, (size_t)hdr->total_size);
+    if (!differs) return 0;
+    std::fprintf(stderr, "[E::%s] an index named as '%s' is already in shm and does not match "
+                 "the index files at that prefix (%s): it was staged from another index of that "
+                 "file name, or these files have changed since. Run bwa-mem3 shm -d first (it "
+                 "drops every staged index) to stage this one\n", func, prefix, why);
+    return -1;
+}
+
 int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
                   int n_threads, bool huge, bool compact, bool low_memory)
 {
@@ -2445,7 +2794,8 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     /* 0. Already staged: skip the disk reads and the lock. Step 2 decides. */
     bwa_shm_header_t hdr;
     if (bwa_shm_test(prefix) == 1 && segment_state(idx_path, &hdr) == SEG_COMPLETE)
-        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0
+        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0 ||
+               staged_content_check(__func__, prefix, idx_path, &hdr) != 0
                ? -1 : report_already_staged(prefix, &hdr, huge);
 
     /* 1. Compute the layout (loads BNS; peeks scalars from the FMI file). */
@@ -2510,7 +2860,11 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     const int probe_errno = errno;
     if (state == SEG_COMPLETE && ctl_find(g.ctl, name) != NULL) {
         g.unlock();   /* the header is copied: report without holding the stager lock */
-        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0
+        /* Outside the lock: the check maps the segment and reads index files.
+         * A segment staged anew since hdr was read is not judged (the check
+         * compares the header it maps with hdr). */
+        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0 ||
+               staged_content_check(__func__, prefix, idx_path, &hdr) != 0
                ? -1 : report_already_staged(prefix, &hdr, huge);
     }
     if (state == SEG_COMPLETE || state == SEG_BAD) {   /* never adopt or replace it */
@@ -3079,6 +3433,24 @@ uint8_t *bwa_shm_attach(const char *prefix, size_t *len_out, size_t *map_len_out
         bwa_shm_detach((uint8_t *)m, len);
         return NULL;
     }
+    /* The segment is found by the basename of `prefix` alone: decline one
+     * that holds another index than the files at `prefix` (another directory's
+     * index of that file name, or these files rebuilt since the stage), so the
+     * load reads the disk rather than aligning to the wrong reference. Last of
+     * the declines, as the only one that reads files. */
+    {
+        char why[512];
+        if (staged_differs_from_disk_or_detach((uint8_t *)m, len, prefix, why, sizeof why)) {
+            std::fprintf(stderr, "[W::%s] the index staged in shared memory as '%s' does not "
+                         "match the index files at '%s' (%s): it was staged from another index "
+                         "of that file name, or these files have changed since. Not attaching it, "
+                         "so a private copy loads from disk. To share this index, run bwa-mem3 "
+                         "shm -d (which drops every staged index) and stage it again\n",
+                         __func__, name, prefix, why);
+            bwa_shm_detach((uint8_t *)m, len);
+            return NULL;
+        }
+    }
 
     /* The magic load above touched the first page. A 1 GB segment is on huge
      * pages by construction. */
@@ -3259,8 +3631,11 @@ static void print_shm_usage(void)
         "auto-attach instead of re-reading from disk. For meth indices, pass\n"
         "the same plain `<idxbase>` to all three commands plus `--meth` on\n"
         "`index`, `shm`, and `mem` (the c2t suffix is auto-appended).\n\n"
-        "Footgun: if you re-build the index, run `bwa-mem3 shm -d` first.\n"
-        "There is no staleness check -- a stale segment will silently mis-align.\n\n"
+        "Re-indexing: run `bwa-mem3 shm -d` first, then stage the new index.\n"
+        "`mem` compares a staged index with the files at its prefix (contigs,\n"
+        "length, base counts, a sample of the suffix array) and loads from\n"
+        "disk with a warning when they differ; that is a safety net, not a\n"
+        "digest of the reference.\n\n"
         "Interrupted stage: `shm -l` marks it `incomplete` and `mem` loads\n"
         "       from disk; rerun `bwa-mem3 shm <idxbase>` to reclaim and restage.\n"
         "       Stagers hold a named POSIX semaphore only for a few ms of\n"

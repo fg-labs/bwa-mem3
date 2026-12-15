@@ -895,17 +895,21 @@ characters is unchanged by construction, on every host and SIMD tier: the
 length of the name buffer is the only change to the reader, and it is not
 reached by a shorter name.
 
-The flags are set when the index is loaded from disk, so an ordinary run on an
-index staged in shared memory keeps the flags of the build that staged it, like
-the rest of the staged index (there is no staleness check). A `--meth` run reads
-the ALT flags it uses for chaining, primary selection, MAPQ and `--alt-project`
-from the original reference's `.ann` and `.alt` on disk on every run, so staging
-does not affect them there. No release from before this change stages a segment
-this build attaches: the segment versions differ, so the index is loaded from
-disk. An ordinary run on a segment staged by an unreleased build from before
-this change needs the segment dropped and restaged only if the index has such a
-name. `bwa-mem3 shm -d` drops **every** staged index, not just that one, so
-restage each index later runs need; see
+The flags are set when the index is loaded from disk, and a segment staged in
+shared memory holds the flags of the build that staged it, like the rest of the
+staged index. Before attaching, an ordinary run compares the staged ALT flags
+with the `.alt` on disk (a missing `.alt` names no ALT contig), when `.ann`,
+`.amb` and `.pac` are readable; when they differ
+(an edited or removed `.alt`, or a segment staged by an unreleased build from
+before this change for an index with such a name), it loads the index from disk
+instead, so the flags it uses match the files on disk, and each run loads its
+own copy until the index is dropped and restaged.
+A `--meth` run reads the ALT flags it uses for chaining, primary selection, MAPQ
+and `--alt-project` from the original reference's `.ann` and `.alt` on disk on
+every run, so staging does not affect them there. No release from before this
+change stages a segment this build attaches: the segment versions differ, so the
+index is loaded from disk. `bwa-mem3 shm -d` drops **every** staged index, not
+just the one to restage, so restage each index later runs need; see
 [Quick start: shared-memory index](../getting-started/quick-shm.md).
 
 Default genomic EM-seq retains conversion-blind MAPQ. Source-path repricing

@@ -159,6 +159,13 @@ extern "C" {
      * reference-length-scaled position table. Validate file/header consistency
      * before calling bns_build_pos2rid if the consumer needs that table. */
     bntseq_t *bns_restore_metadata(const char *prefix);
+    /* The same metadata from streams the caller opened, and closes, on the
+     * .ann and .amb (the names only label messages), and on the .alt when
+     * fp_alt is not NULL (NULL flags no ALT contig). Opens no file, so it
+     * never exits on one it cannot open, and leaves fp_pac NULL. A malformed
+     * or unreadable .ann or .amb still ends the process, as in bns_restore. */
+    bntseq_t *bns_restore_metadata_fp(const char *ann_filename, FILE *fp_ann,
+                                      const char *amb_filename, FILE *fp_amb, FILE *fp_alt);
 	/* Build the .pac path bns_restore opens for `prefix` ("<prefix>.pac") into
 	 * `out` (sized `outsz`, e.g. PATH_MAX); aborts if it would not fit. */
 	void bns_pac_path(char *out, size_t outsz, const char *prefix);
