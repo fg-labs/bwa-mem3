@@ -41,6 +41,16 @@
 #     1, error last, and the records of the slices before it written, in order;
 #   - --legacy-reader (no read-ahead) with a malformed first record: exit 1
 #     with bseq_read_orig's error last;
+#   - a FASTQ that ends inside a record's header or sequence line, before its
+#     '+' line, after complete FASTQ records (#874): cut inside the sequence,
+#     at its end, after the header line, inside the header, and at the '@';
+#     single-end, the 2nd file of a pair, the 2nd file while draining after
+#     the 1st ended, -p, gzip, and in a later -K batch, each under both
+#     readers: exit 1 with the reader's error last, as for a cut inside the
+#     quality line; '@'-headed FASTA (no '+' line anywhere, with and without a
+#     final newline), a FASTQ whose only record is cut (which cannot be told
+#     from it), and a FASTQ and a FASTA whose last line has no newline: exit
+#     0, every record, under both readers;
 #   - paired files with different read counts: exit 0 with the "fewer
 #     sequences" warning and the records --legacy-reader (no read-ahead)
 #     gives, so the pairing, not only the count; with an empty 1st file (the
@@ -301,6 +311,7 @@ E2='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd inpu
 E5='[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record 5)'
 ED='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended'
 EL='[bseq_read_orig] malformed FASTQ record or read/decode error in the 1st input (record 0)'
+EL2='[bseq_read_orig] malformed FASTQ record or read/decode error in the 2nd input (record 0)'
 W1='[W::bseq_read_fast] the 1st file has fewer sequences.'
 W2='[W::bseq_read_fast] the 2nd file has fewer sequences.'
 # The read-ahead's -v 4 line says whether its read waited for the index load:
@@ -557,6 +568,74 @@ want=$(awk -v n="$n_sliced" 'BEGIN { for (i = 0; i < n; ++i) printf "r%d ", i }'
 [[ $names == "$want" ]] || fail "$label: records '$names', expected the $n_sliced reads before it ('$want')"
 ok "$label: the $n_sliced reads of the slices before it are written"
 expect "malformed first record, --legacy-reader" 1 "$EL" fatal -- --legacy-reader "$R" "$W/bad_first.fq"
+# A FASTQ cut off at end of input inside a record's header or sequence line
+# (#874): after a record with a '+' line, an '@' record that ends before its
+# own '+' line is malformed, not a record with no quality. Cut inside the
+# sequence, at the end of its line, after the header line, inside the header,
+# and at the '@'. -K 1000 reads 10 records a batch (5 pairs), so the cut
+# record, after 20 good ones, is record 0 of batch 3 (of the 2nd file's
+# drain, or of batch 5, in a pair).
+head -n 4 "$W/mate.fq" | sed 's/^@r0$/@r20/' > "$W/extra.fq"
+cat "$W/good.fq" "$W/extra.fq" > "$W/good21.fq"
+i=0
+for cut in '@cut x\nACGTACGTAC' '@cut x\nACGTACGTAC\n' '@cut x\n' '@cu' '@'; do
+    i=$((i + 1))
+    {
+        cat "$W/good.fq"
+        printf '%b' "$cut"
+    } > "$W/cut$i.fq"
+    {
+        cat "$W/mate.fq"
+        printf '%b' "$cut"
+    } > "$W/cutm$i.fq"
+    label="FASTQ cut before its '+' line ($cut)"
+    for reader in "" --legacy-reader; do
+        e1=$E1 e2=$E2 ed=$ED
+        [[ -z $reader ]] || e1=$EL e2=$EL2 ed=$EL2
+        expect "$label, SE${reader:+, $reader}" 1 "$e1" last -- ${reader:+"$reader"} -K 1000 "$R" "$W/cut$i.fq"
+        expect "$label, PE R2${reader:+, $reader}" 1 "$e2" last -- \
+            ${reader:+"$reader"} -K 1000 "$R" "$W/good21.fq" "$W/cutm$i.fq"
+        expect "$label, PE R2 drained${reader:+, $reader}" 1 "$ed" last -- \
+            ${reader:+"$reader"} -K 1000 "$R" "$W/good.fq" "$W/cutm$i.fq"
+    done
+done
+# -p (interleaved pairs in one file) and gzip, cut inside the sequence.
+{
+    # The first 10 reads, each followed by its mate: 20 records, 2 batches.
+    awk 'NR == FNR { m[FNR] = $0; next }
+        FNR <= 40 { print; if (FNR % 4 == 0) for (j = FNR - 3; j <= FNR; ++j) print m[j] }' \
+        "$W/mate.fq" "$W/good.fq"
+    printf '@cut\nACGTACGTAC'
+} > "$W/cut_p.fq"
+gzip -c "$W/cut1.fq" > "$W/cut1.fq.gz"
+for reader in "" --legacy-reader; do
+    e1=$E1
+    [[ -z $reader ]] || e1=$EL
+    expect "FASTQ cut before its '+' line, -p${reader:+, $reader}" 1 "$e1" last -- \
+        ${reader:+"$reader"} -p -K 1000 "$R" "$W/cut_p.fq"
+    expect "FASTQ cut before its '+' line, gzip${reader:+, $reader}" 1 "$e1" last -- \
+        ${reader:+"$reader"} -K 1000 "$R" "$W/cut1.fq.gz"
+done
+# Not cuts, read as before by both readers: '@'-headed FASTA (no '+' line
+# anywhere) with and without a final newline, a FASTQ whose only record is cut
+# (which cannot be told from it), and a FASTQ and a FASTA whose last line has
+# no newline.
+awk 'NR % 4 == 1 || NR % 4 == 2' "$W/good.fq" > "$W/at_fasta.fq"
+printf '%s' "$(cat "$W/at_fasta.fq")" > "$W/at_fasta_nonl.fq"
+printf '%s' "$(cat "$W/good.fq")" > "$W/good_nonl.fq"
+printf '%s' "$(awk 'NR % 4 == 1 { print ">" substr($0, 2) } NR % 4 == 2' "$W/good.fq")" > "$W/good_nonl.fa"
+gzip -c "$W/at_fasta.fq" > "$W/at_fasta.fq.gz"
+head -n 2 "$W/good.fq" > "$W/one_cut.fq"
+READ20=$'\t[0000][ M::kt_pipeline] read 20 sequences (2000 bp)...'
+for f in at_fasta.fq at_fasta_nonl.fq at_fasta.fq.gz good_nonl.fq good_nonl.fa; do
+    for reader in "" --legacy-reader; do
+        expect "$f, accepted${reader:+, $reader}" 0 "$READ20" 20 -- ${reader:+"$reader"} "$R" "$W/$f"
+    done
+done
+for reader in "" --legacy-reader; do
+    expect "a FASTQ whose only record is cut, accepted${reader:+, $reader}" 0 \
+        $'\t[0000][ M::kt_pipeline] read 1 sequences (100 bp)...' 1 -- ${reader:+"$reader"} "$R" "$W/one_cut.fq"
+done
 # R2 exists but cannot be opened: the read-ahead's failed second open, after
 # the first has succeeded, is reported after the load (as root it is readable).
 if [[ "$(id -u)" -ne 0 ]]; then
