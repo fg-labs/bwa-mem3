@@ -19,7 +19,8 @@ Options:
             stage the `mem --low-memory` layout: the compact layout with
             paired counts plus the text-sampled suffix array from
             <idxbase>.tsa16 (about 1.5 GB less again on hg38); fails if
-            that file is missing or stale. `mem` attaches it with or
+            that file is missing or stale, or if a base occurs 2^32 times
+            or more in the index. `mem` attaches it with or
             without --low-memory. BWA3_LOW_MEMORY does not apply to
             `shm`. Not with -u, -l or -d
   -u INT    densify the staged SA sample table to sample-rate shift INT

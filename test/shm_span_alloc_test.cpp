@@ -148,6 +148,48 @@ static void check_span_alloc_rollback() {
     }
 }
 
+// `shm --low-memory` refuses a wide index (some base 2^32 times or more, forced here on
+// 512-row spans) in bwa_shm_compute, before anything is staged: the paired middle counts
+// are narrow only, and the converter asserts that. The index has a valid .tsa16, so
+// without the refusal the compute succeeds and the stage reaches the converter's assert.
+static void check_low_memory_wide_refusal() {
+    Case c("lowwide");
+    if (!c.ready()) return;
+    CHECK(write_tsa16(c.prefix));   // before the override: the paired load refuses a wide index
+    FMI_search::set_cp_layout_for_test(9, true);
+    struct Reset {
+        ~Reset() { FMI_search::set_cp_layout_for_test(0, false); }
+    } reset;
+    {
+        bwa_shm_layout_t layout;
+        bwa_tests::StderrCapture cap;
+        const int computed = bwa_shm_compute(c.prefix.c_str(), &layout, false, -1, 1,
+                                             /*compact=*/true, /*low_memory=*/true);
+        const std::string err = cap.text();
+        CHECK(computed == -1);
+        if (computed == 0) bwa_shm_layout_free(&layout);
+        CHECK(err.find("--low-memory needs an index where no base occurs 2^32 times or more") != std::string::npos);
+    }
+    // The stage, in a child (an assert there must not take this process down): it fails
+    // with nothing staged, and the name stays free.
+    std::fflush(NULL);
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) span_child([&]() {
+        bwa_tests::QuietStderr q;
+        const int rc = test_private_shm_stage(c.prefix.c_str(), false, -1, 1, /*huge=*/false,
+                                              /*compact=*/true, /*low_memory=*/true);
+        CHECK(rc == -1);
+        CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
+    });
+    if (child > 0) {
+        const int status = span_wait(child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
+        std::printf("low-memory wide refusal: child %s\n", WIFSIGNALED(status) ? "signaled" : "returned");
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s <indexed-prefix>\n", argv[0]);
@@ -173,6 +215,7 @@ int main(int argc, char **argv) {
             }
         g_source = source.c_str();
         check_span_alloc_rollback();
+        check_low_memory_wide_refusal();
     } catch (const std::exception &e) {
         ++g_fail;
         std::fprintf(stderr, "FAIL: exception: %s\n", e.what());

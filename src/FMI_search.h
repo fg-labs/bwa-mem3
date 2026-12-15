@@ -507,8 +507,29 @@ class FMI_search: public indexEle
      * sentinel_index's. A buffer allocation or read failure, which load_index()
      * treats as fatal, also returns false, with its diagnostic (newline-
      * terminated) in io_err; io_err is empty on every other return. Nothing
-     * exits, so the stager can roll its stage back. */
-    struct CpCompactForm { int span_shift; bool wide; };
+     * exits, so the stager can roll its stage back, but for one last-resort
+     * invariant: a form with both pair_mid and wide (below) asserts. */
+    /* pair_mid: the paired layout's middle counts (cp_pair, cp_mid_mask), set by
+     * the caller (false from cp_compact_form): a paired load from its cp_pair, the
+     * stager from cp_layout_pair_mid, which an attach checks against its own
+     * cp_pair. Narrow only: both refuse a wide index before converting (load_index,
+     * and bwa_shm_compute for a --low-memory stage), so cp_convert_records's
+     * assertion of !(pair_mid && wide) is never reached from them. */
+    struct CpCompactForm { int span_shift; bool wide; bool pair_mid; };
+    /* Whether a staged segment of checkpoint layout cp_layout (BWA_SHM_CP_LAYOUT_*)
+     * holds the paired middle counts: the stager's pair_mid, and the cp_pair an
+     * attach of such a segment must have (load_index_from_shm checks it). */
+    static bool cp_layout_pair_mid(unsigned cp_layout);
+    /* The rows under the row mask m of `b` holding T (both planes set), G and C (the
+     * rest of hi and of lo); A is the rows under m less the three. The one plane-to-
+     * counts step of the compact layout: occ4_at's, and the paired converter's
+     * middle counts (cp_convert_range). */
+    static inline void cp_plane_counts(const CP_OCC_PLANES &b, uint64_t m, int64_t &t, int64_t &g, int64_t &c)
+    {
+        t = popcount64(b.hi & b.lo & m);
+        g = popcount64(b.hi & m) - t;
+        c = popcount64(b.lo & m) - t;
+    }
     static CpCompactForm cp_compact_form(const int64_t raw_count[5]);
     static bool cp_compact_convert(int fd, const char *path, int64_t ref_seq_len,
                                    const int64_t raw_count[5], int64_t sentinel_index,
@@ -1049,9 +1070,12 @@ private:
         int64_t cp_empty_row;
         /* Compact layout: the rows of the sentinel's block (paired: its 128-row
          * pair) after the sentinel, the only rows whose A count the planes
-         * over-count (the sentinel row reads as A, and a count in the pair's
-         * second record counts the whole first record), tested as
-         * (uint64_t)(row - cp_sent_after) < cp_sent_len.
+         * over-count, tested as (uint64_t)(row - cp_sent_after) < cp_sent_len.
+         * The sentinel row reads as A. Paired, the pair's middle counts include the
+         * first record's sentinel as an A: a count in the first record subtracts it
+         * back for a row at or before it, and one in the second record adds a
+         * second-record sentinel only for a row after it, so either way the A count
+         * is one too many exactly for the rows of the pair after the sentinel.
          * Set by set_cp_sentinel() wherever sentinel_index is. */
         int64_t cp_sent_after;
         uint64_t cp_sent_len;
@@ -1085,7 +1109,8 @@ private:
                                       int64_t ref_seq_len, const int64_t raw_count[5], CP_OCC_PLANES *dst,
                                       const int64_t (*base)[4], int span_shift, bool wide,
                                       int nthreads, int64_t *empty_row,
-                                      char *io_err = NULL, size_t io_err_len = 0);
+                                      char *io_err = NULL, size_t io_err_len = 0,
+                                      bool pair_mid = false);
         /* Read the span bases (the file records at blocks span << (span_shift - CP_SHIFT))
          * from the .bwt.2bit.64 at `fd` into a new int64_t[n_spans][4]. NULL on an
          * allocation or read failure, with the diagnostic in io_err. */
@@ -1497,57 +1522,58 @@ private:
          * Paired, a count is read once per 128 rows: two records share each 64-byte
          * line (the array is 64-byte aligned), and a count reads the line's first
          * record's cp_count, so the second record's cp_count is free for the
-         * text-sampled SA's marks (tsa_marks). The occurrences of c before row pp are
-         * the first record's count plus c's rows of the pair before pp: all of the
-         * first record's 64 rows when pp is in the second record, and pp's own
-         * record's rows before pp. cp_pair0(b) is the line's first record (b itself
-         * for an even block); cp_pair_masks gives the row masks of the first record
-         * and of pp's record, (m0, m1): (mask, 0) for an even block, (all, mask) for
-         * an odd one, so b is read twice with m1 = 0 when it is the first record.
-         * Branch-free on the block's parity. */
+         * text-sampled SA's marks (tsa_marks). That cp_count holds the counts at the
+         * pair's middle, row 64 (cp_convert_range with pair_mid: the file's counts at
+         * the pair's start plus the first record's rows, as the planes read them), so
+         * a count reads one word, pp's own record b: the middle count plus c's rows of
+         * b before pp when pp is in the second record, and less c's rows of b from pp
+         * on when pp is in the first. Both are the start count plus the pair's rows
+         * before pp, exactly. cp_pair0(b) is the line's first record (b itself for an
+         * even block); cp_mid_mask gives b's row mask and the sign. Branch-free on the
+         * block's parity. cp_pair_masks gives the masks of both records, (m0, m1):
+         * (mask, 0) for an even block, (all, mask) for an odd one; the marks
+         * (tsa_rank), whose rank directory counts from the pair's start, read it. */
         static inline const CP_OCC_PLANES &cp_pair0(const CP_OCC_PLANES &b)
         {
             return *(const CP_OCC_PLANES *)((uintptr_t)&b & ~(uintptr_t)63);
         }
         static inline void cp_pair_masks(int64_t pp, uint64_t &m0, uint64_t &m1)
         {
-#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
-            const uint64_t m = one_hot_mask_array[pp & CP_MASK];
-#else
             const uint64_t m = occ_prefix_mask(pp & CP_MASK);
-#endif
             const uint64_t odd = (uint64_t)0 - (uint64_t)((pp >> CP_SHIFT) & 1);
             m0 = m | odd;
             m1 = m & odd;
         }
-        /* The record holding row pp's counts: b itself, or its pair's first record. */
+        /* The rows of pp's own record that a paired count at pp reads from the
+         * pair's middle count: those before pp in the pair's second record (added),
+         * pp's and those after it in the first (subtracted). *neg is 0 to add and all
+         * ones to subtract, for cp_mid_signed. */
+        static inline uint64_t cp_mid_mask(int64_t pp, uint64_t &neg)
+        {
+            const uint64_t m = occ_prefix_mask(pp & CP_MASK);
+            neg = (uint64_t)((pp >> CP_SHIFT) & 1) - 1;
+            return m ^ neg;
+        }
+        /* n rows under cp_mid_mask, as the 32-bit amount to add to a middle count:
+         * n, or -n (mod 2^32) when neg. Paired counts are narrow (!cp_wide), so every
+         * count fits 32 bits and the sum taken mod 2^32 is exact. */
+        static inline uint32_t cp_mid_signed(uint64_t n, uint64_t neg)
+        {
+            return (uint32_t)((n ^ neg) - neg);
+        }
+        /* The record holding row pp's counts: b itself (its block's start counts), or,
+         * paired, its pair's first record, whose counts are the pair's middle counts
+         * (cp_mid_mask): a paired count adds cp_mid_rows to them (cp_mid_occ). */
         template <bool P>
         static inline const CP_OCC_PLANES &cp_cnt(const CP_OCC_PLANES &b) { return P ? cp_pair0(b) : b; }
 
-        /* Rows of `b`'s block (paired: of its 128-row pair) before `pp` holding the
-         * base whose plane masks are hx/lx. On arm64 the planes and the row mask are
-         * loaded straight into vector registers and only the count crosses back:
-         * arm64 has no scalar popcount, so a word built in general registers would
-         * cross twice. */
-        template <bool P>
+        /* Rows of `b`'s block before `pp` holding the base whose plane masks are
+         * hx/lx (unpaired; a paired count reads cp_mid_rows). On arm64 the planes and
+         * the row mask are loaded straight into vector registers and only the count
+         * crosses back: arm64 has no scalar popcount, so a word built in general
+         * registers would cross twice. */
         static inline int64_t cp_rows(const CP_OCC_PLANES &b, int64_t pp, uint64_t hx, uint64_t lx)
         {
-            if (P) {
-                const CP_OCC_PLANES &e = cp_pair0(b);
-                uint64_t m0, m1;
-                cp_pair_masks(pp, m0, m1);
-#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
-                const uint64x2_t h = vcombine_u64(vld1_u64(&e.hi), vld1_u64(&b.hi));
-                const uint64x2_t l = vcombine_u64(vld1_u64(&e.lo), vld1_u64(&b.lo));
-                const uint64x2_t m = vcombine_u64(vcreate_u64(m0), vcreate_u64(m1));
-                const uint64x2_t x = vandq_u64(vandq_u64(veorq_u64(h, vdupq_n_u64(hx)),
-                                                         veorq_u64(l, vdupq_n_u64(lx))), m);
-                return (int64_t) vaddvq_u8(vcntq_u8(vreinterpretq_u8_u64(x)));
-#else
-                return (int64_t) __builtin_popcountll((e.hi ^ hx) & (e.lo ^ lx) & m0)
-                     + (int64_t) __builtin_popcountll((b.hi ^ hx) & (b.lo ^ lx) & m1);
-#endif
-            }
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
             const uint64x1_t x = vand_u64(
                 vand_u64(veor_u64(vld1_u64(&b.hi), vcreate_u64(hx)),
@@ -1558,6 +1584,32 @@ private:
             return (int64_t) __builtin_popcountll((b.hi ^ hx) & (b.lo ^ lx) & occ_prefix_mask(pp & CP_MASK));
 #endif
         }
+        /* cp_rows for the paired layout: the rows of pp's own record `b` that
+         * cp_mid_mask selects holding the base whose plane masks are hx/lx, as the
+         * amount to add to the pair's middle count: n, or -n mod 2^32 when pp is in
+         * the pair's first record. Not a count on its own: only cp_mid_occ's sum
+         * mod 2^32 is one. */
+        static inline uint32_t cp_mid_rows(const CP_OCC_PLANES &b, int64_t pp, uint64_t hx, uint64_t lx)
+        {
+            uint64_t neg;
+            const uint64_t m = cp_mid_mask(pp, neg);
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
+            const uint64x1_t x = vand_u64(
+                vand_u64(veor_u64(vld1_u64(&b.hi), vcreate_u64(hx)),
+                         veor_u64(vld1_u64(&b.lo), vcreate_u64(lx))),
+                vcreate_u64(m));
+            return cp_mid_signed(vaddv_u8(vcnt_u8(vreinterpret_u8_u64(x))), neg);
+#else
+            return cp_mid_signed((uint64_t)__builtin_popcountll((b.hi ^ hx) & (b.lo ^ lx) & m), neg);
+#endif
+        }
+        /* A paired count: the middle count cnt plus rows (cp_mid_rows or
+         * cp_mid_signed's amount), less corr (the sentinel correction, 0 or 1),
+         * mod 2^32. */
+        static inline int64_t cp_mid_occ(uint32_t cnt, uint32_t rows, uint32_t corr)
+        {
+            return (int64_t)(uint32_t)(cnt + rows - corr);
+        }
 
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
         /* All four occurrence counts of bwt[0, row), `b` being row's block, in one vector, for
@@ -1565,30 +1617,27 @@ private:
          * correction (cp_occ4_neon_sent): lanes [A, C] are ~hi & [~lo, lo] and [G, T] are
          * hi & [~lo, lo] under the row mask; cnt counts their bytes and three pairwise adds fold
          * each lane's eight bytes onto the checkpoint's 32-bit counts. A scalar popcount would
-         * cross to the vector unit and back per base. Paired, the two records give two-word
-         * planes H = [e.hi, b.hi] and L = [e.lo, b.lo] under M = [m0, m1] (cp_pair_masks), one
-         * vector per base, and four pairwise adds fold each base's sixteen bytes. */
+         * cross to the vector unit and back per base. Paired, the same on row's own record
+         * under cp_mid_mask, the four rows counts negated (mod 2^32) for a row in the pair's
+         * first record and added to the pair's middle counts. */
         template <bool P>
         __attribute__((always_inline)) static inline uint32x4_t cp_occ4_neon(const CP_OCC_PLANES &b, int64_t row)
         {
-            if (P) {
-                const CP_OCC_PLANES &e = cp_pair0(b);
-                uint64_t m0, m1;
-                cp_pair_masks(row, m0, m1);
-                const uint64x2_t pe = vld1q_u64(&e.hi);   /* [e.hi, e.lo] */
-                const uint64x2_t pb = vld1q_u64(&b.hi);   /* [b.hi, b.lo] */
-                const uint64x2_t h  = vzip1q_u64(pe, pb);
-                const uint64x2_t l  = vzip2q_u64(pe, pb);
-                const uint64x2_t m  = vcombine_u64(vcreate_u64(m0), vcreate_u64(m1));
-                const uint64x2_t mh = vandq_u64(m, h), mnh = vbicq_u64(m, h);
-                const uint8x16_t ac = vpaddq_u8(vcntq_u8(vreinterpretq_u8_u64(vbicq_u64(mnh, l))),
-                                                vcntq_u8(vreinterpretq_u8_u64(vandq_u64(mnh, l))));
-                const uint8x16_t gt = vpaddq_u8(vcntq_u8(vreinterpretq_u8_u64(vbicq_u64(mh, l))),
-                                                vcntq_u8(vreinterpretq_u8_u64(vandq_u64(mh, l))));
-                return vpadalq_u16(vld1q_u32(e.cp_count), vpaddlq_u8(vpaddq_u8(ac, gt)));
-            }
             const uint64x2_t flip = vcombine_u64(vcreate_u64(~0ULL), vcreate_u64(0));
             const uint64x2_t pl = vld1q_u64(&b.hi);   /* [hi, lo] */
+            if (P) {
+                uint64_t neg;
+                const uint64x2_t m  = vdupq_n_u64(cp_mid_mask(row, neg));
+                const uint64x2_t hi = vdupq_laneq_u64(pl, 0);
+                const uint64x2_t lo = veorq_u64(vdupq_laneq_u64(pl, 1), flip);
+                const uint64x2_t ac = vandq_u64(vbicq_u64(m, hi), lo);
+                const uint64x2_t gt = vandq_u64(vandq_u64(m, hi), lo);
+                const uint8x16_t bytes = vpaddq_u8(vcntq_u8(vreinterpretq_u8_u64(ac)),
+                                                   vcntq_u8(vreinterpretq_u8_u64(gt)));
+                const uint32x4_t n  = vpaddlq_u16(vpaddlq_u8(bytes));
+                const uint32x4_t nv = vdupq_n_u32((uint32_t)neg);
+                return vaddq_u32(vld1q_u32(cp_pair0(b).cp_count), vsubq_u32(veorq_u32(n, nv), nv));
+            }
             const uint64x2_t m  = vld1q_dup_u64(&one_hot_mask_array[row & CP_MASK]);
             const uint64x2_t hi = vdupq_laneq_u64(pl, 0);
             const uint64x2_t lo = veorq_u64(vdupq_laneq_u64(pl, 1), flip);
@@ -1615,7 +1664,13 @@ private:
         static inline int64_t cp_occ_v(const CpView &v, const CP_OCC_PLANES &b, int64_t pp, int c,
                                        uint64_t hx, uint64_t lx)
         {
-            int64_t occ = (int64_t)cp_cnt<P>(b).cp_count[c] + cp_rows<P>(b, pp, hx, lx);
+            if (P) {
+                /* narrow: no span base */
+                const bool sent = __builtin_expect((uint64_t)(pp - v.sent_after) < v.sent_len, 0);
+                return cp_mid_occ(cp_pair0(b).cp_count[c], cp_mid_rows(b, pp, hx, lx),
+                                  (uint32_t)(sent & (c == 0)));
+            }
+            int64_t occ = (int64_t)b.cp_count[c] + cp_rows(b, pp, hx, lx);
             if (__builtin_expect(v.wide, 0)) occ += v.base[pp >> v.span_shift][c];
             /* The range test comes before anything about c: c is the genome's own
              * base, so a branch on it would mispredict. */
@@ -1643,45 +1698,42 @@ private:
 #ifdef BWA_MEM3_DEBUG_CP_CGT_RUNTIME
                 xassert(a >= 1 && a <= 3, "cp_occ_t<CP_CGT_RUNTIME> takes base C, G or T only");
 #endif
-                int64_t occ = (int64_t)cp_cnt<P>(b).cp_count[a] + cp_rows<P>(b, pp, cp_hx(a), cp_lx(a));
+                if (P) return cp_mid_occ(cp_pair0(b).cp_count[a], cp_mid_rows(b, pp, cp_hx(a), cp_lx(a)), 0);
+                int64_t occ = (int64_t)b.cp_count[a] + cp_rows(b, pp, cp_hx(a), cp_lx(a));
                 if (W == CP_WIDE) occ += v.base[pp >> v.span_shift][a];
                 return occ;
             }
             constexpr int C = A < 0 ? 0 : A;
-            int64_t occ;
             if (P) {
-                const CP_OCC_PLANES &e = cp_pair0(b);
-                uint64_t m0, m1;
-                cp_pair_masks(pp, m0, m1);
-#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
-                const uint64x2_t h = vcombine_u64(vld1_u64(&e.hi), vld1_u64(&b.hi));
-                const uint64x2_t l = vcombine_u64(vld1_u64(&e.lo), vld1_u64(&b.lo));
-                const uint64x2_t m = vcombine_u64(vcreate_u64(m0), vcreate_u64(m1));
-                const uint64x2_t mh = (C >> 1) ? vandq_u64(m, h) : vbicq_u64(m, h);
-                const uint64x2_t x  = (C & 1) ? vandq_u64(mh, l) : vbicq_u64(mh, l);
-                occ = (int64_t)e.cp_count[C] + (int64_t)vaddvq_u8(vcntq_u8(vreinterpretq_u8_u64(x)));
-#else
-                const uint64_t mh0 = (C >> 1) ? (m0 & e.hi) : (m0 & ~e.hi);
-                const uint64_t x0  = (C & 1) ? (mh0 & e.lo) : (mh0 & ~e.lo);
-                const uint64_t mh1 = (C >> 1) ? (m1 & b.hi) : (m1 & ~b.hi);
-                const uint64_t x1  = (C & 1) ? (mh1 & b.lo) : (mh1 & ~b.lo);
-                occ = (int64_t)e.cp_count[C] + (int64_t)__builtin_popcountll(x0)
-                    + (int64_t)__builtin_popcountll(x1);
-#endif
-            } else {
+                /* one word, row pp's own record, under cp_mid_mask (narrow: no span base) */
+                uint64_t neg;
+                const uint64_t mm = cp_mid_mask(pp, neg);
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
                 const uint64x1_t h = vld1_u64(&b.hi), l = vld1_u64(&b.lo);
-                const uint64x1_t m = vld1_u64(&one_hot_mask_array[pp & CP_MASK]);
+                const uint64x1_t m = vcreate_u64(mm);
                 const uint64x1_t mh = (C >> 1) ? vand_u64(m, h) : vbic_u64(m, h);
                 const uint64x1_t x  = (C & 1) ? vand_u64(mh, l) : vbic_u64(mh, l);
-                occ = (int64_t)b.cp_count[C] + (int64_t)vaddv_u8(vcnt_u8(vreinterpret_u8_u64(x)));
+                const uint64_t n = vaddv_u8(vcnt_u8(vreinterpret_u8_u64(x)));
 #else
-                const uint64_t m = occ_prefix_mask(pp & CP_MASK);
-                const uint64_t mh = (C >> 1) ? (m & b.hi) : (m & ~b.hi);
+                const uint64_t mh = (C >> 1) ? (mm & b.hi) : (mm & ~b.hi);
                 const uint64_t x  = (C & 1) ? (mh & b.lo) : (mh & ~b.lo);
-                occ = (int64_t)b.cp_count[C] + (int64_t)__builtin_popcountll(x);
+                const uint64_t n = (uint64_t)__builtin_popcountll(x);
 #endif
+                const bool sent = A == 0 && __builtin_expect((uint64_t)(pp - v.sent_after) < v.sent_len, 0);
+                return cp_mid_occ(cp_pair0(b).cp_count[C], cp_mid_signed(n, neg), (uint32_t)sent);
             }
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
+            const uint64x1_t h = vld1_u64(&b.hi), l = vld1_u64(&b.lo);
+            const uint64x1_t m = vld1_u64(&one_hot_mask_array[pp & CP_MASK]);
+            const uint64x1_t mh = (C >> 1) ? vand_u64(m, h) : vbic_u64(m, h);
+            const uint64x1_t x  = (C & 1) ? vand_u64(mh, l) : vbic_u64(mh, l);
+            int64_t occ = (int64_t)b.cp_count[C] + (int64_t)vaddv_u8(vcnt_u8(vreinterpret_u8_u64(x)));
+#else
+            const uint64_t m = occ_prefix_mask(pp & CP_MASK);
+            const uint64_t mh = (C >> 1) ? (m & b.hi) : (m & ~b.hi);
+            const uint64_t x  = (C & 1) ? (mh & b.lo) : (mh & ~b.lo);
+            int64_t occ = (int64_t)b.cp_count[C] + (int64_t)__builtin_popcountll(x);
+#endif
             if (W == CP_WIDE) occ += v.base[pp >> v.span_shift][C];
             if (A == 0 && __builtin_expect((uint64_t)(pp - v.sent_after) < v.sent_len, 0)) occ -= 1;
             return occ;
@@ -1806,32 +1858,35 @@ private:
 
         /* The four occurrence counts of bwt[0, row), `b` being row's block, from
          * three popcounts: T is where both planes are set, G and C the rest of
-         * each plane, A what remains of the rows. */
+         * each plane, A what remains of the rows. Paired, the three are of row's own
+         * record under cp_mid_mask, from the pair's middle counts (narrow, mod 2^32). */
         template <bool P>
         inline void occ4_at_t(const CP_OCC_PLANES &b, int64_t row, int64_t occ[4]) const
         {
-            const CP_OCC_PLANES &e = cp_cnt<P>(b);
-            int64_t y, t, g, c;
+            int64_t t, g, c;
             if (P) {
-                y = row & (CP_PAIR_ROWS - 1);   /* the rows of the pair before row */
-                uint64_t m0, m1;
-                cp_pair_masks(row, m0, m1);
-                t = popcount64(e.hi & e.lo & m0) + popcount64(b.hi & b.lo & m1);
-                g = popcount64(e.hi & m0) + popcount64(b.hi & m1) - t;
-                c = popcount64(e.lo & m0) + popcount64(b.lo & m1) - t;
-            } else {
-                y = row & CP_MASK;
-                const uint64_t m = occ_prefix_mask(y);
-                t = popcount64(b.hi & b.lo & m);
-                g = popcount64(b.hi & m) - t;
-                c = popcount64(b.lo & m) - t;
+                const CP_OCC_PLANES &e = cp_pair0(b);
+                uint64_t neg;
+                const uint64_t m = cp_mid_mask(row, neg);
+                const uint64_t j = (uint64_t)(row & CP_MASK);
+                /* the rows under m: j in the second record, 64 - j in the first */
+                const uint64_t n = ((j ^ neg) - neg) + (neg & CP_BLOCK_SIZE);
+                cp_plane_counts(b, m, t, g, c);
+                const uint32_t sent = (uint32_t)__builtin_expect((uint64_t)(row - cp_sent_after) < cp_sent_len, 0);
+                occ[0] = (int64_t)(uint32_t)(e.cp_count[0] + cp_mid_signed(n - t - g - c, neg) - sent);
+                occ[1] = (int64_t)(uint32_t)(e.cp_count[1] + cp_mid_signed(c, neg));
+                occ[2] = (int64_t)(uint32_t)(e.cp_count[2] + cp_mid_signed(g, neg));
+                occ[3] = (int64_t)(uint32_t)(e.cp_count[3] + cp_mid_signed(t, neg));
+                return;
             }
+            const int64_t y = row & CP_MASK;
+            cp_plane_counts(b, occ_prefix_mask(y), t, g, c);
             int64_t a = y - t - g - c;
             if (__builtin_expect((uint64_t)(row - cp_sent_after) < cp_sent_len, 0)) a -= 1;
-            occ[0] = (int64_t)e.cp_count[0] + a;
-            occ[1] = (int64_t)e.cp_count[1] + c;
-            occ[2] = (int64_t)e.cp_count[2] + g;
-            occ[3] = (int64_t)e.cp_count[3] + t;
+            occ[0] = (int64_t)b.cp_count[0] + a;
+            occ[1] = (int64_t)b.cp_count[1] + c;
+            occ[2] = (int64_t)b.cp_count[2] + g;
+            occ[3] = (int64_t)b.cp_count[3] + t;
             if (__builtin_expect(cp_wide, 0)) {
                 const int64_t *base = cp_base[row >> cp_span_shift];
                 for (int k = 0; k < 4; k++) occ[k] += base[k];
@@ -1968,9 +2023,9 @@ private:
                 };
                 const uint64_t *sel = SEL[c & 3];
                 if (P) {
-                    /* Paired: the counts are each row's pair's (cp_cnt), and the rows
-                     * above c before ep (sp) are the pair's first record's under m0 and
-                     * the row's own record's under m1 (cp_pair_masks). */
+                    /* Paired: the counts are each row's pair's middle counts (cp_cnt),
+                     * and the rows above c before ep (sp) are those plus or minus the
+                     * row's own record's under cp_mid_mask. */
                     kc = cp_occ_v<P>(v, bsp, sp, c, sel[0], sel[1]);
                     sc = cp_occ_v<P>(v, bep, ep, c, sel[0], sel[1]) - kc;
                     const CP_OCC_PLANES &csp = cp_cnt<P>(bsp), &cep = cp_cnt<P>(bep);
@@ -1979,18 +2034,13 @@ private:
                     const uint32_t d3 = cep.cp_count[3] - csp.cp_count[3];
                     const uint32_t above[4] = { d1 + d2 + d3, d2 + d3, d3, 0 };
                     const uint32_t above_cnt = above[c & 3];
-                    uint64_t msp0, msp1, mep0, mep1;
-                    cp_pair_masks(sp, msp0, msp1);
-                    cp_pair_masks(ep, mep0, mep1);
-                    const uint64_t ae0 = ((cep.hi & sel[2]) | (cep.lo & sel[3]) | (cep.hi & cep.lo & sel[4])) & mep0;
-                    const uint64_t ae1 = ((bep.hi & sel[2]) | (bep.lo & sel[3]) | (bep.hi & bep.lo & sel[4])) & mep1;
-                    const uint64_t as0 = ((csp.hi & sel[2]) | (csp.lo & sel[3]) | (csp.hi & csp.lo & sel[4])) & msp0;
-                    const uint64_t as1 = ((bsp.hi & sel[2]) | (bsp.lo & sel[3]) | (bsp.hi & bsp.lo & sel[4])) & msp1;
+                    uint64_t nsp, nep;
+                    const uint64_t msp = cp_mid_mask(sp, nsp), mep = cp_mid_mask(ep, nep);
+                    const uint64_t ae = ((bep.hi & sel[2]) | (bep.lo & sel[3]) | (bep.hi & bep.lo & sel[4])) & mep;
+                    const uint64_t as = ((bsp.hi & sel[2]) | (bsp.lo & sel[3]) | (bsp.hi & bsp.lo & sel[4])) & msp;
                     /* wrapping u32 is exact: the rows above c in [sp, ep) are at most s */
-                    sgt = (int64_t)(uint32_t)(above_cnt + (uint32_t)__builtin_popcountll(ae0)
-                                              + (uint32_t)__builtin_popcountll(ae1)
-                                              - (uint32_t)__builtin_popcountll(as0)
-                                              - (uint32_t)__builtin_popcountll(as1));
+                    sgt = (int64_t)(uint32_t)(above_cnt + cp_mid_signed((uint64_t)__builtin_popcountll(ae), nep)
+                                              - cp_mid_signed((uint64_t)__builtin_popcountll(as), nsp));
                 } else {
                     const uint64_t msp = occ_prefix_mask(sp & CP_MASK), mep = occ_prefix_mask(ep & CP_MASK);
                     kc = cp_occ_v<P>(v, bsp, sp, c, sel[0], sel[1]);
