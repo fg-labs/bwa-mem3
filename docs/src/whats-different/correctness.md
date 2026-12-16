@@ -1041,6 +1041,33 @@ each with and without `--rescue-kmer`; before the fix every comparison failed on
 matrices where the tier has them) and the unit boundary gate
 `kswv_rescue_admits checks selected-width gap bounds on short and long windows`.
 
+## Seed extension accepted gap costs its vector kernels cannot hold (PR #958) {#extension-gap-costs}
+
+Seed extension sends a pair to the 8-bit kernel when its lengths, seed score, band and z-drop fit
+(`bsw8_envelope_ok`), else to the 16-bit kernel when its lengths and score fit, else to the scalar
+one. Neither rule looked at the gap costs. The 8-bit kernels hold each gap's open plus extend in a
+byte, so a sum of 256 became 0, a free gap open: at `-O 255 -E 1` or `-O 6 -E 250` a 150 bp read
+with a one-base deletion came out `53M1D97M`, where bwa reports `53S97M` and a supplementary
+`55M95H`. The arm64 16-bit kernel opens a gap by subtracting open plus extend, with wraparound,
+from a diagonal score that can be slightly negative, so at `-O 32765 -E 1` (default `-B 4`) the gap
+opened near 32767 and records came out with `AS:i:32767` and indels bwa does not report; above
+32767 the constant itself wraps (`-O 40000`).
+
+The 8-bit gate now also requires `o + e <= 255` on both gaps (the bound mate rescue applies,
+`kswv_gap_costs_fit`), and the 16-bit tier `min(h0, 1) + INT8_MIN - (o + e) >= INT16_MIN` on both,
+the lowest diagonal score a gap opens from minus its cost (`o + e <= 32641` for a positive seed
+score, less for the negative seeds of `--meth`); a pair that fails goes to the next tier, the
+scalar kernel last, which is exact at any cost the parser accepts.
+
+Output changes only at those costs: the defaults (and any `o + e <= 255`) keep every pair's tier,
+so default output is byte-identical by construction. On 80 reads of 340-2,000 bp from a 3 kb chr20
+slice, at `-O 255 -E 1`, `-O 6 -E 250`, `-O 32765 -E 1`, `-O 32766 -E 1`, `-O 40000 -E 1` and
+`-O 6 -E 32000`, every record now equals bwa 0.7.19 (columns 1-6, `NM`, `MD`, `AS`), where 59 to
+201 of 385 differed before. Pinned by `test/regression/mem_extend_cli.sh` (a read with a 2-base
+deletion at `-O 255 -E 1` splits into two records, as in bwa, and a 41-base seed followed by 300
+mismatches stays `41M300S` at `-O 32766 -E 1`) and `test/unit/test_ext_tier_partition.cpp` (each
+bound from both sides, on either gap, with a positive and a negative seed score).
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1099,6 +1126,7 @@ shipped, because parity with that release is its contract (see
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
+| Seed extension accepted gap costs the vector kernels cannot hold | [#958](https://github.com/fg-labs/bwa-mem3/pull/958) | — | fork-only, also under `--compat` (only where a gap's `o + e` exceeds 255, or about 32641 for the 16-bit tier: those pairs now take the next tier, the scalar kernel last; default and smaller costs keep their routing and output) |
 
 ---
 

@@ -210,7 +210,8 @@ ExtResult oracle(const std::vector<uint8_t> &q, const std::vector<uint8_t> &t, c
 bool in_bsw8_envelope(const ExtPair &p, const Scoring &s, int w) {
     // The router's own predicate, so the 8-bit kernel sees only pairs `mem`
     // would give it.
-    return bsw8_envelope_ok((int)p.target.size(), (int)p.query.size(), w, s.a, s.zdrop, p.h0) != 0;
+    return bsw8_envelope_ok((int)p.target.size(), (int)p.query.size(), w, s.a, s.zdrop, p.h0, s.o_del, s.e_del, s.o_ins,
+                            s.e_ins) != 0;
 }
 
 struct Kernel {

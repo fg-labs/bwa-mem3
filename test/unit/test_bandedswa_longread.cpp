@@ -227,7 +227,7 @@ RepeatStats run_repeat_parity(int n, int maxlen, int maxh0, unsigned long seed) 
     // its pair's slot.
     std::vector<int> in8;
     for (int c = 0; c < n; ++c)
-        if (bsw8_envelope_ok(p8[c].len1, p8[c].len2, w, a, zdrop, p8[c].h0)) in8.push_back(c);
+        if (bsw8_envelope_ok(p8[c].len1, p8[c].len2, w, a, zdrop, p8[c].h0, o, e, o, e)) in8.push_back(c);
     std::vector<SeqPair> p8in(padPairs((int)in8.size()));
     for (size_t k = 0; k < in8.size(); ++k) p8in[k] = p8[in8[k]];
     bsw.getScores8(p8in.data(), ref.data(), qer.data(), (int32_t)in8.size(), 1, w);
@@ -243,7 +243,7 @@ RepeatStats run_repeat_parity(int n, int maxlen, int maxh0, unsigned long seed) 
             return !bwa_tests::same_result(bwa_tests::ext_result_of(p), O, end_bonus, stops);
         };
         if (diff(q16, false)) st.bad16_all++;
-        if (bsw8_envelope_ok(q8.len1, q8.len2, w, a, zdrop, q8.h0)) {
+        if (bsw8_envelope_ok(q8.len1, q8.len2, w, a, zdrop, q8.h0, o, e, o, e)) {
             st.n_in_env++;
             if (O.score >= 128 && O.score <= 254) st.n_in_env_hi++;
             if (diff(q8, stops8)) st.bad8_in_env++;
