@@ -217,7 +217,9 @@ Useful to confirm that staging succeeded before launching alignment jobs.
 After an upgrade that changes the staged layout, an index staged by the older
 bwa-mem3 is listed as `unusable`: `mem` loads from disk instead, and restaging
 that index fails. It stays staged, holding its memory (or its 1 GB pages), until
-`shm -d` removes it; then stage it again.
+`shm -d` removes it; then stage it again. Such a change applies to every layout,
+not only the one whose sections changed, so after upgrading from an earlier release,
+run `bwa-mem3 shm -d` and then the `bwa-mem3 shm` command that staged each index.
 
 ### `--meth` — stage a methylation index
 
@@ -483,7 +485,10 @@ Stages the layout of [`mem --low-memory`](mem.md#--low-memory--the-smallest-memo
 the compact checkpoints with paired counts and the text-sampled suffix array from
 `<idxbase>.tsa16` in place of the row samples, about 1.5 GB less shared memory than
 `--compact-occ` on hg38. Staging fails, naming the command that builds it, if
-`<idxbase>.tsa16` is missing or stale. The packed reference (`.pac`) it stages is
+`<idxbase>.tsa16` is missing or stale. An index where a base occurs 2^32 times or
+more, such as a human-scale `--meth` seed index, is refused before anything is
+staged, as [`mem --low-memory`](mem.md#--low-memory--the-smallest-memory-index-opt-in)
+refuses it: stage it without `--low-memory`. The packed reference (`.pac`) it stages is
 hashed once copied and compared with the hash `<idxbase>.tsa16` records, so a `.pac`
 replaced while the stage runs fails it rather than being staged beside samples of
 the old text (about 0.05 s of CPU on hg38). As for `--compact-occ`, the staged index wins:

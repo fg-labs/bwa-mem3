@@ -1851,8 +1851,9 @@ Against `--compact-occ`:
 
 - **Memory:** the suffix-array samples take 1.8 GB instead of 3.3 GB on hg38, so the
   index holds about 1.5 GB less, on top of the compact checkpoints' saving.
-- **CPU time:** more. Every occurrence count costs a second popcount, and a
-  suffix-array walk is a little longer, with one more dependent load at its end: a
+- **CPU time:** more. Occurrence counts cost the same as with `--compact-occ`; the
+  extra CPU comes from the suffix-array walk, which is a little longer, with one more
+  dependent load at its end: a
   text-sampled walk ends within 15 LF steps (7.5 on average), while a walk to a row
   sample every 8 rows takes about 7 on average but has no such bound. **Off by default.** This is a memory/runtime trade-off,
   not a speedup; measure on your workload and host before choosing it.

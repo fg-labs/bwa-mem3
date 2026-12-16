@@ -387,6 +387,122 @@ TEST_CASE("paired counts (--low-memory): every occurrence query matches the file
     check_sa_parity(*dflt, *f);
 }
 
+namespace {
+
+// The paired load's stored middle counts, checked against a brute-force count of the
+// BWT itself. Each pair's first record b must hold the counts at row 64 * (b + 1): the
+// file's count of each base in the rows before it (the file's counts leave the sentinel
+// out), plus, as the planes read record b, the sentinel as an A when it is in b and the
+// padding rows past the last one as A. The oracle counts the rows one by one from the
+// file's one-hot bits (cp_file_base) and never reads a stored count, so it is
+// independent of the converter's popcount arithmetic. Where the pair has a second
+// record, the oracle without b's sentinel must also equal that record's file
+// checkpoint, which checks the oracle itself. Then every count, step and SA resolution
+// against the file's checkpoints. Returns the sentinel's record.
+int64_t check_paired_mid_counts(const std::string &prefix, int64_t sent, const std::vector<CP_OCC> &cp) {
+    std::unique_ptr<FMI_search> f = load_paired(prefix);
+    const int64_t L = f->reference_seq_len;
+    REQUIRE(f->sentinel_index == sent);
+    int64_t brute[4] = {0, 0, 0, 0};   // the rows so far, the sentinel left out
+    for (size_t b = 0; b < cp.size(); b++) {
+        for (int64_t r = (int64_t)b * CP_BLOCK_SIZE; r < (int64_t)(b + 1) * CP_BLOCK_SIZE; r++) {
+            if (r == sent) continue;
+            const int base = r >= L ? 0 : cp_file_base(cp, r);   // padding: A
+            REQUIRE(base < 4);
+            brute[base]++;
+        }
+        if (b & 1) continue;
+        CAPTURE(b);
+        if (b + 1 < cp.size())
+            for (int k = 0; k < 4; k++) REQUIRE(brute[k] == cp[b + 1].cp_count[k]);
+        const int64_t sent_here = (sent >> CP_SHIFT) == (int64_t)b ? 1 : 0;
+        const CP_OCC_PLANES &e = f->cp_planes[b];
+        for (int k = 0; k < 4; k++) REQUIRE((int64_t)e.cp_count[k] == brute[k] + (k == 0 ? sent_here : 0));
+    }
+    check_index(*f, cp);
+    std::unique_ptr<FMI_search> dflt = load_layout(prefix, /*compact=*/false);
+    check_sa_parity(*dflt, *f);
+    return sent >> CP_SHIFT;
+}
+
+}  // namespace
+
+TEST_CASE("paired counts (--low-memory): each pair holds its middle row's counts, and every row's count "
+          "matches the file's checkpoints with the sentinel in either half of its pair"
+          * doctest::test_suite("unit/fmi")) {
+    // A count at a row in a pair's first record subtracts that record's rows from the
+    // row on; one in the second adds the rows before it (FMI_search::cp_mid_mask). The
+    // sentinel reads as an A in the planes, so the pair holding it is checked with the
+    // sentinel in each record, and on indexes with an odd record count (the last pair
+    // has no second record) and an even one. The sentinel's half is drawn at random;
+    // the record count's parity is set by the lengths (reference_seq_len is
+    // 2 * (n1 + n2) + 1, and 32 more bases are one more record), alternating per try.
+    std::mt19937 rng(20261215);
+    bool seen_half[2] = {false, false}, seen_parity[2] = {false, false};
+    for (int tries = 0; tries < 64 && !(seen_half[0] && seen_half[1] && seen_parity[0] && seen_parity[1]);
+         tries++) {
+        const size_t n1 = 900 + rng() % 2500;
+        size_t n2 = 300 + rng() % 1500;
+        const int want_odd = tries & 1;
+        if (((((2 * (n1 + n2) + 1) >> CP_SHIFT) + 1) & 1) != (size_t)want_odd) n2 += CP_BLOCK_SIZE / 2;
+        bwa_tests::TempIndex base({{"m1", bwa_tests::random_acgt(rng, n1)},
+                                   {"m2", bwa_tests::random_acgt(rng, n2)}});
+        const int64_t sent = base.fmi()->sentinel_index;
+        const int half = (int)((sent >> CP_SHIFT) & 1);
+        const std::vector<CP_OCC> cp = cp_file_records(base.prefix().c_str(), base.fmi()->reference_seq_len);
+        const int odd = (int)(cp.size() & 1);
+        if (seen_half[half] && seen_parity[odd]) continue;
+        seen_half[half] = true;
+        seen_parity[odd] = true;
+        CAPTURE(sent);
+        CAPTURE(half);
+        CAPTURE(cp.size());
+        check_paired_mid_counts(base.prefix(), sent, cp);
+    }
+    REQUIRE(seen_half[0]);
+    REQUIRE(seen_half[1]);
+    REQUIRE(seen_parity[0]);
+    REQUIRE(seen_parity[1]);
+}
+
+TEST_CASE("paired counts (--low-memory): the sentinel in the index's final pair, its trailing unpaired "
+          "record included" * doctest::test_suite("unit/fmi")) {
+    // The sentinel's row is the rank of the whole text among its suffixes. A text that
+    // opens with a run of T longer than any other is the greatest suffix, so the
+    // sentinel is the last row, L - 1, in the last record (L = 2 * (n1 + n2) + 1 is odd,
+    // so that record holds rows). With an odd record count that record is the lone,
+    // trailing one, whose middle counts the converter sums from its planes over the
+    // padding; with an even count it is the final pair's second record. A run of
+    // 40 + d T's elsewhere puts d greater suffixes above the text (and one more if its
+    // T^40 tail sorts above the text's), and with L = 64k + 1, k odd, the last record
+    // holds only row L - 1, so the sentinel is in the final pair's first record.
+    std::mt19937 rng(20261216);
+    const std::string lead(40, 'T');
+    struct Placement { size_t n1, n2; bool inner_run; int64_t back; bool odd; };
+    // back: the sentinel's record counted from the last (0: the last record)
+    const Placement cases[] = {
+        {1200, 670, false, 0, true},    // L = 3741: 59 records, the sentinel in the lone last one
+        {1200, 703, false, 0, false},   // L = 3807: 60 records, the sentinel in the final pair's second
+        {1100, 788, true, 1, false},    // L = 3777 = 64 * 59 + 1: 60 records, in the final pair's first
+    };
+    for (const Placement &pc : cases) {
+        std::string c1 = lead + bwa_tests::random_acgt(rng, pc.n1 - lead.size());
+        std::string c2 = bwa_tests::random_acgt(rng, pc.n2);
+        if (pc.inner_run) c2.replace(pc.n2 / 2, 50, std::string(50, 'T'));
+        bwa_tests::TempIndex base({{"f1", c1}, {"f2", c2}});
+        const int64_t L = base.fmi()->reference_seq_len, sent = base.fmi()->sentinel_index;
+        const std::vector<CP_OCC> cp = cp_file_records(base.prefix().c_str(), L);
+        CAPTURE(L);
+        CAPTURE(sent);
+        CAPTURE(cp.size());
+        REQUIRE((int64_t)cp.size() == (L >> CP_SHIFT) + 1);
+        REQUIRE((cp.size() & 1) == (pc.odd ? 1u : 0u));
+        const int64_t rec = check_paired_mid_counts(base.prefix(), sent, cp);
+        REQUIRE(rec == (int64_t)cp.size() - 1 - pc.back);
+        if (!pc.inner_run) REQUIRE(sent == L - 1);
+    }
+}
+
 TEST_CASE("text-sampled SA: every row resolves as the row samples do, and loads back from <prefix>.tsa16"
           * doctest::test_suite("unit/fmi")) {
     std::mt19937 rng(20261120);

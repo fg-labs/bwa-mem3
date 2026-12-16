@@ -50,9 +50,13 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * segment's header for a default one, and a version-4 reader cannot tell a
  * version-3 segment's layout, so each rejects the other at attach and loads
  * from disk.
+ * Bumped 4 -> 5 when a low-memory segment's FMI_CP_PLANES came to hold each
+ * 128-row pair's counts at its middle row (FMI_search::cp_mid_mask) instead of
+ * its first: the same bytes would give other counts, so neither release
+ * attaches the other's segment.
  * Bump it whenever the header or any packed section layout (e.g.
  * BWA_SHM_FMI_SCALARS_BYTES) changes. */
-#define BWA_SHM_VERSION        4u
+#define BWA_SHM_VERSION        5u
 /* The occurrence-checkpoint layout a segment holds (bwa_shm_header_t.cp_layout).
  * DEFAULT: the file's 64-byte records in FMI_CP_OCC. COMPACT (`shm
  * --compact-occ`): the 32-byte records in FMI_CP_PLANES instead, plus
@@ -119,7 +123,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * of building its own. A bwa_shm_seed_jump_meta_t, then the entries at
  * offset sizeof(bwa_shm_seed_jump_meta_t). Optional in a segment of every
  * checkpoint layout (cp_layout; the intervals do not depend on it), and not a
- * change of BWA_SHM_VERSION: a version-4 reader that does not know the kind
+ * change of BWA_SHM_VERSION: a same-version reader that does not know the kind
  * skips it (sections are found by kind), and a reader that finds it missing,
  * not yet filled, of another entry layout, or shallower than the depth it wants
  * builds its own table as before. A stage leaves it out when the segment would

@@ -1446,6 +1446,14 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
     /* --low-memory stages the index's text-sampled SA (FMI_search::tsa_open_checked),
      * which must be present and match, in place of the row samples. */
     if (low_memory) {
+        /* load_index's refusal: the paired middle counts are narrow only (cp_mid_mask),
+         * so a wide index is refused here, before anything is staged */
+        if (layout->cp_wide) {
+            fprintf(stderr, "[E::%s] --low-memory needs an index where no base occurs 2^32 times or more "
+                    "(%s); stage it without --low-memory\n", __func__, cp_path);
+            bwa_shm_layout_free(layout);
+            return -1;
+        }
         const int cfd = open(cp_path, O_RDONLY);
         struct stat cst;
         const char *why = "the .bwt.2bit.64 could not be read";
@@ -1675,7 +1683,10 @@ try {
          * then the span bases when the counts are wide; then skip the file's
          * records. */
         const int64_t n_cp = (layout->reference_seq_len >> CP_SHIFT) + 1;
-        const FMI_search::CpCompactForm form = { (int)layout->cp_span_shift, layout->cp_wide != 0 };
+        /* the low-memory layout holds the paired middle counts (FMI_search::cp_mid_mask);
+         * an attach checks its cp_pair against the same cp_layout_pair_mid */
+        const FMI_search::CpCompactForm form = { (int)layout->cp_span_shift, layout->cp_wide != 0,
+                                                 FMI_search::cp_layout_pair_mid(layout_cp_layout(layout)) };
         int64_t (*base)[4] = NULL;
         int64_t n_spans = 0;
         /* layout->count is +1-adjusted; the conversion checks the raw C[] array */
@@ -3209,7 +3220,8 @@ static void print_shm_usage(void)
         "            stage the `mem --low-memory` layout: the compact layout with\n"
         "            paired counts plus the text-sampled suffix array from\n"
         "            <idxbase>.tsa16 (about 1.5 GB less again on hg38); fails if\n"
-        "            that file is missing or stale. `mem` attaches it with or\n"
+        "            that file is missing or stale, or if a base occurs 2^32 times\n"
+        "            or more in the index. `mem` attaches it with or\n"
         "            without --low-memory. BWA3_LOW_MEMORY does not apply to\n"
         "            `shm`. Not with -u, -l or -d\n"
         "  -u INT    densify the staged SA sample table to sample-rate shift INT\n"

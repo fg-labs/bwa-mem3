@@ -886,7 +886,12 @@ bool FMI_search::cp_is_wide(const int64_t raw_count[5])
 
 FMI_search::CpCompactForm FMI_search::cp_compact_form(const int64_t raw_count[5])
 {
-    return CpCompactForm{ cp_span_shift_default(), cp_is_wide(raw_count) };
+    return CpCompactForm{ cp_span_shift_default(), cp_is_wide(raw_count), false };
+}
+
+bool FMI_search::cp_layout_pair_mid(unsigned cp_layout)
+{
+    return cp_layout == BWA_SHM_CP_LAYOUT_LOWMEM;
 }
 
 /* The conversion of the n file records of src (block first + i at src[i]) into dst, serially;
@@ -901,7 +906,8 @@ FMI_search::CpCompactForm FMI_search::cp_compact_form(const int64_t raw_count[5]
  * would otherwise load as a silent A. */
 static int cp_convert_range(const CP_OCC *src, int64_t first, int64_t n, CP_OCC_PLANES *dst,
                             const int64_t (*base)[4], int blk_shift, bool wide, int64_t ref_seq_len,
-                            int64_t *n_empty, int64_t *empty_row, uint64_t run[4], bool *run_set)
+                            int64_t *n_empty, int64_t *empty_row, uint64_t run[4], bool *run_set,
+                            bool pair_mid)
 {
     int bad = 0;
     for (int64_t i = 0; i < n; ++i) {
@@ -935,6 +941,18 @@ static int cp_convert_range(const CP_OCC *src, int64_t first, int64_t n, CP_OCC_
             bad |= !ok;
             d.cp_count[c] = ok ? (uint32_t)(cnt - b) : 0;
         }
+        /* The paired layout's middle counts (FMI_search::cp_mid_mask): a pair's first
+         * record (an even block) holds the counts at row 64, its start counts plus its
+         * own rows as the planes read them (the sentinel and the padding as A). Narrow
+         * only: mod 2^32, as the paired counts are read. */
+        if (pair_mid && ((first + i) & 1) == 0) {
+            int64_t t, g, cc;
+            FMI_search::cp_plane_counts(d, ~0ULL, t, g, cc);
+            d.cp_count[0] += (uint32_t)(CP_BLOCK_SIZE - t - g - cc);
+            d.cp_count[1] += (uint32_t)cc;
+            d.cp_count[2] += (uint32_t)g;
+            d.cp_count[3] += (uint32_t)t;
+        }
     }
     return bad;
 }
@@ -947,7 +965,7 @@ namespace {
  * return: a stager must survive it to roll its stage back. */
 struct CpLoadJob {
     int fd; off_t rec0_off; int64_t lo, hi, ref_seq_len;
-    CP_OCC_PLANES *dst; const int64_t (*base)[4]; int span_shift; bool wide; int bad;
+    CP_OCC_PLANES *dst; const int64_t (*base)[4]; int span_shift; bool wide; bool pair_mid; int bad;
     int64_t n_empty, empty_row;
     /* first: the counts of record lo; run: the counts record hi must have
      * (record hi - 1's plus its popcounts). cp_load_from_file checks each
@@ -974,7 +992,8 @@ void *cp_load_worker(void *arg)
         if (lo == j->lo)
             for (int b = 0; b < 4; b++) j->first[b] = (uint64_t)buf[0].cp_count[b];
         j->bad |= cp_convert_range(buf, lo, n, j->dst + lo, j->base, j->span_shift - CP_SHIFT, j->wide,
-                                   j->ref_seq_len, &j->n_empty, &j->empty_row, j->run, &run_set);
+                                   j->ref_seq_len, &j->n_empty, &j->empty_row, j->run, &run_set,
+                                   j->pair_mid);
     }
     free(buf);
     return NULL;
@@ -984,7 +1003,8 @@ void *cp_load_worker(void *arg)
 bool FMI_search::cp_load_from_file(int shared_fd, const char *path, off_t rec0_off, int64_t n,
                                    int64_t ref_seq_len, const int64_t raw_count[5], CP_OCC_PLANES *dst,
                                    const int64_t (*base)[4], int span_shift, bool wide,
-                                   int nthreads, int64_t *empty_row, char *io_err, size_t io_err_len)
+                                   int nthreads, int64_t *empty_row, char *io_err, size_t io_err_len,
+                                   bool pair_mid)
 {
     *empty_row = -1;
     if (io_err != NULL && io_err_len > 0) io_err[0] = '\0';
@@ -995,7 +1015,8 @@ bool FMI_search::cp_load_from_file(int shared_fd, const char *path, off_t rec0_o
     int64_t at = 0;
     for (int i = 0; i < T; i++) {
         const int64_t len = per + (i < rem ? 1 : 0);
-        jobs[i] = CpLoadJob{ -1, rec0_off, at, at + len, ref_seq_len, dst, base, span_shift, wide, 0, 0, -1,
+        jobs[i] = CpLoadJob{ -1, rec0_off, at, at + len, ref_seq_len, dst, base, span_shift, wide,
+                             pair_mid, 0, 0, -1,
                              {0, 0, 0, 0}, {0, 0, 0, 0}, {0} };
         at += len;
     }
@@ -1071,8 +1092,11 @@ bool FMI_search::cp_convert_records(int fd, const char *path, off_t rec0_off, in
     *base = form.wide ? cp_read_span_bases(fd, path, ref_seq_len, form.span_shift, n_spans,
                                            io_err, io_err_len) : NULL;
     if (form.wide && *base == NULL) return false;   /* io_err says why */
+    /* The middle counts are summed mod 2^32, exact only on narrow counts: load_index
+     * and the --low-memory stager refuse a wide index before converting. */
+    xassert(!(form.pair_mid && form.wide), "paired middle counts need a narrow index");
     if (cp_load_from_file(fd, path, rec0_off, n, ref_seq_len, raw_count, dst, *base, form.span_shift,
-                          form.wide, nthreads, empty_row, io_err, io_err_len))
+                          form.wide, nthreads, empty_row, io_err, io_err_len, form.pair_mid))
         return true;
     free(*base);
     *base = NULL;
@@ -1527,6 +1551,14 @@ void FMI_search::load_index_from_shm(uint8_t *base, size_t len, size_t map_len, 
         exit(EXIT_FAILURE);
     }
     const bool seg_tsa = seg_layout == BWA_SHM_CP_LAYOUT_LOWMEM;
+    /* the stager converted the counts with pair_mid = cp_layout_pair_mid(seg_layout):
+     * a paired reader of start counts, or the reverse, would be off at every row */
+    if (cp_pair != cp_layout_pair_mid(seg_layout)) {
+        fprintf(stderr, "ERROR! load_index_from_shm: the segment's %s counts do not match this "
+                "index's %s ones (set_paired_counts)\n", cp_layout_pair_mid(seg_layout) ? "paired" : "unpaired",
+                cp_pair ? "paired" : "unpaired");
+        exit(EXIT_FAILURE);
+    }
     uint64_t off = 0, sz = 0;
 
     if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_SCALARS, &off, &sz) != 0
@@ -2114,7 +2146,8 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     // is zero (the text-sampled SA reads its marks there).
     int64_t cp_occ_bytes = cp_pair ? ((cp_occ_size + 1) & ~(int64_t)1) * (int64_t)sizeof(CP_OCC_PLANES)
                          : cp_occ_size * (cp_compact ? (int64_t)sizeof(CP_OCC_PLANES) : (int64_t)sizeof(CP_OCC));
-    const CpCompactForm cp_form = cp_compact_form(count);   /* read only when cp_compact */
+    CpCompactForm cp_form = cp_compact_form(count);   /* read only when cp_compact */
+    cp_form.pair_mid = cp_pair;   /* a stage takes cp_layout_pair_mid, checked at attach against cp_pair */
     if (cp_compact) {
         cp_span_shift = cp_form.span_shift;
         cp_wide = cp_form.wide;
@@ -5213,7 +5246,13 @@ __attribute__((always_inline)) inline bool FMI_search::sa_lf_step_planes(int64_t
     const int y = CP_MASK - (int)(sp & CP_MASK);
     const uint64_t hb = (blk.hi >> y) & 1, lb = (blk.lo >> y) & 1;
     const int b = (int)(hb << 1 | lb);
-    int64_t occ = (int64_t)cp_cnt<P>(blk).cp_count[b] + cp_rows<P>(blk, sp, hb - 1, lb - 1);
+    if (P) {   /* the pair's middle count (narrow: no span base) */
+        const bool sent = __builtin_expect((uint64_t)(sp - cp_sent_after) < cp_sent_len, 0);
+        sp = count[b] + cp_mid_occ(cp_pair0(blk).cp_count[b], cp_mid_rows(blk, sp, hb - 1, lb - 1),
+                                   (uint32_t)(sent & (b == 0)));
+        return true;
+    }
+    int64_t occ = (int64_t)blk.cp_count[b] + cp_rows(blk, sp, hb - 1, lb - 1);
     if (__builtin_expect(cp_wide, 0)) occ += cp_base[sp >> cp_span_shift][b];
     if (__builtin_expect((uint64_t)(sp - cp_sent_after) < cp_sent_len, 0)) occ -= (int64_t)(b == 0);
     sp = count[b] + occ;

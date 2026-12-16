@@ -2742,6 +2742,23 @@ void check_layout_sections() {
         bwa_shm_header_t *h = (bwa_shm_header_t *)buf;
         CHECK(h->version == BWA_SHM_VERSION && h->cp_layout == lc.cp_layout && shm_header_known(h));
         expect(true);
+        if (lc.low_memory) {
+            // The stager converts the checkpoints with its own pair_mid
+            // (FMI_search::cp_layout_pair_mid), the disk load with its cp_pair: the staged
+            // FMI_CP_PLANES must be byte for byte what a --low-memory disk load holds (each
+            // pair's middle counts and planes, and the text-sampled SA's marks).
+            bwa_tests::QuietStderr q;
+            FMI_search disk(prefix.c_str());
+            disk.set_low_memory(true);
+            disk.load_index(/*load_pac=*/false, /*n_threads=*/1, /*build_seed_jump=*/false);
+            const bwa_shm_section_t *planes = section_entry(buf, BWA_SHM_SEC_FMI_CP_PLANES);
+            CHECK(planes != NULL);
+            if (planes != NULL) {
+                CHECK((int64_t)planes->size == disk.cp_occ_size_bytes());
+                CHECK(planes->size > 0 && (int64_t)planes->size == disk.cp_occ_size_bytes() &&
+                      std::memcmp(buf + planes->offset, disk.cp_occ_data(), (size_t)planes->size) == 0);
+            }
+        }
         {   // FM-index rows that do not match the BNS reference length (2 * l_pac + 1):
             // the attach would exit. Only this check refuses l_pac one above or below;
             // an l_pac past the largest reference length is also refused by the

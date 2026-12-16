@@ -33,7 +33,10 @@ typedef struct checkpoint_occ_scalar
  * here; the occurrence counts correct for the sentinel (FMI_search::occ_at).
  * cp_count[c] is the count of c before the block, less cp_count_base[span][c]
  * for the block's 2^32-row span on a reference where some base occurs 2^32
- * times or more (FMI_search::cp_wide); otherwise the full count. */
+ * times or more (FMI_search::cp_wide); otherwise the full count. The paired
+ * layout of mem --low-memory (not offered here) instead holds, in each 128-row
+ * pair's first record, the counts at the pair's middle row (FMI_search::
+ * cp_mid_mask), and the text-sampled SA's marks in its second. */
 typedef struct checkpoint_occ_planes
 {
     uint32_t cp_count[4];
