@@ -675,11 +675,6 @@ typedef struct { // This struct is only used for the convenience of API.
     uint8_t yq1;
 } mem_aln_t;
 
-// struct
-typedef struct {
-    bwtintv_v mem, mem1, *tmpv[2];
-} smem_aux_t;
-
 typedef struct
 {
     SeqPair *seqPairArrayAux[MAX_THREADS];
@@ -807,7 +802,6 @@ typedef struct worker_t {
     //const bntseq_t         *bns;
     // const uint8_t         *pac;
     const mem_pestat_t   *pes;
-    smem_aux_t      **aux;
     bseq1_t          *seqs;
     mem_alnreg_v     *regs;
     int64_t           n_processed;
