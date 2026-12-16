@@ -292,7 +292,8 @@ void meth_opts_finalize(mem_opt_t *opt, const meth_cli_t *cli)
      * ~30% faster on em-seq at ~0 truth-based accuracy cost (mapq>=20 accuracy
      * identical; 8x fewer newly-unmapped than the `baseline` rule). An explicit
      * --meth-seed-prune=off|baseline (or the BWAMEM3_METH_SEED_PRUNE env) still
-     * wins; no effect outside --meth (the prune is gated on the meth remap). */
+     * wins; no effect outside --meth (the prune is gated on the meth remap).
+     * main_mem turns the default off again once it sees the index has a .alt. */
     if (!cli->set_seed_prune)
         opt->meth_seed_prune = MEM_METH_PRUNE_SPEC30;
     /* --meth-mapq defaults to conversion-blind for em-seq with genomic scoring, in a subcommand
@@ -417,7 +418,9 @@ void meth_opts_usage_mem_only(FILE *fp)
     fprintf(fp, "                 before SA resolution: ~30%% faster --meth at ~0 accuracy cost\n");
     fprintf(fp, "                 vs truth (measured WGS/WES/em-seq, mapq>=20 accuracy identical).\n");
     fprintf(fp, "                 ON by default under --meth (spec30) -- --meth is bwa-mem3-native,\n");
-    fprintf(fp, "                 so there is no upstream reference output to preserve. spec30:\n");
+    fprintf(fp, "                 so there is no upstream reference output to preserve -- except\n");
+    fprintf(fp, "                 when the index has a .alt, where it is OFF: spec30 can lose the\n");
+    fprintf(fp, "                 primary-assembly hit of a read from an ALT copy. spec30:\n");
     fprintf(fp, "                 per-read two-regime rule; baseline: drop len<25 & SA-count>1;\n");
     fprintf(fp, "                 off: restore the un-pruned seeding (byte-identical). NOT\n");
     fprintf(fp, "                 byte-identical vs off. Env BWAMEM3_METH_SEED_PRUNE (off|spec30|\n");

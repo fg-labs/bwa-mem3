@@ -855,6 +855,26 @@ release wrote `MAPQ` above 60 or no `AS` on 2.6–3.2% of reads, and those were 
 the fix changes. Pinned by `test/unit/test_mem_pair_negative_score.cpp`, which fails on aarch64
 without the fix.
 
+## `--meth` seed prune lost the primary-assembly hit of a read from an ALT copy (PR #962)
+
+`--meth` turns on the `--meth-seed-prune=spec30` seed prune by default. The prune keeps each
+read's longest seed and drops short seeds that hit more than one place. A read from an ALT copy
+matches it exactly, so its longest seed is the ALT one, while the seeds it shares with the
+primary assembly can all be short: the prune dropped them, and the primary hit was never found.
+With an ALT copy at about 2% divergence that `.alt` lists without a lift, both ends of a pair
+from it went to the ALT at `MAPQ` 60 with `XS:i:0` instead of chr1 (`pa:f`) with the ALT hit as
+a secondary record; `-j` gave `MAPQ` 60 with no `XA` entry for chr1 instead of 43 with one; and
+`--alt-project primary` wrote both ends unmapped (`77`/`141` with `OA:Z`). When the index has a
+`.alt`, the `--meth` default is now no prune; an explicit `--meth-seed-prune`, or
+`BWAMEM3_METH_SEED_PRUNE`, still applies.
+
+`--meth` on an index with a `.alt` only: its output is now that of `--meth-seed-prune=off`
+(byte-identical to it, and to 4f31cc4 run with that option), and it loses the prune's speedup,
+which was not measured on such an index. `--meth` on an index without a `.alt`, and every
+non-`--meth` run, is byte-identical by construction (measured: 20,000 simulated bisulfite pairs
+on a 2 Mb GRCh38 slice, SE and PE). Pinned by the seed-prune block of
+`test/regression/meth_alt_project.sh`, which fails without the fix.
+
 ## Mate rescue lost hits in a lane group with a window longer than 32767 rows ([#810](https://github.com/fg-labs/bwa-mem3/issues/810))
 
 The batched mate-rescue kernels (`kswv`, 8- and 16-bit, every tier) score a group of rescue jobs
@@ -1097,6 +1117,7 @@ shipped, because parity with that release is its contract (see
 | Suffix-array sentinel offset in the prefetch lookup | [#469](https://github.com/fg-labs/bwa-mem3/pull/469) | — | fork-only; `--compat=bwa-mem2` reproduces bwa-mem2 |
 | A read base `-` is scored as `N` | [#639](https://github.com/fg-labs/bwa-mem3/pull/639) | — | fork-only, also under `--compat` (reads containing `-` only; upstream scores it by an out-of-row matrix read and prints a NUL in SEQ; input with no `-` byte-identical by construction; other pairs in a batch with `-` reads can change only through the insert-size estimate) |
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
+| `--meth` seed prune lost the primary-assembly hit of a read from an ALT copy | [#962](https://github.com/fg-labs/bwa-mem3/pull/962) | — | fork-only (`--meth` on an index with a `.alt` only, whose default is now `--meth-seed-prune=off` and whose output equals that option's; an explicit `--meth-seed-prune` still applies; without a `.alt`, byte-identical by construction) |
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 
