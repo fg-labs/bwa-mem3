@@ -43,9 +43,11 @@
 #
 # Checks of option and input wiring, run once (the tier does not matter):
 #   reader  --legacy-reader, and gzip arriving on a pipe (/dev/stdin), give the
-#           default run's SAM. A gzip file cut short after a whole member makes
-#           mem exit nonzero with --legacy-reader, which reads the cut as end of
-#           file, so the failure comes from main_mem closing the input.
+#           default run's SAM; so does --legacy-reader on a read with a NUL
+#           byte, which both readers keep whole (100M). A gzip file cut short
+#           after a whole member makes mem exit nonzero with --legacy-reader,
+#           which reads the cut as end of file, so the failure comes from
+#           main_mem closing the input.
 #   -C      appends the comment verbatim after the tags.
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
 #           the file's non-header line appears nowhere in the output.
@@ -361,6 +363,14 @@ sam="$(out default)"
 # --- Readers -------------------------------------------------------------------
 mem_cli_mem "$tier" "$(out legacy)" --legacy-reader "$ref" "$work/fmt.fq"
 mem_cli_same_file "--legacy-reader gives the default reader's SAM" "$sam" "$(out legacy)"
+# A read with the bytes 0x00 0x01 at bases 51-52: both readers keep all 100 bases.
+printf '@nul\n%s\000\001%s\n+\n%s\n' "${s_exact:0:50}" "${s_exact:52}" "$q_exact" > "$work/nul.fq"
+mem_cli_mem "$tier" "$(out nul)" "$ref" "$work/nul.fq"
+mem_cli_mem "$tier" "$(out nul_legacy)" --legacy-reader "$ref" "$work/nul.fq"
+mem_cli_expect "a NUL byte does not cut the read (default reader)" 100M \
+    "$(mem_cli_col "$(mem_cli_primary "$(out nul)" nul)" 6)"
+mem_cli_same_file "--legacy-reader gives the default reader's SAM on a read with a NUL byte" \
+    "$(out nul)" "$(out nul_legacy)"
 gzip -c "$work/fmt.fq" | mem_cli_mem "$tier" "$(out stdin)" "$ref" /dev/stdin
 mem_cli_same_file "gzip from a pipe (/dev/stdin)" "$sam" "$(out stdin)"
 mem_cli_expect_fail "a gzip file cut short makes mem exit nonzero (--legacy-reader)" '\[gzclose\]' \

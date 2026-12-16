@@ -125,6 +125,18 @@ reproducible with `-t1`.
 
 The fix is a single `memset(s, 0, sizeof(*s))` at the top of `kseq2bseq1`.
 
+## `--legacy-reader` cut a read at its first NUL byte (PR #909)
+
+`kseq2bseq1`, the record copy of `--legacy-reader`, set a read's length with `strlen(s->seq)`, so a
+read was cut at its first NUL byte with no message and exit 0: a 150 bp read with the bytes 0x00 0x01
+at bases 76-77 aligned as `75M`, where the default reader and bwa 0.7.19 give `150M`. It now uses the
+parsed length, `ks->seq.l`, as they do. #526 fixed the `--meth` copy of this.
+
+Only `--legacy-reader` runs on reads that contain a NUL byte change; they now match the default
+reader. The default reader, and every input without a NUL byte, are byte-identical (SE and PE SAM
+minus `@PG`, with and without `--legacy-reader`, before and after). Pinned by the NUL-byte leg of
+`test/regression/mem_io_cli.sh`, which requires the `--legacy-reader` SAM to equal the default one.
+
 ## Proper-pair flag from emitted alignment (PR #17)
 
 In the `no_pairing` emission path of `mem_sam_pe` and `mem_sam_pe_batch_post`,
@@ -1092,6 +1104,7 @@ shipped, because parity with that release is its contract (see
 | 8-bit banded-SW z-drop gates at huge gap extends | [#579](https://github.com/fg-labs/bwa-mem3/pull/579) | — | fork-only (`-E` above 493447 only, where Apple silicon and the AVX2 / AVX-512BW tiers could report a longer extension than the other kernels; default output byte-identical by construction — see the correctness note above) |
 | x86 `kswv` scored a `-` query base by its SIMD lane group | [#636](https://github.com/fg-labs/bwa-mem3/pull/636) | — | fork-only, also under `--compat` (x86 only, forward-oriented rescued mates containing `-`; now scored as on NEON and independent of batching; every other input's `kswv` results byte-identical by construction) |
 | kseq2bseq1 zero-initialization | [#22](https://github.com/fg-labs/bwa-mem3/pull/22) | — | fork-only |
+| `--legacy-reader` cut a read at its first NUL byte | [#909](https://github.com/fg-labs/bwa-mem3/pull/909) | — | fork-only (`--legacy-reader` reads that contain a NUL byte only; they now match the default reader and bwa 0.7.19) |
 | Proper-pair flag from emitted alignment | [#17](https://github.com/fg-labs/bwa-mem3/pull/17) | — | fork-only, **opt-in** (`--proper-pair-from-emitted`; default matches both upstreams, [#362](https://github.com/fg-labs/bwa-mem3/issues/362)) |
 | All chains dropped by the weight filter: default follows bwa | [#489](https://github.com/fg-labs/bwa-mem3/pull/489) | — ([#310](https://github.com/fg-labs/bwa-mem3/issues/310)) | fork-only; `--compat=bwa-mem2` reproduces bwa-mem2 |
 | Suffix-array sentinel offset in the prefetch lookup | [#469](https://github.com/fg-labs/bwa-mem3/pull/469) | — | fork-only; `--compat=bwa-mem2` reproduces bwa-mem2 |
