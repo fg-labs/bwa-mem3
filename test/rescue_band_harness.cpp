@@ -7,7 +7,8 @@
  * time runs the default scoring's eager 8-bit pipeline only (kswv getScores8 plus the band), so it
  * refuses the eq-only knobs that would change the job mix, the scoring or the plan (RB_16BIT,
  * RB_METH, RB_METH_REL, RB_SCORING, RB_KMAX, RB_LAZY, RB_SINGLE) rather than time something other
- * than what they ask for.
+ * than what they ask for. The eq-only knobs that change none of that (RB_NEGATIVE_CONTROL,
+ * RB_DRAW_TRACE) it ignores.
  *
  * eq: for every job, the PRODUCTION pipeline -- rescue_prune_window, RescueBandBatch::plan/commit,
  * the length sort, partition, kswv phase 0 on the non-banded pairs, run_pass0 on the banded ones,
@@ -62,6 +63,16 @@
  * computed score2, so a working comparison must report a MISMATCH and exit 1 (CI runs it first).
  * A control that finds no job to shift fails too, and RB_LAZY with RB_16BIT or RB_METH, which
  * leave no score2 pending, is refused (exit 2).
+ * Random streams: the seed seeds three. One generates the jobs and their per-job edits, one draws
+ * each 2048-job batch's parameters (scoring, threshold, K cap, hypothesis, --meth matrix and
+ * conversion rate) and one picks the view cross-check's sub-ranges. So batch k of a seed draws the
+ * same parameters at any job count (CI's light and full depths) and however many jobs the prune
+ * gate (which differs by arch and tier) sends to the view check, and so on every arch and tier;
+ * and at a given job count the per-job edits (mate truncation, --meth conversion) do not follow the
+ * prune gate either. They do follow the job count, since the job stream reaches them only after
+ * generating every job. RB_DRAW_TRACE=1 (harness-only) prints, per batch, the drawn parameters
+ * (a DRAW line), a digest of the edited mates (EDITS) and how many views it checked (VIEWS), which
+ * CI compares between runs of one seed on one runner.
  *
  * Dump files: one record per prune-eligible rescue job, as the aligner saw it (full window and
  * oriented mate): int32 len1, int32 len2, len1 reference bytes, len2 query bytes (2-bit codes,
@@ -167,7 +178,30 @@ static int scalar_score2(const std::vector<int> &R, int S, int te, int minsc)
 /* ---------------------------------------------------------------------------------------- */
 /* generators                                                                                 */
 /* ---------------------------------------------------------------------------------------- */
-static std::mt19937_64 rng;
+/* Three streams, all seeded from the run's seed (main): rng generates the jobs and their per-job
+ * edits (mate truncation, --meth conversion); rng_draw draws each batch's parameters (scoring,
+ * threshold, K cap, hypothesis, --meth matrix and conversion rate); rng_view picks the view
+ * cross-check's sub-ranges. So batch k of a seed draws the same parameters at any job count, and
+ * neither rng_draw nor, at a given job count, rng follows how many jobs the production prune gate
+ * (which differs by arch and tier) sent to the view check. (rng's per-job edits do follow the job
+ * count: it reaches them after generating every job.) rnd() and unif() read the current stream,
+ * which an RngScope switches, so a helper's stream is set by its caller's scope: draw_params
+ * checks it runs under rng_draw. */
+static std::mt19937_64 rng, rng_draw, rng_view;
+static std::mt19937_64 *g_rng = &rng;
+struct RngScope {
+    std::mt19937_64 *prev;
+    explicit RngScope(std::mt19937_64 &r) : prev(g_rng) { g_rng = &r; }
+    ~RngScope() { g_rng = prev; }
+    RngScope(const RngScope &) = delete;
+    RngScope &operator=(const RngScope &) = delete;
+};
+static void seed_streams(uint64_t seed)
+{
+    rng.seed(seed);
+    rng_draw.seed(seed ^ 0x9e3779b97f4a7c15ULL);
+    rng_view.seed(seed ^ 0xd1b54a32d192ed03ULL);
+}
 static bool g_16 = false;   // RB_16BIT
 /* RB_LAZY: plan with lazy score2 (RescueBandBatch::set_lazy, outside --meth as mem_pe_lazy_on,
  * at every gap open). A lazy parent's
@@ -180,9 +214,9 @@ static bool g_lazy = false;
  * mem_matesw_batch_pre does. The run fails unless both a declined hull and a FULL window took it.
  * A build without RB_SINGLE prints SKIP and exits 0 when RB_SINGLE is set. */
 static bool g_single = false;
-static int rnd(int n) { return n <= 1 ? 0 : (int)(rng() % (uint64_t)n); }
+static int rnd(int n) { return n <= 1 ? 0 : (int)((*g_rng)() % (uint64_t)n); }
 static int rndr(int a, int b) { return a + rnd(b - a + 1); }
-static double unif() { return (rng() >> 11) * (1.0 / 9007199254740992.0); }
+static double unif() { return ((*g_rng)() >> 11) * (1.0 / 9007199254740992.0); }
 
 static std::vector<uint8_t> mutate(const std::vector<uint8_t> &s, int a, int b, double mm, double ind)
 {
@@ -565,6 +599,17 @@ struct Scoring { int a = 1, b = 4, o_del = 6, e_del = 1, o_ins = 6, e_ins = 1; }
 static bool g_random_scoring = false;
 static Scoring g_fixed_scoring;
 static int g_kmax = 5;   // RB_KMAX
+/* RB_DRAW_TRACE=1: print per batch its drawn parameters (DRAW), a digest of its edited mates
+ * (EDITS) and the views it checked (VIEWS), so two runs of one seed can be compared batch by batch
+ * (CI compares the first two batches' DRAW lines across job count and prune gate, and their EDITS
+ * lines across prune gate at one job count, on one runner). */
+static bool g_draw_trace = false;
+/* What draw_params drew besides the parameters it returns, for the DRAW line: the K cap, the
+ * scoring mode (-1: not a random draw) and the raw drawn scoring (a refused draw returns another). */
+struct DrawInfo {
+    int kmax = 0, mode = -1;
+    Scoring sc;
+};
 /* The batch's K cap: RB_KMAX if fixed, else a draw from [lo, kmax] (under RB_METH too). */
 static int draw_kmax(int lo = 5) { return g_kmax > 0 ? g_kmax : rndr(lo, rescue_prune_scratch_kmax); }
 /* Whether the run asks for K > 5 (RB_KMAX 0 or 6-8). */
@@ -589,8 +634,12 @@ static long g_signed_le_draws = 0, g_signed_le_banded = 0;
 /* The batch's scoring and threshold, minsc = k * a with k = RB_MINSC (random: drawn from 5-40).
  * from() is asked with k_min 3, so K 3 and 4 are exercised too; production asks for 5. The returned
  * parameters carry the raw scoring even when refused, since the truth kswv still runs with it. */
-static rescue_prune_params draw_params(int k_default)
+static rescue_prune_params draw_params(int k_default, DrawInfo &info)
 {
+    if (g_rng != &rng_draw) {   // the batch's parameters must not consume the job or view stream
+        fprintf(stderr, "draw_params called outside an RngScope on rng_draw\n");
+        abort();
+    }
     Scoring sc = g_fixed_scoring;
     int k = k_default;
     bool fixed_minsc = true;
@@ -601,6 +650,7 @@ static rescue_prune_params draw_params(int k_default)
         const long i = g_draws++;
         const int mode = i % 3 == 0 ? (int)((i / 3) % MODE_RANDOM) : i % 3 == 1 && want_klong() ? MODE_KLONG : MODE_RANDOM;
         g_mode_n[mode]++;
+        info.mode = mode;
         if (mode == MODE_KLONG) {   // separators of at least 5 matches: K > 5 under a cap above 5
             klong = true;
             sc.a = 1;
@@ -652,6 +702,8 @@ static rescue_prune_params draw_params(int k_default)
     }
     int minsc = k * sc.a;
     const int kmax = draw_kmax(klong ? 6 : 5);
+    info.kmax = kmax;
+    info.sc = sc;
     rescue_prune_params p = rescue_prune_params::from(sc.a, sc.b, sc.o_del, sc.e_del, sc.o_ins, sc.e_ins,
                                                       minsc, 3, kmax);
     if (!fixed_minsc && p.K >= 3 && rnd(8) == 0) {   // just above a hit-free window's reach
@@ -708,10 +760,22 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
     const int B = 2048;
     for (size_t base = 0; base < all_jobs.size(); base += B) {
         const int m = (int)std::min<size_t>(B, all_jobs.size() - base);
-        rescue_prune_params pp = draw_params(k_default);
-        int meth = g_meth;
-        const int hyp = rnd(2);
-        if (meth == METH_RANDOM) meth = METH_GENOMIC + rnd(3);
+        /* The batch's parameters come from rng_draw, so they depend only on the seed and the batch's
+         * index (see rng). */
+        rescue_prune_params pp;
+        DrawInfo di;
+        int meth = g_meth, hyp;
+        double rate = 0;   // the batch's --meth conversion rate
+        {
+            RngScope draw(rng_draw);
+            pp = draw_params(k_default, di);
+            hyp = rnd(2);
+            if (meth == METH_RANDOM) meth = METH_GENOMIC + rnd(3);
+            /* TAPS-like low rates (mostly unconverted reads) are the relation filter's case */
+            if (meth)
+                rate = g_meth_rel ? (rnd(2) ? (rnd(2) ? 0.02 : 0.05) : rnd(2) ? 0.5 : 0.95)
+                                  : rnd(3) == 0 ? 0.05 : rnd(2) ? 0.5 : 0.95;
+        }
         int8_t mat[25];
         const int shift = batch_matrix(pp, meth, hyp, mat);
         if (meth) {
@@ -762,15 +826,26 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
             J.q = std::vector<uint8_t>(J.q.begin() + s0, J.q.begin() + s0 + nl);
             ntrunc++;
         }
-        if (meth) {   // convert the mates; the planted copies keep the reference bases
-            /* TAPS-like low rates (mostly unconverted reads) are the relation filter's case */
-            const double rate = g_meth_rel ? (rnd(2) ? (rnd(2) ? 0.02 : 0.05) : rnd(2) ? 0.5 : 0.95)
-                                           : rnd(3) == 0 ? 0.05 : rnd(2) ? 0.5 : 0.95;
+        if (meth) {   // convert the mates at the drawn rate; the planted copies keep the reference bases
             const uint8_t from = hyp ? 1 : 2, to = hyp ? 3 : 0;
             for (Job &J : jobs)
                 for (uint8_t &x : J.q)
                     if (x == from && unif() < rate) x = to;
         }
+        if (g_draw_trace) {
+            printf("DRAW batch=%ld mode=%d raw=%d,%d,%d,%d,%d,%d a=%d b=%d o_del=%d e_del=%d o_ins=%d e_ins=%d "
+                   "minsc=%d K=%d kmax=%d valid=%d meth=%d hyp=%d rate=%.2f\n", nbatch - 1, di.mode, di.sc.a, di.sc.b,
+                   di.sc.o_del, di.sc.e_del, di.sc.o_ins, di.sc.e_ins, pp.a, pp.b, pp.o_del, pp.e_del, pp.o_ins,
+                   pp.e_ins, pp.minsc, pp.K, di.kmax, (int)pp.valid, meth, hyp, rate);
+            uint64_t h = 1469598103934665603ULL;   // FNV-1a over each edited mate's length and bytes
+            for (const Job &J : jobs) {
+                const uint32_t len = (uint32_t)J.q.size();
+                for (int i = 0; i < 4; i++) h = (h ^ ((len >> (8 * i)) & 0xff)) * 1099511628211ULL;
+                for (const uint8_t x : J.q) h = (h ^ x) * 1099511628211ULL;
+            }
+            printf("EDITS batch=%ld digest=%016llx\n", nbatch - 1, (unsigned long long)h);
+        }
+        const long nview0 = nview;   // VIEWS: this batch's view checks
         int maxr = 0, maxq = 0;
         for (int t = 0; t < m; t++) {
             maxr = std::max(maxr, (int)jobs[t].ref.size());
@@ -813,6 +888,7 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
                      * diagonals at a higher threshold): an unaligned start, a start just below a
                      * 64-diagonal word boundary, a range shorter than a word, and a random one. */
                     const int nd = view.nd;
+                    RngScope picks(rng_view);   // their count follows the prune gate (see rng)
                     const int w0 = std::max(0, (nd / 2 & ~63) - 1 - rnd(3));
                     const int ra = rnd(nd), rb = ra + 1 + rnd(nd - ra);
                     const int ranges[5][2] = {{0, nd},
@@ -888,6 +964,7 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
         nsingle_full += (long)(rescue_band_batch().stats().single_full - sf0);
 #endif
         rescue_band_batch().reset();
+        if (g_draw_trace) printf("VIEWS batch=%ld checked=%ld\n", nbatch - 1, nview - nview0);
         // --- compare ---
         for (int t = 0; t < m; t++) {
             const Job &J = jobs[t];
@@ -1201,6 +1278,7 @@ int main(int argc, char **argv)
     g_lazy = rescue_env_int("RB_LAZY", 0) != 0;
     g_single = rescue_env_int("RB_SINGLE", 0) != 0;
     g_kmax = rescue_env_int("RB_KMAX", 5);
+    g_draw_trace = rescue_env_int("RB_DRAW_TRACE", 0) != 0;
     if (g_kmax != 0 && (g_kmax < 5 || g_kmax > rescue_prune_scratch_kmax)) {
         fprintf(stderr, "RB_KMAX: want 0 (a draw per batch) or 5 to %d\n", rescue_prune_scratch_kmax);
         return 2;
@@ -1244,7 +1322,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(argv[1], "eq")) {
         const int ngen = atoi(argv[2]);
-        rng.seed(strtoull(argv[3], nullptr, 10));
+        seed_streams(strtoull(argv[3], nullptr, 10));
         for (int t = 0; t < ngen; t++) jobs.push_back(gen(t % 13));
         for (int a = 4; a < argc; a++) load_dump(argv[a], jobs, 1);
         const int ss = rescue_env_int("RB_SCALAR_STRIDE", 0);
