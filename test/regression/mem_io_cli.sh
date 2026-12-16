@@ -54,6 +54,8 @@
 #           -t 20 --bam=6 reports the default deflate pool, 5 threads.
 #   -V      against a copy of the reference whose ctg1 header carries the
 #           description "first contig<TAB>desc": XR:Z:first contig desc.
+#   empty   a read with no bases is unmapped (FLAG 4) with SEQ and QUAL "*",
+#           in SAM text and in --bam; SAM has no empty SEQ.
 #   OUT_BUFFER  BWA_MEM3_OUT_BUFFER=0 (the C library's buffer), =4096 and
 #           =268435456 (the accepted range's ends) give the default run's SAM with
 #           no warning, as does -o; a value that is not 0 or a byte count in
@@ -415,6 +417,19 @@ mem_cli_expect "-v 4 reports the default --bam=6 pool at -t 20" \
 mem_cli_mem "$tier" "$(out v_opt)" -V "$vref" "$work/fmt.fq"
 mem_cli_expect "-V XR from the ctg1 description, TAB as space" "first contig desc" \
     "$(mem_cli_tag "$(mem_cli_primary "$(out v_opt)" exact)" XR)"
+
+# --- An empty read ---------------------------------------------------------------
+mem_cli_fq empty "" > "$work/empty.fq"
+mem_cli_mem "$tier" "$(out empty)" "$ref" "$work/empty.fq"
+mem_cli_expect "an empty read is unmapped with SEQ and QUAL *" "4 * *" \
+    "$(mem_cli_records "$(out empty)" | awk -F '\t' '{ print $2, $10, $11 }')"
+if command -v samtools > /dev/null 2>&1; then
+    mem_cli_mem "$tier" "$work/empty.bam" --bam "$ref" "$work/empty.fq"
+    mem_cli_expect "an empty read in --bam: SEQ and QUAL *" "4 * *" \
+        "$(samtools view "$work/empty.bam" | awk -F '\t' '{ print $2, $10, $11 }')"
+else
+    mem_cli_skip "an empty read in --bam: SEQ and QUAL *" "samtools not installed"
+fi
 
 # --- BWA_MEM3_OUT_BUFFER -------------------------------------------------------------
 # The SAM output buffer size changes only how the bytes are cut into writes.
