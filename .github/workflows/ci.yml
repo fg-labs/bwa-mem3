@@ -3543,14 +3543,6 @@ jobs:
   # kernel did not first write. It is the automated form of the manual review
   # that caught this class -- see test/kernel_padded_lane_uninit_test.cpp.
   #
-  # continue-on-error until the padded-lane fixes land: on a tree that still
-  # has an uninitialized padded field this gate FAILS (exit 77) -- that is the
-  # gate working, not a flake. This lane is added alongside the fixes, so on the
-  # current base it is expected red; the soft-fail keeps it from blocking while
-  # it and the fixes merge, then it flips to a hard gate. FLIP TO A HARD GATE
-  # (delete `continue-on-error`) ONCE THE PADDED-LANE INITIALIZATION FIXES ARE
-  # IN main.
-  #
   # Full-depth runs only (ci-depth, see the top of the file): the merge queue,
   # and PRs that touch the kernels or this test. A light PR skips the job,
   # which is not a required check. `!cancelled()` keeps it running when
@@ -3564,7 +3556,6 @@ jobs:
     # One instrumented build of the kernel + a single fast run. Ceiling catches
     # a hung runner only.
     timeout-minutes: 20
-    continue-on-error: true
     # MSan is a clang-only instrumentation; clang-19 is the shipping/floor
     # compiler, installed from apt.llvm.org below (same as the matrix), so no
     # ALLOW_UNSUPPORTED_COMPILER opt-out is needed here.

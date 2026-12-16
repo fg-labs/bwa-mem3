@@ -48,8 +48,9 @@ trap 'emit full "unexpected failure at line $LINENO"' ERR
 # Paths whose change makes a PR run at full depth. Shell case patterns, where
 # `*` also matches `/`. The kernels (every TU the Makefile compiles at each ISA
 # tier, its KERNEL_SRCS: bandedSWA, kswv, ksw, sam_encode) and every header
-# they include (the shared macro.h and utils.h too), the rescue planner, the
-# harnesses and unit tests of all of them, the build files (flags, targets),
+# they include (the shared macro.h and utils.h too, and the sse2neon submodule,
+# whose bump the diff lists as the bare path ext/sse2neon), the rescue planner,
+# the harnesses and unit tests of all of them, the build files (flags, targets),
 # the compiler install (codegen), this workflow and this script.
 full_paths=(
     'src/rescue_*'
@@ -60,11 +61,13 @@ full_paths=(
     'src/kernel_dispatch.h'
     'src/macro.h'
     'src/utils.h'
+    'src/bwa_sparse_buf.h'
     'src/simd_*'
     'src/neon_*'
     'src/x86_soa_pack.h'
     'src/ungapped_ext.h'
     'src/matesw_u8.h'
+    'ext/sse2neon'
     'test/rescue_*'
     'test/kernel_padded_lane_uninit_test.cpp'
     'test/framework/kswv_runner.*'
