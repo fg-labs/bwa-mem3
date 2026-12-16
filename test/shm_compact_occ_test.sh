@@ -18,7 +18,8 @@
 #      `mem --low-memory` and BWA3_LOW_MEMORY=1;
 #      `shm --compact-occ` over it fails;
 #   E. `shm` does not read BWA3_COMPACT_OCC: with it set, `shm` stages the
-#      default layout, and `shm -u` is not refused;
+#      default layout, and `shm -u` is not refused; restaging that index with
+#      the same -u is a no-op, and with another -u (SA rate) fails;
 #   F. `shm --compact-occ` with -u (any value), -l or -d is refused;
 #   G. a seed-only `shm --meth --compact-occ` stage, attached by
 #      `mem --meth`, gives the disk-loaded run's SAM;
@@ -278,6 +279,13 @@ shm_test_destroy "E: before env-enabled densify"
 BWA3_COMPACT_OCC=1 "$BIN" shm -u 2 "$PREFIX" > /dev/null 2> "$WORK/stageE2.err" \
     || fail "E: BWA3_COMPACT_OCC=1 shm -u exited non-zero" "$WORK/stageE2.err"
 require_layout phix.fa default
+"$BIN" shm -u 2 "$PREFIX" > /dev/null 2> "$WORK/stageE3.err" \
+    || fail "E: restaging with the same -u failed" "$WORK/stageE3.err"
+if "$BIN" shm -u 1 "$PREFIX" > /dev/null 2> "$WORK/stageE4.err"; then
+    fail "E: restaging with another -u succeeded" "$WORK/stageE4.err"
+fi
+grep -q "already in shm with SA sample-rate shift 2;" "$WORK/stageE4.err" \
+    || fail "E: no SA-rate mismatch error" "$WORK/stageE4.err"
 shm_test_destroy "E: after env-enabled densify"
 
 echo "[F] shm --compact-occ with -u, -l or -d is refused"
