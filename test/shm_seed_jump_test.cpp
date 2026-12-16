@@ -1401,10 +1401,12 @@ void check_fallback_huge() {
         return;
     }
     CHECK(test_private_shm_destroy() == 0);
-    // too few pages even for the index alone: the retry fails too, and the stage is undone
+    // too few pages even for the index alone: the retry fails too, and the stage is
+    // undone, with no warning that it is staged without the table
     g_shmget_cap = (long long)(pages(without) * g_huge_page) - 1;
     rc = stage(c.prefix, D, &err, /*huge=*/true);
-    CHECK(rc != 0 && err.find("without the table") != std::string::npos);
+    CHECK(rc != 0 && err.find("without the table") == std::string::npos &&
+          err.find("Cannot allocate memory") != std::string::npos);
     CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
     g_shmget_cap = (long long)(pages(without) * g_huge_page);
     rc = stage(c.prefix, D, &err, /*huge=*/true);
