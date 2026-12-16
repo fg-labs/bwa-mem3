@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Ordinary indexing refuses existing output artifacts unless --force is given.
-# Forced writes are not transactional; no test here claims concurrent-reader safety.
-# Env: BWA_MEM3 (required executable). Fixtures are generated in private scratch.
+# A failed ordinary --force build keeps the old index; the final install moves are
+# not atomic as a set, and no test here claims concurrent-reader safety.
+# Env: BWA_MEM3 (required executable); optional CC (default cc) for the install
+# fault library (Linux only, LD_PRELOAD; SKIP: elsewhere, a FAIL with
+# INDEX_INSTALL_FAULT_REQUIRED=1); INDEX_OVERWRITE_FSIZE=0 skips (SKIP:) the two
+# RLIMIT_FSIZE legs, whose cap would also truncate a gcov-instrumented binary's
+# counter files. Fixtures are generated in private scratch.
 set -euo pipefail
 fail() {
     echo "FAIL: $*" >&2
@@ -13,6 +18,7 @@ case "$BWA_MEM3" in
     *) BIN="$PWD/$BWA_MEM3" ;;
 esac
 [[ -x $BIN ]] || fail "BWA_MEM3 is not executable"
+SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
@@ -145,24 +151,156 @@ index --meth --force t-meth/ref.fa
 [[ ! -e t-meth/ref.fa.tsa16 && ! -e t-meth/ref.fa.meth.tsa16 ]] || fail "index --meth --force kept an old sidecar"
 echo 'PASS: .tsa16 is a checked output, removed by a committed --force rebuild only'
 
-# A --force rebuild that fails in the FM-index build, after the new .pac/.ann/.amb
-# are in place (here past a 4 KiB RLIMIT_FSIZE, below the ~10 KiB .bwt.2bit.64),
-# must not leave the old .bwt.2bit.64 beside them: for a reference of the same
-# length (re-masked) that mix loads and aligns. The half-built index must fail to load.
+# A --force rebuild builds the whole index (FM index included) in a staging
+# directory and installs it only once it is complete, so one that fails in the
+# FM-index build leaves the old index byte-identical and usable. The new reference
+# has the old one's length (re-masked to N), where a mix of old and new files would
+# load and align against the wrong text. The old index also has a .0123 and a
+# .tsa16. Leg 1 fails the FM write itself (a 4 KiB RLIMIT_FSIZE, above the new .pac
+# but below the ~10 KiB .bwt.2bit.64); leg 2 runs under the same limit with
+# --emit-unpacked-ref --low-memory and fails earlier, on the 6.4 KB staged .0123,
+# which the staging cleanup must then remove; leg 3 fails the FM build's scratch
+# directory (--tmp-dir naming a missing path).
 mkdir stale-bwt
 cp a.fa stale-bwt/ref.fa
-index stale-bwt/ref.fa
-sed '2s/[ACGT]/N/g' a.fa > stale-bwt/ref.fa
-index -p stale-bwt/fresh stale-bwt/ref.fa
-if (
-    trap '' XFSZ
-    ulimit -f 4
-    exec "$BIN" index --force -t 1 stale-bwt/ref.fa
-) > fsize.out 2> fsize.err; then fail "index --force succeeded past a 4 KiB file-size limit"; fi
-for suffix in amb ann pac; do cmp "stale-bwt/ref.fa.$suffix" "stale-bwt/fresh.$suffix" || fail "the failed rebuild did not install the new $suffix"; done
-[[ ! -e stale-bwt/ref.fa.bwt.2bit.64 ]] || fail "a failed --force rebuild kept the old .bwt.2bit.64"
+index --emit-unpacked-ref --low-memory stale-bwt/ref.fa
+mkdir stale-bwt/saved
+kept=(amb ann pac bwt.2bit.64 0123 tsa16)
+for suffix in "${kept[@]}"; do
+    [[ -s stale-bwt/ref.fa.$suffix ]] || fail "the first build wrote no $suffix"
+    cp "stale-bwt/ref.fa.$suffix" "stale-bwt/saved/$suffix"
+done
 bases=$(sed -n 3p a.fa)
 printf '@r\n%s\n+\n%s\n' "$bases" "${bases//?/I}" > r.fq
-if "$BIN" mem -t 1 stale-bwt/ref.fa r.fq > mixed.sam 2> mixed.err; then fail "mem aligned against a half-rebuilt index"; fi
-echo 'PASS: a failed --force rebuild leaves an index that fails to load, not a mixed one'
+mem_records() { "$BIN" mem -t 1 stale-bwt/ref.fa r.fq 2> mem.err | grep -v '^@PG' || {
+    cat mem.err >&2
+    fail "mem against stale-bwt/ref.fa"
+}; }
+mem_records > before.sam
+grep -q $'^r\t0\tchrA\t' before.sam || fail "the old index did not place the read"
+sed '2s/[ACGT]/N/g' a.fa > stale-bwt/ref.fa
+check_kept() {
+    for suffix in "${kept[@]}"; do
+        cmp "stale-bwt/ref.fa.$suffix" "stale-bwt/saved/$suffix" || fail "$1 changed the old $suffix"
+    done
+    [[ -z $(find stale-bwt -maxdepth 1 -name 'ref.fa.tmp*') ]] || fail "$1 left its staging directory"
+    mem_records > after.sam
+    cmp before.sam after.sam || fail "$1 changed mem output against the old index"
+}
+if [[ ${INDEX_OVERWRITE_FSIZE:-1} == 0 ]]; then
+    echo 'SKIP: the RLIMIT_FSIZE legs (INDEX_OVERWRITE_FSIZE=0)'
+else
+    if (
+        trap '' XFSZ
+        ulimit -f 4
+        exec "$BIN" index --force -t 1 stale-bwt/ref.fa
+    ) > fsize.out 2> fsize.err; then fail "index --force succeeded past a 4 KiB file-size limit"; fi
+    grep -qF 'File too large' fsize.err || {
+        cat fsize.err >&2
+        fail "index --force under a file-size limit failed for another reason"
+    }
+    check_kept "a --force rebuild failing in the FM-index write"
+    echo 'PASS: a --force rebuild failing in the FM-index write leaves the old index intact and usable'
+
+    if (
+        trap '' XFSZ
+        ulimit -f 4
+        exec "$BIN" index --force -t 1 --emit-unpacked-ref --low-memory stale-bwt/ref.fa
+    ) > fsize.out 2> fsize.err; then fail "index --force --emit-unpacked-ref succeeded past a 4 KiB file-size limit"; fi
+    grep -q '\.0123.*File too large' fsize.err || {
+        cat fsize.err >&2
+        fail "index --force --emit-unpacked-ref under a file-size limit did not fail writing the .0123"
+    }
+    check_kept "a --force --emit-unpacked-ref --low-memory rebuild failing in the FM-index build"
+    echo 'PASS: a failed --force --emit-unpacked-ref --low-memory rebuild leaves the old index, .0123 and .tsa16 intact'
+fi
+
+if "$BIN" index --force -t 1 --tmp-dir "$WORK/no-such-dir" stale-bwt/ref.fa > tmpdir.out 2> tmpdir.err; then
+    fail "index --force succeeded with a missing --tmp-dir"
+fi
+grep -qF 'no-such-dir' tmpdir.err || {
+    cat tmpdir.err >&2
+    fail "index --force with a missing --tmp-dir failed for another reason"
+}
+check_kept "a --force rebuild with a missing --tmp-dir"
+echo 'PASS: a --force rebuild with a missing --tmp-dir leaves the old index intact and usable'
+
+# Legs 4 and 5 fail the install itself, through a test-only LD_PRELOAD library
+# (test/index_install_fault_shim.c). Leg 4 fails removing the old FM index, before
+# anything at the prefix has changed: the old index must survive. Leg 5 fails
+# moving the staged .ann, after the old FM index is gone: the prefix must be left
+# with no .bwt.2bit.64 (so mem refuses it), and the staging directory, named in
+# the error, must be kept with the files not yet moved.
+if [[ $(uname -s) != Linux ]]; then
+    [[ ${INDEX_INSTALL_FAULT_REQUIRED:-0} != 1 ]] || fail "install fault injection needs Linux (LD_PRELOAD); INDEX_INSTALL_FAULT_REQUIRED=1"
+    echo 'SKIP: install fault injection needs Linux (LD_PRELOAD)'
+else
+    "${CC:-cc}" -shared -fPIC -O2 -o shim.so "$SRC_DIR/index_install_fault_shim.c" -ldl > shim.log 2>&1 || {
+        cat shim.log >&2
+        fail "compiling the install fault library"
+    }
+    if env LD_PRELOAD="$WORK/shim.so" BWA_IF_UNLINK=stale-bwt/ref.fa.bwt.2bit.64 BWA_IF_LOG="$WORK/unlink.log" \
+        "$BIN" index --force -t 1 stale-bwt/ref.fa > unlink.out 2> unlink.err; then
+        fail "index --force succeeded when the old FM index could not be removed"
+    fi
+    grep -qx 'unlink stale-bwt/ref.fa.bwt.2bit.64' unlink.log || fail "the unlink injection did not fire"
+    grep -qF 'cannot remove stale-bwt/ref.fa.bwt.2bit.64' unlink.err || {
+        cat unlink.err >&2
+        fail "index --force with a failing unlink failed for another reason"
+    }
+    check_kept "a --force rebuild that cannot remove the old FM index"
+    echo 'PASS: a --force rebuild that cannot remove the old FM index leaves the old index intact and usable'
+
+    if env LD_PRELOAD="$WORK/shim.so" BWA_IF_RENAME=stale-bwt/ref.fa.ann BWA_IF_LOG="$WORK/rename.log" \
+        "$BIN" index --force -t 1 stale-bwt/ref.fa > rename.out 2> rename.err; then
+        fail "index --force succeeded when a staged file could not be moved"
+    fi
+    grep -qx 'rename stale-bwt/ref.fa.ann' rename.log || fail "the rename injection did not fire"
+    grep -qF 'is now incomplete' rename.err || {
+        cat rename.err >&2
+        fail "index --force with a failing move did not report an incomplete index"
+    }
+    [[ ! -e stale-bwt/ref.fa.bwt.2bit.64 ]] || fail "a failed move left an FM index beside the new packed files"
+    staging=$(find stale-bwt -maxdepth 1 -type d -name 'ref.fa.tmp*')
+    [[ -n $staging && $staging != *$'\n'* ]] || fail "a failed move did not keep exactly one staging directory"
+    grep -qF "$staging" rename.err || fail "the error does not name the kept staging directory $staging"
+    for suffix in ann amb bwt.2bit.64; do
+        [[ -s $staging/pack.$suffix ]] || fail "the kept staging directory lacks the unmoved $suffix"
+    done
+    if "$BIN" mem -t 1 stale-bwt/ref.fa r.fq > /dev/null 2> mem.err; then
+        fail "mem loaded the index a failed move left incomplete"
+    fi
+    rm -rf -- "$staging"
+    echo 'PASS: a --force rebuild whose move fails leaves an index that refuses to load, and keeps the unmoved files'
+fi
+
+# Once the cause is fixed, the same --force rebuild installs the new index.
+index --force stale-bwt/ref.fa
+index -p stale-bwt/fresh stale-bwt/ref.fa
+for suffix in amb ann pac bwt.2bit.64; do
+    cmp "stale-bwt/ref.fa.$suffix" "stale-bwt/fresh.$suffix" || fail "the retried --force rebuild differs from fresh $suffix"
+done
+echo 'PASS: the retried --force rebuild matches fresh output'
+# A prefix too long for the staged paths is refused before anything is written,
+# for an ordinary and a --meth build. Its length is PATH_MAX - 25 or - 24: long
+# enough that the staged paths (34 more bytes, 39 under --meth) do not fit, short
+# enough that every output path the overwrite check inspects (at most 17 more
+# bytes, <prefix>.meth.bwt.2bit.64) still does, so the staged-path check is the
+# one that refuses it.
+path_max=$(getconf PATH_MAX / 2> /dev/null || echo 4096)
+long=deep
+while ((${#long} < path_max)); do long+=/d12345678; done
+long=${long:0:path_max-24}
+long=${long%/}
+for mode in ordinary meth; do
+    args=(-t 1 -p "$long" a.fa)
+    [[ $mode == ordinary ]] || args=(--meth "${args[@]}")
+    if "$BIN" index "${args[@]}" > long.out 2> long.err; then fail "a $mode index with a ${#long}-byte prefix succeeded"; fi
+    grep -qF 'output prefix too long' long.err || {
+        cat long.err >&2
+        fail "a $mode index with a ${#long}-byte prefix failed for another reason"
+    }
+    [[ ! -e deep ]] || fail "a $mode index with a too-long prefix created deep/"
+done
+echo 'PASS: a prefix too long for the staged paths is refused (ordinary and --meth)'
 echo 'PASS: index_overwrite'

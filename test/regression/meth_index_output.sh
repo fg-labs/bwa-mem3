@@ -201,7 +201,10 @@ if (
 fi
 grep -q 'writing fresh seed FASTA scratch/bwa-meth-' limited.log || fail 'failure never reached scratch conversion'
 [[ -z $(ls -A scratch) ]] || fail 'scratch leaked on writer exit'
-[[ -z $(find . -name 'limited.bwt.2bit.64.*' -o -name 'limited.meth.bwt.2bit.64.*') ]] || fail 'writer temporary leaked'
+# Each build runs in a <prefix>.tmpXXXXXX staging directory, where the writer's
+# temporary is pack.bwt.2bit.64.XXXXXX; neither may survive the failure.
+[[ -z $(find . -name 'limited.tmp*' -o -name 'limited.meth.tmp*' -o -name 'pack.*' \
+    -o -name 'limited.bwt.2bit.64.*' -o -name 'limited.meth.bwt.2bit.64.*') ]] || fail 'staging directory or writer temporary leaked'
 # Conversion failure occurs before replacement, unlike the later writer failure.
 snapshot "$minimal" conversion-before
 if (
