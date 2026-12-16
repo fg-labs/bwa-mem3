@@ -8,6 +8,7 @@
 
 #include "bwa.h"
 #include "fast_reader.h"
+#include "fr_fastq.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,12 +21,21 @@ extern "C" {
  * (it aborts on allocation failure). */
 void *fast_kseq_init(fast_reader_t *fr);
 
-/* Destroy a handle from fast_kseq_init. `p` may be NULL (no-op). Frees only the
- * parser buffers; the caller still owns and must close the fast_reader the
- * handle was bound to. */
+/* As fast_kseq_init, but the parser reads from a caller-supplied byte source
+ * (see fr_src_read_f in fr_fastq.h) instead of a fast_reader. `read_fn` must be
+ * non-NULL (aborts with a message otherwise); `ctx` is borrowed and must
+ * outlive the handle. bseq_read_fast reads from the handle exactly as
+ * from one made by fast_kseq_init; an FR_SRC_BREAK ends the record in hand, not
+ * the batch. Release it with fast_kseq_destroy. */
+void *fast_kseq_init_src(fr_src_read_f read_fn, void *ctx);
+
+/* Destroy a handle from fast_kseq_init or fast_kseq_init_src. `p` may be NULL
+ * (no-op). Frees only the parser buffers; the caller still owns and must close
+ * the fast_reader (or source) the handle was bound to. */
 void  fast_kseq_destroy(void *p);
 
-/* Mirror of bseq_read_orig, reading from fast_reader-backed fr_fastq handles.
+/* Mirror of bseq_read_orig, reading from fr_fastq handles (fast_kseq_init or
+ * fast_kseq_init_src).
  * Reads up to ~chunk_size bytes of sequence (cut on an even record boundary)
  * and returns a malloc'd bseq1_t array of *n_ records. The caller owns the
  * array and each record's heap-allocated `comment` (free() per read); `name`,
@@ -37,9 +47,10 @@ void  fast_kseq_destroy(void *p);
  * means "keep carving from this one") and written. At EOF the function sets
  * *n_ = 0 and *s = 0; the returned pointer is then NULL (no records were
  * allocated). Mismatched record counts between the two files are reported to
- * stderr and truncate the batch; a record the parser rejects as malformed, or a
- * stream decode error (e.g. a truncated .gz), terminates the process via
- * err_fatal. (A final plain-text record cut off after the sequence line is
+ * stderr and truncate the batch; a record the parser rejects as malformed, a
+ * stream decode error (e.g. a truncated .gz), or, for a source handle, a source
+ * error or a segment that does not start at a record, terminates the process
+ * via err_fatal. (A final plain-text record cut off after the sequence line is
  * accepted with a null quality, matching the legacy kseq reader; only errors the
  * parser flags terminate.)
  *

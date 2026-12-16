@@ -368,29 +368,33 @@ if ((${#tier_names[@]} > 0)); then
     echo "PASS: kernel tier ISA macros do not inherit a stronger compiler baseline"
 fi
 
-# The differential reader compiles C directly rather than using .c.o. Check
-# that it sees the same effective preprocessor and ARM tuning flags as production.
-OBJ=fr_fastq_diff_test SRC=fr_fastq_diff_test KIND=reader_diff
-for tuning in ARM_CPU=neoverse-n1 ARM_TUNE=neoverse-v2; do
-    check "differential reader, $tuning" -O3 'CPPFLAGS=-DREADER_FLAGS_PROBE=1' -- \
-        UNAME_M=aarch64 UNAME_S=Linux ARM_TUNE= "$tuning" LTO=off
-    # $(CFLAGS) precedes $(SRC_CFLAGS) on the reader line: an environment -O2
-    # must not replace the reader's -O3.
-    check "differential reader, $tuning, environment CFLAGS=-O2" -O3 \
-        CFLAGS=-O2 'CPPFLAGS=-DREADER_FLAGS_PROBE=1' -- \
-        UNAME_M=aarch64 UNAME_S=Linux ARM_TUNE= "$tuning" LTO=off
-    case "$tuning" in
-        ARM_CPU=*) tune_flag=-mcpu=${tuning#*=} ;;
-        ARM_TUNE=*) tune_flag=-mtune=${tuning#*=} ;;
-    esac
-    for flag in -DREADER_FLAGS_PROBE=1 "$tune_flag"; do
-        if [[ " $LINE " != *" $flag "* ]]; then
-            echo "FAIL: differential reader: $flag missing from C invocation"
-            echo "  $LINE"
-            exit 1
-        fi
+# The differential and source-fed reader tests compile C directly rather than
+# using .c.o. Check that each sees the same effective preprocessor and ARM
+# tuning flags as production.
+KIND=reader_diff
+for reader in fr_fastq_diff_test fr_fastq_src_test; do
+    OBJ=$reader SRC=$reader
+    for tuning in ARM_CPU=neoverse-n1 ARM_TUNE=neoverse-v2; do
+        check "$reader, $tuning" -O3 'CPPFLAGS=-DREADER_FLAGS_PROBE=1' -- \
+            UNAME_M=aarch64 UNAME_S=Linux ARM_TUNE= "$tuning" LTO=off
+        # $(CFLAGS) precedes $(SRC_CFLAGS) on the reader line: an environment -O2
+        # must not replace the reader's -O3.
+        check "$reader, $tuning, environment CFLAGS=-O2" -O3 \
+            CFLAGS=-O2 'CPPFLAGS=-DREADER_FLAGS_PROBE=1' -- \
+            UNAME_M=aarch64 UNAME_S=Linux ARM_TUNE= "$tuning" LTO=off
+        case "$tuning" in
+            ARM_CPU=*) tune_flag=-mcpu=${tuning#*=} ;;
+            ARM_TUNE=*) tune_flag=-mtune=${tuning#*=} ;;
+        esac
+        for flag in -DREADER_FLAGS_PROBE=1 "$tune_flag"; do
+            if [[ " $LINE " != *" $flag "* ]]; then
+                echo "FAIL: $reader: $flag missing from C invocation"
+                echo "  $LINE"
+                exit 1
+            fi
+        done
+        echo "ok: $reader flags: $LINE"
     done
-    echo "ok: differential reader flags: $LINE"
 done
 
 # COVERAGE=1 must instrument both production reader C and the standalone

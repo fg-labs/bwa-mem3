@@ -182,6 +182,8 @@ void bseq_diag_free(bseq_diag_t *d)
 
 void *fast_kseq_init(fast_reader_t *fr) { return fr_fastq_init(fr); }
 
+void *fast_kseq_init_src(fr_src_read_f read_fn, void *ctx) { return fr_fastq_init_src(read_fn, ctx); }
+
 void fast_kseq_destroy(void *p) { fr_fastq_destroy((fr_fastq_t *)p); }
 
 bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,

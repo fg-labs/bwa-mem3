@@ -14,6 +14,7 @@
 #include "fr_fastq.h"
 #include "kseq.h"
 #include "framework/temp_path.h"
+#include "fr_fastq_corpus.h"
 
 #include <assert.h>
 #include <fcntl.h>
@@ -26,15 +27,7 @@
 
 KSEQ_INIT(fast_reader_t *, fast_reader_read)
 
-/* fast_reader.c is instrumented with stage_prof hooks; stub them out so this
- * standalone parser test links without the bwa-mem3 object graph. sp_enabled()
- * returning 0 disables every timing path inside fast_reader.c. Profiling builds
- * inline sp_enabled() as a read of sp_g_on, so supply that disabled flag too. */
-int sp_g_on = 0;
-int    sp_enabled(void) { return 0; }
-double sp_wall(void) { return 0.0; }
-void   sp_read_add(int which, double seconds) { (void)which; (void)seconds; }
-void   sp_read_bytes(long fd_bytes, long bgzf_blocks) { (void)fd_bytes; (void)bgzf_blocks; }
+#include "reader_link_stubs.h"   /* stage_prof stubs for fast_reader.c */
 
 static int g_fail = 0;
 
@@ -149,7 +142,7 @@ static void run_case(const char *name, const char *payload, size_t len)
     char path[BWA_TEST_PATH_MAX];
     int fd = bwa_test_mkstemp(path, sizeof path, "fr_fastq_diff");
     assert(fd >= 0);
-    { size_t off = 0; while (off < len) { ssize_t w = write(fd, payload + off, len - off); assert(w > 0); off += (size_t)w; } }
+    if (bwa_test_write_all(fd, payload, len) != 0) abort();
     close(fd);
 
     int nk = 0, nf = 0;
@@ -177,69 +170,6 @@ static void run_case(const char *name, const char *payload, size_t len)
     for (int i = 0; i < nf; i++) free_rec(&f[i]);
     free(k); free(f);
     unlink(path);
-}
-
-typedef struct { const char *name; const char *payload; size_t len; } case_t;
-
-#define LIT(name, lit) { (name), (lit), sizeof(lit) - 1 }
-
-static const case_t CASES[] = {
-    LIT("basic single-line FASTQ",
-        "@r1\nACGTACGT\n+\nIIIIIIII\n"
-        "@r2\nTTTTGGGG\n+\nFFFFFFFF\n"
-        "@r3\nCCCCAAAA\n+\n########\n"),
-    LIT("readno suffixes /1 /2",
-        "@read1/1\nACGT\n+\nIIII\n@read1/2\nTTGG\n+\nFFFF\n"),
-    LIT("with comment",
-        "@r1 here is a comment\nACGT\n+\nIIII\n@r2 1:N:0:ACGT\nTTGG\n+\nFFFF\n"),
-    LIT("multiple spaces before comment", "@r1   spaced comment\nACGT\n+\nIIII\n"),
-    LIT("tab before comment",             "@r1\tfield2\tfield3\nACGT\n+\nIIII\n"),
-    LIT("empty comment (trailing space)", "@r1 \nACGT\n+\nIIII\n"),
-    LIT("FASTA single-line",              ">s1\nACGTACGT\n>s2\nTTTTGGGG\n"),
-    LIT("FASTA multi-line seq",           ">s1 desc\nACGT\nTTGG\nCCAA\n>s2\nGGGG\nTTTT\n"),
-    LIT("multi-line FASTQ seq and qual",  "@r1\nACGT\nTTGG\n+\nIIII\nFFFF\n@r2\nCCCC\n+\nHHHH\n"),
-    LIT("CRLF line endings",              "@r1\r\nACGT\r\n+\r\nIIII\r\n@r2\r\nTTGG\r\n+\r\nFFFF\r\n"),
-    LIT("multi-line seq and qual with CRLF", "@r1\r\nACGT\r\nTTGG\r\n+\r\nIIII\r\nFFFF\r\n@r2\r\nCCCC\r\n+\r\nHHHH\r\n"),
-    LIT("blank lines between records",    "@r1\nACGT\n+\nIIII\n\n@r2\nTTGG\n+\nFFFF\n"),
-    LIT("no trailing newline",            "@r1\nACGT\n+\nIIII\n@r2\nTTGG\n+\nFFFF"),
-    LIT("leading junk before first header", "; comment line\n# another\n@r1\nACGT\n+\nIIII\n"),
-    LIT("lowercase and N in seq",         "@r1\nacgtNNNNACGT\n+\nIIIIIIIIIIII\n"),
-    LIT("qual chars include @ and +",     "@r1\nACGTACGT\n+\n@@++!!~~\n@r2\nTTTTGGGG\n+\n++++@@@@\n"),
-    LIT("plus line with trailing text",   "@r1\nACGT\n+r1 same name\nIIII\n"),
-    LIT("truncated final qual (kseq -2)", "@r1\nACGT\n+\nIIII\n@r2\nACGTACGT\n+\nIIII\n"),
-    LIT("single record, no comment, exact", "@only\nA\n+\nI\n"),
-};
-
-/* Deterministic LCG so the fuzz corpus is reproducible across runs. */
-static unsigned long g_rng = 0x9e3779b97f4a7c15UL;
-static unsigned rnd(unsigned mod) { g_rng = g_rng * 6364136223846793005UL + 1; return (unsigned)((g_rng >> 33) % mod); }
-
-/* Build a payload of random-but-valid FASTQ/FASTA records: varied name, seq and
- * qual lengths (qual always matches seq), optional comments, occasional FASTA
- * records. Exercises every field-length boundary against kseq. */
-static size_t make_fuzz_payload(char *out, size_t cap)
-{
-    static const char BASES[] = "ACGTNacgtn";
-    static const char QUALS[] = "!#$%&()*+,-./0123456789:;<=>?@ABCDEFGHIIIII";
-    size_t n = 0;
-    while (n + 1024 < cap) {
-        int fasta = (rnd(5) == 0);
-        out[n++] = fasta ? '>' : '@';
-        int namelen = 1 + (int)rnd(20);
-        for (int j = 0; j < namelen; j++) out[n++] = (char)('a' + rnd(26));
-        if (rnd(2)) { out[n++] = '/'; out[n++] = (char)('1' + rnd(2)); } /* sometimes /1 or /2 */
-        if (rnd(3) == 0) { out[n++] = ' '; int cl = (int)rnd(15); for (int j = 0; j < cl; j++) out[n++] = (char)('A' + rnd(40)); }
-        out[n++] = '\n';
-        int seqlen = (int)rnd(40);
-        for (int j = 0; j < seqlen; j++) out[n++] = BASES[rnd(sizeof BASES - 1)];
-        out[n++] = '\n';
-        if (!fasta) {
-            out[n++] = '+'; out[n++] = '\n';
-            for (int j = 0; j < seqlen; j++) out[n++] = QUALS[rnd(sizeof QUALS - 1)];
-            out[n++] = '\n';
-        }
-    }
-    return n;
 }
 
 int main(void)

@@ -51,10 +51,7 @@ static int kseq_fr_read(fast_reader_t *fr, void *buf, int len)
 }
 KSEQ_INIT(fast_reader_t *, kseq_fr_read)
 
-int    sp_enabled(void) { return 0; }
-double sp_wall(void) { return 0.0; }
-void   sp_read_add(int w, double s) { (void)w; (void)s; }
-void   sp_read_bytes(long a, long b) { (void)a; (void)b; }
+#include "reader_link_stubs.h"   /* stage_prof stubs for fast_reader.c */
 
 static double now(void)
 {

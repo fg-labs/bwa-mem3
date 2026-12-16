@@ -329,6 +329,14 @@ reviews:
         every lane) and test/regression/reads_2bit_identity.sh the
         whole-pipeline packed == unpacked compare; flag a vector-path change
         neither would exercise.
+        For the caller-supplied byte source (fr_fastq_init_src,
+        FR_SRC_BREAK, fr_fastq_tell), also flag a break that lets a record wait
+        for the next segment's bytes, an offset that stops counting bytes
+        dropped by a refill, or a segment after a break that does not start at
+        a record being skipped as junk instead of returning -2;
+        test/fr_fastq_src_test.c checks all three. The input's first segment,
+        with no break before it, may hold junk before its first header (the
+        start of the input, as kseq allows): do not flag that.
     - path: "src/{kthread,profiling,stage_prof}.{cpp,h}"
       instructions: >-
         This is the worker-thread pool and profiling instrumentation. Flag: work
