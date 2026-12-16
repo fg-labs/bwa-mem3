@@ -53,6 +53,9 @@ static inline void fr_rec_to_bseq1(const fr_fastq_rec_t *r, bseq1_t *s, read_are
      * memset above would otherwise leave it 0, which the seed-chemistry filter
      * reads as OB. --meth ingest overwrites it with the read-number 0/1. */
     s->meth_base_ot = -1;
+    /* Strip a trailing /<digit> from the name (bseq_trim_readno_len,
+     * bseq_pairing.h, shared with cohort_scan_next's name hashes): this just
+     * shortens the length we copy out of the (const) record slice. */
     size_t name_l = bseq_trim_readno_len(r->name, r->name_l);
     /* PIPE-F6: name/seq/qual are carved from the per-chunk bump arena instead
      * of individually malloc'd. read_arena_dup does the same length-known
@@ -218,6 +221,11 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
      * slices is what keeps that one arena, destroyed once, correct. */
     const int arena_created_here = (*arena_out == NULL);
     read_arena_t *arena = arena_created_here ? read_arena_create() : *arena_out;
+    /* cohort_scan_next (cohort_border.c) copies this loop, without the copies of
+     * the reads, to find batch borders ahead of the reader: which records are
+     * consumed, the cut tests, and where each error is raised. An
+     * edit to this loop must be made there too; test/cohort_border_test.c
+     * checks the two agree. */
     for (;;) {
         /* -p over a caller-supplied source, with the batch full and its last
          * read still waiting: a segment that ends here was cut as a batch of the
