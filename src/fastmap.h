@@ -61,6 +61,55 @@ struct bam_writer_s;
 #include "fast_reader.h"
 #include "bwa_thp.h"
 
+/* Optional callbacks around one pipeline item, for a layer that runs only part
+ * of an input (a batch, or a slice of one, is an item). NULL in an ordinary run,
+ * where each call site costs one load and one not-taken branch per item. When
+ * set, both callbacks must be non-NULL (process() asserts it once per run). Both
+ * are called on pipeline threads.
+ * Each callback is called one item at a time and in item order, so state that
+ * only one of them touches needs no lock. The two are not ordered against each
+ * other: item_begin of a later item can run on another thread while
+ * item_written of an earlier one is still running, so state both touch needs
+ * its own synchronization.
+ *
+ * A batch (a task_size cohort) can reach the process step as several items. A
+ * sliced paired batch arrives as its partial slices, then the item that
+ * completes it, which at end of input can carry no reads at all (it only
+ * flushes the cohort). Each slice of a sliced single-end batch is a whole item
+ * of its own (the read step marks it complete), so a single-end batch spans one
+ * or more whole items and never has a partial slice or a read-less item. */
+typedef struct {
+	void *ctx;
+	/* Process step, before the item's first use of its input's counters
+	 * (mem_stream_t.n_processed and n_templates). seqs/n_seqs are the reads
+	 * this item carries (n_seqs 0 and seqs NULL for the item that only
+	 * flushes a sliced batch); read-only. On a batch's first item the callee
+	 * may set *n_processed to the global index of that batch's first read: the
+	 * process step reads it for the batch's tie-break read ids and adds each
+	 * complete item's read count to it (a paired batch's whole count once the
+	 * batch is complete; a single-end slice's own count), so later batches
+	 * number on from it. Set it on a batch's first item only. A later slice of
+	 * a paired batch takes its ids from the first item's value, so a write
+	 * there leaves the current batch's ids unchanged but becomes the base every
+	 * later batch counts on from; a later single-end slice numbers its own
+	 * reads from the counter, so a write there renumbers them too. On the same
+	 * item it may set *n_templates to the number of templates (pairs and single
+	 * reads) before the batch: under -p the read ids count those
+	 * (mem_ids_by_template), except with a --compat target, which counts from
+	 * *n_processed; for other input n_templates is not used. Called
+	 * before the reads are aligned, so only names and lengths are final. */
+	void (*item_begin)(void *ctx, const bseq1_t *seqs, int n_seqs, int64_t *n_processed,
+	                   int64_t *n_templates);
+	/* Write step, after the item's last record has been handed to the output
+	 * (written to aux->fp for SAM text; under --bam or --meth, passed to that
+	 * writer, which may still buffer it) and before any later item may write.
+	 * n_seqs is the number of reads whose records the item wrote in total: a
+	 * sliced paired batch reports 0 on its partial slices and its whole count
+	 * on the item that completes it, while each slice of a sliced single-end
+	 * batch is a whole item that reports its own count. */
+	void (*item_written)(void *ctx, int n_seqs);
+} ktp_item_hooks_t;
+
 /* mem's input streams, from mem_layout_t to mem_stream_close: internal, not
  * part of the libbwa API. Declared here for ktp_aux_t and the unit tests
  * (test/unit/test_mem_stream.cpp). */
@@ -273,6 +322,9 @@ typedef struct {
 	 * this equals k. Stored by the write step (release), loaded by the process
 	 * step's streaming callback (acquire). */
 	int64_t items_written;
+	/* Per-item callbacks (see ktp_item_hooks_t); NULL in an ordinary run. Set
+	 * before the pipeline starts. */
+	const ktp_item_hooks_t *item_hooks;
 } ktp_aux_t;
 
 typedef struct {
