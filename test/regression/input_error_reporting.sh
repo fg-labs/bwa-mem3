@@ -36,7 +36,9 @@
 #     (BGZF read serially and by decode workers): exit 1 with the reader's
 #     error as the last stderr line, the SAM header on stdout and no
 #     alignment records -- never an empty run that exits 0;
-#   - a malformed record in a later batch (-K): exit 1, error last;
+#   - a malformed record in a later batch (-K): exit 1, error last; and in a
+#     later batch of pairs at -t 4 with stdout read late, while the workers
+#     still align the batch before it: exit 1 with the error, on 20 runs;
 #   - a malformed record in a later single-end slice of the first batch: exit
 #     1, error last, and the records of the slices before it written, in order;
 #   - --legacy-reader (no read-ahead) with a malformed first record: exit 1
@@ -532,6 +534,53 @@ BWA_MEM3_BGZF_THREADS=2 expect "truncated BGZF input, decode workers" 1 "$E1" fa
 read_ahead_ran "truncated BGZF input, decode workers" '[0000] bgzf_threads: 2 decode workers started'
 # -K 1000 reads 10 records a batch, so the bad record is read in batch 3.
 expect "malformed record in a later batch (-K)" 1 "$E1" last -- -K 1000 "$R" "$W/bad_last.fq"
+# The same in a later batch of pairs while -t 4 workers still align the batch
+# before it, with stdout read late, as by a sort downstream: exit 1 on every
+# run, with the reader's error (flushing the output before it puts it last on
+# nearly every run, but a worker can still print between it and the exit, so
+# its place is not checked). An exit() there ran the static destructors under
+# the workers, which then locked a destroyed dedup-controller mutex: exit 134
+# (`mutex lock failed`) on about half the runs, the late reader holding exit()
+# in its output flush. The controllers lock while they measure, which takes
+# reads that need extension: 8000 pairs of 150 bp with 0.5% substitutions from
+# a random 100 kb reference, the quality of R1's record 6800 (from 0) cut
+# short, read in batch 3 of -K 1000000. Probabilistic: on macOS the old reader
+# fails it on nearly every run of this script; GCC's C++ library has a no-op
+# mutex destructor, so on Linux it may pass either way.
+RND="rnd-${W##*/}.fa"
+awk -v ref="$W/$RND" -v o1="$W/rnd_bad.fq" -v o2="$W/rnd_2.fq" '
+function mut(x,   y, j) {
+    y = ""
+    for (j = 1; j <= length(x); ++j) y = y (rand() < 0.005 ? b[1 + int(rand() * 4)] : substr(x, j, 1))
+    return y
+}
+BEGIN {
+    srand(28); split("A C G T", b, " "); c["A"] = "T"; c["C"] = "G"; c["G"] = "C"; c["T"] = "A"
+    for (i = 0; i < 100000; ++i) s = s b[1 + int(rand() * 4)]
+    print ">rnd" > ref
+    for (i = 0; i < 100000; i += 60) print substr(s, 1 + i, 60) > ref
+    q = sprintf("%150s", ""); gsub(/ /, "I", q)
+    for (i = 0; i < 8000; ++i) {
+        p = int(rand() * 99500); f = 250 + int(rand() * 200)
+        m = substr(s, 1 + p + f - 150, 150); r = ""
+        for (j = 150; j > 0; --j) r = r c[substr(m, j, 1)]
+        a = mut(substr(s, 1 + p, 150)); r = mut(r)
+        if (rand() < 0.5) { t = a; a = r; r = t }
+        printf "@p%d\n%s\n+\n%s\n", i, a, (i == 6800 ? substr(q, 1, 50) : q) > o1
+        printf "@p%d\n%s\n+\n%s\n", i, r, q > o2
+    }
+}' || fail "generate the random reference and pairs"
+"$BWA_MEM3" index "$W/$RND" > /dev/null 2>&1 || fail "index the random reference"
+label="malformed record in a later paired batch, -t 4, stdout read late"
+for ((i = 0; i < 20; ++i)); do
+    rc=0
+    "$BWA_MEM3" mem -t 4 -K 1000000 "$W/$RND" "$W/rnd_bad.fq" "$W/rnd_2.fq" 2> "$W/err.txt" \
+        | { sleep 0.2; cat > /dev/null; } || rc=${PIPESTATUS[0]}
+    ((rc == 1)) || fail "$label: run $i exit status $rc, expected 1 ($(tail -n 1 "$W/err.txt"))"
+    grep -q '^\[bseq_read_fast\] malformed FASTQ record or read/decode error in the 1st input (record [0-9]*)$' \
+        "$W/err.txt" || fail "$label: run $i: stderr lacks the reader's error"
+done
+ok "$label: 20 runs exit 1"
 # A malformed record in a later slice of the first batch, single-end: each
 # slice is aligned and written as a batch of its own, so the slices before the
 # bad record are already in the output when mem exits 1. At -t 1 the write of a

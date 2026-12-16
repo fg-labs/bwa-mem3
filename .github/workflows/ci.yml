@@ -1203,9 +1203,9 @@ jobs:
         #   - bseq_read_comment_copy_test: the copy_comment/-C gate (comment
         #     copied through only when requested AND present), across SE/PE.
         #   - bseq_read_truncated_gzip_test: the end-to-end truncation contract --
-        #     a mid-member-truncated .fq.gz must abort (err_fatal) through the full
+        #     a mid-member-truncated .fq.gz must fail (exit 1) through the full
         #     fast_reader -> fr_fastq -> bseq_read_fast chain, not swallow the
-        #     corruption as clean EOF. Forked: the child must die by SIGABRT.
+        #     corruption as clean EOF. Forked: the child must exit 1.
         #   - fr_fastq_diff_test: fr_fastq vs kseq, byte-identical record parsing,
         #     built with the reader's shipped flags (-O3 plus the arch flags).
         # Reader TUs only (no libbwa link); run on every row for toolchain

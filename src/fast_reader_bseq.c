@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>   /* _exit */
 
 #include "fr_fastq.h"
 #include "utils.h"   /* err_fatal */
@@ -171,11 +172,33 @@ void bseq_diag_free(bseq_diag_t *d)
     memset(d, 0, sizeof *d);
 }
 
-/* A malformed-input error in bseq_read_fast: err_fatal, exactly as before,
- * unless the thread holds its diagnostics back; then record it and abandon
- * the read (label `held_fatal`). */
+/* err_fatal's message and exit status, but _exit after flushing the output:
+ * a later batch is read on a pipeline thread while the workers still align
+ * the one before, and exit() would run static destructors (the dedup
+ * controllers' mutexes) against them (see pread_chunk_fail). The output is
+ * flushed first, so the workers' stderr lines printed while a slow reader
+ * drains it come before the message, not after. */
+static void bseq_fatal_exit(const char *where, const char *fmt, ...)
+    ATTRIBUTE((noreturn)) ATTRIBUTE((format(printf, 2, 3)));
+
+static void bseq_fatal_exit(const char *where, const char *fmt, ...)
+{
+    fflush(NULL);
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "[%s] ", where);
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+    fflush(stderr);
+    _exit(EXIT_FAILURE);
+}
+
+/* A malformed-input error in bseq_read_fast: bseq_fatal_exit, unless the
+ * thread holds its diagnostics back; then record it and abandon the read
+ * (label `held_fatal`). */
 #define BSEQ_FATAL(...) do {                                           \
-        if (tl_diag == NULL) err_fatal(bseq_fn, __VA_ARGS__);          \
+        if (tl_diag == NULL) bseq_fatal_exit(bseq_fn, __VA_ARGS__);    \
         diag_hold_fatal(bseq_fn, __VA_ARGS__);                         \
         goto held_fatal;                                               \
     } while (0)
