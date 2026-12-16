@@ -1,0 +1,9 @@
+source_commit=7af1000832da0bce580b48d4a5d78c80708a2b2d
+binary=0.19.0
+compiler=clang 19.1.7
+llvm_profdata=LLVM version 19.1.7
+arch=x86_64
+tiers=avx512bw avx2
+runs=38
+manifest_sha256=35c6b9dfbdf923b109db0fd36ae48de6f1340e614a04c21ab4ba2b8d9b986c3e
+profile_sha256=a08f7deb73017f2363eefdf7dad3ff1d67188de7c0399bbf1c2dca71990e6271
