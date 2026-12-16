@@ -193,6 +193,17 @@ TEST_CASE("bns_restore flags every .alt name an index contig can carry") {
     CHECK(bns->anns[1].is_alt == 1);
 }
 
+TEST_CASE("bns_restore flags the last .alt name when the file has no final newline") {
+    // The --alt-project lift loader reads that name too (getline keeps it).
+    IndexFixture fx("20 2 11\n0 chr1 (null)\n0 10 0\n0 chr2 (null)\n10 10 0\n", "20 2 0\n");
+    fx.dir.write("ref.alt", "chr1\nchr2");
+    bntseq_t *bns = bns_restore(fx.dir.file("ref").c_str());
+    REQUIRE(bns != nullptr);
+    CHECK(bns->anns[0].is_alt == 1);
+    CHECK(bns->anns[1].is_alt == 1);
+    bns_destroy(bns);
+}
+
 TEST_CASE("bns_alt_path: the .alt path bns_restore and --alt-project both read") {
     // bns_restore reads the ALT names from this path and main_mem loads the lift
     // table from it, so the two cannot name different files.

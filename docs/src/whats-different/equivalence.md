@@ -895,6 +895,13 @@ characters is unchanged by construction, on every host and SIMD tier: the
 length of the name buffer is the only change to the reader, and it is not
 reached by a shorter name.
 
+The same reader now also flags the name on the last line of a `.alt` file that
+has no final newline; it used to drop that name, as bwa 0.7.19 still does, while
+the `--alt-project` lift table read it. Such a contig is now ALT in every run,
+`--compat=bwa-mem` included, so for such a file that target's MAPQ, primary
+selection and `AH:*` on that contig's `@SQ` line differ from bwa. A `.alt` file
+that ends in a newline is read as before.
+
 The flags are set when the index is loaded from disk, so an ordinary run on an
 index staged in shared memory keeps the flags of the build that staged it, like
 the rest of the staged index (there is no staleness check). A `--meth` run reads

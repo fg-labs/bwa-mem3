@@ -344,8 +344,9 @@ static bntseq_t *bns_restore_impl(const char *prefix, bool build_pos2rid)
 		}
 		i = 0;
 		int truncated = 0;
-		while ((c = fgetc(fp)) != EOF) {
-			if (c == '\t' || c == '\n' || c == '\r') {
+		// EOF ends a pending name too: a last line without a newline is still a name
+		while ((c = fgetc(fp)) != EOF || i > 0) {
+			if (c == '\t' || c == '\n' || c == '\r' || c == EOF) {
 				str[i] = 0;
 				if (!truncated && str[0] != '@') {
 					k = kh_get(str, h, str);
