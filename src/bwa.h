@@ -132,6 +132,11 @@ extern char bwa_rg_id[256];
  * to no header entry. 0 (every other mode) leaves the header untouched. */
 extern int bwa_hdr_primary_only;
 
+/* Ends the "the 1st/2nd file has fewer sequences" error that every paired
+ * reader (bseq_read_orig, bseq_read, bseq_read_fast) raises with err_fatal
+ * when its two files hold different numbers of reads. */
+#define BSEQ_UNEVEN_HINT " (paired files must hold the same number of reads)"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -139,7 +144,9 @@ extern "C" {
      * that backs the returned reads' name/seq/qual fields; the caller owns it
      * and must read_arena_destroy() it after the chunk is fully consumed. At
      * EOF (return NULL) *arena_out is set to NULL and there is nothing to free.
-     * See read_arena.h and the PIPE-F6 note for the ownership contract. */
+     * See read_arena.h and the PIPE-F6 note for the ownership contract.
+     * A malformed record, a decode error or paired files with different read
+     * counts terminate the process via err_fatal. */
     bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
                             read_arena_t **arena_out);
 

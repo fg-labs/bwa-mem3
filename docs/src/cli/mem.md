@@ -49,10 +49,20 @@ untrusted file names should reject names whose first non-whitespace character
 is `<`.
 
 `in1.fq` and `in2.fq` must hold the same number of reads. When one ends first,
-`mem` stops with `[E::bseq_read_fast] the 1st file has fewer sequences` (or
-`2nd`) and exits 1, also under `--compat`; bwa and bwa-mem2 warn instead and
-exit 0 with the pairs read so far. Records of earlier batches already written
-stay in the output, as for a malformed record.
+`mem` stops with `[bseq_read_fast] the 1st file has fewer sequences (paired
+files must hold the same number of reads)` (or `2nd`; `[bseq_read_orig]` with
+`--legacy-reader`) and exits 1, on every target including both `--compat`
+targets. bwa 0.7.19 and bwa-mem2 2.2.1 warn instead and exit 0 with the pairs
+read so far ([#983](https://github.com/fg-labs/bwa-mem3/pull/983),
+first proposed in [#931](https://github.com/fg-labs/bwa-mem3/pull/931); see
+[Equivalence](../whats-different/equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture)).
+The output of such a run is incomplete, as after a malformed record: SAM
+output keeps the records of earlier `-K` batches already written (how many
+depends on how far the pipeline got), and `--bam` output is left truncated,
+without its end-of-file block. With `--legacy-reader`, a `.gz` mate cut short
+is reported as a decode error in that file, as the default reader reports it,
+not as the shorter file. Equal read counts, single-end input and `-p` are
+unchanged.
 
 Before the index is loaded, each input named as a file is checked with
 `stat()`. If the check confirms a missing path (`ENOENT` or `ENOTDIR`), or
@@ -87,8 +97,8 @@ read-ahead is not used with `--legacy-reader`, `--profile` or `--huge-pages`,
 when an input is a `<cmd` producer or a URL, or if the thread cannot be
 started; the inputs are then opened after the load, as in bwa-mem2. Alignment
 output is unchanged. Errors from reading the first slice (a malformed record,
-mates with different read counts) are printed at the same
-point as before, with the same exit status. With the read-ahead:
+mates with different read counts) are printed at the same point, and with the
+same exit status, as in a run without the read-ahead. With the read-ahead:
 
 - A local input is opened when the load starts, and the first bytes of stdin
   or a FIFO are read then to detect the format. When the read is not held for
@@ -360,6 +370,11 @@ Notes and caveats:
   Any `@HD` in `-H` diverges and warns, wherever it sits: the first one is moved
   to the first line and any later one is dropped. Every other `-H` record (`@RG`,
   `@CO`, `@PG`, `@SQ`) and all of `-R` compose with `--compat` normally.
+- **Paired files with different read counts are an error on every target.**
+  Both upstreams warn and exit 0 with the pairs read so far; bwa-mem3 exits 1
+  under `--compat` too (see [Read inputs](#read-inputs) and
+  [Equivalence](../whats-different/equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture)).
+  Input with equal read counts is unaffected.
 - **Non-`--meth` only; combining them is a hard error**
   (`--compat is not supported with --meth`). Neither target has a bisulfite
   mode, so byte-identity is undefined under `--meth`, which also emits

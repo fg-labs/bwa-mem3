@@ -1082,11 +1082,12 @@ static int preread_eligible(const mem_inputs_t *in)
  *
  * Everything else the read step does is put off to preread_take, so that what
  * a run prints, writes and exits with is unchanged:
- *  - its stderr lines (the read step's own and bseq_read_fast's warnings) are
- *    held back on a bseq_diag_t and printed there, in order;
- *  - a malformed first record does not exit during the index load, before the
- *    SAM header is written: bseq_read_fast holds the error back and returns no
- *    reads, and preread_take raises it with the same message;
+ *  - its stderr lines (the read step's own) are held back on a bseq_diag_t
+ *    and printed there, in order;
+ *  - an input error in the first slice (a malformed record, or paired files
+ *    with different read counts) does not exit during the index load, before
+ *    the SAM header is written: bseq_read_fast holds the error back and
+ *    returns no reads, and preread_take raises it with the same message;
  *  - the read-memo pre-pass on a whole first cohort (an input that fits in the
  *    first slice) runs there, on the pipeline thread, as before. Its module map
  *    is a C++ static, and when the index load or a later setup step fails the
@@ -1411,7 +1412,7 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
             : bseq_read_fast_ex(slice_target, &ret->n_seqs, aux->frks, aux->frks2, &sz, &ret->read_arena, aux->copy_comment,
                                 aux->pack_reads);
         if (pr != NULL && pr->diag.fatal) {
-            /* A malformed record, held back: preread_take raises it. */
+            /* An input error, held back: preread_take raises it. */
             free(ret);
             return NULL;
         }
@@ -1881,7 +1882,7 @@ static int preread_adopt(void *(*fn)(void *), void *arg, pthread_t *tid)
 }
 
 /* The pipeline's first read step: print what the read held back (and exit
- * there on a malformed record, as the read itself would have), run the
+ * there on an input error, as the read itself would have), run the
  * read-memo pre-pass if it is due, and hand over the item. */
 static ktp_data_t *preread_take(ktp_aux_t *aux)
 {

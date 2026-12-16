@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Regression: input errors and reader warnings of the first slice are reported
-# as they were before the first slice was read ahead.
+# Regression: input errors of the first slice (and the read step's own
+# stderr lines) are reported as they were before the first slice was read
+# ahead.
 #
 # With the fast reader and local or stdin inputs, `mem` opens its inputs and
 # reads the first slice on a helper thread while the index loads (or, where
@@ -44,8 +45,12 @@
 #   - paired files with different read counts, either file shorter, with
 #     and without --legacy-reader, and with an empty 1st file (the error
 #     comes from the read-ahead itself): exit 1 with the "fewer sequences"
-#     error last, the SAM header and no records; when the 2nd file ends at a
-#     -K batch boundary: exit 1, error last;
+#     error last, the SAM header and no records; when either file ends at a
+#     -K batch boundary (-t 1): exit 1, error last, and the 1st batch's 20
+#     records, the same as from files of 10 reads each;
+#   - --legacy-reader with a .gz mate cut short and an intact other mate
+#     (zlib reports the cut as end of file): exit 1 with the decode error
+#     for the cut file last, not "fewer sequences";
 #   - where the held lines print: a settings warning after the index load
 #     and before the pipeline set-up ends, the first `read_chunk` line, and
 #     the `[M::kt_pipeline] read N sequences` line text unchanged;
@@ -301,8 +306,8 @@ E2='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd inpu
 E5='[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record 5)'
 ED='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended'
 EL='[bseq_read_orig] malformed FASTQ record or read/decode error in the 1st input (record 0)'
-F1='[E::bseq_read_fast] the 1st file has fewer sequences'
-F2='[E::bseq_read_fast] the 2nd file has fewer sequences'
+F1='[bseq_read_fast] the 1st file has fewer sequences (paired files must hold the same number of reads)'
+F2='[bseq_read_fast] the 2nd file has fewer sequences (paired files must hold the same number of reads)'
 # The read-ahead's -v 4 line says whether its read waited for the index load:
 # "after" when held (BWA_MEM3_PREREAD_HOLD=1, or by default on an x86-64 host
 # whose load is capped at 8 workers, which -v 3 reports as "cap 8"), "during"
@@ -784,9 +789,38 @@ expect "2nd file has fewer reads, --legacy-reader" 1 "${F2/fast/orig}" fatal -- 
     --legacy-reader "$R" "$W/good.fq" "$W/mate_half.fq"
 expect "1st file has fewer reads, --legacy-reader" 1 "${F1/fast/orig}" fatal -- \
     --legacy-reader "$R" "$W/half.fq" "$W/mate.fq"
-# -K 2000 is 10 pairs a batch: the 2nd file ends with the 1st batch, and the
-# next read fails while that batch may already be aligned and written.
-expect "2nd file ends at a -K batch boundary" 1 "$F2" last -- -t 1 -K 2000 "$R" "$W/good.fq" "$W/mate_half.fq"
+# -K 2000 is 10 pairs a batch: the shorter file ends with the 1st batch, and
+# the next read fails. At -t 1 that batch is written before the next read, so
+# its 20 records are in the output, the same records (pairing included) as
+# from two files of 10 reads each.
+"$BWA_MEM3" mem -t 1 -K 2000 "$R" "$W/half.fq" "$W/mate_half.fq" 2> /dev/null | grep -v '^@PG' > "$W/kbatch.sam" \
+    || fail "-K batch boundary: the run on 10 pairs failed"
+k_boundary() { # <label> <error line> <R1> <R2>
+    expect "$1" 1 "$2" 20 -- -t 1 -K 2000 "$R" "$3" "$4"
+    [[ "$(tail -n 1 "$W/err.txt")" == "$2" ]] || fail "$1: '$2' is not the last stderr line"
+    grep -v '^@PG' "$W/out.sam" | cmp -s - "$W/kbatch.sam" || fail "$1: records differ from the run on 10 pairs"
+    ok "$1: error last, the 1st batch's records as from 10 pairs"
+}
+k_boundary "2nd file ends at a -K batch boundary" "$F2" "$W/good.fq" "$W/mate_half.fq"
+k_boundary "1st file ends at a -K batch boundary" "$F1" "$W/half.fq" "$W/mate.fq"
+# --legacy-reader with a .gz mate cut short: zlib's gzread reports the cut as
+# end of file, so without a check the cut mate reads as the shorter file. The
+# record number is where the cut falls, so it is matched, not pinned.
+gzip -c "$W/mate.fq" > "$W/mate.fq.gz"
+msz=$(wc -c < "$W/mate.fq.gz")
+head -c $((msz / 2)) "$W/mate.fq.gz" > "$W/trunc_mate.fq.gz"
+legacy_cut() { # <label> <1st|2nd> <R1> <R2>
+    local label=$1 which=$2 rc=0 last
+    local re="^\[bseq_read_orig\] malformed FASTQ record or read/decode error in the $which input \(record [0-9]+\)\$"
+    shift 2
+    "$BWA_MEM3" mem --legacy-reader "$R" "$@" > "$W/out.sam" 2> "$W/err.txt" || rc=$?
+    ((rc == 1)) || fail "$label: exit status $rc, expected 1"
+    last=$(tail -n 1 "$W/err.txt")
+    [[ $last =~ $re ]] || fail "$label: the last stderr line is '$last', expected the $which input's decode error"
+    ok "$label"
+}
+legacy_cut "--legacy-reader, cut .gz 1st file, intact 2nd" 1st "$W/trunc.fq.gz" "$W/mate.fq"
+legacy_cut "--legacy-reader, intact 1st file, cut .gz 2nd" 2nd "$W/good.fq" "$W/trunc_mate.fq.gz"
 expect "-p ignores a second file" 0 "[W::main_mem] when '-p' is in use, the second query file is ignored." 20 -- \
     -p "$R" "$W/good.fq" "$W/good.fq"
 
