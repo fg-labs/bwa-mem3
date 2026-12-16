@@ -397,6 +397,9 @@ value is a tab-separated `@RG` line with literal `\t` escapes, for example:
 -R '@RG\tID:run1\tSM:HG001\tPL:ILLUMINA\tLB:lib1'
 ```
 
+The line must carry a non-empty `ID:` (at most 255 characters); a missing or
+empty one is an error (bwa accepts an empty `ID:` and writes no `RG:Z`).
+
 bwa-mem3 escapes any literal tab characters inside `-R` values before writing
 them to the `@PG CL:` field, preventing header corruption (fix for issue #45).
 
