@@ -5929,7 +5929,7 @@ int main_mem(int argc, char *argv[])
         aux.bam_writer = bam_writer;
     } else {
         aux.bam_writer = NULL;
-        if (is_o) {
+        if (is_o && strcmp(out_path, "-") != 0) {   /* -o - is stdout, as htslib reads it under --bam */
             aux.fp = fopen(out_path, "w");
             if (aux.fp == NULL) {
                 fprintf(stderr, "Error: can't open %s output file\n", out_path);
