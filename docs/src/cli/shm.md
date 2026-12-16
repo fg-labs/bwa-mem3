@@ -157,6 +157,15 @@ another IPC namespace's, or a stage interrupted in another PID namespace). Each
 is kept with its entry, and `shm -d` exits non-zero; see
 [`--huge-pages`](#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in).
 
+bwa-mem3 names its registry `/bwa3ctl`, its lock `/bwa3ctl_lock` and its
+segments `/bwa3idx-<name>`, apart from upstream bwa's `bwa shm` (`/bwactl`,
+`/bwaidx-<name>`), so neither tool reads or removes the other's indices.
+Earlier releases used bwa's names. An index one of them staged is not attached
+(`mem` loads it from disk; stage it again with this release), and `shm -d` also
+removes it: every segment under bwa's names that carries a bwa-mem3 header,
+never one of bwa's. It removes bwa's registry and lock too once it lists
+entries and none of them names a segment that is still there.
+
 A stage that is killed (Ctrl-C, `kill`, a crash) or that exits on a fatal read
 error leaves an incomplete segment: `shm -l` lists it as `incomplete`, and `mem`
 loads that index from disk instead of attaching. A stage that fails with an
@@ -177,7 +186,7 @@ then fails; the stager's memory is freed only when it exits.
 A complete segment with no registry entry is never adopted or overwritten: a
 stage with the same basename fails and names it. `shm -d` cannot find such an
 unregistered segment. Remove it with `shm_unlink(3)` (on Linux, unlink its file
-under `/dev/shm`, for example `/dev/shm/bwaidx-ref.fa`), then stage again.
+under `/dev/shm`, for example `/dev/shm/bwa3idx-ref.fa`), then stage again.
 The exception is the 64-byte stub of a `--huge-pages` stage, which names a
 System V segment holding pinned 1 GB pages: unlinking the stub alone leaves
 those pages allocated with nothing that names them. For it the stage's message
@@ -367,7 +376,7 @@ Requirements:
   container started with `--ipc=container:<id>` keeps it alive, and `lsns` may
   not list a namespace that only an open file holds. Only when you are certain
   the namespace that the `shm -d` message names (`ipc:[N]`) is gone, delete the
-  stub (`rm /dev/shm/bwaidx-<name>`) and run `shm -d`. If unsure, leave the
+  stub (`rm /dev/shm/bwa3idx-<name>`) and run `shm -d`. If unsure, leave the
   stub: it costs one page of `/dev/shm`, while deleting it in front of a live
   segment leaves that segment's pages pinned with nothing that names them.
 
@@ -696,7 +705,7 @@ above).
 > **Note — Staging lock**
 >
 > Concurrent `bwa-mem3 shm <prefix>` invocations take a named POSIX semaphore
-> (`/bwactl_lock`) while they update the registry, which takes milliseconds.
+> (`/bwa3ctl_lock`) while they update the registry, which takes milliseconds.
 > The index is packed without the lock, so interrupting a stage during the
 > pack leaves the lock free. POSIX semaphores have no `SEM_UNDO` equivalent:
 > only a stager killed inside the short registry update leaves the lock held,
@@ -713,7 +722,7 @@ above).
 > stub; run `shm -d` again once that stage has finished or its stager has
 > exited. Until then new stages wait on that lock. If the stager is dead but
 > cannot be seen to be (it was in another PID namespace, which is gone), remove
-> the lock by hand (`rm /dev/shm/sem.bwactl_lock` on Linux) and run `shm -d`
+> the lock by hand (`rm /dev/shm/sem.bwa3ctl_lock` on Linux) and run `shm -d`
 > again.
 >
 > A waiting stage, and a waiting `shm -d`, open the lock by name on each try,

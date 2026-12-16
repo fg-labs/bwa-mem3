@@ -740,7 +740,7 @@ echo "==> shm_section_find_test"
 (cd "$ROOT" && ./shm_section_find_test)
 echo "OK:   shm_section_find_test"
 
-# --- shm_lock_destroy_test (unit: bwa_shm_destroy unlinks /bwactl_lock) ------
+# --- shm_lock_destroy_test (unit: bwa_shm_destroy unlinks /bwa3ctl_lock) -----
 echo "==> shm_lock_destroy_test"
 (cd "$ROOT" && ./shm_lock_destroy_test)
 echo "OK:   shm_lock_destroy_test"
