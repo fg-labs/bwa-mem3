@@ -232,6 +232,9 @@ static int append_sam_aux_tokens(struct bam1_t *b, const char *s, int meth_mode)
         size_t tok_len = (size_t)(s - tok);
         /* Need at least "XX:T:" (5 chars) and a non-empty value. */
         if (tok_len < 6 || tok[2] != ':' || tok[4] != ':') continue;
+        /* A tag the record already has (the aligner's NM, AS, RG, ... or an
+         * earlier token) is not added again: SAM allows each tag once. */
+        if (bam_aux_get(b, tok) != NULL) continue;
         /* Under --meth, YS:Z and YC:Z were once internal carriers (original
          * bases, conversion direction). Neither is written any more, but both
          * stay filtered so a FASTQ comment carrying one cannot appear beside

@@ -46,7 +46,9 @@
 #           default run's SAM. A gzip file cut short after a whole member makes
 #           mem exit nonzero with --legacy-reader, which reads the cut as end of
 #           file, so the failure comes from main_mem closing the input.
-#   -C      appends the comment verbatim after the tags.
+#   -C      appends the comment verbatim after the tags, leaving out a token
+#           whose tag the record already has (NM:i:5 after the aligner's NM),
+#           in SAM text and in --bam.
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
 #           the file's non-header line appears nowhere in the output.
 #   --bam   --bam=6 with -C and -R, decoded with samtools, equals the SAM text.
@@ -164,6 +166,7 @@ q_lower="$(qual_string 100 3)"
 q_iupac="$(qual_string 100 4)"
 q_revn="$(qual_string 100 15)"
 c_exact="BC:Z:ACGT${tab}RX:Z:AAC"
+c_dup="NM:i:5${tab}XY:Z:keep${tab}AS:i:7"
 
 {
     mem_cli_fq "exact/1 $c_exact" "$s_exact" "$q_exact"
@@ -370,6 +373,10 @@ mem_cli_expect_fail "a gzip file cut short makes mem exit nonzero (--legacy-read
 mem_cli_mem "$tier" "$(out c_opt)" -C "$ref" "$work/fmt.fq"
 mem_cli_expect "-C appends the comment after the tags" "${t100}${tab}${c_exact}" \
     "$(mem_cli_tags "$(mem_cli_primary "$(out c_opt)" exact)")"
+mem_cli_fq "exact $c_dup" "$s_exact" "$q_exact" > "$work/c_dup.fq"
+mem_cli_mem "$tier" "$(out c_dup)" -C "$ref" "$work/c_dup.fq"
+mem_cli_expect "-C leaves out a comment tag the record already has" "${t100}${tab}XY:Z:keep" \
+    "$(mem_cli_tags "$(mem_cli_primary "$(out c_dup)" exact)")"
 mem_cli_mem "$tier" "$(out rh)" -R '@RG\tID:grp1\tSM:s1' -H "$work/hdr.txt" "$ref" "$work/fmt.fq"
 mem_cli_expect "the -H file's @-lines and the -R line reach the header" \
     "@CO from file 1|@CO from file 2|@RG ID:grp1 SM:s1|" \
@@ -390,6 +397,9 @@ if command -v samtools > /dev/null 2>&1; then
         : > "$work/bam.sam" # mem_cli_same_file fails on an empty file
     fi
     mem_cli_same_file "--bam=6 decodes to the SAM text" "$(out rhc)" "$work/bam.sam"
+    mem_cli_mem "$tier" "$work/c_dup.bam" --bam -C "$ref" "$work/c_dup.fq"
+    mem_cli_expect "--bam -C leaves out a comment tag the record already has" "${t100}${tab}XY:Z:keep" \
+        "$(mem_cli_tags "$(samtools view "$work/c_dup.bam")")"
 elif [[ ${MEM_IO_CLI_REQUIRE_TOOLS:-0} == 1 ]]; then
     mem_cli_expect "--bam=6 decodes to the SAM text" "samtools installed" \
         "samtools not found (MEM_IO_CLI_REQUIRE_TOOLS=1)"
