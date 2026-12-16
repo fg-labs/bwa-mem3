@@ -88,6 +88,8 @@ Options:
                   (the targets always write MD), and -u under bwa-mem2 (no XB:Z before
                   bwa 0.7.18); --fast and --meth are always refused.
                   Override the forceable ones with --compat-allow-divergent.
+                  An insertion gap open of 0 (-O x,0) only warns: mate rescue then
+                  scores stripe-crossing insertions exactly, where the targets do not.
                   Keeps every byte-identical optimization, the default contained-seed
                   extension skip included (--keep-contained-ext still opts out of it).
                   [off]

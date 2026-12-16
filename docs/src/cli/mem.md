@@ -307,7 +307,8 @@ Notes and caveats:
   output is then **not** byte-identical to the target (the `@PG` `CL:` record
   already documents which flags ran). Shared knobs the upstream also has (scoring
   `-A`/`-B`, `-k`/`-w`/`-r`, `-T`, …) are *not* guarded — changing one just moves
-  both sides to the same operating point, so byte-identity still holds.
+  both sides to the same operating point, so byte-identity still holds (except
+  for an insertion gap open of 0, below).
 - **`-u` is rejected under `--compat=bwa-mem2` (same override), accepted under `--compat=bwa-mem`.**
   `-u` changes no alignment, but its `XB:Z` tag exists only in bwa 0.7.18 and
   later: bwa-mem2 v2.2.1 forked at 0.7.17 and has no `-u`, so no bwa-mem2 output
@@ -342,6 +343,13 @@ Notes and caveats:
   say — `--fast` silently moves alignments, `--proper-pair-from-emitted` moves
   `FLAG` `0x2`, `--meth` is a different mode — and a user cannot see any of them
   in their own command line. An `@HD` they typed, they can.
+- **An insertion gap open of 0 (`-O x,0`) warns but is allowed.** `-O` is the
+  upstreams' own flag, so it has no row among the refused levers, but at an
+  insertion gap open of 0 their striped local alignment under-scores an
+  insertion that crosses a stripe boundary, and bwa-mem3 scores it exactly
+  ([#886](https://github.com/fg-labs/bwa-mem3/pull/886); its batched mate rescue
+  always did). A mate the upstream leaves unmapped can then be rescued, so the
+  records can differ. The warning names the `-O` value.
 
   Any `@HD` in `-H` diverges and warns, wherever it sits: the first one is moved
   to the first line and any later one is dropped. Every other `-H` record (`@RG`,

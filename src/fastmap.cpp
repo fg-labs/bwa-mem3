@@ -3014,6 +3014,8 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                  (the targets always write MD), and -u under bwa-mem2 (no XB:Z before\n");
     fprintf(stderr, "                  bwa 0.7.18); --fast and --meth are always refused.\n");
     fprintf(stderr, "                  Override the forceable ones with --compat-allow-divergent.\n");
+    fprintf(stderr, "                  An insertion gap open of 0 (-O x,0) only warns: mate rescue then\n");
+    fprintf(stderr, "                  scores stripe-crossing insertions exactly, where the targets do not.\n");
     fprintf(stderr, "                  Keeps every byte-identical optimization, the default contained-seed\n");
     fprintf(stderr, "                  extension skip included (--keep-contained-ext still opts out of it).\n");
     fprintf(stderr, "                  [off]\n");
@@ -4891,6 +4893,18 @@ int main_mem(int argc, char *argv[])
                 "so the header will differ from %s in line order. Records are unaffected. "
                 "Continue anyway.\n",
                 __func__, opt->compat->name, opt->compat->name, opt->compat->name);
+    }
+    /* --compat with an insertion gap open of 0: WARN, do not reject. -O is the
+     * targets' own flag, so it is not a divergent[] row, but at o_ins == 0 their
+     * ksw_align2 under-scores an insertion that crosses a stripe boundary and
+     * bwa-mem3 scores it exactly (#886; its batched mate rescue always did), so
+     * a rescued mate can differ from the target. */
+    if (compat_on && opt->o_ins == 0 && bwa_verbose >= 2) {
+        fprintf(stderr, "[W::%s] --compat=%s with an insertion gap open of 0 (-O %d,0): %s's "
+                "striped local alignment under-scores an insertion that crosses a stripe "
+                "boundary there and bwa-mem3 does not, so mate rescue can differ from %s. "
+                "Continue anyway.\n",
+                __func__, opt->compat->name, opt->o_del, opt->compat->name, opt->compat->name);
     }
     if (fast) {
         if (!opt0.max_matesw)   opt->max_matesw   = 10;  /* -m 10 */
