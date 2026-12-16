@@ -41,6 +41,9 @@
 #      documented off switch) removes it; arm64 builds put it on none.
 #   8. COVERAGE=1 instruments production reader C and both standalone reader
 #      compile/link recipes at COVERAGE_OPT, leaving their ordinary -O unchanged.
+#   9. pgo-use under clang first merges the raw profiles into
+#      <dir>/default.profdata with llvm-profdata (clang reads no other file) and
+#      passes no -fprofile-correction (GCC's); under GCC it merges nothing.
 #
 # Dry-run checks use `make -n -B` on objects and links, holding libraries old.
 # Native checks also compile/run the differential reader, profiling off/on:
@@ -257,7 +260,7 @@ check_no_ndebug "bwa-mem3 link, BWA_LTO_MODE=full, environment CPPFLAGS with -O2
 # prints the MAKEFLAGS it was started with into SUBFLAGS (in its own
 # environment, so a recipe that clears MAKEFLAGS for the sub-make shows that),
 # and the CPPFLAGS in that environment into SUBCPPFLAGS (unset prints <unset>).
-submake_args() { # <target> <make args...>: set SUB to the echoed sub-make line, SUBFLAGS / SUBCPPFLAGS to its MAKEFLAGS / CPPFLAGS
+submake_args() { # <target> <make args...>: set SUB to the echoed sub-make line, SUBFLAGS / SUBCPPFLAGS to its MAKEFLAGS / CPPFLAGS, SUBOUT to the whole dry run
     local target=$1 out
     shift
     # $$MAKEFLAGS, $${CPPFLAGS...} and $$@ are for make and the probe shell to
@@ -267,6 +270,7 @@ submake_args() { # <target> <make args...>: set SUB to the echoed sub-make line,
     SUB=$(grep -E -- '(^| )all$' <<< "$out" | grep -v -e '^echo ' -e 'SUBFLAGS=' | tail -n 1) || true
     SUBFLAGS=$(grep -- '^SUBFLAGS=' <<< "$out" | tail -n 1) || true
     SUBCPPFLAGS=$(grep -- '^SUBCPPFLAGS=' <<< "$out" | tail -n 1) || true
+    SUBOUT=$out
     if [[ -z $SUB ]]; then
         echo "FAIL: $target: no sub-make line in \`make -n $target $*\` with the MAKE probe"
         tail -n 20 <<< "$out"
@@ -291,6 +295,23 @@ for target in pgo-generate pgo-use; do
     fi
 done
 PGO_USE_EXTRA=$(grep -oE -- 'EXTRA_CXXFLAGS=.* CXX=' <<< "$SUB" | sed -e 's/^EXTRA_CXXFLAGS=//' -e 's/ CXX=$//')
+# clang reads -fprofile-use=<dir> only as <dir>/default.profdata, so pgo-use
+# must merge the training run's raw profiles into it, and clang has no
+# -fprofile-correction (GCC's): check pgo-use's dry run (SUB / SUBOUT, the last
+# target above) for the compiler the build uses.
+read -r -a pgo_cxx <<< "$("$MAKE" -s -o ext/htslib/htslib_static.mk "${make_args[@]}" print-CXX)"
+if [[ $("${pgo_cxx[@]}" --version 2> /dev/null) == *clang* ]]; then
+    if ! grep -qE -- 'llvm-profdata merge -o pgo_profiles/default\.profdata pgo_profiles/\*\.profraw$' <<< "$SUBOUT" \
+        || grep -qE -- '(^| )-fprofile-correction( |$)' <<< "$SUB"; then
+        echo "FAIL: pgo-use under clang: no llvm-profdata merge of pgo_profiles/*.profraw, or -fprofile-correction passed"
+        grep -E -- 'profdata|-fprofile-' <<< "$SUBOUT"
+        exit 1
+    fi
+elif grep -qE -- 'profdata merge' <<< "$SUBOUT" || ! grep -qE -- '(^| )-fprofile-correction( |$)' <<< "$SUB"; then
+    echo "FAIL: pgo-use under GCC: an llvm-profdata merge, or no -fprofile-correction"
+    grep -E -- 'profdata|-fprofile-' <<< "$SUBOUT"
+    exit 1
+fi
 submake_args lto-build EXTRA_CFLAGS=-DNDEBUG
 if ! grep -qE -- '(^| )EXTRA_CFLAGS=-DNDEBUG( |$)' <<< "$SUB"; then
     echo "FAIL: lto-build: the caller's EXTRA_CFLAGS=-DNDEBUG is not forwarded to its sub-make"
