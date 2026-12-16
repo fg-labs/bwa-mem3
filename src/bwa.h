@@ -133,6 +133,25 @@ extern int bwa_verbose;
  * to no header entry. 0 (every other mode) leaves the header untouched. */
 extern int bwa_hdr_primary_only;
 
+/* The input errors both paired readers (bseq_read_orig, bseq_read_fast)
+ * raise with err_fatal, so their wording stays in step.
+ *
+ * BSEQ_UNEVEN_FMT: the two files hold different numbers of reads. Its
+ * arguments are the file that ended first ("1st" or "2nd") and the number of
+ * records that file holds. BSEQ_UNEVEN_HINT ends it.
+ *
+ * BSEQ_INPUT_ERR_FMT: a malformed record or a decode error. Its arguments are
+ * the input ("1st" or "2nd") and the record number, counted from 0 in that
+ * file. For a malformed record it is the failing record. For a decode error
+ * it is the record the reader was parsing when the decoder reported the
+ * error: on paired input --legacy-reader finds the record the cut falls in
+ * (on a single input, only if the cut leaves that record malformed; any other
+ * cut is reported at close, through err_gzclose), and the default reader can
+ * stop short of it (fast_reader_bseq.h). */
+#define BSEQ_UNEVEN_HINT " (paired files must hold the same number of reads)"
+#define BSEQ_UNEVEN_FMT "the %s file has fewer sequences: it holds %ld" BSEQ_UNEVEN_HINT
+#define BSEQ_INPUT_ERR_FMT "malformed FASTQ record or read/decode error in the %s input (record %ld)"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -141,6 +160,8 @@ extern "C" {
      * and must read_arena_destroy() it after the chunk is fully consumed. At
      * EOF (return NULL) *arena_out is set to NULL and there is nothing to free.
      * See read_arena.h and the PIPE-F6 note for the ownership contract.
+     * A malformed record, a decode error or paired files with different read
+     * counts terminate the process via err_fatal.
      *
      * smart_pair (-p, one interleaved input): cut the batch only between
      * templates, as bseq_read_fast_ex documents; 0 is the even-record-count

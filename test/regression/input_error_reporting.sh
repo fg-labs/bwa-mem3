@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Regression: input errors and reader warnings of the first slice are reported
-# as they were before the first slice was read ahead.
+# Regression: input errors of the first slice (and the read step's own
+# stderr lines) are reported as they were before the first slice was read
+# ahead.
 #
 # With the fast reader and local or stdin inputs, `mem` opens its inputs and
 # reads the first slice on a helper thread while the index loads (or, where
@@ -36,7 +37,8 @@
 #     (BGZF read serially and by decode workers): exit 1 with the reader's
 #     error as the last stderr line, the SAM header on stdout and no
 #     alignment records -- never an empty run that exits 0;
-#   - a malformed record in a later batch (-K): exit 1, error last;
+#   - a malformed record in a later batch (-K): exit 1, error last, the
+#     record numbered from the start of the file;
 #   - a malformed record in a later single-end slice of the first batch: exit
 #     1, error last, and the records of the slices before it written, in order;
 #   - --legacy-reader (no read-ahead) with a malformed first record: exit 1
@@ -47,15 +49,20 @@
 #     single-end, the 2nd file of a pair, the 2nd file while draining after
 #     the 1st ended, -p (inside the sequence and at the '@'), gzip, and in
 #     a later -K batch, each under both readers: exit 1 with the reader's
-#     error last, as for a cut inside the quality line; '@'-headed FASTA (no
-#     '+' line anywhere, with and without a final newline), a FASTQ whose only
-#     record is cut (which cannot be told from it), and a FASTQ and a FASTA
-#     whose last line has no newline: exit 0, every record, under both readers;
+#     error last, naming the cut record (record 20), as for a cut inside the
+#     quality line; '@'-headed FASTA (no '+' line anywhere, with and without
+#     a final newline), a FASTQ whose only record is cut (which cannot be told
+#     from it), and a FASTQ and a FASTA whose last line has no newline: exit
+#     0, every record, under both readers;
 #   - paired files with different read counts, either file shorter, with
 #     and without --legacy-reader, and with an empty 1st file (the error
 #     comes from the read-ahead itself): exit 1 with the "fewer sequences"
-#     error last, the SAM header and no records; when the 2nd file ends at a
-#     -K batch boundary: exit 1, error last;
+#     error last, the SAM header and no records; when either file ends at a
+#     -K batch boundary (-t 1): exit 1, error last, and the 1st batch's 20
+#     records, the same as from files of 10 reads each;
+#   - --legacy-reader with a .gz mate cut short and an intact other mate
+#     (zlib reports the cut as end of file): exit 1 with the decode error
+#     for the cut file last, not "fewer sequences";
 #   - where the held lines print: a settings warning after the index load
 #     and before the pipeline set-up ends, the first `read_chunk` line, and
 #     the `[M::kt_pipeline] read N sequences` line text unchanged;
@@ -82,7 +89,11 @@
 #   - a `<cmd` input is not opened before the load: an index load failure
 #     (one that exits, and a truncated index file) never starts its producer,
 #     nor does R2's when R1 cannot be opened; after an output open failure
-#     the producer that was started is not left running.
+#     the producer that was started is not left running;
+#   - a `<cmd` producer that has closed its stdout and stays alive is not
+#     left running after an input error raised inside the reader, with and
+#     without --legacy-reader: as R2 when either file has fewer reads, and as
+#     R1 when R2 is a .gz cut short.
 #
 # Env:
 #   BWA_MEM3            -- the bwa-mem3 binary
@@ -137,7 +148,11 @@ cleanup() {
     local status=$?
     if [[ -n $producer ]]; then kill "$producer" 2> /dev/null || true; fi
     if [[ ${#writers[@]} -gt 0 ]]; then kill "${writers[@]}" 2> /dev/null || true; fi
-    if [[ -n $pidfile && -s $pidfile ]]; then kill -9 "$(cat "$pidfile")" 2> /dev/null || true; fi
+    if [[ -n $pidfile && -s $pidfile ]]; then
+        local pids=()
+        read -ra pids < "$pidfile"
+        kill -9 "${pids[@]}" 2> /dev/null || true
+    fi
     if [[ $status -eq 0 && -n ${W:-} && -d $W ]]; then
         rm -rf "$W"
     elif [[ -n ${W:-} ]]; then
@@ -309,11 +324,11 @@ R=$W/$REF
 E1='[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record 0)'
 E2='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd input (record 0)'
 E5='[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record 5)'
-ED='[bseq_read_fast] malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended'
 EL='[bseq_read_orig] malformed FASTQ record or read/decode error in the 1st input (record 0)'
-EL2='[bseq_read_orig] malformed FASTQ record or read/decode error in the 2nd input (record 0)'
-F1='[E::bseq_read_fast] the 1st file has fewer sequences'
-F2='[E::bseq_read_fast] the 2nd file has fewer sequences'
+# The shorter file holds 10 reads in most legs below; the others substitute
+# the count.
+F1='[bseq_read_fast] the 1st file has fewer sequences: it holds 10 (paired files must hold the same number of reads)'
+F2='[bseq_read_fast] the 2nd file has fewer sequences: it holds 10 (paired files must hold the same number of reads)'
 # The read-ahead's -v 4 line says whether its read waited for the index load:
 # "after" when held (BWA_MEM3_PREREAD_HOLD=1, or by default on an x86-64 host
 # whose load is capped at 8 workers, which -v 3 reports as "cap 8"), "during"
@@ -524,7 +539,7 @@ expect "malformed first record, SE -t 4" 1 "$E1" fatal -- -t 4 "$R" "$W/bad_firs
 expect "malformed record 5 after comments, -C" 1 "$E5" fatal -- -C "$R" "$W/bad_sixth.fq"
 expect "malformed first record, PE R1" 1 "$E1" fatal -- "$R" "$W/bad_first.fq" "$W/good.fq"
 expect "malformed first record, PE R2" 1 "$E2" fatal -- "$R" "$W/good.fq" "$W/bad_first.fq"
-expect "malformed R2 while draining after an empty R1" 1 "$ED" fatal -- "$R" "$W/empty.fq" "$W/bad_first.fq"
+expect "malformed R2 while draining after an empty R1" 1 "$E2" fatal -- "$R" "$W/empty.fq" "$W/bad_first.fq"
 expect "malformed first record, stdin" 1 "$E1" fatal -- "$R" - < "$W/bad_first.fq"
 # The truncated compressed inputs run at -v 4, so each shows in the same run
 # that the read-ahead read it (and, with BWA_MEM3_BGZF_THREADS=2, that the
@@ -541,14 +556,15 @@ BWA_MEM3_BGZF_THREADS=0 expect "truncated BGZF input" 1 "$E1" fatal -- -v 4 "$R"
 read_ahead_ran "truncated BGZF input" '[0000] bgzf_threads: 0 decode workers started'
 BWA_MEM3_BGZF_THREADS=2 expect "truncated BGZF input, decode workers" 1 "$E1" fatal -- -v 4 "$R" "$W/trunc.bgzf.fq.gz"
 read_ahead_ran "truncated BGZF input, decode workers" '[0000] bgzf_threads: 2 decode workers started'
-# -K 1000 reads 10 records a batch, so the bad record is read in batch 3.
-expect "malformed record in a later batch (-K)" 1 "$E1" last -- -K 1000 "$R" "$W/bad_last.fq"
+# -K 1000 reads 10 records a batch, so the bad record is read in batch 3. The
+# error numbers it from the start of the file (record 20), not of its batch.
+expect "malformed record in a later batch (-K)" 1 "${E1/record 0/record 20}" last -- -K 1000 "$R" "$W/bad_last.fq"
 # A malformed record in a later slice of the first batch, single-end: each
 # slice is aligned and written as a batch of its own, so the slices before the
 # bad record are already in the output when mem exits 1. At -t 1 the write of a
 # slice ends before the next slice is read, so the prefix is exact: the reads
 # of every slice read (-v 4 "read_chunk: ..., nseq: N"), in input order. The
-# reader numbers the bad record within its slice, so the error is that record.
+# reader numbers the bad record from the start of the file, not of its slice.
 label="malformed record in a later single-end slice"
 rc=0
 BWA_MEM3_COHORT_SLICE_ALL=1 "$BWA_MEM3" mem -v 4 -t 1 -K 8000 "$R" "$W/bad_last.fq" \
@@ -560,7 +576,7 @@ n_sliced=$(awk '/^\[0000\] read_chunk: .*, slice: / {
 ((n_sliced > 0)) || fail "$label: no slice was read before it"
 n_good=$(($(wc -l < "$W/good.fq") / 4))
 ((n_sliced < n_good)) || fail "$label: $n_sliced reads sliced, but only $n_good precede the bad record"
-E_SLICE="[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record $((n_good - n_sliced)))"
+E_SLICE="[bseq_read_fast] malformed FASTQ record or read/decode error in the 1st input (record $n_good)"
 [[ "$(tail -n 1 "$W/err.txt")" == "$E_SLICE" ]] || fail "$label: '$E_SLICE' is not the last stderr line"
 grep -q '^@SQ' "$W/out.sam" || fail "$label: no SAM header on stdout"
 names=$(awk '!/^@/ { printf "%s ", $1 }' "$W/out.sam")
@@ -573,8 +589,11 @@ expect "malformed first record, --legacy-reader" 1 "$EL" fatal -- --legacy-reade
 # own '+' line is malformed, not a record with no quality. Cut inside the
 # sequence, at the end of its line, after the header line, inside the header,
 # and at the '@'. -K 1000 reads 10 records a batch (5 pairs), so the cut
-# record, after 20 good ones, is record 0 of batch 3 (of the 2nd file's
-# drain, or of batch 5, in a pair).
+# record, after 20 good ones in its file, is read in batch 3 (batch 5 in a
+# pair, or that call's drain of the 2nd file). Both readers number it from the
+# start of its own file: record 20.
+CUT1=${E1/record 0/record 20}
+CUT2=${E2/record 0/record 20}
 head -n 4 "$W/mate.fq" | sed 's/^@r0$/@r20/' > "$W/extra.fq"
 cat "$W/good.fq" "$W/extra.fq" > "$W/good21.fq"
 i=0
@@ -590,12 +609,12 @@ for cut in '@cut x\nACGTACGTAC' '@cut x\nACGTACGTAC\n' '@cut x\n' '@cu' '@'; do
     } > "$W/cutm$i.fq"
     label="FASTQ cut before its '+' line ($cut)"
     for reader in "" --legacy-reader; do
-        e1=$E1 e2=$E2 ed=$ED
-        [[ -z $reader ]] || e1=$EL e2=$EL2 ed=$EL2
+        e1=$CUT1 e2=$CUT2
+        [[ -z $reader ]] || e1=${CUT1/_fast/_orig} e2=${CUT2/_fast/_orig}
         expect "$label, SE${reader:+, $reader}" 1 "$e1" last -- ${reader:+"$reader"} -K 1000 "$R" "$W/cut$i.fq"
         expect "$label, PE R2${reader:+, $reader}" 1 "$e2" last -- \
             ${reader:+"$reader"} -K 1000 "$R" "$W/good21.fq" "$W/cutm$i.fq"
-        expect "$label, PE R2 drained${reader:+, $reader}" 1 "$ed" last -- \
+        expect "$label, PE R2 drained${reader:+, $reader}" 1 "$e2" last -- \
             ${reader:+"$reader"} -K 1000 "$R" "$W/good.fq" "$W/cutm$i.fq"
     done
 done
@@ -615,8 +634,8 @@ awk 'NR == FNR { m[FNR] = $0; next }
 } > "$W/cut_p_at.fq"
 gzip -c "$W/cut1.fq" > "$W/cut1.fq.gz"
 for reader in "" --legacy-reader; do
-    e1=$E1
-    [[ -z $reader ]] || e1=$EL
+    e1=$CUT1
+    [[ -z $reader ]] || e1=${CUT1/_fast/_orig}
     expect "FASTQ cut before its '+' line, -p${reader:+, $reader}" 1 "$e1" last -- \
         ${reader:+"$reader"} -p -K 1000 "$R" "$W/cut_p.fq"
     expect "FASTQ cut before its '+' line (@), -p${reader:+, $reader}" 1 "$e1" last -- \
@@ -871,15 +890,44 @@ expect "2nd file has fewer reads, --legacy-reader" 1 "${F2/fast/orig}" fatal -- 
     --legacy-reader "$R" "$W/good.fq" "$W/mate_half.fq"
 expect "1st file has fewer reads, --legacy-reader" 1 "${F1/fast/orig}" fatal -- \
     --legacy-reader "$R" "$W/half.fq" "$W/mate.fq"
-# -K 2000 is 10 pairs a batch: the 2nd file ends with the 1st batch, and the
-# next read fails while that batch may already be aligned and written.
-expect "2nd file ends at a -K batch boundary" 1 "$F2" last -- -t 1 -K 2000 "$R" "$W/good.fq" "$W/mate_half.fq"
+# -K 2000 is 10 pairs a batch: the shorter file ends with the 1st batch, and
+# the next read fails. At -t 1 that batch is written before the next read, so
+# its 20 records are in the output, the same records (pairing included) as
+# from two files of 10 reads each.
+"$BWA_MEM3" mem -t 1 -K 2000 "$R" "$W/half.fq" "$W/mate_half.fq" 2> /dev/null | grep -v '^@PG' > "$W/kbatch.sam" \
+    || fail "-K batch boundary: the run on 10 pairs failed"
+k_boundary() { # <label> <error line> <R1> <R2>
+    expect "$1" 1 "$2" 20 -- -t 1 -K 2000 "$R" "$3" "$4"
+    [[ "$(tail -n 1 "$W/err.txt")" == "$2" ]] || fail "$1: '$2' is not the last stderr line"
+    grep -v '^@PG' "$W/out.sam" | cmp -s - "$W/kbatch.sam" || fail "$1: records differ from the run on 10 pairs"
+    ok "$1: error last, the 1st batch's records as from 10 pairs"
+}
+k_boundary "2nd file ends at a -K batch boundary" "$F2" "$W/good.fq" "$W/mate_half.fq"
+k_boundary "1st file ends at a -K batch boundary" "$F1" "$W/half.fq" "$W/mate.fq"
+# --legacy-reader with a .gz mate cut short: zlib's gzread reports the cut as
+# end of file, so without a check the cut mate reads as the shorter file. The
+# record number is where the cut falls, so it is matched, not pinned.
+gzip -c "$W/mate.fq" > "$W/mate.fq.gz"
+msz=$(wc -c < "$W/mate.fq.gz")
+head -c $((msz / 2)) "$W/mate.fq.gz" > "$W/trunc_mate.fq.gz"
+legacy_cut() { # <label> <1st|2nd> <R1> <R2>
+    local label=$1 which=$2 rc=0 last
+    local re="^\[bseq_read_orig\] malformed FASTQ record or read/decode error in the $which input \(record [0-9]+\)\$"
+    shift 2
+    "$BWA_MEM3" mem --legacy-reader "$R" "$@" > "$W/out.sam" 2> "$W/err.txt" || rc=$?
+    ((rc == 1)) || fail "$label: exit status $rc, expected 1"
+    last=$(tail -n 1 "$W/err.txt")
+    [[ $last =~ $re ]] || fail "$label: the last stderr line is '$last', expected the $which input's decode error"
+    ok "$label"
+}
+legacy_cut "--legacy-reader, cut .gz 1st file, intact 2nd" 1st "$W/trunc.fq.gz" "$W/mate.fq"
+legacy_cut "--legacy-reader, intact 1st file, cut .gz 2nd" 2nd "$W/good.fq" "$W/trunc_mate.fq.gz"
 expect "-p ignores a second file" 0 "[W::main_mem] when '-p' is in use, the second query file is ignored." 20 -- \
     -p "$R" "$W/good.fq" "$W/good.fq"
 
-expect "empty 1st file" 1 "$F1" fatal -- -t 1 "$R" "$W/empty.fq" "$W/good.fq"
+expect "empty 1st file" 1 "${F1/holds 10/holds 0}" fatal -- -t 1 "$R" "$W/empty.fq" "$W/good.fq"
 in_order "empty 1st file: error where the first read prints it" "$W/err.txt" \
-    '* Done reading Index!!' '* Threads used (compute): 1' "$F1"
+    '* Done reading Index!!' '* Threads used (compute): 1' "${F1/holds 10/holds 0}"
 
 rc=0
 BWA_MEM3_COHORT_SLICES=zz "$BWA_MEM3" mem -t 1 "$R" "$W/good.fq" > "$W/out.sam" 2> "$W/err.txt" || rc=$?
@@ -925,11 +973,28 @@ for mode in sam bam; do
 done
 held_stdin "index load failure" "ERROR! Unable to open the file: $W/noidx.fa.bwt.2bit.64" "$W/noidx.fa"
 
+# pid_running <pid> -- true if the process exists and is not a zombie. A killed
+# orphan stays a zombie, which `kill -0` still finds, until its new parent reaps
+# it; in a container without an init process nothing may ever do so.
+pid_running() {
+    local st
+    st=$(ps -o stat= -p "$1" 2> /dev/null) || return 1 # no such process
+    st=${st//[[:space:]]/}
+    [[ -n $st && $st != Z* ]]
+}
+# Without a working ps every producer would look stopped.
+pid_running "$$" || fail "ps -o stat= -p does not report this script's own process"
+
 # producer_check <label> <started|unstarted> <start of the last stderr
-# line> <mem args before the input> -- the input is a `<cmd` producer that
-# writes its pid, its reads, and then stays silent. mem must fail; "started"
-# requires the pid to have been written and the process to be gone after the
-# run, "unstarted" requires that it was never started.
+# line> <mem args> -- one input is a `<cmd` producer that starts a background
+# descendant (its output redirected, so it does not hold the pipe open), writes
+# its own pid and the descendant's, writes its reads, closes its stdout and
+# stays alive: it never writes again, so it never takes SIGPIPE. It goes where
+# an argument reads PRODUCER, or after the last argument if none does. mem must
+# fail well before the producer's hold ends; "started" requires the pids to
+# have been written and both processes to be gone after the run (the cleanup
+# signals the producer's process group, not only its leader), "unstarted"
+# requires that it was never started.
 mkdir -p "$W/partial" "$W/trunc"
 cp "$W/$REF.bwt.2bit.64" "$W/partial/p.fa.bwt.2bit.64" # the load fails on .ann
 for f in "$W/$REF".*; do cp "$f" "$W/trunc/"; done
@@ -940,11 +1005,23 @@ producer_check() {
     shift 3
     pidfile="$W/producer.pid"
     rm -f "$pidfile"
-    local rc=0
+    local rc=0 a placed=0
+    local args=()
     export INPUT_ERR_PIDFILE="$pidfile" INPUT_ERR_PRODUCER_HOLD="$hold"
     # shellcheck disable=SC2016 # Expand in the producer shell, never in this script.
-    "$BWA_MEM3" mem "$@" '<echo $$ > "$INPUT_ERR_PIDFILE"; cat "$INPUT_ERR_GOOD_FQ"; exec sleep "$INPUT_ERR_PRODUCER_HOLD"' \
-        > /dev/null 2> "$W/err.txt" || rc=$?
+    local cmd='<sleep "$INPUT_ERR_PRODUCER_HOLD" > /dev/null & echo "$$ $!" > "$INPUT_ERR_PIDFILE"; cat "$INPUT_ERR_GOOD_FQ"; exec sleep "$INPUT_ERR_PRODUCER_HOLD" > /dev/null'
+    for a in "$@"; do
+        if [[ $a == PRODUCER ]]; then
+            args+=("$cmd")
+            placed=1
+        else
+            args+=("$a")
+        fi
+    done
+    ((placed)) || args+=("$cmd")
+    SECONDS=0
+    "$BWA_MEM3" mem "${args[@]}" > /dev/null 2> "$W/err.txt" || rc=$?
+    ((SECONDS < hold / 2)) || fail "$label: mem took ${SECONDS}s, as if it waited for the producer"
     [[ $rc -eq 1 ]] || fail "$label: exit status $rc, expected 1"
     [[ "$(tail -n 1 "$W/err.txt")" == "$line"* ]] || fail "$label: last stderr line does not start with '$line'"
     if [[ $want == unstarted ]]; then
@@ -952,19 +1029,23 @@ producer_check() {
         sleep 0.5
         [[ ! -e $pidfile ]] || fail "$label: the producer was started"
     else
-        local pid i
+        local pid i pids=()
         for ((i = 0; i < 50; ++i)); do
             [[ -s $pidfile ]] && break
             sleep 0.1
         done
         [[ -s $pidfile ]] || fail "$label: the producer was never started"
-        pid=$(cat "$pidfile")
-        # A killed producer can linger briefly as a zombie until it is reaped.
-        for ((i = 0; i < 50; ++i)); do
-            kill -0 "$pid" 2> /dev/null || break
-            sleep 0.1
+        read -ra pids < "$pidfile"
+        ((${#pids[@]} == 2)) || fail "$label: expected the producer's and its descendant's pids, got '${pids[*]}'"
+        # The signal can take a moment to end the process.
+        for pid in "${pids[@]}"; do
+            for ((i = 0; i < 50; ++i)); do
+                pid_running "$pid" || break
+                sleep 0.1
+            done
         done
-        if kill -0 "$pid" 2> /dev/null; then fail "$label: the producer (pid $pid) is still running"; fi
+        if pid_running "${pids[0]}"; then fail "$label: the producer (pid ${pids[0]}) is still running"; fi
+        if pid_running "${pids[1]}"; then fail "$label: the producer's descendant (pid ${pids[1]}) is still running"; fi
     fi
     pidfile=
     ok "$label"
@@ -985,3 +1066,33 @@ if [[ "$(id -u)" -ne 0 ]]; then
 else
     echo "SKIP: <cmd producer as R2 with an unreadable R1 (running as root)"
 fi
+# An input error raised while reading (the read counts differ, or the other
+# mate has a decode error) exits from inside the reader, before main_mem
+# reaches kclose: the producer must be terminated all the same, by both
+# readers. The producer gives the 20 reads of good.fq.
+cat "$W/good.fq" "$W/half.fq" > "$W/more.fq" # 30 reads
+# As R2 against more.fq, the producer's 20 reads end first.
+F2_20=${F2/holds 10/holds 20}
+for rd in fast orig; do
+    flag=()
+    [[ $rd == orig ]] && flag=(--legacy-reader)
+    producer_check "<cmd producer as R2, the 1st file has fewer reads ($rd)" started \
+        "${F1/fast/$rd}" ${flag[@]+"${flag[@]}"} "$R" "$W/half.fq"
+    producer_check "<cmd producer as R2, the 2nd file has fewer reads ($rd)" started \
+        "${F2_20/fast/$rd}" ${flag[@]+"${flag[@]}"} "$R" "$W/more.fq"
+    producer_check "<cmd producer as R1, cut .gz R2 ($rd)" started \
+        "[bseq_read_$rd] malformed FASTQ record or read/decode error in the 2nd input" \
+        ${flag[@]+"${flag[@]}"} "$R" PRODUCER "$W/trunc_mate.fq.gz"
+    # A producer that fails after too few reads: the count error comes first,
+    # then the producer's own status.
+    rc=0
+    # shellcheck disable=SC2016 # Expand in the producer shell, never in this script.
+    bad_cmd='<cat "$INPUT_ERR_GOOD_FQ"; exit 3'
+    "$BWA_MEM3" mem ${flag[@]+"${flag[@]}"} "$R" "$W/more.fq" "$bad_cmd" > /dev/null 2> "$W/err.txt" || rc=$?
+    [[ $rc -eq 1 ]] || fail "<cmd producer that fails after too few reads ($rd): exit status $rc, expected 1"
+    [[ "$(tail -n 2 "$W/err.txt" | head -n 1)" == "${F2_20/fast/$rd}"* ]] \
+        || fail "<cmd producer that fails after too few reads ($rd): the count error is not the line before the last"
+    [[ "$(tail -n 1 "$W/err.txt")" == "ERROR: input command \`$bad_cmd' exited with status 3" ]] \
+        || fail "<cmd producer that fails after too few reads ($rd): its exit status is not on the last line"
+    ok "<cmd producer that fails after too few reads ($rd)"
+done

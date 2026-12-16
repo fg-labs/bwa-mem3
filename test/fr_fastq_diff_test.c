@@ -8,7 +8,9 @@
  * through kseq and through fr_fastq and assert that every record's
  * name/comment/seq/qual (length AND bytes) matches, that both stop after the
  * same number of records, and that both stop the same way (end of input, or
- * malformed: kseq_read < -1, fr_fastq_next -2).
+ * malformed: kseq_read < -1, fr_fastq_next -2). Each parser's own record count
+ * (ks->n_rec, fr_fastq_nrec), which input errors report, must equal the records
+ * it returned.
  *
  * One deliberate difference, which --legacy-reader shares: once kseq has
  * returned a record with a '+' line, an '@' record that reaches end of input
@@ -120,6 +122,8 @@ static rec_t *parse_kseq(const char *path, int *n_out, int *end_out)
         recs[n].qual    = dup_field(ks->qual.s ? ks->qual.s : "", ks->qual.l, ks->qual.l > 0);
         n++;
     }
+    /* The record number an input error reports: the records returned. */
+    if (ks->n_rec != n) { fprintf(stderr, "    kseq n_rec %lld after %d records\n", (long long)ks->n_rec, n); g_fail = 1; }
     kseq_destroy(ks);
     fast_reader_close(fr);
     *n_out = n;
@@ -164,6 +168,7 @@ static rec_t *parse_fr(const char *path, int *n_out, int *end_out, int unget)
     }
     /* The call that ended the loop returned no record: nothing to give back. */
     if (unget && fr_fastq_unget(p) != 0) { fprintf(stderr, "    unget after the last record was accepted\n"); g_fail = 1; }
+    if (fr_fastq_nrec(p) != n) { fprintf(stderr, "    fr_fastq_nrec %lld after %d records\n", (long long)fr_fastq_nrec(p), n); g_fail = 1; }
     fr_fastq_destroy(p);
     fast_reader_close(fr);
     *n_out = n;
