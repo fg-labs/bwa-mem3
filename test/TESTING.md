@@ -118,6 +118,14 @@ On a shared host, changing `vm.hugetlb_shm_group` takes the permission away from
 
 A runtime reservation can fail on a host whose memory is fragmented; a boot-time pool (`hugepagesz=1G hugepages=N` on the kernel command line) does not. CI reserves one page on the canonical x86 row and warns, rather than fails, when the runner cannot provide one. That covers a one-page mapping of a test-sized index only: a multi-page (production-sized) mapping and its multi-threaded prefault, arm64, and multi-socket (NUMA) hosts are not covered in CI and are checked before a release (see the release checklist).
 
+### A contig longer than `INT32_MAX` bases
+
+`unit/bns_restore` checks that packing a reference refuses a contig of 2^31 bases only when `BWA_TEST_LARGE_CONTIG=1` is set; otherwise that case prints a `SKIP:` message. The contig is fed through a pipe, so nothing large is written to disk, but the FASTA reader holds it whole: allow about 4 GB of memory and a few seconds. CI does not set it.
+
+```bash
+BWA_TEST_LARGE_CONTIG=1 ./test/bwa_mem3_tests_unit -ts=unit/bns_restore
+```
+
 ### Run integration tests
 
 ```bash

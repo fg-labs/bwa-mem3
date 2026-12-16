@@ -1,5 +1,6 @@
 // Unit tests for bns_restore_core's handling of malformed .ann/.amb headers and
-// of long .ann comment lines, and for bns_alt_path, the .alt path it reads.
+// of long .ann comment lines, for bns_alt_path, the .alt path it reads, and for
+// bns_fasta2bntseq's refusal of a contig the .ann cannot hold.
 //
 // The counts and lengths in the .ann ("l_pac n_seqs seed") and .amb ("l_pac
 // n_seqs n_holes") headers come straight from files on disk, so a value out of
@@ -22,6 +23,7 @@
 
 #include "bntseq.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +33,7 @@
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -191,6 +194,38 @@ TEST_CASE("bns_restore flags every .alt name an index contig can carry") {
     REQUIRE(bns->n_seqs == 3);
     CHECK(bns->anns[2].is_alt == 0); // an 8192-character prefix is not a match
     CHECK(bns->anns[1].is_alt == 1);
+}
+
+TEST_CASE("bns_fasta2bntseq refuses a contig longer than INT32_MAX bases") {
+    // The .ann stores a contig's length as int32_t, so a longer contig used to be written
+    // with a negative length (and the offsets after it), by a build that exited 0.
+    // Opt-in: the contig is fed through a pipe, but kseq holds it whole (about 4 GB).
+    const char *opt_in = getenv("BWA_TEST_LARGE_CONTIG");
+    if (opt_in == nullptr || strcmp(opt_in, "1") != 0) {
+        MESSAGE("SKIP: the 2^31-base contig is not packed (set BWA_TEST_LARGE_CONTIG=1; "
+                "it needs about 4 GB of memory)");
+        return;
+    }
+    IndexFixture fx("", "");  // only its directory and stderr file are used
+    const std::string prefix = fx.dir.file("ref");
+    const int status = bwa_tests::run_in_child([&prefix] {
+        int fds[2];
+        if (pipe(fds) != 0) _exit(10);
+        const int fd = fds[1];
+        std::thread([fd] {
+            const std::string bases(1 << 20, 'A');
+            bool ok = write(fd, ">big\n", 5) == 5;
+            for (int64_t left = (int64_t)INT32_MAX + 1; ok && left > 0; left -= (int64_t)bases.size()) {
+                const size_t n = (size_t)std::min<int64_t>(left, (int64_t)bases.size());
+                ok = write(fd, bases.data(), n) == (ssize_t)n;
+            }
+            close(fd);
+        }).detach();
+        bns_fasta2bntseq(gzdopen(fds[0], "r"), prefix.c_str(), 1);
+    }, fx.err.c_str());
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+    CHECK(fx.child_stderr().find("contig 'big' has 2147483648 bases") != std::string::npos);
 }
 
 TEST_CASE("bns_alt_path: the .alt path bns_restore and --alt-project both read") {

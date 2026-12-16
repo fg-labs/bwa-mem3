@@ -414,6 +414,9 @@ static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_
 		xassert(tmp != NULL, "out of memory: bns->anns");
 		bns->anns = tmp;
 	}
+	if (seq->seq.l > INT32_MAX) // .ann lengths are int32_t (and SAM LN stops there too)
+		err_fatal("bns_fasta2bntseq", "contig '%s' has %zu bases, more than the %d an index contig can hold",
+		          seq->name.s, seq->seq.l, INT32_MAX);
 	p = bns->anns + bns->n_seqs;
 	p->name = strdup((char*)seq->name.s);
 	p->anno = seq->comment.l > 0? strdup((char*)seq->comment.s) : strdup("(null)");
