@@ -72,8 +72,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    # GH_TOKEN is set only on the two steps that call `gh`, so the build steps
+    # (vendored configure/CMake scripts) never see a token that can edit releases.
     steps:
       - name: Resolve target tag and version
         id: target
@@ -126,6 +126,8 @@ jobs:
           # submodule HEADs, not commit history. The tagged commit is
           # at HEAD so subsequent steps don't need history either.
           fetch-depth: 1
+          # No later step pushes; the htscodecs tag fetch is anonymous.
+          persist-credentials: false
 
       - name: Verify version.txt matches resolved tag
         # version.txt is the single source of truth for the package
@@ -368,6 +370,7 @@ jobs:
         # prevents an accidental dispatch from overwriting the bioconda-
         # pinned asset.
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.target.outputs.tag }}
         run: |
           set -euo pipefail
@@ -389,6 +392,7 @@ jobs:
         # API in the prior job; a freshly-created release isn't always
         # immediately visible on the next API call.
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.target.outputs.tag }}
           REPO: ${{ github.repository }}
         run: |
