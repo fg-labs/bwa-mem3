@@ -2944,7 +2944,7 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "    --ks-dedup STR  cross-read SA-interval dedup: 'off', 'on' (resolve each distinct (k,s) suffix-array interval once per SA-resolve chunk and copy the coordinates to the reads that repeat it), or 'auto' (measure net benefit at runtime, latch, and periodically re-probe); alignment records byte-identical in every mode [auto]\n");
     fprintf(stderr, "    --huge-pages  put the FM-index occurrence table on 1 GB huge pages from the host's reserved 1 GB pool (6 pages for hg38, about twice that for a --meth index); cuts dTLB page walks in seeding on hosts whose 1 GB pages reach the TLB; Linux 5.14+ only, alignment records byte-identical (only @PG CL differs, recording the flag), falls back to default pages when the pool is missing or too small; a table of 512 MiB or less (a small genome) stays on default pages; no effect on an index attached from shared memory (stage it with `shm --huge-pages` instead) [off]\n");
     fprintf(stderr, "    --low-memory  the smallest-memory index: --compact-occ plus a text-sampled suffix array read from <prefix>.tsa16 (built by `bwa-mem3 tsa16 <prefix>` or `index --low-memory`) in place of the index file's row samples; suffix-array samples of 1.8 GB rather than 3.3 GB on hg38, for more CPU than --compact-occ (a memory/runtime trade-off: measure it on your workload); alignment records byte-identical at the same suffix-array sampling (only @PG CL differs, since it records the flag; BWA3_LOW_MEMORY=1 leaves @PG unchanged; under --compat=bwa-mem2 a denser table staged with `shm -u` can change coordinates); exits with an error if <prefix>.tsa16 is missing or stale; refused for an index where a base occurs 2^32 times or more, which includes a human-scale --meth seed index (otherwise --meth needs its own <prefix>.meth.tsa16); an index staged in shared memory is attached in the layout it was staged with (`shm --low-memory` stages this one; a [W::] line says so when it differs); also set by BWA3_LOW_MEMORY=1, which takes precedence over --compact-occ [off]\n");
-    fprintf(stderr, "    --compact-occ  hold the FM-index occurrence checkpoints in a 32-byte compact layout instead of the index file's 64-byte one: half the table's memory (about 3 GB less on hg38), converted while the index loads; alignment records byte-identical for the same suffix-array sampling (only @PG CL differs, since it records the flag; BWA3_COMPACT_OCC=1 leaves @PG unchanged); seeding may be a little slower; an index staged in shared memory is attached in the layout it was staged with (`shm --compact-occ` stages this one; a [W::] line says so when it differs); also set by BWA3_COMPACT_OCC=1 [off]\n");
+    fprintf(stderr, "    --compact-occ  hold the FM-index occurrence checkpoints in a 32-byte compact layout instead of the index file's 64-byte one: half the table's memory (about 3 GB less on hg38), converted while the index loads; the default, so the flag only names it (BWA3_COMPACT_OCC=0 keeps the 64-byte layout); alignment records byte-identical for the same suffix-array sampling (only @PG CL differs, since it records the flag); seeding may be a little slower; an index staged in shared memory is attached in the layout it was staged with (`shm --compact-occ` stages this one; a [W::] line says so when it differs from a requested one) [on]\n");
     fprintf(stderr, "    --keep-contained-ext  opt out of the default contained-seed extension skip and run the reference extension path instead. By default (the staged extension) a seed on the diagonal of an earlier seed of its chain is held back, and on a read longer than 151 bp (BWA3_EXT_WIDE_MINLEN) every seed but its chain's first: the post-extension containment purge discards most of them unextended, and once it is about to keep one, that read's remaining held-back seeds are extended first (on aarch64, a read longer than 151 bp in up to three batches, BWA3_EXT_WAVES; BWA3_EXT_WIDE_MINLEN sets both lengths); the skip is byte-identical to the reference path on all read lengths and scorings, including under --meth and --compat, so this flag only adds extension work. Escape hatch / bit-exact A-B handle against older binaries [%s]\n", opt->skip_contained_ext? "off":"on");
     fprintf(stderr, "    --skip-contained-ext  DEPRECATED, accepted no-op: contained-seed skipping is now the default; pass --keep-contained-ext to opt out\n");
     fprintf(stderr, "    --max-extend-chains INT  cap chains extended per read to the top-INT by weight; ~23%% less alignment CPU, high-confidence placement unaffected; ignored for reads with >4096 chains; opt-in, NOT byte-identical (0 = off) [%d]\n", opt->max_extend_chains);
@@ -5443,9 +5443,11 @@ int main_mem(int argc, char *argv[])
 
     fprintf(stderr, "* Ref file: %s\n", ref_prefix);
     aux.fmi = new FMI_search(ref_prefix);
-    /* Opt-in --compact-occ (or BWA3_COMPACT_OCC) and --low-memory (or
-     * BWA3_LOW_MEMORY), read here and nowhere else in the library. --compact-occ
-     * holds the occurrence checkpoints in the 32-byte compact layout;
+    /* The checkpoint layout: compact by default, --low-memory (or BWA3_LOW_MEMORY)
+     * on request, and the index file's 64-byte one with BWA3_COMPACT_OCC=0; read
+     * here and nowhere else in the library. The compact layout holds the occurrence
+     * checkpoints in 32 bytes per 64 rows (about 3 GB less on hg38, for about 1%
+     * more cycles on Apple M4); --compact-occ and BWA3_COMPACT_OCC=1 still name it.
      * --low-memory is that plus the index's text-sampled suffix array,
      * <prefix>.tsa16 (load_index exits with an error naming the command that
      * builds it when the file is missing or stale). Chosen before load_index,
@@ -5460,10 +5462,13 @@ int main_mem(int argc, char *argv[])
         aux.fmi->set_low_memory(true);
         fprintf(stderr, "[M::%s] low-memory index: compact checkpoints + text-sampled suffix array (%s)\n",
                 __func__, want_low_memory ? "--low-memory" : "BWA3_LOW_MEMORY");
-    } else if (compact_env || want_compact_occ) {
+    } else if (compact_env || want_compact_occ || !compact_env_set) {
         aux.fmi->set_compact_occ(true);
         fprintf(stderr, "[M::%s] occurrence checkpoints: compact layout (%s)\n", __func__,
-                want_compact_occ ? "--compact-occ" : "BWA3_COMPACT_OCC");
+                want_compact_occ ? "--compact-occ" : compact_env ? "BWA3_COMPACT_OCC"
+                : "default; BWA3_COMPACT_OCC=0 keeps the index file's 64-byte one");
+    } else {
+        fprintf(stderr, "[M::%s] occurrence checkpoints: 64-byte layout (BWA3_COMPACT_OCC=0)\n", __func__);
     }
     aux.fmi->prefer_staged_layout(/*requested=*/want_compact_occ || compact_env_set ||
                                   want_low_memory || low_env_set);

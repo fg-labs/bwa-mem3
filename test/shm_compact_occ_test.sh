@@ -7,13 +7,14 @@
 #      `mem --compact-occ` run attaches it quietly, and its SAM is
 #      byte-identical to a disk-loaded default run (also under
 #      --compat=bwa-mem2);
-#   B. a run that requested no layout attaches it too, with an [M::] note;
-#      BWA3_COMPACT_OCC=1 attaches it quietly, and BWA3_COMPACT_OCC=0 (the
-#      default layout, requested) attaches it with a [W::] line, as do
+#   B. a run that requested no layout attaches it quietly too (the compact
+#      layout is mem's default); BWA3_COMPACT_OCC=1 attaches it quietly, and BWA3_COMPACT_OCC=0 (the
+#      64-byte layout, requested) attaches it with a [W::] line, as do
 #      `mem --low-memory` and BWA3_LOW_MEMORY=1 (without reading a .tsa16: these
 #      low-memory runs, here and in D, use a private copy of the index with none);
 #   C. staging the default layout over it fails (one layout per index);
-#   D. the converse: a default segment is attached quietly by a default run,
+#   D. the converse: a default segment is attached by a run that requested no
+#      layout with an [M::] note naming it (no [W::] line),
 #      and with a [W::] line by `mem --compact-occ`, BWA3_COMPACT_OCC=1,
 #      `mem --low-memory` and BWA3_LOW_MEMORY=1;
 #      `shm --compact-occ` over it fails;
@@ -202,8 +203,7 @@ same A_compat disk_compat
 echo "[B] a compact segment is attached whatever the run requested"
 run B
 attached_as B compact
-noted B || fail "B: no note naming the attached compact layout" "$WORK/B.err"
-warned B && fail "B: warned with no layout requested" "$WORK/B.err"
+quiet B
 same B disk
 run_env B_env1 1
 attached_as B_env1 compact
@@ -239,7 +239,9 @@ shm_test_destroy "D"
 require_layout phix.fa default
 run D_def
 attached_as D_def default
-quiet D_def
+warned D_def && fail "D_def: warned with no layout requested" "$WORK/D_def.err"
+grep -q '^\[M::load_index\] the index staged in shared memory holds the default' "$WORK/D_def.err" \
+    || fail "D_def: no note naming the attached default layout" "$WORK/D_def.err"
 same D_def disk
 run D --compact-occ
 run D_compat --compact-occ --compat=bwa-mem2

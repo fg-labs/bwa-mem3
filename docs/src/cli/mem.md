@@ -1864,7 +1864,7 @@ Against `--compact-occ`:
   checks every row), and under `--compat=bwa-mem2` it reproduces the disk index's
   sample rate. A `--low-memory` run that attaches a default-layout index staged with a
   denser table (`shm -u`) can report other coordinates under `--compat=bwa-mem2`, as
-  [`--compact-occ`](#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-opt-in)
+  [`--compact-occ`](#--compact-occ--hold-the-occurrence-checkpoints-in-half-the-memory-default)
   describes.
 
 The contract was checked on an Apple M2 Max host (macOS, arm64, NEON runtime, Apple
@@ -1925,7 +1925,7 @@ one requested, a `[W::load_index]` line names both and how to restage; with no l
 requested, attaching a low-memory segment prints
 `[M::load_index] the index staged in shared memory holds the low-memory checkpoint layout …`.
 
-#### `--compact-occ` — hold the occurrence checkpoints in half the memory (opt-in)
+#### `--compact-occ` — hold the occurrence checkpoints in half the memory (default)
 
 *Introduced in [PR #830](https://github.com/fg-labs/bwa-mem3/pull/830), which records
 the historical measurements.*
@@ -1933,9 +1933,13 @@ the historical measurements.*
 Hold the FM-index occurrence checkpoints in a 32-byte compact layout instead of
 the index file's 64-byte records: two bit planes of the base codes and 32-bit
 counts per 64 BWT rows, converted while the index loads. This halves the storage
-for the checkpoint records, not the whole index or the process's peak RSS.
-**Off by default.** This is a memory/runtime trade-off, not a universal speedup;
-measure on your workload and host before choosing it.
+for the checkpoint records, not the whole index or the process's peak RSS: on
+hg38, 500k GIAB HG002 pairs at `-t 8` on Apple M4 Max (macOS arm64, NEON tier)
+peak at 8.9 GB rather than 12.0 GB, for about 1% more cycles and the same wall
+time ([#902](https://github.com/fg-labs/bwa-mem3/issues/902)); not yet measured
+on x86. **On by default**, so the flag only names it; `BWA3_COMPACT_OCC=0` keeps
+the index file's 64-byte records. It is a memory/runtime trade-off: on a host
+where seeding is the bottleneck, measure both.
 
 The design contract is **byte-identical alignment records** for the same reads
 and run settings when both runs use the same suffix-array sampling (under
@@ -1957,22 +1961,23 @@ not exhaustive validation of the contract across inputs, hosts or SIMD tiers.
 The historical performance comparisons linked in PR #830 did not stamp their
 runtime SIMD tiers; they do not establish an all-host/all-tier no-harm result.
 
-The index files are unchanged. `BWA3_COMPACT_OCC=1` selects the same layout
+The index files are unchanged. `BWA3_COMPACT_OCC=1` names the same layout
 with no change to `@PG`. Only the first character is parsed: a value starting
-with `1` enables it; unset, empty, or a value starting with `0` leaves it off
-(`1x` enables it and `0x` leaves it off). Any other first character (`yes`,
-`false`) is reported once per process with `[W::compact_occ_env]` and ignored.
-`--compact-occ` enables the compact disk layout regardless of the variable.
-`mem` reads and validates the variable even when that flag is present, so a
-malformed value still produces the warning. A valid value starting with `0`
-explicitly requests the default layout; unset, empty or invalid values do not
-make an explicit layout request.
+with `0` selects the index file's 64-byte layout; unset, empty, or a value
+starting with `1` keeps the compact one (`1x` keeps it and `0x` selects the
+64-byte one). Any other first character (`yes`, `false`) is reported once per
+process with `[W::compact_occ_env]` and ignored. `--compact-occ` selects the
+compact layout regardless of the variable. `mem` reads and validates the
+variable even when that flag is present, so a malformed value still produces the
+warning. A valid value (starting with `0` or `1`) is an explicit layout request;
+unset, empty or invalid values are not.
 
 Only `mem` reads the variable: `index`, `shm` and the `fmi_seed_api.h` facade
-use their explicitly selected layout. When the compact layout is requested,
-`mem` says so on stderr before the index loads:
-`[M::main_mem] occurrence checkpoints: compact layout (--compact-occ)`, or
-`(BWA3_COMPACT_OCC)` when the variable requested it; a staged index can still
+use their explicitly selected layout. `mem` names the layout and its source on
+stderr before the index loads:
+`[M::main_mem] occurrence checkpoints: compact layout (--compact-occ)`,
+`(BWA3_COMPACT_OCC)` when the variable requested it, `(default; …)` otherwise, or
+`occurrence checkpoints: 64-byte layout (BWA3_COMPACT_OCC=0)`; a staged index can still
 override it, as below.
 
 The flag and the variable choose the layout of an index loaded from disk. An index
