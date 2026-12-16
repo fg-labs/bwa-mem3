@@ -46,7 +46,9 @@
 #                                              240 - 8 + 3 = 235 <= 240 - 5
 #
 # Checks:
-#   -B        -B 6: mm AS 99 - 6 = 93, 100M, NM 1.
+#   -B        -B 6: mm AS 99 - 6 = 93, 100M, NM 1. -B 128 (the largest
+#             accepted): c5f 3S97M POS 404 AS 97 (97 - 128 + 2 < 97 - 5; the
+#             128-bit 8-bit kernel once scored a -128 mismatch as 0).
 #   -L        default: l250 5S240M5S POS 3906 AS 240 (235 <= 235: clipped at
 #             -L 5 exactly). -L 2,3: c5f 3S97M POS 404, c3f 100M, c5r 97M3S;
 #             -L 3,2: c5f 100M POS 401, c3f 97M3S, c5r 100M (clip when the
@@ -236,6 +238,7 @@ fi
 runs=(
     "default|"
     "b6|-B 6"
+    "b128|-B 128"
     "l23|-L 2,3"
     "l32|-L 3,2"
     "oe|-O 3,9 -E 2,1"
@@ -268,6 +271,7 @@ for tier in $(mem_cli_tiers); do
     # -B with the default -A.
     expect_primary "$tier: -B 6" "$(s b6)" mm "0 ctg1 1001 100M 93"
     mem_cli_expect "$tier: -B 6 mm NM" 1 "$(mem_cli_tag "$(mem_cli_primary "$(s b6)" mm)" NM)"
+    expect_primary "$tier: -B 128" "$(s b128)" c5f "0 ctg1 404 3S97M 97"
 
     # -L: the 5' and 3' penalties, on both strands, at the boundary.
     expect_primary "$tier: default" "$(s default)" l250 "0 ctg1 3906 5S240M5S 240"

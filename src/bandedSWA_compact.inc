@@ -210,7 +210,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
     __m128i cpgref128  = _mm_set1_epi8(this->cpg_ref_code_);
     __m128i cpgread128 = _mm_set1_epi8(this->cpg_read_);
     __m128i cpgval128  = _mm_set1_epi8(this->cpg_val_);
-    BSW8_SCORES_NOMIN8();
     __m128i e_del128    = _mm_set1_epi8(this->e_del);
     __m128i oe_del128   = _mm_set1_epi8(this->o_del + this->e_del);
     __m128i e_ins128    = _mm_set1_epi8(this->e_ins);
