@@ -1,4 +1,5 @@
-/* fr_fastq: single-copy FASTQ/FASTA parser over a fast_reader byte source.
+/* fr_fastq: single-copy FASTQ/FASTA parser over a fast_reader byte source
+ * (or a caller-supplied one, fr_fastq_init_src).
  *
  * Strategy: keep a large refillable buffer and guarantee the *whole* current
  * record is resident before handing back field slices. For the dominant case
@@ -28,21 +29,41 @@
 
 #include <ctype.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define FR_FASTQ_BUF_INIT (1u << 20)   /* 1 MiB; a record almost always fits */
-#define FR_FASTQ_READ_MAX (1u << 20)   /* cap a single fast_reader_read */
+#define FR_FASTQ_READ_MAX (1u << 20)   /* cap a single read from the byte source */
 
-/* scan_record return sentinel: the record is not yet fully buffered. */
+/* scan_record return sentinel: the record is not yet fully buffered. Private
+ * to this file and unrelated to FR_SRC_BREAK (a source's return value), which
+ * has the same value: the two are compared in different places (scan_record's
+ * result in fr_fastq_next, the source's in fr_refill) and never meet. */
 #define FR_UNDERRUN (-3)
 
 struct fr_fastq {
-    fast_reader_t *fr;             /* borrowed byte source */
+    fast_reader_t *fr;             /* borrowed byte source (NULL when src is set) */
+    fr_src_read_f  src;            /* caller-supplied byte source, or NULL */
+    void          *src_ctx;        /* borrowed; passed to src */
     unsigned char *buf;            /* refillable read buffer */
     size_t cap, beg, end;          /* capacity, parse cursor, valid byte count */
-    int    eof;                    /* fast_reader_read returned 0 */
-    int    err;                    /* fast_reader_read returned -1 (decode error) */
+    uint64_t base;                 /* input offset of buf[0] (bytes dropped by refills) */
+    int    eof;                    /* the source returned 0, or FR_SRC_BREAK */
+    int    soft_eof;               /* eof came from FR_SRC_BREAK: more input may follow */
+    int    err;                    /* the source failed (decode error or bad count), or a
+                                    * segment did not start at a record; a caller-supplied
+                                    * source is not called again once it is set */
+    /* A caller-supplied source's result (0, FR_SRC_BREAK, an error or an
+     * over-count) that ended a refill after it had already gathered bytes:
+     * those bytes are parsed first, and the next refill acts on it without
+     * calling the source. */
+    int    src_pend_set;
+    int    src_pend;               /* the source's return value */
+    int    src_pend_asked;         /* the count it was asked for (for an over-count) */
+#ifdef FR_TEST_SCAN_COUNTS
+    size_t test_refills;
+#endif
     /* fr_fastq_unget: where the last record returned starts in buf, and whether
      * it can still be given back. The offset stays valid until the next
      * fr_fastq_next, the only place the buffer is refilled or compacted. */
@@ -63,11 +84,13 @@ static void *xrealloc(void *p, size_t n)
     return q;
 }
 
-fr_fastq_t *fr_fastq_init(fast_reader_t *fr)
+static fr_fastq_t *fr_fastq_new(fast_reader_t *fr, fr_src_read_f src, void *src_ctx)
 {
     fr_fastq_t *p = (fr_fastq_t *)calloc(1, sizeof(*p));
     if (p == NULL) abort();
     p->fr  = fr;
+    p->src = src;
+    p->src_ctx = src_ctx;
     p->cap = FR_FASTQ_BUF_INIT;
     /* Test-only: shrink the initial buffer so the differential test can drive
      * mid-record underruns and buffer growth at every byte boundary. Never set
@@ -78,6 +101,19 @@ fr_fastq_t *fr_fastq_init(fast_reader_t *fr)
     return p;
 }
 
+fr_fastq_t *fr_fastq_init(fast_reader_t *fr) { return fr_fastq_new(fr, NULL, NULL); }
+
+fr_fastq_t *fr_fastq_init_src(fr_src_read_f read_fn, void *ctx)
+{
+    if (read_fn == NULL) {         /* else fr_refill would read a NULL fast_reader */
+        fprintf(stderr, "ERROR: fr_fastq_init_src: the read callback is NULL\n");
+        abort();
+    }
+    return fr_fastq_new(NULL, read_fn, ctx);
+}
+
+uint64_t fr_fastq_tell(const fr_fastq_t *p) { return p->base + p->beg; }
+
 void fr_fastq_destroy(fr_fastq_t *p)
 {
     if (!p) return;
@@ -85,17 +121,46 @@ void fr_fastq_destroy(fr_fastq_t *p)
     free(p);
 }
 
+/* Act on a caller-supplied source's result `got` that ends a refill with
+ * nothing gathered: 0 (end of input), FR_SRC_BREAK, an error, or a count over
+ * the `asked` bytes (already reported by fr_refill when the source returned
+ * it). Returns what fr_refill returns for it. */
+static int fr_src_end(fr_fastq_t *p, int got, int asked)
+{
+    if (got == FR_SRC_BREAK) {     /* end of a segment: finish what is buffered */
+        p->eof = p->soft_eof = 1;
+        return 0;
+    }
+    if (got > asked || got < 0) { p->err = 1; return -1; }
+    p->eof = 1;                    /* got == 0 */
+    return 0;
+}
+
 /* Pull more bytes in: drop the consumed prefix [0, beg), then read into the
  * tail, growing the buffer if a single record fills it. Returns bytes read
- * (0 at EOF, -1 on decode error). An error is kept: fast_reader_read may not
- * repeat one, and reading on would lose the bytes before it. */
+ * (0 at EOF or at a source's FR_SRC_BREAK, -1 on decode error, or when a
+ * caller-supplied source fails or claims more bytes than it was asked for). An
+ * error is kept: fast_reader_read may not repeat one, and reading on would lose
+ * the bytes before it; a caller-supplied source is not called again.
+ *
+ * A caller-supplied source is read until the space asked for is full, as
+ * fast_reader's file path does, or until it returns anything but a byte
+ * count: a source that returns a few bytes a call would otherwise have the
+ * record in hand rescanned from its start after every call, quadratic in the
+ * record's length. That result is kept for the next refill when bytes were
+ * gathered before it, so every byte is parsed before a break, end of input or
+ * error takes effect. */
 static int fr_refill(fr_fastq_t *p)
 {
+#ifdef FR_TEST_SCAN_COUNTS
+    p->test_refills++;
+#endif
     if (p->err) return -1;
     if (p->beg > 0) {
         memmove(p->buf, p->buf + p->beg, p->end - p->beg);
-        p->end -= p->beg;
-        p->beg  = 0;
+        p->end  -= p->beg;
+        p->base += p->beg;         /* keeps fr_fastq_tell() an input offset */
+        p->beg   = 0;
     }
     if (p->end == p->cap) {        /* record larger than the buffer: grow */
         p->cap *= 2;
@@ -103,17 +168,53 @@ static int fr_refill(fr_fastq_t *p)
     }
     size_t want = p->cap - p->end;
     if (want > FR_FASTQ_READ_MAX) want = FR_FASTQ_READ_MAX;
-    int got = fast_reader_read(p->fr, p->buf + p->end, (int)want);
-    if (got < 0) { p->err = 1; return -1; }
-    if (got == 0) p->eof = 1;
-    else          p->end += (size_t)got;
+    int got;
+    if (p->src) {
+        if (p->src_pend_set) {
+            p->src_pend_set = 0;
+            return fr_src_end(p, p->src_pend, p->src_pend_asked);
+        }
+        got = 0;
+        while (got < (int)want) {
+            const int asked = (int)want - got;
+            const int r = p->src(p->src_ctx, p->buf + p->end + got, asked);
+            if (r > 0 && r <= asked) { got += r; continue; }
+            /* A count that would overrun buf is a bug in the source: reported
+             * now, once, even when the bytes gathered before it end the parse
+             * first (a malformed record, or a segment that does not start at
+             * a record), so the error is never left unexplained. */
+            if (r > asked)
+                fprintf(stderr, "ERROR: fr_fastq: the byte source returned %d bytes, more than the %d asked for\n",
+                        r, asked);
+            if (got == 0) return fr_src_end(p, r, asked);
+            p->src_pend_set = 1;   /* parse the bytes gathered first */
+            p->src_pend = r;
+            p->src_pend_asked = asked;
+            break;
+        }
+    } else {
+        got = fast_reader_read(p->fr, p->buf + p->end, (int)want);
+        if (got < 0) { p->err = 1; return -1; }
+        if (got == 0) p->eof = 1;
+    }
+    p->end += (size_t)got;
     return got;
 }
+
+#ifdef FR_TEST_SCAN_COUNTS
+size_t fr_fastq_test_refills(const fr_fastq_t *p) { return p->test_refills; }
+#endif
 
 int64_t fr_fastq_peek(fr_fastq_t *p, const unsigned char **buf, int *at_end)
 {
     if (p->end == 0 && !p->eof && fr_refill(p) < 0) return -1;
     *buf = p->buf + p->beg;
+    /* A caller-supplied source is read until it says why it stopped: the input
+     * ends here only on its 0, not on a FR_SRC_BREAK or an error. */
+    if (p->src) {
+        *at_end = p->src_pend_set ? p->src_pend == 0 : p->eof && !p->soft_eof;
+        return (int64_t)(p->end - p->beg);
+    }
     /* A short fast_reader_read means the end of the input (fast_reader.h). */
     *at_end = p->eof || p->end < (p->cap < FR_FASTQ_READ_MAX ? p->cap : FR_FASTQ_READ_MAX);
     return (int64_t)(p->end - p->beg);
@@ -185,7 +286,7 @@ static inline size_t find_space(const unsigned char *b, size_t from, size_t end)
 
 /* Attempt to parse one record entirely out of the resident buffer.
  *   1           -> *rec filled, *new_beg = byte after the record
- *   0           -> clean EOF
+ *   0           -> clean EOF (or the end of a source's segment, FR_SRC_BREAK)
  *   -2          -> malformed (kseq_read's -2, or, after a record with a '+'
  *                  line, an '@' record cut before its own '+' line)
  *   FR_UNDERRUN -> the record is not fully buffered yet (caller refills) */
@@ -206,6 +307,7 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
      * '@' there is an '@' record cut inside its header. */
     if (i >= end) {
         if (!p->eof) return FR_UNDERRUN;
+        if (p->soft_eof) return -2;   /* a FR_SRC_BREAK right after the header char */
         return (is_fastq_marker && p->seen_fastq) ? -2 : 0;
     }
 
@@ -266,8 +368,9 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
 
     if (term != '+') {            /* FASTA (or EOF): no quality */
         /* An '@' record that reaches end of input before its '+' line, after a
-         * FASTQ record, was cut inside its header or sequence. */
-        if (term == 0 && is_fastq_marker && p->seen_fastq) return -2;
+         * FASTQ record, was cut inside its header or sequence. A FR_SRC_BREAK is
+         * not the end of input: in the whole input, another header may follow. */
+        if (term == 0 && !p->soft_eof && is_fastq_marker && p->seen_fastq) return -2;
         rec->qual = NULL; rec->qual_l = 0;
         *new_beg = k;             /* leave the next header unconsumed */
         return 1;
@@ -312,6 +415,42 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
     return 1;
 }
 
+/* Called after an FR_SRC_BREAK, once the segment before it is drained: check
+ * that the next segment starts at a record. Its bytes before the first header
+ * may only be blank lines ('\n', '\r'). Anything else is taken for the rest of
+ * a record the break cut in two, which the header search would otherwise skip
+ * as junk (dropping it, or turning a quality line that holds '@' into a record),
+ * so it is an error, even where it is junk kseq would skip (see fr_src_read_f
+ * in fr_fastq.h). Leaves beg on the header, at EOF or at the next break. Returns 0,
+ * or -1 for a source error or a segment that does not start at a record. */
+static int fr_segment_start(fr_fastq_t *p)
+{
+    for (;;) {
+        while (p->beg < p->end && (p->buf[p->beg] == '\n' || p->buf[p->beg] == '\r')) p->beg++;
+        if (p->beg < p->end) {
+            const unsigned char c = p->buf[p->beg];
+            if (c == '@' || c == '>') return 0;
+            p->err = 1;            /* sticky: fr_refill will not call the source again */
+            p->end = p->beg;       /* and fr_fastq_next will not parse past here */
+            return -1;
+        }
+        const int got = fr_refill(p);
+        if (got <= 0) return got;  /* error (-1), or EOF / an empty segment's break (0) */
+    }
+}
+
+int fr_fastq_segment_ended(fr_fastq_t *p)
+{
+    if (p->src == NULL) return 0;
+    p->can_unget = 0;              /* a refill below may move the buffer */
+    for (;;) {
+        while (p->beg < p->end && (p->buf[p->beg] == '\n' || p->buf[p->beg] == '\r')) p->beg++;
+        if (p->beg < p->end) return 0;
+        if (p->eof) return p->soft_eof;
+        if (fr_refill(p) < 0) return 0;   /* sticky: fr_fastq_next reports it */
+    }
+}
+
 int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec)
 {
     p->can_unget = 0;
@@ -326,6 +465,15 @@ int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec)
                 p->can_unget = 1;
                 p->beg = new_beg;
                 ++p->n_rec;
+                return 1;
+            }
+            /* End of a source's segment, not of the input: every record the
+             * segment held has been returned, so read on. Reached only once
+             * the buffer is drained, never on the path that returns a record. */
+            if (r == 0 && p->soft_eof) {
+                p->eof = p->soft_eof = 0;
+                if (fr_segment_start(p) < 0) return -2;
+                continue;
             }
             return r;
         }

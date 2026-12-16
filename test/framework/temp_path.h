@@ -62,6 +62,40 @@ static inline int bwa_test_mkstemp(char *buf, size_t n, const char *prefix)
     return fd;
 }
 
+/* Writes all n bytes of buf to fd, retrying short writes. Returns 0, or -1
+ * with a message on stderr. */
+static inline int bwa_test_write_all(int fd, const void *buf, size_t n)
+{
+    const char *p = (const char *)buf;
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t w = write(fd, p + off, n - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            fprintf(stderr, "FAIL: write: %s\n", w < 0 ? strerror(errno) : "wrote 0 bytes");
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+/* Writes n bytes of buf to a fresh scratch file "<root>/<prefix>.XXXXXX" and
+ * returns its malloc'd path (the caller unlinks and frees it). Aborts if any
+ * step fails. */
+static inline char *bwa_test_write_temp(const char *prefix, const void *buf, size_t n)
+{
+    char *path = bwa_test_temp_alloc(prefix);
+    const int fd = mkstemp(path);
+    if (fd < 0) {
+        fprintf(stderr, "FAIL: mkstemp(%s): %s\n", path, strerror(errno));
+        abort();
+    }
+    if (bwa_test_write_all(fd, buf, n) != 0) abort();
+    close(fd);
+    return path;
+}
+
 /* Creates a fresh scratch directory and leaves its path in buf (size n).
  * Returns 0, or -1 with a message on stderr. */
 static inline int bwa_test_mkdtemp(char *buf, size_t n, const char *prefix)

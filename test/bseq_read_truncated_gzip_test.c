@@ -37,27 +37,15 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* stage_prof stubs so this links without the bwa-mem3 object graph. The reader's
- * error exit, err_fatal_reader (src/fatal_exit.c), is the real one (Makefile
- * BSEQ_TEST_SRCS). */
-int    sp_enabled(void) { return 0; }
-double sp_wall(void) { return 0.0; }
-void   sp_read_add(int which, double s) { (void)which; (void)s; }
-void   sp_read_bytes(long a, long b) { (void)a; (void)b; }
-void   sp_read_get(double *d, double *c, double *p)
-{ if (d) *d = 0; if (c) *c = 0; if (p) *p = 0; }
+/* stage_prof stubs. The reader's error exit, err_fatal_reader
+ * (src/fatal_exit.c), is the real one (Makefile BSEQ_TEST_SRCS). */
+#include "reader_link_stubs.h"
 
 /* Write `len` bytes of `buf` to a fresh temp file; returns a heap path the
  * caller must unlink()+free(). */
 static char *write_temp(const unsigned char *buf, size_t len)
 {
-    char *path = bwa_test_temp_alloc("bseq_trunc");
-    int fd = mkstemp(path);
-    assert(fd >= 0);
-    size_t off = 0;
-    while (off < len) { ssize_t w = write(fd, buf + off, len - off); assert(w > 0); off += (size_t)w; }
-    close(fd);
-    return path;
+    return bwa_test_write_temp("bseq_trunc", buf, len);
 }
 
 /* Run bseq_read_fast to completion (or its error exit) over the given input

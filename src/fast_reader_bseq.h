@@ -8,6 +8,7 @@
 
 #include "bwa.h"
 #include "fast_reader.h"
+#include "fr_fastq.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,15 +21,25 @@ extern "C" {
  * (it aborts on allocation failure). */
 void *fast_kseq_init(fast_reader_t *fr);
 
-/* fr_fastq_peek (fr_fastq.h) on a handle from fast_kseq_init. */
+/* As fast_kseq_init, but the parser reads from a caller-supplied byte source
+ * (see fr_src_read_f in fr_fastq.h) instead of a fast_reader. `read_fn` must be
+ * non-NULL (aborts with a message otherwise); `ctx` is borrowed and must
+ * outlive the handle. bseq_read_fast reads from the handle exactly as
+ * from one made by fast_kseq_init; an FR_SRC_BREAK ends the record in hand, not
+ * the batch. Release it with fast_kseq_destroy. */
+void *fast_kseq_init_src(fr_src_read_f read_fn, void *ctx);
+
+/* fr_fastq_peek (fr_fastq.h) on a handle from fast_kseq_init or
+ * fast_kseq_init_src. */
 int64_t fast_kseq_peek(void *p, const unsigned char **buf, int *at_end);
 
-/* Destroy a handle from fast_kseq_init. `p` may be NULL (no-op). Frees only the
- * parser buffers; the caller still owns and must close the fast_reader the
- * handle was bound to. */
+/* Destroy a handle from fast_kseq_init or fast_kseq_init_src. `p` may be NULL
+ * (no-op). Frees only the parser buffers; the caller still owns and must close
+ * the fast_reader (or source) the handle was bound to. */
 void  fast_kseq_destroy(void *p);
 
-/* Mirror of bseq_read_orig, reading from fast_reader-backed fr_fastq handles.
+/* Mirror of bseq_read_orig, reading from fr_fastq handles (fast_kseq_init or
+ * fast_kseq_init_src).
  * Reads up to ~chunk_size bytes of sequence (cut on an even record boundary)
  * and returns a malloc'd bseq1_t array of *n_ records. The caller owns the
  * array and each record's heap-allocated `comment` (free() per read); `name`,
@@ -40,8 +51,9 @@ void  fast_kseq_destroy(void *p);
  * means "keep carving from this one") and written. At EOF the function sets
  * *n_ = 0 and *s = 0; the returned pointer is then NULL (no records were
  * allocated). A record the parser rejects as malformed, a stream decode error
- * (e.g. a truncated .gz), or two files with different record counts terminates
- * the process via err_fatal_reader (utils.h; or is held back, see bseq_diag_t below), with
+ * (e.g. a truncated .gz), two files with different record counts, or, for a
+ * source handle, a source error or a segment that does not start at a record,
+ * terminates the process via err_fatal_reader (utils.h; or is held back, see bseq_diag_t below), with
  * the messages bwa.h defines (BSEQ_INPUT_ERR_FMT, BSEQ_UNEVEN_FMT). A decode
  * error's record number is the record the parser was on, which can be short
  * of the record the cut falls in (fr_fastq_nrec). (A final plain-text '@'
@@ -80,7 +92,10 @@ bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
  * (fr_fastq_unget): the next call on the same handle returns it first. Input
  * with only pairs is cut exactly where the even-count rule cuts it. Since the
  * reader looks one record ahead to settle a waiting read, a malformed record
- * right after a full batch is fatal before that batch is returned. Ignored
+ * right after a full batch is fatal before that batch is returned. Over a
+ * caller-supplied source (fast_kseq_init_src) it does not look past a
+ * FR_SRC_BREAK: a full batch whose waiting read ends a segment ends there, so
+ * the segments must be cut where the batches of the whole input end. Ignored
  * with a second input (ks2_ != NULL). bseq_read_fast is smart_pair 0. */
 bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
                            read_arena_t **arena_out, int copy_comment, int pack_seq, int smart_pair);

@@ -23,14 +23,7 @@
 #include <string.h>
 #include <unistd.h>
 
-/* stage_prof stubs so this links without the bwa-mem3 object graph (the reader's
- * error exit, src/fatal_exit.c, is linked in: BSEQ_TEST_SRCS). */
-int    sp_enabled(void) { return 0; }
-double sp_wall(void) { return 0.0; }
-void   sp_read_add(int which, double seconds) { (void)which; (void)seconds; }
-void   sp_read_bytes(long fd_bytes, long bgzf_blocks) { (void)fd_bytes; (void)bgzf_blocks; }
-void   sp_read_get(double *disk, double *decomp, double *parse)
-{ if (disk) *disk = 0; if (decomp) *decomp = 0; if (parse) *parse = 0; }
+#include "reader_link_stubs.h"   /* stage_prof stubs; the error exit is src/fatal_exit.c */
 
 static int g_fail = 0;
 

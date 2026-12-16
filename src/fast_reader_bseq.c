@@ -182,6 +182,8 @@ void bseq_diag_free(bseq_diag_t *d)
 
 void *fast_kseq_init(fast_reader_t *fr) { return fr_fastq_init(fr); }
 
+void *fast_kseq_init_src(fr_src_read_f read_fn, void *ctx) { return fr_fastq_init_src(read_fn, ctx); }
+
 int64_t fast_kseq_peek(void *p, const unsigned char **buf, int *at_end)
 {
     return fr_fastq_peek((fr_fastq_t *)p, buf, at_end);
@@ -217,6 +219,11 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
     const int arena_created_here = (*arena_out == NULL);
     read_arena_t *arena = arena_created_here ? read_arena_create() : *arena_out;
     for (;;) {
+        /* -p over a caller-supplied source, with the batch full and its last
+         * read still waiting: a segment that ends here was cut as a batch of the
+         * whole input, so that read is a lone read. Looking at the next record,
+         * as below, would wait for another segment while this batch is held. */
+        if (smart && pending && size >= chunk_size && fr_fastq_segment_ended(p1)) break;
         /* Tokenize the next record(s). fr_fastq_next scans record boundaries and
          * pulls bytes through the codec layer, which charges its read()/inflate
          * time to the diskwait/decompress timers from inside this call. Time the

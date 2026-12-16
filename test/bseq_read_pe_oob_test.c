@@ -31,16 +31,7 @@
 #include <string.h>
 #include <unistd.h>
 
-/* fast_reader.c / fast_reader_bseq.c are instrumented with stage_prof hooks;
- * stub them so this standalone test links without the bwa-mem3 object graph.
- * sp_enabled() == 0 disables every timing path. The reader's error exit
- * (src/fatal_exit.c) is linked in (BSEQ_TEST_SRCS), so no libbwa link. */
-int    sp_enabled(void) { return 0; }
-double sp_wall(void) { return 0.0; }
-void   sp_read_add(int which, double seconds) { (void)which; (void)seconds; }
-void   sp_read_bytes(long fd_bytes, long bgzf_blocks) { (void)fd_bytes; (void)bgzf_blocks; }
-void   sp_read_get(double *disk, double *decomp, double *parse)
-{ if (disk) *disk = 0; if (decomp) *decomp = 0; if (parse) *parse = 0; }
+#include "reader_link_stubs.h"   /* stage_prof stubs; the error exit is src/fatal_exit.c */
 
 /* Write a FASTQ file whose first record has `first_len` bases and the remaining
  * `n_records - 1` records have `rest_len` bases each. Returns a heap path the
