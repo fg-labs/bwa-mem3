@@ -79,6 +79,8 @@ bwa-mem3 neither adds nor removes tags in it. With `--bam`, a sidecar (or `-H`)
 `@SQ` block must name every contig of the index, each with its length: one
 that leaves a contig out, or gives one an `LN` other than its length, fails at
 startup, naming the contig (see [`-H`](../cli/mem.md)).
+A sidecar line that does not start with `@` (a comment, say) is dropped, as in
+an `-H` file.
 
 > **Warning — a Picard/GATK `.dict` drops `AH:*`**
 >

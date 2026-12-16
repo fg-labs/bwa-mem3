@@ -124,6 +124,10 @@ TEST_CASE("mem_io header: the index sidecar is <prefix>.hdr or else <baseprefix>
         CHECK(load_sidecar(d + "GRCh38.p14") == "@CO\tG");
         CHECK(load_sidecar(d + "GRCh38.p14.fa") == "<null>");  // GRCh38.p14.dict
     }
+    SUBCASE("a line that does not start with @ is dropped") {
+        dir.write("ref.fa.hdr", "# made by a tool\n@SQ\tSN:a\tLN:5\n\n #@CO x\n@CO\tc\ntail");
+        CHECK(load_sidecar(d + "ref.fa") == "@SQ\tSN:a\tLN:5\n@CO\tc");
+    }
     SUBCASE("an empty sidecar is none") {
         dir.write("ref.fa.hdr", "\n\n");
         CHECK(load_sidecar(d + "ref.fa") == "<null>");
