@@ -47,6 +47,7 @@
 #include "kvec.h"
 #include "framework/temp_path.h"
 #include "fr_fastq_corpus.h"
+#include "test_alloc_util.h"
 
 #include <assert.h>
 #include <ctype.h>
@@ -74,8 +75,6 @@ static int g_checks = 0;
             fprintf(stderr, "\n");                                    \
         }                                                             \
     } while (0)
-
-static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) abort(); return p; }
 
 /* ---- parsed records ------------------------------------------------------ */
 

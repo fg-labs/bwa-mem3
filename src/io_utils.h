@@ -20,8 +20,9 @@
 // glibc caps a single read/write at 0x7ffff000 but returns a short count the
 // loops already handle. Clamping every request to 1GiB (well under INT_MAX)
 // makes both platforms take the short-transfer path. This must NOT be
-// "simplified" away. This is the ONE place the cap is defined; the read-side
-// fmi_pread_request_size() delegates here too.
+// "simplified" away. This is the ONE place the cap is defined for C++; the
+// read-side fmi_pread_request_size() delegates here too. read_source.c, which is
+// C and cannot include this header, keeps a copy (RS_IO_MAX_ONCE): change both.
 static const size_t IO_MAX_ONCE = (size_t)1 << 30;   /* 1GiB, well under INT_MAX */
 
 // Bytes to hand a single pread()/pwrite() call: the smaller of what remains and

@@ -1248,6 +1248,17 @@ jobs:
         run: |
           make cohort_border_test
           ./cohort_border_test
+      - name: Segment byte source serves batches as the reader cuts them
+        # read_source_test: batches found by cohort_scan_next, served as memory
+        # and plain-file segments in any subset and order (batch 0 first and a
+        # last batch last, as the contract requires) through read_source into
+        # bseq_read_fast, equal the reader's batches over the whole input
+        # read for read, with the same warnings; plus the source's breaks, end
+        # and errors. Reader TUs plus cohort_border.c and read_source.c only
+        # (no libbwa link), built at -O2 like cohort_border_test.
+        run: |
+          make read_source_test
+          ./read_source_test
       - name: SoA pack matches the scalar fill (x86 8-bit batch wrappers)
         # Header-only standalone doctest binary: for randomized lane groups it
         # builds the AVX2 (and, on an AVX-512BW host, the AVX-512BW) 8-bit SoA
@@ -3878,7 +3889,7 @@ jobs:
           make -j"$jobs" bns_zero_calloc_test read_arena_overflow_test packed_text_neg_nbases_test \
             packed_text_overflow_nbases_test mem_gen_alt_zero_calloc_test err_fgets_eof_test \
             fast_reader_selftest bseq_read_pe_oob_test bseq_read_comment_copy_test \
-            bseq_read_truncated_gzip_test fr_fastq_diff_test fr_fastq_src_test cohort_border_test x86_soa_pack_test \
+            bseq_read_truncated_gzip_test fr_fastq_diff_test fr_fastq_src_test cohort_border_test read_source_test x86_soa_pack_test \
             kopen_pipe_status_test cli_arg_safety_test pwrite_all_status_test index_load_timing_test \
             bandedswa_negative_h0_test kt_for_pool_test bam_rec_scratch_test detect_sa_compx_test \
             nst_nt4_decode_test srtgg_grow_multi_test meth_restore_order_test sidecar_oom_test \

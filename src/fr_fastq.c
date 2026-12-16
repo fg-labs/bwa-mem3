@@ -380,10 +380,9 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
 static int fr_segment_start(fr_fastq_t *p)
 {
     for (;;) {
-        while (p->beg < p->end && (p->buf[p->beg] == '\n' || p->buf[p->beg] == '\r')) p->beg++;
+        while (p->beg < p->end && fr_segment_head_byte(p->buf[p->beg]) == 0) p->beg++;
         if (p->beg < p->end) {
-            const unsigned char c = p->buf[p->beg];
-            if (c == '@' || c == '>') return 0;
+            if (fr_segment_head_byte(p->buf[p->beg]) > 0) return 0;
             p->err = 1;            /* sticky: fr_refill will not call the source again */
             p->end = p->beg;       /* and fr_fastq_next will not parse past here */
             return -1;
