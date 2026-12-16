@@ -5773,6 +5773,21 @@ int main_mem(int argc, char *argv[])
         if (opt->alt_project_pair_gap)
             fprintf(stderr, "[M::%s] experimental alt-project: paired confidence gap\n", __func__);
     }
+    /* The --meth seed prune's ALT realign (worker_meth_alt_realign) needs to know
+     * which contigs the .alt lists. Snapshot the marks here, before -j clears
+     * them below: the prune loses the primary-assembly hit of a read from an ALT
+     * copy either way. Left NULL when the .alt lists none. */
+    std::unique_ptr<uint8_t[]> meth_prune_alt;
+    if (opt->meth_mode && aux.meth_orig_bns != NULL) {
+        const bntseq_t *ob = aux.meth_orig_bns;
+        bool any = false;
+        for (i = 0; i < ob->n_seqs && !any; ++i) any = ob->anns[i].is_alt != 0;
+        if (any) {
+            meth_prune_alt.reset(new uint8_t[ob->n_seqs]);
+            for (i = 0; i < ob->n_seqs; ++i) meth_prune_alt[i] = ob->anns[i].is_alt != 0;
+            opt->meth_prune_alt = meth_prune_alt.get();
+        }
+    }
     /* D3 (--meth, PR-3): --ignore-alt clears is_alt on the SEED bns above, but
      * --meth chaining/extension/output read is_alt from the ORIGINAL bns
      * (aux.meth_orig_bns) — mirror the clear there so --ignore-alt takes effect

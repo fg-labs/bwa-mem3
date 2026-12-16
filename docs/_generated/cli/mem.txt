@@ -249,7 +249,13 @@ Methylation (--meth) options:
                  per-read two-regime rule; baseline: drop len<25 & SA-count>1;
                  off: restore the un-pruned seeding (byte-identical). NOT
                  byte-identical vs off. Env BWAMEM3_METH_SEED_PRUNE (off|spec30|
-                 baseline) overrides this flag for A/B testing.
+                 baseline) overrides this flag for A/B testing. On an index with
+                 a .alt, a read the prune leaves with an ALT hit that no equal or
+                 better primary-assembly hit overlaps (by at least half, by
+                 default, of the shorter hit on the read) is aligned again
+                 without the prune, with its mate, so the prune cannot hide the
+                 primary-assembly hit of a read from an ALT copy (also under -j;
+                 BWAMEM3_METH_PRUNE_ALT_REALIGN=off or 0 turns this off).
    --set-as-failed f|r
                  flag alignments to the matching strand ('f' or 'r') as QC-fail (0x200)
    --chimera-qc

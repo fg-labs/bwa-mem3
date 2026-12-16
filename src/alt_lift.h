@@ -149,13 +149,20 @@ void mem_alt_trace_pair(const bntseq_t *bns, const char *stage,
                         int n_primary, int selected = -1, int mapq = -1);
 /* SHADOW shares geometry/grouping but never writes OA or real diagnostics. */
 enum mem_alt_pass_t { MEM_ALT_PASS_REAL, MEM_ALT_PASS_SHADOW };
+/* Which extension pass a REAL projection belongs to, for its trace rows only: the
+ * read's first pass, or the --meth seed prune's ALT realign, whose result replaces
+ * the first pass's. The `begin` row names it (pass=initial or pass=realign), and
+ * the realign pass has its own 64-invocation trace budget, so a discarded first
+ * pass cannot take the slot of the projection that supplies the output. */
+enum mem_alt_trace_pass_t { MEM_ALT_TRACE_INITIAL, MEM_ALT_TRACE_REALIGN };
 /* Existing pairwise reference redundancy + >half shorter query overlap rule.
  * Doubled-coordinate overlap also requires the same reference strand. */
 int mem_alt_same_locus(const struct mem_opt_t *opt, const struct mem_alnreg_t *x,
                        const struct mem_alnreg_t *y);
 int mem_alt_project(const struct mem_opt_t *opt, const bntseq_t *bns, int n, struct mem_alnreg_t *a,
                     const char *read_name = NULL, int read_id = -1,
-                    mem_alt_pass_t pass = MEM_ALT_PASS_REAL);
+                    mem_alt_pass_t pass = MEM_ALT_PASS_REAL,
+                    mem_alt_trace_pass_t trace_pass = MEM_ALT_TRACE_INITIAL);
 
 /* --alt-project primary: remove every region of a[0..n) still on an ALT contig
  * (those mem_alt_project did not lift), keeping the others in order, and return
