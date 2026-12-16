@@ -1887,7 +1887,7 @@ def check_resource_cell(path: Path, expected: ResourceExpectation) -> Optional[d
 
 
 def resource_expectations(root: Path) -> dict[str, ResourceExpectation]:
-    """Enumerate all 63 core alignment cells and two index logs from constructed inputs."""
+    """Enumerate all 67 core alignment cells and two index logs from constructed inputs."""
     oracle = json.loads((root / "expected.json").read_text())
     core_counts = {}
     free_counts = {}
@@ -1934,7 +1934,12 @@ def resource_expectations(root: Path) -> dict[str, ResourceExpectation]:
         for model in ("fixed", "inferred"):
             expected[f"inferred/{mode}.{model}.log"] = cohort_counts
         for label in ("exclude", "gap"):
-            expected[f"refuse.{mode}.{label}.log"] = core_counts["pe"]
+            # Measured: the refused runs' pairs keep a live ALT hit, so the seed prune's ALT
+            # realign aligns them without the prune, and they then accept 12 rescue copies;
+            # with the bare prune, none. check_resources also requires the same count from the
+            # same run with --meth-seed-prune=off.
+            expected[f"refuse.{mode}.{label}.log"] = core_counts["pe"][:3] + (12, 0)
+            expected[f"refuse.{mode}.{label}.off.log"] = core_counts["pe"][:3] + (12, 0)
         expected[f"demote.{mode}.pe.excluded.log"] = expected[f"demote.{mode}.pe.log"]
     for representation in ("forward", "reverse"):
         for layout in ("se", "pe"):
@@ -1949,7 +1954,7 @@ def resource_expectations(root: Path) -> dict[str, ResourceExpectation]:
     expected["memo/calibration.log"] = None
     for route in ("on", "off"):
         expected[f"memo/{route}.log"] = memo_counts
-    assert len(expected) == 65
+    assert len(expected) == 69
     return expected
 
 
@@ -1961,6 +1966,13 @@ def check_resources(root: Path) -> None:
     summaries = {
         label: check_resource_cell(root / label, counts) for label, counts in expected.items()
     }
+    for mode in ("keep-alt", "primary"):
+        for label in ("exclude", "gap"):
+            # The realigned refused runs accept the rescue copies --meth-seed-prune=off does.
+            stem = f"refuse.{mode}.{label}"
+            realigned = summaries[f"{stem}.log"]["rescue_copies"]
+            off = summaries[f"{stem}.off.log"]["rescue_copies"]
+            assert realigned == off, (stem, "rescue copies differ from prune off", realigned, off)
     for mode in ("keep-alt", "primary"):
         for layout in ("se", "pe"):
             stem = f"free.{mode}.{layout}"
@@ -2287,6 +2299,8 @@ for mode in keep-alt primary; do
         args=(--alt-project-exclude-bed "core/exclude-core.bed")
         [[ $label != gap ]] || args=(--alt-project-min-gap 10000)
         BWAMEM3_ALT_PROJECT_TRACE=$quiet_trace "$BIN" mem --meth --meth-scoring genomic -t 1 -K 1000000 -I 450,10 --alt-project "$mode" "${args[@]}" "core/forward/relocated/ref" "core/r1.fq" "core/r2.fq" > "core/refuse.$mode.$label.sam" 2> "core/refuse.$mode.$label.log"
+        # The same run with the prune off, for check_resources' rescue-copy comparison.
+        BWAMEM3_ALT_PROJECT_TRACE=$quiet_trace "$BIN" mem --meth --meth-scoring genomic --meth-seed-prune=off -t 1 -K 1000000 -I 450,10 --alt-project "$mode" "${args[@]}" "core/forward/relocated/ref" "core/r1.fq" "core/r2.fq" > "core/refuse.$mode.$label.off.sam" 2> "core/refuse.$mode.$label.off.log"
     done
 done
 python3 -I core.py check-refusals "core"
@@ -2302,5 +2316,136 @@ for route in off on calibration; do
 done
 python3 -I core.py check-memo core
 python3 -I core.py check-resources "core"
+
+# The seed prune and an unlifted ALT (reported in #908, item 31; this fixture is from #962).
+# chr1_alt4 is a copy of 2 kb of chr1 with 42 transversions (about 2%, seen under either
+# conversion) that .alt lists without a lift; chr2_alt, lifted, keeps --alt-project usable. The
+# pair comes from chr1_alt4, and each read has two differences 21 bases apart around its middle.
+# spec30 keeps a read's longest seed, its exact ALT match, and drops the shorter seeds it shares
+# with chr1, so chr1 is never found: with the bare prune both ends land on the ALT at MAPQ 60 (with
+# -j, without chr1 in XA), and --alt-project primary writes them unmapped. Both ends are left with
+# a live ALT region, so the pair is realigned without the prune: the default, an explicit
+# --meth-seed-prune=spec30, -j and --alt-project primary all equal --meth-seed-prune=off, and
+# BWAMEM3_METH_PRUNE_ALT_REALIGN=0 still shows the bare prune's records.
+mkdir prune
+python3 -I - << 'PY'
+import random
+from pathlib import Path
+
+rng = random.Random(90831)
+
+
+def dna(n: int) -> str:
+    return "".join(rng.choice("ACGT") for _ in range(n))
+
+
+chr1 = dna(6000)
+# One every 50 bases, and two 21 apart around each read's middle (ALT 675 and 875).
+subs = {p for p in range(25, 2000, 50) if not 640 <= p <= 710 and not 840 <= p <= 910}
+subs |= {664, 685, 864, 885}
+alt = list(chr1[2000:4000])
+for p in subs:
+    alt[p] = alt[p].translate(str.maketrans("ACGT", "TGCA"))
+alt = "".join(alt)
+chr2 = dna(3000)
+Path("prune/ref.fa").write_text(
+    f">chr1\n{chr1}\n>chr1_alt4\n{alt}\n>chr2\n{chr2}\n>chr2_alt\n{chr2[1000:2000]}\n"
+)
+Path("prune/ref.fa.alt").write_text(
+    "chr1_alt4\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*\nchr2_alt\t0\tchr2\t1001\t60\t1000M\t*\t0\t0\t*\t*\n"
+)
+# A fully converted fragment of ALT 600..950, which is chr1 2600..2950.
+frag = alt[600:950].replace("C", "T")
+mate = frag.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+qual = "I" * 150
+Path("prune/r1.fq").write_text(f"@alt\n{frag[:150]}\n+\n{qual}\n")
+Path("prune/r2.fq").write_text(f"@alt\n{mate[:150]}\n+\n{qual}\n")
+Path("prune/expected.txt").write_text(f"alt chr1 {2000 + 600 + 1}\nalt chr1 {2000 + 800 + 1}\n")
+PY
+"$BIN" index --meth prune/ref.fa > prune/index.log 2>&1
+prune_run() { # label mem-options...
+    local label=$1
+    shift
+    BWAMEM3_METH_SEED_PRUNE_STATS=1 "$BIN" mem --meth -t 1 "$@" prune/ref.fa prune/r1.fq prune/r2.fq \
+        > "prune/$label.sam" 2> "prune/$label.log"
+    grep -v '^@PG' "prune/$label.sam" > "prune/$label.body"
+}
+prune_run default
+prune_run off --meth-seed-prune=off
+prune_run spec30 --meth-seed-prune=spec30
+prune_run j -j
+prune_run j.off -j --meth-seed-prune=off
+prune_run primary --alt-project primary
+prune_run primary.off --alt-project primary --meth-seed-prune=off
+for label in default spec30 j primary; do
+    off=$label.off
+    [[ $label != default && $label != spec30 ]] || off=off
+    cmp -s "prune/$label.body" "prune/$off.body" \
+        || fail "seed prune: $label differs from --meth-seed-prune=off on a pair with a live ALT hit"
+    grep -Fq 'alt_fired_reads=2 alt_realigned_reads=2' "prune/$label.log" \
+        || fail "seed prune: $label did not realign both ends ($(grep -F meth-seed-prune-stats "prune/$label.log"))"
+done
+# The bare prune still loses chr1, so the equalities above are the realign's doing.
+for label in default j primary; do
+    opts=()
+    [[ $label != j ]] || opts=(-j)
+    [[ $label != primary ]] || opts=(--alt-project primary)
+    BWAMEM3_METH_PRUNE_ALT_REALIGN=0 prune_run "$label.raw" ${opts[@]+"${opts[@]}"}
+    off=$label.off
+    [[ $label != default ]] || off=off
+    if cmp -s "prune/$label.raw.body" "prune/$off.body"; then
+        fail "seed prune: $label with BWAMEM3_METH_PRUNE_ALT_REALIGN=0 equals --meth-seed-prune=off (the fixture no longer loses chr1)"
+    fi
+    grep -Fq 'alt_fired_reads=0 alt_realigned_reads=0' "prune/$label.raw.log" \
+        || fail "seed prune: $label realigned with BWAMEM3_METH_PRUNE_ALT_REALIGN=0"
+done
+# The primary records (neither secondary nor supplementary): name, contig and position.
+for label in default primary; do
+    python3 -I - "prune/$label.body" "prune/$label.placed" << 'PY'
+import sys
+
+with open(sys.argv[1]) as body, open(sys.argv[2], "w") as out:
+    for line in body:
+        if line.startswith("@"):
+            continue
+        f = line.split("\t")
+        if not int(f[1]) & 0x900:
+            out.write(f"{f[0]} {f[2]} {f[3]}\n")
+PY
+    cmp -s "prune/$label.placed" prune/expected.txt \
+        || fail "seed prune: $label does not place both ends on chr1 (prune/$label.placed)"
+done
+# The projection trace names each realigned read's two projections (pass=initial, then
+# pass=realign, whose result is the output), and the realign has its own 64-read budget, so the
+# discarded initial pass cannot crowd it out. Tracing must not change the records. With the pair
+# repeated 40 times (80 reads, one extension round), the initial pass alone fills a shared budget.
+BWAMEM3_ALT_PROJECT_TRACE=alt prune_run primary.trace --alt-project primary
+cmp -s prune/primary.trace.body prune/primary.body || fail "seed prune: the ALT projection trace changed the records"
+for mate in 1 2; do
+    for _ in $(seq 40); do cat "prune/r$mate.fq"; done > "prune/many$mate.fq"
+done
+BWAMEM3_ALT_PROJECT_TRACE=alt "$BIN" mem --meth -t 1 -K 1000000 --dedup-reads off --alt-project primary \
+    prune/ref.fa prune/many1.fq prune/many2.fq > prune/many.sam 2> prune/many.log
+python3 -I - prune/primary.trace.log prune/many.log << 'PY'
+import sys
+
+
+def trace_rows(path: str) -> list[list[str]]:
+    with open(path) as log:
+        rows = [line.rstrip("\n").split("\t") for line in log if line.startswith("[alt-project-trace]\t")]
+    return rows
+
+
+rows = trace_rows(sys.argv[1])
+passes = [f for r in rows if r[3] == "begin" for f in r if f.startswith("pass=")]
+assert passes == ["pass=initial"] * 2 + ["pass=realign"] * 2, ("one pair's projection passes", passes)
+rows = trace_rows(sys.argv[2])
+passes = [f for r in rows if r[3] == "begin" for f in r if f.startswith("pass=")]
+for name in ("initial", "realign"):
+    got = passes.count(f"pass={name}")
+    assert got == 64, (f"pass={name} projections traced", got)
+limits = sorted(f for r in rows if r[3] == "call_limit" for f in r if f.startswith("phase="))
+assert limits == ["phase=0", "phase=1", "phase=2", "phase=3"], ("trace limit markers (projection, paired, realign projection)", limits)
+PY
 
 echo "PASS: meth_alt_project CLI/prefix/policy, independent projection/context/indel/source/rescue gates, identity and ownership"

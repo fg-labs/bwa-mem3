@@ -292,7 +292,9 @@ void meth_opts_finalize(mem_opt_t *opt, const meth_cli_t *cli)
      * ~30% faster on em-seq at ~0 truth-based accuracy cost (mapq>=20 accuracy
      * identical; 8x fewer newly-unmapped than the `baseline` rule). An explicit
      * --meth-seed-prune=off|baseline (or the BWAMEM3_METH_SEED_PRUNE env) still
-     * wins; no effect outside --meth (the prune is gated on the meth remap). */
+     * wins; no effect outside --meth (the prune is gated on the meth remap). On
+     * an index with a .alt the prune stays on, and the reads it leaves with a
+     * live ALT hit are realigned without it (worker_meth_alt_realign). */
     if (!cli->set_seed_prune)
         opt->meth_seed_prune = MEM_METH_PRUNE_SPEC30;
     /* --meth-mapq defaults to conversion-blind for em-seq with genomic scoring, in a subcommand
@@ -421,7 +423,12 @@ void meth_opts_usage_mem_only(FILE *fp)
     fprintf(fp, "                 per-read two-regime rule; baseline: drop len<25 & SA-count>1;\n");
     fprintf(fp, "                 off: restore the un-pruned seeding (byte-identical). NOT\n");
     fprintf(fp, "                 byte-identical vs off. Env BWAMEM3_METH_SEED_PRUNE (off|spec30|\n");
-    fprintf(fp, "                 baseline) overrides this flag for A/B testing.\n");
+    fprintf(fp, "                 baseline) overrides this flag for A/B testing. On an index with\n");
+    fprintf(fp, "                 a .alt, a read the prune leaves with an ALT hit that no equal or\n");
+    fprintf(fp, "                 better primary-assembly hit overlaps is aligned again without the\n");
+    fprintf(fp, "                 prune, with its mate, so the prune cannot hide the\n");
+    fprintf(fp, "                 primary-assembly hit of a read from an ALT copy (also under -j;\n");
+    fprintf(fp, "                 BWAMEM3_METH_PRUNE_ALT_REALIGN=off or 0 turns this off).\n");
     fprintf(fp, "   --set-as-failed f|r\n");
     fprintf(fp, "                 flag alignments to the matching strand ('f' or 'r') as QC-fail (0x200)\n");
     fprintf(fp, "   --chimera-qc\n");

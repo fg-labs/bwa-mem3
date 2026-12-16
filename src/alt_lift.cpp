@@ -518,7 +518,9 @@ const char *alt_trace_names()
 }
 
 /* Developer-only diagnostics: exact comma-separated QNAMEs, at most 64 read
- * invocations and 4096 rows per invocation. No region is changed by tracing.
+ * invocations per phase (0 projection, 1 paired input, 2 paired result, 3 the
+ * projection of the --meth seed prune's ALT realign) and 4096 rows per
+ * invocation. No region is changed by tracing.
  * Read IDs distinguish mates within a batch; rows may interleave across threads. */
 struct alt_project_trace_t {
     const char *name;
@@ -528,7 +530,7 @@ struct alt_project_trace_t {
     alt_project_trace_t(const char *read_name, int read_id, int phase = 0) : name(read_name), id(read_id)
     {
         const char *names = alt_trace_names();
-        static std::atomic<unsigned> phase_calls[3]{};
+        static std::atomic<unsigned> phase_calls[4]{};
         auto &calls = phase_calls[phase];
         if (!names || !name) return;
         const size_t len = strlen(name);
@@ -689,12 +691,15 @@ void mem_alt_trace_pair(const bntseq_t *bns, const char *stage,
  * two regions, as the ALT piece and the primary piece of such a read do without
  * the flag. */
 int mem_alt_project(const mem_opt_t *opt, const bntseq_t *bns, int n, mem_alnreg_t *a,
-                    const char *read_name, int read_id, mem_alt_pass_t pass)
+                    const char *read_name, int read_id, mem_alt_pass_t pass,
+                    mem_alt_trace_pass_t trace_pass)
 {
     const alt_lift_t *L = opt->alt_lift;
     if (L == NULL) return n;
-    alt_project_trace_t trace(pass == MEM_ALT_PASS_REAL ? read_name : NULL, read_id);
-    trace.row("begin", "n=%d\tgap=%d\tmatch=%d", n, opt->alt_project_min_gap, opt->a);
+    const bool realign = trace_pass == MEM_ALT_TRACE_REALIGN;
+    alt_project_trace_t trace(pass == MEM_ALT_PASS_REAL ? read_name : NULL, read_id, realign ? 3 : 0);
+    trace.row("begin", "n=%d\tgap=%d\tmatch=%d\tpass=%s", n, opt->alt_project_min_gap, opt->a,
+              realign ? "realign" : "initial");
     for (int i = 0; trace.enabled && i < n; ++i) trace.region("input", bns, i, a[i]);
     if (n <= 0) {
         trace.row("summary", "input=%d\toutput=%d\tgap=%d", n, n, opt->alt_project_min_gap);
@@ -883,12 +888,7 @@ int mem_alt_drop_unlifted(const mem_opt_t *opt, int n, mem_alnreg_t *a, mem_alnr
             oa->secondary = oa->secondary_all = -1;
             for (int j = 0; j < n; ++j) {
                 if (j == best || !a[j].is_alt) continue;
-                const int b_max = a[j].qb > oa->qb ? a[j].qb : oa->qb;
-                const int e_min = a[j].qe < oa->qe ? a[j].qe : oa->qe;
-                if (e_min <= b_max) continue;
-                const int lj = a[j].qe - a[j].qb, lb = oa->qe - oa->qb;
-                const int min_l = lj < lb ? lj : lb;
-                if (e_min - b_max < min_l * opt->mask_level) continue;
+                if (!mem_alnreg_qoverlap(&a[j], oa, opt->mask_level)) continue;
                 if (a[j].score > oa->sub) oa->sub = a[j].score;
                 if (oa->score - a[j].score <= tmp) ++oa->sub_n;
             }

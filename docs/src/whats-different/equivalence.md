@@ -355,6 +355,24 @@ entirely, so its seeding — and record stream — is the un-pruned code path by
 its `BWAMEM3_METH_SEED_PRUNE=off` env spelling emit byte-identical records, and that the prune
 leaves confidently-mapped reads (POS/MAPQ/CIGAR) unchanged.
 
+On an index with a `.alt`, a read the prune leaves with a live ALT hit (one no primary-assembly
+hit of equal or higher score overlaps) is aligned again without the prune, with its mate
+([#1023](https://github.com/fg-labs/bwa-mem3/pull/1023); reported in
+[#908](https://github.com/fg-labs/bwa-mem3/issues/908), item 31, and first addressed in
+[#962](https://github.com/fg-labs/bwa-mem3/pull/962); see
+[features](features.md#with-alt-contigs-the-prunes-alt-realign)). Each template is then either the
+pruned alignment or exactly `--meth-seed-prune=off`'s: with `-I` pinned, its records equal those of
+`--meth-seed-prune=off` or of the bare prune (`BWAMEM3_METH_PRUNE_ALT_REALIGN=off`). This changes
+`--meth` output only on an index with a `.alt`, and there, with `-I` pinned, only for the
+realigned templates (0.24% of reads in the
+[features note's run](features.md#with-alt-contigs-the-prunes-alt-realign): an EM-seq library,
+5.18 M read pairs of up to 75 bases, hs38DH; Apple M3 Ultra, arm64 NEON tier, Apple
+clang 21, `-t 16`). Without `-I` the realigned templates also feed the insert-size estimate, so
+other pairs in the batch can change through their proper-pair bounds. Without a `.alt` nothing is
+realigned, so the output is the bare prune's by construction; the same run without the `.alt` gave
+records and header identical to a build without the realign, `@PG` aside. Pinned by `test/regression/meth_seed_prune_alt.sh` and the seed-prune
+block of `test/regression/meth_alt_project.sh`.
+
 The prune is gated on `--meth`, so it never runs on the non-`--meth` path. The one line it
 shares with that path is the seed-resolve-loop guard, corrected here from `pos < num_smem - 1`
 to `smem_ptr < num_smem`: because `smem_ptr == pos + 1` after any read is processed, the two are
