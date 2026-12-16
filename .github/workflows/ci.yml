@@ -3055,6 +3055,8 @@ jobs:
         # The same target also runs stream_output_order.sh, which uses the
         # BWAMEM3_TESTING_WRITE_DELAY_MS hook to hold every write step back and
         # checks that output streaming still writes the batches in order.
+        # And item_hooks.sh, which drives the per-item pipeline hooks through
+        # the BWAMEM3_TESTING_READ_ID_BASE and BWAMEM3_TESTING_ITEM_LOG hooks.
         #
         # USE_MIMALLOC=1 is spelled out rather than left to the Makefile
         # default: TESTING_BUILD is meant to vary one thing against the canonical

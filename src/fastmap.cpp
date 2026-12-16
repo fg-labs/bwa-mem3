@@ -181,6 +181,38 @@ static int parse_bounded_i64(const char *s, int64_t min, int64_t max, int64_t *o
     return 0;
 }
 
+#ifdef BWAMEM3_TESTING
+/* Test-only (TESTING_BUILD=1): BWAMEM3_TESTING_WRITE_DELAY_MS, parsed once by
+ * main_mem before the pipeline starts (testing_parse_write_delay_ms) and read by
+ * both of its users, the write step and the item log's item_written. Strict: a
+ * malformed value read as 0 would drop the delay that keeps
+ * stream_output_order.sh and item_hooks.sh from passing vacuously. Bounded, so
+ * the sleep cannot be mistyped into hours. */
+static const int64_t testing_write_delay_ms_max = 60000;
+static int64_t testing_write_delay_ms = 0;
+
+static void testing_parse_write_delay_ms()
+{
+    const char *e = getenv("BWAMEM3_TESTING_WRITE_DELAY_MS");
+    int64_t v = 0;
+    if (e && *e && parse_bounded_i64(e, 0, testing_write_delay_ms_max, &v) != 0) {
+        fprintf(stderr, "ERROR: BWAMEM3_TESTING_WRITE_DELAY_MS=%s is not an integer in 0..%lld\n",
+                e, (long long) testing_write_delay_ms_max);
+        exit(1);
+    }
+    testing_write_delay_ms = v;
+}
+
+/* Sleep `ms` milliseconds (nanosleep: usleep may reject a second or more). */
+static void testing_sleep_ms(int64_t ms)
+{
+    struct timespec ts;
+    ts.tv_sec  = (time_t) (ms / 1000);
+    ts.tv_nsec = (long) (ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+#endif
+
 /* Reject unless `s` is a complete floating-point number. Range is deliberately
  * NOT checked: the ramp-ratio sites share a documented `<= 1` fallback that
  * reports and substitutes the default rather than failing, so only parseability
@@ -2000,6 +2032,12 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * cohort accumulator and mem_process_seqs all copy or read seq): give
          * every packed read its ASCII bytes back. */
         seq_unpack_slice(aux, ret->seqs, ret->n_seqs, w.nthreads);
+        /* Here, not in step 0: step 0 of the next item runs while this step still
+         * reads aux->n_processed and then advances it, so a rebase from the read
+         * step would race with both. */
+        if (aux->item_hooks)
+            aux->item_hooks->item_begin(aux->item_hooks->ctx, ret->seqs, ret->n_seqs,
+                                        &aux->n_processed);
         stream_ctx_t stream_ctx;
         /* regs must hold the whole COHORT, not just the reads this item carries.
          * A sliced cohort aligns each slice as it arrives and keeps the results
@@ -2325,14 +2363,9 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * write step back before it writes, so the next batch's worker_sam pass
          * usually ends before this batch's records are out; a batch that wrote
          * early without its turn would then reorder the output
-         * (test/regression/stream_output_order.sh). Read once; write steps run
-         * one at a time. */
-        static long write_delay_ms = -1;
-        if (write_delay_ms < 0) {
-            const char *e = getenv("BWAMEM3_TESTING_WRITE_DELAY_MS");
-            write_delay_ms = (e && *e) ? atol(e) : 0;
-        }
-        if (write_delay_ms > 0) usleep((useconds_t) write_delay_ms * 1000);
+         * (test/regression/stream_output_order.sh). Parsed by main_mem
+         * (testing_parse_write_delay_ms) before the pipeline starts. */
+        if (testing_write_delay_ms > 0) testing_sleep_ms(testing_write_delay_ms);
 #endif
         uint64_t tim = __rdtsc();
         double sp_w0 = sp_enabled() ? sp_wall() : 0.0;
@@ -2423,6 +2456,13 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         if (aux->stream_stats && stream_item(aux, ret) && ret->n_seqs > 0)
             fprintf(stderr, "[0000] stream_output: %d of %d reads written early\n",
                     ret->n_streamed, ret->n_seqs);
+        /* Before the store below: once it is made, the next item's process step
+         * may start writing its records (stream_emit_prefix), so this is the last
+         * point at which every record handed to the output belongs to this item
+         * or an earlier one.
+         * ret->n_seqs is still the count written (ret->seqs is freed below). */
+        if (aux->item_hooks)
+            aux->item_hooks->item_written(aux->item_hooks->ctx, ret->n_seqs);
         /* Every record of this item is out: let the next item write early. */
         __atomic_store_n(&aux->items_written, ret->seq + 1, __ATOMIC_RELEASE);
         if (sp_enabled()) {
@@ -2562,6 +2602,10 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
     ktp_aux_t   *aux = (ktp_aux_t*) shared;
     worker_t     w;
     mem_opt_t   *opt = aux->opt;
+    /* Once per run: the per-item call sites test only aux->item_hooks. */
+    xassert(aux->item_hooks == NULL
+            || (aux->item_hooks->item_begin != NULL && aux->item_hooks->item_written != NULL),
+            "item_hooks set without both callbacks");
     int32_t nthreads = opt->n_threads; // global variable for profiling!
     w.nthreads = opt->n_threads;
 
@@ -3303,6 +3347,140 @@ static bool meth_s1_text_enabled()
         fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_METH_S1_TEXT=%s (expected 0 or 1)\n", e);
     return v != 0;
 }
+
+#ifdef BWAMEM3_TESTING
+/* Test-only (TESTING_BUILD=1) per-item hooks (ktp_item_hooks_t), driven by the
+ * environment, for test/regression/item_hooks.sh:
+ *
+ *   BWAMEM3_TESTING_READ_ID_BASE=N  number the first read of the first item
+ *       that carries reads N instead of 0, as a run over the tail of a larger
+ *       input must to reproduce that input's tie-breaks. N is at most
+ *       INT64_MAX / 2, so adding the run's reads to it cannot overflow.
+ *   BWAMEM3_TESTING_ITEM_LOG=path   write one line per call to path:
+ *       "B\t<n_seqs>\t<*n_processed on entry>\t<first read's name, - if none>"
+ *       from item_begin and "W\t<n_seqs>\t<bytes in aux->fp so far>" from
+ *       item_written, the byte count measured after an fflush. Needs SAM text
+ *       output to a seekable file (-o <file>): with --bam or --meth the records
+ *       bypass aux->fp, and stdout or a pipe has no offset, so the run stops at
+ *       startup with an ERROR. With BWAMEM3_TESTING_WRITE_DELAY_MS also set,
+ *       item_written waits that long between the flush and the measurement (on
+ *       top of the write step's own wait), so a hook called after the next item
+ *       may write would count that item's bytes. The two callbacks can run at
+ *       the same time on different threads (see ktp_item_hooks_t), so B and W
+ *       lines interleave in no fixed order; each fprintf takes the FILE's own
+ *       lock, so lines do not tear, and only item_begin touches the read id
+ *       state.
+ *
+ * Each malformed or unusable setting is an ERROR at startup (an item log that
+ * is the output file included), and a failed item-log write is an ERROR that
+ * ends the run; the script checks each one. */
+typedef struct {
+    int64_t read_id_base;
+    int     read_id_pending;   /* the base is still to be applied */
+    FILE   *log;               /* NULL: no item log */
+    FILE   *out;               /* aux->fp */
+} testing_item_hooks_t;
+
+/* A lost log line would leave the script checking a log that silently omits
+ * calls while the SAM output (and so main_mem's own checks) stays fine. */
+static void testing_item_log_write_failed()
+{
+    fprintf(stderr, "ERROR: BWAMEM3_TESTING_ITEM_LOG: writing the item log failed: %s\n",
+            strerror(errno));
+    exit(1);
+}
+
+static void testing_item_begin(void *ctx, const bseq1_t *seqs, int n_seqs, int64_t *n_processed)
+{
+    testing_item_hooks_t *t = (testing_item_hooks_t *) ctx;
+    if (t->log != NULL) {
+        if (fprintf(t->log, "B\t%d\t%lld\t%s\n", n_seqs, (long long) *n_processed,
+                    (seqs != NULL && n_seqs > 0) ? seqs[0].name : "-") < 0
+            || fflush(t->log) != 0)
+            testing_item_log_write_failed();
+    }
+    if (t->read_id_pending && n_seqs > 0) {
+        *n_processed = t->read_id_base;
+        t->read_id_pending = 0;
+    }
+}
+
+static void testing_item_written(void *ctx, int n_seqs)
+{
+    testing_item_hooks_t *t = (testing_item_hooks_t *) ctx;
+    if (t->log == NULL) return;
+    if (fflush(t->out) != 0) {
+        fprintf(stderr, "ERROR: BWAMEM3_TESTING_ITEM_LOG: flushing the output failed: %s\n",
+                strerror(errno));
+        exit(1);
+    }
+    if (testing_write_delay_ms > 0) testing_sleep_ms(testing_write_delay_ms);
+    const off_t at = ftello(t->out);
+    if (at < 0) {
+        fprintf(stderr, "ERROR: BWAMEM3_TESTING_ITEM_LOG: reading the output offset failed: %s\n",
+                strerror(errno));
+        exit(1);
+    }
+    if (fprintf(t->log, "W\t%d\t%lld\n", n_seqs, (long long) at) < 0 || fflush(t->log) != 0)
+        testing_item_log_write_failed();
+}
+
+/* The hooks the environment asks for, or NULL when it asks for none. */
+static const ktp_item_hooks_t *testing_item_hooks(const ktp_aux_t *aux)
+{
+    static testing_item_hooks_t state;
+    static ktp_item_hooks_t hooks;
+    const char *base = getenv("BWAMEM3_TESTING_READ_ID_BASE");
+    const char *log  = getenv("BWAMEM3_TESTING_ITEM_LOG");
+    if (!(base && *base) && !(log && *log)) return NULL;
+    memset(&state, 0, sizeof(state));
+    state.out = aux->fp;
+    if (base && *base) {
+        /* Bounded so that adding the run's reads to it cannot overflow
+         * n_processed. */
+        const int64_t base_max = INT64_MAX / 2;
+        int64_t v = 0;
+        if (parse_bounded_i64(base, 0, base_max, &v) != 0) {
+            fprintf(stderr, "ERROR: BWAMEM3_TESTING_READ_ID_BASE=%s is not an integer in 0..%lld\n",
+                    base, (long long) base_max);
+            exit(1);
+        }
+        state.read_id_base = v;
+        state.read_id_pending = 1;
+    }
+    if (log && *log) {
+        if (aux->bam_writer != NULL || g_meth_bam_writer != NULL) {
+            fprintf(stderr, "ERROR: BWAMEM3_TESTING_ITEM_LOG needs SAM text output; "
+                            "drop --bam and --meth\n");
+            exit(1);
+        }
+        if (ftello(aux->fp) < 0) {
+            fprintf(stderr, "ERROR: BWAMEM3_TESTING_ITEM_LOG needs the output in a seekable "
+                            "file (-o <file>), not stdout or a pipe: %s\n", strerror(errno));
+            exit(1);
+        }
+        /* Checked before fopen(..., "w") truncates it: a log that names the
+         * output file (by any path) would interleave log lines with the SAM. */
+        struct stat log_st, out_st;
+        if (stat(log, &log_st) == 0 && fstat(fileno(aux->fp), &out_st) == 0
+            && log_st.st_dev == out_st.st_dev && log_st.st_ino == out_st.st_ino) {
+            fprintf(stderr, "ERROR: BWAMEM3_TESTING_ITEM_LOG=%s is the output file; "
+                            "give the item log its own path\n", log);
+            exit(1);
+        }
+        state.log = fopen(log, "w");
+        if (state.log == NULL) {
+            fprintf(stderr, "ERROR: BWAMEM3_TESTING_ITEM_LOG: cannot open %s: %s\n", log,
+                    strerror(errno));
+            exit(1);
+        }
+    }
+    hooks.ctx = &state;
+    hooks.item_begin = testing_item_begin;
+    hooks.item_written = testing_item_written;
+    return &hooks;
+}
+#endif
 
 int main_mem(int argc, char *argv[])
 {
@@ -6000,6 +6178,10 @@ int main_mem(int argc, char *argv[])
     tim = __rdtsc();
     const double wall_process0 = realtime();
 
+#ifdef BWAMEM3_TESTING
+    testing_parse_write_delay_ms();
+    aux.item_hooks = testing_item_hooks(&aux);
+#endif
     /* Relay process function */
     process(&aux, fp, fp2, pipe_workers);
 
