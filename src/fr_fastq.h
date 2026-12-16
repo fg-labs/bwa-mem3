@@ -23,6 +23,7 @@
 #ifndef FR_FASTQ_H
 #define FR_FASTQ_H
 
+#include <ctype.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -142,6 +143,16 @@ int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec);
  * followed by a rescan of the record in hand. */
 size_t fr_fastq_test_refills(const fr_fastq_t *p);
 #endif
+
+/* The length of a record name with a trailing "/<digit>" removed, matching
+ * bwa's trim_readno: the name bseq_read_fast stores (fast_reader_bseq.c), and
+ * the one cohort_scan_next hashes (cohort_border.c). The parser itself does
+ * not trim. A name of two bytes or fewer is kept whole. */
+static inline size_t fr_trim_readno_len(const char *name, size_t l)
+{
+    if (l > 2 && name[l - 2] == '/' && isdigit((unsigned char)name[l - 1])) return l - 2;
+    return l;
+}
 
 #ifdef __cplusplus
 }
