@@ -337,6 +337,31 @@ Caveats:
   > (78,547 records including secondary and supplementary). It is recorded here rather than
   > deleted because it was quoted in a shipped CLI error message.
 
+- **What the bwa comparison covers, and what it does not.** Every measurement above is on the
+  default path: short reads at the default `min_chain_weight = 0`, where `mem_chain_flt`'s
+  weight filter drops nothing. The 0.7.17..0.7.19 audit behind the `bwa-mem` target likewise
+  covered output-affecting changes on that path. The options that set a non-zero
+  `min_chain_weight` (`-x pacbio`, `-x pbref`, `-x ont2d` and `-W`) are compared against a
+  real bwa 0.7.19 run by `test/regression/preset_bwa_parity.sh`
+  ([#375](https://github.com/fg-labs/bwa-mem3/issues/375)), in CI on the canonical
+  configuration (Linux x86_64 on a GitHub-hosted `ubuntu-24.04` runner, AVX2 tier, clang-19)
+  and also clean on Apple arm64 (Apple M1 Max, NEON tier, Apple clang 21.0.0), at one shape:
+  200 simulated HiFi-length reads (10-20 kb, substitutions and 1-3 bp indels, every tenth
+  chimeric), 40 exact 35 bp reads and 40 47 bp probe reads from an 8 Mb slice of hg38 chr22,
+  plus 2.7k simulated 2x150 pairs at `-W 20`, with `-K 1000000 -t 4` on both sides. `-x ont2d`
+  is compared only on those simulated reads, not on nanopore reads. `-x pbref` sets the same
+  options as `-x pacbio` in both aligners, so it is the same comparison under another name.
+  The whole SAM stream is compared, `@PG` excluded and no tag excluded. The 35 bp reads take
+  the all-chains-dropped path at `-x pacbio`, and so do many of the probes at `-W 20` and
+  `-x ont2d` (reverting the fix changes 34 and 11 of the 40 on the Apple M1 Max run), so the
+  [#310](https://github.com/fg-labs/bwa-mem3/issues/310) fix is now checked against bwa
+  itself, not only against a fixture. Everything else is unmeasured against bwa: these
+  options at other read lengths and error profiles, real long reads, ONT reads (out of scope;
+  a very long read can exhaust the extension buffers at any `-K`,
+  [#238](https://github.com/fg-labs/bwa-mem3/issues/238)), a preset with any of its
+  parameters overridden, `-x intractg`, and every other non-default option. A divergence
+  reachable only there would not show up in any measurement on this page.
+
 `--compat` is for the standard drop-in path only: neither target has a `--meth` mode to be
 identical to, so **`--compat --meth` is a hard error** for both. See
 [`mem` → `--compat`](../cli/mem.md#--compattarget--byte-identical-output-for-another-aligner)
