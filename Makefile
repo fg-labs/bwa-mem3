@@ -327,7 +327,7 @@ else
     ARCH_FLAGS = -msse -msse2 -msse3 -mssse3 -msse4.1
 endif
 
-CPPFLAGS+=	-DENABLE_PREFETCH -DV17=1 -DMATE_SORT=0 -DLIBSAIS_OPENMP
+CPPFLAGS+=	-DENABLE_PREFETCH -DV17=1 -DLIBSAIS_OPENMP
 
 # Profiling (--profile stage instrumentation) is a COMPILE-TIME opt-in. The
 # default build omits it entirely (no --profile option, zero runtime overhead;

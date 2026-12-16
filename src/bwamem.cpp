@@ -2101,17 +2101,6 @@ int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b, uint
            dedup_sc_words_agree(a, b);
 }
 
-#if MATE_SORT
-void sort_alnreg_re(int n, mem_alnreg_t* a) {
-    pdqsort_mem_ars2(n, a);
-}
-
-void sort_alnreg_score(int n, mem_alnreg_t* a) {
-    pdqsort_mem_ars(n, a);
-}
-
-#endif
-
 #define PATCH_MAX_R_BW 0.05f
 #define PATCH_MIN_SC_RATIO 0.90f
 
@@ -2183,7 +2172,7 @@ int mem_patch_reg(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
 #define MEM_SEEDSW_COEF 0.05f
 
 /* The window pass's redundancy test for q (earlier in `re` order) and p (later),
- * shared by both window passes (mem_dedup_patch, sort_dedup_patch_impl) and
+ * shared by the window pass (sort_dedup_patch_impl) and
  * the mate-rescue settled-insert check (mem_rescue_settled_check), so the copies
  * cannot drift apart. The span form serves the check's index entries. */
 static inline int dedup_redundant_span(const mem_opt_t *opt, int64_t q_rb, int64_t q_re, int q_qb, int q_qe,
@@ -2200,55 +2189,6 @@ static inline int dedup_redundant(const mem_opt_t *opt, const mem_alnreg_t *q, c
 {
     return dedup_redundant_span(opt, q->rb, q->re, q->qb, q->qe, p->rb, p->re, p->qb, p->qe);
 }
-
-#if MATE_SORT
-int mem_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
-                    const uint8_t *pac, uint8_t *query, int n,
-                    mem_alnreg_t *a)
-{
-    int m, i, j;
-    if (n <= 1) return n;
-    for (i = 0; i < n; ++i) a[i].n_comp = 1;
-
-    for (i = 1; i < n; ++i)
-    {
-        mem_alnreg_t *p = &a[i];
-        if (p->rid != a[i-1].rid || p->rb >= a[i-1].re + opt->max_chain_gap)
-            continue; // then no need to go into the loop below
-
-        for (j = i - 1; j >= 0 && p->rid == a[j].rid && p->rb < a[j].re + opt->max_chain_gap; --j) {
-            mem_alnreg_t *q = &a[j];
-            int score, w;
-            if (q->qe == q->qb) continue; // a[j] has been excluded
-            if (dedup_redundant(opt, q, p)) { // one of the hits is redundant
-                if (p->score < q->score)
-                {
-                    p->qe = p->qb;
-                    break;
-                }
-                else q->qe = q->qb;
-            }
-            else if (q->rb < p->rb && (score = mem_patch_reg(opt, bns, pac, query, q, p, &w, opt->mat)) > 0) { // then merge q into p
-                mem_alnreg_add_comp(p, q);
-                p->seedcov = p->seedcov > q->seedcov? p->seedcov : q->seedcov;
-                p->sub = p->sub > q->sub? p->sub : q->sub;
-                p->csub = p->csub > q->csub? p->csub : q->csub;
-                p->qb = q->qb, p->rb = q->rb;
-                p->truesc = p->score = score;
-                p->w = w;
-                q->qb = q->qe;
-            }
-        }
-    }
-    for (i = 0, m = 0; i < n; ++i) // exclude identical hits
-        if (a[i].qe > a[i].qb) {
-            if (m != i) a[m++] = a[i];
-            else ++m;
-        }
-    n = m;
-    return m;
-}
-#endif
 
 /* The body of mem_sort_dedup_patch and mem_dedup_only_fixpoint. `fixpoint_out`,
  * if non-NULL, receives 1 when the returned array is provably a fixed point of a
@@ -7086,19 +7026,8 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
         kputsn_u(bns->anns[p->rid].name, (int)rname_len, str); kputc_u('\t', str); // RNAME
         kputl_u(p->pos + 1, str); kputc_u('\t', str); // POS
         kputw_u(p->mapq, str); kputc_u('\t', str); // MAPQ
-#if OLD // from v15
-        if (p->n_cigar) { // aligned
-            for (i = 0; i < p->n_cigar; ++i) {
-                int c = p->cigar[i]&0xf;
-                if (!(opt->flag&MEM_F_SOFTCLIP) && !p->is_alt && (c == 3 || c == 4))
-                    c = which? 4 : 3; // use hard clipping for supplementary alignments
-                kputw_u(p->cigar[i]>>4, str); kputc_u("MIDSH"[c], str);
-            }
-        } else kputc_u('*', str);
-#else
         // modification from v17
         add_cigar(opt, p, str, which);
-#endif
     } else kputsn_u("*\t0\t0\t*", 7, str); // without coordinte
     kputc_u('\t', str);
 

@@ -35,18 +35,11 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "bwa.h"
 #include "FMI_search.h"
 
-#ifdef VTUNE_ANALYSIS
-#include <ittnotify.h>
-#endif
-
 #define QUERY_DB_SIZE 1280000000
 
 int myrank, num_ranks;
 
 int main(int argc, char **argv) {
-#ifdef VTUNE_ANALYSIS
-    __itt_pause();
-#endif
 
     if(argc!=6)
     {
@@ -166,9 +159,6 @@ int main(int argc, char **argv) {
     }
 
     int64_t startTick, endTick;
-#ifdef VTUNE_ANALYSIS
-    __itt_resume();
-#endif
     startTick = __rdtsc();
     memset(numTotalSmem, 0, num_batches * sizeof(int64_t));
     memset(batchTid, 0, num_batches * sizeof(int32_t));
@@ -254,9 +244,6 @@ int main(int argc, char **argv) {
     }
 
     endTick = __rdtsc();
-#ifdef VTUNE_ANALYSIS
-    __itt_pause();
-#endif
     int64_t sumTicks = 0;
     int64_t maxTicks = 0;
     for(i = 0; i < numthreads; i++)

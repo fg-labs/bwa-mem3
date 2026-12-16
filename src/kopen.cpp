@@ -44,10 +44,6 @@
 
 #include "utils.h"  /* xassert */
 
-#ifdef USE_MALLOC_WRAPPERS
-#  include "malloc_wrap.h"
-#endif
-
 static int socket_wait(int fd, int is_read)
 {
 	fd_set fds, *fdr = 0, *fdw = 0;
@@ -631,31 +627,3 @@ int kclose(void *a)
 	free(aux);
 	return rc;
 }
-
-#ifdef _KO_MAIN
-#define BUF_SIZE 0x10000
-int main(int argc, char *argv[])
-{
-	void *x;
-	int l, fd;
-	unsigned char buf[BUF_SIZE];
-	FILE *fp;
-	if (argc == 1) {
-		fprintf(stderr, "Usage: kopen <file>\n");
-		return 1;
-	}
-	x = kopen(argv[1], &fd);
-	fp = fdopen(fd, "r");
-	if (fp == 0) {
-		fprintf(stderr, "ERROR: fail to open the input\n");
-		return 1;
-	}
-	do {
-		if ((l = fread(buf, 1, BUF_SIZE, fp)) != 0)
-			fwrite(buf, 1, l, stdout);
-	} while (l == BUF_SIZE);
-	fclose(fp);
-	kclose(x);
-	return 0;
-}
-#endif

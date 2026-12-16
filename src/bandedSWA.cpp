@@ -206,9 +206,6 @@ static inline int bsw16_hmin_epi16(__m512i v)
 #endif
 #include "neon_soa_pack.h"   /* tiled SoA packing for the 128-bit 8-bit wrapper */
 #endif
-#ifdef VTUNE_ANALYSIS
-#include <ittnotify.h> 
-#endif
 
 #if defined(__clang__) || defined(__GNUC__)
 #define __mmask8 uint8_t
@@ -785,10 +782,6 @@ int BandedPairWiseSW::scalarBandedSWA(int qlen, const uint8_t *query,
     if (_gscore) *_gscore = gscore;
     if (_max_off) *_max_off = max_off;
     
-#if MAXI
-    fprintf(stderr, "%d (%d %d) %d %d %d\n", max, max_i+1, max_j+1, gscore, max_off, max_ie+1);
-#endif
-
     // return sw_cells;
     return max;
 }
@@ -1122,17 +1115,6 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
         }
     }
 
-#if MAXI
-    printf("AVX2 Vecor code: Writing output..\n");
-    for (int l=0; l<numPairs; l++)
-    {
-        fprintf(stderr, "%d (%d %d) %d %d %d\n",
-                pairArray[l].score, pairArray[l].tle, pairArray[l].qle,
-                pairArray[l].gscore, pairArray[l].max_off, pairArray[l].gtle);
-    }
-    printf("Vector code: Writing output completed!!!\n\n");
-#endif
-    
 }
 
 template <bool CPG>
@@ -1145,9 +1127,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
 {
     numThreads = effective_threads(numThreads);
     int64_t st1, st2, st3, st4, st5;
-#if RDT
-    st1 = ___rdtsc();
-#endif
 
     uint8_t *seq1SoA = NULL;
     seq1SoA = (uint8_t *)_mm_malloc((size_t)MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
@@ -1181,15 +1160,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
         pairArray[ii].h0 = 0;
     }
 
-#if RDT
-    st2 = ___rdtsc();
-#endif
-    
 
-#if RDT
-    st3 = ___rdtsc();
-#endif
-    
     int eb = end_bonus;
 //#pragma omp parallel num_threads(numThreads)
     {
@@ -1382,19 +1353,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
         }
     }
 
-#if RDT
-    st4 = ___rdtsc();
-#endif
-    
 
-#if RDT
-    st5 = ___rdtsc();
-    setupTicks = st2 - st1;
-    sort1Ticks = st3 - st2;
-    swTicks = st4 - st3;
-    sort2Ticks = st5 - st4;
-#endif
-    
     // free mem
     _mm_free(seq1SoA);
     _mm_free(seq2SoA);
@@ -1580,10 +1539,6 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
     int beg = 0, end = ncol;
     int nbeg = beg, nend = end;
     
-#if RDT
-    uint64_t tim = __rdtsc();
-#endif
-    
     for(i = 0; i < nrow; i++)
     {
         __m256i e11 = zero256;
@@ -1617,10 +1572,6 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
         // passed the per-lane effective length bound.
         __m256i qlen_off256, qlen_valid256, cmpim_len256;
         bsw8_row_lanes256(qlenw, mlenw, i, w, qlen_off256, qlen_valid256, cmpim_len256);
-
-#if RDT
-        uint64_t tim1 = __rdtsc();
-#endif
 
         // Banding (diagonal-offset frame). head256/tail256 arrive here in row-i's
         // offset frame: the -1 shift at the end of the previous iteration converts
@@ -1675,10 +1626,6 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
             _mm256_store_si256((__m256i *)(H_h + l * SIMD_WIDTH8), h256);
         }
 
-#if RDT
-        prof[DP3][0] += __rdtsc() - tim1;
-#endif
-
         // cmpim: lane exits if row i+1 passed its effective length (precomputed
         // wide into cmpim_len256) OR the band collapsed (tail<=head, offset frame).
         __m256i cmpim = cmpim_len256;
@@ -1690,10 +1637,6 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
 
         exit0 = _mm256_andnot_si256(cmpim, exit0);
         const __m256i qsent256 = bsw8_qsent256(qlen_off256, qlen_valid256, tail256, exit0);
-
-#if RDT
-        tim1 = __rdtsc();
-#endif
 
         // PR 17: pre-pass — build score vector sbt[j] for all band columns
         // once. Independent per-j, so vectorized loads/stores run at peak
@@ -2029,11 +1972,6 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
             exit0 = _mm256_load_si256((__m256i *) exit_a);
         }
 
-#if RDT
-        prof[DP1][0] += __rdtsc() - tim1;
-        tim1 = __rdtsc();
-#endif
-
         /* Narrowing of the band */
         /* From beg */
         int l;
@@ -2133,14 +2071,7 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
                "bsw8_envelope_ok() and must route to the 16-bit kernel");
 #endif
 
-#if RDT
-        prof[DP2][0] += __rdtsc() - tim1;
-#endif
     }
-
-#if RDT
-    prof[DP][0] += __rdtsc() - tim;
-#endif
 
     // Scores come from the per-lane wide best_abs/gbest_abs side channels, which
     // carry the byte state widened per row (the byte IS the absolute score under
@@ -2206,18 +2137,6 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
         else      smithWatermanBatchWrapper16<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
     }
 
-#if MAXI
-    printf("AVX2 Vecor code: Writing output..\n");
-    for (int l=0; l<numPairs; l++)
-    {
-        fprintf(stderr, "%d (%d %d) %d %d %d\n",
-                pairArray[l].score, pairArray[l].x, pairArray[l].y,
-                pairArray[l].gscore, pairArray[l].max_off, pairArray[l].max_ie);
-
-    }
-    printf("Vector code: Writing output completed!!!\n\n");
-#endif
-    
 }
 
 template <bool CPG>
@@ -2230,9 +2149,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 {
     numThreads = effective_threads(numThreads);
     int64_t st1, st2, st3, st4, st5;
-#if RDT
-    st1 = ___rdtsc();
-#endif
 
     uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
     uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
@@ -2258,14 +2174,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
         pairArray[ii].h0 = 0;
     }
 
-#if RDT 
-    st2 = ___rdtsc();
-#endif
-    
-
-#if RDT 
-    st3 = ___rdtsc();
-#endif
 
     int eb = end_bonus;
 //#pragma omp parallel num_threads(numThreads)
@@ -2409,18 +2317,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
         }
     }
 
-#if RDT
-    st4 = ___rdtsc();
-#endif
-    
-
-#if RDT
-    st5 = ___rdtsc();
-    setupTicks += st2 - st1;
-    sort1Ticks += st3 - st2;
-    swTicks += st4 - st3;
-    sort2Ticks += st5 - st4;
-#endif
 
     // free mem
     bwa_sparse_free(seq1SoA);
@@ -2531,10 +2427,6 @@ void BandedPairWiseSW::smithWaterman256_16(uint16_t seq1SoA[],
     int beg = 0, end = ncol;
     int nbeg = beg, nend = end;
 
-#if RDT
-    uint64_t tim = __rdtsc();
-#endif
-    
     for(i = 0; i < nrow; i++)
     {       
         __m256i e11 = zero256;
@@ -2557,10 +2449,6 @@ void BandedPairWiseSW::smithWaterman256_16(uint16_t seq1SoA[],
 
         __m256i i1_256 = _mm256_set1_epi16(i+1);
         __m256i y1_256 = zero256;
-        
-#if RDT 
-        uint64_t tim1 = __rdtsc();
-#endif
         
         __m256i i256, cache256;
         __m256i phead256 = head256, ptail256 = tail256;
@@ -2613,10 +2501,6 @@ void BandedPairWiseSW::smithWaterman256_16(uint16_t seq1SoA[],
             _mm256_store_si256((__m256i *)(H_h + l * SIMD_WIDTH16), h256);
         }
 
-#if RDT
-        prof[DP3][0] += __rdtsc() - tim1;
-#endif
-
         // beg = nbeg; end = nend;
         __m256i cmp256_1 = _mm256_cmpgt_epi16(i1_256, tlen256);
         
@@ -2630,10 +2514,6 @@ void BandedPairWiseSW::smithWaterman256_16(uint16_t seq1SoA[],
 
         exit0 = _mm256_andnot_si256(cmpim, exit0);
 
-        
-#if RDT
-        tim1 = __rdtsc();
-#endif
         
         // PR 17: AVX2 16-bit score pre-pass (fission). gen_mat branch is
         // loop-invariant: symmetric keeps the cheap SYM prepass.
@@ -2792,11 +2672,6 @@ void BandedPairWiseSW::smithWaterman256_16(uint16_t seq1SoA[],
         // Z-score
         ZSCORE16(i1_256, y1_256);       
 
-#if RDT
-        prof[DP1][0] += __rdtsc() - tim1;
-        tim1 = __rdtsc();
-#endif
-        
         /* Narrowing of the band */
         /* From beg */
         int l;
@@ -2884,14 +2759,7 @@ void BandedPairWiseSW::smithWaterman256_16(uint16_t seq1SoA[],
         tail256 = _mm256_min_epi16(index256, qlen256);
         // _mm256_store_si256((__m256i *) tail, tail256);       
 
-#if RDT
-        prof[DP2][0] += __rdtsc() - tim1;
-#endif
     }
-    
-#if RDT
-    prof[DP][0] += __rdtsc() - tim;
-#endif
     
     int16_t score[SIMD_WIDTH16]  __attribute((aligned(64)));
     _mm256_store_si256((__m256i *) score, maxScore256);
@@ -3235,18 +3103,6 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
             smithWatermanBatchWrapper8(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
     }
 
-#if MAXI
-    printf("AVX512/8 Vecor code: Writing output..\n");
-    for (int l=0; l<numPairs; l++)
-    {
-        fprintf(stderr, "%d (%d %d) %d %d %d\n",
-                pairArray[l].score, pairArray[l].tle, pairArray[l].qle,
-                pairArray[l].gscore, pairArray[l].max_off, pairArray[l].gtle);
-
-    }
-    printf("Vector code: Writing output completed!!!\n\n");
-#endif
-
 }
 
 template <bool SIGNED8, bool CPG>
@@ -3259,9 +3115,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Impl(SeqPair *pairArray,
 {
     numThreads = effective_threads(numThreads);
     int64_t st1, st2, st3, st4, st5;
-#if RDT
-    st1 = ___rdtsc();
-#endif
     uint8_t *seq1SoA = (uint8_t *)_mm_malloc((size_t)MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
     uint8_t *seq2SoA = (uint8_t *)_mm_malloc((size_t)MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
@@ -3293,15 +3146,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Impl(SeqPair *pairArray,
         pairArray[ii].h0 = 0;
     }
 
-#if RDT
-    st2 = ___rdtsc();
-#endif
     
-    
-#if RDT
-    st3 = ___rdtsc();
-#endif
-
     int eb = end_bonus;
 //#pragma omp parallel num_threads(numThreads)
     {
@@ -3482,19 +3327,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Impl(SeqPair *pairArray,
         }
     }
 
-#if RDT 
-    st4 = ___rdtsc();
-#endif
-    
 
-#if RDT 
-    st5 = ___rdtsc();
-    setupTicks = st2 - st1;
-    sort1Ticks = st3 - st2;
-    swTicks = st4 - st3;
-    sort2Ticks = st5 - st4;
-#endif
-    
     // free mem
     _mm_free(seq1SoA);
     _mm_free(seq2SoA);
@@ -3836,10 +3669,6 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
     int beg = 0, end = ncol;
     int nbeg = beg, nend = end;
 
-#if RDT
-    uint64_t tim = __rdtsc();
-#endif
-
     for(i = 0; i < nrow; i++)
     {
         __m512i e11 = hzero512;
@@ -3887,10 +3716,6 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
         // qlen_valid as a mask register (high-bit set => in-band query end).
         __mmask64 qlen_valid_k = _mm512_movepi8_mask(
                                     _mm512_load_si512((__m512i *) qlen_valid_a));
-
-#if RDT
-        uint64_t tim1 = __rdtsc();
-#endif
 
         // Banding (diagonal-offset frame). head512/tail512 arrive here in row-i's
         // offset frame: the -1 shift at the end of the previous iteration converts
@@ -3946,10 +3771,6 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
             }
         }
 
-#if RDT
-        prof[DP3][0] += __rdtsc() - tim1;
-#endif
-
         // cmpim: lane exits if row i+1 passed its effective length (precomputed
         // wide into cmpim_a) OR the band collapsed (tail<=head, offset frame).
         __mmask64 cmpim = _mm512_movepi8_mask(_mm512_load_si512((__m512i *) cmpim_a));
@@ -3960,10 +3781,6 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
         cmpim = cmpim |  cmpht;
 
         exit0 = _mm512_mask_blend_epi8(cmpim, exit0, zero512);
-
-#if RDT
-        tim1 = __rdtsc();
-#endif
 
         // PR 17+16: AVX-512 8-bit score pre-pass via LUT. gen_mat branch is
         // loop-invariant: symmetric keeps the cheap XOR LUT, formed in the cell loops (sbt_inl).
@@ -4196,11 +4013,6 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
             }
         }
 
-#if RDT
-        prof[DP1][0] += __rdtsc() - tim1;
-        tim1 = __rdtsc();
-#endif
-
         /* Narrowing of the band (lean). With v[l] = F[l] | H_h[l] and, per lane, first = offset
          * (l - i) of the first nonzero v[l] in [beg, end) ("none" = end - i) and last = offset of
          * the last nonzero v[l] in [beg, end] ("none" = beg - 1 - i), the four former scans are:
@@ -4253,15 +4065,8 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
                "bsw8_envelope_ok() and must route to the 16-bit kernel");
 #endif
 
-#if RDT
-        prof[DP2][0] += __rdtsc() - tim1;
-#endif
     }
     
-#if RDT
-    prof[DP][0] += __rdtsc() - tim;
-#endif
-
     // Scores come from the final byte state and the narrow side channels (the byte IS the
     // absolute score under the routing envelope -- see the precondition above -- except that the
     // score keeps a negative h0 until the lane's byte max advances; see h0_raw). Positions are
@@ -4342,18 +4147,6 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
         else      smithWatermanBatchWrapper16<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
     }
 
-#if MAXI
-    printf("AVX512 Vecor code: Writing output..\n");
-    for (int l=0; l<numPairs; l++)
-    {
-        fprintf(stderr, "%d (%d %d) %d %d %d\n",
-                pairArray[l].score, pairArray[l].tle, pairArray[l].qle,
-                pairArray[l].gscore, pairArray[l].max_off, pairArray[l].gtle);
-
-    }
-    printf("Vector code: Writing output completed!!!\n\n");
-#endif
-
 }
 
 template <bool CPG>
@@ -4366,9 +4159,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 {
     numThreads = effective_threads(numThreads);
     int64_t st1, st2, st3, st4, st5;
-#if RDT
-    st1 = ___rdtsc();
-#endif
 
     uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
     uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
@@ -4394,15 +4184,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
         pairArray[ii].h0 = 0;
     }
 
-#if RDT
-    st2 = ___rdtsc();
-#endif
     
-    
-#if RDT
-    st3 = ___rdtsc();
-#endif
-
     int eb = end_bonus;
 //#pragma omp parallel num_threads(numThreads)
     {
@@ -4555,18 +4337,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
         }
     }
 
-#if RDT 
-    st4 = ___rdtsc();
-#endif
-    
-
-#if RDT
-    st5 = ___rdtsc();
-    setupTicks += st2 - st1;
-    sort1Ticks += st3 - st2;
-    swTicks += st4 - st3;
-    sort2Ticks += st5 - st4;
-#endif
 
     // free mem
     bwa_sparse_free(seq1SoA);
@@ -4691,10 +4461,6 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
     int beg = 0, end = ncol;
     int nbeg = beg, nend = end;
 
-#if RDT
-    uint64_t tim = __rdtsc();
-#endif
-
     for(i = 0; i < nrow; i++)
     {
         __m512i e11 = zero512;
@@ -4717,10 +4483,6 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
         
         __m512i i1_512 = _mm512_set1_epi16(i+1);
         __m512i y1_512 = zero512;
-        
-#if RDT 
-        uint64_t tim1 = __rdtsc();
-#endif
         
         /* Banding */
         __m512i i512, cache512, max512;
@@ -4768,10 +4530,6 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
             _mm512_store_si512((__m512i *)(H_h + l * SIMD_WIDTH16), h512);
         }
 
-#if RDT
-        prof[DP3][0] += __rdtsc() - tim1;
-#endif
-
         // beg = nbeg; end = nend;
         __mmask32 cmp512_1 = _mm512_cmpgt_epi16_mask(i1_512, tlen512);
 
@@ -4784,10 +4542,6 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
         cmpim = cmpim |  cmpht;
 
         exit0 = _mm512_mask_blend_epi16(cmpim, exit0, zero512);
-        
-#if RDT
-        tim1 = __rdtsc();
-#endif
         
         // PR 17: AVX-512 16-bit score pre-pass (fission). gen_mat branch is
         // loop-invariant: the symmetric path uses the 2-op permutexvar LUT
@@ -4948,10 +4702,6 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
         /* Z-score condition for exit */
         ZSCORE16(i1_512, y1_512);       
 
-#if RDT
-        prof[DP1][0] += __rdtsc() - tim1;
-#endif
-        
         /* Narrowing of the band */
         /* Part 1: From beg */
         cval = dmask;
@@ -4979,9 +4729,6 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
         }
         nend = l + 2 < ncol? l + 2: ncol;
 
-#if RDT
-        tim1 = __rdtsc();
-#endif
         /* Setting of head and tail for each pair */
         /* The next row's range used to be assigned here, before the per-lane head/tail scans
          * below, so a lane's tail scan started at the GROUP's next end and could pick up its
@@ -5037,14 +4784,7 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
         index512 = _mm512_add_epi16(index512, two512);
         tail512 = _mm512_min_epi16(index512, qlen512);
 
-#if RDT
-        prof[DP2][0] += __rdtsc() - tim1;
-#endif
     }
-    
-#if RDT
-    prof[DP][0] += __rdtsc() - tim;
-#endif
     
     int16_t score[SIMD_WIDTH16]  __attribute((aligned(64)));
     _mm512_store_si512((__m512i *) score, maxScore512);
@@ -5421,16 +5161,6 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
                                     numThreads, w);
     }
 
-#if MAXI
-    for (int l=0; l<numPairs; l++)
-    {
-        fprintf(stderr, "%d (%d %d) %d %d %d\n",
-                pairArray[l].score, pairArray[l].x, pairArray[l].y,
-                pairArray[l].gscore, pairArray[l].max_off, pairArray[l].max_ie);
-
-    }
-#endif
-
 }
 
 template <bool CPG>
@@ -5442,10 +5172,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                                                    int32_t w)
 {
     numThreads = effective_threads(numThreads);
-#if RDT
-    int64_t st1, st2, st3, st4, st5;
-    st1 = ___rdtsc();
-#endif
 
     uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
     uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
@@ -5471,15 +5197,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
         pairArray[ii].h0 = 0;
     }
 
-#if RDT
-    st2 = ___rdtsc();
-#endif
-    
 
-#if RDT
-    st3 = ___rdtsc();
-#endif
-    
     int eb = end_bonus;
 // #pragma omp parallel num_threads(numThreads)
     {
@@ -5667,18 +5385,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
         }
     }
 
-#if RDT 
-    st4 = ___rdtsc();
-#endif
-    
-
-#if RDT
-    st5 = ___rdtsc();
-    setupTicks += st2 - st1;
-    sort1Ticks += st3 - st2;
-    swTicks += st4 - st3;
-    sort2Ticks += st5 - st4;
-#endif
 
     // free mem
     bwa_sparse_free(seq1SoA);
@@ -5800,10 +5506,6 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
     int beg = 0, end = ncol;
     int nbeg = beg, nend = end;
 
-#if RDT
-    uint64_t tim = __rdtsc();
-#endif
-    
     for(i = 0; i < nrow; i++)
     {       
         __m128i e11 = zero128;
@@ -5825,10 +5527,6 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
         
         __m128i i1_128 = _mm_set1_epi16(i+1);
         __m128i y1_128 = zero128;
-        
-#if RDT 
-        uint64_t tim1 = __rdtsc();
-#endif
         
         __m128i i128, cache128;
         __m128i phead128 = head128, ptail128 = tail128;
@@ -5889,10 +5587,6 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
             _mm_store_si128((__m128i *)(H_h + l * SIMD_WIDTH16), h128);
         }
 
-#if RDT
-        prof[DP3][0] += __rdtsc() - tim1;
-#endif
-
         __m128i cmpim = _mm_cmpgt_epi16(i1_128, mlen128);
         __m128i cmpht = _mm_cmpeq_epi16(tail128, head128);
         cmpim = _mm_or_si128(cmpim, cmpht);
@@ -5902,10 +5596,6 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
 
         exit0 = _mm_blendv_epi16(exit0, zero128, cmpim);
 
-#if RDT
-        tim1 = __rdtsc();
-#endif
-        
         // PR 17: 16-bit pre-pass. Same shape as the 8-bit path. The gen_mat
         // branch is loop-invariant across the whole kernel call (once per row,
         // perfectly predicted), so the symmetric default keeps its fast prepass.
@@ -6082,11 +5772,6 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
         // Z-score
         ZSCORE16(i1_128, y1_128);       
 
-#if RDT
-        prof[DP1][0] += __rdtsc() - tim1;
-        tim1 = __rdtsc();
-#endif
-        
         /* Narrowing of the band */
         /* From beg */
         int l;
@@ -6200,14 +5885,7 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
         index128 = _mm_add_epi16(index128, two128);
         tail128 = _mm_min_epi16(index128, qlen128);
 
-#if RDT
-        prof[DP2][0] += __rdtsc() - tim1;
-#endif
     }
-    
-#if RDT
-    prof[DP][0] += __rdtsc() - tim;
-#endif
     
     int16_t score[SIMD_WIDTH16]  __attribute((aligned(64)));
     _mm_store_si128((__m128i *) score, maxScore128);
@@ -6810,18 +6488,6 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
         }
     }
 
-#if MAXI
-    printf("Vecor code: Writing output..\n");
-    for (int l=0; l<numPairs; l++)
-    {
-        fprintf(stderr, "%d (%d %d) %d %d %d\n",
-                pairArray[l].score, pairArray[l].x, pairArray[l].y,
-                pairArray[l].gscore, pairArray[l].max_off, pairArray[l].max_ie);
-
-    }
-    printf("Vector code: Writing output completed!!!\n\n");
-#endif
-    
 }
 
 template <bool CPG>
@@ -6833,10 +6499,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                                                   int32_t w)
 {
     numThreads = effective_threads(numThreads);
-#if RDT
-    int64_t st1, st2, st3, st4, st5;
-    st1 = ___rdtsc();
-#endif
     uint8_t *seq1SoA = (uint8_t *)_mm_malloc((size_t)MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
     uint8_t *seq2SoA = (uint8_t *)_mm_malloc((size_t)MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
 
@@ -6869,14 +6531,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
         pairArray[ii].h0 = 0;
     }
 
-#if RDT
-    st2 = ___rdtsc();
-#endif
-    
-
-#if RDT
-    st3 = ___rdtsc();
-#endif
 
     int eb = end_bonus;
 // #pragma omp parallel num_threads(numThreads)
@@ -7119,19 +6773,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 smithWaterman128_8<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
         }
     }
-#if RDT
-     st4 = ___rdtsc();
-#endif
      
 
-#if RDT
-    st5 = ___rdtsc();
-    setupTicks = st2 - st1;
-    sort1Ticks = st3 - st2;
-    swTicks = st4 - st3;
-    sort2Ticks = st5 - st4;
-#endif
-    
     // free mem
     _mm_free(seq1SoA);
     _mm_free(seq2SoA);
@@ -7402,10 +7045,6 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
     int beg = 0, end = ncol;
     int nbeg = beg, nend = end;
 
-#if RDT
-    uint64_t tim = __rdtsc();
-#endif
-    
     for(i = 0; i < nrow; i++)
     {       
         __m128i e11 = zero128;
@@ -7451,10 +7090,6 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         }
         __m128i qlen_off128   = _mm_load_si128((__m128i *) qlen_off_a);
         __m128i qlen_valid128 = _mm_load_si128((__m128i *) qlen_valid_a);
-
-#if RDT
-        uint64_t tim1 = __rdtsc();
-#endif
 
         // Banding (diagonal-offset frame). head128/tail128 arrive here in row-i's
         // offset frame: the -1 shift at the end of the previous iteration converts
@@ -7543,10 +7178,6 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         }
 #endif
 
-#if RDT
-        prof[DP3][0] += __rdtsc() - tim1;
-#endif
-
         // cmpim: lane exits if row i+1 passed its effective length (precomputed
         // wide into cmpim_a) OR the band collapsed (tail<=head, offset frame).
         __m128i cmpim = _mm_load_si128((__m128i *) cmpim_a);
@@ -7574,10 +7205,6 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
          *   byte-identical, both measured slower than the sentinel alone on Graviton4
          *   (clang 19; set1 per column cost 5% of 8-bit kernel throughput).
          * In this kernel op counts do not predict wall time. */
-
-#if RDT
-        tim1 = __rdtsc();
-#endif
 
         // EXT-1 + EXT-11: FUSED, loop-unswitched DP cell loop. The former PR17
         // score pre-pass (a second full pass over the band that stored sbt[j] to
@@ -8020,11 +7647,6 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         }
 #endif
 
-#if RDT
-        prof[DP1][0] += __rdtsc() - tim1;
-        tim1 = __rdtsc();
-#endif
-        
 #if BSW8_ROW_LEAN
         /* Narrowing of the band (BSW8_ROW_LEAN). With v[l] = F[l] | H_h[l] and, per
          * lane, first = offset (l - i) of the first nonzero v[l] in [beg, end) ("none" = end - i)
@@ -8192,15 +7814,8 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
                "bsw8_envelope_ok() and must route to the 16-bit kernel");
 #endif
 
-#if RDT
-        prof[DP2][0] += __rdtsc() - tim1;
-#endif
     }
    
-#if RDT
-    prof[DP][0] += __rdtsc() - tim;
-#endif
-    
     // Scores come from the per-lane wide best_abs/gbest_abs side channels, which
     // carry the byte state widened per row (the byte IS the absolute score under
     // the routing envelope — see the precondition above — except that best_abs
