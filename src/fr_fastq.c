@@ -12,7 +12,17 @@
  * FASTQ (e.g. a bare "\r" line inside a multi-line sequence OR quality
  * field -- both fields strip CRLF per-line via the same line_content_len
  * path) are out of scope; the
- * --legacy-reader path retains exact kseq behavior for anyone who needs it.
+ * --legacy-reader path retains exact kseq behavior for anyone who needs it,
+ * apart from the one deliberate exception below, which both paths share.
+ *
+ * That one deliberate difference from kseq (see kseq_reads.h, which
+ * --legacy-reader reads through): once the stream has produced a record with a
+ * '+' line, an '@' record that reaches end of input before its own '+' line
+ * was cut off inside its header or sequence, so it is malformed (-2), where
+ * kseq returns it as a record with no quality (or, for a lone '@' as the
+ * input's last byte, returns -1 rather than a record). A stream with no '+' line
+ * before such a record ('@'-headed FASTA, or a FASTQ whose first record is
+ * cut) is read as kseq reads it.
  */
 #include "fr_fastq.h"
 
@@ -33,6 +43,7 @@ struct fr_fastq {
     size_t cap, beg, end;          /* capacity, parse cursor, valid byte count */
     int    eof;                    /* fast_reader_read returned 0 */
     int    err;                    /* fast_reader_read returned -1 (decode error) */
+    int    seen_fastq;             /* a record with a '+' line has been returned */
     /* scratch for assembling multi-line seq/qual (allocation persists across
      * records; the used length is recomputed per record). */
     unsigned char *seq_scr;  size_t seq_scr_cap;
@@ -158,7 +169,8 @@ static inline size_t find_space(const unsigned char *b, size_t from, size_t end)
 /* Attempt to parse one record entirely out of the resident buffer.
  *   1           -> *rec filled, *new_beg = byte after the record
  *   0           -> clean EOF
- *   -2          -> malformed (matches kseq_read's -2)
+ *   -2          -> malformed (kseq_read's -2, or, after a record with a '+'
+ *                  line, an '@' record cut before its own '+' line)
  *   FR_UNDERRUN -> the record is not fully buffered yet (caller refills) */
 static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
 {
@@ -173,8 +185,12 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
     const int is_fastq_marker = (b[p->beg] == '@');
     size_t i = p->beg + 1;        /* first byte after the header char */
     /* A header char as the last byte of the input is no record: kseq's name
-     * read finds no byte at all and returns EOF. */
-    if (i >= end) return p->eof ? 0 : FR_UNDERRUN;
+     * read finds no byte at all and returns EOF. After a FASTQ record, a lone
+     * '@' there is an '@' record cut inside its header. */
+    if (i >= end) {
+        if (!p->eof) return FR_UNDERRUN;
+        return (is_fastq_marker && p->seen_fastq) ? -2 : 0;
+    }
 
     /* name: up to the first whitespace (kseq KS_SEP_SPACE). */
     size_t name_s = i;
@@ -232,7 +248,9 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
     rec->seq_l = seq_len;
 
     if (term != '+') {            /* FASTA (or EOF): no quality */
-        (void)is_fastq_marker;
+        /* An '@' record that reaches end of input before its '+' line, after a
+         * FASTQ record, was cut inside its header or sequence. */
+        if (term == 0 && is_fastq_marker && p->seen_fastq) return -2;
         rec->qual = NULL; rec->qual_l = 0;
         *new_beg = k;             /* leave the next header unconsumed */
         return 1;
@@ -273,6 +291,7 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
     else                 { rec->qual = (const char *)p->qual_scr; }
     rec->qual_l = qual_len;
     *new_beg = m;
+    p->seen_fastq = 1;
     return 1;
 }
 

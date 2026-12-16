@@ -57,6 +57,7 @@ int bwa_hdr_primary_only = 0;
 
 #include "kseq.h"
 KSEQ_DECLARE(gzFile)
+#include "kseq_reads.h"
 
 static inline void trim_readno(kstring_t *s)
 {
@@ -196,6 +197,10 @@ bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
     return seqs;
 }
 
+/* kseq_read for mem's reads (--legacy-reader): kseq_read plus the cut-record
+ * rule the default reader shares (see kseq_reads.h). */
+KSEQ_READS_INIT(static)
+
 bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
                         read_arena_t **arena_out)
 {
@@ -209,14 +214,15 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
     const int arena_created_here = (*arena_out == NULL);
     read_arena_t *arena = arena_created_here ? read_arena_create() : *arena_out;
     int r1;
-    // kseq_read returns -1 at EOF but < -1 (e.g. -2) for a truncated record or a
-    // seq/qual length mismatch. Fail loudly on that, matching the default reader
+    // kseq_read_reads returns -1 at EOF but < -1 (e.g. -2) for a truncated record,
+    // a seq/qual length mismatch, or an '@' record cut before its '+' line. Fail
+    // loudly on that, matching the default reader
     // (bseq_read_fast, fixed in the same change), or --legacy-reader silently
     // truncates a corrupt input and exits 0.
-    while ((r1 = kseq_read(ks)) >= 0)
+    while ((r1 = kseq_read_reads(ks)) >= 0)
     {
         if (ks2) {
-            int r2 = kseq_read(ks2);
+            int r2 = kseq_read_reads(ks2);
             if (r2 < -1)
                 err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
             if (r2 < 0) { // -1 EOF: the 2nd file has fewer reads
@@ -260,7 +266,7 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
         err_fatal(__func__, "malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
     if (size == 0) { // test if the 2nd file is finished
         if (ks2) {
-            int r2 = kseq_read(ks2);
+            int r2 = kseq_read_reads(ks2);
             if (r2 < -1)
                 err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
             if (r2 >= 0)

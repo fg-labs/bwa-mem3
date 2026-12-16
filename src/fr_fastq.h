@@ -9,7 +9,9 @@
  *   - record starts at '>' (FASTA) or '@' (FASTQ); leading junk before the
  *     first header is skipped, as are blank lines between records;
  *   - a '>' or '@' that is the last byte of the input starts no record; with
- *     any byte after it, even '\n', it starts a record, empty name included;
+ *     any byte after it, even '\n', it starts a record, empty name included
+ *     (after a record with a '+' line, an '@' there is a cut record instead:
+ *     see fr_fastq_next's -2);
  *   - name = bytes up to the first whitespace; comment = the rest of that line
  *     (empty if the name ran to end-of-line), with a single trailing '\r'
  *     dropped when the line has more than one byte;
@@ -58,7 +60,10 @@ void fr_fastq_destroy(fr_fastq_t *p);
  *   returns 0  -> clean end of input
  *   returns -2 -> either a malformed record (matches kseq_read's -2: a '+' line
  *                 with no quality, or a quality string whose length never reaches
- *                 the sequence length) OR an upstream decode/read failure from the
+ *                 the sequence length; and, once a record with a '+' line has
+ *                 been returned, an '@' record that reaches end of input before
+ *                 its own '+' line, which --legacy-reader rejects too) OR an
+ *                 upstream decode/read failure from the
  *                 underlying fast_reader. The caller cannot distinguish the two and
  *                 stops the batch in both cases, as the kseq path did via
  *                 `kseq_read(...) >= 0`. */

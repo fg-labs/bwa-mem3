@@ -18,12 +18,14 @@
 //   - outside a record, the reader skips to the next '>' or '@'; text before
 //     the first header and blank lines are skipped;
 //   - a '>' or '@' that is the last byte of the input starts no record; with
-//     any byte after it, even '\n', it starts a record, empty name included;
+//     any byte after it, even '\n', it starts a record, empty name included
+//     (after a record with a '+' line, an '@' there is a cut record instead,
+//     as below);
 //   - the name runs to the first whitespace; the comment is the rest of that
 //     line, absent when empty, with a trailing '\r' removed only when the line
 //     is longer than it (kseq's rule), so a comment that is just '\r' is "\r";
 //   - a record that ends after its sequence (EOF, or the next header, before a
-//     '+' line) has no quality, as a FASTA record;
+//     '+' line) has no quality, as a FASTA record, except as below;
 //   - the sequence is every line up to the next header or '+', newlines (and
 //     CRLF) removed, bases kept as given (case, IUPAC);
 //   - FASTQ quality lines are read until they reach the sequence length, so a
@@ -34,7 +36,11 @@
 //     number of records; paired files are read in lockstep, interleaved (end 1,
 //     end 2, ...), and stop at the shorter file, with a warning on stderr;
 //   - a quality string of the wrong length, in either file of a pair, is a
-//     fatal error, and so is a gzip or BGZF stream cut at a member or block
+//     fatal error, and so, once the file has given a record with a '+' line,
+//     is an '@' record that reaches end of input before its own '+' line (a
+//     FASTQ cut inside a header or sequence line; kseq itself returns it as a
+//     record with no quality, so --legacy-reader applies this rule on top of
+//     kseq_read); and so is a gzip or BGZF stream cut at a member or block
 //     boundary: the default reader fails as it reads, the legacy one when
 //     `mem` closes the input (err_gzclose), since zlib's gzread reports the
 //     cut as end of file.
@@ -351,24 +357,40 @@ TEST_CASE("mem_io reader: FASTA and multi-line records and CRLF and blank lines"
                          {{rec("a", NULL, "AC", "II", 0), rec("b", NULL, "GT", "JJ", 1)}});
     }
     SUBCASE("a record that ends after its sequence has no quality") {
-        check_all_codecs("@a\nAC\n+\nII\n@b\nACGT\n@c\n", kWholeFile,
+        check_all_codecs("@a\nAC\n+\nII\n@b\nACGT\n>c\n", kWholeFile,
                          {{rec("a", NULL, "AC", "II", 0), rec("b", NULL, "ACGT", NULL, 1),
                            rec("c", NULL, "", NULL, 2)}});
     }
     SUBCASE("a record-start byte as the last byte of the input is no record") {
         // kseq finds no name after it and stops; with any byte after it, even
-        // just a newline, the record is read, empty name included.
+        // just a newline, the record is read, empty name included. (A lone '@'
+        // after a FASTQ record is a cut record instead: see the fatal cases.)
         const char *const tails[] = {"@", ">"};
         for (const char *t : tails) {
             CAPTURE(std::string(t));
-            check_all_codecs(std::string("@a\nAC\n+\nII\n") + t, kWholeFile,
-                             {{rec("a", NULL, "AC", "II", 0)}});
             check_all_codecs(std::string(">a\nAC\n") + t, kWholeFile,
                              {{rec("a", NULL, "AC", NULL, 0)}});
             check_all_codecs(std::string(">a\nAC\n") + t + "\n", kWholeFile,
                              {{rec("a", NULL, "AC", NULL, 0), rec("", NULL, "", NULL, 1)}});
             check_all_codecs(t, kWholeFile, {});
         }
+        check_all_codecs("@a\nAC\n+\nII\n>", kWholeFile, {{rec("a", NULL, "AC", "II", 0)}});
+    }
+    SUBCASE("'@' records with no '+' line before them are read as FASTA") {
+        // FASTA content under FASTQ headers, with and without a final newline,
+        // multi-line, and ending in a lone '@'.
+        check_all_codecs("@s1 d\nACGT\nAC\n@s2\nGG", kWholeFile,
+                         {{rec("s1", "d", "ACGTAC", NULL, 0), rec("s2", NULL, "GG", NULL, 1)}});
+        check_all_codecs("@s1\nACGT\n@s2\nGG\n@", kWholeFile,
+                         {{rec("s1", NULL, "ACGT", NULL, 0), rec("s2", NULL, "GG", NULL, 1)}});
+        // A FASTQ whose only record is cut cannot be told from that, so it is
+        // read the same way.
+        check_all_codecs("@a x\nACGT", kWholeFile, {{rec("a", "x", "ACGT", NULL, 0)}});
+        // After a FASTQ record, an '@' record with no '+' line that the next
+        // header ends, not the end of input, is not cut.
+        check_all_codecs("@a\nAC\n+\nII\n@b\nAC\n@c\nGT\n+\nJJ\n", kWholeFile,
+                         {{rec("a", NULL, "AC", "II", 0), rec("b", NULL, "AC", NULL, 1),
+                           rec("c", NULL, "GT", "JJ", 2)}});
     }
     SUBCASE("a long record") {
         std::string seq, qual;
@@ -414,6 +436,41 @@ TEST_CASE("mem_io reader: batches end at the chunk size on an even record count"
     }
     check_readers(dir.file("in.fq"), 20, b20);
 }
+
+namespace {
+
+// Runs a reader over a file, or a pair of files, in a forked child (stderr
+// silenced, no core file) and closes the input as `mem` does, and returns the
+// child's wait status: a reader that rejects the input, or an input whose
+// close reports an error (err_gzclose, for the legacy reader), exits with
+// EXIT_FAILURE.
+int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = "") {
+    return bwa_tests::run_in_child([&] {
+        int n = 0;
+        int64_t size = 0;
+        read_arena_t *arena = NULL;
+        if (legacy) {
+            gzFile g1 = gzopen(f1.c_str(), "r"), g2 = f2.empty() ? NULL : gzopen(f2.c_str(), "r");
+            if (g1 == NULL || (!f2.empty() && g2 == NULL)) _exit(4);
+            kseq_t *k1 = kseq_init(g1), *k2 = g2 ? kseq_init(g2) : NULL;
+            while (bseq_read_orig(1 << 20, &n, k1, k2, &size, &arena) != NULL && n > 0) arena = NULL;
+            kseq_destroy(k1);
+            err_gzclose(g1);
+            if (k2) {
+                kseq_destroy(k2);
+                err_gzclose(g2);
+            }
+        } else {
+            fast_reader_t *r1 = fast_reader_dopen(open(f1.c_str(), O_RDONLY), NULL);
+            fast_reader_t *r2 = f2.empty() ? NULL : fast_reader_dopen(open(f2.c_str(), O_RDONLY), NULL);
+            if (r1 == NULL || (!f2.empty() && r2 == NULL)) _exit(4);
+            void *k1 = fast_kseq_init(r1), *k2 = r2 ? fast_kseq_init(r2) : NULL;
+            while (bseq_read_fast(1 << 20, &n, k1, k2, &size, &arena, 1) != NULL && n > 0) arena = NULL;
+        }
+    });
+}
+
+}  // namespace
 
 TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
           * doctest::test_suite("unit/mem_io")) {
@@ -468,13 +525,16 @@ TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
         }
     }
 
-    // A file of the pair that ends in a lone '@' or '>' (its last byte) has
-    // no extra record, so the files stay the same length: both readers give
-    // every pair and print nothing on stderr (no "fewer sequences" warning).
-    // The check is on the whole of stderr, not warning_lines, which also
-    // returns 0 for empty text.
+    // A file of the pair that ends in a lone '>' (its last byte) has no extra
+    // record, so the files stay the same length: both readers give every pair
+    // and print nothing on stderr (no "fewer sequences" warning). The check is
+    // on the whole of stderr, not warning_lines, which also returns 0 for
+    // empty text. A lone '@' there follows FASTQ records, so it is a record
+    // cut before its '+' line: both readers fail, in either file of the pair
+    // and in an interleaved file.
     const char *const tails[] = {"@", ">"};
     for (const char *t : tails) {
+        const bool cut = t[0] == '@';
         dir.write("r1_tail.fq", "@p1/1 x\nAAAA\n+\nIIII\n@p2/1\nCCCC\n+\nJJJJ\n@p3/1\nGG\n+\nKK\n" + std::string(t));
         dir.write("r2_tail.fq", "@p1/2 y\nTTTT\n+\n5555\n@p2/2\nGGGG\n+\n6666\n@p3/2\nTT\n+\n77\n" + std::string(t));
         const char *const files[][2] = {{"r1.fq", "r2_tail.fq"}, {"r1_tail.fq", "r2.fq"}};
@@ -482,6 +542,15 @@ TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
             CAPTURE(std::string(t));
             CAPTURE(std::string(f[0]));
             CAPTURE(std::string(f[1]));
+            if (cut) {
+                for (bool leg : {false, true}) {
+                    CAPTURE(leg);
+                    const int st = read_in_child(leg, dir.file(f[0]), dir.file(f[1]));
+                    CHECK(WIFEXITED(st));
+                    CHECK(WEXITSTATUS(st) == EXIT_FAILURE);
+                }
+                continue;
+            }
             {
                 bwa_tests::StderrCapture err;
                 const std::string got = show(read_legacy(dir.file(f[0]), dir.file(f[1]), kWholeFile));
@@ -499,44 +568,18 @@ TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
         dir.write("inter_tail.fq", "@p1/1 x\nAAAA\n+\nIIII\n@p1/2 y\nTTTT\n+\n5555\n"
                                    "@p2/1\nCCCC\n+\nJJJJ\n@p2/2\nGGGG\n+\n6666\n"
                                    "@p3/1\nGG\n+\nKK\n@p3/2\nTT\n+\n77\n" + std::string(t));
-        check_readers(dir.file("inter_tail.fq"), kWholeFile, pairs);
-    }
-}
-
-namespace {
-
-// Runs a reader over a file, or a pair of files, in a forked child (stderr
-// silenced, no core file) and closes the input as `mem` does, and returns the
-// child's wait status: a reader that rejects the input, or an input whose
-// close reports an error (err_gzclose, for the legacy reader), exits with
-// EXIT_FAILURE.
-int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = "") {
-    return bwa_tests::run_in_child([&] {
-        int n = 0;
-        int64_t size = 0;
-        read_arena_t *arena = NULL;
-        if (legacy) {
-            gzFile g1 = gzopen(f1.c_str(), "r"), g2 = f2.empty() ? NULL : gzopen(f2.c_str(), "r");
-            if (g1 == NULL || (!f2.empty() && g2 == NULL)) _exit(4);
-            kseq_t *k1 = kseq_init(g1), *k2 = g2 ? kseq_init(g2) : NULL;
-            while (bseq_read_orig(1 << 20, &n, k1, k2, &size, &arena) != NULL && n > 0) arena = NULL;
-            kseq_destroy(k1);
-            err_gzclose(g1);
-            if (k2) {
-                kseq_destroy(k2);
-                err_gzclose(g2);
+        if (cut) {
+            for (bool leg : {false, true}) {
+                CAPTURE(leg);
+                const int st = read_in_child(leg, dir.file("inter_tail.fq"));
+                CHECK(WIFEXITED(st));
+                CHECK(WEXITSTATUS(st) == EXIT_FAILURE);
             }
         } else {
-            fast_reader_t *r1 = fast_reader_dopen(open(f1.c_str(), O_RDONLY), NULL);
-            fast_reader_t *r2 = f2.empty() ? NULL : fast_reader_dopen(open(f2.c_str(), O_RDONLY), NULL);
-            if (r1 == NULL || (!f2.empty() && r2 == NULL)) _exit(4);
-            void *k1 = fast_kseq_init(r1), *k2 = r2 ? fast_kseq_init(r2) : NULL;
-            while (bseq_read_fast(1 << 20, &n, k1, k2, &size, &arena, 1) != NULL && n > 0) arena = NULL;
+            check_readers(dir.file("inter_tail.fq"), kWholeFile, pairs);
         }
-    });
+    }
 }
-
-}  // namespace
 
 TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF stream is fatal"
           * doctest::test_suite("unit/mem_io")) {
@@ -548,6 +591,18 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
     dir.write("short_qual.fq", "@a\nACGT\n+\nII\n");
     dir.write("no_qual.fq", "@a\nAC\n+\nII\n@b\nACGT\n+");
     dir.write("long_qual.fq", "@a\nAC\n+\nIIII\n");
+    // After a record with a '+' line, input that ends in an '@' record before
+    // its '+' line: inside the sequence line, at its end, after the header
+    // line, inside the header, and at the '@' itself; and the cut inside the
+    // sequence through gzip and BGZF.
+    const std::string cut_seq = "@a\nAC\n+\nII\n@b\nAC";
+    dir.write("cut_seq.fq", cut_seq);
+    dir.write("cut_seq_nl.fq", "@a\nAC\n+\nII\n@b\nAC\n");
+    dir.write("cut_header_line.fq", "@a\nAC\n+\nII\n@b x\n");
+    dir.write("cut_header.fq", "@a\nAC\n+\nII\n@b");
+    dir.write("cut_at.fq", "@a\nAC\n+\nII\n@");
+    dir.write("cut_seq.fq.gz", gzip_bytes({cut_seq}));
+    dir.write("cut_seq.fq.bgz", bgzf_bytes(cut_seq));
     // Streams cut right after a complete member or block, so what does decode
     // is whole records: only the cut itself can fail the read. The gzip file
     // is a member of 400 records and the 10-byte header of a second one; the
@@ -559,8 +614,15 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
     dir.write("cut.fq.gz", gzip_bytes({many}) + gzip_bytes({many}).substr(0, 10));
     dir.write("whole.fq.bgz", bgzf_bytes(many + many, many.size()));
     dir.write("cut.fq.bgz", bgzf_block(many) + bgzf_block(many).substr(0, 18));
-    const char *bad[] = {"short_qual.fq", "no_qual.fq", "long_qual.fq", "cut.fq.gz", "cut.fq.bgz"};
-    const char *ok_files[] = {"good.fq", "whole.fq.gz", "whole.fq.bgz"};
+    const char *bad[] = {"short_qual.fq", "no_qual.fq",         "long_qual.fq",  "cut_seq.fq",
+                         "cut_seq_nl.fq", "cut_header_line.fq", "cut_header.fq", "cut_at.fq",
+                         "cut_seq.fq.gz", "cut_seq.fq.bgz",     "cut.fq.gz",     "cut.fq.bgz"};
+    // '@' records with no '+' line anywhere ('@'-headed FASTA), and a FASTQ
+    // whose only record is cut, which cannot be told from it.
+    dir.write("at_fasta.fq", "@s1\nACGT\n@s2\nGG");
+    dir.write("at_fasta.fq.gz", gzip_bytes({"@s1\nACGT\n@s2\nGG"}));
+    dir.write("one_cut.fq", "@a\nAC");
+    const char *ok_files[] = {"good.fq", "whole.fq.gz", "whole.fq.bgz", "at_fasta.fq", "at_fasta.fq.gz", "one_cut.fq"};
     const bool legacy[] = {false, true};
     for (bool leg : legacy) {
         CAPTURE(leg);
@@ -572,7 +634,7 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
         }
         // The same faults in the second file of a pair: at its first record,
         // and after the first file has ended (the reader drains the second).
-        const char *bad_mates[] = {"short_qual.fq", "long_qual.fq"};
+        const char *bad_mates[] = {"short_qual.fq", "long_qual.fq", "cut_seq.fq", "cut_header.fq", "cut_at.fq"};
         for (const char *f : bad_mates) {
             CAPTURE(std::string(f));
             const int st = read_in_child(leg, dir.file("good.fq"), dir.file(f));
@@ -584,6 +646,10 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
         const int drained = read_in_child(leg, dir.file("one.fq"), dir.file("good_then_bad.fq"));
         CHECK(WIFEXITED(drained));
         CHECK(WEXITSTATUS(drained) == EXIT_FAILURE);
+        // A second file cut before a '+' line, read while draining it.
+        const int drained_cut = read_in_child(leg, dir.file("one.fq"), dir.file("cut_seq.fq"));
+        CHECK(WIFEXITED(drained_cut));
+        CHECK(WEXITSTATUS(drained_cut) == EXIT_FAILURE);
         // The controls: well-formed files read to the end and exit 0.
         for (const char *f : ok_files) {
             CAPTURE(std::string(f));
