@@ -26,11 +26,18 @@
  *    the cmd2argv rejection of a `<`-only / whitespace-only command.
  *  - drain-then-close-then-kclose mirrors main_mem: the reader owns and closes
  *    the fd before kclose runs (kclose's documented precondition).
- *  - A SIGALRM watchdog turns any kclose hang into a loud test failure rather
- *    than a stuck CI job.
+ *  - A SIGALRM watchdog turns any hang in kclose or in the exit cleanup into a
+ *    loud test failure rather than a stuck CI job.
  *  - A `<cmd &` producer backgrounds a descendant and exits itself almost
  *    immediately; kclose must terminate that descendant too (via the shared
  *    process group), not just reap the shell it forked.
+ *  - A run that exits without kclose (a fatal reader error) gives producers that
+ *    have closed their stdout the same bounded time to finish as kclose, then
+ *    kills what is left, with one producer and with two. Not covered: more
+ *    producers than kopen has slots for, kclose of one of two live producers,
+ *    and a forked child that calls exit().
+ *  - A producer starts with SIGCHLD ignored if this process was started that
+ *    way, although kopen resets it here.
  *  - A local, unprivileged loopback HTTP server pins that an oversized/
  *    unterminated response header is rejected, not accepted with the unread
  *    tail delivered as body data (http_open parses a port out of the URL).
@@ -42,7 +49,8 @@
  *    privileged port-21 host.
  *
  * No committed fixture: the producers are synthetic shell/exec commands built
- * only from `false`, a missing command, and /bin/sh builtins; the HTTP and FTP
+ * only from `false`, `sleep`, a missing command, /bin/sh builtins and this
+ * program itself; the HTTP and FTP
  * cases use same-process loopback servers, no external network access.
  */
 
@@ -52,6 +60,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <string>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/select.h>
@@ -593,7 +602,7 @@ static int check_ftp_truncated_reply(void)
         unsigned short data_port = ntohs(da.sin_port);
         /* Bound the data accept() too, matching every other wait in this TU:
          * a client that opened control but never the data socket must hit the
-         * 5s budget, not wedge until the 30s watchdog. */
+         * 5s budget, not wedge until the 60s watchdog. */
         setsockopt(data_listen, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
 
         char line[256];
@@ -642,21 +651,227 @@ static int check_ftp_truncated_reply(void)
     return fail;
 }
 
-/* Watchdog: a kclose hang (the regression this test guards against) would
- * otherwise wedge CI. Fire well above the ~100ms the real cases take. */
+/* A launcher that ignores SIGCHLD passes that disposition through exec, and
+ * then the kernel reaps an exited producer at once: kclose could not read its
+ * status, and the exit-time group cleanup could signal a reused process group.
+ * kopen must restore the default disposition before it forks a producer, so the
+ * exact status still comes back and SIGCHLD is no longer ignored afterwards. */
+static int check_sigchld_ignored(void)
+{
+    signal(SIGCHLD, SIG_IGN);
+    int fail = check("<exit 3;", 3);
+    struct sigaction sa;
+    if (sigaction(SIGCHLD, NULL, &sa) != 0 || sa.sa_handler == SIG_IGN || (sa.sa_flags & SA_NOCLDWAIT)) {
+        fprintf(stderr, "FAIL: SIGCHLD is still ignored after kopen of a `<cmd` producer\n");
+        fail = 1;
+    }
+    signal(SIGCHLD, SIG_DFL);
+    return fail;
+}
+
+/* This program's own path, for the cases that run it again in one of the modes
+ * main() handles first. */
+static const char *self_path;
+
+/* Open this program as a producer that reports its SIGCHLD disposition, and
+ * check the report. The name is looked up on PATH (see main) because a '/' in
+ * the command would send it through /bin/sh, which may change the disposition. */
+static int check_producer_sigchld(const char *label, const char *expect)
+{
+    const char *slash = strrchr(self_path, '/');
+    const std::string spec = std::string("<") + (slash ? slash + 1 : self_path) + " --report-sigchld";
+    int fd = -1;
+    void *ko = kopen(spec.c_str(), &fd);
+    if (ko == 0 || fd < 0) {
+        fprintf(stderr, "FAIL: %s: kopen returned no handle\n", label);
+        return 1;
+    }
+    std::string got;
+    char buf[64];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) > 0) got.append(buf, (size_t)n);
+    close(fd);
+    const int rc = kclose(ko);
+    if (rc != 0 || got != expect) {
+        fprintf(stderr, "FAIL: %s: the producer reported SIGCHLD '%s' (status %d), expected '%s'\n",
+                label, got.c_str(), rc, expect);
+        return 1;
+    }
+    return 0;
+}
+
+/* The reset checked above is for this process only: a producer must start with
+ * the disposition the launcher supplied, since one that relies on automatic
+ * reaping of its own workers would otherwise collect zombies. The second
+ * producer is opened after the reset has already happened. */
+static int check_producer_keeps_sigchld(void)
+{
+    signal(SIGCHLD, SIG_IGN);
+    int fail = check_producer_sigchld("ignored SIGCHLD, 1st producer", "ignored");
+    fail += check_producer_sigchld("ignored SIGCHLD, 2nd producer", "ignored");
+    signal(SIGCHLD, SIG_DFL);
+    return fail;
+}
+
+/* Run this program again to open `spec`, and `spec2` unless it is NULL, read each
+ * to EOF or for 64 KiB, and exit without kclose, as a fatal reader error does. A
+ * new process, because kopen's exit handlers act only in the process that opened
+ * the first producer. Returns 0 if it exited 0. */
+static int exit_with_live_producers(const char *spec, const char *spec2)
+{
+    pid_t pid = fork();
+    if (pid < 0) return 1;
+    if (pid == 0) {
+        /* A NULL spec2 ends the argument list early. */
+        execlp(self_path, self_path, "--exit-with-live-producers", spec, spec2, (char *)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) == -1 && errno == EINTR)
+        ;
+    return !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+/* A run that exits without kclose must give a producer that has closed its
+ * stdout the time kclose gives it: 100 ms to finish by itself, and 100 ms more
+ * after SIGTERM. The 2nd producer writes to the file only at its end, 50 ms in,
+ * so a cleanup that waits for or signals only the 1st fails too. A loaded host
+ * can delay a producer past its window, or delay the kill of a cleanup that has
+ * no window, so each case runs 8 times and must finish in 6. That tolerance is
+ * for timing only: a run that does not exit 0 fails the case. */
+static int check_exit_grace(void)
+{
+    static const struct { const char *label, *cmd1, *cmd2; } cases[] = {
+        {"finishing by itself", "<exec >&-; true",
+         "<exec >&-; sleep 0.05; echo done > \"$KOPEN_TEST_MARK\""},
+        {"finishing on SIGTERM", "<exec >&-; exec sleep 15",
+         "<trap 'sleep 0.05; echo done > \"$KOPEN_TEST_MARK\"; exit 0' TERM; exec >&-; sleep 15 & wait"},
+    };
+    int fail = 0;
+    for (const auto &c : cases) {
+        char mark[BWA_TEST_PATH_MAX];
+        int mfd = bwa_test_mkstemp(mark, sizeof mark, "kopen_grace");
+        if (mfd < 0) {
+            fprintf(stderr, "FAIL: exit_grace: mkstemp failed\n");
+            return fail + 1;
+        }
+        setenv("KOPEN_TEST_MARK", mark, 1);
+        int finished = 0;
+        bool broken = false;
+        for (int i = 0; i < 8 && !broken; ++i) {
+            if (ftruncate(mfd, 0) != 0) {
+                fprintf(stderr, "FAIL: exit_grace (%s): ftruncate before run %d: %s\n", c.label, i + 1, strerror(errno));
+                broken = true;
+            } else if (exit_with_live_producers(c.cmd1, c.cmd2) != 0) {
+                fprintf(stderr, "FAIL: exit_grace (%s): run %d did not exit 0\n", c.label, i + 1);
+                broken = true;
+            } else if (lseek(mfd, 0, SEEK_END) > 0) {
+                ++finished;
+            }
+        }
+        if (broken) {
+            ++fail;
+        } else if (finished < 6) {
+            fprintf(stderr, "FAIL: exit_grace (%s): the producer finished in %d of 8 runs, killed first in the rest\n",
+                    c.label, finished);
+            ++fail;
+        }
+        close(mfd);
+        unlink(mark);
+    }
+    unsetenv("KOPEN_TEST_MARK");
+    return fail;
+}
+
+/* The window is bounded: soon after the run exits, nothing is left of a producer
+ * that lingers and ignores SIGTERM (alone, or as the 2nd of two), of one blocked
+ * on a full pipe, or of one that has exited itself but left a descendant. The
+ * run's exit closes the full pipe, so that producer ignores SIGPIPE: only the
+ * cleanup can end it early. Without the cleanup every case ends by itself after
+ * 15 s, past the limit. A pipe whose write end only the producers and their
+ * descendants hold reads EOF once they are dead, zombies or not. */
+static int check_exit_bounded(void)
+{
+    static const struct { const char *label, *cmd1, *cmd2; } cases[] = {
+        {"ignoring SIGTERM", "<trap '' TERM; exec >&-; exec sleep 15", NULL},
+        {"two, ignoring SIGTERM", "<trap '' TERM; exec >&-; exec sleep 15", "<trap '' TERM; exec >&-; exec sleep 15"},
+        {"still writing", "<trap '' PIPE; while echo ACGTACGTACGTACGT; do :; done 2>/dev/null; exec sleep 15", NULL},
+        {"exited, descendant left", "<sleep 15 >/dev/null 2>&1 &", NULL},
+    };
+    int fail = 0;
+    for (const auto &c : cases) {
+        int life[2];
+        if (pipe(life) != 0) {
+            fprintf(stderr, "FAIL: exit_bounded: pipe() failed\n");
+            return fail + 1;
+        }
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        const int bad = exit_with_live_producers(c.cmd1, c.cmd2);
+        close(life[1]);
+        drain_to_eof(life[0]);
+        close(life[0]);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const double sec = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+        if (bad || sec > 10) {
+            fprintf(stderr, "FAIL: exit_bounded (%s): %s after %.1f s\n", c.label,
+                    bad ? "the run did not exit 0" : "the producer ended only", sec);
+            ++fail;
+        }
+    }
+    return fail;
+}
+
+/* Watchdog: a hang in kclose or in the exit cleanup would otherwise wedge CI.
+ * Fire well above the few seconds the whole test takes, and above the 15 s that
+ * each case of check_exit_bounded takes to fail. */
 static void on_alarm(int sig)
 {
     (void)sig;
-    static const char m[] = "FAIL: kopen_pipe_status_test timed out (kclose hang?)\n";
+    static const char m[] = "FAIL: kopen_pipe_status_test timed out (kclose or exit-cleanup hang?)\n";
     ssize_t n = write(STDERR_FILENO, m, sizeof m - 1);
     (void)n;
     _exit(1);
 }
 
-int main(void)
+int main(int argc, char *argv[])
 {
+    self_path = argv[0];
+    if (argc == 2 && strcmp(argv[1], "--report-sigchld") == 0) {
+        struct sigaction sa;
+        if (sigaction(SIGCHLD, NULL, &sa) != 0) return 1;
+        fputs(sa.sa_handler == SIG_IGN ? "ignored" : "default", stdout);
+        return 0;
+    }
+    if ((argc == 3 || argc == 4) && strcmp(argv[1], "--exit-with-live-producers") == 0) {
+        /* Reachable at exit, so that LeakSanitizer does not report the handles
+         * this mode never closes; volatile, so that the stores are kept. */
+        static void *volatile kept[2];
+        for (int i = 0; i + 2 < argc; ++i) {
+            int fd = -1;
+            kept[i] = kopen(argv[i + 2], &fd);
+            if (kept[i] == 0 || fd < 0) return 1;
+            char buf[4096];
+            ssize_t n;
+            for (size_t got = 0; got < 65536 && (n = read(fd, buf, sizeof buf)) > 0; got += (size_t)n) { /* discard */ }
+        }
+        exit(0);
+    }
+
+    /* The cases below assume these defaults, which a launcher may have changed:
+     * kopen passes an ignored SIGCHLD on to producers, and sh cannot trap a
+     * SIGTERM that was ignored when it started. */
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+
     signal(SIGALRM, on_alarm);
-    alarm(30);  /* the process-group and HTTP checks below add real I/O time */
+    alarm(120);
+
+    /* Let kopen's direct-exec branch find this program by name. */
+    if (const char *slash = strrchr(self_path, '/')) {
+        const char *path = getenv("PATH");
+        setenv("PATH", (std::string(self_path, (size_t)(slash - self_path) + 1) + ":" + (path ? path : "")).c_str(), 1);
+    }
 
     int fails = 0;
 
@@ -686,6 +901,22 @@ int main(void)
      * outright, not accepted with a truncated body. */
     fails += check_process_group_cleanup();
     fails += check_http_oversized_header();
+
+    /* Before the cases that ignore SIGCHLD: from the first of them on, kopen
+     * gives every producer that disposition. */
+    fails += check_producer_sigchld("default SIGCHLD", "default");
+
+    /* An inherited SIG_IGN for SIGCHLD must not let the kernel reap the
+     * producer before kclose. */
+    fails += check_sigchld_ignored();
+
+    /* The producer itself still starts with the launcher's disposition. */
+    fails += check_producer_keeps_sigchld();
+
+    /* An exit without kclose gives a producer kclose's bounded time to finish,
+     * and no more. */
+    fails += check_exit_grace();
+    fails += check_exit_bounded();
 
     /* FTP passive mode: the data connection is opened before RETR, and the
      * host advertised in the PASV reply is ignored in favor of the control

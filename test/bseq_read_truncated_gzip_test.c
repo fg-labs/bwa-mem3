@@ -1,4 +1,4 @@
-/* Regression: bseq_read_fast must abort loudly, not return a short clean batch
+/* Regression: bseq_read_fast must fail loudly, not return a short clean batch
  * followed by clean EOF, when a gzip input is truncated mid-member.
  *
  * This exercises the full chain end to end:
@@ -11,8 +11,13 @@
  *   - SE: a single truncated input hits the 1st-input decode-error path.
  *   - PE: a full 1st input paired with a truncated 2nd input hits the
  *     2nd-input decode-error path (g1 == 1 while g2 == -2).
- * Each is a forked child that must die by SIGABRT (err_fatal, stubbed to
- * abort()) rather than reach a clean n == 0 EOF.
+ * Each is a forked child that must end in err_fatal rather than reach a clean
+ * n == 0 EOF, and with the decode error of the input under test: the truncated
+ * 2nd mate also decodes fewer records than the 1st, so a decode error lost as a
+ * clean EOF would still end in err_fatal, on "the 2nd file has fewer
+ * sequences". The stub checks the message and exits with a status of its own
+ * only on a match, so only the decode error passes: another err_fatal, an
+ * assert or any other abort does not.
  *
  * Build (standalone -- only the reader TUs, no bwa-mem3 link):
  *   make bseq_read_truncated_gzip_test   (supplies the zlib-ng include and link flags)
@@ -26,7 +31,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
-#include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,8 +39,12 @@
 #include <unistd.h>
 
 /* stage_prof + err_fatal stubs so this links without the bwa-mem3 object graph.
- * err_fatal is stubbed to abort() so the expected death is an observable
- * SIGABRT rather than a plain exit. */
+ * err_fatal is stubbed to exit EXPECTED_DEATH, a status nothing else in the
+ * child uses, but only when its message contains `g_expect`; any other
+ * err_fatal exits 5 instead. An exit status rather than abort(), so an
+ * unrelated assert or abort cannot pass for the expected death. */
+enum { EXPECTED_DEATH = 42 };
+static const char *g_expect = "";
 int    sp_enabled(void) { return 0; }
 double sp_wall(void) { return 0.0; }
 void   sp_read_add(int which, double s) { (void)which; (void)s; }
@@ -43,7 +52,16 @@ void   sp_read_bytes(long a, long b) { (void)a; (void)b; }
 void   sp_read_get(double *d, double *c, double *p)
 { if (d) *d = 0; if (c) *c = 0; if (p) *p = 0; }
 void   err_fatal(const char *h, const char *fmt, ...)
-{ (void)h; (void)fmt; fprintf(stderr, "err_fatal\n"); abort(); }
+{
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "  err_fatal: [%s] %s\n", h, msg);
+    if (strstr(msg, g_expect) == NULL) _exit(5);
+    _exit(EXPECTED_DEATH);
+}
 
 /* Write `len` bytes of `buf` to a fresh temp file; returns a heap path the
  * caller must unlink()+free(). */
@@ -58,11 +76,13 @@ static char *write_temp(const unsigned char *buf, size_t len)
     return path;
 }
 
-/* Run bseq_read_fast to completion (or abort) over the given input file(s) in a
- * forked child, and return 1 iff the child died by SIGABRT (the err_fatal path).
- * A clean n == 0 EOF, or any other exit, is a failure. */
-static int child_aborts(const char *p1, const char *p2)
+/* Run bseq_read_fast to completion (or err_fatal) over the given input file(s)
+ * in a forked child, and return 1 iff the child exited EXPECTED_DEATH (the
+ * err_fatal path) with a message containing `expect`. A clean n == 0 EOF,
+ * another err_fatal, a death by a signal, or any other exit, is a failure. */
+static int child_dies_with(const char *p1, const char *p2, const char *expect)
 {
+    g_expect = expect;
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
@@ -79,19 +99,21 @@ static int child_aborts(const char *p1, const char *p2)
         for (;;) {
             int nn = 0; int64_t s = 0;
             bseq1_t *seqs = bseq_read_fast(1 << 16, &nn, ks1, ks2, &s, &arena, 0);
-            if (nn == 0) { free(seqs); _exit(0); }   /* clean EOF WITHOUT aborting == the bug */
+            if (nn == 0) { free(seqs); _exit(0); }   /* clean EOF WITHOUT err_fatal == the bug */
             free(seqs);                              /* comment==NULL (copy_comment=0); arena carried */
         }
     }
     int st = 0;
     assert(waitpid(pid, &st, 0) == pid);
-    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) return 1;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == EXPECTED_DEATH) return 1;
     if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
-        fprintf(stderr, "  reached clean EOF instead of aborting\n");
+        fprintf(stderr, "  reached clean EOF instead of err_fatal\n");
+    else if (WIFEXITED(st) && WEXITSTATUS(st) == 5)
+        fprintf(stderr, "  err_fatal without '%s'\n", expect);
     else if (WIFEXITED(st))
         fprintf(stderr, "  child exited %d (test setup, not the death path)\n", WEXITSTATUS(st));
     else
-        fprintf(stderr, "  child died by signal %d (not SIGABRT)\n", WIFSIGNALED(st) ? WTERMSIG(st) : -1);
+        fprintf(stderr, "  child died by signal %d, not in err_fatal\n", WIFSIGNALED(st) ? WTERMSIG(st) : -1);
     return 0;
 }
 
@@ -130,8 +152,8 @@ int main(void)
     /* SE: single truncated input -> 1st-input decode-error err_fatal. */
     {
         char *p = write_temp(gz, gl - GZ_TRUNCATE_TAIL_DROP);
-        int ok = child_aborts(p, NULL);
-        fprintf(stderr, "%s: SE truncated gzip -> abort\n", ok ? "PASS" : "FAIL");
+        int ok = child_dies_with(p, NULL, "read/decode error in the 1st input (record ");
+        fprintf(stderr, "%s: SE truncated gzip -> decode error\n", ok ? "PASS" : "FAIL");
         if (!ok) fails = 1;
         unlink(p); free(p);
     }
@@ -141,8 +163,8 @@ int main(void)
     {
         char *p1 = write_temp(gz, gl);                              /* full, valid */
         char *p2 = write_temp(gz, gl - GZ_TRUNCATE_TAIL_DROP);      /* truncated 2nd mate */
-        int ok = child_aborts(p1, p2);
-        fprintf(stderr, "%s: PE truncated 2nd input -> abort\n", ok ? "PASS" : "FAIL");
+        int ok = child_dies_with(p1, p2, "read/decode error in the 2nd input (record ");
+        fprintf(stderr, "%s: PE truncated 2nd input -> decode error\n", ok ? "PASS" : "FAIL");
         if (!ok) fails = 1;
         unlink(p1); free(p1);
         unlink(p2); free(p2);

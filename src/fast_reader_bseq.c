@@ -138,7 +138,7 @@ void bseq_diag_printf(const char *fmt, ...)
     va_end(ap);
 }
 
-/* Record a malformed-input error on the installed sink (BSEQ_FATAL). */
+/* Record an input error on the installed sink (BSEQ_FATAL). */
 static void diag_hold_fatal(const char *where, const char *fmt, ...)
 {
     bseq_diag_t *d = tl_diag;
@@ -163,15 +163,15 @@ void bseq_diag_free(bseq_diag_t *d)
     memset(d, 0, sizeof *d);
 }
 
-/* A malformed-input error in bseq_read_fast: err_fatal, exactly as before,
+/* An input error in bseq_read_fast (a malformed record, a decode error, or
+ * paired files with different read counts): err_fatal, exactly as before,
  * unless the thread holds its diagnostics back; then record it and abandon
- * the read (label `held_fatal`). BSEQ_FATAL_AT names the err_fatal header. */
-#define BSEQ_FATAL_AT(where, ...) do {                                 \
-        if (tl_diag == NULL) err_fatal(where, __VA_ARGS__);            \
-        diag_hold_fatal(where, __VA_ARGS__);                           \
+ * the read (label `held_fatal`). */
+#define BSEQ_FATAL(...) do {                                           \
+        if (tl_diag == NULL) err_fatal(bseq_fn, __VA_ARGS__);          \
+        diag_hold_fatal(bseq_fn, __VA_ARGS__);                         \
         goto held_fatal;                                               \
     } while (0)
-#define BSEQ_FATAL(...) BSEQ_FATAL_AT(bseq_fn, __VA_ARGS__)
 
 void *fast_kseq_init(fast_reader_t *fr) { return fr_fastq_init(fr); }
 
@@ -221,17 +221,24 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
             double d, c; sp_read_get(&d, &c, NULL);
             sp_read_add(SP_READ_PARSE, (sp_wall() - _tk0) - ((d + c) - _io0));
         }
+        /* Input errors give a record number counted from 0 in its own file
+         * (fr_fastq_nrec: the records parsed from it so far), not the index in
+         * the batch, which restarts at 0 on every call and counts both mates.
+         * For a malformed record it is the failing record. For a decode error
+         * it is the record the parser was on when the decoder failed, which
+         * can be short of the record the cut falls in: the codec hands over
+         * none of the bytes it decoded in the read that failed. */
         if (g1 == -2)
-            BSEQ_FATAL("malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
+            BSEQ_FATAL(BSEQ_INPUT_ERR_FMT, "1st", (long)fr_fastq_nrec(p1));
         if (g1 != 1) {                                   /* clean EOF (g1 == 0) */
             /* Check the 2nd file ends too, in this call, so a 1st file that
              * runs out mid-batch fails before its last batch is aligned. */
             fr_fastq_rec_t rr;
             int gp = p2 ? fr_fastq_next(p2, &rr) : 0;
             if (gp == -2)
-                BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended");
+                BSEQ_FATAL(BSEQ_INPUT_ERR_FMT, "2nd", (long)fr_fastq_nrec(p2));
             if (gp == 1)
-                BSEQ_FATAL_AT("E::bseq_read_fast", "the 1st file has fewer sequences");
+                BSEQ_FATAL(BSEQ_UNEVEN_FMT, "1st", (long)fr_fastq_nrec(p1));
             break;
         }
         /* -p, with the batch full and its last read still waiting: this record
@@ -251,18 +258,19 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
             break;
         }
         if (p2 && g2 == -2)
-            BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
+            BSEQ_FATAL(BSEQ_INPUT_ERR_FMT, "2nd", (long)fr_fastq_nrec(p2));
         if (p2 && g2 != 1)                               /* 2nd file has fewer (g2 == 0) */
-            BSEQ_FATAL_AT("E::bseq_read_fast", "the 2nd file has fewer sequences");
+            BSEQ_FATAL(BSEQ_UNEVEN_FMT, "2nd", (long)fr_fastq_nrec(p2));
         /* Reject a >=2 GiB record before it is copied or narrowed: l_seq is an
          * int and the capacity/chunk-budget math below is all int, so a negative
          * l_seq would corrupt the batch. Validated here -- before fr_rec_to_bseq1
-         * carves the sequence into the arena -- with the record index and mate
-         * side, matching the other err_fatal call sites in this file. */
+         * carves the sequence into the arena -- with the record number and mate
+         * side, matching the other err_fatal call sites in this file. The
+         * record was parsed, so it is the count less one. */
         if (r1.seq_l > (size_t)INT_MAX)
-            BSEQ_FATAL("sequence of %zu bases in the 1st input (record %ld) exceeds the supported read length", r1.seq_l, (long)n);
+            BSEQ_FATAL("sequence of %zu bases in the 1st input (record %ld) exceeds the supported read length", r1.seq_l, (long)(fr_fastq_nrec(p1) - 1));
         if (p2 && r2.seq_l > (size_t)INT_MAX)
-            BSEQ_FATAL("sequence of %zu bases in the 2nd input (record %ld) exceeds the supported read length", r2.seq_l, (long)n);
+            BSEQ_FATAL("sequence of %zu bases in the 2nd input (record %ld) exceeds the supported read length", r2.seq_l, (long)(fr_fastq_nrec(p2) - 1));
         /* Capacity check for BOTH writes this iteration. In paired-end mode `n`
          * advances by two and the loop writes seqs[n] and seqs[n+1], but the
          * initial estimate below can be odd (an odd chunk_size/seq_l quotient),
@@ -339,7 +347,7 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
     return seqs;
 
 held_fatal:
-    /* A malformed-input error held back on this thread's sink: no reads. The
+    /* An input error held back on this thread's sink: no reads. The
      * caller abandons the read, and bseq_diag_replay raises the error later.
      * A carried arena is left to its cohort, as on the EOF path. */
     for (int64_t i = 0; i < n; ++i) free(seqs[i].comment);
