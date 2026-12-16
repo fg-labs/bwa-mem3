@@ -135,6 +135,14 @@ output; the path is opened lazily so BAM mode can hand it to htslib instead of
 truncating it as a SAM-text file. Stdout redirection (`>`) remains an
 alternative.
 
+`mem` exits 1 before loading the index, without writing anything, if `STR`
+is an existing regular file that is also the reference FASTA or a read file
+named on the command line (including a second read file that `-p` ignores),
+directly or through a symlink or hard link: a typo such as `-o $R1` would
+otherwise replace that file with the output. The index components and the
+`-H` file are not checked, nor is `-o -` under `--bam` or `--meth`, where it
+names stdout.
+
 #### `--bam[=N]` — emit BAM
 
 Emit BAM instead of SAM. `N` controls BGZF compression: `0` (default when
