@@ -1,5 +1,6 @@
 // Unit tests for bns_restore_core's handling of malformed .ann/.amb headers and
-// of long .ann comment lines, and for bns_alt_path, the .alt path it reads.
+// of long .ann comment lines, for its checks of the contig table and holes, for
+// bns_alt_path, the .alt path it reads, and for the contigs bns_fasta2bntseq refuses.
 //
 // The counts and lengths in the .ann ("l_pac n_seqs seed") and .amb ("l_pac
 // n_seqs n_holes") headers come straight from files on disk, so a value out of
@@ -121,6 +122,64 @@ TEST_CASE("bns_restore_core rejects an out-of-range or inconsistent header") {
         const std::string expected =
             "corrupt index " + (c.in_amb ? fx.amb : fx.ann) + ": " + c.message;
         CHECK(fx.child_stderr().find(expected) != std::string::npos);
+    }
+}
+
+TEST_CASE("bns_restore_core rejects a contig table that does not describe one reference") {
+    // Names must be unique (each is one SAM @SQ line), and the contigs must tile
+    // [0, l_pac) in order: a moved offset used to change records with exit 0.
+    struct Case {
+        const char *what, *ann, *amb;
+        bool in_amb;
+        const char *message;  // follows "corrupt index <file>: "
+    };
+    const Case cases[] = {
+        {"repeated name", "20 2 11\n0 c (null)\n0 10 0\n0 c (null)\n10 10 0\n", "20 2 0\n", false,
+         "contig name 'c' appears more than once"},
+        {"first offset not 0", "20 2 11\n0 a (null)\n10 10 0\n0 b (null)\n10 10 0\n", "20 2 0\n", false,
+         "contig 'a' has offset 10 and length 10, but the contigs before it end at 0"},
+        {"gap between contigs", "30 2 11\n0 a (null)\n0 10 0\n0 b (null)\n20 10 0\n", "30 2 0\n", false,
+         "contig 'b' has offset 20 and length 10, but the contigs before it end at 10"},
+        {"negative length", "0 2 11\n0 a (null)\n0 -10 0\n0 b (null)\n-10 10 0\n", "0 2 0\n", false,
+         "contig 'a' has offset 0 and length -10, but the contigs before it end at 0"},
+        {"lengths short of l_pac", "25 2 11\n0 a (null)\n0 10 0\n0 b (null)\n10 10 0\n", "25 2 0\n", false,
+         "the contig lengths add up to 20, not the reference length 25"},
+        {"hole past the end", "20 1 11\n0 a (null)\n0 20 1\n", "20 1 1\n18 5 N\n", true,
+         "hole 0 (offset 18, length 5) is outside the reference (20 bases)"},
+        {"hole at a negative offset", "20 1 11\n0 a (null)\n0 20 1\n", "20 1 1\n-1 1 N\n", true,
+         "hole 0 (offset -1, length 1) is outside the reference (20 bases)"},
+    };
+    for (const Case &c : cases) {
+        CAPTURE(c.what);
+        IndexFixture fx(c.ann, c.amb);
+        const int status = fx.load(never_reached);
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+        const std::string expected =
+            "corrupt index " + (c.in_amb ? fx.amb : fx.ann) + ": " + c.message;
+        CHECK(fx.child_stderr().find(expected) != std::string::npos);
+    }
+}
+
+TEST_CASE("bns_fasta2bntseq refuses an empty contig and a repeated contig name") {
+    // Either gives a SAM header samtools refuses (LN:0, or two @SQ lines with one SN).
+    const struct {
+        const char *what, *fasta, *message;
+    } cases[] = {
+        {"empty contig", ">a\nACGT\n>e0\n>b\nACGT\n", "contig 'e0' has no bases"},
+        {"repeated name", ">c\nACGT\n>c\nACGT\n", "contig name 'c' appears more than once"},
+    };
+    for (const auto &c : cases) {
+        CAPTURE(c.what);
+        IndexFixture fx("", "");  // only its directory and stderr file are used
+        fx.dir.write("ref.fa", c.fasta);
+        const std::string fa = fx.dir.file("ref.fa"), prefix = fx.dir.file("ref");
+        const int status = bwa_tests::run_in_child([&fa, &prefix] {
+            bns_fasta2bntseq(gzopen(fa.c_str(), "r"), prefix.c_str(), 1);
+        }, fx.err.c_str());
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+        CHECK(fx.child_stderr().find(std::string("[bns_fasta2bntseq] ") + c.message) != std::string::npos);
     }
 }
 

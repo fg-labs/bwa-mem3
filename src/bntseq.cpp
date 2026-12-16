@@ -130,6 +130,34 @@ void bns_dump(const bntseq_t *bns, const char *prefix)
 	}
 }
 
+/* One pass over the contig table, as read from a .ann or as just packed: names are
+ * unique (each is one SAM @SQ line), and the contigs tile [0, l_pac) in order. Returns
+ * false with what is wrong in `why`. */
+static bool bns_anns_ok(const bntseq_t *bns, char *why, size_t why_size)
+{
+	khash_t(str) *h = kh_init(str);
+	xassert(h != NULL, "out of memory: bns name hash");
+	int64_t end = 0;
+	int absent;
+	why[0] = 0;
+	for (int i = 0; i < bns->n_seqs && !why[0]; ++i) {
+		const bntann1_t *p = bns->anns + i;
+		kh_put(str, h, p->name, &absent);
+		xassert(absent >= 0, "out of memory: bns name hash");
+		if (!absent)
+			snprintf(why, why_size, "contig name '%s' appears more than once", p->name);
+		else if (p->offset != end || p->len < 0)
+			snprintf(why, why_size, "contig '%s' has offset %lld and length %d, but the contigs before it end at %lld",
+			         p->name, (long long)p->offset, p->len, (long long)end);
+		end += p->len;
+	}
+	if (!why[0] && end != bns->l_pac)
+		snprintf(why, why_size, "the contig lengths add up to %lld, not the reference length %lld",
+		         (long long)end, (long long)bns->l_pac);
+	kh_destroy(str, h);
+	return why[0] == 0;
+}
+
 static bntseq_t *bns_restore_core_impl(const char *ann_filename, const char* amb_filename,
                                       const char* pac_filename, bool build_pos2rid)
 {
@@ -190,6 +218,8 @@ static bntseq_t *bns_restore_core_impl(const char *ann_filename, const char* amb
 			p->offset = xx;
 		}
 		err_fclose(fp);
+		char why[BNS_MAX_NAME + 128];
+		if (!bns_anns_ok(bns, why, sizeof(why))) err_fatal("bns_restore_core", "corrupt index %s: %s", fname, why);
 	}
 	{ // read .amb
 		long long n_seqs;
@@ -212,6 +242,9 @@ static bntseq_t *bns_restore_core_impl(const char *ann_filename, const char* amb
 			bntamb1_t *p = bns->ambs + i;
 			scanres = fscanf(fp, "%lld%d%8192s", &xx, &p->len, str);
 			if (scanres != 3) goto badread;
+			if (xx < 0 || p->len <= 0 || xx > bns->l_pac - p->len)
+				err_fatal("bns_restore_core", "corrupt index %s: hole %d (offset %lld, length %d) is outside the reference (%lld bases)",
+				          fname, i, xx, p->len, (long long)bns->l_pac);
 			p->offset = xx;
 			p->amb = str[0];
 		}
@@ -414,6 +447,8 @@ static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_
 		xassert(tmp != NULL, "out of memory: bns->anns");
 		bns->anns = tmp;
 	}
+	if (seq->seq.l == 0) // SAM LN must be at least 1
+		err_fatal("bns_fasta2bntseq", "contig '%s' has no bases", seq->name.s);
 	p = bns->anns + bns->n_seqs;
 	p->name = strdup((char*)seq->name.s);
 	p->anno = seq->comment.l > 0? strdup((char*)seq->comment.s) : strdup("(null)");
@@ -492,6 +527,10 @@ int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only)
 	fp = xopen(name, "wb");
 	// read sequences
 	while (kseq_read(seq) >= 0) pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
+	{ // the checks a load makes, so a FASTA with a repeated name fails here rather than in every mem
+		char why[BNS_MAX_NAME + 128];
+		if (!bns_anns_ok(bns, why, sizeof(why))) err_fatal("bns_fasta2bntseq", "%s", why);
+	}
 	if (!for_only) { // add the reverse complemented sequence
 		m_pac = (bns->l_pac * 2 + 3) / 4 * 4;
 		/* temp + check so a failed grow doesn't leak the old pac before aborting. */
