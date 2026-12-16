@@ -597,8 +597,10 @@ int meth_mem_aln_to_bam(bam1_t *b,
             /* Apply is_rev RC + supp soft-clip trim over pre-c2t bases. */
             if (!p.is_rev) {
                 for (size_t i = 0; i < l_emit; ++i) {
-                    char c = orig_seq[qb + (int)i];
-                    seq_text[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+                    /* Through nst_nt4_table like the reverse branch, so an IUPAC
+                     * letter is N here too, as in plain mem. */
+                    int bi = nst_nt4_table[(unsigned char)orig_seq[qb + (int)i]];
+                    seq_text[i] = "ACGTN"[bi < 4 ? bi : 4];
                 }
             } else {
                 for (size_t i = 0; i < l_emit; ++i) {
