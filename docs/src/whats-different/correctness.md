@@ -698,6 +698,22 @@ the reverse half. Under collapsed and genomic scoring each must keep its positio
 cytosines called in `XM`; under `--meth=taps` its strand and `XG`, with no conversion in `NM`.
 The reverse-anchor and contig-end mates fail it without the fix.
 
+## `--chimera-qc` capped a record's `MAPQ` but not its mate's `MQ:i` or its `SA:Z` entry (PR #954)
+
+`--chimera-qc` caps `MAPQ` at 1 when a record's longest aligned run covers less than 44 % of the
+read. The cap was applied to the writer's local copy of the record, so the two fields that repeat
+that `MAPQ` on other records kept the uncapped value: read 1 written `MAPQ 1 60M90S` had a read 2
+with `MQ:i:60`, and a capped supplementary `MAPQ 1 61M89H` was listed as `...,60,0` in its
+primary's `SA:Z`. One helper now holds the rule, and the mate's `MQ:i` (the mate's read length
+taken from its CIGAR) and each `SA:Z` entry apply it as the record itself does.
+
+`--meth --chimera-qc` only, and only `MQ:i` and the `MAPQ` field of `SA:Z` entries change, on the
+records whose mate or other alignment is capped. Without `--chimera-qc` the output is
+byte-identical by construction. On 2,000 simulated bisulfite pairs with chimeric read 1 tails,
+4f31cc4 wrote 309 `MQ:i` and 410 `SA:Z` entries that disagree with the record they name and this
+change writes none; nothing else differs. Pinned by `test/regression/mem_meth_mapq.sh` (the
+chimera-qc block), which fails without the fix.
+
 ## Banded-SW extension results depended on their SIMD lane group (PR #565)
 
 The banded extension kernels (`smithWaterman128_8`/`_16`, `smithWaterman256_8`/`_16`,
@@ -1088,6 +1104,7 @@ shipped, because parity with that release is its contract (see
 | Extension retry ladder ran four rungs where upstream runs two | [#543](https://github.com/fg-labs/bwa-mem3/pull/543) | — | fork-only (only an extension of more than 156 query bases at the default `-w 100` and scoring can reach a third rung, so under those defaults 150 bp reads are unchanged by construction; a narrower `-w` lowers the bound (`a*L > o_min + e_min*3w/2`, more than 36 query bases at `-w 20`); longer reads can change CIGAR, `AS` and the recorded band where the stop test failed at `2w` — see the correctness note above) |
 | Ungapped fast path: record tie-break and z-drop guard | [#544](https://github.com/fg-labs/bwa-mem3/pull/544) | — | fork-only (non-default parameters only: `-L 0`, gap costs that admit a second mismatch after a tie, `-d` below `b * x_threshold`, or `-w` below 2; the default `-L 5 -d 100` is byte-identical — see the correctness note above) |
 | `--meth` mate rescued off a reverse-strand anchor took the other strand | [#553](https://github.com/fg-labs/bwa-mem3/pull/553) | — | fork-only (`--meth` paired-end only, every chemistry; a mate rescued in a window on the reverse half gets its own `XG`/`XM` and a CIGAR/`NM` that no longer count its conversions (`MD` follows the CIGAR), where an indel can move and shift `POS`; its locus, `AS` and `XS` are unchanged, as is `MAPQ` unless `--chimera-qc` caps it on the regenerated CIGAR, its anchor changes only in `MC`/`PNEXT`/`TLEN`, a rescued alt hit in `XA:Z` can change, and `--set-as-failed`/`--chimera-qc` can flip the pair's `0x200`/`0x2`; every other record is byte-identical by construction — see the correctness note above) |
+| `--chimera-qc` capped a record's `MAPQ` but not its mate's `MQ:i` or its `SA:Z` entry | [#954](https://github.com/fg-labs/bwa-mem3/pull/954) | — | fork-only (`--meth --chimera-qc` only; `MQ:i` and the `SA:Z` entry `MAPQ` now repeat the capped `MAPQ` of the record they name; without `--chimera-qc` byte-identical by construction) |
 | Banded-SW extension results depended on their SIMD lane group | [#565](https://github.com/fg-labs/bwa-mem3/pull/565) | — | fork-only, also under `--compat` (bwa-mem2 v2.2.1 has the same coupling; reachable only on highly divergent pairs, and no record changed on the WGS and WES sets measured — see the correctness note above) |
 | 8-bit banded-SW z-drop gates at huge gap extends | [#579](https://github.com/fg-labs/bwa-mem3/pull/579) | — | fork-only (`-E` above 493447 only, where Apple silicon and the AVX2 / AVX-512BW tiers could report a longer extension than the other kernels; default output byte-identical by construction — see the correctness note above) |
 | x86 `kswv` scored a `-` query base by its SIMD lane group | [#636](https://github.com/fg-labs/bwa-mem3/pull/636) | — | fork-only, also under `--compat` (x86 only, forward-oriented rescued mates containing `-`; now scored as on NEON and independent of batching; every other input's `kswv` results byte-identical by construction) |

@@ -479,7 +479,8 @@ covers less than 44 % of the read length receives:
 
 - `0x200` (QC fail) set.
 - `0x2` (proper pair) cleared.
-- MAPQ capped at 1.
+- MAPQ capped at 1, also where another record repeats it: the mate's `MQ:i`
+  and the `SA:Z` entry that names the record.
 
 QC-fail propagation across the read group also applies.
 

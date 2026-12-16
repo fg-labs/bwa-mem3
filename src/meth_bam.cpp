@@ -460,6 +460,15 @@ int meth_bam_writer_close(meth_bam_writer_t *w)
  * alignment run covers < MIN_LONGEST_M_PCT% of the read. */
 static constexpr int MIN_LONGEST_M_PCT = 44;
 
+/* --chimera-qc flags alignment `a` of a read of l_seq bases. One rule for the
+ * record itself and for the mate's MQ:i and the SA:Z entries, which repeat
+ * the MAPQ of another record and so must see the same cap. */
+static inline int meth_chimera_flagged(const mem_opt_t *opt, const mem_aln_t *a, int l_seq)
+{
+    return opt->meth_chimera_qc && a->n_cigar > 0 && l_seq > 0
+        && 100 * cigar_longest_m_mem(a->cigar, a->n_cigar) < MIN_LONGEST_M_PCT * l_seq;
+}
+
 /* Contig name for an SA:Z hit, "*" when the rid names no contig. The SA:Z
  * block sizes its buffer in one loop and fills it in another; both must agree
  * on the name — and therefore on its length — or the buffer is under-sized, so
@@ -646,14 +655,11 @@ int meth_mem_aln_to_bam(bam1_t *b,
         if (opt->meth_set_as_failed != 0 && opt->meth_set_as_failed == direction) {
             flag16 |= 0x200;
         }
-        if (opt->meth_chimera_qc && p.n_cigar > 0 && s->l_seq > 0) {
-            int lm = cigar_longest_m_mem(p.cigar, p.n_cigar);
-            if (100 * lm < MIN_LONGEST_M_PCT * s->l_seq) {
-                flag16 |= 0x200;
-                flag16 &= ~0x2;
-                if (mapq > 1) mapq = 1;
-                qc_ceiling = 1;
-            }
+        if (meth_chimera_flagged(opt, &p, s->l_seq)) {
+            flag16 |= 0x200;
+            flag16 &= ~0x2;
+            if (mapq > 1) mapq = 1;
+            qc_ceiling = 1;
         }
     }
 
@@ -746,6 +752,10 @@ int meth_mem_aln_to_bam(bam1_t *b,
      * anyway so this stays a copy of bam_writer.cpp rather than a divergence. */
     if (mp && opt->compat->emit_mq) {
         int32_t mq = (int32_t)mp->mapq;
+        int m_len = 0; // the mate's read length: its primary's CIGAR clips cover the rest
+        for (int i = 0; i < mp->n_cigar; ++i)
+            if ((mp->cigar[i] & 0xf) != 2) m_len += mp->cigar[i] >> 4;
+        if (mq > 1 && meth_chimera_flagged(opt, mp, m_len)) mq = 1;
         if (bam_aux_append(b, "MQ", 'i', sizeof(mq), (const uint8_t *)&mq) < 0) return -1;
     }
     if (p.score >= 0) {
@@ -809,7 +819,7 @@ int meth_mem_aln_to_bam(bam1_t *b,
                     kputw(r->cigar[k] >> 4, sa);
                     kputc("MIDSH"[r->cigar[k] & 0xf], sa);
                 }
-                kputc(',', sa); kputw(r->mapq, sa);
+                kputc(',', sa); kputw(r->mapq > 1 && meth_chimera_flagged(opt, r, s->l_seq) ? 1 : r->mapq, sa);
                 kputc(',', sa); kputw(r->NM, sa);
                 kputc(';', sa);
             }

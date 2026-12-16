@@ -37,7 +37,8 @@
 # rescued mate is capped by its rescue window's second-best alignment (outside the best's zone;
 # under --rescue-kmer only by one inside the K-mer band, so a kept read and its converted twin get
 # the same MAPQ), and every MAPQ equals collapsed -B 4's; --meth-mapq-max-len caps only reads within it (0: every
-# length), at the boundary inclusive, and a whole pair when one end is; and the options' refusals.
+# length), at the boundary inclusive, and a whole pair when one end is; --chimera-qc's cap also
+# reaches the mate's MQ:i and the SA:Z entries; and the options' refusals.
 #
 # Env:
 #   BWA_MEM3  the binary (default: the repository's ./bwa-mem3)
@@ -227,6 +228,14 @@ BEGIN {
         fq(dir "/kx1.fq", t ? "qconv" : "qkept", conv(substr(qk, 111, 40), "C", "T", ""))
         fq(dir "/kx2.fq", t ? "qconv" : "qkept", m)
     }
+    # --chimera-qc on other records than the capped one: cp is a pair whose read 1 is 40 unique
+    # bases of ef's first flank followed by 80 converted bases found nowhere (33% of the read, so
+    # capped), and whose read 2 comes from the same flank; split is a read of 61 bases of ab's
+    # first flank followed by 89 of gh's, so its 61-base supplementary (41%) is capped and its
+    # 89-base primary (59%) is not. Generated last, in their own files.
+    fq(dir "/cp1.fq", "cp", conv(substr(ef, 101, 40), "C", "T", "") conv(dna(80), "C", "T", ""))
+    fq(dir "/cp2.fq", "cp", mate(ef, 300, 60))
+    fq(dir "/split.fq", "split", conv(substr(ab, 51, 61), "C", "T", "") conv(substr(gh, 51, 89), "C", "T", ""))
 }
 EOF
 awk -v dir="$tmp" -f "$tmp/gen.awk" < /dev/null
@@ -553,6 +562,27 @@ run chim.blind --meth --chimera-qc --meth-mapq-max-len 0 "$tmp/ref.fa" "$tmp/chi
 expect chimera-qc-scoring "$tmp/chim.scoring.sum" "chim 512 ef 401 1 -"
 expect chimera-qc-blind "$tmp/chim.blind.sum" "chim 512 ef 401 1 -"
 yq_is_scoring "$tmp/chim.blind.sum" "$tmp/chim.scoring.sum" chimera-qc
+# and the records that repeat a capped MAPQ repeat the cap: read 2's MQ:i is read 1's MAPQ, and the
+# primary's SA:Z entry is its supplementary's (name FLAG MAPQ MQ:i SA:Z-MAPQs, - when absent)
+mapqs() {
+    awk '{
+        mq = sa = "-"
+        for (i = 12; i <= NF; ++i) {
+            if (index($i, "MQ:i:") == 1) mq = substr($i, 6)
+            if (index($i, "SA:Z:") == 1) { # rname,pos,strand,CIGAR,MAPQ,NM; per entry
+                n = split(substr($i, 6), e, ";"); sa = ""
+                for (k = 1; k < n; ++k) { split(e[k], f, ","); sa = sa (k > 1 ? "," : "") f[5] }
+            }
+        }
+        print $1, $2, $5, mq, sa
+    }' "$1"
+}
+run cp --meth --chimera-qc --meth-mapq scoring "$tmp/ref.fa" "$tmp/cp1.fq" "$tmp/cp2.fq"
+run split --meth --chimera-qc --meth-mapq scoring "$tmp/ref.fa" "$tmp/split.fq"
+mapqs "$tmp/cp.rec" > "$tmp/cp.mq"
+mapqs "$tmp/split.rec" > "$tmp/split.mq"
+expect chimera-qc-mate-mq "$tmp/cp.mq" $'cp 609 1 60 -\ncp 657 60 1 -'
+expect chimera-qc-sa "$tmp/split.mq" $'split 512 60 - 1\nsplit 768 1 - 60'
 # and in every run above, a YQ:i is above its record's MAPQ
 for f in "$tmp"/*.sum; do
     awk '$6 != "-" && $6 + 0 <= $5 + 0 { print "  " FILENAME ": " $0 > "/dev/stderr"; bad = 1 } END { exit bad }' "$f" || {
