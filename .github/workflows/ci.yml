@@ -1079,6 +1079,18 @@ jobs:
           set_knob "$pool/nr_hugepages" "$start"
           exit "$status"
 
+      - name: Contigs of 2^31 bases are refused (integration/bns_large_contig)
+        # The unit step checks the refusal with the limit lowered to a few bases;
+        # these integration cases read real 2^31-base contigs, through a pipe, so
+        # they also cover the 64-bit lengths the --meth preflight reads. Each
+        # peaks near 2.2 GB of memory and takes a few seconds, so they run here
+        # only, with BWA_TEST_LARGE_CONTIG=1. run_unit_shards.sh fails when the
+        # filter selects no case.
+        if: matrix.canonical == true
+        env:
+          BWA_TEST_LARGE_CONTIG: "1"
+        run: bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration -ts=integration/bns_large_contig
+
       - name: Upload unit-test results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
