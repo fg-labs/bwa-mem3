@@ -1417,6 +1417,32 @@ gap, with a positive and a negative seed score) and `test/unit/test_bandedswa_ga
 kernels against the scalar one: `getScores16` at the 16-bit bound with the cost in the open or the
 extend, and on arm64 one past it, where it differs; `getScores8` at `o + e == 255`).
 
+## Last `.alt` name with no final newline (PR #1009) {#alt-last-name-eof}
+
+The index loader reads each `.alt` name up to the first tab or line end and looked it up only
+there, so the name on a last line with no final newline was dropped. In a `.alt` of bare names
+that contig then stayed primary: with a primary contig, a 20 kb ALT copy of part of it and 100
+reads drawn from that region, `prim_alt\n` gave 100 of 100 reads at MAPQ >= 30 and `AH:*` on the
+`@SQ` line, while `prim_alt` with no newline gave 0 of 100 and no `AH:*`, with no warning. bwa
+0.7.19 and bwa-mem2 v2.2.1 drop the name too.
+End of file now ends a pending name as a newline does, in every mode, both `--compat` targets
+included, so neither target is byte-identical to its upstream on such a file. A whole SAM-format
+`.alt` such as GRCh38's ends every name at a tab and is read as before. A SAM `.alt` cut off inside
+the QNAME of its first record has no line that marks it as SAM records, so it is read as bare names
+and its last line can flag a contig the old reader left primary.
+
+Two guards keep a damaged file from flagging the wrong contig. If an earlier line other than a
+header line has a tab, the file holds SAM records, and a last line with no tab and no final newline
+is a record cut off inside its QNAME: its prefix could name a primary chromosome, so it flags
+nothing and the loader prints a `[W::bns_restore]` warning naming the file. A read error stops the
+load with an error instead of looking up the partial name, as the `--alt-project` lift loader
+already does. `--alt-project` itself is unaffected: a `.alt` with no SAM record has no line it can
+lift, so it refuses that file before and after. Pinned by `test/unit/test_bns_restore_corrupt.cpp`
+(bare names, header lines and the longest and overlong names at end of file, a truncated SAM
+`.alt` whose cut-off prefix names a primary contig, and a `.alt` that cannot be read) and
+`test/regression/alt_pa_parity.sh` (the bare-name file against the full record, by default and
+under both `--compat` targets, and a truncated SAM `.alt`).
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1484,6 +1510,7 @@ shipped, because parity with that release is its contract (see
 | A stray `>`, `@` or `+` at a `--meth` seed line start broke the seed index | [#1035](https://github.com/fg-labs/bwa-mem3/pull/1035) | — | fork-only (`index --meth` only; a reference with one of these inside a sequence line at an offset that is a multiple of 100, which gave a seed index `mem --meth` refused or failed to build, now gets `N` there in the seed, as does a `\r` inside a sequence line at an offset of 99 modulo 100; every seed index `mem --meth` loaded before, the original-alphabet index and plain `mem` byte-identical by construction) |
 | A FASTA header with a blank after `>` broke `index --meth` | [#1036](https://github.com/fg-labs/bwa-mem3/pull/1036) | — | fork-only, also under `--compat` (`index` of a reference with a header like `> chr1 desc` only: the `.ann` line loses a blank and the loaded name and annotation are unchanged, `mem --meth` now accepts the index, a blanks-only header now loads as `(null)`; every other reference's index byte-identical by construction, malformed names starting with a NUL byte aside) |
 | Seed extension accepted gap costs the vector kernels cannot hold | [#989](https://github.com/fg-labs/bwa-mem3/pull/989) | — | fork-only, also under `--compat` (only where a gap's `o + e` exceeds 255, or `min(h0, 1) + 32640` for the 16-bit tier: those pairs now take the next tier, the scalar kernel last; at `o + e <= 255`, the defaults included, every pair with a seed score `h0 >= o + e - 32640` keeps its routing and output, which covers all output without `--meth`; a `--meth` seed score below that now takes the scalar kernel) |
+| Last `.alt` name with no final newline | [#1009](https://github.com/fg-labs/bwa-mem3/pull/1009) | — | fork-only, also under `--compat` (a `.alt` of bare names with no final newline only: its last name is now flagged ALT; a whole SAM `.alt` is read as before, one cut off inside a later QNAME flags nothing for that line and warns, and one cut off inside its first QNAME is read as bare names) |
 
 ---
 

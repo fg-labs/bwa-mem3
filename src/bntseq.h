@@ -163,9 +163,11 @@ extern "C" {
      * .ann and .amb (the names only label messages), and on the .alt when
      * fp_alt is not NULL (NULL flags no ALT contig). Opens no file, so it
      * never exits on one it cannot open, and leaves fp_pac NULL. A malformed
-     * or unreadable .ann or .amb still ends the process, as in bns_restore. */
+     * or unreadable .ann or .amb, or a read error on the .alt, still ends the
+     * process, as in bns_restore. */
     bntseq_t *bns_restore_metadata_fp(const char *ann_filename, FILE *fp_ann,
-                                      const char *amb_filename, FILE *fp_amb, FILE *fp_alt);
+                                      const char *amb_filename, FILE *fp_amb,
+                                      const char *alt_filename, FILE *fp_alt);
 	/* Build the .pac path bns_restore opens for `prefix` ("<prefix>.pac") into
 	 * `out` (sized `outsz`, e.g. PATH_MAX); aborts if it would not fit. */
 	void bns_pac_path(char *out, size_t outsz, const char *prefix);

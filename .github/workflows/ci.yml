@@ -2849,7 +2849,7 @@ jobs:
           HD_PARITY_WORK_DIR=/tmp/hd-parity \
           bash test/regression/default_hd_parity.sh
 
-      - name: "pa:f: SAM vs --bam parity (ALT-aware fixture)"
+      - name: "ALT-aware fixture: pa:f: SAM vs --bam parity and the .alt last line"
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           ALT_PA_WORK_DIR=/tmp/alt-pa-parity \

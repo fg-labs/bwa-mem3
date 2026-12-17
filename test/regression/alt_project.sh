@@ -879,14 +879,15 @@ exclude_refuse exclude.empty.unusable 'no ALT contig in bad.fa.alt has a usable 
 grep -q 'no nonempty intervals' exclude.empty.unusable.log && fail "empty BED masked the zero-usable error"
 exclude_refuse exclude.unusable 'no ALT contig in bad.fa.alt has a usable alignment' --alt-project keep-alt --alt-project-exclude-bed exclude.bed bad.fa r1.fq r2.fq
 grep -q 'excludes all' exclude.unusable.log && fail "an unusable sidecar was reported as all-excluded"
-# A sidecar that fails to read under the BED option is reported under --alt-project,
-# not under the BED option: a directory opens but its first read fails.
+# A sidecar that fails to read under the BED option is refused when the index
+# loads, before either ALT option reads it: a directory opens but its first read
+# fails, and bns_restore stops the run (#1009).
 for f in exclude.fa.*; do
     [ "$f" = exclude.fa.alt ] || cp "$f" "dirsidecar.fa.${f#exclude.fa.}"
 done
 cp exclude.fa dirsidecar.fa
 mkdir -p dirsidecar.fa.alt
-exclude_refuse exclude.sidecar.read '^\[E::main_mem\] --alt-project: dirsidecar.fa.alt: sidecar read/close failure' \
+exclude_refuse exclude.sidecar.read '^\[bns_restore\] Error reading dirsidecar.fa.alt: ' \
     --alt-project keep-alt --alt-project-exclude-bed exclude.bed dirsidecar.fa r1.fq r2.fq
 
 # Mixed exclusion fixture: two independent loci, each a copy (X1, X2 on chrA)
