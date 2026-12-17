@@ -39,9 +39,9 @@
 # default_hd_parity.sh and meth_sam_output.sh hard-fail rather than SKIP.
 #
 # Scope: the DEFAULT path only -- mem_aln2sam vs mem_aln_to_bam. The third
-# writer, meth_mem_aln_to_bam (src/meth_bam.cpp), carries its own copy of the
-# aux-tag block and is covered by meth_alt_pa_parity.sh next door, whose fixture
-# additionally has to be bisulfite-converted to reach it.
+# writer, meth_mem_aln_to_bam (src/meth_bam.cpp), shares the --bam aux-tag
+# block (bam_writer_append_aln_tags) and is covered by meth_alt_pa_parity.sh
+# next door, whose fixture additionally has to be bisulfite-converted to reach it.
 #
 # Inputs (env vars):
 #   BWA_MEM3          — path to the bwa-mem3 binary under test

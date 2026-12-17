@@ -460,16 +460,6 @@ int meth_bam_writer_close(meth_bam_writer_t *w)
  * alignment run covers < MIN_LONGEST_M_PCT% of the read. */
 static constexpr int MIN_LONGEST_M_PCT = 44;
 
-/* Contig name for an SA:Z hit, "*" when the rid names no contig. The SA:Z
- * block sizes its buffer in one loop and fills it in another; both must agree
- * on the name — and therefore on its length — or the buffer is under-sized, so
- * they share this resolver rather than each repeating the bounds check. */
-static inline const char *meth_sa_ref_name(const bntseq_t *bns, int32_t rid)
-{
-    const char *name = (rid >= 0 && rid < bns->n_seqs) ? bns->anns[rid].name : NULL;
-    return name != NULL ? name : "*";
-}
-
 int meth_mem_aln_to_bam(bam1_t *b,
                         const mem_opt_t *opt, const bntseq_t *bns,
                         const uint8_t *pac,
@@ -709,137 +699,19 @@ int meth_mem_aln_to_bam(bam1_t *b,
      * aliases meth_xm.cpp's own thread-local scratch. */
     if (ret < 0) return -1;
 
-    /* Aux tags — roughly match mem_aln2sam emission order */
-    if (p.n_cigar > 0) {
-        int32_t nm = (int32_t)p.NM;
-        if (bam_aux_append(b, "NM", 'i', sizeof(nm), (const uint8_t *)&nm) < 0) return -1;
-        if (opt->md_mode != MEM_MD_NONE) { // --md none: no MD after the CIGAR
-            const char *md = (const char *)(p.cigar + p.n_cigar);
-            if (bam_aux_append(b, "MD", 'Z', (int)strlen(md) + 1, (const uint8_t *)md) < 0) return -1;
-        }
-    }
-    if (mp && mp->n_cigar > 0) {
-        /* Reused thread-local kstring, grown as needed. */
-        kstring_t *mc = &bs.mc;
-        mc->l = 0;   /* reset the reused scratch; capacity/mc->s persist */
-        /* Propagate OOM: on failure ks_resize leaves the buffer too small, and
-         * kputw/kputc swallow their own failures, so without this the record
-         * could emit with MC silently truncated/omitted. */
-        if (ks_resize(mc, (size_t)mp->n_cigar * 12 + 1) < 0) return -1;   /* worst case: 10 digits + op + NUL */
-        for (int i = 0; i < mp->n_cigar; ++i) {
-            int op = mp->cigar[i] & 0xf;
-            int len = mp->cigar[i] >> 4;
-            if (!(opt->flag & MEM_F_SOFTCLIP) && !mp->is_alt && (op == 3 || op == 4))
-                op = which ? 4 : 3;
-            /* kputw + kputc instead of ksprintf("%d%c"): same bytes, no vsnprintf
-             * (which ran twice per op — measure then format). */
-            kputw(len, mc);
-            kputc("MIDSH"[op], mc);
-        }
-        if (mc->l > 0)
-            if (bam_aux_append(b, "MC", 'Z', (int)mc->l + 1, (const uint8_t *)mc->s) < 0) return -1;
-        /* no free: bs.mc.s persists across records, freed on thread exit */
-    }
-    /* MQ:i — guarded on `mp` alone, not on the MC block's `mp->n_cigar > 0`, so
-     * a mate with no CIGAR still gets its MAPQ. The compat gate is always open
-     * under --meth (fastmap.cpp refuses --compat with --meth) but is read here
-     * anyway so this stays a copy of bam_writer.cpp rather than a divergence. */
-    if (mp && opt->compat->emit_mq) {
-        int32_t mq = (int32_t)mp->mapq;
-        if (bam_aux_append(b, "MQ", 'i', sizeof(mq), (const uint8_t *)&mq) < 0) return -1;
-    }
-    if (p.score >= 0) {
-        int32_t as = (int32_t)p.score;
-        if (bam_aux_append(b, "AS", 'i', sizeof(as), (const uint8_t *)&as) < 0) return -1;
-    }
-    if (p.sub >= 0) {
-        int32_t xs = (int32_t)p.sub;
-        if (bam_aux_append(b, "XS", 'i', sizeof(xs), (const uint8_t *)&xs) < 0) return -1;
-    }
-    if (p.yq1) { // --meth-mapq conversion-blind (only under --meth): the MAPQ without the cap
-        // under the same chimera-QC ceiling as the emitted MAPQ; only when still above it
-        int32_t yq = (int32_t)p.yq1 - 1;
+    /* NM to HN, shared with the --bam writer in the --meth order. D3 (PR-5):
+     * rids, p.XA and p.HN are already stated against the ORIGINAL bns, so SA
+     * and XA names need no f/r rewrite. YQ:i (--meth-mapq conversion-blind)
+     * is the MAPQ without the cap, under the same chimera-QC ceiling as the
+     * emitted MAPQ, written only when still above it. */
+    int32_t yq = -1;
+    if (p.yq1) {
+        yq = (int32_t)p.yq1 - 1;
         if (qc_ceiling && yq > 1) yq = 1;
-        if (yq > (int32_t)mapq && bam_aux_append(b, "YQ", 'i', sizeof(yq), (const uint8_t *)&yq) < 0) return -1;
+        if (yq <= (int32_t)mapq) yq = -1;
     }
-    if (p.alt_source_rid_plus1 > 0 && !(flag16 & BAM_FUNMAP)) {
-        const char *source = bns->anns[p.alt_source_rid_plus1 - 1].name;
-        if (bam_aux_append(b, "XL", 'Z', (int)strlen(source) + 1, (const uint8_t *)source) < 0) return -1;
-    }
-    if (p.OA != NULL) {
-        if (bam_aux_append(b, "OA", 'Z', (int)strlen(p.OA) + 1, (const uint8_t *)p.OA) < 0) return -1;
-    }
-    if (bwa_rg_id[0]) {
-        if (bam_aux_append(b, "RG", 'Z', (int)strlen(bwa_rg_id) + 1, (const uint8_t *)bwa_rg_id) < 0) return -1;
-    }
-    /* SA:Z (other primary hits) and pa:f — mirrors mem_aln2sam, which emits
-     * both only for non-secondary records and in this order.
-     *
-     * D3 (PR-5), SA:Z only: rids are already ORIGINAL, so the contig name comes
-     * straight from bns->anns (no f/r→chrom rewrite). */
-    if (!(p.flag & 0x100)) {
-        int has_other = 0;
-        for (int i = 0; i < n_alns; ++i)
-            if (i != which && !(list[i].flag & 0x100)) { has_other = 1; break; }
-        if (has_other) {
-            kstring_t *sa = &bs.sa;
-            sa->l = 0;   /* reset the reused scratch; capacity/sa->s persist */
-            /* Propagate OOM like the MC:Z path above: kputs/kputw/kputc swallow
-             * their own failures, so without pre-sizing the record could emit
-             * with SA silently truncated/omitted. Worst case per hit: rname +
-             * n_cigar*(10 digits + op) + 64 (pos/strand/mapq/NM/commas/;). Both
-             * loops resolve the name through meth_sa_ref_name so the length
-             * measured here is the length written below. */
-            size_t max_sa_len = 0;
-            for (int i = 0; i < n_alns; ++i) {
-                if (i == which || (list[i].flag & 0x100)) continue;
-                const mem_aln_t *r = &list[i];
-                max_sa_len += strlen(meth_sa_ref_name(bns, r->rid))
-                            + (size_t)r->n_cigar * 12 + 64;
-            }
-            if (ks_resize(sa, max_sa_len + 1) < 0) return -1;
-            for (int i = 0; i < n_alns; ++i) {
-                const mem_aln_t *r = &list[i];
-                if (i == which || (r->flag & 0x100)) continue;
-                const char *r_name = meth_sa_ref_name(bns, r->rid);
-                kputs(r_name, sa); kputc(',', sa);
-                kputl(r->pos + 1, sa); kputc(',', sa);
-                kputc("+-"[r->is_rev], sa); kputc(',', sa);
-                for (int k = 0; k < r->n_cigar; ++k) {
-                    kputw(r->cigar[k] >> 4, sa);
-                    kputc("MIDSH"[r->cigar[k] & 0xf], sa);
-                }
-                kputc(',', sa); kputw(r->mapq, sa);
-                kputc(',', sa); kputw(r->NM, sa);
-                kputc(';', sa);
-            }
-            if (sa->l > 0)
-                if (bam_aux_append(b, "SA", 'Z', (int)sa->l + 1, (const uint8_t *)sa->s) < 0) return -1;
-            /* no free: bs.sa.s persists across records, freed on thread exit */
-        }
-        if (p.alt_sc > 0) {
-            /* Same shared value as the SAM-text and --bam writers; see
-             * bwa_pa_tag_value. --compat is refused under --meth, but a
-             * --meth --bam consumer still has to see the SAM rendering. */
-            float pa_f = bwa_pa_tag_value(p.score, p.alt_sc);
-            if (bam_aux_append(b, "pa", 'f', sizeof(pa_f), (const uint8_t *)&pa_f) < 0) return -1;
-        }
-    }
-    /* XA:Z — D3 (PR-5): p.XA is produced by mem_gen_alt against the ORIGINAL
-     * bns, so its `name,+/-pos,cigar,NM;` entries already carry original contig
-     * names. No f/r prefix stripping or chrom rewrite is needed; emit verbatim.
-     * Named XB under -u, as in the other writers. */
-    if (p.XA != NULL) {
-        if (bam_aux_append(b, (opt->flag & MEM_F_XB) ? "XB" : "XA", 'Z', (int)strlen(p.XA) + 1, (const uint8_t *)p.XA) < 0) return -1;
-    }
-    /* HN:i — the same mem_gen_alt call that fills p.XA fills p.HN, so this
-     * counts the hits XA enumerates. Like XA above it is already stated against
-     * the ORIGINAL bns, so the doubled C->T/G->A reference does not double-count
-     * it. See the MQ:i note above re: the compat gate. */
-    if (p.HN >= 0 && opt->compat->emit_hn) {
-        int32_t hn = (int32_t)p.HN;
-        if (bam_aux_append(b, "HN", 'i', sizeof(hn), (const uint8_t *)&hn) < 0) return -1;
-    }
+    if (bam_writer_append_aln_tags(b, opt, bns, n_alns, list, which, &p, mp, flag16,
+                                   &bs.mc, &bs.sa, 1, yq) < 0) return -1;
     /* Bismark-compatible XR:Z (read conversion) emitted on every record;
      * XG:Z (genome strand) and XM:Z (methylation call string) only on
      * mapped records. Each is additionally gated on its --meth-tags bit, and

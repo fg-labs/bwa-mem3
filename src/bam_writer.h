@@ -77,6 +77,18 @@ int bam_writer_push_aln(bseq1_t *s,
                         int n_alns, const mem_aln_t *list, int which,
                         const mem_aln_t *m);
 
+/* The alignment's tags, NM to HN, written by both mem_aln_to_bam (--bam) and
+ * meth_mem_aln_to_bam (--meth): `p` is list[which] with the record's flags, `mp`
+ * the mate (or NULL), `flag16` the record's BAM flag, `mc` and `sa` reused
+ * scratch. `meth` selects the --meth order, which adds YQ:i when `yq` >= 0 and
+ * writes XL and OA before RG; --bam writes them after pa. Returns -1 on OOM. */
+int bam_writer_append_aln_tags(struct bam1_t *b, const mem_opt_t *opt,
+                               const bntseq_t *bns, int n_alns,
+                               const mem_aln_t *list, int which,
+                               const mem_aln_t *p, const mem_aln_t *mp,
+                               uint16_t flag16, kstring_t *mc, kstring_t *sa,
+                               int meth, int32_t yq);
+
 /* Append two groups of aux tags that mem_aln2sam emits unconditionally from
  * the SAM-text path (so BAM and SAM carry the same auxiliary information):
  *   1. Tags parsed from `s->comment` (FASTQ-carried SAM tokens under -C; in

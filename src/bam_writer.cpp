@@ -292,20 +292,34 @@ static int append_sam_aux_tokens(struct bam1_t *b, const char *s, int meth_mode)
     return 0;
 }
 
-/* One aux field appended to the record with no capacity check: the bytes
- * bam_aux_append writes (the tag, the type, then `len` bytes of `data`), for a
- * field whose room the caller reserved through bam_set1's l_aux (mem_aln_to_bam
- * checks the reserve once, after bam_set1). */
-static inline void aux_put_reserved(bam1_t *b, char t0, char t1, char type, const void *data, size_t len)
+/* One aux field appended to the record: the bytes bam_aux_append writes (the
+ * tag, the type, then `len` bytes of `data`), without its call when the record
+ * has the room. mem_aln_to_bam reserves that room for its leading tags through
+ * bam_set1's l_aux; the --meth writer reserves none and takes bam_aux_append. */
+static inline int aux_put(bam1_t *b, char t0, char t1, char type, const void *data, size_t len)
 {
+    if ((size_t)b->m_data - (size_t)b->l_data < 3 + len) {
+        const char tag[2] = {t0, t1};
+        return bam_aux_append(b, tag, type, (int)len, (const uint8_t *)data);
+    }
     uint8_t *cp = b->data + b->l_data;
     cp[0] = (uint8_t)t0; cp[1] = (uint8_t)t1; cp[2] = (uint8_t)type;
     memcpy(cp + 3, data, len);
     b->l_data += (int)(3 + len);
+    return 0;
 }
-static inline void aux_put_reserved_i32(bam1_t *b, char t0, char t1, int32_t v)
+static inline int aux_put_i32(bam1_t *b, char t0, char t1, int32_t v)
 {
-    aux_put_reserved(b, t0, t1, 'i', &v, sizeof(v));
+    return aux_put(b, t0, t1, 'i', &v, sizeof(v));
+}
+
+/* Contig name for an SA:Z hit, "*" when the rid names no contig. The SA:Z
+ * block sizes its buffer in one loop and fills it in another; both must agree
+ * on the name -- and therefore on its length -- or the buffer is under-sized. */
+static inline const char *sa_ref_name(const bntseq_t *bns, int32_t rid)
+{
+    const char *name = (rid >= 0 && rid < bns->n_seqs) ? bns->anns[rid].name : NULL;
+    return name != NULL ? name : "*";
 }
 
 int mem_aln_to_bam(struct bam1_t *b,
@@ -407,8 +421,8 @@ int mem_aln_to_bam(struct bam1_t *b,
         }
     }
     const size_t l_seq_bytes = (l_emit + 1) / 2;
-    /* Room for the tags every record starts with, so they are written without a
-     * capacity check each (aux_put_reserved): NM, MD, MC (at most 11 bytes per
+    /* Room for the tags every record starts with, so they are written without
+     * growing the record (aux_put): NM, MD, MC (at most 11 bytes per
      * mate op), MQ, AS, XS and RG, each with its 3-byte tag and type and a
      * string's NUL. An upper bound; the tags after them grow the record as
      * before. */
@@ -460,14 +474,30 @@ int mem_aln_to_bam(struct bam1_t *b,
         b->l_data += (int)(l_seq_bytes + l_emit);
     }
 
-    if (p.n_cigar > 0) {
-        aux_put_reserved_i32(b, 'N', 'M', (int32_t)p.NM);
-        if (md) aux_put_reserved(b, 'M', 'D', 'Z', md, md_len + 1);
+    if (bam_writer_append_aln_tags(b, opt, bns, n_alns, list, which, &p, mp, flag16,
+                                   &bs.mc, &bs.sa, 0, -1) < 0) return -1;
+    if (bam_writer_append_generic_aux(b, s, opt, bns, p.rid) < 0) return -1;
+
+    return 0;
+}
+
+extern "C" int bam_writer_append_aln_tags(struct bam1_t *b, const mem_opt_t *opt,
+                                          const bntseq_t *bns, int n_alns,
+                                          const mem_aln_t *list, int which,
+                                          const mem_aln_t *p, const mem_aln_t *mp,
+                                          uint16_t flag16, kstring_t *mc, kstring_t *sa,
+                                          int meth, int32_t yq)
+{
+    if (p->n_cigar > 0) {
+        if (aux_put_i32(b, 'N', 'M', (int32_t)p->NM) < 0) return -1;
+        if (opt->md_mode != MEM_MD_NONE) { // --md none: no MD after the CIGAR
+            const char *md = (const char *)(p->cigar + p->n_cigar);
+            if (aux_put(b, 'M', 'D', 'Z', md, strlen(md) + 1) < 0) return -1;
+        }
     }
     if (mp && mp->n_cigar > 0) {
         /* Dynamic buffer: CIGARs with >~800 ops would silently truncate a
          * fixed stack buffer. Reused thread-local kstring, grown as needed. */
-        kstring_t *mc = &bs.mc;
         mc->l = 0;   /* reset the reused scratch; capacity/mc->s persist */
         /* Propagate OOM: on failure ks_resize leaves the buffer too small, and
          * kputw/kputc swallow their own failures, so without this the record
@@ -483,21 +513,35 @@ int mem_aln_to_bam(struct bam1_t *b,
             kputw(len, mc);
             kputc("MIDSH"[op], mc);
         }
-        if (mc->l > 0) aux_put_reserved(b, 'M', 'C', 'Z', mc->s, mc->l + 1);
-        /* no free: bs.mc.s persists across records, freed on thread exit */
+        if (mc->l > 0 && aux_put(b, 'M', 'C', 'Z', mc->s, mc->l + 1) < 0) return -1;
+        /* no free: mc->s persists across records, freed on thread exit */
     }
-    if (mp && opt->compat->emit_mq) aux_put_reserved_i32(b, 'M', 'Q', (int32_t)mp->mapq);
-    if (p.score >= 0) aux_put_reserved_i32(b, 'A', 'S', (int32_t)p.score);
-    if (p.sub >= 0) aux_put_reserved_i32(b, 'X', 'S', (int32_t)p.sub);
-    if (rg_len) aux_put_reserved(b, 'R', 'G', 'Z', bwa_rg_id, rg_len + 1);
+    /* MQ:i on `mp` alone, not on the MC block's n_cigar, so a mate with no CIGAR still gets it. */
+    if (mp && opt->compat->emit_mq && aux_put_i32(b, 'M', 'Q', (int32_t)mp->mapq) < 0) return -1;
+    if (p->score >= 0 && aux_put_i32(b, 'A', 'S', (int32_t)p->score) < 0) return -1;
+    if (p->sub >= 0 && aux_put_i32(b, 'X', 'S', (int32_t)p->sub) < 0) return -1;
+    if (yq >= 0 && aux_put_i32(b, 'Y', 'Q', yq) < 0) return -1;
+    /* XL:Z (the ALT a lifted hit came from) and OA:Z (--alt-project primary: a
+     * demoted read's ALT hit): --meth writes them before RG, --bam after pa. */
+    auto put_xl_oa = [&]() -> int {
+        if (p->alt_source_rid_plus1 > 0 && !(flag16 & BAM_FUNMAP)) {
+            const char *source = bns->anns[p->alt_source_rid_plus1 - 1].name;
+            if (bam_aux_append(b, "XL", 'Z', (int) bns_name_len(bns, p->alt_source_rid_plus1 - 1) + 1, (const uint8_t *) source) < 0) return -1;
+        }
+        if (p->OA != NULL) {
+            if (bam_aux_append(b, "OA", 'Z', (int) strlen(p->OA) + 1, (const uint8_t *) p->OA) < 0) return -1;
+        }
+        return 0;
+    };
+    if (meth && put_xl_oa() < 0) return -1;
+    if (bwa_rg_id[0] && aux_put(b, 'R', 'G', 'Z', bwa_rg_id, strlen(bwa_rg_id) + 1) < 0) return -1;
     /* SA:Z (other primary hits) and pa:f — mirrors mem_aln2sam, which emits
      * both only for non-secondary records and in this order. */
-    if (!(p.flag & 0x100)) {
+    if (!(p->flag & 0x100)) {
         int has_other = 0;
         for (int i = 0; i < n_alns; ++i)
             if (i != which && !(list[i].flag & 0x100)) { has_other = 1; break; }
         if (has_other) {
-            kstring_t *sa = &bs.sa;
             sa->l = 0;   /* reset the reused scratch; capacity/sa->s persist */
             /* Propagate OOM like the MC:Z path above: kputs/kputw/kputc swallow
              * their own failures, so without pre-sizing the record could emit
@@ -506,13 +550,13 @@ int mem_aln_to_bam(struct bam1_t *b,
             size_t max_sa_len = 0;
             for (int i = 0; i < n_alns; ++i) {
                 if (i == which || (list[i].flag & 0x100)) continue;
-                max_sa_len += bns_name_len(bns, list[i].rid) + (size_t)list[i].n_cigar * 12 + 64;
+                max_sa_len += strlen(sa_ref_name(bns, list[i].rid)) + (size_t)list[i].n_cigar * 12 + 64;
             }
             if (ks_resize(sa, max_sa_len + 1) < 0) return -1;
             for (int i = 0; i < n_alns; ++i) {
                 const mem_aln_t *r = &list[i];
                 if (i == which || (r->flag & 0x100)) continue;
-                kputsn(bns->anns[r->rid].name, (int)bns_name_len(bns, r->rid), sa); kputc(',', sa);
+                kputs(sa_ref_name(bns, r->rid), sa); kputc(',', sa);
                 kputl(r->pos + 1, sa); kputc(',', sa);
                 kputc("+-"[r->is_rev], sa); kputc(',', sa);
                 for (int k = 0; k < r->n_cigar; ++k) {
@@ -525,33 +569,24 @@ int mem_aln_to_bam(struct bam1_t *b,
             }
             if (sa->l > 0)
                 if (bam_aux_append(b, "SA", 'Z', (int)sa->l + 1, (const uint8_t *)sa->s) < 0) return -1;
-            /* no free: bs.sa.s persists across records, freed on thread exit */
+            /* no free: sa->s persists across records, freed on thread exit */
         }
-        if (p.alt_sc > 0) {
+        if (p->alt_sc > 0) {
             /* The float32 the SAM token decodes to, not the raw quotient —
              * --bam is a container choice, not a content change. Shared with
              * the SAM-text writer; see bwa_pa_tag_value. */
-            float pa_f = bwa_pa_tag_value(p.score, p.alt_sc);
+            float pa_f = bwa_pa_tag_value(p->score, p->alt_sc);
             if (bam_aux_append(b, "pa", 'f', sizeof(pa_f), (const uint8_t *)&pa_f) < 0) return -1;
         }
     }
-    if (p.alt_source_rid_plus1 > 0 && !(flag16 & BAM_FUNMAP)) {
-        const char *source = bns->anns[p.alt_source_rid_plus1 - 1].name;
-        if (bam_aux_append(b, "XL", 'Z', (int) bns_name_len(bns, p.alt_source_rid_plus1 - 1) + 1, (const uint8_t *) source) < 0) return -1;
+    if (!meth && put_xl_oa() < 0) return -1;
+    if (p->XA != NULL) {   /* XB under -u, as in the SAM writer */
+        if (bam_aux_append(b, (opt->flag & MEM_F_XB) ? "XB" : "XA", 'Z', (int)strlen(p->XA) + 1, (const uint8_t *)p->XA) < 0) return -1;
     }
-    if (p.OA != NULL) {   /* --alt-project primary: a demoted read's ALT hit */
-        if (bam_aux_append(b, "OA", 'Z', (int) strlen(p.OA) + 1, (const uint8_t *) p.OA) < 0) return -1;
-    }
-    if (p.XA != NULL) {   /* XB under -u, as in the SAM writer */
-        if (bam_aux_append(b, (opt->flag & MEM_F_XB) ? "XB" : "XA", 'Z', (int)strlen(p.XA) + 1, (const uint8_t *)p.XA) < 0) return -1;
-    }
-    if (p.HN >= 0 && opt->compat->emit_hn) {
-        int32_t hn = (int32_t)p.HN;
+    if (p->HN >= 0 && opt->compat->emit_hn) {
+        int32_t hn = (int32_t)p->HN;
         if (bam_aux_append(b, "HN", 'i', sizeof(hn), (const uint8_t *)&hn) < 0) return -1;
     }
-
-    if (bam_writer_append_generic_aux(b, s, opt, bns, p.rid) < 0) return -1;
-
     return 0;
 }
 
