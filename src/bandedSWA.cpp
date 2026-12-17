@@ -5354,7 +5354,9 @@ static inline __m128i shuffle_lut_lowidx8(__m128i tbl, __m128i idx)
         h11 = _mm_max_epi16(m11, e11);                                  \
         h11 = _mm_max_epi16(h11, f11);                                  \
         /* Gaps open from m11 (bwa-mem2 convention), not h11: m11 does not \
-         * depend on the carried f, so this recurrence is naturally short. */ \
+         * depend on the carried f, so this recurrence is naturally short. \
+         * The subtraction wraps: bwamem.cpp's bsw16_gap_fits keeps m11 - oe \
+         * above INT16_MIN by routing larger gap costs to the scalar tier. */ \
         __m128i temp128 = _mm_sub_epi16(m11, oe_ins128);                \
         __m128i val128  = _mm_max_epi16(temp128, zero128);              \
         e11 = _mm_sub_epi16(e11, e_ins128);                             \

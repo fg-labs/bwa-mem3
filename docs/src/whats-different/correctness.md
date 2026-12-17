@@ -1071,6 +1071,61 @@ arm, lane compaction off and on: the 128-bit kernel on arm64, the build's AVX2 o
 kernel on x86) and `test/regression/mem_extend_cli.sh` (`-B 128` clips a mismatch three bases
 from either end of the read, on both strands).
 
+## Seed extension accepted gap costs its vector kernels cannot hold (PR #989) {#extension-gap-costs}
+
+Seed extension sends a pair to the 8-bit kernel when its lengths, seed score, band and z-drop fit
+(`bsw8_envelope_ok`), else to the 16-bit kernel when its lengths and score fit, else to the scalar
+one. Neither rule looked at the gap costs. The 8-bit kernels hold each gap's open plus extend in a
+byte, so a sum of 256 became 0, a free gap open: at `-O 255 -E 1` or `-O 6 -E 250` a 150 bp read
+with a one-base deletion came out `53M1D97M`, where bwa reports `53S97M` and a supplementary
+`55M95H`. The 128-bit 16-bit kernel opens a gap by subtracting open plus extend, with wraparound,
+from a diagonal score that can be slightly negative (`1 - B` past a mismatch, or a negative `--meth`
+seed score), so at `-O 32765 -E 1` (default `-B 4`) the gap opened near 32767 and records came out
+with `AS:i:32767` and indels bwa does not report; above 32767 the constant itself wraps
+(`-O 40000`). That kernel is built for NEON and for the x86 SSE4.1, SSE4.2 and AVX tiers, but `mem`
+refuses an x86 tier below AVX2, so in practice it runs on arm64 only. The AVX2 and AVX-512BW 16-bit
+kernels floor the diagonal at 0 and open gaps with a saturating subtraction, so they do not show the
+`-O 32765` case, but their gap extends and their first row and column still use signed 16-bit
+arithmetic, which goes wrong once a cost passes 32767 (`-O 40000`, `-O 6 -E 40000`).
+
+The 8-bit gate now also requires `o + e <= 255` on both gaps (the bound mate rescue applies,
+`kswv_gap_costs_fit`), and the 16-bit tier `min(h0, 1) + INT8_MIN - (o + e) >= INT16_MIN` on both,
+the lowest diagonal score a gap opens from minus its cost (`o + e <= 32641` for a positive seed
+score, less for the negative seeds of `--meth`); a pair that fails goes to the next tier, the
+scalar kernel last. That kernel has no lane width to overflow: it computes in `int` exactly as
+bwa's `ksw_extend2` does, so it is exact while a gap's cost over the pair's length fits an `int`,
+and past that (an `-E` near 2^31 divided by the pair's length) it overflows as bwa does. The bound
+is taken from the 128-bit kernel and applied on every SIMD tier: it is below 32768, so it also
+keeps the AVX2 and AVX-512BW kernels' costs in range, and routing does not depend on the tier.
+First proposed in [#958](https://github.com/fg-labs/bwa-mem3/pull/958).
+
+Routing changes only at those costs, and for `--meth` seed scores below the 16-bit bound. That
+bound is `o + e <= min(h0, 1) + 32640`, so with `o + e <= 255` (the defaults included) a pair keeps
+its tier whenever its seed score `h0` is at least `o + e - 32640`. Every non-negative seed score
+does, so output without `--meth`, and every pair with a non-negative seed score under it, is
+byte-identical by construction at those costs. Under `--meth` a seed score can be negative, and
+one below `o + e - 32640` (below -32385 at any such cost) used to pass the 16-bit gate whenever
+`minval` was non-negative and now takes the scalar kernel, the reference the vector kernels are
+tested against; such a pair's output changes only where the 16-bit kernel's result differed from
+it. Clamping `h0` instead would keep those pairs on the 16-bit tier but turn the seed's diagonal
+into a local restart, which changes the alignment itself, so the bound is applied as is.
+
+Measured on an Apple M1 Max (arm64, NEON tier, Apple clang 21) with 80 simulated reads of
+340-2,000 bp (about 1% substitutions and up to three 1-3 bp indels each) from a 3 kb slice of
+GRCh38 chr20, compared with bwa 0.7.19 on columns 1-6,
+`NM`, `MD` and `AS`: at `-O 255 -E 1`, `-O 6 -E 250`, `-O 32765 -E 1`, `-O 32766 -E 1`,
+`-O 40000 -E 1` and `-O 6 -E 32000` every one of bwa's 194 records is now matched, where before
+19, 17, 17, 33, 190 and 11 were not; at `-O 254 -E 1` and the defaults both builds match it on
+every record. The `-O 32765` and `-O 32766` differences before the fix come from the 128-bit
+16-bit kernel (21 and 39 records differ with the 8-bit tier off), so they are arm64-only: the AVX2
+and AVX-512BW kernels floor the diagonal at 0. Pinned
+by `test/regression/mem_extend_cli.sh` (a read with a 2-base deletion at `-O 255 -E 1` splits into
+two records, as in bwa; a 41-base seed followed by 300 mismatches stays `41M300S` at
+`-O 32766 -E 1`), `test/unit/test_ext_tier_partition.cpp` (each bound from both sides, on either
+gap, with a positive and a negative seed score) and `test/unit/test_bandedswa_gap_bound.cpp` (the
+kernels against the scalar one: `getScores16` at the 16-bit bound with the cost in the open or the
+extend, and on arm64 one past it, where it differs; `getScores8` at `o + e == 255`).
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1130,6 +1185,7 @@ shipped, because parity with that release is its contract (see
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
+| Seed extension accepted gap costs the vector kernels cannot hold | [#989](https://github.com/fg-labs/bwa-mem3/pull/989) | — | fork-only, also under `--compat` (only where a gap's `o + e` exceeds 255, or `min(h0, 1) + 32640` for the 16-bit tier: those pairs now take the next tier, the scalar kernel last; at `o + e <= 255`, the defaults included, every pair with a seed score `h0 >= o + e - 32640` keeps its routing and output, which covers all output without `--meth`; a `--meth` seed score below that now takes the scalar kernel) |
 
 ---
 

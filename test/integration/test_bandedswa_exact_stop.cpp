@@ -199,7 +199,8 @@ void check_stop(const Tier &tier, const std::vector<ExtScoring> &scs, std::mt199
                      * cases' pairs are meant to lie past it (scale, h0 past 255). */
                     if (width == 8) {
                         fit_envelope(p, step);
-                        outside += !bsw8_envelope_ok((int) p.target.size(), (int) p.query.size(), w, step, sc.zdrop, p.h0);
+                        outside += !bsw8_envelope_ok((int) p.target.size(), (int) p.query.size(), w, step, sc.zdrop, p.h0,
+                                                  sc.o_del, sc.e_del, sc.o_ins, sc.e_ins);
                     }
                     ptrs.push_back(&p);
                 }

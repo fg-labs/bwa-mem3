@@ -596,7 +596,7 @@ TEST_CASE("bandedSWA 8-bit tier dispatch past the int8 band limit gives the scal
     // The routing envelope must admit some pair at the limit, or the generator below finds
     // none. Only the dev A/B hook BWAMEM3_DISABLE_BSW8=1 (read once per process) may close
     // it: skip, visibly, then. Any other rejection is a routing regression, so fail.
-    if (!bsw8_envelope_ok(40, 20, lim, sc.a, sc.zdrop, 10)) {
+    if (!bsw8_envelope_ok(40, 20, lim, sc.a, sc.zdrop, 10, sc.o_del, sc.e_del, sc.o_ins, sc.e_ins)) {
         const char *off = getenv("BWAMEM3_DISABLE_BSW8");
         REQUIRE_MESSAGE((off != nullptr && atoi(off) != 0),
                         "the 8-bit routing envelope rejects a pair it must admit at w = " << lim);
@@ -628,7 +628,7 @@ TEST_CASE("bandedSWA 8-bit tier dispatch past the int8 band limit gives the scal
                     ExtPair p;
                     const int len2 = 1 + (int)(rng() % 150), len1 = len2 + (int)(rng() % 140);
                     p.h0 = 1 + (int)(rng() % 90);
-                    if (!bsw8_envelope_ok(len1, len2, lim, sc.a, sc.zdrop, p.h0)) continue;
+                    if (!bsw8_envelope_ok(len1, len2, lim, sc.a, sc.zdrop, p.h0, sc.o_del, sc.e_del, sc.o_ins, sc.e_ins)) continue;
                     p.target.resize(len1);
                     for (auto &c : p.target) c = (uint8_t)(rng() % 4);
                     p.query.resize(len2);
