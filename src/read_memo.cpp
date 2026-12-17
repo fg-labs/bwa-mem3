@@ -219,8 +219,15 @@ static inline bool readmemo_pair_eq(const bseq1_t *a1, const bseq1_t *a2,
  * overlap there. It makes read_memo_prepass safe for any caller that does run
  * two at once. The read_memo_state a pre-pass fills is the caller's, and each
  * caller passes a distinct one. */
-static std::mutex g_prepass_mtx;
-static robin_hood::unordered_flat_map<uint64_t, int32_t> g_map;
+/* Both never destroyed, as every mutex the workers lock (utils.h,
+ * err_fatal_quick): the read step runs a pre-pass while the workers align.
+ * Built on first use, so no static initializer can see them unbuilt. */
+static std::mutex &g_prepass_mtx() { static std::mutex *m = new std::mutex; return *m; }
+static robin_hood::unordered_flat_map<uint64_t, int32_t> &g_map()
+{
+    static auto *m = new robin_hood::unordered_flat_map<uint64_t, int32_t>;
+    return *m;
+}
 static int32_t *g_chain_next = NULL;                     /* module scratch, grown in place */
 static int64_t  g_chain_cap  = 0;
 
@@ -326,7 +333,7 @@ read_memo_result read_memo_prepass(const mem_opt_t *opt, const bseq1_t *seqs,
     xassert(n > 0 && (n & 1) == 0, "read_memo_prepass requires n>0 and even n");
     /* g_map / g_chain_next are shared (see above). probe_ns is measured after
      * the lock, so it is the pre-pass's own cost, not time spent waiting. */
-    std::lock_guard<std::mutex> prepass_lock(g_prepass_mtx);
+    std::lock_guard<std::mutex> prepass_lock(g_prepass_mtx());
     const auto t0 = std::chrono::steady_clock::now();
     const int npairs = n >> 1;
     readmemo_state_grow(st, npairs);
@@ -341,8 +348,9 @@ read_memo_result read_memo_prepass(const mem_opt_t *opt, const bseq1_t *seqs,
         memset(st->rep_pair, 0xff, (size_t)npairs * sizeof(int32_t));
         return read_memo_result{ (int64_t)npairs, 0, 0 };
     }
-    g_map.clear();                     /* retains capacity; reserve is a no-op after chunk 1 */
-    g_map.reserve((size_t)npairs);
+    auto &fpmap = g_map();
+    fpmap.clear();                     /* retains capacity; reserve is a no-op after chunk 1 */
+    fpmap.reserve((size_t)npairs);
 
     int64_t dup = 0;
     uint64_t compares = 0;
@@ -350,8 +358,8 @@ read_memo_result read_memo_prepass(const mem_opt_t *opt, const bseq1_t *seqs,
         const bseq1_t *r1 = &seqs[2 * i], *r2 = &seqs[2 * i + 1];
         const uint64_t fp = readmemo_pair_hash(r1, r2);
         int32_t rep = -1;
-        auto it = g_map.find(fp);
-        if (it != g_map.end()) {
+        auto it = fpmap.find(fp);
+        if (it != fpmap.end()) {
             for (int32_t c = it->second; c >= 0; c = g_chain_next[c]) {
                 compares++;
                 if (readmemo_pair_eq(&seqs[2 * c], &seqs[2 * c + 1], r1, r2)) { rep = c; break; }
@@ -364,8 +372,8 @@ read_memo_result read_memo_prepass(const mem_opt_t *opt, const bseq1_t *seqs,
         } else {
             st->role[i] = READ_MEMO_ROLE_REP;
             st->rep_pair[i] = -1;
-            g_chain_next[i] = (it != g_map.end()) ? it->second : -1;
-            g_map[fp] = i;                               /* new chain head */
+            g_chain_next[i] = (it != fpmap.end()) ? it->second : -1;
+            fpmap[fp] = i;                               /* new chain head */
         }
     }
 
@@ -421,7 +429,8 @@ static const uint64_t       NET_PROBE_MAX_PAIRS = 10000000;
 static std::atomic<int>     g_net_incumbent{0};
 static std::atomic<int64_t> g_net_since_latch{0};
 
-static std::mutex g_net_mtx;
+/* Never destroyed, as every mutex the workers lock (utils.h, err_fatal_quick). */
+static std::mutex &g_net_mtx() { static std::mutex *m = new std::mutex; return *m; }
 /* Welford accumulators of per-pair cost (ns), split by arm state. */
 struct ReadMemoAcc { uint64_t n; double mean, m2; };
 static ReadMemoAcc g_on  = {0, 0.0, 0.0};
@@ -467,7 +476,7 @@ static void readmemo_reprobe(int64_t pairs)
     const int64_t period = readmemo_cfg().reprobe_pairs;
     if (period <= 0) return;
     if (g_net_since_latch.fetch_add(pairs, std::memory_order_relaxed) + pairs < period) return;
-    std::lock_guard<std::mutex> lk(g_net_mtx);
+    std::lock_guard<std::mutex> lk(g_net_mtx());
     if (g_net_state.load(std::memory_order_relaxed) == NET_MEASURING) return;
     if (g_net_since_latch.load(std::memory_order_relaxed) < period) return;
     g_on = ReadMemoAcc{0, 0.0, 0.0}; g_off = ReadMemoAcc{0, 0.0, 0.0};
@@ -491,7 +500,7 @@ int read_memo_should_arm(int64_t dup_pairs, int64_t pairs)
     const int st = g_net_state.load(std::memory_order_relaxed);
     if (st == NET_LATCH_ON)  return 1;
     if (st == NET_LATCH_OFF) return 0;
-    std::lock_guard<std::mutex> lk(g_net_mtx);
+    std::lock_guard<std::mutex> lk(g_net_mtx());
     const int st2 = g_net_state.load(std::memory_order_relaxed);
     if (st2 != NET_MEASURING) return st2 == NET_LATCH_ON ? 1 : 0;
     return ((g_meas_arm++ & 1ULL) == 0ULL) ? 1 : 0;   /* arm even, unarm odd */
@@ -514,7 +523,7 @@ void read_memo_controller_observe(const read_memo_result &r, uint64_t align_ns,
      * state back to MEASURING within this call. */
     readmemo_reprobe(r.pairs);
 
-    std::lock_guard<std::mutex> lk(g_net_mtx);
+    std::lock_guard<std::mutex> lk(g_net_mtx());
     if (g_net_state.load(std::memory_order_relaxed) != NET_MEASURING) return;
 
     /* Only dup-bearing chunks inform the A/B: a dup-free chunk is never armed
@@ -577,14 +586,14 @@ void read_memo_controller_observe(const read_memo_result &r, uint64_t align_ns,
 
 uint64_t read_memo_last_compares_for_testing(void)
 {
-    std::lock_guard<std::mutex> lk(g_prepass_mtx);
+    std::lock_guard<std::mutex> lk(g_prepass_mtx());
     return g_last_compares;
 }
 
 void read_memo_reset_for_testing(void)
 {
     {
-        std::lock_guard<std::mutex> lk(g_net_mtx);
+        std::lock_guard<std::mutex> lk(g_net_mtx());
         g_net_state.store(NET_MEASURING, std::memory_order_relaxed);
         g_net_incumbent.store(0, std::memory_order_relaxed);
         g_net_since_latch.store(0, std::memory_order_relaxed);
@@ -598,7 +607,7 @@ void read_memo_reset_for_testing(void)
     }
     /* The pre-pass reads the skip counter under g_prepass_mtx, not g_net_mtx;
      * taken after g_net_mtx is released, so the two locks never nest. */
-    std::lock_guard<std::mutex> plk(g_prepass_mtx);
+    std::lock_guard<std::mutex> plk(g_prepass_mtx());
     g_auto_skip_left = 0;
     g_last_compares = 0;
 }

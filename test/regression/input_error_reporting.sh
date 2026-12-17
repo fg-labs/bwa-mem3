@@ -36,7 +36,14 @@
 #     (BGZF read serially and by decode workers): exit 1 with the reader's
 #     error as the last stderr line, the SAM header on stdout and no
 #     alignment records -- never an empty run that exits 0;
-#   - a malformed record in a later batch (-K): exit 1, error last;
+#   - a malformed record in a later batch (-K): exit 1, error last; and in a
+#     later batch of pairs at -t 4 with stdout read late, while the workers
+#     still align the batch before it: exit 1 with the one error last and
+#     the SAM text ending on a whole record, on 20 runs, and on 10 more under
+#     --legacy-reader (5 and 3 off macOS), and 10 more (3) under
+#     --legacy-reader with a gzip CRC error at the end of R1; mates with
+#     different names in a later batch, which several workers find at once:
+#     the same, on 10 runs (5 off macOS);
 #   - a malformed record in a later single-end slice of the first batch: exit
 #     1, error last, and the records of the slices before it written, in order;
 #   - --legacy-reader (no read-ahead) with a malformed first record: exit 1
@@ -532,6 +539,133 @@ BWA_MEM3_BGZF_THREADS=2 expect "truncated BGZF input, decode workers" 1 "$E1" fa
 read_ahead_ran "truncated BGZF input, decode workers" '[0000] bgzf_threads: 2 decode workers started'
 # -K 1000 reads 10 records a batch, so the bad record is read in batch 3.
 expect "malformed record in a later batch (-K)" 1 "$E1" last -- -K 1000 "$R" "$W/bad_last.fq"
+# The same in a later batch of pairs while -t 4 workers still align the batch
+# before it, with stdout read late, as by a sort downstream: exit 1 on every
+# run, with the reader's error, once, whole as the last stderr line, though the
+# workers still print theirs (err_fatal_quick holds stderr's lock from the
+# message to the exit), and the SAM text on stdout ending on a whole record
+# (it holds the output's lock from before its flush). The record number in the
+# error counts from the start of its batch, so one below 6800 shows the bad
+# record was read in a later batch, not the first. An exit() there ran the
+# static destructors under the workers, which then locked a destroyed
+# dedup-controller mutex: exit 134 (`mutex lock failed`) on 28 of 30 runs on an
+# Apple M1 Max, the late reader holding exit() in its output flush. The
+# controllers lock while they measure, which takes reads that need extension:
+# 8000 pairs of 150 bp with 0.5% substitutions from a random 100 kb reference,
+# the quality of R1's record 6800 (from 0) cut short, read in batch 3 of
+# -K 1000000. Probabilistic. GCC's C++ library has a no-op mutex destructor, so
+# on Linux the old reader exits 1 with its error last, and only a stdout cut
+# mid-record (exit() flushed while the write step went on writing) can fail
+# it, now and then; hence fewer runs there. The mates leg below does not depend
+# on the C++ library.
+RND="rnd-${W##*/}.fa"
+awk -v ref="$W/$RND" -v o1="$W/rnd_bad.fq" -v o2="$W/rnd_2.fq" -v g1="$W/rnd_1.fq" -v n2="$W/rnd_2n.fq" '
+function mut(x,   y, j) {
+    y = ""
+    for (j = 1; j <= length(x); ++j) y = y (rand() < 0.005 ? b[1 + int(rand() * 4)] : substr(x, j, 1))
+    return y
+}
+BEGIN {
+    srand(28); split("A C G T", b, " "); c["A"] = "T"; c["C"] = "G"; c["G"] = "C"; c["T"] = "A"
+    for (i = 0; i < 100000; ++i) s = s b[1 + int(rand() * 4)]
+    print ">rnd" > ref
+    for (i = 0; i < 100000; i += 60) print substr(s, 1 + i, 60) > ref
+    q = sprintf("%150s", ""); gsub(/ /, "I", q)
+    for (i = 0; i < 8000; ++i) {
+        p = int(rand() * 99500); f = 250 + int(rand() * 200)
+        m = substr(s, 1 + p + f - 150, 150); r = ""
+        for (j = 150; j > 0; --j) r = r c[substr(m, j, 1)]
+        a = mut(substr(s, 1 + p, 150)); r = mut(r)
+        if (rand() < 0.5) { t = a; a = r; r = t }
+        printf "@p%d\n%s\n+\n%s\n", i, a, (i == 6800 ? substr(q, 1, 50) : q) > o1
+        printf "@p%d\n%s\n+\n%s\n", i, a, q > g1
+        printf "@p%d\n%s\n+\n%s\n", i, r, q > o2
+        # The mates leg: R2 names differ from pair 6700 on (batch 3).
+        printf "@%s%d\n%s\n+\n%s\n", (i >= 6700 ? "q" : "p"), i, r, q > n2
+    }
+}' || fail "generate the random reference and pairs"
+"$BWA_MEM3" index "$W/$RND" > /dev/null 2>&1 || fail "index the random reference"
+# A reader of stdout that starts late, as a sort downstream can.
+late_reader() {
+    sleep 0.2
+    cat > "$W/late_out.sam"
+}
+# late_batch_runs <label> <runs> <R1> <R2> <error regex> <blank> [mem options]:
+# each run exits 1 with one line matching the error regex on stderr, as its last
+# line (<blank> 1: followed by one blank line, as err_fatal prints a message that
+# ends in its own newline), and its stdout, read late, holds the SAM header and
+# the records of an earlier batch and ends on a whole record: a newline, after
+# a line of at least 11 fields. Prints the matched line of the last run.
+late_batch_runs() {
+    local label=$1 runs=$2 r1=$3 r2=$4 re=$5 blank=$6 i rc line n last
+    shift 6
+    for ((i = 0; i < runs; ++i)); do
+        rc=0
+        "$BWA_MEM3" mem -t 4 -K 1000000 "$@" "$W/$RND" "$W/$r1" "$W/$r2" 2> "$W/err.txt" \
+            | late_reader || rc=${PIPESTATUS[0]}
+        ((rc == 1)) || fail "$label: run $i exit status $rc, expected 1 ($(tail -n 1 "$W/err.txt"))"
+        if ((blank)); then
+            [[ -z $(tail -n 1 "$W/err.txt") ]] || fail "$label: run $i: stderr does not end in the error's blank line ($(tail -n 1 "$W/err.txt"))"
+            line=$(tail -n 2 "$W/err.txt" | head -n 1)
+        else
+            line=$(tail -n 1 "$W/err.txt")
+        fi
+        grep -q -- "$re" <<< "$line" || fail "$label: run $i: the error is not the last stderr line ($line)"
+        n=$(grep -c -- "$re" "$W/err.txt" || true)
+        ((n == 1)) || fail "$label: run $i: $n error lines, expected 1"
+        [[ $(head -c 1 "$W/late_out.sam") == @ ]] || fail "$label: run $i: stdout does not start with the SAM header"
+        grep -q -v '^@' "$W/late_out.sam" || fail "$label: run $i: no record of an earlier batch on stdout"
+        [[ $(tail -c 1 "$W/late_out.sam" | od -An -tx1 | tr -d ' ') == 0a ]] || fail "$label: run $i: stdout ends inside a record"
+        last=$(tail -n 1 "$W/late_out.sam" | awk -F '\t' '{ print NF }')
+        ((last >= 11)) || fail "$label: run $i: stdout's last record has $last fields, not at least 11"
+    done
+    LATE_LINE=$line
+    ok "$label: $runs runs exit 1, the one error last, stdout on a whole record"
+}
+# On a Linux host the old code fails the reader legs only now and then (see
+# above), so they run fewer times there.
+late_runs=20 late_legacy_runs=10 late_names_runs=10
+if [[ $(uname -s) != Darwin ]]; then late_runs=5 late_legacy_runs=3 late_names_runs=5; fi
+# late_batch_record <label> <reader>: the record number in LATE_LINE, the
+# reader's error, is below 6800, so the bad record was read in a later batch.
+late_batch_record() {
+    local n=${LATE_LINE##*"(record "}
+    n=${n%")"}
+    if ! [[ $n =~ ^[0-9]+$ ]] || ((n >= 6800)); then
+        fail "$1: record $n in '$LATE_LINE' is not batch-relative: the bad record was not read in a later batch"
+    fi
+}
+late_batch_runs "malformed record in a later paired batch, -t 4, stdout read late" "$late_runs" \
+    rnd_bad.fq rnd_2.fq '^\[bseq_read_fast\] malformed FASTQ record or read/decode error in the 1st input (record [0-9]*)$' 0
+late_batch_record "malformed record in a later paired batch"
+# The same under --legacy-reader: bseq_read_orig also reads a later batch on a
+# pipeline thread, and its exit() failed the same way (exit 134 on nearly
+# every run on macOS). Fewer runs, as each old run failed nearly every time.
+late_batch_runs "malformed record in a later paired batch, -t 4, stdout read late, --legacy-reader" \
+    "$late_legacy_runs" rnd_bad.fq rnd_2.fq \
+    '^\[bseq_read_orig\] malformed FASTQ record or read/decode error in the 1st input (record [0-9]*)$' 0 \
+    --legacy-reader
+late_batch_record "malformed record in a later paired batch, --legacy-reader"
+# A gzip error at the end of R1 under --legacy-reader: its kseq reads through
+# err_gzread, whose exit() ran on the pipeline thread as BSEQ_FATAL's did. The
+# 4-byte CRC32 in the gzip trailer is zeroed, so every record decompresses and
+# the error is raised at the end of the stream, in the last batch.
+gzip -c "$W/rnd_1.fq" > "$W/rnd_crc.fq.gz" || fail "gzip R1"
+crc_at=$(($(wc -c < "$W/rnd_crc.fq.gz") - 8))
+printf '\0\0\0\0' | dd of="$W/rnd_crc.fq.gz" bs=1 seek="$crc_at" conv=notrunc 2> /dev/null \
+    || fail "zero R1's gzip CRC"
+if gzip -t "$W/rnd_crc.fq.gz" 2> /dev/null; then fail "R1 with a zeroed CRC still tests clean"; fi
+late_batch_runs "gzip CRC error at the end of R1, -t 4, stdout read late, --legacy-reader" \
+    "$late_legacy_runs" rnd_crc.fq.gz rnd_2.fq '^\[gzread\] ' 0 --legacy-reader
+# Mates with different names from pair 6700 on: the SAM workers find them, in
+# several work items at once, while the read step and the write step run. With
+# err_fatal's exit() each worker printed its message and exited: on macOS every
+# run printed more than one, and nearly every run cut stdout mid-record. Their
+# cause, several threads inside exit() at once, does not depend on the C++
+# library.
+late_batch_runs "mates with different names in a later paired batch, -t 4, stdout read late" \
+    "$late_names_runs" rnd_1.fq rnd_2n.fq \
+    '^\[mem_pe_emit\] paired reads have different names: "p[0-9]*", "q[0-9]*"$' 1
 # A malformed record in a later slice of the first batch, single-end: each
 # slice is aligned and written as a batch of its own, so the slices before the
 # bad record are already in the output when mem exits 1. At -t 1 the write of a

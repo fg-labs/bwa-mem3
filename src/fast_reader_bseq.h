@@ -39,9 +39,9 @@ void  fast_kseq_destroy(void *p);
  * allocated). Mismatched record counts between the two files are reported to
  * stderr and truncate the batch; a record the parser rejects as malformed, or a
  * stream decode error (e.g. a truncated .gz), terminates the process via
- * err_fatal. (A final plain-text record cut off after the sequence line is
- * accepted with a null quality, matching the legacy kseq reader; only errors the
- * parser flags terminate.)
+ * err_fatal_quick (utils.h). (A final plain-text record cut off after the
+ * sequence line is accepted with a null quality, matching the legacy kseq
+ * reader; only errors the parser flags terminate.)
  *
  * On success *arena_out receives the per-chunk bump arena backing the returned
  * reads' name/seq/qual fields; the caller owns it and must read_arena_destroy()
@@ -71,25 +71,25 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
  * read_chunk lines. Only the BSEQ_FATAL hook is the reader's. While a
  * thread has one installed, bseq_read_fast appends its warnings to it instead
  * of printing them, and on a malformed-input error records the message and
- * returns no reads (*n_ = 0, NULL) instead of calling err_fatal; the caller
+ * returns no reads (*n_ = 0, NULL) instead of exiting; the caller
  * then abandons the read. bseq_diag_printf does the same for the caller's own
  * stderr lines. The owner replays it later with bseq_diag_replay, which prints
- * the held text and then, for a held error, calls err_fatal with the same
+ * the held text and then, for a held error, calls err_fatal_quick with the same
  * header and message: the same stderr in the same order and the same exit, at
  * the point the read would have run. With none installed, every one of these
- * prints, or exits, at once, exactly as before. Allocation failures still call
- * err_fatal at once. */
+ * prints, or exits, at once, exactly as before. Allocation failures still exit
+ * at once. */
 typedef struct {
     char  *text;              /* held stderr text, in order */
     size_t len, cap;
     int    fatal;             /* a malformed-input error ended the read */
-    char   fatal_where[64];   /* its err_fatal header */
+    char   fatal_where[64];   /* its error's [header] */
     char   fatal_msg[512];
 } bseq_diag_t;
 
 void bseq_diag_install(bseq_diag_t *d);      /* this thread's sink; NULL removes it */
 void bseq_diag_printf(const char *fmt, ...); /* to the thread's sink, or stderr */
-void bseq_diag_replay(const bseq_diag_t *d); /* print the held text; err_fatal on a held error */
+void bseq_diag_replay(const bseq_diag_t *d); /* print the held text; exit 1 on a held error */
 void bseq_diag_free(bseq_diag_t *d);
 
 #ifdef __cplusplus

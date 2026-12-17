@@ -33,7 +33,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kernel_dispatch.h"
 #include "kswv.h"
 #include "limits.h"
-#include "utils.h"  /* xassert: release-active invariant guard */
+#include "utils.h"  /* xassert: release-active invariant guard; err_fatal_quick */
 #include "rescue_env.h"
 #include "simd_dispatch.h"  /* bwa3_kswv_avx2_rowpair_*, bwa3_kswv_avx512_addc_*: per-CPU kswv defaults */
 #include <mutex>
@@ -634,7 +634,7 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
     if (mat25 != nullptr) {
         // Only the NEON, AVX2, and AVX-512BW kernel bodies implement the
         // HasFreed override; the SSE41/SSE42/AVX tiers ship getScores8/16 as
-        // unreachable exit() stubs (see the SSE-only fallback below). Detect
+        // unreachable exiting stubs (see the SSE-only fallback below). Detect
         // the freed cell(s) only where the kernel can actually apply them; on a
         // freed-cell-less tier, leave needs_scalar = true so the caller routes
         // the pair to the scalar ksw_align2 fallback instead of running a
@@ -6446,7 +6446,7 @@ int kswv::kswv512_16_impl(int16_t seq1SoA[],
  * kernel tier the avx2 binary still compiles for runtime dispatch (sse41/sse42/
  * avx all need getScores8/getScores16 bodies even though the dispatcher never
  * calls them). As a second line of defense the mat-aware ctor (above) reports
- * needsScalar() == true on these freed-cell-less tiers. The exit() here is the
+ * needsScalar() == true on these freed-cell-less tiers. The exit here is the
  * last-resort guard if a future change opens a runtime call site anyway.
  */
 void kswv::getScores8(SeqPair * /*pairArray*/,
@@ -6457,11 +6457,10 @@ void kswv::getScores8(SeqPair * /*pairArray*/,
                       uint16_t  /*numThreads*/,
                       int       /*phase*/)
 {
-    fprintf(stderr,
-            "[E::%s] batched kswv kernel not available at this SIMD tier (SSE only). "
-            "Recompile with AVX2+ or use the scalar mate-SW path.\n",
-            __func__);
-    exit(EXIT_FAILURE);
+    err_fatal_quick(NULL,
+                    "[E::%s] batched kswv kernel not available at this SIMD tier (SSE only). "
+                    "Recompile with AVX2+ or use the scalar mate-SW path.\n",
+                    __func__);
 }
 
 void kswv::getScores16(SeqPair * /*pairArray*/,
@@ -6472,11 +6471,10 @@ void kswv::getScores16(SeqPair * /*pairArray*/,
                        uint16_t  /*numThreads*/,
                        int       /*phase*/)
 {
-    fprintf(stderr,
-            "[E::%s] batched kswv kernel not available at this SIMD tier (SSE only). "
-            "Recompile with AVX2+ or use the scalar mate-SW path.\n",
-            __func__);
-    exit(EXIT_FAILURE);
+    err_fatal_quick(NULL,
+                    "[E::%s] batched kswv kernel not available at this SIMD tier (SSE only). "
+                    "Recompile with AVX2+ or use the scalar mate-SW path.\n",
+                    __func__);
 }
 
 #endif // AVX512BW / SSE-only fallback

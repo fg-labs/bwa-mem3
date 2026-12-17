@@ -7,9 +7,12 @@
 #include "doctest/doctest.h"
 #include "FMI_search.h"
 #include "smem_dedup.h"
+#include "run_in_child.h"
+#include "temp_dir.h"
 
 #include <cstddef>
 #include <cstring>
+#include <string>
 #include <vector>
 
 static_assert(sizeof(SMEM) == 32, "SMEM is 32 bytes");
@@ -209,5 +212,32 @@ TEST_CASE("s1_tag_contained_reads: a tag passes inside one read only, at the ext
         CAPTURE(i);
         CHECK(smem_k(&a[i]) == want_k[i]);
         CHECK(smem_rid(&a[i]) == (i < 3 ? SMEM_RID_MAX - 1 : SMEM_RID_MAX));
+    }
+}
+
+TEST_CASE("s1_tag_contained: SMEMs out of (m, n) order or from two reads end the run"
+          * doctest::test_suite("unit/smem"))
+{
+    // The precondition check: one read's SMEMs, sorted by (m, n). A broken
+    // order would pass a tag to the wrong match, so it is fatal (exit 1).
+    const std::vector<std::vector<SMEM>> bad = {
+        {rec(3, 5, 20, 0, 17, 1), rec(3, 2, 30, 0, 18, 1)},   // m goes down
+        {rec(3, 2, 30, 0, 17, 1), rec(3, 2, 20, 0, 18, 1)},   // same m, n goes down
+        {rec(3, 2, 20, 0, 17, 1), rec(4, 5, 30, 0, 18, 1)},   // a second read
+    };
+    for (size_t c = 0; c < bad.size(); c++) {
+        CAPTURE(c);
+        bwa_tests::TempDir dir("s1_tag_order");
+        const std::string err = dir.file("err");
+        std::vector<SMEM> a = bad[c];
+        const int status = bwa_tests::run_in_child([&] {
+            FMI_search::s1_tag_contained(a.data(), (int64_t)a.size());
+            _exit(2);
+        }, err.c_str());
+        CHECK(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+        const std::string got = dir.read("err");
+        CHECK(got.rfind("[s1_tag_contained] SMEMs must be one read's, sorted by (m, n), but SMEM 1 ", 0) == 0);
+        CHECK(got.find("follows SMEM 0 (rid 3,") != std::string::npos);
     }
 }

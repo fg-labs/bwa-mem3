@@ -1899,9 +1899,9 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
         // one gated CpG cell) or a tier gate that drifted out of lockstep
         // with the kswv mat-aware ctor.
         if (pwsw_ot->needsScalar() || pwsw_ob->needsScalar())
-            err_fatal(__func__,
-                      "meth mate-rescue matrix not expressible by the batched kernel "
-                      "(neither a single freed cell nor a collapsed mirror pair)");
+            err_fatal_quick(__func__,
+                            "meth mate-rescue matrix not expressible by the batched kernel "
+                            "(neither a single freed cell nor a collapsed mirror pair)");
 
         /* Run-constant (rescue_run): the length sort (with --rescue-kmer or pruning) and --meth
          * banding, pass 1 and any pass-0 plans _pre made (rescue_band_meth_on, at a scoring the band
@@ -1969,10 +1969,10 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
         // catches this in normal builds; fail loud under an -DNDEBUG opt-out
         // too rather than emit a silently mis-scored rescue.
         if (scored != pcnt)
-            err_fatal(__func__,
-                      "batched meth rescue partition missed %ld of %ld pairs "
-                      "(a pair carried a hypothesis outside {OT,OB})",
-                      (long)(pcnt - scored), (long)pcnt);
+            err_fatal_quick(__func__,
+                            "batched meth rescue partition missed %ld of %ld pairs "
+                            "(a pair carried a hypothesis outside {OT,OB})",
+                            (long)(pcnt - scored), (long)pcnt);
         if (pcnt > 0 && getenv("BWAMEM3_ALT_PROJECT_TRACE") != NULL)
             fprintf(stderr, "[alt-project-trace]\tmeth_rescue_batched_jobs=%ld\n", (long)pcnt);
         return 1;
@@ -2920,7 +2920,7 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
             s[1].sam = str.s;
             s[1].l_sam = bseq_sam_len(str.l);
         }
-        if (strcmp(s[0].name, s[1].name) != 0) err_fatal(__func__, "paired reads have different names: \"%s\", \"%s\"\n", s[0].name, s[1].name);
+        if (strcmp(s[0].name, s[1].name) != 0) err_fatal_quick(__func__, "paired reads have different names: \"%s\", \"%s\"\n", s[0].name, s[1].name);
         // free
         for (i = 0; i < 2; ++i) {
             free(h[i].cigar); free(g[i].cigar);
@@ -2983,8 +2983,8 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
     mem_reg2sam_anchored(opt, bns, pac, &s[1], &a[1], 0x81|extra_flag, &mate[0], which[1], &h[1],
                          oa ? &oa[1] : NULL, caps[1], matches[1]);
     if (strcmp(s[0].name, s[1].name) != 0)
-        err_fatal(__func__, "paired reads have different names: \"%s\", \"%s\"\n",
-                  s[0].name, s[1].name);
+        err_fatal_quick(__func__, "paired reads have different names: \"%s\", \"%s\"\n",
+                        s[0].name, s[1].name);
 
     free(h[0].cigar); free(h[1].cigar);
 }
