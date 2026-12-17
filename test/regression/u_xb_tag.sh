@@ -25,6 +25,9 @@
 #   --compat=bwa-mem -u  XB:Z as -u writes it (bwa 0.7.18+ has -u), no HN:i
 #   --compat=bwa-mem2 -u refused, naming -u (bwa-mem2 has no -u); with
 #                      --compat-allow-divergent it warns and writes -u's XB:Z
+#   --compat=bwa-mem2 -z 0.5  refused, naming -z (-z came with -u in bwa
+#                      0.7.18; bwa-mem2 fixes the ratio at 0.80), while
+#                      --compat=bwa-mem2 -z 0.8 and --compat=bwa-mem -z 0.5 run
 #
 # The fixture is a reference whose second contig is a 2%-diverged copy of a
 # window of the first, so reads from that window carry an alternative hit.
@@ -75,14 +78,14 @@ command -v python3 > /dev/null 2>&1 || {
 mkdir -p "$U_XB_WORK_DIR"
 cd "$U_XB_WORK_DIR"
 OUTS=(default.sam u.sam u.bam all.sam meth_default.sam meth_u.sam meth_u.bam
-    meth_all.sam compat_mem_u.sam compat_mem2_u_div.sam)
+    meth_all.sam compat_mem_u.sam compat_mem2_u_div.sam compat_mem2_z08.sam compat_mem_z.sam)
 for out in "${OUTS[@]}"; do
     rm -f "$out" "$out.err"
 done
 rm -f ref.fa ref.fa.amb ref.fa.ann ref.fa.bwt.2bit.64 ref.fa.pac \
     ref.fa.meth.fa ref.fa.meth.amb ref.fa.meth.ann ref.fa.meth.bwt.2bit.64 ref.fa.meth.pac \
     reads.fq reads_ct.fq index.log index-meth.log \
-    compat_mem2_u.sam compat_mem2_u.err u.bam.sam meth_u.bam.sam
+    compat_mem2_u.sam compat_mem2_u.err compat_mem2_z.sam compat_mem2_z.err u.bam.sam meth_u.bam.sam
 
 python3 - << 'PY'
 import random
@@ -155,6 +158,19 @@ grep -q 'mutually exclusive: -u' compat_mem2_u.err || {
     exit 1
 }
 echo "ok: --compat=bwa-mem2 -u: refused, naming -u"
+if "$BWA_MEM3" mem -t 1 --compat=bwa-mem2 -z 0.5 ref.fa reads.fq > compat_mem2_z.sam 2> compat_mem2_z.err; then
+    echo "FAIL: --compat=bwa-mem2 -z 0.5 was accepted; bwa-mem2 has no -z" >&2
+    exit 1
+fi
+grep -q 'mutually exclusive: -z' compat_mem2_z.err || {
+    echo "FAIL: --compat=bwa-mem2 -z 0.5 was refused without naming -z" >&2
+    cat compat_mem2_z.err >&2
+    exit 1
+}
+echo "ok: --compat=bwa-mem2 -z 0.5: refused, naming -z"
+run compat_mem2_z08.sam --compat=bwa-mem2 -z 0.8 ref.fa reads.fq
+run compat_mem_z.sam --compat=bwa-mem -z 0.5 ref.fa reads.fq
+echo "ok: --compat=bwa-mem2 -z 0.8 and --compat=bwa-mem -z 0.5: accepted"
 samtools view u.bam > u.bam.sam
 samtools view meth_u.bam > meth_u.bam.sam
 
@@ -344,4 +360,4 @@ if [[ $validator_rc -ne 0 ]]; then
     exit 1
 fi
 
-echo "PASS: u_xb_tag (XB:Z under -u from the SAM, --bam and --meth writers and --compat=bwa-mem; XA:Z otherwise; -u refused under --compat=bwa-mem2)"
+echo "PASS: u_xb_tag (XB:Z under -u from the SAM, --bam and --meth writers and --compat=bwa-mem; XA:Z otherwise; -u and -z refused under --compat=bwa-mem2)"

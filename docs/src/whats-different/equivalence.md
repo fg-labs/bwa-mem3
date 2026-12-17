@@ -121,8 +121,8 @@ bwa-mem2 lacks it only because it forked at 0.7.17, before that landed. Likewise
 a default `@HD`** ([lh3/bwa#336](https://github.com/lh3/bwa/pull/336), merged 2022-03-06,
 shipped in 0.7.18 as `6b18630`) and bwa-mem2 does not, for the same reason. Only `HN:i`
 and the sidecar are genuinely bwa-mem3-only, and both targets drop them; every other row is
-the fork point showing through, `-u` included: bwa added it in 0.7.18, so `--compat=bwa-mem2`
-refuses it unless `--compat-allow-divergent` is passed
+the fork point showing through, `-u` and `-z` included: bwa added both in 0.7.18, so
+`--compat=bwa-mem2` refuses `-u`, and a `-z` other than 0.80, unless `--compat-allow-divergent` is passed
 ([#690](https://github.com/fg-labs/bwa-mem3/pull/690)). `bwa-mem` is pinned at **0.7.19** for exactly this reason — a
 0.7.17 target would be the `bwa-mem2` column with a different `@PG`.
 

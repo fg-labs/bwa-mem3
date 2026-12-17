@@ -316,13 +316,15 @@ Notes and caveats:
   already documents which flags ran). Shared knobs the upstream also has (scoring
   `-A`/`-B`, `-k`/`-w`/`-r`, `-T`, …) are *not* guarded — changing one just moves
   both sides to the same operating point, so byte-identity still holds.
-- **`-u` is rejected under `--compat=bwa-mem2` (same override), accepted under `--compat=bwa-mem`.**
+- **`-u` and a `-z` other than 0.80 are rejected under `--compat=bwa-mem2` (same override), accepted under `--compat=bwa-mem`.**
   `-u` changes no alignment, but its `XB:Z` tag exists only in bwa 0.7.18 and
   later: bwa-mem2 v2.2.1 forked at 0.7.17 and has no `-u`, so no bwa-mem2 output
   can match. bwa's `-u` writes the same `XB:Z` as bwa-mem3, so
   `--compat=bwa-mem -u` is accepted. `--compat-allow-divergent` downgrades the
   bwa-mem2 refusal to a warning and writes `XB:Z`
-  ([#690](https://github.com/fg-labs/bwa-mem3/pull/690)).
+  ([#690](https://github.com/fg-labs/bwa-mem3/pull/690)). `-z` arrived in the
+  same bwa release; bwa-mem2 fixes the ratio at 0.80, so only another value is
+  refused.
 - **`--compat` keeps the default contained-seed extension skip.** The compat
   policy is proof-based: a target keeps every optimization that is byte-identical
   by construction or proven inside a code-enforced envelope, and drops only
@@ -1513,7 +1515,8 @@ The second integer is a hard cap on the number of XA entries. Defaults: 5, 200.
 #### `-z FLOAT` — secondary score fraction
 
 Fraction of the maximum alignment score used as the threshold for secondary
-hit reporting with `-h`. Default: 0.80.
+hit reporting with `-h`. Default: 0.80. A value other than 0.80 is refused under
+`--compat=bwa-mem2`, since bwa-mem2 has no `-z` (see `--compat` above).
 
 #### `-u` — emit XB instead of XA
 
