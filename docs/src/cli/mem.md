@@ -238,7 +238,10 @@ bwa-mem3's own native output, not a pinned upstream. It exists so pipelines
 validating bwa-mem3 against an upstream golden can diff raw output without a
 post-processing step. The
 equivalence is a *versioned behavioral target*, not an unconditional
-byte-identity guarantee across hosts or SIMD tiers.
+byte-identity guarantee across hosts or SIMD tiers. It has exceptions, among
+them an upstream mate-rescue bug at an insertion gap open of 0 that bwa-mem3
+does not reproduce: see [Where `--compat` output differs from its
+target](#compat-exceptions).
 
 Almost all of that is output shaping: the two targets differ from each other, and
 from the default, only in tags and header. The exception is the records on which
@@ -315,7 +318,11 @@ Notes and caveats:
   output is then **not** byte-identical to the target (the `@PG` `CL:` record
   already documents which flags ran). Shared knobs the upstream also has (scoring
   `-A`/`-B`, `-k`/`-w`/`-r`, `-T`, …) are *not* guarded — changing one just moves
-  both sides to the same operating point, so byte-identity still holds.
+  both sides to the same operating point, so byte-identity still holds at
+  ordinary gap costs. One exception is an insertion gap open of 0 (`-O x,0` or
+  `-O 0`), where bwa's mate rescue (and bwa-mem2's below AVX-512BW)
+  under-scores some insertions; gap costs large enough to wrap the alignment
+  kernels' lanes can differ too (see [below](#compat-exceptions)).
 - **`-u` is rejected under `--compat=bwa-mem2` (same override), accepted under `--compat=bwa-mem`.**
   `-u` changes no alignment, but its `XB:Z` tag exists only in bwa 0.7.18 and
   later: bwa-mem2 v2.2.1 forked at 0.7.17 and has no `-u`, so no bwa-mem2 output
@@ -395,6 +402,21 @@ amplicon, bacterial, and test fixtures — where contig 0 is immediately mappabl
 
 See [Equivalence with bwa-mem2 → Byte-identical output
 (`--compat`)](../whats-different/equivalence.md#byte-identical-output---compat).
+
+##### Where `--compat` output differs from its target {#compat-exceptions}
+
+`--compat` output can differ from its target when a lever is forced with
+`--compat-allow-divergent` or `-H` carries an `@HD` (both warn, see the notes
+above), and in mate rescue at an insertion gap open of 0 (`-O x,0` or `-O 0`).
+That last case is silent: `-O` is the upstreams' own flag, but bwa's striped
+mate-rescue kernel (and bwa-mem2's below AVX-512BW) under-scores some
+insertions there, and bwa-mem3 keeps the exact score in every mode, `--compat`
+included. Gap costs large enough to wrap the kernels' lanes (an `o_ins + e_ins`
+of 256 or more on the 8-bit kernel, 65536 on the 16-bit one) can differ too,
+and bwa-mem3 also keeps a number of upstream bug fixes under every target that
+change output only on unusual input or scoring. [Equivalence → Where `--compat`
+output differs from its target](../whats-different/equivalence.md#compat-exceptions)
+is the full record, with the measurement.
 
 #### `-R STR` — read group header
 

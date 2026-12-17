@@ -25,7 +25,11 @@ the output-only `--md none` (both targets always write `MD`), but they
 can be forced with **`--compat-allow-divergent`**, which keeps the target's output *conventions*
 with a lever engaged (byte-identity is then no longer guaranteed). Shared knobs the upstream also has
 (scoring, seeding widths, `-T`, …) are **not** guarded — changing one moves both sides to the same
-operating point.
+operating point. One exception at ordinary gap costs is an insertion gap open of 0 (`-O x,0` or
+`-O 0`): bwa's mate rescue (and bwa-mem2's below AVX-512BW) under-scores some insertions there and
+bwa-mem3's does not, so output differs. Gap costs large enough to wrap the alignment kernels' lanes
+can differ too (see
+[Equivalence → Where `--compat` output differs from its target](equivalence.md#compat-exceptions)).
 
 ## 1. Plain (default) — a drop-in that fixes real bugs
 

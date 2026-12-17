@@ -941,7 +941,14 @@ as before, lane for lane, so output is byte-identical by construction, as long a
 is below 256 on the 8-bit kernel, 65536 on the 16-bit one. Larger gap costs wrap in the lane;
 positive-open output can change there too, and this fix does not correct that pre-existing
 wrapping. Upstream bwa and bwa-mem2 have the same kernels and keep the early stop, and the
-fix applies under both `--compat` targets. The callers that can change:
+fix applies under both `--compat` targets. bwa runs every mate rescue through these kernels, and
+so do bwa-mem2 v2.2.1's builds below AVX-512BW (its AVX-512BW build rescues on batched kswv
+kernels), so at `-O x,0` bwa-mem3's mate rescue differs from them, `--compat` included, wherever a
+mate's best rescue alignment runs an insertion across a stripe boundary. That was already true of
+its kswv rescue before this fix. It is an upstream bug, kept as a documented divergence rather
+than reproduced ([#987](https://github.com/fg-labs/bwa-mem3/pull/987); see
+[Equivalence → Where `--compat` output differs from its target](equivalence.md#compat-exceptions)).
+The callers that can change with this fix:
 
 - `--meth` scalar mate rescue (the default on the x86 tiers without freed-cell kswv kernels, and
   `BWAMEM3_METH_BATCHED_RESCUE=0` elsewhere), which now matches the batched kswv rescue at
@@ -959,7 +966,8 @@ fix applies under both `--compat` targets. The callers that can change:
   that was every such window at `-O x,0`).
 
 Every other non-`--meth` mate rescue runs on kswv, so default paired-end and single-end output of
-short reads at ordinary insert sizes is unchanged at `-O x,0` as well (byte-identical on 1M HG00096 WGS pairs against hg38, PE and SE,
+short reads at ordinary insert sizes is unchanged by this fix at `-O x,0` as well (paired-end
+mate rescue already differed from upstream there, see above; byte-identical to the previous build on 1M HG00096 WGS pairs against hg38, PE and SE,
 Apple silicon, NEON, clang 21). Lazy rescue
 `score2`, kept off at `-O x,0` while this defect stood (#868), runs there again since [#887](https://github.com/fg-labs/bwa-mem3/pull/887). Pinned
 by `test/unit/test_ksw_open0_lazy_f.cpp`, which checks `ksw_align2`'s 8-bit kernel against kswv
@@ -1128,7 +1136,7 @@ shipped, because parity with that release is its contract (see
 | A read base `-` is scored as `N` | [#639](https://github.com/fg-labs/bwa-mem3/pull/639) | — | fork-only, also under `--compat` (reads containing `-` only; upstream scores it by an out-of-row matrix read and prints a NUL in SEQ; input with no `-` byte-identical by construction; other pairs in a batch with `-` reads can change only through the insert-size estimate) |
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
-| Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
+| Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too; at `-O x,0` mate rescue on every path, kswv included, differs from bwa and from bwa-mem2 below AVX-512BW, under `--compat` too: [#987](https://github.com/fg-labs/bwa-mem3/pull/987)) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
 
 ---
