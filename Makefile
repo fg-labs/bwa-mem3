@@ -1831,7 +1831,27 @@ fi
 # neither guard firing. DRY_RUN detects -n at parse time so the recursion is
 # dropped from the recipe: a dry run then performs no sub-make and no clobber.
 DRY_RUN := $(findstring n,$(firstword -$(MAKEFLAGS)))
-$(HTS_LIB): | check-htscodecs-fragment
+
+# Same source stamp as $(MIMALLOC_STAMP) below, for htslib: its submodule commit
+# (or, with no git metadata, the HTS_VERSION line of its header). When it changes,
+# config.mk and the archive are removed, so the recipe below reruns configure and
+# rebuilds the archive, which then ends up newer than the stamp. It sits in ext/,
+# not ext/htslib, so it never shows as untracked content in the submodule. Being
+# reached from the -include'd htslib_static.mk, it would be remade for real even
+# under -n, so a dry run drops its recipe too (DRY_RUN above).
+HTS_STAMP = ext/.htslib-source
+$(HTS_STAMP): FORCE
+ifeq ($(DRY_RUN),)
+	@if [ -f ext/htslib/htslib/hts.h ]; then \
+		if [ -e ext/htslib/.git ]; then src=$$(git -C ext/htslib rev-parse HEAD); \
+		else src=$$(grep '^#define HTS_VERSION ' ext/htslib/htslib/hts.h); fi; \
+		printf '%s\n' "$$src" > $@.tmp; \
+		if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; rm -f ext/htslib/config.mk $(HTS_LIB); \
+		else rm -f $@.tmp; fi; \
+	fi
+endif
+
+$(HTS_LIB): $(HTS_STAMP) | check-htscodecs-fragment
 ifeq ($(DRY_RUN),)
 	cd ext/htslib && \
 	    ([ -f config.mk ] || (autoreconf -i && \
@@ -1914,17 +1934,29 @@ $(MIMALLOC_LIB): $(MIMALLOC_STAMP)
 	find $(MIMALLOC_BUILD) -mindepth 1 -maxdepth 1 ! -name $(notdir $(MIMALLOC_STAMP)) -exec rm -rf {} +
 	cd $(MIMALLOC_BUILD) && cmake $(MIMALLOC_CMAKE_FLAGS) .. && $(MAKE)
 
-# Build zlib-ng via its own CMake system, mirroring the mimalloc rule above.
-# Shells out to cmake once and caches the build tree under ext/zlib-ng/build;
-# produces libz-ng.a (zng_* symbols) plus the generated zconf-ng.h /
-# zlib_name_mangling-ng.h headers in the build dir. Only depended on when
-# ZLIBNG_USE_VENDORED=1 (the default).
-$(ZLIBNG_LIB):
+# Same source stamp as $(MIMALLOC_STAMP), for zlib-ng (with no git metadata, the
+# ZLIBNG_VERSION line of its header template).
+ZLIBNG_STAMP = $(ZLIBNG_BUILD)/.bwa-mem3-source
+$(ZLIBNG_STAMP): FORCE
+	@if [ -f $(ZLIBNG_SRC)/CMakeLists.txt ]; then \
+		mkdir -p $(ZLIBNG_BUILD); \
+		if [ -e $(ZLIBNG_SRC)/.git ]; then src=$$(git -C $(ZLIBNG_SRC) rev-parse HEAD); \
+		else src=$$(grep '^#define ZLIBNG_VERSION ' $(ZLIBNG_SRC)/zlib-ng.h.in); fi; \
+		printf '%s\n' "$$src" '$(strip $(ZLIBNG_CMAKE_FLAGS))' > $@.tmp; \
+		if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi; \
+	fi
+
+# Build zlib-ng via its own CMake system, mirroring the mimalloc rule above
+# (including the empty build tree when $(ZLIBNG_STAMP) changed). Caches the
+# build tree under ext/zlib-ng/build; produces libz-ng.a (zng_* symbols) plus
+# the generated zconf-ng.h / zlib_name_mangling-ng.h headers in the build dir.
+# Only depended on when ZLIBNG_USE_VENDORED=1 (the default).
+$(ZLIBNG_LIB): $(ZLIBNG_STAMP)
 	@if [ ! -f $(ZLIBNG_SRC)/CMakeLists.txt ]; then \
 		echo "ERROR: $(ZLIBNG_SRC) is empty. Run: git submodule update --init --recursive"; \
 		exit 1; \
 	fi
-	mkdir -p $(ZLIBNG_BUILD)
+	find $(ZLIBNG_BUILD) -mindepth 1 -maxdepth 1 ! -name $(notdir $(ZLIBNG_STAMP)) -exec rm -rf {} +
 	cd $(ZLIBNG_BUILD) && cmake $(ZLIBNG_CMAKE_FLAGS) .. && $(MAKE)
 
 clean: pgo-clean profile-clean lto-clean
@@ -1934,6 +1966,7 @@ clean: pgo-clean profile-clean lto-clean
 	rm -f src/*.gcno src/*.gcda
 	$(MAKE) -C test clean
 	-[ -f ext/htslib/config.mk ] && cd ext/htslib && $(MAKE) distclean
+	rm -f $(HTS_STAMP)
 	rm -rf $(MIMALLOC_BUILD)
 	rm -rf $(ZLIBNG_BUILD)
 
