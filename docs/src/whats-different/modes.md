@@ -61,6 +61,9 @@ plain `diff` — excluding the `@PG` line, which still names `bwa-mem3` and is u
 construction, and passing matching `-t` (or a pinned `-K`) on both sides so batch boundaries line up.
 At a pinned `-K`, bwa-mem3's own records do not depend on `-t` (see
 [Equivalence → Batch size, `-t`, and why comparisons need `-K`](equivalence.md#batch-size--t-and-why-comparisons-need--k)).
+Correctness fixes marked "also under `--compat`" in the [changes catalog](correctness.md#changes-catalog)
+apply here too; one concerns ordinary input, interleaved `-p` input with both pairs and unpaired
+reads ([details](correctness.md#-p-split-a-pair-at-a-batch-boundary-after-an-unpaired-read-pr-971)).
 
 Two things to know:
 

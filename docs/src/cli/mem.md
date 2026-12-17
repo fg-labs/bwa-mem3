@@ -240,6 +240,13 @@ post-processing step. The
 equivalence is a *versioned behavioral target*, not an unconditional
 byte-identity guarantee across hosts or SIMD tiers.
 
+The correctness fixes marked "also under `--compat`" in the
+[changes catalog](../whats-different/correctness.md#changes-catalog) apply
+under both targets too, each on the input its row names. One concerns
+ordinary input, interleaved [`-p`](#-p--smart-pairing) input that holds both
+pairs and unpaired reads (see
+[`-p` split a pair at a batch boundary](../whats-different/correctness.md#-p-split-a-pair-at-a-batch-boundary-after-an-unpaired-read-pr-971)).
+
 Almost all of that is output shaping: the two targets differ from each other, and
 from the default, only in tags and header. The exception is the records on which
 bwa and bwa-mem2 themselves emit different alignments. bwa-mem2 advertises output
@@ -438,6 +445,24 @@ has no `@SQ` record there or its record's `LN` is not the contig's length.
 
 Reads interleaved paired-end data from a single FASTQ file (`in1.fq`) rather
 than two separate files. The second positional argument (`in2.fq`) is ignored.
+Reads are paired from the start of the input, left to right: a read pairs with
+the read after it when both have the same name (a trailing `/<digit>` dropped)
+and the first is not already the second read of a pair. A read left without a
+mate next to it is aligned as single-end. So of three adjacent reads of one
+name the first two are a pair and the third is single-end, and four make two
+pairs. Each pair or single read is one template, and a batch always holds
+whole templates: it ends after the first template that brings it to the batch
+size, at any `-K`, so unpaired reads in the input never split a pair across
+two batches and a read is paired the same way whatever the batch size.
+Input with only pairs is batched exactly as without this rule.
+
+bwa and bwa-mem2 cut a `-p` batch at an even read count instead, which splits
+pairs after an unpaired read; this fix applies under `--compat` too. What it
+changes in the output, and how the batch size can still move equal-score
+tie-breaks on input that mixes pairs and unpaired reads (unless
+[`--tie-break name`](#--tie-break-str--what-seeds-equal-score-tie-breaks) is
+given), is described in
+[Correctness fixes](../whats-different/correctness.md#-p-split-a-pair-at-a-batch-boundary-after-an-unpaired-read-pr-971).
 
 #### `-5` — leftmost-coordinate primary
 
@@ -461,7 +486,11 @@ the first whole record on or past `INT`, so a batch delivers slightly more than
 `INT` bases (never a partial record, and never a split read pair). This is the
 same behaviour as `bwa` and `bwa-mem2`, and it is what makes the batch boundary
 reproducible — for a given input and `INT`, the boundary always falls on the same
-record.
+record. The exception to "the same behaviour" is [`-p`](#-p--smart-pairing)
+on input that holds unpaired reads, where bwa-mem3 stops after a whole pair or
+single read and the upstreams stop at an even read count (see
+[Correctness fixes](../whats-different/correctness.md#-p-split-a-pair-at-a-batch-boundary-after-an-unpaired-read-pr-971));
+the boundary is still fixed by the input and `INT`.
 
 Without `-K` the batch size is `chunk_size × -t` (10,000,000 × `-t` by default),
 so it moves with the thread count. That is not merely a scheduling detail:

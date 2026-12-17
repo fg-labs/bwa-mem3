@@ -37,6 +37,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <sys/stat.h>
 #include "bntseq.h"
 #include "bwa.h"
+#include "bseq_pairing.h"
 #include "ksw.h"
 #include "utils.h"
 #include "kstring.h"
@@ -60,8 +61,8 @@ KSEQ_DECLARE(gzFile)
 
 static inline void trim_readno(kstring_t *s)
 {
-    if (s->l > 2 && s->s[s->l-2] == '/' && isdigit(s->s[s->l-1]))
-        s->l -= 2, s->s[s->l] = 0;
+    const size_t l = bseq_trim_readno_len(s->s, s->l);
+    if (l != s->l) s->l = l, s->s[s->l] = 0;
 }
 
 static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s, read_arena_t *arena)
@@ -197,10 +198,15 @@ bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
 }
 
 bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
-                        read_arena_t **arena_out)
+                        read_arena_t **arena_out, int smart_pair, int *held)
 {
     kseq_t *ks = (kseq_t*)ks1_, *ks2 = (kseq_t*)ks2_;
     int64_t size = 0, m, n;
+    // -p: cut between templates, as bseq_read_fast_ex does (see its smart_pair).
+    // `pending`: the last read of the batch waits for its mate, as in bseq_classify.
+    const int smart = smart_pair && ks2 == NULL;
+    if (smart) xassert(held != NULL, "bseq_read_orig: smart_pair needs the reader's held state");
+    int pending = 0;
     bseq1_t *seqs;
     m = n = 0; seqs = 0;
     /* In/out: see bseq_read_fast. NULL in = fresh arena; non-NULL = keep carving
@@ -213,8 +219,26 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
     // seq/qual length mismatch. Fail loudly on that, matching the default reader
     // (bseq_read_fast, fixed in the same change), or --legacy-reader silently
     // truncates a corrupt input and exits 0.
-    while ((r1 = kseq_read(ks)) >= 0)
+    for (;;)
     {
+        if (smart && *held) {
+            // ks still holds the record the previous call read and left for
+            // this batch. Its name was trimmed then: trimming it again would
+            // take a second "/<digit>" off a name such as "a/1/2".
+            *held = 0;
+            r1 = 0;
+        } else {
+            if ((r1 = kseq_read(ks)) < 0) break;
+            trim_readno(&ks->name);
+        }
+        // The batch is full and its last read still waits: unless this record
+        // is its mate, the batch ends before it, and the record stays in ks
+        // for the next call.
+        if (smart && pending && size >= chunk_size
+            && !bseq_name_is_stored(seqs[n-1].name, ks->name.s, ks->name.l)) {
+            *held = 1;
+            break;
+        }
         if (ks2) {
             int r2 = kseq_read(ks2);
             if (r2 < -1)
@@ -231,7 +255,6 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
             xassert(tmp != NULL, "out of memory: seqs");
             seqs = tmp;
         }
-        trim_readno(&ks->name);
         kseq2bseq1(ks, &seqs[n], arena);
         seqs[n].id = n;
         //{
@@ -249,10 +272,9 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
             seqs[n].id = n;
             size += seqs[n++].l_seq;
         }
-        if (size >= chunk_size && (n&1) == 0) break;
-        // if (size >= chunk_size) {
-        //  break;
-        // }
+        if (smart) pending = bseq_pair_waits(pending, seqs, n);
+        // -p: cut after a read that completes a pair; a waiting read is settled above.
+        if (size >= chunk_size && (smart ? !pending : (n&1) == 0)) break;
     }
     // The loop exits on r1 < 0; distinguish EOF (-1) from a malformed 1st-input
     // record (< -1) so truncated input fails loudly instead of ending at exit 0.
@@ -280,29 +302,33 @@ bseq1_t *bseq_read_one_fasta_file(int64_t chunk_size, int *n_, gzFile fp, int64_
                                   read_arena_t **arena_out)
 {
     kseq_t *ks = kseq_init(fp);
-    bseq1_t *seq = bseq_read_orig(chunk_size, n_, ks, NULL, s, arena_out);
+    bseq1_t *seq = bseq_read_orig(chunk_size, n_, ks, NULL, s, arena_out, 0, NULL);
     kseq_destroy(ks);
     return seq;
 }
 
 void bseq_classify(int n, bseq1_t *seqs, int m[2], bseq1_t *sep[2])
 {
-    int i, has_last;
+    int i, waits;
     kvec_t(bseq1_t) a[2] = {{0,0,0}, {0,0,0}};
     // An empty batch (reachable via the -p interleaved path when input ends on
     // a cohort-slice boundary) must not fall through to kv_push(..., seqs[i-1])
     // with i == 1 on a NULL seqs.
     if (n <= 0) { m[0] = m[1] = 0; sep[0] = sep[1] = NULL; return; }
-    for (i = 1, has_last = 1; i < n; ++i) {
-        if (has_last) {
-            if (strcmp(seqs[i].name, seqs[i-1].name) == 0) {
-                kv_push(bseq1_t, a[1], seqs[i-1]);
-                kv_push(bseq1_t, a[1], seqs[i]);
-                has_last = 0;
-            } else kv_push(bseq1_t, a[0], seqs[i-1]);
-        } else has_last = 1;
+    // The pairing rule itself is bseq_pair_waits (bseq_pairing.h), which the -p
+    // readers and the --meth tagger also call, so they cannot disagree with
+    // this split. `waits`: the read before seqs[i] has no mate yet.
+    for (i = 0, waits = 0; i < n; ++i) {
+        const int waited = waits;
+        waits = bseq_pair_waits(waits, seqs, (int64_t)i + 1);
+        if (!waits) {                   // seqs[i] is the mate of seqs[i-1]
+            kv_push(bseq1_t, a[1], seqs[i-1]);
+            kv_push(bseq1_t, a[1], seqs[i]);
+        } else if (waited) {            // seqs[i-1] waited, and seqs[i] is not its mate
+            kv_push(bseq1_t, a[0], seqs[i-1]);
+        }
     }
-    if (has_last) kv_push(bseq1_t, a[0], seqs[i-1]);
+    if (waits) kv_push(bseq1_t, a[0], seqs[n-1]);
     sep[0] = a[0].a, m[0] = a[0].n;
     sep[1] = a[1].a, m[1] = a[1].n;
 }

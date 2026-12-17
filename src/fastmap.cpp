@@ -119,6 +119,7 @@ static inline void mem_batch_purge(void)
 #include "bwa_shm.h"
 #include "bwa_hugepages.h"
 #include "fast_reader_bseq.h"
+#include "bseq_pairing.h"
 #include "read_pack.h"   /* reads held two bits a base (BWA3_READS_2BIT) */
 #include "rescue_band.h"
 #include "simd_dispatch.h" /* bwa3_kswv_set_ref_len: the AVX2 kswv two-row default */
@@ -1406,10 +1407,12 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          * items partial slices return, freeing the strings the cohort still
          * references. */
         ret->read_arena = aux->cohort_arena;
+        const int smart_pair = (aux->opt->flag & MEM_F_SMARTPE) != 0;
         ret->seqs = aux->legacy_reader
-            ? bseq_read_orig(slice_target, &ret->n_seqs, aux->ks, aux->ks2, &sz, &ret->read_arena)
+            ? bseq_read_orig(slice_target, &ret->n_seqs, aux->ks, aux->ks2, &sz, &ret->read_arena,
+                             smart_pair, &aux->legacy_held)
             : bseq_read_fast_ex(slice_target, &ret->n_seqs, aux->frks, aux->frks2, &sz, &ret->read_arena, aux->copy_comment,
-                                aux->pack_reads);
+                                aux->pack_reads, smart_pair);
         if (pr != NULL && pr->diag.fatal) {
             /* A malformed record, held back: preread_take raises it. */
             free(ret);
@@ -1539,9 +1542,11 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          *     (i & 1) identifies R2.
          *   - Smart-pair (-p, single stream): the stream can contain
          *     orphans, so parity mis-tags them. Classify by adjacent-name
-         *     pairing (same rule as bseq_classify) — if this read's name
-         *     matches the previous unmatched read's name, it is R2;
-         *     otherwise it starts a new pair as R1.
+         *     pairing (bseq_classify's rule, bseq_pair_waits) — if this
+         *     read's name matches the previous unmatched read's name, it is
+         *     R2; otherwise it starts a new pair as R1. The batch holds
+         *     whole templates (the readers cut -p input only between them),
+         *     so a batch never starts with an R2.
          *   - SE: always R1. */
         if (aux->opt->meth_mode) {
             int is_pe    = (aux->opt->flag & MEM_F_PE) != 0;
@@ -1554,13 +1559,9 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
                     is_r2 = 0;
                 } else if (!is_smart) {
                     is_r2 = (i & 1);
-                } else if (prev_is_r1 && i > 0
-                           && strcmp(s->name, ret->seqs[i-1].name) == 0) {
-                    is_r2 = 1;
-                    prev_is_r1 = 0;
                 } else {
-                    is_r2 = 0;
-                    prev_is_r1 = 1;
+                    prev_is_r1 = bseq_pair_waits(prev_is_r1, ret->seqs, (int64_t)i + 1);
+                    is_r2 = !prev_is_r1;
                 }
                 char from = is_r2 ? 'G' : 'C';
                 char from_lo = is_r2 ? 'g' : 'c';
@@ -5360,12 +5361,17 @@ int main_mem(int argc, char *argv[])
                                 "integer in 0..%d; ignoring it and using %lld\n",
                         cs_env, (int)COHORT_SLICES_MAX, (long long)slices);
         }
-        /* -p re-derives pairing from adjacency across the WHOLE array
-         * (bseq_classify carries has_last state), so a slice boundary between
-         * two mates would classify them as two SEs, change n_sep[], and shift
-         * the read-id base handed to the second mem_process_seqs. Classification
-         * must therefore precede alignment, which is incompatible with aligning
-         * slices early. Fall back to un-sliced cohorts. */
+        /* -p classifies a whole batch before it aligns any of it: the batch's
+         * single-end reads are aligned first and its pairs second, and the
+         * read-id base handed to the pairs' mem_process_seqs is n_processed
+         * plus the batch's count of single-end reads (n_sep[0]). A slice
+         * aligned early would number its own single-end reads first instead,
+         * which moves that base and so the tie-break ids. (The readers cut
+         * -p input only between templates, so a slice boundary could no
+         * longer split two mates; the id base is the reason that still
+         * holds.) Classification must therefore precede alignment, which is
+         * incompatible with aligning slices early. Fall back to un-sliced
+         * cohorts. */
         if (opt->flag & MEM_F_SMARTPE) {
             if (slices > 0)
                 bseq_diag_printf("[M::%s] -p (smart pairing) is incompatible with "
