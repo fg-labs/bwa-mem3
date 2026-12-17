@@ -2,7 +2,9 @@
  *
  * kseq is the oracle. For each payload in a deliberately adversarial corpus
  * (single/multi-line FASTQ and FASTA, comments, CRLF, blank lines, missing
- * trailing newline, leading junk, truncated quality), we parse the same bytes
+ * trailing newline, leading junk, truncated quality, and a '>' or '@' as the
+ * last byte of the input, which starts no record, while with any byte after
+ * it, even '\n', a record with an empty name is read), we parse the same bytes
  * through kseq and through fr_fastq and assert that every record's
  * name/comment/seq/qual (length AND bytes) matches, and that both stop after
  * the same number of records (so the -2 malformed cut lines up too).
@@ -208,6 +210,25 @@ static const case_t CASES[] = {
     LIT("plus line with trailing text",   "@r1\nACGT\n+r1 same name\nIIII\n"),
     LIT("truncated final qual (kseq -2)", "@r1\nACGT\n+\nIIII\n@r2\nACGTACGT\n+\nIIII\n"),
     LIT("single record, no comment, exact", "@only\nA\n+\nI\n"),
+    /* A record-start byte as the very last byte of the input: kseq's name read
+     * finds nothing and stops cleanly. With any byte after it (even only a
+     * newline) kseq emits a record, empty name included. */
+    LIT("lone @ only",                     "@"),
+    LIT("lone > only",                     ">"),
+    LIT("lone @ newline only",             "@\n"),
+    LIT("lone > newline only",             ">\n"),
+    LIT("FASTQ then lone @ at EOF",        "@a\nAC\n+\nII\n@"),
+    LIT("FASTQ then lone > at EOF",        "@a\nAC\n+\nII\n>"),
+    LIT("FASTQ then lone @ newline",       "@a\nAC\n+\nII\n@\n"),
+    LIT("FASTQ then lone > newline",       "@a\nAC\n+\nII\n>\n"),
+    LIT("FASTA then lone > at EOF",        ">a\nAC\n>"),
+    LIT("FASTA then lone @ at EOF",        ">a\nAC\n@"),
+    LIT("FASTA then lone > newline",       ">a\nAC\n>\n"),
+    LIT("FASTA then lone @ newline",       ">a\nAC\n@\n"),
+    LIT("FASTA '>' inside the last sequence line", ">a\nAC>"),
+    LIT("FASTQ then @ space at EOF",       "@a\nAC\n+\nII\n@ "),
+    LIT("FASTA then > CR at EOF",          ">a\nAC\n>\r"),
+    LIT("junk then lone @ at EOF",         "junk\n@"),
 };
 
 /* Deterministic LCG so the fuzz corpus is reproducible across runs. */
