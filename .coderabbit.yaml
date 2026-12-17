@@ -396,6 +396,37 @@ reviews:
         holding body bytes holds bytes of another batch, every byte range of a
         chunked text, and owners and a root writing a file in a shuffled order;
         confirm it still covers the change.
+    - path: "src/cohort_sink.{cpp,h}"
+      instructions: >-
+        The cohort sink: a write-only FILE (fopencookie on glibc and musl,
+        funopen on macOS and the BSDs; both must build) whose text is kept in
+        memory and handed over as a text_chunks_t by cohort_sink_cut. Flag: a
+        cut on a still-open stream that does not fflush it first, or that lets
+        a write land between the flush and the handover (a cut after the
+        stream was closed has nothing to flush and is valid); bytes lost,
+        duplicated or moved to another cut at a buffer boundary; an allocation
+        failure during a write (a failed buffer allocation, or a false from
+        append_owned when the write callback lists a full buffer) not reported to stdio with errno ENOMEM in the platform's
+        form (the fopencookie callback returns the short count, 0 when nothing
+        was stored; the funopen callback returns the short count, or -1 when
+        nothing was stored); an allocation failure at the cut (a false from
+        append_owned when the cut lists the last buffer) where cohort_sink_cut does not return
+        ENOMEM, clear the handed-over text and free the buffers; a buffer
+        freed twice or leaked on either path; a fopencookie write callback that
+        returns a negative value; any write callback that stores bytes, or any
+        text handed over, after a failure (stdio may still take a buffered
+        fputs into its own buffer after a failure; the callback must refuse it
+        at the next flush); a stream left
+        pointing at a freed sink, or cohort_sink_stream returning the FILE
+        after it was closed; an unchecked allocation; an allocation without a
+        cohort_sink_test_* fault site, or a fault check on a per-byte path.
+        test/unit/test_cohort_sink.cpp checks random writes and cuts through
+        each stdio buffering mode (default, full, line, none) against a copy of
+        the bytes written, empty cuts, each fault site, failures at fwrite,
+        fflush and fclose (the stdio-level checks only on glibc and macOS; musl
+        reports a short count only at fclose), cuts on another thread while
+        one thread writes, and freeing a sink whose stream is still open;
+        confirm it still covers the change.
     - path: "src/fast_reader_bseq.c"
       instructions: >-
         cohort_scan_next (src/cohort_border.c) copies the batch loop of
