@@ -1071,6 +1071,30 @@ arm, lane compaction off and on: the 128-bit kernel on arm64, the build's AVX2 o
 kernel on x86) and `test/regression/mem_extend_cli.sh` (`-B 128` clips a mismatch three bases
 from either end of the read, on both strands).
 
+## `--chimera-qc` capped a record's `MAPQ` but not its mate's `MQ:i` or its `SA:Z` entry (PR #993)
+
+`--chimera-qc` caps `MAPQ` at 1 when a record's longest aligned run covers less than 44 % of the
+read. The cap was applied to the writer's local copy of the record, so the two fields that repeat
+that `MAPQ` on other records kept the uncapped value: read 1 written `MAPQ 1 60M90S` had a read 2
+with `MQ:i:60`, and a capped split hit `MAPQ 1 61M89H` (a secondary, `0x100`: `--meth` implies
+`-M`) was listed as `...,60,0` in its primary's `SA:Z`. One helper now holds the rule, and the
+mate's `MQ:i` (the mate's read length taken from its CIGAR, insertions and clips counted,
+deletions not) and each `SA:Z` entry apply it as the record itself does: a `MAPQ` above 1 is
+repeated as 1, and a `MAPQ` of 0 or 1 is repeated unchanged.
+
+`--meth --chimera-qc` only, and only `MQ:i` and the `MAPQ` field of `SA:Z` entries change, on the
+records whose mate or other alignment is capped. Without `--chimera-qc` the output is
+byte-identical by construction. Measured on an Apple M1 Max (arm64, NEON tier, Apple clang), on
+3,000 simulated paired bisulfite reads with chimeric and split reads the code before this change
+wrote 674 of 7,446 `MQ:i` and 951 of 2,892 `SA:Z` entries that disagree with the record they name,
+and on the 46k 100 bp pairs of the bwa-meth example 818 of 92,864 `MQ:i` and 17 of 276 `SA:Z`
+entries; this change writes none, and with those two fields masked nothing else differs (SAM and
+`--bam`). Other hosts and tiers were not measured; the cap itself is scalar writer code applied
+after alignment. Pinned by `test/regression/mem_meth_mapq.sh` (the chimera-qc block: under both
+`--meth-mapq` modes, a pair and a split read whose capped record is repeated as 1, mates with an
+insertion and a deletion near the 44 % boundary, a capped `MAPQ` of 0 repeated as 0, and the same
+inputs without `--chimera-qc` left uncapped), which fails without the fix.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1130,6 +1154,7 @@ shipped, because parity with that release is its contract (see
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
+| `--chimera-qc` capped a record's `MAPQ` but not its mate's `MQ:i` or its `SA:Z` entry | [#993](https://github.com/fg-labs/bwa-mem3/pull/993) | — | fork-only (`--meth --chimera-qc` only; `MQ:i` and the `SA:Z` entry `MAPQ` now repeat the capped `MAPQ` of the record they name; without `--chimera-qc` byte-identical by construction) |
 
 ---
 
