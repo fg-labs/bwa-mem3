@@ -264,6 +264,40 @@ compat_warn() { # <expected-substring> <spelling...> -- must exit 0 AND warn
     fi
 }
 
+compat_warnings() { # <out> -- the warning lines of the last run's cli.log
+    # grep exits 1 on no match, which is the expected case; 2 is a real error.
+    # A redirection that cannot open its target also returns 1 without running
+    # grep, which would read as "no warnings", so the capture is opened once,
+    # truncated, on its own descriptor, and a failed open fails the check.
+    if ! exec 3> "$1"; then
+        echo "FAIL: could not write the warning capture $1" >&2
+        exit 1
+    fi
+    local rc=0
+    grep -E '^(\[W::|WARNING)' "$COMPAT_WORK_DIR/cli.log" >&3 || rc=$?
+    exec 3>&-
+    if [ "$rc" -gt 1 ]; then
+        echo "FAIL: could not read the warnings in $COMPAT_WORK_DIR/cli.log" >&2
+        exit 1
+    fi
+}
+compat_quiet() { # <spelling...> -- must exit 0 AND warn no more than a plain run
+    # Compared with a run without options rather than with no warning at all, so
+    # a host-level warning that every run prints (a SIMD tier below the binary's
+    # floor, say) does not fail it, while a new warning of either form does. The
+    # plain run is redone on each call, so a stale file in a reused
+    # COMPAT_WORK_DIR cannot stand in for it.
+    compat_ok
+    compat_warnings "$COMPAT_WORK_DIR/plain_warn.log"
+    compat_ok "$@"
+    compat_warnings "$COMPAT_WORK_DIR/quiet_warn.log"
+    if ! cmp -s "$COMPAT_WORK_DIR/plain_warn.log" "$COMPAT_WORK_DIR/quiet_warn.log"; then
+        echo "FAIL: 'mem $*' warned where a plain run does not:" >&2
+        cat "$COMPAT_WORK_DIR/cli.log" >&2
+        exit 1
+    fi
+}
+
 compat_ok --compat=bwa-mem2   # canonical, '=' form
 compat_ok --compat bwa-mem2   # canonical, space form (required_argument)
 compat_ok --compat=mem2       # documented alias
@@ -407,6 +441,17 @@ compat_err "no methylation mode" --compat=bwa-mem2 --meth --compat-allow-diverge
 compat_ok --compat-allow-divergent --smem-dedup
 compat_ok --compat=bwa-mem2 --compat-allow-divergent
 echo "PASS: --compat enum grammar (=/space, alias, off, both targets, unknown, exactness)"
+
+# -O is a shared knob, not a lever: an insertion gap open of 0 (-O x,0, or -O 0)
+# runs silently under either target. Mate rescue then differs from bwa and from
+# bwa-mem2 below AVX-512BW (their striped kernel under-scores stripe-crossing
+# insertions); that is documented, not warned about.
+for target in bwa-mem bwa-mem2; do
+    for gap_open in 6,0 0; do
+        compat_quiet --compat="$target" -O "$gap_open"
+    done
+done
+echo "PASS: shared knob -O x,0 / -O 0 runs without a warning under both --compat targets"
 
 # --- Source guard: both proper-pair sites share one derivation. --------------
 # The behavioural difference is reachable ONLY with a `.alt` sidecar, which no

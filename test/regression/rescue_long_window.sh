@@ -74,7 +74,11 @@
 #     filter keeps every row of P's windows (rows_kept equals rows_in), so no
 #     window is proven empty or banded and no score2 is left pending: those
 #     shortcuts are not exercised at an insertion gap open of 0 here. Budget 1
-#     is identity-only for O and P: their 24 pairs can fit inside 1 MiB. Each
+#     is identity-only for O and P: their 24 pairs can fit inside 1 MiB. O and
+#     P under --compat=bwa-mem and --compat=bwa-mem2 at -t 1: budget 0 gives
+#     the default budget's output, every read 2 is still rescued with at least
+#     one carrying an insertion, and every record matches the default mode's on
+#     columns 1-11, AS and XS (bwa-mem3 keeps the exact score there, #987). Each
 #     K read 2 must report the weaker copy (XS 35, the whole window's score2),
 #     as ksw_align2 over the unnarrowed window does.
 #   - G: with pruning off (BWA3_RESCUE_PRUNE=0, so every window is staged in
@@ -442,6 +446,41 @@ check_rescued O/pe_t1.sam o
 o_ins=$rescued_ins
 check_rescued P/pe_t1.sam p
 p_ins=$rescued_ins
+# Under both --compat targets too, mate rescue keeps the exact score at an
+# insertion gap open of 0 rather than reproducing the upstreams' striped-kernel
+# under-score (#987): every O and P read 2 is still rescued, with an insertion,
+# the kernels (default budget) and ksw_align2 (budget 0) agree, and each record
+# matches the default run's on columns 1-11, AS and XS (the targets differ from
+# the default only in other tags and the header).
+alignment_fields() { # <sam>: columns 1-11 plus AS and XS of every record
+    awk -F '\t' '
+        /^@/ { next }
+        {
+            as = xs = "-"
+            for (i = 12; i <= NF; i++) {
+                if (substr($i, 1, 5) == "AS:i:") as = $i
+                if (substr($i, 1, 5) == "XS:i:") xs = $i
+            }
+            line = $1
+            for (i = 2; i <= 11; i++) line = line "\t" $i
+            print line "\t" as "\t" xs
+        }' "$1"
+}
+for mode in bwa-mem bwa-mem2; do
+    for leg in O P; do
+        if [ "$leg" = O ]; then args=$O_ARGS cls=o; else args=$P_ARGS cls=p; fi
+        run_mem "$leg/pe_$mode" "$leg" r1.fq r2.fq 1 "$mode" "$args"
+        run_mem "$leg/pe_${mode}_mb0" "$leg" r1.fq r2.fq 1 "$mode" "$args" BWA3_RESCUE_LONG_STAGE_MB=0
+        cmp -s "$leg/pe_$mode.sam" "$leg/pe_${mode}_mb0.sam" \
+            || fail "$leg ($args) under --compat=$mode: BWA3_RESCUE_LONG_STAGE_MB=0 output differs from the default"
+        check_rescued "$leg/pe_$mode.sam" "$cls"
+        alignment_fields "$leg/pe_t1.sam" > "$leg/fields_default"
+        alignment_fields "$leg/pe_$mode.sam" > "$leg/fields_$mode"
+        [ -s "$leg/fields_default" ] || fail "$leg: the default run wrote no records"
+        cmp -s "$leg/fields_default" "$leg/fields_$mode" \
+            || fail "$leg ($args) under --compat=$mode: records differ from the default run on columns 1-11, AS or XS"
+    done
+done
 cmp -s K/pe_t1.sam K/pe_t4.sam || fail "K (--rescue-kmer): -t 4 output differs from -t 1"
 bad=$(awk -F '\t' '
     /^@/ { next }
@@ -529,4 +568,4 @@ case "$SIMD_HOST_TIER" in
 esac
 
 completed=1
-echo "PASS: mate rescue scores windows past 32767 rows ($route_note; ksw_align2 past 65535), and the 32767-row zone (default, --compat=bwa-mem, --compat=bwa-mem2; -t 1 == -t 4; budgets 0 == 1 == default, $open0_note with $o_ins and $p_ins insertion-bearing rescued read 2s, and under --rescue-kmer); the rescue staging buffers grow mid-round with the same output"
+echo "PASS: mate rescue scores windows past 32767 rows ($route_note; ksw_align2 past 65535), and the 32767-row zone (default, --compat=bwa-mem, --compat=bwa-mem2; -t 1 == -t 4; budgets 0 == 1 == default, $open0_note with $o_ins and $p_ins insertion-bearing rescued read 2s, rescued with the default's alignments under both --compat targets too, and under --rescue-kmer); the rescue staging buffers grow mid-round with the same output"
