@@ -15,7 +15,9 @@
 //
 // The 8-bit/16-bit boundary is bsw8_envelope_ok's (pinned by its own tests); each template
 // REQUIREs that the gate agrees with the tier it was built for. The 16-bit/scalar bounds
-// (both lengths and minval in [0, MAX_SEQ_LEN16)) are pinned from both sides.
+// (both lengths and minval in [0, MAX_SEQ_LEN16)) are pinned from both sides, and so are the
+// gap costs each vector tier can hold (o + e <= 255 for 8-bit; for 16-bit o + e <= 32641, less
+// a negative seed score).
 //
 // BWAMEM3_DISABLE_BSW8 (read once per process by bsw8_envelope_ok) sends every pair off the
 // 8-bit path, so the templates built for it would land in 16-bit. When it is set, the cases
@@ -33,8 +35,8 @@
 
 namespace {
 
-// Production defaults (-A 1, -w 100, -d 100).
-constexpr int kA = 1, kW = 100, kZdrop = 100;
+// Production defaults (-A 1, -w 100, -d 100, -O 6 -E 1).
+constexpr int kA = 1, kW = 100, kZdrop = 100, kO = 6, kE = 1;
 
 enum Tier { T8 = 0, T16 = 1, T1 = 2 };
 
@@ -120,7 +122,7 @@ void check_partition(const std::vector<int> &tmpl_idx)
     std::vector<SeqPair> tmp(n + 1, guard);
     std::vector<SeqPair> got = pairs;
     int n8 = -1, n16 = -1, n1 = -1;
-    sortPairsLenExt(got.data(), n, tmp.data(), n8, n16, n1, kA, kW, kZdrop);
+    sortPairsLenExt(got.data(), n, tmp.data(), n8, n16, n1, kA, kW, kZdrop, kO, kE, kO, kE);
 
     CHECK(n8 == want8);
     CHECK(n16 == want16);
@@ -142,13 +144,57 @@ TEST_CASE("ext tier partition: each template takes the tier it was built for"
     if (bsw8_disabled()) { MESSAGE("BWAMEM3_DISABLE_BSW8 is set: skipped"); return; }
     for (const Template &t : kTemplates) {
         CAPTURE(t.len1); CAPTURE(t.len2); CAPTURE(t.h0);
-        REQUIRE(bsw8_envelope_ok(t.len1, t.len2, kW, kA, kZdrop, t.h0) == (t.tier == T8));
+        REQUIRE(bsw8_envelope_ok(t.len1, t.len2, kW, kA, kZdrop, t.h0, kO, kE, kO, kE) == (t.tier == T8));
         SeqPair p = make_pair(t, 0), tmp[1];
         int n8 = -1, n16 = -1, n1 = -1;
-        sortPairsLenExt(&p, 1, tmp, n8, n16, n1, kA, kW, kZdrop);
+        sortPairsLenExt(&p, 1, tmp, n8, n16, n1, kA, kW, kZdrop, kO, kE, kO, kE);
         CHECK(n8  == (t.tier == T8  ? 1 : 0));
         CHECK(n16 == (t.tier == T16 ? 1 : 0));
         CHECK(n1  == (t.tier == T1  ? 1 : 0));
+    }
+}
+
+TEST_CASE("ext tier partition: a pair leaves each vector tier whose lanes cannot hold the gap costs"
+          * doctest::test_suite("unit/ext-tier-partition")) {
+    if (bsw8_disabled()) { MESSAGE("BWAMEM3_DISABLE_BSW8 is set: skipped"); return; }
+    // The 8-bit kernel holds each gap's o + e in a byte: 256 wrapped to 0, a free gap open
+    // (-O 255 -E 1 and -O 6 -E 250 gave 53M1D97M where bwa clips). The 128-bit 16-bit kernel (the
+    // one arm64 runs) opens a gap by subtracting o + e from a diagonal score as low as
+    // min(h0, 1) + INT8_MIN in a wrapping int16: past INT16_MIN the gap opened near INT16_MAX
+    // (-O 32765 -E 1 gave AS 32767). The bound applies on every tier, and keeps the AVX2 and
+    // AVX-512BW kernels' signed int16 costs in range too. Each row is past or at one bound on one
+    // side only, so losing any clause fails here.
+    struct Row { int o_del, e_del, o_ins, e_ins; Tier t0, t3, t5; };   // templates 0 (h0 50), 3 (h0 200) and 5 (h0 -1)
+    const Row rows[] = {
+        {254, 1, 254, 1, T8, T16, T16},           // o + e == 255 on both sides
+        {0, 255, 0, 255, T8, T16, T16},           // e == 255 == o + e
+        {255, 1, kO, kE, T16, T16, T16},          // deletion o + e == 256
+        {kO, kE, 255, 1, T16, T16, T16},          // insertion o + e == 256
+        {6, 250, kO, kE, T16, T16, T16},          // -O 6 -E 250
+        {32638, 1, 32638, 1, T16, T16, T16},      // o + e == 32639: h0 -1 reaches INT16_MIN exactly
+        {32639, 1, kO, kE, T16, T16, T1},         // deletion o + e == 32640: one past, for h0 -1
+        {kO, kE, 32639, 1, T16, T16, T1},         // the same on the insertion side
+        {32640, 1, 32640, 1, T16, T16, T1},       // o + e == 32641: the bound for h0 >= 1
+        {0, 32641, kO, kE, T16, T16, T1},         // e == 32641 == o + e
+        {32641, 1, kO, kE, T1, T1, T1},           // deletion o + e == 32642
+        {kO, kE, 32641, 1, T1, T1, T1},           // insertion o + e == 32642
+        {(1 << 29) - 2, 1, kO, kE, T1, T1, T1},   // the largest o + e the parser accepts
+    };
+    for (const Row &r : rows) {
+        CAPTURE(r.o_del); CAPTURE(r.e_del); CAPTURE(r.o_ins); CAPTURE(r.e_ins);
+        for (int ti : {0, 3, 5}) {
+            const Template &t = kTemplates[ti];
+            const Tier want = ti == 0 ? r.t0 : ti == 3 ? r.t3 : r.t5;
+            CAPTURE(ti);
+            CHECK(bsw8_envelope_ok(t.len1, t.len2, kW, kA, kZdrop, t.h0, r.o_del, r.e_del, r.o_ins, r.e_ins) ==
+                  (want == T8));
+            SeqPair p = make_pair(t, 0), tmp[1];
+            int n8 = -1, n16 = -1, n1 = -1;
+            sortPairsLenExt(&p, 1, tmp, n8, n16, n1, kA, kW, kZdrop, r.o_del, r.e_del, r.o_ins, r.e_ins);
+            CHECK(n8  == (want == T8  ? 1 : 0));
+            CHECK(n16 == (want == T16 ? 1 : 0));
+            CHECK(n1  == (want == T1  ? 1 : 0));
+        }
     }
 }
 
@@ -188,7 +234,7 @@ TEST_CASE("ext tier partition: an all-8-bit batch moves nothing and leaves tempA
     std::vector<SeqPair> tmp(n, poison);
     std::vector<SeqPair> got = pairs;
     int n8 = -1, n16 = -1, n1 = -1;
-    sortPairsLenExt(got.data(), n, tmp.data(), n8, n16, n1, kA, kW, kZdrop);
+    sortPairsLenExt(got.data(), n, tmp.data(), n8, n16, n1, kA, kW, kZdrop, kO, kE, kO, kE);
     CHECK(n8 == n);
     CHECK(n16 == 0);
     CHECK(n1 == 0);
@@ -206,7 +252,7 @@ TEST_CASE("ext tier partition: an empty side returns zero counts and touches not
     const SeqPair poison = make_pair(kTemplates[7], -1);
     SeqPair pa = poison, tmp = poison;
     int n8 = -1, n16 = -1, n1 = -1;
-    sortPairsLenExt(&pa, 0, &tmp, n8, n16, n1, kA, kW, kZdrop);
+    sortPairsLenExt(&pa, 0, &tmp, n8, n16, n1, kA, kW, kZdrop, kO, kE, kO, kE);
     CHECK(n8 == 0);
     CHECK(n16 == 0);
     CHECK(n1 == 0);
