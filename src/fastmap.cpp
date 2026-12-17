@@ -39,6 +39,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <sstream>
 #include <getopt.h>
 #include <cmath>      /* std::isfinite: reject non-finite -I insert-size values */
+#include <cfloat>     /* FLT_MAX: the float ratio options are range-checked before narrowing */
 #include <sys/stat.h> /* stat(): the pre-load input existence check */
 #include <time.h>     /* monotonic deadline and relative sleep on early-error cleanup */
 #include <memory>     /* std::unique_ptr: the --alt-project table */
@@ -184,17 +185,114 @@ static int parse_bounded_i64(const char *s, int64_t min, int64_t max, int64_t *o
 /* Reject unless `s` is a complete floating-point number. Range is deliberately
  * NOT checked: the ramp-ratio sites share a documented `<= 1` fallback that
  * reports and substitutes the default rather than failing, so only parseability
- * belongs here. */
+ * belongs here. strtod sets ERANGE on underflow as well as overflow; only an
+ * overflow (+-HUGE_VAL) is refused, and an underflowing token such as 1e-400 is
+ * the 0 or subnormal strtod returns for it, as atof read it. */
 static int parse_full_double(const char *s, double *out)
 {
     char *end = NULL;
     errno = 0;
     const double v = strtod(s, &end);
-    if (end == s || end == NULL || *end != '\0' || errno == ERANGE)
+    if (end == s || end == NULL || *end != '\0' ||
+        (errno == ERANGE && !(std::fabs(v) <= DBL_MIN)))
         return -1;
     *out = v;
     return 0;
 }
+
+/* The mem options that were still read with a bare atoi/atol/atof/strtol, so
+ * "-m abc" style typos and negatives ran silently (#876). Each prints its
+ * ERROR: line and returns -1 on rejection, leaving *out untouched; the caller
+ * exits like the options above. `name` is the flag and what it sets, as the
+ * sibling messages spell it ("-m mate rescue rounds"). Only garbage, negatives,
+ * non-finite values and values the field cannot hold are rejected. */
+static int mem_opt_count(const char *name, const char *s, int *out)
+{
+    int64_t v = 0;
+    if (parse_bounded_i64(s, 0, INT_MAX, &v) == 0) {
+        *out = (int)v;
+        return 0;
+    }
+    fprintf(stderr, "ERROR: %s must be an integer in 0..%d (got %s)\n", name, INT_MAX, s);
+    return -1;
+}
+
+/* The ratio fields are float, so the range is checked on the double before it
+ * is narrowed: converting a double above FLT_MAX to float is undefined. `max`
+ * is FLT_MAX or a tighter bound the field's consumer needs. The single
+ * !(d >= 0 && d <= max) test also rejects NaN and both infinities. */
+static int mem_opt_ratio(const char *name, const char *s, double max, float *out)
+{
+    double d = 0.0;
+    if (parse_full_double(s, &d) == 0 && d >= 0.0 && d <= max) {
+        *out = (float)d;
+        return 0;
+    }
+    fprintf(stderr, "ERROR: %s must be a number in 0..%g (got %s)\n", name, max, s);
+    return -1;
+}
+
+/* The separator between the two values of -O, -E, -h and -L. bwa takes any
+ * punctuation character there, so 5;10 and 5:10 mean 5,10 and are kept for
+ * compatibility. The one exception is '.': bwa documents these options as
+ * INT[,INT], and 2.5 reads as a fraction, which bwa would silently run as 2,5. */
+static inline bool mem_opt_pair_sep(char c)
+{
+    return c != '.' && ispunct((unsigned char)c);
+}
+
+/* -h and -L: INT, or INT<sep>INT as above, each in 0..max. Writes both fields
+ * or neither. Each value goes through parse_bounded_i64; the separator is the
+ * first character after the first value's optional leading space, sign and
+ * digits, so "+5", "-0" and " 5,3" parse as strtoll reads them, and a second
+ * value must start with a digit, so "5,-1" and "5,+3" are refused. */
+static int mem_opt_count_pair(const char *name, const char *s, int64_t max, int *a, int *b)
+{
+    const char *sep = s + strspn(s, " \t\n\v\f\r");
+    if (*sep == '+' || *sep == '-') ++sep;
+    sep += strspn(sep, "0123456789");
+    int64_t x = -1, y = -1;
+    bool ok;
+    if (mem_opt_pair_sep(*sep) && isdigit((unsigned char)sep[1])) {
+        ok = parse_bounded_i64(std::string(s, sep).c_str(), 0, max, &x) == 0 &&
+             parse_bounded_i64(sep + 1, 0, max, &y) == 0;
+    } else {
+        ok = parse_bounded_i64(s, 0, max, &x) == 0;
+        y = x;
+    }
+    if (ok) {
+        *a = (int)x, *b = (int)y;
+        return 0;
+    }
+    fprintf(stderr, "ERROR: %s must be INT or INT,INT with each in 0..%lld (got %s)\n", name,
+            (long long)max, s);
+    return -1;
+}
+
+/* -k's upper bound. The rescue threshold (-k times -A, checked in
+ * check_effective_scoring) travels in 16 bits, and -A is at least 1, so no -k
+ * above it could pass anyway. MEM_SPLIT_FACTOR_MAX below depends on it. */
+#define MEM_MIN_SEED_LEN_MAX 0xffff
+
+/* -r is read as split_len = (int)(min_seed_len * split_factor + .499)
+ * (bwamem.cpp), and an int conversion of a product past INT_MAX is undefined:
+ * -r 1e9 gave split_len INT_MIN on x86, which makes every seed eligible for
+ * re-seeding, the opposite of the "never re-seed" a huge factor asks for.
+ * With -k at most MEM_MIN_SEED_LEN_MAX, 32768 keeps that product inside int
+ * (the static_assert), so any accepted -r and -k pair is defined. 32768 is far
+ * beyond any useful factor: at the default -k 19 it re-seeds only seeds longer
+ * than 622 kbp, which is the same as off. */
+#define MEM_SPLIT_FACTOR_MAX 32768.0
+static_assert((double)MEM_MIN_SEED_LEN_MAX * MEM_SPLIT_FACTOR_MAX + 0.499 <= (double)INT_MAX,
+              "-k times -r must fit an int for every accepted pair");
+
+/* -L's upper bound. The extension kernels add the clipping penalty to the
+ * query's best possible score (qlen times the match score) in int when they
+ * size the band (bandedSWA.cpp, ksw.cpp), so an -L near INT_MAX wrapped that
+ * sum negative and collapsed the band to 1. 2^29 - 1, the cap on -O plus -E,
+ * leaves room for a query score of 2^31 - 2^29, over 12 Mbp at -A 127, and is
+ * far above any read's best score, the point past which -L forbids clipping. */
+#define MEM_PEN_CLIP_MAX ((INT64_C(1) << 29) - 1)
 
 /* Round an insert-size double the way the -I option's (int) casts do, and
  * reject any value the cast cannot represent -- (int) of an out-of-range (or
@@ -2932,7 +3030,7 @@ static void usage(const mem_opt_t *opt)
                      "                  clamped to %d [%d]\n",
             MAX_THREADS, MAX_THREADS, MAX_THREADS, opt->n_threads);
     fprintf(stderr, "    -k INT        minimum seed length, 1..%d; -k times -A at most %d [%d]\n",
-            0xffff, 0xffff, opt->min_seed_len);
+            MEM_MIN_SEED_LEN_MAX, 0xffff, opt->min_seed_len);
     fprintf(stderr, "    -w INT        band width for banded alignment, 0..%d [%d]\n", INT_MAX >> 2, opt->w);
     fprintf(stderr, "    -d INT        off-diagonal X-dropoff, non-negative [%d]\n", opt->zdrop);
     fprintf(stderr, "    -r FLOAT      look for internal seeds inside a seed longer than {-k} * FLOAT [%g]\n", opt->split_factor);
@@ -3558,6 +3656,13 @@ int main_mem(int argc, char *argv[])
     const char *dedup_mode_arg = NULL; /* --dedup <off|on|auto>; resolved via mem_dedup_configure after getopt */
     const char *dedup_reads_mode_arg = NULL; /* --dedup-reads <off|on|auto>; resolved via mem_dedup_reads_configure after getopt */
     const char *ks_dedup_mode_arg = NULL; /* --ks-dedup <off|on|auto>; resolved via ks_dedup_configure after getopt */
+    /* The mem_opt_* parses below exit through this on a rejection, as the
+     * options with inline checks do. */
+    const auto bad_num_opt = [&]() {
+        free(opt);
+        if (out_opened) fclose(aux.fp);
+        return 1;
+    };
     while ((c = getopt_long(argc, argv, "51qpaMCSPVYjuk:c:v:s:r:t:R:A:B:O:E:U:w:L:d:T:Q:D:m:I:N:W:x:G:h:y:K:X:H:o:f:z:",
                             long_opts, NULL)) >= 0)
     {
@@ -3570,11 +3675,11 @@ int main_mem(int argc, char *argv[])
              * integer. The upper bound is the rescue threshold's: -k times -A
              * travels in the low 16 bits of ksw's xtra word, so check
              * effective scoring holds the product to 0xffff, and nothing
-             * above 0xffff passes at any -A. */
+             * above MEM_MIN_SEED_LEN_MAX (also 0xffff) passes at any -A. */
             int64_t v;
-            if (parse_bounded_i64(optarg, 1, 0xffff, &v) != 0) {
+            if (parse_bounded_i64(optarg, 1, MEM_MIN_SEED_LEN_MAX, &v) != 0) {
                 fprintf(stderr, "ERROR: -k minimum seed length must be a positive integer in 1..%d (got %s)\n",
-                        0xffff, optarg);
+                        MEM_MIN_SEED_LEN_MAX, optarg);
                 free(opt);
                 if (out_opened) fclose(aux.fp);
                 return 1;
@@ -3582,8 +3687,20 @@ int main_mem(int argc, char *argv[])
             opt->min_seed_len = (int)v;
             opt0.min_seed_len = 1;
         }
-        else if (c == OPT_MIN_EXT_LEN) opt->min_ext_len = atoi(optarg), opt0.min_ext_len = 1;
-        else if (c == OPT_MAX_EXTEND_CHAINS) opt->max_extend_chains = atoi(optarg), opt0.max_extend_chains = 1;
+        else if (c == OPT_MIN_EXT_LEN) {
+            /* 0 is off. A negative was a silent no-op that --compat still
+             * counted as the option being on. */
+            if (mem_opt_count("--min-ext-len minimum extended seed length", optarg, &opt->min_ext_len) != 0)
+                return bad_num_opt();
+            opt0.min_ext_len = 1;
+        }
+        else if (c == OPT_MAX_EXTEND_CHAINS) {
+            /* 0 is off. A negative was the same as off, but --compat still
+             * counted it as the option being on. */
+            if (mem_opt_count("--max-extend-chains chain cap", optarg, &opt->max_extend_chains) != 0)
+                return bad_num_opt();
+            opt0.max_extend_chains = 1;
+        }
         else if (c == OPT_EXTEND_TIE_FRAC) {
             /* Validated like the other numeric options rather than via a bare
              * atof, which maps unparseable text to 0 (= off, silently disabling
@@ -3788,36 +3905,87 @@ int main_mem(int argc, char *argv[])
             opt->zdrop = (int)v;
             opt0.zdrop = 1;
         }
-        else if (c == 'v') bwa_verbose = atoi(optarg);
+        else if (c == 'v') {
+            /* Levels are compared with >=, so 0 is the quietest and every
+             * level from 4 up is debugging: 0..INT_MAX keeps every level that
+             * means something, and a negative was the same as 0. */
+            if (mem_opt_count("-v verbose level", optarg, &bwa_verbose) != 0)
+                return bad_num_opt();
+        }
         else if (c == 'j') ignore_alt = 1;
-        else if (c == 'r')
-            opt->split_factor = atof(optarg), opt0.split_factor = 1.;
-        else if (c == 'D') opt->drop_ratio = atof(optarg), opt0.drop_ratio = 1.;
-        else if (c == 'm') opt->max_matesw = atoi(optarg), opt0.max_matesw = 1;
-        else if (c == 's') opt->split_width = atoi(optarg), opt0.split_width = 1;
-        else if (c == 'G')
-            opt->max_chain_gap = atoi(optarg), opt0.max_chain_gap = 1;
-        else if (c == 'N')
-            opt->max_chain_extend = atoi(optarg), opt0.max_chain_extend = 1;
-        else if (c == 'W')
-            opt->min_chain_weight = atoi(optarg), opt0.min_chain_weight = 1;
-        else if (c == 'y')
-            opt->max_mem_intv = atol(optarg), opt0.max_mem_intv = 1;
+        else if (c == 'r') {
+            if (mem_opt_ratio("-r re-seeding factor", optarg, MEM_SPLIT_FACTOR_MAX, &opt->split_factor) != 0)
+                return bad_num_opt();
+            opt0.split_factor = 1.;
+        }
+        else if (c == 'D') {
+            if (mem_opt_ratio("-D chain drop fraction", optarg, FLT_MAX, &opt->drop_ratio) != 0)
+                return bad_num_opt();
+            opt0.drop_ratio = 1.;
+        }
+        else if (c == 'm') {
+            if (mem_opt_count("-m mate rescue rounds", optarg, &opt->max_matesw) != 0)
+                return bad_num_opt();
+            opt0.max_matesw = 1;
+        }
+        else if (c == 's') {
+            if (mem_opt_count("-s re-seeding occurrence limit", optarg, &opt->split_width) != 0)
+                return bad_num_opt();
+            opt0.split_width = 1;
+        }
+        else if (c == 'G') {
+            if (mem_opt_count("-G maximum chain gap", optarg, &opt->max_chain_gap) != 0)
+                return bad_num_opt();
+            opt0.max_chain_gap = 1;
+        }
+        else if (c == 'N') {
+            if (mem_opt_count("-N maximum chain extension", optarg, &opt->max_chain_extend) != 0)
+                return bad_num_opt();
+            opt0.max_chain_extend = 1;
+        }
+        else if (c == 'W') {
+            if (mem_opt_count("-W minimum seeded bases", optarg, &opt->min_chain_weight) != 0)
+                return bad_num_opt();
+            opt0.min_chain_weight = 1;
+        }
+        else if (c == 'y') {
+            /* max_mem_intv is 64-bit, but the third seeding round reads it as
+             * int32_t (min_intv_ar and the lockstep hint's max_intv in
+             * bwamem.cpp), so a larger value wrapped: -y 4294967316 ran as
+             * -y 20 and -y 2147483648 as -y 0. */
+            static_assert(INT_MAX == INT32_MAX, "-y is held to INT_MAX for its int32_t reader");
+            int intv = 0;
+            if (mem_opt_count("-y third-round seed occurrence", optarg, &intv) != 0)
+                return bad_num_opt();
+            opt->max_mem_intv = (uint64_t)intv, opt0.max_mem_intv = 1;
+        }
         else if (c == 'C') aux.copy_comment = 1;
-        else if (c == 'K') fixed_chunk_size = atoi(optarg);
-        else if (c == 'X') opt->mask_level = atof(optarg);
+        else if (c == 'K') {
+            /* 0 keeps the automatic batch size, as a negative did. */
+            if (mem_opt_count("-K batch size", optarg, &fixed_chunk_size) != 0)
+                return bad_num_opt();
+        }
+        else if (c == 'X') {
+            if (mem_opt_ratio("-X mask level", optarg, FLT_MAX, &opt->mask_level) != 0)
+                return bad_num_opt();
+        }
         else if (c == 'h')
         {
+            if (mem_opt_count_pair("-h XA hit limit", optarg, INT_MAX, &opt->max_XA_hits, &opt->max_XA_hits_alt) != 0)
+                return bad_num_opt();
             opt0.max_XA_hits = opt0.max_XA_hits_alt = 1;
-            opt->max_XA_hits = opt->max_XA_hits_alt = strtol(optarg, &p, 10);
-            if (*p != 0 && ispunct(*p) && isdigit(p[1]))
-                opt->max_XA_hits_alt = strtol(p+1, &p, 10);
         }
-        else if (c == 'z') opt->XA_drop_ratio = atof(optarg);
+        else if (c == 'z') {
+            if (mem_opt_ratio("-z XA score fraction", optarg, FLT_MAX, &opt->XA_drop_ratio) != 0)
+                return bad_num_opt();
+        }
         else if (c == 'Q')
         {
+            int len = 0;   /* an integer, stored in a float field */
+            if (mem_opt_count("-Q MAPQ coefficient length", optarg, &len) != 0)
+                return bad_num_opt();
             opt0.mapQ_coef_len = 1;
-            opt->mapQ_coef_len = atoi(optarg);
+            opt->mapQ_coef_len = len;
             opt->mapQ_coef_fac = opt->mapQ_coef_len > 0? log(opt->mapQ_coef_len) : 0;
         }
         else if (c == 'O')
@@ -3834,14 +4002,16 @@ int main_mem(int argc, char *argv[])
             // -O 8,-1 ran with an insertion open of 8), no ERANGE, and at most
             // INT_MAX before narrowing. Zero stays valid, so a first value with
             // no digits ("" or ",1"), which strtol() also returns as 0, is
-            // rejected on the parse itself rather than on its value.
+            // rejected on the parse itself rather than on its value. A '.' is
+            // not a separator here or in -E (mem_opt_pair_sep), so -O 6.5 is
+            // refused as a fraction rather than run as 6,5.
             opt0.o_del = opt0.o_ins = 1;
             errno = 0;
             long o_del_val = strtol(optarg, &p, 10);
             int o_no_digits = (p == optarg);
             int o_range = (errno == ERANGE);
             long o_ins_val = o_del_val;
-            if (*p != 0 && ispunct(*p) && (isdigit(p[1]) || p[1] == '-')) {
+            if (mem_opt_pair_sep(*p) && (isdigit(p[1]) || p[1] == '-')) {
                 errno = 0;
                 o_ins_val = strtol(p + 1, &p, 10);
                 o_range = o_range || (errno == ERANGE);
@@ -3872,7 +4042,7 @@ int main_mem(int argc, char *argv[])
             long e_del_val = strtol(optarg, &p, 10);
             int e_range = (errno == ERANGE);
             long e_ins_val = e_del_val;
-            if (*p != 0 && ispunct(*p) && isdigit(p[1])) {
+            if (mem_opt_pair_sep(*p) && isdigit(p[1])) {
                 errno = 0;
                 e_ins_val = strtol(p + 1, &p, 10);
                 e_range = e_range || (errno == ERANGE);
@@ -3893,10 +4063,21 @@ int main_mem(int argc, char *argv[])
         }
         else if (c == 'L')
         {
+            if (mem_opt_count_pair("-L clipping penalty", optarg, MEM_PEN_CLIP_MAX, &opt->pen_clip5, &opt->pen_clip3) != 0) {
+                /* A negative -L takes the clip decision -L 0 takes (an end-to-end score never
+                 * exceeds the best local one) and only narrows the extension band at the read
+                 * ends, which drops indels there; point at the value that asks for no penalty.
+                 * A value is negative when a '-' before a digit starts it or follows the
+                 * separator (an exponent's '-', as in 1e-5, follows a letter). */
+                const char *v0 = optarg + strspn(optarg, " \t\n\v\f\r");
+                for (const char *p = v0; (p = strchr(p, '-')) != NULL; ++p)
+                    if (isdigit((unsigned char)p[1]) && (p == v0 || ispunct((unsigned char)p[-1]))) {
+                        fprintf(stderr, "ERROR: a negative -L clips no more than -L 0 and only narrows the extension band at the read ends; use -L 0\n");
+                        break;
+                    }
+                return bad_num_opt();
+            }
             opt0.pen_clip5 = opt0.pen_clip3 = 1;
-            opt->pen_clip5 = opt->pen_clip3 = strtol(optarg, &p, 10);
-            if (*p != 0 && ispunct(*p) && isdigit(p[1]))
-                opt->pen_clip3 = strtol(p+1, &p, 10);
         }
         else if (c == 'R')
         {
@@ -3923,14 +4104,14 @@ int main_mem(int argc, char *argv[])
             opt->bam_mode = 1;
             opt->bam_level = 0;
             if (optarg != NULL && optarg[0] != '\0') {
-                int lvl = atoi(optarg);
-                if (lvl < 0 || lvl > 9) {
+                /* A complete integer, so --bam=3x is refused rather than read
+                 * as 3. An empty --bam= stays the bare form. */
+                int64_t lvl = -1;
+                if (parse_bounded_i64(optarg, 0, 9, &lvl) != 0) {
                     fprintf(stderr, "ERROR: --bam level must be 0..9 (got '%s')\n", optarg);
-                    free(opt);
-                    if (out_opened) fclose(aux.fp);
-                    return 1;
+                    return bad_num_opt();
                 }
-                opt->bam_level = lvl;
+                opt->bam_level = (int)lvl;
                 /* The compressed-BAM warning is emitted once after parsing,
                  * from the resolved bam_level -- see below. Warning here would
                  * fire per occurrence and would warn for a level a later
@@ -4296,7 +4477,15 @@ int main_mem(int argc, char *argv[])
         else if (c == OPT_EXTEND_MATE_CONCORDANT) {
             /* bare flag = auto (-1, use the estimated insert-size high bound);
              * =INT = fixed window in bp; =0 = off. */
-            opt->mate_concordant_window = optarg ? atoi(optarg) : -1;
+            if (optarg == NULL) {
+                opt->mate_concordant_window = -1;
+            } else {
+                /* The window is in bp. A negative is refused: -1 is how the
+                 * bare flag's auto is stored, and any other negative ran an
+                 * auto window that ignored the -I insert-size bound. */
+                if (mem_opt_count("--extend-mate-concordant window", optarg, &opt->mate_concordant_window) != 0)
+                    return bad_num_opt();
+            }
             opt0.mate_concordant_window = 1;
         }
         else if (c == OPT_HELP) {

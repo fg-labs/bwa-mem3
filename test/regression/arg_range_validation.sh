@@ -21,6 +21,10 @@
 #     an effective gap open plus extension sum out of range.
 #   - a -T that is not a complete int (atoi read garbage as 0 and wrapped
 #     out-of-range values).
+#   - the remaining numeric options (see the #876 block below): garbage,
+#     negatives, values their field cannot hold, a -y past INT32_MAX, a float
+#     ratio past FLT_MAX, an -r whose product with -k overflows an int, an -L
+#     past 2^29 - 1, and a fraction such as 2.5 given to an INT[,INT] option.
 #
 # Validation fires during option parsing, before the reference is opened, so
 # /dev/null placeholders suffice for the rejections. The message (not just a
@@ -269,6 +273,136 @@ check_accept "--meth" --meth
 check_accept "--meth -A 2" --meth -A 2
 check_accept "--meth-scoring genomic -A 32" --meth --meth-scoring genomic -A 32
 
+# The options that were still read with a bare atoi/atol/atof/strtol (#876):
+# garbage, trailing junk, fractions where an int is expected, negatives,
+# overflow and non-finite values are now rejected; the bounds are accepted.
+INT_MAX=2147483647
+
+# check_parsed <description> <expected-usage-substring> <mem-args...>
+# With no positional arguments mem prints its usage after parsing the options,
+# and the usage shows the parsed values, so this checks which field each value
+# landed in, not only that it parsed.
+check_parsed() {
+    local desc=$1 pattern=$2
+    shift 2
+    "$BWA_MEM3" mem "$@" > "$OUT_DIR/out" 2> "$OUT_DIR/err" || true
+    if ! grep -qF -- "$pattern" "$OUT_DIR/err"; then
+        echo "FAIL: $desc: usage does not show '$pattern'" >&2
+        cat "$OUT_DIR/err" >&2
+        exit 1
+    fi
+}
+
+for o in "-m mate rescue rounds" "-s re-seeding occurrence limit" "-G maximum chain gap" \
+    "-N maximum chain extension" "-W minimum seeded bases" "-K batch size" \
+    "-Q MAPQ coefficient length" "-y third-round seed occurrence" "-v verbose level" \
+    "--min-ext-len minimum extended seed length" "--max-extend-chains chain cap"; do
+    f=${o%% *}
+    msg="ERROR: $o must be an integer in 0..$INT_MAX"
+    for bad in abc -1 5x 2.5 1e3 0x10 "" "$((INT_MAX + 1))"; do
+        check_reject "$f '$bad'" "$msg (got $bad)" "$f" "$bad"
+    done
+    check_accept "$f 0" "$f" 0
+    check_accept "$f $INT_MAX" "$f" "$INT_MAX"
+    # strtoll's leading space and '+' are accepted, as the docs say.
+    check_accept "$f +5" "$f" +5
+    check_accept "$f ' 5'" "$f" " 5"
+done
+# -y is 64-bit in mem_opt_t but the third seeding round reads it as int32_t,
+# so a value past INT32_MAX wrapped: -y 4294967316 ran as -y 20.
+check_reject "-y 4294967316" "ERROR: -y third-round seed occurrence must be an integer in 0..$INT_MAX" -y 4294967316
+check_parsed "-m 7 reaches max_matesw" "rounds of mate rescues for each read [7]" -m 7
+# --extend-mate-concordant=INT: bare is auto, stored as -1, so =-1 and other
+# negatives are refused; =0 (off) and a fixed window are accepted.
+MC="ERROR: --extend-mate-concordant window must be an integer in 0..$INT_MAX"
+for bad in -1 abc 500x ""; do
+    check_reject "--extend-mate-concordant=$bad" "$MC (got $bad)" "--extend-mate-concordant=$bad"
+done
+check_accept "--extend-mate-concordant" --extend-mate-concordant
+check_accept "--extend-mate-concordant=0" --extend-mate-concordant=0
+check_accept "--extend-mate-concordant=500" --extend-mate-concordant=500
+check_accept "--extend-mate-concordant=$INT_MAX" "--extend-mate-concordant=$INT_MAX"
+# --bam[=N]: a level in 0..9, now a complete integer; an empty --bam= is bare.
+for bad in 3x 10 -1 abc; do
+    check_reject "--bam=$bad" "ERROR: --bam level must be 0..9 (got '$bad')" "--bam=$bad"
+done
+check_accept "--bam" --bam
+check_accept "--bam=" --bam=
+check_accept "--bam=0" --bam=0
+check_accept "--bam=9" --bam=9
+# The ratios are float fields, and converting a double past FLT_MAX to float
+# is undefined, so the range is checked before narrowing. strtod's hex floats
+# are read as atof read them, and an underflowing value is the 0 or subnormal
+# strtod gives, not a range error.
+for o in "-D chain drop fraction" "-X mask level" "-z XA score fraction"; do
+    f=${o%% *}
+    msg="ERROR: $o must be a number in 0..3.40282e+38"
+    for bad in abc -0.5 0.5x "" inf nan 1e39 1e400; do
+        check_reject "$f '$bad'" "$msg (got $bad)" "$f" "$bad"
+    done
+    check_accept "$f 0" "$f" 0
+    check_accept "$f 0.5" "$f" 0.5
+    check_accept "$f 3.4e38" "$f" 3.4e38
+    check_accept "$f 0x1p-2" "$f" 0x1p-2
+    check_accept "$f 1e-320" "$f" 1e-320
+    check_accept "$f 1e-400" "$f" 1e-400
+done
+# -r: split_len = (int)(-k * -r + .499) must fit an int for every accepted -k
+# (at most 65535), so -r is capped at 32768.
+R_RANGE="ERROR: -r re-seeding factor must be a number in 0..32768"
+for bad in abc -0.5 1.5x "" inf nan 32769 1e9; do
+    check_reject "-r '$bad'" "$R_RANGE (got $bad)" -r "$bad"
+done
+check_accept "-r 0" -r 0
+check_accept "-r 1.5" -r 1.5
+check_accept "-r 1e-400" -r 1e-400
+check_accept "-r 32768 -k 65535" -r 32768 -k 65535
+# -h and -L: INT or INT<sep>INT. bwa takes any punctuation as <sep>, and
+# 5;10 still means 5,10 here, but bwa documents INT[,INT], so a '.' is not a
+# separator: 2.5 is a fraction and is refused (bwa ran it as 2,5). -L is
+# capped at 2^29 - 1: the extension kernels add it to the query's best score
+# in int, and -L near INT_MAX wrapped that sum and collapsed the band.
+PEN_CLIP_MAX=536870911
+for o in "-h XA hit limit:$INT_MAX" "-L clipping penalty:$PEN_CLIP_MAX"; do
+    max=${o##*:}
+    o=${o%:*}
+    f=${o%% *}
+    msg="ERROR: $o must be INT or INT,INT with each in 0..$max"
+    for bad in abc -1 2.5 5.10 1e3 5,x 5,10junk ,5 "5," 5,-1 5,+3 "" "$((max + 1))" "5,$((max + 1))"; do
+        check_reject "$f '$bad'" "$msg (got $bad)" "$f" "$bad"
+    done
+    check_accept "$f 5" "$f" 5
+    check_accept "$f 5,10" "$f" 5,10
+    check_accept "$f '5;10'" "$f" "5;10"
+    check_accept "$f +5" "$f" +5
+    check_accept "$f 0,$max" "$f" "0,$max"
+done
+# A negative -L also points at -L 0: it takes -L 0's clip decision and only
+# narrows the extension band at the read ends. Other refusals carry no hint.
+L_NEG_HINT="ERROR: a negative -L clips no more than -L 0 and only narrows the extension band at the read ends; use -L 0"
+for bad in -1 -20 5,-1 -5,10; do
+    check_reject "-L '$bad' (hint)" "$L_NEG_HINT" -L "$bad"
+done
+for o in "-L abc" "-L 2.5" "-L 1e-5" "-L 5x-1" "-L $((PEN_CLIP_MAX + 1))" "-h -1"; do
+    # shellcheck disable=SC2086 # split the option from its value
+    check_reject "$o (no hint)" "ERROR:" $o
+    if grep -qF "use -L 0" "$OUT_DIR/err"; then
+        echo "FAIL: $o: the negative -L hint was printed for a value that is not a negative -L" >&2
+        cat "$OUT_DIR/err" >&2
+        exit 1
+    fi
+done
+check_parsed "-h 3,7" "output all in XA [3,7]" -h 3,7
+check_parsed "-h 4:6" "output all in XA [4,6]" -h 4:6
+check_parsed "-h 9" "output all in XA [9,9]" -h 9
+check_parsed "-L 2,9" "5'- and 3'-end clipping [2,9]" -L 2,9
+check_parsed "-L 7" "5'- and 3'-end clipping [7,7]" -L 7
+# -O and -E share that separator rule: a '.' is refused as a fraction.
+check_reject "-O 6.5" "ERROR: -O gap-open penalty must be a non-negative integer" -O 6.5
+check_reject "-E 1.2" "ERROR: -E gap-extension penalty must be a positive integer" -E 1.2
+check_parsed "-O 6;5" "deletions and insertions [6,5]" -O "6;5"
+check_parsed "-E 2:1" "cost '{-O} + {-E}*k' [2,1]" -E 2:1
+
 # An accepted -T must reach the output filter, not just get past parsing: a
 # 100 bp read copied from phiX scores exactly 100 at the default scoring, so it
 # is reported at -T 100 and unmapped (flag 0x4) at -T 101.
@@ -306,4 +440,18 @@ if [[ ${got%% *} != 4 ]]; then
     exit 1
 fi
 
-echo "PASS: arg_range_validation (-E, -I, -c and -k reject non-positive, -k and -k times -A are capped at 65535, -O rejects negative, -w rejects values outside 0..536870911, -A, -B, -d, -U and the effective gap penalties are range-checked, -T must be an int and is applied to output, -O and -I reject a first value with no digits, and all reject non-finite, out-of-range, and trailing-garbage values)"
+# The largest accepted -L leaves the extension band intact: a 120 bp read
+# with an 8 bp deletion (phiX 1001-1060 then 1069-1128) aligns end to end at
+# -L 536870911. At -L 2147483647 the kernels' band sum wrapped and the read
+# came back split into 60S60M and a supplementary 60M60H.
+phix_seq="$(grep -v '^>' "$OUT_DIR/phix.fa" | tr -d '\n')"
+printf '>del8\n%s%s\n' "${phix_seq:1000:60}" "${phix_seq:1068:60}" > "$OUT_DIR/del8.fa"
+"$BWA_MEM3" mem -L 536870911 "$OUT_DIR/phix.fa" "$OUT_DIR/del8.fa" 2> "$OUT_DIR/err" > "$OUT_DIR/out.sam"
+got="$(awk -F'\t' '!/^@/ { print $2, $4, $6 }' "$OUT_DIR/out.sam")"
+if [[ $got != "0 1001 60M8D60M" ]]; then
+    echo "FAIL: -L 536870911: expected the deletion read as one record '0 1001 60M8D60M', got '$got'" >&2
+    cat "$OUT_DIR/err" >&2
+    exit 1
+fi
+
+echo "PASS: arg_range_validation (-E, -I, -c and -k reject non-positive, -k and -k times -A are capped at 65535, -O rejects negative, -w rejects values outside 0..536870911, -A, -B, -d, -U and the effective gap penalties are range-checked, -T must be an int and is applied to output, -O and -I reject a first value with no digits, -m -s -G -N -W -K -Q -y -v -r -D -X -z -h -L, --min-ext-len, --max-extend-chains, --extend-mate-concordant=INT and --bam=N reject garbage, negatives and values their field cannot hold, -O -E -h -L refuse a '.' separator, -L is capped at 2^29 - 1 and a negative -L points at -L 0, and all reject non-finite, out-of-range, and trailing-garbage values)"

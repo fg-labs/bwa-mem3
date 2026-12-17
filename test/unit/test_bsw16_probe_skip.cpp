@@ -29,6 +29,34 @@ TEST_CASE("probe clip slack: the ceil numerator does not wrap"
     CHECK(mem_probe_clip_slack(8, -1) == ADAPTIVE_BAND_START);
 }
 
+// A negative clip slack turns the probe rung's per-lane bands off: every pair, and every lane
+// group, runs at the call's width. mem refuses a negative -L, so the rung only gets a negative
+// slack as its "off" sentinel (BWA3_PROBE_RUNG_LANE_BAND=0), but a library caller's pen_clip
+// still reaches mem_probe_clip_slack, and a negative one must read as off, never as a band
+// narrower than the pair's probe band. A zero slack (-L 0) keeps them on.
+TEST_CASE("probe clip slack: a negative slack turns per-lane bands off"
+          * doctest::test_suite("unit/bandedswa")) {
+    const int neg = mem_probe_clip_slack(-20, 1);
+    REQUIRE(neg < 0);
+    SeqPair grp[3] = {};
+    grp[0].probe_band = 5;
+    grp[1].probe_band = -1;   // the FP_PROBE_BAND_NUM0 marker
+    grp[2].probe_band = 0;    // no probe band
+    for (const SeqPair &sp : grp) {
+        CHECK(bsw_lane_band(30, sp, neg) == 30);
+        CHECK(bsw_lane_band(30, sp, -1) == 30);
+    }
+    CHECK(bsw_group_band(30, grp, 3, neg) == 30);
+    CHECK(bsw_group_band(30, grp, 2, -1) == 30);
+
+    const int zero = mem_probe_clip_slack(0, 1);
+    REQUIRE(zero == 0);
+    CHECK(bsw_lane_band(30, grp[0], zero) == 5);
+    CHECK(bsw_lane_band(30, grp[1], zero) == 0);
+    CHECK(bsw_lane_band(30, grp[2], zero) == 30);
+    CHECK(bsw_group_band(30, grp, 2, zero) == 5);
+}
+
 namespace {
 
 struct Lens { int len1, len2; bool skips; };

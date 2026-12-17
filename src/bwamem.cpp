@@ -2922,7 +2922,12 @@ void mem_flt_chained_seeds(const mem_opt_t *opt, const bntseq_t *bns, const uint
             min_HSP_score = memo_min_HSP_score;
         } else {
             min_l = mem_seedsw_min_l(opt, l_query);
-            min_HSP_score = (int)(opt->a * min_l + .499);
+            /* Clamped rather than converted when a large -W pushes it past
+             * INT_MAX, where the (int) conversion is undefined: no score
+             * reaches INT_MAX, and the screen below skips such a chain on any
+             * read shorter than ~300 Mbp before the value is read. */
+            const double hsp = opt->a * min_l + .499;
+            min_HSP_score = hsp < (double)INT_MAX ? (int)hsp : INT_MAX;
             memo_l_query = l_query; memo_min_l = min_l; memo_min_HSP_score = min_HSP_score;
         }
         /* Tested before the --meth decode below: a chain that is not screened
@@ -3663,7 +3668,15 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     xassert(nseq <= seed_ar_cap,
             "seeding: the block has more reads than the per-thread seed arrays hold");
     int64_t pos = 0;
+    /* main_mem bounds -r and -k so this product fits an int; an (int) of a
+     * larger one is undefined (x86 gave INT_MIN, re-seeding every seed). */
+    xassert(opt->min_seed_len * opt->split_factor + .499 <= (double)INT_MAX,
+            "seeding: min_seed_len * split_factor does not fit an int");
     int split_len = (int)(opt->min_seed_len * opt->split_factor + .499);
+    /* The third round reads max_mem_intv as int32_t (min_intv_ar and the
+     * lockstep hint below), so a larger value would wrap; main_mem bounds -y. */
+    xassert(opt->max_mem_intv <= (uint64_t)INT32_MAX,
+            "seeding: max_mem_intv does not fit the third round's int32_t");
     int64_t num_smem1 = 0, num_smem2 = 0, num_smem3 = 0;
     int max_readlength = -1;
 
@@ -9320,7 +9333,8 @@ static bool probe_rung_lane_band_enabled()
     return v != 0;
 }
 /* w_need histogram slots for the BWA3_PROBE_RUNG_STATS lane line; every w_need is <= w_cap <= 30,
- * and one below 0 (a negative -L makes the clip slack negative) is reported as 0. */
+ * and one below 0 (a negative pen_clip makes the clip slack negative; mem refuses -L below 0)
+ * is reported as 0. */
 #define PROBE_RUNG_LANE_HIST 32
 
 /* The 16-bit ladder's narrow rung (band_cert, w = INIT_W(opt->w) < opt->w) finalizes a pair only
@@ -9617,7 +9631,8 @@ static inline int bsw_tb_probe_rung(BswMethTier tier, const mem_opt_t *opt, mem_
          * group's widest, >= this), else Wb. */
         const int32_t Wl = bsw_lane_band(Wb, *sp, lane_slack);
         if (report_routing) {
-            /* a negative -L can make the clip slack, and so w_need, negative: report it as 0 */
+            /* a negative pen_clip (mem refuses -L below 0; a library caller can still set one)
+             * makes the clip slack, and so w_need, negative: report it as 0 */
             const int wn = std::max(0, w_need_of(sp->probe_band));
             lane_hist[wn < PROBE_RUNG_LANE_HIST ? wn : PROBE_RUNG_LANE_HIST - 1]++;
             lane_sum += wn;
