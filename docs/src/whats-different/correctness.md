@@ -1071,6 +1071,34 @@ arm, lane compaction off and on: the 128-bit kernel on arm64, the build's AVX2 o
 kernel on x86) and `test/regression/mem_extend_cli.sh` (`-B 128` clips a mismatch three bases
 from either end of the read, on both strands).
 
+## Whitespace inside FASTA sequence lines is dropped at index time ([#1005](https://github.com/fg-labs/bwa-mem3/pull/1005)) {#fasta-whitespace}
+
+Upstream `add1` (bwa-mem2, and bwa 0.7.19) packs every byte of a sequence line that is not
+`A`/`C`/`G`/`T` as a 1-base hole and records the byte itself in `.amb`. A space or tab inside a
+sequence line, or the lone `\r` that a blank line of a CRLF file leaves behind, therefore became
+a hole (a 5000-base contig indexed as 5001) whose `.amb` line the reader cannot parse, since it
+reads the hole character as a whitespace-delimited word. `index` exited 0, and every `mem` on
+that index exited 1 with `Parse error reading <prefix>.amb`.
+
+bwa-mem3 drops every `isspace` byte from a sequence before packing it. The `--meth` preflight
+counts bases the same way, and the `--meth` seed FASTA (kept as `<prefix>.meth.fa` by
+`--keep-meth-fasta`) carries the same bases, wrapped at 100 a line. Contig lengths and
+coordinates are counts of the remaining bytes, so the index equals that of the same FASTA
+written without the whitespace. A record whose sequence lines hold only whitespace has no bases,
+like a record with no sequence lines, and a reference with no bases at all is refused before any
+existing output is touched. FASTA with no such bytes indexes byte-identically to before. Other
+tools may not read such a file the same way: `samtools faidx` (1.25) refuses most of them (`Different
+line length`), and on a one-line sequence with a space it reports the same length but fetches
+regions by byte, shifted past the space. Strip the whitespace before sharing the FASTA.
+
+An index built from such a FASTA by upstream or by an earlier bwa-mem3 still fails to load; the
+`.amb` parse error now names the repair, rebuilding it with `bwa-mem3 index --force`. Pinned by
+`test/regression/index_fasta_whitespace.sh` (a plain and a `--meth` index, and the kept seed
+FASTA, byte-identical to those of the whitespace-free FASTA; the repair message),
+`test/regression/index_overwrite.sh` (a whitespace-only reference refused with every existing
+output unchanged, plain, `--meth` and `--meth --meth-only`) and the unit tests
+`test/unit/test_bns_seq_strip_space.cpp` and `test/unit/test_bns_restore_corrupt.cpp`.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1130,6 +1158,7 @@ shipped, because parity with that release is its contract (see
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
+| Whitespace inside FASTA sequence lines dropped at index time | [#1005](https://github.com/fg-labs/bwa-mem3/pull/1005) | — | fork-only (index construction; a FASTA with a space, tab or blank-CRLF-line `\r` inside its sequence now gives an index that loads, with lengths that count bases only, where upstream's index failed every `mem`; FASTA without such bytes indexes byte-identically) |
 
 ---
 
