@@ -51,10 +51,6 @@ int main() {
 #include <stdio.h>
 #include <stdlib.h>
 
-#ifdef USE_MALLOC_WRAPPERS
-#  include "malloc_wrap.h"
-#endif
-
 /* Checked realloc for the growth macros below.
  *
  * The stock klib macros assigned realloc()'s result straight back onto (v).a:

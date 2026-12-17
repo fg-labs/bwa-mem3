@@ -153,8 +153,7 @@ static inline int x86_wide512_default_bits(int is_amd, int is_intel, unsigned fa
     default:                   return 0;
     }
 }
-// (CPUID by inline asm: <cpuid.h>'s __cpuid macro would clash with fastmap.cpp's function of that
-// name.)
+// (CPUID by inline asm, so this header needs no <cpuid.h>.)
 static inline void x86_cpuid(unsigned leaf, unsigned &a, unsigned &b, unsigned &c, unsigned &d)
 {
     __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(0));
