@@ -352,13 +352,15 @@ reference.
 ## `--meth` SEQ restore clamps unsupported bytes to `N` (PR #463)
 
 In `--meth` mode the original read sequence is restored into the emitted BAM `SEQ`
-field along one of four branches, chosen by whether the pre-c2t original sequence
-(`meth_orig_seq`, else the `YS:Z` comment) is available and by the read's orientation:
+field. When PR #463 landed this took one of four branches, chosen by whether the
+pre-c2t original sequence (`meth_orig_seq`, else a `YS:Z` comment carrier, since
+removed; a `YS:Z` in a FASTQ comment is now filtered) was available and by the
+read's orientation:
 
-- **Forward, original sequence available** — the bytes are copied directly from the
-  original sequence (only lowercase folded to uppercase); they do **not** pass through
-  `nst_nt4_table`, so a `-` reaches the record builder as `-`, and `bam_set1`'s 4-bit
-  packing stores it, like any byte outside the IUPAC codes, as `N`.
+- **Forward, original sequence available** (until PR #994) — the bytes were copied
+  directly from the original sequence (only lowercase folded to uppercase); they did
+  **not** pass through `nst_nt4_table`, so a `-` reached the record builder as `-`, and
+  `bam_set1`'s 4-bit packing stored it, like any byte outside the IUPAC codes, as `N`.
 - **Reverse, original sequence available**, plus both **fallback paths** (original
   sequence missing, restoring from `s->seq`, forward and reverse) — each ASCII base is
   mapped through `nst_nt4_table` and used to index a five-character string literal
@@ -376,13 +378,47 @@ output **only for a `-` byte** — then the single input that mapped to `5` — 
 as `N` instead of a corrupt NUL; every other byte already resolved to an index in `0..4`,
 so its output was unchanged. That equivalence is **by construction** — the clamp alters
 the result solely for the `bi == 5` case — not a measured-fixture generalization. The
-direct-copy forward path (whose `-` was already packed as `N`) and the default
-(non-`--meth`) output were unaffected.
+direct-copy forward path of that time (whose `-` was already packed as `N`) and the
+default (non-`--meth`) output were unaffected.
 
 Since PR #639, `nst_nt4_table` maps `-` to `4` (see [A read base `-` is scored as
 `N`](#a-read-base---is-scored-as-n-pr-639)), so no byte reaches index `5` any more and the
-clamp stays only as a guard. A `-` is `N` in `SEQ` on all four paths;
-`test/regression/meth_nul_base.sh` checks the forward direct-copy path.
+clamp stays only as a guard. A `-` is `N` in `SEQ` on every path;
+`test/regression/meth_nul_base.sh` checks it on a forward-strand read. Since PR #994 the
+forward branch maps through `nst_nt4_table` too, and the four branches are two, one per
+strand, over whichever source is present (see [`--meth` forward-strand `SEQ` kept IUPAC
+letters](#--meth-forward-strand-seq-kept-iupac-letters-pr-994)).
+
+## `--meth` forward-strand `SEQ` kept IUPAC letters (PR #994)
+
+The forward direct-copy branch above folded lowercase to uppercase and passed every other byte to
+`bam_set1`, whose 4-bit packing keeps the IUPAC codes. A read base `y` or `R` came out as `Y` or
+`R` in a forward-strand `--meth` record, while the reverse-strand branch, the two fallback
+branches and plain `mem` write `N` for any byte outside `ACGT`. The forward branch now maps each
+base through `nst_nt4_table` into `"ACGTN"`, as the other three do; the
+`meth_orig_seq` and `s->seq` branches, now the same apart from their source, are merged.
+
+`--meth` only, SAM and `--bam` alike (both serialize the record this branch builds). The branch
+runs for every record that writes `SEQ` with FLAG `0x10` clear: forward-strand primary and
+supplementary records, and also unmapped records, whether the mate is unmapped too, the read is
+single-end, or the mate is mapped forward (an unmapped read placed at a reverse-strand mate takes
+the mate's `0x10` and the reverse branch, which already wrote `N`). Secondary records write `SEQ`
+as `*`, except the split parts of a read that `--meth`'s implied `-M` writes with FLAG `0x100`
+in place of `0x800`: those keep their hard-clipped `SEQ` and go through the same branches. In
+those records the bytes that change are the IUPAC letters (`M R W S Y K V H D B`, either case), which were kept, plus `=` (kept as `=`) and the digits `0`-`3` (packed as
+`A`/`C`/`G`/`T`), all now `N`. `A/C/G/T/N` in either case, `-`, `.` and every other byte were
+already packed as `N` or their uppercase base, so reads without such bytes are byte-identical by
+construction. As a spot check of that argument (a one-off run, not a CI test), on an Apple M1 Max
+(arm64, NEON tier) 2,000 simulated 150 bp bisulfite pairs on phiX, run SE, PE, PE with 30%
+lowercase bases, and PE with `--bam`, gave records identical to the parent commit's (`@PG`
+aside). `XM`, which calls only `C`/`T` (`G`/`A` on the bottom strand) at a
+reference cytosine, is built from the restored bases before packing and reads every such byte as
+neither, so it and every other field are unchanged. Output without `--meth` does not use this
+writer. `test/regression/meth_nul_base.sh` checks a forward read with `y`, `R`, `n` and `.`, a
+reverse-strand read with `k` and `M` (both also with lowercase bases), an unmapped pair with
+IUPAC letters in both reads plus `=` and `2` in one, an unmapped read placed at a forward mate
+and one placed at a reverse mate, and a single-end split read whose FLAG `0x100` part writes
+`SEQ`, with the paired records compared between SAM and `--bam`.
 
 ## A read base `-` is scored as `N` (PR #639)
 
@@ -1109,7 +1145,8 @@ shipped, because parity with that release is its contract (see
 | 8-bit banded-SW envelope cap at `w = 124` | [#422](https://github.com/fg-labs/bwa-mem3/pull/422) | — | fork-only (only affects `-w >= 125`; default `-w 100` byte-identical) |
 | Vector banded-SW z-drop gate at `-d 0` | [#424](https://github.com/fg-labs/bwa-mem3/pull/424) | — | fork-only (z-drop-disabled only; default `-d 100` byte-identical) |
 | 16-bit banded-SW per-lane band clamp (wide arithmetic) | [#423](https://github.com/fg-labs/bwa-mem3/pull/423) | — | fork-only (non-default scoring only; default path unchanged — see the correctness note above) |
-| `--meth` SEQ restore clamps unsupported bytes to `N` | [#463](https://github.com/fg-labs/bwa-mem3/pull/463) | — | fork-only (`--meth` only; changes a `-` byte to `N` on the `nst_nt4_table` lookup paths only — the direct-copy forward path, all other bytes, and the default path are unchanged) |
+| `--meth` SEQ restore clamps unsupported bytes to `N` | [#463](https://github.com/fg-labs/bwa-mem3/pull/463) | — | fork-only (`--meth` only; changes a `-` byte to `N` on the `nst_nt4_table` lookup paths only — the direct-copy forward path of that time (replaced in #994), all other bytes, and the default path are unchanged) |
+| `--meth` forward-strand `SEQ` kept IUPAC letters | [#994](https://github.com/fg-labs/bwa-mem3/pull/994) | — | fork-only (`--meth` only; the `SEQ` of a forward-strand record (including a `-M` split part flagged `0x100`) or an unmapped record not placed at a reverse-strand mate, whose read has an IUPAC letter, `=` or a digit `0`-`3` now has `N` there, as reverse-strand records and plain `mem` do; reads without such bytes byte-identical by construction) |
 | Symmetric ref/query length bounds guards on the SW wrappers | [#467](https://github.com/fg-labs/bwa-mem3/pull/467) | — | fork-only (invalid-input contract; valid-input records byte-identical by construction — see the PR #467 correctness note above for the measured scope) |
 | Banded-SW `qlen` band-clamp reach slot overflow (`int32_t` reach) | [#468](https://github.com/fg-labs/bwa-mem3/pull/468) | — | fork-only (8-bit widening defensive; 16-bit divergence only at non-default `-A >= 3` long-query, `len2 * A > 65535` — default alignment records unchanged for fixed batch composition, see the correctness note above) |
 | Extension staging copied a chain's windows once per seed | [#524](https://github.com/fg-labs/bwa-mem3/pull/524) | — | fork-only (inputs that aborted because a repeat chain staged its window once per seed now complete; the `int32` staging limit itself is unchanged; records of inputs that already ran byte-identical by construction — see the PR #524 correctness note above for the measured scope) |

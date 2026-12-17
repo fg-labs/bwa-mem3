@@ -563,7 +563,7 @@ extern "C" int bam_writer_append_generic_aux(struct bam1_t *b,
 {
     if (b == NULL || s == NULL || opt == NULL) return -1;
 
-    /* FASTQ-carried tags (-C; also YS:Z/YC:Z in --meth mode). mem_aln2sam
+    /* FASTQ-carried tags (-C; YS:Z/YC:Z filtered in --meth mode). mem_aln2sam
      * appends s->comment literally to the SAM line; here we parse it as
      * SAM-text aux tokens and emit each as a packed BAM aux so the BAM and
      * SAM paths carry the same tags. */

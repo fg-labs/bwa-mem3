@@ -113,9 +113,21 @@ differ:
 | `@PG` | `ID:bwameth` | `ID:bwa-mem3-meth` |
 | Chimera QC threshold | Longest M < 44% of read | Same (44%), opt-in via `--chimera-qc` |
 | Chimera QC flags | `0x200`, clear `0x2`, MAPQ ≤ 1 | Same |
-| SEQ field | Pre-conversion bases (RC-flipped when `is_rev`) | Same |
+| SEQ field | Pre-conversion bases (RC-flipped when `is_rev`, mapped records only) | Pre-conversion bases (RC-flipped whenever FLAG `0x10` is set); differs in read bytes other than `A`/`C`/`G`/`T`/`N` and in unmapped reads placed at a reverse-strand mate[^seqiupac] |
 | `NM` | Collapsed (conversions and real variants both hidden) | Conversions hidden; real variants hidden in `collapsed`, **counted in `genomic` and `neutral`**[^nmmd] |
 | `MD` | Collapsed (conversions and real variants both hidden) | Literal by default: lists every conversion and every real variant, in all modes. [`--md short`](../cli/mem.md#--md-str--which-md-tag-to-write) lists only `NM`'s mismatches (under `collapsed`, the same columns hidden as in bwameth.py, but `MD` names the real reference base); `--md none` drops it |
+
+[^seqiupac]: bwameth.py (checked against v0.2.9) uppercases each read and writes
+    those bases back into `SEQ` as text, so an IUPAC letter such as `Y` stays
+    `Y` on forward-strand and unmapped records. On a reverse-strand record it
+    reverses the bases but complements only `A`/`C`/`G`/`T`, so a `Y` stays `Y`
+    rather than becoming its complement `R`. bwa-mem3 `--meth` writes every byte
+    other than `A`/`C`/`G`/`T` (either case) as `N` on every record, as plain `mem` does
+    ([PR #994](https://github.com/fg-labs/bwa-mem3/pull/994)). bwameth.py also
+    writes every unmapped record's bases in read order, including an unmapped
+    read placed at a reverse-strand mate, which bwa gives FLAG `0x10`; bwa-mem3
+    reverse-complements that record's `SEQ`, as the SAM spec requires for
+    FLAG `0x10`. Other `SEQ` differences have not been ruled out.
 
 [^nmmd]: `genomic` and `neutral` both free only the conversion direction — they
     differ solely in what that cell scores (a full match vs. `0`) and both leave
