@@ -28,7 +28,7 @@ const size_t kHeapAlign = 128;
 struct Block { void *p; size_t len; bool used; };
 
 struct Pool {
-    std::mutex mu;
+    std::mutex mu; // not static: pool() never frees its Pool
     std::vector<Block> blocks;   // every mapping this process made, used or free
 };
 

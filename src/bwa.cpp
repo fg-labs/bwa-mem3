@@ -95,7 +95,7 @@ static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s, read_arena_t *arena)
     // Not strlen: a NUL byte in the read must not cut it. l_seq is an int, so
     // refuse a longer read as the default reader does (fr_rec_to_bseq1).
     if (ks->seq.l > (size_t)INT_MAX)
-        err_fatal(__func__, "sequence of %zu bases exceeds the supported read length (%d)", ks->seq.l, INT_MAX);
+        err_fatal_reader(__func__, "sequence of %zu bases exceeds the supported read length (%d)", ks->seq.l, INT_MAX);
     s->l_seq = (int)ks->seq.l;
 }
 
@@ -126,7 +126,7 @@ static int bseq_gz_failed(kseq_t *ks)
 /* An input of a pair has ended: report its pending decode error, if any. */
 static void bseq_check_gz_error(const char *func, kseq_t *ks, const char *which)
 {
-    if (bseq_gz_failed(ks)) err_fatal(func, BSEQ_INPUT_ERR_FMT, which, (long)ks->n_rec);
+    if (bseq_gz_failed(ks)) err_fatal_reader(func, BSEQ_INPUT_ERR_FMT, which, (long)ks->n_rec);
 }
 
 /* kseq_read_reads on one input of a pair, fatal on a malformed record. A .gz
@@ -140,9 +140,9 @@ static void bseq_check_gz_error(const char *func, kseq_t *ks, const char *which)
 static int64_t bseq_pair_kseq_read(const char *func, kseq_t *ks, const char *which)
 {
     const int64_t r = kseq_read_reads(ks);
-    if (r < -1) err_fatal(func, BSEQ_INPUT_ERR_FMT, which, (long)ks->n_rec);
+    if (r < -1) err_fatal_reader(func, BSEQ_INPUT_ERR_FMT, which, (long)ks->n_rec);
     if (r >= 0 && ks->f->is_eof && bseq_gz_failed(ks))
-        err_fatal(func, BSEQ_INPUT_ERR_FMT, which, (long)(ks->n_rec - 1));
+        err_fatal_reader(func, BSEQ_INPUT_ERR_FMT, which, (long)(ks->n_rec - 1));
     return r;
 }
 
@@ -151,7 +151,7 @@ static void bseq_pair_read_mate(const char *func, kseq_t *ks2)
 {
     if (bseq_pair_kseq_read(func, ks2, "2nd") < 0) {   // -1 EOF, or a cut .gz zlib reports as EOF
         bseq_check_gz_error(func, ks2, "2nd");
-        err_fatal(func, BSEQ_UNEVEN_FMT, "2nd", (long)ks2->n_rec);
+        err_fatal_reader(func, BSEQ_UNEVEN_FMT, "2nd", (long)ks2->n_rec);
     }
 }
 
@@ -164,7 +164,7 @@ static void bseq_pair_check_end(const char *func, kseq_t *ks, kseq_t *ks2)
     const int64_t r2 = bseq_pair_kseq_read(func, ks2, "2nd");
     // A whole record: the 2nd is longer, even if the read that buffered it also
     // met a cut further on.
-    if (r2 >= 0) err_fatal(func, BSEQ_UNEVEN_FMT, "1st", (long)ks->n_rec);
+    if (r2 >= 0) err_fatal_reader(func, BSEQ_UNEVEN_FMT, "1st", (long)ks->n_rec);
     bseq_check_gz_error(func, ks2, "2nd");
 }
 
@@ -191,6 +191,9 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
     // loudly on that, matching the default reader
     // (bseq_read_fast, fixed in the same change), or --legacy-reader silently
     // truncates a corrupt input and exits 0.
+    // err_fatal_reader, as bseq_read_fast: exit() for a library caller
+    // (bseq_read_one_fasta_file), the quick exit on a pipeline thread, which
+    // reads a later batch while the workers still align the one before.
     for (;;)
     {
         if (smart && *held) {
@@ -243,7 +246,7 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
     // The loop exits on r1 < 0; distinguish EOF (-1) from a malformed 1st-input
     // record (< -1) so truncated input fails loudly instead of ending at exit 0.
     if (r1 < -1)
-        err_fatal(__func__, BSEQ_INPUT_ERR_FMT, "1st", (long)ks->n_rec);
+        err_fatal_reader(__func__, BSEQ_INPUT_ERR_FMT, "1st", (long)ks->n_rec);
     if (r1 < 0 && ks2) bseq_pair_check_end(__func__, ks, ks2);  // the 1st file ended
     /* PIPE-F6: hand the arena to the caller, or destroy it if this batch carved
      * nothing (n == 0 → seqs stays NULL and the pipeline treats it as clean EOF,

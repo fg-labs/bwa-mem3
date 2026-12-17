@@ -29,7 +29,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 
 #include "kernel_dispatch.h"
 #include "bandedSWA.h"
-#include "utils.h"   /* xassert */
+#include "utils.h"   /* xassert, err_fatal_quick */
 #include "bwa_sparse_buf.h"   /* bwa_sparse_alloc: the DP slab and 16-bit SoA buffers */
 #include <algorithm>   /* bsw16_exact_stop */
 #include "bsw_compact.h"   /* bsw_exact_stop_enabled: bsw16_xstop_params */
@@ -552,8 +552,7 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
     } else {
         dp_slab_ = bwa_sparse_alloc(total);   // at least 128-byte aligned (page aligned when mapped); see bwa_sparse_buf.h
         if (UNLIKELY(dp_slab_ == NULL)) {
-            fprintf(stderr, "BSW DP-scratch slab allocation failed (%zu bytes)\n", total);
-            exit(EXIT_FAILURE);
+            err_fatal_quick(NULL, "BSW DP-scratch slab allocation failed (%zu bytes)\n", total);
         }
         dp_slab_owned_ = true;
     }
@@ -1101,8 +1100,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
     seq2SoA = (uint8_t *)_mm_malloc((size_t)MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
     
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
-        fprintf(stderr, "Error! Mem not allocated!!!\n");
-        exit(EXIT_FAILURE);
+        err_fatal_quick(NULL, "Error! Mem not allocated!!!\n");
     }
     
     int32_t ii;
@@ -1211,9 +1209,9 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 }
                 seq1 = seqBufRef + (int64_t)sp.idr;
                 if (sp.len1 < 0 || sp.len1 >= MAX_SEQ_LEN8)
-                    err_fatal(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len1, sp.id, MAX_SEQ_LEN8);
+                    err_fatal_quick(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len1, sp.id, MAX_SEQ_LEN8);
                 if (sp.len2 < 0 || sp.len2 >= MAX_SEQ_LEN8)
-                    err_fatal(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len2, sp.id, MAX_SEQ_LEN8);
+                    err_fatal_quick(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len2, sp.id, MAX_SEQ_LEN8);
 
                 seq1p[j] = seq1;
                 len1a[j] = sp.len1;
@@ -2119,8 +2117,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
 
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
-        fprintf(stderr, "Error! Mem not allocated!!!\n");
-        exit(EXIT_FAILURE);
+        err_fatal_quick(NULL, "Error! Mem not allocated!!!\n");
     }
     
     int32_t ii;
@@ -2199,9 +2196,9 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 const SeqPair &sp = pairArray[i + j];
                 h0[j] = sp.h0;
                 if (sp.len1 < 0 || sp.len1 >= MAX_SEQ_LEN16)
-                    err_fatal(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len1, sp.id, MAX_SEQ_LEN16);
+                    err_fatal_quick(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len1, sp.id, MAX_SEQ_LEN16);
                 if (sp.len2 < 0 || sp.len2 >= MAX_SEQ_LEN16)
-                    err_fatal(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len2, sp.id, MAX_SEQ_LEN16);
+                    err_fatal_quick(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len2, sp.id, MAX_SEQ_LEN16);
                 seq1p[j] = seqBufRef + (int64_t)sp.idr;
                 seq2p[j] = seqBufQer + (int64_t)sp.idq;
                 len1a[j] = sp.len1;
@@ -3066,8 +3063,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Impl(SeqPair *pairArray,
     uint8_t *seq1SoA = (uint8_t *)_mm_malloc((size_t)MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
     uint8_t *seq2SoA = (uint8_t *)_mm_malloc((size_t)MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
-        fprintf(stderr, "Error! Mem not allocated!!!\n");
-        exit(EXIT_FAILURE);
+        err_fatal_quick(NULL, "Error! Mem not allocated!!!\n");
     }
 
     int32_t ii;
@@ -3178,9 +3174,9 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Impl(SeqPair *pairArray,
                 }
                 seq1 = seqBufRef + (int64_t)sp.idr;
                 if (sp.len1 < 0 || sp.len1 >= MAX_SEQ_LEN8)
-                    err_fatal(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len1, sp.id, MAX_SEQ_LEN8);
+                    err_fatal_quick(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len1, sp.id, MAX_SEQ_LEN8);
                 if (sp.len2 < 0 || sp.len2 >= MAX_SEQ_LEN8)
-                    err_fatal(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len2, sp.id, MAX_SEQ_LEN8);
+                    err_fatal_quick(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len2, sp.id, MAX_SEQ_LEN8);
 
                 seq1p[j] = seq1;
                 len1a[j] = sp.len1;
@@ -4111,8 +4107,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
 
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
-        fprintf(stderr, "Error! Mem not allocated!!!\n");
-        exit(EXIT_FAILURE);
+        err_fatal_quick(NULL, "Error! Mem not allocated!!!\n");
     }
         
     int32_t ii;
@@ -4199,9 +4194,9 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 const SeqPair &sp = pairArray[i + j];
                 h0[j] = sp.h0;
                 if (sp.len1 < 0 || sp.len1 >= MAX_SEQ_LEN16)
-                    err_fatal(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len1, sp.id, MAX_SEQ_LEN16);
+                    err_fatal_quick(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len1, sp.id, MAX_SEQ_LEN16);
                 if (sp.len2 < 0 || sp.len2 >= MAX_SEQ_LEN16)
-                    err_fatal(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len2, sp.id, MAX_SEQ_LEN16);
+                    err_fatal_quick(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len2, sp.id, MAX_SEQ_LEN16);
                 seq1p[j] = seqBufRef + (int64_t)sp.idr;
                 seq2p[j] = seqBufQer + (int64_t)sp.idq;
                 len1a[j] = sp.len1;
@@ -5108,8 +5103,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
     uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
-        fprintf(stderr, "Error! Mem not allocated!!!\n");
-        exit(EXIT_FAILURE);
+        err_fatal_quick(NULL, "Error! Mem not allocated!!!\n");
     }
 
     int32_t ii;
@@ -5197,9 +5191,9 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 h0[j] = sp.h0;
                 seq1 = seqBufRef + (int64_t)sp.idr;
                 if (sp.len1 < 0 || sp.len1 >= MAX_SEQ_LEN16)
-                    err_fatal(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len1, sp.id, MAX_SEQ_LEN16);
+                    err_fatal_quick(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len1, sp.id, MAX_SEQ_LEN16);
                 if (sp.len2 < 0 || sp.len2 >= MAX_SEQ_LEN16)
-                    err_fatal(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len2, sp.id, MAX_SEQ_LEN16);
+                    err_fatal_quick(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN16=%d)", sp.len2, sp.id, MAX_SEQ_LEN16);
                 
                 for(k = 0; k < sp.len1; k++)
                 {
@@ -6407,8 +6401,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
     uint8_t *seq2SoA = (uint8_t *)_mm_malloc((size_t)MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
 
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
-        fprintf(stderr, "Error! Mem not allocated!!!\n");
-        exit(EXIT_FAILURE);
+        err_fatal_quick(NULL, "Error! Mem not allocated!!!\n");
     }
 
     int32_t ii;
@@ -6517,9 +6510,9 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 }
                 seq1 = seqBufRef + (int64_t)sp.idr;
                 if (sp.len1 < 0 || sp.len1 >= MAX_SEQ_LEN8)
-                    err_fatal(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len1, sp.id, MAX_SEQ_LEN8);
+                    err_fatal_quick(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len1, sp.id, MAX_SEQ_LEN8);
                 if (sp.len2 < 0 || sp.len2 >= MAX_SEQ_LEN8)
-                    err_fatal(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len2, sp.id, MAX_SEQ_LEN8);
+                    err_fatal_quick(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len2, sp.id, MAX_SEQ_LEN8);
 #if defined(__ARM_NEON) || defined(__aarch64__)
                 seq1p[j] = seq1;
                 len1a[j] = sp.len1;
