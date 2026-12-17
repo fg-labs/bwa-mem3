@@ -1041,6 +1041,36 @@ each with and without `--rescue-kmer`; before the fix every comparison failed on
 matrices where the tier has them) and the unit boundary gate
 `kswv_rescue_admits checks selected-width gap bounds on short and long windows`.
 
+## `-B 128` scored a mismatch as 0 in the 128-bit 8-bit extension kernel (PR #986) {#bsw8-mismatch-128}
+
+`-B` accepts an effective mismatch penalty up to 128, which the `int8` substitution matrix stores
+as -128. The 128-bit 8-bit extension kernel split each score into a bonus `max(s, 0)` and a penalty
+`max(0 - s, 0)`; in a signed byte `0 - (-128)` wraps back to -128, so the penalty was 0 and a
+mismatch cost nothing. That kernel runs only on arm64 (NEON). The x86 sse41, sse42 and avx kernel
+tiers compile the same split, but `mem` refuses to run any tier below AVX2 (the build and runtime
+floor since the pre-AVX2 mate-rescue path was removed), so no x86 run reached it. The NEON kernel
+adds the signed score directly, which subtracts 128, but mapped -128 to 0 on purpose to keep the
+split's result. The scalar and 16-bit kernels, the AVX2 and AVX-512BW 8-bit kernels and bwa
+subtract the full 128. At `-B 128`, 1,599 of 2,000 simulated 150 bp reads (about 1% mismatches)
+on a 100 kb GRCh38 chr20 slice came out differently from bwa 0.7.19 on columns 1-11, and 3,261 of
+4,000 records as pairs (Apple M1 Max, arm64 NEON tier, Apple clang 21), for example `150M NM:i:1`
+where bwa clips the mismatch (`1S149M`).
+
+The split now takes the penalty as `pos - s`, as the AVX2 kernel does, which read unsigned is 128
+for -128, and the aarch64 remap of -128 to 0 is gone. Output changes only on arm64 at an effective
+`-B 128`: x86 runs the AVX2 or AVX-512BW kernel, which already subtracted 128, and the two forms
+agree on every other score, so `-B 127` and below, the default included, are byte-identical by
+construction. On the set above, single-end and as 2,000 simulated pairs from the same slice, the
+arm64 output at `-B 128` now equals `BWAMEM3_DISABLE_BSW8=1` and bwa 0.7.19 on columns 1-11 (the
+mandatory SAM fields). That paired-end agreement holds for this set, not in general: at `-B 128`
+bwa's own 8-bit mate rescue (`ksw_u8`, whose score offset is 128 there) stops early once its best
+score reaches 127, so a rescued mate's `XS` and `MAPQ` can still differ from bwa on other inputs;
+this fix does not change that. Pinned by
+`test/unit/test_bandedswa_asym.cpp` (`getScores8` against the scalar oracle at -128 in each matrix
+arm, lane compaction off and on: the 128-bit kernel on arm64, the build's AVX2 or AVX-512BW
+kernel on x86) and `test/regression/mem_extend_cli.sh` (`-B 128` clips a mismatch three bases
+from either end of the read, on both strands).
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1099,6 +1129,7 @@ shipped, because parity with that release is its contract (see
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
+| `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
 
 ---
 

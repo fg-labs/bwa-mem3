@@ -963,7 +963,7 @@ static inline void bsw8_row_lanes256(const int32_t *qlenw, const int32_t *mlenw,
          * adds_epu8 (no wrap past 255) then subs_epu8 (floors at 0). Mirrors  \
          * the validated NEON smithWaterman128_8 recurrence. */                \
         /* sbt_neg = max(0,-sbt) = sbt_pos - sbt (exactly one of pos/neg nonzero); \
-         * one op, byte-identical for sbt in [-127,127] (golden gate guards -128). */ \
+         * one op, and read unsigned it is 128 for sbt = -128 (-B 128). */  \
         __m256i sbt_pos = _mm256_max_epi8(sbt11, zero256);              \
         __m256i sbt_neg = _mm256_sub_epi8(sbt_pos, sbt11);              \
         __m256i m11 = _mm256_subs_epu8(_mm256_adds_epu8(h00, sbt_pos), sbt_neg); \
@@ -3082,7 +3082,7 @@ template <bool S> static inline __m512i bsw8_hf_or512(__m512i f, __m512i h, __m5
              * wrap past 255) then subs_epu8 (floors at 0). Mirrors the validated  \
              * NEON smithWaterman128_8 recurrence. */                              \
             /* sbt_neg = max(0,-sbt) = sbt_pos - sbt (exactly one of pos/neg nonzero); \
-             * one op, byte-identical for sbt in [-127,127] (golden gate guards -128). */ \
+             * one op, and read unsigned it is 128 for sbt = -128 (-B 128). */  \
             __m512i sbt_pos = _mm512_max_epi8(sbt11, zero512);          \
             __m512i sbt_neg = _mm512_sub_epi8(sbt_pos, sbt11);          \
             m11 = _mm512_subs_epu8(_mm512_adds_epu8(h00, sbt_pos), sbt_neg); \
@@ -6333,11 +6333,8 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
 // x86 adds the score PRE-SPLIT into its +bonus (S_pos) and -penalty (S_neg) halves (SBT_SPLIT8):
 // adds_epu8 (no wrap past 255) then subs_epu8 (floors at 0). One half is zero in every lane, so
 // that is clamp(h00 + s, 0, 255), which NEON's USQADD (unsigned h00 plus signed s, unsigned
-// saturation) computes in one operation from the signed score itself, S_sgn (BSW8_DIAG_SGN). The
-// one byte where the two differ is s = -128: SBT_SPLIT8 splits it into (0, 0) (0 - (-128) wraps
-// back to -128), so it adds nothing, where USQADD would subtract 128. The aarch64 drivers
-// therefore map every -128 score to 0 once, before the row loop (bsw8_sbt_nomin8), which gives
-// USQADD(h, 0) = h, the split's result. S is the score's name prefix: the score prologues
+// saturation) computes in one operation from the signed score itself, S_sgn (BSW8_DIAG_SGN), for
+// every s, -128 (-B 128) included. S is the score's name prefix: the score prologues
 // (EXT13_SBT8_*) declare S_pos / S_neg, or S_sgn, under that prefix.
 #if defined(__aarch64__)
 #define BSW8_DIAG_SGN 1
@@ -6375,39 +6372,14 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
 // SBT_SPLIT8 splits a signed substitution-score vector into (+bonus, -penalty).
 // Kept as the single source of truth for the split so the two LUT (pmat_pos128/
 // pmat_neg128 XOR tables) and the per-cell (RANK1/AMAT) paths are provably
-// identical: |sbt| <= 4, so no epi8 saturation, and gather-then-max on a LUT
-// built with these exact ops equals per-cell max-then-gather elementwise.
+// identical: the split is elementwise, so gathering from LUTs built with these exact ops
+// equals splitting each gathered score. The penalty is pos - sbt, as in the AVX2 core: read
+// unsigned, it is 128 for sbt = -128 (-B 128), where max(0 - sbt, 0) wrapped to 0.
 #define SBT_SPLIT8(sbt11, sbt_pos_out, sbt_neg_out, zero128)            \
     do {                                                                \
         sbt_pos_out = _mm_max_epi8(sbt11, zero128);                     \
-        sbt_neg_out = _mm_max_epi8(_mm_sub_epi8(zero128, sbt11), zero128); \
+        sbt_neg_out = _mm_sub_epi8(sbt_pos_out, sbt11);                 \
     } while (0)
-
-#if BSW8_DIAG_SGN
-// A signed score vector with every -128 byte replaced by 0 (see BSW8_DIAG8): the score
-// SBT_SPLIT8 + adds/subs applies for that byte is 0, and USQADD applies 0 for a 0 byte. Every
-// other byte is kept, and for it USQADD equals the split form.
-static inline __m128i bsw8_sbt_nomin8(__m128i v)
-{
-    return _mm_andnot_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8(-128)), v);
-}
-// The score sources of both 8-bit drivers (smithWaterman128_8 and the lane-compaction driver),
-// mapped once per kernel call so every cell score they yield is free of -128: the XOR LUT pmat128,
-// gathered directly as the signed score (bsw8_sbt_nomin8(pmat) is exactly SBT_SPLIT8's
-// pos - neg), and the vectors the RANK1/AMAT prepasses select a score from. A new score source
-// for those prepasses must be added here. cpgval128 is the CpG arm's fr_val (never -128, so a
-// no-op that keeps the rule; dead code outside the CPG instantiations).
-#define BSW8_SCORES_NOMIN8()                                            \
-    do {                                                                \
-        pmat128     = bsw8_sbt_nomin8(pmat128);                         \
-        match128    = bsw8_sbt_nomin8(match128);                        \
-        cpgval128   = bsw8_sbt_nomin8(cpgval128);                       \
-        amat128     = bsw8_sbt_nomin8(amat128);                         \
-        w_ambig_128 = bsw8_sbt_nomin8(w_ambig_128);                     \
-    } while (0)
-#else
-#define BSW8_SCORES_NOMIN8() ((void) 0)
-#endif
 
 // EXT-1: fused DP cell body for smithWaterman128_8. Everything a single band
 // column does once its score is available. This macro is instantiated once per SBT
@@ -7177,12 +7149,13 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
     __m128i frread128 = _mm_set1_epi8(fc.read);
     __m128i pmat128 = _mm_load_si128((__m128i *)bsw_pmat_bytes_);
     // EXT-11 (x86): two per-band split LUTs for the symmetric XOR fast path.
-    // sbt_pos = max(sbt,0) and sbt_neg = max(-sbt,0) are an ELEMENTWISE transform
-    // of the pmat entries, so transforming the whole 16-byte LUT once per pair and
-    // gathering with the same XOR index (_mm_shuffle_epi8) is byte-identical to the
-    // per-cell split, turning the 3-op split into a load (shuffle). The two builds
-    // use the exact ops of SBT_SPLIT8, so the fused XOR path reproduces the per-cell
-    // SBT_SPLIT8 bit-for-bit.
+    // sbt_pos = max(sbt,0) and sbt_neg = sbt_pos - sbt (read unsigned, so 128 for
+    // sbt = -128; see SBT_SPLIT8) are an ELEMENTWISE transform of the pmat entries,
+    // so transforming the whole 16-byte LUT once per pair and gathering with the
+    // same XOR index (_mm_shuffle_epi8) is byte-identical to the per-cell split,
+    // turning the 2-op split into a load (shuffle). The two builds use the exact
+    // ops of SBT_SPLIT8, so the fused XOR path reproduces the per-cell SBT_SPLIT8
+    // bit-for-bit.
 #if !BSW8_DIAG_SGN
     __m128i pmat_pos128, pmat_neg128;
     SBT_SPLIT8(pmat128, pmat_pos128, pmat_neg128, _mm_setzero_si128());
@@ -7193,7 +7166,6 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
     __m128i cpgref128  = _mm_set1_epi8(this->cpg_ref_code_);
     __m128i cpgread128 = _mm_set1_epi8(this->cpg_read_);
     __m128i cpgval128  = _mm_set1_epi8(this->cpg_val_);
-    BSW8_SCORES_NOMIN8();
 
     __m128i e_del128    = _mm_set1_epi8(this->e_del);
     __m128i oe_del128   = _mm_set1_epi8(this->o_del + this->e_del);
@@ -7592,10 +7564,9 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         // eliminated store/reload was a lossless int8 round-trip through the slab).
         // For the XOR fast path the score is gathered from LUTs built once per call by the same
         // XOR index: on x86 the split halves (pmat_pos128/pmat_neg128, see the EXT-11 note at the
-        // LUT build), on aarch64 the signed pmat128 itself (BSW8_SCORES_NOMIN8). RANK1/AMAT on
-        // x86 split via SBT_SPLIT8 unchanged; on aarch64 they keep the signed score. Neither
-        // s10 nor s2 is mutated by the DP body, so the fused score is identical to
-        // the pre-pass score.
+        // LUT build), on aarch64 the signed pmat128 itself. RANK1/AMAT on x86 split via
+        // SBT_SPLIT8 unchanged; on aarch64 they keep the signed score. Neither s10 nor s2 is
+        // mutated by the DP body, so the fused score is identical to the pre-pass score.
         j128 = _mm_set1_epi8(beg - i);   // diagonal offset of first band column
 #if BSW8_ROW_LEAN
         // narrowing offsets, recorded by the cell bodies (BSW8_NF_TRACK)
