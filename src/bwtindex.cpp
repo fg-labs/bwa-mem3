@@ -115,6 +115,9 @@ static int64_t fasta_count_bases(const char *fa)
     int64_t total = 0;
     int kr;
     while ((kr = kseq_read(seq)) >= 0) {
+        // Count what bns_fasta2bntseq packs, so a reference of only whitespace is refused here,
+        // before any existing output is removed.
+        seq->seq.l = bns_seq_strip_space(seq->seq.s, seq->seq.l);
         if (seq->seq.l > (size_t)((INT64_MAX / 12 - 1) / 4 - total)) { kr = -2; break; }
         total += (int64_t)seq->seq.l;
     }
@@ -213,6 +216,9 @@ static bool meth_write_seed_fasta(const char *fa, const std::string& conv)
     kseq_t *seq = kseq_init(in);
     int kr;
     while ((kr = kseq_read(seq)) >= 0) {
+        // The seed FASTA (kept as <prefix>.meth.fa) carries the bases the index packs, wrapped
+        // at 100 bases a line.
+        seq->seq.l = bns_seq_strip_space(seq->seq.s, seq->seq.l);
         for (size_t i = 0; i < seq->seq.l; ++i) {
             char c = seq->seq.s[i];
             if (c >= 'a' && c <= 'z') seq->seq.s[i] = (char)(c - 'a' + 'A');

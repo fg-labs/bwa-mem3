@@ -28,6 +28,7 @@
 */
 
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -224,10 +225,18 @@ static bntseq_t *bns_restore_core_impl(const char *ann_filename, const char* amb
 	return bns;
 
  badread:
-	if (EOF == scanres) {
-		err_fatal("bns_restore_core", "Error reading %s : %s\n", fname, ferror(fp) ? strerror(errno) : "Unexpected end of file");
+	{
+		// Builds before whitespace was dropped at index time (and upstream's) wrote a hole for
+		// each space or tab inside a sequence line, which the .amb reader cannot parse.
+		const char *repair = fname == amb_filename
+			? "; if its FASTA has spaces or tabs inside sequence lines, rebuild it with `bwa-mem3 index --force`"
+			: "";
+		if (EOF == scanres) {
+			err_fatal("bns_restore_core", "Error reading %s : %s%s\n", fname,
+					  ferror(fp) ? strerror(errno) : "Unexpected end of file", repair);
+		}
+		err_fatal("bns_restore_core", "Parse error reading %s%s\n", fname, repair);
 	}
-	err_fatal("bns_restore_core", "Parse error reading %s\n", fname);
 }
 
 bntseq_t *bns_restore_core(const char *ann_filename, const char* amb_filename, const char* pac_filename)
@@ -462,6 +471,15 @@ static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_
 	return pac;
 }
 
+size_t bns_seq_strip_space(char *s, size_t l)
+{
+	size_t n = 0;
+	for (size_t k = 0; k < l; ++k)
+		if (!isspace((unsigned char)s[k])) s[n++] = s[k];
+	s[n] = 0;
+	return n;
+}
+
 int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only)
 {
 	extern void seq_reverse(int len, ubyte_t *seq, int is_comp); // in bwaseqio.c
@@ -491,7 +509,12 @@ int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only)
 	bns_build_path(name, sizeof(name), prefix, ".pac");
 	fp = xopen(name, "wb");
 	// read sequences
-	while (kseq_read(seq) >= 0) pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
+	while (kseq_read(seq) >= 0) {
+		// Whitespace inside a sequence line is not a base: add1 would make it a hole that
+		// the .amb cannot hold (its reader stops at whitespace), so no index could load.
+		seq->seq.l = bns_seq_strip_space(seq->seq.s, seq->seq.l);
+		pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
+	}
 	if (!for_only) { // add the reverse complemented sequence
 		m_pac = (bns->l_pac * 2 + 3) / 4 * 4;
 		/* temp + check so a failed grow doesn't leak the old pac before aborting. */

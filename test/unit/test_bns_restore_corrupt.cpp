@@ -141,6 +141,37 @@ TEST_CASE("bns_restore_core truncates a longer .ann comment and warns") {
                                  "characters and was truncated") != std::string::npos);
 }
 
+TEST_CASE("an unparsable .amb names the index --force repair, an unparsable .ann does not") {
+    // An index built before whitespace was dropped at index time holds a hole whose
+    // character is a space ("4 1  "): %8192s skips it, so the hole line cannot parse.
+    const std::string ann = "10 1 11\n0 chr1 (null)\n0 10 1\n";
+    const std::string repair = "; if its FASTA has spaces or tabs inside sequence lines, "
+                               "rebuild it with `bwa-mem3 index --force`\n";
+    {
+        IndexFixture fx(ann, "10 1 1\n4 1  \n");
+        const int status = fx.load(never_reached);
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+        CHECK(fx.child_stderr().find("Parse error reading " + fx.amb + repair) != std::string::npos);
+    }
+    {   // The hole line is missing: the end-of-file report carries the same advice.
+        IndexFixture fx(ann, "10 1 1\n");
+        const int status = fx.load(never_reached);
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+        CHECK(fx.child_stderr().find("Error reading " + fx.amb + " : Unexpected end of file" + repair) !=
+              std::string::npos);
+    }
+    {
+        IndexFixture fx("10 1 11\n0 chr1 (null)\n0 x 0\n", "10 1 0\n");
+        const int status = fx.load(never_reached);
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+        CHECK(fx.child_stderr().find("Parse error reading " + fx.ann + "\n") != std::string::npos);
+        CHECK(fx.child_stderr().find("index --force") == std::string::npos);
+    }
+}
+
 TEST_CASE("metadata-only restore preserves ALT metadata and defers the position lookup") {
     IndexFixture fx("10 1 11\n0 chr1 (null)\n0 10 0\n", "10 1 0\n");
     fx.dir.write("ref.alt", "chr1\n");
