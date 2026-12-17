@@ -623,9 +623,10 @@ seed index's runs, mapped back onto each original contig from both copies, must
 cover exactly the positions of the original's. Otherwise the compare stays off
 and `mem` says why at the default verbosity
 (`[W::main_mem] --meth seed text compare off: …`), with the same output. This
-catches an original rebuilt with its N runs moved, and a contig that starts
-with a NUL byte, which the `.amb` bookkeeping does not record as an ambiguous
-base; it does not detect base edits outside the ambiguous runs.
+catches an original rebuilt with its N runs moved, and, in an index built before
+[#1005](correctness.md#fasta-whitespace), a contig that starts with a NUL byte,
+which that index's `.amb` does not record as an ambiguous base; it does not
+detect base edits outside the ambiguous runs.
 
 Measured with `mem --meth -t 16` on a 5M-pair EM-seq slice against the hg38
 `--meth` index, same-host A/B, clang 19.1.7, paired per-rep median CPU (user +

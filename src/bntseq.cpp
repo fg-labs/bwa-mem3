@@ -226,10 +226,18 @@ static bntseq_t *bns_restore_core_impl(const char *ann_filename, FILE *fp_ann,
 	return bns;
 
  badread:
-	if (EOF == scanres) {
-		err_fatal("bns_restore_core", "Error reading %s : %s\n", fname, ferror(fp) ? strerror(errno) : "Unexpected end of file");
+	{
+		// Builds before whitespace was dropped at index time (and upstream's) wrote a hole for
+		// each space or tab inside a sequence line, which the .amb reader cannot parse.
+		const char *repair = fname == amb_filename
+			? "; if its FASTA has spaces or tabs inside sequence lines, rebuild it with `bwa-mem3 index --force` (add `--meth` for a `--meth` index)"
+			: "";
+		if (EOF == scanres) {
+			err_fatal("bns_restore_core", "Error reading %s : %s%s\n", fname,
+					  ferror(fp) ? strerror(errno) : "Unexpected end of file", repair);
+		}
+		err_fatal("bns_restore_core", "Parse error reading %s%s\n", fname, repair);
 	}
-	err_fatal("bns_restore_core", "Parse error reading %s\n", fname);
 }
 
 bntseq_t *bns_restore_core(const char *ann_filename, const char* amb_filename, const char* pac_filename)
@@ -484,7 +492,8 @@ int bns_contig_too_long(bns_fasta_header_t h, size_t len)
 static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_pac, int *m_seqs, int *m_holes, bntamb1_t **q)
 {
 	bntann1_t *p;
-	int i, lasts;
+	int i;
+	int lasts = 256; // the byte before this one; 256 is no byte, so a leading NUL starts a hole too
 	if (bns->n_seqs == *m_seqs) {
 		*m_seqs <<= 1;
 		/* Grow via a temp so a failed realloc neither leaks the old block nor
@@ -502,7 +511,7 @@ static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_
 	p->gi = 0; p->len = seq->seq.l;
 	p->offset = (bns->n_seqs == 0)? 0 : (p-1)->offset + (p-1)->len;
 	p->n_ambs = 0;
-	for (i = lasts = 0; i < seq->seq.l; ++i) {
+	for (i = 0; i < seq->seq.l; ++i) {
 		int c = nst_nt4_table[(unsigned char)seq->seq.s[i]];
 		if (c >= 4) { // N
 			if (lasts == seq->seq.s[i]) { // contiguous N
@@ -544,6 +553,15 @@ static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_
 	return pac;
 }
 
+size_t bns_seq_strip_space(char *s, size_t l)
+{
+	size_t n = 0;
+	for (size_t k = 0; k < l; ++k)
+		if (!isspace((unsigned char)s[k])) s[n++] = s[k];
+	s[n] = 0;
+	return n;
+}
+
 int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix)
 {
 	kseq_t *seq;
@@ -571,7 +589,12 @@ int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix)
 	q = bns->ambs;
 	// read sequences
 	int64_t kr; // -1 is the end of the input; below that, a malformed record
-	while ((kr = kseq_read(seq)) >= 0) pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
+	while ((kr = kseq_read(seq)) >= 0) {
+		// Whitespace inside a sequence line is not a base: add1 would make it a hole that
+		// the .amb cannot hold (its reader stops at whitespace), so no index could load.
+		seq->seq.l = bns_seq_strip_space(seq->seq.s, seq->seq.l);
+		pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
+	}
 	{ // zlib can report a truncated gzip stream as EOF to kseq, so check both error channels
 		int ze;
 		gzerror(fp_fa, &ze);

@@ -29,10 +29,10 @@
 // compare by design, FMI_search.h).
 //
 // A second case plants original/seed pairs whose ambiguous runs do not line
-// up (a stale original rebuilt with N runs masked, the reverse, and a contig
-// that starts with a NUL byte, which bwa's .amb bookkeeping records as a
-// longer earlier run): set_meth_s1_text must refuse each, so seeding stays on
-// the stepped walk. The parser of BWA3_METH_S1_TEXT is checked too.
+// up (a stale original rebuilt with N runs masked, and the reverse):
+// set_meth_s1_text must refuse each, so seeding stays on the stepped walk. A
+// pair with a contig that starts with a NUL byte lines up and is accepted. The
+// parser of BWA3_METH_S1_TEXT is checked too.
 
 #include "doctest/doctest.h"
 #include "temp_index.h"
@@ -351,20 +351,24 @@ TEST_CASE("set_meth_s1_text: refuses an original whose ambiguous runs differ fro
     std::unique_ptr<FMI_search> m = load_meth(smx, false);
     CHECK(m->set_meth_s1_text(mix.bns(), mix.pac()));
 
-    // A contig starting with a NUL byte: bwa's .amb records no run there and
+    // A contig starting with a NUL byte. bwa's .amb records no run there and
     // lengthens the last earlier run instead (in the original, a run of chrA;
-    // in the seed, a run of the copy before), while both pacs hold their own
-    // random base. Built from one FASTA, as index --meth builds both, the pair
-    // must still be refused.
+    // in the seed, a run of the copy before), so a pair built from one FASTA
+    // differed and was refused. The NUL is a run of its own, so it is accepted.
     std::vector<Contig> nul = orig;
     nul[0].seq.replace(2990, 10, std::string(10, 'A'));   // chrA no longer ends in a run ...
     nul[1].seq.replace(0, 25, std::string(25, 'A'));
-    nul[1].seq[0] = '\0';                                 // ... so the NUL lengthens a run far before it
+    nul[1].seq[0] = '\0';                                 // ... so the run before the NUL is far from it
     bwa_tests::TempIndex nix(nul, 3, false), snx(seed_reference(nul), 3, false);
     std::unique_ptr<FMI_search> mn = load_meth(snx, false);
+    const bntseq_t *nb = nix.bns();
+    int at_start = 0;   // holes of one base at chrB's first position
+    for (int32_t i = 0; i < nb->n_holes; ++i)
+        at_start += nb->ambs[i].offset == nb->anns[1].offset && nb->ambs[i].len == 1;
+    CHECK(at_start == 1);
     const char *why = nullptr;
-    CHECK_FALSE(mn->set_meth_s1_text(nix.bns(), nix.pac(), &why));
-    CHECK(std::string(why != nullptr ? why : "").find("ambiguous runs differ") != std::string::npos);
+    CHECK(mn->set_meth_s1_text(nix.bns(), nix.pac(), &why));
+    CHECK(std::string(why != nullptr ? why : "") == "");
 }
 
 TEST_CASE("bwa3_meth_s1_text_parse_env: unset and empty keep the default, 0/1 pin, anything else is reported"
