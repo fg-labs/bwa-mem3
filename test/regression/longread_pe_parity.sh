@@ -39,7 +39,7 @@ mkdir -p "$CHR22_SIM_DIR"
 # few tens of thousands of pairs -- enough coverage of the path for a regression
 # gate without dominating CI wall time.
 pfx="$CHR22_SIM_DIR/longread_pe"
-pixi run --frozen --manifest-path "$PIXI_MANIFEST" -- \
+pixi run --locked --manifest-path "$PIXI_MANIFEST" -- \
     holodeck simulate \
     -r "$CHR22_FA" \
     -o "$pfx" \
