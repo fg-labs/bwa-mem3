@@ -164,6 +164,52 @@ TEST_CASE("metadata-only restore preserves ALT metadata and defers the position 
     bns_destroy(ordinary);
 }
 
+TEST_CASE("bns_restore_metadata_fp reads the streams it is given and opens no file") {
+    // The staged-index check opens the files itself so that one it cannot open
+    // is skipped rather than ending the run: the reader must read those
+    // streams, leave them open, and open nothing by name, not even the .pac.
+    IndexFixture fx("10 2 11\n0 chr1 (null)\n0 6 0\n0 chr2 (null)\n6 4 0\n", "10 2 0\n");
+    fx.dir.write("ref.alt", "chr2\n");
+    FILE *ann = std::fopen(fx.ann.c_str(), "r");
+    FILE *amb = std::fopen(fx.amb.c_str(), "r");
+    FILE *alt = std::fopen(fx.dir.file("ref.alt").c_str(), "r");
+    REQUIRE(ann != nullptr);
+    REQUIRE(amb != nullptr);
+    REQUIRE(alt != nullptr);
+    // The names label messages only: none of these exists.
+    const std::string gone = fx.dir.file("gone");
+    REQUIRE(std::remove(fx.pac.c_str()) == 0);
+    bntseq_t *bns = bns_restore_metadata_fp((gone + ".ann").c_str(), ann,
+                                            (gone + ".amb").c_str(), amb, alt);
+    REQUIRE(bns != nullptr);
+    CHECK(bns->l_pac == 10);
+    CHECK(bns->n_seqs == 2);
+    CHECK(bns->seed == 11);
+    CHECK(std::string(bns->anns[1].name) == "chr2");
+    CHECK(bns->anns[1].offset == 6);
+    CHECK(bns->anns[0].is_alt == 0);
+    CHECK(bns->anns[1].is_alt == 1);
+    CHECK(bns->fp_pac == nullptr);
+    CHECK(bns->pos2rid_bucket == nullptr);
+    bns_destroy(bns);
+    // Still open: the caller closes them.
+    CHECK(std::fclose(ann) == 0);
+    CHECK(std::fclose(amb) == 0);
+    CHECK(std::fclose(alt) == 0);
+
+    // No .alt stream flags no contig.
+    ann = std::fopen(fx.ann.c_str(), "r");
+    amb = std::fopen(fx.amb.c_str(), "r");
+    REQUIRE(ann != nullptr);
+    REQUIRE(amb != nullptr);
+    bns = bns_restore_metadata_fp(fx.ann.c_str(), ann, fx.amb.c_str(), amb, nullptr);
+    REQUIRE(bns != nullptr);
+    CHECK(bns->anns[1].is_alt == 0);
+    bns_destroy(bns);
+    std::fclose(ann);
+    std::fclose(amb);
+}
+
 TEST_CASE("bns_restore flags every .alt name an index contig can carry") {
     // The .ann reader keeps names of up to 8192 characters and the --alt-project
     // lift loader reads .alt names whole, so the ALT flags must cover the same

@@ -219,19 +219,22 @@ CLI parity:
 ```bash
 bwa-mem3 shm <index-prefix>    # load index into shared-memory segment once
 bwa-mem3 mem <index-prefix> ...  # subsequent runs attach instead of re-reading
-bwa-mem3 shm -d <index-prefix>  # detach and free the segment
+bwa-mem3 shm -d                # free every staged segment
 ```
 
 The index lives in a POSIX shared-memory segment. Multiple `bwa-mem3 mem`
 processes on the same host share the same in-memory copy. Closes
 [issue #64](https://github.com/fg-labs/bwa-mem3/issues/64).
 
-> **Warning — Stale index**
+> **Warning — Restage after re-indexing**
 >
-> `bwa-mem3 shm` does not detect when the on-disk index has been rebuilt. Always
-> run `bwa-mem3 shm -d <prefix>` before running `bwa-mem3 index` and then
-> re-stage with `bwa-mem3 shm <prefix>`. Using a stale shared-memory segment
-> produces silently wrong alignments.
+> Always run `bwa-mem3 shm -d` (it drops every staged index) before running
+> `bwa-mem3 index`, and then re-stage with `bwa-mem3 shm <prefix>`. As a safety
+> net, `bwa-mem3 mem` compares a staged segment with the index files on disk
+> and, when it sees a difference (for example after the index was rebuilt),
+> warns and loads its own copy from disk, so each run pays for the load. The
+> comparison samples the index and is not a guarantee: see
+> [`shm`](../cli/shm.md#staged-index-checked-against-the-disk).
 
 ## `bwa-mem3 shm --meth` (PR #67)
 
@@ -248,7 +251,7 @@ convention works end-to-end:
 ```bash
 bwa-mem3 shm --meth ref.fa       # stages ref.fa.meth.*
 bwa-mem3 mem --meth ref.fa ...   # attaches automatically
-bwa-mem3 shm -d --meth ref.fa   # detaches
+bwa-mem3 shm -d                  # frees every staged segment
 ```
 
 ## Suffix-array resampling: `shm -u` and `re-sa` (PR #510)

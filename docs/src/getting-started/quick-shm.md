@@ -106,14 +106,27 @@ It provides little benefit when:
   index on 1 GB pages instead; see
   [`shm` → `--huge-pages`](../cli/shm.md#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in).
 
-> **Warning — No staleness check — always drop before re-indexing**
+> **Warning — Drop and restage when you re-index**
 >
-> `bwa-mem3 shm` does not detect whether the on-disk index files have changed after staging. If
-> you run `bwa-mem3 index ref.fa` again (e.g. to rebuild after a reference update), the
-> shared-memory segment is not invalidated. Subsequent `mem` invocations will attach to the stale
-> segment and produce silently incorrect alignments.
+> Segments are named by the basename of the index prefix. Before attaching one, `mem` compares
+> its content (contig names, offsets and lengths, ambiguous-base runs and ALT flags, the
+> reference length and base counts, and a sample of the suffix array) with the index files on
+> disk. If you rebuild the index from another reference (e.g. after a reference update), or align
+> against another directory's index of the same file name built from another reference, and the
+> comparison sees the difference (it nearly always does; see below), `mem` prints a
+> `[W::bwa_shm_attach] ... Not attaching it` warning and loads the index from disk: that run
+> aligns to the files on disk, but each such run loads its own private copy, using more memory
+> and starting slower. An identical copy of the index in another directory attaches. Restaging that
+> prefix without dropping fails, when the comparison sees the difference, with
+> `[E::bwa_shm_stage] ... does not match the index files at that prefix`.
 >
-> Always drop the segment before re-indexing:
+> The comparison is a safety net, not a guarantee: it samples the index and does not read the
+> reference sequence, so a rebuild that changes only a base or two can, rarely, go unnoticed, and
+> a prefix with no index files on disk attaches whatever segment has its basename (see
+> [`shm`](../cli/shm.md#staged-index-checked-against-the-disk)). A stale segment that is attached
+> aligns reads to the old reference with no warning.
+>
+> Always drop the segment before re-indexing, then restage, so runs share the new index:
 >
 > ```bash
 > bwa-mem3 shm -d &&

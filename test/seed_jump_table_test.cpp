@@ -1306,8 +1306,9 @@ static int fixture_workload(const char *prefix, bool portable_checks)
             report(at->shm_base != NULL && at->seed_jump == NULL && at->seed_jump_depth == 0,
                    "load_index(build_seed_jump=false) (shm attach): no table");
             delete at;
-            /* Corrupt only the staged metadata, keeping PAC's rounded size valid,
-             * so a real attach reaches the new cross-section length check. */
+            /* Corrupt only the staged metadata, keeping PAC's rounded size valid:
+             * a real attach then declines it against the files on disk, or, with
+             * the .ann moved aside, reaches the cross-section length check. */
             const int segment_fd = owned.descriptor(std::string(private_index) + first_name);
             struct stat segment_stat;
             const bool sized = segment_fd >= 0 && fstat(segment_fd, &segment_stat) == 0;
@@ -1325,28 +1326,53 @@ static int fixture_workload(const char *prefix, bool portable_checks)
                         bntseq_t *bns = (bntseq_t *)((uint8_t *)view + off);
                         const int64_t saved_length = bns->l_pac;
                         bns->l_pac += (saved_length & 3) == 3 ? -1 : 1;
-                        fflush(NULL);
-                        bwa_tests::StderrCapture capture;
-                        const pid_t child = fork();
-                        if (child == 0) {
+                        /* Load the corrupted segment in a child; the exit status
+                         * (-1 when the child did not exit normally) and stderr. */
+                        auto load_bad = [&](std::string *diagnostic) -> int {
+                            fflush(NULL);
+                            bwa_tests::StderrCapture capture;
+                            const pid_t child = fork();
+                            if (child == 0) {
 #if defined(PRIVATE_STAGE_ASAN)
-                            on_exit(stage_child_exit, NULL);
+                                on_exit(stage_child_exit, NULL);
 #endif
-                            FMI_search bad(staged_prefix);
-                            bad.load_index(false, 1, false);
-                            _exit(0);
-                        }
-                        int status = 0;
-                        pid_t ended = -1;
-                        if (child > 0) do { ended = waitpid(child, &status, 0); }
-                        while (ended < 0 && errno == EINTR);
-                        const std::string diagnostic = capture.text();
-                        bns->l_pac = saved_length;
-                        report(ended == child && child > 0 && WIFEXITED(status) &&
-                                   WEXITSTATUS(status) == EXIT_FAILURE &&
-                                   diagnostic.find("index staged in shared memory") != std::string::npos &&
+                                FMI_search bad(staged_prefix);
+                                bad.load_index(false, 1, false);
+                                _exit(0);
+                            }
+                            int status = 0;
+                            pid_t ended = -1;
+                            if (child > 0) do { ended = waitpid(child, &status, 0); }
+                            while (ended < 0 && errno == EINTR);
+                            *diagnostic = capture.text();
+                            return ended == child && child > 0 && WIFEXITED(status)
+                                   ? WEXITSTATUS(status) : -1;
+                        };
+                        /* With the index files at the prefix, the attach compares the
+                         * staged contig table with them, sees the other length, and
+                         * loads a private copy from disk instead. */
+                        std::string diagnostic;
+                        int code = load_bad(&diagnostic);
+                        report(code == 0 &&
+                                   diagnostic.find("does not match the index files") != std::string::npos &&
                                    diagnostic.find("shm -d") != std::string::npos,
-                               "inconsistent attached metadata exits with restage advice");
+                               "inconsistent attached metadata, files present: declined, loads from disk");
+                        /* Without the .ann the contig table is not compared, so the
+                         * attach goes on and the cross-section length check exits. */
+                        const std::string ann = std::string(staged_prefix) + ".ann";
+                        const std::string hidden = ann + ".hidden";
+                        const bool moved = rename(ann.c_str(), hidden.c_str()) == 0;
+                        report(moved, "inconsistent attach: .ann moved aside");
+                        if (moved) {
+                            code = load_bad(&diagnostic);
+                            report(rename(hidden.c_str(), ann.c_str()) == 0,
+                                   "inconsistent attach: .ann restored");
+                            report(code == EXIT_FAILURE &&
+                                       diagnostic.find("index staged in shared memory") != std::string::npos &&
+                                       diagnostic.find("shm -d") != std::string::npos,
+                                   "inconsistent attached metadata exits with restage advice");
+                        }
+                        bns->l_pac = saved_length;
                     }
                     report(munmap(view, (size_t)segment_stat.st_size) == 0,
                            "inconsistent attach: writable view unmapped");
