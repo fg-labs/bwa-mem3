@@ -1221,7 +1221,8 @@ int  mem_chain_cap_extend(mem_chain_t *a, int n, int max_n, float tie_frac, int 
 int  mem_capped_pair_subo(const mem_alnreg_v a[2], const int z[2], int o);  /* --extend-csub PE competitor floor */
 /* The 8-bit banded-SW routing gate: whether a pair may take getScores8. Exposed for
  * test/bandedswa_negative_h0_test.cpp; see bwamem.cpp for the envelope it enforces. */
-int  bsw8_envelope_ok(int len1, int len2, int w, int score_a, int zdrop, int h0);
+int  bsw8_envelope_ok(int len1, int len2, int w, int score_a, int zdrop, int h0,
+                      int o_del, int e_del, int o_ins, int e_ins);
 /* The extension tier classifier: stably partitions pairArray into 8-bit, 16-bit and
  * scalar runs and returns each tier's count. tempArray needs at least count slots and
  * must not overlap pairArray; it is not written when every pair is 8-bit or count == 0,
@@ -1229,7 +1230,8 @@ int  bsw8_envelope_ok(int len1, int len2, int w, int score_a, int zdrop, int h0)
  * test/bandedswa_negative_h0_test.cpp and test/unit/test_ext_tier_partition.cpp. */
 void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArray,
                      int &numPairs128, int &numPairs16,
-                     int &numPairs1, int score_a, int w, int zdrop);
+                     int &numPairs1, int score_a, int w, int zdrop,
+                     int o_del, int e_del, int o_ins, int e_ins);
 /* The 16-bit kernel's pair order, chosen per call: len1-major (len2 ties) when strictly more
  * than half of the pairs have len1 < len2, else len2-major (len1 ties); sortPairsLen16 applies
  * it as the order of two stable counting sorts (hist: MAX_SEQ_LEN16 + 1 slots; tempArray: count slots, not

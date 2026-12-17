@@ -44,6 +44,8 @@
 #          AS 95 - 20 = 75 at ctg2:2101)
 #   l250   ctg1:3901-4150, mm at 2, 5, 246, 249  seed 6-245 (240), each end
 #                                              240 - 8 + 3 = 235 <= 240 - 5
+#   j41    ctg1:501-541, then ctg1:542-841 with every base replaced (A by C,
+#          C by G, G by T, T by A): a 41-base seed, then 300 mismatches
 #
 # Checks:
 #   -B        -B 6: mm AS 99 - 6 = 93, 100M, NM 1. -B 128 (the largest
@@ -57,7 +59,19 @@
 #             -L 3,2: c5f 100M POS 401, c3f 97M3S, c5r 100M (clip when the
 #             end-to-end score <= best - penalty; -L is 5',3' of the read).
 #   -O -E     -O 3,9 -E 2,1: del2 AS 100 - (3 + 2*2) = 93, ins2 AS
-#             100 - (9 + 2*1) = 89, CIGARs unchanged.
+#             100 - (9 + 2*1) = 89, CIGARs unchanged. -O 255 -E 1: del2's
+#             deletion costs 255 + 2*1 = 257, more than either half scores, so
+#             each half aligns alone: primary 50M50S AS 50 and supplementary
+#             50H50M AS 50 at 1453, its only two records (the 8-bit extension
+#             kernel holds o + e in a byte, where 256 was a free gap open).
+#             -O 32766 -E 1: j41 41M300S AS 41. Past the seed the diagonal
+#             falls by 4 a base to 41 - 40 = 1, then -3; no gap pays 32767
+#             (the 128-bit 16-bit extension kernel, the one arm64 runs,
+#             once opened a gap from -3 by a wrapping subtraction, scoring
+#             it near 32767; the AVX2 and AVX-512BW kernels floor that
+#             diagonal at 0 first). -O 6 -E 40000: j41 41M300S AS 41 too
+#             (an extend above 32767 wrapped negative in every 16-bit
+#             kernel, so extending a gap gained score).
 #   -A -B     -A 2 -B 4 (an explicit -B is not scaled): mm AS 198 - 4 = 194.
 #   -d        zd3 at -d 3 stops both extensions at the mismatches: primary
 #             50M50S AS 50 and supplementary 53H47M AS 47, its only two
@@ -202,6 +216,7 @@ zd="$(mutate "$(seq_at ctg1 2501 100)" 51 52)"
 zd3="$(mutate "$(seq_at ctg1 2701 100)" 51 52 53)"
 w10="$(seq_at ctg1 1301 60)$(seq_at ctg1 1371 40)"
 l250="$(mutate "$(seq_at ctg1 3901 250)" 2 5 246 249)"
+j41="$(seq_at ctg1 501 41)$(seq_at ctg1 542 300 | tr ACGT CGTA)"
 
 r2="$(seq_at ctg1 4001 50)$(seq_at ctg1 4059 30)$(seq_at ctg1 4097 40)"
 r2_md="50^$(seq_at ctg1 4051 8)28^$(seq_at ctg1 4087 8)42"
@@ -235,6 +250,7 @@ fi
     mem_cli_fq inR "$(seq_at ctg1 2101 100)"
     mem_cli_fq inS "$(seq_at ctg1 3101 100)"
     mem_cli_fq l250 "$l250"
+    mem_cli_fq j41 "$j41"
 } > "$work/reads.fq"
 
 # Every run: a name and its options, run on reads.fq under each tier.
@@ -245,6 +261,9 @@ runs=(
     "l23|-L 2,3"
     "l32|-L 3,2"
     "oe|-O 3,9 -E 2,1"
+    "o255|-O 255 -E 1"
+    "o32766|-O 32766 -E 1"
+    "e40000|-O 6 -E 40000"
     "a2b4|-A 2 -B 4"
     "d3|-d 3"
     "w8|-w 8"
@@ -290,6 +309,12 @@ for tier in $(mem_cli_tiers); do
     # -O -E with deletion and insertion priced apart; -A with an explicit -B.
     expect_primary "$tier: -O 3,9 -E 2,1" "$(s oe)" del2 "0 ctg1 1401 50M2D50M 93"
     expect_primary "$tier: -O 3,9 -E 2,1" "$(s oe)" ins2 "0 ctg1 1601 50M2I50M 89"
+    expect_primary "$tier: -O 255 -E 1" "$(s o255)" del2 "0 ctg1 1401 50M50S 50"
+    mem_cli_expect "$tier: -O 255 -E 1 del2 supplementary" "2048 ctg1 1453 50H50M 50" "$(fields "$(record "$(s o255)" del2 2048)")"
+    # shellcheck disable=SC2016 # an awk condition: its $n are awk fields
+    mem_cli_expect "$tier: -O 255 -E 1 del2 records" 2 "$(mem_cli_count "$(s o255)" '$1 == "del2"')"
+    expect_primary "$tier: -O 32766 -E 1" "$(s o32766)" j41 "0 ctg1 501 41M300S 41"
+    expect_primary "$tier: -O 6 -E 40000" "$(s e40000)" j41 "0 ctg1 501 41M300S 41"
     expect_primary "$tier: -A 2 -B 4" "$(s a2b4)" mm "0 ctg1 1001 100M 194"
 
     # -d: the split z-drop causes, and the patch that undoes it.
