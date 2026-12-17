@@ -43,11 +43,14 @@
 #
 # Checks of option and input wiring, run once (the tier does not matter):
 #   reader  --legacy-reader, and gzip arriving on a pipe (/dev/stdin), give the
-#           default run's SAM. A gzip file cut short after a whole member makes
-#           mem exit nonzero with --legacy-reader, which reads the cut as end of
-#           file, so the failure comes from main_mem closing the input. A
-#           lone '@' or '>' as the last byte, after FASTQ or FASTA records,
-#           adds no record, under both readers alike.
+#           default run's SAM; so does --legacy-reader on a read with the
+#           bytes 0x00 0x01 at bases 51-52, which both readers keep whole
+#           (100M, SEQ A and C there, NM 2, AS 90). A gzip file cut short
+#           after a whole member makes mem exit nonzero with --legacy-reader,
+#           which reads the cut as end of file, so the failure comes from
+#           main_mem closing the input. A lone '@' or '>' as the last byte,
+#           after FASTQ or FASTA records, adds no record, under both readers
+#           alike.
 #   -C      appends the comment verbatim after the tags.
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
 #           the file's non-header line appears nowhere in the output.
@@ -419,6 +422,20 @@ sam="$(out default)"
 # --- Readers -------------------------------------------------------------------
 mem_cli_mem "$tier" "$(out legacy)" --legacy-reader "$ref" "$work/fmt.fq"
 mem_cli_same_file "--legacy-reader gives the default reader's SAM" "$sam" "$(out legacy)"
+# A read with the bytes 0x00 0x01 at bases 51-52: both readers keep all 100 bases.
+# A byte below 4 is taken as an already-encoded base (nst_nt4_decode), so 0x00
+# is A and 0x01 is C, in the alignment and in SEQ. ctg1 has G and T at
+# 1051-1052, so both are mismatches: NM 2, AS 98 - 2*4 = 90, and the 48 matches
+# after them keep the extension to the end (no clip).
+printf '@nul\n%s\000\001%s\n+\n%s\n' "${s_exact:0:50}" "${s_exact:52}" "$q_exact" > "$work/nul.fq"
+mem_cli_mem "$tier" "$(out nul)" "$ref" "$work/nul.fq"
+mem_cli_mem "$tier" "$(out nul_legacy)" --legacy-reader "$ref" "$work/nul.fq"
+mem_cli_expect "ctg1 1051-1052 is GT (the NUL-byte read's two mismatches)" GT "${s_exact:50:2}"
+check_fields "a NUL byte does not cut the read (default reader)" "$(out nul)" nul \
+    "0 ctg1 1001 60 100M" "${s_exact:0:50}AC${s_exact:52}" "$q_exact" \
+    "NM:i:2${tab}MD:Z:50G0T48${tab}AS:i:90${tab}XS:i:0${tab}HN:i:0"
+mem_cli_same_file "--legacy-reader gives the default reader's SAM on a read with a NUL byte" \
+    "$(out nul)" "$(out nul_legacy)"
 gzip -c "$work/fmt.fq" | mem_cli_mem "$tier" "$(out stdin)" "$ref" /dev/stdin
 mem_cli_same_file "gzip from a pipe (/dev/stdin)" "$sam" "$(out stdin)"
 mem_cli_expect_fail "a gzip file cut short makes mem exit nonzero (--legacy-reader)" '\[gzclose\]' \
