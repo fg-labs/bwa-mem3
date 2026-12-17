@@ -80,8 +80,10 @@ bwa-mem3 mem -t <N> -m 10 -y 0 ref.fa R1.fq R2.fq > out.sam
 
 > **Shorthand:** `bwa-mem3 mem --fast` applies `-m 10 -y 0 --min-ext-len 30
 > --smem-dedup --max-extend-chains 20 --adaptive-band
-> --extend-mate-concordant` (plus `-s 2` and a lower `--max-extend-chains 10`
-> under `--meth`) in one flag. Explicit flags
+> --extend-mate-concordant --extend-tie-frac 0.95 --extend-tie-floor 1 --extend-csub`
+> (plus `-s 2` and a lower `--max-extend-chains 10` under `--meth`) in one flag. Mate
+> rescue keeps the default's exact pruning: `--fast` does not set `--rescue-kmer` (except
+> `--rescue-kmer=6` under `--meth-context cpg`, which cannot prune). Explicit flags
 > still override individual levers where applicable;
 > [`--smem-dedup`](https://github.com/fg-labs/bwa-mem3/pull/187) is forced on with no opt-out, and
 > [`--adaptive-band`](https://github.com/fg-labs/bwa-mem3/pull/194) is
@@ -92,7 +94,7 @@ bwa-mem3 mem -t <N> -m 10 -y 0 ref.fa R1.fq R2.fq > out.sam
 > such as SBX ~240 bp; kilobase-scale HiFi/ONT are not practical at default settings — see
 > [Situational: `--adaptive-band`](#situational---adaptive-band-for-medium-length-reads)).
 > On a `--meth` run the effective levers are
-> `-m 10 -y 0 --min-ext-len 30 --smem-dedup --max-extend-chains 10 --adaptive-band -s 2 --extend-mate-concordant`.
+> `-m 10 -y 0 --min-ext-len 30 --smem-dedup --max-extend-chains 10 --adaptive-band -s 2 --extend-mate-concordant --extend-tie-frac 0.95 --extend-tie-floor 1 --extend-csub`.
 > The [contained-seed extension skip](#contained-seed-extension-skip-on-by-default-opt-out---keep-contained-ext)
 > is not a `--fast` lever: it is the byte-identical default on every run.
 > See [`mem` → `--fast`](../cli/mem.md#--fast--speed-preset-opt-in-not-byte-identical).
