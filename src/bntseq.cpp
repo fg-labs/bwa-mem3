@@ -1133,9 +1133,9 @@ uint8_t *bns_get_seq_v2(int64_t l_pac, const uint8_t *pac, int64_t beg, int64_t 
 		if (need > t_pf.cap) {
 			/* Grow via a temp so a failed realloc neither leaks the old buffer nor
 			 * leaves the buffer NULL with cap > 0 (which would deref NULL below).
-			 * Matches the perror+exit idiom used for the .pac realloc in this file. */
+			 * err_fatal_quick, not exit(): the fetch runs on mem's workers. */
 			uint8_t *nb = (uint8_t*)realloc(t_pf.buf, (size_t)need);
-			if (nb == NULL) { perror("Reallocation of pac-fetch buffer failed"); exit(EXIT_FAILURE); }
+			if (nb == NULL) err_fatal_quick(NULL, "Reallocation of pac-fetch buffer failed: %s\n", strerror(errno));
 			t_pf.buf = nb; t_pf.cap = need;
 		}
 		(void)seqb;

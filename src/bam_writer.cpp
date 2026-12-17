@@ -611,7 +611,7 @@ extern "C" void bam_writer_bseq_push(bseq1_t *s, struct bam1_t *b)
         void **nb = (void **)realloc(s->bams, (size_t)new_cap * sizeof(void *));
         if (nb == NULL) {
             bam_destroy1(b);
-            err_fatal(__func__, "out of memory growing per-read BAM list");
+            err_fatal_quick(__func__, "out of memory growing per-read BAM list");
         }
         s->bams = nb;
         s->cap_bams = new_cap;

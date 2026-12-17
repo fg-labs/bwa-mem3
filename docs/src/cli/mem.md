@@ -109,6 +109,33 @@ written as batches of their own, such a run left only the SAM header, as
 paired-end input still does
 ([#864](https://github.com/fg-labs/bwa-mem3/pull/864)).
 
+A malformed record (or a read or decode error) in a later batch, a failed
+write of the output, mates with different names, and the other errors the
+alignment threads report also exit with status 1 and print their message on
+stderr, under `--legacy-reader` too. In a later batch, the record number in a
+reader's message counts from the start of that batch. Such an error is raised
+while other threads still align, so `mem` flushes the output written so far,
+prints the one message as the last line on stderr and ends at once, without
+the exit-time clean-up those threads could still be using. The flush comes
+first, so a reader of stdout that has stopped reading holds back the message
+as well as the exit. SAM text written to stdout or to `-o` keeps the records
+of the batches already written, and, unless the error is a failed write of
+that output, ends on a whole record. Output written through htslib (`--bam`,
+and `--meth` in SAM or BAM form) is not flushed: it can be empty, or truncated
+with no BGZF end-of-file marker, as it was before. Statistics that a
+measurement variable prints at exit (`BWA3_CHAIN_STATS` and the others
+documented as printed at exit) are not printed by such a run. A failed
+internal check, which most allocation failures are, still aborts with status
+134, as before. Before,
+with more than one thread, a malformed record in a later batch could abort the
+run instead, with `mutex lock failed: Invalid argument` and exit status 134:
+it did on 28 of 30 runs of 8,000 pairs at `-t 4` whose stdout was read 0.2 s
+late, on an Apple M1 Max (macOS, whose C++ library aborts on a destroyed
+mutex; GCC's, the usual one on Linux, does not). Mates with different
+names in a later batch printed one message per thread that found them, and
+the SAM text could end partway through a record
+([#991](https://github.com/fg-labs/bwa-mem3/pull/991)).
+
 Because the check runs earlier, which error appears first can differ from
 bwa-mem2 ([#645](https://github.com/fg-labs/bwa-mem3/pull/645)):
 

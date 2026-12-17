@@ -356,6 +356,31 @@ jobs:
       - name: Calloc-defining tests pass CALLOC_INTERPOSE_CXXFLAGS
         run: bash test/regression/calloc_interpose_flag_lint.sh
 
+  # Source-only lint: a mutex or condition variable that src/ holds by value
+  # with static storage is destroyed by exit() while other threads may still
+  # lock it. libc++ aborts on such a lock; GCC's library, which every Linux row
+  # uses, does not, so no test run here can show it and the rule is checked
+  # statically instead.
+  exit-safe-mutex-lint:
+    name: No by-value static mutex in src/
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    # Source-only lint, seconds of work; ceiling catches a hung runner only.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Runs first: PASS only means something once the matcher has been shown
+      # to still flag a by-value static mutex.
+      - name: Static mutex lint still detects a by-value static
+        run: bash test/regression/exit_safe_mutex_lint_selftest.sh
+
+      - name: Mutexes with static storage in src/ are never destroyed
+        run: bash test/regression/exit_safe_mutex_lint.sh
+
   # Same shape and rationale as the two jobs above: source-only, no toolchain,
   # its own job so the failure reads as "your shell script is unformatted"
   # rather than being buried in a matrix row. Runs in seconds.
@@ -1138,9 +1163,9 @@ jobs:
         # Standalone binaries pinning the allocation and size-arithmetic guard
         # paths, which no workflow ran until now (they were reachable only
         # from `make test`, which no workflow invokes). Each forks a child
-        # that must abort with a specific diagnostic; the parent verifies:
+        # that must fail with a specific diagnostic; the parent verifies:
         #   - read_arena_overflow_test: read_arena_dup(len=SIZE_MAX) must
-        #     abort with "read field length overflows size_t".
+        #     exit 1 with "read field length overflows size_t".
         #   - packed_text_neg_nbases_test: PackedText(n_bases=-1) must abort
         #     with "negative n_bases".
         #   - packed_text_overflow_nbases_test: PackedText(n_bases=INT64_MAX)
@@ -1213,9 +1238,10 @@ jobs:
         #   - bseq_read_comment_copy_test: the copy_comment/-C gate (comment
         #     copied through only when requested AND present), across SE/PE.
         #   - bseq_read_truncated_gzip_test: the end-to-end truncation contract --
-        #     a mid-member-truncated .fq.gz must abort (err_fatal) through the full
+        #     a mid-member-truncated .fq.gz must fail (exit 1) through the full
         #     fast_reader -> fr_fastq -> bseq_read_fast chain, not swallow the
-        #     corruption as clean EOF. Forked: the child must die by SIGABRT.
+        #     corruption as clean EOF. Forked: the child must exit 1 with the
+        #     reader's error on stderr.
         #   - fr_fastq_diff_test: fr_fastq vs kseq, byte-identical record parsing,
         #     built with the reader's shipped flags (-O3 plus the arch flags).
         # Reader TUs only (no libbwa link); run on every row for toolchain
@@ -3345,6 +3371,12 @@ jobs:
         # exit (test/framework/run_in_child.h), which also skips an exit handler
         # the parent registered before the fork, so the one test of such a
         # handler (TempIndex's log replay) runs only in the plain unit step.
+        # The integration suite's err_fatal_quick races
+        # (integration/fatal_exit) run here too: their children fail from
+        # several threads at once and end in _exit, a path no unit test takes
+        # with other threads running, and the exit claim and stream locks
+        # there are what asan should see. The rest of the integration suite
+        # is not run here.
         # Runs after the smoke step, from a clean tree, and also when that step
         # failed, so one failure does not hide the other.
         if: ${{ !cancelled() }}
@@ -3359,6 +3391,8 @@ jobs:
             --test-case-exclude='LoggedStderr*'
           ASAN_OPTIONS=exitcode=86:allocator_may_return_null=1 \
             ./test/bwa_mem3_tests_unit --source-file='*test_bam_rec_scratch.cpp'
+          ASAN_OPTIONS=exitcode=86 \
+            ./test/bwa_mem3_tests_integration -ts=integration/fatal_exit
 
       - name: Parallel BGZF decode under ThreadSanitizer
         # fast_reader_selftest drives the BGZF decode pool (the ring of slots,

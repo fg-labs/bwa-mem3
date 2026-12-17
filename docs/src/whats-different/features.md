@@ -510,7 +510,7 @@ fatal): `BWAMEM3_DEDUP_READS` (override the mode), `BWAMEM3_DEDUP_READS_Z` (z-sc
 latch threshold, > 0; reversing a latch needs `+ 1`), and
 `BWAMEM3_DEDUP_READS_REPROBE` (re-probe cadence in read-pairs; `0` disables).
 `BWAMEM3_DEDUP_READS_STATS=1` dumps the duplicate rate, the final latch state and
-how many chunks were memoized (`armed_chunks=<memoized>/<chunks>`) at exit. `BWAMEM3_DEDUP_READS_VERIFY=1` is a correctness diagnostic: it aligns
+how many chunks were memoized (`armed_chunks=<memoized>/<chunks>`) at exit; a run that ends on an error raised while aligning does not print them ([`mem`](../cli/mem.md#read-inputs)). `BWAMEM3_DEDUP_READS_VERIFY=1` is a correctness diagnostic: it aligns
 duplicate pairs normally (no work is skipped) and asserts each duplicate's
 alignment regions match its representative's field-by-field, aborting on any
 divergence — the position-invariance guarantee, checked on real data. It compares
@@ -556,7 +556,9 @@ controller (env-only, full-string parsed, malformed values fatal): `BWA3_KS_DEDU
 reversing an existing latch needs a higher bar, `BWA3_KS_DEDUP_Z + 1`, so noise near
 break-even cannot flap the decision), and `BWA3_KS_DEDUP_REPROBE` (re-probe cadence
 in resolved positions; `0` disables re-probing). `BWA3_KS_DEDUP_STATS=1` dumps the
-distinct-vs-total resolved-position counts and the saved fraction at exit.
+distinct-vs-total resolved-position counts and the saved fraction at exit; a run
+that ends on an error raised while aligning does not print them
+([`mem`](../cli/mem.md#read-inputs)).
 
 ## `--min-ext-len` short-seed extension filter
 

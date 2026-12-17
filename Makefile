@@ -521,7 +521,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/packed_text.o src/fm_index_writer.o src/index_prelude.o \
 			src/system.o src/libsais_build.o \
 			src/bwa_shm.o src/bwa_hugepages.o src/bwa_thp.o src/bwa_sparse_buf.o src/simd_dispatch.o \
-			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o \
+			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o src/fatal_exit.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
 			src/rescue_band_avx512.o src/alt_lift.o
 
@@ -797,8 +797,11 @@ endif
 # BASE_CXXFLAGS, so with CXXFLAGS alone the SW kernels report no coverage at
 # all. $(COVERAGE_OPT)/--coverage are not -m... ISA flags, so the per-tier
 # rules can still append their own.
+#
+# -DBWA_GCOV_DUMP makes err_fatal_quick (src/fatal_exit.c) write the counters
+# itself before its _exit, which skips the destructor libgcov writes them from.
 COVERAGE_OPT ?= -O0
-COVERAGE_FLAGS = $(COVERAGE_OPT) --coverage
+COVERAGE_FLAGS = $(COVERAGE_OPT) --coverage -DBWA_GCOV_DUMP
 ifneq ($(COVERAGE),)
     CXXFLAGS      += $(COVERAGE_FLAGS)
     BASE_CXXFLAGS += $(COVERAGE_FLAGS)
@@ -1527,7 +1530,7 @@ fr_fastq_bench: src/fr_fastq.c src/fast_reader.c test/fr_fastq_bench.c $(FAST_RE
 # A binary with no .d (built before this rule) is rebuilt once: BSEQ_TEST_NO_D
 # adds FORCE while test/<target>.d is missing. `clean` removes the binaries
 # with their .d.
-BSEQ_TEST_SRCS = src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c
+BSEQ_TEST_SRCS = src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c src/fatal_exit.c
 BSEQ_TEST_DEPS = $(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c $(BSEQ_TEST_SRCS) > test/$@.d
 BSEQ_TEST_NO_D = $(if $(wildcard test/$(1).d),,FORCE)
 
@@ -1547,11 +1550,12 @@ bseq_read_comment_copy_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_c
 	$(BSEQ_TEST_DEPS)
 	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_comment_copy_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
-# Regression: bseq_read_fast must abort (err_fatal), not swallow a truncated
+# Regression: bseq_read_fast must fail (exit 1), not swallow a truncated
 # gzip member as clean EOF. Drives the full fast_reader -> fr_fastq ->
 # bseq_read_fast chain over a mid-member-truncated .fq.gz; the forked child must
-# die by SIGABRT rather than reach a clean n==0 EOF. Reader TUs only (no
-# bwa-mem3 build), like bseq_read_comment_copy_test. Built and run in ci.yml.
+# exit 1 with the reader's error rather than reach a clean n==0 EOF. Reader TUs
+# only (no bwa-mem3 build), like bseq_read_comment_copy_test. Built and run in
+# ci.yml.
 bseq_read_truncated_gzip_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_truncated_gzip_test) test/bseq_read_truncated_gzip_test.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP)
 	$(BSEQ_TEST_DEPS)
 	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_truncated_gzip_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@

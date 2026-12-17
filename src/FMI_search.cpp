@@ -39,14 +39,13 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include <chrono>         /* ks-dedup auto controller: per-chunk net timing */
 #include <mutex>          /* ks-dedup auto controller: pooled Welford + once_flag */
 #include <cmath>          /* sqrt/fabs/isfinite for the net-cycles z-test + parse */
-#include <cstdarg>
 #include <pthread.h>
 #include <thread>         /* the text-sampled SA's build and verify workers */
 #include <system_error>   /* parallel_chunks: a thread that cannot be spawned */
 #include <string>
 #include <memory>         /* unique_ptr: tsa_pac_hash's per-piece buffer */
 #include <new>            /* std::nothrow */
-#include <unistd.h>       /* pread, _exit */
+#include <unistd.h>       /* pread */
 #include <sys/mman.h>     /* munmap */
 #include <sys/stat.h>     /* fstat */
 #include <fcntl.h>        /* open (per-worker index fds), posix_fadvise */
@@ -142,31 +141,6 @@ namespace {
 
 struct PreadChunk { int fd; char *dst; size_t nbytes; off_t off; };
 
-/* Bail out of a failed chunk read.
- *
- * _exit, not exit: this runs on a worker thread while its siblings are still
- * inside pread(). exit() would run atexit handlers and static destructors
- * (mimalloc teardown, htslib) against live threads, and two workers reaching it
- * at once -- what a truncated index produces, since every chunk past the real
- * EOF fails together -- is undefined. stderr is unbuffered, but flush anyway so
- * the diagnostic survives if a caller made it buffered.
- *
- * noreturn keeps the caller's `if (r < 0) { ... }` terminating the way the
- * inline exit() it replaced did; format(printf) keeps -Wformat checking the
- * call sites, matching utils.h's err_fatal family. */
-void pread_chunk_fail(const char *fmt, ...)
-    ATTRIBUTE((noreturn)) ATTRIBUTE((format(printf, 1, 2)));
-
-void pread_chunk_fail(const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fflush(stderr);
-    _exit(EXIT_FAILURE);
-}
-
 /* Open a private read descriptor on `path` for one pread worker, or return
  * `shared_fd` if that fails or `path` no longer names the file behind
  * `shared_fd` (replaced since it was opened -- reading it would splice two
@@ -222,11 +196,20 @@ bool pread_chunk_read(const PreadChunk *c, char *why, size_t why_len)
     return true;
 }
 
+/* A failed chunk read exits with err_fatal_quick_stderr (utils.h), not
+ * err_fatal: this runs on a worker thread while its siblings are still inside
+ * pread(), and exit() would run atexit handlers and static destructors
+ * (mimalloc teardown, htslib) against live threads. Two workers failing at
+ * once -- what a truncated index produces, since every chunk past the real EOF
+ * fails together -- print one message: the second waits for the first's exit.
+ * Only stderr is flushed, so a library caller's own buffered streams cannot
+ * hold up the message. The messages carry their own "ERROR: " and newline,
+ * hence the NULL header at each call (and the other load-time read failures). */
 void *pread_chunk_worker(void *arg)
 {
     char why[256];
     if (!pread_chunk_read(static_cast<PreadChunk *>(arg), why, sizeof why))
-        pread_chunk_fail("%s", why);
+        err_fatal_quick_stderr(NULL, "%s", why);
     return NULL;
 }
 
@@ -1025,7 +1008,7 @@ bool FMI_search::cp_load_from_file(int shared_fd, const char *path, off_t rec0_o
      * report the first such failure, before any check reads that part. */
     for (const CpLoadJob &j : jobs) {
         if (j.io_err[0] == '\0') continue;
-        if (io_err == NULL || io_err_len == 0) pread_chunk_fail("%s", j.io_err);
+        if (io_err == NULL || io_err_len == 0) err_fatal_quick_stderr(NULL, "%s", j.io_err);
         snprintf(io_err, io_err_len, "%s", j.io_err);
         return false;
     }
@@ -2000,7 +1983,7 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     }
 
     // Running total of index bytes allocated so far in this function.
-    // Passed to assert_not_null so a failed allocation reports both the
+    // Passed to assert_not_null_load so a failed allocation reports both the
     // attempted size and how much we'd already committed before failing.
     int64_t index_alloc = 0;
 
@@ -2197,7 +2180,7 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
         } else {
             cp_planes = (CP_OCC_PLANES *)_mm_malloc(cp_occ_bytes, 64);
             index_alloc += cp_occ_bytes;
-            assert_not_null(cp_planes, cp_occ_bytes, index_alloc);
+            assert_not_null_load(cp_planes, cp_occ_bytes, index_alloc);
             bwamem_madv_hugepage(cp_planes, cp_occ_bytes);
         }
         /* cp_pair0 finds a record's pair by masking its address to 64 bytes */
@@ -2214,7 +2197,7 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
                                               &cp_n_spans, occurrence_nt, &cp_empty_row, cp_io_err,
                                               sizeof cp_io_err);
         /* an allocation or read failure is fatal here, as for every other part of the load */
-        if (!cp_ok && cp_io_err[0] != '\0') pread_chunk_fail("%s", cp_io_err);
+        if (!cp_ok && cp_io_err[0] != '\0') err_fatal_quick_stderr(NULL, "%s", cp_io_err);
         xassert(cp_ok, kCpCorruptMsg);
         xassert(fseeko(cpstream, rec0 + (off_t)cp_occ_size * (off_t)sizeof(CP_OCC), SEEK_SET) == 0,
                 "fseeko failed during index load");
@@ -2225,7 +2208,7 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     } else {
         cp_occ = (CP_OCC *)_mm_malloc(cp_occ_bytes, 64);
         index_alloc += cp_occ_bytes;
-        assert_not_null(cp_occ, cp_occ_bytes, index_alloc);
+        assert_not_null_load(cp_occ, cp_occ_bytes, index_alloc);
         bwamem_madv_hugepage(cp_occ, cp_occ_bytes);
     }
 
@@ -2266,10 +2249,10 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     const int64_t sa_hi_bytes = sa_hi_words(sa_count, sa_hi_log2) * (int64_t)sizeof(uint64_t);
     sa_hi = (uint64_t *)_mm_malloc(sa_hi_bytes, 64);
     index_alloc += sa_hi_bytes;
-    assert_not_null(sa_hi, sa_hi_bytes, index_alloc);
+    assert_not_null_load(sa_hi, sa_hi_bytes, index_alloc);
     sa_ls_word = (uint32_t *)_mm_malloc(sa_ls_bytes, 64);
     index_alloc += sa_ls_bytes;
-    assert_not_null(sa_ls_word, sa_ls_bytes, index_alloc);
+    assert_not_null_load(sa_ls_word, sa_ls_bytes, index_alloc);
     bwamem_madv_hugepage(sa_hi, sa_hi_bytes);
     bwamem_madv_hugepage(sa_ls_word, sa_ls_bytes);
     {
@@ -2628,10 +2611,10 @@ void FMI_search::s1_tag_contained(SMEM *a, int64_t n)
         const int64_t ni = (int64_t)a[i].n;
         if (__builtin_expect(i != 0 && !(smem_rid(&a[i]) == rid0 &&
                                          (m > m_prev || (m == m_prev && a[i].n >= a[i - 1].n))), 0))
-            err_fatal(__func__, "SMEMs must be one read's, sorted by (m, n), but SMEM %lld "
-                      "(rid %u, m %u, n %u) follows SMEM %lld (rid %u, m %u, n %u) and the "
-                      "run started at rid %u", (long long)i, smem_rid(&a[i]), a[i].m, a[i].n,
-                      (long long)(i - 1), smem_rid(&a[i - 1]), a[i - 1].m, a[i - 1].n, rid0);
+            err_fatal_quick(__func__, "SMEMs must be one read's, sorted by (m, n), but SMEM %lld "
+                            "(rid %u, m %u, n %u) follows SMEM %lld (rid %u, m %u, n %u) and the "
+                            "run started at rid %u", (long long)i, smem_rid(&a[i]), a[i].m, a[i].n,
+                            (long long)(i - 1), smem_rid(&a[i - 1]), a[i - 1].m, a[i - 1].n, rid0);
         run = (m == m_prev) ? run : i;
         m_prev = m;
         if (s1 & (((uint64_t)tag & LS_S1_SA_TAG) != 0)) {
@@ -4977,10 +4960,8 @@ static T *smem_scratch_reserve(T *&buf, int64_t &cap, int64_t need)
     if (need > cap) {
         _mm_free(buf);
         buf = (T *) _mm_malloc((size_t)need * sizeof(T), 64);
-        if (buf == NULL) {
-            fprintf(stderr, "ERROR: out of memory in %s\n", __func__);
-            exit(EXIT_FAILURE);
-        }
+        if (buf == NULL)
+            err_fatal_quick(NULL, "ERROR: out of memory in %s\n", __func__);
         cap = need;
     }
     return buf;
@@ -6648,7 +6629,8 @@ static const uint64_t        KS_NET_MAX_POS     = 300000000;  /* give up measuri
 static const uint64_t        KS_NET_PROBE_MAX_POS = 150000000;/* re-probe cap -> keep incumbent */
 static std::atomic<int>      g_ks_net_incumbent{0};   /* 0 = none (initial phase) */
 static std::atomic<int64_t>  g_ks_net_since_latch{0}; /* positions since last latch */
-static std::mutex   g_ks_net_mtx;
+/* Never destroyed, as every mutex the workers lock (utils.h, err_fatal_quick). */
+static std::mutex &g_ks_net_mtx() { static std::mutex *m = new std::mutex; return *m; }
 static uint64_t     g_ks_net_k    = 0;    /* instrumented chunks */
 static uint64_t     g_ks_net_pos  = 0;    /* positions measured */
 static double       g_ks_net_mean = 0.0;  /* Welford mean of net_ns/chunk */
@@ -6665,7 +6647,7 @@ static double       g_ks_net_m2   = 0.0;  /* Welford sum of squares */
 __attribute__((always_inline)) static inline void ks_net_observe(double net_ns, int64_t positions)
 {
     if (positions <= 0) return;
-    std::lock_guard<std::mutex> lk(g_ks_net_mtx);
+    std::lock_guard<std::mutex> lk(g_ks_net_mtx());
     if (g_ks_net_state.load(std::memory_order_relaxed) != KS_NET_MEASURING) return;
     g_ks_net_pos += (uint64_t)positions;
     g_ks_net_k   += 1;
@@ -6717,7 +6699,7 @@ static inline void ks_net_maybe_reprobe(int64_t positions)
      * below. Skip the lock while a probe is already running. The locked check is
      * retained because the state can change between here and the lock. */
     if (g_ks_net_state.load(std::memory_order_relaxed) == KS_NET_MEASURING) return;
-    std::lock_guard<std::mutex> lk(g_ks_net_mtx);
+    std::lock_guard<std::mutex> lk(g_ks_net_mtx());
     const int st = g_ks_net_state.load(std::memory_order_relaxed);
     if (st == KS_NET_MEASURING) return;                                   /* probe already running */
     if (g_ks_net_since_latch.load(std::memory_order_relaxed) < period) return;  /* lost the race */
@@ -7730,7 +7712,7 @@ int FMI_search::sa_hi_pread_pack(int fd, const char *path, off_t off, int64_t n,
      * failure, which leaves part of dst unpacked, ahead of the other outcomes. */
     for (const SaHiPreadJob &j : jobs) {
         if (j.io_err[0] == '\0') continue;
-        if (io_err == NULL || io_err_len == 0) pread_chunk_fail("%s", j.io_err);
+        if (io_err == NULL || io_err_len == 0) err_fatal_quick_stderr(NULL, "%s", j.io_err);
         snprintf(io_err, io_err_len, "%s", j.io_err);
         return SA_HI_READ_IO;
     }
