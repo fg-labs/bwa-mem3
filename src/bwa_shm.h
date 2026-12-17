@@ -368,7 +368,6 @@ extern "C" {
 		int64_t   tsa_vmin[7];            /* tsa only: FMI_search::tsa_vmin_all */
 		uint64_t  tsa_payload;            /* tsa only: the checked file's payload hash */
 		uint64_t  tsa_pac_hash;           /* tsa only: the .pac hash its header records */
-		int64_t  ref_string_len;         /* file size of <prefix>.0123 */
 		uint64_t total_size;
 		uint32_t n_sections;
 		int32_t   seed_jump_depth;        /* SEED_JUMP's depth; 0 when not staged */

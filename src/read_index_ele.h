@@ -68,7 +68,6 @@ public:
 	 * read or pos2rid is built, else the load is fatal. */
 	void bwa_idx_load_ele(const char *hint, int which, int pread_workers = 1,
 	                      int64_t fm_reference_seq_len = -1);
-	char *bwa_idx_infer_prefix(const char *hint);
 
 	/* Attach BNS + PAC from a packed bwa-mem3 index segment produced by
 	 * bwa_shm_pack_from_disk. `base`/`len` describe the segment (typically

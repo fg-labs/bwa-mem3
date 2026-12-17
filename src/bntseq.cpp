@@ -462,7 +462,7 @@ static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_
 	return pac;
 }
 
-int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only)
+int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix)
 {
 	extern void seq_reverse(int len, ubyte_t *seq, int is_comp); // in bwaseqio.c
 	kseq_t *seq;
@@ -470,7 +470,7 @@ int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only)
 	bntseq_t *bns;
 	uint8_t *pac = 0;
 	int32_t m_seqs, m_holes;
-	int64_t ret = -1, m_pac, l;
+	int64_t ret = -1, m_pac;
 	bntamb1_t *q;
 	FILE *fp;
 
@@ -492,16 +492,6 @@ int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only)
 	fp = xopen(name, "wb");
 	// read sequences
 	while (kseq_read(seq) >= 0) pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
-	if (!for_only) { // add the reverse complemented sequence
-		m_pac = (bns->l_pac * 2 + 3) / 4 * 4;
-		/* temp + check so a failed grow doesn't leak the old pac before aborting. */
-		uint8_t *tmp = (uint8_t*) realloc(pac, m_pac/4);
-		if (tmp == NULL) { perror("Reallocation of pac failed"); exit(EXIT_FAILURE); }
-		pac = tmp;
-		memset(pac + (bns->l_pac+3)/4, 0, (m_pac - (bns->l_pac+3)/4*4) / 4);
-		for (l = bns->l_pac - 1; l >= 0; --l, ++bns->l_pac)
-			_set_pac(pac, bns->l_pac, 3-_get_pac(pac, l));
-	}
 	ret = bns->l_pac;
 	{ // finalize .pac file
 		ubyte_t ct;
@@ -522,25 +512,6 @@ int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only)
 	kseq_destroy(seq);
 	free(pac);
 	return ret;
-}
-
-int bwa_fa2pac(int argc, char *argv[])
-{
-	int c, for_only = 0;
-	gzFile fp;
-	while ((c = getopt(argc, argv, "f")) >= 0) {
-		switch (c) {
-			case 'f': for_only = 1; break;
-		}
-	}
-	if (argc == optind) {
-		fprintf(stderr, "Usage: bwa fa2pac [-f] <in.fasta> [<out.prefix>]\n");
-		return 1;
-	}
-	fp = xzopen(argv[optind], "r");
-	bns_fasta2bntseq(fp, (optind+1 < argc)? argv[optind+1] : argv[optind], for_only);
-	err_gzclose(fp);
-	return 0;
 }
 
 /* SAM-A3: build the coarse position->rid bucket table. bucket[b] is the
@@ -700,10 +671,7 @@ int bns_intv2rid(const bntseq_t *bns, int64_t rb, int64_t re)
 }
 
 /* Iterate ambs intervals overlapping [pos_f, pos_f + len). Sorted by
- * offset. The pre-existing bns_cnt_ambi did binary-search-then-break-on-
- * first-overlap, which under-counts when a window legitimately overlaps
- * two intervals; folding the count through this iterator fixes that as
- * a side effect. */
+ * offset. */
 int bns_iter_ambi(const bntseq_t *bns, int64_t pos_f, int len,
                   bns_amb_visit_fn fn, void *ctx)
 {
@@ -733,22 +701,6 @@ int bns_iter_ambi(const bntseq_t *bns, int64_t pos_f, int len,
 		if (rc != 0) return rc;
 	}
 	return rc;
-}
-
-namespace {
-struct cnt_ambi_ctx { int nn; };
-int cnt_ambi_visit(int64_t st, int64_t en, void *ctx) {
-	((cnt_ambi_ctx *)ctx)->nn += (int)(en - st);
-	return 0; /* keep iterating */
-}
-}
-
-int bns_cnt_ambi(const bntseq_t *bns, int64_t pos_f, int len, int *ref_id)
-{
-	if (ref_id) *ref_id = bns_pos2rid(bns, pos_f);
-	cnt_ambi_ctx ctx = { 0 };
-	bns_iter_ambi(bns, pos_f, len, cnt_ambi_visit, &ctx);
-	return ctx.nn;
 }
 
 /* Byte->4-base lookup tables for the 2-bit packed `.pac`.
