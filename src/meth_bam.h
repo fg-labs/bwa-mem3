@@ -118,7 +118,8 @@ int meth_bam_writer_close(meth_bam_writer_t *w);
  *     (p->meth_hypothesis: 1=OT→CT/top, 0=OB→GA/bottom), NOT f/r contig dir.
  *   - XM:Z built against the original bns/pac with strand from the hypothesis.
  *   - chimera QC (only when opt->meth_chimera_qc is set): if longest M/=/X run < 44%
- *     of l_seq, set 0x200, clear 0x2, cap mapq at 1
+ *     of l_seq, set 0x200, clear 0x2, cap mapq at 1; the mate's MQ:i and each
+ *     SA:Z entry's MAPQ repeat the record they name under the same cap
  *   - opt->meth_set_as_failed forces 0x200 on the matching strand ('f'=OT, 'r'=OB)
  * Caller owns `b`. Returns 0 on success, -1 on error. */
 int meth_mem_aln_to_bam(struct bam1_t *b,
