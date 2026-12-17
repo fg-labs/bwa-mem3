@@ -95,6 +95,8 @@ reject_flag cohort-ramp-first abc  # not a number at all
 reject_flag cohort-ramp-first -5   # negative
 reject_flag cohort-ramp-ratio 1.5x # trailing junk after a valid prefix
 reject_flag cohort-ramp-ratio abc  # not a number at all
+# An underflowing ratio is refused rather than silently read as 0.
+reject_flag cohort-ramp-ratio 1e-400
 
 # --- the flags accept a well-formed value -----------------------------------
 accept_flag() { # $1 = option name, $2 = value that must be accepted
@@ -153,6 +155,7 @@ env_warns BWA_MEM3_COHORT_RAMP_FIRST abc
 env_warns BWA_MEM3_COHORT_RAMP_FIRST -5
 env_warns BWA_MEM3_COHORT_RAMP_RATIO 1.5x
 env_warns BWA_MEM3_COHORT_RAMP_RATIO abc
+env_warns BWA_MEM3_COHORT_RAMP_RATIO 1e-400
 env_quiet BWA_MEM3_COHORT_RAMP_FIRST 4000000
 env_quiet BWA_MEM3_COHORT_RAMP_FIRST 0
 env_quiet BWA_MEM3_COHORT_RAMP_RATIO 2.5

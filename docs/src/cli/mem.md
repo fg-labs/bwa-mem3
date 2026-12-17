@@ -38,6 +38,23 @@ bwa-mem3 mem --meth -t 16 \
 
 ## Flag reference
 
+Every numeric value must be complete: a typo, trailing characters (`5x`), a
+fraction or exponent where an integer is expected (`2.5`, `1e3`), a number
+past the field's range, and `inf` or `nan` are refused with an `ERROR:` line
+rather than read as a prefix or as 0. A leading `+` or space is allowed.
+Integers are decimal (`0x10` is refused); a `FLOAT` is anything C's `strtod`
+reads, hexadecimal floats included, as bwa's `atof` did. `-I` is the one
+exception for fractions: it reads each of its fields as a number and rounds
+the integer ones. `-O`, `-E`, `-L` and `-h` take `INT[,INT]`; like bwa, they
+accept any punctuation character as the separator (`5;10` is `5,10`) except
+`.`, so `2.5` is refused as a fraction rather than run as `2,5`. The ranges
+are given with the options below; `-s`, `-G`, `-N` and `-Q`, which have no
+entry of their own, take an integer in `0..2147483647`, and `-X` a number in
+`0..FLT_MAX` (about `3.4e38`). `--cohort-ramp-ratio` (and
+`BWA_MEM3_COHORT_RAMP_RATIO`) only has to parse: a ratio that is not above 1,
+`nan` included, is reported with an `[M::]` line and replaced by the default
+ratio rather than refused.
+
 ### Input / output
 
 #### Read inputs
@@ -150,6 +167,8 @@ Emit BAM instead of SAM. `N` controls BGZF compression: `0` (default when
 CPU and is the recommended mode for piping to `samtools sort`. Values `1`–`9`
 select increasing BGZF deflate levels; use `--bam=6` or `--bam=9` only when
 writing directly to final storage without a downstream sort step.
+`N` must be a complete integer in `0..9`; an empty `--bam=` is the same as
+`--bam`.
 Uncompressed BAM, like SAM, is not synced to disk when the run ends;
 compressed BAM is (see [Output → Output format](../user-guide/output.md#output-format)).
 
@@ -495,7 +514,8 @@ record. The exception to "the same behaviour" is [`-p`](#-p--smart-pairing)
 on input that holds unpaired reads, where bwa-mem3 stops after a whole pair or
 single read and the upstreams stop at an even read count (see
 [Correctness fixes](../whats-different/correctness.md#-p-split-a-pair-at-a-batch-boundary-after-an-unpaired-read-pr-971));
-the boundary is still fixed by the input and `INT`.
+the boundary is still fixed by the input and `INT`. `INT` must be in
+`0..2147483647`; `0` keeps the automatic batch size.
 
 Without `-K` the batch size is `chunk_size × -t` (10,000,000 × `-t` by default),
 so it moves with the thread count. That is not merely a scheduling detail:
@@ -555,7 +575,8 @@ Precedence, highest first:
 #### `-v INT` — verbosity
 
 Controls stderr diagnostic output: `1` = errors only, `2` = warnings,
-`3` = informational messages (default), `4+` = debugging.
+`3` = informational messages (default), `4+` = debugging. `INT` must be in
+`0..2147483647`.
 At `-v 1` the [transparent huge page warning](#transparent-huge-page-fallback-warning-linux)
 is also suppressed; at `-v 4` each of its samples is logged as a `[D::]` line.
 
@@ -1067,7 +1088,7 @@ individual flags are unaffected.
 | `-B INT` | 4 | Mismatch penalty. The effective value (after `-A` scaling, so `-A 33` alone gives 132) must be in 0..128: the kernels store its negation in 8 bits, and a negative penalty would score a mismatch above zero. |
 | `-O INT[,INT]` | 6,6 | Gap open penalty for deletions and insertions respectively. Must be non-negative: a negative open is rejected, because the SIMD alignment kernels do not compute it exactly (upstream accepts it). |
 | `-E INT[,INT]` | 1,1 | Gap extension penalty per base. A gap of length k costs `-O + -E * k`. Must be positive, and each effective `-O + -E` sum at most 536870911 (2^29 - 1). |
-| `-L INT[,INT]` | 5,5 | Clipping penalty for 5' and 3' ends. |
+| `-L INT[,INT]` | 5,5 | Clipping penalty for 5' and 3' ends. Each value must be in 0..536870911 (2^29 - 1): the extension kernels add it to the read's best possible score in an `int`. A negative value is refused: it clips no more than `-L 0` and only narrows the extension band at the read ends, so use `-L 0` for no clipping penalty. |
 | `-U INT` | 17 | Penalty for an unpaired read pair (affects mate-rescue scoring). Must be non-negative. |
 | `-T INT` | 30 | Minimum alignment score to output. Alignments below this threshold are not reported. Must be a complete integer in the `int` range (negative values are accepted). |
 
@@ -1116,7 +1137,7 @@ inference may be inaccurate.
 Maximum number of mate-rescue attempts per read. Reduce to speed up alignment
 on data where the default (50) wastes time on unrescuable pairs. See
 [Settings profiles](../best-practices/settings-profiles.md) for the benchmarked
-`-m 10` recommendation.
+`-m 10` recommendation. `INT` must be in `0..2147483647`.
 
 #### `--rescue-kmer[=K]` / `--rescue-band INT` — banded mate rescue (opt-in, not byte-identical)
 
@@ -1300,12 +1321,12 @@ at a cost in runtime.
 
 Drops chains shorter than `FLOAT` times the longest overlapping chain. The
 default (0.50) discards chains that are less than half the length of the best
-chain.
+chain. `FLOAT` must be in `0..FLT_MAX` (about `3.4e38`).
 
 #### `-W INT` — minimum seeded bases
 
 Discards chains with fewer than `INT` seeded bases. Raising this filters out
-very short, low-confidence chains.
+very short, low-confidence chains. `INT` must be in `0..2147483647`.
 
 #### `--min-ext-len INT` — skip Smith-Waterman extension of short seeds
 
@@ -1318,6 +1339,7 @@ never empties a chain or drops a read: it is recall-safe by construction. `30` i
 the recommended value. For the benchmarks, behavior details, and validation
 status, see
 [Settings profiles → `--min-ext-len 30`](../best-practices/settings-profiles.md#short-seed-extension---min-ext-len-30).
+`INT` must be in `0..2147483647`.
 
 #### `--max-extend-chains INT` — cap chains extended per read
 
@@ -1335,6 +1357,7 @@ those reads extend all of their chains as usual, so `--max-extend-chains` has no
 effect on them. `--fast` sets `20`. For the accuracy/speed curve and validation status,
 see
 [Settings profiles → `--max-extend-chains`](../best-practices/settings-profiles.md#chain-extension-cap---max-extend-chains).
+`INT` must be in `0..2147483647`.
 
 #### `--adaptive-band` — adaptive banded Smith-Waterman for medium-length reads
 
@@ -1503,7 +1526,8 @@ out`. `--keep-contained-ext` wins over it in either order.
 Takes an optional window: `--extend-mate-concordant` (bare) = **auto**, sizing the
 window to the estimated proper-pair insert bound (`pes[FR].high`, inferred from the
 data during the run); `--extend-mate-concordant=INT` pins a fixed window in bp;
-`--extend-mate-concordant=0` disables it. Off by default → no effect. When on (and
+`--extend-mate-concordant=0` disables it; a fixed window must be in
+`0..2147483647`. Off by default → no effect. When on (and
 `--max-extend-chains` is capping a paired-end read), a chain that would be dropped by
 the cap is instead **retained if it is concordant with one of the mate's chains** —
 same contig, FR ("innie") orientation, within the window. It only does anything when
@@ -1543,11 +1567,13 @@ high-confidence placement is unaffected. For the placement/mismap validation, se
 If there are fewer than `INT` hits with score exceeding `FLOAT` (see `-z`)
 times the maximum score, all of them are output in the `XA` auxiliary tag.
 The second integer is a hard cap on the number of XA entries. Defaults: 5, 200.
+Each value must be in `0..2147483647`.
 
 #### `-z FLOAT` — secondary score fraction
 
 Fraction of the maximum alignment score used as the threshold for secondary
-hit reporting with `-h`. Default: 0.80.
+hit reporting with `-h`. Default: 0.80. `FLOAT` must be in `0..FLT_MAX`
+(about `3.4e38`).
 
 #### `-u` — emit XB instead of XA
 
@@ -2197,6 +2223,9 @@ second seeding round). Lowering produces more seeds / higher sensitivity at grea
 cost; raising (e.g. `-r 10`) suppresses the round. Round 2 is genuine
 split-read/divergence sensitivity, so only suppress it on known-clean data — see
 [Settings profiles → `-y 0`](../best-practices/settings-profiles.md#third-round-seeding--y-0).
+`FLOAT` must be in `0..32768`, so that `-k` times `-r` fits an `int` for
+every accepted `-k`; at the default `-k`, `-r 32768` already re-seeds only
+seeds longer than 622 kbp.
 
 #### `-y INT` — third-round seed occurrence threshold
 
@@ -2206,6 +2235,8 @@ repeat-region safety net. **`-y 0` disables the round**, cutting ~11–30 % of a
 CPU with F1-near-neutral accuracy; it is part of the recommended profile. For the
 regime sweep and rationale, see
 [Settings profiles → `-y 0`](../best-practices/settings-profiles.md#third-round-seeding--y-0).
+`INT` must be in `0..2147483647`, because the round reads it as a 32-bit
+value.
 
 #### `--legacy-reader` — use the legacy input reader
 
