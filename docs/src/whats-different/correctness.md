@@ -1071,6 +1071,32 @@ arm, lane compaction off and on: the 128-bit kernel on arm64, the build's AVX2 o
 kernel on x86) and `test/regression/mem_extend_cli.sh` (`-B 128` clips a mismatch three bases
 from either end of the read, on both strands).
 
+## Last `.alt` name with no final newline (PR #1009) {#alt-last-name-eof}
+
+The index loader reads each `.alt` name up to the first tab or line end and looked it up only
+there, so the name on a last line with no final newline was dropped. In a `.alt` of bare names
+that contig then stayed primary: with a primary contig, a 20 kb ALT copy of part of it and 100
+reads drawn from that region, `prim_alt\n` gave 100 of 100 reads at MAPQ >= 30 and `AH:*` on the
+`@SQ` line, while `prim_alt` with no newline gave 0 of 100 and no `AH:*`, with no warning. bwa
+0.7.19 and bwa-mem2 v2.2.1 drop the name too.
+End of file now ends a pending name as a newline does, in every mode, both `--compat` targets
+included, so neither target is byte-identical to its upstream on such a file. A whole SAM-format
+`.alt` such as GRCh38's ends every name at a tab and is read as before. A SAM `.alt` cut off inside
+the QNAME of its first record has no line that marks it as SAM records, so it is read as bare names
+and its last line can flag a contig the old reader left primary.
+
+Two guards keep a damaged file from flagging the wrong contig. If an earlier line other than a
+header line has a tab, the file holds SAM records, and a last line with no tab and no final newline
+is a record cut off inside its QNAME: its prefix could name a primary chromosome, so it flags
+nothing and the loader prints a `[W::bns_restore]` warning naming the file. A read error stops the
+load with an error instead of looking up the partial name, as the `--alt-project` lift loader
+already does. `--alt-project` itself is unaffected: a `.alt` with no SAM record has no line it can
+lift, so it refuses that file before and after. Pinned by `test/unit/test_bns_restore_corrupt.cpp`
+(bare names, header lines and the longest and overlong names at end of file, a truncated SAM
+`.alt` whose cut-off prefix names a primary contig, and a `.alt` that cannot be read) and
+`test/regression/alt_pa_parity.sh` (the bare-name file against the full record, by default and
+under both `--compat` targets, and a truncated SAM `.alt`).
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1130,6 +1156,7 @@ shipped, because parity with that release is its contract (see
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
+| Last `.alt` name with no final newline | [#1009](https://github.com/fg-labs/bwa-mem3/pull/1009) | — | fork-only, also under `--compat` (a `.alt` of bare names with no final newline only: its last name is now flagged ALT; a whole SAM `.alt` is read as before, one cut off inside a later QNAME flags nothing for that line and warns, and one cut off inside its first QNAME is read as bare names) |
 
 ---
 

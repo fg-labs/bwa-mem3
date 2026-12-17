@@ -1,5 +1,6 @@
 // Unit tests for bns_restore_core's handling of malformed .ann/.amb headers and
-// of long .ann comment lines, and for bns_alt_path, the .alt path it reads.
+// of long .ann comment lines, for the ALT names bns_restore flags from the .alt
+// file, and for bns_alt_path, the .alt path it reads.
 //
 // The counts and lengths in the .ann ("l_pac n_seqs seed") and .amb ("l_pac
 // n_seqs n_holes") headers come straight from files on disk, so a value out of
@@ -15,6 +16,9 @@
 // aborts on SIGABRT. The parse-error path (badread) also exits with
 // EXIT_FAILURE, so a rejection is identified by its message on the child's
 // stderr, not by the status alone.
+//
+// The .alt cases that load successfully call bns_restore in the test process
+// itself; only those that read the warning or the error on stderr fork.
 
 #include "doctest/doctest.h"
 #include "run_in_child.h"
@@ -30,6 +34,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -68,6 +73,12 @@ struct IndexFixture {
         }, err.c_str());
     }
 };
+
+/* Owns a loaded index, so a failed REQUIRE still releases it. */
+struct BnsFree {
+    void operator()(bntseq_t *b) const { bns_destroy(b); }
+};
+using BnsPtr = std::unique_ptr<bntseq_t, BnsFree>;
 
 int never_reached(const bntseq_t *) { return 3; }
 
@@ -173,11 +184,7 @@ TEST_CASE("bns_restore flags every .alt name an index contig can carry") {
                         + at_8192 + " (null)\n20 10 0\n",
                     "30 3 0\n");
     fx.dir.write("ref.alt", at_1024 + "\t0\tchr1\t1\t60\t10M\n" + at_8192 + "\n");
-    // Own each load, so a failed REQUIRE still releases it.
-    struct BnsFree {
-        void operator()(bntseq_t *b) const { bns_destroy(b); }
-    };
-    std::unique_ptr<bntseq_t, BnsFree> bns(bns_restore(fx.dir.file("ref").c_str()));
+    BnsPtr bns(bns_restore(fx.dir.file("ref").c_str()));
     REQUIRE(bns != nullptr);
     REQUIRE(bns->n_seqs == 3);
     CHECK(bns->anns[0].is_alt == 0);
@@ -191,6 +198,126 @@ TEST_CASE("bns_restore flags every .alt name an index contig can carry") {
     REQUIRE(bns->n_seqs == 3);
     CHECK(bns->anns[2].is_alt == 0); // an 8192-character prefix is not a match
     CHECK(bns->anns[1].is_alt == 1);
+}
+
+TEST_CASE("bns_restore flags the last .alt name when the file has no final newline") {
+    // End of file ends a pending name as a newline does, so a .alt that lists
+    // bare names and stops without a final newline still flags its last one.
+    // bwa 0.7.19 and bwa-mem2 v2.2.1 drop that name.
+    // A contig named like a header line pins that header lines are skipped.
+    const std::string at_8192(8192, 'b'), longer(8193, 'b');
+    IndexFixture fx("40 4 11\n0 chr1 (null)\n0 10 0\n0 chr2 (null)\n10 10 0\n0 " + at_8192
+                        + " (null)\n20 10 0\n0 @CO (null)\n30 10 0\n",
+                    "40 4 0\n");
+    auto load = [&fx](const std::string &alt) {
+        fx.dir.write("ref.alt", alt);
+        BnsPtr bns(bns_restore(fx.dir.file("ref").c_str()));
+        REQUIRE(bns != nullptr);
+        REQUIRE(bns->n_seqs == 4);
+        REQUIRE(std::string(bns->anns[3].name) == "@CO");
+        return bns;
+    };
+
+    SUBCASE("a bare name after a newline-ended one") {
+        auto bns = load("chr1\nchr2");
+        CHECK(bns->anns[0].is_alt == 1);
+        CHECK(bns->anns[1].is_alt == 1);
+        CHECK(bns->anns[2].is_alt == 0);
+    }
+    SUBCASE("a bare name after a header line") {
+        auto bns = load("@HD\tVN:1.6\nchr2");
+        CHECK(bns->anns[0].is_alt == 0);
+        CHECK(bns->anns[1].is_alt == 1);
+    }
+    SUBCASE("a header line at the end of the file flags nothing") {
+        auto bns = load("chr1\n@CO\tchr2");
+        CHECK(bns->anns[0].is_alt == 1);
+        CHECK(bns->anns[1].is_alt == 0);
+    }
+    SUBCASE("a header name ended by the end of the file flags nothing") {
+        auto bns = load("chr1\n@CO");
+        CHECK(bns->anns[0].is_alt == 1);
+        CHECK(bns->anns[3].is_alt == 0); // "@CO" is a header line, not a name
+    }
+    SUBCASE("header lines with tabs do not make the file SAM records") {
+        auto bns = load("@HD\tVN:1.6\n@CO\tx\nchr2");
+        CHECK(bns->anns[1].is_alt == 1);
+    }
+    SUBCASE("a name of the longest length a contig can carry") {
+        auto bns = load("chr1\n" + at_8192);
+        CHECK(bns->anns[0].is_alt == 1);
+        CHECK(bns->anns[2].is_alt == 1);
+    }
+    SUBCASE("an overlong name at the end of the file matches nothing") {
+        auto bns = load("chr1\n" + longer);
+        CHECK(bns->anns[0].is_alt == 1);
+        CHECK(bns->anns[2].is_alt == 0); // an 8192-character prefix is not a match
+    }
+    SUBCASE("an empty file flags nothing") {
+        auto bns = load("");
+        for (int i = 0; i < 4; ++i) CHECK(bns->anns[i].is_alt == 0);
+    }
+}
+
+TEST_CASE("bns_restore reads a SAM .alt cut off inside its last QNAME as truncated") {
+    // In a .alt of SAM records, a last line with no tab and no final newline is
+    // a record cut off inside its QNAME. Its prefix ("chr1" of a lost
+    // "chr1_alt" record here) names a primary contig, which must stay primary,
+    // and the cut is reported. The complete record before it still counts.
+    IndexFixture fx("20 2 11\n0 chr1 (null)\n0 10 0\n0 chr2 (null)\n10 10 0\n", "20 2 0\n");
+    fx.dir.write("ref.alt", "chr2\t0\tchr1\t1\t60\t10M\t*\t0\t0\t*\t*\nchr1");
+    const std::string prefix = fx.dir.file("ref");
+    const int status = bwa_tests::run_in_child([&prefix] {
+        bntseq_t *bns = bns_restore(prefix.c_str());
+        const int rc = bns == NULL ? 4 : bns->anns[0].is_alt != 0 ? 5 : bns->anns[1].is_alt != 1 ? 6 : 0;
+        bns_destroy(bns);
+        _exit(rc);
+    }, fx.err.c_str());
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    CHECK(fx.child_stderr().find("[W::bns_restore] " + fx.dir.file("ref.alt")
+                                 + ": the last line has no tab and no final newline")
+          != std::string::npos);
+}
+
+TEST_CASE("bns_restore does not warn on a SAM .alt whose last line is whole") {
+    // The truncation warning is for a last line with no tab only: a complete
+    // record with no final newline ends its name at a tab, and a header line
+    // is never a name, so neither warns or loses the record's flag.
+    IndexFixture fx("20 2 11\n0 chr1 (null)\n0 10 0\n0 chr2 (null)\n10 10 0\n", "20 2 0\n");
+    const std::string record = "chr2\t0\tchr1\t1\t60\t10M\t*\t0\t0\t*\t*";
+    const std::string prefix = fx.dir.file("ref");
+    for (const std::string &alt : {record, record + "\n@CO"}) {
+        CAPTURE(alt);
+        fx.dir.write("ref.alt", alt);
+        const int status = bwa_tests::run_in_child([&prefix] {
+            bntseq_t *bns = bns_restore(prefix.c_str());
+            const int rc = bns == NULL ? 4 : bns->anns[0].is_alt != 0 ? 5 : bns->anns[1].is_alt != 1 ? 6 : 0;
+            bns_destroy(bns);
+            _exit(rc);
+        }, fx.err.c_str());
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == 0);
+        CHECK(fx.child_stderr().find("[W::bns_restore]") == std::string::npos);
+    }
+}
+
+TEST_CASE("bns_restore fails on a .alt it cannot read") {
+    // A read error is not an end of file: the partial name is not looked up
+    // and the load fails, as alt_lift_load fails on the same file. A directory
+    // in place of the .alt opens but fails its first read (EISDIR).
+    IndexFixture fx("20 2 11\n0 chr1 (null)\n0 10 0\n0 chr2 (null)\n10 10 0\n", "20 2 0\n");
+    const std::string alt = fx.dir.file("ref.alt"), prefix = fx.dir.file("ref");
+    REQUIRE(mkdir(alt.c_str(), 0700) == 0);
+    const int status = bwa_tests::run_in_child([&prefix] {
+        bntseq_t *bns = bns_restore(prefix.c_str());
+        bns_destroy(bns);
+        _exit(3);
+    }, fx.err.c_str());
+    CHECK(rmdir(alt.c_str()) == 0); // TempDir removes regular files only
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+    CHECK(fx.child_stderr().find("[bns_restore] Error reading " + alt + ": ") != std::string::npos);
 }
 
 TEST_CASE("bns_alt_path: the .alt path bns_restore and --alt-project both read") {
