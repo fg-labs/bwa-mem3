@@ -2380,12 +2380,10 @@ static int mem_pair_decide(const mem_opt_t *opt, const bntseq_t *bns, const uint
     n_pri[0] = mem_mark_primary_se(opt, a[0].n, a[0].a, id<<1|0);
     n_pri[1] = mem_mark_primary_se(opt, a[1].n, a[1].a, id<<1|1);
 
-    #if V17
     if (opt->flag & MEM_F_PRIMARY5) {
         mem_reorder_primary5(opt->T, &a[0]);
         mem_reorder_primary5(opt->T, &a[1]);
     }
-    #endif
 
     /* --extend-csub: seed each end's primary competitor score from the chains the
      * cap/gate dropped, before pairing/MAPQ below reads csub. No-op when off. */
@@ -4321,7 +4319,6 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                     xassert(pushed_rb->n < 4, "mate rescue pushed more than one region per orientation");
                     pushed_rb->rb[pushed_rb->n++] = b.rb;
                 }
-                // CHN-16: dead tprof[PE26] counter removed (every worker bumped column 0)
             }
             ++n;
         }
