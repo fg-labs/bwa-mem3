@@ -208,6 +208,12 @@ extern "C" {
 	} bns_fasta_header_t;
 	bns_fasta_header_t bns_fasta_header(const char *name, size_t name_len, const char *comment, size_t comment_len);
 	void bns_destroy(bntseq_t *bns);
+	/* Drop every isspace() byte from s[0..l) in place, NUL-terminate at the new length and
+	 * return it; s must hold l + 1 bytes (a kseq buffer does). A space, tab or the lone '\r'
+	 * of a blank CRLF line inside a sequence is not a base, and the .amb cannot hold it as a
+	 * hole. Every index-time reader of the reference FASTA (bns_fasta2bntseq and the --meth
+	 * preflight and seed writer) calls this, so all of them see the same bases. */
+	size_t bns_seq_strip_space(char *s, size_t l);
 	int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only);
 	int bns_pos2rid(const bntseq_t *bns, int64_t pos_f);
 	/* SAM-A3: build the coarse position->rid bucket table (see bntseq_t).

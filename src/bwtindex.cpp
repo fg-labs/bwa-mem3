@@ -64,10 +64,11 @@ KSEQ_DECLARE(gzFile)
  * (meth_index_build) then builds the seed FM-index over it. The per-strand
  * projection matches bwameth.py's `index-mem2` contig layout. kseq, which reads
  * the seed FASTA back, takes a '>', '@' or '+' that starts a line as a record
- * marker and drops a '\r' that ends one. The ordinary index makes each of these a
- * hole when it is inside a sequence line, so there they are written as N: a hole
- * at the same position, though the seed .amb records N where the original .amb
- * records the byte (PR #1035). */
+ * marker. The ordinary index makes each of these a hole when it is inside a
+ * sequence line, so there they are written as N: a hole at the same position,
+ * though the seed .amb records N where the original .amb records the byte
+ * (PR #1035). kseq also drops a '\r' that ends a line; `seq` must hold none, which
+ * bns_seq_strip_space in the caller ensures. */
 static void meth_project_and_write(FILE *out, const char *prefix, const char *name,
                                    const char *seq, size_t len, char from, char to)
 {
@@ -78,10 +79,9 @@ static void meth_project_and_write(FILE *out, const char *prefix, const char *na
         const size_t n = std::min(len - i, (size_t)100);
         if (bl + n + 1 > sizeof(buf)) { fwrite(buf, 1, bl, out); bl = 0; }
         for (size_t j = 0; j < n; ++j) buf[bl + j] = (seq[i + j] == from) ? to : seq[i + j];
-        // kseq reads these as a record marker at a line start and drops a '\r' at a
-        // line end; N is a hole at the same position.
+        // kseq reads these as a record marker at a line start; N is a hole at the same
+        // position.
         if (seq[i] == '>' || seq[i] == '@' || seq[i] == '+') buf[bl] = 'N';
-        if (seq[i + n - 1] == '\r') buf[bl + n - 1] = 'N';
         bl += n;
         buf[bl++] = '\n';
     }
@@ -122,6 +122,9 @@ static int64_t fasta_count_bases(const char *fa)
     int64_t total = 0;
     int kr;
     while ((kr = kseq_read(seq)) >= 0) {
+        // Count what bns_fasta2bntseq packs, so a reference of only whitespace is refused here,
+        // before any existing output is removed.
+        seq->seq.l = bns_seq_strip_space(seq->seq.s, seq->seq.l);
         if (seq->seq.l > (size_t)((INT64_MAX / 12 - 1) / 4 - total)) { kr = -2; break; }
         total += (int64_t)seq->seq.l;
     }
@@ -228,6 +231,9 @@ static bool meth_write_seed_fasta(const char *fa, const std::string& conv)
     kseq_t *seq = kseq_init(in);
     int kr;
     while ((kr = kseq_read(seq)) >= 0) {
+        // The seed FASTA (kept as <prefix>.meth.fa) carries the bases the index packs, wrapped
+        // at 100 bases a line.
+        seq->seq.l = bns_seq_strip_space(seq->seq.s, seq->seq.l);
         for (size_t i = 0; i < seq->seq.l; ++i) {
             char c = seq->seq.s[i];
             if (c >= 'a' && c <= 'z') seq->seq.s[i] = (char)(c - 'a' + 'A');
