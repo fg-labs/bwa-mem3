@@ -34,10 +34,6 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <omp.h>
 #include <string.h>
 
-#ifdef VTUNE_ANALYSIS
-#include <ittnotify.h>
-#endif
-
 #define MAX_NUM_QUERIES 1000000
 #define QUERY_DB_SIZE 500000000L
 
@@ -81,9 +77,6 @@ int32_t read_smem2_input(char *fname, char *query_seq, int32_t *query_pos_array,
 
 
 int main(int argc, char **argv) {
-#ifdef VTUNE_ANALYSIS
-    __itt_pause();
-#endif
 
     if(argc!=7)
     {
@@ -158,9 +151,6 @@ int main(int argc, char **argv) {
         rid_array[i] = i;
     }
     int64_t startTick, endTick;
-#ifdef VTUNE_ANALYSIS
-    __itt_resume();
-#endif
     printf("before getSMEM\n");
     fflush(stdout);
     startTick = __rdtsc();
@@ -178,9 +168,6 @@ int main(int argc, char **argv) {
             matchArray,
             numTotalSmem);
     endTick = __rdtsc();
-#ifdef VTUNE_ANALYSIS
-    __itt_pause();
-#endif
     printf("Consumed: %ld cycles\n", endTick - startTick);
 
     int64_t totalSmem = 0;

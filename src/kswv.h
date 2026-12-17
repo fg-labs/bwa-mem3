@@ -36,16 +36,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "macro.h"
 #include "kswv_quantum.h"  // kswv_query_quantum8 (kswv_window_fits)
 
-#if !MAINY
 #include "ksw.h"
 #include "bandedSWA.h"
-#else
-    #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
-        #include "simd_compat.h"
-    #else
-        #include <immintrin.h>
-    #endif
-#endif
 
 /* LIKELY/UNLIKELY come from macro.h (included above). */
 
@@ -166,89 +158,6 @@ static inline bool kswv_rescue_admits(int64_t len1, int len2, int qmax, int o_in
     return kswv_window_short(len1, len2)
         || (!kmer_narrowed && kswv_matches_ksw_align2(len2, qmax, o_ins, e_ins, o_del, e_del, use8));
 }
-
-#if MAINY
-#define KSW_XBYTE  0x10000
-#define KSW_XSTOP  0x20000
-#define KSW_XSUBO  0x40000
-#define KSW_XSTART 0x80000
-
-#ifdef USE_MALLOC_WRAPPERS
-#  include "malloc_wrap.h"
-#endif
-
-
-#define MAX_SEQ_LEN_EXT 256
-
-/* SIMD width definitions based on architecture */
-#if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
-    /* ARM/Apple Silicon - 128-bit NEON vectors */
-    #ifndef SIMD_WIDTH8
-    #define SIMD_WIDTH8 16   /* 128-bit / 8-bit = 16 elements */
-    #endif
-    #ifndef SIMD_WIDTH16
-    #define SIMD_WIDTH16 8   /* 128-bit / 16-bit = 8 elements */
-    #endif
-#elif __AVX512BW__
-    #define SIMD_WIDTH8 64
-    #define SIMD_WIDTH16 32
-#elif __AVX2__
-    /* AVX2 - 256-bit vectors. Stub kernel for now (phase 1); the real
-     * vector kernel lands on the c6i iteration in phase 2. */
-    #define SIMD_WIDTH8 32
-    #define SIMD_WIDTH16 16
-#endif
-
-#define max(x, y) ((x)>(y)?(x):(y))
-#define min(x, y) ((x)>(y)?(y):(x))
-
-#define MAX_NUM_PAIRS 1000000
-#define MAX_NUM_PAIRS_ALLOC 20000
-
-#define DEFAULT_AMBIG -1
-
-typedef struct dnaSeqPair
-{
-	int32_t idr, idq, id;
-	int32_t len1, len2;
-	int32_t h0;
-	int seqid, regid;
-	int score; // best score
-	int te, qe; // target end and query end
-	int score2, te2; // second best score and ending position on the target
-	int tb, qb; // target start and query start
-}SeqPair;
-
-typedef struct {
-	int qlen, slen;
-	uint8_t shift, mdiff, max, size;
-	__m128i *qp, *H0, *H1, *E, *Hmax;
-} kswq_t;
-
-typedef struct {
-	int score; // best score
-	int te, qe; // target end and query end
-	int score2, te2; // second best score and ending position on the target
-	int tb, qb; // target start and query start
-} kswr_t;
-
-
-const kswr_t g_defr = { 0, -1, -1, -1, -1, -1, -1 };
-
-#define __max_16(ret, xx) do { \
-		(xx) = _mm_max_epu8((xx), _mm_srli_si128((xx), 8)); \
-		(xx) = _mm_max_epu8((xx), _mm_srli_si128((xx), 4)); \
-		(xx) = _mm_max_epu8((xx), _mm_srli_si128((xx), 2)); \
-		(xx) = _mm_max_epu8((xx), _mm_srli_si128((xx), 1)); \
-    	(ret) = _mm_extract_epi16((xx), 0) & 0x00ff; \
-	} while (0)
-
-#define DP  6
-#define DP1 7
-#define DP2 8
-#define DP3 9
-
-#endif
 
 /* Function alignment of the templated kswv kernel bodies (the *_impl
  * instantiations). Each instantiation is its own COMDAT section at the default
@@ -435,16 +344,6 @@ public:
 					 uint16_t numThreads,
 					 int phase) override;
 
-	void kswvScalarWrapper(SeqPair *seqPairArray,
-                           uint8_t *seqBufRef,
-                           uint8_t *seqBufQer,
-                           kswr_t* aln,
-                           int numPairs,
-                           int nthreads,
-                           bool sw, int tid);
-
-	kswq_t* ksw_qinit(int size, int qlen, uint8_t *query, int m, const int8_t *mat);
-	
 private:
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
 	/* ARM/NEON implementations (native NEON for hot paths) */
@@ -691,16 +590,6 @@ private:
                    int32_t numPairs,
                    int phase);
 #endif
-	
-	kswr_t kswvScalar_u8(kswq_t *q, int tlen, const uint8_t *target,
-						int _o_del, int _e_del, int _o_ins, int _e_ins,
-						int xtra);  // the first gap costs -(_o+_e)
-	
-	kswr_t kswvScalar_i16(kswq_t *q, int tlen, const uint8_t *target,
-						  int _o_del, int _e_del, int _o_ins, int _e_ins,
-						  int xtra); // the first gap costs -(_o+_e)
-	
-	void bwa_fill_scmat(int8_t mat[25]);
 
 	/* --meth-context cpg detection on a 7-code matrix; see kswv.cpp. */
 	void init_meth_cpg(const int8_t *mat7);
@@ -782,10 +671,6 @@ private:
 	int32_t maxRefLen, maxQerLen;
 	
 	int g_qmax;
-	int64_t sort1Ticks;
-	int64_t setupTicks;
-	int64_t swTicks;
-	int64_t sort2Ticks;
 
 	/* --meth-context cpg (the mat-aware ctor's meth_cpg): the targets are
 	 * CpG-labelled, and the single freed cell (fr_ref x fr_read, fr_ref the
