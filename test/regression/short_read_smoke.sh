@@ -80,7 +80,7 @@ printf 'chr22\t14000000\t20000000\n' > "$bed"
 # 5-10% error rate keeps SMEMs short and numerous; --max-n-frac is
 # loosened because the dense region is N-rich; --single-end emits R1
 # only.
-pixi run --frozen --manifest-path "$PIXI_MANIFEST" -- \
+pixi run --locked --manifest-path "$PIXI_MANIFEST" -- \
     holodeck simulate \
     -r "$CHR22_FA" \
     -b "$bed" \
