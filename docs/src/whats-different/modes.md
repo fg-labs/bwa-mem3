@@ -100,15 +100,25 @@ with the default. It is worth understanding along **two separate axes**:
 
 - **Accuracy (does it map reads correctly?) — neutral.** Against simulated golden truth,
   `--fast` places reads correctly at the same rate as the default: the placement-correct rate
-  moves by **≤0.02 pp** across the WGS and methylation sims, with no change in the unmapped rate.
+  moves by **≤0.02 pp** across the WGS and methylation sims, with no change in the unmapped rate
+  (release-validation matrix, measured with the earlier K-mer-band `--fast`; see below).
   On the bisulfite sims both placement and per-CpG methylation correlation are unchanged from the
   default (a free ~1.5–2× speedup). It does not map fewer reads, or map them to worse places on
   average.
 - **Record concordance (does it produce the same records as the default?) — no.** `--fast`
   re-places a real fraction of records — roughly **3% of positions on WGS, up to ~6% on a
-  high-depth amplicon panel** — and moves `MAPQ`, `XS`, and secondary alignments on more.
+  high-depth amplicon panel** (same matrix and preset) — and moves `MAPQ`, `XS`, and secondary
+  alignments on more.
 
-All the `--fast` figures on this page come from one auditable scope: the
+`--fast` keeps the default's mate-rescue method, exact rescue pruning; of its levers only `-m 10`
+changes the rescue procedure itself, by capping the rescue rounds (its batch cap can still move
+rescue windows, through the per-batch insert-size estimate). Earlier releases also banded rescue to
+a K-mer anchor (`--rescue-kmer=6`), and the matrix figures on this page were measured with that band.
+`--fast` still does under `--meth-context cpg`, where rescue can neither prune nor use the `--meth`
+band and the full-window SW costs Graviton4 (NEON) ~10 % CPU; see
+[`--fast`](../cli/mem.md#--fast--speed-preset-opt-in-not-byte-identical) for the measurements.
+
+The matrix `--fast` figures on this page come from one auditable scope: the
 [benchmark](../performance/benchmarks.md) release-validation matrix — five real
 cells (`wgs-5M` for WGS, `panel-twist-5M` for the high-depth amplicon panel, and `wes-5M` at
 5 M reads each, plus `hic-1M` and `sbx-1M` at 1 M reads), run across every SIMD tier bwa-mem3
@@ -116,7 +126,10 @@ ships (AVX2 `c6a`, AVX-512 `c7a`/`c7i`,
 NEON `c7g`/`c8g`; methylation on `m7i`), each a `.4xlarge` (16-vCPU) host at `-t 16` with the
 per-batch size pinned to `-K 160000000` (160 M bases, the historical `chunk_size × 16` default)
 on both bwa-mem3 and the bwa-mem2 baseline, on hg38, with placement accuracy graded against
-simulated golden truth. That page carries the per-cell, per-architecture breakdown.
+simulated golden truth. That page carries the per-cell, per-architecture breakdown. Outside that
+scope, dropping the K-mer band ([#1029](https://github.com/fg-labs/bwa-mem3/issues/1029)) moved
+`--fast` records toward the default's, identically on every tier measured; the hosts, workloads
+and figures are in [`mem` → `--fast`](../cli/mem.md#--fast--speed-preset-opt-in-not-byte-identical).
 
 Those two facts are reconciled by *which* reads move: **`--fast` reshuffles the low-confidence
 tail and almost nothing else.** Binning the reads it re-places by the confidence (`MAPQ`) of the

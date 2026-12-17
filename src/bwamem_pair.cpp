@@ -64,8 +64,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * to that diagonal +/- rescue_band, falling back to the full window when no
  * anchor gathers enough votes. Opt-in and NOT byte-identical: the narrowed
  * window yields a different suboptimal score (csub -> MAPQ), so it is off by
- * default and enabled by --fast. The kswv kernel is unchanged -- narrowing just
- * hands it a shorter reference window. (Exact rescue pruning, below, also
+ * default and part of --fast only under --meth-context cpg. The kswv kernel is
+ * unchanged -- narrowing just hands it a shorter reference window. (Exact rescue pruning, below, also
  * narrows windows and is on by default where it runs, but only to a hull proven
  * to reproduce every consumed field, so it is byte-identical.) */
 #include <vector>
@@ -820,7 +820,7 @@ static bool rescue_band_meth_on(const mem_opt_t *opt, bool run_prunes, bool pass
      * without the freed-cell kernels, the scalar ksw_align2. */
     if (meth_cpg_on(opt)) return false;
     /* Pruning applies only without --rescue-kmer (rescue_prune_applies), so a --rescue-kmer run
-     * (--fast sets it) prunes nothing and bands as an unpruned run does. */
+     * prunes nothing and bands as an unpruned run does. */
     const bool prunes = run_prunes && !opt->rescue_kmer;
     if (mode == 3) return pass1 || !prunes || rescue_meth_rel(opt);
     return mode >= 2 || !prunes || rescue_meth_rel(opt);

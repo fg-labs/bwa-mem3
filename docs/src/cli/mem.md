@@ -1156,7 +1156,9 @@ into, so larger values are rejected rather than silently treated as `K=16`. Bare
 diagonal vote's hash chains grow as `read_length / alphabet^K`); larger K lowers the
 fraction of rescues that find an anchor. K=6 is the measured wall-time peak (~−22% on the
 rescue-heavy WGS tail). `--rescue-band` takes `1…1000000` bp; the default 50 bp band means
-the narrowed window is the read length plus 100 bp, against the ~kilobase full window.
+the narrowed window is the read length plus 100 bp, against the ~kilobase full window. It sizes
+only the `--rescue-kmer` band, so an explicit `--rescue-band` without `--rescue-kmer` (`--fast`
+included, outside `--meth-context cpg`) does nothing and says so in a warning.
 Under `--meth` the anchor scan collapses to three letters on each pair's bisulfite strand
 (C→T for OT, G→A for OB) so exact K-mers survive the conversion; the SW still scores the
 real bases with the methylation matrix.
@@ -1169,8 +1171,15 @@ The value must be attached with `=`: `--rescue-kmer` takes an *optional* argumen
 suboptimal alignment score, so a rescued read's `csub` — and therefore its MAPQ — can
 change; ~0.2% of records move. Truth-based ROC (holodeck simulated hg38 WGS, and
 bisulfite chr20) shows accuracy neutral-to-positive and confident (MAPQ ≥ 60) mismaps
-unchanged across `K = 1…16`. Enabled by [`--fast`](#--fast--speed-preset-opt-in-not-byte-identical);
-use `--rescue-kmer=0` to force it off even under `--fast`.
+unchanged across `K = 1…16`.
+
+**Not part of [`--fast`](#--fast--speed-preset-opt-in-not-byte-identical)**, except under
+`--meth-context cpg` (see `--fast` below). The wall-time
+figures above were measured against unpruned rescue. Any non-zero K turns off
+[exact rescue pruning](../developer-guide/rescue-pruning.md) for the run, which the default and
+`--fast` both use wherever the tier and scoring admit it. Where pruning runs, `--rescue-kmer` is
+slower, not faster (see `--fast` below). An explicit `--rescue-kmer[=K]` still works on any run,
+`--fast` included.
 
 #### `--rescue-skip` — drop hopeless mate rescues (opt-in, not byte-identical)
 
@@ -1205,8 +1214,11 @@ short reads — skipping 14 % of scans at 150 bp, 42 % at 125 bp and 79 % at 75 
 as a speed/recall trade to evaluate on your own read length, not a free win.
 
 **Not part of [`--fast`](#--fast--speed-preset-opt-in-not-byte-identical)**, which is a
-characterized speed preset rather than a recall trade. Combining them explicitly
-(`--fast --rescue-skip`) is supported, and the `--fast` audit line then names it.
+characterized speed preset rather than a recall trade. `--fast` does not set `--rescue-kmer`
+either (outside `--meth-context cpg`, where it keeps `--rescue-kmer=6`), so `--fast --rescue-skip`
+is rejected like a plain `--rescue-skip`. Combining them
+explicitly (`--fast --rescue-kmer --rescue-skip`) is supported, and the `--fast` audit line
+then names both.
 
 #### `--max-rescue-window INT` — skip mate rescue over long windows (opt-in, not byte-identical)
 
@@ -1387,7 +1399,7 @@ byte-identical, since `--fast`'s other levers
 still change output. It is the explicit opt-out for `--adaptive-band` and matters mainly under
 `--fast`, which turns `--adaptive-band` on for you: passing `--no-adaptive-band`
 alongside `--fast` keeps that one lever off (exact extension) while retaining the rest
-of the preset — the same "opt back out" role `--rescue-kmer=0` plays.
+of the preset.
 
 The opt-out is order-independent and always wins: `--no-adaptive-band` beats an explicit
 `--adaptive-band` given in either order, and beats the `--adaptive-band` that `--fast`
@@ -1397,7 +1409,7 @@ output stays byte-identical, but the run forgoes the certified band's speedup �
 what `--no-band-cert` toggles on its own.
 The resolved state is recorded on the `--fast` audit line — `[M::main_mem] --fast: …
 --no-adaptive-band …` — so the run record shows exact extension was in force (the off
-state would otherwise be invisible, exactly as for `--rescue-kmer=0`).
+state would otherwise be invisible).
 
 #### `--keep-contained-ext` — opt out of the contained-seed extension skip
 
@@ -1563,11 +1575,16 @@ the alignment score and mapping quality for each secondary hit. Refused under
 
 #### `--fast` — speed preset (opt-in, not byte-identical)
 
-`--fast` is a one-flag shorthand for the characterized speed levers:
+`--fast` is a one-flag shorthand that sets these characterized speed levers:
 
 ```text
-bwa-mem3 mem --fast  ≡  -m 10 -y 0 --min-ext-len 30 --smem-dedup --max-extend-chains 20 --adaptive-band --extend-mate-concordant --rescue-kmer=6
+-m 10 -y 0 --min-ext-len 30 --smem-dedup --max-extend-chains 20 --adaptive-band --extend-mate-concordant --extend-tie-frac 0.95 --extend-tie-floor 1 --extend-csub
 ```
+
+The list is not an exact equivalent of `--fast`. Under `--meth`, `--fast` uses
+`--max-extend-chains 10` and adds `-s 2`; under `--meth-context cpg` it also sets
+`--rescue-kmer=6`; and it switches the alignment-region dedup sort, which has no flag of its
+own. Both are described below.
 
 The contained-seed extension skip is not part of the preset: it is the byte-identical
 default on every run (see
@@ -1591,12 +1608,32 @@ mate-concordant chain the cap would otherwise drop — and is included for both 
 `--fast` (see
 [Settings profiles → `--extend-mate-concordant`](../best-practices/settings-profiles.md#mate-concordant-chain-retention---extend-mate-concordant)).
 
-`--rescue-kmer=6` (see
-[`--rescue-kmer`](#--rescue-kmerk----rescue-band-int--banded-mate-rescue-opt-in-not-byte-identical))
-bands the mate-rescue Smith-Waterman to a 6-mer anchor diagonal. It is the largest single
-lever in `--fast` on paired WGS (mate rescue is the biggest kernel there) and is validated
-accuracy-neutral by truth-based ROC in both non-meth and `--meth` modes. Pass `--rescue-kmer=0`
-to opt back out while keeping the rest of `--fast`.
+`--fast` keeps the default's mate-rescue method, exact rescue pruning, which gives the same rescue
+results as the full-window SW (it still caps the rescue rounds with `-m 10`). Earlier releases also set `--rescue-kmer=6` here. That was a
+speedup against unpruned rescue, but a non-zero K turns pruning off, and against pruning the
+K-mer band is slower and changes output. Dropping it
+([#1029](https://github.com/fg-labs/bwa-mem3/issues/1029)) made `--fast` faster on every measured
+tier and moved its output toward the default's. On hg38 5 M-pair slices (WGS: HG00096, 2×150 bp;
+WES: HG00100, 2×76 bp; EM-seq: an EM-seq library under `--meth`), `-t 16`, clang 19, 5
+interleaved reps (3 for EM-seq), alignment CPU fell 2–6 % on WGS, 7–11 % on WES and 0.5–8 % on
+EM-seq on AMD Zen 3 (AVX2), AMD Zen 4, Intel Sapphire Rapids and AMD Zen 5 (AVX-512BW) and AWS
+Graviton4 (NEON), with peak RSS within 1.3 %. Not all of that is pruning: on Zen 5 at the
+AVX-512BW tier x86 `--meth` pruning is off by default, so its EM-seq gain (8.3 %) comes from
+dropping the band alone (rescue there runs the banded pass 1 and full-window kswv instead). A
+net 96 more WGS reads and 467 more WES reads map, and 4,062 more WGS pairs and 2,492 more WES
+pairs are proper, with 0.2 % of WGS primary records changed; the output is the same on every
+tier.
+Pass [`--rescue-kmer`](#--rescue-kmerk----rescue-band-int--banded-mate-rescue-opt-in-not-byte-identical)
+explicitly to get the K-mer band back.
+
+The exception is `--meth-context cpg`, where `--fast` keeps `--rescue-kmer=6` and its output is
+unchanged from earlier releases. cpg is the one setup where rescue gets neither exact pruning nor
+the `--meth` pass-1 band, so without the K-mer band every rescue runs the full-window SW. The
+anchor scan it saves costs about the same on every tier, but the full-window kernel is ~2.4× more
+expensive per cell on NEON (16 8-bit lanes) than at AVX-512BW (64 lanes). On TAPS-like reads from
+the WGS slice (`--meth=taps --meth-context cpg`), dropping the band cost Graviton4 10.3 % CPU
+(9.5 % wall) and gained Zen 4 0.4–0.9 %, so `--fast` keeps it there, the same on every tier. An
+explicit `--rescue-kmer=0` still turns it off.
 
 `--fast` also flips one lever that has **no flag of its own**: the sort that orders alignment
 regions by reference end position before the order-sensitive dedup/patch pass. The default
@@ -1632,7 +1669,9 @@ cannot be opted back out of once
 byte-identical to the default; the accuracy cost of each lever is characterized in
 [Settings profiles](../best-practices/settings-profiles.md) and is confined to
 the already-low-confidence tail. `bwa-mem3 mem` prints the resolved preset to
-stderr (`[M::main_mem] --fast: ...`) so runs are self-documenting.
+stderr (`[M::main_mem] --fast: ...`) so runs are self-documenting. The line also
+records the resolved rescue state: `--rescue-kmer=0` (`=6` under `--meth-context cpg`) unless
+you set an explicit K, and `--rescue-skip` when given.
 
 ### Methylation (`--meth`)
 

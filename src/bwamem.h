@@ -72,9 +72,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define MEM_RESCUE_BAND_MAX 1000000
 /* Largest --max-rescue-window (mem_opt_t.max_rescue_window is an int). */
 #define MEM_MAX_RESCUE_WINDOW_MAX 2147483647
-/* K used by both bare `--rescue-kmer` and the --fast preset (the measured
- * wall-time optimum); named so the two parse sites and the help text cannot
- * drift apart. The band default is named for the same reason: mem_opt_init sets
+/* K used by bare `--rescue-kmer` and by --fast under --meth-context cpg (the
+ * measured wall-time optimum against unpruned rescue); named so those sites and
+ * the help text cannot drift apart. The band default is named for the same reason: mem_opt_init sets
  * it and matesw_kmer_narrow repeats it as a defensive fallback for a caller that
  * sets the field directly, and those two must not drift. */
 #define MEM_RESCUE_KMER_DEFAULT 6

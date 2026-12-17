@@ -2591,10 +2591,12 @@ jobs:
 
       - name: --rescue-kmer/--rescue-band reject malformed values
         # Both were parsed with atoi(), which maps unparseable text to 0. For
-        # --rescue-kmer 0 means "off" and counts as explicitly set, so a typo
-        # would silently disable the largest lever in --fast; for --rescue-band
-        # the kernel's `band > 0 ? band : 50` guard turned a bad value back into
-        # the default. Neither is visible in the output.
+        # --rescue-kmer 0 means "off", so a typo would silently disable the
+        # option it was meant to set; for --rescue-band the kernel's
+        # `band > 0 ? band : 50` guard turned a bad value back into the default.
+        # Neither is visible in the output. An explicit --rescue-band without
+        # --rescue-kmer warns (naming --fast only when --fast left K unset), and
+        # no run without --rescue-band warns.
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
@@ -2618,8 +2620,9 @@ jobs:
         # --rescue-skip keys on the --rescue-kmer anchor scan, so with the scan
         # off it would be silently inert -- a flag that changes which reads get
         # rescued going quietly nowhere. It must hard-error instead, in either
-        # flag order, while still accepting `--fast --rescue-kmer=0` (a
-        # supported opt-out) and `--fast --rescue-skip` (opt-in, audit-named).
+        # flag order (`--fast --rescue-skip` included, since --fast sets no
+        # --rescue-kmer outside --meth-context cpg), while accepting `--fast --rescue-kmer=0` and
+        # `--fast --rescue-kmer --rescue-skip` (opt-in, audit-named).
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
@@ -3639,6 +3642,17 @@ jobs:
         # bounds, with the instrumented binary, so main_mem's parse and reject paths
         # land in fastmap.cpp's .gcda file.
         run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/arg_range_validation.sh
+
+      - name: Run the --rescue-kmer/--rescue-band/--rescue-skip option checks with coverage
+        # main_mem's --rescue-skip rejection and its --rescue-band warning
+        # (src/fastmap.cpp) run only inside `bwa-mem3 mem`. The build-and-test rows
+        # run these scripts too; here the instrumented binary records their lines.
+        run: |
+          for t in rescue_kmer_options rescue_skip_options; do
+            BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+            FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+            bash "test/regression/$t.sh"
+          done
 
       - name: Collect coverage into Cobertura XML
         # gcovr walks the tree, runs gcov on each .gcda, and emits a

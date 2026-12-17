@@ -3,7 +3,8 @@
 #
 # Asserts that `bwa-mem3 mem --fast` resolves the characterized speed levers
 # (-m 10 -y 0 --min-ext-len 30 --smem-dedup
-# --max-extend-chains 20 --extend-mate-concordant --rescue-kmer=6, plus -s 2 and a
+# --max-extend-chains 20 --extend-mate-concordant, with --rescue-kmer off except under
+# --meth-context cpg (K=6), plus -s 2 and a
 # lower --max-extend-chains 10 under --meth), that explicit user flags override the
 # preset, and that the default path is untouched when --fast is absent.
 # The contained-seed extension skip is the byte-identical DEFAULT, not a --fast
@@ -80,7 +81,7 @@ line="$(fast_line --fast)"
     "$line" == *"--extend-tie-frac 0.95"* &&
     "$line" == *"--extend-tie-floor 1"* &&
     "$line" == *"--extend-csub"* &&
-    "$line" == *"--rescue-kmer=6"* &&
+    "$line" == *"--rescue-kmer=0"* &&
     "$line" == *"alnreg-sort=fast"* ]] \
     || {
         echo "FAIL: --fast bundle wrong: '$line'" >&2
@@ -98,7 +99,7 @@ line="$(fast_line --fast)"
         echo "FAIL: --skip-contained-ext is the default, not a --fast lever; must not be on the audit line: '$line'" >&2
         exit 1
     }
-echo "OK:   --fast bundle resolves -m 10 -y 0 --min-ext-len 30 --smem-dedup --max-extend-chains 20 --adaptive-band --extend-mate-concordant --extend-tie-frac 0.95 --extend-tie-floor 1 --extend-csub --rescue-kmer=6 alnreg-sort=fast (no -s, no --skip-contained-ext)"
+echo "OK:   --fast bundle resolves -m 10 -y 0 --min-ext-len 30 --smem-dedup --max-extend-chains 20 --adaptive-band --extend-mate-concordant --extend-tie-frac 0.95 --extend-tie-floor 1 --extend-csub --rescue-kmer=0 alnreg-sort=fast (no -s, no --skip-contained-ext)"
 
 # 1b. The gate levers honor an explicit user value: --extend-tie-frac 0 disables the
 #     competitiveness gate even under --fast (opt0 wins), and the audit line reflects it.
@@ -158,27 +159,35 @@ line="$(fast_line --fast --max-extend-chains 8)"
     }
 echo "OK:   explicit -m/-y/--min-ext-len/--max-extend-chains override only their field; rest of preset (--adaptive-band, --extend-mate-concordant, alnreg-sort=fast, ...) survives"
 
-# --rescue-kmer is overridable both ways under --fast. The `=0` case is the one
-# that matters: 0 means "off", so a parser that treated an explicitly-set 0 as
-# "unset" would silently re-enable the preset's K=6 -- and since --rescue-kmer
-# changes MAPQ on rescued reads, that is an invisible output change. The value
-# must be attached with `=`: the option takes an OPTIONAL argument, so a
-# space-separated `--rescue-kmer 0` would leave 0 as a positional instead.
+# --rescue-kmer is not part of --fast (outside --meth-context cpg, checked in the
+# meth section below): --fast keeps exact rescue pruning, which a non-zero K
+# turns off. An explicit K opts back in under --fast and must survive
+# the preset (bare = K 6, =11 = K 11), and an explicit =0 must stay 0. The audit
+# line reports the resolved K either way, since --rescue-kmer changes MAPQ on
+# rescued reads. The value must be attached with `=`: the option takes an
+# OPTIONAL argument, so a space-separated `--rescue-kmer 0` would leave 0 as a
+# positional instead.
 line="$(fast_line --fast --rescue-kmer=0)"
 [[ "$line" == *"-m 10"* && "$line" == *"--smem-dedup"* &&
     "$line" == *"--rescue-kmer=0"* &&
     "$line" == *"alnreg-sort=fast"* ]] \
     || {
-        echo "FAIL: explicit --rescue-kmer=0 should opt out of just that lever: '$line'" >&2
+        echo "FAIL: explicit --rescue-kmer=0 should leave the rest of --fast alone: '$line'" >&2
+        exit 1
+    }
+line="$(fast_line --fast --rescue-kmer)"
+[[ "$line" == *"--rescue-kmer=6"* && "$line" == *"--max-extend-chains 20"* ]] \
+    || {
+        echo "FAIL: bare --rescue-kmer should opt --fast back in at K=6: '$line'" >&2
         exit 1
     }
 line="$(fast_line --fast --rescue-kmer=11)"
 [[ "$line" == *"--rescue-kmer=11"* && "$line" == *"--max-extend-chains 20"* ]] \
     || {
-        echo "FAIL: explicit --rescue-kmer=11 should override the preset K: '$line'" >&2
+        echo "FAIL: explicit --rescue-kmer=11 should survive the preset: '$line'" >&2
         exit 1
     }
-echo "OK:   explicit --rescue-kmer=0/=11 overrides the preset K without disturbing the rest"
+echo "OK:   --fast leaves --rescue-kmer off; explicit --rescue-kmer / =11 / =0 resolve as given without disturbing the rest"
 
 # 3. Default contract: no --fast => no audit line at all.
 "$bin" mem "$ref" "$reads" > /dev/null 2> "$err" || {
@@ -226,7 +235,9 @@ line="$(fast_line --fast --keep-contained-ext)"
 echo "OK:   --keep-contained-ext parses silently; --skip-contained-ext parses with a deprecation notice; both coexist with --fast"
 
 # 4. Meth path: --fast --meth additionally sets -s 2. Build a meth index on a
-#    copy of phiX; if meth indexing is unavailable in this build, SKIP.
+#    copy of phiX. Every build supports `index --meth`, so a failure there is a
+#    FAIL, not a SKIP: skipping would leave the meth and cpg checks unrun while
+#    the script still reports PASS.
 cp "$ref" "$mdir/ref.fa"
 if "$bin" index --meth "$mdir/ref.fa" > /dev/null 2>&1; then
     "$bin" mem --meth --fast -t 1 "$mdir/ref.fa" "$reads" > /dev/null 2> "$err" \
@@ -265,11 +276,13 @@ if "$bin" index --meth "$mdir/ref.fa" > /dev/null 2>&1; then
             echo "FAIL: --fast --meth must fold in --extend-tie-frac 0.95/--extend-tie-floor 1/--extend-csub: '$line'" >&2
             exit 1
         }
-    # --rescue-kmer applies under --meth as well (the anchor scan collapses to the
-    # pair's bisulfite alphabet there), so the meth audit line must report it too.
-    [[ "$line" == *"--rescue-kmer=6"* ]] \
+    # --rescue-kmer is off under --fast --meth too (rescue keeps the default's
+    # pruning where the tier gate allows it; --meth-context cpg, below, is the
+    # exception), and the meth audit line reports the resolved K like the
+    # non-meth one.
+    [[ "$line" == *"--rescue-kmer=0"* ]] \
         || {
-            echo "FAIL: --fast --meth must enable --rescue-kmer=6: '$line'" >&2
+            echo "FAIL: --fast --meth must leave --rescue-kmer off (=0): '$line'" >&2
             exit 1
         }
     # The dedup-sort lever is not meth-gated; it must be reported under --meth too.
@@ -293,8 +306,61 @@ if "$bin" index --meth "$mdir/ref.fa" > /dev/null 2>&1; then
             exit 1
         }
     echo "OK:   explicit -s 7 overrides --fast --meth's -s 2"
+    # --meth-context cpg is the one --fast setup that keeps --rescue-kmer=6 (#1029):
+    # there rescue gets neither exact pruning nor the --meth pass-1 band, and the
+    # full-window rescue that replaces the K-mer band costs ~10% CPU on NEON.
+    # Pin it both ways: cpg sets K=6, plain --meth=taps does not, and an explicit
+    # --rescue-kmer still wins under cpg (=0 off, =11 kept). Rows: options, then the
+    # K the audit line must report.
+    while read -r k opts; do
+        # shellcheck disable=SC2086 # split the option words on purpose
+        "$bin" mem $opts -t 1 "$mdir/ref.fa" "$reads" > /dev/null 2> "$err" \
+            || {
+                echo "FAIL: mem $opts nonzero" >&2
+                cat "$err" >&2
+                exit 1
+            }
+        line="$(grep -E '^\[M::main_mem\] --fast:' "$err" || true)"
+        [[ "$line" == *"--rescue-kmer=$k "* ]] \
+            || {
+                echo "FAIL: '$opts' must resolve --rescue-kmer=$k: '$line'" >&2
+                exit 1
+            }
+    done << 'ROWS'
+6 --fast --meth=taps --meth-context cpg
+0 --fast --meth=taps
+0 --fast --meth=taps --meth-context cpg --rescue-kmer=0
+11 --fast --meth=taps --meth-context cpg --rescue-kmer=11
+ROWS
+    # And --rescue-skip, which needs the anchor scan, is accepted under cpg without
+    # an explicit --rescue-kmer, as it was before #1029.
+    "$bin" mem --fast --meth=taps --meth-context cpg --rescue-skip -t 1 "$mdir/ref.fa" "$reads" > /dev/null 2> "$err" \
+        || {
+            echo "FAIL: --fast --meth=taps --meth-context cpg --rescue-skip was rejected; cpg keeps K=6" >&2
+            cat "$err" >&2
+            exit 1
+        }
+    line="$(grep -E '^\[M::main_mem\] --fast:' "$err" || true)"
+    [[ "$line" == *"--rescue-kmer=6 --rescue-skip"* ]] \
+        || {
+            echo "FAIL: --fast --meth=taps --meth-context cpg --rescue-skip must report --rescue-kmer=6 --rescue-skip: '$line'" >&2
+            exit 1
+        }
+    # --rescue-band sizes the K=6 band cpg keeps, so it must not warn there.
+    "$bin" mem --fast --meth=taps --meth-context cpg --rescue-band=20 -t 1 "$mdir/ref.fa" "$reads" > /dev/null 2> "$err" \
+        || {
+            echo "FAIL: --fast --meth=taps --meth-context cpg --rescue-band=20 nonzero" >&2
+            cat "$err" >&2
+            exit 1
+        }
+    if grep -qF -- '--rescue-band has no effect' "$err"; then
+        echo "FAIL: --rescue-band warned under --fast --meth-context cpg, which keeps --rescue-kmer=6" >&2
+        exit 1
+    fi
+    echo "OK:   --fast keeps --rescue-kmer=6 under --meth-context cpg only (plain --meth=taps =0); explicit --rescue-kmer=0/=11 win; cpg accepts --rescue-skip"
 else
-    echo "SKIP: index --meth unavailable; meth -s 2 case not checked" >&2
+    echo "FAIL: bwa-mem3 index --meth on phix.fa failed; the --fast --meth and cpg checks cannot run" >&2
+    exit 1
 fi
 
 echo "PASS: fast_preset_test"
