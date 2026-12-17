@@ -2041,9 +2041,17 @@ pgo-generate:
 	@echo "PGO instrumented binary built: $(PGO_INSTR_EXE) (arch=$(PGO_ARCH), profile dir=$(PGO_PROFILE_DIR))"
 	@echo "Run training workload with $(PGO_INSTR_EXE), then: make pgo-use PGO_ARCH=$(PGO_ARCH) PGO_PROFILE_DIR=$(PGO_PROFILE_DIR)"
 
+# clang reads -fprofile-use=<dir> only as <dir>/default.profdata, which
+# `llvm-profdata merge` makes from the training run's .profraw files, and has no
+# -fprofile-correction (GCC's). Both are probed only when pgo-use runs; the
+# llvm-profdata installed beside $(CXX) reads the raw profiles it writes.
+PGO_CLANG = $(findstring clang,$(shell $(CXX) --version 2>/dev/null | head -1))
+LLVM_PROFDATA ?= $(shell $(CXX) -print-prog-name=llvm-profdata)
+
 pgo-use:
 	rm -f src/*.o $(BWA_LIB)
-	$(MAKE) arch=$(PGO_ARCH) EXE=$(PGO_FINAL_EXE) EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) -fprofile-use=$(PGO_PROFILE_DIR) -fprofile-correction" CXX="$(CXX)" all
+	$(if $(PGO_CLANG),$(LLVM_PROFDATA) merge -o $(PGO_PROFILE_DIR)/default.profdata $(PGO_PROFILE_DIR)/*.profraw)
+	$(MAKE) arch=$(PGO_ARCH) EXE=$(PGO_FINAL_EXE) EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) -fprofile-use=$(PGO_PROFILE_DIR)$(if $(PGO_CLANG),, -fprofile-correction)" CXX="$(CXX)" all
 	@echo "PGO optimized binary built: $(PGO_FINAL_EXE) (arch=$(PGO_ARCH))"
 
 pgo-clean:
