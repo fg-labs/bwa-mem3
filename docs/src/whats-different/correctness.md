@@ -1017,7 +1017,15 @@ as before, lane for lane, so output is byte-identical by construction, as long a
 is below 256 on the 8-bit kernel, 65536 on the 16-bit one. Larger gap costs wrap in the lane;
 positive-open output can change there too, and this fix does not correct that pre-existing
 wrapping. Upstream bwa and bwa-mem2 have the same kernels and keep the early stop, and the
-fix applies under both `--compat` targets. The callers that can change:
+fix applies under both `--compat` targets. bwa runs every mate rescue through these kernels, and
+so do bwa-mem2 v2.2.1's builds below AVX-512BW (its AVX-512BW build rescues on batched kswv
+kernels), so at `-O x,0` bwa-mem3's mate rescue can differ from them, `--compat` included, where a
+mate's best rescue alignment has an insertion that continues at least two query bases past a
+stripe boundary (the old stop still scored the first base past it). That was already true of
+its kswv rescue before this fix. It is an upstream bug, kept as a documented divergence rather
+than reproduced ([#987](https://github.com/fg-labs/bwa-mem3/pull/987); see
+[Equivalence → Where `--compat` output differs from its target](equivalence.md#compat-exceptions)).
+The callers that can change with this fix:
 
 - `--meth` scalar mate rescue (the default on the x86 tiers without freed-cell kswv kernels, and
   `BWAMEM3_METH_BATCHED_RESCUE=0` elsewhere), which now matches the batched kswv rescue at
@@ -1035,7 +1043,8 @@ fix applies under both `--compat` targets. The callers that can change:
   that was every such window at `-O x,0`).
 
 Every other non-`--meth` mate rescue runs on kswv, so default paired-end and single-end output of
-short reads at ordinary insert sizes is unchanged at `-O x,0` as well (byte-identical on 1M HG00096 WGS pairs against hg38, PE and SE,
+short reads at ordinary insert sizes is unchanged by this fix at `-O x,0` as well (paired-end
+mate rescue already differed from upstream there, see above; byte-identical to the previous build on 1M HG00096 WGS pairs against hg38, PE and SE,
 Apple silicon, NEON, clang 21). Lazy rescue
 `score2`, kept off at `-O x,0` while this defect stood (#868), runs there again since [#887](https://github.com/fg-labs/bwa-mem3/pull/887). Pinned
 by `test/unit/test_ksw_open0_lazy_f.cpp`, which checks `ksw_align2`'s 8-bit kernel against kswv
@@ -1364,7 +1373,7 @@ shipped, because parity with that release is its contract (see
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
 | `--meth` seed prune lost the primary-assembly hit of a read from an ALT copy | [#1023](https://github.com/fg-labs/bwa-mem3/pull/1023) | — | fork-only (reported in [#908](https://github.com/fg-labs/bwa-mem3/issues/908), first addressed in [#962](https://github.com/fg-labs/bwa-mem3/pull/962); `--meth` with a seed prune on an index with a `.alt` only: a read left with a live ALT hit is realigned without the prune, with its mate, and with `-I` pinned each template then equals the pruned alignment or `--meth-seed-prune=off`'s; without `-I`, other pairs in a batch with a realigned template can change through the insert-size estimate, and where an automatic `--extend-mate-concordant` window caps chains (as under `--fast`) so can the next batch's records; `BWAMEM3_METH_PRUNE_ALT_REALIGN=off` restores the bare prune; without a `.alt`, byte-identical by construction) |
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
-| Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
+| Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too; at `-O x,0` mate rescue on every path, kswv included, differs from bwa and from bwa-mem2 below AVX-512BW, under `--compat` too: [#987](https://github.com/fg-labs/bwa-mem3/pull/987)) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
 | An empty read was written with an empty SEQ column | [#1008](https://github.com/fg-labs/bwa-mem3/pull/1008) | — | fork-only, also under `--compat` (zero-length reads only: SEQ is now `*`, as `--bam` already wrote, where bwa and bwa-mem2 write an empty column that htsjdk rejects; every read with bases byte-identical) |
 | A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header | [#1011](https://github.com/fg-labs/bwa-mem3/pull/1011) | — | fork-only, not under `--compat` (which ignores the sidecar); only a sidecar with a line that does not start with `@`, or that starts with a UTF-8 byte-order mark, changes; an all-`@` sidecar, and every run without one, byte-identical |

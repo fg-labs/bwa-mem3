@@ -25,7 +25,12 @@ the output-only `--md none` (both targets always write `MD`), but they
 can be forced with **`--compat-allow-divergent`**, which keeps the target's output *conventions*
 with a lever engaged (byte-identity is then no longer guaranteed). Shared knobs the upstream also has
 (scoring, seeding widths, `-T`, …) are **not** guarded — changing one moves both sides to the same
-operating point.
+operating point. There are exceptions. One at ordinary gap costs is an insertion gap open of 0
+(`-O x,0` or `-O 0`): bwa's mate rescue (and bwa-mem2's below AVX-512BW) under-scores some
+insertions there and bwa-mem3's does not, so output differs. Gap costs large enough to wrap the
+alignment kernels' lanes can differ too, as can mate rescue at an effective `-B 128`, where bwa's
+8-bit rescue stops early (see
+[Equivalence → Where `--compat` output differs from its target](equivalence.md#compat-exceptions)).
 
 ## 1. Plain (default) — a drop-in that fixes real bugs
 
@@ -59,6 +64,10 @@ release on the **alignment records**: `--compat=bwa-mem2` for bwa-mem2 v2.2.1, o
 for bwa 0.7.19. Use it to validate a bwa-mem3 rollout against an existing bwa/bwa-mem2 golden with a
 plain `diff` — excluding the `@PG` line, which still names `bwa-mem3` and is unmatchable by
 construction, and passing matching `-t` (or a pinned `-K`) on both sides so batch boundaries line up.
+The exceptions listed above still apply: at an insertion gap open of 0 (`-O x,0` or `-O 0`), at
+gap costs that wrap the kernel lanes, and for mate rescue at an effective `-B 128`, the records can
+differ from the target's (see
+[Equivalence → Where `--compat` output differs from its target](equivalence.md#compat-exceptions)).
 At a pinned `-K`, bwa-mem3's own records do not depend on `-t` (see
 [Equivalence → Batch size, `-t`, and why comparisons need `-K`](equivalence.md#batch-size--t-and-why-comparisons-need--k)).
 Correctness fixes marked "also under `--compat`" in the [changes catalog](correctness.md#changes-catalog)
@@ -142,7 +151,9 @@ depth-, CNV-, or repeat-aware analyses).
 
 - **Migrating an existing bwa/bwa-mem2 pipeline, or validating against one** → **plain**, and
   add `--compat=<your reference aligner>` if you want a byte-clean `diff` of the alignment records
-  (exclude `@PG`, and match `-t` or pin `-K` on both sides).
+  (exclude `@PG`, and match `-t` or pin `-K` on both sides). With an insertion gap open of 0
+  (`-O x,0`), wrapping gap costs or an effective `-B 128`, expect the differences listed under
+  [Where `--compat` output differs from its target](equivalence.md#compat-exceptions).
 - **A new pipeline** → **plain** (safe drop-in) or **`--fast`** (faster; most confident calls
   are preserved, but a small `MAPQ`-60 fraction can move, and the low-confidence tail is
   reshuffled).

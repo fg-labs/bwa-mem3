@@ -122,8 +122,10 @@ these differences — see [Equivalence with bwa-mem2](../whats-different/equival
 for the field-by-field comparison and a per-PR trail. For a byte-clean `diff`
 of the **alignment records** against a specific bwa/bwa-mem2 golden, run
 `--compat=<target>` and exclude the `@PG` line from both sides — it still names
-`bwa-mem3` and is unmatchable by construction; see
-[Alignment modes: plain, `--compat`, `--fast`](../whats-different/modes.md) for
+`bwa-mem3` and is unmatchable by construction. A few settings still differ
+under `--compat`, among them an insertion gap open of 0 (`-O x,0`); see
+[Where `--compat` output differs from its target](../whats-different/equivalence.md#compat-exceptions).
+See [Alignment modes: plain, `--compat`, `--fast`](../whats-different/modes.md) for
 which mode fits which situation.
 
 **Use `-K` on both sides when you validate.** The default batch size is
