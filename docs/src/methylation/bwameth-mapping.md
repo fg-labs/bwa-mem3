@@ -112,7 +112,7 @@ differ:
 | Methylation aux tags | `YS:Z`, `YC:Z`, `YD:Z` | `XR:Z`, `XG:Z`, `XM:Z` (Bismark) |
 | `@PG` | `ID:bwameth` | `ID:bwa-mem3-meth` |
 | Chimera QC threshold | Longest M < 44% of read | Same (44%), opt-in via `--chimera-qc` |
-| Chimera QC flags | `0x200`, clear `0x2`, MAPQ ≤ 1 | Same |
+| Chimera QC flags | `0x200`, clear `0x2`, MAPQ ≤ 1 | Same, and the capped MAPQ is also written into the mate's `MQ:i` and the `SA:Z` entries naming the record, which bwameth.py leaves uncapped |
 | SEQ field | Pre-conversion bases (RC-flipped when `is_rev`) | Same |
 | `NM` | Collapsed (conversions and real variants both hidden) | Conversions hidden; real variants hidden in `collapsed`, **counted in `genomic` and `neutral`**[^nmmd] |
 | `MD` | Collapsed (conversions and real variants both hidden) | Literal by default: lists every conversion and every real variant, in all modes. [`--md short`](../cli/mem.md#--md-str--which-md-tag-to-write) lists only `NM`'s mismatches (under `collapsed`, the same columns hidden as in bwameth.py, but `MD` names the real reference base); `--md none` drops it |
