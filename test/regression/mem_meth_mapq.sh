@@ -37,7 +37,8 @@
 # rescued mate is capped by its rescue window's second-best alignment (outside the best's zone;
 # under --rescue-kmer only by one inside the K-mer band, so a kept read and its converted twin get
 # the same MAPQ), and every MAPQ equals collapsed -B 4's; --meth-mapq-max-len caps only reads within it (0: every
-# length), at the boundary inclusive, and a whole pair when one end is; and the options' refusals.
+# length), at the boundary inclusive, and a whole pair when one end is; --chimera-qc's cap also
+# reaches the mate's MQ:i and the SA:Z entries; and the options' refusals.
 #
 # Env:
 #   BWA_MEM3  the binary (default: the repository's ./bwa-mem3)
@@ -227,6 +228,29 @@ BEGIN {
         fq(dir "/kx1.fq", t ? "qconv" : "qkept", conv(substr(qk, 111, 40), "C", "T", ""))
         fq(dir "/kx2.fq", t ? "qconv" : "qkept", m)
     }
+    # --chimera-qc on other records than the capped one: cp is a pair whose read 1 is 40 unique
+    # bases of ef's first flank followed by 80 converted bases found nowhere (33% of the read, so
+    # capped), and whose read 2 comes from the same flank; split is a read of 61 bases of ab's
+    # first flank followed by 89 of gh's, so its 61-base secondary (41%; --meth implies -M, so a
+    # split hit is 0x100, not 0x800) is capped and its 89-base primary (59%) is not. Generated
+    # last, in their own files.
+    fq(dir "/cp1.fq", "cp", conv(substr(ef, 101, 40), "C", "T", "") conv(dna(80), "C", "T", ""))
+    fq(dir "/cp2.fq", "cp", mate(ef, 300, 60))
+    fq(dir "/split.fq", "split", conv(substr(ab, 51, 61), "C", "T", "") conv(substr(gh, 51, 89), "C", "T", ""))
+    # the mate's read length behind MQ:i, taken from its CIGAR: cd's read 1 is 67 + 30 bases of
+    # ef's first flank around a 10-base deletion, then 53 found nowhere (a longest run of 67 of
+    # 150, 45%, so not capped; counting the deletion would make it 42%), and ci's read 1 is 64
+    # bases, 10 inserted ones, 30 more and 46 found nowhere (64 of 150, 43%, capped; leaving the
+    # insertion out would make it 46%). c0's read 1 is 60 fully converted bases of L1, which L2
+    # repeats (MAPQ 0), then 90 found nowhere, so it is capped from 0 and must stay 0; its read 2
+    # comes from gh, so the pair cannot settle it. s0 is split's shape with that MAPQ-0 part.
+    fq(dir "/cx1.fq", "cd", conv(substr(ef, 101, 67), "C", "T", "") conv(substr(ef, 178, 30), "C", "T", "") conv(dna(53), "C", "T", ""))
+    fq(dir "/cx2.fq", "cd", mate(ef, 320, 60))
+    fq(dir "/cx1.fq", "ci", conv(substr(ef, 101, 64), "C", "T", "") conv(dna(10), "C", "T", "") conv(substr(ef, 165, 30), "C", "T", "") conv(dna(46), "C", "T", ""))
+    fq(dir "/cx2.fq", "ci", mate(ef, 320, 60))
+    fq(dir "/cx1.fq", "c0", conv(substr(l1, 1, 60), "C", "T", "") conv(dna(90), "C", "T", ""))
+    fq(dir "/cx2.fq", "c0", mate(gh, 200, 60))
+    fq(dir "/split.fq", "s0", conv(substr(l1, 1, 60), "C", "T", "") conv(substr(gh, 51, 90), "C", "T", ""))
 }
 EOF
 awk -v dir="$tmp" -f "$tmp/gen.awk" < /dev/null
@@ -553,6 +577,44 @@ run chim.blind --meth --chimera-qc --meth-mapq-max-len 0 "$tmp/ref.fa" "$tmp/chi
 expect chimera-qc-scoring "$tmp/chim.scoring.sum" "chim 512 ef 401 1 -"
 expect chimera-qc-blind "$tmp/chim.blind.sum" "chim 512 ef 401 1 -"
 yq_is_scoring "$tmp/chim.blind.sum" "$tmp/chim.scoring.sum" chimera-qc
+# and the records that repeat a capped MAPQ repeat the cap: read 2's MQ:i is read 1's MAPQ, and the
+# primary's SA:Z entry is its secondary's (name FLAG MAPQ MQ:i SA:Z-MAPQs, - when absent)
+mapqs() {
+    awk '{
+        mq = sa = "-"
+        for (i = 12; i <= NF; ++i) {
+            if (index($i, "MQ:i:") == 1) mq = substr($i, 6)
+            if (index($i, "SA:Z:") == 1) { # rname,pos,strand,CIGAR,MAPQ,NM; per entry
+                n = split(substr($i, 6), e, ";"); sa = ""
+                for (k = 1; k < n; ++k) { split(e[k], f, ","); sa = sa (k > 1 ? "," : "") f[5] }
+            }
+        }
+        print $1, $2, $5, mq, sa
+    }' "$1"
+}
+cp_want=$'cp 609 1 60 -\ncp 657 60 1 -'
+split_want=$'split 512 60 - 1\nsplit 768 1 - 60\ns0 512 60 - 0\ns0 768 0 - 60'
+for mode in scoring default; do
+    if [ "$mode" = scoring ]; then set -- --meth-mapq scoring; else set --; fi
+    run "cp.$mode" --meth --chimera-qc "$@" "$tmp/ref.fa" "$tmp/cp1.fq" "$tmp/cp2.fq"
+    run "split.$mode" --meth --chimera-qc "$@" "$tmp/ref.fa" "$tmp/split.fq"
+    mapqs "$tmp/cp.$mode.rec" > "$tmp/cp.$mode.mq"
+    mapqs "$tmp/split.$mode.rec" > "$tmp/split.$mode.mq"
+    expect "chimera-qc-mate-mq-$mode" "$tmp/cp.$mode.mq" "$cp_want"
+    expect "chimera-qc-sa-$mode" "$tmp/split.$mode.mq" "$split_want"
+done
+# the mate's length counts an insertion and not a deletion, and a capped MAPQ of 0 stays 0
+run cx --meth --chimera-qc --meth-mapq scoring "$tmp/ref.fa" "$tmp/cx1.fq" "$tmp/cx2.fq"
+mapqs "$tmp/cx.rec" > "$tmp/cx.mq"
+expect chimera-qc-mate-len "$tmp/cx.mq" $'cd 97 60 60 -\ncd 145 60 60 -\nci 609 1 60 -\nci 657 60 1 -\nc0 609 0 60 -\nc0 657 60 0 -'
+# without --chimera-qc nothing is capped: not the records, not MQ:i, not SA:Z
+run cp.noqc --meth --meth-mapq scoring "$tmp/ref.fa" "$tmp/cp1.fq" "$tmp/cp2.fq"
+run split.noqc --meth --meth-mapq scoring "$tmp/ref.fa" "$tmp/split.fq"
+mapqs "$tmp/cp.noqc.rec" > "$tmp/cp.noqc.mq"
+mapqs "$tmp/split.noqc.rec" > "$tmp/split.noqc.mq"
+expect chimera-qc-off-mate-mq "$tmp/cp.noqc.mq" $'cp 97 60 60 -\ncp 145 60 60 -'
+expect chimera-qc-off-sa "$tmp/split.noqc.mq" $'split 0 60 - 60\nsplit 256 60 - 60\ns0 0 60 - 0\ns0 256 0 - 60'
+echo 'PASS: chimera-qc-mate-mq-sa'
 # and in every run above, a YQ:i is above its record's MAPQ
 for f in "$tmp"/*.sum; do
     awk '$6 != "-" && $6 + 0 <= $5 + 0 { print "  " FILENAME ": " $0 > "/dev/stderr"; bad = 1 } END { exit bad }' "$f" || {

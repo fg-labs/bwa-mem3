@@ -1417,6 +1417,30 @@ gap, with a positive and a negative seed score) and `test/unit/test_bandedswa_ga
 kernels against the scalar one: `getScores16` at the 16-bit bound with the cost in the open or the
 extend, and on arm64 one past it, where it differs; `getScores8` at `o + e == 255`).
 
+## `--chimera-qc` capped a record's `MAPQ` but not its mate's `MQ:i` or its `SA:Z` entry (PR #993)
+
+`--chimera-qc` caps `MAPQ` at 1 when a record's longest aligned run covers less than 44 % of the
+read. The cap was applied to the writer's local copy of the record, so the two fields that repeat
+that `MAPQ` on other records kept the uncapped value: read 1 written `MAPQ 1 60M90S` had a read 2
+with `MQ:i:60`, and a capped split hit `MAPQ 1 61M89H` (a secondary, `0x100`: `--meth` implies
+`-M`) was listed as `...,60,0` in its primary's `SA:Z`. One helper now holds the rule, and the
+mate's `MQ:i` (the mate's read length taken from its CIGAR, insertions and clips counted,
+deletions not) and each `SA:Z` entry apply it as the record itself does: a `MAPQ` above 1 is
+repeated as 1, and a `MAPQ` of 0 or 1 is repeated unchanged.
+
+`--meth --chimera-qc` only, and only `MQ:i` and the `MAPQ` field of `SA:Z` entries change, on the
+records whose mate or other alignment is capped. Without `--chimera-qc` the output is
+byte-identical by construction. Measured on an Apple M1 Max (arm64, NEON tier, Apple clang), on
+3,000 simulated paired bisulfite reads with chimeric and split reads the code before this change
+wrote 674 of 7,446 `MQ:i` and 951 of 2,892 `SA:Z` entries that disagree with the record they name,
+and on the 46k 100 bp pairs of the bwa-meth example 818 of 92,864 `MQ:i` and 17 of 276 `SA:Z`
+entries; this change writes none, and with those two fields masked nothing else differs (SAM and
+`--bam`). Other hosts and tiers were not measured; the cap itself is scalar writer code applied
+after alignment. Pinned by `test/regression/mem_meth_mapq.sh` (the chimera-qc block: under both
+`--meth-mapq` modes, a pair and a split read whose capped record is repeated as 1, mates with an
+insertion and a deletion near the 44 % boundary, a capped `MAPQ` of 0 repeated as 0, and the same
+inputs without `--chimera-qc` left uncapped), which fails without the fix.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1484,6 +1508,7 @@ shipped, because parity with that release is its contract (see
 | A stray `>`, `@` or `+` at a `--meth` seed line start broke the seed index | [#1035](https://github.com/fg-labs/bwa-mem3/pull/1035) | — | fork-only (`index --meth` only; a reference with one of these inside a sequence line at an offset that is a multiple of 100, which gave a seed index `mem --meth` refused or failed to build, now gets `N` there in the seed, as does a `\r` inside a sequence line at an offset of 99 modulo 100; every seed index `mem --meth` loaded before, the original-alphabet index and plain `mem` byte-identical by construction) |
 | A FASTA header with a blank after `>` broke `index --meth` | [#1036](https://github.com/fg-labs/bwa-mem3/pull/1036) | — | fork-only, also under `--compat` (`index` of a reference with a header like `> chr1 desc` only: the `.ann` line loses a blank and the loaded name and annotation are unchanged, `mem --meth` now accepts the index, a blanks-only header now loads as `(null)`; every other reference's index byte-identical by construction, malformed names starting with a NUL byte aside) |
 | Seed extension accepted gap costs the vector kernels cannot hold | [#989](https://github.com/fg-labs/bwa-mem3/pull/989) | — | fork-only, also under `--compat` (only where a gap's `o + e` exceeds 255, or `min(h0, 1) + 32640` for the 16-bit tier: those pairs now take the next tier, the scalar kernel last; at `o + e <= 255`, the defaults included, every pair with a seed score `h0 >= o + e - 32640` keeps its routing and output, which covers all output without `--meth`; a `--meth` seed score below that now takes the scalar kernel) |
+| `--chimera-qc` capped a record's `MAPQ` but not its mate's `MQ:i` or its `SA:Z` entry | [#993](https://github.com/fg-labs/bwa-mem3/pull/993) | — | fork-only (`--meth --chimera-qc` only; `MQ:i` and the `SA:Z` entry `MAPQ` now repeat the capped `MAPQ` of the record they name; without `--chimera-qc` byte-identical by construction) |
 
 ---
 

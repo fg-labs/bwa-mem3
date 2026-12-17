@@ -264,7 +264,9 @@ emitted.
 MAPQ semantics are inherited from bwa-mem2 and follow the same scoring model.
 In methylation mode, alignments identified as chimeras (longest `M`/`=`/`X`
 run covering less than 44% of the read length) have their MAPQ capped at 1 and
-the `0x200` (QC fail) flag set. See
+the `0x200` (QC fail) flag set under `--chimera-qc`. The capped MAPQ is also
+what the mate's `MQ:i` and the `SA:Z` entries naming the record carry, where
+bwameth.py leaves them uncapped. See
 [Chimera QC and header construction](../methylation/post-processing.md).
 
 ---
