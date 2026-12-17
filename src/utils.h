@@ -88,6 +88,40 @@ extern "C" {
 
 	void err_fatal(const char *header, const char *fmt, ...) ATTRIBUTE((noreturn));
 	void err_fatal_core(const char *header, const char *fmt, ...) ATTRIBUTE((noreturn));
+	/* err_fatal for code that can fail while other threads still run (mem's
+	 * pipeline steps and the workers they start, the index-load workers):
+	 * flushes the C streams, prints "[header] message\n" (or, with a NULL
+	 * header, the message as given, with a newline added if it lacks one) and
+	 * calls _exit(EXIT_FAILURE), so no atexit handler or static destructor
+	 * runs under the other threads. One message per process, the last line on
+	 * stderr: a second caller waits for the first to exit, and stderr stays
+	 * locked until then. The SAM text stream registered with
+	 * err_fatal_quick_output stays locked too, so a record written whole by
+	 * another thread is not cut short. Don't call it holding a stdio lock,
+	 * that stream's included. src/fatal_exit.c.
+	 *
+	 * The errors that mem's pipeline threads and their workers report go
+	 * through it: the readers' (err_gzread's too, see err_gzread_quick), the
+	 * output's, and the workers' (mates with different names, and the
+	 * capacity and allocation checks that report rather than assert). The
+	 * index load's allocation guards (FMI_search.h assert_not_null) and its
+	 * pread workers use it too. What still exits otherwise, on purpose: abort() (xassert,
+	 * assert, the klib and reader allocation aborts, an uncaught C++
+	 * exception), which runs no exit-time clean-up either and exits 134 to
+	 * mark a bug or an allocation the code does not recover from; and the
+	 * other errors on the main thread before the pipeline starts (options,
+	 * opening the index files, the SAM header), whose exit() can run beside
+	 * only the first-slice read-ahead, which touches nothing exit() tears
+	 * down. A mutex the workers lock is still never destroyed (built on first
+	 * use and never freed: `static std::mutex *m = new std::mutex;` in an
+	 * accessor), so an exit() elsewhere cannot abort the run
+	 * (test/regression/exit_safe_mutex_lint.sh). */
+	void err_fatal_quick(const char *header, const char *fmt, ...)
+		ATTRIBUTE((noreturn)) ATTRIBUTE((format(printf, 2, 3)));
+	/* The SAM text stream (stdout or the -o file) err_fatal_quick locks
+	 * before its flush; NULL (the default) for none. Set while the pipeline
+	 * runs, cleared before the stream is closed. */
+	void err_fatal_quick_output(FILE *fp);
 	void _err_fatal_simple(const char *func, const char *msg) ATTRIBUTE((noreturn));
 	void _err_fatal_simple_core(const char *func, const char *msg) ATTRIBUTE((noreturn));
 	FILE *err_xopen_core(const char *func, const char *fn, const char *mode);
@@ -97,6 +131,12 @@ extern "C" {
 	size_t err_fread_noeof(void *ptr, size_t size, size_t nmemb, FILE *stream);
 
 	int err_gzread(gzFile file, void *ptr, unsigned int len);
+	/* Nonzero: err_gzread reports a read or decode error through
+	 * err_fatal_quick rather than exit(). main_mem sets it while its pipeline
+	 * runs, where the legacy reader's kseq reads a later batch on a pipeline
+	 * thread; the index builders, which share that kseq, keep exit() and the
+	 * scratch clean-up their atexit handlers do. */
+	void err_gzread_quick(int on);
 	int err_fseek(FILE *stream, long offset, int whence);
 #define err_rewind(FP) err_fseek((FP), 0, SEEK_SET)
 	long err_ftell(FILE *stream);

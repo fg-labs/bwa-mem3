@@ -347,7 +347,7 @@ static inline void bsw_dump_pair(std::string &buf, const SeqPair &sp, int w, int
 static void bsw_dump_flush(std::string &buf)
 {
     if (buf.empty()) return;
-    static std::mutex mtx;
+    static std::mutex &mtx = *new std::mutex;   /* never destroyed (utils.h, err_fatal_quick) */
     FILE *fp = bsw_dump_fp();
     if (!fp) return;   /* defensive: fp is non-null whenever dumping is armed */
     {
@@ -747,12 +747,12 @@ struct CalMaxGapMemo {
 static smem_aux_t *smem_aux_init()
 {
     smem_aux_t *a;
-    if ((a = (smem_aux_t *) calloc(BATCH_SIZE, sizeof(smem_aux_t))) == NULL) { fprintf(stderr, "ERROR: out of memory %s\n", __func__); exit(EXIT_FAILURE); }
+    if ((a = (smem_aux_t *) calloc(BATCH_SIZE, sizeof(smem_aux_t))) == NULL) err_fatal_quick(NULL, "ERROR: out of memory %s\n", __func__);
     for (int i=0; i<BATCH_SIZE; i++)
     {
         a[i].tmpv[0] = (bwtintv_v *) calloc(1, sizeof(bwtintv_v));
         a[i].tmpv[1] = (bwtintv_v *) calloc(1, sizeof(bwtintv_v));
-        if (!a[i].tmpv[0] || !a[i].tmpv[1]) { fprintf(stderr, "ERROR: out of memory %s\n", __func__); exit(EXIT_FAILURE); }
+        if (!a[i].tmpv[0] || !a[i].tmpv[1]) err_fatal_quick(NULL, "ERROR: out of memory %s\n", __func__);
     }
     return a;
 }
@@ -4839,7 +4839,7 @@ void mem_seed_scratch_reserve(mem_cache *mmc, int tid, int nseq, int64_t tot_len
         int64_t tmp = mmc->wsize_qdb[tid];
         uint8_t *new_enc_qdb = (uint8_t *) realloc(mmc->enc_qdb[tid],
                                                    tot_len * sizeof(uint8_t));
-        if (new_enc_qdb == NULL) err_fatal(__func__, "out of memory growing enc_qdb");
+        if (new_enc_qdb == NULL) err_fatal_quick(__func__, "out of memory growing enc_qdb");
         mmc->enc_qdb[tid] = new_enc_qdb;
         mmc->wsize_qdb[tid] = tot_len;
         if (bwa_verbose >= 4) {
@@ -4876,13 +4876,13 @@ void mem_seed_scratch_reserve(mem_cache *mmc, int tid, int nseq, int64_t tot_len
         const size_t bytes = (size_t)need * sizeof(int32_t);
         int32_t *p;
         if ((p = (int32_t *) realloc(mmc->min_intv_ar[tid], bytes)) == NULL)
-            err_fatal(__func__, "out of memory growing min_intv_ar");
+            err_fatal_quick(__func__, "out of memory growing min_intv_ar");
         mmc->min_intv_ar[tid] = p;
         if ((p = (int32_t *) realloc(mmc->query_pos_ar[tid], bytes)) == NULL)
-            err_fatal(__func__, "out of memory growing query_pos_ar");
+            err_fatal_quick(__func__, "out of memory growing query_pos_ar");
         mmc->query_pos_ar[tid] = p;
         if ((p = (int32_t *) realloc(mmc->rid[tid], bytes)) == NULL)
-            err_fatal(__func__, "out of memory growing rid");
+            err_fatal_quick(__func__, "out of memory growing rid");
         mmc->rid[tid] = p;
         mmc->wsize_seed_ar[tid] = need;     /* after all three succeeded */
         if (bwa_verbose >= 4) {
@@ -4989,9 +4989,8 @@ int mem_kernel1_core(FMI_search *fmi,
     // Exact-fit (num_smem == *wsize_mem) is valid: the last write lands at
     // matchArray[*wsize_mem - 1]. Trip only on a true overrun.
     if (num_smem > *wsize_mem){
-        fprintf(stderr, "Error [bug]: num_smem: %lld are more than allocated space %lld.\n",
-                (long long)num_smem, (long long)*wsize_mem);
-        exit(EXIT_FAILURE);
+        err_fatal_quick(NULL, "Error [bug]: num_smem: %lld are more than allocated space %lld.\n",
+                        (long long)num_smem, (long long)*wsize_mem);
     }
     printf_(VER, "6. Done! mem_collect_smem, num_smem: %lld\n", (long long)num_smem);
     tprof[MEM_COLLECT][tid] += __rdtsc() - tim;
@@ -5264,7 +5263,7 @@ static int mem_xbatch_env(const char *name, int dflt)
     /* strict (rescue_env.h): a digit first, the whole string, in range */
     const long long v = bwa3_env_int_strict(e, 1, XBATCH_MAX, dflt, &bad);
     if (bad)
-        err_fatal(__func__, "%s must be an integer in 1..%d, got '%s'", name, XBATCH_MAX, e);
+        err_fatal_quick(__func__, "%s must be an integer in 1..%d, got '%s'", name, XBATCH_MAX, e);
     return (int) v;
 }
 
@@ -5482,7 +5481,7 @@ static int64_t mem_ext_round_seeds(void)
          * overflow; unset or empty takes the default */
         const long long x = bwa3_env_int_strict(e, 0, LLONG_MAX, EXT_ROUND_SEEDS_DEFAULT, &bad);
         if (bad)
-            err_fatal(__func__, "BWA3_EXT_ROUND_SEEDS must be a non-negative integer, got '%s'", e);
+            err_fatal_quick(__func__, "BWA3_EXT_ROUND_SEEDS must be a non-negative integer, got '%s'", e);
         return (int64_t) x;
     }();
     return v;
@@ -5633,16 +5632,16 @@ static const char *read_memo_alnreg_field_diff(const mem_alnreg_t *a, const mem_
 static void read_memo_verify_regs(const mem_alnreg_v *dup, const mem_alnreg_v *rep, int read_idx)
 {
     if (dup->n != rep->n)
-        err_fatal(__func__, "dedup-reads VERIFY: read %d has n=%zu but its representative has n=%zu",
-                  read_idx, dup->n, rep->n);
+        err_fatal_quick(__func__, "dedup-reads VERIFY: read %d has n=%zu but its representative has n=%zu",
+                        read_idx, dup->n, rep->n);
     if (dup->capped_w != rep->capped_w)
-        err_fatal(__func__, "dedup-reads VERIFY: read %d has capped_w=%d but its representative has capped_w=%d",
-                  read_idx, dup->capped_w, rep->capped_w);
+        err_fatal_quick(__func__, "dedup-reads VERIFY: read %d has capped_w=%d but its representative has capped_w=%d",
+                        read_idx, dup->capped_w, rep->capped_w);
     for (size_t i = 0; i < dup->n; ++i) {
         const char *f = read_memo_alnreg_field_diff(&dup->a[i], &rep->a[i]);
         if (f)
-            err_fatal(__func__, "dedup-reads VERIFY: read %d alnreg %zu field '%s' diverges from its representative",
-                      read_idx, i, f);
+            err_fatal_quick(__func__, "dedup-reads VERIFY: read %d alnreg %zu field '%s' diverges from its representative",
+                            read_idx, i, f);
     }
 }
 
@@ -5651,13 +5650,13 @@ static void read_memo_verify_regs(const mem_alnreg_v *dup, const mem_alnreg_v *r
 static void read_memo_verify_oa(const mem_alnreg_t *dup, const mem_alnreg_t *rep, int read_idx)
 {
     if ((dup->rid >= 0) != (rep->rid >= 0))
-        err_fatal(__func__, "dedup-reads VERIFY: read %d has %s OA:Z candidate but its representative has %s",
-                  read_idx, dup->rid >= 0 ? "an" : "no", rep->rid >= 0 ? "one" : "none");
+        err_fatal_quick(__func__, "dedup-reads VERIFY: read %d has %s OA:Z candidate but its representative has %s",
+                        read_idx, dup->rid >= 0 ? "an" : "no", rep->rid >= 0 ? "one" : "none");
     if (dup->rid >= 0) {
         const char *f = read_memo_alnreg_field_diff(dup, rep);
         if (f)
-            err_fatal(__func__, "dedup-reads VERIFY: read %d OA region field '%s' diverges from its representative",
-                      read_idx, f);
+            err_fatal_quick(__func__, "dedup-reads VERIFY: read %d OA region field '%s' diverges from its representative",
+                            read_idx, f);
     }
 }
 
@@ -5668,12 +5667,12 @@ static void read_memo_verify_oa(const mem_alnreg_t *dup, const mem_alnreg_t *rep
 static void read_memo_check_read_bases(const bseq1_t *dup, const bseq1_t *rep, int read_idx)
 {
     if (dup->l_seq != rep->l_seq)
-        err_fatal(__func__, "dedup-reads CHECK_BASES: read %d has length %d but its representative has %d",
-                  read_idx, dup->l_seq, rep->l_seq);
+        err_fatal_quick(__func__, "dedup-reads CHECK_BASES: read %d has length %d but its representative has %d",
+                        read_idx, dup->l_seq, rep->l_seq);
     for (int i = 0; i < dup->l_seq; ++i) {
         if (dup->seq[i] != rep->seq[i])
-            err_fatal(__func__, "dedup-reads CHECK_BASES: read %d base %d is %d but its representative's is %d",
-                      read_idx, i, (int)(unsigned char) dup->seq[i], (int)(unsigned char) rep->seq[i]);
+            err_fatal_quick(__func__, "dedup-reads CHECK_BASES: read %d base %d is %d but its representative's is %d",
+                            read_idx, i, (int)(unsigned char) dup->seq[i], (int)(unsigned char) rep->seq[i]);
     }
 }
 
@@ -6882,10 +6881,10 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
             const int conv_ok = mem_aln_is_conversion_of(opt, bns, anchor, p);
             g_mem_csub_quiet--;
             if (!conv_ok)
-                err_fatal(__func__, "the anchor (rid %d, pos %ld, %s strand, score %d) is not "
-                          "the conversion of region %d (rid %d, rb %ld, re %ld, score %d) of read \"%s\"",
-                          anchor->rid, (long)anchor->pos, anchor->is_rev ? "reverse" : "forward",
-                          anchor->score, k, p->rid, (long)p->rb, (long)p->re, p->score, s->name);
+                err_fatal_quick(__func__, "the anchor (rid %d, pos %ld, %s strand, score %d) is not "
+                                "the conversion of region %d (rid %d, rb %ld, re %ld, score %d) of read \"%s\"",
+                                anchor->rid, (long)anchor->pos, anchor->is_rev ? "reverse" : "forward",
+                                anchor->score, k, p->rid, (long)p->rb, (long)p->re, p->score, s->name);
 #endif
             *q = *anchor;
             borrowed = aa.n - 1;
@@ -6988,19 +6987,19 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
     if (opt->meth_mode) {
         struct bam1_t *b = bam_writer_alloc();
         if (b == NULL)
-            err_fatal(__func__, "out of memory allocating bam1_t for meth record");
+            err_fatal_quick(__func__, "out of memory allocating bam1_t for meth record");
         /* `bns` here is the ORIGINAL bns under --meth (mem_aln_bns()); pair
          * it with the original pac global for the XM:Z reference window. */
         if (meth_mem_aln_to_bam(b, opt, bns, g_meth_orig_pac, s, n, list, which, m_) != 0) {
             bam_writer_free(b);
-            err_fatal(__func__, "meth BAM conversion failed for read \"%s\"", s->name);
+            err_fatal_quick(__func__, "meth BAM conversion failed for read \"%s\"", s->name);
         }
         bam_writer_bseq_push(s, b);
         return;
     }
     if (opt->bam_mode) {
         if (bam_writer_push_aln(s, opt, bns, n, list, which, m_) != 0)
-            err_fatal(__func__, "BAM conversion failed for read \"%s\"", s->name);
+            err_fatal_quick(__func__, "BAM conversion failed for read \"%s\"", s->name);
         return;
     }
 
@@ -7022,7 +7021,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
      * naming one is an aligner bug, not output to write. */
     if (opt->alt_project_primary &&
         ((p->rid >= 0 && bns->anns[p->rid].is_alt) || (m && m->rid >= 0 && bns->anns[m->rid].is_alt)))
-        err_fatal(__func__, "--alt-project primary: read \"%s\" would name an ALT contig", s->name);
+        err_fatal_quick(__func__, "--alt-project primary: read \"%s\" would name an ALT contig", s->name);
 
     /* ─── Pre-size kstring once for the worst-case record length, then use
      * unsafe (no-realloc, no-bound-check) writes throughout. The estimate
@@ -8128,17 +8127,16 @@ static inline int get_rlen(int n_cigar, const uint32_t *cigar)
 
 void seqbuf_capacity_fatal(const char *buf_name, const char *func,
                            int64_t current) {
-    fprintf(stderr,
-            "ERROR: %s in %s cannot grow past the int32 offset range "
-            "(at %lld bytes).\n"
-            "  The extension buffers are sized on a short-read model, so a "
-            "block of very long reads\n"
-            "  (HiFi/ONT) can exhaust them. Reduce the reads per block "
-            "(lower -K, or fewer threads),\n"
-            "  or split the input. Continuing would index outside the "
-            "allocation.\n",
-            buf_name, func, (long long)current);
-    exit(EXIT_FAILURE);
+    err_fatal_quick(NULL,
+                    "ERROR: %s in %s cannot grow past the int32 offset range "
+                    "(at %lld bytes).\n"
+                    "  The extension buffers are sized on a short-read model, so a "
+                    "block of very long reads\n"
+                    "  (HiFi/ONT) can exhaust them. Reduce the reads per block "
+                    "(lower -K, or fewer threads),\n"
+                    "  or split the input. Continuing would index outside the "
+                    "allocation.\n",
+                    buf_name, func, (long long)current);
 }
 
 void* _mm_realloc(void *ptr, int64_t csize, int64_t nsize, int16_t dsize) {
@@ -8594,7 +8592,8 @@ static inline int64_t bsw_dedup_reprobe_jobs(void); /* env BWAMEM3_DEDUP_REPROBE
 static inline void net_maybe_reprobe(int n);
 /* Pooled measurement state, guarded by g_net_mtx (held for a few doubles per
  * instrumented batch; batches are milliseconds, so contention is negligible). */
-static std::mutex   g_net_mtx;
+/* Never destroyed, as every mutex the workers lock (utils.h, err_fatal_quick). */
+static std::mutex &g_net_mtx() { static std::mutex *m = new std::mutex; return *m; }
 static uint64_t     g_net_k    = 0;    /* instrumented batches */
 static uint64_t     g_net_jobs = 0;    /* jobs measured */
 static double       g_net_mean = 0.0;  /* Welford mean of net_ns/job */
@@ -8612,7 +8611,7 @@ static double       g_net_sum  = 0.0;  /* raw sum of net_ns (the warmup tax) */
 static inline void net_observe(double net_ns, int n)
 {
     if (n <= 0) return;
-    std::lock_guard<std::mutex> lk(g_net_mtx);
+    std::lock_guard<std::mutex> lk(g_net_mtx());
     if (g_net_state.load(std::memory_order_relaxed) != NET_MEASURING) return;
     g_net_sum  += net_ns;
     g_net_jobs += (uint64_t)n;
@@ -8668,7 +8667,7 @@ static inline void net_maybe_reprobe(int n)
     const int64_t period = bsw_dedup_reprobe_jobs();
     if (period <= 0) return;
     if (g_net_since_latch.fetch_add(n, std::memory_order_relaxed) + n < period) return;
-    std::lock_guard<std::mutex> lk(g_net_mtx);
+    std::lock_guard<std::mutex> lk(g_net_mtx());
     const int st = g_net_state.load(std::memory_order_relaxed);
     if (st == NET_MEASURING) return;                                   /* probe already running */
     if (g_net_since_latch.load(std::memory_order_relaxed) < period) return;  /* lost the race */
@@ -12358,11 +12357,10 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 
     if (numPairsLeft >= *wsize_pair || numPairsRight >= *wsize_pair)
     {   // refine it!
-        fprintf(stderr, "Error: Unexpected behaviour!!!\n");
-        fprintf(stderr, "Error: assert failed for seqPair size, "
-                "numPairsLeft: %d, numPairsRight %d, lim: %lld\nExiting.\n",
-                numPairsLeft, numPairsRight, (long long)*wsize_pair);
-        exit(EXIT_FAILURE);
+        err_fatal_quick(NULL, "Error: Unexpected behaviour!!!\n"
+                        "Error: assert failed for seqPair size, "
+                        "numPairsLeft: %d, numPairsRight %d, lim: %lld\nExiting.\n",
+                        numPairsLeft, numPairsRight, (long long)*wsize_pair);
     }
     /* Discard seeds and hence their alignemnts */
 

@@ -213,12 +213,14 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
     // seq/qual length mismatch. Fail loudly on that, matching the default reader
     // (bseq_read_fast, fixed in the same change), or --legacy-reader silently
     // truncates a corrupt input and exits 0.
+    // err_fatal_quick, as bseq_read_fast: a later batch is read on a pipeline
+    // thread while the workers still align the one before.
     while ((r1 = kseq_read(ks)) >= 0)
     {
         if (ks2) {
             int r2 = kseq_read(ks2);
             if (r2 < -1)
-                err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
+                err_fatal_quick(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
             if (r2 < 0) { // -1 EOF: the 2nd file has fewer reads
                 fprintf(stderr, "[W::%s] the 2nd file has fewer sequences.\n", __func__);
                 break;
@@ -257,12 +259,12 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
     // The loop exits on r1 < 0; distinguish EOF (-1) from a malformed 1st-input
     // record (< -1) so truncated input fails loudly instead of ending at exit 0.
     if (r1 < -1)
-        err_fatal(__func__, "malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
+        err_fatal_quick(__func__, "malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
     if (size == 0) { // test if the 2nd file is finished
         if (ks2) {
             int r2 = kseq_read(ks2);
             if (r2 < -1)
-                err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
+                err_fatal_quick(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
             if (r2 >= 0)
                 fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", __func__);
         }

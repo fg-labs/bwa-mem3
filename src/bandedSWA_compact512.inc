@@ -61,7 +61,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
     if (g_bsw8c_buf512.cap < need) {
         if (g_bsw8c_buf512.mem) _mm_free(g_bsw8c_buf512.mem);
         g_bsw8c_buf512.mem = (uint8_t *) _mm_malloc(need, 64);
-        if (g_bsw8c_buf512.mem == NULL) { fprintf(stderr, "Error! Mem not allocated!!!\n"); exit(EXIT_FAILURE); }
+        if (g_bsw8c_buf512.mem == NULL) err_fatal_quick(NULL, "Error! Mem not allocated!!!\n");
         g_bsw8c_buf512.cap = need;
     }
     Bsw8CVec512 *Vs = (Bsw8CVec512 *) g_bsw8c_buf512.mem;
@@ -166,9 +166,9 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
         for (int q = sb0; q < sb0 + nv * SIMD_WIDTH8; q++) {
             const SeqPair &sp = pairArray[q];
             if (sp.len1 < 0 || sp.len1 >= MAX_SEQ_LEN8)
-                err_fatal(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len1, sp.id, MAX_SEQ_LEN8);
+                err_fatal_quick(__func__, "bandedSWA: ref window length (len1) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len1, sp.id, MAX_SEQ_LEN8);
             if (sp.len2 < 0 || sp.len2 >= MAX_SEQ_LEN8)
-                err_fatal(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len2, sp.id, MAX_SEQ_LEN8);
+                err_fatal_quick(__func__, "bandedSWA: query length (len2) %d for pair %d is out of range [0, MAX_SEQ_LEN8=%d)", sp.len2, sp.id, MAX_SEQ_LEN8);
             if (nrow < sp.len1) nrow = sp.len1;
             if (ncol < sp.len2) ncol = sp.len2;
         }

@@ -17,6 +17,7 @@
 #undef private
 
 #include "doctest/doctest.h"
+#include "run_in_child.h"
 #include "temp_dir.h"
 
 #include <cstdint>
@@ -267,15 +268,12 @@ TEST_CASE("sa_hi_pread_pack without io_err keeps a read failure fatal") {
     const int fd = bytes_file(dir, "short", std::vector<int8_t>(64, 0), 0, path);
     const int64_t n = 3 * (int64_t)FMI_PREAD_MIN_CHUNK;
     std::vector<uint64_t> got((size_t)FMI_search::sa_hi_words(n, 0));
-    fflush(NULL);
-    const pid_t pid = fork();
-    REQUIRE(pid >= 0);
-    if (pid == 0) {
+    // run_in_child: the fatal read exits through err_fatal_quick, whose
+    // LeakSanitizer check would see this process's earlier allocations.
+    const int status = bwa_tests::run_in_child([&] {
         FMI_search::sa_hi_pread_pack(fd, path.c_str(), 0, n, 0, got.data(), 3);
         _exit(2);  // The ordinary index load must never see a failed read return.
-    }
-    int status = 0;
-    REQUIRE(waitpid(pid, &status, 0) == pid);
+    });
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
     close(fd);
@@ -290,15 +288,10 @@ TEST_CASE("ordinary parallel index reads remain fatal on EOF") {
         REQUIRE(fp != NULL);
         const size_t n = threads == 1 ? 128 : 3 * FMI_PREAD_MIN_CHUNK;
         std::vector<char> got(n);
-        fflush(NULL);
-        const pid_t pid = fork();
-        REQUIRE(pid >= 0);
-        if (pid == 0) {
+        const int status = bwa_tests::run_in_child([&] {
             fmi_pread_from_stream(fp, path.c_str(), got.data(), n, threads);
             _exit(2);  // A failed ordinary load must never return to its caller.
-        }
-        int status = 0;
-        REQUIRE(waitpid(pid, &status, 0) == pid);
+        });
         CHECK(WIFEXITED(status));
         CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
         fclose(fp);
@@ -318,15 +311,10 @@ TEST_CASE("ordinary parallel index reads remain fatal on spawned-worker-only EOF
     FILE *fp = fdopen(fd, "rb");
     REQUIRE(fp != NULL);
     std::vector<char> got(n);
-    fflush(NULL);
-    const pid_t pid = fork();
-    REQUIRE(pid >= 0);
-    if (pid == 0) {
+    const int status = bwa_tests::run_in_child([&] {
         fmi_pread_from_stream(fp, path.c_str(), got.data(), n, 3);
         _exit(2);  // Ignoring a spawned reader's failure must not return success.
-    }
-    int status = 0;
-    REQUIRE(waitpid(pid, &status, 0) == pid);
+    });
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
     fclose(fp);
