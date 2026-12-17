@@ -75,10 +75,9 @@ typedef struct {
 	 * overwrites `seq`. NUL-terminated ASCII, length `l_seq`. NULL for
 	 * non-meth reads (no behavior change).
 	 *
-	 * This is a first-class copy of what is otherwise only preserved as the
-	 * `YS:Z:` comment string, so the D3 extension/scoring (PR-4) and the
-	 * SAM/XM writers (PR-5) can read the original bases without parsing a
-	 * comment in the hot path.
+	 * It replaced the `YS:Z:` comment carrier (no longer written), so the D3
+	 * extension/scoring (PR-4) and the SAM/XM writers (PR-5) read the
+	 * original bases without parsing a comment in the hot path.
 	 *
 	 * ORIENTATION CONTRACT (spec S1): stored in the SAME orientation/order as
 	 * `seq` at ingest — i.e. original read order, exactly as it came off the

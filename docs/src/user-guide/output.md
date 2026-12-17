@@ -221,9 +221,10 @@ every read by default; `--meth-mapq-max-len INT` limits it to reads of at most `
 that a pair is capped as a whole when either end is that short, so a 100-base mate of a 40-base
 read can carry `YQ:i` under `--meth-mapq-max-len 60`.
 
-The bwameth-style `YS:Z` / `YC:Z` tags exist only as an internal carrier
+The bwameth-style `YS:Z` / `YC:Z` tags were once an internal carrier
 on `bseq1_t.comment` for SEQ restoration and `XR:Z` derivation; they
-are suppressed at BAM emit and never appear in output. The bwameth
+are no longer written, and under `--meth` a `YS:Z` or `YC:Z` in a FASTQ
+comment is filtered, so neither appears in output. The bwameth
 `YD:Z` strand tag has been replaced by Bismark `XG:Z` and is not
 emitted.
 

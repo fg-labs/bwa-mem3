@@ -13,7 +13,7 @@
 # now writes each control byte as N before copying anything.
 #
 # The fixture is built programmatically: a constructed bisulfite reference and
-# four PE pairs aligned with -C, every read carrying a BC:Z FASTQ comment.
+# nine PE pairs aligned with -C, every read carrying a BC:Z FASTQ comment.
 #   p1: R1 (forward, OT) has a 0 byte at base 20, where the reference has A.
 #       It keeps its methylated CpGs as C, so its original bases differ from
 #       the converted ones and SEQ restoration is tested, not just length.
@@ -23,16 +23,40 @@
 #       ZZ:Z:ACGT, so a TAB left in the carrier would split off a well-formed
 #       ZZ:Z tag and emit it (the writer silently drops a split-off token that
 #       is not tag-shaped, so p2's TAB alone cannot show a missed TAB).
-#   p4: R1 (forward, OT) has a '-' at base 41. The forward SEQ writer copies
-#       the original bases as text, so the '-' reaches the record builder,
-#       whose 4-bit packing stores it as N, as on every other path.
-# For each affected read: it is mapped, on its expected strand; SEQ equals the
-# input with control bytes (and p3's non-base bytes and p4's '-') read as N;
+#   p4: R1 (forward, OT) has a '-' at base 41, written as N.
+#   p5: R1 (forward, OT) has the IUPAC letters y and R and the bytes n and '.'
+#       at bases 11, 31, 51 and 71. The forward SEQ writer once copied the
+#       original bases as text, so its 4-bit packing kept y and R as Y and R;
+#       the reverse writer and plain mem write N, as it now does. It also has
+#       lowercase a/g/t bases, which must come out uppercase.
+#   p6: R2 (reverse, OB) has the IUPAC letters k and M at bases 21 and 61,
+#       written as N by the reverse writer, so both strands agree, and
+#       lowercase a/c/t bases.
+#   p7: neither read is from the reference, so both are unmapped. R1 has w,
+#       S, '=' and '2' and R2 has B and v; an unmapped record goes through the
+#       forward writer (FLAG 0x10 clear), so it wrote the letters and '=' as
+#       they were and packed '2' as G.
+#   p8: R1 maps forward and R2 (random, with H and d) is unmapped, so R2 is
+#       placed at R1 with FLAG 0x10 clear and goes through the forward writer.
+#   p9: R2 maps reverse and R1 (random, with K and h) is unmapped, so R1 is
+#       placed at R2, takes its FLAG 0x10 and goes through the reverse writer.
+# For each affected read: it is mapped, on its expected strand (p7-p9: it is
+# unmapped, placed at its mate for p8/p9, with FLAG 0x10 clear or, for p9,
+# set); SEQ equals the input uppercased, with control bytes (and p3's non-base
+# bytes, p4's '-' and the p5-p9 non-ACGT bytes) read as N;
 # the alignment scores that base as N too (p1's NM and MD record a mismatch
 # against the reference A, where a raw 0 byte would be scored as base A and
 # match); the record carries XR:Z (CT for R1, GA for R2) and BC:Z:ACGT; the
 # internal YS:Z/YC:Z carriers do not leak; no forged ZZ:Z tag appears; and
-# every aux field is a well-formed tag.
+# every aux field is a well-formed tag. The same reads written with --bam give
+# the same records as the SAM output (a container-parity smoke check: both
+# serialize the one record the writer builds).
+#
+# A single-end 140 bp read c2 is split across two loci (bases 1-70 and 71-140)
+# and has y at base 31 and R at base 101. --meth implies -M, so the
+# non-primary part is written with FLAG 0x100 (not 0x800) yet keeps its
+# hard-clipped SEQ, through the same strand branches; every record of c2 that writes SEQ must have N at the
+# IUPAC letters.
 #
 # Inputs:
 #   BWA_MEM3 — path to the bwa-mem3 binary under test
@@ -73,11 +97,11 @@ REF=TCATTGGCTATCCTAACCCGACCCTAGGAGCGGTTGGCGTGTATGCCGTGAATTTTCTCATTTCCGCTAGACATAA
 printf '>chrA\n%s\n' "$REF" > ref.fa
 "$BIN" index --meth ref.fa > /dev/null 2>&1 || fail "index --meth nonzero exit"
 
-# Four FR pairs from the reference, each R1 = ref[a:a+100] and
+# FR pairs from the reference (p7 aside), each R1 = ref[a:a+100] and
 # R2 = revcomp(ref[b:b+100]), bisulfite-converted (R1 C->T except CpG, R2 G->A)
 # so they map under --meth. Written with python so the control bytes land in
 # the files; expected.tsv holds each affected read's SEQ in read order with
-# those bytes as N, plus the strand it must map to (16 = reverse).
+# those bytes as N, plus the strand it must map to (16 = reverse, u = unmapped).
 python3 - "$REF" << 'PY' || fail "fixture generation failed"
 import sys
 ref = sys.argv[1]
@@ -102,20 +126,60 @@ p3_r1 = p3_r1[:85] + forged + p3_r1[85 + len(forged):]
 p3_r2 = rc(ref[1380:1480]).replace('G', 'A')
 p4_r1 = put(convert_ot(ref[20:120]), 40, '-')
 p4_r2 = rc(ref[300:400]).replace('G', 'A')
+def lower_some(s, avoid, start, n):
+    # Lowercase n bases from start on, skipping the base ingest converts (a
+    # lowercase one might not be converted and would only perturb seeding).
+    out = list(s)
+    i = start
+    while n:
+        if out[i] in 'ACGT' and out[i] != avoid:
+            out[i] = out[i].lower()
+            n -= 1
+        i += 1
+    return ''.join(out)
+p5_r1 = put(put(put(put(convert_ot(ref[560:660]), 10, 'y'), 30, 'R'), 50, 'n'), 70, '.')
+p5_r1 = lower_some(p5_r1, 'C', 80, 6)
+p5_r2 = rc(ref[800:900]).replace('G', 'A')
+p6_r1 = ref[1000:1100].replace('C', 'T')
+p6_r2 = put(put(rc(ref[1250:1350]).replace('G', 'A'), 20, 'k'), 60, 'M')
+p6_r2 = lower_some(p6_r2, 'G', 80, 6)
+# p7: fixed-seed random reads, which do not map (check_read asserts it).
+import random
+rng = random.Random(7)
+p7_r1 = put(put(''.join(rng.choice('ACGT') for _ in range(100)), 15, 'w'), 45, 'S')
+p7_r1 = put(put(p7_r1, 85, '='), 95, '2')
+p7_r2 = put(put(''.join(rng.choice('ACGT') for _ in range(100)), 25, 'B'), 75, 'v')
+p8_r1 = convert_ot(ref[100:200])
+p8_r2 = put(put(''.join(rng.choice('ACGT') for _ in range(100)), 35, 'H'), 65, 'd')
+p9_r1 = put(put(''.join(rng.choice('ACGT') for _ in range(100)), 15, 'K'), 55, 'h')
+p9_r2 = rc(ref[1100:1200]).replace('G', 'A')
+# c2: single-end, two 70 bp halves from distant loci (a split read).
+c2 = put(put(convert_ot(ref[100:170] + ref[1000:1070]), 30, 'y'), 100, 'R')
 assert len(p3_r1) == 100
 assert 'C' in p1_r1  # restoration must be observable
 with open('r1.fq', 'wb') as f1, open('r2.fq', 'wb') as f2:
     for name, r1, r2 in (('p1', p1_r1, p1_r2), ('p2', p2_r1, p2_r2), ('p3', p3_r1, p3_r2),
-                         ('p4', p4_r1, p4_r2)):
+                         ('p4', p4_r1, p4_r2), ('p5', p5_r1, p5_r2), ('p6', p6_r1, p6_r2),
+                         ('p7', p7_r1, p7_r2), ('p8', p8_r1, p8_r2), ('p9', p9_r1, p9_r2)):
         f1.write(('@%s/1\tBC:Z:ACGT\n%s\n+\n%s\n' % (name, r1, q)).encode('latin-1'))
         f2.write(('@%s/2\tBC:Z:ACGT\n%s\n+\n%s\n' % (name, r2, q)).encode('latin-1'))
+with open('se.fq', 'w') as f:
+    f.write('@c2\n%s\n+\n%s\n' % (c2, 'I' * len(c2)))
 def as_n(s):
-    return ''.join(b if b in 'ACGTN' else 'N' for b in s)
+    return ''.join(b.upper() if b.upper() in 'ACGTN' else 'N' for b in s)
+with open('c2.expected', 'w') as f:
+    f.write(as_n(c2) + '\n')
 with open('expected.tsv', 'w') as f:
     f.write('p1\t64\t0\tCT\t%s\n' % as_n(p1_r1))
     f.write('p2\t128\t16\tGA\t%s\n' % as_n(p2_r2))
     f.write('p3\t64\t0\tCT\t%s\n' % as_n(p3_r1))
     f.write('p4\t64\t0\tCT\t%s\n' % as_n(p4_r1))
+    f.write('p5\t64\t0\tCT\t%s\n' % as_n(p5_r1))
+    f.write('p6\t128\t16\tGA\t%s\n' % as_n(p6_r2))
+    f.write('p7\t64\tu\tCT\t%s\n' % as_n(p7_r1))
+    f.write('p7\t128\tu\tGA\t%s\n' % as_n(p7_r2))
+    f.write('p8\t128\tm\tGA\t%s\n' % as_n(p8_r2))
+    f.write('p9\t64\tr\tCT\t%s\n' % as_n(p9_r1))
 # p1 R1 aligns ungapped to ref[200:300], so its literal MD lists the reference
 # base at every column the read differs from: the C->T conversions and the
 # control byte (read as N) at base 20.
@@ -137,7 +201,9 @@ PY
 samtools view -F 0x900 out.sam > primary.sam || fail "samtools view failed on the output"
 
 # check_read NAME READ_FLAG STRAND XR EXPECTED_SEQ: the primary record of that
-# read, which must be mapped with FLAG & 0x10 equal to STRAND.
+# read, which must be mapped with FLAG & 0x10 equal to STRAND (0 or 16), or
+# unmapped: STRAND u is unplaced (RNAME *) with FLAG 0x10 clear, m is placed at
+# its mate with FLAG 0x10 clear and r placed at its mate with FLAG 0x10 set.
 check_read() {
     local name=$1 read_flag=$2 strand=$3 xr=$4 want=$5
     local line="" qname flag rest
@@ -151,8 +217,18 @@ check_read() {
 
     local seq
     flag=$(printf '%s\n' "$line" | cut -f2)
-    (((flag & 4) == 0)) || fail "$name: read flag $read_flag is unmapped (FLAG $flag)"
-    (((flag & 16) == strand)) || fail "$name: read flag $read_flag mapped to the wrong strand (FLAG $flag, want FLAG & 0x10 = $strand)"
+    if [ "$strand" = u ] || [ "$strand" = m ] || [ "$strand" = r ]; then
+        local rname want_rev=0 want_rname='*'
+        rname=$(printf '%s\n' "$line" | cut -f3)
+        [ "$strand" = u ] || want_rname=chrA
+        [ "$strand" != r ] || want_rev=16
+        (((flag & 4) != 0)) || fail "$name: read flag $read_flag is mapped (FLAG $flag), want unmapped"
+        (((flag & 16) == want_rev)) || fail "$name: read flag $read_flag is unmapped with FLAG & 0x10 = $((flag & 16)), want $want_rev (FLAG $flag)"
+        [ "$rname" = "$want_rname" ] || fail "$name: read flag $read_flag is unmapped with RNAME $rname, want $want_rname"
+    else
+        (((flag & 4) == 0)) || fail "$name: read flag $read_flag is unmapped (FLAG $flag)"
+        (((flag & 16) == strand)) || fail "$name: read flag $read_flag mapped to the wrong strand (FLAG $flag, want FLAG & 0x10 = $strand)"
+    fi
     seq=$(printf '%s\n' "$line" | cut -f10)
     # SEQ is stored reverse-complemented for a reverse-strand hit; compare in
     # read order.
@@ -188,4 +264,40 @@ while IFS=$'\t' read -r qname flag rest; do
     [[ $tags == *$'\tMD:Z:'"$want_md"$'\t'* ]] \
         || fail "p1: MD is not the literal difference string (want MD:Z:$want_md); tags:$tags"
 done < primary.sam
+
+# c2: every record that writes SEQ (the primary and the FLAG 0x100 split part)
+# has a substring of the input in read order, uppercased with the IUPAC letters
+# as N; the FLAG 0x100 one must be among them.
+"$BIN" mem --meth ref.fa se.fq > se.sam 2> se.log || {
+    cat se.log >&2
+    fail "mem --meth (single-end) nonzero exit"
+}
+c2_want=$(cat c2.expected)
+c2_sec_seq=0
+while IFS=$'\t' read -r qname flag _ _ _ _ _ _ _ seq _; do
+    [ "$qname" = c2 ] || continue
+    [ "$seq" != '*' ] || continue
+    if ((flag & 16)); then
+        seq=$(dna_revcomp "$seq")
+    fi
+    [[ $c2_want == *"$seq"* ]] || fail "c2: FLAG $flag SEQ is not the input with IUPAC letters as N: got $seq, want a substring of $c2_want"
+    if ((flag & 256)); then c2_sec_seq=1; fi
+done < <(samtools view se.sam)
+((c2_sec_seq)) || fail "c2: no FLAG 0x100 record with SEQ (want the split part under --meth's -M); records: $(samtools view se.sam | cut -f1-6 | tr '\n' ' ')"
+
+# --bam builds the same records through the same writer; only the container
+# differs, so this is a container-parity smoke check.
+"$BIN" mem --meth --bam -C ref.fa r1.fq r2.fq > out.bam 2> mem-bam.log || {
+    cat mem-bam.log >&2
+    fail "mem --meth --bam nonzero exit"
+}
+magic=$(head -c 2 out.bam | od -An -tx1 | tr -d ' \n')
+[ "$magic" = 1f8b ] || fail "mem --meth --bam did not emit BGZF (magic 0x$magic, expected 0x1f8b)"
+samtools view out.sam > sam.records || fail "samtools view failed on the SAM output"
+samtools view out.bam > bam.records || fail "samtools view failed on the BAM output"
+[ -s bam.records ] || fail "--bam output has no records"
+if ! cmp -s sam.records bam.records; then
+    diff sam.records bam.records | head -20 >&2 || true
+    fail "--bam records differ from the SAM records"
+fi
 echo "PASS: meth_nul_base"

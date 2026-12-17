@@ -593,35 +593,22 @@ int meth_mem_aln_to_bam(bam1_t *b,
         l_emit = (size_t)(qe - qb);
         seq_text = bs.ensure_seq(l_emit + 1);
         if (seq_text == NULL) return -1;
-        if (orig_seq != NULL) {
-            /* Apply is_rev RC + supp soft-clip trim over pre-c2t bases. */
-            if (!p.is_rev) {
-                for (size_t i = 0; i < l_emit; ++i) {
-                    char c = orig_seq[qb + (int)i];
-                    seq_text[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
-                }
-            } else {
-                for (size_t i = 0; i < l_emit; ++i) {
-                    unsigned char c = (unsigned char)orig_seq[qe - 1 - (int)i];
-                    /* nst_nt4_table maps every non-ACGT byte to 4 ('-' once
-                     * mapped to 5 and emitted the literal's NUL terminator into
-                     * SEQ); the clamp keeps any code >= 4 on N regardless. */
-                    int bi = nst_nt4_table[c];
-                    seq_text[i] = "TGCAN"[bi < 4 ? bi : 4];
-                }
-            }
-        } else if (!p.is_rev) {
-            /* Fallback: meth_orig_seq was missing. s->seq holds ASCII
-             * (post-c2t in meth mode); map ASCII → 0..4 via nst_nt4_table. */
+        /* Pre-c2t bases, or the post-c2t seeding buffer if meth_orig_seq is
+         * missing. Both strands go through nst_nt4_table, which folds case and
+         * maps every non-ACGT byte (IUPAC letters, '=', digits, '-') to 4; the
+         * clamp keeps any code >= 4 on N ('-' once mapped to 5 and emitted the
+         * literal's NUL terminator into SEQ). The forward branch once copied
+         * the bases as text, so bam_set1's 4-bit packing kept IUPAC letters.
+         * Apply the is_rev RC and the supp soft-clip trim. */
+        const char *src = orig_seq != NULL ? orig_seq : s->seq;
+        if (!p.is_rev) {
             for (size_t i = 0; i < l_emit; ++i) {
-                unsigned char c = (unsigned char)s->seq[qb + (int)i];
-                int bi = nst_nt4_table[c];
+                int bi = nst_nt4_table[(unsigned char)src[qb + (int)i]];
                 seq_text[i] = "ACGTN"[bi < 4 ? bi : 4];
             }
         } else {
             for (size_t i = 0; i < l_emit; ++i) {
-                unsigned char c = (unsigned char)s->seq[qe - 1 - (int)i];
-                int bi = nst_nt4_table[c];
+                int bi = nst_nt4_table[(unsigned char)src[qe - 1 - (int)i]];
                 seq_text[i] = "TGCAN"[bi < 4 ? bi : 4];
             }
         }
@@ -870,11 +857,11 @@ int meth_mem_aln_to_bam(bam1_t *b,
     }
 
     /* Generic aux shared with the --bam path so --meth -C emits FASTQ tags.
-     * The YS:Z/YC:Z meth carriers in s->comment are filtered inside
-     * append_sam_aux_tokens under opt->meth_mode so they don't leak into
-     * the BAM output (they're internal carriers only — XR:Z replaces YC,
-     * SEQ restoration replaces YS). D3 (PR-5): p.rid is the ORIGINAL contig
-     * index, which is what the original `bns` passed here uses. */
+     * YS:Z/YC:Z (once internal carriers; XR:Z replaced YC and SEQ restoration
+     * from meth_orig_seq replaced YS) are filtered inside append_sam_aux_tokens
+     * under opt->meth_mode, so a FASTQ comment carrying one does not leak.
+     * D3 (PR-5): p.rid is the ORIGINAL contig index, which is what the
+     * original `bns` passed here uses. */
     if (bam_writer_append_generic_aux(b, s, opt, bns, p.rid) < 0) return -1;
 
     return 0;

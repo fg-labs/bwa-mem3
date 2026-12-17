@@ -39,8 +39,8 @@ index layout is **not** the same as bwameth.py's single `.bwameth.c2t` reference
 
 `mem --meth` projects each read (R1 C→T, R2 G→A) to find seeds in the `.meth`
 index, preserving the original bases on the first-class `bseq1_t.meth_orig_seq`
-field (a `YS:Z`/`YC:Z` comment carrier is a fallback only; neither reaches the
-BAM). It then extends and **scores against the original 4-letter reference** with
+field (the `YS:Z`/`YC:Z` comment carriers it replaced are no longer written, and
+a FASTQ comment carrying either is filtered from the BAM). It then extends and **scores against the original 4-letter reference** with
 a per-strand asymmetric matrix, writes one `@SQ` per original reference
 sequence straight from the original reference
 ([#174](https://github.com/fg-labs/bwa-mem3/pull/174), which moved seeds onto

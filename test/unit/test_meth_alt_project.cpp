@@ -348,3 +348,29 @@ TEST_CASE("meth projection: reverse bottom-strand XM and generic annotation use 
         CHECK(d.records[0].find("\tXR:Z:original primary B") != std::string::npos);
     }
 }
+
+TEST_CASE("meth SEQ restore: without meth_orig_seq SEQ comes from s->seq, IUPAC as N"
+          * doctest::test_suite("unit/mem_io")) {
+    // Ingest sets meth_orig_seq for every --meth read; without it the writer
+    // falls back to the ASCII seeding buffer s->seq, through the same
+    // nst_nt4_table mapping as the meth_orig_seq source: case folded, every
+    // non-ACGT byte written as N, reverse-complemented on the reverse strand.
+    Ref ref;
+    Read read;
+    std::string ascii = "TGCRgcAATG";
+    read.s.seq = &ascii[0];
+    read.s.meth_orig_seq = NULL;
+    bwa_tests::OptGuard opt;
+    opt.opt->meth_chimera_qc = 0;
+    bwa_tests::RecordAlns alns;
+    for (int rev : {0, 1}) {
+        CAPTURE(rev);
+        mem_aln_t a = mapped(alns);
+        a.is_rev = rev;
+        auto b = record(ref, read, opt.opt, a);
+        std::string seq;
+        const uint8_t *packed = bam_get_seq(b.get());
+        for (int i = 0; i < b->core.l_qseq; ++i) seq += seq_nt16_str[bam_seqi(packed, i)];
+        CHECK(seq == (rev ? "CATTGCNGCA" : "TGCNGCAATG"));
+    }
+}
