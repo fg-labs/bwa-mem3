@@ -51,6 +51,11 @@ not the entire tree. `src/version.h` is `.gitignore`d and removed by
 [bwa-mem2#283](https://github.com/bwa-mem2/bwa-mem2/issues/283),
 [bwa-mem2#284](https://github.com/bwa-mem2/bwa-mem2/pull/284).
 
+`git describe` and `FG_LABS_VERSION_FALLBACK` have since been replaced by
+`version.txt` and `scripts/version.sh`; see
+[Version stamping](../developer-guide/release.md#version-stamping) for the
+current rules.
+
 ## PGO target parameterization (PR #59)
 
 The original `pgo-generate` and `pgo-use` Makefile targets hardcoded
