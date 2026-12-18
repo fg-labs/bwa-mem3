@@ -38,3 +38,6 @@ src/version.h
 coverage.info
 coverage/
 docs/book/
+
+# pixi environments (test/holodeck, and any left by the old test/meth manifest)
+**/.pixi/
