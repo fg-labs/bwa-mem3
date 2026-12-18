@@ -92,7 +92,15 @@ mem_cli_init() {
         MEM_CLI_TIER_LIST=("${SIMD_TIERS[@]}")
     fi
     local tmp="${TMPDIR:-/tmp}"
-    MEM_CLI_WORK="$(mktemp -d "${tmp%/}/$MEM_CLI_NAME.XXXXXX")"
+    # Absolute, so scripts that cd elsewhere can still use the paths built from
+    # it (MEM_CLI_SYNTH, their outputs) when TMPDIR is relative. Checked before
+    # the cleanup trap is set: bash 3.2's `cd ''` succeeds, so a failed mktemp
+    # would otherwise leave the current directory for mem_cli_cleanup to remove.
+    if ! MEM_CLI_WORK="$(mktemp -d "${tmp%/}/$MEM_CLI_NAME.XXXXXX")" || [[ -z $MEM_CLI_WORK ]] \
+        || ! MEM_CLI_WORK="$(CDPATH='' cd -- "$MEM_CLI_WORK" && pwd)"; then
+        echo "FAIL: $MEM_CLI_NAME: cannot make a work directory under $tmp" >&2
+        exit 1
+    fi
     trap mem_cli_cleanup EXIT
     export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
     MEM_CLI_CHECKS=0
