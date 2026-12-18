@@ -34,6 +34,12 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 #include "version.h"
 #include "bwa_shm.h"
 
+/* The MPI flavour (bwa-mem3.mpi): this file compiled a second time with
+ * -DUSE_MPI (src/main.mpi.o). The default object has none of it. */
+#ifdef USE_MPI
+#include "mpi_mem.h"
+#endif
+
 #ifdef USE_MIMALLOC
 #include <stdlib.h>  /* strtol: MIMALLOC_PURGE_DELAY check */
 #include <string.h>  /* strlen */
@@ -300,6 +306,13 @@ int main(int argc, char* argv[])
             }
         }
 
+#ifdef USE_MPI
+        // Every rank runs `mem`; the driver (src/mpi_mem.h) decides which
+        // batches each aligns. From here on only rank 0's stderr is shown in
+        // full: the other ranks' banner and progress lines are dropped, and
+        // their errors printed with the rank.
+        if (mpi_mem_begin(&argc, &argv) != 0) return 1;
+#endif
         tprof[MEM][0] = __rdtsc();
         kstring_t pg = {0,0,0};
         extern char *bwa_pg;
@@ -341,6 +354,10 @@ int main(int argc, char* argv[])
         bwa_pg = pg.s;
         ret = main_mem(argc-1, argv+1);
         free(bwa_pg);
+#ifdef USE_MPI
+        // A failure on any rank ends every rank (MPI_Abort); otherwise MPI_Finalize.
+        ret = mpi_mem_end(ret);
+#endif
     }
     else if (strcmp(argv[1], "version") == 0)
     {
@@ -395,6 +412,9 @@ int main(int argc, char* argv[])
         fprintf(stdout, "Compiler: %s\n", __VERSION__);
 #endif
         bwamem3_print_version_simd(stdout);
+#ifdef USE_MPI
+        mpi_mem_print_library_version(stdout);
+#endif
 #ifdef USE_MIMALLOC
         {
             int mv = mi_version();

@@ -84,6 +84,19 @@ Using shared memory (`bwa-mem3 shm`) amortizes the index read-in cost across
 all four runs. See [Quick start: shared-memory index](../getting-started/quick-shm.md)
 and [Best Practices: multi-sample workflows](../best-practices/multi-sample.md).
 
+## One run on several nodes
+
+To spread a single sample's alignment over several machines, build
+`bwa-mem3.mpi` and launch it with MPI: each rank (usually one per node) aligns
+some of the run's batches with its own `-t` threads, and for the same `-t`
+and `-K` the output is the single-process output (`@PG` aside), with the
+exceptions listed in
+[What is the same as a single process](mpi.md#what-is-the-same-as-a-single-process)
+(for example `--fast` on paired input without `-I`). That has been checked on
+a synthetic fixture with all ranks on one host, on Linux x86_64 (AVX2 tier) and
+macOS arm64 (NEON tier); see [What is tested](mpi.md#what-is-tested). It is
+experimental; see [Aligning one run on several nodes (MPI)](mpi.md).
+
 ## Memory use
 
 > **`-t` changes the output, not just the speed.** The default batch size is

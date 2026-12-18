@@ -1,0 +1,231 @@
+/* src/mpi_mem_util.h -- the parts of the MPI driver (src/mpi_mem.cpp) that
+ * need no MPI: which lines of a rank's stderr are printed, which variables
+ * the ranks compare, the BWA_MEM3_MPI_* values, the temporary output name and
+ * identity marker, the startup order of batch requests, the launcher's process
+ * count, and the spool of input
+ * bytes the scanner keeps. They are in libbwa.a so that
+ * the unit tests reach them (test/unit/test_mpi_mem_util.cpp); only
+ * bwa-mem3.mpi calls them.
+ */
+#ifndef BWA_MPI_MEM_UTIL_H
+#define BWA_MPI_MEM_UTIL_H
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+/* ---- A rank's stderr ----------------------------------------------------------
+ * Ranks other than 0 keep their stderr and print only its error lines. The
+ * functions here are async-signal-safe (they are called from signal
+ * handlers). */
+
+/* Whether the `n` bytes at `s` (one line, without its newline) are an error:
+ * "[E::...", "ERROR...", "Error...", "error...", "FATAL...", "Fatal...", the
+ * text of an abort, an uncaught exception or a failed assertion; and, when
+ * `failing` (the rank is ending with a failure), err_fatal's "[<function>]
+ * ..." (a name, no "::", so not "[M::" or "[W::", and not a "[0000]"
+ * counter). Without `failing` that last shape is not an error: err_fatal
+ * always ends the process, and a rank that finished prints such lines only as
+ * warnings or statistics ("[dedup] ...", "[xbatch] ..."). */
+bool mpi_error_line(const char *s, size_t n, bool failing);
+
+/* Whether a line that follows an error line continues it (a hint on the next
+ * line, as "ERROR! Unable to open the file" has): not empty, and not starting
+ * with '[', '*' or a space-free "Executing". At most MPI_ERROR_CONTINUATION
+ * such lines are printed after an error line. */
+bool mpi_error_continuation(const char *s, size_t n);
+constexpr int MPI_ERROR_CONTINUATION = 4;
+
+/* Writes all `n` bytes at `p` to `fd`, continuing a short write and one
+ * interrupted by a signal (EINTR); stops at any other error. */
+void mpi_write_all(int fd, const char *p, size_t n);
+
+/* Prints one line, `prefix` then the `n` bytes at `s` then a newline, to `fd`
+ * as ONE write (continued only if the write is short), so another process
+ * writing to the same stderr cannot land inside it: a "[rank 1] " prefix
+ * written on its own let rank 0's line land after it and read as rank 1's.
+ * The line is built in `buf` (`cap` bytes); a line that does not fit is cut
+ * to fit, still with its newline. To a pipe or FIFO, POSIX makes the write
+ * atomic only up to PIPE_BUF bytes (4096 on Linux, 512 on macOS): a longer
+ * line is still one write, but the kernel may interleave another writer's
+ * bytes into it. */
+void mpi_put_line(int fd, const char *prefix, size_t prefix_len, const char *s, size_t n, char *buf, size_t cap);
+
+/* Tests only: when set, called after each write(2) of mpi_write_all (so after
+ * each piece of a line), so a test can write between the pieces as another
+ * process would. NULL (the default) in production. */
+extern void (*mpi_write_hook)(int fd, void *ctx);
+extern void *mpi_write_hook_ctx;
+
+/* ---- What the ranks compare ------------------------------------------------- */
+
+/* The bwa-mem3 variables (BWA_MEM3_*, BWAMEM3_*, BWA3_*) among the NAME=VALUE
+ * strings of `env` (an environ-style array, NULL-terminated), as NAME=VALUE:
+ * a launcher need not forward them to other nodes, and some change what is
+ * aligned. Not BWA_MEM3_MPI_*, which rank 0 reads and sends. */
+std::vector<std::string> mpi_bwa_environment(char *const *env);
+
+/* ---- The launch ---------------------------------------------------------------- */
+
+/* Whether the launcher says it started more than one process: the first of
+ * PMI_SIZE (Hydra, the launcher of MPICH and Intel MPI), OMPI_COMM_WORLD_SIZE
+ * (Open MPI) and MV2_COMM_WORLD_SIZE (an MPICH-derived library) among the
+ * NAME=VALUE strings of `env` (environ-style, NULL-terminated) whose value is
+ * a decimal number above 1, given in *name and *value. A missing, malformed, 0 or 1 value says
+ * nothing. When MPI sees one rank but this is true, the launcher and the MPI
+ * library do not match, and each process would run the whole job alone. */
+bool mpi_launcher_size_above_one(char *const *env, std::string *name, std::string *value);
+
+/* ---- BWA_MEM3_MPI_* ---------------------------------------------------------- */
+
+/* The value of a BWA_MEM3_MPI_* setting `value` (getenv; NULL or empty gives
+ * `dflt`): a decimal integer in [lo, hi], and when `pow2` a power of two.
+ * Returns 0 with *out set, or -1 with *out = dflt when the value is malformed
+ * (the caller warns). */
+int mpi_knob_value(const char *value, long long lo, long long hi, long long dflt, bool pow2, long long *out);
+
+/* ---- The output ----------------------------------------------------------------- */
+
+/* The directory of `path`: "." for a bare name, "/" for "/name". */
+std::string mpi_dir_of(const std::string &path);
+
+/* BWA_MEM3_MPI_FSYNC=1 on output descriptor `fd` at close: fsync a regular
+ * file, skip a confirmed non-regular one (a pipe, a terminal, a FIFO or a
+ * device has nothing to flush, and fsync fails on some: a pipe on Linux and
+ * macOS, a terminal on Linux). 0, or the errno of the fsync or of
+ * the fstat that could not tell the file's type (a failed check is not a
+ * licence to skip the flush). */
+int mpi_out_fsync(int fd);
+
+/* Tests only: the fsync mpi_out_fsync calls (fsync by default), so a test can
+ * count the calls and make one fail. */
+extern int (*mpi_fsync_fn)(int fd);
+
+/* Point standard error at `fd`, keeping the old one: 0, with a descriptor of
+ * the old standard error in *saved; or the errno of the dup or dup2 that
+ * failed, with standard error as it was and no descriptor left open by the
+ * call (`fd` stays open either way). */
+int mpi_redirect_stderr(int fd, int *saved);
+
+/* Remove the file named by `path` (a NUL-terminated buffer) if it names one:
+ * 0 when nothing is left (removed, already gone, or `path` is empty), and
+ * `path` is then emptied; else unlink's errno, and `path` is kept so the
+ * caller can name what was left. errno is preserved. Safe in a signal
+ * handler. */
+int mpi_tmp_remove(char *path);
+
+/* The temporary name of output `out` for process `pid`: `out` + ".mpi-tmp." +
+ * pid, in the same directory so that rename() replaces `out`. false when
+ * that name's last component would be longer than `name_max` bytes (the
+ * file system's NAME_MAX), or the whole longer than `path_max` - 1. */
+bool mpi_tmp_name(const std::string &out, long pid, long name_max, size_t path_max, std::string *tmp);
+
+/* The output's temporary name: try mpi_tmp_name's suffix first, then a compact
+ * "bwa-mem3.mpi-tmp.<pid>" in the same directory. false when neither fits.
+ * Creation must still use O_EXCL: a name that fits need not be available. */
+bool mpi_output_tmp_name(const std::string &out, long pid, long name_max, size_t path_max, std::string *tmp);
+
+/* ---- Shared-output identity -------------------------------------------------------
+ * Whether every peer's output descriptor is rank 0's temporary file. A fresh
+ * marker detects accidental same-name/different-file setups; it does not
+ * authenticate hostile nodes. Only rank 0 writes the marker (and flushes it);
+ * peers check it through the descriptor they keep, before any of them writes.
+ * The marker must stay until all have checked.
+ *
+ * Results: 0, a positive errno from the system, or one of these, which have
+ * no errno text: the descriptor is not a regular file, or it does not hold
+ * this run's marker (another file of the same name, or not visible yet). */
+enum { MPI_ID_NOT_REGULAR = -1, MPI_ID_MISMATCH = -2 };
+/* Where a peer's check stopped: opening the path, its file type, the marker. */
+enum { MPI_ID_PHASE_OPEN = 1, MPI_ID_PHASE_TYPE = 2, MPI_ID_PHASE_MARKER = 3 };
+
+/* 0 for a regular file, MPI_ID_NOT_REGULAR, or fstat's errno. */
+int mpi_regular_fd(int fd);
+
+/* A peer's descriptor for `path`: opened read-write, not following a link
+ * and not becoming a controlling terminal; a path that is missing (ENOENT,
+ * ESTALE) is retried every `poll_s` seconds for up to `wait_s`; any other
+ * error is returned at once. 0 with *fd open and *phase 0. Otherwise *phase
+ * is MPI_ID_PHASE_OPEN (the open failed, ELOOP for a link; *fd is -1) or
+ * MPI_ID_PHASE_TYPE (not a regular file, or fstat failed; *fd stays open for
+ * the caller to close), and the result says why. */
+int mpi_output_peer_open(const char *path, double wait_s, double poll_s, int *fd, int *phase);
+
+/* Tests only: when set, called after each attempt of mpi_output_peer_open or
+ * mpi_output_cookie_await that will be retried, before the wait, so a test can
+ * make the fixture appear only once the first attempt has failed. NULL (the
+ * default) in production. */
+extern void (*mpi_retry_hook)(void *ctx);
+extern void *mpi_retry_hook_ctx;
+
+struct mpi_output_cookie_t { unsigned char bytes[32]; };
+/* A fresh marker from `entropy` (getentropy's contract), or from
+ * /dev/urandom when that fails: 0 or the device's errno.
+ * mpi_output_cookie_generate uses the system's getentropy. */
+int mpi_output_cookie_generate_from(mpi_output_cookie_t *cookie, int (*entropy)(void *buf, size_t len));
+int mpi_output_cookie_generate(mpi_output_cookie_t *cookie);
+int mpi_output_cookie_write(int fd, const mpi_output_cookie_t &cookie);  /* pwrite at 0; offset unchanged */
+/* Read the marker through `fd`: 0, MPI_ID_NOT_REGULAR, MPI_ID_MISMATCH, or
+ * the read's errno. While what is read may be the marker not yet visible
+ * (its first bytes, if any, then zeros or the end of the file), as on a
+ * network file system that caches the file's size and pages, retry every
+ * `poll_s` seconds for up to `wait_s` (0: read once). Before each retry a fresh
+ * open of `path` makes such a client revalidate the file; it must be the
+ * same file (device and inode) as `fd`, or the result is MPI_ID_MISMATCH at
+ * once. Other bytes are another file: MPI_ID_MISMATCH without waiting. */
+int mpi_output_cookie_await(int fd, const char *path, const mpi_output_cookie_t &cookie, double wait_s,
+                            double poll_s);
+
+/* Why a peer could not verify the shared output file, for rank 0's warning:
+ * plain words for the MPI_ID_* results and a refused link, the system's text
+ * (after what failed) for any other errno. */
+std::string mpi_identity_reason(int phase, int rc);
+
+/* ---- Startup request admission ---------------------------------------------------
+ * Forward each rank's first request before any repeat. The driver calls answered
+ * for every CA_ASSIGN/CA_NO_MORE; after startup it does nothing. Callback and state are
+ * main-thread-only. After startup, requests go straight through to the callback;
+ * the coordinator then owns pending/no-more validation as usual. */
+class mpi_startup_requests {
+public:
+    typedef void (*forward_t)(void *ctx, int rank);
+    void init(size_t n_ranks);
+    bool active() const { return n_first_ < states_.size(); }
+    /* NULL on success (forwarded or deferred), otherwise a static diagnostic.
+     * At most one deferred request per rank; init reserves all queue storage. */
+    const char *request(int rank, forward_t forward, void *ctx);
+    void answered(int rank, bool no_more);
+private:
+    enum { UNSEEN, ANSWERED, PENDING, NO_MORE };
+    std::vector<char> states_;
+    size_t n_first_ = 0;
+    std::vector<int> deferred_;
+};
+
+/* ---- The scanner's spool ----------------------------------------------------------
+ * The bytes of one input the scanner has read and not yet handed out: every
+ * byte the reader reads is appended, and each batch's range is taken off the
+ * front, as batch ranges tile the input. The held bytes start at buf + head:
+ * a take copies only its batch and advances head, and an append moves the
+ * held bytes to the front only when it needs the room, so many small batches
+ * out of one large read do not copy the rest of the read each time. */
+struct mpi_spool_t {
+    char *buf = NULL;
+    size_t head = 0;     /* the held bytes are buf[head, head + len) */
+    size_t len = 0, cap = 0;
+    uint64_t base = 0;   /* input offset of buf[head] */
+};
+
+/* Append `n` bytes. 0, or ENOMEM. */
+int mpi_spool_append(mpi_spool_t *s, const void *p, size_t n);
+
+/* Take the bytes [ubeg, uend) off the front into *out (malloc'd, the caller
+ * frees it; NULL for an empty range). 0; -1 when the range is not the next
+ * bytes held (ubeg is not the spool's base, or it ends past them); ENOMEM. */
+int mpi_spool_take(mpi_spool_t *s, uint64_t ubeg, uint64_t uend, char **out);
+
+/* Free what the spool holds. */
+void mpi_spool_free(mpi_spool_t *s);
+
+#endif
