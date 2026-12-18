@@ -855,6 +855,43 @@ release wrote `MAPQ` above 60 or no `AS` on 2.6–3.2% of reads, and those were 
 the fix changes. Pinned by `test/unit/test_mem_pair_negative_score.cpp`, which fails on aarch64
 without the fix.
 
+## `--meth` seed prune lost the primary-assembly hit of a read from an ALT copy ([#908](https://github.com/fg-labs/bwa-mem3/issues/908), [#1023](https://github.com/fg-labs/bwa-mem3/pull/1023))
+
+Reported in [#908](https://github.com/fg-labs/bwa-mem3/issues/908) (item 31) and first addressed
+in [#962](https://github.com/fg-labs/bwa-mem3/pull/962) by @BenjaminDEMAILLE, whose fixture pins
+it.
+
+`--meth` turns on the `--meth-seed-prune=spec30` seed prune by default. The prune keeps each
+read's longest seed and drops short seeds that hit more than one place. A read from an ALT copy
+matches it exactly, so its longest seed is the ALT one, while the seeds it shares with the
+primary assembly can all be short: the prune dropped them, and the primary hit was never found.
+With an ALT copy at about 2% divergence that `.alt` lists without a lift, both ends of a pair
+from it went to the ALT at `MAPQ` 60 with `XS:i:0` instead of chr1 (`pa:f`) with the ALT hit as
+a secondary record; `-j` gave `MAPQ` 60 with no `XA` entry for chr1 instead of 43 with one; and
+`--alt-project primary` wrote both ends unmapped (`77`/`141` with `OA:Z`).
+
+The prune stays on. On an index with a `.alt`, a read whose pruned alignment is left with a live
+ALT hit, one that no primary-assembly hit of equal or higher score overlaps, is aligned again
+without the prune, with its mate, also under `-j`. No template is written from an alignment that
+had a live ALT hit unless it was aligned without the prune, so with `-I` pinned each template's
+records equal those of the bare prune or of `--meth-seed-prune=off`.
+`BWAMEM3_METH_PRUNE_ALT_REALIGN=off` restores the bare prune for A/B. The
+[features note](features.md#with-alt-contigs-the-prunes-alt-realign) has the rule in full.
+
+Scope: **`--meth` with a seed prune, on an index with a `.alt` only**, and there, with `-I`
+pinned, only the realigned templates. Without `-I` the realigned templates' regions also feed the
+insert-size estimate, which sets the proper-pair bounds of every pair in the batch (and, under
+`--extend-mate-concordant`, the next batch's chain cap), so a template that was not realigned can
+change too. Without a `.alt`, and on every non-`--meth` run, nothing is realigned, so output is
+byte-identical by construction. In the features note's run (an EM-seq library, 5.18 M read pairs
+of up to 75 bases, hs38DH; Apple M3 Ultra, arm64 NEON tier, Apple clang 21, `-t 16`), 0.24%
+of reads are realigned, for 25.8 s wall against 25.6 s without the realign, and the pairs with a
+primary record on an ALT contig that `--meth-seed-prune=off` places on the primary assembly go
+from 97 to 0. Pinned by the
+seed-prune block of `test/regression/meth_alt_project.sh` and by
+`test/regression/meth_seed_prune_alt.sh`, both of which fail without the fix, and by
+`test/unit/test_meth_alt_live.cpp`.
+
 ## Mate rescue lost hits in a lane group with a window longer than 32767 rows ([#810](https://github.com/fg-labs/bwa-mem3/issues/810))
 
 The batched mate-rescue kernels (`kswv`, 8- and 16-bit, every tier) score a group of rescue jobs
@@ -1189,6 +1226,7 @@ shipped, because parity with that release is its contract (see
 | Suffix-array sentinel offset in the prefetch lookup | [#469](https://github.com/fg-labs/bwa-mem3/pull/469) | — | fork-only; `--compat=bwa-mem2` reproduces bwa-mem2 |
 | A read base `-` is scored as `N` | [#639](https://github.com/fg-labs/bwa-mem3/pull/639) | — | fork-only, also under `--compat` (reads containing `-` only; upstream scores it by an out-of-row matrix read and prints a NUL in SEQ; input with no `-` byte-identical by construction; other pairs in a batch with `-` reads can change only through the insert-size estimate) |
 | `--meth` pair with a negative-score end on aarch64 | [#659](https://github.com/fg-labs/bwa-mem3/pull/659) | — | fork-only (`--meth` paired-end on aarch64 only, where a read with a negative-score end paired at `MAPQ` 191/209 with no `AS`; it now scores as x86 builds did; x86 and non-`--meth` output byte-identical by construction — see the correctness note above) |
+| `--meth` seed prune lost the primary-assembly hit of a read from an ALT copy | [#1023](https://github.com/fg-labs/bwa-mem3/pull/1023) | — | fork-only (reported in [#908](https://github.com/fg-labs/bwa-mem3/issues/908), first addressed in [#962](https://github.com/fg-labs/bwa-mem3/pull/962); `--meth` with a seed prune on an index with a `.alt` only: a read left with a live ALT hit is realigned without the prune, with its mate, and with `-I` pinned each template then equals the pruned alignment or `--meth-seed-prune=off`'s; without `-I`, other pairs in a batch with a realigned template can change through the insert-size estimate; `BWAMEM3_METH_PRUNE_ALT_REALIGN=off` restores the bare prune; without a `.alt`, byte-identical by construction) |
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |

@@ -3969,6 +3969,24 @@ static inline bool meth_seed_filter_enabled()
  *               regime B (M >= T) keeps iff (len >= L) OR
  *               (SA-count == 1 AND len >= U).               [T=30,L=25,U=22]
  * The read's longest SMEM is always kept (never empty a read's rid-group).
+ *
+ * ALT realign. The prune keeps a read's longest seed and drops the short
+ * repetitive ones. A read from an ALT copy matches that copy exactly, so its
+ * longest seed is the ALT one, while the seeds it shares with the primary
+ * assembly can all be short: the pruned read then never finds its
+ * primary-assembly hit. So when the index has a .alt (opt->meth_prune_alt), a
+ * read whose pruned alignment is left with a live ALT region
+ * (mem_meth_alt_live) is aligned again without the prune, with its mate under
+ * paired-end, and that result replaces the pruned one
+ * (worker_meth_alt_realign). The test reads the read's own regions once they
+ * are extended and deduplicated: before any --alt-project lift, and before
+ * mate rescue, whose hits it does not see. Invariant: no template is written
+ * from an alignment that had a live ALT region unless it was aligned without
+ * the prune. Every template's seeding, chaining and extension is therefore
+ * either the pruned one or exactly --meth-seed-prune=off's (with -I pinned,
+ * so are its records); without a .alt nothing is realigned.
+ * BWAMEM3_METH_PRUNE_ALT_REALIGN=off (or 0) turns the realign off (the bare
+ * rule, for A/B).
  * Thresholds overridable via BWAMEM3_METH_PRUNE_{T,L,U,KB} (integer 1..4096;
  * a malformed value warns to stderr and keeps the default). */
 static int meth_prune_env_int(const char *name, int def)
@@ -4006,6 +4024,24 @@ static inline int meth_prune_env_mode_override()
     }();
     return ov;
 }
+/* BWAMEM3_METH_PRUNE_ALT_REALIGN=off (or 0): leave the seed prune's ALT realign
+ * off (the bare rule, for A/B), the spelling BWAMEM3_METH_SEED_PRUNE takes for
+ * off. Unset, empty, on or 1: on. Any other value warns once and keeps it on,
+ * so a misspelt A/B arm is not silently the realign. A magic static, like
+ * meth_prune_env_mode_override, so the parse and warning run once. */
+static inline bool meth_prune_alt_realign_env_on()
+{
+    static const bool on = []() {
+        const char *e = getenv("BWAMEM3_METH_PRUNE_ALT_REALIGN");
+        if (e == NULL || *e == '\0') return true;
+        if (strcmp(e, "off") == 0 || strcmp(e, "0") == 0) return false;
+        if (strcmp(e, "on") == 0 || strcmp(e, "1") == 0) return true;
+        fprintf(stderr, "[W::meth-seed-prune] ignoring BWAMEM3_METH_PRUNE_ALT_REALIGN='%s' "
+                        "(want off|0|on|1); the ALT realign stays on\n", e);
+        return true;
+    }();
+    return on;
+}
 static inline int meth_seed_prune_mode(const mem_opt_t *opt, int *T, int *L, int *U, int *Kb)
 {
     /* Thresholds: compile-time defaults, env-overridable (validated) for A/B.
@@ -4025,13 +4061,27 @@ static inline int meth_seed_prune_mode(const mem_opt_t *opt, int *T, int *L, int
 }
 
 /* BWAMEM3_METH_SEED_PRUNE_STATS=1: sum input vs kept SMEMs across all pruned
- * batches and print the pruned fraction once at exit. Measurement only (a
+ * batches and print the pruned fraction once at exit, with the ALT realign's
+ * counts: alt_fired_reads, the reads whose pruned alignment had a live ALT
+ * region, alt_realigned_reads, the reads aligned again without the prune
+ * (those and, under paired-end, their mates), and alt_split_rounds, the
+ * extension rounds whose realigned reads took more than one BATCH_SIZE kernel
+ * call (so a test can see that path ran). The SMEM counts cover the pruned
+ * pass only: a realigned read's unpruned seeds are not added. Other diagnostics
+ * fed from inside mem_kernel1_core/mem_kernel2_core (the per-read
+ * BWAMEM3_ALT_PROJECT_TRACE rows, the chain and BWAMEM3_DEDUP_STATS counters)
+ * see a realigned read twice, the discarded pruned pass first and the realign
+ * second; only the projection trace's read and snapshot counts are corrected
+ * (mem_meth_project_replace). Measurement only (a
  * single cached-bool branch per pruned batch, inert unless armed); mirrors the
  * BWAMEM3_DEDUP_STATS dumper. Lets a test prove the prune actually removes
  * seeds -- an identity/placement-invariance check alone passes even if the
  * prune silently became a no-op. */
 static std::atomic<uint64_t> g_meth_prune_total{0};
 static std::atomic<uint64_t> g_meth_prune_kept{0};
+static std::atomic<uint64_t> g_meth_prune_alt_fired{0};
+static std::atomic<uint64_t> g_meth_prune_alt_realigned{0};
+static std::atomic<uint64_t> g_meth_prune_alt_split{0};
 static inline bool meth_prune_stats_on()
 {
     static const bool on = []() {
@@ -4045,9 +4095,13 @@ static struct MethPruneStatsDumper {
         if (!meth_prune_stats_on()) return;
         uint64_t t = g_meth_prune_total.load(), k = g_meth_prune_kept.load();
         fprintf(stderr,
-            "[meth-seed-prune-stats] total_smem=%llu kept_smem=%llu pruned_frac=%.4f\n",
+            "[meth-seed-prune-stats] total_smem=%llu kept_smem=%llu pruned_frac=%.4f "
+            "alt_fired_reads=%llu alt_realigned_reads=%llu alt_split_rounds=%llu\n",
             (unsigned long long)t, (unsigned long long)k,
-            t ? 1.0 - (double)k / (double)t : 0.0);
+            t ? 1.0 - (double)k / (double)t : 0.0,
+            (unsigned long long)g_meth_prune_alt_fired.load(),
+            (unsigned long long)g_meth_prune_alt_realigned.load(),
+            (unsigned long long)g_meth_prune_alt_split.load());
     }
 } g_meth_prune_stats_dumper;
 
@@ -4380,7 +4434,8 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                      mem_seed_t *seedBuf,
                      int64_t seedBufSize,
                      SMEM *matchArray,
-                     int64_t num_smem)
+                     int64_t num_smem,
+                     int meth_no_prune)
 {
     int b, e, l_rep, size = 0;
     int64_t i, pos = 0;
@@ -4437,10 +4492,13 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
      * keeps each read's longest SMEM, so no read's rid-group is emptied (the loop
      * below maps chains by read-run position). Only active under --meth with a
      * remap bns; OFF (--meth-seed-prune=off) is byte-identical to the pre-prune
-     * seeding. Default is SPEC30 under --meth (set in fastmap.cpp). */
+     * seeding. Default is SPEC30 under --meth (set in fastmap.cpp). meth_no_prune
+     * is the ALT realign's second pass: the caller's choice, passed down rather
+     * than read from thread state, so the mode a call runs is in its arguments. */
     {
         int mp_T, mp_L, mp_U, mp_Kb;
         int mp_mode = meth_seed_prune_mode(opt, &mp_T, &mp_L, &mp_U, &mp_Kb);
+        if (meth_no_prune) mp_mode = MEM_METH_PRUNE_OFF;
         if (meth_remap && mp_mode != MEM_METH_PRUNE_OFF && num_smem > 0)
             num_smem = meth_prune_compact(matchArray, num_smem,
                                           mp_mode, mp_T, mp_L, mp_U, mp_Kb);
@@ -4920,7 +4978,8 @@ int mem_kernel1_core(FMI_search *fmi,
                      mem_cache *mmc,
                      int tid,
                      const bntseq_t *meth_orig_bns,
-                     const uint8_t  *meth_orig_pac)
+                     const uint8_t  *meth_orig_pac,
+                     int meth_no_prune)
 {
     /* D3 (--meth, PR-3): in --meth chaining/filtering run in ORIGINAL coords;
      * outside --meth (or if a handle is missing) fall back to the seed index so
@@ -5007,7 +5066,8 @@ int mem_kernel1_core(FMI_search *fmi,
                     seedBuf,
                     seedBufSize,
                     matchArray,
-                    num_smem);
+                    num_smem,
+                    meth_no_prune);
 
     printf_(VER, "5. Done mem_chain..\n");
     tprof[MEM_CHAIN][tid] += __rdtsc() - tim;
@@ -5075,6 +5135,23 @@ int mem_kernel1_core(FMI_search *fmi,
     return 1;
 }
 
+int mem_meth_alt_live(const mem_opt_t *opt, const uint8_t *is_alt_contig, const mem_alnreg_v *regs)
+{
+    if (is_alt_contig == NULL) return 0;
+    for (size_t i = 0; i < regs->n; ++i) {
+        const mem_alnreg_t *a = &regs->a[i];
+        if (a->rid < 0 || !is_alt_contig[a->rid]) continue;
+        bool shadowed = false;
+        for (size_t j = 0; j < regs->n && !shadowed; ++j) {
+            const mem_alnreg_t *p = &regs->a[j];
+            if (p->rid < 0 || is_alt_contig[p->rid] || p->score < a->score) continue;
+            shadowed = mem_alnreg_qoverlap(p, a, opt->mask_level);
+        }
+        if (!shadowed) return 1;
+    }
+    return 0;
+}
+
 int mem_kernel2_core(FMI_search *fmi,
                      const mem_opt_t *opt,
                      bseq1_t *seq_,
@@ -5086,7 +5163,9 @@ int mem_kernel2_core(FMI_search *fmi,
                      int tid,
                      const bntseq_t *meth_orig_bns,
                      const uint8_t  *meth_orig_pac,
-                     mem_alnreg_t *alt_oa, mem_alnreg_v *alt_src)
+                     mem_alnreg_t *alt_oa, mem_alnreg_v *alt_src,
+                     uint8_t *meth_alt_live,
+                     int meth_realign)
 {
     int i;
     /* D3 (--meth, PR-3): extension/dedup must run in ORIGINAL coords. ref_string
@@ -5212,6 +5291,11 @@ int mem_kernel2_core(FMI_search *fmi,
             if (p->rid >= 0 && aln_bns->anns[p->rid].is_alt)
                 p->is_alt = 1;
         }
+        /* The seed prune's ALT realign reads its trigger here: the regions are
+         * final, and still on the contigs they aligned to (the --alt-project
+         * lift and drop below move or remove the ALT ones). */
+        if (meth_alt_live)
+            meth_alt_live[l] = (uint8_t) mem_meth_alt_live(opt, opt->meth_prune_alt, &regs[l]);
         if (opt->alt_lift && meth_mapq_conversion_blind(opt)) {
             xassert(alt_src != NULL, "projection/blind requires ALT source slots");
             mem_meth_project_capture(&regs[l], &alt_src[l]);
@@ -5220,7 +5304,9 @@ int mem_kernel2_core(FMI_search *fmi,
          * primary marking and pairing (and before the shrink below, since the
          * lift can drop regions). Off by default (alt_lift == NULL). */
         if (opt->alt_lift)
-            regs[l].n = mem_alt_project(opt, aln_bns, regs[l].n, regs[l].a, seq_[l].name, seq_[l].id);
+            regs[l].n = mem_alt_project(opt, aln_bns, regs[l].n, regs[l].a, seq_[l].name, seq_[l].id,
+                                        MEM_ALT_PASS_REAL,
+                                        meth_realign ? MEM_ALT_TRACE_REALIGN : MEM_ALT_TRACE_INITIAL);
         /* --alt-project primary: nothing downstream (primary marking, pestat,
          * rescue, pairing, XA/SA, the writers) may see a region still on an ALT
          * contig, so drop them here, keeping the best aside for OA:Z in the
@@ -5348,7 +5434,7 @@ static inline mem_seed_t *worker_seed_window(const worker_t *w, int tid, int blk
          + ((size_t) tid * worker_xbatch_ext(w) + blk) * BATCH_SIZE * AVG_SEEDS_PER_READ;
 }
 
-static void worker_aln(void *data, int seq_id, int batch_size, int tid)
+static void worker_aln(void *data, int seq_id, int batch_size, int tid, uint8_t *meth_alt_live)
 {
     worker_t *w = (worker_t*) data;
 
@@ -5370,9 +5456,96 @@ static void worker_aln(void *data, int seq_id, int batch_size, int tid)
                      tid,
                      w->meth_orig_bns, w->meth_orig_pac,
                      w->alt_oa ? w->alt_oa + seq_id : NULL,
-                     w->alt_src ? w->alt_src + seq_id : NULL);
+                     w->alt_src ? w->alt_src + seq_id : NULL,
+                     meth_alt_live);
     printf_(VER, "11. Done mem_kernel2_core....\n");
 
+}
+
+/* Whether this run realigns, without the --meth seed prune, the reads the prune
+ * leaves with a live ALT region: --meth with a prune in effect, on an index
+ * whose .alt lists a contig (the meth_prune_alt snapshot, so also under -j),
+ * unless BWAMEM3_METH_PRUNE_ALT_REALIGN is off or 0. */
+static inline bool worker_meth_alt_realign_on(const worker_t *w)
+{
+    /* main_mem sets meth_prune_alt only under --meth with an original bns. */
+    int T, L, U, Kb;
+    return w->opt->meth_prune_alt != NULL
+        && meth_seed_prune_mode(w->opt, &T, &L, &U, &Kb) != MEM_METH_PRUNE_OFF
+        && meth_prune_alt_realign_env_on();
+}
+
+static void mem_meth_project_replace(mem_alnreg_v *snapshot);
+
+/* The seed prune's ALT realign for one extension round, reads [seq_id, seq_id + n)
+ * of which alt_live[0, n) marks those mem_kernel2_core left with a live ALT
+ * region. Each marked read, and under paired-end its mate (the round starts on
+ * a pair, so the mate is the sibling index; a trailing read without one, in an
+ * odd paired-end input, goes alone, as mem_kernel1_core treats it), is seeded
+ * and chained again with the prune off and extended, in order and at most
+ * BATCH_SIZE at a time, and its regions and --alt-project side slots replace
+ * the pruned ones. Mates go together because seeding caps a read's chains
+ * against its mate's (--extend-mate-concordant) and the pair is then scored as
+ * one.
+ *
+ * A realigned read's result is the one --meth-seed-prune=off computes for it:
+ * seeding, chaining and extension depend on no read but the mate, and the mate
+ * is realigned with it. The round's own kernel2 call has freed its chains, so
+ * this thread's chain window and first seed window are free to reuse. The reads
+ * are passed as struct copies (as worker_bwt_memo does): their bases are already
+ * 2-bit, which the in-place conversion in mem_kernel1_core leaves as they are.
+ *
+ * Under --dedup-reads a duplicate pair has no regions yet, so it is never
+ * marked: its representative is realigned here and worker_copy_regs then copies
+ * the result, as for any other pair. */
+static void worker_meth_alt_realign(worker_t *w, int seq_id, int n, int tid, const uint8_t *alt_live)
+{
+    static thread_local std::vector<int> picked;
+    static thread_local std::vector<bseq1_t> reads;
+    static thread_local std::vector<mem_alnreg_v> regs;
+    static thread_local std::vector<mem_alnreg_t> oa;
+    static thread_local std::vector<mem_alnreg_v> src;
+    const bool pe = (w->opt->flag & MEM_F_PE) != 0;
+    xassert(!pe || (seq_id & 1) == 0, "ALT realign: a paired-end round starts mid-pair");
+    uint64_t n_fired = 0;
+    picked.clear();
+    for (int l = 0; l < n; ++l) {
+        n_fired += alt_live[l];
+        if (alt_live[l] || (pe && (l ^ 1) < n && alt_live[l ^ 1])) picked.push_back(l);
+    }
+    if (picked.empty()) return;
+    if (meth_prune_stats_on()) {
+        g_meth_prune_alt_fired.fetch_add(n_fired, std::memory_order_relaxed);
+        g_meth_prune_alt_realigned.fetch_add((uint64_t) picked.size(), std::memory_order_relaxed);
+        if (picked.size() > (size_t) BATCH_SIZE)
+            g_meth_prune_alt_split.fetch_add(1, std::memory_order_relaxed);
+    }
+    mem_chain_v *cw = worker_chain_window(w, tid);
+    for (size_t off = 0; off < picked.size(); off += BATCH_SIZE) {
+        const int m = (int) std::min<size_t>(BATCH_SIZE, picked.size() - off);
+        reads.resize(m);
+        regs.assign(m, mem_alnreg_v{});
+        oa.assign(m, mem_alnreg_t{});
+        src.assign(m, mem_alnreg_v{});
+        for (int j = 0; j < m; ++j) reads[j] = w->seqs[seq_id + picked[off + j]];
+        mem_kernel1_core(w->fmi, w->opt, reads.data(), m, cw, worker_seed_window(w, tid, 0),
+                         w->seed_scratch_size, &w->mmc, tid, w->meth_orig_bns, w->meth_orig_pac,
+                         /* meth_no_prune */ 1);
+        mem_kernel2_core(w->fmi, w->opt, reads.data(), regs.data(), m, cw, &w->mmc,
+                         mem_aln_ref_string(w), tid, w->meth_orig_bns, w->meth_orig_pac,
+                         w->alt_oa ? oa.data() : NULL, w->alt_src ? src.data() : NULL,
+                         /* meth_alt_live */ NULL, /* meth_realign */ 1);
+        for (int j = 0; j < m; ++j) {
+            const int g = seq_id + picked[off + j];
+            free(w->regs[g].a);
+            w->regs[g] = regs[j];
+            if (w->alt_oa) w->alt_oa[g] = oa[j];
+            if (w->alt_src) {
+                mem_meth_project_replace(&w->alt_src[g]);
+                w->alt_src[g] = src[j];
+            }
+        }
+    }
 }
 
 
@@ -5513,10 +5686,15 @@ static int64_t mem_ext_round_seeds(void)
  *
  * Byte-identical: chaining is per read, the chains and seeds are the same
  * whichever window holds them, and every read's extension is independent of
- * which reads share its round. */
+ * which reads share its round.
+ *
+ * Under --meth with a seed prune on an index with a .alt, each round is followed
+ * by the prune's ALT realign (worker_meth_alt_realign). */
 static void worker_bwt_aln(void *data, int seq_id, int batch_size, int tid)
 {
     worker_t *w = (worker_t*) data;
+    static thread_local std::vector<uint8_t> alt_live;
+    const bool alt_realign = worker_meth_alt_realign_on(w);
     xassert(batch_size <= BATCH_SIZE * worker_xbatch_ext(w),
             "align item exceeds the per-thread chain window (BATCH_SIZE * xbatch_ext)");
     const int64_t budget = mem_ext_round_seeds();
@@ -5535,7 +5713,10 @@ static void worker_bwt_aln(void *data, int seq_id, int batch_size, int tid)
                 seeds += cw[l].a[k].n;
             }
         if (off + n < batch_size && (budget == 0 || seeds < budget)) continue;
-        worker_aln(w, seq_id + rstart, off + n - rstart, tid);
+        const int rn = off + n - rstart;
+        if (alt_realign) alt_live.assign(rn, 0);
+        worker_aln(w, seq_id + rstart, rn, tid, alt_realign ? alt_live.data() : NULL);
+        if (alt_realign) worker_meth_alt_realign(w, seq_id + rstart, rn, tid, alt_live.data());
         rstart = off + n;
         rblk = blk + 1;
         seeds = 0;
@@ -6415,16 +6596,11 @@ static void mem_mark_primary_se_core(const mem_opt_t *opt, int n, mem_alnreg_t *
     for (i = 1; i < n; ++i) {
         for (k = 0; k < z->n; ++k) {
             int j = z->a[k];
-            int b_max = a[j].qb > a[i].qb? a[j].qb : a[i].qb;
-            int e_min = a[j].qe < a[i].qe? a[j].qe : a[i].qe;
-            if (e_min > b_max) { // have overlap
-                int min_l = a[i].qe - a[i].qb < a[j].qe - a[j].qb? a[i].qe - a[i].qb : a[j].qe - a[j].qb;
-                if (e_min - b_max >= min_l * opt->mask_level) { // significant overlap
-                    if (a[j].sub == 0) a[j].sub = a[i].score;
-                    if (a[j].score - a[i].score <= tmp && (a[j].is_alt || !a[i].is_alt))
-                        ++a[j].sub_n;
-                    break;
-                }
+            if (mem_alnreg_qoverlap(&a[j], &a[i], opt->mask_level)) { // significant overlap
+                if (a[j].sub == 0) a[j].sub = a[i].score;
+                if (a[j].score - a[i].score <= tmp && (a[j].is_alt || !a[i].is_alt))
+                    ++a[j].sub_n;
+                break;
             }
         }
         if (k == z->n) kv_push(int, *z, i);
@@ -7933,6 +8109,20 @@ void mem_meth_project_release(mem_alnreg_v *snapshot)
         meth_project_stats.live.fetch_sub(snapshot->n * sizeof(mem_alnreg_t), std::memory_order_relaxed);
     free(snapshot->a);
     *snapshot = {};
+}
+
+/* Release a snapshot a second capture of the same read replaces (the seed
+ * prune's ALT realign), taking the first capture back out of the opt-in
+ * projection trace's read and snapshot counts so each read is counted once. The
+ * caller installs the replacement. */
+static void mem_meth_project_replace(mem_alnreg_v *snapshot)
+{
+    if (snapshot == NULL) return;
+    if (meth_project_trace_enabled()) {
+        meth_project_stats.reads.fetch_sub(1, std::memory_order_relaxed);
+        if (snapshot->a) meth_project_stats.snapshots.fetch_sub(1, std::memory_order_relaxed);
+    }
+    mem_meth_project_release(snapshot);
 }
 
 void mem_meth_project_capture(const mem_alnreg_v *regions, mem_alnreg_v *snapshot)

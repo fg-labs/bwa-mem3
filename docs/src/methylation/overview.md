@@ -308,6 +308,15 @@ hits. An ALT duplicate is not another primary-assembly competitor, but this
 does not guarantee a particular MAPQ: genuine ambiguity between primary loci
 and other MAPQ rules still apply.
 
+The [`--meth-seed-prune`](../whats-different/features.md#--meth-seed-prune-bisulfite-seed-prune)
+seed prune stays on with a `.alt`, also under `-j`. A read it leaves with an ALT hit that no
+primary-assembly hit of equal or higher score overlaps is aligned again without the prune, with
+its mate, so the prune cannot hide the primary-assembly hit of a read from an ALT copy. On an
+EM-seq library (5.18 M read pairs of up to 75 bases, hs38DH; Apple M3 Ultra, arm64 NEON tier, Apple
+clang 21, `-t 16`) this realigns 0.24% of reads; see the
+[features note](../whats-different/features.md#with-alt-contigs-the-prunes-alt-realign) for the
+rule and its cost.
+
 Ordinary ALT awareness does not lift ALT alignments onto the primary assembly
 or restrict output to primary contigs. For that, opt into
 [`--alt-project keep-alt` or `--alt-project primary`](../cli/mem.md#--alt-project-mode--let-alt-haplotypes-decide-placement);
