@@ -59,10 +59,10 @@ jobs:
       - name: Build
         run: |
           # The container runs as root over a workspace the runner created;
-          # without this, `git describe` refuses the repository and the version
-          # line falls back. The submodules are checked separately: refused
-          # there, the Makefile's source stamps warn and fall back to each
-          # library's version line.
+          # without this, git refuses the repository and the version line drops
+          # its -<sha>[-dirty] suffix. The submodules are checked separately:
+          # refused there, the Makefile's source stamps warn and fall back to
+          # each library's version line.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/*"
           make -j"$(nproc)" CC=clang CXX=clang++ USE_MIMALLOC=1

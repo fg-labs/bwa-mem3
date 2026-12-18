@@ -307,10 +307,12 @@ jobs:
         # the underlying issue is fixed.
         #
         # The trailing assertion is the second half of the single-source
-        # contract: the binary's reported version must start with
-        # version.txt's content (allowing an optional dev suffix). If
-        # Makefile / scripts/version.sh ever drifts from version.txt
-        # this catches it before the asset uploads.
+        # contract: the binary's reported version must be exactly
+        # version.txt's content. The tarball has no .git, and
+        # scripts/version.sh prints the bare version for such a tree, so
+        # any suffix means the script or Makefile drifted from version.txt
+        # (or the tarball picked up git metadata) and fails before the
+        # asset uploads.
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
@@ -348,15 +350,11 @@ jobs:
           # 3.3.x") to stderr. With `2>&1` the banner can flush first
           # and `head -1` then captures the wrong line.
           got=$(./bwa-mem3 version 2>/dev/null | head -1)
-          case "$got" in
-            "$VERSION"|"$VERSION"-*)
-              echo "bwa-mem3 version OK: $got"
-              ;;
-            *)
-              echo "::error::bwa-mem3 reports '$got', expected '$VERSION' or '$VERSION-<suffix>' (Makefile / scripts/version.sh drifted from version.txt)"
-              exit 1
-              ;;
-          esac
+          if [ "$got" != "$VERSION" ]; then
+            echo "::error::bwa-mem3 reports '$got', expected exactly '$VERSION' (a source tarball gets the bare version; Makefile / scripts/version.sh drifted from version.txt)"
+            exit 1
+          fi
+          echo "bwa-mem3 version OK: $got"
 
       - name: Compute sha256
         # sha256sum is the Linux coreutils idiom and matches the tool
