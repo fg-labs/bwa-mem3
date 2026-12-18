@@ -1,8 +1,9 @@
 // test/unit/test_diag_excursions_vec.cpp
 //
-// Gate for the int16-lane form of bwa_global_diag_certified's excursion scan (src/bwa.cpp): on
-// every tier with a vector form, the vector form (wherever the predicate the dispatch shares with
-// the hook lets it run) and the dispatched scan must return the scalar scan's answer. The
+// Gate for the int16-lane form of bwa_global_diag_certified's excursion scan
+// (src/cigar_cert.cpp): on every tier with a vector form, the vector form (wherever the
+// predicate the dispatch shares with the hook lets it run) and the dispatched scan must return
+// the scalar scan's answer. The
 // inputs are near-diagonal pairs (a query copied from the reference with sparse substitutions,
 // N bases and short shifted runs, so walks run across the whole read), periodic references (so
 // shifted diagonals score), and fully random pairs, under the default matrix, random

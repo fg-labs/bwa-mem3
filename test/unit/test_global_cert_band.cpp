@@ -1,6 +1,6 @@
 // test/unit/test_global_cert_band.cpp
 //
-// Gate for bwa_global_cert_band (src/bwa.cpp): ksw_global2 must return the same
+// Gate for bwa_global_cert_band (src/cigar_cert.cpp): ksw_global2 must return the same
 // score and CIGAR at the certified band kc as at any wider band, and for two
 // equal-length sequences at kc == 0 the result must be the ungapped alignment.
 // That is what lets bwa_gen_cigar3 run the CIGAR DP at min(w, kc) (or skip it at
