@@ -68,6 +68,11 @@
 #           =268435456 (the accepted range's ends) give the default run's SAM with
 #           no warning, as does -o; a value that is not 0 or a byte count in
 #           4096..268435456 is reported on stderr and the default kept.
+#   -o -    writes the default run's SAM to stdout, as under --bam, and creates
+#           no file named - in the working directory; -o ./- writes that SAM to
+#           a file named - and nothing to stdout; under --compat=bwa-mem, -o -
+#           writes that mode's stdout SAM. That -o - is not refused when the
+#           reads are a file named - (#930) is checked by mem_output_alias.sh.
 #   -p      interleaved pairs with a single-end read between them: the single
 #           read stays in its input position as a single-end record; without
 #           it, -p on one interleaved file equals the two-file run byte for
@@ -567,6 +572,24 @@ for leg in obuf0:0 obuf4k:4096 obuf_max:268435456; do
 done
 mem_cli_mem "$tier" "$work/obuf.log" -o "$work/obuf_o.sam" "$ref" "$work/fmt.fq"
 mem_cli_same_file "-o with the default buffer gives the stdout SAM" "$sam" "$work/obuf_o.sam"
+(cd "$work" && mem_cli_mem "$tier" "$(out o_dash)" -o - "$ref" "$work/fmt.fq")
+mem_cli_same_file "-o - writes the SAM to stdout" "$sam" "$(out o_dash)"
+o_dash_file=no
+[[ -e $work/- ]] && o_dash_file=yes
+mem_cli_expect "-o - creates no file named -" no "$o_dash_file"
+mkdir "$work/dot_dash"
+(cd "$work/dot_dash" && mem_cli_mem "$tier" "$(out o_dot_dash)" -o ./- "$ref" "$work/fmt.fq")
+mem_cli_same_file "-o ./- writes the SAM to a file named -" "$sam" "$work/dot_dash/-"
+o_dot_dash_stdout=empty
+[[ -s $(out o_dot_dash) ]] && o_dot_dash_stdout=nonempty
+mem_cli_expect "-o ./- writes nothing to stdout" empty "$o_dot_dash_stdout"
+mem_cli_mem "$tier" "$(out compat_mem)" --compat=bwa-mem "$ref" "$work/fmt.fq"
+mkdir "$work/dash_compat"
+(cd "$work/dash_compat" && mem_cli_mem "$tier" "$(out compat_o_dash)" --compat=bwa-mem -o - "$ref" "$work/fmt.fq")
+mem_cli_same_file "--compat=bwa-mem -o - writes that mode's SAM to stdout" "$(out compat_mem)" "$(out compat_o_dash)"
+o_dash_file=no
+[[ -e $work/dash_compat/- ]] && o_dash_file=yes
+mem_cli_expect "--compat=bwa-mem -o - creates no file named -" no "$o_dash_file"
 for v in abc 4095 -1 268435457; do
     BWA_MEM3_OUT_BUFFER="$v" mem_cli_mem "$tier" "$(out obuf_bad)" "$ref" "$work/fmt.fq"
     mem_cli_same_file "BWA_MEM3_OUT_BUFFER=$v keeps the default: same SAM" "$sam" "$(out obuf_bad)"

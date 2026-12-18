@@ -3624,9 +3624,9 @@ jobs:
 
       - name: Run the mem -o alias regression with coverage
         # main_mem's -o alias check (src/fastmap.cpp) runs only inside
-        # `bwa-mem3 mem`; this regression drives its refusals, its skips
-        # (stdin, `-o -` under --bam/--meth) and its controls with the
-        # instrumented binary.
+        # `bwa-mem3 mem`; this regression drives its refusals (`-o ./-`
+        # included), its skips (stdin, `-o -` in every output format) and its
+        # controls with the instrumented binary.
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
