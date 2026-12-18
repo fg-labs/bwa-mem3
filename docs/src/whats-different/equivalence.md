@@ -284,6 +284,20 @@ Caveats:
   it either: it generates every `@SQ` line from the original reference, with `AH:*` on ALT
   contigs, and takes only `M5`, `UR`, `AS` and `SP` from a matching sidecar line (see
   [Methylation ALT projection](#methylation-alt-projection)).
+- **`-R` is not accepted on exactly the same lines as the targets.** Two cases are known:
+  - An `-R` line with an empty `ID:` (`-R '@RG\tID:\tSM:x'`) is refused under every mode,
+    `--compat` included, with `mem` exiting 1 before it writes anything. bwa 0.7.19 and bwa-mem2
+    v2.2.1 both accept it, exit 0 and write no `RG:Z` on any record
+    ([#1003](https://github.com/fg-labs/bwa-mem3/pull/1003)). Every other `-R` line accepted
+    before is still accepted, with byte-identical output by construction (the change only adds
+    the refusal).
+  - An `-R` value holding a literal TAB character (`-R $'@RG\tID:x\tSM:y'` in bash) is accepted,
+    as bwa-mem2 v2.2.1 accepts it; bwa-mem3 inherited this from bwa-mem2 rather than adding it.
+    bwa has refused it since 0.7.16
+    (`[E::bwa_set_rg] the read group line contained literal <tab> characters`), so under
+    `--compat=bwa-mem` such a command line runs and writes output where bwa 0.7.19 exits 1. The
+    `@RG` line and the `RG:Z` tags are the same as for the escaped form; the `@PG CL:` value
+    replaces each literal TAB with a space ([#54](https://github.com/fg-labs/bwa-mem3/pull/54)).
 - **The two targets differ on every mated record — they are not interchangeable.** On a
   4.06 M-pair GRCh37 run, bwa 0.7.19 and bwa-mem2 v2.2.1 differ on **all 8,116,326 records**,
   and on **0** once `MQ:i` is stripped. The alignments are the same; the output surface is not.
