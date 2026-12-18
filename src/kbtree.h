@@ -37,10 +37,6 @@
 #include <string.h>
 #include <stdint.h>
 
-#ifdef USE_MALLOC_WRAPPERS
-#  include "malloc_wrap.h"
-#endif
-
 /* Allocation-failure guard for the node/stack allocations below.
  *
  * Every allocation in this header is written through on the very next line

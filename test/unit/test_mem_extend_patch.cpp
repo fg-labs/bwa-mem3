@@ -446,9 +446,10 @@ TEST_CASE("mem_sort_dedup_patch: a join counts 2k - 1 for k pieces"
 
 TEST_CASE("mem_alnreg_add_comp: n_comp saturates at MEM_N_COMP_MAX"
           * doctest::test_suite("unit/alnreg_sort_dedup")) {
-    // The dedup join (both window passes call it). The 16-bit field would wrap
-    // a count past MEM_N_COMP_MAX (32,767) to a negative value; it stops there
-    // instead, from just below the maximum and from two counts near it.
+    // The dedup join (the window pass in sort_dedup_patch_impl calls it). The
+    // 16-bit field would wrap a count past MEM_N_COMP_MAX (32,767) to a
+    // negative value; it stops there instead, from just below the maximum and
+    // from two counts near it.
     // test/integration/test_dedup_n_comp.cpp reaches the limit through
     // mem_sort_dedup_patch's joins, too slow for a unit test.
     mem_alnreg_t p, q;

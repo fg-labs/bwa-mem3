@@ -34,18 +34,11 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <omp.h>
 #include <string.h>
 
-#ifdef VTUNE_ANALYSIS
-#include <ittnotify.h>
-#endif
-
 #define QUERY_DB_SIZE 512000000
 
 int myrank, num_ranks;
 
 int main(int argc, char **argv) {
-#ifdef VTUNE_ANALYSIS
-    __itt_pause();
-#endif
 
     if(argc!=7)
     {
@@ -157,9 +150,6 @@ int main(int argc, char **argv) {
     }
 
     int64_t startTick, endTick;
-#ifdef VTUNE_ANALYSIS
-    __itt_resume();
-#endif
     startTick = __rdtsc();
     numthreads = 1;
     numTotalSmem[0] = fmiSearch->bwtSeedStrategyAllPosOneThread(enc_qdb,
@@ -171,9 +161,6 @@ int main(int argc, char **argv) {
             matchArray);
 
     endTick = __rdtsc();
-#ifdef VTUNE_ANALYSIS
-    __itt_pause();
-#endif
     printf("Consumed: %ld cycles\n", endTick - startTick);
 
     int64_t totalSmem = 0;

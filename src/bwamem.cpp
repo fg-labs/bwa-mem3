@@ -2101,17 +2101,6 @@ int bwamem3_sort_orders_agree(const mem_alnreg_t *a, const mem_alnreg_t *b, uint
            dedup_sc_words_agree(a, b);
 }
 
-#if MATE_SORT
-void sort_alnreg_re(int n, mem_alnreg_t* a) {
-    pdqsort_mem_ars2(n, a);
-}
-
-void sort_alnreg_score(int n, mem_alnreg_t* a) {
-    pdqsort_mem_ars(n, a);
-}
-
-#endif
-
 #define PATCH_MAX_R_BW 0.05f
 #define PATCH_MIN_SC_RATIO 0.90f
 
@@ -2183,9 +2172,9 @@ int mem_patch_reg(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
 #define MEM_SEEDSW_COEF 0.05f
 
 /* The window pass's redundancy test for q (earlier in `re` order) and p (later),
- * shared by both window passes (mem_dedup_patch, sort_dedup_patch_impl) and
- * the mate-rescue settled-insert check (mem_rescue_settled_check), so the copies
- * cannot drift apart. The span form serves the check's index entries. */
+ * shared by the window pass (sort_dedup_patch_impl) and the mate-rescue
+ * settled-insert check (mem_rescue_settled_check), so the copies cannot drift
+ * apart. The span form serves the check's index entries. */
 static inline int dedup_redundant_span(const mem_opt_t *opt, int64_t q_rb, int64_t q_re, int q_qb, int q_qe,
                                        int64_t p_rb, int64_t p_re, int p_qb, int p_qe)
 {
@@ -2200,55 +2189,6 @@ static inline int dedup_redundant(const mem_opt_t *opt, const mem_alnreg_t *q, c
 {
     return dedup_redundant_span(opt, q->rb, q->re, q->qb, q->qe, p->rb, p->re, p->qb, p->qe);
 }
-
-#if MATE_SORT
-int mem_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
-                    const uint8_t *pac, uint8_t *query, int n,
-                    mem_alnreg_t *a)
-{
-    int m, i, j;
-    if (n <= 1) return n;
-    for (i = 0; i < n; ++i) a[i].n_comp = 1;
-
-    for (i = 1; i < n; ++i)
-    {
-        mem_alnreg_t *p = &a[i];
-        if (p->rid != a[i-1].rid || p->rb >= a[i-1].re + opt->max_chain_gap)
-            continue; // then no need to go into the loop below
-
-        for (j = i - 1; j >= 0 && p->rid == a[j].rid && p->rb < a[j].re + opt->max_chain_gap; --j) {
-            mem_alnreg_t *q = &a[j];
-            int score, w;
-            if (q->qe == q->qb) continue; // a[j] has been excluded
-            if (dedup_redundant(opt, q, p)) { // one of the hits is redundant
-                if (p->score < q->score)
-                {
-                    p->qe = p->qb;
-                    break;
-                }
-                else q->qe = q->qb;
-            }
-            else if (q->rb < p->rb && (score = mem_patch_reg(opt, bns, pac, query, q, p, &w, opt->mat)) > 0) { // then merge q into p
-                mem_alnreg_add_comp(p, q);
-                p->seedcov = p->seedcov > q->seedcov? p->seedcov : q->seedcov;
-                p->sub = p->sub > q->sub? p->sub : q->sub;
-                p->csub = p->csub > q->csub? p->csub : q->csub;
-                p->qb = q->qb, p->rb = q->rb;
-                p->truesc = p->score = score;
-                p->w = w;
-                q->qb = q->qe;
-            }
-        }
-    }
-    for (i = 0, m = 0; i < n; ++i) // exclude identical hits
-        if (a[i].qe > a[i].qb) {
-            if (m != i) a[m++] = a[i];
-            else ++m;
-        }
-    n = m;
-    return m;
-}
-#endif
 
 /* The body of mem_sort_dedup_patch and mem_dedup_only_fixpoint. `fixpoint_out`,
  * if non-NULL, receives 1 when the returned array is provably a fixed point of a
@@ -3427,7 +3367,7 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
             c->w = mem_chain_weight(c);
             if (c->w < opt->min_chain_weight)
             {
-                if (c->m > SEEDS_PER_CHAIN)  // CHN-16: dead tprof[PE11] counter removed
+                if (c->m > SEEDS_PER_CHAIN)
                 {
                     if (i == 0 && resurrect_empty) slot0_seeds = c->seeds;  // may be resurrected below
                     else free(c->seeds);
@@ -3618,7 +3558,7 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
         if (i >= cap_cutoff && kp < 3) kp = 0;   // CL-5: former step-10 demotion
         if (kp == 0)
         {
-            if (c->m > SEEDS_PER_CHAIN)  // CHN-16: dead tprof[PE11] counter removed
+            if (c->m > SEEDS_PER_CHAIN)
                 free(c->seeds);
         }
         else
@@ -3634,7 +3574,7 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
         if (i >= cap_cutoff && c->kept < 3) c->kept = 0;   // CL-5: former step-10 demotion
         if (c->kept == 0)
         {
-            if (c->m > SEEDS_PER_CHAIN)  // CHN-16: dead tprof[PE11] counter removed
+            if (c->m > SEEDS_PER_CHAIN)
                 free(c->seeds);
         }
         else a[k++] = a[i];
@@ -4654,7 +4594,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                 fmi->get_sa_entries_prefetch(&matchArray[smem_ptr], sa_coord, &cnt_,
                                              chunk_end - smem_ptr, opt->max_occ, tid, id,
                                              sa_drop_sentinel_offset, /*trust_s1_tag=*/true);
-                tprof[MEM_SA][tid] += __rdtsc() - tim_sa;
+                tprof[TPROF_MEM_SA][tid] += __rdtsc() - tim_sa;
                 mypos = 0;
                 sa_n = cnt_;
             }
@@ -4667,7 +4607,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                                          pos - smem_ptr + 1, opt->max_occ, tid, id,
                                          sa_drop_sentinel_offset,
                                          /*trust_s1_tag=*/true);  // sa compressed prefetch
-            tprof[MEM_SA][tid] += __rdtsc() - tim;
+            tprof[TPROF_MEM_SA][tid] += __rdtsc() - tim;
             sa_n = cnt_;
         }
         #else
@@ -4686,7 +4626,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
             #if !SA_COMPRESSION
             uint64_t tim = __rdtsc();
             fmi->get_sa_entries(p, sa_coord, &cnt, 1, opt->max_occ);
-            tprof[MEM_SA][tid] += __rdtsc() - tim;
+            tprof[TPROF_MEM_SA][tid] += __rdtsc() - tim;
             sa_n = cnt;
             #endif
 
@@ -4797,7 +4737,6 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
             chn_flat.active = false;
         } else {
         size = kb_size(tree);
-        // tprof[PE21][0] += kb_size(tree) * sizeof(mem_chain_t);
 
         kv_resize(mem_chain_t, *chain, size);
 
@@ -4820,7 +4759,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         kb_reset(chn, tree); // reuse the tree for the next read (no destroy/re-init)
 
     } // iterations over input reads
-    tprof[MEM_SA_BLOCK][tid] += __rdtsc() - tim;
+    tprof[TPROF_MEM_SA_BLOCK][tid] += __rdtsc() - tim;
 
     /* sa_coord stays with the thread (t_sa_coord). */
     free(recs);
@@ -4994,7 +4933,7 @@ int mem_kernel1_core(FMI_search *fmi,
         exit(EXIT_FAILURE);
     }
     printf_(VER, "6. Done! mem_collect_smem, num_smem: %lld\n", (long long)num_smem);
-    tprof[MEM_COLLECT][tid] += __rdtsc() - tim;
+    tprof[TPROF_MEM_COLLECT][tid] += __rdtsc() - tim;
 
 
     /********************* Kernel 1.1: SA2REF **********************/
@@ -5010,10 +4949,9 @@ int mem_kernel1_core(FMI_search *fmi,
                     num_smem);
 
     printf_(VER, "5. Done mem_chain..\n");
-    tprof[MEM_CHAIN][tid] += __rdtsc() - tim;
+    tprof[TPROF_MEM_CHAIN][tid] += __rdtsc() - tim;
 
     /************** Post-processing of collected smems/chains ************/
-    // tim = __rdtsc();
     printf_(VER, "6.1. Calling mem_chain_flt..\n");
     /* Pass 1, the chain filter, runs inside mem_chain_seeds at the end of each read
      * (mem_chain_flt there), so every read's filtered chains, and its mate's, are in
@@ -5047,8 +4985,6 @@ int mem_kernel1_core(FMI_search *fmi,
         chn->capped_w = opt->extend_csub ? capped_w : 0;  /* carried to worker_sam via regs */
     }
     printf_(VER, "7. Done mem_chain_flt..\n");
-    // tprof[MEM_ALN_M1][tid] += __rdtsc() - tim;
-
 
     printf_(VER, "8. Calling mem_flt_chained_seeds..\n");
     /* Every chain in chain_ar[l] has seqid == l, so the screen's length test has
@@ -5069,8 +5005,6 @@ int mem_kernel1_core(FMI_search *fmi,
         mem_flt_chained_seeds(opt, chain_bns, chain_pac, seq_, chn->n, chn->a);
     }
     printf_(VER, "8. Done mem_flt_chained_seeds..\n");
-    // tprof[MEM_ALN_M2][tid] += __rdtsc() - tim;
-
 
     return 1;
 }
@@ -5127,7 +5061,7 @@ int mem_kernel2_core(FMI_search *fmi,
                                   tid);
 
     printf_(VER, "9. Done mem_chain2aln...\n\n");
-    tprof[MEM_ALN2][tid] += __rdtsc() - tim;
+    tprof[TPROF_MEM_ALN2][tid] += __rdtsc() - tim;
 
     /* D3 (--meth, PR-4): the colinear alnreg merge in mem_sort_dedup_patch
      * recomputes p->score/p->truesc (feeds selection + MAPQ), so it must use the
@@ -5149,7 +5083,6 @@ int mem_kernel2_core(FMI_search *fmi,
             for (int i = 0; i < chain->n; ++i)
             {
                 mem_chain_t chn = chain->a[i];
-                // CHN-16: dead tprof[PE11]/[PE12] false-sharing counters removed
                 if (chn.m > SEEDS_PER_CHAIN)
                     free(chn.seeds);
             }
@@ -5248,7 +5181,6 @@ int mem_kernel2_core(FMI_search *fmi,
         }
     }
     free(dd_qbuf);  /* NULL outside --meth; free() is NULL-safe */
-    // tprof[POST_SWA][tid] += __rdtsc() - tim;
 
     return 1;
 }
@@ -5802,7 +5734,6 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
     // Batched mate-rescue SW (mem_sam_pe_batch_pre/run/post -> kswv). The
     // legacy scalar mem_sam_pe path was removed with the pre-AVX2 tiers.
     // pre-processing
-    // uint64_t tim = __rdtsc();
     int32_t maxRefLen = 0, maxQerLen = 0;
     int32_t gcnt = 0;
     /* Rescue windows of pair i + RESCUE_PF_DIST are hinted while pair i
@@ -5844,7 +5775,6 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
         while (b > m && !g_rr_max_bytes.compare_exchange_weak(m, b)) {}
     }
 
-    // tprof[SAM1][tid] += __rdtsc() - tim;
     int64_t pcnt8 = sort_classify(&w->mmc, pcnt, tid);
 
     kswr_t *aln = (kswr_t *) _mm_malloc ((pcnt + SIMD_WIDTH8) * sizeof(kswr_t), 64);
@@ -5854,7 +5784,6 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
     mem_sam_pe_batch(w->opt, &w->mmc, pcnt, pcnt8, aln, maxRefLen, maxQerLen, tid);
 
     // post-processing
-    // tim = __rdtsc();
     gcnt = 0;
     pos = start >> 1;
     kswr_t *myaln = aln;
@@ -5895,7 +5824,6 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
             mem_meth_project_release(&w->alt_src[i+1]);
         }
     }
-    //tprof[SAM3][tid] += __rdtsc() - tim;
     if (lazy)
         mem_pe_lazy_flush(lazy, w->opt, mem_aln_bns(w), mem_aln_pac(w), w->pes, &w->mmc, tid,
                           aln, pcnt, maxRefLen, maxQerLen);
@@ -5931,9 +5859,7 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
                 mem_prefetch_cigar_ref(mem_aln_bns(w), mem_aln_pac(w), w->regs[i+1].a[0].rb);
             const int64_t mark_id = mem_tie_break_id(w->opt, w->seqs[i].name, w->n_processed + i);
             mem_mark_primary_se_rec(w->opt, w->regs[i].n, w->regs[i].a, mark_id);
-#if V17  // Feature from v0.7.17 of orig. bwa-mem
             if (w->opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(w->opt->T, &w->regs[i]);
-#endif
             mem_seed_capped_sub(&w->regs[i], w->opt->a);  /* --extend-csub (no-op when off) */
             /* D3 (--meth): emit in ORIGINAL coords/alphabet via mem_aln_bns/pac. */
             mem_reg2sam(w->opt, mem_aln_bns(w), mem_aln_pac(w), &w->seqs[i],
@@ -6140,7 +6066,7 @@ void mem_align_cohort_slice(mem_opt_t *opt,
     } else {
         kt_for_b(worker_bwt_aln, &w, n, mem_align_item_reads(w, opt));
     }
-    tprof[WORKER10][0] += __rdtsc() - tim;
+    tprof[TPROF_WORKER10][0] += __rdtsc() - tim;
 
     w.pes = saved_pes;
     w.seqs = saved_seqs;
@@ -6194,7 +6120,7 @@ void mem_pair_and_emit_cohort(mem_opt_t *opt,
         uint64_t tim = __rdtsc();
         fprintf(stderr, "[0000] 3. Calling kt_for - worker_sam\n");
         mem_kt_for_sam(w, n);
-        tprof[WORKER20][0] += __rdtsc() - tim;
+        tprof[TPROF_WORKER20][0] += __rdtsc() - tim;
     }
 
     fprintf(stderr, "\t[0000][ M::%s] Processed %d reads in %.3f "
@@ -6331,7 +6257,7 @@ void mem_process_seqs(mem_opt_t *opt,
     if (se_fused && !(opt->flag & MEM_F_PE)) mem_align_emit_se(w, n_, opt, true);
     else if (se_fused) mem_kt_for_emit(worker_bwt_aln_sam_se, w, n_, mem_align_item_reads(w, opt));
     else          kt_for_b(worker_bwt_aln, &w, n_, mem_align_item_reads(w, opt)); // SMEMs (+SAL) then BSW, fused
-    tprof[WORKER10][0] += __rdtsc() - tim;
+    tprof[TPROF_WORKER10][0] += __rdtsc() - tim;
     const uint64_t rm_align_ns = rm_measure
         ? (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::steady_clock::now() - rm_t0).count()
@@ -6389,7 +6315,7 @@ void mem_process_seqs(mem_opt_t *opt,
         fprintf(stderr, "[0000] 3. Calling kt_for - worker_sam\n");
 
         mem_kt_for_sam(w, n_);   // SAM
-        tprof[WORKER20][0] += __rdtsc() - tim;
+        tprof[TPROF_WORKER20][0] += __rdtsc() - tim;
     }
 
     /* [dedup-reads] The memo points at g_readmemo_state or the read step's
@@ -6909,14 +6835,9 @@ void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8
             q->flag |= (opt->flag&MEM_F_NO_MULTI)? 0x10000 : 0x800;
         // the primary's MAPQ without the cap, for unc
         const int unc0 = l ? (aa.a[0].yq1 ? aa.a[0].yq1 - 1 : (int)aa.a[0].mapq) : 0;
-#if V17
         if (!(opt->flag & MEM_F_KEEP_SUPP_MAPQ) && l && !p->is_alt && q->mapq > aa.a[0].mapq)
             q->mapq = aa.a[0].mapq; // lower mapq for supplementary mappings, unless -5 or -q is applied
         if (!(opt->flag & MEM_F_KEEP_SUPP_MAPQ) && l && !p->is_alt && unc > unc0) unc = unc0;
-#else
-        if (l && !p->is_alt && q->mapq > aa.a[0].mapq) q->mapq = aa.a[0].mapq;
-        if (l && !p->is_alt && unc > unc0) unc = unc0;
-#endif
         // fg-labs: supp alnregs whose chain contains a repetitive seed (many
         // genome occurrences) inherit primary MAPQ despite being ambiguous on
         // their own — upstream issue bwa-mem2/bwa-mem2#260. Opt-in override:
@@ -7042,7 +6963,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
     if (p->n_cigar && opt->md_mode != MEM_MD_NONE) // --md none: no MD after the CIGAR
         md_len = strlen((const char*)(p->cigar + p->n_cigar));
     /* RNAME/RNEXT contig names can be very long (T2T-style assemblies).
-     * Mate CIGAR (MC:Z) under V17 is also written via add_cigar(). */
+     * Mate CIGAR (MC:Z) is also written via add_cigar(). */
     size_t rname_len = (p->rid >= 0) ? bns_name_len(bns, p->rid) : 1;
     size_t rnext_len = (m && m->rid >= 0 && m->rid != p->rid)
                        ? bns_name_len(bns, m->rid) : 1;
@@ -7086,19 +7007,8 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
         kputsn_u(bns->anns[p->rid].name, (int)rname_len, str); kputc_u('\t', str); // RNAME
         kputl_u(p->pos + 1, str); kputc_u('\t', str); // POS
         kputw_u(p->mapq, str); kputc_u('\t', str); // MAPQ
-#if OLD // from v15
-        if (p->n_cigar) { // aligned
-            for (i = 0; i < p->n_cigar; ++i) {
-                int c = p->cigar[i]&0xf;
-                if (!(opt->flag&MEM_F_SOFTCLIP) && !p->is_alt && (c == 3 || c == 4))
-                    c = which? 4 : 3; // use hard clipping for supplementary alignments
-                kputw_u(p->cigar[i]>>4, str); kputc_u("MIDSH"[c], str);
-            }
-        } else kputc_u('*', str);
-#else
         // modification from v17
         add_cigar(opt, p, str, which);
-#endif
     } else kputsn_u("*\t0\t0\t*", 7, str); // without coordinte
     kputc_u('\t', str);
 
@@ -7157,9 +7067,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
             kputsn_u("\tMD:Z:", 6, str); kputsn_u((char*)(p->cigar + p->n_cigar), (int)md_len, str);
         }
     }
-#if V17
     if (m && m->n_cigar) { kputsn_u("\tMC:Z:", 6, str); add_cigar(opt, m, str, which); }
-#endif
     if (m && opt->compat->emit_mq) { kputsn_u("\tMQ:i:", 6, str); kputw_u(m->mapq, str); }
     if (p->score >= 0) { kputsn_u("\tAS:i:", 6, str); kputw_u(p->score, str); }
     if (p->sub >= 0) { kputsn_u("\tXS:i:", 6, str); kputw_u(p->sub, str); }
@@ -7997,11 +7905,7 @@ int mem_meth_blind_emitted_mapq(const mem_opt_t *opt, const mem_alnreg_v *v, int
     // The supplementary rules of mem_reg2sam_anchored, uncapped.
     const mem_alnreg_t *f = &v->a[first];
     const int q0 = f->secondary < 0 ? mem_approx_mapq_se(opt, f) : 0;
-#if V17
     if (!(opt->flag & MEM_F_KEEP_SUPP_MAPQ) && !p->is_alt && q > q0) q = q0;
-#else
-    if (!p->is_alt && q > q0) q = q0;
-#endif
     if (opt->supp_rep_hard_cap > 0 && p->secondary < 0 && p->chain_n_hits >= opt->supp_rep_hard_cap) q = 0;
     return q;
 }
@@ -8019,9 +7923,7 @@ int mem_meth_project_se_caps(const mem_opt_t *opt, const bntseq_t *bns, const ui
     mem_alnreg_v v{shadow.size(), shadow.size(), shadow.data(), snapshot->capped_w};
     // Independent selection, with the same read ID and ordinary tie policy.
     mem_mark_primary_se(opt, (int) v.n, v.a, id);
-#if V17
     if (opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(opt->T, &v);
-#endif
     mem_seed_capped_sub(&v, opt->a);
     for (size_t k = 0; k < real->n; ++k) {
         cap[k] = 255;
@@ -8102,9 +8004,7 @@ static int mem_meth_blind_se_caps(const mem_opt_t *opt, const bntseq_t *bns, con
     mem_alnreg_v v = { (size_t)n, (size_t)n, c.data(), a->capped_w };
     // with the real pass's hashes: re-deriving them from the sorted order could swap equal scores
     mem_mark_primary_se_impl(opt, n, v.a, id, h.data(), false);
-#if V17
     if (opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(opt->T, &v);
-#endif
     mem_seed_capped_sub(&v, opt->a);
     // each region at the MAPQ the shadow writes for it (a supplementary record's lowered one)
     for (int j = 0; j < n; ++j)
@@ -10714,8 +10614,6 @@ static inline void stage_seed_extension(
             mmc->seqBufRightRef[tid*CACHE_LINE] = seqBufRightRef = seqBufRef_;
         }
 
-        // CHN-16: dead tprof[PE23] counter removed (bumped per extension, never reported)
-
         if (right_win_staged_here) {
             uint8_t *win = seqBufRightRef + ext_win.right_base;
             memcpy(win, rseq + ext_win.right_beg, (size_t)ext_win.right_len); //seq1
@@ -11234,7 +11132,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         for (int k = 0; k < nl; k++) __builtin_prefetch((const void *)ln[k], 0, 2);
     };
 
-    // uint64_t timUP = __rdtsc();
     for (int l=0; l<nseq; l++)
     {
         int max = 0;
@@ -11346,7 +11243,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 
             lim_g[l+1] += c->n;
 
-            // uint64_t tim = __rdtsc();
             for (int k=c->n-1; k >= 0; k--)
             {
                 s = &c->seeds[(uint32_t)srt[k]];
@@ -11377,8 +11273,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                     : (int8_t)((c->meth_hypothesis ^ (s->rbeg >= l_pac ? 1 : 0)) & 1);
                 a->chain_n_hits = chain_max_n_hits;
                 a->rb = a->qb = a->re = a->qe = H0_;
-
-                // CHN-16: dead tprof[PE19] counter removed (bumped per seed, never reported)
 
                 /* Two-wave deferral (BWA3_EXT_STAGED=0): DEFER a seed strictly
                  * contained in a longer same-diagonal seed of this chain. It is
@@ -11456,10 +11350,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                                      opt, fp_o_min, fp_e_min, fp_x_threshold,
                                      sctx);
             }  /* end per-seed k-loop body */
-            // tprof[MEM_ALN2_DOWN1][tid] += __rdtsc() - tim;
         }
     }
-    // tprof[MEM_ALN2_UP][tid] += __rdtsc() - timUP;
 
 
     /* C3b-1: the Pass-2 extension scoring block (sort + per-tier band ladders,
@@ -11505,7 +11397,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
 
 
     // SWA
-    // uint64_t timL = __rdtsc();
     int nthreads = 1;
 
     /* D3 (--meth, A1/PR-4): per-batch substitution-matrix objects. The banded-SW
@@ -11597,16 +11488,12 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     for ( i=0; i<BAND_NBAND(init_w); i++)
     {
         int32_t w = BAND_WIDTH(init_w, i);
-        // uint64_t tim = __rdtsc();
         bsw_run_tier(BSW_TIER_SCALAR, opt,
                      bswLeft.get(), bswLeftOt.get(), bswLeftOb.get(),
                      pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
                      * track pair_ar_aux (distinct from pair_ar after the retry swap),
                      * not the static seqPairArrayAux which pair_ar can alias. */
-        // tprof[PE5][0] += nump;
-        // tprof[PE6][0] ++;
-        // tprof[MEM_ALN2_B][tid] += __rdtsc() - tim;
 
         int num = 0;
         for (int l=0; l<nump; l++)
@@ -11690,7 +11577,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         const int skip = i == 0 ? nskip16l : 0;
         SeqPair *const run_ar = pair_ar + skip;
         const int run_n = nump - skip;
-        // int64_t tim = __rdtsc();
         bsw_run_tier(BSW_TIER_16, opt,
                      bswLeft.get(), bswLeftOt.get(), bswLeftOb.get(),
                      run_ar, seqBufLeftRef, seqBufLeftQer, run_n, nthreads, w,
@@ -11699,9 +11585,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                      * not the static seqPairArrayAux which pair_ar can alias. */
         /* Report the caller's slice arithmetic, not a kernel-side observation. */
         if (i == 0 && opt->band_cert && init_w < opt->w) probe_rung_report_skip16(1, nskip16l, nump, run_n);
-
-        // CHN-16: dead tprof[PE5]/[PE6] counters removed (every worker bumped column 0)
-        // tprof[MEM_ALN2_B][tid] += __rdtsc() - tim;
 
         int num = 0;
         for (int l=0; l<run_n; l++)
@@ -11769,7 +11652,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     for ( i=0; i<BAND_NBAND(init_w); i++)
     {
         int32_t w = BAND_WIDTH(init_w, i);
-        // int64_t tim = __rdtsc();
 
         /* These pairs were bucketed for the 8-bit path at the initial band
          * opt->w (which the envelope proved <= BSW8_MAX_W). Once the doubling
@@ -11784,9 +11666,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
                      * track pair_ar_aux (distinct from pair_ar after the retry swap),
                      * not the static seqPairArrayAux which pair_ar can alias. */
-
-        // CHN-16: dead tprof[PE1]/[PE2] counters removed (every worker bumped column 0)
-        // tprof[MEM_ALN2_D][tid] += __rdtsc() - tim;
 
         int num = 0;
         for (int l=0; l<nump; l++)
@@ -11836,9 +11715,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         pair_ar_aux = tmp;
     }
 
-    // tprof[CLEFT][tid] += __rdtsc() - timL;
-
-    // uint64_t timR = __rdtsc();
     // **********************************************************
     // post-left-SW right-side ungapped pass. The per-seed fast-
     // path skipped right ext for 93% of pairs because a->score was still
@@ -12007,16 +11883,12 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     for ( i=0; i<BAND_NBAND(init_w); i++)
     {
         int32_t w = BAND_WIDTH(init_w, i);
-        // tim = __rdtsc();
         bsw_run_tier(BSW_TIER_SCALAR, opt,
                      bswRight.get(), bswRightOt.get(), bswRightOb.get(),
                      pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w,
                      pair_ar_aux, pair_ar_aux, hist);  /* CodeRabbit: base_scratch must
                      * track pair_ar_aux (distinct from pair_ar after the retry swap),
                      * not the static seqPairArrayAux which pair_ar can alias. */
-        // tprof[PE7][0] += nump;
-        // tprof[PE8][0] ++;
-        // tprof[MEM_ALN2_C][tid] += __rdtsc() - tim;
         int num = 0;
 
         for (int l=0; l<nump; l++)
@@ -12086,7 +11958,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
         const int skip = i == 0 ? nskip16r : 0;
         SeqPair *const run_ar = pair_ar + skip;
         const int run_n = nump - skip;
-        // uint64_t tim = __rdtsc();
         bsw_run_tier(BSW_TIER_16, opt,
                      bswRight.get(), bswRightOt.get(), bswRightOb.get(),
                      run_ar, seqBufRightRef, seqBufRightQer, run_n, nthreads, w,
@@ -12095,9 +11966,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                      * not the static seqPairArrayAux which pair_ar can alias. */
         /* Report the caller's slice arithmetic, not a kernel-side observation. */
         if (i == 0 && opt->band_cert && init_w < opt->w) probe_rung_report_skip16(0, nskip16r, nump, run_n);
-
-        // CHN-16: dead tprof[PE7]/[PE8] counters removed (every worker bumped column 0)
-        // tprof[MEM_ALN2_C][tid] += __rdtsc() - tim;
 
         int num = 0;
 
@@ -12165,7 +12033,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     for ( i=0; i<BAND_NBAND(init_w); i++)
     {
         int32_t w = BAND_WIDTH(init_w, i);
-        // uint64_t tim = __rdtsc();
 
         /* See the LEFT int8 loop: bsw_run_tier (BSW_TIER_8) diverts w >= 128
          * retry iterations to the 16-bit kernel (the diagonal-offset int8 band
@@ -12177,8 +12044,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                      * track pair_ar_aux (distinct from pair_ar after the retry swap),
                      * not the static seqPairArrayAux which pair_ar can alias. */
 
-        // CHN-16: dead tprof[PE3]/[PE4] counters removed (every worker bumped column 0)
-        // tprof[MEM_ALN2_E][tid] += __rdtsc() - tim;
         int num = 0;
 
         for (int l=0; l<nump; l++)
@@ -12354,8 +12219,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
             run_extension_batch();
     }
 
-    // tprof[CRIGHT][tid] += __rdtsc() - timR;
-
     if (numPairsLeft >= *wsize_pair || numPairsRight >= *wsize_pair)
     {   // refine it!
         fprintf(stderr, "Error: Unexpected behaviour!!!\n");
@@ -12370,7 +12233,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     for (int l=1; l<nseq; l++)
         lim_g[l] += lim_g[l-1];
 
-    // uint64_t tim = __rdtsc();
     // One counter per read of the item. An align item is up to XBATCH_MAX
     // blocks of BATCH_SIZE reads (cross-item extension pooling), too many for
     // the stack, so a per-thread buffer that only grows: no allocator
@@ -12500,7 +12362,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
                         if (staged && ar->qb == H0_) chain_stat(CHS_STAGED_PURGED);
                         ar->qb = ar->qe = -1;         // purge the alingment
                         srt2[k] = UINT_MAX;
-                        // CHN-16: dead tprof[PE18] counter removed (never reported)
                         continue;
                     }
                 }
@@ -12636,5 +12497,4 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt_in, const bntseq_t *bns,
     /* srtgg stays with the thread (t_srtgg). */
     free(srt);
     free(meth_qbuf);  /* D3 (--meth, PR-4): original-read 2-bit scratch; NULL outside --meth */
-    // tprof[MEM_ALN2_DOWN][tid] += __rdtsc() - tim;
 }

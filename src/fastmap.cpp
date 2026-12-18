@@ -33,9 +33,6 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h> /* strcasecmp(): POSIX declares it here, not in string.h */
-#if NUMA_ENABLED
-#include <numa.h>
-#endif
 #include <sstream>
 #include <getopt.h>
 #include <cmath>      /* std::isfinite: reject non-finite -I insert-size values */
@@ -210,16 +207,11 @@ static int isize_round_to_int(double v, int *out)
 }
 
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
-/* ARM/Apple Silicon - no CPUID instruction, use system calls */
+/* ARM/Apple Silicon: platform report via system calls */
 
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
-
-void __cpuid(unsigned int i, unsigned int cpuid[4]) {
-    /* ARM doesn't have CPUID - return zeros */
-    cpuid[0] = cpuid[1] = cpuid[2] = cpuid[3] = 0;
-}
 
 /* Get L2 cache size in bytes (for dynamic tuning) */
 static int64_t get_l2_cache_size() {
@@ -234,7 +226,7 @@ static int64_t get_l2_cache_size() {
 }
 
 /* Get optimal batch size based on L2 cache */
-int get_dynamic_batch_size() {
+static int get_dynamic_batch_size() {
     int64_t l2_size = get_l2_cache_size();
     /* Heuristic: ~1KB working set per read pair, use 1/4 of L2 for batching
      * to leave room for other data structures */
@@ -248,12 +240,10 @@ int get_dynamic_batch_size() {
     return pow2;
 }
 
-int HTStatus()
+/* Print the platform report: P-/E-core counts, L2 size and the batch size
+ * derived from it on Apple Silicon, or the vendor line elsewhere on ARM. */
+static void HTStatus()
 {
-    /* ARM/Apple Silicon doesn't have hyperthreading in the x86 sense.
-     * Apple Silicon has P-cores and E-cores, which we handle differently.
-     * Return 0 to indicate no HT (we handle core types via QoS instead).
-     */
 #ifdef __APPLE__
     int pcore_count = 0, ecore_count = 0;
     size_t size = sizeof(int);
@@ -278,60 +268,9 @@ int HTStatus()
 #else
     fprintf(stderr, "Platform vendor: ARM64.\n");
 #endif
-    return 0;  /* No hyperthreading on ARM */
 }
 
-#else
-/* x86 CPUID implementation */
-
-void __cpuid(unsigned int i, unsigned int cpuid[4]) {
-#ifdef _WIN32
-    __cpuid((int *) cpuid, (int)i);
-
-#else
-    asm volatile
-        ("cpuid" : "=a" (cpuid[0]), "=b" (cpuid[1]), "=c" (cpuid[2]), "=d" (cpuid[3])
-            : "0" (i), "2" (0));
-#endif
-}
-
-
-int HTStatus()
-{
-    unsigned int cpuid[4];
-    char platform_vendor[12];
-    __cpuid(0, cpuid);
-    ((unsigned int *)platform_vendor)[0] = cpuid[1]; // B
-    ((unsigned int *)platform_vendor)[1] = cpuid[3]; // D
-    ((unsigned int *)platform_vendor)[2] = cpuid[2]; // C
-    std::string platform = std::string(platform_vendor, 12);
-
-    __cpuid(1, cpuid);
-    unsigned int platform_features = cpuid[3]; //D
-
-    // __cpuid(1, cpuid);
-    unsigned int num_logical_cpus = (cpuid[1] >> 16) & 0xFF; // B[23:16]
-    // fprintf(stderr, "#logical cpus: ", num_logical_cpus);
-
-    unsigned int num_cores = -1;
-    if (platform == "GenuineIntel") {
-        __cpuid(4, cpuid);
-        num_cores = ((cpuid[0] >> 26) & 0x3f) + 1; //A[31:26] + 1
-        fprintf(stderr, "Platform vendor: Intel.\n");
-    } else  {
-        fprintf(stderr, "Platform vendor unknown.\n");
-    }
-
-    // fprintf(stderr, "#physical cpus: ", num_cores);
-
-    int ht = platform_features & (1 << 28) && num_cores < num_logical_cpus;
-    if (ht)
-        fprintf(stderr, "CPUs support hyperThreading !!\n");
-
-    return ht;
-}
-
-#endif /* ARM vs x86 */
+#endif /* ARM */
 
 
 /*** Memory pre-allocations ***/
@@ -1470,7 +1409,7 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
             ret->read_arena = NULL;
         }
 
-        tprof[READ_IO][0] += __rdtsc() - tim;
+        tprof[TPROF_READ_IO][0] += __rdtsc() - tim;
 
         if (sp_enabled()) {
             ret->prof.read_wall = sp_wall() - sp_r0;
@@ -2273,7 +2212,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
             if (!ret->cohort_complete) {
                 /* Partial cohort: hand the pipeline a non-NULL empty item. NULL
                  * would retire this worker (see ktp_worker's step advance). */
-                tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
+                tprof[TPROF_MEM_PROCESS2][0] += __rdtsc() - tim;
                 if (sp_enabled()) sp_harvest_proc(&ret->prof, sp_p0);
                 return ret;
             }
@@ -2301,7 +2240,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         /* The cohort is complete and every record is built: its unpacked
          * bases are dead (the write step reads only sam/bams). */
         seq_unpack_release(aux);
-        tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
+        tprof[TPROF_MEM_PROCESS2][0] += __rdtsc() - tim;
 
         /* Release step 0's pre-pass now that mem_process_seqs has finished with
          * it (it is read through w.memo until the last kt_for pass returns). The
@@ -2449,7 +2388,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         read_arena_destroy(ret->read_arena);
         free(ret->seqs);
         free(ret);
-        tprof[SAM_IO][0] += __rdtsc() - tim;
+        tprof[TPROF_SAM_IO][0] += __rdtsc() - tim;
 
         /* Once per batch, on the write step (one batch at a time, in order):
          * warn if THP-eligible memory is on 4 KB pages (or THP is off). Samples
@@ -2565,30 +2504,9 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
     int32_t nthreads = opt->n_threads; // global variable for profiling!
     w.nthreads = opt->n_threads;
 
-#if NUMA_ENABLED
-    int  deno = 1;
-    int tc = numa_num_task_cpus();
-    int tn = numa_num_task_nodes();
-    int tcc = numa_num_configured_cpus();
-    fprintf(stderr, "num_cpus: %d, num_numas: %d, configured cpus: %d\n", tc, tn, tcc);
-    int ht = HTStatus();
-    if (ht) deno = 2;
-
-    if (nthreads < tcc/tn/deno) {
-        fprintf(stderr, "Enabling single numa domain...\n\n");
-        // numa_set_preferred(0);
-        // bitmask mask(0);
-        struct bitmask *mask = numa_bitmask_alloc(numa_num_possible_nodes());
-        numa_bitmask_clearall(mask);
-        numa_bitmask_setbit(mask, 0);
-        numa_bind(mask);
-        numa_bitmask_free(mask);
-    }
-#else
-    /* Report platform info on non-NUMA systems (e.g., macOS/Apple Silicon) */
+    /* Report platform info on ARM (e.g., macOS/Apple Silicon) */
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(APPLE_SILICON)
     HTStatus();
-#endif
 #endif
 
     /* PIPE-F24: do NOT pre-size the read-count-sized scratch from a
@@ -5329,7 +5247,7 @@ int main_mem(int argc, char *argv[])
                     "output is NOT byte-identical to bwa/bwa-mem2 at this -t\n",
                     __func__, (long long)scaled, (long long)cap);
     }
-    tprof[MISC][1] = opt->chunk_size = aux.actual_chunk_size = aux.task_size;
+    opt->chunk_size = aux.actual_chunk_size = aux.task_size;
 
     /* Cohort slicing. The first batch's read overlaps nothing -- the compute
      * pipeline has nothing to chew on until it lands -- and with the cap now
@@ -5528,7 +5446,7 @@ int main_mem(int argc, char *argv[])
     #if SA_COMPRESSION
     fprintf(stderr, "* SA compression enabled with xfactor: %d\n", 1 << (int)aux.fmi->sa_compx);
     #endif
-    tprof[FMI][0] += __rdtsc() - tim;
+    tprof[TPROF_FMI][0] += __rdtsc() - tim;
     const double wall_index1 = realtime();
 
 #if SMEM_LOCKSTEP_N > 1
@@ -5683,7 +5601,7 @@ int main_mem(int argc, char *argv[])
         fprintf(stderr, "* pac-fetch: reference `.0123` not loaded; "
                 "unpacking original bases from .pac on demand\n");
     }
-    tprof[REF_IO][0] += timer - tim;
+    tprof[TPROF_REF_IO][0] += timer - tim;
 
     if (ignore_alt)
         for (i = 0; i < aux.fmi->idx->bns->n_seqs; ++i)
@@ -6037,7 +5955,7 @@ int main_mem(int argc, char *argv[])
     /* Relay process function */
     process(&aux, fp, fp2, pipe_workers);
 
-    tprof[PROCESS][0] += __rdtsc() - tim;
+    tprof[TPROF_PROCESS][0] += __rdtsc() - tim;
     const double wall_process1 = realtime();
 
     if (sp_enabled()) {
@@ -6154,7 +6072,7 @@ int main_mem(int argc, char *argv[])
     }
 
     /* Display runtime profiling stats */
-    tprof[MEM][0] = __rdtsc() - tprof[MEM][0];
+    tprof[TPROF_MEM][0] = __rdtsc() - tprof[TPROF_MEM][0];
     display_stats(nt);
 
 #ifdef BWA_MEM3_DEBUG_RESCUE_STATS

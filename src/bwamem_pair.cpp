@@ -57,10 +57,6 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "meth_model.h" /* --meth-context cpg: the 7-code rescue matrices and window labelling */
 #include <chrono>
 
-#ifdef USE_MALLOC_WRAPPERS
-#  include "malloc_wrap.h"
-#endif
-
 /* ---- k-mer-anchored banded mate rescue (opt->rescue_kmer) --------------------
  * Mate rescue Smith-Watermans a read against a ~kilobase reference window chosen
  * by insert size (mem_matesw_batch_pre/post). With --rescue-kmer set, find the
@@ -1823,27 +1819,6 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
 
     SeqPair *seqPairArray = mmc->seqPairArrayLeft128[tid];
 
-#if DEBUG    // orig function from bwa-mem -- for debugging purpose. Disabled by default.
-    // uint64_t tim = __rdtsc();
-    SeqPair sp;
-    for (int i=0; i<pcnt; i++) {
-        sp = seqPairArray[i];
-        int xtra = sp.h0;
-        uint8_t *qs = seqBufQer + sp.idq;
-        uint8_t *rs = seqBufRef + sp.idr;
-        /* --meth-context cpg: rs is a CpG-labelled window (_pre), so score it with
-         * the pair's 7-code matrix at m = 7 (meth_model_mat), as _post's scalar path does. */
-        int m = 5;
-        const int8_t *mm = opt->mat;
-        if (meth_cpg_on(opt)) mm = meth_model_mat(opt, sp.meth_hyp, &m);
-        aln[i] = ksw_align2(sp.len2, qs, sp.len1, rs, m,
-                            mm, opt->o_del, opt->e_del,
-                            opt->o_ins, opt->e_ins, xtra, 0);
-    }
-    // tprof[SAM2][0] += __rdtsc() - tim;
-
-#else   // avx512, vectorized function
-
     for (int i=0; i<pcnt; i++) {
         kswr_t *r = &aln[i];
         r->tb = r->qb = -1;
@@ -2016,8 +1991,6 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
     if (band_reset.b) band_reset.b->set_scoring(run.band_sc);
     mem_sam_pe_batch_run(pwsw.get(), pairs, seqBufRef, seqBufQer,
                          aln, pcnt, pcnt8, nthreads, n_banded, band_reset.b, p1_band_any);
-
-#endif
 
     return 1;
 }
@@ -2407,12 +2380,10 @@ static int mem_pair_decide(const mem_opt_t *opt, const bntseq_t *bns, const uint
     n_pri[0] = mem_mark_primary_se(opt, a[0].n, a[0].a, id<<1|0);
     n_pri[1] = mem_mark_primary_se(opt, a[1].n, a[1].a, id<<1|1);
 
-    #if V17
     if (opt->flag & MEM_F_PRIMARY5) {
         mem_reorder_primary5(opt->T, &a[0]);
         mem_reorder_primary5(opt->T, &a[1]);
     }
-    #endif
 
     /* --extend-csub: seed each end's primary competitor score from the chains the
      * cap/gate dropped, before pairing/MAPQ below reads csub. No-op when off. */
@@ -2552,13 +2523,6 @@ static int mem_pe_rescue_apply(const mem_opt_t *opt, const bntseq_t *bns,
                 for (size_t k = 0; k < a[end].n; ++k)
                     xassert(a[end].a[k].alt_bw == 0 && !a[end].a[k].is_alt,
                             "eligible ALT pair is missing its source snapshot");
-    #if MATE_SORT
-    extern void sort_alnreg_re(int n, mem_alnreg_t* a);
-    extern void sort_alnreg_score(int n, mem_alnreg_t* a);
-    /* D3 (--meth, PR-6): dedup-only call (query = 0, no patch SW) — matrix
-     * unused, opt->mat default correct; asymmetric scoring is in
-     * mem_matesw_batch_post's scalar fallback. */
-    #endif
 
     int32_t *gar = (int32_t*) mmc->seqPairArrayAux[tid];
 
@@ -2581,45 +2545,6 @@ static int mem_pe_rescue_apply(const mem_opt_t *opt, const bntseq_t *bns,
                        && meth_mapq_blind_len(opt, s[0].l_seq < s[1].l_seq ? s[0].l_seq : s[1].l_seq);
 
     if (!(opt->flag & MEM_F_NO_RESCUE)) { // then perform SW for the best alignment
-        #if MATE_SORT
-        mem_alnreg_v b[2];
-        kv_init(b[0]); kv_init(b[1]);
-        for (i = 0; i < 2; ++i)
-            for (j = 0; j < a[i].n; ++j)
-                if (a[i].a[j].score >= a[i].a[0].score  - opt->pen_unpaired)
-                    kv_push(mem_alnreg_t, b[i], a[i].a[j]);
-
-        for (i = 0; i < 2; ++i) {
-            sort_alnreg_re(a[!i].n, a[!i].a);
-            int val = 0, swcount = 0;
-            for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
-                /* D3 (--meth): original mate bases (ms_orig). rmat is vestigial —
-                 * under --meth `mat` is consulted on neither path: the batched
-                 * kswv result was scored in-kernel via the per-pair sp.meth_hyp
-                 * (set in mem_matesw_batch_pre), and the scalar index==-1 fallback
-                 * derives its matrix from the mate's own read# chemistry
-                 * (mate_meth_ot ^ is_rev). So rmat is dead code under --meth. */
-                const char  *ms_orig = opt->meth_mode ? s[!i].meth_orig_seq : NULL;
-                const int8_t *rmat    = opt->meth_mode
-                    ? mem_opt_meth_mat(opt, !b[i].a[j].meth_hypothesis) : NULL;
-                val = mem_matesw_batch_post(opt, bns, pac, pes, &b[i].a[j],
-                                                s[!i].l_seq, (uint8_t*)s[!i].seq,
-                                                &a[!i], myaln, gcnt, gar, mmc, tid,
-                                                ms_orig, rmat, opt->meth_mode ? i : -1);
-                n += val;
-                swcount += val;
-                gcnt += 4;
-            }
-            if (swcount > 0) {
-                mem_alnreg_v* ma = &a[!i];
-                ma->n = mem_sort_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
-            }
-            else {
-                sort_alnreg_score(a[!i].n, a[!i].a);
-            }
-        }
-        free(b[0].a); free(b[1].a);
-        #else
         /* Each read's anchors are its regions as they were before any rescue of this pair
          * (matesw_anchors, the same ones the pre half visited). Read 0's are read where they lie:
          * its loop changes only a[1]. Read 1's loop runs after that, so its anchors are copied out
@@ -2662,7 +2587,11 @@ static int mem_pe_rescue_apply(const mem_opt_t *opt, const bntseq_t *bns,
                     copied1 = true;
                 }
                 const mem_alnreg_t *anchor = i == 1 && copied1 ? &anchors1_copy[j] : &a[i].a[anchors[i][j]];
-                /* D3 (--meth, PR-6, B3): see MATE_SORT branch above. */
+                /* D3 (--meth, PR-6, B3): original mate bases (ms_orig). rmat is vestigial:
+                 * under --meth `mat` is consulted on neither path. The batched kswv result
+                 * was scored in-kernel via the per-pair sp.meth_hyp (set in
+                 * mem_matesw_batch_pre), and the scalar index==-1 fallback derives its
+                 * matrix from the mate's own read# chemistry (mate_meth_ot ^ is_rev). */
                 const char  *ms_orig = opt->meth_mode ? s[!i].meth_orig_seq : NULL;
                 const int8_t *rmat    = opt->meth_mode
                     ? mem_opt_meth_mat(opt, !anchor->meth_hypothesis) : NULL;
@@ -2699,7 +2628,6 @@ static int mem_pe_rescue_apply(const mem_opt_t *opt, const bntseq_t *bns,
             /* Put the hits appended without a dedup in by-score order (mem_rescue_list_insert). */
             mem_rescue_list_finish(&a[!i], &ma_dedup_state);
         }
-        #endif
     }
     t_rescue_prov_on = t_rescue_prov_reg_on = false; // capture only during this pair's real rescue
     if (snapshotted) mem_meth_project_record_rescues(t_rescue_prov_reg[0].size() + t_rescue_prov_reg[1].size());
@@ -4144,12 +4072,6 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
      * rows plus the mate's length pass 32768 where kswv need not give
      * ksw_align2's result. It scores each over the full window, as bwa does. */
     const int8_t *sw_mat = mat ? mat : opt->mat;
-    #if MATE_SORT    
-    extern int mem_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
-                               const uint8_t *pac, uint8_t *query, int n, mem_alnreg_t *a);
-    extern void sort_alnreg_re(int n, mem_alnreg_t* a);
-    extern void sort_alnreg_score(int n, mem_alnreg_t* a);
-    #endif
     
     int64_t l_pac = bns->l_pac;
     int i, r, skip[4], n = 0, rid = -1;
@@ -4380,7 +4302,6 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                     if (t_rescue_prov_reg_on) t_rescue_prov_reg[mate_meth_ot ^ 1].push_back(b);
                 }
 
-                #if !MATE_SORT
                 {
                     /* b goes into ma: appended when it provably only adds a record, else put in
                      * by-score order for the dedup below (mem_rescue_list_insert). */
@@ -4398,49 +4319,9 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                     xassert(pushed_rb->n < 4, "mate rescue pushed more than one region per orientation");
                     pushed_rb->rb[pushed_rb->n++] = b.rb;
                 }
-                #else
-                int tmp;
-                kv_push(mem_alnreg_t, *ma, b); // make room for a new element
-                if (pushed_rb) {
-                    xassert(pushed_rb->n < 4, "mate rescue pushed more than one region per orientation");
-                    pushed_rb->rb[pushed_rb->n++] = b.rb;
-                }
-                int resort = 0;
-                // move b s.t. ma is sorted
-                for (i = 0; i < ma->n - 1; ++i) { // find the insertion point
-                    if (ma->a[i].re == b.re) {
-                        resort = 1;
-                        break;
-                    }
-                    if (ma->a[i].re > b.re) {
-                        break;
-                    }
-                }
-                if (resort) {
-                    // Don't know where to put this alignment. So let the scores decide
-                    sort_alnreg_score(ma->n - 1, ma->a);
-                    for (i = 0; i < ma->n - 1; ++i) { // find the insertion point
-                        if (ma->a[i].score < b.score) {
-                            break;
-                        }
-                    }
-                    tmp = i;
-                    for (i = ma->n - 1; i > tmp; --i) ma->a[i] = ma->a[i-1];
-                    ma->a[i] = b;
-                    // Now we can sort based on end position
-                    sort_alnreg_re(ma->n, ma->a);
-                }
-                else {
-                    tmp = i;
-                    for (i = ma->n - 1; i > tmp; --i) ma->a[i] = ma->a[i-1];
-                    ma->a[i] = b;
-                }
-                #endif
-                // CHN-16: dead tprof[PE26] counter removed (every worker bumped column 0)
             }
             ++n;
         }
-        #if !MATE_SORT
         /* `n` counts SW attempts across orientations AND is never reset, so this
          * dedup also runs for every orientation that added nothing -- a failed or
          * proven-failed (MATESW_GAR_PROVEN_FAIL) SW, a job --max-rescue-window dropped
@@ -4466,9 +4347,6 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 t_rescue_prune_stats.dedup_skip_regs += n_regs;
             }
         }
-        #else
-        if (n) ma->n = mem_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
-        #endif
 
         if (rev) free(rev);
         // ref (fallback path only) aliases ref_string or the pac-fetch scratch; no free.

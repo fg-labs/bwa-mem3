@@ -292,7 +292,6 @@ int main(int argc, char *argv[])
 	printf("Processor freq: %0.2lf MHz\n", freq/1e6);
 	
 #if __AVX2__
-	//int64_t myTicks = bsw->getTicks();
 	printf("Read time  = %0.2lf\n", readTim/freq);
     printf("Overall SW cycles = %ld, %0.2lf\n", myTicks, myTicks*1.0/freq);
 	printf("Total Pairs processed: %d\n", totalPairs);
@@ -310,15 +309,8 @@ int main(int argc, char *argv[])
 	printf("Time spent in smithWaterman(): %0.2lf (%0.2lf, %0.2lf)\n",
 		   avg*1.0/freq, min*1.0/freq, max*1.0/freq);
 
-	printf("\nDebugging info:\n");
-	printf("Time taken for DP loop: %0.2lf\n", prof[DP][0]*1.0/freq);
-	printf("Time taken for DP loop upper part: %0.2lf\n", prof[DP3][0]*1.0/freq);	
-	printf("Time taken for DP inner loop: %0.2lf\n", prof[DP1][0]*1.0/freq);
-	printf("Time taken for DP loop lower part: %0.2lf\n", prof[DP2][0]*1.0/freq);	
-
 #else
 	fprintf(stderr, "Processor is running @%0.2lf Mhz\n", clock_freq/1e6);
-    //printf("SW cycles = %ld\n", pwsw->getTicks());
 	fprintf(stderr, "SW cycles = %ld, time = %0.6lf Sec\n",
 			totalTicks, totalTicks*1.0/clock_freq);
 	fprintf(stderr, "Total pairs computed: %d\n", totalPairs);

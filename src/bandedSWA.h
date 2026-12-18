@@ -114,7 +114,6 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define MAX_SEQ_LEN16 32768
 #define MATRIX_MIN_CUTOFF 0
 #define LOW_INIT_VALUE -128
-#define SORT_BLOCK_SIZE 16384
 #define min_(x, y) ((x)>(y)?(y):(x))
 #define max_(x, y) ((x)>(y)?(x):(y))
 
@@ -1051,8 +1050,6 @@ public:
 #endif  // __AVX512BW__
 #endif  // !ARM guard for AVX512
 
-    int64_t getTicks();
-    
 private:
     BswCompactCounts compact_counts_;   // see lane_compaction_counts
     BswScoreDomainCounts domain_counts_;   // see bsw8_score_domain_counts
@@ -1175,11 +1172,6 @@ private:
     bool cpg_ = false;
     int8_t cpg_ref_code_ = 0, cpg_read_ = 0, cpg_val_ = 0;
 
-    int64_t sort1Ticks;
-    int64_t setupTicks;
-    int64_t swTicks;
-    int64_t sort2Ticks;
-
     // Same-row lane compaction settings for getScores16 (NEON, AVX2, AVX-512BW). The
     // tier's default is BSW16_COMPACT_GROUPS_TIER; see set_lane_compaction16. Last in the
     // class, so every other field keeps its offset.
@@ -1193,11 +1185,5 @@ public:
     }
     BswCompactCounts lane_compaction16_counts() const override { return compact16_counts_; }
 };
-
-
-#define DP  4
-#define DP1 5
-#define DP2 6
-#define DP3 7
 
 #endif
