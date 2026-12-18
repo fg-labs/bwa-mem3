@@ -5,7 +5,8 @@
 # for regression scripts that check a run's read numbering: equal-score
 # placements are broken by a hash of the global read index, so on this fixture a
 # read numbered differently is usually placed differently. Used by
-# item_hooks.sh. Keeps to bash 3.2 (macOS /bin/bash) and POSIX awk.
+# item_hooks.sh and dist_subset_identity.sh. Keeps to bash 3.2 (macOS /bin/bash)
+# and POSIX awk.
 #
 #     source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../framework" && pwd)/tie_fixture.sh"
 #     tie_fixture_generate .   # writes ./ref.fa, ./r1.fq, ./r2.fq
