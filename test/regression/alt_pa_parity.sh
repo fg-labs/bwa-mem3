@@ -43,6 +43,12 @@
 # aux-tag block and is covered by meth_alt_pa_parity.sh next door, whose fixture
 # additionally has to be bisulfite-converted to reach it.
 #
+# The same fixture also checks how the `.alt` reader ends its last line: a bare
+# name with no final newline still marks that contig ALT, in the default mode and
+# under both `--compat` targets, and a SAM `.alt` cut off inside its last QNAME
+# flags nothing for that line and warns. The ALT-aware output here is what makes
+# a lost or stray flag show.
+#
 # Inputs (env vars):
 #   BWA_MEM3          — path to the bwa-mem3 binary under test
 #   ALT_PA_WORK_DIR   — directory for fixture-private intermediates. This
@@ -75,7 +81,8 @@ command -v samtools > /dev/null 2>&1 || {
 
 mkdir -p "$ALT_PA_WORK_DIR"
 cd "$ALT_PA_WORK_DIR"
-rm -f ref.fa ref.fa.* reads.fq out.sam out.bam out.bam.sam
+rm -f ref.fa ref.fa.* reads.fq out.sam out.bam out.bam.sam eof.record.sam eof.bare.sam eof.err \
+    eof.trunc.sam
 
 python3 - << 'PY'
 import random
@@ -221,5 +228,84 @@ if over_precision:
 print("PASS: pa:f: identical in SAM and --bam (%d records, %d carrying pa)" %
       (len(sam), pa_records))
 PY
+
+# --- A bare .alt name at end of file -----------------------------------------
+# bns_restore reads a .alt name up to the first tab or line end. A .alt that
+# lists bare names and has no final newline used to lose its last name (as bwa
+# 0.7.19 and bwa-mem2 v2.2.1 still do), so chr1_alt stopped being ALT and the
+# reads above lost pa:f:, their MAPQ and the AH:* on its @SQ line. Each mode,
+# --compat targets included, must align exactly as with the full SAM record.
+no_pg() { grep -v '^@PG' "$1"; }
+cp ref.fa.alt ref.fa.alt.sam
+for mode in default bwa-mem bwa-mem2; do
+    compat=()
+    [[ $mode == default ]] || compat=(--compat="$mode")
+    cp ref.fa.alt.sam ref.fa.alt
+    if [[ $mode == default ]]; then
+        cp out.sam eof.record.sam # the same command, run above
+    else
+        "$BWA_MEM3" mem -t 1 "${compat[@]}" ref.fa reads.fq > eof.record.sam 2> eof.err || {
+            echo "FAIL: mem ($mode, SAM-record .alt) exited non-zero ($?)" >&2
+            tail -5 eof.err >&2
+            exit 1
+        }
+    fi
+    printf 'chr1_alt' > ref.fa.alt
+    "$BWA_MEM3" mem -t 1 ${compat[@]+"${compat[@]}"} ref.fa reads.fq > eof.bare.sam 2> eof.err || {
+        echo "FAIL: mem ($mode, bare-name .alt) exited non-zero ($?)" >&2
+        tail -5 eof.err >&2
+        exit 1
+    }
+    # A bare-name file holds no SAM record, so its last line is not read as a
+    # truncated one.
+    if grep -qF "[W::bns_restore]" eof.err; then
+        echo "FAIL: $mode: a bare-name .alt with no final newline was warned about as" \
+            "a truncated SAM record" >&2
+        exit 1
+    fi
+    # Equal output alone would also pass if this mode ignored the .alt
+    # altogether, so require the ALT marker on the contig's @SQ line too.
+    grep -q $'^@SQ\tSN:chr1_alt\tLN:8000\tAH:\\*' eof.bare.sam || {
+        echo "FAIL: $mode: no AH:* on chr1_alt's @SQ line with a bare-name .alt" \
+            "that has no final newline" >&2
+        exit 1
+    }
+    if ! cmp -s <(no_pg eof.record.sam) <(no_pg eof.bare.sam); then
+        echo "FAIL: $mode: a .alt whose last line is a bare name with no final newline" \
+            "does not mark that contig ALT (output differs from the SAM-record .alt," \
+            "@PG excluded)" >&2
+        diff <(no_pg eof.record.sam) <(no_pg eof.bare.sam) | head -5 >&2 || true
+        exit 1
+    fi
+done
+echo "PASS: a bare .alt name with no final newline is ALT (default, --compat=bwa-mem, --compat=bwa-mem2)"
+
+# --- A SAM .alt cut off inside its last QNAME --------------------------------
+# A copy of a SAM .alt that stops inside a QNAME leaves a last line with no tab
+# and no newline. Its prefix can name another contig (here "chr1", the primary),
+# so the reader must not flag it: it warns, and the complete record before it
+# still makes chr1_alt ALT, giving the same output as the intact file.
+{
+    cat ref.fa.alt.sam
+    printf 'chr1'
+} > ref.fa.alt
+"$BWA_MEM3" mem -t 1 ref.fa reads.fq > eof.trunc.sam 2> eof.err || {
+    echo "FAIL: mem (truncated SAM .alt) exited non-zero ($?)" >&2
+    tail -5 eof.err >&2
+    exit 1
+}
+grep -qF "[W::bns_restore] ref.fa.alt: the last line has no tab and no final newline" eof.err || {
+    echo "FAIL: no [W::bns_restore] warning for a SAM .alt cut off inside its last QNAME" >&2
+    tail -5 eof.err >&2
+    exit 1
+}
+if ! cmp -s <(no_pg out.sam) <(no_pg eof.trunc.sam); then
+    echo "FAIL: a SAM .alt cut off inside its last QNAME changed the output (the cut-off" \
+        "prefix 'chr1' flagged the primary contig ALT?; @PG excluded)" >&2
+    diff <(no_pg out.sam) <(no_pg eof.trunc.sam) | head -5 >&2 || true
+    exit 1
+fi
+cp ref.fa.alt.sam ref.fa.alt
+echo "PASS: a SAM .alt cut off inside its last QNAME warns and flags nothing for that line"
 
 echo "PASS: alt_pa_parity"

@@ -344,10 +344,26 @@ static bntseq_t *bns_restore_impl(const char *prefix, bool build_pos2rid)
 		}
 		i = 0;
 		int truncated = 0;
-		while ((c = fgetc(fp)) != EOF) {
-			if (c == '\t' || c == '\n' || c == '\r') {
+		/* Set once a non-header line's name has ended at a tab, i.e. the file
+		 * holds SAM records rather than bare names. */
+		int sam_records = 0;
+		/* End of file ends a pending name too, so a .alt of bare names whose
+		 * last line has no newline still flags that name. A read error is not
+		 * an end of file: it leaves the loop with the partial name unused. */
+		while ((c = fgetc(fp)) != EOF || (i > 0 && !ferror(fp))) {
+			if (c == '\t' || c == '\n' || c == '\r' || c == EOF) {
 				str[i] = 0;
-				if (!truncated && str[0] != '@') {
+				int lookup = !truncated && str[0] != '@';
+				if (c == '\t' && str[0] != '@') sam_records = 1;
+				if (c == EOF && sam_records && str[0] != '@') {
+					/* In a file of SAM records a last line with no tab is a
+					 * record cut off inside its QNAME; the prefix read so far
+					 * could name another contig, so it flags nothing. */
+					fprintf(stderr, "[W::%s] %s: the last line has no tab and no final newline, so it is "
+					        "read as a truncated SAM record and flags no contig\n", "bns_restore", alt_filename);
+					lookup = 0;
+				}
+				if (lookup) {
 					k = kh_get(str, h, str);
 					if (k != kh_end(h))
 						bns->anns[kh_val(h, k)].is_alt = 1;
@@ -365,6 +381,10 @@ static bntseq_t *bns_restore_impl(const char *prefix, bool build_pos2rid)
 				truncated = 1;
 			}
 		}
+		/* A read error would leave the ALT names after it unflagged, so the
+		 * load fails, as the --alt-project lift loader fails on the same file. */
+		if (ferror(fp))
+			err_fatal("bns_restore", "Error reading %s: %s", alt_filename, strerror(errno));
 		kh_destroy(str, h);
 		fclose(fp);
 	}

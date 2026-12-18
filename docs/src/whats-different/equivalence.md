@@ -206,6 +206,19 @@ sampled row before the sentinel row and report the tag, so the records are uncha
 smaller tag is walked. `test/sa_lookup_sentinel_parity_test.cpp` (Witness 4) and
 `test/smem_lockstep_parity_test.cpp` (Case 17) check both sides.
 
+Some bug fixes depart from both targets on purpose, under `--compat` too; the
+[divergence list](#divergences-that-are-latent-opt-in-or-per-architecture) marks
+each one "all targets including both `--compat` targets". One is the `.alt`
+reader: a `.alt` file of bare names whose last line has no final newline now
+flags that last name ALT, where bwa 0.7.19 and bwa-mem2 v2.2.1 drop it
+([#1009](https://github.com/fg-labs/bwa-mem3/pull/1009)). A whole SAM-format
+`.alt` such as GRCh38's is read as before, and one cut off inside a later
+record's QNAME flags the same contigs as before and warns. A SAM `.alt` cut off
+inside its first QNAME cannot be told from a file of bare names, so it is read
+as one and its last line can flag a contig. See
+[Methylation ALT projection](#methylation-alt-projection) for what changes and
+for how a SAM `.alt` cut off inside its last line is read.
+
 **Verified** against a real bwa-mem2 v2.2.1 run on hg38: with `@PG` excluded on both sides —
 it still names `bwa-mem3` and is unmatchable by construction, see the caveats below — the
 header is byte-identical on both the SAM-text and `--bam` paths (3,366 lines, md5
@@ -832,6 +845,7 @@ The following changes can move alignments, scores, or MAPQ relative to upstream,
 - **A read base `-` is scored as `N` ([#639](https://github.com/fg-labs/bwa-mem3/pull/639), all targets including both `--compat` targets).** bwa and bwa-mem2 encode a read `-` as a code `5` that no scoring-matrix row defines, so the scalar paths read the next matrix row (`-B` against `A/C/G`, `-1` against `T`, past the matrix against `N`), the vector kernels scored it by tier and width (`w_ambig` or `w_mismatch`), bwa-mem2's x86 8-bit mate rescue scored it as query padding, and both print a NUL byte in SEQ. bwa-mem3 encodes it as `N` (`4`) everywhere, so it is scored and printed as `N` at every tier. Only reads containing a `-` change directly, and input with no `-` is byte-identical; in paired-end input, other pairs in the same batch can change only indirectly, through the batch's insert-size estimate (`mem_pestat`, fixed by `-I`). Sequencer FASTQ does not contain a `-`, and no record with a `-` was byte-identical to either upstream before (bwa-mem3 already printed `N` in SEQ). See [Correctness → A read base `-` is scored as `N`](correctness.md#a-read-base---is-scored-as-n-pr-639).
 - **`--meth` pairing of a negative-score end on aarch64 ([#659](https://github.com/fg-labs/bwa-mem3/pull/659), `--meth` only).** Under `--meth` a region can score below zero, and `mem_pair` read its packed score back zero-extended, so the pair score's `int` conversion overflowed: x86 builds never paired such a candidate, while aarch64 builds paired it at `MAPQ` 191/209 with no `AS`. All targets now score it as x86 did. bwa and bwa-mem2 have no `--meth`, and without it no region scores below zero, so this changes no record that either upstream could emit; x86 `--meth` output is byte-identical. See [Correctness → `--meth` pair with a negative-score end on aarch64](correctness.md#--meth-pair-with-a-negative-score-end-on-aarch64-pr-659). Separately, [#743](https://github.com/fg-labs/bwa-mem3/pull/743) defines the finite nonnegative pair-score boundary: scores above `INT32_MAX` now saturate at that limit before integer conversion; the unpaired alternative and MAPQ margins use wide arithmetic. This defines previously undefined high-score behavior, in both ordinary and `--meth` pairing, rather than claiming equivalence at that boundary. Because the pair score saturates while the unpaired alternative stays wide, saturation can conservatively lose proper-pair status: two ends scoring 1.1 billion each at the mean insert size with the default unpaired penalty are preferred unpaired. This policy does not preserve unbounded pair ordering at the overflow boundary. The shared single-end MAPQ calculation also widens the length-times-match product and bounds its default-model integer conversion; multiplicity corrections still precede final clipping. Paired tandem-repeat MAPQ caps are floored at zero when a competitor score exceeds the selected alignment's score, matching the single-end path instead of emitting a negative MAPQ. Other in-range pair-score/MAPQ rounding and negative/non-finite candidate handling are unchanged.
 - **`-B 128` mismatch on arm64 ([#986](https://github.com/fg-labs/bwa-mem3/pull/986), all targets including both `--compat` targets).** `-B` accepts an effective mismatch penalty up to 128, stored as -128 in the `int8` substitution matrix. The 128-bit 8-bit extension kernel scored a -128 mismatch as 0 (its bonus/penalty split wrapped in a signed byte, and the NEON diagonal kept that result on purpose), so at an effective `-B 128` (an explicit `-B 128`, or `-A` scaling that reaches it) arm64 output differed from x86 and from bwa and bwa-mem2. It now subtracts the full 128, as the scalar and 16-bit kernels, the AVX2 and AVX-512BW 8-bit kernels and bwa do. Only arm64 output changes: on x86 `mem` runs only the AVX2 or AVX-512BW tier, and the sse41/sse42/avx tiers that share the 128-bit kernel are below that floor. The old and new splits agree on every other score, so `-B 127` and below, the default included, are byte-identical by construction. See [Correctness → `-B 128` scored a mismatch as 0](correctness.md#bsw8-mismatch-128).
+- **Last `.alt` name with no final newline ([#1009](https://github.com/fg-labs/bwa-mem3/pull/1009), all targets including both `--compat` targets).** bwa and bwa-mem2 look a `.alt` name up only when they reach a tab or a line end, so a `.alt` file of bare names whose last line has no final newline loses that name and its contig is not ALT. bwa-mem3 flags it, so its hits are treated as ALT hits in primary selection and MAPQ (unless `-j`) and a generated `@SQ` line carries `AH:*`. Only a `.alt` with no SAM record before its last line, and no final newline, changes: in a SAM-format `.alt` such as GRCh38's a tab ends every name, and a last line with no tab after earlier SAM records is read as a record cut off inside its QNAME, which flags nothing and warns. A SAM `.alt` cut off inside its first QNAME has no earlier record and is read as bare names, so its last line can flag a contig. `--alt-project` is unaffected, since it refuses a `.alt` with no SAM record. See [Methylation ALT projection](#methylation-alt-projection) and [Correctness → Last `.alt` name with no final newline](correctness.md#alt-last-name-eof).
 - **Scalar local SW exact at an insertion gap open of 0 ([#886](https://github.com/fg-labs/bwa-mem3/pull/886), all targets including both `--compat` targets).** The striped `ksw_u8`/`ksw_i16` kernels behind `ksw_align2` stopped their lazy-F loop too early at `-O x,0` and could under-score an insertion that crosses a stripe boundary; bwa and bwa-mem2 have the same kernels. bwa-mem3 now scores those alignments exactly, as its kswv rescue already did. When insertion gap costs fit the kernel's unsigned lane, only `-O x,0` can change: the `--meth` scalar mate rescue and conversion-blind reprice, mate rescue on a window longer than kswv can hold (see the #810 entry below), and the short-seed screen, which at the default `-W` runs only on reads longer than 724 bp. Positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger gap costs wrap, and their output can change too. This fix does not correct that pre-existing wrapping.
 - **Seeding correctness fixes ([#55](https://github.com/fg-labs/bwa-mem3/pull/55), [#73](https://github.com/fg-labs/bwa-mem3/pull/73), [#100](https://github.com/fg-labs/bwa-mem3/pull/100)).** These fix buffer sizing and a prefetch-mask precedence bug. They change alignments only where the old bug actually triggered (e.g. reads longer than 151 bp for [#55](https://github.com/fg-labs/bwa-mem3/pull/55); [#73](https://github.com/fg-labs/bwa-mem3/pull/73) is a prefetch hint with no semantic change).
 - **Opt-in MAPQ rescoring ([#56](https://github.com/fg-labs/bwa-mem3/pull/56), [#101](https://github.com/fg-labs/bwa-mem3/pull/101), [#118](https://github.com/fg-labs/bwa-mem3/pull/118), default-off).** `--supp-rep-hard-cap INT` forces MAPQ=0 on supplementary alignments anchored in repetitive seeds. With no flag the output is unchanged; [#101](https://github.com/fg-labs/bwa-mem3/pull/101) makes the flag actually take effect (it shipped as a silent no-op before), and [#118](https://github.com/fg-labs/bwa-mem3/pull/118) is its regression test. See [Features → `--supp-rep-hard-cap`](features.md).
@@ -867,46 +881,89 @@ Introduced in [#860](https://github.com/fg-labs/bwa-mem3/pull/860).
 
 The opt-in `--meth --alt-project {primary|keep-alt}` combination deliberately
 extends the ordinary projection contract. Without `--alt-project`, the existing
-methylation path is unchanged except for the long ALT name flagging below. With it, ALT source scores can select a different
-primary locus, and target CIGAR, `NM`, literal `MD` and `XM` are regenerated
-against the primary reference under the final hypothesis; `AS`/`XS` remain
-source-earned. `XR` retains input conversion, `XG` follows the final hypothesis,
-and `XL`/`OA` preserve source names even when `primary` omits ALT dictionary
-entries. See the [CLI contract](../cli/mem.md#methylation-alt-projection) and
+methylation path is unchanged except for the two `.alt` reader changes below
+(long names, and a last name with no final newline). With it, ALT source scores
+can select a different primary locus, and target CIGAR, `NM`, literal `MD` and
+`XM` are regenerated against the primary reference under the final hypothesis;
+`AS`/`XS` remain source-earned. `XR` retains input conversion, `XG` follows the
+final hypothesis, and `XL`/`OA` preserve source names even when `primary` omits
+ALT dictionary entries. See the
+[CLI contract](../cli/mem.md#methylation-alt-projection) and
 [tag contract](../methylation/tags.md#tags-after-alt-projection).
 
-One change reaches runs without `--alt-project`. Loading `.alt` now matches
-contig names up to the 8192-character limit of `.ann` names, so every contig an
-index can carry can be flagged ALT, and the flags agree with the contigs the
-`--alt-project` lift table reads from the same file. The reader used to stop at
-1023 characters and silently left a longer-named contig unflagged. Neither
-upstream produces output to compare with there: bwa exits with an error on a
-name that long, and bwa-mem2 writes past its 1024-byte name buffer. An ALT contig
-whose name is 1024 characters or longer is therefore now loaded as ALT in every
-run, ordinary or `--meth`, with or without projection. Unless `-j` clears the
-flags, its hits are treated as ALT hits in primary selection and MAPQ, and an
-`@SQ` line the aligner generates for it carries `AH:*`. In ordinary output an
-`@SQ` line taken from `-H` or an index header sidecar is written as supplied.
-Under `--meth` the writer always generates its `@SQ` lines from the original
-reference, adds `AH:*` on ALT contigs, and copies only `M5`, `UR`, `AS` and
-`SP` from a sidecar line whose `SN` and `LN` match, so a sidecar's own `AH` is
-not carried over. `--alt-project primary` writes no `@SQ` line for an ALT
-contig. Output for indexes whose ALT contig names are shorter than 1024
-characters is unchanged by construction, on every host and SIMD tier: the
-length of the name buffer is the only change to the reader, and it is not
-reached by a shorter name.
+Two changes to the `.alt` reader reach runs without `--alt-project`. First,
+loading `.alt` now matches contig names up to the 8192-character limit of `.ann`
+names ([#860](https://github.com/fg-labs/bwa-mem3/pull/860)), so every contig
+an index can carry can be flagged ALT, and the flags agree with the contigs
+the `--alt-project` lift table reads from the same file. The reader used to
+stop at 1023 characters and silently left a longer-named contig unflagged.
+Neither upstream produces output to compare with there: bwa
+exits with an error on a name that long, and bwa-mem2 writes past its 1024-byte
+name buffer. An ALT contig whose name is 1024 characters or longer is therefore
+now loaded as ALT in every run that loads the index from disk or attaches a
+segment staged with this change, ordinary or `--meth`, with or without
+projection (for a segment staged before it, see the note on staged indexes
+below). Unless `-j` clears the flags, its hits are treated as ALT hits in
+primary selection and MAPQ, and an `@SQ` line the aligner generates for it
+carries `AH:*`. In ordinary output an `@SQ` line taken from `-H` or an index
+header sidecar is written as supplied. Under `--meth` the writer always
+generates its `@SQ` lines from the original reference, adds `AH:*` on ALT
+contigs, and copies only `M5`, `UR`, `AS` and `SP` from a sidecar line whose
+`SN` and `LN` match, so a sidecar's own `AH` is not carried over.
+`--alt-project primary` writes no `@SQ` line for an ALT contig. The longer name
+buffer leaves output for indexes whose ALT contig names are shorter than 1024
+characters unchanged by construction, on every host and SIMD tier: a shorter
+name never reaches the old limit. The second change below can still change
+output for such an index.
+
+Second, the reader now also flags the name on the last line of a `.alt` file of
+bare names that has no final newline
+([#1009](https://github.com/fg-labs/bwa-mem3/pull/1009)). It used to drop that
+name, as bwa 0.7.19 and bwa-mem2 v2.2.1 still do, so this fixes a bug the reader
+shares with both upstreams. Such a contig is now loaded as ALT in every run
+that loads the index from disk or attaches a segment staged with this change:
+ordinary or `--meth`, `--compat=bwa-mem` and `--compat=bwa-mem2` included (see
+the [divergence list](#divergences-that-are-latent-opt-in-or-per-architecture);
+for a segment staged before it, see the note on staged indexes below).
+Unless `-j` clears the flags, its hits are treated as ALT hits in primary
+selection and MAPQ, and an `@SQ` line the aligner generates for it carries
+`AH:*`; bwa and bwa-mem2 do neither for such a file.
+
+Only a last line with no tab reaches the fix: on a SAM-format line, such as
+those in the GRCh38 `.alt`, a tab ends the name before the end of the file. If
+any earlier line other than a header line (one starting with `@`) has a tab, the
+file holds SAM records, and a last line with no tab and no final newline is read
+as a record cut off inside its QNAME. It flags nothing, because the prefix read
+so far could name another contig, a primary chromosome for instance, and the
+loader prints a `[W::bns_restore]` warning naming the file. A file that mixes
+SAM records with a bare last name and no final newline is read the same way.
+A SAM `.alt` cut off inside the QNAME of its first record, with no whole record
+before it, holds no line that marks it as SAM records, so it is read as a file
+of bare names: its last line is looked up as a name and flags a contig of that
+name, where the old reader dropped it. A read error while loading the `.alt`
+now stops the load with an error, where it used to leave the names after it
+unflagged; the `--alt-project` lift loader already failed on one.
+
+`--alt-project` is not affected. The fix reaches only a file with no SAM record,
+in which the lift loader finds no line with six fields, so `--alt-project`
+refuses that file with or without the fix. In a file that also had SAM records,
+a contig newly flagged ALT would no longer be accepted as a lift target and,
+with no lift of its own, its hits would be dropped under `--alt-project primary`;
+that is one more reason such a last line is read as a truncated record.
 
 The flags are set when the index is loaded from disk, so an ordinary run on an
 index staged in shared memory keeps the flags of the build that staged it, like
 the rest of the staged index (there is no staleness check). A `--meth` run reads
 the ALT flags it uses for chaining, primary selection, MAPQ and `--alt-project`
 from the original reference's `.ann` and `.alt` on disk on every run, so staging
-does not affect them there. No release from before this change stages a segment
-this build attaches: the segment versions differ, so the index is loaded from
-disk. An ordinary run on a segment staged by an unreleased build from before
-this change needs the segment dropped and restaged only if the index has such a
-name. `bwa-mem3 shm -d` drops **every** staged index, not just that one, so
-restage each index later runs need; see
+does not affect them there. No release from before either change stages a
+segment this build attaches: the segment versions differ, so the index is loaded
+from disk. An ordinary run on a segment staged by an unreleased build from
+before either change needs the segment dropped and restaged only if the index
+has an ALT contig whose name is 1024 characters or longer, or a `.alt` file of
+bare names whose last line has no final newline. `bwa-mem3 shm -d` drops
+**every** staged index, not just that one, so restage each index later runs
+need; see
 [Quick start: shared-memory index](../getting-started/quick-shm.md).
 
 Default genomic EM-seq retains conversion-blind MAPQ. Source-path repricing
