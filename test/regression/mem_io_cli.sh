@@ -48,10 +48,16 @@
 #           file, so the failure comes from main_mem closing the input.
 #   -C      appends the comment verbatim after the tags.
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
-#           the file's non-header line appears nowhere in the output.
+#           the file's non-header line appears nowhere in the output. An -H
+#           path that cannot be opened exits 1 naming the path and the cause
+#           and writes nothing: a missing file, an empty path (given a
+#           reference with no index, so the error comes before the load), a
+#           directory, and a missing file under --compat=bwa-mem
+#           --compat-allow-divergent.
 #   --bam   --bam=6 with -C and -R, decoded with samtools, equals the SAM text.
-#           --bam -o into a missing directory exits 1 naming the path, and -v 4
-#           -t 20 --bam=6 reports the default deflate pool, 5 threads.
+#           --bam -o into a missing directory exits 1 naming the path and
+#           writes nothing to stdout, and -v 4 -t 20 --bam=6 reports the
+#           default deflate pool, 5 threads.
 #   -V      against a copy of the reference whose ctg1 header carries the
 #           description "first contig<TAB>desc": XR:Z:first contig desc.
 #   empty   a read with no bases is unmapped (FLAG 4, no position) with SEQ
@@ -174,6 +180,20 @@ bam_same_as_sam() {
         : > "$3.sam" # mem_cli_same_file fails on an empty file
     fi
     mem_cli_same_file "$1" "$2" "$3.sam"
+}
+
+# expect_fail_line <label> <status> <stderr-line> <tier> <out> [mem args...]
+#   Three checks on `mem <args>` (run as mem_cli_mem_status runs it): it exits
+#   with exactly <status>, one stderr line is exactly <stderr-line>, and it
+#   writes nothing to stdout.
+expect_fail_line() {
+    local label="$1" status="$2" line="$3" out="$5" got=no
+    shift 3
+    mem_cli_mem_status "$@"
+    mem_cli_expect "$label: exits $status" "$status" "$MEM_CLI_STATUS"
+    grep -qxF -- "$line" "$out.err" && got=yes
+    mem_cli_expect "$label: names the path and the cause" yes "$got"
+    mem_cli_expect "$label: writes nothing to stdout" 0 "$(wc -c < "$out" | tr -d ' ')"
 }
 
 tab="$(printf '\t')"
@@ -416,6 +436,25 @@ rh_line_count="$(grep -c 'not a header line' "$(out rh)")" || {
 }
 mem_cli_expect "the -H file's non-header line is nowhere in the output" 0 \
     "$rh_line_count"
+expect_fail_line "-H with a file that cannot be opened" 1 \
+    "[E::main_mem] -H $work/no/such/hdr.txt: cannot open: No such file or directory" \
+    "$tier" "$work/h_open.out" -H "$work/no/such/hdr.txt" "$ref" "$work/fmt.fq"
+# A reference prefix with no index: the -H error, not the index loader's, is
+# the only way the exact line can appear, so the check fails before the load.
+expect_fail_line "-H with an empty path, before the index load" 1 \
+    "[E::main_mem] -H : cannot open: No such file or directory" \
+    "$tier" "$work/h_empty.out" -H '' "$work/no/such/ref" "$work/fmt.fq"
+# fopen succeeds on a directory; only the first read fails.
+mkdir -p "$work/hdr_dir"
+expect_fail_line "-H with a directory" 1 \
+    "[E::main_mem] -H $work/hdr_dir: cannot open: Is a directory" \
+    "$tier" "$work/h_dir.out" -H "$work/hdr_dir" "$ref" "$work/fmt.fq"
+# --compat is set before -H is parsed, and --compat-allow-divergent does not
+# relax the error.
+expect_fail_line "-H that cannot be opened under --compat=bwa-mem --compat-allow-divergent" 1 \
+    "[E::main_mem] -H $work/no/such/hdr.txt: cannot open: No such file or directory" \
+    "$tier" "$work/h_compat.out" --compat=bwa-mem --compat-allow-divergent \
+    -H "$work/no/such/hdr.txt" "$ref" "$work/fmt.fq"
 
 # --- --bam -----------------------------------------------------------------------
 if need_samtools "--bam=6 decodes to the SAM text"; then
@@ -427,12 +466,9 @@ fi
 # A --bam output that cannot be opened is a failed run naming the path, and -v 4
 # reports the default deflate pool (levels 4-9: max(4, -t / 4)). Neither needs
 # samtools: no BAM is read back.
-mem_cli_mem_status "$tier" "$work/bam_open.out" --bam -o "$work/no/such/dir/x.bam" "$ref" "$work/fmt.fq"
-mem_cli_expect "--bam to an unopenable -o path exits 1" 1 "$MEM_CLI_STATUS"
-bam_open_err=no
-grep -qxF "ERROR: failed to open BAM writer at '$work/no/such/dir/x.bam': No such file or directory" \
-    "$work/bam_open.out.err" && bam_open_err=yes
-mem_cli_expect "--bam to an unopenable -o path names it and the cause" yes "$bam_open_err"
+expect_fail_line "--bam to an unopenable -o path" 1 \
+    "ERROR: failed to open BAM writer at '$work/no/such/dir/x.bam': No such file or directory" \
+    "$tier" "$work/bam_open.out" --bam -o "$work/no/such/dir/x.bam" "$ref" "$work/fmt.fq"
 mem_cli_mem "$tier" "$work/bam_pool.bam" -v 4 -t 20 --bam=6 "$ref" "$work/fmt.fq"
 mem_cli_expect "-v 4 reports the default --bam=6 pool at -t 20" \
     "[0000] bam_threads: 5 (--bam=6, -t 20, default)" \
