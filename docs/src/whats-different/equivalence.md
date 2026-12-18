@@ -253,6 +253,18 @@ Caveats:
   `MD:Z`, so the stream cannot match them. `--compat-allow-divergent` relaxes it like the levers
   above. `--md short` needs no refusal: it differs from `full` only under `--meth`, which
   `--compat` always refuses.
+- **An `-H` path that cannot be opened is an error under `--compat` too**
+  ([#1015](https://github.com/fg-labs/bwa-mem3/pull/1015)): `mem` exits 1 before the index load,
+  while bwa 0.7.19 and bwa-mem2 v2.2.1 (by inspection of its source, not run) skip the path
+  without a message, exit 0 and write output without its header lines. A directory counts as a
+  path that cannot be opened; both targets skip it the same way. `--compat-allow-divergent` does
+  not relax it. Two older read-side differences remain: a file that opens but then fails to read
+  exits 1 with `error reading -H header stream`
+  ([#464](https://github.com/fg-labs/bwa-mem3/pull/464)), where both targets keep the lines read
+  before the error and exit 0 (by inspection of their source), and a last line without a
+  trailing newline is read like any other, where both targets fail an assertion and abort (bwa
+  0.7.19 exits 134; bwa-mem2 by inspection of its source). An `-H` file that opens and reads
+  cleanly gives the same output as before this change.
 - **Contained-seed extension skipping is on by default and byte-identical**, so `--compat` keeps
   it: the compat policy retains every optimization that is byte-identical by construction or
   proven inside a code-enforced envelope. The default staged extension is byte-identical by
