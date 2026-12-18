@@ -1700,7 +1700,11 @@ See [Flags → --meth-tags](../methylation/flags.md#--meth-tags-spec).
 
 Forces the QC-fail bit (`0x200`) on all alignments to the forward (`f`) or
 reverse (`r`) bisulfite strand. Used when one strand is known to be
-unreliable for a given library preparation.
+unreliable for a given library preparation. The `0x200` then spreads to every
+other record of the same template (from the same input read or pair: the mate
+and any split or secondary hits), and `0x2` is cleared on all of them, so a
+pair with one end on the flagged strand is no longer a proper pair.
+See [Flags → --set-as-failed](../methylation/flags.md#--set-as-failed-fr).
 
 #### `--chimera-qc` — opt in to bwameth.py-style chimera heuristic
 
