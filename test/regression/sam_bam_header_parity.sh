@@ -25,6 +25,12 @@
 #   -H @PG           a supplied @PG, including a tag following its CL field
 #   -H order         a -H @SQ block listing them in reverse
 #   sidecar @HD      a sidecar whose @HD follows an @CO; @HD is the first line
+#   sidecar comment  a sidecar with a line that does not start with @: the line
+#                    is dropped without a warning, so samtools reads the SAM
+#                    text; it used to be copied into the header, and --bam refused
+#                    the sidecar
+#   sidecar BOM      a sidecar that starts with a UTF-8 byte-order mark: the mark
+#                    is skipped without a warning, so its first @SQ is kept
 #   -H @HD           -H text whose @HD follows an @RG; @HD is the first line
 #   --compat -H @HD  the same -H under --compat=bwa-mem warns (SAM text only)
 #   -H partial       a -H @SQ block missing a contig: SAM text still runs, and
@@ -240,6 +246,30 @@ if run_both sidecar_hd; then
     same sidecar_hd
     contigs_right sidecar_hd
     expect "sidecar @HD: the first line" $'@HD\tVN:1.6\tSO:unsorted' "$(head -1 sidecar_hd.sam)"
+fi
+rm -f ref.fa.hdr
+
+printf '# made by a tool\n%s\n' "$rev_sq" > ref.fa.hdr
+if run_both sidecar_comment; then
+    same sidecar_comment
+    contigs_right sidecar_comment
+    sq_order sidecar_comment
+    expect "sidecar comment: the comment is not in the header" 0 \
+        "$(grep -c 'made by a tool' sidecar_comment.sam || true)"
+    expect "sidecar comment: no sidecar warning" 0 \
+        "$(grep -c 'W::bwa_load_hdr_from_index' sidecar_comment.sam.err || true)"
+fi
+expect "sidecar comment: samtools reads all 252 records of the SAM text" 252 \
+    "$(samtools view -c sidecar_comment.sam 2> /dev/null || echo error)"
+rm -f ref.fa.hdr
+
+printf '\xef\xbb\xbf%s\n' "$rev_sq" > ref.fa.hdr
+if run_both sidecar_bom; then
+    same sidecar_bom
+    contigs_right sidecar_bom
+    sq_order sidecar_bom
+    expect "sidecar BOM: no sidecar warning" 0 \
+        "$(grep -c 'W::bwa_load_hdr_from_index' sidecar_bom.sam.err || true)"
 fi
 rm -f ref.fa.hdr
 

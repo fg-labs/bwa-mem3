@@ -411,8 +411,12 @@ them to the `@PG CL:` field, preventing header corruption (fix for issue #45).
 #### `-H STR/FILE` — extra header lines
 
 If `STR` begins with `@`, it is injected verbatim as a header line. Otherwise
-`STR` is treated as a path and every line in the file is injected. Useful for
-adding `@CO` comments or custom `@RG` / `@PG` entries.
+`STR` is treated as a path and every line of the file that starts with `@` is
+injected; other lines are dropped silently, as from the index's sidecar. Unlike
+the sidecar loader, this reader does not skip a UTF-8 byte-order mark or warn
+about a line that starts with `@` only after leading blanks: such a line is
+dropped like any other. Useful for adding `@CO` comments or custom `@RG` / `@PG`
+entries.
 
 Without `--meth`, as in bwa, `-H` `@SQ` records replace the index's `@SQ` block (and the
 `<prefix>.hdr` / `<baseprefix>.dict` sidecar is then ignored), verbatim and in

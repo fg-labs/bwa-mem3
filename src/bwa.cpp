@@ -1580,6 +1580,17 @@ FILE *bwa_open_index_header(const char *prefix, int strict, char **path, int *er
 
 // Preserve the loader's permissive .hdr-open failure -> dictionary fallback.
 // The indexer uses the same selector in strict mode before replacing outputs.
+// A UTF-8 byte-order mark at the start of the file is skipped and CRs are
+// removed; then only the lines whose first byte is '@' are kept (the -H FILE
+// reader drops non-@ lines too, but it keeps CRs and a BOM, so a CR- or
+// BOM-led line is treated differently there), with trailing newlines removed.
+// NULL when no such line is left. Blank and other non-@ lines (a "#" comment,
+// say) are dropped silently, but a dropped line that starts with '@' after
+// leading spaces, tabs or BOM bytes is a malformed record, not a comment: one
+// warning per file gives the count and the first such line. A non-blank .hdr
+// with no @ line warns too when it hides an existing .dict, since that .dict
+// is not read: the fallback is on opening only. A read error warns and gives
+// NULL, so a partial file is never used.
 char *bwa_load_hdr_from_index(const char *prefix)
 {
     if (prefix == NULL) return NULL;
@@ -1590,17 +1601,54 @@ char *bwa_load_hdr_from_index(const char *prefix)
     char *out = NULL;
     if (fp) {
         kstring_t buf = { 0, 0, NULL };
-        int c;
-        while ((c = getc(fp)) != EOF)
-            if (c != '\r') kputc(c, &buf);
+        int at_start = 1, keep = 0, lead = 0;  // lead: in a dropped line's leading blanks
+        long line = 0, n_malformed = 0, first_malformed = 0, n_text = 0;
+        auto feed = [&](int c) {
+            if (c == '\r') return;
+            if (at_start) { keep = (c == '@'); lead = !keep; ++line; }
+            if (keep) kputc(c, &buf);
+            else if (lead && c != ' ' && c != '\t' && c != 0xEF && c != 0xBB && c != 0xBF) {
+                lead = 0;
+                if (c != '\n') ++n_text;   // a non-blank dropped line
+                if (c == '@' && n_malformed++ == 0) first_malformed = line;
+            }
+            at_start = (c == '\n');
+        };
+        int c, n_head = 0, head[3];
+        while (n_head < 3 && (c = getc(fp)) != EOF) head[n_head++] = c;
+        const bool bom = n_head == 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF;
+        if (!bom)
+            for (int i = 0; i < n_head; ++i) feed(head[i]);
+        while ((c = getc(fp)) != EOF) feed(c);
+        const bool read_error = ferror(fp) != 0;
+        const int read_errno = errno;
         fclose(fp);
 
         while (buf.l > 0 && buf.s[buf.l - 1] == '\n') --buf.l;
-        if (buf.l > 0) {
+        if (read_error) {
+            if (bwa_verbose >= 2)
+                fprintf(stderr, "[W::%s] error reading the index header sidecar '%s': %s; "
+                        "it is not used\n", __func__, path, strerror(read_errno));
+            free(buf.s);
+        } else if (buf.l > 0) {
             buf.s[buf.l] = '\0';
             out = buf.s; // transfer ownership
         } else {
             free(buf.s);
+        }
+        if (!read_error && n_malformed > 0 && bwa_verbose >= 2)
+            fprintf(stderr, "[W::%s] dropped %ld line(s) of the index header sidecar '%s' "
+                    "that start with '@' only after leading spaces, tabs or byte-order-mark "
+                    "bytes (first: line %ld); a header line must start with '@'\n",
+                    __func__, n_malformed, path, first_malformed);
+        if (!read_error && out == NULL && n_text > 0 && bwa_verbose >= 2) {
+            char *dict = bwa_dict_path(prefix);
+            struct stat st;
+            if (strcmp(path, dict) != 0 && stat(dict, &st) == 0)
+                fprintf(stderr, "[W::%s] the index header sidecar '%s' has no line that starts "
+                        "with '@', so no sidecar is used; '%s' is not read while it exists\n",
+                        __func__, path, dict);
+            free(dict);
         }
     }
 

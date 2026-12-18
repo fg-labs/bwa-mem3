@@ -1100,6 +1100,39 @@ reverse-strand read 1, an empty read 1 beside a mapped read 2, and both ends emp
 `*` on the empty ends, FLAG and the mate fields as before), also under `--compat=bwa-mem` and
 `--compat=bwa-mem2`; `--bam` decodes to the same SAM text.
 
+## A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header (PR #1011)
+
+`mem` picks up the index's `<prefix>.hdr` / `<baseprefix>.dict` sidecar and copied every line of it
+into the output header. A comment such as `# made by a tool` in `ref.fa.hdr` became line 2 of the
+SAM: `mem` exited 0 and `samtools view` then failed with `Parse error at line 2`, while `--bam`
+refused the same sidecar at startup, and `mem --meth`, which reads the original reference's sidecar
+through the same loader, failed when its writer opened.
+
+The sidecar loader (`bwa_load_hdr_from_index`) now skips a UTF-8 byte-order mark at the start of
+the file, removes CRs, and then keeps only lines whose first byte is `@`. The `-H FILE` reader
+already dropped non-`@` lines, but it keeps CRs and a byte-order mark, so a CR- or mark-led line
+differs between the two. Such a sidecar now gives a readable SAM, `--bam` accepts it, and `--meth`
+runs. A sidecar whose every line starts with `@` (a `.dict` from `samtools dict`, say) gives
+byte-identical output, as does every run without a sidecar, by construction: the loader returns the
+same text for such a file, and nothing else changed. A blank line between records is a non-`@` line
+too: it used to be copied and is now dropped. A sidecar with no `@` line at all now counts as none,
+as an empty one already did, and a `<prefix>.hdr` like that still hides `<baseprefix>.dict`, again
+as an empty one does. `--compat` ignores
+the sidecar, so its output is byte-identical; bwa 0.7.19 has no sidecar at all.
+
+Dropping lines could hide a malformed record that used to fail loudly: an `@SQ` behind a stray
+space would vanish from the header, and plain SAM output would leave its reads without a contig.
+So, at the default verbosity, the loader warns once per file, naming it, with the count and the
+first line number, when a dropped line starts with `@` after leading spaces, tabs or byte-order-mark
+bytes. It also warns when a non-blank `.hdr` with no `@` line hides an existing `.dict`, and when
+reading the sidecar fails, which now gives no sidecar instead of a truncated one. Comment and blank
+lines are dropped silently, as the `-H FILE` reader drops them.
+
+Pinned by the `sidecar comment` and `sidecar BOM` cases of
+`test/regression/sam_bam_header_parity.sh`, the sidecar subcases of the `mem_io header: the index
+sidecar is <prefix>.hdr or else <baseprefix>.dict` case in `test/unit/test_mem_io_header.cpp`, and
+the comment-line case of `test/meth_sidecar_enrich_test.sh`.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1160,6 +1193,7 @@ shipped, because parity with that release is its contract (see
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
 | An empty read was written with an empty SEQ column | [#1008](https://github.com/fg-labs/bwa-mem3/pull/1008) | — | fork-only, also under `--compat` (zero-length reads only: SEQ is now `*`, as `--bam` already wrote, where bwa and bwa-mem2 write an empty column that htsjdk rejects; every read with bases byte-identical) |
+| A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header | [#1011](https://github.com/fg-labs/bwa-mem3/pull/1011) | — | fork-only, not under `--compat` (which ignores the sidecar); only a sidecar with a line that does not start with `@`, or that starts with a UTF-8 byte-order mark, changes; an all-`@` sidecar, and every run without one, byte-identical |
 
 ---
 
