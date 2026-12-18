@@ -258,8 +258,9 @@ int libsais_build_fm_index(const char* prefix, int64_t pac_len,
 
     const bool    use_int64_sa = libsais_sa_is_64bit(N);
     const int64_t est_bytes    = libsais_estimate_peak_bytes(N);
-    // `index` has already run this check before writing anything; repeating it
-    // keeps the contract for any other caller of this function.
+    // The one budget check for `index`: it runs before anything is written, and
+    // `index` builds into a staging directory, so a refusal changes nothing at the
+    // output prefix. (`index --meth` also checks up front, before conversion.)
     if (int rc = libsais_check_budget(N, opts)) return rc;
     std::fprintf(stderr, "[libsais_build] estimate ~%s (budget %s)\n",
             fmt_bytes(est_bytes).c_str(),

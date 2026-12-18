@@ -41,6 +41,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <zlib.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -143,6 +144,14 @@ static bool meth_copy_file(const std::string& source, const std::string& dest)
     if (!ok) fprintf(stderr, "ERROR: copying %s to %s failed\n", source.c_str(), dest.c_str());
     return ok;
 }
+
+/* bwa_idx_build stages a whole index under <prefix>.tmpXXXXXX/pack; the deepest
+ * path it creates is the FM-index writer's temporary, <staged>.bwt.2bit.64.XXXXXX.
+ * kStagedPathExtra is how much longer that path is than <prefix>. */
+static const char kStagingDirSuffix[] = ".tmpXXXXXX";
+static const char kStagedBase[] = "/pack";
+static const size_t kStagedPathExtra = (sizeof(kStagingDirSuffix) - 1) + (sizeof(kStagedBase) - 1) +
+                                       (sizeof(CP_FILENAME_SUFFIX) - 1) + (sizeof(".XXXXXX") - 1);
 
 /* Resolve aliases, including a symlinked parent directory, before comparing
  * names. The output parent must already exist; indexing never creates it. */
@@ -265,7 +274,12 @@ static int meth_index_build(const char *fa, const char *prefix, bool minimal,
                             int64_t max_memory_bytes, int max_memory_user_specified)
 {
     std::string dest(prefix), source(fa);
-    if (dest.empty() || dest.back() == '/' || dest.size() + 32 >= PATH_MAX ||
+    // The seed build stages under <dest>.meth, the deepest path either build makes.
+    if (dest.size() + sizeof(".meth") - 1 + kStagedPathExtra >= PATH_MAX) {
+        fprintf(stderr, "ERROR: output prefix too long: %s\n", prefix);
+        return 1;
+    }
+    if (dest.empty() || dest.back() == '/' ||
         (dest.size() >= 5 && dest.compare(dest.size() - 5, 5, ".meth") == 0)) {
         fprintf(stderr, "ERROR: invalid methylation output prefix (must not end in .meth)\n");
         return 1;
@@ -701,10 +715,10 @@ int bwa_index(int argc, char *argv[]) // the "index" command
 	int rc = bwa_idx_build(argv[optind], prefix, emit_unpacked_ref, user_sa_compx);
 	if (rc == 0) {
 		/* plain_index_outputs_ok passed an existing sidecar only under --force. Remove it
-		 * once the new index is written, not before: a build its own checks refuse (memory
-		 * budget, empty reference) keeps the old index, and so its still-valid sidecar. A
-		 * build that fails part-way leaves a mixed index whatever happens to the sidecar,
-		 * and the sidecar's .pac hash refuses it then. */
+		 * once the new index is installed, not before: a build that fails (its own checks,
+		 * a full disk, a bad --tmp-dir) leaves the old index in place, and so its
+		 * still-valid sidecar. If the process dies after the install but before this
+		 * unlink, the sidecar's .pac hash refuses it against the new index. */
 		const std::string stale = std::string(prefix) + TSA_FILENAME_SUFFIX;
 		if (unlink(stale.c_str()) != 0 && errno != ENOENT) {
 			fprintf(stderr, "ERROR: cannot remove %s: %s\n", stale.c_str(), strerror(errno));
@@ -1049,20 +1063,28 @@ int main_resa(int argc, char *argv[]) // the "re-sa" command
 	return 0;
 }
 
-/* The packed reference is staged in a scratch directory beside the output and
- * moved into place only once it is known to be buildable, so a build rejected
- * for its memory budget (or for an empty reference) leaves an existing index at
- * <prefix> untouched. pack_staging is that directory; the packed files are
- * <dir>/pack plus one of kPackSuffixes. Removed on every return and exit(),
- * including the err_fatal exits inside the packer; a signal or an abort() (an
- * xassert failure) can leave it behind. */
+/* The whole index (packed reference, FM index and optional .0123) is built in a
+ * scratch directory beside the output and moved into place only once every file
+ * is written, so a build that fails for any reason (memory budget, empty
+ * reference, full disk, bad --tmp-dir) leaves an existing index at <prefix>
+ * untouched. pack_staging is that directory; the files are <dir>/pack plus one of
+ * kStagedSuffixes. Removed on every return and exit(), including the err_fatal
+ * exits inside the packer and the FM-index build (whose own temporaries are
+ * removed by atexit hooks registered later, so they run first); a signal or an
+ * abort() (an xassert failure) can leave it behind, and so does a failed install
+ * move, on purpose (see bwa_idx_build).
+ *
+ * kStagedSuffixes is every file the build writes, in install order: the FM index
+ * must stay last (bwa_idx_build removes the old one before the first move). The
+ * cleanup unlinks the same list, so a file added here is both installed and
+ * cleaned up. */
 static std::string pack_staging;
-static const char *const kPackSuffixes[] = {".pac", ".ann", ".amb"};
+static const char *const kStagedSuffixes[] = {".0123", ".pac", ".ann", ".amb", CP_FILENAME_SUFFIX};
 
 static void pack_staging_cleanup(void)
 {
 	if (pack_staging.empty()) return;
-	for (const char *suffix : kPackSuffixes) unlink((pack_staging + "/pack" + suffix).c_str());
+	for (const char *suffix : kStagedSuffixes) unlink((pack_staging + kStagedBase + suffix).c_str());
 	rmdir(pack_staging.c_str());
 	pack_staging.clear();
 }
@@ -1073,10 +1095,15 @@ int bwa_idx_build(const char *fa, const char *prefix, int emit_unpacked_ref, int
 	int rc = 0;
 
 	{ // nucleotide indexing
+		// Refuse a prefix whose staged paths would not fit, before packing.
+		if (strlen(prefix) + kStagedPathExtra >= PATH_MAX) {
+			fprintf(stderr, "ERROR: output prefix too long: %s\n", prefix);
+			return 1;
+		}
 		// The reference length that decides the budget is known only once the
 		// FASTA has been read, so pack it into a staging directory beside the
 		// output first. Same filesystem, so the moves below are renames.
-		std::string pattern = std::string(prefix) + ".tmpXXXXXX";
+		std::string pattern = std::string(prefix) + kStagingDirSuffix;
 		std::vector<char> name(pattern.begin(), pattern.end());
 		name.push_back('\0');
 		if (!mkdtemp(name.data())) {
@@ -1087,7 +1114,7 @@ int bwa_idx_build(const char *fa, const char *prefix, int emit_unpacked_ref, int
 		pack_staging = name.data();
 		static bool registered = false;
 		if (!registered) { atexit(pack_staging_cleanup); registered = true; }
-		const std::string staged = pack_staging + "/pack";
+		const std::string staged = pack_staging + kStagedBase;
 
 		gzFile fp = xzopen(fa, "r");
 		t = clock();
@@ -1096,30 +1123,50 @@ int bwa_idx_build(const char *fa, const char *prefix, int emit_unpacked_ref, int
 		fprintf(stderr, "%.2f sec\n", (float)(clock() - t) / CLOCKS_PER_SEC);
 		err_gzclose(fp);
 
-		// The FM-index build would reject an empty reference only after the
-		// packed files had replaced an existing index's; reject it here instead.
+		// Reject an empty reference here, with a clear message, rather than in
+		// the FM-index build.
 		if (l_pac <= 0) {
 			fprintf(stderr, "ERROR: malformed reference '%s': no bases to index\n", fa);
 			pack_staging_cleanup();
 			return 1;
 		}
-		// The FM-index build runs this same check over the same doubled length.
-		rc = libsais_check_budget(2 * l_pac, libsais_build_opts_from_env());
-		if (rc != 0) { pack_staging_cleanup(); return rc; }
-		for (const char *suffix : kPackSuffixes) {
+		{
+			// The FM-index build reads <staged>.pac/.ann and writes <staged>.bwt.2bit.64
+			// (and <staged>.0123); its scratch still goes to --tmp-dir/BWA_INDEX_TMPDIR.
+			// It checks the memory budget before writing anything (libsais_build_fm_index).
+			FMI_search *fmi = new FMI_search(staged.c_str());
+			rc = fmi->build_index(emit_unpacked_ref, sa_compx);
+			delete fmi;
+			if (rc != 0) { pack_staging_cleanup(); return rc; }
+		}
+		// Install. Remove the old FM index first and move the new one in last, so an
+		// interruption between the moves leaves <prefix> with no .bwt.2bit.64: an
+		// index that refuses to load, never the old FM index beside the new packed
+		// files (which, for a reference of the same length, loads and aligns against
+		// the old text). The old index stays complete until this point.
+		const std::string bwt = std::string(prefix) + CP_FILENAME_SUFFIX;
+		if (unlink(bwt.c_str()) != 0 && errno != ENOENT) {
+			fprintf(stderr, "ERROR: cannot remove %s: %s\n", bwt.c_str(), strerror(errno));
+			pack_staging_cleanup();
+			return 1;
+		}
+		for (const char *suffix : kStagedSuffixes) {
+			if (!emit_unpacked_ref && !strcmp(suffix, ".0123")) continue;
 			std::string from = staged + suffix, to = std::string(prefix) + suffix;
 			if (rename(from.c_str(), to.c_str()) != 0) {
 				fprintf(stderr, "ERROR: cannot move %s to %s: %s\n",
 				        from.c_str(), to.c_str(), strerror(errno));
-				pack_staging_cleanup();
+				// The old FM index is gone, so the staging directory now holds the
+				// only copy of the new files not yet moved: keep it.
+				fprintf(stderr, "ERROR: the index at %s is now incomplete (no %s) and will not load; "
+				        "rebuild it with --force. The new files not yet moved are kept in %s; "
+				        "remove that directory afterwards.\n",
+				        prefix, CP_FILENAME_SUFFIX, pack_staging.c_str());
+				pack_staging.clear();
 				return 1;
 			}
 		}
 		pack_staging_cleanup();
-
-        FMI_search *fmi = new FMI_search(prefix);
-        rc = fmi->build_index(emit_unpacked_ref, sa_compx);
-        delete fmi;
 	}
 	return rc;
 }

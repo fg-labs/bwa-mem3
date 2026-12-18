@@ -64,11 +64,15 @@ read on demand via *pac-fetch*).
 
 See [Indexing the reference](../user-guide/indexing.md) for details.
 
-Ordinary `index` refuses an existing output artifact unless `--force` is supplied,
-unlike upstream `bwa index`. With `--force`, replacement is not atomic; do not
-rebuild a prefix while another process loads it, and drop staged copies first
-with `shm -d`. This overwrite guard does not change the disk format or prevent
-loading an existing bwa-mem2 index. See the [force policy](../cli/index-cmd.md#--force--replace-existing-index-artifacts).
+Ordinary `index` refuses an existing output artifact unless `--force` is
+supplied, unlike upstream `bwa index`. With `--force`, ordinary indexing builds
+the new index in a staging directory and installs it only once it is complete,
+so a failed build keeps the old index; the final moves are not atomic as a set,
+and `--meth` replacement is not transactional. Do not rebuild a prefix while
+another process loads it, and drop staged copies first with `shm -d`. This
+overwrite guard does not change the disk format or prevent loading an existing
+bwa-mem2 index. See the [force
+policy](../cli/index-cmd.md#--force--replace-existing-index-artifacts).
 
 ## 2. The command line is the same
 

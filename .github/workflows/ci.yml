@@ -2606,6 +2606,10 @@ jobs:
           bash test/regression/skip_contained_byte_identity.sh
 
       - name: Ordinary index overwrites require --force
+        # INDEX_INSTALL_FAULT_REQUIRED=1 turns the install fault legs' SKIP: into
+        # a failure: this runner has LD_PRELOAD and a C compiler.
+        env:
+          INDEX_INSTALL_FAULT_REQUIRED: "1"
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/index_overwrite.sh
@@ -3430,6 +3434,19 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
           bash test/regression/bam_writer_fault_injection.sh
+
+      - name: Run the index overwrite and install-failure regression with coverage
+        # bwa_idx_build's staged install (the prefix-length refusal, a failed
+        # FM-index build, and the failed removal and move the install fault
+        # library injects) runs only inside `bwa-mem3 index`. This runs the
+        # script on the instrumented binary without its RLIMIT_FSIZE legs
+        # (INDEX_OVERWRITE_FSIZE=0), whose 4 KiB cap would also truncate the
+        # .gcda files the binary writes at exit; its --tmp-dir leg still fails
+        # the FM-index build.
+        env:
+          INDEX_OVERWRITE_FSIZE: "0"
+          INDEX_INSTALL_FAULT_REQUIRED: "1"
+        run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/index_overwrite.sh
 
       - name: Run the long rescue window regression
         # mem_matesw_batch_pre routes a rescue window kswv cannot hold
