@@ -79,11 +79,19 @@ bwa-mem3 neither adds nor removes tags in it. With `--bam`, a sidecar (or `-H`)
 `@SQ` block must name every contig of the index, each with its length: one
 that leaves a contig out, or gives one an `LN` other than its length, fails at
 startup, naming the contig (see [`-H`](../cli/mem.md)).
+A sidecar line that does not start with `@` (a comment or a blank line, say)
+is dropped, as in an `-H` file; a UTF-8 byte-order mark at the start of the
+file is skipped. A dropped line that starts with `@` only after leading spaces,
+tabs or byte-order-mark bytes is a malformed record rather than a comment, so
+`mem` warns, naming the file, the count of such lines and the first one. A
+`<prefix>.hdr` with no `@` line gives no sidecar, and `<baseprefix>.dict` is
+still not read; `mem` warns when such a `.hdr` is not blank and a `.dict` is
+there.
 
 > **Warning — a Picard/GATK `.dict` drops `AH:*`**
 >
 > `picard CreateSequenceDictionary` has no notion of a `.alt` file, so the
-> `.dict` it writes carries no `AH` tag. Because the sidecar is used verbatim,
+> `.dict` it writes carries no `AH` tag. Because the sidecar's `@SQ` lines are used verbatim,
 > **ALT contigs lose their `AH:*` in the output header** — which matters to
 > anything that keys on it, notably `bwa-postalt.js` and ALT-aware duplicate
 > marking and QC.

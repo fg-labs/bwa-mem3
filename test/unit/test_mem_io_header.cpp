@@ -15,8 +15,14 @@
 //     ID (bwa's model).
 //   - bwa_load_hdr_from_index (src/bwa.cpp header comment): "<prefix>.hdr" if it
 //     exists, else "<baseprefix>.dict", where baseprefix drops a trailing ".gz"
-//     and then the basename's last dotted suffix; carriage returns and trailing
-//     newlines removed; NULL when the file is empty.
+//     and then the basename's last dotted suffix; a leading UTF-8 byte-order
+//     mark skipped and carriage returns removed, then lines that do not start
+//     with "@" dropped and trailing newlines removed; NULL when no line starts
+//     with "@" (an empty file included), and a .hdr that gives NULL still
+//     hides the .dict. Dropped comment and blank lines are silent; one warning
+//     per file names a dropped line that starts with "@" after leading spaces,
+//     tabs or byte-order-mark bytes, and a non-blank .hdr with no "@" line that
+//     hides an existing .dict; a read error warns and gives NULL.
 //   - bwa_print_sam_hdr2: @HD, the @SQ block, the sidecar's other lines, the
 //     -H/-R lines, then @PG; a failed write of the header is fatal and names
 //     the output (out_name, "-" when NULL), as a failed record write does,
@@ -30,12 +36,14 @@
 
 #include "bwa.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // The @PG line main() builds (src/bwa.cpp defines it; bwa.h does not declare it).
@@ -73,6 +81,14 @@ std::string load_sidecar(const std::string &prefix) {
     return out;
 }
 
+// load_sidecar, also returning what the loader wrote to stderr in *err.
+std::string load_sidecar(const std::string &prefix, std::string *err) {
+    bwa_tests::StderrCapture cap;
+    std::string out = load_sidecar(prefix);
+    *err = cap.text();
+    return out;
+}
+
 }  // namespace
 
 TEST_CASE("mem_io header: -R sets the read-group line and the RG:Z ID"
@@ -106,8 +122,12 @@ TEST_CASE("mem_io header: -R sets the read-group line and the RG:Z ID"
 
 TEST_CASE("mem_io header: the index sidecar is <prefix>.hdr or else <baseprefix>.dict"
           * doctest::test_suite("unit/mem_io")) {
+    GlobalsGuard guard;
+    bwa_verbose = 3;  // the default, at which the loader's warnings print
     bwa_tests::TempDir dir;
     const std::string d = dir.path() + "/";
+    const std::string warn = "[W::bwa_load_hdr_from_index]";
+    std::string err;
 
     SUBCASE(".hdr: CRs and trailing newlines removed") {
         dir.write("ref.fa.hdr", "@HD\tVN:1.6\r\n@SQ\tSN:a\tLN:5\r\n@CO\tc\n\n\n");
@@ -124,9 +144,88 @@ TEST_CASE("mem_io header: the index sidecar is <prefix>.hdr or else <baseprefix>
         CHECK(load_sidecar(d + "GRCh38.p14") == "@CO\tG");
         CHECK(load_sidecar(d + "GRCh38.p14.fa") == "<null>");  // GRCh38.p14.dict
     }
+    SUBCASE("a line that does not start with @ is dropped, silently") {
+        dir.write("ref.fa.hdr", "# made by a tool\n@SQ\tSN:a\tLN:5\n\n #@CO x\n@CO\tc\ntail");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "@SQ\tSN:a\tLN:5\n@CO\tc");
+        CHECK(err == "");
+    }
+    SUBCASE("CRs are removed before the @ test: a CR-led line is kept") {
+        dir.write("ref.fa.hdr", "\r@CO\tx\r\n@SQ\tSN:a\tLN:5\r\n");
+        CHECK(load_sidecar(d + "ref.fa") == "@CO\tx\n@SQ\tSN:a\tLN:5");
+    }
+    SUBCASE("a UTF-8 byte-order mark at the start is skipped") {
+        dir.write("ref.fa.hdr", "\xEF\xBB\xBF@HD\tVN:1.6\n@SQ\tSN:a\tLN:5\n");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "@HD\tVN:1.6\n@SQ\tSN:a\tLN:5");
+        CHECK(err == "");
+        // Only there: a BOM is no part of a sidecar made of just the BOM.
+        dir.write("ref.fa.hdr", "\xEF\xBB\xBF");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "<null>");
+        CHECK(err == "");
+    }
+    SUBCASE("a dropped line that starts with @ after leading blanks warns, once per file") {
+        dir.write("ref.fa.hdr",
+                  "# c\n@SQ\tSN:a\tLN:5\n  @SQ\tSN:b\tLN:6\n\t@CO\tx\n\xEF\xBB\xBF@CO\ty\n@CO\tz\n");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "@SQ\tSN:a\tLN:5\n@CO\tz");
+        CHECK(err.find(warn + " dropped 3 line(s) of the index header sidecar '" + d + "ref.fa.hdr'")
+              != std::string::npos);
+        CHECK(err.find("(first: line 3)") != std::string::npos);
+        CHECK(std::count(err.begin(), err.end(), '\n') == 1);
+        // Not below the default verbosity's warning level.
+        bwa_verbose = 1;
+        CHECK(load_sidecar(d + "ref.fa", &err) == "@SQ\tSN:a\tLN:5\n@CO\tz");
+        CHECK(err == "");
+    }
     SUBCASE("an empty sidecar is none") {
         dir.write("ref.fa.hdr", "\n\n");
-        CHECK(load_sidecar(d + "ref.fa") == "<null>");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "<null>");
+        CHECK(err == "");
+    }
+    SUBCASE("a sidecar with no @ line is none") {
+        dir.write("ref.fa.hdr", "# c\n");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "<null>");
+        CHECK(err == "");  // nothing is hidden: there is no .dict
+        // Such a .hdr still hides the .dict, as an empty one does, and says so.
+        dir.write("ref.dict", "@SQ\tSN:d\tLN:9\n");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "<null>");
+        CHECK(err.find(warn + " the index header sidecar '" + d + "ref.fa.hdr' has no line") != std::string::npos);
+        CHECK(err.find("'" + d + "ref.dict' is not read") != std::string::npos);
+        // An empty one hides it silently, as before.
+        dir.write("ref.fa.hdr", "\n\n");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "<null>");
+        CHECK(err == "");
+        // The control: with the .hdr gone, the same prefix reads the .dict.
+        REQUIRE(unlink(dir.file("ref.fa.hdr").c_str()) == 0);
+        CHECK(load_sidecar(d + "ref.fa") == "@SQ\tSN:d\tLN:9");
+        // A .dict with no @ line names no other file to hide.
+        dir.write("ref.dict", "# c\n");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "<null>");
+        CHECK(err == "");
+        // A .hdr made only of malformed records warns about them and about the
+        // .dict it hides.
+        dir.write("ref.dict", "@SQ\tSN:d\tLN:9\n");
+        dir.write("ref.fa.hdr", "  @SQ\tSN:a\tLN:5\n");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "<null>");
+        CHECK(err.find(warn + " dropped 1 line(s) of the index header sidecar") != std::string::npos);
+        CHECK(err.find("'" + d + "ref.dict' is not read") != std::string::npos);
+        CHECK(std::count(err.begin(), err.end(), '\n') == 2);
+    }
+    SUBCASE("a file shorter than a byte-order mark is read whole") {
+        dir.write("ref.fa.hdr", "@");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "@");
+        CHECK(err == "");
+        dir.write("ref.fa.hdr", "@\n");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "@");
+        dir.write("ref.fa.hdr", "\xEF\xBB");  // a truncated mark: a blank line
+        CHECK(load_sidecar(d + "ref.fa", &err) == "<null>");
+        CHECK(err == "");
+    }
+    SUBCASE("a read error warns and gives none, not a partial sidecar") {
+        // fopen succeeds on a directory and the first read fails (EISDIR).
+        REQUIRE(mkdir(dir.file("ref.fa.hdr").c_str(), 0700) == 0);
+        CHECK(load_sidecar(d + "ref.fa", &err) == "<null>");
+        CHECK(err.find(warn + " error reading the index header sidecar '" + d + "ref.fa.hdr'")
+              != std::string::npos);
+        CHECK(rmdir(dir.file("ref.fa.hdr").c_str()) == 0);
     }
 }
 

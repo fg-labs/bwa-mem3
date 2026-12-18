@@ -5,7 +5,8 @@
 # identity tags (M5/UR/AS/SP) of the *original* (pre-c2t) reference, read from
 # that reference's .hdr/.dict sidecar and matched by SN, and forwards the
 # sidecar's @CO/@PG/@RG provenance — while NEVER consulting the c2t index's
-# own sidecar (which describes the doubled f/r converted contigs).
+# own sidecar (which describes the doubled f/r converted contigs). A sidecar
+# line that does not start with '@' (a comment) is dropped, not passed through.
 #
 # Why this matters: the default (--bam) and SAM paths forward the index
 # sidecar, so their @SQ carries M5/UR that strict validators (GATK, Picard)
@@ -164,5 +165,28 @@ grep -qE $'\tLN:'"$LN"$'(\t|$)' <<< "$sq" || fail "@SQ LN is not $LN (chrom map)
 if grep -qF $'\tM5:'"$M5" <<< "$sq"; then fail "M5 carried despite sidecar LN mismatch (should be skipped)"; fi
 if grep -qF $'\tUR:'"$UR" <<< "$sq"; then fail "UR carried despite sidecar LN mismatch (should be skipped)"; fi
 echo "OK:   [meth sidecar] LN mismatch skips @SQ identity-tag enrichment"
+
+# === a comment line in the sidecar is dropped, not passed through ===========
+# The loader keeps only lines that start with '@'. A '#' line used to reach the
+# writer's pass-through, where htslib refused it and mem --meth failed; now it
+# is dropped silently and the @SQ is still enriched.
+printf '%s\n' \
+    '# made by a tool' \
+    $'@HD\tVN:1.6\tSO:unsorted' \
+    "@SQ"$'\t'"SN:$SN"$'\t'"LN:$LN"$'\t'"M5:$M5"$'\t'"UR:$UR" \
+    > "$tmp/phix.dict"
+"$bin" mem --meth "$ref" "$reads" > "$tmp/out.bam" 2> "$tmp/err" \
+    || {
+        echo "FAIL [meth sidecar]: mem --meth exited non-zero on a sidecar with a comment line" >&2
+        cat "$tmp/err" >&2
+        exit 1
+    }
+samtools view -H "$tmp/out.bam" > "$tmp/hdr" 2> /dev/null \
+    || fail "samtools could not read the --meth BAM header (sidecar with a comment line)"
+if grep -q 'made by a tool' "$tmp/hdr"; then fail "sidecar comment line reached the --meth header"; fi
+if grep -q 'W::bwa_load_hdr_from_index' "$tmp/err"; then fail "a sidecar comment line warned"; fi
+sq="$(sq_for_sn "$tmp/hdr")"
+grep -qF $'\tM5:'"$M5" <<< "$sq" || fail "@SQ not enriched from a sidecar with a comment line"
+echo "OK:   [meth sidecar] a sidecar comment line is dropped; @SQ still enriched"
 
 echo "PASS: --meth carries original-reference @SQ identity tags (SN+LN matched) and @CO provenance"
