@@ -48,8 +48,10 @@ the default `-U 100` is appropriate. However, if your amplicons are short
 **Strand-specific QC.** If a supported directional protocol requires
 alignments under one genome conversion hypothesis (`XG:Z`) to be marked
 QC-failed, use `--set-as-failed r` (`XG:Z:GA`) or `f` (`XG:Z:CT`). This marks
-matching records with `0x200`; it does not remove them, change the input
-conversion hypotheses, or enable an unsupported library orientation:
+matching records with `0x200` and spreads the flag to every other record with
+the same QNAME (the mate and any split or secondary hits), clearing
+the proper-pair flag `0x2` on all of them. It does not remove records, change
+the input conversion hypotheses, or enable an unsupported library orientation:
 
 ```bash
 bwa-mem3 mem --meth --set-as-failed r -t 16 ref.fa R1.fq.gz R2.fq.gz \
