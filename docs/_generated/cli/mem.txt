@@ -38,7 +38,8 @@ Options:
     --rescue-kmer[=K]  band the mate-rescue Smith-Waterman to a K-mer exact-match anchor
                   diagonal, falling back to the full insert window when no anchor. K is
                   1..16 (bare = 6, =0 = off); the value must be attached with '='.
-                  Opt-in speedup, NOT byte-identical; enabled by --fast [off]
+                  Opt-in, NOT byte-identical, and turns off exact rescue pruning;
+                  part of --fast only under --meth-context cpg [off]
     --rescue-band INT  half-width (bp) of the band around the anchor diagonal, 1..1000000 [50]
     --rescue-skip[=true|false]  skip the mate-rescue Smith-Waterman outright when
                   no K-mer anchor clears the vote floor, instead of falling back to
@@ -56,10 +57,11 @@ Options:
     -P            skip pairing; mate rescue performed unless -S also in use
     --hic         map Hi-C reads; equivalent to -5SP (note: -P alone still runs
                   mate rescue -- use --hic or -5SP to skip it too) [off]
-    --fast        speed preset: -m 10 -y 0 --min-ext-len 30 --smem-dedup --rescue-kmer=6
+    --fast        speed preset: -m 10 -y 0 --min-ext-len 30 --smem-dedup
                   --max-extend-chains 20 --adaptive-band
                   --extend-mate-concordant --extend-tie-frac 0.95 --extend-tie-floor 1
-                  --extend-csub (under --meth: --max-extend-chains 10, -s 2). Opt-in; explicit
+                  --extend-csub (under --meth: --max-extend-chains 10, -s 2; with
+                  --meth-context cpg also --rescue-kmer=6). Opt-in; explicit
                   flags override where applicable; --smem-dedup and
                   --adaptive-band are enabled
                   (pass --no-adaptive-band to keep exact extension under --fast).

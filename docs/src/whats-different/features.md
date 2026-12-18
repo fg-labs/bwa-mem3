@@ -612,8 +612,9 @@ for the recommended operating point.
 diagonal clears neither an absolute vote floor nor a fraction of the distinct
 K-mers the anchor index holds for the query — a speed/recall trade rather than a
 byte-identical change. **Off by default**, and **not part of [`--fast`](../cli/mem.md#--fast--speed-preset-opt-in-not-byte-identical)**;
-combining them (`--fast --rescue-skip`) is supported and the `--fast` audit line
-then names it. It changes which reads map — a read the full-window SW would have
+`--fast` does not set `--rescue-kmer` either (outside `--meth-context cpg`), so the combination needs it spelled
+out (`--fast --rescue-kmer --rescue-skip`), and the `--fast` audit line then names
+both. It changes which reads map — a read the full-window SW would have
 rescued can now stay unmapped — so it is opt-in and **not byte-identical** when
 enabled.
 

@@ -2,7 +2,7 @@
 # test/regression/rescue_skip_options.sh
 #
 # Regression: --rescue-skip must be rejected when it cannot do anything, and
-# must NOT reject the supported `--fast --rescue-kmer=0` opt-out.
+# must NOT reject `--fast --rescue-kmer=0` (--fast's own resolution).
 #
 # --rescue-skip drops the mate-rescue Smith-Waterman entirely for a pair whose
 # k-mer anchor does not clear the vote floor. The decision reuses the
@@ -10,11 +10,13 @@
 # and the flag would be silently inert -- a flag that changes which reads get
 # rescued going quietly nowhere. Hence: hard error, not a no-op.
 #
-# --fast enables --rescue-kmer=6 but deliberately NOT --rescue-skip: the skip
-# gate drops rescues rather than shortening them, and on real reads that costs
-# confident alignments (16 losses at MAPQ>=30 per 200k primaries on 125 bp WGBS,
-# 420 per 2M on 75 bp em-seq). The validation still runs AFTER getopt rather than
-# inline in the case, so the diagnostic does not depend on flag order.
+# --fast enables neither --rescue-kmer (it keeps exact rescue pruning, which a
+# non-zero K turns off) nor --rescue-skip: the skip gate drops rescues rather
+# than shortening them, and on real reads that costs confident alignments (16
+# losses at MAPQ>=30 per 200k primaries on 125 bp WGBS, 420 per 2M on 75 bp
+# em-seq). So `--fast --rescue-skip` needs an explicit --rescue-kmer like any
+# other run. The validation runs AFTER getopt and after --fast resolves rather
+# than inline in the case, so the diagnostic does not depend on flag order.
 #
 # This test pins that contract:
 #   * --rescue-skip alone                -> hard error
@@ -25,7 +27,11 @@
 #   * --rescue-skip=bogus / =1           -> hard error (surface is exactly true|false)
 #   * --rescue-skip false (space form)   -> stray-value diagnostic, not silent enable
 #   * --fast                             -> does NOT enable it (opt-in only)
-#   * --fast --rescue-skip                -> accepted, named on the audit line
+#   * --fast --rescue-skip               -> hard error (--fast sets no --rescue-kmer
+#                                           outside --meth-context cpg),
+#                                           and the error names --fast as the cause;
+#                                           it names --fast for no other rejection
+#   * --fast --rescue-kmer --rescue-skip -> accepted, named on the audit line
 #   * --fast --rescue-kmer=0             -> accepted, clean no-op
 #
 # Inputs:
@@ -92,6 +98,28 @@ reject() {
     fi
 }
 
+# $1 = yes|no, rest = option words. Rejected as reject() requires, before the
+# --fast audit line (a rejected run must not record --rescue-skip as in force),
+# and the error names --fast as the cause exactly when $1 = yes: only when
+# --fast is on and --rescue-kmer was left unset, never for an explicit
+# --rescue-kmer=0.
+fast_hint='(--fast does not set it)'
+reject_hint() {
+    local want="$1"
+    shift
+    reject "$@"
+    if grep -q -- '--fast:' "$err"; then
+        echo "FAIL: '$*' printed the --fast audit line (naming what is in force) before rejecting"
+        fails=$((fails + 1))
+    elif [[ "$want" == yes ]] && ! grep -qF -- "$fast_hint" "$err"; then
+        echo "FAIL: '$*' error does not name --fast ('$fast_hint')"
+        fails=$((fails + 1))
+    elif [[ "$want" == no ]] && grep -qF -- "$fast_hint" "$err"; then
+        echo "FAIL: '$*' error blames --fast ('$fast_hint') for a --rescue-kmer it did not leave off"
+        fails=$((fails + 1))
+    fi
+}
+
 # All args are option words; the whole invocation must succeed.
 accept() {
     if run "$@"; then
@@ -104,8 +132,8 @@ accept() {
 }
 
 # --- --rescue-skip needs an anchor scan to key on ----------------------------
-reject "--rescue-skip"
-reject "--rescue-skip" "--rescue-kmer=0"
+reject_hint no "--rescue-skip"
+reject_hint no "--rescue-skip" "--rescue-kmer=0"
 # Order-independent: the check runs after getopt, so neither ordering may slip
 # through. Before the check was moved out of the getopt case, one of these two
 # passed and the other did not, purely on parse order.
@@ -165,7 +193,7 @@ reject_with "write --rescue-skip=true, not --rescue-skip true" \
 # --- interaction with --fast -------------------------------------------------
 # --rescue-skip is deliberately NOT in --fast: it drops rescues rather than
 # shortening them, and on real reads that costs confident alignments. --fast
-# turns on --rescue-kmer only, so the audit line must NOT name --rescue-skip.
+# turns on neither it nor --rescue-kmer, so the audit line must NOT name it.
 # Pinning the absence keeps a future "add it to the preset" from landing without
 # the recall evidence that would justify it.
 if run "--fast"; then
@@ -182,28 +210,36 @@ else
     fails=$((fails + 1))
 fi
 
-# Explicitly combining them is still supported, and then it IS on the audit line
-# -- the line is the only run-time record of a lever that changes output.
-if run "--fast" "--rescue-skip"; then
-    if grep -q -- '--rescue-skip' "$err"; then
-        echo "  ok: '--fast --rescue-skip' reports --rescue-skip on the audit line"
+# --fast sets no --rescue-kmer (outside --meth-context cpg, pinned in
+# fast_preset_test.sh), so --fast --rescue-skip has no anchor scan to
+# decide on and is rejected like a plain --rescue-skip, in either order.
+reject_hint yes "--fast" "--rescue-skip"
+reject_hint yes "--rescue-skip" "--fast"
+reject_hint no "--fast" "--rescue-kmer=0" "--rescue-skip"
+
+# With an explicit --rescue-kmer the combination is supported, and then
+# --rescue-skip IS on the audit line -- the line is the only run-time record of
+# a lever that changes output.
+if run "--fast" "--rescue-kmer" "--rescue-skip"; then
+    if grep -- '--fast:' "$err" | grep -q -- '--rescue-kmer=6 --rescue-skip'; then
+        echo "  ok: '--fast --rescue-kmer --rescue-skip' reports --rescue-kmer=6 --rescue-skip on the audit line"
     else
-        echo "FAIL: '--fast --rescue-skip' does not report --rescue-skip"
+        echo "FAIL: '--fast --rescue-kmer --rescue-skip' does not report --rescue-skip"
         fails=$((fails + 1))
     fi
 else
-    echo "FAIL: '--fast --rescue-skip' was rejected"
+    echo "FAIL: '--fast --rescue-kmer --rescue-skip' was rejected"
     cat "$err" >&2
     fails=$((fails + 1))
 fi
 
-# The opt-out that must keep working: --rescue-kmer=0 disables the anchor scan,
-# and since --fast does not preset --rescue-skip this stays a clean no-op rather
-# than tripping the "requires --rescue-kmer" error.
+# --rescue-kmer=0 restates --fast's own resolution: no anchor scan, and since
+# --fast does not preset --rescue-skip this stays a clean no-op rather than
+# tripping the "requires --rescue-kmer" error.
 if run "--fast" "--rescue-kmer=0"; then
     echo "  ok: '--fast --rescue-kmer=0' accepted"
 else
-    echo "FAIL: '--fast --rescue-kmer=0' was rejected; it is a supported opt-out"
+    echo "FAIL: '--fast --rescue-kmer=0' was rejected; it restates --fast's own setting"
     cat "$err" >&2
     fails=$((fails + 1))
 fi
