@@ -146,7 +146,7 @@ void bseq_diag_printf(const char *fmt, ...)
     va_end(ap);
 }
 
-/* Record a malformed-input error on the installed sink (BSEQ_FATAL). */
+/* Record an input error on the installed sink (BSEQ_FATAL). */
 static void diag_hold_fatal(const char *where, const char *fmt, ...)
 {
     bseq_diag_t *d = tl_diag;
@@ -171,7 +171,8 @@ void bseq_diag_free(bseq_diag_t *d)
     memset(d, 0, sizeof *d);
 }
 
-/* A malformed-input error in bseq_read_fast: err_fatal, exactly as before,
+/* An input error in bseq_read_fast (a malformed record, a decode error, or
+ * paired files with different read counts): err_fatal, exactly as before,
  * unless the thread holds its diagnostics back; then record it and abandon
  * the read (label `held_fatal`). */
 #define BSEQ_FATAL(...) do {                                           \
@@ -225,13 +226,21 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
         }
         if (g1 == -2)
             BSEQ_FATAL("malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
-        if (g1 != 1) break;                              /* clean EOF (g1 == 0) */
-        if (p2 && g2 == -2)
-            BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
-        if (p2 && g2 != 1) {                             /* 2nd file has fewer (g2 == 0) */
-            bseq_diag_printf("[W::%s] the 2nd file has fewer sequences.\n", bseq_fn);
+        if (g1 != 1) {                                   /* clean EOF (g1 == 0) */
+            /* Check the 2nd file ends too, in this call, so a 1st file that
+             * runs out mid-batch fails before its last batch is aligned. */
+            fr_fastq_rec_t rr;
+            int gp = p2 ? fr_fastq_next(p2, &rr) : 0;
+            if (gp == -2)
+                BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended");
+            if (gp == 1)
+                BSEQ_FATAL("the 1st file has fewer sequences" BSEQ_UNEVEN_HINT);
             break;
         }
+        if (p2 && g2 == -2)
+            BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
+        if (p2 && g2 != 1)                               /* 2nd file has fewer (g2 == 0) */
+            BSEQ_FATAL("the 2nd file has fewer sequences" BSEQ_UNEVEN_HINT);
         /* Reject a >=2 GiB record before it is copied or narrowed: l_seq is an
          * int and the capacity/chunk-budget math below is all int, so a negative
          * l_seq would corrupt the batch. Validated here -- before fr_rec_to_bseq1
@@ -297,14 +306,6 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
         if (sp_enabled()) sp_read_add(SP_READ_PARSE, sp_wall() - _tp);
         if (size >= chunk_size && (n & 1) == 0) break;   /* even-parity cut, all modes */
     }
-    if (size == 0) {                                      /* 1st file has fewer */
-        fr_fastq_rec_t rr;
-        int gp = p2 ? fr_fastq_next(p2, &rr) : 0;
-        if (gp == -2)
-            BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input while draining after the 1st input ended");
-        if (gp == 1)
-            bseq_diag_printf("[W::%s] the 1st file has fewer sequences.\n", bseq_fn);
-    }
     /* PIPE-F6: hand the arena (backing every read's name/seq/qual) to the caller,
      * which destroys it in the write stage once everything it backs is consumed.
      * An empty batch (n == 0 → seqs == NULL, read as clean EOF by the pipeline)
@@ -318,7 +319,7 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
     return seqs;
 
 held_fatal:
-    /* A malformed-input error held back on this thread's sink: no reads. The
+    /* An input error held back on this thread's sink: no reads. The
      * caller abandons the read, and bseq_diag_replay raises the error later.
      * A carried arena is left to its cohort, as on the EOF path. */
     for (int64_t i = 0; i < n; ++i) free(seqs[i].comment);
