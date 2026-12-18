@@ -1,6 +1,7 @@
 /* read_source: a byte source for fr_fastq (an fr_src_read_f) that serves a
  * queue of segments, each a block of memory, a byte range of a plain file, or a
- * range of the decompressed stream of a BGZF file entered at a block start.
+ * range of the decompressed stream of a BGZF file entered at a block start,
+ * or an ordinary gzip file entered at a reusable indexed checkpoint.
  *
  * A layer that hands whole batches of a read input to separate aligner
  * processes gives each process the byte ranges of its batches (the
@@ -44,9 +45,8 @@
  * reported by cohort_scan_next's ending call (0 with *warn, or -2 with *err),
  * and it is the caller's to report.
  *
- * C, and it needs no other object of bwa-mem3 but the reader's
- * (fast_reader.o, for BGZF segments), so the standalone reader tests can link
- * it.
+ * C, linking the reader and gzip_index objects, so the standalone reader
+ * tests can exercise every segment kind without the aligner or MPI.
  */
 #ifndef READ_SOURCE_H
 #define READ_SOURCE_H
@@ -55,6 +55,7 @@
 #include <stdint.h>
 
 #include "fr_fastq.h"
+#include "gzip_index.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,22 +68,25 @@ typedef enum {
     RS_SEG_MEM = 1,     /* a block of memory */
     RS_SEG_FILE_PLAIN,  /* a byte range of an uncompressed file */
     RS_SEG_FILE_BGZF,   /* a range of a BGZF file's decompressed stream */
+    RS_SEG_FILE_GZIP,   /* a decompressed range entered at an indexed checkpoint */
     RS_SEG_END          /* no more input */
 } rs_seg_kind_t;
 
 /* A kind that holds input (not RS_SEG_END, nor the unset 0). */
 static inline int rs_seg_is_input(rs_seg_kind_t k)
 {
-    return k == RS_SEG_MEM || k == RS_SEG_FILE_PLAIN || k == RS_SEG_FILE_BGZF;
+    return k == RS_SEG_MEM || k == RS_SEG_FILE_PLAIN || k == RS_SEG_FILE_BGZF || k == RS_SEG_FILE_GZIP;
 }
 
 /* One segment of input, filled in by an rs_next_f. */
 typedef struct {
     rs_seg_kind_t kind;
-    /* RS_SEG_MEM: the `len` bytes at `buf` (buf may be NULL when len is 0). When the
-     * source is done with them (the segment is used up, or the source is freed
-     * before that), it calls free_buf(buf_ctx) if free_buf is not NULL; buf must stay
-     * valid until then. */
+    /* RS_SEG_MEM: the `len` bytes at `buf` (buf may be NULL when len is 0), which
+     * must stay valid until free_buf is called. For every kind: when the source
+     * is done with a segment (it is used up, rejected, or the source is freed
+     * before that), it calls free_buf(buf_ctx) once if free_buf is not NULL.
+     * A driver that holds a segment it never hands to a source (cohort_engine's
+     * queued or rejected segments) releases it the same way. */
     const unsigned char *buf;
     size_t len;
     void (*free_buf)(void *);
@@ -125,10 +129,21 @@ typedef struct {
      * when the hash differs. So the parser never gets the end of a segment
      * whose bytes are not the ones the caller hashed (for a file: another file
      * at the same path, or one that changed), and cannot finish its last
-     * record. Every input kind; for BGZF, only the served decompressed bytes
-     * count, not the skipped prefix or the compressed blocks. 0: no check. */
+     * record. Every input kind; for BGZF and indexed gzip, only the served
+     * decompressed bytes count, not the skipped prefix or compressed bytes.
+     * 0: no check. Partial gzip ranges need this check even when a later
+     * member trailer is outside the range. */
     int check_crc;
     uint32_t crc;
+    /* RS_SEG_FILE_GZIP: `len` decompressed bytes at global `offset`, read with
+     * pread through this checkpoint. fd stays borrowed and its offset is never
+     * moved. The checkpoint stays valid until the segment is released
+     * (free_buf, above, typically owns it). Source sizes come from the
+     * validated index. Even a
+     * zero-length gzip range validates its checkpoint/descriptor metadata. */
+    const gzip_checkpoint_t *gzip_checkpoint;
+    uint64_t gzip_compressed_size;
+    uint64_t gzip_uncompressed_size;
 } rs_segment_t;
 
 /* Supplies the next segment. Called on the thread that reads (the one calling
@@ -153,9 +168,9 @@ read_source_t *read_source_new(rs_next_f next, void *ctx);
  * `next` failed; a segment was malformed (an unknown kind, 0 included, a NULL
  * buffer with a length, a negative descriptor, a file range that does not fit
  * in an off_t, a BGZF segment whose reader cannot be opened where it says or
- * does not read BGZF there, input_start on a segment that is not the first, or any segment
+ * does not read BGZF there, an invalid indexed-gzip checkpoint/range, input_start on a segment that is not the first, or any segment
  * after one marked input_end); a file read
- * failed or met the end of the file inside the segment (for BGZF: a decode
+ * failed or met the end of the file inside the segment (for BGZF/gzip: a decode
  * error, or the end of the stream inside the skip or the segment); a checked segment's
  * bytes do not match its crc; a segment that follows
  * a break does not start at a record (see the top of this file); or `len` is
@@ -172,8 +187,8 @@ int read_source_read(void *src, void *buf, int len);
  * on stderr as read_source_read does (also for a source that failed before). */
 int read_source_finish(read_source_t *s);
 
-/* Free the source, releasing the current segment's buffer (free_buf) or BGZF
- * reader if it has one it has not finished. Does not call `next`, close a
+/* Free the source, releasing the current segment's buffer/checkpoint owner
+ * (free_buf) and BGZF/gzip reader if it has one it has not finished. Does not call `next`, close a
  * borrowed descriptor, or free `ctx`. `s` may be NULL. */
 void read_source_free(read_source_t *s);
 
