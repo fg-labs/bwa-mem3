@@ -3912,10 +3912,27 @@ int main_mem(int argc, char *argv[])
             if (optarg[0] != '@')
             {
                 FILE *fp;
-                if ((fp = fopen(optarg, "r")) != 0)
+                struct stat hst;
+                if ((fp = fopen(optarg, "r")) != 0 && fstat(fileno(fp), &hst) == 0
+                    && S_ISDIR(hst.st_mode))
+                {
+                    // fopen succeeds on a directory and only the first read
+                    // fails; report it here, naming the path, rather than as
+                    // a read error from bwa_insert_header_file.
+                    fclose(fp);
+                    fp = 0;
+                    errno = EISDIR;
+                }
+                if (fp != 0)
                 {
                     hdr_line = bwa_insert_header_file(fp, hdr_line);
                     fclose(fp);
+                }
+                else
+                {
+                    fprintf(stderr, "[E::%s] -H %s: cannot open: %s\n", __func__, optarg, strerror(errno));
+                    free(opt);
+                    return 1;
                 }
             } else hdr_line = bwa_insert_header(optarg, hdr_line);
         }
