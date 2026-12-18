@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.19.1](https://github.com/fg-labs/bwa-mem3/compare/v0.19.0...v0.19.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **bandedSWA:** charge the full 128 for a `-B 128` mismatch on NEON ([#986](https://github.com/fg-labs/bwa-mem3/issues/986)) ([b8cd1dc](https://github.com/fg-labs/bwa-mem3/commit/b8cd1dcf23b85b5b9a4c8e5590998d47f297d799))
+* **build:** quote the macOS dev rpath so checkout paths with spaces link ([#907](https://github.com/fg-labs/bwa-mem3/issues/907)) ([afb4f6e](https://github.com/fg-labs/bwa-mem3/commit/afb4f6eaf4a91a92b2b39e047adbe2dffa5e82af)), closes [#899](https://github.com/fg-labs/bwa-mem3/issues/899)
+* **mem:** drop non-header lines of the `.hdr`/`.dict` sidecar ([#1011](https://github.com/fg-labs/bwa-mem3/issues/1011)) ([7fa55a3](https://github.com/fg-labs/bwa-mem3/commit/7fa55a3530ec508973108761ebf6036c1fa8c341))
+* **mem:** refuse an -o path that is the reference FASTA or a read file ([#930](https://github.com/fg-labs/bwa-mem3/issues/930)) ([bb8e92b](https://github.com/fg-labs/bwa-mem3/commit/bb8e92bc6c7f6cd8be6fc254d6fe42646f229531)), closes [#875](https://github.com/fg-labs/bwa-mem3/issues/875)
+* **mem:** write `*` as the SEQ of an empty read in SAM text ([#1008](https://github.com/fg-labs/bwa-mem3/issues/1008)) ([8c02149](https://github.com/fg-labs/bwa-mem3/commit/8c021492d0f5954bd7ebfa75b1cf2620c26d2125))
+
+
+### Performance
+
+* **fmi:** one popcount per count in the --low-memory 128-row layout ([#966](https://github.com/fg-labs/bwa-mem3/issues/966)) ([b275373](https://github.com/fg-labs/bwa-mem3/commit/b275373b398844d51b5802ee19914849fcf96266)), closes [#879](https://github.com/fg-labs/bwa-mem3/issues/879)
+
+
+### Documentation
+
+* **mem:** -I describes per-batch insert-size inference ([#951](https://github.com/fg-labs/bwa-mem3/issues/951)) ([96f9bd6](https://github.com/fg-labs/bwa-mem3/commit/96f9bd664b32ec845f13818e4602bb9a263b0066))
+* **readme:** update performance tables for v0.19.0 ([#937](https://github.com/fg-labs/bwa-mem3/issues/937)) ([f1e0773](https://github.com/fg-labs/bwa-mem3/commit/f1e0773e7a0dbad5a5f0ce0c2f3e8e0d84efb049))
+
 ## [0.19.0](https://github.com/fg-labs/bwa-mem3/compare/v0.18.0...v0.19.0) (2026-12-14)
 
 
