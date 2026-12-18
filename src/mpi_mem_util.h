@@ -2,11 +2,11 @@
  * need no MPI: which lines of a rank's stderr are printed, which variables
  * the ranks compare, the BWA_MEM3_MPI_* values, the temporary output name and
  * identity marker, the startup order of batch requests, the launcher's process
- * count, and the spool of input
- * bytes the scanner keeps. Implemented in mpi_mem_util.cpp and the decoder-free
- * mpi_tmp_util.cpp; both are in libbwa.a so that
- * the unit tests reach them (test/unit/test_mpi_mem_util.cpp); only
- * bwa-mem3.mpi calls them.
+ * count, the spool of input bytes the scanner keeps and how each batch's range
+ * is read (where a BGZF input's block map ends), the checksum of a BGZF range,
+ * and the reopening of a BGZF input for readers of their own. Implemented in mpi_mem_util.cpp and the decoder-free mpi_tmp_util.cpp;
+ * both are in libbwa.a so that the unit tests reach them (test/unit/test_mpi_mem_util.cpp);
+ * only bwa-mem3.mpi calls them.
  */
 #ifndef BWA_MPI_MEM_UTIL_H
 #define BWA_MPI_MEM_UTIL_H
@@ -14,7 +14,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
+
+#include "bgzf_block_walk.h"
 
 /* ---- A rank's stderr ----------------------------------------------------------
  * Ranks other than 0 keep their stderr and print only its error lines. The
@@ -303,5 +306,82 @@ int mpi_spool_take(mpi_spool_t *s, uint64_t ubeg, uint64_t uend, char **out);
 
 /* Free what the spool holds. */
 void mpi_spool_free(mpi_spool_t *s);
+
+/* ---- How a batch's range of an input is read ----------------------------------- */
+
+/* Fed: rank 0 sends the text. Plain: the rank preads [ubeg, uend) itself.
+ * BGZF: the rank opens a reader at block `coff` and skips `skip` bytes. */
+enum mpi_in_how_t { MPI_IN_FED = 0, MPI_IN_PLAIN = 1, MPI_IN_BGZF = 2 };
+struct mpi_in_entry_t {
+    int32_t how;
+    int32_t pad;
+    uint64_t coff;
+    uint64_t skip;
+};
+
+/* ---- The scanner's view of one input -----------------------------------------------
+ * Rank 0's scanner reads every input once. Of a fed input it holds every byte
+ * until its batch is handed out; of a direct one it holds none, only counting
+ * the bytes so that each batch's range can be checked. A direct BGZF input is
+ * read directly as far as its block map goes (the blocks bgzf_block_walk takes
+ * as BGZF blocks); from where the map ends, if the reader still reads on (a
+ * gzip member that is not a BGZF block, from which the reader's gzip decoder
+ * takes the rest of the stream), its bytes
+ * are held and the batches that start there are fed. A batch that starts
+ * before that point and ends past it is still read directly: the rank's reader
+ * reads on past it as the scanner's does. */
+struct mpi_input_spool_t {
+    bgzf_walk_t *walk = NULL;   /* direct BGZF: the block map (borrowed), kept ahead of the bytes read */
+    /* Input offsets from keep_from on are held (held.base is then keep_from):
+     * 0 for a fed input, UINT64_MAX for a direct one, and for direct BGZF where
+     * its block map ends once the walk finds that. */
+    uint64_t keep_from = 0;
+    mpi_spool_t held;
+    uint64_t base = 0;          /* input offset of the next batch's first byte */
+    uint64_t end = 0;           /* input offset after the last byte read */
+};
+
+/* Where a direct BGZF input's block map ends. */
+struct mpi_walk_stop_t {
+    uint64_t text_offset = 0;   /* in the decompressed text: keep_from */
+    uint64_t file_offset = 0;   /* of the member the walk did not take */
+    const char *why = NULL;     /* bgzf_walk_state's static reason */
+};
+
+/* Account for the `n` bytes at `p` that the reader just returned (input
+ * offsets [end, end + n)): walk a direct BGZF input's blocks past them, hold
+ * what is at or past keep_from. Returns 0; 1 when this call found where the
+ * block map ends (*stop filled, keep_from set there); -1 with *err on an error:
+ * no memory, a failed read of the block headers, or a reader that read past
+ * the end of a block map that ends with the file. */
+int mpi_input_spool_add(mpi_input_spool_t *s, const void *p, size_t n, mpi_walk_stop_t *stop, std::string *err);
+
+/* The next batch's range [ubeg, uend) (batch ranges tile the input): 0 with
+ * *in saying how it is read and *out its text when fed (malloc'd, NULL for an
+ * empty range or a direct one); -1 with *err when the range is not the next
+ * one read, the held bytes are not where they should be, no BGZF block holds
+ * its start, or on no memory. */
+int mpi_input_spool_take(mpi_input_spool_t *s, uint64_t ubeg, uint64_t uend, mpi_in_entry_t *in, char **out,
+                         std::string *err);
+
+/* Free the held bytes (not the walk). */
+void mpi_input_spool_free(mpi_input_spool_t *s);
+
+/* The CRC-32 of the `len` decompressed bytes that follow the first `skip` of
+ * the stream read from BGZF block `coff` of `fd`, which must have an open file
+ * description of its own (its offset is moved). 0, or -1 (the source printed
+ * why). */
+int mpi_crc_bgzf_range(int fd, uint64_t coff, uint64_t skip, uint64_t len, uint32_t *crc);
+
+/* Open `path` again for a reader of its own, where the scanner reads it through
+ * `scanner_fd` (whose fstat is `st`, and which has read past offset 0): the
+ * new descriptor must name the same regular file (device and inode) and have
+ * an open file description of its own, so that moving its offset cannot move
+ * the scanner's. Reopening /dev/stdin or /dev/fd/N gives a description shared
+ * with the scanner's on macOS and BSD, so a new description is checked by its
+ * offset: 0, while the scanner's is past the header it has read. The
+ * descriptor is made blocking. Returns it, or -1 with *why (static) when the
+ * input must be fed instead. */
+int mpi_reopen_independent(const char *path, int scanner_fd, const struct stat *st, const char **why);
 
 #endif

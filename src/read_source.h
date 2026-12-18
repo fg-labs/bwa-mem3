@@ -1,5 +1,6 @@
 /* read_source: a byte source for fr_fastq (an fr_src_read_f) that serves a
- * queue of segments, each a block of memory or a byte range of a plain file.
+ * queue of segments, each a block of memory, a byte range of a plain file, or a
+ * range of the decompressed stream of a BGZF file entered at a block start.
  *
  * A layer that hands whole batches of a read input to separate aligner
  * processes gives each process the byte ranges of its batches (the
@@ -43,8 +44,9 @@
  * reported by cohort_scan_next's ending call (0 with *warn, or -2 with *err),
  * and it is the caller's to report.
  *
- * C, and it needs no other object of bwa-mem3, so the standalone reader tests
- * can link it.
+ * C, and it needs no other object of bwa-mem3 but the reader's
+ * (fast_reader.o, for BGZF segments), so the standalone reader tests can link
+ * it.
  */
 #ifndef READ_SOURCE_H
 #define READ_SOURCE_H
@@ -64,8 +66,15 @@ extern "C" {
 typedef enum {
     RS_SEG_MEM = 1,     /* a block of memory */
     RS_SEG_FILE_PLAIN,  /* a byte range of an uncompressed file */
+    RS_SEG_FILE_BGZF,   /* a range of a BGZF file's decompressed stream */
     RS_SEG_END          /* no more input */
 } rs_seg_kind_t;
+
+/* A kind that holds input (not RS_SEG_END, nor the unset 0). */
+static inline int rs_seg_is_input(rs_seg_kind_t k)
+{
+    return k == RS_SEG_MEM || k == RS_SEG_FILE_PLAIN || k == RS_SEG_FILE_BGZF;
+}
 
 /* One segment of input, filled in by an rs_next_f. */
 typedef struct {
@@ -86,6 +95,18 @@ typedef struct {
      * descriptor (if not negative) and offset are not checked against the file. */
     int fd;
     uint64_t offset;
+    /* RS_SEG_FILE_BGZF: the `len` decompressed bytes that follow the first
+     * `skip` bytes of the stream read from compressed offset `offset` (a BGZF
+     * block start, such as bgzf_walk_locate gives) of the file open as `fd`.
+     * The source opens a reader of its own there (fast_reader_dopen on a
+     * duplicate of fd, positioned with lseek) and closes it when the segment
+     * is used up. The duplicate shares fd's file offset, which the source
+     * moves: nothing else may read fd through its offset (pread is fine). The
+     * descriptor is borrowed, as for RS_SEG_FILE_PLAIN, and `offset` must fit in
+     * an off_t. A reader that does not take the bytes at `offset` for BGZF, a
+     * decode error, and a stream that ends before skip + len bytes are errors.
+     * A zero-length segment opens nothing. */
+    uint64_t skip;
     /* 1 when the segment is the start of the input (its first batch): the source
      * then does not put a break before it, so the parser reads it as the start of
      * a stream and skips any junk before its first header. Such a segment must be
@@ -104,7 +125,8 @@ typedef struct {
      * when the hash differs. So the parser never gets the end of a segment
      * whose bytes are not the ones the caller hashed (for a file: another file
      * at the same path, or one that changed), and cannot finish its last
-     * record. Either kind. 0: no check. */
+     * record. Every input kind; for BGZF, only the served decompressed bytes
+     * count, not the skipped prefix or the compressed blocks. 0: no check. */
     int check_crc;
     uint32_t crc;
 } rs_segment_t;
@@ -130,9 +152,11 @@ read_source_t *read_source_new(rs_next_f next, void *ctx);
  * once `next` gave RS_SEG_END, and -1 on an error, which is reported on stderr:
  * `next` failed; a segment was malformed (an unknown kind, 0 included, a NULL
  * buffer with a length, a negative descriptor, a file range that does not fit
- * in an off_t, input_start on a segment that is not the first, or any segment
+ * in an off_t, a BGZF segment whose reader cannot be opened where it says or
+ * does not read BGZF there, input_start on a segment that is not the first, or any segment
  * after one marked input_end); a file read
- * failed or met the end of the file inside the segment; a checked segment's
+ * failed or met the end of the file inside the segment (for BGZF: a decode
+ * error, or the end of the stream inside the skip or the segment); a checked segment's
  * bytes do not match its crc; a segment that follows
  * a break does not start at a record (see the top of this file); or `len` is
  * not positive (checked first, so also after the end). After an error every
@@ -148,9 +172,9 @@ int read_source_read(void *src, void *buf, int len);
  * on stderr as read_source_read does (also for a source that failed before). */
 int read_source_finish(read_source_t *s);
 
-/* Free the source, releasing the current segment's buffer (free_buf) if it has
- * one it has not finished. Does not call `next`, close a descriptor, or free
- * `ctx`. `s` may be NULL. */
+/* Free the source, releasing the current segment's buffer (free_buf) or BGZF
+ * reader if it has one it has not finished. Does not call `next`, close a
+ * borrowed descriptor, or free `ctx`. `s` may be NULL. */
 void read_source_free(read_source_t *s);
 
 #ifdef __cplusplus

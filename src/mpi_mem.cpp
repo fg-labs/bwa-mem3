@@ -11,14 +11,23 @@
  * offsets.
  *
  * Input. Each input is read one of two ways, which rank 0 decides at the start
- * (setup_inputs). Direct: a regular plain-text file, which every rank opens
- * itself; a batch is handed over as its byte range and the CRC-32 of those
- * bytes in rank 0's file (taken by the hasher thread, off the scanner), and
- * its rank reads the range with pread and checks the CRC as it reads
- * (read_source), so a rank whose file differs from rank 0's stops the run
- * before the batch's last record is read. Fed: anything else (compressed,
- * standard input, a `<cmd`, a URL, or BWA_MEM3_MPI_INPUT=fed); rank 0 keeps
- * the text it scans and sends each batch's text with the batch.
+ * (setup_inputs). Direct: a regular file, plain text or BGZF, which every rank
+ * opens itself; a batch is handed over as its byte range and the CRC-32 of
+ * its decompressed bytes from rank 0's file. Every rank checks that CRC in
+ * read_source before returning the segment's final bytes. The rank reads
+ * the range itself: with pread for plain text, and for BGZF with a reader of
+ * its own opened at the BGZF block that holds the range's start (the entry
+ * point rank 0 sends with the batch: the block's file offset and the bytes to
+ * skip in it, from a walk of the block headers, src/bgzf_block_walk.h). Fed:
+ * anything else (gzip, standard input, a `<cmd`, a URL, or
+ * BWA_MEM3_MPI_INPUT=fed); rank 0 keeps the text it scans and sends each
+ * batch's text with the batch. A BGZF file that goes on with a gzip member
+ * that is not a BGZF block, which the reader hands to its gzip decoder for
+ * the rest of the stream (the block walk stops at the same member: both ask
+ * fr_bgzf_header), is read directly up to that member and fed from the first
+ * batch that starts at or past it (mpi_input_spool_t); rank 0 warns once for
+ * each such input. A member the reader cannot decode stops the run with the reader's
+ * error, as it stops a single process.
  *
  * Threads and MPI. Only the main thread calls MPI (MPI_THREAD_FUNNELED). The
  * pipeline, the scanner and the writer thread post events to the main thread's
@@ -87,6 +96,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "bgzf_block_walk.h"
 #include "bwa.h"
 #include "cohort_border.h"
 #include "cohort_coord.h"
@@ -114,9 +124,9 @@ namespace {
  *
  *   rank -> 0   T_REQUEST    the next batch, please (empty)
  *   0 -> rank   T_ASSIGN     m_assign_t, then len[0] and len[1] bytes of T_DATA
- *                            (len[i] is 0 for a direct input: the rank reads
- *                            the batch's range [ubeg, uend) of it itself and
- *                            checks it against crc[i])
+ *                            (len[i] is 0 for a batch of an input the rank
+ *                            reads itself: in[i] says how, and for BGZF where
+ *                            to enter the file; crc[i] checks the decompressed range)
  *   0 -> rank   T_NO_MORE    no more batches (empty)
  *   rank -> 0   T_DONE       m_batch_t: batch `index`'s text is `len` bytes
  *   0 -> rank   T_PLACE      m_batch_t: write batch `index` at `offset` (file mode)
@@ -133,10 +143,16 @@ enum tag_t {
 
 const uint64_t DATA_PIECE = (uint64_t)16 << 20;
 
+/* How a batch's range of an input is read (mpi_mem_util.h). */
+const int IN_FED = MPI_IN_FED, IN_PLAIN = MPI_IN_PLAIN, IN_BGZF = MPI_IN_BGZF;
+const char *const IN_HOW_NAME[] = {"fed by rank 0", "read directly (plain)", "read directly (BGZF)"};
+typedef mpi_in_entry_t in_entry_t;
+
 struct m_assign_t {
     cohort_desc_t d;
     uint64_t len[2];
-    uint32_t crc[2];      /* a direct input: the CRC-32 of the range in rank 0's file */
+    uint32_t crc[2];      /* direct input: CRC-32 of rank 0's decompressed range */
+    in_entry_t in[2];
 };
 struct m_batch_t {
     int64_t index;
@@ -169,6 +185,7 @@ struct event_t {
     char *buf[2] = {NULL, NULL};              /* EV_SCAN_BATCH */
     uint64_t len[2] = {0, 0};
     uint32_t crc[2] = {0, 0};                 /* EV_SCAN_BATCH: a direct input's range */
+    in_entry_t in[2] = {};
     bool has_msg = false;                     /* EV_SCAN_BATCH: a warning; EV_SCAN_END: its text */
     std::string msg;
 };
@@ -184,12 +201,13 @@ struct write_job_t {
     uint64_t from[3] = {0, 0, 0}, n[3] = {0, 0, 0}, off[3] = {0, 0, 0};
 };
 
-/* A batch's text from the scanner, until it is assigned (rank 0). A direct
- * input has none (NULL, 0). */
+/* A batch's text from the scanner, until it is assigned (rank 0), and how each
+ * input's range is read. A range read directly has no text (NULL, 0). */
 struct scanned_t {
     char *buf[2];
     uint64_t len[2];
     uint32_t crc[2];
+    in_entry_t in[2];
 };
 
 void free_bufs(scanned_t *s)
@@ -203,8 +221,11 @@ void free_bufs(scanned_t *s)
  * and not yet handed out (only counted, not kept, for a direct input). */
 struct spool_t {
     fast_reader_t *fr = NULL;
-    mpi_spool_t bytes;
-    bool keep = true;    /* false: bytes counts a direct range without allocating */
+    mpi_input_spool_t in;      /* what is held and where batches are read (mpi_mem_util.h) */
+    int walk_fd = -1;          /* direct BGZF: the descriptor in.walk reads with pread */
+    int input = 0;
+    const char *name = "";
+    bool warned = false;       /* the block map's end was reported (tee_read) */
 };
 
 struct mpi_t {
@@ -231,11 +252,16 @@ struct mpi_t {
     bool own_out_fd = false;                  /* out_fd was opened here (not standard output) */
 
     text_chunks_t header;                     /* rank 0: the SAM header, until open_out writes it */
-    /* Input, as rank 0 decided it (setup_inputs). in_direct[i]: input i is read
-     * directly, from in_fd[i] (this rank's descriptor of the file). */
-    bool fed_only = false;                    /* rank 0: BWA_MEM3_MPI_INPUT=fed */
-    bool in_direct[2] = {false, false};
+    /* Input, as rank 0 decided it (setup_inputs). in_mode[i]: how input i is
+     * read (mpi_in_how_t); IN_PLAIN and IN_BGZF from in_fd[i], this rank's
+     * descriptor of the file (for IN_BGZF its own open file description, as
+     * read_source moves its offset). Rank 0 opens every input for its scanner
+     * (ko, fr), and walks the blocks of a BGZF input (walk, through walk_fd),
+     * both of which the scanner takes over. */
+    int in_mode[2] = {IN_FED, IN_FED};
     int in_fd[2] = {-1, -1};
+    int hash_fd[2] = {-1, -1};                /* rank 0 BGZF: independent offset, hasher only */
+    bool fed_only = false;                    /* rank 0: BWA_MEM3_MPI_INPUT=fed */
 
     /* Rank 0, with a direct input: the hasher thread's queue, which the
      * scanner's events pass through (hasher_main). */
@@ -811,10 +837,10 @@ void coord_check(mpi_t *m, int rc)
     if (rc != 0) fatal("coordinator: %s", m->coord->error().c_str());
 }
 
-/* Answer this process's pipeline: batch `d`, with its text (taken) for a fed
- * input and its byte range of the file, checked against crc[i], for a direct
- * one, or no more. */
-void answer(mpi_t *m, const cohort_desc_t *d, char *buf[2], const uint64_t len[2], const uint32_t crc[2])
+/* Answer this process's pipeline: batch `d`, with its text (taken) for a range
+ * that is fed and where to read it in the file for one read directly (`in`),
+ * checked against crc[i], or no more. */
+void answer(mpi_t *m, const cohort_desc_t *d, char *buf[2], const uint64_t len[2], const uint32_t crc[2], const in_entry_t in[2])
 {
     m->request_out = false;
     if (d == NULL) {
@@ -836,10 +862,20 @@ void answer(mpi_t *m, const cohort_desc_t *d, char *buf[2], const uint64_t len[2
             m->ans_d = *d;
             memset(m->ans_seg, 0, sizeof(m->ans_seg));
             for (int i = 0; i < (paired ? 2 : 1); ++i) {
-                if (m->in_direct[i]) {
+                if (in[i].how == IN_PLAIN) {
                     m->ans_seg[i].kind = RS_SEG_FILE_PLAIN;
                     m->ans_seg[i].fd = m->in_fd[i];
                     m->ans_seg[i].offset = d->ubeg[i];
+                    m->ans_seg[i].len = (size_t)(d->uend[i] - d->ubeg[i]);
+                    m->ans_seg[i].check_crc = 1;
+                    m->ans_seg[i].crc = crc[i];
+                    continue;
+                }
+                if (in[i].how == IN_BGZF) {
+                    m->ans_seg[i].kind = RS_SEG_FILE_BGZF;
+                    m->ans_seg[i].fd = m->in_fd[i];
+                    m->ans_seg[i].offset = in[i].coff;
+                    m->ans_seg[i].skip = in[i].skip;
                     m->ans_seg[i].len = (size_t)(d->uend[i] - d->ubeg[i]);
                     m->ans_seg[i].check_crc = 1;
                     m->ans_seg[i].crc = crc[i];
@@ -990,19 +1026,19 @@ void drain_actions(mpi_t *m)
                 m->warn_for.erase(w);
             }
             if (a.rank == 0) {
-                answer(m, &a.d, s->buf, s->len, s->crc);
+                answer(m, &a.d, s->buf, s->len, s->crc, s->in);
                 free_bufs(s);
             } else {
                 std::shared_ptr<void> keep(s, [](void *p) { free_bufs((scanned_t *)p); });
                 m->input_sent += s->len[0] + s->len[1];
-                isend_ctrl(m, m_assign_t{a.d, {s->len[0], s->len[1]}, {s->crc[0], s->crc[1]}}, a.rank, T_ASSIGN);
+                isend_ctrl(m, m_assign_t{a.d, {s->len[0], s->len[1]}, {s->crc[0], s->crc[1]}, {s->in[0], s->in[1]}}, a.rank, T_ASSIGN);
                 isend_data(m, s->buf[0], s->len[0], a.rank, keep);
                 isend_data(m, s->buf[1], s->len[1], a.rank, keep);
             }
             break;
         }
         case CA_NO_MORE:
-            if (a.rank == 0) answer(m, NULL, NULL, NULL, NULL);
+            if (a.rank == 0) answer(m, NULL, NULL, NULL, NULL, NULL);
             else isend_empty(m, a.rank, T_NO_MORE);
             break;
         case CA_PLACE:
@@ -1078,7 +1114,7 @@ void on_event(mpi_t *m, event_t &e)
         }
         break;
     case EV_SCAN_BATCH: {
-        scanned_t *s = new scanned_t{{e.buf[0], e.buf[1]}, {e.len[0], e.len[1]}, {e.crc[0], e.crc[1]}};
+        scanned_t *s = new scanned_t{{e.buf[0], e.buf[1]}, {e.len[0], e.len[1]}, {e.crc[0], e.crc[1]}, {e.in[0], e.in[1]}};
         m->scanned[e.d.index] = s;
         m->scan_reads += (uint64_t)e.d.n_reads;
         ++m->scan_batches;
@@ -1107,24 +1143,31 @@ void on_message(mpi_t *m, int src, int tag)
             m_assign_t a = recv_ctrl<m_assign_t>(src, T_ASSIGN);
             char *buf[2] = {NULL, NULL};
             for (int i = 0; i < 2; ++i) {
+                /* A BGZF input's batches past its blocks are fed. */
+                const int32_t how = a.in[i].how;
+                const bool how_ok = how == m->in_mode[i] || (how == IN_FED && m->in_mode[i] == IN_BGZF);
                 const uint64_t range = a.d.uend[i] - a.d.ubeg[i];
-                if (a.len[i] != (m->in_direct[i] ? 0 : range))
-                    fatal("batch %" PRId64 " came with %" PRIu64 " bytes of input %d, which this rank reads %s",
-                          a.d.index, a.len[i], i + 1, m->in_direct[i] ? "itself" : "from rank 0 (whole ranges)");
+                if (!how_ok || a.len[i] != (how == IN_FED ? range : 0))
+                    fatal("rank 0 assigned input %d of batch %" PRId64 " as %s with %" PRIu64 " bytes of text, "
+                          "but this rank reads that input %s, so it expects %s",
+                          i + 1, a.d.index, how >= IN_FED && how <= IN_BGZF ? IN_HOW_NAME[how] : "read in an unknown way",
+                          a.len[i], m->in_mode[i] == IN_FED ? "as rank 0 feeds it" : "itself",
+                          m->in_mode[i] == IN_FED ? "the whole range as text"
+                                                  : "no text, or the whole range for a BGZF batch past its block map");
                 if (a.len[i] == 0) continue;
                 if (a.len[i] > SIZE_MAX) fatal("batch %" PRId64 " does not fit in memory", a.d.index);
                 buf[i] = (char *)malloc((size_t)a.len[i]);
                 if (buf[i] == NULL) fatal("out of memory for batch %" PRId64 " (%" PRIu64 " bytes)", a.d.index, a.len[i]);
                 recv_data(0, buf[i], a.len[i]);
             }
-            answer(m, &a.d, buf, a.len, a.crc);
+            answer(m, &a.d, buf, a.len, a.crc, a.in);
             free(buf[0]);   /* NULL unless the batch had a segment the reader does not read */
             free(buf[1]);
             break;
         }
         case T_NO_MORE:
             recv_empty(0, T_NO_MORE);
-            answer(m, NULL, NULL, NULL, NULL);
+            answer(m, NULL, NULL, NULL, NULL, NULL);
             break;
         case T_PLACE: {
             const m_batch_t b = recv_ctrl<m_batch_t>(0, T_PLACE);
@@ -1239,42 +1282,48 @@ void main_loop(mpi_t *m)
 
 /* ---- The scanner (rank 0) --------------------------------------------------------
  * Reads every input with the production reader and tokenizer
- * (cohort_scan_next), keeping the decompressed bytes it reads of a fed input
- * (the spool), and hands each batch's byte range of each input to the main
- * thread. */
+ * (cohort_scan_next), keeping the decompressed bytes it reads of a batch that
+ * is fed (the spool), and hands each batch's byte range of each input to the
+ * main thread, with where a rank enters a BGZF input to read it. */
 
 int tee_read(void *ctx, void *dst, int n)
 {
     spool_t *s = (spool_t *)ctx;
     const int got = fast_reader_read(s->fr, dst, n);
     if (got <= 0) return got;
-    if (!s->keep) {
-        if ((size_t)got > SIZE_MAX - s->bytes.len) fatal("input range exceeds the spool's size limit");
-        s->bytes.len += (size_t)got;
-    } else if (mpi_spool_append(&s->bytes, dst, (size_t)got) != 0) {
-        fatal("out of memory reading the input (%zu bytes held)", s->bytes.len);
+    mpi_walk_stop_t stop;
+    std::string err;
+    const int rc = mpi_input_spool_add(&s->in, dst, (size_t)got, &stop, &err);
+    if (rc < 0) fatal("input %d (`%s'): %s", s->input + 1, s->name, err.c_str());
+    if (rc == 1) {
+        /* Once per input, at any verbosity: from here on the run is as slow
+         * as a fed one, which nothing else says, and each input that needs
+         * recompressing is named. Where and why the map ends is detail. */
+        if (!s->warned) {
+            s->warned = true;
+            fprintf(stderr, "[W::mpi] input %d (%s): the ranks read only its first %" PRIu64 " bytes of text "
+                            "themselves, up to where its BGZF blocks end; rank 0 decompresses and sends the rest, "
+                            "which can limit the speed of the run (recompress the file with bgzip to avoid that)\n",
+                    s->input + 1, s->name, stop.text_offset);
+            if (bwa_verbose >= 4)
+                fprintf(stderr, "[M::mpi] input %d (%s): its BGZF block map ends at byte %" PRIu64 " of the file (%s), "
+                                "%" PRIu64 " bytes into its text; rank 0 feeds the batches that start from there on, "
+                                "and the reader reads on through its gzip decoder, so the run stops there only if "
+                                "that cannot read the member\n",
+                        s->input + 1, s->name, stop.file_offset, stop.why != NULL ? stop.why : "", stop.text_offset);
+        }
     }
     return got;
 }
 
-/* Direct input keeps only the checked range accounting; fed input uses the
- * shared spool helper for storage and transfer of ownership. */
-char *spool_take(spool_t *s, uint64_t ubeg, uint64_t uend, int input)
+/* The next batch's range [ubeg, uend) of the input: its text when it is fed
+ * (*in IN_FED), else NULL with *in saying where its rank reads it. */
+char *spool_take(spool_t *s, uint64_t ubeg, uint64_t uend, in_entry_t *in)
 {
-    if (!s->keep) {
-        if (ubeg != s->bytes.base || uend < ubeg || uend - ubeg > s->bytes.len)
-            fatal("batch range [%" PRIu64 ", %" PRIu64 ") of input %d is not the next %zu bytes read from %" PRIu64,
-                  ubeg, uend, input + 1, s->bytes.len, s->bytes.base);
-        s->bytes.len -= (size_t)(uend - ubeg);
-        s->bytes.base = uend;
-        return NULL;
-    }
     char *out = NULL;
-    const int rc = mpi_spool_take(&s->bytes, ubeg, uend, &out);
-    if (rc == ENOMEM) fatal("out of memory reading the input");
-    if (rc != 0)
-        fatal("batch range [%" PRIu64 ", %" PRIu64 ") of input %d is not the next %zu bytes held from %" PRIu64,
-              ubeg, uend, input + 1, s->bytes.len, s->bytes.base);
+    std::string err;
+    if (mpi_input_spool_take(&s->in, ubeg, uend, in, &out, &err) != 0)
+        fatal("input %d (`%s'): %s", s->input + 1, s->name, err.c_str());
     return out;
 }
 
@@ -1285,10 +1334,14 @@ struct scan_in_t {
     std::string fn[2];
     void *ko[2] = {NULL, NULL};
     fast_reader_t *fr[2] = {NULL, NULL};
+    bgzf_walk_t *walk[2] = {NULL, NULL};
+    int walk_fd[2] = {-1, -1};
 };
 
 /* The scanner's events go to the main thread, through the hasher when an
- * input is read directly. */
+ * input is read directly. The scanner increments unassigned before enqueueing
+ * and waits at scan_limit; only assignment releases that credit. The hasher
+ * queue and the main-thread scan inbox share that bound, plus one end event. */
 void scan_emit(mpi_t *m, event_t &&e)
 {
     if (!m->hashing) {
@@ -1320,6 +1373,16 @@ uint32_t crc_range(int fd, uint64_t beg, uint64_t end, int input, std::vector<un
     return crc;
 }
 
+/* Hash a BGZF range through the same bounded source the ranks read it with,
+ * on hash_fd, an open file description of rank 0's own (mpi_crc_bgzf_range). */
+uint32_t crc_bgzf_range(int fd, const in_entry_t &entry, uint64_t len, int input)
+{
+    uint32_t crc = 0;
+    if (mpi_crc_bgzf_range(fd, entry.coff, entry.skip, len, &crc) != 0)
+        fatal("input %d: reading its decompressed BGZF range to checksum it failed", input + 1);
+    return crc;
+}
+
 /* Rank 0, with a direct input: take the CRC-32 of each batch's range of each
  * direct input, from rank 0's own file (its page cache, as the scanner has
  * just read it), and pass the scanner's events on in order. A thread of its
@@ -1335,9 +1398,14 @@ void hasher_main(mpi_t *m)
             e = std::move(m->hq.front());
             m->hq.pop_front();
         }
-        if (e.kind == EV_SCAN_BATCH)
-            for (int i = 0; i < 2; ++i)
-                if (m->in_direct[i]) e.crc[i] = crc_range(m->in_fd[i], e.d.ubeg[i], e.d.uend[i], i, buf);
+        if (e.kind == EV_SCAN_BATCH) {
+            for (int i = 0; i < 2; ++i) {
+                if (e.in[i].how == IN_PLAIN)
+                    e.crc[i] = crc_range(m->in_fd[i], e.d.ubeg[i], e.d.uend[i], i, buf);
+                else if (e.in[i].how == IN_BGZF)
+                    e.crc[i] = crc_bgzf_range(m->hash_fd[i], e.in[i], e.d.uend[i] - e.d.ubeg[i], i);
+            }
+        }
         const bool end = e.kind == EV_SCAN_END;
         post(m, std::move(e));
         if (end) return;
@@ -1353,7 +1421,11 @@ void scanner_main(mpi_t *m, scan_in_t in, int64_t task_size)
     fr_fastq_t *p[2] = {NULL, NULL};
     for (int i = 0; i < n_in; ++i) {
         sp[i].fr = in.fr[i];
-        sp[i].keep = !m->in_direct[i];
+        sp[i].in.walk = in.walk[i];
+        sp[i].walk_fd = in.walk_fd[i];
+        sp[i].in.keep_from = m->in_mode[i] == IN_FED ? 0 : UINT64_MAX;
+        sp[i].input = i;
+        sp[i].name = in.fn[i].c_str();
         p[i] = fr_fastq_init_src(tee_read, &sp[i]);
     }
     cohort_scan_t *s = cohort_scan_new(p[0], p[1]);
@@ -1373,8 +1445,8 @@ void scanner_main(mpi_t *m, scan_in_t in, int64_t task_size)
             e.kind = EV_SCAN_BATCH;
             e.d = d;
             for (int i = 0; i < n_in; ++i) {
-                e.buf[i] = spool_take(&sp[i], d.ubeg[i], d.uend[i], i);
-                e.len[i] = sp[i].keep ? d.uend[i] - d.ubeg[i] : 0;
+                e.buf[i] = spool_take(&sp[i], d.ubeg[i], d.uend[i], &e.in[i]);
+                e.len[i] = e.in[i].how == IN_FED ? d.uend[i] - d.ubeg[i] : 0;
             }
             if (warn != NULL) {
                 e.has_msg = true;
@@ -1398,7 +1470,9 @@ void scanner_main(mpi_t *m, scan_in_t in, int64_t task_size)
         for (int i = 0; i < n_in; ++i) {
             fr_fastq_destroy(p[i]);
             fast_reader_close(sp[i].fr);
-            mpi_spool_free(&sp[i].bytes);
+            mpi_input_spool_free(&sp[i].in);
+            bgzf_walk_free(sp[i].in.walk);
+            if (sp[i].walk_fd >= 0) close(sp[i].walk_fd);
             /* A `<cmd` input: its producer's status, in main_mem's words.
              * A single process still writes what it read and then exits 1;
              * here the run ends at once and discards a temporary output (the
@@ -1812,21 +1886,62 @@ void print_settings(const mpi_t *m)
             m->n_ranks, how.c_str(), m->coord->window(), m->block, m->fsync_out ? "on" : "off");
 }
 
+/* Rank 0's descriptors of BGZF input `i` (path `fn`), which its scanner
+ * reads through `fd` (stat `st`): in_fd[i] for the batches rank 0 aligns and
+ * hash_fd[i] for the hasher, each the path opened again with an open file
+ * description of its own (mpi_reopen_independent: their readers move their
+ * offsets), and walk_fd[i], a duplicate of `fd` the block walk reads with
+ * pread. Returns NULL, or why the input is fed instead.
+ * The reader's BGZF is provisional for a gzip member whose extra field runs
+ * past its 18-byte sniff (fr_open_format: BC may follow another subfield), and
+ * such a member without BC is read by its gzip decoder. So the walk checks the
+ * whole first member here, before every rank is asked to read the file
+ * itself: when it is not a BGZF block the input is gzip, and fed. */
+const char *open_bgzf_root(mpi_t *m, scan_in_t *in, int i, const char *fn, int fd, const struct stat *st)
+{
+    const int w = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (w < 0) return "its descriptor cannot be duplicated";
+    bgzf_walk_t *walk = bgzf_walk_new(w);
+    uint64_t coff = 0;
+    const bgzf_walk_state_t ws =
+        bgzf_walk_to(walk, 0) == 0 ? bgzf_walk_state(walk, NULL, &coff, NULL) : BGZF_WALK_ERROR;
+    const char *why = NULL;
+    if (ws == BGZF_WALK_ERROR) why = "its BGZF block headers cannot be read";
+    else if (ws == BGZF_WALK_STOP && coff == 0) why = "gzip, not BGZF";
+    int f = -1, h = -1;
+    if (why == NULL && (f = mpi_reopen_independent(fn, fd, st, &why)) >= 0 &&
+        (h = mpi_reopen_independent(fn, fd, st, &why)) < 0) {
+        close(f);
+        f = -1;
+    }
+    if (why != NULL || f < 0) {
+        bgzf_walk_free(walk);
+        close(w);
+        return why;
+    }
+    m->in_fd[i] = f;
+    m->hash_fd[i] = h;
+    in->walk_fd[i] = w;
+    in->walk[i] = walk;
+    return NULL;
+}
+
 struct in_cfg_t {
-    int32_t direct[2];
+    int32_t mode[2];   /* mpi_in_how_t */
     uint64_t size[2];
 };
 
 /* Decide, with every rank, how each input is read (see the top of this file).
  * Rank 0 opens the inputs for its scanner (into *in) and picks direct for a
- * file named by a path that is a regular file opened at its start and that
- * its reader reads as plain text, unless BWA_MEM3_MPI_INPUT=fed. Every rank
- * then opens each direct input itself (rank 0 keeps a duplicate of its
- * scanner's descriptor, so it reads the file it scans) and checks that it is a
- * regular file of the size rank 0 found; when any rank cannot, the run stops
- * with every input each rank failed on, naming BWA_MEM3_MPI_INPUT=fed. (The
- * content is checked batch by batch: see the top of this file.) A failure to
- * open an input on rank 0 ends the run as main_mem would. */
+ * file named by a path that is a regular file opened at its start and that its
+ * reader reads as plain text or BGZF, unless BWA_MEM3_MPI_INPUT=fed. Every
+ * rank then opens each direct input itself (rank 0 keeps a duplicate for plain
+ * input, or reopens BGZF as the same file with descriptions of its own) and
+ * checks it is a regular file of the size rank 0 found; when any rank cannot,
+ * the run stops with every input each rank failed on, naming
+ * BWA_MEM3_MPI_INPUT=fed. (The content is checked batch by batch: see the top
+ * of this file.) A failure to open an input on rank 0 ends the run as main_mem
+ * would. */
 int setup_inputs(mpi_t *m, const mem_dist_run_t *r, scan_in_t *in)
 {
     const char *fn[2] = {r->fn1, r->fn2};
@@ -1852,21 +1967,26 @@ int setup_inputs(mpi_t *m, const mem_dist_run_t *r, scan_in_t *in)
             const char *err = NULL;
             in->fr[i] = fast_reader_dopen(fd, &err);
             if (in->fr[i] == NULL) fatal("%s: %s", fn[i], err != NULL ? err : "failed to open input");
+            const fr_format_t fmt = fast_reader_format(in->fr[i]);
             if (m->fed_only) why[i] = "BWA_MEM3_MPI_INPUT=fed";
             else if (!local) why[i] = "not a file";
             else if (!regular) why[i] = "not a regular file";
             else if (!at_start) why[i] = "not read from its start";
-            else if (fast_reader_format(in->fr[i]) != FR_PLAIN) why[i] = "compressed";
-            else if ((m->in_fd[i] = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) why[i] = "its descriptor cannot be duplicated";
-            cfg.direct[i] = why[i] == NULL;
-            cfg.size[i] = cfg.direct[i] ? (uint64_t)st.st_size : 0;
+            else if (fmt != FR_PLAIN && fmt != FR_BGZF) why[i] = "gzip, not BGZF";
+            else if (fmt == FR_PLAIN) {
+                if ((m->in_fd[i] = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) why[i] = "its descriptor cannot be duplicated";
+            } else {
+                why[i] = open_bgzf_root(m, in, i, fn[i], fd, &st);
+            }
+            cfg.mode[i] = why[i] != NULL ? IN_FED : fmt == FR_PLAIN ? IN_PLAIN : IN_BGZF;
+            cfg.size[i] = cfg.mode[i] != IN_FED ? (uint64_t)st.st_size : 0;
         }
     }
     MPI_Bcast(&cfg, sizeof(cfg), MPI_BYTE, 0, MPI_COMM);
     std::string bad;
     for (int i = 0; i < n_in; ++i) {
-        m->in_direct[i] = cfg.direct[i] != 0;
-        if (!m->in_direct[i] || m->rank == 0) continue;
+        m->in_mode[i] = cfg.mode[i];
+        if (m->in_mode[i] == IN_FED || m->rank == 0) continue;
         const std::string w = mpi_open_direct(fn[i], cfg.size[i], &m->in_fd[i]);
         if (!w.empty())
             bad += std::string(bad.empty() ? "" : "; ") + "input " + std::to_string(i + 1) + " (`" + fn[i] + "'): " + w;
@@ -1889,7 +2009,10 @@ int setup_inputs(mpi_t *m, const mem_dist_run_t *r, scan_in_t *in)
         }
         if (n_bad == 0 && bwa_verbose >= 3) {
             for (int i = 0; i < n_in; ++i) {
-                if (m->in_direct[i]) fprintf(stderr, "[M::mpi] input %d (%s): read directly by every rank\n", i + 1, fn[i]);
+                if (m->in_mode[i] == IN_PLAIN)
+                    fprintf(stderr, "[M::mpi] input %d (%s): read directly by every rank\n", i + 1, fn[i]);
+                else if (m->in_mode[i] == IN_BGZF)
+                    fprintf(stderr, "[M::mpi] input %d (%s): read directly by every rank (BGZF)\n", i + 1, fn[i]);
                 else fprintf(stderr, "[M::mpi] input %d (%s): fed by rank 0 (%s)\n", i + 1, fn[i], why[i]);
             }
         }
@@ -1903,7 +2026,8 @@ void close_inputs(mpi_t *m)
 {
     for (int i = 0; i < 2; ++i) {
         if (m->in_fd[i] >= 0) close(m->in_fd[i]);
-        m->in_fd[i] = -1;
+        if (m->hash_fd[i] >= 0) close(m->hash_fd[i]);
+        m->in_fd[i] = m->hash_fd[i] = -1;
     }
 }
 
@@ -1945,7 +2069,7 @@ int run(void *ctx, mem_dist_run_t *r)
     }
     m->writer = std::thread(writer_main, m);
     if (m->rank == 0) {
-        m->hashing = m->in_direct[0] || m->in_direct[1];
+        m->hashing = m->in_mode[0] != IN_FED || m->in_mode[1] != IN_FED;
         if (m->hashing) m->hasher = std::thread(hasher_main, m);
         m->scanner = std::thread(scanner_main, m, in, r->aux->task_size);
     }

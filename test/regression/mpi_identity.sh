@@ -28,7 +28,10 @@
 #      reverse, plain files (paired, and single-end) with
 #      BWA_MEM3_MPI_INPUT=fed, and -p interleaved on rank 0's standard input
 #      (SKIP when the launcher does not forward standard input); read 1 from a
-#      FIFO at 2 ranks. Plain files (legs 1 to 3) are read directly by every
+#      FIFO at 2 ranks; gzip whose first member's extra field runs past the
+#      reader's 18-byte sniff with no BC subfield, fed at 2 ranks where the
+#      last rank has no copy (the reader starts it as BGZF, provisionally).
+#      Plain files (legs 1 to 3) are read directly by every
 #      rank; anything else is fed by rank 0. From rank 0's stderr, each input
 #      is read the way the leg expects, and rank 0 sent no input text when
 #      every input is read directly (some when one is fed, on 2 or more
@@ -40,6 +43,23 @@
 #      rank stops the run at its first batch (the batch's checksum differs);
 #      with BWA_MEM3_MPI_INPUT=fed that launch writes the single-process
 #      output; a `<cmd` input is also checked at 2 ranks.
+#      BGZF (written with bgzip; SKIP without it, a FAIL with
+#      MPI_IDENTITY_REQUIRE_TOOLS=1), each batch entered at a block (bgzip's
+#      blocks hold about 64 KiB of text, so batches start inside blocks): pairs
+#      at 2 and 3 ranks and -p interleaved at 2, read directly by every rank;
+#      read 1 BGZF with read 2 gzip; BGZF with BWA_MEM3_MPI_INPUT=fed; a rank
+#      where the BGZF read 1 is missing stops the run. Same-size BGZF read 2
+#      with valid block CRCs but different bases fails the batch checksum on
+#      rank 1 without replacing an existing output; fed mode then matches.
+#      BGZF blocks followed by a plain gzip member (a bgzip and a gzip output
+#      joined), at 2 and 3 ranks: the reader hands the stream to its gzip
+#      decoder at that member and the block walk stops there, so the input is
+#      read directly up to it and across it within the batch that holds the
+#      join, fed after it (rank 0 warns once for each input, also at -v 1, and
+#      says where the block map ends only at -v 4), and the output is the
+#      single process's. Two bgzip outputs joined, the second's first block
+#      with a reserved header flag: the gzip decoder rejects that member, and
+#      the run stops with the reader's error, as the single process does.
 #   5. Output kinds: two batches of long-named reads whose input and SAM text
 #      each pass one 16 MiB message, at 2 ranks to standard output and to a
 #      file with a 64 MiB block (an individual rank-1 fragment exceeds 16 MiB,
@@ -112,8 +132,9 @@
 #   MPIRUN_FLAGS  — its flags, split on spaces (e.g. "--oversubscribe --bind-to none")
 #   MPI_IDENTITY_TIMEOUT — seconds per launch (default 180)
 #   MPI_IDENTITY_REQUIRE_TOOLS — 1: a check that cannot run here (a launcher
-#                   that does not forward standard input, no ldd or otool) is
-#                   a FAIL, not a SKIP
+#                   that does not forward standard input, no ldd or otool,
+#                   no bgzip) is a FAIL, not a SKIP
+#   BGZIP         — htslib's bgzip, for the BGZF legs (default: bgzip)
 #   CHR22_FA, CHR22_SIM_DIR — optional: the chr22 reference (indexed) and the
 #                   directory holding reads.r1.fastq.gz and reads.r2.fastq.gz
 
@@ -337,9 +358,10 @@ settings_check() {
 }
 
 # input_check <tag> <np> <input 1> [<input 2>]: rank 0's stderr says how each
-# input was read, `direct` or the reason it was fed (e.g. `compressed`), and
-# how much input text rank 0 sent: none when every input is read directly, some
-# when one is fed and there are other ranks.
+# input was read, `direct`, `bgzf` (direct, entered at BGZF blocks) or the
+# reason it was fed (e.g. `gzip, not BGZF`), and how much input text rank 0
+# sent: none when every input is read directly, some when one is fed and there
+# are other ranks.
 input_check() {
     local tag=$1 np=$2 i=0 how want line fed=0 sent
     shift 2
@@ -347,11 +369,13 @@ input_check() {
         i=$((i + 1))
         if [[ $how == direct ]]; then
             want="read directly by every rank"
+        elif [[ $how == bgzf ]]; then
+            want="read directly by every rank (BGZF)"
         else
             want="fed by rank 0 ($how)"
             fed=1
         fi
-        line=$(grep -a "^\[M::mpi\] input $i (" "$tag.err") || fail "$tag: no line for input $i" "$tag.err"
+        line=$(grep -aE "^\[M::mpi\] input $i \(.*\): (read directly|fed by)" "$tag.err") || fail "$tag: no line for input $i" "$tag.err"
         [[ $line == *"): $want" && $line != *$'\n'* ]] || fail "$tag: input $i is not '$want': $line" "$tag.err"
     done
     if grep -aq "^\[M::mpi\] input $((i + 1)) (" "$tag.err"; then fail "$tag: a line for input $((i + 1))" "$tag.err"; fi
@@ -474,9 +498,9 @@ echo 'PASS: empty/one/two-batch inputs terminate with four ranks and window1; en
 
 # --- 4. input kinds -------------------------------------------------------------------
 leg gz pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq.gz
-input_check gz.np3 3 compressed compressed
+input_check gz.np3 3 "gzip, not BGZF" "gzip, not BGZF"
 leg mixed pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq r2.fq.gz
-input_check mixed.np3 3 direct compressed
+input_check mixed.np3 3 direct "gzip, not BGZF"
 leg fed pe "3" any BWA_MEM3_MPI_INPUT=fed -- -K "$KPE" -o @OUT@ ref.fa r1.fq r2.fq
 input_check fed.np3 3 BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_INPUT=fed
 echo "PASS: plain files are read directly by every rank, and anything else, or BWA_MEM3_MPI_INPUT=fed, is fed by rank 0"
@@ -636,12 +660,181 @@ wait "$pipe_writer" || fail "pipe: the writer of the FIFO failed"
 pipe_writer=""
 input_check pipe.np2 2 "not a regular file" direct
 leg gzdirect pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq
-input_check gzdirect.np3 3 compressed direct
+input_check gzdirect.np3 3 "gzip, not BGZF" direct
+# gzip whose first member's extra field runs past the reader's 18-byte sniff
+# with no BC subfield (one XY subfield): the reader starts it on its BGZF path
+# and hands it to its gzip decoder at the first member, so rank 0 must find it
+# is not BGZF before the other ranks are asked to read it: fed, also to a rank
+# that has no copy of it.
+for r in r1 r2; do
+    gzip -n -c "$r.fq" > "$r.plain.gz"
+    {
+        printf '\037\213\010\004'
+        dd if="$r.plain.gz" bs=1 skip=4 count=6 2> /dev/null
+        printf '\024\000XY\020\0000123456789abcdef'
+        tail -c +11 "$r.plain.gz"
+    } > "$r.xy.gz"
+    hdr=$(od -An -t x1 -N 14 "$r.xy.gz" | tr -d ' \n')
+    [[ ${hdr:0:8} == 1f8b0804 && ${hdr:20:8} == 14005859 ]] \
+        || fail "xy: $r.xy.gz is not gzip with one XY subfield past the 18-byte sniff (header $hdr)"
+done
+"$BWA_MEM3" mem -t 2 -K "$KPE" ref.fa r1.xy.gz r2.xy.gz > xy.ord.sam 2> xy.ord.err \
+    || fail "xy: the single process could not read gzip with an XY subfield" xy.ord.err
+same_as pe.ord.nopg xy.ord.sam "xy: one process reads the XY gzip as other reads" xy.ord.err
+elsewhere xy.np2 1 "$PWD/nofiles" -- -t 2 -K "$KPE" -o "$PWD/xy.np2.sam" "$PWD/ref.fa" r1.xy.gz r2.xy.gz \
+    || fail "xy.np2: exit status $?" xy.np2.err
+same_as pe.ord.nopg xy.np2.sam "xy.np2: 2 ranks differ from one process" xy.np2.err
+input_check xy.np2 2 "gzip, not BGZF" "gzip, not BGZF"
 leg sefed se "3" any BWA_MEM3_MPI_INPUT=fed -- -K "$KSE" -o @OUT@ ref.fa r1.fq
 input_check sefed.np3 3 BWA_MEM3_MPI_INPUT=fed
-echo "PASS: a FIFO is fed, input 1 fed with input 2 read directly, and single-end input fed, each write the single-process output"
+echo "PASS: a FIFO is fed, input 1 fed with input 2 read directly, gzip whose extra field has no BC past the sniff fed (also to a rank with no copy), and single-end input fed, each write the single-process output"
 
 leg cmdin se "2" any -- -K "$KSE" -o @OUT@ ref.fa "<gzip -dc r1.fq.gz"
+
+# BGZF: every rank enters its batches at a block. bgzip writes blocks of
+# 65280 bytes of text, so most batches start inside a block.
+BGZIP=${BGZIP:-bgzip}
+if command -v "$BGZIP" > /dev/null; then
+    "$BGZIP" -c r1.fq > r1.fq.bgz
+    "$BGZIP" -c r2.fq > r2.fq.bgz
+    "$BGZIP" -c il.fq > il.fq.bgz
+    [[ $(wc -c < r1.fq) -ge $((8 * 65280)) ]] || fail "bgzf: read 1 is too short to span several BGZF blocks"
+    leg bgzf pe "2 3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.bgz r2.fq.bgz
+    for np in 2 3; do input_check "bgzf.np$np" "$np" bgzf bgzf; done
+    leg bgzfil il "2" any -- -K "$KPE" -o @OUT@ -p ref.fa il.fq.bgz
+    input_check bgzfil.np2 2 bgzf
+    leg bgzfgz pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.bgz r2.fq.gz
+    input_check bgzfgz.np3 3 bgzf "gzip, not BGZF"
+    leg bgzffed pe "3" any BWA_MEM3_MPI_INPUT=fed -- -K "$KPE" -o @OUT@ ref.fa r1.fq.bgz r2.fq.bgz
+    input_check bgzffed.np3 3 BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_INPUT=fed
+    rc=0
+    elsewhere away.bgzf 1 "$PWD/nofiles" -- -t 2 -K "$KPE" -o "$PWD/away.bgzf.sam" "$PWD/ref.fa" r1.fq.bgz r2.fq.bgz || rc=$?
+    [[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 ]] || fail "away.bgzf: exit status $rc, expected a refusal" away.bgzf.err
+    grep -aqE "^ERROR: rank 1 cannot read its batches of the input itself: input 1 \(\`r1\.fq\.bgz'\): .*; set BWA_MEM3_MPI_INPUT=fed to have rank 0 send them$" away.bgzf.err \
+        || fail "away.bgzf: no error naming rank 1, input 1 and BWA_MEM3_MPI_INPUT=fed" away.bgzf.err
+    [[ ! -e away.bgzf.sam ]] || fail "away.bgzf: an output file was left"
+    echo "PASS: BGZF files are read directly by every rank, entered at a block, and a rank that cannot open one stops the run"
+
+    # Stored BGZF gives equal compressed sizes for equal-length text. Each
+    # altered block has a valid CRC, but its batch must fail rank 0's checksum.
+    # With two ranks and several batches, initial-request fairness gives the
+    # peer work before rank 0 can consume the whole input.
+    mkdir samebgzf
+    "$BGZIP" -l 0 -c r1.fq > r1.crc.bgz
+    "$BGZIP" -l 0 -c r2.fq > r2.crc.bgz
+    cp r1.crc.bgz samebgzf/r1.crc.bgz
+    "$BGZIP" -l 0 -c samesize/r2.fq > samebgzf/r2.crc.bgz
+    if [[ $(bytes samebgzf/r2.crc.bgz) -ne $(bytes r2.crc.bgz) ]] || cmp -s samebgzf/r2.crc.bgz r2.crc.bgz; then
+        fail "bgzfcrc: the altered BGZF read 2 is not the same size with other content"
+    fi
+    gzip -cd samebgzf/r2.crc.bgz > samebgzf/decoded.fq
+    cmp -s samebgzf/decoded.fq samesize/r2.fq || fail "bgzfcrc: the altered BGZF does not decode to the changed reads"
+    leg bgzfcrc pe "2" any -- -K "$KPE" -o @OUT@ ref.fa r1.crc.bgz r2.crc.bgz
+    input_check bgzfcrc.np2 2 bgzf bgzf
+    printf 'existing output must survive a BGZF checksum failure\n' > away.bgzfcrc.sam
+    cp away.bgzfcrc.sam away.bgzfcrc.before
+    rc=0
+    elsewhere away.bgzfcrc 1 "$PWD/samebgzf" -- -t 2 -K "$KPE" -o "$PWD/away.bgzfcrc.sam" "$PWD/ref.fa" r1.crc.bgz r2.crc.bgz || rc=$?
+    [[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 && $rc -ne 143 ]] || fail "away.bgzfcrc: exit status $rc, expected a checksum failure" away.bgzfcrc.err
+    grep -aqE '^\[rank 1\] ERROR: read_source: the bytes of BGZF segment [0-9]+ \([0-9]+ bytes, [0-9]+ bytes into the block at offset [0-9]+\) are not the ones it was made from \(CRC-32 [0-9a-f]{8}, expected [0-9a-f]{8}\): the file differs from the one the batch was found in$' away.bgzfcrc.err \
+        || fail "away.bgzfcrc: no BGZF batch checksum mismatch from rank 1" away.bgzfcrc.err
+    cmp -s away.bgzfcrc.before away.bgzfcrc.sam || fail "away.bgzfcrc: the failed run changed the output file"
+    if ls ./*.mpi-tmp.* > /dev/null 2>&1; then fail "away.bgzfcrc: a temporary output file was left"; fi
+    elsewhere away.bgzfcrcfed 1 "$PWD/samebgzf" BWA_MEM3_MPI_INPUT=fed -- -t 2 -K "$KPE" -o "$PWD/away.bgzfcrcfed.sam" "$PWD/ref.fa" r1.crc.bgz r2.crc.bgz \
+        || fail "away.bgzfcrcfed: exit status $?" away.bgzfcrcfed.err
+    same_as pe.ord.nopg away.bgzfcrcfed.sam "away.bgzfcrcfed: fed BGZF differs from one process" away.bgzfcrcfed.err
+    input_check away.bgzfcrcfed 2 BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_INPUT=fed
+    echo "PASS: same-size BGZF with valid block CRCs but different reads fails the batch checksum before replacing output; fed mode matches"
+
+    # BGZF blocks followed by a plain gzip member (cat of a bgzip and a gzip
+    # file). The reader reads block by block up to that member and hands the
+    # rest of the stream to its gzip decoder; the block walk stops at the same
+    # member. Every rank reads directly up to it (reading on past it when a
+    # batch starts before it), rank 0 feeds the batches that start from there
+    # on, and the output is the single process's. The batch that holds the
+    # join is read directly across it, so rank 0 sends less than the text past
+    # the join. Rank 0 warns that it feeds the rest once for each input, at any
+    # verbosity (here the default and -v 1), and says where the block map ends
+    # and why only at -v 4.
+    lines=$(wc -l < r1.fq)
+    half=$((lines / 2 - (lines / 2) % 4)) # whole records
+    tail_text=0
+    for r in r1 r2; do
+        head -n "$half" "$r.fq" | "$BGZIP" -c > "$r.part.gz"
+        tail -n +$((half + 1)) "$r.fq" | gzip -c >> "$r.part.gz"
+        tail_text=$((tail_text + $(tail -n +$((half + 1)) "$r.fq" | wc -c)))
+    done
+    "$BWA_MEM3" mem -t 2 -K "$KPE" ref.fa r1.part.gz r2.part.gz > part.ord.sam 2> part.ord.err \
+        || fail "part: the single process cannot read BGZF blocks followed by a gzip member" part.ord.err
+    strip_pg part.ord.sam > part.ord.nopg
+    cmp -s part.ord.nopg pe.ord.nopg || fail "part: the single process reads the part-BGZF files as other reads"
+    leg part part "2 3" any -- -K "$KPE" -o @OUT@ ref.fa r1.part.gz r2.part.gz
+    # part_warned <tag>: one warning for each input that rank 0 feeds the rest.
+    part_warned() {
+        local i warned
+        for i in 1 2; do
+            warned=$(grep -acE "^\[W::mpi\] input $i \(r$i\.part\.gz\): the ranks read only its first [0-9]+ bytes of text themselves, up to where its BGZF blocks end; rank 0 decompresses and sends the rest" "$1.err" || true)
+            [[ $warned -eq 1 ]] || fail "$1: $warned warnings that rank 0 feeds the rest of input $i, not 1" "$1.err"
+        done
+    }
+    for np in 2 3; do
+        # Both inputs read directly as BGZF (input_check would also require
+        # that no text was sent, which is not so here: see below).
+        for i in 1 2; do
+            grep -aqxF "[M::mpi] input $i (r$i.part.gz): read directly by every rank (BGZF)" "part.np$np.err" \
+                || fail "part.np$np: input $i is not read directly as BGZF" "part.np$np.err"
+        done
+        part_warned "part.np$np"
+        if grep -aq 'block map ends' "part.np$np.err"; then
+            fail "part.np$np: rank 0 said where a block map ends below -v 4" "part.np$np.err"
+        fi
+        sent=$(awk '/^\[M::mpi\] rank 0 sent [0-9]+ bytes of input text/ { print $5 }' "part.np$np.err")
+        [[ $sent -gt 0 && $sent -lt $tail_text ]] \
+            || fail "part.np$np: rank 0 sent $sent bytes of input text, not some but less than the $tail_text past the join" "part.np$np.err"
+    done
+    for v in 1 4; do
+        mpi 2 "part.v$v" -- -v "$v" -t 2 -K "$KPE" -o "part.v$v.sam" ref.fa r1.part.gz r2.part.gz \
+            || fail "part.v$v: exit status $?" "part.v$v.err"
+        same_as part.ord.nopg "part.v$v.sam" "part.v$v: 2 ranks at -v $v differ from one process" "part.v$v.err"
+        part_warned "part.v$v"
+    done
+    for i in 1 2; do
+        grep -aqE "^\[M::mpi\] input $i \(r$i\.part\.gz\): its BGZF block map ends at byte [0-9]+ of the file \(a gzip member that is not a BGZF block\), [0-9]+ bytes into its text; rank 0 feeds the batches that start from there on, and the reader reads on through its gzip decoder" part.v4.err \
+            || fail "part.v4: rank 0 did not say where the BGZF blocks of input $i end" part.v4.err
+    done
+    if grep -aq 'block map ends' part.v1.err; then fail "part.v1: rank 0 said where a block map ends at -v 1" part.v1.err; fi
+    echo "PASS: part: BGZF blocks followed by gzip are read directly up to there, across it within a batch, and fed after, with one warning per input at any verbosity"
+
+    # Two bgzip outputs joined, with a reserved header flag set on the first
+    # block of the second. That member is not a BGZF block, and the gzip
+    # decoder the reader hands it to rejects the flag, so the single process
+    # stops with the reader's error; the run must stop with the same error
+    # and leave no output.
+    for r in r1 r2; do
+        head -n "$half" "$r.fq" | "$BGZIP" -c > "$r.flag.bgz"
+        tail -n +$((half + 1)) "$r.fq" | "$BGZIP" -c > "$r.flag.tail"
+        flg=$(od -An -t x1 -j 3 -N 1 "$r.flag.tail" | tr -d ' ')
+        [[ $flg == 04 ]] || fail "flag: bgzip's first header has FLG $flg, not 04"
+        printf '\044' | dd of="$r.flag.tail" bs=1 seek=3 conv=notrunc 2> /dev/null
+        cat "$r.flag.tail" >> "$r.flag.bgz"
+    done
+    rc=0
+    "$BWA_MEM3" mem -t 2 -K "$KPE" ref.fa r1.flag.bgz r2.flag.bgz > flag.ord.sam 2> flag.ord.err || rc=$?
+    [[ $rc -ne 0 ]] || fail "flag: the single process read a gzip member with a reserved header flag" flag.ord.err
+    want=$(grep -a '^\[bseq_read_fast\]' flag.ord.err | head -n 1)
+    [[ -n $want ]] || fail "flag: the single process failed without the reader's error" flag.ord.err
+    rc=0
+    mpi 3 flag.np3 -- -t 2 -K "$KPE" -o flag.np3.sam ref.fa r1.flag.bgz r2.flag.bgz || rc=$?
+    [[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 ]] || fail "flag: exit status $rc, but the single process failed" flag.np3.err
+    grep -aqxF "$want" flag.np3.err || fail "flag: 3 ranks did not stop with the reader's error '$want'" flag.np3.err
+    [[ ! -e flag.np3.sam ]] || fail "flag: an output file was left"
+    echo "PASS: flag: a member the gzip decoder rejects after BGZF blocks stops 3 ranks with the reader's error, as it stops one process"
+elif [[ ${MPI_IDENTITY_REQUIRE_TOOLS:-0} == 1 ]]; then
+    fail "bgzf: no '$BGZIP' to write BGZF input (set BGZIP)"
+else
+    echo "SKIP: bgzf: no '$BGZIP' to write BGZF input (set BGZIP; MPI_IDENTITY_REQUIRE_TOOLS=1 makes this a FAIL)"
+fi
+
 # Standard input reaches rank 0 only through the launcher, which not every
 # launcher build forwards (Open MPI 5 on macOS delivers no end of input).
 if printf 'x\n' | with_timeout 20 "$MPIRUN" ${MPIRUN_ARGS[@]+"${MPIRUN_ARGS[@]}"} -np 1 wc -c 2> stdin.probe.err \

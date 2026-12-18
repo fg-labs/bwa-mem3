@@ -1267,6 +1267,18 @@ jobs:
         run: |
           make read_source_test
           ./read_source_test
+      - name: BGZF block map enters a BGZF file where the stream says
+        # bgzf_block_walk_test: on generated BGZF files (blocks of 1 byte to
+        # 64 KiB, empty blocks, the EOF marker, extra subfields before and
+        # after BC, a plain gzip member appended), the block the walk gives
+        # for an offset, entered through a read_source BGZF segment, reads the
+        # whole stream's bytes from that offset; the walk stops at the gzip
+        # member and at malformed or cut-short blocks; plus read_source's BGZF
+        # errors. Reader TUs plus bgzf_block_walk.c and read_source.c only (no
+        # libbwa link), built at -O2 like read_source_test.
+        run: |
+          make bgzf_block_walk_test
+          ./bgzf_block_walk_test
       - name: SoA pack matches the scalar fill (x86 8-bit batch wrappers)
         # Header-only standalone doctest binary: for randomized lane groups it
         # builds the AVX2 (and, on an AVX-512BW host, the AVX-512BW) 8-bit SoA
@@ -2989,11 +3001,11 @@ jobs:
 
       - name: Install dependencies (Linux)
         # The matrix rows' package set (its own cache version, so the shared
-        # one is not replaced). The MPI packages are installed by apt in the
-        # next step instead.
+        # one is not replaced), and tabix for bgzip (mpi_identity.sh's BGZF
+        # legs). The MPI packages are installed by apt in the next step instead.
         uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
         with:
-          packages: zlib1g-dev libdeflate-dev bwa autoconf automake samtools libomp-dev ccache
+          packages: zlib1g-dev libdeflate-dev bwa autoconf automake samtools libomp-dev ccache tabix
           # The runner image in the version too: the rows run on different
           # Ubuntu releases, whose .debs must not be restored on each other.
           version: mpi-2-${{ matrix.mpi.slug }}-${{ matrix.mpi.os }}
@@ -4034,7 +4046,7 @@ jobs:
           make -j"$jobs" bns_zero_calloc_test read_arena_overflow_test packed_text_neg_nbases_test \
             packed_text_overflow_nbases_test mem_gen_alt_zero_calloc_test err_fgets_eof_test \
             fast_reader_selftest bseq_read_pe_oob_test bseq_read_comment_copy_test \
-            bseq_read_truncated_gzip_test fr_fastq_diff_test fr_fastq_src_test cohort_border_test read_source_test x86_soa_pack_test \
+            bseq_read_truncated_gzip_test fr_fastq_diff_test fr_fastq_src_test cohort_border_test read_source_test bgzf_block_walk_test x86_soa_pack_test \
             kopen_pipe_status_test cli_arg_safety_test pwrite_all_status_test index_load_timing_test \
             bandedswa_negative_h0_test kt_for_pool_test bam_rec_scratch_test detect_sa_compx_test \
             nst_nt4_decode_test srtgg_grow_multi_test meth_restore_order_test sidecar_oom_test \
