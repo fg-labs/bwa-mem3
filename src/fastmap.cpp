@@ -2922,9 +2922,10 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "Usage: bwa-mem3 mem [options] <idxbase> <in1.fq> [in2.fq]\n");
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  Algorithm options:\n");
-    fprintf(stderr, "    -o STR        Output SAM file name\n");
+    fprintf(stderr, "    -o STR        Output file name [stdout]; -o - is stdout too,\n");
+    fprintf(stderr, "                  -o ./- writes a file named -\n");
     fprintf(stderr, "    --bam[=N]     Emit BAM instead of SAM text. N=0 (default) = uncompressed;\n");
-    fprintf(stderr, "                  1..9 = BGZF deflate levels. Writes to stdout; redirect with `>`.\n");
+    fprintf(stderr, "                  1..9 = BGZF deflate levels. Writes to stdout or the -o file.\n");
     fprintf(stderr, "    --bam-threads INT  BGZF compression threads for --bam output [auto: 0 at\n");
     fprintf(stderr, "                  --bam=0, max(2,-t/8) at 1..3, max(4,-t/4) at 4..9]\n");
     fprintf(stderr, "                  (0 = serial on the writer thread; auto scales with the level and -t)\n");
@@ -3727,9 +3728,11 @@ int main_mem(int argc, char *argv[])
         {
             /* Capture the path; defer opening until after --bam is parsed so
              * BAM mode can hand the path to htslib instead of truncating it
-             * here as a SAM-text FILE*. */
-            is_o = 1;
-            out_path = optarg;
+             * here as a SAM-text FILE*. `-o -` is stdout in every output
+             * format (#1010), so it is recorded as no -o at all; both are set
+             * on every occurrence, so the last -o wins. */
+            is_o = strcmp(optarg, "-") != 0;
+            out_path = is_o ? optarg : NULL;
         }
         else if (c == 'P') opt->flag |= MEM_F_NOPAIRING;
         else if (c == 'a') opt->flag |= MEM_F_ALL;
@@ -5181,11 +5184,11 @@ int main_mem(int argc, char *argv[])
      * FIFO or a tty for writing truncates nothing, so those are left alone.
      * Every positional is compared, including a second read file that -p
      * ignores; names kopen() does not open as local paths ("-", `<cmd`, URLs)
-     * are skipped. The index components and the -H file are not checked. Under
-     * --bam and --meth, `-o -` is stdout (htslib), not a file named "-", so it
-     * is not checked; plain SAM fopen()s "-" as a literal name and is. Like
-     * the check above this runs before the index load and opens nothing. */
-    if (is_o && !((opt->bam_mode || opt->meth_mode) && strcmp(out_path, "-") == 0)) {
+     * are skipped. The index components and the -H file are not checked.
+     * `-o -` is stdout in every output format and leaves is_o unset at parse
+     * time, so it is never checked as a file named "-". Like the check above
+     * this runs before the index load and opens nothing. */
+    if (is_o) {
         struct stat out_st;
         if (stat(out_path, &out_st) == 0 && S_ISREG(out_st.st_mode)) {
             for (int k = optind; k < argc && k <= optind + 2; ++k) {
@@ -5963,7 +5966,7 @@ int main_mem(int argc, char *argv[])
         aux.bam_writer = bam_writer;
     } else {
         aux.bam_writer = NULL;
-        if (is_o) {
+        if (is_o) {   /* unset for -o -, which is stdout as under --bam and --meth */
             aux.fp = fopen(out_path, "w");
             if (aux.fp == NULL) {
                 fprintf(stderr, "Error: can't open %s output file\n", out_path);

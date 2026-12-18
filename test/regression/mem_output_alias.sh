@@ -24,10 +24,11 @@
 #      -o /dev/null with /dev/null as the reads still runs (a character device
 #      is not truncated, so it is not refused); reads from stdin ("-") are not
 #      compared.
-#   9. `-o -`: under --bam and --meth it names stdout, so a regular file named
-#      `-` that is also the reads (`./-`) is not refused (--bam writes BAM to
-#      stdout and leaves it unchanged; --meth reaches its missing-index error). For SAM
-#      output fopen() opens `-` as a literal file name, so it is refused there.
+#   9. `-o -` names stdout in every output format, so a regular file named `-`
+#      that is also the reads (`./-`) is not refused: --bam writes BAM to
+#      stdout, --meth reaches its missing-index error, and SAM output writes
+#      the records to stdout (#1010), each leaving `./-` unchanged. `-o ./-`
+#      names that file, so SAM output refuses it.
 #
 # Inputs:
 #   BWA_MEM3 — path to bwa-mem3 binary
@@ -221,11 +222,30 @@ else
     fails=$((fails + 1))
 fi
 rc=0
+(cd "$dash" && "$BWA_MEM3" mem "$ref" ./-) > "$work/stdout_plain" 2> "$work/stderr" || rc=$?
+if [[ $rc -ne 0 ]]; then
+    echo "FAIL: SAM run without -o on reads ./- exited $rc; stderr:" >&2
+    cat "$work/stderr" >&2
+    fails=$((fails + 1))
+fi
+rc=0
 (cd "$dash" && "$BWA_MEM3" mem -o - "$ref" ./-) > "$work/stdout" 2> "$work/stderr" || rc=$?
-if [[ $rc -eq 1 ]] && grep -q "is the same file as the input" "$work/stderr" && cmp -s "$orig" "$dash/-"; then
-    echo "PASS: SAM -o - is the literal file ./-, refused"
+# Same records as the run without -o (@PG records the argv, so it is left out).
+if [[ $rc -eq 0 ]] && grep -q '^[^@]' "$work/stdout" \
+    && cmp -s <(grep -v '^@PG' "$work/stdout_plain") <(grep -v '^@PG' "$work/stdout") \
+    && ! grep -q "is the same file as the" "$work/stderr" && cmp -s "$orig" "$dash/-"; then
+    echo "PASS: SAM -o - writes the records to stdout, ./- unchanged"
 else
-    echo "FAIL: SAM -o - with reads ./-: exit $rc, or ./- modified; stderr:" >&2
+    echo "FAIL: SAM -o - with reads ./-: exit $rc, records missing or not those of the run without -o, alias error reported, or ./- modified; stderr:" >&2
+    cat "$work/stderr" >&2
+    fails=$((fails + 1))
+fi
+rc=0
+(cd "$dash" && "$BWA_MEM3" mem -o ./- "$ref" ./-) > "$work/stdout" 2> "$work/stderr" || rc=$?
+if [[ $rc -eq 1 ]] && grep -q "is the same file as the input" "$work/stderr" && cmp -s "$orig" "$dash/-"; then
+    echo "PASS: SAM -o ./- names the reads file, refused"
+else
+    echo "FAIL: SAM -o ./- with reads ./-: exit $rc, or ./- modified; stderr:" >&2
     cat "$work/stderr" >&2
     fails=$((fails + 1))
 fi

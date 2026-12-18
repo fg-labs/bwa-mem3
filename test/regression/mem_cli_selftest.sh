@@ -22,7 +22,10 @@
 #   mem_cli_init       MEM_CLI_TIERS that is whitespace only, names an
 #                      unknown tier or names a tier twice ends the script
 #                      with FAIL; an empty one counts as unset; a host below
-#                      the floor reports SKIP and exits 0.
+#                      the floor reports SKIP and exits 0; a TMPDIR where the
+#                      work directory cannot be made ends the script with
+#                      FAIL even without set -e, leaving the current
+#                      directory in place.
 #   mem_cli_verdict    zero checks is a failure, a failed check is a failure,
 #                      and so is a mem_cli_seq slice that failed inside a
 #                      command substitution, where its status is lost.
@@ -55,6 +58,8 @@ set -euo pipefail
 
 framework="$(cd "$(dirname "${BASH_SOURCE[0]}")/../framework" && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/mem_cli_selftest.XXXXXX")"
+# Absolute, as one mem_cli_init check runs from a subdirectory of it.
+work="$(CDPATH='' cd -- "$work" && pwd)"
 trap 'rm -rf "$work"' EXIT
 
 fails=0
@@ -186,6 +191,15 @@ out="$(run_script floor BWA_MEM3="$sse41" -- 'mem_cli_init floor; echo REACHED')
 check "mem_cli_init: a host below the floor is a SKIP, exit 0" 0 "${out%%|*}"
 check "mem_cli_init: the below-floor SKIP says so" yes \
     "$(grep -q '^SKIP: floor: host tier .sse41. is below the avx2 floor' "$work/floor.out" && echo yes || echo no)"
+# Without set -e a failed mktemp must still end the script, and must not leave
+# the current directory as the work directory for the cleanup trap to remove.
+mkdir "$work/notmp_cwd"
+touch "$work/notmp_cwd/keep"
+out="$(cd "$work/notmp_cwd" && run_script notmp BWA_MEM3="$neon" TMPDIR="$work/missing" -- 'set +e; mem_cli_init notmp; echo REACHED')"
+check "mem_cli_init: a TMPDIR it cannot use fails, even without set -e" \
+    "1|FAIL: notmp: cannot make a work directory under $work/missing" "$out"
+check "mem_cli_init: a failed work directory leaves the current directory" yes \
+    "$([[ -e $work/notmp_cwd/keep ]] && echo yes || echo no)"
 # Expanded by the generated script, not here.
 # shellcheck disable=SC2016
 verdict='if mem_cli_verdict; then echo "PASS: $MEM_CLI_VERDICT"; else echo "FAIL: $MEM_CLI_VERDICT"; exit 1; fi'
