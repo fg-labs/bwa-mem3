@@ -2226,6 +2226,18 @@ jobs:
           PIXI_MANIFEST="$GITHUB_WORKSPACE/test/holodeck/pixi.toml" \
           bash test/regression/longread_pe_parity.sh
 
+      - name: bwa parity of -x pacbio/pbref/ont2d and -W (--compat=bwa-mem vs bwa 0.7.19, chr22 slice)
+        # The options that set a non-zero min_chain_weight, compared record for
+        # record against bwa 0.7.19 (pinned in the test/holodeck pixi env) on
+        # long reads from an 8 Mb chr22 slice; -W 20 also on short pairs. The
+        # script builds both indexes of the slice itself (fg-labs/bwa-mem3#375).
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          PRESET_PARITY_WORK_DIR=/tmp/preset-bwa-parity \
+          PIXI_MANIFEST="$GITHUB_WORKSPACE/test/holodeck/pixi.toml" \
+          bash test/regression/preset_bwa_parity.sh
+
       - name: SIMD tier parity (avx2 vs avx512bw, chr22)
         # One binary must emit byte-identical SAM whichever usable kernel tier it
         # dispatches. Scope is avx2/avx512bw: there is no batched kswv kernel
