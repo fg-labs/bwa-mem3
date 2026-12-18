@@ -1071,6 +1071,26 @@ arm, lane compaction off and on: the 128-bit kernel on arm64, the build's AVX2 o
 kernel on x86) and `test/regression/mem_extend_cli.sh` (`-B 128` clips a mismatch three bases
 from either end of the read, on both strands).
 
+## `-R` with an empty `ID:` is refused (PR #1003) {#rg-empty-id}
+
+`-R '@RG\tID:\tSM:x'` was accepted: the header carried `@RG ID: SM:x`, no record carried
+`RG:Z`, and the run exited 0, so a tool that needs a read group on every record failed later in
+the pipeline instead of at the command line. bwa 0.7.19 and bwa-mem2 v2.2.1 do the same.
+`bwa_set_rg` (`src/bwa.cpp`) now refuses an ID that ends where it starts (at a TAB, a newline or
+the end of the line) through the same path as a missing `ID:`: it prints
+`[E::bwa_set_rg] empty ID at the read group line -- give -R a non-empty ID, e.g. '@RG\tID:sample1'`
+and `mem` exits 1 before writing anything. This holds under `--compat` too, where both targets run
+the same command line. Only the first `ID:` is checked, the one that becomes `RG:Z`; a later `@RG`
+line in the same value (after a `\n`) is written to the header as given, as before.
+
+Every other `-R` line that was accepted before is still accepted, and its output is
+byte-identical by construction: the change only adds a refusal ahead of the ID copy. Pinned by
+`test/unit/test_mem_io_header.cpp` (a one-character ID accepted; a later `@RG` line with an empty
+`ID:` accepted and written as given; the ID empty before an escaped `\t`, at the end of the line
+and before a newline, each refused with the full message) and
+`test/regression/mem_io_cli.sh` (exit 1, the message, and an empty output, by default and under
+`--compat=bwa-mem` and `--compat=bwa-mem2`).
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1130,6 +1150,7 @@ shipped, because parity with that release is its contract (see
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
+| `-R` with an empty `ID:` refused | [#1003](https://github.com/fg-labs/bwa-mem3/pull/1003) | — | fork-only, also under `--compat` (bwa 0.7.19 and bwa-mem2 v2.2.1 accept it, exit 0 and write no `RG:Z`; every other `-R` line accepted before is unchanged) |
 
 ---
 
