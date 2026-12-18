@@ -7595,8 +7595,8 @@ void mem_reg2xa_append(const mem_opt_t *opt, const bntseq_t *bns, int l_query, c
  * feeds that 0 to bwa_gen_cigar3, which then takes bwa.cpp's no-DP equal-length block and
  * emits a single <len>M with no ksw_global2 fill or traceback. This shortcut is what makes the
  * common ungapped case skip the banded DP; keep it. (bwa_gen_cigar3 also reaches that block, for
- * a non-zero band, when bwa_global_cert_band certifies a zero band, or certifies the diagonal at
- * a band above 0 (diag_ok); see bwa.cpp.)
+ * a non-zero band, when bwa_cert_band certifies a zero band, or certifies the diagonal at
+ * a band above 0 (diag_ok); see bwa.cpp and cigar_cert.cpp.)
  * no_ungapped_shortcut turns the early return off for a region whose `score` was
  * not earned on this window (a --alt-project lifted region; see mem_reg2aln_global). */
 static inline int infer_bw(int l1, int l2, int score, int a, int q, int r, int no_ungapped_shortcut)

@@ -642,22 +642,23 @@ ungapped. On 5M-pair slices (HG00096 WGS and HG00100 WES, hg38) the band cells o
 drop from 22.2G to 10.8G (WGS) and from 9.4G to 2.5G (WES); these counts are deterministic and
 do not depend on the host or SIMD tier ([#575](https://github.com/fg-labs/bwa-mem3/pull/575)).
 
-When the certified band is above 0 at equal lengths, the ungapped CIGAR is still emitted with no
-DP if the diagonal is certified as the traceback itself (`bwa_global_cert_band_m` in
-`src/bwa.cpp`). A path that leaves the diagonal does so in excursions, each holding at least one
-inserted and one deleted run, so it cannot beat the ungapped score when that score falls short of
-`amax*len - (o_ins + o_del)` by at most `amax + e_ins + e_del` (the tie the band bound alone
-leaves at a band of 1). Otherwise, when the certified band is at most 16 diagonals
-(`BWA_EXC_MAX_V`), a scan bounds every excursion within it (`bwa_diag_excursions_cannot_gain`):
-an off-diagonal pair gains its matrix cell minus the diagonal cell of its query base, an inserted
-base costs that diagonal cell plus `e_ins + e_del` (an excursion deletes as many bases as it
-inserts), and every gap run opens at `min(o_ins, o_del)` or more. The scan maximises over a
-superset of the real excursions, so when none of them ends above 0 no path scores above the
-ungapped alignment; the DP's best score along the diagonal is then the diagonal's prefix score,
-`ksw_global2` prefers M on a tie, and its result is the one M run that is emitted. Wider bands,
-unequal lengths and the scorings the bound declines keep the DP, as does a pair past the tie case
-whose `min(o_ins, o_del)` or `e_ins + e_del` exceeds 2^20. It applies to the 5-letter and the
-7-letter (`--meth-context cpg`) matrices alike, with `amax` covering the CpG conversion cells. Score, CIGAR, `NM` and `MD` are unchanged for every input; the `-v 4` trace
+When the certified band is above 0 at equal lengths, the ungapped CIGAR is still emitted with no DP
+if the diagonal is certified as the traceback itself (`bwa_cert_band` in `src/cigar_cert.cpp`,
+through its file-local `bwa_global_cert_band_m`). A path that leaves the diagonal does so in
+excursions, each holding at least one inserted and one deleted run, so it cannot beat the ungapped
+score when that score falls short of `amax*len - (o_ins + o_del)` by at most `amax + e_ins + e_del`
+(the tie the band bound alone leaves at a band of 1). Otherwise, when the certified band is at most
+16 diagonals (`BWA_EXC_MAX_V`), a scan bounds every excursion within it
+(`bwa_diag_excursions_cannot_gain`): an off-diagonal pair gains its matrix cell minus the diagonal
+cell of its query base, an inserted base costs that diagonal cell plus `e_ins + e_del` (an
+excursion deletes as many bases as it inserts), and every gap run opens at `min(o_ins, o_del)` or
+more. The scan maximises over a superset of the real excursions, so when none of them ends above 0
+no path scores above the ungapped alignment; the DP's best score along the diagonal is then the
+diagonal's prefix score, `ksw_global2` prefers M on a tie, and its result is the one M run that is
+emitted. Wider bands, unequal lengths and the scorings the bound declines keep the DP, as does a
+pair past the tie case whose `min(o_ins, o_del)` or `e_ins + e_del` exceeds 2^20. It applies to the
+5-letter and the 7-letter (`--meth-context cpg`) matrices alike, with `amax` covering the CpG
+conversion cells. Score, CIGAR, `NM` and `MD` are unchanged for every input; the `-v 4` trace
 prints nothing for such a region. The scan has SIMD forms on AVX2 (which the AVX-512BW tier also
 runs) and NEON that return the scalar scan's answer ([#1037](https://github.com/fg-labs/bwa-mem3/pull/1037)).
 
