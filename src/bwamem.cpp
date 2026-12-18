@@ -7118,7 +7118,9 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
     kputc_u('\t', str);
 
     // print SEQ and QUAL — SIMD via NEON tbl1q_u8 byte LUT.
-    if (p->flag & 0x100) { // for secondary alignments, don't write SEQ and QUAL
+    // Secondary alignments carry no SEQ and QUAL, and an empty read has none:
+    // both are written "*" (as --bam does), never as an empty column.
+    if ((p->flag & 0x100) || s->l_seq == 0) {
         kputsn_u("*\t*", 3, str);
     } else if (!p->is_rev) { // forward strand
         int qb = 0, qe = s->l_seq;

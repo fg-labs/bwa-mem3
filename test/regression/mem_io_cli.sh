@@ -54,6 +54,14 @@
 #           -t 20 --bam=6 reports the default deflate pool, 5 threads.
 #   -V      against a copy of the reference whose ctg1 header carries the
 #           description "first contig<TAB>desc": XR:Z:first contig desc.
+#   empty   a read with no bases is unmapped (FLAG 4, no position) with SEQ
+#           and QUAL "*"; SAM has no empty SEQ. As pairs (-p): an empty read 2
+#           beside a forward and a reverse-strand read 1, an empty read 1
+#           beside a mapped read 2, and both ends empty. The empty ends get SEQ
+#           and QUAL "*", FLAG and the mate fields are those of any unmapped
+#           end (placed at a mapped mate on its strand, else no position), the
+#           same under --compat=bwa-mem and --compat=bwa-mem2, and --bam
+#           decodes to the same SAM text (single-end and pairs).
 #   OUT_BUFFER  BWA_MEM3_OUT_BUFFER=0 (the C library's buffer), =4096 and
 #           =268435456 (the accepted range's ends) give the default run's SAM with
 #           no warning, as does -o; a value that is not 0 or a byte count in
@@ -70,7 +78,7 @@
 #   MEM_IO_CLI_REQUIRE_TOOLS (optional) 1 makes a missing samtools a failed
 #                  check instead of a SKIP
 # No staged inputs: the reference is committed, the reads are sliced from it.
-# Optional tool: samtools (the --bam decode check), reported as SKIP when
+# Optional tool: samtools (the --bam decode checks), reported as SKIP when
 # missing.
 
 # Many arguments are awk programs or awk conditions (mem_cli_count), so `$1`,
@@ -139,6 +147,33 @@ overhang_clean() {
         }
         print ok
     }'
+}
+
+# need_samtools <label>
+#   Succeeds when samtools is on PATH. Otherwise records <label> as a SKIP, or
+#   as a failed check under MEM_IO_CLI_REQUIRE_TOOLS=1, and fails.
+need_samtools() {
+    if command -v samtools > /dev/null 2>&1; then
+        return 0
+    elif [[ ${MEM_IO_CLI_REQUIRE_TOOLS:-0} == 1 ]]; then
+        mem_cli_expect "$1" "samtools installed" \
+            "samtools not found (MEM_IO_CLI_REQUIRE_TOOLS=1)"
+    else
+        mem_cli_skip "$1" "samtools not installed"
+    fi
+    return 1
+}
+
+# bam_same_as_sam <label> <sam> <bam>
+#   <bam> decoded by samtools (header included) equals the SAM text <sam>,
+#   @PG aside. A BAM samtools cannot decode fails the check.
+bam_same_as_sam() {
+    if ! samtools view -h "$3" > "$3.sam" 2> "$3.decode.err"; then
+        echo "note: samtools could not decode $3:" >&2
+        sed -n 1,5p "$3.decode.err" >&2
+        : > "$3.sam" # mem_cli_same_file fails on an empty file
+    fi
+    mem_cli_same_file "$1" "$2" "$3.sam"
 }
 
 tab="$(printf '\t')"
@@ -383,18 +418,10 @@ mem_cli_expect "the -H file's non-header line is nowhere in the output" 0 \
     "$rh_line_count"
 
 # --- --bam -----------------------------------------------------------------------
-if command -v samtools > /dev/null 2>&1; then
+if need_samtools "--bam=6 decodes to the SAM text"; then
     mem_cli_mem "$tier" "$(out rhc)" -C -R '@RG\tID:grp1\tSM:s1' "$ref" "$work/fmt.fq"
     mem_cli_mem "$tier" "$work/out.bam" --bam=6 -C -R '@RG\tID:grp1\tSM:s1' "$ref" "$work/fmt.fq"
-    if ! samtools view -h "$work/out.bam" > "$work/bam.sam" 2> "$work/bam.err"; then
-        : > "$work/bam.sam" # mem_cli_same_file fails on an empty file
-    fi
-    mem_cli_same_file "--bam=6 decodes to the SAM text" "$(out rhc)" "$work/bam.sam"
-elif [[ ${MEM_IO_CLI_REQUIRE_TOOLS:-0} == 1 ]]; then
-    mem_cli_expect "--bam=6 decodes to the SAM text" "samtools installed" \
-        "samtools not found (MEM_IO_CLI_REQUIRE_TOOLS=1)"
-else
-    mem_cli_skip "--bam=6 decodes to the SAM text" "samtools not installed"
+    bam_same_as_sam "--bam=6 decodes to the SAM text" "$(out rhc)" "$work/out.bam"
 fi
 
 # A --bam output that cannot be opened is a failed run naming the path, and -v 4
@@ -415,6 +442,62 @@ mem_cli_expect "-v 4 reports the default --bam=6 pool at -t 20" \
 mem_cli_mem "$tier" "$(out v_opt)" -V "$vref" "$work/fmt.fq"
 mem_cli_expect "-V XR from the ctg1 description, TAB as space" "first contig desc" \
     "$(mem_cli_tag "$(mem_cli_primary "$(out v_opt)" exact)" XR)"
+
+# --- Empty reads -----------------------------------------------------------------
+# fields <sam>: each record's QNAME..TLEN, then SEQ and QUAL as "*" or their
+# length, one record per "|".
+fields() {
+    mem_cli_records "$1" | awk -F '\t' '{
+        for (i = 1; i <= 9; i++) printf "%s ", $i
+        printf "%s %s|", ($10 == "*" ? "*" : length($10)), ($11 == "*" ? "*" : length($11))
+    }'
+}
+mem_cli_fq empty "" > "$work/empty.fq"
+mem_cli_mem "$tier" "$(out empty)" "$ref" "$work/empty.fq"
+mem_cli_expect "an empty read is unmapped, no position, SEQ and QUAL *" \
+    "empty 4 * 0 0 * * 0 0 * *|" "$(fields "$(out empty)")"
+# Pairs. An unmapped end is placed at a mapped mate (RNAME, POS, RNEXT =) and
+# takes the mate's strand: FLAG 0x10 on it, 0x20 on the mate.
+#   ee  read 1 the exact hit at ctg1:1001 (73 = 1+8+64), read 2 empty
+#       (133 = 1+4+128).
+#   rr  read 1 the reverse complement of the same slice (121 = 1+8+16+32+64),
+#       read 2 empty and reverse (181 = 1+4+16+32+128): an empty end on the
+#       reverse strand, so mem_aln2sam must test for no bases before its
+#       reverse-strand SEQ branch.
+#   fe  read 1 empty (69 = 1+4+64), read 2 the exact hit (137 = 1+8+128).
+#   ff  neither end has bases (77 and 141, no position).
+# Only SEQ and QUAL of the empty ends are "*"; FLAG and the mate fields are
+# those of any unmapped end. Both --compat targets write the same.
+{
+    mem_cli_fq ee/1 "$s_exact" "$q_exact"
+    mem_cli_fq ee/2 ""
+    mem_cli_fq rr/1 "$(dna_revcomp "$s_exact")" "$q_exact"
+    mem_cli_fq rr/2 ""
+    mem_cli_fq fe/1 ""
+    mem_cli_fq fe/2 "$s_exact" "$q_exact"
+    mem_cli_fq ff/1 ""
+    mem_cli_fq ff/2 ""
+} > "$work/empty_pairs.fq"
+empty_pairs_fields="ee 73 ctg1 1001 60 100M = 1001 0 100 100|ee 133 ctg1 1001 0 * = 1001 0 * *|"
+empty_pairs_fields+="rr 121 ctg1 1001 60 100M = 1001 0 100 100|rr 181 ctg1 1001 0 * = 1001 0 * *|"
+empty_pairs_fields+="fe 69 ctg1 1001 0 * = 1001 0 * *|fe 137 ctg1 1001 60 100M = 1001 0 100 100|"
+empty_pairs_fields+="ff 77 * 0 0 * * 0 0 * *|ff 141 * 0 0 * * 0 0 * *|"
+mem_cli_mem "$tier" "$(out empty_pairs)" -p -I 300,30 "$ref" "$work/empty_pairs.fq"
+mem_cli_expect "pairs with empty ends: mate fields kept, SEQ and QUAL * on the empty ends" \
+    "$empty_pairs_fields" "$(fields "$(out empty_pairs)")"
+for compat in bwa-mem bwa-mem2; do
+    mem_cli_mem "$tier" "$(out "empty_pairs_$compat")" --compat="$compat" -p -I 300,30 \
+        "$ref" "$work/empty_pairs.fq"
+    mem_cli_expect "pairs with empty ends under --compat=$compat: SEQ and QUAL * on the empty ends" \
+        "$empty_pairs_fields" "$(fields "$(out "empty_pairs_$compat")")"
+done
+if need_samtools "empty reads in --bam"; then
+    mem_cli_mem "$tier" "$work/empty.bam" --bam "$ref" "$work/empty.fq"
+    bam_same_as_sam "an empty read: --bam decodes to the SAM text" "$(out empty)" "$work/empty.bam"
+    mem_cli_mem "$tier" "$work/empty_pairs.bam" --bam -p -I 300,30 "$ref" "$work/empty_pairs.fq"
+    bam_same_as_sam "pairs with empty ends: --bam decodes to the SAM text" \
+        "$(out empty_pairs)" "$work/empty_pairs.bam"
+fi
 
 # --- BWA_MEM3_OUT_BUFFER -------------------------------------------------------------
 # The SAM output buffer size changes only how the bytes are cut into writes.
