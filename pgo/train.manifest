@@ -1,0 +1,74 @@
+# Training set for the committed PGO profiles (pgo/<arch>.profdata).
+# Run with scripts/pgo-train.sh, which runs every line once per x86 kernel tier
+# (avx512bw, avx2) or once on aarch64, and writes pgo/<arch>.meta.
+#
+# A "broad mix" of the workloads bwa-mem3 ships for, plus the paths that would
+# otherwise be compiled as cold code (index and its 64-bit suffix-array path,
+# tsa16, --bam, single-end, --fast, --compact-occ, --low-memory). Each category
+# has a separate held-out slice that the profile is benchmarked on and never
+# trained on (the 5M-pair WGS slice, EM-seq 5M pairs, a second exome slice, a
+# second panel slice); the WGS training reads share no read name with the 5M
+# slice.
+#
+# Data comes from the environment (paths to local copies):
+#   REF            GRCh38 with ALT contigs and decoys (bwa-mem3 index, .alt, and the
+#                  .tsa16 of `bwa-mem3 tsa16` for the --low-memory run)
+#   REF_METH       the same FASTA, with its `index --meth` files
+#   CHR21          GRCh38 chr21 FASTA with its bwa-mem3 index
+#   CHR21_METH     GRCh38 chr21 FASTA with its `index --meth` files
+#   WGS1, WGS2     1M read pairs, 2x150 WGS (1000 Genomes HG00096), disjoint from the held-out slice
+#   C21R1, C21R2   chr21-mapping real read pairs
+#   C21S1, C21S2   simulated chr21 read pairs
+#   M21_1, M21_2   2M simulated directional bisulfite pairs on chr21
+#   WGBS1, WGBS2   100k pairs, 2x125 ENCODE GM12878 WGBS
+#   WES1, WES2     100k exome pairs (1000 Genomes HG00100), disjoint from the held-out slice
+#   PANEL1, PANEL2 100k target-capture panel pairs, disjoint from the held-out slice
+#   WGST1, WGST2   200k pairs, 2x150 WGS (HG00096), disjoint from WGS1/WGS2 and the held-out slice
+#   BIGFA          GRCh38 chr1-chr6 FASTA (~1.2 Gbp, no index needed)
+#   THREADS        threads for the hg38 runs (default 16 below)
+
+# Whole genome, paired and single-end, default and bwa-mem2-compatible output.
+mem -t ${THREADS:-16} -K 100000000 ${REF} ${WGS1} ${WGS2}
+mem --compat=bwa-mem2 -t ${THREADS:-16} -K 100000000 ${REF} ${WGS1} ${WGS2}
+mem -t ${THREADS:-16} -K 100000000 ${REF} ${WGS1}
+mem --compat=bwa-mem2 -t ${THREADS:-16} -K 100000000 ${REF} ${WGS1}
+
+# chr21: real and simulated pairs.
+mem --compat=bwa-mem2 -t 8 ${CHR21} ${C21R1} ${C21R2}
+mem -t 8 ${CHR21} ${C21S1} ${C21S2}
+
+# Exome and target-capture panel.
+mem -t ${THREADS:-16} ${REF} ${WES1} ${WES2}
+mem -t ${THREADS:-16} ${REF} ${PANEL1} ${PANEL2}
+
+# Methylation: simulated chr21 and real WGBS on GRCh38.
+mem --meth -t ${THREADS:-16} ${CHR21_METH} ${M21_1} ${M21_2}
+mem --meth -t ${THREADS:-16} ${REF_METH} ${WGBS1} ${WGBS2}
+
+# BAM output at three compression levels.
+mem --bam -t 8 ${CHR21} ${C21R1} ${C21R2}
+mem --bam=1 -t 8 ${CHR21} ${C21R1} ${C21R2}
+mem --bam=6 -t 8 ${CHR21} ${C21R1} ${C21R2}
+
+# Index construction (chr21), and its --low-memory .tsa16. Every line runs
+# once per x86 tier in the same PGO_WORK, and `index` refuses to replace an
+# existing index, so each build starts from a fresh copy and its outputs are
+# removed after it.
+!rm -f "${PGO_WORK}"/index-chr21.fa* && cp "${CHR21}" "${PGO_WORK}/index-chr21.fa"
+index ${PGO_WORK}/index-chr21.fa
+tsa16 ${PGO_WORK}/index-chr21.fa
+!rm -f "${PGO_WORK}"/index-chr21.fa*
+
+# --fast, --compact-occ and --low-memory. --compact-occ and --low-memory are
+# weighted 16x (`@16`): their occurrence lookups and suffix-array walks are a
+# different layout from the default's, and at weight 1 their counts are too
+# small for the merged profile to lay those paths out as hot.
+mem --fast -t ${THREADS:-16} ${REF} ${WGST1} ${WGST2}
+@16 mem --compact-occ -t ${THREADS:-16} ${REF} ${WGST1} ${WGST2}
+@16 mem --low-memory -t ${THREADS:-16} ${REF} ${WGST1} ${WGST2}
+
+# Index construction at a size that takes the 64-bit suffix-array path
+# (GRCh38 is on this path, chr21 is not).
+!rm -f "${PGO_WORK}"/index-big.fa* && cp "${BIGFA}" "${PGO_WORK}/index-big.fa"
+index ${PGO_WORK}/index-big.fa
+!rm -f "${PGO_WORK}"/index-big.fa*

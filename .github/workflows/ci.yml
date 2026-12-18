@@ -812,6 +812,74 @@ jobs:
           fi
           echo "bwa-mem3 link line carries LTO mode '$expected'"
 
+      - name: Verify PGO mode
+        # The same check for the committed PGO profile: the Linux clang rows
+        # must resolve PGO=auto to on (a missing or unreadable profile only
+        # drops the build to `PGO: off` with a NOTE), the gcc and macOS rows to
+        # off. The mode alone does not prove the build used it, so the step
+        # dry-runs this row's build with src/main.o newer than the binary and
+        # checks that main.o's compile line, and the bwa-mem3 link line, carry
+        # -fprofile-use on that mode's profile (or no -fprofile-use when off).
+        # It exports the expected mode (EXPECTED_PGO) and, when on, the
+        # profile's id (EXPECTED_PGO_ID) for the version banner step below.
+        env:
+          MATRIX_CXX: ${{ matrix.cxx }}
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ] && [ "$MATRIX_CXX" != g++ ]; then
+            expected=on
+          else
+            expected=off
+          fi
+          echo "EXPECTED_PGO=$expected" >> "$GITHUB_ENV"
+          got=$(make -s print-BWA_PGO_MODE CXX="$CXX" | tail -n 1)
+          echo "PGO mode: $got (expected $expected)"
+          if [ "$got" != "$expected" ]; then
+            echo "::error::PGO mode is '$got', expected '$expected' for this row"
+            exit 1
+          fi
+          profile=$(make -s print-BWA_PGO_PROFILE CXX="$CXX" | tail -n 1)
+          if [ "$expected" = on ]; then
+            id=$(make -s print-BWA_PGO_ID CXX="$CXX" | tail -n 1)
+            if [ -z "$id" ]; then
+              echo "::error::PGO mode is on but make print-BWA_PGO_ID printed no profile id"
+              exit 1
+            fi
+            echo "EXPECTED_PGO_ID=$id" >> "$GITHUB_ENV"
+          fi
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            build_arg="BASELINE_ARCH=$MATRIX_BASELINE_ARCH"
+          else
+            build_arg="arch=$MATRIX_ARCH_FLAG"
+          fi
+          stamp="$RUNNER_TEMP/main.o.pgo-stamp"
+          dry="$RUNNER_TEMP/pgo-dry-run.txt"
+          touch -r src/main.o "$stamp"
+          trap 'touch -r "$stamp" src/main.o' EXIT
+          touch src/main.o
+          make -n "$build_arg" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC" > "$dry" 2>&1
+          lines=$(grep -E -- ' -o (src/main\.o|bwa-mem3[^ ]*)$' "$dry" || true)
+          n=$(printf '%s' "$lines" | grep -c . || true)
+          if [ "$n" -ne 2 ]; then
+            echo "::error::expected the src/main.o compile line and one bwa-mem3 link line in the dry run, found $n lines"
+            exit 1
+          fi
+          if [ "$expected" = off ]; then
+            if printf '%s\n' "$lines" | grep -q -- -fprofile-use; then
+              echo "::error::PGO mode is off but the build passes -fprofile-use"
+              exit 1
+            fi
+          else
+            m=$(printf '%s\n' "$lines" | grep -c -- " -fprofile-use=$profile " || true)
+            if [ "$m" -ne 2 ]; then
+              echo "::error::-fprofile-use=$profile is on $m of the src/main.o compile and bwa-mem3 link lines, expected both"
+              exit 1
+            fi
+          fi
+          echo "src/main.o and the bwa-mem3 link carry PGO mode '$expected'"
+
       # `./bwa-mem3 version` above only proves the binary runs. The regression
       # script asserts what the banner actually says -- the SIMD floor and
       # runtime tier lines, and that BWAMEM3_FORCE_TIER downgrades the runtime
@@ -824,10 +892,17 @@ jobs:
       # it names the tier this row was built for. The script skips the
       # comparison when EXPECTED_FLOOR is empty, so the arch_flag="" rows (ARM,
       # macOS, single-binary) still run the rest of the checks.
+      #
+      # EXPECTED_PGO and EXPECTED_PGO_ID (exported by "Verify PGO mode") do the
+      # same for the PGO line: exactly the committed profile's id (<arch>-<sha>)
+      # on the Linux clang rows, `off` on the gcc and macOS rows, so a build
+      # that lost the profile or its id cannot pass as `off`.
       - name: Version banner regression
         env:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
-        run: BWA_MEM3=./bwa-mem3 EXPECTED_FLOOR="$MATRIX_ARCH_FLAG" bash test/regression/version_banner.sh
+        run: |
+          : "${EXPECTED_PGO:?EXPECTED_PGO is exported by the Verify PGO mode step}"
+          BWA_MEM3=./bwa-mem3 EXPECTED_FLOOR="$MATRIX_ARCH_FLAG" bash test/regression/version_banner.sh
 
       - name: Argument range validation (-E / -I reject non-positive, -O negative)
         # -E 0 (cal_max_gap divide-by-zero, arch-divergent UB), -I mean,0
@@ -1707,6 +1782,26 @@ jobs:
           EXPECT_LTO: full
         run: bash test/regression/make_lto_mode.sh
 
+      - name: Makefile PGO modes and targets
+        # Drives `make -s print-BWA_PGO_MODE` with stub and real compilers,
+        # dry-runs pgo-generate / pgo-use, and runs pgo-merge, pgo-check's log
+        # check and pgo-clean. The real clang-19 must resolve the default to the
+        # committed profile for its arch (EXPECT_PGO): pgo/x86_64.profdata on
+        # the canonical row, pgo/aarch64.profdata on the Linux arm64 row, the
+        # one build where a missing or unreadable aarch64 profile would
+        # otherwise only drop the build to `PGO: off` with a NOTE.
+        if: matrix.canonical == true || matrix.os == 'ubuntu-24.04-arm'
+        env:
+          EXPECT_PGO: "on"
+        run: bash test/regression/make_pgo_mode.sh
+
+      - name: PGO training script and profile provenance
+        # scripts/pgo-train.sh over the committed manifest with stubs (any
+        # host), its llvm-profdata lookup, and each committed pgo/<arch>.meta
+        # against its profile.
+        if: matrix.canonical == true
+        run: bash test/regression/pgo_train.sh
+
       - name: test/Makefile relink-on-library-change check
         # Post-build: checks all standalone/doctest consumers built by
         # make -C test all (via run_unit_tests.sh), including one real relink
@@ -2129,6 +2224,20 @@ jobs:
           fi
           ./rescue_band_kernel_eq 20000 1
           ./rescue_band_kernel_eq 20000 2
+
+      - name: Committed PGO profile is not stale (release PR)
+        # The release workflow's tarball job runs the same check, but only after
+        # release-please has tagged, and a stale profile in the tagged source can
+        # only be fixed by a new release. On the release PR the check runs
+        # before the tag exists, on both committed profiles: the canonical row
+        # checks pgo/x86_64.profdata, the Linux arm64 row pgo/aarch64.profdata.
+        # Last in the job because it rebuilds src/*.o in place (an inner build
+        # with the profile warnings on, logged to pgo-check.log).
+        if: >-
+          github.event_name == 'pull_request'
+          && startsWith(github.head_ref, 'release-please--')
+          && (matrix.canonical == true || matrix.os == 'ubuntu-24.04-arm')
+        run: make pgo-check CXX="$CXX" CC="$CC"
 
       - name: ccache statistics
         if: always()

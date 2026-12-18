@@ -1,7 +1,8 @@
 # version
 
 `bwa-mem3 version` prints the release version, the compiler that built
-the binary, the build's compiled-in SIMD floor, the SIMD tier resolved
+the binary, the PGO profile it was built with (if any), the build's
+compiled-in SIMD floor, the SIMD tier resolved
 at runtime, and (when mimalloc is compiled in) the mimalloc version. It
 is the canonical way to confirm which build is on `PATH`, what toolchain
 produced it, what host class it requires, and what kernel path it will
@@ -37,6 +38,7 @@ warning described further down goes to stderr):
 ```text
 v0.3.0-12-gabcdef1
 Compiler: clang 19.1.7
+PGO: x86_64-0123456789ab
 SIMD floor: avx2 (Haswell 2013+); kernels: sse41 sse42 avx avx2 avx512bw
 SIMD runtime: avx512bw (BWAMEM3_FORCE_TIER unset)
 mimalloc 3.4.5 (active)
@@ -52,6 +54,14 @@ mimalloc 3.4.5 (active)
   faster on x86 built with clang than with g++, so this line is how you
   confirm a production binary came from the recommended toolchain — see
   [Best Practices → Build](../best-practices/build.md).
+- **`PGO:`** — the committed profile-guided-optimization profile the
+  binary was compiled with, as `<arch>-<first 12 hex digits of the
+  profile's sha256>`, `off` for a build without one (a GCC or macOS
+  build, `PGO=off`, or a toolchain that could not read the profile), or
+  `custom` for a binary built with a profile of your own (`make pgo-use`, or
+  your own `-fprofile-use` or sample profile in `CXXFLAGS` or
+  `EXTRA_CXXFLAGS`). See
+  [PGO Build](../performance/pgo.md).
 - **`SIMD floor:`** — the compile-time minimum the binary requires.
   Set by `BASELINE_ARCH` (default `avx2`) and listed alongside the
   per-tier kernel set the binary carries.
@@ -74,7 +84,7 @@ exit-2 message format and rebuild instructions).
 
 > **Tip — `version | grep` is safe in CI**
 >
-> The whole banner — the version, `Compiler:`, `SIMD floor:`,
+> The whole banner — the version, `Compiler:`, `PGO:`, `SIMD floor:`,
 > `SIMD runtime:`, and mimalloc lines — goes to stdout; only the
 > host-below-floor `[W::bwa-mem3]` warning goes to stderr. So
 > `bwa-mem3 version | grep '^SIMD'` (or `grep '^Compiler:'` to assert the

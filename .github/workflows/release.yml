@@ -288,17 +288,20 @@ jobs:
           ls -lh "${TAR}.gz"
 
       - name: Smoke test the tarball
-        # Extract the asset and run the same make invocation bioconda's
-        # build.sh uses (`make -j${CPU_COUNT} CC=${CC} CXX=${CXX}` with
-        # the default `myall` target), building with clang-19 — the compiler
+        # Extract the asset and build it with `make pgo-check`, which runs an
+        # inner `make PGO_WARN=1 myall` (the default target bioconda's build.sh
+        # builds; its output goes to pgo-check.log) and then fails on any stale
+        # profile entry. It builds with clang-19 — the compiler
         # bioconda's recipe forces and the one the performance benchmarks ship —
         # so the smoke test exercises the toolchain users actually get, and
         # satisfies the Makefile's compiler floor. Note this still uses the
         # runner's clang-19 + glibc, not conda-forge's, so a conda-only ABI
         # breakage can still pass here and fail only on bioconda CI. If the
         # smoke step fails the upload step doesn't run; the tag and (asset-less)
-        # GH release still exist and can be repaired via workflow_dispatch once
-        # the underlying issue is fixed.
+        # GH release still exist. A build failure outside the tagged source can be
+        # repaired via workflow_dispatch once fixed, but a stale profile is part
+        # of the tagged source and needs a new release; CI runs the same
+        # pgo-check on the release PR, before the tag, to catch it first.
         #
         # The trailing assertion is the second half of the single-source
         # contract: the binary's reported version must start with
@@ -311,7 +314,13 @@ jobs:
           set -euo pipefail
           tar -xzf Source_code_including_submodules.tar.gz -C /tmp
           cd "/tmp/bwa-mem3-${VERSION}"
-          make -j"$(nproc)" CXX=clang++-19 CC=clang-19
+          # PGO: the tarball's committed x86_64 profile must apply (pgo-check
+          # fails unless PGO=auto resolves on) and must not be stale for this
+          # release's source: pgo-check builds the binary with clang's
+          # profile-mismatch warnings on and fails if any function's profile
+          # was dropped. A failure here means the release missed its profile
+          # refresh (scripts/pgo-train.sh, docs/src/performance/pgo.md).
+          make -j"$(nproc)" pgo-check CXX=clang++-19 CC=clang-19
           # The tarball must build what ships: full LTO with clang-19 + lld-19
           # (the build drops to non-LTO with only a NOTE when lld is missing).
           lto=$(make -s print-BWA_LTO_MODE CXX=clang++-19 CC=clang-19 | tail -n 1)
@@ -341,7 +350,25 @@ jobs:
           # stdout, while mimalloc emits a startup banner ("mimalloc
           # 3.3.x") to stderr. With `2>&1` the banner can flush first
           # and `head -1` then captures the wrong line.
-          got=$(./bwa-mem3 version 2>/dev/null | head -1)
+          # The PGO line must name exactly the profile the build resolved
+          # (<arch>-<sha256 prefix>). Captured first: `| grep -q` under
+          # pipefail could see the binary SIGPIPE'd. The version check below
+          # reads the same capture.
+          banner=$(./bwa-mem3 version 2>/dev/null)
+          pgo_id=$(make -s print-BWA_PGO_ID CXX=clang++-19 CC=clang-19 | tail -n 1)
+          case "$pgo_id" in
+            x86_64-????????????) ;;
+            *)
+              echo "::error::the tarball's PGO id is '$pgo_id', expected x86_64-<12 hex digits>"
+              exit 1
+              ;;
+          esac
+          if ! grep -qx "PGO: $pgo_id" <<< "$banner"; then
+            echo "::error::the tarball's bwa-mem3 does not report 'PGO: $pgo_id'"
+            printf '%s\n' "$banner"
+            exit 1
+          fi
+          got=$(head -n 1 <<< "$banner")
           case "$got" in
             "$VERSION"|"$VERSION"-*)
               echo "bwa-mem3 version OK: $got"

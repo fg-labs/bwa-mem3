@@ -37,7 +37,7 @@ All measurements use 100K paired-end reads, 5% error rate, 30% indels, chr17 ref
 | sse2neon baseline (no native NEON) | 15.4 | — |
 | + native NEON `kswv.cpp` | 14.4 | ~7% faster |
 | + native NEON `bandedSWA.cpp` movemask | 13.8 | ~4% faster |
-| PGO on top of native NEON | ~13.4 | ~3% further |
+| PGO on top of native NEON (historical, see below) | ~13.4 | ~3% further |
 
 The FM-index (`FMI_search.cpp`) is memory-bound with sequential pointer-chasing dependencies and does not benefit from SIMD. `libsais` benefits from OpenMP-parallel suffix-array construction but not from SIMD widening within a single thread.
 
@@ -52,7 +52,7 @@ The FM-index (`FMI_search.cpp`) is memory-bound with sequential pointer-chasing 
 | Accelerate.framework | done | ~0% | Linked; no suitable compute patterns |
 | M1/M2/M3/M4 detection | done | ~0% | P/E-core counts and L2 cache via sysctl |
 | Native NEON `FMI_search.cpp` | N/A | 0% | Memory-bound; SIMD cannot help |
-| Profile-Guided Optimization | done | ~3% | `make pgo-generate` / `make pgo-use` |
+| Profile-Guided Optimization | done | ~3% (historical) | `make pgo-generate` / `make pgo-use`; see below |
 
 ## Building for Apple Silicon
 
@@ -60,18 +60,18 @@ The FM-index (`FMI_search.cpp`) is memory-bound with sequential pointer-chasing 
 # Standard arm64 build
 make arch=arm64
 
-# PGO build (recommended for production on Apple Silicon)
+# A PGO build trained on your own workload
 make pgo-generate PGO_ARCH=arm64
 ./bwa-mem3.pgo-instr mem -t 8 ref.fa R1.fq.gz R2.fq.gz > /dev/null
 make pgo-use PGO_ARCH=arm64
 ```
 
-The resulting `bwa-mem3.pgo` binary delivers the full ~10% improvement over the pure sse2neon baseline.
-
-> **Tip — Recommended production build on Apple Silicon**
->
-> Use PGO for production deployments. The combined ~10% improvement from native NEON
-> kernels plus PGO is consistent and verified on M-series hardware.
+The ~3% PGO figure above is a historical measurement from the NEON port, on an
+older code base; it is not a current claim. macOS builds do not use the
+committed profile (it is trained and measured on Linux); a profile trained on
+macOS with `make pgo-generate` / `make pgo-use` is not measured here. For PGO
+as it stands, including the committed profiles and their measured effect on Linux, see
+[Performance → PGO build](../performance/pgo.md).
 
 ## Files modified in the NEON port
 
