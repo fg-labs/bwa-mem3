@@ -1644,6 +1644,8 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_long_window.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_i16_saturation.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_gap_costs.sh
+	d="$$(mktemp -d)" && { BWA_MEM3="$(CURDIR)/bwa-mem3" VALGRIND_PHIX_FA="$(CURDIR)/test/fixtures/phix.fa" \
+		VALGRIND_WORK_DIR="$$d" ./test/regression/valgrind_rescue_smoke.sh; s=$$?; rm -rf "$$d"; exit $$s; }
 	./test/regression/ndebug_gate_lint_selftest.sh
 	./test/regression/ndebug_gate_lint.sh
 	./test/regression/simd_aligned_load_lint_selftest.sh

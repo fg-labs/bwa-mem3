@@ -1488,6 +1488,33 @@ jobs:
           fi
           echo "PASS: no-mimalloc build correctly omits mimalloc"
 
+      - name: Install valgrind (memcheck smoke)
+        # Plain apt, after a fresh `apt-get update`, not cache-apt-pkgs-action:
+        # valgrind depends on libc6-dbg, which must match the archive's current
+        # libc6 build. The action skips the update when the lists look recent,
+        # so a libc6 point release left it fetching a libc6-dbg the mirror no
+        # longer serves (404). The action still exited 0 and cached an empty
+        # package set under the valgrind key.
+        if: matrix.use_mimalloc == '0'
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends valgrind
+          valgrind --version
+
+      - name: Uninitialized-read smoke under valgrind memcheck (kswv mate rescue)
+        # Issue #438. Memcheck has to replace malloc to track definedness, which
+        # mimalloc's static override defeats, so the smoke runs on the
+        # no-mimalloc row (built with the same clang-19 and avx2 floor as the
+        # canonical row). VALGRIND_SMOKE_REQUIRED turns any SKIP condition (a
+        # missing valgrind included) into a FAIL.
+        if: matrix.use_mimalloc == '0'
+        run: |
+          BWA_MEM3=./bwa-mem3 \
+          VALGRIND_PHIX_FA=test/fixtures/phix.fa \
+          VALGRIND_WORK_DIR=/tmp/valgrind-rescue-smoke \
+          VALGRIND_SMOKE_REQUIRED=1 \
+          bash test/regression/valgrind_rescue_smoke.sh
+
       - name: Stage chr22 fixture (reference, bwa index, simulated reads)
         # Pinned chr22 + .fai, bwa's index, and ~50k simulated PE pairs under
         # /tmp/chr22 and /tmp/chr22-sim; shared with the canonical-regressions
