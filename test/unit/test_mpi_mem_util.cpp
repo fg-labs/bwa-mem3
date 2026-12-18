@@ -306,32 +306,149 @@ TEST_CASE("mpi_mem_util: BWA_MEM3_MPI_* values") {
     CHECK(v == 0);
 }
 
+TEST_CASE("mpi_mem_util: BWA_MEM3_MPI_INPUT names one of its choices") {
+    static const char *const modes[] = {"auto", "fed"};
+    int k = -1;
+    CHECK(mpi_knob_choice(NULL, modes, 2, &k) == 0);
+    CHECK(k == 0);
+    CHECK(mpi_knob_choice("", modes, 2, &k) == 0);
+    CHECK(k == 0);
+    CHECK(mpi_knob_choice("auto", modes, 2, &k) == 0);
+    CHECK(k == 0);
+    CHECK(mpi_knob_choice("fed", modes, 2, &k) == 0);
+    CHECK(k == 1);
+    // Exact names only: case, spaces, prefixes and other words are not choices.
+    for (const char *bad : {"FED", "fed ", " fed", "fe", "feed", "direct", "1"}) {
+        CAPTURE(bad);
+        k = -1;
+        CHECK(mpi_knob_choice(bad, modes, 2, &k) == -1);
+        CHECK(k == 0);
+    }
+}
+
+TEST_CASE("mpi_mem_util: a direct input is a regular file of rank 0's size, read through a blocking descriptor") {
+    bwa_tests::TempDir dir("mpi-direct");
+    const std::string plain = dir.file("r1.fq");
+    {
+        const int w = open(plain.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        REQUIRE(w >= 0);
+        REQUIRE(write(w, "@r\nACGT\n+\nIIII\n", 16) == 16);
+        close(w);
+    }
+    int fd = -1;
+    CHECK(mpi_open_direct(plain.c_str(), 16, &fd) == "");
+    REQUIRE(fd >= 0);
+    const int fl = fcntl(fd, F_GETFL);
+    CHECK(fl >= 0);
+    CHECK((fl & O_NONBLOCK) == 0);   // opened nonblocking, then made blocking
+    close(fd);
+
+    fd = -1;
+    CHECK(mpi_open_direct(plain.c_str(), 17, &fd) == "16 bytes here, 17 on rank 0");
+    if (fd >= 0) close(fd);
+
+    fd = -1;
+    CHECK(mpi_open_direct(dir.file("absent.fq").c_str(), 16, &fd) == strerror(ENOENT));
+    CHECK(fd < 0);
+
+    // A FIFO with no writer: the open returns at once, and it is refused.
+    const std::string fifo = dir.file("fifo.fq");
+    REQUIRE(mkfifo(fifo.c_str(), 0600) == 0);
+    fd = -1;
+    CHECK(mpi_open_direct(fifo.c_str(), 16, &fd) == "not a regular file here");
+    if (fd >= 0) close(fd);
+
+    // A directory is not a regular file either.
+    fd = -1;
+    CHECK(mpi_open_direct(dir.path().c_str(), 16, &fd) == "not a regular file here");
+    if (fd >= 0) close(fd);
+}
+
 TEST_CASE("mpi_mem_util: the output's directory and temporary name") {
     CHECK(mpi_dir_of("out.sam") == ".");
     CHECK(mpi_dir_of("/out.sam") == "/");
     CHECK(mpi_dir_of("a/b/out.sam") == "a/b");
     CHECK(mpi_dir_of("/a/out.sam") == "/a");
+    const mpi_output_cookie_t nonce = {};
+    const std::string suffix = "." + std::string(64, '0');
     std::string t;
-    REQUIRE(mpi_tmp_name("a/out.sam", 123, 255, 4096, &t));
-    CHECK(t == "a/out.sam.mpi-tmp.123");
+    REQUIRE(mpi_tmp_name("a/out.sam", 123, nonce, 255, 4096, &t));
+    CHECK(t == "a/out.sam.mpi-tmp.123" + suffix);
     // A last component a single process accepts, which the suffix pushes past
     // NAME_MAX; and a path past PATH_MAX.
     const std::string longname(250, 'n');
     t = "unchanged";
-    CHECK_FALSE(mpi_tmp_name("dir/" + longname, 12345, 255, 4096, &t));
+    CHECK_FALSE(mpi_tmp_name("dir/" + longname, 12345, nonce, 255, 4096, &t));
     CHECK(t == "unchanged");
-    CHECK(mpi_tmp_name("dir/" + longname, 12345, 0, 4096, &t));   // no NAME_MAX known
-    CHECK_FALSE(mpi_tmp_name(std::string(4090, 'p'), 1, 255, 4096, &t));
-    CHECK(mpi_tmp_name(std::string(200, 'd') + "/" + longname.substr(0, 200), 1, 255, 4096, &t));
-    REQUIRE(mpi_output_tmp_name("dir/out.sam", 12345, 255, 4096, &t));
-    CHECK(t == "dir/out.sam.mpi-tmp.12345");
-    REQUIRE(mpi_output_tmp_name("dir/" + longname, 12345, 255, 4096, &t));
-    CHECK(t == "dir/bwa-mem3.mpi-tmp.12345");
+    CHECK(mpi_tmp_name("dir/" + longname, 12345, nonce, 0, 4096, &t));   // no NAME_MAX known
+    CHECK_FALSE(mpi_tmp_name(std::string(4090, 'p'), 1, nonce, 255, 4096, &t));
+    CHECK(mpi_tmp_name(std::string(200, 'd') + "/" + longname.substr(0, 170), 1, nonce, 255, 4096, &t));
+    REQUIRE(mpi_output_tmp_name("dir/out.sam", 12345, nonce, 255, 4096, &t));
+    CHECK(t == "dir/out.sam.mpi-tmp.12345" + suffix);
+    REQUIRE(mpi_output_tmp_name("dir/" + longname, 12345, nonce, 255, 4096, &t));
+    CHECK(t == "dir/bwa-mem3.mpi-tmp.12345" + suffix);
     t = "unchanged";
-    CHECK_FALSE(mpi_output_tmp_name("dir/x", 12345, 10, 4096, &t));
+    CHECK_FALSE(mpi_output_tmp_name("dir/x", 12345, nonce, 10, 4096, &t));
     CHECK(t == "unchanged");
-    CHECK_FALSE(mpi_output_tmp_name(std::string(4090, 'd') + "/x", 12345, 255, 4096, &t));
+    CHECK_FALSE(mpi_output_tmp_name(std::string(4090, 'd') + "/x", 12345, nonce, 255, 4096, &t));
     CHECK(t == "unchanged");
+    // Pin the full token, not just uniqueness that fewer entropy bits could pass.
+    mpi_output_cookie_t pattern;
+    for (size_t k = 0; k < sizeof(pattern.bytes); ++k) pattern.bytes[k] = (unsigned char)(0x80 + k);
+    for (const std::string &out : {std::string("dir/out.sam"), "dir/" + longname}) {
+        REQUIRE(mpi_output_tmp_name(out, 12345, pattern, 255, 4096, &t));
+        CHECK(t.substr(t.size() - 64) == "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    }
+}
+
+TEST_CASE("mpi_mem_util: different runs with the same output and PID do not reuse temporary names") {
+    for (const std::string &out : {std::string("dir/out.sam"), "dir/" + std::string(250, 'n')}) {
+        INFO(out);
+        mpi_output_cookie_t nonce, next_nonce;
+        REQUIRE(mpi_output_cookie_generate(&nonce) == 0);
+        REQUIRE(mpi_output_cookie_generate(&next_nonce) == 0);
+        CHECK(memcmp(nonce.bytes, next_nonce.bytes, sizeof(nonce.bytes)) != 0);
+        std::string first, next, retained;
+        REQUIRE(mpi_output_tmp_name(out, 12345, nonce, 255, 4096, &first));
+        REQUIRE(mpi_output_tmp_name(out, 12345, next_nonce, 255, 4096, &next));
+        CHECK(first != next);
+        REQUIRE(mpi_output_tmp_name(out, 12345, nonce, 255, 4096, &retained));
+        CHECK(first == retained);   // all ranks retain rank 0's chosen name
+        CHECK(first.substr(first.size() - 64) != next.substr(next.size() - 64));
+    }
+}
+
+TEST_CASE("mpi_mem_util: exclusive creation preserves files and links at both nonce name variants") {
+    bwa_tests::TempDir dir("mpi-nonce-collision");
+    mpi_output_cookie_t nonce;
+    REQUIRE(mpi_output_cookie_generate(&nonce) == 0);
+    const std::string target = dir.file("foreign");
+    const int foreign = open(target.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    REQUIRE(foreign >= 0);
+    REQUIRE(write(foreign, "keep", 4) == 4);
+    for (const std::string &out : {dir.file("out.sam"), dir.file(std::string(250, 'n'))}) {
+        std::string path;
+        REQUIRE(mpi_output_tmp_name(out, 12345, nonce, 255, PATH_MAX, &path));
+        for (bool link : {false, true}) {
+            INFO(path << ": link=" << link);
+            if (link) REQUIRE(symlink(target.c_str(), path.c_str()) == 0);
+            else REQUIRE(linkat(AT_FDCWD, target.c_str(), AT_FDCWD, path.c_str(), 0) == 0);
+            struct stat before, after;
+            REQUIRE(lstat(path.c_str(), &before) == 0);
+            CHECK(open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600) == -1);
+            CHECK(errno == EEXIST);
+            CHECK(mpi_tmp_remove() == 0);   // failed creation never acquired ownership
+            REQUIRE(lstat(path.c_str(), &after) == 0);
+            CHECK(before.st_dev == after.st_dev);
+            CHECK(before.st_ino == after.st_ino);
+            CHECK(before.st_mode == after.st_mode);
+            char bytes[4];
+            REQUIRE(pread(foreign, bytes, sizeof(bytes), 0) == 4);
+            CHECK(std::string(bytes, sizeof(bytes)) == "keep");
+            REQUIRE(unlink(path.c_str()) == 0);
+        }
+    }
+    REQUIRE(close(foreign) == 0);
 }
 
 TEST_CASE("mpi_mem_util: BWA_MEM3_MPI_FSYNC flushes a regular file, skips a pipe or device, and fails an unknown type") {
@@ -458,37 +575,36 @@ TEST_CASE("mpi_mem_util: redirecting standard error reports a failed dup or dup2
     CHECK(WEXITSTATUS(status) == 0);   // bits: see the child's checks
 }
 
-TEST_CASE("mpi_mem_util: the temporary output's removal keeps the name when it fails") {
+TEST_CASE("mpi_mem_util: a failed removal of the temporary output leaves its name to report") {
     bwa_tests::TempDir dir("mpi-tmp-remove");
     const std::string sub = dir.file("d");
     REQUIRE(mkdir(sub.c_str(), 0700) == 0);
     const std::string file = sub + "/out.sam.mpi-tmp.1";
-    char path[PATH_MAX];
-    REQUIRE(file.size() < sizeof(path));
-    memcpy(path, file.c_str(), file.size() + 1);
 
-    char empty[4] = "";
-    CHECK(mpi_tmp_remove(empty) == 0);   // no file was made
+    mpi_tmp_disarm();
+    CHECK(mpi_tmp_remove() == 0);   // nothing armed: no file was made
 
-    const int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    const int fd = open(file.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
     REQUIRE(fd >= 0);
-    close(fd);
     if (geteuid() != 0) {   // root may unlink in a read-only directory
+        REQUIRE(mpi_tmp_arm(file.c_str(), fd) == 0);
         REQUIRE(chmod(sub.c_str(), 0500) == 0);
         errno = ENOSPC;
-        CHECK(mpi_tmp_remove(path) == EACCES);
-        CHECK(errno == ENOSPC);                       // errno is preserved
-        CHECK(std::string(path) == file);             // the name is kept, to report
+        CHECK(mpi_tmp_remove() == EACCES);
+        CHECK(errno == ENOSPC);                                // errno is preserved
+        CHECK(std::string(mpi_tmp_path()) == file);            // the name is left, to report
         CHECK(access(file.c_str(), F_OK) == 0);
+        CHECK(mpi_tmp_remove() == 0);                          // disarmed: reported once
         REQUIRE(chmod(sub.c_str(), 0700) == 0);
     }
-    CHECK(mpi_tmp_remove(path) == 0);
-    CHECK(path[0] == '\0');                           // removed: the name is cleared
+    REQUIRE(mpi_tmp_arm(file.c_str(), fd) == 0);
+    errno = ENOSPC;
+    CHECK(mpi_tmp_remove() == MPI_TMP_REMOVED);
+    CHECK(errno == ENOSPC);
     CHECK(access(file.c_str(), F_OK) != 0);
-
-    memcpy(path, file.c_str(), file.size() + 1);
-    CHECK(mpi_tmp_remove(path) == 0);                 // already gone is not a failure
-    CHECK(path[0] == '\0');
+    REQUIRE(mpi_tmp_arm(file.c_str(), fd) == 0);
+    CHECK(mpi_tmp_remove() == 0);                     // already gone is not a failure
+    close(fd);
     REQUIRE(rmdir(sub.c_str()) == 0);
 }
 
@@ -864,6 +980,187 @@ TEST_CASE("mpi_mem_util: a take copies its batch only, and appends reuse the roo
     free(out);
     CHECK(s.len == 0);
     mpi_spool_free(&s);
+}
+
+TEST_CASE("mpi_mem_util: temporary cleanup rejects a different file already present at its identity check") {
+    bwa_tests::TempDir dir("mpi-peer-rm");
+    const std::string path = dir.file("out.mpi-tmp.1");
+    auto exists = [&] { struct stat st; return stat(path.c_str(), &st) == 0; };
+
+    // Nothing to do: no path, or no descriptor (a peer that never verified
+    // the shared file, as in the fallback where rank 0 writes everything).
+    CHECK(mpi_tmp_remove_if_same("", 0) == 0);
+    CHECK(mpi_tmp_remove_if_same(NULL, 0) == 0);
+    {
+        const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        REQUIRE(fd >= 0);
+        CHECK(mpi_tmp_remove_if_same(path.c_str(), -1) == 0);
+        CHECK(exists());
+        // The name is the open file: removed; again, it is gone (rank 0 or
+        // another peer removed it first): nothing to do.
+        CHECK(mpi_tmp_remove_if_same(path.c_str(), fd) == MPI_TMP_REMOVED);
+        CHECK_FALSE(exists());
+        CHECK(mpi_tmp_remove_if_same(path.c_str(), fd) == 0);
+        close(fd);
+    }
+    // Another file now has that name (the open one was renamed away and a
+    // new file took its name): left alone.
+    {
+        const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        REQUIRE(fd >= 0);
+        const std::string moved = dir.file("out.sam");
+        REQUIRE(rename(path.c_str(), moved.c_str()) == 0);
+        const int other = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        REQUIRE(other >= 0);
+        CHECK(mpi_tmp_remove_if_same(path.c_str(), fd) == 0);
+        CHECK(exists());
+        struct stat st;
+        CHECK(stat(moved.c_str(), &st) == 0);
+        close(other);
+        close(fd);
+        unlink(path.c_str());
+        unlink(moved.c_str());
+    }
+}
+
+TEST_CASE("mpi_mem_util: an armed rank removes once and rejects replacements present before its check") {
+    bwa_tests::TempDir dir("mpi-tmp-arm");
+    const std::string path = dir.file("out.mpi-tmp.1");
+    auto exists = [&] { struct stat st; return stat(path.c_str(), &st) == 0; };
+    auto create = [&] {
+        const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        REQUIRE(fd >= 0);
+        return fd;
+    };
+
+    // Not armed (never, or disarmed after the rename or a peer's successful
+    // close): nothing is removed.
+    mpi_tmp_disarm();
+    CHECK(mpi_tmp_remove() == 0);
+    {
+        const int fd = create();
+        REQUIRE(mpi_tmp_arm(path.c_str(), fd) == 0);
+        mpi_tmp_disarm();
+        CHECK(mpi_tmp_remove() == 0);
+        CHECK(exists());
+        close(fd);
+        unlink(path.c_str());
+    }
+    // The cleanup descriptor outlives the writer descriptor. Close failures
+    // and the production disarming decision are tested with mpi_output_close.
+    {
+        const int fd = create();
+        REQUIRE(mpi_tmp_arm(path.c_str(), fd) == 0);
+        REQUIRE(close(fd) == 0);
+        CHECK(mpi_tmp_remove() == MPI_TMP_REMOVED);
+        CHECK_FALSE(exists());
+        CHECK(mpi_tmp_remove() == 0);
+    }
+    // A replacement present before stat is rejected by the identity check.
+    // The separate interleaving probe covers replacement after that check.
+    {
+        const int fd = create();
+        REQUIRE(mpi_tmp_arm(path.c_str(), fd) == 0);
+        REQUIRE(close(fd) == 0);
+        REQUIRE(unlink(path.c_str()) == 0);
+        const int other = create();
+        CHECK(mpi_tmp_remove() == 0);
+        CHECK(exists());
+        close(other);
+        unlink(path.c_str());
+    }
+    // Armed and renamed away, a new file at the old name: left alone too.
+    {
+        const int fd = create();
+        REQUIRE(mpi_tmp_arm(path.c_str(), fd) == 0);
+        const std::string moved = dir.file("out.sam");
+        REQUIRE(rename(path.c_str(), moved.c_str()) == 0);
+        const int other = create();
+        CHECK(mpi_tmp_remove() == 0);
+        CHECK(exists());
+        struct stat st;
+        CHECK(stat(moved.c_str(), &st) == 0);
+        close(other);
+        close(fd);
+        unlink(path.c_str());
+        unlink(moved.c_str());
+    }
+    // A path too long to keep: not armed.
+    {
+        const int fd = create();
+        const std::string longp(PATH_MAX + 1, 'x');
+        CHECK(mpi_tmp_arm(longp.c_str(), fd) == ENAMETOOLONG);
+        CHECK(mpi_tmp_remove() == 0);
+        CHECK(exists());
+        close(fd);
+        unlink(path.c_str());
+    }
+}
+
+namespace {
+int g_close_errno = 0, g_close_calls = 0;
+int failing_close(int fd)
+{
+    ++g_close_calls;
+    // A failed close may have released the descriptor: never retry it.
+    const int rc = close(fd);
+    if (g_close_errno == 0) return rc;
+    errno = g_close_errno;
+    return -1;
+}
+struct close_seam {
+    explicit close_seam(int err) { g_close_errno = err; g_close_calls = 0; mpi_close_fn = failing_close; }
+    ~close_seam() { mpi_close_fn = close; }
+};
+}  // namespace
+
+TEST_CASE("mpi_mem_util: production output close retains cleanup on peer errors and until rank 0 publishes") {
+    bwa_tests::TempDir dir("mpi-close-output");
+    const std::string path = dir.file("out.tmp");
+    for (bool peer : {false, true}) {
+        for (int flush_error : {0, EIO}) {
+            for (int close_error : {0, ENOSPC}) {
+                INFO(peer << ": fsync=" << flush_error << ", close=" << close_error);
+                const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+                REQUIRE(fd >= 0);
+                REQUIRE(mpi_tmp_arm(path.c_str(), fd) == 0);
+                fsync_seam flush(flush_error);
+                close_seam closing(close_error);
+                const mpi_output_close_t result = mpi_output_close(fd, true, peer);
+                CHECK(result.flush_error == flush_error);
+                CHECK(result.close_error == close_error);
+                CHECK(result.ok() == (flush_error == 0 && close_error == 0));
+                CHECK(g_fsync_calls == 1);
+                CHECK(g_close_calls == 1);   // also after a failed fsync; no close retry
+                CHECK(fcntl(fd, F_GETFD) == -1);
+                CHECK(errno == EBADF);
+                const bool armed = !peer || !result.ok();
+                CHECK(mpi_tmp_remove() == (armed ? MPI_TMP_REMOVED : 0));
+                CHECK((access(path.c_str(), F_OK) == 0) == !armed);
+                CHECK(mpi_tmp_remove() == 0);
+                // Keep later injections independent even if a CHECK failed.
+                if (access(path.c_str(), F_OK) == 0) REQUIRE(unlink(path.c_str()) == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("mpi_mem_util: production output close skips disabled flushes and absent descriptors") {
+    bwa_tests::TempDir dir("mpi-close-skip");
+    const std::string path = dir.file("out.tmp");
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+    REQUIRE(fd >= 0);
+    REQUIRE(mpi_tmp_arm(path.c_str(), fd) == 0);
+    fsync_seam flush(EIO);
+    close_seam closing(0);
+    CHECK(mpi_output_close(fd, false, true).ok());
+    CHECK(g_fsync_calls == 0);
+    CHECK(g_close_calls == 1);
+    CHECK(mpi_tmp_remove() == 0);   // successful peer close disarmed
+    CHECK(access(path.c_str(), F_OK) == 0);
+    CHECK(mpi_output_close(-1, true, true).ok());
+    CHECK(g_fsync_calls == 0);
+    CHECK(g_close_calls == 1);
 }
 
 }  // TEST_SUITE

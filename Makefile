@@ -515,7 +515,7 @@ LDFLAGS += $(HTSLIB_static_LDFLAGS)
 # segment byte source), src/cohort_engine.o (the rank side) and
 # src/mem_dist_local.o (the test-only single-process driver, empty unless
 # TESTING_BUILD=1), src/dist_fingerprint.o (what the processes of a split
-# run compare before they start) and src/mpi_mem_util.o (the MPI driver's
+# run compare before they start) and src/mpi_mem_util.o / src/mpi_tmp_util.o (the MPI driver's
 # MPI-free parts) -- are reached from main_mem only through g_mem_dist (or,
 # for the last, only from bwa-mem3.mpi's driver), which
 # an ordinary build never sets, so the linker leaves them out of the default
@@ -535,7 +535,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
 			src/rescue_band_avx512.o src/alt_lift.o src/offset_writer.o src/text_chunks.o src/cohort_sink.o \
 			src/cohort_coord.o src/cohort_border.o src/read_source.o src/cohort_engine.o \
-			src/mem_dist_local.o src/dist_fingerprint.o src/mpi_mem_util.o
+			src/mem_dist_local.o src/dist_fingerprint.o src/mpi_mem_util.o src/mpi_tmp_util.o
 
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
 # and linked directly via KERNEL_TIER_OBJS_LINK. The dispatch wrappers in
@@ -1825,7 +1825,8 @@ shell-fix:
 # (enables the BWAMEM3_TESTING_HOST_TIER, BWAMEM3_TESTING_WRITE_DELAY_MS,
 # BWAMEM3_TESTING_HOLD_LAST_ITEM, BWAMEM3_TESTING_READ_ID_BASE and
 # BWAMEM3_TESTING_ITEM_LOG env-var injection hooks, and the BWAMEM3_TESTING_DIST
-# single-process driver of a split run). Not invoked by
+# single-process driver of a split run; in bwa-mem3.mpi,
+# BWAMEM3_TESTING_MPI_KEEP_TMP_ON_TERM, used by mpi_identity.sh). Not invoked by
 # the default `test` target because it requires a non-production build.
 # CI invokes this target on the canonical row, after rebuilding in-row with
 # TESTING_BUILD=1 (see "SIMD floor enforcement" in .github/workflows/ci.yml).

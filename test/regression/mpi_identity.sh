@@ -24,10 +24,22 @@
 #   2. --compat=bwa-mem2 at 1 and 3 ranks.
 #   3. -p interleaved at 2 and 4 ranks, single-end at 2 and 3, FASTA
 #      single-end at 2.
-#   4. Input kinds, all fed by rank 0: gzip and read 1 plain with read 2 gzip
-#      at 3 ranks, a `<cmd` input at 2, and -p interleaved on rank 0's
-#      standard input at 3 (SKIP when the launcher does not forward standard
-#      input).
+#   4. Input kinds at 3 ranks: gzip, read 1 plain with read 2 gzip and the
+#      reverse, plain files (paired, and single-end) with
+#      BWA_MEM3_MPI_INPUT=fed, and -p interleaved on rank 0's standard input
+#      (SKIP when the launcher does not forward standard input); read 1 from a
+#      FIFO at 2 ranks. Plain files (legs 1 to 3) are read directly by every
+#      rank; anything else is fed by rank 0. From rank 0's stderr, each input
+#      is read the way the leg expects, and rank 0 sent no input text when
+#      every input is read directly (some when one is fed, on 2 or more
+#      ranks). The last rank started in another directory, where a plain
+#      input is missing (both inputs, each named), smaller (read 1; also as
+#      rank 2 of 3), larger (read 2) or a FIFO, stops the run before any
+#      alignment with one message naming BWA_MEM3_MPI_INPUT=fed and the
+#      sizes (and ends a `<cmd` read 2's producer rank 0 started); where read 2 has the same size and names but other bases, the
+#      rank stops the run at its first batch (the batch's checksum differs);
+#      with BWA_MEM3_MPI_INPUT=fed that launch writes the single-process
+#      output; a `<cmd` input is also checked at 2 ranks.
 #   5. Output kinds: two batches of long-named reads whose input and SAM text
 #      each pass one 16 MiB message, at 2 ranks to standard output and to a
 #      file with a 64 MiB block (an individual rank-1 fragment exceeds 16 MiB,
@@ -46,7 +58,8 @@
 #      of another group of this user's keeps its group; an input FIFO and an
 #      output FIFO served by one producer that writes the input before it reads
 #      the output complete, as in a single process (input opened first).
-#   6. Every batch read in slices (BWA_MEM3_COHORT_SLICE_ALL=1) at 2 ranks.
+#   6. Every batch read in slices (BWA_MEM3_COHORT_SLICE_ALL=1) at 2 ranks,
+#      read directly and fed.
 #   7. Non-vacuity: a single process with another -K writes other output on
 #      this input (batch composition matters).
 #   8. Refusals and failures, each under a timeout: --bam, --meth and
@@ -93,6 +106,8 @@
 # Inputs:
 #   BWA_MEM3      — the default binary (the oracle)
 #   BWA_MEM3_MPI  — bwa-mem3.mpi from the same tree and flags
+#   MPICC, CXX    — C MPI wrapper and C++ compiler for test-only probes
+#                   (defaults: mpicc, c++)
 #   MPIRUN        — the launcher (default: mpirun)
 #   MPIRUN_FLAGS  — its flags, split on spaces (e.g. "--oversubscribe --bind-to none")
 #   MPI_IDENTITY_TIMEOUT — seconds per launch (default 180)
@@ -132,8 +147,10 @@ TIMEOUT_S=${MPI_IDENTITY_TIMEOUT:-180}
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bwamem3-mpi-identity.XXXXXX")"
+pipe_writer=""
 on_exit() {
     local rc=$?
+    if [[ -n $pipe_writer ]]; then kill "$pipe_writer" 2> /dev/null || true; fi
     rm -rf "$OUT_DIR"
     if [[ $completed != 1 ]]; then
         [[ $failed == 1 ]] || echo "FAIL: mpi_identity.sh stopped before its last check (status $rc)"
@@ -319,6 +336,34 @@ settings_check() {
         || fail "$1: the settings line does not say '$2'" "$1.err"
 }
 
+# input_check <tag> <np> <input 1> [<input 2>]: rank 0's stderr says how each
+# input was read, `direct` or the reason it was fed (e.g. `compressed`), and
+# how much input text rank 0 sent: none when every input is read directly, some
+# when one is fed and there are other ranks.
+input_check() {
+    local tag=$1 np=$2 i=0 how want line fed=0 sent
+    shift 2
+    for how in "$@"; do
+        i=$((i + 1))
+        if [[ $how == direct ]]; then
+            want="read directly by every rank"
+        else
+            want="fed by rank 0 ($how)"
+            fed=1
+        fi
+        line=$(grep -a "^\[M::mpi\] input $i (" "$tag.err") || fail "$tag: no line for input $i" "$tag.err"
+        [[ $line == *"): $want" && $line != *$'\n'* ]] || fail "$tag: input $i is not '$want': $line" "$tag.err"
+    done
+    if grep -aq "^\[M::mpi\] input $((i + 1)) (" "$tag.err"; then fail "$tag: a line for input $((i + 1))" "$tag.err"; fi
+    sent=$(awk '/^\[M::mpi\] rank 0 sent [0-9]+ bytes of input text to the other ranks$/ { print $5 }' "$tag.err")
+    [[ -n $sent ]] || fail "$tag: no count of the input text rank 0 sent" "$tag.err"
+    if [[ $fed == 0 ]]; then
+        [[ $sent -eq 0 ]] || fail "$tag: rank 0 sent $sent bytes of input text, but every input is read directly" "$tag.err"
+    elif [[ $np -ge 2 ]]; then
+        [[ $sent -gt 0 ]] || fail "$tag: rank 0 sent no input text, but an input is fed" "$tag.err"
+    fi
+}
+
 # shellcheck source=test/framework/tie_fixture.sh
 source "$HERE/../framework/tie_fixture.sh"
 tie_fixture_generate . || fail "fixture generation"
@@ -392,6 +437,7 @@ fi
 # --- 1-3. input shapes --------------------------------------------------------------
 oracle pe -K "$KPE" ref.fa r1.fq r2.fq
 leg pe pe "1 2 3 4" zero -- -K "$KPE" -o @OUT@ ref.fa r1.fq r2.fq
+for np in 1 2 3 4; do input_check "pe.np$np" "$np" direct direct; done
 batches=$(awk '/^\[M::mpi\] rank 0 scanned/ { print $8 }' pe.np2.err)
 [[ $batches -ge 12 ]] || fail "pe: only $batches batches; lower -K"
 
@@ -401,6 +447,7 @@ oracle il -K "$KPE" -p ref.fa il.fq
 leg il il "2 4" any -- -K "$KPE" -o @OUT@ -p ref.fa il.fq
 oracle se -K "$KSE" ref.fa r1.fq
 leg se se "2 3" any -- -K "$KSE" -o @OUT@ ref.fa r1.fq
+input_check se.np3 3 direct
 oracle fasta -K "$KSE" ref.fa r1.fa
 leg fasta fasta "2" any -- -K "$KSE" -o @OUT@ ref.fa r1.fa
 
@@ -427,7 +474,173 @@ echo 'PASS: empty/one/two-batch inputs terminate with four ranks and window1; en
 
 # --- 4. input kinds -------------------------------------------------------------------
 leg gz pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq.gz
+input_check gz.np3 3 compressed compressed
 leg mixed pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq r2.fq.gz
+input_check mixed.np3 3 direct compressed
+leg fed pe "3" any BWA_MEM3_MPI_INPUT=fed -- -K "$KPE" -o @OUT@ ref.fa r1.fq r2.fq
+input_check fed.np3 3 BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_INPUT=fed
+echo "PASS: plain files are read directly by every rank, and anything else, or BWA_MEM3_MPI_INPUT=fed, is fed by rank 0"
+
+# A rank that cannot read a plain input itself, or whose copy differs: the
+# last rank is started in another directory, where the (relative) read paths
+# name other files. The reference and the output are named by absolute paths,
+# so the command lines are the same.
+# elsewhere <tag> <ranks started here> <the last rank's directory> <env of the others...> -- <mem args>
+elsewhere() {
+    local tag=$1 here=$2 dir=$3
+    shift 3
+    local envs=()
+    while [[ $1 != -- ]]; do
+        envs+=("$1")
+        shift
+    done
+    shift
+    # shellcheck disable=SC2016 # the last rank's own shell expands $1 and $@
+    with_timeout "$TIMEOUT_S" "$MPIRUN" ${MPIRUN_ARGS[@]+"${MPIRUN_ARGS[@]}"} \
+        -np "$here" env ${envs[@]+"${envs[@]}"} "$BWA_MEM3_MPI" mem "$@" : \
+        -np 1 sh -c 'cd "$1" && shift && exec "$@"' sh "$dir" "$BWA_MEM3_MPI" mem "$@" \
+        < /dev/null > "$tag.out" 2> "$tag.err"
+}
+bytes() { echo $(($(wc -c < "$1"))); }
+# away <tag> <ranks started here> <directory> <expected text after "...itself: ">: the
+# run stops before any alignment with that error for the last rank alone, and
+# leaves no output; a hang (the timeout) is a failure, not a refusal.
+away() {
+    local tag=$1 here=$2 dir=$3 want=$4 rc=0
+    elsewhere "$tag" "$here" "$PWD/$dir" -- -t 2 -K "$KPE" -o "$PWD/$tag.sam" "$PWD/ref.fa" r1.fq r2.fq || rc=$?
+    [[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 ]] || fail "$tag: exit status $rc, expected a refusal" "$tag.err"
+    grep -aqxF "ERROR: rank $here cannot read its batches of the input itself: $want; set BWA_MEM3_MPI_INPUT=fed to have rank 0 send them" "$tag.err" \
+        || fail "$tag: no error 'rank $here ... itself: $want; set BWA_MEM3_MPI_INPUT=fed ...'" "$tag.err"
+    [[ $(grep -ac '^ERROR: rank [0-9]* cannot read its batches' "$tag.err") -eq 1 ]] \
+        || fail "$tag: an error for a rank that can read the input" "$tag.err"
+    if grep -aq 'M::mem_process_seqs\] Processed' "$tag.err"; then fail "$tag: a rank aligned before the check" "$tag.err"; fi
+    [[ ! -e $tag.sam ]] || fail "$tag: an output file was left"
+    if ls ./*.mpi-tmp.* > /dev/null 2>&1; then fail "$tag: a temporary output file was left"; fi
+}
+mkdir nofiles small larger fifo samesize
+head -n 400 r1.fq > small/r1.fq
+cp r2.fq small/r2.fq
+cp r1.fq larger/r1.fq
+cat r2.fq r2.fq > larger/r2.fq
+mkfifo fifo/r1.fq
+cp r2.fq fifo/r2.fq
+cp r1.fq samesize/r1.fq
+# read 2 of the same size and names, with A and C swapped in every sequence
+awk 'NR % 4 == 2 { gsub(/A/, "x"); gsub(/C/, "A"); gsub(/x/, "C") } { print }' r2.fq > samesize/r2.fq
+if [[ $(bytes samesize/r2.fq) -ne $(bytes r2.fq) ]] || cmp -s samesize/r2.fq r2.fq; then
+    fail "samesize: the altered read 2 is not the same size with other content"
+fi
+away away.nofiles 1 nofiles "input 1 (\`r1.fq'): No such file or directory; input 2 (\`r2.fq'): No such file or directory"
+away away.small 1 small "input 1 (\`r1.fq'): $(bytes small/r1.fq) bytes here, $(bytes r1.fq) on rank 0"
+away away.larger 1 larger "input 2 (\`r2.fq'): $(bytes larger/r2.fq) bytes here, $(bytes r2.fq) on rank 0"
+away away.fifo 1 fifo "input 1 (\`r1.fq'): not a regular file here"
+away away.rank2 2 small "input 1 (\`r1.fq'): $(bytes small/r1.fq) bytes here, $(bytes r1.fq) on rank 0"
+# A run refused after rank 0 opened its inputs ends a `<cmd` producer it never
+# read: here input 2's, which writes read 2 and then sleeps (a duration made
+# of this script's pid, so pgrep finds no other process). Without that, the
+# producer would outlive the run.
+producer="sleep 7$$"
+rc=0
+elsewhere away.cmd 1 "$PWD/nofiles" -- -t 2 -K "$KPE" -o "$PWD/away.cmd.sam" "$PWD/ref.fa" r1.fq \
+    "<sh -c 'cat r2.fq; exec $producer'" || rc=$?
+[[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 ]] || fail "away.cmd: exit status $rc, expected a refusal" away.cmd.err
+grep -aqF "ERROR: rank 1 cannot read its batches of the input itself: input 1 (\`r1.fq'): No such file or directory" away.cmd.err \
+    || fail "away.cmd: no missing-input error for rank 1" away.cmd.err
+# pgrep: 0 found, 1 none; anything else (or no pgrep) means it cannot tell.
+left=0
+ends_producer=", and ends a \`<cmd' input's producer"
+if command -v pgrep > /dev/null; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        prc=0
+        pgrep -f "$producer" > /dev/null || prc=$?
+        if [[ $prc -eq 0 ]]; then
+            left=1
+            break
+        fi
+        [[ $prc -eq 1 ]] || fail "away.cmd: pgrep could not list processes (status $prc)"
+        sleep 0.2
+    done
+elif [[ ${MPI_IDENTITY_REQUIRE_TOOLS:-0} == 1 ]]; then
+    fail "away.cmd: no pgrep to check that the producer ended"
+else
+    ends_producer=""
+    echo "SKIP: away.cmd: no pgrep, so the producer's end is not checked (MPI_IDENTITY_REQUIRE_TOOLS=1 makes this a FAIL)"
+fi
+if [[ $left -eq 1 ]]; then
+    pkill -f "$producer" || true
+    fail "away.cmd: the refused run left its \`<cmd' input's producer running"
+fi
+[[ ! -e away.cmd.sam ]] || fail "away.cmd: an output file was left"
+# Input agreement precedes opening a stream destination and writing its header,
+# not just alignment. A missing peer input must preserve a symlink's target.
+printf 'keep input preflight target\n' > input-keep.target
+cp input-keep.target input-keep.before
+ln -s input-keep.target input-keep.link
+for kind in link stdout; do
+    out=()
+    [[ $kind == link ]] && out=(-o "$PWD/input-keep.link")
+    rc=0
+    elsewhere "away.preflight.$kind" 1 "$PWD/nofiles" -- -t 2 -K "$KPE" ${out[@]+"${out[@]}"} "$PWD/ref.fa" r1.fq r2.fq || rc=$?
+    [[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 && $rc -ne 143 ]] || fail "away.preflight.$kind: exit status $rc, expected input refusal"
+    grep -aqF "ERROR: rank 1 cannot read its batches of the input itself: input 1" "away.preflight.$kind.err" \
+        || fail "away.preflight.$kind: no missing-input diagnostic" "away.preflight.$kind.err"
+    cmp -s input-keep.before input-keep.target || fail "away.preflight.$kind: the stream target was modified"
+    [[ -L input-keep.link && ! -s away.preflight.$kind.out ]] || fail "away.preflight.$kind: a link was replaced or a header was written"
+done
+echo "PASS: a rank that cannot read a plain input itself (missing, smaller, larger, not a regular file; read 1 or 2; rank 1 or 2) stops before output is opened, naming BWA_MEM3_MPI_INPUT=fed$ends_producer"
+# The same size, other bases: each batch's bytes are checked against rank 0's
+# (a CRC-32), so the rank that reads one stops the run, and no output is left.
+rc=0
+elsewhere away.samesize 1 "$PWD/samesize" -- -t 2 -K "$KPE" -o "$PWD/away.samesize.sam" "$PWD/ref.fa" r1.fq r2.fq || rc=$?
+[[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 ]] || fail "away.samesize: exit status $rc, expected a failure" away.samesize.err
+grep -aqE "^\[rank 1\] ERROR: read_source: the bytes of file segment [0-9]+ \([0-9]+ bytes at offset [0-9]+\) are not the ones it was made from \(CRC-32 [0-9a-f]{8}, expected [0-9a-f]{8}\)" away.samesize.err \
+    || fail "away.samesize: no error from rank 1 that its bytes differ" away.samesize.err
+[[ ! -e away.samesize.sam ]] || fail "away.samesize: an output file was left"
+if ls ./*.mpi-tmp.* > /dev/null 2>&1; then fail "away.samesize: a temporary output file was left"; fi
+echo "PASS: a rank whose copy of read 2 has the same size and names but other bases stops the run"
+# The same, with rank 0 leaving the temporary file when the launcher ends it,
+# as a launcher that ends it with SIGKILL does (MPICH's Hydra): the failing
+# rank, which shares the file, removes it itself. Needs a TESTING_BUILD=1
+# MPI binary, which honours BWAMEM3_TESTING_MPI_KEEP_TMP_ON_TERM.
+if grep -aqF BWAMEM3_TESTING_MPI_KEEP_TMP_ON_TERM "$BWA_MEM3_MPI"; then
+    rc=0
+    # Every rank gets it (the ranks' environments must match); rank 0 acts on it.
+    BWAMEM3_TESTING_MPI_KEEP_TMP_ON_TERM=1 elsewhere away.samesize.kept 1 "$PWD/samesize" -- -t 2 -K "$KPE" \
+        -o "$PWD/away.samesize.kept.sam" "$PWD/ref.fa" r1.fq r2.fq || rc=$?
+    [[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 ]] || fail "away.samesize.kept: exit status $rc, expected a failure" away.samesize.kept.err
+    grep -aqE "^\[rank 1\] ERROR: read_source: the bytes of file segment [0-9]+ \([0-9]+ bytes at offset [0-9]+\) are not the ones it was made from" away.samesize.kept.err \
+        || fail "away.samesize.kept: no error from rank 1 that its bytes differ" away.samesize.kept.err
+    [[ ! -e away.samesize.kept.sam ]] || fail "away.samesize.kept: an output file was left"
+    if ls ./*.mpi-tmp.* > /dev/null 2>&1; then
+        rm -f ./*.mpi-tmp.*
+        fail "away.samesize.kept: the failing rank left the temporary output file when rank 0 did not remove it"
+    fi
+    echo "PASS: the failing rank removes the temporary output when rank 0 cannot (ended as by SIGKILL)"
+else
+    echo "SKIP: away.samesize.kept: the MPI binary is not a TESTING_BUILD=1 build (no BWAMEM3_TESTING_MPI_KEEP_TMP_ON_TERM)"
+fi
+elsewhere away.fed 1 "$PWD/samesize" BWA_MEM3_MPI_INPUT=fed -- -t 2 -K "$KPE" -o "$PWD/away.fed.sam" "$PWD/ref.fa" r1.fq r2.fq \
+    || fail "away.fed: exit status $?" away.fed.err
+same_as pe.ord.nopg away.fed.sam "away.fed: 2 ranks differ from one process" away.fed.err
+summary_check away.fed 2 any
+input_check away.fed 2 BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_INPUT=fed
+echo "PASS: with BWA_MEM3_MPI_INPUT=fed the same launch writes the single-process output"
+
+# A FIFO on rank 0 is fed ("not a regular file"); input 1 fed with input 2 read
+# directly; single-end and sliced batches fed.
+mkfifo r1.pipe
+cat r1.fq > r1.pipe &
+pipe_writer=$!
+leg pipe pe "2" any -- -K "$KPE" -o @OUT@ ref.fa r1.pipe r2.fq
+wait "$pipe_writer" || fail "pipe: the writer of the FIFO failed"
+pipe_writer=""
+input_check pipe.np2 2 "not a regular file" direct
+leg gzdirect pe "3" any -- -K "$KPE" -o @OUT@ ref.fa r1.fq.gz r2.fq
+input_check gzdirect.np3 3 compressed direct
+leg sefed se "3" any BWA_MEM3_MPI_INPUT=fed -- -K "$KSE" -o @OUT@ ref.fa r1.fq
+input_check sefed.np3 3 BWA_MEM3_MPI_INPUT=fed
+echo "PASS: a FIFO is fed, input 1 fed with input 2 read directly, and single-end input fed, each write the single-process output"
+
 leg cmdin se "2" any -- -K "$KSE" -o @OUT@ ref.fa "<gzip -dc r1.fq.gz"
 # Standard input reaches rank 0 only through the launcher, which not every
 # launcher build forwards (Open MPI 5 on macOS delivers no end of input).
@@ -437,6 +650,7 @@ if printf 'x\n' | with_timeout 20 "$MPIRUN" ${MPIRUN_ARGS[@]+"${MPIRUN_ARGS[@]}"
     # delivers, so the stdin path on rank 0 is tested on each of them. Its two
     # batches reach two ranks with a window of one (as in the short-input loop).
     MPI_STDIN=short.4.fq leg stdin-small short.4 "3" any BWA_MEM3_MPI_WINDOW=1 -- -K 1 -o @OUT@ ref.fa -
+    input_check stdin-small.np3 3 "not a file"
     # A large input needs flow control: Hydra (MPICH's mpiexec, and the
     # launchers built on it) writes standard input to rank 0 without waiting
     # and aborts once rank 0, which stops reading while its scan window is
@@ -451,6 +665,7 @@ if printf 'x\n' | with_timeout 20 "$MPIRUN" ${MPIRUN_ARGS[@]+"${MPIRUN_ARGS[@]}"
     banner=$(with_timeout 20 "$MPIRUN" --version 2> /dev/null) || true
     if [[ $flow =~ ^[[:space:]]*1048576[[:space:]]*$ ]]; then
         MPI_STDIN=il.fq leg stdin il "3" any -- -K "$KPE" -o @OUT@ -p ref.fa -
+        input_check stdin.np3 3 "not a file"
     elif [[ $banner == *$'\n'"HYDRA build details:"* || $banner == "HYDRA build details:"* ]] \
         && grep -qE 'reading stdin too slowly|error writing to control socket|HYDU_sock_write .*Broken pipe' \
             stdin.flow.err; then
@@ -491,31 +706,52 @@ strip_pg "$longname" > longname.nopg
 cmp -s pe.ord.nopg longname.nopg || fail 'longname: 2 ranks differ from one process' longname.err
 summary_check longname 2 zero
 settings_check longname "renamed to $longname at the end"
-# The launch wrapper's PID becomes rank 0's PID through exec. Plant both
-# kinds of collision at that compact name: neither belongs to the run.
-for kind in file link; do
-    echo 'keep long output' > "$longname"
-    echo 'keep collision' > collision.target
-    # shellcheck disable=SC2016 # The launched shell expands its PID and argv.
-    collision_start='name="bwa-mem3.mpi-tmp.$$"; printf "%s\n" "$name" > collision.name; if [ "$0" = link ]; then ln -s collision.target "$name"; else printf "keep collision\n" > "$name"; fi; exec "$@"'
-    rc=0
-    with_timeout "$TIMEOUT_S" "$MPIRUN" ${MPIRUN_ARGS[@]+"${MPIRUN_ARGS[@]}"} \
-        -np 1 sh -c "$collision_start" "$kind" "$BWA_MEM3_MPI" mem -t 2 -K "$KPE" -o "$longname" ref.fa r1.fq r2.fq : \
-        -np 1 "$BWA_MEM3_MPI" mem -t 2 -K "$KPE" -o "$longname" ref.fa r1.fq r2.fq \
-        < /dev/null > collision.out 2> collision.err || rc=$?
-    [[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 ]] || fail "collision $kind: exit status $rc, expected a creation refusal" collision.err
-    cname=$(cat collision.name)
-    grep -aqF "[E::mpi] cannot create ./$cname:" collision.err || fail "collision $kind: no temporary-file creation error" collision.err
-    [[ $(cat "$longname") == 'keep long output' && $(cat collision.target) == 'keep collision' ]] \
-        || fail "collision $kind: the destination or link target was changed"
-    [[ $(cat "$cname") == 'keep collision' ]] || fail "collision $kind: the preexisting temporary name was changed or removed"
-    if [[ $kind == link ]]; then [[ -L $cname ]] || fail 'collision: the preexisting link was replaced'; fi
-    [[ ! -s collision.out ]] || fail "collision $kind: a refused run wrote output"
-    rm "$cname"
+# Force cleanup's stat/unlink interleaving without adding a production hook.
+"${CXX:-c++}" -std=c++11 "$HERE/../mpi_tmp_cleanup_race_test.cpp" -o "$OUT_DIR/tmp-race-probe"
+"$OUT_DIR/tmp-race-probe" "$OUT_DIR"
+# Plant collisions at the actual nonce-bearing name, before its broadcast.
+# MPI's profiling interface keeps this injection out of the production binary.
+probe_lib="$OUT_DIR/mpi-output-probe.so"
+probe_flags=(-shared -fPIC)
+probe_preload=LD_PRELOAD
+if [[ $(uname -s) == Darwin ]]; then
+    probe_flags=(-dynamiclib)
+    probe_preload=DYLD_INSERT_LIBRARIES
+fi
+"${MPICC:-mpicc}" "${probe_flags[@]}" "$HERE/mpi_output_probe.c" -o "$probe_lib"
+probe_env=("$probe_preload=$probe_lib")
+for shape in normal compact; do
+    destination=collision.sam
+    prefix=$destination
+    if [[ $shape == compact ]]; then
+        destination=$longname
+        prefix=./bwa-mem3
+    fi
+    for kind in file link; do
+        echo 'keep output' > "$destination"
+        echo 'keep collision' > collision.target
+        rc=0
+        with_timeout "$TIMEOUT_S" "$MPIRUN" ${MPIRUN_ARGS[@]+"${MPIRUN_ARGS[@]}"} \
+            -np 1 env "${probe_env[@]}" MPI_TEST_TMP_PREFIX="$prefix" MPI_TEST_TMP_DIR=. \
+            MPI_TEST_TMP_KIND="$kind" MPI_TEST_TMP_TARGET=collision.target \
+            "$BWA_MEM3_MPI" mem -t 2 -K "$KPE" -o "$destination" ref.fa r1.fq r2.fq : \
+            -np 1 "$BWA_MEM3_MPI" mem -t 2 -K "$KPE" -o "$destination" ref.fa r1.fq r2.fq \
+            < /dev/null > collision.out 2> collision.err || rc=$?
+        [[ $rc -ne 0 && $rc -ne 124 && $rc -ne 137 ]] || fail "collision $shape $kind: exit status $rc, expected a creation refusal" collision.err
+        cname=$(cat probe.candidate)
+        grep -aqF '[E::mpi] cannot create ' collision.err || fail "collision $shape $kind: no temporary-file creation error" collision.err
+        [[ $(cat "$destination") == 'keep output' && $(cat collision.target) == 'keep collision' ]] \
+            || fail "collision $shape $kind: the destination or link target was changed"
+        [[ $(cat "$cname") == 'keep collision' ]] || fail "collision $shape $kind: the preexisting temporary name was changed or removed"
+        if [[ $kind == link ]]; then [[ -L $cname ]] || fail 'collision: the preexisting link was replaced'; fi
+        [[ ! -s collision.out ]] || fail "collision $shape $kind: a refused run wrote output"
+        rm "$cname" probe.candidate
+    done
 done
 if ls ./*.mpi-tmp.* > /dev/null 2>&1; then fail 'longname: a temporary output file was left'; fi
-echo 'PASS: a long output name uses atomic rename; failures and temporary-name collisions preserve existing files'
-# Messages larger than one 16 MiB piece: two batches, each over 16 MiB of
+echo 'PASS: long names use atomic rename; normal and compact nonce-name collisions preserve files and links'
+# Messages larger than one 16 MiB piece (input forced fed, so it passes
+# through rank 0): two batches, each over 16 MiB of
 # input (long read names) and of SAM text, so rank 1's batch goes to it and
 # its text back through rank 0 (standard output) in several pieces.
 pad=$(printf '%080d' 0)
@@ -524,7 +760,14 @@ awk -v pad="$pad" '{ l[NR] = $0 }
               if (i % 4 == 1) { n = substr(l[i], 2); sub(/\/1$/, "", n); print "@c" c "_" n "_" pad }
               else print l[i] } }' r1.fq > huge.fq
 oracle huge -K 6400000 ref.fa huge.fq
-leg huge huge "2" zero -- -K 6400000 ref.fa huge.fq
+leg huge huge "2" zero BWA_MEM3_MPI_INPUT=fed -- -K 6400000 ref.fa huge.fq
+input_check huge.np2 2 BWA_MEM3_MPI_INPUT=fed
+# Rank 0 sends input text only to rank 1, which aligned exactly one batch, so
+# the bytes sent are that one batch's input: one transfer over DATA_PIECE.
+sent=$(awk '/^\[M::mpi\] rank 0 sent [0-9]+ bytes of input text/ { print $5 }' huge.np2.err)
+r1_batches=$(awk '/^\[M::mpi\] rank 1 of 2 aligned [0-9]+ batches;/ { print $7 }' huge.np2.err)
+[[ $r1_batches == 1 ]] || fail "huge: rank 1 aligned ${r1_batches:-no} batches, not exactly one" huge.np2.err
+[[ -n $sent && $sent -gt 16777216 ]] || fail "huge: rank 1's single fed batch did not exceed DATA_PIECE (${sent:-missing} bytes)" huge.np2.err
 grep -aqE '^\[M::mpi\] rank 0 scanned [0-9]+ reads in 2 batches' huge.np2.err || fail "huge: not two batches" huge.np2.err
 [[ $(awk '{ s += length($0) + 1 } END { print s }' huge.fq) -gt $((2 * 16777216)) ]] || fail "huge: the input is not two 16 MiB batches"
 via=$(awk '/^\[M::mpi\] rank 1 of 2 aligned 1 batches;/ { print $14 }' huge.np2.err)
@@ -533,7 +776,8 @@ if grep -aq 'largest fragment' huge.np2.err; then fail 'huge: the largest-fragme
 # Both batches plus the header fit one 64 MiB block: whichever batch rank 1
 # owns is one individual fragment over DATA_PIECE, not two smaller fragments.
 # -v 4 adds rank 0's per-rank largest-fragment line.
-leg hugeblock huge "2" zero BWA_MEM3_MPI_OUT_BLOCK=67108864 -- -v 4 -K 6400000 -o @OUT@ ref.fa huge.fq
+leg hugeblock huge "2" zero BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_OUT_BLOCK=67108864 -- -v 4 -K 6400000 -o @OUT@ ref.fa huge.fq
+input_check hugeblock.np2 2 BWA_MEM3_MPI_INPUT=fed
 largest=$(awk '/^\[M::mpi\] rank 1 largest fragment [0-9]+ bytes$/ { print $6 }' hugeblock.np2.err)
 [[ -n $largest && $largest -gt 16777216 ]] || fail "hugeblock: no individual rank-1 fragment exceeded DATA_PIECE (${largest:-missing})" hugeblock.np2.err
 echo "PASS: huge: batches and texts over one 16 MiB message"
@@ -657,6 +901,7 @@ for w in "BWA_MEM3_MPI_OUT_BLOCK=100000 is not a power of two" "BWA_MEM3_MPI_WIN
     grep -aqF "[W::mpi] $w" badknobs.np2.err || fail "badknobs: no warning '$w'" badknobs.np2.err
 done
 echo "PASS: malformed BWA_MEM3_MPI_* settings are reported and their defaults used"
+leg badblock pe "2" zero BWA_MEM3_MPI_OUT_BLOCK=1000 BWA_MEM3_MPI_INPUT=bogus -- -K "$KPE" -o @OUT@ ref.fa r1.fq r2.fq
 # The settings are rank 0's alone: set on rank 0 only, they still reach rank 1
 # (which then writes 64 KiB blocks itself) and are not a difference between
 # the ranks' environments.
@@ -667,11 +912,20 @@ with_timeout "$TIMEOUT_S" "$MPIRUN" ${MPIRUN_ARGS[@]+"${MPIRUN_ARGS[@]}"} \
 same_as pe.ord.nopg rootonly.np2.sam "rootonly: 2 ranks differ from one process" rootonly.np2.err
 summary_check rootonly.np2 2 some
 echo "PASS: rootonly: a setting given to rank 0 alone reaches every rank"
+grep -aqF "[W::mpi] BWA_MEM3_MPI_OUT_BLOCK=1000 is not a power of two" badblock.np2.err \
+    || fail "badblock: no warning for a malformed BWA_MEM3_MPI_OUT_BLOCK" badblock.np2.err
+grep -aqF "[W::mpi] BWA_MEM3_MPI_INPUT=bogus is not auto or fed; using the default" badblock.np2.err \
+    || fail "badblock: no warning for a malformed BWA_MEM3_MPI_INPUT" badblock.np2.err
+input_check badblock.np2 2 direct direct
+echo "PASS: a malformed BWA_MEM3_MPI_OUT_BLOCK or BWA_MEM3_MPI_INPUT is reported and the default used"
 
 # --- 6. sliced batches ------------------------------------------------------------------
 oracle sliced -K "$KPE" --cohort-slices 3 ref.fa r1.fq r2.fq
 leg sliced sliced "2" any BWA_MEM3_COHORT_SLICE_ALL=1 -- -K "$KPE" --cohort-slices 3 -o @OUT@ ref.fa r1.fq r2.fq
 grep -aq '(cohort slice)$' sliced.np2.err || fail "sliced: rank 0 read no batch in slices" sliced.np2.err
+leg slicedfed sliced "2" any BWA_MEM3_COHORT_SLICE_ALL=1 BWA_MEM3_MPI_INPUT=fed -- -K "$KPE" --cohort-slices 3 -o @OUT@ ref.fa r1.fq r2.fq
+input_check slicedfed.np2 2 BWA_MEM3_MPI_INPUT=fed BWA_MEM3_MPI_INPUT=fed
+grep -aq '(cohort slice)$' slicedfed.np2.err || fail "slicedfed: rank 0 read no batch in slices" slicedfed.np2.err
 
 # --- 7. non-vacuity -----------------------------------------------------------------------
 oracle otherk -K 300000 ref.fa r1.fq r2.fq
@@ -969,22 +1223,19 @@ echo "PASS: blind: when a rank cannot open the -o file, rank 0 writes the single
 # Start with exactly the same SAM header as a successful run, so comparing
 # header bytes alone would also accept the unrelated file. No peer writes may
 # happen until its retained descriptor reads this run's fresh marker.
-# shellcheck disable=SC2016 # The launched shell expands its PID and argv.
-plant_peer='prefix=$1; kind=$2; shift 2; name="blind.dir/$prefix.mpi-tmp.$$"; printf "%s\n" "$name" > identity.candidate; case $kind in file) cp identity.template "$name";; fifo) mkfifo "$name";; link) ln -s /dev/null "$name";; esac; exec "$@"'
-# planted <tag> <np> <path> <prefix> <kind>: rank 0 plants a <kind> named as
-# its temporary output would be (from <prefix>) in blind.dir, where the last
-# rank runs; with 3 ranks, rank 1 shares rank 0's directory. The run must
-# fall back to rank 0 alone, warn with the last rank's own reason (not the
-# missing-path timeout, which would mean it never looked at the planted
-# object), equal the single-process output with no NUL holes, and leave the
-# planted object as it was.
+# planted <tag> <np> <path> <prefix> <kind>: the profiling shim plants a
+# <kind> at rank 0's chosen nonce name in blind.dir before broadcasting it.
+# With 3 ranks, rank 1 shares rank 0's directory. The last rank must reject
+# the planted object, fall back safely, and leave it untouched.
 planted() {
     local tag=$1 np=$2 path=$3 prefix=$4 kind=$5 last=$(($2 - 1)) reason candidate
     local run=("$BWA_MEM3_MPI" mem -t 2 -K "$KPE" -o "$path" ref.fa r1.fq r2.fq) same=()
     [[ $np -eq 3 ]] && same=(: -np 1 env BWA_MEM3_MPI_OUT_BLOCK=65536 "${run[@]}")
     rc=0
     with_timeout "$TIMEOUT_S" "$MPIRUN" ${MPIRUN_ARGS[@]+"${MPIRUN_ARGS[@]}"} \
-        -np 1 env BWA_MEM3_MPI_OUT_BLOCK=65536 sh -c "$plant_peer" sh "$prefix" "$kind" "${run[@]}" \
+        -np 1 env BWA_MEM3_MPI_OUT_BLOCK=65536 "${probe_env[@]}" MPI_TEST_TMP_PREFIX="$prefix" \
+        MPI_TEST_TMP_DIR=blind.dir MPI_TEST_TMP_KIND="$kind" MPI_TEST_TMP_TARGET=/dev/null \
+        MPI_TEST_TMP_TEMPLATE=identity.template "${run[@]}" \
         ${same[@]+"${same[@]}"} : \
         -np 1 env BWA_MEM3_MPI_OUT_BLOCK=65536 "${in_dir[@]}" blind.dir "${run[@]}" \
         < /dev/null > "$tag.out" 2> "$tag.err" || rc=$?
@@ -1005,13 +1256,13 @@ planted() {
     cmp -s pe.ord.nopg "$tag.nopg" || fail "$tag: safe fallback is not byte-identical" "$tag.err"
     tr -d '\000' < "$path" > "$tag.nonul"
     cmp -s "$path" "$tag.nonul" || fail "$tag: published output has NUL holes"
-    candidate=$(cat identity.candidate)
+    candidate=$(cat probe.candidate)
     case $kind in
         file) cmp -s identity.template "$candidate" || fail "$tag: unrelated file was modified" ;;
         fifo) [[ -p $candidate ]] || fail "$tag: unrelated FIFO was replaced" ;;
         link) [[ -L $candidate && $(readlink "$candidate") == /dev/null ]] || fail "$tag: unrelated link was replaced" ;;
     esac
-    rm "$candidate"
+    rm "$candidate" probe.candidate
     no_tmp "$tag"
     no_tmp "$tag" blind.dir
 }
@@ -1020,7 +1271,7 @@ for shape in normal compact; do
     prefix=$path
     if [[ $shape == compact ]]; then
         path=$longname
-        prefix=bwa-mem3
+        prefix=./bwa-mem3
     fi
     mpi 2 "identity.control.$shape" BWA_MEM3_MPI_OUT_BLOCK=65536 -- -t 2 -K "$KPE" -o "$path" ref.fa r1.fq r2.fq \
         || fail "identity control $shape: launch failed" "identity.control.$shape.err"

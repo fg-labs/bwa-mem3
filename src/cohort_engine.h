@@ -131,8 +131,10 @@ class cohort_engine {
     void uninstall(ktp_aux_t *aux);
 
     /* What a driver's run does with the engine (mem_dist_ops_t.run): install
-     * into r->aux (two inputs when r->fn2 is set), call r->run_pipeline,
-     * uninstall, and return check_drained(). Runs on the calling thread. */
+     * into r->aux (two inputs when r->fn2 is set), call r->run_pipeline, and
+     * check_drained(); when it drained, check the rest of any checked segment
+     * the parser stopped short of (read_source_finish), which fails the run on
+     * a mismatch; uninstall, and return 0 or -1. Runs on the calling thread. */
     int run_batches(mem_dist_run_t *r);
 
     /* After the pipeline: every batch that was begun was aligned and handed

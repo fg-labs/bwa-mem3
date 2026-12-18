@@ -3,7 +3,8 @@
  * the ranks compare, the BWA_MEM3_MPI_* values, the temporary output name and
  * identity marker, the startup order of batch requests, the launcher's process
  * count, and the spool of input
- * bytes the scanner keeps. They are in libbwa.a so that
+ * bytes the scanner keeps. Implemented in mpi_mem_util.cpp and the decoder-free
+ * mpi_tmp_util.cpp; both are in libbwa.a so that
  * the unit tests reach them (test/unit/test_mpi_mem_util.cpp); only
  * bwa-mem3.mpi calls them.
  */
@@ -85,6 +86,20 @@ bool mpi_launcher_size_above_one(char *const *env, std::string *name, std::strin
  * (the caller warns). */
 int mpi_knob_value(const char *value, long long lo, long long hi, long long dflt, bool pow2, long long *out);
 
+/* The index in `choices` (n of them) of a BWA_MEM3_MPI_* setting `value`
+ * (getenv) that names one: NULL or empty gives 0 (the first, the default).
+ * Returns 0 with *out set, or -1 with *out = 0 for any other name (the caller
+ * warns). */
+int mpi_knob_choice(const char *value, const char *const *choices, int n, int *out);
+
+/* ---- Inputs ---------------------------------------------------------------------- */
+
+/* Open `fn`, a direct input, on a rank other than 0 (into *fd, -1 when the
+ * open fails; the caller closes it) and check it: "" when it is a regular
+ * file of `size` bytes, left with a blocking descriptor, else why not. The
+ * open does not block on a FIFO (which is reported as not a regular file). */
+std::string mpi_open_direct(const char *fn, uint64_t size, int *fd);
+
 /* ---- The output ----------------------------------------------------------------- */
 
 /* The directory of `path`: "." for a bare name, "/" for "/name". */
@@ -102,29 +117,41 @@ int mpi_out_fsync(int fd);
  * count the calls and make one fail. */
 extern int (*mpi_fsync_fn)(int fd);
 
+/* Close an owned output descriptor (negative: none), optionally flushing it
+ * first. Always attempt close after a failed flush; never retry close. A peer
+ * disarms temporary cleanup only when both operations succeed; rank 0 keeps
+ * it armed until publication. The caller forgets its writer descriptor even
+ * on error; the separately retained cleanup descriptor stays valid. */
+struct mpi_output_close_t {
+    int flush_error = 0, close_error = 0;
+    bool ok() const { return flush_error == 0 && close_error == 0; }
+};
+mpi_output_close_t mpi_output_close(int fd, bool flush, bool peer);
+
+/* Tests only: the close mpi_output_close calls (close by default). */
+extern int (*mpi_close_fn)(int fd);
+
 /* Point standard error at `fd`, keeping the old one: 0, with a descriptor of
  * the old standard error in *saved; or the errno of the dup or dup2 that
  * failed, with standard error as it was and no descriptor left open by the
  * call (`fd` stays open either way). */
 int mpi_redirect_stderr(int fd, int *saved);
 
-/* Remove the file named by `path` (a NUL-terminated buffer) if it names one:
- * 0 when nothing is left (removed, already gone, or `path` is empty), and
- * `path` is then emptied; else unlink's errno, and `path` is kept so the
- * caller can name what was left. errno is preserved. Safe in a signal
- * handler. */
-int mpi_tmp_remove(char *path);
+struct mpi_output_cookie_t { unsigned char bytes[32]; };
 
-/* The temporary name of output `out` for process `pid`: `out` + ".mpi-tmp." +
- * pid, in the same directory so that rename() replaces `out`. false when
- * that name's last component would be longer than `name_max` bytes (the
- * file system's NAME_MAX), or the whole longer than `path_max` - 1. */
-bool mpi_tmp_name(const std::string &out, long pid, long name_max, size_t path_max, std::string *tmp);
+/* The temporary name of output `out`: `out` + ".mpi-tmp.<pid>.<nonce>",
+ * with all 256 nonce bits in hex. Generate a fresh nonce per run with
+ * mpi_output_cookie_generate, retain it for the compact fallback, and share
+ * the resulting name with every rank. false when the last component exceeds
+ * `name_max` (0: unknown), or the whole exceeds `path_max` - 1. */
+bool mpi_tmp_name(const std::string &out, long pid, const mpi_output_cookie_t &nonce,
+                  long name_max, size_t path_max, std::string *tmp);
 
-/* The output's temporary name: try mpi_tmp_name's suffix first, then a compact
- * "bwa-mem3.mpi-tmp.<pid>" in the same directory. false when neither fits.
+/* Try mpi_tmp_name first, then "bwa-mem3.mpi-tmp.<pid>.<nonce>" in the
+ * same directory. false when neither fits. The same nonce is used in both.
  * Creation must still use O_EXCL: a name that fits need not be available. */
-bool mpi_output_tmp_name(const std::string &out, long pid, long name_max, size_t path_max, std::string *tmp);
+bool mpi_output_tmp_name(const std::string &out, long pid, const mpi_output_cookie_t &nonce,
+                         long name_max, size_t path_max, std::string *tmp);
 
 /* ---- Shared-output identity -------------------------------------------------------
  * Whether every peer's output descriptor is rank 0's temporary file. A fresh
@@ -159,7 +186,6 @@ int mpi_output_peer_open(const char *path, double wait_s, double poll_s, int *fd
 extern void (*mpi_retry_hook)(void *ctx);
 extern void *mpi_retry_hook_ctx;
 
-struct mpi_output_cookie_t { unsigned char bytes[32]; };
 /* A fresh marker from `entropy` (getentropy's contract), or from
  * /dev/urandom when that fails: 0 or the device's errno.
  * mpi_output_cookie_generate uses the system's getentropy. */
@@ -176,6 +202,56 @@ int mpi_output_cookie_write(int fd, const mpi_output_cookie_t &cookie);  /* pwri
  * once. Other bytes are another file: MPI_ID_MISMATCH without waiting. */
 int mpi_output_cookie_await(int fd, const char *path, const mpi_output_cookie_t &cookie, double wait_s,
                             double poll_s);
+
+/* What mpi_tmp_remove_if_same and mpi_tmp_remove return when they unlinked
+ * the file (negative, so no errno, EPERM's 1 included, can be taken for it). */
+constexpr int MPI_TMP_REMOVED = -1;
+
+/* Check that `path` names the file open on `fd` (same device and inode),
+ * then unlink it. This is NOT an atomic compare-and-unlink: replacement
+ * between stat and unlink is not protected against. Cooperating runs use
+ * fresh unpredictable names rather than reselecting a previous run's name.
+ * MPI_TMP_REMOVED when it unlinked the file; 0 when there was nothing to do
+ * (`path` empty, `fd` negative, the file already gone, or another file at
+ * that name); otherwise the errno of the failed fstat, stat or unlink. errno
+ * is preserved. Only fstat, stat and unlink: safe in a signal handler and in
+ * an exit handler. */
+int mpi_tmp_remove_if_same(const char *path, int fd);
+
+/* ---- Removing the temporary output on a failure ----------------------------------
+ * A rank that may remove rank 0's temporary output when the run fails holds
+ * the right to, from mpi_tmp_arm to mpi_tmp_disarm: rank 0 from creating the
+ * file until it is renamed to its name, a peer from verifying that it shares
+ * the file until its own flush and close of it succeeded (a failed one leaves
+ * it armed, so its failure removes the file even when rank 0 cannot). The
+ * right is a descriptor of its own of that file: it prevents inode reuse,
+ * and the identity check rejects a replacement already present at stat.
+ * Each run's 256-bit random nonce (normal and compact names alike) makes
+ * name reuse by cooperating jobs negligibly likely, including equal PIDs
+ * on different hosts. stat + unlink is not atomic and does not defend
+ * against arbitrary external renames/replacements of a known path. One file
+ * per process. All entropy and name construction precede arming; removal
+ * allocates nothing, takes no locks, and performs no waits. */
+
+/* Arm: remember `path` and a descriptor of its own (close-on-exec) of the file
+ * open on `fd`, which the caller may close. 0, ENAMETOOLONG when the path does
+ * not fit, or the errno of the failed dup (then not armed). Not for a signal
+ * handler. */
+int mpi_tmp_arm(const char *path, int fd);
+
+/* Give up the right (the file was renamed to its name, or this peer's part of
+ * it is closed): nothing for mpi_tmp_remove to do. Not for a signal handler. */
+void mpi_tmp_disarm(void);
+
+/* On a failure: when armed, disarm, check identity and then unlink the path
+ * (mpi_tmp_remove_if_same, non-atomically); its result, or 0 when not armed. A failure
+ * (a positive errno) leaves the file, and its name in mpi_tmp_path for the
+ * caller to report. Safe in a signal handler and an exit handler, and at most
+ * once per arming: a second call, or one racing it, finds nothing to do. */
+int mpi_tmp_remove(void);
+
+/* The path last armed ("" before any), which a failed mpi_tmp_remove left. */
+const char *mpi_tmp_path(void);
 
 /* Why a peer could not verify the shared output file, for rank 0's warning:
  * plain words for the MPI_ID_* results and a refused link, the system's text

@@ -372,7 +372,9 @@ reviews:
         rs_copy does, are correct); a memory buffer not released
         exactly once; the callback called again after RS_SEG_END or an error; a
         segment after one marked input_end read on instead of rejected; the
-        segment-start check not done with the parser's fr_segment_head_byte.
+        segment-start check not done with the parser's fr_segment_head_byte;
+        a checked segment (check_crc) whose last bytes reach the parser before
+        its CRC-32 is compared, or a mismatch not an error.
         test/read_source_test.c serves batches from cohort_scan_next in any
         subset and order (batch 0 first and a last batch last, as the contract
         requires) and compares them with the reader's; confirm it still covers
@@ -489,7 +491,7 @@ reviews:
         merged and jointly written output with the ordinary run's, including
         a leg whose requests for a batch wait for the earlier batches; confirm
         both still cover the change.
-    - path: "src/{mpi_mem,mpi_mem_util,dist_fingerprint}.{cpp,h}"
+    - path: "src/{mpi_mem,mpi_mem_util,mpi_tmp_util,dist_fingerprint}.{cpp,h}"
       instructions: >-
         The MPI driver (bwa-mem3.mpi only, make USE_MPI=1) and the settings
         fingerprint every rank compares with rank 0's. Rank 0 scans the input,
@@ -517,11 +519,17 @@ reviews:
         the actual retained regular descriptor, peer writes before that check,
         or the marker removed before every peer checked it; loaded contig names,
         annotations, effective ALT flags or ALT projection/exclusion table
-        contents omitted because a supplied -H header happens to match.
+        contents omitted because a supplied -H header happens to match; an
+        input read directly (each rank preads its batch's [ubeg, uend)) that
+        is not a regular file opened at its start that rank 0's reader reads
+        as plain text, a rank that cannot open it, or sees another size, not
+        stopping the run, or a direct segment served without the CRC-32 of
+        rank 0's bytes to check (read_source check_crc); hashing on the
+        scanner thread, which bounds the run.
         The knob parsers
-        (BWA_MEM3_MPI_OUT_BLOCK, _WINDOW, _FSYNC) read on rank 0 only must
+        (BWA_MEM3_MPI_OUT_BLOCK, _WINDOW, _FSYNC, _INPUT) read on rank 0 only must
         reject malformed values with a warning and the default. Logic that
-        needs no MPI belongs in src/mpi_mem_util.cpp, where unit tests reach
+        needs no MPI belongs in src/mpi_mem_util.cpp or src/mpi_tmp_util.cpp, where unit tests reach
         it. test/unit/test_dist_fingerprint.cpp and
         test/unit/test_mpi_mem_util.cpp check the MPI-free parts, and
         test/regression/mpi_identity.sh compares 1 to 4 ranks with the
