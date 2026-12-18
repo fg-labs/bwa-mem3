@@ -42,10 +42,12 @@ SIMD runtime: avx512bw (BWAMEM3_FORCE_TIER unset)
 mimalloc 3.4.5 (active)
 ```
 
-- **version line** — bwa-mem3's release string, derived from
-  `git describe` at build time and stored as `PACKAGE_VERSION` in the
-  binary. When building from a tarball without git history, the
-  fallback value is set via `FG_LABS_VERSION_FALLBACK` at compile time.
+- **version line** — bwa-mem3's release string, stored as
+  `PACKAGE_VERSION` in the binary. `scripts/version.sh` builds it at
+  compile time from `version.txt`, plus `-<sha>`, `-dirty` or both in a
+  git checkout that is not cleanly at the release tag; a source tarball
+  prints the bare version. See
+  [Version stamping](../developer-guide/release.md#version-stamping).
 - **`Compiler:`** — the toolchain that compiled the binary, reported
   from the compiler's own preprocessor macros: `clang`, `gcc`, `icpx`
   (Intel oneAPI), or `icpc` (Intel Classic). bwa-mem3 runs ~5–10%

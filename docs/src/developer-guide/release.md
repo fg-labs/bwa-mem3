@@ -10,15 +10,15 @@ The Makefile computes the build's version string from it at parse time:
 
 ```makefile
 # version.txt is the single source of truth; scripts/version.sh reads it
-# and appends an informational git-describe-style dev suffix.
+# and appends an informational -<sha> / -dirty dev suffix.
 VERSION_STRING := $(shell scripts/version.sh)
 ```
 
-[`scripts/version.sh`](https://github.com/fg-labs/bwa-mem3/blob/main/scripts/version.sh) reads the base version from `version.txt` and, when git is available, appends a dev suffix that surfaces how far the working tree is from the matching tag:
+[`scripts/version.sh`](https://github.com/fg-labs/bwa-mem3/blob/main/scripts/version.sh) reads the base version from `version.txt` and, when git resolves the source root as the top level of a repository of its own (a clone, worktree or submodule), appends a dev suffix that surfaces how far the working tree is from the matching tag:
 
 | Working-tree state | Example string |
 |---|---|
-| Source tarball / shallow clone (no git) | `0.4.0` |
+| No git, or the source root is not a repository's top level (a source tarball, even inside another work tree) | `0.4.0` |
 | Clean and exactly at tag `v0.4.0` | `0.4.0` |
 | Clean, not at the tag | `0.4.0-3f7ab2e` |
 | Uncommitted changes at the tag | `0.4.0-dirty` |
@@ -233,7 +233,8 @@ Releases are not tagged by hand. The [`.github/workflows/release.yml`](https://g
 > A source tarball has no git history, so `scripts/version.sh` cannot append a
 > dev suffix — but it still reads the git-tracked `version.txt`, so a `make`
 > from the tarball prints the bare base version (e.g. `0.4.0`) with no further
-> action needed.
+> action needed. This holds even when the tarball is unpacked inside another
+> git work tree: the script only uses a `.git` at the source root.
 
 ## Post-release verification
 
