@@ -49,7 +49,26 @@ bwa-mem3 mem --bam -t 16 ref.fa R1.fq.gz R2.fq.gz | samtools sort -@ 8 -o out.ba
 
 # Compressed BAM — useful when the output is the final file
 bwa-mem3 mem --bam=6 -t 16 ref.fa R1.fq.gz R2.fq.gz > out.bam
+
+# CRAM 3.1, unsorted — pipe uncompressed BAM to samtools
+bwa-mem3 mem --bam -t 16 ref.fa R1.fq.gz R2.fq.gz \
+  | samtools view -C -T ref.fa --output-fmt-option version=3.1 -@ 8 -o out.cram -
+
+# CRAM 3.1, coordinate-sorted (in samtools sort, -T is a temp-file prefix;
+# the reference is --reference)
+bwa-mem3 mem --bam -t 16 ref.fa R1.fq.gz R2.fq.gz \
+  | samtools sort -O cram,version=3.1 --reference ref.fa -@ 8 -o out.cram -
 ```
+
+bwa-mem3 does not write CRAM itself. To store its output as CRAM, pipe
+uncompressed BAM to `samtools view -C` as above, or to
+`samtools sort -O cram --reference ref.fa` when the output should be sorted.
+The CRAM encoder is the same htslib code either way. In the pipe it runs in the
+samtools process on its own `-@` threads, separate from bwa-mem3's `-t` pool,
+though both share the host's cores. `--bam` (level 0) keeps bwa-mem3's side of
+the hand-off small: records are packed straight to BAM, with no SAM text to
+format or parse, and level 0 skips deflate. Current samtools already writes
+CRAM 3.1 by default; the `version=3.1` option matters only on older releases.
 
 ## SAM header
 
