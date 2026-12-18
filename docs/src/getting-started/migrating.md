@@ -89,8 +89,14 @@ with `--compat`, overridable via `--compat-allow-divergent`), and `--tie-break n
 position, also a hard error with `--compat`), and `--alt-project keep-alt|primary` (opt-in; lets ALT
 haplotypes decide where a read is placed, writing it on the primary assembly, and with
 `primary` leaves every ALT contig out of the header and alignment fields, though the `XL:Z`/`OA:Z`
-provenance tags still name them; also a hard error with `--compat`). See the
-[CLI reference](../cli/mem.md).
+provenance tags still name them; also a hard error with `--compat`), and
+`--insert-size-file FILE` (opt-in; pairs every batch against the insert-size
+distribution the new `bwa-mem3 pestat` subcommand estimated once from a sample of
+the whole input, so the distribution no longer depends on `-K`, `-t` or input
+order; equal-score pairings still follow input position unless `--tie-break name`
+is also given; a file with FF, RF or RR estimated, or FR std 0, is a hard error
+with `--compat`).
+See the [CLI reference](../cli/mem.md) and [pestat](../cli/pestat.md).
 
 Other opt-in flags that leave default output unchanged: `--md short|none` (a
 shorter `MD` under `--meth`, or none at all), `--seed-order local-longest`

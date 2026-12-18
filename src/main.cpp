@@ -56,6 +56,7 @@ int usage()
     fprintf(stderr, "  shm           load/list/drop the index in POSIX shared memory\n");
     fprintf(stderr, "  re-sa         resample an existing index's on-disk SA table to a new rate\n");
     fprintf(stderr, "  tsa16         build an index's text-sampled SA (for mem --low-memory)\n");
+    fprintf(stderr, "  pestat        estimate the insert-size distribution once (for mem --insert-size-file)\n");
     fprintf(stderr, "  version       print version number\n");
     fprintf(stderr, "Run `bwa-mem3 <command> --help` for command-specific options.\n");
     return 1;
@@ -271,6 +272,7 @@ int main(int argc, char* argv[])
             "--seed-order", "--compat", "--md", "--tie-break", "--bam-threads",
             "--ks-dedup", "--extend-tie-frac", "--extend-tie-floor",
             "--alt-project", "--alt-project-min-gap", "--alt-project-exclude-bed",
+            "--insert-size-file",
 #ifdef STAGE_PROF
             "--profile",
 #endif
@@ -421,6 +423,8 @@ int main(int argc, char* argv[])
     {
         return main_resa(argc - 1, argv + 1);
     }
+    else if (strcmp(argv[1], "pestat") == 0)
+        return main_pestat(argc - 1, argv + 1);
     else {
         fprintf(stderr, "ERROR: unknown command '%s'\n", argv[1]);
         return 1;

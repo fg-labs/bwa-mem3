@@ -2390,6 +2390,18 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/fixed_insert_slice_identity.sh
 
+      - name: pestat estimates the insert size once; mem --insert-size-file fixes it across -K, -t and input order
+        # mem estimates the insert-size distribution per batch, so an input whose
+        # insert sizes change along the file pairs differently at another -K or
+        # input order. pestat estimates it once from a read-name-hash sample and
+        # --insert-size-file pins it (#888). The fixture is generated inline.
+        # samtools is installed above, so a missing samtools fails the step
+        # instead of skipping the cross-check against `samtools view -s`.
+        run: |
+          PESTAT_REQUIRE_SAMTOOLS=1 \
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/pestat_insert_size_file.sh
+
       - name: Cohort ramp values are validated (flag and environment alike)
         # --cohort-ramp-first takes plain bases, and atoll("16M") is 16 -- a
         # positive value, so an unvalidated parse configures a 16-BYTE first
@@ -3415,6 +3427,18 @@ jobs:
         # instrumented binary on the committed synthetic reference. Without
         # samtools its --bam decode check reports SKIP:; the matrix rows run it.
         run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/mem_io_cli.sh
+
+      - name: Run pestat and mem --insert-size-file with coverage
+        # src/pestat.cpp (the sampler, the estimate and the -o writer) runs only
+        # inside `bwa-mem3 pestat`, and mem's --insert-size-file parsing and
+        # checks only inside `bwa-mem3 mem`; the unit binary covers the file
+        # reader alone. This regression drives both with the instrumented binary
+        # on its generated fixtures. samtools is installed above, so its
+        # cross-check runs rather than reporting SKIP:.
+        run: |
+          PESTAT_REQUIRE_SAMTOOLS=1 \
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/pestat_insert_size_file.sh
 
       - name: Run output write and sync failures with coverage
         # The SAM, --meth and --bam writers' write, open and close error paths
