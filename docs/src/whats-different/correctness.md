@@ -1071,6 +1071,35 @@ arm, lane compaction off and on: the 128-bit kernel on arm64, the build's AVX2 o
 kernel on x86) and `test/regression/mem_extend_cli.sh` (`-B 128` clips a mismatch three bases
 from either end of the read, on both strands).
 
+## An empty read was written with an empty SEQ column (PR #1008) {#empty-read-seq}
+
+A read with no bases (as trimmers leave) was written in SAM text as
+`empty 4 * 0 0 * * 0 0 <empty> *`: an empty SEQ column, where SAM requires `*` or at least one
+base. bwa 0.7.19 and bwa-mem2 v2.2.1 write the same empty column. `--bam` already stored it as
+`*`, so the two containers disagreed. Readers split on this: htslib (`samtools view`) accepts the
+record and reads SEQ as `*`, but htsjdk's SAM text reader rejects it under strict validation,
+Picard's default, with `SAMFormatException: ... Empty field at position 9 (zero-based)`, so
+`picard SamFormatConverter` or `ViewSam` stops at the first empty read
+(`VALIDATION_STRINGENCY=LENIENT` only warns).
+
+`mem_aln2sam` now writes `*` for SEQ when the read has no bases, as it does for secondary records;
+QUAL was already `*`. Only empty reads change, in SEQ alone: an unmapped read, or the empty end of
+a pair, keeps its FLAG, RNEXT, PNEXT and TLEN, and every read with bases is byte-identical by
+construction, since the new condition is the read's length. Measured on 2,000 simulated 150 bp
+pairs on a 1 Mb synthetic reference with 15 empty reads in each file (30 empty ends; single-end,
+paired-end, and both under `--compat=bwa-mem` and `--compat=bwa-mem2`), and on FASTA reads with two
+empty records against `test/fixtures/phix.fa` (default and both `--compat` targets), on an Apple M1
+Max (arm64 NEON tier, Apple clang 21): the SAM minus `@PG` differs from the previous build only in
+the SEQ column of the empty reads, and `--bam` output is unchanged. This applies under both
+`--compat` targets too, so for empty reads they no longer match bwa and bwa-mem2 byte for byte. The
+reader behavior above was checked with Picard 3.5.0 and samtools.
+
+Pinned by the empty-read legs of `test/regression/mem_io_cli.sh`: a single-end empty read (FLAG 4,
+no position, SEQ and QUAL `*`), and pairs with an empty read 2 beside a forward and a
+reverse-strand read 1, an empty read 1 beside a mapped read 2, and both ends empty (SEQ and QUAL
+`*` on the empty ends, FLAG and the mate fields as before), also under `--compat=bwa-mem` and
+`--compat=bwa-mem2`; `--bam` decodes to the same SAM text.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1130,6 +1159,7 @@ shipped, because parity with that release is its contract (see
 | Short-window mate rescue accepted unsafe gap costs | [#897](https://github.com/fg-labs/bwa-mem3/pull/897) | — | fork-only, also under `--compat`; unsafe selected-width gap costs now use the scalar reference on short windows too; default and safe-cost routing unchanged |
 | Scalar local SW missed stripe-crossing insertions at `-O x,0` | [#886](https://github.com/fg-labs/bwa-mem3/pull/886) | — | fork-only, also under `--compat` (an insertion gap open of 0 when insertion gap costs fit the kernel's unsigned lane; `--meth` scalar mate rescue, the conversion-blind reprice, and the short-seed screen, at the default `-W` only on reads over 724 bp; positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger costs wrap, and their output can change too) |
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
+| An empty read was written with an empty SEQ column | [#1008](https://github.com/fg-labs/bwa-mem3/pull/1008) | — | fork-only, also under `--compat` (zero-length reads only: SEQ is now `*`, as `--bam` already wrote, where bwa and bwa-mem2 write an empty column that htsjdk rejects; every read with bases byte-identical) |
 
 ---
 
