@@ -1672,6 +1672,24 @@ std::string stage_stderr(const Names &n, const std::string &prefix, bool huge, i
     return slurp(path);
 }
 
+// 5b. With -u, restaging a complete POSIX segment must ask for the SA rate it
+//     holds (phiX's disk rate, 3, which a -u that is not denser stages): -u 1
+//     is refused and leaves the segment as it was, -u 3 is a no-op.
+void check_restage_other_sa() {
+    Names n({"sa"});
+    const std::string prefix = n.prefix("sa");
+    CHECK(exited(wait_status(spawn_stage(prefix, HOOK_NONE)), 0));
+    for (const int u : {1, 3}) {
+        g_sa_target = u;
+        const std::string err = stage_stderr(n, prefix, /*huge=*/false, u == 1 ? 1 : 0);
+        g_sa_target = -1;
+        CHECK(has(err, "is already in shm with SA sample-rate shift 3;") == (u == 1));
+    }
+    CHECK(entries() == std::vector<std::string>{"sa"});
+    check_attach_matches(prefix);
+    std::printf("ok 5b restage with another -u is refused\n");
+}
+
 // The stage was killed mid-pack and left what a 1 GB stage must leave: an
 // incomplete stub that names the segment its stager created. A stage that died
 // of another signal, or was not a 1 GB stage, does not count.
@@ -3258,6 +3276,7 @@ int main(int argc, char *argv[]) {
         check_pack_failure();
         check_destroy_during_stage();
         check_restage_noop();
+        check_restage_other_sa();
         check_wait_deadline();
         check_not_ours();
         check_bad_and_undersized();
