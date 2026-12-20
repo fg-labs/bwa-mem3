@@ -128,21 +128,20 @@ int main()
     reads << "@r\nACGT\n+\nIIII\n";
     reads.close();
     bool ok = true;
+    // The .ann's own check (its contigs must tile the header length) refuses every
+    // case below first, still before any large allocation; the FM-file mismatch
+    // message is covered by test/unit/test_fmi_bwt_matches_ann.cpp.
     for (const int64_t length : {1LL << 48, 1LL << 36}) {
         small_index(prefix, false);
         small_index(seed, true);
         metadata(prefix, length, false);
-        ok = refuses(prefix, err, Load::Stage, "inconsistent reference length") && ok;
-        ok = refuses(prefix, err, Load::Mem, "inconsistent reference length") && ok;
-        ok = refuses(prefix, err, Load::Pac, ".pac is") && ok;
+        ok = refuses(prefix, err, Load::Stage, "the contig lengths add up to") && ok;
+        ok = refuses(prefix, err, Load::Mem, "the contig lengths add up to") && ok;
+        ok = refuses(prefix, err, Load::Pac, "the contig lengths add up to") && ok;
         small_index(prefix, false);
         metadata(seed, length, true);
-        ok = refuses(prefix, err, Load::Stage, "inconsistent reference length") && ok;
+        ok = refuses(prefix, err, Load::Stage, "the contig lengths add up to") && ok;
     }
-    // Matching header lengths alone are insufficient: the seed FM file is small.
-    metadata(prefix, 1LL << 35, false);
-    metadata(seed, 1LL << 36, true);
-    ok = refuses(prefix, err, Load::Stage, "do not belong together") && ok;
     if (ok) puts("PASS: meth metadata rejects inconsistent lengths before large allocations");
     return ok ? 0 : 1;
 }
