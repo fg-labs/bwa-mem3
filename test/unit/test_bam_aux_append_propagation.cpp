@@ -227,7 +227,7 @@ TEST_CASE("aux: -C integer tags keep their value across the whole SAM range"
     RefFixture  ref;
     ReadFixture read("XA:i:4294967295\tXB:i:2147483648\tXC:i:3000000000\tXD:i:-5"
                      "\tXE:i:4294967296\tXF:i:-2147483649\tXG:i:2147483647"
-                     "\tXH:i:-2147483648\tXX:Z:after");
+                     "\tXH:i:-2147483648\tXI:i:abc\tXX:Z:after");
 
     bam1_t *b = bam_writer_alloc();
     REQUIRE(b != nullptr);
@@ -252,6 +252,7 @@ TEST_CASE("aux: -C integer tags keep their value across the whole SAM range"
     }
     CHECK(bam_aux_get(b, "XE") == nullptr);
     CHECK(bam_aux_get(b, "XF") == nullptr);
+    CHECK(bam_aux_get(b, "XI") == nullptr); // not a number
     uint8_t *xx = bam_aux_get(b, "XX");
     REQUIRE(xx != nullptr);
     CHECK(std::string(bam_aux2Z(xx)) == "after");
