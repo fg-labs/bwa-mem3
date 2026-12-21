@@ -519,10 +519,10 @@ LDFLAGS += $(HTSLIB_static_LDFLAGS)
 # Non-kernel objects: always compiled once at the baseline ISA and linked into
 # libbwa.a on every build (arm64 and x86 alike). src/offset_writer.o,
 # src/text_chunks.o (the offset writer for a run split over several processes,
-# and the buffer list it writes from) and src/cohort_sink.o (the in-memory SAM
-# text stream for such a run) are used by no code in bwa-mem3 yet, so the
-# linker leaves them out of the binary; they are in the library for the unit
-# tests, which link libbwa.a.
+# and the buffer list it writes from), src/cohort_sink.o (the in-memory SAM
+# text stream for such a run) and src/cohort_coord.o (the run's coordinator)
+# are used by no code in bwa-mem3 yet, so the linker leaves them out of the
+# binary; they are in the library for the unit tests, which link libbwa.a.
 OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/kstring.o src/bntseq.o src/bwamem.o src/seed_order.o src/profiling.o \
 			src/compat_target.o \
@@ -535,7 +535,8 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o src/fatal_exit.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
 			src/rescue_band_avx512.o src/alt_lift.o src/pestat.o src/pestat_file.o \
-			src/fastq_list.o src/offset_writer.o src/text_chunks.o src/cohort_sink.o
+			src/fastq_list.o src/offset_writer.o src/text_chunks.o src/cohort_sink.o \
+			src/cohort_coord.o
 
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
 # and linked directly via KERNEL_TIER_OBJS_LINK. The dispatch wrappers in
