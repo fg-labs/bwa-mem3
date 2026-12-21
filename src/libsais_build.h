@@ -54,8 +54,9 @@ LibsaisBuildOpts libsais_build_opts_from_env();
 // The memory-budget check for a libsais build over a doubled text of length
 // `N`. Returns 0 when the estimate fits opts.max_memory_bytes (or no budget is
 // set); otherwise reports the shortfall on stderr and returns 3, the exit code
-// `index` uses for a rejected budget. libsais_build_fm_index runs this itself;
-// it is exposed so `index` can run the same check before it writes any output.
+// `index` uses for a rejected budget. libsais_build_fm_index runs it before it
+// writes anything, and `index` relies on that: its FM build writes into a
+// staging directory, so a refused build leaves the files at the prefix alone.
 int libsais_check_budget(int64_t N, const LibsaisBuildOpts& opts);
 
 // Build the bwa-mem3 FM index via libsais's generalized-suffix-array
