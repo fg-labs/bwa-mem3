@@ -1831,12 +1831,58 @@ fi
 # neither guard firing. DRY_RUN detects -n at parse time so the recursion is
 # dropped from the recipe: a dry run then performs no sub-make and no clobber.
 DRY_RUN := $(findstring n,$(firstword -$(MAKEFLAGS)))
-$(HTS_LIB): | check-htscodecs-fragment
+
+# Shell fragment shared by the three source stamps: sets src to the checked-out
+# commit of submodule $(1) or, when it has no git metadata or git fails there (a
+# copied tree whose .git file points nowhere, git refusing a directory it calls
+# dubious), to the line of header $(2) that defines $(3). Git's repository
+# variables (GIT_DIR and the rest, as `git rev-parse --local-env-vars` lists them)
+# are cleared first: inherited from a caller such as a git hook, they would make
+# git report the parent repository's commit. A git failure is reported, because
+# the version line misses bumps between releases.
+SOURCE_ID = src=; unset $$(git rev-parse --local-env-vars 2>/dev/null); \
+	if [ -e $(1)/.git ]; then \
+		src=$$(git -C $(1) rev-parse HEAD 2>/dev/null) || src=; \
+		[ -n "$$src" ] || echo "warning: git rev-parse HEAD failed in $(1); recording the $(3) line of $(2) instead, which misses bumps between releases" >&2; \
+	fi; \
+	[ -n "$$src" ] || src=$$(grep '^\#define $(3) ' $(2))
+
+# Same source stamp as $(MIMALLOC_STAMP) below, for htslib: its submodule commit
+# (see SOURCE_ID), the commit of its nested htscodecs submodule, and the configure
+# options. When it changes, config.mk and the archive are removed, so the recipe
+# below reruns configure and rebuilds the archive, which then ends up newer than
+# the stamp. They are removed before the new stamp is moved into place: a run
+# interrupted in between leaves the old stamp, so the next run removes them
+# again rather than recording flags the kept config.mk never applied. It sits in
+# ext/, not ext/htslib, so it never shows as untracked
+# content in the submodule. Being reached from the -include'd htslib_static.mk, it
+# would be remade for real even under -n, so a dry run drops its recipe too
+# (DRY_RUN above), as the CMake stamps below do.
+HTS_STAMP = ext/.htslib-source
+HTS_CONFIGURE_FLAGS = --disable-lzma --disable-libcurl --disable-gcs \
+                      --disable-s3 --disable-plugins --disable-bz2
+$(HTS_STAMP): FORCE
+ifeq ($(DRY_RUN),)
+	@if [ -f ext/htslib/htslib/hts.h ]; then \
+		$(call SOURCE_ID,ext/htslib,ext/htslib/htslib/hts.h,HTS_VERSION); \
+		codecs=; [ ! -e ext/htslib/htscodecs/.git ] || codecs=$$(git -C ext/htslib/htscodecs rev-parse HEAD 2>/dev/null) || codecs=; \
+		printf '%s\n' "$$src" "$$codecs" '$(strip $(HTS_CONFIGURE_FLAGS))' > $@.tmp; \
+		if ! cmp -s $@.tmp $@ 2>/dev/null; then rm -f ext/htslib/config.mk $(HTS_LIB) && mv $@.tmp $@; \
+		else rm -f $@.tmp; fi; \
+	fi
+endif
+
+# autoreconf backs up each generated file it replaces as <file>~ (configure~ and
+# config.h.in~ after a bump that changes configure.ac; the aux scripts when a newer
+# autoconf updates them). htslib's .gitignore does not cover those, so they are
+# removed here, or a bump would leave untracked files in the submodule. The suffix
+# is pinned because autoreconf takes it from SIMPLE_BACKUP_SUFFIX when that is set.
+HTS_AUTORECONF_BACKUPS = configure~ config.h.in~ config.guess~ config.sub~ install-sh~
+$(HTS_LIB): $(HTS_STAMP) | check-htscodecs-fragment
 ifeq ($(DRY_RUN),)
 	cd ext/htslib && \
-	    ([ -f config.mk ] || (autoreconf -i && \
-	        ./configure --disable-lzma --disable-libcurl --disable-gcs \
-	                    --disable-s3 --disable-plugins --disable-bz2)) && \
+	    ([ -f config.mk ] || (SIMPLE_BACKUP_SUFFIX='~' autoreconf -i && rm -f $(HTS_AUTORECONF_BACKUPS) && \
+	        ./configure $(HTS_CONFIGURE_FLAGS))) && \
 	    $(MAKE) libhts.a htslib_static.mk
 endif
 	@$(HTSCODECS_FRAGMENT_CHECK)
@@ -1857,8 +1903,17 @@ check-htscodecs-fragment:
 # the restart, leaving the include variables empty at link time.
 # Must be placed after the default goal (myall / all) so it doesn't
 # accidentally become the default goal of `make` with no arguments.
+#
+# Not declared for a goal list of clean and print-* targets only, which link
+# nothing: without the rule the -include just reads the file when it is there.
+# With it, a stale $(HTS_STAMP) after a submodule bump would make `make clean`
+# (or `make print-OBJS`) reconfigure and rebuild htslib first, and a fresh tree
+# would build htslib just to print a variable.
+HTS_STATIC_MK_GOALS := $(filter-out $(FLOOR_EXEMPT_GOALS) print-%,$(MAKECMDGOALS))
+ifneq ($(if $(strip $(MAKECMDGOALS)),$(strip $(HTS_STATIC_MK_GOALS)),default),)
 ext/htslib/htslib_static.mk: $(HTS_LIB)
 	@:
+endif
 
 # libsais: compile the two C sources we use (libsais.c + libsais64.c) as
 # plain .o files. OpenMP enabled via LIBSAIS_OPENMP so libsais64_gsa_omp
@@ -1886,20 +1941,27 @@ $(LIBSAIS_DIR)/src/%.o: $(LIBSAIS_DIR)/src/%.c
 
 # Records which mimalloc source the cached build tree was made from: the
 # checked-out submodule commit (or, with no git metadata, e.g. a source tarball,
-# the MI_MALLOC_VERSION line of its header) plus the CMake flags. Rewritten only
-# when that changes, the same write-only-if-changed trick as $(FLAGS_STAMP), so
+# or when git fails there, the MI_MALLOC_VERSION line of its header; see
+# SOURCE_ID) plus the CMake flags. Rewritten only when that changes, the same
+# write-only-if-changed trick as $(FLAGS_STAMP), so
 # bumping the submodule (`git submodule update`) rebuilds the library instead of
 # relinking the old one. With the submodule not checked out it writes nothing,
-# and the rule below prints the submodule hint.
+# and the rule below prints the submodule hint. Skipped under -n (DRY_RUN): a dry
+# run would otherwise take the FORCE'd stamp as remade, count the library out of
+# date, and run the recipe's cmake and $(MAKE) line for real, since make runs any
+# line naming $(MAKE) even under -n. The library rule drops that line under -n as
+# well, for a library that is out of date anyway (one built before the stamp
+# existed has no stamp).
 MIMALLOC_STAMP = $(MIMALLOC_BUILD)/.bwa-mem3-source
 $(MIMALLOC_STAMP): FORCE
+ifeq ($(DRY_RUN),)
 	@if [ -f $(MIMALLOC_SRC)/CMakeLists.txt ]; then \
 		mkdir -p $(MIMALLOC_BUILD); \
-		if [ -e $(MIMALLOC_SRC)/.git ]; then src=$$(git -C $(MIMALLOC_SRC) rev-parse HEAD); \
-		else src=$$(grep '^#define MI_MALLOC_VERSION ' $(MIMALLOC_SRC)/include/mimalloc.h); fi; \
+		$(call SOURCE_ID,$(MIMALLOC_SRC),$(MIMALLOC_SRC)/include/mimalloc.h,MI_MALLOC_VERSION); \
 		printf '%s\n' "$$src" '$(strip $(MIMALLOC_CMAKE_FLAGS))' > $@.tmp; \
 		if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi; \
 	fi
+endif
 
 # Build mimalloc via its own CMake system and cache the build tree under
 # ext/mimalloc/build. Runs when the library is missing or $(MIMALLOC_STAMP)
@@ -1911,21 +1973,39 @@ $(MIMALLOC_LIB): $(MIMALLOC_STAMP)
 		echo "ERROR: $(MIMALLOC_SRC) is empty. Run: git submodule update --init --recursive"; \
 		exit 1; \
 	fi
+ifeq ($(DRY_RUN),)
 	find $(MIMALLOC_BUILD) -mindepth 1 -maxdepth 1 ! -name $(notdir $(MIMALLOC_STAMP)) -exec rm -rf {} +
 	cd $(MIMALLOC_BUILD) && cmake $(MIMALLOC_CMAKE_FLAGS) .. && $(MAKE)
+endif
 
-# Build zlib-ng via its own CMake system, mirroring the mimalloc rule above.
-# Shells out to cmake once and caches the build tree under ext/zlib-ng/build;
-# produces libz-ng.a (zng_* symbols) plus the generated zconf-ng.h /
-# zlib_name_mangling-ng.h headers in the build dir. Only depended on when
-# ZLIBNG_USE_VENDORED=1 (the default).
-$(ZLIBNG_LIB):
+# Same source stamp as $(MIMALLOC_STAMP), for zlib-ng (with no git metadata, or
+# when git fails there, the ZLIBNG_VERSION line of its header template), skipped
+# under -n the same way.
+ZLIBNG_STAMP = $(ZLIBNG_BUILD)/.bwa-mem3-source
+$(ZLIBNG_STAMP): FORCE
+ifeq ($(DRY_RUN),)
+	@if [ -f $(ZLIBNG_SRC)/CMakeLists.txt ]; then \
+		mkdir -p $(ZLIBNG_BUILD); \
+		$(call SOURCE_ID,$(ZLIBNG_SRC),$(ZLIBNG_SRC)/zlib-ng.h.in,ZLIBNG_VERSION); \
+		printf '%s\n' "$$src" '$(strip $(ZLIBNG_CMAKE_FLAGS))' > $@.tmp; \
+		if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi; \
+	fi
+endif
+
+# Build zlib-ng via its own CMake system, mirroring the mimalloc rule above
+# (including the empty build tree when $(ZLIBNG_STAMP) changed). Caches the
+# build tree under ext/zlib-ng/build; produces libz-ng.a (zng_* symbols) plus
+# the generated zconf-ng.h / zlib_name_mangling-ng.h headers in the build dir.
+# Only depended on when ZLIBNG_USE_VENDORED=1 (the default).
+$(ZLIBNG_LIB): $(ZLIBNG_STAMP)
 	@if [ ! -f $(ZLIBNG_SRC)/CMakeLists.txt ]; then \
 		echo "ERROR: $(ZLIBNG_SRC) is empty. Run: git submodule update --init --recursive"; \
 		exit 1; \
 	fi
-	mkdir -p $(ZLIBNG_BUILD)
+ifeq ($(DRY_RUN),)
+	find $(ZLIBNG_BUILD) -mindepth 1 -maxdepth 1 ! -name $(notdir $(ZLIBNG_STAMP)) -exec rm -rf {} +
 	cd $(ZLIBNG_BUILD) && cmake $(ZLIBNG_CMAKE_FLAGS) .. && $(MAKE)
+endif
 
 clean: pgo-clean profile-clean lto-clean
 	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
@@ -1934,6 +2014,7 @@ clean: pgo-clean profile-clean lto-clean
 	rm -f src/*.gcno src/*.gcda
 	$(MAKE) -C test clean
 	-[ -f ext/htslib/config.mk ] && cd ext/htslib && $(MAKE) distclean
+	rm -f $(HTS_STAMP) $(HTS_STAMP).tmp
 	rm -rf $(MIMALLOC_BUILD)
 	rm -rf $(ZLIBNG_BUILD)
 

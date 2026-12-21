@@ -208,6 +208,18 @@ generated `.d`, so a compile rule added without `$(DEPFLAGS)` fails the check. O
 from the build tree are skipped (a run that skipped everything fails), so run it against a
 tree built the way you want covered. CI runs it on the canonical row.
 
+A submodule bump is handled the same way. `libhts.a`, `libz-ng.a` and the mimalloc library each
+depend on a stamp holding their submodule commit, plus the CMake flags for the two CMake builds
+and, for htslib, the commit of its nested htscodecs submodule and the configure options
+(`ext/.htslib-source`, `ext/zlib-ng/build/.bwa-mem3-source`, `ext/mimalloc/build/.bwa-mem3-source`).
+The stamp is rewritten only when that text changes, so `git submodule update` followed by `make`
+rebuilds the archive whose submodule moved (htslib through `autoreconf` and `configure`) instead
+of linking the old one. Without git metadata, or when git fails in the submodule (with a
+warning), the stamp records the version line of the library's header instead, which misses bumps
+between releases. `make -n` never rewrites a stamp, so a dry run neither rebuilds nor reports a
+pending rebuild, and goal lists of clean or `print-*` targets only leave htslib alone. The same
+script checks those stamps.
+
 The Makefile also states its default goal (`.DEFAULT_GOAL`) rather than letting make fall back
 to the first target of the first rule. `myall` has a rule only for a bare `make`; once `arch=`
 is set — which CI's build step and `single:`'s own recursion both do — the goal is `all`, and
