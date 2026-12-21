@@ -742,35 +742,6 @@ struct CalMaxGapMemo {
     }
 };
 
-//------------------------------------------------------------------
-// SMEMs
-static smem_aux_t *smem_aux_init()
-{
-    smem_aux_t *a;
-    if ((a = (smem_aux_t *) calloc(BATCH_SIZE, sizeof(smem_aux_t))) == NULL) { fprintf(stderr, "ERROR: out of memory %s\n", __func__); exit(EXIT_FAILURE); }
-    for (int i=0; i<BATCH_SIZE; i++)
-    {
-        a[i].tmpv[0] = (bwtintv_v *) calloc(1, sizeof(bwtintv_v));
-        a[i].tmpv[1] = (bwtintv_v *) calloc(1, sizeof(bwtintv_v));
-        if (!a[i].tmpv[0] || !a[i].tmpv[1]) { fprintf(stderr, "ERROR: out of memory %s\n", __func__); exit(EXIT_FAILURE); }
-    }
-    return a;
-}
-
-static void smem_aux_destroy(smem_aux_t *a)
-{
-    for (int i=0; i<BATCH_SIZE; i++)
-    {
-        free(a[i].tmpv[0]->a);
-        free(a[i].tmpv[0]);
-        free(a[i].tmpv[1]->a);
-        free(a[i].tmpv[1]);
-        free(a[i].mem.a);
-        free(a[i].mem1.a);
-    }
-    free(a);
-}
-
 mem_opt_t *mem_opt_init()
 {
     mem_opt_t *o;
@@ -2789,28 +2760,6 @@ int mem_chain_weight(const mem_chain_t *c)
      * wrapped to a small number on store instead of staying large (#309). The
      * shared MEM_CHAIN_W_MAX keeps the two in step. */
     return w < (int)MEM_CHAIN_W_MAX ? w : (int)MEM_CHAIN_W_MAX;
-}
-
-void mem_print_chain(const bntseq_t *bns, mem_chain_v *chn)
-{
-    int i, j;
-    for (i = 0; i < chn->n; ++i)
-    {
-        mem_chain_t *p = &chn->a[i];
-        fprintf(stderr, "* Found CHAIN(%d): n=%d; weight=%d", i, p->n, mem_chain_weight(p));
-        for (j = 0; j < p->n; ++j)
-        {
-            bwtint_t pos;
-            int is_rev;
-            pos = bns_depos(bns, p->seeds[j].rbeg, &is_rev);
-            if (is_rev) pos -= p->seeds[j].len - 1;
-            fprintf(stderr, "\t%d;%d;%d,%ld(%s:%c%ld)",
-                       p->seeds[j].score, p->seeds[j].len, p->seeds[j].qbeg,
-                       (long)p->seeds[j].rbeg, bns->anns[p->rid].name,
-                       "+-"[is_rev], (long)(pos - bns->anns[p->rid].offset) + 1);
-        }
-        fputc('\n', stderr);
-    }
 }
 
 // Skip-short-seed extension filter: in a chain that still has a long-enough

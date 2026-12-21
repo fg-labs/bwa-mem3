@@ -143,10 +143,6 @@ extern "C" {
     bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
                             read_arena_t **arena_out);
 
-    bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_,
-                       void *ks2_, FILE* fpp, int len,
-                       int64_t *sz, read_arena_t **arena_out);
-
     bseq1_t *bseq_read_one_fasta_file(int64_t chunk_size, int *n_, gzFile fp, int64_t *s,
                                       read_arena_t **arena_out);
     
