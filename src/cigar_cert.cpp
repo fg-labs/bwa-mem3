@@ -15,42 +15,25 @@
 #include "simd_dispatch.h"  /* bwamem3_x86_avx2_usable: the excursion scan's sub-AVX2 gate */
 #include "utils.h"          /* xassert */
 
-/* Certified band for the banded global alignment ksw_global2(query[0,qlen), rseq[0,tlen)):
- * every band w >= the returned kc gives the same score and CIGAR as any wider band. (For
- * unequal lengths bwa_gen_cigar3 also keeps w >= |tlen - qlen| + 3, the precondition of the
- * wavefront kernels' own proof; that floor is about dispatch, not about this bound.) A cell's
- * offset below is the number of query bases minus reference bases consumed, so a path runs
- * from offset 0 to offset -d.
- *
- * Lower bound. With d = tlen - qlen and L = min(qlen, tlen), one global alignment aligns the
- * first p columns on the diagonal, has a single gap of |d| bases (a deletion for d > 0, an
- * insertion for d < 0; none for d == 0), and aligns the rest on the end diagonal. The best p
- * is found in one pass, so its score s_lb (the ungapped score when d == 0) bounds the optimum
- * from below. Its path stays between the two diagonals, inside every band >= |d|.
- *
- * Upper bound. Any global alignment has D - I = d deleted minus inserted bases, so
- * I = max(0, -d) + t and D = max(0, d) + t for some t >= 0, and L - t aligned columns. For
- * t >= 1 it has both an insertion and a deletion (opens >= o_ins + o_del), so with a gap of
- * length n costing o + e*n and amax the matrix's largest entry it scores at most
- *   U0 - t*(amax + e_ins + e_del),  U0 = amax*L - o_ins - o_del - e_ins*max(0,-d) - e_del*max(0,d).
- * A path through a cell x off the corridor between the two diagonals ([min(0,-d), max(0,-d)])
- * has t >= x. For amax + e_ins + e_del > 0 and non-negative gap opens, every alignment through
- * a cell more than xc off the corridor therefore scores strictly below s_lb, where
- * xc = floor((U0 - s_lb) / (amax + e_ins + e_del)), or 0 when the numerator is negative; and
- * every cell within xc of the corridor is within kc = |d| + xc of the diagonal.
- *
- * Band equivalence. Any band w >= |d| reaches the end cell and starts the traceback there, and
- * contains the lower-bound path. The band-kc DP maximises over a subset of the band-w paths, so
- * its values never exceed the band-w ones; the band-w optimum scores >= s_lb, so its path lies
- * within kc and the score is the same. Every value the traceback compares that ties the winner,
- * or is the winner, is reached by a prefix that the traced suffix completes (one DP step) into an
- * alignment scoring the band-w optimum, so that prefix lies within kc and the value is the same
- * at both bands; a strict loser can only drop. Every direction bit the traceback reads is
- * therefore unchanged, and so are the score and the CIGAR. At d == 0 and kc == 0 the result is
- * the ungapped alignment.
- *
- * Returns kc (at least |d|), or -1 when the bound does not apply (amax + e_ins + e_del <= 0, a
- * negative gap open, or an empty sequence). */
+#if defined(__AVX2__) || ((defined(__x86_64__) || defined(__i386__)) && (defined(__clang__) || defined(__GNUC__)))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+// The scan's helpers are local to this TU. They are reached through bwa_global_cert_band_m (the
+// production path, via bwa_cert_band) and the test hook bwa_diag_excursions_test, both below.
+namespace {
+
+enum { BWA_EXC_MAX_V = 16, BWA_EXC_COST_MAX = 1 << 20 };
+
+/* The largest of a matrix's n entries (amax). */
+inline int bwa_mat_max(const int8_t *mat, int n)
+{
+    int amax = mat[0];
+    for (int k = 1; k < n; ++k) amax = mat[k] > amax ? mat[k] : amax;
+    return amax;
+}
 
 /* Equal lengths only: whether no global alignment of query and rseq (both of length L) scores
  * above the ungapped one, S, given that every path scoring S or more lies within kc diagonals of
@@ -63,7 +46,7 @@
  * least one I and one D run and aligning at least one pair fewer than the query bases it spans (as
  * many fewer as it inserts), so it gains
  * at most sum(amax - s_k) - amax - (o_ins + e_ins) - (o_del + e_del) over its span, s_k the diagonal
- * cells; summed over the whole diagonal that is num - slope (the caller's terms), so num <= slope
+ * cells; summed over the whole diagonal that is num - slope (bwa_global_cert_band_m's terms), so num <= slope
  * settles it, ties included. (2) Otherwise bound every excursion within kc diagonals directly: a
  * pair (k, k + d) gains cell(q_k, t_{k+d}) - s_k against the diagonal, an I base -s_k - e_ins - e_del
  * (its own extension and one D base's: an excursion has as many D bases as I bases), and every gap
@@ -74,24 +57,6 @@
  * paid). Each real excursion is one of these walks at no more than its real cost, so if no walk
  * closes above 0, no path scores above S. A base whose diagonal cell is amax, met from a fresh
  * state, cannot start a gaining walk, so the scan jumps over those. */
-#if defined(__AVX2__) || ((defined(__x86_64__) || defined(__i386__)) && (defined(__clang__) || defined(__GNUC__)))
-#include <immintrin.h>
-#elif defined(__aarch64__)
-#include <arm_neon.h>
-#endif
-
-// The scan's helpers are local to this TU; the test hook below the namespace is the only entry.
-namespace {
-
-enum { BWA_EXC_MAX_V = 16, BWA_EXC_COST_MAX = 1 << 20 };
-
-/* The largest of a matrix's n entries (amax). */
-inline int bwa_mat_max(const int8_t *mat, int n)
-{
-    int amax = mat[0];
-    for (int k = 1; k < n; ++k) amax = mat[k] > amax ? mat[k] : amax;
-    return amax;
-}
 
 /* The scan's per-base state outside the pair walks, shared by the scalar and vector forms: the
  * I walk gi, best = max(gmax, gi, 0) after the last scanned base, and whether the state is fresh
@@ -122,8 +87,8 @@ struct bwa_exc_state {
 };
 
 template <int M>
-static bool bwa_diag_excursions_scalar(const int8_t *mat, int amax, int o_min, int e_pair, int v,
-                                       int L, const uint8_t *query, const uint8_t *rseq)
+bool bwa_diag_excursions_scalar(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                int L, const uint8_t *query, const uint8_t *rseq)
 {
     const int NEG = INT32_MIN / 4, W = BWA_EXC_MAX_V;
     int g[2 * BWA_EXC_MAX_V + 1];
@@ -213,7 +178,7 @@ struct bwa_exc_ends {
     }
 };
 
-template <int M> static inline void bwa_exc_columns(const int8_t *mat, int8_t col[M][16])
+template <int M> inline void bwa_exc_columns(const int8_t *mat, int8_t col[M][16])
 {
     for (int q = 0; q < M; ++q)
         for (int r = 0; r < 16; ++r) col[q][r] = r < M ? mat[r * M + q] : 0;
@@ -230,7 +195,7 @@ template <int M> static inline void bwa_exc_columns(const int8_t *mat, int8_t co
 #define BWA_EXC_RUNTIME 1
 #endif
 
-static inline BWA_EXC_TGT __m256i bwa_exc_mask8(__m256i lane, int ll, int lr)
+inline BWA_EXC_TGT __m256i bwa_exc_mask8(__m256i lane, int ll, int lr)
 {
     return _mm256_and_si256(_mm256_cmpgt_epi16(lane, _mm256_set1_epi16((int16_t) (7 - ll))),
                             _mm256_cmpgt_epi16(_mm256_set1_epi16((int16_t) (8 + lr)), lane));
@@ -238,7 +203,7 @@ static inline BWA_EXC_TGT __m256i bwa_exc_mask8(__m256i lane, int ll, int lr)
 
 /* The signed int16 max of x, by the PHMINPOSUW trick x86_hmax16 (rescue_prune_x86.h) also uses;
  * that header is x86-only and heavy to include here for four lines. */
-static inline BWA_EXC_TGT int bwa_exc_hmax(__m256i x)
+inline BWA_EXC_TGT int bwa_exc_hmax(__m256i x)
 {
     const __m128i m = _mm_max_epi16(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1));
     // signed max as an unsigned min: x ^ 0x7fff reverses the signed order into the unsigned one
@@ -249,8 +214,8 @@ static inline BWA_EXC_TGT int bwa_exc_hmax(__m256i x)
 /* v <= 8: lanes 0..7 are diagonals -8..-1 (rseq[k - 8 + i]), lanes 8..15 diagonals +1..+8
  * (rseq[k - 7 + i]); lane i is real when 7 - min(v, k) < i < 8 + min(v, L - 1 - k). */
 template <int M, bool SAB>
-static BWA_EXC_TGT BWA_EXC_NOINLINE bool bwa_diag_excursions_vec8(const int8_t *mat, int amax, int o_min, int e_pair, int v,
-                                                 int L, const uint8_t *query, const uint8_t *rseq)
+BWA_EXC_TGT BWA_EXC_NOINLINE bool bwa_diag_excursions_vec8(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                          int L, const uint8_t *query, const uint8_t *rseq)
 {
     alignas(16) int8_t col[M][16];
     bwa_exc_columns<M>(mat, col);
@@ -282,8 +247,8 @@ static BWA_EXC_TGT BWA_EXC_NOINLINE bool bwa_diag_excursions_vec8(const int8_t *
 /* 8 < v <= 16: lo lane i is diagonal -(16 - i) (rseq[k - 16 + i]), real when i > 15 - min(v, k);
  * hi lane i is diagonal +(i + 1) (rseq[k + 1 + i]), real when i < min(v, L - 1 - k). */
 template <int M, bool SAB>
-static BWA_EXC_TGT BWA_EXC_NOINLINE bool bwa_diag_excursions_vec16(const int8_t *mat, int amax, int o_min, int e_pair, int v,
-                                                  int L, const uint8_t *query, const uint8_t *rseq)
+BWA_EXC_TGT BWA_EXC_NOINLINE bool bwa_diag_excursions_vec16(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                           int L, const uint8_t *query, const uint8_t *rseq)
 {
     alignas(16) int8_t col[M][16];
     bwa_exc_columns<M>(mat, col);
@@ -327,8 +292,8 @@ static BWA_EXC_TGT BWA_EXC_NOINLINE bool bwa_diag_excursions_vec16(const int8_t 
 /* v <= 8: lo lane i is diagonal -(8 - i) (rseq[k - 8 + i]), real when i > 7 - min(v, k); hi lane i
  * is diagonal +(i + 1) (rseq[k + 1 + i]), real when i < min(v, L - 1 - k). */
 template <int M, bool SAB>
-static BWA_EXC_NOINLINE bool bwa_diag_excursions_vec8(const int8_t *mat, int amax, int o_min, int e_pair, int v,
-                                     int L, const uint8_t *query, const uint8_t *rseq)
+BWA_EXC_NOINLINE bool bwa_diag_excursions_vec8(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                              int L, const uint8_t *query, const uint8_t *rseq)
 {
     alignas(16) int8_t col[M][16];
     bwa_exc_columns<M>(mat, col);
@@ -365,8 +330,8 @@ static BWA_EXC_NOINLINE bool bwa_diag_excursions_vec8(const int8_t *mat, int ama
  * i > 15 - min(v, k); hi lanes 0..15 diagonals +(i + 1) (rseq[k + 1 + i]), real when
  * i < min(v, L - 1 - k). */
 template <int M, bool SAB>
-static BWA_EXC_NOINLINE bool bwa_diag_excursions_vec16(const int8_t *mat, int amax, int o_min, int e_pair, int v,
-                                      int L, const uint8_t *query, const uint8_t *rseq)
+BWA_EXC_NOINLINE bool bwa_diag_excursions_vec16(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                               int L, const uint8_t *query, const uint8_t *rseq)
 {
     alignas(16) int8_t col[M][16];
     bwa_exc_columns<M>(mat, col);
@@ -414,18 +379,18 @@ static BWA_EXC_NOINLINE bool bwa_diag_excursions_vec16(const int8_t *mat, int am
 #ifdef BWA_EXC_RUNTIME
 /* Only in a TU compiled below AVX2 (an AVX2 or AVX-512BW build has the vector form natively): the
  * gate meth_model.cpp's labeller shares (AVX2 on the CPU, BWAMEM3_FORCE_TIER honoured). */
-static bool bwa_exc_vec_ok()
+bool bwa_exc_vec_ok()
 {
     static const bool ok = bwamem3_x86_avx2_usable();
     return ok;
 }
 #else
-static inline bool bwa_exc_vec_ok() { return true; }
+inline bool bwa_exc_vec_ok() { return true; }
 #endif
 
 /* Whether the int16 lanes run the scan: a vector form on this CPU and the bound above holds. The
  * dispatch and the test hook share this one predicate. */
-static inline bool bwa_exc_vec_applies(int o_min, int v)
+inline bool bwa_exc_vec_applies(int o_min, int v)
 {
 #ifdef BWA_EXC_VEC
     return bwa_exc_vec_ok() && o_min >= 0 && o_min <= BWA_EXC_VEC_OMAX && v >= 1 && v <= BWA_EXC_MAX_V;
@@ -435,16 +400,26 @@ static inline bool bwa_exc_vec_applies(int o_min, int v)
 #endif
 }
 
+#ifdef BWA_EXC_VEC
+/* The vector form for band v: 16 lanes up to v = 8, 32 above. The dispatch and the test hook's
+ * vector paths both pick it here. */
+template <int M, bool SAB>
+inline bool bwa_diag_excursions_vec(const int8_t *mat, int amax, int o_min, int e_pair, int v, int L,
+                                    const uint8_t *query, const uint8_t *rseq)
+{
+    static_assert(M <= 16, "bases index a 16-byte table");
+    return v <= 8 ? bwa_diag_excursions_vec8<M, SAB>(mat, amax, o_min, e_pair, v, L, query, rseq)
+                  : bwa_diag_excursions_vec16<M, SAB>(mat, amax, o_min, e_pair, v, L, query, rseq);
+}
+#endif
+
 /* The scan's dispatch: the int16 lanes when the bound above holds, the scalar otherwise. */
 template <int M>
-static bool bwa_diag_excursions_cannot_gain(const int8_t *mat, int amax, int o_min, int e_pair, int v,
-                                            int L, const uint8_t *query, const uint8_t *rseq)
+bool bwa_diag_excursions_cannot_gain(const int8_t *mat, int amax, int o_min, int e_pair, int v,
+                                     int L, const uint8_t *query, const uint8_t *rseq)
 {
 #ifdef BWA_EXC_VEC
-    static_assert(M <= 16, "bases index a 16-byte table");
-    if (bwa_exc_vec_applies(o_min, v))
-        return v <= 8 ? bwa_diag_excursions_vec8<M, false>(mat, amax, o_min, e_pair, v, L, query, rseq)
-                      : bwa_diag_excursions_vec16<M, false>(mat, amax, o_min, e_pair, v, L, query, rseq);
+    if (bwa_exc_vec_applies(o_min, v)) return bwa_diag_excursions_vec<M, false>(mat, amax, o_min, e_pair, v, L, query, rseq);
 #endif
     return bwa_diag_excursions_scalar<M>(mat, amax, o_min, e_pair, v, L, query, rseq);
 }
@@ -455,14 +430,15 @@ static bool bwa_diag_excursions_cannot_gain(const int8_t *mat, int amax, int o_m
  * 2 (the vector form with diagonal v dropped, the sabotage control) or 3 (the vector form); -1
  * when paths 2 and 3 have no vector form on this tier or the scoring is outside the vector bound
  * (exactly when the dispatch runs the scalar), and on every path for an M other than 5 or 7, a
- * band v outside 1..BWA_EXC_MAX_V (the scalar scan's lanes), a negative L or o_min (no caller
- * passes one), o_min or e_pair above BWA_EXC_COST_MAX (bwa_global_cert_band_m keeps the DP
- * there), or a path outside 0..3. */
+ * band v outside 1..BWA_EXC_MAX_V (the scalar scan's lanes), a negative L, o_min or e_pair (no
+ * caller passes one: gap costs are non-negative, and a negative e_pair could overflow the I walk),
+ * o_min or e_pair above BWA_EXC_COST_MAX (bwa_global_cert_band_m keeps the DP there), or a path
+ * outside 0..3. */
 int bwa_diag_excursions_test(const int8_t *mat, int M, int o_min, int e_pair, int v, int L,
                              const uint8_t *query, const uint8_t *rseq, int path)
 {
     if ((M != 5 && M != 7) || v < 1 || v > BWA_EXC_MAX_V || L < 0 || o_min < 0 || o_min > BWA_EXC_COST_MAX ||
-        e_pair > BWA_EXC_COST_MAX || path < 0 || path > 3)
+        e_pair < 0 || e_pair > BWA_EXC_COST_MAX || path < 0 || path > 3)
         return -1;
     /* Hide the checked range from the optimiser: the scans are static, so a range every caller
      * guarantees would otherwise be folded into the production scans' code. */
@@ -477,15 +453,10 @@ int bwa_diag_excursions_test(const int8_t *mat, int M, int o_min, int e_pair, in
 #ifdef BWA_EXC_VEC
     if (!bwa_exc_vec_applies(o_min, v)) return -1;
     if (path == 3)
-        return M == 5 ? (v <= 8 ? bwa_diag_excursions_vec8<5, false>(mat, amax, o_min, e_pair, v, L, query, rseq)
-                                : bwa_diag_excursions_vec16<5, false>(mat, amax, o_min, e_pair, v, L, query, rseq))
-                      : (v <= 8 ? bwa_diag_excursions_vec8<7, false>(mat, amax, o_min, e_pair, v, L, query, rseq)
-                                : bwa_diag_excursions_vec16<7, false>(mat, amax, o_min, e_pair, v, L, query, rseq));
-    if (M == 5)
-        return v <= 8 ? bwa_diag_excursions_vec8<5, true>(mat, amax, o_min, e_pair, v, L, query, rseq)
-                      : bwa_diag_excursions_vec16<5, true>(mat, amax, o_min, e_pair, v, L, query, rseq);
-    return v <= 8 ? bwa_diag_excursions_vec8<7, true>(mat, amax, o_min, e_pair, v, L, query, rseq)
-                  : bwa_diag_excursions_vec16<7, true>(mat, amax, o_min, e_pair, v, L, query, rseq);
+        return M == 5 ? bwa_diag_excursions_vec<5, false>(mat, amax, o_min, e_pair, v, L, query, rseq)
+                      : bwa_diag_excursions_vec<7, false>(mat, amax, o_min, e_pair, v, L, query, rseq);
+    return M == 5 ? bwa_diag_excursions_vec<5, true>(mat, amax, o_min, e_pair, v, L, query, rseq)
+                  : bwa_diag_excursions_vec<7, true>(mat, amax, o_min, e_pair, v, L, query, rseq);
 #else
     return -1;
 #endif
@@ -495,6 +466,42 @@ int bwa_diag_excursions_test(const int8_t *mat, int M, int o_min, int e_pair, in
 #undef BWA_EXC_NOINLINE
 #undef BWA_EXC_VEC
 
+/* Certified band for the banded global alignment ksw_global2(query[0,qlen), rseq[0,tlen)):
+ * every band w >= the returned kc gives the same score and CIGAR as any wider band. (For
+ * unequal lengths bwa_gen_cigar3 also keeps w >= |tlen - qlen| + 3, the precondition of the
+ * wavefront kernels' own proof; that floor is about dispatch, not about this bound.) A cell's
+ * offset below is the number of query bases minus reference bases consumed, so a path runs
+ * from offset 0 to offset -d.
+ *
+ * Lower bound. With d = tlen - qlen and L = min(qlen, tlen), one global alignment aligns the
+ * first p columns on the diagonal, has a single gap of |d| bases (a deletion for d > 0, an
+ * insertion for d < 0; none for d == 0), and aligns the rest on the end diagonal. The best p
+ * is found in one pass, so its score s_lb (the ungapped score when d == 0) bounds the optimum
+ * from below. Its path stays between the two diagonals, inside every band >= |d|.
+ *
+ * Upper bound. Any global alignment has D - I = d deleted minus inserted bases, so
+ * I = max(0, -d) + t and D = max(0, d) + t for some t >= 0, and L - t aligned columns. For
+ * t >= 1 it has both an insertion and a deletion (opens >= o_ins + o_del), so with a gap of
+ * length n costing o + e*n and amax the matrix's largest entry it scores at most
+ *   U0 - t*(amax + e_ins + e_del),  U0 = amax*L - o_ins - o_del - e_ins*max(0,-d) - e_del*max(0,d).
+ * A path through a cell x off the corridor between the two diagonals ([min(0,-d), max(0,-d)])
+ * has t >= x. For amax + e_ins + e_del > 0 and non-negative gap opens, every alignment through
+ * a cell more than xc off the corridor therefore scores strictly below s_lb, where
+ * xc = floor((U0 - s_lb) / (amax + e_ins + e_del)), or 0 when the numerator is negative; and
+ * every cell within xc of the corridor is within kc = |d| + xc of the diagonal.
+ *
+ * Band equivalence. Any band w >= |d| reaches the end cell and starts the traceback there, and
+ * contains the lower-bound path. The band-kc DP maximises over a subset of the band-w paths, so
+ * its values never exceed the band-w ones; the band-w optimum scores >= s_lb, so its path lies
+ * within kc and the score is the same. Every value the traceback compares that ties the winner,
+ * or is the winner, is reached by a prefix that the traced suffix completes (one DP step) into an
+ * alignment scoring the band-w optimum, so that prefix lies within kc and the value is the same
+ * at both bands; a strict loser can only drop. Every direction bit the traceback reads is
+ * therefore unchanged, and so are the score and the CIGAR. At d == 0 and kc == 0 the result is
+ * the ungapped alignment.
+ *
+ * Returns kc (at least |d|), or -1 when the bound does not apply (amax + e_ins + e_del <= 0, a
+ * negative gap open, or an empty sequence). */
 /* bwa_global_cert_band over a matrix of alphabet size M (row stride M). diag_ok (optional): set to
  * whether the diagonal is provably the traceback even though kc > 0 (equal lengths only; see
  * bwa_diag_excursions_cannot_gain). */
@@ -560,9 +567,12 @@ int bwa_global_diag_certified(const int8_t *mat, int M, int o_del, int e_del, in
     return kc == 0 || ok;
 }
 
-int bwa_cert_band(const int8_t *mat, int M, int o_del, int e_del, int o_ins, int e_ins, int qlen,
-                  const uint8_t *query, int tlen, const uint8_t *rseq, bool *diag_ok)
+template <int M>
+int bwa_cert_band(const int8_t *mat, int o_del, int e_del, int o_ins, int e_ins, int qlen, const uint8_t *query,
+                  int tlen, const uint8_t *rseq, bool *diag_ok)
 {
-    return M == 5 ? bwa_global_cert_band_m<5>(mat, o_del, e_del, o_ins, e_ins, qlen, query, tlen, rseq, diag_ok)
-                  : bwa_global_cert_band_m<7>(mat, o_del, e_del, o_ins, e_ins, qlen, query, tlen, rseq, diag_ok);
+    return bwa_global_cert_band_m<M>(mat, o_del, e_del, o_ins, e_ins, qlen, query, tlen, rseq, diag_ok);
 }
+// The two alphabets bwa_gen_cigar4 runs: any other M fails to link.
+template int bwa_cert_band<5>(const int8_t *, int, int, int, int, int, const uint8_t *, int, const uint8_t *, bool *);
+template int bwa_cert_band<7>(const int8_t *, int, int, int, int, int, const uint8_t *, int, const uint8_t *, bool *);

@@ -692,7 +692,7 @@ static uint32_t *bwa_gen_cigar4_m(const int8_t *mat, const bntseq_t *bns, int o_
             // |rlen - l_query|, so kc == 0 (no DP) only happens at equal lengths.
             if (rlen == l_query || w > min_w) {
                 bool diag_ok = false;
-                const int kc = bwa_cert_band(mat, M, o_del, e_del, o_ins, e_ins, l_query, query, (int)rlen, rseq, &diag_ok);
+                const int kc = bwa_cert_band<M>(mat, o_del, e_del, o_ins, e_ins, l_query, query, (int)rlen, rseq, &diag_ok);
                 if (kc == 0 || diag_ok) ungapped = 1;
                 else if (kc > 0 && kc < w) w = rlen == l_query || kc > min_w? kc : min_w;
             }

@@ -289,7 +289,7 @@ TEST_CASE("bwa_diag_excursions: the test hook rejects arguments outside the scan
           * doctest::test_suite("unit/cigar")) {
     // The scalar scan keeps one lane per diagonal for v up to 16 and indexes an M x M matrix
     // with M = 5 or 7; the hook returns -1 on every path rather than scan past either, and for a
-    // negative length or gap open (no caller passes one) or a path outside 0..3.
+    // negative length, gap open or e_pair (no caller passes one) or a path outside 0..3.
     std::vector<int8_t> mat(49, -4);
     for (int i = 0; i < 7; ++i) mat[i * 7 + i] = 1;
     std::vector<uint8_t> t(40), q(40);
@@ -301,6 +301,8 @@ TEST_CASE("bwa_diag_excursions: the test hook rejects arguments outside the scan
         CHECK(bwa_diag_excursions_test(mat.data(), 7, 3, 2, 0, 40, q.data(), t.data(), path) == -1);
         CHECK(bwa_diag_excursions_test(mat.data(), 6, 3, 2, 4, 40, q.data(), t.data(), path) == -1);
         CHECK(bwa_diag_excursions_test(mat.data(), 7, 3, 2, 4, -1, q.data(), t.data(), path) == -1);
+        CHECK(bwa_diag_excursions_test(mat.data(), 7, 3, -1, 4, 40, q.data(), t.data(), path) == -1);
+        CHECK(bwa_diag_excursions_test(mat.data(), 7, 3, INT32_MIN, 4, 40, q.data(), t.data(), path) == -1);
     }
     for (int path : {0, 1, 2, 3}) {   // costs above 2^20, where bwa_global_cert_band_m keeps the DP
         CAPTURE(path);

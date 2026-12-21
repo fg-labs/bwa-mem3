@@ -171,7 +171,7 @@ extern "C" {
 	 * one diagonal dropped, a sabotage control) or 3 (the vector form); 1/0 for the scan's
 	 * answer, -1 when paths 2 and 3 do not apply on this tier or scoring (exactly when the
 	 * dispatch runs the scalar), or on any path when M is not 5 or 7, v is outside 1..16,
-	 * L or o_min is negative, o_min or e_pair is above 2^20 or path is outside 0..3. */
+	 * L, o_min or e_pair is negative, o_min or e_pair is above 2^20 or path is outside 0..3. */
 	int bwa_diag_excursions_test(const int8_t *mat, int M, int o_min, int e_pair, int v, int L,
 	                             const uint8_t *query, const uint8_t *rseq, int path);
 	/* The band bwa_gen_cigar4 uses for a gapped region of l_query query and rlen
