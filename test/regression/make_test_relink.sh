@@ -7,7 +7,8 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 MAKE="${MAKE:-make}"
-libs=(libbwa.a ext/zlib-ng/build/libz-ng.a)
+# libhts.a is linked in both zlib-ng modes; libz-ng.a only when vendored.
+libs=(libbwa.a ext/htslib/libhts.a ext/zlib-ng/build/libz-ng.a)
 # Parse-time $(info) notes (e.g. the ARM_TUNE fallback) share stdout with
 # print-%, so keep only the printed values: the last line of each capture.
 if ! bin_list=$("$MAKE" -s -C test print-EXE print-DOCTEST_BINS); then
@@ -95,7 +96,7 @@ done
 for lib in "${libs[@]}"; do
     for mode in 1 0; do
         want=1
-        [[ $lib != libbwa.a && $mode == 0 ]] && want=0
+        [[ $lib == ext/zlib-ng/build/libz-ng.a && $mode == 0 ]] && want=0
         for bin in "${bins[@]}"; do
             got=0
             would_link "$mode" "$bin" "$lib" && got=1
@@ -112,11 +113,26 @@ done
 # invocation, not one invocation later. Use the actual test Makefile, read-only
 # existing inputs, a tiny parent builder, and a linker that records its outputs.
 fixture="$refdir/in-parent"
-mkdir -p "$fixture/test" "$fixture/ext/zlib-ng/build" "$fixture/ext/libsais/src"
+mkdir -p "$fixture/test" "$fixture/ext/zlib-ng/build" "$fixture/ext/libsais/src" "$fixture/ext/htslib"
 cp test/Makefile "$fixture/test/Makefile"
 ln -s "$root/src" "$fixture/src"
 ln -s "$root/libbwa.a" "$fixture/libbwa.a"
-ln -s "$root/ext/htslib" "$fixture/ext/htslib"
+# ext/htslib links to the real tree except libhts.a, which the fixture's parent
+# rebuilds (touches) like libz-ng.a, and htslib_static.mk, which that rebuild
+# rewrites with a marker library: the links must carry the dependencies of the
+# archive this invocation rebuilt, not those read when test/Makefile was parsed.
+for path in "$root"/ext/htslib/* "$root"/ext/htslib/.[!.]*; do
+    name=${path##*/}
+    [[ $name == libhts.a || $name == htslib_static.mk || ! -e $path ]] && continue
+    ln -s "$path" "$fixture/ext/htslib/$name"
+done
+hts_static_mk="$root/ext/htslib/htslib_static.mk"
+if [[ ! -f $hts_static_mk ]]; then
+    echo "FAIL: $hts_static_mk is missing although libhts.a is built"
+    exit 1
+fi
+# Read by the fixture's parent and by its linker, like LINK_STAMP.
+export HTS_MARKER=-lmake-test-relink-rebuilt-htslib
 for path in "$root"/test/* "$root"/test/.[!.]*; do
     name=${path##*/}
     [[ $name == Makefile || $name == .test-build-flags || ! -e $path ]] && continue
@@ -125,21 +141,28 @@ for path in "$root"/test/* "$root"/test/.[!.]*; do
     ((skip)) || ln -s "$path" "$fixture/test/$name"
 done
 cat > "$fixture/Makefile" << 'EOF'
-.PHONY: parent ext/libsais/src/libsais.o ext/libsais/src/libsais64.o ext/zlib-ng/build/libz-ng.a src/bandedSWA.rowalt.o
+.PHONY: parent ext/libsais/src/libsais.o ext/libsais/src/libsais64.o ext/zlib-ng/build/libz-ng.a ext/htslib/libhts.a src/bandedSWA.rowalt.o
 parent:
 	@echo parent >> parent-calls
 ext/libsais/src/libsais.o ext/libsais/src/libsais64.o src/bandedSWA.rowalt.o: parent ;
 ext/zlib-ng/build/libz-ng.a: parent
 	@echo archive >> archive-calls
-	@if test "$(REBUILD_ARCHIVE)" = 1; then touch -t $(ARCHIVE_STAMP) $@; fi
+	@if test "$(REBUILD_ARCHIVE)" = zlib-ng; then touch -t $(ARCHIVE_STAMP) $@; fi
+ext/htslib/libhts.a: parent
+	@echo hts >> hts-calls
+	@if test "$(REBUILD_ARCHIVE)" = htslib; then touch -t $(ARCHIVE_STAMP) $@; \
+		printf 'HTSLIB_static_LDFLAGS = \nHTSLIB_static_LIBS = $(HTS_MARKER)\n' > ext/htslib/htslib_static.mk; fi
 EOF
 cat > "$fixture/link" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+new_deps=0
+for arg in "$@"; do [[ $arg == "$HTS_MARKER" ]] && new_deps=1; done
 while (($#)); do
     if [[ $1 == -o ]]; then
         case $2 in *.o) echo "FAIL: fixture attempted to compile $2" >&2; exit 1 ;; esac
         echo "$2" >> ../linked
+        ((new_deps)) && echo "$2" >> ../linked-new-deps
         touch -t "$LINK_STAMP" "$2"
         exit 0
     fi
@@ -153,17 +176,25 @@ hold_inputs=()
 for object in test/*.o test/framework/*.o test/unit/*.o test/integration/*.o test/framework/*.a; do
     [[ -e $object ]] && hold_inputs+=(-o "${object#test/}")
 done
-for mode in 1 0; do
-    for changed in 0 1; do
+# Serial and parallel: under -j make goes on to the other prerequisites while the
+# parent sub-make runs, so an archive without a gate is stat'ed before it is
+# rebuilt whatever the order of the rules.
+for jobs in 1 4; do for mode in 1 0; do
+    # Which archive the parent rebuilds: none, libz-ng.a (requested only when
+    # vendored) or libhts.a (requested in both modes).
+    for changed in none zlib-ng htslib; do
         printf '%s\n' "$flags_sig" > "$fixture/test/.test-build-flags"
         touch -t 202001010000 "$fixture/test/.test-build-flags"
-        touch -t "$(touch_stamp "$newest")" "$fixture/ext/zlib-ng/build/libz-ng.a"
+        touch -t "$(touch_stamp "$newest")" "$fixture/ext/zlib-ng/build/libz-ng.a" "$fixture/ext/htslib/libhts.a"
         for bin in "${bins[@]}"; do touch -t "$consumer_stamp" "$fixture/test/$bin"; done
         : > "$fixture/linked"
         : > "$fixture/parent-calls"
         : > "$fixture/archive-calls"
+        : > "$fixture/hts-calls"
+        : > "$fixture/linked-new-deps"
+        cp "$hts_static_mk" "$fixture/ext/htslib/htslib_static.mk"
         rc=0
-        "$MAKE" -s -C "$fixture/test" "${hold_inputs[@]}" "${bins[@]}" "CXX=$fixture/link" ARM_TUNE= UNIT_EXTRA_OBJS= \
+        "$MAKE" -s "-j$jobs" -C "$fixture/test" "${hold_inputs[@]}" "${bins[@]}" "CXX=$fixture/link" ARM_TUNE= UNIT_EXTRA_OBJS= \
             "TEST_FLAGS_SIG=$flags_sig" "ZLIBNG_USE_VENDORED=$mode" "REBUILD_ARCHIVE=$changed" "ARCHIVE_STAMP=$archive_stamp" > "$refdir/in-parent.log" 2>&1 || rc=$?
         if ((rc != 0)); then
             cat "$refdir/in-parent.log" >&2
@@ -171,13 +202,19 @@ for mode in 1 0; do
             exit "$rc"
         fi
         want=0
-        ((mode && changed)) && want=${#bins[@]}
+        [[ $changed == htslib || ($changed == zlib-ng && $mode == 1) ]] && want=${#bins[@]}
         got=$(wc -l < "$fixture/linked" | tr -d ' ')
         parents=$(wc -l < "$fixture/parent-calls" | tr -d ' ')
         archives=$(wc -l < "$fixture/archive-calls" | tr -d ' ')
-        if ((got != want || parents != 1 || archives != mode)); then
+        hts=$(wc -l < "$fixture/hts-calls" | tr -d ' ')
+        # Links that carried the htslib dependencies the parent wrote with the
+        # rebuilt archive: every link after an htslib rebuild, none otherwise.
+        want_new_deps=0
+        [[ $changed == htslib ]] && want_new_deps=${#bins[@]}
+        new_deps=$(wc -l < "$fixture/linked-new-deps" | tr -d ' ')
+        if ((got != want || parents != 1 || archives != mode || hts != 1 || new_deps != want_new_deps)); then
             cat "$refdir/in-parent.log" "$fixture/linked" >&2
-            echo "FAIL: in-parent vendored=$mode changed=$changed: links=$got (want $want), parents=$parents (want 1), archive builds=$archives (want $mode)" >&2
+            echo "FAIL: in-parent -j$jobs vendored=$mode changed=$changed: links=$got (want $want), parents=$parents (want 1), zlib-ng builds=$archives (want $mode), htslib builds=$hts (want 1), links with the rebuilt htslib's dependencies=$new_deps (want $want_new_deps)" >&2
             exit 1
         fi
         if ((want)); then
@@ -188,9 +225,9 @@ for mode in 1 0; do
                 fi
             done
         fi
-        echo "ok: in-parent vendored=$mode changed=$changed: $got links, one ordered parent"
+        echo "ok: in-parent -j$jobs vendored=$mode changed=$changed: $got links, one ordered parent"
     done
-done
+done; done
 
 # Execute a real standalone relink as well, preserving its status and logs on
 # failure before the EXIT trap removes the scratch directory.

@@ -51,16 +51,23 @@ endif
 #
 #   - Via the parent's `test-binaries` recipe, which passes HTSLIB_static_LIBS /
 #     HTSLIB_static_LDFLAGS as command-line overrides. A command-line
-#     assignment wins over the `-include` below, so that path is unchanged.
+#     assignment wins over the definitions below, so that path is unchanged.
 #   - Standalone (e.g. `cd test && make` from test/run_unit_tests.sh, or a bare
 #     `make` that relinks a stale unit binary after the parent rebuilt
 #     libbwa.a). Here no override is passed, so we pull the same generated
 #     htslib_static.mk the parent uses. Without this, a standalone relink drops
 #     -ldeflate/-lz/-lm and fails on htslib's unresolved libdeflate_* symbols.
 #
-# htslib_static.mk is generated when the parent builds libhts.a; `-include`
-# silently no-ops on a never-built tree, preserving the prior behavior there.
--include ../ext/htslib/htslib_static.mk
+# htslib_static.mk is generated when the parent builds libhts.a. It is read when
+# a link line is expanded, not by an -include at parse time: a standalone `make
+# -C test` can rebuild libhts.a, and with it this file, in the libsais-objs
+# sub-make below, after this Makefile was parsed, and the link must take
+# htslib's dependencies from the same build as the archive. The format is the
+# one htslib's own rule writes (`NAME = value`). A missing file (a never-built
+# tree) reads as empty, as the -include did.
+HTSLIB_STATIC_MK      := ../ext/htslib/htslib_static.mk
+HTSLIB_static_LIBS     = $(shell sed -n 's/^HTSLIB_static_LIBS = //p' $(HTSLIB_STATIC_MK) 2>/dev/null)
+HTSLIB_static_LDFLAGS  = $(shell sed -n 's/^HTSLIB_static_LDFLAGS = //p' $(HTSLIB_STATIC_MK) 2>/dev/null)
 LIBS    += $(HTSLIB_static_LIBS)
 LDFLAGS += $(HTSLIB_static_LDFLAGS)
 
@@ -340,6 +347,16 @@ libsais-objs:
 	$(MAKE) -C .. -o .build-flags ext/libsais/src/libsais.o ext/libsais/src/libsais64.o $(PARENT_EXTRA_OBJS)
 
 $(EXE) $(UNIT_BIN) $(INTEGRATION_BIN): | libsais-objs
+
+# libhts.a is linked by path through $(LIBS) as well, so a changed archive has to
+# relink these even when libbwa.a did not change. The parent rebuilds it after an
+# htslib bump: test-binaries depends on it, and a standalone `make -C test` asks
+# for it in the libsais-objs sub-make. The gate is the same as zlib-ng's above,
+# so an archive that sub-make rebuilt is stat'ed again in this invocation.
+PARENT_EXTRA_OBJS += ext/htslib/libhts.a
+../ext/htslib/libhts.a: libsais-objs
+	@:
+$(EXE) $(UNIT_BIN) $(INTEGRATION_BIN): ../ext/htslib/libhts.a
 
 # Every standalone binary below also lists ../libbwa.a as a prerequisite so a
 # library rebuild relinks it. Without that, `make <test>` after a src/ change

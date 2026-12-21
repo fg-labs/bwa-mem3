@@ -4,6 +4,8 @@
 *.dSYM
 .build-flags
 .test-build-flags
+/ext/.htslib-source
+/ext/.htslib-source.tmp
 .*.swp
 a.out
 bwa-mem2
