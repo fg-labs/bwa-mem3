@@ -26,7 +26,8 @@ canonical row; and the `ndebug_gate_lint*`, `simd_aligned_load_lint*`, `debug_ma
 `readme_contract_lint*` and `rescue_docs_lint*` pairs need no binary at all and
 run from `ndebug-gate-lint`, `simd-aligned-load-lint`, `debug-macro-flag-lint`, `calloc-interpose-flag-lint`,
 `shell-lint`, `regression-coverage-lint`, `readme-contract-lint` and
-`rescue-docs-lint` respectively. Each script:
+`rescue-docs-lint` respectively; `ci_depth_selftest.sh`, which needs no binary
+either, runs from `ci-depth`, just before the depth script it checks. Each script:
 
 - is self-contained (set -euo pipefail; explicit input contract — env vars for
   every script but the source-only lints, which instead take an optional
@@ -162,6 +163,7 @@ parity or byte-identity, so nothing here scopes it.)
 | `debug_macro_flag_lint_selftest.sh` | the lint above still detects a drifted list, so its `PASS` means something | "Macro list lint still detects drift"               |
 | `calloc_interpose_flag_lint.sh` | every `test/` source that defines its own `calloc` is compiled with `$(CALLOC_INTERPOSE_CXXFLAGS)`, so GCC cannot fold its malloc + memset into a call to itself | "Calloc-defining tests pass CALLOC_INTERPOSE_CXXFLAGS" |
 | `calloc_interpose_flag_lint_selftest.sh` | the lint above still rejects a calloc-defining test built without the flag, so its `PASS` means something | "Calloc flag lint still detects a missing flag" |
+| `ci_depth_selftest.sh`       | the CI depth script in `.github/scripts/` still picks the right depth for a pull-request-style merge commit: `full` for an `ext/sse2neon` gitlink bump (also when `.gitmodules` sets `ignore = all`), for `src/bwa_sparse_buf.h` and for `src/bwa_sparse_buf.cpp`, `light` for a `src/bwa.cpp` control, and `full` for `merge_group` and for a single-parent HEAD; each case also pins the line the script prints for the branch it exercises (the matched path, or the reason), since the script also answers `full` when it cannot tell. Needs only git (`SKIP:` without it) | "CI depth script still picks the right depth" |
 | `shell_lint.sh`              | every tracked `*.sh` is shellcheck-clean and shfmt-formatted           | "Tracked shell scripts are shellcheck-clean and shfmt-formatted" |
 | `time_command_selftest.sh` | external timer discovery, fallback and platform flags | "External timer discovery respects platform and path" |
 | `shell_lint_selftest.sh`     | the lint above still rejects bad scripts, so its `PASS` means something | "Shell lint still detects bad scripts"             |
@@ -212,6 +214,11 @@ at.
 `time_command_selftest.sh` uses stub timers to check PATH precedence, fallback,
 incompatible or missing executables, spaced paths and Linux/macOS flags. It
 takes no arguments and does not build or index a reference.
+
+`ci_depth_selftest.sh` builds scratch git repositories and checks the depth
+the CI depth script in `.github/scripts/` picks for each. It takes an optional
+path to the depth script to check (default: this repository's) and builds and
+indexes nothing.
 
 `meth_oracle.sh` is another env-free script that is not a lint, and it takes no
 argument either. It wraps the `--meth` harness under `test/meth/`, whose inputs

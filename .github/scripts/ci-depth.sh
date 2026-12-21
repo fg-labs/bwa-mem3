@@ -16,9 +16,11 @@
 # compute goes, so there the deep safety nets for the SIMD kernels (the full
 # rescue kernel sweeps, the AVX-512BW kswv unit tree, the MSan padded-lane
 # gate) run at full depth only on the pull requests that can break them: those
-# that touch the kernels, their harnesses and tests, the build, the compiler
-# install or this workflow. A light PR run still runs every other check, and the
-# kernel sweeps at their reduced job counts; nothing that lands is less tested.
+# that touch the kernels (the sse2neon submodule they include on arm64 too),
+# the allocator of banded-SW's DP slab, their harnesses and tests, the build,
+# the compiler install or this workflow. A light PR run still runs every other
+# check, and the kernel sweeps at their reduced job counts; nothing that lands
+# is less tested.
 #
 # Fail safe: anything unexpected (not a two-parent merge commit, the base not
 # fetchable, git failing) gives full, never light. The script always exits 0.
@@ -32,7 +34,9 @@
 # fetched at depth 1 (a public repository needs no credential), and diffed
 # against HEAD. That is exactly the PR's change as it would merge, whatever the
 # base branch has done since the PR branched. --no-renames lists both sides of
-# a rename, so moving a kernel file out of a matched path still counts.
+# a rename, so moving a kernel file out of a matched path still counts, and
+# --ignore-submodules=none lists a submodule bump even when .gitmodules sets
+# `ignore = all` for it.
 #
 # Inputs (environment):
 #   EVENT_NAME     github.event_name
@@ -48,9 +52,12 @@ trap 'emit full "unexpected failure at line $LINENO"' ERR
 # Paths whose change makes a PR run at full depth. Shell case patterns, where
 # `*` also matches `/`. The kernels (every TU the Makefile compiles at each ISA
 # tier, its KERNEL_SRCS: bandedSWA, kswv, ksw, sam_encode) and every header
-# they include (the shared macro.h and utils.h too), the rescue planner, the
-# harnesses and unit tests of all of them, the build files (flags, targets),
-# the compiler install (codegen), this workflow and this script.
+# they include (the shared macro.h and utils.h too, and the sse2neon submodule,
+# whose bump the diff lists as the bare path ext/sse2neon), the rescue planner,
+# the harnesses and unit tests of all of them, the allocator of banded-SW's DP
+# slab (bwa_sparse_buf.cpp sets the alignment the kernels' aligned loads rely
+# on), the build files (flags, targets), the compiler install (codegen), this
+# workflow and this script.
 full_paths=(
     'src/rescue_*'
     'src/ksw*'
@@ -60,11 +67,13 @@ full_paths=(
     'src/kernel_dispatch.h'
     'src/macro.h'
     'src/utils.h'
+    'src/bwa_sparse_buf.*'
     'src/simd_*'
     'src/neon_*'
     'src/x86_soa_pack.h'
     'src/ungapped_ext.h'
     'src/matesw_u8.h'
+    'ext/sse2neon'
     'test/rescue_*'
     'test/kernel_padded_lane_uninit_test.cpp'
     'test/framework/kswv_runner.*'
@@ -116,7 +125,7 @@ if ! git cat-file -e "$base^{commit}" 2> /dev/null; then
     git fetch --quiet --no-tags --no-recurse-submodules --depth=1 origin "$base" \
         || emit full "could not fetch the base commit $base"
 fi
-changed=$(git diff --name-only --no-renames "$base" HEAD) \
+changed=$(git diff --name-only --no-renames --ignore-submodules=none "$base" HEAD) \
     || emit full "could not diff against the base commit $base"
 
 hits=()

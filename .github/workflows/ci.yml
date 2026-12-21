@@ -11,15 +11,16 @@ on:
   # Two depths, decided once by .github/scripts/ci-depth.sh and read by the
   # steps as CI_DEPTH. The merge_group run is always full: what lands is
   # checked at full depth. A pull_request run, repeated on every push to the
-  # branch, is light unless its diff touches the SIMD kernels, their harnesses
-  # or tests, the build files, the compiler install or this workflow, in which
-  # case it is full too, since that is the PR the deep checks exist for. Light
-  # trims only the kernels' deep safety nets: the rescue kernel sweeps run at
-  # their reduced job counts on every row, the canonical row skips the
-  # AVX-512BW kswv unit tree, and the MSan padded-lane gate (not a required
-  # check) does not run. Every other job and step runs at both depths, so the
-  # required checks report as before; the script falls back to full whenever it
-  # cannot tell.
+  # branch, is light unless its diff touches the SIMD kernels (or the sse2neon
+  # submodule they include on arm64), the allocator of banded-SW's DP slab,
+  # their harnesses or tests, the build files, the compiler install or this
+  # workflow, in which case it is full too, since that is the PR the deep
+  # checks exist for. Light trims only the kernels' deep safety nets: the
+  # rescue kernel sweeps run at their reduced job counts on every row, the
+  # canonical row skips the AVX-512BW kswv unit tree, and the MSan padded-lane
+  # gate (not a required check) does not run. Every other job and step runs at
+  # both depths, so the required checks report as before; the script falls
+  # back to full whenever it cannot tell.
   push:
     branches: [main]
   pull_request:
@@ -509,6 +510,15 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+
+      # Runs first: a script that has stopped matching a kernel path still
+      # prints a depth, and a wrong `light` skips the deep checks silently.
+      # A few seconds of git in scratch repositories. The self-test reports
+      # SKIP: without git, so require git here instead.
+      - name: CI depth script still picks the right depth
+        run: |
+          command -v git > /dev/null || { echo "FAIL: git is not on PATH" >&2; exit 1; }
+          bash test/regression/ci_depth_selftest.sh
 
       - name: Decide the CI depth
         id: depth
@@ -3589,19 +3599,12 @@ jobs:
   # kernel did not first write. It is the automated form of the manual review
   # that caught this class -- see test/kernel_padded_lane_uninit_test.cpp.
   #
-  # continue-on-error until the padded-lane fixes land: on a tree that still
-  # has an uninitialized padded field this gate FAILS (exit 77) -- that is the
-  # gate working, not a flake. This lane is added alongside the fixes, so on the
-  # current base it is expected red; the soft-fail keeps it from blocking while
-  # it and the fixes merge, then it flips to a hard gate. FLIP TO A HARD GATE
-  # (delete `continue-on-error`) ONCE THE PADDED-LANE INITIALIZATION FIXES ARE
-  # IN main.
-  #
   # Full-depth runs only (ci-depth, see the top of the file): the merge queue,
-  # and PRs that touch the kernels or this test. A light PR skips the job,
-  # which is not a required check. `!cancelled()` keeps it running when
-  # ci-depth itself fails (its output is then empty, which is not 'light'), so
-  # a broken depth job costs time, never the gate.
+  # and PRs that touch the kernels or this test. A light PR skips the job. A
+  # failure turns the run red, but the job is not a required check, so it does
+  # not by itself stop a merge-queue entry from landing. `!cancelled()` keeps
+  # it running when ci-depth itself fails (its output is then empty, which is
+  # not 'light'), so a broken depth job costs time, never the gate.
   msan-padded-lane-gate:
     name: MSan padded-lane gate (banded-SW)
     needs: ci-depth
@@ -3610,7 +3613,6 @@ jobs:
     # One instrumented build of the kernel + a single fast run. Ceiling catches
     # a hung runner only.
     timeout-minutes: 20
-    continue-on-error: true
     # MSan is a clang-only instrumentation; clang-19 is the shipping/floor
     # compiler, installed from apt.llvm.org below (same as the matrix), so no
     # ALLOW_UNSUPPORTED_COMPILER opt-out is needed here.
