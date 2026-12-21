@@ -91,10 +91,13 @@ static const compat_target_t COMPAT_TARGET_BWA_MEM2 = {
  * So the old note here -- "at most one of these two targets can be
  * byte-identical, and no such record has been observed" -- was true only
  * because nothing had looked at -W or the -x long-read presets. Now that a row
- * can model the difference, both targets can be right at once. What is still
- * unaudited is the REST of that preset space: 0.7.17..0.7.19 was audited for
- * output-affecting changes on the default path, and nothing exercises
- * -x pacbio/pbref/ont2d end to end against bwa. */
+ * can model the difference, both targets can be right at once.
+ * test/regression/preset_bwa_parity.sh now compares this target against bwa
+ * 0.7.19 at -x pacbio/pbref/ont2d and -W 20 on simulated HiFi-length reads,
+ * exact 35 bp reads and 47 bp probe reads, and at -W 20 also on 2x150 pairs
+ * (#375). The rest of that preset space -- other read shapes, real long reads,
+ * overridden preset parameters -- is still unaudited: 0.7.17..0.7.19 was
+ * audited for output-affecting changes on the default path only. */
 static const compat_target_t COMPAT_TARGET_BWA_MEM = {
     /* .name               */ "bwa-mem",
     /* .alias              */ NULL,

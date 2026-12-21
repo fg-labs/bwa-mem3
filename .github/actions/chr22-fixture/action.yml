@@ -8,7 +8,8 @@ description: >-
 #   /tmp/chr22-sim/reads.r{1,2}.fastq.gz
 #   /tmp/chr22-upstream/bwa.normalized.sam   upstream bwa's parity result,
 #                                     exported as $BWA_CHR22_NORMALIZED_SAM
-#   the test/holodeck pixi env (holodeck + samtools), for `pixi run`
+#   the test/holodeck pixi env (holodeck, samtools and bwa 0.7.19), for
+#                                     `pixi run`
 #
 # It does NOT build the bwa-mem3 index: that sidecar layout is coupled to the
 # bwa-mem3 binary, which changes per commit, so the caller runs
@@ -124,7 +125,9 @@ runs:
       # test/holodeck/pixi.toml. samtools is bundled with holodeck in this
       # pixi env so we have a uniform source of `samtools faidx` across
       # linux-64, linux-aarch64, and osx-arm64 (the macOS brew step otherwise
-      # wouldn't carry it).
+      # wouldn't carry it). bwa 0.7.19 is pinned there too, for
+      # test/regression/preset_bwa_parity.sh; this action's own bwa steps use
+      # the runner's bwa from PATH, not this one.
       uses: prefix-dev/setup-pixi@1b2de7f3351f171c8b4dfeb558c639cb58ed4ec0 # v0.9.5
       with:
         pixi-version: v0.49.0

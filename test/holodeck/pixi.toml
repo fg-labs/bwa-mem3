@@ -18,5 +18,10 @@ holodeck = "==0.2.1"
 # is uniform across linux-64, linux-aarch64, and osx-arm64 — the macOS
 # CI deps step otherwise wouldn't carry samtools.
 samtools = ">=1.20"
+# bwa pinned to the release --compat=bwa-mem targets, for
+# test/regression/preset_bwa_parity.sh, which calls it through this env
+# (`pixi run`) and checks the version. The chr22 fixture keeps using the
+# runner's apt/brew bwa from PATH.
+bwa = "==0.7.19"
 
 [tasks]
