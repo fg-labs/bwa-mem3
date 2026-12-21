@@ -1529,9 +1529,9 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
 
         /* Inline bwameth-style c2t conversion on read ingest. Matches
          * `bwameth.py c2t R1.fq R2.fq`: R1 reads get C→T, R2 reads get G→A.
-         * The original sequence is stashed as a YS:Z comment tag and the
-         * conversion type as YC:Z — these pass through to SAM via
-         * copy_comment (which --meth sets).
+         * The original sequence is kept in meth_orig_seq and the conversion
+         * type in meth_base_ot (the YS:Z/YC:Z comment carriers they replaced
+         * are no longer written).
          *
          * R1/R2 classification:
          *   - Non-smart-pair PE (two FASTQs): records are strictly
@@ -5006,7 +5006,7 @@ int main_mem(int argc, char *argv[])
         /* Scored defaults live in mem_opt_apply_meth_defaults so they scale with
          * -A (bwameth's constants assume a==1) and can be unit-tested. */
         mem_opt_apply_meth_defaults(opt, &opt0);
-        aux.copy_comment = 1;          /* -C, needed for YS:Z/YC:Z passthrough */
+        aux.copy_comment = 1;          /* -C, so FASTQ comment tags pass through */
         /* The certified adaptive band is a non-meth optimization: --meth extension
          * scores against the original 4-letter reference through per-strand
          * asymmetric matrices, and its reads are short (no band win to reclaim), so

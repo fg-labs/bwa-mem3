@@ -43,11 +43,10 @@ right after sequence parsing. It writes the projected bases into the in-memory
 seeding buffer; the original FASTQ is never rewritten.
 
 Before projecting, the original sequence is preserved on a first-class per-read
-field, `bseq1_t.meth_orig_seq`. (For interoperability with an external c2t
-converter that does not populate that field, the original bases can also be
-carried on the read comment as `YS:Z:<l_seq bases>\tYC:Z:<direction>`, where
-`<direction>` is `CT` for R1 and `GA` for R2.) These carriers are internal: they
-are **not** emitted to the output BAM.
+field, `bseq1_t.meth_orig_seq`, and the conversion direction on
+`bseq1_t.meth_base_ot`. (Earlier versions carried both on the read comment as
+`YS:Z`/`YC:Z`; neither is written any more, and under `--meth` a `YS:Z` or `YC:Z`
+in a FASTQ comment is filtered from the output rather than read.)
 
 ## Scoring against the original reference
 
@@ -148,15 +147,18 @@ Methylation callers (MethylDackel, Bismark tools) read the BAM `SEQ` field to se
 real `C`/`T` bases, not the projected `T`/`A`. `meth_mem_aln_to_bam` (in
 `src/meth_bam.cpp`) restores the original bases before writing each record:
 
-1. The original bases come from `bseq1_t.meth_orig_seq` (the first-class field),
-   falling back to the `YS:Z` comment carrier only when that field is absent.
-2. For forward-aligned records (`!p.is_rev`), the original bases are copied
-   directly into `SEQ`.
-3. For reverse-aligned records (`p.is_rev`), they are reverse-complemented with
-   the standard `TGCAN` table.
-4. If neither carrier is available (e.g. an external c2t converter that emits
-   neither), the code falls back to the seeding buffer in `s->seq`, with the same
-   RC flip.
+1. The original bases come from `bseq1_t.meth_orig_seq`, which ingest sets for
+   every `--meth` read before the in-place conversion.
+2. Each base is mapped through `nst_nt4_table`, so case is folded and every byte
+   other than `A`/`C`/`G`/`T` in either case (an IUPAC letter such as `Y` or `R`,
+   `N`, `.`, `-`) is written as `N`, as plain `mem` writes it. Records with FLAG `0x10` clear
+   take the bases in read order through `ACGTN`. That covers forward-aligned
+   records (`!p.is_rev`) and also unmapped records, except an unmapped read placed
+   at a reverse-strand mate, which inherits the mate's `0x10`.
+3. Records with FLAG `0x10` set (`p.is_rev`) take them reverse-complemented
+   through `TGCAN`, so a non-`ACGT` byte is `N` here too.
+4. If `meth_orig_seq` is absent, the code falls back to the seeding buffer in
+   `s->seq`, with the same tables and RC flip.
 
 > **Warning — Soft-clip and supplementary trimming**
 >

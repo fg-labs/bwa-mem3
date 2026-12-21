@@ -2868,7 +2868,9 @@ jobs:
         # and stats-verified that the prune removes seeds, regime-A keeps all,
         # and baseline differs from spec30); and a control byte (0, TAB) in a
         # read's sequence line, which must come out as N in SEQ and in scoring
-        # without truncating the original bases or losing XR:Z and the -C tags.
+        # without truncating the original bases or losing XR:Z and the -C tags,
+        # plus IUPAC letters, '=' and digits written as N in SEQ on forward,
+        # reverse, unmapped and FLAG 0x100 split records, SAM == BAM.
         # md_mode_cli covers --md full|short|none: full == default, none drops
         # only MD, short lists only NM's mismatches under --meth, SAM == BAM.
         env:
