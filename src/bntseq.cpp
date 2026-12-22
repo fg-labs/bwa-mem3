@@ -57,10 +57,6 @@ KSEQ_DECLARE(gzFile)
 #include "khash.h"
 KHASH_MAP_INIT_STR(str, int)
 
-#ifdef USE_MALLOC_WRAPPERS
-#  include "malloc_wrap.h"
-#endif
-
 /* Build "<prefix><suffix>" into `out` (sized `outsz`), aborting via err_fatal
  * if the result would exceed `outsz`. Used by the bns_* file-path helpers
  * below; replaces the prior strcpy_s/strcat_s calls. */

@@ -35,10 +35,6 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <omp.h>
 #include <string.h>
 
-#ifdef VTUNE_ANALYSIS
-#include <ittnotify.h>
-#endif
-
 #define MAX_NUM_SMEM 20000000
 #define MAX_NUM_OFFSET 400000000
 
@@ -66,9 +62,6 @@ int64_t loadData(FILE *infp, SMEM *smemArray) {
 
 
 int main(int argc, char **argv) {
-#ifdef VTUNE_ANALYSIS
-    __itt_pause();
-#endif
     printf("argc = %d\n", argc);
     if(argc!=5)
     {
@@ -100,9 +93,6 @@ int main(int argc, char **argv) {
     int max_occ = atoi(argv[4]);
 
     int64_t startTick, endTick;
-#ifdef VTUNE_ANALYSIS
-    __itt_resume();
-#endif
     startTick = __rdtsc();
 
     int64_t i;
@@ -129,9 +119,6 @@ int main(int argc, char **argv) {
         numOffs += count;
     }
     endTick = __rdtsc();
-#ifdef VTUNE_ANALYSIS
-    __itt_pause();
-#endif
     printf("Consumed: %ld cycles\n", endTick - startTick);
 
     for(i = 0; i < numOffs; i++)

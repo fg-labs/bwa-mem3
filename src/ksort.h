@@ -79,10 +79,6 @@ static inline void ksort_oom_abort(size_t n)
 	abort();
 }
 
-#ifdef USE_MALLOC_WRAPPERS
-#  include "malloc_wrap.h"
-#endif
-
 /* C++17 deprecates 'register' keyword - use empty macro */
 #if __cplusplus >= 201703L
 #define KSORT_REGISTER
