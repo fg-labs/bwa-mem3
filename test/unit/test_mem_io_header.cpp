@@ -1,6 +1,6 @@
 // test/unit/test_mem_io_header.cpp
 //
-// The edges of the -R read-group line (bwa_set_rg), the index header sidecar
+// The edges of the -R read-group line (mem_opt_set_rg), the index header sidecar
 // lookup (bwa_load_hdr_from_index) and the order of the SAM text header
 // (bwa_print_sam_hdr2) that the end-to-end scripts do not reach. The common
 // cases are covered elsewhere: -R with literal TABs end to end by
@@ -9,10 +9,11 @@
 // test/regression/header_parity.sh and test/index_alt_sidecar_warn_test.sh,
 // and the @HD/@SQ precedence rules by test_sam_hdr_emit.cpp.
 //
-//   - bwa_set_rg: the line must start with "@RG" and carry "\tID:"; the ID (up
-//     to the next TAB or newline, at most 255 characters) becomes bwa_rg_id,
-//     the RG:Z value of every record; a bad line returns NULL and clears the
-//     ID (bwa's model).
+//   - mem_opt_set_rg (bwa_rg_parse): the line must start with "@RG" and carry
+//     "\tID:"; the ID (up to the next TAB or newline, at most 255 characters)
+//     becomes the options' rg_id, the RG:Z value of every record written with
+//     them; a bad line returns NULL, clears the ID (bwa's model) and prints the
+//     reason under the [E::bwa_set_rg] prefix -R has always used.
 //   - bwa_load_hdr_from_index (src/bwa.cpp header comment): "<prefix>.hdr" if it
 //     exists, else "<baseprefix>.dict", where baseprefix drops a trailing ".gz"
 //     and then the basename's last dotted suffix; a leading UTF-8 byte-order
@@ -35,6 +36,7 @@
 #include "temp_dir.h"
 
 #include "bwa.h"
+#include "bwamem.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -53,24 +55,22 @@ namespace {
 
 // Restores the process globals these functions read or write.
 struct GlobalsGuard {
-    char rg[sizeof(bwa_rg_id)];
     int verbose;
     char *pg;
-    GlobalsGuard() : verbose(bwa_verbose), pg(bwa_pg) { memcpy(rg, bwa_rg_id, sizeof(rg)); }
+    GlobalsGuard() : verbose(bwa_verbose), pg(bwa_pg) {}
     ~GlobalsGuard() {
-        memcpy(bwa_rg_id, rg, sizeof(rg));
         bwa_verbose = verbose;
         bwa_pg = pg;
     }
 };
 
-// bwa_set_rg's returned line ("" for NULL) and the ID it left behind.
-std::string set_rg(const std::string &arg, std::string *id) {
+// mem_opt_set_rg's returned line ("<null>" for NULL) and the ID it left on opt.
+std::string set_rg(mem_opt_t *opt, const std::string &arg, std::string *id) {
     bwa_tests::QuietStderr quiet;  // a refused line is reported on stderr
-    char *line = bwa_set_rg(arg.c_str());
+    char *line = mem_opt_set_rg(opt, arg.c_str());
     std::string out = line ? line : "<null>";
     free(line);
-    *id = bwa_rg_id;
+    *id = opt->rg_id;
     return out;
 }
 
@@ -94,30 +94,70 @@ std::string load_sidecar(const std::string &prefix, std::string *err) {
 TEST_CASE("mem_io header: -R sets the read-group line and the RG:Z ID"
           * doctest::test_suite("unit/mem_io")) {
     GlobalsGuard guard;
+    mem_opt_t *opt = mem_opt_init();
     std::string id;
 
     SUBCASE("ID is not the first field, and ends at the line's end") {
-        CHECK(set_rg("@RG\\tSM:s\\tID:last", &id) == "@RG\tSM:s\tID:last");
+        CHECK(set_rg(opt, "@RG\\tSM:s\\tID:last", &id) == "@RG\tSM:s\tID:last");
         CHECK(id == "last");
     }
     SUBCASE("a 255-character ID is accepted, 256 is refused") {
         const std::string id255(255, 'x');
-        CHECK(set_rg("@RG\tID:" + id255, &id) == "@RG\tID:" + id255);
+        CHECK(set_rg(opt, "@RG\tID:" + id255, &id) == "@RG\tID:" + id255);
         CHECK(id == id255);
-        CHECK(set_rg("@RG\tID:" + id255 + "y", &id) == "<null>");
+        CHECK(set_rg(opt, "@RG\tID:" + id255 + "y", &id) == "<null>");
         CHECK(id == "");
     }
     SUBCASE("refused lines clear the previous ID") {
-        REQUIRE(set_rg("@RG\tID:keep", &id) == "@RG\tID:keep");
-        CHECK(set_rg("RG\tID:x", &id) == "<null>");
+        REQUIRE(set_rg(opt, "@RG\tID:keep", &id) == "@RG\tID:keep");
+        CHECK(set_rg(opt, "RG\tID:x", &id) == "<null>");
         CHECK(id == "");
-        REQUIRE(set_rg("@RG\tID:keep", &id) == "@RG\tID:keep");
-        CHECK(set_rg("@RG\tSM:no_id", &id) == "<null>");
+        REQUIRE(set_rg(opt, "@RG\tID:keep", &id) == "@RG\tID:keep");
+        CHECK(set_rg(opt, "@RG\tSM:no_id", &id) == "<null>");
         CHECK(id == "");
-        REQUIRE(set_rg("@RG\tID:keep", &id) == "@RG\tID:keep");
-        CHECK(set_rg("@CO\tID:x", &id) == "<null>");
+        REQUIRE(set_rg(opt, "@RG\tID:keep", &id) == "@RG\tID:keep");
+        CHECK(set_rg(opt, "@CO\tID:x", &id) == "<null>");
         CHECK(id == "");
     }
+    SUBCASE("a refused line prints -R's message") {
+        bwa_verbose = 1;  // reported at -v 1 and above
+        const struct { const char *arg, *msg; } cases[] = {
+            {"RG\tID:x", "[E::bwa_set_rg] the read group line is not started with @RG\n"},
+            {"@RG\tSM:no_id", "[E::bwa_set_rg] no ID at the read group line\n"},
+            {"@RG\tID:", nullptr},  // an empty ID is accepted today (no RG:Z)
+        };
+        for (const auto &c : cases) {
+            CAPTURE(c.arg);
+            bwa_tests::StderrCapture cap;
+            char *line = mem_opt_set_rg(opt, c.arg);
+            const std::string err = cap.text();
+            CHECK((line == nullptr) == (c.msg != nullptr));
+            free(line);
+            CHECK(err == (c.msg ? c.msg : ""));
+        }
+        const std::string id256(256, 'x');
+        bwa_tests::StderrCapture cap;
+        char *long_line = mem_opt_set_rg(opt, ("@RG\tID:" + id256).c_str());
+        CHECK(long_line == nullptr);
+        free(long_line);
+        CHECK(cap.text() == "[E::bwa_set_rg] @RG:ID is longer than 255 characters\n");
+    }
+    SUBCASE("bwa_rg_parse prints nothing and names the reason") {
+        bwa_verbose = 3;
+        char rid[BWA_RG_ID_SIZE];
+        const char *why = "unset";
+        bwa_tests::StderrCapture cap;
+        char *line = bwa_rg_parse("@RG\\tID:a\\tSM:b", rid, &why);
+        CHECK(std::string(line ? line : "<null>") == "@RG\tID:a\tSM:b");
+        free(line);
+        CHECK(std::string(rid) == "a");
+        CHECK(why == nullptr);
+        CHECK(bwa_rg_parse("@RG\tSM:b", rid, &why) == nullptr);
+        CHECK(std::string(rid) == "");
+        CHECK(std::string(why) == "no ID at the read group line");
+        CHECK(cap.text() == "");
+    }
+    free(opt);
 }
 
 TEST_CASE("mem_io header: the index sidecar is <prefix>.hdr or else <baseprefix>.dict"

@@ -125,7 +125,9 @@ static inline uint32_t bseq_sam_len(size_t l)
 }
 
 extern int bwa_verbose;
-extern char bwa_rg_id[256];
+/* Bytes of a read-group ID buffer (mem_opt_t::rg_id, bwa_rg_parse): an ID of
+ * at most 255 characters and its NUL. */
+#define BWA_RG_ID_SIZE 256
 /* `--alt-project primary`: when nonzero, bwa_build_sam_hdr writes no @SQ for an
  * ALT contig (generated, sidecar or -H) and the --bam writer maps ALT contigs
  * to no header entry. 0 (every other mode) leaves the header untouched. */
@@ -313,7 +315,14 @@ extern "C" {
 	void bwa_warn_sidecar_missing_AH(const bntseq_t *bns,
 	                                 const char *idx_hdr_lines,
 	                                 const char *prefix);
-	char *bwa_set_rg(const char *s);
+	/* Parse an -R read-group line. Returns the line after one bwa_escape pass
+	 * (malloc'd; the caller frees it) and writes its ID, the text after the
+	 * first "\tID:" up to the next TAB or newline, NUL-terminated, to id. A
+	 * line that does not start with "@RG", has no "\tID:" or has an ID longer
+	 * than 255 characters returns NULL, leaves id empty and points *why at the
+	 * reason. Reads and writes no global and prints nothing, so every caller
+	 * (mem_opt_set_rg, which reports *why) applies the same rules. */
+	char *bwa_rg_parse(const char *s, char id[BWA_RG_ID_SIZE], const char **why);
 	char *bwa_insert_header(const char *s, char *hdr);
 	char *bwa_insert_header_file(FILE *fp, char *hdr);
 #ifdef __cplusplus

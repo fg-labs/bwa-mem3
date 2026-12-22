@@ -48,7 +48,6 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <string>
 
 int bwa_verbose = 3;
-char bwa_rg_id[256];
 char *bwa_pg;
 int bwa_hdr_primary_only = 0;
 
@@ -1726,32 +1725,33 @@ static char *bwa_escape(char *s)
     return s;
 }
 
-char *bwa_set_rg(const char *s)
+char *bwa_rg_parse(const char *s, char id[BWA_RG_ID_SIZE], const char **why)
 {
     char *p, *q, *r, *rg_line = 0;
-    memset(bwa_rg_id, 0, 256);
+    memset(id, 0, BWA_RG_ID_SIZE);   // id is a pointer here: sizeof(id) is not the buffer
+    *why = NULL;
     if (strstr(s, "@RG") != s) {
-        if (bwa_verbose >= 1) fprintf(stderr, "[E::%s] the read group line is not started with @RG\n", __func__);
-        goto err_set_rg;
+        *why = "the read group line is not started with @RG";
+        goto err_rg_parse;
     }
     rg_line = strdup(s);
     xassert(rg_line != NULL, "out of memory: rg_line");  // bwa_escape derefs it
     bwa_escape(rg_line);
     if ((p = strstr(rg_line, "\tID:")) == 0) {
-        if (bwa_verbose >= 1) fprintf(stderr, "[E::%s] no ID at the read group line\n", __func__);
-        goto err_set_rg;
+        *why = "no ID at the read group line";
+        goto err_rg_parse;
     }
     p += 4;
     for (q = p; *q && *q != '\t' && *q != '\n'; ++q);
-    if (q - p + 1 > 256) {
-        if (bwa_verbose >= 1) fprintf(stderr, "[E::%s] @RG:ID is longer than 255 characters\n", __func__);
-        goto err_set_rg;
+    if (q - p + 1 > BWA_RG_ID_SIZE) {
+        *why = "@RG:ID is longer than 255 characters";
+        goto err_rg_parse;
     }
-    for (q = p, r = bwa_rg_id; *q && *q != '\t' && *q != '\n'; ++q)
+    for (q = p, r = id; *q && *q != '\t' && *q != '\n'; ++q)
         *r++ = *q;
     return rg_line;
 
-err_set_rg:
+err_rg_parse:
     free(rg_line);
     return 0;
 }
