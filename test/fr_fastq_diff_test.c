@@ -7,6 +7,11 @@
  * name/comment/seq/qual (length AND bytes) matches, and that both stop after
  * the same number of records (so the -2 malformed cut lines up too).
  *
+ * fr_fastq is parsed twice: straight through, and giving every record back
+ * once (fr_fastq_unget) and reading it again, which must change nothing. Run
+ * at the tiny buffer sizes below, that covers a record given back after the
+ * refills that read it moved the buffer.
+ *
  * Build (standalone — only fr_fastq + fast_reader, no bwa-mem3 link):
  *   make fr_fastq_diff_test   (supplies the zlib-ng include and link flags)
  */
@@ -101,8 +106,10 @@ static rec_t *parse_kseq(const char *path, int *n_out)
     return recs;
 }
 
-/* Parse via fr_fastq. Mirrors the same stop (next() != 1). */
-static rec_t *parse_fr(const char *path, int *n_out)
+/* Parse via fr_fastq. Mirrors the same stop (next() != 1). With `unget`, every
+ * record is given back once and read again before it is kept: fr_fastq_unget
+ * must accept it once only, and the record read again is the one compared. */
+static rec_t *parse_fr(const char *path, int *n_out, int unget)
 {
     int fd = open(path, O_RDONLY);
     assert(fd >= 0);
@@ -115,7 +122,17 @@ static rec_t *parse_fr(const char *path, int *n_out)
     rec_t *recs = (rec_t *)malloc((size_t)cap * sizeof(*recs));
     assert(recs != NULL);
     fr_fastq_rec_t rec;
+    if (unget && fr_fastq_unget(p) != 0) { fprintf(stderr, "    unget before any record was accepted\n"); g_fail = 1; }
     while (fr_fastq_next(p, &rec) == 1) {
+        if (unget) {
+            int gave = fr_fastq_unget(p), again = fr_fastq_unget(p);
+            if (gave != 1 || again != 0 || fr_fastq_next(p, &rec) != 1) {
+                fprintf(stderr, "    rec %d: unget=%d, second unget=%d, or the record was not returned again\n",
+                        n, gave, again);
+                g_fail = 1;
+                break;
+            }
+        }
         if (n == cap) recs = grow_recs(recs, &cap);
         recs[n].name    = dup_field(rec.name, rec.name_l, 1);
         recs[n].comment = dup_field(rec.comment ? rec.comment : "", rec.comment_l, rec.comment_l > 0);
@@ -123,6 +140,8 @@ static rec_t *parse_fr(const char *path, int *n_out)
         recs[n].qual    = dup_field(rec.qual ? rec.qual : "", rec.qual_l, rec.qual_l > 0);
         n++;
     }
+    /* The call that ended the loop returned no record: nothing to give back. */
+    if (unget && fr_fastq_unget(p) != 0) { fprintf(stderr, "    unget after the last record was accepted\n"); g_fail = 1; }
     fr_fastq_destroy(p);
     fast_reader_close(fr);
     *n_out = n;
@@ -152,30 +171,36 @@ static void run_case(const char *name, const char *payload, size_t len)
     { size_t off = 0; while (off < len) { ssize_t w = write(fd, payload + off, len - off); assert(w > 0); off += (size_t)w; } }
     close(fd);
 
-    int nk = 0, nf = 0;
+    int nk = 0;
     rec_t *k = parse_kseq(path, &nk);
-    rec_t *f = parse_fr(path, &nf);
-
     int ok = 1;
-    if (nk != nf) { ok = 0; fprintf(stderr, "    record count: kseq=%d fr=%d\n", nk, nf); }
-    int n = nk < nf ? nk : nf;
-    for (int i = 0; i < n; i++) {
-        int rec_ok = field_eq(&k[i].name, &f[i].name) && field_eq(&k[i].comment, &f[i].comment)
-                  && field_eq(&k[i].seq, &f[i].seq) && field_eq(&k[i].qual, &f[i].qual);
-        if (!rec_ok) {
-            ok = 0;
-            report_field("name", i, &k[i].name, &f[i].name);
-            report_field("comment", i, &k[i].comment, &f[i].comment);
-            report_field("seq", i, &k[i].seq, &f[i].seq);
-            report_field("qual", i, &k[i].qual, &f[i].qual);
+    /* Pass 0 reads straight through; pass 1 gives every record back once. */
+    for (int unget = 0; unget <= 1; unget++) {
+        int nf = 0;
+        rec_t *f = parse_fr(path, &nf, unget);
+        const char *how = unget ? " (unget)" : "";
+        if (nk != nf) { ok = 0; fprintf(stderr, "    record count%s: kseq=%d fr=%d\n", how, nk, nf); }
+        int n = nk < nf ? nk : nf;
+        for (int i = 0; i < n; i++) {
+            int rec_ok = field_eq(&k[i].name, &f[i].name) && field_eq(&k[i].comment, &f[i].comment)
+                      && field_eq(&k[i].seq, &f[i].seq) && field_eq(&k[i].qual, &f[i].qual);
+            if (!rec_ok) {
+                ok = 0;
+                if (unget) fprintf(stderr, "    with every record given back once:\n");
+                report_field("name", i, &k[i].name, &f[i].name);
+                report_field("comment", i, &k[i].comment, &f[i].comment);
+                report_field("seq", i, &k[i].seq, &f[i].seq);
+                report_field("qual", i, &k[i].qual, &f[i].qual);
+            }
         }
+        for (int i = 0; i < nf; i++) free_rec(&f[i]);
+        free(f);
     }
     fprintf(stderr, "%s: %s (%d records)\n", ok ? "ok  " : "FAIL", name, nk);
     if (!ok) g_fail = 1;
 
     for (int i = 0; i < nk; i++) free_rec(&k[i]);
-    for (int i = 0; i < nf; i++) free_rec(&f[i]);
-    free(k); free(f);
+    free(k);
     unlink(path);
 }
 

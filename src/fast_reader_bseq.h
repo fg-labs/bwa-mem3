@@ -59,9 +59,25 @@ bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
  * exactly as bseq_read_fast returns it. Only mem's pipeline passes 1: it
  * unpacks a batch's reads before aligning them. A packed read must not reach
  * any other consumer of bseq1_t.seq: mem_process_seqs and the rest of libbwa
- * read seq as ASCII and do not unpack it. bseq_read_fast is pack_seq 0. */
+ * read seq as ASCII and do not unpack it. bseq_read_fast is pack_seq 0.
+ * smart_pair (-p, one interleaved input that may hold unpaired reads): the
+ * batch is cut between templates instead of at an even record count. A
+ * template is what bseq_classify makes of the input read from its start
+ * (bseq_pairing.h): reads pair left to right, two adjacent reads of one name
+ * at a time, and a read left without a mate next to it is a lone read (the
+ * third of three adjacent reads of one name; a fourth would pair with it). The cut
+ * falls after the first template that brings the batch to chunk_size, so every
+ * batch holds whole templates, bseq_classify gives each read the same role
+ * batch by batch as over the whole input, and a pair is never split, at any
+ * chunk_size. To tell that a full batch's last read is a lone read, the
+ * reader parses the record after it and gives it back to the parser
+ * (fr_fastq_unget): the next call on the same handle returns it first. Input
+ * with only pairs is cut exactly where the even-count rule cuts it. Since the
+ * reader looks one record ahead to settle a waiting read, a malformed record
+ * right after a full batch is fatal before that batch is returned. Ignored
+ * with a second input (ks2_ != NULL). bseq_read_fast is smart_pair 0. */
 bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
-                           read_arena_t **arena_out, int copy_comment, int pack_seq);
+                           read_arena_t **arena_out, int copy_comment, int pack_seq, int smart_pair);
 
 /* Held-back stderr, a per-thread sink that is not reader-specific: it was made
  * for a read that runs ahead of its turn (mem's first slice, read while the

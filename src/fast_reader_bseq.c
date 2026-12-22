@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bseq_pairing.h"
 #include "fr_fastq.h"
 #include "utils.h"   /* err_fatal */
 #include "stage_prof.h"
@@ -18,15 +19,6 @@
  * sliced once out of the reader's own buffer rather than copied through a
  * kstring_t intermediate. The public handle names below are kept for the
  * pipeline's call sites; the opaque handle is now an fr_fastq_t*. */
-
-/* Strip a trailing /<digit> from the name, matching bwa's trim_readno. It used
- * to mutate the kseq kstring_t in place before the copy; here it just shortens
- * the length we copy out of the (const) record slice. */
-static inline size_t fr_trim_readno_len(const char *name, size_t l)
-{
-    if (l > 2 && name[l - 2] == '/' && isdigit((unsigned char)name[l - 1])) return l - 2;
-    return l;
-}
 
 /* Length-aware field copy: malloc(len+1)+memcpy using the parser-known length,
  * avoiding strdup's internal strlen scan on the hot path. The source slice is
@@ -61,7 +53,7 @@ static inline void fr_rec_to_bseq1(const fr_fastq_rec_t *r, bseq1_t *s, read_are
      * memset above would otherwise leave it 0, which the seed-chemistry filter
      * reads as OB. --meth ingest overwrites it with the read-number 0/1. */
     s->meth_base_ot = -1;
-    size_t name_l = fr_trim_readno_len(r->name, r->name_l);
+    size_t name_l = bseq_trim_readno_len(r->name, r->name_l);
     /* PIPE-F6: name/seq/qual are carved from the per-chunk bump arena instead
      * of individually malloc'd. read_arena_dup does the same length-known
      * malloc+memcpy+NUL as fr_dup_field, so the bytes, lengths, and NUL
@@ -187,16 +179,21 @@ void fast_kseq_destroy(void *p) { fr_fastq_destroy((fr_fastq_t *)p); }
 bseq1_t *bseq_read_fast(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
                         read_arena_t **arena_out, int copy_comment)
 {
-    return bseq_read_fast_ex(chunk_size, n_, ks1_, ks2_, s, arena_out, copy_comment, 0);
+    return bseq_read_fast_ex(chunk_size, n_, ks1_, ks2_, s, arena_out, copy_comment, 0, 0);
 }
 
 bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int64_t *s,
-                           read_arena_t **arena_out, int copy_comment, int pack_seq)
+                           read_arena_t **arena_out, int copy_comment, int pack_seq, int smart_pair)
 {
     /* Messages keep the name bseq_read_fast had before pack_seq was added. */
     static const char bseq_fn[] = "bseq_read_fast";
     fr_fastq_t *p1 = (fr_fastq_t *)ks1_, *p2 = (fr_fastq_t *)ks2_;
     int64_t size = 0, m, n;
+    /* -p: the last read of the batch waits for its mate, as in bseq_classify.
+     * A second input is never read under -p (main_mem ignores it), and the
+     * template cut below is defined for one interleaved input only. */
+    const int smart = smart_pair && p2 == NULL;
+    int pending = 0;
     bseq1_t *seqs;
     m = n = 0; seqs = 0;
     /* `arena_out` is in/out: NULL in means "create a fresh arena", non-NULL means
@@ -226,6 +223,22 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
         if (g1 == -2)
             BSEQ_FATAL("malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
         if (g1 != 1) break;                              /* clean EOF (g1 == 0) */
+        /* -p, with the batch full and its last read still waiting: this record
+         * decides. If it is the mate, it joins the batch and the cut below
+         * follows. If not, the last read is a lone read, so the batch ends
+         * before this record: give it back to the parser, and the next batch
+         * starts with it. Either way a batch holds whole templates (a pair or
+         * a lone read) only, and never grows past the template that fills it.
+         * Tested before the record is checked or copied: the next call does
+         * both. A malformed record here is fatal above, before this batch is
+         * returned, as it already was for a record read to reach an even
+         * count. */
+        if (smart && pending && size >= chunk_size
+            && !bseq_name_is_stored(seqs[n - 1].name, r1.name, bseq_trim_readno_len(r1.name, r1.name_l))) {
+            if (!fr_fastq_unget(p1))
+                err_fatal(bseq_fn, "the parser has no record to give back (record %ld)", (long)n);
+            break;
+        }
         if (p2 && g2 == -2)
             BSEQ_FATAL("malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
         if (p2 && g2 != 1) {                             /* 2nd file has fewer (g2 == 0) */
@@ -295,7 +308,14 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
             size += seqs[n++].l_seq;
         }
         if (sp_enabled()) sp_read_add(SP_READ_PARSE, sp_wall() - _tp);
-        if (size >= chunk_size && (n & 1) == 0) break;   /* even-parity cut, all modes */
+        /* bseq_classify's state: a read waits for its mate until the next read
+         * has its name; the third read of one name waits again. */
+        if (smart) pending = bseq_pair_waits(pending, seqs, n);
+        /* Cut once the batch is full: under -p right after a read that completes
+         * a pair (a waiting read is settled above, by the record after it),
+         * otherwise at an even record count. Input with only pairs cuts at the
+         * same reads either way. */
+        if (size >= chunk_size && (smart ? !pending : (n & 1) == 0)) break;
     }
     if (size == 0) {                                      /* 1st file has fewer */
         fr_fastq_rec_t rr;

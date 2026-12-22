@@ -62,6 +62,8 @@ struct bam_writer_s;
 
 typedef struct {
 	kseq_t *ks, *ks2;
+	/* --legacy-reader under -p: bseq_read_orig's state for ks (see its `held`). */
+	int legacy_held;
 	/* Fast-path reader (default). When legacy_reader is set, the gzFile/kseq
 	 * path (ks, ks2, fp) is used; otherwise the fast_reader path below. */
 	int legacy_reader;

@@ -33,6 +33,11 @@ struct fr_fastq {
     size_t cap, beg, end;          /* capacity, parse cursor, valid byte count */
     int    eof;                    /* fast_reader_read returned 0 */
     int    err;                    /* fast_reader_read returned -1 (decode error) */
+    /* fr_fastq_unget: where the last record returned starts in buf, and whether
+     * it can still be given back. The offset stays valid until the next
+     * fr_fastq_next, the only place the buffer is refilled or compacted. */
+    size_t last_beg;
+    int    can_unget;
     /* scratch for assembling multi-line seq/qual (allocation persists across
      * records; the used length is recomputed per record). */
     unsigned char *seq_scr;  size_t seq_scr_cap;
@@ -275,14 +280,31 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
 
 int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec)
 {
+    p->can_unget = 0;
     for (;;) {
         size_t new_beg = p->beg;
         int r = scan_record(p, rec, &new_beg);
         if (r != FR_UNDERRUN) {
-            if (r == 1) p->beg = new_beg;
+            if (r == 1) {
+                /* p->beg is where this record's scan started, after any refill
+                 * moved the buffer: what fr_fastq_unget restores. */
+                p->last_beg = p->beg;
+                p->can_unget = 1;
+                p->beg = new_beg;
+            }
             return r;
         }
         if (fr_refill(p) < 0) return -2;         /* decode error: stop the batch */
         /* on EOF, scan_record will now resolve (no more underruns possible). */
     }
+}
+
+int fr_fastq_unget(fr_fastq_t *p)
+{
+    if (!p->can_unget) return 0;
+    /* The record's bytes are still in buf (nothing was read since), so moving
+     * the cursor back makes the next fr_fastq_next scan it again. */
+    p->beg = p->last_beg;
+    p->can_unget = 0;
+    return 1;
 }
