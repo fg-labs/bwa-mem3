@@ -265,6 +265,12 @@ TEST_CASE("meth projection: provenance conditions match ordinary writer"
         CHECK(tag(b.get(), "OA") == (kind >= 2 ? oa : ""));
         CHECK(tag(b.get(), "XL") == tag(ordinary.get(), "XL"));
         CHECK(tag(b.get(), "OA") == tag(ordinary.get(), "OA"));
+        // tag() gives "" for a missing tag and for an empty one: check presence too.
+        const bool want_xl = kind && kind != 3, want_oa = kind >= 2;
+        CHECK((bam_aux_get(b.get(), "XL") != NULL) == want_xl);
+        CHECK((bam_aux_get(ordinary.get(), "XL") != NULL) == want_xl);
+        CHECK((bam_aux_get(b.get(), "OA") != NULL) == want_oa);
+        CHECK((bam_aux_get(ordinary.get(), "OA") != NULL) == want_oa);
     }
 }
 

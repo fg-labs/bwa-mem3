@@ -2,27 +2,33 @@
 # test/meth_rg_header_test.sh
 #
 # Asserts that a `-R '@RG\t...'` read group supplied on the command line is
-# emitted as an @RG header line in BOTH the default path and `--meth` mode.
+# declared as an @RG header line and stamped as RG:Z on every record, by every
+# record writer (SAM text, --bam, --meth in both containers) and for every
+# input layout (single-end, two-file paired, -p interleaved), and that a run
+# without -R stamps none.
 #
-# Bug: `mem --meth` stamps every record with the RG:Z tag derived from the
-# user's -R argument (via the global bwa_rg_id), but the meth BAM writer
-# (meth_bam_writer_open) never received the assembled hdr_line, so no @RG
-# header line was written. The result is a malformed BAM whose records
-# reference a read group ID that the header never declares — strict
-# validators (Picard, noodles) reject it. The default (non-meth) path
-# threads hdr_line into its writer and was always correct; this test pins
-# both so the two modes can never diverge again.
+# Bug: `mem --meth` stamped every record with the RG:Z tag derived from the
+# user's -R argument, but the meth BAM writer (meth_bam_writer_open) never
+# received the assembled hdr_line, so no @RG header line was written. The
+# result was a malformed BAM whose records reference a read group ID that the
+# header never declares — strict validators (Picard, noodles) reject it.
 #
 # The assertion is the SAM invariant "every RG:Z tag value must be declared
 # by an @RG ID: in the header":
 #   * the @RG header line is present and carries ID:<rg>,
 #   * every alignment record carries RG:Z:<rg>, and
 #   * the RG:Z value matches the declared @RG ID.
+# Each case also checks the record count, that paired input came out paired
+# (FLAG 0x1), that the -p input's one unpaired read came out single-end (the
+# single-end pass of -p), that --bam wrote BGZF, and that
+# --compat=bwa-mem2 took effect (no @HD). The reads are cut from phix.fa here.
 #
-# --meth output is BAM, so reading its header back needs samtools. When
-# samtools is absent (minimal dev boxes) the --meth half is skipped with a
-# warning rather than failing; CI always has samtools, so the regression
-# stays enforced there.
+# --meth writes SAM text like the default path; --bam (with or without
+# --meth) writes BAM, and reading it back needs samtools. When samtools is
+# absent (minimal dev boxes) the --bam cases and the --meth @HD check are
+# skipped with a SKIP: line rather than failing; CI always has samtools, so
+# they stay enforced there. The last line is "PASS: meth_rg_header_test"
+# either way (the completion marker test/run_unit_tests.sh reads).
 #
 # Usage: test/meth_rg_header_test.sh <bwa-mem3-binary> <fixtures-dir>
 
@@ -55,6 +61,9 @@ reads="$fixtures/reads.fa"
 # can't accidentally satisfy the assertions.
 RG_ID="rg_meth_test"
 RG=$'@RG\tID:'"$RG_ID"$'\tSM:sample1\tPL:ILLUMINA'
+
+# shellcheck source=test/framework/dna.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/framework" && pwd)/dna.sh"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -92,9 +101,6 @@ assert_rg_consistent() {
     echo "OK:   [$label] @RG ID:$RG_ID declared and all $n_recs records tagged"
 }
 
-# --- default (non-meth) path: SAM output -----------------------------------
-# This path was always correct; it is the control that proves --meth must
-# match it.
 if [[ ! -s "$ref.bwt.2bit.64" || ! -s "$ref.amb" ||
     ! -s "$ref.ann" || ! -s "$ref.pac" ]]; then
     "$bin" index "$ref" > /dev/null 2>&1 || {
@@ -103,26 +109,122 @@ if [[ ! -s "$ref.bwt.2bit.64" || ! -s "$ref.amb" ||
     }
 fi
 
-"$bin" mem -R "$RG" "$ref" "$reads" > "$tmp/plain.sam" 2> "$tmp/plain.err" || {
-    echo "FAIL: bwa-mem3 mem (non-meth) exited non-zero" >&2
-    cat "$tmp/plain.err" >&2
+# --- reads ------------------------------------------------------------------
+# 40 FR pairs cut from phix.fa: read 1 is the 100 bases at 1 + 120 * i, read 2
+# the reverse complement of the 100 bases ending 299 bases later (a 300 bp
+# fragment). Written as two files, and interleaved for -p with one unpaired
+# read (s0, the 100 bases at 5001) after the 20th pair, which -p aligns in its
+# single-end pass.
+awk '!/^>/ { g = g $0 }
+    END {
+        print "s0", substr(g, 5001, 100)
+        for (i = 0; i < 40; ++i)
+            print "p" i, substr(g, 1 + 120 * i, 100), substr(g, 1 + 120 * i + 200, 100)
+    }' "$ref" > "$tmp/slices.txt"
+qual="$(printf '%100s' '' | tr ' ' 'I')"
+: > "$tmp/r1.fq"
+: > "$tmp/r2.fq"
+: > "$tmp/il.fq"
+while read -r name fwd1 fwd2; do
+    if [[ -z "$fwd2" ]]; then
+        printf '@%s\n%s\n+\n%s\n' "$name" "$fwd1" "$qual" > "$tmp/s0.fq"
+        continue
+    fi
+    rc2="$(dna_revcomp "$fwd2")"
+    printf '@%s/1\n%s\n+\n%s\n' "$name" "$fwd1" "$qual" >> "$tmp/r1.fq"
+    printf '@%s/2\n%s\n+\n%s\n' "$name" "$rc2" "$qual" >> "$tmp/r2.fq"
+    printf '@%s/1\n%s\n+\n%s\n@%s/2\n%s\n+\n%s\n' "$name" "$fwd1" "$qual" "$name" "$rc2" "$qual" >> "$tmp/il.fq"
+    if [[ "$name" == p19 ]]; then cat "$tmp/s0.fq" >> "$tmp/il.fq"; fi
+done < "$tmp/slices.txt"
+[[ -s "$tmp/s0.fq" && "$(grep -c '^@s0$' "$tmp/il.fq")" -eq 1 ]] || {
+    echo "FAIL: the unpaired read s0 is missing from the -p input" >&2
     exit 1
 }
-grep '^@' "$tmp/plain.sam" > "$tmp/plain.hdr" || true
-grep -v '^@' "$tmp/plain.sam" > "$tmp/plain.recs" || true
-assert_rg_consistent "non-meth" "$tmp/plain.hdr" "$tmp/plain.recs"
 
-# --- --meth path: BAM output (needs samtools to read the header) -----------
-if ! command -v samtools > /dev/null 2>&1; then
-    echo "SKIP: samtools not found; --meth half not checked" >&2
-    echo "PASS: @RG header emitted in non-meth mode (--meth skipped)"
-    exit 0
-fi
+# rg_case <label> <bam|sam> <rg|none> <records> <se|pe|p> <compat: 0|1> <mem args...>
+# Runs mem into $tmp/case.out and checks it: the output format, the record
+# count, the pairing the layout implies, --compat=bwa-mem2's missing @HD, and
+# then RG: with "rg" the header declares $RG_ID and every record carries
+# RG:Z:$RG_ID; with "none" no record carries an RG tag.
+rg_case() {
+    local label="$1" fmt="$2" expect="$3" want_n="$4" layout="$5" compat="$6"
+    shift 6
+    "$bin" mem -o "$tmp/case.out" "$@" 2> "$tmp/case.err" || {
+        echo "FAIL [$label]: bwa-mem3 mem exited non-zero" >&2
+        cat "$tmp/case.err" >&2
+        exit 1
+    }
+    if [[ "$fmt" == bam ]]; then
+        # BGZF starts with the gzip magic; SAM text would start with '@'.
+        if [[ "$(od -An -tx1 -N2 "$tmp/case.out" | tr -d ' \n')" != 1f8b ]]; then
+            echo "FAIL [$label]: the output is not BGZF" >&2
+            exit 1
+        fi
+        samtools view -h "$tmp/case.out" > "$tmp/case.sam" 2> /dev/null || {
+            echo "FAIL [$label]: samtools could not read the BAM" >&2
+            exit 1
+        }
+    else
+        cp "$tmp/case.out" "$tmp/case.sam"
+    fi
+    grep '^@' "$tmp/case.sam" > "$tmp/case.hdr" || true
+    grep -v '^@' "$tmp/case.sam" > "$tmp/case.recs" || true
+    local n_recs
+    n_recs="$(wc -l < "$tmp/case.recs" | tr -d ' ')"
+    if [[ "$n_recs" -ne "$want_n" ]]; then
+        echo "FAIL [$label]: $n_recs records, expected $want_n" >&2
+        exit 1
+    fi
+    # Records that break the layout's pairing: under pe every record is paired;
+    # under -p every record is paired except s0's one, which is not.
+    local n_bad
+    n_bad="$(awk -F '\t' -v layout="$layout" '
+        { paired = int($2) % 2 == 1 }
+        layout == "pe" && !paired { bad++ }
+        layout == "p" && $1 != "s0" && !paired { bad++ }
+        layout == "p" && $1 == "s0" { if (paired) bad++; else s0++ }
+        END { if (layout == "p" && s0 != 1) bad++; print bad + 0 }' "$tmp/case.recs")"
+    if [[ "$n_bad" -ne 0 ]]; then
+        echo "FAIL [$label]: $n_bad records do not match the $layout layout's pairing" >&2
+        exit 1
+    fi
+    if [[ "$compat" == 1 ]] && grep -q '^@HD' "$tmp/case.hdr"; then
+        echo "FAIL [$label]: --compat=bwa-mem2 wrote an @HD line" >&2
+        exit 1
+    fi
+    if [[ "$expect" == rg ]]; then
+        assert_rg_consistent "$label" "$tmp/case.hdr" "$tmp/case.recs"
+    else
+        local n_tagged
+        n_tagged="$(grep -c $'\tRG:' "$tmp/case.recs" || true)"
+        if [[ "$n_tagged" -ne 0 ]]; then
+            echo "FAIL [$label]: $n_tagged/$n_recs records carry an RG tag without -R" >&2
+            exit 1
+        fi
+        echo "OK:   [$label] no -R, none of $n_recs records tagged"
+    fi
+}
+
+# rg_layouts <bam|sam> <compat: 0|1> <label-prefix> <mem args...>: the three
+# input layouts with -R, and paired input without it. One thread count: on
+# 81 reads every pass is one work item, so more threads reach no other path.
+rg_layouts() {
+    local fmt="$1" compat="$2" prefix="$3"
+    shift 3
+    rg_case "$prefix SE" "$fmt" rg 40 se "$compat" "$@" -R "$RG" "$ref" "$tmp/r1.fq"
+    rg_case "$prefix PE" "$fmt" rg 80 pe "$compat" "$@" -R "$RG" "$ref" "$tmp/r1.fq" "$tmp/r2.fq"
+    rg_case "$prefix -p" "$fmt" rg 81 p "$compat" "$@" -R "$RG" -p "$ref" "$tmp/il.fq"
+    rg_case "$prefix PE no -R" "$fmt" none 80 pe "$compat" "$@" "$ref" "$tmp/r1.fq" "$tmp/r2.fq"
+}
+
+# --- SAM text ---------------------------------------------------------------
+rg_layouts sam 0 "SAM"
+rg_layouts sam 1 "SAM --compat=bwa-mem2" --compat=bwa-mem2
 
 # --meth requires the D3 seed index built with `index --meth`. Check the full
 # artifact set (the four seed FMI files), not just one,
 # so a partial index left by an interrupted run is rebuilt rather than skipped —
-# matching the non-meth block above. The seed has no `.0123` (never read in
+# matching the plain index above. The seed has no `.0123` (never read in
 # --meth; extension uses the original reference, which itself pac-fetches).
 if [[ ! -s "$ref.meth.bwt.2bit.64" ||
     ! -s "$ref.meth.amb" || ! -s "$ref.meth.ann" ||
@@ -134,22 +236,19 @@ if [[ ! -s "$ref.meth.bwt.2bit.64" ||
         }
 fi
 
-"$bin" mem --meth -R "$RG" "$ref" "$reads" > "$tmp/meth.bam" 2> "$tmp/meth.err" || {
-    echo "FAIL: bwa-mem3 mem --meth exited non-zero" >&2
-    cat "$tmp/meth.err" >&2
-    exit 1
-}
-samtools view -H "$tmp/meth.bam" > "$tmp/meth.hdr" 2> /dev/null \
-    || {
-        echo "FAIL: samtools could not read --meth BAM header" >&2
-        exit 1
-    }
-samtools view "$tmp/meth.bam" > "$tmp/meth.recs" 2> /dev/null \
-    || {
-        echo "FAIL: samtools could not read --meth BAM records" >&2
-        exit 1
-    }
-assert_rg_consistent "--meth" "$tmp/meth.hdr" "$tmp/meth.recs"
+# --meth writes SAM text unless --bam is given, through its own writer.
+rg_layouts sam 0 "--meth" --meth
+
+# --- --bam and --meth --bam: BAM output (needs samtools to read it back) ----
+if ! command -v samtools > /dev/null 2>&1; then
+    echo "SKIP: samtools not found; --bam, --meth --bam and the --meth @HD check not run"
+    echo "PASS: meth_rg_header_test"
+    exit 0
+fi
+
+rg_layouts bam 0 "--bam" --bam
+
+rg_layouts bam 0 "--meth --bam" --meth --bam
 
 # --- --meth @HD de-dup: a user -H @HD must suppress the default @HD ---------
 # meth_bam_writer_open emits a default @HD (BWAMEM3_DEFAULT_HD_LINE,
@@ -188,4 +287,4 @@ if ! grep -qE $'^@HD\t.*\tSO:coordinate(\t|$)' "$tmp/meth_hd.hdr"; then
 fi
 echo "OK:   [--meth @HD dedup] exactly one @HD line, user's SO:coordinate preserved"
 
-echo "PASS: -R read group emitted as @RG header in both default and --meth modes"
+echo "PASS: meth_rg_header_test"

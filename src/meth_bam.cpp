@@ -54,9 +54,6 @@ static int meth_output_is_tty(const char *path_or_dash)
     return tty;
 }
 
-/* Declared in src/bwa.h (without extern "C"); match that linkage here. */
-extern char bwa_rg_id[256];
-
 meth_bam_writer_t *g_meth_bam_writer = NULL;
 
 /* ------------------------------------------------------------------- */
@@ -304,7 +301,7 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
     /* User header text (-R read group, -H lines). Emitted after @SQ and the
      * forwarded sidecar records, before the @PG lines, matching the default
      * writer's precedence (user > index > default) so a -R read group becomes
-     * an @RG header that the per-record RG:Z tags (stamped from bwa_rg_id
+     * an @RG header that the per-record RG:Z tags (stamped from opt->rg_id
      * below) actually reference. The @SQ block above is authoritative
      * for --meth, so a user -H that re-supplies @SQ for an already-emitted
      * contig will make htslib reject the add and the open fails loudly rather
@@ -756,8 +753,8 @@ int meth_mem_aln_to_bam(bam1_t *b,
     if (p.OA != NULL) {
         if (bam_aux_append(b, "OA", 'Z', (int)strlen(p.OA) + 1, (const uint8_t *)p.OA) < 0) return -1;
     }
-    if (bwa_rg_id[0]) {
-        if (bam_aux_append(b, "RG", 'Z', (int)strlen(bwa_rg_id) + 1, (const uint8_t *)bwa_rg_id) < 0) return -1;
+    if (opt->rg_id[0]) {
+        if (bam_aux_append(b, "RG", 'Z', (int)strlen(opt->rg_id) + 1, (const uint8_t *)opt->rg_id) < 0) return -1;
     }
     /* SA:Z (other primary hits) and pa:f — mirrors mem_aln2sam, which emits
      * both only for non-secondary records and in this order.

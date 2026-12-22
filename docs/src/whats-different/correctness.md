@@ -1422,7 +1422,7 @@ extend, and on arm64 one past it, where it differs; `getScores8` at `o + e == 25
 `-R '@RG\tID:\tSM:x'` was accepted: the header carried `@RG ID: SM:x`, no record carried
 `RG:Z`, and the run exited 0, so a tool that needs a read group on every record failed later in
 the pipeline instead of at the command line. bwa 0.7.19 and bwa-mem2 v2.2.1 do the same.
-`bwa_set_rg` (`src/bwa.cpp`) now refuses an ID that ends where it starts (at a TAB, a newline or
+`bwa_rg_parse` (`src/bwa.cpp`) now refuses an ID that ends where it starts (at a TAB, a newline or
 the end of the line) through the same path as a missing `ID:`: it prints
 `[E::bwa_set_rg] empty ID at the read group line -- give -R a non-empty ID, e.g. '@RG\tID:sample1'`
 and `mem` exits 1 before writing anything. This holds under `--compat` too, where both targets run
