@@ -8,6 +8,8 @@
  * The grammar matches kseq's exactly so output is byte-identical:
  *   - record starts at '>' (FASTA) or '@' (FASTQ); leading junk before the
  *     first header is skipped, as are blank lines between records;
+ *   - a '>' or '@' that is the last byte of the input starts no record; with
+ *     any byte after it, even '\n', it starts a record, empty name included;
  *   - name = bytes up to the first whitespace; comment = the rest of that line
  *     (empty if the name ran to end-of-line), with a single trailing '\r'
  *     dropped when the line has more than one byte;

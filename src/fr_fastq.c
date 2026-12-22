@@ -177,6 +177,9 @@ static int scan_record(fr_fastq_t *p, fr_fastq_rec_t *rec, size_t *new_beg)
 
     const int is_fastq_marker = (b[p->beg] == '@');
     size_t i = p->beg + 1;        /* first byte after the header char */
+    /* A header char as the last byte of the input is no record: kseq's name
+     * read finds no byte at all and returns EOF. */
+    if (i >= end) return p->eof ? 0 : FR_UNDERRUN;
 
     /* name: up to the first whitespace (kseq KS_SEP_SPACE). */
     size_t name_s = i;

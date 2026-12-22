@@ -45,7 +45,9 @@
 #   reader  --legacy-reader, and gzip arriving on a pipe (/dev/stdin), give the
 #           default run's SAM. A gzip file cut short after a whole member makes
 #           mem exit nonzero with --legacy-reader, which reads the cut as end of
-#           file, so the failure comes from main_mem closing the input.
+#           file, so the failure comes from main_mem closing the input. A
+#           lone '@' or '>' as the last byte, after FASTQ or FASTA records,
+#           adds no record, under both readers alike.
 #   -C      appends the comment verbatim after the tags.
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
 #           the file's non-header line appears nowhere in the output.
@@ -416,6 +418,31 @@ gzip -c "$work/fmt.fq" | mem_cli_mem "$tier" "$(out stdin)" "$ref" /dev/stdin
 mem_cli_same_file "gzip from a pipe (/dev/stdin)" "$sam" "$(out stdin)"
 mem_cli_expect_fail "a gzip file cut short makes mem exit nonzero (--legacy-reader)" '\[gzclose\]' \
     "$tier" "$work/bad.sam" --legacy-reader "$ref" "$work/cut.fq.gz"
+
+# A lone '@' or '>' as the last byte of the input, after a FASTQ or a FASTA
+# record, starts no record: --legacy-reader (kseq) stops there, and the default
+# reader must too, not write a record with an empty QNAME.
+awk 'NR % 4 == 1 { print ">" substr($0, 2) } NR % 4 == 2' "$work/fmt.fq" > "$work/fmt.fa"
+mem_cli_mem "$tier" "$(out fa)" "$ref" "$work/fmt.fa"
+for fmt in fq fa; do
+    base="$sam"
+    [[ $fmt == fq ]] || base="$(out fa)"
+    for hdr in at gt; do
+        byte='@'
+        [[ $hdr == at ]] || byte='>'
+        run="lone_${fmt}_$hdr"
+        {
+            cat "$work/fmt.$fmt"
+            printf '%s' "$byte"
+        } > "$work/$run.$fmt"
+        mem_cli_mem "$tier" "$(out "$run")" "$ref" "$work/$run.$fmt"
+        mem_cli_mem "$tier" "$(out "$run.legacy")" --legacy-reader "$ref" "$work/$run.$fmt"
+        mem_cli_same_file "$fmt then a lone '$byte' at EOF: --legacy-reader gives the default reader's SAM" \
+            "$(out "$run.legacy")" "$(out "$run")"
+        mem_cli_same_file "$fmt then a lone '$byte' at EOF: the SAM of the input without it" \
+            "$base" "$(out "$run")"
+    done
+done
 
 # --- -C, -R, -H ----------------------------------------------------------------
 mem_cli_mem "$tier" "$(out c_opt)" -C "$ref" "$work/fmt.fq"
