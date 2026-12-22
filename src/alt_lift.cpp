@@ -3,10 +3,6 @@
  * than beside dedup in bwamem.cpp, sharing dedup's redundancy threshold through
  * mem_overlap_redundant (bwamem.h). */
 
-/* htslib headers before any bwa-mem3 header that pulls in kstring.h (they share
- * the KSTRING_H include guard). Only the CIGAR op constants and tables are used. */
-#include "htslib/sam.h"
-
 #include "alt_lift.h"
 
 #include <errno.h>
@@ -24,19 +20,26 @@
 #include <zlib.h>
 
 #include "bwamem.h"
+#include "cigar_util.h"
 #include "khash.h"
 #include "utils.h"
+
+/* alt_lift.cpp is part of the alignment core, which builds without htslib
+ * (#812): CIGAR encoding comes from cigar_util.h. */
+#if defined(HTSLIB_SAM_H) || defined(HTSLIB_HTS_DEFS_H)
+#error "alt_lift.cpp must not include htslib headers; use cigar_util.h"
+#endif
 
 KHASH_MAP_INIT_STR(alt_name, int)
 
 /* Op classes of a .alt CIGAR. H counts as query: the .alt query is the whole ALT
  * contig, hard-clipped bases included. */
-static inline int op_is_aligned(int op) { return bam_cigar_type(op) == 3; }             /* M, =, X */
-static inline int op_is_clip(int op) { return op == BAM_CSOFT_CLIP || op == BAM_CHARD_CLIP; }
-static inline int op_eats_query(int op) { return (bam_cigar_type(op) & 1) || op == BAM_CHARD_CLIP; }
-static inline int op_eats_ref(int op) { return (bam_cigar_type(op) & 2) != 0; }
+static inline int op_is_aligned(int op) { return cigar_bam_type(op) == 3; }             /* M, =, X */
+static inline int op_is_clip(int op) { return op == CIGAR_BAM_SOFT_CLIP || op == CIGAR_BAM_HARD_CLIP; }
+static inline int op_eats_query(int op) { return (cigar_bam_type(op) & 1) || op == CIGAR_BAM_HARD_CLIP; }
+static inline int op_eats_ref(int op) { return (cigar_bam_type(op) & 2) != 0; }
 
-/* The ops of a CIGAR the .alt sidecar carries, BAM-encoded (len << 4 | BAM_C*).
+/* The ops of a CIGAR the .alt sidecar carries, BAM-encoded (len << 4 | CIGAR_BAM_*).
  * Not sam_parse_cigar: it accepts zero-length ops and logs every malformed line
  * through hts_log, while a malformed .alt line here must be skipped and counted
  * under the loader's own warning cap. P is dropped (it consumes nothing). */
@@ -53,17 +56,17 @@ static int parse_cigar(const char *s, uint32_t **out, int32_t *n_out, int32_t *q
         char *end;
         long len = strtol(s, &end, 10);
         if (end == s || len <= 0 || len >= (1L << 28) || !*end) { free(c); return -1; }
-        const int op = bam_cigar_table[(unsigned char) *end];
-        if (op < 0 || op == BAM_CBACK) { free(c); return -1; }
+        const int op = cigar_bam_op_from_char((unsigned char) *end);
+        if (op < 0) { free(c); return -1; }
         s = end + 1;
-        if (op == BAM_CPAD) continue;
+        if (op == CIGAR_BAM_PAD) continue;
         if (n == cap) {
             cap <<= 1;
             uint32_t *t = (uint32_t *) realloc(c, cap * sizeof(uint32_t));
             xassert(t != NULL, "out of memory: .alt cigar");
             c = t;
         }
-        c[n++] = bam_cigar_gen(len, op);
+        c[n++] = cigar_bam_gen(len, op);
         if (op_eats_query(op)) qlen += len;
     }
     if (n == 0 || qlen > INT32_MAX) { free(c); return -1; }
@@ -96,8 +99,8 @@ static void build_offsets(alt_lift1_t *a)
     a->roff = a->qoff + (n + 1);
     a->qoff[0] = 0; a->roff[0] = a->tpos;
     for (int i = 0; i < n; ++i) {
-        const int op = (int) bam_cigar_op(a->cigar[i]);
-        const int64_t len = (int64_t) bam_cigar_oplen(a->cigar[i]);
+        const int op = cigar_bam_op(a->cigar[i]);
+        const int64_t len = (int64_t) cigar_bam_oplen(a->cigar[i]);
         a->qoff[i + 1] = a->qoff[i] + (op_eats_query(op) ? len : 0);
         a->roff[i + 1] = a->roff[i] + (op_eats_ref(op) ? len : 0);
     }
@@ -307,7 +310,7 @@ static alt_lift_t *alt_lift_load_impl(const char *path, const bntseq_t *bns,
         }
         int64_t rspan = 0;
         for (int i = 0; i < a->n_cigar; ++i)
-            if (op_eats_ref((int) bam_cigar_op(a->cigar[i]))) rspan += (int64_t) bam_cigar_oplen(a->cigar[i]);
+            if (op_eats_ref(cigar_bam_op(a->cigar[i]))) rspan += (int64_t) cigar_bam_oplen(a->cigar[i]);
         /* 1 <= pos <= tlen, so tlen - (pos - 1) is at least 1 and cannot overflow */
         int ok = 1;
         if (a->qlen != bns->anns[qrid].len) {
@@ -414,7 +417,7 @@ static int find_op(const alt_lift1_t *a, int64_t x, int strict)
 /* Reference position of query coordinate x within op i. */
 static inline int64_t ref_at(const alt_lift1_t *a, int i, int64_t x)
 {
-    return a->roff[i] + (op_is_aligned((int) bam_cigar_op(a->cigar[i])) ? x - a->qoff[i] : 0);
+    return a->roff[i] + (op_is_aligned(cigar_bam_op(a->cigar[i])) ? x - a->qoff[i] : 0);
 }
 
 int alt_lift_interval(const alt_lift_t *l, int rid, int64_t s, int64_t e, alt_lift_iv_t *out)
@@ -443,7 +446,7 @@ int alt_lift_interval(const alt_lift_t *l, int rid, int64_t s, int64_t e, alt_li
      * since both of those consume query. */
     int64_t d = 0, max_diag = 0, n_aln = 0, n_clip = 0;
     for (int k = i0; k <= i1; ++k) {
-        const int op = (int) bam_cigar_op(a->cigar[k]);
+        const int op = cigar_bam_op(a->cigar[k]);
         if (op_eats_query(op)) {
             const int64_t lo = qs > a->qoff[k] ? qs : a->qoff[k];
             const int64_t hi = qe < a->qoff[k + 1] ? qe : a->qoff[k + 1];
@@ -451,7 +454,7 @@ int alt_lift_interval(const alt_lift_t *l, int rid, int64_t s, int64_t e, alt_li
             if (op_is_clip(op)) n_clip += hi - lo;
             d += hi - lo;
         } else if (op_eats_ref(op)) {
-            d -= (int64_t) bam_cigar_oplen(a->cigar[k]);
+            d -= (int64_t) cigar_bam_oplen(a->cigar[k]);
         }
         const int64_t ad = d < 0 ? -d : d;
         if (ad > max_diag) max_diag = ad;
@@ -463,7 +466,7 @@ int alt_lift_interval(const alt_lift_t *l, int rid, int64_t s, int64_t e, alt_li
     out->n_aln = n_aln;
     out->n_clip = n_clip;
     out->max_diag = max_diag;
-    out->edge_ins = bam_cigar_op(a->cigar[i0]) == BAM_CINS || bam_cigar_op(a->cigar[i1]) == BAM_CINS;
+    out->edge_ins = cigar_bam_op(a->cigar[i0]) == CIGAR_BAM_INS || cigar_bam_op(a->cigar[i1]) == CIGAR_BAM_INS;
     return 0;
 }
 
