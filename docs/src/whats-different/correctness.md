@@ -1169,6 +1169,27 @@ Pinned by the `sidecar comment` and `sidecar BOM` cases of
 sidecar is <prefix>.hdr or else <baseprefix>.dict` case in `test/unit/test_mem_io_header.cpp`, and
 the comment-line case of `test/meth_sidecar_enrich_test.sh`.
 
+## A `-C` comment tag the record already had was written twice (PR #1004)
+
+`-C` copies the FASTQ comment after the aligner's own tags. A comment carrying a tag the aligner
+also writes gave that tag twice: a read whose comment is `NM:i:5` came out with
+`NM:i:0 ... NM:i:5`, in SAM text, in `--bam` and in `--meth` (which turns `-C` on). SAM allows
+each tag once, and a reader that keeps the last value gets the stale one; re-aligned reads that
+carry their old `NM`, `MD` or `AS` in the comment hit this. bwa 0.7.19 appends the duplicate the
+same way.
+
+Both writers now leave out a comment token whose two-letter tag the record already holds
+(`mem_aln2sam` for SAM text, `append_sam_aux_tokens` for `--bam` and `--meth`) and copy every
+other token as before. Only such comments change: `-C` on 2000 reads whose comments mix
+`BC:Z`/`RX:Z` tags, a `1:N:0:ATCACG` read-header comment, empty and trailing-TAB tokens is
+md5-identical to the previous build in SAM text and in `--bam`, as are runs without `-C` (2000
+single-end reads, 1000 pairs, and the pairs under `--compat=bwa-mem`; SAM minus `@PG`). This
+applies under both `--compat` targets too. With `-V`, the aligner writes `XR:Z` after the comment
+(bwa's order), so a comment `XR:Z` is still written twice.
+
+Pinned by the `-C` legs of `test/regression/mem_io_cli.sh`: a comment `NM:i:5 XY:Z:keep AS:i:7`
+gives the aligner's `NM` and `AS` and keeps `XY`, in SAM text and in `--bam`.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1231,6 +1252,7 @@ shipped, because parity with that release is its contract (see
 | `-B 128` mismatch scored 0 by the 128-bit 8-bit extension kernel | [#986](https://github.com/fg-labs/bwa-mem3/pull/986) | — | fork-only, also under `--compat` (arm64 at an effective `-B 128` only: a mismatch now costs 128, as on x86 and in bwa; `-B 127` and below byte-identical by construction) |
 | An empty read was written with an empty SEQ column | [#1008](https://github.com/fg-labs/bwa-mem3/pull/1008) | — | fork-only, also under `--compat` (zero-length reads only: SEQ is now `*`, as `--bam` already wrote, where bwa and bwa-mem2 write an empty column that htsjdk rejects; every read with bases byte-identical) |
 | A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header | [#1011](https://github.com/fg-labs/bwa-mem3/pull/1011) | — | fork-only, not under `--compat` (which ignores the sidecar); only a sidecar with a line that does not start with `@`, or that starts with a UTF-8 byte-order mark, changes; an all-`@` sidecar, and every run without one, byte-identical |
+| A `-C` comment tag the record already had was written twice | [#1004](https://github.com/fg-labs/bwa-mem3/pull/1004) | — | fork-only, also under `--compat` (`-C` and `--meth` comments that repeat a tag of the record only: the repeat is left out; every other comment, and every run without `-C` or `--meth`, byte-identical) |
 
 ---
 

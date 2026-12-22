@@ -165,7 +165,9 @@ With `-u`, the alternative-hit list gains each hit's score and mapping
 quality (`chr,pos,CIGAR,NM,score,mapq`) and is written as `XB:Z` instead of
 `XA:Z`, as in bwa ([#690](https://github.com/fg-labs/bwa-mem3/pull/690)), so
 every `XA:Z` bwa-mem3 writes has bwa's four-field layout. (An `XA:Z` token in a
-FASTQ comment that `-C` copies to the output is passed through verbatim.) All
+FASTQ comment that `-C` copies to the output is passed through verbatim, unless
+the record has an `XA:Z` of its own: `-C` leaves out a tag the record already
+has.) All
 three writers (SAM text, `--bam` and `--meth`) name it the same way.
 
 ### `HN:i` — total alignment hit count
