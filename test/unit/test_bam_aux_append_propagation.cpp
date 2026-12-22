@@ -216,6 +216,51 @@ TEST_CASE("aux: append_generic_aux reports success and emits the comment tags"
     free(opt);
 }
 
+TEST_CASE("aux: -C integer tags keep their value across the whole SAM range"
+          * doctest::test_suite("unit/bam_aux_append_propagation")) {
+    // SAM's `i` spans -2^31..2^32-1; BAM stores the upper half as `I`
+    // (uint32). Each value was once cast to int32, so 3000000000 came out of
+    // --bam (and --meth) as -1294967296. A value outside the SAM range is
+    // skipped like any other malformed token, without failing the record or
+    // dropping the tokens after it.
+    mem_opt_t  *opt = mem_opt_init();
+    RefFixture  ref;
+    ReadFixture read("XA:i:4294967295\tXB:i:2147483648\tXC:i:3000000000\tXD:i:-5"
+                     "\tXE:i:4294967296\tXF:i:-2147483649\tXG:i:2147483647"
+                     "\tXH:i:-2147483648\tXI:i:abc\tXX:Z:after");
+
+    bam1_t *b = bam_writer_alloc();
+    REQUIRE(b != nullptr);
+
+    CHECK(bam_writer_append_generic_aux(b, &read.s, opt, &ref.bns, 0) == 0);
+
+    const struct { const char *tag; char type; int64_t value; } want[] = {
+        { "XA", 'I', 4294967295LL },
+        { "XB", 'I', 2147483648LL },
+        { "XC", 'I', 3000000000LL },
+        { "XD", 'i', -5 },
+        { "XG", 'i', 2147483647LL },
+        { "XH", 'i', -2147483648LL },
+    };
+    for (const auto &w : want) {
+        const std::string tag = w.tag;
+        CAPTURE(tag);
+        uint8_t *p = bam_aux_get(b, w.tag);
+        REQUIRE(p != nullptr);
+        CHECK(*p == w.type);
+        CHECK(bam_aux2i(p) == w.value);
+    }
+    CHECK(bam_aux_get(b, "XE") == nullptr);
+    CHECK(bam_aux_get(b, "XF") == nullptr);
+    CHECK(bam_aux_get(b, "XI") == nullptr); // not a number
+    uint8_t *xx = bam_aux_get(b, "XX");
+    REQUIRE(xx != nullptr);
+    CHECK(std::string(bam_aux2Z(xx)) == "after");
+
+    bam_writer_free(b);
+    free(opt);
+}
+
 TEST_CASE("aux: append_generic_aux succeeds on the heap-owning XR:Z branch"
           * doctest::test_suite("unit/bam_aux_append_propagation")) {
     // -V / MEM_F_REF_HDR is the one branch that mallocs a buffer and holds it
