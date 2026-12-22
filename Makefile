@@ -1660,6 +1660,8 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	./test/regression/regression_coverage_lint.sh
 	./test/regression/readme_contract_lint_selftest.sh
 	./test/regression/readme_contract_lint.sh
+	./test/regression/release_split_lint_selftest.sh
+	./test/regression/release_split_lint.sh
 
 # Shell lint on its own, and its autofix. Separate from `test` because the
 # whole point is to run them without a build: both are source-only and finish
