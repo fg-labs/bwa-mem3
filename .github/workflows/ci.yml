@@ -1935,6 +1935,9 @@ jobs:
       # manual. As above, a negative control (one banded job's te shifted) must
       # fail first, a 16-bit one (one narrowed job's te shifted) too, and under
       # RB_LAZY one whose shifted pending score2 the lazy check must report.
+      # A run's seed fixes each batch's draws: batch k draws the same
+      # parameters at either depth and whatever the prune gate admits (checked
+      # below on each row, for one seed's first two batches), and so on every row.
       - name: Banded rescue == kswv (rescue_band_harness, generated jobs)
         env:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
@@ -1962,6 +1965,69 @@ jobs:
           fi
           grep -q 'MISMATCHES=[1-9]' rb_nclz0.log || { cat rb_nclz0.log; echo "::error::lazy negative control at insertion gap open 0 failed without reporting a MISMATCH"; exit 1; }
           grep -q '^LAZY job=' rb_nclz0.log || { cat rb_nclz0.log; echo "::error::lazy negative control at insertion gap open 0 did not trip the pending score2 check"; exit 1; }
+          # Each batch draws its parameters (scoring, threshold, K cap, hypothesis, --meth matrix and
+          # conversion rate) from a stream shared by the run's batches, the view cross-check its
+          # sub-ranges from another, and the jobs and their per-job edits come from a third. So
+          # batch k of a seed draws the same parameters at any job count (light and full depth) and
+          # however many jobs the prune gate (which differs by arch and tier) sends to the view
+          # check, and at one job count edits the same mates whatever the gate. RB_DRAW_TRACE prints
+          # per batch the drawn parameters (DRAW), a digest of the edited mates (EDITS) and the views
+          # it checked (VIEWS). Seed 47's first two batches must draw the same parameters at 4096
+          # and 6144 jobs at the default hit gate and at 6144 jobs with the gate opened (every run
+          # must pass), and edit the same mates at 6144 jobs under either gate. Of what differs
+          # between rows, the gate and the kernels, only the gate reaches a stream (through the
+          # view check), so the check on each row stands for every row. The
+          # gate comparison cannot go vacuous: seed 47's batch 0 is a neutral --meth batch under the
+          # relation (not the collapsed matrix, which skips the view check), and the opened gate
+          # must change how many views it checks, so a view pick drawn from the parameter stream
+          # would move batch 1's DRAW line and one drawn from the job stream its EDITS line. The
+          # seed fixes the first two batches' matrices too (neutral, then genomic at K = 8), so
+          # these 4096-job runs do not need the 6144 that the random-matrix runs above need to be
+          # sure of a non-collapsed batch. And seed 44 must draw other parameters, so the DRAW
+          # comparison cannot go vacuous either; its parity (no MISMATCH, view mismatch, scalar
+          # mismatch, pass-1 guard fallback or wrongly admitted scoring) must hold, while its
+          # non-vacuity checks, made for seed 47's batches, are not read.
+          draws() { # <tag> <jobs> <seed> <env...>: the harness's exit status; log rb_draw_<tag>.log
+            local log=rb_draw_$1.log n=$2 seed=$3 rc=0 kind; shift 3
+            RB_DRAW_TRACE=1 BWA3_RESCUE_BAND_COST=100000000 RB_METH=random RB_METH_REL=expand RB_KMAX=0 RB_SCORING=random \
+              "$@" ./rescue_band_harness eq "$n" "$seed" > "$log" 2>&1 || rc=$?
+            for kind in DRAW EDITS; do grep "^$kind batch=[01] " "$log" > "$log.$kind" || true; done
+            grep '^VIEWS batch=0 ' "$log" | sed 's/.*checked=//' > "$log.views" || true
+            if [ "$(wc -l < "$log.DRAW")" -ne 2 ] || [ "$(wc -l < "$log.EDITS")" -ne 2 ] || [ "$(wc -l < "$log.views")" -ne 1 ]; then
+              cat "$log"
+              if [ "$rc" -ne 0 ]; then
+                echo "::error::rescue_band_harness exited $rc before tracing two batches in the per-batch draw check (seed $seed, $n jobs)"
+              else
+                echo "::error::the per-batch draw check found no two traced batches (seed $seed, $n jobs)"
+              fi
+              exit 1
+            fi
+            return "$rc"
+          }
+          draws a 4096 47 env \
+            || { cat rb_draw_a.log; echo "::error::rescue_band_harness failed in the per-batch draw check (seed 47, 4096 jobs)"; exit 1; }
+          draws b 6144 47 env BWA3_RESCUE_PRUNE_MAX_HITS=100000 \
+            || { cat rb_draw_b.log; echo "::error::rescue_band_harness failed in the per-batch draw check (seed 47, 6144 jobs, hit gate opened)"; exit 1; }
+          draws d 6144 47 env \
+            || { cat rb_draw_d.log; echo "::error::rescue_band_harness failed in the per-batch draw check (seed 47, 6144 jobs)"; exit 1; }
+          draws c 4096 44 env || true
+          if ! grep -q 'pass1_guard=0 .* MISMATCHES=0 view_mismatch=0 scalar_vs_kswv_mismatch=0 ' rb_draw_c.log \
+             || grep -q '^FAIL: .*were admitted' rb_draw_c.log; then
+            cat rb_draw_c.log; echo "::error::rescue_band_harness reported a disagreement in the per-batch draw check (seed 44)"; exit 1
+          fi
+          cat rb_draw_a.log.DRAW
+          for r in b d; do
+            cmp -s rb_draw_a.log.DRAW "rb_draw_$r.log.DRAW" \
+              || { cat "rb_draw_$r.log.DRAW"; echo "::error::a batch's drawn parameters followed the job count or the prune gate"; exit 1; }
+          done
+          cmp -s rb_draw_b.log.EDITS rb_draw_d.log.EDITS \
+            || { cat rb_draw_b.log.EDITS rb_draw_d.log.EDITS; echo "::error::a batch's edited mates followed the prune gate"; exit 1; }
+          views_d=$(cat rb_draw_d.log.views) views_b=$(cat rb_draw_b.log.views)
+          echo "seed 47 batch 0 views checked: $views_d at the default hit gate, $views_b with it opened"
+          [ "$views_d" -gt 0 ] && [ "$views_b" -ne "$views_d" ] \
+            || { echo "::error::batch 0 checked no views at the default hit gate, or the opened gate did not change how many ($views_d vs $views_b): the per-batch draw check is vacuous"; exit 1; }
+          ! cmp -s rb_draw_a.log.DRAW rb_draw_c.log.DRAW \
+            || { echo "::error::seeds 47 and 44 drew the same parameters: the per-batch draw check is vacuous"; exit 1; }
           # The pass-1 grouping knob leaves every output unchanged, so the eq runs cannot tell
           # whether run_jobs honours it. The grouping counters can: chunking jobs sorted by exact
           # width minimises the sum of the groups' widths, so on the same jobs pass 1 must widen its
