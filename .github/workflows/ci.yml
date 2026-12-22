@@ -3568,6 +3568,12 @@ jobs:
           INDEX_INSTALL_FAULT_REQUIRED: "1"
         run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/index_overwrite.sh
 
+      - name: Run the --meth seed index regression with coverage
+        # meth_project_and_write writes a '>', '@' or '+' that would start a
+        # seed FASTA line as N; only this script's stray-marker leg reaches
+        # that branch.
+        run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/meth_seed_index.sh
+
       - name: Run the long rescue window regression
         # mem_matesw_batch_pre routes a rescue window kswv cannot hold
         # (kswv_window_fits false) to the scalar ksw_align2 in

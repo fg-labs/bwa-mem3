@@ -1230,6 +1230,41 @@ the batches classify as the whole input does) and the `-p -K 300` and `-p -K 50`
 pair, one read of it with three equal-score placements, at `-K 50` against one batch). `test/fr_fastq_diff_test.c` and the unit test give records
 back to the parser at buffer sizes below a record.
 
+## A stray `>`, `@` or `+` at a `--meth` seed line start broke the seed index (PR #1035) {#meth-seed-record-marker}
+
+`index --meth` writes its converted seed FASTA wrapped at 100 bases a line and reads it back with
+kseq to build the seed index. At the start of a line kseq takes `>` and `@` as a new record and `+`
+as the start of a quality block. The ordinary index reads a `>`, `@` or `+` inside a sequence line
+as a hole, as it does `N`; a malformed FASTA can carry one, for example after two files are joined
+when the first lacks its final newline. When its offset in the contig was a multiple of 100, the
+wrap put it at the start of a seed line. A `>` or `@` split the contig in two, so the seed index had
+another contig count or other contig lengths than the original index: `index` exited 0, and every
+`mem --meth` on that index was refused with `inconsistent contig count` and advice to rebuild, which
+gave the same index. A `+` could leave the seed with no bases, and `index` failed with exit 5
+(`no bases to index`).
+
+`meth_project_and_write` now writes `N` in place of a marker that would start a seed line: a hole
+at the same position, so the seed's holes sit where the original index's do, though the seed `.amb`
+records `N` where the original `.amb` records the marker byte. A marker inside a seed line is
+written as before. kseq also drops a `\r` that ends a line, and the ordinary index keeps a `\r`
+inside a sequence line as a hole, so one that the wrap put at the end of a seed line left that seed
+contig a base short; it is now written as `N` too. Neither index with such a `\r` loads today,
+because the ordinary `.amb` records the `\r` byte and its reader cannot parse it back. Only a
+reference with a marker at a seed line start or a `\r` at a seed line end changes, and each of those
+changed the seed's contig count or lengths, left it with no bases, or left an original index that
+does not load, so every seed index that `mem --meth` loaded before is byte-identical by
+construction. The original-alphabet index, plain `mem`, and `index` without `--meth` are unchanged.
+Checked on GRCh38 chr21 on arm64 (NEON): the nine files of `index --meth --keep-meth-fasta` are
+byte-identical to the previous build's. bwa and bwa-mem2 have no `--meth`.
+
+Pinned by the stray-marker leg of `test/regression/meth_seed_index.sh`: `>`, `@` and `+` at seed
+line starts, a `+++` run, and a `+` that starts a contig's partial last seed line, from a plain, a
+CRLF and a gzipped source, give the same seed index as `N` there, and `mem --meth` loads it and
+places reads on both contigs. The seed FASTA of each is compared with one the script builds itself,
+with `N` only at line-start markers, so a writer that also changed the `+` inside a seed line would
+fail. A `\r` at the ends of two seed lines and one inside a third leaves the seed contigs at full
+length, with the same check of the seed FASTA.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1293,6 +1328,7 @@ shipped, because parity with that release is its contract (see
 | An empty read was written with an empty SEQ column | [#1008](https://github.com/fg-labs/bwa-mem3/pull/1008) | — | fork-only, also under `--compat` (zero-length reads only: SEQ is now `*`, as `--bam` already wrote, where bwa and bwa-mem2 write an empty column that htsjdk rejects; every read with bases byte-identical) |
 | A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header | [#1011](https://github.com/fg-labs/bwa-mem3/pull/1011) | — | fork-only, not under `--compat` (which ignores the sidecar); only a sidecar with a line that does not start with `@`, or that starts with a UTF-8 byte-order mark, changes; an all-`@` sidecar, and every run without one, byte-identical |
 | `-p` split a pair at a batch boundary after an unpaired read | [#971](https://github.com/fg-labs/bwa-mem3/pull/971) | [bwa#403](https://github.com/lh3/bwa/issues/403) | fork-only, also under `--compat` (`-p` input with both pairs and unpaired reads only; interleaved input with only pairs, `-p` input with no pair, and every run without `-p`, byte-identical) |
+| A stray `>`, `@` or `+` at a `--meth` seed line start broke the seed index | [#1035](https://github.com/fg-labs/bwa-mem3/pull/1035) | — | fork-only (`index --meth` only; a reference with one of these inside a sequence line at an offset that is a multiple of 100, which gave a seed index `mem --meth` refused or failed to build, now gets `N` there in the seed, as does a `\r` inside a sequence line at an offset of 99 modulo 100; every seed index `mem --meth` loaded before, the original-alphabet index and plain `mem` byte-identical by construction) |
 
 ---
 
