@@ -46,6 +46,7 @@
  * cases use same-process loopback servers, no external network access.
  */
 
+#include <cerrno>
 #include <cstdio>
 #include <csignal>
 #include <cstdlib>
@@ -57,6 +58,9 @@
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #include "framework/temp_path.h"
 
@@ -117,14 +121,30 @@ static int check_empty_cmd_rejected(const char *spec)
 }
 
 /* `<sleep 30 &` backgrounds a descendant and the shell that spawned it exits
- * almost immediately with status 0 -- reparenting `sleep` away from us before
- * kclose ever runs. kclose only knows the shell's own pid; without also
+ * almost immediately with status 0 -- orphaning `sleep` before kclose ever
+ * runs. kclose only knows the shell's own pid; without also
  * signalling the shell's process group, `sleep` survives kclose entirely.
  * The shell captures the descendant's pid to a temp file (`echo $!`) before
  * it exits so this test can poll for that pid's actual death afterward --
  * proving the descendant was terminated, not just that kclose returned. */
 static int check_process_group_cleanup(void)
 {
+    /* 1 once this process adopts orphans (Linux, prctl succeeded): the killed
+     * `sleep` then becomes our child, so the poll can reap it and check how
+     * it died. The attribute stays set for the later cases, which fork only
+     * direct children and reap them by pid. */
+    int subreaper = 0, prctl_failed = 0;
+#ifdef __linux__
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) == 0) {
+        subreaper = 1;
+    } else {
+        prctl_failed = 1;
+        fprintf(stderr,
+                "NOTE: process_group_cleanup: prctl(PR_SET_CHILD_SUBREAPER) failed (%s); "
+                "relying on the orphan's new parent to reap it\n",
+                strerror(errno));
+    }
+#endif
     char pidfile[BWA_TEST_PATH_MAX];
     int pf = bwa_test_mkstemp(pidfile, sizeof pidfile, "kopen_pgtest");
     if (pf < 0) {
@@ -187,17 +207,41 @@ static int check_process_group_cleanup(void)
         return 1;
     }
 
-    /* kclose's own SIGKILL escalation has already run by the time it returns;
-     * poll briefly to give the kernel a short window to finish reaping under
-     * load rather than asserting instantaneously. */
-    for (int i = 0; i < 20; ++i) {
-        if (kill((pid_t)bg_pid, 0) != 0) return 0;  /* gone: PASS */
+    /* The killed `sleep` may take a moment to exit, then stays a zombie (which
+     * kill(pid, 0) still finds) until its parent reaps it: this process when
+     * it is a subreaper, otherwise whoever adopted the orphan. */
+    for (int i = 0;; ++i) {
+        if (subreaper) {
+            int st = 0;
+            pid_t r = waitpid((pid_t)bg_pid, &st, WNOHANG);
+            if (r == (pid_t)bg_pid) {
+                if (WIFSIGNALED(st)) return 0;  /* killed: PASS */
+                fprintf(stderr,
+                        "FAIL: process_group_cleanup: backgrounded pid %ld exited with "
+                        "status %d instead of being killed by kclose\n",
+                        bg_pid, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+                return 1;
+            }
+            if (r < 0) {
+                /* Never adopted: it died before the shell exited, so kclose
+                 * had nothing to kill. */
+                fprintf(stderr,
+                        "FAIL: process_group_cleanup: backgrounded pid %ld was not "
+                        "adopted by this process (waitpid: %s)\n",
+                        bg_pid, strerror(errno));
+                return 1;
+            }
+        } else if (kill((pid_t)bg_pid, 0) != 0) {
+            return 0;  /* gone: PASS */
+        }
+        if (i == 20) break;  /* ~400 ms, checked once more after the last sleep */
         struct timespec ts = {0, 20 * 1000 * 1000};  /* 20ms */
         nanosleep(&ts, NULL);
     }
     fprintf(stderr,
-            "FAIL: process_group_cleanup: backgrounded pid %ld still alive after kclose\n",
-            bg_pid);
+            "FAIL: process_group_cleanup: backgrounded pid %ld still alive after kclose%s\n",
+            bg_pid,
+            prctl_failed ? " (or a zombie its new parent has not reaped; see the prctl NOTE above)" : "");
     return 1;
 }
 
