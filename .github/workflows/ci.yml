@@ -2909,6 +2909,19 @@ jobs:
       - name: Run --meth Layer 1
         run: bash test/regression/meth_oracle.sh
 
+      - name: --meth Bismark XR/XG/XM tags match holodeck's golden BAM
+        # Simulates EM-seq reads from the bwa-meth example reference with
+        # holodeck 0.3.0 (its own pixi env, test/meth/holodeck/pixi.toml; the
+        # chr22 env stays on 0.2.1) and compares bwa-mem3's Bismark tags with
+        # the golden BAM's, requiring at least 99% of the golden records to be
+        # compared. This is test/meth/test_bismark_tags.sh, not the retired
+        # Layer 3 of test/meth/test.sh above. pixi is on PATH from the chr22
+        # fixture step; the wrapper installs the env with `pixi install
+        # --locked` and fails, rather than skips, without pixi.
+        env:
+          BWA_MEM3: ${{ github.workspace }}/bwa-mem3
+        run: bash test/regression/meth_bismark_tags.sh
+
       - name: --meth whole-aligner regressions (D3)
         # Self-contained --meth regressions (each generates its fixtures inline):
         # dual index + seed->original remap; mixed OT/OB PE per-hypothesis scoring;

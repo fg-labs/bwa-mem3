@@ -515,9 +515,10 @@ reviews:
       # the exact disclosure this check exists to prevent.
       #
       # The bar for an entry is "a reader could look it up", not "we wrote it":
-      # holodeck is on the list because it is a public repository whose clone
-      # URL is already hardcoded in test/meth/test_bismark_tags.sh, so the name
-      # discloses nothing that the tree does not already say out loud.
+      # holodeck is on the list because it is a public Bioconda package that
+      # test/holodeck/pixi.toml and test/meth/holodeck/pixi.toml already pin by
+      # name, so the name discloses nothing that the tree does not already say
+      # out loud.
       - name: "Public-repo hygiene"
         mode: "error"
         instructions: >-
@@ -531,7 +532,8 @@ reviews:
           look up: this repository and its own scripts, upstream bwa, bwa-mem2,
           bwa-meth, Bismark, samtools, htslib, libsais, mimalloc, sse2neon,
           zlib-ng, dwgsim, holodeck (the public read simulator this repository
-          already clones by URL in test/meth/test_bismark_tags.sh), conda,
+          already pins from Bioconda in test/holodeck/pixi.toml and
+          test/meth/holodeck/pixi.toml), conda,
           conda-forge and Bioconda (the public packaging ecosystem the README
           and release workflow already name as bwa-mem3's distribution channel),
           the public compilers and their toolchains (clang / LLVM, GCC, lld)

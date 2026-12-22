@@ -137,10 +137,12 @@ runs:
     - name: Index chr22 with samtools faidx
       # holodeck requires an indexed FASTA (.fai sidecar). The
       # bwa-mem3 indexer doesn't produce .fai, so build it here.
-      # --frozen makes pixi error if pixi.lock is out of sync with
-      # pixi.toml rather than silently regenerating the lockfile;
-      # that pins samtools (manifest unbounded at >=1.20) and every
-      # transitive dep to the committed lockfile for deterministic CI.
+      # --frozen installs exactly what pixi.lock records and never
+      # re-solves or rewrites it, which pins samtools (manifest unbounded
+      # at >=1.20) and every transitive dep to the committed lockfile for
+      # deterministic CI. It does not check the lock against pixi.toml:
+      # a manifest edit without `pixi lock` is silently ignored
+      # (--locked is the flag that fails on that).
       shell: bash
       run: |
         pixi run --frozen --manifest-path test/holodeck/pixi.toml -- \

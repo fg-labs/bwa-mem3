@@ -1,0 +1,18 @@
+# holodeck for test/meth/test_bismark_tags.sh (the Bismark XR/XG/XM
+# golden-truth test). Kept apart from test/holodeck/pixi.toml, which pins
+# holodeck 0.2.1 for the chr22 parity tests: methylation chemistry
+# (--methylation-mode, and XR/XG/XM in the golden BAM) first shipped in
+# holodeck 0.3.0, and moving the parity tests to a new simulator release
+# could change their simulated reads.
+[workspace]
+name = "holodeck-meth"
+# Same reason as test/holodeck/pixi.toml: samtools (bioconda) pulls htslib
+# (bioconda), whose libdeflate dependency lives in conda-forge.
+channel-priority = "disabled"
+channels = ["bioconda", "conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[dependencies]
+holodeck = "==0.3.0"
+# samtools faidx-es the reference for holodeck and sorts/views the BAMs.
+samtools = ">=1.20"
