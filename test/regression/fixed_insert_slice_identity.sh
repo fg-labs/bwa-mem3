@@ -46,6 +46,10 @@ esac
     exit 1
 }
 
+# Sourced before the cd below: the path is relative to this script.
+# shellcheck source=test/framework/fixed_insert_fixture.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../framework" && pwd)/fixed_insert_fixture.sh"
+
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
@@ -54,36 +58,10 @@ fail() {
     exit 1
 }
 
-# 40,000 2x100 pairs (8 Mbp) with 260-340 bp inserts over a 60 kb reference
-# whose 600 bp block is copied 26 times, 800 bp apart, each copy with up to three
-# substitutions.
-python3 - << 'PY' || fail "fixture generation failed"
-import random
-rnd = random.Random(11)
-L, BLOCK = 60000, 600
-ref = [rnd.choice('ACGT') for _ in range(L)]
-blk = ref[1000:1000 + BLOCK]
-sub = {'A': 'C', 'C': 'G', 'G': 'T', 'T': 'A'}
-for k in range(26):
-    at = 2000 + k * 800
-    b = list(blk)
-    for _ in range(rnd.randint(0, 3)):
-        j = rnd.randrange(BLOCK)
-        b[j] = sub[b[j]]
-    ref[at:at + BLOCK] = b
-ref = ''.join(ref)
-with open('ref.fa', 'w') as f:
-    f.write('>ref\n' + '\n'.join(ref[i:i + 60] for i in range(0, L, 60)) + '\n')
-comp = str.maketrans('ACGT', 'TGCA')
-with open('r1.fq', 'w') as a, open('r2.fq', 'w') as b:
-    for n in range(40000):
-        ins = rnd.randint(260, 340)
-        s = rnd.randint(0, L - ins)
-        frag = ref[s:s + ins]
-        r1, r2 = frag[:100], frag[-100:].translate(comp)[::-1]
-        a.write(f'@p{n}/1\n{r1}\n+\n{"I" * 100}\n')
-        b.write(f'@p{n}/2\n{r2}\n+\n{"I" * 100}\n')
-PY
+# The shared fixture (fixed_insert_fixture.sh): 40,000 2x100 pairs (8 Mbp)
+# with 260-340 bp inserts over a 60 kb reference whose 600 bp block is copied
+# 26 times, 800 bp apart.
+fixed_insert_make_fixture || fail "fixture generation failed"
 
 "$BIN" index ref.fa > /dev/null 2>&1 || fail "index ref.fa"
 

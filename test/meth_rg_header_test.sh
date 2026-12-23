@@ -141,9 +141,23 @@ done < "$tmp/slices.txt"
     exit 1
 }
 
+# fq_keys <0|1|2|suffix> <fastq>: one "<name>\t<mate>" line per read, the
+# name without its /1 or /2. The mate is the number given, or with "suffix" the
+# read's own /1 or /2 (0 without one), as mem reports it in FLAG.
+fq_keys() {
+    awk -v mate="$1" 'NR % 4 == 1 {
+        n = substr($1, 2)
+        m = mate
+        if (mate == "suffix") m = n ~ /\/1$/ ? 1 : (n ~ /\/2$/ ? 2 : 0)
+        sub(/\/[12]$/, "", n)
+        print n "\t" m
+    }' "$2"
+}
+
 # rg_case <label> <bam|sam> <rg|none> <records> <se|pe|p> <compat: 0|1> <mem args...>
 # Runs mem into $tmp/case.out and checks it: the output format, the record
-# count, the pairing the layout implies, --compat=bwa-mem2's missing @HD, and
+# count, the pairing the layout implies, that the primary records are the input
+# reads (each once), --compat=bwa-mem2's missing @HD, and
 # then RG: with "rg" the header declares $RG_ID and every record carries
 # RG:Z:$RG_ID; with "none" no record carries an RG tag.
 rg_case() {
@@ -186,6 +200,23 @@ rg_case() {
         END { if (layout == "p" && s0 != 1) bad++; print bad + 0 }' "$tmp/case.recs")"
     if [[ "$n_bad" -ne 0 ]]; then
         echo "FAIL [$label]: $n_bad records do not match the $layout layout's pairing" >&2
+        exit 1
+    fi
+    # Each input read is one primary record: the primary records' (QNAME,
+    # mate number) multiset must equal the generated FASTQs', so a lost or
+    # duplicated pair cannot pass on the count, pairing flags and RG tags.
+    case "$layout" in
+        se) fq_keys 0 "$tmp/r1.fq" ;;
+        pe) fq_keys 1 "$tmp/r1.fq" && fq_keys 2 "$tmp/r2.fq" ;;
+        p) fq_keys suffix "$tmp/il.fq" ;;
+    esac | sort > "$tmp/case.want"
+    awk -F '\t' 'int($2 / 256) % 2 == 0 && int($2 / 2048) % 2 == 0 {
+        m = int($2 / 64) % 2 ? 1 : (int($2 / 128) % 2 ? 2 : 0)
+        print $1 "\t" m
+    }' "$tmp/case.recs" | sort > "$tmp/case.got"
+    if ! cmp -s "$tmp/case.want" "$tmp/case.got"; then
+        echo "FAIL [$label]: the primary records are not the input reads, each once (want vs got):" >&2
+        diff "$tmp/case.want" "$tmp/case.got" | head -n 10 >&2 || true
         exit 1
     fi
     if [[ "$compat" == 1 ]] && grep -q '^@HD' "$tmp/case.hdr"; then
