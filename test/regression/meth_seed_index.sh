@@ -16,7 +16,8 @@
 #
 # Also: a stray '>', '@' or '+' where the seed FASTA's 100-base wrap starts a
 # line is written as N, so the seed index equals that of an N there, and so is a
-# stray '\r' where it ends a line (#1035).
+# stray '\r' where it ends a line (#1035). And a FASTA header with a blank after
+# its '>' is named by its first word in both indexes (#1036).
 #
 # Inputs:
 #   BWA_MEM3 — path to the bwa-mem3 binary under test
@@ -225,5 +226,74 @@ lens=$(mawk 'NR > 1 && NR % 2 == 1 { printf "%s ", $2 }' cr.fa.meth.ann)
 seed_oracle cr.fa > cr.oracle.fa
 cmp cr.fa.meth.fa cr.oracle.fa || fail "the seed FASTA of cr.fa differs from the oracle's"
 echo "PASS: a stray CR at a seed line end is a hole like N in the --meth seed index"
+
+# --- a FASTA header with a blank right after its '>' ---------------------------
+# kseq ends a name at the first blank, so `> chrA x` parses as an empty name and the comment
+# `chrA x`. index stored that empty name, which only read back as chrA because the .ann reader
+# skips blanks, while the seed contigs were plain `r` and `f`: index --meth exited 0 and every
+# mem --meth refused the index ("inconsistent contig name"). A header of blanks only wrote a .ann
+# line no reader could parse. Now the comment's first word is the name in both indexes, and a
+# blanks-only header is a bare '>', whose empty name loads as "(null)".
+SEQA=TAAAAGTCAGGAGTGCCAACGGCGGCGAAAGCGGGCATACGGACGCGAACCGTGTCGATTAGCAACTTTCTCGTAGGATTCTGGCTATCATATCTGCGGAATTGGGGGGCCTGCTGTTTT
+SEQB=AGTTTAATAATAGGTAGCGTTACACTATAGATTGGTTGACCCTAGGTGCATCGACGCGCCCACAGCTTCGAAATCAAAAGGTTATCGATAAACTCGGACCGCGGAACCGTCGAGCCTATC
+SEQC=AATGATGGCACTTTGAGACAAAAGTATGTAGATGAGAAGTGTGTGTATTAGTTGTAGGAGTAGTCTGAGAGATTCTGTCAGACCCAGCAGGAGAGGGTGTTCAGAGGGTTCGATCTGACC
+SEQD=GCTTGCACTTTTGGTCCGTCGTGTTGAAGCACTTCGTCTGTCATGACCTGCACGGCGTCGAATACAGTGAGGAAAACCTGGCCAGGTACCGAATCAACATTCATGTAACTCGGTACTATG
+four_fa() { # $1..$4 = the four headers
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$1" "$SEQA" "$2" "$SEQB" "$3" "$SEQC" "$4" "$SEQD"
+}
+# Two blank-led headers (one with a comment, two blanks after its name; one without), a tab-led
+# one and a blanks-only one; named.fa is the same FASTA with the blanks after each '>' removed.
+four_fa '> chrA  first  contig' "$(printf '>\tchrB')" '> chrC' '>   ' > blank.fa
+four_fa '>chrA  first  contig' '>chrB' '>chrC' '>' > named.fa
+mawk '{ printf "%s\r\n", $0 }' blank.fa > crlf.fa
+gzip -c blank.fa > gz.fa.gz
+cp blank.fa plainidx.fa
+for r in AAAA:"$SEQA" BBBB:"$SEQB" CCCC:"$SEQC" DDDD:"$SEQD"; do
+    s=${r#*:}
+    printf '@%s\n%s\n+\n%s\n' "${r%%:*}" "${s:40:60}" "$(printf 'I%.0s' $(seq 1 60))"
+done > blank.fq
+for ref in named.fa blank.fa crlf.fa gz.fa.gz; do
+    "$BWA_MEM3" index --meth "$ref" > "index-$ref.log" 2>&1 || fail "index --meth on $ref: $(cat "index-$ref.log")"
+done
+"$BWA_MEM3" index plainidx.fa > index-plainidx.log 2>&1 || fail "index on plainidx.fa: $(cat index-plainidx.log)"
+# The name is the first word and the annotation the rest less the one blank that ends the word,
+# as kseq gives `>chrA  first  contig`; a header without a comment is written `(null)`, and the
+# bare '>' an empty name.
+ann=$(mawk 'NR>1 && (NR%2)==0' blank.fa.ann | tr '\n' '|')
+[ "$ann" = "0 chrA  first  contig|0 chrB (null)|0 chrC (null)|0  (null)|" ] \
+    || fail "blank.fa.ann names the contigs '$ann' (want '0 chrA  first  contig|0 chrB (null)|0 chrC (null)|0  (null)|')"
+# Every file of both indexes equals the one built with the blanks removed, with CRLF line ends
+# and gzip as well; plain `index` writes the same original index as `index --meth`.
+n=0
+for f in named.fa.*; do
+    n=$((n + 1))
+    for ref in blank.fa crlf.fa gz.fa.gz; do
+        cmp -s "$f" "$ref${f#named.fa}" || fail "$ref${f#named.fa} differs from $f"
+    done
+done
+[ "$n" -ge 8 ] || fail "only $n index files to compare: $(echo named.fa.*)"
+for ext in pac ann amb bwt.2bit.64; do
+    cmp -s "named.fa.$ext" "plainidx.fa.$ext" || fail "plain index of blank.fa differs from index --meth (.$ext)"
+done
+ann_names=$(mawk 'NR>1 && (NR%2)==0 {print $2}' blank.fa.meth.ann | tr '\n' ' ')
+[ "$ann_names" = "rchrA fchrA rchrB fchrB rchrC fchrC r f " ] \
+    || fail "blank.fa: seed contigs are '$ann_names' (want 'rchrA fchrA rchrB fchrB rchrC fchrC r f ')"
+for ref in blank.fa crlf.fa gz.fa.gz; do
+    for mode in plain meth; do
+        # ${a[@]+"${a[@]}"}: under set -u, bash 3.2 treats an empty array as unbound.
+        flag=()
+        [ "$mode" = meth ] && flag=(--meth)
+        "$BWA_MEM3" mem ${flag[@]+"${flag[@]}"} "$ref" blank.fq > "out-$ref.$mode.sam" 2> "out-$ref.$mode.err" \
+            || fail "mem ${flag[*]-} on $ref: $(cat "out-$ref.$mode.err")"
+        got=$(mawk -F'\t' '$1 !~ /^@/ && $2 < 256 {printf "%s:%s ", $1, $3}' "out-$ref.$mode.sam")
+        [ "$got" = "AAAA:chrA BBBB:chrB CCCC:chrC DDDD:(null) " ] \
+            || fail "mem ${flag[*]-} on $ref mapped '$got' (want 'AAAA:chrA BBBB:chrB CCCC:chrC DDDD:(null) ')"
+    done
+done
+# The loaded annotation keeps the blank kseq keeps for `>chrA  first  contig`.
+"$BWA_MEM3" mem -V blank.fa blank.fq > out-V.sam 2> out-V.err || fail "mem -V on blank.fa: $(cat out-V.err)"
+xr=$(mawk -F'\t' '$1 == "AAAA" { for (i = 12; i <= NF; ++i) if ($i ~ /^XR:Z:/) print $i }' out-V.sam)
+[ "$xr" = "XR:Z: first  contig" ] || fail "mem -V on blank.fa gives AAAA '$xr' (want 'XR:Z: first  contig')"
+echo "PASS: a FASTA header with a blank after its '>' is named by its first word in both indexes"
 
 echo "PASS: meth_seed_index (dual index + f/r layout + seed->original remap + missing-index error)"

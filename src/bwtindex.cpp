@@ -232,8 +232,12 @@ static bool meth_write_seed_fasta(const char *fa, const std::string& conv)
             char c = seq->seq.s[i];
             if (c >= 'a' && c <= 'z') seq->seq.s[i] = (char)(c - 'a' + 'A');
         }
-        meth_project_and_write(out, "r", seq->name.s, seq->seq.s, seq->seq.l, 'G', 'A');
-        meth_project_and_write(out, "f", seq->name.s, seq->seq.s, seq->seq.l, 'C', 'T');
+        // The name the original index stores for this record (`> chr1 x` is `chr1`), so that
+        // bns_meth_seed_mismatch finds r<name> and f<name>.
+        const bns_fasta_header_t h = bns_fasta_header(seq->name.s, seq->name.l, seq->comment.s, seq->comment.l);
+        const std::string name(h.name, h.name_len);
+        meth_project_and_write(out, "r", name.c_str(), seq->seq.s, seq->seq.l, 'G', 'A');
+        meth_project_and_write(out, "f", name.c_str(), seq->seq.s, seq->seq.l, 'C', 'T');
         if (ferror(out)) break;
     }
     int ze;

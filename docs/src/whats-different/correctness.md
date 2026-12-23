@@ -1305,6 +1305,63 @@ with `N` only at line-start markers, so a writer that also changed the `+` insid
 fail. A `\r` at the ends of two seed lines and one inside a third leaves the seed contigs at full
 length, with the same check of the seed FASTA.
 
+## A FASTA header with a blank after `>` broke `index --meth` (PR #1036) {#blank-led-fasta-header}
+
+kseq ends a FASTA name at the first blank (any `isspace` character), so `> chr1 desc` and
+`>\tchr1` parse as an empty name and the comment `chr1 desc`. `index` stored that empty name, as
+bwa and bwa-mem2 do, and wrote the record to `.ann` as `0  chr1 desc`: plain `mem` only saw
+`chr1` because the `.ann` reader skips blanks before the name. `index --meth` named its seed
+contigs from the same empty name, so they were plain `r` and `f`: the index built with exit 0,
+and every `mem --meth` then refused it ("inconsistent contig name"), with the advice to rebuild
+it, which gave the same index. A header of blanks only (`>   `) was worse: its `.ann` line held
+nothing but blanks, and loading the index failed for plain `mem` too.
+
+`index` now takes the name of such a record from the comment's first word, and the annotation
+from the rest less the one blank that ends the word, as kseq drops the one blank that ends a
+name (`> chr1  desc` and `>chr1  desc` both keep ` desc`). The `--meth` seed writer names its
+`r`/`f` contigs through the same helper (`bns_fasta_header`), so both indexes carry the same
+name (`chr1`, `rchr1`, `fchr1`). A header with no word after its `>` (blanks only) is what a
+bare `>` has always been: an empty name, which loads as `(null)` and whose seed contigs are `r`
+and `f`, the pair the seed check already accepts. Headers with a name right after `>` are
+handled as before.
+
+What changes, by reference:
+
+- **No blank right after any `>`:** nothing. For such a record the helper returns kseq's name
+  and comment as they are, and `add1` stores them as `strdup` did, so every index file is
+  byte-identical by construction (read from the code, not byte-compared against an older
+  build). The one exception is malformed: a name that starts with a NUL byte was stored as an
+  empty name and is now read as a blank-led header.
+- **A blank-led header with a word:** every index file is now the one the same FASTA gives with
+  the blanks after each `>` removed, with two exceptions. With CRLF line ends, a header that
+  ends in exactly one blank after its name differs in `.ann`: kseq strips the `\r` only from a
+  comment longer than one byte, so `>chr1 ` keeps the annotation `\r`, as before, while
+  `> chr1 ` has none. And in malformed input, a NUL byte before or in the name cuts the whole
+  blank-led header there, but only the name of the other.
+
+  Only the `.ann` line differs from before: it loses the blank written for the empty name
+  (`0  chr1 desc` becomes `0 chr1 desc`, `0  chr1  desc` becomes `0 chr1  desc`; `0  chr1`
+  becomes `0 chr1 (null)`, as a header without a comment is written), and the blank that ends
+  the name is written as a space, as for any header. The `.ann` reader skips the blanks before a
+  name and drops the one blank after it, so the loaded name and annotation (the `XR:Z` tag of
+  `-V`) are the same as before and plain `mem` output is unchanged by construction; `mem --meth`
+  now runs. A `.meth` index built before this fix is still refused; rebuild it with `index --meth
+  --force`.
+- **A blanks-only header:** the index loads, with a contig named `(null)`, where before no
+  index built from it could be loaded.
+
+The change is in the index, so `mem --compat` on such an index sees it too: its `.ann` differs
+from the one bwa and bwa-mem2 write for the same FASTA, while the loaded contig names and
+annotations are the same (a blanks-only header gives an index neither of them can load).
+
+Pinned by the blank-led header leg of `test/regression/meth_seed_index.sh`: two blank-led
+contigs (one with two blanks between its name and comment), a tab-led one and a blanks-only
+one, also with CRLF line ends and gzip. Every file of both indexes equals the one built from
+the same FASTA with the blanks after `>` removed, the `.ann` names lines are checked as written,
+plain `index` writes the same original index, plain `mem` and `mem --meth` place a read on each
+contig by name, and `-V` keeps the annotation's leading blank. `test/unit/test_bns_fasta_header.cpp`
+pins the helper, NUL bytes included.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1370,6 +1427,7 @@ shipped, because parity with that release is its contract (see
 | A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header | [#1011](https://github.com/fg-labs/bwa-mem3/pull/1011) | — | fork-only, not under `--compat` (which ignores the sidecar); only a sidecar with a line that does not start with `@`, or that starts with a UTF-8 byte-order mark, changes; an all-`@` sidecar, and every run without one, byte-identical |
 | `-p` split a pair at a batch boundary after an unpaired read | [#971](https://github.com/fg-labs/bwa-mem3/pull/971) | [bwa#403](https://github.com/lh3/bwa/issues/403) | fork-only, also under `--compat` (`-p` input with both pairs and unpaired reads only; interleaved input with only pairs, `-p` input with no pair, and every run without `-p`, byte-identical) |
 | A stray `>`, `@` or `+` at a `--meth` seed line start broke the seed index | [#1035](https://github.com/fg-labs/bwa-mem3/pull/1035) | — | fork-only (`index --meth` only; a reference with one of these inside a sequence line at an offset that is a multiple of 100, which gave a seed index `mem --meth` refused or failed to build, now gets `N` there in the seed, as does a `\r` inside a sequence line at an offset of 99 modulo 100; every seed index `mem --meth` loaded before, the original-alphabet index and plain `mem` byte-identical by construction) |
+| A FASTA header with a blank after `>` broke `index --meth` | [#1036](https://github.com/fg-labs/bwa-mem3/pull/1036) | — | fork-only, also under `--compat` (`index` of a reference with a header like `> chr1 desc` only: the `.ann` line loses a blank and the loaded name and annotation are unchanged, `mem --meth` now accepts the index, a blanks-only header now loads as `(null)`; every other reference's index byte-identical by construction, malformed names starting with a NUL byte aside) |
 
 ---
 
