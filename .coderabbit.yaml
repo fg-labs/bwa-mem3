@@ -383,7 +383,41 @@ reviews:
         subset and order (batch 0 first and a last batch last, as the contract
         requires) and compares them with the reader's, and
         test/bgzf_block_walk_test.c reads BGZF segments against the whole
-        stream; confirm they still cover the change.
+        stream. Indexed gzip uses pread with a borrowed checkpoint owner:
+        flag changed fd offsets, double release or a missed release in the
+        engine too, invalid zero-length ranges accepted, and compressed rather
+        than served-byte CRCs. test/read_source_gzip_test.c covers member edges,
+        zero/last ranges, sticky CRC failures and ownership.
+    - path: "src/gzip_index.{c,h}"
+      instructions: >-
+        Portable ordinary-gzip checkpoint engine, native zlib-ng only. Check
+        raw-deflate residual bits and chronological dictionaries, optional
+        gzip headers, every concatenated/empty member, trailer CRC/ISIZE and
+        member-prefix CRC/count. Sidecar counts/lengths must be bounded by the
+        actual file before allocation, overflow checked, reserved fields zero,
+        exact EOF, sidecar CRC and source identity checked. Source identity
+        needs Adler-32 beside CRC-32: a same-size stored-member edit with a
+        rewritten trailer keeps the file's CRC-32. Metadata plus used dictionary
+        bytes only: never an inline 32KiB allocation per empty/tiny member.
+        Borrowed fds use pread. Partial ranges need an independent expected-byte
+        CRC; a trailer outside the range is not validation of those bytes.
+        Publishing uses temp+rename (a compact same-directory name when
+        "<sidecar>.tmp.XXXXXX" exceeds NAME_MAX; the sidecar name itself is
+        checked before decoding), fsyncs, gives the sidecar 0666 & ~umask or
+        the replaced file's mode, must preserve old outputs on failure and
+        reject input/output aliases. Source identity mid-run
+        (gzip_index_same_source) is device, inode, size and mtime, not ctime. test/gzip_index_test.c generates the
+        corpus and checks a production-reader oracle and compact ownership.
+    - path: "src/gzip_index_cli.{c,h}"
+      instructions: >-
+        MPI-free explicit gzip-index utility, shared by both executables.
+        Strict positive decimal uint64 spacing, default input.bwa-mem3.gzi,
+        named regular files only; no stdin, FIFO waits or URL access. Help must
+        not open input and diagnostics/index bytes must not go to stdout.
+        test/gzip_index_cli_test.c drives the actual entrypoint and extracts
+        generated ranges; real main dispatch is checked by mpi_identity.sh.
+        docs/src/cli/gzip-index.md and docs/_generated/cli/gzip-index.txt
+        must match the usage text and the path rules.
     - path: "src/bgzf_block_walk.{c,h}"
       instructions: >-
         Maps decompressed offsets of a BGZF file to the block that holds them
@@ -499,7 +533,8 @@ reviews:
         has finished the batch in hand (a coordinator can hold the next batch
         back until this one is written, so that deadlocks); state shared by the
         read, process and write steps touched without the engine's lock; a
-        memory segment not released exactly once; a mode the split cannot
+        memory segment or indexed-gzip checkpoint owner not released exactly
+        once (including queued mates, unused input and rejected batches); a mode the split cannot
         reproduce (--bam, --meth, --legacy-reader, --profile) accepted on more
         than one rank; a driver or main_mem relying on finish after a failure
         inside the pipeline, which ends the process through err_fatal (see
@@ -527,7 +562,7 @@ reviews:
         the out_plan rule gives it; the temporary output renamed before every
         rank reported a clean close and the file size matched the
         coordinator's total, or left behind on a failure rank 0 sees; the
-        default bwa-mem3 changed or linking MPI or this driver
+        ordinary bwa-mem3 mem altered or linking MPI or this driver
         (test/regression/dist_objects_unlinked.sh); an atexit or signal
         handler that waits, locks, allocates or touches a C++ object with a
         destructor (see "Failures" in src/mem_dist.h); a rank other than 0
@@ -543,8 +578,8 @@ reviews:
         annotations, effective ALT flags or ALT projection/exclusion table
         contents omitted because a supplied -H header happens to match; an
         input read directly (plain [ubeg, uend), or BGZF entered at the block
-        rank 0's walk gives) that is not a regular file opened at its start
-        that rank 0's reader reads as plain text or BGZF; a rank that cannot
+        rank 0's walk gives, or ordinary gzip with a validated checkpoint)
+        that is not a regular file opened at its start; a rank that cannot
         open it, or sees another size, not stopping the run; a direct segment
         served without the CRC-32 of rank 0's decompressed bytes to check
         (read_source check_crc); hashing on the scanner thread, which bounds
@@ -555,7 +590,19 @@ reviews:
         reaches it.
         The knob parsers
         (BWA_MEM3_MPI_OUT_BLOCK, _WINDOW, _FSYNC, _INPUT) read on rank 0 only must
-        reject malformed values with a warning and the default. Logic that
+        reject malformed values with a warning and the default. Gzip index
+        selectors INDEX1/INDEX2 are root-only paths: an absent default is fed;
+        explicit missing, present invalid/stale, or an override for
+        non-gzip/absent input2 must fail with a rebuild/fed hint. Forced fed
+        bypasses all sidecar/selector access. A default sidecar that does not
+        exist or whose name is too long (ENAMETOOLONG) is absent. Peers check
+        each entry with mpi_in_entry_error (test/unit/test_mpi_mem_util.cpp)
+        before receiving its dictionary. Send used dictionaries
+        separately from small control records; validate lengths/offsets
+        before receipt/allocation. Hash every decompressed gzip batch using
+        its actual restart, off the scanner and within the shared bounded
+        window; require check_crc on root and peers. Source checksum loading is
+        additional I/O, not a throughput claim. Logic that
         needs no MPI belongs in src/mpi_mem_util.cpp or src/mpi_tmp_util.cpp, where unit tests reach
         it. test/unit/test_dist_fingerprint.cpp and
         test/unit/test_mpi_mem_util.cpp check the MPI-free parts, and

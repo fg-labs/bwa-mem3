@@ -40,6 +40,7 @@
 - [CLI Reference]()
   - [Overview](cli/overview.md)
   - [index](cli/index-cmd.md)
+  - [gzip-index](cli/gzip-index.md)
   - [mem](cli/mem.md)
   - [shm](cli/shm.md)
   - [re-sa](cli/re-sa.md)

@@ -33,6 +33,7 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 #include "simd_dispatch.h"
 #include "version.h"
 #include "bwa_shm.h"
+#include "gzip_index_cli.h"
 
 /* The MPI flavour (bwa-mem3.mpi): this file compiled a second time with
  * -DUSE_MPI (src/main.mpi.o). The default object has none of it. */
@@ -58,6 +59,7 @@ int usage()
     fprintf(stderr, "Usage: bwa-mem3 <command> <arguments>\n");
     fprintf(stderr, "Commands:\n");
     fprintf(stderr, "  index         create index (add --meth to build a bwameth-style doubled c2t reference)\n");
+    fprintf(stderr, "  gzip-index    build reusable checkpoints for a regular gzip read file\n");
     fprintf(stderr, "  mem           alignment (add --meth for bisulfite-seq: inline c2t + BAM output)\n");
     fprintf(stderr, "  shm           load/list/drop the index in POSIX shared memory\n");
     fprintf(stderr, "  re-sa         resample an existing index's on-disk SA table to a new rate\n");
@@ -430,6 +432,10 @@ int main(int argc, char* argv[])
         }
 #endif
         return 0;
+    }
+    else if (strcmp(argv[1], "gzip-index") == 0)
+    {
+        return main_gzip_index(argc - 1, argv + 1);
     }
     else if (strcmp(argv[1], "shm") == 0)
     {

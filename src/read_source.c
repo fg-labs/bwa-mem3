@@ -40,6 +40,7 @@ struct read_source {
     int ended;          /* next gave RS_SEG_END */
     int failed;         /* sticky error */
     fast_reader_t *fr;  /* the current RS_SEG_FILE_BGZF segment's reader, once opened */
+    gzip_range_reader_t *gzip; /* the current indexed gzip range */
 };
 
 read_source_t *read_source_new(rs_next_f next, void *ctx)
@@ -60,8 +61,11 @@ read_source_t *read_source_new(rs_next_f next, void *ctx)
 
 static void rs_release(read_source_t *s)
 {
-    if (s->have_seg && s->seg.kind == RS_SEG_MEM && s->seg.free_buf != NULL) s->seg.free_buf(s->seg.buf_ctx);
+    if (s->have_seg && s->seg.free_buf != NULL)
+        s->seg.free_buf(s->seg.buf_ctx);
     if (s->fr != NULL) fast_reader_close(s->fr);   /* closes the duplicate descriptor */
+    gzip_range_free(s->gzip);
+    s->gzip = NULL;
     s->fr = NULL;
     s->have_seg = 0;
 }
@@ -89,6 +93,9 @@ static const char *rs_where(const read_source_t *s, char *out, size_t cap)
         snprintf(out, cap, "BGZF segment %llu (%llu bytes, %llu bytes into the block at offset %llu)",
                  (unsigned long long)s->nseg, (unsigned long long)s->seg.len, (unsigned long long)s->seg.skip,
                  (unsigned long long)s->seg.offset);
+    else if (s->seg.kind == RS_SEG_FILE_GZIP)
+        snprintf(out, cap, "gzip segment %llu (%llu bytes at decompressed offset %llu)",
+                 (unsigned long long)s->nseg, (unsigned long long)s->seg.len, (unsigned long long)s->seg.offset);
     else
         snprintf(out, cap, "memory segment %llu (%llu bytes)", (unsigned long long)s->nseg,
                  (unsigned long long)s->seg.len);
@@ -142,10 +149,38 @@ static int rs_bgzf_open(read_source_t *s)
     return rs_bgzf_read(s, NULL, s->seg.skip, "its skip");
 }
 
+static int rs_gzip_open(read_source_t *s)
+{
+    gzip_index_error_t error;
+    s->gzip = gzip_range_open(s->seg.fd, s->seg.gzip_compressed_size, s->seg.gzip_uncompressed_size,
+                              s->seg.gzip_checkpoint, s->seg.offset, s->seg.len, &error);
+    if (s->gzip == NULL) {
+        char where[160];
+        return rs_fail(s, "%s: opening its indexed range failed: %s", rs_where(s, where, sizeof where), error.message);
+    }
+    return 0;
+}
+
+static int rs_gzip_read(read_source_t *s, unsigned char *buf, size_t n)
+{
+    size_t done = 0;
+    while (done < n) {
+        const int want = n - done > INT_MAX ? INT_MAX : (int)(n - done);
+        const int got = gzip_range_read(s->gzip, buf + done, want);
+        if (got <= 0) {
+            char where[160];
+            return rs_fail(s, "%s: decoding its indexed range failed: %s", rs_where(s, where, sizeof where),
+                           got < 0 ? gzip_range_error(s->gzip)->message : "range ends before its assigned length");
+        }
+        done += (size_t)got;
+    }
+    return 0;
+}
+
 /* Take the next segment from the callback and check it. Returns 1 with a new
  * current segment, 0 at RS_SEG_END, or -1 (failed). A malformed segment is
- * still taken, so that read_source_free releases its buffer when it is a
- * memory segment (free_buf belongs to RS_SEG_MEM only). */
+ * still taken, so read_source_free releases its owned buffer/checkpoint for
+ * a memory or indexed-gzip segment. */
 static int rs_take(read_source_t *s)
 {
     rs_segment_t seg;
@@ -175,6 +210,9 @@ static int rs_take(read_source_t *s)
             return rs_fail(s, "%s has a negative descriptor (%d)", rs_where(s, where, sizeof where), seg.fd);
         if (seg.offset > (uint64_t)INT64_MAX)
             return rs_fail(s, "%s has an offset that does not fit in off_t", rs_where(s, where, sizeof where));
+    } else if (seg.kind == RS_SEG_FILE_GZIP) {
+        if (seg.fd < 0 || seg.gzip_checkpoint == NULL)
+            return rs_fail(s, "%s has a negative descriptor or no checkpoint", rs_where(s, where, sizeof where));
     } else {
         return rs_fail(s, "segment %llu has an unknown kind (%d)", (unsigned long long)s->nseg, (int)seg.kind);
     }
@@ -190,6 +228,7 @@ static int rs_take(read_source_t *s)
         return rs_fail(s, "%s is empty, but its checksum is %08x, not 0 (the CRC-32 of no bytes)",
                        rs_where(s, where, sizeof where), (unsigned)seg.crc);
     if (seg.kind == RS_SEG_FILE_BGZF && seg.len > 0 && rs_bgzf_open(s) != 0) return -1;
+    if (seg.kind == RS_SEG_FILE_GZIP && rs_gzip_open(s) != 0) return -1;
     return 1;
 }
 
@@ -202,6 +241,7 @@ static int rs_copy(read_source_t *s, unsigned char *buf, size_t n)
         return 0;
     }
     if (s->seg.kind == RS_SEG_FILE_BGZF) return rs_bgzf_read(s, buf, n, "its bytes");
+    if (s->seg.kind == RS_SEG_FILE_GZIP) return rs_gzip_read(s, buf, n);
     size_t done = 0;
     while (done < n) {
         size_t want = n - done;

@@ -23,6 +23,7 @@
 #endif
 #endif
 
+#include "gzip_index.h"
 #include "rescue_env.h"
 #include "io_utils.h"
 #include "read_source.h"
@@ -521,7 +522,7 @@ int mpi_input_spool_add(mpi_input_spool_t *s, const void *p, size_t n, mpi_walk_
 }
 
 int mpi_input_spool_take(mpi_input_spool_t *s, uint64_t ubeg, uint64_t uend, mpi_in_entry_t *in, char **out,
-                         std::string *err)
+                         std::string *err, gzip_checkpoint_t *point)
 {
     *out = NULL;
     memset(in, 0, sizeof(*in));
@@ -547,6 +548,21 @@ int mpi_input_spool_take(mpi_input_spool_t *s, uint64_t ubeg, uint64_t uend, mpi
             *err = "the held bytes do not start where its BGZF block map ends";
             return -1;
         }
+    }
+    if (s->gzip != NULL) {
+        if (point == NULL || uend > gzip_index_uncompressed_size(s->gzip) || gzip_index_find(s->gzip, ubeg, point) != 0) {
+            *err = fmt_err("no gzip checkpoint for its batch range [%llu, %llu)", (unsigned long long)ubeg,
+                           (unsigned long long)uend);
+            return -1;
+        }
+        in->how = MPI_IN_GZIP;
+        in->coff = point->compressed_offset;
+        in->skip = ubeg - point->uncompressed_offset;
+        in->member_bytes = point->member_bytes;
+        in->member_crc32 = point->member_crc32;
+        in->dictionary_length = point->dictionary_length;
+        in->bits = point->bits;
+        return 0;
     }
     if (s->walk == NULL) {
         in->how = MPI_IN_PLAIN;
@@ -588,13 +604,21 @@ int give_one_segment(void *ctx, rs_segment_t *out)
 int mpi_crc_bgzf_range(int fd, uint64_t coff, uint64_t skip, uint64_t len, uint32_t *crc)
 {
     if (len > SIZE_MAX) return -1;
+    rs_segment_t seg;
+    memset(&seg, 0, sizeof(seg));
+    seg.kind = RS_SEG_FILE_BGZF;
+    seg.fd = fd;
+    seg.offset = coff;
+    seg.skip = skip;
+    seg.len = (size_t)len;
+    return mpi_crc_segment(seg, crc);
+}
+
+int mpi_crc_segment(const rs_segment_t &seg, uint32_t *crc)
+{
     one_segment_t one;
     memset(&one, 0, sizeof(one));
-    one.seg.kind = RS_SEG_FILE_BGZF;
-    one.seg.fd = fd;
-    one.seg.offset = coff;
-    one.seg.skip = skip;
-    one.seg.len = (size_t)len;
+    one.seg = seg;
     one.seg.input_start = 1;   /* bytes only: no record-head check */
     read_source_t *source = read_source_new(give_one_segment, &one);
     std::vector<unsigned char> buf((size_t)1 << 20);
@@ -641,4 +665,24 @@ int mpi_reopen_independent(const char *path, int scanner_fd, const struct stat *
         return -1;
     }
     return f;
+}
+
+const char *mpi_in_entry_error(const mpi_in_entry_t &e, uint64_t ubeg, uint64_t uend, uint64_t compressed,
+                               uint64_t uncompressed)
+{
+    if (e.how < MPI_IN_FED || e.how > MPI_IN_GZIP) return "an unknown input mode";
+    if (e.pad != 0 || e.reserved != 0) return "nonzero reserved input metadata";
+    if (e.how != MPI_IN_GZIP) {
+        if (e.member_bytes != 0 || e.member_crc32 != 0 || e.dictionary_length != 0 || e.bits != 0)
+            return "gzip restart metadata for another input mode";
+        return NULL;
+    }
+    if (uend < ubeg || uend > uncompressed || uend - ubeg > SIZE_MAX) return "an indexed gzip range outside the input";
+    if (e.skip > ubeg || e.coff == 0 || e.coff >= compressed || e.bits > 7) return "an invalid indexed gzip restart";
+    const uint64_t at = ubeg - e.skip;
+    const uint32_t dictionary = e.member_bytes < GZIP_INDEX_WINDOW ? (uint32_t)e.member_bytes : GZIP_INDEX_WINDOW;
+    if (e.member_bytes > at || e.dictionary_length != dictionary ||
+        (e.member_bytes == 0 && (e.member_crc32 != 0 || e.bits != 0)))
+        return "an invalid indexed gzip dictionary or member prefix";
+    return NULL;
 }
