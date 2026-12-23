@@ -55,6 +55,8 @@ struct client_t {
     std::string pad1;                     // appended to every 1st-input segment
     int check1 = 0;                       // 1st-input segments are checked against crc1
     uint32_t crc1 = 0;
+    int seg_kind = 0;                     // non-zero: the segments are of this kind instead (no buffer)
+    size_t seg_len[2] = {0, 0};           // with seg_kind: each input's segment length, as given
 };
 
 void free_buf(void *p) { free(p); }
@@ -90,6 +92,23 @@ int next_batch(void *ctx, cohort_desc_t *d, rs_segment_t seg[2])
         seg[0].crc = c->crc1;
     }
     if (!c->no_seg2) seg[1] = mem_segment(b.text[1]);
+    if (c->seg_kind != 0) {
+        for (int i = 0; i < 2; ++i) {
+            if (seg[i].free_buf != NULL) seg[i].free_buf(seg[i].buf_ctx);
+            const size_t len = seg[i].len;
+            memset(&seg[i], 0, sizeof(seg[i]));
+            seg[i].kind = (rs_seg_kind_t)c->seg_kind;
+            seg[i].fd = 7 + 2 * i;   // never read: the engine only hands the segment on
+            seg[i].len = len + 5 * (size_t)i;   // distinct per input, so a copied field is seen
+            // Distinct, nonzero range metadata per input, so a handoff that
+            // drops or swaps any of it is seen (seg_range_of below).
+            seg[i].offset = 4096 + 1000 * (uint64_t)i + 3;
+            seg[i].skip = 11 + (uint64_t)i;
+            seg[i].check_crc = 1;
+            seg[i].crc = 0x9e3779b9u + (uint32_t)i;
+            c->seg_len[i] = seg[i].len;
+        }
+    }
     return 1;
 }
 
@@ -580,6 +599,44 @@ TEST_CASE("cohort_engine: a reader that disagrees with the border search stops t
         memset(&s, 0, sizeof(s));
         CHECK(e.next_segment(0, &s) == -1);
         CHECK(e.error().find("without a segment for the 2nd input") != std::string::npos);
+        CHECK(e.batches_given() == 0);
+    }
+    SUBCASE("file segments, plain and BGZF, are handed on as the driver gave them")
+    {
+        for (const int kind : {(int)RS_SEG_FILE_PLAIN, (int)RS_SEG_FILE_BGZF}) {
+            CAPTURE(kind);
+            rig_t g;
+            client_t &c = g.c;
+            c.seg_kind = kind;
+            c.serve.push_back(make_batch(0, 2, 0, false, true));
+            cohort_engine &e = g.start(true);
+            for (int i = 0; i < 2; ++i) {
+                rs_segment_t s;
+                memset(&s, 0, sizeof(s));
+                REQUIRE(e.next_segment(i, &s) == 0);
+                CHECK(s.kind == kind);
+                CHECK(s.fd == 7 + 2 * i);
+                CHECK(s.offset == 4096 + 1000 * (uint64_t)i + 3);
+                CHECK(s.skip == 11 + (uint64_t)i);
+                CHECK(s.len == c.seg_len[i]);
+                CHECK(s.len > 0);
+                CHECK(s.check_crc == 1);
+                CHECK(s.crc == 0x9e3779b9u + (uint32_t)i);
+            }
+            CHECK(e.error().empty());
+        }
+    }
+    SUBCASE("RS_SEG_END given as a batch's segment")
+    {
+        rig_t g;
+        client_t &c = g.c;
+        c.seg_kind = RS_SEG_END;
+        c.serve.push_back(make_batch(0, 2, 0, false, true));
+        cohort_engine &e = g.start(true);
+        rs_segment_t s;
+        memset(&s, 0, sizeof(s));
+        CHECK(e.next_segment(0, &s) == -1);
+        CHECK(e.error().find("without a segment for the 1st input") != std::string::npos);
         CHECK(e.batches_given() == 0);
     }
     SUBCASE("the driver cannot take a batch's text")

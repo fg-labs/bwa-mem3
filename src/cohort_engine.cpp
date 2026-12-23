@@ -188,9 +188,9 @@ int cohort_engine::next_segment(int input, rs_segment_t *seg)
             why = "the driver gave " + batch_name(d) + " with no reads";
         else if (d.first_read < 0)
             why = "the driver gave " + batch_name(d) + " with a negative first read";
-        else if (s[0].kind != RS_SEG_MEM && s[0].kind != RS_SEG_FILE_PLAIN)
+        else if (!rs_seg_is_input(s[0].kind))
             why = "the driver gave " + batch_name(d) + " without a segment for the 1st input";
-        else if (paired_ && s[1].kind != RS_SEG_MEM && s[1].kind != RS_SEG_FILE_PLAIN)
+        else if (paired_ && !rs_seg_is_input(s[1].kind))
             why = "the driver gave " + batch_name(d) + " without a segment for the 2nd input";
     } else if (rc != 0) {
         why = rc < 0 ? "the driver could not give the next batch" : "next_batch returned an unknown status";

@@ -375,10 +375,32 @@ reviews:
         segment-start check not done with the parser's fr_segment_head_byte;
         a checked segment (check_crc) whose last bytes reach the parser before
         its CRC-32 is compared, or a mismatch not an error.
+        for a BGZF segment, a reader not opened afresh at the segment's block
+        (on a duplicate of the borrowed descriptor) or not checked to read
+        BGZF there, the skip not discarded exactly, or a stream that ends
+        inside the skip or the range, or a decode error, not an error.
         test/read_source_test.c serves batches from cohort_scan_next in any
         subset and order (batch 0 first and a last batch last, as the contract
-        requires) and compares them with the reader's; confirm it still covers
-        the change.
+        requires) and compares them with the reader's, and
+        test/bgzf_block_walk_test.c reads BGZF segments against the whole
+        stream; confirm they still cover the change.
+    - path: "src/bgzf_block_walk.{c,h}"
+      instructions: >-
+        Maps decompressed offsets of a BGZF file to the block that holds them
+        from block headers and trailers alone (BSIZE, ISIZE), so a rank can
+        enter the file at a block and skip to a batch's first byte. Whether a
+        member is a block must be the answer of fr_bgzf_header (fast_reader.h),
+        which fast_reader.c's block parser (fr_try_bgzf_block) acts on too, so
+        the walk stops (not fails) exactly where a reader hands the stream to
+        its gzip decoder or fails; flag any header rule decided in the walk
+        itself, or any drift between the two. Flag: an empty block (ISIZE 0)
+        mishandled; an entry point at a block a reader opened there would not
+        start as BGZF (fr_open_format, which fast_reader_dopen calls), or
+        other than the last block at or before the
+        offset; an offset at or past where the walk stopped given a block;
+        reading the file other than by pread on the borrowed descriptor.
+        test/bgzf_block_walk_test.c is the differential check against the
+        whole stream; confirm it still covers the change.
     - path: "src/{offset_writer,text_chunks}.{cpp,h}"
       instructions: >-
         The offset writer: out_plan splits a batch of output at a file offset
@@ -520,12 +542,17 @@ reviews:
         or the marker removed before every peer checked it; loaded contig names,
         annotations, effective ALT flags or ALT projection/exclusion table
         contents omitted because a supplied -H header happens to match; an
-        input read directly (each rank preads its batch's [ubeg, uend)) that
-        is not a regular file opened at its start that rank 0's reader reads
-        as plain text, a rank that cannot open it, or sees another size, not
-        stopping the run, or a direct segment served without the CRC-32 of
-        rank 0's bytes to check (read_source check_crc); hashing on the
-        scanner thread, which bounds the run.
+        input read directly (plain [ubeg, uend), or BGZF entered at the block
+        rank 0's walk gives) that is not a regular file opened at its start
+        that rank 0's reader reads as plain text or BGZF; a rank that cannot
+        open it, or sees another size, not stopping the run; a direct segment
+        served without the CRC-32 of rank 0's decompressed bytes to check
+        (read_source check_crc); hashing on the scanner thread, which bounds
+        the run; a BGZF batch starting at or past where its block map ends not
+        fed, or its text not held by rank 0 from there on; the input spool's
+        keep_from and held-byte logic, or the BGZF range checksum, anywhere
+        but src/mpi_mem_util.cpp, where test/unit/test_mpi_mem_util.cpp
+        reaches it.
         The knob parsers
         (BWA_MEM3_MPI_OUT_BLOCK, _WINDOW, _FSYNC, _INPUT) read on rank 0 only must
         reject malformed values with a warning and the default. Logic that

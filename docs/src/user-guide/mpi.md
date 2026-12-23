@@ -164,27 +164,54 @@ may not keep up with a large one (below). Rank 0
 scans the input once to find the batch borders, with the same parser the
 aligner uses. How a rank then gets a batch's reads depends on the input:
 
-- **An uncompressed file** (a regular file, named by a path): every rank opens
-  the file itself, and rank 0 tells it only where the batch is and the
-  checksum (CRC-32) of those bytes in rank 0's file; the rank reads them from
-  its file and checks them. The file must be on a file system every node
-  sees, at the same path (a relative path is taken from each rank's working
-  directory), and it must not change during the run. Rank 0 reads each such
-  file twice: once to scan it, and again, usually from its page cache, for
-  the checksums (on a thread of its own, so the scan does not wait for
-  them) and for the batches it aligns itself.
-- **Anything else** (gzip, BGZF, standard input, `<cmd`, a URL): rank 0 sends
-  each batch's text to the rank that aligns it.
+- **An uncompressed or BGZF file** (a regular file, named by a path): every
+  rank opens the file itself, and rank 0 tells it where the batch is and the
+  CRC-32 of its decompressed bytes. Every rank, including rank 0, checks the
+  bytes it reads against that checksum before finishing the batch. For BGZF
+  (what `bgzip` writes) rank 0 finds the BGZF block that holds the batch's
+  start from the blocks' headers, and the rank decompresses from that block
+  on. The file must be on a file system every node sees, at the same path (a
+  relative path is taken from each rank's working directory), and it must not
+  change during the run. Rank 0 reads the input again on a separate thread to
+  compute these checksums, decompressing BGZF ranges there; it also reads the
+  batches it aligns itself.
+- **Anything else** (ordinary gzip, standard input, `<cmd`, a URL): rank 0
+  sends each batch's text to the rank that aligns it. An ordinary gzip file
+  can only be read from its start, so rank 0 decompresses all of it and sends
+  it on; recompress it with `bgzip` (`zcat reads.fq.gz | bgzip -@ 8 >
+  reads.fq.bgz`) to let the ranks read it themselves. A file is BGZF when its
+  first gzip member is a BGZF block (a `BC` subfield in its extra field, also
+  after another subfield); rank 0 checks that member's whole header before
+  the other ranks are asked to open the file, so gzip whose extra field holds
+  other subfields only is fed like any gzip.
 
 At the start rank 0 says which it chose for each input, and why it sends one:
 
 ```text
-[M::mpi] input 1 (r1.fq): read directly by every rank
-[M::mpi] input 2 (r2.fq.gz): fed by rank 0 (compressed)
+[M::mpi] input 1 (r1.fq.bgz): read directly by every rank (BGZF)
+[M::mpi] input 2 (r2.fq.gz): fed by rank 0 (gzip, not BGZF)
 ```
 
-When a rank cannot open an uncompressed input, or finds it of another size
-than rank 0 does, the run stops before opening the output or writing its
+A file can start with BGZF blocks and go on with a gzip member that is not a
+BGZF block: `cat` of a `bgzip` and a `gzip` file, or a member whose header has
+a file name, a comment or a header checksum, or whose extra field is not a
+list of whole subfields. `bwa-mem3 mem` reads such a file block by block up to
+that member and with its gzip decoder from there on, and a run reads the same
+bytes: the ranks read directly up to that member, and the gzip tail after the
+BGZF blocks is fed by rank 0, which warns once for each such input, at any
+verbosity, and at `-v 4` also says where the block map ends and why:
+
+```text
+[W::mpi] input 1 (r1.fq.gz): the ranks read only its first 261120 bytes of text themselves, up to where its BGZF blocks end; rank 0 decompresses and sends the rest, which can limit the speed of the run (recompress the file with bgzip to avoid that)
+[M::mpi] input 1 (r1.fq.gz): its BGZF block map ends at byte 41380 of the file (a gzip member that is not a BGZF block), 261120 bytes into its text; rank 0 feeds the batches that start from there on, and the reader reads on through its gzip decoder, so the run stops there only if that cannot read the member
+```
+
+A member that the gzip decoder cannot read (one with a reserved header flag,
+or damaged data) stops the run with the reader's error, as it stops
+`bwa-mem3 mem`.
+
+When a rank cannot open an input it would read itself, or finds it of another
+size than rank 0 does, the run stops before opening the output or writing its
 header (and ends any `<cmd` input rank 0 has started), naming the inputs the
 rank cannot read:
 
@@ -194,11 +221,13 @@ ERROR: rank 2 cannot read its batches of the input itself: input 1 (`r1.fq'): No
 
 A rank whose copy has the same size but other content (a stale copy, another
 sample) stops the run at the first batch whose checksum differs, before that
-batch is written. The one exception is the input's last batch of read 2, when
-the reader stops before the end of its range (read 1 ended first): the rest of
-that range is then checked when the rank's pipeline ends. A mismatch there
-still fails the run: a temporary `-o` file is discarded, leaving the
-destination unchanged, but a stream may already contain that batch's records:
+batch is written. BGZF block checksums alone cannot catch this: two files
+can both contain valid blocks while holding different reads. The one exception
+is the input's last batch of read 2, when the reader stops before the end of
+its range (read 1 ended first): the rest of that range is then checked when the
+rank's pipeline ends. A mismatch there still fails the run: a temporary `-o`
+file is discarded, leaving the destination unchanged, but a stream may already
+contain that batch's records:
 
 ```text
 [rank 1] ERROR: read_source: the bytes of file segment 1 (124400 bytes at offset 0) are not the ones it was made from (CRC-32 1f2e3d4c, expected 5a6b7c8d): the file differs from the one the batch was found in
@@ -349,7 +378,9 @@ batch is written only once the lengths of all earlier batches are known. Rank 0
 stops handing out batches when a window of them (by default `2 × ranks + 2`) is
 outstanding, which bounds that. For an input it sends, rank 0 also holds the
 text of the batches it has read and not yet handed out (up to the same window);
-for an input every rank reads itself, it holds none. Both scale with the
+for an input every rank reads itself, it holds none. For a BGZF input rank 0
+also keeps where each BGZF block starts, from the block it last handed out up
+to the one it is reading, a few bytes per 64 KiB block. Both scale with the
 batch size, so `-K` is the control; at `-t 192` without `-K` a batch is about
 1.9 Gbases, several GB of SAM text.
 
@@ -363,7 +394,7 @@ to the other nodes. A malformed value is reported and the default used.
 | `BWA_MEM3_MPI_OUT_BLOCK` | 1048576 | the block size of the rule above (a power of two, 65536 to 67108864); use the file system's block or stripe size |
 | `BWA_MEM3_MPI_WINDOW` | `2 × ranks + 2` | batches handed out and not yet written, at most (1 to 1048576). Lower it to hold less SAM and input text (see [Memory](#memory)); a window below the number of ranks leaves ranks idle |
 | `BWA_MEM3_MPI_FSYNC` | 0 | 1: every rank flushes a regular output file to stable storage before closing it, so a write error a network file system reports only then is caught (a FIFO, a device or standard output is not flushed) |
-| `BWA_MEM3_MPI_INPUT` | `auto` | `auto`: every rank reads its batches of an uncompressed input file itself (see [Input](#input)); `fed`: rank 0 sends the text of every input |
+| `BWA_MEM3_MPI_INPUT` | `auto` | `auto`: every rank reads its batches of an uncompressed or BGZF input file itself (see [Input](#input)); `fed`: rank 0 sends the text of every input |
 
 ## Messages and failures
 
@@ -398,15 +429,21 @@ The regression `test/regression/mpi_identity.sh` (`make test-mpi`, with
 and `CXX` naming the compilers for test-only probes) compares
 `bwa-mem3.mpi` on 1 to 4 ranks with `bwa-mem3` built from the same tree, on a
 synthetic fixture whose equal-score placements make a misnumbered read
-visible: paired, interleaved, single-end and FASTA input; plain (direct or forced fed), gzip, mixed,
-`<cmd`, a FIFO and standard input (a small input on every launcher that forwards
-it, a large one only where the launcher has flow control); a rank whose plain input is missing,
-smaller, larger, non-regular, or the same size with different content; batches and texts over one 16 MiB message; `-o` to a
-new and to an existing file, a long destination name (still failure-atomic,
-with file and symbolic-link collisions at both normal and compact nonce-bearing temporary names refused),
-a FIFO, a symbolic link and `/dev/stdout`, standard output, 64 KiB blocks, a
-window of one batch, a rank that cannot see the `-o` file, a node-local file of
-the same name (a regular file with the same SAM header, a FIFO, a symbolic
+visible: paired, interleaved, single-end and FASTA input; plain and BGZF
+(direct or forced fed), gzip, mixed, BGZF blocks followed by a plain gzip
+member (read directly up to it and fed after it, with one warning per input
+at any verbosity), two BGZF files joined with a reserved header flag on the
+second's first block (stopping the run with the reader's error, as it stops
+one process), `<cmd`, a FIFO and standard input (a small input on every launcher that
+forwards it, a large one only where the launcher has flow control); a rank
+whose plain input is missing, smaller, larger, non-regular, or the same size with different
+content; a rank that cannot open a BGZF input, or whose same-size BGZF copy
+has other content; batches and texts over one 16 MiB message; `-o` to a new
+and to an existing file, a long destination name (still failure-atomic, with
+file and symbolic-link collisions at both normal and compact nonce-bearing temporary names refused), a
+FIFO, a symbolic link and `/dev/stdout`, standard output, 64 KiB blocks, a
+window of one batch, a rank that cannot see the `-o` file, a node-local file
+of the same name (a regular file with the same SAM header, a FIFO, a symbolic
 link), also when only one of two peers has one; ranks with different contig
 names, annotations, ALT contigs or ALT mappings behind the same `-H` header, or
 with the reference's bytes reordered, are refused, and the same configuration

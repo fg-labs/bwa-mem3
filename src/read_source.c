@@ -4,11 +4,15 @@
 
 #include <errno.h>
 #include <libdeflate.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#include "fast_reader.h"
 
 /* Largest single pread: a copy of IO_MAX_ONCE in io_utils.h (keep the two in
  * step), which is C++ and so not usable here. macOS rejects a pread of more
@@ -35,6 +39,7 @@ struct read_source {
     int started;        /* a segment other than RS_SEG_END has been taken */
     int ended;          /* next gave RS_SEG_END */
     int failed;         /* sticky error */
+    fast_reader_t *fr;  /* the current RS_SEG_FILE_BGZF segment's reader, once opened */
 };
 
 read_source_t *read_source_new(rs_next_f next, void *ctx)
@@ -56,6 +61,8 @@ read_source_t *read_source_new(rs_next_f next, void *ctx)
 static void rs_release(read_source_t *s)
 {
     if (s->have_seg && s->seg.kind == RS_SEG_MEM && s->seg.free_buf != NULL) s->seg.free_buf(s->seg.buf_ctx);
+    if (s->fr != NULL) fast_reader_close(s->fr);   /* closes the duplicate descriptor */
+    s->fr = NULL;
     s->have_seg = 0;
 }
 
@@ -78,10 +85,61 @@ static const char *rs_where(const read_source_t *s, char *out, size_t cap)
     if (s->seg.kind == RS_SEG_FILE_PLAIN)
         snprintf(out, cap, "file segment %llu (%llu bytes at offset %llu)", (unsigned long long)s->nseg,
                  (unsigned long long)s->seg.len, (unsigned long long)s->seg.offset);
+    else if (s->seg.kind == RS_SEG_FILE_BGZF)
+        snprintf(out, cap, "BGZF segment %llu (%llu bytes, %llu bytes into the block at offset %llu)",
+                 (unsigned long long)s->nseg, (unsigned long long)s->seg.len, (unsigned long long)s->seg.skip,
+                 (unsigned long long)s->seg.offset);
     else
         snprintf(out, cap, "memory segment %llu (%llu bytes)", (unsigned long long)s->nseg,
                  (unsigned long long)s->seg.len);
     return out;
+}
+
+/* Read n bytes of the current BGZF segment's stream into buf (NULL: discard
+ * them). Returns 0 or -1 (failed); `what` names the bytes for a message. */
+static int rs_bgzf_read(read_source_t *s, unsigned char *buf, uint64_t n, const char *what)
+{
+    unsigned char scratch[1 << 14];
+    uint64_t done = 0;
+    while (done < n) {
+        uint64_t want = n - done;
+        if (buf == NULL && want > sizeof scratch) want = sizeof scratch;
+        if (want > INT_MAX) want = INT_MAX;
+        const int got = fast_reader_read(s->fr, buf != NULL ? buf + done : scratch, (int)want);
+        char where[160];
+        if (got < 0)
+            return rs_fail(s, "decoding the BGZF stream of %s (%s) failed", rs_where(s, where, sizeof where), what);
+        if (got == 0)
+            return rs_fail(s, "the BGZF stream ends inside %s (%s), %llu bytes short", rs_where(s, where, sizeof where),
+                           what, (unsigned long long)(n - done));
+        done += (uint64_t)got;
+    }
+    return 0;
+}
+
+/* Open the current BGZF segment's reader and discard its skip. Returns 0 or -1
+ * (failed). */
+static int rs_bgzf_open(read_source_t *s)
+{
+    char where[160];
+    const int fd = fcntl(s->seg.fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0)
+        return rs_fail(s, "%s: duplicating descriptor %d failed: %s", rs_where(s, where, sizeof where), s->seg.fd,
+                       strerror(errno));
+    if (lseek(fd, (off_t)s->seg.offset, SEEK_SET) < 0) {
+        const int e = errno;
+        close(fd);
+        return rs_fail(s, "%s: seeking to its block failed: %s", rs_where(s, where, sizeof where), strerror(e));
+    }
+    const char *err = NULL;
+    s->fr = fast_reader_dopen(fd, &err);   /* owns fd, also on failure */
+    if (s->fr == NULL)
+        return rs_fail(s, "%s: opening a reader at its block failed: %s", rs_where(s, where, sizeof where),
+                       err != NULL ? err : "unknown error");
+    if (fast_reader_format(s->fr) != FR_BGZF)
+        return rs_fail(s, "%s: the bytes at its offset are not a BGZF block the reader can start at",
+                       rs_where(s, where, sizeof where));
+    return rs_bgzf_read(s, NULL, s->seg.skip, "its skip");
 }
 
 /* Take the next segment from the callback and check it. Returns 1 with a new
@@ -103,7 +161,7 @@ static int rs_take(read_source_t *s)
     s->have_seg = 1;
     s->pos = 0;
     s->nseg++;
-    char where[128];
+    char where[160];
     if (seg.kind == RS_SEG_MEM) {
         if (seg.buf == NULL && seg.len > 0)
             return rs_fail(s, "%s has a length but no buffer", rs_where(s, where, sizeof where));
@@ -112,6 +170,11 @@ static int rs_take(read_source_t *s)
             return rs_fail(s, "%s has a negative descriptor (%d)", rs_where(s, where, sizeof where), seg.fd);
         if ((uint64_t)seg.len > (uint64_t)INT64_MAX || seg.offset > (uint64_t)INT64_MAX - (uint64_t)seg.len)
             return rs_fail(s, "%s has a range that does not fit in off_t", rs_where(s, where, sizeof where));
+    } else if (seg.kind == RS_SEG_FILE_BGZF) {
+        if (seg.fd < 0)
+            return rs_fail(s, "%s has a negative descriptor (%d)", rs_where(s, where, sizeof where), seg.fd);
+        if (seg.offset > (uint64_t)INT64_MAX)
+            return rs_fail(s, "%s has an offset that does not fit in off_t", rs_where(s, where, sizeof where));
     } else {
         return rs_fail(s, "segment %llu has an unknown kind (%d)", (unsigned long long)s->nseg, (int)seg.kind);
     }
@@ -126,6 +189,7 @@ static int rs_take(read_source_t *s)
     if (seg.check_crc && seg.len == 0 && seg.crc != 0)   /* nothing to read, so checked here */
         return rs_fail(s, "%s is empty, but its checksum is %08x, not 0 (the CRC-32 of no bytes)",
                        rs_where(s, where, sizeof where), (unsigned)seg.crc);
+    if (seg.kind == RS_SEG_FILE_BGZF && seg.len > 0 && rs_bgzf_open(s) != 0) return -1;
     return 1;
 }
 
@@ -137,6 +201,7 @@ static int rs_copy(read_source_t *s, unsigned char *buf, size_t n)
         memcpy(buf, s->seg.buf + s->pos, n);
         return 0;
     }
+    if (s->seg.kind == RS_SEG_FILE_BGZF) return rs_bgzf_read(s, buf, n, "its bytes");
     size_t done = 0;
     while (done < n) {
         size_t want = n - done;
@@ -145,12 +210,12 @@ static int rs_copy(read_source_t *s, unsigned char *buf, size_t n)
         const ssize_t got = pread(s->seg.fd, buf + done, want, (off_t)at);
         if (got < 0) {
             if (errno == EINTR) continue;
-            char where[128];
+            char where[160];
             return rs_fail(s, "reading %zu bytes at offset %llu of %s: %s", want, (unsigned long long)at,
                            rs_where(s, where, sizeof where), strerror(errno));
         }
         if (got == 0) {
-            char where[128];
+            char where[160];
             return rs_fail(s, "the file ends at offset %llu, inside %s, which ends at offset %llu",
                            (unsigned long long)at, rs_where(s, where, sizeof where),
                            (unsigned long long)(s->seg.offset + s->seg.len));
@@ -175,7 +240,7 @@ static int rs_check_head(read_source_t *s, const unsigned char *b, size_t n)
         if (h == 0) continue;
         s->at_head = 0;
         if (h > 0) return 0;
-        char where[128];
+        char where[160];
         return rs_fail(s,
                        "%s does not start at a record (byte 0x%02x at its offset %llu, before its first header): "
                        "it was cut inside a record, or the input has lines between records that are not "
@@ -188,7 +253,7 @@ static int rs_check_head(read_source_t *s, const unsigned char *b, size_t n)
 /* A checked segment whose bytes, all of them hashed, differ from its crc. */
 static int rs_crc_fail(read_source_t *s)
 {
-    char where[128];
+    char where[160];
     return rs_fail(s,
                    "the bytes of %s are not the ones it was made from (CRC-32 %08x, expected %08x): "
                    "the file differs from the one the batch was found in",
