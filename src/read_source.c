@@ -3,6 +3,7 @@
 #include "read_source.h"
 
 #include <errno.h>
+#include <libdeflate.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,7 @@ struct read_source {
     void *ctx;
     rs_segment_t seg;   /* the current segment, when have_seg */
     uint64_t pos;       /* bytes of it served so far */
+    uint32_t crc;       /* CRC-32 of those bytes, when the segment is checked */
     uint64_t nseg;      /* segments taken (RS_SEG_END not counted): the current one's number, from 1 */
     uint64_t end_seg;   /* the number of the segment marked input_end once it is taken, else 0 */
     int have_seg;
@@ -120,6 +122,10 @@ static int rs_take(read_source_t *s)
         return rs_fail(s, "%s was served after segment %llu, which was marked as the end of the input",
                        rs_where(s, where, sizeof where), (unsigned long long)s->end_seg);
     if (seg.input_end) s->end_seg = s->nseg;
+    s->crc = 0;
+    if (seg.check_crc && seg.len == 0 && seg.crc != 0)   /* nothing to read, so checked here */
+        return rs_fail(s, "%s is empty, but its checksum is %08x, not 0 (the CRC-32 of no bytes)",
+                       rs_where(s, where, sizeof where), (unsigned)seg.crc);
     return 1;
 }
 
@@ -179,6 +185,16 @@ static int rs_check_head(read_source_t *s, const unsigned char *b, size_t n)
     return 0;
 }
 
+/* A checked segment whose bytes, all of them hashed, differ from its crc. */
+static int rs_crc_fail(read_source_t *s)
+{
+    char where[128];
+    return rs_fail(s,
+                   "the bytes of %s are not the ones it was made from (CRC-32 %08x, expected %08x): "
+                   "the file differs from the one the batch was found in",
+                   rs_where(s, where, sizeof where), (unsigned)s->crc, (unsigned)s->seg.crc);
+}
+
 int read_source_read(void *src, void *buf, int len)
 {
     read_source_t *s = (read_source_t *)src;
@@ -204,8 +220,34 @@ int read_source_read(void *src, void *buf, int len)
     if ((uint64_t)n > left) n = (size_t)left;
     if (rs_copy(s, (unsigned char *)buf, n) != 0) return -1;
     if (s->at_head && rs_check_head(s, (const unsigned char *)buf, n) != 0) return -1;
+    if (s->seg.check_crc) {
+        s->crc = libdeflate_crc32(s->crc, buf, n);
+        if (s->pos + n == (uint64_t)s->seg.len && s->crc != s->seg.crc) return rs_crc_fail(s);
+    }
     s->pos += n;
     return (int)n;
+}
+
+int read_source_finish(read_source_t *s)
+{
+    if (s == NULL) return 0;
+    if (s->failed) return -1;
+    if (!s->have_seg || !s->seg.check_crc || s->pos == (uint64_t)s->seg.len) return 0;
+    const size_t cap = (size_t)1 << 16;
+    unsigned char *buf = (unsigned char *)malloc(cap);
+    if (buf == NULL) return rs_fail(s, "out of memory checking the rest of a segment");
+    while (s->pos < (uint64_t)s->seg.len) {
+        const uint64_t left = (uint64_t)s->seg.len - s->pos;
+        const size_t n = left < (uint64_t)cap ? (size_t)left : cap;
+        if (rs_copy(s, buf, n) != 0) {
+            free(buf);
+            return -1;
+        }
+        s->crc = libdeflate_crc32(s->crc, buf, n);
+        s->pos += n;
+    }
+    free(buf);
+    return s->crc == s->seg.crc ? 0 : rs_crc_fail(s);
 }
 
 void read_source_free(read_source_t *s)
