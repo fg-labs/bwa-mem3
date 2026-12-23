@@ -175,6 +175,10 @@ for tag in err.hooks err.itemlog err.delay; do
 done
 expect_error err.missing "[E::mem_dist_local] cannot open missing.fq: No such file or directory" \
     BWAMEM3_TESTING_DIST=1/2 -- -o err.missing.sam r1.fq missing.fq
+# A long path does not push the reason out of the driver's error line.
+long_path=$(printf 'x%.0s' $(seq 1 5000))
+expect_error err.longpath "[E::mem_dist_local] cannot open $long_path: " BWAMEM3_TESTING_DIST=0/2 \
+    BWAMEM3_TESTING_DIST_LENGTHS="$long_path" -- -o err.longpath.sam r1.fq r2.fq
 expect_error err.input "ERROR: BWAMEM3_TESTING_DIST_INPUT=disk is not file or mem" BWAMEM3_TESTING_DIST=0/2 \
     BWAMEM3_TESTING_DIST_INPUT=disk -- -o err.input.sam r1.fq r2.fq
 gzip -c r2.fq > r2.fq.gz
@@ -257,6 +261,12 @@ ln sa3.sam sa3.sam.r1.lengths
 expect_error err.self.out "[E::mem_dist_local] sa3.sam.r1.lengths is sa3.sam, which pass 1 does not write; refusing to write to it" \
     BWAMEM3_TESTING_DIST=1/2 -- -o sa3.sam r1.fq r2.fq
 cmp -s err.self.out.before sa3.sam || fail "err.self.out: the -o file was changed before the refusal" err.self.out.err
+# The -o name is a dangling symbolic link to a file pass 1 creates (rank 0's
+# header): refused once that file exists, before anything is written.
+ln -s sa6.sam.header sa6.sam
+expect_error err.self.dangling "[E::mem_dist_local] sa6.sam.header is sa6.sam, which pass 1 does not write; refusing to write to it" \
+    BWAMEM3_TESTING_DIST=0/2 -- -o sa6.sam r1.fq r2.fq
+[[ ! -s sa6.sam.header ]] || fail "err.self.dangling: the header was written before the refusal" err.self.dangling.err
 echo "PASS: a pass-1 file that is another of its own, another rank's or the -o file is refused before any is truncated"
 
 # leg <tag> <K> <input kind file|mem> <block> <env...> -- <mem args...>

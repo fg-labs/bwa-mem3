@@ -71,6 +71,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <cstdarg>
+#include <cstdio>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -85,6 +87,7 @@
 #include "cohort_border.h"
 #include "cohort_engine.h"
 #include "fast_reader.h"
+#include "fast_reader_bseq.h"
 #include "fr_fastq.h"
 #include "io_utils.h"
 #include "offset_writer.h"
@@ -150,7 +153,34 @@ local_t &g_local = *new local_t;
  * reaches past it, so pass 2 can read every table pass 1 writes. */
 #define LOCAL_MAX_INDEX (1LL << 24)
 
-#define LOCAL_ERR(...) (fprintf(stderr, "[E::mem_dist_local] " __VA_ARGS__), fputc('\n', stderr), -1)
+/* "[E::mem_dist_local] <message>" and its newline in one write, since the
+ * other ranks' processes may share this stderr; -1, so `return LOCAL_ERR(...)`.
+ * The whole message, however long (a long path must not push out the reason
+ * that follows it); if it cannot be sized or allocated, the format string
+ * itself stands in. */
+__attribute__((format(printf, 1, 2))) int local_err(const char *fmt, ...)
+{
+    static const char pre[] = "[E::mem_dist_local] ";
+    const size_t pre_len = sizeof(pre) - 1;
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    const int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    char *line = need >= 0 ? (char *)malloc(pre_len + (size_t)need + 2) : NULL;
+    if (line != NULL) {
+        memcpy(line, pre, pre_len);
+        vsnprintf(line + pre_len, (size_t)need + 1, fmt, ap2);
+        line[pre_len + (size_t)need] = '\n';
+        fwrite(line, 1, pre_len + (size_t)need + 1, stderr);
+        free(line);
+    } else {
+        fprintf(stderr, "%s%s\n", pre, fmt);
+    }
+    va_end(ap2);
+    return -1;
+}
+#define LOCAL_ERR(...) local_err(__VA_ARGS__)
 
 bool pass2(const local_t &l) { return !l.lengths_path.empty(); }
 
@@ -443,17 +473,11 @@ FILE *open_output(void *ctx, const char *out_path)
         if (l->rank != 0) others.push_back(l->out + ".header");
         int fd[3] = {-1, -1, -1};
         struct stat fst[3], out_st;
-        const bool have_out = stat(l->out.c_str(), &out_st) == 0;
         bool ok = true;
         for (size_t k = 0; k < outs.size() && ok; ++k) {
             ok = (fd[k] = open_unaliased(*l, outs[k], O_CREAT, "")) >= 0;
             if (ok && fstat(fd[k], &fst[k]) != 0) {
                 LOCAL_ERR("cannot stat %s: %s", outs[k].c_str(), strerror(errno));
-                ok = false;
-            }
-            if (ok && have_out && out_st.st_dev == fst[k].st_dev && out_st.st_ino == fst[k].st_ino) {
-                LOCAL_ERR("%s is %s, which pass 1 does not write; refusing to write to it", outs[k].c_str(),
-                          l->out.c_str());
                 ok = false;
             }
             for (size_t j = 0; ok && j < k; ++j)
@@ -469,6 +493,16 @@ FILE *open_output(void *ctx, const char *out_path)
                 }
             }
         }
+        /* <path> is looked up once all are created, so a name that only
+         * resolves once they exist (a dangling symbolic link to one) is
+         * seen too. */
+        const bool have_out = ok && stat(l->out.c_str(), &out_st) == 0;
+        for (size_t k = 0; k < outs.size() && have_out && ok; ++k)
+            if (out_st.st_dev == fst[k].st_dev && out_st.st_ino == fst[k].st_ino) {
+                LOCAL_ERR("%s is %s, which pass 1 does not write; refusing to write to it", outs[k].c_str(),
+                          l->out.c_str());
+                ok = false;
+            }
         for (size_t k = 0; k < outs.size() && ok; ++k)
             if (ftruncate(fd[k], 0) != 0) {
                 LOCAL_ERR("cannot truncate %s: %s", outs[k].c_str(), strerror(errno));
@@ -615,7 +649,7 @@ int scan_inputs(local_t *l, const mem_dist_run_t *r, std::vector<cohort_desc_t> 
              * the rank that reads it; one after the last batch (a 2nd input
              * longer than the 1st) is read by no rank, so rank 0 says it. */
             if (warn != NULL && got == 0 && l->rank == 0)
-                fprintf(stderr, "[W::bseq_read_fast] %s\n", warn);
+                fprintf(stderr, "[W::" BSEQ_READ_FAST_TAG "] %s\n", warn);
             if (got == 1) {
                 if (d.index > LOCAL_MAX_INDEX) {
                     rc = LOCAL_ERR("batch %lld: more batches than the lengths table takes (%lld); use larger "

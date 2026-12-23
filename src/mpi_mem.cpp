@@ -1,0 +1,2005 @@
+/* src/mpi_mem.cpp -- the MPI driver of a split `mem` run (see mpi_mem.h and
+ * src/mem_dist.h). Compiled only for bwa-mem3.mpi; the only file that includes
+ * <mpi.h>.
+ *
+ * Roles. Every rank loads the index and runs the unchanged pipeline on the
+ * batches it is given (cohort_engine), on a thread of its own. Rank 0 also
+ * scans the input into batches (cohort_scan_next, on a scanner thread, reading
+ * every input format the reader does: plain, gzip, BGZF, standard input, a
+ * `<cmd`), and coordinates (cohort_coord): it hands each batch, with its text,
+ * to the rank that asks next, and turns the lengths of the batches' SAM text
+ * into output offsets.
+ *
+ * Threads and MPI. Only the main thread calls MPI (MPI_THREAD_FUNNELED). The
+ * pipeline, the scanner and the writer thread post events to the main thread's
+ * inbox; the main thread answers the pipeline's requests for batches through a
+ * slot the pipeline waits on. The main thread polls (MPI_Iprobe, then a short
+ * wait on the inbox) rather than blocking in MPI_Recv, which some MPIs spin in,
+ * taking a core from the aligner. Every message that carries data is sent with
+ * MPI_Isend and the main loop tests them, so no two ranks can block sending to
+ * each other; the data of one message (batch text, a fragment) follows its
+ * header as MPI_BYTE pieces of at most 16 MiB, which the receiver takes at once
+ * with blocking receives (the sender has posted them all).
+ *
+ * Output. A regular -o file (or a path that does not exist yet) is written in
+ * file mode: rank 0 creates a temporary file next to it, every rank writes the
+ * whole aligned blocks of its batches there with pwrite and sends the partial
+ * blocks at each end to rank 0 (out_plan, src/offset_writer.h), and rank 0
+ * renames the file to its name once every rank has closed it without error.
+ * Anything else (standard output, a FIFO, a device, a symbolic link) is written
+ * in stream mode: rank 0 asks each batch's owner for its text in order and
+ * writes it.
+ *
+ * Failures. A rank that fails ends the job: err_fatal and every check here exit
+ * the process, and the atexit handler calls MPI_Abort (src/mem_dist.h,
+ * "Failures"), which the launcher turns into the end of every rank; when the
+ * failing thread is not the main one, the rank exits at once without
+ * finalizing, which the launcher also treats as a failed rank (see
+ * on_exit_before_finalize). The state
+ * the threads share is allocated once and never freed, so no static destructor
+ * runs under a thread that is still using it.
+ */
+#include "mpi_mem.h"
+
+#include <mpi.h>
+
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cinttypes>
+#include <climits>
+#include <condition_variable>
+#include <csignal>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <pthread.h>
+#include <sched.h>
+#include <string>
+#include <sys/stat.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "bwa.h"
+#include "cohort_border.h"
+#include "cohort_coord.h"
+#include "cohort_engine.h"
+#include "dist_fingerprint.h"
+#include "fast_reader.h"
+#include "fast_reader_bseq.h"
+#include "fastmap.h"
+#include "fr_fastq.h"
+#include "io_utils.h"
+#include "mem_dist.h"
+#include "mpi_mem_util.h"
+#include "offset_writer.h"
+#include "rescue_env.h"
+#include "utils.h"
+#include "version.h"
+
+extern char **environ;
+
+namespace {
+
+/* ---- Messages -------------------------------------------------------------
+ * Control messages are the structs below as MPI_BYTE (every rank is the same
+ * build on the same byte order and word size: the fingerprint checks it).
+ *
+ *   rank -> 0   T_REQUEST    the next batch, please (empty)
+ *   0 -> rank   T_ASSIGN     m_assign_t, then len[0] and len[1] bytes of T_DATA
+ *   0 -> rank   T_NO_MORE    no more batches (empty)
+ *   rank -> 0   T_DONE       m_batch_t: batch `index`'s text is `len` bytes
+ *   0 -> rank   T_PLACE      m_batch_t: write batch `index` at `offset` (file mode)
+ *   rank -> 0   T_FRAGMENT   m_batch_t, then `len` bytes of T_DATA to write at `offset`
+ *   rank -> 0   T_WRITTEN    m_batch_t: the body of batch `index` is written
+ *   0 -> rank   T_SEND_TEXT  m_batch_t: send batch `index`'s text (stream mode)
+ *   rank -> 0   T_TEXT       m_batch_t, then `len` bytes of T_DATA
+ *   rank -> 0   T_CLOSED     m_closed_t: the rank closed its output (in finish)
+ */
+enum tag_t {
+    T_REQUEST = 1, T_ASSIGN, T_NO_MORE, T_DONE, T_PLACE, T_FRAGMENT, T_WRITTEN, T_SEND_TEXT, T_TEXT,
+    T_CLOSED, T_DATA
+};
+
+const uint64_t DATA_PIECE = (uint64_t)16 << 20;
+
+struct m_assign_t {
+    cohort_desc_t d;
+    uint64_t len[2];
+};
+struct m_batch_t {
+    int64_t index;
+    uint64_t offset;
+    uint64_t len;
+};
+struct m_closed_t {
+    int32_t status;       /* 0: this rank's part of the output is complete */
+    int32_t pad;
+    int64_t batches;      /* batches aligned */
+    uint64_t direct;      /* bytes this rank wrote to the output itself */
+    uint64_t via_root;    /* bytes it sent to rank 0 to write */
+    uint64_t max_fragment; /* largest individual T_FRAGMENT payload sent */
+};
+
+/* ---- Events for the main thread -------------------------------------------- */
+enum ev_kind { EV_REQUEST, EV_BATCH_DONE, EV_PIPE_END, EV_WRITE_DONE, EV_SCAN_BATCH, EV_SCAN_END };
+enum job_kind { J_OWN, J_FRAGMENT, J_STREAM };
+
+/* Every member has an initializer: the inbox moves events whole, so a member
+ * the event's kind does not use must still hold a value. */
+struct event_t {
+    ev_kind kind = EV_REQUEST;
+    cohort_desc_t d = {};                     /* EV_BATCH_DONE, EV_SCAN_BATCH */
+    std::shared_ptr<text_chunks_t> text;      /* EV_BATCH_DONE */
+    int rc = 0;                               /* EV_PIPE_END, EV_SCAN_END; EV_WRITE_DONE: errno */
+    job_kind job = J_OWN;                     /* EV_WRITE_DONE */
+    int64_t index = -1;
+    int owner = 0;
+    char *buf[2] = {NULL, NULL};              /* EV_SCAN_BATCH */
+    uint64_t len[2] = {0, 0};
+    bool has_msg = false;                     /* EV_SCAN_BATCH: a warning; EV_SCAN_END: its text */
+    std::string msg;
+};
+
+/* A write for the writer thread: ranges of `text` at file offsets, or (stream)
+ * all of `text`, appended to the stream. */
+struct write_job_t {
+    job_kind kind = J_OWN;
+    int64_t index = -1;
+    int owner = 0;
+    std::shared_ptr<text_chunks_t> text;
+    int n_ranges = 0;                         /* the ranges past it hold zeros */
+    uint64_t from[3] = {0, 0, 0}, n[3] = {0, 0, 0}, off[3] = {0, 0, 0};
+};
+
+/* A batch's text from the scanner, until it is assigned (rank 0). */
+struct scanned_t {
+    char *buf[2];
+    uint64_t len[2];
+};
+
+void free_bufs(scanned_t *s)
+{
+    free(s->buf[0]);
+    free(s->buf[1]);
+    delete s;
+}
+
+/* One input of the scanner (rank 0): its reader, and the bytes read from it
+ * and not yet handed out. */
+struct spool_t {
+    fast_reader_t *fr = NULL;
+    mpi_spool_t bytes;
+};
+
+struct mpi_t {
+    int rank = 0, n_ranks = 1;
+    int argc = 0;
+    char **argv = NULL;                       /* a copy, for the fingerprint */
+
+    /* Output, as rank 0 decided it (open_output). Nothing is opened until
+     * run() has compared the ranks (open_out). OUT_TEMP: a regular -o file,
+     * written under tmp_path and renamed at the end; by every rank at its
+     * batches' offsets (file_mode), or by rank 0 alone when another rank
+     * cannot open tmp_path. OUT_PATH: any other -o target, opened as a single
+     * process opens it and written by rank 0 alone. OUT_STDOUT: standard
+     * output, written by rank 0 alone. */
+    enum { OUT_STDOUT, OUT_TEMP, OUT_PATH } out_kind = OUT_STDOUT;
+    bool file_mode = false;
+    uint64_t block = (uint64_t)1 << 20;
+    int window = 0;
+    bool fsync_out = false;
+    std::string out_path, tmp_path;
+    mode_t publish_mode = 0644;               /* OUT_TEMP: the mode out_path ends with (rank 0) */
+    gid_t publish_gid = (gid_t)-1;            /* OUT_TEMP: an existing out_path's group, or -1 (rank 0) */
+    bool publish_replaces = false;            /* OUT_TEMP: out_path is an existing regular file (rank 0) */
+    int out_fd = -1;
+    bool own_out_fd = false;                  /* out_fd was opened here (not standard output) */
+
+    text_chunks_t header;                     /* rank 0: the SAM header, until open_out writes it */
+    uint64_t header_len = 0, header_hash = 0;
+    cohort_engine *engine = NULL;
+    mem_dist_run_t *run = NULL;
+    bool ran_ok = false;
+
+    /* Rank 0's inputs, opened in run() before the output (as a single
+     * process opens them), read by the scanner. */
+    int n_in = 0;
+    void *ko[2] = {NULL, NULL};
+    spool_t sp[2];
+    fr_fastq_t *parser[2] = {NULL, NULL};
+
+    pthread_t pipe_thread;
+    bool pipe_joined = false;
+    std::thread writer, scanner;
+
+    /* The main thread's inbox. */
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<event_t> inbox;
+
+    /* The answer to the pipeline's request for a batch (next_batch). */
+    std::mutex amu;
+    std::condition_variable acv;
+    int ans_state = 0;                        /* 0 none yet, 1 a batch, 2 no more */
+    cohort_desc_t ans_d;
+    rs_segment_t ans_seg[2];
+
+    /* The writer thread's queue. */
+    std::mutex wmu;
+    std::condition_variable wcv;
+    std::deque<write_job_t> wq;
+    bool wstop = false;
+
+    /* Scanner back-pressure (rank 0): batches found and not yet assigned. */
+    std::mutex smu;
+    std::condition_variable scv;
+    int64_t unassigned = 0;
+    int scan_limit = 1;
+    uint64_t scan_reads = 0;
+    int64_t scan_batches = 0;
+    double scan_secs = 0;
+
+    /* Sends in flight, and what each keeps alive. */
+    std::vector<MPI_Request> reqs;
+    std::vector<std::shared_ptr<void>> keeps;
+    std::vector<int> done_idx;                /* test_sends' scratch, kept to reqs' size */
+
+    /* Main thread only. */
+    cohort_coord *coord = NULL;
+    std::map<int64_t, std::shared_ptr<text_chunks_t>> held;   /* own batches, aligned, not yet written */
+    std::map<int64_t, scanned_t *> scanned;                   /* rank 0: found, not yet assigned */
+    std::map<int64_t, std::string> warn_for;                  /* rank 0: a batch's reader warning */
+    std::map<int64_t, std::pair<int, int>> pending;           /* rank 0: owner and parts left to write */
+    int64_t found_context = -1;                               /* the batch on_batch_found was given */
+    int jobs_out = 0;                                         /* write jobs not yet done */
+    bool request_out = false, final_request = false, got_no_more = false;
+    int64_t n_given = 0, n_finished = 0;
+    /* Rank 0: every rank's first request precedes every repeat request. Once
+     * that startup round ends, requests go directly to the coordinator. */
+    mpi_startup_requests startup;
+    std::vector<int> closed_seen;                             /* rank 0: T_CLOSED received */
+    std::vector<m_closed_t> closed;
+
+    /* Statistics. */
+    int64_t batches = 0;
+    uint64_t direct = 0, via_root = 0, max_fragment = 0;
+};
+
+/* Never destroyed (see the top of this file); g_ops.ctx is the mpi_t. */
+mem_dist_ops_t g_ops;
+
+/* State the atexit and signal handlers read: plain data, no locks. */
+std::atomic<int> g_initialized{0}, g_finalized{0}, g_dumped{0};
+/* g_aborting: MPI_Abort has been called (an exit() inside it must not call it
+ * again). */
+std::atomic<int> g_aborting{0};
+/* g_reported: this rank's failure is one every rank agreed on and rank 0
+ * reported (a refusal, or rank 0 could not open the output), so the rank
+ * prints nothing of its own and the job ends without MPI_Abort. */
+std::atomic<int> g_reported{0};
+pthread_t g_main_thread;
+int g_rank = 0;
+/* The process umask, read in mpi_mem_begin before MPI starts any thread
+ * (reading it means setting it, which another thread creating a file would
+ * see). */
+mode_t g_umask = 022;
+int g_cap_fd = -1;                /* ranks other than 0: the file stderr goes to */
+int g_err_fd = -1;                /* ... and the real stderr */
+char g_prefix[32];
+size_t g_prefix_len = 0;
+char g_tmp_path[PATH_MAX];        /* rank 0: the temporary output file, while it exists */
+/* Rank 0 is between creating its temporary output and recording its name in
+ * g_tmp_path: a termination signal then, on any thread, is held in
+ * g_term_pending and raised once the name is recorded, so the handler can
+ * remove the file. */
+std::atomic<int> g_tmp_creating{0}, g_term_pending{0};
+
+#define MPI_COMM MPI_COMM_WORLD
+
+/* The driver's messages: "ERROR: ..." when the run was started wrongly and
+ * refused, as main_mem refuses what cannot be split; a single process's own
+ * text where the driver reports what a single process would (an output it
+ * cannot open, a reader's warning or error, a failed `<cmd` input); and
+ * "[E::mpi] ..." for every other failure, through fatal(). */
+[[noreturn]] void fatal(const char *fmt, ...)
+{
+    /* One write, as put_line's: on rank 0 another rank's printed lines share
+     * this stderr. A message longer than the buffer is cut. */
+    char msg[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    const int got = vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    const size_t n = got < 0 ? 0 : (size_t)got < sizeof(msg) ? (size_t)got : sizeof(msg) - 1;
+    static const char prefix[] = "[E::mpi] ";
+    char line[sizeof(msg) + sizeof(prefix)];
+    mpi_put_line(STDERR_FILENO, prefix, sizeof(prefix) - 1, msg, n, line, sizeof(line));
+    exit(EXIT_FAILURE);
+}
+
+/* ---- stderr of ranks other than 0 -------------------------------------------
+ * Rank 0's stderr is the run's: banner, progress, warnings and errors, as a
+ * single process prints them. Every other rank's goes to a private unlinked
+ * file, and only the lines that are errors are printed, prefixed with the rank:
+ * when the rank ends (mpi_mem_end), when it exits early (the atexit handler),
+ * or on a fatal signal. Everything here is async-signal-safe (pread, write). */
+
+char g_dump_buf[1 << 16];
+/* A printed line: the prefix, a line of up to the whole of g_dump_buf, and its
+ * newline. Only dump_captured prints, once (g_dumped), so one buffer serves. */
+char g_line_buf[sizeof(g_prefix) + sizeof(g_dump_buf) + 1];
+
+/* One line in one write (mpi_put_line): rank 0 prints to the same stderr at
+ * the same time, and a prefix written on its own took rank 0's next line. */
+void put_line(const char *s, size_t n)
+{
+    mpi_put_line(g_err_fd, g_prefix, g_prefix_len, s, n, g_line_buf, sizeof(g_line_buf));
+}
+
+/* Print the captured error lines (mpi_error_line), each with the lines that
+ * continue it when `failing`; when `failing` and there are none, print the
+ * last lines instead, so an unexpected end always says something. */
+void dump_captured(bool failing)
+{
+    if (g_cap_fd < 0 || g_err_fd < 0 || g_dumped.exchange(1) != 0) return;
+    char *buf = g_dump_buf;
+    const size_t cap = sizeof(g_dump_buf);
+    off_t off = 0;
+    size_t have = 0;
+    int matched = 0;
+    int more = 0;            /* continuation lines still to print */
+    bool skipping = false;   /* in the rest of a line longer than the buffer */
+    auto judge = [&](const char *s, size_t n) {
+        if (mpi_error_line(s, n, failing)) {
+            put_line(s, n);
+            ++matched;
+            more = failing ? MPI_ERROR_CONTINUATION : 0;
+        } else if (more > 0 && mpi_error_continuation(s, n)) {
+            put_line(s, n);
+            --more;
+        } else {
+            more = 0;
+        }
+    };
+    for (;;) {
+        const ssize_t got = pread(g_cap_fd, buf + have, cap - have, off);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        off += got;
+        have += (size_t)got;
+        size_t start = 0;
+        for (size_t i = 0; i < have; ++i) {
+            if (buf[i] != '\n') continue;
+            if (skipping) skipping = false;
+            else judge(buf + start, i - start);
+            start = i + 1;
+        }
+        if (start == 0 && have == cap) {   /* a line longer than the buffer: judge it by its start */
+            if (!skipping) judge(buf, have);
+            skipping = true;
+            have = 0;
+        } else {
+            memmove(buf, buf + start, have - start);
+            have -= start;
+        }
+    }
+    if (have > 0 && !skipping) judge(buf, have);
+    if (!failing || matched > 0) return;
+    const off_t end = off, from = end > 2048 ? end - 2048 : 0;
+    ssize_t got;
+    do {
+        got = pread(g_cap_fd, buf, (size_t)(end - from), from);
+    } while (got < 0 && errno == EINTR);
+    if (got <= 0) return;
+    size_t start = 0;
+    if (from > 0) {   /* start at a line, when the window holds a line break */
+        while (start < (size_t)got && buf[start] != '\n') ++start;
+        start = start < (size_t)got ? start + 1 : 0;
+    }
+    for (size_t i = start; i < (size_t)got; ++i) {
+        if (buf[i] != '\n') continue;
+        put_line(buf + start, i - start);
+        start = i + 1;
+    }
+    if (start < (size_t)got) put_line(buf + start, (size_t)got - start);
+}
+
+void abort_job(int rc);
+
+void capture_stderr(int rank)
+{
+    /* $TMPDIR, then /tmp. With neither, this rank's banner and progress
+     * would reach the launcher unprefixed: stop the run before any of it is
+     * printed, with this rank's error. */
+    const char *env = getenv("TMPDIR");
+    std::vector<std::string> dirs;
+    if (env != NULL && *env != '\0') dirs.emplace_back(env);
+    if (dirs.empty() || dirs[0] != "/tmp") dirs.emplace_back("/tmp");
+    int fd = -1, err = 0;
+    for (const std::string &dir : dirs) {
+        const std::string path = dir + "/bwa-mem3-mpi-stderr.XXXXXX";
+        std::vector<char> tmpl(path.begin(), path.end());
+        tmpl.push_back('\0');
+        fd = mkstemp(tmpl.data());
+        if (fd >= 0) {
+            unlink(tmpl.data());
+            break;
+        }
+        err = errno;
+    }
+    if (fd < 0) {
+        fprintf(stderr, "[rank %d] [E::mpi] cannot make a file for this rank's standard error in %s: %s\n", rank,
+                env != NULL && *env != '\0' ? "$TMPDIR or /tmp" : "/tmp", strerror(err));
+        abort_job(1);
+        exit(EXIT_FAILURE);
+    }
+    /* A rank that cannot capture its stderr would print its banner and
+     * progress unprefixed into the run's: end the job, as for mkstemp. */
+    int saved = -1;
+    err = mpi_redirect_stderr(fd, &saved);
+    if (err != 0) {
+        close(fd);
+        fprintf(stderr, "[rank %d] [E::mpi] cannot redirect this rank's standard error to a file: %s\n", rank,
+                strerror(err));
+        abort_job(1);
+        exit(EXIT_FAILURE);
+    }
+    g_cap_fd = fd;
+    g_err_fd = saved;
+    snprintf(g_prefix, sizeof(g_prefix), "[rank %d] ", rank);
+    g_prefix_len = strlen(g_prefix);
+}
+
+/* Remove rank 0's temporary output (mpi_tmp_remove): 0 when none is left,
+ * else unlink's errno, with the name kept so cleanup_tmp_output can say what
+ * was left. Safe in a signal handler. */
+int remove_tmp_output(void)
+{
+    return mpi_tmp_remove(g_tmp_path);
+}
+
+/* remove_tmp_output on a normal path (not a handler), saying so when the file
+ * could not be removed. */
+void cleanup_tmp_output(void)
+{
+    const int err = remove_tmp_output();
+    if (err != 0) {
+        fprintf(stderr, "[E::mpi] could not remove the temporary output %s: %s; remove it by hand\n", g_tmp_path,
+                strerror(err));
+        g_tmp_path[0] = '\0';
+    }
+}
+
+/* End the job, from the main thread, once. The launcher forwards each rank's
+ * output after the fact, and MPI_Abort can end the job before it has
+ * forwarded the lines printed just before (seen with Open MPI under load: a
+ * refusal ended with rank 0's ERROR line missing). So give it a moment, and
+ * give rank 0, whose stderr is the run's, a head start over the others.
+ * (Nothing to flush: stderr is unbuffered, and output goes through file
+ * descriptors; flushing would take a stdio lock another thread may hold, which
+ * src/mem_dist.h rules out here.) */
+void abort_job(int rc)
+{
+    if (g_aborting.exchange(1) != 0) return;
+    const struct timespec ts = g_rank == 0 ? timespec{0, 300 * 1000 * 1000} : timespec{2, 0};
+    nanosleep(&ts, NULL);
+    MPI_Abort(MPI_COMM, rc);
+}
+
+/* exit() before MPI_Finalize: a failure on this rank. End the job: on the main
+ * thread with MPI_Abort (after abort_job's short, bounded delay); on another
+ * thread, which MPI_THREAD_FUNNELED does not let call MPI, by exiting at once
+ * without finalizing, which the launcher treats as a failed rank and ends the
+ * job. The rank's error lines are already written. Nothing here waits for the
+ * main thread: it may be blocked in a receive. */
+void on_exit_before_finalize(void)
+{
+    if (g_initialized.load() == 0 || g_finalized.load() != 0 || g_aborting.load() != 0) return;
+    if (g_rank != 0) dump_captured(true);
+    else remove_tmp_output();
+    if (pthread_equal(pthread_self(), g_main_thread)) {
+        abort_job(1);
+        return;
+    }
+    _exit(1);
+}
+
+void on_fatal_signal(int sig)
+{
+    if (g_rank != 0) dump_captured(true);
+    else remove_tmp_output();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/* SIGTERM and the like: how the launcher ends a rank when another one failed.
+ * Not this rank's error, so nothing is printed; rank 0 removes its
+ * temporary file. */
+void on_term_signal(int sig)
+{
+    if (g_tmp_creating.load() != 0) {   /* open_out raises it once the name is recorded */
+        g_term_pending.store(sig);
+        return;
+    }
+    if (g_rank == 0) remove_tmp_output();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void install_signal_handlers(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = on_fatal_signal;
+    for (int sig : {SIGABRT, SIGSEGV, SIGBUS, SIGFPE, SIGILL}) sigaction(sig, &sa, NULL);
+    sa.sa_handler = on_term_signal;
+    for (int sig : {SIGTERM, SIGINT, SIGHUP}) sigaction(sig, &sa, NULL);
+}
+
+/* ---- Inbox, slot and writer ------------------------------------------------- */
+
+void post(mpi_t *m, event_t &&e)
+{
+    {
+        std::lock_guard<std::mutex> lk(m->mu);
+        m->inbox.push_back(std::move(e));
+    }
+    m->cv.notify_one();
+}
+
+/* cohort_client_t.next_batch, on the pipeline's read thread: ask the main
+ * thread and wait for its answer. */
+int cb_next_batch(void *ctx, cohort_desc_t *d, rs_segment_t seg[2])
+{
+    mpi_t *m = (mpi_t *)ctx;
+    event_t e;
+    e.kind = EV_REQUEST;
+    post(m, std::move(e));
+    std::unique_lock<std::mutex> lk(m->amu);
+    m->acv.wait(lk, [m] { return m->ans_state != 0; });
+    const int st = m->ans_state;
+    m->ans_state = 0;
+    if (st == 2) return 0;
+    *d = m->ans_d;
+    seg[0] = m->ans_seg[0];
+    seg[1] = m->ans_seg[1];
+    return 1;
+}
+
+/* cohort_client_t.batch_done, on the write step: hand the text over. */
+int cb_batch_done(void *ctx, const cohort_desc_t *d, text_chunks_t &&text)
+{
+    mpi_t *m = (mpi_t *)ctx;
+    event_t e;
+    e.kind = EV_BATCH_DONE;
+    e.d = *d;
+    e.text = std::make_shared<text_chunks_t>(std::move(text));
+    post(m, std::move(e));
+    return 0;
+}
+
+const cohort_client_t g_client = {NULL, cb_next_batch, cb_batch_done};
+
+int write_fd_all(int fd, const char *p, size_t n)
+{
+    while (n > 0) {
+        const ssize_t w = write(fd, p, io_request_size(n, IO_MAX_ONCE));
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0) return errno;
+        if (w == 0) return EIO;
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+int write_text(int fd, const text_chunks_t &t)
+{
+    int err = 0;
+    t.for_each_piece(0, t.size(), [fd, &err](const char *p, size_t n) {
+        err = write_fd_all(fd, p, n);
+        return err;
+    });
+    return err;
+}
+
+void writer_main(mpi_t *m)
+{
+    for (;;) {
+        write_job_t j;
+        {
+            std::unique_lock<std::mutex> lk(m->wmu);
+            m->wcv.wait(lk, [m] { return m->wstop || !m->wq.empty(); });
+            if (m->wq.empty()) return;
+            j = std::move(m->wq.front());
+            m->wq.pop_front();
+        }
+        int err = 0;
+        if (j.kind == J_STREAM) {
+            err = write_text(m->out_fd, *j.text);
+        } else {
+            for (int k = 0; k < j.n_ranges && err == 0; ++k)
+                err = out_write_range(m->out_fd, *j.text, j.from[k], j.n[k], j.off[k]);
+        }
+        event_t e;
+        e.kind = EV_WRITE_DONE;
+        e.job = j.kind;
+        e.index = j.index;
+        e.owner = j.owner;
+        e.rc = err;
+        j.text.reset();
+        post(m, std::move(e));
+    }
+}
+
+void enqueue_write(mpi_t *m, write_job_t &&j)
+{
+    ++m->jobs_out;
+    {
+        std::lock_guard<std::mutex> lk(m->wmu);
+        m->wq.push_back(std::move(j));
+    }
+    m->wcv.notify_one();
+}
+
+/* ---- Sending ------------------------------------------------------------------ */
+
+void isend(mpi_t *m, const void *p, uint64_t n, int dest, int tag, const std::shared_ptr<void> &keep)
+{
+    MPI_Request r;
+    MPI_Isend(const_cast<void *>(p), (int)n, MPI_BYTE, dest, tag, MPI_COMM, &r);
+    m->reqs.push_back(r);
+    m->keeps.push_back(keep);
+}
+
+template <class T> void isend_ctrl(mpi_t *m, const T &msg, int dest, int tag)
+{
+    std::shared_ptr<T> p = std::make_shared<T>(msg);
+    isend(m, p.get(), sizeof(T), dest, tag, p);
+}
+
+void isend_empty(mpi_t *m, int dest, int tag)
+{
+    isend(m, NULL, 0, dest, tag, std::shared_ptr<void>());
+}
+
+void isend_data(mpi_t *m, const char *p, uint64_t n, int dest, const std::shared_ptr<void> &keep)
+{
+    while (n > 0) {
+        const uint64_t k = n < DATA_PIECE ? n : DATA_PIECE;
+        isend(m, p, k, dest, T_DATA, keep);
+        p += k;
+        n -= k;
+    }
+}
+
+void isend_text(mpi_t *m, const std::shared_ptr<text_chunks_t> &t, uint64_t from, uint64_t n, int dest)
+{
+    t->for_each_piece(from, n, [m, &t, dest](const char *p, size_t k) {
+        isend_data(m, p, k, dest, t);
+        return 0;
+    });
+}
+
+/* Forget the sends that completed. */
+bool test_sends(mpi_t *m)
+{
+    if (m->reqs.empty()) return false;
+    int outcount = 0;
+    if (m->done_idx.size() < m->reqs.size()) m->done_idx.resize(m->reqs.size());
+    MPI_Testsome((int)m->reqs.size(), m->reqs.data(), &outcount, m->done_idx.data(), MPI_STATUSES_IGNORE);
+    if (outcount == MPI_UNDEFINED || outcount == 0) return false;
+    size_t w = 0;
+    for (size_t i = 0; i < m->reqs.size(); ++i) {
+        if (m->reqs[i] == MPI_REQUEST_NULL) continue;
+        m->reqs[w] = m->reqs[i];
+        m->keeps[w] = std::move(m->keeps[i]);
+        ++w;
+    }
+    m->reqs.resize(w);
+    m->keeps.resize(w);
+    return true;
+}
+
+/* The `len` bytes of T_DATA from `src` that follow a header, into `dst`. */
+void recv_data(int src, char *dst, uint64_t len)
+{
+    uint64_t got = 0;
+    while (got < len) {
+        MPI_Status st;
+        MPI_Probe(src, T_DATA, MPI_COMM, &st);
+        int c = 0;
+        MPI_Get_count(&st, MPI_BYTE, &c);
+        if (c <= 0 || (uint64_t)c > len - got)
+            fatal("rank %d sent %d bytes where %" PRIu64 " were left of a message", src, c, len - got);
+        MPI_Recv(dst + got, c, MPI_BYTE, src, T_DATA, MPI_COMM, MPI_STATUS_IGNORE);
+        got += (uint64_t)c;
+    }
+}
+
+/* A text of `len` bytes received from `src`, as one buffer. */
+std::shared_ptr<text_chunks_t> recv_text(int src, uint64_t len)
+{
+    std::shared_ptr<text_chunks_t> t = std::make_shared<text_chunks_t>();
+    if (len == 0) return t;
+    if (len > SIZE_MAX) fatal("a text of %" PRIu64 " bytes does not fit in memory", len);
+    char *b = (char *)malloc((size_t)len);
+    if (b == NULL) fatal("out of memory receiving %" PRIu64 " bytes from rank %d", len, src);
+    recv_data(src, b, len);
+    if (!t->append_owned(b, (size_t)len)) fatal("out of memory receiving %" PRIu64 " bytes", len);
+    return t;
+}
+
+template <class T> T recv_ctrl(int src, int tag)
+{
+    T v;
+    MPI_Recv(&v, sizeof(T), MPI_BYTE, src, tag, MPI_COMM, MPI_STATUS_IGNORE);
+    return v;
+}
+
+void recv_empty(int src, int tag)
+{
+    MPI_Recv(NULL, 0, MPI_BYTE, src, tag, MPI_COMM, MPI_STATUS_IGNORE);
+}
+
+/* ---- The main thread's work ------------------------------------------------------- */
+
+/* What this process writes the output to, for messages. */
+const char *out_name(const mpi_t *m)
+{
+    switch (m->out_kind) {
+    case mpi_t::OUT_TEMP: return m->tmp_path.c_str();
+    case mpi_t::OUT_PATH: return m->out_path.c_str();
+    default: return "standard output";
+    }
+}
+
+void coord_check(mpi_t *m, int rc)
+{
+    if (rc != 0) fatal("coordinator: %s", m->coord->error().c_str());
+}
+
+/* Answer this process's pipeline: batch `d` with its text (taken), or no more. */
+void answer(mpi_t *m, const cohort_desc_t *d, char *buf[2], const uint64_t len[2])
+{
+    m->request_out = false;
+    if (d == NULL) {
+        m->got_no_more = true;
+        if (m->final_request) {   /* the request the engine does not make (see finish_requests) */
+            m->final_request = false;
+            return;
+        }
+    } else if (m->final_request) {
+        fatal("rank 0 assigned batch %" PRId64 " to rank %d after its last batch", d->index, m->rank);
+    }
+    const bool paired = m->run->fn2 != NULL;
+    {
+        std::lock_guard<std::mutex> lk(m->amu);
+        if (d == NULL) {
+            m->ans_state = 2;
+        } else {
+            m->ans_state = 1;
+            m->ans_d = *d;
+            memset(m->ans_seg, 0, sizeof(m->ans_seg));
+            for (int i = 0; i < (paired ? 2 : 1); ++i) {
+                m->ans_seg[i].kind = RS_SEG_MEM;
+                m->ans_seg[i].buf = (const unsigned char *)buf[i];
+                m->ans_seg[i].len = (size_t)len[i];
+                m->ans_seg[i].free_buf = free;
+                m->ans_seg[i].buf_ctx = buf[i];
+                buf[i] = NULL;
+            }
+            ++m->n_given;
+        }
+    }
+    m->acv.notify_one();
+}
+
+void forward_request(void *ctx, int rank)
+{
+    mpi_t *m = (mpi_t *)ctx;
+    coord_check(m, m->coord->on_request(rank));
+}
+
+void request_rank(mpi_t *m, int rank)
+{
+    const char *error = m->startup.request(rank, forward_request, m);
+    if (error != NULL) fatal("rank %d %s", rank, error);
+}
+
+/* This process's pipeline asked for a batch (or, after its last batch, the
+ * final request the coordinator needs to tell it there are no more). */
+void request(mpi_t *m)
+{
+    if (m->request_out) fatal("a second request for a batch while one is pending");
+    m->request_out = true;
+    if (m->rank != 0) {
+        isend_empty(m, 0, T_REQUEST);
+        return;
+    }
+    request_rank(m, 0);
+}
+
+/* Write own batch `index` (`len` bytes) at `offset` (file mode): the body
+ * here, and the head and tail through rank 0 (rank 0 writes all three). */
+void place_own(mpi_t *m, int64_t index, uint64_t offset, uint64_t len)
+{
+    auto it = m->held.find(index);
+    if (it == m->held.end()) fatal("asked to place batch %" PRId64 ", which this rank does not hold", index);
+    std::shared_ptr<text_chunks_t> t = it->second;
+    m->held.erase(it);
+    if (t->size() != len)
+        fatal("batch %" PRId64 " is %" PRIu64 " bytes, but was placed as %" PRIu64, index, t->size(), len);
+    const out_plan_t p = out_plan(offset, len, m->block);
+    write_job_t j;
+    j.kind = J_OWN;
+    j.index = index;
+    j.owner = m->rank;
+    j.text = t;
+    auto add = [&j](uint64_t from, uint64_t n, uint64_t off) {
+        if (n == 0) return;
+        j.from[j.n_ranges] = from;
+        j.n[j.n_ranges] = n;
+        j.off[j.n_ranges] = off;
+        ++j.n_ranges;
+    };
+    const uint64_t tail_from = p.head_len + p.body_len, tail_off = p.body_off + p.body_len;
+    if (m->rank == 0) {
+        add(0, p.head_len, offset);
+        add(p.head_len, p.body_len, p.body_off);
+        add(tail_from, p.tail_len, tail_off);
+        m->direct += len;
+    } else {
+        if (p.head_len > 0) {
+            if (p.head_len > m->max_fragment) m->max_fragment = p.head_len;
+            isend_ctrl(m, m_batch_t{index, offset, p.head_len}, 0, T_FRAGMENT);
+            isend_text(m, t, 0, p.head_len, 0);
+        }
+        if (p.tail_len > 0) {
+            if (p.tail_len > m->max_fragment) m->max_fragment = p.tail_len;
+            isend_ctrl(m, m_batch_t{index, tail_off, p.tail_len}, 0, T_FRAGMENT);
+            isend_text(m, t, tail_from, p.tail_len, 0);
+        }
+        add(p.head_len, p.body_len, p.body_off);
+        m->direct += p.body_len;
+        m->via_root += p.head_len + p.tail_len;
+    }
+    enqueue_write(m, std::move(j));
+}
+
+/* Stream mode: own batch `index` goes to the stream (rank 0) or to rank 0. */
+void send_own_text(mpi_t *m, int64_t index, uint64_t len)
+{
+    auto it = m->held.find(index);
+    if (it == m->held.end()) fatal("asked for batch %" PRId64 ", which this rank does not hold", index);
+    std::shared_ptr<text_chunks_t> t = it->second;
+    m->held.erase(it);
+    if (t->size() != len)
+        fatal("batch %" PRId64 " is %" PRIu64 " bytes, but was asked for as %" PRIu64, index, t->size(), len);
+    if (m->rank == 0) {
+        write_job_t j;
+        j.kind = J_STREAM;
+        j.index = index;
+        j.owner = 0;
+        j.text = t;
+        enqueue_write(m, std::move(j));
+        m->direct += len;
+        return;
+    }
+    isend_ctrl(m, m_batch_t{index, 0, len}, 0, T_TEXT);
+    isend_text(m, t, 0, len, 0);
+    m->via_root += len;
+    ++m->n_finished;
+}
+
+/* Rank 0: one part of batch `index` (written by another rank) is in the file. */
+void part_written(mpi_t *m, int64_t index)
+{
+    auto it = m->pending.find(index);
+    if (it == m->pending.end()) fatal("a write of batch %" PRId64 ", which no rank was placing", index);
+    if (--it->second.second > 0) return;
+    const int owner = it->second.first;
+    m->pending.erase(it);
+    coord_check(m, m->coord->on_written(owner, index));
+}
+
+void drain_actions(mpi_t *m)
+{
+    coord_action_t a;
+    while (m->coord->pop_action(&a)) {
+        if (a.kind == CA_ASSIGN || a.kind == CA_NO_MORE) m->startup.answered(a.rank, a.kind == CA_NO_MORE);
+        switch (a.kind) {
+        case CA_ASSIGN: {
+            auto it = m->scanned.find(a.index);
+            if (it == m->scanned.end()) fatal("coordinator assigned batch %" PRId64 ", which has no text", a.index);
+            scanned_t *s = it->second;
+            m->scanned.erase(it);
+            {
+                std::lock_guard<std::mutex> lk(m->smu);
+                --m->unassigned;
+            }
+            m->scv.notify_one();
+            auto w = m->warn_for.find(a.index);
+            if (w != m->warn_for.end()) {
+                /* The reader of the rank that reads the batch prints it; only
+                 * rank 0's stderr is shown, so print it here for another rank. */
+                if (a.rank != 0) fprintf(stderr, "[W::" BSEQ_READ_FAST_TAG "] %s\n", w->second.c_str());
+                m->warn_for.erase(w);
+            }
+            if (a.rank == 0) {
+                answer(m, &a.d, s->buf, s->len);
+                free_bufs(s);
+            } else {
+                std::shared_ptr<void> keep(s, [](void *p) { free_bufs((scanned_t *)p); });
+                isend_ctrl(m, m_assign_t{a.d, {s->len[0], s->len[1]}}, a.rank, T_ASSIGN);
+                isend_data(m, s->buf[0], s->len[0], a.rank, keep);
+                isend_data(m, s->buf[1], s->len[1], a.rank, keep);
+            }
+            break;
+        }
+        case CA_NO_MORE:
+            if (a.rank == 0) answer(m, NULL, NULL, NULL);
+            else isend_empty(m, a.rank, T_NO_MORE);
+            break;
+        case CA_PLACE:
+            if (a.rank == 0) {
+                place_own(m, a.index, a.offset, a.len);
+            } else {
+                const out_plan_t p = out_plan(a.offset, a.len, m->block);
+                m->pending[a.index] = std::make_pair(a.rank, 1 + (p.head_len > 0) + (p.tail_len > 0));
+                isend_ctrl(m, m_batch_t{a.index, a.offset, a.len}, a.rank, T_PLACE);
+            }
+            break;
+        case CA_SEND_TEXT:
+            if (a.rank == 0) send_own_text(m, a.index, a.len);
+            else isend_ctrl(m, m_batch_t{a.index, a.offset, a.len}, a.rank, T_SEND_TEXT);
+            break;
+        case CA_WARN:
+            if (m->found_context >= 0) m->warn_for[m->found_context] = a.message;
+            else fprintf(stderr, "[W::" BSEQ_READ_FAST_TAG "] %s\n", a.message.c_str());
+            break;
+        case CA_FAIL:
+            /* As a single process ends on the same record (err_fatal). */
+            fprintf(stderr, "[" BSEQ_READ_FAST_TAG "] %s\n", a.message.c_str());
+            exit(EXIT_FAILURE);
+        case CA_FINISH:
+            break;
+        }
+    }
+}
+
+void on_event(mpi_t *m, event_t &e)
+{
+    switch (e.kind) {
+    case EV_REQUEST:
+        request(m);
+        break;
+    case EV_BATCH_DONE: {
+        const int64_t idx = e.d.index;
+        const uint64_t len = e.text->size();
+        if (!m->held.emplace(idx, e.text).second) fatal("batch %" PRId64 " was aligned twice", idx);
+        ++m->batches;
+        if (m->rank == 0) coord_check(m, m->coord->on_done(0, idx, len));
+        else isend_ctrl(m, m_batch_t{idx, 0, len}, 0, T_DONE);
+        break;
+    }
+    case EV_PIPE_END:
+        pthread_join(m->pipe_thread, NULL);
+        m->pipe_joined = true;
+        if (e.rc != 0) fatal("%s", m->engine->error().c_str());
+        /* The engine stops asking after a batch marked last; the coordinator
+         * tells every rank there are no more, so ask once more. */
+        if (!m->got_no_more) {
+            m->final_request = true;
+            request(m);
+        }
+        break;
+    case EV_WRITE_DONE:
+        --m->jobs_out;
+        if (e.rc != 0)
+            fatal("writing batch %" PRId64 " to %s failed: %s", e.index,
+                  out_name(m),
+                  strerror(e.rc));
+        if (e.job == J_FRAGMENT) {
+            part_written(m, e.index);
+        } else if (e.job == J_STREAM) {
+            if (e.owner == 0) ++m->n_finished;
+            coord_check(m, m->coord->on_written(e.owner, e.index));
+        } else if (m->rank == 0) {
+            ++m->n_finished;
+            coord_check(m, m->coord->on_written(0, e.index));
+        } else {
+            ++m->n_finished;
+            isend_ctrl(m, m_batch_t{e.index, 0, 0}, 0, T_WRITTEN);
+        }
+        break;
+    case EV_SCAN_BATCH: {
+        scanned_t *s = new scanned_t{{e.buf[0], e.buf[1]}, {e.len[0], e.len[1]}};
+        m->scanned[e.d.index] = s;
+        m->scan_reads += (uint64_t)e.d.n_reads;
+        ++m->scan_batches;
+        coord_check(m, m->coord->on_batch_found(e.d, e.has_msg ? e.msg.c_str() : NULL));
+        m->found_context = e.d.index;
+        drain_actions(m);
+        m->found_context = -1;
+        break;
+    }
+    case EV_SCAN_END:
+        m->scanner.join();
+        coord_check(m, m->coord->on_scan_end(e.rc, e.has_msg ? e.msg.c_str() : NULL));
+        break;
+    }
+    if (m->rank == 0) drain_actions(m);
+}
+
+/* Messages from other ranks. */
+void on_message(mpi_t *m, int src, int tag)
+{
+    if (m->rank != 0) {
+        if (src != 0) fatal("a message (tag %d) from rank %d, not rank 0", tag, src);
+        switch (tag) {
+        case T_ASSIGN: {
+            m_assign_t a = recv_ctrl<m_assign_t>(src, T_ASSIGN);
+            char *buf[2] = {NULL, NULL};
+            for (int i = 0; i < 2; ++i) {
+                if (a.len[i] == 0) continue;
+                if (a.len[i] > SIZE_MAX) fatal("batch %" PRId64 " does not fit in memory", a.d.index);
+                buf[i] = (char *)malloc((size_t)a.len[i]);
+                if (buf[i] == NULL) fatal("out of memory for batch %" PRId64 " (%" PRIu64 " bytes)", a.d.index, a.len[i]);
+                recv_data(0, buf[i], a.len[i]);
+            }
+            answer(m, &a.d, buf, a.len);
+            free(buf[0]);   /* NULL unless the batch had a segment the reader does not read */
+            free(buf[1]);
+            break;
+        }
+        case T_NO_MORE:
+            recv_empty(0, T_NO_MORE);
+            answer(m, NULL, NULL, NULL);
+            break;
+        case T_PLACE: {
+            const m_batch_t b = recv_ctrl<m_batch_t>(0, T_PLACE);
+            place_own(m, b.index, b.offset, b.len);
+            break;
+        }
+        case T_SEND_TEXT: {
+            const m_batch_t b = recv_ctrl<m_batch_t>(0, T_SEND_TEXT);
+            send_own_text(m, b.index, b.len);
+            break;
+        }
+        default:
+            fatal("an unexpected message (tag %d) from rank 0", tag);
+        }
+        return;
+    }
+    switch (tag) {
+    case T_REQUEST:
+        recv_empty(src, T_REQUEST);
+        request_rank(m, src);
+        break;
+    case T_DONE: {
+        const m_batch_t b = recv_ctrl<m_batch_t>(src, T_DONE);
+        coord_check(m, m->coord->on_done(src, b.index, b.len));
+        break;
+    }
+    case T_FRAGMENT: {
+        const m_batch_t b = recv_ctrl<m_batch_t>(src, T_FRAGMENT);
+        write_job_t j;
+        j.kind = J_FRAGMENT;
+        j.index = b.index;
+        j.owner = src;
+        j.text = recv_text(src, b.len);
+        j.n_ranges = 1;
+        j.from[0] = 0;
+        j.n[0] = b.len;
+        j.off[0] = b.offset;
+        enqueue_write(m, std::move(j));
+        break;
+    }
+    case T_WRITTEN: {
+        const m_batch_t b = recv_ctrl<m_batch_t>(src, T_WRITTEN);
+        part_written(m, b.index);
+        break;
+    }
+    case T_TEXT: {
+        const m_batch_t b = recv_ctrl<m_batch_t>(src, T_TEXT);
+        write_job_t j;
+        j.kind = J_STREAM;
+        j.index = b.index;
+        j.owner = src;
+        j.text = recv_text(src, b.len);
+        enqueue_write(m, std::move(j));
+        break;
+    }
+    case T_CLOSED: {
+        const m_closed_t c = recv_ctrl<m_closed_t>(src, T_CLOSED);
+        if (m->closed_seen[src]) fatal("rank %d closed its output twice", src);
+        m->closed_seen[src] = 1;
+        m->closed[src] = c;
+        break;
+    }
+    default:
+        fatal("an unexpected message (tag %d) from rank %d", tag, src);
+    }
+    drain_actions(m);
+}
+
+bool poll_mpi(mpi_t *m)
+{
+    bool any = false;
+    for (;;) {
+        int flag = 0;
+        MPI_Status st;
+        MPI_Iprobe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM, &flag, &st);
+        if (!flag) return any;
+        any = true;
+        on_message(m, st.MPI_SOURCE, st.MPI_TAG);
+    }
+}
+
+bool drain_inbox(mpi_t *m)
+{
+    std::deque<event_t> evs;
+    {
+        std::lock_guard<std::mutex> lk(m->mu);
+        evs.swap(m->inbox);
+    }
+    for (event_t &e : evs) on_event(m, e);
+    return !evs.empty();
+}
+
+bool run_done(const mpi_t *m)
+{
+    if (!m->pipe_joined || !m->got_no_more || m->jobs_out != 0 || !m->reqs.empty()) return false;
+    if (m->rank == 0) return m->coord->finished();
+    return m->n_finished == m->n_given && m->held.empty();
+}
+
+void main_loop(mpi_t *m)
+{
+    while (!run_done(m)) {
+        bool any = poll_mpi(m);
+        any = drain_inbox(m) || any;
+        any = test_sends(m) || any;
+        if (!any) {
+            std::unique_lock<std::mutex> lk(m->mu);
+            m->cv.wait_for(lk, std::chrono::microseconds(500), [m] { return !m->inbox.empty(); });
+        }
+    }
+}
+
+/* ---- The scanner (rank 0) --------------------------------------------------------
+ * Reads every input with the production reader and tokenizer
+ * (cohort_scan_next), keeping the decompressed bytes it reads (the spool), and
+ * hands each batch's byte range of each input to the main thread. */
+
+int tee_read(void *ctx, void *dst, int n)
+{
+    spool_t *s = (spool_t *)ctx;
+    const int got = fast_reader_read(s->fr, dst, n);
+    if (got <= 0) return got;
+    if (mpi_spool_append(&s->bytes, dst, (size_t)got) != 0)
+        fatal("out of memory reading the input (%zu bytes held)", s->bytes.len);
+    return got;
+}
+
+/* Take the bytes [ubeg, uend) of input `input` off the front of its spool. */
+char *spool_take(spool_t *s, uint64_t ubeg, uint64_t uend, int input)
+{
+    char *out = NULL;
+    const int rc = mpi_spool_take(&s->bytes, ubeg, uend, &out);
+    if (rc == ENOMEM) fatal("out of memory reading the input");
+    if (rc != 0)
+        fatal("batch range [%" PRIu64 ", %" PRIu64 ") of input %d is not the next %zu bytes held from %" PRIu64,
+              ubeg, uend, input + 1, s->bytes.len, s->bytes.base);
+    return out;
+}
+
+/* Rank 0, in run() before the output is opened: open the inputs as a single
+ * process does, in the same order, so a producer that writes an input FIFO
+ * before it opens the output FIFO is served. A FIFO's open waits for its
+ * writer here. */
+void open_inputs(mpi_t *m, const char *fn1, const char *fn2)
+{
+    const char *fn[2] = {fn1, fn2};
+    m->n_in = fn2 == NULL || *fn2 == '\0' ? 1 : 2;
+    for (int i = 0; i < m->n_in; ++i) {
+        int fd = -1;
+        m->ko[i] = kopen(fn[i], &fd);
+        if (m->ko[i] == NULL) fatal("fail to open file `%s'.", fn[i]);
+        const char *err = NULL;
+        m->sp[i].fr = fast_reader_dopen(fd, &err);
+        if (m->sp[i].fr == NULL) fatal("%s: %s", fn[i], err != NULL ? err : "failed to open input");
+        m->parser[i] = fr_fastq_init_src(tee_read, &m->sp[i]);
+    }
+}
+
+void scanner_main(mpi_t *m, std::string fn1, std::string fn2, int64_t task_size)
+{
+    const double t0 = realtime();
+    const std::string fn[2] = {fn1, fn2};
+    const int n_in = m->n_in;
+    void **ko = m->ko;
+    spool_t *sp = m->sp;
+    fr_fastq_t **p = m->parser;
+    cohort_scan_t *s = cohort_scan_new(p[0], p[1]);
+    double busy = realtime() - t0;   /* time spent reading, not waiting for ranks to ask */
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(m->smu);
+            m->scv.wait(lk, [m] { return m->unassigned < m->scan_limit; });
+        }
+        cohort_desc_t d;
+        const char *err = NULL, *warn = NULL;
+        const double t1 = realtime();
+        const int got = cohort_scan_next(s, task_size, &d, &err, &warn);
+        busy += realtime() - t1;
+        event_t e;
+        if (got == 1) {
+            e.kind = EV_SCAN_BATCH;
+            e.d = d;
+            for (int i = 0; i < n_in; ++i) {
+                e.buf[i] = spool_take(&sp[i], d.ubeg[i], d.uend[i], i);
+                e.len[i] = d.uend[i] - d.ubeg[i];
+            }
+            if (warn != NULL) {
+                e.has_msg = true;
+                e.msg = warn;
+            }
+            {
+                std::lock_guard<std::mutex> lk(m->smu);
+                ++m->unassigned;
+            }
+            post(m, std::move(e));
+            continue;
+        }
+        e.kind = EV_SCAN_END;
+        e.rc = got == 0 ? 0 : -2;
+        const char *msg = got == 0 ? warn : err;
+        if (msg != NULL) {
+            e.has_msg = true;
+            e.msg = msg;
+        }
+        cohort_scan_free(s);
+        for (int i = 0; i < n_in; ++i) {
+            fr_fastq_destroy(p[i]);
+            fast_reader_close(sp[i].fr);
+            mpi_spool_free(&sp[i].bytes);
+            /* A `<cmd` input: its producer's status, in main_mem's words.
+             * A single process still writes what it read and then exits 1;
+             * here the run ends at once and discards a temporary output (the
+             * other ranks may still be aligning). Streams may be partial. */
+            const int rc = kclose(ko[i]);
+            if (rc != 0 && got == 0) {
+                fprintf(stderr, "ERROR: input command `%s' exited with status %d\n", fn[i].c_str(), rc);
+                exit(EXIT_FAILURE);
+            }
+        }
+        m->scan_secs = busy;
+        post(m, std::move(e));
+        return;
+    }
+}
+
+void *pipe_main(void *arg)
+{
+    mpi_t *m = (mpi_t *)arg;
+    event_t e;
+    e.kind = EV_PIPE_END;
+    e.rc = m->engine->run_batches(m->run);
+    post(m, std::move(e));
+    return NULL;
+}
+
+/* ---- The driver (mem_dist_ops_t) ---------------------------------------------- */
+
+/* A BWA_MEM3_MPI_* knob, read on rank 0 (which sends the values to the
+ * others, so a launcher that does not forward the environment cannot make the
+ * ranks disagree): unset or empty gives `dflt`; a bad value is reported and
+ * gives `dflt`, as for the other BWA_MEM3_* variables. */
+long long knob(const char *name, long long lo, long long hi, long long dflt, bool pow2, const char *what)
+{
+    const char *e = getenv(name);
+    long long v = dflt;
+    if (mpi_knob_value(e, lo, hi, dflt, pow2, &v) != 0)
+        fprintf(stderr, "[W::mpi] %s=%s is not %s; using the default\n", name, e, what);
+    return v;
+}
+
+struct out_cfg_t {
+    int32_t ok, kind, fsync_out, window;
+    uint64_t block;
+    uint64_t path_len;
+};
+
+/* Decide where the output goes, on rank 0, and tell every rank. Nothing is
+ * opened or written here: a run the ranks then refuse (check_ranks) must
+ * leave an existing output as it was, so open_out opens it in run(). */
+FILE *open_output(void *ctx, const char *out_path)
+{
+    mpi_t *m = (mpi_t *)ctx;
+    out_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    std::string path;
+    if (m->rank == 0) {
+        cfg.ok = 1;
+        cfg.kind = mpi_t::OUT_STDOUT;
+        cfg.block = (uint64_t)knob("BWA_MEM3_MPI_OUT_BLOCK", 65536, 64LL << 20, 1LL << 20, true,
+                                   "a power of two from 65536 to 67108864");
+        cfg.window = (int32_t)knob("BWA_MEM3_MPI_WINDOW", 1, 1 << 20, 0, false, "a number of batches from 1 to 1048576");
+        cfg.fsync_out = (int32_t)knob("BWA_MEM3_MPI_FSYNC", 0, 1, 0, false, "0 or 1");
+        if (out_path != NULL) {
+            struct stat st;
+            const int lst = out_path[0] != '\0' ? lstat(out_path, &st) : -1;
+            const bool absent = out_path[0] != '\0' && lst != 0 && errno == ENOENT;
+            const bool regular = lst == 0 && S_ISREG(st.st_mode);
+            const std::string dir = mpi_dir_of(out_path);
+            const bool dir_ok = access(dir.c_str(), W_OK | X_OK) == 0;
+            if (out_path[0] == '\0' || (regular && access(out_path, W_OK) != 0) || (absent && !dir_ok)) {
+                /* As a single process, which cannot open it for writing
+                 * either (a rename would replace a read-only file regardless). */
+                fprintf(stderr, MEM_OUT_OPEN_ERROR, out_path);
+                cfg.ok = 0;
+            } else if ((absent || regular) && dir_ok) {
+                /* A long destination name must not turn a failure-atomic file
+                 * into a stream. Try a compact name in the same directory; an
+                 * existing candidate will still be refused by O_EXCL. */
+                if (!mpi_output_tmp_name(out_path, (long)getpid(), pathconf(dir.c_str(), _PC_NAME_MAX),
+                                         sizeof(g_tmp_path), &path)) {
+                    fprintf(stderr, "[E::mpi] cannot form a temporary output name beside %s within file-system limits\n",
+                            out_path);
+                    cfg.ok = 0;
+                } else {
+                    cfg.kind = mpi_t::OUT_TEMP;
+                    /* What a single process leaves: an existing file keeps
+                     * its mode (it is truncated, not replaced), a new one
+                     * gets the umask's. The temporary file is owner-only
+                     * until it is renamed, so a private output is never
+                     * readable by others on the way. An existing file's
+                     * group is given to the new one when this user may
+                     * (finish); its ACLs are not carried over. */
+                    if (regular) {
+                        m->publish_mode = st.st_mode & 07777;
+                        m->publish_gid = st.st_gid;
+                        m->publish_replaces = true;
+                    } else {
+                        m->publish_mode = 0666 & ~g_umask;
+                    }
+                }
+            } else {
+                /* A FIFO, a device, a link, or a file in a directory this
+                 * process may not write: opened as `-o` opens it in a single
+                 * process, and written by rank 0. */
+                path.clear();
+                cfg.kind = mpi_t::OUT_PATH;
+            }
+        }
+        cfg.path_len = path.size();
+    }
+    MPI_Bcast(&cfg, sizeof(cfg), MPI_BYTE, 0, MPI_COMM);
+    path.resize((size_t)cfg.path_len);
+    if (cfg.path_len > 0) MPI_Bcast(&path[0], (int)cfg.path_len, MPI_BYTE, 0, MPI_COMM);
+    if (!cfg.ok) {
+        g_reported.store(1);
+        return NULL;
+    }
+    m->out_kind = (decltype(m->out_kind))cfg.kind;
+    m->file_mode = m->out_kind == mpi_t::OUT_TEMP;
+    m->block = cfg.block;
+    m->window = cfg.window;
+    m->fsync_out = cfg.fsync_out != 0;
+    m->out_path = out_path != NULL ? out_path : "";
+    m->tmp_path = path;
+    cohort_client_t client = g_client;
+    client.ctx = m;
+    m->engine = new cohort_engine(client);
+    if (!m->engine->ok()) {
+        fprintf(stderr, "[E::mpi] cannot make the SAM text sink: %s\n", strerror(errno));
+        return NULL;
+    }
+    return m->engine->stream();
+}
+
+int header_done(void *ctx)
+{
+    mpi_t *m = (mpi_t *)ctx;
+    const int err = m->engine->cut(&m->header);
+    if (err != 0) {
+        fprintf(stderr, "[E::mpi] capturing the SAM header failed: %s\n", strerror(err));
+        return -1;
+    }
+    m->header_len = m->header.size();
+    uint64_t hash = COHORT_FNV_OFFSET;
+    m->header.for_each_piece(0, m->header.size(), [&hash](const char *p, size_t n) {
+        hash = cohort_fnv1a(hash, p, n);
+        return 0;
+    });
+    m->header_hash = hash;
+    if (m->rank != 0) m->header.clear();   /* rank 0 writes it, in open_out */
+    return 0;
+}
+
+/* The CPUs this process may run on, or 0 when unknown. */
+int usable_cpus(void)
+{
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) return CPU_COUNT(&set);
+#endif
+    return 0;
+}
+
+/* Every rank compares `mine` with rank 0's (dist_fingerprint.h); rank 0
+ * prints each difference. With `threads` > 0 rank 0 also warns when a rank
+ * may run on fewer CPUs than that. Returns the number of ranks that differ,
+ * the same on every rank. Only typed and character data crosses ranks, so a
+ * rank with another word size or byte order is still told apart. */
+int compare_ranks(mpi_t *m, const dist_fingerprint_t &mine, int threads)
+{
+    std::string enc = dist_fingerprint_encode(mine);
+    uint64_t n = enc.size();
+    MPI_Bcast(&n, 1, MPI_UINT64_T, 0, MPI_COMM);
+    if (n > INT_MAX) fatal("rank 0's settings are too long to send");
+    std::string root(m->rank == 0 ? enc : std::string((size_t)n, '\0'));
+    if (n > 0) MPI_Bcast(&root[0], (int)n, MPI_CHAR, 0, MPI_COMM);
+    dist_fingerprint_t rootf;
+    const std::string diff = dist_fingerprint_decode(root.data(), root.size(), &rootf) != 0
+                                 ? "rank 0's settings arrived malformed"
+                                 : dist_fingerprint_diff(mine, rootf);
+    int32_t mine_st[2] = {!diff.empty(), usable_cpus()};
+    char msg[DIST_DIFF_MAX];
+    memset(msg, 0, sizeof(msg));
+    snprintf(msg, sizeof(msg), "%s", diff.c_str());
+    const size_t k = m->rank == 0 ? (size_t)m->n_ranks : 1;
+    std::vector<int32_t> st(2 * k);
+    std::vector<char> msgs(DIST_DIFF_MAX * k);
+    MPI_Gather(mine_st, 2, MPI_INT32_T, st.data(), 2, MPI_INT32_T, 0, MPI_COMM);
+    MPI_Gather(msg, (int)DIST_DIFF_MAX, MPI_CHAR, msgs.data(), (int)DIST_DIFF_MAX, MPI_CHAR, 0, MPI_COMM);
+    int32_t n_bad = 0;
+    if (m->rank == 0) {
+        int few = 0, few_rank = -1, few_cpus = 0;
+        for (int r = 0; r < m->n_ranks; ++r) {
+            if (st[2 * r] != 0) {
+                msgs[DIST_DIFF_MAX * r + DIST_DIFF_MAX - 1] = '\0';
+                fprintf(stderr, "ERROR: rank %d was not started as rank 0 was, so its batches could be aligned "
+                                "differently: %s\n", r, &msgs[DIST_DIFF_MAX * r]);
+                ++n_bad;
+            }
+            const int cpus = st[2 * r + 1];
+            if (threads > 0 && cpus > 0 && cpus < threads && few++ == 0) {
+                few_rank = r;
+                few_cpus = cpus;
+            }
+        }
+        if (few > 0)
+            fprintf(stderr, "[W::mpi] %d of %d ranks may run on fewer CPUs than -t %d (rank %d on %d): the "
+                            "launcher binds them; launch with --bind-to none (Open MPI, MPICH), or give each "
+                            "rank its CPUs (Slurm: --cpus-per-task)\n",
+                    few, m->n_ranks, threads, few_rank, few_cpus);
+    }
+    MPI_Bcast(&n_bad, 1, MPI_INT32_T, 0, MPI_COMM);
+    if (n_bad != 0) g_reported.store(1);
+    return n_bad;
+}
+
+/* What every rank must agree on before its first batch: the settings that
+ * decide the batches and how they are aligned, and the reference
+ * (dist_fingerprint.h). The rest was compared at the start. */
+int check_ranks(mpi_t *m, const mem_dist_run_t *r)
+{
+    dist_fingerprint_in_t in;
+    in.task_size = r->aux->task_size;
+    in.flag = r->aux->opt->flag;
+    in.n_threads = r->aux->opt->n_threads;
+    in.header_len = m->header_len;
+    in.header_hash = m->header_hash;
+    const bwaidx_fm_t *idx = r->aux->fmi->idx;
+    in.index_hash = dist_index_hash(idx->bns, idx->pac, r->aux->opt->alt_lift);
+    FMI_search *fmi = r->aux->fmi;
+    in.seed_index_sample = dist_seed_index_sample(
+        fmi->reference_seq_len, fmi->sentinel_index,
+        [](void *ctx, int64_t row) -> int64_t {
+            FMI_search *index = static_cast<FMI_search *>(ctx);
+            int64_t value = 0;
+            const int err = dist_seed_sa_resolve(index->reference_seq_len, row,
+                [](void *opaque, int64_t pos, int64_t *out, int64_t *offset) -> int64_t {
+                    return static_cast<FMI_search *>(opaque)->call_one_step(pos, *out, *offset);
+                }, index, &value);
+            if (err != 0) fatal("invalid seed index at sampled row %" PRId64 ": %s", row,
+                                err == ELOOP ? "cyclic LF walk" : "out-of-range LF row or suffix-array value");
+            return value;
+        }, fmi, fmi->count_data());
+    return compare_ranks(m, dist_fingerprint_make_run(in), r->aux->opt->n_threads) == 0 ? 0 : -1;
+}
+
+/* How long a peer waits for rank 0's temporary output, and then for its
+ * marker, to appear on its host (a network file system may show either
+ * late) before the output goes through rank 0 instead, and how often it looks. */
+const double TEMP_VISIBLE_WAIT_S = 10.0, TEMP_VISIBLE_POLL_S = 0.05;
+
+/* Give rank 0's temporary output the group of the output it replaces
+ * (publish_gid), before its mode is set: false, with an error, if that
+ * fails. EPERM (this user is not in that group) leaves the file the group it
+ * was created with, as a new output would have, unless the mode would then
+ * give that other group access the old output gave only its own. */
+bool publish_group(mpi_t *m)
+{
+    if (m->publish_gid == (gid_t)-1 || chown(m->tmp_path.c_str(), (uid_t)-1, m->publish_gid) == 0) return true;
+    if (errno != EPERM) {
+        fprintf(stderr, "[E::mpi] setting the group of %s failed: %s\n", m->tmp_path.c_str(), strerror(errno));
+        return false;
+    }
+    struct stat st;
+    if (stat(m->tmp_path.c_str(), &st) != 0) {
+        fprintf(stderr, "[E::mpi] cannot stat %s: %s\n", m->tmp_path.c_str(), strerror(errno));
+        return false;
+    }
+    if (mpi_publish_group_safe((unsigned)m->publish_gid, (unsigned)st.st_gid, (unsigned)m->publish_mode)) return true;
+    fprintf(stderr, "[E::mpi] %s belongs to group %u, which this user cannot give its replacement; its mode %04o "
+                    "would give group %u that access instead, so it is left as it was\n",
+            m->out_path.c_str(), (unsigned)m->publish_gid, (unsigned)m->publish_mode, (unsigned)st.st_gid);
+    return false;
+}
+
+/* Open only after agreement. Peers retain a regular descriptor without writing
+ * it. After every peer has opened, rank 0 writes and fsyncs a fresh marker,
+ * and each peer reads it through that descriptor, revalidating the file by a
+ * fresh open while it is not visible yet (mpi_output_cookie_await). A
+ * pathname or header alone does not identify a shared file. The marker stays
+ * until every check is done; then rank 0 removes it and writes the SAM
+ * header. A peer that cannot verify never writes. */
+int open_out(mpi_t *m)
+{
+    int32_t ok = 1;
+    if (m->rank == 0) {
+        if (m->out_kind == mpi_t::OUT_STDOUT) {
+            m->out_fd = STDOUT_FILENO;
+        } else if (m->out_kind == mpi_t::OUT_TEMP) {
+            /* Owner-only, whatever the umask: the peers, which run as this
+             * user, open it read-write; finish() gives it its final mode
+             * just before the rename. */
+            /* A termination signal from the create to the record of its
+             * name is held (on_term_signal), so the handler that then runs
+             * removes the file. The name is recorded only once O_EXCL has
+             * made the file this run's: a name that collides is not ours. */
+            g_tmp_creating.store(1);
+            m->out_fd = open(m->tmp_path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            const int open_errno = errno;
+            if (m->out_fd >= 0) memcpy(g_tmp_path, m->tmp_path.c_str(), m->tmp_path.size() + 1);
+            g_tmp_creating.store(0);
+            if (const int sig = g_term_pending.exchange(0)) raise(sig);
+            if (m->out_fd < 0) {
+                fprintf(stderr, "[E::mpi] cannot create %s: %s\n", m->tmp_path.c_str(), strerror(open_errno));
+                ok = 0;
+            } else {
+                if (fchmod(m->out_fd, 0600) != 0) {
+                    fprintf(stderr, "[E::mpi] cannot set the mode of %s: %s\n", m->tmp_path.c_str(), strerror(errno));
+                    ok = 0;
+                }
+            }
+        } else {
+            m->out_fd = open(m->out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (m->out_fd < 0) {
+                fprintf(stderr, MEM_OUT_OPEN_ERROR, m->out_path.c_str());
+                ok = 0;
+            }
+        }
+        m->own_out_fd = ok && m->out_kind != mpi_t::OUT_STDOUT;
+    }
+    MPI_Bcast(&ok, 1, MPI_INT32_T, 0, MPI_COMM);
+    if (!ok) { g_reported.store(1); return -1; }
+    if (m->out_kind == mpi_t::OUT_TEMP && m->n_ranks > 1) {
+        int32_t mine[3] = {1, 0, 0};  // verified, result (errno or MPI_ID_*), phase (open/type/marker)
+        if (m->rank != 0) {
+            int phase = 0;
+            const int rc = mpi_output_peer_open(m->tmp_path.c_str(), TEMP_VISIBLE_WAIT_S, TEMP_VISIBLE_POLL_S, &m->out_fd,
+                                                 &phase);
+            if (m->out_fd >= 0) m->own_out_fd = true;   // closed below on any failure
+            if (rc != 0) { mine[0] = 0; mine[1] = rc; mine[2] = phase; }
+        }
+        // All peer opens precede the marker; all checks precede its removal.
+        MPI_Barrier(MPI_COMM);
+        mpi_output_cookie_t cookie = {};
+        int32_t marker_err = 0;
+        if (m->rank == 0) {
+            marker_err = mpi_output_cookie_generate(&cookie);
+            if (marker_err == 0) marker_err = mpi_output_cookie_write(m->out_fd, cookie);
+            // Push the marker to a network file system's server before any peer looks.
+            if (marker_err == 0 && fsync(m->out_fd) != 0) marker_err = errno;
+        }
+        MPI_Bcast(&marker_err, 1, MPI_INT32_T, 0, MPI_COMM);
+        MPI_Bcast(cookie.bytes, sizeof(cookie.bytes), MPI_BYTE, 0, MPI_COMM);
+        if (mine[0] && marker_err == 0) {
+            const int rc = mpi_output_cookie_await(m->out_fd, m->tmp_path.c_str(), cookie, TEMP_VISIBLE_WAIT_S,
+                                                   TEMP_VISIBLE_POLL_S);
+            if (rc != 0) { mine[0] = 0; mine[1] = rc; mine[2] = MPI_ID_PHASE_MARKER; }
+        }
+        const size_t k = m->rank == 0 ? (size_t)m->n_ranks : 1;
+        std::vector<int32_t> all(3 * k);
+        MPI_Gather(mine, 3, MPI_INT32_T, all.data(), 3, MPI_INT32_T, 0, MPI_COMM);
+        int32_t all_see = marker_err == 0;
+        if (m->rank == 0) {
+            int blind = 0, first = -1;
+            for (int r = 0; r < m->n_ranks; ++r) {
+                if (all[3 * r] == 0 && blind++ == 0) first = r;
+            }
+            if (marker_err != 0) {
+                fprintf(stderr, "[W::mpi] cannot write the output identity marker to %s: %s; "
+                                "rank 0 writes the whole output\n", m->tmp_path.c_str(), strerror(marker_err));
+            } else if (blind > 0) {
+                all_see = 0;
+                fprintf(stderr, "[W::mpi] %d of %d ranks could not verify the shared output file %s "
+                                "(rank %d: %s); rank 0 writes the whole output\n",
+                        blind, m->n_ranks, m->tmp_path.c_str(), first,
+                        mpi_identity_reason(all[3 * first + 2], all[3 * first + 1]).c_str());
+            }
+        }
+        MPI_Bcast(&all_see, 1, MPI_INT32_T, 0, MPI_COMM);
+        if (!all_see) {
+            m->file_mode = false;
+            if (m->rank != 0) {
+                if (m->out_fd >= 0) close(m->out_fd);
+                m->out_fd = -1;
+                m->own_out_fd = false;
+            }
+        }
+    }
+    if (m->rank == 0) {
+        // Remove the marker. ftruncate leaves the offset alone; the marker's
+        // pwrite left it at 0 too, but the header and, in the fallback, every
+        // batch rank 0 writes in sequence must start at 0 whatever came before.
+        if (m->out_kind == mpi_t::OUT_TEMP &&
+            (ftruncate(m->out_fd, 0) != 0 || lseek(m->out_fd, 0, SEEK_SET) < 0)) {
+            fprintf(stderr, "[E::mpi] initializing %s failed: %s\n", out_name(m), strerror(errno));
+            ok = 0;
+        }
+        const int err = ok ? write_text(m->out_fd, m->header) : 0;
+        if (err != 0) {
+            fprintf(stderr, "[E::mpi] writing the SAM header to %s failed: %s\n", out_name(m), strerror(err));
+            ok = 0;
+        }
+        m->header.clear();
+    }
+    MPI_Bcast(&ok, 1, MPI_INT32_T, 0, MPI_COMM);
+    if (!ok) { g_reported.store(1); return -1; }
+    return 0;
+}
+
+/* Rank 0, at -v 3 and above: how this run writes its output. */
+void print_settings(const mpi_t *m)
+{
+    if (m->rank != 0 || bwa_verbose < 3) return;
+    std::string how;
+    if (m->out_kind == mpi_t::OUT_TEMP)
+        how = std::string(m->file_mode ? "every rank writes its batches to " : "rank 0 writes every batch to ") +
+              m->tmp_path + ", renamed to " + m->out_path + " at the end";
+    else
+        how = std::string("rank 0 writes every batch to ") + out_name(m);
+    fprintf(stderr, "[M::mpi] %d ranks; %s; window %d batches; output block %" PRIu64 " bytes; fsync %s\n",
+            m->n_ranks, how.c_str(), m->coord->window(), m->block, m->fsync_out ? "on" : "off");
+}
+
+int run(void *ctx, mem_dist_run_t *r)
+{
+    mpi_t *m = (mpi_t *)ctx;
+    m->run = r;
+    if (check_ranks(m, r) != 0) return -1;
+    if (m->rank == 0) open_inputs(m, r->fn1, r->fn2);
+    if (open_out(m) != 0) return -1;
+    if (m->rank == 0) {
+        m->coord = new cohort_coord(m->n_ranks, m->header_len, m->file_mode, m->window);
+        m->scan_limit = m->coord->window();
+        m->closed_seen.assign((size_t)m->n_ranks, 0);
+        m->closed.assign((size_t)m->n_ranks, m_closed_t());
+        m->startup.init((size_t)m->n_ranks);
+        print_settings(m);
+    }
+    m->writer = std::thread(writer_main, m);
+    if (m->rank == 0)
+        m->scanner = std::thread(scanner_main, m, std::string(r->fn1), std::string(r->fn2 != NULL ? r->fn2 : ""),
+                                 r->aux->task_size);
+    /* The pipeline gets a main thread's stack: macOS gives other threads
+     * 512 KiB. */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, (size_t)8 << 20);
+    const int prc = pthread_create(&m->pipe_thread, &attr, pipe_main, m);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) fatal("cannot start the pipeline thread: %s", strerror(prc));
+    main_loop(m);
+    {
+        std::lock_guard<std::mutex> lk(m->wmu);
+        m->wstop = true;
+    }
+    m->wcv.notify_one();
+    m->writer.join();
+    m->ran_ok = true;
+    return 0;
+}
+
+int close_output(mpi_t *m)
+{
+    int rc = 0;
+    if (m->own_out_fd && m->out_fd >= 0) {
+        const int err = m->fsync_out && m->ran_ok ? mpi_out_fsync(m->out_fd) : 0;
+        if (err != 0) {
+            /* fsync's error, or fstat's when the file's type could not be told. */
+            fprintf(stderr, "[E::mpi] flushing %s to storage failed: %s\n", out_name(m), strerror(err));
+            rc = 1;
+        }
+        if (close(m->out_fd) != 0) {
+            fprintf(stderr, "[E::mpi] closing %s failed: %s\n", out_name(m), strerror(errno));
+            rc = 1;
+        }
+    }
+    m->out_fd = -1;
+    m->own_out_fd = false;
+    return rc;
+}
+
+/* Rank 0, replacing an existing output: drop the access ACL the temporary
+ * file inherited from its directory's default ACL. Created owner-only, its
+ * ACL mask grants a named user nothing; the chmod to the old file's mode
+ * would set that mask from the group bits (Linux POSIX ACLs) and so give a
+ * named user access the old file may not have given. The new file has the old
+ * one's mode and none of its ACLs (as documented). A new output keeps what
+ * it inherits, as a single process's would. False, having said why, when the
+ * ACL is there and cannot be removed. Elsewhere the mode does not widen
+ * inherited ACL entries, so there is nothing to drop. */
+bool drop_inherited_acl(const mpi_t *m)
+{
+#ifdef __linux__
+    if (!m->publish_replaces) return true;
+    if (removexattr(m->tmp_path.c_str(), "system.posix_acl_access") == 0) return true;
+    if (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP) return true;   /* none, or no ACLs here */
+    fprintf(stderr, "[E::mpi] cannot remove the ACL %s inherited from its directory: %s; leaving %s as it was\n",
+            m->tmp_path.c_str(), strerror(errno), m->out_path.c_str());
+    return false;
+#else
+    (void)m;
+    return true;
+#endif
+}
+
+/* Rank 0: wait for every other rank's T_CLOSED. */
+void collect_closed(mpi_t *m)
+{
+    for (;;) {
+        bool all = true;
+        for (int k = 1; k < m->n_ranks; ++k) all = all && m->closed_seen[k];
+        if (all) return;
+        int flag = 0;
+        MPI_Status st;
+        MPI_Iprobe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM, &flag, &st);
+        if (!flag) {
+            usleep(1000);
+            continue;
+        }
+        if (st.MPI_TAG != T_CLOSED) fatal("an unexpected message (tag %d) from rank %d at the end", st.MPI_TAG, st.MPI_SOURCE);
+        on_message(m, st.MPI_SOURCE, st.MPI_TAG);
+    }
+}
+
+/* BWA_MEM3_MPI_FSYNC=1: make the rename durable. The output is complete and
+ * in place by now, so a failure is a warning, not a failed run. */
+void fsync_dir_of(const std::string &path)
+{
+    const std::string dir = mpi_dir_of(path);
+    const int fd = open(dir.c_str(), O_RDONLY);
+    if (fd < 0 || fsync(fd) != 0)
+        fprintf(stderr, "[W::mpi] could not flush directory %s after renaming the output into it: %s\n", dir.c_str(),
+                strerror(errno));
+    if (fd >= 0) close(fd);
+}
+
+int finish(void *ctx)
+{
+    mpi_t *m = (mpi_t *)ctx;
+    int rc = 0;
+    if (m->engine != NULL) {
+        const int err = m->engine->close_stream();
+        if (err != 0) {
+            fprintf(stderr, "[E::mpi] closing the SAM text sink failed: %s\n", strerror(err));
+            rc = 1;
+        }
+        delete m->engine;
+        m->engine = NULL;
+    }
+    if (!m->ran_ok) {
+        /* Something failed before or in run on this rank: end now (main_mem
+         * returns 1 and mpi_mem_end ends the job). */
+        close_output(m);
+        if (m->rank == 0) cleanup_tmp_output();
+        return 1;
+    }
+    rc |= close_output(m);
+    if (m->rank != 0) {
+        m_closed_t c;
+        memset(&c, 0, sizeof(c));
+        c.status = rc;
+        c.batches = m->batches;
+        c.direct = m->direct;
+        c.via_root = m->via_root;
+        c.max_fragment = m->max_fragment;
+        MPI_Send(&c, sizeof(c), MPI_BYTE, 0, T_CLOSED, MPI_COMM);
+        return rc;
+    }
+    collect_closed(m);
+    m->closed[0].status = rc;
+    m->closed[0].batches = m->batches;
+    m->closed[0].direct = m->direct;
+    m->closed[0].via_root = m->via_root;
+    m->closed[0].max_fragment = m->max_fragment;
+    for (int k = 1; k < m->n_ranks; ++k) {
+        if (m->closed[k].status != 0) {
+            fprintf(stderr, "[E::mpi] rank %d could not close its part of the output\n", k);
+            rc = 1;
+        }
+    }
+    if (m->out_kind == mpi_t::OUT_TEMP && rc == 0) {
+        /* The size through a fresh open: on NFS, opening revalidates the
+         * attributes, where stat() by name may answer from a cache that has
+         * not seen the other hosts' writes. */
+        struct stat st;
+        /* Write-only, without O_TRUNC: the size needs no read permission. */
+        const int sfd = open(m->tmp_path.c_str(), O_WRONLY | O_CLOEXEC);
+        const bool sized = sfd >= 0 && fstat(sfd, &st) == 0;
+        if (sfd >= 0) close(sfd);
+        if (!sized || (uint64_t)st.st_size != m->coord->total_len()) {
+            fprintf(stderr, "[E::mpi] %s is not the %" PRIu64 " bytes written to it\n", m->tmp_path.c_str(),
+                    m->coord->total_len());
+            rc = 1;
+        } else if (!publish_group(m)) {
+            rc = 1;
+        } else if (!drop_inherited_acl(m)) {
+            rc = 1;
+        } else if (chmod(m->tmp_path.c_str(), m->publish_mode) != 0) {
+            fprintf(stderr, "[E::mpi] setting the mode of %s failed: %s\n", m->tmp_path.c_str(), strerror(errno));
+            rc = 1;
+        } else if (rename(m->tmp_path.c_str(), m->out_path.c_str()) != 0) {
+            fprintf(stderr, "[E::mpi] renaming %s to %s failed: %s\n", m->tmp_path.c_str(), m->out_path.c_str(),
+                    strerror(errno));
+            rc = 1;
+        } else {
+            g_tmp_path[0] = '\0';
+            if (m->fsync_out) fsync_dir_of(m->out_path);
+        }
+    }
+    if (rc != 0) cleanup_tmp_output();
+    if (bwa_verbose >= 3) {
+        /* The scan's own time, without the waits for ranks to take its
+         * batches: one thread per run reads and tokenizes every input, which
+         * bounds how fast the ranks together can align. */
+        fprintf(stderr, "[M::mpi] rank 0 scanned %" PRIu64 " reads in %" PRId64 " batches in %.2f s of reading (%.0f reads/s)\n",
+                m->scan_reads, m->scan_batches, m->scan_secs,
+                m->scan_secs > 0 ? (double)m->scan_reads / m->scan_secs : 0.0);
+        for (int k = 0; k < m->n_ranks; ++k) {
+            fprintf(stderr, "[M::mpi] rank %d of %d aligned %" PRId64 " batches; wrote %" PRIu64
+                            " bytes itself and %" PRIu64 " through rank 0\n",
+                    k, m->n_ranks, m->closed[k].batches, m->closed[k].direct, m->closed[k].via_root);
+            if (bwa_verbose >= 4)   // the largest piece sent to rank 0, for the regression
+                fprintf(stderr, "[M::mpi] rank %d largest fragment %" PRIu64 " bytes\n", k, m->closed[k].max_fragment);
+        }
+    }
+    return rc;
+}
+
+/* At the start, before the index is loaded: the settings that need no index
+ * (dist_fingerprint_make_start), so a rank started wrongly is refused at
+ * once. -1 on every rank when one differs. */
+int check_start(mpi_t *m)
+{
+    dist_fingerprint_in_t in;
+    in.version = PACKAGE_VERSION;
+    in.argc = m->argc;
+    in.argv = m->argv;
+    in.environment = mpi_bwa_environment(environ);
+    return compare_ranks(m, dist_fingerprint_make_start(in), 0) == 0 ? 0 : -1;
+}
+
+}  // namespace
+
+int mpi_mem_begin(int *argc, char ***argv)
+{
+    int provided = 0;
+    g_umask = umask(0);
+    umask(g_umask);
+    if (MPI_Init_thread(argc, argv, MPI_THREAD_FUNNELED, &provided) != MPI_SUCCESS) {
+        fprintf(stderr, "[E::mpi] MPI_Init_thread failed\n");
+        return 1;
+    }
+    mpi_t *m = new mpi_t;
+    MPI_Comm_rank(MPI_COMM, &m->rank);
+    MPI_Comm_size(MPI_COMM, &m->n_ranks);
+    std::string size_var, size_val;
+    if (m->n_ranks == 1 && mpi_launcher_size_above_one(environ, &size_var, &size_val)) {
+        /* Every process of such a launch is a rank 0 of 1 and would write the
+         * whole output by itself: stop each before it opens anything. */
+        fprintf(stderr,
+                "ERROR: the launcher started %s processes (%s=%s), but the MPI library sees this one alone: the "
+                "launcher does not match the MPI library bwa-mem3.mpi was built with (`bwa-mem3.mpi version` names "
+                "it); launch it with that library's mpirun or mpiexec\n",
+                size_val.c_str(), size_var.c_str(), size_val.c_str());
+        delete m;
+        MPI_Finalize();
+        return 1;
+    }
+    g_rank = m->rank;
+    g_main_thread = pthread_self();
+    g_initialized.store(1);
+    atexit(on_exit_before_finalize);
+    if (provided < MPI_THREAD_FUNNELED) {
+        if (m->rank == 0) fprintf(stderr, "[E::mpi] this MPI library does not support MPI_THREAD_FUNNELED\n");
+        abort_job(1);
+    }
+    m->argc = *argc;
+    m->argv = (char **)calloc((size_t)*argc + 1, sizeof(char *));
+    if (m->argv == NULL) fatal("out of memory");
+    for (int i = 0; i < *argc; ++i) {
+        m->argv[i] = strdup((*argv)[i]);
+        if (m->argv[i] == NULL) fatal("out of memory");
+    }
+    if (m->rank != 0) capture_stderr(m->rank);
+    install_signal_handlers();
+    if (m->n_ranks > 1 && check_start(m) != 0) {
+        /* Every rank knows, and rank 0 said why: end without MPI_Abort. */
+        MPI_Finalize();
+        g_finalized.store(1);
+        return 1;
+    }
+    g_ops.ctx = m;
+    g_ops.n_ranks = m->n_ranks;
+    g_ops.rank = m->rank;
+    g_ops.open_output = open_output;
+    g_ops.header_done = header_done;
+    g_ops.run = run;
+    g_ops.finish = finish;
+    g_mem_dist = &g_ops;
+    return 0;
+}
+
+int mpi_mem_end(int rc)
+{
+    /* A mode main_mem refused on every rank (rank 0 said why). */
+    if (g_mem_dist_refused) g_reported.store(1);
+    if (rc != 0 && g_reported.load() == 0) {
+        /* This rank's own failure: print it, and end every rank. */
+        if (g_rank != 0) dump_captured(true);
+        else cleanup_tmp_output();
+        abort_job(rc);
+    }
+    /* A success, or a failure every rank agreed on (a refusal, or an output
+     * rank 0 could not open), which rank 0 has reported: every rank gets
+     * here, so the job ends normally, with status rc. */
+    if (g_rank != 0) dump_captured(false);
+    MPI_Finalize();
+    g_finalized.store(1);
+    return rc;
+}
+
+void mpi_mem_print_library_version(FILE *fp)
+{
+    char buf[MPI_MAX_LIBRARY_VERSION_STRING];
+    int len = 0;
+    MPI_Get_library_version(buf, &len);
+    if (len < 0) len = 0;
+    if (len >= (int)sizeof(buf)) len = (int)sizeof(buf) - 1;
+    buf[len] = '\0';
+    char *nl = strchr(buf, '\n');
+    if (nl != NULL) *nl = '\0';
+    fprintf(fp, "MPI: %s\n", buf);
+}

@@ -3487,6 +3487,7 @@ static const ktp_item_hooks_t *testing_item_hooks(const ktp_aux_t *aux)
  * None of this runs in an ordinary run: g_mem_dist is NULL, and main_mem only
  * tests it. */
 const mem_dist_ops_t *g_mem_dist = NULL;
+int g_mem_dist_refused = 0;
 
 const char *mem_dist_unsupported(const mem_opt_t *opt, int legacy_reader, int profile)
 {
@@ -3541,6 +3542,7 @@ static int mem_dist_select(const mem_opt_t *opt, int legacy_reader, int profile,
             /* The options are the same on every rank, so every rank refuses;
              * the root says why, once. */
             if (dist->rank == 0) fprintf(stderr, "ERROR: %s; run it as a single process\n", why);
+            g_mem_dist_refused = 1;
             return -1;
         }
         if (bwa_verbose >= 4)
@@ -6255,7 +6257,7 @@ reads_opened:
         } else if (is_o) {
             aux.fp = fopen(out_path, "w");
             if (aux.fp == NULL) {
-                fprintf(stderr, "Error: can't open %s output file\n", out_path);
+                fprintf(stderr, MEM_OUT_OPEN_ERROR, out_path);
                 mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
                 free(opt);
                 delete aux.fmi;
