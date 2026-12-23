@@ -1521,7 +1521,10 @@ known up front and auto uses it from the first chunk on, whether or not that chu
 read in slices. Without `-I`, auto uses a built-in default (1000 bp) until the first
 successful FR insert-size estimate: a chunk with too few unique FR pairs publishes no
 bound, so the default can outlast the first chunk, and a later failed estimate keeps
-the previous bound.
+the previous bound. Under [`-p`](#-p--smart-pairing) the estimate is not carried from
+one batch to the next, so without `-I` auto uses the 1000 bp default for every batch,
+and `--fast -p` output can differ from the same pairs given as two files from the
+second batch on.
 
 **When to use it: `--meth`.** Bisulfite's collapsed 3-letter alphabet flattens chain
 weights, so under `--max-extend-chains` the cap often drops a read's true low-weight

@@ -60,18 +60,132 @@ struct bam_writer_s;
 #include "fast_reader.h"
 #include "bwa_thp.h"
 
+/* mem's input streams, from mem_layout_t to mem_stream_close: internal, not
+ * part of the libbwa API. Declared here for ktp_aux_t and the unit tests
+ * (test/unit/test_mem_stream.cpp). */
+
+/* How one input's reads pair up: one file of single-end reads, two files of
+ * mates (R1 and R2), or one file of interleaved mates (-p). */
+typedef enum { MEM_LAYOUT_SE = 0, MEM_LAYOUT_PE2, MEM_LAYOUT_INTERLEAVED } mem_layout_t;
+
+/* Whether the read step writes each slice of a sliced batch as a whole item of
+ * its own: for single-end input, where nothing about a read depends on which
+ * reads share its batch. A paired batch's slices stay one batch until the item
+ * that completes it. `opt` is an input stream's options (mem_stream_t.opt). */
+static inline int mem_slices_are_items(const mem_opt_t *opt)
+{
+	return !(opt->flag & MEM_F_PE);
+}
+
+/* One input of a run (an input stream; not to be confused with the output
+ * streaming of stream_output below): its files, readers, options and every
+ * piece of state that carries from one batch to the next. Positional input is
+ * a run of one stream. Each pipeline item points at the stream it was read
+ * from (ktp_data_t.stream), and the read and process steps take the options,
+ * the read-id counter and the cohort state from there, never from the run, so
+ * state cannot leak from one input into the next. What is deliberately per run
+ * (cohort_index, the dedup and read-memo controllers, pes0, task_size, the
+ * writers, the index) stays on ktp_aux_t.
+ *
+ * Step 0 owns the readers and the step-0 cohort state, step 1 the accumulator,
+ * n_processed and opt.est_insert_high; kt_pipeline serialises each step, so
+ * none of it needs a lock. Step 0 also reads opt: the pairing flags and
+ * meth_mode, fixed for the run, and alt_lift, which main_mem sets after the
+ * index load and the first-slice prefetch therefore does not read (preread_t);
+ * never est_insert_high. */
 typedef struct {
-	kseq_t *ks, *ks2;
+	/* Identity, fixed by mem_stream_init. */
+	const char  *fn1, *fn2;   /* the files; fn2 NULL unless layout is MEM_LAYOUT_PE2 */
+	mem_layout_t layout;
+	int          pe_ignored;  /* -p was given a second file, which is not read */
+	/* The run's options with this input's pairing flags (MEM_F_PE, MEM_F_SMARTPE
+	 * from layout). The process step aligns with it, so the insert-size bound
+	 * the pairing step estimates (est_insert_high) carries from one batch of
+	 * this input to the next, and never to another input. Under -p
+	 * (MEM_LAYOUT_INTERLEAVED) it does not carry at all: that process step
+	 * pairs each batch on a copy of these options, which it discards. */
+	mem_opt_t    opt;
+	/* Readers (mem_stream_open). --legacy-reader reads through fp/fp2 and
+	 * ks/ks2; the default fast reader through fr1/fr2 and frks/frks2 (kseq_t*
+	 * over fast_reader; opaque in this header). */
+	void          *ko, *ko2;
+	gzFile         fp, fp2;
+	kseq_t        *ks, *ks2;
 	/* --legacy-reader under -p: bseq_read_orig's state for ks (see its `held`). */
-	int legacy_held;
-	/* Fast-path reader (default). When legacy_reader is set, the gzFile/kseq
-	 * path (ks, ks2, fp) is used; otherwise the fast_reader path below. */
-	int legacy_reader;
+	int            legacy_held;
 	fast_reader_t *fr1, *fr2;
-	void *frks, *frks2;   /* kseq_t* over fast_reader; opaque in this header */
-	mem_opt_t *opt;
-	mem_pestat_t *pes0;
+	void          *frks, *frks2;
+	/* Reads of this input the process step has taken so far, which is the
+	 * index of its next read: the base of the read ids that feed the
+	 * tie-break hashes. With one input, the run's read count. */
 	int64_t n_processed;
+	/* --- pestat cohort slicing (see ktp_aux_t for the run-wide settings) ---
+	 * Step 0: the cohort being read. */
+	int64_t cohort_bases;       /* bases of the current cohort read so far */
+	int     cohort_slice;       /* slice number within the current cohort */
+	/* The previous slice's REQUESTED size, in bases, for the ramp to grow
+	 * from (ktp_aux_t.cohort_ramp_ratio). */
+	int64_t ramp_prev_target;
+	/* The in-flight cohort's string arena, carried across its slices. Every slice
+	 * carves name/seq/qual from this one arena; the accumulator shares those
+	 * bytes by pointer, so they must live until the whole cohort is written. The
+	 * completing slice hands it to the write stage (which destroys it) and this
+	 * goes back to NULL so the next cohort creates a fresh one. See read_arena.h
+	 * for why the cohort, not the read call, is the arena's unit. */
+	read_arena_t *cohort_arena;
+	/* Step 1: the accumulator for a multi-slice cohort. */
+	bseq1_t *cohort_seqs;       /* contiguous reads for the cohort being built */
+	int      cohort_n;          /* reads accumulated so far */
+	int      cohort_cap;        /* capacity of cohort_seqs, in reads */
+	int64_t  cohort_first_id;   /* global id of the cohort's first read */
+	/* The process step's unpacked bases for the cohort in flight (read_pack.h):
+	 * every packed read of a slice is unpacked here at the top of step 1, and
+	 * the arena is destroyed once the cohort's last slice has been aligned,
+	 * paired and its records built. NULL between cohorts. */
+	read_arena_t *seq_unpack_arena;
+} mem_stream_t;
+
+/* mem_stream_open's result: MEM_IN_OPEN1 also covers a gzdopen failure on the
+ * first file (--legacy-reader), which gets the same message; MEM_IN_GZ2 is that
+ * failure on the second file, whose message differs from MEM_IN_OPEN2's. */
+enum { MEM_IN_OK = 0, MEM_IN_OPEN1, MEM_IN_READER1, MEM_IN_OPEN2, MEM_IN_READER2, MEM_IN_GZ2 };
+
+/* Set *s up as an input of fn1 (and fn2, NULL for one file) under the run's
+ * options `base`, opening nothing: the layout is interleaved under -p
+ * (MEM_F_SMARTPE, and a second file is then ignored: pe_ignored), two-file
+ * paired with a second file, and single-end otherwise, and s->opt is *base
+ * with the pairing flags that layout implies. `base` is not changed, so every
+ * stream made from it gets the same layout for the same files. */
+void mem_stream_init(mem_stream_t *s, const mem_opt_t *base, const char *fn1, const char *fn2);
+
+/* Open s's files and readers (the second file only for MEM_LAYOUT_PE2) and
+ * return MEM_IN_OK or the MEM_IN_* step that failed, with the fast reader's
+ * reason in *fr_err (MEM_IN_READER1/2) when fr_err is not NULL. On a failure
+ * everything opened here is closed again. Reads and writes no options; it
+ * prints nothing, so it may run on the first-slice prefetch thread. */
+int mem_stream_open(mem_stream_t *s, int legacy_reader, const char **fr_err);
+
+/* Close the readers mem_stream_open opened: a no-op on a stream it did not
+ * open, or that this already closed. *rc1 and *rc2 (when not NULL) receive
+ * kclose's status for each file (a `<cmd` producer's exit status; 0 for a file
+ * that was not open). */
+void mem_stream_close(mem_stream_t *s, int *rc1, int *rc2);
+
+typedef struct {
+	/* Fast-path reader (default). When legacy_reader is set, the gzFile/kseq
+	 * path (mem_stream_t's ks, ks2, fp) is used; otherwise the fast reader. */
+	int legacy_reader;
+	/* The run's options. Const: whatever an input needs of its own (pairing
+	 * flags, the insert-size bound) lives on its stream (mem_stream_t.opt).
+	 * mem_stream_init copies them into each stream, so an option main_mem
+	 * sets after that must also be added to main_mem's one loop that copies
+	 * them into every stream. */
+	const mem_opt_t *base_opt;
+	/* The run's inputs, read in order; positional input is one stream. */
+	mem_stream_t *streams;
+	int           n_streams;
+	int           cur_read;   /* the stream step 0 reads from */
+	mem_pestat_t *pes0;
 	int copy_comment;
 	int64_t my_ntasks;
 	int64_t ntasks;
@@ -83,42 +197,25 @@ typedef struct {
 	 * first read of a run does not stall the compute pipeline, but the cohort
 	 * boundary itself is never moved -- that is what keeps output identical.
 	 *
-	 * Owned by the read step (step 0) and the process step (step 1), both of
-	 * which kt_pipeline serialises, so none of this needs a lock. */
+	 * These are the run's settings; the state of the cohort being read and
+	 * accumulated is the input's (mem_stream_t). Owned by the read step (step
+	 * 0), which kt_pipeline serialises, so none of this needs a lock. */
 	int64_t cohort_slices;      /* slices for the FIRST cohort; 0 = off (one slice) */
 	int     cohort_slice_all;   /* stress knob: slice EVERY cohort (identity testing) */
-	int64_t cohort_bases;       /* bases of the current cohort read so far */
-	int64_t cohort_index;       /* how many cohorts have been started */
-	int     cohort_slice;       /* slice number within the current cohort */
-	/* The in-flight cohort's string arena, carried across its slices. Every slice
-	 * carves name/seq/qual from this one arena; the accumulator shares those
-	 * bytes by pointer, so they must live until the whole cohort is written. The
-	 * completing slice hands it to the write stage (which destroys it) and this
-	 * goes back to NULL so the next cohort creates a fresh one. See read_arena.h
-	 * for why the cohort, not the read call, is the arena's unit. */
-	read_arena_t *cohort_arena;
-	/* How fast the ramp grows per slice, and the previous slice's requested size
-	 * to grow from. The ratio is what decides whether step 1 ever waits: while
-	 * step 1 computes slice k the reader must deliver slice k+1, so the ramp is
-	 * only free while ratio <= (read seconds per base) / (compute seconds per
-	 * base). Both are step-0-only state, which kt_pipeline serialises. */
+	/* How many cohorts have been started, over the whole run: only the run's
+	 * first cohort ramps. Per run on purpose: a later input starts with the
+	 * pipeline already full, so ramping it again would buy no overlap. */
+	int64_t cohort_index;
+	/* How fast the ramp grows per slice (from mem_stream_t.ramp_prev_target).
+	 * The ratio is what decides whether step 1 ever waits: while step 1
+	 * computes slice k the reader must deliver slice k+1, so the ramp is only
+	 * free while ratio <= (read seconds per base) / (compute seconds per base). */
 	double  cohort_ramp_ratio;  /* growth per slice; see --cohort-ramp-ratio */
 	int64_t cohort_ramp_first;  /* first slice, in bases; 0 = fraction of task_size */
-	int64_t ramp_prev_target;   /* previous slice's REQUESTED size, in bases */
-	/* Accumulator for a multi-slice cohort, owned by step 1. */
-	bseq1_t *cohort_seqs;       /* contiguous reads for the cohort being built */
-	int      cohort_n;          /* reads accumulated so far */
-	int      cohort_cap;        /* capacity of cohort_seqs, in reads */
-	int64_t  cohort_first_id;   /* global id of the cohort's first read */
 	/* Reads held two bits a base between ingest and the process step
 	 * (read_pack.h; BWA3_READS_2BIT=1, off by default). Set once before the
 	 * pipeline starts; the fast reader only (--legacy-reader never packs). */
 	int      pack_reads;
-	/* The process step's unpacked bases for the cohort in flight: every packed
-	 * read of a slice is unpacked here at the top of step 1, and the arena is
-	 * destroyed once the cohort's last slice has been aligned, paired and its
-	 * records built. Owned by step 1; NULL between cohorts. */
-	read_arena_t *seq_unpack_arena;
 	FILE *fp;
 	uint8_t *ref_string;
 	int      ref_string_is_shm;   /* 1 if ref_string aliases shm pages; do not _mm_free. */
@@ -171,6 +268,7 @@ typedef struct {
 
 typedef struct {
 	ktp_aux_t *aux;
+	mem_stream_t *stream;   /* the input this item was read from (step 0) */
 	int n_seqs;
 	bseq1_t *seqs;
 	/* PIPE-F6: per-chunk bump arena backing every read's name/seq/qual fields.
