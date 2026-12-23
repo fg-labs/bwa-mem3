@@ -829,6 +829,14 @@ jobs:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
         run: BWA_MEM3=./bwa-mem3 EXPECTED_FLOOR="$MATRIX_ARCH_FLAG" bash test/regression/version_banner.sh
 
+      - name: Default binary links no split-run code
+        # The objects of a run split over several processes (src/mem_dist.h)
+        # are in libbwa.a for the unit tests, and main_mem reaches them only
+        # through a pointer a default build never sets. nm confirms that this
+        # row's bwa-mem3 links none of them, after checking that libbwa.a
+        # defines the symbols it looks for.
+        run: BWA_MEM3=./bwa-mem3 bash test/regression/dist_objects_unlinked.sh
+
       - name: Argument range validation (-E / -I reject non-positive, -O negative)
         # -E 0 (cal_max_gap divide-by-zero, arch-divergent UB), -I mean,0
         # (mem_pair divide-by-zero, NaN pairing collapse) and a negative -O
@@ -3089,7 +3097,10 @@ jobs:
         # BWAMEM3_TESTING_WRITE_DELAY_MS hook to hold every write step back and
         # checks that output streaming still writes the batches in order.
         # And item_hooks.sh, which drives the per-item pipeline hooks through
-        # the BWAMEM3_TESTING_READ_ID_BASE and BWAMEM3_TESTING_ITEM_LOG hooks.
+        # the BWAMEM3_TESTING_READ_ID_BASE and BWAMEM3_TESTING_ITEM_LOG hooks,
+        # and dist_subset_identity.sh, which runs one process as each rank of
+        # a split run (BWAMEM3_TESTING_DIST) and compares the merged output
+        # with the ordinary run's.
         #
         # USE_MIMALLOC=1 is spelled out rather than left to the Makefile
         # default: TESTING_BUILD is meant to vary one thing against the canonical
