@@ -121,7 +121,9 @@ typedef enum { MEM_LAYOUT_SE = 0, MEM_LAYOUT_PE2, MEM_LAYOUT_INTERLEAVED } mem_l
 /* Whether the read step writes each slice of a sliced batch as a whole item of
  * its own: for single-end input, where nothing about a read depends on which
  * reads share its batch. A paired batch's slices stay one batch until the item
- * that completes it. `opt` is an input stream's options (mem_stream_t.opt). */
+ * that completes it. The read step and a layer that counts a batch's items
+ * (cohort_engine) both decide by this one rule. `opt` is an input stream's
+ * options (mem_stream_t.opt). */
 static inline int mem_slices_are_items(const mem_opt_t *opt)
 {
 	return !(opt->flag & MEM_F_PE);
@@ -165,7 +167,7 @@ typedef struct {
 	int            legacy_held;
 	fast_reader_t *fr1, *fr2;
 	void          *frks, *frks2;
-	int            inputs_checked;   /* mem_check_inputs has run */
+	int            inputs_checked;   /* mem_check_inputs has run, or a split run's driver looks instead */
 	/* Reads of this input the process step has taken so far, which is the
 	 * index of its next read: the base of the read ids that feed the
 	 * tie-break hashes, except where n_templates is. With one input, the
@@ -225,6 +227,13 @@ int mem_stream_open(mem_stream_t *s, int legacy_reader, const char **fr_err);
  * kclose's status for each file (a `<cmd` producer's exit status; 0 for a file
  * that was not open). */
 void mem_stream_close(mem_stream_t *s, int *rc1, int *rc2);
+
+/* Whether the input `fn`, whose text starts with the n bytes at `buf` (the
+ * parser's first buffer: fr_fastq_peek; n < 0 after a decode error, *at_end as
+ * it gives it), is SAM, BAM or CRAM, which mem refuses: 1 with why in msg
+ * (msg_len bytes; MEM_INPUT_REFUSED_MSG is enough), or 0. */
+#define MEM_INPUT_REFUSED_MSG (PATH_MAX + 512)
+int mem_input_refused(const char *fn, const unsigned char *buf, int64_t n, int at_end, char *msg, size_t msg_len);
 
 typedef struct {
 	/* Fast-path reader (default). When legacy_reader is set, the gzFile/kseq

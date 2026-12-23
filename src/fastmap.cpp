@@ -52,6 +52,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #  include <cstdint>
 #endif
 #include "fastmap.h"
+#include "mem_dist.h"
 #include "read_memo.h"
 #include "FMI_search.h"
 #include "bam_writer.h"
@@ -1458,12 +1459,25 @@ void mem_meth_project_read(bseq1_t *s, int is_r2, read_arena_t *orig_arena)
     }
 }
 
+int mem_input_refused(const char *fn, const unsigned char *buf, int64_t n, int at_end, char *msg, size_t msg_len)
+{
+    const char *fmt = n < 0 ? NULL : aln_input_format(buf, (size_t)n, at_end);
+    if (fmt == NULL) return 0;
+    snprintf(msg, msg_len,
+             "input `%s' is %s, not FASTQ or FASTA. Convert it with samtools: "
+             "`samtools fastq in.%s | bwa-mem3 mem [your options] -p ref.fa -' for paired reads "
+             "(run `samtools collate' first if mates are not adjacent), without -p for single-end reads",
+             fn, fmt, aln_input_ext(fmt));
+    return 1;
+}
+
 /* Refuse a SAM, BAM or CRAM input, which the FASTQ parsers would read as
  * junk records (aln_input.h has the rule). Runs once per stream, in its first
  * read step: the bytes looked at are the parser's own first buffer, which it
  * then parses, so nothing is read twice or lost on a pipe. It is not done when
  * the input is opened, which must not wait on a pipe for more than the codec
- * sniff (fast_reader_dopen). The error is raised, or held, as the reader's own. */
+ * sniff (fast_reader_dopen). The error is raised, or held, as the reader's own.
+ * A split run's ranks start inside the input: its driver looks instead. */
 static void mem_check_inputs(const mem_stream_t *st, int legacy_reader)
 {
     const char *const fn[2] = { st->fn1, st->fn2 };
@@ -1475,14 +1489,8 @@ static void mem_check_inputs(const mem_stream_t *st, int legacy_reader)
         const int64_t n = legacy_reader ? kseq_peek(ks[k], &buf, &at_end)
                                         : fast_kseq_peek(ks[k], &buf, &at_end);
         if (n < 0) return;   /* a decode error: the read that follows reports it */
-        const char *fmt = aln_input_format(buf, (size_t)n, at_end);
-        if (fmt == NULL) continue;
-        char msg[PATH_MAX + 512];
-        snprintf(msg, sizeof msg,
-                 "input `%s' is %s, not FASTQ or FASTA. Convert it with samtools: "
-                 "`samtools fastq in.%s | bwa-mem3 mem [your options] -p ref.fa -' for paired reads "
-                 "(run `samtools collate' first if mates are not adjacent), without -p for single-end reads",
-                 fn[k], fmt, aln_input_ext(fmt));
+        char msg[MEM_INPUT_REFUSED_MSG];
+        if (!mem_input_refused(fn[k], buf, n, at_end, msg, sizeof msg)) continue;
         bseq_diag_fatal(__func__, msg);
         return;
     }
@@ -4044,6 +4052,107 @@ static bool fastq_list_load(const char *fn, bool smart_pair, const char *hdr, fa
     return true;
 }
 
+/* ---- A run split over several processes (src/mem_dist.h) ------------------
+ * None of this runs in an ordinary run: g_mem_dist is NULL, and main_mem only
+ * tests it. */
+const mem_dist_ops_t *g_mem_dist = NULL;
+
+const char *mem_dist_unsupported(const mem_opt_t *opt, int legacy_reader, int profile, int fastq_list)
+{
+#ifdef DISABLE_OUTPUT
+    (void)opt; (void)legacy_reader; (void)profile; (void)fastq_list;
+    return "a build without output (DISABLE_OUTPUT) cannot split a run over several processes";
+#else
+    if (opt->meth_mode) return "--meth cannot be split over several processes";
+    if (opt->bam_mode) return "--bam cannot be split over several processes";
+    if (legacy_reader) return "--legacy-reader cannot be split over several processes";
+    if (profile) return "--profile cannot be split over several processes";
+    /* Each row is an input of its own (batches, read numbering, read group);
+     * the border search reads one. */
+    if (fastq_list) return "--fastq-list cannot be split over several processes";
+    /* The chain cap takes any negative window from the insert-size estimate,
+     * but only -1 (auto) is published early under -I and warned about below,
+     * so another negative value could give the ranks other windows. */
+    if (opt->mate_concordant_window < -1)
+        return "--extend-mate-concordant with a negative window other than -1 (auto) cannot be split over several processes";
+    return NULL;
+#endif
+}
+
+int mem_dist_carries_insert_estimate(const mem_opt_t *opt, int two_files, int fixed_insert)
+{
+    return two_files && !fixed_insert && opt->mate_concordant_window == -1 && opt->max_extend_chains > 0;
+}
+
+/* The driver for this run, in *out: g_mem_dist (or, in a testing build, the
+ * single-process driver BWAMEM3_TESTING_DIST selects), or NULL for the
+ * ordinary path. A mode the split cannot run is refused on more than one rank
+ * (-1; rank 0 says why on stderr) and runs the ordinary path on one. Every
+ * refusal is made here, before the index load and before any driver callback,
+ * so a refused run leaves nothing for the driver to clean up. out_path is the
+ * -o path, or NULL for standard output; fn1 and fn2 (NULL for one input) are
+ * the read inputs (both NULL with --fastq-list). */
+static int mem_dist_select(const mem_opt_t *opt, int legacy_reader, int profile, int fastq_list,
+                           int fixed_insert, const char *out_path, const char *fn1, const char *fn2,
+                           const mem_dist_ops_t **out)
+{
+    const mem_dist_ops_t *dist = g_mem_dist;
+    *out = NULL;
+#ifdef BWAMEM3_TESTING
+    const bool local = dist == NULL;
+    if (local && mem_dist_local_from_env(out_path, fn1, fn2, &dist) != 0) return -1;
+#else
+    (void)out_path;
+    (void)fn1;
+    (void)fn2;
+#endif
+    if (dist == NULL) return 0;
+    const char *why = mem_dist_unsupported(opt, legacy_reader, profile, fastq_list);
+    if (why != NULL) {
+        if (dist->n_ranks > 1) {
+            /* The options are the same on every rank, so every rank refuses;
+             * the root says why, once. */
+            if (dist->rank == 0) fprintf(stderr, "ERROR: %s; run it as a single process\n", why);
+            return -1;
+        }
+        if (bwa_verbose >= 4)
+            fprintf(stderr, "[M::main_mem] %s; one process, so running unsplit\n", why);
+        return 0;
+    }
+#ifdef BWAMEM3_TESTING
+    /* Only once the driver will run: a mode that falls back to the ordinary
+     * path on one rank may write to standard output. */
+    if (local && out_path == NULL) {
+        fprintf(stderr, "ERROR: BWAMEM3_TESTING_DIST needs -o <path>\n");
+        return -1;
+    }
+    /* Its other settings too: a mode run unsplit never reads them. */
+    if (local && mem_dist_local_settings_from_env() != 0) return -1;
+    /* The test hooks below main_mem's index load would otherwise exit after
+     * open_output, without finish. A malformed delay exits here. */
+    testing_parse_write_delay_ms();
+    const char *id_base = getenv("BWAMEM3_TESTING_READ_ID_BASE"), *item_log = getenv("BWAMEM3_TESTING_ITEM_LOG");
+    if ((id_base != NULL && *id_base != '\0') || (item_log != NULL && *item_log != '\0')) {
+        fprintf(stderr, "ERROR: BWAMEM3_TESTING_READ_ID_BASE and BWAMEM3_TESTING_ITEM_LOG cannot be "
+                        "combined with a split run (BWAMEM3_TESTING_DIST)\n");
+        return -1;
+    }
+#endif
+    if (dist->n_ranks > 1 && dist->rank == 0 && mem_dist_carries_insert_estimate(opt, fn2 != NULL, fixed_insert))
+        fprintf(stderr, "[W::main_mem] this run's mate-concordant chain cap (--fast, or "
+                        "--extend-mate-concordant without a value) uses an insert-size estimate carried "
+                        "from one batch to the next, and each process carries it across its own batches "
+                        "only, so the output may differ from a single process's; give -I or "
+                        "--insert-size-file to make it the same.\n");
+    *out = dist;
+    return 0;
+}
+
+static int mem_dist_run_pipeline(ktp_aux_t *aux, int pipe_workers)
+{
+    return process(aux, pipe_workers);
+}
+
 int main_mem(int argc, char *argv[])
 {
     const double wall_main0 = realtime();   /* for the -v 4 wall line at the end */
@@ -6055,6 +6164,24 @@ int main_mem(int argc, char *argv[])
         if (!chunk_cap_set) chunk_cap = 256000000;
     }
 
+    /* A run split over several processes (src/mem_dist.h); NULL, the ordinary
+     * path, unless a driver set g_mem_dist. */
+    const mem_dist_ops_t *dist = NULL;
+    int want_profile = 0;   /* --profile exists in STAGE_PROF builds only */
+#ifdef STAGE_PROF
+    want_profile = profile_path != NULL && profile_path[0] != '\0';
+#endif
+    /* A second positional file is the 2nd input, unless -p (which pairs one
+     * interleaved input) is in use: then it is ignored, with a warning. */
+    const int read_fn2 = optind + 2 < argc && !(opt->flag & MEM_F_PE);
+    if (mem_dist_select(opt, aux.legacy_reader, want_profile, fastq_list_path != NULL,
+                        aux.pes0 != NULL, is_o ? out_path : NULL, argv[optind + 1],
+                        read_fn2 ? argv[optind + 2] : NULL, &dist) != 0) {
+        free(opt);
+        if (out_opened) fclose(aux.fp);
+        return 1;
+    }
+
     /* Report confirmed missing paths and directories before the index load,
      * which can take minutes on a large reference. Other stat() errors do not
      * establish that open/read will fail (e.g. EOVERFLOW for an unrepresentable
@@ -6078,9 +6205,10 @@ int main_mem(int argc, char *argv[])
      * fail after the load with the reader's error ("read failed", or
      * "[gzread] Is a directory" under --legacy-reader) and now gets "fail to
      * open file" ("failed to open file" as R2) before it.
-     * The files of a --fastq-list were checked by fastq_list_load. */
-    if (fastq_list_path == NULL) {
-        int n_in = (optind + 2 < argc && !(opt->flag & MEM_F_PE)) ? 2 : 1;
+     * The files of a --fastq-list were checked by fastq_list_load. In a split
+     * run the root checks. */
+    if (fastq_list_path == NULL && (dist == NULL || dist->rank == 0)) {
+        int n_in = read_fn2 ? 2 : 1;
         for (int k = 1; k <= n_in; ++k) {
             const char *fn = argv[optind + k];
             if (mem_input_precheck(fn) != 0) {
@@ -6415,11 +6543,13 @@ int main_mem(int argc, char *argv[])
      *    allocated while the index loads could take pages meant for it.
      *  - when an input is a `<cmd` producer or a URL (preread_eligible): their
      *    open starts a process or prints, so it stays after the load.
+     *  - in a split run (dist): its driver supplies the reads and main_mem
+     *    opens no input.
      * The invariant: a failed index load calls exit(), which runs static
      * destructors while the thread may still be parsing (or blocked on a
      * quiet input), so the thread must not touch anything exit() tears down. */
     {
-        int want_preread = !aux.legacy_reader && !want_huge_pages && preread_eligible(&in);
+        int want_preread = dist == NULL && !aux.legacy_reader && !want_huge_pages && preread_eligible(&in);
 #ifdef STAGE_PROF
         if (profile_path && profile_path[0]) want_preread = 0;
 #endif
@@ -6661,8 +6791,11 @@ int main_mem(int argc, char *argv[])
     /* READS file operations: open the inputs here, after the index and the
      * --meth original reference have loaded, as main_mem always has, or take
      * them from the prefetch thread, which opened them during the load
-     * (mem_open_inputs), and report a failure. */
-    if (g_preread.started) preread_wait_open();
+     * (mem_open_inputs), and report a failure. A split run opens none (and
+     * started no prefetch): its driver gives the pipeline its reads, and
+     * in.err stays MEM_IN_OK. */
+    if (dist != NULL) { /* nothing to open */ }
+    else if (g_preread.started) preread_wait_open();
     else mem_open_inputs(&in);
     if (in.err != MEM_IN_OK) {
         preread_join();   /* the thread returns once the open fails */
@@ -6672,7 +6805,7 @@ int main_mem(int argc, char *argv[])
         delete aux.fmi;
         return 1;
     }
-    if (stream0.pe_ignored)
+    if (stream0.pe_ignored && (dist == NULL || dist->rank == 0))   /* every rank ignores it; the root says so */
         fprintf(stderr, "[W::%s] when '-p' is in use, the second query file is ignored.\n",
                 __func__);
 
@@ -6836,7 +6969,18 @@ int main_mem(int argc, char *argv[])
         aux.bam_writer = bam_writer;
     } else {
         aux.bam_writer = NULL;
-        if (is_o) {   /* unset for -o -, which is stdout as under --bam and --meth */
+        if (dist != NULL) {
+            /* Every rank writes the header to the driver's stream; the root's
+             * is the one written out (header_done). */
+            aux.fp = dist->open_output(dist->ctx, is_o ? out_path : NULL);
+            if (aux.fp == NULL) {
+                (void)dist->finish(dist->ctx);
+                free(opt);
+                delete aux.fmi;
+                return 1;
+            }
+            if (is_o) g_sam_out_name = out_path;
+        } else if (is_o) {   /* unset for -o -, which is stdout as under --bam and --meth */
             aux.fp = fopen(out_path, "w");
             if (aux.fp == NULL) {
                 fprintf(stderr, "Error: can't open %s output file\n", out_path);
@@ -6848,13 +6992,21 @@ int main_mem(int argc, char *argv[])
             out_opened = true;
             g_sam_out_name = out_path;
         }
-        mem_set_sam_out_buffer(aux.fp);
+        /* A split run's stream is the driver's, which sets its own buffer. */
+        if (dist == NULL) mem_set_sam_out_buffer(aux.fp);
         bwa_print_sam_hdr2(aux.fmi->idx->bns, idx_hdr_lines, hdr_line, aux.fp,
                            opt->compat, g_sam_out_name);
         /* An error on a pipeline thread ends the SAM text on a whole record
          * (err_fatal_quick); cleared once the pipeline has ended, before the
-         * close. */
-        err_fatal_quick_output(aux.fp);
+         * close. Not for a split run: its stream holds the text of batches,
+         * which the driver writes only once they are whole. */
+        if (dist == NULL) err_fatal_quick_output(aux.fp);
+        if (dist != NULL && dist->header_done(dist->ctx) != 0) {
+            (void)dist->finish(dist->ctx);
+            free(opt);
+            delete aux.fmi;
+            return 1;
+        }
     }
 #endif
 
@@ -6912,10 +7064,17 @@ int main_mem(int argc, char *argv[])
 
 #ifdef BWAMEM3_TESTING
     testing_parse_write_delay_ms();
-    aux.item_hooks = testing_item_hooks(&aux);
+    aux.item_hooks = testing_item_hooks(&aux);   /* NULL in a split run (mem_dist_select) */
 #endif
-    /* Relay process function */
-    process(&aux, pipe_workers);
+    /* Relay process function; a split run's driver runs it on its own
+     * batches. */
+    int dist_failed = 0;
+    if (dist != NULL) {
+        mem_dist_run_t dist_run = {&aux, stream0.fn1, stream0.fn2, pipe_workers, mem_dist_run_pipeline};
+        dist_failed = dist->run(dist->ctx, &dist_run) != 0;
+    } else {
+        process(&aux, pipe_workers);
+    }
     err_fatal_quick_output(NULL);
 
     tprof[TPROF_PROCESS][0] += __rdtsc() - tim;
@@ -6949,7 +7108,8 @@ int main_mem(int argc, char *argv[])
     // kclose reaps a `<cmd` input producer and returns its non-zero exit status;
     // capture it so a failed producer can't masquerade as a successful run.
     int ko_close_rc = 0, ko2_close_rc = 0;
-    /* A --fastq-list run closed all but its last input as it went (mem_next_stream). */
+    /* Nothing is open in a split run, whose driver closed its readers.
+     * A --fastq-list run closed all but its last input as it went (mem_next_stream). */
     const mem_stream_t &last = streams.back();
     mem_stream_close(&streams.back(), &ko_close_rc, &ko2_close_rc);
     for (const mem_stream_t &s : streams) {
@@ -6964,7 +7124,7 @@ int main_mem(int argc, char *argv[])
 
     /* BGZF flush + EOF marker errors surface only on close. Propagate to the
      * exit code so a truncated BAM doesn't masquerade as a successful run. */
-    int exit_code = 0;
+    int exit_code = dist_failed;
     // Name the failing input and its status (kclose returns the producer's exit
     // code) so a two-input run tells the user which `<cmd` producer died.
     if (ko_close_rc != 0) {
@@ -7000,9 +7160,16 @@ int main_mem(int argc, char *argv[])
             exit_code = 1;
         }
     } else if (fflush(aux.fp) != 0) {
-        fprintf(stderr, "ERROR: failed to write the output (stdout): %s\n", strerror(errno));
+        /* A split run's stream is the driver's, whatever the destination. */
+        if (dist != NULL)
+            fprintf(stderr, "ERROR: failed to write the output '%s': %s\n", is_o ? out_path : "-",
+                    strerror(errno));
+        else
+            fprintf(stderr, "ERROR: failed to write the output (stdout): %s\n", strerror(errno));
         exit_code = 1;
     }
+    if (dist != NULL && dist->finish(dist->ctx) != 0)
+        exit_code = 1;
 
     if (bam_writer != NULL) {
         /* The last buffered blocks and the EOF marker leave here, so a failure
