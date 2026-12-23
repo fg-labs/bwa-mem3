@@ -94,7 +94,8 @@ retained rather than chasing the last of the spurious tail.
 prefetch, resolve loop and chaining all see the pruned set), always keeping each
 read's longest SMEM so a read is never left seedless. Modes:
 
-- `spec30` (**default under `--meth`**, recommended): a per-read two-regime rule.
+- `spec30` (**default under `--meth`**, recommended; with a `.alt`, see
+  [below](#with-alt-contigs-the-prunes-alt-realign)): a per-read two-regime rule.
   Let `M` be the read's longest SMEM length. If `M < 30` the read is in the
   3-letter random-match regime (nothing trustworthy) → keep all seeds; otherwise
   keep seeds with `len ≥ 25`, or unique (`SA-count == 1`) and `len ≥ 22`.
@@ -122,6 +123,59 @@ a change that is byte-identical for every batch with ≥ 2 SMEMs — i.e. all
 realistic non-`--meth` input; see [equivalence](equivalence.md)). Env
 `BWAMEM3_METH_SEED_PRUNE` / `BWAMEM3_METH_PRUNE_{T,L,U,KB}` override the flag and
 thresholds for A/B testing.
+
+### With ALT contigs: the prune's ALT realign
+
+*Introduced in [#1023](https://github.com/fg-labs/bwa-mem3/pull/1023). Reported in
+[#908](https://github.com/fg-labs/bwa-mem3/issues/908) (item 31) and first addressed in
+[#962](https://github.com/fg-labs/bwa-mem3/pull/962) by @BenjaminDEMAILLE.*
+
+The figures above were measured on an index without a `.alt`. The prune keeps a read's longest
+seed, and for a read from an ALT copy that is its exact match there, while the seeds it shares
+with the primary assembly can all be short and repetitive: `spec30` and `baseline` drop them, and
+the primary-assembly hit is never found. With an ALT copy at about 2% divergence that `.alt` lists
+without a lift, both ends of such a pair landed on the ALT at MAPQ 60 with `XS:i:0`, and
+`--alt-project primary` wrote them unmapped.
+
+On an index with a `.alt` the prune therefore stays on, and a read whose pruned alignment is left
+with a **live ALT hit** is aligned again without the prune, together with its mate, and that
+result is the one written. An ALT hit is live when no primary-assembly hit of equal or higher
+score overlaps it on the read (by at least `mask_level`, half, of the shorter of the two: the
+overlap rule primary marking uses). The test is made on the read's own hits after extension and
+deduplication, before `--alt-project` lifts or drops anything and before mate rescue, and it
+reads the ALT marks as the index lists them, so it also applies under `-j`.
+
+Invariant: **no template is written from an alignment that had a live ALT hit unless it was
+aligned without the prune.** A template's seeding, chaining and extension are therefore either
+the pruned ones or exactly `--meth-seed-prune=off`'s, so with the insert size pinned by `-I`
+every template's records equal those of one of those two runs. (Without `-I` the insert size is
+estimated per batch from all its pairs, and the estimate can differ slightly between the runs;
+where an automatic `--extend-mate-concordant` window caps chains, as under `--fast`, it also sets
+the next batch's window.)
+Without a `.alt` nothing is realigned and the output is the prune's, byte-identical to earlier
+builds. `BWAMEM3_METH_PRUNE_ALT_REALIGN=off` (or `0`) turns the realign off for A/B; any value
+other than `off`, `0`, `on` or `1` warns and leaves it on. `BWAMEM3_METH_SEED_PRUNE_STATS=1`
+reports the reads that had a live ALT hit (`alt_fired_reads`) and the reads realigned, those and
+their mates (`alt_realigned_reads`), and the extension rounds whose realigned reads took more than
+one kernel call (`alt_split_rounds`); its SMEM counts cover the pruned pass only. Other diagnostics
+gathered inside seeding and extension, such as the per-read `BWAMEM3_ALT_PROJECT_TRACE` rows and
+the `BWAMEM3_DEDUP_STATS` counters, see a realigned read twice: the discarded pruned pass, then
+the realign. The trace's projection rows tell the two apart (`pass=initial` or `pass=realign` on
+the `begin` row), and the realign's projections have their own 64-read trace budget.
+
+Measured (an EM-seq library, 5.18 M read pairs of up to 75 bases, on hs38DH with its 786 ALT and HLA
+contigs listed in `.alt`; Apple M3 Ultra, arm64 NEON tier, Apple clang 21, `-t 16`, three
+interleaved runs of each): 14,535 of the 10.37 M reads (0.14%) had a live ALT hit and 24,914
+(0.24%) were realigned. Wall 25.8 s with the realign, 25.6 s without it and 33.2 s with
+`--meth-seed-prune=off`; user CPU 393.0 s, 390.7 s and 511.3 s (medians; spread within each arm at
+most 0.3 s wall and 2.5 s user CPU). With `-I 200,70`, of the 12,027 pairs with a record on an ALT
+contig, 11 differ from `--meth-seed-prune=off` in flag, contig, position, MAPQ or CIGAR (1,849
+without the realign); 4 differ in where a primary record is placed, all at MAPQ 0 (1,131 without);
+and none has a primary record on an ALT contig that `off` places on the primary assembly (97
+without). The 11 are outside the invariant: their pruned alignment had no live ALT hit, because it
+found no ALT hit at all (5 lack an ALT record `off` writes), or the ALT hit was shadowed or came
+from mate rescue. The same data on the same index without the `.alt` gives output byte-identical
+to a build without the realign (records and header, `@PG` aside).
 
 ## Vendored mimalloc allocator (PR #19)
 

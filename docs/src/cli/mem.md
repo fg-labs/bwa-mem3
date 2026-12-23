@@ -1031,7 +1031,11 @@ SAM record order. Group kinds are 0 (unlifted), 1 (can replace), and 2 (cannot
 replace); `keep` and `output_index` describe projection-stage survivors only.
 
 Tracing does not change alignment decisions. Projection, paired input, and paired
-result each admit 64 selected read invocations per process. Each invocation allows
+result each admit 64 selected read invocations per process. Under `--meth` with a
+seed prune on an index with a `.alt`, a read realigned without the prune is
+projected twice: each projection's `begin` row carries `pass=initial` or
+`pass=realign`, and the realign's projections, whose result replaces the initial
+one, have their own 64 invocations (`phase=3` in their limit marker). Each invocation allows
 4096 ordinary rows plus one truncation marker; projection comparison detail has
 a separate 512-row cap. Limits are marked in the log. Read IDs distinguish mates
 within a batch, not across batches, and worker rows can interleave. Join by QNAME

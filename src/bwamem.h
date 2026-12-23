@@ -299,6 +299,15 @@ typedef struct mem_opt_t {
                             // feature, no upstream reference to preserve); --meth-seed-prune
                             // =off|baseline (or env BWAMEM3_METH_SEED_PRUNE) overrides.
                             // ~30% faster --meth at ~0 truth accuracy cost; NOT byte-identical.
+                            // With a .alt, see meth_prune_alt below.
+    /* The seed prune's ALT realign (worker_meth_alt_realign in bwamem.cpp): one
+     * byte per contig of the --meth original reference, nonzero for a contig the
+     * index's .alt lists, or NULL when it lists none (the default, and every
+     * non---meth run). A snapshot rather than bntseq's is_alt because -j clears
+     * that, and the prune loses the primary-assembly hit of a read from an ALT
+     * copy whether or not ALT contigs are treated as such afterwards. Owned by
+     * the caller (main_mem); mem_opt_t only points at it. */
+    const uint8_t *meth_prune_alt;
     int    meth_chem;       // methylation chemistry (--meth=emseq|taps|5base): meth_chem_t.
                             // Selects the XM:Z call polarity and the defaults that
                             // follow from conversion density (--meth-scoring, the
@@ -590,6 +599,22 @@ static inline void mem_alnreg_add_comp(mem_alnreg_t *p, const mem_alnreg_t *q)
 static inline int mem_alnreg_score_lt(const mem_alnreg_t *a, const mem_alnreg_t *b)
 {
     return a->score > b->score || (a->score == b->score && (a->rb < b->rb || (a->rb == b->rb && a->qb < b->qb)));
+}
+
+/* Whether two regions overlap significantly on the query: their query intervals
+ * share at least mask_level of the shorter one. Shared by primary marking
+ * (mem_mark_primary_se_core), the ALT drop's OA sub (mem_alt_drop_unlifted) and
+ * the seed prune's ALT realign trigger (mem_meth_alt_live), so the trigger keeps
+ * the rule primary marking uses. (cal_sub in bwamem_pair.cpp and the chain
+ * filters still spell the same test out on their own operands.) */
+static inline bool mem_alnreg_qoverlap(const mem_alnreg_t *a, const mem_alnreg_t *b, float mask_level)
+{
+    const int b_max = a->qb > b->qb ? a->qb : b->qb;
+    const int e_min = a->qe < b->qe ? a->qe : b->qe;
+    if (e_min <= b_max) return false;
+    const int la = a->qe - a->qb, lb = b->qe - b->qb;
+    const int min_l = la < lb ? la : lb;
+    return e_min - b_max >= min_l * mask_level;
 }
 
 typedef struct { size_t n, m; mem_alnreg_t *a; int capped_w; } mem_alnreg_v;
@@ -1313,7 +1338,11 @@ int mem_kernel1_core(FMI_search *fmi, const mem_opt_t *opt,
                      /* D3 (--meth, PR-3): ORIGINAL bns/pac remap target +
                       * filtering ref. NULL outside --meth → legacy behavior. */
                      const bntseq_t *meth_orig_bns = NULL,
-                     const uint8_t  *meth_orig_pac = NULL);
+                     const uint8_t  *meth_orig_pac = NULL,
+                     /* Nonzero: seed these reads without the --meth seed prune,
+                      * whatever the option and BWAMEM3_METH_SEED_PRUNE say
+                      * (the prune's ALT realign). */
+                     int meth_no_prune = 0);
 
 int mem_kernel2_core(FMI_search *fmi, const mem_opt_t *opt,
                      bseq1_t *seq_, mem_alnreg_v *regs, int nseq,
@@ -1329,7 +1358,23 @@ int mem_kernel2_core(FMI_search *fmi, const mem_opt_t *opt,
                       * every other mode. */
                      mem_alnreg_t *alt_oa = NULL,
                      /* Projection/blind: source snapshots, parallel to regs. */
-                     mem_alnreg_v *alt_src = NULL);
+                     mem_alnreg_v *alt_src = NULL,
+                     /* The seed prune's ALT realign: meth_alt_live[0, nseq),
+                      * parallel to regs, receives 1 for a read left with a live
+                      * ALT region (mem_meth_alt_live) and 0 otherwise. NULL: not
+                      * computed. Needs opt->meth_prune_alt. */
+                     uint8_t *meth_alt_live = NULL,
+                     /* Nonzero: these reads are the seed prune's ALT realign,
+                      * which only tags and budgets their --alt-project trace
+                      * rows apart (MEM_ALT_TRACE_REALIGN). */
+                     int meth_realign = 0);
+
+/* Whether a read's final regions (sorted, deduplicated, before any --alt-project
+ * lift) hold a live ALT region: one on a contig is_alt_contig marks (indexed by
+ * rid) that no region on an unmarked contig shadows. A region shadows another
+ * when its score is equal or higher and their query intervals overlap by at
+ * least mask_level of the shorter one, the overlap rule primary marking uses. */
+int mem_meth_alt_live(const mem_opt_t *opt, const uint8_t *is_alt_contig, const mem_alnreg_v *regs);
 
 void* _mm_realloc(void *ptr, int64_t csize, int64_t nsize, int16_t dsize);
 
