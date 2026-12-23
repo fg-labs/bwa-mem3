@@ -110,7 +110,7 @@ For arm64 builds:
 | `ksw_*` (SW extension free functions) | per-tier | per-tier | per-tier | per-tier | per-tier | per-tier (NEON) |
 | `sam_encode` (SAM seq/qual encoder) | per-tier | per-tier | per-tier | per-tier | per-tier | per-tier (NEON) |
 | FM-index lookup (`FMI_search`) | scalar popcount | scalar popcount | scalar popcount | scalar popcount | scalar popcount | `__builtin_popcountl` |
-| libsais BWT construction | scalar | scalar | scalar | OpenMP parallel | OpenMP parallel | OpenMP parallel |
+| BWT construction in `index` (libsais, or the batched suffix sort above ~1.07 Gbp) | OpenMP parallel | OpenMP parallel | OpenMP parallel | OpenMP parallel | OpenMP parallel | OpenMP parallel |
 
 > **Note — FM-index is memory-bound**
 >

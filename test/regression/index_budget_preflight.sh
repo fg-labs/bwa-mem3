@@ -92,7 +92,7 @@ before_listing="$(cd "$tmp/idx" && ls -A)"
 rc=0
 "$bin" index --max-memory 1M -p "$prefix" --force "$tmp/b.fa" > /dev/null 2> "$tmp/reject.err" || rc=$?
 [[ $rc -eq 3 ]] || fail "$tmp/reject.err" "over-budget rebuild exited $rc, expected 3"
-grep -q 'ERROR: libsais needs ~.* to index a .* reference; --max-memory is 1.0 MiB' "$tmp/reject.err" \
+grep -q 'ERROR: index needs ~.* to index a .* reference; --max-memory is 1.0 MiB' "$tmp/reject.err" \
     || fail "$tmp/reject.err" "over-budget rebuild did not print the budget shortfall"
 # --max-memory was given, so the remedy is raising it, not a bigger host.
 grep -q 'Raise --max-memory to at least' "$tmp/reject.err" \

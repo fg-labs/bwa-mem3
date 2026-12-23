@@ -183,6 +183,39 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# libbwa.a follows its list of members, without recompiling them.
+# ---------------------------------------------------------------------------
+# An archive in a scratch directory, of two objects that are there already and so
+# are older than it: only the list tells make that it is out of date.
+ARCHIVE_DIR="$(mktemp -d)"
+trap 'restore_header; rm -rf "$MTIME_REF" "$ARCHIVE_DIR"' EXIT
+archive_of() {
+    run_make "BWA_LIB=$ARCHIVE_DIR/lib.a" "OBJS_STAMP=$ARCHIVE_DIR/objs" KERNEL_TIER_OBJS= "OBJS=$1" \
+        "$ARCHIVE_DIR/lib.a" > "$ARCHIVE_DIR/log" 2>&1 || {
+        cat "$ARCHIVE_DIR/log"
+        echo "FAIL: could not archive $1"
+        fail=1
+        return
+    }
+    local members
+    members="$(ar t "$ARCHIVE_DIR/lib.a" | grep '\.o$' | sort | tr '\n' ' ')"
+    if [[ "$members" != "$2" ]]; then
+        echo "FAIL: libbwa.a made of '$1' has '$members' — it does not follow its list of members"
+        fail=1
+    fi
+    sleep 1 # make may compare whole seconds
+}
+archive_of "$PROBE_OBJ src/utils.o" "seed_order.o utils.o "
+probe_mtime="$(mtime_sec "$PROBE_OBJ")"
+archive_of "$PROBE_OBJ" "seed_order.o "
+archive_of "$PROBE_OBJ src/utils.o" "seed_order.o utils.o "
+if [[ "$(mtime_sec "$PROBE_OBJ")" != "$probe_mtime" ]]; then
+    echo "FAIL: a change of libbwa.a's list of members recompiled $PROBE_OBJ"
+    fail=1
+fi
+rm -r "$ARCHIVE_DIR"
+
+# ---------------------------------------------------------------------------
 # Check 3: vendored archives — each is rebuilt when its submodule moves.
 # ---------------------------------------------------------------------------
 # A submodule bump changes no file an archive rule names, so each vendored
