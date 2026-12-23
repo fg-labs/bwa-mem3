@@ -76,6 +76,7 @@ run_or_skip() {
         shm_compact_occ_test | shm_compact_occ_hugepage_test | shm_hugepage_warn_test) expected="PASS: $name" ;;
         libsais_chr22_diff_test) expected='OK: libsais_chr22_diff (all 5 artifacts match baseline)' ;;
         libsais_hg38_slice_diff_test) expected='OK: libsais_hg38_slice_diff (10 Mbp slice all 5 artifacts match baseline)' ;;
+        meth_rg_header_test) expected='PASS: meth_rg_header_test' ;;
         meth_sidecar_enrich_test) expected='PASS: --meth carries original-reference @SQ identity tags (SN+LN matched) and @CO provenance' ;;
         *) fail "$name: unknown completion protocol" ;;
     esac
@@ -202,9 +203,11 @@ ok "meth_index_output"
 # A `-R` read group must be emitted as an @RG header line in --meth mode,
 # not just stamped as RG:Z on records (the default path always was). Guards
 # the malformed-BAM regression where --meth records referenced an undeclared
-# read group ID.
-"$HERE/meth_rg_header_test.sh" "$BWAMEM3" "$FIXTURES" || fail "meth_rg_header_test failed"
-ok "meth_rg_header_test"
+# read group ID. Also checks that every record writer (SAM, --bam, --meth),
+# and SAM under --compat=bwa-mem2, stamps RG:Z on every record of single-end,
+# two-file paired and -p input, and none without -R. Without samtools the
+# BAM-container cases are reported as SKIP.
+run_or_skip meth_rg_header_test "$HERE/meth_rg_header_test.sh" "$BWAMEM3" "$FIXTURES"
 
 # --- meth_sidecar_enrich_test ---------------------------------------------
 # --meth must enrich its consolidated @SQ with the original reference's
@@ -596,6 +599,12 @@ for LEN_FQ in long_read_300bp long_read_1kbp long_read_3kbp; do
     # Every record should be a successful alignment (not flag 4 = unmapped).
     UNMAPPED="$(echo "$OUT" | awk '$2 == 4 || $2 == 2052' | wc -l | tr -d ' ')"
     [[ "$UNMAPPED" == "0" ]] || fail "bwa-mem3 mem ${LEN_FQ}.fq: $UNMAPPED unmapped record(s)"
+    # Exactly one primary record (neither 0x100 nor 0x800) per input read, by
+    # name: a total alone would pass one read reported twice and another lost.
+    WANT="$(awk 'NR % 4 == 1 { sub(/^@/, "", $1); print $1 }' "$FIXTURES/${LEN_FQ}.fq" | sort)"
+    PRIMARY="$(echo "$OUT" | awk '{ f = int($2) } int(f / 256) % 2 == 0 && int(f / 2048) % 2 == 0 { print $1 }' | sort)"
+    [[ "$PRIMARY" == "$WANT" ]] \
+        || fail "bwa-mem3 mem ${LEN_FQ}.fq: primary records are not one per input read; got: ${PRIMARY//$'\n'/ }"
     ok "bwa-mem3 mem ${LEN_FQ}.fq (all records mapped)"
 done
 

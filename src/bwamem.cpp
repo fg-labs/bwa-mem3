@@ -771,6 +771,15 @@ static void smem_aux_destroy(smem_aux_t *a)
     free(a);
 }
 
+char *mem_opt_set_rg(mem_opt_t *opt, const char *line)
+{
+    const char *why = NULL;
+    char *rg_line = bwa_rg_parse(line, opt->rg_id, &why);
+    /* "bwa_set_rg" is the name -R's messages have always carried. */
+    if (rg_line == NULL && bwa_verbose >= 1) fprintf(stderr, "[E::bwa_set_rg] %s\n", why);
+    return rg_line;
+}
+
 mem_opt_t *mem_opt_init()
 {
     mem_opt_t *o;
@@ -7171,7 +7180,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
                       ? bns_name_len(bns, p->alt_source_rid_plus1 - 1) + 6 : 0;
         size_t oa_len = p->OA ? strlen(p->OA) + 6 : 0;
         size_t xa_len   = p->XA ? strlen(p->XA) : 0;
-        size_t rg_len   = bwa_rg_id[0] ? strlen(bwa_rg_id) : 0;
+        size_t rg_len   = opt->rg_id[0] ? strlen(opt->rg_id) : 0;
         size_t mate_cigar_len = (m && m->n_cigar) ? (size_t)m->n_cigar * 16 : 0;
         /* SA:Z worst case (only emitted when n>1 and there are other primary
          * hits, but priced unconditionally so the local ks_resize at the
@@ -7270,7 +7279,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
     if (m && opt->compat->emit_mq) { kputsn_u("\tMQ:i:", 6, str); kputw_u(m->mapq, str); }
     if (p->score >= 0) { kputsn_u("\tAS:i:", 6, str); kputw_u(p->score, str); }
     if (p->sub >= 0) { kputsn_u("\tXS:i:", 6, str); kputw_u(p->sub, str); }
-    if (bwa_rg_id[0]) { kputsn_u("\tRG:Z:", 6, str); kputs_u(bwa_rg_id, str); }
+    if (opt->rg_id[0]) { kputsn_u("\tRG:Z:", 6, str); kputs_u(opt->rg_id, str); }
     if (!(p->flag & 0x100)) { // not multi-hit
         for (i = 0; i < n; ++i)
             if (i != which && !(list[i].flag&0x100)) break;

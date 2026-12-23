@@ -3819,7 +3819,7 @@ int main_mem(int argc, char *argv[])
         }
         else if (c == 'R')
         {
-            if ((rg_line = bwa_set_rg(optarg)) == 0) {
+            if ((rg_line = mem_opt_set_rg(opt, optarg)) == 0) {
                 free(opt);
                 if (out_opened)
                     fclose(aux.fp);

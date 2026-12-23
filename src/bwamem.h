@@ -378,6 +378,12 @@ typedef struct mem_opt_t {
      * own alignment on the two records where bwa and bwa-mem2 disagree (see
      * compat_target.h). */
     const compat_target_t *compat;
+    /* The read-group ID every record carries as RG:Z, NUL-terminated; empty
+     * (the mem_opt_init() default) writes no RG:Z. Set from an -R line by
+     * mem_opt_set_rg. Held by value, so each copy of the options (the
+     * per-batch copy under -p included) carries its own read group; the
+     * record writers read only this. */
+    char rg_id[BWA_RG_ID_SIZE];
 } mem_opt_t;
 
 /* Whether the conversion-blind MAPQ cap applies. meth_opts_finalize leaves CONVERSION_BLIND set
@@ -966,6 +972,11 @@ static inline int mem_opt_records_are_bam(const mem_opt_t *opt) {
 typedef kvec_t(int) int_v;
 
 mem_opt_t *mem_opt_init(void);
+/* Set opt->rg_id from an -R read-group line (bwa_rg_parse) and return the
+ * line after one bwa_escape pass, for the header (malloc'd; the caller frees
+ * it). A bad line returns NULL, leaves opt->rg_id empty and reports why on
+ * stderr at -v 1 and above, with the messages -R has always printed. */
+char *mem_opt_set_rg(mem_opt_t *opt, const char *line);
 void mem_fill_scmat(int a, int b, int8_t mat[25]);
 /* True iff the two-wave contained-seed deferral (BWA3_EXT_STAGED=0) is
  * byte-identical to the reference extension path under opt's scoring: the
