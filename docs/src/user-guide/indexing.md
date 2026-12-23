@@ -120,7 +120,7 @@ ref.fa.meth.pac
 The `.meth` seed FM-index is roughly twice the size of the normal FM-index (its
 contigs are doubled), so a `--meth` build is larger than a plain build but well
 under 3× (by default no `.0123` is written; `--emit-unpacked-ref` adds it for the
-original index only). For hg38, budget roughly 34 GB for the dual-index output and separately allow at least 7 GB in the scratch directory for the doubled converted FASTA, plus additional space for the index builder's temporary files. If output and scratch share a filesystem, add these budgets together. The converted FASTA is removed by default; `--keep-meth-fasta` also requires room for a retained copy beside the output.
+original index only). For hg38, budget roughly 34 GB for the dual-index output and separately allow at least 7 GB in the scratch directory for the doubled converted FASTA. If output and scratch share a filesystem, add these budgets together. The converted FASTA is removed by default; `--keep-meth-fasta` also requires room for a retained copy beside the output.
 
 > **Tip — Pass the original-reference output prefix to mem, not the seed index**
 >
@@ -162,22 +162,27 @@ to the process less a reserve of `min(max(2 GiB, 5%), 50%)` — a batch build is
 allowed to use the host it was given. The reserve never exceeds half of total, so
 a host below 4 GiB still gets a usable budget (a 1 GiB host budgets 512 MiB).
 
-Peak memory is roughly **12 bytes per base of doubled text**, i.e. ~72 GiB for
-hg38. Below ~1.07 Gbp the suffix array still fits 32-bit entries and the cost
-drops to ~8 bytes per base. `--max-memory` is a precondition checked before the
+Peak memory is estimated at **4 bytes per base of doubled text**, i.e. ~24 GiB
+for hg38. Below ~1.07 Gbp the build uses a full suffix array instead and the
+cost is ~8 bytes per base. For a larger genome a denser `-u` raises the figure, as
+the samples are held in memory: to ~11 bytes per base at `-u 0`, ~66 GiB for hg38.
+`--max-memory` is a precondition checked before the
 build starts, not a spill target: a reference that does not fit the budget is
 rejected up front (exit code 3) rather than built more slowly. The packed
 reference is staged beside the output and moved into place only after the check
 passes, so a rejected build leaves an index already at the prefix intact
 ([#818](https://github.com/fg-labs/bwa-mem3/pull/818)). Budget hg38 on a host
-with ~76 GiB of RAM or more. The rejection message names the `--max-memory`
+with ~26 GiB of RAM or more. The rejection message names the `--max-memory`
 value that would clear the estimate and, when the budget was automatic, the
 host size that would work without an override; with an explicit `--max-memory`
-it suggests only raising that value.
+it suggests raising that value. In either case, if a denser `-u` raised the
+estimate, it also gives the requirement at the default `-u 3`.
 
 `--meth` needs about **twice** that, because it builds a second index over a
-per-strand-converted reference whose text is twice as long: ~144 GiB estimated
-for hg38, so budget a host with ~152 GiB of RAM or more. Both builds run in one
+per-strand-converted reference whose text is twice as long: ~48 GiB estimated
+for hg38, so budget a host with ~51 GiB of RAM or more. Between ~0.54 and
+~1.07 Gbp it needs no more than a plain build: only the seed's text is long enough
+for the batched sort, which costs half as much per base. Both builds run in one
 process and the first does not fully release its memory before the second
 starts, so the per-base figures above already account for that overlap.
 
@@ -187,7 +192,7 @@ starts, so the per-base figures above already account for that overlap.
 > exceeds `--max-memory`; it never spills to disk to fit a smaller budget. The
 > check runs before any index file is written, for plain and `--meth` builds
 > alike, so a rejected rebuild leaves an existing index at the prefix intact.
-> For `--meth` on hg38 the estimate is ~144 GiB; `--meth-only` does not lower it,
+> For `--meth` on hg38 the estimate is ~48 GiB; `--meth-only` does not lower it,
 > because the check runs before that option changes what is built. The
 > measured peak can be well below the estimate, but the estimate decides.
 >
@@ -199,13 +204,16 @@ starts, so the per-base figures above already account for that overlap.
 > own cgroup namespace; otherwise pass `--max-memory` explicitly. In a
 > workflow manager, either pass `--max-memory` equal to the task memory
 > and request at least the estimate, or request the estimate plus the reserve
-> (~152 GiB for a `--meth` hg38 build), or build the index once on a large host
+> (~51 GiB for a `--meth` hg38 build), or build the index once on a large host
 > and stage it as an input.
 
-bwa-mem3 builds the suffix array with
+Below ~1.07 Gbp (~0.54 Gbp for the `--meth` seed), bwa-mem3 builds the suffix array with
 [libsais](https://github.com/IlyaGrebnov/libsais), whose OpenMP-parallel
-construction is faster and leaner than the original bwa-mem2 approach. It is not
-a bounded-memory construction — see the per-base cost above. See
+construction is faster and leaner than the original bwa-mem2 approach. For a
+larger genome it sorts the suffixes in batches and holds only the samples that the
+index stores, which at `-u 0` is the whole suffix array. Both write the same index
+files: compared byte for byte on GRCh38 on an Apple M3 Ultra (arm64, NEON) and an Intel Xeon Platinum 8488C (x86-64, AVX2 build floor), and by CI on small references. Neither adapts to the memory budget — see the
+per-base costs above. The batched sort takes longer on a highly repetitive genome. See
 [Performance improvements](../whats-different/performance.md) for benchmark
 numbers.
 

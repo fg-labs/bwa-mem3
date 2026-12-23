@@ -83,4 +83,18 @@ TEST_CASE("emit_0123: an existing regular .0123 is replaced with the new content
     CHECK(dir.read("ref.0123") == expected_0123());
 }
 
+TEST_CASE("emit_0123: a DoubledText is the forward text and its reverse complement")
+{
+    bwa_tests::TempDir dir;
+    PackedText pac(write_pac(dir, "ref.pac"), kBases);
+    const DoubledText text(pac);
+    CHECK(text.length() == 2 * kBases);
+
+    REQUIRE(emit_0123(text, dir.file("ref").c_str(), 2) == 0);
+
+    std::string expected = expected_0123();
+    for (int64_t l = kBases - 1; l >= 0; --l) expected.push_back((char)(3 - (l & 3)));
+    CHECK(dir.read("ref.0123") == expected);
+}
+
 TEST_SUITE_END();

@@ -57,7 +57,7 @@ cap CPU usage.
 ### `--max-memory SIZE` — peak memory budget
 
 Sets the memory budget that `index` checks its estimated peak against before
-suffix-array construction; it does not cap the RAM the build uses. `SIZE`
+it builds the index; it does not cap the RAM the build uses. `SIZE`
 accepts a `G`, `M`, or `K` suffix (case-insensitive) or a bare byte count. The
 default is the memory available to the process less a reserve of
 `min(max(2 GiB, 5%), 50%)`, capped by a root-visible cgroup limit (see the
@@ -71,7 +71,7 @@ budget (a 1 GiB host budgets 512 MiB) instead of zero.
 > the budget, `index` exits with code 3 instead of building in less memory.
 > Both plain and `--meth` builds run the check before writing any index file,
 > so a rejected rebuild leaves an existing index at the prefix intact. For
-> `--meth` on hg38 the estimate is ~144 GiB, and `--meth-only` does not lower it.
+> `--meth` on hg38 the estimate is ~48 GiB, and `--meth-only` does not lower it.
 > The measured peak can be well below the estimate, but the estimate decides.
 > The default budget is physical RAM, capped by the cgroup memory limit visible
 > at the root of `/sys/fs/cgroup` (`memory.max`, or v1
@@ -81,10 +81,10 @@ budget (a 1 GiB host budgets 512 MiB) instead of zero.
 > namespace); otherwise pass `--max-memory` explicitly. In a
 > workflow manager, either pass `--max-memory` equal to the task memory and
 > request at least the estimate, or request the estimate plus the reserve
-> (~152 GiB for a `--meth` hg38 build), or build the index once on a large host
+> (~51 GiB for a `--meth` hg38 build), or build the index once on a large host
 > and stage it as an input.
 
-Suffix-array construction is **not** currently bounded-memory: the budget is a
+Index construction does **not** adapt to the memory budget: the budget is a
 precondition that is checked before the build starts, not a target the builder
 spills to meet. A reference whose estimated requirement exceeds the budget is
 rejected with exit code 3 and a message naming the `--max-memory` value that
@@ -94,15 +94,19 @@ packed reference is staged beside the output and moved into place only after
 the check passes, so a rejected build leaves an index already at the prefix
 intact ([#818](https://github.com/fg-labs/bwa-mem3/pull/818)); the output
 directory briefly needs room for the new `.pac` alongside the old one. Human
-genomes need roughly 12 bytes per base of doubled text (8 below ~1.07 Gbp,
-where the suffix array still fits 32-bit entries) — about 72 GiB for hg38 — so
-plan on a host with ~76 GiB of RAM or more.
+genomes need roughly 4 bytes per base of doubled text (8 below ~1.07 Gbp, where
+a full suffix array is built) — about 24 GiB for hg38 — so plan on a host with
+~26 GiB of RAM or more. (The `--meth` seed index has twice the text, so for it the
+threshold is a ~0.54 Gbp reference.) A denser `-u` raises that, to 11 bytes per base at `-u 0`
+(~66 GiB); a build rejected for that reason says so.
 
 ### `--tmp-dir PATH` — scratch directory
 
-Scratch directory for intermediate files. Defaults to `$TMPDIR`. The builder
-stages a doubled `.pac` here during construction, so point this at a fast local
-disk (NVMe or ramdisk) with room for ~2 bits per base of doubled text.
+Scratch directory for intermediate files. Defaults to `$TMPDIR`. A build through a
+full suffix array (a reference below ~1.07 Gbp) stages a doubled `.pac` here, and
+`--meth` its converted FASTA, so point this at a fast local disk (NVMe or ramdisk)
+with room for ~2 bits per base of doubled text, plus ~2 bytes per reference base
+with `--meth`. A plain build of a larger reference writes nothing here.
 
 ### `-u INT` — SA sample rate
 

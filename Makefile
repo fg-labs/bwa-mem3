@@ -34,8 +34,8 @@ endif
 
 EXE=		bwa-mem3
 #CXX=		icpc
-# Pair CC with CXX for the toolchains we know about so the C TUs (libsais.c
-# and the FASTQ reader, src/fast_reader*.c and src/fr_fastq.c) don't silently
+# Pair CC with CXX for the toolchains we know about so the C TUs (libsais.c,
+# src/blockbwt.c and the FASTQ reader, src/fast_reader*.c and src/fr_fastq.c) don't silently
 # fall back to make's default `cc`, which can drift from CXX (e.g. CXX=icpx +
 # CC=gcc would mix toolchains). The compiler floor below checks $(CXX) only.
 ifeq ($(CXX), icpc)
@@ -349,7 +349,7 @@ endif
 # CPPFLAGS="-DNDEBUG -D_FORTIFY_SOURCE=2 -O2", so a conda/bioconda build would
 # otherwise compile the aligner, including the SIMD kernels, at -O2. An -O level
 # is not a preprocessor flag; to change the optimization level, use
-# EXTRA_CXXFLAGS (C++) or EXTRA_CFLAGS (the C reader), which come after -O3.
+# EXTRA_CXXFLAGS (C++) or EXTRA_CFLAGS (C), which come after -O3.
 # -DNDEBUG is removed too (only the single-token spellings -DNDEBUG and
 # -DNDEBUG=<v>; a two-token `-D NDEBUG` is not matched): conda's CPPFLAGS
 # defines it, which would compile every plain assert() out of a packaged build.
@@ -357,7 +357,7 @@ endif
 # live in every build without an explicit -DNDEBUG opt-out (see
 # test/regression/ndebug_gate_lint.sh). To build
 # bwa-mem3's own sources without them deliberately, pass
-# `make EXTRA_CXXFLAGS=-DNDEBUG` (and EXTRA_CFLAGS=-DNDEBUG for the C reader),
+# `make EXTRA_CXXFLAGS=-DNDEBUG` (and EXTRA_CFLAGS=-DNDEBUG for the C sources),
 # which this filter does not touch and the PGO/LTO targets forward.
 # The filter runs unconditionally, after the last `CPPFLAGS +=` above. A
 # command-line CPPFLAGS needs `override` to be rewritten (and then, as before,
@@ -519,7 +519,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/bwamem_extra.o src/kopen.o src/bam_writer.o src/hts_output.o src/meth_bam.o \
 			src/meth_xm.o src/meth_opts.o src/meth_model.o \
 			src/packed_text.o src/fm_index_writer.o src/index_prelude.o \
-			src/system.o src/libsais_build.o \
+			src/system.o src/libsais_build.o src/blockbwt.o \
 			src/bwa_shm.o src/bwa_hugepages.o src/bwa_thp.o src/bwa_sparse_buf.o src/simd_dispatch.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
@@ -716,14 +716,14 @@ CODE_ALIGN_FLAGS := $(if $(IS_ARM),,-falign-functions=64)
 
 CXXFLAGS+=	-g -O3 -std=gnu++14 -fpermissive $(ARCH_FLAGS) $(CODE_ALIGN_FLAGS) $(ASAN_FLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(EXTRA_CXXFLAGS) #-Wall ##-xSSE2
 
-# The C TUs in $(OBJS) (src/fast_reader*.c, src/fr_fastq.c: the FASTQ reader)
-# get the C++ TUs' -g -O3 and $(ARCH_FLAGS). Outside sanitizer builds nothing
-# else gives CFLAGS an -O level, so without this they built at the compiler
-# default -O0. SRC_CFLAGS follows $(CFLAGS) on the .c.o line, so this -O3 wins
-# over an -O level in CFLAGS, from the environment or the command line (a
-# command-line CXXFLAGS, by contrast, replaces the C++ -O3). $(ASAN_FLAGS)
-# keeps sanitizer builds at their -O1. To change the reader's flags, e.g. to
-# debug it at -O0, use EXTRA_CFLAGS, which comes last.
+# The C TUs in $(OBJS) (src/fast_reader*.c, src/fr_fastq.c: the FASTQ reader;
+# src/blockbwt.c: the batched suffix sort) get the C++ TUs' -g -O3 and
+# $(ARCH_FLAGS). Outside sanitizer builds nothing else gives CFLAGS an -O level,
+# so without this they built at the compiler default -O0. SRC_CFLAGS follows
+# $(CFLAGS) on the .c.o line, so this -O3 wins over an -O level in CFLAGS, from
+# the environment or the command line (a command-line CXXFLAGS, by contrast,
+# replaces the C++ -O3). $(ASAN_FLAGS) keeps sanitizer builds at their -O1. To
+# change these flags, e.g. to debug at -O0, use EXTRA_CFLAGS, which comes last.
 #
 # COVERAGE=1 augments these flags below, as it does for the C++ TUs.
 # EXTRA_CXXFLAGS, which carries the PGO and legacy lto-build flags, is C++ only.
@@ -998,6 +998,11 @@ endif
 # $(INCLUDES) (libdeflate, zlib-ng, project headers) nor $(DEPFLAGS).
 .c.o:
 	$(CC) -c $(CFLAGS) $(LTO_CFLAGS) $(SRC_CFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+
+# The batched suffix sort is the C TU that uses OpenMP. A recipe of its own: a
+# target-specific SRC_CFLAGS would also reach the $(FLAGS_STAMP) it depends on.
+src/blockbwt.o: src/blockbwt.c
+	$(CC) -c $(CFLAGS) $(LTO_CFLAGS) $(SRC_CFLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 # Per-tier kernel compile rules. Active only on x86_64 multi-tier builds.
 src/%.sse41.o: src/%.cpp
@@ -1618,6 +1623,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_overwrite.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" FIXTURES=./test/fixtures ./test/regression/mem_output_alias.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_set_consistency.sh
+	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_batched_sort.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/meth_rescue_batched_identical.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/meth_s1_text_identity.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/repeat_chain_extension_window.sh
@@ -1793,7 +1799,20 @@ test/err_fgets_eof_test.o: test/err_fgets_eof_test.cpp
 # simd_dispatch.o's references to make_kswv_kernel_<tier>, ksw_*_<tier>, and
 # sam_encode_*_<tier>. Dropping per-tier objects from libbwa.a breaks those
 # matrix rows. On arm64 $(KERNEL_TIER_OBJS) is empty.
-$(BWA_LIB):$(OBJS) $(KERNEL_TIER_OBJS)
+#
+# The archive also depends on the list of its members, kept in a stamp like
+# $(FLAGS_STAMP): switching to a commit that adds a source whose object is already
+# there, older than the archive (left from an earlier visit), would otherwise keep
+# an archive without it. `ar r` never drops a member, hence the rm.
+OBJS_STAMP = .build-objs
+OBJS_SIG = $(OBJS) $(KERNEL_TIER_OBJS)
+export OBJS_SIG
+$(OBJS_STAMP): FORCE
+	@printf '%s\n' "$$OBJS_SIG" > $@.tmp
+	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
+
+$(BWA_LIB):$(OBJS) $(KERNEL_TIER_OBJS) $(OBJS_STAMP)
+	rm -f $(BWA_LIB)
 	$(AR) rcs $(BWA_LIB) $(OBJS) $(KERNEL_TIER_OBJS)
 
 # htslib: minimal configure (no lzma/bz2/curl/S3/GCS/plugins), zlib only.
@@ -2010,7 +2029,7 @@ ifeq ($(DRY_RUN),)
 endif
 
 clean: pgo-clean profile-clean lto-clean
-	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
+	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(OBJS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
 	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test
 	rm -f $(LIBSAIS_OBJS) $(LIBSAIS_OBJS:.o=.d)
 	rm -f src/*.gcno src/*.gcda

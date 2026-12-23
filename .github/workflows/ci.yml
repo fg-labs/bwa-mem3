@@ -2740,6 +2740,11 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/index_set_consistency.sh
 
+      - name: Batched suffix sort builds the same index (generated small references)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/index_batched_sort.sh
+
       - name: Reads at contig starts and ends placed in bounds (generated small reference)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
@@ -3578,6 +3583,13 @@ jobs:
         # seed FASTA line as N; only this script's stray-marker leg reaches
         # that branch.
         run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/meth_seed_index.sh
+
+      - name: Run the batched suffix sort regression with coverage
+        # `bwa-mem3 index` sorts suffixes in batches (src/blockbwt.c and its
+        # writer in src/fm_index_writer.cpp) only for a reference past ~1.07 Gbp.
+        # This regression forces that path on small references with
+        # BWA_INDEX_SA_BLOCK, so its counters land in libbwa.a's .gcda files.
+        run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/index_batched_sort.sh
 
       - name: Run the long rescue window regression
         # mem_matesw_batch_pre routes a rescue window kswv cannot hold

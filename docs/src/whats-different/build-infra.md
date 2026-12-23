@@ -118,7 +118,7 @@ interleaved rounds of asserts kept vs compiled out was +0.18% (per-round range
 on Graviton4 (m8g.4xlarge, aarch64 / NEON), and 0.00% for 5M pairs at `-t 16`
 on Zen 4 (m7a.4xlarge, x86-64 / AVX-512BW). To build
 bwa-mem3's own sources without them deliberately, pass
-`make EXTRA_CXXFLAGS=-DNDEBUG` (and `EXTRA_CFLAGS=-DNDEBUG` for the C reader),
+`make EXTRA_CXXFLAGS=-DNDEBUG` (and `EXTRA_CFLAGS=-DNDEBUG` for the C sources),
 which the filter does not touch and the PGO and `lto-build` targets forward;
 checks that must survive even that use `xassert()` (`src/utils.h`). The
 opt-out does not reach the bundled htslib, which is configured with the

@@ -432,7 +432,7 @@ packed_text_lib.o: ../src/packed_text.cpp ../src/packed_text.h
 system_test: system_test.o system_lib.o ../libbwa.a
 	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
 
-system_test.o: ../src/system.h
+system_test.o: ../src/system.h ../src/libsais_build.h
 system_lib.o: ../src/system.cpp ../src/system.h
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $< -o $@
 

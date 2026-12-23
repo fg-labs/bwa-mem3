@@ -145,7 +145,6 @@ flowchart TD
     H -- ksw_align2 etc.\nfree functions --> K[per-tier ksw.<tier>.o\nvia extern-C wrapper in simd_dispatch.cpp]
     H -- sam_encode --> L[per-tier sam_encode.<tier>.o]
     H -- FMI_search\nbackward extension --> M[FMI_search.cpp\n__builtin_popcountl — not SIMD]
-    H -- libsais\nBWT construction --> N[libsais.c\nOpenMP parallel SA-IS]
 
     I --> O[SIMD instructions\nat the dispatched tier]
     J --> O
@@ -162,12 +161,14 @@ flowchart TD
 | `ksw_*` free functions (SW extension) | per-tier | per-tier | per-tier | per-tier | per-tier | per-tier (NEON) |
 | `sam_encode` (SAM seq/qual encoder) | per-tier | per-tier | per-tier | per-tier | per-tier | per-tier (NEON) |
 | `FMI_search` (FM-index backward ext.) | scalar | scalar | scalar | scalar | scalar | scalar |
-| `libsais` (BWT / SA construction) | OpenMP only | OpenMP only | OpenMP only | OpenMP only | OpenMP only | OpenMP only |
+| `libsais` (`index`: suffix array, below ~1.07 Gbp) | OpenMP only | OpenMP only | OpenMP only | OpenMP only | OpenMP only | OpenMP only |
+| `blockbwt` (`index`: batched suffix sort, above) | OpenMP only | OpenMP only | OpenMP only | OpenMP only | OpenMP only | OpenMP only |
 
 `FMI_search` is memory-bound with sequential pointer-chasing
 dependencies; adding SIMD to it produces no measurable speedup.
-`libsais` benefits from OpenMP-parallel induced sorting but not from
-SIMD widening within a single thread.
+The two suffix sorters of `index` are not dispatched by tier, so the chart
+above, which is of `mem`, leaves them out: both run in parallel with OpenMP and
+use no SIMD.
 
 ## Adding a new SIMD kernel
 

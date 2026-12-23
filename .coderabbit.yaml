@@ -271,14 +271,16 @@ reviews:
         CRITICAL: the non-`--meth` code path is contractually byte-for-byte
         unchanged — flag any edit that puts a methylation branch, extra field, or
         changed default on the normal path.
-    - path: "src/{bwtindex,libsais_build,fm_index_writer,packed_text,index_prelude,bntseq}.{cpp,h}"
+    - path: "src/{bwtindex,libsais_build,blockbwt,fm_index_writer,packed_text,index_prelude,bntseq}.{c,cpp,h}"
       instructions: >-
         This is index construction and the on-disk index format. Flag: any change
         to the serialized layout, magic, or version that is not accompanied by a
         version bump and a compatibility note — a silently changed format
         mis-aligns reads rather than failing loudly. Index construction must be
         deterministic (same reference in, byte-identical index out — see
-        test/libsais_determinism_test.sh) and must respect its memory budget
+        test/libsais_determinism_test.sh; and the same from the batched suffix
+        sort in src/blockbwt.c as from a suffix array, see
+        test/regression/index_batched_sort.sh) and must respect its memory budget
         (test/libsais_memory_budget_test.sh). Flag 32-bit offset arithmetic,
         lengths or offsets read back from the index file without validation
         against the mapping bounds (fail closed on a malformed or truncated
