@@ -543,6 +543,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/system.o src/libsais_build.o src/blockbwt.o \
 			src/bwa_shm.o src/bwa_hugepages.o src/bwa_thp.o src/bwa_sparse_buf.o src/simd_dispatch.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o src/fatal_exit.o \
+			src/gzip_index.o src/gzip_index_cli.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
 			src/rescue_band_avx512.o src/alt_lift.o src/pestat.o src/pestat_file.o \
 			src/fastq_list.o src/offset_writer.o src/text_chunks.o src/cohort_sink.o \
@@ -1832,6 +1833,9 @@ err_fgets_eof_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/err_fgets_eof_tes
 src/fast_reader.o: src/fast_reader.c $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB))
 src/fast_reader_bseq.o: src/fast_reader_bseq.c
 src/fr_fastq.o: src/fr_fastq.c
+# The gzip checkpoint engine also includes the generated native zlib-ng headers.
+src/gzip_index.o: src/gzip_index.c $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB))
+src/gzip_index_cli.o: src/gzip_index_cli.c
 
 # Standalone stage_prof helper unit test (stats + clocks + NaN init). Links only
 # pthread + libm, so it needs no bwa-mem3/htslib build. Built with -DSTAGE_PROF
@@ -1959,24 +1963,39 @@ cohort_border_test: src/cohort_border.c $(COHORT_TEST_SRCS) $(call BSEQ_TEST_NO_
 # served in any subset and order (batch 0 first and a last batch last, as the
 # contract requires) through bseq_read_fast, equal the reader's batches over the
 # whole input read for read; plus the source's own contract.
-# Reader TUs plus cohort_border.c and read_source.c only (no bwa-mem3 build, and,
+# Reader TUs plus cohort_border.c, read_source.c and gzip_index.c (no aligner, and,
 # like cohort_border_test, not src/fatal_exit.c).
 # Writes its test/<target>.d like cohort_border_test.
-read_source_test: src/read_source.c src/cohort_border.c $(COHORT_TEST_SRCS) $(call BSEQ_TEST_NO_D,read_source_test) src/read_source.h src/cohort_border.h src/bseq_pairing.h test/read_source_test.c test/fr_fastq_corpus.h test/reader_gen_test_util.h test/reader_call_test_util.h test/test_alloc_util.h test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
-	$(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c src/read_source.c src/cohort_border.c $(COHORT_TEST_SRCS) > test/$@.d
-	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/read_source_test.c src/read_source.c src/cohort_border.c $(COHORT_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+read_source_test: src/read_source.c src/gzip_index.c src/cohort_border.c $(COHORT_TEST_SRCS) $(call BSEQ_TEST_NO_D,read_source_test) src/read_source.h src/gzip_index.h src/cohort_border.h src/bseq_pairing.h test/read_source_test.c test/fr_fastq_corpus.h test/reader_gen_test_util.h test/reader_call_test_util.h test/test_alloc_util.h test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
+	$(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c src/read_source.c src/gzip_index.c src/cohort_border.c $(COHORT_TEST_SRCS) > test/$@.d
+	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/read_source_test.c src/read_source.c src/gzip_index.c src/cohort_border.c $(COHORT_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 # bgzf_block_walk_test -- bgzf_block_walk (the BGZF block map, from headers and
 # trailers alone) and read_source's BGZF segments: on generated BGZF files
 # (blocks from tiny to 64 KiB, empty blocks, the EOF marker, extra subfields
 # before BC, a plain gzip member appended), entering at the walk's answer for
 # an offset and reading through read_source gives the bytes of the whole stream
 # from that offset; the walk stops at the gzip member; plus the errors.
-# Reader TUs plus bgzf_block_walk.c and read_source.c only (no bwa-mem3 build).
+# Reader TUs plus bgzf_block_walk.c, read_source.c and gzip_index.c (no aligner).
 # The test includes bgzf_block_walk.c to count its allocation requests.
 # Writes its test/<target>.d like cohort_border_test.
-bgzf_block_walk_test: $(call BSEQ_TEST_NO_D,bgzf_block_walk_test) src/bgzf_block_walk.c src/bgzf_block_walk.h src/read_source.c src/read_source.h src/fr_fastq.c src/fast_reader.c test/bgzf_block_walk_test.c test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
-	$(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c src/read_source.c src/fr_fastq.c src/fast_reader.c > test/$@.d
-	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bgzf_block_walk_test.c src/read_source.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+bgzf_block_walk_test: $(call BSEQ_TEST_NO_D,bgzf_block_walk_test) src/bgzf_block_walk.c src/bgzf_block_walk.h src/read_source.c src/read_source.h src/gzip_index.c src/gzip_index.h src/fr_fastq.c src/fast_reader.c test/bgzf_block_walk_test.c test/reader_link_stubs.h test/framework/temp_path.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP)
+	$(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c src/read_source.c src/gzip_index.c src/fr_fastq.c src/fast_reader.c > test/$@.d
+	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bgzf_block_walk_test.c src/read_source.c src/gzip_index.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+# Standalone ordinary-gzip checkpoint/sidecar round trips and range extraction
+# against the production reader. Native zlib-ng inflate; no aligner or MPI build.
+gzip_index_test: src/gzip_index.c src/gzip_index.h src/fast_reader.c test/gzip_index_test.c test/framework/temp_path.h test/gzip_test_util.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+	$(CC) -O2 -DGZIP_INDEX_TESTING=1 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/gzip_index_test.c src/gzip_index.c src/fast_reader.c $(FAST_READER_TEST_LIB) $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+
+# Actual gzip-index command entrypoint, with generated input/index extraction.
+# Does not exercise main.cpp dispatch or initialize/link MPI.
+gzip_index_cli_test: src/gzip_index_cli.c src/gzip_index_cli.h src/gzip_index.c src/gzip_index.h src/fast_reader.c test/gzip_index_cli_test.c test/framework/temp_path.h test/gzip_test_util.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/gzip_index_cli_test.c src/gzip_index_cli.c src/gzip_index.c src/fast_reader.c $(FAST_READER_TEST_LIB) $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+
+# Indexed gzip source ranges: member edges, breaks, zero/last ranges,
+# expected-byte CRC refusal and checkpoint ownership. No aligner or MPI build.
+read_source_gzip_test: src/read_source.c src/read_source.h src/gzip_index.c src/gzip_index.h src/fr_fastq.c src/fast_reader.c test/read_source_gzip_test.c test/framework/temp_path.h test/gzip_test_util.h $(FAST_READER_TEST_HDRS) $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/read_source_gzip_test.c src/read_source.c src/gzip_index.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+
 # kvec_alloc_fail_test -- forces the backing realloc to fail and asserts kvec.h's
 # growth macros abort loudly (SIGABRT + an out-of-memory diagnostic) instead of
 # leaking the old buffer and writing through the NULL that realloc returns.
@@ -2023,7 +2042,7 @@ test/shm_pack_round_trip_test.o: test/shm_pack_round_trip_test.cpp
 # Note: depends on `bwa-mem3` so version_banner.sh has a binary to grep —
 # previously `test:` only built the test harness binaries, not the main
 # executable.
-test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test read_source_test bgzf_block_walk_test bwa-mem3
+test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test read_source_test bgzf_block_walk_test gzip_index_test gzip_index_cli_test read_source_gzip_test bwa-mem3
 	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_unit
 	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_integration
 	BWA3_COMPACT_OCC=1 ./test/bwa_mem3_tests_unit
@@ -2038,6 +2057,9 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	./cohort_border_test
 	./read_source_test
 	./bgzf_block_walk_test
+	./gzip_index_test
+	./gzip_index_cli_test
+	./read_source_gzip_test
 	BWA_MEM3=./bwa-mem3 ./test/regression/version_banner.sh
 	./test/regression/version_script.sh
 	if [ -z "$(TESTING_BUILD)" ]; then BWA_MEM3=./bwa-mem3 ./test/regression/dist_objects_unlinked.sh; \
@@ -2472,7 +2494,7 @@ ifeq ($(DRY_RUN),)
 endif
 
 clean: pgo-clean profile-clean lto-clean
-	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(OBJS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test read_source_test bgzf_block_walk_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
+	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(OBJS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test cohort_border_test read_source_test bgzf_block_walk_test gzip_index_test gzip_index_cli_test read_source_gzip_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
 	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test \
 	    fr_fastq_src_test fr_fastq_diff_test fast_reader_selftest fr_fastq_bench
 	rm -f $(MPI_EXE) $(MPI_FLAGS_STAMP) $(MPI_LINK_STAMP)
@@ -2505,7 +2527,7 @@ clean: pgo-clean profile-clean lto-clean
 #   - the `SIMD floor:` / `SIMD runtime:` lines (vary by build arch and host
 #     CPU: avx2/avx512bw on x86, neon on arm64).
 # Any future host-dependent line must be added here too.
-DOCS_CLI_SUBCMDS := index mem shm re-sa tsa16 pestat version
+DOCS_CLI_SUBCMDS := index gzip-index mem shm re-sa tsa16 pestat version
 
 docs:
 	cd docs && mdbook build

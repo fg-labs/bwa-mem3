@@ -78,7 +78,8 @@ cohort_engine::~cohort_engine()
 
 void cohort_engine::release(rs_segment_t *seg)
 {
-    if (seg->kind == RS_SEG_MEM && seg->free_buf != NULL) seg->free_buf(seg->buf_ctx);
+    if (seg->free_buf != NULL)
+        seg->free_buf(seg->buf_ctx);
     seg->free_buf = NULL;
 }
 

@@ -1,0 +1,11 @@
+Usage: bwa-mem3 gzip-index [-s BYTES] [-o PATH] INPUT
+
+Build a reusable checkpoint index for a named regular gzip file.
+  -s BYTES      positive decimal target checkpoint spacing [16777216]
+  -o PATH       sidecar destination, not INPUT itself [INPUT.bwa-mem3.gzi]
+  -h, --help    print this help and exit
+
+Input must be a local regular file, not stdin, a command, FIFO or URL.
+Building validates and inflates the complete input. Existing sidecars
+are replaced atomically only after validation succeeds. Deflate blocks
+may exceed the target spacing. Alignment never builds this index implicitly.

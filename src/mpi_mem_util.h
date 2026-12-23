@@ -18,6 +18,8 @@
 #include <vector>
 
 #include "bgzf_block_walk.h"
+#include "gzip_index.h"
+#include "read_source.h"
 
 /* ---- A rank's stderr ----------------------------------------------------------
  * Ranks other than 0 keep their stderr and print only its error lines. The
@@ -67,7 +69,9 @@ extern void *mpi_write_hook_ctx;
 /* The bwa-mem3 variables (BWA_MEM3_*, BWAMEM3_*, BWA3_*) among the NAME=VALUE
  * strings of `env` (an environ-style array, NULL-terminated), as NAME=VALUE:
  * a launcher need not forward them to other nodes, and some change what is
- * aligned. Not BWA_MEM3_MPI_*, which rank 0 reads and sends. Also
+ * aligned. Not BWA_MEM3_MPI_*, which rank 0 reads and sends: gzip index
+ * paths (BWA_MEM3_MPI_GZIP_INDEX1/2) are read on rank 0 only, and peers get
+ * its validated restart metadata and dictionaries, not paths. Also
  * "POSIXLY_CORRECT", by name only, when it is set (to any value): it makes
  * getopt stop at the first operand, so the same argv can set different
  * options on two ranks. */
@@ -326,14 +330,33 @@ void mpi_spool_free(mpi_spool_t *s);
 /* ---- How a batch's range of an input is read ----------------------------------- */
 
 /* Fed: rank 0 sends the text. Plain: the rank preads [ubeg, uend) itself.
- * BGZF: the rank opens a reader at block `coff` and skips `skip` bytes. */
-enum mpi_in_how_t { MPI_IN_FED = 0, MPI_IN_PLAIN = 1, MPI_IN_BGZF = 2 };
+ * BGZF: the rank opens a reader at block `coff` and skips `skip` bytes.
+ * Indexed gzip: the rank restarts raw deflate at compressed offset `coff`
+ * (a checkpoint at decompressed offset ubeg - skip) with the member prefix
+ * (member_bytes, member_crc32), residual `bits`, and dictionary_length
+ * dictionary bytes that travel separately, after this entry. The gzip fields,
+ * `pad` and `reserved` are 0 for every other mode. */
+enum mpi_in_how_t { MPI_IN_FED = 0, MPI_IN_PLAIN = 1, MPI_IN_BGZF = 2, MPI_IN_GZIP = 3 };
 struct mpi_in_entry_t {
     int32_t how;
     int32_t pad;
     uint64_t coff;
     uint64_t skip;
+    uint64_t member_bytes;
+    uint32_t member_crc32;
+    uint32_t dictionary_length;
+    uint32_t bits;
+    uint32_t reserved;
 };
+
+/* NULL when entry `e` is well formed for the batch range [ubeg, uend) of an
+ * input of `compressed` bytes (and, for MPI_IN_GZIP, `uncompressed`
+ * decompressed bytes), else what is wrong. A rank checks this before it
+ * receives the entry's dictionary (dictionary_length bytes into a
+ * GZIP_INDEX_WINDOW buffer: the length must equal min(member_bytes,
+ * GZIP_INDEX_WINDOW)) or opens a source. */
+const char *mpi_in_entry_error(const mpi_in_entry_t &e, uint64_t ubeg, uint64_t uend, uint64_t compressed,
+                               uint64_t uncompressed);
 
 /* ---- The scanner's view of one input -----------------------------------------------
  * Rank 0's scanner reads every input once. Of a fed input it holds every byte
@@ -348,6 +371,7 @@ struct mpi_in_entry_t {
  * reads on past it as the scanner's does. */
 struct mpi_input_spool_t {
     bgzf_walk_t *walk = NULL;   /* direct BGZF: the block map (borrowed), kept ahead of the bytes read */
+    const gzip_index_t *gzip = NULL;  /* direct indexed gzip: the checkpoint table (borrowed) */
     /* Input offsets from keep_from on are held (held.base is then keep_from):
      * 0 for a fed input, UINT64_MAX for a direct one, and for direct BGZF where
      * its block map ends once the walk finds that. */
@@ -375,13 +399,20 @@ int mpi_input_spool_add(mpi_input_spool_t *s, const void *p, size_t n, mpi_walk_
 /* The next batch's range [ubeg, uend) (batch ranges tile the input): 0 with
  * *in saying how it is read and *out its text when fed (malloc'd, NULL for an
  * empty range or a direct one); -1 with *err when the range is not the next
- * one read, the held bytes are not where they should be, no BGZF block holds
- * its start, or on no memory. */
+ * one read, the held bytes are not where they should be, no BGZF block or
+ * gzip checkpoint holds its start, or on no memory. For an indexed gzip input
+ * (s->gzip), *point (required then) gets the checkpoint copied from the
+ * index, whose metadata *in repeats. */
 int mpi_input_spool_take(mpi_input_spool_t *s, uint64_t ubeg, uint64_t uend, mpi_in_entry_t *in, char **out,
-                         std::string *err);
+                         std::string *err, gzip_checkpoint_t *point = NULL);
 
 /* Free the held bytes (not the walk). */
 void mpi_input_spool_free(mpi_input_spool_t *s);
+
+/* The CRC-32 of one segment's decompressed bytes, read through read_source as
+ * a rank serves its batch (bytes only: no record-head check). 0, or -1 (the
+ * source printed why). */
+int mpi_crc_segment(const rs_segment_t &seg, uint32_t *crc);
 
 /* The CRC-32 of the `len` decompressed bytes that follow the first `skip` of
  * the stream read from BGZF block `coff` of `fd`, which must have an open file

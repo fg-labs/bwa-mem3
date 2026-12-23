@@ -3,11 +3,12 @@
 // The MPI driver's MPI-free parts (src/mpi_mem_util.h): which lines of a
 // rank's stderr are printed, which variables the ranks compare, the
 // BWA_MEM3_MPI_* values, the launcher's process count, the temporary output
-// name and identity marker, the startup order of batch requests, and the
-// scanner's spool.
+// name and identity marker, the startup order of batch requests, the batch
+// entry a rank receives, and the scanner's spool.
 
 #include "doctest/doctest.h"
 #include "../../src/mpi_mem_util.h"
+#include "../../src/gzip_index.h"
 #include "temp_dir.h"
 
 #include <algorithm>
@@ -378,7 +379,8 @@ TEST_CASE("mpi_mem_util: two processes printing to one pipe never split each oth
 
 TEST_CASE("mpi_mem_util: the bwa-mem3 variables the ranks compare") {
     std::vector<std::string> vars = {"PATH=/bin", "BWA_MEM3_CHUNK_CAP=1", "BWAMEM3_FORCE_TIER=avx2", "BWA3_X=",
-                                     "BWA_MEM3_MPI_WINDOW=3", "BWA_MEM3=x", "BWA3", "XBWA3_Y=1", "bwa3_z=1"};
+                                     "BWA_MEM3_MPI_WINDOW=3", "BWA_MEM3_MPI_GZIP_INDEX1=only.gzi",
+                                     "BWA_MEM3=x", "BWA3", "XBWA3_Y=1", "bwa3_z=1"};
     std::vector<char *> env;
     for (std::string &v : vars) env.push_back(&v[0]);
     env.push_back(NULL);
@@ -1559,3 +1561,73 @@ TEST_CASE("mpi_mem_util: production output close skips disabled flushes and abse
 }
 
 }  // TEST_SUITE
+
+TEST_CASE("mpi_mem_util: a received batch entry is checked before its dictionary is taken" *
+          doctest::test_suite("unit/mpi_mem_util")) {
+    // An indexed gzip batch [ubeg, uend) of an input of 10000 compressed and
+    // 200000 decompressed bytes, restarting 50000 bytes into a member whose
+    // dictionary is full.
+    const uint64_t csize = 10000, usize = 200000, ubeg = 120000, uend = 130000;
+    mpi_in_entry_t good = {};
+    good.how = MPI_IN_GZIP;
+    good.coff = 4000;
+    good.skip = 20000;  // restart at 100000
+    good.member_bytes = 50000;
+    good.member_crc32 = 0x12345678;
+    good.dictionary_length = GZIP_INDEX_WINDOW;
+    good.bits = 3;
+    CHECK(mpi_in_entry_error(good, ubeg, uend, csize, usize) == NULL);
+    mpi_in_entry_t start = good;  // a member start: empty prefix, no dictionary
+    start.member_bytes = 0;
+    start.member_crc32 = 0;
+    start.dictionary_length = 0;
+    start.bits = 0;
+    CHECK(mpi_in_entry_error(start, ubeg, uend, csize, usize) == NULL);
+    mpi_in_entry_t plain = {};
+    plain.how = MPI_IN_PLAIN;
+    CHECK(mpi_in_entry_error(plain, ubeg, uend, csize, 0) == NULL);
+
+    struct bad_t {
+        const char *what;
+        void (*edit)(mpi_in_entry_t &);
+        uint64_t ubeg, uend;
+    };
+    const bad_t bad[] = {
+        {"unknown mode", [](mpi_in_entry_t &e) { e.how = 4; }, ubeg, uend},
+        {"pad", [](mpi_in_entry_t &e) { e.pad = 1; }, ubeg, uend},
+        {"reserved", [](mpi_in_entry_t &e) { e.reserved = 1; }, ubeg, uend},
+        {"reversed range", [](mpi_in_entry_t &) {}, uend, ubeg},
+        {"range past the input", [](mpi_in_entry_t &) {}, ubeg, usize + 1},
+        {"skip past the batch", [](mpi_in_entry_t &e) { e.skip = ubeg + 1; }, ubeg, uend},
+        {"no compressed offset", [](mpi_in_entry_t &e) { e.coff = 0; }, ubeg, uend},
+        {"compressed offset at the end", [](mpi_in_entry_t &e) { e.coff = csize; }, ubeg, uend},
+        {"eight residual bits", [](mpi_in_entry_t &e) { e.bits = 8; }, ubeg, uend},
+        {"dictionary over the window", [](mpi_in_entry_t &e) { e.dictionary_length = GZIP_INDEX_WINDOW + 1; }, ubeg, uend},
+        {"dictionary under the prefix", [](mpi_in_entry_t &e) { e.dictionary_length = GZIP_INDEX_WINDOW - 1; }, ubeg, uend},
+        {"short prefix, full dictionary", [](mpi_in_entry_t &e) { e.member_bytes = 100; }, ubeg, uend},
+        {"prefix before the input start", [](mpi_in_entry_t &e) { e.member_bytes = 100001; }, ubeg, uend},
+        {"empty prefix with a CRC", [](mpi_in_entry_t &e) {
+             e.member_bytes = 0; e.dictionary_length = 0; e.bits = 0; e.member_crc32 = 1; }, ubeg, uend},
+        {"empty prefix with bits", [](mpi_in_entry_t &e) {
+             e.member_bytes = 0; e.dictionary_length = 0; e.member_crc32 = 0; e.bits = 1; }, ubeg, uend},
+    };
+    for (const bad_t &b : bad) {
+        const std::string what = b.what;
+        CAPTURE(what);
+        mpi_in_entry_t e = good;
+        b.edit(e);
+        CHECK(mpi_in_entry_error(e, b.ubeg, b.uend, csize, usize) != NULL);
+    }
+    // Gzip restart fields on an entry of another mode.
+    for (int field = 0; field < 4; ++field) {
+        CAPTURE(field);
+        mpi_in_entry_t e = plain;
+        if (field == 0) e.member_bytes = 1;
+        if (field == 1) e.member_crc32 = 1;
+        if (field == 2) e.dictionary_length = 1;
+        if (field == 3) e.bits = 1;
+        const char *why = mpi_in_entry_error(e, ubeg, uend, csize, 0);
+        REQUIRE(why != NULL);
+        CHECK(std::string(why) == "gzip restart metadata for another input mode");
+    }
+}
