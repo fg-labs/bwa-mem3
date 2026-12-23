@@ -24,7 +24,12 @@
  * a failed callback, a truncated file, a failed read, malformed or unfilled
  * segments, a file range past off_t (and one just inside it), a zero-byte or
  * negative request, a segment after one marked input_end; none calls the
- * callback again).
+ * callback again), and a checked segment (check_crc): served whole when its
+ * bytes match, and failed at its last read, without those bytes, when they do
+ * not, for memory, file and empty segments, and through the reader; and
+ * read_source_finish, which hashes the rest of a checked segment read only in
+ * part and fails on a mismatch, and leaves a whole, unchecked or absent
+ * segment as it is.
  *
  * The harness (CHECK, the stderr capture, reader_call) is
  * reader_call_test_util.h's, and the inputs and their drivers
@@ -46,6 +51,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <libdeflate.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -800,6 +806,124 @@ static void contract_tests(void)
         close(fd);
         unlink(path);
         free(path);
+    }
+    /* A checked segment (check_crc): its bytes pass when their CRC-32 is the
+     * segment's crc; otherwise the read that reaches its end fails, and its
+     * bytes are not returned, so a parser cannot finish the last record. */
+    {
+        static const char REC[] = "@a\nAC\n+\nII\n";
+        const uint32_t good = (uint32_t)libdeflate_crc32(0, REC, sizeof REC - 1);
+        list_t l = { .n = 2 };
+        l.segs[0] = mem_seg(REC, 1); l.segs[0].check_crc = 1; l.segs[0].crc = good;
+        l.segs[1] = mem_seg("", 0); l.segs[1].check_crc = 1; l.segs[1].crc = 0;
+        read_source_t *s = read_source_new(list_next, &l);
+        drive(s, 5, out, sizeof out);
+        CHECK(strcmp(out, "@a\nAC\n+\nII\n||$") == 0, "checked segments that match: got \"%s\"", out);
+        read_source_free(s);
+
+        list_t l2 = { .n = 2 };
+        l2.segs[0] = mem_seg(REC, 1); l2.segs[0].check_crc = 1; l2.segs[0].crc = good ^ 1u;
+        l2.segs[1] = mem_seg(">b\nGT\n", 0);
+        read_source_t *s2 = read_source_new(list_next, &l2);
+        const off_t mark = capture_mark();
+        drive(s2, 5, out, sizeof out);
+        char err[512];
+        captured_since(mark, err, sizeof err);
+        /* 5-byte requests: the first two (10 bytes) are served, the third (the last byte) fails */
+        CHECK(strcmp(out, "@a\nAC\n+\nII!") == 0 && l2.calls == 1
+                  && strstr(err, "ERROR: read_source: the bytes of memory segment 1 (11 bytes) are not the ones it "
+                                 "was made from (CRC-32 ") != NULL,
+              "a checked segment that does not match: got \"%s\", %d calls, stderr \"%s\"", out, l2.calls, err);
+        read_source_free(s2);
+
+        list_t l3 = { .n = 1 };
+        l3.segs[0] = mem_seg("", 1); l3.segs[0].check_crc = 1; l3.segs[0].crc = 7;
+        read_source_t *s3 = read_source_new(list_next, &l3);
+        const off_t mark3 = capture_mark();
+        drive(s3, 5, out, sizeof out);
+        captured_since(mark3, err, sizeof err);
+        CHECK(strcmp(out, "!") == 0 && strstr(err, "memory segment 1 (0 bytes) is empty, but its checksum is 00000007")
+                                           != NULL,
+              "an empty checked segment with a non-zero crc: got \"%s\", stderr \"%s\"", out, err);
+        read_source_free(s3);
+
+        /* read_source_finish: a checked segment read only in part is hashed to
+         * its end (its rest is not served), and compared then; one read to its
+         * end, an unchecked one, and no segment pass as they are; a failed
+         * source stays failed. */
+        for (int match = 0; match < 2; match++) {
+            list_t lp = { .n = 1 };
+            lp.segs[0] = mem_seg(REC, 1); lp.segs[0].check_crc = 1; lp.segs[0].crc = match ? good : good ^ 1u;
+            read_source_t *sp = read_source_new(list_next, &lp);
+            char part[4];
+            CHECK(read_source_read(sp, part, 4) == 4, "a partial read of a checked segment");
+            const off_t markp = capture_mark();
+            const int fin = read_source_finish(sp);
+            captured_since(markp, err, sizeof err);
+            if (match)
+                CHECK(fin == 0 && err[0] == '\0', "finish, matching rest: %d, stderr \"%s\"", fin, err);
+            else
+                CHECK(fin == -1 && strstr(err, "ERROR: read_source: the bytes of memory segment 1 (11 bytes) are not the "
+                                               "ones it was made from (CRC-32 ") != NULL,
+                      "finish, other bytes: %d, stderr \"%s\"", fin, err);
+            CHECK(read_source_read(sp, part, 4) == (match ? FR_SRC_BREAK : -1),
+                  "after finish the segment is used up (or the source failed)");
+            read_source_free(sp);
+        }
+        {
+            list_t lu = { .n = 1 };
+            lu.segs[0] = mem_seg(REC, 1); lu.segs[0].crc = good ^ 1u;   /* not checked: crc unused */
+            read_source_t *su = read_source_new(list_next, &lu);
+            char part[4];
+            CHECK(read_source_read(su, part, 4) == 4, "a partial read of an unchecked segment");
+            CHECK(read_source_finish(su) == 0, "finish leaves an unchecked segment alone");
+            read_source_free(su);
+            read_source_t *sn = read_source_new(list_next, &lu);
+            CHECK(read_source_finish(sn) == 0, "finish with no segment taken");
+            CHECK(read_source_finish(NULL) == 0, "finish of NULL");
+            read_source_free(sn);
+            list_t lw = { .n = 1 };
+            lw.segs[0] = mem_seg(REC, 1); lw.segs[0].check_crc = 1; lw.segs[0].crc = good ^ 1u;
+            read_source_t *sw = read_source_new(list_next, &lw);
+            const off_t markw = capture_mark();
+            drive(sw, 64, out, sizeof out);   /* fails at the end of the segment */
+            CHECK(read_source_finish(sw) == -1, "finish of a source that failed");
+            captured_since(markw, err, sizeof err);
+            read_source_free(sw);
+        }
+
+        /* A file segment, through the reader: the file the crc was taken from
+         * reads; a file of the same size with other bases is a reader error. */
+        static const char GOOD[] = "@r\nACGT\n+\nIIII\n";
+        static const char OTHER[] = "@r\nACGA\n+\nIIII\n";
+        for (int k = 0; k < 2; k++) {
+            char *path = write_temp(k == 0 ? GOOD : OTHER, sizeof GOOD - 1);
+            int fd = open(path, O_RDONLY);
+            assert(fd >= 0);
+            list_t lf = { .n = 1 };
+            memset(lf.segs, 0, sizeof lf.segs);
+            lf.segs[0].kind = RS_SEG_FILE_PLAIN; lf.segs[0].fd = fd; lf.segs[0].len = sizeof GOOD - 1;
+            lf.segs[0].input_start = 1; lf.segs[0].check_crc = 1;
+            lf.segs[0].crc = (uint32_t)libdeflate_crc32(0, GOOD, sizeof GOOD - 1);
+            read_source_t *sf = read_source_new(list_next, &lf);
+            void *ks = fast_kseq_init_src(read_source_read, sf);
+            reader_call_t rc;
+            reader_call(1000, ks, NULL, 1, &rc);
+            if (k == 0)
+                CHECK(!rc.fatal && rc.n == 1 && strcmp(rc.seqs[0].seq, "ACGT") == 0,
+                      "a checked file segment that matches: fatal %d, %d reads", rc.fatal, rc.n);
+            else
+                CHECK(rc.fatal && strstr(rc.warn, "ERROR: read_source: the bytes of file segment 1 (15 bytes at offset "
+                                                  "0) are not the ones it was made from") != NULL,
+                      "a checked file segment of the same size with other bases: fatal %d, stderr \"%s\"", rc.fatal,
+                      rc.warn);
+            reader_free(&rc);
+            fast_kseq_destroy(ks);
+            read_source_free(sf);
+            close(fd);
+            unlink(path);
+            free(path);
+        }
     }
     /* Through the reader, a failed callback is a reader error. */
     {

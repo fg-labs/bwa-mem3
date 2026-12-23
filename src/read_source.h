@@ -97,6 +97,16 @@ typedef struct {
      * than read into the same batch. Optional: unmarked, the order is not
      * checked. */
     int input_end;
+    /* 1 to check the segment's bytes against `crc`, the CRC-32 (zlib's, as
+     * libdeflate_crc32 computes it) of all `len` of them, as the caller found
+     * them: the source hashes the bytes as it reads them and, at the read that
+     * reaches the segment's end, fails (an error, its last bytes not returned)
+     * when the hash differs. So the parser never gets the end of a segment
+     * whose bytes are not the ones the caller hashed (for a file: another file
+     * at the same path, or one that changed), and cannot finish its last
+     * record. Either kind. 0: no check. */
+    int check_crc;
+    uint32_t crc;
 } rs_segment_t;
 
 /* Supplies the next segment. Called on the thread that reads (the one calling
@@ -122,12 +132,21 @@ read_source_t *read_source_new(rs_next_f next, void *ctx);
  * buffer with a length, a negative descriptor, a file range that does not fit
  * in an off_t, input_start on a segment that is not the first, or any segment
  * after one marked input_end); a file read
- * failed or met the end of the file inside the segment; a segment that follows
+ * failed or met the end of the file inside the segment; a checked segment's
+ * bytes do not match its crc; a segment that follows
  * a break does not start at a record (see the top of this file); or `len` is
  * not positive (checked first, so also after the end). After an error every
  * call returns -1 without calling `next` again. Each message names the segment
  * by its number (from 1, in the order served) and its kind and range. */
 int read_source_read(void *src, void *buf, int len);
+
+/* For the end of a run: when the current segment is checked (check_crc) and
+ * the parser stopped before its end, read its remaining bytes (they are not
+ * served) and compare the CRC-32 of the whole segment with its crc, so a
+ * segment whose last bytes never reached the parser is checked too. Returns 0
+ * when there is no such segment or its bytes match, else -1 after reporting it
+ * on stderr as read_source_read does (also for a source that failed before). */
+int read_source_finish(read_source_t *s);
 
 /* Free the source, releasing the current segment's buffer (free_buf) if it has
  * one it has not finished. Does not call `next`, close a descriptor, or free

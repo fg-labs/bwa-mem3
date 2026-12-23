@@ -26,6 +26,10 @@
 #include <utility>
 #include <vector>
 
+// From libdeflate, which the unit tests link but whose header is not on their
+// include path: the CRC-32 read_source compares.
+extern "C" uint32_t libdeflate_crc32(uint32_t crc, const void *buffer, size_t len);
+
 namespace {
 
 // A batch the test serves: its descriptor, its 1st- and 2nd-input text, and
@@ -48,6 +52,9 @@ struct client_t {
     int fail_done = 0;                    // batch_done returns -1
     int no_seg1 = 0;                      // next_batch gives no 1st-input segment
     int no_seg2 = 0;                      // next_batch gives no 2nd-input segment
+    std::string pad1;                     // appended to every 1st-input segment
+    int check1 = 0;                       // 1st-input segments are checked against crc1
+    uint32_t crc1 = 0;
 };
 
 void free_buf(void *p) { free(p); }
@@ -77,7 +84,11 @@ int next_batch(void *ctx, cohort_desc_t *d, rs_segment_t seg[2])
     // Segments are handed over with status 1 only: the engine releases them
     // for no other status, so an injected one returns before allocating.
     if (c->status != 1) return c->status;
-    if (!c->no_seg1) seg[0] = mem_segment(b.text[0]);
+    if (!c->no_seg1) {
+        seg[0] = mem_segment(b.text[0] + c->pad1);
+        seg[0].check_crc = c->check1;
+        seg[0].crc = c->crc1;
+    }
     if (!c->no_seg2) seg[1] = mem_segment(b.text[1]);
     return 1;
 }
@@ -711,6 +722,66 @@ TEST_CASE("cohort_engine: run_batches installs, runs the pipeline, uninstalls an
             CHECK(c.done_text == std::vector<std::string>({"whole\n"}));
         else
             CHECK(e.error().find("before the input did") != std::string::npos);
+    }
+}
+
+// A pipeline that reads only the first batch's reads (asking for its bases,
+// not the reader's 1 MiB default), so a longer segment is left partly unread,
+// and writes them whole.
+namespace {
+struct short_pipeline_t {
+    static client_t *c;
+    static int run(ktp_aux_t *aux, int)
+    {
+        int n = 0;
+        int64_t sz = 0, np = 0;
+        read_arena_t *arena = NULL;
+        // The reader stops at the first even read count holding as many bases
+        // as asked for: the batch's, when it has an even number of reads.
+        bseq1_t *seqs = bseq_read_fast(c->serve[0].d.n_bases, &n, aux->frks, aux->frks2, &sz, &arena, 0);
+        REQUIRE(n == c->serve[0].d.n_reads);
+        aux->item_hooks->item_begin(aux->item_hooks->ctx, seqs, n, &np);
+        fputs("short\n", ((cohort_engine *)aux->item_hooks->ctx)->stream());
+        aux->item_hooks->item_written(aux->item_hooks->ctx, n);
+        free(seqs);
+        if (arena != NULL) read_arena_destroy(arena);
+        return 0;
+    }
+};
+client_t *short_pipeline_t::c = NULL;
+}  // namespace
+
+TEST_CASE("cohort_engine: a checked segment the reader stopped short of is checked to its end" *
+          doctest::test_suite("unit/cohort_engine"))
+{
+    // 2 MiB of records after the batch's, past the parser's 1 MiB buffer, so
+    // the read that would reach the segment's end (and compare its CRC-32)
+    // never happens.
+    std::string pad;
+    for (int i = 0; pad.size() < ((size_t)2 << 20); ++i)
+        pad += "@pad" + std::to_string(i) + "\nACGTACGTAC\n+\nIIIIIIIIII\n";
+    const batch_t b = make_batch(4, 4, 12, true, false);   // 4 reads: an even count
+    const std::string whole = b.text[0] + pad;
+    const uint32_t right = libdeflate_crc32(0, whole.data(), whole.size());
+    for (int match = 0; match < 2; ++match) {
+        CAPTURE(match);
+        client_t c;
+        c.serve.push_back(b);
+        c.pad1 = pad;
+        c.check1 = 1;
+        c.crc1 = match ? right : right ^ 1u;
+        cohort_engine e(make_client(&c));
+        REQUIRE(e.ok());
+        mem_opt_t opt;
+        ktp_aux_t aux;
+        bind_opt(&aux, &opt, false);
+        short_pipeline_t::c = &c;
+        mem_dist_run_t r = {&aux, "r1.fq", NULL, 3, short_pipeline_t::run};
+        if (!match) fprintf(stderr, "[expected] a read_source CRC-32 ERROR line follows\n");
+        CHECK(e.run_batches(&r) == (match ? 0 : -1));
+        CHECK(aux.frks == NULL);
+        CHECK(c.done_text == std::vector<std::string>({"short\n"}));
+        if (!match) CHECK(e.error().find("bytes differ from the ones a batch was found in") != std::string::npos);
     }
 }
 
