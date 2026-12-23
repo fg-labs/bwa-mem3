@@ -137,15 +137,14 @@ runs:
     - name: Index chr22 with samtools faidx
       # holodeck requires an indexed FASTA (.fai sidecar). The
       # bwa-mem3 indexer doesn't produce .fai, so build it here.
-      # --frozen installs exactly what pixi.lock records and never
+      # --locked installs exactly what pixi.lock records and never
       # re-solves or rewrites it, which pins samtools (manifest unbounded
       # at >=1.20) and every transitive dep to the committed lockfile for
-      # deterministic CI. It does not check the lock against pixi.toml:
-      # a manifest edit without `pixi lock` is silently ignored
-      # (--locked is the flag that fails on that).
+      # deterministic CI. It also fails if pixi.toml was edited without
+      # re-running `pixi lock` (--frozen would silently ignore the edit).
       shell: bash
       run: |
-        pixi run --frozen --manifest-path test/holodeck/pixi.toml -- \
+        pixi run --locked --manifest-path test/holodeck/pixi.toml -- \
           samtools faidx /tmp/chr22/chr22.fa
 
     - name: Simulate chr22 reads with holodeck
@@ -158,7 +157,7 @@ runs:
       shell: bash
       run: |
         mkdir -p /tmp/chr22-sim
-        pixi run --frozen --manifest-path test/holodeck/pixi.toml -- \
+        pixi run --locked --manifest-path test/holodeck/pixi.toml -- \
           holodeck simulate \
             -r /tmp/chr22/chr22.fa \
             -o /tmp/chr22-sim/reads \
