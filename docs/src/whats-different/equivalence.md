@@ -189,7 +189,10 @@ interleaved `-p` input with both pairs and unpaired reads ([details](correctness
 The catalog is not the complete list of exceptions: some are listed only under
 [latent, opt-in, or per-architecture divergences](#divergences-that-are-latent-opt-in-or-per-architecture)
 below, such as the SAM text record of a read whose quality string holds a NUL byte
-([#865](https://github.com/fg-labs/bwa-mem3/pull/865)), and apply under `--compat` too. Almost all of
+([#865](https://github.com/fg-labs/bwa-mem3/pull/865)), and apply under `--compat` too. The exceptions
+an ordinary command line can reach are listed under
+[Where `--compat` output differs from its target](#compat-exceptions); one is mate rescue at an
+insertion gap open of 0, an upstream bug bwa-mem3 does not reproduce. Almost all of
 that is output shaping — the targets differ from each other and from the default only in
 tags and header — except on the records where the two upstreams themselves emit different
 alignments. bwa-mem2 advertises output identical to bwa, and two such records are known,
@@ -488,6 +491,61 @@ not reuse one hit's global alignment for another hit with an equal key when the 
 methylation hypothesis. Such a hit is scored on a CpG-labelled window, and the labels depend on the
 reference base on either side of the window and on the contig and `N`-run bounds, which the key
 does not hold, so each such hit is regenerated on its own. Every other hit is reused as before.
+
+### Where `--compat` output differs from its target {#compat-exceptions}
+
+`--compat` output is its target's, `@PG` excluded, except in the cases below, which an ordinary
+command line can reach. The list is not exhaustive. bwa-mem3 also keeps a number of upstream bug
+fixes under every target, `--compat` included. One concerns ordinary input, interleaved `-p` input
+with both pairs and unpaired reads
+([details](correctness.md#-p-split-a-pair-at-a-batch-boundary-after-an-unpaired-read-pr-971)); the
+others change output only on unusual input or scoring (a read base `-`, a mate-rescue window longer
+than 32767 rows, and others). Those are the entries marked
+"all targets including both `--compat` targets" under
+[Divergences that are latent, opt-in, or per-architecture](#divergences-that-are-latent-opt-in-or-per-architecture),
+which also carries the last case below. Mate rescue at an effective `-B 128` can differ too, with
+ordinary gap costs: bwa's 8-bit rescue (`ksw_u8`) stops early once its best score reaches 127, so a
+rescued mate's `XS` and `MAPQ` can differ from bwa
+([Correctness → #986](correctness.md#bsw8-mismatch-128)). That is a mate-rescue caveat, separate
+from #986's own fix to the arm64 extension kernel, which brings that path into agreement with bwa.
+And byte-identity is claimed only at gap costs that fit the alignment kernels' unsigned lanes:
+where `o_ins + e_ins` reaches 256 on the 8-bit kernel (65536 on the 16-bit one) the gap constants
+wrap, and output can differ at any insertion open
+([Correctness → #886](correctness.md#scalar-local-sw-missed-stripe-crossing-insertions-at-an-insertion-gap-open-of-0-pr-886),
+[Correctness → #897](correctness.md#mate-rescue-gap-costs)).
+
+- **A lever forced with `--compat-allow-divergent`.** Records can differ; the warning names the
+  lever (see the caveats above).
+- **An `@HD` in `-H`.** The header differs: the first `@HD` moves to the first line and any later
+  one is dropped. Records are unaffected. It warns at the default verbosity; with `-v 1` or `-v 0`
+  the header still differs but the warning is suppressed.
+- **Mate rescue at an insertion gap open of 0 (`-O x,0`, or `-O 0`).** This one is silent: `-O` is
+  the upstreams' own flag, so it is neither refused nor warned about. At an insertion gap open of
+  0, the striped local alignment (`ksw_align2`) stops too early and under-scores an insertion that
+  continues at least two query bases past a stripe boundary (one that ends on the first base past
+  it is still scored right). bwa 0.7.19 runs every mate rescue through it, and so do bwa-mem2
+  v2.2.1's builds below AVX-512BW; its AVX-512BW build rescues with batched kswv kernels instead,
+  which do not use `ksw_align2`. That is an upstream bug, and bwa-mem3 does not reproduce it in any
+  mode, `--compat` included: while the gap costs fit the kernel lanes and the rescue score stays
+  within 32767, its batched mate rescue always scored these alignments exactly, and
+  [#886](https://github.com/fg-labs/bwa-mem3/pull/886) fixed its own copy of the striped kernel.
+  So under `-O x,0` a mate the target leaves unmapped can be rescued, or a rescued mate can get a
+  different position, CIGAR, `AS`/`XS` or `MAPQ`, and its mate's record changes with it. A positive
+  insertion open is unaffected while `o_ins + e_ins` stays below 256 on the 8-bit kernel (65536 on
+  the 16-bit one), the default `-O 6` included
+  ([#987](https://github.com/fg-labs/bwa-mem3/pull/987)).
+
+The mate-rescue case was measured on 20,000 simulated pairs on a random 60 kb reference, built so
+that read 2 can be placed only by mate rescue: read 1 is an exact 150 bp copy, and read 2 is the
+reverse complement of the far 150 bp of a 300-500 bp fragment, with a substitution every 10-18
+bases (so it has no seed) and 1-4 insertions of 1-15 bases. `--compat=bwa-mem -O 6,0` against bwa
+0.7.19 `-O 6,0`, both at `-t 8` on Apple M1 Max (arm64, NEON): 12,452 of 40,000 records differ
+(11,085 on the mandatory fields), and bwa leaves 2,718 read 2s unmapped where bwa-mem3 leaves none.
+For example, bwa writes one read 2 as unmapped (flag 133), and bwa-mem3 places it as
+`94M2I1M1I1M1I1M3I2M5I39M1I1M1I6M5S`, `AS:i:86`. At `-O 6,6` the same comparison is
+byte-identical. That is the only cell measured here: the claims for bwa-mem2 v2.2.1 and for the
+x86 tiers follow from the shared `ksw_align2` source, and bwa-mem2's AVX-512BW build is expected
+not to show the divergence, by inspection of its kswv rescue.
 
 ## Degenerate numeric inputs (fail-fast, not silent)
 
@@ -888,7 +946,8 @@ The following changes can move alignments, scores, or MAPQ relative to upstream,
 - **`--meth` pairing of a negative-score end on aarch64 ([#659](https://github.com/fg-labs/bwa-mem3/pull/659), `--meth` only).** Under `--meth` a region can score below zero, and `mem_pair` read its packed score back zero-extended, so the pair score's `int` conversion overflowed: x86 builds never paired such a candidate, while aarch64 builds paired it at `MAPQ` 191/209 with no `AS`. All targets now score it as x86 did. bwa and bwa-mem2 have no `--meth`, and without it no region scores below zero, so this changes no record that either upstream could emit; x86 `--meth` output is byte-identical. See [Correctness → `--meth` pair with a negative-score end on aarch64](correctness.md#--meth-pair-with-a-negative-score-end-on-aarch64-pr-659). Separately, [#743](https://github.com/fg-labs/bwa-mem3/pull/743) defines the finite nonnegative pair-score boundary: scores above `INT32_MAX` now saturate at that limit before integer conversion; the unpaired alternative and MAPQ margins use wide arithmetic. This defines previously undefined high-score behavior, in both ordinary and `--meth` pairing, rather than claiming equivalence at that boundary. Because the pair score saturates while the unpaired alternative stays wide, saturation can conservatively lose proper-pair status: two ends scoring 1.1 billion each at the mean insert size with the default unpaired penalty are preferred unpaired. This policy does not preserve unbounded pair ordering at the overflow boundary. The shared single-end MAPQ calculation also widens the length-times-match product and bounds its default-model integer conversion; multiplicity corrections still precede final clipping. Paired tandem-repeat MAPQ caps are floored at zero when a competitor score exceeds the selected alignment's score, matching the single-end path instead of emitting a negative MAPQ. Other in-range pair-score/MAPQ rounding and negative/non-finite candidate handling are unchanged.
 - **`-B 128` mismatch on arm64 ([#986](https://github.com/fg-labs/bwa-mem3/pull/986), all targets including both `--compat` targets).** `-B` accepts an effective mismatch penalty up to 128, stored as -128 in the `int8` substitution matrix. The 128-bit 8-bit extension kernel scored a -128 mismatch as 0 (its bonus/penalty split wrapped in a signed byte, and the NEON diagonal kept that result on purpose), so at an effective `-B 128` (an explicit `-B 128`, or `-A` scaling that reaches it) arm64 output differed from x86 and from bwa and bwa-mem2. It now subtracts the full 128, as the scalar and 16-bit kernels, the AVX2 and AVX-512BW 8-bit kernels and bwa do. Only arm64 output changes: on x86 `mem` runs only the AVX2 or AVX-512BW tier, and the sse41/sse42/avx tiers that share the 128-bit kernel are below that floor. The old and new splits agree on every other score, so `-B 127` and below, the default included, are byte-identical by construction. See [Correctness → `-B 128` scored a mismatch as 0](correctness.md#bsw8-mismatch-128).
 - **An empty read's SEQ is written `*` ([#1008](https://github.com/fg-labs/bwa-mem3/pull/1008), all targets including both `--compat` targets).** bwa and bwa-mem2 write a read with no bases (as trimmers leave) with an empty SEQ column in SAM text, which SAM does not allow: htsjdk's strict SAM reader, Picard's default, rejects the record (`Empty field at position 9`), while htslib reads it as `*`. bwa-mem3 writes `*`, as its `--bam` output already stored it; QUAL was already `*`. Only the SEQ column of zero-length reads changes (an unmapped read, or the empty end of a pair, whose FLAG and mate fields are unchanged); every read with bases is byte-identical by construction, and `--bam` output is unchanged. See [Correctness → An empty read was written with an empty SEQ column](correctness.md#empty-read-seq).
-- **Scalar local SW exact at an insertion gap open of 0 ([#886](https://github.com/fg-labs/bwa-mem3/pull/886), all targets including both `--compat` targets).** The striped `ksw_u8`/`ksw_i16` kernels behind `ksw_align2` stopped their lazy-F loop too early at `-O x,0` and could under-score an insertion that crosses a stripe boundary; bwa and bwa-mem2 have the same kernels. bwa-mem3 now scores those alignments exactly, as its kswv rescue already did. When insertion gap costs fit the kernel's unsigned lane, only `-O x,0` can change: the `--meth` scalar mate rescue and conversion-blind reprice, mate rescue on a window longer than kswv can hold (see the #810 entry below), and the short-seed screen, which at the default `-W` runs only on reads longer than 724 bp. Positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger gap costs wrap, and their output can change too. This fix does not correct that pre-existing wrapping.
+- **Scalar local SW exact at an insertion gap open of 0 ([#886](https://github.com/fg-labs/bwa-mem3/pull/886), all targets including both `--compat` targets).** The striped `ksw_u8`/`ksw_i16` kernels behind `ksw_align2` stopped their lazy-F loop too early at `-O x,0` and could under-score an insertion that crosses a stripe boundary; bwa and bwa-mem2 have the same kernels. bwa-mem3 now scores those alignments exactly, as its kswv rescue already did. When insertion gap costs fit the kernel's unsigned lane, only `-O x,0` can change: the `--meth` scalar mate rescue and conversion-blind reprice, mate rescue on a window longer than kswv can hold (see the #810 entry below), and the short-seed screen, which at the default `-W` runs only on reads longer than 724 bp. Positive insertion opens are byte-identical by construction when `o_ins + e_ins` is below 256 on the 8-bit kernel or 65536 on the 16-bit one; larger gap costs wrap, and their output can change too. This fix does not correct that pre-existing wrapping. Those are the paths #886 changed relative to earlier bwa-mem3; relative to upstream, bwa-mem3's mate rescue at `-O x,0` differs on every rescue path, kswv included (next entry).
+- **Mate rescue at an insertion gap open of 0 ([#886](https://github.com/fg-labs/bwa-mem3/pull/886), [#987](https://github.com/fg-labs/bwa-mem3/pull/987), all targets including both `--compat` targets).** bwa 0.7.19 runs mate rescue through the striped `ksw_align2`, which at `-O x,0` under-scores an insertion that continues at least two query bases past a stripe boundary (the defect #886 fixed in bwa-mem3's copy), and so do bwa-mem2 v2.2.1's builds below AVX-512BW; its AVX-512BW build rescues with batched kswv kernels instead. While both gaps' costs fit the kernel lanes (each open-plus-extend sum below 256 on the 8-bit kernel, 65536 on the 16-bit one; at `-O x,0` the insertion sum is `e_ins`), bwa-mem3 scores those alignments exactly on every rescue path while the rescue score stays within 32767: the batched kswv kernels always did where they run, and the scalar path does since #886. A long mate at a large `-A` (6,554 bases or more at `-A 5`) can pass 32767; its job runs `ksw_align2`, which saturates there as bwa's does (see [Correctness → #890](correctness.md#mate-rescue-i16-saturation)). Past those sums `ksw_align2`'s own gap constants wrap, so its score is not exact (see [Correctness → #897](correctness.md#mate-rescue-gap-costs)). This is an upstream bug, so bwa-mem3 keeps the exact score in every mode and documents the divergence instead of reproducing it or warning: under `-O x,0`, `--compat` output can differ from its target, through a rescued mate's mapping, position, CIGAR, `AS`/`XS` or `MAPQ` and its mate's record. A positive insertion open is unaffected while `o_ins + e_ins` stays below 256 on the 8-bit kernel (65536 on the 16-bit one), the default included. The scope and the measurement are under [Where `--compat` output differs from its target](#compat-exceptions).
 - **Seeding correctness fixes ([#55](https://github.com/fg-labs/bwa-mem3/pull/55), [#73](https://github.com/fg-labs/bwa-mem3/pull/73), [#100](https://github.com/fg-labs/bwa-mem3/pull/100)).** These fix buffer sizing and a prefetch-mask precedence bug. They change alignments only where the old bug actually triggered (e.g. reads longer than 151 bp for [#55](https://github.com/fg-labs/bwa-mem3/pull/55); [#73](https://github.com/fg-labs/bwa-mem3/pull/73) is a prefetch hint with no semantic change).
 - **Opt-in MAPQ rescoring ([#56](https://github.com/fg-labs/bwa-mem3/pull/56), [#101](https://github.com/fg-labs/bwa-mem3/pull/101), [#118](https://github.com/fg-labs/bwa-mem3/pull/118), default-off).** `--supp-rep-hard-cap INT` forces MAPQ=0 on supplementary alignments anchored in repetitive seeds. With no flag the output is unchanged; [#101](https://github.com/fg-labs/bwa-mem3/pull/101) makes the flag actually take effect (it shipped as a silent no-op before), and [#118](https://github.com/fg-labs/bwa-mem3/pull/118) is its regression test. See [Features → `--supp-rep-hard-cap`](features.md).
 - **Input-order-independent tie-breaks ([#767](https://github.com/fg-labs/bwa-mem3/pull/767), opt-in via `--tie-break name`, default-off).** bwa and bwa-mem2 seed the equal-score tie-breaks (which equal-score region is primary, which equally good pairing is emitted) from the read's position in the input; the default `--tie-break index` does the same and is byte-identical. `--tie-break name` seeds them from a hash of the read name, so the choice no longer depends on input order, subsetting or sharding (paired-end also needs `-I`). Scores are unchanged, but on reads and pairs with tied alignments the chosen placement, and with it a mate's `AS`, MAPQ and proper-pair flag, a split read's primary segment and supplementary MAPQ cap, or whether a supplementary is emitted, can differ from upstream's. `--compat` refuses it (`--compat-allow-divergent` overrides).
