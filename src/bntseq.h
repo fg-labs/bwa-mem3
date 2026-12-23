@@ -183,6 +183,23 @@ extern "C" {
 	 * Otherwise a short static description of the first difference. Names and lengths are metadata checks, not content provenance: a same-length
 	 * sequence substitution may pass. */
 	const char *bns_meth_seed_mismatch(const bntseq_t *seed, const bntseq_t *orig);
+	/* The contig name and annotation of one FASTA record, from kseq's name and comment, as `index`
+	 * stores them; the --meth seed writer names its r/f contigs from the same name. kseq ends the
+	 * name at the first blank, so `> chr1 desc` and `>\tchr1` give an empty name and the comment
+	 * `chr1 desc`. An empty name takes the comment's first word (blanks before it skipped), and
+	 * the annotation is the rest less the one blank that ends the word, as kseq drops the one
+	 * blank that ends a name: `> chr1  desc` and `>chr1  desc` both give the annotation ` desc`.
+	 * A header with no word after its '>' (`>` alone, or blanks only) keeps the empty name a bare
+	 * '>' has always had. A non-empty name and its comment are returned as they are. Blanks are
+	 * the isspace() set, which kseq and the .ann reader split on. The name, and an empty name's
+	 * comment, end at a NUL byte, as the strdup() that stored them did, so a header whose name
+	 * starts with a NUL is read as a blank-led one. The pointers point into the inputs; a zero
+	 * anno_len means no annotation. */
+	typedef struct {
+		const char *name, *anno;
+		size_t name_len, anno_len;
+	} bns_fasta_header_t;
+	bns_fasta_header_t bns_fasta_header(const char *name, size_t name_len, const char *comment, size_t comment_len);
 	void bns_destroy(bntseq_t *bns);
 	int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only);
 	int bns_pos2rid(const bntseq_t *bns, int64_t pos_f);

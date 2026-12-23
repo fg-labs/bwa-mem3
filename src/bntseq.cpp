@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <zlib.h>
 #include <unistd.h>
 #include <errno.h>
@@ -303,6 +304,31 @@ const char *bns_meth_seed_mismatch(const bntseq_t *seed, const bntseq_t *orig)
 	return NULL;
 }
 
+bns_fasta_header_t bns_fasta_header(const char *name, size_t name_len, const char *comment, size_t comment_len)
+{
+	if (name == NULL) name = "", name_len = 0;
+	if (comment == NULL) comment = "", comment_len = 0; // kseq leaves it NULL until a header has one
+	// The name ends at a NUL byte, as the strdup() that stored it always made it end.
+	name_len = strnlen(name, name_len);
+	bns_fasta_header_t h = { name, comment, name_len, comment_len };
+	if (name_len > 0) return h;
+	// `> chr1 desc`: an empty name would be written to .ann as nothing, which the reader's %s skips.
+	// The comment ends at a NUL byte too, so that the name chosen from it is the one strndup() stores.
+	comment_len = strnlen(comment, comment_len);
+	size_t i = 0;
+	while (i < comment_len && isspace((unsigned char)comment[i])) ++i;
+	const size_t start = i;
+	while (i < comment_len && !isspace((unsigned char)comment[i])) ++i;
+	h.name = comment + start;
+	h.name_len = i - start;
+	// Drop the one blank that ends the word, as kseq drops the one that ends a name: `> chr1  desc`
+	// and `>chr1  desc` both keep the annotation ` desc`.
+	if (i < comment_len) ++i;
+	h.anno = comment + i;
+	h.anno_len = comment_len - i;
+	return h;
+}
+
 void bns_pac_path(char *out, size_t outsz, const char *prefix)
 {
 	bns_build_path(out, outsz, prefix, ".pac");
@@ -411,8 +437,10 @@ static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_
 		bns->anns = tmp;
 	}
 	p = bns->anns + bns->n_seqs;
-	p->name = strdup((char*)seq->name.s);
-	p->anno = seq->comment.l > 0? strdup((char*)seq->comment.s) : strdup("(null)");
+	const bns_fasta_header_t h = bns_fasta_header(seq->name.s, seq->name.l, seq->comment.s, seq->comment.l);
+	p->name = strndup(h.name, h.name_len);
+	p->anno = h.anno_len > 0? strndup(h.anno, h.anno_len) : strdup("(null)");
+	xassert(p->name != NULL && p->anno != NULL, "out of memory: contig name");
 	p->gi = 0; p->len = seq->seq.l;
 	p->offset = (bns->n_seqs == 0)? 0 : (p-1)->offset + (p-1)->len;
 	p->n_ambs = 0;
