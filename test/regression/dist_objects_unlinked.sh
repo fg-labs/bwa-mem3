@@ -2,10 +2,10 @@
 # test/regression/dist_objects_unlinked.sh
 #
 # The objects of a run split over several processes (the rank-side engine,
-# the batch-border search, the segment byte source, the SAM text sink, the
-# coordinator, the offset writer, the settings fingerprint, the MPI driver's
-# MPI-free parts and the test-only driver) are in libbwa.a for
-# the unit tests, but a default build must link none of them into bwa-mem3:
+# the batch-border search, the segment byte source, the BGZF block map, the
+# SAM text sink, the coordinator, the offset writer, the settings fingerprint,
+# the MPI driver's MPI-free parts and the test-only driver) are in libbwa.a
+# for the unit tests, but a default build must link none of them into bwa-mem3:
 # main_mem reaches them only through g_mem_dist (src/mem_dist.h), which a
 # default build never sets, so the linker leaves their archive members out.
 # Nothing else would notice one call from the default path pulling them in.
@@ -70,7 +70,7 @@ else
 fi
 
 # One defined symbol of each object, as a substring of its (mangled) name.
-symbols="cohort_engine cohort_scan_new read_source_new cohort_sink_new cohort_coord out_write_range"
+symbols="cohort_engine cohort_scan_new read_source_new bgzf_walk_new cohort_sink_new cohort_coord out_write_range"
 symbols+=" mem_dist_local_from_env dist_fingerprint_make mpi_spool_take"
 
 WORK="$(mktemp -d -t bwamem3-dist-objects-XXXXXX)"

@@ -3,6 +3,8 @@
 
 #include <cctype>
 #include <cinttypes>
+#include <climits>
+#include <cstdarg>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +25,9 @@
 
 #include "rescue_env.h"
 #include "io_utils.h"
+#include "read_source.h"
+
+#include <libdeflate.h>
 
 namespace {
 
@@ -437,11 +442,19 @@ int mpi_spool_take(mpi_spool_t *s, uint64_t ubeg, uint64_t uend, char **out)
     char *taken = (char *)malloc(n);
     if (taken == NULL) return ENOMEM;
     memcpy(taken, s->buf + s->head, n);
+    (void)mpi_spool_discard(s, ubeg, uend);   // checked above
+    *out = taken;
+    return 0;
+}
+
+int mpi_spool_discard(mpi_spool_t *s, uint64_t ubeg, uint64_t uend)
+{
+    if (ubeg != s->base || uend < ubeg || uend - ubeg > s->len) return -1;
+    const size_t n = (size_t)(uend - ubeg);
     s->head += n;
     s->len -= n;
     if (s->len == 0) s->head = 0;
     s->base = uend;
-    *out = taken;
     return 0;
 }
 
@@ -450,4 +463,182 @@ void mpi_spool_free(mpi_spool_t *s)
     free(s->buf);
     s->buf = NULL;
     s->head = s->len = s->cap = 0;
+}
+
+/* ---- The scanner's view of one input ------------------------------------------- */
+
+static std::string fmt_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static std::string fmt_err(const char *fmt, ...)
+{
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    return b;
+}
+
+int mpi_input_spool_add(mpi_input_spool_t *s, const void *p, size_t n, mpi_walk_stop_t *stop, std::string *err)
+{
+    if (n == 0) return 0;
+    const uint64_t at = s->end;
+    s->end += (uint64_t)n;
+    int found = 0;
+    if (s->walk != NULL && s->keep_from == UINT64_MAX) {
+        /* Walk every block that starts at or before the last byte just read,
+         * so where the map ends is known before a byte past it is handed out. */
+        const uint64_t upto = s->end - 1;
+        if (bgzf_walk_to(s->walk, upto) != 0) {
+            *err = std::string("reading its BGZF block headers failed: ") + bgzf_walk_error(s->walk);
+            return -1;
+        }
+        uint64_t u = 0, c = 0;
+        const char *why = NULL;
+        const bgzf_walk_state_t st = bgzf_walk_state(s->walk, &u, &c, &why);
+        if (st == BGZF_WALK_EOF && u <= upto) {
+            *err = fmt_err("the reader read past the end of its BGZF block map (%llu bytes of text): the file "
+                           "changed while it was read, or the block map disagrees with the reader",
+                           (unsigned long long)u);
+            return -1;
+        }
+        if (st == BGZF_WALK_STOP) {
+            /* Every earlier call walked all its bytes, so u is at or past `at`. */
+            s->keep_from = u;
+            s->held.base = u;   /* nothing was held: keep_from was UINT64_MAX */
+            stop->text_offset = u;
+            stop->file_offset = c;
+            stop->why = why;
+            found = 1;
+        }
+    }
+    if (s->end <= s->keep_from) return found;   /* counted only */
+    const uint64_t from = at > s->keep_from ? at : s->keep_from;
+    if (mpi_spool_append(&s->held, (const char *)p + (from - at), (size_t)(s->end - from)) != 0) {
+        *err = fmt_err("out of memory reading the input (%zu bytes held)", s->held.len);
+        return -1;
+    }
+    return found;
+}
+
+int mpi_input_spool_take(mpi_input_spool_t *s, uint64_t ubeg, uint64_t uend, mpi_in_entry_t *in, char **out,
+                         std::string *err)
+{
+    *out = NULL;
+    memset(in, 0, sizeof(*in));
+    if (ubeg != s->base || uend < ubeg || uend > s->end) {
+        *err = fmt_err("batch range [%llu, %llu) is not within the %llu bytes read from %llu",
+                       (unsigned long long)ubeg, (unsigned long long)uend,
+                       (unsigned long long)(s->end - s->base), (unsigned long long)s->base);
+        return -1;
+    }
+    s->base = uend;
+    if (ubeg >= s->keep_from) {
+        in->how = MPI_IN_FED;
+        const int rc = mpi_spool_take(&s->held, ubeg, uend, out);
+        if (rc == ENOMEM) *err = "out of memory reading the input";
+        else if (rc != 0)
+            *err = fmt_err("the fed batch [%llu, %llu) is not the next %zu bytes held from %llu",
+                           (unsigned long long)ubeg, (unsigned long long)uend, s->held.len,
+                           (unsigned long long)s->held.base);
+        return rc == 0 ? 0 : -1;
+    }
+    if (uend > s->keep_from) {   /* direct BGZF, reading on past the block map: drop what it covers */
+        if (mpi_spool_discard(&s->held, s->held.base, uend) != 0) {
+            *err = "the held bytes do not start where its BGZF block map ends";
+            return -1;
+        }
+    }
+    if (s->walk == NULL) {
+        in->how = MPI_IN_PLAIN;
+        return 0;
+    }
+    in->how = MPI_IN_BGZF;
+    const int rc = bgzf_walk_locate(s->walk, ubeg, &in->coff, &in->skip);
+    if (rc != 0) {
+        *err = fmt_err("no BGZF block to start reading byte %llu of its text at: %s", (unsigned long long)ubeg,
+                       rc < 0 ? bgzf_walk_error(s->walk) : "its block map ends before it");
+        return -1;
+    }
+    return 0;
+}
+
+void mpi_input_spool_free(mpi_input_spool_t *s)
+{
+    mpi_spool_free(&s->held);
+}
+
+namespace {
+struct one_segment_t {
+    rs_segment_t seg;
+    bool given;
+};
+int give_one_segment(void *ctx, rs_segment_t *out)
+{
+    one_segment_t *o = static_cast<one_segment_t *>(ctx);
+    if (o->given) {
+        out->kind = RS_SEG_END;
+        return 0;
+    }
+    *out = o->seg;
+    o->given = true;
+    return 0;
+}
+}  // namespace
+
+int mpi_crc_bgzf_range(int fd, uint64_t coff, uint64_t skip, uint64_t len, uint32_t *crc)
+{
+    if (len > SIZE_MAX) return -1;
+    one_segment_t one;
+    memset(&one, 0, sizeof(one));
+    one.seg.kind = RS_SEG_FILE_BGZF;
+    one.seg.fd = fd;
+    one.seg.offset = coff;
+    one.seg.skip = skip;
+    one.seg.len = (size_t)len;
+    one.seg.input_start = 1;   /* bytes only: no record-head check */
+    read_source_t *source = read_source_new(give_one_segment, &one);
+    std::vector<unsigned char> buf((size_t)1 << 20);
+    uint32_t c = 0;
+    int got, rc = 0;
+    while ((got = read_source_read(source, buf.data(), (int)buf.size())) != 0) {
+        if (got == FR_SRC_BREAK) continue;
+        if (got < 0) {
+            rc = -1;
+            break;
+        }
+        c = libdeflate_crc32(c, buf.data(), (size_t)got);
+    }
+    read_source_free(source);
+    if (rc == 0) *crc = c;
+    return rc;
+}
+
+int mpi_reopen_independent(const char *path, int scanner_fd, const struct stat *st, const char **why)
+{
+    const int f = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    struct stat again;
+    if (f < 0 || fstat(f, &again) != 0 || !S_ISREG(again.st_mode) || again.st_dev != st->st_dev ||
+        again.st_ino != st->st_ino) {
+        if (f >= 0) close(f);
+        *why = "its path no longer names the file opened";
+        return -1;
+    }
+    const off_t scanner_at = lseek(scanner_fd, 0, SEEK_CUR);
+    if (scanner_at <= 0) {
+        close(f);
+        *why = "its reader's position in it cannot be read";
+        return -1;
+    }
+    if (lseek(f, 0, SEEK_CUR) != 0) {   /* the scanner's own open file description */
+        close(f);
+        *why = "its path opens the descriptor the input was read through, not the file (as /dev/stdin may)";
+        return -1;
+    }
+    const int fl = fcntl(f, F_GETFL);
+    if (fl < 0 || fcntl(f, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+        close(f);
+        *why = "its descriptor cannot be made blocking";
+        return -1;
+    }
+    return f;
 }

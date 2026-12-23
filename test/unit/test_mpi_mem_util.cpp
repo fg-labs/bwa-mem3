@@ -89,6 +89,77 @@ bool put(const std::string &path, const void *data, size_t n)
     return close(fd) == 0 && ok;
 }
 
+
+// A bitwise CRC-32 (zlib's): an oracle independent of the library's.
+uint32_t crc32_ref(const unsigned char *p, size_t n)
+{
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= p[i];
+        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
+
+// A BGZF file written block by block (stored deflate), recording each block's
+// file and text offsets. flags_extra adds header flags to a block's FLG.
+struct bgzf_file_t {
+    std::string file, text;
+    std::vector<uint64_t> coff, uoff;
+    void block(const std::string &t, unsigned flags_extra = 0)
+    {
+        coff.push_back(file.size());
+        uoff.push_back(text.size());
+        const size_t n = t.size();
+        std::string cdata;
+        cdata += (char)0x01;   // final, stored
+        cdata += (char)(n & 0xff);
+        cdata += (char)((n >> 8) & 0xff);
+        cdata += (char)(~n & 0xff);
+        cdata += (char)((~n >> 8) & 0xff);
+        cdata += t;
+        const size_t bsize = 12 + 6 + cdata.size() + 8 - 1;
+        const unsigned char head[] = {0x1f, 0x8b, 0x08, (unsigned char)(0x04 | flags_extra), 0, 0, 0, 0, 0, 0xff,
+                                      6, 0, 'B', 'C', 2, 0, (unsigned char)(bsize & 0xff),
+                                      (unsigned char)(bsize >> 8)};
+        file.append((const char *)head, sizeof(head));
+        file += cdata;
+        const uint32_t crc = crc32_ref((const unsigned char *)t.data(), n);
+        for (int k = 0; k < 4; ++k) file += (char)((crc >> (8 * k)) & 0xff);
+        for (int k = 0; k < 4; ++k) file += (char)((n >> (8 * k)) & 0xff);
+        text += t;
+    }
+};
+
+std::string text_of(size_t n, char seed)
+{
+    std::string t(n, 'A');
+    for (size_t i = 0; i < n; ++i) t[i] = "ACGT\n"[(i * 7 + (size_t)seed) % 5];
+    return t;
+}
+
+// A descriptor closed when the case ends, however it ends (a failed REQUIRE
+// included).
+struct owned_fd_t {
+    int fd;
+    explicit owned_fd_t(int f) : fd(f) {}
+    ~owned_fd_t()
+    {
+        if (fd >= 0) close(fd);
+    }
+    owned_fd_t(const owned_fd_t &) = delete;
+    owned_fd_t &operator=(const owned_fd_t &) = delete;
+};
+
+// The file `name` in `dir` (which removes it when the case ends), holding
+// `bytes`, open for reading.
+int temp_fd(const bwa_tests::TempDir &dir, const std::string &name, const std::string &bytes)
+{
+    dir.write(name, bytes);
+    const int fd = open(dir.file(name).c_str(), O_RDONLY | O_CLOEXEC);
+    REQUIRE(fd >= 0);
+    return fd;
+}
 }  // namespace
 
 TEST_SUITE("unit/mpi_mem_util")
@@ -1047,6 +1118,32 @@ TEST_CASE("mpi_mem_util: the spool hands out the input's bytes in order") {
     CHECK(s.buf == NULL);
 }
 
+TEST_CASE("mpi_mem_util: a discard drops the next bytes in place, as a take would") {
+    mpi_spool_t s;
+    const std::string in = "@r1\nACGT\n+\nIIII\n@r2\nTTTT\n+\nIIII\n";
+    REQUIRE(mpi_spool_append(&s, in.data(), in.size()) == 0);
+    const char *const buf = s.buf;
+    // Only the next bytes held: not another start, nor past what is held.
+    CHECK(mpi_spool_discard(&s, 1, 16) == -1);
+    CHECK(mpi_spool_discard(&s, 0, in.size() + 1) == -1);
+    CHECK(mpi_spool_discard(&s, 16, 0) == -1);
+    CHECK(s.base == 0);
+    CHECK(s.len == in.size());
+    REQUIRE(mpi_spool_discard(&s, 0, 0) == 0);
+    REQUIRE(mpi_spool_discard(&s, 0, 16) == 0);
+    CHECK(s.buf == buf);   // nothing moved or allocated
+    CHECK(s.base == 16);
+    CHECK(s.len == in.size() - 16);
+    // A take goes on from there.
+    char *out = NULL;
+    REQUIRE(mpi_spool_take(&s, 16, in.size(), &out) == 0);
+    REQUIRE(out != NULL);
+    CHECK(std::string(out, in.size() - 16) == in.substr(16));
+    free(out);
+    CHECK(s.len == 0);
+    mpi_spool_free(&s);
+}
+
 TEST_CASE("mpi_mem_util: a take copies its batch only, and appends reuse the room taken") {
     mpi_spool_t s;
     // One large read, then many small batches off its front: the held bytes
@@ -1083,6 +1180,203 @@ TEST_CASE("mpi_mem_util: a take copies its batch only, and appends reuse the roo
     mpi_spool_free(&s);
 }
 
+TEST_CASE("mpi_mem_util: a direct BGZF input is read directly up to where its block map ends, then fed") {
+    // Blocks 0 and 1 are entry points; member 2 has FNAME set as well as
+    // FEXTRA, so the reader leaves it to its gzip decoder and the walk stops
+    // there; another member follows it. Only the walk reads this file.
+    bgzf_file_t z;
+    z.block(text_of(1000, 1));
+    z.block(text_of(900, 2));
+    z.block(text_of(800, 3), 0x08);
+    z.block(text_of(700, 4));
+    const uint64_t U = z.uoff[2];
+    bwa_tests::TempDir dir("mpi-bgzf");   // removes the file however the case ends
+    const owned_fd_t file(temp_fd(dir, "in.gz", z.file));
+    const int fd = file.fd;
+    bgzf_walk_t *w = bgzf_walk_new(fd);
+    mpi_input_spool_t s;
+    s.walk = w;
+    s.keep_from = UINT64_MAX;
+    mpi_walk_stop_t stop;
+    std::string e;
+    // Reads in pieces that cross block borders, as the parser asks for them.
+    // keep_from is found in the read that reaches past the stop, mid-read.
+    REQUIRE(mpi_input_spool_add(&s, z.text.data(), 600, &stop, &e) == 0);
+    REQUIRE(mpi_input_spool_add(&s, z.text.data() + 600, (size_t)(U - 5 - 600), &stop, &e) == 0);
+    CHECK(s.keep_from == UINT64_MAX);
+    CHECK(s.held.len == 0);
+    REQUIRE(mpi_input_spool_add(&s, z.text.data() + U - 5, 30, &stop, &e) == 1);
+    CHECK(s.keep_from == U);
+    CHECK(stop.text_offset == U);
+    CHECK(stop.file_offset == z.coff[2]);
+    REQUIRE(stop.why != nullptr);
+    CHECK(std::string(stop.why) == "a gzip member with header flags other than FEXTRA");
+    CHECK(s.held.base == U);
+    CHECK(s.held.len == 25);   // the bytes of that read at and past U
+    REQUIRE(mpi_input_spool_add(&s, z.text.data() + U + 25, z.text.size() - (size_t)(U + 25), &stop, &e) == 0);
+    CHECK(s.held.len == z.text.size() - U);
+
+    mpi_in_entry_t in;
+    char *out = nullptr;
+    // A batch inside block 1 is entered at block 1.
+    REQUIRE(mpi_input_spool_take(&s, 0, 1200, &in, &out, &e) == 0);
+    CHECK(in.how == MPI_IN_BGZF);
+    CHECK(in.coff == z.coff[0]);
+    CHECK(in.skip == 0);
+    CHECK(out == nullptr);
+    // A batch that starts before U and ends past it is still read directly
+    // (from block 1), and the held bytes it covers are dropped.
+    REQUIRE(mpi_input_spool_take(&s, 1200, U + 100, &in, &out, &e) == 0);
+    CHECK(in.how == MPI_IN_BGZF);
+    CHECK(in.coff == z.coff[1]);
+    CHECK(in.skip == 200);
+    CHECK(out == nullptr);
+    CHECK(s.held.base == U + 100);
+    // The batches from there on are fed, with exactly their text.
+    REQUIRE(mpi_input_spool_take(&s, U + 100, U + 400, &in, &out, &e) == 0);
+    CHECK(in.how == MPI_IN_FED);
+    REQUIRE(out != nullptr);
+    CHECK(std::string(out, 300) == z.text.substr((size_t)U + 100, 300));
+    free(out);
+    // Not the next range: refused, with a message.
+    CHECK(mpi_input_spool_take(&s, U + 401, U + 500, &in, &out, &e) == -1);
+    CHECK(e.find("is not within the") != std::string::npos);
+    mpi_input_spool_free(&s);
+    bgzf_walk_free(w);
+}
+
+TEST_CASE("mpi_mem_util: a fed batch that starts exactly where the block map ends") {
+    bgzf_file_t z;
+    z.block(text_of(500, 1));
+    z.block(text_of(400, 2), 0x08);
+    const uint64_t U = z.uoff[1];
+    bwa_tests::TempDir dir("mpi-bgzf");   // removes the file however the case ends
+    const owned_fd_t file(temp_fd(dir, "in.gz", z.file));
+    const int fd = file.fd;
+    bgzf_walk_t *w = bgzf_walk_new(fd);
+    mpi_input_spool_t s;
+    s.walk = w;
+    s.keep_from = UINT64_MAX;
+    mpi_walk_stop_t stop;
+    std::string e;
+    REQUIRE(mpi_input_spool_add(&s, z.text.data(), z.text.size(), &stop, &e) == 1);
+    CHECK(s.keep_from == U);
+    mpi_in_entry_t in;
+    char *out = nullptr;
+    REQUIRE(mpi_input_spool_take(&s, 0, U, &in, &out, &e) == 0);
+    CHECK(in.how == MPI_IN_BGZF);
+    CHECK(s.held.base == U);   // nothing dropped: the range ends where the map does
+    REQUIRE(mpi_input_spool_take(&s, U, z.text.size(), &in, &out, &e) == 0);
+    CHECK(in.how == MPI_IN_FED);
+    REQUIRE(out != nullptr);
+    CHECK(std::string(out, z.text.size() - U) == z.text.substr((size_t)U));
+    free(out);
+    mpi_input_spool_free(&s);
+    bgzf_walk_free(w);
+}
+
+TEST_CASE("mpi_mem_util: fed and plain direct inputs, and a reader that reads past the block map") {
+    std::string e;
+    mpi_walk_stop_t stop;
+    mpi_in_entry_t in;
+    char *out = nullptr;
+    // Fed: every byte held and handed out.
+    mpi_input_spool_t fed;
+    REQUIRE(mpi_input_spool_add(&fed, "@r\nAC\n+\nII\n", 11, &stop, &e) == 0);
+    REQUIRE(mpi_input_spool_take(&fed, 0, 11, &in, &out, &e) == 0);
+    CHECK(in.how == MPI_IN_FED);
+    REQUIRE(out != nullptr);
+    CHECK(std::string(out, 11) == "@r\nAC\n+\nII\n");
+    free(out);
+    mpi_input_spool_free(&fed);
+    // Plain direct: nothing held, ranges checked.
+    mpi_input_spool_t plain;
+    plain.keep_from = UINT64_MAX;
+    REQUIRE(mpi_input_spool_add(&plain, "0123456789", 10, &stop, &e) == 0);
+    CHECK(plain.held.len == 0);
+    REQUIRE(mpi_input_spool_take(&plain, 0, 4, &in, &out, &e) == 0);
+    CHECK(in.how == MPI_IN_PLAIN);
+    CHECK(out == nullptr);
+    CHECK(mpi_input_spool_take(&plain, 4, 11, &in, &out, &e) == -1);
+    mpi_input_spool_free(&plain);
+    // More bytes than the BGZF blocks hold: the reader and the map disagree.
+    bgzf_file_t z;
+    z.block(text_of(300, 1));
+    bwa_tests::TempDir dir("mpi-bgzf");   // removes the file however the case ends
+    const owned_fd_t file(temp_fd(dir, "in.gz", z.file));
+    const int fd = file.fd;
+    bgzf_walk_t *w = bgzf_walk_new(fd);
+    mpi_input_spool_t s;
+    s.walk = w;
+    s.keep_from = UINT64_MAX;
+    std::string more = z.text + "extra";
+    CHECK(mpi_input_spool_add(&s, more.data(), more.size(), &stop, &e) == -1);
+    CHECK(e.find("read past the end of its BGZF block map") != std::string::npos);
+    mpi_input_spool_free(&s);
+    bgzf_walk_free(w);
+}
+
+TEST_CASE("mpi_mem_util: the CRC-32 of a BGZF range is of its decompressed bytes only") {
+    bgzf_file_t z;
+    z.block(text_of(1000, 1));
+    z.block(text_of(900, 2));
+    bwa_tests::TempDir dir("mpi-bgzf");   // removes the file however the case ends
+    const owned_fd_t file(temp_fd(dir, "in.gz", z.file));
+    const int fd = file.fd;
+    uint32_t crc = 0;
+    REQUIRE(mpi_crc_bgzf_range(fd, z.coff[0], 700, 800, &crc) == 0);
+    CHECK(crc == crc32_ref((const unsigned char *)z.text.data() + 700, 800));
+    REQUIRE(mpi_crc_bgzf_range(fd, z.coff[1], 0, 0, &crc) == 0);
+    CHECK(crc == 0);
+    CHECK(mpi_crc_bgzf_range(fd, z.coff[0] + 1, 0, 10, &crc) == -1);   // not a block start
+}
+
+TEST_CASE("mpi_mem_util: a reopened BGZF input needs an open file description of its own") {
+    bgzf_file_t z;
+    z.block(text_of(1000, 1));
+    bwa_tests::TempDir dir("mpi-reopen");   // removes the files however the case ends
+    const std::string path = dir.file("in.gz");
+    const owned_fd_t scanner_fd(temp_fd(dir, "in.gz", z.file));
+    const int scanner = scanner_fd.fd;
+    char hdr[18];
+    REQUIRE(read(scanner, hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));   // as fast_reader_dopen has
+    struct stat st;
+    REQUIRE(fstat(scanner, &st) == 0);
+    const char *why = nullptr;
+    // The path: a description of its own, at 0, blocking.
+    const owned_fd_t f_fd(mpi_reopen_independent(path.c_str(), scanner, &st, &why));
+    const int f = f_fd.fd;
+    REQUIRE(f >= 0);
+    CHECK(lseek(f, 0, SEEK_CUR) == 0);
+    CHECK((fcntl(f, F_GETFL) & O_NONBLOCK) == 0);
+    REQUIRE(lseek(f, 500, SEEK_SET) == 500);
+    CHECK(lseek(scanner, 0, SEEK_CUR) == 18);
+    // /dev/fd/N: on macOS and BSD the scanner's own description, which must be
+    // refused; where it is a new description (Linux), it must be independent.
+    const std::string devfd = "/dev/fd/" + std::to_string(scanner);
+    const owned_fd_t g_fd(mpi_reopen_independent(devfd.c_str(), scanner, &st, &why));
+    const int g = g_fd.fd;
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    CHECK(g == -1);
+    REQUIRE(why != nullptr);
+    CHECK(std::string(why).find("not the file") != std::string::npos);
+#endif
+    if (g >= 0) {
+        REQUIRE(lseek(g, 700, SEEK_SET) == 700);
+        CHECK(lseek(scanner, 0, SEEK_CUR) == 18);
+    }
+    // Another file at the path: refused by the identity check alone (other
+    // has read its header, as the scanner had, so its position is no reason).
+    const owned_fd_t other_fd(temp_fd(dir, "other.gz", z.file));
+    const int other = other_fd.fd;
+    REQUIRE(read(other, hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+    struct stat ost;
+    REQUIRE(fstat(other, &ost) == 0);
+    why = nullptr;
+    CHECK(mpi_reopen_independent(path.c_str(), other, &ost, &why) == -1);
+    REQUIRE(why != nullptr);
+    CHECK(std::string(why) == "its path no longer names the file opened");
+}
 TEST_CASE("mpi_mem_util: temporary cleanup rejects a different file already present at its identity check") {
     bwa_tests::TempDir dir("mpi-peer-rm");
     const std::string path = dir.file("out.mpi-tmp.1");
