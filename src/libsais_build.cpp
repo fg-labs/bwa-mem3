@@ -1,5 +1,6 @@
 #include "libsais_build.h"
 
+#include "blockbwt.h"
 #include "fm_index_writer.h"
 #include "index_prelude.h"
 #include "io_utils.h"
@@ -8,6 +9,7 @@
 #include "system.h"
 #include "utils.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -41,6 +43,8 @@ extern "C" {
 # undef SA_MACRO_PUSHED
 #endif
 
+extern int bwa_verbose;
+
 namespace {
 
 using clock_t_ = std::chrono::steady_clock;
@@ -73,7 +77,8 @@ void write_doubled_pac(const char* fwd_pac_path, int64_t l_pac,
                        const char* out_path, int num_threads)
 {
     PackedText fwd(fwd_pac_path, l_pac);
-    int64_t doubled = 2 * l_pac;
+    const DoubledText text(fwd);
+    int64_t doubled = text.length();
     int64_t nbytes  = (doubled + 3) / 4;
     // Default-init via new[]: every byte is unconditionally overwritten in
     // the parallel loop below, so the value-init zero-fill that
@@ -84,13 +89,6 @@ void write_doubled_pac(const char* fwd_pac_path, int64_t l_pac,
     std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t)nbytes]);
     if (!buf) err_fatal(__func__, "out of memory: %lld bytes for the 2-bit pack buffer", (long long)nbytes);
 
-    auto base_at = [&](int64_t idx) -> uint8_t {
-        // Forward half: fwd[idx]. RC half: complement of fwd[l_pac-1-(idx-l_pac)].
-        if (idx < l_pac) return fwd.get_base(idx);
-        int64_t src = l_pac - 1 - (idx - l_pac);
-        return (uint8_t)(3u - fwd.get_base(src));
-    };
-
 #ifdef _OPENMP
     #pragma omp parallel for num_threads(num_threads) schedule(static)
 #endif
@@ -99,7 +97,7 @@ void write_doubled_pac(const char* fwd_pac_path, int64_t l_pac,
         for (int k = 0; k < 4; ++k) {
             int64_t idx = by * 4 + k;
             if (idx >= doubled) break;
-            uint8_t base = base_at(idx);
+            uint8_t base = text.get_base(idx);
             b |= (uint8_t)(base << ((3 - k) << 1));
         }
         buf[(size_t)by] = b;
@@ -131,6 +129,54 @@ std::string resolve_tmpdir(const LibsaisBuildOpts& opts) {
     return std::string("/tmp");
 }
 
+// Build the index by sorting about `block` suffixes of the doubled text at a time.
+void build_by_blocks(const char* prefix, int64_t N, int64_t block, int T, const LibsaisBuildOpts& opts)
+{
+    auto t0 = clock_t_::now();
+    const int64_t n_word = (N + 31) / 32;
+    // calloc: blockbwt_build needs the words past the end to be zero
+    std::unique_ptr<uint64_t, decltype(&std::free)> text(
+        (uint64_t*)std::calloc((size_t)(N / 32 + 3), sizeof(uint64_t)), &std::free);
+    if (!text) err_fatal(__func__, "out of memory: %lld bytes for the 2-bit text", (long long)(N / 4));
+    {
+        PackedText fwd(std::string(prefix) + ".pac", N / 2);
+        const DoubledText doubled(fwd);
+        if (opts.emit_unpacked_ref && emit_0123(doubled, prefix, T) != 0)
+            err_fatal(__func__, "emit_0123 failed");
+        uint64_t* t = text.get();
+#ifdef _OPENMP
+        #pragma omp parallel for num_threads(T) schedule(static)
+#endif
+        for (int64_t w = 0; w < n_word; ++w) {
+            uint64_t x = 0;
+            for (int64_t i = w * 32; i < w * 32 + 32; ++i)
+                x = x << 2 | (i < N ? doubled.get_base(i) : 0u);
+            t[w] = x;
+        }
+    }
+    blockbwt_t b;
+    int rc = blockbwt_build(text.get(), N, block, opts.sa_compx, T, bwa_verbose >= 3, &b);
+    text.reset();
+    if (rc == -1)
+        err_fatal(__func__, "out of memory sorting the suffixes of %lld bases of doubled text in batches "
+                  "(estimated peak ~%s)", (long long)N, fmt_bytes(libsais_estimate_peak_bytes(N, opts)).c_str());
+    if (rc == -3)
+        err_fatal(__func__, "internal error: a part of the batched sort did not get as many suffixes "
+                  "as were counted for it; this FM index was not written");
+    if (rc != 0)
+        err_fatal(__func__, "cannot sort the suffixes of %lld bases of doubled text in batches "
+                  "(the limit is about 600 billion)", (long long)N);
+
+    int64_t sentinel_index = -1;
+    auto t1 = clock_t_::now();
+    write_fm_index_blockbwt((std::string(prefix) + ".bwt.2bit.64").c_str(), &b,
+                            &sentinel_index, T);
+    std::free(b.bwt);
+    std::free(b.ssa);
+    std::fprintf(stderr, "[index_build] FM-index write %.2fs, sentinel_index=%lld; total %.2fs\n",
+                 elapsed_since(t1), (long long)sentinel_index, elapsed_since(t0));
+}
+
 } // anonymous namespace
 
 bool libsais_sa_is_64bit(int64_t N) {
@@ -138,7 +184,15 @@ bool libsais_sa_is_64bit(int64_t N) {
     return (N + 1) >= kSais32Threshold;
 }
 
-int64_t libsais_estimate_peak_bytes(int64_t N) {
+static int64_t default_batch(int64_t N) { return N / 8 + 1; } // eight batches
+
+// Suffixes to sort at once when building by blocks; 0 builds a full suffix array.
+static int64_t sa_block(int64_t N, const LibsaisBuildOpts& opts) {
+    if (opts.sa_block >= 0) return opts.sa_block;
+    return libsais_sa_is_64bit(N) ? default_batch(N) : 0;
+}
+
+int64_t libsais_estimate_peak_bytes(int64_t N, const LibsaisBuildOpts& opts) {
     // Per-base cost, calibrated against measured peak RSS rather than derived
     // from the buffer arithmetic alone (buf is 1 B/base, the SA 4 or 8, and
     // libsais's aux arrays plus the OMP/allocator arenas add the rest).
@@ -156,6 +210,8 @@ int64_t libsais_estimate_peak_bytes(int64_t N) {
     //   int32 SA      5.90 B         7.07 B          8         1.36 / 1.13
     //   int64 SA      9.84 B        10.04 B         12         1.22 / 1.20
     //
+    // (Only BWA_INDEX_SA_BLOCK=0 still builds an int64 SA.)
+    //
     // The int32 constant was 6, i.e. only 1.02x over a single build's own peak
     // and *below* the --meth process peak -- so a small-reference `--meth` build
     // could exceed its budget by ~17% while every individual estimate cleared
@@ -163,13 +219,37 @@ int64_t libsais_estimate_peak_bytes(int64_t N) {
     // why the defect was confined to the int32 path. 8 restores a comparable
     // margin; no --meth-specific term is needed, and none is wanted, since the
     // carry-over measures as bounded rather than proportional.
-    return (N + 1) * (libsais_sa_is_64bit(N) ? 12 : 8);
+    //
+    // By blocks, the batch of suffixes costs 1 B/base, scattering it, then sorting its
+    // parts, up to 0.5 more, the text and the BWT 0.25 each, the rank sample 0.22, and
+    // the sampled SA 8 B per stored row, however repetitive the reference is and however
+    // many threads (one per 16 Mbases at most). Worst measured peak: 3.63 B/base for
+    // an estimate of 4 at -u 3, and 10.20 for 11 at -u 0. For a text of one base,
+    // macOS reports 4.5, as its maximum RSS also counts pages freed since.
+    //
+    // A batch over the default (BWA_INDEX_SA_BLOCK, for tests) adds the 14 B per
+    // suffix that blockbwt.h gives for one. A forced batch on a small text has fixed
+    // buffers on top, about 9 MB per thread, which are not counted.
+    const int64_t block = sa_block(N, opts);
+    if (block <= 0) return (N + 1) * (libsais_sa_is_64bit(N) ? 12 : 8);
+    const int64_t extra = std::max<int64_t>(0, std::min(block, N) - default_batch(N));
+    return (N + 1) * 3 + ((N >> opts.sa_compx) + 1) * 8 + extra * 14;
+}
+
+MethBudget libsais_meth_budget(int64_t l_pac, const LibsaisBuildOpts& opts) {
+    MethBudget b;
+    b.orig_bytes = libsais_estimate_peak_bytes(2 * l_pac, opts);
+    b.seed_bytes = libsais_estimate_peak_bytes(4 * l_pac, opts);
+    b.need_bytes = std::max(b.seed_bytes, b.orig_bytes);
+    // The two are equal, to a few bytes, when only the seed is sorted in batches.
+    b.seed_dominates = b.seed_bytes > b.orig_bytes + b.orig_bytes / 100;
+    b.ref_bases = b.seed_dominates ? 2 * l_pac : l_pac;
+    return b;
 }
 
 void libsais_report_budget_shortfall(const char* what, int64_t need_bytes,
                                      int64_t budget_bytes, bool budget_user_specified,
                                      int64_t ref_bases) {
-    const bool use_int64_sa = libsais_sa_is_64bit(2 * ref_bases);
     // Round the --max-memory suggestion up to a whole unit the flag accepts, in
     // the unit the requirement actually lands in: ceil-to-GiB overshoots ~44x on
     // a 23 MiB requirement.
@@ -179,10 +259,9 @@ void libsais_report_budget_shortfall(const char* what, int64_t need_bytes,
     const char      suggest_sfx = suggest_g ? 'G' : 'M';
 
     std::fprintf(stderr,
-            "ERROR: %s needs ~%s (%d-bit SA) to index a %s reference; "
+            "ERROR: %s needs ~%s to index a %s reference; "
             "--max-memory is %s.\n",
-            what, fmt_bytes(need_bytes).c_str(), use_int64_sa ? 64 : 32,
-            fmt_bases(ref_bases).c_str(), fmt_bytes(budget_bytes).c_str());
+            what, fmt_bytes(need_bytes).c_str(), fmt_bases(ref_bases).c_str(), fmt_bytes(budget_bytes).c_str());
 
     // A host-size hint is noise when the user pinned the budget themselves: the
     // binding constraint is their flag, not the machine. "Use a smaller
@@ -193,25 +272,23 @@ void libsais_report_budget_shortfall(const char* what, int64_t need_bytes,
     if (required_total > 0)
         std::fprintf(stderr,
                 "       Retry on a host with >= %s of RAM, or pass --max-memory %lld%c\n"
-                "       to build within a smaller budget (which may swap). Bounded-memory\n"
-                "       SA construction is not yet implemented.\n",
+                "       to build within a smaller budget (which may swap).\n",
                 fmt_bytes(required_total).c_str(), suggest_n, suggest_sfx);
     else
         std::fprintf(stderr,
-                "       Raise --max-memory to at least %lld%c. Bounded-memory SA "
-                "construction is not yet implemented.\n",
+                "       Raise --max-memory to at least %lld%c.\n",
                 suggest_n, suggest_sfx);
 }
 
 LibsaisBuildOpts libsais_build_opts_from_env() {
     auto parse_ll = [](const char* s, const char* name,
-                       long long max_val = LLONG_MAX) -> long long {
+                       long long max_val = LLONG_MAX, long long min_val = 1) -> long long {
         char* end = nullptr;
         errno = 0;
         long long v = strtoll(s, &end, 10);
-        if (errno || end == s || *end != '\0' || v <= 0 || v > max_val) {
-            std::fprintf(stderr, "ERROR: invalid %s='%s' (expected positive integer)\n",
-                         name, s);
+        if (errno || end == s || *end != '\0' || v < min_val || v > max_val) {
+            std::fprintf(stderr, "ERROR: invalid %s='%s' (expected %s integer)\n",
+                         name, s, min_val > 0 ? "positive" : "non-negative");
             std::exit(1);
         }
         return v;
@@ -225,14 +302,23 @@ LibsaisBuildOpts libsais_build_opts_from_env() {
         opts.tmpdir           = td;
     if (const char* mu = std::getenv("BWA_INDEX_MAX_MEMORY_USER"))
         opts.max_memory_user_specified = (mu[0] == '1');
+    if (const char* sb = std::getenv("BWA_INDEX_SA_BLOCK"))
+        opts.sa_block         = parse_ll(sb, "BWA_INDEX_SA_BLOCK", LLONG_MAX, 0);
     return opts;
 }
 
 int libsais_check_budget(int64_t N, const LibsaisBuildOpts& opts) {
-    const int64_t est_bytes = libsais_estimate_peak_bytes(N);
+    const int64_t est_bytes = libsais_estimate_peak_bytes(N, opts);
     if (opts.max_memory_bytes > 0 && est_bytes > opts.max_memory_bytes) {
-        libsais_report_budget_shortfall("libsais", est_bytes, opts.max_memory_bytes,
+        libsais_report_budget_shortfall("index", est_bytes, opts.max_memory_bytes,
                                         opts.max_memory_user_specified, N / 2);
+        // A suffix array costs the same whatever -u is; the batched sort does not.
+        LibsaisBuildOpts at_default = opts;
+        at_default.sa_compx = LibsaisBuildOpts().sa_compx;
+        const int64_t default_bytes = libsais_estimate_peak_bytes(N, at_default);
+        if (default_bytes < est_bytes)
+            std::fprintf(stderr, "       -u %d raises the requirement: it is ~%s at the default -u %d.\n",
+                         opts.sa_compx, fmt_bytes(default_bytes).c_str(), at_default.sa_compx);
         return 3;
     }
     return 0;
@@ -253,18 +339,24 @@ int libsais_build_fm_index(const char* prefix, int64_t pac_len,
                                    std::max<int64_t>(1, (N + 1) / kMinBasesPerThread));
 
     auto t0 = clock_t_::now();
-    std::fprintf(stderr, "[libsais_build] N=%lld threads=%d (user-requested=%d)\n",
+    std::fprintf(stderr, "[index_build] N=%lld threads=%d (user-requested=%d)\n",
             (long long)N, T, T_user);
 
     const bool    use_int64_sa = libsais_sa_is_64bit(N);
-    const int64_t est_bytes    = libsais_estimate_peak_bytes(N);
+    const int64_t est_bytes    = libsais_estimate_peak_bytes(N, opts);
     // The one budget check for `index`: it runs before anything is written, and
     // `index` builds into a staging directory, so a refusal changes nothing at the
     // output prefix. (`index --meth` also checks up front, before conversion.)
     if (int rc = libsais_check_budget(N, opts)) return rc;
-    std::fprintf(stderr, "[libsais_build] estimate ~%s (budget %s)\n",
+    std::fprintf(stderr, "[index_build] estimate ~%s (budget %s)\n",
             fmt_bytes(est_bytes).c_str(),
             opts.max_memory_bytes > 0 ? fmt_bytes(opts.max_memory_bytes).c_str() : "unset");
+
+    const int64_t block = sa_block(N, opts);
+    if (block > 0) {
+        build_by_blocks(prefix, N, block, T, opts);
+        return 0;
+    }
 
     // Phase 0: materialise a doubled .pac so downstream helpers can mmap it
     // via PackedText. bns_fasta2bntseq writes forward-only; we append the
@@ -368,6 +460,8 @@ int libsais_build_fm_index(const char* prefix, int64_t pac_len,
                                      /*freq=*/nullptr, T);
         if (rc != 0) err_fatal(__func__, "libsais_gsa_omp failed (rc=%d)", rc);
     } else {
+        // Reached only with BWA_INDEX_SA_BLOCK=0: kept as the reference that the
+        // batched sort's index of a large genome is compared with.
         sa64.reset(new (std::nothrow) int64_t[(size_t)(N + 1 + fs)]);
         if (!sa64) err_fatal(__func__, "out of memory: %lld bytes for the 64-bit suffix array", (long long)((N + 1 + fs) * (int64_t)sizeof(int64_t)));
         int64_t rc = libsais64_gsa_omp(buf_ptr, sa64.get(),

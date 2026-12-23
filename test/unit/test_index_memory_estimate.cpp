@@ -1,22 +1,20 @@
 // test/unit/test_index_memory_estimate.cpp — the index memory preflight arithmetic.
 //
 // `bwa-mem3 index` refuses a build whose estimated peak exceeds --max-memory.
-// Two properties decide whether that refusal is correct, and both used to be
-// inline arithmetic no test could reach:
+// These decide whether that refusal is correct:
 //
-//   libsais_sa_is_64bit(N)        — which SA width libsais will pick, since the
-//                                   int64 path doubles the per-suffix cost.
-//   libsais_estimate_peak_bytes(N)— the estimate compared against the budget.
+//   libsais_sa_is_64bit(N)              — whether a suffix array would need int64
+//                                         entries; the build then sorts suffixes in
+//                                         batches (src/blockbwt.c) instead.
+//   libsais_estimate_peak_bytes(N, opts)— the estimate compared against the budget.
+//   libsais_meth_budget(l_pac, opts)    — the same for the two builds of --meth.
 //
-// The regression these pin: a `min(50% of RAM, 32 GiB)` default meant hg38's
-// estimate (12 B/base over a doubled 6.43 Gbase text = 71.9 GiB) lost to a
-// 32 GiB budget on every host, including a 256 GiB server. The thresholds below
-// are derived from the constants themselves — INT32_MAX - 10000 for the SA-width
-// switch, 8/12 B/base for the cost — plus, in the last two cases, peak-RSS
-// figures recorded from real builds.
+// The thresholds below are derived from the constants themselves — INT32_MAX -
+// 10000 for the SA-width switch, 8, 12 or 3 B/base plus the sampled SA for the
+// cost — plus, in the last cases, peak-RSS figures recorded from real builds.
 //
-// `N` throughout is the DOUBLED text length (2 * l_pac), which is what libsais
-// is handed; a `--meth` seed index doubles it again (4 * l_pac).
+// `N` throughout is the DOUBLED text length (2 * l_pac), whose suffixes the build
+// sorts; a `--meth` seed index doubles it again (4 * l_pac).
 
 #include "doctest/doctest.h"
 
@@ -33,7 +31,20 @@ constexpr int64_t kSwitchPoint  = (int64_t)INT32_MAX - 10000;   // N + 1 >= this
 constexpr int64_t kHg38Lpac   = 3217346917LL;
 constexpr int64_t kChr17Lpac   = 83257441LL;
 
+LibsaisBuildOpts options(int sa_compx, int64_t sa_block = -1)
+{
+    LibsaisBuildOpts opts;
+    opts.sa_compx = sa_compx;
+    opts.sa_block = sa_block;
+    return opts;
+}
+
+const LibsaisBuildOpts kDefault = LibsaisBuildOpts();
+const LibsaisBuildOpts kSuffixArray = options(3, 0);
+
 } // namespace
+
+TEST_SUITE("unit/libsais_build") {
 
 TEST_CASE("libsais_sa_is_64bit: switches exactly at INT32_MAX - 10000") {
     CHECK(libsais_sa_is_64bit(kSwitchPoint - 2) == false);
@@ -42,118 +53,162 @@ TEST_CASE("libsais_sa_is_64bit: switches exactly at INT32_MAX - 10000") {
     CHECK(libsais_sa_is_64bit(0) == false);
 }
 
-TEST_CASE("libsais_estimate_peak_bytes: 8 B/base int32, 12 B/base int64") {
-    CHECK(libsais_estimate_peak_bytes(1000) == 1001 * 8);
-    CHECK(libsais_estimate_peak_bytes(kSwitchPoint) == (kSwitchPoint + 1) * 12);
-    // Crossing the width switch makes the estimate jump, not grow smoothly:
-    // 8 -> 12 B/base, so a one-base increase costs 1.5x.
-    const int64_t below = libsais_estimate_peak_bytes(kSwitchPoint - 2);
-    const int64_t above = libsais_estimate_peak_bytes(kSwitchPoint - 1);
-    CHECK(above > below);
-    CHECK(above == doctest::Approx((double)below * 1.5).epsilon(0.001));
+TEST_CASE("libsais_estimate_peak_bytes: 8 B/base int32, 4 by blocks, 12 B/base int64") {
+    CHECK(libsais_estimate_peak_bytes(1000, kDefault) == 1001 * 8);
+    CHECK(libsais_estimate_peak_bytes(1000, kSuffixArray) == 1001 * 8);
+    CHECK((double)libsais_estimate_peak_bytes(kSwitchPoint, kDefault) == doctest::Approx(kSwitchPoint * 4.0));
+    CHECK(libsais_estimate_peak_bytes(kSwitchPoint, kSuffixArray) == (kSwitchPoint + 1) * 12);
+    CHECK((double)libsais_estimate_peak_bytes(80000000000LL, kDefault) == doctest::Approx(80000000000 * 4.0));
 }
 
-TEST_CASE("libsais_estimate_peak_bytes: hg38 needs ~72 GiB, well past the old 32 GiB cap") {
-    const int64_t hg38 = libsais_estimate_peak_bytes(2 * kHg38Lpac);
-    CHECK(libsais_sa_is_64bit(2 * kHg38Lpac) == true);
-    // ~71.9 GiB. Bracketed rather than pinned so a deliberate recalibration of
-    // the per-base margin does not fail this test spuriously.
-    CHECK(hg38 > 71 * kGiB);
-    CHECK(hg38 < 73 * kGiB);
-    // The defect: the removed default could never clear it, on any host.
-    CHECK(hg38 > 32 * kGiB);
+TEST_CASE("libsais_estimate_peak_bytes: the .0123 costs no memory") {
+    LibsaisBuildOpts opts;
+    opts.emit_unpacked_ref = true;
+    CHECK(libsais_estimate_peak_bytes(1000, opts) == libsais_estimate_peak_bytes(1000, kDefault));
+    CHECK(libsais_estimate_peak_bytes(2 * kHg38Lpac, opts) == libsais_estimate_peak_bytes(2 * kHg38Lpac, kDefault));
 }
 
-TEST_CASE("libsais_estimate_peak_bytes: a --meth seed costs ~2x its original") {
+TEST_CASE("libsais_estimate_peak_bytes: by blocks, a denser SA sample costs more") {
+    // The whole sample is held in memory: 8 B per row at -u 0, 1 B at -u 3.
+    const int64_t N = 2 * kHg38Lpac;
+    CHECK((double)libsais_estimate_peak_bytes(N, options(0)) == doctest::Approx(N * 11.0));
+    CHECK((double)libsais_estimate_peak_bytes(N, options(6)) == doctest::Approx(N * 3.125));
+}
+
+TEST_CASE("libsais_estimate_peak_bytes: a batch over the default costs 14 B per suffix more") {
+    for (int64_t N : {200000000LL, 2 * (long long)kHg38Lpac}) { // forced, or by default in batches
+        CAPTURE(N);
+        const int64_t batch = N / 8 + 1, by_default = libsais_estimate_peak_bytes(N, options(3, batch));
+        CHECK((double)by_default == doctest::Approx(N * 4.0));
+        CHECK(libsais_estimate_peak_bytes(N, options(3, 3001)) == by_default);
+        CHECK(libsais_estimate_peak_bytes(N, options(3, 2 * batch)) == by_default + 14 * batch);
+        // No batch has more suffixes than the text.
+        CHECK(libsais_estimate_peak_bytes(N, options(3, N)) == by_default + 14 * (N - batch));
+        CHECK(libsais_estimate_peak_bytes(N, options(3, INT64_MAX)) == by_default + 14 * (N - batch));
+    }
+}
+
+TEST_CASE("libsais_estimate_peak_bytes: hg38 needs ~24 GiB") {
+    // Bracketed rather than pinned so a deliberate recalibration of the
+    // per-base margin does not fail this test spuriously.
+    const int64_t hg38 = libsais_estimate_peak_bytes(2 * kHg38Lpac, kDefault);
+    CHECK(hg38 > 23 * kGiB);
+    CHECK(hg38 < 25 * kGiB);
+}
+
+TEST_CASE("libsais_meth_budget: the seed costs ~2x the original, unless it alone is sorted in batches") {
     // --meth builds the original over 2 * l_pac, then a seed over 4 * l_pac
     // (an f... C->T and an r... G->A contig per chromosome). Both hg38 halves
-    // take the int64 path, so the ratio is exactly the text-length ratio.
-    const int64_t orig = libsais_estimate_peak_bytes(2 * kHg38Lpac);
-    const int64_t seed = libsais_estimate_peak_bytes(4 * kHg38Lpac);
-    CHECK(libsais_sa_is_64bit(4 * kHg38Lpac) == true);
-    CHECK(seed > orig);
-    CHECK(seed == doctest::Approx((double)orig * 2).epsilon(0.001));
-    CHECK(seed > 143 * kGiB);
-    CHECK(seed < 145 * kGiB);
+    // sort by blocks, so the ratio is exactly the text-length ratio.
+    const MethBudget hg38 = libsais_meth_budget(kHg38Lpac, kDefault);
+    CHECK(hg38.orig_bytes == libsais_estimate_peak_bytes(2 * kHg38Lpac, kDefault));
+    CHECK(hg38.seed_bytes == libsais_estimate_peak_bytes(4 * kHg38Lpac, kDefault));
+    CHECK(hg38.seed_bytes == doctest::Approx((double)hg38.orig_bytes * 2).epsilon(0.001));
+    CHECK(hg38.need_bytes == hg38.seed_bytes);
+    CHECK(hg38.need_bytes > 47 * kGiB);
+    CHECK(hg38.need_bytes < 49 * kGiB);
+    CHECK(hg38.seed_dominates);
+    CHECK(hg38.ref_bases == 2 * kHg38Lpac);
 
     // chr17 stays on the int32 path for BOTH halves, so the 2x holds there too
-    // — this is the fixture the shell test exercises.
-    const int64_t c_orig = libsais_estimate_peak_bytes(2 * kChr17Lpac);
-    const int64_t c_seed = libsais_estimate_peak_bytes(4 * kChr17Lpac);
+    // — this is the case the shell tests exercise. A budget can clear the original
+    // while the seed cannot fit, which used to be discovered only after the
+    // original index had already been built and written.
+    const MethBudget chr17 = libsais_meth_budget(kChr17Lpac, kDefault);
     CHECK(libsais_sa_is_64bit(4 * kChr17Lpac) == false);
-    CHECK(c_seed == doctest::Approx((double)c_orig * 2).epsilon(0.001));
+    CHECK(chr17.seed_bytes == doctest::Approx((double)chr17.orig_bytes * 2).epsilon(0.001));
+    CHECK(chr17.need_bytes == chr17.seed_bytes);
+    CHECK(chr17.seed_dominates);
+    CHECK(chr17.ref_bases == 2 * kChr17Lpac);
 
-    // And the gap the up-front --meth preflight closes: a budget can clear the
-    // original while the seed cannot fit, which used to be discovered only
-    // after the original index had already been built and written.
-    const int64_t budget = (c_orig + c_seed) / 2;
-    CHECK(c_orig <= budget);
-    CHECK(c_seed > budget);
+    // From ~0.54 to ~1.07 Gbp the original still uses an int32 suffix array, at 8 B
+    // per base, and the seed is sorted in batches, at 4 B per base of twice the text:
+    // a tie, which either can win by a few bytes, and no reason to blame the seed.
+    for (int64_t l_pac : {600000000LL, 700000000LL, 800000001LL}) {
+        CAPTURE(l_pac);
+        const MethBudget tie = libsais_meth_budget(l_pac, kDefault);
+        CHECK(tie.seed_bytes == doctest::Approx((double)tie.orig_bytes).epsilon(0.001));
+        CHECK(tie.need_bytes >= tie.seed_bytes);
+        CHECK(tie.need_bytes >= tie.orig_bytes);
+        CHECK_FALSE(tie.seed_dominates);
+        CHECK(tie.ref_bases == l_pac);
+    }
 }
 
 // The estimate is a promise: the build it gates must not exceed it. These are
-// peak-RSS figures MEASURED with /usr/bin/time -l and RSS sampling on one
-// 64 GiB 12-core arm64 host, so they are a floor on the required margin rather
-// than a universal bound -- another host's allocator or thread count can peak
-// higher. They exist to stop the per-base constants being lowered back to a
-// value that real builds overrun, which is exactly what the int32 constant did
-// at 6 B/base.
+// peak-RSS figures MEASURED with /usr/bin/time -l and RSS sampling on arm64
+// hosts, so they are a floor on the required margin rather than a universal
+// bound -- another host's allocator or thread count can peak higher. They exist to
+// stop the per-base constants being lowered back to a value that real builds
+// overrun, which is exactly what the int32 constant did at 6 B/base.
 namespace {
 
 struct MeasuredPeak {
-    const char* label;
-    int64_t     N;            // doubled text length handed to libsais
-    int64_t     peak_bytes;   // observed peak RSS
+    const char*      label;
+    int64_t          bases;        // of the doubled text, or of the reference for --meth
+    int64_t          peak_bytes;   // observed peak RSS
+    LibsaisBuildOpts opts;
 };
 
-// Single builds: `index` on cumulative hg38 slices (and each --meth run's
-// first build, which is an ordinary build of the original reference).
-const MeasuredPeak kSingleBuildPeaks[] = {
-    {"chr17       (int32)",   166514882,   902348800LL},
-    {"chr17 seed  (int32)",   333029764,  1776664576LL},
-    {"chr1        (int32)",   497912844,  2812051456LL},
-    {"chr1-2      (int32)",   982299902,  5185159168LL},
-    {"chr1-3      (int32)",  1378891020,  8129052672LL},
-    {"chr1-4      (int32)",  1759320130, 10151133184LL},
-    {"chr1-5      (int32)",  2122396648, 12057460736LL},
-    {"chr1-6      (int64)",  2464008606, 24248434688LL},
-    {"chr1-7      (int64)",  2782700552, 27249328128LL},
-    {"chr1-8      (int64)",  3072977824, 29934387200LL},
-    {"chr1-9      (int64)",  3349767258, 30999101440LL},
+void check_covered(const MeasuredPeak& m, int64_t est)
+{
+    CAPTURE(m.label);
+    CAPTURE(est);
+    CAPTURE(m.peak_bytes);
+    CHECK(est > m.peak_bytes);
+}
+
+// Single builds through a suffix array: `index` on cumulative hg38 slices (and each
+// --meth run's first build, which is an ordinary build of the original reference).
+const MeasuredPeak kSuffixArrayPeaks[] = {
+    {"chr17       (int32)",   166514882,   902348800LL, kSuffixArray},
+    {"chr17 seed  (int32)",   333029764,  1776664576LL, kSuffixArray},
+    {"chr1        (int32)",   497912844,  2812051456LL, kSuffixArray},
+    {"chr1-2      (int32)",   982299902,  5185159168LL, kSuffixArray},
+    {"chr1-3      (int32)",  1378891020,  8129052672LL, kSuffixArray},
+    {"chr1-4      (int32)",  1759320130, 10151133184LL, kSuffixArray},
+    {"chr1-5      (int32)",  2122396648, 12057460736LL, kSuffixArray},
+    {"chr1-6      (int64)",  2464008606, 24248434688LL, kSuffixArray},
+    {"chr1-7      (int64)",  2782700552, 27249328128LL, kSuffixArray},
+    {"chr1-8      (int64)",  3072977824, 29934387200LL, kSuffixArray},
+    {"chr1-9      (int64)",  3349767258, 30999101440LL, kSuffixArray},
 };
 
-// `index --meth` whole-process peaks, keyed by the SEED build's N (= 4*l_pac),
-// which is the dominant build and therefore what the preflight checks.
+// Single builds that sort suffixes by blocks, the largest of -t 8 and -t 16. Linux for
+// the text of one base: there macOS reports 10.8 GB, over the estimate, as it counts
+// pages freed since.
+const MeasuredPeak kBatchedPeaks[] = {
+    {"chr1-6",               2464008606,  7864893440LL, kDefault},
+    {"chr1-9",               3349767258, 10936303616LL, kDefault},
+    {"GRCh38",               6199845082, 19590971392LL, kDefault},
+    {"chr1-6 -u 0",          2464008606, 25120915456LL, options(0)},
+    {"15% AT repeats",       2400000000,  8719482880LL, kDefault},
+    {"one base",             2400000000,  7403000000LL, kDefault},
+};
+
+// `index --meth` whole-process peaks, by the length of the original reference: both
+// builds through an int32 suffix array, then the seed or both by blocks.
 const MeasuredPeak kMethProcessPeaks[] = {
-    {"chr17 --meth  (int32)",  333029764,  2311536640LL},
-    {"chr1 --meth   (int32)",  995825688,  7044399104LL},
-    {"chr1-2 --meth (int32)", 1964599804, 11325145088LL},
-    {"chr1-3 --meth (int64)", 2757782040, 26843906048LL},
-    {"chr1-4 --meth (int64)", 3518640260, 35315105792LL},
-    {"chr1-5 --meth (int64)", 4244793296, 38338084864LL},
+    {"chr17 --meth",           83257441,  2311536640LL, kDefault},
+    {"chr1 --meth",           248956422,  7044399104LL, kDefault},
+    {"chr1-2 --meth",         491149951, 11325145088LL, kDefault},
+    {"chr1-3 --meth",         689445510,  9651863552LL, kDefault},
+    {"chr1-5 --meth",        1061198324, 13517127680LL, kDefault},
+    {"GRCh38 --meth",        3099922541, 41193586688LL, kDefault},
 };
 
 } // namespace
 
 TEST_CASE("libsais_estimate_peak_bytes: covers every measured single-build peak") {
-    for (const MeasuredPeak& m : kSingleBuildPeaks) {
-        const int64_t est = libsais_estimate_peak_bytes(m.N);
-        CAPTURE(m.label);
-        CAPTURE(est);
-        CAPTURE(m.peak_bytes);
-        CHECK(est > m.peak_bytes);
-    }
+    for (const MeasuredPeak& m : kSuffixArrayPeaks) check_covered(m, libsais_estimate_peak_bytes(m.bases, m.opts));
+    for (const MeasuredPeak& m : kBatchedPeaks) check_covered(m, libsais_estimate_peak_bytes(m.bases, m.opts));
 }
 
-TEST_CASE("libsais_estimate_peak_bytes: covers every measured --meth process peak") {
-    // This is the property the old int32 constant broke: the seed build's
+TEST_CASE("libsais_meth_budget: covers every measured --meth process peak") {
+    // This is the property the old int32 constant broke: the larger build's
     // estimate has to cover the whole invocation, because the original build's
     // memory is still resident when the seed build runs.
-    for (const MeasuredPeak& m : kMethProcessPeaks) {
-        const int64_t est = libsais_estimate_peak_bytes(m.N);
-        CAPTURE(m.label);
-        CAPTURE(est);
-        CAPTURE(m.peak_bytes);
-        CHECK(est > m.peak_bytes);
-    }
+    for (const MeasuredPeak& m : kMethProcessPeaks) check_covered(m, libsais_meth_budget(m.bases, m.opts).need_bytes);
 }
+
+}  // TEST_SUITE("unit/libsais_build")

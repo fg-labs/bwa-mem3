@@ -38,7 +38,7 @@ A CIGAR operation (`H`) indicating that bases at the read end are absent from th
 The SIMD-vectorized kernel implementing the inner loop of the Smith-Waterman extension alignment in bwa-mem2/bwa-mem3. bwa-mem3 carries correctness fixes for the score-saturation edge case across all SIMD width variants (NEON, AVX2, AVX-512BW). See [Correctness fixes](../whats-different/correctness.md).
 
 **libsais**
-A library implementing the suffix-array induced sorting (SAIS) algorithm. bwa-mem3 optionally uses libsais for FM-index construction, reducing indexing time compared to the default suffix-array builder. See [Performance improvements](../whats-different/performance.md).
+A library implementing the suffix-array induced sorting (SAIS) algorithm. `bwa-mem3 index` builds the suffix array of a reference below ~1.07 Gbp with it; the suffixes of a larger one are sorted in batches instead. See [Performance improvements](../whats-different/performance.md).
 
 **LTO**
 Link-Time Optimization — a compiler mode that defers optimization to link time, enabling cross-compilation-unit inlining. On Linux, the default build links with full LTO when `CXX` and `CC` are both clang and a test link with `-fuse-ld=lld` succeeds, and without LTO otherwise (`LTO=` selects the mode). See [Building from source](../developer-guide/building.md#link-time-optimization-lto).

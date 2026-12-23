@@ -26,6 +26,7 @@
 
 #include "fm_index_writer.h"
 #include "FMI_search.h"   // CP_OCC, CP_BLOCK_SIZE, CP_SHIFT, CP_MASK, DUMMY_CHAR
+#include "blockbwt.h"
 #include "io_utils.h"     // pwrite_all
 #include "utils.h"        // err_fatal
 
@@ -119,17 +120,70 @@ static inline uint8_t bwt_byte(int64_t pos, int64_t N, const uint8_t* buf) {
     return (c == 0) ? 4 : (uint8_t)(c - 1);
 }
 
-// Pass 1: count BWT bytes in stripe [s, e) and locate the sentinel row.
+// Where the writer reads a BWT row: a libsais suffix array over its text, or a
+// finished blockbwt. base() is the row's BWT base (A=0..T=3, sentinel=4);
+// sa() is its suffix, asked for sampled rows only. planes() gives the
+// one_hot_bwt_str of the block of 64 rows at `row` at once, or returns false.
 template <typename SaIdx>
+struct SaRows {
+    const uint8_t* buf;
+    const SaIdx*   suf;
+    int64_t        N;
+    uint8_t base(int64_t row) const { return bwt_byte((int64_t)suf[row], N, buf); }
+    int64_t sa(int64_t row) const   { return (int64_t)suf[row]; }
+    bool planes(int64_t, uint64_t*) const { return false; }
+};
+
+// The even bits of x, packed into its low half.
+static inline uint64_t even_bits(uint64_t x) {
+    x &= 0x5555555555555555ULL;
+    x = (x | x >> 1) & 0x3333333333333333ULL;
+    x = (x | x >> 2) & 0x0F0F0F0F0F0F0F0FULL;
+    x = (x | x >> 4) & 0x00FF00FF00FF00FFULL;
+    x = (x | x >> 8) & 0x0000FFFF0000FFFFULL;
+    return (x | x >> 16) & 0xFFFFFFFFULL;
+}
+
+struct BlockRows {
+    const blockbwt_t* b;
+    uint8_t base(int64_t row) const {
+        if ((uint64_t)row == b->primary) return 4;
+        return (uint8_t)(b->bwt[row >> 5] >> ((row & 31) << 1) & 3);
+    }
+    int64_t sa(int64_t row) const   { return (int64_t)b->ssa[row >> b->sa_bit]; }
+    bool planes(int64_t row, uint64_t hot[4]) const {
+        const uint64_t r = (uint64_t)row;
+        if (r + 64 > b->len || b->primary / 64 == r / 64) return false;
+        uint64_t lo = 0, hi = 0;
+        for (uint64_t i = r >> 5; i < (r >> 5) + 2; ++i) {
+            uint64_t x = __builtin_bswap64(b->bwt[i]);  // the first base goes to the top
+            x = (x >> 4 & 0x0F0F0F0F0F0F0F0FULL) | (x & 0x0F0F0F0F0F0F0F0FULL) << 4;
+            x = (x >> 2 & 0x3333333333333333ULL) | (x & 0x3333333333333333ULL) << 2;
+            lo = lo << 32 | even_bits(x);
+            hi = hi << 32 | even_bits(x >> 1);
+        }
+        hot[0] = ~lo & ~hi, hot[1] = lo & ~hi, hot[2] = ~lo & hi, hot[3] = lo & hi;
+        return true;
+    }
+};
+
+// Pass 1: count BWT bytes in stripe [s, e) and locate the sentinel row.
+template <typename Rows>
 static void count_stripe(int64_t s, int64_t e,
-                         const uint8_t* buf, const SaIdx* sa, int64_t N,
+                         const Rows& rows,
                          int64_t out_count[5],
                          int64_t& out_local_sentinel)
 {
     int64_t cnt[5] = {0, 0, 0, 0, 0};
     int64_t local_sentinel = -1;
     for (int64_t i = s; i < e; ++i) {
-        uint8_t b = bwt_byte((int64_t)sa[i], N, buf);
+        uint64_t hot[4];
+        if (i % CP_BLOCK_SIZE == 0 && i + CP_BLOCK_SIZE <= e && rows.planes(i, hot)) {
+            for (int k = 0; k < 4; ++k) cnt[k] += __builtin_popcountll(hot[k]);
+            i += CP_BLOCK_SIZE - 1;
+            continue;
+        }
+        uint8_t b = rows.base(i);
         ++cnt[b];
         if (b == 4) local_sentinel = i;
     }
@@ -147,16 +201,16 @@ static void count_stripe(int64_t s, int64_t e,
 // inner loop + a single cp_occ emit per block. The per-block snap of
 // running counts + per-8-row sample emit are hoisted out of the inner
 // loop so it has no per-row branches. Partial final block handled after.
-template <typename SaIdx>
+template <typename Rows>
 static void emit_stripe(int64_t s, int64_t e,
-                        const uint8_t* buf, const SaIdx* sa, int64_t N,
+                        const Rows& rows,
                         int fd,
                         off_t off_cp, off_t off_msb, off_t off_lsw,
                         const int64_t running_init[4],
                         int64_t sa_mask)
 {
-    constexpr size_t kSampleRingSamples = 4096;
-    constexpr size_t kCpOccRingEntries  = 64;
+    constexpr size_t kSampleRingSamples = 1 << 17;  // each flush is one pwrite
+    constexpr size_t kCpOccRingEntries  = 1 << 14;
     std::vector<uint8_t> cp_occ_buf(kCpOccRingEntries * sizeof(CP_OCC));
     std::vector<uint8_t> sa_ms_buf(kSampleRingSamples * sizeof(int8_t));
     std::vector<uint8_t> sa_ls_buf(kSampleRingSamples * sizeof(uint32_t));
@@ -172,6 +226,15 @@ static void emit_stripe(int64_t s, int64_t e,
     int64_t running[5] = { running_init[0], running_init[1],
                            running_init[2], running_init[3], 0 };
 
+    // One SA sample, split into its two on-disk fields. Forced inline: clang
+    // otherwise calls it out of line from the per-row loops below.
+    auto emit_sample = [&](int64_t pos) __attribute__((always_inline)) {
+        int8_t   ms = (int8_t)(((uint64_t)pos >> 32) & 0xFF);
+        uint32_t ls = (uint32_t)(pos & 0xFFFFFFFFULL);
+        ring_append(sa_ms_ring, &ms, sizeof(ms));
+        ring_append(sa_ls_ring, &ls, sizeof(ls));
+    };
+
     // Full blocks: s is CP_BLOCK_SIZE-aligned, so blk_start is too, and
     // since CP_BLOCK_SIZE (64) is a multiple of every supported SA sample
     // period (1<<sa_compx) the global (i & sa_mask) check reduces to a
@@ -181,17 +244,22 @@ static void emit_stripe(int64_t s, int64_t e,
 
     for (int64_t blk_start = s; blk_start < full_end; blk_start += CP_BLOCK_SIZE) {
         int64_t cp_count_snap[4] = { running[0], running[1], running[2], running[3] };
+        CP_OCC fast;
+        if (rows.planes(blk_start, fast.one_hot_bwt_str)) {
+            for (int k = 0; k < 4; ++k) {
+                fast.cp_count[k] = running[k];
+                running[k] += __builtin_popcountll(fast.one_hot_bwt_str[k]);
+            }
+            for (int64_t j = 0; j < CP_BLOCK_SIZE; j += sa_mask + 1)
+                emit_sample(rows.sa(blk_start + j));
+            ring_append(cp_occ_ring, &fast, sizeof(CP_OCC));
+            continue;
+        }
         for (int j = 0; j < CP_BLOCK_SIZE; ++j) {
-            int64_t pos = (int64_t)sa[blk_start + j];
-            uint8_t b   = bwt_byte(pos, N, buf);
+            uint8_t b = rows.base(blk_start + j);
             bwt_block[j] = b;
             running[b]++;
-            if ((j & sa_mask) == 0) {
-                int8_t   ms = (int8_t)(((uint64_t)pos >> 32) & 0xFF);
-                uint32_t ls = (uint32_t)(pos & 0xFFFFFFFFULL);
-                ring_append(sa_ms_ring, &ms, sizeof(ms));
-                ring_append(sa_ls_ring, &ls, sizeof(ls));
-            }
+            if ((j & sa_mask) == 0) emit_sample(rows.sa(blk_start + j));
         }
         CP_OCC cpo = make_cp_occ(bwt_block, cp_count_snap);
         ring_append(cp_occ_ring, &cpo, sizeof(CP_OCC));
@@ -203,16 +271,10 @@ static void emit_stripe(int64_t s, int64_t e,
         int64_t cp_count_snap[4] = { running[0], running[1], running[2], running[3] };
         int remaining = (int)(e - full_end);
         for (int j = 0; j < remaining; ++j) {
-            int64_t pos = (int64_t)sa[full_end + j];
-            uint8_t b   = bwt_byte(pos, N, buf);
+            uint8_t b = rows.base(full_end + j);
             bwt_block[j] = b;
             running[b]++;
-            if ((j & sa_mask) == 0) {
-                int8_t   ms = (int8_t)(((uint64_t)pos >> 32) & 0xFF);
-                uint32_t ls = (uint32_t)(pos & 0xFFFFFFFFULL);
-                ring_append(sa_ms_ring, &ms, sizeof(ms));
-                ring_append(sa_ls_ring, &ls, sizeof(ls));
-            }
+            if ((j & sa_mask) == 0) emit_sample(rows.sa(full_end + j));
         }
         for (int k = remaining; k < CP_BLOCK_SIZE; ++k)
             bwt_block[k] = DUMMY_CHAR;
@@ -229,11 +291,9 @@ static void emit_stripe(int64_t s, int64_t e,
 // SA element type. The public entry point erases the type via sa_is_64bit.
 // Returns nothing: every failure path inside calls err_fatal and terminates
 // the process, so a recoverable-error int rc would be a misleading contract.
-template <typename SaIdx>
+template <typename Rows>
 static void write_fm_index_streaming_typed(int fd,
-                                           const uint8_t* buf,
-                                           const SaIdx* sa,
-                                           int64_t pac_len,
+                                           const Rows& rows,
                                            int64_t ref_seq_len,
                                            off_t off_cp_occ,
                                            off_t off_ms_byte,
@@ -278,8 +338,8 @@ static void write_fm_index_streaming_typed(int fd,
 #endif
     for (int t = 0; t < T; ++t) {
         int64_t local_sentinel = -1;
-        count_stripe<SaIdx>(stripe_start[t], stripe_start[t + 1],
-                            buf, sa, pac_len,
+        count_stripe(stripe_start[t], stripe_start[t + 1],
+                            rows,
                             stripe_counts[t].data(), local_sentinel);
         stripe_sentinel[t] = local_sentinel;
     }
@@ -333,7 +393,7 @@ static void write_fm_index_streaming_typed(int fd,
         off_t off_msb = off_ms_byte + (off_t)first_sample_idx * (off_t)sizeof(int8_t);
         off_t off_lsw = off_ls_word + (off_t)first_sample_idx * (off_t)sizeof(uint32_t);
 
-        emit_stripe<SaIdx>(s, e, buf, sa, pac_len,
+        emit_stripe(s, e, rows,
                            fd, off_cp, off_msb, off_lsw,
                            stripe_running_start[t].data(), sa_mask);
     }
@@ -368,10 +428,9 @@ Bwt2bitLayout fmi_bwt2bit_layout(int64_t ref_seq_len, int sa_compx)
     return L;
 }
 
-void write_fm_index_streaming(const char* out_path,
-                              const uint8_t* buf,
-                              const void* sa,
-                              bool sa_is_64bit,
+template <typename Rows>
+static void write_fm_index_rows(const char* out_path,
+                              const Rows& rows,
                               int64_t pac_len,
                               const int64_t count[5],
                               int64_t* out_sentinel_index,
@@ -438,17 +497,9 @@ void write_fm_index_streaming(const char* out_path,
         if (full_blocks < T * 2) T = (int)std::max<int64_t>(1, full_blocks / 2);
     }
 
-    if (sa_is_64bit) {
-        write_fm_index_streaming_typed<int64_t>(
-            fd, buf, (const int64_t*)sa, pac_len, ref_seq_len,
-            off_cp_occ, off_ms_byte, off_ls_word, off_sent,
-            count, out_sentinel_index, sa_compx, T);
-    } else {
-        write_fm_index_streaming_typed<int32_t>(
-            fd, buf, (const int32_t*)sa, pac_len, ref_seq_len,
-            off_cp_occ, off_ms_byte, off_ls_word, off_sent,
-            count, out_sentinel_index, sa_compx, T);
-    }
+    write_fm_index_streaming_typed(
+        fd, rows, ref_seq_len, off_cp_occ, off_ms_byte, off_ls_word, off_sent,
+        count, out_sentinel_index, sa_compx, T);
 
     if (close(fd) != 0)
         err_fatal(__func__, "close('%s'): %s", tmp_path.c_str(), strerror(errno));
@@ -459,6 +510,31 @@ void write_fm_index_streaming(const char* out_path,
         err_fatal(__func__, "rename('%s' -> '%s'): %s",
                   tmp_path.c_str(), out_path, strerror(errno));
     streaming_temp_path.clear();
+}
+
+void write_fm_index_streaming(const char* out_path,
+                              const uint8_t* buf,
+                              const void* sa,
+                              bool sa_is_64bit,
+                              int64_t pac_len,
+                              const int64_t count[5],
+                              int64_t* out_sentinel_index,
+                              int sa_compx,
+                              int num_threads)
+{
+    if (sa_is_64bit)
+        write_fm_index_rows(out_path, SaRows<int64_t>{buf, (const int64_t*)sa, pac_len},
+                            pac_len, count, out_sentinel_index, sa_compx, num_threads);
+    else
+        write_fm_index_rows(out_path, SaRows<int32_t>{buf, (const int32_t*)sa, pac_len},
+                            pac_len, count, out_sentinel_index, sa_compx, num_threads);
+}
+
+void write_fm_index_blockbwt(const char* out_path, const blockbwt_t* b,
+                             int64_t* out_sentinel_index, int num_threads)
+{
+    write_fm_index_rows(out_path, BlockRows{b}, (int64_t)b->len,
+                        b->acc, out_sentinel_index, b->sa_bit, num_threads);
 }
 
 void rewrite_fm_index_resampled_sa(const char* out_path,

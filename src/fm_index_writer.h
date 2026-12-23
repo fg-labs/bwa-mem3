@@ -5,6 +5,8 @@
 
 #include "fmi_seed_api.h"   // CP_OCC, CP_SHIFT
 
+typedef struct blockbwt_s blockbwt_t;   // blockbwt.h
+
 // Fixed .bwt.2bit.64 header: ref_seq_len (int64) + count[5] (5×int64).
 static const int64_t FMI_BWT2BIT_HDR_BYTES = 6 * (int64_t)sizeof(int64_t);
 
@@ -38,7 +40,7 @@ Bwt2bitLayout fmi_bwt2bit_layout(int64_t ref_seq_len, int sa_compx);
 //                      sample through small per-thread ring buffers,
 //                      pwritten to disjoint file ranges.
 //
-// Peak residency inside the writer is O(KB) per thread regardless of
+// Peak residency inside the writer is about 1.6 MiB per thread regardless of
 // input size: no bwt[], no samples[].
 //
 // `buf`            — libsais-alphabet input buffer of length pac_len+1
@@ -71,9 +73,10 @@ Bwt2bitLayout fmi_bwt2bit_layout(int64_t ref_seq_len, int sa_compx);
 // OpenMP parallel region). The implementation issues
 // `#pragma omp parallel num_threads(T)` which would otherwise nest a fresh
 // team of size T inside the caller's region, regardless of
-// OMP_NESTED / OMP_MAX_ACTIVE_LEVELS. The current call site
-// (libsais_build_fm_index, after `libsais_gsa_omp` has joined) satisfies
-// this; future callers must too.
+// OMP_NESTED / OMP_MAX_ACTIVE_LEVELS. The same holds for
+// write_fm_index_blockbwt. The current call sites (libsais_build_fm_index, after
+// `libsais_gsa_omp` has joined, and build_by_blocks, after blockbwt_build has)
+// satisfy this; future callers must too.
 void write_fm_index_streaming(const char* out_path,
                               const uint8_t* buf,
                               const void* sa,
@@ -83,6 +86,10 @@ void write_fm_index_streaming(const char* out_path,
                               int64_t* out_sentinel_index,
                               int sa_compx,
                               int num_threads = 1);
+
+// The same file from a finished blockbwt. Its sa_bit is the SA sample-rate shift.
+void write_fm_index_blockbwt(const char* out_path, const blockbwt_t* b,
+                             int64_t* out_sentinel_index, int num_threads);
 
 // Rewrite an existing .bwt.2bit.64 with a resampled SA sample table, reusing
 // the already-materialised cp_occ block and header of the source index. Unlike

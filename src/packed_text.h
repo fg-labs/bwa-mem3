@@ -42,4 +42,22 @@ private:
     int64_t n_ = 0;
 };
 
+// The text the FM index is built over: a forward-only PackedText followed by its
+// reverse complement. A view: `fwd` must outlive it.
+class DoubledText {
+public:
+    explicit DoubledText(const PackedText& fwd) : fwd_(fwd) {}
+
+    int64_t length() const { return 2 * fwd_.length(); }
+
+    // The 2-bit base at `pos`, which must be in [0, length()).
+    uint8_t get_base(int64_t pos) const {
+        if (pos < fwd_.length()) return fwd_.get_base(pos);
+        return (uint8_t)(3u - fwd_.get_base(length() - 1 - pos));
+    }
+
+private:
+    const PackedText& fwd_;
+};
+
 #endif

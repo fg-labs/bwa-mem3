@@ -27,7 +27,8 @@ extern "C" {
 }
 #endif
 
-int emit_0123(const PackedText& pac, const char* prefix, int num_threads)
+template <typename Text>
+static int emit_0123_text(const Text& text, const char* prefix, int num_threads)
 {
     std::string out = std::string(prefix) + ".0123";
     // Remove any existing entry, then create exclusively: a symlink or hard link
@@ -42,7 +43,7 @@ int emit_0123(const PackedText& pac, const char* prefix, int num_threads)
     if (fd < 0) {
         err_fatal(__func__, "failed to open '%s': %s", out.c_str(), strerror(errno));
     }
-    int64_t N = pac.length();
+    int64_t N = text.length();
     if (ftruncate(fd, N) < 0) {
         err_fatal(__func__, "ftruncate '%s' failed: %s", out.c_str(), strerror(errno));
     }
@@ -76,7 +77,7 @@ int emit_0123(const PackedText& pac, const char* prefix, int num_threads)
         int64_t off = s;
         while (off < e) {
             size_t n = (size_t)std::min<int64_t>(e - off, (int64_t)kEmitChunk);
-            for (size_t k = 0; k < n; ++k) thr_buf[k] = pac.get_base(off + (int64_t)k);
+            for (size_t k = 0; k < n; ++k) thr_buf[k] = text.get_base(off + (int64_t)k);
             int rc = pwrite_all_status(fd, thr_buf.data(), n, off);
             if (rc != 0) {
                 int expect = 0;
@@ -104,6 +105,16 @@ int emit_0123(const PackedText& pac, const char* prefix, int num_threads)
         err_fatal(__func__, "close('%s') failed: %s", out.c_str(), strerror(errno));
     }
     return 0;
+}
+
+int emit_0123(const PackedText& pac, const char* prefix, int num_threads)
+{
+    return emit_0123_text(pac, prefix, num_threads);
+}
+
+int emit_0123(const DoubledText& text, const char* prefix, int num_threads)
+{
+    return emit_0123_text(text, prefix, num_threads);
 }
 
 void compute_counts(const PackedText& pac, int64_t count[5], int num_threads)

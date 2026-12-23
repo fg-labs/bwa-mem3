@@ -3151,7 +3151,7 @@ inline void FMI_search::ls_prefetch_sa_row(int64_t p) const
 }
 
 // The bidirectional index's text is the forward reference (pac, l_pac bases)
-// followed by its reverse complement (libsais_build.cpp, write_doubled_pac).
+// followed by its reverse complement (DoubledText in packed_text.h).
 // ls_text_match compares read bases q[j..rl) with text bases t.. and returns
 // the first j at which they differ or the text ends (t reaches 2 * l_pac), or
 // rl. A non-ACGT read base (> 3) never equals a text base. The aligned bodies

@@ -376,14 +376,15 @@ static int meth_index_build(const char *fa, const char *prefix, bool minimal,
         fprintf(stderr, "ERROR: cannot read a nonempty reference from %s\n", fa);
         return 2;
     }
-    int64_t seed_need = libsais_estimate_peak_bytes(4 * length);
-    if (max_memory_bytes > 0 && seed_need > max_memory_bytes) {
-        fprintf(stderr, "[bwa_index:--meth] the seed index dominates: ~%s vs ~%s for "
-                        "the original, because its per-strand-converted text is twice as long\n",
-                bwa::fmt_bytes(seed_need).c_str(),
-                bwa::fmt_bytes(libsais_estimate_peak_bytes(2 * length)).c_str());
-        libsais_report_budget_shortfall("index --meth", seed_need, max_memory_bytes,
-                                        max_memory_user_specified != 0, 2 * length);
+    // Both builds read the same environment, and --meth takes no -u.
+    const MethBudget budget = libsais_meth_budget(length, libsais_build_opts_from_env());
+    if (max_memory_bytes > 0 && budget.need_bytes > max_memory_bytes) {
+        if (budget.seed_dominates)
+            fprintf(stderr, "[bwa_index:--meth] the seed index dominates: ~%s vs ~%s for "
+                            "the original, because its per-strand-converted text is twice as long\n",
+                    bwa::fmt_bytes(budget.seed_bytes).c_str(), bwa::fmt_bytes(budget.orig_bytes).c_str());
+        libsais_report_budget_shortfall("index --meth", budget.need_bytes, max_memory_bytes,
+                                        max_memory_user_specified != 0, budget.ref_bases);
         return 3;
     }
 
@@ -654,7 +655,7 @@ int bwa_index(int argc, char *argv[]) // the "index" command
 		} else if (detected_mem > 0) {
 			// Index construction is a one-shot batch job: give it the host less
 			// a reserve, not a fraction. A fractional default refuses hg38 on
-			// every machine below ~144 GiB even though the build fits in ~58 GiB.
+			// every machine below ~48 GiB even though the build fits in ~18 GiB.
 			resolved_mem = bwa::resolve_batch_memory_budget(detected_mem);
 			fprintf(stderr, "[bwa_index] --max-memory = %s (auto: %s detected less a reserve, cgroup-aware)\n",
 			        bwa::fmt_bytes(resolved_mem).c_str(),
