@@ -62,21 +62,27 @@ KSEQ_DECLARE(gzFile)
  * G→A-projected reverse-strand target (`>r<name>`) and the C→T-projected
  * forward-strand target (`>f<name>`), wrapped at 100 bp. The caller
  * (meth_index_build) then builds the seed FM-index over it. The per-strand
- * projection matches bwameth.py's `index-mem2` contig layout. */
+ * projection matches bwameth.py's `index-mem2` contig layout. kseq, which reads
+ * the seed FASTA back, takes a '>', '@' or '+' that starts a line as a record
+ * marker and drops a '\r' that ends one. The ordinary index makes each of these a
+ * hole when it is inside a sequence line, so there they are written as N: a hole
+ * at the same position, though the seed .amb records N where the original .amb
+ * records the byte (PR #1035). */
 static void meth_project_and_write(FILE *out, const char *prefix, const char *name,
                                    const char *seq, size_t len, char from, char to)
 {
     char buf[65536];
     size_t bl = 0;
     fprintf(out, ">%s%s\n", prefix, name);
-    for (size_t i = 0; i < len; ++i) {
-        if (bl + 2 > sizeof(buf)) { fwrite(buf, 1, bl, out); bl = 0; }
-        char c = seq[i];
-        buf[bl++] = (c == from) ? to : c;
-        if (((i + 1) % 100) == 0) buf[bl++] = '\n';
-    }
-    if (len % 100 != 0) {
-        if (bl + 1 > sizeof(buf)) { fwrite(buf, 1, bl, out); bl = 0; }
+    for (size_t i = 0; i < len; i += 100) {
+        const size_t n = std::min(len - i, (size_t)100);
+        if (bl + n + 1 > sizeof(buf)) { fwrite(buf, 1, bl, out); bl = 0; }
+        for (size_t j = 0; j < n; ++j) buf[bl + j] = (seq[i + j] == from) ? to : seq[i + j];
+        // kseq reads these as a record marker at a line start and drops a '\r' at a
+        // line end; N is a hole at the same position.
+        if (seq[i] == '>' || seq[i] == '@' || seq[i] == '+') buf[bl] = 'N';
+        if (seq[i + n - 1] == '\r') buf[bl + n - 1] = 'N';
+        bl += n;
         buf[bl++] = '\n';
     }
     if (bl) fwrite(buf, 1, bl, out);

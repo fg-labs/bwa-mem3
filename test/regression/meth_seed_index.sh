@@ -14,6 +14,10 @@
 # The seed index is itself a normal bwa index, so we validate by aligning a
 # projected read against it with plain `mem` and asserting the f/r contig + pos.
 #
+# Also: a stray '>', '@' or '+' where the seed FASTA's 100-base wrap starts a
+# line is written as N, so the seed index equals that of an N there, and so is a
+# stray '\r' where it ends a line (#1035).
+#
 # Inputs:
 #   BWA_MEM3 — path to the bwa-mem3 binary under test
 set -euo pipefail
@@ -95,5 +99,131 @@ if "$BWA_MEM3" mem --meth refp.fa rr.fq > /dev/null 2> err.txt; then
     fail "mem --meth on a non-meth index should exit nonzero"
 fi
 grep -q 'index --meth' err.txt || fail "missing-.meth error not actionable: $(cat err.txt)"
+
+# --- a stray record marker at a seed line start is a hole like N -----------
+# The ordinary index reads a '>', '@' or '+' inside a sequence line as a hole,
+# like N. index --meth wraps its seed FASTA at 100 bases and reads it back with
+# kseq, which takes these as record markers at the start of a line, so one at an
+# offset that is a multiple of 100 must be written there as N. m1 has '>' at
+# 1000, '@' at 2000, '+' at 3000 and a '+++' run at 4000, then 70,000 N that
+# overfill the seed writer's 64 KiB buffer; m2 has '+' at 200, the start of its
+# partial last seed line. Every marker is inside the source's one sequence line.
+# The seed index must equal that of the same reference with N at those five
+# offsets, from a plain, a CRLF and a gzipped source, and mem --meth must load it
+# and place reads on both contigs. The run's other two '+' are in both: inside a
+# seed line they stay '+', a hole that .amb records by its byte, so N there would
+# give another .meth.amb. Comparing two references through one binary cannot
+# catch a writer that turns every marker into N, so the seed FASTA is also
+# checked against seed_oracle, built here without the binary.
+#
+# seed_oracle: the seed FASTA index --meth must write for FASTA $1. For each
+# record, r<name> (G->A) then f<name> (C->T), wrapped at 100; a line-leading
+# '>', '@' or '+' and a line-ending '\r' are written as N, and every other byte
+# is kept. kseq drops a '\r' that ends a source line, so the oracle does too.
+seed_oracle() {
+    mawk '
+    function emit(p, from, to, t, i, line) {
+        printf ">%s%s\n", p, name
+        t = seq
+        gsub(from, to, t)
+        for (i = 1; i <= length(t); i += 100) {
+            line = substr(t, i, 100)
+            if (line ~ /^[>@+]/) line = "N" substr(line, 2)
+            if (line ~ /\r$/) line = substr(line, 1, length(line) - 1) "N"
+            print line
+        }
+    }
+    function flush() {
+        if (name != "") {
+            emit("r", "G", "A")
+            emit("f", "C", "T")
+        }
+    }
+    { sub(/\r$/, "") }
+    /^>/ { flush(); name = substr($1, 2); seq = ""; next }
+    { seq = seq $0 }
+    END { flush() }' "$1"
+}
+rand_acgt() { # $1=seed $2=length: deterministic, non-repetitive bases
+    mawk -v x="$1" -v n="$2" 'BEGIN {
+        for (i = 0; i < n; i++) {
+            x = (x * 16807) % 2147483647
+            printf "%s", substr("ACGT", int(x / 65536) % 4 + 1, 1)
+        }
+        print ""
+    }'
+}
+meth_index() { # $1=reference
+    "$BWA_MEM3" index --meth --keep-meth-fasta "$1" > index.out 2> index.err || {
+        cat index.err >&2
+        fail "index --meth $1 exited nonzero"
+    }
+}
+M1=$(rand_acgt 11 5000)
+M2=$(rand_acgt 13 250)
+NS=$(printf '%70000s' '' | tr ' ' N)
+write_marker_ref() { # $1-$5: the bytes at m1 1000, 2000, 3000, 4000 and m2 200
+    printf '>m1\n%s%s%s%s%s%s%s%s++%s%s\n>m2\n%s%s%s\n' \
+        "${M1:0:1000}" "$1" "${M1:1001:999}" "$2" "${M1:2001:999}" "$3" "${M1:3001:999}" "$4" \
+        "${M1:4003}" "$NS" "${M2:0:200}" "$5" "${M2:201}"
+}
+write_marker_ref '>' '@' '+' '+' '+' > marker.fa
+write_marker_ref N N N N N > marker-n.fa
+# The guard: every marker sits at an offset that is a multiple of 100.
+[ "$(mawk 'NR == 2 { print substr($0, 1001, 1) substr($0, 2001, 1) substr($0, 3001, 1) " " substr($0, 4001, 3) }
+           NR == 4 { print length($0) ":" substr($0, 201, 1) }' marker.fa | tr '\n' ' ')" = '>@+ +++ 250:+ ' ] \
+    || fail "marker.fa does not put its markers at seed line starts"
+mawk '{ printf "%s\r\n", $0 }' marker.fa > marker-crlf.fa
+gzip -c marker.fa > marker-gz.fa.gz
+printf '@r1\n%s\n+\n%s\n@r2\n%s\n+\n%s\n' "${M1:2500:100}" "$(printf 'I%.0s' {1..100})" \
+    "${M2:20:100}" "$(printf 'I%.0s' {1..100})" > marker.fq
+for ref in marker-n.fa marker.fa marker-crlf.fa marker-gz.fa.gz; do
+    meth_index "$ref"
+    "$BWA_MEM3" mem --meth -t 1 "$ref" marker.fq 2> mem.err > "$ref.sam" || {
+        cat mem.err >&2
+        fail "mem --meth against $ref"
+    }
+    grep -v '^@PG' "$ref.sam" > "$ref.nopg.sam" || fail "mem --meth against $ref wrote no records"
+done
+seed_oracle marker.fa > marker.oracle.fa
+seed_oracle marker-n.fa > marker-n.oracle.fa
+cmp marker-n.fa.meth.fa marker-n.oracle.fa || fail "the seed FASTA of marker-n.fa differs from the oracle's"
+for ref in marker.fa marker-crlf.fa marker-gz.fa.gz; do
+    cmp "$ref.meth.fa" marker.oracle.fa || fail "the seed FASTA of $ref differs from the oracle's"
+done
+# The '+' at m1 4001 and 4002 is inside a seed line, so rm1 (offset 0) and fm1
+# (offset 75000) keep it and .meth.amb records two '+' holes there.
+for hole in '4001 2 +' '79001 2 +'; do
+    grep -qx "$hole" marker.fa.meth.amb || fail "marker.fa.meth.amb lacks '$hole': a '+' inside a seed line was not kept"
+done
+# FLAG below 256: the primary record of each read.
+placed=$(mawk '$1 !~ /^@/ && $2 < 256 { printf "%s:%s:%s ", $1, $3, $4 }' marker-n.fa.nopg.sam)
+[ "$placed" = 'r1:m1:2501 r2:m2:21 ' ] \
+    || fail "mem --meth placed '$placed', want r1 at m1:2501 and r2 at m2:21"
+for ref in marker.fa marker-crlf.fa marker-gz.fa.gz; do
+    for suffix in amb ann pac bwt.2bit.64; do
+        cmp "$ref.meth.$suffix" "marker-n.fa.meth.$suffix" \
+            || fail "a stray record marker changed .meth.$suffix ($ref)"
+    done
+    cmp "$ref.nopg.sam" marker-n.fa.nopg.sam || fail "a stray record marker changed mem --meth output ($ref)"
+done
+echo "PASS: a stray '>', '@' or '+' at a seed line start is a hole like N in the --meth seed index"
+
+# --- a stray '\r' at a seed line end is a hole like N ----------------------
+# kseq also drops a '\r' that ends a line, and the ordinary index keeps a '\r'
+# inside a sequence line as a hole, so one at an offset of 99 mod 100 must be
+# written there as N or the seed contig comes out a base short. c has '\r' at 99
+# and 199, the ends of its first two seed lines, and at 250, inside its third.
+# Neither index loads in mem today (the ordinary .amb records the '\r' byte,
+# which its reader cannot parse back), so this leg checks only the seed's
+# contig lengths and its FASTA.
+C1=$(rand_acgt 17 300)
+printf '>c\n%s\r%s\r%s\r%s\n' "${C1:0:99}" "${C1:100:99}" "${C1:200:50}" "${C1:251}" > cr.fa
+meth_index cr.fa
+lens=$(mawk 'NR > 1 && NR % 2 == 1 { printf "%s ", $2 }' cr.fa.meth.ann)
+[ "$lens" = '300 300 ' ] || fail "a CR at a seed line end changed the seed contig lengths: got '$lens', want '300 300 '"
+seed_oracle cr.fa > cr.oracle.fa
+cmp cr.fa.meth.fa cr.oracle.fa || fail "the seed FASTA of cr.fa differs from the oracle's"
+echo "PASS: a stray CR at a seed line end is a hole like N in the --meth seed index"
 
 echo "PASS: meth_seed_index (dual index + f/r layout + seed->original remap + missing-index error)"
