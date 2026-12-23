@@ -123,7 +123,7 @@ typedef struct {
 	uint8_t *ref_string;
 	int      ref_string_is_shm;   /* 1 if ref_string aliases shm pages; do not _mm_free. */
 	FMI_search *fmi;
-	uint8_t *shm_base;            /* if non-NULL, the active /bwaidx-<base> mapping */
+	uint8_t *shm_base;            /* if non-NULL, the active /bwa3idx-<base> mapping */
 	/* Generic (non-meth) BAM writer: non-NULL only when opt->bam_mode is set
 	 * AND opt->meth_mode is not -- under --meth the meth writer owns output
 	 * (g_meth_bam_writer) in both containers, and this stays NULL. */

@@ -4210,7 +4210,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 } else seq = (uint8_t*)ms;
                 // ksw_align2 reverses its target argument in place via
                 // revseq (see ksw.cpp:375,381). When mmc->ref_string is
-                // shm-backed (PROT_READ mmap of /dev/shm/bwaidx-*), that
+                // shm-backed (PROT_READ mmap of /dev/shm/bwa3idx-*), that
                 // write SIGSEGVs. Copy the slice into a writable scratch
                 // buffer before handing it to ksw_align2.
                 int64_t ref_len = re - rb;
