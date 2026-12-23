@@ -54,6 +54,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "meth_bam.h"
 #include "meth_opts.h"
 #include "meth_xm.h"   /* meth_chem_t for --meth=emseq|taps|5base */
+#include "meth_model.h" /* meth_cpg_on: --fast keeps --rescue-kmer=6 under --meth-context cpg */
 #include "stage_prof.h"
 #include "seed_order.h"
 #include "kstring.h"   /* kstring_t/kputs: the --compat divergence-guard flag list */
@@ -2881,7 +2882,8 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                  diagonal, falling back to the full insert window when no anchor. K is\n");
     fprintf(stderr, "                  1..%d (bare = %d, =0 = off); the value must be attached with '='.\n",
             MEM_RESCUE_KMER_MAX, MEM_RESCUE_KMER_DEFAULT);
-    fprintf(stderr, "                  Opt-in speedup, NOT byte-identical; enabled by --fast [off]\n");
+    fprintf(stderr, "                  Opt-in, NOT byte-identical, and turns off exact rescue pruning;\n");
+    fprintf(stderr, "                  part of --fast only under --meth-context cpg [off]\n");
     fprintf(stderr, "    --rescue-band INT  half-width (bp) of the band around the anchor diagonal, 1..%d [%d]\n",
             MEM_RESCUE_BAND_MAX, opt->rescue_band);
     fprintf(stderr, "    --rescue-skip[=true|false]  skip the mate-rescue Smith-Waterman outright when\n");
@@ -2901,10 +2903,11 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "    -P            skip pairing; mate rescue performed unless -S also in use\n");
     fprintf(stderr, "    --hic         map Hi-C reads; equivalent to -5SP (note: -P alone still runs\n");
     fprintf(stderr, "                  mate rescue -- use --hic or -5SP to skip it too) [off]\n");
-    fprintf(stderr, "    --fast        speed preset: -m 10 -y 0 --min-ext-len 30 --smem-dedup --rescue-kmer=6\n");
+    fprintf(stderr, "    --fast        speed preset: -m 10 -y 0 --min-ext-len 30 --smem-dedup\n");
     fprintf(stderr, "                  --max-extend-chains 20 --adaptive-band\n");
     fprintf(stderr, "                  --extend-mate-concordant --extend-tie-frac 0.95 --extend-tie-floor 1\n");
-    fprintf(stderr, "                  --extend-csub (under --meth: --max-extend-chains 10, -s 2). Opt-in; explicit\n");
+    fprintf(stderr, "                  --extend-csub (under --meth: --max-extend-chains 10, -s 2; with\n");
+    fprintf(stderr, "                  --meth-context cpg also --rescue-kmer=6). Opt-in; explicit\n");
     fprintf(stderr, "                  flags override where applicable; --smem-dedup and\n");
     fprintf(stderr, "                  --adaptive-band are enabled\n");
     fprintf(stderr, "                  (pass --no-adaptive-band to keep exact extension under --fast).\n");
@@ -4054,8 +4057,7 @@ int main_mem(int argc, char *argv[])
             /* Validated rather than atoi'd for the same reason as --chunk-cap
              * below: atoi maps every unparseable value to 0, and 0 here means
              * "off" -- so `--rescue-kmer=x` would silently disable the option it
-             * was meant to configure, and would keep it disabled under --fast
-             * (which defers to any explicitly-set value). K above the uint32 code
+             * was meant to configure. K above the uint32 code
              * width is rejected rather than clamped so `--rescue-kmer=20` cannot
              * masquerade as a distinct setting from K=16. */
             int64_t k = MEM_RESCUE_KMER_DEFAULT;   /* bare --rescue-kmer */
@@ -4085,6 +4087,7 @@ int main_mem(int argc, char *argv[])
                 return 1;
             }
             opt->rescue_band = (int)band;
+            opt0.rescue_band = 1;
         }
         else if (c == OPT_RESCUE_SKIP) {
             /* Optional true|false, mirroring --rescue-kmer[=K]: bare = true (the
@@ -4094,10 +4097,10 @@ int main_mem(int argc, char *argv[])
              * -- but it completes the interface and is the escape hatch a future
              * --fast promotion would require, so it is worth having now.
              * Validated AFTER getopt (below), not here: enabling it needs a
-             * non-zero rescue_kmer, but --rescue-kmer may not be parsed yet and
-             * --fast resolves it later still, so an inline check would make the
-             * diagnostic depend on flag order. (=false never needs rescue_kmer,
-             * and the post-getopt check is guarded on rescue_skip being set.) */
+             * non-zero rescue_kmer, but --rescue-kmer may not be parsed yet, so
+             * an inline check would make the diagnostic depend on flag order.
+             * (=false never needs rescue_kmer, and the post-getopt check is
+             * guarded on rescue_skip being set.) */
             int v = 1;   /* bare --rescue-skip enables */
             if (optarg) {
                 if      (!strcmp(optarg, "true"))  v = 1;
@@ -4585,7 +4588,8 @@ int main_mem(int argc, char *argv[])
      *   -m 10  -y 0  --min-ext-len 30  --smem-dedup
      *   --max-extend-chains 20  --adaptive-band  --extend-mate-concordant
      *   --extend-tie-frac 0.95  --extend-tie-floor 1  --extend-csub
-     *   (under --meth: --max-extend-chains 10 and also adds -s 2),
+     *   (under --meth: --max-extend-chains 10 and also adds -s 2; under
+     *   --meth-context cpg also --rescue-kmer=6, see the meth_cpg_on check below),
      *   plus the strict-total-order + pdqsort dedup sort (alnreg_sort_fast),
      *   which has no flag of its own -- see the alnreg_sort_fast assignment
      *   below and the comparator commentary in src/bwamem.cpp.
@@ -4815,12 +4819,14 @@ int main_mem(int argc, char *argv[])
         if (!opt0.max_matesw)   opt->max_matesw   = 10;  /* -m 10 */
         if (!opt0.max_mem_intv) opt->max_mem_intv = 0;   /* -y 0  */
         if (!opt0.min_ext_len)  opt->min_ext_len  = 30;  /* --min-ext-len 30 */
-        /* Band mate rescue to a 6-mer anchor diagonal (--rescue-kmer=6). Opt-in,
-         * not byte-identical, but truth-based ROC (holodeck, hg38 + bisulfite
-         * chr20) shows accuracy neutral-to-positive and confident (MAPQ>=60)
-         * mismaps unchanged; k=6 is the measured wall-time peak (~-22% on the
-         * rescue-heavy WGS tail). */
-        if (!opt0.rescue_kmer)  opt->rescue_kmer  = MEM_RESCUE_KMER_DEFAULT;
+        /* --rescue-kmer is deliberately NOT part of --fast (#1029), except under
+         * --meth-context cpg (set after meth_opts_finalize, below). It once was
+         * (K=6), measured against unpruned rescue. A non-zero K turns off exact
+         * rescue pruning (rescue_prune_applies in bwamem_pair.cpp), and without
+         * it --fast rescues as the default does: faster on every measured tier
+         * and closer to the default's output. The measurements are in the
+         * `--fast` section of docs/src/cli/mem.md. An explicit --rescue-kmer[=K]
+         * still opts back in. */
         /* --rescue-skip is deliberately NOT part of --fast. It drops mate
          * rescues rather than shortening them, and on real reads that costs
          * confident alignments: measured against --rescue-kmer alone, 16 losses
@@ -4921,6 +4927,16 @@ int main_mem(int argc, char *argv[])
      * spec30 seed pruning); runs before the scored defaults below read the
      * resolved scoring mode. */
     meth_opts_finalize(opt, &meth_cli);
+    /* --fast keeps --rescue-kmer=6 under --meth-context cpg (#1029), the one setup
+     * where rescue gets neither exact pruning nor the --meth pass-1 band
+     * (rescue_prune_runs, rescue_band_meth_on): there dropping the K-mer band
+     * trades its anchor scan for full-window kswv, which on NEON (16 u8 lanes)
+     * costs ~2.4x more per cell than at AVX-512BW (64 lanes) and lost 10% CPU on
+     * Graviton 4.
+     * Output stays tier-independent: the rule keys on the option, not the
+     * tier. Set here because meth_opts_finalize resolves the context; an
+     * explicit --rescue-kmer[=K] still wins. */
+    if (fast && !opt0.rescue_kmer && meth_cpg_on(opt)) opt->rescue_kmer = MEM_RESCUE_KMER_DEFAULT;
     if (opt->meth_mode) {
         /* Scored defaults live in mem_opt_apply_meth_defaults so they scale with
          * -A (bwameth's constants assume a==1) and can be unit-tested. */
@@ -4993,6 +5009,39 @@ int main_mem(int argc, char *argv[])
         fprintf(stderr, "[M::%s] seed order: %s\n", __func__, seed_order_to_str(opt->seed_emit_order));
     if (opt->tie_break_mode == MEM_TIE_BREAK_NAME)
         fprintf(stderr, "[M::%s] tie-break: name\n", __func__);
+    /* --rescue-skip keys entirely off the --rescue-kmer anchor scan, so without
+     * that scan it has nothing to decide on and would silently do nothing. Reject
+     * rather than no-op, matching how --rescue-kmer and --rescue-band already
+     * reject out-of-range values instead of clamping: a flag that changes which
+     * reads get rescued must not be quietly inert.
+     *
+     * Deliberately placed AFTER getopt and after the --fast block, so the
+     * diagnostic does not depend on the order the flags were typed, and BEFORE
+     * the --fast audit line, so a rejected run never prints a record that names
+     * --rescue-skip as in force. --fast sets neither rescue_kmer (outside
+     * --meth-context cpg) nor rescue_skip, so `--fast --rescue-skip` is rejected
+     * here like a plain `--rescue-skip`, and `--fast --rescue-kmer=0` passes. The "--fast does not set it" hint is
+     * added only when the user left --rescue-kmer unset, so it never blames
+     * --fast for an explicit --rescue-kmer=0. */
+    const char *fast_kmer_hint = fast && !opt0.rescue_kmer ? " (--fast does not set it)" : "";
+    if (opt->rescue_skip && !opt->rescue_kmer) {
+        fprintf(stderr, "ERROR: --rescue-skip requires --rescue-kmer (the skip decision "
+                        "reuses the k-mer anchor scan), but --rescue-kmer is off%s; "
+                        "add --rescue-kmer or --rescue-kmer=K with K > 0\n",
+                fast_kmer_hint);
+        free(opt);
+        if (out_opened) fclose(aux.fp);
+        return 1;
+    }
+
+    /* --rescue-band only sizes the --rescue-kmer band, so without --rescue-kmer it
+     * does nothing. Warn rather than reject: the run is still valid, and a run
+     * that set it alongside --fast relied on --fast's old --rescue-kmer=6 (#1029),
+     * so this names the silent change instead of failing scripts that pass it. */
+    if (opt0.rescue_band && !opt->rescue_kmer)
+        fprintf(stderr, "[W::%s] --rescue-band has no effect without --rescue-kmer%s\n",
+                __func__, fast_kmer_hint);
+
     if (fast) {
         /* `alnreg-sort=fast` is deliberately spelled WITHOUT a leading `--`: unlike
          * every other item on this line it is not a flag the user can pass, only a
@@ -5000,14 +5049,16 @@ int main_mem(int argc, char *argv[])
          * grep for, this line is the only record a run leaves of a lever that
          * changes output (see the comparator commentary in src/bwamem.cpp). It is
          * not meth-gated, so it appears on both branches. */
-        /* --rescue-kmer reports its RESOLVED K, and reports `=0` when the user opted
-         * back out, because 0 is the one --fast lever whose off-state is invisible
-         * anywhere else in the run -- it changes MAPQ on rescued reads, so which way
-         * it resolved has to be on the record. It applies under --meth too (the
-         * anchor scan collapses to 3 letters there), so it is on both branches. */
+        /* --rescue-kmer reports its RESOLVED K: `=0` (--fast's own setting, rescue
+         * with exact pruning), `=6` under --meth-context cpg (see
+         * meth_opts_finalize above), or the K the user set. It is a --fast lever
+         * only under cpg, but it changes MAPQ on rescued reads and turns pruning off,
+         * so which way it resolved has to be on the record. It applies under --meth
+         * too (the anchor scan collapses to 3 letters there), so it is on both
+         * branches. */
         /* Report the RESOLVED adaptive-band state: --no-adaptive-band opts back out
-         * (band_start=0), and like --rescue-kmer=0 that off-state is otherwise
-         * invisible in the run record, so spell it out on the audit line. */
+         * (band_start=0), and that off-state is otherwise invisible in the run
+         * record, so spell it out on the audit line. */
         const char *adaptive_band_label = opt->band_start ? "--adaptive-band" : "--no-adaptive-band";
         /* --extend-tie-frac prints with %g, not %.2f: a value like 0.004 would
          * truncate to 0.00 and misreport the resolved gate. %g (not %.9g) because
@@ -5029,25 +5080,6 @@ int main_mem(int argc, char *argv[])
          * byte-identical -- which --fast already is not -- hence it rides here
          * rather than in the default path. An explicit --chunk-cap still wins. */
         if (!chunk_cap_set) chunk_cap = 256000000;
-    }
-
-    /* --rescue-skip keys entirely off the --rescue-kmer anchor scan, so without
-     * that scan it has nothing to decide on and would silently do nothing. Reject
-     * rather than no-op, matching how --rescue-kmer and --rescue-band already
-     * reject out-of-range values instead of clamping: a flag that changes which
-     * reads get rescued must not be quietly inert.
-     *
-     * Deliberately placed AFTER getopt and after the --fast block: rescue_kmer is
-     * not final until --fast has resolved it, so checking inline in the getopt
-     * case would make the diagnostic depend on the order the flags were typed.
-     * --fast does not set rescue_skip, so `--fast --rescue-kmer=0` reaches here
-     * with rescue_skip == 0 and passes. */
-    if (opt->rescue_skip && !opt->rescue_kmer) {
-        fprintf(stderr, "ERROR: --rescue-skip requires --rescue-kmer (the skip decision "
-                        "reuses the k-mer anchor scan); got --rescue-kmer=0\n");
-        free(opt);
-        if (out_opened) fclose(aux.fp);
-        return 1;
     }
 
     /* Report confirmed missing paths and directories before the index load,
