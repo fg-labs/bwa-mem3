@@ -1,5 +1,6 @@
 v<MAJOR.MINOR>-<N>-g<COMMIT>
 Compiler: <TOOLCHAIN> <VERSION>
+PGO: <ARCH>-<PROFILE-SHA>|off|custom
 SIMD floor: <FLOOR-TIER> (<HOST-CLASS>); kernels: <KERNEL-LIST>
 SIMD runtime: <RUNTIME-TIER> (<FORCE-TIER-STATE>)
 mimalloc 3.4.5 (active)

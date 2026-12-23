@@ -71,8 +71,23 @@ both:
 - `pgo-clean` now removes arch-suffixed PGO binaries in addition to bare names.
 
 This enables the [benchmarking workflow](../performance/benchmarks.md), which requires
-per-arch × per-regime profile capture. See also
+per-arch × per-regime profile capture. The defaults above have since changed; see
+[Committed PGO profiles](#committed-pgo-profiles). See also
 [Performance → PGO build](../performance/pgo.md).
+
+## Committed PGO profiles
+
+The default build compiles with a committed clang profile per architecture
+(`pgo/x86_64.profdata`, `pgo/aarch64.profdata`) when the toolchain can read it:
+`PGO=auto` (default), `on` or `off`. `bwa-mem3 version` prints the profile id.
+`pgo-generate` / `pgo-use` now work with clang (an `llvm-profdata merge` step,
+no GCC-only `-fprofile-correction`) and build the x86 multi-tier binary unless
+`PGO_ARCH` names another `arch=` baseline; `PGO_ARCH` no longer defaults to
+`native` on x86.
+`make pgo-check` reports stale profile entries; CI runs it on the release PR
+and on its merge-queue run for both profiles, and the release workflow again on the x86-64 tarball build. This closes
+[issue #963](https://github.com/fg-labs/bwa-mem3/issues/963) and supersedes
+[PR #955](https://github.com/fg-labs/bwa-mem3/pull/955). See [Performance → PGO build](../performance/pgo.md).
 
 ## `CXXFLAGS`/`CPPFLAGS`/`LDFLAGS` forwarding (PR #50)
 

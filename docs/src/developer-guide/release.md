@@ -115,6 +115,17 @@ release PR** (merging it is what tags and publishes the release — see
 - [ ] `make clean && make` succeeds on an arm64 host (Apple Silicon
       or aarch64 Linux).
 - [ ] `make test` passes on both x86_64 and arm64.
+- [ ] The committed PGO profiles are fresh for this commit: retrain
+      `pgo/x86_64.profdata` (clang 19 on an AVX-512BW x86_64 host) and
+      `pgo/aarch64.profdata` (clang 19 on Linux arm64) with
+      `scripts/pgo-train.sh pgo/train.manifest`, merge them, and confirm
+      `make pgo-check CXX=clang++-19 CC=clang-19` reports 0 stale
+      functions on both (see
+      [Refreshing the committed profiles](../performance/pgo.md#refreshing-the-committed-profiles)).
+      CI runs the same check on the release PR and again on its merge-queue
+      run, the commit that gets tagged (both profiles), and the
+      tarball job runs it on x86_64 after the tag exists, where a stale
+      profile would leave the release without its tarball.
 - [ ] `--huge-pages` maps a production-sized index: on a Linux x86_64 host
       with at least 6 free 1 GB pages (and an arm64 host when one is
       available), `BWA_TEST_HUGETLB_POOL=1 ./test/bwa_mem3_tests_unit
@@ -214,8 +225,9 @@ Releases are not tagged by hand. The [`.github/workflows/release.yml`](https://g
 4. **The tarball job runs automatically** once the release is created. It
    checks out the tag with submodules, verifies `version.txt` matches the
    tag, builds the vendored `Source_code_including_submodules.tar.gz`
-   (all submodules bundled, no `.git/`), smoke-tests that it compiles and
-   reports the right version, uploads the asset plus its `.sha256`, and
+   (all submodules bundled, no `.git/`), smoke-tests it (it builds with
+   clang 19 through `make pgo-check`, which fails on a stale x86_64 PGO
+   profile, and reports the right version and PGO profile id), uploads the asset plus its `.sha256`, and
    appends a "For packagers" block (with the asset URL and sha256) to the
    release body. Bioconda recipes pin against this asset.
 

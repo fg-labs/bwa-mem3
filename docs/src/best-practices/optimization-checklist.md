@@ -32,17 +32,9 @@ logic and the minimum CPU requirements for each tier.
 > and removes any chance of `BWAMEM3_FORCE_TIER` accidentally
 > downgrading throughput in production.
 
-## 2. Build with PGO if you will run repeatedly
+## 2. Build with clang so the committed PGO profile applies
 
-For production pipeline nodes that will process many samples against the same reference, a PGO build provides an additional 2–5% throughput at the cost of one extra build pass and a training run:
-
-```bash
-make pgo-generate PGO_ARCH=avx2
-./bwa-mem3.pgo-instr.avx2 mem -t 16 ref.fa R1.fq.gz R2.fq.gz > /dev/null
-make pgo-use PGO_ARCH=avx2
-```
-
-See [PGO build](../performance/pgo.md) for the full workflow, including multi-arch and profile portability notes.
+The default build with LLVM clang on Linux compiles with the committed profile-guided-optimization profile for its architecture. Check that `bwa-mem3 version` prints `PGO: <arch>-<sha>` (or `PGO: custom` for a profile of your own) rather than `PGO: off`; a GCC, Apple clang or macOS build does not get it. A pipeline that always runs one workload on one host class can train its own profile (`pgo-generate` → train → `pgo-use`). See [PGO build](../performance/pgo.md).
 
 ## 3. Use shared memory for many small samples
 
@@ -279,7 +271,7 @@ them.
 | Item | Action | Reference |
 |---|---|---|
 | Right SIMD tier for CPU | `bwa-mem3 version`; verify `SIMD runtime:` | [SIMD dispatch matrix](../performance/simd-dispatch.md) |
-| PGO for production | `pgo-generate` → train → `pgo-use` | [PGO build](../performance/pgo.md) |
+| PGO profile applied | `bwa-mem3 version`; verify `PGO:` is not `off` | [PGO build](../performance/pgo.md) |
 | Shared-memory index | `bwa-mem3 shm ref.fa` before batch runs | [Quick start: shm](../getting-started/quick-shm.md) |
 | Emit uncompressed BAM | `--bam=0` | [Best Practices — Output format](output-format.md) |
 | Multi-threaded sort | `samtools sort -@` with appropriate thread split | [User Guide — Threading](../user-guide/threading.md) |

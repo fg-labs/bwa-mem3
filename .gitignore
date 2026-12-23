@@ -43,3 +43,11 @@ docs/book/
 
 # pixi environments (test/holodeck, and any left by the old test/meth manifest)
 **/.pixi/
+
+# PGO training outputs (make pgo-generate / pgo-use / pgo-check). The committed
+# profiles live in pgo/.
+/pgo_profiles/
+/bwa-mem3.pgo-instr*
+/bwa-mem3.pgo
+/bwa-mem3.pgo.*
+/pgo-check.log
