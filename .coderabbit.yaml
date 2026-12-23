@@ -110,6 +110,23 @@ reviews:
         sites) with no program name, and functions are documented with leading
         `//` or `/* */` block comments rather than a docstring format — do not
         raise docstring-coverage or logging-prefix findings.
+    - path: "{src,test,docs/src}/**"
+      instructions: >-
+        Threat model for files: a run assumes no other process modifies,
+        replaces, renames, deletes or re-permissions its input, index or output
+        files while it runs. It is a command-line tool working on the invoking
+        user's own files. Do not raise time-of-check/time-of-use findings that
+        need such a process, ask for inode, device or directory re-checks
+        against one, or ask for tests or doc caveats about one. The same goes
+        for unusual spellings of /dev and /proc paths: a non-regular output is
+        opened plainly. Still flag what a single run can do to itself: an
+        output that is the same file as an input, the reference or an index
+        file (including through a symlink, hard link or stdin); a failed run
+        that destroys an existing output it promised to keep; a leaked
+        temporary file; an unchecked write, flush or close. Exceptions, where
+        concurrent processes are part of the design and races are in scope:
+        shared-memory index staging (src/bwa_shm.*) and the MPI build's shared
+        input and output.
     - path: "src/{bandedSWA,kswv,ksw}.{cpp,h}"
       instructions: >-
         These are the Smith-Waterman kernels — banded extension
