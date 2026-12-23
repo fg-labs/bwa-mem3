@@ -176,7 +176,7 @@ TEST_CASE("err_fatal_quick runs no atexit handler and no static destructor"
     CHECK(dir.read("marker") == "");
 }
 
-TEST_CASE("err_fatal_quick and err_fatal_quick_stderr run the registered clean-up once, after the message"
+TEST_CASE("err_fatal_quick and err_fatal_quick_stderr run the registered clean-ups once, last first, after the message"
           * doctest::test_suite("unit/fatal_exit")) {
     // kopen ends its `<cmd` producers there: _exit skips the atexit handlers
     // that do it for exit(). The clean-up prints on stderr, whose lock the
@@ -186,13 +186,14 @@ TEST_CASE("err_fatal_quick and err_fatal_quick_stderr run the registered clean-u
         bwa_tests::TempDir dir("fatal_exit");
         const std::string err = dir.file("err");
         const int status = bwa_tests::run_in_child([&] {
-            err_fatal_quick_cleanup([] { fputs("clean-up\n", stderr); });
+            err_fatal_quick_cleanup([] { fputs("first\n", stderr); });
+            err_fatal_quick_cleanup([] { fputs("second\n", stderr); });
             if (stderr_only) err_fatal_quick_stderr("unit", "failed");
             err_fatal_quick("unit", "failed");
         }, err.c_str());
         REQUIRE(WIFEXITED(status));
         CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
-        CHECK(dir.read("err") == "[unit] failed\nclean-up\n");
+        CHECK(dir.read("err") == "[unit] failed\nsecond\nfirst\n");
     }
 }
 

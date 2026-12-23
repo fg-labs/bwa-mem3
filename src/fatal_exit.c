@@ -49,9 +49,10 @@ static __thread int tl_exiting;
 /* The SAM text stream (err_fatal_quick_output). Atomic: main_mem registers it
  * while the first-slice read-ahead thread may already be running. */
 static FILE *g_output;
-/* Run before the _exit (err_fatal_quick_cleanup). Atomic: kopen registers it
- * when it opens the first `<cmd` input. */
-static void (*g_cleanup)(void);
+/* Run before the _exit, the last registered first (err_fatal_quick_cleanup).
+ * Atomic: kopen registers its own when it opens the first `<cmd` input. */
+#define N_CLEANUP 4
+static void (*g_cleanup[N_CLEANUP])(void);
 /* A NULL header's message, formatted here so its last byte can be checked.
  * Only the thread that claimed the exit writes it. */
 static char g_msg[16384];
@@ -72,7 +73,11 @@ void err_fatal_quick_output(FILE *fp)
 
 void err_fatal_quick_cleanup(void (*fn)(void))
 {
-    __atomic_store_n(&g_cleanup, fn, __ATOMIC_RELEASE);
+    for (int i = 0; i < N_CLEANUP; ++i) {
+        void (*none)(void) = NULL;
+        if (__atomic_compare_exchange_n(&g_cleanup[i], &none, fn, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    }
+    abort();   /* more callers than slots: a bug */
 }
 
 /* flush_all: flush every C stream under the SAM text stream's lock first
@@ -213,10 +218,12 @@ static void fatal_quick_v(int flush_all, const char *header, const char *source,
     }
     /* No va_end: the callers' va_start is ended by the _exit below. */
     fflush(stderr);
-    /* What it prints follows the message; this thread holds stderr's lock,
+    /* What they print follows the message; this thread holds stderr's lock,
      * which is recursive. */
-    void (*const cleanup)(void) = __atomic_load_n(&g_cleanup, __ATOMIC_ACQUIRE);
-    if (cleanup != NULL) cleanup();
+    for (int i = N_CLEANUP - 1; i >= 0; --i) {
+        void (*const cleanup)(void) = __atomic_load_n(&g_cleanup[i], __ATOMIC_ACQUIRE);
+        if (cleanup != NULL) cleanup();
+    }
 #ifdef BWA_FATAL_EXIT_LSAN
     /* _exit skips LeakSanitizer's exit check, which exit() ran: run it here,
      * so a leak is still reported as it was. Its report comes after the

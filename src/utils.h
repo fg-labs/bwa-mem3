@@ -142,12 +142,13 @@ extern "C" {
 	 * before its flush; NULL (the default) for none. Set while the pipeline
 	 * runs, cleared before the stream is closed. */
 	void err_fatal_quick_output(FILE *fp);
-	/* A function err_fatal_quick and err_fatal_quick_stderr call once, after
-	 * their message and before _exit, for clean-up that reaches beyond this
-	 * process: kopen registers the end of its `<cmd` producers, which exit()
-	 * runs through atexit. It runs beside the other threads, so it may use only
+	/* Add a function err_fatal_quick and err_fatal_quick_stderr call once,
+	 * after their message and before _exit, for clean-up that reaches beyond
+	 * this process: kopen registers the end of its `<cmd` producers, which
+	 * exit() runs through atexit, and the MPI driver the end of its job
+	 * (src/mpi_mem.cpp). Up to four, the last added called first. It runs beside the other threads, so it may use only
 	 * what no thread tears down, and what it prints on stderr follows the
-	 * message. NULL (the default) for none. */
+	 * message. */
 	void err_fatal_quick_cleanup(void (*fn)(void));
 	void _err_fatal_simple(const char *func, const char *msg) ATTRIBUTE((noreturn));
 	void _err_fatal_simple_core(const char *func, const char *msg) ATTRIBUTE((noreturn));

@@ -132,6 +132,11 @@ void bseq_diag_printf(const char *fmt, ...); /* to the thread's sink, or stderr 
 void bseq_diag_fatal(const char *where, const char *msg);
 void bseq_diag_replay(const bseq_diag_t *d); /* print the held text; exit 1 on a held error */
 void bseq_diag_free(bseq_diag_t *d);
+/* The name bseq_read_fast's errors carry ("[bseq_read_fast] ..."). A driver
+ * that reports the reader's error for it (src/mpi_mem.cpp) prints the same
+ * prefix. */
+#define BSEQ_READ_FAST_TAG "bseq_read_fast"
+
 
 #ifdef __cplusplus
 }

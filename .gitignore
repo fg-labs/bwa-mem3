@@ -4,6 +4,8 @@
 *.dSYM
 .build-flags
 .build-objs
+.build-flags-mpi
+.build-link-mpi
 .test-build-flags
 /ext/.htslib-source
 /ext/.htslib-source.tmp
@@ -19,6 +21,7 @@ src/version.h
 # negation above.
 /bwa-mem3
 /bwa-mem3.arm64
+/bwa-mem3.mpi
 
 # Standalone test and benchmark binaries (see the `clean` targets in Makefile
 # and test/Makefile). /*_test covers the doctest and regression binaries; the
