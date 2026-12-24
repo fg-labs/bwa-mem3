@@ -828,9 +828,10 @@ static bool fmi_sections_ok(const uint8_t *base, const int64_t fmi[3], int64_t r
  * loaders' own checks: FMI_search::shm_scalars_ok for the FM-index scalars,
  * indexEle::shm_bns_ok for BNS_STRUCT and the BNS
  * sections it sizes (BNS_STRUCT itself must be sizeof(bntseq_t)), and
- * indexEle::shm_names_walk for the names and annotations in BNS_NAMES. PAC and
- * REF_STRING need not be present: a seed-only (--meth) stage packs them
- * empty, and the loads that read them check them. A present PAC must be empty
+ * indexEle::shm_names_walk for the names and annotations in BNS_NAMES. PAC
+ * need not be present: a seed-only (--meth) stage packs it empty, and the PAC
+ * load checks it. REF_STRING is zero-length in every stage and no load reads
+ * it. A present PAC must be empty
  * (seed-only) or of the size the PAC load requires. The FM-index sections of
  * the segment's layout are judged by fmi_sections_ok, which is not the load's
  * code but a copy of its rules (kept in step with
@@ -1482,18 +1483,14 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
         sa_ls_bytes = 0;
     }
 
-    /* 3. REF_STRING (.0123) is never staged or stat'd: `mem` fetches bases
-     *    from `.pac`. (bns_only, below, separately drops PAC.) */
-    layout->ref_string_len = 0;
-
-    /* 4. BNS_NAMES section size: walk anns[]. */
+    /* 3. BNS_NAMES section size: walk anns[]. */
     int64_t bns_names_bytes = 0;
     for (int i = 0; i < bns->n_seqs; ++i) {
         bns_names_bytes += (int64_t)strlen(bns->anns[i].name) + 1
                          + (int64_t)strlen(bns->anns[i].anno) + 1;
     }
 
-    /* 5. Compute section sizes (matching the historical layout). */
+    /* 4. Compute section sizes (matching the historical layout). */
     int64_t fmi_scalars_bytes = (int64_t)BWA_SHM_FMI_SCALARS_BYTES;
     int64_t bns_struct_bytes  = (int64_t)sizeof(bntseq_t);
     int64_t bns_ambs_bytes    = (int64_t)bns->n_holes * (int64_t)sizeof(bntamb1_t);
@@ -1502,7 +1499,7 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
      * extends against the ORIGINAL pac, never the seed's. Zero-size section. */
     int64_t pac_bytes         = bns_only ? 0 : (bns->l_pac / 4 + 1);
 
-    /* 6. Lay out sections at 64-byte aligned offsets. */
+    /* 5. Lay out sections at 64-byte aligned offsets. */
     /* The seed jump table at the depth this stager's environment asks for on
      * this reference (BWA3_BWTSEED_JUMP, default seed_jump_default_depth: 12
      * on hg38), the depth a `mem` with the same environment wants; none at
@@ -1533,7 +1530,9 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
     place(BWA_SHM_SEC_BNS_ANNS,    bns_anns_bytes,    6);
     place(BWA_SHM_SEC_BNS_NAMES,   bns_names_bytes,   7);
     place(BWA_SHM_SEC_PAC,         pac_bytes,         8);
-    place(BWA_SHM_SEC_REF_STRING,  layout->ref_string_len, 9);
+    /* REF_STRING (.0123) is never staged: `mem` fetches bases from `.pac`. The
+     * slot stays, at size 0, so the section indices do not move. */
+    place(BWA_SHM_SEC_REF_STRING,  0,                 9);
     if (compact) {
         place(BWA_SHM_SEC_FMI_CP_BASE,   cp_base_bytes,                          10);
         place(BWA_SHM_SEC_FMI_CP_LAYOUT, (int64_t)BWA_SHM_FMI_CP_LAYOUT_BYTES,   11);
@@ -1631,7 +1630,7 @@ try {
     const bntseq_t *bns = (const bntseq_t *)layout->bns;
     const bwa_shm_section_t *sec = layout->sections;
 
-    /* 1. Header: last (step 9). 2. Section table. */
+    /* 1. Header: last (step 8). 2. Section table. */
     memcpy(dest + sizeof(bwa_shm_header_t),
            layout->sections,
            (size_t)layout->n_sections * sizeof(bwa_shm_section_t));
@@ -1926,23 +1925,12 @@ try {
         err_fclose(fp);
     }
 
-    /* 8. REF_STRING: stream <prefix>.0123. Skipped for a bns_only (D3 --meth
-     * seed) segment — the REF_STRING section is zero-length and the seed
-     * `.0123` need not exist on disk. */
-    if (sec[9].size > 0) {
-        char zer_path[PATH_MAX];
-        path_concat2(zer_path, layout->prefix, ".0123");
-        FILE *fp = xopen(zer_path, "rb");
-        err_fread_noeof(dest + sec[9].offset, 1, (size_t)sec[9].size, fp);
-        err_fclose(fp);
-    }
-
-    /* SEED_JUMP's tag stays 0 (unfilled) until step 10 fills the section; a
+    /* SEED_JUMP's tag stays 0 (unfilled) until step 9 fills the section; a
      * fresh tmpfs segment is zero already, a heap buffer is not. */
     if (layout->seed_jump_sec >= 0)
         memset(dest + sec[layout->seed_jump_sec].offset, 0, sizeof(bwa_shm_seed_jump_meta_t));
 
-    /* 9. Header: every field but magic, then magic with a release store, so a
+    /* 8. Header: every field but magic, then magic with a release store, so a
      *    reader that acquire-loads BWA_SHM_MAGIC sees all the bytes above. */
     bwa_shm_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -1956,13 +1944,13 @@ try {
            sizeof(hdr) - sizeof(hdr.magic));
     __atomic_store_n((uint64_t *)dest, BWA_SHM_MAGIC, __ATOMIC_RELEASE);
 
-    /* 10. The seed jump table, walked over the checkpoints just packed (the
-     *     walk reads the published segment, so it runs after the magic). Until
-     *     the tag is stored, segment_state counts a /dev/shm stage as still in
-     *     progress (dead with its stager); a run that attaches meanwhile finds
-     *     the tag 0 and builds its own. A 1 GB stage is attachable only after
-     *     this (its stub's magic comes later). A fill that fails tags the
-     *     section absent: the runs that attach build their own. */
+    /* 9. The seed jump table, walked over the checkpoints just packed (the
+     *    walk reads the published segment, so it runs after the magic). Until
+     *    the tag is stored, segment_state counts a /dev/shm stage as still in
+     *    progress (dead with its stager); a run that attaches meanwhile finds
+     *    the tag 0 and builds its own. A 1 GB stage is attachable only after
+     *    this (its stub's magic comes later). A fill that fails tags the
+     *    section absent: the runs that attach build their own. */
     if (layout->seed_jump_sec >= 0)
         FMI_search::shm_fill_seed_jump(dest, (size_t)layout->total_size, layout->seed_jump_depth,
                                        layout->densify_threads);
@@ -3819,8 +3807,8 @@ int main_shm(int argc, char *argv[])
         } else if (hint_missing_meth_flag(user_prefix)) {
             return 1;
         }
-        /* --meth stages a SEED-only segment: omit PAC + REF_STRING (.0123),
-         * which `mem --meth` never reads. Saves ~14.5 GB of shm on hg38. */
+        /* --meth stages a SEED-only segment: omit PAC, which `mem --meth`
+         * never reads. */
         if (bwa_shm_stage(user_prefix, /*bns_only=*/meth != 0, target_sa_compx,
                           n_threads, huge != 0, compact, low_memory) < 0) {
             std::fprintf(stderr,

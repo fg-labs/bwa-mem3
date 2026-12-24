@@ -230,9 +230,9 @@ extern "C" {
 	 * stage when the load needs the packed reference. */
 	int       bwa_shm_test_complete(const char *prefix);
 	/* bns_only=true stages a SEED-only segment (D3 --meth): the FM-index + BNS
-	 * are packed, but PAC and REF_STRING (.0123) are omitted (zero-length
-	 * sections) because `mem --meth` never reads the seed pac/.0123. The seed
-	 * `.0123` need not even exist on disk. Saves ~14.5 GB of shm on hg38. */
+	 * are packed, but PAC is omitted (a zero-length section) because
+	 * `mem --meth` never reads the seed pac. REF_STRING (.0123) is zero-length
+	 * in every layout, so no `.0123` need exist on disk. */
 	/* target_sa_compx: if in [0, disk_sa_compx), the staged SA sample table is
 	 * densified to this shift on the fly (see bwa-mem3 shm -u); -1 (default)
 	 * stages the disk sample rate unchanged. Densifying trades a one-time
@@ -393,7 +393,6 @@ extern "C" {
 		int64_t   tsa_vmin[7];            /* tsa only: FMI_search::tsa_vmin_all */
 		uint64_t  tsa_payload;            /* tsa only: the checked file's payload hash */
 		uint64_t  tsa_pac_hash;           /* tsa only: the .pac hash its header records */
-		int64_t  ref_string_len;         /* file size of <prefix>.0123 */
 		uint64_t total_size;
 		uint32_t n_sections;
 		int32_t   seed_jump_depth;        /* SEED_JUMP's depth; 0 when not staged */
@@ -405,8 +404,8 @@ extern "C" {
 	} bwa_shm_layout_t;
 
 	/* Compute layout and load BNS. Returns 0 on success, -1 on error. When
-	 * bns_only=true, the PAC and REF_STRING sections are sized to zero and the
-	 * `.0123` is not stat'd (the seed `.0123` need not exist) — see bwa_shm_stage. */
+	 * bns_only=true, the PAC section is sized to zero — see bwa_shm_stage. The
+	 * REF_STRING section is always zero-length and `.0123` is never stat'd. */
 	int  bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout,
 	                     bool bns_only = false, int target_sa_compx = -1,
 	                     int n_threads = 1, bool compact = false, bool low_memory = false);
@@ -416,7 +415,7 @@ extern "C" {
 	 * dest (the low-memory layout 64-byte); a misaligned compact destination is
 	 * rejected before any writes.
 	 * Default layouts retain their natural alignment requirements (8 bytes).
-	 * Streams cp_occ / sa_* / pac / ref_string from disk straight into dest
+	 * Streams cp_occ / sa_* / pac from disk straight into dest
 	 * (no intermediate heap copy), publishes the header, then fills the
 	 * SEED_JUMP section from the packed checkpoints (a failure there leaves it
 	 * unfilled, which readers treat as absent). Returns 0/-1. */
