@@ -3467,7 +3467,10 @@ jobs:
         run: bash test/run_unit_shards.sh ./test/bwa_mem3_tests_unit
 
       - name: Run integration tests
-        run: ./test/bwa_mem3_tests_integration
+        # Sharded like the unit tests above. Run serially this was the job's
+        # longest step (3 to 10 minutes, depending on the runner's CPU), and on
+        # the slowest runners the job reached its 30-minute limit.
+        run: bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration
 
       - name: Run sidecar warning success and allocation-failure tests
         # Run the index regression directly against the instrumented executable,
