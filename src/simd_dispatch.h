@@ -6,6 +6,7 @@
 #include <stddef.h>         /* for size_t in bwamem3_format_host_floor_error */
 #include <stdint.h>         /* for uint32_t in the x86 CPU identity helpers */
 #include <string.h>         /* for strcmp in bwamem3_parse_tier_name */
+#include <stdlib.h>         /* for getenv in bwamem3_x86_avx2_usable */
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +42,23 @@ static inline int bwamem3_parse_tier_name(const char *name)
     if (!strcmp(name, "scalar"))   return BWAMEM3_TIER_NONE;
     return -1;
 }
+
+#if defined(__x86_64__) || defined(__i386__)
+/* The gate for target("avx2") code in a TU compiled below AVX2 (the sse4.1 libbwa that `make test`
+ * links; shipped x86 builds compile at AVX2 or above and have no such TU): nonzero when CPUID
+ * reports AVX2 and BWAMEM3_FORCE_TIER, parsed by bwamem3_parse_tier_name, does not name a tier
+ * below AVX2, so a forced lower tier runs the scalar form, as a CPU of that tier would. "neon" and
+ * unknown names do not lower an x86 run. It checks only the AVX2 bit and that variable, not the
+ * dispatcher's full ranking (whose AVX2 tier also needs BMI1/BMI2/LZCNT/MOVBE/POPCNT, and which
+ * honours BWAMEM3_TESTING_HOST_TIER): enough for code that needs AVX2 alone. Callers cache it: the
+ * environment is read per call. */
+static inline int bwamem3_x86_avx2_usable(void)
+{
+    const int forced = bwamem3_parse_tier_name(getenv("BWAMEM3_FORCE_TIER"));
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && !(forced >= 0 && forced < BWAMEM3_TIER_AVX2);
+}
+#endif
 
 /* Initialize the SIMD dispatcher. Idempotent; safe to call multiple times.
  * Must be called before any kernel factory (make_banded_pair_wise_sw,

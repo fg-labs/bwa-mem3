@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "meth_model.h"
+#include "simd_dispatch.h"  /* bwamem3_x86_avx2_usable: the sub-AVX2 labeller gate */
 
 #include <string.h>
 
@@ -140,8 +141,9 @@ void label_run_vec(uint8_t *w, int64_t n, int pb, int nb)
 #elif defined(__AVX2__) || ((defined(__x86_64__) || defined(__i386__)) && (defined(__clang__) || defined(__GNUC__)))
 /* x86: the avx2 baseline (libbwa, which the avx512bw tier also runs) compiles
  * these as they are; a TU built below it (the sse4.1 libbwa `make test`
- * links) builds them as target("avx2") functions and dispatches on the CPU,
- * so the unit test exercises the code the aligner runs. */
+ * links) builds them as target("avx2") functions and dispatches on the CPU
+ * (bwamem3_x86_avx2_usable, which honours BWAMEM3_FORCE_TIER), so the unit
+ * test exercises the code the aligner runs. */
 #include <immintrin.h>
 #define METH_LAB_VEC 1
 #if defined(__AVX2__)
@@ -190,7 +192,7 @@ METH_LAB_TGT void label_run_vec(uint8_t *w, int64_t n, int pb, int nb)
 #ifdef METH_LAB_RUNTIME
 bool label_vec_ok()
 {
-    static const bool ok = __builtin_cpu_supports("avx2");
+    static const bool ok = bwamem3_x86_avx2_usable();
     return ok;
 }
 #else

@@ -162,10 +162,26 @@ extern "C" {
     
 	void bwa_fill_scmat(int a, int b, int8_t mat[25]);
     
-	/* Band within which ksw_global2's score and CIGAR are certified for a query and a
-	 * reference of any lengths (see bwa.cpp), or -1. Used by bwa_gen_cigar3. */
+	/* Test hook. Band within which ksw_global2's score and CIGAR are certified for a query
+	 * and a reference of any lengths, or -1: the M = 5 band of bwa_cert_band (cigar_cert.h),
+	 * which bwa_gen_cigar3 and bwa_gen_cigar4 call. */
 	int bwa_global_cert_band(const int8_t mat[25], int o_del, int e_del, int o_ins, int e_ins,
 	                         int qlen, const uint8_t *query, int tlen, const uint8_t *rseq);
+	/* Test hook. Equal lengths: 1 when ksw_global2's result is provably the ungapped
+	 * alignment (one M run scoring the diagonal) for an M x M matrix, M = 5 or 7 (the
+	 * --meth-context cpg alphabet, whose CIGARs bwa_gen_cigar4_m<7> certifies through the
+	 * same code); aborts on any other M (bwa_diag_excursions_test returns -1 instead, since
+	 * its callers probe the contract's edges). */
+	int bwa_global_diag_certified(const int8_t *mat, int M, int o_del, int e_del, int o_ins, int e_ins,
+	                              int len, const uint8_t *query, const uint8_t *rseq);
+	/* Test hook: cigar_cert.cpp's excursion scan behind bwa_global_diag_certified, for an M x M
+	 * matrix (M = 5 or 7), by path 0 (scalar), 1 (as dispatched), 2 (the vector form with
+	 * one diagonal dropped, a sabotage control) or 3 (the vector form); 1/0 for the scan's
+	 * answer, -1 when paths 2 and 3 do not apply on this tier or scoring (exactly when the
+	 * dispatch runs the scalar), or on any path when M is not 5 or 7, v is outside 1..16,
+	 * L, o_min or e_pair is negative, o_min or e_pair is above 2^20 or path is outside 0..3. */
+	int bwa_diag_excursions_test(const int8_t *mat, int M, int o_min, int e_pair, int v, int L,
+	                             const uint8_t *query, const uint8_t *rseq, int path);
 	/* The band bwa_gen_cigar4 uses for a gapped region of l_query query and rlen
 	 * reference bases given the caller's band w_ (`match` = mat[0]), before the
 	 * certified-band narrowing, which keeps the score and CIGAR (see bwa.cpp). */

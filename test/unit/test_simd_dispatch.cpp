@@ -214,3 +214,30 @@ TEST_CASE("print_version_simd: the floor line never names a psABI level" * docte
     CHECK(strstr(buf, "SIMD floor: ") != NULL);
     CHECK(strstr(buf, "x86-64-v") == NULL);
 }
+
+#if defined(__x86_64__) || defined(__i386__)
+/* bwamem3_x86_avx2_usable, the gate of the target("avx2") code in a TU built below AVX2 (the
+ * excursion scan's int16 lanes, the meth labeller): AVX2 on the CPU, unless BWAMEM3_FORCE_TIER
+ * names a tier below AVX2. Every other name, an unknown one or none leaves it on. The expectation
+ * reads CPUID itself, so a gate that ignores the variable, or turns AVX2 off, fails here. */
+TEST_CASE("x86_avx2_usable: AVX2 on the CPU unless BWAMEM3_FORCE_TIER names a lower tier" * doctest::test_suite("unit/simd_dispatch")) {
+    const char *prev = getenv("BWAMEM3_FORCE_TIER");
+    char saved[64] = {0};
+    const bool had = prev != NULL;
+    if (had) strncpy(saved, prev, sizeof(saved) - 1);
+    __builtin_cpu_init();
+    const bool avx2 = __builtin_cpu_supports("avx2");
+    struct { const char *name; bool lowers; } cases[] = {
+        {"scalar", true}, {"sse41", true}, {"sse4.1", true}, {"sse42", true}, {"sse4.2", true}, {"avx", true},
+        {"avx2", false}, {"avx512bw", false}, {"neon", false}, {"bogus", false}, {"", false},
+    };
+    for (const auto &c : cases) {
+        CAPTURE(c.name);
+        setenv("BWAMEM3_FORCE_TIER", c.name, 1);
+        CHECK((bwamem3_x86_avx2_usable() != 0) == (avx2 && !c.lowers));
+    }
+    unsetenv("BWAMEM3_FORCE_TIER");
+    CHECK((bwamem3_x86_avx2_usable() != 0) == avx2);
+    if (had) setenv("BWAMEM3_FORCE_TIER", saved, 1);
+}
+#endif
