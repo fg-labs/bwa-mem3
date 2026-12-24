@@ -1286,24 +1286,24 @@ gave the same index. A `+` could leave the seed with no bases, and `index` faile
 `meth_project_and_write` now writes `N` in place of a marker that would start a seed line: a hole
 at the same position, so the seed's holes sit where the original index's do, though the seed `.amb`
 records `N` where the original `.amb` records the marker byte. A marker inside a seed line is
-written as before. kseq also drops a `\r` that ends a line, and the ordinary index keeps a `\r`
-inside a sequence line as a hole, so one that the wrap put at the end of a seed line left that seed
-contig a base short; it is now written as `N` too. Neither index with such a `\r` loads today,
-because the ordinary `.amb` records the `\r` byte and its reader cannot parse it back. Only a
-reference with a marker at a seed line start or a `\r` at a seed line end changes, and each of those
-changed the seed's contig count or lengths, left it with no bases, or left an original index that
-does not load, so every seed index that `mem --meth` loaded before is byte-identical by
-construction. The original-alphabet index, plain `mem`, and `index` without `--meth` are unchanged.
-Checked on GRCh38 chr21 on arm64 (NEON): the nine files of `index --meth --keep-meth-fasta` are
-byte-identical to the previous build's. bwa and bwa-mem2 have no `--meth`.
+written as before. Only a reference with a marker at a seed line start changes, and each of those
+changed the seed's contig count or lengths or left it with no bases, so every seed index that
+`mem --meth` loaded before is byte-identical by construction. The original-alphabet index, plain
+`mem`, and `index` without `--meth` are unchanged by this. kseq also drops a `\r` that ends a line,
+which left a seed contig a base short when the wrap put a `\r` from inside a source sequence line at
+the end of a seed line. No `\r` reaches the seed FASTA now, because whitespace inside sequence lines
+is dropped before either index is built (see [below](#fasta-whitespace)); offsets here count the
+bytes that remain. Checked on GRCh38 chr21 on arm64 (NEON): the nine files of
+`index --meth --keep-meth-fasta` are byte-identical to the previous build's. bwa and bwa-mem2 have
+no `--meth`.
 
 Pinned by the stray-marker leg of `test/regression/meth_seed_index.sh`: `>`, `@` and `+` at seed
 line starts, a `+++` run, and a `+` that starts a contig's partial last seed line, from a plain, a
 CRLF and a gzipped source, give the same seed index as `N` there, and `mem --meth` loads it and
 places reads on both contigs. The seed FASTA of each is compared with one the script builds itself,
 with `N` only at line-start markers, so a writer that also changed the `+` inside a seed line would
-fail. A `\r` at the ends of two seed lines and one inside a third leaves the seed contigs at full
-length, with the same check of the seed FASTA.
+fail. A `\r` inside a source sequence line, at two offsets where a seed line would end and one where
+it would not, gives the same two indexes and seed FASTA as the reference without it.
 
 ## A FASTA header with a blank after `>` broke `index --meth` (PR #1036) {#blank-led-fasta-header}
 
@@ -1417,6 +1417,36 @@ gap, with a positive and a negative seed score) and `test/unit/test_bandedswa_ga
 kernels against the scalar one: `getScores16` at the 16-bit bound with the cost in the open or the
 extend, and on arm64 one past it, where it differs; `getScores8` at `o + e == 255`).
 
+## Whitespace inside FASTA sequence lines is dropped at index time ([#1005](https://github.com/fg-labs/bwa-mem3/pull/1005)) {#fasta-whitespace}
+
+Upstream `add1` (bwa-mem2, and bwa 0.7.19) packs every byte of a sequence line that is not
+`A`/`C`/`G`/`T` as a 1-base hole and records the byte itself in `.amb`. A space or tab inside a
+sequence line, or the lone `\r` that a blank line of a CRLF file leaves behind, therefore became
+a hole (a 5000-base contig indexed as 5001) whose `.amb` line the reader cannot parse, since it
+reads the hole character as a whitespace-delimited word. `index` exited 0, and every `mem` on
+that index exited 1 with `Parse error reading <prefix>.amb`.
+
+bwa-mem3 drops every `isspace` byte from a sequence before packing it. The `--meth` preflight
+counts bases the same way, and the `--meth` seed FASTA (kept as `<prefix>.meth.fa` by
+`--keep-meth-fasta`) carries the same bases, wrapped at 100 a line. Contig lengths and
+coordinates are counts of the remaining bytes, so the index equals that of the same FASTA
+written without the whitespace (unless removing it would put a stray `>`, `@` or `+` at the
+start of a line, where it is read as a record marker). A record whose sequence lines hold only whitespace has no bases,
+like a record with no sequence lines, and a reference with no bases at all is refused before any
+existing output is touched. FASTA with no such bytes indexes byte-identically to before. Other
+tools may not read such a file the same way: `samtools faidx` (1.25) refuses most of them (`Different
+line length`), and on a one-line sequence with a space it reports the same length but fetches
+regions by byte, shifted past the space. Strip the whitespace before sharing the FASTA.
+
+An index built from such a FASTA by upstream or by an earlier bwa-mem3 still fails to load; the
+`.amb` parse error now names the repair, rebuilding it with `bwa-mem3 index --force`. Pinned by
+`test/regression/index_fasta_whitespace.sh` (a plain and a `--meth` index, and the kept seed
+FASTA, byte-identical to those of the whitespace-free FASTA; the repair message),
+`test/regression/index_overwrite.sh` (a whitespace-only reference refused with every existing
+output unchanged, plain, `--meth` and `--meth --meth-only`) and the unit tests
+`test/unit/test_bns_seq_strip_space.cpp` and `test/unit/test_bns_restore_corrupt.cpp`. The
+stray-`\r` leg of `test/regression/meth_seed_index.sh` covers a `\r` in the middle of a line.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1481,9 +1511,10 @@ shipped, because parity with that release is its contract (see
 | An empty read was written with an empty SEQ column | [#1008](https://github.com/fg-labs/bwa-mem3/pull/1008) | — | fork-only, also under `--compat` (zero-length reads only: SEQ is now `*`, as `--bam` already wrote, where bwa and bwa-mem2 write an empty column that htsjdk rejects; every read with bases byte-identical) |
 | A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header | [#1011](https://github.com/fg-labs/bwa-mem3/pull/1011) | — | fork-only, not under `--compat` (which ignores the sidecar); only a sidecar with a line that does not start with `@`, or that starts with a UTF-8 byte-order mark, changes; an all-`@` sidecar, and every run without one, byte-identical |
 | `-p` split a pair at a batch boundary after an unpaired read | [#971](https://github.com/fg-labs/bwa-mem3/pull/971) | [bwa#403](https://github.com/lh3/bwa/issues/403) | fork-only, also under `--compat` (`-p` input with both pairs and unpaired reads only; interleaved input with only pairs, `-p` input with no pair, and every run without `-p`, byte-identical) |
-| A stray `>`, `@` or `+` at a `--meth` seed line start broke the seed index | [#1035](https://github.com/fg-labs/bwa-mem3/pull/1035) | — | fork-only (`index --meth` only; a reference with one of these inside a sequence line at an offset that is a multiple of 100, which gave a seed index `mem --meth` refused or failed to build, now gets `N` there in the seed, as does a `\r` inside a sequence line at an offset of 99 modulo 100; every seed index `mem --meth` loaded before, the original-alphabet index and plain `mem` byte-identical by construction) |
+| A stray `>`, `@` or `+` at a `--meth` seed line start broke the seed index | [#1035](https://github.com/fg-labs/bwa-mem3/pull/1035) | — | fork-only (`index --meth` only; a reference with one of these inside a sequence line at an offset that is a multiple of 100, which gave a seed index `mem --meth` refused or failed to build, now gets `N` there in the seed; every seed index `mem --meth` loaded before, the original-alphabet index and plain `mem` byte-identical by construction) |
 | A FASTA header with a blank after `>` broke `index --meth` | [#1036](https://github.com/fg-labs/bwa-mem3/pull/1036) | — | fork-only, also under `--compat` (`index` of a reference with a header like `> chr1 desc` only: the `.ann` line loses a blank and the loaded name and annotation are unchanged, `mem --meth` now accepts the index, a blanks-only header now loads as `(null)`; every other reference's index byte-identical by construction, malformed names starting with a NUL byte aside) |
 | Seed extension accepted gap costs the vector kernels cannot hold | [#989](https://github.com/fg-labs/bwa-mem3/pull/989) | — | fork-only, also under `--compat` (only where a gap's `o + e` exceeds 255, or `min(h0, 1) + 32640` for the 16-bit tier: those pairs now take the next tier, the scalar kernel last; at `o + e <= 255`, the defaults included, every pair with a seed score `h0 >= o + e - 32640` keeps its routing and output, which covers all output without `--meth`; a `--meth` seed score below that now takes the scalar kernel) |
+| Whitespace inside FASTA sequence lines dropped at index time | [#1005](https://github.com/fg-labs/bwa-mem3/pull/1005) | — | fork-only (index construction; a FASTA with a space, tab or `\r` inside its sequence (a blank CRLF line leaves one) now gives an index that loads, with lengths that count bases only, where upstream's index failed every `mem`; FASTA without such bytes indexes byte-identically) |
 
 ---
 

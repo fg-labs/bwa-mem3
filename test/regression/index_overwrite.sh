@@ -303,4 +303,47 @@ for mode in ordinary meth; do
     [[ ! -e deep ]] || fail "a $mode index with a too-long prefix created deep/"
 done
 echo 'PASS: a prefix too long for the staged paths is refused (ordinary and --meth)'
+
+# A reference whose sequence lines hold only whitespace has no bases. The --meth
+# preflight must count it as empty and refuse it before removing any output, as it
+# does a header-only reference; the plain build refuses it after packing in staging.
+printf '>chrW\n  \t \n\r\n' > blank.fa
+cp blank.fa saved-blank
+mkdir ws-meth ws-plain ws-only
+index --meth -p ws-meth/ref a.fa
+index -p ws-plain/ref a.fa
+index --meth --meth-only -p ws-only/ref a.fa
+for dir in ws-meth ws-plain ws-only; do
+    mkdir "keep-$dir"
+    cp "$dir"/ref.* "keep-$dir/"
+done
+refuse_blank() {
+    local dir=$1 want=$2
+    shift 2
+    if "$BIN" index -t 1 "$@" -p "$dir/ref" blank.fa > blank.out 2> blank.err; then
+        fail "index $* indexed a whitespace-only reference"
+    fi
+    grep -qF "$want" blank.err || {
+        cat blank.err >&2
+        fail "index $* on a whitespace-only reference: expected '$want'"
+    }
+    [[ $(find "$dir" -type f | wc -l) -eq $(find "keep-$dir" -type f | wc -l) ]] \
+        || fail "index $* on a whitespace-only reference changed the file count in $dir"
+    local kept
+    for kept in "keep-$dir"/*; do
+        cmp "$kept" "$dir/${kept##*/}" || fail "index $* on a whitespace-only reference changed ${kept##*/}"
+    done
+}
+refuse_blank ws-meth 'cannot read a nonempty reference' --meth --force
+refuse_blank ws-only 'cannot read a nonempty reference' --meth --meth-only --force
+refuse_blank ws-plain 'no bases to index' --force
+# With no index at the prefix, --meth-only writes nothing (it used to leave a
+# 0-base .ann/.amb/.pac behind).
+mkdir ws-new
+if "$BIN" index -t 1 --meth --meth-only -p ws-new/ref blank.fa > blank.out 2> blank.err; then
+    fail 'index --meth --meth-only indexed a whitespace-only reference'
+fi
+[[ -z $(find ws-new -type f) ]] || fail 'index --meth --meth-only on a whitespace-only reference wrote files'
+cmp blank.fa saved-blank || fail 'a refused whitespace-only build changed its input'
+echo 'PASS: a whitespace-only reference is refused before any existing output is removed'
 echo 'PASS: index_overwrite'

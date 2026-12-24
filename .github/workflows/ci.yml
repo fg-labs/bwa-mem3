@@ -2735,6 +2735,11 @@ jobs:
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
           bash test/regression/mem_output_alias.sh
 
+      - name: Whitespace inside FASTA sequence lines dropped at index time
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/index_fasta_whitespace.sh
+
       - name: Inconsistent index sets refused at load (generated small references)
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
@@ -3634,6 +3639,14 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
           bash test/regression/mem_output_alias.sh
+
+      - name: Run the FASTA whitespace index regression with coverage
+        # bns_seq_strip_space and its callers (src/bntseq.cpp, the --meth preflight
+        # and seed writer in src/bwtindex.cpp) and the .amb repair advice run only
+        # inside `bwa-mem3 index` and the index load; this drives them with the
+        # instrumented binary. The whitespace-only legs of index_overwrite.sh run
+        # under coverage in the index_overwrite.sh step above.
+        run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/index_fasta_whitespace.sh
 
       - name: Run the argument range validation regression
         # mem's option parsing and its effective-scoring checks in src/fastmap.cpp run

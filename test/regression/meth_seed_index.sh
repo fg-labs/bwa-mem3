@@ -15,9 +15,10 @@
 # projected read against it with plain `mem` and asserting the f/r contig + pos.
 #
 # Also: a stray '>', '@' or '+' where the seed FASTA's 100-base wrap starts a
-# line is written as N, so the seed index equals that of an N there, and so is a
-# stray '\r' where it ends a line (#1035). And a FASTA header with a blank after
-# its '>' is named by its first word in both indexes (#1036).
+# line is written as N, so the seed index equals that of an N there (#1035). A
+# stray '\r' inside a sequence line is dropped from both indexes (#1005). And a
+# FASTA header with a blank after its '>' is named by its first word in both
+# indexes (#1036).
 #
 # Inputs:
 #   BWA_MEM3 — path to the bwa-mem3 binary under test
@@ -119,8 +120,8 @@ grep -q 'index --meth' err.txt || fail "missing-.meth error not actionable: $(ca
 #
 # seed_oracle: the seed FASTA index --meth must write for FASTA $1. For each
 # record, r<name> (G->A) then f<name> (C->T), wrapped at 100; a line-leading
-# '>', '@' or '+' and a line-ending '\r' are written as N, and every other byte
-# is kept. kseq drops a '\r' that ends a source line, so the oracle does too.
+# '>', '@' or '+' is written as N, every '\r' is dropped, and every other byte is
+# kept.
 seed_oracle() {
     mawk '
     function emit(p, from, to, t, i, line) {
@@ -130,7 +131,6 @@ seed_oracle() {
         for (i = 1; i <= length(t); i += 100) {
             line = substr(t, i, 100)
             if (line ~ /^[>@+]/) line = "N" substr(line, 2)
-            if (line ~ /\r$/) line = substr(line, 1, length(line) - 1) "N"
             print line
         }
     }
@@ -140,7 +140,7 @@ seed_oracle() {
             emit("f", "C", "T")
         }
     }
-    { sub(/\r$/, "") }
+    { gsub(/\r/, "") }
     /^>/ { flush(); name = substr($1, 2); seq = ""; next }
     { seq = seq $0 }
     END { flush() }' "$1"
@@ -210,22 +210,26 @@ for ref in marker.fa marker-crlf.fa marker-gz.fa.gz; do
 done
 echo "PASS: a stray '>', '@' or '+' at a seed line start is a hole like N in the --meth seed index"
 
-# --- a stray '\r' at a seed line end is a hole like N ----------------------
-# kseq also drops a '\r' that ends a line, and the ordinary index keeps a '\r'
-# inside a sequence line as a hole, so one at an offset of 99 mod 100 must be
-# written there as N or the seed contig comes out a base short. c has '\r' at 99
-# and 199, the ends of its first two seed lines, and at 250, inside its third.
-# Neither index loads in mem today (the ordinary .amb records the '\r' byte,
-# which its reader cannot parse back), so this leg checks only the seed's
-# contig lengths and its FASTA.
+# --- a stray '\r' inside a sequence line is dropped ------------------------
+# Whitespace inside a sequence line is not a base, so both indexes drop it
+# (#1005). kseq drops a '\r' only where it ends a line, so a seed writer that kept
+# one inside a line would lose it where the wrap ends a seed line and keep it
+# elsewhere. c has '\r' at 99 and 199, where its first two seed lines would end,
+# and at 250, inside its third. Both indexes and the seed FASTA must equal those
+# of the same 297 bases written without them.
 C1=$(rand_acgt 17 300)
 printf '>c\n%s\r%s\r%s\r%s\n' "${C1:0:99}" "${C1:100:99}" "${C1:200:50}" "${C1:251}" > cr.fa
+printf '>c\n%s%s%s%s\n' "${C1:0:99}" "${C1:100:99}" "${C1:200:50}" "${C1:251}" > cr-none.fa
 meth_index cr.fa
+meth_index cr-none.fa
 lens=$(mawk 'NR > 1 && NR % 2 == 1 { printf "%s ", $2 }' cr.fa.meth.ann)
-[ "$lens" = '300 300 ' ] || fail "a CR at a seed line end changed the seed contig lengths: got '$lens', want '300 300 '"
+[ "$lens" = '297 297 ' ] || fail "a CR inside a sequence line was not dropped from the seed contigs: got '$lens', want '297 297 '"
 seed_oracle cr.fa > cr.oracle.fa
 cmp cr.fa.meth.fa cr.oracle.fa || fail "the seed FASTA of cr.fa differs from the oracle's"
-echo "PASS: a stray CR at a seed line end is a hole like N in the --meth seed index"
+for suffix in amb ann pac bwt.2bit.64 meth.amb meth.ann meth.pac meth.bwt.2bit.64 meth.fa; do
+    cmp "cr.fa.$suffix" "cr-none.fa.$suffix" || fail "a CR inside a sequence line changed .$suffix"
+done
+echo "PASS: a stray CR inside a sequence line is dropped from both --meth indexes"
 
 # --- a FASTA header with a blank right after its '>' ---------------------------
 # kseq ends a name at the first blank, so `> chrA x` parses as an empty name and the comment
