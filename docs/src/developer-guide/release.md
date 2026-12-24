@@ -176,7 +176,7 @@ release PR** (merging it is what tags and publishes the release — see
 
 ## Cutting a release
 
-Releases are not tagged by hand. The [`.github/workflows/release.yml`](https://github.com/fg-labs/bwa-mem3/blob/main/.github/workflows/release.yml) workflow runs release-please on every push to `main` and a tarball job on each published release.
+Releases are not tagged by hand. The [`.github/workflows/release.yml`](https://github.com/fg-labs/bwa-mem3/blob/main/.github/workflows/release.yml) workflow runs release-please on every push to `main` and, on each published release, a `resolve` job that validates the release tag, a `tarball` job that builds the vendored source tarball, and a `publish` job that attaches it to the release.
 
 1. **release-please maintains a standing release PR.** After PRs land on
    `main`, release-please opens (or updates) a PR titled
@@ -211,20 +211,37 @@ Releases are not tagged by hand. The [`.github/workflows/release.yml`](https://g
    is the generated changelog section. Read the Docs activates a versioned
    build at `/vX.Y.Z/` automatically once the tag appears.
 
-4. **The tarball job runs automatically** once the release is created. It
-   checks out the tag with submodules, verifies `version.txt` matches the
+4. **The tarball job runs automatically** once the release is created,
+   after a `resolve` job with no checkout and no token has validated the
+   tag (and rejected `v0.2.0`). It checks out the tag with submodules, verifies `version.txt` matches the
    tag, builds the vendored `Source_code_including_submodules.tar.gz`
    (all submodules bundled, no `.git/`), smoke-tests that it compiles and
-   reports the right version, uploads the asset plus its `.sha256`, and
-   appends a "For packagers" block (with the asset URL and sha256) to the
-   release body. Bioconda recipes pin against this asset.
+   reports the right version, and hands the asset plus its `.sha256` on as
+   a workflow artifact. That job holds only read access, because it builds
+   the vendored submodules. A separate `publish` job, which has no checkout
+   and does not unpack or run what it downloads, takes the tag from
+   `resolve` (never from the build), downloads the artifact, computes the sha256
+   itself (the build's `.sha256` must match it, as a check that the
+   transfer was intact), uploads the tarball and that sha256 to the release
+   and appends a "For packagers" block (with the asset URL and sha256) to
+   the release body. Bioconda recipes pin against this asset.
+
+   The split keeps the write token, and with it the ability to push code,
+   move tags or edit other releases, away from repository and submodule
+   code. It does not protect the tarball's contents: the build code still
+   produces them, so a compromised submodule can still ship a bad tarball
+   for the release being built, and the sha256 only proves the tarball
+   arrived as built.
 
 > **Note — Manual rebuild of a tarball asset**
 >
-> The tarball job can be re-run for an existing tag via the workflow's
-> `workflow_dispatch` input (e.g. to repair a missing asset), but `v0.2.0`
-> is rejected — its asset is pinned by sha256 in an open bioconda PR and
-> must not change.
+> The release workflow can be re-run for an existing tag via its
+> `workflow_dispatch` input (e.g. to repair a missing asset): the `tarball`
+> job rebuilds the asset and the `publish` job re-attaches it. `v0.2.0` is
+> rejected by the `resolve` job before either runs — its asset is pinned by sha256 in an open bioconda
+> PR and must not change. If only `publish` failed, re-running that failed
+> job reuses the built artifact, which is kept for 7 days; after that, use
+> `workflow_dispatch`.
 >
 > <hr>
 >

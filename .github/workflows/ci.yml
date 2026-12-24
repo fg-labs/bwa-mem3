@@ -493,6 +493,31 @@ jobs:
       - name: Rescue docs match the source (pages, knob list, gates)
         run: bash test/regression/rescue_docs_lint.sh
 
+  # Source-only lint: release.yml resolves the tag in a job with no token,
+  # builds the tarball in a read-only job and publishes from a separate job.
+  # The release workflow only runs on a release, so this tripwire catches an
+  # accidental undo of the split on every PR instead. It is not a security
+  # boundary: whoever can change release.yml can change the lint too.
+  release-split-lint:
+    name: Release workflow keeps the build job read-only
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    # Source-only lint, seconds of work; ceiling catches a hung runner only.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Runs first: a job extraction that has stopped finding anything
+      # satisfies every check over what it found.
+      - name: Release split lint still detects an undone split
+        run: bash test/regression/release_split_lint_selftest.sh
+
+      - name: Release split intact (permissions, jobs, publish's actions, no secrets, resolve's tag check)
+        run: bash test/regression/release_split_lint.sh
+
   # The run's CI depth (see the top of the file) as a job output, for the jobs
   # that skip whole on a light PR run and so must know before they start (the
   # MSan gate). build-and-test runs the same script as its own first step

@@ -25,10 +25,10 @@ against it), `TESTING_BUILD=1`, and `ASAN=1` (rerunning `header_parity.sh` and o
 memory-safety checks against it, and the whole unit suite) -- in parallel with the matrix rather than at the end of the
 canonical row; and the `ndebug_gate_lint*`, `simd_aligned_load_lint*`, `debug_macro_flag_lint*`,
 `calloc_interpose_flag_lint*`, `shell_lint*`, `regression_coverage_lint*`,
-`readme_contract_lint*` and `rescue_docs_lint*` pairs need no binary at all and
+`readme_contract_lint*`, `rescue_docs_lint*` and `release_split_lint*` pairs need no binary at all and
 run from `ndebug-gate-lint`, `simd-aligned-load-lint`, `debug-macro-flag-lint`, `calloc-interpose-flag-lint`,
-`shell-lint`, `regression-coverage-lint`, `readme-contract-lint` and
-`rescue-docs-lint` respectively; `ci_depth_selftest.sh`, which needs no binary
+`shell-lint`, `regression-coverage-lint`, `readme-contract-lint`,
+`rescue-docs-lint` and `release-split-lint` respectively; `ci_depth_selftest.sh`, which needs no binary
 either, runs from `ci-depth`, just before the depth script it checks. Each script:
 
 - is self-contained (set -euo pipefail; explicit input contract — env vars for
@@ -192,6 +192,8 @@ parity or byte-identity, so nothing here scopes it.)
 | `readme_contract_lint_selftest.sh` | the lint above still detects a stale README, so its `PASS` means something | "README lint still detects drift"                  |
 | `rescue_docs_lint.sh`        | the mate-rescue developer-guide pages, the `BWA3_RESCUE_*` knob list in `src/rescue_env.h` and the source still agree: the committed `docs/_generated/rescue/knobs.md` is what `make docs-rescue-knobs` renders now, every knob src/ reads is listed with the default its reader uses, the user-facing table in `docs/src/whats-different/performance.md` lists exactly those knobs, every backticked name in a page exists, pages and rescue sources name each other, and every exactness claim in a page names a gate that CI runs | "Rescue docs match the source (pages, knob list, gates)" |
 | `rescue_docs_lint_selftest.sh` | the lint above still detects each drift it checks for, so its `PASS` means something | "Rescue docs lint still detects drift" |
+| `release_split_lint.sh`      | a tripwire for accidental regressions of `.github/workflows/release.yml`'s resolve/tarball/publish split, not a security boundary. The top-level permissions are `{}`; the jobs are exactly `release-please`, `resolve`, `tarball` and `publish`, and only `release-please` and `publish` hold a write permission; `publish` uses no action but `actions/download-artifact`; `resolve` and `tarball` mention no `secrets`, `github.token` or `toJSON(`. It also runs `resolve`'s script: good tags must write exactly `tag=<tag>` and `version=<version>`, and bad ones (v0.2.0, empty, multi-line, malformed, from the wrong input, or with a mismatched release-please version) must exit non-zero with nothing written. A job header it cannot parse is an error | "Release split intact (permissions, jobs, publish's actions, no secrets, resolve's tag check)" |
+| `release_split_lint_selftest.sh` | the lint above still rejects the real `release.yml` with each of those checks broken (and a missing workflow file or an unparseable job header), each for the reason it names, and accepts the real one, so its `PASS` means something | "Release split lint still detects an undone split" |
 
 The table is a reading guide, not an inventory — `ls test/regression/*.sh` is
 the authoritative list, and `ci.yml` is where each one is actually wired up.
@@ -217,6 +219,7 @@ at.
 | `regression_coverage_lint.sh` | repository root to check (default: this repository) | `regression_coverage_lint_selftest.sh` |
 | `readme_contract_lint.sh`     | repository root to check (default: this repository) | `readme_contract_lint_selftest.sh`     |
 | `rescue_docs_lint.sh`         | repository root to check (default: this repository) | `rescue_docs_lint_selftest.sh`         |
+| `release_split_lint.sh`       | repository root to check (default: this repository) | `release_split_lint_selftest.sh`       |
 
 `time_command_selftest.sh` uses stub timers to check PATH precedence, fallback,
 incompatible or missing executables, spaced paths and Linux/macOS flags. It
