@@ -1417,6 +1417,26 @@ gap, with a positive and a negative seed score) and `test/unit/test_bandedswa_ga
 kernels against the scalar one: `getScores16` at the 16-bit bound with the cost in the open or the
 extend, and on arm64 one past it, where it differs; `getScores8` at `o + e == 255`).
 
+## `-R` with an empty `ID:` is refused (PR #1003) {#rg-empty-id}
+
+`-R '@RG\tID:\tSM:x'` was accepted: the header carried `@RG ID: SM:x`, no record carried
+`RG:Z`, and the run exited 0, so a tool that needs a read group on every record failed later in
+the pipeline instead of at the command line. bwa 0.7.19 and bwa-mem2 v2.2.1 do the same.
+`bwa_set_rg` (`src/bwa.cpp`) now refuses an ID that ends where it starts (at a TAB, a newline or
+the end of the line) through the same path as a missing `ID:`: it prints
+`[E::bwa_set_rg] empty ID at the read group line -- give -R a non-empty ID, e.g. '@RG\tID:sample1'`
+and `mem` exits 1 before writing anything. This holds under `--compat` too, where both targets run
+the same command line. Only the first `ID:` is checked, the one that becomes `RG:Z`; a later `@RG`
+line in the same value (after a `\n`) is written to the header as given, as before.
+
+Every other `-R` line that was accepted before is still accepted, and its output is
+byte-identical by construction: the change only adds a refusal ahead of the ID copy. Pinned by
+`test/unit/test_mem_io_header.cpp` (a one-character ID accepted; a later `@RG` line with an empty
+`ID:` accepted and written as given; the ID empty before an escaped `\t`, at the end of the line
+and before a newline, each refused with the full message) and
+`test/regression/mem_io_cli.sh` (exit 1, the message, and an empty output, by default and under
+`--compat=bwa-mem` and `--compat=bwa-mem2`).
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1484,6 +1504,7 @@ shipped, because parity with that release is its contract (see
 | A stray `>`, `@` or `+` at a `--meth` seed line start broke the seed index | [#1035](https://github.com/fg-labs/bwa-mem3/pull/1035) | — | fork-only (`index --meth` only; a reference with one of these inside a sequence line at an offset that is a multiple of 100, which gave a seed index `mem --meth` refused or failed to build, now gets `N` there in the seed, as does a `\r` inside a sequence line at an offset of 99 modulo 100; every seed index `mem --meth` loaded before, the original-alphabet index and plain `mem` byte-identical by construction) |
 | A FASTA header with a blank after `>` broke `index --meth` | [#1036](https://github.com/fg-labs/bwa-mem3/pull/1036) | — | fork-only, also under `--compat` (`index` of a reference with a header like `> chr1 desc` only: the `.ann` line loses a blank and the loaded name and annotation are unchanged, `mem --meth` now accepts the index, a blanks-only header now loads as `(null)`; every other reference's index byte-identical by construction, malformed names starting with a NUL byte aside) |
 | Seed extension accepted gap costs the vector kernels cannot hold | [#989](https://github.com/fg-labs/bwa-mem3/pull/989) | — | fork-only, also under `--compat` (only where a gap's `o + e` exceeds 255, or `min(h0, 1) + 32640` for the 16-bit tier: those pairs now take the next tier, the scalar kernel last; at `o + e <= 255`, the defaults included, every pair with a seed score `h0 >= o + e - 32640` keeps its routing and output, which covers all output without `--meth`; a `--meth` seed score below that now takes the scalar kernel) |
+| `-R` with an empty `ID:` refused | [#1003](https://github.com/fg-labs/bwa-mem3/pull/1003) | — | fork-only, also under `--compat` (bwa 0.7.19 and bwa-mem2 v2.2.1 accept it, exit 0 and write no `RG:Z`; every other `-R` line accepted before is unchanged) |
 
 ---
 

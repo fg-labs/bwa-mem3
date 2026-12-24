@@ -50,7 +50,11 @@
 #           adds no record, under both readers alike.
 #   -C      appends the comment verbatim after the tags.
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
-#           the file's non-header line appears nowhere in the output.
+#           the file's non-header line appears nowhere in the output. An -R
+#           line with an empty ID: exits 1 with "empty ID" on stderr and
+#           writes nothing, by default and under --compat=bwa-mem and
+#           --compat=bwa-mem2 (bwa 0.7.19 and bwa-mem2 v2.2.1 accept it and
+#           tag no record).
 #   --bam   --bam=6 with -C and -R, decoded with samtools, equals the SAM text.
 #           --bam -o into a missing directory exits 1 naming the path, and -v 4
 #           -t 20 --bam=6 reports the default deflate pool, 5 threads.
@@ -464,6 +468,18 @@ rh_line_count="$(grep -c 'not a header line' "$(out rh)")" || {
 }
 mem_cli_expect "the -H file's non-header line is nowhere in the output" 0 \
     "$rh_line_count"
+# An empty ID: is refused like a missing one, before any record is written,
+# and --compat does not lift the refusal (both targets accept the line).
+for rg_mode in default bwa-mem bwa-mem2; do
+    rg_args=()
+    [[ "$rg_mode" == default ]] || rg_args=("--compat=$rg_mode")
+    rg_out="$work/rg_empty_$rg_mode.sam"
+    mem_cli_expect_fail "-R with an empty ID: says why on stderr ($rg_mode)" \
+        "^\\[E::bwa_set_rg\\] empty ID at the read group line -- give -R a non-empty ID, e\\.g\\. '@RG\\\\tID:sample1'\$" \
+        "$tier" "$rg_out" "${rg_args[@]+"${rg_args[@]}"}" -R '@RG\tID:\tSM:x' "$ref" "$work/fmt.fq"
+    mem_cli_expect "-R with an empty ID: exits 1 ($rg_mode)" 1 "$MEM_CLI_STATUS"
+    mem_cli_expect "-R with an empty ID: writes nothing ($rg_mode)" 0 "$(wc -c < "$rg_out" | tr -d ' ')"
+done
 
 # --- --bam -----------------------------------------------------------------------
 if need_samtools "--bam=6 decodes to the SAM text"; then

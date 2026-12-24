@@ -368,7 +368,16 @@ Notes and caveats:
 
   Any `@HD` in `-H` diverges and warns, wherever it sits: the first one is moved
   to the first line and any later one is dropped. Every other `-H` record (`@RG`,
-  `@CO`, `@PG`, `@SQ`) and all of `-R` compose with `--compat` normally.
+  `@CO`, `@PG`, `@SQ`) and every `-R` line bwa-mem3 accepts compose with
+  `--compat` normally. Which `-R` lines are accepted is not quite the same as
+  in the targets, and `--compat` does not change it. An `-R` line with an empty
+  `ID:` (`-R '@RG\tID:\tSM:x'`) is refused under every mode, while bwa 0.7.19
+  and bwa-mem2 v2.2.1 accept it, exit 0 and write no `RG:Z` on any record
+  ([#1003](https://github.com/fg-labs/bwa-mem3/pull/1003)). An `-R` value
+  holding a literal TAB character is accepted, as in bwa-mem2 v2.2.1, while bwa
+  0.7.19 refuses it, so `--compat=bwa-mem` runs a command line that bwa rejects.
+  See [Equivalence with bwa-mem2 → Byte-identical output
+  (`--compat`)](../whats-different/equivalence.md#byte-identical-output---compat).
 - **Non-`--meth` only; combining them is a hard error**
   (`--compat is not supported with --meth`). Neither target has a bisulfite
   mode, so byte-identity is undefined under `--meth`, which also emits
@@ -419,6 +428,12 @@ value is a tab-separated `@RG` line with literal `\t` escapes, for example:
 ```bash
 -R '@RG\tID:run1\tSM:HG001\tPL:ILLUMINA\tLB:lib1'
 ```
+
+The line must carry a non-empty `ID:` (at most 255 characters); a missing or
+empty one is an error (bwa 0.7.19 and bwa-mem2 v2.2.1 accept an empty `ID:` and
+write no `RG:Z`). Only the first `ID:` is checked, the one that becomes `RG:Z`:
+an `-R` value holding further `@RG` lines after a `\n` is written to the header
+as given.
 
 bwa-mem3 escapes any literal tab characters inside `-R` values before writing
 them to the `@PG CL:` field, preventing header corruption (fix for issue #45).

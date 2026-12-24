@@ -1743,6 +1743,10 @@ char *bwa_set_rg(const char *s)
     }
     p += 4;
     for (q = p; *q && *q != '\t' && *q != '\n'; ++q);
+    if (q == p) {
+        if (bwa_verbose >= 1) fprintf(stderr, "[E::%s] empty ID at the read group line -- give -R a non-empty ID, e.g. '@RG\\tID:sample1'\n", __func__);
+        goto err_set_rg;
+    }
     if (q - p + 1 > 256) {
         if (bwa_verbose >= 1) fprintf(stderr, "[E::%s] @RG:ID is longer than 255 characters\n", __func__);
         goto err_set_rg;
