@@ -3606,7 +3606,7 @@ jobs:
           DEDUP_READS_WORK_DIR="$RUNNER_TEMP/dedup-reads-coverage" \
           bash test/regression/dedup_reads_byte_identity.sh
 
-      - name: Run the --meth output, ALT projection and seed-prune ALT realign regressions with coverage
+      - name: Run the --meth output, MAPQ, ALT projection and seed-prune ALT realign regressions with coverage
         # The worker-pool --meth SAM formatting is aarch64's default; this x86
         # lane reaches it through BWA_MEM3_METH_PREFORMAT=1, which
         # meth_sam_output.sh sets for its own 0-vs-1 legs, and which the ALT
@@ -3615,6 +3615,9 @@ jobs:
         # (installed above). meth_seed_prune_alt.sh runs here so the seed
         # prune's ALT realign (worker_meth_alt_realign, including its chunked
         # path past BATCH_SIZE picked reads) is counted in coverage.
+        # mem_meth_mapq.sh is the only regression that passes
+        # --chimera-qc, so it is what reaches the cap on the record, the mate's
+        # MQ:i and the SA:Z entries in meth_bam.cpp (a couple of seconds).
         run: |
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           METH_SAM_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
@@ -3624,6 +3627,7 @@ jobs:
           bash test/regression/meth_alt_project.sh
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/meth_seed_prune_alt.sh
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/mem_meth_mapq.sh
 
       - name: Run the mem -o alias regression with coverage
         # main_mem's -o alias check (src/fastmap.cpp) runs only inside

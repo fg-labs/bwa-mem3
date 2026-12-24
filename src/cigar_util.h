@@ -33,6 +33,18 @@ static inline int64_t cigar_ref_len_mem(const uint32_t *cigar, int n)
     return l;
 }
 
+/* Query length on a bwa-mem3-encoded CIGAR: every op but 2=D. Op 4 is H here
+ * (not BAM's S), and it is counted on purpose, so a CIGAR whose clips cover
+ * the whole read gives the read's length. Unlike htslib's bam_cigar2qlen,
+ * which takes BAM op codes and leaves H out. */
+static inline int cigar_query_len_mem(const uint32_t *cigar, int n)
+{
+    int l = 0;
+    for (int i = 0; i < n; ++i)
+        if ((cigar[i] & 0xf) != 2) l += (int)(cigar[i] >> 4);
+    return l;
+}
+
 /* Longest M-run on a bwa-mem3-encoded CIGAR. */
 static inline int cigar_longest_m_mem(const uint32_t *cigar, int n)
 {
