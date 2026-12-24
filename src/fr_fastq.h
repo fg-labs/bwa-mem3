@@ -26,6 +26,7 @@
 #define FR_FASTQ_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "fast_reader.h"
 
@@ -78,6 +79,13 @@ int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec);
  * parser is then unchanged. The slices of the record given back are no longer
  * valid. */
 int fr_fastq_unget(fr_fastq_t *p);
+
+/* The number of records fr_fastq_next has returned (1) so far, less any given
+ * back by fr_fastq_unget: the 0-based number of the record it parses next,
+ * which input errors report. After a decode error (-2 from a failed refill)
+ * it counts only the records whose bytes reached the parser, so it can be
+ * short of the record the cut falls in. */
+int64_t fr_fastq_nrec(const fr_fastq_t *p);
 
 #ifdef __cplusplus
 }

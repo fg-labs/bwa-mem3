@@ -36,10 +36,12 @@ void  fast_kseq_destroy(void *p);
  * be non-NULL: *arena_out is read (NULL means "create a fresh arena", non-NULL
  * means "keep carving from this one") and written. At EOF the function sets
  * *n_ = 0 and *s = 0; the returned pointer is then NULL (no records were
- * allocated). Mismatched record counts between the two files are reported to
- * stderr and truncate the batch; a record the parser rejects as malformed, or a
- * stream decode error (e.g. a truncated .gz), terminates the process via
- * err_fatal. (A final plain-text record cut off after the sequence line is
+ * allocated). A record the parser rejects as malformed, a stream decode error
+ * (e.g. a truncated .gz), or two files with different record counts terminates
+ * the process via err_fatal (or is held back, see bseq_diag_t below), with
+ * the messages bwa.h defines (BSEQ_INPUT_ERR_FMT, BSEQ_UNEVEN_FMT). A decode
+ * error's record number is the record the parser was on, which can be short
+ * of the record the cut falls in (fr_fastq_nrec). (A final plain-text record cut off after the sequence line is
  * accepted with a null quality, matching the legacy kseq reader; only errors the
  * parser flags terminate.)
  *
@@ -84,12 +86,13 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
  * index loads: preread_main in fastmap.cpp), and main_mem also holds its own
  * settings notes in one (the BWA_MEM3_CHUNK_CAP and BWA_MEM3_COHORT_* warnings,
  * replayed after the SAM header), as does the pipeline's read step for its
- * read_chunk lines. Only the BSEQ_FATAL hook is the reader's. While a
- * thread has one installed, bseq_read_fast appends its warnings to it instead
- * of printing them, and on a malformed-input error records the message and
- * returns no reads (*n_ = 0, NULL) instead of calling err_fatal; the caller
- * then abandons the read. bseq_diag_printf does the same for the caller's own
- * stderr lines. The owner replays it later with bseq_diag_replay, which prints
+ * read_chunk lines. Only the BSEQ_FATAL hook is the reader's: bseq_read_fast
+ * prints no warnings of its own. While a thread has one installed, on an input
+ * error (a malformed record, a decode error, or paired files with different
+ * read counts) bseq_read_fast records the message and returns no reads
+ * (*n_ = 0, NULL) instead of calling err_fatal; the caller then abandons the
+ * read. bseq_diag_printf holds the caller's own stderr lines the same way.
+ * The owner replays it later with bseq_diag_replay, which prints
  * the held text and then, for a held error, calls err_fatal with the same
  * header and message: the same stderr in the same order and the same exit, at
  * the point the read would have run. With none installed, every one of these
@@ -98,7 +101,7 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
 typedef struct {
     char  *text;              /* held stderr text, in order */
     size_t len, cap;
-    int    fatal;             /* a malformed-input error ended the read */
+    int    fatal;             /* an input error ended the read */
     char   fatal_where[64];   /* its err_fatal header */
     char   fatal_msg[512];
 } bseq_diag_t;

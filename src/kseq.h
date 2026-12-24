@@ -170,7 +170,7 @@ typedef struct __kstring_t {
 	__KS_GETC(__read, __bufsize)				\
 	__KS_GETUNTIL(__read, __bufsize)
 
-#define kseq_rewind(ks) ((ks)->last_char = (ks)->f->is_eof = (ks)->f->begin = (ks)->f->end = 0)
+#define kseq_rewind(ks) ((ks)->n_rec = 0, (ks)->last_char = (ks)->f->is_eof = (ks)->f->begin = (ks)->f->end = 0)
 
 #define __KSEQ_BASIC(SCOPE, type_t)										\
 	SCOPE kseq_t *kseq_init(type_t fd)									\
@@ -226,7 +226,7 @@ typedef struct __kstring_t {
 			seq->seq.s = seq_grown; \
 		} \
 		seq->seq.s[seq->seq.l] = 0;	/* null terminated string */ \
-		if (c != '+') return seq->seq.l; /* FASTA */ \
+		if (c != '+') { ++seq->n_rec; return seq->seq.l; } /* FASTA */ \
 		if (seq->qual.m < seq->seq.m) {	/* allocate memory for qual in case insufficient */ \
 			seq->qual.m = seq->seq.m; \
 			char *qual_grown = (char*)realloc(seq->qual.s, seq->qual.m); \
@@ -238,6 +238,7 @@ typedef struct __kstring_t {
 		while (ks_getuntil2(ks, KS_SEP_LINE, &seq->qual, 0, 1) >= 0 && seq->qual.l < seq->seq.l); \
 		seq->last_char = 0;	/* we have not come to the next header line */ \
 		if (seq->seq.l != seq->qual.l) return -2; /* error: qual string is of a different length */ \
+		++seq->n_rec; \
 		return seq->seq.l; \
 	}
 
@@ -246,6 +247,11 @@ typedef struct __kstring_t {
 		kstring_t name, comment, seq, qual;		\
 		int last_char;							\
 		kstream_t *f;							\
+		/* Local change (not in upstream klib): the records kseq_read has */ \
+		/* returned, i.e. the 0-based number of the next one, which the  */ \
+		/* bseq readers' input errors report. kseq_read and kseq_rewind  */ \
+		/* are the only other lines changed for it. */ \
+		int64_t n_rec;							\
 	} kseq_t;
 
 #define KSEQ_INIT2(SCOPE, type_t, __read)		\

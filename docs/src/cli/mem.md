@@ -48,6 +48,50 @@ A `<cmd` input runs `cmd` with the caller's permissions; wrappers that accept
 untrusted file names should reject names whose first non-whitespace character
 is `<`.
 
+A `<cmd` producer does not outlive the run. Once its stdout is closed and `mem`
+is done, or as soon as `mem` exits on an input error, the command's main process
+(the one `mem` started) has 100 ms to exit, then gets `SIGTERM` and another
+100 ms. When it has exited, or that time is up, everything left in its process
+group is killed, background jobs included. A command still writing when `mem`
+exits on an input error is stopped there, normally without running what follows
+the write. Put longer follow-up work in a separate step after `mem`.
+
+`in1.fq` and `in2.fq` must hold the same number of reads. When one ends first,
+`mem` stops with an error that names that file and the number of reads it
+holds, such as `[bseq_read_fast] the 2nd file has fewer sequences: it holds
+10 (paired files must hold the same number of reads)` (`the 1st file` when
+`in1.fq` is the shorter one; `[bseq_read_orig]` with `--legacy-reader`), and
+exits 1, on every target including both `--compat` targets. bwa 0.7.19 and
+bwa-mem2 2.2.1 warn instead and exit 0 with the pairs read so far
+([#983](https://github.com/fg-labs/bwa-mem3/pull/983), first proposed in
+[#931](https://github.com/fg-labs/bwa-mem3/pull/931); see
+[Equivalence](../whats-different/equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture)).
+The output of such a run is incomplete, as after a malformed record: SAM
+output keeps the records of earlier `-K` batches already written (how many
+depends on how far the pipeline got), and `--bam` output is left truncated,
+without its end-of-file block.
+
+A `.gz` mate cut short is a decode error in that file, which zlib reports as
+the end of the file. With `--legacy-reader` it is reported as a decode error,
+not as the shorter file, when the reader reaches the cut before the other
+file ends; when both mates are cut and end at the same record, the 1st file's
+decode error is reported. The default reader decodes ahead of the record it
+parses, so where the other file is intact but shorter it can report the cut
+file's decode error where `--legacy-reader` reports the shorter file. With
+either reader, the pair the cut falls in is not aligned. Paired files with
+equal read counts that read without error, single-end input and `-p` give the
+same output as before. Under `--legacy-reader`, paired `.gz` mates that are
+both cut now stop with the decode error before their last batch is aligned,
+as with the default reader; before, every pair was written and the run then
+failed at close.
+
+Input errors give a record number, counted from 0 in that file, not in the
+batch. For a malformed record it is the failing record. For a decode error
+it is the record being read when the decoder reported the error:
+`--legacy-reader` names the record the cut falls in, while the default
+reader, which decodes in large reads, names the record its parser had
+reached, which can be many records before the cut.
+
 Before the index is loaded, each input named as a file is checked with
 `stat()`. If the check confirms a missing path (`ENOENT` or `ENOTDIR`), or
 finds a directory, `mem` exits with status 1 and reports `fail to open file`
@@ -80,9 +124,9 @@ and the default kept. Output is the same either way (see
 read-ahead is not used with `--legacy-reader`, `--profile` or `--huge-pages`,
 when an input is a `<cmd` producer or a URL, or if the thread cannot be
 started; the inputs are then opened after the load, as in bwa-mem2. Alignment
-output is unchanged. Warnings and errors from reading the first slice (a
-malformed record, mates with different read counts) are printed at the same
-point as before, with the same exit status. With the read-ahead:
+output is unchanged. Errors from reading the first slice (a malformed record,
+mates with different read counts) are printed at the same point, and with the
+same exit status, as in a run without the read-ahead. With the read-ahead:
 
 - A local input is opened when the load starts, and the first bytes of stdin
   or a FIFO are read then to detect the format. When the read is not held for
@@ -369,6 +413,11 @@ Notes and caveats:
   Any `@HD` in `-H` diverges and warns, wherever it sits: the first one is moved
   to the first line and any later one is dropped. Every other `-H` record (`@RG`,
   `@CO`, `@PG`, `@SQ`) and all of `-R` compose with `--compat` normally.
+- **Paired files with different read counts are an error on every target.**
+  Both upstreams warn and exit 0 with the pairs read so far; bwa-mem3 exits 1
+  under `--compat` too (see [Read inputs](#read-inputs) and
+  [Equivalence](../whats-different/equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture)).
+  Input with equal read counts that reads without error is unaffected.
 - **Non-`--meth` only; combining them is a hard error**
   (`--compat is not supported with --meth`). Neither target has a bisulfite
   mode, so byte-identity is undefined under `--meth`, which also emits

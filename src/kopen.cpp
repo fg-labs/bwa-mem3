@@ -41,6 +41,7 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <atomic>
 
 #include "utils.h"  /* xassert */
 
@@ -397,6 +398,124 @@ typedef struct {
 	pid_t pid;
 } koaux_t;
 
+/* The `<cmd` producers kopen has started and kclose has not taken back. A run
+ * that fails on an input error raised inside a reader (a malformed record, a
+ * decode error, paired files with different read counts) exits through
+ * err_fatal before main_mem reaches kclose; a producer that has closed its
+ * stdout but keeps running never writes again, so it never takes SIGPIPE and
+ * would outlive the run. Two atexit handlers, registered by the first pipe
+ * open, end them: ko_wait_live gives the leaders the time limits kclose gives,
+ * then ko_kill_live terminates their process groups.
+ * Only a producer that has finished writing can use that time. kclose's callers
+ * close the read end first, so a blocked writer takes SIGPIPE and its shell goes
+ * on to the next command. Here the read ends stay open, because closing one
+ * could give another thread that is reading it a false end of file; a producer
+ * blocked on a full pipe stays blocked until it is terminated, normally without
+ * running its remaining commands.
+ * The leaders are not reaped before kclose (ko_keep_children_waitable stops
+ * the kernel from reaping them either), so their PGIDs cannot have been reused.
+ * More producers than slots are left to kclose alone. */
+#define KO_MAX_LIVE 8
+static std::atomic<pid_t> ko_live[KO_MAX_LIVE];
+static std::atomic<pid_t> ko_live_owner(0);  // the process that registered the handlers
+
+#define KO_GRACE_US (100 * 1000)  /* how long a producer gets to exit by itself, and again after SIGTERM */
+#define KO_POLL_US  (10 * 1000)
+
+static pid_t observe_exit_within(pid_t pid, int grace_us);
+
+// A forked child that calls exit() inherits the handlers: the producers are
+// not its children, so leave them to the process that started them.
+static bool ko_owns_live(void) { return getpid() == ko_live_owner.load(); }
+
+/* Wait up to KO_GRACE_US in all, however many producers there are, for every
+ * live leader to exit. Reaps none. Returns false if one is still running. */
+static bool ko_live_exited_within_grace(void)
+{
+	for (int waited = 0;; waited += KO_POLL_US) {
+		bool running = false;
+		for (int i = 0; i < KO_MAX_LIVE; ++i) {
+			pid_t pid = ko_live[i].load();
+			if (pid > 0 && observe_exit_within(pid, 0) == 0) running = true;
+		}
+		if (!running) return true;
+		if (waited >= KO_GRACE_US) return false;
+		struct timespec ts = {0, KO_POLL_US * 1000};
+		nanosleep(&ts, NULL);
+	}
+}
+
+/* The waiting half of the cleanup. It signals only leaders, as kclose does,
+ * and leaves SIGKILL to ko_kill_live. The two are separate handlers because
+ * other threads still run during the wait: if one of them calls exit() too, a C
+ * library that does not serialize exit() skips the handler in progress and runs
+ * the next one, which must still end the producers. */
+static void ko_wait_live(void)
+{
+	if (!ko_owns_live() || ko_live_exited_within_grace()) return;
+	for (int i = 0; i < KO_MAX_LIVE; ++i) {
+		pid_t pid = ko_live[i].load();
+		if (pid > 0) kill(pid, SIGTERM);
+	}
+	ko_live_exited_within_grace();
+}
+
+static void ko_kill_live(void)
+{
+	if (!ko_owns_live()) return;
+	for (int i = 0; i < KO_MAX_LIVE; ++i) {
+		pid_t pid = ko_live[i].exchange(0);
+		if (pid > 0) {
+			killpg(pid, SIGTERM);
+			killpg(pid, SIGKILL);
+		}
+	}
+}
+
+static void ko_live_add(pid_t pid)
+{
+	pid_t none = 0;
+	if (ko_live_owner.compare_exchange_strong(none, getpid())) {
+		atexit(ko_kill_live);  // handlers run in reverse order: this one last
+		atexit(ko_wait_live);
+	}
+	for (int i = 0; i < KO_MAX_LIVE; ++i) {
+		pid_t empty = 0;
+		if (ko_live[i].compare_exchange_strong(empty, pid)) return;
+	}
+}
+
+static void ko_live_remove(pid_t pid)
+{
+	for (int i = 0; i < KO_MAX_LIVE; ++i) {
+		pid_t want = pid;
+		if (ko_live[i].compare_exchange_strong(want, 0)) return;
+	}
+}
+
+/* kclose and the exit handlers rely on a producer's leader staying waitable
+ * until its group has been signalled. If SIGCHLD is ignored, which a launcher
+ * can pass on through exec, the kernel reaps an exited producer at once: kclose
+ * loses its exit status, and the group's number can be reused before the cleanup
+ * signals it. SA_NOCLDWAIT, if set in this process, does the same. Restore the
+ * default disposition before the first producer is forked; bwa-mem3 installs no
+ * SIGCHLD handler of its own.
+ * ko_sigchld_ignored records that SIGCHLD was ignored, so that each producer
+ * still starts that way: one that never waits for its own workers may depend on
+ * their being reaped automatically. Nothing else needs saving, as exec resets a
+ * handler to the default and does not keep SA_NOCLDWAIT (Linux: the kernel's
+ * flush_signal_handlers clears sa_flags; macOS behaves the same). */
+static bool ko_sigchld_ignored = false;
+
+static void ko_keep_children_waitable(void)
+{
+	struct sigaction sa;
+	if (sigaction(SIGCHLD, NULL, &sa) != 0) return;
+	if (sa.sa_handler == SIG_IGN) ko_sigchld_ignored = true;
+	else if (!(sa.sa_flags & SA_NOCLDWAIT)) return;
+	signal(SIGCHLD, SIG_DFL);
+}
+
 /* 1 if kopen() opens `fn` as a filesystem path, 0 if it treats the name
  * specially: an http:// or ftp:// URL, "-" (stdin), or a `<cmd` producer
  * (leading whitespace allowed before the '<'). The single source of truth for
@@ -468,14 +587,16 @@ void *kopen(const char *fn, int *_fd)
 				if (argv == NULL) return 0;
 			}
 			if (pipe(pfd) != 0) { if (argv) { free(argv[0]); free(argv); } return 0; }
+			ko_keep_children_waitable();
 			pid = fork();
 			if (pid == -1) { /* fork() error */
 				close(pfd[0]); close(pfd[1]);
 				if (argv) { free(argv[0]); free(argv); }
 				return 0;
 			}
-			if (pid == 0) { /* the child process: only exec + _exit, no heap work */
+			if (pid == 0) { /* the child process: only async-signal-safe calls, no heap work */
 				close(pfd[0]);
+				if (ko_sigchld_ignored) signal(SIGCHLD, SIG_IGN);
 				// Put the producer in its own process group (led by itself) so
 				// kclose can signal the whole group, not just this direct
 				// child. A `<cmd` producer can background a descendant and
@@ -515,6 +636,7 @@ void *kopen(const char *fn, int *_fd)
 				aux->type = KO_PIPE;
 				aux->fd = pfd[0];
 				aux->pid = pid;
+				ko_live_add(pid);
 			}
 		}
 	}
@@ -525,12 +647,13 @@ void *kopen(const char *fn, int *_fd)
 /* Poll for `pid` to EXIT (up to grace_us microseconds, 10 ms steps, retrying
  * EINTR) WITHOUT reaping it. waitid(..., WNOWAIT) observes the exit but leaves
  * the zombie waitable, so the group leader stays a member of the producer's
- * process group and its PGID cannot be reused before kclose's killpg cleanup
- * runs (POSIX: a group lives while any member, zombie included, remains). The
- * caller reaps the leader with waitpid only after that cleanup. Returns the pid
- * once it has exited (still reapable), 0 if still running when the grace
- * expires, or -1 on error. A short poll rather than a blocking wait so kclose
- * can bound how long it waits on a producer that stopped writing but not exited. */
+ * process group and its PGID cannot be reused before the caller's killpg cleanup
+ * runs (POSIX: a group lives while any member, zombie included, remains). kclose
+ * reaps the leader with waitpid only after that cleanup; the exit handlers never
+ * reap it. Returns the pid once it has exited (still reapable), 0 if still
+ * running when the grace expires, or -1 on error. A short poll rather than a
+ * blocking wait so its callers can bound how long they wait on a producer that
+ * stopped writing but not exited. */
 static pid_t observe_exit_within(pid_t pid, int grace_us)
 {
 	siginfo_t si;
@@ -543,9 +666,9 @@ static pid_t observe_exit_within(pid_t pid, int grace_us)
 		if (r == -1) return -1;
 		if (si.si_pid == pid) return pid;   // exited; left reapable by WNOWAIT
 		if (waited >= grace_us) return 0;   // still running
-		struct timespec ts = {0, 10 * 1000 * 1000};  // 10 ms
+		struct timespec ts = {0, KO_POLL_US * 1000};
 		nanosleep(&ts, NULL);
-		waited += 10 * 1000;
+		waited += KO_POLL_US;
 	}
 }
 
@@ -556,6 +679,9 @@ int kclose(void *a)
 	if (aux->type == KO_PIPE) {
 		int status, killed = 0;
 		pid_t pid;
+		// kclose takes the producer back from the exit-time cleanup before it
+		// reaps the leader, after which its PGID may be reused.
+		ko_live_remove(aux->pid);
 		// Reap the pipe producer and surface a failure (a non-zero exit, or a
 		// crash by signal), so a `<cmd` that dies mid-stream or never execs
 		// cannot be seen by the caller as a clean EOF and let the run exit 0.
@@ -569,18 +695,17 @@ int kclose(void *a)
 		// its own, so its real status is observed), then force-terminate --
 		// SIGTERM, then SIGKILL if it ignores SIGTERM -- so shutdown is always
 		// bounded.
-		const int grace_us = 100 * 1000;  // 100 ms
 		// Observe the producer's exit WITHOUT reaping it (see observe_exit_within):
 		// the leader must stay an unreaped zombie so its process group -- and thus
 		// its PGID -- survives until the killpg cleanup below. Reaping it here (as
 		// a plain waitpid would) could empty the group and free the PGID for reuse
 		// before killpg runs, so killpg(aux->pid, ...) might then signal an
 		// unrelated, same-UID group that happened to inherit the number.
-		pid = observe_exit_within(aux->pid, grace_us);
+		pid = observe_exit_within(aux->pid, KO_GRACE_US);
 		if (pid == 0) {
 			kill(aux->pid, SIGTERM);
 			killed = 1;
-			pid = observe_exit_within(aux->pid, grace_us);
+			pid = observe_exit_within(aux->pid, KO_GRACE_US);
 			if (pid == 0) {  // ignored SIGTERM: force-kill (uncatchable), then observe
 				kill(aux->pid, SIGKILL);
 				siginfo_t si;

@@ -93,6 +93,69 @@ static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s, read_arena_t *arena)
     s->l_seq = strlen(s->seq);
 }
 
+/* Paired input, shared by bseq_read and bseq_read_orig.
+ *
+ * zlib reports a gzip stream cut short as end of file: gzread returns 0 and
+ * keeps the error for gzerror (err_gzclose reports it at close). So each
+ * input of a pair that ends is checked for a pending decode error before the
+ * read counts are compared, and reported with the message the default reader
+ * gives. A truncated .gz is then neither mistaken for a read-count mismatch
+ * nor, when both mates end together, left to a generic gzclose error that
+ * does not name the input.
+ *
+ * Input errors give the record's 0-based number in its own file (ks->n_rec,
+ * the records kseq_read has returned from it), not its index in the batch,
+ * which restarts at 0 on every call and counts both mates. */
+static int bseq_gz_failed(kseq_t *ks)
+{
+    int errnum = Z_OK;
+    gzerror(ks->f->f, &errnum);
+    return errnum != Z_OK;
+}
+
+/* An input of a pair has ended: report its pending decode error, if any. */
+static void bseq_check_gz_error(const char *func, kseq_t *ks, const char *which)
+{
+    if (bseq_gz_failed(ks)) err_fatal(func, BSEQ_INPUT_ERR_FMT, which, (long)ks->n_rec);
+}
+
+/* kseq_read on one input of a pair, fatal on a malformed record. kseq takes
+ * what precedes the end of the stream as a whole record, so a .gz cut inside
+ * a record comes back as a FASTA record of its first part. A record that ran
+ * into the end of its stream (is_eof is set only when the read that found
+ * the end returned nothing) while zlib holds a decode error is that cut
+ * record: it is reported as the failing record, before it can join a batch.
+ * The default reader does the same, as it parses no record whose end it has
+ * not seen. */
+static int64_t bseq_pair_kseq_read(const char *func, kseq_t *ks, const char *which)
+{
+    const int64_t r = kseq_read(ks);
+    if (r < -1) err_fatal(func, BSEQ_INPUT_ERR_FMT, which, (long)ks->n_rec);
+    if (r >= 0 && ks->f->is_eof && bseq_gz_failed(ks))
+        err_fatal(func, BSEQ_INPUT_ERR_FMT, which, (long)(ks->n_rec - 1));
+    return r;
+}
+
+/* The 1st input gave a record: read its mate, which the 2nd input must have. */
+static void bseq_pair_read_mate(const char *func, kseq_t *ks2)
+{
+    if (bseq_pair_kseq_read(func, ks2, "2nd") < 0) {   // -1 EOF, or a cut .gz zlib reports as EOF
+        bseq_check_gz_error(func, ks2, "2nd");
+        err_fatal(func, BSEQ_UNEVEN_FMT, "2nd", (long)ks2->n_rec);
+    }
+}
+
+/* The 1st input ended (kseq_read returned -1): the 2nd must end too. A
+ * decode error is reported before the read counts, the 1st input's first,
+ * also when both end together. */
+static void bseq_pair_check_end(const char *func, kseq_t *ks, kseq_t *ks2)
+{
+    bseq_check_gz_error(func, ks, "1st");
+    const int64_t r2 = bseq_pair_kseq_read(func, ks2, "2nd");
+    bseq_check_gz_error(func, ks2, "2nd");
+    if (r2 >= 0) err_fatal(func, BSEQ_UNEVEN_FMT, "1st", (long)ks->n_rec);
+}
+
 /* Customized for MPI processing */
 bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
                    FILE* fpp, int len, int64_t *s, read_arena_t **arena_out)
@@ -107,13 +170,11 @@ bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
     const int arena_created_here = (*arena_out == NULL);
     read_arena_t *arena = arena_created_here ? read_arena_create() : *arena_out;
     char buf[len];
-    
-    while (kseq_read(ks) >= 0)
+    int64_t r1;
+
+    while ((r1 = ks2 ? bseq_pair_kseq_read(__func__, ks, "1st") : kseq_read(ks)) >= 0)
     {
-        if (ks2 && kseq_read(ks2) < 0) { // the 2nd file has fewer reads
-            fprintf(stderr, "[W::%s] the 2nd file has fewer sequences.\n", __func__);
-            break;
-        }
+        if (ks2) bseq_pair_read_mate(__func__, ks2);
         if (n >= m) {
             m = m? m<<1 : 256;
             seqs = (bseq1_t*) realloc(seqs, m * sizeof(bseq1_t));
@@ -182,10 +243,11 @@ bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
             break;
         }
     }
-    if (size == 0) { // test if the 2nd file is finished
-        if (ks2 && kseq_read(ks2) >= 0)
-            fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", __func__);
-    }
+    // The loop exits on r1 < 0 (or a full batch): -1 is EOF, < -1 a malformed
+    // 1st-input record, as in bseq_read_orig below.
+    if (r1 < -1)
+        err_fatal(__func__, BSEQ_INPUT_ERR_FMT, "1st", (long)ks->n_rec);
+    if (r1 < 0 && ks2) bseq_pair_check_end(__func__, ks, ks2);  // the 1st file ended
     /* PIPE-F6: hand the arena to the caller, or destroy it if this batch carved
      * nothing (n == 0 → seqs stays NULL and the pipeline treats it as clean EOF,
      * freeing nothing). Only an arena created here may be destroyed here; a
@@ -228,7 +290,7 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
             *held = 0;
             r1 = 0;
         } else {
-            if ((r1 = kseq_read(ks)) < 0) break;
+            if ((r1 = ks2 ? bseq_pair_kseq_read(__func__, ks, "1st") : kseq_read(ks)) < 0) break;
             trim_readno(&ks->name);
         }
         // The batch is full and its last read still waits: unless this record
@@ -239,15 +301,7 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
             *held = 1;
             break;
         }
-        if (ks2) {
-            int r2 = kseq_read(ks2);
-            if (r2 < -1)
-                err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
-            if (r2 < 0) { // -1 EOF: the 2nd file has fewer reads
-                fprintf(stderr, "[W::%s] the 2nd file has fewer sequences.\n", __func__);
-                break;
-            }
-        }
+        if (ks2) bseq_pair_read_mate(__func__, ks2);
         if (n >= m) {
             bseq1_t *tmp;
             m = m? m<<1 : 256;
@@ -279,16 +333,8 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
     // The loop exits on r1 < 0; distinguish EOF (-1) from a malformed 1st-input
     // record (< -1) so truncated input fails loudly instead of ending at exit 0.
     if (r1 < -1)
-        err_fatal(__func__, "malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
-    if (size == 0) { // test if the 2nd file is finished
-        if (ks2) {
-            int r2 = kseq_read(ks2);
-            if (r2 < -1)
-                err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
-            if (r2 >= 0)
-                fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", __func__);
-        }
-    }
+        err_fatal(__func__, BSEQ_INPUT_ERR_FMT, "1st", (long)ks->n_rec);
+    if (r1 < 0 && ks2) bseq_pair_check_end(__func__, ks, ks2);  // the 1st file ended
     /* PIPE-F6: see bseq_read above — hand off, or free the empty arena at EOF,
      * but only when this call created it. */
     if (n == 0 && arena_created_here) { read_arena_destroy(arena); arena = NULL; }
