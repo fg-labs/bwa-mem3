@@ -113,22 +113,26 @@ static std::string meth_dict_path(const std::string& prefix)
 }
 
 /* Read and validate the whole source before touching any destination. zlib can
- * report a truncated gzip stream as EOF to kseq, so check both error channels. */
+ * report a truncated gzip stream as EOF to kseq, so check both error channels.
+ * Returns -2 when a contig is too long, which bns_contig_too_long has reported. */
 static int64_t fasta_count_bases(const char *fa)
 {
     gzFile in = gzopen(fa, "r");
     if (!in) return -1;
     kseq_t *seq = kseq_init(in);
     int64_t total = 0;
-    int kr;
+    int64_t kr; // kseq_read returns the length, which an int would truncate
+    bool too_long = false;
     while ((kr = kseq_read(seq)) >= 0) {
         if (seq->seq.l > (size_t)((INT64_MAX / 12 - 1) / 4 - total)) { kr = -2; break; }
+        if (bns_contig_too_long(seq->name.s, seq->seq.l)) { too_long = true; break; }
         total += (int64_t)seq->seq.l;
     }
     int ze;
     gzerror(in, &ze);
     kseq_destroy(seq);
     int close_rc = gzclose(in);
+    if (too_long) return -2;
     return kr < -1 || (ze != Z_OK && ze != Z_STREAM_END) || close_rc != Z_OK ? -1 : total;
 }
 
@@ -213,7 +217,10 @@ static bool plain_index_outputs_ok(const char *fa, const char *prefix, bool forc
     return true;
 }
 
-/* Convert into private scratch, checking parser, gzip, write and close errors. */
+/* Convert into private scratch, checking parser, gzip, write and close errors.
+ * The reference is read again here, after fasta_count_bases, so refuse a
+ * too-long contig here as well: the existing index is removed only after this
+ * returns, and the seed pack reads what this writes. */
 static bool meth_write_seed_fasta(const char *fa, const std::string& conv)
 {
     gzFile in = gzopen(fa, "r");
@@ -226,8 +233,10 @@ static bool meth_write_seed_fasta(const char *fa, const std::string& conv)
     }
     fprintf(stderr, "[bwa_index:--meth] writing fresh seed FASTA %s\n", conv.c_str());
     kseq_t *seq = kseq_init(in);
-    int kr;
+    int64_t kr; // kseq_read returns the length, which an int would truncate
+    bool too_long = false;
     while ((kr = kseq_read(seq)) >= 0) {
+        if (bns_contig_too_long(seq->name.s, seq->seq.l)) { too_long = true; break; }
         for (size_t i = 0; i < seq->seq.l; ++i) {
             char c = seq->seq.s[i];
             if (c >= 'a' && c <= 'z') seq->seq.s[i] = (char)(c - 'a' + 'A');
@@ -246,6 +255,7 @@ static bool meth_write_seed_fasta(const char *fa, const std::string& conv)
     kseq_destroy(seq);
     if (gzclose(in) != Z_OK) ok = false;
     if (fclose(out) != 0) ok = false;
+    if (too_long) return false; // bns_contig_too_long has reported it
     if (!ok) {
         fprintf(stderr, "ERROR: failed reading or writing methylation conversion\n");
         return false;
@@ -373,7 +383,7 @@ static int meth_index_build(const char *fa, const char *prefix, bool minimal,
 
     int64_t length = fasta_count_bases(fa);
     if (length <= 0) {
-        fprintf(stderr, "ERROR: cannot read a nonempty reference from %s\n", fa);
+        if (length != -2) fprintf(stderr, "ERROR: cannot read a nonempty reference from %s\n", fa);
         return 2;
     }
     int64_t seed_need = libsais_estimate_peak_bytes(4 * length);
@@ -1138,9 +1148,9 @@ int bwa_idx_build(const char *fa, const char *prefix, int emit_unpacked_ref, int
 
 		gzFile fp = xzopen(fa, "r");
 		t = clock();
-		fprintf(stderr, "[bwa_index] Pack FASTA... ");
+		fprintf(stderr, "[bwa_index] Pack FASTA...\n");
 		int64_t l_pac = bns_fasta2bntseq(fp, staged.c_str(), 1);
-		fprintf(stderr, "%.2f sec\n", (float)(clock() - t) / CLOCKS_PER_SEC);
+		fprintf(stderr, "[bwa_index] Packed FASTA in %.2f sec\n", (float)(clock() - t) / CLOCKS_PER_SEC);
 		err_gzclose(fp);
 
 		// Reject an empty reference here, with a clear message, rather than in
