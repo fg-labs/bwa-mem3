@@ -125,6 +125,29 @@ reproducible with `-t1`.
 
 The fix is a single `memset(s, 0, sizeof(*s))` at the top of `kseq2bseq1`.
 
+## `--legacy-reader` cut a read at its first NUL byte (PR #1019)
+
+`kseq2bseq1`, the record copy of `--legacy-reader`, set a read's length with `strlen(s->seq)`, so a
+read was cut at its first NUL byte with no message and exit 0: a 100 bp read with the bytes 0x00 0x01
+at bases 51-52 aligned as `50M`, where the default reader gives `100M`. It now uses the parsed
+length, `ks->seq.l`, as the default reader does, and as bwa 0.7.19 does (its `kseq2bseq1` sets
+`s->l_seq = ks->seq.l`). bwa-mem2 v2.2.1 keeps the `strlen`, so it still cuts the read; see
+[Equivalence](equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture). A read
+longer than `INT_MAX` bases, which the `int` length cannot hold, now stops the run with an error, as
+on the default reader. [#526](https://github.com/fg-labs/bwa-mem3/pull/526) fixed the same cut in `--meth`'s copy of a
+read's original bases, which used `strdup`.
+
+Input with no NUL byte in a read's sequence is byte-identical by construction: there
+`strlen(s->seq)` equals `ks->seq.l`, and the default reader does not call `kseq2bseq1`. Input with
+one changes only under `--legacy-reader`, and there it now gives the default reader's output. The
+read itself is aligned whole; in paired-end input its mate's record changes with it (`MC`, `TLEN`,
+and the pairing's MAPQ and flags). Other reads can change too: the legacy reader ends a batch once
+the summed read lengths reach the batch size, so a longer read can move later batch boundaries,
+and in paired-end input a pair that now aligns differently can shift the per-batch insert-size
+estimate (not with `-I`, which fixes it). Both `--compat` targets keep the read whole too. Pinned
+by the NUL-byte leg of `test/regression/mem_io_cli.sh`, which checks the default reader's record
+field by field and requires the `--legacy-reader` SAM to equal it.
+
 ## Proper-pair flag from emitted alignment (PR #17)
 
 In the `no_pairing` emission path of `mem_sam_pe` and `mem_sam_pe_batch_post`,
@@ -1469,6 +1492,7 @@ shipped, because parity with that release is its contract (see
 | 8-bit banded-SW z-drop gates at huge gap extends | [#579](https://github.com/fg-labs/bwa-mem3/pull/579) | — | fork-only (`-E` above 493447 only, where Apple silicon and the AVX2 / AVX-512BW tiers could report a longer extension than the other kernels; default output byte-identical by construction — see the correctness note above) |
 | x86 `kswv` scored a `-` query base by its SIMD lane group | [#636](https://github.com/fg-labs/bwa-mem3/pull/636) | — | fork-only, also under `--compat` (x86 only, forward-oriented rescued mates containing `-`; now scored as on NEON and independent of batching; every other input's `kswv` results byte-identical by construction) |
 | kseq2bseq1 zero-initialization | [#22](https://github.com/fg-labs/bwa-mem3/pull/22) | — | fork-only |
+| `--legacy-reader` cut a read at its first NUL byte | [#1019](https://github.com/fg-labs/bwa-mem3/pull/1019) | — | fork-only, also under `--compat` (`--legacy-reader` input with a NUL byte in a read's sequence only; the read is kept whole as by the default reader and bwa 0.7.19, while bwa-mem2 v2.2.1 cuts it at the NUL; in paired-end input its mate's record changes with it, and other reads can change through the legacy reader's batch boundaries or the insert-size estimate (not with `-I`); input with no NUL byte byte-identical by construction) |
 | Proper-pair flag from emitted alignment | [#17](https://github.com/fg-labs/bwa-mem3/pull/17) | — | fork-only, **opt-in** (`--proper-pair-from-emitted`; default matches both upstreams, [#362](https://github.com/fg-labs/bwa-mem3/issues/362)) |
 | All chains dropped by the weight filter: default follows bwa | [#489](https://github.com/fg-labs/bwa-mem3/pull/489) | — ([#310](https://github.com/fg-labs/bwa-mem3/issues/310)) | fork-only; `--compat=bwa-mem2` reproduces bwa-mem2 |
 | Suffix-array sentinel offset in the prefetch lookup | [#469](https://github.com/fg-labs/bwa-mem3/pull/469) | — | fork-only; `--compat=bwa-mem2` reproduces bwa-mem2 |
