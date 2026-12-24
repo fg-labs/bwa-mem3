@@ -505,10 +505,10 @@ does not hold, so each such hit is regenerated on its own. Every other hit is re
 
 ## Degenerate numeric inputs (fail-fast, not silent)
 
-Seven kinds of degenerate command line that upstream bwa/bwa-mem2 accept but then mishandle
+Eight kinds of degenerate command line that upstream bwa/bwa-mem2 accept but then mishandle
 are now rejected at parse; for the first two the underlying divides are also guarded defensively
 ([#460](https://github.com/fg-labs/bwa-mem3/pull/460)).
-All seven change behavior **only** on these degenerate inputs (one exception in the scoring item, noted there); all valid inputs are
+All eight change behavior **only** on these degenerate inputs (the exceptions, noted in the scoring item and in the last item, refuse a few values that used to run); all valid inputs are
 byte-identical — the full byte-identity suite (the `wgs-5M` / `wes-5M` / `hic-1M`
 alignment-record streams on x86 with the `c6a`/`c8g` cross-architecture check
 described above, plus the CI record-level phiX paired-end regression on the
@@ -593,6 +593,46 @@ non-degenerate input:
   both factors and the largest `-k` the effective `-A` allows. Independently,
   the rescue now never turns an empty score-0 hit into a region, which cannot
   change output at any `-k` of 1 or more.
+- **A malformed value for any other numeric `mem` option**
+  ([#876](https://github.com/fg-labs/bwa-mem3/issues/876), fixed in
+  [#984](https://github.com/fg-labs/bwa-mem3/pull/984)): `-m`, `-s`, `-G`,
+  `-N`, `-W`, `-K`, `-Q`, `-y`, `-v`, `--min-ext-len`, `--max-extend-chains`
+  and `--extend-mate-concordant=INT` were parsed with `atoi`/`atol`, `-r`,
+  `-D`, `-X` and `-z` with `atof`, `-h` and `-L` with an unchecked `strtol`,
+  and the `--bam=N` level with `atoi`, so `-m abc` ran as `-m 0` and
+  `-m 5x` as `-m 5`, both with exit 0. Each is now refused with an `ERROR:`
+  line on a negative value; garbage or trailing characters (`5x`, an empty
+  value, `--bam=3x`, and `0x10` for an integer); a fraction or exponent where
+  an integer is expected (`-m 2.5`, `-K 1e7`); an integer the field cannot
+  hold; `inf`, `nan` or a ratio beyond the `float` the option is stored in
+  (`-X 1e39`: converting a `double` past `FLT_MAX` to `float` is undefined);
+  `-K -1` (use `-K 0` or leave it out for the automatic batch size); and an
+  `-h` or `-L` with an empty or malformed part (`-h ,5`, `-L 5,`, `-L 5,-1`).
+  `-O`, `-E`, `-h` and `-L` still take any punctuation character between
+  their two values, as bwa does (`-L 5;10`), except `.`: bwa documents them as
+  `INT[,INT]` but runs `-L 2.5` as `-L 2,5`, and here `2.5` is refused as a
+  fraction. Three bounds are tighter than the field: `-y`, a 64-bit field,
+  must be at most `2147483647`, because the third seeding round reads it as a
+  32-bit value (`-y 4294967316` ran as `-y 20`); `-r` must be at most
+  `32768`, so that `-k` times `-r` fits an `int` for every accepted `-k`; and
+  `-L` must be at most `536870911` (2^29 - 1), because the extension kernels
+  add it to the read's best possible score in an `int` when they size the
+  band, and an `-L` near `2147483647` wrapped that sum and collapsed the band
+  to 1, so a read that needed a gap was split into clipped records. A `-r`
+  above `32768` but below the point where the product overflows (about `1.1e8` at
+  the default `-k 19`) re-seeded only seeds longer than 622 kbp, so it
+  behaved as off; past that the product overflowed (`-r 1e9` gave the
+  re-seeding threshold `INT_MIN` on x86, which re-seeds every seed). `-s -1`
+  and `-y -1` meant "no limit" in bwa, which wraps them to a huge value, but
+  they already meant 0 in bwa-mem2 and bwa-mem3; ask for a large limit
+  instead. A negative `-L` is refused rather than read as a bonus for
+  clipping: it takes the clip decision `-L 0` takes, since an end-to-end
+  extension never scores above the best clipped one, and its only other effect
+  was to narrow the extension band at the read ends, which dropped indels
+  there; use `-L 0`. `--extend-mate-concordant=-1` is refused too: bare
+  `--extend-mate-concordant` is the auto window. Any `-X` above 1 turns off
+  the overlap masking it controls, as in bwa, so the `FLT_MAX` bound changes
+  no output. Every value not refused above keeps its meaning.
 
 ## What is preserved
 
