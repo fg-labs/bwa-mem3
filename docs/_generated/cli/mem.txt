@@ -85,7 +85,8 @@ Options:
                   To stay byte-identical, --compat refuses bwa-mem3-only levers that
                   change alignments/MAPQ (--smem-dedup, --adaptive-band, --max-extend-chains,
                   --min-ext-len, --rescue-kmer, --max-rescue-window, --seed-order,
-                  --tie-break name, --alt-project), --md none
+                  --tie-break name, --alt-project, an --insert-size-file with FF, RF
+                  or RR estimated or FR std 0), --md none
                   (the targets always write MD), and -u under bwa-mem2 (no XB:Z before
                   bwa 0.7.18); --fast and --meth are always refused.
                   Override the forceable ones with --compat-allow-divergent.
@@ -165,6 +166,16 @@ Input/output options:
                  positive), max (4 sigma from the mean if absent) and min of the insert size distribution.
                  Sets the FR distribution only and skips inference, so FF/RF/RR get none:
                  no proper-pair flag or mate rescue there. As in bwa/bwa-mem2. [inferred]
+   --insert-size-file FILE
+                 use the insert-size distribution `bwa-mem3 pestat` wrote to FILE (all four
+                 orientations) for every batch, instead of estimating it per batch, so the
+                 distribution, proper-pair bounds and rescue windows do not depend on -K,
+                 -t or input order (equal-score ties still follow input order unless
+                 --tie-break name). Under --meth, give a file from `pestat --meth`.
+                 --compat takes a file with only FR estimated, std above 0 (as -I), and
+                 refuses one with FF, RF or RR estimated or FR std 0 (override with
+                 --compat-allow-divergent). Given twice, the last file is used (with a
+                 warning); unused for single-end input (a warning). Not with -I [inferred]
 Methylation (--meth) options:
    --meth[=CHEM] enable inline bwameth-style C→T/G→A read conversion + meth-aware
                  record emission (XM:Z/XG:Z/XR:Z). Output is SAM text by default,

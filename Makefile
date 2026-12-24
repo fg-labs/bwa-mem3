@@ -523,7 +523,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/bwa_shm.o src/bwa_hugepages.o src/bwa_thp.o src/bwa_sparse_buf.o src/simd_dispatch.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
-			src/rescue_band_avx512.o src/alt_lift.o
+			src/rescue_band_avx512.o src/alt_lift.o src/pestat.o src/pestat_file.o
 
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
 # and linked directly via KERNEL_TIER_OBJS_LINK. The dispatch wrappers in
@@ -1125,6 +1125,7 @@ src/version.h: FORCE
 
 src/main.o: src/version.h
 src/fastmap.o: src/version.h
+src/pestat.o: src/version.h
 
 # Baseline ISA tier for non-kernel TUs in the x86 single-binary build.
 # avx2 is the minimum (and default): every host that runs bwa-mem3 in
@@ -1631,6 +1632,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_seed_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_extend_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_pair_cli.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/pestat_insert_size_file.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/verbose_debug_whole_lines.sh
 	d="$$(mktemp -d)" && { BWA_MEM3="$(CURDIR)/bwa-mem3" COMPACT_OCC_SYN_FA="$(CURDIR)/test/fixtures/synthetic_1mb.fa" \
 		COMPACT_OCC_PHIX_FA="$(CURDIR)/test/fixtures/phix.fa" \
@@ -2040,7 +2042,7 @@ clean: pgo-clean profile-clean lto-clean
 #   - the `SIMD floor:` / `SIMD runtime:` lines (vary by build arch and host
 #     CPU: avx2/avx512bw on x86, neon on arm64).
 # Any future host-dependent line must be added here too.
-DOCS_CLI_SUBCMDS := index mem shm re-sa tsa16 version
+DOCS_CLI_SUBCMDS := index mem shm re-sa tsa16 pestat version
 
 docs:
 	cd docs && mdbook build
