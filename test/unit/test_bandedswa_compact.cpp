@@ -174,7 +174,8 @@ std::vector<ExtPair> admitted(const std::vector<ExtPair> &batch, const ExtScorin
 {
     std::vector<ExtPair> v;
     for (const ExtPair &p : batch)
-        if (bsw8_envelope_ok((int)p.target.size(), (int)p.query.size(), 100, sc.a, sc.zdrop, p.h0)) v.push_back(p);
+        if (bsw8_envelope_ok((int)p.target.size(), (int)p.query.size(), 100, sc.a, sc.zdrop, p.h0,
+                             sc.o_del, sc.e_del, sc.o_ins, sc.e_ins)) v.push_back(p);
     return v;
 }
 
