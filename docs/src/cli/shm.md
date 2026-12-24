@@ -198,7 +198,7 @@ The check is a safety net, not a guarantee, so the rule stays: run
 - A segment staged with `--low-memory` holds no row samples (it stages the
   text-sampled suffix array, which the check does not compare), so for it a
   change that keeps the contigs, the length and the G+C count is not seen.
-- Files that are missing or unreadable are not compared: without
+- Files that are missing or cannot be opened are not compared: without
   `.bwt.2bit.64` only the contigs are compared, and without `.ann`, `.amb` or
   `.pac` only the FM-index. A prefix with no index files at all (the files
   were removed after staging, or the path is mistyped) attaches whatever

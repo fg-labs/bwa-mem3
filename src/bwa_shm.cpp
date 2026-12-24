@@ -2601,8 +2601,9 @@ static bool staged_fmi_differs(const uint8_t *base, const char *prefix, char *wh
  * nothing to compare, so the run uses the segment, as it always has) or when
  * the segment's contig table is unusable (the load reports that). The files
  * are opened here and parsed from those streams, so one that goes away
- * between the two does not end the run. A malformed .ann or .amb ends the run
- * in bns_restore_metadata_fp, as a disk load of it would. */
+ * between the two does not end the run. A malformed .ann or .amb, or a read
+ * error on the .alt, ends the run in bns_restore_metadata_fp, as a disk load of
+ * it would. */
 static bool staged_bns_differs(const uint8_t *base, const char *prefix, char *why, size_t why_len)
 {
     uint64_t off_bns = 0, sz_bns = 0, off_ambs = 0, sz_ambs = 0, off_anns = 0, sz_anns = 0,
@@ -2642,7 +2643,8 @@ static bool staged_bns_differs(const uint8_t *base, const char *prefix, char *wh
     bool alt_known = staged_cmp_path(path, prefix, suffixes[3]);
     if (alt_known && (in.f[3] = std::fopen(path, "r")) == NULL) alt_known = errno == ENOENT;
 
-    bntseq_t *disk = bns_restore_metadata_fp(paths[0], in.f[0], paths[1], in.f[1], in.f[3]);
+    /* `path` is the .alt's whenever in.f[3] is open. */
+    bntseq_t *disk = bns_restore_metadata_fp(paths[0], in.f[0], paths[1], in.f[1], path, in.f[3]);
     if (disk == NULL) return false;
     const char *const ann_path = paths[0];
     bool differs = true;

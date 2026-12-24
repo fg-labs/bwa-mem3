@@ -344,8 +344,9 @@ void bns_alt_path(char *out, size_t outsz, const char *prefix)
 	bns_build_path(out, outsz, prefix, ".alt");
 }
 
-/* Flag the contigs the .alt open on `fp` names (is_alt = 1). */
-static void bns_mark_alt(bntseq_t *bns, FILE *fp)
+/* Flag the contigs the .alt open on `fp` names (is_alt = 1); alt_filename only
+ * names it in messages. */
+static void bns_mark_alt(bntseq_t *bns, const char *alt_filename, FILE *fp)
 {
 	/* As long as the longest name .ann keeps, so every contig the index
 	 * can carry, and the --alt-project lift table can name, is flagged. */
@@ -362,10 +363,26 @@ static void bns_mark_alt(bntseq_t *bns, FILE *fp)
 	}
 	i = 0;
 	int truncated = 0;
-	while ((c = fgetc(fp)) != EOF) {
-		if (c == '\t' || c == '\n' || c == '\r') {
+	/* Set once a non-header line's name has ended at a tab, i.e. the file
+	 * holds SAM records rather than bare names. */
+	int sam_records = 0;
+	/* End of file ends a pending name too, so a .alt of bare names whose
+	 * last line has no newline still flags that name. A read error is not
+	 * an end of file: it leaves the loop with the partial name unused. */
+	while ((c = fgetc(fp)) != EOF || (i > 0 && !ferror(fp))) {
+		if (c == '\t' || c == '\n' || c == '\r' || c == EOF) {
 			str[i] = 0;
-			if (!truncated && str[0] != '@') {
+			int lookup = !truncated && str[0] != '@';
+			if (c == '\t' && str[0] != '@') sam_records = 1;
+			if (c == EOF && sam_records && str[0] != '@') {
+				/* In a file of SAM records a last line with no tab is a
+				 * record cut off inside its QNAME; the prefix read so far
+				 * could name another contig, so it flags nothing. */
+				fprintf(stderr, "[W::%s] %s: the last line has no tab and no final newline, so it is "
+				        "read as a truncated SAM record and flags no contig\n", "bns_restore", alt_filename);
+				lookup = 0;
+			}
+			if (lookup) {
 				k = kh_get(str, h, str);
 				if (k != kh_end(h))
 					bns->anns[kh_val(h, k)].is_alt = 1;
@@ -383,6 +400,10 @@ static void bns_mark_alt(bntseq_t *bns, FILE *fp)
 			truncated = 1;
 		}
 	}
+	/* A read error would leave the ALT names after it unflagged, so the
+	 * load fails, as the --alt-project lift loader fails on the same file. */
+	if (ferror(fp))
+		err_fatal("bns_restore", "Error reading %s: %s", alt_filename, strerror(errno));
 	kh_destroy(str, h);
 }
 
@@ -398,17 +419,18 @@ static bntseq_t *bns_restore_impl(const char *prefix, bool build_pos2rid)
 	if (bns == 0) return 0;
 	bns_alt_path(alt_filename, sizeof(alt_filename), prefix);
 	if ((fp = fopen(alt_filename, "r")) != 0) { // read .alt file if present
-		bns_mark_alt(bns, fp);
+		bns_mark_alt(bns, alt_filename, fp);
 		fclose(fp);
 	}
 	return bns;
 }
 
 bntseq_t *bns_restore_metadata_fp(const char *ann_filename, FILE *fp_ann,
-                                  const char *amb_filename, FILE *fp_amb, FILE *fp_alt)
+                                  const char *amb_filename, FILE *fp_amb,
+                                  const char *alt_filename, FILE *fp_alt)
 {
 	bntseq_t *bns = bns_restore_core_impl(ann_filename, fp_ann, amb_filename, fp_amb, NULL, false);
-	if (bns != NULL && fp_alt != NULL) bns_mark_alt(bns, fp_alt);
+	if (bns != NULL && fp_alt != NULL) bns_mark_alt(bns, alt_filename, fp_alt);
 	return bns;
 }
 

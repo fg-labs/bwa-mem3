@@ -338,6 +338,16 @@ Notes and caveats:
   `--compat=bwa-mem -u` is accepted. `--compat-allow-divergent` downgrades the
   bwa-mem2 refusal to a warning and writes `XB:Z`
   ([#690](https://github.com/fg-labs/bwa-mem3/pull/690)).
+- **Some bug fixes apply under both targets.** They are exceptions to the
+  byte-identity promise, each marked "all targets including both `--compat`
+  targets" in
+  [Equivalence's divergence list](../whats-different/equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture).
+  One is the `.alt` reader: a `.alt` file of bare names whose last line has no
+  final newline now flags that last name ALT, where bwa 0.7.19 and bwa-mem2
+  v2.2.1 drop it ([#1009](https://github.com/fg-labs/bwa-mem3/pull/1009)). A
+  whole SAM-format `.alt`, such as GRCh38's, is read as before; one cut off
+  inside its first QNAME is read as bare names. See
+  [Equivalence → Methylation ALT projection](../whats-different/equivalence.md#methylation-alt-projection).
 - **`--compat` keeps the default contained-seed extension skip.** The compat
   policy is proof-based: a target keeps every optimization that is byte-identical
   by construction or proven inside a code-enforced envelope, and drops only
