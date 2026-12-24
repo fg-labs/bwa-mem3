@@ -764,8 +764,12 @@ static void resa_usage(void)
 	        "  -h, --help         print this help message and exit\n\n"
 	        "The write is atomic (temp file + rename), so a failed run never leaves a\n"
 	        "partial index. re-sa warns if the index is currently staged in shared\n"
-	        "memory (there is no staleness check): run `bwa-mem3 shm -d` before\n"
-	        "re-aligning, or the stale segment will keep serving the old SA rate.\n");
+	        "memory: `mem` still attaches the staged copy, since the SA rate does not\n"
+	        "change the reference it holds, and that copy keeps serving the old SA\n"
+	        "rate until you run `bwa-mem3 shm -d` and re-stage. Alignment records do\n"
+	        "not depend on the rate, except under --compat=bwa-mem2, where a read\n"
+	        "whose suffix-array walk reaches the sentinel row can be placed\n"
+	        "elsewhere at another rate.\n");
 }
 
 // Rewrite an existing index's SA sample table at a new rate. See resa_usage()
@@ -944,18 +948,24 @@ int main_resa(int argc, char *argv[]) // the "re-sa" command
 		return 0;
 	}
 
-	// From here we will mutate the on-disk index. Shared memory has no staleness
-	// check, so a live segment would keep serving the OLD SA rate. Alignments
-	// stay correct (the rate change is alignment-invariant); the cost is that the
-	// new rate's performance is silently not picked up until the segment is
-	// re-staged. Warn (best-effort) but proceed -- consistent with how the
-	// `index`/`shm` footgun is handled.
+	// From here we will mutate the on-disk index. The check bwa_shm_attach makes
+	// against the files on disk compares the reference (contigs, length, base
+	// counts, sentinel row, and SA samples at rows both rates hold), not the SA
+	// sample rate, so a live segment of this index is still attached and keeps
+	// serving the OLD SA rate. Alignment records do not depend on the rate,
+	// except under --compat=bwa-mem2, where a read whose LF walk reaches the
+	// sentinel row can be placed elsewhere at another rate (docs/src/cli/mem.md,
+	// --compact-occ). The cost is that the new rate's performance is not picked
+	// up until the segment is re-staged. Warn (best-effort) but proceed.
+	// bwa_shm_test goes by the basename alone, so the segment may be another
+	// directory's index of this file name: hence the "if".
 	if (bwa_shm_test(prefix) == 1) {
 		fprintf(stderr,
-		        "[re-sa] WARNING: '%s' is currently staged in shared memory. This "
-		        "rewrite will NOT update the staged segment; run `bwa-mem3 shm -d` "
-		        "(and re-stage if desired) or `mem` will keep serving the old SA "
-		        "rate.\n", prefix);
+		        "[re-sa] WARNING: an index named as '%s' is currently staged in "
+		        "shared memory. This rewrite will NOT update the staged segment. If "
+		        "it was staged from these files, `mem` still attaches it, and it "
+		        "keeps serving the old SA rate until you run `bwa-mem3 shm -d` and "
+		        "re-stage.\n", prefix);
 	}
 
 	// Section offsets in the DISK layout (disk stride), from the shared layout

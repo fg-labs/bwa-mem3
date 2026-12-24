@@ -127,7 +127,12 @@ void bns_dump(const bntseq_t *bns, const char *prefix)
 	}
 }
 
-static bntseq_t *bns_restore_core_impl(const char *ann_filename, const char* amb_filename,
+/* fp_ann / fp_amb: a stream the caller opened on that file (and closes) to read
+ * in place of opening the named one, which then only names it in messages;
+ * NULL opens the named file, exiting when it cannot, and closes it. A NULL
+ * pac_filename opens no .pac (fp_pac stays NULL). */
+static bntseq_t *bns_restore_core_impl(const char *ann_filename, FILE *fp_ann,
+                                      const char* amb_filename, FILE *fp_amb,
                                       const char* pac_filename, bool build_pos2rid)
 {
 	char str[BNS_MAX_NAME + 1];
@@ -141,7 +146,8 @@ static bntseq_t *bns_restore_core_impl(const char *ann_filename, const char* amb
 	bns = (bntseq_t*)calloc(1, sizeof(bntseq_t));
 	xassert(bns != NULL, "out of memory: bns");
 	{ // read .ann
-		fp = xopen(fname = ann_filename, "r");
+		fname = ann_filename;
+		fp = fp_ann != NULL ? fp_ann : xopen(fname, "r");
 		// The header counts are read as long long and range-checked before
 		// narrowing: %d into an int would wrap an oversized count to a small one.
 		scanres = fscanf(fp, "%lld%lld%u", &xx, &cnt, &bns->seed);
@@ -186,11 +192,12 @@ static bntseq_t *bns_restore_core_impl(const char *ann_filename, const char* amb
 			if (scanres != 3) goto badread;
 			p->offset = xx;
 		}
-		err_fclose(fp);
+		if (fp_ann == NULL) err_fclose(fp);
 	}
 	{ // read .amb
 		long long n_seqs;
-		fp = xopen(fname = amb_filename, "r");
+		fname = amb_filename;
+		fp = fp_amb != NULL ? fp_amb : xopen(fname, "r");
 		scanres = fscanf(fp, "%lld%lld%lld", &xx, &n_seqs, &cnt);
 		if (scanres != 3) goto badread;
 		if (cnt < 0 || cnt > INT_MAX) err_fatal("bns_restore_core", "corrupt index %s: hole count %lld is out of range", fname, cnt);
@@ -212,11 +219,9 @@ static bntseq_t *bns_restore_core_impl(const char *ann_filename, const char* amb
 			p->offset = xx;
 			p->amb = str[0];
 		}
-		err_fclose(fp);
+		if (fp_amb == NULL) err_fclose(fp);
 	}
-	{ // open .pac
-		bns->fp_pac = xopen(pac_filename, "rb");
-	}
+	if (pac_filename != NULL) bns->fp_pac = xopen(pac_filename, "rb");
 	if (build_pos2rid) bns_build_pos2rid(bns);
 	return bns;
 
@@ -229,7 +234,7 @@ static bntseq_t *bns_restore_core_impl(const char *ann_filename, const char* amb
 
 bntseq_t *bns_restore_core(const char *ann_filename, const char* amb_filename, const char* pac_filename)
 {
-    return bns_restore_core_impl(ann_filename, amb_filename, pac_filename, true);
+    return bns_restore_core_impl(ann_filename, NULL, amb_filename, NULL, pac_filename, true);
 }
 
 int bns_read_ann_header(const char *path, int64_t *l_pac, int32_t *n_seqs, uint32_t *seed)
@@ -339,6 +344,48 @@ void bns_alt_path(char *out, size_t outsz, const char *prefix)
 	bns_build_path(out, outsz, prefix, ".alt");
 }
 
+/* Flag the contigs the .alt open on `fp` names (is_alt = 1). */
+static void bns_mark_alt(bntseq_t *bns, FILE *fp)
+{
+	/* As long as the longest name .ann keeps, so every contig the index
+	 * can carry, and the --alt-project lift table can name, is flagged. */
+	char str[BNS_MAX_NAME + 1];
+	khash_t(str) *h;
+	int c, i, absent;
+	khint_t k;
+	h = kh_init(str);
+	xassert(h != NULL, "out of memory: bns name hash");
+	for (i = 0; i < bns->n_seqs; ++i) {
+		k = kh_put(str, h, bns->anns[i].name, &absent);
+		xassert(absent >= 0, "out of memory: bns name hash");
+		kh_val(h, k) = i;
+	}
+	i = 0;
+	int truncated = 0;
+	while ((c = fgetc(fp)) != EOF) {
+		if (c == '\t' || c == '\n' || c == '\r') {
+			str[i] = 0;
+			if (!truncated && str[0] != '@') {
+				k = kh_get(str, h, str);
+				if (k != kh_end(h))
+					bns->anns[kh_val(h, k)].is_alt = 1;
+			}
+			while (c != '\n' && c != EOF) c = fgetc(fp);
+			i = 0;
+			truncated = 0;
+		} else if (i + 1 < (int)sizeof(str)) {
+			str[i++] = c;
+		} else {
+			// Name exceeds sizeof(str)-1; drop remaining chars to avoid
+			// overflowing the stack buffer, and skip the hash lookup so
+			// a truncated prefix can't accidentally match a different
+			// contig that shares those leading bytes.
+			truncated = 1;
+		}
+	}
+	kh_destroy(str, h);
+}
+
 static bntseq_t *bns_restore_impl(const char *prefix, bool build_pos2rid)
 {
 	char ann_filename[PATH_MAX], amb_filename[PATH_MAX], pac_filename[PATH_MAX], alt_filename[PATH_MAX];
@@ -347,49 +394,21 @@ static bntseq_t *bns_restore_impl(const char *prefix, bool build_pos2rid)
 	bns_build_path(ann_filename, sizeof(ann_filename), prefix, ".ann");
 	bns_build_path(amb_filename, sizeof(amb_filename), prefix, ".amb");
 	bns_pac_path(pac_filename, sizeof(pac_filename), prefix);
-	bns = bns_restore_core_impl(ann_filename, amb_filename, pac_filename, build_pos2rid);
+	bns = bns_restore_core_impl(ann_filename, NULL, amb_filename, NULL, pac_filename, build_pos2rid);
 	if (bns == 0) return 0;
 	bns_alt_path(alt_filename, sizeof(alt_filename), prefix);
 	if ((fp = fopen(alt_filename, "r")) != 0) { // read .alt file if present
-		/* As long as the longest name .ann keeps, so every contig the index
-		 * can carry, and the --alt-project lift table can name, is flagged. */
-		char str[BNS_MAX_NAME + 1];
-		khash_t(str) *h;
-		int c, i, absent;
-		khint_t k;
-		h = kh_init(str);
-        xassert(h != NULL, "out of memory: bns name hash");
-		for (i = 0; i < bns->n_seqs; ++i) {
-			k = kh_put(str, h, bns->anns[i].name, &absent);
-			xassert(absent >= 0, "out of memory: bns name hash");
-			kh_val(h, k) = i;
-		}
-		i = 0;
-		int truncated = 0;
-		while ((c = fgetc(fp)) != EOF) {
-			if (c == '\t' || c == '\n' || c == '\r') {
-				str[i] = 0;
-				if (!truncated && str[0] != '@') {
-					k = kh_get(str, h, str);
-					if (k != kh_end(h))
-						bns->anns[kh_val(h, k)].is_alt = 1;
-				}
-				while (c != '\n' && c != EOF) c = fgetc(fp);
-				i = 0;
-				truncated = 0;
-			} else if (i + 1 < (int)sizeof(str)) {
-				str[i++] = c;
-			} else {
-				// Name exceeds sizeof(str)-1; drop remaining chars to avoid
-				// overflowing the stack buffer, and skip the hash lookup so
-				// a truncated prefix can't accidentally match a different
-				// contig that shares those leading bytes.
-				truncated = 1;
-			}
-		}
-		kh_destroy(str, h);
+		bns_mark_alt(bns, fp);
 		fclose(fp);
 	}
+	return bns;
+}
+
+bntseq_t *bns_restore_metadata_fp(const char *ann_filename, FILE *fp_ann,
+                                  const char *amb_filename, FILE *fp_amb, FILE *fp_alt)
+{
+	bntseq_t *bns = bns_restore_core_impl(ann_filename, fp_ann, amb_filename, fp_amb, NULL, false);
+	if (bns != NULL && fp_alt != NULL) bns_mark_alt(bns, fp_alt);
 	return bns;
 }
 

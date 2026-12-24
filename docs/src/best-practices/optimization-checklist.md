@@ -59,9 +59,9 @@ bwa-mem3 mem -t 16 ref.fa R1.fq.gz R2.fq.gz | samtools sort -@ 4 -o sample.bam -
 bwa-mem3 shm -d
 ```
 
-> **Warning — No staleness check**
+> **Warning — Drop the segment before re-indexing**
 >
-> `bwa-mem3 shm` does not detect whether the on-disk index has changed after the segment was loaded. Always run `bwa-mem3 shm -d` before re-indexing a reference and re-loading with `bwa-mem3 shm`. Failing to do so results in alignments against a stale index.
+> Always run `bwa-mem3 shm -d` before re-indexing a reference, then stage it again with `bwa-mem3 shm`. `mem` compares a staged segment with the index files on disk (contigs, reference length, base counts and a sample of the suffix array) and, when it sees a difference, warns and loads its own private copy from disk, losing the memory and start-up savings. That comparison catches a different reference and nearly every rebuild, but it is not a digest of the sequence: a stale segment it does not tell apart is attached, and reads are aligned to the old reference.
 
 See [Getting Started — Shared-memory index](../getting-started/quick-shm.md) and [Best Practices — Multi-sample workflows](multi-sample.md) for complete workflows.
 

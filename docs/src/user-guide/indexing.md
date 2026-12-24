@@ -221,9 +221,13 @@ numbers.
 > Rebuild only if `shm -d` succeeds: when it cannot remove a staged index it exits non-zero and
 > that index stays staged.
 >
-> There is no staleness check. If `bwa-mem3 mem` finds a matching segment in
-> shared memory it will attach to it even when the on-disk index has been updated.
-> See [Quick start: shared-memory index](../getting-started/quick-shm.md).
+> Before attaching a staged segment, `bwa-mem3 mem` compares its content with the
+> index files on disk. When it sees that the index was rebuilt from another
+> reference, it warns, does not attach, and loads its own copy from disk, and
+> every run pays for its own copy until you drop and restage. That comparison
+> samples the index and is a safety net, not a guarantee, so do not rely on it
+> in place of `shm -d`. See
+> [Quick start: shared-memory index](../getting-started/quick-shm.md).
 
 ## Suffix-array sample rate (`-u`)
 

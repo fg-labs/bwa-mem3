@@ -107,11 +107,14 @@ For parallel execution, replace the `for` loop body with a background job (or
 use a workflow manager such as Snakemake or Nextflow) and limit the degree of
 parallelism to match available cores.
 
-> **Warning — Stale segment footgun**
+> **Warning — Drop the segment before re-indexing**
 >
 > If you need to re-index the reference (e.g. after updating it), always run
-> `bwa-mem3 shm -d` before `bwa-mem3 index`. There is no automatic staleness
-> check. See [Anti-patterns](anti-patterns.md) for details.
+> `bwa-mem3 shm -d` before `bwa-mem3 index` and stage again afterwards. `mem`
+> compares a staged segment with the index on disk and loads its own copy from
+> disk when it sees a difference, but that comparison is a safety net that
+> samples the index, not a guarantee. See [Anti-patterns](anti-patterns.md)
+> for details.
 
 ---
 

@@ -488,7 +488,8 @@ bool fmi_bwt_matches_ann(const char *func, const char *prefix, int64_t ref_seq_l
         ref_seq_len == 2 * l_pac + 1) return true;
     if (from_shm) {
         /* Defense against a corrupted segment or one staged by an earlier build
-         * with this same segment version; no staleness check against disk. */
+         * with this same segment version. (Another index of the same basename
+         * is declined earlier, by bwa_shm_attach's check against the disk.) */
         fprintf(stderr, "[E::%s] the index staged in shared memory for %s is inconsistent: "
                 "FM-index rows %lld, .ann reference bases %lld. Drop it with `bwa-mem3 shm -d`, "
                 "check the index files, and stage it again.\n", func, prefix,

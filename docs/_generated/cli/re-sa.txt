@@ -23,5 +23,9 @@ Without -u, report the index's current on-disk SA sample rate and exit.
 
 The write is atomic (temp file + rename), so a failed run never leaves a
 partial index. re-sa warns if the index is currently staged in shared
-memory (there is no staleness check): run `bwa-mem3 shm -d` before
-re-aligning, or the stale segment will keep serving the old SA rate.
+memory: `mem` still attaches the staged copy, since the SA rate does not
+change the reference it holds, and that copy keeps serving the old SA
+rate until you run `bwa-mem3 shm -d` and re-stage. Alignment records do
+not depend on the rate, except under --compat=bwa-mem2, where a read
+whose suffix-array walk reaches the sentinel row can be placed
+elsewhere at another rate.

@@ -309,9 +309,17 @@ reviews:
     - path: "src/{bwa_shm,bwa_madvise,system}.{cpp,h}"
       instructions: >-
         This is the POSIX shared-memory index stager. Known constraints: shm
-        object names are capped at ~31 characters on macOS, and the stager has NO
-        staleness check — a rebuilt index against a live segment silently
-        mis-aligns reads. Flag: new segment-name construction that can exceed the
+        object names are capped at ~31 characters on macOS, and a segment is
+        found by the basename of the index prefix alone. `bwa_shm_attach` and
+        the already-staged path of `bwa_shm_stage` compare it with the index
+        files at the prefix (contigs, reference length, base counts, sentinel
+        row, a fixed sample of SA values) and decline or refuse a mismatch; that
+        comparison samples the index and is not a digest, and it must not
+        decline an identical copy, a touched file or a `re-sa`/`shm -u` rate
+        change. Flag: a change that weakens or bypasses that comparison, or
+        makes it read more of the FM-index per attach than a fixed number of
+        samples (the contig table is parsed whole); new
+        segment-name construction that can exceed the
         name cap or collide; a stager lock that can be left held on an error or
         signal path (there is a dedicated shm_lock_destroy test); a section
         lookup that trusts an offset or size from the segment without validating

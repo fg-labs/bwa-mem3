@@ -3502,6 +3502,9 @@ jobs:
           env -u BWA3_BWTSEED_JUMP ./shm_seed_jump_test test/fixtures/phix.fa
           ./shm_fallback_layout_test
 
+      - name: Run the staged-index identity test with coverage
+        run: bash test/shm_staged_identity_test.sh
+
       - name: Run the staged extension byte-identity regression
         # The staged and two-wave extension drivers in src/bwamem.cpp run only inside
         # `bwa-mem3 mem`, which the unit and integration binaries never call. This
