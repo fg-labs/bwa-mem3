@@ -3496,7 +3496,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -k minimum seed length must be a positive integer in 1..%d (got %s)\n",
                         0xffff, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->min_seed_len = (int)v;
@@ -3515,7 +3514,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: --extend-tie-frac requires a number in "
                                 "0..1 (0 = off), got '%s'\n", optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->extend_tie_frac = (float)d; opt0.extend_tie_frac = 1;
@@ -3530,7 +3528,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: --extend-tie-floor requires an integer in "
                                 "0..%d (0 = no floor), got '%s'\n", INT_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->extend_tie_floor = (int)v; opt0.extend_tie_floor = 1;
@@ -3551,7 +3548,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -w band width must be an integer in 0..%d (got %s)\n",
                         INT_MAX >> 2, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->w = (int)v;
@@ -3575,7 +3571,6 @@ int main_mem(int argc, char *argv[])
                                 "kernels store it in 8 bits\n",
                         INT8_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->a = (int)v;
@@ -3589,7 +3584,6 @@ int main_mem(int argc, char *argv[])
             if (parse_bounded_i64(optarg, INT_MIN, INT_MAX, &v) != 0) {
                 fprintf(stderr, "ERROR: -B mismatch penalty must be an integer (got %s)\n", optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->b = (int)v;
@@ -3604,7 +3598,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -T minimum score to output must be an integer in %d..%d (got %s)\n",
                         INT_MIN, INT_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->T = (int)v;
@@ -3619,7 +3612,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -U unpaired penalty must be a non-negative integer in 0..%d (got %s)\n",
                         INT_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->pen_unpaired = (int)v;
@@ -3638,7 +3630,6 @@ int main_mem(int argc, char *argv[])
             if (parse_bounded_i64(optarg, INT_MIN, INT_MAX, &v) != 0) {
                 fprintf(stderr, "ERROR: -t requires an integer thread count, got '%s'\n", optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->n_threads = (int)(v > 1 ? v : 1);
@@ -3690,7 +3681,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -c max occurrences must be a positive integer in 1..%d (got %s)\n",
                         INT_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->max_occ = (int)v;
@@ -3704,7 +3694,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -d z-drop must be a non-negative integer in 0..%d (got %s)\n",
                         INT_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->zdrop = (int)v;
@@ -3773,7 +3762,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -O gap-open penalty must be a non-negative integer in 0..%d (got %s)\n",
                         INT_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->o_del = (int)o_del_val;
@@ -3807,7 +3795,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -E gap-extension penalty must be a positive integer in 1..%d (got %s)\n",
                         INT_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->e_del = (int)e_del_val;
@@ -3824,8 +3811,6 @@ int main_mem(int argc, char *argv[])
         {
             if ((rg_line = bwa_set_rg(optarg)) == 0) {
                 free(opt);
-                if (out_opened)
-                    fclose(aux.fp);
                 return 1;
             }
         }
@@ -3849,7 +3834,6 @@ int main_mem(int argc, char *argv[])
                 if (lvl < 0 || lvl > 9) {
                     fprintf(stderr, "ERROR: --bam level must be 0..9 (got '%s')\n", optarg);
                     free(opt);
-                    if (out_opened) fclose(aux.fp);
                     return 1;
                 }
                 opt->bam_level = lvl;
@@ -3872,7 +3856,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: --bam-threads must be an integer in [0, %d] (got '%s')\n",
                         MAX_THREADS, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->bam_threads = (int)bt;
@@ -3893,7 +3876,6 @@ int main_mem(int argc, char *argv[])
                 errno == ERANGE || v < 0 || v > INT_MAX) {
                 fprintf(stderr, "ERROR: --supp-rep-hard-cap requires a non-negative integer\n");
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->supp_rep_hard_cap = (int)v;
@@ -3907,7 +3889,6 @@ int main_mem(int argc, char *argv[])
             else {
                 fprintf(stderr, "[E::%s] unknown --md '%s' (full|short|none)\n", __func__, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
         }
@@ -3917,7 +3898,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "[E::%s] unknown --seed-order '%s' (off|local-longest; "
                         "see docs for advanced modes)\n", __func__, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
         }
@@ -3936,7 +3916,6 @@ int main_mem(int argc, char *argv[])
                             "--compat requires a target, e.g. --compat=bwa-mem2)\n",
                             __func__, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             /* A recognized-but-unavailable target gets its own diagnostic:
@@ -3950,7 +3929,6 @@ int main_mem(int argc, char *argv[])
                         __func__, t->name, t->unavailable_reason,
                         compat_target_selectable_list());
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->compat = t;
@@ -3964,7 +3942,6 @@ int main_mem(int argc, char *argv[])
             if (!*optarg) {
                 fprintf(stderr, "ERROR: --dedup: expected off|on|auto, got empty value\n");
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             dedup_mode_arg = optarg;
@@ -3976,7 +3953,6 @@ int main_mem(int argc, char *argv[])
             if (!*optarg) {
                 fprintf(stderr, "ERROR: --dedup-reads: expected off|on|auto, got empty value\n");
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             dedup_reads_mode_arg = optarg;
@@ -3988,7 +3964,6 @@ int main_mem(int argc, char *argv[])
             if (!*optarg) {
                 fprintf(stderr, "ERROR: --ks-dedup: expected off|on|auto, got empty value\n");
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             ks_dedup_mode_arg = optarg;
@@ -4004,7 +3979,6 @@ int main_mem(int argc, char *argv[])
             if (alt_project) {
                 fprintf(stderr, "[E::%s] --alt-project may be supplied only once\n", __func__);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             if (strcmp(optarg, "keep-alt") == 0) alt_project = 1;
@@ -4013,7 +3987,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "[E::%s] --alt-project takes a mode, keep-alt or primary "
                         "(got '%s'; e.g. --alt-project keep-alt <idxbase> <reads>)\n", __func__, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
         }
@@ -4021,13 +3994,11 @@ int main_mem(int argc, char *argv[])
             if (alt_project_exclude_bed) {
                 fprintf(stderr, "[E::%s] --alt-project-exclude-bed may be supplied only once\n", __func__);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             if (!*optarg || strcmp(optarg, "-") == 0) {
                 fprintf(stderr, "[E::%s] --alt-project-exclude-bed requires a named BED file (not stdin)\n", __func__);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             alt_project_exclude_bed = optarg;
@@ -4037,7 +4008,6 @@ int main_mem(int argc, char *argv[])
             if (parse_bounded_i64(optarg, 0, INT_MAX, &gap) != 0) {
                 fprintf(stderr, "[E::%s] --alt-project-min-gap expects an integer in [0, %d]\n", __func__, INT_MAX);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->alt_project_min_gap = (int) gap;
@@ -4049,7 +4019,6 @@ int main_mem(int argc, char *argv[])
             else {
                 fprintf(stderr, "[E::%s] unknown --tie-break '%s' (index|name)\n", __func__, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
         }
@@ -4067,7 +4036,6 @@ int main_mem(int argc, char *argv[])
                                 "0..%d (0 = off), got '%s'\n",
                         MEM_RESCUE_KMER_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->rescue_kmer = (int)k;
@@ -4084,7 +4052,6 @@ int main_mem(int argc, char *argv[])
                                 "1..%d bp, got '%s'\n",
                         MEM_RESCUE_BAND_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->rescue_band = (int)band;
@@ -4109,7 +4076,6 @@ int main_mem(int argc, char *argv[])
                     fprintf(stderr, "ERROR: --rescue-skip accepts true|false "
                                     "(bare = true), got '%s'\n", optarg);
                     free(opt);
-                    if (out_opened) fclose(aux.fp);
                     return 1;
                 }
             }
@@ -4126,7 +4092,6 @@ int main_mem(int argc, char *argv[])
                                 "0..%d bp (0 = no cap), got '%s'\n",
                         MEM_MAX_RESCUE_WINDOW_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             opt->max_rescue_window = (int)w;
@@ -4141,7 +4106,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: --chunk-cap requires a non-negative "
                                 "integer number of bases (0 = off), got '%s'\n", optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             chunk_cap_set = 1;
@@ -4159,7 +4123,6 @@ int main_mem(int argc, char *argv[])
                                 "0..%d (0 = off), got '%s'\n",
                         (int)COHORT_SLICES_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
         }
@@ -4175,7 +4138,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: --cohort-ramp-ratio requires a number, "
                                 "got '%s'\n", optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
         }
@@ -4190,7 +4152,6 @@ int main_mem(int argc, char *argv[])
                                 "non-negative integer number of bases "
                                 "(0 = fraction of the batch), got '%s'\n", optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
         }
@@ -4226,7 +4187,6 @@ int main_mem(int argc, char *argv[])
             free(opt);
             free(hdr_line);
             free(rg_line);
-            if (out_opened) fclose(aux.fp);
             return 0;
         }
         else if (c == 'I')
@@ -4239,7 +4199,6 @@ int main_mem(int argc, char *argv[])
             if (p == optarg) {
                 fprintf(stderr, "ERROR: -I expects mean[,std[,max[,min]]] numeric values (got %s)\n", optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             pes[1].std = pes[1].avg * .1;
@@ -4251,7 +4210,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -I mean insert size must be a finite number (got %g)\n",
                         pes[1].avg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             // A zero/negative/NaN std makes mem_pair divide by zero -> NaN ->
@@ -4262,7 +4220,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -I standard deviation must be a positive number (got %g)\n",
                         pes[1].std);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             // A mean/std large enough to push a computed bound past the int
@@ -4274,7 +4231,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "ERROR: -I mean/std imply an insert-size bound outside %d..%d (got %s)\n",
                         INT_MIN, INT_MAX, optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             if (pes[1].low < 1) pes[1].low = 1;
@@ -4283,13 +4239,11 @@ int main_mem(int argc, char *argv[])
                 if (!std::isfinite(hi)) {
                     fprintf(stderr, "ERROR: -I insert-size max must be a finite number (got %g)\n", hi);
                     free(opt);
-                    if (out_opened) fclose(aux.fp);
                     return 1;
                 }
                 if (isize_round_to_int(hi, &pes[1].high) != 0) {
                     fprintf(stderr, "ERROR: -I insert-size max must be in %d..%d (got %g)\n", INT_MIN, INT_MAX, hi);
                     free(opt);
-                    if (out_opened) fclose(aux.fp);
                     return 1;
                 }
             }
@@ -4298,13 +4252,11 @@ int main_mem(int argc, char *argv[])
                 if (!std::isfinite(lo)) {
                     fprintf(stderr, "ERROR: -I insert-size min must be a finite number (got %g)\n", lo);
                     free(opt);
-                    if (out_opened) fclose(aux.fp);
                     return 1;
                 }
                 if (isize_round_to_int(lo, &pes[1].low) != 0) {
                     fprintf(stderr, "ERROR: -I insert-size min must be in %d..%d (got %g)\n", INT_MIN, INT_MAX, lo);
                     free(opt);
-                    if (out_opened) fclose(aux.fp);
                     return 1;
                 }
             }
@@ -4314,14 +4266,11 @@ int main_mem(int argc, char *argv[])
             if (*p != 0) {
                 fprintf(stderr, "ERROR: -I expects mean[,std[,max[,min]]] numeric values (got %s)\n", optarg);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
         }
         else {
             free(opt);
-            if (out_opened)
-                fclose(aux.fp);
             return 1;
         }
     }
@@ -4367,28 +4316,22 @@ int main_mem(int argc, char *argv[])
                 argv[pos], pos == optind ? "the <idxbase> reference" : "a read file",
                 flag, stray_option_value_advice(argv[pos]));
         free(opt);
-        if (out_opened) fclose(aux.fp);
         return 1;
     }
     if (optind + 2 != argc && optind + 3 != argc) {
         usage(opt);
         free(opt);
-        if (out_opened)
-            fclose(aux.fp);
         return 1;
     }
     if (alt_project_gap_set && !alt_project) {
         fprintf(stderr, "[E::%s] --alt-project-min-gap requires --alt-project\n", __func__);
         free(opt);
-        if (out_opened) fclose(aux.fp);
         return 1;
     }
     if (alt_project && ignore_alt) {
         fprintf(stderr, "[E::%s] --alt-project cannot be combined with -j "
                         "(it needs the ALT contigs)\n", __func__);
         free(opt);
-        if (out_opened)
-            fclose(aux.fp);
         return 1;
     }
     /* --alt-project-exclude-bed: refuse misuse before any index work. The
@@ -4409,13 +4352,11 @@ int main_mem(int argc, char *argv[])
             fprintf(stderr, "[E::%s] --alt-project-exclude-bed %s: cannot read: %s\n", __func__,
                     alt_project_exclude_bed, strerror(errno));
             free(opt);
-            if (out_opened) fclose(aux.fp);
             return 1;
         }
         if (conflict) {
             fprintf(stderr, "[E::%s] --alt-project-exclude-bed %s\n", __func__, conflict);
             free(opt);
-            if (out_opened) fclose(aux.fp);
             return 1;
         }
     }
@@ -4482,7 +4423,6 @@ int main_mem(int argc, char *argv[])
         if (alt_prefix == NULL) {
             fprintf(stderr, "[E::%s] --alt-project requires the original reference prefix\n", __func__);
             free(opt);
-            if (out_opened) fclose(aux.fp);
             return 1;
         }
         bns_alt_path(alt_path, sizeof(alt_path), alt_prefix);  /* the path bns_restore reads */
@@ -4492,8 +4432,6 @@ int main_mem(int argc, char *argv[])
                     "the index; drop --alt-project to align without it)\n", __func__, alt_prefix,
                     strerror(errno));
             free(opt);
-            if (out_opened)
-                fclose(aux.fp);
             return 1;
         }
     }
@@ -4570,8 +4508,6 @@ int main_mem(int argc, char *argv[])
         {
             fprintf(stderr, "[E::%s] unknown read type '%s'\n", __func__, mode);
             free(opt);
-            if (out_opened)
-                fclose(aux.fp);
             return 1;
         }
     } else update_a(opt, &opt0);
@@ -4580,7 +4516,6 @@ int main_mem(int argc, char *argv[])
      * rejection; --meth re-checks after its own defaults (see there). */
     if (check_effective_scoring(opt) != 0) {
         free(opt);
-        if (out_opened) fclose(aux.fp);
         return 1;
     }
 
@@ -4618,7 +4553,6 @@ int main_mem(int argc, char *argv[])
                 "--compat targets byte-identical %s output, but --fast changes alignments\n",
                 __func__, opt->compat->name);
         free(opt);
-        if (out_opened) fclose(aux.fp);
         return 1;
     }
     /* --compat is an output-parity target, but no target has a bisulfite mode,
@@ -4630,7 +4564,6 @@ int main_mem(int argc, char *argv[])
                 "--compat reproduces %s output, which has no methylation mode\n",
                 __func__, opt->compat->name);
         free(opt);
-        if (out_opened) fclose(aux.fp);
         return 1;
     }
     /* Centralized --compat divergence guard.
@@ -4734,7 +4667,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "[E::%s] out of memory building the --compat "
                         "divergence flag list\n", __func__);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
             joined.m = need;
@@ -4761,7 +4693,6 @@ int main_mem(int argc, char *argv[])
                         __func__, joined.s, opt->compat->name, opt->compat->name);
                 free(joined.s);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
         }
@@ -4943,7 +4874,6 @@ int main_mem(int argc, char *argv[])
      * now that every score-derived default is final. */
     if (opt->meth_mode && check_effective_scoring(opt) != 0) {
         free(opt);
-        if (out_opened) fclose(aux.fp);
         return 1;
     }
 
@@ -4964,7 +4894,6 @@ int main_mem(int argc, char *argv[])
                         "substitution free or rewarded, which collapses NM to zero "
                         "and hides real variants (check -B and -A)\n", opt->b);
         free(opt);
-        if (out_opened) fclose(aux.fp);
         return 1;
     }
 
@@ -5049,7 +4978,6 @@ int main_mem(int argc, char *argv[])
         fprintf(stderr, "ERROR: --rescue-skip requires --rescue-kmer (the skip decision "
                         "reuses the k-mer anchor scan); got --rescue-kmer=0\n");
         free(opt);
-        if (out_opened) fclose(aux.fp);
         return 1;
     }
 
@@ -5088,7 +5016,6 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "[E::%s] %s to open file `%s'.\n", __func__,
                         k == 1 ? "fail" : "failed", fn);
                 free(opt);
-                if (out_opened) fclose(aux.fp);
                 return 1;
             }
         }
@@ -5150,7 +5077,6 @@ int main_mem(int argc, char *argv[])
                         "ERROR: --meth seed index '%s.*' not found. Run: "
                         "bwa-mem3 index --meth %s\n", ref_prefix, orig);
             free(opt);
-            if (out_opened) fclose(aux.fp);
             return 1;
         }
     }
@@ -5533,7 +5459,6 @@ int main_mem(int argc, char *argv[])
             mem_drop_preread_or_exit(aux, in);
             delete aux.fmi;
             free(opt);
-            if (out_opened) fclose(aux.fp);
             return 1;
         }
         fprintf(stderr,
@@ -5627,7 +5552,6 @@ int main_mem(int argc, char *argv[])
             meth_orig_ref_free_handles(&aux);
             delete aux.fmi;
             free(opt);
-            if (out_opened) fclose(aux.fp);
             return 1;
         }
         alt_lift_exclude_stats_t exclude_stats = {};
@@ -5665,8 +5589,6 @@ int main_mem(int argc, char *argv[])
                 meth_orig_ref_free_handles(&aux);
                 delete aux.fmi;
                 free(opt);
-                if (out_opened)
-                    fclose(aux.fp);
                 return 1;
             }
         } else {
@@ -5683,8 +5605,6 @@ int main_mem(int argc, char *argv[])
             meth_orig_ref_free_handles(&aux);
             delete aux.fmi;
             free(opt);
-            if (out_opened)
-                fclose(aux.fp);
             return 1;
         }
         fprintf(stderr, "[M::%s] alt-project: %d ALT contigs lift onto the primary assembly\n", __func__, alt_lift->n_lift);
@@ -5742,7 +5662,6 @@ int main_mem(int argc, char *argv[])
         else   /* MEM_IN_READER1, MEM_IN_READER2 */
             fprintf(stderr, "[E::%s] %s\n", __func__, in.fr_err ? in.fr_err : "failed to open input");
         free(opt);
-        if (out_opened) fclose(aux.fp);
         delete aux.fmi;
         return 1;
     }
