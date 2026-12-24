@@ -352,9 +352,10 @@ extern "C" {
 	 * (malloc'd; the caller frees it) and writes its ID, the text after the
 	 * first "\tID:" up to the next TAB or newline, NUL-terminated, to id. A
 	 * line that does not start with "@RG", has no "\tID:" or has an ID that is
-	 * empty or longer than 255 characters returns NULL, leaves id empty and points *why at the
-	 * reason. Reads and writes no global and prints nothing, so every caller
-	 * (mem_opt_set_rg, which reports *why) applies the same rules. */
+	 * empty or longer than 255 characters returns NULL, leaves id empty and
+	 * points *why at the reason. Reads and writes no global and prints nothing,
+	 * so every caller (mem_opt_set_rg and fastq_list_read, which report *why)
+	 * applies the same rules. */
 	char *bwa_rg_parse(const char *s, char id[BWA_RG_ID_SIZE], const char **why);
 	char *bwa_insert_header(const char *s, char *hdr);
 	char *bwa_insert_header_file(FILE *fp, char *hdr);
