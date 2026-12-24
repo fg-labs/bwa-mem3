@@ -25,7 +25,8 @@
 // still holding buffers) leaves its allocations behind by design, and a leak
 // report would change the exit status the test checks. An on_exit handler,
 // which runs before the sanitizer's own exit handler, flushes stdio and ends
-// the child with the status it was exiting with. Memory errors are still
+// the child with the status it was exiting with, and err_fatal_quick's own
+// check before its _exit is turned off. Memory errors are still
 // reported where they happen, and they change the status (a CI run's
 // ASAN_OPTIONS exitcode makes that status distinct). The parent's own exit
 // check still covers every allocation the test runner makes.
@@ -60,6 +61,11 @@ namespace bwa_tests {
 constexpr int kDoctestCrashSignals[] = {SIGINT, SIGILL, SIGFPE, SIGSEGV, SIGTERM, SIGABRT};
 
 #if defined(BWA_TESTS_CHILD_SKIP_LEAK_CHECK)
+/* err_fatal_quick (src/utils.h) runs LeakSanitizer's check itself before its
+ * _exit, which skips the on_exit handler below; this flag turns that check off
+ * in the child too. Weak, so a test that does not link src/fatal_exit.c still
+ * links. */
+extern "C" int err_fatal_quick_skip_leak_check __attribute__((weak));
 /* Ends a death-test child before LeakSanitizer's exit check (see above). */
 inline void child_exit_without_leak_check(int status, void *) {
     fflush(NULL);
@@ -77,6 +83,7 @@ int run_in_child(Body &&body, const char *stderr_path = "/dev/null") {
     if (pid == 0) {
 #if defined(BWA_TESTS_CHILD_SKIP_LEAK_CHECK)
         on_exit(child_exit_without_leak_check, nullptr);
+        if (&err_fatal_quick_skip_leak_check != nullptr) err_fatal_quick_skip_leak_check = 1;
 #endif
         for (const int sig : kDoctestCrashSignals) signal(sig, SIG_DFL);
         struct rlimit no_core = {0, 0};

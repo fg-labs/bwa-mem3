@@ -64,7 +64,16 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 /* Its sidecar file, <prefix> TSA_FILENAME_SUFFIX (FMI_search::tsa_path). */
 #define TSA_FILENAME_SUFFIX ".tsa16"
 
+/* A failed allocation on a seeding worker: err_fatal_quick (utils.h), as the
+ * other threads still align. */
 #define assert_not_null(x, size, cur_alloc) \
+        if (x == NULL) { err_fatal_quick(NULL, "Allocation of %0.2lf GB for " #x " failed.\nCurrent Allocation = %0.2lf GB\n", size * 1.0 /(1024*1024*1024), cur_alloc * 1.0 /(1024*1024*1024)); }
+/* A failed allocation of an index table in load_index, on the loading thread
+ * with no load worker running: exit(), as before err_fatal_quick, so a library
+ * caller of the seeding facade gets the message ahead of any flush of its own
+ * streams and its atexit handlers still run. In mem only the first-slice
+ * read-ahead runs beside it, which touches nothing exit() tears down. */
+#define assert_not_null_load(x, size, cur_alloc) \
         if (x == NULL) { fprintf(stderr, "Allocation of %0.2lf GB for " #x " failed.\nCurrent Allocation = %0.2lf GB\n", size * 1.0 /(1024*1024*1024), cur_alloc * 1.0 /(1024*1024*1024)); exit(EXIT_FAILURE); }
 
 #define \

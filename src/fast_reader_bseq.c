@@ -9,7 +9,7 @@
 
 #include "bseq_pairing.h"
 #include "fr_fastq.h"
-#include "utils.h"   /* err_fatal */
+#include "utils.h"   /* err_fatal_quick */
 #include "stage_prof.h"
 #include "read_arena.h"
 #include "read_pack.h"
@@ -29,7 +29,7 @@ static inline char *fr_dup_field(const char *src, size_t len)
 {
     char *dst = (char *)malloc(len + 1);
     if (dst == NULL)
-        err_fatal(__func__, "failed to allocate %zu bytes for a read field", len + 1);
+        err_fatal_quick(__func__, "failed to allocate %zu bytes for a read field", len + 1);
     memcpy(dst, src, len);
     dst[len] = '\0';
     return dst;
@@ -68,7 +68,7 @@ static inline void fr_rec_to_bseq1(const fr_fastq_rec_t *r, bseq1_t *s, read_are
      * skipping a malloc+memcpy per read on the serial read thread. */
     s->comment = (copy_comment && r->comment_l) ? fr_dup_field(r->comment, r->comment_l) : 0;
     if (r->seq_l > (size_t)INT_MAX)
-        err_fatal(__func__, "sequence of %zu bases exceeds the supported read length (%d)", r->seq_l, INT_MAX);
+        err_fatal_quick(__func__, "sequence of %zu bases exceeds the supported read length (%d)", r->seq_l, INT_MAX);
     /* pack_seq (mem's pipeline, read_pack.h): a read of only uppercase
      * A/C/G/T is held two bits a base. The pack is tried straight into the
      * arena; a read with any other byte gives those bytes back (they are the
@@ -121,7 +121,7 @@ static void diag_vappend(bseq_diag_t *d, const char *fmt, va_list ap)
         size_t cap = d->cap ? d->cap : 256;
         while (cap < d->len + (size_t)need + 1) cap <<= 1;
         char *t = (char *)realloc(d->text, cap);
-        if (t == NULL) err_fatal(__func__, "failed to hold back %d bytes of stderr text", need);
+        if (t == NULL) err_fatal_quick(__func__, "failed to hold back %d bytes of stderr text", need);
         d->text = t;
         d->cap = cap;
     }
@@ -154,7 +154,7 @@ static void diag_hold_fatal(const char *where, const char *fmt, ...)
 void bseq_diag_replay(const bseq_diag_t *d)
 {
     if (d->len > 0) fwrite(d->text, 1, d->len, stderr);
-    if (d->fatal) err_fatal(d->fatal_where, "%s", d->fatal_msg);
+    if (d->fatal) err_fatal_quick(d->fatal_where, "%s", d->fatal_msg);
 }
 
 void bseq_diag_free(bseq_diag_t *d)
@@ -163,11 +163,12 @@ void bseq_diag_free(bseq_diag_t *d)
     memset(d, 0, sizeof *d);
 }
 
-/* A malformed-input error in bseq_read_fast: err_fatal, exactly as before,
+/* A malformed-input error in bseq_read_fast: err_fatal_quick (a later batch is
+ * read on a pipeline thread while the workers still align the one before),
  * unless the thread holds its diagnostics back; then record it and abandon
  * the read (label `held_fatal`). */
 #define BSEQ_FATAL(...) do {                                           \
-        if (tl_diag == NULL) err_fatal(bseq_fn, __VA_ARGS__);          \
+        if (tl_diag == NULL) err_fatal_quick(bseq_fn, __VA_ARGS__);    \
         diag_hold_fatal(bseq_fn, __VA_ARGS__);                         \
         goto held_fatal;                                               \
     } while (0)
@@ -236,7 +237,7 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
         if (smart && pending && size >= chunk_size
             && !bseq_name_is_stored(seqs[n - 1].name, r1.name, bseq_trim_readno_len(r1.name, r1.name_l))) {
             if (!fr_fastq_unget(p1))
-                err_fatal(bseq_fn, "the parser has no record to give back (record %ld)", (long)n);
+                err_fatal_quick(bseq_fn, "the parser has no record to give back (record %ld)", (long)n);
             break;
         }
         if (p2 && g2 == -2)
@@ -249,7 +250,7 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
          * int and the capacity/chunk-budget math below is all int, so a negative
          * l_seq would corrupt the batch. Validated here -- before fr_rec_to_bseq1
          * carves the sequence into the arena -- with the record index and mate
-         * side, matching the other err_fatal call sites in this file. */
+         * side, matching the other fatal call sites in this file. */
         if (r1.seq_l > (size_t)INT_MAX)
             BSEQ_FATAL("sequence of %zu bases in the 1st input (record %ld) exceeds the supported read length", r1.seq_l, (long)n);
         if (p2 && r2.seq_l > (size_t)INT_MAX)
@@ -295,7 +296,7 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
              * house style of aborting on allocation failure. */
             bseq1_t *tmp = (bseq1_t *)realloc(seqs, m * sizeof(bseq1_t));
             if (tmp == NULL)
-                err_fatal(bseq_fn, "failed to grow read buffer to %ld records", (long)m);
+                err_fatal_quick(bseq_fn, "failed to grow read buffer to %ld records", (long)m);
             seqs = tmp;
         }
         double _tp = sp_enabled() ? sp_wall() : 0.0;

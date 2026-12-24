@@ -48,7 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "utils.h" /* err_fatal — abort loudly on OOM, matching house style */
+#include "utils.h" /* err_fatal_quick: the arenas are filled on mem's pipeline threads */
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,7 +76,7 @@ static inline read_arena_t *read_arena_create(void)
 {
 	read_arena_t *a = (read_arena_t *)malloc(sizeof(read_arena_t));
 	if (a == NULL)
-		err_fatal(__func__, "failed to allocate read arena");
+		err_fatal_quick(__func__, "failed to allocate read arena");
 	a->head = NULL;
 	return a;
 }
@@ -88,10 +88,10 @@ static inline void read_arena_grow(read_arena_t *a, size_t need)
 	if (need > cap) cap = need;
 	read_arena_block_t *b = (read_arena_block_t *)malloc(sizeof(read_arena_block_t));
 	if (b == NULL)
-		err_fatal(__func__, "failed to allocate read arena block header");
+		err_fatal_quick(__func__, "failed to allocate read arena block header");
 	b->data = (char *)malloc(cap);
 	if (b->data == NULL)
-		err_fatal(__func__, "failed to allocate %zu-byte read arena block", cap);
+		err_fatal_quick(__func__, "failed to allocate %zu-byte read arena block", cap);
 	b->cap = cap;
 	b->used = 0;
 	b->next = a->head;
@@ -119,7 +119,7 @@ static inline void *read_arena_alloc(read_arena_t *a, size_t n)
  * explicitly. Produces a byte-identical result to malloc(len+1)+memcpy. */
 static inline char *read_arena_dup(read_arena_t *a, const char *src, size_t len)
 {
-	if (len == SIZE_MAX) err_fatal(__func__, "read field length overflows size_t");
+	if (len == SIZE_MAX) err_fatal_quick(__func__, "read field length overflows size_t");
 	char *dst = (char *)read_arena_alloc(a, len + 1);
 	memcpy(dst, src, len);
 	dst[len] = '\0';
@@ -134,7 +134,7 @@ static inline void read_arena_unalloc_last(read_arena_t *a, const void *p, size_
 {
 	read_arena_block_t *b = a->head;
 	if (b == NULL || n > b->used || (const char *)p != b->data + (b->used - n))
-		err_fatal(__func__, "returned bytes are not the arena's newest allocation");
+		err_fatal_quick(__func__, "returned bytes are not the arena's newest allocation");
 	b->used -= n;
 }
 

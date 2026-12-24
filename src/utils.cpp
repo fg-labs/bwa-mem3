@@ -146,6 +146,14 @@ size_t err_fread_noeof(void *ptr, size_t size, size_t nmemb, FILE *stream)
 	return ret;
 }
 
+/* Set while mem's pipeline runs (err_gzread_quick, utils.h). */
+static int g_gzread_quick;
+
+void err_gzread_quick(int on)
+{
+	__atomic_store_n(&g_gzread_quick, on, __ATOMIC_RELEASE);
+}
+
 int err_gzread(gzFile file, void *ptr, unsigned int len)
 {
 	int ret = gzread(file, ptr, len);
@@ -154,7 +162,11 @@ int err_gzread(gzFile file, void *ptr, unsigned int len)
 	{
 		int errnum = 0;
 		const char *msg = gzerror(file, &errnum);
-		_err_fatal_simple("gzread", Z_ERRNO == errnum ? strerror(errno) : msg);
+		if (Z_ERRNO == errnum) msg = strerror(errno);
+		/* The same "[gzread] message" line either way. */
+		if (__atomic_load_n(&g_gzread_quick, __ATOMIC_ACQUIRE))
+			err_fatal_quick("gzread", "%s", msg);
+		_err_fatal_simple("gzread", msg);
 	}
 
 	return ret;
