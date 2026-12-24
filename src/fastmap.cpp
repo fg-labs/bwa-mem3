@@ -1412,7 +1412,7 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
             ret->read_arena = NULL;
         }
 
-        tprof[READ_IO][0] += __rdtsc() - tim;
+        tprof[TPROF_READ_IO][0] += __rdtsc() - tim;
 
         if (sp_enabled()) {
             ret->prof.read_wall = sp_wall() - sp_r0;
@@ -2213,7 +2213,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
             if (!ret->cohort_complete) {
                 /* Partial cohort: hand the pipeline a non-NULL empty item. NULL
                  * would retire this worker (see ktp_worker's step advance). */
-                tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
+                tprof[TPROF_MEM_PROCESS2][0] += __rdtsc() - tim;
                 if (sp_enabled()) sp_harvest_proc(&ret->prof, sp_p0);
                 return ret;
             }
@@ -2241,7 +2241,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         /* The cohort is complete and every record is built: its unpacked
          * bases are dead (the write step reads only sam/bams). */
         seq_unpack_release(aux);
-        tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
+        tprof[TPROF_MEM_PROCESS2][0] += __rdtsc() - tim;
 
         /* Release step 0's pre-pass now that mem_process_seqs has finished with
          * it (it is read through w.memo until the last kt_for pass returns). The
@@ -2389,7 +2389,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         read_arena_destroy(ret->read_arena);
         free(ret->seqs);
         free(ret);
-        tprof[SAM_IO][0] += __rdtsc() - tim;
+        tprof[TPROF_SAM_IO][0] += __rdtsc() - tim;
 
         /* Once per batch, on the write step (one batch at a time, in order):
          * warn if THP-eligible memory is on 4 KB pages (or THP is off). Samples
@@ -5251,7 +5251,7 @@ int main_mem(int argc, char *argv[])
                     "output is NOT byte-identical to bwa/bwa-mem2 at this -t\n",
                     __func__, (long long)scaled, (long long)cap);
     }
-    tprof[MISC][1] = opt->chunk_size = aux.actual_chunk_size = aux.task_size;
+    opt->chunk_size = aux.actual_chunk_size = aux.task_size;
 
     /* Cohort slicing. The first batch's read overlaps nothing -- the compute
      * pipeline has nothing to chew on until it lands -- and with the cap now
@@ -5455,7 +5455,7 @@ int main_mem(int argc, char *argv[])
     #if SA_COMPRESSION
     fprintf(stderr, "* SA compression enabled with xfactor: %d\n", 1 << (int)aux.fmi->sa_compx);
     #endif
-    tprof[FMI][0] += __rdtsc() - tim;
+    tprof[TPROF_FMI][0] += __rdtsc() - tim;
     const double wall_index1 = realtime();
 
 #if SMEM_LOCKSTEP_N > 1
@@ -5610,7 +5610,7 @@ int main_mem(int argc, char *argv[])
         fprintf(stderr, "* pac-fetch: reference `.0123` not loaded; "
                 "unpacking original bases from .pac on demand\n");
     }
-    tprof[REF_IO][0] += timer - tim;
+    tprof[TPROF_REF_IO][0] += timer - tim;
 
     if (ignore_alt)
         for (i = 0; i < aux.fmi->idx->bns->n_seqs; ++i)
@@ -5979,7 +5979,7 @@ int main_mem(int argc, char *argv[])
     /* Relay process function */
     process(&aux, fp, fp2, pipe_workers);
 
-    tprof[PROCESS][0] += __rdtsc() - tim;
+    tprof[TPROF_PROCESS][0] += __rdtsc() - tim;
     const double wall_process1 = realtime();
 
     if (sp_enabled()) {
@@ -6096,7 +6096,7 @@ int main_mem(int argc, char *argv[])
     }
 
     /* Display runtime profiling stats */
-    tprof[MEM][0] = __rdtsc() - tprof[MEM][0];
+    tprof[TPROF_MEM][0] = __rdtsc() - tprof[TPROF_MEM][0];
     display_stats(nt);
 
 #ifdef BWA_MEM3_DEBUG_RESCUE_STATS

@@ -250,109 +250,23 @@ static_assert(LIM_C >= MAX_THREADS, "LIM_C must stay >= MAX_THREADS: tprof[][tid
 #define SA_COMPX_MASK 0x7    // 0x7 or 0x3 or 0x1
 
 /*** Runtime profiling macros ***/
-#define INDEX 0
-#define MEM 1
-#define MEM2 2
-#define MEM3 4
-#define SAM1 5
-#define SAM2 3
-#define SAM3 7
-#define MPI_TIME 8
-#define MEM_PROCESS10 9
-#define MEM_PROCESS2 10
-#define READ_IO 11
-#define PROCESS 12
-#define REF_IO 13
-#define PREPROCESS 14
-#define CONVERT 15
-#define MPI_TIME_SUM 16
-#define OUTPUT 17
-#define MPI_TIME_MIN 18
-#define POST_SWA 19
-#define MPI_TIME_MAX 20
-#define SAM_IO 21
-#define ALIGN1 22
-
-#define KT_FOR 24
-#define KTF_WORKER 26
-#define WORKER20 28
-#define WORKER21 30
-#define WORKER10 32
-#define WORKER11 34
-#define MEM_ALN 36
-#define MEM_CHAIN 38
-#define MEM_COLLECT 40
-#define BWT_REVERSE 41
-#define BWA_BUILD 42
-#define PACKED 43
-#define SA 44
-#define BWT_REVERSE_A 45
-#define BWT_REVERSE_B 46
-#define MEM_SA 47
-#define MEM_ALN2 48
-#define MEM_ALN2_A 49
-#define MEM_ALN2_B 50
-#define MEM_ALN2_C 51
-#define EXTEND 52
-#define FORWARD 53
-#define MEM_CHAIN1 54
-#define MEM_CHAIN2 55
-#define SMEM1 56
-#define SMEM2 57
-#define SMEM3 58
-#define BWT_FORWARD_A 59
-#define STR 60
-#define MISC 61
-#define MEM_ALN2_UP 62
-#define BWT_FORWARD_B 63
-#define CLEFT 64
-#define CRIGHT 65
-#define MEM_ALN_M1 66
-#define MEM_ALN_M2 67
-#define MEM_SA_BLOCK 68
-#define SEQ_FETCH 69
-#define MEM_ALN2_PRE 70
-#define QLEN 71
-#define TLEN 72
-#define CNT 73
-#define WAVG 74
-#define WCNT 75
-#define WMAX 76
-#define WMIN 77
-#define KSW 78
-#define PE 79
-#define PESW 80
-#define PESORT 81
-#define INTROSORT 82
-#define PE1 83
-#define PE3 84
-#define PE2 85
-#define PE4 86
-#define PE5 87
-#define PE6 88
-#define PE7 89
-#define PE8 90
-/* 91-93 (formerly PE11/PE12/PE13) are unused: the chaining-path seed-buffer
- * re-alloc counters they named were removed along with their only reader. */
-#define PE14 94
-#define PE15 95
-#define PE16 96
-#define PE17 97
-#define PE18 98
-#define PE19 99
-#define PE20 100
-#define PE21 101
-#define PE22 102
-#define PE23 103
-#define MEM_ALN2_DOWN 104
-#define MEM_ALN2_DOWN1 105
-#define SORT 106
-#define FMI 107
-#define MEM_ALN2_D 108
-#define MEM_ALN2_E 109
-#define PE24 110
-#define PE25 111
-#define PE26 112
+/* Row indices into tprof[][], a fixed array of LIM_R rows, so the gaps
+ * (rows no longer used) cost nothing and the values are not renumbered.
+ * The TPROF_ prefix keeps these out of the way of ordinary identifiers. */
+#define TPROF_MEM 1
+#define TPROF_MEM_PROCESS2 10
+#define TPROF_READ_IO 11
+#define TPROF_PROCESS 12
+#define TPROF_REF_IO 13
+#define TPROF_SAM_IO 21
+#define TPROF_WORKER20 28
+#define TPROF_WORKER10 32
+#define TPROF_MEM_CHAIN 38
+#define TPROF_MEM_COLLECT 40
+#define TPROF_MEM_SA 47
+#define TPROF_MEM_ALN2 48
+#define TPROF_MEM_SA_BLOCK 68
+#define TPROF_FMI 107
 
 /* UGP (ungapped-path) profiling: the counters below feed the tprof[] histograms
  * consumed by --profile diagnostics only — never the alignment result. The
