@@ -130,18 +130,21 @@ bwa-mem2 ([#645](https://github.com/fg-labs/bwa-mem3/pull/645)):
 
 #### `-o STR` — output file
 
-Write output to `STR` instead of stdout. Honored for both SAM and `--bam`
+Write output to `STR` instead of stdout. Honored for SAM, `--bam` and `--meth`
 output; the path is opened lazily so BAM mode can hand it to htslib instead of
-truncating it as a SAM-text file. Stdout redirection (`>`) remains an
-alternative.
+truncating it as a SAM-text file. `-o -` writes to stdout in every output
+format, `--compat` included; bwa 0.7.19 and bwa-mem2 instead create a file
+named `-` for SAM output ([#1010](https://github.com/fg-labs/bwa-mem3/pull/1010)).
+To write a file named `-`, give a path to it, such as `-o ./-`. Stdout
+redirection (`>`) remains an alternative.
 
 `mem` exits 1 before loading the index, without writing anything, if `STR`
 is an existing regular file that is also the reference FASTA or a read file
 named on the command line (including a second read file that `-p` ignores),
 directly or through a symlink or hard link: a typo such as `-o $R1` would
 otherwise replace that file with the output. The index components and the
-`-H` file are not checked, nor is `-o -` under `--bam` or `--meth`, where it
-names stdout.
+`-H` file are not checked, nor is `-o -`, which names stdout in every output
+format.
 
 #### `--bam[=N]` — emit BAM
 
@@ -295,6 +298,11 @@ Notes and caveats:
   actually produced the file. `@PG` is unmatchable by construction regardless:
   `CL:` embeds the invocation and its paths, so even two bwa-mem2 runs from
   different directories differ. Exclude `@PG` on both sides when comparing.
+- **`-o -` is stdout under every target.** bwa 0.7.19 and bwa-mem2 write SAM
+  given `-o -` to a file named `-`; bwa-mem3 writes it to stdout, `--compat`
+  included ([#1010](https://github.com/fg-labs/bwa-mem3/pull/1010)). The
+  records are the same, only where they land differs; use `-o ./-` for a file
+  named `-`.
 - **Mutually exclusive with `--fast`.** Passing both is a hard error
   (`--compat and --fast are mutually exclusive`), because `--compat` asks for
   parity with a pinned upstream while `--fast` deliberately *changes alignments*
