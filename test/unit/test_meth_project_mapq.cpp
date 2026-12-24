@@ -31,7 +31,7 @@
 
 // Internal pipeline entry: drive its real growth/slice/fused path without CLI
 // validation or an external index (zero-base reads take the existing no-seed path).
-ktp_data_t *kt_pipeline(void *, int, void *, mem_opt_t *, worker_t &);
+ktp_data_t *kt_pipeline(void *, int, void *, worker_t &);
 
 namespace {
 // The integer value of aux tag `tag`, failing the test (rather than decoding a
@@ -205,24 +205,24 @@ struct WorkerRegsGuard {
     void handed_over() { owned = false; }
 };
 
-// Owns ktp_aux_t::cohort_seqs and the BAM records in it. It reads the pointer
+// Owns mem_stream_t::cohort_seqs and the BAM records in it. It reads the pointer
 // and count at teardown, so it follows reallocations made by the pipeline and
 // releases them even when a failed REQUIRE ends the test early.
 struct CohortGuard {
-    ktp_aux_t &aux;
-    explicit CohortGuard(ktp_aux_t &a) : aux(a) {}
+    mem_stream_t &st;
+    explicit CohortGuard(mem_stream_t &a) : st(a) {}
     CohortGuard(const CohortGuard &) = delete;
     CohortGuard &operator=(const CohortGuard &) = delete;
     ~CohortGuard() {
-        for (int i = 0; aux.cohort_seqs != nullptr && i < aux.cohort_n && i < aux.cohort_cap; ++i) {
-            bseq1_t &s = aux.cohort_seqs[i];
+        for (int i = 0; st.cohort_seqs != nullptr && i < st.cohort_n && i < st.cohort_cap; ++i) {
+            bseq1_t &s = st.cohort_seqs[i];
             for (int j = 0; s.bams != nullptr && j < s.n_bams && j < s.cap_bams; ++j)
                 bam_destroy1((bam1_t *) s.bams[j]);
             free(s.bams);
         }
-        free(aux.cohort_seqs);
-        aux.cohort_seqs = nullptr;
-        aux.cohort_n = aux.cohort_cap = 0;
+        free(st.cohort_seqs);
+        st.cohort_seqs = nullptr;
+        st.cohort_n = st.cohort_cap = 0;
     }
 };
 
@@ -1040,24 +1040,25 @@ TEST_CASE("PE fused cohort growth restores adjacent source slice offsets") {
     mem_meth_project_capture(&source1, &w->alt_src[1]);
     auto *saved1 = w->alt_src[1].a;
     REQUIRE(saved1 != nullptr);
-    ktp_aux_t aux{}; aux.opt = f.opt; aux.pes0 = f.pes;
-    aux.cohort_n = aux.cohort_cap = 2;
-    aux.cohort_seqs = (bseq1_t *)calloc(2, sizeof(bseq1_t)); REQUIRE(aux.cohort_seqs != nullptr);
-    CohortGuard cohort(aux);
+    ktp_aux_t aux{}; aux.base_opt = f.opt; aux.pes0 = f.pes;
+    mem_stream_t st{}; st.opt = *f.opt; aux.streams = &st; aux.n_streams = 1;
+    st.cohort_n = st.cohort_cap = 2;
+    st.cohort_seqs = (bseq1_t *)calloc(2, sizeof(bseq1_t)); REQUIRE(st.cohort_seqs != nullptr);
+    CohortGuard cohort(st);
     for (int slice = 1; slice <= 2; ++slice) {
-        ktp_data_t item{}; item.n_seqs = 2;
+        ktp_data_t item{}; item.n_seqs = 2; item.stream = &st;
         SliceGuard slice_guard{item};
         item.seqs = (bseq1_t *)calloc(2, sizeof(bseq1_t)); REQUIRE(item.seqs != nullptr);
         for (int e = 0; e < 2; ++e) {
             item.seqs[e].name = const_cast<char *>("empty-pair");
             item.seqs[e].seq = item.seqs[e].meth_orig_seq = const_cast<char *>("");
         }
-        REQUIRE(kt_pipeline(&aux, 1, &item, f.opt, *w) == &item);
+        REQUIRE(kt_pipeline(&aux, 1, &item, *w) == &item);
         REQUIRE(w->alt_src != nullptr);
         REQUIRE(w->nreads == 2 + 2 * slice);
-        REQUIRE(aux.cohort_n == 2 + 2 * slice);
-        REQUIRE(aux.cohort_cap >= aux.cohort_n);
-        REQUIRE(aux.cohort_seqs != nullptr);
+        REQUIRE(st.cohort_n == 2 + 2 * slice);
+        REQUIRE(st.cohort_cap >= st.cohort_n);
+        REQUIRE(st.cohort_seqs != nullptr);
         CHECK(item.n_seqs == 0);
         CHECK(item.seqs == nullptr);
         // Stop before reading bytes through a snapshot growth may have dropped.
@@ -1069,10 +1070,10 @@ TEST_CASE("PE fused cohort growth restores adjacent source slice offsets") {
         CHECK(memcmp(saved1, &r1, sizeof(r1)) == 0);
         for (int e = 2 * slice; e < 2 * slice + 2; ++e) {
             CHECK(w->alt_src[e].a == nullptr);
-            REQUIRE(aux.cohort_seqs[e].n_bams == 1);
-            REQUIRE(aux.cohort_seqs[e].cap_bams >= 1);
-            REQUIRE(aux.cohort_seqs[e].bams != nullptr);
-            const auto *b = (bam1_t *)aux.cohort_seqs[e].bams[0];
+            REQUIRE(st.cohort_seqs[e].n_bams == 1);
+            REQUIRE(st.cohort_seqs[e].cap_bams >= 1);
+            REQUIRE(st.cohort_seqs[e].bams != nullptr);
+            const auto *b = (bam1_t *)st.cohort_seqs[e].bams[0];
             REQUIRE(b != nullptr);
             CHECK((b->core.flag & (BAM_FPAIRED | BAM_FUNMAP)) == (BAM_FPAIRED | BAM_FUNMAP));
         }
@@ -2055,25 +2056,30 @@ TEST_CASE("cohort growth preserves live source slots and fused slices restore so
     REQUIRE(w->regs[0].a != nullptr);
     w->regs[0].a[0] = r;
     ktp_aux_t aux{};
-    aux.opt = f.opt;
-    aux.cohort_n = aux.cohort_cap = 1;
-    aux.cohort_seqs = (bseq1_t *) calloc(1, sizeof(bseq1_t));
-    REQUIRE(aux.cohort_seqs != nullptr);
-    CohortGuard cohort(aux);
+    aux.base_opt = f.opt;
+    mem_stream_t st{};
+    st.opt = *f.opt;
+    aux.streams = &st;
+    aux.n_streams = 1;
+    st.cohort_n = st.cohort_cap = 1;
+    st.cohort_seqs = (bseq1_t *) calloc(1, sizeof(bseq1_t));
+    REQUIRE(st.cohort_seqs != nullptr);
+    CohortGuard cohort(st);
     for (int slice = 1; slice <= 2; ++slice) {
         ktp_data_t item{};
         SliceGuard slice_guard{item};
+        item.stream = &st;
         item.n_seqs = 1;
         item.seqs = (bseq1_t *) calloc(1, sizeof(bseq1_t));
         REQUIRE(item.seqs != nullptr);
         item.seqs[0].name = const_cast<char *>("empty-slice");
         item.seqs[0].seq = item.seqs[0].meth_orig_seq = const_cast<char *>("");
-        REQUIRE(kt_pipeline(&aux, 1, &item, f.opt, *w) == &item);
+        REQUIRE(kt_pipeline(&aux, 1, &item, *w) == &item);
         REQUIRE(w->alt_src != nullptr);
         REQUIRE(w->nreads == slice + 1);
-        REQUIRE(aux.cohort_n == slice + 1);
-        REQUIRE(aux.cohort_cap >= aux.cohort_n);
-        REQUIRE(aux.cohort_seqs != nullptr);
+        REQUIRE(st.cohort_n == slice + 1);
+        REQUIRE(st.cohort_cap >= st.cohort_n);
+        REQUIRE(st.cohort_seqs != nullptr);
         CHECK(item.n_seqs == 0);
         CHECK(item.seqs == nullptr);
         // Growth must keep both live slots; stop before reading bytes through a lost pointer.
@@ -2085,12 +2091,74 @@ TEST_CASE("cohort growth preserves live source slots and fused slices restore so
         CHECK(memcmp(w->regs[0].a, &r, sizeof(r)) == 0);
         CHECK(w->alt_src[slice].a == nullptr);
         CHECK(w->alt_src[slice].n == 0);
-        REQUIRE(aux.cohort_seqs[slice].n_bams == 1); // fused SE emission really ran.
-        REQUIRE(aux.cohort_seqs[slice].cap_bams >= 1);
-        REQUIRE(aux.cohort_seqs[slice].bams != nullptr);
-        const auto *b = (bam1_t *) aux.cohort_seqs[slice].bams[0];
+        REQUIRE(st.cohort_seqs[slice].n_bams == 1); // fused SE emission really ran.
+        REQUIRE(st.cohort_seqs[slice].cap_bams >= 1);
+        REQUIRE(st.cohort_seqs[slice].bams != nullptr);
+        const auto *b = (bam1_t *) st.cohort_seqs[slice].bams[0];
         REQUIRE(b != nullptr);
         CHECK((b->core.flag & BAM_FUNMAP) != 0);
+    }
+}
+
+TEST_CASE("the process step keeps an item's cohort, read ids and options on the item's own stream") {
+    // Two inputs: a decoy first stream (paired options, its own counters) and
+    // the stream the items come from (single-end, read ids from 1000). The
+    // process step must take the cohort, the read-id base and the options from
+    // item.stream, never from aux->streams[0].
+    ProjectFixture f;
+    bwa_tests::QuietStderr quiet;
+    OwnedWorker w(f.opt, 1, 1);
+    REQUIRE(w->alt_src != nullptr);
+    w->opt = f.opt;
+    w->meth_orig_bns = &f.ref.bns;
+    w->meth_orig_pac = f.ref.pac.data();
+    std::vector<uint8_t> original(2600, 1);
+    w->meth_orig_ref_string = original.data();
+    ktp_aux_t aux{};
+    aux.base_opt = f.opt;
+    mem_stream_t two[2]{};
+    two[0].opt = *f.opt;
+    two[0].opt.flag |= MEM_F_PE;
+    const int decoy_flag = two[0].opt.flag;
+    two[0].n_processed = 777;
+    two[0].cohort_first_id = 555;
+    two[1].opt = *f.opt;
+    two[1].opt.flag &= ~(MEM_F_PE | MEM_F_SMARTPE);
+    two[1].n_processed = 1000;
+    aux.streams = two;
+    aux.n_streams = 2;
+    aux.cur_read = 1;
+    mem_stream_t &st = two[1];
+    CohortGuard cohort(st);
+    CohortGuard decoy(two[0]);
+    for (int slice = 1; slice <= 2; ++slice) {
+        ktp_data_t item{};
+        SliceGuard slice_guard{item};
+        item.stream = &st;
+        item.n_seqs = 1;
+        item.seqs = (bseq1_t *) calloc(1, sizeof(bseq1_t));
+        REQUIRE(item.seqs != nullptr);
+        item.seqs[0].name = const_cast<char *>("empty-slice");
+        item.seqs[0].seq = item.seqs[0].meth_orig_seq = const_cast<char *>("");
+        REQUIRE(kt_pipeline(&aux, 1, &item, *w) == &item);
+        // The cohort grows on the item's stream, numbered from its read count.
+        REQUIRE(st.cohort_n == slice);
+        REQUIRE(st.cohort_seqs != nullptr);
+        CHECK(st.cohort_first_id == 1000);
+        CHECK(st.n_processed == 1000);   // a partial cohort takes no read ids yet
+        REQUIRE(st.cohort_seqs[slice - 1].n_bams == 1);
+        REQUIRE(st.cohort_seqs[slice - 1].bams != nullptr);
+        const auto *b = (bam1_t *) st.cohort_seqs[slice - 1].bams[0];
+        REQUIRE(b != nullptr);
+        // Emitted with the item's single-end options, not the decoy's paired ones.
+        CHECK((b->core.flag & BAM_FPAIRED) == 0);
+        CHECK((b->core.flag & BAM_FUNMAP) != 0);
+        // The other input is untouched.
+        CHECK(two[0].cohort_n == 0);
+        CHECK(two[0].cohort_seqs == nullptr);
+        CHECK(two[0].n_processed == 777);
+        CHECK(two[0].cohort_first_id == 555);
+        CHECK(two[0].opt.flag == decoy_flag);
     }
 }
 
