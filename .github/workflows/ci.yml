@@ -839,6 +839,16 @@ jobs:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
         run: BWA_MEM3=./bwa-mem3 EXPECTED_FLOOR="$MATRIX_ARCH_FLAG" bash test/regression/version_banner.sh
 
+      # The version string the banner starts with comes from scripts/version.sh.
+      # This checks, with git alone, that the script takes a commit and -dirty
+      # only from the repository rooted at the source tree, never from one that
+      # encloses it (a release tarball unpacked inside another work tree). It
+      # needs no binary and takes a few seconds, so it simply sits next to the
+      # banner check on every row rather than in a job of its own; the rows
+      # share runner images, so most runs repeat the same git.
+      - name: Version script ignores an enclosing repository
+        run: bash test/regression/version_script.sh
+
       - name: Argument range validation (-E / -I reject non-positive, -O negative)
         # -E 0 (cal_max_gap divide-by-zero, arch-divergent UB), -I mean,0
         # (mem_pair divide-by-zero, NaN pairing collapse) and a negative -O

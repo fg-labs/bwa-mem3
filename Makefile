@@ -375,12 +375,12 @@ endif
 
 # Version string for `bwa-mem3 version` and the @PG VN: field. The single
 # source of truth is `version.txt` (rewritten by release-please on each
-# release). The logic of "base version + optional git-describe dev suffix"
+# release). The logic of "base version + optional dev suffix"
 # lives in `scripts/version.sh` rather than an inline `$(shell ...)` so
 # the multi-line case statement can stay readable and is independently
-# testable. Tarball / shallow-clone builds with no .git/ get the bare
-# base version; checkouts past or dirty at the tag get an informational
-# dev suffix appended.
+# testable. Builds whose source root is not the top level of a git
+# repository of its own (a release tarball) get the bare base version;
+# checkouts past or dirty at the tag get an informational dev suffix.
 VERSION_STRING := $(shell scripts/version.sh)
 # One path per line so adding or removing a single -I against this list
 # is a one-line diff that never overlaps with edits to adjacent lines
@@ -1613,6 +1613,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	./klib_alloc_fail_test
 	./mimalloc_free_before_init_test
 	BWA_MEM3=./bwa-mem3 ./test/regression/version_banner.sh
+	./test/regression/version_script.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/meth_index_output.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_budget_preflight.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_overwrite.sh
@@ -2033,7 +2034,7 @@ clean: pgo-clean profile-clean lto-clean
 # documented output. Normalized to a placeholder (kept, because they ARE part
 # of the canonical output documented in docs/src/cli/version.md, which includes
 # this capture as its synopsis):
-#   - the version line (git describe),
+#   - the version line (from scripts/version.sh),
 #   - the `Compiler:` line (`version` reports the toolchain that built the
 #     binary, so it reads `clang X.Y.Z` locally and `gcc X.Y.Z` on a g++ CI
 #     runner),
