@@ -84,10 +84,11 @@ Options:
                   (run-specific); exclude it when comparing.
                   To stay byte-identical, --compat refuses bwa-mem3-only levers that
                   change alignments/MAPQ (--smem-dedup, --adaptive-band, --max-extend-chains,
-                  --min-ext-len, --rescue-kmer, --max-rescue-window, --seed-order,
-                  --tie-break name, --alt-project), --md none
-                  (the targets always write MD), and -u under bwa-mem2 (no XB:Z before
-                  bwa 0.7.18); --fast and --meth are always refused.
+                  --min-ext-len, --extend-tie-frac, --rescue-kmer, --max-rescue-window,
+                  --supp-rep-hard-cap, --seed-order, --chunk-cap, --proper-pair-from-emitted,
+                  --tie-break name, --alt-project), --md none (the targets always write
+                  MD), and -u or a -z other than 0.80 under bwa-mem2 (neither exists
+                  before bwa 0.7.18); --fast and --meth are always refused.
                   Override the forceable ones with --compat-allow-divergent.
                   Keeps every byte-identical optimization, the default contained-seed
                   extension skip included (--keep-contained-ext still opts out of it).

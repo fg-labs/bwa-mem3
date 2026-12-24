@@ -2929,10 +2929,11 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                  (run-specific); exclude it when comparing.\n");
     fprintf(stderr, "                  To stay byte-identical, --compat refuses bwa-mem3-only levers that\n");
     fprintf(stderr, "                  change alignments/MAPQ (--smem-dedup, --adaptive-band, --max-extend-chains,\n");
-    fprintf(stderr, "                  --min-ext-len, --rescue-kmer, --max-rescue-window, --seed-order,\n");
-    fprintf(stderr, "                  --tie-break name, --alt-project), --md none\n");
-    fprintf(stderr, "                  (the targets always write MD), and -u under bwa-mem2 (no XB:Z before\n");
-    fprintf(stderr, "                  bwa 0.7.18); --fast and --meth are always refused.\n");
+    fprintf(stderr, "                  --min-ext-len, --extend-tie-frac, --rescue-kmer, --max-rescue-window,\n");
+    fprintf(stderr, "                  --supp-rep-hard-cap, --seed-order, --chunk-cap, --proper-pair-from-emitted,\n");
+    fprintf(stderr, "                  --tie-break name, --alt-project), --md none (the targets always write\n");
+    fprintf(stderr, "                  MD), and -u or a -z other than 0.80 under bwa-mem2 (neither exists\n");
+    fprintf(stderr, "                  before bwa 0.7.18); --fast and --meth are always refused.\n");
     fprintf(stderr, "                  Override the forceable ones with --compat-allow-divergent.\n");
     fprintf(stderr, "                  Keeps every byte-identical optimization, the default contained-seed\n");
     fprintf(stderr, "                  extension skip included (--keep-contained-ext still opts out of it).\n");
@@ -4683,10 +4684,11 @@ int main_mem(int argc, char *argv[])
      * known-harmless one, rather than silently pass a run that a different -t
      * would break.
      *
-     * -u is the one row that is per-target and output-only: it changes no
-     * alignment, but a target without bwa's -u (bwa-mem2) has no XB:Z to match,
-     * so its stream cannot be byte-identical either. Under --compat=bwa-mem it
-     * is the upstream's own flag and passes.
+     * -u and -z are the rows that are per-target and output-only: they change
+     * no alignment, but a target without bwa 0.7.18's -u and -z (bwa-mem2) can
+     * write neither XB:Z nor an XA list cut at another ratio, so its stream
+     * cannot be byte-identical either. Under --compat=bwa-mem they are the
+     * upstream's own flags and pass.
      *
      * To add a knob: add one row (keep it in sync with the "NOT byte-identical"
      * levers in the help above). */
@@ -4712,6 +4714,9 @@ int main_mem(int argc, char *argv[])
              * only in a target that has bwa's -u (bwa 0.7.18+), so the row is
              * per-target rather than a bwa-mem3-only lever. */
             { (opt->flag & MEM_F_XB) && !opt->compat->has_xb, "-u" },
+            /* -z arrived with -u in bwa 0.7.18; bwa-mem2 fixes the ratio at
+             * mem_opt_init's 0.80, so only another value diverges. */
+            { opt->XA_drop_ratio != 0.80f && !opt->compat->has_xb, "-z" },
         };
         /* Build the flag list with a single checked allocation up front: kstring's
          * auto-grow path assigns realloc() straight back onto its buffer and then
