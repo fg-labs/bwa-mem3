@@ -368,7 +368,10 @@ Notes and caveats:
 
   Any `@HD` in `-H` diverges and warns, wherever it sits: the first one is moved
   to the first line and any later one is dropped. Every other `-H` record (`@RG`,
-  `@CO`, `@PG`, `@SQ`) and all of `-R` compose with `--compat` normally.
+  `@CO`, `@PG`, `@SQ`) and all of `-R` compose with `--compat` normally. An `-H`
+  path that cannot be opened is an error under `--compat` as everywhere else
+  ([#1015](https://github.com/fg-labs/bwa-mem3/pull/1015); see
+  [`-H`](#-h-strfile--extra-header-lines)).
 - **Non-`--meth` only; combining them is a hard error**
   (`--compat is not supported with --meth`). Neither target has a bisulfite
   mode, so byte-identity is undefined under `--meth`, which also emits
@@ -431,7 +434,23 @@ injected; other lines are dropped silently, as from the index's sidecar. Unlike
 the sidecar loader, this reader does not skip a UTF-8 byte-order mark or warn
 about a line that starts with `@` only after leading blanks: such a line is
 dropped like any other. Useful for adding `@CO` comments or custom `@RG` / `@PG`
-entries.
+entries. A path that cannot be opened, an empty one (`-H ''`) or a directory
+included, is an error: `mem` prints
+`[E::main_mem] -H <path>: cannot open: <reason>` and exits 1 before loading the
+index, under `--compat` too, and `--compat-allow-divergent` does
+not relax it. bwa 0.7.19 skips such a path without a message and exits 0,
+leaving its header lines out of the output, and bwa-mem2 v2.2.1 does the same
+(by inspection of its source, not run)
+([#1015](https://github.com/fg-labs/bwa-mem3/pull/1015)).
+
+Two read-side differences from both targets are older. A file that opens but
+then fails to read exits 1 with `error reading -H header stream`
+([#464](https://github.com/fg-labs/bwa-mem3/pull/464)), where bwa and bwa-mem2
+keep the lines read before the error and exit 0. A last line without a
+trailing newline is read like any other, where bwa and bwa-mem2 fail an
+assertion and abort (bwa 0.7.19 exits 134). Both targets' behaviour after a
+read error, and bwa-mem2's assertion, are by inspection of their source, not
+run.
 
 Without `--meth`, as in bwa, `-H` `@SQ` records replace the index's `@SQ` block (and the
 `<prefix>.hdr` / `<baseprefix>.dict` sidecar is then ignored), verbatim and in
