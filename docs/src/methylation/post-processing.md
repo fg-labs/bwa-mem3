@@ -83,13 +83,20 @@ if (100 * longest_M_run < 44 * l_seq):
     mapq   =  min(mapq, 1)
 ```
 
+The fields that repeat a record's MAPQ on other records see the same cap
+(the predicate is `meth_chimera_flagged`): the mate's `MQ:i`, with the
+mate's read length taken from its CIGAR, and the MAPQ of each `SA:Z` entry
+naming a capped record. bwameth.py leaves those uncapped.
+
 The threshold constant is `MIN_LONGEST_M_PCT = 44` (defined at the top
 of `src/meth_bam.cpp`). The longest run is computed by
-`cigar_longest_m_mem` from `src/cigar_util.cpp`, which counts M, `=`,
+`cigar_longest_m_mem` from `src/cigar_util.h`, which counts M, `=`,
 and X operations.
 
 The chimera heuristic is only applied to mapped records (`!(flag & 0x4)
-&& direction != 0`). Unmapped records are not touched.
+&& direction != 0`). Unmapped records are not touched. The `MQ:i` and
+`SA:Z` checks skip any alignment without a CIGAR, which an unmapped one
+never has.
 
 See [Flags](flags.md#--chimera-qc) for usage. This heuristic does not enable
 [unsupported library orientations](overview.md#library-orientation).

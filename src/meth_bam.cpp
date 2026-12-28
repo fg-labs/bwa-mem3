@@ -460,6 +460,27 @@ int meth_bam_writer_close(meth_bam_writer_t *w)
  * alignment run covers < MIN_LONGEST_M_PCT% of the read. */
 static constexpr int MIN_LONGEST_M_PCT = 44;
 
+/* --chimera-qc flags alignment `a` of a read of l_seq bases: the record itself
+ * and the mate's MQ:i and the SA:Z entries, which repeat the MAPQ of another
+ * record and so must see the same cap. The record's own call site also
+ * requires the record to be mapped with a strand (`mapped` below); the MQ:i
+ * and SA:Z sites do not test that, and `n_cigar > 0` stands in for it: an
+ * unmapped mate or hit has no CIGAR, and a mapped one under --meth always
+ * carries a hypothesis (see the comment on `direction`). */
+static inline int meth_chimera_flagged(const mem_opt_t *opt, const mem_aln_t *a, int l_seq)
+{
+    return opt->meth_chimera_qc && a->n_cigar > 0 && l_seq > 0
+        && 100 * cigar_longest_m_mem(a->cigar, a->n_cigar) < MIN_LONGEST_M_PCT * l_seq;
+}
+
+/* The MAPQ that MQ:i or an SA:Z entry repeats for alignment `a` of a read of
+ * l_seq bases: a->mapq under the same --chimera-qc ceiling as the record's own
+ * (capped at 1, never raised). */
+static inline int meth_chimera_mapq(const mem_opt_t *opt, const mem_aln_t *a, int l_seq)
+{
+    return a->mapq > 1 && meth_chimera_flagged(opt, a, l_seq) ? 1 : a->mapq;
+}
+
 /* Contig name for an SA:Z hit, "*" when the rid names no contig. The SA:Z
  * block sizes its buffer in one loop and fills it in another; both must agree
  * on the name — and therefore on its length — or the buffer is under-sized, so
@@ -633,14 +654,11 @@ int meth_mem_aln_to_bam(bam1_t *b,
         if (opt->meth_set_as_failed != 0 && opt->meth_set_as_failed == direction) {
             flag16 |= 0x200;
         }
-        if (opt->meth_chimera_qc && p.n_cigar > 0 && s->l_seq > 0) {
-            int lm = cigar_longest_m_mem(p.cigar, p.n_cigar);
-            if (100 * lm < MIN_LONGEST_M_PCT * s->l_seq) {
-                flag16 |= 0x200;
-                flag16 &= ~0x2;
-                if (mapq > 1) mapq = 1;
-                qc_ceiling = 1;
-            }
+        if (meth_chimera_flagged(opt, &p, s->l_seq)) {
+            flag16 |= 0x200;
+            flag16 &= ~0x2;
+            if (mapq > 1) mapq = 1;
+            qc_ceiling = 1;
         }
     }
 
@@ -730,9 +748,14 @@ int meth_mem_aln_to_bam(bam1_t *b,
     /* MQ:i — guarded on `mp` alone, not on the MC block's `mp->n_cigar > 0`, so
      * a mate with no CIGAR still gets its MAPQ. The compat gate is always open
      * under --meth (fastmap.cpp refuses --compat with --meth) but is read here
-     * anyway so this stays a copy of bam_writer.cpp rather than a divergence. */
+     * anyway so the emission gate stays a copy of bam_writer.cpp rather than a
+     * divergence. The --chimera-qc cap on the value is meth-only. */
     if (mp && opt->compat->emit_mq) {
         int32_t mq = (int32_t)mp->mapq;
+        /* the mate's read length is its CIGAR's query length: a primary's clips
+         * cover the rest of the read */
+        if (opt->meth_chimera_qc)
+            mq = meth_chimera_mapq(opt, mp, cigar_query_len_mem(mp->cigar, mp->n_cigar));
         if (bam_aux_append(b, "MQ", 'i', sizeof(mq), (const uint8_t *)&mq) < 0) return -1;
     }
     if (p.score >= 0) {
@@ -796,7 +819,7 @@ int meth_mem_aln_to_bam(bam1_t *b,
                     kputw(r->cigar[k] >> 4, sa);
                     kputc("MIDSH"[r->cigar[k] & 0xf], sa);
                 }
-                kputc(',', sa); kputw(r->mapq, sa);
+                kputc(',', sa); kputw(meth_chimera_mapq(opt, r, s->l_seq), sa);
                 kputc(',', sa); kputw(r->NM, sa);
                 kputc(';', sa);
             }
