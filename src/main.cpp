@@ -300,7 +300,7 @@ int main(int argc, char* argv[])
             }
         }
 
-        tprof[MEM][0] = __rdtsc();
+        tprof[TPROF_MEM][0] = __rdtsc();
         kstring_t pg = {0,0,0};
         extern char *bwa_pg;
 

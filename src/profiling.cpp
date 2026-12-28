@@ -401,62 +401,62 @@ int display_stats(int nthreads)
     }
 
     fprintf(stderr, "\n\tTime taken for main_mem function: %0.2lf sec\n\n",
-            tprof[MEM][0]*1.0/proc_freq);
+            tprof[TPROF_MEM][0]*1.0/proc_freq);
 
     fprintf(stderr, "\tIO times (sec) :\n");
-    find_opt(tprof[READ_IO], 1, &max, &min, &avg);
+    find_opt(tprof[TPROF_READ_IO], 1, &max, &min, &avg);
     fprintf(stderr, "\tReading IO time (reads) avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 
-    find_opt(tprof[SAM_IO], 1, &max, &min, &avg);
+    find_opt(tprof[TPROF_SAM_IO], 1, &max, &min, &avg);
     fprintf(stderr, "\tWriting IO time (SAM) avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 
-    find_opt(tprof[REF_IO], 1, &max, &min, &avg);
+    find_opt(tprof[TPROF_REF_IO], 1, &max, &min, &avg);
     fprintf(stderr, "\tReading IO time (Reference Genome) avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 
-    find_opt(tprof[FMI], 1, &max, &min, &avg);
+    find_opt(tprof[TPROF_FMI], 1, &max, &min, &avg);
     fprintf(stderr, "\tIndex read time avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 
     fprintf(stderr, "\n\tOverall time (sec) (Excluding Index reading time):\n");
-    // find_opt(tprof[PROCESS], 1, &max, &min, &avg);
+    // find_opt(tprof[TPROF_PROCESS], 1, &max, &min, &avg);
     fprintf(stderr, "\tPROCESS() (Total compute time + (read + SAM) IO time) : %0.2lf\n",
-            tprof[PROCESS][0]*1.0/proc_freq);
+            tprof[TPROF_PROCESS][0]*1.0/proc_freq);
 
-    find_opt(tprof[MEM_PROCESS2], 1, &max, &min, &avg);
+    find_opt(tprof[TPROF_MEM_PROCESS2], 1, &max, &min, &avg);
     fprintf(stderr, "\tMEM_PROCESS_SEQ() (Total compute time (Kernel + SAM)), avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 
     fprintf(stderr, "\n\t SAM Processing time (sec):\n");
-    find_opt(tprof[WORKER20], 1, &max, &min, &avg);
+    find_opt(tprof[TPROF_WORKER20], 1, &max, &min, &avg);
     fprintf(stderr, "\t--WORKER_SAM avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
     
     fprintf(stderr, "\n\tKernels' compute time (sec):\n");
-    find_opt(tprof[WORKER10], 1, &max, &min, &avg);
+    find_opt(tprof[TPROF_WORKER10], 1, &max, &min, &avg);
     fprintf(stderr, "\tTotal kernel (smem+sal+bsw) time avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
     
-    find_opt(tprof[MEM_COLLECT], nthreads, &max, &min, &avg);
+    find_opt(tprof[TPROF_MEM_COLLECT], nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tSMEM compute avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 
-    find_opt(tprof[MEM_CHAIN], nthreads, &max, &min, &avg);
+    find_opt(tprof[TPROF_MEM_CHAIN], nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tMEM_CHAIN avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
     
-    find_opt(tprof[MEM_SA_BLOCK], nthreads, &max, &min, &avg);
+    find_opt(tprof[TPROF_MEM_SA_BLOCK], nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tSAL compute avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
     
-    find_opt(tprof[MEM_SA], nthreads, &max, &min, &avg);
+    find_opt(tprof[TPROF_MEM_SA], nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\t\t\tMEM_SA avg: %0.2lf, (%0.2lf, %0.2lf)\n\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
     
     // printf("\n\t BSW compute time (sec):\n");
-    find_opt(tprof[MEM_ALN2], nthreads, &max, &min, &avg);
+    find_opt(tprof[TPROF_MEM_ALN2], nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tBSW time, avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 
@@ -670,9 +670,6 @@ int display_stats(int nthreads)
         }
     }
     } /* end bwa_verbose >= 4 gate for diagnostic histograms */
-
-    // printf("\tMemory usage (GB):\n");
-    // printf("\tAvg: %0.2lf, Peak: %0.2lf\n", tprof[PE21][0]*1.0/1e9, tprof[PE22][0]*1.0/1e9);
 
     return 1;
 }

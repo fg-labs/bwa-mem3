@@ -24,22 +24,10 @@
 #include <unistd.h>
 #include <vector>
 
-// libsais headers use `SA` as a parameter name in their public API; bwa's
-// macro.h defines SA as a preprocessor constant. Undefine around the include
-// so we get the real declarations. We don't need the SA macro here anyway.
-#ifdef SA
-# pragma push_macro("SA")
-# undef SA
-# define SA_MACRO_PUSHED 1
-#endif
 extern "C" {
 #include "libsais.h"
 #include "libsais64.h"
 }
-#ifdef SA_MACRO_PUSHED
-# pragma pop_macro("SA")
-# undef SA_MACRO_PUSHED
-#endif
 
 namespace {
 

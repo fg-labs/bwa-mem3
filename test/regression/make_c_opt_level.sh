@@ -28,9 +28,9 @@
 #      TU, or a per-tier kernel TU below -O3, does not replace ASAN=1's -O1 or
 #      COVERAGE=1's COVERAGE_OPT (default -O0), and does not lower the bwa-mem3
 #      link line under LTO; the rest of CPPFLAGS (-D_FORTIFY_SOURCE=2) and the
-#      Makefile's own defines (-DV17=1) are still on the line. A command-line
-#      CPPFLAGS (the Makefile's `override` branch) also loses its -O and keeps
-#      -D_FORTIFY_SOURCE=2;
+#      Makefile's own defines (-DENABLE_PREFETCH) are still on the line. A
+#      command-line CPPFLAGS (the Makefile's `override` branch) also loses its
+#      -O and keeps -D_FORTIFY_SOURCE=2;
 #   6. a -DNDEBUG (or -DNDEBUG=<v>) in CPPFLAGS, environment or command line, is
 #      stripped from the reader, C++, kernel and link lines, while the explicit
 #      opt-out (EXTRA_CXXFLAGS=-DNDEBUG / EXTRA_CFLAGS=-DNDEBUG) still reaches
@@ -131,7 +131,7 @@ check() { # <case> <expected last -O> <env assignments...> -- <make args...>
 # flags and the Makefile's own defines stay on the line.
 check_keeps() { # <case>
     local f
-    for f in -D_FORTIFY_SOURCE=2 -DV17=1; do
+    for f in -D_FORTIFY_SOURCE=2 -DENABLE_PREFETCH; do
         if ! grep -qE -- "(^| )$f( |\$)" <<< "$LINE"; then
             echo "FAIL: $1: $f missing from the $KIND line for $SRC"
             echo "  $LINE"
@@ -191,8 +191,8 @@ check "C++ TU, EXTRA_CXXFLAGS=-DNDEBUG with environment CPPFLAGS" -O3 "CPPFLAGS=
 check_has_ndebug "C++ TU, EXTRA_CXXFLAGS=-DNDEBUG with environment CPPFLAGS"
 check "C++ TU, environment CPPFLAGS with -O2, COVERAGE=1" -O0 "CPPFLAGS=$CONDA_CPPFLAGS" -- COVERAGE=1
 # A command-line CPPFLAGS takes the Makefile's `override` branch. It replaces
-# the Makefile's own defines by design (-DV17=1 is not expected here), but its
-# -O must still be dropped and the rest of it kept.
+# the Makefile's own defines by design (-DENABLE_PREFETCH is not expected
+# here), but its -O must still be dropped and the rest of it kept.
 check "C++ TU, command-line CPPFLAGS with -O2" -O3 -- "CPPFLAGS=$CONDA_CPPFLAGS"
 check_no_ndebug "C++ TU, command-line CPPFLAGS with -O2"
 if ! grep -qE -- '(^| )-D_FORTIFY_SOURCE=2( |$)' <<< "$LINE"; then
