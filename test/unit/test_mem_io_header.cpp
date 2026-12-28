@@ -23,7 +23,8 @@
 //     hides the .dict. Dropped comment and blank lines are silent; one warning
 //     per file names a dropped line that starts with "@" after leading spaces,
 //     tabs or byte-order-mark bytes, and a non-blank .hdr with no "@" line that
-//     hides an existing .dict; a read error warns and gives NULL.
+//     hides an existing .dict; a read error warns and gives NULL. An @HD is
+//     kept from a .hdr and dropped from a .dict.
 //   - bwa_print_sam_hdr2: @HD, the @SQ block, the sidecar's other lines, the
 //     -H/-R lines, then @PG; a failed write of the header is fatal and names
 //     the output (out_name, "-" when NULL), as a failed record write does,
@@ -202,6 +203,30 @@ TEST_CASE("mem_io header: the index sidecar is <prefix>.hdr or else <baseprefix>
         CHECK(load_sidecar(d + "ref.fasta.gz") == "@SQ\tSN:d\tLN:9");
         // A basename with no suffix keeps it whole: ref -> ref.dict.
         CHECK(load_sidecar(d + "ref") == "@SQ\tSN:d\tLN:9");
+    }
+    SUBCASE("an @HD is kept from a .hdr and dropped from a .dict, wherever it sits") {
+        const std::string sq = "@SQ\tSN:a\tLN:5\tM5:x\n@SQ\tSN:b\tLN:6";
+        for (const std::string &text :
+             {"@HD\tVN:1.6\n" + sq + "\n", sq + "\n@HD\tVN:1.6\tSO:unsorted\n",
+              std::string("@SQ\tSN:a\tLN:5\tM5:x\n@HD\tVN:1.6\r\n@SQ\tSN:b\tLN:6")}) {
+            CAPTURE(text);
+            dir.write("ref.dict", text);
+            CHECK(load_sidecar(d + "ref.fa", &err) == sq);
+            CHECK(err == "");
+        }
+        // The control: the same @HD in a .hdr is the caller's to place.
+        dir.write("ref.fa.hdr", "@HD\tVN:1.6\n" + sq + "\n");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "@HD\tVN:1.6\n" + sq);
+        CHECK(err == "");
+    }
+    SUBCASE("only the @HD record type goes from a .dict") {
+        dir.write("ref.dict", "@HD\tVN:1.6\n@HDX\tVN:1.6\n@CO\t@HD\tVN:1.6\n");
+        CHECK(load_sidecar(d + "ref.fa") == "@HDX\tVN:1.6\n@CO\t@HD\tVN:1.6");
+    }
+    SUBCASE("a .dict with nothing but an @HD is none") {
+        dir.write("ref.dict", "@HD\tVN:1.6\n");
+        CHECK(load_sidecar(d + "ref.fa", &err) == "<null>");
+        CHECK(err == "");
     }
     SUBCASE("only the last dotted suffix goes") {
         dir.write("GRCh38.dict", "@CO\tG");

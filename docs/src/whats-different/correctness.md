@@ -1241,6 +1241,30 @@ Pinned by the `sidecar comment` and `sidecar BOM` cases of
 sidecar is <prefix>.hdr or else <baseprefix>.dict` case in `test/unit/test_mem_io_header.cpp`, and
 the comment-line case of `test/meth_sidecar_enrich_test.sh`.
 
+## The `@HD` of a `.dict` sidecar replaced `SO:unsorted GO:query`
+
+The header records of the index's `<prefix>.hdr` or `<baseprefix>.dict` sidecar go into `mem`'s
+output, and `@HD` was taken from either one ahead of the default. A `.dict` is a sequence
+dictionary: it describes the reference and holds no reads, so its `@HD` says nothing about the order
+of the output. Picard's `CreateSequenceDictionary` writes a bare `@HD VN:1.6`, so a reference with a
+Picard `.dict` beside it lost `SO:unsorted GO:query`, although the output is always grouped by
+query. Tools that read `GO` then treat the output as ungrouped: fgbio, for one, sorts such input
+again or refuses it, depending on the tool.
+
+The rule came with the port of [lh3/bwa#348](https://github.com/lh3/bwa/pull/348), whose manual page
+says that an `@HD` in the file should include `SO:unsorted GO:query`. That holds for a `.hdr`
+prepared for the aligner, but not for a `.dict` that another tool wrote.
+
+The sidecar loader (`bwa_load_hdr_from_index`) now drops `@HD` from a `.dict` and keeps its other
+records, so `M5`, `UR` and the other `@SQ` tags are written as before. The `@HD` of a `.hdr` or of
+`-H` is still used. Under `--meth`, a sidecar's `@HD` was already ignored. Only the `@HD` line of a
+run with a `.dict` and no `.hdr` changes: alignment records are not touched, and `--compat` ignores
+the sidecar.
+
+Pinned by the `.dict` `@HD` subcases of the `mem_io header: the index sidecar is <prefix>.hdr or else
+<baseprefix>.dict` case in `test/unit/test_mem_io_header.cpp`, and the `dict @HD` case of
+`test/regression/sam_bam_header_parity.sh`.
+
 ## `-p` split a pair at a batch boundary after an unpaired read (PR #971)
 
 With `-p` (smart pairing), bwa, bwa-mem2 and bwa-mem3 cut a batch at the first even record count
