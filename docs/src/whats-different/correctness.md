@@ -1241,7 +1241,7 @@ Pinned by the `sidecar comment` and `sidecar BOM` cases of
 sidecar is <prefix>.hdr or else <baseprefix>.dict` case in `test/unit/test_mem_io_header.cpp`, and
 the comment-line case of `test/meth_sidecar_enrich_test.sh`.
 
-## The `@HD` of a `.dict` sidecar replaced `SO:unsorted GO:query`
+## The `@HD` of a `.dict` sidecar replaced `SO:unsorted GO:query` (PR #1043)
 
 The header records of the index's `<prefix>.hdr` or `<baseprefix>.dict` sidecar go into `mem`'s
 output, and `@HD` was taken from either one ahead of the default. A `.dict` is a sequence
@@ -1650,6 +1650,7 @@ shipped, because parity with that release is its contract (see
 | `--chimera-qc` capped a record's `MAPQ` but not its mate's `MQ:i` or its `SA:Z` entry | [#993](https://github.com/fg-labs/bwa-mem3/pull/993) | — | fork-only (`--meth --chimera-qc` only; `MQ:i` and the `SA:Z` entry `MAPQ` now repeat the capped `MAPQ` of the record they name; without `--chimera-qc` byte-identical by construction) |
 | Last `.alt` name with no final newline | [#1009](https://github.com/fg-labs/bwa-mem3/pull/1009) | — | fork-only, also under `--compat` (a `.alt` of bare names with no final newline only: its last name is now flagged ALT; a whole SAM `.alt` is read as before, one cut off inside a later QNAME flags nothing for that line and warns, and one cut off inside its first QNAME is read as bare names) |
 | Whitespace inside FASTA sequence lines dropped at index time | [#1005](https://github.com/fg-labs/bwa-mem3/pull/1005) | — | fork-only (index construction; a FASTA with a space, tab or `\r` inside its sequence (a blank CRLF line leaves one) now gives an index that loads, with lengths that count bases only, where upstream's index failed every `mem`; FASTA without such bytes indexes byte-identically, except that a NUL byte that starts a sequence is now a hole of its own) |
+| The `@HD` of a `.dict` sidecar replaced `SO:unsorted GO:query` | [#1043](https://github.com/fg-labs/bwa-mem3/pull/1043) | — | fork-only, not under `--compat` (which ignores the sidecar); only the `@HD` line changes, and only with a `.dict` that has an `@HD`, no `.hdr` and no `-H` `@HD`; `--meth` and every other run byte-identical |
 
 ---
 
