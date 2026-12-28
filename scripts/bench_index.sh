@@ -22,7 +22,7 @@
 #   BWA_INDEX_THREADS    - passed to `bwa-mem3 index -t`. Unset = auto-detect.
 #   BWA_INDEX_MAX_MEMORY - passed to `bwa-mem3 index --max-memory`. Unset =
 #       auto-detect (RAM less a min(max(2G, 5%), 50%) reserve), which accepts hg38
-#       (~58 GiB peak) on any host with >= ~76 GiB of RAM. Set an explicit
+#       (~18 GiB peak) on any host with >= ~26 GiB of RAM. Set an explicit
 #       budget to make wall-time / peak-RSS comparable across hosts
 #       (e.g. BWA_INDEX_MAX_MEMORY=128G on a 256 GiB host).
 set -euo pipefail

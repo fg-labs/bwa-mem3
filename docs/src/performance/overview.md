@@ -98,7 +98,14 @@ reads map.
 [libsais](https://github.com/IlyaGrebnov/libsais) library
 ([#57](https://github.com/fg-labs/bwa-mem3/pull/57)) instead of the older
 sais-lite, cutting both wall time and peak memory while producing a
-byte-identical index (existing indexes need no rebuild). Construction also skips
+byte-identical index (existing indexes need no rebuild). A reference over ~1.07
+Gbp has its suffixes sorted in batches instead
+([#1034](https://github.com/fg-labs/bwa-mem3/pull/1034)): for GRCh38 at `-t 16` on
+an Apple M3 Ultra (arm64, NEON), in 38 s rather than 106 s and with a peak of 16.7 GiB
+rather than 54.0 GiB, and on an Intel Xeon Platinum 8488C (x86-64, AVX2 build floor),
+in 63 s rather than 169 s and with a peak of 16.6 GiB rather than 55.5 GiB
+([details](../whats-different/performance.md#batched-suffix-sort-for-large-references-pr-1034)).
+Construction also skips
 the wasted zero-initialization of unpack and suffix-array buffers
 ([#80](https://github.com/fg-labs/bwa-mem3/pull/80)), which on a doubled-human
 input avoided tens of GiB of write-then-overwrite zero-fill, and right-sizes the

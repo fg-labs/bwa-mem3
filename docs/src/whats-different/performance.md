@@ -245,7 +245,54 @@ rebuilt with `bwa-mem3 index` (see
 
 For a human reference (GRCh38 + decoys), libsais reduces indexing wall time
 and peak memory vs sais-lite. Exact numbers depend on thread count and
-available RAM; see the PR body for measurements on Graviton3.
+available RAM; see the PR body for measurements on Graviton3. References over
+~1.07 Gbp no longer go through libsais: see the next section.
+
+## Batched suffix sort for large references (PR #1034)
+
+Above ~1.07 Gbp a suffix array needs 64-bit entries, one for each base of both
+strands. `bwa-mem3 index` now sorts the suffixes of such a reference in eight
+batches (`src/blockbwt.c`) and keeps only the BWT and the samples that go into the
+index ([#1034](https://github.com/fg-labs/bwa-mem3/pull/1034)). The index files are
+byte-identical to those built from a suffix array: compared on GRCh38, plain and with
+`--meth`, on an Apple M3 Ultra (arm64, NEON) and an Intel Xeon Platinum 8488C (x86-64,
+AVX2 build floor, AVX-512BW kernels), and by CI on small references. Other hosts have
+not been compared at that size. For `--meth`, whose seed index has twice the text, the
+seed is built this way from ~0.54 Gbp.
+
+Measured on GRCh38 on the M3 Ultra (arm64, NEON), the `--meth` figures from one run.
+"Before" for `--emit-unpacked-ref` is the same build forced onto a suffix array:
+
+| Build | Threads | Wall time, before | after | Peak memory, before | after |
+|---|---|---|---|---|---|
+| `index` | 16 | 106 s | 38 s | 54.0 GiB | 16.7 GiB |
+| `index` | 8 | 113 s | 58 s | | |
+| `index --emit-unpacked-ref` | 16 | 96 s | 44 s | 54.1 GiB | 16.8 GiB |
+| `index --meth` | 16 | 314 s | 154 s | 108.0 GiB | 35.3 GiB |
+
+Peak memory is the peak footprint that macOS reports; the maximum resident set size
+may be higher, as it includes pages freed since. These figures are for the default
+`-u 3`: a denser sample of the suffix array is held in memory during the build, so
+the saving shrinks, and at `-u 0` there is none (chr1-6 at `-t 8` on arm64: a peak of
+22.5 GiB, against 20.7 GiB through a suffix array).
+
+On the Xeon (Sapphire Rapids, x86-64, 16 vCPUs, clang 19.1.7; the sort is compiled for
+AVX2), where memory is the maximum resident set size:
+
+| Build | Threads | Wall time, before | after | Peak memory, before | after |
+|---|---|---|---|---|---|
+| `index` | 16 | 169 s | 63 s | 55.5 GiB | 16.6 GiB |
+| `index` | 8 | 172 s | 82 s | 55.5 GiB | 16.5 GiB |
+| `index --emit-unpacked-ref` | 16 | | 65 s | | 16.6 GiB |
+| `index --meth` | 16 | | 234 s | | 34.2 GiB |
+
+The sort compares suffixes, so unlike libsais it does more work on a repetitive
+reference. On the same M3 Ultra at `-t 16`, a highly repetitive synthetic one of
+1.2 Gbp took 59 s rather than 37 s, and about 3.6 times the CPU time, with a peak of
+6.7 GiB rather than 21.8 GiB. On the Xeon it took 112 s rather than 56 s, and about
+2.5 times the CPU time. A reference with long near-identical copies, such as two
+haplotypes in one FASTA, may take about twice the CPU time: that is extrapolated from
+a small synthetic run, and has not been measured on a genome.
 
 ## Consolidated mapping speedups (PR #58)
 

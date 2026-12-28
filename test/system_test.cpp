@@ -1,3 +1,4 @@
+#include "libsais_build.h"
 #include "system.h"
 
 #include <cstdint>
@@ -79,10 +80,10 @@ int main() {
     CHECK(mem <= (int64_t)1 << 50);
 
     // Batch memory budget policy. The regression this guards: an hg38 build
-    // needs ~72 GiB, and the previous `min(50% of RAM, 32 GiB)` default
+    // then needed ~72 GiB, and the previous `min(50% of RAM, 32 GiB)` default
     // refused it on every host — including a 256 GiB server.
     const int64_t kGiB      = 1LL << 30;
-    const int64_t kHg38Need = 77216326020LL;   // (2 * 3217346917 + 1) * 12 B
+    const int64_t kHg38Need = libsais_estimate_peak_bytes(2 * 3217346917LL, LibsaisBuildOpts());
     using bwa::resolve_batch_memory_budget;
     using bwa::required_total_for_batch_budget;
 
@@ -104,11 +105,11 @@ int main() {
         CHECK(resolve_batch_memory_budget(t) <= resolve_batch_memory_budget(t * 3 / 2 + 1));
 
     // hg38 must build on hosts that can plainly hold it, and must not be
-    // promised on hosts that cannot.
-    CHECK(resolve_batch_memory_budget(96 * kGiB) >= kHg38Need);
-    CHECK(resolve_batch_memory_budget(128 * kGiB) >= kHg38Need);
+    // promised on hosts that cannot. The docs name a 26 GiB host.
+    CHECK(resolve_batch_memory_budget(25 * kGiB) < kHg38Need);
+    CHECK(resolve_batch_memory_budget(26 * kGiB) >= kHg38Need);
+    CHECK(resolve_batch_memory_budget(64 * kGiB) >= kHg38Need);
     CHECK(resolve_batch_memory_budget(256 * kGiB) >= kHg38Need);
-    CHECK(resolve_batch_memory_budget(64 * kGiB) < kHg38Need);
 
     // The inverse is what the error message quotes, so it must be both
     // sufficient AND minimal: quoting a host size larger than necessary sends
@@ -147,7 +148,7 @@ int main() {
     // the reserve is always positive at that scale.
     CHECK(required_total_for_batch_budget(INT64_MAX) == -1);
 
-    CHECK(required_total_for_batch_budget(kHg38Need) < 80 * kGiB);
+    CHECK(required_total_for_batch_budget(kHg38Need) <= 26 * kGiB);
 
     // fmt_bytes: a --max-memory of 15M must not read as "0.0 GiB" (it did).
     CHECK(bwa::fmt_bytes(15 * 1024 * 1024) == "15.0 MiB");

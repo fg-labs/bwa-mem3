@@ -3,6 +3,7 @@
 *.d
 *.dSYM
 .build-flags
+.build-objs
 .test-build-flags
 /ext/.htslib-source
 /ext/.htslib-source.tmp
