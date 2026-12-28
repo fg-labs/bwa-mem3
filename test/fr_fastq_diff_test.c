@@ -6,8 +6,19 @@
  * last byte of the input, which starts no record, while with any byte after
  * it, even '\n', a record with an empty name is read), we parse the same bytes
  * through kseq and through fr_fastq and assert that every record's
- * name/comment/seq/qual (length AND bytes) matches, and that both stop after
- * the same number of records (so the -2 malformed cut lines up too).
+ * name/comment/seq/qual (length AND bytes) matches, that both stop after the
+ * same number of records, and that both stop the same way (end of input, or
+ * malformed: kseq_read < -1, fr_fastq_next -2).
+ *
+ * One deliberate difference, which --legacy-reader shares: once kseq has
+ * returned a record with a '+' line, an '@' record that reaches end of input
+ * before its own '+' line was cut off inside its header or sequence. Where
+ * kseq returns such a record with no quality, or stops at a lone '@' as the
+ * input's last byte, fr_fastq must return every record before it and then -2.
+ * The oracle reads through kseq_read_reads (src/kseq_reads.h), the same code
+ * --legacy-reader runs, which applies that rule on top of kseq_read; so the
+ * corpus, the truncation sweep and the fuzz compare fr_fastq with the legacy
+ * reader's parse, byte for byte and stop for stop.
  *
  * fr_fastq is parsed twice: straight through, and giving every record back
  * once (fr_fastq_unget) and reading it again, which must change nothing. Run
@@ -20,6 +31,7 @@
 #include "fast_reader.h"
 #include "fr_fastq.h"
 #include "kseq.h"
+#include "kseq_reads.h"
 #include "framework/temp_path.h"
 
 #include <assert.h>
@@ -32,6 +44,7 @@
 #include <unistd.h>
 
 KSEQ_INIT(fast_reader_t *, fast_reader_read)
+KSEQ_READS_INIT(static)
 
 /* fast_reader.c is instrumented with stage_prof hooks; stub them out so this
  * standalone parser test links without the bwa-mem3 object graph. sp_enabled()
@@ -49,6 +62,9 @@ static int g_fail = 0;
  * across records, so each record's bytes must be snapshotted immediately). */
 typedef struct { char *s; size_t l; int present; } field_t;
 typedef struct { field_t name, comment, seq, qual; } rec_t;
+
+/* How a parse ended: at end of input, or on a malformed record. */
+enum { END_EOF = 0, END_MALFORMED = 1 };
 
 static field_t dup_field(const char *s, size_t l, int present)
 {
@@ -81,8 +97,9 @@ static rec_t *grow_recs(rec_t *recs, int *cap)
     return tmp;
 }
 
-/* Parse via kseq. Mirrors bseq_read_fast's `kseq_read(...) >= 0` stop. */
-static rec_t *parse_kseq(const char *path, int *n_out)
+/* Parse via kseq_read_reads (kseq plus the cut-record rule, as --legacy-reader
+ * reads). *end_out is how it ended, which is how fr_fastq must end. */
+static rec_t *parse_kseq(const char *path, int *n_out, int *end_out)
 {
     int fd = open(path, O_RDONLY);
     assert(fd >= 0);
@@ -94,7 +111,8 @@ static rec_t *parse_kseq(const char *path, int *n_out)
     int cap = 16, n = 0;
     rec_t *recs = (rec_t *)malloc((size_t)cap * sizeof(*recs));
     assert(recs != NULL);
-    while (kseq_read(ks) >= 0) {
+    int64_t r;
+    while ((r = kseq_read_reads(ks)) >= 0) {
         if (n == cap) recs = grow_recs(recs, &cap);
         recs[n].name    = dup_field(ks->name.s, ks->name.l, 1);
         recs[n].comment = dup_field(ks->comment.s ? ks->comment.s : "", ks->comment.l, ks->comment.l > 0);
@@ -105,13 +123,14 @@ static rec_t *parse_kseq(const char *path, int *n_out)
     kseq_destroy(ks);
     fast_reader_close(fr);
     *n_out = n;
+    *end_out = r < -1 ? END_MALFORMED : END_EOF;
     return recs;
 }
 
 /* Parse via fr_fastq. Mirrors the same stop (next() != 1). With `unget`, every
  * record is given back once and read again before it is kept: fr_fastq_unget
  * must accept it once only, and the record read again is the one compared. */
-static rec_t *parse_fr(const char *path, int *n_out, int unget)
+static rec_t *parse_fr(const char *path, int *n_out, int *end_out, int unget)
 {
     int fd = open(path, O_RDONLY);
     assert(fd >= 0);
@@ -125,7 +144,8 @@ static rec_t *parse_fr(const char *path, int *n_out, int unget)
     assert(recs != NULL);
     fr_fastq_rec_t rec;
     if (unget && fr_fastq_unget(p) != 0) { fprintf(stderr, "    unget before any record was accepted\n"); g_fail = 1; }
-    while (fr_fastq_next(p, &rec) == 1) {
+    int r;
+    while ((r = fr_fastq_next(p, &rec)) == 1) {
         if (unget) {
             int gave = fr_fastq_unget(p), again = fr_fastq_unget(p);
             if (gave != 1 || again != 0 || fr_fastq_next(p, &rec) != 1) {
@@ -147,6 +167,7 @@ static rec_t *parse_fr(const char *path, int *n_out, int unget)
     fr_fastq_destroy(p);
     fast_reader_close(fr);
     *n_out = n;
+    *end_out = r < 0 ? END_MALFORMED : END_EOF;
     return recs;
 }
 
@@ -173,15 +194,17 @@ static void run_case(const char *name, const char *payload, size_t len)
     { size_t off = 0; while (off < len) { ssize_t w = write(fd, payload + off, len - off); assert(w > 0); off += (size_t)w; } }
     close(fd);
 
-    int nk = 0;
-    rec_t *k = parse_kseq(path, &nk);
+    int nk = 0, ek = END_EOF;
+    rec_t *k = parse_kseq(path, &nk, &ek);
+    static const char *const END_NAME[] = { "end of input", "malformed" };
     int ok = 1;
     /* Pass 0 reads straight through; pass 1 gives every record back once. */
     for (int unget = 0; unget <= 1; unget++) {
-        int nf = 0;
-        rec_t *f = parse_fr(path, &nf, unget);
+        int nf = 0, ef = END_EOF;
+        rec_t *f = parse_fr(path, &nf, &ef, unget);
         const char *how = unget ? " (unget)" : "";
         if (nk != nf) { ok = 0; fprintf(stderr, "    record count%s: kseq=%d fr=%d\n", how, nk, nf); }
+        if (ek != ef) { ok = 0; fprintf(stderr, "    stop%s: kseq=%s fr=%s\n", how, END_NAME[ek], END_NAME[ef]); }
         int n = nk < nf ? nk : nf;
         for (int i = 0; i < n; i++) {
             int rec_ok = field_eq(&k[i].name, &f[i].name) && field_eq(&k[i].comment, &f[i].comment)
@@ -198,7 +221,7 @@ static void run_case(const char *name, const char *payload, size_t len)
         for (int i = 0; i < nf; i++) free_rec(&f[i]);
         free(f);
     }
-    fprintf(stderr, "%s: %s (%d records)\n", ok ? "ok  " : "FAIL", name, nk);
+    fprintf(stderr, "%s: %s (%d records, %s)\n", ok ? "ok  " : "FAIL", name, nk, END_NAME[ek]);
     if (!ok) g_fail = 1;
 
     for (int i = 0; i < nk; i++) free_rec(&k[i]);
@@ -237,7 +260,9 @@ static const case_t CASES[] = {
     LIT("single record, no comment, exact", "@only\nA\n+\nI\n"),
     /* A record-start byte as the very last byte of the input: kseq's name read
      * finds nothing and stops cleanly. With any byte after it (even only a
-     * newline) kseq emits a record, empty name included. */
+     * newline) kseq emits a record, empty name included. After a FASTQ record,
+     * an '@' there (alone, or with a newline) is a record cut before its '+'
+     * line: malformed. */
     LIT("lone @ only",                     "@"),
     LIT("lone > only",                     ">"),
     LIT("lone @ newline only",             "@\n"),
@@ -254,6 +279,30 @@ static const case_t CASES[] = {
     LIT("FASTQ then @ space at EOF",       "@a\nAC\n+\nII\n@ "),
     LIT("FASTA then > CR at EOF",          ">a\nAC\n>\r"),
     LIT("junk then lone @ at EOF",         "junk\n@"),
+    LIT("FASTQ then junk then lone @",     "@a\nAC\n+\nII\njunk\n@"),
+    /* An '@' record that reaches end of input before its '+' line, after a
+     * record with one: cut inside its header or sequence, malformed. */
+    LIT("cut: in sequence, no newline",    "@a\nAC\n+\nII\n@b\nAC"),
+    LIT("cut: end of sequence line",       "@a\nAC\n+\nII\n@b\nAC\n"),
+    LIT("cut: after header line",          "@a\nAC\n+\nII\n@b x\n"),
+    LIT("cut: inside header",              "@a\nAC\n+\nII\n@b"),
+    LIT("cut: inside comment",             "@a\nAC\n+\nII\n@b x"),
+    LIT("cut: multi-line sequence",        "@a\nAC\n+\nII\n@b\nAC\nGT"),
+    LIT("cut: CRLF",                       "@a\r\nAC\r\n+\r\nII\r\n@b\r\nAC\r\n"),
+    LIT("cut: after blank lines",          "@a\nAC\n+\nII\n\n\n@b\nAC"),
+    LIT("cut: after an empty FASTQ record", "@a\n\n+\n\n@b\nAC"),
+    LIT("cut: after FASTA then FASTQ",     ">f\nAC\n@a\nAC\n+\nII\n@b\nAC"),
+    LIT("cut: after FASTQ then FASTA",     "@a\nAC\n+\nII\n>f\nAC\n@b\nAC"),
+    LIT("cut: lone @ after FASTQ then FASTA", "@a\nAC\n+\nII\n>f\nAC\n@"),
+    /* Not cuts: read as kseq reads them. */
+    LIT("FASTQ then > record at EOF",      "@a\nAC\n+\nII\n>b\nAC"),
+    LIT("FASTQ, @ record with no + mid-file", "@a\nAC\n+\nII\n@b\nAC\n@c\nGT\n+\nJJ\n"),
+    LIT("single FASTQ record cut (no + yet)", "@a\nACGT"),
+    LIT("@-headed FASTA",                  "@s1\nACGT\n@s2\nGGTT\n"),
+    LIT("@-headed FASTA, no final newline", "@s1\nACGT\n@s2\nGG"),
+    LIT("@-headed FASTA, multi-line",      "@s1 d\nAC\nGT\n@s2\nTT\nAA"),
+    LIT("@-headed FASTA, then lone @",     "@s1\nACGT\n@"),
+    LIT("FASTA then @-headed record at EOF", ">s1\nACGT\n@s2\nGG"),
 };
 
 /* Deterministic LCG so the fuzz corpus is reproducible across runs. */
@@ -351,6 +400,27 @@ int main(void)
             run_case("name-split sweep", sw, sn);
         }
         free(sw);
+    }
+
+    /* Truncation sweep: a payload mixing FASTQ, FASTA and '@'-headed records
+     * with no '+' line, cut at every byte, so the input ends at every point
+     * of every kind of record, at the default buffer and two tiny ones. */
+    {
+        static const char TRUNC[] =
+            "@r1 c1\nACGT\n+\nIIII\n>f1 d\nAC\nGT\n@r2\r\nAC\r\n+\r\nII\r\n"
+            "@n1\nGGA\n@r3\nACG\nT\n+\nII\nII\n\n@r4\nA\n+\nI\n";
+        const long tbufs[] = { 0, 1, 3 };
+        for (size_t bi = 0; bi < sizeof(tbufs) / sizeof(tbufs[0]); bi++) {
+            char val[32];
+            if (tbufs[bi] == 0) unsetenv("FR_FASTQ_TEST_BUFSZ");
+            else { snprintf(val, sizeof val, "%ld", tbufs[bi]); setenv("FR_FASTQ_TEST_BUFSZ", val, 1); }
+            fprintf(stderr, "--- truncation sweep @ buffer %s ---\n", tbufs[bi] ? val : "default");
+            for (size_t len = 0; len < sizeof(TRUNC); len++) {
+                char label[64];
+                snprintf(label, sizeof label, "truncation sweep, %zu bytes", len);
+                run_case(label, TRUNC, len);
+            }
+        }
     }
 
     /* Deterministic fuzz: many randomly-sized records, diffed at the default
