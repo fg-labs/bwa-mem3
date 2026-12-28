@@ -134,6 +134,12 @@ static void ctl_header_store(void *m, ctl_header h)
 #define BWA_SHM_SHMGET shmget
 #endif
 
+/* Attach a 1 GB stage's System V segment for writing; a test may substitute
+ * one that fails. */
+#ifndef BWA_SHM_SHMAT
+#define BWA_SHM_SHMAT(id) shmat((id), NULL, 0)
+#endif
+
 /* Fault in a 1 GB stage's pages for writing; a test may substitute one that a
  * hugetlb cgroup limit refuses. */
 #if defined(__linux__) && !defined(BWA_SHM_POPULATE)
@@ -3094,6 +3100,12 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     h.n_entries  = (uint16_t)(h.n_entries + 1);
     h.next_write = (uint16_t)(h.next_write + entry_bytes);
     ctl_header_store(g.ctl, h);   /* after the entry bytes */
+    /* Pages the index takes with its seed jump table, once the shmget fallback
+     * below leaves the table out (0 if it does not), and the clause an error
+     * adds once either fallback (shmget or fault-time) does: with no warning
+     * yet, it says why the page count is the smaller one. */
+    unsigned long long dropped_from = 0;
+    char without[96] = "";
     if (huge) {
         /* Created only now, with the stub registered and naming it, so a stage
          * killed at any point leaves nothing that `shm -d` or a restage cannot
@@ -3108,15 +3120,11 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
          * perhaps enough without it: stage it without (one page fewer on hg38). */
         if (g.shmid < 0 && errno == ENOMEM && layout.seed_jump_sec >= 0 &&
             huge_bytes_for(no_jump_size) < huge_bytes) {
-            const unsigned long long with = huge_bytes / BWA_SHM_HUGE_PAGE;
+            dropped_from = huge_bytes / BWA_SHM_HUGE_PAGE;
+            std::snprintf(without, sizeof without, " without its seed jump table "
+                          "(%llu pages with it)", dropped_from);
             layout_drop_seed_jump(&layout);
             huge_bytes = huge_bytes_for(layout.total_size);
-            std::fprintf(stderr, "[W::%s] the 1 GB pool cannot give the %llu pages '%s' takes "
-                         "with its seed jump table; staging it without the table on %llu "
-                         "pages, so each attached run builds its own. Add a page to the pool "
-                         "and restage to include it: bwa-mem3 shm -d (it drops every staged index), "
-                         "then this same bwa-mem3 shm --huge-pages command (its layout, -u and --meth options too)\n", __func__, with, name,
-                         (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE));
             first->total_size  = layout.total_size;
             first->reserved[2] = huge_bytes;
             const int64_t l_mem_now = (int64_t)layout.total_size;   /* the entry's size too */
@@ -3127,15 +3135,15 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
         /* Recorded at once: until it is, only the kernel's record of the
          * creating PID ties the segment to this stub (huge_segment). */
         if (g.shmid >= 0) first->reserved[3] = (uint64_t)g.shmid + 1;
-        void *m = g.shmid < 0 ? (void *)-1 : shmat(g.shmid, NULL, 0);
+        void *m = g.shmid < 0 ? (void *)-1 : BWA_SHM_SHMAT(g.shmid);
         if (m == (void *)-1) {
             const int err = errno;
             const bool made = g.shmid >= 0;
             std::fprintf(stderr, "[E::%s] cannot %s a System V segment of %llu x 1 GB pages "
-                         "for '%s': %s (%s). Nothing was staged; rerun without --huge-pages "
+                         "for '%s'%s: %s (%s). Nothing was staged; rerun without --huge-pages "
                          "to stage in /dev/shm\n", __func__,
                          made ? "attach" : "create",
-                         (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE), name,
+                         (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE), name, without,
                          std::strerror(err),
                          made ? "the address space or mapping limit of this process" :
                          err == ENOMEM ? "the 1 GB pool has too few unreserved pages "
@@ -3214,7 +3222,7 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
                                                  IPC_CREAT | IPC_EXCL | BWA_SHM_HUGE_FLAGS | 0644);
                         if (g.shmid >= 0) {
                             first->reserved[3] = (uint64_t)g.shmid + 1;
-                            void *m = shmat(g.shmid, NULL, 0);
+                            void *m = BWA_SHM_SHMAT(g.shmid);
                             if (m != (void *)-1) {
                                 g.idx = m;
                                 g.idx_len = (size_t)huge_bytes;
@@ -3228,23 +3236,34 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
                 g.unlock();
             } else remake_err = errno;
             if (!remade) {
+                /* From no_jump_size, not huge_bytes: a retry that fails before
+                 * the segment is removed leaves huge_bytes at the larger size. */
                 std::fprintf(stderr, "[E::%s] the 1 GB pool could not fault in the %llu pages "
                              "'%s' takes with its seed jump table, and staging it without the "
-                             "table failed too: %s. Nothing was staged\n", __func__, with, name,
+                             "table on %llu pages failed too: %s. Nothing was staged\n",
+                             __func__, with, name,
+                             (unsigned long long)(huge_bytes_for(no_jump_size) /
+                                                  BWA_SHM_HUGE_PAGE),
                              std::strerror(remake_err));
                 return -1;
             }
-            std::fprintf(stderr, "[W::%s] the 1 GB pool could not fault in the %llu pages '%s' "
-                         "takes with its seed jump table (a hugetlb cgroup limit, or a NUMA "
-                         "memory policy); staging it without the table on %llu pages, so each "
-                         "attached run builds its own\n", __func__, with, name,
-                         (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE));
+            /* Like the shmget fallback: warn only once the smaller segment is
+             * faulted in; if it is refused too, the error alone, naming both
+             * page counts. */
+            std::snprintf(without, sizeof without, " without its seed jump table "
+                          "(%llu pages with it)", with);
             err = populate_refused() ? errno : 0;
+            if (err == 0)
+                std::fprintf(stderr, "[W::%s] the 1 GB pool could not fault in the %llu pages "
+                             "'%s' takes with its seed jump table (a hugetlb cgroup limit, or a "
+                             "NUMA memory policy); staging it without the table on %llu pages, "
+                             "so each attached run builds its own\n", __func__, with, name,
+                             (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE));
         }
         if (err != 0) {
-            std::fprintf(stderr, "[E::%s] cannot fault in the %llu x 1 GB pages of '%s': %s (%s). "
+            std::fprintf(stderr, "[E::%s] cannot fault in the %llu x 1 GB pages of '%s'%s: %s (%s). "
                          "Nothing was staged\n", __func__,
-                         (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE), name,
+                         (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE), name, without,
                          std::strerror(err),
                          is_hwpoison(err) ? "a page of the pool has a hardware memory error" :
                                             "a hugetlb cgroup limit, or a NUMA memory policy that "
@@ -3253,6 +3272,17 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
         }
     }
 #endif
+    /* Only once the smaller segment is made, attached and (on Linux) faulted
+     * in: if any of those fails, the error above says why and nothing is
+     * staged. (The fault-time fallback above never runs after this shmget
+     * fallback: it leaves no table to drop.) */
+    if (dropped_from != 0)
+        std::fprintf(stderr, "[W::%s] the 1 GB pool cannot give the %llu pages '%s' takes "
+                     "with its seed jump table; staging it without the table on %llu "
+                     "pages, so each attached run builds its own. Add a page to the pool "
+                     "and restage to include it: bwa-mem3 shm -d (it drops every staged index), "
+                     "then this same bwa-mem3 shm --huge-pages command (its layout, -u and --meth options too)\n", __func__, dropped_from, name,
+                     (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE));
 
     /* 3. Pack without the lock. The magic marks the index complete; the optional
      *    seed jump table is filled after it (the fill reads the published

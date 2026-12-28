@@ -63,8 +63,9 @@ static long long g_shmget_cap = -1;
 // Ownership lasts for the whole Case, independently of per-attempt counters.
 // Reserve a slot before creating anything: successful exclusive creations and
 // probe attachments must never be lost to an allocation or recorder overflow.
+// (The most any Case makes is 8, in check_fallback_huge_fault: a probe and 7 stage segments.)
 struct OwnedSysV {
-    struct Entry { int id; void *mapping; bool removed, probe; } entries[8];
+    struct Entry { int id; void *mapping; bool removed, probe; } entries[16];
     size_t n = 0;
     int create(key_t key, size_t bytes, int flags, bool probe = false) noexcept {
         const bool exclusive = key == IPC_PRIVATE || (flags & (IPC_CREAT | IPC_EXCL)) == (IPC_CREAT | IPC_EXCL);
@@ -91,6 +92,21 @@ static int fake_shmget(key_t key, size_t size, int flags) {
         ++g_shmget_n;
     }
     return id;
+}
+// g_shmat_errno != 0: attaching a 1 GB stage's segment fails with it (the
+// segment was made, but this process cannot map it): every attach, or with
+// g_shmat_fail_at = N only the Nth since g_shmat_n was reset (a stage's first
+// attach is 1, its fault-time retry's is 2).
+static int g_shmat_errno = 0;
+static int g_shmat_fail_at = 0;
+static int g_shmat_n = 0;
+static void *fake_shmat(int id) {
+    ++g_shmat_n;
+    if (g_shmat_errno != 0 && (g_shmat_fail_at == 0 || g_shmat_n == g_shmat_fail_at)) {
+        errno = g_shmat_errno;
+        return (void *)-1;
+    }
+    return shmat(id, NULL, 0);
 }
 // Refuse removal of only the segment selected by a cleanup regression.
 static int g_rmid_fail_id = -1;
@@ -156,6 +172,7 @@ static int test_rmid_forced(void) { return 0; }
 #define BWA_SHM_HUGE_PAGE g_huge_page
 #define BWA_SHM_STATVFS fake_statvfs
 #define BWA_SHM_SHMGET fake_shmget
+#define BWA_SHM_SHMAT fake_shmat
 #define BWA_SHM_POPULATE fake_populate
 #define BWA_SHM_PROBE_MMAP fake_probe_mmap
 #define BWA_SHM_RANGE_PMD fake_range_pmd
@@ -190,6 +207,14 @@ static int g_pass = 0, g_fail = 0, g_skip = 0;
 #define CHECK(cond) do { \
     if (cond) ++g_pass; \
     else { ++g_fail; std::fprintf(stderr, "FAIL (line %d): %s\n", __LINE__, #cond); } \
+} while (0)
+// System V segment `id` is gone; if not, remove it anyway (it is one this test
+// created exclusively), so a red run leaks nothing. A macro, so a failure
+// names the caller's line.
+#define CHECK_ID_GONE(id) do { \
+    const int gone_id_ = (id); \
+    CHECK(shm_id_gone(gone_id_)); \
+    if (!shm_id_gone(gone_id_)) CHECK(shmctl(gone_id_, IPC_RMID, NULL) == 0); \
 } while (0)
 
 // Remove while attached, then detach independently even if removal failed.
@@ -1084,10 +1109,7 @@ void check_cleanup_recorded_ids() {
     g_new_fail_at = 0;
     CHECK(g_new_count == 0);
     for (int id : ids) {
-        if (id < 0) continue;
-        CHECK(shm_id_gone(id));
-        // Leak-free red runs too: these are our exact exclusive creations.
-        if (!shm_id_gone(id)) CHECK(shmctl(id, IPC_RMID, NULL) == 0);
+        if (id >= 0) CHECK_ID_GONE(id);   // our exact exclusive creations
     }
     CHECK(segment_absent(private_control));
     c.cleanup();
@@ -1175,8 +1197,7 @@ void check_probe_cleanup_failures() {
             // assertion. No new attachment can reuse this address in between.
             CHECK(shmdt(p) == -1 && errno == EINVAL);
         }
-        CHECK(shm_id_gone(id));
-        if (!shm_id_gone(id)) CHECK(shmctl(id, IPC_RMID, NULL) == 0);
+        CHECK_ID_GONE(id);
     }
     std::printf("ok probe IPC_RMID and shmdt failures fail, retain ownership, and retry independently\n");
 }
@@ -1373,7 +1394,9 @@ void check_fallback_dev_shm() {
 
 // A 1 GB stage that cannot get the table's extra page: staged without it, its
 // stub and registry entry rewritten to the index alone. One that cannot get
-// even the index's pages is rolled back.
+// even the index's pages, or cannot attach them, is rolled back with no warning,
+// its error giving both page counts; with no table to leave out, the error does
+// not say it is without one.
 void check_fallback_huge() {
     Case c("hfbidx");
     if (!c.ready()) return;
@@ -1393,6 +1416,10 @@ void check_fallback_huge() {
     }
     int rc;
     std::string err;
+    // The page counts the messages give: the index alone's, and with its table.
+    const std::string enomem = std::strerror(ENOMEM);
+    const std::string of_without = "of " + std::to_string(pages(without)) + " x 1 GB pages";
+    const std::string with_it = "(" + std::to_string(pages(with)) + " pages with it)";
     // a stand-in stage of the index alone, no cap: it must work here
     rc = stage(c.prefix, 0, &err, /*huge=*/true);
     CHECK(rc == 0);
@@ -1401,16 +1428,67 @@ void check_fallback_huge() {
         return;
     }
     CHECK(test_private_shm_destroy() == 0);
-    // too few pages even for the index alone: the retry fails too, and the stage is undone
+    // with no table to leave out, a segment that cannot be made or attached is
+    // the plain error, which does not say it is without the table
+    g_shmget_cap = (long long)(pages(without) * g_huge_page) - 1;
+    rc = stage(c.prefix, 0, &err, /*huge=*/true);
+    g_shmget_cap = -1;
+    CHECK(rc != 0 && err.find("[W::") == std::string::npos &&
+          err.find("cannot create") != std::string::npos && err.find(of_without) != std::string::npos &&
+          err.find("without its seed jump table") == std::string::npos &&
+          err.find(enomem) != std::string::npos);
+    CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
+    g_shmget_n = 0;
+    g_shmat_n = 0;
+    g_shmat_errno = ENOMEM;
+    rc = stage(c.prefix, 0, &err, /*huge=*/true);
+    g_shmat_errno = 0;
+    CHECK(rc != 0 && err.find("[W::") == std::string::npos &&
+          err.find("cannot attach") != std::string::npos && err.find(of_without) != std::string::npos &&
+          err.find("address space or mapping limit") != std::string::npos &&
+          err.find("without its seed jump table") == std::string::npos &&
+          err.find(enomem) != std::string::npos);
+    CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
+    CHECK(g_shmget_n == 1 && g_shmat_n == 1);
+    for (size_t i = 0; i < g_shmget_n && i < sizeof g_shmget_ids / sizeof g_shmget_ids[0]; ++i)
+        CHECK_ID_GONE(g_shmget_ids[i]);
+    // too few pages even for the index alone: the retry fails too, and the stage is
+    // undone, with no warning that it is staged without the table
     g_shmget_cap = (long long)(pages(without) * g_huge_page) - 1;
     rc = stage(c.prefix, D, &err, /*huge=*/true);
-    CHECK(rc != 0 && err.find("without the table") != std::string::npos);
+    CHECK(rc != 0 && err.find("[W::") == std::string::npos &&
+          err.find("without the table") == std::string::npos &&
+          err.find("cannot create") != std::string::npos && err.find(of_without) != std::string::npos &&
+          err.find("without its seed jump table " + with_it) != std::string::npos &&
+          err.find(enomem) != std::string::npos);
     CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
+    // the retry makes the index alone's segment but cannot attach it: the attach
+    // error alone, with no warning that it is staged without the table, and the
+    // segment it made is removed with the rest of the stage
     g_shmget_cap = (long long)(pages(without) * g_huge_page);
+    g_shmget_n = 0;
+    g_shmat_n = 0;
+    g_shmat_errno = ENOMEM;
+    rc = stage(c.prefix, D, &err, /*huge=*/true);
+    g_shmat_errno = 0;
+    CHECK(rc != 0 && err.find("[W::") == std::string::npos &&
+          err.find("without the table") == std::string::npos &&
+          err.find("cannot attach") != std::string::npos && err.find(of_without) != std::string::npos &&
+          err.find("address space or mapping limit") != std::string::npos &&
+          err.find("without its seed jump table " + with_it) != std::string::npos &&
+          err.find(enomem) != std::string::npos);
+    CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
+    CHECK(g_shmget_n == 1 && g_shmat_n == 1);
+    // the stage's own exclusive creation
+    for (size_t i = 0; i < g_shmget_n && i < sizeof g_shmget_ids / sizeof g_shmget_ids[0]; ++i)
+        CHECK_ID_GONE(g_shmget_ids[i]);
+    g_shmget_n = 0;
     rc = stage(c.prefix, D, &err, /*huge=*/true);
     g_shmget_cap = -1;
     CHECK(rc == 0 && err.find("[W::") != std::string::npos &&
-          err.find("without the table") != std::string::npos);
+          err.find("without the table") != std::string::npos &&
+          err.find("the " + std::to_string(pages(with)) + " pages") != std::string::npos &&
+          err.find("on " + std::to_string(pages(without)) + " pages") != std::string::npos);
     CHECK(registered_size(c.prefix) == (int64_t)without);
     {
         bwa_shm_header_t hdr;
@@ -1420,14 +1498,16 @@ void check_fallback_huge() {
     const Got g = load(c.prefix, D, 1);
     CHECK(g.attached && !g.staged && g.depth == D && g.table == ref);
     std::printf("ok 1 GB pool short of the table's page: staged without it on %llu pages, "
-                "with a warning (stub and registry sized for it); short of those: undone\n",
+                "with a warning (stub and registry sized for it); short of those, or not "
+                "attached: undone, with no warning\n",
                 (unsigned long long)pages(without));
 }
 
 // A 1 GB stage whose pool reserves the table's extra page but cannot fault it
 // in (a hugetlb cgroup limit is charged at fault time, refused as ENOMEM or as
 // EFAULT): staged without the table, like the shmget fallback. One that cannot
-// fault in even the index's pages is rolled back.
+// fault in even the index's pages, or cannot attach the smaller segment, is
+// rolled back, as is a shmget fallback whose fault is then refused.
 void check_fallback_huge_fault() {
 #ifndef __linux__
     skip("1 GB fault-time fallback (MADV_POPULATE_WRITE is Linux only)");
@@ -1451,17 +1531,56 @@ void check_fallback_huge_fault() {
         int rc;
         std::string err;
         g_populate_errno = code;
-        // the fault refused even for the index alone: the retry runs (a warning),
-        // its fault is refused too, and the stage is undone: both segments it
-        // created removed
+        // the fault refused even for the index alone: the retry runs, its fault
+        // is refused too, and the stage is undone: the fault error alone, saying
+        // it is without the table, no warning, and both segments it created
+        // removed
         g_populate_cap = (long long)(pages(without) * g_huge_page) - 1;
         g_shmget_n = 0;
         rc = stage(c.prefix, D, &err, /*huge=*/true);
-        CHECK(rc != 0 && err.find("could not fault in") != std::string::npos &&
-              err.find("cannot fault in") != std::string::npos);
+        CHECK(rc != 0 && err.find("[W::") == std::string::npos &&
+              err.find("cannot fault in the " + std::to_string(pages(without)) + " x 1 GB pages") !=
+                  std::string::npos &&
+              err.find("without its seed jump table (" + std::to_string(pages(with)) +
+                       " pages with it): " + std::strerror(code)) != std::string::npos);
         CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
         CHECK(g_shmget_n == 2);
-        for (size_t i = 0; i < g_shmget_n && i < 2; i++) CHECK(shm_id_gone(g_shmget_ids[i]));
+        for (size_t i = 0; i < g_shmget_n && i < 2; i++) CHECK_ID_GONE(g_shmget_ids[i]);
+        // the fault refused for the table's extra page, and the retry's segment
+        // made but not attached (the stage's second attach): the retry's error
+        // alone, no warning, and both segments removed
+        g_populate_cap = (long long)(pages(without) * g_huge_page);
+        g_shmget_n = 0;
+        g_shmat_n = 0;
+        g_shmat_errno = ENOMEM;
+        g_shmat_fail_at = 2;
+        rc = stage(c.prefix, D, &err, /*huge=*/true);
+        g_shmat_errno = 0;
+        g_shmat_fail_at = 0;
+        CHECK(rc != 0 && err.find("[W::") == std::string::npos &&
+              err.find("could not fault in the " + std::to_string(pages(with)) + " pages") !=
+                  std::string::npos &&
+              err.find("staging it without the table on " + std::to_string(pages(without)) +
+                       " pages failed too: " + std::strerror(ENOMEM)) != std::string::npos);
+        CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
+        CHECK(g_shmget_n == 2 && g_shmat_n == 2);
+        for (size_t i = 0; i < g_shmget_n && i < 2; i++) CHECK_ID_GONE(g_shmget_ids[i]);
+        // too few pages for the table (the shmget fallback), and the fault then
+        // refused for the index alone: the fault error, saying it is without the
+        // table, and no warning that it is staged
+        g_shmget_cap = (long long)(pages(without) * g_huge_page);
+        g_populate_cap = (long long)(pages(without) * g_huge_page) - 1;
+        g_shmget_n = 0;
+        rc = stage(c.prefix, D, &err, /*huge=*/true);
+        g_shmget_cap = -1;
+        CHECK(rc != 0 && err.find("[W::") == std::string::npos &&
+              err.find("cannot fault in the " + std::to_string(pages(without)) + " x 1 GB pages") !=
+                  std::string::npos &&
+              err.find("without its seed jump table (" + std::to_string(pages(with)) +
+                       " pages with it): " + std::strerror(code)) != std::string::npos);
+        CHECK(bwa_shm_test(c.prefix.c_str()) == 0 && segment_absent(c.segment));
+        CHECK(g_shmget_n == 1);
+        for (size_t i = 0; i < g_shmget_n && i < 2; i++) CHECK_ID_GONE(g_shmget_ids[i]);
         // refused only for the table's extra page: staged without the table, the
         // larger segment removed and the smaller one kept
         g_populate_cap = (long long)(pages(without) * g_huge_page);
@@ -1487,7 +1606,8 @@ void check_fallback_huge_fault() {
     }
     std::printf("ok 1 GB pages reserved but the table's page refused at fault time (ENOMEM, "
                 "EFAULT): staged without it on %llu pages, with a warning; refused for the "
-                "index too: undone\n", saved);
+                "index too, the smaller segment not attached, or a shmget fallback refused at "
+                "fault time: undone, with no warning that it is staged\n", saved);
 #endif
 }
 
