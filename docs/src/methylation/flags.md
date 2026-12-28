@@ -450,8 +450,11 @@ of alignment quality or CIGAR structure.
 When `--set-as-failed f` (or `r`) is set and a mapped record's strand matches
 the specified value, the record's SAM flag has `0x200` set. If `--chimera-qc`
 is also active, the chimera heuristic runs on top, possibly clearing `0x2` and
-capping MAPQ. QC-fail propagation then spreads the flag to all records in the
-read group.
+capping MAPQ. QC-fail propagation then spreads the flag to all records of the
+template (every record from the same input read or pair: the mate and any split
+or secondary hits) and clears `0x2` on each of them, so a pair with one end on
+the flagged strand is no longer a proper pair. Separate inputs that happen to
+reuse a QNAME are separate templates and do not affect each other.
 
 **When to use it:**
 
@@ -481,7 +484,7 @@ covers less than 44 % of the read length receives:
 - `0x2` (proper pair) cleared.
 - MAPQ capped at 1.
 
-QC-fail propagation across the read group also applies.
+QC-fail propagation across the template also applies.
 
 **When to use it:**
 
@@ -501,7 +504,7 @@ bwameth.py's chimera logic always runs.
 > `--chimera-qc` controls only whether the heuristic itself runs.
 > `--set-as-failed` is independent: when active, those flags are still set,
 > and `meth_bam_group_propagate_qcfail` propagates any `0x200` flags across
-> the read group regardless of `--chimera-qc`.
+> the template, clearing `0x2` on every record, regardless of `--chimera-qc`.
 
 ## Flag interaction summary
 
@@ -509,7 +512,7 @@ bwameth.py's chimera logic always runs.
 |-----------|-------------|----------------|--------------|
 | Normal aligned record (no flags; `--meth-mapq scoring`, or outside em-seq `genomic`) | No | No | No |
 | `--chimera-qc` triggers (longest M/=/X < 44%) | Yes | Yes | Yes (≤1) |
-| `--set-as-failed` strand matches | Yes | No | No |
+| `--set-as-failed` strand matches | Yes | Yes (via template propagation) | No |
 | Both `--chimera-qc` + `--set-as-failed` active | Yes | Yes | Yes (≤1) |
 | `--meth-mapq conversion-blind` (the em-seq `genomic` default), reads of at most `--meth-mapq-max-len` bases | No | No | Yes (to the conversion-blind MAPQ; the original in `YQ:i`) |
 

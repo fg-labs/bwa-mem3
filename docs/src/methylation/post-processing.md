@@ -110,8 +110,8 @@ of the already-set fail flag.
 
 ## Pair-level QC-fail propagation
 
-Once per read group (all records sharing the same query name), after individual
-records have been processed:
+Once per template (all records from one input read or one input pair, which
+share one query name), after individual records have been processed:
 
 ```text
 meth_bam_group_propagate_qcfail(group, n)
