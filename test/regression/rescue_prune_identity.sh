@@ -74,7 +74,11 @@
 # match too: the SIMD filters run at any threshold, but at the AVX-512BW kswv
 # tier x86 prunes nothing there (its cost gate, rescue_prune_cost_ok) while it
 # still bands pass 1, so the stats must show banded pass-1 jobs, and filtered
-# jobs on every other tier and none at AVX-512BW. Four scorings other than the
+# jobs on every other tier and none at AVX-512BW. --fast (which sets no
+# --rescue-kmer, so it keeps pruning), --fast -m 2 (whose rescue-round cap binds
+# on this fixture, so its output must differ from --fast's) and --fast --meth
+# must match their references and filter jobs wherever the SIMD filter runs
+# (--fast --meth as the --meth legs below). Four scorings other than the
 # default must match the reference at the same scoring too. -B 6, -x intractg
 # and -O 8 -E 2 the SIMD filters take, so their stats must show filtered jobs
 # and narrowed windows wherever they run, and a leg with every bandable hull
@@ -743,6 +747,17 @@ check_scoring "-B 3" none -B 3
 # -A 2 scales the other costs with it (-B 8 -O 12 -E 2), so every rescue job is 16-bit (150 bp
 # mates score up to 300), and the seed-length cost gate lets the AVX-512BW tier prune it too.
 check_scoring "-A 2" simd16 -A 2
+# --fast keeps the default's exact rescue pruning (it sets no --rescue-kmer outside --meth-context
+# cpg, #1029), under its own
+# levers (the chain caps, -y 0, the strict region sort, and under --meth -s 2): each must equal its
+# reference and prune wherever the SIMD filter runs. Its -m 10 never binds on this fixture, so
+# --fast -m 2 caps the rescue rounds while pruning runs, and must change the output (the cap bit).
+check_scoring "--fast" simd --fast
+check_scoring "--fast -m 2" simd --fast -m 2
+if cmp -s "$(sc_stem "--fast").sam" "$(sc_stem "--fast -m 2").sam"; then
+    fail "--fast -m 2 gave the --fast output: the rescue-round cap never bound on this fixture"
+fi
+check_scoring "--fast --meth" meth --fast --meth
 check_scoring "--meth collapsed -B 4" meth --meth --meth-scoring collapsed -B 4
 check_scoring "--meth genomic" meth --meth --meth-scoring genomic
 # -B 6 admits 7-mers, which --meth uses where it prunes (aarch64), on converted copies and under the
