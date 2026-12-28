@@ -59,8 +59,10 @@
 
 #include "doctest/doctest.h"
 #include "mem_record_fixture.h"
+#include "stderr_capture.h"
 
 #include "bam_writer.h"
+#include "meth_bam.h"
 #include "bwa.h"
 #include "bwamem.h"
 
@@ -201,14 +203,6 @@ void check_both(const mem_opt_t *opt, const Ref &ref, Read &r, const std::vector
     CHECK(bam_line(opt, ref, r, list, which, mate, &expected)
           == (bam_expected.empty() ? expected : bam_expected));
 }
-
-// Saves and restores the -R read-group ID (a process global).
-struct RgIdGuard {
-    char saved[sizeof(bwa_rg_id)];
-    RgIdGuard() { memcpy(saved, bwa_rg_id, sizeof(saved)); }
-    ~RgIdGuard() { memcpy(bwa_rg_id, saved, sizeof(saved)); }
-};
-
 
 // Read r1: ACGTNACGTT / ABCDEFGHIJ. Its reverse complement is AACGTNACGT and
 // its reversed quality JIHGFEDCBA.
@@ -504,7 +498,6 @@ TEST_CASE("mem_io record: mate fields and FLAG bits and TLEN and MC and MQ"
 TEST_CASE("mem_io record: every optional field in bwa's order"
           * doctest::test_suite("unit/mem_io")) {
     OptGuard g;
-    RgIdGuard rg_guard;
     Ref ref;
     Alns alns;
     // -C: the comment is appended verbatim after a TAB.
@@ -520,7 +513,7 @@ TEST_CASE("mem_io record: every optional field in bwa's order"
     mem_aln_t mate = alns.make(0, 299, true, "10M", "10", 0, 50, 10, 0);
     std::vector<mem_aln_t> l{p, supp};
 
-    strcpy(bwa_rg_id, "grp1");
+    strcpy(g.opt->rg_id, "grp1");  // -R '@RG\tID:grp1'
     g.opt->flag |= MEM_F_REF_HDR;  // -V: XR from chrA's FASTA comment, TAB -> space
     check_both(g.opt, ref, r, l, 0, &mate,
                "r1\t99\tchrA\t100\t60\t10M\t=\t300\t210\tACGTNACGTT\tABCDEFGHIJ\tNM:i:0\tMD:Z:10\t"
@@ -550,7 +543,6 @@ TEST_CASE("mem_io record: a record of long fields appended to a buffer that hold
     // without bounds checks, so each field is made long enough to dominate that
     // estimate. The expected line is assembled field by field in spec order.
     OptGuard g;
-    RgIdGuard rg_guard;
     Ref ref;
     ref.names[1] = std::string(3000, 'c') + "_alt";
     ref.annos[0] = std::string(2000, 'd');
@@ -581,14 +573,15 @@ TEST_CASE("mem_io record: a record of long fields appended to a buffer that hold
     supp.flag = 0x800;
     mem_aln_t mate = alns.make(1, 6, false, cigar, md.c_str(), 1, 44, 1, 0);
     std::vector<mem_aln_t> l{p, supp};
-    memset(bwa_rg_id, 'g', 255);
-    bwa_rg_id[255] = '\0';
+    const size_t rg_max = sizeof(g.opt->rg_id) - 1;   // the longest -R ID, 255
+    memset(g.opt->rg_id, 'g', rg_max);
+    g.opt->rg_id[rg_max] = '\0';
     g.opt->flag |= MEM_F_REF_HDR;
 
     const std::string expected =
         name + "\t65\tchrA\t1\t33\t" + cigar + "\t" + ref.names[1] + "\t7\t0\t" + bases + "\t" + qual
         + "\tNM:i:500\tMD:Z:" + md + "\tMC:Z:" + cigar + "\tMQ:i:44\tAS:i:700\tXS:i:650\tRG:Z:"
-        + std::string(255, 'g') + "\tSA:Z:" + ref.names[1] + ",4,-,1000M3S,1,0;\tXA:Z:" + xa
+        + std::string(rg_max, 'g') + "\tSA:Z:" + ref.names[1] + ",4,-,1000M3S,1,0;\tXA:Z:" + xa
         + "\tHN:i:400\t" + comment + "\tXR:Z:" + ref.annos[0] + "\n";
     l[0].flag = 0x40;
 
@@ -617,8 +610,6 @@ TEST_CASE("mem_io record: each estimated field alone is long enough to overrun a
     // most 255 characters, inside the estimate's fixed slack, so it has no
     // case of its own.
     OptGuard g;
-    RgIdGuard rg_guard;
-    bwa_rg_id[0] = '\0';
     Alns alns;
     const int kLong = 100000;
     // "1M1D" k times then "1M": 2k + 1 operations over k + 1 query bases.
@@ -772,15 +763,13 @@ TEST_CASE("mem_io record: the leading tags at their longest, in SAM and BAM"
     // the record's allocation (bam_line checks that it ends inside it) and the
     // bytes are compared with htslib's record of the expected line.
     OptGuard g;
-    RgIdGuard rg_guard;
-    bwa_rg_id[0] = '\0';
     Ref ref;
     Alns alns;
     Read r("r1", kBases, kQual);
     const std::string md(100000, '7');
     std::string mc;
     for (int i = 0; i < 2000; ++i) mc += "268435455M268435455I";
-    const std::string rg(255, 'g');
+    const std::string rg(sizeof(g.opt->rg_id) - 1, 'g');   // the longest -R ID, 255
     // r1 forward on chrA:100, 10M, with the given MD, mate and RG
     auto line = [&](const std::string &rec_md, bool with_mate, const std::string &rec_rg) {
         return std::string("r1\t") + (with_mate ? "65" : "0") + "\tchrA\t100\t60\t10M\t"
@@ -793,8 +782,8 @@ TEST_CASE("mem_io record: the leading tags at their longest, in SAM and BAM"
         for (int with_mate = 0; with_mate < 2; ++with_mate) {
             for (int long_rg = 0; long_rg < 2; ++long_rg) {
                 CAPTURE(long_md); CAPTURE(with_mate); CAPTURE(long_rg);
-                if (long_rg) memcpy(bwa_rg_id, rg.c_str(), rg.size() + 1);
-                else bwa_rg_id[0] = '\0';
+                if (long_rg) memcpy(g.opt->rg_id, rg.c_str(), rg.size() + 1);
+                else g.opt->rg_id[0] = '\0';
                 const std::string rec_md = long_md ? md : std::string("10");
                 std::vector<mem_aln_t> l{alns.make(0, 99, false, "10M", rec_md.c_str(), 0, 60, 10, 0)};
                 if (with_mate) l[0].flag = 0x40;
@@ -827,4 +816,77 @@ TEST_CASE("mem_io record: the BAM writer rejects a mapped record whose CIGAR doe
     std::vector<mem_aln_t> l{alns.make(0, 9, false, "10M", "10", 0, 60, 10, 0)};
     CHECK(mem_aln_to_bam(b, g.opt, &ref.bns, &r.s, 1, l.data(), 0, NULL) == 0);
     bam_writer_free(b);
+}
+
+TEST_CASE("mem_io record: RG:Z comes from the options each writer is given"
+          * doctest::test_suite("unit/mem_io")) {
+    // mem_opt_set_rg puts -R's ID on the options, and the SAM text, --bam and
+    // --meth writers stamp the ID of the options they are called with: two
+    // option sets in one process write two read groups, options without one
+    // write no RG:Z (not an empty one), and a copy of the options keeps the ID
+    // it was copied with. "<absent>" marks a record with no RG tag.
+    OptGuard grp1, grp2, none;
+    {
+        bwa_tests::QuietStderr quiet;
+        char *l1 = mem_opt_set_rg(grp1.opt, "@RG\\tID:grp1\\tSM:s1");
+        char *l2 = mem_opt_set_rg(grp2.opt, "@RG\tID:grp2");
+        REQUIRE(l1 != NULL);
+        REQUIRE(l2 != NULL);
+        free(l1);
+        free(l2);
+    }
+    Ref ref;
+    Read r("projected", "TGCAGCAATG", "IIIIIIIIII");
+    Alns alns;
+    const std::vector<mem_aln_t> l{alns.make(0, 0, false, "10M", "10", 0, 37, 23, 11)};
+    std::vector<uint8_t> pac((size_t)(ref.bns.l_pac + 3) / 4, 0);   // all A: --meth's XM source
+    auto sam_rg = [&](const mem_opt_t *opt) {
+        const std::string line = sam_line(opt, ref, r, l, 0, NULL);
+        REQUIRE(line.rfind("projected\t", 0) == 0);   // a record was written
+        const size_t at = line.find("\tRG:Z:");
+        if (at == std::string::npos) return std::string("<absent>");
+        const size_t from = at + 6;
+        return line.substr(from, line.find_first_of("\t\n", from) - from);
+    };
+    auto bam_tag = [](bam1_t *b) {
+        const uint8_t *v = bam_aux_get(b, "RG");
+        const std::string out = v ? std::string(bam_aux2Z(v)) : std::string("<absent>");
+        bam_destroy1(b);
+        return out;
+    };
+    auto bam_rg = [&](const mem_opt_t *opt) {
+        bam1_t *b = bam_init1();
+        REQUIRE(b != NULL);
+        REQUIRE(mem_aln_to_bam(b, opt, &ref.bns, &r.s, 1, l.data(), 0, NULL) == 0);
+        return bam_tag(b);
+    };
+    auto meth_rg = [&](const mem_opt_t *opt) {
+        bam1_t *b = bam_init1();
+        REQUIRE(b != NULL);
+        REQUIRE(meth_mem_aln_to_bam(b, opt, &ref.bns, pac.data(), &r.s, 1, l.data(), 0, NULL) == 0);
+        return bam_tag(b);
+    };
+    CHECK(sam_rg(grp1.opt) == "grp1");
+    CHECK(bam_rg(grp1.opt) == "grp1");
+    CHECK(meth_rg(grp1.opt) == "grp1");
+    CHECK(sam_rg(grp2.opt) == "grp2");
+    CHECK(bam_rg(grp2.opt) == "grp2");
+    CHECK(meth_rg(grp2.opt) == "grp2");
+    CHECK(sam_rg(none.opt) == "<absent>");
+    CHECK(bam_rg(none.opt) == "<absent>");
+    CHECK(meth_rg(none.opt) == "<absent>");
+
+    // Held by value: the per-batch copy -p makes keeps its ID when the
+    // original's changes afterwards.
+    mem_opt_t copy = *grp1.opt;
+    {
+        bwa_tests::QuietStderr quiet;
+        char *l3 = mem_opt_set_rg(grp1.opt, "@RG\tID:grp3");
+        REQUIRE(l3 != NULL);
+        free(l3);
+    }
+    CHECK(sam_rg(&copy) == "grp1");
+    CHECK(bam_rg(&copy) == "grp1");
+    CHECK(meth_rg(&copy) == "grp1");
+    CHECK(sam_rg(grp1.opt) == "grp3");
 }

@@ -75,6 +75,9 @@ check hg38 $'OK: libsais_hg38_slice_diff (10 Mbp slice all 5 artifacts match bas
 check sidecar-skip $'SKIP: no samtools\nPASS: (skipped, no samtools)\n' 0 'SKIP: meth_sidecar_enrich_test: no samtools' 0 meth_sidecar_enrich_test run_or_skip
 check sidecar $'PASS: --meth carries original-reference @SQ identity tags (SN+LN matched) and @CO provenance\n' 0 'OK:   meth_sidecar_enrich_test' 0 meth_sidecar_enrich_test run_or_skip
 check fake-skip $'PASS: (skipped, no samtools)\n' 0 'FAIL: meth_sidecar_enrich_test: completion summary missing' 1 meth_sidecar_enrich_test run_or_skip
+check rg-header $'OK:   [SAM SE] ...\nPASS: meth_rg_header_test\n' 0 'OK:   meth_rg_header_test' 0 meth_rg_header_test run_or_skip
+check rg-header-partial $'SKIP: samtools not found; --bam, --meth --bam and the --meth @HD check not run\nPASS: meth_rg_header_test\n' 0 $'OK:   meth_rg_header_test\nSKIP: meth_rg_header_test: samtools not found; --bam, --meth --bam and the --meth @HD check not run' 0 meth_rg_header_test run_or_skip
+check rg-header-incomplete $'OK:   [SAM SE] ...\n' 0 'FAIL: meth_rg_header_test: completion summary missing' 1 meth_rg_header_test run_or_skip
 if [[ $failed -ne 0 ]]; then
     printf 'FAIL: unit runner self-test (%d passed, %d failed)\n' "$passed" "$failed" >&2
     exit 1

@@ -108,8 +108,6 @@ int bam_writer_apply_tid_map(bam1_t *record, const int32_t *map, int n_index_con
     return 0;
 }
 
-extern char bwa_rg_id[256];
-
 extern "C" {
 struct bam1_t *bam_writer_alloc(void)             { return bam_init1(); }
 void           bam_writer_free(struct bam1_t *b)  { if (b) bam_destroy1(b); }
@@ -418,7 +416,7 @@ int mem_aln_to_bam(struct bam1_t *b,
         md = (const char *)(p.cigar + p.n_cigar);
         md_len = strlen(md);
     }
-    const size_t rg_len = bwa_rg_id[0] ? strlen(bwa_rg_id) : 0;
+    const size_t rg_len = opt->rg_id[0] ? strlen(opt->rg_id) : 0;
     const size_t l_lead_aux = 7 + (md ? 3 + md_len + 1 : 0)
                             + (mp && mp->n_cigar > 0 ? 3 + (size_t)mp->n_cigar * 12 + 1 : 0)
                             + 7 + 7 + 7 + (rg_len ? 3 + rg_len + 1 : 0);
@@ -489,7 +487,7 @@ int mem_aln_to_bam(struct bam1_t *b,
     if (mp && opt->compat->emit_mq) aux_put_reserved_i32(b, 'M', 'Q', (int32_t)mp->mapq);
     if (p.score >= 0) aux_put_reserved_i32(b, 'A', 'S', (int32_t)p.score);
     if (p.sub >= 0) aux_put_reserved_i32(b, 'X', 'S', (int32_t)p.sub);
-    if (rg_len) aux_put_reserved(b, 'R', 'G', 'Z', bwa_rg_id, rg_len + 1);
+    if (rg_len) aux_put_reserved(b, 'R', 'G', 'Z', opt->rg_id, rg_len + 1);
     /* SA:Z (other primary hits) and pa:f — mirrors mem_aln2sam, which emits
      * both only for non-secondary records and in this order. */
     if (!(p.flag & 0x100)) {
