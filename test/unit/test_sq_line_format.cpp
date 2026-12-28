@@ -54,7 +54,7 @@ TEST_CASE("bwa_format_sq_line: ALT contig gains AH:* after LN") {
 }
 
 TEST_CASE("bwa_format_sq_line: no trailing newline") {
-    // Callers add their own terminator -- err_fputc('\n') on the SAM path,
+    // Callers add their own terminator -- hdr_put's newline on the SAM path,
     // sam_hdr_add_lines' length argument on the BAM paths -- and --meth
     // appends more tags after this. A newline here would corrupt all three.
     bntann1_t a = ann("chr2", 100, 0);

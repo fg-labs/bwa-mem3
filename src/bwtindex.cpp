@@ -411,7 +411,7 @@ static int meth_index_build(const char *fa, const char *prefix, bool minimal,
     }
     if (minimal) {
         gzFile fp = xzopen(fa, "r");
-        bns_fasta2bntseq(fp, prefix, 1);
+        bns_fasta2bntseq(fp, prefix);
         err_gzclose(fp);
     } else if (bwa_idx_build(fa, prefix, emit_unpacked_ref) != 0) return 5;
     if (bwa_idx_build(conv.c_str(), (dest + ".meth").c_str(), false) != 0) return 5;
@@ -1139,7 +1139,7 @@ int bwa_idx_build(const char *fa, const char *prefix, int emit_unpacked_ref, int
 		gzFile fp = xzopen(fa, "r");
 		t = clock();
 		fprintf(stderr, "[bwa_index] Pack FASTA... ");
-		int64_t l_pac = bns_fasta2bntseq(fp, staged.c_str(), 1);
+		int64_t l_pac = bns_fasta2bntseq(fp, staged.c_str());
 		fprintf(stderr, "%.2f sec\n", (float)(clock() - t) / CLOCKS_PER_SEC);
 		err_gzclose(fp);
 
