@@ -392,7 +392,7 @@ compat_ok --compat=bwa-mem2 --skip-contained-ext
 compat_ok --compat=bwa-mem2 --keep-contained-ext
 compat_ok --compat=bwa-mem --keep-contained-ext
 compat_err "mutually exclusive" --compat=bwa-mem2 --chunk-cap 1000
-# -u is the per-target row: its XB:Z exists only in bwa 0.7.18+, so bwa-mem2
+# -u is a per-target row: its XB:Z exists only in bwa 0.7.18+, so bwa-mem2
 # (forked at 0.7.17, no -u) refuses it and bwa-mem, whose own -u writes the same
 # XB:Z, accepts it. The error names -u, under either spelling of the target.
 compat_err "mutually exclusive: -u" --compat=bwa-mem2 -u
@@ -400,6 +400,15 @@ compat_err "mutually exclusive: -u" --compat=mem2 -u
 compat_err "mutually exclusive: -u" -u --compat=bwa-mem2
 compat_ok --compat=bwa-mem -u
 compat_ok --compat=off -u
+# -z came with -u in bwa 0.7.18; bwa-mem2 has no -z and fixes the ratio at 0.80, so
+# it refuses only another value, however the 0.80 is spelled.
+compat_err "mutually exclusive: -z" --compat=bwa-mem2 -z 0.79
+compat_err "mutually exclusive: -z" -z 0.81 --compat=mem2
+compat_err "mutually exclusive: -u -z" --compat=bwa-mem2 -z 0.5 -u
+compat_ok --compat=bwa-mem2 -z 0.8
+compat_ok --compat=bwa-mem2 -z 0.80
+compat_ok --compat=bwa-mem -z 0.5
+compat_ok --compat=off -z 0.5
 # The error must NAME the offending flag(s) (the guard builds the list at runtime),
 # so assert on the flag name, not just the boilerplate. A two-lever case pins that
 # the accumulation lists more than one.
@@ -434,6 +443,7 @@ compat_warn "NOT byte-identical" --compat=bwa-mem2 --tie-break name --compat-all
 # The warning, like the error, must NAME the forced lever (same runtime-built list).
 compat_warn "smem-dedup" --compat=bwa-mem2 --smem-dedup --compat-allow-divergent
 compat_warn "proceeding with -u" --compat=bwa-mem2 -u --compat-allow-divergent
+compat_warn "proceeding with -z" --compat=bwa-mem2 -z 0.5 --compat-allow-divergent
 # Hatch does not rescue the category errors.
 compat_err "mutually exclusive" --compat=bwa-mem2 --fast --compat-allow-divergent
 compat_err "no methylation mode" --compat=bwa-mem2 --meth --compat-allow-divergent

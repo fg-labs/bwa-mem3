@@ -21,9 +21,11 @@ refused — category errors, not divergences: `--fast` is an opaque multi-flag b
 has a bisulfite mode. The rest — `--smem-dedup`, `--adaptive-band`, `--max-extend-chains`,
 `--min-ext-len`, `--extend-tie-frac`, `--rescue-kmer`, `--max-rescue-window`, `--supp-rep-hard-cap`, `--seed-order`,
 `--chunk-cap`, `--proper-pair-from-emitted`, `--tie-break name` and `--alt-project` — are a hard error too, as is
-the output-only `--md none` (both targets always write `MD`), but they
+the output-only `--md none` (both targets always write `MD`) and, under `--compat=bwa-mem2` only,
+`-u` and a `-z` other than 0.80 (bwa added both options in 0.7.18, after bwa-mem2 forked;
+[#690](https://github.com/fg-labs/bwa-mem3/pull/690), [#1007](https://github.com/fg-labs/bwa-mem3/pull/1007)), but they
 can be forced with **`--compat-allow-divergent`**, which keeps the target's output *conventions*
-with a lever engaged (byte-identity is then no longer guaranteed). Shared knobs the upstream also has
+with a lever engaged (byte-identity is then no longer guaranteed). Other shared knobs the upstream also has
 (scoring, seeding widths, `-T`, …) are **not** guarded — changing one moves both sides to the same
 operating point. There are exceptions. One at ordinary gap costs is an insertion gap open of 0
 (`-O x,0` or `-O 0`): bwa's mate rescue (and bwa-mem2's below AVX-512BW) under-scores some
