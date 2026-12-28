@@ -907,18 +907,19 @@ ab_lane_band() { # <label> <0|1> <mem args...>
 ab_lane_band "per-lane bands on" 1
 ab_lane_band "per-lane bands off" 0
 ab_lane_band "per-lane bands on, rung cap 20 (-d 70)" 1 -d 70
-# A negative clipping penalty (-L -20) makes the clip slack, and with it a pair's band need,
-# negative: the rung still runs, per-lane bands turn off (lane_band=0, a negative slack), and
-# the [probe-rung-lanes] records report such a need as 0. Each record's histogram must sum to
-# its pairs, hold no need below 0 or past the width, sum to its need_sum, and (non-vacuity)
-# show some pair at need 0.
+# A zero clipping penalty (-L 0) makes the clip slack 0, so a pair whose probe band is at most 0
+# needs no width at all: the rung still runs with per-lane bands on (lane_band=1, a slack of 0),
+# and the [probe-rung-lanes] records report such a need as 0. Each record's histogram must sum to
+# its pairs, hold no need below 0 or past the width, sum to its need_sum, and (non-vacuity) show
+# some pair at need 0. (mem refuses a negative -L; the per-lane bands' negative-slack "off" path
+# is pinned on the helpers in test/unit/test_bsw16_probe_skip.cpp.)
 BWA3_PROBE_RUNG_LANE_BAND=1 BWA3_PROBE_RUNG_MIN_GROUPS=0 BWA3_PROBE_RUNG_STATS=1 \
-    ab_identical "negative clipping penalty (-L -20)" -L -20
+    ab_identical "zero clipping penalty (-L 0)" -L 0
 if ! awk '
     /^\[probe-rung-lanes\]/ {
         for (k in f) delete f[k]
         for (i = 2; i <= NF; i++) { j = index($i, "="); f[substr($i, 1, j - 1)] = substr($i, j + 1) }
-        if (f["lane_band"] + 0 != 0 || f["count"] + 0 <= 0) bad = 1
+        if (f["lane_band"] + 0 != 1 || f["count"] + 0 <= 0) bad = 1
         n++
         m = split(f["hist"], h, ",")
         tot = 0
@@ -934,7 +935,7 @@ if ! awk '
     }
     END { if (n == 0 || bad || zero == 0) exit 1 }
 ' "$BAND_CERT_WORK_DIR/ab_def.err"; then
-    echo "FAIL: [probe-rung-lanes] records missing or inconsistent under a negative clipping penalty (-L -20)" >&2
+    echo "FAIL: [probe-rung-lanes] records missing or inconsistent under a zero clipping penalty (-L 0)" >&2
     grep '^\[probe-rung-lanes\]' "$BAND_CERT_WORK_DIR/ab_def.err" | head -10 >&2 || true
     exit 1
 fi
