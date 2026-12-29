@@ -72,16 +72,25 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define BWA_SHM_CP_LAYOUT_DEFAULT 0u
 #define BWA_SHM_CP_LAYOUT_COMPACT 1u
 #define BWA_SHM_CP_LAYOUT_LOWMEM  2u
-#define BWA_SHM_CTL_NAME       "/bwactl"
+/* The names are bwa-mem3's own (#1006). Earlier releases used upstream bwa's
+ * (`bwa shm`), the BWA_SHM_LEGACY_* names below, so each tool read and removed
+ * the other's state. */
+#define BWA_SHM_CTL_NAME       "/bwa3ctl"
 /* Named POSIX semaphore guarding read-modify-write sequences against
- * /bwactl. A stager holds it only for the few milliseconds of registry and
+ * /bwa3ctl. A stager holds it only for the few milliseconds of registry and
  * segment bookkeeping, never while packing the index. Created on first use and
  * unlinked by bwa_shm_destroy alongside the registry, so `bwa-mem3 shm -d`
  * recovers from a stager killed inside that window (POSIX semaphores have no
  * SEM_UNDO). Public so a test that cleans up its own staged index takes the
  * same lock. */
-#define BWA_SHM_LOCK_NAME      "/bwactl_lock"
-#define BWA_SHM_IDX_PREFIX     "/bwaidx-"
+#define BWA_SHM_LOCK_NAME      "/bwa3ctl_lock"
+#define BWA_SHM_IDX_PREFIX     "/bwa3idx-"
+/* The old names, only ever read: the indexes an older bwa-mem3 registered under
+ * them (known by their header) are reported, never attached or removed. A test
+ * that makes the names above private overrides these too
+ * (test/framework/shm_no_legacy_names.h). */
+#define BWA_SHM_LEGACY_CTL_NAME   "/bwactl"
+#define BWA_SHM_LEGACY_IDX_PREFIX "/bwaidx-"
 #define BWA_SHM_CTL_SIZE       0x10000   /* 64 KiB registry segment */
 
 /* FMI_SCALARS section: int64_t reference_seq_len, count[5], sentinel_index,
@@ -157,7 +166,7 @@ typedef struct {
 
 /* 1 GB staging (`bwa-mem3 shm --huge-pages`). /dev/shm backs a segment with
  * 2 MB pages at most, so the index goes into a System V segment created with
- * SHM_HUGETLB | SHM_HUGE_1GB, and the POSIX segment `/bwaidx-<name>` holds only
+ * SHM_HUGETLB | SHM_HUGE_1GB, and the POSIX segment `/bwa3idx-<name>` holds only
  * a stub: one bwa_shm_header_t whose reserved[2] is the System V segment's
  * size in bytes (non-zero marks a stub) and whose `magic`, published last, is
  * BWA_SHM_HUGE_MAGIC ("BWAHUGE\0", little-endian). The registry entry, the
@@ -277,12 +286,15 @@ extern "C" {
 	 * that mapping or act while the stage is in progress. NULL on every
 	 * production path. */
 	extern void (*bwa_shm_stage_map_hook)(const void *base, size_t len);
-	/* Drops all (matches v1 -d). -1 if a segment could not be removed (a 1 GB
-	 * segment, a header that could not be read, or, when the stager lock could
-	 * not be taken, a 1 GB stage in progress); that index's segment, its entry
-	 * and the registry are then kept. */
+	/* Drops every index registered under this release's names, not upstream
+	 * bwa's or an older release's (BWA_SHM_LEGACY_*). -1 if a segment could not
+	 * be removed (a 1 GB segment, a header that could not be read, or, when the
+	 * stager lock could not be taken, a 1 GB stage in progress); that index's
+	 * segment, its entry and the registry are then kept. */
 	int       bwa_shm_destroy(void);
-	int       bwa_shm_list(void);                                    /* prints staged indices to stdout */
+	/* Prints the indices registered under this release's names to stdout
+	 * (main_shm adds the older releases' for `shm -l`). */
+	int       bwa_shm_list(void);
 	int       main_shm(int argc, char *argv[]);                      /* CLI entry — see src/main.cpp dispatch */
 
 	/* Attach helpers used by FMI_search / indexEle / fastmap.

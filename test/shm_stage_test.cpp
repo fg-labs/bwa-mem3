@@ -40,6 +40,9 @@
 #include <vector>
 
 static char private_control[32], private_lock[32], private_index[32];
+// The names older releases shared with upstream bwa (src only reads the registry
+// and segments); a case stages as an older release by swapping them in.
+static char private_legacy_control[32], private_legacy_lock[32], private_legacy_index[32];
 // The wait deadline and the /dev/shm probe are test-controlled: a child sets
 // g_wait_s before staging, and g_fake_free_bytes >= 0 makes the probe report
 // that many free bytes (otherwise it fails, so the preflight is skipped).
@@ -158,12 +161,18 @@ static int test_credit_fstat(int fd, struct stat *st) {
 #define BWA_SHM_CTL_NAME private_control
 #define BWA_SHM_LOCK_NAME private_lock
 #define BWA_SHM_IDX_PREFIX private_index
+#undef BWA_SHM_LEGACY_CTL_NAME
+#undef BWA_SHM_LEGACY_IDX_PREFIX
+#define BWA_SHM_LEGACY_CTL_NAME private_legacy_control
+#define BWA_SHM_LEGACY_IDX_PREFIX private_legacy_index
 #include "../src/bwa_shm.cpp"
 #undef mmap
 #undef fstat
 #undef BWA_SHM_CTL_NAME
 #undef BWA_SHM_LOCK_NAME
 #undef BWA_SHM_IDX_PREFIX
+#undef BWA_SHM_LEGACY_CTL_NAME
+#undef BWA_SHM_LEGACY_IDX_PREFIX
 #undef bwa_shm_stage
 #undef bwa_shm_destroy
 
@@ -189,6 +198,9 @@ struct Names {
         snprintf(private_control, sizeof private_control, "/ss%sc", token.c_str());
         snprintf(private_lock, sizeof private_lock, "/ss%sl", token.c_str());
         snprintf(private_index, sizeof private_index, "/ss%s-", token.c_str());
+        snprintf(private_legacy_control, sizeof private_legacy_control, "/ss%sC", token.c_str());
+        snprintf(private_legacy_lock, sizeof private_legacy_lock, "/ss%sL", token.c_str());
+        snprintf(private_legacy_index, sizeof private_legacy_index, "/ss%s_", token.c_str());
         for (const char *base : bases) segments.push_back(std::string(private_index) + base);
         segment = segments.at(0);
         const int fd = shm_open(private_control, O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -204,6 +216,8 @@ struct Names {
         for (const std::string &seg : segments) shm_unlink(seg.c_str());
         shm_unlink(private_control);
         sem_unlink(private_lock);
+        shm_unlink(private_legacy_control);
+        sem_unlink(private_legacy_lock);
     }
     // An index prefix named `base` in this case's directory: symlinks to the
     // source index files, or copies when the case alters them.
@@ -2794,15 +2808,17 @@ void check_unreadable_header() {
 }
 
 // Run `bwa-mem3 shm <args>` (main_shm) in a child; returns its exit status and
-// sets *err to what it wrote to stderr.
-int run_shm(const Names &n, const std::vector<std::string> &args, std::string *err) {
-    const std::string path = n.dir.file("stderr");
+// sets *err to what it wrote to stderr (and *out, if given, to its stdout).
+int run_shm(const Names &n, const std::vector<std::string> &args, std::string *err,
+            std::string *out = NULL) {
+    const std::string path = n.dir.file("stderr"), out_path = n.dir.file("stdout");
     fflush(NULL);
     const pid_t pid = fork();
     CHECK(pid >= 0);
     if (pid == 0) {
         alarm(20);
         if (freopen(path.c_str(), "w", stderr) == NULL) _exit(94);
+        if (out != NULL && freopen(out_path.c_str(), "w", stdout) == NULL) _exit(94);
         std::vector<char *> argv = {(char *)"shm"};
         for (const std::string &a : args) argv.push_back((char *)a.c_str());
         argv.push_back(NULL);
@@ -2813,6 +2829,7 @@ int run_shm(const Names &n, const std::vector<std::string> &args, std::string *e
     const int status = wait_status(pid);
     CHECK(WIFEXITED(status));
     *err = slurp(path);
+    if (out != NULL) *out = slurp(out_path);
     return WEXITSTATUS(status);
 }
 
@@ -2839,11 +2856,197 @@ void check_huge_cli() {
     std::printf("ok h9 shm --huge-pages on the command line\n");
 }
 
+// Create segment `name` of 4096 bytes that starts with `words`, and register it as `entry`.
+void make_raw_segment(const std::string &name, const char *entry, const uint64_t (&words)[8]) {
+    const int fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && ftruncate(fd, 4096) == 0);
+    void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    CHECK(m != MAP_FAILED);
+    memcpy(m, words, sizeof words);
+    munmap(m, 4096);
+    register_entry(entry, 4096);
+}
+
+// The whole registry `name`, byte for byte.
+std::string registry_bytes(const char *name) {
+    const int fd = shm_open(name, O_RDONLY, 0);
+    CHECK(fd >= 0);
+    void *m = mmap(NULL, BWA_SHM_CTL_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    CHECK(m != MAP_FAILED);
+    const std::string bytes((const char *)m, BWA_SHM_CTL_SIZE);
+    munmap(m, BWA_SHM_CTL_SIZE);
+    return bytes;
+}
+
+bool legacy_lock_exists() {
+    sem_t *s = sem_open(private_legacy_lock, 0);
+    if (s == SEM_FAILED) return false;
+    sem_close(s);
+    return true;
+}
+
+// Exchange this case's names with its old ones, to stage as an older release.
+void swap_names() {
+    std::swap(private_control, private_legacy_control);
+    std::swap(private_lock, private_legacy_lock);
+    std::swap(private_index, private_legacy_index);
+}
+
+// `what` is in `text` exactly once.
+bool has_once(const std::string &text, const std::string &what) {
+    return has(text, what.c_str()) && text.find(what) == text.rfind(what);
+}
+
+// Replace shared-memory object `name` by one that its owner cannot open either.
+void make_unreadable(const char *name) {
+    CHECK(shm_unlink(name) == 0 || errno == ENOENT);
+    const int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0);
+    CHECK(fd >= 0 && ftruncate(fd, BWA_SHM_CTL_SIZE) == 0);
+    close(fd);
+}
+
+const char *const kFreeAdvice = "run that older release's `bwa-mem3 shm -d` (it also drops every "
+                                "index upstream bwa has staged) or reboot";
+
+// 9b. What an older release staged under the old names (upstream bwa's), its
+//     header of the version that release wrote, is only reported: a load and a
+//     stage of that basename each say in one line that it is not attached,
+//     `shm -l` lists it as `old-name` (also when its stage was killed or still
+//     runs), and `shm -d` says in one line that it stays and exits 0. No old
+//     segment, no byte of the old registry and not the old lock is touched. bwa's
+//     own segments, finished, half copied or still empty, are not taken for ours,
+//     and a segment or registry that cannot be read is warned of once.
+void check_legacy_names() {
+    Names n({"cur", "old"});
+    const std::string cur = n.prefix("cur"), old = n.prefix("old"), dead = n.prefix("dead"),
+                      live = n.prefix("live"), bwa = n.prefix("bwa"), hidden = n.prefix("hidden");
+    auto legacy_seg = [](const char *base) { return std::string(private_legacy_index) + base; };
+    const std::vector<const char *> legacy = {"old", "dead", "live", "stub", "bwa", "torn", "zero",
+                                              "hidden"};
+    for (const char *base : legacy)
+        n.segments.push_back(legacy_seg(base));   // unlinked by ~Names if a check fails
+    const bool root = geteuid() == 0;   // root reads every segment
+    swap_names();   // stage as an older release, beside upstream bwa's indices
+    CHECK(!has(stage_stderr(n, old, /*huge=*/false, 0), "[E::"));
+    set_version(n.segments[2], 2);   // what v0.12.0 to v0.18.0 wrote
+    const pid_t killed = spawn_stage(dead, HOOK_SIGKILL);
+    const int status = wait_status(killed);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    PausedStager running(live);
+    // The stub of a v0.19.0 (version 4) 1 GB stage killed before it created its
+    // segment (token 7).
+    make_raw_segment(n.segments[5], "stub", {0, 4, 1000, (uint64_t)killed, 7, 1u << 30, 0, 0});
+    // bwa's segments start with its bwt_t: primary, L2[0..4], seq_len, bwt_size.
+    // The torn one holds all but the first 16 bytes, its L2[2] a dead PID and
+    // L2[3] a token, as a stage's header would.
+    make_raw_segment(n.segments[6], "bwa", {4000, 0, 2000, 4000, 6000, 8000, 8000, 700});
+    make_raw_segment(n.segments[7], "torn", {0, 0, 2000, (uint64_t)killed, 6001, 8000, 8000, 700});
+    make_raw_segment(n.segments[8], "zero", {0, 0, 0, 0, 0, 0, 0, 0});
+    if (root) {
+        std::printf("SKIP: 9b unreadable old segment and registry (running as root)\n");
+    } else {
+        make_unreadable(n.segments[9].c_str());
+        register_entry("hidden", 4096);
+    }
+    swap_names();
+    const std::string registry = registry_bytes(private_legacy_control);
+
+    // A load, and a stage, of a basename staged only under the old names. Neither
+    // mentions the other old names, so not the unreadable one either.
+    const std::string only = "'old' is staged in shared memory only under the names older bwa-mem3 "
+                             "releases used";
+    std::string err = compact_load_stderr(n, old), out;
+    CHECK(has_once(err, "[W::bwa_shm_attach] " + only) && has_once(err, kFreeAdvice));
+    CHECK(!has(err, "cannot read"));
+    CHECK(!has(compact_load_stderr(n, cur), "older bwa-mem3"));
+    CHECK(!has(compact_load_stderr(n, bwa), "older bwa-mem3"));   // upstream bwa's
+    CHECK(!has(stage_stderr(n, cur, /*huge=*/false, 0), "older bwa-mem3"));
+    err = stage_stderr(n, old, /*huge=*/false, 0);
+    CHECK(has_once(err, "] " + only) && has_once(err, kFreeAdvice));
+    const char *const unreadable = "cannot read what is staged as 'hidden' in ";
+    const char *const unknown = "it may be upstream bwa's or an older bwa-mem3 release's";
+    if (!root) {
+        err = compact_load_stderr(n, hidden);
+        CHECK(has_once(err, unreadable) && has(err, unknown) && !has(err, "only under the names"));
+    }
+    // Staged under the new names too: attached, with nothing to say.
+    CHECK(!has(stage_stderr(n, old, /*huge=*/false, 0), "older bwa-mem3"));
+    check_attach_matches(old);
+
+    const std::string size = std::to_string(read_header(n.segment).total_size);
+    CHECK(run_shm(n, {"-l"}, &err, &out) == 0);
+    CHECK(out == "cur\t" + size + "\nold\t" + size + "\nold\t" + size + "\told-name\ndead\t" +
+                 size + "\told-name\nlive\t" + size + "\told-name\nstub\t4096\told-name\n");
+    CHECK(root || (has_once(err, unreadable) && has(err, unknown)));
+
+    // The second time with nothing left under this release's names.
+    for (int i = 0; i < 2; ++i) {
+        CHECK(run_shm(n, {"-d"}, &err) == 0);
+        CHECK(has_once(err, "still in shared memory: 4 staged by an older bwa-mem3 release") &&
+              has_once(err, kFreeAdvice));
+        CHECK(root || (has_once(err, unreadable) && has(err, unknown)));
+        CHECK(!segment_exists(n.segments[0]) && !segment_exists(n.segments[1]));
+        for (const char *base : legacy) {
+            const int fd = shm_open(legacy_seg(base).c_str(), O_RDONLY, 0);
+            CHECK(fd >= 0 || (std::strcmp(base, "hidden") == 0 && errno == (root ? ENOENT : EACCES)));
+            if (fd >= 0) close(fd);
+        }
+        CHECK(registry_bytes(private_legacy_control) == registry && legacy_lock_exists());
+    }
+    CHECK(exited(running.finish(), 0));   // the older release's stage finishes
+
+    if (!root) {
+        // This release's registry cannot be read, so whether 'old' is staged
+        // only under the old names is not known, and not said.
+        make_unreadable(private_control);
+        CHECK(!has(compact_load_stderr(n, old), "only under the names"));
+        CHECK(shm_unlink(private_control) == 0);
+
+        // The old registry cannot be read: one warning, and no error.
+        make_unreadable(private_legacy_control);
+        const std::string warning = std::string("cannot read ") + private_legacy_control + " (";
+        CHECK(run_shm(n, {"-l"}, &err, &out) == 0 && out.empty() && has_once(err, warning));
+        CHECK(run_shm(n, {"-d"}, &err) == 0 && has_once(err, warning) && !has(err, "still in"));
+        CHECK(has_once(compact_load_stderr(n, old), warning));
+    }
+    CHECK(shm_unlink(private_legacy_control) == 0);   // no old registry: nothing to say
+    CHECK(run_shm(n, {"-l"}, &err, &out) == 0 && out.empty() && !has(err, "older bwa-mem3"));
+    CHECK(run_shm(n, {"-d"}, &err) == 0 && !has(err, "older bwa-mem3"));
+    std::printf("ok 9b an older release's stages under upstream bwa's names are listed and warned "
+                "of; they, bwa's segments, the registry and its lock are left alone\n");
+}
+
 // The System V segment id that the stub `name` records (CHECKs it does).
 int segment_id(const std::string &name) {
     const bwa_shm_header_t stub = read_header(name);
     CHECK(is_huge_stub(&stub) && stub.reserved[3] != 0);
     return (int)(stub.reserved[3] - 1);
+}
+
+// h17. A finished 1 GB stage of an older release (v0.19.0: version 4) is listed
+//      as `old-name`; `shm -d` leaves its stub and its System V segment, and
+//      exits 0.
+void check_legacy_huge() {
+    Names n({"cur"});
+    HugeCase c;
+    const std::string big = n.prefix("big"), stub = std::string(private_legacy_index) + "big";
+    n.segments.push_back(stub);
+    c.fresh();
+    swap_names();
+    const int status = wait_status(spawn_stage(big, HOOK_NONE, /*huge=*/true));
+    swap_names();
+    CHECK(exited(status, 0));
+    const int id = segment_id(stub);
+    set_version(stub, 4);
+    std::string err, out;
+    CHECK(run_shm(n, {"-l"}, &err, &out) == 0);
+    CHECK(out == "big\t" + std::to_string(read_header(stub).total_size) + "\told-name\n");
+    CHECK(run_shm(n, {"-d"}, &err) == 0);
+    CHECK(has_once(err, "still in shared memory: 1 staged by an older bwa-mem3 release"));
+    CHECK(segment_exists(stub) && !id_gone(id));
+    std::printf("ok h17 an older release's 1 GB stage is listed and left alone\n");
 }
 
 // h15. A 1 GB stub of this segment version whose checkpoint layout this
@@ -3575,11 +3778,12 @@ int main(int argc, char *argv[]) {
         check_attach_need_pac();
         check_compact_warns_only_on_complete();
         check_layout_sections();
+        check_legacy_names();
         // Expects its segment gone, so it runs even where the kernel removes
         // segments at exit.
         check_sa_read_rollback();
         if (const char *why = rmid_forced_skip()) {
-            std::printf("SKIP: h1-h16, hp 1 GB staging (kernel.shm_rmid_forced %s on this "
+            std::printf("SKIP: h1-h17, hp 1 GB staging (kernel.shm_rmid_forced %s on this "
                         "host)\n", why);
         } else {
             {
@@ -3600,6 +3804,7 @@ int main(int argc, char *argv[]) {
                 check_teardown_by_id();
                 check_huge_cli();
                 check_huge_unknown_layout();
+                check_legacy_huge();
             }
             check_huge_layouts();
             check_huge_layouts_cli();

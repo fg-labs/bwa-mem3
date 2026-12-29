@@ -47,7 +47,8 @@ shm_registry_guard() {
         echo "SKIP: $test_name: the shared-memory registry lists an index other than" \
             "'$*', or \`$bin shm -l\` failed. This test runs \`shm -d\`, which would drop" \
             "every staged index on the host. Inspect with \`bwa-mem3 shm -l\`; clear with" \
-            "\`bwa-mem3 shm -d\` or run on another host." >&2
+            "\`bwa-mem3 shm -d\` (an \`old-name\` one with the \`shm -d\` of the release that" \
+            "staged it) or run on another host." >&2
         echo "SKIP: $test_name (shared-memory registry holds other indices)"
         exit 0
     fi

@@ -17,7 +17,8 @@ command -v python3 > /dev/null 2>&1 || fail 'python3 is required to generate ind
 # shellcheck source=test/framework/shm_registry_guard.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../framework" && pwd)/shm_registry_guard.sh"
 WORK=$(mktemp -d)
-BASE="x${WORK##*/}.fa"
+# Short: macOS caps a shared-memory name at 31 characters, and `/bwa3idx-$BASE.meth` is staged.
+BASE="x${WORK##*.}.fa"
 cleanup() {
     if shm_registry_holds_only "$BIN" "$BASE" "$BASE.meth"; then
         "$BIN" shm -d > /dev/null 2>&1 || true

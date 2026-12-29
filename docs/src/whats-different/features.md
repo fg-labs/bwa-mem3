@@ -276,6 +276,11 @@ bwa-mem3 mem <index-prefix> ...  # subsequent runs attach instead of re-reading
 bwa-mem3 shm -d                # free every staged segment
 ```
 
+The two tools' segments are separate: neither attaches, lists or frees the
+other's ([#1006](https://github.com/fg-labs/bwa-mem3/pull/1006)). Releases up to
+v0.19.0 shared upstream bwa's names; free what one of them staged with its own
+`shm -d` before upgrading (see [`shm -d`](../cli/shm.md#-d--destroy-all-segments)).
+
 The index lives in a POSIX shared-memory segment. Multiple `bwa-mem3 mem`
 processes on the same host share the same in-memory copy. Closes
 [issue #64](https://github.com/fg-labs/bwa-mem3/issues/64).

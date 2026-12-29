@@ -212,7 +212,8 @@ The check is a safety net, not a guarantee, so the rule stays: run
 
 ### `-d` — destroy all segments
 
-Removes every registered bwa-mem3 shared-memory segment on the machine. This is
+Removes every registered bwa-mem3 shared-memory segment on the machine, except
+those that v0.19.0 or an earlier release staged (below). This is
 the correct clean-up command after a batch job and the step to take before
 re-building the index (see the warning below).
 The exceptions are segments it cannot safely remove: one whose unlink fails
@@ -221,6 +222,29 @@ The exceptions are segments it cannot safely remove: one whose unlink fails
 another IPC namespace's, or a stage interrupted in another PID namespace). Each
 is kept with its entry, and `shm -d` exits non-zero; see
 [`--huge-pages`](#--huge-pages--stage-the-index-on-1-gb-huge-pages-linux-opt-in).
+
+bwa-mem3 names its registry `/bwa3ctl`, its lock `/bwa3ctl_lock` and its
+segments `/bwa3idx-<name>`, apart from upstream bwa's `bwa shm` (`/bwactl`,
+`/bwaidx-<name>`), so neither tool attaches or removes the other's indices
+([#1006](https://github.com/fg-labs/bwa-mem3/pull/1006)).
+
+Earlier releases, up to v0.19.0, used bwa's names. An index one of them staged
+is reported but never attached or removed:
+
+- `mem` loads it from disk, and `shm <idxbase>` stages a second copy beside it,
+  each with a `[W::` line that says so.
+- `shm -l` lists it as `old-name`, whether or not its stage finished.
+- `shm -d` leaves it, prints one `[W::` line that says so, and exits by this
+  release's own indices alone.
+- An old registry or segment that cannot be read (another user's, for example) is
+  warned of. It may be upstream bwa's.
+
+To free that memory, run `bwa-mem3 shm -d` from the release that staged it,
+preferably before upgrading, or reboot. That command also drops every index
+upstream bwa has staged, since the two shared a registry. For an index staged
+with `--huge-pages`, do not use a release older than that option: it removes the
+stub and leaves the 1 GB pages pinned. Releases up to v0.16.0 registered an
+index only once it was packed, so one whose stage was killed is not reported.
 
 A stage that is killed (Ctrl-C, `kill`, a crash) or that exits on a fatal read
 error leaves an incomplete segment: `shm -l` lists it as `incomplete`, and `mem`
@@ -242,7 +266,7 @@ then fails; the stager's memory is freed only when it exits.
 A complete segment with no registry entry is never adopted or overwritten: a
 stage with the same basename fails and names it. `shm -d` cannot find such an
 unregistered segment. Remove it with `shm_unlink(3)` (on Linux, unlink its file
-under `/dev/shm`, for example `/dev/shm/bwaidx-ref.fa`), then stage again.
+under `/dev/shm`, for example `/dev/shm/bwa3idx-ref.fa`), then stage again.
 The exception is the 64-byte stub of a `--huge-pages` stage, which names a
 System V segment holding pinned 1 GB pages: unlinking the stub alone leaves
 those pages allocated with nothing that names them. For it the stage's message
@@ -268,7 +292,9 @@ otherwise why `mem` will not attach to it:
   `--huge-pages` and its 1 GB segment is another program's, belongs to another
   IPC namespace, is not the size its stub records, or does not hold the complete
   index its stage packed (its header, and every section a load reads, of the
-  size that load requires).
+  size that load requires);
+- `old-name`: an earlier release staged it under upstream bwa's names (see
+  [`-d`](#-d--destroy-all-segments)). Upstream bwa's own indices are not listed.
 
 - `compact`: a complete segment staged with
   [`--compact-occ`](#--compact-occ--stage-the-compact-checkpoint-layout); informational, `mem`
@@ -283,8 +309,10 @@ After an upgrade that changes the staged layout, an index staged by the older
 bwa-mem3 is listed as `unusable`: `mem` loads from disk instead, and restaging
 that index fails. It stays staged, holding its memory (or its 1 GB pages), until
 `shm -d` removes it; then stage it again. Such a change applies to every layout,
-not only the one whose sections changed, so after upgrading from an earlier release,
-run `bwa-mem3 shm -d` and then the `bwa-mem3 shm` command that staged each index.
+not only the one whose sections changed. An index staged by v0.19.0 or earlier is
+listed as `old-name` instead, and this release's `shm -d` does not remove it. So
+run `bwa-mem3 shm -d` before upgrading, and afterwards the `bwa-mem3 shm` command
+that staged each index.
 
 ### `--meth` — stage a methylation index
 
@@ -432,7 +460,7 @@ Requirements:
   container started with `--ipc=container:<id>` keeps it alive, and `lsns` may
   not list a namespace that only an open file holds. Only when you are certain
   the namespace that the `shm -d` message names (`ipc:[N]`) is gone, delete the
-  stub (`rm /dev/shm/bwaidx-<name>`) and run `shm -d`. If unsure, leave the
+  stub (`rm /dev/shm/bwa3idx-<name>`) and run `shm -d`. If unsure, leave the
   stub: it costs one page of `/dev/shm`, while deleting it in front of a live
   segment leaves that segment's pages pinned with nothing that names them.
 
@@ -464,10 +492,8 @@ its pages too, exactly as it keeps an incomplete segment in `/dev/shm`:
 to the pool. A stage that stops on an unreadable index file removes its segment
 as it exits, and leaves only the `incomplete` entry. `shm -d` during a running
 `mem` returns the pages when that `mem` exits. A stage that completes prints its
-segment's id and key. If the stub in `/dev/shm` is deleted some other way (for
-example by `shm -d` run with a bwa-mem3 older than this option, or its restage
-of an interrupted `--huge-pages` stage, which remove the stub and do not know
-about the segment), bwa-mem3 can no longer find the segment, and the id that
+segment's id and key. If the stub in `/dev/shm` is deleted some other way (by
+hand, for example), bwa-mem3 can no longer find the segment, and the id that
 the stage printed is the proof of which one it is: remove that id with
 `ipcrm -m <id>` once `ipcs -m` still lists it with that key and a size of the
 stage's whole 1 GB pages, and `ipcs -m -i <id>` shows no attached process
@@ -744,6 +770,9 @@ above).
 > caps. Staging a full hg38 index (~18 GB; ~21 GB for a `--meth` seed segment)
 > may fail silently or with a
 > cryptic error. Prefer Linux for production use with large references.
+> A segment name is also capped at 31 characters, so an index whose file name is
+> longer than 22 characters (17 for `--meth`, whose segment name adds `.meth`)
+> fails to stage with `File name too long`.
 >
 > **Linux containers:** `/dev/shm` typically defaults to ~50% of physical RAM
 > on bare metal but is often much smaller inside Docker containers or
@@ -773,12 +802,14 @@ above).
 > `/dev/shm` defaults to half of RAM, so a host with 16 GB of RAM (8 GB of
 > `/dev/shm`) needs a remount (`remount,size=12g`) and one with 32 GB does not.
 > The preflight also reserves the bytes a concurrent stage has yet to write,
-> including a seed jump table it is still building.
+> including a seed jump table it is still building. It does not see a stage that
+> a release up to v0.19.0 has in progress (nor does that release see this one's),
+> so do not stage with both at once.
 >
 > **Note — Staging lock**
 >
 > Concurrent `bwa-mem3 shm <prefix>` invocations take a named POSIX semaphore
-> (`/bwactl_lock`) while they update the registry, which takes milliseconds.
+> (`/bwa3ctl_lock`) while they update the registry, which takes milliseconds.
 > The index is packed without the lock, so interrupting a stage during the
 > pack leaves the lock free. POSIX semaphores have no `SEM_UNDO` equivalent:
 > only a stager killed inside the short registry update leaves the lock held,
@@ -795,7 +826,7 @@ above).
 > stub; run `shm -d` again once that stage has finished or its stager has
 > exited. Until then new stages wait on that lock. If the stager is dead but
 > cannot be seen to be (it was in another PID namespace, which is gone), remove
-> the lock by hand (`rm /dev/shm/sem.bwactl_lock` on Linux) and run `shm -d`
+> the lock by hand (`rm /dev/shm/sem.bwa3ctl_lock` on Linux) and run `shm -d`
 > again.
 >
 > A waiting stage, and a waiting `shm -d`, open the lock by name on each try,
@@ -803,13 +834,6 @@ above).
 > removes everything, it leaves the semaphore it unlinked taken. A stage that
 > was waiting on that semaphore therefore cannot take it while a new stage
 > holds the new one.
->
-> Run the same release for every process that shares the registry. A stage from
-> a release without this fix waits on one semaphore: if it is already waiting
-> when `shm -d` unlinks the lock, it never wakes, so stop it and run it again.
-> A `shm -d` from such a release releases the semaphore it unlinked, so a stage
-> waiting on that semaphore and a stage that starts afterwards can both hold
-> the lock for a moment.
 >
 > Known limitation: the 5 s timeout cannot tell a killed stager from a live
 > one that is merely slow to finish its registry update. A `shm -d` that times

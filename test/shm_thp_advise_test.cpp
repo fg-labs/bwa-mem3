@@ -48,6 +48,7 @@ static char private_control[32], private_lock[32], private_index[32];
 #define BWA_SHM_CTL_NAME private_control
 #define BWA_SHM_LOCK_NAME private_lock
 #define BWA_SHM_IDX_PREFIX private_index
+#include "framework/shm_no_legacy_names.h"
 #include "../src/bwa_shm.cpp"
 #undef BWA_SHM_CTL_NAME
 #undef BWA_SHM_LOCK_NAME

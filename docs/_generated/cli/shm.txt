@@ -2,11 +2,14 @@
 Usage: bwa-mem3 shm [-d|-l|--help] [--meth] [--compact-occ|--low-memory] [--huge-pages] [-u INT] [-t INT] [idxbase]
 
 Options:
-  -d        destroy all indices in shared memory (matches bwa v1 behavior)
+  -d        destroy all bwa-mem3 indices in shared memory (not an
+            `old-name` one, below, nor upstream bwa's)
   -l        list indices in shared memory; a third column flags
             incomplete, missing or unusable entries, `compact` marks
-            one staged with --compact-occ, and `compact tsa16` one staged
-            with --low-memory
+            one staged with --compact-occ, `compact tsa16` one staged
+            with --low-memory, and `old-name` one that an earlier release
+            staged under upstream bwa's names (not attached; to free
+            it, run that release's `shm -d`, or reboot)
   --meth    stage a `bwa-mem3 index --meth` index — auto-appends
             `.meth` to <idxbase>, mirroring `mem --meth`
   --compact-occ
