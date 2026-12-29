@@ -1325,7 +1325,18 @@ static int fixture_workload(const char *prefix, bool portable_checks)
                     if (found) {
                         bntseq_t *bns = (bntseq_t *)((uint8_t *)view + off);
                         const int64_t saved_length = bns->l_pac;
-                        bns->l_pac += (saved_length & 3) == 3 ? -1 : 1;
+                        const int delta = (saved_length & 3) == 3 ? -1 : 1;
+                        bns->l_pac += delta;
+                        /* The last contig grows or shrinks with it, so that the contig table
+                         * still tiles the reference and only the FM-index disagrees. */
+                        uint64_t anns_off = 0, anns_size = 0;
+                        const bool anns_found =
+                            bwa_shm_section_find((uint8_t *)view, BWA_SHM_SEC_BNS_ANNS, &anns_off, &anns_size) == 0 &&
+                            bns->n_seqs > 0 && anns_size == (uint64_t)bns->n_seqs * sizeof(bntann1_t);
+                        report(anns_found, "inconsistent attach: staged contig table found");
+                        bntann1_t *last = anns_found
+                                              ? (bntann1_t *)((uint8_t *)view + anns_off) + bns->n_seqs - 1 : NULL;
+                        if (last != NULL) last->len += delta;
                         /* Load the corrupted segment in a child; the exit status
                          * (-1 when the child did not exit normally) and stderr. */
                         auto load_bad = [&](std::string *diagnostic) -> int {
@@ -1373,6 +1384,7 @@ static int fixture_workload(const char *prefix, bool portable_checks)
                                    "inconsistent attached metadata exits with restage advice");
                         }
                         bns->l_pac = saved_length;
+                        if (last != NULL) last->len -= delta;
                     }
                     report(munmap(view, (size_t)segment_stat.st_size) == 0,
                            "inconsistent attach: writable view unmapped");

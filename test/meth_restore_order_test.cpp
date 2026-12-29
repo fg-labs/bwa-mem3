@@ -39,19 +39,30 @@ extern "C" void *calloc(size_t count, size_t size)
 
 namespace {
 
-void metadata(const std::string &prefix, int64_t length, bool seed)
+/* The .ann and .amb of an original index of `n` contigs, or of its seed (r<name>
+ * and f<name> for each), with `length` in the header. The contigs tile it in
+ * order, 2^30 bases each until it is used up, then empty, so the contig table
+ * itself is sound (unless `n` is too small to reach `length`) and the checks
+ * after it are the ones that refuse. */
+void metadata(const std::string &prefix, int64_t length, bool seed, int n)
 {
-    const int count = seed ? 2 : 1;
+    const int strands = seed ? 2 : 1;
     std::ofstream ann(prefix + ".ann"), amb(prefix + ".amb");
-    ann << length << ' ' << count << " 11\n";
-    if (seed) ann << "0 rchrA (null)\n0 8 0\n0 fchrA (null)\n8 8 0\n";
-    else ann << "0 chrA (null)\n0 8 0\n";
-    amb << length << ' ' << count << " 0\n";
+    ann << length << ' ' << n * strands << " 11\n";
+    int64_t left = length / strands, offset = 0;
+    for (int i = 0; i < n; ++i) {
+        const int64_t len = left < (1LL << 30) ? left : 1LL << 30;
+        for (int k = 0; k < strands; ++k, offset += len)
+            ann << "0 " << (seed ? (k ? "f" : "r") : "") << "chr" << i << " (null)\n"
+                << offset << ' ' << len << " 0\n";
+        left -= len;
+    }
+    amb << length << ' ' << n * strands << " 0\n";
 }
 
-void small_index(const std::string &prefix, bool seed)
+void small_index(const std::string &prefix, bool seed, int n)
 {
-    metadata(prefix, seed ? 16 : 8, seed);
+    metadata(prefix, seed ? 16 : 8, seed, n);
     std::ofstream pac(prefix + ".pac", std::ios::binary);
     const std::string packed(seed ? 6 : 4, '\0');
     pac.write(packed.data(), packed.size());
@@ -128,21 +139,24 @@ int main()
     reads << "@r\nACGT\n+\nIIII\n";
     reads.close();
     bool ok = true;
-    for (const int64_t length : {1LL << 48, 1LL << 36}) {
-        small_index(prefix, false);
-        small_index(seed, true);
-        metadata(prefix, length, false);
-        ok = refuses(prefix, err, Load::Stage, "inconsistent reference length") && ok;
-        ok = refuses(prefix, err, Load::Mem, "inconsistent reference length") && ok;
-        ok = refuses(prefix, err, Load::Pac, ".pac is") && ok;
-        small_index(prefix, false);
-        metadata(seed, length, true);
-        ok = refuses(prefix, err, Load::Stage, "inconsistent reference length") && ok;
-    }
+    const int n = 64; // of 2^30 bases each, they tile 2^36
+    small_index(prefix, false, n);
+    small_index(seed, true, n);
+    metadata(prefix, 1LL << 36, false, n);
+    ok = refuses(prefix, err, Load::Stage, "inconsistent reference length") && ok;
+    ok = refuses(prefix, err, Load::Mem, "inconsistent reference length") && ok;
+    ok = refuses(prefix, err, Load::Pac, ".pac is") && ok;
+    small_index(prefix, false, n);
+    metadata(seed, 1LL << 36, true, n);
+    ok = refuses(prefix, err, Load::Stage, "inconsistent reference length") && ok;
     // Matching header lengths alone are insufficient: the seed FM file is small.
-    metadata(prefix, 1LL << 35, false);
-    metadata(seed, 1LL << 36, true);
+    metadata(prefix, 1LL << 35, false, n);
     ok = refuses(prefix, err, Load::Stage, "do not belong together") && ok;
+    // A length the contigs do not add up to is refused as the .ann is read.
+    small_index(seed, true, n);
+    metadata(prefix, 1LL << 48, false, 1);
+    for (const Load load : {Load::Stage, Load::Mem, Load::Pac})
+        ok = refuses(prefix, err, load, "the contig lengths add up to") && ok;
     if (ok) puts("PASS: meth metadata rejects inconsistent lengths before large allocations");
     return ok ? 0 : 1;
 }

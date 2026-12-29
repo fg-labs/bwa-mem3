@@ -282,6 +282,17 @@ void indexEle::bwa_idx_load_ele_from_shm(uint8_t *base, size_t len, bool load_pa
         }
     }
 
+    /* The checks bns_restore makes on the .ann and .amb: a segment staged
+     * before the stager made them can hold a table a disk load refuses. */
+    {
+        char why[BNS_MAX_NAME + 128];
+        if (!bns_anns_ok(idx->bns, why, sizeof(why)) || !bns_ambs_ok(idx->bns, why, sizeof(why))) {
+            fprintf(stderr, "ERROR! the index staged in shared memory is corrupt: %s. Drop it with `bwa-mem3 shm -d`, "
+                    "and rebuild the index if a load from disk refuses it too\n", why);
+            exit(EXIT_FAILURE);
+        }
+    }
+
     /* pac aliased into shm. The on-disk loader allocates a dedicated buffer;
      * here we just point at the segment. The size sanity check ensures the
      * segment matches what bns->l_pac demands. Skipped under !load_pac (D3

@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "bntseq.h"
+#include "bns_contig_check.h"
 #include "bwa.h"
 #include "bwt.h"
 #include "utils.h"
@@ -114,7 +115,7 @@ static std::string meth_dict_path(const std::string& prefix)
 
 /* Read and validate the whole source before touching any destination. zlib can
  * report a truncated gzip stream as EOF to kseq, so check both error channels.
- * Returns -2 when a contig is too long, which bns_contig_too_long has reported. */
+ * Returns -2 when a contig cannot be indexed, which BnsContigCheck has reported. */
 static int64_t fasta_count_bases(const char *fa)
 {
     gzFile in = gzopen(fa, "r");
@@ -122,21 +123,23 @@ static int64_t fasta_count_bases(const char *fa)
     kseq_t *seq = kseq_init(in);
     int64_t total = 0;
     int64_t kr; // kseq_read returns the length, which an int would truncate
-    bool too_long = false;
+    bool refused = false;
+    BnsContigCheck contigs(/*meth=*/true);
     while ((kr = kseq_read(seq)) >= 0) {
-        // Count what bns_fasta2bntseq packs, so a reference of only whitespace is refused here,
+        // Count what bns_fasta2bntseq packs, so a contig of only whitespace is refused here,
         // before any existing output is removed.
         seq->seq.l = bns_seq_strip_space(seq->seq.s, seq->seq.l);
+        if (seq->seq.l == 0 && bns_gz_failed(in)) break; // a cut-off record, not an empty one
         if (seq->seq.l > (size_t)((INT64_MAX / 12 - 1) / 4 - total)) { kr = -2; break; }
         const bns_fasta_header_t h = bns_fasta_header(seq->name.s, seq->name.l, seq->comment.s, seq->comment.l);
-        if (bns_contig_too_long(h, seq->seq.l)) { too_long = true; break; }
+        if (!contigs.ok(h, seq->seq.l)) { refused = true; break; }
         total += (int64_t)seq->seq.l;
     }
     int ze;
     gzerror(in, &ze);
     kseq_destroy(seq);
     int close_rc = gzclose(in);
-    if (too_long) return -2;
+    if (refused) return -2;
     return kr < -1 || (ze != Z_OK && ze != Z_STREAM_END) || close_rc != Z_OK ? -1 : total;
 }
 
@@ -245,9 +248,9 @@ static bool plain_index_outputs_ok(const char *fa, const char *prefix, bool forc
 }
 
 /* Convert into private scratch, checking parser, gzip, write and close errors.
- * The reference is read again here, after fasta_count_bases, so refuse a
- * too-long contig here as well: the existing index is removed only after this
- * returns, and the seed pack reads what this writes. */
+ * The reference is read again here, after fasta_count_bases, so check its
+ * contigs here as well: the existing index is removed only after this returns,
+ * and the seed pack reads what this writes. */
 static bool meth_write_seed_fasta(const char *fa, const std::string& conv)
 {
     gzFile in = gzopen(fa, "r");
@@ -261,15 +264,17 @@ static bool meth_write_seed_fasta(const char *fa, const std::string& conv)
     fprintf(stderr, "[bwa_index:--meth] writing fresh seed FASTA %s\n", conv.c_str());
     kseq_t *seq = kseq_init(in);
     int64_t kr; // kseq_read returns the length, which an int would truncate
-    bool too_long = false;
+    bool refused = false;
+    BnsContigCheck contigs(/*meth=*/true);
     while ((kr = kseq_read(seq)) >= 0) {
         // The seed FASTA (kept as <prefix>.meth.fa) carries the bases the index packs, wrapped
         // at 100 bases a line.
         seq->seq.l = bns_seq_strip_space(seq->seq.s, seq->seq.l);
+        if (seq->seq.l == 0 && bns_gz_failed(in)) break; // a cut-off record, not an empty one
         // The name the original index stores for this record (`> chr1 x` is `chr1`), so that
         // bns_meth_seed_mismatch finds r<name> and f<name>.
         const bns_fasta_header_t h = bns_fasta_header(seq->name.s, seq->name.l, seq->comment.s, seq->comment.l);
-        if (bns_contig_too_long(h, seq->seq.l)) { too_long = true; break; }
+        if (!contigs.ok(h, seq->seq.l)) { refused = true; break; }
         for (size_t i = 0; i < seq->seq.l; ++i) {
             char c = seq->seq.s[i];
             if (c >= 'a' && c <= 'z') seq->seq.s[i] = (char)(c - 'a' + 'A');
@@ -285,7 +290,7 @@ static bool meth_write_seed_fasta(const char *fa, const std::string& conv)
     kseq_destroy(seq);
     if (gzclose(in) != Z_OK) ok = false;
     if (fclose(out) != 0) ok = false;
-    if (too_long) return false; // bns_contig_too_long has reported it
+    if (refused) return false; // BnsContigCheck has reported it
     if (!ok) {
         fprintf(stderr, "ERROR: failed reading or writing methylation conversion\n");
         return false;

@@ -1,6 +1,7 @@
 // Unit tests for bns_restore_core's handling of malformed .ann/.amb headers and
-// of long .ann comment lines, for the ALT names bns_restore flags from the .alt
-// file, and for bns_alt_path, the .alt path it reads.
+// of long .ann comment lines, for its checks of the contig table and holes, for the ALT
+// names bns_restore flags from the .alt file, for bns_alt_path, the .alt path it reads, and
+// for the contigs bns_fasta2bntseq refuses.
 //
 // The counts and lengths in the .ann ("l_pac n_seqs seed") and .amb ("l_pac
 // n_seqs n_holes") headers come straight from files on disk, so a value out of
@@ -133,6 +134,127 @@ TEST_CASE("bns_restore_core rejects an out-of-range or inconsistent header") {
             "corrupt index " + (c.in_amb ? fx.amb : fx.ann) + ": " + c.message;
         CHECK(fx.child_stderr().find(expected) != std::string::npos);
     }
+}
+
+TEST_CASE("bns_restore_core rejects a contig table that does not describe one reference") {
+    // Names must be unique (each is one SAM @SQ line), and the contigs must tile
+    // [0, l_pac) in order: a moved offset used to change records with exit 0.
+    struct Case {
+        const char *what, *ann, *amb;
+        bool in_amb;
+        const char *message;  // follows "corrupt index <file>: "
+    };
+    const Case cases[] = {
+        {"repeated name", "20 2 11\n0 c (null)\n0 10 0\n0 c (null)\n10 10 0\n", "20 2 0\n", false,
+         "contig name 'c' appears more than once"},
+        {"first offset not 0", "20 2 11\n0 a (null)\n10 10 0\n0 b (null)\n10 10 0\n", "20 2 0\n", false,
+         "contig 'a' has offset 10 and length 10, but the contigs before it end at 0"},
+        {"gap between contigs", "30 2 11\n0 a (null)\n0 10 0\n0 b (null)\n20 10 0\n", "30 2 0\n", false,
+         "contig 'b' has offset 20 and length 10, but the contigs before it end at 10"},
+        {"negative length", "0 2 11\n0 a (null)\n0 -10 0\n0 b (null)\n-10 10 0\n", "0 2 0\n", false,
+         "contig 'a' has a negative length (-10)"},
+        {"lengths short of l_pac", "25 2 11\n0 a (null)\n0 10 0\n0 b (null)\n10 10 0\n", "25 2 0\n", false,
+         "the contig lengths add up to 20, not the reference length 25"},
+        {"hole past the end", "20 1 11\n0 a (null)\n0 20 1\n", "20 1 1\n18 5 N\n", true,
+         "hole 0 (offset 18, length 5) is empty or outside the reference (20 bases)"},
+        {"hole at a negative offset", "20 1 11\n0 a (null)\n0 20 1\n", "20 1 1\n-1 1 N\n", true,
+         "hole 0 (offset -1, length 1) is empty or outside the reference (20 bases)"},
+        {"empty hole", "20 1 11\n0 a (null)\n0 20 1\n", "20 1 1\n5 0 N\n", true,
+         "hole 0 (offset 5, length 0) is empty or outside the reference (20 bases)"},
+        {"hole of negative length", "20 1 11\n0 a (null)\n0 20 1\n", "20 1 1\n5 -3 N\n", true,
+         "hole 0 (offset 5, length -3) is empty or outside the reference (20 bases)"},
+        {"holes out of order", "20 1 11\n0 a (null)\n0 20 2\n", "20 1 2\n9 2 N\n3 2 N\n", true,
+         "hole 1 (offset 3, length 2) starts before the end of hole 0 (11)"},
+        {"overlapping holes", "20 1 11\n0 a (null)\n0 20 2\n", "20 1 2\n3 5 N\n7 2 R\n", true,
+         "hole 1 (offset 7, length 2) starts before the end of hole 0 (8)"},
+    };
+    for (const Case &c : cases) {
+        SUBCASE(c.what) {
+            IndexFixture fx(c.ann, c.amb);
+            const int status = fx.load(never_reached);
+            REQUIRE(WIFEXITED(status));
+            CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+            const std::string expected = "corrupt index " + (c.in_amb ? fx.amb : fx.ann) + ": " + c.message +
+                                         ". Rebuild it from the FASTA with `bwa-mem3 index --force`";
+            CHECK(fx.child_stderr().find(expected) != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("bns_restore_core loads an empty contig and holes that touch the ends and each other") {
+    // An older build indexed an empty record, and such an index must still load.
+    IndexFixture fx("20 3 11\n0 a (null)\n0 10 2\n0 e (null)\n10 0 0\n0 b (null)\n10 10 1\n",
+                    "20 3 3\n0 3 N\n3 1 R\n19 1 N\n");
+    const int status = fx.load([](const bntseq_t *bns) {
+        return bns->n_seqs == 3 && bns->anns[1].len == 0 && bns->anns[2].offset == 10 && bns->n_holes == 3 ? 0 : 4;
+    });
+    CAPTURE(fx.child_stderr());
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("a repeated name in a --meth seed index is reported as the seed's") {
+    IndexFixture fx("", "");  // only its directory and stderr file are used
+    fx.dir.write("ref.meth.ann", "20 2 11\n0 rx (null)\n0 10 0\n0 rx (null)\n10 10 0\n");
+    fx.dir.write("ref.meth.amb", "20 2 0\n");
+    const std::string prefix = fx.dir.file("ref.meth");
+    const int status = bwa_tests::run_in_child([&prefix] { bns_restore_metadata(prefix.c_str()); }, fx.err.c_str());
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+    const std::string text = fx.child_stderr();
+    CHECK(text.find("contig name 'rx' appears more than once") != std::string::npos);
+    CHECK(text.find("twice, with an r and an f before its name") != std::string::npos);
+}
+
+TEST_CASE("bns_fasta2bntseq refuses an empty contig and a repeated contig name") {
+    // Either gives a SAM header samtools refuses (LN:0, or two @SQ lines with one SN). Names
+    // are compared as a load reads them back, or the index would build and then never load: an
+    // empty name comes back as (null), and one longer than BNS_MAX_NAME loses the rest. The
+    // message names the contig as the index would, so `> e1` is 'e1'.
+    const std::string longest(BNS_MAX_NAME, 'n');
+    const struct {
+        const char *what;
+        std::string fasta, message;
+    } cases[] = {
+        {"empty contig", ">a\nACGT\n>e0\n>b\nACGT\n", "contig 'e0' has no bases"},
+        {"empty contig, blank after >", ">a\nACGT\n> e1 x\n>b\nACGT\n", "contig 'e1' has no bases"},
+        {"empty contig, no name", ">a\nACGT\n>\n>b\nACGT\n", "contig '(null)' has no bases"},
+        {"contig of only whitespace", ">a\nACGT\n>w\n \t \n\r\n>b\nACGT\n", "contig 'w' has no bases"},
+        {"repeated name", ">c\nACGT\n>c\nACGT\n", "contig name 'c' appears more than once"},
+        {"repeated name, blank after >", ">c\nACGT\n> c\nACGT\n", "contig name 'c' appears more than once"},
+        {"no name and (null)", ">\nACGT\n>(null)\nACGT\n", "contig name '(null)' appears more than once"},
+        {"names alike in the characters kept", ">" + longest + "a\nACGT\n>" + longest + "b\nACGT\n",
+         "contig name '" + longest + "' appears more than once"},
+    };
+    for (const auto &c : cases) {
+        SUBCASE(c.what) {
+            IndexFixture fx("", "");  // only its directory and stderr file are used
+            fx.dir.write("new.fa", c.fasta);
+            const std::string fa = fx.dir.file("new.fa"), prefix = fx.dir.file("new");
+            const int status = bwa_tests::run_in_child([&fa, &prefix] {
+                bns_fasta2bntseq(gzopen(fa.c_str(), "r"), prefix.c_str());
+            }, fx.err.c_str());
+            REQUIRE(WIFEXITED(status));
+            CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+            CHECK(fx.child_stderr().find("ERROR: " + c.message) != std::string::npos);
+            for (const char *suffix : {".pac", ".ann", ".amb"})
+                CHECK(access((prefix + suffix).c_str(), F_OK) != 0);
+        }
+    }
+}
+
+TEST_CASE("bns_fasta2bntseq packs contigs whose names differ only in the last character kept") {
+    const std::string stem(BNS_MAX_NAME - 1, 'n');
+    IndexFixture fx("", "");  // only its directory and stderr file are used
+    fx.dir.write("new.fa", ">" + stem + "a\nACGT\n>" + stem + "b\nACGT\n");
+    const std::string fa = fx.dir.file("new.fa"), prefix = fx.dir.file("new");
+    const int status = bwa_tests::run_in_child([&] {
+        bns_fasta2bntseq(gzopen(fa.c_str(), "r"), prefix.c_str());
+        bntseq_t *bns = bns_restore(prefix.c_str());
+        _exit(bns->n_seqs == 2 && bns->anns[0].name == stem + "a" && bns->anns[1].name == stem + "b" ? 0 : 3);
+    }, fx.err.c_str());
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
 }
 
 TEST_CASE("bns_restore_core loads an .ann comment that exactly fills the read buffer") {

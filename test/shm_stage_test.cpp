@@ -15,6 +15,7 @@
 #include "bwa_shm.h"
 #include "framework/stderr_capture.h"
 #include "framework/temp_dir.h"
+#include "framework/temp_index.h"
 #include "framework/scoped_env.h"
 
 #include <algorithm>
@@ -3196,6 +3197,21 @@ bool load_takes(uint8_t *buf, uint64_t len) {
     return exited(status, 0);
 }
 
+// 13a2. A 1 GB index with a hole a BNS load refuses (bns_ambs_ok) fails the section
+//       checks. The index of 13b has no hole, so this one is built here.
+void check_staged_hole() {
+    bwa_tests::TempIndex index({{"h", std::string(20, 'A') + std::string(5, 'N') + std::string(35, 'C')}});
+    uint64_t len = 0;
+    uint8_t *buf = NULL;
+    CHECK(bwa_shm_pack_from_disk(index.prefix().c_str(), &buf, &len) == 0);
+    struct Free { uint8_t *p; ~Free() { free(p); } } release{buf};
+    CHECK(index_sections_ok(buf));
+    const bwa_shm_section_t *ambs = section_entry(buf, BWA_SHM_SEC_BNS_AMBS);
+    CHECK(ambs != NULL && ambs->size == sizeof(bntamb1_t));
+    ((bntamb1_t *)(buf + ambs->offset))->offset = 58;
+    CHECK(!index_sections_ok(buf));
+}
+
 // 13b. The section checks that attach (and `shm -l`, and a stage) apply to a
 //      1 GB index know every checkpoint layout: each packed layout passes,
 //      and fails when its header names another layout or an unknown version,
@@ -3205,7 +3221,8 @@ bool load_takes(uint8_t *buf, uint64_t len) {
 //      (FMI_CP_LAYOUT's span size or wide flag, wide counts in the low-memory
 //      layout, a least sampled value in FMI_TSA_META outside [0, ref_len), a
 //      sentinel row the text-sampled SA does not mark with value 0), or
-//      when its FM-index rows are not 2 * l_pac + 1 of its BNS reference.
+//      when its FM-index rows are not 2 * l_pac + 1 of its BNS reference, or
+//      its contigs do not tile that reference.
 //      The low-memory layout's SA_MS and SA_LS are not read. Every verdict but
 //      the version's (an attach check), the TSA alignment's (the load reads
 //      those sections as they lie) and the BNS length's is also the shm load's
@@ -3257,11 +3274,38 @@ void check_layout_sections() {
                                 offsetof(bntseq_t, l_pac);
             int64_t l_pac = 0;
             std::memcpy(&l_pac, buf + at, sizeof l_pac);
+            // The last contig changes with it, so that the contigs still tile the reference.
+            const bwa_shm_section_t *anns = section_entry(buf, BWA_SHM_SEC_BNS_ANNS);
+            CHECK(anns != NULL && anns->size >= sizeof(bntann1_t));
+            const uint64_t last_at = anns->offset + anns->size - sizeof(bntann1_t);
+            bntann1_t last;
+            std::memcpy(&last, buf + last_at, sizeof last);
             for (const int64_t bad : {l_pac + 1, l_pac - 1, (int64_t)0x7fffffffffLL}) {
+                bntann1_t resized = last;
+                resized.len = (int32_t)std::min<int64_t>(last.len + (bad - l_pac), INT32_MAX);
+                std::memcpy(buf + last_at, &resized, sizeof resized);
                 std::memcpy(buf + at, &bad, sizeof bad);
                 CHECK(!index_sections_ok(buf));
             }
+            std::memcpy(buf + last_at, &last, sizeof last);
             std::memcpy(buf + at, &l_pac, sizeof l_pac);
+            expect(true);
+        }
+        {   // A contig table a BNS load refuses (bns_anns_ok): the first contig must
+            // start at 0 and none has a negative length. As for the BNS length, the
+            // load's own check is not run here (test/unit/test_shm_contig_table.cpp).
+            const bwa_shm_section_t *anns = section_entry(buf, BWA_SHM_SEC_BNS_ANNS);
+            CHECK(anns != NULL && anns->size >= sizeof(bntann1_t));
+            bntann1_t was, bad;
+            std::memcpy(&was, buf + anns->offset, sizeof was);
+            for (const bool offset : {true, false}) {
+                bad = was;
+                if (offset) bad.offset = 10;
+                else bad.len = -bad.len;
+                std::memcpy(buf + anns->offset, &bad, sizeof bad);
+                CHECK(!index_sections_ok(buf));
+            }
+            std::memcpy(buf + anns->offset, &was, sizeof was);
             expect(true);
         }
         // A checkpoint layout is independent of the common segment version.
@@ -3777,6 +3821,7 @@ int main(int argc, char *argv[]) {
         check_early_exit();
         check_attach_need_pac();
         check_compact_warns_only_on_complete();
+        check_staged_hole();
         check_layout_sections();
         check_legacy_names();
         // Expects its segment gone, so it runs even where the kernel removes

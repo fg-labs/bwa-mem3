@@ -304,9 +304,9 @@ for mode in ordinary meth; do
 done
 echo 'PASS: a prefix too long for the staged paths is refused (ordinary and --meth)'
 
-# A reference whose sequence lines hold only whitespace has no bases. The --meth
-# preflight must count it as empty and refuse it before removing any output, as it
-# does a header-only reference; the plain build refuses it after packing in staging.
+# A record whose sequence lines hold only whitespace has no bases, and is refused as
+# an empty record is: by the --meth preflight before any output is removed, and by the
+# plain build while it packs in staging.
 printf '>chrW\n  \t \n\r\n' > blank.fa
 cp blank.fa saved-blank
 mkdir ws-meth ws-plain ws-only
@@ -334,9 +334,9 @@ refuse_blank() {
         cmp "$kept" "$dir/${kept##*/}" || fail "index $* on a whitespace-only reference changed ${kept##*/}"
     done
 }
-refuse_blank ws-meth 'cannot read a nonempty reference' --meth --force
-refuse_blank ws-only 'cannot read a nonempty reference' --meth --meth-only --force
-refuse_blank ws-plain 'no bases to index' --force
+refuse_blank ws-meth "contig 'chrW' has no bases" --meth --force
+refuse_blank ws-only "contig 'chrW' has no bases" --meth --meth-only --force
+refuse_blank ws-plain "contig 'chrW' has no bases" --force
 # With no index at the prefix, --meth-only writes nothing (it used to leave a
 # 0-base .ann/.amb/.pac behind).
 mkdir ws-new
@@ -344,6 +344,45 @@ if "$BIN" index -t 1 --meth --meth-only -p ws-new/ref blank.fa > blank.out 2> bl
     fail 'index --meth --meth-only indexed a whitespace-only reference'
 fi
 [[ -z $(find ws-new -type f) ]] || fail 'index --meth --meth-only on a whitespace-only reference wrote files'
+# A reference with no record at all never reaches the contig check.
+: > no-records.fa
+if "$BIN" index -t 1 --meth --force -p ws-meth/ref no-records.fa > blank.out 2> blank.err; then
+    fail 'index --meth indexed a reference with no records'
+fi
+grep -qF 'cannot read a nonempty reference' blank.err || {
+    cat blank.err >&2
+    fail 'index --meth on a reference with no records: expected the nonempty-reference error'
+}
 cmp blank.fa saved-blank || fail 'a refused whitespace-only build changed its input'
 echo 'PASS: a whitespace-only reference is refused before any existing output is removed'
+# A repeated name or a record with no bases is refused before any output is
+# removed or written, naming the contig as the index would (`> chrE` is chrE).
+printf '>chrR\nACGTTGCA\n>chrR\nTTGCAACG\n' > repeated.fa
+printf '>chrA\nACGTTGCA\n>chrE\n>chrB\nTTGCAACG\n' > empty.fa
+printf '>chrA\nACGTTGCA\n> chrE desc\n' > blank-led.fa
+for mode in "" "--meth" "--meth --meth-only"; do
+    read -r -a flags <<< "$mode"
+    rm -rf held keep-held absent
+    mkdir held absent
+    index ${flags[@]+"${flags[@]}"} -p held/ref a.fa
+    cp -R held keep-held
+    for input in repeated empty blank-led; do
+        case $input in
+            repeated) want="contig name 'chrR' appears more than once" ;;
+            *) want="contig 'chrE' has no bases" ;;
+        esac
+        for dir in held absent; do
+            if "$BIN" index --force -t 1 ${flags[@]+"${flags[@]}"} -p "$dir/ref" "$input.fa" > contig.out 2> contig.err; then
+                fail "index $mode accepted $input.fa"
+            fi
+            grep -qF "ERROR: $want" contig.err || {
+                cat contig.err >&2
+                fail "index $mode on $input.fa: expected '$want'"
+            }
+        done
+        diff -r held keep-held > /dev/null || fail "index $mode refusing $input.fa changed the existing index"
+        [[ -z $(ls -A absent) ]] || fail "index $mode refusing $input.fa left files behind: $(ls -A absent)"
+    done
+done
+echo 'PASS: a repeated or empty contig is refused with every output left as it was (ordinary, --meth, --meth-only)'
 echo 'PASS: index_overwrite'

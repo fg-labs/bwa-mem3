@@ -292,7 +292,7 @@ otherwise why `mem` will not attach to it:
   `--huge-pages` and its 1 GB segment is another program's, belongs to another
   IPC namespace, is not the size its stub records, or does not hold the complete
   index its stage packed (its header, and every section a load reads, of the
-  size that load requires);
+  size that load requires and holding a contig table it accepts);
 - `old-name`: an earlier release staged it under upstream bwa's names (see
   [`-d`](#-d--destroy-all-segments)). Upstream bwa's own indices are not listed.
 
@@ -855,4 +855,4 @@ above).
 
 ## Structural validation before staging
 
-Staging checks FM-index lengths and sizes against the reference metadata, validates any trailing SA-rate tag, and checks the packed reference's size and length remainder when it is included. `shm --meth` additionally checks seed/original contig metadata. This is not a sequence-content check and cannot detect all same-length mixed sets. A rejected set stages nothing: recopy the complete files or rebuild from the original FASTA with `index --force` (add `--meth` for methylation), dropping any old staged copy with `shm -d` first. Existing bwa-mem2 indexes remain usable without conversion.
+Staging checks FM-index lengths and sizes against the reference metadata, validates any trailing SA-rate tag, and checks the packed reference's size and length remainder when it is included. It also refuses a repeated contig name, contigs that do not tile the reference, and ambiguous-base runs outside it or out of order ([#1000](https://github.com/fg-labs/bwa-mem3/pull/1000)). `shm --meth` additionally checks seed/original contig metadata. This is not a sequence-content check and cannot detect all same-length mixed sets. A rejected set stages nothing: recopy the complete files or rebuild from the original FASTA with `index --force` (add `--meth` for methylation), dropping any old staged copy with `shm -d` first. Existing bwa-mem2 indexes remain usable without conversion, unless a contig name repeats or a contig is longer than 2,147,483,647 bases.

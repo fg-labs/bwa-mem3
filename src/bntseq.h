@@ -220,12 +220,17 @@ extern "C" {
 	/* The most bases one contig of an index can have: the .ann stores a contig's length as
 	 * int32_t, and a SAM @SQ LN cannot be longer either. */
 #define BNS_MAX_CONTIG_LEN INT32_MAX
-	/* Nonzero, after printing why to stderr, when the contig headed `h` of `len` bases is
-	 * longer than an index contig can be; the message has the name the index would store.
-	 * bns_fasta2bntseq and the `index --meth` preflight and seed FASTA writer all ask it, so
-	 * they refuse the same contigs with the same message. */
-	int bns_contig_too_long(bns_fasta_header_t h, size_t len);
-	/* Unit-test seam: set the limit bns_contig_too_long checks (BNS_MAX_CONTIG_LEN restores
+	/* The checks every load of an index makes on its contig table, from the .ann or a staged
+	 * segment: names are unique (each is one SAM @SQ line), and the contigs tile [0, l_pac) in
+	 * order, none with a negative length (an empty one is allowed: older indexes have them).
+	 * Reads l_pac, n_seqs and anns. Returns 1, or 0 with what is wrong in `why`, which must not
+	 * be NULL. */
+	int bns_anns_ok(const bntseq_t *bns, char *why, size_t why_size);
+	/* The same for the holes, from the .amb or a staged segment: each lies inside
+	 * [0, l_pac), has a positive length and starts no earlier than the one before it ends
+	 * (bns_iter_ambi searches them by offset). Reads l_pac, n_holes and ambs. */
+	int bns_ambs_ok(const bntseq_t *bns, char *why, size_t why_size);
+	/* Unit-test seam: set the limit BnsContigCheck checks (BNS_MAX_CONTIG_LEN restores
 	 * it), so a test reaches the refusal through its real callers with a small FASTA.
 	 * Production code never calls it. */
 	void bns_set_max_contig_len_for_test(int64_t len);

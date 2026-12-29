@@ -6,8 +6,9 @@
 // That is only byte-identical if bns_pos_in_rid(pos_f, rid) is exactly
 // `bns_pos2rid(pos_f) == rid`, and if the hinted fetches return what the
 // unhinted ones do for ANY hint -- right, wrong, or out of range. These tests
-// pin both, on layouts with zero-length contigs, gaps between contigs (offsets
-// from an .ann are not required to be back to back) and the last contig.
+// pin both, on layouts with zero-length contigs, gaps between contigs (which a
+// loaded index cannot have, as bns_anns_ok refuses them, but the functions
+// tested here take) and the last contig.
 
 #include "doctest/doctest.h"
 

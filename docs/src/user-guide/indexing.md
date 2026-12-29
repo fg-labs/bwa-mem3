@@ -26,7 +26,11 @@ expect roughly 11 GB total across all four files.
 >
 > - **From `bwa-mem2`:** an index built by `bwa-mem2 index` works as-is — no
 >   rebuild, for ordinary (non-`--meth`) alignment. This is a supported
->   compatibility guarantee, not an accident of the format. `mem` reads the
+>   compatibility guarantee, not an accident of the format. The exception is an
+>   index whose FASTA repeats a contig name or has a contig longer than
+>   2,147,483,647 bases, which is refused and must be rebuilt from a corrected
+>   FASTA ([#1000](https://github.com/fg-labs/bwa-mem3/pull/1000)).
+>   `mem` reads the
 >   bwa-mem2 `.amb`, `.ann`, `.pac` and `.bwt.2bit.64`, and does not need
 >   `.0123` (it is never opened; pac-fetch,
 >   [#177](https://github.com/fg-labs/bwa-mem3/pull/177)). A bwa-mem2
@@ -270,6 +274,6 @@ same on-disk layout.
 
 ## Structural consistency checks
 
-`mem`, `shm` staging and `re-sa` reject malformed FM-index sizes or sample-rate tags and reference-length disagreements between the FM-index and `.ann`. When a packed reference is used, its size and trailing length remainder must agree with `.ann`. `mem --meth` and `shm --meth` also compare the original and seed contig metadata. These are cheap structural sanity checks, not content fingerprints: different sequences with the same lengths and compatible names can pass. No on-disk format change or new manifest is required, and legacy untagged bwa-mem2 indexes remain supported.
+`mem`, `shm` staging and `re-sa` reject malformed FM-index sizes or sample-rate tags and reference-length disagreements between the FM-index and `.ann`. When a packed reference is used, its size and trailing length remainder must agree with `.ann`. Contig names must be unique, the contigs must tile the reference, and ambiguous-base runs must lie inside it in order ([#1000](https://github.com/fg-labs/bwa-mem3/pull/1000)). `mem --meth` and `shm --meth` also compare the original and seed contig metadata. These are cheap structural sanity checks, not content fingerprints: different sequences with the same lengths and compatible names can pass. No on-disk format change or new manifest is required, and legacy untagged bwa-mem2 indexes remain supported.
 
 For a refused set, copy the complete index again or rebuild from the original FASTA with `index --force` (`index --meth --force` for methylation). Drop a staged copy with `shm -d` before rebuilding and staging again.
