@@ -65,7 +65,7 @@ Correctness fixes marked "also under `--compat`" in the [changes catalog](correc
 apply here too; one concerns ordinary input, interleaved `-p` input with both pairs and unpaired
 reads ([details](correctness.md#-p-split-a-pair-at-a-batch-boundary-after-an-unpaired-read-pr-971)).
 
-Two things to know:
+Three things to know:
 
 - **The two targets are not interchangeable.** bwa and bwa-mem2 diverged from each other on the
   very fields `--compat` shapes (bwa gained a default `@HD` and the `MQ:i` tag after bwa-mem2
@@ -84,6 +84,14 @@ Two things to know:
   bases too far left; latent on hg38 but reachable on small or custom references. This is why some or all
   alignments *can* differ between the two compat targets, and between
   `--compat=bwa-mem2` and plain — depending on `-W` and the input — beyond tags and header.
+- **Some bug fixes apply under `--compat` too.** The
+  [divergence list](equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture) marks
+  each one "all targets including both `--compat` targets"; on the input a fix reaches, neither
+  target matches its upstream. One is the `.alt` reader: a `.alt` file of bare names whose last
+  line has no final newline now flags that last name ALT, where both upstreams drop it
+  ([#1009](https://github.com/fg-labs/bwa-mem3/pull/1009)). A whole SAM-format `.alt`, such as
+  GRCh38's, is read as before; one cut off inside its first QNAME is read as bare names (see
+  [Equivalence → Methylation ALT projection](equivalence.md#methylation-alt-projection)).
 
 See [`mem` → `--compat`](../cli/mem.md#--compattarget--byte-identical-output-for-another-aligner)
 for the per-target field table and
