@@ -149,7 +149,7 @@ Builds a **dual index**: the normal FM-index over the original FASTA (at the bar
 prefix), plus a converted **seed** FM-index under the `.meth` prefix, built over a
 fresh per-strand-converted FASTA (`f`-prefixed C→T and `r`-prefixed G→A doubled contigs). Use `-p PREFIX` to write both indexes elsewhere; the source directory need not be writable. The output parent directory must already exist, and the prefix must not end in `.meth`.
 
-When relocating, source `<in.fasta>.alt` is copied to `<prefix>.alt`. The source `<in.fasta>.hdr` takes precedence over its dictionary fallback (remove trailing `.gz`, then the final filename extension, and append `.dict`); the selected file is copied verbatim to `<prefix>.hdr`. No metadata is attached to converted seed contigs. Conflicting destination dictionaries or seed sidecars are rejected rather than overwritten.
+When relocating, source `<in.fasta>.alt` is copied to `<prefix>.alt`. The source `<in.fasta>.hdr` takes precedence over its dictionary fallback (remove trailing `.gz`, then the final filename extension, and append `.dict`); the selected file is copied to `<prefix>.hdr`, a `.hdr` verbatim and a dictionary without its `@HD` lines, which `mem` does not use from a dictionary ([#1043](https://github.com/fg-labs/bwa-mem3/pull/1043)). No metadata is attached to converted seed contigs. Conflicting destination dictionaries or seed sidecars are rejected rather than overwritten.
 
 By default, neither index writes an unpacked `.0123`: `mem --meth` extends against
 the original reference (whose bases it pac-fetches from `.pac`), never the seed, so

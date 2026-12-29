@@ -208,6 +208,7 @@ TEST_CASE("mem_io header: the index sidecar is <prefix>.hdr or else <baseprefix>
         const std::string sq = "@SQ\tSN:a\tLN:5\tM5:x\n@SQ\tSN:b\tLN:6";
         for (const std::string &text :
              {"@HD\tVN:1.6\n" + sq + "\n", sq + "\n@HD\tVN:1.6\tSO:unsorted\n",
+              "@HD\tVN:1.6\n" + sq + "\n@HD\tVN:1.5\tGO:query\n",
               std::string("@SQ\tSN:a\tLN:5\tM5:x\n@HD\tVN:1.6\r\n@SQ\tSN:b\tLN:6")}) {
             CAPTURE(text);
             dir.write("ref.dict", text);

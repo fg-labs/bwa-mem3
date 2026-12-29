@@ -140,18 +140,41 @@ static int64_t fasta_count_bases(const char *fa)
     return kr < -1 || (ze != Z_OK && ze != Z_STREAM_END) || close_rc != Z_OK ? -1 : total;
 }
 
-/* Copy sidecars verbatim, preserving the header reader's .hdr-over-.dict rule. */
-static bool meth_copy_file(const std::string& source, const std::string& dest)
+/* Copy a file verbatim, except that drop_HD leaves out the @HD lines of a .dict:
+ * relocated to <prefix>.hdr, it would otherwise have mem use the dictionary's
+ * @HD (bwa_load_hdr_from_index drops it from a .dict only). */
+static bool meth_copy_file(const std::string& source, const std::string& dest, bool drop_HD = false)
 {
     FILE *in = fopen(source.c_str(), "rb");
     if (!in) return false;
     FILE *out = fopen(dest.c_str(), "wb");
     if (!out) { fclose(in); return false; }
-    char buffer[65536];
-    size_t n;
     bool ok = true;
-    while ((n = fread(buffer, 1, sizeof(buffer), in)) != 0)
-        if (fwrite(buffer, 1, n, out) != n) { ok = false; break; }
+    if (drop_HD) {
+        char *line = NULL;
+        size_t cap = 0;
+        ssize_t n;
+        for (bool first = true; ok && (n = getline(&line, &cap, in)) > 0; first = false) {
+            // As the loader reads it: a byte-order mark at the start of the file is
+            // skipped, and carriage returns are ignored wherever they are.
+            ssize_t i = first && n >= 3 && memcmp(line, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0;
+            int matched = 0;
+            for (; i < n && matched < 4; ++i)
+                if (line[i] != '\r') {
+                    if (line[i] != "@HD\t"[matched]) break;
+                    ++matched;
+                }
+            if (matched == 4) continue;
+            ok = fwrite(line, 1, (size_t)n, out) == (size_t)n;
+        }
+        free(line);
+        ok = ok && feof(in);   // getline also stops, with no stream error, when out of memory
+    } else {
+        char buffer[65536];
+        size_t n;
+        while ((n = fread(buffer, 1, sizeof(buffer), in)) != 0)
+            if (fwrite(buffer, 1, n, out) != n) { ok = false; break; }
+    }
     ok = ok && !ferror(in) && !ferror(out);
     if (fclose(in) != 0) ok = false;
     if (fclose(out) != 0) ok = false;
@@ -435,7 +458,8 @@ static int meth_index_build(const char *fa, const char *prefix, bool minimal,
     if (bwa_idx_build(conv.c_str(), (dest + ".meth").c_str(), false) != 0) return 5;
     for (const auto& mapping : sidecars)
         if (!meth_same_file(mapping.first, mapping.second) &&
-            !meth_copy_file(mapping.first, mapping.second)) return 5;
+            !meth_copy_file(mapping.first, mapping.second,
+                            mapping.first == meth_dict_path(source))) return 5;
     if (keep_fasta && !meth_retain_fasta(conv, dest + ".meth.fa")) return 5;
     return 0;
 }

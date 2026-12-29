@@ -600,7 +600,8 @@ Without `--meth`, as in bwa, `-H` `@SQ` records replace the index's `@SQ` block 
 the order given. At most one `@HD` is written, always as the first line: the
 first one in `-H`, else the `<prefix>.hdr`'s, else the default, which
 `--compat=bwa-mem2` suppresses (that target then writes no `@HD`). The `@HD` of a
-`<baseprefix>.dict` is not used: it describes the dictionary, not these reads. SAM requires
+`<baseprefix>.dict` is not used: it describes the dictionary, not these reads
+([#1043](https://github.com/fg-labs/bwa-mem3/pull/1043)). SAM requires
 `@RG` and `@PG` IDs to be unique, so a sidecar `@RG` or `@PG` whose type and
 `ID` an `-R`/`-H` record also declares is dropped and only the user's record is
 written; the sidecar's other records are kept, in order. Native `--meth` instead

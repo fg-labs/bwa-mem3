@@ -1515,8 +1515,8 @@ static void remove_HD(char *s)
 // warning per file gives the count and the first such line. A non-blank .hdr
 // with no @ line warns too when it hides an existing .dict, since that .dict
 // is not read: the fallback is on opening only. A read error warns and gives
-// NULL, so a partial file is never used. A .dict's @HD is dropped: it describes
-// the dictionary, not the reads mem writes, and has no GO:query. A .hdr's is kept.
+// NULL, so a partial file is never used. A .dict's @HD is dropped, whatever it
+// says: it describes the dictionary, not the reads mem writes. A .hdr's is kept.
 char *bwa_load_hdr_from_index(const char *prefix)
 {
     if (prefix == NULL) return NULL;
@@ -1526,6 +1526,7 @@ char *bwa_load_hdr_from_index(const char *prefix)
 
     char *out = NULL;
     if (fp) {
+        const bool from_dict = std::string(prefix) + ".hdr" != path;
         kstring_t buf = { 0, 0, NULL };
         int at_start = 1, keep = 0, lead = 0;  // lead: in a dropped line's leading blanks
         long line = 0, n_malformed = 0, first_malformed = 0, n_text = 0;
@@ -1558,7 +1559,7 @@ char *bwa_load_hdr_from_index(const char *prefix)
             free(buf.s);
         } else if (buf.l > 0) {
             buf.s[buf.l] = '\0';
-            if (strcmp(path, (std::string(prefix) + ".hdr").c_str()) != 0) remove_HD(buf.s);
+            if (from_dict) remove_HD(buf.s);
             if (buf.s[0] != '\0') out = buf.s; // transfer ownership
             else free(buf.s);
         } else {
@@ -1572,7 +1573,7 @@ char *bwa_load_hdr_from_index(const char *prefix)
         if (!read_error && out == NULL && n_text > 0 && bwa_verbose >= 2) {
             char *dict = bwa_dict_path(prefix);
             struct stat st;
-            if (strcmp(path, dict) != 0 && stat(dict, &st) == 0)
+            if (!from_dict && stat(dict, &st) == 0)
                 fprintf(stderr, "[W::%s] the index header sidecar '%s' has no line that starts "
                         "with '@', so no sidecar is used; '%s' is not read while it exists\n",
                         __func__, path, dict);

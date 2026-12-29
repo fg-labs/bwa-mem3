@@ -84,15 +84,18 @@ because bwa-mem3 writes records in input read order; downstream sorting is
 always a separate step, and `GO:query` records that the records for one query
 are adjacent.
 
-The `@HD` of a `<baseprefix>.dict` is not used. A sequence dictionary describes the
-reference and holds no reads, so its `@HD` (a bare `@HD VN:1.6` from Picard) says nothing
-about how the output is grouped. The `@HD` of a `<prefix>.hdr` is used as given, so it
-should carry `SO:unsorted GO:query`.
-
-The same line is emitted on every output path — SAM text, `--bam` and
+The same default line is emitted on every output path — SAM text, `--bam` and
 `--meth`. Through 0.7.1 the BAM writers emitted `@HD VN:1.6 SO:unsorted`
 instead, so the same run produced a different `@HD` depending on `--bam`; they
 now agree, on the string upstream bwa uses.
+
+The `@HD` of a `<baseprefix>.dict` is not used
+([#1043](https://github.com/fg-labs/bwa-mem3/pull/1043)). A sequence dictionary describes the
+reference and holds no reads, so its `@HD` (a bare `@HD VN:1.6` from Picard) says nothing
+about how the output is grouped. The `@HD` of a `<prefix>.hdr` is used as it is, unless `-H`
+supplies an `@HD` or any `@SQ`, so it should carry `SO:unsorted GO:query`; one that
+`samtools dict` wrote has no `GO:query`, so add it or delete the line. `--meth` ignores a
+sidecar's `@HD`, and `--compat` does not read the sidecar.
 
 ### `@SQ`
 
