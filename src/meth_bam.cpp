@@ -701,9 +701,9 @@ int meth_mem_aln_to_bam(bam1_t *b,
      * aliases meth_xm.cpp's own thread-local scratch. */
     if (ret < 0) return -1;
 
-    /* NM to HN, shared with the --bam writer in the --meth order. D3 (PR-5):
-     * rids, p.XA and p.HN are already stated against the ORIGINAL bns, so SA
-     * and XA names need no f/r rewrite. YQ:i (--meth-mapq conversion-blind)
+    /* NM to HN, shared with the --bam writer. D3 (PR-5): rids, p.XA and p.HN
+     * are already stated against the ORIGINAL bns, so SA and XA names need no
+     * f/r rewrite. YQ:i (--meth-mapq conversion-blind)
      * is the MAPQ without the cap, under the same chimera-QC ceiling as the
      * emitted MAPQ, written only when still above it. */
     int32_t yq = -1;
@@ -712,7 +712,7 @@ int meth_mem_aln_to_bam(bam1_t *b,
         if (qc_ceiling && yq > 1) yq = 1;
         if (yq <= (int32_t)mapq) yq = -1;
     }
-    bam_aln_tag_values_t v = { mp ? (int)mp->mapq : 0, NULL, yq, 1 };
+    bam_aln_tag_values_t v = { mp ? (int)mp->mapq : 0, NULL, yq };
     if (opt->meth_chimera_qc) {
         /* The cap also applies where MQ:i and SA:Z repeat another record's MAPQ.
          * The mate's read length is its CIGAR's query length: a primary's clips

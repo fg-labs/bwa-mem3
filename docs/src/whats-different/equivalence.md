@@ -1134,7 +1134,9 @@ can select a different primary locus, and target CIGAR, `NM`, literal `MD` and
 `XM` are regenerated against the primary reference under the final hypothesis;
 `AS`/`XS` remain source-earned. `XR` retains input conversion, `XG` follows the
 final hypothesis, and `XL`/`OA` preserve source names even when `primary` omits
-ALT dictionary entries. See the
+ALT dictionary entries. `XL` and `OA` follow `RG`, `SA` and `pa`, as in SAM text
+and `--bam`; up to 0.19.0 `--meth` wrote them before those tags
+([#1055](https://github.com/fg-labs/bwa-mem3/pull/1055)). See the
 [CLI contract](../cli/mem.md#methylation-alt-projection) and
 [tag contract](../methylation/tags.md#tags-after-alt-projection).
 

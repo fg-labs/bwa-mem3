@@ -481,7 +481,7 @@ int mem_aln_to_bam(struct bam1_t *b,
         b->l_data += (int)(l_seq_bytes + l_emit);
     }
 
-    const bam_aln_tag_values_t v = { mp ? (int)mp->mapq : 0, NULL, -1, 0 };
+    const bam_aln_tag_values_t v = { mp ? (int)mp->mapq : 0, NULL, -1 };
     if (bam_writer_append_aln_tags(b, opt, bns, n_alns, list, which, &p, mp, &bs, &v) < 0) return -1;
     if (bam_writer_append_generic_aux(b, s, opt, bns, p.rid) < 0) return -1;
 
@@ -529,19 +529,6 @@ extern "C" int bam_writer_append_aln_tags(struct bam1_t *b, const mem_opt_t *opt
     if (p->score >= 0 && aux_put_i32(b, 'A', 'S', (int32_t)p->score) < 0) return -1;
     if (p->sub >= 0 && aux_put_i32(b, 'X', 'S', (int32_t)p->sub) < 0) return -1;
     if (v->yq >= 0 && aux_put_i32(b, 'Y', 'Q', v->yq) < 0) return -1;
-    /* XL:Z (the ALT a lifted hit came from) and OA:Z (--alt-project primary: a
-     * demoted read's ALT hit), written at one of two places (xl_oa_first). */
-    auto put_xl_oa = [&]() -> int {
-        if (p->alt_source_rid_plus1 > 0 && !(b->core.flag & BAM_FUNMAP)) {
-            const char *source = bns->anns[p->alt_source_rid_plus1 - 1].name;
-            if (bam_aux_append(b, "XL", 'Z', (int) bns_name_len(bns, p->alt_source_rid_plus1 - 1) + 1, (const uint8_t *) source) < 0) return -1;
-        }
-        if (p->OA != NULL) {
-            if (bam_aux_append(b, "OA", 'Z', (int) strlen(p->OA) + 1, (const uint8_t *) p->OA) < 0) return -1;
-        }
-        return 0;
-    };
-    if (v->xl_oa_first && put_xl_oa() < 0) return -1;
     if (opt->rg_id[0] && aux_put(b, 'R', 'G', 'Z', opt->rg_id, strlen(opt->rg_id) + 1) < 0) return -1;
     /* SA:Z (other primary hits) and pa:f — mirrors mem_aln2sam, which emits
      * both only for non-secondary records and in this order. */
@@ -591,7 +578,14 @@ extern "C" int bam_writer_append_aln_tags(struct bam1_t *b, const mem_opt_t *opt
             if (bam_aux_append(b, "pa", 'f', sizeof(pa_f), (const uint8_t *)&pa_f) < 0) return -1;
         }
     }
-    if (!v->xl_oa_first && put_xl_oa() < 0) return -1;
+    /* --alt-project: XL:Z, the ALT a lifted hit came from, and OA:Z, a demoted read's ALT hit */
+    if (p->alt_source_rid_plus1 > 0 && !(b->core.flag & BAM_FUNMAP)) {
+        const char *source = bns->anns[p->alt_source_rid_plus1 - 1].name;
+        if (bam_aux_append(b, "XL", 'Z', (int) bns_name_len(bns, p->alt_source_rid_plus1 - 1) + 1, (const uint8_t *) source) < 0) return -1;
+    }
+    if (p->OA != NULL) {
+        if (bam_aux_append(b, "OA", 'Z', (int) strlen(p->OA) + 1, (const uint8_t *) p->OA) < 0) return -1;
+    }
     if (p->XA != NULL) {   /* XB under -u, as in the SAM writer */
         if (bam_aux_append(b, (opt->flag & MEM_F_XB) ? "XB" : "XA", 'Z', (int)strlen(p->XA) + 1, (const uint8_t *)p->XA) < 0) return -1;
     }
