@@ -80,7 +80,9 @@ int bam_writer_push_aln(bseq1_t *s,
 /* Append two groups of aux tags that mem_aln2sam emits unconditionally from
  * the SAM-text path (so BAM and SAM carry the same auxiliary information):
  *   1. Tags parsed from `s->comment` (FASTQ-carried SAM tokens under -C; in
- *      --meth mode YS:Z/YC:Z are filtered out).
+ *      --meth mode YS:Z/YC:Z are filtered out). A token that is not
+ *      TAG:TYPE:VALUE, is B-typed, has no parsable value or has an i value
+ *      outside -2^31..2^32-1 is skipped, which is not a failure.
  *   2. XR:Z from `bns->anns[rid].anno` when MEM_F_REF_HDR is set (-V).
  *
  * Factored out so both the generic bam_writer path and the meth_bam path

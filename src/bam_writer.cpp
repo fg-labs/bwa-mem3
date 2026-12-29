@@ -217,7 +217,9 @@ int bam_writer_close(bam_writer_t *w)
  * (matching SAM's grammar); spaces are kept inside Z values, as on the SAM
  * path. Only the common scalar types (A/i/f/Z/H) are handled; B (typed array)
  * is skipped because parsing it is non-trivial and FASTQ comments effectively
- * never use it. Malformed tokens are skipped silently. */
+ * never use it. Tokens with no parsable value, and i values outside the
+ * -2^31..2^32-1 BAM can hold, are skipped silently; junk after a number is
+ * ignored, as htslib does. */
 static int append_sam_aux_tokens(struct bam1_t *b, const char *s, int meth_mode, bool ref_xr)
 {
     if (s == NULL) return 0;
@@ -260,11 +262,12 @@ static int append_sam_aux_tokens(struct bam1_t *b, const char *s, int meth_mode,
             case 'i': {
                 char *end = NULL;
                 int64_t iv = (int64_t)strtoll(val, &end, 10);
-                if (end != val) {
-                    int32_t i32 = (int32_t)iv;
-                    if (bam_aux_append(b, tag, 'i', sizeof(i32),
-                                       (const uint8_t *)&i32) < 0) return -1;
-                }
+                if (end == val || iv < INT32_MIN || iv > UINT32_MAX) break;
+                /* BAM holds the upper half of the range as I (uint32).
+                 * An int32 in range has the same 32 bits as its uint32 cast. */
+                uint32_t u32 = (uint32_t)iv;
+                if (bam_aux_append(b, tag, iv > INT32_MAX ? 'I' : 'i', sizeof(u32),
+                                   (const uint8_t *)&u32) < 0) return -1;
                 break;
             }
             case 'f': {

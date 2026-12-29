@@ -1603,6 +1603,22 @@ applies under both `--compat` targets too.
 Pinned by `test/unit/test_mem_io_sam_record.cpp` (whole records from both writers) and by the `-C`
 legs of `test/regression/mem_io_cli.sh` (SAM text, `--bam`, `--meth` and both `--compat` targets).
 
+## `-C` integer tags of 2^31 and above wrapped in `--bam` and `--meth` (PR #1018)
+
+`-C` copies FASTQ comment tokens into each record. The SAM text path appends the comment verbatim,
+but `--bam` and `--meth` (both containers) parse each token into a BAM tag, and an `i` value was cast
+to `int32_t`. BAM can hold -2^31..2^32-1, but a comment `XI:i:3000000000` came out as
+`XI:i:-1294967296`, `4294967295` as `-1` and `2147483648` as `-2147483648`.
+
+A value in -2^31..2^31-1 is still stored as a 4-byte `i`, so those records are byte-identical. A
+value in 2^31..2^32-1 is now stored as `I` (uint32), as htslib stores it, and reads back unchanged;
+a value outside that range is skipped (plain SAM text still carries it verbatim). Plain SAM text
+output is unchanged, so `--compat` SAM text is byte-identical, and `--compat --bam` gets the same
+fix. bwa 0.7.19 has no BAM writer and appends the comment as text, like the SAM path.
+
+Pinned by `aux: -C integer tags keep their value across the whole BAM range` in
+`test/unit/test_bam_aux_append_propagation.cpp`.
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1677,6 +1693,7 @@ shipped, because parity with that release is its contract (see
 | Last `.alt` name with no final newline | [#1009](https://github.com/fg-labs/bwa-mem3/pull/1009) | — | fork-only, also under `--compat` (a `.alt` of bare names with no final newline only: its last name is now flagged ALT; a whole SAM `.alt` is read as before, one cut off inside a later QNAME flags nothing for that line and warns, and one cut off inside its first QNAME is read as bare names) |
 | Whitespace inside FASTA sequence lines dropped at index time | [#1005](https://github.com/fg-labs/bwa-mem3/pull/1005) | — | fork-only (index construction; a FASTA with a space, tab or `\r` inside its sequence (a blank CRLF line leaves one) now gives an index that loads, with lengths that count bases only, where upstream's index failed every `mem`; FASTA without such bytes indexes byte-identically, except that a NUL byte that starts a sequence is now a hole of its own) |
 | A `-C` comment tag that the aligner also writes appeared twice | [#1004](https://github.com/fg-labs/bwa-mem3/pull/1004) | — | fork-only, also under `--compat` (only `-C` and `--meth` runs whose comment repeats a tag the aligner writes on that record, `-V`'s `XR:Z` included: the comment's copy is left out; everything else byte-identical by construction) |
+| `-C` integer tags of 2^31 and above wrapped in `--bam` and `--meth` | [#1018](https://github.com/fg-labs/bwa-mem3/pull/1018) | — | fork-only, also under `--compat --bam` (`--bam` and `--meth` output of `-C` comment tags with an `i` value of 2^31 or more, now `I`, or outside -2^31..2^32-1, now skipped; values in int32 range and plain SAM text output byte-identical) |
 
 ---
 
