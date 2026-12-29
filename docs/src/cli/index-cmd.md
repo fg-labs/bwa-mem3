@@ -4,6 +4,7 @@
 requires for alignment. Run it once per reference; the resulting files sit
 alongside the input FASTA and are reused for all subsequent alignment jobs.
 Existing index artifacts require `--force` before replacement (see the flag reference).
+Spaces, tabs and other whitespace inside FASTA sequence lines are dropped, not indexed as `N` holes as upstream does (see [Correctness fixes](../whats-different/correctness.md#fasta-whitespace)).
 Pass `--meth` to build a dual index — the normal index plus a converted `.meth`
 seed index — for bisulfite-seq alignment.
 
