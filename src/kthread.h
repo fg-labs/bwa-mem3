@@ -42,7 +42,6 @@
 // -------------------
 
 struct ktp_t;
-struct mem_opt_t;
 struct worker_t;
 
 typedef struct {
@@ -51,7 +50,6 @@ typedef struct {
 	int step;
 	void *data;
 	worker_t *w;
-	mem_opt_t *opt;
 	int i;
 	int running;	/* inside kt_pipeline() for `step` (guarded by ktp_t.mutex) */
 } ktp_worker_t;

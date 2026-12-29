@@ -2505,6 +2505,11 @@ jobs:
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
           bash test/regression/fixed_insert_slice_identity.sh
 
+      - name: The -p insert-size bound is not carried between batches (--fast)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/smartpe_insert_bound_per_batch.sh
+
       - name: Cohort ramp values are validated (flag and environment alike)
         # --cohort-ramp-first takes plain bases, and atoll("16M") is 16 -- a
         # positive value, so an unvalidated parse configures a 16-BYTE first
