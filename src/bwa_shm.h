@@ -255,13 +255,16 @@ extern "C" {
 	 * when the index is
 	 * already staged on other pages (it is left as it is).
 	 * Already staged: returns 0 without staging again when the complete
-	 * segment of the prefix's basename holds the requested layout and matches
-	 * the index files at `prefix`; -1, leaving it as it is, when it holds
-	 * another layout or does not match them (the comparison bwa_shm_attach
-	 * makes: another directory's index of that file name, or these files
-	 * rebuilt since the stage). When the staged segment cannot be mapped for
-	 * that comparison, returns 0 with a warning that it was not compared (a
-	 * later attach still compares it). */
+	 * segment of the prefix's basename holds the requested layout, matches
+	 * the index files at `prefix` and, with a target_sa_compx (>= 0), holds
+	 * that SA rate or the one this stage would give it; -1, leaving it as it
+	 * is, when it holds another layout or rate or does not match them (the
+	 * comparison bwa_shm_attach makes: another directory's index of that file
+	 * name, or these files rebuilt since the stage). When the staged segment
+	 * cannot be mapped for that comparison, returns 0 with a warning that it was
+	 * not compared (a later attach still compares it), or -1 with a
+	 * target_sa_compx. Decided without the stager lock or a writable registry
+	 * unless a stage of that name is in progress. */
 	int       bwa_shm_stage(const char *prefix, bool bns_only = false,
 	                        int target_sa_compx = -1,
 	                        int n_threads = 1,

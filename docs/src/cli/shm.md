@@ -586,6 +586,18 @@ rate is ignored with a warning (the disk rate is staged unchanged). The extra
 memory is real: on hg38, `-u 2` adds ~3.3 GB to the staged segment (4.125 bytes
 per added sample: a 4-byte low word and a 1-bit high part).
 
+On an index that is already staged, `-u INT` stages nothing. The checks of the
+layout, of the kind of pages and of the index files apply as without `-u`; past
+them, it succeeds when the staged rate is `INT`, or is the rate this command
+would stage: `INT` when that is denser than the on-disk rate, else the on-disk
+rate. So `-u 6` succeeds on an index staged at its on-disk rate, and `-u 2`
+still succeeds on one staged with `-u 2` after [`re-sa`](re-sa.md) has made the
+files denser. Any other staged rate fails, naming both rates, and the staged
+index is left as it is; to change it, run `shm -d` (which removes every staged
+index) and stage again. It also fails when the staged rate cannot be read, or
+when `INT` is coarser than the staged rate and the on-disk rate cannot be read.
+A stage without `-u` does not check the rate.
+
 To make the denser table permanent on disk (so every `mem` and every future
 `shm` stage picks it up with no flag, at the cost of a larger index file), use
 [`re-sa`](re-sa.md) instead — it is the on-disk counterpart of this flag.

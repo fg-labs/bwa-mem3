@@ -1385,7 +1385,7 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
 
     /* `shm -u`: a target strictly denser than disk (in [0,6]) sizes the SA
      * sections for it, and pack_into synthesizes the extra samples. Any other
-     * target warns and stages the disk rate. */
+     * target stages the disk rate (bwa_shm_stage warns once it does stage). */
     layout->sa_compx = layout->disk_sa_compx;
     if (target_sa_compx >= 0) {
         if (compact) {
@@ -1399,14 +1399,8 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
             bwa_shm_layout_free(layout);
             return -1;
         }
-        if (target_sa_compx < layout->disk_sa_compx && target_sa_compx <= 6) {
+        if (target_sa_compx < layout->disk_sa_compx && target_sa_compx <= 6)
             layout->sa_compx = target_sa_compx;
-        } else {
-            fprintf(stderr,
-                "[W::%s] -u %d ignored: not strictly denser than the on-disk SA "
-                "rate (shift %lld) or out of [0,6]; staging the disk rate\n",
-                __func__, target_sa_compx, (long long)layout->disk_sa_compx);
-        }
     }
 
     int64_t cp_occ_count = (layout->reference_seq_len >> CP_SHIFT) + 1;
@@ -2434,6 +2428,12 @@ static bool staged_cmp_path(char *out, const char *prefix, const char *suffix)
     return n >= 0 && n < PATH_MAX;
 }
 
+/* The SA sample-rate shifts of a staged index and of the files at its prefix;
+ * -1 for one that was not read. */
+struct sa_rates {
+    int64_t staged = -1, disk = -1;
+};
+
 /* Whether the FM-index staged at `base` differs from <prefix>.bwt.2bit.64:
  * true, with the reason in `why`, when the file's reference length, base
  * counts or sentinel row differ from the segment's FMI_SCALARS, when a base
@@ -2465,8 +2465,9 @@ static bool staged_cmp_path(char *out, const char *prefix, const char *suffix)
  * too long: nothing to compare, so the run uses the segment, as it always
  * has) or the segment has no usable scalars (the load reports that). Never
  * exits: the SA rate is found as detect_sa_compx finds it, without its exit on
- * a failed read. */
-static bool staged_fmi_differs(const uint8_t *base, const char *prefix, char *why, size_t why_len)
+ * a failed read. Both rates go to *rates (if given), as far as they are read. */
+static bool staged_fmi_differs(const uint8_t *base, const char *prefix, char *why, size_t why_len,
+                               sa_rates *rates)
 {
     uint64_t off = 0, size = 0;
     if (bwa_shm_section_find(base, BWA_SHM_SEC_FMI_SCALARS, &off, &size) != 0 ||
@@ -2476,6 +2477,8 @@ static bool staged_fmi_differs(const uint8_t *base, const char *prefix, char *wh
     int64_t staged[8];
     static_assert(sizeof staged == BWA_SHM_FMI_SCALARS_BYTES, "FMI_SCALARS is eight int64_t");
     std::memcpy(staged, base + off, sizeof staged);
+    const int64_t staged_compx = staged[7];
+    if (rates != NULL) rates->staged = staged_compx;
 
     char path[PATH_MAX];
     if (!staged_cmp_path(path, prefix, CP_FILENAME_SUFFIX)) return false;
@@ -2516,6 +2519,7 @@ static bool staged_fmi_differs(const uint8_t *base, const char *prefix, char *wh
         if (state == READ_OK && file.total_bytes != file_size &&
             !(compx == SA_COMPX && file.off_sa_compx_tag == file_size))
             state = READ_SHORT;
+        if (state == READ_OK && rates != NULL) rates->disk = compx;
         read_at(&disk[6], sizeof(int64_t), file.off_sentinel);
     }
     bool differs = false;
@@ -2546,7 +2550,6 @@ static bool staged_fmi_differs(const uint8_t *base, const char *prefix, char *wh
     /* The samples, when the segment holds row samples of the size its scalars
      * give (the load reports one that does not). */
     uint64_t off_ls = 0, sz_ls = 0;
-    const int64_t staged_compx = staged[7];
     if (state == READ_OK && !differs &&
         bwa_shm_section_find(base, BWA_SHM_SEC_FMI_SA_LS, &off_ls, &sz_ls) == 0 && sz_ls != 0 &&
         staged_compx >= 0 && staged_compx <= CP_SHIFT &&
@@ -2696,11 +2699,11 @@ static bool staged_bns_differs(const uint8_t *base, const char *prefix, char *wh
  * .alt exists and cannot be opened, so a prefix with no index files at all
  * matches any segment of its basename. A .bwt.2bit.64 that opens and is cut
  * short does not match. Returns true, with the reason in `why`, when they
- * differ. */
+ * differ; *rates (if given) as staged_fmi_differs. */
 static bool staged_differs_from_disk(const uint8_t *base, const char *prefix, char *why,
-                                     size_t why_len)
+                                     size_t why_len, sa_rates *rates)
 {
-    return staged_fmi_differs(base, prefix, why, why_len) ||
+    return staged_fmi_differs(base, prefix, why, why_len, rates) ||
            staged_bns_differs(base, prefix, why, why_len);
 }
 
@@ -2708,52 +2711,113 @@ static bool staged_differs_from_disk(const uint8_t *base, const char *prefix, ch
  * rethrowing when it throws (std::bad_alloc), so a caller that catches it does
  * not keep the mapping. */
 static bool staged_differs_from_disk_or_detach(uint8_t *m, size_t len, const char *prefix,
-                                               char *why, size_t why_len)
+                                               char *why, size_t why_len,
+                                               sa_rates *rates = NULL)
 {
     try {
-        return staged_differs_from_disk(m, prefix, why, why_len);
+        return staged_differs_from_disk(m, prefix, why, why_len, rates);
     } catch (...) {
         bwa_shm_detach(m, len);
         throw;
     }
 }
 
+/* Map, read-only, the index of the complete segment at idx_path whose header the
+ * caller read as `hdr` (a 1 GB stub's: its System V segment). NULL, with the
+ * cause in *why, when it cannot be mapped, is shorter than its header declares,
+ * or was staged anew since hdr was read. Release it with
+ * bwa_shm_detach(m, hdr->total_size). */
+static uint8_t *staged_map(const char *idx_path, const bwa_shm_header_t *hdr, const char **why)
+{
+    if (is_huge_stub(hdr)) {
+        void *m = huge_attach(hdr, NULL, why);
+        return m == (void *)-1 ? NULL : (uint8_t *)m;
+    }
+    const int fd = shm_open(idx_path, O_RDONLY, 0);
+    struct stat st;
+    void *m = MAP_FAILED;
+    if (fd < 0 || fstat(fd, &st) != 0)
+        *why = std::strerror(errno);
+    else if ((uint64_t)st.st_size < hdr->total_size)
+        *why = "it is shorter than its header declares";
+    else if ((m = mmap(NULL, (size_t)hdr->total_size, PROT_READ, MAP_SHARED, fd, 0)) == MAP_FAILED)
+        *why = std::strerror(errno);
+    if (fd >= 0) close(fd);
+    if (m == MAP_FAILED) return NULL;
+    if (std::memcmp(m, hdr, sizeof *hdr) == 0) return (uint8_t *)m;
+    munmap(m, (size_t)hdr->total_size);
+    *why = "it was staged again while it was being checked";
+    return NULL;
+}
+
+/* With `-u target`, an index already staged at SA rate `rates.staged` must be at
+ * the rate target names, or at the one this stage would give it: target when it
+ * is denser than the disk rate, else the disk rate. 0 if so, -1 with an error if
+ * not (one segment per index; `shm -d` first to restage it). The files' rate
+ * decides only for a target coarser than the staged rate, so only then does it
+ * matter that it could not be read. */
+static int staged_sa_check(const char *func, const char *prefix, const sa_rates &rates, int target)
+{
+    if (rates.staged < 0 || rates.staged > CP_SHIFT) {
+        std::fprintf(stderr, "[E::%s] index '%s' is already in shm, but the segment has no valid SA "
+                     "sample rate to compare with -u %d; leaving it as it is\n", func, prefix, target);
+        return -1;
+    }
+    if (rates.staged == target) return 0;
+    if (rates.disk < 0 && target > rates.staged) {
+        std::fprintf(stderr, "[E::%s] index '%s' is already in shm with SA sample-rate shift %lld, "
+                     "and the rate of %s%s could not be read to tell whether -u %d asks for that "
+                     "one; leaving it as it is\n", func, prefix, (long long)rates.staged, prefix,
+                     CP_FILENAME_SUFFIX, target);
+        return -1;
+    }
+    const bool denser = rates.disk < 0 || target < rates.disk;
+    const int64_t want = denser ? target : rates.disk;
+    if (rates.staged == want) return 0;
+    char asks[80];
+    if (want == target)
+        std::snprintf(asks, sizeof asks, "shift %d", target);
+    else
+        std::snprintf(asks, sizeof asks, "the disk rate, shift %lld (%d is not denser)",
+                      (long long)want, target);
+    std::fprintf(stderr, "[E::%s] index '%s' is already in shm with SA sample-rate shift %lld; -u %d "
+                 "asks for %s. Run bwa-mem3 shm -d first (it drops every staged index) to stage it "
+                 "at that rate\n", func, prefix, (long long)rates.staged, target, asks);
+    return -1;
+}
+
 /* For the complete segment of `prefix` at idx_path, whose header the caller
  * read as `hdr`: -1 with an error when it holds another index than the one on
- * disk at `prefix` (staged_differs_from_disk), else 0. Also 0, with a warning
- * that it was not compared, when that cannot be told: the segment cannot be
- * mapped, or was staged anew since hdr was read. A `mem` that cannot map it
- * loads from disk, and one that can makes this check itself. */
+ * disk at `prefix` (staged_differs_from_disk) or, with a target_sa_compx (>= 0,
+ * -u's), a rate staged_sa_check refuses; else 0. When the segment cannot be
+ * mapped, or was staged anew since hdr was read, neither can be told: 0, with a
+ * warning that it was not compared, without -u (a `mem` that cannot map it loads
+ * from disk, and one that can makes this check itself), and -1 with -u, which
+ * asks for a rate that is then unknown. */
 static int staged_content_check(const char *func, const char *prefix, const char *idx_path,
-                                const bwa_shm_header_t *hdr)
+                                const bwa_shm_header_t *hdr, int target_sa_compx)
 {
-    void *m = (void *)-1;   /* MAP_FAILED, and huge_attach's failure */
-    const char *unused;
-    if (is_huge_stub(hdr)) {
-        m = huge_attach(hdr, NULL, &unused);
-    } else {
-        const int fd = shm_open(idx_path, O_RDONLY, 0);
-        struct stat st;
-        if (fd >= 0 && fstat(fd, &st) == 0 && (uint64_t)st.st_size >= hdr->total_size)
-            m = mmap(NULL, (size_t)hdr->total_size, PROT_READ, MAP_SHARED, fd, 0);
-        if (fd >= 0) close(fd);
-        if (m != MAP_FAILED && std::memcmp(m, hdr, sizeof *hdr) != 0) {
-            munmap(m, (size_t)hdr->total_size);
-            m = MAP_FAILED;
-        }
+    const char *unmapped = NULL;
+    uint8_t *m = staged_map(idx_path, hdr, &unmapped);
+    if (m == NULL && target_sa_compx >= 0) {
+        std::fprintf(stderr, "[E::%s] an index named as '%s' is already in shm and could not be "
+                     "mapped (%s), so its SA sample rate cannot be compared with -u %d; leaving it "
+                     "as it is\n", func, prefix, unmapped, target_sa_compx);
+        return -1;
     }
-    if (m == MAP_FAILED) {
+    if (m == NULL) {
         std::fprintf(stderr, "[W::%s] an index named as '%s' is already in shm and could not be "
                      "mapped to compare it with the index files at that prefix; leaving it as it "
                      "is (bwa-mem3 mem compares it before attaching it)\n", func, prefix);
         return 0;
     }
     char why[512];
-    const bool differs = staged_differs_from_disk_or_detach((uint8_t *)m,
-                                                            (size_t)hdr->total_size, prefix, why,
-                                                            sizeof why);
-    bwa_shm_detach((uint8_t *)m, (size_t)hdr->total_size);
-    if (!differs) return 0;
+    sa_rates rates;
+    const bool differs = staged_differs_from_disk_or_detach(m, (size_t)hdr->total_size, prefix, why,
+                                                            sizeof why, &rates);
+    bwa_shm_detach(m, (size_t)hdr->total_size);
+    if (!differs)
+        return target_sa_compx < 0 ? 0 : staged_sa_check(func, prefix, rates, target_sa_compx);
     std::fprintf(stderr, "[E::%s] an index named as '%s' is already in shm and does not match "
                  "the index files at that prefix (%s): it was staged from another index of that "
                  "file name, or these files have changed since. Run bwa-mem3 shm -d first (it "
@@ -2785,12 +2849,18 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     /* A host that cannot take a 1 GB stage refuses one whatever is staged. */
     if (huge && huge_refused()) return -1;
 
-    /* 0. Already staged: skip the disk reads and the lock. Step 2 decides. */
+    /* What a complete segment (its header read into hdr) makes of this stage:
+     * nothing to do, or refused. */
     bwa_shm_header_t hdr;
-    if (bwa_shm_test(prefix) == 1 && segment_state(idx_path, &hdr) == SEG_COMPLETE)
-        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0 ||
-               staged_content_check(__func__, prefix, idx_path, &hdr) != 0
+    auto already_staged = [&](const char *func) {
+        return staged_layout_check(func, prefix, &hdr, compact, low_memory) != 0 ||
+               staged_content_check(func, prefix, idx_path, &hdr, target_sa_compx) != 0
                ? -1 : report_already_staged(prefix, &hdr, huge);
+    };
+    /* 0. Already staged: skip the disk reads and the lock, so a registry this
+     *    user cannot write, or a lock left taken, does not matter. Step 2 decides. */
+    if (bwa_shm_test(prefix) == 1 && segment_state(idx_path, &hdr) == SEG_COMPLETE)
+        return already_staged(__func__);
 
     /* 1. Compute the layout (loads BNS; peeks scalars from the FMI file). */
     bwa_shm_layout_t layout;
@@ -2857,9 +2927,7 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
         /* Outside the lock: the check maps the segment and reads index files.
          * A segment staged anew since hdr was read is not judged (the check
          * compares the header it maps with hdr). */
-        return staged_layout_check(__func__, prefix, &hdr, compact, low_memory) != 0 ||
-               staged_content_check(__func__, prefix, idx_path, &hdr) != 0
-               ? -1 : report_already_staged(prefix, &hdr, huge);
+        return already_staged(__func__);
     }
     if (state == SEG_COMPLETE || state == SEG_BAD) {   /* never adopt or replace it */
         int complete_id = -1;
@@ -3271,6 +3339,10 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
                      "and restage to include it: bwa-mem3 shm -d (it drops every staged index), "
                      "then this same bwa-mem3 shm --huge-pages command (its layout, -u and --meth options too)\n", __func__, dropped_from, name,
                      (unsigned long long)(huge_bytes / BWA_SHM_HUGE_PAGE));
+    if (target_sa_compx >= layout.disk_sa_compx)
+        std::fprintf(stderr, "[W::%s] -u %d ignored: not strictly denser than the on-disk SA rate "
+                     "(shift %lld) or out of [0,6]; staging the disk rate\n", __func__,
+                     target_sa_compx, (long long)layout.disk_sa_compx);
 
     /* 3. Pack without the lock. The magic marks the index complete; the optional
      *    seed jump table is filled after it (the fill reads the published
@@ -3619,8 +3691,11 @@ static void print_shm_usage(void)
         "            one-time staging cost + extra shared memory for faster SA\n"
         "            resolution at `mem` time, WITHOUT rebuilding the on-disk\n"
         "            index. e.g. `-u 2` stages a stride-4 table from a stock\n"
-        "            stride-8 (default) index. A value >= the disk rate is a\n"
-        "            no-op (warns). Output is byte-identical either way.\n"
+        "            stride-8 (default) index. A value that is not denser\n"
+        "            stages the disk rate (warns). Output is byte-identical\n"
+        "            either way. An index already staged must be at rate INT, or\n"
+        "            at the one this would stage; any other rate fails (run -d\n"
+        "            first to change it)\n"
         "  -t, --threads INT\n"
         "            worker threads (default 1) used by the -u densify pass, the\n"
         "            --compact-occ conversion and the seed jump table build; all\n"

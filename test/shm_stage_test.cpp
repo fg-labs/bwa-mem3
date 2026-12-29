@@ -125,7 +125,15 @@ static void *test_probe_mmap(size_t len, int fd, off_t off) {
 // Either capacity sample may lose access to another stage's header.
 static int g_header_fail_sample = -1;
 static int g_header_failures = 0;
+// Refuse a read-only mapping of a whole index segment, not one of its header or
+// of the registry.
+static bool g_index_map_fails = false;
 static void *test_header_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    if (g_index_map_fails && len > sizeof(bwa_shm_header_t) && len != BWA_SHM_CTL_SIZE &&
+        prot == PROT_READ && fd >= 0) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
     if (g_statvfs_calls == g_header_fail_sample && len == sizeof(bwa_shm_header_t) &&
         prot == PROT_READ && off == 0) {
         ++g_header_failures;
@@ -394,6 +402,8 @@ std::string g_break_path;
 off_t g_truncate_to = 0;
 // When set, a stage child's stderr goes to this file (see stage_stderr).
 std::string g_child_stderr;
+// The -u a stage child passes (-1: none).
+int g_sa_target = -1;
 // The ids of the System V segments this test's children created, recorded
 // by wait_status as each child is reaped (the creator then is that child,
 // whose PID nothing else can hold yet): the teardown of a 1 GB case removes
@@ -448,8 +458,8 @@ pid_t spawn_stage(const std::string &prefix, HookMode mode, bool huge = false,
             _exit(94);
         g_mode = mode;
         bwa_shm_stage_map_hook = stage_hook;
-        const int rc = test_private_shm_stage(prefix.c_str(), false, -1, 1, huge, compact,
-                                              low_memory);
+        const int rc = test_private_shm_stage(prefix.c_str(), false, g_sa_target, 1, huge,
+                                              compact, low_memory);
         fflush(NULL);
         _exit(rc == 0 ? 0 : 1);
     }
@@ -1670,6 +1680,263 @@ std::string stage_stderr(const Names &n, const std::string &prefix, bool huge, i
     return slurp(path);
 }
 
+// stage_stderr with `-u u` (-1: without).
+std::string restage_u(const Names &n, const std::string &prefix, int u, int code,
+                      bool huge = false) {
+    g_sa_target = u;
+    const std::string err = stage_stderr(n, prefix, huge, code);
+    g_sa_target = -1;
+    return err;
+}
+
+// `segment`'s header, its token included, is still `before`.
+bool header_is(const std::string &segment, const bwa_shm_header_t &before) {
+    const bwa_shm_header_t now = read_header(segment);
+    return std::memcmp(&now, &before, sizeof now) == 0;
+}
+
+// 5b. With -u, restaging a complete POSIX segment is a no-op when it holds that
+//     SA rate, or the one the stage would give it (a -u not denser than phiX's
+//     disk rate, 3, gives that one); any other is refused, naming both. A
+//     restage without -u is a no-op. Each leaves the segment as it was, and none
+//     says that it is staging anything.
+void check_restage_other_sa() {
+    const struct { int staged, u; const char *asks; } cases[] = {
+        {-1, 0, "-u 0 asks for shift 0."}, {-1, 1, "-u 1 asks for shift 1."},
+        {-1, 3, NULL}, {-1, 6, NULL}, {-1, -1, NULL},
+        {2, 0, "-u 0 asks for shift 0."}, {2, 1, "-u 1 asks for shift 1."}, {2, 2, NULL},
+        {2, 3, "-u 3 asks for shift 3."},
+        {2, 6, "-u 6 asks for the disk rate, shift 3 (6 is not denser)."}, {2, -1, NULL},
+        {0, 0, NULL}, {0, 1, "-u 1 asks for shift 1."}, {0, -1, NULL},
+        {6, 3, NULL}, {6, 2, "-u 2 asks for shift 2."},
+    };
+    for (const int staged : {-1, 2, 0, 6}) {
+        Names n({"sa"});
+        const std::string prefix = n.prefix("sa");
+        const std::string first = restage_u(n, prefix, staged, 0);
+        CHECK(!has(first, "already in shm"));
+        // A stage that ignores its -u says so.
+        CHECK(has(first, "-u 6 ignored") == (staged == 6) && has(first, "ignored") == (staged == 6));
+        const bwa_shm_header_t before = read_header(n.segment);
+        const std::string refusal = "is already in shm with SA sample-rate shift " +
+                                    std::to_string(staged == 2 || staged == 0 ? staged : 3) + "; ";
+        for (const auto &c : cases) {
+            if (c.staged != staged) continue;
+            const std::string err = restage_u(n, prefix, c.u, c.asks != NULL ? 1 : 0);
+            CHECK(has(err, "[E::") == (c.asks != NULL) && !has(err, "ignored"));
+            CHECK(c.asks == NULL || has(err, (refusal + c.asks).c_str()));
+            CHECK(header_is(n.segment, before));
+        }
+        CHECK(entries() == std::vector<std::string>{"sa"});
+        if (staged < 0) check_attach_matches(prefix);
+    }
+    std::printf("ok 5b restage with -u: the staged rate or the one it would stage, or refused\n");
+}
+
+// Rewrite `path`, a .bwt.2bit.64 at SA rate 3, at rate `shift`, with the samples
+// of `sampled`, an index staged at that rate (phiX's high parts are all zero).
+void resample_file(const std::string &path, const std::string &sampled, int shift) {
+    const std::string old = slurp(path);
+    int64_t len = 0;
+    CHECK(old.size() > sizeof len);
+    std::memcpy(&len, old.data(), sizeof len);
+    const Bwt2bitLayout from = fmi_bwt2bit_layout(len, 3), to = fmi_bwt2bit_layout(len, shift);
+    size_t map_len = 0;
+    uint8_t *m = bwa_shm_attach(sampled.c_str(), NULL, &map_len);
+    CHECK(m != NULL);
+    uint64_t off = 0, size = 0;
+    CHECK(bwa_shm_section_find(m, BWA_SHM_SEC_FMI_SA_LS, &off, &size) == 0);
+    CHECK((int64_t)size == to.off_sentinel - to.off_ls_word && to.off_ms_byte == from.off_ms_byte);
+    std::string now = old.substr(0, (size_t)to.off_ms_byte);
+    now.append((size_t)(to.off_ls_word - to.off_ms_byte), '\0');
+    now.append((const char *)m + off, (size_t)size);
+    now.append(old, (size_t)from.off_sentinel, sizeof(int64_t));
+    const int64_t tag = shift;
+    now.append((const char *)&tag, sizeof tag);
+    detach(m, map_len);
+    CHECK((int64_t)now.size() == to.total_bytes);
+    FILE *f = fopen(path.c_str(), "wb");
+    CHECK(f != NULL && fwrite(now.data(), 1, now.size(), f) == now.size());
+    CHECK(fclose(f) == 0);
+}
+
+// 5c. The index files changed after a -u 2 stage. Made denser than the staged
+//     index (shift 1, as re-sa -u 1 writes them), -u 2 still names the staged
+//     rate, and any other -u is refused. Gone, only a -u coarser than the staged
+//     rate needs them, and fails saying so.
+void check_restage_sa_files_changed() {
+    Names n({"sa", "dense"});
+    const std::string prefix = n.prefix("sa", /*copy=*/true), fmi = prefix + ".bwt.2bit.64";
+    const std::string dense = n.prefix("dense");
+    CHECK(!has(restage_u(n, dense, 1, 0), "already in shm"));
+    CHECK(!has(restage_u(n, prefix, 2, 0), "already in shm"));
+    const bwa_shm_header_t before = read_header(n.segment);
+    resample_file(fmi, dense, 1);
+    CHECK(!has(restage_u(n, prefix, 2, 0), "ignored"));
+    CHECK(has(restage_u(n, prefix, 3, 1),
+              "shift 2; -u 3 asks for the disk rate, shift 1 (3 is not denser)."));
+    CHECK(has(restage_u(n, prefix, 1, 1), "shift 2; -u 1 asks for shift 1."));
+    CHECK(unlink(fmi.c_str()) == 0);
+    restage_u(n, prefix, 2, 0);
+    restage_u(n, prefix, -1, 0);
+    CHECK(has(restage_u(n, prefix, 1, 1), "shift 2; -u 1 asks for shift 1."));
+    const std::string err = restage_u(n, prefix, 3, 1);
+    CHECK(has(err, "could not be read to tell whether -u 3 asks for that one"));
+    CHECK(!has(err, "shm -d"));
+    CHECK(header_is(n.segment, before));
+    std::printf("ok 5c restage with -u after the index files changed\n");
+}
+
+// 5d. -u does not skip the other checks of an index already staged: another
+//     checkpoint layout, another index, and another kind of pages are refused
+//     though the SA rate is the one asked for.
+void check_restage_sa_other_checks() {
+    {
+        Names n({"sa"});
+        const std::string prefix = n.prefix("sa");
+        stage_stderr(n, prefix, /*huge=*/false, 0, /*compact=*/true);
+        CHECK(has(restage_u(n, prefix, 3, 1), "already in shm with the compact"));
+    }
+    {
+        Names n({"sa"});
+        const std::string prefix = n.prefix("sa", /*copy=*/true), ann = prefix + ".ann";
+        restage_u(n, prefix, 2, 0);
+        // The contig's name: the second word of the .ann's second line.
+        std::string text = slurp(ann);
+        const size_t name = text.find(' ', text.find('\n')) + 1;
+        CHECK(name != 0 && name < text.size());
+        text[name] = text[name] == 'z' ? 'y' : 'z';
+        FILE *f = fopen(ann.c_str(), "wb");
+        CHECK(f != NULL && fwrite(text.data(), 1, text.size(), f) == text.size());
+        CHECK(fclose(f) == 0);
+        CHECK(has(restage_u(n, prefix, 2, 1), "does not match the index files at that prefix"));
+    }
+    {
+        Names n({"sa"});
+        HugeCase c;
+        const std::string prefix = n.prefix("sa");
+        restage_u(n, prefix, 2, 0);
+        c.fresh();
+        CHECK(has(restage_u(n, prefix, 2, 1, /*huge=*/true), "and not on 1 GB pages"));
+    }
+    std::printf("ok 5d restage with -u: layout, content and pages are still checked\n");
+}
+
+// 5e. The staged segment cannot be mapped: its SA rate is unknown, so -u fails
+//     with the cause, and without advice to drop every staged index; without -u
+//     it is left as it is, with a warning. Nor is a rate out of range compared.
+void check_restage_unmappable() {
+    Names n({"sa"});
+    const std::string prefix = n.prefix("sa");
+    restage_u(n, prefix, 2, 0);
+    g_index_map_fails = true;
+    std::string with, without;
+    try {
+        with = restage_u(n, prefix, 2, 1);
+        without = restage_u(n, prefix, -1, 0);
+    } catch (...) {
+        g_index_map_fails = false;
+        throw;
+    }
+    g_index_map_fails = false;
+    CHECK(has(with, (std::string("could not be mapped (") + std::strerror(ENOMEM) + ")").c_str()));
+    CHECK(!has(with, "shm -d") && !has(with, "sample-rate shift"));
+    CHECK(has(without, "[W::") && has(without, "could not be mapped to compare it"));
+    // A rate out of range, in a segment that maps, is no rate either.
+    const int fd = shm_open(n.segment.c_str(), O_RDWR, 0);
+    CHECK(fd >= 0);
+    const size_t len = (size_t)read_header(n.segment).total_size;
+    uint8_t *m = (uint8_t *)mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    CHECK(m != MAP_FAILED);
+    uint64_t off = 0, size = 0;
+    const bool found = bwa_shm_section_find(m, BWA_SHM_SEC_FMI_SCALARS, &off, &size) == 0;
+    const int64_t bad = 7;
+    if (found) std::memcpy(m + off + size - sizeof bad, &bad, sizeof bad);
+    munmap(m, len);
+    CHECK(found && size == BWA_SHM_FMI_SCALARS_BYTES);
+    const std::string invalid = restage_u(n, prefix, 2, 1);
+    CHECK(has(invalid, "has no valid SA sample rate to compare with -u 2"));
+    CHECK(!has(invalid, "shm -d"));
+    std::printf("ok 5e restage of a segment that cannot be mapped\n");
+}
+
+// Replace the registry with a copy that can only be read, as another user sees
+// one of mode 0644.
+void make_registry_read_only() {
+    std::vector<uint8_t> bytes(BWA_SHM_CTL_SIZE);
+    int fd = shm_open(private_control, O_RDONLY, 0);
+    CHECK(fd >= 0);
+    void *m = mmap(NULL, bytes.size(), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    CHECK(m != MAP_FAILED);
+    std::memcpy(bytes.data(), m, bytes.size());
+    munmap(m, bytes.size());
+    CHECK(shm_unlink(private_control) == 0);
+    fd = shm_open(private_control, O_CREAT | O_EXCL | O_RDWR, 0444);
+    CHECK(fd >= 0 && ftruncate(fd, (off_t)bytes.size()) == 0);
+    m = mmap(NULL, bytes.size(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    CHECK(m != MAP_FAILED);
+    std::memcpy(m, bytes.data(), bytes.size());
+    munmap(m, bytes.size());
+}
+
+// 5f. A restage of a complete index is decided, with -u too, without a registry
+//     it can write (skipped for root, who can) and without the stager lock, which a killed stage can leave taken.
+//     A stage that waits for the lock is killed by its alarm.
+void check_restage_without_lock() {
+    for (const bool read_only : {true, false}) {
+        Names n({"sa"});
+        const std::string prefix = n.prefix("sa");
+        restage_u(n, prefix, 2, 0);
+        if (read_only) {
+            make_registry_read_only();
+            const int fd = shm_open(private_control, O_RDWR, 0);
+            if (fd >= 0) {
+                close(fd);
+                std::printf("SKIP: 5f read-only registry (this user can write it anyway)\n");
+                continue;
+            }
+        } else {
+            sem_t *lock = sem_open(private_lock, 0);
+            CHECK(lock != SEM_FAILED);
+            const int taken = sem_trywait(lock);
+            sem_close(lock);
+            CHECK(taken == 0);
+        }
+        CHECK(has(restage_u(n, prefix, 2, 0), "is already in shm\n"));
+        CHECK(has(restage_u(n, prefix, 1, 1), "shift 2; -u 1 asks for shift 1."));
+        CHECK(has(restage_u(n, prefix, -1, 0), "is already in shm\n"));
+    }
+    std::printf("ok 5f restage without the stager lock or a writable registry\n");
+}
+
+// 5g. A stage with -u that waited for another stage of the index is held to the
+//     same rule once that one is done.
+void check_waiting_stage_sa() {
+    Names n({"sa"});
+    const std::string prefix = n.prefix("sa");
+    PausedStager a(prefix);
+    std::vector<std::pair<pid_t, std::string>> waiting;
+    for (const int u : {1, 6}) {
+        g_sa_target = u;
+        g_child_stderr = n.dir.file(u == 1 ? "stderr1" : "stderr6");
+        waiting.emplace_back(spawn_stage(prefix, HOOK_NONE), g_child_stderr);
+    }
+    g_sa_target = -1;
+    g_child_stderr.clear();
+    usleep(1500000);   // both are in their wait loop by now
+    const bool both = running(waiting[0].first) && running(waiting[1].first);
+    const int done = a.finish();
+    const int refused = wait_status(waiting[0].first), accepted = wait_status(waiting[1].first);
+    CHECK(both && exited(done, 0));
+    CHECK(exited(refused, 1) && has(slurp(waiting[0].second), "shift 3; -u 1 asks for shift 1."));
+    CHECK(exited(accepted, 0) && has(slurp(waiting[1].second), "is already in shm\n"));
+    CHECK(!has(slurp(waiting[1].second), "ignored"));
+    std::printf("ok 5g a stage with -u that waited for another\n");
+}
+
 // The stage was killed mid-pack and left what a 1 GB stage must leave: an
 // incomplete stub that names the segment its stager created. A stage that died
 // of another signal, or was not a 1 GB stage, does not count.
@@ -1681,8 +1948,7 @@ bool killed_huge_stage(int status, const std::string &segment) {
 
 // h1. A 1 GB stage leaves a stub and the index in the System V segment the
 //     stub names, of whole pages; attach follows it; a restage changes nothing
-//     and warns about the other page kind; a stub whose segment was removed is
-//     reclaimed; -d removes both.
+//     and warns about the other page kind; a stub whose segment was removed is reclaimed; -d removes both.
 void check_huge_stage() {
     uint64_t total = 0;
     {
@@ -1757,6 +2023,27 @@ void check_huge_stage() {
     // The key is never IPC_PRIVATE, which would make a segment nothing can find.
     CHECK(IPC_PRIVATE == 0 && huge_key(1) == 1 && huge_key(2) == 1 && huge_key(4) == 2);
     std::printf("ok h1 1 GB stage: stub and System V segment; attach, restage, destroy\n");
+}
+
+// h1b. With -u, a restage of a 1 GB stage reads the SA rate from its System V
+//      segment: 2 here, not phiX's disk rate, 3.
+void check_huge_restage_sa() {
+    Names n({"hsa"});
+    HugeCase c;
+    const std::string prefix = n.prefix("hsa");
+    c.fresh();
+    restage_u(n, prefix, 2, 0, /*huge=*/true);
+    const bwa_shm_header_t stub = read_header(n.segment);
+    CHECK(is_huge_stub(&stub));
+    for (const int u : {2, 1, 3}) {
+        c.fresh();
+        const std::string err = restage_u(n, prefix, u, u == 2 ? 0 : 1, /*huge=*/true);
+        CHECK(has(err, "is already in shm with SA sample-rate shift 2; ") == (u != 2));
+        CHECK(header_is(n.segment, stub) && huge_segment(&stub) >= 0);
+    }
+    c.fresh();
+    CHECK(has(restage_u(n, prefix, 2, 0), "is already in shm (on 1 GB pages)"));
+    std::printf("ok h1b restage of a 1 GB stage with -u\n");
 }
 
 // h2. A 1 GB stage killed mid-pack leaves its segment named by a registered
@@ -3251,6 +3538,7 @@ int main(int argc, char *argv[]) {
             } else {
                 const NoSeedJump small_index;   // the stand-in case's page arithmetic
                 check_huge_stage();
+                check_huge_restage_sa();
             }
             check_sa_read_rollback();
             std::printf("shm_stage_test read rollback: OK\n");
@@ -3262,6 +3550,12 @@ int main(int argc, char *argv[]) {
         check_pack_failure();
         check_destroy_during_stage();
         check_restage_noop();
+        check_restage_other_sa();
+        check_restage_sa_files_changed();
+        check_restage_sa_other_checks();
+        check_restage_unmappable();
+        check_restage_without_lock();
+        check_waiting_stage_sa();
         check_wait_deadline();
         check_not_ours();
         check_bad_and_undersized();
@@ -3291,6 +3585,7 @@ int main(int argc, char *argv[]) {
             {
                 const NoSeedJump small_index;   // the stand-in cases' page arithmetic
                 check_huge_stage();
+                check_huge_restage_sa();
                 check_huge_interrupted();
                 check_huge_foreign();
                 check_huge_rollback();
