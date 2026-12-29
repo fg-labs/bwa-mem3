@@ -465,6 +465,22 @@ void bns_destroy(bntseq_t *bns)
  * (and any other in-tree caller that needs inline 2-bit decode) can use
  * them without re-defining. */
 
+static int64_t bns_max_contig_len = BNS_MAX_CONTIG_LEN;
+
+void bns_set_max_contig_len_for_test(int64_t len)
+{
+	bns_max_contig_len = len;
+}
+
+int bns_contig_too_long(bns_fasta_header_t h, size_t len)
+{
+	if (len <= (uint64_t)bns_max_contig_len) return 0;
+	fprintf(stderr, "ERROR: contig '%.*s' has %zu bases, but an index stores a contig's length as a "
+	                "32-bit integer, so a contig can have at most %lld; split the contig before indexing\n",
+	        (int)h.name_len, h.name, len, (long long)bns_max_contig_len);
+	return 1;
+}
+
 static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_pac, int *m_seqs, int *m_holes, bntamb1_t **q)
 {
 	bntann1_t *p;
@@ -477,8 +493,9 @@ static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_
 		xassert(tmp != NULL, "out of memory: bns->anns");
 		bns->anns = tmp;
 	}
-	p = bns->anns + bns->n_seqs;
 	const bns_fasta_header_t h = bns_fasta_header(seq->name.s, seq->name.l, seq->comment.s, seq->comment.l);
+	if (bns_contig_too_long(h, seq->seq.l)) exit(EXIT_FAILURE);
+	p = bns->anns + bns->n_seqs;
 	p->name = strndup(h.name, h.name_len);
 	p->anno = h.anno_len > 0? strndup(h.anno, h.anno_len) : strdup("(null)");
 	xassert(p->name != NULL && p->anno != NULL, "out of memory: contig name");
@@ -552,13 +569,24 @@ int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix)
 	pac = (uint8_t*) calloc(m_pac/4, 1);
 	if (pac == NULL) { perror("Allocation of pac failed"); exit(EXIT_FAILURE); }
 	q = bns->ambs;
-	bns_build_path(name, sizeof(name), prefix, ".pac");
-	fp = xopen(name, "wb");
 	// read sequences
-	while (kseq_read(seq) >= 0) pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
+	int64_t kr; // -1 is the end of the input; below that, a malformed record
+	while ((kr = kseq_read(seq)) >= 0) pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
+	{ // zlib can report a truncated gzip stream as EOF to kseq, so check both error channels
+		int ze;
+		gzerror(fp_fa, &ze);
+		if (kr < -1 || (ze != Z_OK && ze != Z_STREAM_END)) {
+			fprintf(stderr, "ERROR: cannot read the reference FASTA: a malformed record or a truncated "
+			                "or corrupt gzip stream after %d contig%s\n", bns->n_seqs, bns->n_seqs == 1 ? "" : "s");
+			exit(EXIT_FAILURE);
+		}
+	}
 	ret = bns->l_pac;
 	{ // finalize .pac file
 		ubyte_t ct;
+		// Opened only now, so a FASTA refused or unreadable above leaves no empty .pac at the prefix.
+		bns_build_path(name, sizeof(name), prefix, ".pac");
+		fp = xopen(name, "wb");
 		err_fwrite(pac, 1, (bns->l_pac>>2) + ((bns->l_pac&3) == 0? 0 : 1), fp);
 		// the following codes make the pac file size always (l_pac/4+1+1)
 		if (bns->l_pac % 4 == 0) {
