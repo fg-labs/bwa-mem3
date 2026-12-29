@@ -49,6 +49,7 @@ struct fr_fastq {
     size_t last_beg;
     int    can_unget;
     int    seen_fastq;             /* a record with a '+' line has been returned */
+    int64_t n_rec;                 /* records returned, less those given back */
     /* scratch for assembling multi-line seq/qual (allocation persists across
      * records; the used length is recomputed per record). */
     unsigned char *seq_scr;  size_t seq_scr_cap;
@@ -313,6 +314,7 @@ int fr_fastq_next(fr_fastq_t *p, fr_fastq_rec_t *rec)
                 p->last_beg = p->beg;
                 p->can_unget = 1;
                 p->beg = new_beg;
+                ++p->n_rec;
             }
             return r;
         }
@@ -328,5 +330,11 @@ int fr_fastq_unget(fr_fastq_t *p)
      * the cursor back makes the next fr_fastq_next scan it again. */
     p->beg = p->last_beg;
     p->can_unget = 0;
+    --p->n_rec;
     return 1;
+}
+
+int64_t fr_fastq_nrec(const fr_fastq_t *p)
+{
+    return p->n_rec;
 }

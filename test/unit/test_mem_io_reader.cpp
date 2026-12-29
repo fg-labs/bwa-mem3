@@ -34,7 +34,7 @@
 //     characters;
 //   - a batch stops once its bases reach the chunk size AND it holds an even
 //     number of records; paired files are read in lockstep, interleaved (end 1,
-//     end 2, ...), and stop at the shorter file, with a warning on stderr;
+//     end 2, ...);
 //   - under -p (smart pairing) a batch instead stops after the first template
 //     that brings its bases to the chunk size, a template being a pair or a
 //     lone read as bseq_classify finds them over the whole input, so the
@@ -44,14 +44,23 @@
 //     is an '@' record that reaches end of input before its own '+' line (a
 //     FASTQ cut inside a header or sequence line; kseq itself returns it as a
 //     record with no quality, so --legacy-reader applies this rule on top of
-//     kseq_read); and so is a gzip or BGZF stream cut at a member or block
-//     boundary: the default reader fails as it reads, the legacy one when
-//     `mem` closes the input (err_gzclose), since zlib's gzread reports the
-//     cut as end of file.
+//     kseq_read); each is reported by its number in its own file;
+//   - so is a gzip or BGZF stream cut at a member or block
+//     boundary: the default reader fails as it reads; the legacy one, since
+//     zlib's gzread reports the cut as end of file, fails on a single input
+//     when `mem` closes it (err_gzclose), and on either file of a pair when
+//     that file ends, or when a record runs into the cut, which it then
+//     does not return;
+//   - paired files with different read counts are a fatal error in both
+//     readers, as they read, naming the file that ran short and the records
+//     it holds, also when it ends at a batch boundary.
 //
-// The two readers differ in one documented way: the default reader keeps a
+// The two readers differ in two documented ways: the default reader keeps a
 // record's comment only when asked to (copy_comment, set by -C), since `mem`
-// drops comments otherwise; the legacy reader always keeps it.
+// drops comments otherwise, while the legacy reader always keeps it; and for
+// a decode error the legacy reader names the record the cut falls in, while
+// the default reader names the record its parser had reached, which can be
+// earlier.
 //
 // Also here, in suite unit/utils (no unit file covers src/utils.cpp): the
 // checked writer's close, err_fclose, is fatal when fclose fails. A buffered
@@ -317,15 +326,6 @@ void check_all_codecs(const std::string &text, int64_t chunk,
 
 const int64_t kWholeFile = 1 << 30;
 
-// How many times `text` repeats `line`, or -1 if it holds anything else: a
-// reader called again after a paired input ran short warns again.
-int warning_lines(const std::string &text, const std::string &line) {
-    int n = 0;
-    for (size_t at = 0; at < text.size(); at += line.size(), ++n)
-        if (text.compare(at, line.size(), line) != 0) return -1;
-    return n;
-}
-
 }  // namespace
 
 TEST_CASE("mem_io reader: FASTQ names and comments and read-number trimming"
@@ -566,15 +566,17 @@ std::string random_interleaved(unsigned seed, int n_templates, int lone_per_8) {
     return text;
 }
 
-// Runs a reader over a file, or a pair of files, in a forked child (stderr
-// silenced, no core file) and closes the input as `mem` does, and returns the
+// Runs a reader over a file, or a pair of files, in a forked child (stderr to
+// `err_path`, no core file) and closes the input as `mem` does, and returns the
 // child's wait status: a reader that rejects the input, or an input whose
 // close reports an error (err_gzclose, for the legacy reader), exits with
-// EXIT_FAILURE. With first_batch_only the child instead exits with
-// kFirstBatchReturned as soon as a call returns a batch.
+// EXIT_FAILURE. Each batch the reader returns is logged to stderr as
+// "batch of N records", before any error. `chunk` is the batch size in bases.
+// With first_batch_only the child instead exits with kFirstBatchReturned as
+// soon as a call returns a batch.
 const int kFirstBatchReturned = 9;
 int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = "", int64_t chunk = 1 << 20,
-                  int smart_pair = 0, bool first_batch_only = false) {
+                  int smart_pair = 0, bool first_batch_only = false, const char *err_path = "/dev/null") {
     return bwa_tests::run_in_child([&] {
         int n = 0;
         int64_t size = 0;
@@ -586,6 +588,7 @@ int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = ""
             int held = 0;
             while (bseq_read_orig(chunk, &n, k1, k2, &size, &arena, smart_pair, &held) != NULL && n > 0) {
                 if (first_batch_only) _exit(kFirstBatchReturned);
+                fprintf(stderr, "batch of %d records\n", n);
                 arena = NULL;
             }
             kseq_destroy(k1);
@@ -601,10 +604,53 @@ int read_in_child(bool legacy, const std::string &f1, const std::string &f2 = ""
             void *k1 = fast_kseq_init(r1), *k2 = r2 ? fast_kseq_init(r2) : NULL;
             while (bseq_read_fast_ex(chunk, &n, k1, k2, &size, &arena, 1, 0, smart_pair) != NULL && n > 0) {
                 if (first_batch_only) _exit(kFirstBatchReturned);
+                fprintf(stderr, "batch of %d records\n", n);
                 arena = NULL;
             }
         }
+    }, err_path);
+}
+
+// read_in_child with the child's stderr kept: its wait status and its stderr.
+struct ChildRun {
+    int status;
+    std::string err;
+};
+// Runs `child(err_path)`, which forks a child with its stderr sent to
+// err_path and returns its wait status, and returns that status and the
+// child's stderr.
+template <class Child>
+ChildRun child_status_and_err(bwa_tests::TempDir &dir, Child child) {
+    const std::string path = dir.file("child_err.txt");
+    // The child's redirect creates the file: remove the last child's, then
+    // require it, so an empty read is not vacuous on any call.
+    unlink(path.c_str());
+    ChildRun r;
+    r.status = child(path.c_str());
+    FILE *fp = fopen(path.c_str(), "rb");
+    REQUIRE(fp != NULL);
+    fclose(fp);
+    r.err = dir.read("child_err.txt");
+    return r;
+}
+
+ChildRun read_in_child_err(bwa_tests::TempDir &dir, bool legacy, const std::string &f1, const std::string &f2,
+                           int64_t chunk = 1 << 20) {
+    return child_status_and_err(dir, [&](const char *err_path) {
+        return read_in_child(legacy, f1, f2, chunk, 0, false, err_path);
     });
+}
+
+// The record number in a reader's input error ("... (record N)"), or -1 when
+// there is none or it is not a number.
+long record_number(const std::string &err) {
+    const size_t at = err.rfind("(record ");
+    if (at == std::string::npos) return -1;
+    const char *digits = err.c_str() + at + 8;
+    if (*digits < '0' || *digits > '9') return -1;
+    char *end = NULL;
+    const long n = strtol(digits, &end, 10);
+    return *end == ')' ? n : -1;
 }
 
 }  // namespace
@@ -844,7 +890,6 @@ TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
     bwa_tests::TempDir dir;
     dir.write("r1.fq", "@p1/1 x\nAAAA\n+\nIIII\n@p2/1\nCCCC\n+\nJJJJ\n@p3/1\nGG\n+\nKK\n");
     dir.write("r2.fq", "@p1/2 y\nTTTT\n+\n5555\n@p2/2\nGGGG\n+\n6666\n@p3/2\nTT\n+\n77\n");
-    dir.write("short.fq", "@p1/2\nTTTT\n+\n5555\n");
     const std::vector<std::vector<Rec> > pairs{{
         rec("p1", "x", "AAAA", "IIII", 0), rec("p1", "y", "TTTT", "5555", 1),
         rec("p2", NULL, "CCCC", "JJJJ", 2), rec("p2", NULL, "GGGG", "6666", 3),
@@ -863,38 +908,9 @@ TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
     CHECK(show(read_legacy(dir.file("r1.fq"), dir.file("r2.fq"), 5)) == show(one_pair_each));
     CHECK(show(read_fast(dir.file("r1.fq"), dir.file("r2.fq"), 5, 1)) == show(one_pair_each));
 
-    // A shorter file ends the input at its last record, either way round, and
-    // the reader says which file ran short: that warning is the only sign that
-    // the longer file's remaining records were dropped.
-    const std::vector<std::vector<Rec> > first_pair{
-        {rec("p1", "x", "AAAA", "IIII", 0), rec("p1", NULL, "TTTT", "5555", 1)}};
-    const std::vector<std::vector<Rec> > first_pair_swapped{
-        {rec("p1", NULL, "TTTT", "5555", 0), rec("p1", "x", "AAAA", "IIII", 1)}};
-    struct Case {
-        const char *f1, *f2, *which;
-    };
-    const Case cases[] = {{"r1.fq", "short.fq", "2nd"}, {"short.fq", "r1.fq", "1st"}};
-    for (const Case &c : cases) {
-        CAPTURE(std::string(c.f1));
-        const std::vector<std::vector<Rec> > &want = c.which[0] == '2' ? first_pair : first_pair_swapped;
-        const std::string warning = std::string(" the ") + c.which + " file has fewer sequences.\n";
-        {
-            bwa_tests::StderrCapture err;
-            const std::string got = show(read_legacy(dir.file(c.f1), dir.file(c.f2), kWholeFile));
-            CHECK(warning_lines(err.text(), "[W::bseq_read_orig]" + warning) > 0);
-            CHECK(got == show(want));
-        }
-        {
-            bwa_tests::StderrCapture err;
-            const std::string got = show(read_fast(dir.file(c.f1), dir.file(c.f2), kWholeFile, 1));
-            CHECK(warning_lines(err.text(), "[W::bseq_read_fast]" + warning) > 0);
-            CHECK(got == show(want));
-        }
-    }
-
     // A file of the pair that ends in a lone '>' (its last byte) has no extra
     // record, so the files stay the same length: both readers give every pair
-    // and print nothing on stderr (no "fewer sequences" warning). The check is
+    // and print nothing on stderr (no "fewer sequences" error). The check is
     // on the whole of stderr, not warning_lines, which also returns 0 for
     // empty text. A lone '@' there follows FASTQ records, so it is a record
     // cut before its '+' line: both readers fail, in either file of the pair
@@ -948,7 +964,7 @@ TEST_CASE("mem_io reader: two files are read in lockstep and interleaved"
     }
 }
 
-TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF stream is fatal"
+TEST_CASE("mem_io reader: a wrong-length quality string, a cut gzip or BGZF stream or uneven mate files are fatal"
           * doctest::test_suite("unit/mem_io")) {
     bwa_tests::TempDir dir;
     const std::string good = "@a\nAC\n+\nII\n@b\nACGT\n+\nIIII\n";
@@ -981,6 +997,18 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
     dir.write("cut.fq.gz", gzip_bytes({many}) + gzip_bytes({many}).substr(0, 10));
     dir.write("whole.fq.bgz", bgzf_bytes(many + many, many.size()));
     dir.write("cut.fq.bgz", bgzf_block(many) + bgzf_block(many).substr(0, 18));
+    dir.write("many.fq", many);
+    // A stream cut inside a record: a member of the 800 records, then one of
+    // the first bytes of record 800, "@c\nACG", whose 8-byte trailer is cut
+    // off. Its deflate data is whole, so "@c\nACG" decodes before the cut is
+    // found. many801.fq is the mate with that record whole.
+    const std::string part = gzip_bytes({"@c\nACG"});
+    dir.write("cut_mid.fq.gz", gzip_bytes({many}) + part.substr(0, part.size() - 8));
+    // The same cut in a '>' record, which the rule for '@' records cut before
+    // their '+' line does not reject.
+    const std::string part_fa = gzip_bytes({">c\nACG"});
+    dir.write("cut_mid_fa.fq.gz", gzip_bytes({many}) + part_fa.substr(0, part_fa.size() - 8));
+    dir.write("many801.fq", many + "@c\nACGT\n+\nIIII\n");
     const char *bad[] = {"short_qual.fq", "no_qual.fq",         "long_qual.fq",  "cut_seq.fq",
                          "cut_seq_nl.fq", "cut_header_line.fq", "cut_header.fq", "cut_at.fq",
                          "cut_seq.fq.gz", "cut_seq.fq.bgz",     "cut.fq.gz",     "cut.fq.bgz"};
@@ -999,24 +1027,142 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
             CHECK(WIFEXITED(st));
             CHECK(WEXITSTATUS(st) == EXIT_FAILURE);
         }
-        // The same faults in the second file of a pair: at its first record,
+        // The same faults in the second file of a pair: at its last record,
         // and after the first file has ended (the reader drains the second).
-        const char *bad_mates[] = {"short_qual.fq", "long_qual.fq", "cut_seq.fq", "cut_header.fq", "cut_at.fq"};
-        for (const char *f : bad_mates) {
-            CAPTURE(std::string(f));
-            const int st = read_in_child(leg, dir.file("good.fq"), dir.file(f));
-            CHECK(WIFEXITED(st));
-            CHECK(WEXITSTATUS(st) == EXIT_FAILURE);
-        }
+        // Mismatched read counts are fatal too, so each check pins the
+        // message: only the fault under test may end the read.
+        const std::string fn = leg ? "[bseq_read_orig] " : "[bseq_read_fast] ";
         dir.write("one.fq", "@a\nAC\n+\nII\n");
+        struct BadMate {
+            const char *f1, *f2;  // f1 holds as many records as f2, the bad one included
+            int record;           // the bad record, counted from 0 in f2
+        };
+        const BadMate bad_mates[] = {{"one.fq", "short_qual.fq", 0},  {"one.fq", "long_qual.fq", 0},
+                                     {"good.fq", "cut_seq.fq", 1},    {"good.fq", "cut_seq_nl.fq", 1},
+                                     {"good.fq", "cut_header_line.fq", 1}, {"good.fq", "cut_header.fq", 1},
+                                     {"good.fq", "cut_at.fq", 1},     {"good.fq", "cut_seq.fq.gz", 1}};
+        for (const BadMate &m : bad_mates) {
+            CAPTURE(std::string(m.f2));
+            const ChildRun r = read_in_child_err(dir, leg, dir.file(m.f1), dir.file(m.f2));
+            CHECK(WIFEXITED(r.status));
+            CHECK(WEXITSTATUS(r.status) == EXIT_FAILURE);
+            CHECK(r.err == fn + "malformed FASTQ record or read/decode error in the 2nd input (record " +
+                               std::to_string(m.record) + ")\n");
+        }
+        // The drained 2nd file holds a record more than the 1st by design. Both
+        // readers name the record.
         dir.write("good_then_bad.fq", "@a\nAC\n+\nII\n@b\nACGT\n+\nII\n");
-        const int drained = read_in_child(leg, dir.file("one.fq"), dir.file("good_then_bad.fq"));
-        CHECK(WIFEXITED(drained));
-        CHECK(WEXITSTATUS(drained) == EXIT_FAILURE);
+        const ChildRun drained = read_in_child_err(dir, leg, dir.file("one.fq"), dir.file("good_then_bad.fq"));
+        CHECK(WIFEXITED(drained.status));
+        CHECK(WEXITSTATUS(drained.status) == EXIT_FAILURE);
+        CHECK(drained.err == fn + "malformed FASTQ record or read/decode error in the 2nd input (record 1)\n");
         // A second file cut before a '+' line, read while draining it.
-        const int drained_cut = read_in_child(leg, dir.file("one.fq"), dir.file("cut_seq.fq"));
-        CHECK(WIFEXITED(drained_cut));
-        CHECK(WEXITSTATUS(drained_cut) == EXIT_FAILURE);
+        const ChildRun drained_cut = read_in_child_err(dir, leg, dir.file("one.fq"), dir.file("cut_seq.fq"));
+        CHECK(WIFEXITED(drained_cut.status));
+        CHECK(WEXITSTATUS(drained_cut.status) == EXIT_FAILURE);
+        CHECK(drained_cut.err == fn + "malformed FASTQ record or read/decode error in the 2nd input (record 1)\n");
+        // The same cut in a single input names the record too.
+        const ChildRun single_cut = read_in_child_err(dir, leg, dir.file("cut_seq.fq"), "");
+        CHECK(WIFEXITED(single_cut.status));
+        CHECK(WEXITSTATUS(single_cut.status) == EXIT_FAILURE);
+        CHECK(single_cut.err == fn + "malformed FASTQ record or read/decode error in the 1st input (record 1)\n");
+        // Mate files with different read counts, either way round: in one
+        // batch, and with a 4-base chunk, which ends the first batch after
+        // the first pair, so the shorter file ends at a batch boundary and
+        // the error follows that batch.
+        struct Uneven {
+            const char *f1, *f2, *which;
+            int64_t chunk;
+            const char *before;
+        };
+        const Uneven uneven[] = {{"good.fq", "one.fq", "2nd", 1 << 20, ""},
+                                 {"one.fq", "good.fq", "1st", 1 << 20, ""},
+                                 {"good.fq", "one.fq", "2nd", 4, "batch of 2 records\n"},
+                                 {"one.fq", "good.fq", "1st", 4, "batch of 2 records\n"}};
+        for (const Uneven &u : uneven) {
+            CAPTURE(std::string(u.f1));
+            CAPTURE(u.chunk);
+            const ChildRun r = read_in_child_err(dir, leg, dir.file(u.f1), dir.file(u.f2), u.chunk);
+            CHECK(WIFEXITED(r.status));
+            CHECK(WEXITSTATUS(r.status) == EXIT_FAILURE);
+            // The shorter file holds one record.
+            CHECK(r.err == std::string(u.before) + fn + "the " + u.which + " file has fewer sequences: it holds 1" +
+                               BSEQ_UNEVEN_HINT + "\n");
+        }
+        // A cut stream's decode error, in the 1st input, in the 2nd, or in
+        // both (cut after the same whole member, so every record decodes, both
+        // end together and the read counts match: the 1st input's error is
+        // reported, not left to a close error that does not name the input).
+        // Nothing from the cut record is returned. The legacy reader names
+        // the record the cut falls in; the default reader names the record
+        // its parser was on when its decoder failed, at most that one (here
+        // record 0, as the read that fails is the stream's first).
+        struct Cut {
+            const char *f1, *f2, *which;
+            long record;
+        };
+        const Cut cuts[] = {{"cut.fq.gz", "cut.fq.gz", "1st", 800},
+                            {"many.fq", "cut.fq.gz", "2nd", 800},
+                            {"cut_mid.fq.gz", "many801.fq", "1st", 800},
+                            {"many801.fq", "cut_mid.fq.gz", "2nd", 800},
+                             {"cut_mid_fa.fq.gz", "many801.fq", "1st", 800},
+                             {"many801.fq", "cut_mid_fa.fq.gz", "2nd", 800}};
+        const std::string decode_err = "malformed FASTQ record or read/decode error in the ";
+        for (const Cut &c : cuts) {
+            CAPTURE(std::string(c.f1));
+            CAPTURE(std::string(c.f2));
+            // The whole file, and a chunk the 801st pair fills: 4800 bases in
+            // the 800 pairs before it, and 4807 with it.
+            const int64_t chunks[] = {1 << 20, 4801};
+            for (int64_t chunk : chunks) {
+                CAPTURE(chunk);
+                const ChildRun r = read_in_child_err(dir, leg, dir.file(c.f1), dir.file(c.f2), chunk);
+                CHECK(WIFEXITED(r.status));
+                CHECK(WEXITSTATUS(r.status) == EXIT_FAILURE);
+                const std::string head = fn + decode_err + c.which + " input (record ";
+                CHECK(r.err.compare(0, head.size(), head) == 0);  // no batch before it
+                const long rec_no = record_number(r.err);
+                if (leg)
+                    CHECK(rec_no == c.record);
+                else
+                    CHECK((rec_no >= 0 && rec_no <= c.record));
+            }
+        }
+        // The 1st file ends first and the 2nd has a whole record there. One read
+        // buffers all of the 2nd file and meets its cut, but the cut is past
+        // that record: the legacy reader reports the shorter file. The default
+        // reader's decoder fails before it hands over a record.
+        dir.write("empty.fq", "");
+        const char *const shorter[][2] = {{"empty.fq", "0"}, {"one.fq", "1"}};
+        for (const auto &f : shorter) {
+            CAPTURE(std::string(f[0]));
+            const ChildRun r = read_in_child_err(dir, leg, dir.file(f[0]), dir.file("cut.fq.gz"), 1 << 20);
+            CHECK(WIFEXITED(r.status));
+            CHECK(WEXITSTATUS(r.status) == EXIT_FAILURE);
+            if (leg)
+                CHECK(r.err == fn + "the 1st file has fewer sequences: it holds " + f[1] + BSEQ_UNEVEN_HINT + "\n");
+            else
+                CHECK(r.err == fn + decode_err + "2nd input (record 0)\n");
+        }
+        // The record number counts from the start of its file, not of the
+        // batch: with a 4-base chunk each pair is a batch of its own, and a
+        // malformed 3rd record in either file is record 2, in the 3rd batch.
+        {
+            dir.write("three.fq", "@a\nAC\n+\nII\n@b\nGA\n+\nJJ\n@c\nTT\n+\nKK\n");
+            dir.write("third_bad.fq", "@a\nAC\n+\nII\n@b\nGA\n+\nJJ\n@c\nACGT\n+\nII\n");
+            const char *which[] = {"1st", "2nd"};
+            for (int side = 0; side < 2; ++side) {
+                CAPTURE(side);
+                const std::string f1 = dir.file(side ? "three.fq" : "third_bad.fq");
+                const std::string f2 = dir.file(side ? "third_bad.fq" : "three.fq");
+                const ChildRun r = read_in_child_err(dir, leg, f1, f2, 4);
+                CHECK(WIFEXITED(r.status));
+                CHECK(WEXITSTATUS(r.status) == EXIT_FAILURE);
+                CHECK(r.err == std::string("batch of 2 records\nbatch of 2 records\n") + fn +
+                                   "malformed FASTQ record or read/decode error in the " + which[side] +
+                                   " input (record 2)\n");
+            }
+        }
         // The controls: well-formed files read to the end and exit 0.
         for (const char *f : ok_files) {
             CAPTURE(std::string(f));
@@ -1040,6 +1186,18 @@ TEST_CASE("mem_io reader: a wrong-length quality string or a cut gzip or BGZF st
         const int ahead_ok = read_in_child(leg, dir.file("lookahead_ok.fq"), "", 1, 1, true);
         CHECK(WIFEXITED(ahead_ok));
         CHECK(WEXITSTATUS(ahead_ok) == kFirstBatchReturned);
+        // A record given back for the next batch is not counted twice: at
+        // chunk 1, t settles s as a lone read and is given back (or held), so
+        // the first batch is s alone; the next starts with t, and the
+        // malformed u after it is record 2.
+        dir.write("lookahead_later_bad.fq", "@s\nAC\n+\nII\n@t\nGA\n+\nJJ\n@u\nACGT\n+\nII\n");
+        const ChildRun later = child_status_and_err(dir, [&](const char *err_path) {
+            return read_in_child(leg, dir.file("lookahead_later_bad.fq"), "", 1, 1, false, err_path);
+        });
+        CHECK(WIFEXITED(later.status));
+        CHECK(WEXITSTATUS(later.status) == EXIT_FAILURE);
+        CHECK(later.err == "batch of 1 records\n" + fn +
+                               "malformed FASTQ record or read/decode error in the 1st input (record 2)\n");
     }
 }
 
