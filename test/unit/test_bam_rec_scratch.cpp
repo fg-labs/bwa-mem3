@@ -33,6 +33,7 @@ TEST_CASE("BamRecScratch: buffers start empty") {
     CHECK(bs.ensure_cigar(0) == nullptr);
     CHECK(bs.ensure_seq(0) == nullptr);
     CHECK(bs.ensure_qual(0) == nullptr);
+    CHECK(bs.ensure_mapq(0) == nullptr);
 }
 
 TEST_CASE("BamRecScratch: grows on demand and is writable to the full request") {
@@ -53,6 +54,11 @@ TEST_CASE("BamRecScratch: grows on demand and is writable to the full request") 
     REQUIRE(qual != nullptr);
     memset(qual, 30, 16);
     CHECK(qual[15] == 30);
+
+    int *mapq = bs.ensure_mapq(8);
+    REQUIRE(mapq != nullptr);
+    for (int i = 0; i < 8; ++i) mapq[i] = 60 - i;
+    for (int i = 0; i < 8; ++i) CHECK(mapq[i] == 60 - i);
 }
 
 TEST_CASE("BamRecScratch: a request that already fits returns the same pointer") {

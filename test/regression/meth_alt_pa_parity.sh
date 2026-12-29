@@ -5,9 +5,9 @@
 # SAM-text writer uses (fg-labs/bwa-mem3#365).
 #
 # alt_pa_parity.sh covers the default path — mem_aln2sam vs mem_aln_to_bam. It
-# cannot reach `meth_mem_aln_to_bam`, which is a third, independent writer: it
-# built `pa` from the raw unrounded quotient exactly as the `--bam` writer did,
-# and would have kept doing so after the default path was fixed.
+# cannot reach `meth_mem_aln_to_bam`, the --meth writer: it had its own copy of
+# the tag code, which built `pa` from the raw unrounded quotient as the `--bam`
+# writer's did. The two now share that code (bam_writer_append_aln_tags).
 #
 # Under `--meth` the text and BAM containers share one bam1_t construction path
 # and differ only in the htsFile mode (see meth_sam_output.sh), so a SAM-vs-BAM

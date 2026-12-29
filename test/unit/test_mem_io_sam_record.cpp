@@ -41,7 +41,10 @@
 //     MAPQ), AS (score >= 0), XS (sub >= 0), RG (-R), SA (the other
 //     non-secondary hits, as rname,pos,strand,CIGAR,MAPQ,NM; with S clips), pa
 //     (score / ALT score, three decimals), XA, HN, the FASTQ comment (-C), XR
-//     (-V: the contig's FASTA header comment with TABs as spaces).
+//     (-V: the contig's FASTA header comment with TABs as spaces). --alt-project
+//     adds XL (the ALT contig a lifted hit came from) and OA (a demoted read's
+//     ALT hit) after pa. --meth writes those two before RG, after YQ (the MAPQ
+//     before --meth-mapq's cap).
 //
 // The BAM writer must carry the same record: each case is also converted with
 // mem_aln_to_bam and printed back with htslib's sam_format1, which has to give
@@ -149,19 +152,21 @@ void ref_record(sam_hdr_t *h, const std::string &line, bam1_t *ref) {
 
 // The same record through the BAM writer, printed back as SAM text with a
 // trailing newline (sam_format1 omits it). With `expected`, its bytes must also
-// be those of ref_record(expected).
+// be those of ref_record(expected). With `meth_pac`, the --meth writer.
 std::string bam_line(const mem_opt_t *opt, const Ref &ref, Read &r,
                      const std::vector<mem_aln_t> &list, int which, const mem_aln_t *mate,
-                     const std::string *expected = NULL) {
+                     const std::string *expected = NULL, const uint8_t *meth_pac = NULL) {
     const std::string htext = ref.header_text();
     sam_hdr_t *h = sam_hdr_parse(htext.size(), htext.c_str());
     REQUIRE(h != NULL);
     bam1_t *b = bam_writer_alloc();
     REQUIRE(b != NULL);
-    const int rc = mem_aln_to_bam(b, opt, &ref.bns, &r.s, (int)list.size(), list.data(), which, mate);
-    // The leading tags are written without a capacity check into room reserved
-    // from an estimate (l_lead_aux): a record that ends past its allocation has
-    // been written out of bounds.
+    const int n = (int)list.size();
+    const int rc = meth_pac != NULL
+        ? meth_mem_aln_to_bam(b, opt, &ref.bns, meth_pac, &r.s, n, list.data(), which, mate)
+        : mem_aln_to_bam(b, opt, &ref.bns, &r.s, n, list.data(), which, mate);
+    // SEQ and QUAL are written without a capacity check into reserved room: a
+    // record that ends past its allocation has been written out of bounds.
     CHECK((uint64_t)b->l_data <= (uint64_t)b->m_data);
     kstring_t ks = {0, 0, NULL};
     std::string out;
@@ -585,6 +590,56 @@ TEST_CASE("mem_io record: -C leaves out only the comment tags the aligner also w
     check_both(g.opt, ref, xr, on_b, 0, NULL, b_line, b_line);
 }
 
+TEST_CASE("mem_io record: XL and OA and YQ in the order each writer gives them"
+          * doctest::test_suite("unit/mem_io")) {
+    // --bam and --meth share the code for the tags NM to HN and differ only in
+    // this: --meth writes YQ (the MAPQ before a cap), puts XL and OA before RG
+    // where SAM text and --bam put them after pa, and applies --chimera-qc.
+    OptGuard g;
+    Ref ref;
+    Alns alns;
+    Read r("r1", kBases, kQual);
+    r.s.meth_orig_seq = const_cast<char *>(kBases);
+    std::string xa = "chrB,+11,10M,1;", oa = "chrB,7,+,10M,30,0;";
+    mem_aln_t p = alns.make(0, 99, false, "10M", "10", 0, 37, 10, 3);
+    p.flag = 0x42;
+    p.alt_sc = 8;  // pa = 10 / 8 = 1.250
+    p.HN = 1;
+    p.XA = const_cast<char *>(xa.c_str());
+    p.OA = const_cast<char *>(oa.c_str());
+    p.alt_source_rid_plus1 = 2;  // lifted from chrB
+    p.meth_hypothesis = 1;
+    mem_aln_t supp = alns.make(1, 49, false, "6S4M", "4", 0, 20, 4, 0);
+    supp.flag = 0x800;
+    supp.meth_hypothesis = 1;
+    const mem_aln_t mate = alns.make(0, 299, true, "4M6S", "4", 0, 50, 4, 0);
+    std::vector<mem_aln_t> l{p, supp};
+    strcpy(g.opt->rg_id, "grp1");
+
+    const std::string head = "r1\t99\tchrA\t100\t37\t10M\t=\t300\t204\tACGTNACGTT\tABCDEFGHIJ\t"
+                             "NM:i:0\tMD:Z:10\tMC:Z:4M6S\t";
+    const std::string xl_oa = "XL:Z:chrB\tOA:Z:" + oa + "\t", tail = "XA:Z:" + xa + "\tHN:i:1\n";
+    const std::string rg_sa = "RG:Z:grp1\tSA:Z:chrB,50,+,6S4M,20,0;\t";
+    check_both(g.opt, ref, r, l, 0, &mate,
+               head + "MQ:i:50\tAS:i:10\tXS:i:3\t" + rg_sa + "pa:f:1.250\t" + xl_oa + tail,
+               head + "MQ:i:50\tAS:i:10\tXS:i:3\t" + rg_sa + "pa:f:1.25\t" + xl_oa + tail);
+
+    const std::vector<uint8_t> pac((size_t)(ref.bns.l_pac + 3) / 4, 0);
+    g.opt->meth_mode = 1;
+    g.opt->meth_tags = 0;  // no XR, XG or XM after them
+    l[0].yq1 = 61;         // the MAPQ was 60 before the cap
+    std::string expected = head + "MQ:i:50\tAS:i:10\tXS:i:3\tYQ:i:60\t" + xl_oa + rg_sa
+                           + "pa:f:1.25\t" + tail;
+    CHECK(bam_line(g.opt, ref, r, l, 0, &mate, &expected, pac.data()) == expected);
+
+    // --chimera-qc: the mate and the other hit each align 4 of 10 bases, under
+    // the 44% it asks for, so their MAPQ is repeated as 1; this record's is kept.
+    g.opt->meth_chimera_qc = 1;
+    expected = head + "MQ:i:1\tAS:i:10\tXS:i:3\tYQ:i:60\t" + xl_oa
+               + "RG:Z:grp1\tSA:Z:chrB,50,+,6S4M,1,0;\tpa:f:1.25\t" + tail;
+    CHECK(bam_line(g.opt, ref, r, l, 0, &mate, &expected, pac.data()) == expected);
+}
+
 TEST_CASE("mem_io record: a record of long fields appended to a buffer that holds text"
           * doctest::test_suite("unit/mem_io")) {
     // mem_aln2sam sizes its buffer once from the field lengths and then writes
@@ -803,13 +858,12 @@ TEST_CASE("mem_io record: --md none writes NM but no MD, in SAM and BAM"
 
 TEST_CASE("mem_io record: the leading tags at their longest, in SAM and BAM"
           * doctest::test_suite("unit/mem_io")) {
-    // mem_aln_to_bam writes NM, MD, MC, MQ, AS, XS and RG without a capacity
-    // check, into room it reserves from an estimate of their lengths (MC at 12
-    // bytes per mate op). MD, MC with nine-digit op lengths (10 bytes an op, the
-    // most one takes) and a 255-character -R ID are each made long here, alone
-    // and together, so an estimate that drops or undersizes a term writes past
-    // the record's allocation (bam_line checks that it ends inside it) and the
-    // bytes are compared with htslib's record of the expected line.
+    // mem_aln_to_bam reserves room for NM, MD, MC, MQ, AS, XS and RG from an
+    // estimate of their lengths; a tag that does not fit grows the record. MD,
+    // MC with nine-digit op lengths (10 bytes an op, the most one takes) and a
+    // 255-character -R ID are each made long here, alone and together, and the
+    // bytes are compared with htslib's record of the expected line. An estimate
+    // that falls short only costs that growth, which this does not detect.
     OptGuard g;
     Ref ref;
     Alns alns;

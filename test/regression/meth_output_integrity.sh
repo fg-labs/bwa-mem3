@@ -34,8 +34,7 @@
 #     counts, so both tags are pinned to a value and not merely to presence.
 #
 #  5. SA:Z on a split alignment. The two records a chimeric read splits into must
-#     cross-reference each other's placement, with all six SA fields intact --
-#     the meth writer builds SA:Z itself and nothing else in the suite splits.
+#     cross-reference each other's placement, with all six SA fields intact.
 #
 # Inputs:
 #   BWA_MEM3 — path to the bwa-mem3 binary under test

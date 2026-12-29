@@ -12,6 +12,7 @@
  * forward-declared bam1_t and opaque writer handle. */
 struct bam1_t;
 struct sam_hdr_t;
+namespace bwamem3 { struct BamRecScratch; }
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,6 +77,26 @@ int bam_writer_push_aln(bseq1_t *s,
                         const mem_opt_t *opt, const bntseq_t *bns,
                         int n_alns, const mem_aln_t *list, int which,
                         const mem_aln_t *m);
+
+/* The values and the order that differ between --bam and --meth in the tags
+ * bam_writer_append_aln_tags writes. */
+typedef struct {
+    int mate_mapq;       /* MQ:i; not read without a mate */
+    const int *sa_mapq;  /* the MAPQ of each list[] hit in SA:Z; NULL: the hit's own */
+    int32_t yq;          /* YQ:i, or -1 for none */
+    int xl_oa_first;     /* nonzero: XL and OA before RG (--meth); 0: after pa, as in SAM text */
+} bam_aln_tag_values_t;
+
+/* Append the alignment's tags, NM to HN, for both mem_aln_to_bam (--bam) and
+ * meth_mem_aln_to_bam (--meth). `b` holds the record up to its qualities, `p` is
+ * list[which] as the record has it, `mp` the mate (or NULL). Returns -1 on
+ * failure (htslib sets errno), which leaves the record incomplete. */
+int bam_writer_append_aln_tags(struct bam1_t *b, const mem_opt_t *opt,
+                               const bntseq_t *bns, int n_alns,
+                               const mem_aln_t *list, int which,
+                               const mem_aln_t *p, const mem_aln_t *mp,
+                               struct bwamem3::BamRecScratch *scratch,
+                               const bam_aln_tag_values_t *v);
 
 /* Append two groups of aux tags that mem_aln2sam emits unconditionally from
  * the SAM-text path (so BAM and SAM carry the same auxiliary information):
