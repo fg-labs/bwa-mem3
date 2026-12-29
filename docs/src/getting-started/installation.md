@@ -15,8 +15,13 @@ conda install -c bioconda -c conda-forge bwa-mem3
 ```
 
 Build from source (below) if you need a compiler/arch-tuned build — in
-particular a clang-built, arch-specific, or PGO binary for maximum throughput
-(see [Best Practices → Build](../best-practices/build.md)).
+particular a clang-built or arch-specific binary for maximum throughput (see
+[Best Practices → Build](../best-practices/build.md)). A clang build on Linux
+already uses the committed PGO profile, so it needs no separate PGO build. The
+Linux Bioconda packages are themselves built from source with clang 19, so those
+of a release that ships the committed profiles carry it too; the macOS packages
+do not (see
+[PGO build](../performance/pgo.md#packaged-builds-and-other-compilers)).
 
 ## Build from source
 
@@ -154,6 +159,7 @@ Expected output (with mimalloc):
 ```text
 v0.2.0-12-gabcdef1
 Compiler: clang X.Y.Z
+PGO: x86_64-0123456789ab
 SIMD floor: avx2 (Haswell 2013+); kernels: sse41 sse42 avx avx2 avx512bw
 SIMD runtime: avx2 (BWAMEM3_FORCE_TIER unset)
 mimalloc 3.x.x (active)
