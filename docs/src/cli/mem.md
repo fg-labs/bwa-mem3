@@ -750,6 +750,10 @@ secondary alignments. Equivalent to enabling secondary-alignment reporting.
 
 Appends the comment field from the FASTA/FASTQ header to the SAM output as
 an additional column. Useful when the comment carries barcodes or UMIs.
+A comment tag that bwa-mem3 also writes on the record (for example `NM:i:5` next to
+the aligner's `NM`) is left out; bwa appends it anyway
+([#1004](https://github.com/fg-labs/bwa-mem3/pull/1004)). The rest of the comment is
+copied as it is, a tag it repeats itself included.
 
 #### `-V` — reference header in XR tag
 

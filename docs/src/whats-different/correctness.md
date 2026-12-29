@@ -1554,6 +1554,26 @@ output unchanged, plain, `--meth` and `--meth --meth-only`) and the unit tests
 `test/unit/test_bns_seq_strip_space.cpp` and `test/unit/test_bns_restore_corrupt.cpp`. The
 stray-`\r` leg of `test/regression/meth_seed_index.sh` covers a `\r` in the middle of a line.
 
+## A `-C` comment tag that the aligner also writes appeared twice (PR #1004)
+
+`-C` copies the FASTQ comment after the aligner's own tags. A comment carrying a tag the aligner
+also writes gave that tag twice: a read whose comment is `NM:i:5` came out with
+`NM:i:0 ... NM:i:5`, in SAM text, in `--bam` and in `--meth` (which turns `-C` on). SAM allows
+each tag once, and a reader that keeps the last value gets the stale one; re-aligned reads that
+carry their old `NM`, `MD` or `AS` in the comment hit this. bwa 0.7.19 appends the duplicate the
+same way.
+
+Both writers now leave out a comment tag that the aligner also writes on the same record
+(`mem_aln2sam` for SAM text, `append_sam_aux_tokens` for `--bam` and `--meth`), so the aligner's
+value is the one that stays. This includes the `XR:Z` that `-V` writes after the comment, and it is
+decided for each record: an unmapped read has no `NM` of its own and keeps the comment's. The other
+tokens are copied as before, in the same order, a tag the comment itself repeats included, so by
+construction the output changes only for a comment that repeats one of the aligner's tags. This
+applies under both `--compat` targets too.
+
+Pinned by `test/unit/test_mem_io_sam_record.cpp` (whole records from both writers) and by the `-C`
+legs of `test/regression/mem_io_cli.sh` (SAM text, `--bam`, `--meth` and both `--compat` targets).
+
 ## Upstream port divergences: all chains dropped by the weight filter (PR #489) and the SA sentinel offset (PR #469)
 
 bwa-mem2 advertises output identical to bwa. Two records are known where its port is not
@@ -1626,6 +1646,7 @@ shipped, because parity with that release is its contract (see
 | `--chimera-qc` capped a record's `MAPQ` but not its mate's `MQ:i` or its `SA:Z` entry | [#993](https://github.com/fg-labs/bwa-mem3/pull/993) | — | fork-only (`--meth --chimera-qc` only; `MQ:i` and the `SA:Z` entry `MAPQ` now repeat the capped `MAPQ` of the record they name; without `--chimera-qc` byte-identical by construction) |
 | Last `.alt` name with no final newline | [#1009](https://github.com/fg-labs/bwa-mem3/pull/1009) | — | fork-only, also under `--compat` (a `.alt` of bare names with no final newline only: its last name is now flagged ALT; a whole SAM `.alt` is read as before, one cut off inside a later QNAME flags nothing for that line and warns, and one cut off inside its first QNAME is read as bare names) |
 | Whitespace inside FASTA sequence lines dropped at index time | [#1005](https://github.com/fg-labs/bwa-mem3/pull/1005) | — | fork-only (index construction; a FASTA with a space, tab or `\r` inside its sequence (a blank CRLF line leaves one) now gives an index that loads, with lengths that count bases only, where upstream's index failed every `mem`; FASTA without such bytes indexes byte-identically, except that a NUL byte that starts a sequence is now a hole of its own) |
+| A `-C` comment tag that the aligner also writes appeared twice | [#1004](https://github.com/fg-labs/bwa-mem3/pull/1004) | — | fork-only, also under `--compat` (only `-C` and `--meth` runs whose comment repeats a tag the aligner writes on that record, `-V`'s `XR:Z` included: the comment's copy is left out; everything else byte-identical by construction) |
 
 ---
 

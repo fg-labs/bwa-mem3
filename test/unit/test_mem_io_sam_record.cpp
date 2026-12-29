@@ -500,7 +500,7 @@ TEST_CASE("mem_io record: every optional field in bwa's order"
     OptGuard g;
     Ref ref;
     Alns alns;
-    // -C: the comment is appended verbatim after a TAB.
+    // -C: the comment is appended after a TAB.
     Read r("r1", kBases, kQual, "BC:Z:ACGT\tXN:i:7");
     mem_aln_t p = alns.make(0, 99, false, "10M", "10", 0, 60, 10, 3);
     p.flag = 0x42;
@@ -535,6 +535,54 @@ TEST_CASE("mem_io record: every optional field in bwa's order"
     check_both(g.opt, ref, r, on_a, 0, NULL,
                "r1\t0\tchrA\t1\t60\t10M\t*\t0\t0\tACGTNACGTT\tABCDEFGHIJ\tNM:i:0\tMD:Z:10\t"
                "AS:i:10\tXS:i:0\tRG:Z:grp1\tBC:Z:ACGT\tXN:i:7\n");
+}
+
+TEST_CASE("mem_io record: -C leaves out only the comment tags the aligner also writes"
+          * doctest::test_suite("unit/mem_io")) {
+    OptGuard g;
+    Ref ref;
+    Alns alns;
+    const std::string core = "r1\t0\tchrA\t1\t60\t10M\t*\t0\t0\tACGTNACGTT\tABCDEFGHIJ\t"
+                             "NM:i:0\tMD:Z:10\tAS:i:10\tXS:i:0";
+    std::vector<mem_aln_t> l{alns.make(0, 0, false, "10M", "10", 0, 60, 10, 0)};
+
+    // The aligner's NM, MD and AS stay, whatever the type, value or place of the
+    // comment's.
+    Read stale("r1", kBases, kQual, "NM:Z:x\tMD:Z:\tBC:Z:ACGT\tAS:i:7\tRG:Z:mine");
+    check_both(g.opt, ref, stale, l, 0, NULL, core + "\tBC:Z:ACGT\tRG:Z:mine\n",
+               core + "\tBC:Z:ACGT\tRG:Z:mine\n");
+
+    // A record without NM, MD, AS or XS of its own keeps the comment's.
+    Read un("r1", kBases, kQual, "NM:i:5\tAS:i:7");
+    std::vector<mem_aln_t> u{alns.make(-1, -1, false, "", "", 0, 0, -1, -1)};
+    check_both(g.opt, ref, un, u, 0, NULL,
+               "r1\t4\t*\t0\t0\t*\t*\t0\t0\tACGTNACGTT\tABCDEFGHIJ\tNM:i:5\tAS:i:7\n",
+               "r1\t4\t*\t0\t0\t*\t*\t0\t0\tACGTNACGTT\tABCDEFGHIJ\tNM:i:5\tAS:i:7\n");
+
+    // Text that only starts like a tag is copied to SAM text; a BAM record has no
+    // place for it. An empty or malformed token does not cost the valid tag after it.
+    Read odd("r1", kBases, kQual, "NM: note\t\tRX:ACGT\tRX:Z:ACGT\tBC:Z:\tBC:Z:TT\t");
+    CHECK(sam_line(g.opt, ref, odd, l, 0, NULL)
+          == core + "\tNM: note\t\tRX:ACGT\tRX:Z:ACGT\tBC:Z:\tBC:Z:TT\t\n");
+    CHECK(bam_line(g.opt, ref, odd, l, 0, NULL) == core + "\tRX:Z:ACGT\tBC:Z:TT\n");
+
+    // A tag the comment itself repeats is the reader's own text, kept as given.
+    Read twice("r1", kBases, kQual, "XY:Z:a\tXY:Z:b");
+    CHECK(sam_line(g.opt, ref, twice, l, 0, NULL) == core + "\tXY:Z:a\tXY:Z:b\n");
+    CHECK(bam_line(g.opt, ref, twice, l, 0, NULL) == core + "\tXY:Z:a\tXY:Z:b\n");
+
+    // -V writes XR after the comment, on chrA only: chrB has no FASTA comment.
+    g.opt->flag |= MEM_F_REF_HDR;
+    Read xr("r1", kBases, kQual, "XR:Z:mine\tBC:Z:ACGT");
+    check_both(g.opt, ref, xr, l, 0, NULL, core + "\tBC:Z:ACGT\tXR:Z:first contig x\n",
+               core + "\tBC:Z:ACGT\tXR:Z:first contig x\n");
+    Read xr_empty("r1", kBases, kQual, "XR:Z:\tBC:Z:ACGT");
+    check_both(g.opt, ref, xr_empty, l, 0, NULL, core + "\tBC:Z:ACGT\tXR:Z:first contig x\n",
+               core + "\tBC:Z:ACGT\tXR:Z:first contig x\n");
+    std::vector<mem_aln_t> on_b{alns.make(1, 0, false, "10M", "10", 0, 60, 10, 0)};
+    std::string b_line = core + "\tXR:Z:mine\tBC:Z:ACGT\n";
+    b_line.replace(b_line.find("chrA"), 4, "chrB");
+    check_both(g.opt, ref, xr, on_b, 0, NULL, b_line, b_line);
 }
 
 TEST_CASE("mem_io record: a record of long fields appended to a buffer that holds text"

@@ -52,7 +52,9 @@
 #           FASTQ or FASTA records, and a lone '@' after FASTA records, add no
 #           record, under both readers alike; a lone '@' after FASTQ records is
 #           a record cut before its '+' line, which both readers reject.
-#   -C      appends the comment verbatim after the tags.
+#   -C      appends the comment verbatim after the tags, leaving out a tag
+#           the aligner also writes (NM:i:5 after the aligner's NM, XR under
+#           -V), in SAM text, --bam and --meth and under both --compat targets.
 #   -R -H   the @-lines of an -H file and the -R line reach the header, and
 #           the file's non-header line appears nowhere in the output. An -R
 #           line with an empty ID: exits 1 with "empty ID" on stderr and
@@ -250,6 +252,7 @@ q_lower="$(qual_string 100 3)"
 q_iupac="$(qual_string 100 4)"
 q_revn="$(qual_string 100 15)"
 c_exact="BC:Z:ACGT${tab}RX:Z:AAC"
+c_dup="NM:i:5${tab}XY:Z:keep${tab}AS:i:7"
 
 {
     mem_cli_fq "exact/1 $c_exact" "$s_exact" "$q_exact"
@@ -318,6 +321,12 @@ vref="$work/vref/$(mem_cli_ref_name vref)"
 mkdir -p "$work/vref"
 awk -v t="$tab" '/^>ctg1$/ { print ">ctg1 first contig" t "desc"; next } { print }' "$ref" > "$vref"
 mem_cli_index "$vref"
+
+# --meth: a copy of the reference with a --meth index.
+mref="$work/mref/$(mem_cli_ref_name mref)"
+mkdir -p "$work/mref"
+cp "$ref" "$mref"
+mem_cli_index "$mref" --meth
 
 # -H file: two header lines with a non-header line between them.
 printf '@CO\tfrom file 1\nnot a header line\n@CO\tfrom file 2\n' > "$work/hdr.txt"
@@ -504,6 +513,30 @@ done
 mem_cli_mem "$tier" "$(out c_opt)" -C "$ref" "$work/fmt.fq"
 mem_cli_expect "-C appends the comment after the tags" "${t100}${tab}${c_exact}" \
     "$(mem_cli_tags "$(mem_cli_primary "$(out c_opt)" exact)")"
+mem_cli_fq "exact $c_dup" "$s_exact" "$q_exact" > "$work/c_dup.fq"
+mem_cli_mem "$tier" "$(out c_dup)" -C "$ref" "$work/c_dup.fq"
+mem_cli_expect "-C leaves out a comment tag the aligner also writes" "${t100}${tab}XY:Z:keep" \
+    "$(mem_cli_tags "$(mem_cli_primary "$(out c_dup)" exact)")"
+for target in bwa-mem bwa-mem2; do
+    mem_cli_mem "$tier" "$(out "c_dup_$target")" -C --compat="$target" "$ref" "$work/c_dup.fq"
+    mem_cli_expect "-C --compat=$target leaves out a comment tag the aligner also writes" \
+        "NM:i:0${tab}MD:Z:100${tab}AS:i:100${tab}XS:i:0${tab}XY:Z:keep" \
+        "$(mem_cli_tags "$(mem_cli_primary "$(out "c_dup_$target")" exact)")"
+done
+mem_cli_fq "exact XR:Z:mine${tab}XY:Z:keep" "$s_exact" "$q_exact" > "$work/c_xr.fq"
+mem_cli_mem "$tier" "$(out c_xr)" -C -V "$vref" "$work/c_xr.fq"
+mem_cli_expect "-C -V leaves out a comment XR" "${t100}${tab}XY:Z:keep${tab}XR:Z:first contig desc" \
+    "$(mem_cli_tags "$(mem_cli_primary "$(out c_xr)" exact)")"
+# --meth turns -C on and writes XR, XG and XM before the comment.
+mem_cli_fq "exact NM:i:5${tab}XM:Z:mine${tab}XY:Z:keep" "$s_exact" "$q_exact" > "$work/c_meth.fq"
+mem_cli_mem "$tier" "$(out c_meth)" --meth "$mref" "$work/c_meth.fq"
+mem_cli_fq exact "$s_exact" "$q_exact" > "$work/no_comment.fq"
+mem_cli_mem "$tier" "$(out no_comment_meth)" --meth "$mref" "$work/no_comment.fq"
+meth_tags="$(mem_cli_tags "$(mem_cli_primary "$(out no_comment_meth)" exact)")"
+mem_cli_expect "--meth writes NM and XM on a read without a comment" "NM XM " \
+    "$(tr "$tab" '\n' <<< "$meth_tags" | awk -F: '$1 == "NM" || $1 == "XM" { printf "%s ", $1 }')"
+mem_cli_expect "--meth leaves out a comment tag the aligner also writes" \
+    "${meth_tags}${tab}XY:Z:keep" "$(mem_cli_tags "$(mem_cli_primary "$(out c_meth)" exact)")"
 mem_cli_mem "$tier" "$(out rh)" -R '@RG\tID:grp1\tSM:s1' -H "$work/hdr.txt" "$ref" "$work/fmt.fq"
 mem_cli_expect "the -H file's @-lines and the -R line reach the header" \
     "@CO from file 1|@CO from file 2|@RG ID:grp1 SM:s1|" \
@@ -552,6 +585,8 @@ if need_samtools "--bam=6 decodes to the SAM text"; then
     mem_cli_mem "$tier" "$(out rhc)" -C -R '@RG\tID:grp1\tSM:s1' "$ref" "$work/fmt.fq"
     mem_cli_mem "$tier" "$work/out.bam" --bam=6 -C -R '@RG\tID:grp1\tSM:s1' "$ref" "$work/fmt.fq"
     bam_same_as_sam "--bam=6 decodes to the SAM text" "$(out rhc)" "$work/out.bam"
+    mem_cli_mem "$tier" "$work/c_dup.bam" --bam -C "$ref" "$work/c_dup.fq"
+    bam_same_as_sam "--bam -C leaves out a comment tag the aligner also writes" "$(out c_dup)" "$work/c_dup.bam"
 fi
 
 # A --bam output that cannot be opened is a failed run naming the path, and -v 4
@@ -697,10 +732,6 @@ mem_cli_mem "$tier" "$(out pairs_k_legacy)" --legacy-reader -p -K 300 --tie-brea
 mem_cli_same_file "--legacy-reader -p -K 300 gives the default reader's SAM" \
     "$(out pairs_k)" "$(out pairs_k_legacy)"
 # --meth tags read 1 and read 2 by adjacency within a batch, so a split mate took read 1's.
-mref="$work/mref/$(mem_cli_ref_name mref)"
-mkdir -p "$work/mref"
-cp "$ref" "$mref"
-mem_cli_index "$mref" --meth
 mem_cli_mem "$tier" "$(out pairs_meth)" --meth -p -K 300 -I 300,30 "$mref" "$work/pairs.fq"
 mem_cli_expect "--meth -p -K 300: only the single read lacks 0x1" "single " \
     "$(unpaired_names "$(out pairs_meth)")"
