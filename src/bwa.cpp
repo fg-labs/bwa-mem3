@@ -34,6 +34,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <zlib.h>
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include "bntseq.h"
 #include "bwa.h"
@@ -77,9 +78,9 @@ static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s, read_arena_t *arena)
      * reads as OB. --meth ingest overwrites it with the read-number 0/1. */
     s->meth_base_ot = -1;
     /* PIPE-F6: name/seq/qual are carved from the per-chunk bump arena instead
-     * of individually strdup'd. Byte-identical to strdup — read_arena_dup does
-     * malloc-then-memcpy-then-NUL, and kseq kstrings are NUL-terminated so
-     * ks->name.l/seq.l/qual.l are the exact strlen()s strdup would have copied.
+     * of individually strdup'd. read_arena_dup copies exactly ks->*.l bytes
+     * and adds a NUL, so it matches strdup unless the field holds a NUL byte,
+     * where it keeps the bytes past it that strdup would drop.
      * `comment` stays heap-owned: --meth (fastmap step 0) frees and reassigns
      * it to a fresh heap string, and the non-copy_comment path frees it early,
      * so its ownership is not uniform enough to live in the arena. */
@@ -90,7 +91,11 @@ static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s, read_arena_t *arena)
     if (ks->comment.l) xassert(s->comment != NULL, "out of memory: comment");
     s->seq = read_arena_dup(arena, ks->seq.s, ks->seq.l);
     s->qual = ks->qual.l? read_arena_dup(arena, ks->qual.s, ks->qual.l) : 0;
-    s->l_seq = strlen(s->seq);
+    // Not strlen: a NUL byte in the read must not cut it. l_seq is an int, so
+    // refuse a longer read as the default reader does (fr_rec_to_bseq1).
+    if (ks->seq.l > (size_t)INT_MAX)
+        err_fatal(__func__, "sequence of %zu bases exceeds the supported read length (%d)", ks->seq.l, INT_MAX);
+    s->l_seq = (int)ks->seq.l;
 }
 
 /* kseq_read for mem's reads (--legacy-reader): kseq_read plus the cut-record
@@ -114,7 +119,7 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
      * arena whose lifetime spans them all. */
     const int arena_created_here = (*arena_out == NULL);
     read_arena_t *arena = arena_created_here ? read_arena_create() : *arena_out;
-    int r1;
+    int64_t r1;  // kseq_read returns int64_t: an int would wrap a read of 2^31+ bases
     // kseq_read_reads returns -1 at EOF but < -1 (e.g. -2) for a truncated record,
     // a seq/qual length mismatch, or an '@' record cut before its '+' line. Fail
     // loudly on that, matching the default reader
@@ -141,7 +146,7 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
             break;
         }
         if (ks2) {
-            int r2 = kseq_read_reads(ks2);
+            int64_t r2 = kseq_read_reads(ks2);
             if (r2 < -1)
                 err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
             if (r2 < 0) { // -1 EOF: the 2nd file has fewer reads
@@ -183,7 +188,7 @@ bseq1_t *bseq_read_orig(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, int
         err_fatal(__func__, "malformed FASTQ record or read/decode error in the 1st input (record %ld)", (long)n);
     if (size == 0) { // test if the 2nd file is finished
         if (ks2) {
-            int r2 = kseq_read_reads(ks2);
+            int64_t r2 = kseq_read_reads(ks2);
             if (r2 < -1)
                 err_fatal(__func__, "malformed FASTQ record or read/decode error in the 2nd input (record %ld)", (long)n);
             if (r2 >= 0)
