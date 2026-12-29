@@ -72,6 +72,16 @@ reviews:
     - "!images/**"
 
   path_instructions:
+    - path: "**"
+      instructions: >-
+        Only raise a finding that a user could plausibly hit with an ordinary
+        command, input or environment, and name that case. Do not raise ones
+        that need contrived setups: integer-limit option values, `<>`
+        redirections, hand-changed permissions, shell metacharacters in
+        directory names, or settings pointed at each other on purpose. Exempt,
+        so report even rare cases: changed alignment output, memory safety, and
+        malformed or truncated FASTQ, BAM, reference or index files.
+
     # Repo-wide rules for production sources. Listed first because they apply on
     # top of the module-specific blocks below, not instead of them.
     - path: "src/**/*.{c,cpp,h}"
@@ -120,11 +130,12 @@ reviews:
         against one, or ask for tests or doc caveats about one. The same goes
         for unusual spellings of /dev and /proc paths: a non-regular output is
         opened plainly. Still flag what a single run can do to itself: an
-        output that is the same file as an input, the reference or an index
-        file (including through a symlink, hard link or stdin); a failed run
-        that destroys an existing output it promised to keep; a leaked
-        temporary file; an unchecked write, flush or close. Exceptions, where
-        concurrent processes are part of the design and races are in scope:
+        output named on the command line that is the same file as an input, the
+        reference or an index file (including through a symlink, hard link or
+        stdin); a failed run that destroys an existing output it promised to
+        keep; a leaked temporary file; an unchecked write, flush or close.
+        Exceptions, where concurrent processes are part of the design and races
+        are in scope:
         shared-memory index staging (src/bwa_shm.*) and the MPI build's shared
         input and output.
     - path: "src/{bandedSWA,kswv,ksw}.{cpp,h}"
