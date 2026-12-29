@@ -27,11 +27,12 @@
 #include "fm_index_writer.h"
 #include "FMI_search.h"   // CP_OCC, CP_BLOCK_SIZE, CP_SHIFT, CP_MASK, DUMMY_CHAR
 #include "blockbwt.h"
-#include "io_utils.h"     // pwrite_all
+#include "io_utils.h"     // pwrite_all, pwrite_all_status
 #include "utils.h"        // err_fatal
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <string>
 #include <cstdint>
@@ -55,20 +56,31 @@ static void cleanup_streaming_temp()
 // A small ring buffer that accumulates writes to one output region. When
 // `fill` reaches `cap`, the whole ring is pwritten at `cursor` and `cursor`
 // advances. This amortises the syscall cost across many small appends.
+// Rings run inside an OpenMP region, where err_fatal must not be called: the
+// first failure of any ring goes to the shared `status` (pwrite_all_status's
+// return), later writes are skipped, and the caller reports it after the region.
 struct Ring {
     int      fd;
     uint8_t* buf;
     size_t   cap;      // bytes
     size_t   fill;     // bytes used
     off_t    cursor;   // next file offset to write
-    const char* what;  // for error messages
+    std::atomic<int>* status;
 };
+
+static inline void ring_write(Ring& r, const void* src, size_t n) {
+    if (r.status->load(std::memory_order_relaxed) == 0) {
+        int none = 0;
+        const int rc = pwrite_all_status(r.fd, src, n, r.cursor);
+        if (rc != 0) r.status->compare_exchange_strong(none, rc);
+    }
+    r.cursor += (off_t)n;
+}
 
 static inline void ring_flush(Ring& r) {
     if (r.fill == 0) return;
-    pwrite_all(r.fd, r.buf, r.fill, r.cursor, r.what);
-    r.cursor += (off_t)r.fill;
-    r.fill    = 0;
+    ring_write(r, r.buf, r.fill);
+    r.fill = 0;
 }
 
 static inline void ring_append(Ring& r, const void* src, size_t n) {
@@ -79,8 +91,7 @@ static inline void ring_append(Ring& r, const void* src, size_t n) {
     }
     ring_flush(r);
     if (n >= r.cap) {
-        pwrite_all(r.fd, src, n, r.cursor, r.what);
-        r.cursor += (off_t)n;
+        ring_write(r, src, n);
         return;
     }
     memcpy(r.buf + r.fill, src, n);
@@ -120,10 +131,11 @@ static inline uint8_t bwt_byte(int64_t pos, int64_t N, const uint8_t* buf) {
     return (c == 0) ? 4 : (uint8_t)(c - 1);
 }
 
-// Where the writer reads a BWT row: a libsais suffix array over its text, or a
-// finished blockbwt. base() is the row's BWT base (A=0..T=3, sentinel=4);
-// sa() is its suffix, asked for sampled rows only. planes() gives the
-// one_hot_bwt_str of the block of 64 rows at `row` at once, or returns false.
+// Where the writer reads a BWT row: a libsais suffix array over its text, a
+// finished blockbwt, or a BWT in another layout. base() is the row's BWT base
+// (A=0..T=3, sentinel=4); sa() is its suffix, asked for sampled rows only.
+// planes() gives the one_hot_bwt_str of the block of 64 rows at `row` at once,
+// or returns false.
 template <typename SaIdx>
 struct SaRows {
     const uint8_t* buf;
@@ -163,6 +175,24 @@ struct BlockRows {
             hi = hi << 32 | even_bits(x >> 1);
         }
         hot[0] = ~lo & ~hi, hot[1] = lo & ~hi, hot[2] = ~lo & hi, hot[3] = lo & hi;
+        return true;
+    }
+};
+
+// A BWT in another layout, read through its owner, with finished samples.
+struct SampledRows {
+    const BwtRows&  bwt;
+    const uint8_t*  hi;
+    const uint32_t* lo;
+    int             sa_compx;
+    uint8_t base(int64_t row) const { return bwt.base(row); }
+    int64_t sa(int64_t row) const   { return fmi_join_sa(hi[row >> sa_compx], lo[row >> sa_compx]); }
+    bool planes(int64_t row, uint64_t hot[4]) const {
+        uint64_t w[2];
+        if (!bwt.bases64(row, w)) return false;
+        const uint64_t l = even_bits(w[0]) << 32 | even_bits(w[1]);
+        const uint64_t h = even_bits(w[0] >> 1) << 32 | even_bits(w[1] >> 1);
+        hot[0] = ~l & ~h, hot[1] = l & ~h, hot[2] = ~l & h, hot[3] = l & h;
         return true;
     }
 };
@@ -207,16 +237,17 @@ static void emit_stripe(int64_t s, int64_t e,
                         int fd,
                         off_t off_cp, off_t off_msb, off_t off_lsw,
                         const int64_t running_init[4],
-                        int64_t sa_mask)
+                        int64_t sa_mask,
+                        std::atomic<int>& write_status)
 {
     constexpr size_t kSampleRingSamples = 1 << 17;  // each flush is one pwrite
     constexpr size_t kCpOccRingEntries  = 1 << 14;
     std::vector<uint8_t> cp_occ_buf(kCpOccRingEntries * sizeof(CP_OCC));
     std::vector<uint8_t> sa_ms_buf(kSampleRingSamples * sizeof(int8_t));
     std::vector<uint8_t> sa_ls_buf(kSampleRingSamples * sizeof(uint32_t));
-    Ring cp_occ_ring = { fd, cp_occ_buf.data(), cp_occ_buf.size(), 0, off_cp,  "cp_occ" };
-    Ring sa_ms_ring  = { fd, sa_ms_buf.data(),  sa_ms_buf.size(),  0, off_msb, "sa_ms_byte" };
-    Ring sa_ls_ring  = { fd, sa_ls_buf.data(),  sa_ls_buf.size(),  0, off_lsw, "sa_ls_word" };
+    Ring cp_occ_ring = { fd, cp_occ_buf.data(), cp_occ_buf.size(), 0, off_cp,  &write_status };
+    Ring sa_ms_ring  = { fd, sa_ms_buf.data(),  sa_ms_buf.size(),  0, off_msb, &write_status };
+    Ring sa_ls_ring  = { fd, sa_ls_buf.data(),  sa_ls_buf.size(),  0, off_lsw, &write_status };
 
     // running[5]: bases A/C/G/T occurrence-count accumulators ([0..3]) plus
     // a trailing sentinel-bucket ([4]) that absorbs the b==4 increment from
@@ -379,6 +410,7 @@ static void write_fm_index_streaming_typed(int fd,
     }
 
     // Pass 2: per-stripe emit to disjoint file ranges.
+    std::atomic<int> write_status{0};
 #ifdef _OPENMP
     #pragma omp parallel for num_threads(T) schedule(static)
 #endif
@@ -395,8 +427,11 @@ static void write_fm_index_streaming_typed(int fd,
 
         emit_stripe(s, e, rows,
                            fd, off_cp, off_msb, off_lsw,
-                           stripe_running_start[t].data(), sa_mask);
+                           stripe_running_start[t].data(), sa_mask, write_status);
     }
+    if (const int rc = write_status)
+        err_fatal("write_fm_index", "writing '%s' failed: %s", streaming_temp_path.c_str(),
+                  rc > 0 ? strerror(rc) : "no bytes written");
 
     pwrite_all(fd, &ref_seq_len,     sizeof(int64_t),     0,               "ref_seq_len");
     pwrite_all(fd, count,            5 * sizeof(int64_t), sizeof(int64_t), "count[5]");
@@ -435,7 +470,8 @@ static void write_fm_index_rows(const char* out_path,
                               const int64_t count[5],
                               int64_t* out_sentinel_index,
                               int sa_compx,
-                              int num_threads)
+                              int num_threads,
+                              int publish_mode = -1)   // -1: 0644 less the umask
 {
     const int64_t ref_seq_len = pac_len + 1;
     // sa_ms_byte is stored as int8_t (top byte of a 40-bit SA value), so
@@ -477,10 +513,10 @@ static void write_fm_index_rows(const char* out_path,
     streaming_temp_path = tmp_path;
     static bool registered = false;
     if (!registered) { std::atexit(cleanup_streaming_temp); registered = true; }
-    // Preserve the previous create(0644) permissions, including the caller's umask.
+    // Unless the caller gives a mode, that of a plain create(0644), umask included.
     mode_t mask = umask(0);
     umask(mask);
-    if (fchmod(fd, 0644 & ~mask) != 0)
+    if (fchmod(fd, publish_mode >= 0 ? (mode_t)publish_mode : (mode_t)(0644 & ~mask)) != 0)
         err_fatal(__func__, "fchmod('%s'): %s", tmp_path.c_str(), strerror(errno));
     if (ftruncate(fd, total_bytes) != 0)
         err_fatal(__func__, "ftruncate('%s', %lld): %s",
@@ -535,6 +571,15 @@ void write_fm_index_blockbwt(const char* out_path, const blockbwt_t* b,
 {
     write_fm_index_rows(out_path, BlockRows{b}, (int64_t)b->len,
                         b->acc, out_sentinel_index, b->sa_bit, num_threads);
+}
+
+void write_fm_index_sampled(const char* out_path, const BwtRows& bwt, int64_t pac_len,
+                            const int64_t count[5], const uint8_t* sa_hi, const uint32_t* sa_lo,
+                            int sa_compx, int num_threads, int publish_mode)
+{
+    int64_t sentinel_index;
+    write_fm_index_rows(out_path, SampledRows{bwt, sa_hi, sa_lo, sa_compx}, pac_len,
+                        count, &sentinel_index, sa_compx, num_threads, publish_mode);
 }
 
 void rewrite_fm_index_resampled_sa(const char* out_path,

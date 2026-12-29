@@ -2008,6 +2008,10 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
             fprintf(stderr, "This may be a --meth-only index: use mem --meth for methylation "
                             "alignment, or rebuild with index --meth --force (without "
                             "--meth-only) for ordinary alignment.\n");
+        else if (access((std::string(ref_file_name) + ".bwt").c_str(), R_OK) == 0 &&
+                 access((std::string(ref_file_name) + ".sa").c_str(), R_OK) == 0)
+            fprintf(stderr, "This looks like an index built by the original `bwa index`: convert it "
+                            "with `bwa-mem3 convert-index '%s'`.\n", ref_file_name);
         else
             fprintf(stderr, "The index may be incomplete. Copy the complete index again or rebuild "
                             "from the original FASTA with `bwa-mem3 index --force` "

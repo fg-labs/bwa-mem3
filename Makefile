@@ -518,7 +518,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/FMI_search.o src/fmi_seed_api.o src/read_index_ele.o src/bwamem_pair.o src/bwa.o src/cigar_cert.o \
 			src/bwamem_extra.o src/kopen.o src/bam_writer.o src/hts_output.o src/meth_bam.o \
 			src/meth_xm.o src/meth_opts.o src/meth_model.o \
-			src/packed_text.o src/fm_index_writer.o src/index_prelude.o \
+			src/packed_text.o src/fm_index_writer.o src/bwa_index_convert.o src/index_prelude.o \
 			src/system.o src/libsais_build.o src/blockbwt.o \
 			src/bwa_shm.o src/bwa_hugepages.o src/bwa_thp.o src/bwa_sparse_buf.o src/simd_dispatch.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o src/fatal_exit.o \
@@ -2298,7 +2298,7 @@ clean: pgo-clean profile-clean lto-clean
 #   - the `SIMD floor:` / `SIMD runtime:` lines (vary by build arch and host
 #     CPU: avx2/avx512bw on x86, neon on arm64).
 # Any future host-dependent line must be added here too.
-DOCS_CLI_SUBCMDS := index mem shm re-sa tsa16 pestat version
+DOCS_CLI_SUBCMDS := index convert-index mem shm re-sa tsa16 pestat version
 
 docs:
 	cd docs && mdbook build

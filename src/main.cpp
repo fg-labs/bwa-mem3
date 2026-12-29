@@ -52,6 +52,7 @@ int usage()
     fprintf(stderr, "Usage: bwa-mem3 <command> <arguments>\n");
     fprintf(stderr, "Commands:\n");
     fprintf(stderr, "  index         create index (add --meth to build a bwameth-style doubled c2t reference)\n");
+    fprintf(stderr, "  convert-index write a bwa-mem3 index from an existing `bwa index`\n");
     fprintf(stderr, "  mem           alignment (add --meth for bisulfite-seq: inline c2t + BAM output)\n");
     fprintf(stderr, "  shm           load/list/drop the index in POSIX shared memory\n");
     fprintf(stderr, "  re-sa         resample an existing index's on-disk SA table to a new rate\n");
@@ -425,6 +426,8 @@ int main(int argc, char* argv[])
     {
         return main_shm(argc - 1, argv + 1);
     }
+    else if (strcmp(argv[1], "convert-index") == 0)
+        return main_convert_index(argc - 1, argv + 1);
     else if (strcmp(argv[1], "tsa16") == 0)
         return main_tsa16(argc - 1, argv + 1);
     else if (strcmp(argv[1], "re-sa") == 0)

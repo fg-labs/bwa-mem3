@@ -1,7 +1,7 @@
 # CLI Reference Overview
 
-bwa-mem3 exposes seven subcommands: `index`, `mem`, `shm`, `re-sa`, `tsa16`,
-`pestat`, and `version`. Run `bwa-mem3 <subcommand> --help` to see the full
+bwa-mem3 exposes eight subcommands: `index`, `convert-index`, `mem`, `shm`,
+`re-sa`, `tsa16`, `pestat`, and `version`. Run `bwa-mem3 <subcommand> --help` to see the full
 option list for any command.
 
 `bwa-mem3 mem` is **command-line compatible with `bwa mem` and `bwa-mem2 mem`**
@@ -33,6 +33,9 @@ Each subcommand page follows the same layout:
 **[index](index-cmd.md)** builds the FM-index from a reference FASTA.
 Pass `--meth` to build a dual index (the normal index plus a converted `.meth`
 seed index) for methylation alignment.
+
+**[convert-index](convert-index.md)** writes a bwa-mem3 index from an existing
+`bwa index` (`.bwt` and `.sa`), without the FASTA and without rebuilding.
 
 **[mem](mem.md)** aligns short reads against an indexed reference, producing
 SAM or BAM output. It is the primary alignment subcommand. The flag surface is
