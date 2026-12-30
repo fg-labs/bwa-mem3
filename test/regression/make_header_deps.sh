@@ -49,7 +49,7 @@ MAKE_ARGS="${MAKE_ARGS:-}"
 # Object-list variables that must carry generated dependencies. KERNEL_TIER_OBJS
 # is empty on arm64 (single NEON tier), ROWALT_KERNEL_OBJ is empty on x86, and
 # LIBSAIS_OBJS lives in a submodule; all are covered here rather than special-cased.
-OBJ_VARS=(OBJS KERNEL_TIER_OBJS NATIVE_KERNEL_OBJS ROWALT_KERNEL_OBJ STANDALONE_TEST_OBJS LIBSAIS_OBJS)
+OBJ_VARS=(OBJS KERNEL_TIER_OBJS NATIVE_KERNEL_OBJS ROWALT_KERNEL_OBJ STANDALONE_TEST_OBJS MIMALLOC_HARNESS_OBJS LIBSAIS_OBJS)
 
 # The wiring probe: an object plus a header it includes only indirectly
 # (src/seed_order.cpp reaches bwamem.h via seed_order.h), since indirect

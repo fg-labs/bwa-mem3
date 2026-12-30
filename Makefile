@@ -558,31 +558,125 @@ HTS_LIB=    ext/htslib/libhts.a
 # Standalone test binaries this Makefile builds and links itself, named once so
 # .PHONY, `test:`, `clean` and the object list below all derive from one place.
 # (The doctest suites under test/unit and test/integration are built by
-# test/Makefile instead.) A name missing from this list would silently lose its
-# generated header dependencies, so there must be exactly one copy of it.
-STANDALONE_TESTS = kswv_nrow_zero_test kswv_freed_cell_test \
-                   bandedswa_padding_test bandedswa_highzdrop_seed_test \
-                   bandedswa_high_h0_zdrop_test bandedswa_negative_h0_test \
-                   shm_section_find_test \
-                   shm_pack_round_trip_test shm_lock_destroy_test \
-                   shm_stage_test shm_seed_jump_test shm_span_alloc_test shm_thp_advise_test \
-                   shm_fallback_layout_test \
-                   kt_for_pool_test bns_zero_calloc_test meth_restore_order_test \
-                   index_load_timing_test \
-                   err_fgets_eof_test \
-                   kernel_padded_lane_uninit_test bam_rec_scratch_test \
-                   detect_sa_compx_test nst_nt4_decode_test \
-                   read_arena_overflow_test packed_text_neg_nbases_test \
-                   packed_text_overflow_nbases_test \
-                   mem_gen_alt_zero_calloc_test srtgg_grow_multi_test \
-                   kopen_pipe_status_test cli_arg_safety_test sidecar_oom_test \
-                   pwrite_all_status_test x86_soa_pack_test
+# test/Makefile instead.) They are grouped by how they are built: each group but
+# TESTS_OWN_LINK is the target list of a static pattern link rule further down, and
+# most compile rules derive from the same groups. A name in no group is not run by
+# `test:` or removed by `clean`, and its object does not depend on $(FLAGS_STAMP).
+
+# Linked with $(BWA_LIB) and $(LIBSAIS_OBJS). Each source's header comment says
+# what it pins; in short:
+#   shm_*                      shared-memory index segments. All but
+#                              shm_section_find_test, shm_lock_destroy_test and
+#                              shm_fallback_layout_test need a phiX index (see
+#                              STANDALONE_TESTS_IN_TEST_TARGET below).
+#   detect_sa_compx_test       the SA-rate tag reader.
+#   index_load_timing_test     load-phase timing lines and huge-page workers.
+#   srtgg_grow_multi_test      mem_chain2aln_across_reads_V2 srtgg growth loop.
+#                              Meaningful under ASan (`make ASAN=1
+#                              srtgg_grow_multi_test`): one chain whose seed count
+#                              is past a single doubling of the initial capacity
+#                              overruns a buffer that is only doubled once.
+#   sidecar_oom_test           includes bwa.cpp with TU-local allocation hooks, so
+#                              its coverage merges with libbwa.a's counters without
+#                              interposing on other tests. It defines every bwa.cpp
+#                              symbol itself, so it links only because the archive
+#                              member bwa.o is never pulled from libbwa.a.
+#   nst_nt4_decode_test        nt4 re-encoding, signed-char safety.
+#   read_arena_overflow_test, packed_text_{neg,overflow}_nbases_test
+#                              memory-safety guards that do not fire on valid input.
+#   err_fgets_eof_test         err_fgets must name EOF as EOF, not a stale strerror;
+#                              a forked child captures the abort diagnostic.
+TESTS_LIBSAIS = shm_section_find_test shm_pack_round_trip_test shm_lock_destroy_test \
+                shm_stage_test shm_seed_jump_test shm_span_alloc_test shm_thp_advise_test \
+                shm_fallback_layout_test detect_sa_compx_test index_load_timing_test \
+                srtgg_grow_multi_test sidecar_oom_test nst_nt4_decode_test \
+                read_arena_overflow_test packed_text_neg_nbases_test \
+                packed_text_overflow_nbases_test err_fgets_eof_test
+
+# Linked like TESTS_LIBSAIS, but each defines its own calloc, so each has an
+# explicit compile rule passing $(CALLOC_INTERPOSE_CXXFLAGS)
+# (test/regression/calloc_interpose_flag_lint.sh requires one). Standalone on
+# purpose: the interposition must not reach any other test.
+#   bns_zero_calloc_test, mem_gen_alt_zero_calloc_test
+#                              a zero-size calloc may return NULL.
+#   meth_restore_order_test    catches allocation attempts before meth metadata
+#                              validation.
+TESTS_CALLOC_INTERPOSE = bns_zero_calloc_test meth_restore_order_test mem_gen_alt_zero_calloc_test
+
+# Linked with $(BWA_LIB) only. No fixture and no arch dependence.
+#   kt_for_pool_test           kt_for's persistent worker pool.
+#   kopen_pipe_status_test     kopen/kclose (src/kopen.o): the `<cmd` pipe path with
+#                              synthetic producers.
+#   cli_arg_safety_test        bwa_insert_header/bwa_escape and bseq_classify: -R/-H
+#                              escapes and the -p empty-batch path.
+#   pwrite_all_status_test     header-only io_utils.h contract; libbwa for err_fatal.
+TESTS_LIBBWA = kt_for_pool_test kopen_pipe_status_test cli_arg_safety_test pwrite_all_status_test
+
+# Built -march=native and linked with src/kswv.native.o ahead of $(BWA_LIB).
+#   kswv_nrow_zero_test        issue 38 / upstream PR 289: an all-len1==0 batch drives
+#                              each SIMD kswv kernel through the nrow==0 path. Without
+#                              the post-loop `if (i > 0)` guard, the rowMax store
+#                              writes SIMD_WIDTH* bytes before the allocation and
+#                              aborts at a later allocator operation; ASan reports the
+#                              write directly.
+#   kswv_freed_cell_test       issue 173: mat-aware make_kswv freed-cell detection.
+TESTS_NATIVE_KSWV = kswv_nrow_zero_test kswv_freed_cell_test
+
+# Built -march=native and linked with src/bandedSWA.native.o ahead of $(BWA_LIB).
+#   bandedswa_padding_test     getScores8/16 padding-lane / prefetch contract.
+#                              Meaningful under ASan (`make ASAN=1
+#                              bandedswa_padding_test`): a tight-allocation caller that
+#                              over-reads the SeqPair array aborts; the bounded
+#                              prefetch runs clean.
+#   bandedswa_highzdrop_seed_test
+#                              unsigned h0-prefix seed: getScores8 vs scalar at zdrop
+#                              > 126 with seed prefix bytes > 127 (the range the old
+#                              signed seed could not represent).
+#   bandedswa_high_h0_zdrop_test
+#                              getScores8 vs scalar with h0 above zdrop+1 at small
+#                              zdrop (the region a relaxed 8-bit routing envelope would
+#                              newly admit), where the z-drop drift's unset-best
+#                              sentinel used to fire the z-drop one row early.
+#   kernel_padded_lane_uninit_test
+#                              uninitialized padded lanes in getScores8/16. Meaningful
+#                              under MemorySanitizer (`make MSAN=1
+#                              kernel_padded_lane_uninit_test`) or Valgrind memcheck:
+#                              the pair array is raw malloc'd, so a tier that reads a
+#                              padded-lane field it did not first write is reported.
+#                              (The kswv counterpart is a follow-up -- see the test's
+#                              header comment.)
+TESTS_NATIVE_BSW = bandedswa_padding_test bandedswa_highzdrop_seed_test \
+                   bandedswa_high_h0_zdrop_test kernel_padded_lane_uninit_test
+
+# Linked by a rule of their own, documented there.
+TESTS_OWN_LINK = bandedswa_negative_h0_test bam_rec_scratch_test x86_soa_pack_test
+
+STANDALONE_TESTS = $(TESTS_LIBSAIS) $(TESTS_CALLOC_INTERPOSE) $(TESTS_LIBBWA) \
+                   $(TESTS_NATIVE_KSWV) $(TESTS_NATIVE_BSW) $(TESTS_OWN_LINK)
 STANDALONE_TEST_OBJS = $(STANDALONE_TESTS:%=test/%.o)
 
 # The shm pack/stage/seed/span-allocation/THP tests below are excluded
 # from `test:` because they need a phiX index: test/run_unit_tests.sh runs them
 # after test/shm_pack_round_trip_test.sh has built it.
 STANDALONE_TESTS_IN_TEST_TARGET = $(filter-out shm_pack_round_trip_test shm_stage_test shm_seed_jump_test shm_span_alloc_test shm_thp_advise_test,$(STANDALONE_TESTS))
+
+# Harnesses that also link mimalloc. Not in $(STANDALONE_TESTS), so `test:` does
+# not run them.
+#   fmi_seed_api_smoke, rescue_band_harness, rescue_band_kernel_eq
+#                              see the smoke, rescue-band-harness and
+#                              rescue-band-kernel-eq targets below.
+#   fmi_seed_api_guards_test   the fmi_seed_api.h facade's max_occ guard: forwarding
+#                              max_occ <= 0 into FMI_search::get_sa_entries_prefetch
+#                              divides by max_occ. Needs a real index prefix argument
+#                              (see test/run_unit_tests.sh).
+MIMALLOC_HARNESSES = fmi_seed_api_smoke fmi_seed_api_guards_test rescue_band_harness rescue_band_kernel_eq
+MIMALLOC_HARNESS_OBJS = $(MIMALLOC_HARNESSES:%=test/%.o)
+
+# Every other test binary with a rule of its own in this file, listed for `clean`.
+OTHER_TEST_BINS = kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test \
+                  stage_prof_test fast_reader_selftest fr_fastq_diff_test fr_fastq_bench \
+                  bseq_read_pe_oob_test bseq_read_comment_copy_test \
+                  bseq_read_truncated_gzip_test rescue_prune_eq
 
 # Scalar extensions every AVX2 CPU has (Haswell 2013+, every Zen): BMI1/BMI2
 # (andn, shlx/shrx, bzhi, ...), LZCNT, MOVBE and POPCNT. The avx2 and avx512bw
@@ -1264,8 +1358,8 @@ endif
 
 NATIVE_KERNEL_OBJS = src/kswv.native.o src/bandedSWA.native.o
 
-# Extra compile flags for a test TU that defines its own calloc (today
-# test/bns_zero_calloc_test.cpp and test/mem_gen_alt_zero_calloc_test.cpp).
+# Extra compile flags for a test TU that defines its own calloc
+# ($(TESTS_CALLOC_INTERPOSE)).
 # Such a calloc is malloc + memset, and GCC at -O2 and above folds that pair
 # back into a call to calloc -- i.e. into itself, so the test hangs. Disabling
 # the malloc builtin stops the fold. Upstream GCC 11 through 15 all do it;
@@ -1437,12 +1531,6 @@ arm64:
 $(EXE): $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) $(HTS_LIB) $(BWA_LIB) $(LIBSAIS_OBJS) $(KERNEL_TIER_OBJS_LINK) src/main.o $(LINK_STAMP)
 	$(CXX) $(CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(KERNEL_TIER_OBJS_LINK) $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
 
-# Regression test for issue 38 / upstream PR 289: exercises an all-len1==0
-# batch that drives each SIMD kswv kernel through the nrow==0 path. Without
-# the post-loop `if (i > 0)` guard, the rowMax store writes SIMD_WIDTH* bytes
-# before the allocation and aborts at a later allocator operation; under
-# asan the write is reported directly.
-#
 # On x86 multi-tier builds, libbwa.a's baseline kswv.o is compiled at the
 # BASELINE_ARCH tier (avx2 by default, avx512bw if overridden), so on a
 # host above the baseline it would not exercise the host's widest kswv.
@@ -1453,14 +1541,8 @@ $(EXE): $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIB
 src/kswv.native.o: src/kswv.cpp
 	$(CXX) -c $(BASE_CXXFLAGS) -march=native $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
-kswv_nrow_zero_test: $(BWA_LIB) $(HTS_LIB) src/kswv.native.o test/kswv_nrow_zero_test.o
-	$(CXX) $(BASE_CXXFLAGS) -march=native $(LDFLAGS) test/kswv_nrow_zero_test.o src/kswv.native.o $(BWA_LIB) $(LIBS) -o $@
-
-# Issue 173 / Task 2: mat-aware make_kswv freed-cell detection. Mirrors the
-# kswv_nrow_zero_test link line (native-tier kswv ahead of libbwa.a so the
-# host's concrete kswv class is linked) plus the doctest include path.
-kswv_freed_cell_test: $(BWA_LIB) $(HTS_LIB) src/kswv.native.o test/kswv_freed_cell_test.o
-	$(CXX) $(BASE_CXXFLAGS) -march=native $(LDFLAGS) test/kswv_freed_cell_test.o src/kswv.native.o $(BWA_LIB) $(LIBS) -o $@
+$(TESTS_NATIVE_KSWV): %: $(BWA_LIB) $(HTS_LIB) src/kswv.native.o test/%.o
+	$(CXX) $(BASE_CXXFLAGS) -march=native $(LDFLAGS) test/$@.o src/kswv.native.o $(BWA_LIB) $(LIBS) -o $@
 
 # Native-tier copy of bandedSWA.cpp, linked ahead of libbwa.a for the same
 # reason as src/kswv.native.o: on x86 multi-tier builds libbwa.a's baseline
@@ -1484,40 +1566,14 @@ $(ROWALT_KERNEL_OBJ): src/bandedSWA.cpp $(FLAGS_STAMP)
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) -DKERNEL_VARIANT=_rowalt -DBSW8_ROW_LEAN_INVERT=1 $(INCLUDES) $(DEPFLAGS) $< -o $@
 endif
 
-# getScores8/16 padding-lane / prefetch contract regression. Meaningful under
-# ASan (`make ASAN=1 bandedswa_padding_test`): a tight-allocation caller that
-# over-reads the SeqPair array aborts; the bounded prefetch runs clean.
-bandedswa_padding_test: $(BWA_LIB) $(HTS_LIB) src/bandedSWA.native.o test/bandedswa_padding_test.o
-	$(CXX) $(BASE_CXXFLAGS) -march=native $(LDFLAGS) test/bandedswa_padding_test.o src/bandedSWA.native.o $(BWA_LIB) $(LIBS) -o $@
-
-# Uninitialized-padded-lane gate for the banded-SW kernels
-# (BandedPairWiseSW::getScores8/16). Meaningful under MemorySanitizer
-# (`make MSAN=1 kernel_padded_lane_uninit_test`) or Valgrind memcheck: it hands
-# the kernels a RAW-malloc'd (never value-initialized) pair array so the padding
-# lanes are genuinely uninitialized, and any tier that reads a padded-lane field
-# it did not first write is reported as a use of an uninitialized value. Links
-# the native-tier bandedSWA object so the host's widest getScores8/16 wrappers
-# are the ones exercised. (The kswv counterpart is a follow-up -- see the test's
-# header comment -- so this recipe links bandedSWA only.)
-kernel_padded_lane_uninit_test: $(BWA_LIB) $(HTS_LIB) src/bandedSWA.native.o test/kernel_padded_lane_uninit_test.o
-	$(CXX) $(BASE_CXXFLAGS) -march=native $(LDFLAGS) test/kernel_padded_lane_uninit_test.o src/bandedSWA.native.o $(BWA_LIB) $(LIBS) -o $@
-
-# Unsigned h0-prefix seed regression: getScores8 vs scalar at zdrop > 126 with
-# seed prefix bytes > 127 (the range the old signed seed could not represent).
-bandedswa_highzdrop_seed_test: $(BWA_LIB) $(HTS_LIB) src/bandedSWA.native.o test/bandedswa_highzdrop_seed_test.o
-	$(CXX) $(BASE_CXXFLAGS) -march=native $(LDFLAGS) test/bandedswa_highzdrop_seed_test.o src/bandedSWA.native.o $(BWA_LIB) $(LIBS) -o $@
+$(TESTS_NATIVE_BSW): %: $(BWA_LIB) $(HTS_LIB) src/bandedSWA.native.o test/%.o
+	$(CXX) $(BASE_CXXFLAGS) -march=native $(LDFLAGS) test/$@.o src/bandedSWA.native.o $(BWA_LIB) $(LIBS) -o $@
 
 # Negative-h0 regression: an 8-bit lane whose seed score is negative (--meth
 # rescores seeds in original space) must score the same alone as in any group.
+# Unlike $(TESTS_NATIVE_BSW) it also links $(LIBSAIS_OBJS).
 bandedswa_negative_h0_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) src/bandedSWA.native.o test/bandedswa_negative_h0_test.o
 	$(CXX) $(BASE_CXXFLAGS) -march=native $(LDFLAGS) test/bandedswa_negative_h0_test.o src/bandedSWA.native.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-# High-h0 / small-zdrop z-drop regression: getScores8 vs scalar with the seed
-# score h0 above zdrop+1 at small zdrop (the region a relaxed 8-bit routing
-# envelope would newly admit), where the z-drop drift's unset-best sentinel used
-# to fire the z-drop one row early.
-bandedswa_high_h0_zdrop_test: $(BWA_LIB) $(HTS_LIB) src/bandedSWA.native.o test/bandedswa_high_h0_zdrop_test.o
-	$(CXX) $(BASE_CXXFLAGS) -march=native $(LDFLAGS) test/bandedswa_high_h0_zdrop_test.o src/bandedSWA.native.o $(BWA_LIB) $(LIBS) -o $@
 
 # Build the test binaries with the same ARCH_FLAGS as libbwa.a so the
 # test binary's kswv.h preprocessor state (SIMD_WIDTH8, BWA_TESTS_HAVE_KSWV)
@@ -1543,80 +1599,25 @@ test-binaries: $(BWA_LIB) $(HTS_LIB) $(ROWALT_KERNEL_OBJ)
 	    HTSLIB_static_LIBS='$(HTSLIB_static_LIBS)' \
 	    HTSLIB_static_LDFLAGS='$(HTSLIB_static_LDFLAGS)'
 
-shm_section_find_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_section_find_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_section_find_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+# The standalone tests that link libbwa.a at the build's own flags. What each one
+# is for is said at the lists near the top of this file.
+$(TESTS_LIBSAIS) $(TESTS_CALLOC_INTERPOSE): %: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/%.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/$@.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
 
-detect_sa_compx_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/detect_sa_compx_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/detect_sa_compx_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+$(TESTS_LIBBWA): %: $(BWA_LIB) $(HTS_LIB) test/%.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/$@.o $(BWA_LIB) $(LIBS) -o $@
 
-shm_pack_round_trip_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_pack_round_trip_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_pack_round_trip_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-shm_lock_destroy_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_lock_destroy_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_lock_destroy_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-shm_stage_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_stage_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_stage_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-shm_seed_jump_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_seed_jump_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_seed_jump_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-shm_span_alloc_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_span_alloc_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_span_alloc_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-shm_fallback_layout_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_fallback_layout_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_fallback_layout_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-shm_thp_advise_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_thp_advise_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_thp_advise_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-index_load_timing_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/index_load_timing_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/index_load_timing_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-kt_for_pool_test: $(BWA_LIB) $(HTS_LIB) test/kt_for_pool_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/kt_for_pool_test.o $(BWA_LIB) $(LIBS) -o $@
-
-# mem_chain2aln_across_reads_V2 srtgg growth-loop regression. Meaningful under
-# ASan (`make ASAN=1 srtgg_grow_multi_test`): a single chain with a seed count
-# past a single doubling of srtgg's initial capacity over-writes the buffer
-# under the buggy single-doubling growth; the loop-until-it-fits fix runs
-# clean. See the test's header comment.
-srtgg_grow_multi_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/srtgg_grow_multi_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/srtgg_grow_multi_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-# kopen_pipe_status_test links libbwa.a for kopen/kclose (src/kopen.o) and
-# exercises the `<cmd` pipe path with synthetic producers; no fixture, no arch.
-kopen_pipe_status_test: $(BWA_LIB) $(HTS_LIB) test/kopen_pipe_status_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/kopen_pipe_status_test.o $(BWA_LIB) $(LIBS) -o $@
-
-# cli_arg_safety_test links libbwa.a for bwa_insert_header/bwa_escape and
-# bseq_classify; exercises -R/-H escape and the -p empty-batch path. No arch.
-cli_arg_safety_test: $(BWA_LIB) $(HTS_LIB) test/cli_arg_safety_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/cli_arg_safety_test.o $(BWA_LIB) $(LIBS) -o $@
-
-# Includes bwa.cpp with TU-local allocation hooks; its production-source coverage
-# merges with libbwa.a's counters without interposing on other tests.
-# The test defines every bwa.cpp symbol itself (via #include), so it links only
-# because the archive member bwa.o is never pulled from libbwa.a.
-sidecar_oom_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/sidecar_oom_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/sidecar_oom_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-test/sidecar_oom_test.o: test/sidecar_oom_test.cpp
+# Not the generic .cpp.o rule: that one adds the LTO and PGO flags, which these
+# links do not take.
+$(patsubst %,test/%.o,$(TESTS_LIBSAIS) $(TESTS_LIBBWA) bam_rec_scratch_test): test/%.o: test/%.cpp
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
-# pwrite_all_status_test: header-only io_utils.h contract; links libbwa for err_fatal.
-pwrite_all_status_test: $(BWA_LIB) $(HTS_LIB) test/pwrite_all_status_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/pwrite_all_status_test.o $(BWA_LIB) $(LIBS) -o $@
+# One explicit rule per $(TESTS_CALLOC_INTERPOSE) object, for the lint.
+test/bns_zero_calloc_test.o: test/bns_zero_calloc_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CALLOC_INTERPOSE_CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
-# Standalone on purpose: it defines its own calloc so a zero-size request can
-# return NULL, and that interposition must not reach any other test. See the
-# header comment in the source.
-bns_zero_calloc_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/bns_zero_calloc_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/bns_zero_calloc_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-
-# Interpose calloc to catch allocation attempts before meth metadata validation.
-meth_restore_order_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/meth_restore_order_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/meth_restore_order_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+test/mem_gen_alt_zero_calloc_test.o: test/mem_gen_alt_zero_calloc_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CALLOC_INTERPOSE_CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 test/meth_restore_order_test.o: test/meth_restore_order_test.cpp
 	$(CXX) -c $(CXXFLAGS) $(CALLOC_INTERPOSE_CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
@@ -1630,10 +1631,10 @@ test/meth_restore_order_test.o: test/meth_restore_order_test.cpp
 smoke: fmi_seed_api_smoke
 	./fmi_seed_api_smoke
 
-fmi_seed_api_smoke: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) test/fmi_seed_api_smoke.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/fmi_seed_api_smoke.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
+$(MIMALLOC_HARNESSES): %: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) test/%.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/$@.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
 
-test/fmi_seed_api_smoke.o: test/fmi_seed_api_smoke.cpp $(FLAGS_STAMP)
+$(MIMALLOC_HARNESS_OBJS): test/%.o: test/%.cpp $(FLAGS_STAMP)
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 # Exactness + timing harness for the banded mate rescue (src/rescue_band.{h,cpp});
@@ -1642,7 +1643,9 @@ test/fmi_seed_api_smoke.o: test/fmi_seed_api_smoke.cpp $(FLAGS_STAMP)
 # banded kernel is NEON on aarch64 and AVX2 on x86, so on x86 build it with
 # arch=avx2 or arch=avx512bw: the default x86 flags stop at SSE4.1, where there
 # is no kernel, rescue_band_enabled() is false and the harness fails rather than
-# compare kswv with itself.
+# compare kswv with itself. libbwa.a carries the per-tier kswv objects make_kswv
+# dispatches to, so the kswv reference runs at the host's tier (or
+# BWAMEM3_FORCE_TIER's).
 .PHONY: rescue-band-harness
 rescue-band-harness: rescue_band_harness
 
@@ -1661,14 +1664,6 @@ rescue-prune-eq: rescue_prune_eq
 rescue_prune_eq: test/rescue_prune_eq.cpp src/rescue_prune.h src/rescue_prune_neon.h src/rescue_prune_x86.h src/x86_soa_pack.h src/neon_transpose.h src/kswv_quantum.h $(FLAGS_STAMP)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DEPFLAGS) -MF test/rescue_prune_eq.d -MT $@ $< -o $@
 
-# libbwa.a carries the per-tier kswv objects make_kswv dispatches to, so the harness's kswv
-# reference runs at the host's tier (or BWAMEM3_FORCE_TIER's).
-rescue_band_harness: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) test/rescue_band_harness.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/rescue_band_harness.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
-
-test/rescue_band_harness.o: test/rescue_band_harness.cpp $(FLAGS_STAMP)
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
 # Kernel-level differential of the banded rescue kernels (rb_dp_wave2 vs rb_dp_core<true>, every
 # row maximum, gmax, te and query end): the NEON kernels on aarch64 and the AVX2 kernels on x86
 # with an avx2 or avx512bw floor. It #includes src/rescue_band.cpp to reach the static kernels;
@@ -1676,54 +1671,7 @@ test/rescue_band_harness.o: test/rescue_band_harness.cpp $(FLAGS_STAMP)
 # band kernel.
 .PHONY: rescue-band-kernel-eq
 rescue-band-kernel-eq: rescue_band_kernel_eq
-rescue_band_kernel_eq: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) test/rescue_band_kernel_eq.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/rescue_band_kernel_eq.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
-
-test/rescue_band_kernel_eq.o: test/rescue_band_kernel_eq.cpp src/rescue_band.cpp $(FLAGS_STAMP)
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-# Regression test for the fmi_seed_api.h facade's max_occ guard: forwarding
-# max_occ <= 0 into FMI_search::get_sa_entries_prefetch divides by max_occ.
-# Requires a real index prefix argument (see test/run_unit_tests.sh), unlike
-# the link-surface-only fmi_seed_api_smoke target above.
-fmi_seed_api_guards_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) test/fmi_seed_api_guards_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/fmi_seed_api_guards_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
-
-test/fmi_seed_api_guards_test.o: test/fmi_seed_api_guards_test.cpp $(FLAGS_STAMP)
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-# Unit test for the nst_nt4_decode helper (nt4 re-encoding, signed-char safety).
-nst_nt4_decode_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/nst_nt4_decode_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/nst_nt4_decode_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-test/nst_nt4_decode_test.o: test/nst_nt4_decode_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-# Alloc-guard regression tests: memory-safety guard paths that do not fire on
-# valid input (see each source header for what old-vs-new behavior it pins).
-read_arena_overflow_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/read_arena_overflow_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/read_arena_overflow_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-test/read_arena_overflow_test.o: test/read_arena_overflow_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-packed_text_neg_nbases_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/packed_text_neg_nbases_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/packed_text_neg_nbases_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-test/packed_text_neg_nbases_test.o: test/packed_text_neg_nbases_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-packed_text_overflow_nbases_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/packed_text_overflow_nbases_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/packed_text_overflow_nbases_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-test/packed_text_overflow_nbases_test.o: test/packed_text_overflow_nbases_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-mem_gen_alt_zero_calloc_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/mem_gen_alt_zero_calloc_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/mem_gen_alt_zero_calloc_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
-test/mem_gen_alt_zero_calloc_test.o: test/mem_gen_alt_zero_calloc_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CALLOC_INTERPOSE_CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-# err_fgets must name EOF as EOF, not a stale strerror. Links libbwa for
-# err_fgets / _err_fatal_simple; forked child captures the abort diagnostic.
-err_fgets_eof_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/err_fgets_eof_test.o
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/err_fgets_eof_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+test/rescue_band_kernel_eq.o: src/rescue_band.cpp
 
 # fast_reader is C (not C++); the implicit .c rule omits $(INCLUDES), so give
 # these objects explicit rules carrying the project include paths (incl.
@@ -1857,9 +1805,6 @@ klib_alloc_fail_test: test/klib_alloc_fail_test.c src/kbtree.h src/kseq.h src/ks
 mimalloc_free_before_init_test: test/mimalloc_free_before_init_test.c $(FLAGS_STAMP) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB))
 	$(CC) -O2 -Wall -Wextra $(if $(filter 1,$(USE_MIMALLOC)),-DUSE_MIMALLOC=1 -I$(MIMALLOC_SRC)/include) test/mimalloc_free_before_init_test.c $(MIMALLOC_LDFLAGS) -lpthread -o $@
 
-test/shm_pack_round_trip_test.o: test/shm_pack_round_trip_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
 # Run the in-tree tests via the unit-test harness in test/, plus the
 # standalone regressions. shm_pack_round_trip_test runs via
 # test/shm_pack_round_trip_test.sh which builds the phiX index first;
@@ -1972,7 +1917,11 @@ test-injection: bwa-mem3
 		./test/regression/host_floor_enforce.sh
 	BWA_MEM3_TESTING=./bwa-mem3 ./test/regression/stream_output_order.sh
 
-test/kswv_nrow_zero_test.o: test/kswv_nrow_zero_test.cpp
+# Built -march=native because they link a src/*.native.o kernel at the host's SIMD
+# widths: getScores8/16 write padding lanes sized by SIMD_WIDTH8/16, so a test
+# compiled at the baseline (e.g. SSE4.1, width 16) would hand an AVX2/AVX-512
+# kernel an allocation it writes past. kswv_freed_cell_test has its own rule below.
+$(patsubst %,test/%.o,$(TESTS_NATIVE_BSW) bandedswa_negative_h0_test $(filter-out kswv_freed_cell_test,$(TESTS_NATIVE_KSWV))): test/%.o: test/%.cpp
 	$(CXX) -c $(BASE_CXXFLAGS) -march=native $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 # Carries -Iext so the doctest-based test resolves `#include "doctest/doctest.h"`
@@ -1990,82 +1939,10 @@ x86_soa_pack_test: test/x86_soa_pack_test.o
 test/x86_soa_pack_test.o: test/x86_soa_pack_test.cpp test/guarded_seq_test_util.h
 	$(CXX) -c $(BASE_CXXFLAGS) -march=native $(CPPFLAGS) $(INCLUDES) -Iext $(DEPFLAGS) $< -o $@
 
-test/bandedswa_padding_test.o: test/bandedswa_padding_test.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) -march=native $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/bandedswa_highzdrop_seed_test.o: test/bandedswa_highzdrop_seed_test.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) -march=native $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/bandedswa_negative_h0_test.o: test/bandedswa_negative_h0_test.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) -march=native $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/bandedswa_high_h0_zdrop_test.o: test/bandedswa_high_h0_zdrop_test.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) -march=native $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-# Must be built -march=native like its sibling banded-SW tests: it links against
-# src/bandedSWA.native.o (host SIMD widths), and getScores8/16 write padding
-# lanes sized by SIMD_WIDTH8/16. The generic .cpp.o rule would compile this TU at
-# the baseline (SSE4.1, width 16), so on an AVX2/AVX-512 host the native kernel
-# would write padding beyond the test's baseline-sized allocation -- an OOB
-# access. Compiling the test at -march=native keeps its widths in lockstep.
-test/kernel_padded_lane_uninit_test.o: test/kernel_padded_lane_uninit_test.cpp
-	$(CXX) -c $(BASE_CXXFLAGS) -march=native $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/shm_section_find_test.o: test/shm_section_find_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/detect_sa_compx_test.o: test/detect_sa_compx_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/shm_lock_destroy_test.o: test/shm_lock_destroy_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/shm_stage_test.o: test/shm_stage_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/shm_seed_jump_test.o: test/shm_seed_jump_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/shm_span_alloc_test.o: test/shm_span_alloc_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/shm_fallback_layout_test.o: test/shm_fallback_layout_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/shm_thp_advise_test.o: test/shm_thp_advise_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/index_load_timing_test.o: test/index_load_timing_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/kt_for_pool_test.o: test/kt_for_pool_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/srtgg_grow_multi_test.o: test/srtgg_grow_multi_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/kopen_pipe_status_test.o: test/kopen_pipe_status_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/cli_arg_safety_test.o: test/cli_arg_safety_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/pwrite_all_status_test.o: test/pwrite_all_status_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/bns_zero_calloc_test.o: test/bns_zero_calloc_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CALLOC_INTERPOSE_CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
 # Header-only: exercises BamRecScratch::grow() geometric growth. Uses no lib
 # symbols (POD kstring_t + malloc/free), so it links against libc alone.
 bam_rec_scratch_test: test/bam_rec_scratch_test.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/bam_rec_scratch_test.o -o $@
-
-test/bam_rec_scratch_test.o: test/bam_rec_scratch_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
-
-test/err_fgets_eof_test.o: test/err_fgets_eof_test.cpp
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 # Archive both the baseline (unmangled) kernel objects from $(OBJS) and the
 # per-tier (mangled) objects from $(KERNEL_TIER_OBJS) into libbwa.a. The
@@ -2304,8 +2181,7 @@ ifeq ($(DRY_RUN),)
 endif
 
 clean: pgo-clean profile-clean lto-clean
-	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(OBJS_STAMP) $(LINK_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
-	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test
+	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(OBJS_STAMP) $(LINK_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) $(MIMALLOC_HARNESSES) $(OTHER_TEST_BINS) bwa-mem3.arm64
 	rm -f $(LIBSAIS_OBJS) $(LIBSAIS_OBJS:.o=.d)
 	rm -f src/*.gcno src/*.gcda
 	$(MAKE) -C test clean

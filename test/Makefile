@@ -15,7 +15,11 @@
 ##  direct builds — see the ARM branch below).
 ##*****************************************************************************
 
-EXE = fmi_test smem2_test bwt_seed_strategy_test sa2ref_test xeonbsw bandedswa_zdrop_eweight_test smem_lockstep_parity_test bwtseed_lockstep_parity_test backwardext_konly_parity_test sa_lookup_sentinel_parity_test backwardext_parity_test seed_jump_table_test sa_resolve_parity_test header_insert_test packed_text_test system_test
+# Standalone binaries, grouped by where their one object, <name>.o, comes from:
+# integration/ or this directory. Those with any other object are named in EXE itself.
+INTEGRATION_EXE = fmi_test smem2_test bwt_seed_strategy_test sa2ref_test bandedswa_zdrop_eweight_test
+LOCAL_EXE = smem_lockstep_parity_test bwtseed_lockstep_parity_test backwardext_konly_parity_test sa_lookup_sentinel_parity_test backwardext_parity_test seed_jump_table_test sa_resolve_parity_test header_insert_test
+EXE = $(INTEGRATION_EXE) $(LOCAL_EXE) xeonbsw packed_text_test system_test
 
 # Doctest binaries — rules populated in Task 14 (unit) and Task 15
 # (integration). Listed separately from $(EXE) so `all` and
@@ -363,59 +367,23 @@ PARENT_EXTRA_OBJS += ext/htslib/libhts.a
 	@:
 $(EXE) $(UNIT_BIN) $(INTEGRATION_BIN): ../ext/htslib/libhts.a
 
-# Every standalone binary below also lists ../libbwa.a as a prerequisite so a
+# The $(EXE) rule lists ../libbwa.a as a prerequisite of every standalone binary, so a
 # library rebuild relinks it. Without that, `make <test>` after a src/ change
 # said "up to date" and ran the OLD library -- a parity test can then pass or
 # fail against code that is no longer in the tree. The archive is a
 # prerequisite only (it is linked through $(LIBS) as -lbwa), hence the
 # $(filter %.o,$^) on the link line.
-# NB: $(LDFLAGS) is threaded through every link rule below so COVERAGE=1
-# (which appends --coverage to LDFLAGS at the top of the file) propagates
-# uniformly. Without it, `make -C test all COVERAGE=1` would leave the
-# legacy binaries with unresolved __gcov_* symbols even though the .o
-# files were compiled with --coverage. CI doesn't rebuild these targets
-# under coverage, but local-dev `make all` did.
-fmi_test: $(INTEGRATION_DIR)/fmi_test.o ../libbwa.a
+# NB: $(LDFLAGS) is on the link line so COVERAGE=1 (which appends --coverage to
+# LDFLAGS at the top of the file) propagates. Without it, `make -C test all
+# COVERAGE=1` would leave the legacy binaries with unresolved __gcov_* symbols
+# even though the .o files were compiled with --coverage. CI doesn't rebuild
+# these targets under coverage, but local-dev `make all` did.
+$(EXE): ../libbwa.a
 	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
 
-smem2_test: $(INTEGRATION_DIR)/smem2_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-sa2ref_test: $(INTEGRATION_DIR)/sa2ref_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-bwt_seed_strategy_test: $(INTEGRATION_DIR)/bwt_seed_strategy_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-xeonbsw: $(INTEGRATION_DIR)/main_banded.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-bandedswa_zdrop_eweight_test: $(INTEGRATION_DIR)/bandedswa_zdrop_eweight_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-smem_lockstep_parity_test: smem_lockstep_parity_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-bwtseed_lockstep_parity_test: bwtseed_lockstep_parity_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-backwardext_konly_parity_test: backwardext_konly_parity_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-sa_lookup_sentinel_parity_test: sa_lookup_sentinel_parity_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-backwardext_parity_test: backwardext_parity_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-seed_jump_table_test: seed_jump_table_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-sa_resolve_parity_test: sa_resolve_parity_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
-
-header_insert_test: header_insert_test.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
+$(INTEGRATION_EXE): %: $(INTEGRATION_DIR)/%.o
+$(LOCAL_EXE): %: %.o
+xeonbsw: $(INTEGRATION_DIR)/main_banded.o
 
 # Build test-local copies of packed_text.cpp / system.cpp into test/
 # rather than ../src/. The parent build's CXXFLAGS (`-O3 -fpermissive`,
@@ -425,17 +393,14 @@ header_insert_test: header_insert_test.o ../libbwa.a
 # artifacts with a different ABI/flag set — `ar rcs libbwa.a ...` would
 # then archive the test-flagged objects on the next parent rebuild.
 # They still link ../libbwa.a through $(LIBS) (packed_text.cpp calls
-# err_fatal, which lives there), so they carry the same prerequisite as
-# the rules above.
-packed_text_test: packed_text_test.o packed_text_lib.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
+# err_fatal, which lives there), hence the $(EXE) rule above.
+packed_text_test: packed_text_test.o packed_text_lib.o
 
 packed_text_test.o: ../src/packed_text.h framework/temp_path.h
 packed_text_lib.o: ../src/packed_text.cpp ../src/packed_text.h
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $< -o $@
 
-system_test: system_test.o system_lib.o ../libbwa.a
-	$(CXX) $(LDFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
+system_test: system_test.o system_lib.o
 
 system_test.o: ../src/system.h ../src/libsais_build.h
 system_lib.o: ../src/system.cpp ../src/system.h
