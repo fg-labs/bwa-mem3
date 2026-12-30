@@ -3753,8 +3753,9 @@ jobs:
           && (github.event_name != 'pull_request'
               || github.base_ref == 'main' || github.base_ref == 'devel-aln') }}
     runs-on: ubuntu-24.04
-    # Build + tests under coverage instrumentation, ~a few minutes normally.
-    timeout-minutes: 30
+    # Build + tests under coverage instrumentation: about 16 minutes on a fast
+    # runner and 27 on a slow one, where a 30-minute limit cancelled some runs.
+    timeout-minutes: 45
     # Coverage uses gcov/gcovr, which are GCC tools, so this lane must build with
     # g++ — below the compiler floor by necessity, so it opts out.
     env:
@@ -3833,7 +3834,7 @@ jobs:
       - name: Run integration tests
         # Sharded like the unit tests above. Run serially this was the job's
         # longest step (3 to 10 minutes, depending on the runner's CPU), and on
-        # the slowest runners the job reached its 30-minute limit.
+        # the slowest runners the job reached its limit, then 30 minutes.
         run: bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration
 
       - name: Run sidecar warning success and allocation-failure tests
