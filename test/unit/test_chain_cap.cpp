@@ -19,7 +19,10 @@
 // min/last) dropped weight; and the PE floor clamps to o-1. Every expectation is derived
 // from the contract; fixtures are built in memory, no data files.
 
+#include <algorithm>
 #include <cstring>
+#include <functional>
+#include <random>
 #include <vector>
 
 #include "doctest/doctest.h"
@@ -160,6 +163,42 @@ TEST_CASE("cap: capped_w is the MAX dropped weight, not the last or the min"
     CHECK(r.n == 1);
     CHECK(r.weights == std::vector<uint32_t>{100});
     CHECK(r.capped_w == 90);
+}
+
+TEST_CASE("cap: matches a brute-force ranking on sorted and unsorted chains with ties"
+          * doctest::test_suite("unit/chain_cap")) {
+    // mem_chain_flt hands over weight-sorted chains, where a chain's rank is its index; an
+    // unsorted list must still be ranked by counting. Few distinct weights force many ties.
+    std::mt19937 rng(42);
+    for (int iter = 0; iter < 2000; iter++) {
+        const int n = 1 + rng() % 60, max_n = rng() % 25, tie_floor = rng() % 4;
+        const float tie_frac = (rng() % 3) * 0.475f;  // 0, 0.475 or 0.95
+        std::vector<uint32_t> w(n);
+        for (auto &x : w) x = 19 + rng() % 30;
+        if (iter % 2) std::sort(w.begin(), w.end(), std::greater<uint32_t>());
+        std::vector<mem_chain_t> chains;
+        for (int i = 0; i < n; i++) chains.push_back(chain(w[i], i));
+
+        std::vector<int64_t> want;
+        int want_capped = 0;
+        const int gate = (int)(tie_frac * *std::max_element(w.begin(), w.end()));
+        const bool gated = tie_frac > 0.0f || (max_n > 0 && n > max_n);
+        for (int i = 0; i < n; i++) {
+            int rank = 0;
+            for (int j = 0; j < n; j++) rank += w[j] > w[i] || (w[j] == w[i] && j < i);
+            if (!gated || ((max_n == 0 || rank < max_n) && (rank < tie_floor || (int)w[i] >= gate)))
+                want.push_back(i);
+            else want_capped = std::max(want_capped, (int)w[i]);
+        }
+        CAPTURE(iter);
+        CAPTURE(n);
+        CAPTURE(max_n);
+        CAPTURE(tie_frac);
+        CAPTURE(tie_floor);
+        auto r = run_cap(chains, max_n, tie_frac, tie_floor);
+        REQUIRE(r.ids == want);
+        REQUIRE(r.capped_w == want_capped);
+    }
 }
 
 TEST_CASE("pair_subo: no capped_w on either arm returns 0 (leaves subo unchanged)"

@@ -2907,6 +2907,32 @@ void mem_flt_chained_seeds(const mem_opt_t *opt, const bntseq_t *bns, const uint
     free(meth_qbuf);  /* NULL outside --meth; free() is NULL-safe */
 }
 
+/* Fill w[] with the chain weights, set *w_best to the largest, and return whether the
+ * weights never increase. */
+static inline bool chain_weights(const mem_chain_t *a, int n, int *w, int *w_best)
+{
+    bool sorted = true;
+    *w_best = 0;
+    for (int i = 0; i < n; i++) {
+        w[i] = a[i].w > 0 ? a[i].w : mem_chain_weight(&a[i]);
+        if (w[i] > *w_best) *w_best = w[i];
+        if (i > 0 && w[i] > w[i - 1]) sorted = false;
+    }
+    return sorted;
+}
+
+/* Rank of chain i by (weight desc, index asc). mem_chain_flt leaves the chains sorted
+ * by descending weight, and then the rank is the index. Counting it for every chain is
+ * quadratic, so that is only the fallback for an unsorted list. */
+static inline int chain_rank(const int *w, int n, int i, bool sorted)
+{
+    if (sorted) return i;
+    int rank = 0;
+    for (int j = 0; j < n; j++)
+        if (j != i && (w[j] > w[i] || (w[j] == w[i] && j < i))) rank++;
+    return rank;
+}
+
 /* --max-extend-chains: cap the number of chains that reach banded-SW extension
  * to the top `max_n` by chain weight (applied after mem_chain_flt). The dropped
  * chains are the lowest-weight secondaries; on holodeck truth (sim-wgs-place)
@@ -2930,11 +2956,8 @@ int mem_chain_cap_extend(mem_chain_t *a, int n, int max_n, float tie_frac, int t
     if (n > MAX_EXTEND_CHAINS_CAP) return n;
     if (tie_frac <= 0.0f && (!cap_on || n <= max_n)) return n;
     int w[MAX_EXTEND_CHAINS_CAP];
-    int w_best = 0;
-    for (int i = 0; i < n; i++) {
-        w[i] = a[i].w > 0 ? a[i].w : mem_chain_weight(&a[i]);
-        if (w[i] > w_best) w_best = w[i];
-    }
+    int w_best;
+    const bool sorted = chain_weights(a, n, w, &w_best);
     /* competitiveness gate (--extend-tie-frac): a chain ranked at/after tie_floor is
      * extended only if its weight is within tie_frac of the best chain's -- i.e. it is
      * a genuine near-tie that could change placement/MAPQ. tie_frac<=0 disables the gate,
@@ -2947,11 +2970,7 @@ int mem_chain_cap_extend(mem_chain_t *a, int n, int max_n, float tie_frac, int t
      * AND (it is within the always-extend floor OR it clears the competitiveness gate). */
     int k = 0;
     for (int i = 0; i < n; i++) {
-        int rank = 0;
-        for (int j = 0; j < n; j++) {
-            if (j == i) continue;
-            if (w[j] > w[i] || (w[j] == w[i] && j < i)) rank++;
-        }
+        const int rank = chain_rank(w, n, i, sorted);
         if ((!cap_on || rank < max_n) && (rank < tie_floor || w[i] >= gate)) a[k++] = a[i];
         else {
             if (capped_w_out && w[i] > *capped_w_out) *capped_w_out = w[i];
@@ -2994,11 +3013,8 @@ static int mem_chain_cap_extend_mate(mem_chain_t *a, int n, int max_n,
         mrid[j] = mate[j].rid; mrev[j] = is_rev;
     }
     int w[MAX_EXTEND_CHAINS_CAP];
-    int w_best = 0;
-    for (int i = 0; i < n; i++) {
-        w[i] = a[i].w > 0 ? a[i].w : mem_chain_weight(&a[i]);
-        if (w[i] > w_best) w_best = w[i];
-    }
+    int w_best;
+    const bool sorted = chain_weights(a, n, w, &w_best);
     /* competitiveness gate (--extend-tie-frac); see mem_chain_cap_extend. The
      * mate-concordant override below still runs after the gate, so a gate-failed
      * (low-weight) chain that anchors the true concordant pair is still retained --
@@ -3006,9 +3022,7 @@ static int mem_chain_cap_extend_mate(mem_chain_t *a, int n, int max_n,
     int gate = tie_frac > 0.0f ? (int)(tie_frac * w_best) : 0;
     int k = 0;
     for (int i = 0; i < n; i++) {
-        int rank = 0;
-        for (int j = 0; j < n; j++)
-            if (j != i && (w[j] > w[i] || (w[j] == w[i] && j < i))) rank++;
+        const int rank = chain_rank(w, n, i, sorted);
         int keep = (!cap_on || rank < max_n) && (rank < tie_floor || w[i] >= gate);
         if (!keep && mn > 0) {
             int is_rev; int64_t fp = bns_depos(bns, a[i].pos, &is_rev);
