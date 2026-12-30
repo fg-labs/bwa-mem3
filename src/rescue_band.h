@@ -32,6 +32,10 @@
  *    R >= minsc is in the hull, so no b[] anchor is out of zone and score2 is -1). Otherwise round 2
  *    computes every component at minsc (skipping those confined to (te - Z, te) with bound < S) and
  *    is exact unconditionally.
+ *  - The query's pad columns [len2, quanta) score 0, so they decide only row maxima, that is score2.
+ *    On arm64 a lazy parent (set_lazy) has no row maxima and its bands stop at len2; elsewhere the
+ *    NEON pass 0 leaves them out where a lane group allows it and takes their row maxima from the last real
+ *    column (rb_pad_rows in rescue_band.cpp, with the argument).
  *  - score2 is reproduced from the merged row maxima with kswv's own emulation (lagged rising-row
  *    zeroing, kswv.cpp:~932-936, then the b[] scan, kswv_score2_scan_bits_u8 in kswv_score2.h); the result
  *    depends only on rows the rule above keeps exact.
@@ -339,7 +343,7 @@ private:
     void run_jobs(bool pass1);
     void finish_parent(pstate &p);
 #if RB_SINGLE
-    void push_single(int H, int quanta, int minsc);
+    void push_single(int H, int len2, int minsc);
     bool single_ = false;
 #endif
     std::vector<int32_t> regid2parent_;

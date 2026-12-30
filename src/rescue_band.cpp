@@ -647,6 +647,18 @@ int rb_ungapped_diag_score(const uint8_t *t, int len1, const uint8_t *q, int len
     return std::max(best, cur + a * (n - from));
 }
 
+/* The query columns a parent's bands take: a lazy one has no use for the pad columns. Kept to arm64:
+ * narrower bands pass the cost gate more often, and that routing is not timed on x86. */
+static inline int rb_lazy_cols(bool lazy, int len2, int quanta)
+{
+#if defined(__aarch64__)
+    return lazy ? len2 : quanta;
+#else
+    (void)lazy; (void)len2;
+    return quanta;
+#endif
+}
+
 bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params &pp, int len1, int len2,
                            int hb, int he, const uint8_t *t, const uint8_t *q)
 {
@@ -733,19 +745,20 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
     /* Band of component K at threshold tau, in parent (hull) coordinates; false if it would leave
      * the hull (cannot happen: the hull is the union of the minsc extents, which contain every
      * extent at tau >= minsc -- checked anyway, and the parent then keeps the hull). */
+    const int cols = rb_lazy_cols(lazy, len2, quanta);
     auto to_band = [&](const rb_comp &K, int tau, rb_band &b) -> bool {
         const int i0 = std::max(0, K.i0);
-        const int i1 = std::min(len1 - 1, K.dmaxhit + quanta - 1 + pp.tail(K.ub, tau));
+        const int i1 = std::min(len1 - 1, K.dmaxhit + cols - 1 + pp.tail(K.ub, tau));
         b.r0 = i0 - hb; b.r1 = i1 - hb;
         if (b.r0 < 0 || b.r1 >= H || b.r0 > b.r1) return false;
-        b.dlo = std::max(K.dlo - hb, b.r0 - quanta + 1);   // cells below: j >= quanta, nonexistent
-        b.dhi = std::min(K.dhi - hb, b.r1);                // cells above: j < 0, nonexistent
+        b.dlo = std::max(K.dlo - hb, b.r0 - cols + 1);   // cells below: j >= cols, nonexistent
+        b.dhi = std::min(K.dhi - hb, b.r1);              // cells above: j < 0, nonexistent
         b.ub = K.ub;
         if (b.dlo > b.dhi) return false;
         /* Rows with no live cell: r < dlo (every j < 0: H = 0, so starting at dlo is the same zero
-         * state) and r > dhi + quanta - 1 (every j >= quanta). */
+         * state) and r > dhi + cols - 1 (every j >= cols). */
         b.r0 = std::max(b.r0, b.dlo);
-        b.r1 = std::min(b.r1, b.dhi + quanta - 1);
+        b.r1 = std::min(b.r1, b.dhi + cols - 1);
         return b.r0 <= b.r1;
     };
     const size_t b0 = bands_.size();
@@ -755,8 +768,8 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
             rb_band b;
             if (!to_band(K, T1, b)) { ok = false; break; }
             bands_.push_back(b);
-            /* per row the kernel computes at most min(width, quanta) cells (live-cell clipping) */
-            cost += (long)(b.r1 - b.r0 + 1) * (std::min(b.dhi - b.dlo + 1, quanta) + RB_OVH);
+            /* per row the kernel computes at most min(width, cols) cells (live-cell clipping) */
+            cost += (long)(b.r1 - b.r0 + 1) * (std::min(b.dhi - b.dlo + 1, cols) + RB_OVH);
         }
         if (ok && cost * 100 >= (long)H * quanta * rb_cost_pct()) { ok = false; stats_.planned_no++; }
     }
@@ -773,7 +786,7 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
 #if RB_SINGLE
         /* One-band routing: a parent declined past the hard checks above runs its hull as one band. */
         if (single_ && v.off == quanta && H > 0) {
-            push_single(H, quanta, minsc);
+            push_single(H, len2, minsc);
             stats_.single_dec++;
             return true;
         }
@@ -790,11 +803,13 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
 }
 
 #if RB_SINGLE
-void RescueBandBatch::push_single(int H, int quanta, int minsc)
+void RescueBandBatch::push_single(int H, int len2, int minsc)
 {
     rb_band b;
     b.r0 = 0; b.r1 = H - 1;
-    b.dlo = -(quanta - 1); b.dhi = H - 1;
+    /* Every real cell. The diagonals below hold pad cells only, which an in-row gap alone reaches; the
+     * rows such a path tops are topped through the last real column's diagonal too (rb_pad_rows). */
+    b.dlo = -(len2 - 1); b.dhi = H - 1;
     b.ub = 0;
     parent_rec r;
     r.b0 = (int32_t)bands_.size(); r.nb = 1;
@@ -826,7 +841,7 @@ bool RescueBandBatch::plan_full(const rescue_prune_params &pp, int len1, int len
     for (int k = 0; k < len1; k++) orv |= t[k];
     for (int k = 0; k < len2; k++) orv |= q[k];
     if (orv & 0xFC) return false;
-    push_single(len1, kswv_query_quantum8(len2), minsc);
+    push_single(len1, len2, minsc);
     stats_.single_full++;
     return true;
 }
@@ -908,7 +923,7 @@ void RescueBandBatch::reset()
 namespace {
 
 struct rb_work {
-    std::vector<uint8_t> A, QL, REF, H, E, R, SNAP, ST, RL;
+    std::vector<uint8_t> A, QL, REF, H, E, R, SNAP, ST, RL, LC;
     alignas(16) uint16_t te[16];
     alignas(16) uint8_t gmax[16];
     /* Per-lane early-exit target (pass 1: the pass-0 score S; 0 for empty lanes). */
@@ -920,6 +935,10 @@ struct rb_work {
     /* rb_dp_wave2's qe: band index of the lane's qe cell, k = kb_chunk * 255 + kb_off - 1
      * (rb_qe_scan); the other kernels leave it unset and snapshot the H row instead (SNAP). */
     alignas(16) uint8_t kb_chunk[16], kb_off[16];
+    /* rb_dp_wave2, pass 0: row r's H at band index r + olast, the last real query column of the lanes
+     * whose pad columns run_jobs left out (rb_pad_rows), goes to LC row r + 16 (0 outside the band). */
+    int olast;
+    alignas(16) uint8_t padm[16];   // 0xFF for those lanes, 0 for the others
     /* The batch scoring (rb_set_scoring): score table indexed by q ^ r (0 match +a, 1..3 mismatch -b,
      * 4..15 N -1), and the gap constants: E (vertical, deletion) opens at oe_del = o_del + e_del and
      * extends by e_del, F (in-row, insertion) likewise with the insertion costs. */
@@ -1173,6 +1192,13 @@ static inline void rb_qe_scan(rb_work &w, const uint8_t *Hrow, int row, int W, i
     vst1q_u8(w.kb_off, vbslq_u8(msk, off, vld1q_u8(w.kb_off)));
 }
 
+/* Row `row`'s entry of w.LC (rb_work::olast), H the row's ring slot. */
+static inline void rb_keep_last_col(rb_work &w, const uint8_t *H, int row, int W)
+{
+    const int k = row + w.olast;
+    vst1q_u8(w.LC.data() + (size_t)(row + 16) * 16, k >= 0 && k < W ? vld1q_u8(H + (size_t)k * 16) : vdupq_n_u8(0));
+}
+
 /* The default kernel: the fused (FScan) cell of RB_CELL1 on TWO rows per step, (r, k) paired with
  * (r + 1, k + 1). The pair shares the query slot p = r + W - 1 - k (one A / QL load for both), and
  * row r + 1's cell takes its E predecessor (E_out of (r, k)) and its diagonal predecessor (H of
@@ -1286,6 +1312,7 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
         }
         if (khi + 1 >= 0 && khi + 1 < W) vst1q_u8(Ha + (khi + 1) * 16, vdupq_n_u8(0));   // row r + 1's top
         row_update(r, rmax, rref);
+        if (!early) rb_keep_last_col(w, Ha, r, W);
         return early && vminvq_u8(vcgeq_u8(gmax, tgt)) == 0xFF;
     };
     int r = 0;
@@ -1436,6 +1463,7 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
         }
         computed += khi_b - klo_b + 1;
         row_update(r + 1, rmax_b, rref_b);
+        if (!early) { rb_keep_last_col(w, Ha, r, W); rb_keep_last_col(w, Hb, r + 1, W); }
         stop = early && vminvq_u8(vcgeq_u8(gmax, tgt)) == 0xFF;
     }
     if (!stop && r < NR) single_row(r);
@@ -1467,6 +1495,29 @@ static inline void rb_build_ql(const uint8_t *A, uint8_t *QL, int P)
 {
     const uint8x16_t vc0 = vdupq_n_u8(0xC0);
     for (int p = 0; p < P; p++) vst1q_u8(QL + p * 16, vcltq_u8(vld1q_u8(A + p * 16), vc0));
+}
+
+/* The pad columns' share of the row maxima, for the lanes (msk) run without them: R[r] = max(R[r], C[r - 1 ..
+ * r - pads]), C[x] = row x's H in the last real query column (C holds 16 zero rows before row 0; it is
+ * overwritten). A pad column scores 0 against every row, so H at the last real column of row x runs
+ * undamped down its diagonal through the pad columns of rows x + 1 .. x + pads, which gives >=. And
+ * <=: a path to a pad cell leaves the last real column at some row x with at most C[x]. Without a
+ * vertical gap after that it ends at most pads rows below x (none below: row x's own maximum); with
+ * one of g rows, the path taking that gap in the last real column (or, out of an in-row gap, in that
+ * gap's first column) scores the same and leaves at row x + g. Every cell used is a cell of the full
+ * DP, and an alignment ending in a pad column shares its diagonal with its last real cell, so the two
+ * properties the merge needs (rescue_band.h) hold for these rows as for computed ones. S, te and qe
+ * need no pad column: a pad cell never exceeds an earlier row's maximum or its own row's. */
+static inline void rb_pad_rows(uint8_t *R, uint8_t *C, int NR, int pads, uint8x16_t msk)
+{
+    int n = 1;   // C[r] = max of the n rows ending at r
+    for (; 2 * n <= pads; n *= 2)
+        for (int r = NR - 1; r >= 0; r--)
+            vst1q_u8(C + r * 16, vmaxq_u8(vld1q_u8(C + r * 16), vld1q_u8(C + (r - n) * 16)));
+    for (int r = 0; r < NR; r++) {
+        const uint8x16_t c = vmaxq_u8(vld1q_u8(C + (r - 1) * 16), vld1q_u8(C + (r - 1 - pads + n) * 16));
+        vst1q_u8(R + r * 16, vmaxq_u8(vld1q_u8(R + r * 16), vandq_u8(c, msk)));
+    }
 }
 
 /* R (NR rows of RB_L interleaved row maxima) back to lane-major: lane l's rows at RL + l * rls,
@@ -1623,10 +1674,7 @@ void RescueBandBatch::run_jobs(bool pass1)
         }
         if (st1)
             for (int l = 0; l < nl; l++) stats_.p1_wpad += (uint64_t)(W - L[l]->w);
-        if (st) {
-            stats_.groups++;
-            for (int l = 0; l < nl; l++) stats_.cells_req += (uint64_t)std::min(L[l]->w, L[l]->quanta) * L[l]->nrows;
-        }
+        if (st) stats_.groups++;
         /* Band shift: a lane narrower than the group is widened to W anyway; put the spare
          * diagonals BELOW its band (dlo - delta) rather than above whenever that moves its query
          * offset o = r0 - dlo up toward the group's largest, so the lanes' live column ranges
@@ -1653,14 +1701,37 @@ void RescueBandBatch::run_jobs(bool pass1)
                 __builtin_prefetch(J.qry + 64, 0, 1);
             }
         };
+        const int kern = rb_kernel();
+        /* The query columns lane l runs: its job's (lazy parents' jobs already stop at len2), less the
+         * pad columns where rb_pad_rows can stand in for them, which takes one last-column offset and
+         * one pad count for every lane that still has pads. */
+        int cols[RB_LMAX];
+        for (int l = 0; l < nl; l++) cols[l] = L[l]->quanta;
+#if defined(__aarch64__)
+        int pads = 0;
+        w.olast = INT_MIN / 2;
+        if (!pass1 && kern >= 2) {
+            bool same = true;
+            for (int l = 0; l < nl; l++) {
+                const int np = L[l]->quanta - L[l]->len2, ol = oe[l] - L[l]->len2 + 1;
+                if (!np) continue;
+                if (!pads) { pads = np; w.olast = ol; }
+                else same &= pads == np && w.olast == ol;
+            }
+            if (!same) pads = 0;
+            for (int l = 0; l < RB_L; l++) w.padm[l] = l < nl && L[l]->quanta > L[l]->len2 ? 0xFF : 0;
+            if (pads) for (int l = 0; l < nl; l++) cols[l] = L[l]->len2;
+        }
+#endif
+        if (st)
+            for (int l = 0; l < nl; l++) stats_.cells_req += (uint64_t)std::min(L[l]->w, cols[l]) * L[l]->nrows;
         int omax = INT_MIN, ominq = INT_MAX, omaskq = INT_MIN;
         for (int l = 0; l < nl; l++) {
             const int o = oe[l];
             omax = std::max(omax, o);
-            ominq = std::min(ominq, o - L[l]->quanta + 1);
-            omaskq = std::max(omaskq, o - L[l]->quanta + 1);
+            ominq = std::min(ominq, o - cols[l] + 1);
+            omaskq = std::max(omaskq, o - cols[l] + 1);
         }
-        const int kern = rb_kernel();
         const int NRp = (NR + RB_PAD - 1) & ~(RB_PAD - 1);
         long computed;
 #if defined(RB_X86)
@@ -1673,7 +1744,7 @@ void RescueBandBatch::run_jobs(bool pass1)
             G.sc.form = form;
             for (int l = 0; l < nl; l++) {
                 const job &J = *L[l];
-                G.lane[l] = rb512_lane{J.qry, J.ref + J.r0, J.len2, J.quanta, J.nrows, oe[l],
+                G.lane[l] = rb512_lane{J.qry, J.ref + J.r0, J.len2, cols[l], J.nrows, oe[l],
                                        (uint8_t)(pass1 ? J.target : 0), lane_thr(J)};
             }
             prefetch_next();   // the SoA build reads this group's sequences first
@@ -1689,6 +1760,9 @@ void RescueBandBatch::run_jobs(bool pass1)
             rb_work::fit(w.REF, (size_t)NRp * RB_L); rb_work::fit(w.H, (size_t)W * RB_RING * RB_L);
             rb_work::fit(w.E, (size_t)(W + 2) * RB_L); rb_work::fit(w.R, (size_t)NRp * RB_L);
             rb_work::fit(w.SNAP, (size_t)W * RB_L); rb_work::fit(w.ST, (size_t)stride * RB_L);
+#if defined(__aarch64__)
+            if (!pass1) rb_work::fit(w.LC, (size_t)(NRp + 16) * RB_L);   // its 16 leading rows stay 0
+#endif
             uint8_t *ST = w.ST.data();
             for (int l = 0; l < RB_L; l++) {
                 uint8_t *row = ST + (size_t)l * stride;
@@ -1699,7 +1773,7 @@ void RescueBandBatch::run_jobs(bool pass1)
                 const int a = std::max(0, pq0), b = std::min(P, pq0 + J.len2);
                 const uint8_t *q = J.qry - pq0;
                 for (int p = a; p < b; p++) { const uint8_t c = q[p]; row[p] = c < 4 ? c : 8; }
-                const int c0 = std::max(0, pq0 + J.len2), c1 = std::min(P, pq0 + J.quanta);
+                const int c0 = std::max(0, pq0 + J.len2), c1 = std::min(P, pq0 + cols[l]);
                 if (c1 > c0) memset(row + c0, RB_QPAD, c1 - c0);
             }
             rb_transpose_to(ST, stride, P, w.A.data());
@@ -1772,6 +1846,9 @@ void RescueBandBatch::run_jobs(bool pass1)
 #endif
         {
             rb_work::fit(w.RL, (size_t)rls * RB_L);
+#if defined(__aarch64__)
+            if (pads) rb_pad_rows(w.R.data(), w.LC.data() + 16 * RB_L, NR, pads, vld1q_u8(w.padm));
+#endif
             int nrows[RB_L];
             for (int l = 0; l < nl; l++) nrows[l] = L[l]->nrows;
             rb_rows_to_lane_major(w.R.data(), NR, nl, nrows, w.RL.data(), rls);
@@ -1848,7 +1925,7 @@ void RescueBandBatch::run_pass0(const SeqPair *pairs, int nb, const uint8_t *seq
             const rb_band &b = bb[k];
             job J;
             J.ref = seqBufRef + sp.idr; J.qry = seqBufQer + sp.idq;
-            J.len2 = sp.len2; J.quanta = quanta;
+            J.len2 = sp.len2; J.quanta = rb_lazy_cols(p.lazy, sp.len2, quanta);   // columns to run (run_jobs)
             J.r0 = b.r0; J.nrows = b.r1 - b.r0 + 1; J.dlo = b.dlo; J.w = b.dhi - b.dlo + 1;
             J.parent = pi; J.key = 0;
             jobs_.push_back(J);
