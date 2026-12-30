@@ -1858,6 +1858,24 @@ jobs:
               bash test/regression/make_header_deps.sh
           fi
 
+      - name: Makefile no-op rebuild check
+        # Post-build, with the row's own flags so the tree is already up to date.
+        # The ARM64 row runs it too: that build goes through the arm64 target,
+        # which the canonical row's arch= build does not.
+        if: matrix.canonical == true || matrix.os == 'ubuntu-24.04-arm'
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            MAKE_ARGS="BASELINE_ARCH=$MATRIX_BASELINE_ARCH CXX=$CXX USE_MIMALLOC=$MATRIX_USE_MIMALLOC" \
+              bash test/regression/make_noop_rebuild.sh
+          else
+            MAKE_ARGS="arch=$MATRIX_ARCH_FLAG CXX=$CXX USE_MIMALLOC=$MATRIX_USE_MIMALLOC" \
+              bash test/regression/make_noop_rebuild.sh
+          fi
+
       - name: Makefile default-goal check
         # Also post-build, for the same reason as the step above. No arch= here:
         # the script sets it per case, since the goal is what it is checking.
