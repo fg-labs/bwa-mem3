@@ -197,11 +197,11 @@ changes, so switching flags (`make arch=avx2` after `arch=sse41`, adding `ASAN=1
 editing an unrelated part of the Makefile does not. `libbwa.a` likewise depends on
 `.build-objs`, a stamp holding the list of its members, so adding or removing a source
 rebuilds the archive but no other object. The binary depends on `.build-link`, a stamp
-holding the link flags, so changing only `LDFLAGS` or `LIBS_EXTRA` relinks it (the default
-x86 build links every time). The stamps hold flag text, not the contents of files the flags
-name: after replacing a profile passed as `EXTRA_CXXFLAGS=-fprofile-use=...`, run
-`rm -f .build-flags` so the next `make` rebuilds. `make clean` would also do it, but deletes
-`pgo_profiles/`.
+holding the link flags and the kernel-tier objects, so changing only `LDFLAGS` or
+`LIBS_EXTRA`, or going from `make arch=avx2` to the default multi-tier build, relinks it.
+The stamps hold flag text, not the contents of files the flags name: after replacing a
+profile passed as `EXTRA_CXXFLAGS=-fprofile-use=...`, run `rm -f .build-flags` so the next
+`make` rebuilds. `make clean` would also do it, but deletes `pgo_profiles/`.
 
 All are build artifacts: `make clean` removes them and `.gitignore` covers them.
 `test/regression/make_header_deps.sh` guards the mechanism — it enumerates the Makefile's

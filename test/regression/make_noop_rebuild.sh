@@ -6,8 +6,9 @@
 # compiler version recompiles, and reading the Makefile does not run git.
 #
 # Was: the arm64 target deleted every src/*.o and libbwa.a before each build, so
-# on macOS and Linux arm64 every `make` recompiled the whole tree. The deletion
-# also hid that no stamp recorded the link flags or the compiler's version, which
+# on macOS and Linux arm64 every `make` recompiled the whole tree, and the x86
+# default build linked in the phony all-single target, so every `make` relinked.
+# Both hid that no stamp recorded what was linked or the compiler's version, which
 # .build-link and .build-flags now do. VERSION_STRING was a `:=` $(shell), so
 # scripts/version.sh ran git on every make, `make clean` and `make print-<VAR>`
 # included.
@@ -25,13 +26,6 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 MAKE="${MAKE:-make}"
 read -r -a make_args <<< "${MAKE_ARGS:-}"
-
-# On x86 without arch=, `make` links in the phony all-single target, every time.
-check_links=1
-case "$(uname -m)" in
-    arm64 | aarch64) ;;
-    *) [[ " ${MAKE_ARGS:-} " == *" arch="* ]] || check_links=0 ;;
-esac
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -54,7 +48,7 @@ expect() { # <label> <links>
         echo "FAIL: $1 compiled $COMPILES sources, want 0"
         fail=1
     fi
-    if ((check_links == 1 && LINKS != $2)); then
+    if ((LINKS != $2)); then
         echo "FAIL: $1 linked bwa-mem3 $LINKS times, want $2"
         fail=1
     fi
@@ -85,6 +79,31 @@ expect "changed LDFLAGS" 1
 sleep 1
 build
 expect "link flags restored" 1
+
+# The default x86 build links the kernel objects of every tier, an arch= build of
+# the baseline tier the same objects through libbwa.a only, under the same name.
+# With CPPFLAGS or the like in the environment, the two builds pass those flags a
+# different number of times and so relink whatever the stamp holds; the stamp's own
+# text is therefore checked too, and compiles are not.
+tier_objs="$("$MAKE" ${make_args[@]+"${make_args[@]}"} -s print-KERNEL_TIER_OBJS)"
+if [[ -n "$tier_objs" && " ${MAKE_ARGS:-} " != *" arch="* ]]; then
+    baseline="$("$MAKE" ${make_args[@]+"${make_args[@]}"} -s print-BASELINE_ARCH)"
+    sleep 1
+    build "arch=$baseline"
+    sleep 1
+    build
+    if ((LINKS != 1)); then
+        echo "FAIL: default build after arch=$baseline linked bwa-mem3 $LINKS times, want 1"
+        fail=1
+    fi
+    if ! grep -qF -- "$tier_objs" .build-link; then
+        echo "FAIL: .build-link does not record the kernel-tier objects of the default build"
+        fail=1
+    fi
+    echo "default build after arch=$baseline: $COMPILES compiles, $LINKS links"
+else
+    echo "SKIP: default build after an arch= build (needs x86 and no arch= in MAKE_ARGS)"
+fi
 
 # Compile flags and compiler version, on one object and a stamp of this script's
 # own so that the rest of the tree stays up to date. The compiler is a wrapper
@@ -158,8 +177,4 @@ if ((fail != 0)); then
     echo "FAIL: make_noop_rebuild"
     exit 1
 fi
-if ((check_links == 1)); then
-    echo "PASS: an unchanged tree rebuilds nothing, and changed link flags only relink"
-else
-    echo "PASS: an unchanged tree recompiles nothing (link checks skipped: x86 without arch= always links)"
-fi
+echo "PASS: an unchanged tree rebuilds nothing, and changed link inputs only relink"

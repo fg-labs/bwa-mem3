@@ -836,8 +836,8 @@ endif
 # chaining, the extension driver, paired-end post-processing).
 #
 # Only the objects that go into the binary are compiled for LTO (LTO_CFLAGS on
-# the .cpp.o / .c.o / per-tier / libsais rules), and only the two link recipes
-# that produce the binary ($(EXE) and all-single) link with LTO (LTO_LDFLAGS).
+# the .cpp.o / .c.o / per-tier / libsais rules), and only the link recipe that
+# produces the binary ($(EXE)) links with LTO (LTO_LDFLAGS).
 # The objects are fat LTO objects (-ffat-lto-objects): each .o carries native
 # code plus the bitcode the LTO link reads. So libbwa.a stays an ordinary static
 # archive for every other consumer (the standalone tests below, the doctest
@@ -1399,7 +1399,7 @@ BASELINE_ARCH ?= avx2
 # tier; the dispatcher picks the right per-tier subclass at runtime.
 # Replaces the `multi` target's 5 sequential clean rebuilds + execv launcher.
 .PHONY: single
-single: $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB))
+single:
 ifneq ($(IS_ARM),)
 	@echo "ARM64 detected - building single arm64 binary instead of multi-tier"
 	$(MAKE) arm64
@@ -1408,9 +1408,11 @@ else
 endif
 
 # The link flags no object depends on, kept in a stamp like $(FLAGS_STAMP): without
-# it, a build that changes only LDFLAGS, LIBS_EXTRA or the like keeps the old binary.
+# it, a build that changes only LDFLAGS, LIBS_EXTRA or the like keeps the old binary,
+# as does a multi-tier build after `make arch=avx2`, whose link line does not name the
+# kernel-tier objects.
 LINK_STAMP = .build-link
-LINK_SIG = $(LDFLAGS)|$(LTO_LDFLAGS)|$(LIBSAIS_OBJS)|$(LIBS)|$(MIMALLOC_LDFLAGS)
+LINK_SIG = $(KERNEL_TIER_OBJS_LINK)|$(LDFLAGS)|$(LTO_LDFLAGS)|$(LIBSAIS_OBJS)|$(LIBS)|$(MIMALLOC_LDFLAGS)
 export LINK_SIG
 $(LINK_STAMP): FORCE
 	$(call WRITE_STAMP,LINK_SIG)
@@ -1418,8 +1420,7 @@ $(LINK_STAMP): FORCE
 # Internal: builds the single binary with the BASELINE_ARCH tier for
 # non-kernel TUs and links all KERNEL_TIER_OBJS_LINK on top.
 .PHONY: all-single
-all-single: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) $(KERNEL_TIER_OBJS_LINK) src/main.o $(LINK_STAMP)
-	$(CXX) $(CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(KERNEL_TIER_OBJS_LINK) $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $(EXE)
+all-single: $(EXE)
 
 # ARM64/Apple Silicon build target - single binary, no multi-binary launcher needed
 arm64:
@@ -1427,8 +1428,14 @@ arm64:
 	ln -sf bwa-mem3.arm64 bwa-mem3
 
 
-$(EXE):$(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) src/main.o $(LINK_STAMP)
-	$(CXX) $(CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
+# The vendored libraries come first so that a parallel build starts their slow, mostly
+# serial cmake configure alongside the compiles instead of after them.
+# KERNEL_TIER_OBJS_LINK is set only by the multi-tier (all-single) build.
+# .DELETE_ON_ERROR: a killed linker can leave a partial binary, which the next make
+# would otherwise take as up to date.
+.DELETE_ON_ERROR:
+$(EXE): $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) $(HTS_LIB) $(BWA_LIB) $(LIBSAIS_OBJS) $(KERNEL_TIER_OBJS_LINK) src/main.o $(LINK_STAMP)
+	$(CXX) $(CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(KERNEL_TIER_OBJS_LINK) $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
 
 # Regression test for issue 38 / upstream PR 289: exercises an all-len1==0
 # batch that drives each SIMD kswv kernel through the nrow==0 path. Without
@@ -2062,7 +2069,7 @@ test/err_fgets_eof_test.o: test/err_fgets_eof_test.cpp
 
 # Archive both the baseline (unmangled) kernel objects from $(OBJS) and the
 # per-tier (mangled) objects from $(KERNEL_TIER_OBJS) into libbwa.a. The
-# duplication with $(KERNEL_TIER_OBJS_LINK) on the all-single recipe is
+# duplication with $(KERNEL_TIER_OBJS_LINK) on the $(EXE) link line is
 # intentional: legacy single-arch builds (`make arch=avx2`, `make arch=sse41`,
 # etc.) link only libbwa.a on the binary line and rely on libbwa.a to satisfy
 # simd_dispatch.o's references to make_kswv_kernel_<tier>, ksw_*_<tier>, and
