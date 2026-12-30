@@ -398,7 +398,11 @@ endif
 # (mirrors the libomp prefix detection below) so the build works on both Apple
 # Silicon (/opt/homebrew) and Intel (/usr/local) hosts rather than hardcoding one.
 ifeq ($(UNAME_S),Darwin)
+    # Each *_PREFIX below is set in two steps so brew runs once per make: ?= keeps
+    # an environment or command-line override but is recursive, so on its own it
+    # reruns $(shell) at every reference; the := then pins the value.
     LIBDEFLATE_PREFIX ?= $(shell brew --prefix libdeflate 2>/dev/null)
+    LIBDEFLATE_PREFIX := $(LIBDEFLATE_PREFIX)
     INCLUDES += -I$(LIBDEFLATE_PREFIX)/include
 endif
 
@@ -439,6 +443,7 @@ ifeq ($(ZLIBNG_USE_VENDORED),1)
     INCLUDES += -I$(ZLIBNG_SRC) -I$(ZLIBNG_BUILD)
 else ifeq ($(UNAME_S),Darwin)
     ZLIBNG_PREFIX ?= $(shell brew --prefix zlib-ng 2>/dev/null)
+    ZLIBNG_PREFIX := $(ZLIBNG_PREFIX)
     INCLUDES += -I$(ZLIBNG_PREFIX)/include
 endif
 
@@ -455,6 +460,7 @@ ifeq ($(UNAME_S),Darwin)
     # etc. still work on hosts without libomp installed. The check below in
     # the libsais pattern rule produces the actionable hint when needed.
     LIBOMP_PREFIX ?= $(shell brew --prefix libomp 2>/dev/null)
+    LIBOMP_PREFIX := $(LIBOMP_PREFIX)
     LIBSAIS_OPENMP_CFLAGS = -Xpreprocessor -fopenmp -I$(LIBOMP_PREFIX)/include
     LIBSAIS_OPENMP_LIBS   = -L$(LIBOMP_PREFIX)/lib -lomp
 else
