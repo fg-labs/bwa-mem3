@@ -1241,7 +1241,13 @@ static long rb_dp_wave2_pass(rb_work &w, int W, int NR, int omax, int ominq, int
     constexpr bool Sym = SC != RB_SC_GEN;
     long computed = 0;
     const rb_consts<SC> K(w);
-    const uint8x16_t tbl = K.tbl, vOI = K.vOI, vEI = K.vEI, vOD = K.vOD, vED = K.vED;
+    uint8x16_t vOIk = K.vOI, vEIk = K.vEI;
+#if defined(__aarch64__) && defined(__GNUC__)
+    /* Hide the default form's immediates from the optimizer: clang otherwise rebuilds both (movi)
+     * inside the paired loop, one vector op per step in an op-bound kernel. */
+    __asm__("" : "+w"(vOIk), "+w"(vEIk));
+#endif
+    const uint8x16_t tbl = K.tbl, vOI = vOIk, vEI = vEIk, vOD = Sym ? vOI : K.vOD, vED = Sym ? vEI : K.vED;
     const uint8x16_t v80 = vdupq_n_u8(0x80);
     uint8_t *const H0 = w.H.data(), *E = w.E.data();
     const size_t hs = (size_t)W * 16;
