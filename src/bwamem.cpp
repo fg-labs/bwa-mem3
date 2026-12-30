@@ -6782,6 +6782,7 @@ int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a)
 {
     int mapq, l, sub = a->sub? a->sub : opt->min_seed_len * opt->a;
     double identity;
+    if (sub >= a->score) return 0;   // whatever csub is: do not have a pending one computed
     { const int cs = mem_csub(a); sub = cs > sub? cs : sub; }
     if (sub >= a->score) return 0;
     l = a->qe - a->qb > a->re - a->rb? a->qe - a->qb : a->re - a->rb;
@@ -6849,7 +6850,7 @@ int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
     const int64_t pos = anchor->pos + bns->anns[p->rid].offset;
     return anchor->is_rev == (uint32_t)is_rev && pos >= start && pos < start + (p->re - p->rb) &&
            anchor->flag == flag && anchor->mapq == (uint32_t)mapq &&
-           anchor->score == p->score && anchor->sub == std::max(p->sub, mem_csub(p)) &&
+           anchor->score == p->score && anchor->sub == mem_max_sub(p) &&
            anchor->is_alt == (uint32_t)p->is_alt && anchor->alt_sc == p->alt_sc &&
            anchor->alt_source_rid_plus1 == (opt->alt_lift && p->alt_bw ? p->alt_source_rid + 1 : 0) &&
            anchor->meth_hypothesis == p->meth_hypothesis;
@@ -7643,7 +7644,7 @@ mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *
     assert(a.rid == bns_pos2rid(bns, pos));
 #endif
     a.pos = pos - bns->anns[a.rid].offset;
-    a.score = ar->score; { const int cs = mem_csub(ar); a.sub = ar->sub > cs? ar->sub : cs; }
+    a.score = ar->score; a.sub = mem_max_sub(ar);
     a.is_alt = ar->is_alt; a.alt_sc = ar->alt_sc;
     if (opt->alt_lift && ar->alt_bw) a.alt_source_rid_plus1 = ar->alt_source_rid + 1;
     return a;

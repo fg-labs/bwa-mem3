@@ -12,6 +12,7 @@
 #include "bwamem.h"
 #include "ksw.h"
 #include "rescue_band.h"
+#include "rescue_score2.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -112,3 +113,45 @@ TEST_CASE("pending csub encoding round-trips and reads as -1") {
 }
 
 TEST_SUITE_END();
+
+// The kernel a pending score2 is computed with, against ksw_align2's: random jobs with mutated copies
+// of the mate planted in the window (repeats, so score2 is often a hit) at several scorings, a free
+// insertion open among them; and the inputs it must decline.
+TEST_CASE("rescue_score2_wave gives ksw_align2's score2")
+{
+    static const int sc[][6] = {{1, 4, 6, 1, 6, 1}, {1, 4, 6, 1, 0, 6}, {1, 1, 1, 1, 2, 3}, {2, 3, 0, 1, 5, 2}};
+    rng r;
+    int hits = 0, none = 0;
+    for (int n = 0; n < 6000; ++n) {
+        const int *o = sc[n % 4];
+        int8_t mat[25];
+        bwa_fill_scmat(o[0], o[1], mat);
+        const int ql = 1 + r.below(o[0] == 1 ? 240 : 120), tl = 1 + r.below(900), alpha = n % 7 ? 4 : 2;
+        std::vector<uint8_t> q(ql), t(tl);
+        for (auto &x : q) x = (uint8_t)r.below(alpha);
+        for (auto &x : t) x = (uint8_t)r.below(alpha);
+        for (int c = r.below(5); c > 0; --c)
+            for (int i = r.below(tl), j = r.below(ql); i < tl && j < ql; ++i, ++j) {
+                const int e = r.below(60);
+                if (e == 0) i += 1 + r.below(4);
+                else if (e == 1) j += 1 + r.below(4);
+                if (i < tl && j < ql && e != 2) t[i] = q[j];
+            }
+        const int minsc = 5 + r.below(20);
+        const kswr_t k = ksw_align2(ql, q.data(), tl, t.data(), 5, mat, o[2], o[3], o[4], o[5],
+                                    KSW_XBYTE | KSW_XSUBO | minsc, 0);
+        if (k.score <= 0) continue;
+        CAPTURE(n);
+        REQUIRE(rescue_score2_wave(q.data(), ql, t.data(), tl, o[0], o[1], o[2], o[3], o[4], o[5], minsc,
+                                   k.score, k.te) == k.score2);
+        ++(k.score2 >= 0 ? hits : none);
+    }
+    CHECK(hits > 1000);
+    CHECK(none > 100);
+
+    std::vector<uint8_t> q(40, 1), t(90, 1);
+    CHECK(rescue_score2_wave(q.data(), 40, t.data(), 90, 1, 4, 6, 1, 6, 1, 19, 40, 39) == 40);
+    CHECK(rescue_score2_wave(q.data(), 40, t.data(), 90, 1, 4, 127, 1, 6, 1, 19, 40, 39) == RESCUE_SCORE2_NA);
+    t[70] = 4;
+    CHECK(rescue_score2_wave(q.data(), 40, t.data(), 90, 1, 4, 6, 1, 6, 1, 19, 40, 39) == RESCUE_SCORE2_NA);
+}

@@ -464,6 +464,11 @@ TEST_CASE("mem_io reg2sam: a secondary's pending csub is not read where its sub 
         std::vector<mem_alnreg_t> pri = read1_regions(g.opt);
         pri[0].csub = MEM_CSUB_PENDING(5);
         g.opt->flag |= MEM_F_XB;
+        // sub equals the score here: MAPQ is 0 and XS is sub whatever csub is, so it is not read.
+        REQUIRE(pri[0].sub >= pri[0].score);
+        emit(g.opt, r, pri);
+        CHECK(lazy_noted() == n0);
+        pri[0].sub = pri[0].score - 1;
         emit(g.opt, r, pri);
         CHECK(lazy_noted() > n0);
     }

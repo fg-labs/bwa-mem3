@@ -671,6 +671,14 @@ static inline int mem_csub(const mem_alnreg_t *a)
     if (c <= -2) return mem_csub_note(c);
     return c;
 }
+/* max(sub, csub). A pending score2 never exceeds the region's own score (it is a row maximum of the
+ * alignment whose maximum is score), so with sub >= score the answer is sub without computing it. */
+static inline int mem_max_sub(const mem_alnreg_t *a)
+{
+    if (a->csub <= -2 && a->sub >= a->score) return a->sub;
+    const int c = mem_csub(a);
+    return a->sub > c ? a->sub : c;
+}
 /* One slot per read in a batch (worker_t::regs), so every byte here is paid per
  * read in every mode: keep it at 32 bytes. Per-mode extras (the --alt-project
  * primary OA:Z candidate, say) go in a side array allocated only in that mode. */
