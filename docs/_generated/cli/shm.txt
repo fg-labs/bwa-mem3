@@ -28,8 +28,11 @@ Options:
             one-time staging cost + extra shared memory for faster SA
             resolution at `mem` time, WITHOUT rebuilding the on-disk
             index. e.g. `-u 2` stages a stride-4 table from a stock
-            stride-8 (default) index. A value >= the disk rate is a
-            no-op (warns). Output is byte-identical either way.
+            stride-8 (default) index. A value that is not denser
+            stages the disk rate (warns). Output is byte-identical
+            either way. An index already staged must be at rate INT, or
+            at the one this would stage; any other rate fails (run -d
+            first to change it)
   -t, --threads INT
             worker threads (default 1) used by the -u densify pass, the
             --compact-occ conversion and the seed jump table build; all

@@ -45,9 +45,12 @@ occupy separate named segments.
 
 `shm -u INT` stages a **denser** suffix-array sample table than the one on disk, so alignment
 does fewer LF-walk steps per SA resolve — trading extra shared memory for speed, without
-rebuilding the index:
+rebuilding the index. Use it in place of the plain `bwa-mem3 shm ref.fa` above. An index that is
+already staged keeps the table it has, and `shm -u 2` on it fails, so drop it first; `shm -d` drops
+**every** staged index, so stage any other one (such as the `--meth` one) again afterwards:
 
 ```bash
+bwa-mem3 shm -d                         # only if ref.fa is already staged
 bwa-mem3 shm -u 2 --threads 16 ref.fa   # stage a stride-4 table from a stock stride-8 index
 ```
 
