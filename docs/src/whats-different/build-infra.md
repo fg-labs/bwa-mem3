@@ -89,8 +89,8 @@ The default build compiles with a committed clang profile per architecture
 no GCC-only `-fprofile-correction`) and build the x86 multi-tier binary unless
 `PGO_ARCH` names another `arch=` baseline; `PGO_ARCH` no longer defaults to
 `native` on x86.
-`make pgo-check` reports stale profile entries; CI runs it on the release PR
-and on its merge-queue run for both profiles, and the release workflow again on the x86-64 tarball build. This closes
+`make pgo-check` reports stale profile entries; CI runs it on the release
+PR's merge-queue run for both profiles, and the release workflow again on the x86-64 tarball build. This closes
 [issue #963](https://github.com/fg-labs/bwa-mem3/issues/963) and supersedes
 [PR #955](https://github.com/fg-labs/bwa-mem3/pull/955). See [Performance → PGO build](../performance/pgo.md).
 
