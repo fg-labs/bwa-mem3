@@ -55,7 +55,7 @@
 #   8. a bad file (one without a mode line too), a mode that does not match
 #      --meth, or -I with the file fails before the index is loaded, and pestat
 #      refuses bad options, inputs (a failing input command, a compression
-#      format it does not read, a malformed one from a `<cmd`, whose producer
+#      format it does not read, SAM, BAM and CRAM, a malformed one from a `<cmd`, whose producer
 #      it stops) and -o paths (a symlink loop and a closed descriptor too, and a
 #      mate (also on stdin, or one that leads to -o only when the reader opens
 #      it), the reference or an index file (.tsa16 too, and a missing one under
@@ -932,10 +932,35 @@ pestat_rejects "fewer R2 mates" "^\[bseq_read_fast\] the 2nd file has fewer sequ
 pestat_rejects "fewer R1 mates" "^\[bseq_read_fast\] the 1st file has fewer sequences: it holds 100 (paired files must hold the same number of reads)" ref.fa short_r1.fq mixed_r2.fq
 pestat_rejects "mate names differ" "^ERROR: .*different read names" ref.fa mixed_r1.fq renamed_r2.fq
 pestat_rejects "malformed FASTQ" "malformed FASTQ record" ref.fa malformed_r1.fq mixed_r2.fq
+# A small .gz with a wrong length trailer fails to decode in the first buffer.
+{
+    gzip -c short_r1.fq > whole.fq.gz
+    head -c $(($(wc -c < whole.fq.gz) - 1)) whole.fq.gz
+    printf '\377'
+} > isize.fq.gz
+if gzip -t isize.fq.gz 2> /dev/null; then fail "the wrong-ISIZE fixture tests clean"; fi
+pestat_rejects "wrong gzip length in R1" "read/decode error in the 1st input (record 0)" ref.fa isize.fq.gz short_r2.fq
+pestat_rejects "wrong gzip length in R2" "read/decode error in the 2nd input (record 0)" ref.fa short_r2.fq isize.fq.gz
 pestat_rejects "failing input command" "^ERROR: input command \`<false' exited with status" ref.fa '<false' '<false'
 pestat_rejects "failing R2 input command" "^ERROR: input command \`<cat mixed_r2.fq; exit 3' exited with status" ref.fa mixed_r1.fq '<cat mixed_r2.fq; exit 3'
 pestat_rejects "unsupported R1 compression" "^ERROR: 'bz_r1.fq': unsupported compression format" ref.fa bz_r1.fq mixed_r2.fq
 pestat_rejects "unsupported R2 compression" "^ERROR: 'bz_r2.fq': unsupported compression format" ref.fa mixed_r1.fq bz_r2.fq
+# SAM, BAM and CRAM (#1045). The BAM is mem's own and the CRAM the start of one.
+"$BIN" mem ref.fa short_r1.fq short_r2.fq > aln.sam 2> /dev/null || fail "make the SAM input"
+"$BIN" mem --bam=1 ref.fa short_r1.fq short_r2.fq > aln.bam 2> /dev/null || fail "make the BAM input"
+{
+    printf 'CRAM\003\000'
+    head -c 2000 /dev/zero
+} > aln.cram
+for f in sam:SAM bam:BAM cram:CRAM; do
+    want="^ERROR: input 'aln.${f%:*}' is ${f#*:}, not FASTQ or FASTA"
+    pestat_rejects "${f#*:} as R1" "$want" ref.fa "aln.${f%:*}" mixed_r2.fq
+    pestat_rejects "${f#*:} as R2" "$want" ref.fa mixed_r1.fq "aln.${f%:*}"
+done
+rc=0
+"$BIN" pestat ref.fa mixed_r1.fq - < aln.bam > stdin.tsv 2> err.log || rc=$? # pestat_rejects runs twice; stdin reads once
+[[ $rc -eq 1 && ! -s stdin.tsv ]] || fail "pestat BAM on stdin: exited $rc, not 1, or wrote an estimate"
+grep -q "^ERROR: input '-' is BAM, not FASTQ or FASTA" err.log || fail "pestat BAM on stdin: no error naming the input"
 pestat_rejects "nothing sampled" "^ERROR: no read pairs were sampled; raise -s" -s 1e-9 ref.fa mixed_r1.fq mixed_r2.fq
 pestat_rejects "too few pairs" "^ERROR: no orientation had enough uniquely mapped pairs" -n 5 ref.fa mixed_r1.fq mixed_r2.fq
 # A malformed record from a `<cmd` producer that then closes its output and

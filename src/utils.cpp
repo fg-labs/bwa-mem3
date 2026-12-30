@@ -56,6 +56,15 @@ KSORT_INIT(64,  uint64_t, ks_lt_generic)
 #include "kseq.h"
 KSEQ_INIT2(, gzFile, err_gzread)
 
+int64_t kseq_peek(void *ks, const unsigned char **buf, int *at_end)
+{
+	kstream_t *f = ((kseq_t *)ks)->f;
+	if (ks_getc(f) != -1) --f->begin;   // fills the buffer; the byte is given back
+	*buf = f->buf + f->begin;
+	*at_end = f->end < KSEQ_BUF_SIZE;   // gzread comes back short only at the end
+	return f->end - f->begin;
+}
+
 /********************
  * System utilities *
  ********************/

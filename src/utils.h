@@ -167,6 +167,11 @@ extern "C" {
 	int err_fflush(FILE *stream);
 	int err_fclose(FILE *stream);
 	int err_gzclose(gzFile file);
+	/* The start of a kseq_t (over a gzFile) that has parsed nothing yet: fill
+	 * its buffer as the first kseq_read would (which then parses these same
+	 * bytes), point *buf at it and return the byte count. *at_end is 1 if the
+	 * input ends there. */
+	int64_t kseq_peek(void *ks, const unsigned char **buf, int *at_end);
 
 	double cputime();
 	double realtime();

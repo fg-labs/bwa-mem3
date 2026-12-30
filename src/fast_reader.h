@@ -63,7 +63,8 @@ typedef struct fast_reader fast_reader_t;
 fast_reader_t *fast_reader_dopen(int fd, const char **err);
 
 /* gzread-compatible: read up to len decompressed bytes into buf. Returns the
- * number of bytes produced (0 at clean EOF) or -1 on a decode error.
+ * number of bytes produced (0 at clean EOF) or -1 on a decode error. A count
+ * below len means the input has ended.
  * Transparently spans concatenated gzip members and BGZF blocks, in any mix.
  * On input that began as BGZF a -1 is sticky: every later call with len > 0
  * returns -1 too. */

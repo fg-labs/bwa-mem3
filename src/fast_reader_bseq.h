@@ -20,6 +20,9 @@ extern "C" {
  * (it aborts on allocation failure). */
 void *fast_kseq_init(fast_reader_t *fr);
 
+/* fr_fastq_peek (fr_fastq.h) on a handle from fast_kseq_init. */
+int64_t fast_kseq_peek(void *p, const unsigned char **buf, int *at_end);
+
 /* Destroy a handle from fast_kseq_init. `p` may be NULL (no-op). Frees only the
  * parser buffers; the caller still owns and must close the fast_reader the
  * handle was bound to. */
@@ -104,11 +107,14 @@ typedef struct {
     size_t len, cap;
     int    fatal;             /* an input error ended the read */
     char   fatal_where[64];   /* its error's [header] */
-    char   fatal_msg[512];
+    char   fatal_msg[4096 + 512];   /* room for a path (mem_check_inputs) */
 } bseq_diag_t;
 
 void bseq_diag_install(bseq_diag_t *d);      /* this thread's sink; NULL removes it */
 void bseq_diag_printf(const char *fmt, ...); /* to the thread's sink, or stderr */
+/* An input error found outside bseq_read_fast: err_fatal_reader(where, "%s",
+ * msg), or, with a sink installed, held on it (d->fatal), and the call returns. */
+void bseq_diag_fatal(const char *where, const char *msg);
 void bseq_diag_replay(const bseq_diag_t *d); /* print the held text; exit 1 on a held error */
 void bseq_diag_free(bseq_diag_t *d);
 

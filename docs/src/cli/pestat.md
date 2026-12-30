@@ -93,7 +93,14 @@ hashes every pair on one thread whatever `-t` is (`-t` applies to aligning the
 sample), and with `-n` it cannot stop early, since any later pair may hash lower;
 on a large compressed input it can take longer than aligning the sample. The two files must list the same pairs
 in the same order: a pair whose two names differ, or files with different
-numbers of reads, is an error.
+numbers of reads, is an error. So is SAM, BAM or CRAM input
+([#1045](https://github.com/fg-labs/bwa-mem3/issues/1045)); to sample one, first
+write its pairs to two files:
+
+```bash
+# add `samtools collate` first if the file is coordinate-sorted
+samtools fastq -1 R1.fq.gz -2 R2.fq.gz -0 /dev/null -s /dev/null in.bam
+```
 
 The sampled pairs are sorted by hash, name, R1's bases and R2's bases, aligned with `mem`'s default
 settings (with `--meth`, `mem --meth`'s: the `<idxbase>.meth` index, the read

@@ -91,6 +91,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -326,7 +327,68 @@ void check_all_codecs(const std::string &text, int64_t chunk,
 
 const int64_t kWholeFile = 1 << 30;
 
+// One FASTQ record of (n - 7) / 2 bases, padded with newlines to `n` bytes.
+std::string record_of(size_t n) {
+    const size_t bases = (n - 7) / 2;
+    std::string s = "@r\n" + std::string(bases, 'A') + "\n+\n" + std::string(bases, 'I');
+    s.resize(n, '\n');
+    return s;
+}
+
 }  // namespace
+
+// kseq_peek and fr_fastq_peek (mem_check_inputs reads them) around the size of
+// each parser's first buffer: the input's first bytes, *at_end only when they
+// are all of it, and the parse that follows is that of an input not peeked.
+TEST_CASE("peek: the first buffer, at_end, and the records after it" * doctest::test_suite("unit/mem_io")) {
+    const size_t legacy = KSEQ_BUF_SIZE, fast = 1u << 20;
+    bwa_tests::TempDir dir;
+    for (size_t n : {size_t(100), legacy - 1, legacy, legacy + 1, fast - 1, fast, fast + 1, size_t(0)}) {
+        CAPTURE(n);
+        const std::string text = n ? record_of(n) : "";
+        dir.write("in.fq", text);
+        dir.write("in.fq.gz", gzip_bytes({text}));
+        for (const char *name : {"in.fq", "in.fq.gz"}) {
+            CAPTURE(name);
+            const std::string file = dir.file(name);
+            const unsigned char *buf = NULL;
+            int at_end = -1;
+
+            gzFile g = gzopen(file.c_str(), "r");
+            REQUIRE(g != NULL);
+            kseq_t *ks = kseq_init(g);
+            int64_t got = kseq_peek(ks, &buf, &at_end);
+            CHECK((size_t)got == std::min(n, legacy));
+            CHECK(text.compare(0, (size_t)got, (const char *)buf, (size_t)got) == 0);
+            CHECK(at_end == (n < legacy));  // exactly one buffer: the end is not yet seen
+            CHECK((kseq_read(ks) >= 0) == (n > 0));
+            CHECK(ks->seq.l == (n ? (n - 7) / 2 : 0));
+            CHECK(ks->qual.l == ks->seq.l);
+            CHECK(kseq_read(ks) == -1);
+            kseq_destroy(ks);
+            gzclose(g);
+
+            const char *err = NULL;
+            fast_reader_t *fr = fast_reader_dopen(open(file.c_str(), O_RDONLY), &err);
+            REQUIRE(fr != NULL);
+            fr_fastq_t *p = fr_fastq_init(fr);
+            at_end = -1;
+            got = fr_fastq_peek(p, &buf, &at_end);
+            CHECK((size_t)got == std::min(n, fast));
+            CHECK(text.compare(0, (size_t)got, (const char *)buf, (size_t)got) == 0);
+            CHECK(at_end == (n < fast));
+            fr_fastq_rec_t rec;
+            CHECK(fr_fastq_next(p, &rec) == (n > 0));
+            if (n) {
+                CHECK(rec.seq_l == (n - 7) / 2);
+                CHECK(rec.qual_l == rec.seq_l);
+                CHECK(fr_fastq_next(p, &rec) == 0);
+            }
+            fr_fastq_destroy(p);
+            fast_reader_close(fr);
+        }
+    }
+}
 
 TEST_CASE("mem_io reader: FASTQ names and comments and read-number trimming"
           * doctest::test_suite("unit/mem_io")) {

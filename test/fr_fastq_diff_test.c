@@ -27,6 +27,9 @@
  * at the tiny buffer sizes below, that covers a record given back after the
  * refills that read it moved the buffer.
  *
+ * One thing kseq is no oracle for is checked by itself: a read or decode error
+ * in the first buffer ends the parse with -2, also after fr_fastq_peek.
+ *
  * Build (standalone — only fr_fastq + fast_reader, no bwa-mem3 link):
  *   make fr_fastq_diff_test   (supplies the zlib-ng include and link flags)
  */
@@ -35,6 +38,7 @@
 #include "kseq.h"
 #include "kseq_reads.h"
 #include "framework/temp_path.h"
+#include "gz_test_util.h"
 
 #include <assert.h>
 #include <fcntl.h>
@@ -342,6 +346,70 @@ static size_t make_fuzz_payload(char *out, size_t cap)
     return n;
 }
 
+/* Open, optionally peek, then parse a source whose first buffer fails: every
+ * fr_fastq_next must return -2 either way, though the source would not fail a
+ * second time. `writer` (>= 0) is the pipe end to close once the failure
+ * has been met. */
+static void check_first_read_error(const char *name, int fd, int writer, int peek)
+{
+    const char *err = NULL;
+    fast_reader_t *fr = fast_reader_dopen(fd, &err);
+    assert(fr != NULL);
+    fr_fastq_t *p = fr_fastq_init(fr);
+    fr_fastq_rec_t rec;
+    int64_t n = -1;
+    int r = -2;
+    if (peek) {
+        const unsigned char *b;
+        int at_end;
+        n = fr_fastq_peek(p, &b, &at_end);
+        if (writer >= 0) close(writer);
+        r = fr_fastq_next(p, &rec);
+    } else {
+        r = fr_fastq_next(p, &rec);
+        if (writer >= 0) close(writer);
+    }
+    const int ok = n == -1 && r == -2 && fr_fastq_next(p, &rec) == -2;
+    fprintf(stderr, "%s: %s, %s fr_fastq_peek (peek %lld, next %d)\n", ok ? "ok  " : "FAIL", name,
+            peek ? "after" : "without", (long long)n, r);
+    if (!ok) g_fail = 1;
+    fr_fastq_destroy(p);
+    fast_reader_close(fr);
+}
+
+/* kseq has no error return to compare with, so these are not run_case's. */
+static void run_first_read_errors(void)
+{
+    static const char FQ[] = "@read1 a comment\nACGTACGT\n+\nIIIIIIII\n";
+    const size_t len = sizeof FQ - 1;
+    unsetenv("FR_FASTQ_TEST_BUFSZ");   /* with a tiny buffer the first fill succeeds */
+    for (int peek = 0; peek <= 1; peek++) {
+        /* An empty but open pipe, read without blocking: read() fails once
+         * (EAGAIN), and gives end of input after the writer closes. */
+        int fd[2];
+        int rc = pipe(fd);
+        assert(rc == 0);
+        ssize_t w = write(fd[1], FQ, len);
+        assert(w == (ssize_t)len);
+        rc = fcntl(fd[0], F_SETFL, O_NONBLOCK);
+        assert(rc == 0);
+        check_first_read_error("one failed read", fd[0], fd[1], peek);
+
+        /* A gzip member with a wrong length trailer: the decoder has taken all
+         * its input, so another read gives end of input. */
+        unsigned char gz[512];
+        const size_t gn = gz_member((const unsigned char *)FQ, len, gz, sizeof gz);
+        gz[gn - 1] ^= 0xff;
+        rc = pipe(fd);
+        assert(rc == 0);
+        w = write(fd[1], gz, gn);
+        assert(w == (ssize_t)gn);
+        close(fd[1]);
+        check_first_read_error("wrong gzip length", fd[0], -1, peek);
+        (void)rc; (void)w;
+    }
+}
+
 int main(void)
 {
     const int NCASES = (int)(sizeof(CASES) / sizeof(CASES[0]));
@@ -446,6 +514,8 @@ int main(void)
         }
         free(fz);
     }
+
+    run_first_read_errors();
 
     fprintf(stderr, "\n%s\n", g_fail ? "DIFFERENTIAL TEST FAILED" : "ALL CASES IDENTICAL");
     return g_fail ? 1 : 0;

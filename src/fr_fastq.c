@@ -87,9 +87,11 @@ void fr_fastq_destroy(fr_fastq_t *p)
 
 /* Pull more bytes in: drop the consumed prefix [0, beg), then read into the
  * tail, growing the buffer if a single record fills it. Returns bytes read
- * (0 at EOF, -1 on decode error). */
+ * (0 at EOF, -1 on decode error). An error is kept: fast_reader_read may not
+ * repeat one, and reading on would lose the bytes before it. */
 static int fr_refill(fr_fastq_t *p)
 {
+    if (p->err) return -1;
     if (p->beg > 0) {
         memmove(p->buf, p->buf + p->beg, p->end - p->beg);
         p->end -= p->beg;
@@ -106,6 +108,15 @@ static int fr_refill(fr_fastq_t *p)
     if (got == 0) p->eof = 1;
     else          p->end += (size_t)got;
     return got;
+}
+
+int64_t fr_fastq_peek(fr_fastq_t *p, const unsigned char **buf, int *at_end)
+{
+    if (p->end == 0 && !p->eof && fr_refill(p) < 0) return -1;
+    *buf = p->buf + p->beg;
+    /* A short fast_reader_read means the end of the input (fast_reader.h). */
+    *at_end = p->eof || p->end < (p->cap < FR_FASTQ_READ_MAX ? p->cap : FR_FASTQ_READ_MAX);
+    return (int64_t)(p->end - p->beg);
 }
 
 /* Append n bytes to a scratch buffer, growing as needed. */

@@ -54,6 +54,12 @@ typedef struct {
  * outlive the parser and is NOT closed by fr_fastq_destroy. Aborts on OOM. */
 fr_fastq_t *fr_fastq_init(fast_reader_t *fr);
 
+/* The start of the input, before any record has been parsed: fill the buffer as
+ * the first fr_fastq_next would (which then parses these same bytes), point *buf
+ * at it and return the byte count. *at_end is 1 if the input ends there. Returns
+ * -1 on a decode error, which the first fr_fastq_next reports too. */
+int64_t fr_fastq_peek(fr_fastq_t *p, const unsigned char **buf, int *at_end);
+
 /* Free the parser's buffers. `p` may be NULL. Does not close the fast_reader. */
 void fr_fastq_destroy(fr_fastq_t *p);
 

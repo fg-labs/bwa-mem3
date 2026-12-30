@@ -73,6 +73,30 @@ A `<cmd` input runs `cmd` with the caller's permissions; wrappers that accept
 untrusted file names should reject names whose first non-whitespace character
 is `<`.
 
+SAM, BAM and CRAM are not accepted as read input. `mem` stops on one with an
+error that names the file and its format, and exits 1, with either reader
+([#1045](https://github.com/fg-labs/bwa-mem3/issues/1045)). As with a malformed
+record, SAM output already holds the header by then. Convert the file with
+samtools and pipe the reads in, adding your other `mem` options (such as
+`--meth`):
+
+```bash
+# paired reads; -p pairs neighbouring reads of the same name
+samtools fastq in.bam | bwa-mem3 mem -p ref.fa - > out.sam
+# paired reads in a coordinate-sorted file: bring mates together first
+samtools collate -u -O in.bam | samtools fastq - | bwa-mem3 mem -p ref.fa - > out.sam
+# single-end reads
+samtools fastq in.bam | bwa-mem3 mem ref.fa - > out.sam
+```
+
+`samtools fastq` cannot read mapped SAM that has no header, and writes no reads;
+put `samtools view -u -T ref.fa in.sam |` before it, with the reference the file
+was aligned to.
+
+SAM text is recognized by its first two lines, because a header line such as
+`@RG\tID:x` can also be the name line of a FASTQ read called `RG`. A FASTQ or FASTA
+file is never refused.
+
 `mem` ends its `<cmd` producers when it finishes and when it exits on an input
 error. Once a producer's stdout is closed and `mem` is done, or as soon as `mem`
 exits on an input error, the command's main process
@@ -530,6 +554,8 @@ Notes and caveats:
   under `--compat` too (see [Read inputs](#read-inputs) and
   [Equivalence](../whats-different/equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture)).
   Input with equal read counts that reads without error is unaffected.
+- **SAM, BAM and CRAM read input is an error on every target**, where both
+  upstreams read it as FASTQ (see [Read inputs](#read-inputs)).
 - **Non-`--meth` only; combining them is a hard error**
   (`--compat is not supported with --meth`). Neither target has a bisulfite
   mode, so byte-identity is undefined under `--meth`, which also emits

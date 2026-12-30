@@ -254,8 +254,12 @@ typedef struct __kstring_t {
 		int64_t n_rec;							\
 	} kseq_t;
 
+/* Local change (not in upstream klib): the stream buffer size has a name, */
+/* which kseq_peek (utils.cpp) uses too. */
+#define KSEQ_BUF_SIZE 16384
+
 #define KSEQ_INIT2(SCOPE, type_t, __read)		\
-	KSTREAM_INIT(type_t, __read, 16384)			\
+	KSTREAM_INIT(type_t, __read, KSEQ_BUF_SIZE)			\
 	__KSEQ_TYPE(type_t)							\
 	__KSEQ_BASIC(SCOPE, type_t)					\
 	__KSEQ_READ(SCOPE)
