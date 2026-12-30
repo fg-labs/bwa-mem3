@@ -1346,8 +1346,9 @@ char *bwa_drop_alt_sq(const char *lines, const bntseq_t *bns, int *n_dropped, in
  * (`hdr_line`), the index's <prefix>.hdr / <baseprefix>.dict sidecar
  * (`idx_hdr_lines`) and records generated from `bns`. The precedence follows
  * lh3/bwa#348, and every record is emitted verbatim:
- *   @HD : the user's first @HD > the sidecar's first > the compat target's
- *         default (none, under a target that emits none). At most one is
+ *   @HD : the user's first @HD > the sidecar's first (a .hdr's only: the
+ *         loader drops a .dict's) > the compat target's default (none, under
+ *         a target that emits none). At most one is
  *         emitted, and always as the first line, as the SAM spec requires,
  *         wherever it sat in its source; every other @HD is dropped.
  *   @SQ : if -H supplies any, the user's alone (the sidecar is then ignored
@@ -1492,6 +1493,19 @@ FILE *bwa_open_index_header(const char *prefix, int strict, char **path, int *er
     return NULL;
 }
 
+/* Remove every @HD record from the header text `s`, in place. */
+static void remove_HD(char *s)
+{
+    const char *cur = s, *line; size_t len, l = 0;
+    while (bwa_hdr_next_line(&cur, &line, &len)) {
+        if (len >= 4 && strncmp(line, "@HD\t", 4) == 0) continue;
+        if (l > 0) s[l++] = '\n';
+        memmove(s + l, line, len);
+        l += len;
+    }
+    s[l] = '\0';
+}
+
 // Preserve the loader's permissive .hdr-open failure -> dictionary fallback.
 // The indexer uses the same selector in strict mode before replacing outputs.
 // A UTF-8 byte-order mark at the start of the file is skipped and CRs are
@@ -1504,7 +1518,8 @@ FILE *bwa_open_index_header(const char *prefix, int strict, char **path, int *er
 // warning per file gives the count and the first such line. A non-blank .hdr
 // with no @ line warns too when it hides an existing .dict, since that .dict
 // is not read: the fallback is on opening only. A read error warns and gives
-// NULL, so a partial file is never used.
+// NULL, so a partial file is never used. A .dict's @HD is dropped, whatever it
+// says: it describes the dictionary, not the reads mem writes. A .hdr's is kept.
 char *bwa_load_hdr_from_index(const char *prefix)
 {
     if (prefix == NULL) return NULL;
@@ -1514,6 +1529,7 @@ char *bwa_load_hdr_from_index(const char *prefix)
 
     char *out = NULL;
     if (fp) {
+        const bool from_dict = std::string(prefix) + ".hdr" != path;
         kstring_t buf = { 0, 0, NULL };
         int at_start = 1, keep = 0, lead = 0;  // lead: in a dropped line's leading blanks
         long line = 0, n_malformed = 0, first_malformed = 0, n_text = 0;
@@ -1546,7 +1562,9 @@ char *bwa_load_hdr_from_index(const char *prefix)
             free(buf.s);
         } else if (buf.l > 0) {
             buf.s[buf.l] = '\0';
-            out = buf.s; // transfer ownership
+            if (from_dict) remove_HD(buf.s);
+            if (buf.s[0] != '\0') out = buf.s; // transfer ownership
+            else free(buf.s);
         } else {
             free(buf.s);
         }
@@ -1558,7 +1576,7 @@ char *bwa_load_hdr_from_index(const char *prefix)
         if (!read_error && out == NULL && n_text > 0 && bwa_verbose >= 2) {
             char *dict = bwa_dict_path(prefix);
             struct stat st;
-            if (strcmp(path, dict) != 0 && stat(dict, &st) == 0)
+            if (!from_dict && stat(dict, &st) == 0)
                 fprintf(stderr, "[W::%s] the index header sidecar '%s' has no line that starts "
                         "with '@', so no sidecar is used; '%s' is not read while it exists\n",
                         __func__, path, dict);

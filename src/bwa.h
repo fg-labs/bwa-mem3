@@ -272,7 +272,7 @@ extern "C" {
 
 	/* `compat` selects the output-compatibility target whose @HD policy the
 	 * header follows; NULL means COMPAT_TARGET_OFF (bwa-mem3's native output).
-	 * It shapes only the default @HD -- a user's -H or the index sidecar still
+	 * It shapes only the default @HD -- a user's -H or a <prefix>.hdr still
 	 * wins, and @SQ is untouched. A failed or short write of the header to fp,
 	 * or one that leaves fp's error flag set, is fatal, naming `out_name` (the
 	 * -o path, or "-" for stdout; NULL: "-"). */
@@ -341,6 +341,7 @@ extern "C" {
 	 * metadata instead of falling back. path is allocated even on absence;
 	 * error is nonzero only for a strict inspection/open failure. */
 	FILE *bwa_open_index_header(const char *prefix, int strict, char **path, int *error);
+	/* The sidecar's header lines, or NULL; a .dict's @HD is left out. */
 	char *bwa_load_hdr_from_index(const char *prefix);
 	/* Warn (at bwa_verbose >= 2) when the index marks contigs ALT but the
 	 * sidecar's @SQ block carries no AH for them. The sidecar is authoritative

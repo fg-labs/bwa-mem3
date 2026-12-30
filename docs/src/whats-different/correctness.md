@@ -1241,6 +1241,35 @@ Pinned by the `sidecar comment` and `sidecar BOM` cases of
 sidecar is <prefix>.hdr or else <baseprefix>.dict` case in `test/unit/test_mem_io_header.cpp`, and
 the comment-line case of `test/meth_sidecar_enrich_test.sh`.
 
+## The `@HD` of a `.dict` sidecar replaced `SO:unsorted GO:query` (PR #1043)
+
+The header records of the index's `<prefix>.hdr` or `<baseprefix>.dict` sidecar go into `mem`'s
+output, and `@HD` was taken from either one ahead of the default. A `.dict` is a sequence
+dictionary: it describes the reference and holds no reads, so its `@HD` says nothing about the order
+of the output. Picard's `CreateSequenceDictionary` writes a bare `@HD VN:1.6`, so a reference with a
+Picard `.dict` beside it lost `SO:unsorted GO:query`, although the output is always grouped by
+query. Tools that read `GO` then treat the output as ungrouped: fgbio, for one, sorts such input
+again or refuses it, depending on the tool.
+
+The rule came with the port of [lh3/bwa#348](https://github.com/lh3/bwa/pull/348), whose manual page
+says that an `@HD` in the file should include `SO:unsorted GO:query`. That holds for a `.hdr`
+prepared for the aligner, but not for a `.dict` that another tool wrote.
+
+The sidecar loader (`bwa_load_hdr_from_index`) now drops `@HD` from a `.dict` and keeps its other
+records, so `M5`, `UR` and the other `@SQ` tags are written as before. The `@HD` of a `.hdr` or of
+`-H` is still used. Under `--meth`, a sidecar's `@HD` was already ignored. Only the `@HD` line of a
+run with a `.dict` and no `.hdr` changes: alignment records are not touched, and `--compat` ignores
+the sidecar.
+
+`index --meth -p` elsewhere copies the reference's `.dict` to `<prefix>.hdr`, where its `@HD` would
+still be used by `mem` without `--meth`. It now leaves the `@HD` lines out of that copy. An index
+relocated by an earlier release keeps the line: delete it from `<prefix>.hdr`, or index again.
+
+Pinned by the `.dict` `@HD` subcases of the `mem_io header: the index sidecar is <prefix>.hdr or else
+<baseprefix>.dict` case in `test/unit/test_mem_io_header.cpp`, the `dict @HD` case of
+`test/regression/sam_bam_header_parity.sh`, and the relocated `.dict` of
+`test/regression/meth_index_output.sh`.
+
 ## `-p` split a pair at a batch boundary after an unpaired read (PR #971)
 
 With `-p` (smart pairing), bwa, bwa-mem2 and bwa-mem3 cut a batch at the first even record count
@@ -1624,6 +1653,7 @@ shipped, because parity with that release is its contract (see
 | Seed extension accepted gap costs the vector kernels cannot hold | [#989](https://github.com/fg-labs/bwa-mem3/pull/989) | — | fork-only, also under `--compat` (only where a gap's `o + e` exceeds 255, or `min(h0, 1) + 32640` for the 16-bit tier: those pairs now take the next tier, the scalar kernel last; at `o + e <= 255`, the defaults included, every pair with a seed score `h0 >= o + e - 32640` keeps its routing and output, which covers all output without `--meth`; a `--meth` seed score below that now takes the scalar kernel) |
 | `-R` with an empty `ID:` refused | [#1003](https://github.com/fg-labs/bwa-mem3/pull/1003) | — | fork-only, also under `--compat` (bwa 0.7.19 and bwa-mem2 v2.2.1 accept it, exit 0 and write no `RG:Z`; every other `-R` line accepted before is unchanged) |
 | `--chimera-qc` capped a record's `MAPQ` but not its mate's `MQ:i` or its `SA:Z` entry | [#993](https://github.com/fg-labs/bwa-mem3/pull/993) | — | fork-only (`--meth --chimera-qc` only; `MQ:i` and the `SA:Z` entry `MAPQ` now repeat the capped `MAPQ` of the record they name; without `--chimera-qc` byte-identical by construction) |
+| The `@HD` of a `.dict` sidecar replaced `SO:unsorted GO:query` | [#1043](https://github.com/fg-labs/bwa-mem3/pull/1043) | — | fork-only, not under `--compat` (which ignores the sidecar); only the `@HD` line changes, and only with a `.dict` that has an `@HD`, no `.hdr` and no `-H` `@HD`, or on an index that `index --meth -p` relocated from such a reference; `mem --meth` and every other run byte-identical |
 | Last `.alt` name with no final newline | [#1009](https://github.com/fg-labs/bwa-mem3/pull/1009) | — | fork-only, also under `--compat` (a `.alt` of bare names with no final newline only: its last name is now flagged ALT; a whole SAM `.alt` is read as before, one cut off inside a later QNAME flags nothing for that line and warns, and one cut off inside its first QNAME is read as bare names) |
 | Whitespace inside FASTA sequence lines dropped at index time | [#1005](https://github.com/fg-labs/bwa-mem3/pull/1005) | — | fork-only (index construction; a FASTA with a space, tab or `\r` inside its sequence (a blank CRLF line leaves one) now gives an index that loads, with lengths that count bases only, where upstream's index failed every `mem`; FASTA without such bytes indexes byte-identically, except that a NUL byte that starts a sequence is now a hole of its own) |
 

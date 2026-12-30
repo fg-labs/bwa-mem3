@@ -37,7 +37,7 @@
 extern "C" {
 #endif
 
-/* The default @HD record bwa-mem3 emits when neither -H nor the index sidecar
+/* The default @HD record bwa-mem3 emits when neither -H nor a <prefix>.hdr
  * supplies one. Byte-identical to upstream bwa (bwa.c:426, added in 0.7.18
  * 6b18630). ONE definition on purpose: the SAM-text, BAM and --meth writers
  * each used to hardcode their own, and the BAM ones had drifted to
@@ -68,7 +68,7 @@ typedef struct compat_target_t {
      * this has to say so deliberately. */
     const char *unavailable_reason;
 
-    /* Emit a default @HD when neither -H nor the index sidecar supplies one. */
+    /* Emit a default @HD when neither -H nor a <prefix>.hdr supplies one. */
     int emit_hd;
 
     /* Exact @HD text (no trailing newline). Always non-NULL when emit_hd is

@@ -24,7 +24,9 @@
 #   sidecar order    a .hdr sidecar listing the contigs in reverse
 #   -H @PG           a supplied @PG, including a tag following its CL field
 #   -H order         a -H @SQ block listing them in reverse
-#   sidecar @HD      a sidecar whose @HD follows an @CO; @HD is the first line
+#   sidecar @HD      a .hdr whose @HD follows an @CO; @HD is the first line
+#   dict @HD         a .dict with a bare @HD, as Picard writes; its @SQ tags are
+#                    used but its @HD is not, so the default @HD (GO:query) stays
 #   sidecar comment  a sidecar with a line that does not start with @: the line
 #                    is dropped without a warning, so samtools reads the SAM
 #                    text; it used to be copied into the header, and --bam refused
@@ -79,7 +81,7 @@ esac
 
 mkdir -p "$HDR_PARITY_WORK_DIR"
 cd "$HDR_PARITY_WORK_DIR"
-rm -f ref.fa ref.fa.* r1.fq r2.fq ./*.sam ./*.bam ./*.txt ./*.err ./*.log
+rm -f ref.fa ref.fa.* ref.dict r1.fq r2.fq ./*.sam ./*.bam ./*.txt ./*.err ./*.log
 
 # Three contigs of random sequence; 120 pairs, 40 from each contig, then 6
 # cross-contig pairs (x0..x5) whose read 1 is on chrA and read 2 on chrC.
@@ -248,6 +250,17 @@ if run_both sidecar_hd; then
     expect "sidecar @HD: the first line" $'@HD\tVN:1.6\tSO:unsorted' "$(head -1 sidecar_hd.sam)"
 fi
 rm -f ref.fa.hdr
+
+m5_sq=${rev_sq//$'\n'/$'\tM5:0\n'}$'\tM5:0'
+printf '@HD\tVN:1.6\n%s\n' "$m5_sq" > ref.dict
+if run_both dict_hd; then
+    same dict_hd
+    contigs_right dict_hd
+    expect "dict @HD: exactly one @HD" 1 "$(grep -c $'^@HD\t' dict_hd.sam || true)"
+    expect "dict @HD: the default is the first line" $'@HD\tVN:1.5\tSO:unsorted\tGO:query' "$(head -1 dict_hd.sam)"
+    expect "dict @HD: the .dict's @SQ is used" "$m5_sq" "$(grep '^@SQ' dict_hd.sam)"
+fi
+rm -f ref.dict
 
 printf '# made by a tool\n%s\n' "$rev_sq" > ref.fa.hdr
 if run_both sidecar_comment; then

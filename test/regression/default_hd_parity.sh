@@ -63,8 +63,8 @@ rm -f phix.fa phix.fa.* phix.dict phix.meth.* r1.fq r2.fq ./*.sam ./*.bam ./*.hd
 cp "$HD_PARITY_PHIX_FA" phix.fa
 ref=phix.fa
 
-# The reference must have NO sidecar: a <prefix>.hdr / <baseprefix>.dict @HD
-# takes precedence over the default and would make every assertion vacuous.
+# The reference must have NO sidecar: a <prefix>.hdr @HD takes precedence over
+# the default and would make every assertion vacuous.
 rm -f "$ref.hdr" phix.dict
 "$BWA_MEM3" index "$ref" > index.log 2>&1
 

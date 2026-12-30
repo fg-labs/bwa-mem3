@@ -240,7 +240,7 @@ cmp "$minimal.pac" 'output dir/compressed.pac' || fail 'gzip packing differs'
 chmod u+w 'source dir' 'source dir/'*
 # Source .hdr wins over basename .dict, and only original contigs get metadata.
 printf 'chr1\n' > "$src.alt"
-printf '@SQ\tSN:chr1\tLN:6000\tAS:header-wins\n' > "$src.hdr"
+printf '@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:6000\tAS:header-wins\n' > "$src.hdr"
 printf '@SQ\tSN:chr1\tLN:6000\tAS:dictionary\n' > 'source dir/ref.dict'
 index --meth --meth-only -p 'output dir/meta.fa' "$src"
 cmp "$src.alt" 'output dir/meta.fa.alt' || fail 'ALT not relocated'
@@ -267,6 +267,21 @@ grep -q 'AH:' alt-only.sam || fail 'relocated ALT annotation absent from SAM'
 rm "$src.hdr"
 index --meth --meth-only -p 'output dir/dict' 'source dir/ref.fa.gz'
 cmp 'source dir/ref.dict' 'output dir/dict.hdr' || fail 'gzip dictionary lookup changed'
+# A relocated .dict loses its @HD lines, here one after a byte-order mark, one
+# after a carriage return and one at the end, so ordinary mem keeps its default; the rest is copied as it is.
+cp 'source dir/ref.dict' saved.dict
+{
+    printf '\xEF\xBB\xBF@HD\tVN:1.6\n'
+    cat saved.dict
+    printf '\r@HD\tVN:1.6\r\n'
+    printf '@HD\tVN:1.6'
+} > 'source dir/ref.dict'
+index --meth -p 'output dir/dict-hd' "$src"
+cmp saved.dict 'output dir/dict-hd.hdr' || fail 'relocated dictionary kept its @HD or lost a record'
+"$BWA_MEM3" mem -t 1 'output dir/dict-hd' plain.1.fq > dict-hd.sam 2> align.log
+[[ $(head -n 1 dict-hd.sam) == $'@HD\tVN:1.5\tSO:unsorted\tGO:query' ]] || fail 'relocated dictionary @HD replaced the default'
+grep -q 'AS:dictionary' dict-hd.sam || fail 'relocated dictionary @SQ not used'
+mv saved.dict 'source dir/ref.dict'
 # In-place dictionary fallback must not be promoted into a stale .hdr.
 cp "$src" inplace.fa
 cp 'source dir/ref.dict' inplace.dict

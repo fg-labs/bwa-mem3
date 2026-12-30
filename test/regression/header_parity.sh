@@ -246,6 +246,12 @@ assert_compat_ignores_sidecar() { # <tag>
         exit 1
     fi
 }
+# As a .hdr, whose @HD mem would use without --compat; a .dict's is never used.
+cp ref.dict ref.fasta.hdr
+grep -q '^@HD' ref.fasta.hdr || {
+    echo "FAIL: fixture sidecar has no @HD — the @HD checks are vacuous" >&2
+    exit 1
+}
 sq_of sc_sam_cmp --compat=bwa-mem2
 assert_compat_ignores_sidecar sc_sam_cmp
 # The sidecar's own @HD must not sneak through under bwa-mem2 either.
@@ -275,6 +281,7 @@ assert_compat_bwa_mem_hd sc_sam_bm
 sq_of sc_bam_bm --bam --compat=bwa-mem
 assert_compat_ignores_sidecar sc_bam_bm
 assert_compat_bwa_mem_hd sc_bam_bm
+rm -f ref.fasta.hdr
 echo "PASS: --compat=bwa-mem ignores the sidecar but keeps bwa's default @HD"
 
 # --- 3. Sidecar WITH AH (`samtools dict --alt`, the supported remedy). ----
