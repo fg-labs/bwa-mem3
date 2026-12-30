@@ -89,7 +89,7 @@ jobs:
           mdbook-linkcheck2 --version
 
       - name: Build bwa-mem3
-        run: make
+        run: make -j"$(nproc)"
 
       - name: Regenerate CLI snippets
         run: make docs-cli

@@ -3470,10 +3470,10 @@ jobs:
         # DEBUG_MACRO_EXTRA_CXXFLAGS; test/regression/debug_macro_flag_lint.sh
         # keeps it and the macros in src/ in step.
         #
-        # First in this job, so the tree is fresh and needs no `make clean`. The
-        # chr22 bwa-mem3 index is built here with this binary: the debug macros
-        # are aligner-side checks and do not touch the index format, and the
-        # ASAN step below reuses the same index.
+        # First in this job, so the tree is fresh. The chr22 bwa-mem3 index is
+        # built here with this binary: the debug macros are aligner-side checks
+        # and do not touch the index format, and the ASAN step below reuses the
+        # same index.
         run: |
           make -j"$(nproc)" arch=avx2 \
             CXX=clang++-19 \
@@ -3559,9 +3559,11 @@ jobs:
         # floor. The reference is never opened -- the precheck fires first --
         # so /dev/null is a real fixture here, not a shortcut.
         #
-        # The `make clean` discards the debug-macro build above. The flags are
-        # repeated on the second `make` so it sees the same configuration and
-        # treats the build as up to date instead of rebuilding.
+        # This `make clean` is not needed for the changed flags, which recompile
+        # every object of ours anyway. It is here because nothing else in CI
+        # checks that a build works after one. The flags are repeated on the
+        # second `make` so it sees the same configuration and treats the build as
+        # up to date instead of rebuilding.
         #
         # The same target also runs stream_output_order.sh, which uses the
         # BWAMEM3_TESTING_WRITE_DELAY_MS hook to hold every write step back and
@@ -3590,12 +3592,14 @@ jobs:
         # Builds with ASAN=1 (forces USE_MIMALLOC=0; mimalloc and asan
         # can't coexist) so the heap-buffer-overflow in mem_collect_smem
         # surfaces as a non-zero exit independent of allocator behavior.
+        # ASAN=1 changes the .build-flags stamp, so every object of ours is
+        # recompiled without a `make clean`. The vendored libraries are kept:
+        # their builds do not take the asan flags.
         # Uses the chr22 bwa-mem3 index built by the debug-macro step. Runs once,
         # on this avx2 build, because PR #100 confirmed the bug is
         # input-regime-specific, not codegen-/SIMD-specific (reproduces on AVX2,
         # AVX-512BW, SMEM_LOCKSTEP_N=1).
         run: |
-          make clean
           make -j"$(nproc)" arch=avx2 \
             CXX=clang++-19 ASAN=1
           BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
@@ -3737,13 +3741,15 @@ jobs:
         # with other threads running, and the exit claim and stream locks
         # there are what asan should see. The rest of the integration suite
         # is not run here.
-        # Runs after the smoke step, from a clean tree, and also when that step
-        # failed, so one failure does not hide the other.
+        # Runs after the smoke step, reusing its asan objects, and also when an
+        # earlier step failed, so one failure does not hide the other. Whatever
+        # that step left, the .build-flags stamp recompiles objects built with
+        # other flags, and ASAN=1 changes the test objects' own stamp
+        # (test/.test-build-flags) too.
         if: ${{ !cancelled() }}
         env:
           BWA_REQUIRE_COMPACTION_TIER: avx2
         run: |
-          make clean
           make -j"$(nproc)" ASAN=1 arch=avx2 CXX=clang++-19 test-binaries
           ASAN_OPTIONS=exitcode=86 \
             bash test/run_unit_shards.sh ./test/bwa_mem3_tests_unit \
@@ -3842,7 +3848,7 @@ jobs:
         # surface libbwa.a was compiled with. COVERAGE=1 still flows in via
         # MAKEFLAGS. Keep USE_MIMALLOC identical to the main build too: changing
         # it rewrites the build stamp and coverage notes before counters merge.
-        run: make test-binaries arch=avx2 CXX=g++ USE_MIMALLOC=0 COVERAGE=1
+        run: make -j"$(nproc)" test-binaries arch=avx2 CXX=g++ USE_MIMALLOC=0 COVERAGE=1
 
       - name: Run standalone reader tests with coverage
         # These compile the production reader C sources directly, outside libbwa.a.
@@ -4528,11 +4534,9 @@ jobs:
           set -euo pipefail
           make -j"$(nproc)" arch=avx2 CXX=clang++-19 USE_MIMALLOC=1 \
             EXTRA_CXXFLAGS="$DEBUG_MACRO_EXTRA_CXXFLAGS"
-          make clean
           make -j"$(nproc)" arch=avx2 CXX=clang++-19 USE_MIMALLOC=1 TESTING_BUILD=1
-          make clean
           make -j"$(nproc)" arch=avx2 CXX=clang++-19 ASAN=1
-          make ASAN=1 arch=avx2 CXX=clang++-19 cli_arg_safety_test srtgg_grow_multi_test
+          make -j"$(nproc)" ASAN=1 arch=avx2 CXX=clang++-19 cli_arg_safety_test srtgg_grow_multi_test
           make -j"$(nproc)" ASAN=1 arch=avx2 CXX=clang++-19 test-binaries
           CXXFLAGS="-std=c++11 -O1 -g -fopenmp -mavx2 -fsanitize=address -fno-omit-frame-pointer" \
           LDFLAGS="-fsanitize=address" \

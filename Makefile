@@ -94,9 +94,8 @@ APPLECLANG_MIN ?= 15
 # `rm` artifacts) and so must not require a floor-passing toolchain. Without
 # this, `make clean` on GNU make's default CXX (`g++`, i.e. gcc-13 on Ubuntu
 # 24.04) trips the parse-time $(error) below and aborts — breaking both
-# contributor cleanups and any CI step that runs `make clean` before a build
-# with a pinned CXX (e.g. the kswv ASan steps in proto-neon-kswv.yml, which
-# `make clean` bare, then `make ... CXX="ccache clang++-19"`). Enforce only when
+# contributor cleanups and any CI step that runs a bare `make clean` before a
+# build with a pinned CXX (`make ... CXX="ccache clang++-19"`). Enforce only when
 # a real build is requested: a bare `make` (empty MAKECMDGOALS → the default
 # build goal) or any goal list containing a non-clean target still enforces it;
 # a goal list of clean targets only is exempt.
@@ -1530,7 +1529,10 @@ bandedswa_high_h0_zdrop_test: $(BWA_LIB) $(HTS_LIB) src/bandedSWA.native.o test/
 # recipe references ../ext/htslib/libhts.a directly. Without this prereq,
 # callers that skip the bwa-mem3 binary build (which builds it as a
 # side-effect of $(EXE) deps) link-fail.
-test-binaries: $(BWA_LIB) $(HTS_LIB) $(ROWALT_KERNEL_OBJ)
+# $(LIBSAIS_OBJS): the sub-make asks for these two objects as well (libsais-objs in
+# test/Makefile), so without them here a clean `make -j test` could compile each one
+# in both makes at once.
+test-binaries: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(ROWALT_KERNEL_OBJ)
 	$(MAKE) -C test framework unit integration tools \
 	    CXX="$(CXX)" \
 	    COVERAGE=$(COVERAGE) \
@@ -2343,7 +2345,9 @@ docs:
 docs-serve:
 	cd docs && mdbook serve --open
 
-docs-cli: $(EXE)
+# The default goal, not $(EXE): without arch= on x86, $(EXE) here would recompile
+# everything at the plain ARCH_FLAGS and replace the multi-tier bwa-mem3.
+docs-cli: $(DEFAULT_BUILD_GOAL)
 	@mkdir -p docs/_generated/cli
 	@for sub in $(DOCS_CLI_SUBCMDS); do \
 		echo "  CAPTURE  docs/_generated/cli/$$sub.txt"; \
