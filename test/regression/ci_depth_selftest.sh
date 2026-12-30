@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # test/regression/ci_depth_selftest.sh
 #
-# Regression: .github/scripts/ci-depth.sh still picks the right depth.
+# Regression: .github/scripts/ci-depth.sh still picks the right depth, and the
+# workflows still skip exactly the jobs they mean to.
 #
 # A wrong `light` is silent: the PR goes green with the MSan padded-lane gate
 # skipped and the rescue sweeps reduced, and nothing says the deep checks never
@@ -12,16 +13,32 @@
 # so a fixture that came out wrong (no merge commit, nothing changed) would
 # pass every `full` case. Each case therefore also pins the line the script
 # prints for the branch it means to exercise: the matched path for a kernel
-# change, the reason for the rest. Needs only git; builds and indexes nothing.
+# change, the reason for the rest.
+#
+# Which jobs run at all is decided by their `if:` conditions, which cannot call
+# the script: a job would have to wait for ci-depth first, in the merge queue
+# too. A wrong condition is as silent as a wrong depth, so the last part of this
+# test evaluates every ci.yml job's condition for each kind of run, and checks
+# that the jobs skipped are the ones expected and that every required check
+# still reports. It also checks that release-pr-rows lists the build matrices'
+# rows, that pgo-check runs on a release merge group, and that only pull_request
+# runs can be cancelled.
+#
+# Needs only git and python3 (standard library); builds and indexes nothing.
 #
 # Input:
-#   $1  optional path to the ci-depth.sh to check; defaults to this
-#       repository's copy.
+#   $1  optional path to the ci-depth.sh the depth cases check; defaults to
+#       this repository's copy. The workflow checks always read this
+#       repository's workflows.
 
 set -euo pipefail
 
 command -v git > /dev/null 2>&1 || {
     echo "SKIP: git not on PATH (the self-test builds scratch repositories with it)"
+    exit 0
+}
+command -v python3 > /dev/null 2>&1 || {
+    echo "SKIP: python3 not on PATH (the self-test evaluates the workflow conditions with it)"
     exit 0
 }
 
@@ -147,8 +164,225 @@ g -C "$work/control" checkout -q pr
 run_depth "$work/control" pull_request
 check "single-parent HEAD" "$work/control" full "CI depth: full (HEAD has 1 parents"
 
+# The workflow checks. There is no YAML module to rely on, so ci.yml is read by
+# its fixed indentation, and a job written in a form this does not know is
+# reported as a failure rather than guessed at.
+python3 - "$root" << 'EOF' || failures=$((failures + 1))
+import re
+import sys
+from pathlib import Path
+
+
+def read(flow):
+    """A workflow's text without its blank and comment-only lines."""
+    lines = (Path(sys.argv[1]) / f".github/workflows/{flow}.yml").read_text(encoding="utf-8").splitlines()
+    return "".join(f"{line}\n" for line in lines if not re.match(r"\s*(#|$)", line))
+
+
+flows = {flow: read(flow) for flow in ("ci", "docs", "proto-neon-kswv")}
+bad = []
+
+# main's required checks, as in the repository ruleset.
+REQUIRED = {
+    "Linux x86_64 AVX2 (mimalloc)",
+    "Linux ARM64 (mimalloc)",
+    "Linux x86_64 AVX2 (no-mimalloc)",
+    "Linux x86_64 single-binary (mimalloc)",
+    "Linux x86_64 AVX2 (gcc compat)",
+    "NDEBUG gate lint (src/)",
+    "Opt-in debug macro list (ci.yml <-> src/)",
+    "Shell lint (shellcheck + shfmt)",
+    "Regression scripts are run by CI",
+    "Regression README contract (README <-> test/regression/)",
+    "Coverage (Linux AVX2, gcov → Codecov)",
+    "Profiling build (STAGE_PROF=1)",
+    "Linux x86_64 AVX2 (mimalloc) — regressions",
+    "Rebuild variants (debug macros, SIMD floor, ASAN, TSan)",
+    "MSan padded-lane gate (banded-SW)",
+}
+
+
+def evaluate(expr, ctx):
+    """Evaluate a GitHub expression; raise on any name not modelled here."""
+    names = {
+        "startsWith": lambda s, prefix: s.lower().startswith(prefix.lower()),
+        "format": lambda f, *a: f.format(*a),
+        "cancelled": lambda: False,
+        "always": lambda: True,
+        "true": True,
+    }
+
+    def context(m):
+        names[m.group().replace(".", "_").replace("-", "_")] = ctx[m.group()]
+        return m.group().replace(".", "_").replace("-", "_")
+
+    parts = re.split(r"('[^']*')", re.sub(r"^\s*\$\{\{(.*)\}\}\s*$", r"\1", expr, flags=re.S))
+    for i in range(0, len(parts), 2):  # outside string literals
+        p = re.sub(r"\b\w+(\.[\w-]+)+", context, parts[i])
+        parts[i] = re.sub(r"!(?!=)", " not ", p.replace("&&", " and ").replace("||", " or "))
+    code = compile(" ".join("".join(parts).split()), "if", "eval")
+    unknown = set(code.co_names) - set(names)
+    if unknown:
+        raise ValueError(f"unknown name {unknown}")
+    return eval(code, {"__builtins__": {}}, names)
+
+
+def keys(text, indent):
+    """Split a mapping at this indentation into {key: (value, nested lines)}."""
+    parts = re.split(rf"^ {{{indent}}}(?! )(.*)\n", text, flags=re.M)
+    found = {}
+    for line, nested in zip(parts[1::2], parts[2::2]):
+        m = re.fullmatch(r"([\w-]+):(?: (.*))?", line)
+        if not m or m.group(1) in found:
+            raise ValueError(f"cannot read the line '{line}'")
+        found[m.group(1)] = (m.group(2) or "", nested)
+    return found
+
+
+anchors = {}
+
+
+def condition(job):
+    """The `if:` of a job or step, with an alias resolved."""
+    if "if" not in job:
+        return "true"
+    value, nested = job["if"]
+    anchor, value = re.fullmatch(r"(?:&(\w+) )?(.*)", value).groups()
+    if (value == ">-") != bool(nested) or re.match(r"[|>\"']", value.replace(">-", "")) or " #" in value:
+        raise ValueError("cannot read this form of `if:`; use one line or `>-`")
+    expr = nested or (anchors[value[1:]] if value.startswith("*") else value)
+    if anchor:
+        anchors[anchor] = expr
+    return expr
+
+
+def read_job(text):
+    """A job's (name, condition, matrix row names)."""
+    job = keys(text, 4)
+    cond, name, rows = condition(job), job["name"][0], []
+    if "needs" in job and "!cancelled()" not in cond and "always()" not in cond:
+        raise ValueError("`needs:` without `!cancelled()` or `always()`: it is skipped when that job is")
+    if "concurrency" in job:
+        raise ValueError("job-level concurrency is not checked here")
+    if name == "${{ matrix.name }}":
+        matrix = job["strategy"][1]
+        rows = [a or b for a, b in re.findall(r'^            name: "(.*)"$|^          - "(.*)"$', matrix, re.M)]
+        if not rows or len(rows) != len(re.findall(r"^          - ", matrix, re.M)):
+            raise ValueError('cannot read every matrix row\'s name; write it as `name: "..."`, not first')
+    evaluate(cond, pr())
+    return name, cond, rows
+
+
+# Each kind of run: its context, and the jobs it is meant to skip.
+REPO = "o/r"
+
+
+def run(event, **more):
+    ctx = {
+        "github.event_name": event,
+        "github.repository": REPO,
+        "github.run_id": 99,
+        "github.base_ref": "",
+        "github.head_ref": "",
+        "github.event.pull_request.head.repo.full_name": "",
+        "github.event.pull_request.number": "",
+        "needs.ci-depth.outputs.depth": "full",
+    }
+    return {**ctx, **more}
+
+
+def pr(base="main", head="feat/x", repo=REPO, depth="full"):
+    more = {
+        "github.base_ref": base,
+        "github.head_ref": head,
+        "github.event.pull_request.head.repo.full_name": repo,
+        "github.event.pull_request.number": 7,
+        "needs.ci-depth.outputs.depth": depth,
+    }
+    return run("pull_request", **more)
+
+
+jobs, bodies = {}, {}
+parts = re.split(r"^  (?! )(.*)\n", flows["ci"].split("\njobs:\n", 1)[1], flags=re.M)
+for line, body in zip(parts[1::2], parts[2::2]):
+    try:
+        job = line.removesuffix(":")
+        if not re.fullmatch(r"[\w-]+", job):
+            raise ValueError("cannot read this job key")
+        jobs[job] = read_job(body)
+        bodies[job] = body
+    except Exception as e:
+        bad.append(f"ci.yml: job '{line}': {type(e).__name__}: {e}")
+
+RELEASE = "release-please--branches--main--components--x"
+NORMAL = {"warm-caches", "release-pr-rows"}
+MSAN = {"msan-padded-lane-gate"}
+kinds = {
+    "push": (run("push"), set(jobs) - {"warm-caches", "coverage"}),
+    "merge queue": (run("merge_group"), NORMAL),
+    "pull request, full": (pr(), NORMAL),
+    "pull request, light": (pr(depth="light"), NORMAL | MSAN),
+    "pull request to devel-aln": (pr(base="devel-aln"), NORMAL),
+    "fork pull request": (pr(repo="fork/r"), NORMAL),
+    # ci-depth is skipped too, so its output is empty.
+    "release pull request": (pr(head=RELEASE, depth=""), set(jobs) - {"release-pr-rows"}),
+    "fork branch named like the release one": (pr(head=RELEASE, repo="fork/r"), NORMAL),
+}
+for kind, (ctx, want) in kinds.items() if not bad else ():
+    skipped, reported = set(), []
+    for job, (name, cond, rows) in jobs.items():
+        runs = evaluate(cond, ctx)
+        if not runs:
+            skipped.add(job)
+        # A matrix job skipped whole reports its unexpanded name, not its rows.
+        reported += (rows if runs else []) if "matrix." in name else [name]
+    for job in sorted(skipped ^ want):
+        bad.append(f"{kind}: job {job} {'is skipped' if job in skipped else 'runs'}; if that is meant, update `kinds`")
+    for check in sorted(REQUIRED) if kind != "push" else ():
+        if reported.count(check) != 1:
+            bad.append(f"{kind}: required check '{check}' reports {reported.count(check)} times, not once")
+
+if not bad:
+    matrix_rows = sorted(r for job, (_, _, rows) in jobs.items() if job != "release-pr-rows" for r in rows)
+    if sorted(jobs["release-pr-rows"][2]) != matrix_rows:
+        bad.append(f"release-pr-rows does not list the build matrices' rows, {matrix_rows}")
+
+# pgo-check runs nowhere else before a release is tagged: on the release merge
+# group, on the row of each architecture that has a committed profile.
+try:
+    steps = re.split(r"^      - ", keys(bodies["build-and-test"], 4)["steps"][1], flags=re.M)
+    (relcand,) = (s for s in steps if "\n        id: relcand\n" in s)
+    (pgo,) = (s for s in steps if "make pgo-check" in s)
+    if 'echo "release=true" >> "$GITHUB_OUTPUT"' not in relcand:
+        bad.append("ci.yml: the relcand step does not write release=true")
+    relcand, pgo = (condition(keys("        " + s, 8)) for s in (relcand, pgo))
+    for canonical, os in ((True, "ubuntu-24.04"), ("", "ubuntu-24.04-arm")):
+        ctx = run("merge_group", **{"matrix.canonical": canonical, "matrix.os": os})
+        for release in ("true", "false"):
+            ctx["steps.relcand.outputs.release"] = release
+            if not evaluate(relcand, ctx) or evaluate(pgo, ctx) != (release == "true"):
+                bad.append(f"ci.yml: pgo-check is wrong on {os} for a merge group with release={release}")
+except Exception as e:
+    bad.append(f"ci.yml: cannot check the pgo-check step: {type(e).__name__}: {e}")
+
+# Only pull_request runs share a concurrency group or are cancelled.
+for flow, text in flows.items():
+    m = re.search(r"^concurrency:\n  group: (.*)\n  cancel-in-progress: (.*)\n", text, re.M)
+    for ctx in (pr(), run("push"), run("merge_group"), run("workflow_dispatch")) if m else ():
+        is_pr = ctx["github.event_name"] == "pull_request"
+        got = [evaluate(e, ctx) for e in m.groups()]
+        if got != [f"{flow}-pr-7" if is_pr else f"{flow}-run-99", is_pr]:
+            bad.append(f"{flow}.yml: on {ctx['github.event_name']}, concurrency group and cancel are {got}")
+    if not m:
+        bad.append(f"{flow}.yml: cannot read a workflow concurrency group")
+
+for line in bad:
+    print(f"FAIL: {line}", file=sys.stderr)
+sys.exit(bool(bad))
+EOF
+
 if [[ $failures -gt 0 ]]; then
-    echo "FAIL: ci_depth_selftest ($failures case(s) gave the wrong depth, or the right one for the wrong reason)" >&2
+    echo "FAIL: ci_depth_selftest ($failures case(s) failed, listed above; the workflow checks count as one)" >&2
     exit 1
 fi
-echo "PASS: ci_depth_selftest (7 cases: submodule bump, with and without ignore = all; both allocator files; a light control; merge_group; a single-parent HEAD)"
+echo "PASS: ci_depth_selftest (7 depth cases: submodule bump, with and without ignore = all; both allocator files; a light control; merge_group; a single-parent HEAD. Workflows: job conditions, release-pr-rows, pgo-check, concurrency groups)"

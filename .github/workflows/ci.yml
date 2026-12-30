@@ -6,7 +6,7 @@ on:
   # would test the same commit twice. On push only two jobs run: coverage (it
   # gives Codecov the main baseline PR diffs compare against) and warm-caches
   # (it saves the compiler caches PR and merge-queue runs restore); every other
-  # job carries `if: github.event_name != 'push'`.
+  # job is skipped by its `if:`.
   #
   # Two depths, decided once by .github/scripts/ci-depth.sh and read by the
   # steps as CI_DEPTH. The merge_group run is always full: what lands is
@@ -18,9 +18,22 @@ on:
   # checks exist for. Light trims only the kernels' deep safety nets: the
   # rescue kernel sweeps run at their reduced job counts on every row, the
   # canonical row skips the AVX-512BW kswv unit tree, and the MSan padded-lane
-  # gate (not a required check) does not run. Every other job and step runs at
-  # both depths, so the required checks report as before; the script falls
-  # back to full whenever it cannot tell.
+  # gate does not run (it reports as skipped, which counts as passing). Every
+  # other job and step runs at both depths; the script falls back to full
+  # whenever it cannot tell.
+  #
+  # Release PRs. release-please rewrites its PR (version.txt, the changelog and
+  # the manifest) after every merge to main, and the commit it ships is tested
+  # in full by the merge queue, so a pull_request run on its branch skips every
+  # job. A fork's branch of that name is not skipped.
+  #
+  # Skip with a job-level `if:`, never with a trigger filter: a required check
+  # whose job is skipped counts as passing, while one whose workflow never
+  # started stays pending and blocks the merge. A matrix job skipped whole is
+  # the exception, because its rows never get their names: `release-pr-rows`
+  # reports those. A new job must alias `on_checks` (or say why not);
+  # test/regression/ci_depth_selftest.sh evaluates every job's condition for
+  # each kind of run and fails when a required check would be missing.
   push:
     branches: [main]
   pull_request:
@@ -73,7 +86,12 @@ jobs:
   # matrix row, and so it reports in seconds instead of after a full build.
   ndebug-gate-lint:
     name: NDEBUG gate lint (src/)
-    if: github.event_name != 'push'
+    # Anchored: the jobs that run on pull requests and in the merge queue alias
+    # this condition (see "Release PRs" at the top of the file).
+    if: &on_checks >-
+      github.event_name != 'push'
+      && !(startsWith(github.head_ref, 'release-please--')
+           && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     # Source-only lint that reports in seconds; a generous ceiling so only a
     # genuinely hung runner trips it, never a slow-but-normal one.
@@ -99,7 +117,7 @@ jobs:
   # in a build whose frame leaves it off the boundary (-O0, say).
   simd-aligned-load-lint:
     name: Aligned SIMD access lint (src/)
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-latest
     # Source-only lint that reports in seconds; a generous ceiling so only a
     # genuinely hung runner trips it, never a slow-but-normal one.
@@ -121,7 +139,7 @@ jobs:
 
   avx2-floor-lint:
     name: AVX2 floor (pre-AVX2 x86 refused)
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-24.04
     # The pre-AVX2 x86 tiers (sse41/sse42/avx) were retired with the scalar
     # mate-rescue path: batched kswv requires AVX2+, and a sub-AVX2 build would
@@ -257,7 +275,7 @@ jobs:
 
   ubuntu-latest-toolchain:
     name: ubuntu-latest toolchain (AVX2 probe + clang-19 install)
-    if: github.event_name != 'push'
+    if: *on_checks
     # Most jobs pin ubuntu-24.04, but ubuntu-latest now resolves to 26.04, whose
     # gcc defaults to -march=x86-64-v3 and for which apt.llvm.org publishes no
     # LLVM 19. Check both on the real image: the AVX2 probe must still refuse a
@@ -312,7 +330,7 @@ jobs:
   # reads as "the opt-in macro list drifted" rather than as an NDEBUG finding.
   debug-macro-flag-lint:
     name: Opt-in debug macro list (ci.yml <-> src/)
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-latest
     # Source-only lint, seconds of work; ceiling catches a hung runner only.
     timeout-minutes: 10
@@ -338,7 +356,7 @@ jobs:
   # wiring is checked statically instead.
   calloc-interpose-flag-lint:
     name: Calloc-interposing tests build with -fno-builtin-malloc
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-latest
     # Source-only lint, seconds of work; ceiling catches a hung runner only.
     timeout-minutes: 10
@@ -363,7 +381,7 @@ jobs:
   # statically instead.
   exit-safe-mutex-lint:
     name: No by-value static mutex in src/
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-latest
     # Source-only lint, seconds of work; ceiling catches a hung runner only.
     timeout-minutes: 10
@@ -386,7 +404,7 @@ jobs:
   # rather than being buried in a matrix row. Runs in seconds.
   shell-lint:
     name: Shell lint (shellcheck + shfmt)
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-latest
     # Downloads two small pinned tools then lints; well under a minute normally.
     timeout-minutes: 10
@@ -453,7 +471,12 @@ jobs:
   # failure reads as "a regression script runs nowhere" on its own line.
   regression-coverage-lint:
     name: Regression scripts are run by CI
-    if: github.event_name != 'push'
+    # on_checks, spelled out: this job runs the test of the jobs' conditions, so
+    # a mistake in the shared one must not skip it.
+    if: >-
+      github.event_name != 'push'
+      && !(startsWith(github.head_ref, 'release-please--')
+           && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     # Source-only lint, seconds of work; ceiling catches a hung runner only.
     timeout-minutes: 10
@@ -469,11 +492,22 @@ jobs:
       - name: Every regression script is run by CI
         run: bash test/regression/regression_coverage_lint.sh
 
+      # Here because this job is a required check: a wrong `light` or a wrong
+      # job condition skips checks silently, and a skipped required check counts
+      # as passing. A few seconds of git in scratch repositories. The self-test
+      # reports SKIP: without git or python3, so require both here instead.
+      - name: CI depth script and job conditions still hold
+        run: |
+          for tool in git python3; do
+            command -v "$tool" > /dev/null || { echo "FAIL: $tool is not on PATH" >&2; exit 1; }
+          done
+          bash test/regression/ci_depth_selftest.sh
+
   # Same shape again. Separate so the failure reads as "the regression README
   # went stale" rather than as a finding about src/.
   readme-contract-lint:
     name: Regression README contract (README <-> test/regression/)
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-latest
     # Source-only lint, seconds of work; ceiling catches a hung runner only.
     timeout-minutes: 10
@@ -496,7 +530,7 @@ jobs:
   # docs went stale" rather than as a build or test finding.
   rescue-docs-lint:
     name: Rescue developer docs (pages, knob list <-> src/)
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-latest
     # Source-only lint, seconds of work; ceiling catches a hung runner only.
     timeout-minutes: 10
@@ -525,7 +559,7 @@ jobs:
   # boundary: whoever can change release.yml can change the lint too.
   release-split-lint:
     name: Release workflow keeps the build job read-only
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-latest
     # Source-only lint, seconds of work; ceiling catches a hung runner only.
     timeout-minutes: 10
@@ -550,7 +584,7 @@ jobs:
   # work: a depth-1 checkout and, on a PR, a depth-1 fetch of the base commit.
   ci-depth:
     name: CI depth (full in the merge queue, light on most PRs)
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -560,15 +594,6 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-
-      # Runs first: a script that has stopped matching a kernel path still
-      # prints a depth, and a wrong `light` skips the deep checks silently.
-      # A few seconds of git in scratch repositories. The self-test reports
-      # SKIP: without git, so require git here instead.
-      - name: CI depth script still picks the right depth
-        run: |
-          command -v git > /dev/null || { echo "FAIL: git is not on PATH" >&2; exit 1; }
-          bash test/regression/ci_depth_selftest.sh
 
       - name: Decide the CI depth
         id: depth
@@ -657,7 +682,7 @@ jobs:
             artifact_slug: "linux-x86_64-avx2-gcc-compat"
 
     name: ${{ matrix.name }}
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ${{ matrix.os }}
     # Heaviest job here: on top of the mimalloc build plus reference
     # download/index, the canonical row runs the unit-test harness, the
@@ -2402,11 +2427,9 @@ jobs:
           ./rescue_band_kernel_eq 20000 2
 
       - name: Is this merge group a release candidate?
-        # The merge queue tests the release PR on top of whatever landed ahead
-        # of it, which can make a profile stale after the release PR's own run
-        # passed. A merge group's ref does not name the PR's branch, so a
-        # release candidate is recognised by what release-please changes:
-        # version.txt differs from the group's base.
+        # A merge group's ref does not name the PR's branch, so a release
+        # candidate is recognised by what release-please changes: version.txt
+        # differs from the group's base.
         id: relcand
         if: >-
           github.event_name == 'merge_group'
@@ -2425,21 +2448,45 @@ jobs:
       - name: Committed PGO profile is not stale (release PR)
         # The release workflow's tarball job runs the same check, but only after
         # release-please has tagged, and a stale profile in the tagged source can
-        # only be fixed by a new release. On the release PR, and again on its
-        # merge group (the commit that will be tagged), the check runs before
-        # the tag exists, on both committed profiles: the canonical row checks
-        # pgo/x86_64.profdata, the Linux arm64 row pgo/aarch64.profdata.
+        # only be fixed by a new release. On the release PR's merge group (the
+        # commit that will be tagged) the check runs before the tag exists, on
+        # both committed profiles: the canonical row checks pgo/x86_64.profdata,
+        # the Linux arm64 row pgo/aarch64.profdata. The release PR's own runs
+        # skip every job, so a stale profile shows up here, not on the PR.
         # Last in the job because it rebuilds src/*.o in place (an inner build
         # with the profile warnings on, logged to pgo-check.log).
         if: >-
           (matrix.canonical == true || matrix.os == 'ubuntu-24.04-arm')
-          && ((github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-please--'))
-              || (github.event_name == 'merge_group' && steps.relcand.outputs.release == 'true'))
+          && github.event_name == 'merge_group' && steps.relcand.outputs.release == 'true'
         run: make pgo-check CXX="$CXX" CC="$CC"
 
       - name: ccache statistics
         if: always()
         run: ccache --show-stats || true
+
+  # On a release PR build-and-test is skipped whole, and a skipped matrix job
+  # reports one check under its unexpanded name, not one per row. The rows are
+  # required checks, so without this job the release PR could never enter the
+  # merge queue. It runs only there, and does nothing but report the names,
+  # which ci_depth_selftest.sh keeps equal to the matrix's.
+  release-pr-rows:
+    name: ${{ matrix.name }}
+    if: >-
+      startsWith(github.head_ref, 'release-please--')
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        name:
+          - "Linux x86_64 AVX2 (mimalloc)"
+          - "Linux x86_64 AVX2 (no-mimalloc)"
+          - "Linux ARM64 (mimalloc)"
+          - "Linux x86_64 single-binary (mimalloc)"
+          - "Linux x86_64 AVX2 (gcc compat)"
+    steps:
+      - name: Deferred to the merge queue
+        run: echo "Release PR, nothing built here. The merge queue runs this row in full on the commit that lands."
 
   # The canonical row's regression scripts that need only the built bwa-mem3
   # binary and the fixtures, split out so they run alongside the matrix instead
@@ -2457,7 +2504,7 @@ jobs:
   # compile is served from it.
   canonical-regressions:
     name: Linux x86_64 AVX2 (mimalloc) — regressions
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-24.04
     # One build from a warm compiler cache, the chr22 fixture and index, and a
     # few minutes of regression scripts. Ceiling catches a hung runner only.
@@ -3268,7 +3315,7 @@ jobs:
   # canonical-regressions above does the same for that row's own build.
   rebuild-variants:
     name: Rebuild variants (debug macros, SIMD floor, ASAN, TSan)
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-24.04
     # Three builds plus the chr22 fixture and parity, and the TSan build of
     # fast_reader_selftest (a few seconds to compile, a minute or two to run),
@@ -3630,6 +3677,10 @@ jobs:
 
   coverage:
     name: Coverage (Linux AVX2, gcov → Codecov)
+    # on_checks without the push test: coverage runs on the push to main too.
+    if: >-
+      ${{ !(startsWith(github.head_ref, 'release-please--')
+            && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     # Build + tests under coverage instrumentation, ~a few minutes normally.
     timeout-minutes: 30
@@ -4011,15 +4062,21 @@ jobs:
   # that caught this class -- see test/kernel_padded_lane_uninit_test.cpp.
   #
   # Full-depth runs only (ci-depth, see the top of the file): the merge queue,
-  # and PRs that touch the kernels or this test. A light PR skips the job. A
-  # failure turns the run red, but the job is not a required check, so it does
-  # not by itself stop a merge-queue entry from landing. `!cancelled()` keeps
-  # it running when ci-depth itself fails (its output is then empty, which is
-  # not 'light'), so a broken depth job costs time, never the gate.
+  # and PRs that touch the kernels or this test. A light PR skips the job,
+  # which its required check counts as passing. `!cancelled()` keeps it running
+  # when ci-depth itself fails (its output is then empty, which is not 'light'),
+  # so a broken depth job costs time, never the gate.
   msan-padded-lane-gate:
     name: MSan padded-lane gate (banded-SW)
     needs: ci-depth
-    if: ${{ !cancelled() && github.event_name != 'push' && needs.ci-depth.outputs.depth != 'light' }}
+    # The release-PR test is needed here too: a skipped ci-depth has no output,
+    # which would otherwise read as full.
+    if: >-
+      ${{ !cancelled()
+          && github.event_name != 'push'
+          && !(startsWith(github.head_ref, 'release-please--')
+               && github.event.pull_request.head.repo.full_name == github.repository)
+          && needs.ci-depth.outputs.depth != 'light' }}
     runs-on: ubuntu-24.04
     # One instrumented build of the kernel + a single fast run. Ceiling catches
     # a hung runner only.
@@ -4089,7 +4146,7 @@ jobs:
   # the stage_prof unit test) so the opt-in path cannot silently bit-rot.
   profiling-build:
     name: Profiling build (STAGE_PROF=1)
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ubuntu-24.04
     # Single instrumented build plus a small unit test and one regression.
     timeout-minutes: 20

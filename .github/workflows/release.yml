@@ -33,7 +33,8 @@ jobs:
       # A release PR pushed with the default GITHUB_TOKEN gets its CI runs held at
       # `action_required`, and the merge queue refuses a PR whose required checks
       # have not run, so every release needed someone to approve the held run by
-      # hand. Pushing as a GitHub App runs CI on the release PR like any other.
+      # hand. Pushing as a GitHub App starts CI on the release PR, whose skipped
+      # jobs then report as passing (see "Release PRs" in ci.yml).
       # The app is the org's fg-labs-bot, read from the org secrets
       # FG_LABS_BOT_APP_ID and FG_LABS_BOT_PRIVATE_KEY. Its installation grants
       # more than release-please needs, so the token is scoped down to Contents,
@@ -351,8 +352,8 @@ jobs:
         # GH release still exist. A build failure outside the tagged source can be
         # repaired via workflow_dispatch once fixed, but a stale profile is part
         # of the tagged source and needs a new release; CI runs the same
-        # pgo-check on the release PR and its merge-queue run, before the tag,
-        # to catch it first.
+        # pgo-check on the release PR's merge-queue run, before the tag, to catch
+        # it first.
         # A tag from before the committed profiles (no pgo-check target in its
         # Makefile), rebuilt through workflow_dispatch, gets the plain default
         # build it was released with and none of the PGO checks.

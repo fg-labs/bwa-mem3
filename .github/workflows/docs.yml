@@ -11,6 +11,13 @@ on:
   push:
     branches: [main]
 
+# A new push to a pull request's branch cancels that PR's run still in progress.
+# Only pull_request runs share a group: every other run gets its own (keyed on
+# run_id), so none is ever cancelled or held back.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('docs-pr-{0}', github.event.pull_request.number) || format('docs-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # The single job builds mdbook and drift-checks the generated CLI snippets. Its
 # only git operation is a local `git diff --exit-code docs/_generated/`, which
 # needs no auth; cache and artifact traffic authenticates with

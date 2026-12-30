@@ -122,10 +122,11 @@ release PR** (merging it is what tags and publishes the release — see
       `make pgo-check CXX=clang++-19 CC=clang-19` reports 0 stale
       functions on both (see
       [Refreshing the committed profiles](../performance/pgo.md#refreshing-the-committed-profiles)).
-      CI runs the same check on the release PR and again on its merge-queue
-      run, the commit that gets tagged (both profiles), and the
-      tarball job runs it on x86_64 after the tag exists, where a stale
-      profile would leave the release without its tarball.
+      CI runs the same check only once the release PR is in the merge queue,
+      on the commit that gets tagged (both profiles), so a stale profile
+      missed here drops the PR from the queue. The tarball job runs it on
+      x86_64 after the tag exists, where a stale profile would leave the
+      release without its tarball.
 - [ ] `--huge-pages` maps a production-sized index: on a Linux x86_64 host
       with at least 6 free 1 GB pages (and an arm64 host when one is
       available), `BWA_TEST_HUGETLB_POOL=1 ./test/bwa_mem3_tests_unit
@@ -203,12 +204,16 @@ Releases are not tagged by hand. The [`.github/workflows/release.yml`](https://g
    [Flagging breaking changes](contributing.md#flagging-breaking-changes)),
    not the release PR.
 
-   CI runs on the release PR like any other PR when release-please pushes
-   as the org's `fg-labs-bot` GitHub App (the `FG_LABS_BOT_APP_ID` and
-   `FG_LABS_BOT_PRIVATE_KEY` org secrets). Without them it pushes with the
-   default `GITHUB_TOKEN`, its CI runs are held at `action_required`, and
-   the merge queue rejects the PR until a maintainer approves the held runs
-   with **Approve workflows to run** on the release PR.
+   CI skips its jobs on the release PR, which changes only the version, the
+   manifest and the changelog: the required checks pass without building
+   anything, and the merge queue tests the release commit in full before it
+   lands. The CI run still has to start for the checks to report, which it
+   does when release-please pushes as the org's `fg-labs-bot` GitHub App
+   (the `FG_LABS_BOT_APP_ID` and `FG_LABS_BOT_PRIVATE_KEY` org secrets).
+   Without them it pushes with the default `GITHUB_TOKEN`, its CI runs are
+   held at `action_required`, and the merge queue rejects the PR until a
+   maintainer approves the held runs with **Approve workflows to run** on
+   the release PR.
 
 2. **Review the release PR.** Confirm the proposed version matches the
    change set per the [semver policy](#semver-policy), and that the

@@ -49,13 +49,23 @@ on:
       - 'proto/neon-kswv-**'
     paths:
       - 'src/**'
+      - 'ext/sse2neon'
       - 'test/kswv_nrow_zero_test.cpp'
       - 'test/framework/**'
       - 'test/unit/**'
       - 'test/Makefile'
       - '.github/workflows/proto-neon-kswv.yml'
+      - '.github/scripts/kswv-tier-sweep.sh'
+      - '.github/actions/install-clang-19/**'
       - 'Makefile'
   workflow_dispatch:
+
+# A new push to a pull request's branch cancels that PR's run still in progress.
+# Only pull_request runs share a group: every other run gets its own (keyed on
+# run_id), so none is ever cancelled or held back.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('proto-neon-kswv-pr-{0}', github.event.pull_request.number) || format('proto-neon-kswv-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Plain HTTP on purpose: UCSC's TLS chain ends at an emSign G3 root that

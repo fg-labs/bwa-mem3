@@ -111,7 +111,7 @@ changes — the overwhelming majority — need no entry.
 
 ## CI matrix
 
-CI runs on every PR and on push to `main`. The matrix covers:
+CI runs on every PR, in the merge queue and on push to `main`. The release PR's own run skips its jobs, because the merge queue tests that commit in full (see [Running tests in CI](https://github.com/fg-labs/bwa-mem3/blob/main/test/TESTING.md#running-tests-in-ci)). The matrix covers:
 
 | Row | Architecture | ISA | Platform |
 |---|---|---|---|
