@@ -273,6 +273,7 @@ int main(int argc, char* argv[])
             "--ks-dedup", "--extend-tie-frac", "--extend-tie-floor",
             "--alt-project", "--alt-project-min-gap", "--alt-project-exclude-bed",
             "--insert-size-file",
+            "--fastq-list",
 #ifdef STAGE_PROF
             "--profile",
 #endif

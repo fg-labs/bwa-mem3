@@ -133,6 +133,11 @@ extern "C" {
 	void err_fatal_reader(const char *header, const char *fmt, ...)
 		ATTRIBUTE((noreturn)) ATTRIBUTE((format(printf, 2, 3)));
 	void err_fatal_reader_quick(int on);
+	/* Text the calling thread's err_fatal_reader messages start with, after
+	 * the header, so that a run of several inputs names the one at fault:
+	 * "<manifest>:<line>: " for a --fastq-list row. NULL or "", the default,
+	 * adds nothing. The string is kept, not copied. */
+	void err_fatal_reader_source(const char *source);
 	/* The SAM text stream (stdout or the -o file) err_fatal_quick locks
 	 * before its flush; NULL (the default) for none. Set while the pipeline
 	 * runs, cleared before the stream is closed. */

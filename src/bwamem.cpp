@@ -793,6 +793,7 @@ mem_opt_t *mem_opt_init()
     mem_opt_t *o;
     if ((o = (mem_opt_t *) calloc(1, sizeof(mem_opt_t))) == NULL)  { fprintf(stderr, "ERROR: out of memory\n"); exit(1); }
     o->flag = 0;
+    o->source = "";
     o->a = 1; o->b = 4;
     o->o_del = o->o_ins = 6;
     o->e_del = o->e_ins = 1;
@@ -7119,14 +7120,14 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str,
          * it with the original pac global for the XM:Z reference window. */
         if (meth_mem_aln_to_bam(b, opt, bns, g_meth_orig_pac, s, n, list, which, m_) != 0) {
             bam_writer_free(b);
-            err_fatal_quick(__func__, "meth BAM conversion failed for read \"%s\"", s->name);
+            err_fatal_quick(__func__, "%smeth BAM conversion failed for read \"%s\"", opt->source, s->name);
         }
         bam_writer_bseq_push(s, b);
         return;
     }
     if (opt->bam_mode) {
         if (bam_writer_push_aln(s, opt, bns, n, list, which, m_) != 0)
-            err_fatal_quick(__func__, "BAM conversion failed for read \"%s\"", s->name);
+            err_fatal_quick(__func__, "%sBAM conversion failed for read \"%s\"", opt->source, s->name);
         return;
     }
 

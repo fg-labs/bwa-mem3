@@ -96,6 +96,11 @@ The exhaustive per-PR record is git history and the [GitHub PR list](https://git
   [#362](https://github.com/fg-labs/bwa-mem3/issues/362); see
   [Correctness fixes](correctness.md).
 
+- **`--fastq-list FILE`** (opt-in): aligns every FASTQ or pair that a CSV file
+  lists into one output, each row with its own read group and with the records of
+  a run on it alone ([#1048](https://github.com/fg-labs/bwa-mem3/pull/1048)).
+  See [CLI → mem `--fastq-list`](../cli/mem.md#--fastq-list-file--many-fastqs-each-with-its-own-read-group).
+
 - **`--tie-break name`** (opt-in, default `index`): seeds the equal-score
   tie-breaks (which equal-score alignment is primary, which equally good pairing
   is emitted) from a hash of the read name instead of the read's position in the

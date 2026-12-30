@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <zlib.h>
 #include <cstdio>
 #include <cstdlib>
@@ -323,6 +324,29 @@ TEST_CASE("a reader's error runs the atexit handlers except on a pipeline thread
     SUBCASE("a field the read arena refuses") {
         want = "[read_arena_dup] read field length overflows size_t\n";
         fail = [](const char *) { (void)read_arena_dup(read_arena_create(), "", SIZE_MAX); };
+    }
+    SUBCASE("a thread that names its input (err_fatal_reader_source)") {
+        want = "[read_arena_dup] l.csv:2: read field length overflows size_t\n";
+        fail = [](const char *) {
+            err_fatal_reader_source("l.csv:2: ");
+            (void)read_arena_dup(read_arena_create(), "", SIZE_MAX);
+        };
+    }
+    SUBCASE("a gzip stream cut short, found by err_gzclose") {
+        want = "[gzclose] buffer error\n";
+        fail = [](const char *path) {
+            const std::string gz = std::string(path) + ".gz";
+            gzFile out = gzopen(gz.c_str(), "wb");
+            if (out == NULL || gzputs(out, "ACGT\n") != 5 || gzclose(out) != Z_OK) _exit(3);
+            struct stat st;
+            if (stat(gz.c_str(), &st) != 0 || truncate(gz.c_str(), st.st_size - 8) != 0) _exit(3);
+            gzFile in = gzopen(gz.c_str(), "rb");
+            char buf[64];
+            if (in == NULL || gzread(in, buf, sizeof buf) != 5) _exit(3);
+            err_fatal_reader_source("l.csv:2: ");
+            err_fatal_reader_source(NULL);   // names nothing again
+            (void)err_gzclose(in);
+        };
     }
 #if !defined(BWA_TESTS_ASAN) && !defined(FATAL_EXIT_TEST_SANITIZED)
     // The sanitizers' allocators report a request this large instead of

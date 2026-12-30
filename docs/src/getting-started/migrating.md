@@ -113,7 +113,8 @@ not byte-identical), `--chunk-cap` (bounds the auto-scaled batch size at high
 `-t`, [#298](https://github.com/fg-labs/bwa-mem3/pull/298); when it engages it
 can re-partition the input, which can change pairing, mate rescue and `MAPQ`, so
 the records may not be byte-identical to bwa or bwa-mem2; `-K` takes precedence
-over it), and `--legacy-reader` (the previous input
+over it), `--fastq-list` (several FASTQs from a CSV file, each with its own read
+group), and `--legacy-reader` (the previous input
 reader, for A/B baselining). Any `--seed-order` other than `off`, an explicit
 nonzero `--chunk-cap`, and `--md none` are hard errors with `--compat` too, with
 the same override (`--compat-allow-divergent` runs them with a warning instead).

@@ -76,22 +76,23 @@ void err_fatal_quick_cleanup(void (*fn)(void))
 }
 
 /* flush_all: flush every C stream under the SAM text stream's lock first
- * (err_fatal_quick); zero: touch no stream but stderr (err_fatal_quick_stderr). */
-static void fatal_quick_v(int flush_all, const char *header, const char *fmt, va_list ap)
+ * (err_fatal_quick); zero: touch no stream but stderr (err_fatal_quick_stderr).
+ * source: printed between a non-NULL header and the message. */
+static void fatal_quick_v(int flush_all, const char *header, const char *source, const char *fmt, va_list ap)
     ATTRIBUTE((noreturn));
 
 void err_fatal_quick(const char *header, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    fatal_quick_v(1, header, fmt, ap);
+    fatal_quick_v(1, header, "", fmt, ap);
 }
 
 void err_fatal_quick_stderr(const char *header, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    fatal_quick_v(0, header, fmt, ap);
+    fatal_quick_v(0, header, "", fmt, ap);
 }
 
 /* Set on mem's pipeline threads (err_fatal_reader_quick). Per thread, so the
@@ -103,20 +104,28 @@ void err_fatal_reader_quick(int on)
     tl_reader_quick = on;
 }
 
+/* What this thread's err_fatal_reader messages start with, after the header. */
+static __thread const char *tl_reader_source = "";
+
+void err_fatal_reader_source(const char *source)
+{
+    tl_reader_source = source != NULL ? source : "";
+}
+
 void err_fatal_reader(const char *header, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    if (tl_reader_quick) fatal_quick_v(1, header, fmt, ap);
+    if (tl_reader_quick) fatal_quick_v(1, header, tl_reader_source, fmt, ap);
     /* err_fatal, written out: the reader tests do not link utils.cpp. */
-    fprintf(stderr, "[%s] ", header);
+    fprintf(stderr, "[%s] %s", header, tl_reader_source);
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
     va_end(ap);
     exit(EXIT_FAILURE);
 }
 
-static void fatal_quick_v(int flush_all, const char *header, const char *fmt, va_list ap)
+static void fatal_quick_v(int flush_all, const char *header, const char *source, const char *fmt, va_list ap)
 {
     if (tl_exiting) _exit(EXIT_FAILURE);
     tl_exiting = 1;
@@ -169,7 +178,7 @@ static void fatal_quick_v(int flush_all, const char *header, const char *fmt, va
      * nothing printed through stdio can follow it. */
     flockfile(stderr);
     if (header != NULL) {
-        fprintf(stderr, "[%s] ", header);
+        fprintf(stderr, "[%s] %s", header, source);
         vfprintf(stderr, fmt, ap);
         fputc('\n', stderr);
     } else {

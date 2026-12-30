@@ -40,7 +40,11 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <cfloat>     /* FLT_MAX: the float ratio options are range-checked before narrowing */
 #include <sys/stat.h> /* stat(): the pre-load input existence check */
 #include <time.h>     /* monotonic deadline and relative sleep on early-error cleanup */
+#include <map>
 #include <memory>     /* std::unique_ptr: the --alt-project table */
+#include <string>
+#include <utility>
+#include <vector>
 #include <errno.h>    /* errno/ERANGE: strtoll validation of the INT options */
 #include <unistd.h>   /* access(): --compat's "you passed a file" diagnostic */
 #ifdef BWA_MEM3_DEBUG_RESCUE_STATS
@@ -126,6 +130,7 @@ static inline void mem_batch_purge(void)
 #include "simd_dispatch.h" /* bwa3_kswv_set_ref_len: the AVX2 kswv two-row default */
 #include "alt_lift.h"   /* --alt-project */
 #include "pestat.h"     /* --insert-size-file */
+#include "fastq_list.h" /* --fastq-list */
 
 /* --cohort-slices / BWA_MEM3_COHORT_SLICES. Named here rather than repeated at
  * each site because the value is needed in four places -- the ramp's shift
@@ -896,10 +901,12 @@ static int stream_emit_prefix(void *ctx_, int st, int ed)
 }
 
 /* Does this item stream? SAM text: every item (stream_output). --bam=0: only
- * the item whose read hit end of input (stream_bam_last, input_ended). */
+ * the item whose read hit the end of the run's last input (stream_bam_last,
+ * input_ended). */
 static inline int stream_item(const ktp_aux_t *aux, const ktp_data_t *ret)
 {
-    return aux->stream_output || (aux->stream_bam_last && ret->input_ended);
+    return aux->stream_output || (aux->stream_bam_last && ret->input_ended
+                                  && ret->stream == &aux->streams[aux->n_streams - 1]);
 }
 
 /* Arm streaming on w for a worker_sam pass over `seqs` (the process step's
@@ -942,22 +949,29 @@ int bgzf_decode_threads_default(int n_threads, int n_files)
     return dflt > 4 ? 4 : dflt;   /* 4 workers reach plain-text read speed */
 }
 
-/* bgzf_decode_threads_default, unless BWA_MEM3_BGZF_THREADS=N sets the
- * per-file count instead (0 keeps the serial reader): digits only, from 0 to
- * FAST_READER_MAX_THREADS (bwa3_env_int_strict); any other value is reported
- * on stderr and the default kept. Output is the same either way. main_mem
- * calls this before the inputs are opened, so the warning is printed on its
- * thread, not on the prefetch thread. */
-static int bgzf_decode_threads(int n_threads, int n_files)
+/* Set out[0], the workers a file for an input of one file, and out[1], for one
+ * of two files, for whichever kinds the run has (one_file, two_files); the
+ * other stays as it is. bgzf_decode_threads_default, unless
+ * BWA_MEM3_BGZF_THREADS=N sets the per-file count instead (0 keeps the serial
+ * reader): digits only, from 0 to FAST_READER_MAX_THREADS (bwa3_env_int_strict);
+ * any other value is reported on stderr, once, and the defaults kept. Output is
+ * the same either way. main_mem calls this before the inputs are opened, so the
+ * warning is printed on its thread, not on the prefetch thread. */
+static void bgzf_decode_threads(int n_threads, bool one_file, bool two_files, int out[2])
 {
-    const int dflt = bgzf_decode_threads_default(n_threads, n_files);
+    const int dflt[2] = { bgzf_decode_threads_default(n_threads, 1), bgzf_decode_threads_default(n_threads, 2) };
     const char *e = getenv("BWA_MEM3_BGZF_THREADS");
     bool bad = false;
-    const int v = (int)bwa3_env_int_strict(e, 0, FAST_READER_MAX_THREADS, dflt, &bad);
-    if (bad)
-        fprintf(stderr, "WARNING: BWA_MEM3_BGZF_THREADS='%s' is not a number from 0 to %d; ignoring it and using %d\n",
-                e, FAST_READER_MAX_THREADS, dflt);
-    return v;
+    const int v = (int)bwa3_env_int_strict(e, 0, FAST_READER_MAX_THREADS, -1, &bad);
+    if (one_file) out[0] = v >= 0 ? v : dflt[0];
+    if (two_files) out[1] = v >= 0 ? v : dflt[1];
+    if (!bad) return;
+    fprintf(stderr, "WARNING: BWA_MEM3_BGZF_THREADS='%s' is not a number from 0 to %d; ignoring it and using ",
+            e, FAST_READER_MAX_THREADS);
+    if (one_file && two_files && dflt[0] != dflt[1])
+        fprintf(stderr, "%d for one-file rows and %d for two-file rows\n", dflt[0], dflt[1]);
+    else
+        fprintf(stderr, "%d\n", dflt[one_file ? 0 : 1]);
 }
 
 /* Start each fast reader's BGZF decode workers (in->bgzf_threads), once both
@@ -1001,6 +1015,43 @@ void mem_stream_init(mem_stream_t *s, const mem_opt_t *base, const char *fn1, co
     s->opt.flag &= ~(MEM_F_PE | MEM_F_SMARTPE);
     if (s->layout == MEM_LAYOUT_PE2) s->opt.flag |= MEM_F_PE;
     else if (s->layout == MEM_LAYOUT_INTERLEAVED) s->opt.flag |= MEM_F_PE | MEM_F_SMARTPE;
+}
+
+/* The header of mem_open_error's message, on either thread that reports it. */
+static const char k_open_error_hdr[] = "E::main_mem";
+
+/* What to say of an input that mem_open_inputs could not open. */
+static std::string mem_open_error(const mem_inputs_t *in)
+{
+    const mem_stream_t *s = in->s;
+    const std::string source = s->opt.source;
+    switch (in->err) {
+    case MEM_IN_OPEN1: return source + "fail to open file `" + s->fn1 + "'.";
+    case MEM_IN_OPEN2: return source + "failed to open file `" + s->fn2 + "'.";
+    case MEM_IN_GZ2:   return source + "fail to open file `" + s->fn2 + "'.";
+    default:   /* MEM_IN_READER1, MEM_IN_READER2 */
+        return source + (in->fr_err ? in->fr_err : "failed to open input");
+    }
+}
+
+/* On the read step, when an input has no more reads: close it and open the
+ * run's next one, or return 0 when it was the last. The last one stays open
+ * for main_mem to close, since each of the other pipeline workers reads its
+ * end once more. An input that does not open ends the run with
+ * err_fatal_quick, since the other steps still run. Closing here loses no exit status: only a `<cmd` input has one,
+ * and a --fastq-list may not name one. */
+static int mem_next_stream(ktp_aux_t *aux)
+{
+    if (aux->cur_read + 1 >= aux->n_streams) return 0;
+    mem_stream_close(&aux->streams[aux->cur_read], NULL, NULL);
+    mem_inputs_t in;
+    memset(&in, 0, sizeof(in));
+    in.s = &aux->streams[++aux->cur_read];
+    in.legacy_reader = aux->legacy_reader;
+    in.bgzf_threads = aux->bgzf_threads[in.s->layout == MEM_LAYOUT_PE2];
+    mem_open_inputs(&in);
+    if (in.err != MEM_IN_OK) err_fatal_quick(k_open_error_hdr, "%s", mem_open_error(&in).c_str());
+    return 1;
 }
 
 int mem_stream_open(mem_stream_t *s, int legacy_reader, const char **fr_err)
@@ -1056,6 +1107,7 @@ int mem_stream_open(mem_stream_t *s, int legacy_reader, const char **fr_err)
 void mem_stream_close(mem_stream_t *s, int *rc1, int *rc2)
 {
     int r1 = 0, r2 = 0;
+    err_fatal_reader_source(s->opt.source);   /* zlib reports a cut .gz at close (err_gzclose) */
     /* Which reader a file has is read from its handles: --legacy-reader's
      * gzFile (fp), or the fast reader (fr1). A file whose reader did not
      * open has neither. */
@@ -1073,6 +1125,7 @@ void mem_stream_close(mem_stream_t *s, int *rc1, int *rc2)
     s->frks = s->frks2 = NULL;
     if (rc1 != NULL) *rc1 = r1;
     if (rc2 != NULL) *rc2 = r2;
+    err_fatal_reader_source(NULL);
 }
 
 /* Whether the inputs mem_open_inputs would open can be opened on the
@@ -1513,6 +1566,7 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          * references. */
         ret->read_arena = st->cohort_arena;
         const int smart_pair = (opt->flag & MEM_F_SMARTPE) != 0;
+        err_fatal_reader_source(opt->source);
         ret->seqs = aux->legacy_reader
             ? bseq_read_orig(slice_target, &ret->n_seqs, st->ks, st->ks2, &sz, &ret->read_arena,
                              smart_pair, &st->legacy_held)
@@ -1944,6 +1998,7 @@ static ktp_data_t *preread_take(void)
         fprintf(stderr, "[0000] first slice read %s the index load%s\n",
                 g_preread.hold ? "after" : "during",
                 g_preread.hold_shm ? " (held: index staged in shared memory)" : "");
+    err_fatal_reader_source(g_preread.in->s->opt.source);   /* a held error names its row */
     bseq_diag_replay(&g_preread.diag);
     ktp_data_t *ret = g_preread.ret;
     /* The read step only marked the item as a candidate (kt_read_step); the
@@ -2037,7 +2092,10 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
          * after preread_main set `done`: there is nothing to join or wait for.
          * Later step-0 calls come after it in pipeline order. */
         xassert(!g_preread.started, "kt_pipeline: the first-slice prefetch thread was not adopted");
-        return g_preread.pending ? preread_take() : kt_read_step(aux, NULL);
+        ktp_data_t *item = g_preread.pending ? preread_take() : kt_read_step(aux, NULL);
+        /* No reads left in this input: go on to the next. */
+        while (item == NULL && mem_next_stream(aux)) item = kt_read_step(aux, NULL);
+        return item;
     }
     else if (step == 1)  /* Step 2: Main processing-engine */
     {
@@ -3103,6 +3161,7 @@ static const char *stray_option_value_advice(const char *s)
 static void usage(const mem_opt_t *opt)
 {
     fprintf(stderr, "Usage: bwa-mem3 mem [options] <idxbase> <in1.fq> [in2.fq]\n");
+    fprintf(stderr, "       bwa-mem3 mem [options] --fastq-list <list.csv> <idxbase>\n");
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  Algorithm options:\n");
     fprintf(stderr, "    -o STR        Output file name [stdout]; -o - is stdout too,\n");
@@ -3223,6 +3282,13 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "Input/output options:\n");
     fprintf(stderr, "   -p            smart pairing (ignoring in2.fq)\n");
     fprintf(stderr, "   -R STR        read group header line such as '@RG\\tID:foo\\tSM:bar' [null]\n");
+    fprintf(stderr, "   --fastq-list FILE\n");
+    fprintf(stderr, "                 align every FASTQ (pair) that the CSV file FILE lists, in order, each\n");
+    fprintf(stderr, "                 row with its own read group, into one output. Columns: Read1File,\n");
+    fprintf(stderr, "                 Read2File (optional), and ReadGroup (an @RG line, as for -R) or RGID,\n");
+    fprintf(stderr, "                 RGSM and other RG tags. Paths are relative to the working directory.\n");
+    fprintf(stderr, "                 A row's records are those of a run on it alone. Replaces in1.fq,\n");
+    fprintf(stderr, "                 in2.fq and -R [null]\n");
     fprintf(stderr, "   -H STR/FILE   insert STR to header if it starts with @; or insert lines in FILE [null]\n");
     fprintf(stderr, "   -j            treat ALT contigs as part of the primary assembly (i.e. ignore <idxbase>.alt file)\n");
     fprintf(stderr, "   -5            for split alignment, take the alignment with the smallest coordinate as primary\n");
@@ -3679,6 +3745,73 @@ void mem_init_lockstep(FMI_search *fmi, int n_threads, const char *who)
 #endif
 }
 
+
+/* Why the file `path` of a --fastq-list row cannot be read, or "". Only access()
+ * and stat(): opening a FIFO here could block or eat its data. *st is zeroed if
+ * stat() fails on a file that can be read (EOVERFLOW). */
+static std::string fastq_list_check_file(const std::string &path, struct stat *st)
+{
+    memset(st, 0, sizeof(*st));
+    if (access(path.c_str(), R_OK) != 0) return strerror(errno);
+    if (stat(path.c_str(), st) == 0 && S_ISDIR(st->st_mode)) return "is a directory";
+    return "";
+}
+
+/* Read the --fastq-list manifest `fn` into *list and make the checks that need
+ * more than the manifest: every file can be read, no regular file or FIFO is
+ * named twice (by device and inode, so through a link too), -p (`smart_pair`)
+ * has no row of two files, and no @RG line of -H (`hdr`) has a row's ID. Opens nothing but
+ * the manifest. Returns false after one ERROR: line. */
+static bool fastq_list_load(const char *fn, bool smart_pair, const char *hdr, fastq_list_t *list)
+{
+    std::string err;
+    if (!fastq_list_read(fn, list, &err)) {
+        fprintf(stderr, "ERROR: %s\n", err.c_str());
+        return false;
+    }
+    std::map<std::pair<dev_t, ino_t>, std::pair<std::string, int> > seen;   /* file -> path, line */
+    for (const fastq_list_row_t &row : list->rows) {
+        if (smart_pair && !row.read2.empty()) {
+            fprintf(stderr, "ERROR: %s:%d: -p reads both mates from Read1File, so the row can't have a Read2File ('%s')\n",
+                    fn, row.line, row.read2.c_str());
+            return false;
+        }
+        /* "Overridden" here is a clash: -H has an @RG line with this ID. */
+        const std::string rg = "@RG\tID:" + row.rg_id;
+        if (bwa_hdr_record_overridden(rg.data(), rg.size(), hdr)) {
+            fprintf(stderr, "ERROR: %s:%d: read group ID '%s' is also that of an @RG line from -H\n",
+                    fn, row.line, row.rg_id.c_str());
+            return false;
+        }
+        for (int k = 0; k < (row.read2.empty() ? 1 : 2); ++k) {
+            const std::string &path = k == 0 ? row.read1 : row.read2;
+            const char *col = k == 0 ? "Read1File" : "Read2File";
+            struct stat st;
+            const std::string why = fastq_list_check_file(path, &st);
+            if (!why.empty()) {
+                fprintf(stderr, "ERROR: %s:%d: cannot read %s '%s': %s (paths are relative to the working directory)\n",
+                        fn, row.line, col, path.c_str(), why.c_str());
+                return false;
+            }
+            if (!S_ISREG(st.st_mode) && !S_ISFIFO(st.st_mode)) continue;   /* /dev/null may repeat */
+            const auto ins = seen.insert({{st.st_dev, st.st_ino}, {path, row.line}});
+            if (!ins.second) {
+                fprintf(stderr, "ERROR: %s:%d: %s '%s' is the same file as '%s' on line %d\n",
+                        fn, row.line, col, path.c_str(), ins.first->second.first.c_str(), ins.first->second.second);
+                return false;
+            }
+        }
+    }
+    if (bwa_verbose >= 3) {
+        for (const fastq_list_row_t &row : list->rows)
+            fprintf(stderr, "[M::main_mem] %s:%d: read group %s: %s%s%s\n", fn, row.line, row.rg_id.c_str(),
+                    row.read1.c_str(), row.read2.empty() ? "" : " ", row.read2.c_str());
+        fprintf(stderr, "[M::main_mem] %s: %d row(s), %d read group(s), %d sample(s) (distinct SM values)\n", fn,
+                (int) list->rows.size(), (int) list->rg_lines.size(), list->n_samples);
+    }
+    return true;
+}
+
 int main_mem(int argc, char *argv[])
 {
     const double wall_main0 = realtime();   /* for the -v 4 wall line at the end */
@@ -3809,6 +3942,7 @@ int main_mem(int argc, char *argv[])
     std::vector<const char *> insert_size_files_read;
     ktp_aux_t     aux;
     bool          is_o       = 0;
+    const char   *fastq_list_path = NULL;   /* --fastq-list */
     const char   *out_path   = NULL;   /* -o/-f path; opened lazily so --bam can claim it */
     bool          out_opened = false;  /* true iff aux.fp is a real fopen()'d FILE* we own */
     uint8_t      *ref_string;
@@ -3881,6 +4015,7 @@ int main_mem(int argc, char *argv[])
         OPT_DEDUP_READS,
         OPT_KS_DEDUP,
         OPT_INSERT_SIZE_FILE,
+        OPT_FASTQ_LIST,
         OPT_HELP,
     };
     static struct option long_opts[] = {
@@ -3927,6 +4062,7 @@ int main_mem(int argc, char *argv[])
         {"compat",                   required_argument, 0, OPT_COMPAT},
         {"compat-allow-divergent",   no_argument,       0, OPT_COMPAT_ALLOW_DIVERGENT},
         {"legacy-reader",            no_argument,       0, OPT_LEGACY_READER},
+        {"fastq-list",               required_argument, 0, OPT_FASTQ_LIST},
         {"hic",                      no_argument,       0, OPT_HIC},
         {"insert-size-file",         required_argument, 0, OPT_INSERT_SIZE_FILE},
 #ifdef STAGE_PROF
@@ -4795,6 +4931,18 @@ int main_mem(int argc, char *argv[])
             }
             opt0.mate_concordant_window = 1;
         }
+        else if (c == OPT_FASTQ_LIST) {
+            if (fastq_list_path != NULL) {
+                fprintf(stderr, "ERROR: --fastq-list is given twice ('%s' and '%s'); put every row in one file\n",
+                        fastq_list_path, optarg);
+                free(opt);
+                free(hdr_line);
+                free(rg_line);
+                if (out_opened) fclose(aux.fp);
+                return 1;
+            }
+            fastq_list_path = optarg;
+        }
         else if (c == OPT_HELP) {
             usage(opt);
             free(opt);
@@ -4940,6 +5088,7 @@ int main_mem(int argc, char *argv[])
     }
 
     /* Check output file name */
+    const bool has_R = rg_line != NULL;
     if (rg_line)
     {
         hdr_line = bwa_insert_header(rg_line, hdr_line);
@@ -4985,7 +5134,20 @@ int main_mem(int argc, char *argv[])
         if (out_opened) fclose(aux.fp);
         return 1;
     }
-    if (optind + 2 != argc && optind + 3 != argc) {
+    /* --fastq-list: read the manifest and check every file it names, before any
+     * index work. fastq_list holds the paths the streams point at. */
+    fastq_list_t fastq_list;
+    if (fastq_list_path != NULL && optind < argc) {
+        const char *misuse = optind + 1 != argc ? "names the FASTQ files, so give only <idxbase>, not in1.fq or in2.fq"
+                           : has_R ? "gives each row its read group, so -R can't be used with it" : NULL;
+        if (misuse != NULL) fprintf(stderr, "ERROR: --fastq-list %s\n", misuse);
+        if (misuse != NULL || !fastq_list_load(fastq_list_path, (opt->flag & MEM_F_SMARTPE) != 0, hdr_line, &fastq_list)) {
+            free(opt);
+            free(hdr_line);
+            if (out_opened) fclose(aux.fp);
+            return 1;
+        }
+    } else if (optind + 2 != argc && optind + 3 != argc) {
         usage(opt);
         free(opt);
         if (out_opened)
@@ -5574,10 +5736,12 @@ int main_mem(int argc, char *argv[])
                             "%s\n", __func__, insert_size_file, insert_size_file_mode, run_mode);
         /* Single-end input has no pairs to place, so the file is read and checked
          * but changes nothing; say so rather than accept it silently. */
-        if (optind + 3 != argc && !(opt->flag & MEM_F_PE))
+        bool any_pair = optind + 3 == argc || (opt->flag & MEM_F_PE) != 0;
+        for (const fastq_list_row_t &row : fastq_list.rows) any_pair = any_pair || !row.read2.empty();
+        if (!any_pair)
             fprintf(stderr, "[W::%s] --insert-size-file %s is not used: the input is single-end "
-                            "(give <in2.fq>, or -p for interleaved pairs)\n", __func__,
-                    insert_size_file);
+                            "(give %s, or -p for interleaved pairs)\n", __func__, insert_size_file,
+                    fastq_list_path != NULL ? "a Read2File" : "<in2.fq>");
     }
 
     if (!alt_project) resolve_ref_prefix();
@@ -5681,8 +5845,9 @@ int main_mem(int argc, char *argv[])
      * read as it is at that open). A directory is the exception: it used to
      * fail after the load with the reader's error ("read failed", or
      * "[gzread] Is a directory" under --legacy-reader) and now gets "fail to
-     * open file" ("failed to open file" as R2) before it. */
-    {
+     * open file" ("failed to open file" as R2) before it.
+     * The files of a --fastq-list were checked by fastq_list_load. */
+    if (fastq_list_path == NULL) {
         int n_in = (optind + 2 < argc && !(opt->flag & MEM_F_PE)) ? 2 : 1;
         for (int k = 1; k <= n_in; ++k) {
             const char *fn = argv[optind + k];
@@ -5705,25 +5870,33 @@ int main_mem(int argc, char *argv[])
      * FIFO or a tty for writing truncates nothing, so those are left alone.
      * Every positional is compared, including a second read file that -p
      * ignores; names kopen() does not open as local paths ("-", `<cmd`, URLs)
-     * are skipped. Every --insert-size-file given is checked too. The index
-     * components and the -H file are not checked. `-o -` is stdout in every
-     * output format and leaves is_o unset at parse time, so it is never checked
-     * as a file named "-". Like the check above this runs before the index load
-     * and opens nothing. */
+     * are skipped. With --fastq-list the manifest and every file it names are
+     * compared instead. Every --insert-size-file given is checked too. The
+     * index components and the -H file are not checked. `-o -` is stdout in
+     * every output format and leaves is_o unset at parse time, so it is never
+     * checked as a file named "-". Like the check above this runs before the
+     * index load and opens nothing. */
     if (is_o) {
         struct stat out_st;
         if (stat(out_path, &out_st) == 0 && S_ISREG(out_st.st_mode)) {
-            for (int k = optind; k < argc && k <= optind + 2; ++k) {
-                const char *fn = argv[k];
+            std::vector<const char *> named(argv + optind, argv + argc);   /* the reference first */
+            if (fastq_list_path != NULL) named.push_back(fastq_list_path);
+            for (const fastq_list_row_t &row : fastq_list.rows) {
+                named.push_back(row.read1.c_str());
+                if (!row.read2.empty()) named.push_back(row.read2.c_str());
+            }
+            for (size_t k = 0; k < named.size(); ++k) {
+                const char *fn = named[k];
                 struct stat st;
-                if (k > optind && !kopen_is_local_path(fn)) continue;
+                if (k > 0 && !kopen_is_local_path(fn)) continue;
                 if (stat(fn, &st) != 0) continue;
                 if (st.st_dev == out_st.st_dev && st.st_ino == out_st.st_ino) {
                     fprintf(stderr, "ERROR: the output file '%s' (-o/-f) is the same file as "
                                     "the %s '%s'; refusing to overwrite it. Choose another "
                                     "output path.\n",
-                            out_path, k == optind ? "reference" : "input", fn);
+                            out_path, k == 0 ? "reference" : "input", fn);
                     free(opt);
+                    free(hdr_line);
                     if (out_opened) fclose(aux.fp);
                     return 1;
                 }
@@ -5841,14 +6014,28 @@ int main_mem(int argc, char *argv[])
     }
     opt->chunk_size = aux.actual_chunk_size = aux.task_size;
 
-    /* The run's input: one stream of the positional files. Made here, once
-     * the options it copies are set (the --alt-project fields, set after the
-     * index load, are copied in there); the read and process steps use its
-     * copy, never opt. */
-    mem_stream_t stream0;
-    mem_stream_init(&stream0, opt, argv[optind + 1], (optind + 2 < argc) ? argv[optind + 2] : NULL);
-    aux.streams = &stream0;
-    aux.n_streams = 1;
+    /* The run's inputs: one stream of the positional files, or one per
+     * --fastq-list row with that row's read group. Made here, once the options
+     * they copy are set (the --alt-project fields, set after the index load, are
+     * copied in there); the read and process steps use a stream's copy, never opt. */
+    const size_t n_inputs = fastq_list_path != NULL ? fastq_list.rows.size() : 1;
+    std::vector<mem_stream_t> streams(n_inputs);
+    std::vector<std::string> sources(n_inputs);   /* what each stream's opt.source points at */
+    for (size_t k = 0; k < n_inputs; ++k) {
+        mem_stream_t *s = &streams[k];
+        if (fastq_list_path == NULL) {
+            mem_stream_init(s, opt, argv[optind + 1], (optind + 2 < argc) ? argv[optind + 2] : NULL);
+            continue;
+        }
+        const fastq_list_row_t &row = fastq_list.rows[k];
+        mem_stream_init(s, opt, row.read1.c_str(), row.read2.empty() ? NULL : row.read2.c_str());
+        snprintf(s->opt.rg_id, sizeof s->opt.rg_id, "%s", row.rg_id.c_str());
+        sources[k] = std::string(fastq_list_path) + ":" + std::to_string(row.line) + ": ";
+        s->opt.source = sources[k].c_str();
+    }
+    mem_stream_t &stream0 = streams[0];
+    aux.streams = streams.data();
+    aux.n_streams = (int) n_inputs;
     aux.cur_read = 0;
 
     /* READS file operations: the inputs are opened by mem_open_inputs, on the
@@ -5861,9 +6048,13 @@ int main_mem(int argc, char *argv[])
     in.s = &stream0;
     in.legacy_reader = aux.legacy_reader;
     /* -1 overrides both the default and an explicit decode-worker setting. */
-    if (!aux.legacy_reader && !no_mt_io)
-        in.bgzf_threads = bgzf_decode_threads(opt->n_threads,
-                                              stream0.layout == MEM_LAYOUT_PE2 ? 2 : 1);
+    if (!aux.legacy_reader && !no_mt_io) {
+        const bool any_pair = mem_streams_any_layout(&aux, MEM_LAYOUT_PE2);
+        const bool any_single = mem_streams_any_layout(&aux, MEM_LAYOUT_SE)
+                                || mem_streams_any_layout(&aux, MEM_LAYOUT_INTERLEAVED);
+        bgzf_decode_threads(opt->n_threads, any_single, any_pair, aux.bgzf_threads);
+        in.bgzf_threads = aux.bgzf_threads[stream0.layout == MEM_LAYOUT_PE2];
+    }
 
     /* Cohort slicing. The first batch's read overlaps nothing -- the compute
      * pipeline has nothing to chew on until it lands -- and with the cap now
@@ -6245,14 +6436,7 @@ int main_mem(int argc, char *argv[])
     else mem_open_inputs(&in);
     if (in.err != MEM_IN_OK) {
         preread_join();   /* the thread returns once the open fails */
-        if (in.err == MEM_IN_OPEN1)
-            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, stream0.fn1);
-        else if (in.err == MEM_IN_OPEN2)
-            fprintf(stderr, "[E::%s] failed to open file `%s'.\n", __func__, stream0.fn2);
-        else if (in.err == MEM_IN_GZ2)
-            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, stream0.fn2);
-        else   /* MEM_IN_READER1, MEM_IN_READER2 */
-            fprintf(stderr, "[E::%s] %s\n", __func__, in.fr_err ? in.fr_err : "failed to open input");
+        fprintf(stderr, "[%s] %s\n", k_open_error_hdr, mem_open_error(&in).c_str());
         free(opt);
         if (out_opened) fclose(aux.fp);
         delete aux.fmi;
@@ -6270,6 +6454,9 @@ int main_mem(int argc, char *argv[])
     if (aux.pes0 == NULL && mem_streams_any_layout(&aux, MEM_LAYOUT_PE2))
         (void) mem_xbatch_sam_resolve(0);
 
+    /* The rows' @RG lines, after those of -H. Added here, once the error exits
+     * above are past, since those do not free hdr_line. */
+    for (const std::string &line : fastq_list.rg_lines) hdr_line = bwa_insert_header(line.c_str(), hdr_line);
     /* Look up optional per-index header records (<prefix>.hdr or
      * <baseprefix>.dict) once and route them into both output paths. The
      * SAM text path merges these with user -H per lh3/bwa#348 precedence;
@@ -6481,8 +6668,7 @@ int main_mem(int argc, char *argv[])
 #else
         const char *sp_arch = "unknown";
 #endif
-        const char *sp_in = (optind + 1 < argc) ? argv[optind + 1]
-                          : (optind < argc ? argv[optind] : "");
+        const char *sp_in = fastq_list_path != NULL ? fastq_list_path : argv[optind + 1];
         sp_init(profile_path, "bwa-mem3", PACKAGE_VERSION, sp_arch, opt->n_threads,
                 opt->bam_mode ? "bam" : "sam",
                 opt->bam_mode ? opt->bam_level : -1, sp_in);
@@ -6529,7 +6715,18 @@ int main_mem(int argc, char *argv[])
     // kclose reaps a `<cmd` input producer and returns its non-zero exit status;
     // capture it so a failed producer can't masquerade as a successful run.
     int ko_close_rc = 0, ko2_close_rc = 0;
-    mem_stream_close(&stream0, &ko_close_rc, &ko2_close_rc);
+    /* A --fastq-list run closed all but its last input as it went (mem_next_stream). */
+    const mem_stream_t &last = streams.back();
+    mem_stream_close(&streams.back(), &ko_close_rc, &ko2_close_rc);
+    for (const mem_stream_t &s : streams) {
+        if (fastq_list_path == NULL || s.n_processed != 0 || bwa_verbose < 2) continue;
+        if (s.fn2 == NULL)
+            fprintf(stderr, "[W::%s] %sno reads in `%s'; the row's read group is still in the header\n",
+                    __func__, s.opt.source, s.fn1);
+        else
+            fprintf(stderr, "[W::%s] %sno read pairs in `%s' and `%s'; the row's read group is still in the header\n",
+                    __func__, s.opt.source, s.fn1, s.fn2);
+    }
 
     /* BGZF flush + EOF marker errors surface only on close. Propagate to the
      * exit code so a truncated BAM doesn't masquerade as a successful run. */
@@ -6538,12 +6735,12 @@ int main_mem(int argc, char *argv[])
     // code) so a two-input run tells the user which `<cmd` producer died.
     if (ko_close_rc != 0) {
         fprintf(stderr, "ERROR: input command `%s' exited with status %d\n",
-                stream0.fn1, ko_close_rc);
+                last.fn1, ko_close_rc);
         exit_code = 1;
     }
     if (ko2_close_rc != 0) {
         fprintf(stderr, "ERROR: input command `%s' exited with status %d\n",
-                stream0.fn2, ko2_close_rc);
+                last.fn2, ko2_close_rc);
         exit_code = 1;
     }
     if (meth_mode_local && g_meth_bam_writer != NULL) {

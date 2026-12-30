@@ -1,7 +1,9 @@
 # Aligning short reads (mem)
 
-`bwa-mem3 mem` aligns one or two FASTQ files against an indexed reference and
-writes SAM (default) or BAM (`--bam`) to stdout. It is a drop-in replacement
+`bwa-mem3 mem` aligns one or two FASTQ files, or a
+[CSV list](../cli/mem.md#--fastq-list-file--many-fastqs-each-with-its-own-read-group)
+of them, against an indexed reference and writes SAM (default) or BAM (`--bam`) to
+stdout. It is a drop-in replacement
 for `bwa-mem2 mem` and supports all standard bwa-mem flags.
 
 ## Basic usage
@@ -61,6 +63,18 @@ string is embedded as an `RG:Z:` tag on every output record.
 > ```bash
 > bwa-mem3 mem -R $'@RG\tID:s1\tSM:sample1' -t 16 ref.fa R1.fq.gz R2.fq.gz
 > ```
+
+### Several FASTQs with their own read groups: `--fastq-list`
+
+To align several lanes or libraries into one output, list them in a CSV file with
+a read group for each, in place of `-R` and the FASTQ arguments:
+
+```bash
+bwa-mem3 mem --bam -t 16 -o out.bam --fastq-list fastq_list.csv ref.fa
+```
+
+See [`--fastq-list`](../cli/mem.md#--fastq-list-file--many-fastqs-each-with-its-own-read-group)
+for the columns.
 
 ### Chunk size: `-K`
 

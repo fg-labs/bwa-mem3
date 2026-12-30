@@ -2853,7 +2853,7 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
             s[1].sam = str.s;
             s[1].l_sam = bseq_sam_len(str.l);
         }
-        if (strcmp(s[0].name, s[1].name) != 0) err_fatal_quick(__func__, "paired reads have different names: \"%s\", \"%s\"\n", s[0].name, s[1].name);
+        if (strcmp(s[0].name, s[1].name) != 0) err_fatal_quick(__func__, "%spaired reads have different names: \"%s\", \"%s\"\n", opt->source, s[0].name, s[1].name);
         // free
         for (i = 0; i < 2; ++i) {
             free(h[i].cigar); free(g[i].cigar);
@@ -2916,8 +2916,8 @@ static void mem_pe_emit(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t
     mem_reg2sam_anchored(opt, bns, pac, &s[1], &a[1], 0x81|extra_flag, &mate[0], which[1], &h[1],
                          oa ? &oa[1] : NULL, caps[1], matches[1]);
     if (strcmp(s[0].name, s[1].name) != 0)
-        err_fatal_quick(__func__, "paired reads have different names: \"%s\", \"%s\"\n",
-                        s[0].name, s[1].name);
+        err_fatal_quick(__func__, "%spaired reads have different names: \"%s\", \"%s\"\n",
+                        opt->source, s[0].name, s[1].name);
 
     free(h[0].cigar); free(h[1].cigar);
 }

@@ -81,8 +81,8 @@ static inline int mem_slices_are_items(const mem_opt_t *opt)
 /* One input of a run (an input stream; not to be confused with the output
  * streaming of stream_output below): its files, readers, options and every
  * piece of state that carries from one batch to the next. Positional input is
- * a run of one stream. Each pipeline item points at the stream it was read
- * from (ktp_data_t.stream), and the read and process steps take the options,
+ * a run of one stream, and --fastq-list a run of one stream per row. Each
+ * pipeline item points at the stream it was read from (ktp_data_t.stream), and the read and process steps take the options,
  * the read-id counter and the cohort state from there, never from the run, so
  * state cannot leak from one input into the next. What is deliberately per run
  * (cohort_index, the dedup and read-memo controllers, pes0, task_size, the
@@ -100,8 +100,8 @@ typedef struct {
 	mem_layout_t layout;
 	int          pe_ignored;  /* -p was given a second file, which is not read */
 	/* The run's options with this input's pairing flags (MEM_F_PE, MEM_F_SMARTPE
-	 * from layout). The process step aligns with it, so the insert-size bound
-	 * the pairing step estimates (est_insert_high) carries from one batch of
+	 * from layout), and for a --fastq-list row its rg_id and source. The process
+	 * step aligns with it, so the insert-size bound the pairing step estimates (est_insert_high) carries from one batch of
 	 * this input to the next, and never to another input. Under -p
 	 * (MEM_LAYOUT_INTERLEAVED) it does not carry at all: that process step
 	 * pairs each batch on a copy of these options, which it discards. */
@@ -182,10 +182,13 @@ typedef struct {
 	 * sets after that must also be added to main_mem's one loop that copies
 	 * them into every stream. */
 	const mem_opt_t *base_opt;
-	/* The run's inputs, read in order; positional input is one stream. */
+	/* The run's inputs, read in order: positional input is one stream, and
+	 * --fastq-list has one per row. An input is opened when the one before it
+	 * has been read (mem_next_stream), so only one is open at a time. */
 	mem_stream_t *streams;
 	int           n_streams;
 	int           cur_read;   /* the stream step 0 reads from */
+	int           bgzf_threads[2];   /* BGZF decode workers a file, for an input of one file and of two */
 	mem_pestat_t *pes0;
 	int copy_comment;
 	int64_t my_ntasks;
@@ -249,8 +252,8 @@ typedef struct {
 	 * text: every item; --bam=0: the last item, see stream_bam_last).
 	 * Set once before the pipeline starts; see process() for when it is on. */
 	int     stream_output;
-	/* --bam=0: stream only the LAST item (one whose read hit end of input), whose
-	 * write step would otherwise run after every compute pass has ended. Earlier
+	/* --bam=0: stream only the LAST item (one whose read hit the end of the
+	 * run's last input), whose write step would otherwise run after every compute pass has ended. Earlier
 	 * items' BAM writes already overlap the next item's compute. */
 	int     stream_bam_last;
 	/* BWA_MEM3_STREAM_STATS: one stderr line per batch armed to stream (every

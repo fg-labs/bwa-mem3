@@ -385,6 +385,11 @@ typedef struct mem_opt_t {
      * per-batch copy under -p included) carries its own read group; the
      * record writers read only this. */
     char rg_id[BWA_RG_ID_SIZE];
+    /* What a message about this input starts with: "<manifest>:<line>: " for a
+     * --fastq-list row, "" (the mem_opt_init() default) for positional input.
+     * Never freed. Here because the options are what reaches the pairing and
+     * record-writing code on the worker threads; messages only. */
+    const char *source;
 } mem_opt_t;
 
 /* Whether the conversion-blind MAPQ cap applies. meth_opts_finalize leaves CONVERSION_BLIND set

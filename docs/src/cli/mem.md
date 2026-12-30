@@ -1,9 +1,10 @@
 # mem
 
-`bwa-mem3 mem` aligns short DNA reads against an indexed reference genome
-using the BWA-MEM algorithm. It accepts one or two FASTQ files (single-end or
-paired-end) and writes alignments to stdout in SAM or BAM format. It is the
-primary alignment subcommand; nearly all bwa-mem3 usage flows through it.
+`bwa-mem3 mem` aligns short DNA reads against an indexed reference genome using
+the BWA-MEM algorithm. It accepts one or two FASTQ files (single-end or
+paired-end), or a CSV list of them (`--fastq-list`), and writes alignments to
+stdout in SAM or BAM format. It is the primary alignment subcommand; nearly all
+bwa-mem3 usage flows through it.
 
 ## Synopsis
 
@@ -34,6 +35,13 @@ bwa-mem3 mem --meth -t 16 \
   -R '@RG\tID:lib1\tSM:sample1\tPL:ILLUMINA' \
   ref.fa R1.fq.gz R2.fq.gz \
   | samtools sort -o out.bam -
+```
+
+Several lanes, each with its own read group, into one BAM (see
+[`--fastq-list`](#--fastq-list-file--many-fastqs-each-with-its-own-read-group)):
+
+```bash
+bwa-mem3 mem --bam -t 16 -o out.bam --fastq-list fastq_list.csv ref.fa
 ```
 
 ## Flag reference
@@ -595,6 +603,9 @@ value is a tab-separated `@RG` line with literal `\t` escapes, for example:
 -R '@RG\tID:run1\tSM:HG001\tPL:ILLUMINA\tLB:lib1'
 ```
 
+For several FASTQs with a read group each, use
+[`--fastq-list`](#--fastq-list-file--many-fastqs-each-with-its-own-read-group).
+
 The line must carry a non-empty `ID:` (at most 255 characters); a missing or
 empty one is an error (bwa 0.7.19 and bwa-mem2 v2.2.1 accept an empty `ID:` and
 write no `RG:Z`). Only the first `ID:` is checked, the one that becomes `RG:Z`:
@@ -603,6 +614,87 @@ as given.
 
 bwa-mem3 escapes any literal tab characters inside `-R` values before writing
 them to the `@PG CL:` field, preventing header corruption (fix for issue #45).
+
+#### `--fastq-list FILE` — many FASTQs, each with its own read group
+
+Aligns every FASTQ (or pair) that the CSV file `FILE` lists, in order, into one
+output, giving each row its own read group:
+
+```bash
+bwa-mem3 mem -t 16 --bam -o out.bam --fastq-list fastq_list.csv ref.fa
+```
+
+The first line names the columns, in any order. A DRAGEN-style list works as it
+is:
+
+```text
+RGID,RGSM,RGLB,Lane,Read1File,Read2File
+run1.1,HG001,lib1,1,s1_L001_R1.fq.gz,s1_L001_R2.fq.gz
+run1.2,HG001,lib1,2,s1_L002_R1.fq.gz,s1_L002_R2.fq.gz
+```
+
+So does one with the whole `@RG` line in a `ReadGroup` column, written as for
+`-R`:
+
+```text
+ReadGroup,Read1File,Read2File
+@RG\tID:run1.1\tSM:HG001,s1_L001_R1.fq.gz,s1_L001_R2.fq.gz
+@RG\tID:run1.2\tSM:HG001,s1_L002_R1.fq.gz,s1_L002_R2.fq.gz
+```
+
+| Column | Meaning |
+|---|---|
+| `Read1File` | The reads, or the first reads of the pairs. Required. |
+| `Read2File` | The second reads. Leave the cell empty, or the column out, for single-end reads (or interleaved pairs, with `-p`). Rows of both kinds can be mixed. |
+| `ReadGroup` | The `@RG` line, as one line with `\t` between its tags and no other backslash. |
+| `RGID`, `RGSM`, … | One tag of the `@RG` line each: `RG` and the tag's two characters. Use either these, with `RGID` required, or `ReadGroup`. Values are taken literally; an empty cell leaves the tag out. |
+
+Put a cell that holds a comma, such as a `ReadGroup` with one in its `DS:` tag, in
+double quotes, with `""` for a quote inside it. Blanks around an unquoted cell are
+dropped.
+
+Any other column, such as `Lane`, is ignored, but an unknown name that starts
+with `Read` or `RG` is an error, since it is probably a typo. Columns describe
+the input only: they never set an alignment option, so every row is aligned with
+the options on the command line.
+
+**Records.** A row's records are exactly those of `mem -R` on that row alone, with
+the same options, and the rows' records follow each other in the order of the
+file. Nothing carries over from one row to the next: insert sizes are estimated,
+and batches cut, within a row. As in separate runs, the batch size depends on
+`-t` unless `-K` is given. Read names should be distinct across rows: SAM takes
+records with the same name for one template, whatever their read group, and `mem`
+does not check this.
+
+**Header.** The header has each read group once, in order of first appearance.
+Rows may share a read group if it is written the same way in each; one `ID`
+written two ways is an error. Several samples (`SM`) in one file are allowed. The
+`@PG` line has the command line, which names `FILE` but not the FASTQs. At the
+default verbosity (`-v 3`), stderr has one line per row with its files, and one
+with the number of samples.
+
+**Paths** are relative to the working directory, not to `FILE`. A cell must name a
+file, which can be a FIFO: `-`, `<cmd` and URLs are errors, and so is `<(...)`,
+which the shell expands only on the command line. `FILE` itself can be a FIFO or
+`<(...)`.
+
+Before the index is loaded, `mem` checks that every file exists and can be read,
+and names the line of the first one that can't. These are errors too:
+
+- FASTQs on the command line, `-R`, or a second `--fastq-list`;
+- `-p` with a row that has a `Read2File`;
+- an `-H` `@RG` line with the `ID` of a row;
+- one file or FIFO named twice, including through a link;
+- an `-o` file that is one of the inputs or `FILE`.
+
+The files' contents are read only when their row is reached. A malformed record,
+a damaged `.gz` file, mates with different names, two files with different
+numbers of reads, or (without `--legacy-reader`) a bzip2, xz or zstd file stops
+the run there with exit status 1 and an error that names the row, and the output
+may already hold records of earlier rows. A row with no reads gives a warning and keeps its read
+group in the header. As for a file on the command line, everything before the
+first `@` or `>` is skipped, so a file with neither is a row with no reads, and
+other text that has one may be read as records.
 
 #### `-H STR/FILE` — extra header lines
 
@@ -656,6 +748,8 @@ has no `@SQ` record there or its record's `LN` is not the contig's length.
 
 Reads interleaved paired-end data from a single FASTQ file (`in1.fq`) rather
 than two separate files. The second positional argument (`in2.fq`) is ignored.
+With [`--fastq-list`](#--fastq-list-file--many-fastqs-each-with-its-own-read-group)
+it applies to every row, and none may have a `Read2File`.
 Reads are paired from the start of the input, left to right: a read pairs with
 the read after it when both have the same name (a trailing `/<digit>` dropped
 from a name longer than two bytes, so `/1` and `/2` stay distinct names)
@@ -1352,7 +1446,10 @@ emitted still follows the read's position in the input under the default
 [`--tie-break index`](#--tie-break-str--what-seeds-equal-score-tie-breaks); add
 `--tie-break name` so that each read's records do not depend on input order.
 The records still come out in input order, so reordering the reads reorders
-them, and the `@PG` command line names the files given. Off by
+them, and the `@PG` command line names the files given. With
+[`--fastq-list`](#--fastq-list-file--many-fastqs-each-with-its-own-read-group)
+every row is paired against the file's distribution, as in a run on that row
+alone with the same file. Off by
 default; without the option the output is unchanged (alignment records and
 stderr compared with a build from before the option, on generated 2x100
 libraries, standard and `--meth`, on macOS arm64, NEON: an Apple M1 Max).

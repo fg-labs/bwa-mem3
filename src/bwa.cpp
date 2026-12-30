@@ -1053,6 +1053,7 @@ int bwa_hdr_text_has_type(const char *s, const char *tag)
  * first wins, as in htslib's header parser. */
 static int hdr_record_id(const char *line, size_t len, const char **id, size_t *id_len)
 {
+    if (len > 0 && line[len - 1] == '\r') --len;   /* a CRLF header file */
     const char *end = line + len;
     const char *p = (const char *)memchr(line, '\t', len);
     while (p != NULL) {
