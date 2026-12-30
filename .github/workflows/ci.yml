@@ -1868,6 +1868,12 @@ jobs:
           MAKE_ARGS="CXX=$CXX USE_MIMALLOC=$MATRIX_USE_MIMALLOC" \
             bash test/regression/make_default_goal.sh
 
+      - name: Makefile Homebrew prefix lookup
+        # Parse-time behaviour of the macOS branches, run here with a stub brew
+        # because no row of this matrix builds on macOS at present.
+        if: matrix.canonical == true
+        run: MAKE_ARGS="CXX=$CXX" bash test/regression/make_brew_prefix.sh
+
       - name: Makefile -O levels (reader C TUs, C++/kernel TUs, CPPFLAGS)
         # Dry-run flag checks plus native differential-reader compilation and
         # execution (profiling off/on); requires the selected compression deps

@@ -29,7 +29,10 @@ IS_ARM  := $(filter $(UNAME_M),arm64 aarch64)
 ifneq ($(IS_ARM),)
     CXX ?= clang++
     ifeq ($(UNAME_S),Darwin)
+        # ?= keeps an override, := pins the value so brew runs once; see the
+        # LIBDEFLATE_PREFIX note in the top-level Makefile.
         LIBOMP_PREFIX ?= $(shell brew --prefix libomp 2>/dev/null)
+        LIBOMP_PREFIX := $(LIBOMP_PREFIX)
         ifeq ($(strip $(LIBOMP_PREFIX)),)
             $(error libomp not found: install with `brew install libomp`, or set LIBOMP_PREFIX to its install prefix)
         endif
@@ -87,12 +90,14 @@ ifeq ($(ZLIBNG_USE_VENDORED),1)
     LIBS += ../ext/zlib-ng/build/libz-ng.a
 else ifeq ($(UNAME_S),Darwin)
     ZLIBNG_PREFIX ?= $(shell brew --prefix zlib-ng 2>/dev/null)
+    ZLIBNG_PREFIX := $(ZLIBNG_PREFIX)
     LIBS += -L$(ZLIBNG_PREFIX)/lib -lz-ng
 else
     LIBS += -lz-ng
 endif
 ifeq ($(UNAME_S),Darwin)
     LIBDEFLATE_PREFIX ?= $(shell brew --prefix libdeflate 2>/dev/null)
+    LIBDEFLATE_PREFIX := $(LIBDEFLATE_PREFIX)
     LIBS += -L$(LIBDEFLATE_PREFIX)/lib -ldeflate
 else
     LIBS += -ldeflate
