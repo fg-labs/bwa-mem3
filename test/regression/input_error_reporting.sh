@@ -40,7 +40,8 @@
 #   - a malformed record in a later batch (-K): exit 1, error last, the
 #     record numbered from the start of the file; and in a later batch of pairs at -t 4 with stdout read late, while the workers
 #     still align the batch before it: exit 1 with the one error last and
-#     the SAM text ending on a whole record, on 20 runs, and on 10 more under
+#     the SAM text ending on a whole line (a whole record if it holds any),
+#     on 20 runs, and on 10 more under
 #     --legacy-reader (5 and 3 off macOS), and 10 more (3) under
 #     --legacy-reader with a gzip CRC error at the end of R1; mates with
 #     different names in a later batch, which several workers find at once:
@@ -604,7 +605,7 @@ expect "malformed record in a later batch (-K)" 1 "${E1/record 0/record 20}" las
 # before it, with stdout read late, as by a sort downstream: exit 1 on every
 # run, with the reader's error, once, whole as the last stderr line, though the
 # workers still print theirs (err_fatal_quick holds stderr's lock from the
-# message to the exit), and the SAM text on stdout ending on a whole record
+# message to the exit), and the SAM text on stdout ending on a whole line
 # (it holds the output's lock from before its flush). The record number in the
 # error counts from the start of its file. An exit() there ran the
 # static destructors under the workers, which then locked a destroyed
@@ -655,10 +656,14 @@ late_reader() {
 # each run exits 1 with one line matching the error regex on stderr, as its last
 # line (<blank> 1: followed by one blank line, as err_fatal prints a message that
 # ends in its own newline), and its stdout, read late, holds the SAM header and
-# the records of an earlier batch and ends on a whole record: a newline, after
-# a line of at least 11 fields. Prints the matched line of the last run.
+# ends on a whole line: a newline, after a record of at least 11 fields if it
+# holds any. It may hold none: with three pipeline workers nothing makes batch 1's
+# records wait to be written before batch 3 is read (where the reader legs fail)
+# or aligned (where the mates leg does). The pass line counts the runs that held
+# records. The later-slice leg below checks, single-end at -t 1, that records
+# already written are kept. LATE_LINE is the matched line of the last run.
 late_batch_runs() {
-    local label=$1 runs=$2 r1=$3 r2=$4 re=$5 blank=$6 i rc line n last
+    local label=$1 runs=$2 r1=$3 r2=$4 re=$5 blank=$6 i rc line n last with_rec=0
     shift 6
     local args=("$@" "$W/$RND" "$W/$r1" "$W/$r2")
     [[ $r1 != --fastq-list ]] || args=("$@" --fastq-list "$W/$r2" "$W/$RND")
@@ -677,13 +682,16 @@ late_batch_runs() {
         n=$(grep -c -- "$re" "$W/err.txt" || true)
         ((n == 1)) || fail "$label: run $i: $n error lines, expected 1"
         [[ $(head -c 1 "$W/late_out.sam") == @ ]] || fail "$label: run $i: stdout does not start with the SAM header"
-        grep -q -v '^@' "$W/late_out.sam" || fail "$label: run $i: no record of an earlier batch on stdout"
-        [[ $(tail -c 1 "$W/late_out.sam" | od -An -tx1 | tr -d ' ') == 0a ]] || fail "$label: run $i: stdout ends inside a record"
-        last=$(tail -n 1 "$W/late_out.sam" | awk -F '\t' '{ print NF }')
-        ((last >= 11)) || fail "$label: run $i: stdout's last record has $last fields, not at least 11"
+        grep -q '^@SQ' "$W/late_out.sam" || fail "$label: run $i: no SAM header on stdout"
+        [[ $(tail -c 1 "$W/late_out.sam" | od -An -tx1 | tr -d ' ') == 0a ]] || fail "$label: run $i: stdout ends inside a line"
+        if grep -q -v '^@' "$W/late_out.sam"; then
+            with_rec=$((with_rec + 1))
+            last=$(tail -n 1 "$W/late_out.sam" | awk -F '\t' '{ print NF }')
+            ((last >= 11)) || fail "$label: run $i: stdout's last record has $last fields, not at least 11"
+        fi
     done
     LATE_LINE=$line
-    ok "$label: $runs runs exit 1, the one error last, stdout on a whole record"
+    ok "$label: $runs runs exit 1, the one error last, stdout on a whole line ($with_rec with records)"
 }
 # On a Linux host the old code fails the reader legs only now and then (see
 # above), so they run fewer times there.
