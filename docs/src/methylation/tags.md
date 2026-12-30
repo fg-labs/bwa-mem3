@@ -113,7 +113,8 @@ use their ALT context instead. Tag selection through `--meth-tags` is unchanged.
 `XL:Z` names the selected source ALT of a mapped lifted record. It is not
 inherited by a rescued mate. `OA:Z` on a demoted unmapped record describes its
 source ALT alignment; that record retains `XR` but no mapped-only `NM`, `MD`,
-`XG` or `XM`. In `primary` mode `XL`/`OA` may name omitted ALT contigs as
+`XG` or `XM`. `XL` and `OA` come after `RG`, `SA` and `pa`, as they do without
+`--meth`. In `primary` mode `XL`/`OA` may name omitted ALT contigs as
 provenance, while RNAME, RNEXT, `SA` and `XA`/`XB` cannot. See
 [ALT projection output](../cli/mem.md#alt-projection-output) and
 [conversion-blind confidence](flags.md#alt-projection-and-conversion-blind-mapq).

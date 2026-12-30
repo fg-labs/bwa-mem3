@@ -43,8 +43,8 @@
 //     (score / ALT score, three decimals), XA, HN, the FASTQ comment (-C), XR
 //     (-V: the contig's FASTA header comment with TABs as spaces). --alt-project
 //     adds XL (the ALT contig a lifted hit came from) and OA (a demoted read's
-//     ALT hit) after pa. --meth writes those two before RG, after YQ (the MAPQ
-//     before --meth-mapq's cap).
+//     ALT hit) after pa. --meth adds YQ (the MAPQ before --meth-mapq's cap)
+//     after XS.
 //
 // The BAM writer must carry the same record: each case is also converted with
 // mem_aln_to_bam and printed back with htslib's sam_format1, which has to give
@@ -590,11 +590,10 @@ TEST_CASE("mem_io record: -C leaves out only the comment tags the aligner also w
     check_both(g.opt, ref, xr, on_b, 0, NULL, b_line, b_line);
 }
 
-TEST_CASE("mem_io record: XL and OA and YQ in the order each writer gives them"
+TEST_CASE("mem_io record: XL and OA after pa in every writer and YQ after XS under --meth"
           * doctest::test_suite("unit/mem_io")) {
     // --bam and --meth share the code for the tags NM to HN and differ only in
-    // this: --meth writes YQ (the MAPQ before a cap), puts XL and OA before RG
-    // where SAM text and --bam put them after pa, and applies --chimera-qc.
+    // this: --meth writes YQ (the MAPQ before a cap) and applies --chimera-qc.
     OptGuard g;
     Ref ref;
     Alns alns;
@@ -628,15 +627,15 @@ TEST_CASE("mem_io record: XL and OA and YQ in the order each writer gives them"
     g.opt->meth_mode = 1;
     g.opt->meth_tags = 0;  // no XR, XG or XM after them
     l[0].yq1 = 61;         // the MAPQ was 60 before the cap
-    std::string expected = head + "MQ:i:50\tAS:i:10\tXS:i:3\tYQ:i:60\t" + xl_oa + rg_sa
-                           + "pa:f:1.25\t" + tail;
+    std::string expected = head + "MQ:i:50\tAS:i:10\tXS:i:3\tYQ:i:60\t" + rg_sa
+                           + "pa:f:1.25\t" + xl_oa + tail;
     CHECK(bam_line(g.opt, ref, r, l, 0, &mate, &expected, pac.data()) == expected);
 
     // --chimera-qc: the mate and the other hit each align 4 of 10 bases, under
     // the 44% it asks for, so their MAPQ is repeated as 1; this record's is kept.
     g.opt->meth_chimera_qc = 1;
-    expected = head + "MQ:i:1\tAS:i:10\tXS:i:3\tYQ:i:60\t" + xl_oa
-               + "RG:Z:grp1\tSA:Z:chrB,50,+,6S4M,1,0;\tpa:f:1.25\t" + tail;
+    expected = head + "MQ:i:1\tAS:i:10\tXS:i:3\tYQ:i:60\t"
+               + "RG:Z:grp1\tSA:Z:chrB,50,+,6S4M,1,0;\tpa:f:1.25\t" + xl_oa + tail;
     CHECK(bam_line(g.opt, ref, r, l, 0, &mate, &expected, pac.data()) == expected);
 }
 
