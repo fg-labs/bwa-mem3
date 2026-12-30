@@ -2214,11 +2214,19 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
             fprintf(stderr, "[M::%s] %d single-end sequences; %d paired-end sequences.....\n",
                     __func__, n_sep[0], n_sep[1]);
 
+            /* Read ids: a template's index in the input, whatever shares its
+             * batch (mem_index_id); or, for a --compat target, the upstream's,
+             * which number the batch's single reads and then its pairs. */
+            const bool by_template = mem_ids_by_template(opt);
+            const int64_t se_base = by_template ? st->n_templates : st->n_processed;
+            const int64_t pe_base = by_template ? st->n_templates : st->n_processed + n_sep[0];
+            st->n_templates += n_sep[0] + n_sep[1] / 2;
+
             if (n_sep[0]) {
                 tmp_opt.flag &= ~MEM_F_PE;
                 /* single-end sequences, in the mixture */
                 mem_process_seqs(&tmp_opt,
-                                 st->n_processed,
+                                 se_base,
                                  n_sep[0],
                                  sep[0],
                                  0,
@@ -2238,7 +2246,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
                 tmp_opt.flag |= MEM_F_PE;
                 /* paired-end sequences, in the mixture */
                 mem_process_seqs(&tmp_opt,
-                                 st->n_processed + n_sep[0],
+                                 pe_base,
                                  n_sep[1],
                                  sep[1],
                                  aux->pes0,
@@ -2365,9 +2373,10 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
             free(ret->seqs);            /* structs copied out; strings still owned */
             ret->seqs = NULL; ret->n_seqs = 0;
 
-            /* Re-base ids to the cohort. Only bseq_classify reads .id, and that
-             * path is excluded from slicing, but a stale per-slice id would be a
-             * trap for the next reader. */
+            /* Re-base ids to the cohort: .id is a read's index in its batch. No
+             * output depends on it here (it does under -p, which is never
+             * sliced: the copy-back above and mem_index_id), but the
+             * --alt-project and band-certificate traces print it. */
             for (int i = 0; i < st->cohort_n - slice_off; ++i)
                 st->cohort_seqs[slice_off + i].id = slice_off + i;
 
@@ -3250,8 +3259,10 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                  MQ:i and the default @HD (v2.2.1 forked at bwa 0.7.17, before either\n");
     fprintf(stderr, "                  landed), while bwa-mem keeps both. Mostly shapes output, but\n");
     fprintf(stderr, "                  --compat=bwa-mem2 also resurrects an all-chains-filtered alignment that\n");
-    fprintf(stderr, "                  the default and --compat=bwa-mem leave unmapped. @PG still differs\n");
-    fprintf(stderr, "                  (run-specific); exclude it when comparing.\n");
+    fprintf(stderr, "                  the default and --compat=bwa-mem leave unmapped, and both targets keep\n");
+    fprintf(stderr, "                  the upstreams' tie-breaks on -p input that mixes pairs and single\n");
+    fprintf(stderr, "                  reads (see --tie-break). @PG still differs (run-specific); exclude it\n");
+    fprintf(stderr, "                  when comparing.\n");
     fprintf(stderr, "                  To stay byte-identical, --compat refuses bwa-mem3-only levers that\n");
     fprintf(stderr, "                  change alignments/MAPQ (--smem-dedup, --adaptive-band, --max-extend-chains,\n");
     fprintf(stderr, "                  --min-ext-len, --extend-tie-frac, --rescue-kmer, --max-rescue-window,\n");
@@ -3386,11 +3397,13 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                 primary, and which of several equally good pairings is emitted): index\n");
     fprintf(stderr, "                 or name. index uses the read's position in the input, as bwa and\n");
     fprintf(stderr, "                 bwa-mem2 do, so reordered, subset or sharded input can move reads with\n");
-    fprintf(stderr, "                 tied alignments. name hashes the read name instead, so a read's choice\n");
-    fprintf(stderr, "                 does not depend on where it sits in the input (paired-end output also\n");
-    fprintf(stderr, "                 needs -I; see the docs for the remaining caveats). name deviates from\n");
-    fprintf(stderr, "                 both upstreams; --compat refuses it (override with\n");
-    fprintf(stderr, "                 --compat-allow-divergent) [index]\n");
+    fprintf(stderr, "                 tied alignments. (On -p input that mixes pairs and single reads it\n");
+    fprintf(stderr, "                 counts each pair or single read once, where bwa and bwa-mem2 number\n");
+    fprintf(stderr, "                 per batch; --compat keeps their numbering.) name hashes the read name\n");
+    fprintf(stderr, "                 instead, so a read's choice does not depend on where it sits in the\n");
+    fprintf(stderr, "                 input (paired-end output also needs -I; see the docs for the remaining\n");
+    fprintf(stderr, "                 caveats). name deviates from both upstreams; --compat refuses it\n");
+    fprintf(stderr, "                 (override with --compat-allow-divergent) [index]\n");
     fprintf(stderr, "ALT projection (fg-labs extension):\n");
     fprintf(stderr, "   --alt-project-min-gap INT\n");
     fprintf(stderr, "                 refuse a lift unless it beats every different-locus hit covering\n");
@@ -5380,10 +5393,10 @@ int main_mem(int argc, char *argv[])
      * `off` is selected" -- --compat=off is exactly equivalent to not passing
      * the flag, so it must trip none of them. */
     const int compat_on = (opt->compat != &COMPAT_TARGET_OFF);
-    /* --fast and --compat are mutually exclusive. --compat suppresses only
-     * additive output (MQ:i/HN:i, @HD, sidecar @SQ tags) to reproduce another
-     * aligner byte-for-byte, but --fast deliberately CHANGES alignments;
-     * combining them would yield a diff-clean-looking stream over genuinely
+    /* --fast and --compat are mutually exclusive. --compat drops additive
+     * output (MQ:i/HN:i, @HD, sidecar @SQ tags) and follows its target where the
+     * default departs from it, to reproduce another aligner byte-for-byte, but
+     * --fast deliberately CHANGES alignments; combining them would yield a diff-clean-looking stream over genuinely
      * different alignments, defeating the parity-validation purpose of
      * --compat. Reject up front. */
     if (fast && compat_on) {
@@ -5971,9 +5984,10 @@ int main_mem(int argc, char *argv[])
          * from whatever reads land in a batch (bwamem.cpp), and those percentile
          * bounds feed pairing, mate rescue and MAPQ. Different batches => different
          * pes => different output. Everything else in the aligner is batch-invariant
-         * (read ids come from the global n_processed counter, so the hash_64 tie
-         * breaks are stable), which makes mem_pestat the single reason a cap is
-         * observable at all -- and it is enough.
+         * (read ids are counted over the whole input, so the hash_64 tie breaks
+         * are stable; --compat, which refuses a cap, is the exception, on -p
+         * input that mixes pairs and single reads), which makes mem_pestat the
+         * single reason a cap is observable at all -- and it is enough.
          *
          * A default cap of 256M therefore silently broke byte-identity with
          * bwa/bwa-mem2 for every -t >= 26 (10M * 26 > 256M) -- ordinary production
@@ -6086,16 +6100,13 @@ int main_mem(int argc, char *argv[])
                         cs_env, (int)COHORT_SLICES_MAX, (long long)slices);
         }
         /* -p classifies a whole batch before it aligns any of it: the batch's
-         * single-end reads are aligned first and its pairs second, and the
-         * read-id base handed to the pairs' mem_process_seqs is n_processed
-         * plus the batch's count of single-end reads (n_sep[0]). A slice
-         * aligned early would number its own single-end reads first instead,
-         * which moves that base and so the tie-break ids. (The readers cut
-         * -p input only between templates, so a slice boundary could no
-         * longer split two mates; the id base is the reason that still
-         * holds.) Classification must therefore precede alignment, which is
-         * incompatible with aligning slices early. Fall back to un-sliced
-         * cohorts. */
+         * single-end reads are aligned first and its pairs second, from two
+         * separate arrays. The sliced path aligns one array in input order and
+         * pairs it whole, so it cannot take a mixed batch. (Neither the cuts
+         * nor the default tie-break ids stand in the way: the readers cut -p
+         * input only between templates, and mem_index_id counts templates.
+         * Under --compat they still do: those ids start the pairs after the
+         * whole batch's single-end reads.) Fall back to un-sliced cohorts. */
         if (mem_streams_any_layout(&aux, MEM_LAYOUT_INTERLEAVED)) {
             if (slices > 0)
                 bseq_diag_printf("[M::%s] -p (smart pairing) is incompatible with "

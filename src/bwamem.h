@@ -160,7 +160,7 @@ enum mem_md_mode { MEM_MD_NONE = 0, MEM_MD_FULL = 1, MEM_MD_SHORT = 2 };
 
 /* --tie-break modes (mem_opt_t.tie_break_mode): what seeds the equal-score
  * tie-breaks (see mem_tie_break_id). INDEX, the default, is the read's input
- * position, as in bwa and bwa-mem2; NAME is a hash of the read name. */
+ * position (mem_index_id); NAME is a hash of the read name. */
 enum mem_tie_break_mode { MEM_TIE_BREAK_INDEX = 0, MEM_TIE_BREAK_NAME = 1 };
 
 enum mem_meth_scoring { MEM_METH_SCORING_COLLAPSED = 0, MEM_METH_SCORING_GENOMIC = 1,
@@ -339,13 +339,13 @@ typedef struct mem_opt_t {
      * Inert without a `.alt` sidecar: a[which] != a[0] requires n_pri < a.n (the
      * read has ALT hits), and is_alt is never set without one.
      *
-     * Deliberately NOT a compat_target_t field: that table records where the
-     * two upstreams DIFFER, and both derive FLAG 0x2 from a[0], so the default
-     * matches both and no target needs a say in it. --compat and this option
-     * are instead mutually exclusive (see main_mem). */
+     * Deliberately NOT a compat_target_t field: both upstreams derive FLAG 0x2
+     * from a[0], so the default matches both and no target needs a say in it.
+     * --compat and this option are instead mutually exclusive (see main_mem). */
     int    proper_pair_from_emitted;
     /* --tie-break: a mem_tie_break_mode value. MEM_TIE_BREAK_INDEX (default)
-     * matches bwa and bwa-mem2; MEM_TIE_BREAK_NAME seeds the equal-score
+     * matches bwa and bwa-mem2, except on -p input that mixes pairs and single
+     * reads (mem_ids_by_template); MEM_TIE_BREAK_NAME seeds the equal-score
      * tie-breaks from the read name so they do not depend on where the read
      * sits in the input, which neither upstream can express, so --compat
      * refuses it. */
@@ -375,9 +375,10 @@ typedef struct mem_opt_t {
      * memset to zero and is NOT such a struct; only its scalars are ever read.)
      * Points into the static table in compat_target.cpp -- not owned, never
      * freed, so the shallow struct copy in the MEM_F_SMARTPE path is correct.
-     * Reproduces the target's output: tag and header shaping, plus the target's
-     * own alignment on the two records where bwa and bwa-mem2 disagree (see
-     * compat_target.h). */
+     * Reproduces the target's output: tag and header shaping, the target's own
+     * alignment on the two records where bwa and bwa-mem2 disagree, and the
+     * upstreams' tie-break ids on -p input that mixes pairs and single reads
+     * (see compat_target.h). */
     const compat_target_t *compat;
     /* The read-group ID every record carries as RG:Z, NUL-terminated; empty
      * (the mem_opt_init() default) writes no RG:Z. Set from an -R line by
@@ -841,7 +842,7 @@ typedef struct worker_t {
     const mem_pestat_t   *pes;
     bseq1_t          *seqs;
     mem_alnreg_v     *regs;
-    int64_t           n_processed;
+    int64_t           n_processed;   /* mem_process_seqs' argument; its unit is documented there */
     /* Per-THREAD chaining scratch: nthreads * BATCH_SIZE * xbatch_ext entries,
      * indexed by tid (see worker_alloc). Renamed from chain_ar/seedBuf when they stopped
      * being nreads-sized seq_id-indexed arrays, so that any out-of-tree code
@@ -942,6 +943,39 @@ static inline const uint8_t *mem_aln_pac(const worker_t *w) {
 static inline uint8_t *mem_aln_ref_string(const worker_t *w) {
     return (w->opt->meth_mode && w->meth_orig_ref_string != NULL)
            ? w->meth_orig_ref_string : w->ref_string;
+}
+
+/* Whether read ids count templates: under -p, except for a --compat target that
+ * keeps the upstreams' numbering (compat_target_t::smartpe_batch_ids). */
+static inline bool mem_ids_by_template(const mem_opt_t *opt)
+{
+    return (opt->flag & MEM_F_SMARTPE) && !opt->compat->smartpe_batch_ids;
+}
+
+/* The --tie-break index id of seqs[i]: of the read itself, or under MEM_F_PE of
+ * the pair whose first read it is (i even).
+ *
+ * Under -p (mem_ids_by_template) it is the index of the template, a pair or a
+ * single read, in the input, so it does not depend on where the input was cut
+ * into batches. Otherwise it is the read's or pair's index counted from
+ * n_processed, as in bwa and bwa-mem2: its index in the input, except under -p
+ * with a --compat target, where it follows the upstreams' per-batch order.
+ *
+ * Under -p, seqs holds one kind of read, split from a batch by bseq_classify,
+ * which keeps input order within each kind and leaves each read's index in the
+ * batch in .id, so no per-read array is needed. Of the .id reads before a single
+ * read, i are single and the rest are pairs, so i + (.id - i) / 2 templates
+ * precede it. Of those before a pair, i are paired and the rest are single, so
+ * i / 2 + (.id - i) templates precede it. Both formulas give the ordinary index
+ * when the batch holds one kind only. */
+static inline int64_t mem_index_id(const worker_t *w, int i)
+{
+    const bool pe = (w->opt->flag & MEM_F_PE) != 0;
+    if (mem_ids_by_template(w->opt)) {
+        const int64_t in_batch = w->seqs[i].id;
+        return w->n_processed + (pe ? in_batch - (i >> 1) : (in_batch + i) >> 1);
+    }
+    return pe ? (w->n_processed >> 1) + (i >> 1) : w->n_processed + i;
 }
 
 /* D3 (--meth, PR-4): select the substitution matrix for an extension by the
@@ -1209,13 +1243,14 @@ static inline int mem_overlap_redundant(const mem_opt_t *opt, int64_t ovl, int64
  * segment of a split read is primary and whether a supplementary is emitted) and
  * which of several equal-score pairings mem_pair emits.
  *
- * index_id is the read's position in the input -- the read index for single-end,
- * the pair index for paired-end -- which is what bwa and bwa-mem2 use, and is
- * returned unchanged by default. It comes from the global read counter, so it
- * does not depend on -K or -t, but it does change when the input is reordered,
- * subset or sharded. Under MEM_TIE_BREAK_NAME the id is instead a hash of the
- * read name, masked to MEM_TIE_BREAK_NAME_MASK, so those changes no longer move
- * the read. Both mates of a pair carry the same name (the readers strip a /1 or
+ * index_id is mem_index_id's, and is returned unchanged by default: the read
+ * index for single-end and the pair index for paired-end, as in bwa and
+ * bwa-mem2, or, on -p input that mixes both, the template's index, which is not
+ * the upstreams' id. It does not depend on -K or -t, but it does change when the
+ * input is reordered, subset or sharded. (A --compat target keeps the upstreams'
+ * ids on mixed input too, and those do depend on -K.) Under
+ * MEM_TIE_BREAK_NAME the id is instead a hash of the read name, masked to
+ * MEM_TIE_BREAK_NAME_MASK, so those changes no longer move the read. Both mates of a pair carry the same name (the readers strip a /1 or
  * /2 suffix), so the paired-end caller passes either mate's name; each mate's
  * own primary is still seeded with its slot (id<<1|0, id<<1|1), so swapping the
  * R1 and R2 files can move mates that do not pair.
@@ -1812,6 +1847,11 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
  * @param bwt    FM-index of the reference sequence
  * @param bns    Information of the reference
  * @param pac    2-bit encoded reference
+ * @param n_processed  the base of the reads' tie-break ids (mem_index_id): the reads before $seqs
+ *               in the input. When mem_ids_by_template($opt) holds (MEM_F_SMARTPE set), it is instead
+ *               the templates before the mixed batch that $seqs was split from, the same value for its
+ *               single reads and its pairs, and $seqs[i].id must be the read's index in that batch, as
+ *               bseq_classify leaves it.
  * @param n      number of query sequences
  * @param seqs   query sequences; $seqs[i].seq/sam to be modified after the call
  * @param pes0   insert-size info; if NULL, infer from data; if not NULL, it should be an array with 4 elements,

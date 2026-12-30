@@ -28,6 +28,11 @@
  * those deviate from BOTH targets, so asking for target parity and for a
  * deviation from it in one command stays incoherent, and main_mem still
  * rejects the pair. See docs/src/whats-different/equivalence.md.
+ *
+ * `smartpe_batch_ids` is a third alignment-affecting field, of another kind:
+ * bwa and bwa-mem2 agree there, and it is the default (`off`) that differs from
+ * both. So a field belongs here when a target needs something the default does
+ * not do, whether or not the upstreams agree; an opt-in lever does not.
  */
 
 #ifndef BWAMEM3_COMPAT_TARGET_H
@@ -142,6 +147,20 @@ typedef struct compat_target_t {
      * target's output, and the --compat divergence guard refuses them (or,
      * under --compat-allow-divergent, warns and applies them anyway). */
     int has_bwa_0718_opts;
+
+    /* Under -p, number the reads of each batch for the default tie-breaks as
+     * both upstreams do (1): the batch's single reads first, then its pairs
+     * (bwa fastmap.c and bwa-mem2 src/fastmap.cpp, the two mem_process_seqs
+     * calls of the MEM_F_SMARTPE branch). Or number templates, a pair or a
+     * single read each, by their position in the input (0).
+     *
+     * The upstream ids depend on where batches are cut, so at another -K a read
+     * with equal-score placements can get another of them as its primary. `off`
+     * numbers templates, which no cut can move. The targets keep the upstream
+     * ids: where the batches are the upstream's, which a one-batch input always
+     * gives, so are the records. The two numberings are the same on input with
+     * only pairs or only single reads (fg-labs/bwa-mem3#972). */
+    int smartpe_batch_ids;
 } compat_target_t;
 
 /* The `off` row: bwa-mem3's own native output. Never NULL on any mem_opt_t

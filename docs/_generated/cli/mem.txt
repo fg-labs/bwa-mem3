@@ -83,8 +83,10 @@ Options:
                   MQ:i and the default @HD (v2.2.1 forked at bwa 0.7.17, before either
                   landed), while bwa-mem keeps both. Mostly shapes output, but
                   --compat=bwa-mem2 also resurrects an all-chains-filtered alignment that
-                  the default and --compat=bwa-mem leave unmapped. @PG still differs
-                  (run-specific); exclude it when comparing.
+                  the default and --compat=bwa-mem leave unmapped, and both targets keep
+                  the upstreams' tie-breaks on -p input that mixes pairs and single
+                  reads (see --tie-break). @PG still differs (run-specific); exclude it
+                  when comparing.
                   To stay byte-identical, --compat refuses bwa-mem3-only levers that
                   change alignments/MAPQ (--smem-dedup, --adaptive-band, --max-extend-chains,
                   --min-ext-len, --extend-tie-frac, --rescue-kmer, --max-rescue-window,
@@ -305,11 +307,13 @@ Tie-breaking (fg-labs extension):
                  primary, and which of several equally good pairings is emitted): index
                  or name. index uses the read's position in the input, as bwa and
                  bwa-mem2 do, so reordered, subset or sharded input can move reads with
-                 tied alignments. name hashes the read name instead, so a read's choice
-                 does not depend on where it sits in the input (paired-end output also
-                 needs -I; see the docs for the remaining caveats). name deviates from
-                 both upstreams; --compat refuses it (override with
-                 --compat-allow-divergent) [index]
+                 tied alignments. (On -p input that mixes pairs and single reads it
+                 counts each pair or single read once, where bwa and bwa-mem2 number
+                 per batch; --compat keeps their numbering.) name hashes the read name
+                 instead, so a read's choice does not depend on where it sits in the
+                 input (paired-end output also needs -I; see the docs for the remaining
+                 caveats). name deviates from both upstreams; --compat refuses it
+                 (override with --compat-allow-divergent) [index]
 ALT projection (fg-labs extension):
    --alt-project-min-gap INT
                  refuse a lift unless it beats every different-locus hit covering

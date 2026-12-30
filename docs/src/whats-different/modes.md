@@ -95,6 +95,9 @@ Three things to know:
   bases too far left; latent on hg38 but reachable on small or custom references. This is why some or all
   alignments *can* differ between the two compat targets, and between
   `--compat=bwa-mem2` and plain — depending on `-W` and the input — beyond tags and header.
+  Plain also differs from both targets, which agree with each other here, on `-p` input that
+  mixes pairs and unpaired reads: the targets keep the upstreams' tie-breaks and plain
+  [does not](correctness.md#smartpe-template-ids).
 - **Some bug fixes apply under `--compat` too.** The
   [divergence list](equivalence.md#divergences-that-are-latent-opt-in-or-per-architecture) marks
   each one "all targets including both `--compat` targets"; on the input a fix reaches, neither

@@ -96,9 +96,8 @@
 #           odd count; it is not cut between qq/1 and qq/2, with either reader,
 #           and under --meth qq/2 keeps the read-2 conversion (XR:Z:GA). With
 #           -K 50, below one read's length, every batch is one template (a pair
-#           or the single read), so qq is still a pair: the same SAM as -K 300
-#           (both under --tie-break name, as the default ids move with the
-#           cut), with either reader, and still a pair under --meth. On input
+#           or the single read), so qq is still a pair: the same SAM as -K 300,
+#           with either reader, and still a pair under --meth. On input
 #           with no pair (pp, qq, then inR with its three equal-score
 #           placements), -K 50 gives the one-batch SAM with either reader at
 #           the default tie-break: a single read's id is its index in the
@@ -721,14 +720,10 @@ mem_cli_mem "$tier" "$(out pairs_nosingle)" -p -I 300,30 "$ref" "$work/pairs_nos
 mem_cli_mem "$tier" "$(out pairs_2file)" -I 300,30 "$ref" "$work/pairs_r1.fq" "$work/pairs_r2.fq"
 mem_cli_same_file "-p interleaved equals two files" "$(out pairs_2file)" "$(out pairs_nosingle)"
 # -K 300: 300 bases at the single read (3 reads), so the even-count cut fell between qq/1 and qq/2.
-# The four runs compared below (-K 300 and -K 50, each with both readers) use --tie-break name:
-# the default tie-break ids move with the cut on input that mixes pairs and single reads, so
-# only the name-seeded ids make their SAMs equal by construction, not just because these reads
-# each have one best placement.
-mem_cli_mem "$tier" "$(out pairs_k)" -p -K 300 --tie-break name -I 300,30 "$ref" "$work/pairs.fq"
+mem_cli_mem "$tier" "$(out pairs_k)" -p -K 300 -I 300,30 "$ref" "$work/pairs.fq"
 mem_cli_expect "-p -K 300 splits no pair at the batch cut: only the single read lacks 0x1" "single " \
     "$(unpaired_names "$(out pairs_k)")"
-mem_cli_mem "$tier" "$(out pairs_k_legacy)" --legacy-reader -p -K 300 --tie-break name -I 300,30 "$ref" "$work/pairs.fq"
+mem_cli_mem "$tier" "$(out pairs_k_legacy)" --legacy-reader -p -K 300 -I 300,30 "$ref" "$work/pairs.fq"
 mem_cli_same_file "--legacy-reader -p -K 300 gives the default reader's SAM" \
     "$(out pairs_k)" "$(out pairs_k_legacy)"
 # --meth tags read 1 and read 2 by adjacency within a batch, so a split mate took read 1's.
@@ -739,13 +734,14 @@ mem_cli_expect "--meth -p -K 300: qq/2 is converted as read 2" GA \
     "$(mem_cli_tag "$(mem_cli_primary "$(out pairs_meth)" qq 2)" XR)"
 # -K 50, below the read length: a batch is full at its first read. The cut then falls after
 # that read's mate, or before the next read when it has none (the single read), never
-# between qq/1 and qq/2. -I fixes the insert size and --tie-break name the tie-break ids, the
-# two things a cut can change, so the records are those of -K 300.
-mem_cli_mem "$tier" "$(out pairs_k50)" -p -K 50 --tie-break name -I 300,30 "$ref" "$work/pairs.fq"
+# between qq/1 and qq/2. -I fixes the insert size, the one thing a cut can change, so the
+# records are those of -K 300. (tie_break_name.sh checks the default tie-breaks on mixed
+# input whose reads do have ties.)
+mem_cli_mem "$tier" "$(out pairs_k50)" -p -K 50 -I 300,30 "$ref" "$work/pairs.fq"
 mem_cli_expect "-p -K 50 splits no pair: only the single read lacks 0x1" "single " \
     "$(unpaired_names "$(out pairs_k50)")"
 mem_cli_same_file "-p -K 50 gives the -K 300 SAM" "$(out pairs_k)" "$(out pairs_k50)"
-mem_cli_mem "$tier" "$(out pairs_k50_legacy)" --legacy-reader -p -K 50 --tie-break name -I 300,30 "$ref" "$work/pairs.fq"
+mem_cli_mem "$tier" "$(out pairs_k50_legacy)" --legacy-reader -p -K 50 -I 300,30 "$ref" "$work/pairs.fq"
 mem_cli_same_file "--legacy-reader -p -K 50 gives the default reader's SAM" \
     "$(out pairs_k50)" "$(out pairs_k50_legacy)"
 mem_cli_mem "$tier" "$(out pairs_meth_k50)" --meth -p -K 50 -I 300,30 "$mref" "$work/pairs.fq"

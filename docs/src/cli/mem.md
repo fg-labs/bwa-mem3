@@ -373,17 +373,20 @@ pairs and unpaired reads (see
 [`-p` split a pair at a batch boundary](../whats-different/correctness.md#-p-split-a-pair-at-a-batch-boundary-after-an-unpaired-read-pr-971)).
 
 Almost all of that is output shaping: the two targets differ from each other, and
-from the default, only in tags and header. The exception is the records on which
-bwa and bwa-mem2 themselves emit different alignments. bwa-mem2 advertises output
-identical to bwa, and two such records are known — both places where its port is
+from the default, only in tags and header, with two exceptions. One separates only
+the default from both targets: on `-p` input that mixes pairs and unpaired reads,
+the targets keep the upstreams' tie-breaks and the default
+[does not](../whats-different/correctness.md#smartpe-template-ids). The other is
+the records on which bwa and bwa-mem2 themselves emit different alignments. bwa-mem2
+advertises output identical to bwa, and two such records are known — both places where its port is
 not faithful — so on each of them `--compat=bwa-mem` reproduces bwa,
 `--compat=bwa-mem2` reproduces bwa-mem2, and the default path takes bwa's answer,
 the principled one: without `--compat`, bwa-mem3 is bwa-mem2 plus bug fixes (see
 [Modes → Plain](../whats-different/modes.md)). A `--compat=bwa-mem2` that returned
 bwa's alignment there would not be a weaker guarantee, it would be a false one.
 
-The first is the last row above. When the chain weight filter drops *every*
-chain for a read, bwa reports zero survivors and the read goes out unmapped,
+The first of those records is the last row above. When the chain weight filter
+drops *every* chain for a read, bwa reports zero survivors and the read goes out unmapped,
 while bwa-mem2's seqid-range bookkeeping rebuilds a count of one for the
 emptied array and aligns the read from the chain it just rejected
 ([#310](https://github.com/fg-labs/bwa-mem3/issues/310) for background;
@@ -764,11 +767,14 @@ Input with only pairs is batched exactly as without this rule.
 
 bwa and bwa-mem2 cut a `-p` batch at an even read count instead, which splits
 pairs after an unpaired read; this fix applies under `--compat` too. What it
-changes in the output, and how the batch size can still move equal-score
-tie-breaks on input that mixes pairs and unpaired reads (unless
-[`--tie-break name`](#--tie-break-str--what-seeds-equal-score-tie-breaks) is
-given), is described in
+changes in the output is described in
 [Correctness fixes](../whats-different/correctness.md#-p-split-a-pair-at-a-batch-boundary-after-an-unpaired-read-pr-971).
+
+On input that mixes pairs and unpaired reads, the
+[default tie-breaks](#--tie-break-str--what-seeds-equal-score-tie-breaks) use a
+template's position in the input, so the batch size changes the output only
+through the per-batch insert-size estimate, which `-I` fixes. Under `--compat`
+they use bwa's per-batch numbering instead, which the batch size does change.
 
 #### `-5` — leftmost-coordinate primary
 
@@ -2578,12 +2584,16 @@ id:
 
 - **`index`** (default) — the read's position in the input: the read index for
   single-end, the pair index for paired-end. This is what bwa and bwa-mem2 do, so
-  default output is byte-identical to them. The position comes from a counter over
-  the whole input, so `-K` and `-t` do not change it (except with `-p` input that
-  mixes single and paired reads, where each batch numbers its single reads first),
-  but the same read can land on a different copy of a repeat when the input is
-  reordered, subset, or sharded: realigning a subset of reads does not reproduce
-  their tied placements from the full run.
+  the default makes the same choices as they do, except on `-p` input that mixes
+  pairs and single reads (below). The position comes from a counter over
+  the whole input, so `-K` and `-t` do not change it, but the same read can land on
+  a different copy of a repeat when the input is reordered, subset, or sharded:
+  realigning a subset of reads does not reproduce their tied placements from the
+  full run. With `-p` input that mixes pairs and single reads, the position counts
+  templates, a pair or a single read each. bwa and bwa-mem2 number each batch's
+  single reads before its pairs there, so their ids depend on `-K`; `--compat`
+  keeps that numbering. See
+  [Correctness fixes](../whats-different/correctness.md#smartpe-template-ids).
 - **`name`** — a hash of the read name. A read then makes the same choice wherever
   it sits in the input: reordered, subset or sharded input places it identically.
   Both mates share a name (a trailing `/` and digit is stripped on input), so a

@@ -860,7 +860,7 @@ mem_opt_t *mem_opt_init()
      * away -- and a default that important should be visible where the others
      * are set. */
     o->proper_pair_from_emitted = 0;
-    o->tie_break_mode = MEM_TIE_BREAK_INDEX;       /* --tie-break index: bwa's input-position seed */
+    o->tie_break_mode = MEM_TIE_BREAK_INDEX;       /* --tie-break index: seeded by input position */
     o->md_mode      = MEM_MD_FULL;                 /* --md default: literal MD */
     bwa_fill_scmat(o->a, o->b, o->mat);
     mem_opt_fill_meth_mat(o);
@@ -5932,7 +5932,6 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
     int64_t pcnt = 0;
     int start = round_start;
     int end = item_end;
-    int pos = start >> 1;
 
     // Batched mate-rescue SW (mem_sam_pe_batch_pre/run/post -> kswv). The
     // legacy scalar mem_sam_pe path was removed with the pre-AVX2 tiers.
@@ -5956,8 +5955,7 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
                                     &w->regs[i + 2 * RESCUE_PF_DIST]);
         mem_sam_pe_batch_pre(w->opt, mem_aln_bns(w),
                              mem_aln_pac(w), w->pes,
-                             mem_tie_break_id(w->opt, w->seqs[i].name,
-                                              (w->n_processed >> 1) + pos++),
+                             mem_tie_break_id(w->opt, w->seqs[i].name, mem_index_id(w, i)),
                              &w->seqs[i],
                              &w->regs[i],
                              &w->mmc,
@@ -5988,7 +5986,6 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
 
     // post-processing
     gcnt = 0;
-    pos = start >> 1;
     kswr_t *myaln = aln;
     if (lazy) mem_pe_lazy_post_begin(lazy, w->opt, &w->mmc, tid, aln, pcnt);
     for (int i=start; i< end; i+=2)
@@ -6008,8 +6005,7 @@ static __attribute__((noinline)) int worker_sam_pe_round(worker_t *w, int seqid,
         }
         mem_sam_pe_batch_post(w->opt, mem_aln_bns(w),
                               mem_aln_pac(w), w->pes,
-                              mem_tie_break_id(w->opt, w->seqs[i].name,
-                                               (w->n_processed >> 1) + pos++),
+                              mem_tie_break_id(w->opt, w->seqs[i].name, mem_index_id(w, i)),
                               &w->seqs[i],
                               &w->regs[i],
                               &myaln,
@@ -6060,7 +6056,7 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
              * Pure hint -> byte-identical. */
             if (i + 1 < seqid + batch_size && w->regs[i+1].n > 0)
                 mem_prefetch_cigar_ref(mem_aln_bns(w), mem_aln_pac(w), w->regs[i+1].a[0].rb);
-            const int64_t mark_id = mem_tie_break_id(w->opt, w->seqs[i].name, w->n_processed + i);
+            const int64_t mark_id = mem_tie_break_id(w->opt, w->seqs[i].name, mem_index_id(w, i));
             mem_mark_primary_se_rec(w->opt, w->regs[i].n, w->regs[i].a, mark_id);
             if (w->opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(w->opt->T, &w->regs[i]);
             mem_seed_capped_sub(&w->regs[i], w->opt->a);  /* --extend-csub (no-op when off) */
