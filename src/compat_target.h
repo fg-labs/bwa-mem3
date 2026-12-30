@@ -133,13 +133,15 @@ typedef struct compat_target_t {
      * contract and this is one of its alignments (fg-labs/bwa-mem3#469). */
     int sa_sentinel_drop_offset;
 
-    /* The target has bwa's -u option: XB:Z, the alternative-hit list with each
-     * hit's alignment score and MAPQ appended. bwa added it in 0.7.18
-     * (bwamem.c:963, bwamem_extra.c:155), after bwa-mem2 forked at 0.7.17, so
-     * bwa-mem2 v2.2.1 has no -u at all. With 0 here, -u has no counterpart in
-     * the target's output, and the --compat divergence guard refuses it (or,
-     * under --compat-allow-divergent, warns and writes XB anyway). */
-    int has_xb;
+    /* The target has the two output-shaping mem options bwa added in 0.7.18,
+     * after bwa-mem2 forked at 0.7.17: -u (XB:Z, the alternative-hit list with
+     * each hit's alignment score and MAPQ appended; bwamem.c:963,
+     * bwamem_extra.c:155) and -z (the score ratio that cuts that list).
+     * bwa-mem2 v2.2.1 has neither: it always writes XA:Z, cut at a fixed 0.80.
+     * With 0 here, -u and a -z other than 0.80 have no counterpart in the
+     * target's output, and the --compat divergence guard refuses them (or,
+     * under --compat-allow-divergent, warns and applies them anyway). */
+    int has_bwa_0718_opts;
 } compat_target_t;
 
 /* The `off` row: bwa-mem3's own native output. Never NULL on any mem_opt_t

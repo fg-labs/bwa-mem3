@@ -92,7 +92,8 @@
 #             equal copies); -N 2 keeps the first such chain: the primary and
 #             the one XA hit are two different copies of R.
 #   -h -z -a  inR's two other copies are not in XA at -h 1 (HN 2); inS's ctg2
-#             hit (75) is in XA at -z 0.75, not at -z 0.76; -a writes it as a
+#             hit (75) is in XA at -z 0.75 (also under --compat=bwa-mem, and
+#             forced under --compat=bwa-mem2), not at -z 0.76; -a writes it as a
 #             secondary record, ctg2:2101 100M NM 5 AS 75, beside the primary
 #             ctg1:3101 100M NM 0 AS 100, and inR's two other
 #             copies as secondaries (primary and secondaries the three copies).
@@ -274,6 +275,8 @@ runs=(
     "h1|-h 1"
     "z75|-z 0.75"
     "z76|-z 0.76"
+    "z75mem|--compat=bwa-mem -z 0.75"
+    "z75mem2|--compat=bwa-mem2 -z 0.75 --compat-allow-divergent"
     "xa|-a"
     "intractg|-x intractg"
     "pacbio|-x pacbio"
@@ -353,6 +356,11 @@ for tier in $(mem_cli_tiers); do
     rec="$(mem_cli_primary "$(s h1)" inR)"
     mem_cli_expect "$tier: -h 1 inR XA HN" " 2" "$(mem_cli_tag "$rec" XA) $(mem_cli_tag "$rec" HN)"
     mem_cli_expect "$tier: -z 0.75 inS XA" "ctg2,+2101,100M,5;" "$(mem_cli_tag "$(mem_cli_primary "$(s z75)" inS)" XA)"
+    # The ratio takes effect where --compat accepts -z, and where it is forced.
+    mem_cli_expect "$tier: --compat=bwa-mem -z 0.75 inS XA" "ctg2,+2101,100M,5;" \
+        "$(mem_cli_tag "$(mem_cli_primary "$(s z75mem)" inS)" XA)"
+    mem_cli_expect "$tier: forced --compat=bwa-mem2 -z 0.75 inS XA" "ctg2,+2101,100M,5;" \
+        "$(mem_cli_tag "$(mem_cli_primary "$(s z75mem2)" inS)" XA)"
     # An absent primary also gives an empty XA, so require the one primary first.
     # shellcheck disable=SC2016 # an awk condition: its $n are awk fields
     mem_cli_expect "$tier: -z 0.76 inS exactly one primary" 1 \
