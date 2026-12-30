@@ -35,6 +35,7 @@ struct BamRecScratch {
     uint32_t *cigar = nullptr; size_t cigar_cap = 0;   // in uint32 ops
     char     *seq   = nullptr; size_t seq_cap   = 0;   // in bytes (incl NUL)
     char     *qual  = nullptr; size_t qual_cap  = 0;   // in bytes
+    int      *mapq  = nullptr; size_t mapq_cap  = 0;   // one per hit of the read (--chimera-qc)
     /* Grow-only kstrings for the MC:Z (mate CIGAR, ~every paired record) and
      * SA:Z (other primary hits, multi-mapping records) aux tags. Reset .l = 0
      * per record and reused; the buffer persists so building them is no longer
@@ -44,7 +45,8 @@ struct BamRecScratch {
     uint32_t *ensure_cigar(size_t n) { return grow(cigar, cigar_cap, n); }
     char     *ensure_seq(size_t n)   { return grow(seq,   seq_cap,   n); }
     char     *ensure_qual(size_t n)  { return grow(qual,  qual_cap,  n); }
-    ~BamRecScratch() { free(cigar); free(seq); free(qual); free(mc.s); free(sa.s); }
+    int      *ensure_mapq(size_t n)  { return grow(mapq,  mapq_cap,  n); }
+    ~BamRecScratch() { free(cigar); free(seq); free(qual); free(mapq); free(mc.s); free(sa.s); }
 
     /* Manages raw memory with a custom destructor: delete copies so an accidental
      * copy can't double-free. Only ever used as a static thread_local (never
@@ -57,7 +59,7 @@ struct BamRecScratch {
 private:
     /* Grow `buf` to hold at least `n` elements, returning it (or nullptr).
      *
-     * One implementation for all three buffers so a hardening fix cannot land on
+     * One implementation for all four buffers so a hardening fix cannot land on
      * some of them and not the others. Two properties the previous per-buffer
      * one-liners lacked:
      *

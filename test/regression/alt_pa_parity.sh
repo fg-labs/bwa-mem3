@@ -39,9 +39,9 @@
 # default_hd_parity.sh and meth_sam_output.sh hard-fail rather than SKIP.
 #
 # Scope: the DEFAULT path only -- mem_aln2sam vs mem_aln_to_bam. The third
-# writer, meth_mem_aln_to_bam (src/meth_bam.cpp), carries its own copy of the
-# aux-tag block and is covered by meth_alt_pa_parity.sh next door, whose fixture
-# additionally has to be bisulfite-converted to reach it.
+# writer, meth_mem_aln_to_bam (src/meth_bam.cpp), shares the --bam aux-tag
+# block (bam_writer_append_aln_tags) and is covered by meth_alt_pa_parity.sh
+# next door, whose fixture additionally has to be bisulfite-converted to reach it.
 #
 # The same fixture also checks how the `.alt` reader ends its last line: a bare
 # name with no final newline still marks that contig ALT, in the default mode and
