@@ -1304,19 +1304,8 @@ What changes, by input:
 - **`-p` with both pairs and unpaired reads:** the pairs that were split are now paired, and
   since the cuts move, two more things can change. The pairs of the batches on either side of a
   moved cut can change through the insert-size estimate (`mem_pestat`, fixed by `-I`). And
-  default tie-break ids can change, as described next.
-
-A batch aligns its single reads before its pairs and numbers them in that order, so the default
-tie-break id (`--tie-break index`) of a read in a batch that holds both kinds depends on what
-shares its batch. With `g` the read's index in the whole input (the first mate's, for a pair), a
-pair's id is `(g + s) >> 1`, where `s` counts the single reads that follow it in its batch, and a
-single read's id is `g - 2p`, where `p` counts the pairs that precede it in its batch. So a pair
-followed by no single read in its batch, and a single read preceded by no pair in its batch,
-keep the same id at any cut, as does every read of a batch of only pairs or only single reads.
-For the others the id moves with the batch size, which was already so before this fix. A read
-with several equal-score placements can then get another of them as primary, and another order
-of its `XA` entries: a choice among equal-score placements, not a change of score.
-`--tie-break name` seeds that choice from the read name instead, which no cut can move.
+  default tie-break ids could change with the cut. They no longer do, except under `--compat`:
+  see [the next entry](#smartpe-template-ids).
 
 This applies under both `--compat` targets too: there, `-p` input that holds both pairs and
 unpaired reads (for example after trimming dropped some mates) differs from bwa and bwa-mem2,
@@ -1330,6 +1319,35 @@ the batches classify as the whole input does) and the `-p -K 300` and `-p -K 50`
 `test/regression/mem_io_cli.sh` (with both readers and under `--meth`; also `-p` input with no
 pair, one read of it with three equal-score placements, at `-K 50` against one batch). `test/fr_fastq_diff_test.c` and the unit test give records
 back to the parser at buffer sizes below a record.
+
+## Default tie-breaks on mixed `-p` input depended on the batch size ([#1058](https://github.com/fg-labs/bwa-mem3/pull/1058)) {#smartpe-template-ids}
+
+By default, a choice among equal-score placements is seeded with the read's position in the input
+(`--tie-break index`). With `-p` input that holds both pairs and unpaired reads, that position
+depended on where the batches were cut: like bwa and bwa-mem2, `mem` numbered each batch's single
+reads first and its pairs after them. Another `-K`, or another `-t` without `-K`, could then make
+another of a read's equal-score placements the primary, and reorder its `XA` entries.
+
+The position now counts templates, a pair or a single read each, over the whole input
+(`mem_index_id`). No cut can move it, so with the insert size fixed by `-I`, mixed `-p` input
+gives the same records at any `-K`, with either reader and under `--meth`. Without `-I`, the
+per-batch insert-size estimate still depends on the cuts, as for paired files.
+
+What changes, by input:
+
+- **Only pairs, only single reads, or no `-p`:** nothing. The template count is then the pair
+  index or the read index that was already used.
+- **`-p` with both pairs and unpaired reads:** reads with equal-score placements, or pairs with
+  equally good pairings, can get another of them, once. The choice is among ties, but what
+  follows from it can change too, as [between any two seeds](../cli/mem.md#--tie-break-str--what-seeds-equal-score-tie-breaks).
+- **`--compat`:** nothing. Both targets keep the upstream numbering, so where the batches are
+  the upstream's (always, when the input fits in one batch) mixed `-p` input still matches it. The
+  output there still depends on `-K`, as the upstream's does.
+- **`--tie-break name`:** nothing.
+
+Pinned by `test/regression/tie_break_name.sh` (mixed input at several `-K`, both readers and
+`--meth`, and against runs of pairs only and of single reads only) and
+`test/unit/test_tie_break_id.cpp`.
 
 ## A stray `>`, `@` or `+` at a `--meth` seed line start broke the seed index (PR #1035) {#meth-seed-record-marker}
 
@@ -1684,6 +1702,7 @@ shipped, because parity with that release is its contract (see
 | An empty read was written with an empty SEQ column | [#1008](https://github.com/fg-labs/bwa-mem3/pull/1008) | — | fork-only, also under `--compat` (zero-length reads only: SEQ is now `*`, as `--bam` already wrote, where bwa and bwa-mem2 write an empty column that htsjdk rejects; every read with bases byte-identical) |
 | A non-`@` line of the `.hdr`/`.dict` sidecar was copied into the header | [#1011](https://github.com/fg-labs/bwa-mem3/pull/1011) | — | fork-only, not under `--compat` (which ignores the sidecar); only a sidecar with a line that does not start with `@`, or that starts with a UTF-8 byte-order mark, changes; an all-`@` sidecar, and every run without one, byte-identical |
 | `-p` split a pair at a batch boundary after an unpaired read | [#971](https://github.com/fg-labs/bwa-mem3/pull/971) | [bwa#403](https://github.com/lh3/bwa/issues/403) | fork-only, also under `--compat` (`-p` input with both pairs and unpaired reads only; interleaved input with only pairs, `-p` input with no pair, and every run without `-p`, byte-identical) |
+| Default tie-breaks on mixed `-p` input depended on the batch size | [#1058](https://github.com/fg-labs/bwa-mem3/pull/1058) | — | fork-only, not under `--compat` (`-p` input with both pairs and unpaired reads only, and there only reads or pairs with equal-score choices; every other input byte-identical) |
 | A stray `>`, `@` or `+` at a `--meth` seed line start broke the seed index | [#1035](https://github.com/fg-labs/bwa-mem3/pull/1035) | — | fork-only (`index --meth` only; a reference with one of these inside a sequence line at an offset that is a multiple of 100, which gave a seed index `mem --meth` refused or failed to build, now gets `N` there in the seed; every seed index `mem --meth` loaded before, the original-alphabet index and plain `mem` byte-identical by construction) |
 | A FASTA header with a blank after `>` broke `index --meth` | [#1036](https://github.com/fg-labs/bwa-mem3/pull/1036) | — | fork-only, also under `--compat` (`index` of a reference with a header like `> chr1 desc` only: the `.ann` line loses a blank and the loaded name and annotation are unchanged, `mem --meth` now accepts the index, a blanks-only header now loads as `(null)`; every other reference's index byte-identical by construction, malformed names starting with a NUL byte aside) |
 | Seed extension accepted gap costs the vector kernels cannot hold | [#989](https://github.com/fg-labs/bwa-mem3/pull/989) | — | fork-only, also under `--compat` (only where a gap's `o + e` exceeds 255, or `min(h0, 1) + 32640` for the 16-bit tier: those pairs now take the next tier, the scalar kernel last; at `o + e <= 255`, the defaults included, every pair with a seed score `h0 >= o + e - 32640` keeps its routing and output, which covers all output without `--meth`; a `--meth` seed score below that now takes the scalar kernel) |

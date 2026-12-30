@@ -105,7 +105,8 @@ The exhaustive per-PR record is git history and the [GitHub PR list](https://git
   tie-breaks (which equal-score alignment is primary, which equally good pairing
   is emitted) from a hash of the read name instead of the read's position in the
   input, so reordered, subset or sharded input places each read the same way.
-  The default matches bwa and bwa-mem2; `name` is a hard error with `--compat`
+  The default matches bwa and bwa-mem2, except on `-p` input that mixes pairs and
+  single reads ([#1058](correctness.md#smartpe-template-ids)); `name` is a hard error with `--compat`
   (overridable via `--compat-allow-divergent`). See
   [CLI → mem `--tie-break`](../cli/mem.md#--tie-break-str--what-seeds-equal-score-tie-breaks).
 

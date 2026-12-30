@@ -42,6 +42,7 @@ TEST_CASE("compat target `off` is bwa-mem3's native output") {
     // bwa-mem2 target keeps bwa-mem2's dropped walk offset.
     CHECK(t->sa_sentinel_drop_offset == 0);
     CHECK(t->has_bwa_0718_opts == 1);   // -u and -z, as in bwa
+    CHECK(t->smartpe_batch_ids == 0);   // #972: -p ids count templates over the input
     // `off` pins the one canonical default. It used to be NULL, meaning "each
     // path keeps whatever it emits" -- which was a different string on the SAM
     // text and BAM paths until #288 unified them.
@@ -73,6 +74,7 @@ TEST_CASE("compat target `bwa-mem2` matches bwa-mem2 v2.2.1") {
     // bwa-mem2 counterpart and the --compat divergence guard refuses -u and a
     // -z other than 0.80.
     CHECK(t->has_bwa_0718_opts == 0);
+    CHECK(t->smartpe_batch_ids == 1);   // #972: single reads, then pairs, per batch
 }
 
 TEST_CASE("compat target `bwa-mem` matches bwa 0.7.19") {
@@ -97,11 +99,12 @@ TEST_CASE("compat target `bwa-mem` matches bwa 0.7.19") {
     // is a target enum rather than a flag bit.
     CHECK(t->emit_mq == 1);
     CHECK(t->emit_hn == 0);
-    // #310: THE field that is not output shaping. bwa returns 0 survivors and
+    // #310: not output shaping. bwa returns 0 survivors and
     // leaves the read unmapped; modelling that is the whole point of the row.
     CHECK(t->chain_flt_resurrect_empty == 0);
     CHECK(t->sa_sentinel_drop_offset == 0);   // #469: bwa's bwt_sa keeps it
     CHECK(t->has_bwa_0718_opts == 1);   // bwa 0.7.18+ has -u (bwamem.c:963) and -z
+    CHECK(t->smartpe_batch_ids == 1);   // #972: single reads, then pairs, per batch
 }
 
 TEST_CASE("bwa and bwa-mem2 rows differ exactly where the upstreams do") {

@@ -118,8 +118,12 @@ typedef struct {
 	void          *frks, *frks2;
 	/* Reads of this input the process step has taken so far, which is the
 	 * index of its next read: the base of the read ids that feed the
-	 * tie-break hashes. With one input, the run's read count. */
+	 * tie-break hashes, except where n_templates is. With one input, the
+	 * run's read count. */
 	int64_t n_processed;
+	/* The same count in templates (a pair or a single read), kept under -p
+	 * only: the base of the read ids there when mem_ids_by_template holds. */
+	int64_t n_templates;
 	/* --- pestat cohort slicing (see ktp_aux_t for the run-wide settings) ---
 	 * Step 0: the cohort being read. */
 	int64_t cohort_bases;       /* bases of the current cohort read so far */
