@@ -44,9 +44,8 @@ on:
       - 'proto/avx2-kswv-**'
       - 'proto/avx512-kswv-**'
   pull_request:
-    branches:
-      - 'main'
-      - 'proto/neon-kswv-**'
+    # PRs to main only: not stacked PRs, nor PRs to devel-aln.
+    branches: [main]
     paths:
       - 'src/**'
       - 'ext/sse2neon'
