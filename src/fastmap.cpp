@@ -124,6 +124,7 @@ static inline void mem_batch_purge(void)
 #include "bwa_shm.h"
 #include "bwa_hugepages.h"
 #include "fast_reader_bseq.h"
+#include "aln_input.h"
 #include "bseq_pairing.h"
 #include "read_pack.h"   /* reads held two bits a base (BWA3_READS_2BIT) */
 #include "rescue_band.h"
@@ -1425,6 +1426,36 @@ void mem_meth_project_read(bseq1_t *s, int is_r2, read_arena_t *orig_arena)
     }
 }
 
+/* Refuse a SAM, BAM or CRAM input, which the FASTQ parsers would read as
+ * junk records (aln_input.h has the rule). Runs once per stream, in its first
+ * read step: the bytes looked at are the parser's own first buffer, which it
+ * then parses, so nothing is read twice or lost on a pipe. It is not done when
+ * the input is opened, which must not wait on a pipe for more than the codec
+ * sniff (fast_reader_dopen). The error is raised, or held, as the reader's own. */
+static void mem_check_inputs(const mem_stream_t *st, int legacy_reader)
+{
+    const char *const fn[2] = { st->fn1, st->fn2 };
+    void *const ks[2] = { legacy_reader ? (void *)st->ks  : st->frks,
+                          legacy_reader ? (void *)st->ks2 : st->frks2 };
+    for (int k = 0; k < 2 && ks[k] != NULL; ++k) {
+        const unsigned char *buf = NULL;
+        int at_end = 0;
+        const int64_t n = legacy_reader ? kseq_peek(ks[k], &buf, &at_end)
+                                        : fast_kseq_peek(ks[k], &buf, &at_end);
+        if (n < 0) return;   /* a decode error: the read that follows reports it */
+        const char *fmt = aln_input_format(buf, (size_t)n, at_end);
+        if (fmt == NULL) continue;
+        char msg[PATH_MAX + 512];
+        snprintf(msg, sizeof msg,
+                 "input `%s' is %s, not FASTQ or FASTA. Convert it with samtools: "
+                 "`samtools fastq in.%s | bwa-mem3 mem [your options] -p ref.fa -' for paired reads "
+                 "(run `samtools collate' first if mates are not adjacent), without -p for single-end reads",
+                 fn[k], fmt, aln_input_ext(fmt));
+        bseq_diag_fatal(__func__, msg);
+        return;
+    }
+}
+
 /* The pipeline's read step (step 0): read the next slice, or the next whole
  * cohort, into a new item. With pr (the first-slice prefetch, on its thread,
  * with pr->diag installed), a held-back input error abandons the read (NULL)
@@ -1550,6 +1581,16 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
             if (ramped < slice_target) slice_target = ramped;
         }
 
+        err_fatal_reader_source(opt->source);
+        if (!st->inputs_checked) {
+            st->inputs_checked = 1;
+            mem_check_inputs(st, aux->legacy_reader);
+            if (pr != NULL && pr->diag.fatal) {   /* held back, as below */
+                free(ret);
+                return NULL;
+            }
+        }
+
         int64_t sz = 0;
         /* ONE arena per cohort, not per read call. The accumulator below copies
          * only the bseq1_t structs into the stream's cohort_seqs and shares name/seq/qual
@@ -1566,7 +1607,6 @@ static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
          * references. */
         ret->read_arena = st->cohort_arena;
         const int smart_pair = (opt->flag & MEM_F_SMARTPE) != 0;
-        err_fatal_reader_source(opt->source);
         ret->seqs = aux->legacy_reader
             ? bseq_read_orig(slice_target, &ret->n_seqs, st->ks, st->ks2, &sz, &ret->read_arena,
                              smart_pair, &st->legacy_held)

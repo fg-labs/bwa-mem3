@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "FMI_search.h"
+#include "aln_input.h"
 #include "bntseq.h"
 #include "bwa_shm.h"
 #include "fast_reader.h"
@@ -137,6 +138,29 @@ static void *pestat_kopen(const char *fn, int *fd)
     return NULL;
 }
 
+/* 0, or -1 after printing an ERROR: line if either input is SAM, BAM or CRAM,
+ * by the rule mem uses (aln_input.h) on the parser's first buffer. Call it
+ * before the first record is read. A decode error is left to that read. */
+static int pestat_refuse_alignments(const char *fn1, void *ks1, const char *fn2, void *ks2)
+{
+    const char *const fn[2] = { fn1, fn2 };
+    void *const ks[2] = { ks1, ks2 };
+    for (int k = 0; k < 2; ++k) {
+        const unsigned char *buf = NULL;
+        int at_end = 0;
+        const int64_t n = fast_kseq_peek(ks[k], &buf, &at_end);
+        if (n < 0) return 0;
+        const char *fmt = aln_input_format(buf, (size_t)n, at_end);
+        if (fmt == NULL) continue;
+        fprintf(stderr, "ERROR: input '%s' is %s, not FASTQ or FASTA. Convert it with samtools: "
+                        "'samtools fastq -1 R1.fq -2 R2.fq -0 /dev/null -s /dev/null in.%s' "
+                        "(run 'samtools collate' first if mates are not adjacent)\n",
+                fn[k], fmt, aln_input_ext(fmt));
+        return -1;
+    }
+    return 0;
+}
+
 /* Read both inputs once and return the sample, sorted by pestat_pair_less.
  * Returns 0, or -1 after printing an ERROR: line. *n_read gets the pairs read,
  * and ids[0..1] the fstat of what each mate's descriptor reads (zeroed when it
@@ -184,7 +208,8 @@ static int pestat_sample_inputs(const char *fn1, const char *fn2, const pestat_s
     memset(&diag, 0, sizeof(diag));
     bseq_diag_install(&diag);
     *n_read = 0;
-    for (;;) {
+    rc = pestat_refuse_alignments(fn1, ks1, fn2, ks2);
+    while (rc == 0) {
         int n = 0;
         int64_t bases = 0;
         read_arena_t *arena = NULL;
@@ -233,7 +258,7 @@ static int pestat_sample_inputs(const char *fn1, const char *fn2, const pestat_s
         for (int i = 0; i < n; ++i) free(seqs[i].comment);
         free(seqs);
         if (arena != NULL) read_arena_destroy(arena);
-        if (n == 0 || rc != 0) break;
+        if (n == 0) break;
     }
     bseq_diag_install(NULL);
     bseq_diag_free(&diag);

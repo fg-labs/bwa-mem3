@@ -116,6 +116,7 @@ typedef struct {
 	int            legacy_held;
 	fast_reader_t *fr1, *fr2;
 	void          *frks, *frks2;
+	int            inputs_checked;   /* mem_check_inputs has run */
 	/* Reads of this input the process step has taken so far, which is the
 	 * index of its next read: the base of the read ids that feed the
 	 * tie-break hashes, except where n_templates is. With one input, the

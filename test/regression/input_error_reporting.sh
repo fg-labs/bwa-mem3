@@ -71,6 +71,15 @@
 #   - --legacy-reader with a .gz mate cut short and an intact other mate
 #     (zlib reports the cut as end of file): exit 1 with the decode error
 #     for the cut file last, not "fewer sequences";
+#   - a .gz with a wrong length trailer, single-end, with -p and as the 2nd
+#     file, under both readers: exit 1 with the decode error last;
+#   - SAM (with and without a header, gzipped, a header alone, and alignment
+#     lines longer than the reader's first buffer), BAM and CRAM as read input
+#     (#1045), as a file, on stdin, as the 2nd file and with -p, under both
+#     readers: exit 1 with an error last that names the file, however long its
+#     path, and its format;
+#     gzip, BGZF and piped FASTQ, an empty file, and FASTQ whose first read is
+#     named HD, SQ, RG, PG or CO with a tag comment are still accepted;
 #   - where the held lines print: a settings warning after the index load
 #     and before the pipeline set-up ends, the first `read_chunk` line, and
 #     the `[M::kt_pipeline] read N sequences` line text unchanged;
@@ -560,6 +569,30 @@ read_ahead_ran() { # <label> [the -v 4 workers line]
 }
 expect "truncated gzip input" 1 "$E1" fatal -- -v 4 "$R" "$W/trunc.fq.gz"
 read_ahead_ran "truncated gzip input"
+# A small .gz whose length trailer (ISIZE) is wrong. The decoder has taken all
+# its input by then, so the first buffer fails to decode, and a reader that
+# forgot that and read again would find a clean end of input: exit 0, no reads.
+{
+    head -c $((sz - 1)) "$W/good.fq.gz"
+    printf '\377'
+} > "$W/isize.fq.gz"
+if gzip -t "$W/isize.fq.gz" 2> /dev/null; then fail "the wrong-ISIZE fixture tests clean"; fi
+expect "wrong gzip length" 1 "$E1" fatal -- "$R" "$W/isize.fq.gz"
+expect "wrong gzip length, stdin" 1 "$E1" fatal -- "$R" - < "$W/isize.fq.gz"
+expect "wrong gzip length, -p" 1 "$E1" fatal -- -p "$R" "$W/isize.fq.gz"
+expect "wrong gzip length, 2nd file" 1 "$E2" fatal -- "$R" "$W/good.fq" "$W/isize.fq.gz"
+legacy_isize() { # <label> <mem args>
+    local label="wrong gzip length, --legacy-reader$1" rc=0
+    shift
+    "$BWA_MEM3" mem --legacy-reader "$@" > "$W/out.sam" 2> "$W/err.txt" || rc=$?
+    [[ $rc -eq 1 ]] || fail "$label: exit status $rc, expected 1"
+    [[ "$(tail -n 1 "$W/err.txt")" == '[gzread] '*'incorrect length check' ]] \
+        || fail "$label: the length error is not the last stderr line"
+    ok "$label"
+}
+legacy_isize "" "$R" "$W/isize.fq.gz"
+legacy_isize ", -p" -p "$R" "$W/isize.fq.gz"
+legacy_isize ", 2nd file" "$R" "$W/good.fq" "$W/isize.fq.gz"
 BWA_MEM3_BGZF_THREADS=0 expect "truncated BGZF input" 1 "$E1" fatal -- -v 4 "$R" "$W/trunc.bgzf.fq.gz"
 read_ahead_ran "truncated BGZF input" '[0000] bgzf_threads: 0 decode workers started'
 BWA_MEM3_BGZF_THREADS=2 expect "truncated BGZF input, decode workers" 1 "$E1" fatal -- -v 4 "$R" "$W/trunc.bgzf.fq.gz"
@@ -1101,6 +1134,100 @@ in_order "held lines print where they did" "$W/err.txt" \
     '* Threads used (compute): 1' \
     '[0000] read_chunk: ' \
     $'\t[0000][ M::kt_pipeline] read 20 sequences (2000 bp)...'
+
+# SAM, BAM and CRAM as read input (#1045): the FASTQ parsers would read a few
+# junk records from one and exit 0. Each is refused by both readers, as any
+# input, with the file named. The BAM is mem's own (so no samtools is needed)
+# and the CRAM is the start of one, which is all the check reads.
+"$BWA_MEM3" mem "$R" "$W/good.fq" > "$W/aln.sam" 2> /dev/null || fail "make the SAM input"
+"$BWA_MEM3" mem --bam=1 "$R" "$W/good.fq" > "$W/aln.bam" 2> /dev/null || fail "make the BAM input"
+grep -v '^@' "$W/aln.sam" > "$W/nohdr.sam" || fail "make the SAM input with no header"
+{
+    printf 'CRAM\003\000'
+    head -c 2000 /dev/zero
+} > "$W/aln.cram"
+gzip -c "$W/aln.sam" > "$W/aln.sam.gz"
+# A header and no reads, in one line; and alignment lines longer than either
+# reader's first buffer (16 KiB with --legacy-reader, 1 MiB without), so cut in
+# SEQ with no header, and in CIGAR after one header line.
+printf '@HD\tVN:1.6\n' > "$W/hdr.sam"
+awk 'BEGIN {
+    for (s = "ACGTACGTACGTACGT"; length(s) < 1200000; ) s = s s
+    printf "r1\t4\t*\t0\t0\t*\t*\t0\t0\t%s\t*\n", s
+}' > "$W/longseq.sam"
+awk 'BEGIN {
+    for (s = "10M1I10M1D"; length(s) < 1200000; ) s = s s
+    printf "@PG\tID:x\nr1\t0\tc\t1\t60\t%s\t*\t0\t0\tACGT\tIIII\n", s
+}' > "$W/longcigar.sam"
+long=$W/$(printf 'd%.0s' {1..200})/$(printf 'e%.0s' {1..200})
+mkdir -p "$long" || fail "make the long path"
+cp "$W/aln.bam" "$long/aln.bam" || fail "copy the BAM to the long path"
+refused() { # <file name in the error> <BAM|CRAM|SAM> -- the error line
+    local ext
+    ext=$(tr '[:upper:]' '[:lower:]' <<< "$2")
+    printf '%s' "[mem_check_inputs] input \`$1' is $2, not FASTQ or FASTA. Convert it with samtools:" \
+        " \`samtools fastq in.$ext | bwa-mem3 mem [your options] -p ref.fa -' for paired reads" \
+        " (run \`samtools collate' first if mates are not adjacent), without -p for single-end reads"
+}
+for rd in fast orig; do
+    flag=()
+    [[ $rd == orig ]] && flag=(--legacy-reader)
+    for in in aln.bam:BAM aln.cram:CRAM aln.sam:SAM nohdr.sam:SAM aln.sam.gz:SAM \
+        hdr.sam:SAM longseq.sam:SAM longcigar.sam:SAM; do
+        fn=$W/${in%:*} fmt=${in#*:}
+        expect "${in%:*} refused ($rd)" 1 "$(refused "$fn" "$fmt")" fatal -- ${flag[@]+"${flag[@]}"} "$R" "$fn"
+        expect "${in%:*} refused on stdin ($rd)" 1 "$(refused - "$fmt")" fatal -- \
+            ${flag[@]+"${flag[@]}"} "$R" - < "$fn"
+        expect "${in%:*} refused as the 2nd file ($rd)" 1 "$(refused "$fn" "$fmt")" fatal -- \
+            ${flag[@]+"${flag[@]}"} "$R" "$W/good.fq" "$fn"
+        expect "${in%:*} refused with -p ($rd)" 1 "$(refused "$fn" "$fmt")" fatal -- \
+            ${flag[@]+"${flag[@]}"} -p "$R" "$fn"
+    done
+    # A long path is printed whole (the read-ahead holds the message).
+    expect "BAM under a long path refused ($rd)" 1 "$(refused "$long/aln.bam" BAM)" fatal -- \
+        ${flag[@]+"${flag[@]}"} "$R" "$long/aln.bam"
+    # One message and exit 1 every time, with four workers.
+    for ((i = 0; i < 10; ++i)); do
+        rc=0
+        "$BWA_MEM3" mem -t 4 ${flag[@]+"${flag[@]}"} "$R" "$W/good.fq" "$W/aln.bam" > "$W/out.sam" 2> "$W/err.txt" || rc=$?
+        [[ $rc -eq 1 ]] || fail "BAM as the 2nd file, -t 4 ($rd), run $i: exit status $rc, expected 1"
+        [[ $(grep -cF '[mem_check_inputs]' "$W/err.txt") -eq 1 && "$(tail -n 1 "$W/err.txt")" == "$(refused "$W/aln.bam" BAM)" ]] \
+            || fail "BAM as the 2nd file, -t 4 ($rd), run $i: not one error, last on stderr"
+    done
+    ok "BAM as the 2nd file, -t 4 ($rd): exit 1 and one message on 10 runs"
+    # Accepted, with the records of the plain file: gzip, BGZF, and stdin from
+    # a pipe (the bytes looked at must reach the parser).
+    "$BWA_MEM3" mem ${flag[@]+"${flag[@]}"} "$R" "$W/good.fq" 2> /dev/null | grep -v '^@PG' > "$W/plain.sam" \
+        || fail "plain FASTQ ($rd)"
+    for fn in good.fq.gz good.bgzf.fq.gz pipe; do
+        rc=0
+        if [[ $fn == pipe ]]; then
+            cat "$W/good.fq" | "$BWA_MEM3" mem ${flag[@]+"${flag[@]}"} "$R" - > "$W/out.sam" 2> "$W/err.txt" || rc=$?
+        else
+            "$BWA_MEM3" mem ${flag[@]+"${flag[@]}"} "$R" "$W/$fn" > "$W/out.sam" 2> "$W/err.txt" || rc=$?
+        fi
+        [[ $rc -eq 0 ]] || fail "FASTQ accepted, $fn ($rd): exit status $rc"
+        grep -v '^@PG' "$W/out.sam" | cmp -s - "$W/plain.sam" || fail "FASTQ accepted, $fn ($rd): records differ"
+        ok "FASTQ accepted, $fn ($rd)"
+    done
+    rc=0
+    "$BWA_MEM3" mem ${flag[@]+"${flag[@]}"} "$R" "$W/empty.fq" > "$W/out.sam" 2> "$W/err.txt" || rc=$?
+    [[ $rc -eq 0 ]] || fail "an empty file ($rd): exit status $rc"
+    grep -q '^@SQ' "$W/out.sam" || fail "an empty file ($rd): no SAM header on stdout"
+    [[ $(grep -vc '^@' "$W/out.sam" || true) -eq 0 ]] || fail "an empty file ($rd): it gave records"
+    ok "an empty file is no reads ($rd)"
+    # FASTQ whose first header is, as a line, a SAM header line: a read named
+    # HD, SQ, ... with a tag in its comment (the form -C passes on).
+    for t in HD SQ RG PG CO; do
+        awk -v t="$t" 'NR == 1 { print "@" t "\tBC:Z:ACGT\tVN:1.6"; next } { print }' "$W/good.fq" > "$W/tagged.fq"
+        rc=0
+        "$BWA_MEM3" mem ${flag[@]+"${flag[@]}"} -C "$R" "$W/tagged.fq" > "$W/out.sam" 2> "$W/err.txt" || rc=$?
+        [[ $rc -eq 0 ]] || fail "FASTQ read named $t ($rd): exit status $rc"
+        [[ $(grep -vc '^@' "$W/out.sam") -eq 20 ]] || fail "FASTQ read named $t ($rd): not 20 records"
+        grep -q "^$t"$'\t.*\tBC:Z:ACGT\tVN:1.6$' "$W/out.sam" || fail "FASTQ read named $t ($rd): its record is missing"
+        ok "FASTQ read named $t with a tag comment ($rd)"
+    done
+done
 
 # held_stdin <label> <stderr line> <mem args> -- run mem on a stdin that is
 # still open long after its first reads; the error line must appear (the index

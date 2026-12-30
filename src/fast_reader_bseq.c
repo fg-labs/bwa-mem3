@@ -151,6 +151,12 @@ static void diag_hold_fatal(const char *where, const char *fmt, ...)
     va_end(ap);
 }
 
+void bseq_diag_fatal(const char *where, const char *msg)
+{
+    if (tl_diag == NULL) err_fatal_reader(where, "%s", msg);
+    diag_hold_fatal(where, "%s", msg);
+}
+
 void bseq_diag_replay(const bseq_diag_t *d)
 {
     if (d->len > 0) fwrite(d->text, 1, d->len, stderr);
@@ -175,6 +181,11 @@ void bseq_diag_free(bseq_diag_t *d)
     } while (0)
 
 void *fast_kseq_init(fast_reader_t *fr) { return fr_fastq_init(fr); }
+
+int64_t fast_kseq_peek(void *p, const unsigned char **buf, int *at_end)
+{
+    return fr_fastq_peek((fr_fastq_t *)p, buf, at_end);
+}
 
 void fast_kseq_destroy(void *p) { fr_fastq_destroy((fr_fastq_t *)p); }
 

@@ -212,6 +212,11 @@ stops "a later row of bzip2" "later.csv:3: unsupported compression format" --fas
 stops "mates with different names" "mates.csv:3: paired reads have different names" --fastq-list mates.csv
 stops "mates with different names, --bam" "mates.csv:3: paired reads have different names" --bam --fastq-list mates.csv
 stops "a malformed record in a later row" "malformed.csv:3: malformed FASTQ record" --fastq-list malformed.csv
+printf 'r1\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n' > aln.sam
+list sam.csv "$SE" "a,s1,a.fa" "b,s2,aln.sam"
+stops "a SAM file in a later row" "sam.csv:3: input \`aln.sam' is SAM, not FASTQ or FASTA" --fastq-list sam.csv
+stops "a SAM file in a later row, --legacy-reader" "sam.csv:3: input \`aln.sam' is SAM, not FASTQ or FASTA" \
+    --legacy-reader --fastq-list sam.csv
 stops "a malformed record in the first row" "first.csv:2: malformed FASTQ record" --fastq-list first.csv
 stops "a malformed record, under a long path" "${long}first.csv:2: malformed FASTQ record" --fastq-list "${long}first.csv"
 stops "a malformed record, --legacy-reader" "malformed.csv:3: malformed FASTQ record" --legacy-reader --fastq-list malformed.csv

@@ -26,7 +26,7 @@ Cytosine-to-thymine in-silico conversion applied to reads (or reference) before 
 A read alignment where the aligned portion is short relative to the read length, often indicating a mapping artefact or a true chimeric molecule. In methylation mode, bwa-mem3 applies a chimera QC heuristic: if the longest contiguous M/=/X CIGAR run is less than 44% of the read length, the alignment is flagged 0x200, the proper-pair bit is cleared, and MAPQ is capped at 1. See [Chimera QC and header construction](../methylation/post-processing.md).
 
 **FASTQ**
-A text format for raw sequencing reads. Each record contains a sequence identifier, the nucleotide sequence, a separator, and per-base quality scores in ASCII-encoded Phred format. bwa-mem3 accepts gzip-compressed FASTQ as input. See [Quick start: align paired-end FASTQs](../getting-started/quick-align.md).
+A text format for raw sequencing reads. Each record contains a sequence identifier, the nucleotide sequence, a separator, and per-base quality scores in ASCII-encoded Phred format. bwa-mem3 accepts plain or gzip-compressed FASTQ as input, not SAM, BAM or CRAM. See [Quick start: align paired-end FASTQs](../getting-started/quick-align.md).
 
 **FM-index**
 Ferragina-Manzini index — a full-text index over the Burrows-Wheeler Transform of a sequence. bwa-mem3 uses the compressed `.bwt.2bit.64` FM-index for seed finding (SMEM lookup). See [Indexing the reference](../user-guide/indexing.md).
