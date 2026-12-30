@@ -211,17 +211,17 @@ int bam_writer_close(bam_writer_t *w)
 /* ------------------------------------------------------------------- */
 
 /* Append SAM-text aux fields ("TAG:TYPE:VALUE" tokens, TAB-separated) onto
- * `b` as packed BAM aux. Mirrors the literal s->comment append that
- * mem_aln2sam does on the SAM path so --bam preserves -C output. Only TAB
- * is treated as a separator (matching SAM's grammar); spaces are kept
- * inside Z values, which is exactly how the SAM path treats them when the
- * FASTQ comment is appended verbatim. Only the common scalar types
- * (A/i/f/Z/H) are handled; B (typed array) is skipped because parsing it
- * is non-trivial and FASTQ comments effectively never use it. Malformed
- * tokens are skipped silently. */
-static int append_sam_aux_tokens(struct bam1_t *b, const char *s, int meth_mode)
+ * `b` as packed BAM aux. Mirrors how mem_aln2sam appends s->comment, so --bam
+ * preserves -C output: a tag `b` already has, or XR when `ref_xr` says the
+ * caller writes it next, is left out. Only TAB is treated as a separator
+ * (matching SAM's grammar); spaces are kept inside Z values, as on the SAM
+ * path. Only the common scalar types (A/i/f/Z/H) are handled; B (typed array)
+ * is skipped because parsing it is non-trivial and FASTQ comments effectively
+ * never use it. Malformed tokens are skipped silently. */
+static int append_sam_aux_tokens(struct bam1_t *b, const char *s, int meth_mode, bool ref_xr)
 {
     if (s == NULL) return 0;
+    bam1_t aln = *b;   /* a view of the record as it is now, with only the aligner's tags */
     while (*s) {
         while (*s == '\t') ++s;
         if (!*s) break;
@@ -230,6 +230,13 @@ static int append_sam_aux_tokens(struct bam1_t *b, const char *s, int meth_mode)
         size_t tok_len = (size_t)(s - tok);
         /* Need at least "XX:T:" (5 chars) and a non-empty value. */
         if (tok_len < 6 || tok[2] != ':' || tok[4] != ':') continue;
+        /* A tag the aligner also writes on this record (NM, AS, RG, ...) is not
+         * added again: SAM allows each tag once. The lookup leaves out the tags
+         * added below, so it neither rescans them nor drops a tag the comment
+         * itself repeats. */
+        if (ref_xr && tok[0] == 'X' && tok[1] == 'R') continue;
+        aln.data = b->data;   /* an append below may have moved it */
+        if (bam_aux_get(&aln, tok) != NULL) continue;
         /* Under --meth, YS:Z and YC:Z were once internal carriers (original
          * bases, conversion direction). Neither is written any more, but both
          * stay filtered so a FASTQ comment carrying one cannot appear beside
@@ -561,21 +568,24 @@ extern "C" int bam_writer_append_generic_aux(struct bam1_t *b,
 {
     if (b == NULL || s == NULL || opt == NULL) return -1;
 
+    /* -V: XR:Z is written below, so a comment's own XR is left out. Suppressed
+     * under --meth, which repurposes XR:Z for the Bismark read-conversion
+     * direction (see docs/src/methylation/tags.md). */
+    const bool ref_xr = (opt->flag & MEM_F_REF_HDR) && !opt->meth_mode && rid >= 0 &&
+                        bns != NULL && bns->anns[rid].anno != NULL &&
+                        bns->anns[rid].anno[0] != '\0';
+
     /* FASTQ-carried tags (-C; YS:Z/YC:Z filtered in --meth mode). mem_aln2sam
-     * appends s->comment literally to the SAM line; here we parse it as
+     * appends s->comment to the SAM line as text; here we parse it as
      * SAM-text aux tokens and emit each as a packed BAM aux so the BAM and
      * SAM paths carry the same tags. */
     if (s->comment != NULL && s->comment[0] != '\0') {
-        if (append_sam_aux_tokens(b, s->comment, opt->meth_mode) < 0) return -1;
+        if (append_sam_aux_tokens(b, s->comment, opt->meth_mode, ref_xr) < 0) return -1;
     }
 
     /* Reference annotation (-V / MEM_F_REF_HDR). Mirrors mem_aln2sam: emit
-     * bns->anns[rid].anno as XR:Z, replacing TAB with SPACE. Suppressed
-     * under --meth because that mode repurposes XR:Z for the Bismark
-     * read-conversion direction (see docs/src/methylation/tags.md). */
-    if ((opt->flag & MEM_F_REF_HDR) && !opt->meth_mode && rid >= 0 &&
-        bns != NULL && bns->anns[rid].anno != NULL &&
-        bns->anns[rid].anno[0] != '\0') {
+     * bns->anns[rid].anno as XR:Z, replacing TAB with SPACE. */
+    if (ref_xr) {
         const char *anno = bns->anns[rid].anno;
         size_t alen = strlen(anno);
         char *xr = (char *)malloc(alen + 1);
