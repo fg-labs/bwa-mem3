@@ -183,6 +183,16 @@ are independent of the grouping under every target, with bwa's `ksw_extend2` as 
 (the exact lane stop's clip-bound arm, [#862](https://github.com/fg-labs/bwa-mem3/pull/862), below). No record changed on the cells measured for that
 change, so the measurements on this page stand.
 
+**With `--fastq-list` the promise is per row**
+([#1048](https://github.com/fg-labs/bwa-mem3/pull/1048)). A row's records are those of a
+bwa-mem3 run on that row's FASTQs alone, with the row's read group as `-R` and the same other
+options (`--compat`, and `-t` or `-K`, included), so everything this section says of one run,
+exceptions included, holds for each row. The upstreams take one input a run, so the header,
+which has every row's `@RG` line, has no counterpart in either.
+`test/regression/fastq_list_identity.sh` compares rows with runs of their own, under
+`--compat=bwa-mem2` too, on a generated reference and reads at `-t 1` and `-t 4`; CI runs it
+on Linux x86-64 (an `arch=avx2` build, with the kernels of whichever tier the runner has).
+
 `--compat=<target>` reproduces its target's output, records and header alike (`@PG` excluded), except
 where a correctness fix marked "also under `--compat`" in the
 [changes catalog](correctness.md#changes-catalog) applies; one of those concerns ordinary input,

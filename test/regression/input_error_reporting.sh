@@ -44,7 +44,9 @@
 #     --legacy-reader (5 and 3 off macOS), and 10 more (3) under
 #     --legacy-reader with a gzip CRC error at the end of R1; mates with
 #     different names in a later batch, which several workers find at once:
-#     the same, on 10 runs (5 off macOS);
+#     the same, on 10 runs (5 off macOS); and the same for the rows of a
+#     --fastq-list, naming the row: a malformed record (both readers), mates
+#     with different names and a cut .gz (--legacy-reader) in the second;
 #   - a malformed record in a later single-end slice of the first batch: exit
 #     1, error last, and the records of the slices before it written, in order;
 #   - --legacy-reader (no read-ahead) with a malformed first record: exit 1
@@ -615,7 +617,8 @@ late_reader() {
     sleep 0.2
     cat > "$W/late_out.sam"
 }
-# late_batch_runs <label> <runs> <R1> <R2> <error regex> <blank> [mem options]:
+# late_batch_runs <label> <runs> <R1> <R2> <error regex> <blank> [mem options],
+# or with "--fastq-list <manifest>" for <R1> <R2>:
 # each run exits 1 with one line matching the error regex on stderr, as its last
 # line (<blank> 1: followed by one blank line, as err_fatal prints a message that
 # ends in its own newline), and its stdout, read late, holds the SAM header and
@@ -624,9 +627,11 @@ late_reader() {
 late_batch_runs() {
     local label=$1 runs=$2 r1=$3 r2=$4 re=$5 blank=$6 i rc line n last
     shift 6
+    local args=("$@" "$W/$RND" "$W/$r1" "$W/$r2")
+    [[ $r1 != --fastq-list ]] || args=("$@" --fastq-list "$W/$r2" "$W/$RND")
     for ((i = 0; i < runs; ++i)); do
         rc=0
-        "$BWA_MEM3" mem -t 4 -K 1000000 "$@" "$W/$RND" "$W/$r1" "$W/$r2" 2> "$W/err.txt" \
+        "$BWA_MEM3" mem -t 4 -K 1000000 "${args[@]}" 2> "$W/err.txt" \
             | late_reader || rc=${PIPESTATUS[0]}
         ((rc == 1)) || fail "$label: run $i exit status $rc, expected 1 ($(tail -n 1 "$W/err.txt"))"
         if ((blank)); then
@@ -687,6 +692,36 @@ late_batch_runs "gzip CRC error at the end of R1, -t 4, stdout read late, --lega
 late_batch_runs "mates with different names in a later paired batch, -t 4, stdout read late" \
     "$late_names_runs" rnd_1.fq rnd_2n.fq \
     '^\[mem_pe_emit\] paired reads have different names: "p[0-9]*", "q[0-9]*"$' 1
+# The rows of a --fastq-list (#1025): the read step opens, reads and closes a row
+# while the workers align the row before it, so its errors take the same exit,
+# and name the row. In the second row: a malformed record (its 10th from 0)
+# under each reader, mates with different names, and, with a third row after it,
+# a .gz cut in its trailer, which --legacy-reader learns of when it closes the
+# file.
+tail -n +27161 "$W/rnd_bad.fq" > "$W/row_bad.fq"
+tail -n +27161 "$W/rnd_2.fq" > "$W/row_2.fq"
+tail -n +26761 "$W/rnd_1.fq" > "$W/row_names_1.fq"
+tail -n +26761 "$W/rnd_2n.fq" > "$W/row_names_2.fq"
+gzip -c "$W/rnd_1.fq" | head -c "$crc_at" > "$W/row_cut.fq.gz"
+late_list() { # late_list <manifest> <row>...
+    local out="$W/$1"
+    shift
+    printf '%s\n' RGID,Read1File,Read2File "$@" > "$out"
+}
+late_list row_bad.csv "a,$W/rnd_1.fq,$W/rnd_2.fq" "b,$W/row_bad.fq,$W/row_2.fq"
+late_list row_names.csv "a,$W/rnd_1.fq,$W/rnd_2.fq" "b,$W/row_names_1.fq,$W/row_names_2.fq"
+late_list row_cut.csv "a,$W/rnd_1.fq,$W/rnd_2.fq" "b,$W/row_cut.fq.gz," "c,$W/row_2.fq,"
+late_batch_runs "malformed record in a later --fastq-list row" "$late_runs" --fastq-list row_bad.csv \
+    '^\[bseq_read_fast\] .*/row_bad.csv:3: malformed FASTQ record or read/decode error in the 1st input (record 10)$' 0
+late_batch_runs "malformed record in a later --fastq-list row, --legacy-reader" "$late_legacy_runs" \
+    --fastq-list row_bad.csv \
+    '^\[bseq_read_orig\] .*/row_bad.csv:3: malformed FASTQ record or read/decode error in the 1st input (record 10)$' 0 \
+    --legacy-reader
+late_batch_runs "a cut .gz in a later --fastq-list row, --legacy-reader" "$late_legacy_runs" \
+    --fastq-list row_cut.csv '^\[gzclose\] .*/row_cut.csv:3: ' 0 --legacy-reader
+late_batch_runs "mates with different names in a later --fastq-list row" "$late_names_runs" \
+    --fastq-list row_names.csv \
+    '^\[mem_pe_emit\] .*/row_names.csv:3: paired reads have different names: "p[0-9]*", "q[0-9]*"$' 1
 # A malformed record in a later slice of the first batch, single-end: each
 # slice is aligned and written as a batch of its own, so the slices before the
 # bad record are already in the output when mem exits 1. At -t 1 the write of a

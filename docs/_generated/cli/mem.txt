@@ -1,4 +1,5 @@
 Usage: bwa-mem3 mem [options] <idxbase> <in1.fq> [in2.fq]
+       bwa-mem3 mem [options] --fastq-list <list.csv> <idxbase>
 Options:
   Algorithm options:
     -o STR        Output file name [stdout]; -o - is stdout too,
@@ -110,6 +111,13 @@ Scoring options:
 Input/output options:
    -p            smart pairing (ignoring in2.fq)
    -R STR        read group header line such as '@RG\tID:foo\tSM:bar' [null]
+   --fastq-list FILE
+                 align every FASTQ (pair) that the CSV file FILE lists, in order, each
+                 row with its own read group, into one output. Columns: Read1File,
+                 Read2File (optional), and ReadGroup (an @RG line, as for -R) or RGID,
+                 RGSM and other RG tags. Paths are relative to the working directory.
+                 A row's records are those of a run on it alone. Replaces in1.fq,
+                 in2.fq and -R [null]
    -H STR/FILE   insert STR to header if it starts with @; or insert lines in FILE [null]
    -j            treat ALT contigs as part of the primary assembly (i.e. ignore <idxbase>.alt file)
    -5            for split alignment, take the alignment with the smallest coordinate as primary

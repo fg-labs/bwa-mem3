@@ -207,7 +207,9 @@ int err_gzclose(gzFile file)
 	int ret = gzclose(file);
 	if (Z_OK != ret)
 	{
-		_err_fatal_simple("gzclose", Z_ERRNO == ret ? strerror(errno) : zError(ret));
+		/* err_fatal_reader, as err_gzread: mem closes a --fastq-list row's
+		 * files on a pipeline thread, beside the workers. */
+		err_fatal_reader("gzclose", "%s", Z_ERRNO == ret ? strerror(errno) : zError(ret));
 	}
 
 	return ret;

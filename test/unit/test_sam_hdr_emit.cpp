@@ -403,6 +403,10 @@ TEST_CASE("bwa_hdr_record_overridden: only @RG/@PG with a same-type, same-ID use
     CHECK(overridden("@CO\tID:g", "@CO\tID:g") == 0);
     // The user's matching record may sit anywhere in a multi-record text.
     CHECK(overridden("@RG\tID:g", "@CO\tx\n@SQ\tSN:c\tLN:1\n@RG\tID:g\n") == 1);
+    // The CR of a CRLF header file is not part of an ID that ends the line.
+    CHECK(overridden("@RG\tID:g", "@CO\tx\r\n@RG\tID:g\r\n") == 1);
+    CHECK(overridden("@RG\tID:g\r", "@RG\tID:g") == 1);
+    CHECK(overridden("@RG\tID:g", "@RG\tID:g2\r\n") == 0);
 }
 
 TEST_CASE("bwa_hdr_record_overridden: records without an ID, or too short, never match" * doctest::test_suite("unit/sam_hdr_emit")) {
