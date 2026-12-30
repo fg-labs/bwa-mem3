@@ -393,6 +393,67 @@ TEST_CASE("rescue prune: decisions at other scorings reproduce every consumed ks
     }
 }
 
+// The per-gap charge g (rescue_prune_params::g). A staircase of exact runs on neighbouring diagonals,
+// one 1-base gap between two runs, meets the interval bound with equality: a gap costs exactly
+// (K - 1) a + g + c. So a larger g, or a smaller constant, would drop it at a threshold equal to its
+// score. Deletion steps at -O 6 (g = 2), insertion steps at -O 6,5 (g = 1) and -O 6,4 (g = 0), whose
+// other constants are the default's. Both the wrapper (the SIMD filter where the build has one) and the
+// scalar filter decide each job.
+TEST_CASE("rescue prune: the bound admits an alignment that meets it at every gap-open charge"
+          * doctest::test_suite("unit/pair")) {
+    std::mt19937 rng(77);
+    const auto mat = bwa_tests::default_scoring_matrix();
+    const struct { int o_ins, g; bool ins; } sc[3] = {{6, 2, false}, {5, 1, true}, {4, 0, true}};
+    rescue_prune_scratch ss;
+    int n = 0;
+    for (const auto &c : sc) {
+        CAPTURE(c.o_ins);
+        for (int rep = 0; rep < 150; rep++) {
+            const int runs = 2 + (int)(rng() % 4), len = 12 + (int)(rng() % 14);
+            // `longer` holds the runs with one extra base after each but the last; `other` the runs alone
+            std::vector<uint8_t> longer, other;
+            for (int r = 0; r < runs; r++) {
+                const auto run = random_bases(rng, len);
+                longer.insert(longer.end(), run.begin(), run.end());
+                other.insert(other.end(), run.begin(), run.end());
+                if (r + 1 < runs) longer.push_back((uint8_t)(rng() % 4));
+            }
+            Job jb{random_bases(rng, 60), c.ins ? longer : other, "staircase"};
+            const auto &seg = c.ins ? other : longer;
+            jb.ref.insert(jb.ref.end(), seg.begin(), seg.end());
+            const auto after = random_bases(rng, 60);
+            jb.ref.insert(jb.ref.end(), after.begin(), after.end());
+            const int stair = runs * len - (runs - 1) * ((c.ins ? c.o_ins : 6) + 1);
+
+            rescue_prune_params p = rescue_prune_params::from(1, 4, 6, 1, c.o_ins, 1, stair);
+            REQUIRE(p.valid);
+            REQUIRE(p.g == c.g);
+            const int score = scalar_sw(jb.q, jb.ref.data(), (int)jb.ref.size(), p, mat).score;
+            REQUIRE(score >= stair);
+            p = rescue_prune_params::from(1, 4, 6, 1, c.o_ins, 1, score);
+            Oracle o(jb, p, mat);
+            Tally t;
+            check_against_oracle(kNoGate, o, t);
+            CHECK(t.b2 == 1);
+            int hb, he, shb, she;
+            ss.clear_tables();
+            CHECK(rescue_prune_window(jb.ref.data(), (int)jb.ref.size(), jb.q.data(), (int)jb.q.size(), p, kNoGate, &hb, &he)
+                  == RESCUE_PRUNE_B2);
+            CHECK(rescue_prune_window_scalar(jb.ref.data(), (int)jb.ref.size(), jb.q.data(), (int)jb.q.size(), p, kNoGate,
+                                             ss, &shb, &she) == RESCUE_PRUNE_B2);
+            CHECK(shb == hb);
+            CHECK(she == he);
+            n += score == stair;
+        }
+    }
+    CHECK(n > 100);   // jobs whose best alignment is the staircase itself
+
+    // A threshold a hit-free diagonal's bound would reach lowers g instead.
+    CHECK(rescue_prune_params::defaults(7).g == 2);
+    CHECK(rescue_prune_params::defaults(6).g == 1);
+    CHECK(rescue_prune_params::defaults(5).g == 0);
+}
+
 // K > 5: a scoring whose mismatch and gap costs admit longer K-mers filters with them, up to the
 // caller's k_max. Three scorings in rotation: -B 6 (K = 7), -x intractg (its costs admit K = 10, the
 // cap 8 takes K = 8) and -B 8 under a cap of 6 (K = 6). Each job runs through the ksw_align2 oracle,

@@ -6,14 +6,14 @@
  * fuzz: 19 half of the time, else 5-40): the SIMD path must return the scalar path's (kind, hb, he),
  * and on a SIMD B2 its view must carry that minsc and the scoring's bound constants and match the
  * scalar arrays -- cnt and minrow (where cnt > 0) on [0, nd), bnd16 == base + fwd + bwd -
- * (a cnt - c), the mw / hw bits (bnd >= minsc, and cnt > 0) on [0, nd) and clear on [nd, nd + 64),
+ * weight(cnt), the mw / hw bits (bnd >= minsc, and cnt > 0) on [0, nd) and clear on [nd, nd + 64),
  * which band planning reads as whole 64-diagonal words -- and its component list (runs of
  * bnd >= minsc with a hit: a, b, ub, i0, dmax) with its count. The scoring varies too: the default
  * half of the time, else one of SCORINGS (c = 2, a = 2 and 3, large gap opens, split gap costs, and
  * scorings that admit K-mers of 6 to 8), through rescue_prune_params; the scalar reference's tables
  * are cleared in full every 64 jobs, so the wrapper's scalar filter, which resets only the codes the
- * previous query touched, is checked against a clean one. At c = 2 a single-hit diagonal has weight a - c < 0, the case a hit
- * test of the form P(d) >= P(d - 1) gets wrong. Half of the jobs run twice in a row, the second time from a
+ * previous query touched, is checked against a clean one. A diagonal with at most g hits
+ * weighs as much as one without, so hw must come from cnt. Half of the jobs run twice in a row, the second time from a
  * copy of the bytes in other buffers, which exercises the filter's repeat memo: the repeat must
  * return the same decision and view as the first call, and must not answer the same job at another
  * threshold or scoring. A share of the jobs runs under the --meth relation (set_meth_rel, relx T or
@@ -68,6 +68,8 @@ const int SCORINGS[][7] = {
     {1, 9, 16, 1, 16, 1, 5},     // -x intractg: tail offset 12
     {2, 8, 12, 2, 12, 2, 5},     // -A 2 scaled: a = 2, c = 2
     {1, 4, 6, 1, 7, 2, 5},       // -O 6,7 -E 1,2
+    {1, 4, 6, 1, 5, 1, 5},       // -O 6,5: g = 1, every other constant but the base the default's
+    {1, 4, 6, 1, 4, 1, 5},       // -O 6,4: g = 0
     {3, 12, 18, 3, 18, 3, 5},    // a = 3
     {1, 4, 6, 200, 6, 200, 5},   // -E 200: c = 200, past the int16 headroom on short windows (FALLBACK)
     {1, 6, 6, 1, 6, 1, 8},       // -B 6: K = 7
@@ -109,7 +111,7 @@ struct Stats {
  * by check_view on every call, the repeat included. */
 bool same_view(const rescue_prune_view &a, const rescue_prune_view &b)
 {
-    return a.nd == b.nd && a.off == b.off && a.minsc == b.minsc && a.base == b.base && a.a == b.a && a.c == b.c
+    return a.nd == b.nd && a.off == b.off && a.minsc == b.minsc && a.base == b.base && a.a == b.a && a.c == b.c && a.g == b.g
            && a.ncomp == b.ncomp && a.ncomp_stored == b.ncomp_stored;
 }
 
@@ -122,7 +124,7 @@ bool check_view(int len1, int len2, const rescue_prune_params &p, const rescue_p
     const int nd = sv.nd;
     if (v.nd != nd || v.off != sv.off) { why = "nd / off"; return false; }
     if (v.minsc != minsc) { why = "view minsc " + std::to_string(v.minsc); return false; }
-    if (v.base != p.base() || v.a != p.a || v.c != p.c) { why = "view bound constants"; return false; }
+    if (v.base != p.base() || v.a != p.a || v.c != p.c || v.g != p.g) { why = "view bound constants"; return false; }
     if (!v.mw || !v.hw || !v.comps || v.ncomp < 0) { why = "SIMD view incomplete"; return false; }
     auto bit = [](const uint64_t *w, int x) { return (int)(w[x >> 6] >> (x & 63) & 1); };
     auto bnd = [&](int x) { return p.base() + r.fwd[x] + r.bwd[x] - p.weight(r.cnt[x]); };

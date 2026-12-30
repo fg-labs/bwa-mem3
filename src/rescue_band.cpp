@@ -577,8 +577,7 @@ bool rescue_band_components(const rescue_prune_view &v, int tau, int xa, int xb,
     }
     const int32_t *fw = v.fwd, *bw = v.bwd;
     const uint16_t *cn = v.cnt;
-    const int base = v.base, a = v.a, c = v.c;
-    return rb_components_scalar(v, [fw, bw, cn, base, a, c](int x) { return base + fw[x] + bw[x] - (a * (int)cn[x] - c); },
+    return rb_components_scalar(v, [fw, bw, cn, &v](int x) { return v.base + fw[x] + bw[x] - v.weight(cn[x]); },
                                 tau, xa, xb, out, cap);
 }
 

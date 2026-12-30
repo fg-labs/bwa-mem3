@@ -10,10 +10,12 @@
  * 2-bit 5-mer encoding, so any N makes the filter return RESCUE_PRUNE_FULL -- and the kernel's
  * query-pad columns, which score <= +1, treated as matches): a local alignment scores at most
  *     4 + (#exact 5-mer hits on its cells) - sum over gaps of (2 + |diagonal change|),
- * because a run of r matches holds max(0, r - 4) 5-mers and every mismatch costs 4. Hence an
- * alignment whose diagonals span the interval [d1, d2] scores at most
- *     5 + sum_{d in [d1, d2]} (cnt_d - 1),
- * with cnt_d the number of 5-mer hits on diagonal d = i - j.
+ * because a run of r matches holds max(0, r - 4) 5-mers and every mismatch costs 4. An alignment
+ * with hits on k diagonals has at least k - 1 gaps, whose diagonal changes add up to at least the
+ * span of those diagonals. Hence one whose hit diagonals span the interval [d1, d2] scores at most
+ *     7 + sum_{d in [d1, d2]} (max(cnt_d - 2, 0) - 1),
+ * with cnt_d the number of 5-mer hits on diagonal d = i - j: a diagonal is worth entering only for
+ * more hits than the gap open that reaches it costs.
  *
  * --meth (rescue_prune_params::set_meth): the filter matches C -> T (OT) or G -> A (OB) converted
  * copies of the window and the mate exactly, which counts every cell the meth matrices score +a or
@@ -25,11 +27,12 @@
  *
  * Other scorings (rescue_prune_params): the same argument with K-mers, K - 1 <= min(b, o_del,
  * o_ins + e_ins) / a (capped at the caller's k_max, at most rescue_prune_scratch_kmax = 8), a
- * per-diagonal charge c and the constant a (K - 1) + c in place of 1 and 5, and the tail below scaled
- * to the deletion costs; rescue_prune_params::from refuses a scoring the argument does not hold for
- * (then every window runs in full). A scoring whose mismatch and gap costs admit K > 5 (-B 6 with
- * the default gaps admits K = 7, -x intractg K = 10, capped at 8) counts longer K-mer hits: every
- * step in K cuts random hits 4x, so the bound keeps fewer rows for the same threshold. --meth takes
+ * per-diagonal charge c, a per-gap charge g and the constant a (K - 1) + g + c in place of 1, 2 and
+ * 7, and the tail below scaled to the deletion costs; rescue_prune_params::from refuses a scoring the
+ * argument does not hold for (then every window runs in full). A scoring whose mismatch and gap costs
+ * admit K > 5 (-B 6 with the default gaps admits K = 7, -x intractg K = 10, capped at 8) counts
+ * longer K-mer hits: every step in K cuts random hits 4x, so the bound keeps fewer rows for the
+ * same threshold. --meth takes
  * K > 5 too, on either matching: a K-mer hit is a run of K cells the filter counts as hits, each of
  * which the run's meth matrix scores at most +a (above), and every cell it does not count scores -b
  * (converted copies: a pair unequal after conversion is a real mismatch in every meth matrix; the
@@ -38,7 +41,8 @@
  * the default gaps admits more.
  *
  * Two corollaries let the SIMD filters skip work without changing a decision. Every diagonal
- * interval is non-empty and sums a cnt_d - c, so its bound is at most a (K - 1) + c + a hits - c:
+ * interval is non-empty and sums max(a cnt_d - g, 0) - c, so its bound is at most a (K - 1) + g, which
+ * is below minsc (rescue_prune_params::from), or, with a diagonal above g, a (K - 1) + a hits:
  * a job whose total hit count cannot reach minsc is B1 before any diagonal is accumulated (the
  * early B1). And a K-mer hit's row r has every 5-mer of that K-mer in the query, the ones ending
  * at rows r - (K - 5) .. r, so at K > 5 a row is a candidate only if all of those 5-mers are (the
@@ -60,8 +64,9 @@
  *                     the lemma does not hold for -- at the defaults minsc < 5 -- or too many hits
  *                     to be worth it).
  *
- * The bound and extents were validated against the kswv kernel's own per-row maxima on
- * 31.6 M wgs/wes rescue jobs (zero violations) and by whole-run output identity.
+ * The bound without g (looser wherever it decides) and the extents were validated against the kswv
+ * kernel's own per-row maxima on 31.6 M wgs/wes rescue jobs (zero violations); the bound with g by
+ * the band harness (test/rescue_band_harness.cpp) and whole-run output identity.
  *
  * Overview and gates: docs/src/developer-guide/rescue-pruning.md. */
 #ifndef BWA_MEM3_RESCUE_PRUNE_H
@@ -101,13 +106,16 @@ static inline bool kswv8_scoring_ok(int a, int b, int o_del, int e_del, int o_in
  * The lemma generalises with K - 1 <= min(b, o_del, o_ins + e_ins) / a (a run of r >= K matches
  * holds r - K + 1 K-mer hits, and every separator -- mismatch, deletion, insertion -- costs at least
  * (K - 1) a), the per-diagonal charge c = min over gap types of min(e, o + e - (K - 1) a), the
- * interval bound a (K - 1) + c + sum_d (a cnt_d - c), and a tail of
- * (ub - tau - o_del + (K - 1) a) / e_del deletion columns past the last hit diagonal. At the
- * defaults (1, 4, 6/1, 6/1) these are K = 5, c = 1, 5 + sum (cnt_d - 1) and ub - tau - 2. The
- * filter itself takes only these parameters, so a scoring from() refuses (valid false) must not be
- * filtered: every caller checks valid, and rescue_prune_window returns FULL on an invalid p. */
+ * per-gap charge g = min over gap types of (o + e - (K - 1) a) - c (so a gap of length L costs at
+ * least (K - 1) a + g + c L), the interval bound a (K - 1) + g + c + sum_d (max(a cnt_d - g, 0) - c),
+ * and a tail of (ub - tau - o_del + (K - 1) a) / e_del deletion columns past the last hit diagonal
+ * (the gap that leaves it is one more than the interval bound charges). At the defaults
+ * (1, 4, 6/1, 6/1) these are K = 5, c = 1, g = 2, 7 + sum (max(cnt_d - 2, 0) - 1) and ub - tau - 2.
+ * Any smaller g >= 0 is sound too; from() lowers it at a threshold so small that a hit-free
+ * diagonal's bound, a (K - 1) + g, would reach it. The filter itself takes only these parameters,
+ * so a scoring from() refuses (valid false) must not be filtered: every caller checks valid, and rescue_prune_window returns FULL on an invalid p. */
 struct rescue_prune_params {
-    int K = 5, a = 1, b = 4, c = 1;
+    int K = 5, a = 1, b = 4, c = 1, g = 2;
     int o_del = 6, e_del = 1, o_ins = 6, e_ins = 1;
     int minsc = 19;
     bool valid = false;
@@ -128,8 +136,8 @@ struct rescue_prune_params {
      * windows. Not for collapsed scoring, whose mirror cell scores +a: that needs set_meth. -1: off. */
     int relx = -1;
 
-    int base() const { return a * (K - 1) + c; }
-    int weight(int cnt) const { return a * cnt - c; }
+    int base() const { return a * (K - 1) + g + c; }
+    int weight(int cnt) const { return std::max(a * cnt - g, 0) - c; }
     /* Rows past the last hit diagonal's end that an alignment with interval bound ub can still
      * reach at score >= tau. */
     int tail(int ub, int tau) const
@@ -148,7 +156,7 @@ struct rescue_prune_params {
     rescue_prune_neon::Wt simd_wt() const
     {
         rescue_prune_neon::Wt w;
-        w.base = base(); w.a = a; w.c = c; w.toff = o_del - (K - 1) * a; w.e = e_del; w.K = K;
+        w.base = base(); w.a = a; w.c = c; w.g = g; w.toff = o_del - (K - 1) * a; w.e = e_del; w.K = K;
         return w;
     }
     /* --meth: the rescued mate is scored with mat_ot (hyp 1: reference C / read T freed) or mat_ob
@@ -194,6 +202,7 @@ struct rescue_prune_params {
             p.c = std::min(std::min(e_del, e_ins), std::min(o_del + e_del - s, o_ins + e_ins - s));
             if (p.c <= 0) continue;      // the bound must decay along a hit-free stretch
             if (minsc <= s) continue;    // a hit-free window must not reach minsc (minsc >= 5 at defaults)
+            p.g = std::min(std::min(o_del + e_del, o_ins + e_ins) - s - p.c, minsc - s - 1);
             p.valid = true;
             return p;
         }
@@ -332,7 +341,7 @@ static inline int rescue_prune_window_scalar(const uint8_t *ref, int len1, const
             }
         }
     }
-    /* Kadane over the diagonal weights a cnt_d - c: fwd[d] / bwd[d] are the best sums of an
+    /* Kadane over the diagonal weights max(a cnt_d - g, 0) - c: fwd[d] / bwd[d] are the best sums of an
      * interval ending / starting at d. */
     int best = -p.c, f = 0;
     for (int d = 0; d < nd; d++) {
@@ -371,7 +380,7 @@ static inline int rescue_prune_window_scalar(const uint8_t *ref, int len1, const
  * thresholds above minsc (rescue_band.h). Diagonal index x in [0, nd) is the unshifted diagonal
  * d = i - j = x - off, with nd = len1 + off + 1 and off the query's 8-bit quantum. Exactly one of
  * bnd16 (SIMD filter: the bound precomputed) or fwd / bwd (scalar: bnd = base + fwd + bwd -
- * (a cnt - c), with the call's constants base / a / c, which are 5 / 1 / 1 at the default scoring)
+ * weight(cnt), with the call's constants base / a / c / g, which are 7 / 1 / 1 / 2 at the default scoring)
  * is set; mw / hw are set with bnd16. minsc is the threshold of the filter call that produced the view
  * (on the SIMD filter, the threshold of mw, hw and comps). The pointers alias the filter's per-thread scratch, so a view is
  * valid only until the next filter call on the same thread. Readable lengths, which band planning's
@@ -395,7 +404,8 @@ struct rescue_prune_view {
      * else of the view is. */
     bool probed = false;
     int minsc = 0;   // the filter call's threshold
-    int base = 5, a = 1, c = 1;   // the call's bound constants: bnd = base + fwd + bwd - (a cnt - c)
+    int base = 7, a = 1, c = 1, g = 2;   // the call's bound constants: bnd = base + fwd + bwd - weight(cnt)
+    int weight(int n) const { return std::max(a * n - g, 0) - c; }
     const uint16_t *cnt = nullptr;
     const int16_t *minrow = nullptr;
     const int16_t *bnd16 = nullptr;
@@ -415,7 +425,7 @@ static inline rescue_prune_view rescue_prune_scalar_view(const rescue_prune_scra
 {
     rescue_prune_view v;
     v.minsc = p.minsc;
-    v.base = p.base(); v.a = p.a; v.c = p.c;
+    v.base = p.base(); v.a = p.a; v.c = p.c; v.g = p.g;
     v.off = kswv_query_quantum8(len2);
     v.nd = len1 + v.off + 1;
     v.cnt = s.cnt; v.minrow = s.minrow; v.fwd = s.fwd; v.bwd = s.bwd;
@@ -688,7 +698,8 @@ static RESCUE_PRUNE_WINDOW_INLINE int rescue_prune_window(const uint8_t *ref, in
             view->repeat = ss.memo_hits != hits0;
             view->keyed = k != rescue_prune_neon::FALLBACK;
             const uint64_t wkey = (uint64_t)(uint32_t)wt.base ^ (uint64_t)(uint32_t)wt.a << 16
-                                  ^ (uint64_t)(uint32_t)wt.c << 32 ^ (uint64_t)(uint32_t)wt.toff << 40
+                                  ^ (uint64_t)(uint32_t)wt.c << 32 ^ (uint64_t)(uint32_t)wt.g << 8
+                                  ^ (uint64_t)(uint32_t)wt.toff << 40
                                   ^ (uint64_t)(uint32_t)wt.e << 52 ^ (uint64_t)(uint32_t)(p.relx + 1) << 60
                                   ^ (uint64_t)(uint32_t)wt.K << 56;
             view->key = (ss.whash ^ (ss.qhash * 0x9E3779B97F4A7C15ULL)) + (uint64_t)max_hits * 0xD6E8FEB86659FD93ULL
@@ -702,7 +713,7 @@ static RESCUE_PRUNE_WINDOW_INLINE int rescue_prune_window(const uint8_t *ref, in
                 view->off = kswv_query_quantum8(len2);
                 view->nd = len1 + view->off + 1;
                 view->minsc = minsc;
-                view->base = p.base(); view->a = p.a; view->c = p.c;
+                view->base = p.base(); view->a = p.a; view->c = p.c; view->g = p.g;
                 view->cnt = ss.cnt; view->minrow = ss.minrow; view->bnd16 = ss.bnd;
                 view->mw = ss.mw; view->hw = ss.hw;
                 view->comps = ss.comps; view->ncomp = ss.ncomp;
