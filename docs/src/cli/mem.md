@@ -792,6 +792,10 @@ the aligner's `NM`) is left out; bwa appends it anyway
 ([#1004](https://github.com/fg-labs/bwa-mem3/pull/1004)). The rest of the comment is
 copied as it is, a tag it repeats itself included.
 
+Under `--bam` and `--meth`, each TAB-separated `TAG:TYPE:VALUE` token of type `A`, `i`, `f`, `Z`
+or `H` becomes a tag instead (`--meth` leaves out `YS:Z` and `YC:Z`). Any other token, and an `i`
+value outside -2^31..2^32-1, is left out without a warning.
+
 #### `-V` — reference header in XR tag
 
 Emits the reference FASTA header line for each alignment position as an `XR`
