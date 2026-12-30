@@ -2,6 +2,9 @@ name: docs
 
 on:
   pull_request:
+    # Not on stacked PRs, which ci.yml runs with fewer jobs. No check here is
+    # required, so a filter on the trigger is safe.
+    branches: [main, devel-aln]
     paths:
       - 'docs/**'
       - 'src/**'

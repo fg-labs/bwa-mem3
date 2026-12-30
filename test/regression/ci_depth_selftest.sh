@@ -20,7 +20,9 @@
 # too. A wrong condition is as silent as a wrong depth, so the last part of this
 # test evaluates every ci.yml job's condition for each kind of run, and checks
 # that the jobs skipped are the ones expected and that every required check
-# still reports. It also checks that release-pr-rows lists the build matrices'
+# still reports. A stacked pull request must leave exactly the three variant
+# rows unreported: they are what blocks it once it is retargeted to main, until a
+# run has seen the new base. It also checks that release-pr-rows lists the build matrices'
 # rows, that pgo-check runs on a release merge group, and that only pull_request
 # runs can be cancelled.
 #
@@ -183,12 +185,14 @@ flows = {flow: read(flow) for flow in ("ci", "docs", "proto-neon-kswv")}
 bad = []
 
 # main's required checks, as in the repository ruleset.
-REQUIRED = {
-    "Linux x86_64 AVX2 (mimalloc)",
-    "Linux ARM64 (mimalloc)",
+VARIANT_ROWS = {
     "Linux x86_64 AVX2 (no-mimalloc)",
     "Linux x86_64 single-binary (mimalloc)",
     "Linux x86_64 AVX2 (gcc compat)",
+}
+REQUIRED = VARIANT_ROWS | {
+    "Linux x86_64 AVX2 (mimalloc)",
+    "Linux ARM64 (mimalloc)",
     "NDEBUG gate lint (src/)",
     "Opt-in debug macro list (ci.yml <-> src/)",
     "Shell lint (shellcheck + shfmt)",
@@ -317,6 +321,7 @@ for line, body in zip(parts[1::2], parts[2::2]):
 RELEASE = "release-please--branches--main--components--x"
 NORMAL = {"warm-caches", "release-pr-rows"}
 MSAN = {"msan-padded-lane-gate"}
+STACKED = NORMAL | MSAN | {"build-variant-rows", "coverage", "rebuild-variants", "profiling-build"}
 kinds = {
     "push": (run("push"), set(jobs) - {"warm-caches", "coverage"}),
     "merge queue": (run("merge_group"), NORMAL),
@@ -327,6 +332,8 @@ kinds = {
     # ci-depth is skipped too, so its output is empty.
     "release pull request": (pr(head=RELEASE, depth=""), set(jobs) - {"release-pr-rows"}),
     "fork branch named like the release one": (pr(head=RELEASE, repo="fork/r"), NORMAL),
+    "stacked pull request": (pr(base="feat/parent"), STACKED),
+    "stacked fork pull request": (pr(base="feat/parent", repo="fork/r"), STACKED),
 }
 for kind, (ctx, want) in kinds.items() if not bad else ():
     skipped, reported = set(), []
@@ -337,10 +344,11 @@ for kind, (ctx, want) in kinds.items() if not bad else ():
         # A matrix job skipped whole reports its unexpanded name, not its rows.
         reported += (rows if runs else []) if "matrix." in name else [name]
     for job in sorted(skipped ^ want):
-        bad.append(f"{kind}: job {job} {'is skipped' if job in skipped else 'runs'}; if that is meant, update `kinds`")
+        bad.append(f"{kind}: job {job} {'is skipped' if job in skipped else 'runs'}; if that is meant, update `kinds` or STACKED")
     for check in sorted(REQUIRED) if kind != "push" else ():
-        if reported.count(check) != 1:
-            bad.append(f"{kind}: required check '{check}' reports {reported.count(check)} times, not once")
+        times = 0 if want is STACKED and check in VARIANT_ROWS else 1
+        if reported.count(check) != times:
+            bad.append(f"{kind}: required check '{check}' reports {reported.count(check)} times, not {times}")
 
 if not bad:
     matrix_rows = sorted(r for job, (_, _, rows) in jobs.items() if job != "release-pr-rows" for r in rows)
@@ -365,6 +373,14 @@ try:
 except Exception as e:
     bad.append(f"ci.yml: cannot check the pgo-check step: {type(e).__name__}: {e}")
 
+# The pull_request triggers. ci.yml's is bare: every base, and no `edited` (see
+# "Stacked PRs" there). The other two leave stacked pull requests out by base.
+triggers = {"ci": "merge_group:", "docs": "  branches: [main, devel-aln]\n    paths:"}
+triggers["proto-neon-kswv"] = "  branches: [main]\n    paths:"
+for flow, after in triggers.items():
+    if f"\n  pull_request:\n  {after}\n" not in flows[flow]:
+        bad.append(f"{flow}.yml: `pull_request:` is not followed by `{' '.join(after.split())}`")
+
 # Only pull_request runs share a concurrency group or are cancelled.
 for flow, text in flows.items():
     m = re.search(r"^concurrency:\n  group: (.*)\n  cancel-in-progress: (.*)\n", text, re.M)
@@ -385,4 +401,4 @@ if [[ $failures -gt 0 ]]; then
     echo "FAIL: ci_depth_selftest ($failures case(s) failed, listed above; the workflow checks count as one)" >&2
     exit 1
 fi
-echo "PASS: ci_depth_selftest (7 depth cases: submodule bump, with and without ignore = all; both allocator files; a light control; merge_group; a single-parent HEAD. Workflows: job conditions, release-pr-rows, pgo-check, concurrency groups)"
+echo "PASS: ci_depth_selftest (7 depth cases: submodule bump, with and without ignore = all; both allocator files; a light control; merge_group; a single-parent HEAD. Workflows: job conditions, triggers, release-pr-rows, pgo-check, concurrency groups)"

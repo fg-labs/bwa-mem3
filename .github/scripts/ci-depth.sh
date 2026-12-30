@@ -20,7 +20,8 @@
 # the allocator of banded-SW's DP slab, their harnesses and tests, the build,
 # the compiler install or this workflow. A light PR run still runs every other
 # check, and the kernel sweeps at their reduced job counts; nothing that lands
-# is less tested.
+# is less tested. (Stacked PRs and the release PR also skip whole jobs, at
+# either depth; that is decided by the jobs' `if:` conditions, see ci.yml.)
 #
 # Fail safe: anything unexpected (not a two-parent merge commit, the base not
 # fetchable, git failing) gives full, never light. The script always exits 0.

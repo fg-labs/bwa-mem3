@@ -31,9 +31,27 @@ on:
   # whose job is skipped counts as passing, while one whose workflow never
   # started stays pending and blocks the merge. A matrix job skipped whole is
   # the exception, because its rows never get their names: `release-pr-rows`
-  # reports those. A new job must alias `on_checks` (or say why not);
-  # test/regression/ci_depth_selftest.sh evaluates every job's condition for
+  # reports those. A new job must alias `on_checks`, or `on_mainline` and join
+  # the STACKED set in test/regression/ci_depth_selftest.sh (or say why not).
+  # That test, run by a required check, evaluates every job's condition for
   # each kind of run and fails when a required check would be missing.
+  #
+  # Stacked PRs. While a PR's base is neither main nor devel-aln, its runs keep
+  # the lints, the canonical AVX2 row with its regressions, and ARM64, and skip
+  # the rest: Coverage, Rebuild variants, the MSan gate, the build-variant-rows
+  # and the profiling build. Those need a run against the real base. Retargeting
+  # does not start one, whether by hand or by GitHub when the base branch is
+  # deleted, and the skipped jobs would still count as passing. What stops such
+  # a PR from looking finished is the exception above, used on purpose: the
+  # skipped build-variant-rows leave three required checks unreported, so the PR
+  # cannot enter the merge queue until a push, or closing and reopening it,
+  # starts a run that sees the new base. Re-running the old run does not help:
+  # it replays the old event, base included.
+  #
+  # Do not add `edited` to the pull_request types to automate that. It also
+  # fires on title and body edits, and required checks are read only from the
+  # workflow's newest run on the commit, so the run of a title edit, with its
+  # jobs skipped, would turn a failed or unfinished run into passing checks.
   push:
     branches: [main]
   pull_request:
@@ -622,6 +640,10 @@ jobs:
       # KERNEL_SWEEP for the sweep steps.
       # LLVM 19 packages are published for noble, not every release that
       # ubuntu-latest may select. Keep build and warm-cache runners aligned.
+      # The other rows are in build-variant-rows below, which shares this job's
+      # env and steps. actionlint checks those against each job's own keys, so a
+      # key only the other job's rows set is declared here on one row, empty,
+      # which reads the same as unset.
       matrix:
         include:
           - os: ubuntu-24.04
@@ -631,15 +653,13 @@ jobs:
             run_integration: true
             kernel_sweep: "full"
             ccache_size: "300M"
+            baseline_arch: ""
+            cxx: ""
+            cc: ""
+            allow_unsupported: ""
+            lto: ""
             name: "Linux x86_64 AVX2 (mimalloc)"
             artifact_slug: "linux-x86_64-avx2-mimalloc"
-          - os: ubuntu-24.04
-            arch_flag: "avx2"
-            use_mimalloc: "0"
-            # Built without LTO (see `lto` under the job's env).
-            lto: "off"
-            name: "Linux x86_64 AVX2 (no-mimalloc)"
-            artifact_slug: "linux-x86_64-avx2-no-mimalloc"
           - os: ubuntu-24.04-arm
             arch_flag: ""
             use_mimalloc: "1"
@@ -653,33 +673,6 @@ jobs:
           # every PR showed a failed check. Its macOS-only steps stay in place;
           # restore the row (and warm-caches' macos-arm64-mimalloc row) by
           # reverting this change once the runners are reliable again.
-          - os: ubuntu-24.04
-            arch_flag: ""
-            use_mimalloc: "1"
-            run_integration: true
-            # BASELINE_ARCH for the single-binary build (the steps default an
-            # unset baseline_arch to avx2 too). Spelled out on this row so the
-            # key is declared in the matrix and its use type-checks.
-            baseline_arch: "avx2"
-            # Built without LTO (see `lto` under the job's env).
-            lto: "off"
-            ccache_size: "300M"
-            name: "Linux x86_64 single-binary (mimalloc)"
-            artifact_slug: "linux-x86_64-single-mimalloc"
-          # gcc build-compatibility lane. The rest of the matrix builds with
-          # clang-19 (the shipping/benchmarked compiler); this one row keeps the
-          # g++ build exercised. g++ on ubuntu-24.04 is below the compiler floor,
-          # so it opts out with ALLOW_UNSUPPORTED_COMPILER=1 — deliberate here.
-          - os: ubuntu-24.04
-            arch_flag: "avx2"
-            use_mimalloc: "1"
-            run_integration: true
-            cxx: "g++"
-            cc: "gcc"
-            allow_unsupported: "1"
-            kernel_sweep: "full"
-            name: "Linux x86_64 AVX2 (gcc compat)"
-            artifact_slug: "linux-x86_64-avx2-gcc-compat"
 
     name: ${{ matrix.name }}
     if: *on_checks
@@ -699,7 +692,7 @@ jobs:
     # invocation in the job (main build, test binaries, ASAN, integration)
     # inherits them without repeating the flags on each command line. The gcc
     # row is below the floor by design, so it sets allow_unsupported: "1".
-    env:
+    env: &row_env
       # CXX and CC at the job level so EVERY make invocation inherits them,
       # including nested sub-makes (e.g. the integration step's `make -C ..` to
       # build the reference binary) that don't pass the compiler explicitly.
@@ -729,7 +722,7 @@ jobs:
       # invalid-LTO warning).
       LTO: ${{ matrix.lto || 'auto' }}
 
-    steps:
+    steps: &row_steps
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -2464,11 +2457,71 @@ jobs:
         if: always()
         run: ccache --show-stats || true
 
-  # On a release PR build-and-test is skipped whole, and a skipped matrix job
-  # reports one check under its unexpanded name, not one per row. The rows are
+  # The rows a stacked PR skips (see "Stacked PRs" at the top of the file): the
+  # same env and steps as build-and-test, on the other three configurations.
+  build-variant-rows:
+    name: ${{ matrix.name }}
+    # Anchored: the jobs a stacked PR skips alias this condition, except
+    # Coverage and the MSan gate, which spell out their own. It is on_checks,
+    # plus: any event but pull_request, or a PR based on main or
+    # devel-aln.
+    if: &on_mainline >-
+      github.event_name != 'push'
+      && !(startsWith(github.head_ref, 'release-please--')
+           && github.event.pull_request.head.repo.full_name == github.repository)
+      && (github.event_name != 'pull_request'
+          || github.base_ref == 'main' || github.base_ref == 'devel-aln')
+    runs-on: ${{ matrix.os }}
+    # As build-and-test.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch_flag: "avx2"
+            use_mimalloc: "0"
+            canonical: false
+            # Built without LTO (see `lto` under the job's env).
+            lto: "off"
+            name: "Linux x86_64 AVX2 (no-mimalloc)"
+            artifact_slug: "linux-x86_64-avx2-no-mimalloc"
+          - os: ubuntu-24.04
+            arch_flag: ""
+            use_mimalloc: "1"
+            run_integration: true
+            # BASELINE_ARCH for the single-binary build (the steps default an
+            # unset baseline_arch to avx2 too). Spelled out on this row so the
+            # key is declared in the matrix and its use type-checks.
+            baseline_arch: "avx2"
+            # Built without LTO (see `lto` under the job's env).
+            lto: "off"
+            ccache_size: "300M"
+            name: "Linux x86_64 single-binary (mimalloc)"
+            artifact_slug: "linux-x86_64-single-mimalloc"
+          # gcc build-compatibility lane. The rest of the matrix builds with
+          # clang-19 (the shipping/benchmarked compiler); this one row keeps the
+          # g++ build exercised. g++ on ubuntu-24.04 is below the compiler floor,
+          # so it opts out with ALLOW_UNSUPPORTED_COMPILER=1 — deliberate here.
+          - os: ubuntu-24.04
+            arch_flag: "avx2"
+            use_mimalloc: "1"
+            run_integration: true
+            cxx: "g++"
+            cc: "gcc"
+            allow_unsupported: "1"
+            kernel_sweep: "full"
+            name: "Linux x86_64 AVX2 (gcc compat)"
+            artifact_slug: "linux-x86_64-avx2-gcc-compat"
+    env: *row_env
+    steps: *row_steps
+
+  # On a release PR build-and-test and build-variant-rows are skipped whole, and
+  # a skipped matrix job reports one check under its unexpanded name, not one
+  # per row. The rows are
   # required checks, so without this job the release PR could never enter the
   # merge queue. It runs only there, and does nothing but report the names,
-  # which ci_depth_selftest.sh keeps equal to the matrix's.
+  # which ci_depth_selftest.sh keeps equal to the matrices'.
   release-pr-rows:
     name: ${{ matrix.name }}
     if: >-
@@ -3315,7 +3368,7 @@ jobs:
   # canonical-regressions above does the same for that row's own build.
   rebuild-variants:
     name: Rebuild variants (debug macros, SIMD floor, ASAN, TSan)
-    if: *on_checks
+    if: *on_mainline
     runs-on: ubuntu-24.04
     # Three builds plus the chr22 fixture and parity, and the TSan build of
     # fast_reader_selftest (a few seconds to compile, a minute or two to run),
@@ -3677,10 +3730,12 @@ jobs:
 
   coverage:
     name: Coverage (Linux AVX2, gcov → Codecov)
-    # on_checks without the push test: coverage runs on the push to main too.
+    # on_mainline without the push test: coverage runs on the push to main too.
     if: >-
       ${{ !(startsWith(github.head_ref, 'release-please--')
-            && github.event.pull_request.head.repo.full_name == github.repository) }}
+            && github.event.pull_request.head.repo.full_name == github.repository)
+          && (github.event_name != 'pull_request'
+              || github.base_ref == 'main' || github.base_ref == 'devel-aln') }}
     runs-on: ubuntu-24.04
     # Build + tests under coverage instrumentation, ~a few minutes normally.
     timeout-minutes: 30
@@ -3972,8 +4027,8 @@ jobs:
 
       - name: Run the --rescue-kmer/--rescue-band/--rescue-skip option checks with coverage
         # main_mem's --rescue-skip rejection and its --rescue-band warning
-        # (src/fastmap.cpp) run only inside `bwa-mem3 mem`. The build-and-test rows
-        # run these scripts too; here the instrumented binary records their lines.
+        # (src/fastmap.cpp) run only inside `bwa-mem3 mem`. Every matrix row
+        # runs these scripts too; here the instrumented binary records their lines.
         run: |
           for t in rescue_kmer_options rescue_skip_options; do
             BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
@@ -4062,20 +4117,22 @@ jobs:
   # that caught this class -- see test/kernel_padded_lane_uninit_test.cpp.
   #
   # Full-depth runs only (ci-depth, see the top of the file): the merge queue,
-  # and PRs that touch the kernels or this test. A light PR skips the job,
+  # and PRs that touch the kernels or this test. A light or stacked PR skips it,
   # which its required check counts as passing. `!cancelled()` keeps it running
   # when ci-depth itself fails (its output is then empty, which is not 'light'),
   # so a broken depth job costs time, never the gate.
   msan-padded-lane-gate:
     name: MSan padded-lane gate (banded-SW)
     needs: ci-depth
-    # The release-PR test is needed here too: a skipped ci-depth has no output,
-    # which would otherwise read as full.
+    # on_mainline, plus the depth. The release-PR test is needed here too: a
+    # skipped ci-depth has no output, which would otherwise read as full.
     if: >-
       ${{ !cancelled()
           && github.event_name != 'push'
           && !(startsWith(github.head_ref, 'release-please--')
                && github.event.pull_request.head.repo.full_name == github.repository)
+          && (github.event_name != 'pull_request'
+              || github.base_ref == 'main' || github.base_ref == 'devel-aln')
           && needs.ci-depth.outputs.depth != 'light' }}
     runs-on: ubuntu-24.04
     # One instrumented build of the kernel + a single fast run. Ceiling catches
@@ -4146,7 +4203,7 @@ jobs:
   # the stage_prof unit test) so the opt-in path cannot silently bit-rot.
   profiling-build:
     name: Profiling build (STAGE_PROF=1)
-    if: *on_checks
+    if: *on_mainline
     runs-on: ubuntu-24.04
     # Single instrumented build plus a small unit test and one regression.
     timeout-minutes: 20
@@ -4239,13 +4296,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # build-and-test rows: config is the row's artifact_slug, and the
-          # arch/mimalloc/compiler fields are the row's. `harness` marks the rows
-          # that run the unit-test harness, `canonical` the row that also builds
-          # the second avx512bw tree. `chr22_fixture` marks one row per runner
-          # type the chr22 fixture runs on (see the last step). This row also
-          # warms canonical-regressions, which shares its slug and its main
-          # build command, so that job needs no row of its own.
+          # build-and-test and build-variant-rows rows: config is the row's
+          # artifact_slug, and the arch/mimalloc/compiler fields are the row's.
+          # `harness` marks the rows that run the unit-test harness,
+          # `canonical` the row that also builds the second avx512bw tree.
+          # `chr22_fixture` marks one row per runner type the chr22 fixture
+          # runs on (see the last step). This row also warms
+          # canonical-regressions, which shares its slug and its main build
+          # command, so that job needs no row of its own.
           - config: linux-x86_64-avx2-mimalloc
             os: ubuntu-24.04
             kind: row
@@ -4260,7 +4318,7 @@ jobs:
             kind: row
             arch_flag: "avx2"
             use_mimalloc: "0"
-            # As the build-and-test row: built without LTO.
+            # As the build-variant-rows row: built without LTO.
             lto: "off"
           - config: linux-arm64-mimalloc
             os: ubuntu-24.04-arm
@@ -4277,7 +4335,7 @@ jobs:
             arch_flag: ""
             use_mimalloc: "1"
             baseline_arch: "avx2"
-            # As the build-and-test row: built without LTO.
+            # As the build-variant-rows row: built without LTO.
             lto: "off"
             ccache_size: "300M"
           - config: linux-x86_64-avx2-gcc-compat
@@ -4342,7 +4400,7 @@ jobs:
           config: ${{ matrix.config }}
           max-size: ${{ matrix.ccache_size || '200M' }}
 
-      - name: Build (build-and-test row configurations)
+      - name: Build (matrix row configurations)
         if: matrix.kind == 'row'
         env:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}

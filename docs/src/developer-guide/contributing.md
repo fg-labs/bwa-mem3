@@ -111,7 +111,7 @@ changes — the overwhelming majority — need no entry.
 
 ## CI matrix
 
-CI runs on every PR, in the merge queue and on push to `main`. The release PR's own run skips its jobs, because the merge queue tests that commit in full (see [Running tests in CI](https://github.com/fg-labs/bwa-mem3/blob/main/test/TESTING.md#running-tests-in-ci)). The matrix covers:
+CI runs on every PR, in the merge queue and on push to `main`. The release PR's own run skips its jobs, because the merge queue tests that commit in full, and a PR based on another feature branch runs a shorter set until it is based on `main` (see [Running tests in CI](https://github.com/fg-labs/bwa-mem3/blob/main/test/TESTING.md#running-tests-in-ci)). The matrix covers:
 
 | Row | Architecture | ISA | Platform |
 |---|---|---|---|
@@ -125,7 +125,7 @@ Regression tests (shell scripts in `test/regression/`) run on the canonical `avx
 
 Alongside the matrix, source-only lint jobs run without a toolchain and report in seconds, among them the NDEBUG gate lint, the aligned SIMD access lint, the opt-in debug macro list, and [shell lint](#shell-scripts).
 
-A PR must pass all rows before merge.
+A PR must pass all rows before merge, in a run on its final base.
 
 ## Code style
 
