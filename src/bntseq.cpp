@@ -49,6 +49,7 @@
 #define BNS_SIMD_UNPACK 1
 #endif
 #include "bntseq.h"
+#include "bns_contig_check.h"
 #include "utils.h"
 #include "macro.h"
 
@@ -127,6 +128,61 @@ void bns_dump(const bntseq_t *bns, const char *prefix)
 	}
 }
 
+/* Whether `ann_filename` is the .ann of an `index --meth` seed index. */
+static bool bns_is_meth_seed(const char *ann_filename)
+{
+	static const char suffix[] = ".meth.ann";
+	const size_t n = strlen(ann_filename), m = sizeof(suffix) - 1;
+	return n >= m && strcmp(ann_filename + n - m, suffix) == 0;
+}
+
+int bns_anns_ok(const bntseq_t *bns, char *why, size_t why_size)
+{
+	khash_t(str) *h = kh_init(str);
+	xassert(h != NULL, "out of memory: bns name hash");
+	int64_t end = 0;
+	int absent;
+	why[0] = 0;
+	for (int i = 0; i < bns->n_seqs && !why[0]; ++i) {
+		const bntann1_t *p = bns->anns + i;
+		kh_put(str, h, p->name, &absent);
+		xassert(absent >= 0, "out of memory: bns name hash");
+		if (!absent)
+			snprintf(why, why_size, "contig name '%s' appears more than once", p->name);
+		else if (p->len < 0)
+			snprintf(why, why_size, "contig '%s' has a negative length (%d)", p->name, p->len);
+		else if (p->offset != end)
+			snprintf(why, why_size, "contig '%s' has offset %lld and length %d, but the contigs before it end at %lld",
+			         p->name, (long long)p->offset, p->len, (long long)end);
+		end += p->len;
+	}
+	if (!why[0] && end != bns->l_pac)
+		snprintf(why, why_size, "the contig lengths add up to %lld, not the reference length %lld",
+		         (long long)end, (long long)bns->l_pac);
+	kh_destroy(str, h);
+	return why[0] == 0;
+}
+
+int bns_ambs_ok(const bntseq_t *bns, char *why, size_t why_size)
+{
+	int64_t end = 0;
+	for (int i = 0; i < bns->n_holes; ++i) {
+		const bntamb1_t *p = bns->ambs + i;
+		if (p->offset < 0 || p->len <= 0 || p->offset > bns->l_pac - p->len) {
+			snprintf(why, why_size, "hole %d (offset %lld, length %d) is empty or outside the reference (%lld bases)",
+			         i, (long long)p->offset, p->len, (long long)bns->l_pac);
+			return 0;
+		}
+		if (p->offset < end) {
+			snprintf(why, why_size, "hole %d (offset %lld, length %d) starts before the end of hole %d (%lld)",
+			         i, (long long)p->offset, p->len, i - 1, (long long)end);
+			return 0;
+		}
+		end = p->offset + p->len;
+	}
+	return 1;
+}
+
 /* fp_ann / fp_amb: a stream the caller opened on that file (and closes) to read
  * in place of opening the named one, which then only names it in messages;
  * NULL opens the named file, exiting when it cannot, and closes it. A NULL
@@ -193,6 +249,12 @@ static bntseq_t *bns_restore_core_impl(const char *ann_filename, FILE *fp_ann,
 			p->offset = xx;
 		}
 		if (fp_ann == NULL) err_fclose(fp);
+		char why[BNS_MAX_NAME + 128];
+		if (!bns_anns_ok(bns, why, sizeof(why)))
+			err_fatal("bns_restore_core", "corrupt index %s: %s. Rebuild it from the FASTA with `bwa-mem3 index --force` "
+			          "(add --meth for a methylation index), after renaming any repeated contig%s", fname, why,
+			          bns_is_meth_seed(fname) ? "; a .meth index holds each contig of the FASTA twice, with an r "
+			                                    "and an f before its name" : "");
 	}
 	{ // read .amb
 		long long n_seqs;
@@ -220,6 +282,10 @@ static bntseq_t *bns_restore_core_impl(const char *ann_filename, FILE *fp_ann,
 			p->amb = str[0];
 		}
 		if (fp_amb == NULL) err_fclose(fp);
+		char why[192];
+		if (!bns_ambs_ok(bns, why, sizeof(why)))
+			err_fatal("bns_restore_core", "corrupt index %s: %s. Rebuild it from the FASTA with `bwa-mem3 index --force` "
+			          "(add --meth for a methylation index)", fname, why);
 	}
 	if (pac_filename != NULL) bns->fp_pac = xopen(pac_filename, "rb");
 	if (build_pos2rid) bns_build_pos2rid(bns);
@@ -480,16 +546,33 @@ void bns_set_max_contig_len_for_test(int64_t len)
 	bns_max_contig_len = len;
 }
 
-int bns_contig_too_long(bns_fasta_header_t h, size_t len)
+bool BnsContigCheck::ok(const bns_fasta_header_t &h, size_t len)
 {
-	if (len <= (uint64_t)bns_max_contig_len) return 0;
-	fprintf(stderr, "ERROR: contig '%.*s' has %zu bases, but an index stores a contig's length as a "
-	                "32-bit integer, so a contig can have at most %lld; split the contig before indexing\n",
-	        (int)h.name_len, h.name, len, (long long)bns_max_contig_len);
-	return 1;
+	const std::string name = h.name_len == 0 ? std::string("(null)")
+	                                         : std::string(h.name, h.name_len < BNS_MAX_NAME ? h.name_len : BNS_MAX_NAME);
+	if (len > (uint64_t)bns_max_contig_len) {
+		fprintf(stderr, "ERROR: contig '%s' has %zu bases, but an index stores a contig's length as a "
+		                "32-bit integer, so a contig can have at most %lld; split the contig before indexing\n",
+		        name.c_str(), len, (long long)bns_max_contig_len);
+		return false;
+	}
+	if (len == 0) {
+		fprintf(stderr, "ERROR: contig '%s' has no bases, but the length in a SAM @SQ line must be at least 1; "
+		                "remove the empty record before indexing\n", name.c_str());
+		return false;
+	}
+	if (names.insert(name.substr(0, name_max)).second) return true;
+	fprintf(stderr, "ERROR: contig name '%s' appears more than once, but a SAM header can hold a name only once; "
+	                "rename or remove the repeated contig before indexing\n", name.c_str());
+	// The FASTA itself need not repeat the name: say how two headers became one.
+	if (name == "(null)")
+		fprintf(stderr, "ERROR: an index stores a contig with no name as '(null)'\n");
+	else if (name.size() >= name_max)
+		fprintf(stderr, "ERROR: names are compared by their first %zu characters, the most an index keeps\n", name_max);
+	return false;
 }
 
-static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_pac, int *m_seqs, int *m_holes, bntamb1_t **q)
+static uint8_t *add1(const kseq_t *seq, const bns_fasta_header_t &h, bntseq_t *bns, uint8_t *pac, int64_t *m_pac, int *m_seqs, int *m_holes, bntamb1_t **q)
 {
 	bntann1_t *p;
 	int i;
@@ -502,8 +585,6 @@ static uint8_t *add1(const kseq_t *seq, bntseq_t *bns, uint8_t *pac, int64_t *m_
 		xassert(tmp != NULL, "out of memory: bns->anns");
 		bns->anns = tmp;
 	}
-	const bns_fasta_header_t h = bns_fasta_header(seq->name.s, seq->name.l, seq->comment.s, seq->comment.l);
-	if (bns_contig_too_long(h, seq->seq.l)) exit(EXIT_FAILURE);
 	p = bns->anns + bns->n_seqs;
 	p->name = strndup(h.name, h.name_len);
 	p->anno = h.anno_len > 0? strndup(h.anno, h.anno_len) : strdup("(null)");
@@ -589,11 +670,16 @@ int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix)
 	q = bns->ambs;
 	// read sequences
 	int64_t kr; // -1 is the end of the input; below that, a malformed record
+	BnsContigCheck contigs;
 	while ((kr = kseq_read(seq)) >= 0) {
 		// Whitespace inside a sequence line is not a base: add1 would make it a hole that
 		// the .amb cannot hold (its reader stops at whitespace), so no index could load.
+		// Dropped before the checks, so a record of only whitespace has no bases.
 		seq->seq.l = bns_seq_strip_space(seq->seq.s, seq->seq.l);
-		pac = add1(seq, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
+		if (seq->seq.l == 0 && bns_gz_failed(fp_fa)) break; // a cut-off record, not an empty one
+		const bns_fasta_header_t h = bns_fasta_header(seq->name.s, seq->name.l, seq->comment.s, seq->comment.l);
+		if (!contigs.ok(h, seq->seq.l)) exit(EXIT_FAILURE);
+		pac = add1(seq, h, bns, pac, &m_pac, &m_seqs, &m_holes, &q);
 	}
 	{ // zlib can report a truncated gzip stream as EOF to kseq, so check both error channels
 		int ze;

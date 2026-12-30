@@ -835,11 +835,12 @@ static bool fmi_sections_ok(const uint8_t *base, const int64_t fmi[3], int64_t r
  * stage `shm -l` calls usable is one `mem` can load rather than exit on. The
  * loaders' own checks: FMI_search::shm_scalars_ok for the FM-index scalars,
  * indexEle::shm_bns_ok for BNS_STRUCT and the BNS
- * sections it sizes (BNS_STRUCT itself must be sizeof(bntseq_t)), and
- * indexEle::shm_names_walk for the names and annotations in BNS_NAMES. PAC
- * need not be present: a seed-only (--meth) stage packs it empty, and the PAC
- * load checks it. REF_STRING is zero-length in every stage and no load reads
- * it. A present PAC must be empty
+ * sections it sizes (BNS_STRUCT itself must be sizeof(bntseq_t)),
+ * indexEle::shm_names_walk for the names and annotations in BNS_NAMES, and
+ * bns_anns_ok and bns_ambs_ok for the contigs and holes they hold. PAC need
+ * not be present: a seed-only (--meth) stage packs it empty, and the PAC load
+ * checks it. REF_STRING is zero-length in every stage and no load reads it. A
+ * present PAC must be empty
  * (seed-only) or of the size the PAC load requires. The FM-index sections of
  * the segment's layout are judged by fmi_sections_ok, which is not the load's
  * code but a copy of its rules (kept in step with
@@ -856,12 +857,12 @@ static bool index_sections_ok(const uint8_t *base)
     std::memcpy(&ref_len, base + off, sizeof ref_len);
     std::memcpy(&sentinel, base + off + 6 * sizeof(int64_t), sizeof sentinel);
     if (!fmi_sections_ok(base, fmi, ref_len, sentinel)) return false;
-    uint64_t off_ambs = 0, sz_ambs = 0, sz_anns = 0, off_names = 0, sz_names = 0;
+    uint64_t off_ambs = 0, sz_ambs = 0, off_anns = 0, sz_anns = 0, off_names = 0, sz_names = 0;
     if (bwa_shm_section_find(base, BWA_SHM_SEC_BNS_STRUCT, &off, &size) != 0 ||
         size != sizeof(bntseq_t) ||
         bwa_shm_section_find(base, BWA_SHM_SEC_BNS_AMBS, &off_ambs, &sz_ambs) != 0 ||
         off_ambs % alignof(bntamb1_t) != 0 ||
-        bwa_shm_section_find(base, BWA_SHM_SEC_BNS_ANNS, NULL, &sz_anns) != 0 ||
+        bwa_shm_section_find(base, BWA_SHM_SEC_BNS_ANNS, &off_anns, &sz_anns) != 0 ||
         bwa_shm_section_find(base, BWA_SHM_SEC_BNS_NAMES, &off_names, &sz_names) != 0)
         return false;
     bntseq_t bns;
@@ -873,9 +874,15 @@ static bool index_sections_ok(const uint8_t *base)
      * one, is otherwise called usable here. shm_bns_ok has refused l_pac <= 0;
      * the bound keeps 2 * l_pac + 1 from overflowing. */
     if (bns.l_pac > (BWA_SHM_MAX_REF_SEQ_LEN - 1) / 2 || ref_len != 2 * bns.l_pac + 1) return false;
+    std::vector<bntann1_t> anns((size_t)bns.n_seqs);
+    if (bns.n_seqs > 0) std::memcpy(anns.data(), base + off_anns, (size_t)sz_anns);
     if (!indexEle::shm_names_walk((const char *)(base + off_names), sz_names, bns.n_seqs,
-                                  NULL, NULL, 0))
+                                  anns.data(), NULL, 0))
         return false;
+    bns.anns = anns.data();
+    bns.ambs = (bntamb1_t *)(base + off_ambs);   /* read only */
+    char why[BNS_MAX_NAME + 128];
+    if (!bns_anns_ok(&bns, why, sizeof why) || !bns_ambs_ok(&bns, why, sizeof why)) return false;
     if (bwa_shm_section_find(base, BWA_SHM_SEC_PAC, NULL, &size) == 0 && size != 0 &&
         (int64_t)size != indexEle::shm_pac_bytes_for(bns.l_pac))
         return false;
@@ -931,7 +938,7 @@ static void *huge_attach(const bwa_shm_header_t *stub, int *id_out, const char *
         else if (!index_sections_ok((const uint8_t *)m))
             *why = "its index lacks a section that every load of its layout reads, or has "
                    "one past its end, misaligned for its type or of a size the load cannot "
-                   "use, or holds names or FM-index scalars a load rejects";
+                   "use, or holds names, contigs, holes or FM-index scalars a load rejects";
         if (*why != NULL) {
             shmdt(m);
             m = (void *)-1;

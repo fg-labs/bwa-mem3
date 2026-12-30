@@ -1565,13 +1565,13 @@ counts bases the same way, and the `--meth` seed FASTA (kept as `<prefix>.meth.f
 are counts of the remaining bytes, so the index equals that of the same FASTA written without the
 whitespace (unless removing it would put a stray `>`, `@` or `+` at the start of a line, where it
 is read as a record marker). A record whose sequence lines hold only whitespace has no bases, like
-a record with no sequence lines, and a reference with no bases at all is refused before any
-existing output is touched. FASTA with no such bytes indexes byte-identically to before, with one
-exception: a NUL byte that starts a sequence is now a hole of its own, where upstream records none
-there and lengthens the last earlier hole instead. Other tools may not read such a file the same
-way: `samtools faidx` (1.25) refuses most of them (`Different line length`), and on a one-line
-sequence with a space it reports the same length but fetches regions by byte, shifted past the
-space. Strip the whitespace before sharing the FASTA.
+a record with no sequence lines, and `index` refuses either before any existing output is touched
+([#1000](https://github.com/fg-labs/bwa-mem3/pull/1000)). FASTA with no such bytes indexes
+byte-identically to before, with one exception: a NUL byte that starts a sequence is now a hole of
+its own, where upstream records none there and lengthens the last earlier hole instead. Other tools
+may not read such a file the same way: `samtools faidx` (1.25) refuses most of them (`Different
+line length`), and on a one-line sequence with a space it reports the same length but fetches
+regions by byte, shifted past the space. Strip the whitespace before sharing the FASTA.
 
 An index built from such a FASTA by upstream or by an earlier bwa-mem3 still fails to load; the
 `.amb` parse error now names the repair, rebuilding it with `bwa-mem3 index --force` (with `--meth`

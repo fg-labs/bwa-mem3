@@ -1,12 +1,13 @@
-// Unit tests for the refusal of a contig longer than an index can hold.
+// Unit tests for the refusal of a contig an index cannot hold: one that is too
+// long and, under `index --meth`, one that is empty or repeats a name (what
+// bns_fasta2bntseq says of those is in test_bns_restore_corrupt.cpp).
 //
 // The .ann stores a contig's length as int32_t, so a contig of more than
 // INT32_MAX bases used to be packed with a negative length (and wrong offsets
 // for the contigs after it) by an index build that exited 0. Every reader of
-// the reference FASTA at index time asks bns_contig_too_long: add1, inside
-// bns_fasta2bntseq, and the two `index --meth` readers that run before an
-// existing index is removed under --force: the preflight (fasta_count_bases)
-// and the seed FASTA writer (meth_write_seed_fasta).
+// the reference FASTA at index time runs BnsContigCheck: bns_fasta2bntseq, and the two `index --meth` readers
+// that run before an existing index is removed under --force: the preflight
+// (fasta_count_bases) and the seed FASTA writer (meth_write_seed_fasta).
 //
 // These cases lower the limit through bns_set_max_contig_len_for_test, so each
 // caller is reached with a FASTA of a few bases, and check the real limit on
@@ -17,6 +18,7 @@
 #include "run_in_child.h"
 #include "temp_dir.h"
 
+#include "bns_contig_check.h"
 #include "bntseq.h"
 #include "main.h"
 
@@ -136,12 +138,13 @@ struct SwappingFile {
 
 TEST_SUITE("unit/bns_contig_len") {
 
-TEST_CASE("bns_contig_too_long accepts INT32_MAX bases and refuses one more") {
+TEST_CASE("BnsContigCheck accepts INT32_MAX bases and refuses one more") {
     bwa_tests::TempDir dir{"bns_contig_len"};
     const std::string err = dir.file("stderr.txt");
     const int status = bwa_tests::run_in_child([] {
-        if (bns_contig_too_long(bns_fasta_header("max", 3, NULL, 0), (size_t)INT32_MAX)) _exit(3);
-        if (!bns_contig_too_long(bns_fasta_header("big", 3, NULL, 0), (size_t)INT32_MAX + 1)) _exit(4);
+        BnsContigCheck contigs;
+        if (!contigs.ok(bns_fasta_header("max", 3, NULL, 0), (size_t)INT32_MAX)) _exit(3);
+        if (contigs.ok(bns_fasta_header("big", 3, NULL, 0), (size_t)INT32_MAX + 1)) _exit(4);
     }, err.c_str());
     REQUIRE(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
@@ -226,8 +229,8 @@ TEST_CASE("index --meth --force refuses a too-long contig before it removes the 
     ExistingIndex ix;
     // A blank-led header: the message has the name the index would store.
     ix.dir.write("new.fa", ">a\nACGT\n> big desc\nACGTACGTA\n");
-    // --meth refuses from its preflight (exit 2); a plain index from add1, while
-    // it packs into its staging directory (exit 1).
+    // --meth refuses from its preflight (exit 2); a plain index from
+    // bns_fasta2bntseq, while it packs into its staging directory (exit 1).
     const struct {
         std::vector<std::string> args;
         int exit_status;
@@ -273,6 +276,118 @@ TEST_CASE("index --meth --force refuses a contig that grows past the limit after
         CHECK(refusal != std::string::npos);
         CHECK(refusal > seed);
         CHECK(text.find("failed reading or writing methylation conversion") == std::string::npos);
+        CHECK(ix.untouched());
+    }
+}
+
+/* FASTAs with a contig BnsContigCheck refuses for its name or for having no
+ * bases, and the message. The last two names are distinct in a plain index but
+ * not as the seed index's r<name>, which loses one more character. */
+struct RefusedContig {
+    std::string fasta, message;
+};
+std::vector<RefusedContig> refused_contigs() {
+    const std::string stem(BNS_MAX_NAME - 1, 'n');
+    return {{">a\nACGT\n>e0\n>b\nACGT\n", "contig 'e0' has no bases"},
+            {">a\nACGT\n> e1 x\n", "contig 'e1' has no bases"},
+            {">c\nACGT\n>c\nACGT\n", "contig name 'c' appears more than once"},
+            {">" + stem + "a\nACGT\n>" + stem + "b\nACGT\n",
+             "contig name '" + stem + "b' appears more than once"}};
+}
+
+TEST_CASE("index --meth refuses an empty or repeated contig before it removes or writes any output") {
+    for (const RefusedContig &c : refused_contigs()) {
+        SUBCASE(c.message.c_str()) {
+            for (const bool meth_only : {false, true}) {
+                CAPTURE(meth_only);
+                ExistingIndex ix;
+                ix.dir.write("new.fa", c.fasta);
+                const std::string fresh = ix.dir.file("fresh");
+                for (const std::string &prefix : {ix.prefix, fresh}) {
+                    std::vector<std::string> args = {"--meth", "--force", "-p", prefix, ix.fa};
+                    if (meth_only) args.insert(args.begin() + 1, "--meth-only");
+                    const int status = ix.index(BNS_MAX_CONTIG_LEN, args);
+                    REQUIRE(WIFEXITED(status));
+                    CHECK(WEXITSTATUS(status) == 2);
+                    const std::string text = read_file(ix.err);
+                    CHECK(text.find("ERROR: " + c.message) != std::string::npos);
+                    CHECK(text.find("cannot read a nonempty reference") == std::string::npos);
+                    CHECK(text.find("writing fresh seed FASTA") == std::string::npos);
+                }
+                CHECK(ix.untouched());
+                for (const char *suffix : kIndexSuffixes) {
+                    CHECK_FALSE(exists(fresh + suffix));
+                    CHECK_FALSE(exists(fresh + ".meth" + suffix));
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("index --meth --force refuses an empty or repeated contig that appears after the preflight") {
+    for (const RefusedContig &c : refused_contigs()) {
+        SUBCASE(c.message.c_str()) {
+            ExistingIndex ix;
+            const SwappingFile fa{ix.fa};
+            REQUIRE(fa.make(c.fasta));
+            const int status = ix.index(BNS_MAX_CONTIG_LEN, {"--meth", "--force", "-p", ix.prefix, ix.fa},
+                                        [&fa] { fa.serve(">a\nACGT\n"); });
+            REQUIRE(WIFEXITED(status));
+            CHECK(WEXITSTATUS(status) == 2);
+            const std::string text = read_file(ix.err);
+            const size_t seed = text.find("writing fresh seed FASTA");
+            const size_t refusal = text.find("ERROR: " + c.message);
+            REQUIRE(seed != std::string::npos);
+            CHECK(refusal != std::string::npos);
+            CHECK(refusal > seed);
+            CHECK(text.find("failed reading or writing methylation conversion") == std::string::npos);
+            CHECK(ix.untouched());
+        }
+    }
+}
+
+TEST_CASE("index --meth builds an index that loads from names alike in all but the last character kept") {
+    ExistingIndex ix;
+    const std::string stem(BNS_MAX_NAME - 2, 'n'), prefix = ix.dir.file("fresh");
+    ix.dir.write("new.fa", ">" + stem + "a\nACGTACGT\n>" + stem + "b\nTTGCAACG\n");
+    const int status = ix.index(BNS_MAX_CONTIG_LEN, {"--meth", "-t", "1", "-p", prefix, ix.fa});
+    CAPTURE(read_file(ix.err));
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
+    bntseq_t *orig = bns_restore_metadata(prefix.c_str());
+    bntseq_t *seed = bns_restore_metadata((prefix + ".meth").c_str());
+    CHECK(bns_meth_seed_mismatch(seed, orig) == nullptr);
+    bns_destroy(orig);
+    bns_destroy(seed);
+}
+
+TEST_CASE("index reports a gzip FASTA cut off inside a header as damaged, not as an empty contig") {
+    // zlib hands over what it decoded before the cut, so kseq returns a last
+    // record with part of a name and no bases. A stored (level 0) block decodes
+    // up to the cut byte, which fixes where the text ends: at `>chr1` of `>chr10 d`.
+    ExistingIndex ix;
+    const std::string text = ">chr1\nACGT\n>chr10 d\nACGT\n", gz = ix.dir.file("whole.gz");
+    gzFile out = gzopen(gz.c_str(), "wb0");
+    REQUIRE(out != nullptr);
+    REQUIRE(gzwrite(out, text.data(), (unsigned)text.size()) == (int)text.size());
+    REQUIRE(gzclose(out) == Z_OK);
+    std::string bytes = read_file(gz);
+    const size_t at = bytes.find(">chr10");
+    REQUIRE(at != std::string::npos);
+    ix.dir.write("new.fa", bytes.substr(0, at + 5));
+    for (const bool meth : {false, true}) {
+        CAPTURE(meth);
+        std::vector<std::string> args = {"--force", "-p", ix.prefix, ix.fa};
+        if (meth) args.insert(args.begin(), "--meth");
+        const int status = ix.index(BNS_MAX_CONTIG_LEN, args);
+        REQUIRE(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) != 0);
+        const std::string said = read_file(ix.err);
+        CAPTURE(said);
+        CHECK(said.find("has no bases") == std::string::npos);
+        CHECK(said.find("more than once") == std::string::npos);
+        CHECK(said.find(meth ? "cannot read a nonempty reference" : "truncated or corrupt gzip stream") !=
+              std::string::npos);
         CHECK(ix.untouched());
     }
 }

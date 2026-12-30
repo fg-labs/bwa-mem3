@@ -28,6 +28,10 @@ read on demand via *pac-fetch*).
 - **Coming from `bwa-mem2`:** your existing index works **as-is, no rebuild**,
   for ordinary alignment. This is a supported compatibility guarantee: bwa-mem3
   reads the `.bwt.2bit.64` and `.pac` your `bwa-mem2 index` already produced.
+  The exception is an index whose FASTA repeats a contig name or has a contig
+  longer than 2,147,483,647 bases: it is refused, and must be rebuilt from a
+  corrected FASTA
+  ([#1000](https://github.com/fg-labs/bwa-mem3/pull/1000)).
   A bwa-mem2 `.bwt.2bit.64` uses the legacy layout, without the trailing
   sample-rate tag that bwa-mem3 writes
   ([#445](https://github.com/fg-labs/bwa-mem3/pull/445)), and bwa-mem3 reads
