@@ -401,11 +401,13 @@ typedef struct {
 /* The `<cmd` producers kopen has started and kclose has not taken back. A run
  * that fails on an input error raised inside a reader (a malformed record, a
  * decode error, paired files with different read counts) exits through
- * err_fatal before main_mem reaches kclose; a producer that has closed its
+ * err_fatal_reader before main_mem reaches kclose; a producer that has closed its
  * stdout but keeps running never writes again, so it never takes SIGPIPE and
  * would outlive the run. Two atexit handlers, registered by the first pipe
  * open, end them: ko_wait_live gives the leaders the time limits kclose gives,
- * then ko_kill_live terminates their process groups.
+ * then ko_kill_live terminates their process groups. An error raised on a
+ * pipeline thread ends in _exit, which runs no atexit handler, so
+ * err_fatal_quick calls both itself (ko_end_live).
  * Only a producer that has finished writing can use that time. kclose's callers
  * close the read end first, so a blocked writer takes SIGPIPE and its shell goes
  * on to the next command. Here the read ends stay open, because closing one
@@ -494,12 +496,20 @@ static void ko_kill_live(void)
 	}
 }
 
+/* Both halves, for err_fatal_quick: one thread takes that exit. */
+static void ko_end_live(void)
+{
+	ko_wait_live();
+	ko_kill_live();
+}
+
 static void ko_live_add(pid_t pid, const char *cmd)
 {
 	pid_t none = 0;
 	if (ko_live_owner.compare_exchange_strong(none, getpid())) {
 		atexit(ko_kill_live);  // handlers run in reverse order: this one last
 		atexit(ko_wait_live);
+		err_fatal_quick_cleanup(ko_end_live);
 	}
 	for (int i = 0; i < KO_MAX_LIVE; ++i) {
 		pid_t empty = 0;

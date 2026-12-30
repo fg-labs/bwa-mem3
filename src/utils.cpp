@@ -135,7 +135,7 @@ int err_gzread(gzFile file, void *ptr, unsigned int len)
 	{
 		int errnum = 0;
 		const char *msg = gzerror(file, &errnum);
-		_err_fatal_simple("gzread", Z_ERRNO == errnum ? strerror(errno) : msg);
+		err_fatal_reader("gzread", "%s", Z_ERRNO == errnum ? strerror(errno) : msg);
 	}
 
 	return ret;

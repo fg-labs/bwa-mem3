@@ -31,6 +31,8 @@
 
 #include "kthread.h"
 #include "stage_prof.h"
+#include "utils.h"   /* err_fatal_quick: the pool starts on a pipeline thread */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -345,8 +347,7 @@ static void kt_pool_init(int n_threads)
 	 * multiple of 64 as aligned_alloc requires). free() handles it. */
 	g_kt_pool.w       = (ktf_worker_t*) aligned_alloc(64, n_threads * sizeof(ktf_worker_t));
 	if (g_kt_pool.threads == NULL || g_kt_pool.w == NULL) {
-		perror("Allocation of kt_for worker pool failed");
-		exit(EXIT_FAILURE);
+		err_fatal_quick(NULL, "Allocation of kt_for worker pool failed: %s\n", strerror(errno));
 	}
 	pthread_mutex_init(&g_kt_pool.mtx, NULL);
 	pthread_cond_init(&g_kt_pool.cv_go, NULL);
@@ -373,8 +374,7 @@ static void kt_pool_init(int n_threads)
 		 * errno, so report it with strerror(rc), not perror(). */
 		int rc = pthread_create(&g_kt_pool.threads[i], &attr, kt_pool_worker, (void*)(intptr_t)i);
 		if (rc != 0) {
-			fprintf(stderr, "ERROR: kt_for worker pool: pthread_create failed (worker %d): %s\n", i, strerror(rc));
-			exit(EXIT_FAILURE);
+			err_fatal_quick(NULL, "ERROR: kt_for worker pool: pthread_create failed (worker %d): %s\n", i, strerror(rc));
 		}
 	}
 	pthread_attr_destroy(&attr);

@@ -38,7 +38,7 @@ void  fast_kseq_destroy(void *p);
  * *n_ = 0 and *s = 0; the returned pointer is then NULL (no records were
  * allocated). A record the parser rejects as malformed, a stream decode error
  * (e.g. a truncated .gz), or two files with different record counts terminates
- * the process via err_fatal (or is held back, see bseq_diag_t below), with
+ * the process via err_fatal_reader (utils.h; or is held back, see bseq_diag_t below), with
  * the messages bwa.h defines (BSEQ_INPUT_ERR_FMT, BSEQ_UNEVEN_FMT). A decode
  * error's record number is the record the parser was on, which can be short
  * of the record the cut falls in (fr_fastq_nrec). (A final plain-text '@'
@@ -91,25 +91,25 @@ bseq1_t *bseq_read_fast_ex(int64_t chunk_size, int *n_, void *ks1_, void *ks2_, 
  * prints no warnings of its own. While a thread has one installed, on an input
  * error (a malformed record, a decode error, or paired files with different
  * read counts) bseq_read_fast records the message and returns no reads
- * (*n_ = 0, NULL) instead of calling err_fatal; the caller then abandons the
+ * (*n_ = 0, NULL) instead of exiting; the caller then abandons the
  * read. bseq_diag_printf holds the caller's own stderr lines the same way.
  * The owner replays it later with bseq_diag_replay, which prints
- * the held text and then, for a held error, calls err_fatal with the same
+ * the held text and then, for a held error, calls err_fatal_reader with the same
  * header and message: the same stderr in the same order and the same exit, at
  * the point the read would have run. With none installed, every one of these
- * prints, or exits, at once, exactly as before. Allocation failures still call
- * err_fatal at once. */
+ * prints, or exits, at once, exactly as before. Allocation failures still exit
+ * at once. */
 typedef struct {
     char  *text;              /* held stderr text, in order */
     size_t len, cap;
     int    fatal;             /* an input error ended the read */
-    char   fatal_where[64];   /* its err_fatal header */
+    char   fatal_where[64];   /* its error's [header] */
     char   fatal_msg[512];
 } bseq_diag_t;
 
 void bseq_diag_install(bseq_diag_t *d);      /* this thread's sink; NULL removes it */
 void bseq_diag_printf(const char *fmt, ...); /* to the thread's sink, or stderr */
-void bseq_diag_replay(const bseq_diag_t *d); /* print the held text; err_fatal on a held error */
+void bseq_diag_replay(const bseq_diag_t *d); /* print the held text; exit 1 on a held error */
 void bseq_diag_free(bseq_diag_t *d);
 
 #ifdef __cplusplus

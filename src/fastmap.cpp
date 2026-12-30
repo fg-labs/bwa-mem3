@@ -788,7 +788,7 @@ static long write_sam_text_range(FILE *fp, bseq1_t *seqs, int st, int ed)
             if (SAM_TEXT_FWRITE(s->sam, 1, l, fp) != l) {
                 const int e = errno;
                 funlockfile(fp);
-                err_fatal(__func__, "failed to write SAM output '%s': %s", g_sam_out_name, strerror(e));
+                err_fatal_quick(__func__, "failed to write SAM output '%s': %s", g_sam_out_name, strerror(e));
             }
 #endif
             total += (long) l;
@@ -800,7 +800,7 @@ static long write_sam_text_range(FILE *fp, bseq1_t *seqs, int st, int ed)
     if (SAM_TEXT_FERROR(fp)) {
         const int e = errno;
         funlockfile(fp);
-        err_fatal(__func__, "failed to write SAM output '%s': %s", g_sam_out_name, strerror(e));
+        err_fatal_quick(__func__, "failed to write SAM output '%s': %s", g_sam_out_name, strerror(e));
     }
     funlockfile(fp);
 #endif
@@ -871,8 +871,8 @@ static void write_bam_records(struct bam_writer_s *bw, bseq1_t *s)
 #ifndef DISABLE_OUTPUT
         errno = 0;
         if (bam_writer_write(bw, (struct bam1_t *)s->bams[j]) < 0)
-            err_fatal(__func__, "failed to write BAM record: %s",
-                      bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
+            err_fatal_quick(__func__, "failed to write BAM record: %s",
+                            bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
 #else
         (void) bw;
 #endif
@@ -1261,7 +1261,7 @@ static void seq_unpack_slice(const ktp_aux_t *aux, mem_stream_t *st, bseq1_t *se
     const int ng = (n + SEQ_UNPACK_GROUP - 1) / SEQ_UNPACK_GROUP;
     seq_unpack_ctx_t c = { seqs, n, NULL, NULL };
     c.off = (int64_t *) malloc((size_t) ng * sizeof(int64_t));
-    if (c.off == NULL) err_fatal(__func__, "failed to allocate %d unpack offsets", ng);
+    if (c.off == NULL) err_fatal_quick(__func__, "failed to allocate %d unpack offsets", ng);
     kt_for_nt_b(seq_unpack_count, &c, ng, n_threads, 8);
     int64_t total = 0;
     for (int g = 0; g < ng; ++g) {
@@ -1300,8 +1300,8 @@ static void meth_fmt_groups(void *data, int g0, int ng, int /*tid*/)
     meth_fmt_ctx_t *c = (meth_fmt_ctx_t *) data;
     for (int g = g0; g < g0 + ng; ++g)
         if (meth_bam_format_group(c->bw, &c->seqs[c->gst[g]], c->gst[g + 1] - c->gst[g]) < 0)
-            err_fatal(__func__, "failed to format meth SAM record for read \"%s\"",
-                      c->seqs[c->gst[g]].name);
+            err_fatal_quick(__func__, "failed to format meth SAM record for read \"%s\"",
+                            c->seqs[c->gst[g]].name);
 }
 
 static void meth_preformat_item(const mem_opt_t *opt, bseq1_t *seqs, int n, int n_threads)
@@ -1309,7 +1309,7 @@ static void meth_preformat_item(const mem_opt_t *opt, bseq1_t *seqs, int n, int 
     if (n <= 0) return;
     const int pe = (opt->flag & MEM_F_PE) != 0;
     int *gst = (int *) malloc(((size_t) n + 1) * sizeof(int));
-    if (gst == NULL) err_fatal(__func__, "failed to allocate %d meth group starts", n + 1);
+    if (gst == NULL) err_fatal_quick(__func__, "failed to allocate %d meth group starts", n + 1);
     int ng = 0;
     for (int i = 0; i < n; ) {
         gst[ng++] = i;
@@ -1778,6 +1778,8 @@ static pthread_cond_t  g_preread_cv = PTHREAD_COND_INITIALIZER;
 static void *preread_main(void *arg)
 {
     preread_t *pr = (preread_t *) arg;
+    /* The main thread and the index-load workers run beside this one. */
+    err_fatal_reader_quick(1);
     /* Publish the open before starting the BGZF decode workers: their set-up
      * queries the input's metadata (fstat), which can stall on a network
      * mount, and main_mem waits for the open (preread_wait_open) before it
@@ -1918,18 +1920,14 @@ static void preread_wait_workers(void)
     pthread_mutex_unlock(&g_preread_mu);
 }
 
-/* Join `tid`, or report the failure as `[who] pthread_join failed` and _exit:
- * a failed join can leave the thread running, and exit() would run atexit
- * handlers and static destructors against it (see pread_chunk_fail). Shared
- * by process() for the pipeline's workers and by preread_join. */
+/* Join `tid`, or report the failure as `[who] pthread_join failed` and exit
+ * with err_fatal_quick: a failed join can leave the thread running, and exit()
+ * would run atexit handlers and static destructors against it. Shared by
+ * process() for the pipeline's workers and by preread_join. */
 static void join_or_die(pthread_t tid, const char *who)
 {
     const int join_ret = pthread_join(tid, NULL);
-    if (join_ret != 0) {
-        fprintf(stderr, "[%s] pthread_join failed: %s\n", who, strerror(join_ret));
-        fflush(stderr);
-        _exit(EXIT_FAILURE);
-    }
+    if (join_ret != 0) err_fatal_quick(who, "pthread_join failed: %s", strerror(join_ret));
 }
 
 /* Release and join the prefetch thread; no-op when it is not running (or the
@@ -2002,7 +2000,10 @@ static ktp_data_t *preread_take(void)
  * status the caller would return (1). The caller has printed its error, and nothing was
  * written to the output. _exit, not exit(): exit() would run atexit
  * handlers and static destructors against the live thread (see
- * pread_chunk_fail). */
+ * err_fatal_quick in utils.h). Not err_fatal_quick itself: the message is
+ * already printed, no SAM text has been written to keep whole, and the one
+ * other thread, the read-ahead, holds its messages in its diag sink
+ * (g_preread.diag) rather than print them. */
 static void preread_discard(void)
 {
     if (g_preread.started) {
@@ -2119,16 +2120,16 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
         if (w.nreads < regs_want)
         {
             fprintf(stderr, "[0000] Reallocating initial memory allocations!!\n");
-            /* Into a temporary, and err_fatal rather than assert, for the same
-             * reason as the seed-scratch check below: assert compiles out of an
+            /* Into a temporary, and err_fatal_quick rather than assert, for the
+             * same reason as the seed-scratch check below: assert compiles out of an
              * EXTRA_CXXFLAGS=-DNDEBUG opt-out build, where a failed realloc would
              * null the live pointer, drop the previous allocation, and let the align phase
              * dereference NULL a few lines later. */
             mem_alnreg_v *regs_tmp = (mem_alnreg_v *) realloc(w.regs,
                                               (size_t) regs_want * sizeof(mem_alnreg_v));
             if (regs_tmp == NULL)
-                err_fatal(__func__, "failed to grow the cohort's regs array to %d reads",
-                          regs_want);
+                err_fatal_quick(__func__, "failed to grow the cohort's regs array to %d reads",
+                                regs_want);
             w.regs = regs_tmp;
             /* --alt-project primary: the OA:Z side array is parallel to regs and
              * grows with it, preserving the earlier slices' entries the same way.
@@ -2137,8 +2138,8 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
                 mem_alnreg_t *oa_tmp = (mem_alnreg_t *) realloc(w.alt_oa,
                                               (size_t) regs_want * sizeof(mem_alnreg_t));
                 if (oa_tmp == NULL)
-                    err_fatal(__func__, "failed to grow the cohort's OA:Z array to %d reads",
-                              regs_want);
+                    err_fatal_quick(__func__, "failed to grow the cohort's OA:Z array to %d reads",
+                                    regs_want);
                 w.alt_oa = oa_tmp;
             }
             if (opt->alt_lift && meth_mapq_conversion_blind(opt)) {
@@ -2166,13 +2167,12 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
          * a memory regression would be noticed in. Costs one comparison per
          * chunk. */
         if (w.seed_scratch_size != (int64_t) BATCH_SIZE * AVG_SEEDS_PER_READ) {
-            fprintf(stderr,
-                    "ERROR: per-thread seed scratch was resized per chunk "
-                    "(%lld seeds, expected %lld); the chaining scratch must be "
-                    "sized only in worker_alloc (src/fastmap.cpp).\n",
-                    (long long) w.seed_scratch_size,
-                    (long long) BATCH_SIZE * AVG_SEEDS_PER_READ);
-            exit(EXIT_FAILURE);
+            err_fatal_quick(NULL,
+                            "ERROR: per-thread seed scratch was resized per chunk "
+                            "(%lld seeds, expected %lld); the chaining scratch must be "
+                            "sized only in worker_alloc (src/fastmap.cpp).\n",
+                            (long long) w.seed_scratch_size,
+                            (long long) BATCH_SIZE * AVG_SEEDS_PER_READ);
         }
 
         fprintf(stderr, "[0000] Calling mem_process_seqs.., task: %d\n", task++);
@@ -2310,14 +2310,14 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
                     }
                 }
                 while (cap < want) cap <<= 1;
-                /* Temporary + err_fatal, not assert -- see the regs growth in
-                 * step 1. A release-build realloc failure here would null the
+                /* Temporary + err_fatal_quick, not assert -- see the regs growth
+                 * in step 1. A release-build realloc failure here would null the
                  * accumulated cohort, leak every slice already copied into it,
                  * and be dereferenced by the memcpy immediately below. */
                 bseq1_t *cohort_tmp = (bseq1_t *) realloc(st->cohort_seqs,
                                                        (size_t) cap * sizeof(bseq1_t));
                 if (cohort_tmp == NULL)
-                    err_fatal(__func__, "failed to grow the cohort buffer to %d reads", cap);
+                    err_fatal_quick(__func__, "failed to grow the cohort buffer to %d reads", cap);
                 st->cohort_seqs = cohort_tmp;
                 st->cohort_cap = cap;
                 /* -v 4 only: capacity has no effect on output, so this exists
@@ -2472,8 +2472,8 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
 #ifndef DISABLE_OUTPUT
                     errno = 0;
                     if (t != NULL && meth_bam_writer_write_text(out_meth_bw, t, sam_text_len(r)) < 0)
-                        err_fatal(__func__, "failed to write the --meth output: %s",
-                                  bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
+                        err_fatal_quick(__func__, "failed to write the --meth output: %s",
+                                        bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
 #else
                     (void) t; (void) r;
 #endif
@@ -2485,7 +2485,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
                 if (total > 0) {
                     struct bam1_t **group = (struct bam1_t **)malloc(total * sizeof(struct bam1_t *));
                     if (group == NULL)
-                        err_fatal(__func__, "out of memory gathering meth BAM group of %d", total);
+                        err_fatal_quick(__func__, "out of memory gathering meth BAM group of %d", total);
                     int idx = 0;
                     for (int k = 0; k < group_size; ++k) {
                         for (int j = 0; j < ret->seqs[i+k].n_bams; ++j) {
@@ -2497,8 +2497,8 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, worker_t &w)
 #ifndef DISABLE_OUTPUT
                         errno = 0;
                         if (meth_bam_writer_write(out_meth_bw, group[j]) < 0)
-                            err_fatal(__func__, "failed to write the --meth output: %s",
-                                      bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
+                            err_fatal_quick(__func__, "failed to write the --meth output: %s",
+                                            bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
 #endif
                         bam_writer_free(group[j]);
                     }
@@ -2590,6 +2590,8 @@ static void *ktp_worker(void *data)
 {
     ktp_worker_t *w = (ktp_worker_t*) data;
     ktp_t *p = w->pl;
+    /* A read error here is raised beside the other steps and their workers. */
+    err_fatal_reader_quick(1);
 
     while (w->step < p->n_steps) {
         // test whether we can kick off the job with this worker
@@ -2809,9 +2811,9 @@ static int process(void *shared, int pipe_threads)
     aux_.shared = aux;
     aux_.index = 0;
     int pthread_ret = pthread_mutex_init(&aux_.mutex, 0);
-    if (pthread_ret != 0) err_fatal(__func__, "pthread_mutex_init failed: %s", strerror(pthread_ret));
+    if (pthread_ret != 0) err_fatal_quick(__func__, "pthread_mutex_init failed: %s", strerror(pthread_ret));
     pthread_ret = pthread_cond_init(&aux_.cv, 0);
-    if (pthread_ret != 0) err_fatal(__func__, "pthread_cond_init failed: %s", strerror(pthread_ret));
+    if (pthread_ret != 0) err_fatal_quick(__func__, "pthread_cond_init failed: %s", strerror(pthread_ret));
 
     fprintf(stderr, "* No. of pipeline threads: %d\n\n", p_nt);
     aux_.workers = (ktp_worker_t*) malloc(p_nt * sizeof(ktp_worker_t));
@@ -2829,18 +2831,15 @@ static int process(void *shared, int pipe_threads)
     xassert(ptid != NULL, "out of memory: ptid");
 
     /* A create or join failure can leave workers running, so bail out with
-     * _exit, not err_fatal's exit(): exit() would run atexit handlers and
-     * static destructors against live threads (see pread_chunk_fail). */
+     * err_fatal_quick, not err_fatal: exit() would run atexit handlers and
+     * static destructors against live threads. */
     for (int i = 0; i < p_nt; ++i) {
         /* Worker 0 runs on the first-slice prefetch thread when there is one
          * (preread_adopt), so the slice's memory stays with a live thread. */
         if (i == 0 && preread_adopt(ktp_worker, (void*) &aux_.workers[0], &ptid[0])) continue;
         pthread_ret = pthread_create(&ptid[i], 0, ktp_worker, (void*) &aux_.workers[i]);
-        if (pthread_ret != 0) {
-            fprintf(stderr, "[%s] pthread_create failed: %s\n", __func__, strerror(pthread_ret));
-            fflush(stderr);
-            _exit(EXIT_FAILURE);
-        }
+        if (pthread_ret != 0)
+            err_fatal_quick(__func__, "pthread_create failed: %s", strerror(pthread_ret));
     }
 
     for (int i = 0; i < p_nt; ++i) join_or_die(ptid[i], __func__);
@@ -6234,6 +6233,10 @@ int main_mem(int argc, char *argv[])
         mem_set_sam_out_buffer(aux.fp);
         bwa_print_sam_hdr2(aux.fmi->idx->bns, idx_hdr_lines, hdr_line, aux.fp,
                            opt->compat, g_sam_out_name);
+        /* An error on a pipeline thread ends the SAM text on a whole record
+         * (err_fatal_quick); cleared once the pipeline has ended, before the
+         * close. */
+        err_fatal_quick_output(aux.fp);
     }
 #endif
 
@@ -6292,6 +6295,7 @@ int main_mem(int argc, char *argv[])
 
     /* Relay process function */
     process(&aux, pipe_workers);
+    err_fatal_quick_output(NULL);
 
     tprof[TPROF_PROCESS][0] += __rdtsc() - tim;
     const double wall_process1 = realtime();
