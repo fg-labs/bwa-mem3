@@ -464,6 +464,18 @@ bool fmi_bwt_size_ok(const char *func, const char *cp_path, int64_t file_size, i
     return false;
 }
 
+bool fmi_suggest_convert_index(const char *prefix)
+{
+    const std::string base(prefix);
+    struct stat st;   // lstat: convert-index refuses a dangling link
+    if (lstat((base + CP_FILENAME_SUFFIX).c_str(), &st) == 0 || errno != ENOENT ||
+        access((base + ".bwt").c_str(), R_OK) != 0 || access((base + ".sa").c_str(), R_OK) != 0)
+        return false;
+    fprintf(stderr, "This looks like an index built by the original `bwa index`: convert it "
+                    "with `bwa-mem3 convert-index '%s'`.\n", prefix);
+    return true;
+}
+
 bool fmi_bwt_matches_ann(const char *func, const char *prefix, int64_t ref_seq_len, int64_t l_pac,
                          bool from_shm)
 {
@@ -2002,17 +2014,18 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     cpstream = fopen(cp_file_name,"rb");
     if (cpstream == NULL)
     {
+        const int open_errno = errno;
         fprintf(stderr, "ERROR! Unable to open the file: %s\n", cp_file_name);
+        if (open_errno != ENOENT) {
+            fprintf(stderr, "ERROR: %s\n", strerror(open_errno));
+            exit(EXIT_FAILURE);
+        }
         std::string seed_index = std::string(ref_file_name) + ".meth" + CP_FILENAME_SUFFIX;
         if (access(seed_index.c_str(), R_OK) == 0)
             fprintf(stderr, "This may be a --meth-only index: use mem --meth for methylation "
                             "alignment, or rebuild with index --meth --force (without "
                             "--meth-only) for ordinary alignment.\n");
-        else if (access((std::string(ref_file_name) + ".bwt").c_str(), R_OK) == 0 &&
-                 access((std::string(ref_file_name) + ".sa").c_str(), R_OK) == 0)
-            fprintf(stderr, "This looks like an index built by the original `bwa index`: convert it "
-                            "with `bwa-mem3 convert-index '%s'`.\n", ref_file_name);
-        else
+        else if (!fmi_suggest_convert_index(ref_file_name))
             fprintf(stderr, "The index may be incomplete. Copy the complete index again or rebuild "
                             "from the original FASTA with `bwa-mem3 index --force` "
                             "(add --meth for a methylation index).\n");

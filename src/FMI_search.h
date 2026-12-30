@@ -304,6 +304,11 @@ bool fmi_bwt_size_ok(const char *func, const char *cp_path, int64_t file_size, i
 bool fmi_bwt_matches_ann(const char *func, const char *prefix, int64_t ref_seq_len, int64_t l_pac,
                          bool from_shm = false);
 
+/* For a command that could not read <prefix>.bwt.2bit.64: if that file does not
+ * exist but an original `bwa index` does, print the convert-index command to run
+ * and return true. Otherwise print nothing. */
+bool fmi_suggest_convert_index(const char *prefix);
+
 /* Configure the cross-read SMEM-interval (k,s) SA-dedup: --ks-dedup CLI value
  * (off|on|auto) > env BWA3_KS_DEDUP > default 'auto'; fatal on a bad value.
  * Mirrors mem_dedup_configure. Call once from fastmap.cpp after getopt (before
