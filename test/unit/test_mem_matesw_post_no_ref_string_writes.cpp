@@ -5,7 +5,7 @@
 // mem_matesw_batch_post's `index == -1` fallback then passed that pointer
 // directly to ksw_align2, whose internal revseq() reverses its `target`
 // argument in place via xor-swap. With shm-backed ref_string (PROT_READ
-// mmap'd /dev/shm/bwaidx-*), that in-place write SIGSEGVs.
+// mmap'd /dev/shm/bwa3idx-*), that in-place write SIGSEGVs.
 //
 // We can't detect the mutation by comparing bytes before/after the call:
 // ksw_align2 calls revseq twice (lines 375 and 381 of ksw.cpp) so the net

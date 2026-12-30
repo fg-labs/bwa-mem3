@@ -56,9 +56,10 @@
 #include <atomic>
 #include <new>             /* std::bad_alloc */
 #include <string>
+#include <utility>
 #include <vector>
 
-/* /bwactl layout: 16-bit n_entries, 16-bit next_write_offset, then packed
+/* /bwa3ctl layout: 16-bit n_entries, 16-bit next_write_offset, then packed
  * (int64_t l_mem, char[] basename) entries. The header is 4 bytes total
  * (two uint16_t fields). next_write_offset starts at 4 on a fresh segment. */
 #define BWA_SHM_CTL_HEADER_BYTES 4
@@ -218,7 +219,7 @@ static void path_concat2(char out[PATH_MAX], const char *a, const char *b)
 }
 
 /* The cross-process lock that serializes read-modify-write sequences on
- * /bwactl. POSIX named semaphores work on both Linux and macOS (unlike
+ * /bwa3ctl. POSIX named semaphores work on both Linux and macOS (unlike
  * flock(2) on POSIX shm fds, which macOS rejects with EOPNOTSUPP).
  *
  * The lock is taken by name on every try, not by waiting on one handle:
@@ -282,7 +283,7 @@ static void ctl_lock_release(sem_t *s)
     sem_close(s);
 }
 
-/* Map `/bwactl` read-write (callers hold the lock); `*fd_out` is closed with
+/* Map `/bwa3ctl` read-write (callers hold the lock); `*fd_out` is closed with
  * ctl_close. With create, a missing or short registry is created empty; without
  * it, either fails with ENOENT, so a registry `shm -d` removed stays removed.
  * On failure errno is the failing call's. */
@@ -557,10 +558,11 @@ static int ctl_walk_map(const void *m, bwa_shm_ctl_cb_t cb, void *ctx)
  * lock. A walk racing a locked ctl_remove can misread entries (a shifted name's
  * suffix can read as an entry), so a caller that removes what it finds, as
  * `-d` does, holds the lock itself. Returns 0 if the registry is absent, -1 on
- * open/fstat/mmap error (errno kept). */
-static int ctl_walk(bwa_shm_ctl_cb_t cb, void *ctx)
+ * open/fstat/mmap error (errno kept). `ctl_name` is this release's registry
+ * unless legacy_stages asks for the old one. */
+static int ctl_walk(bwa_shm_ctl_cb_t cb, void *ctx, const char *ctl_name = BWA_SHM_CTL_NAME)
 {
-    int fd = shm_open(BWA_SHM_CTL_NAME, O_RDONLY, 0);
+    int fd = shm_open(ctl_name, O_RDONLY, 0);
     if (fd < 0) return errno == ENOENT ? 0 : -1;
     struct stat st;
     if (fstat(fd, &st) < 0) {
@@ -1081,6 +1083,66 @@ static seg_state name_state(const char *name, bwa_shm_header_t *hdr = NULL)
     path_concat2(idx_path, BWA_SHM_IDX_PREFIX, name);
     bwa_shm_header_t own;
     return segment_state(idx_path, hdr != NULL ? hdr : &own);
+}
+
+/* The indexes (name, size) that an older release staged under upstream bwa's
+ * names (BWA_SHM_LEGACY_*); with `want`, only the one of that name. They are
+ * only reported: that registry is bwa's too, and bwa takes no lock on it. A
+ * finished stage has bwa-mem3's magic, an unfinished one magic 0 with its
+ * stager's PID and token, and either its version (a 1 GB stub) or nothing else.
+ * Upstream bwa's segment starts with its bwt_t, which has 0 where a header has
+ * its version and a length where an unfinished one has 0, so even half copied it
+ * is not taken for ours. What exists but cannot be read is warned of, in one
+ * line, as of unknown owner. */
+static std::vector<std::pair<std::string, int64_t> > legacy_stages(const char *want)
+{
+    struct walk {
+        const char *want;
+        std::vector<std::pair<std::string, int64_t> > found;
+        std::string unread;   /* names whose segment cannot be read, */
+        int err;              /* and the last one's errno */
+    } w = { want, {}, "", 0 };
+    const int rc = ctl_walk([](int64_t l_mem, const char *name, void *ctx) {
+        walk *w = (walk *)ctx;
+        if (w->want != NULL && std::strcmp(name, w->want) != 0) return 0;
+        bwa_shm_header_t h;
+        const char *failed;
+        segment_state((std::string(BWA_SHM_LEGACY_IDX_PREFIX) + name).c_str(), &h, &failed,
+                      /*judge_huge=*/false, /*probe_jump=*/false);
+        if (failed != NULL) {
+            w->err = errno;
+            w->unread += (w->unread.empty() ? "'" : ", '") + std::string(name) + "'";
+        } else if (h.magic == BWA_SHM_MAGIC || h.magic == BWA_SHM_HUGE_MAGIC ||
+                   (h.magic == 0 && h.reserved[0] != 0 && h.reserved[1] != 0 &&
+                    (h.version != 0 || (h.total_size == 0 && h.reserved[2] == 0 &&
+                                        h.reserved[3] == 0 && h.reserved[4] == 0)))) {
+            w->found.push_back(std::make_pair(std::string(name), l_mem));
+        }
+        return 0;
+    }, &w, BWA_SHM_LEGACY_CTL_NAME);
+    if (rc < 0)
+        std::fprintf(stderr, "[W::%s] cannot read %s (%s), the registry of upstream bwa and of older "
+                     "bwa-mem3 releases, so an index such a release staged is not reported\n",
+                     __func__, BWA_SHM_LEGACY_CTL_NAME, std::strerror(errno));
+    else if (!w.unread.empty())
+        std::fprintf(stderr, "[W::%s] cannot read what is staged as %s in %s (%s): it may be upstream "
+                     "bwa's or an older bwa-mem3 release's\n", __func__, w.unread.c_str(),
+                     BWA_SHM_LEGACY_CTL_NAME, std::strerror(w.err));
+    return w.found;
+}
+
+/* An older release's `shm -d` removes every index in the registry it shares
+ * with upstream bwa. */
+#define LEGACY_FREE_ADVICE "To free that memory, run that older release's `bwa-mem3 shm -d` (it " \
+                           "also drops every index upstream bwa has staged) or reboot"
+
+/* Warn, for `func`, if `name`, not staged by this release, is by an older one. */
+static void warn_if_legacy(const char *func, const char *name, const char *instead)
+{
+    if (!legacy_stages(name).empty())
+        std::fprintf(stderr, "[W::%s] '%s' is staged in shared memory only under the names older "
+                     "bwa-mem3 releases used, which this release does not attach; %s. "
+                     LEGACY_FREE_ADVICE "\n", func, name, instead);
 }
 
 /* For each entry whose segment is still being staged, append to ctx (a
@@ -2875,6 +2937,10 @@ int bwa_shm_stage(const char *prefix, bool bns_only, int target_sa_compx,
     if (bwa_shm_test(prefix) == 1 && segment_state(idx_path, &hdr) == SEG_COMPLETE)
         return already_staged(__func__);
 
+    /* Not staged here, but by an older release: that copy keeps its memory. Said
+     * before the free-space preflight, which that memory may fail. */
+    if (bwa_shm_test(prefix) == 0) warn_if_legacy(__func__, name, "staging a second copy");
+
     /* 1. Compute the layout (loads BNS; peeks scalars from the FMI file). */
     bwa_shm_layout_t layout;
     if (bwa_shm_compute(prefix, &layout, bns_only, target_sa_compx, n_threads, compact, low_memory) != 0) {
@@ -3413,10 +3479,12 @@ uint8_t *bwa_shm_attach(const char *prefix, size_t *len_out, size_t *map_len_out
     if (map_len_out != NULL) *map_len_out = 0;
     if (prefix == NULL || prefix[0] == '\0') return NULL;
 
-    /* Cheap pre-check: skip the open if there's no registry entry. */
-    if (bwa_shm_test(prefix) != 1) return NULL;
-
     const char *name = prefix_basename(prefix);
+    /* Cheap pre-check: skip the open if there's no registry entry. */
+    const int registered = bwa_shm_test(prefix);
+    if (registered == 0) warn_if_legacy(__func__, name, "loading from disk");
+    if (registered != 1) return NULL;
+
     char idx_path[PATH_MAX];
     path_concat2(idx_path, BWA_SHM_IDX_PREFIX, name);
 
@@ -3678,11 +3746,14 @@ static void print_shm_usage(void)
     std::fprintf(stderr,
         "\nUsage: bwa-mem3 shm [-d|-l|--help] [--meth] [--compact-occ|--low-memory] [--huge-pages] [-u INT] [-t INT] [idxbase]\n\n"
         "Options:\n"
-        "  -d        destroy all indices in shared memory (matches bwa v1 behavior)\n"
+        "  -d        destroy all bwa-mem3 indices in shared memory (not an\n"
+        "            `old-name` one, below, nor upstream bwa's)\n"
         "  -l        list indices in shared memory; a third column flags\n"
         "            incomplete, missing or unusable entries, `compact` marks\n"
-        "            one staged with --compact-occ, and `compact tsa16` one staged\n"
-        "            with --low-memory\n"
+        "            one staged with --compact-occ, `compact tsa16` one staged\n"
+        "            with --low-memory, and `old-name` one that an earlier release\n"
+        "            staged under upstream bwa's names (not attached; to free\n"
+        "            it, run that release's `shm -d`, or reboot)\n"
         "  --meth    stage a `bwa-mem3 index --meth` index — auto-appends\n"
         "            `.meth` to <idxbase>, mirroring `mem --meth`\n"
         "  --compact-occ\n"
@@ -3937,6 +4008,16 @@ int main_shm(int argc, char *argv[])
     }
     if (to_list)  ret |= (bwa_shm_list()    < 0) ? 1 : 0;
     if (to_drop)  ret |= (bwa_shm_destroy() < 0) ? 1 : 0;
+    if (to_list || to_drop) {
+        const auto old = legacy_stages(NULL);
+        if (to_list)
+            for (const auto &s : old)
+                std::printf("%s\t%lld\told-name\n", s.first.c_str(), (long long)s.second);
+        if (to_drop && !old.empty())
+            std::fprintf(stderr, "[W::%s] still in shared memory: %zu staged by an older bwa-mem3 "
+                         "release under its names, which this release never removes (shm -l "
+                         "lists them as old-name). " LEGACY_FREE_ADVICE "\n", __func__, old.size());
+    }
     return ret;
 }
 

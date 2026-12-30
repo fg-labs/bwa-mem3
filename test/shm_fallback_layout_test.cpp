@@ -127,6 +127,7 @@ static int not_forced() { return 0; }
 #define BWA_SHM_CTL_NAME control_name
 #define BWA_SHM_LOCK_NAME lock_name
 #define BWA_SHM_IDX_PREFIX index_prefix
+#include "framework/shm_no_legacy_names.h"
 #include "../src/bwa_shm.cpp"
 #undef bwa_shm_stage
 #undef bwa_shm_destroy

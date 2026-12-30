@@ -44,6 +44,7 @@ static std::atomic<int> g_lock_busy{0};
 #define BWA_SHM_CTL_NAME private_control
 #define BWA_SHM_LOCK_NAME private_lock
 #define BWA_SHM_IDX_PREFIX private_index
+#include "framework/shm_no_legacy_names.h"
 
 // Defines a distinct destroy symbol, so an accidental archive fallback cannot
 // satisfy the call. The other implementation symbols keep libbwa's global-name
