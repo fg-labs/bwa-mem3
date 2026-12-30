@@ -2009,6 +2009,17 @@ int bwa_shm_test(const char *prefix)
     }, (void *)prefix_basename(prefix));
 }
 
+int bwa_shm_segment_stat(const char *prefix, struct stat *st)
+{
+    char idx_path[PATH_MAX];
+    path_concat2(idx_path, BWA_SHM_IDX_PREFIX, prefix_basename(prefix));
+    const int fd = shm_open(idx_path, O_RDONLY, 0);
+    if (fd < 0) return -1;
+    const int rc = fstat(fd, st) == 0 ? 0 : -1;
+    close(fd);
+    return rc;
+}
+
 int bwa_shm_test_complete(const char *prefix)
 {
     const int registered = bwa_shm_test(prefix);
