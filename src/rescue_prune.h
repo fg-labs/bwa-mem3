@@ -493,14 +493,19 @@ static inline uint64_t rescue_prune_memo_hits()
 /* The default hit gate (BWA3_RESCUE_PRUNE_MAX_HITS unset). pass0_banded: this run bands its pruned
  * pass-0 parents (banding on, a pass-0 cost gate above 0, rescue_band_pass0_on, and a scoring the
  * band kernels take, rb_scoring::valid); meth: a --meth
- * pruning run whose pruned windows are not banded. 1000 when pruned windows are banded, else 400.
+ * pruning run whose pruned windows are not banded. When pruned windows are banded, 1500 on aarch64
+ * and 1000 on x86, else 400.
  *
  * The gate trades the filter's work on dense windows against the DP rows it saves. Where the
  * pruned windows run as bands, more of them turn into savings, which pays for the filter on the
  * denser windows; where they run on the hull (a pass-0 cost gate of 0, and --meth runs that do not
  * band), 400 stays best. Measured, -t 16, 5M-pair WGS slice, interleaved, output
  * identical at every value:
- *   aarch64 (Graviton 4): best of {400, 1000, 3000, 10^4, 10^9} at minsc 19 is 1000.
+ *   aarch64 (Graviton 4): best of {400, 1000, 3000, 10^4, 10^9} at minsc 19 is 1000. Re-swept on an
+ *   Apple M4 Max after the later rescue levers (hg38, CPU cycles, interleaved, 1500 vs 1000):
+ *   2 x 250 bp, 150 k pairs, -t 8 -7.8 % (8 of 8 reps); 2 x 148 bp, 500 k pairs, -t 8 -0.1 % (8 of
+ *   10); 2 x 75 bp and 1.5 M pairs of 148 bp at -t 16 inside the run spread; 2000 no better than
+ *   1500. x86 and a TAPS run were not re-swept.
  *   x86 AVX2, with lazy score2 (round 1 at the ungapped floor, which makes a banded parent much
  *   cheaper than when 400 was chosen there): Zen 3 400 / 1000 / 2000 CPU 730.1 / 676.3 / 680.0 s
  *   (-7.4 % at 1000); Zen 4 forced to AVX2 415.5 / 397.1 / 395.9 s (-4.4 %); full-window jobs
@@ -516,7 +521,12 @@ static inline uint64_t rescue_prune_memo_hits()
  * -14.9 %, -A 3 -B 12 -O 18 -E 3 -9.3 / -13.3 %, every job 16-bit) are whole runs at 1000. */
 static inline int rescue_prune_max_hits_default(bool pass0_banded, bool meth)
 {
-    return pass0_banded && !meth ? 1000 : 400;
+#if defined(__aarch64__)
+    const int banded = 1500;
+#else
+    const int banded = 1000;
+#endif
+    return pass0_banded && !meth ? banded : 400;
 }
 
 /* Whether a --meth matrix (mat_ot / mat_ob, mem_opt_fill_meth_mat's 5 x 5 [ref * 5 + read] table)
