@@ -135,12 +135,12 @@ struct local_t {
     /* BWAMEM3_TESTING_DIST_HOLD: next_batch (read step) waits until
      * batch_done (write step) has handed on every batch given so far. */
     int hold_s = 0;                    /* 0: no hold */
-    std::mutex hold_mu;
-    std::condition_variable hold_cv;
+    std::mutex hold_mu; // not static
+    std::condition_variable hold_cv; // not static
     size_t n_handed = 0;               /* batches handed on (batch_done) */
     size_t n_asked = 0;                /* next_batch calls */
     int pipe_workers = 1;              /* the pipeline's (run) */
-    std::condition_variable asked_cv;  /* n_asked grew */
+    std::condition_variable asked_cv;  /* n_asked grew */ // not static
     int64_t n_held = 0;                /* next_batch calls that had to wait */
 };
 

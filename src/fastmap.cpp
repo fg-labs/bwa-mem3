@@ -4072,7 +4072,7 @@ const char *mem_dist_unsupported(const mem_opt_t *opt, int legacy_reader, int pr
      * the border search reads one. */
     if (fastq_list) return "--fastq-list cannot be split over several processes";
     /* The chain cap takes any negative window from the insert-size estimate,
-     * but only -1 (auto) is published early under -I and warned about below,
+     * but only -1 (auto) is published early under -I and refused without it,
      * so another negative value could give the ranks other windows. */
     if (opt->mate_concordant_window < -1)
         return "--extend-mate-concordant with a negative window other than -1 (auto) cannot be split over several processes";
@@ -4088,7 +4088,9 @@ int mem_dist_carries_insert_estimate(const mem_opt_t *opt, int two_files, int fi
 /* The driver for this run, in *out: g_mem_dist (or, in a testing build, the
  * single-process driver BWAMEM3_TESTING_DIST selects), or NULL for the
  * ordinary path. A mode the split cannot run is refused on more than one rank
- * (-1; rank 0 says why on stderr) and runs the ordinary path on one. Every
+ * (-1; rank 0 says why on stderr) and runs the ordinary path on one; a run
+ * that carries its insert-size estimate from batch to batch is refused on more
+ * than one rank and split as usual on one. Every
  * refusal is made here, before the index load and before any driver callback,
  * so a refused run leaves nothing for the driver to clean up. out_path is the
  * -o path, or NULL for standard output; fn1 and fn2 (NULL for one input) are
@@ -4109,6 +4111,11 @@ static int mem_dist_select(const mem_opt_t *opt, int legacy_reader, int profile,
 #endif
     if (dist == NULL) return 0;
     const char *why = mem_dist_unsupported(opt, legacy_reader, profile, fastq_list);
+    /* Only on more than one rank: one process carries the estimate across every
+     * batch, so it runs through the driver as any other run does. */
+    if (why == NULL && dist->n_ranks > 1 && mem_dist_carries_insert_estimate(opt, fn2 != NULL, fixed_insert))
+        why = "--fast (or --extend-mate-concordant without a value) on two read files cannot be split over "
+              "several processes unless -I or --insert-size-file is set";
     if (why != NULL) {
         if (dist->n_ranks > 1) {
             /* The options are the same on every rank, so every rank refuses;
@@ -4140,12 +4147,6 @@ static int mem_dist_select(const mem_opt_t *opt, int legacy_reader, int profile,
         return -1;
     }
 #endif
-    if (dist->n_ranks > 1 && dist->rank == 0 && mem_dist_carries_insert_estimate(opt, fn2 != NULL, fixed_insert))
-        fprintf(stderr, "[W::main_mem] this run's mate-concordant chain cap (--fast, or "
-                        "--extend-mate-concordant without a value) uses an insert-size estimate carried "
-                        "from one batch to the next, and each process carries it across its own batches "
-                        "only, so the output may differ from a single process's; give -I or "
-                        "--insert-size-file to make it the same.\n");
     *out = dist;
     return 0;
 }

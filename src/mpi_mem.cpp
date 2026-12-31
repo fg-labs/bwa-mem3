@@ -283,8 +283,8 @@ struct mpi_t {
     /* Rank 0, with a direct input: the hasher thread's queue, which the
      * scanner's events pass through (hasher_main). */
     bool hashing = false;
-    std::mutex hmu;
-    std::condition_variable hcv;
+    std::mutex hmu; // not static
+    std::condition_variable hcv; // not static
     std::deque<event_t> hq;
     std::thread hasher;
 
@@ -298,26 +298,26 @@ struct mpi_t {
     std::thread writer, scanner;
 
     /* The main thread's inbox. */
-    std::mutex mu;
-    std::condition_variable cv;
+    std::mutex mu; // not static
+    std::condition_variable cv; // not static
     std::deque<event_t> inbox;
 
     /* The answer to the pipeline's request for a batch (next_batch). */
-    std::mutex amu;
-    std::condition_variable acv;
+    std::mutex amu; // not static
+    std::condition_variable acv; // not static
     int ans_state = 0;                        /* 0 none yet, 1 a batch, 2 no more */
     cohort_desc_t ans_d;
     rs_segment_t ans_seg[2];
 
     /* The writer thread's queue. */
-    std::mutex wmu;
-    std::condition_variable wcv;
+    std::mutex wmu; // not static
+    std::condition_variable wcv; // not static
     std::deque<write_job_t> wq;
     bool wstop = false;
 
     /* Scanner back-pressure (rank 0): batches found and not yet assigned. */
-    std::mutex smu;
-    std::condition_variable scv;
+    std::mutex smu; // not static
+    std::condition_variable scv; // not static
     int64_t unassigned = 0;
     int scan_limit = 1;
     uint64_t scan_reads = 0;

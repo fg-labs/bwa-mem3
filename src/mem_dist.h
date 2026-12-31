@@ -7,9 +7,12 @@
  * g_mem_dist before main_mem runs; main_mem then leaves the inputs and the
  * output to it:
  *
- *   1. before the index loads, a mode the split cannot reproduce is refused
- *      on more than one rank (mem_dist_unsupported; on one rank the ordinary
- *      path runs instead);
+ *   1. before the index loads, a run whose split output could differ from a
+ *      single process's is refused on more than one rank: a mode the split
+ *      cannot run (mem_dist_unsupported), which on one rank takes the
+ *      ordinary path instead, and a run that carries its insert-size estimate
+ *      from batch to batch (mem_dist_carries_insert_estimate), which on one
+ *      rank goes through the driver as any other run does;
  *   2. main_mem opens no input: the driver gives the pipeline its reads;
  *   3. open_output gives the stream main_mem writes SAM text to (aux.fp), and
  *      every rank writes the header to it, then calls header_done;
@@ -139,8 +142,10 @@ extern int g_mem_dist_refused;
  * can: SAM text only (no --bam, no --meth), the default reader (no
  * --legacy-reader), no --profile, no --fastq-list (each row is an input of
  * its own), and no mate_concordant_window below -1 (auto), which the option
- * parser does not give either. main_mem refuses these on more than
- * one rank and runs the ordinary path on one. */
+ * parser does not give either. main_mem refuses these on more than one rank
+ * and runs the ordinary path, without the driver, on one. The other run it
+ * refuses is mem_dist_carries_insert_estimate's, which one rank runs through
+ * the driver. */
 const char *mem_dist_unsupported(const mem_opt_t *opt, int legacy_reader, int profile, int fastq_list);
 
 /* Whether the run carries the insert-size estimate from one batch to the next:
@@ -149,9 +154,9 @@ const char *mem_dist_unsupported(const mem_opt_t *opt, int legacy_reader, int pr
  * taken from that estimate (mate_concordant_window -1, from --fast or
  * --extend-mate-concordant without a value, and max_extend_chains > 0), the
  * one place opt->est_insert_high is read (mem_kernel1_core in
- * bwamem.cpp). Such a run is allowed on several ranks, but each rank carries
- * the estimate across its own batches only, so its output may differ from a
- * single process's. */
+ * bwamem.cpp). Each rank would carry the estimate across its own batches only,
+ * so the output could differ from a single process's: main_mem refuses such a
+ * run on more than one rank, and runs it through the driver on one. No other run reads an earlier batch's estimate. */
 int mem_dist_carries_insert_estimate(const mem_opt_t *opt, int two_files, int fixed_insert);
 
 #ifdef BWAMEM3_TESTING

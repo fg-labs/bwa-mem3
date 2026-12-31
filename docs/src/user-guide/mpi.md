@@ -9,10 +9,11 @@
 spread over several MPI processes ("ranks"), usually one per node, each with
 its own copy of the index and its own `-t` threads. The output is the output of
 a single `bwa-mem3 mem` run with the same `-t` and `-K`, byte for byte, apart
-from the `@PG` line (whose `CL:` field records the command line), with the
-exceptions in [What is the same as a single process](#what-is-the-same-as-a-single-process):
-`--fast` on two files of mates without `-I`, for one, may differ, because each
-rank keeps its own insert-size estimate. That identity has been checked on a synthetic
+from the `@PG` line (whose `CL:` field records the command line). Modes that
+cannot promise that are refused on more than one rank, among them `--fast` on two
+files of mates without `-I` or `--insert-size-file`; see
+[What is the same as a single process](#what-is-the-same-as-a-single-process).
+That identity has been checked on a synthetic
 fixture, all ranks on one host, on Linux x86_64 (AVX2 tier) and macOS arm64
 (NEON tier); see [What is tested](#what-is-tested).
 
@@ -134,22 +135,26 @@ the batch's place in the whole input (equal-score placements are broken by a
 hash of that number; under `-p` it is the read's pair or lone read that is
 numbered, as in a single process, and `--compat` numbers as the upstream does), and its SAM text is written at the offset the earlier
 batches give it. So for the same `-t` and `-K` the records, their order and the
-header are those of a single process, whatever the number of ranks, apart
-from the exceptions below (checked as [What is tested](#what-is-tested)
+header are those of a single process, whatever the number of ranks
+(checked as [What is tested](#what-is-tested)
 describes: a synthetic fixture, one host, Linux x86_64 at the AVX2 tier and
 macOS arm64 at the NEON tier).
 
-Two exceptions:
+Refused on more than one rank, with an error from rank 0 before the index is
+loaded:
 
-- **Refused on more than one rank:** `--bam`, `--meth`, `--fastq-list`,
-  `--legacy-reader`, and (in profiling builds) `--profile`. On one rank they run as an ordinary single process.
-- **Allowed, but the output may differ:** `--fast`, or
-  `--extend-mate-concordant` without a value, on two files of mates without
-  `-I` or `--insert-size-file` (`-p` input does not carry the estimate).
-  Their mate-concordant chain cap takes its window from the insert-size
-  estimate of the previous batch, and a rank only sees its own batches. Rank 0
-  warns; give `-I` or `--insert-size-file` to make the output the single-process output
-  ([#871](https://github.com/fg-labs/bwa-mem3/issues/871)).
+- `--bam`, `--meth`, `--fastq-list`, `--legacy-reader`, and (in profiling
+  builds) `--profile`. On one rank they run as an ordinary single process.
+- `--fast` on two files of mates without `-I` or `--insert-size-file`. Its
+  mate-concordant chain cap takes its window from the insert-size estimate of
+  the previous batch, and a rank only sees its own batches, so the output could
+  differ from a single process's
+  ([#871](https://github.com/fg-labs/bwa-mem3/issues/871)). Set `-I` or
+  `--insert-size-file` (`bwa-mem3 pestat` writes one), or run on one rank.
+  The same goes for `--extend-mate-concordant` without a value together with
+  `--max-extend-chains`. Not affected: single-end input, `-p` input (which
+  does not carry the estimate), and `--fast` with the cap off
+  (`--max-extend-chains 0`) or a fixed window (`--extend-mate-concordant=INT`).
 
 Input a single process refuses is refused with the same message: SAM, BAM or
 CRAM, two files with different numbers of reads, or a malformed or truncated

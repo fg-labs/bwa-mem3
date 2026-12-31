@@ -576,7 +576,12 @@ reviews:
         memory segment or indexed-gzip checkpoint owner not released exactly
         once (including queued mates, unused input and rejected batches); a mode the split cannot
         reproduce (--bam, --meth, --legacy-reader, --profile, --fastq-list)
-        accepted on more than one rank; a driver or main_mem relying on finish after a failure
+        accepted on more than one rank, or a run that takes its chain-cap
+        window from the previous batch's insert-size estimate: two files of
+        mates, neither -I nor --insert-size-file, --max-extend-chains above 0
+        and --extend-mate-concordant's automatic window (--fast sets the last
+        two unless they are given), which one rank still runs through the
+        driver; a driver or main_mem relying on finish after a failure
         inside the pipeline, which ends the process through err_fatal_quick (see
         "Failures" in mem_dist.h); and any of the engine or driver objects
         pulled into the default bwa-mem3 binary
