@@ -261,7 +261,9 @@ public:
      * exceeds minsc runs round 1 at that floor and is final there: every alignment scoring >= S lies
      * in a component at the floor, so S / te / qe are exact, and score2 is reported as
      * RB_SCORE2_PENDING for the caller to compute where it reads it. Needs plan()'s t (the full
-     * window) and q (the oriented mate) and the symmetric scoring (not --meth). */
+     * window) and q (the oriented mate) and the symmetric scoring (not --meth). A parent run as one
+     * band (set_single) has no floor and keeps its band, but its score2 is left pending too when its
+     * score exceeds minsc, so set this before plan_full() as well. */
     void set_lazy(bool on) { lazy_ = on; }
     /* One-band routing (rescue_band_single_on; set before plan() / plan_full(), kept across reset()):
      * plan() then runs a hull it declines past its hard checks as one band of every hull cell, and
@@ -328,8 +330,9 @@ public:
 private:
     rescue_band_stats stats_;
     /* The batch's scoring is sc_. walked: a lazy parent whose floor segment (query columns [qb, qe] on
-     * hull diagonal d) is the result, with no band. */
-    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy, walked, qb, qe, d; };
+     * hull diagonal d) is the result, with no band. defer_s2: a one-band parent planned under
+     * set_lazy, whose score2 is left pending when its score exceeds minsc. */
+    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy, walked, qb, qe, d, defer_s2 = 0; };
     struct job {
         const uint8_t *ref, *qry;
         int32_t len2, quanta, r0, nrows, dlo, w, parent, key, target;

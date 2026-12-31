@@ -836,6 +836,7 @@ void RescueBandBatch::push_single(int H, int len2, int minsc)
     r.b0 = (int32_t)bands_.size(); r.nb = 1;
     r.c0 = r.b0 + 1; r.nc = 0;
     r.T1 = minsc; r.minsc = minsc; r.lazy = 0; r.walked = 0;
+    r.defer_s2 = lazy_ && !sc_.asym;
     bands_.push_back(b);
     pending_ = (int)recs_.size();
     recs_.push_back(r);
@@ -1874,10 +1875,21 @@ void RescueBandBatch::run_jobs(bool pass1)
         {
             rb_work::fit(w.RL, (size_t)rls * RB_L);
 #if defined(__aarch64__)
-            if (pads) rb_pad_rows(w.R.data(), w.LC.data() + 16 * RB_L, NR, pads, vld1q_u8(w.padm));
+            /* Whether a lane's row maxima are read below: not a lazy one's, nor those of a one-band
+             * parent whose score2 is left pending. */
+            bool rows = false;
+            for (int l = 0; l < nl; l++) {
+                const pstate &p = ps_[L[l]->parent];
+                const parent_rec &rec = recs_[p.rec];
+                rows |= !p.lazy && (!rec.defer_s2 || w.gmax[l] == rec.minsc);
+            }
+            if (rows && pads) rb_pad_rows(w.R.data(), w.LC.data() + 16 * RB_L, NR, pads, vld1q_u8(w.padm));
 #endif
             int nrows[RB_L];
             for (int l = 0; l < nl; l++) nrows[l] = L[l]->nrows;
+#if defined(__aarch64__)
+            if (rows)
+#endif
             rb_rows_to_lane_major(w.R.data(), NR, nl, nrows, w.RL.data(), rls);
             RL = w.RL.data();
         }
@@ -1896,6 +1908,9 @@ void RescueBandBatch::run_jobs(bool pass1)
             if (p.rbuf < 0) {   // the parent's only band: its outputs are the parent's
                 p.S = g8; p.te = te; p.qe = qe;
                 const int minsc = recs_[p.rec].minsc;
+#if RB_SINGLE
+                if (recs_[p.rec].defer_s2 && g8 > minsc) { p.s2 = RB_SCORE2_PENDING; p.te2 = -1; continue; }
+#endif
                 if (g8 >= minsc) rb_score2_vec(Rl, J.nrows, J.r0, sc_.zone(g8), te, minsc, &p.s2, &p.te2);
                 else p.s2 = p.te2 = -1;
             } else {

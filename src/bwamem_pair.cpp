@@ -3594,6 +3594,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
 #if RB_SINGLE
         /* One-band routing (rescue_band_single_on, NEON only): plain runs only. */
         band.set_single(rescue_band_single_on() && !opt->meth_mode);
+        band.set_lazy(lazy_s2);   // plan_full() reads it too
 #endif
     }
     const int run_max_hits = run.max_hits;
