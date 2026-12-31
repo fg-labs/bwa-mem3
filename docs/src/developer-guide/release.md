@@ -6,12 +6,12 @@ bwa-mem3 follows [semantic versioning](https://semver.org). Releases are automat
 
 `version.txt` at the repo root is the **single source of truth** for the version. release-please rewrites it (and `.release-please-manifest.json`) in the release PR; nothing else should edit it by hand.
 
-The Makefile computes the build's version string from it at parse time:
+The Makefile computes the build's version string from it when it writes `src/version.h`:
 
 ```makefile
 # version.txt is the single source of truth; scripts/version.sh reads it
 # and appends an informational -<sha> / -dirty dev suffix.
-VERSION_STRING := $(shell scripts/version.sh)
+VERSION_STRING = $(eval VERSION_STRING := $$(shell scripts/version.sh))$(VERSION_STRING)
 ```
 
 [`scripts/version.sh`](https://github.com/fg-labs/bwa-mem3/blob/main/scripts/version.sh) reads the base version from `version.txt` and, when git resolves the source root as the top level of a repository of its own (a clone, worktree or submodule), appends a dev suffix that surfaces how far the working tree is from the matching tag:

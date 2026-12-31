@@ -109,14 +109,20 @@ else
     ENFORCE_COMPILER_FLOOR := 1
 endif
 
+# First line of each compiler's --version banner, for the floor below, the LTO and
+# PGO resolution and $(FLAGS_SIG). The first reference runs the compiler and
+# replaces the definition with the result, so each make probes at most once.
+CXX_VER_1ST = $(eval CXX_VER_1ST := $$(shell $$(CXX) --version 2>/dev/null | head -1))$(CXX_VER_1ST)
+CC_VER_1ST = $(eval CC_VER_1ST := $$(shell $$(CC) --version 2>/dev/null | head -1))$(CC_VER_1ST)
+
 ifeq ($(ENFORCE_COMPILER_FLOOR),1)
 ifneq ($(ALLOW_UNSUPPORTED_COMPILER),1)
     # Family from the --version banner; major from -dumpversion (gcc/clang/Apple
     # clang all report a usable "<major>[.minor.patch]" there). If $(CXX) can't
     # be probed (missing, or an unrecognized toolchain), CXX_KIND stays empty and
     # the floor is not enforced — fail open, never block an unknown-but-working CXX.
-    CXX_VER_1ST  := $(shell $(CXX) --version 2>/dev/null | head -1)
-    CXX_VER_FULL := $(shell $(CXX) --version 2>/dev/null)
+    # CXX_VER_FULL is recursive: only a compiler that is not clang reads it.
+    CXX_VER_FULL = $(shell $(CXX) --version 2>/dev/null)
     CXX_MAJOR    := $(shell $(CXX) -dumpversion 2>/dev/null | cut -d. -f1)
     ifneq (,$(findstring Apple clang,$(CXX_VER_1ST)))
         CXX_KIND  := Apple clang
@@ -381,7 +387,11 @@ endif
 # testable. Builds whose source root is not the top level of a git
 # repository of its own (a release tarball) get the bare base version;
 # checkouts past or dirty at the tag get an informational dev suffix.
-VERSION_STRING := $(shell scripts/version.sh)
+# Expanded only by the src/version.h recipe, so other goals do not run the script,
+# nor does a make given VERSION_STRING on the command line. The first expansion
+# keeps the result: make also expands it for every recipe when the environment has
+# a variable of this name.
+VERSION_STRING = $(eval VERSION_STRING := $$(shell scripts/version.sh))$(VERSION_STRING)
 # One path per line so adding or removing a single -I against this list
 # is a one-line diff that never overlaps with edits to adjacent lines
 # (e.g. the VERSION_STRING block above).
@@ -398,11 +408,12 @@ endif
 # (mirrors the libomp prefix detection below) so the build works on both Apple
 # Silicon (/opt/homebrew) and Intel (/usr/local) hosts rather than hardcoding one.
 ifeq ($(UNAME_S),Darwin)
-    # Each *_PREFIX below is set in two steps so brew runs once per make: ?= keeps
+    # Each *_PREFIX below is set in two steps so brew runs once per build: ?= keeps
     # an environment or command-line override but is recursive, so on its own it
-    # reruns $(shell) at every reference; the := then pins the value.
+    # reruns $(shell) at every reference; the := then pins the value, and the
+    # export hands it to the sub-makes, whose own ?= then keeps it.
     LIBDEFLATE_PREFIX ?= $(shell brew --prefix libdeflate 2>/dev/null)
-    LIBDEFLATE_PREFIX := $(LIBDEFLATE_PREFIX)
+    export LIBDEFLATE_PREFIX := $(LIBDEFLATE_PREFIX)
     INCLUDES += -I$(LIBDEFLATE_PREFIX)/include
 endif
 
@@ -443,7 +454,7 @@ ifeq ($(ZLIBNG_USE_VENDORED),1)
     INCLUDES += -I$(ZLIBNG_SRC) -I$(ZLIBNG_BUILD)
 else ifeq ($(UNAME_S),Darwin)
     ZLIBNG_PREFIX ?= $(shell brew --prefix zlib-ng 2>/dev/null)
-    ZLIBNG_PREFIX := $(ZLIBNG_PREFIX)
+    export ZLIBNG_PREFIX := $(ZLIBNG_PREFIX)
     INCLUDES += -I$(ZLIBNG_PREFIX)/include
 endif
 
@@ -460,7 +471,7 @@ ifeq ($(UNAME_S),Darwin)
     # etc. still work on hosts without libomp installed. The check below in
     # the libsais pattern rule produces the actionable hint when needed.
     LIBOMP_PREFIX ?= $(shell brew --prefix libomp 2>/dev/null)
-    LIBOMP_PREFIX := $(LIBOMP_PREFIX)
+    export LIBOMP_PREFIX := $(LIBOMP_PREFIX)
     LIBSAIS_OPENMP_CFLAGS = -Xpreprocessor -fopenmp -I$(LIBOMP_PREFIX)/include
     LIBSAIS_OPENMP_LIBS   = -L$(LIBOMP_PREFIX)/lib -lomp
 else
@@ -903,8 +914,8 @@ ifeq ($(BWA_LTO_RESOLVE),1)
     else ifeq ($(ENFORCE_COMPILER_FLOOR),1)
     ifneq ($(LTO),off)
         BWA_LTO_WANT := $(if $(filter auto,$(LTO)),full,$(LTO))
-        BWA_LTO_CXX_CLANG := $(findstring clang,$(shell $(CXX) --version 2>/dev/null | head -1))
-        BWA_LTO_CC_CLANG  := $(findstring clang,$(shell $(CC) --version 2>/dev/null | head -1))
+        BWA_LTO_CXX_CLANG := $(findstring clang,$(CXX_VER_1ST))
+        BWA_LTO_CC_CLANG   = $(findstring clang,$(CC_VER_1ST))
         ifeq ($(UNAME_S),Darwin)
             ifneq ($(LTO),auto)
                 $(error LTO=$(LTO) is not supported on macOS (Apple clang has no -ffat-lto-objects); build with LTO=off)
@@ -1073,7 +1084,7 @@ ifeq ($(BWA_PGO_RESOLVE),1)
     BWA_PGO_LOUD :=
     ifeq ($(ENFORCE_COMPILER_FLOOR),1)
     ifneq ($(PGO),off)
-        BWA_PGO_KIND := $(shell $(CXX) --version 2>/dev/null | head -1)
+        BWA_PGO_KIND := $(CXX_VER_1ST)
         # A --target=<t> or -target <t> in CXXFLAGS (command line or
         # environment; the build passes both to clang) or EXTRA_CXXFLAGS picks
         # the target. Only those flags reach the probe, so the Makefile's own
@@ -1293,9 +1304,10 @@ CALLOC_INTERPOSE_CXXFLAGS = -fno-builtin-malloc
 # expands, and the PGO field records the mode, the profile id, PGO_EXCLUDE and
 # pgo-generate / pgo-use's PGO_SUBMAKE_CXXFLAGS (so a plain build after either
 # recompiles their objects), so PGO_EXCLUDE's per-object overrides cannot
-# change the stamp.
+# change the stamp. VERSIONS catches a compiler upgraded in place; it is empty for
+# clean-only goals, which build nothing and need no compiler.
 FLAGS_STAMP = .build-flags
-FLAGS_SIG = CXX=$(CXX)|CC=$(CC)|CXXFLAGS=$(CXXFLAGS)|BASE_CXXFLAGS=$(BASE_CXXFLAGS)|CFLAGS=$(CFLAGS)|SRC_CFLAGS=$(SRC_CFLAGS)|CPPFLAGS=$(CPPFLAGS)|INCLUDES=$(INCLUDES)|LIBSAIS_CFLAGS=$(LIBSAIS_CFLAGS)|LTO_CFLAGS=$(LTO_CFLAGS)|PGO=$(BWA_PGO_MODE):$(BWA_PGO_ID):$(PGO_EXCLUDE):$(PGO_SUBMAKE_CXXFLAGS)|CALLOC_INTERPOSE_CXXFLAGS=$(CALLOC_INTERPOSE_CXXFLAGS)|TIERS=$(KERNEL_FLAGS_sse41),$(KERNEL_FLAGS_sse42),$(KERNEL_FLAGS_avx),$(KERNEL_FLAGS_avx2),$(KERNEL_FLAGS_avx512bw)
+FLAGS_SIG = CXX=$(CXX)|CC=$(CC)|VERSIONS=$(if $(ENFORCE_COMPILER_FLOOR),$(CXX_VER_1ST);$(CC_VER_1ST))|CXXFLAGS=$(CXXFLAGS)|BASE_CXXFLAGS=$(BASE_CXXFLAGS)|CFLAGS=$(CFLAGS)|SRC_CFLAGS=$(SRC_CFLAGS)|CPPFLAGS=$(CPPFLAGS)|INCLUDES=$(INCLUDES)|LIBSAIS_CFLAGS=$(LIBSAIS_CFLAGS)|LTO_CFLAGS=$(LTO_CFLAGS)|PGO=$(BWA_PGO_MODE):$(BWA_PGO_ID):$(PGO_EXCLUDE):$(PGO_SUBMAKE_CXXFLAGS)|CALLOC_INTERPOSE_CXXFLAGS=$(CALLOC_INTERPOSE_CXXFLAGS)|TIERS=$(KERNEL_FLAGS_sse41),$(KERNEL_FLAGS_sse42),$(KERNEL_FLAGS_avx),$(KERNEL_FLAGS_avx2),$(KERNEL_FLAGS_avx512bw)
 
 # Passed through the ENVIRONMENT and expanded double-quoted in the recipe, not
 # interpolated by make into single quotes. `printf '%s\n' '$(FLAGS_SIG)'` puts the
@@ -1315,11 +1327,17 @@ FLAGS_SIG = CXX=$(CXX)|CC=$(CC)|CXXFLAGS=$(CXXFLAGS)|BASE_CXXFLAGS=$(BASE_CXXFLA
 # any flag text round-trips verbatim.
 export FLAGS_SIG
 
-# The $@.tmp scratch file is shared by concurrent makes in the same tree, the
-# same way src/version.h's recipe below is; fix both together if that ever bites.
+# Stamp recipe: write the exported variable named $(1) to $@, leaving $@ alone when
+# its text has not changed. The $@.tmp scratch file is shared by concurrent makes in
+# the same tree, the same way src/version.h's recipe below is; fix both together if
+# that ever bites.
+define WRITE_STAMP
+@printf '%s\n' "$$$(1)" > $@.tmp
+@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
+endef
+
 $(FLAGS_STAMP): FORCE
-	@printf '%s\n' "$$FLAGS_SIG" > $@.tmp
-	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
+	$(call WRITE_STAMP,FLAGS_SIG)
 
 src/main.o $(OBJS) $(KERNEL_TIER_OBJS) $(NATIVE_KERNEL_OBJS) $(STANDALONE_TEST_OBJS) $(LIBSAIS_OBJS): $(FLAGS_STAMP)
 
@@ -1389,20 +1407,27 @@ else
 	$(MAKE) arch=$(BASELINE_ARCH) EXE=bwa-mem3 CXX="$(CXX)" KERNEL_TIER_OBJS_LINK="$(KERNEL_TIER_OBJS)" all-single
 endif
 
+# The link flags no object depends on, kept in a stamp like $(FLAGS_STAMP): without
+# it, a build that changes only LDFLAGS, LIBS_EXTRA or the like keeps the old binary.
+LINK_STAMP = .build-link
+LINK_SIG = $(LDFLAGS)|$(LTO_LDFLAGS)|$(LIBSAIS_OBJS)|$(LIBS)|$(MIMALLOC_LDFLAGS)
+export LINK_SIG
+$(LINK_STAMP): FORCE
+	$(call WRITE_STAMP,LINK_SIG)
+
 # Internal: builds the single binary with the BASELINE_ARCH tier for
 # non-kernel TUs and links all KERNEL_TIER_OBJS_LINK on top.
 .PHONY: all-single
-all-single: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) $(KERNEL_TIER_OBJS_LINK) src/main.o
+all-single: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) $(KERNEL_TIER_OBJS_LINK) src/main.o $(LINK_STAMP)
 	$(CXX) $(CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(KERNEL_TIER_OBJS_LINK) $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $(EXE)
 
 # ARM64/Apple Silicon build target - single binary, no multi-binary launcher needed
 arm64:
-	rm -f src/*.o $(BWA_LIB)
 	$(MAKE) arch=arm64 EXE=bwa-mem3.arm64 CXX="$(CXX)" all
 	ln -sf bwa-mem3.arm64 bwa-mem3
 
 
-$(EXE):$(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) src/main.o
+$(EXE):$(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),$(ZLIBNG_LIB)) src/main.o $(LINK_STAMP)
 	$(CXX) $(CXXFLAGS) $(PGO_CXXFLAGS) $(PGO_SUBMAKE_CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $(LTO_LDFLAGS) src/main.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) $(MIMALLOC_LDFLAGS) -o $@
 
 # Regression test for issue 38 / upstream PR 289: exercises an all-len1==0
@@ -2052,8 +2077,7 @@ OBJS_STAMP = .build-objs
 OBJS_SIG = $(OBJS) $(KERNEL_TIER_OBJS)
 export OBJS_SIG
 $(OBJS_STAMP): FORCE
-	@printf '%s\n' "$$OBJS_SIG" > $@.tmp
-	@if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi
+	$(call WRITE_STAMP,OBJS_SIG)
 
 $(BWA_LIB):$(OBJS) $(KERNEL_TIER_OBJS) $(OBJS_STAMP)
 	rm -f $(BWA_LIB)
@@ -2273,7 +2297,7 @@ ifeq ($(DRY_RUN),)
 endif
 
 clean: pgo-clean profile-clean lto-clean
-	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(OBJS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
+	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(OBJS_STAMP) $(LINK_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
 	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test
 	rm -f $(LIBSAIS_OBJS) $(LIBSAIS_OBJS:.o=.d)
 	rm -f src/*.gcno src/*.gcda
@@ -2405,8 +2429,7 @@ else
     PGO_SUBMAKE_ARGS = arch=$(PGO_ARCH)
     PGO_SUBMAKE_GOAL = all
 endif
-# Recursive (=), so the compiler is only probed when a pgo-use recipe expands it.
-PGO_CXX_IS_CLANG = $(if $(findstring clang,$(shell $(CXX) --version 2>/dev/null | head -1)),1)
+PGO_CXX_IS_CLANG = $(if $(findstring clang,$(CXX_VER_1ST)),1)
 PGO_USE_FLAGS = $(if $(PGO_CXX_IS_CLANG),-fprofile-use=$(PGO_PROFILE_DIR)/default.profdata,-fprofile-use=$(PGO_PROFILE_DIR) -fprofile-correction)
 LLVM_PROFDATA ?=
 # Shell snippet: set $pd to a usable llvm-profdata or fail. The lookup is

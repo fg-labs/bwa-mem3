@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test/regression/make_brew_prefix.sh
 #
-# Regression: on macOS, each Makefile asks brew for a library's prefix once, and
+# Regression: on macOS, a build asks brew for each library's prefix once, and
 # a prefix set in the environment or on the command line is used instead.
 #
 # Was: LIBOMP_PREFIX, LIBDEFLATE_PREFIX and ZLIBNG_PREFIX were set only with
@@ -11,7 +11,8 @@
 # installation docs tell users to set. Each case below catches one of the two.
 #
 # Runs on any host: brew is a stub that logs its calls, UNAME_S=Darwin selects
-# the macOS branches, and only variables are printed, so nothing is built.
+# the macOS branches, and make only prints variables or does a dry run, so
+# nothing is built.
 #
 # Inputs:
 #   MAKE      — make binary (default: make)
@@ -76,6 +77,26 @@ for dir in . test; do
         check "environment" "$dir" /env 0
     check "command line" "$dir" /cli 0 \
         LIBOMP_PREFIX=/cli/libomp LIBDEFLATE_PREFIX=/cli/libdeflate ZLIBNG_PREFIX=/cli/zlib-ng
+done
+
+# A build recurses into sub-makes, which must take the prefix from their parent. A
+# dry run is enough: make runs the lines that call $(MAKE) even under -n.
+: > "$BREW_LOG"
+if ! "$MAKE" -n ${make_args[@]+"${make_args[@]}"} UNAME_S=Darwin UNAME_M=arm64 \
+    ZLIBNG_USE_VENDORED=0 LTO=off PGO=off ALLOW_UNSUPPORTED_COMPILER=1 arm64 > "$tmp/log" 2>&1; then
+    tail -n 20 "$tmp/log"
+    echo "FAIL: 'make -n arm64' failed"
+    fail=1
+elif ! grep -q -- ' src/main\.o .*-o bwa-mem3' "$tmp/log"; then
+    echo "FAIL: 'make -n arm64' did not reach the sub-make's link line"
+    fail=1
+fi
+for lib in libomp libdeflate zlib-ng; do
+    n="$(grep -cxF -e "--prefix $lib" "$BREW_LOG" || true)"
+    if [[ "$n" != 1 ]]; then
+        echo "FAIL: 'make -n arm64' ran brew --prefix $lib $n times, want 1"
+        fail=1
+    fi
 done
 
 if ((fail != 0)); then

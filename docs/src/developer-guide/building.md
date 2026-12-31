@@ -190,12 +190,18 @@ Every compile emits a sidecar `.d` file next to its object listing the headers t
 translation unit included (`-MMD -MP`), and the Makefile includes them, so editing a header
 rebuilds exactly the objects that read it. There is no `make depend` step to remember.
 
-Objects additionally depend on `.build-flags`, a stamp holding the expanded compile flags.
-It is rewritten only when that text changes, so switching flags (`make arch=avx2` after
-`arch=sse41`, adding `ASAN=1`, changing `CXX`) rebuilds the objects built with the old ones,
-while editing an unrelated part of the Makefile does not. `libbwa.a` likewise depends on
+Objects additionally depend on `.build-flags`, a stamp holding the expanded compile flags
+and the first line of each compiler's `--version`. It is rewritten only when that text
+changes, so switching flags (`make arch=avx2` after `arch=sse41`, adding `ASAN=1`, changing
+`CXX`) or upgrading a compiler in place rebuilds the objects built with the old ones, while
+editing an unrelated part of the Makefile does not. `libbwa.a` likewise depends on
 `.build-objs`, a stamp holding the list of its members, so adding or removing a source
-rebuilds the archive but no other object.
+rebuilds the archive but no other object. The binary depends on `.build-link`, a stamp
+holding the link flags, so changing only `LDFLAGS` or `LIBS_EXTRA` relinks it (the default
+x86 build links every time). The stamps hold flag text, not the contents of files the flags
+name: after replacing a profile passed as `EXTRA_CXXFLAGS=-fprofile-use=...`, run
+`rm -f .build-flags` so the next `make` rebuilds. `make clean` would also do it, but deletes
+`pgo_profiles/`.
 
 All are build artifacts: `make clean` removes them and `.gitignore` covers them.
 `test/regression/make_header_deps.sh` guards the mechanism — it enumerates the Makefile's
