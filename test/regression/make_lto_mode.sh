@@ -518,7 +518,7 @@ if ! grep -q 'collision linker rejected input' "$stub_dir/collision-driver.log";
 fi
 echo 'ok: collision readiness links through the selected driver and rejects a broken linker'
 
-# Linux-only resolution gate: use the real production link recipes with tiny
+# Linux-only resolution gate: use the real production link recipe with tiny
 # native inputs, real fat objects, and two archives defining the same symbol.
 # Darwin wrappers above test control flow, not ELF driver search ordering.
 if [[ $OS != Linux ]]; then
@@ -613,7 +613,7 @@ else
             echo "ok: Linux $layout/$mode real link selects project+retry-only symbols 22; retry canary selects 34"
         done
     done
-    echo 'PASS: Linux collision fixture (both production link recipes, full/thin, driver/link trace and executed symbols)'
+    echo 'PASS: Linux collision fixture (both production link layouts, full/thin, driver/link trace and executed symbols)'
 fi
 
 # The actual library recipe must honor AR, not just the capability probe.

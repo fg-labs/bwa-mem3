@@ -1860,9 +1860,9 @@ jobs:
 
       - name: Makefile no-op rebuild check
         # Post-build, with the row's own flags so the tree is already up to date.
-        # The ARM64 row runs it too: that build goes through the arm64 target,
-        # which the canonical row's arch= build does not.
-        if: matrix.canonical == true || matrix.os == 'ubuntu-24.04-arm'
+        # The rows without arch= run it too: the default build goes through the
+        # single and arm64 targets, which the canonical row's arch= build does not.
+        if: matrix.canonical == true || matrix.arch_flag == ''
         env:
           MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
           MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
