@@ -1299,17 +1299,23 @@ TEST_CASE("the settled-list index merges its appended tail and answers from the 
     // the tail after it; then a hit redundant with an append that went through the merge, and
     // one redundant with an append still in the tail, must each be refused, as the scanning
     // list refuses them, and both lists must finish as the reference does. An index that lost
-    // the merged entries, or the tail, would append the redundant hit instead.
+    // the merged entries, or the tail, would append the redundant hit instead. The appends come
+    // in descending re, so the build and the merge must each sort what they add; at 2^39 an re
+    // no longer fits a packed word, and the spans themselves are sorted.
     mem_opt_t *opt = mem_opt_init();
-    const std::vector<mem_alnreg_t> z = settled_z(opt, 40);   // rb 1000 + 40000 i, score 100 - 10 i
-    for (int probe = 0; probe < 2; ++probe) {
-        CAPTURE(probe);
+    for (const int64_t off : {INT64_C(0), INT64_C(1) << 39})
+    for (const int probe : {0, 1, 19}) {
+        CAPTURE(off); CAPTURE(probe);
+        std::vector<mem_alnreg_t> z = settled_z(opt, 40);   // rb 1000 + 40000 i, score 100 - 10 i
+        for (mem_alnreg_t &q : z) { q.rb += off; q.re += off; }
         RescueList ixd(z, true, 0), scan(z, true, INT_MAX);
         REQUIRE(ixd.dedup(opt) == 1);
         REQUIRE(scan.dedup(opt) == 1);
         std::vector<mem_alnreg_t> hits;
-        for (int i = 0; i < 20; ++i)   // between the settled records, never overlapping them
-            hits.push_back(reg(20000 + 40000 * i, 20100 + 40000 * i, 0, 100, 60 - i, 0));
+        for (int i = 0; i < 20; ++i) {   // between the settled records, never overlapping them
+            const int64_t rb = off + 20000 + 40000 * (19 - i);
+            hits.push_back(reg(rb, rb + 100, 0, 100, 60 - i, 0));
+        }
         for (const mem_alnreg_t &b : hits) {
             REQUIRE(ixd.insert(opt, b) == 2);
             REQUIRE(scan.insert(opt, b) == 2);
@@ -1318,9 +1324,9 @@ TEST_CASE("the settled-list index merges its appended tail and answers from the 
         }
         CHECK(ixd.ds.ix != nullptr);
         CHECK(ixd.ds.pending == 20);
-        // hits[1] is the index's first tail entry (hits[0] was in the list it was built from),
-        // so it went through the merge; hits[19] arrived after it and is still in the tail.
-        const mem_alnreg_t &src = hits[probe == 0 ? 1 : 19];
+        // hits[0] was in the list the index was built from; hits[1] is its first tail entry, so
+        // it went through the merge; hits[19] arrived after it and is still in the tail.
+        const mem_alnreg_t &src = hits[static_cast<size_t>(probe)];
         const mem_alnreg_t dup = reg(src.rb + 1, src.re + 1, 0, 100, src.score - 1, 0);
         CHECK(scan.insert(opt, dup) == 1);
         CHECK(ixd.insert(opt, dup) == 1);
