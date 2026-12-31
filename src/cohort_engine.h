@@ -179,7 +179,7 @@ class cohort_engine {
     int64_t last_index_ = -1;       /* index of the last batch given */
     int64_t n_given_ = 0;
 
-    std::mutex mu_;                 /* guards everything below */
+    std::mutex mu_;                 /* guards everything below */ // not static
     std::deque<pending_t> seg2_;    /* 2nd-input segments not yet taken */
     std::deque<cohort_desc_t> to_begin_;    /* batches whose first item has not begun */
     std::deque<cohort_desc_t> to_write_;    /* batches not yet handed on */

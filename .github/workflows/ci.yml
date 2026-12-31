@@ -3452,7 +3452,7 @@ jobs:
   # mpirun.mpich on a miss.
   mpi-identity:
     name: Linux x86_64 AVX2 (${{ matrix.mpi.name }}) — multi-rank identity
-    if: github.event_name != 'push'
+    if: *on_checks
     runs-on: ${{ matrix.mpi.os }}
     # Two builds from a warm compiler cache, the chr22 fixture and index, and
     # about 40 short MPI launches. Ceiling catches a hung runner only.
