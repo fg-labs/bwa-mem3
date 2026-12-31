@@ -2449,6 +2449,26 @@ static inline int settled_pair_ok(const mem_opt_t *opt, const mem_alnreg_t &b, i
 namespace {
 struct SettledIxEntry { int64_t re, rb; int32_t rid, qb, qe; };
 static inline bool settled_ix_re_lt(const SettledIxEntry &x, const SettledIxEntry &y) { return x.re < y.re; }
+
+/* Append the spans of src[0, n) to `s` in re order: the packed words of dedup_re_word are sorted
+ * and each span is written once. An re they cannot hold, or no scratch, sorts the spans instead.
+ * The two may order equal re differently; mem_rescue_settled_check reads the same either way. */
+template <typename R>
+static void settled_ix_append_by_re(std::vector<SettledIxEntry> &s, size_t n, const R *src)
+{
+    const auto put = [&s](const R &q) { s.push_back(SettledIxEntry{ q.re, q.rb, q.rid, q.qb, q.qe }); };
+    uint64_t *w = n <= DEDUP_WORD_MAX_N ? (uint64_t *)dedup_pair_buf(n * sizeof(uint64_t)) : NULL, acc = 0;
+    if (w != NULL)
+        for (size_t i = 0; i < n; ++i) { acc |= dedup_coord_key(src[i].re); w[i] = dedup_re_word(src[i].re, (int)i); }
+    if (w != NULL && dedup_word_keys_fit(acc)) {
+        dedup_sort_words((int)n, w);
+        for (size_t i = 0; i < n; ++i) put(src[w[i] & DEDUP_WORD_IX_MASK]);
+        return;
+    }
+    const std::ptrdiff_t m = (std::ptrdiff_t)s.size();
+    for (size_t i = 0; i < n; ++i) put(src[i]);
+    std::sort(s.begin() + m, s.end(), settled_ix_re_lt);
+}
 }  // namespace
 
 /* A settled list's spans by re, for the overlap query of mem_rescue_settled_check: the regions
@@ -2468,9 +2488,8 @@ struct mem_rescue_settled_ix {
         tail.push_back(SettledIxEntry{ q.re, q.rb, q.rid, q.qb, q.qe });
         if (q.re - q.rb > max_len) max_len = q.re - q.rb;
         if (tail.size() > 16) {
-            std::sort(tail.begin(), tail.end(), settled_ix_re_lt);
             const size_t m = s.size();
-            s.insert(s.end(), tail.begin(), tail.end());
+            settled_ix_append_by_re(s, tail.size(), tail.data());
             std::inplace_merge(s.begin(), s.begin() + (std::ptrdiff_t)m, s.end(), settled_ix_re_lt);
             tail.clear();
         }
@@ -2491,12 +2510,9 @@ void mem_rescue_settled_ix_build(mem_rescue_settled_ix *ix, int n, const mem_aln
                        "settled-list index (finish one list before starting the next)");
     ix->drop();
     ix->s.reserve((size_t)n);
-    for (int i = 0; i < n; ++i) {
-        const mem_alnreg_t &q = a[i];
-        ix->s.push_back(SettledIxEntry{ q.re, q.rb, q.rid, q.qb, q.qe });
-        if (q.re - q.rb > ix->max_len) ix->max_len = q.re - q.rb;
-    }
-    std::sort(ix->s.begin(), ix->s.end(), settled_ix_re_lt);
+    settled_ix_append_by_re(ix->s, (size_t)n, a);
+    for (const SettledIxEntry &e : ix->s)
+        if (e.re - e.rb > ix->max_len) ix->max_len = e.re - e.rb;
     ix->live = 1;
 }
 
