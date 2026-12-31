@@ -718,6 +718,7 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
 
     // ---- 3. rows whose 5-mer occurs in the query (hit rows): 16 rows at a time, 5-mer codes and a
     //      presence-bitmap lookup (two 64-byte TBLs) in NEON; left-pack the hit rows and their codes.
+    //      K = 5 gathers the hit bits of four such blocks in one word.
     //      Only hit rows (~1/3 of a window) reach the scalar table loads below. ----
     int np;
     {
@@ -733,32 +734,27 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
         // b + 15 < 65536, so they equal IO + b and IO + b + 8)
         uint16x8_t posA = IO, posB = vaddq_u16(IO, k8);
         const uint16x8_t k16 = vdupq_n_u16(16);
-        // rows b..b+15, of which those with bit set in keep are inside the window
-        auto block = [&](int b, unsigned keep) {
+        // the code bytes of rows b..b+15 (lo, a0), and per row its bit of BW if its 5-mer is present
+        auto lookup = [&](int b, uint8x16_t &lo, uint8x16_t &a0) {
             const uint8_t *buf = s.rbuf + b;
-            const uint8x16_t a0 = vld1q_u8(buf), a1 = vld1q_u8(buf + 1), a2 = vld1q_u8(buf + 2),
+            const uint8x16_t a1 = vld1q_u8(buf + 1), a2 = vld1q_u8(buf + 2),
                              a3 = vld1q_u8(buf + 3), a4 = vld1q_u8(buf + 4);
+            a0 = vld1q_u8(buf);
             // code & 255 = a1 a2 a3 a4 (2 bits each; bases are 0..3, so shift-insert is exact);
             // code >> 8 = a0
-            const uint8x16_t lo = vsliq_n_u8(vsliq_n_u8(vsliq_n_u8(a4, a3, 2), a2, 4), a1, 6);
+            lo = vsliq_n_u8(vsliq_n_u8(vsliq_n_u8(a4, a3, 2), a2, 4), a1, 6);
             const uint8x16_t idx = vsraq_n_u8(vshlq_n_u8(a0, 5), lo, 3);             // code >> 3
             // idx < 64 -> plo; idx >= 64 -> phi (idx - 64 wraps to >= 192 below 64: TBX keeps plo's)
             const uint8x16_t byte = vqtbx4q_u8(vqtbl4q_u8(plo, idx), phi, vsubq_u8(idx, k64));
             const uint8x16_t hit = vtstq_u8(byte, vqtbl1q_u8(P2, vandq_u8(lo, k7)));
-            uint8x16_t m = vandq_u8(hit, BW);
-            m = vpaddq_u8(m, m); m = vpaddq_u8(m, m); m = vpaddq_u8(m, m);
-            const unsigned hr = vgetq_lane_u16(vreinterpretq_u16_u8(m), 0);
-            unsigned m16 = hr & keep;
-            if (KK > 5) {   // AND in the bits of rows r - 1 .. r - (KK - 5): bit 16 + i - j of h32 is row b + i - j
-                const unsigned h32 = hr << 16 | ph;
-                for (int j = 1; j <= KK - 5; j++) m16 &= h32 >> (16 - j);
-                ph = hr;
-            }
+            return vandq_u8(hit, BW);
+        };
+        // left-pack the next block's hit rows: ml, mh = the bits of its low and high 8 rows
+        auto pack = [&](uint8x16_t lo, uint8x16_t a0, unsigned ml, unsigned mh) {
             const uint16x8_t c0 = vreinterpretq_u16_u8(vzip1q_u8(lo, a0));
             const uint16x8_t c1 = vreinterpretq_u16_u8(vzip2q_u8(lo, a0));
             const uint16x8_t pos = posA, pos8 = posB;
             posA = vaddq_u16(posA, k16); posB = vaddq_u16(posB, k16);
-            const unsigned ml = m16 & 0xFF, mh = m16 >> 8;
             const uint8x16_t shl = vld1q_u8(s.shuf[ml]), shh = vld1q_u8(s.shuf[mh]);
             neon_pack_store(rp, pos, shl);
             neon_pack_store(cp, c0, shl);
@@ -767,6 +763,32 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
             neon_pack_store(cp, c1, shh);
             rp += s.pc[mh]; cp += s.pc[mh];
         };
+        // rows b..b+15, of which those with bit set in keep are inside the window
+        auto block = [&](int b, unsigned keep) {
+            uint8x16_t lo, a0, m = lookup(b, lo, a0);
+            m = vpaddq_u8(m, m); m = vpaddq_u8(m, m); m = vpaddq_u8(m, m);
+            const unsigned hr = vgetq_lane_u16(vreinterpretq_u16_u8(m), 0);
+            unsigned m16 = hr & keep;
+            if (KK > 5) {   // AND in the bits of rows r - 1 .. r - (KK - 5): bit 16 + i - j of h32 is row b + i - j
+                const unsigned h32 = hr << 16 | ph;
+                for (int j = 1; j <= KK - 5; j++) m16 &= h32 >> (16 - j);
+                ph = hr;
+            }
+            pack(lo, a0, m16 & 0xFF, m16 >> 8);
+        };
+        // rows b..b+63, all inside the window (K = 5): one tree gathers the four blocks' bits
+        auto block4 = [&](int b) {
+            uint8x16_t l0, l1, l2, l3, h0, h1, h2, h3;
+            const uint8x16_t m0 = lookup(b, l0, h0), m1 = lookup(b + 16, l1, h1),
+                             m2 = lookup(b + 32, l2, h2), m3 = lookup(b + 48, l3, h3);
+            uint8x16_t m = vpaddq_u8(vpaddq_u8(m0, m1), vpaddq_u8(m2, m3));
+            m = vpaddq_u8(m, m);
+            const uint64_t w = vgetq_lane_u64(vreinterpretq_u64_u8(m), 0);   // bit i = row b + i
+            pack(l0, h0, w & 0xFF, (w >> 8) & 0xFF);
+            pack(l1, h1, (w >> 16) & 0xFF, (w >> 24) & 0xFF);
+            pack(l2, h2, (w >> 32) & 0xFF, (w >> 40) & 0xFF);
+            pack(l3, h3, (w >> 48) & 0xFF, w >> 56);
+        };
         // rows 0..3 have no 5-mer; the last block may extend past the window
         const int nfull = len1 >> 4;
         const unsigned tail = (1u << (len1 & 15)) - 1;
@@ -774,7 +796,10 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
             block(0, 0xFFF0u & tail);
         } else {
             block(0, 0xFFF0u);
-            for (int b = 16; b < nfull * 16; b += 16) block(b, 0xFFFFu);
+            int b = 16;
+            if (KK == 5)
+                for (; b + 64 <= nfull * 16; b += 64) block4(b);
+            for (; b < nfull * 16; b += 16) block(b, 0xFFFFu);
             if (tail) block(nfull * 16, tail);
         }
         np = (int)(rp - s.PR);
