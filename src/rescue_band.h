@@ -274,8 +274,12 @@ public:
     /* One band covering the whole window t (len1 rows) against the oriented mate q (len2), for a job
      * the filter left FULL; false (kswv) unless set_single is on, the scoring is the batch's and
      * valid, neither sequence holds an N, the window is at most RB_FULL_MAX_ROWS rows tall and the band
-     * is at most RB_QE_MAX_W diagonals wide. commit() binds it like plan()'s. */
-    bool plan_full(const rescue_prune_params &p, int len1, int len2, const uint8_t *t, const uint8_t *q);
+     * is at most RB_QE_MAX_W diagonals wide. commit() binds it like plan()'s.
+     * rb >= 0 is the window's reference position, and mate then names q: two windows planned since the
+     * last reset() with the same mate have the same q, and the same bases wherever their positions
+     * overlap. With both, run_pass0 may align the rows two windows share only once (link_windows). */
+    bool plan_full(const rescue_prune_params &p, int len1, int len2, const uint8_t *t, const uint8_t *q,
+                   int64_t rb = -1, uint64_t mate = 0);
 #endif
     /* The scoring of this batch's pass-0 and pass-1 band jobs; set before plan() / take_pass1()
      * and kept across reset(). Pass 0 is planned for any scoring the filter admits, which on x86
@@ -332,13 +336,15 @@ private:
     /* The batch's scoring is sc_. walked: a lazy parent whose floor segment (query columns [qb, qe] on
      * hull diagonal d) is the result, with no band. defer_s2: a one-band parent planned under
      * set_lazy, whose score2 is left pending when its score exceeds minsc. */
-    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy, walked, qb, qe, d, defer_s2 = 0; };
+    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy, walked, qb, qe, d, defer_s2 = 0;
+        int64_t rb = -1; uint64_t mate = 0; };   // plan_full()'s
     struct job {
         const uint8_t *ref, *qry;
         int32_t len2, quanta, r0, nrows, dlo, w, parent, key, target;
     };
     struct pstate {
         int32_t regid, L, S, te, qe, s2, te2, rbuf, rec, round, lazy;
+        int32_t keep_at, kept;   // keep the row maxima, at keep_[kept], when te >= keep_at > 0 (link_windows)
     };
     /* A queued pass-1 job: the prepared pair, its reversed row count and band [-imax, dmax]. */
     struct p1job {
@@ -352,6 +358,13 @@ private:
 #if RB_SINGLE
     void push_single(int H, int len2, int minsc);
     bool single_ = false;
+    /* A window planned with its position: parent i of this run_pass0 call, its rows, and how many of
+     * them its own band runs at first (all, unless the next window in wins_ covers the rest). */
+    struct win { uint64_t mate; int64_t rb; int32_t i, len1, len2, rows; };
+    void link_windows(const SeqPair *pairs, int nb);
+    void merge_windows();
+    std::vector<win> wins_;
+    std::vector<uint8_t> keep_;   // row maxima merge_windows() reads
 #endif
     std::vector<int32_t> regid2parent_;
     std::vector<parent_rec> recs_;

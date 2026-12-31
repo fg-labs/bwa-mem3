@@ -843,7 +843,7 @@ void RescueBandBatch::push_single(int H, int len2, int minsc)
 }
 
 bool RescueBandBatch::plan_full(const rescue_prune_params &pp, int len1, int len2, const uint8_t *t,
-                                const uint8_t *q)
+                                const uint8_t *q, int64_t rb, uint64_t mate)
 {
     pending_ = -1;
     const int minsc = pp.minsc;
@@ -864,8 +864,89 @@ bool RescueBandBatch::plan_full(const rescue_prune_params &pp, int len1, int len
     for (int k = 0; k < len2; k++) orv |= q[k];
     if (orv & 0xFC) return false;
     push_single(len1, len2, minsc);
+    recs_.back().rb = rb; recs_.back().mate = mate;
     stats_.single_full++;
     return true;
+}
+
+/* The most rows an alignment of positive score spans: its query bases plus its deleted ones, D, where
+ * a len2 - o_del - e_del D > 0. */
+static inline int rb_max_span(const rb_scoring &sc, int len2)
+{
+    return len2 + std::max(0, (sc.a * len2 - sc.o_del - 1) / sc.e_del);
+}
+
+/* Overlapping FULL windows of one mate (plan_full()'s rb and mate): the rows a window shares with the
+ * next one by position, which must end at or past its own end, are aligned in the next one only. The
+ * window runs its head, up to rb_max_span rows past the next one's first row, by shortening its band;
+ * merge_windows() completes its result. Exact: an alignment that starts above the next window
+ * ends inside the head, so past the head every positive cell of the window's DP is the next one's
+ * cell too. Only parents whose score2 may be left pending: no row maxima of the whole window exist. */
+void RescueBandBatch::link_windows(const SeqPair *pairs, int nb)
+{
+    wins_.clear();
+    keep_.clear();
+    for (int i = 0; i < nb; i++) {
+        const SeqPair &sp = pairs[i];
+        const parent_rec &rec = recs_[regid2parent_[sp.regid]];
+        if (rec.defer_s2 && rec.rb >= 0) wins_.push_back(win{rec.mate, rec.rb, i, sp.len1, sp.len2, sp.len1});
+    }
+    std::sort(wins_.begin(), wins_.end(), [](const win &x, const win &y) {
+        return x.mate != y.mate ? x.mate < y.mate : x.rb != y.rb ? x.rb < y.rb : x.i < y.i;
+    });
+    for (size_t k = 0; k + 1 < wins_.size(); k++) {
+        win &x = wins_[k];
+        const win &y = wins_[k + 1];
+        if (x.mate != y.mate || y.rb + y.len1 < x.rb + x.len1) continue;
+        const int64_t rows = y.rb - x.rb + rb_max_span(sc_, x.len2);
+        if (rows >= x.len1) continue;
+        x.rows = (int)rows;
+        rb_band &b = bands_[recs_[regid2parent_[pairs[x.i].regid]].b0];
+        b.r1 = b.dhi = x.rows - 1;
+        for (size_t j = k + 1; j < wins_.size() && wins_[j].mate == x.mate && wins_[j].rb < x.rb + x.len1; j++) {
+            const int in = (int)(x.rb + x.len1 - wins_[j].rb);   // j's rows inside x
+            int32_t &at = ps_[wins_[j].i].keep_at;
+            at = at ? std::min(at, in) : in;
+        }
+    }
+}
+
+/* Complete the windows link_windows() shortened, once every band has run: the best of the head and of
+ * the later windows' rows inside this one, the earlier window's on a tie (it ends first or level,
+ * since it holds the later one's rows up to its own end). A later window whose best end lies past
+ * this one's kept its row maxima (keep_), which give the score and end row here but not qe: a second
+ * band then runs the rows an alignment ending there can span. In window order, so that the later
+ * windows read here still hold the results of their own bands. score2 is left pending at minsc too:
+ * the caller computes it at any score. */
+void RescueBandBatch::merge_windows()
+{
+    for (size_t k = 0; k < wins_.size(); k++) {
+        const win &x = wins_[k];
+        if (x.rows == x.len1) continue;
+        pstate &p = ps_[x.i];
+        parent_rec &rec = recs_[p.rec];
+        bool have_qe = true;
+        for (size_t j = k + 1; j < wins_.size() && wins_[j].mate == x.mate && wins_[j].rb < x.rb + x.len1; j++) {
+            const pstate &y = ps_[wins_[j].i];
+            const int d = (int)(wins_[j].rb - x.rb), in = x.len1 - d;
+            if (y.S <= p.S) continue;
+            if (y.te < in) { p.S = y.S; p.te = y.te + d; p.qe = y.qe; have_qe = true; continue; }
+            const uint8_t *R = keep_.data() + y.kept;
+            for (int r = 0; r < in; r++)
+                if (R[r] > p.S) { p.S = R[r]; p.te = r + d; have_qe = false; }
+        }
+        p.s2 = p.S >= rec.minsc ? RB_SCORE2_PENDING : -1;
+        p.te2 = -1;
+        if (have_qe || p.S < rec.minsc) continue;
+        rb_band b;
+        b.r0 = std::max(0, p.te - rb_max_span(sc_, x.len2) + 1); b.r1 = p.te;
+        b.dlo = b.r0 - (x.len2 - 1); b.dhi = b.r1;
+        b.ub = 0;
+        rec.c0 = (int32_t)bands_.size(); rec.nc = 1;   // the second band
+        bands_.push_back(b);
+        p.keep_at = 0;
+        r2buf_.push_back(x.i);
+    }
 }
 #endif
 
@@ -1909,7 +1990,12 @@ void RescueBandBatch::run_jobs(bool pass1)
                 p.S = g8; p.te = te; p.qe = qe;
                 const int minsc = recs_[p.rec].minsc;
 #if RB_SINGLE
-                if (recs_[p.rec].defer_s2 && g8 > minsc) { p.s2 = RB_SCORE2_PENDING; p.te2 = -1; continue; }
+                if (p.keep_at && te >= p.keep_at) {
+                    p.kept = (int32_t)keep_.size();
+                    for (int r = 0; r < J.nrows; r++) keep_.push_back(w.R[(size_t)r * RB_L + l]);
+                }
+                /* the second band of such a parent holds only the rows that give its qe (merge_windows) */
+                if (recs_[p.rec].defer_s2 && (g8 > minsc || p.round == 2)) { p.s2 = RB_SCORE2_PENDING; p.te2 = -1; continue; }
 #endif
                 if (g8 >= minsc) rb_score2_vec(Rl, J.nrows, J.r0, sc_.zone(g8), te, minsc, &p.s2, &p.te2);
                 else p.s2 = p.te2 = -1;
@@ -1985,6 +2071,9 @@ void RescueBandBatch::run_pass0(const SeqPair *pairs, int nb, const uint8_t *seq
     };
     /* ---- round 1: every banded parent's components at T1 ---- */
     ps_.resize(nb);
+#if RB_SINGLE
+    link_windows(pairs, nb);
+#endif
     for (int i = 0; i < nb; i++) {
         const SeqPair &sp = pairs[i];
         const int ri = regid2parent_[sp.regid];
@@ -2005,6 +2094,9 @@ void RescueBandBatch::run_pass0(const SeqPair *pairs, int nb, const uint8_t *seq
     std::vector<int32_t> &kswv_list = kswv_list_, &r2buf = r2buf_;   // grow-only scratch
     kswv_list.clear();
     r2buf.clear();
+#if RB_SINGLE
+    merge_windows();   // queues in r2buf the windows still without a qe; the loop below writes them too, for now
+#endif
     for (int i = 0; i < nb; i++) {
         pstate &p = ps_[i];
         finish_parent(p);

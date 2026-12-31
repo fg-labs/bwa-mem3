@@ -3837,7 +3837,8 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
 #if RB_SINGLE
                 /* One-band routing of an 8-bit FULL window without N (plan_full declines anything else). */
                 if (kind == RESCUE_PRUNE_FULL && (xtra & KSW_XBYTE) && reuse < 0 && band_parents)
-                    matesw_band(mmc, tid).plan_full(pp, (int)(re - rb), l_ms, ref, oq.data());
+                    matesw_band(mmc, tid).plan_full(pp, (int)(re - rb), l_ms, ref, oq.data(), rb,
+                                                    (uint64_t)(uintptr_t)ms << 1 | (uint64_t)is_rev);
 #endif
                 if (g_rescue_prune_stats.on) t_rescue_prune_stats.ns_filter += rescue_now_ns() - tf0;
                 if (g_rescue_prune_stats.on) {
