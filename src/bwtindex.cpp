@@ -908,6 +908,7 @@ int main_resa(int argc, char *argv[]) // the "re-sa" command
 	int fd = open(cp_path, O_RDONLY);
 	if (fd < 0) {
 		fprintf(stderr, "[re-sa] cannot open '%s': %s\n", cp_path, strerror(errno));
+		fmi_suggest_convert_index(prefix);
 		return 1;
 	}
 	struct stat st;
@@ -1309,8 +1310,11 @@ static int tsa16_make(const char *prefix, int n_threads, bool verify, bool write
 	/* Before the multi-GB load: an index the paired counts cannot hold is refused here,
 	 * with the reason (load_index would exit with a mem-oriented message). */
 	const char *why = NULL;
-	if (FMI_search::tsa_index_ok(prefix, &why) != 0) {
-		fprintf(stderr, "[E::%s] %s cannot have a text-sampled suffix array: %s\n", __func__, prefix, why);
+	const int ok = FMI_search::tsa_index_ok(prefix, &why);
+	if (ok != 0) {
+		fprintf(stderr, "[E::%s] %s %s: %s\n", __func__, prefix,
+		        ok > 0 ? "cannot have a text-sampled suffix array" : "is not a usable index", why);
+		fmi_suggest_convert_index(prefix);
 		return 1;
 	}
 	/* The index files' identity before the load, which the file's header records:

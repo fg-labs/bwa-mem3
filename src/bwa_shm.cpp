@@ -1351,7 +1351,13 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
     /* 2. Peek FMI scalars + sentinel_index out of <prefix>.bwt.2bit.64. */
     char cp_path[PATH_MAX];
     path_concat2(cp_path, prefix, CP_FILENAME_SUFFIX);
-    FILE *cp = xopen(cp_path, "rb");
+    FILE *cp = fopen(cp_path, "rb");
+    if (cp == NULL) {
+        fprintf(stderr, "[E::%s] cannot open '%s': %s\n", __func__, cp_path, strerror(errno));
+        fmi_suggest_convert_index(prefix);
+        bwa_shm_layout_free(layout);
+        return -1;
+    }
     err_fread_noeof(&layout->reference_seq_len, sizeof(int64_t), 1, cp);
     err_fread_noeof(layout->count, sizeof(int64_t), 5, cp);
 

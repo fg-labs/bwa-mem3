@@ -113,16 +113,62 @@ done
 [[ $n -eq 201 ]] || fail "compared $n conversions, expected 201"
 echo "ok: $n conversions byte-identical to bwa-mem3 index"
 
-# Before converting, mem names the command.
+# The commands below also look for the index in shared memory (`bwa-mem3 shm`), by its
+# basename alone, so an index staged as `ref` could stand in for the one here. Give
+# the ones they read a name unique to this run.
+base="convert_index.$$"
+for e in amb ann pac bwt sa; do mv "large/ref.$e" "large/$base.$e"; done
+for e in amb ann pac bwt.2bit.64; do mv "large/direct.u3.$e" "large/$base.direct.$e"; done
 rm large/ref.bwt.2bit.64
-if "$bin" mem large/ref large.fa > mem.log 2>&1; then fail "mem ran without a bwa-mem3 index"; fi
-grep -qF "bwa-mem3 convert-index 'large/ref'" mem.log || fail "mem on a bwa index does not name convert-index"
+
+# Before converting, each command that reads the index names convert-index, and
+# mem does not also advise a rebuild. shm stops before it creates a segment. None
+# names it when half of the bwa index is missing, or for a .bwt.2bit.64 that is
+# damaged or cannot be opened (a link to itself, which stops root too).
+mkdir nobwt nosa damaged looped
+cp "large/$base".{amb,ann,pac,sa} nobwt/
+cp "large/$base".{amb,ann,pac,bwt} nosa/
+cp "large/$base".{amb,ann,pac,bwt,sa} damaged/
+echo damaged > "damaged/$base.bwt.2bit.64"
+cp "large/$base".{amb,ann,pac,bwt,sa} looped/
+ln -s "$base.bwt.2bit.64" "looped/$base.bwt.2bit.64"
+for cmd in mem pestat shm re-sa tsa16; do
+    for dir in large nobwt nosa damaged looped; do
+        prefix=$dir/$base
+        args=("$cmd")
+        [[ $cmd == re-sa ]] && args+=(-u 2)
+        args+=("$prefix")
+        [[ $cmd == mem || $cmd == pestat ]] && args+=(large.fa large.fa)
+        rc=0
+        "$bin" "${args[@]}" > hint.log 2>&1 || rc=$?
+        # mem aborts on a damaged header (134); a missing file is exit 1 everywhere.
+        [[ $rc -eq 1 || ($dir == damaged && $rc -ne 0) ]] || fail "$cmd on $prefix: exit $rc"
+        hints=$(grep -cF "bwa-mem3 convert-index '$prefix'" hint.log || true)
+        want=0
+        [[ $dir == large ]] && want=1
+        [[ $hints -eq $want ]] || fail "$cmd on $prefix: convert-index named $hints times, expected $want"
+        if [[ $cmd == tsa16 ]] && ! grep -qF "$prefix is not a usable index: " hint.log; then
+            fail "tsa16 on $prefix: not reported as an unusable index"
+        fi
+        [[ $dir == damaged ]] && continue
+        grep -qF '.bwt.2bit.64' hint.log || fail "$cmd on $prefix: the index file is not named"
+        [[ $cmd == mem ]] || continue
+        rebuild=$(grep -cF 'The index may be incomplete' hint.log || true)
+        if [[ $dir == looped ]]; then
+            [[ $rebuild -eq 0 ]] || fail "mem on $prefix: advised a rebuild"
+            grep -qi 'symbolic link' hint.log || fail "mem on $prefix: the reason is not given"
+            continue
+        fi
+        [[ $rebuild -eq $((1 - want)) ]] || fail "mem on $prefix: advised a rebuild $rebuild times"
+    done
+done
+echo "ok: commands name convert-index only for a whole bwa index"
 
 # The converted index aligns, beside the untouched bwa files.
 awk 'NR == 2 { for (i = 0; i < 40; i++) printf(">r%d\n%s\n", i, substr($0, 1000 + i * 35000, 100)) }' large.fa > reads.fa
-convert -t 2 --force large/ref > /dev/null 2>&1 || fail "large: convert-index failed"
-"$bin" mem large/ref reads.fa 2> /dev/null | grep -v '^@' > converted.sam || fail "mem on the converted index failed"
-"$bin" mem large/direct.u3 reads.fa 2> /dev/null | grep -v '^@' > direct.sam || fail "mem on the built index failed"
+convert -t 2 --force "large/$base" > /dev/null 2>&1 || fail "large: convert-index failed"
+"$bin" mem "large/$base" reads.fa 2> /dev/null | grep -v '^@' > converted.sam || fail "mem on the converted index failed"
+"$bin" mem "large/$base.direct" reads.fa 2> /dev/null | grep -v '^@' > direct.sam || fail "mem on the built index failed"
 cmp converted.sam direct.sam || fail "alignments differ between the converted and the built index"
 awk -F '\t' '$2 == 0 && $4 == 1000 + substr($1, 2) * 35000 { ok++ } END { exit ok != 40 }' converted.sam \
     || fail "the reads did not all map to where they were cut from"

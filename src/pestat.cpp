@@ -767,6 +767,7 @@ int main_pestat(int argc, char *argv[])
         ix.staged = true;
     } else if (!pestat_index_present(ix.seed, { ".bwt.2bit.64", ".ann", ".amb", ".pac" },
                                      "bwa-mem3 index")) {
+        fmi_suggest_convert_index(ix.seed.c_str());
         return 1;
     }
     /* BWA3_LOW_MEMORY=1 makes the loader read the seed index's text-sampled
