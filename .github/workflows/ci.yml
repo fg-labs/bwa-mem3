@@ -1925,6 +1925,11 @@ jobs:
         if: matrix.canonical == true
         run: bash test/regression/make_clean_no_compiler_floor.sh
 
+      - name: Makefile clean removes every test binary
+        # Dry runs only, so it takes no MAKE_ARGS and compiles nothing.
+        if: matrix.canonical == true
+        run: bash test/regression/make_clean_test_binaries.sh
+
       - name: Makefile LTO mode resolution
         # Drives `make -s print-BWA_LTO_MODE`, including small archive/consumer
         # probes. Stubs cover incompatible tools; this row's real clang-19 +

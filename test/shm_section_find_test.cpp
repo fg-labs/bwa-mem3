@@ -1,3 +1,5 @@
+// bwa_shm_section_find returns a section's offset and size, and rejects a missing
+// section, a NULL buffer, and a header with a bad magic or version.
 #include "bwa_shm.h"
 
 #include <cstdint>
