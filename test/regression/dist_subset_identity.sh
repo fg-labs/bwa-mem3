@@ -42,16 +42,16 @@
 # request waits whatever the threads' timing, and the leg checks that it did:
 # the pipeline must align and write the earlier batches meanwhile.
 #
-#   4. Modes: --bam, --meth, --legacy-reader and --fastq-list are refused on two
-#      processes with an ERROR: line from rank 0 that says to run as a single process
-#      (rank 1 exits 1 too); --legacy-reader on one runs unsplit and writes
-#      the ordinary output; --fast without -I is allowed on two with a warning
-#      that the output may differ, as is --extend-mate-concordant with a chain
-#      cap; --fast -I on two equals the ordinary --fast -I run, --fast on one
-#      the ordinary --fast run, and --extend-mate-concordant without a chain
-#      cap (whose output cannot differ) runs on two with no warning and equals
-#      the ordinary run, as do --fast with --insert-size-file or -p; the paired legs without --fast print no warning. -p
-#      with a second file is warned about by rank 0 only.
+#   4. Modes: --bam, --meth, --legacy-reader, --fastq-list, and --fast (or
+#      --extend-mate-concordant with a chain cap) on two files without a fixed
+#      insert size are refused on two processes with an ERROR: line from rank 0
+#      that says to run as a single process (rank 1 exits 1 too), before the
+#      driver opens a file; --legacy-reader on one runs unsplit and writes the
+#      ordinary output. On reads whose records depend on the chain cap's mate
+#      window (checked), two processes equal the ordinary run for --fast with
+#      -I, --insert-size-file, -p, one file, no chain cap or a fixed window,
+#      and for --extend-mate-concordant without a cap, as does --fast alone on
+#      one process. -p with a second file is warned about by rank 0 only.
 #      SAM input and files with different numbers of reads are refused with
 #      the ordinary run's message.
 #   0. Driver errors (checked first): a malformed BWAMEM3_TESTING_DIST,
@@ -294,8 +294,6 @@ leg() {
     env "${BASE_ENV[@]}" ${envs[@]+"${envs[@]}"} "$BWA_MEM3_TESTING" mem -t 3 -K "$k" -o "$tag.ord.sam" ref.fa \
         "${args[@]}" 2> "$tag.ord.err" || fail "$tag: ordinary run" "$tag.ord.err"
     strip_pg "$tag.ord.sam" > "$tag.ord.nopg"
-    # Only a split run whose output may differ warns that it may; no leg is one.
-    if grep -qF -- "$carry_warning" "$tag.ord.err"; then fail "$tag: the ordinary run warned" "$tag.ord.err"; fi
     for n in $RANKS; do
         local out="$tag.R$n.sam" batches=0 busy=0
         # Pass 1, one process at a time.
@@ -382,9 +380,6 @@ leg() {
                     "$out.$p.r$r.err" || fail "$tag: R=$n $p rank $r: no driver report for $batches batches" "$out.$p.r$r.err"
             done
             if grep -qE 'aligned [1-9][0-9]* of' "$out.p1.r$r.err"; then busy=$((busy + 1)); fi
-            if grep -qF -- "$carry_warning" "$out.p1.r$r.err"; then
-                fail "$tag: R=$n rank $r warned that the output may differ" "$out.p1.r$r.err"
-            fi
         done
         [[ $batches -gt $n ]] || fail "$tag: R=$n: only $batches batches; lower -K"
         [[ $n -eq 1 || $busy -ge 2 ]] || fail "$tag: R=$n: fewer than two processes aligned a batch"
@@ -392,7 +387,6 @@ leg() {
     done
 }
 
-carry_warning="[W::main_mem] this run's mate-concordant chain cap"
 RANKS="1 2 3 4"
 leg pe 200000 file 4096 -- r1.fq r2.fq
 leg pe.bigblock 200000 mem 1048576 -- r1.fq r2.fq
@@ -550,19 +544,22 @@ rm -f tbl.sam
 echo "PASS: a lengths table that lists a batch or the header twice, misses a batch, has another header length, sums past the largest file offset or is the output itself, and an output that is a pass-1 file, are refused before rank 0 writes"
 
 # --- (4) modes ------------------------------------------------------------------
+# Refused on both ranks, by rank 0's message alone, before the driver opened any
+# file of pass 1 (-o itself is only written in pass 2).
 refused() { # <tag> <expected message> <mem args...>
-    local tag=$1 want=$2 rc=0
+    local tag=$1 want=$2 r rc f
     shift 2
-    env "${BASE_ENV[@]}" BWAMEM3_TESTING_DIST=0/2 "$BWA_MEM3_TESTING" mem -t 2 -o "$tag.sam" ref.fa "$@" \
-        > /dev/null 2> "$tag.err" || rc=$?
-    [[ $rc -eq 1 ]] || fail "$tag: exit status $rc, expected 1" "$tag.err"
-    grep -qxF "ERROR: $want; run it as a single process" "$tag.err" \
-        || fail "$tag: no 'ERROR: $want; run it as a single process' line" "$tag.err"
-    # Rank 1 refuses too, and leaves saying why to rank 0.
-    rc=0
-    env "${BASE_ENV[@]}" BWAMEM3_TESTING_DIST=1/2 "$BWA_MEM3_TESTING" mem -t 2 -o "$tag.sam" ref.fa "$@" \
-        > /dev/null 2> "$tag.r1.err" || rc=$?
-    [[ $rc -eq 1 ]] || fail "$tag: rank 1: exit status $rc, expected 1" "$tag.r1.err"
+    for r in 0 1; do
+        rc=0
+        env "${BASE_ENV[@]}" BWAMEM3_TESTING_DIST=$r/2 "$BWA_MEM3_TESTING" mem -t 2 -o "$tag.sam" ref.fa "$@" \
+            > /dev/null 2> "$tag.r$r.err" || rc=$?
+        [[ $rc -eq 1 ]] || fail "$tag: rank $r: exit status $rc, expected 1" "$tag.r$r.err"
+        for f in "$tag.sam" "$tag.sam.r$r" "$tag.sam.r$r.lengths" "$tag.sam.header"; do
+            [[ ! -e $f ]] || fail "$tag: rank $r: $f was opened before the refusal" "$tag.r$r.err"
+        done
+    done
+    [[ $(grep -cxF "ERROR: $want; run it as a single process" "$tag.r0.err" || true) -eq 1 ]] \
+        || fail "$tag: not exactly one 'ERROR: $want; run it as a single process' line" "$tag.r0.err"
     rc=0
     grep -qF -- "$want" "$tag.r1.err" || rc=$?
     [[ $rc -ne 0 ]] || fail "$tag: rank 1 repeated the refusal" "$tag.r1.err"
@@ -573,7 +570,13 @@ refused refuse.meth "--meth cannot be split over several processes" --meth r1.fq
 refused refuse.legacy "--legacy-reader cannot be split over several processes" --legacy-reader r1.fq r2.fq
 printf 'RGID,Read1File,Read2File\nx,r1.fq,r2.fq\n' > rows.csv
 refused refuse.list "--fastq-list cannot be split over several processes" --fastq-list rows.csv
-echo "PASS: --bam, --meth, --legacy-reader and --fastq-list are refused on two processes, by rank 0's message"
+# The chain cap's automatic window (--fast, or --extend-mate-concordant with a
+# cap) on two files without a fixed insert size comes from the batch before.
+carried="--fast (or --extend-mate-concordant without a value) on two read files cannot be split over several processes unless -I or --insert-size-file is set"
+refused refuse.fast "$carried" --fast r1.fq r2.fq
+refused refuse.fast.cap "$carried" --fast --max-extend-chains 5 --extend-mate-concordant r1.fq r2.fq
+refused refuse.emc.cap "$carried" --extend-mate-concordant --max-extend-chains 5 r1.fq r2.fq
+echo "PASS: --bam, --meth, --legacy-reader, --fastq-list, and --fast or a capped --extend-mate-concordant without a fixed insert size, are refused on two processes, by rank 0's message, before any output is opened"
 
 env "${BASE_ENV[@]}" BWAMEM3_TESTING_DIST=0/1 "$BWA_MEM3_TESTING" mem -v 4 -t 3 -K 200000 -o legacy1.sam ref.fa \
     --legacy-reader r1.fq r2.fq 2> legacy1.err || fail "legacy1: --legacy-reader on one process" legacy1.err
@@ -647,32 +650,51 @@ RANKS="1 3"
 leg pe.preamble 200000 file 4096 -- pre1.fq pre2.fq
 RANKS=$saved_ranks
 
-# The mate-concordant chain cap without -I (--fast, or --extend-mate-concordant
-# with a cap): allowed on two processes, through the driver, with the warning;
-# identical with -I or --insert-size-file, on one process, without a cap, and
-# under -p, which estimates afresh for each batch.
-warned() { # <tag> <mem args...>
-    local tag=$1 rc=0
-    shift
-    env "${BASE_ENV[@]}" BWAMEM3_TESTING_DIST=0/2 "$BWA_MEM3_TESTING" mem -v 4 -t 3 -K 200000 -o "$tag.sam" ref.fa \
-        "$@" r1.fq r2.fq 2> "$tag.err" || rc=$?
-    [[ $rc -eq 0 ]] || fail "$tag: $* without -I on two processes exited $rc" "$tag.err"
-    grep -qF -- "$carry_warning" "$tag.err" || fail "$tag: no warning that the output may differ" "$tag.err"
-    grep -qE '^\[M::mem_dist_local\] rank 0 of 2 .*: aligned [0-9]+ of [0-9]+ batches$' "$tag.err" \
-        || fail "$tag: the run did not go through the driver" "$tag.err"
-}
-warned fast2 --fast
-warned emc.cap2 --extend-mate-concordant --max-extend-chains 5
-echo "PASS: --fast, and --extend-mate-concordant with a chain cap, without -I run split on two processes, with a warning"
 RANKS="2"
-leg fast.I 200000 file 4096 -- --fast -I 300,30 r1.fq r2.fq
 env "${BASE_ENV[@]}" "$BWA_MEM3_TESTING" pestat -n 2000 -o ins.tsv ref.fa r1.fq r2.fq 2> ins.err || fail "pestat" ins.err
 leg insfile 200000 mem 4096 -- --insert-size-file ins.tsv r1.fq r2.fq
-leg fast.insfile 200000 file 4096 -- --fast --insert-size-file ins.tsv r1.fq r2.fq
-leg fast.smart 200000 mem 4096 -- --fast -p mixed.fq
-leg emc 200000 mem 4096 -- --extend-mate-concordant r1.fq r2.fq
+
+# The --fast runs that may be split, on reads whose records depend on the chain
+# cap's mate window (fixed_insert_fixture.sh: a mate's other copies lie between
+# the insert-size bound, about 340, and the 1000 bp fallback): 4 batches.
+mkdir fixed && cd fixed
+# shellcheck source=test/framework/fixed_insert_fixture.sh
+source "$HERE/../framework/fixed_insert_fixture.sh"
+fixed_insert_make_fixture || fail "fixed-insert fixture generation"
+FIXED_PAIRS=10000 FIXED_K=500000 # 2 Mbp
+for f in r1 r2 il; do
+    n=$((FIXED_PAIRS * 4))
+    [[ $f != il ]] || n=$((n * 2))
+    head -n "$n" "$f.fq" > "$f.head.fq"
+    mv "$f.head.fq" "$f.fq"
+done
+"$BWA_MEM3_TESTING" index ref.fa 2> index.err || fail "index of the fixed-insert fixture" index.err
+env "${BASE_ENV[@]}" "$BWA_MEM3_TESTING" pestat -n 2000 -o ins.tsv ref.fa r1.fq r2.fq 2> ins.err || fail "pestat" ins.err
+leg fast.I "$FIXED_K" file 4096 -- --fast -I 300,25 r1.fq r2.fq
+leg fast.insfile "$FIXED_K" file 4096 -- --fast --insert-size-file ins.tsv r1.fq r2.fq
+leg fast.smart "$FIXED_K" mem 4096 -- --fast -p il.fq
+leg fast.se $((FIXED_K / 2)) mem 4096 -- --fast r1.fq
+leg fast.nocap "$FIXED_K" mem 4096 -- --fast --max-extend-chains 0 r1.fq r2.fq
+leg fast.window "$FIXED_K" mem 4096 -- --fast --extend-mate-concordant=1000 r1.fq r2.fq
+leg emc "$FIXED_K" mem 4096 -- --extend-mate-concordant r1.fq r2.fq
 RANKS="1"
-leg fast 200000 mem 4096 -- --fast r1.fq r2.fq
+leg fast "$FIXED_K" mem 4096 -- --fast r1.fq r2.fq
+# The fixture shows a window lost or carried between batches. Rank 1 starts at
+# the 2nd batch, so that batch must differ between the fallback window and each
+# run whose window is the insert-size bound.
+second_batch() { # <records>: those of the 2nd batch's pairs
+    awk -F'\t' -v n=$((FIXED_K / 200)) '!/^@/ { p = substr($1, 2) + 0; if (p >= n && p < 2 * n) print }' "$1"
+}
+second_batch fast.window.ord.nopg > window.b2
+[[ -s window.b2 ]] || fail "no records of the 2nd batch"
+for tag in fast.I fast.insfile fast; do
+    second_batch "$tag.ord.nopg" > "$tag.b2"
+    if cmp -s window.b2 "$tag.b2"; then
+        fail "$tag: the 2nd batch is the same with the 1000 bp fallback window; the fixture cannot show a wrong window"
+    fi
+done
+echo "PASS: the mate window changes the fixture's 2nd batch, the first one of rank 1"
+cd "$OUT_DIR"
 
 completed=1
 echo "PASS: dist_subset_identity"

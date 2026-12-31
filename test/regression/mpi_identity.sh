@@ -98,9 +98,9 @@
 #      of reads stop the run with the single process's message, leaving an
 #      existing -o file as it was; another insert-size file behind the same
 #      name on rank 1 stops it naming insert_size;
-#      --fast without -I runs on 2 ranks with the warning that its output may
-#      differ; --fast -I on 2 ranks and --fast on 1 equal the single-process
-#      runs; a missing read 2 stops at 2 ranks; an empty -o name is refused
+#      --fast on two files without -I or --insert-size-file is refused on 2
+#      ranks; --fast -I and --fast -p on 2 and --fast on 1 equal the
+#      single-process runs; a missing read 2 stops at 2 ranks; an empty -o name is refused
 #      before any alignment; 1 rank launched with MV2_COMM_WORLD_SIZE=2 (a
 #      launcher that says it started more processes than MPI sees) stops with
 #      an ERROR naming the variable and makes no output. On 2 ranks whose rank 1 differs: another
@@ -1465,17 +1465,15 @@ refused refuse.meth "--meth cannot be split over several processes" --meth r1.fq
 refused refuse.legacy "--legacy-reader cannot be split over several processes" --legacy-reader r1.fq r2.fq
 printf 'RGID,Read1File,Read2File\nx,r1.fq,r2.fq\n' > rows.csv
 refused refuse.list "--fastq-list cannot be split over several processes" --fastq-list rows.csv
-echo "PASS: --bam, --meth, --fastq-list and --legacy-reader are refused on 2 ranks, by rank 0's message alone"
+refused refuse.fast "--fast (or --extend-mate-concordant without a value) on two read files cannot be split over several processes unless -I or --insert-size-file is set" --fast r1.fq r2.fq
+echo "PASS: --bam, --meth, --fastq-list, --legacy-reader, and --fast on two files without a fixed insert size, are refused on 2 ranks, by rank 0's message alone"
 
-carry_warning="[W::main_mem] this run's mate-concordant chain cap"
-mpi 2 fast.noI -- -t 2 -K "$KPE" --fast -o fast.noI.sam ref.fa r1.fq r2.fq || fail "fast.noI: exit status $?" fast.noI.err
-grep -aqF "$carry_warning" fast.noI.err || fail "fast.noI: no warning that the output may differ" fast.noI.err
-echo "PASS: --fast without -I runs on 2 ranks, with a warning that its output may differ"
 oracle fastI -K "$KPE" --fast -I 300,30 ref.fa r1.fq r2.fq
 leg fastI fastI "2" any -- -K "$KPE" --fast -I 300,30 -o @OUT@ ref.fa r1.fq r2.fq
 oracle fast -K "$KPE" --fast ref.fa r1.fq r2.fq
 leg fast fast "1" any -- -K "$KPE" --fast -o @OUT@ ref.fa r1.fq r2.fq
-if grep -aqF "$carry_warning" fastI.np2.err fast.np1.err; then fail "--fast -I or one rank warned that the output may differ"; fi
+oracle fastsmart -K "$KPE" --fast -p ref.fa mixed.fq
+leg fastsmart fastsmart "2" any -- -K "$KPE" --fast -o @OUT@ -p ref.fa mixed.fq
 
 # Input a single process refuses: the run stops with the same words, and an
 # existing output is left as it was.

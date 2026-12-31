@@ -932,8 +932,8 @@ TEST_CASE("mem_dist: the modes a split run refuses, and when it carries the inse
     CHECK(std::string(mem_dist_unsupported(opt, 0, 0, 0)) == "--meth cannot be split over several processes");
     opt->meth_mode = 0;
     // A negative window other than auto (-1) is a window the chain cap takes
-    // from the estimate, but -I does not publish it early and the warning
-    // does not cover it, so it is refused rather than run with another window.
+    // from the estimate, but -I does not publish it early and the check for a
+    // carried estimate does not cover it, so it is refused by itself.
     opt->mate_concordant_window = -2;
     const char *why = mem_dist_unsupported(opt, 0, 0, 0);
     REQUIRE(why != NULL);
