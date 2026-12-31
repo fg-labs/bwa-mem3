@@ -1769,7 +1769,8 @@ status, see
 
 Off by default (`0`) → output byte-identical to baseline. When `INT > 0`, only the
 top-`INT` chains by weight (after chain filtering) reach banded Smith-Waterman
-extension; the remaining lower-weight chains are dropped before extension. This is
+extension, plus the best chain of each separate part of a split read; the remaining
+lower-weight chains are dropped before extension. This is
 the only lever that reduces the *number of chains extended* per read, so it is
 orthogonal to the seed- and SW-per-chain levers and adds a real marginal speedup on
 top of them (~15 % marginal alignment CPU on top of `--fast`, ~23 % standalone, at
@@ -2045,6 +2046,11 @@ run without `--adaptive-band`, the adaptive banding introduced in
 mate-concordant chain the cap would otherwise drop — and is included for both non-meth and `--meth`
 `--fast` (see
 [Settings profiles → `--extend-mate-concordant`](../best-practices/settings-profiles.md#mate-concordant-chain-retention---extend-mate-concordant)).
+
+The chain cap and gate always keep the best chain of each separate part of a read, so split
+reads keep most of their confident supplementary alignments: on 1 M HG002 WGS pairs (2×151 bp,
+hg38), `--fast` reports 578 of the default's 625 `MAPQ` 60 supplementary records. It still drops many
+low-`MAPQ` ones; use the default for split-read work that needs those.
 
 `--fast` keeps the default's mate-rescue method, exact rescue pruning, which gives the same rescue
 results as the full-window SW (it still caps the rescue rounds with `-m 10`). Earlier releases also set `--rescue-kmer=6` here. That was a

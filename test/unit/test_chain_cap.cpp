@@ -143,6 +143,29 @@ TEST_CASE("cap: tie_floor keeps exactly the top-N; lower-ranked chains still fac
     CHECK(kept3.capped_w == 0);
 }
 
+TEST_CASE("cap: in a split read each part's best chain survives, and gates only its own part"
+          * doctest::test_suite("unit/chain_cap")) {
+    // {query begin, length}. mem_chain_flt marks each read part's best chain kept == 3.
+    mem_seed_t s[5];
+    memset(s, 0, sizeof(s));
+    const int q[5][2] = {{0, 100}, {0, 60}, {100, 50}, {100, 49}, {110, 30}};
+    const int kept[5] = {3, 1, 3, 1, 2};
+    std::vector<mem_chain_t> c;
+    for (int i = 0; i < 5; i++) {
+        s[i].qbeg = q[i][0]; s[i].len = q[i][1];
+        c.push_back(chain(q[i][1], i));
+        c[i].n = 1; c[i].seeds = &s[i]; c[i].kept = kept[i];
+    }
+    // Gates at 0.95: 95 for the first part (60 drops), 47 for the second (49 stays as a
+    // tie, 30 drops).
+    auto gate = run_cap(c, /*max_n=*/0, 0.95f, /*tie_floor=*/1);
+    CHECK(gate.ids == std::vector<int64_t>{0, 2, 3});
+    CHECK(gate.capped_w == 60);
+    // The count cap does not drop a part's best chain either.
+    auto cap = run_cap(c, /*max_n=*/1, 0.0f, 0);
+    CHECK(cap.ids == std::vector<int64_t>{0, 2});
+}
+
 TEST_CASE("cap: the best chain always survives (n=1, and tie_frac=1 keeps only exact-weight ties)"
           * doctest::test_suite("unit/chain_cap")) {
     auto one = run_cap({chain(42)}, /*max_n=*/0, /*tie_frac=*/1.0f, /*tie_floor=*/0);

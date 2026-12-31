@@ -2934,6 +2934,34 @@ static inline int chain_rank(const int *w, int n, int i, bool sorted)
     return rank;
 }
 
+#define MAX_EXTEND_CHAINS_CAP 4096
+
+/* The weight each chain has to compete with at the --extend-tie-frac gate: that of the
+ * best chain for the same part of the read, not of the whole read. mem_chain_flt marks
+ * a chain with no significant query overlap to a heavier one kept == 3; in a split read
+ * the shorter piece is one of these, and is no tie candidate of the longer piece. Any
+ * other chain competes with the kept == 3 chain it overlaps most (w_best if none). */
+static void chain_gate_refs(const mem_chain_t *a, int n, const int *w, int w_best, int *ref)
+{
+    int top[MAX_EXTEND_CHAINS_CAP], n_top = 0;
+    for (int i = 0; i < n; i++) {
+        ref[i] = w_best;
+        if (a[i].kept == 3) top[n_top++] = i;
+    }
+    if (n_top < 2) return;                 /* one read part: the read's best chain */
+    for (int i = 0; i < n; i++) {
+        if (a[i].kept == 3) continue;      /* always extended, never gated */
+        const int b = chn_beg(a[i]), e = chn_end(a[i]);
+        int best_ov = 0;
+        for (int t = 0; t < n_top; t++) {
+            const mem_chain_t *c = &a[top[t]];
+            const int cb = chn_beg(*c), ce = chn_end(*c);
+            const int ov = (e < ce ? e : ce) - (b > cb ? b : cb);
+            if (ov > best_ov) { best_ov = ov; ref[i] = w[top[t]]; }
+        }
+    }
+}
+
 /* --max-extend-chains: cap the number of chains that reach banded-SW extension
  * to the top `max_n` by chain weight (applied after mem_chain_flt). The dropped
  * chains are the lowest-weight secondaries; on holodeck truth (sim-wgs-place)
@@ -2942,7 +2970,6 @@ static inline int chain_rank(const int *w, int n, int i, bool sorted)
  * not confident calls. Opt-in speed lever (bundled into --fast); NOT
  * byte-identical (drops candidate secondaries, so XS/secondary/MAPQ can move on
  * multi-mapping reads). Always keeps >= 1 chain. Returns the new chain count. */
-#define MAX_EXTEND_CHAINS_CAP 4096
 int mem_chain_cap_extend(mem_chain_t *a, int n, int max_n, float tie_frac, int tie_floor,
                          int *capped_w_out)
 {
@@ -2960,19 +2987,22 @@ int mem_chain_cap_extend(mem_chain_t *a, int n, int max_n, float tie_frac, int t
     int w_best;
     const bool sorted = chain_weights(a, n, w, &w_best);
     /* competitiveness gate (--extend-tie-frac): a chain ranked at/after tie_floor is
-     * extended only if its weight is within tie_frac of the best chain's -- i.e. it is
+     * extended only if its weight is within tie_frac of the best chain's for its part of
+     * the read (chain_gate_refs; the kept == 3 chains themselves always stay) -- i.e. it is
      * a genuine near-tie that could change placement/MAPQ. tie_frac<=0 disables the gate,
      * reducing this to the pure top-max_n cap (baseline). tie_frac is validated to [0,1]
      * upstream (out-of-range is rejected), so (int)(tie_frac*w_best) <= w_best and the best chain (rank 0) always
      * clears the gate -- the "keep >= 1 chain" invariant holds. */
-    int gate = tie_frac > 0.0f ? (int)(tie_frac * w_best) : 0;
+    int ref[MAX_EXTEND_CHAINS_CAP];
+    chain_gate_refs(a, n, w, w_best, ref);
     /* keep chain i iff fewer than max_n other chains outrank it by
      * (weight desc, then original index asc) -- a stable top-max_n selection --
      * AND (it is within the always-extend floor OR it clears the competitiveness gate). */
     int k = 0;
     for (int i = 0; i < n; i++) {
         const int rank = chain_rank(w, n, i, sorted);
-        if ((!cap_on || rank < max_n) && (rank < tie_floor || w[i] >= gate)) a[k++] = a[i];
+        const int gate = tie_frac > 0.0f ? (int)(tie_frac * ref[i]) : 0;
+        if (a[i].kept == 3 || ((!cap_on || rank < max_n) && (rank < tie_floor || w[i] >= gate))) a[k++] = a[i];
         else {
             if (capped_w_out && w[i] > *capped_w_out) *capped_w_out = w[i];
             if (a[i].m > SEEDS_PER_CHAIN) free(a[i].seeds);
@@ -3020,11 +3050,13 @@ static int mem_chain_cap_extend_mate(mem_chain_t *a, int n, int max_n,
      * mate-concordant override below still runs after the gate, so a gate-failed
      * (low-weight) chain that anchors the true concordant pair is still retained --
      * exactly the #202 fix -- and the gate cannot drop a mate-concordant true pair. */
-    int gate = tie_frac > 0.0f ? (int)(tie_frac * w_best) : 0;
+    int ref[MAX_EXTEND_CHAINS_CAP];
+    chain_gate_refs(a, n, w, w_best, ref);
     int k = 0;
     for (int i = 0; i < n; i++) {
         const int rank = chain_rank(w, n, i, sorted);
-        int keep = (!cap_on || rank < max_n) && (rank < tie_floor || w[i] >= gate);
+        const int gate = tie_frac > 0.0f ? (int)(tie_frac * ref[i]) : 0;
+        int keep = a[i].kept == 3 || ((!cap_on || rank < max_n) && (rank < tie_floor || w[i] >= gate));
         if (!keep && mn > 0) {
             int is_rev; int64_t fp = bns_depos(bns, a[i].pos, &is_rev);
             for (int j = 0; j < mn; j++)
