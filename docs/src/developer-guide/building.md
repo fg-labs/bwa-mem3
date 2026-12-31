@@ -222,6 +222,13 @@ between releases. `make -n` never rewrites a stamp, so a dry run neither rebuild
 pending rebuild, and goal lists of clean or `print-*` targets only leave htslib alone. The same
 script checks those stamps.
 
+Packagers can name an installed library's file in `HTS_LIB` or `MIMALLOC_LIB` on the make command
+line. Building `bwa-mem3` then does not build that bundled library, and make never rebuilds or
+removes the installed one (`test/regression/make_external_libs.sh`). These variables do not tell
+the linker where to look: also set `LDFLAGS=-L<dir>` in the environment for htslib (the link uses
+`-lhts`), `MIMALLOC_LDFLAGS` for mimalloc on macOS, and an rpath if the loader needs one. Start from
+a clean tree. The test binaries and `lto-build` still build bundled libraries.
+
 The Makefile also states its default goal (`.DEFAULT_GOAL`) rather than letting make fall back
 to the first target of the first rule. `myall` has a rule only for a bare `make`; once `arch=`
 is set — which CI's build step and `single:`'s own recursion both do — the goal is `all`, and
