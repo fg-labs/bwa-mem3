@@ -610,10 +610,14 @@ static inline int rb_first_max_u16(const uint16_t *c, int lo, int hi)
     return x;
 }
 
-/* Not ungapped_scan / ungapped_walk_mis (ungapped_ext.h): those extend from an h0 seed and stop at
+struct rb_walk { int score, qb, qe; };   // the segment's score, first and last query column
+
+/* The best ungapped segment on diagonal d: of equal ones the first to end, then the last to start (a
+ * running score back at 0 restarts), which are the end and the start passes 0 and 1 report.
+ * Not ungapped_scan / ungapped_walk_mis (ungapped_ext.h): those extend from an h0 seed and stop at
  * 0 rather than restart, treat an N against an N as a match (this floor must count it a mismatch),
  * and cap the window at FP_N_MAX columns, where a rescue diagonal can be longer. */
-int rb_ungapped_diag_score(const uint8_t *t, int len1, const uint8_t *q, int len2, int d, int a, int b)
+static inline rb_walk rb_ungapped_diag_walk(const uint8_t *t, int len1, const uint8_t *q, int len2, int d, int a, int b)
 {
     const int j0 = std::max(0, -d);
     const int j1 = std::max(j0, std::min(len1 - d, len2));
@@ -621,12 +625,16 @@ int rb_ungapped_diag_score(const uint8_t *t, int len1, const uint8_t *q, int len
     const int n = j1 - j0, pen = std::max(b, 1);
     /* The running score only climbs along a run of matches, so the best ends a run: take each run
      * whole at its mismatch (and at the end), then charge the mismatch (floored at 0). */
-    int cur = 0, best = 0, from = 0;
-    auto mismatch = [&](int at) {
+    int cur = 0, best = 0, from = 0, start = 0, qb = 0, qe = -1;
+    auto run_end = [&](int at) {
         cur += a * (at - from);
-        best = std::max(best, cur);
-        cur = std::max(cur - pen, 0);
+        if (cur > best) { best = cur; qb = start; qe = at - 1; }
+    };
+    auto mismatch = [&](int at) {
+        run_end(at);
+        cur -= pen;
         from = at + 1;
+        if (cur <= 0) { cur = 0; start = from; }
     };
     int k = 0;
     for (; k + 8 <= n; k += 8) {
@@ -644,7 +652,13 @@ int rb_ungapped_diag_score(const uint8_t *t, int len1, const uint8_t *q, int len
     }
     for (; k < n; k++)
         if (qs[k] != ts[k] || qs[k] > 3) mismatch(k);
-    return std::max(best, cur + a * (n - from));
+    run_end(n);
+    return rb_walk{best, j0 + qb, j0 + qe};
+}
+
+int rb_ungapped_diag_score(const uint8_t *t, int len1, const uint8_t *q, int len2, int d, int a, int b)
+{
+    return rb_ungapped_diag_walk(t, len1, q, len2, d, a, b).score;
 }
 
 /* The query columns a parent's bands take: a lazy one has no use for the pad columns. Kept to arm64:
@@ -683,6 +697,7 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
     if (ok && c19_.empty()) ok = false;
     int T1 = minsc;
     bool lazy = false;
+    rb_walk walk{0, 0, -1};   // a lazy parent's floor segment
     if (ok) {
         int ub1 = 0, ub2 = 0, k1 = 0;
         for (int k = 0; k < (int)c19_.size(); k++) {
@@ -711,7 +726,8 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
                 const int lo = std::max(0, K.dlo + v.off), hi = std::min(v.nd - 1, K.dhi + v.off);
                 if (lo <= hi) d = rb_first_max_u16(v.cnt, lo, hi) - v.off;
             }
-            const int floor = rb_ungapped_diag_score(t, len1, q, len2, d, sc_.a, sc_.b);
+            walk = rb_ungapped_diag_walk(t, len1, q, len2, d, sc_.a, sc_.b);
+            const int floor = walk.score;
             if (floor > minsc) { T1 = floor; lazy = true; stats_.lazy++; }
         }
         /* Tight top band. When the whole hull lies inside the zone [te - Z, te + Z], the true
@@ -773,6 +789,10 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
         }
         if (ok && cost * 100 >= (long)H * quanta * rb_cost_pct()) { ok = false; stats_.planned_no++; }
     }
+    /* One diagonal alone holds a bound reaching the floor: every alignment scoring that much lies on
+     * it, so without a gap, and the floor's segment is the result. It needs no band, and no pass 1. */
+    const bool walked = ok && lazy && cT->size() == 1 && (*cT)[0].dlo == (*cT)[0].dhi && T1 + sc_.shift() < 255;
+    if (walked) bands_.resize(b0);
     const size_t c0 = bands_.size();
     if (ok && T1 > minsc && !lazy) {   // round 2's bands (a lazy parent has no round 2)
         for (const rb_comp &K : c19_) {
@@ -796,6 +816,7 @@ bool RescueBandBatch::plan(const rescue_prune_view &v, const rescue_prune_params
         r.b0 = (int32_t)b0; r.nb = (int32_t)(c0 - b0);
         r.c0 = (int32_t)c0; r.nc = (int32_t)(bands_.size() - c0);
         r.T1 = T1; r.minsc = minsc; r.lazy = lazy;
+        r.walked = walked; r.qb = walk.qb; r.qe = walk.qe; r.d = walked ? (*cT)[0].dlo - hb : 0;
         pending_ = (int)recs_.size();
         recs_.push_back(r);
     }
@@ -814,7 +835,7 @@ void RescueBandBatch::push_single(int H, int len2, int minsc)
     parent_rec r;
     r.b0 = (int32_t)bands_.size(); r.nb = 1;
     r.c0 = r.b0 + 1; r.nc = 0;
-    r.T1 = minsc; r.minsc = minsc; r.lazy = 0;
+    r.T1 = minsc; r.minsc = minsc; r.lazy = 0; r.walked = 0;
     bands_.push_back(b);
     pending_ = (int)recs_.size();
     recs_.push_back(r);
@@ -1955,7 +1976,7 @@ void RescueBandBatch::run_pass0(const SeqPair *pairs, int nb, const uint8_t *seq
         const parent_rec &rec = recs_[ri];
         pstate &p = ps_[i];
         p.regid = sp.regid; p.L = sp.len1; p.rec = ri;
-        add_jobs(i, sp, &bands_[rec.b0], rec.nb, 1);
+        add_jobs(i, sp, bands_.data() + rec.b0, rec.nb, 1);
         if (st) {
             stats_.parents++; stats_.bands1 += rec.nb; stats_.single += rec.nb == 1;
             stats_.hull_cells += (uint64_t)sp.len1 * kswv_query_quantum8(sp.len2);
@@ -1976,6 +1997,13 @@ void RescueBandBatch::run_pass0(const SeqPair *pairs, int nb, const uint8_t *seq
         /* Exact iff T1 == minsc, or S >= T1 (S / te / qe exact) and either score2 >= T1 (the
          * corrected rule) or the hull lies inside [te - Z, te + Z] (then score2 is -1, and the merged
          * value is -1 too: its anchors are rows with a true R >= minsc, all inside the hull). */
+        if (rec.walked) {
+            p.S = rec.T1; p.te = rec.qe + rec.d; p.qe = rec.qe;
+            write(p);
+            aln[p.regid].tb = rec.qb + rec.d;
+            aln[p.regid].qb = rec.qb;
+            continue;
+        }
         if (p.lazy) {
             /* The floor is a lower bound on S, so round 1's bands held every alignment scoring S. */
             xassert(p.S >= rec.T1, "lazy rescue band: score below its ungapped floor");
@@ -2035,6 +2063,7 @@ bool RescueBandBatch::take_pass1(const SeqPair &sp, const kswr_t &r, bool banded
 {
 #if RB_HAVE_SIMD
     if (rb_p1_mode() < (banded_parent ? 1 : 2) || !sc_ok_) return false;
+    if (banded_parent && recs_[regid2parent_[sp.regid]].walked) return true;   // run_pass0 wrote tb / qb
     const int S = r.score, te = r.te, qe = r.qe;
     /* 8-bit and unsaturated (kswv's 255 sentinel is S + shift >= 255), and a real end. On x86
      * S + a + shift <= 255 too: the bound of the former biased cell, kept so x86 bands exactly the

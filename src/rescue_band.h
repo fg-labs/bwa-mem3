@@ -298,7 +298,9 @@ public:
     int partition(SeqPair *pairs, int n);
     /* Pass 0 for the banded parents pairs[0, nb): fills aln[regid].{score, te, qe, score2, te2}
      * exactly as kswv phase 0 on the hull would. Parents that need a round 2 which is not banded
-     * run through kswv (phase 0) on the hull. */
+     * run through kswv (phase 0) on the hull. A lazy parent whose floor diagonal is the only one
+     * with a bound reaching the floor runs no DP: its floor segment is the only alignment scoring
+     * that much, so it also fills {tb, qb}, and take_pass1 takes the job without queueing it. */
     void run_pass0(const SeqPair *pairs, int nb, const uint8_t *seqBufRef,
                    const uint8_t *seqBufQer, kswr_t *aln, Ikswv *kswv);
     /* Pass 1 of an 8-bit rescue job. sp is the pair as prepared for kswv phase 1 (reversed
@@ -325,7 +327,9 @@ public:
 
 private:
     rescue_band_stats stats_;
-    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy; };   // the batch's scoring is sc_
+    /* The batch's scoring is sc_. walked: a lazy parent whose floor segment (query columns [qb, qe] on
+     * hull diagonal d) is the result, with no band. */
+    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy, walked, qb, qe, d; };
     struct job {
         const uint8_t *ref, *qry;
         int32_t len2, quanta, r0, nrows, dlo, w, parent, key, target;
