@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Every standalone and doctest binary must relink when a linked archive changes.
+# Every standalone and doctest binary must relink when a linked archive changes, and
+# the test flag stamp must follow the parent's compile flags (its .build-flags).
 # Requires a matching-flags vendored build: make -C test all. MAKE selects make.
 # Dry runs use -W; only the executed link touches timestamps, restored on exit.
 # System mode is dependency-tested without requiring an installed system zlib-ng.
@@ -172,6 +173,28 @@ echo 'FAIL: synthetic linker invoked without an output' >&2
 exit 1
 EOF
 chmod +x "$fixture/link"
+
+# Test objects follow the parent's compile flags (its .build-flags): SIMD_WIDTH8/16
+# size test buffers, so objects kept from another arch overrun them. The stamp keys
+# on the text, so flags switched and restored (only the mtime moves) do not count.
+stamp_after() { # <parent flag text>: the test flag stamp after the parent recorded it
+    printf '%s\n' "$1" > "$fixture/.build-flags"
+    "$MAKE" -s -C "$fixture/test" print-TEST_FLAGS_STAMP > /dev/null
+    cat "$fixture/test/.test-build-flags"
+}
+sig_a=$(stamp_after arch-a)
+sig_b=$(stamp_after arch-b)
+sig_a_again=$(stamp_after arch-a)
+rm "$fixture/.build-flags"
+if [[ $sig_a == "$sig_b" ]]; then
+    echo "FAIL: the test flag stamp ignores a change of the parent's compile flags"
+    exit 1
+fi
+if [[ $sig_a != "$sig_a_again" ]]; then
+    echo "FAIL: the test flag stamp changes although the parent's compile flags were restored"
+    exit 1
+fi
+echo "ok: the test flag stamp follows the text of the parent's compile flags"
 hold_inputs=()
 for object in test/*.o test/framework/*.o test/unit/*.o test/integration/*.o test/framework/*.a; do
     [[ -e $object ]] && hold_inputs+=(-o "${object#test/}")
@@ -252,4 +275,4 @@ if ((rc != 0)); then
     exit "$rc"
 fi
 echo 'ok: standalone make executed archive-only relink; packed_text_test ran successfully'
-echo "PASS: make_test_relink (${#bins[@]} legacy/doctest binaries; external and in-parent archive updates; unchanged/system controls)"
+echo "PASS: make_test_relink (${#bins[@]} legacy/doctest binaries; external and in-parent archive updates; unchanged/system controls; test flag stamp)"
