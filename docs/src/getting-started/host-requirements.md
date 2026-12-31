@@ -59,6 +59,7 @@ For AWS Batch and other heterogeneous compute environments where the same job ma
 
 **See also:**
 [Installation](installation.md) ·
+[Running in low memory](../low-memory.md) ·
 [Coming from bwa or bwa-mem2](migrating.md) ·
 [Quick start: align paired-end FASTQs](quick-align.md) ·
 [Performance → SIMD dispatch matrix](../performance/simd-dispatch.md) ·

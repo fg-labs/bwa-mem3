@@ -45,11 +45,18 @@ bwa-mem3 re-sa -u 2 -t 16 ref.fa    # rewrite ref.fa.bwt.2bit.64 as a stride-4 t
 bwa-mem3 mem -t 16 ref.fa R1.fq R2.fq > out.sam   # picks up the denser rate automatically
 ```
 
-Shrink an over-dense index back down:
+Make an index coarser than the default, for less memory at more CPU per resolve
+(see [Running in low memory](../low-memory.md)):
 
 ```bash
 bwa-mem3 re-sa -u 4 ref.fa          # rewrite as a stride-16 table
+bwa-mem3 re-sa -u 4 ref.fa.meth     # a --meth seed index is resampled on its own
 ```
+
+bwa-mem2 reads suffix-array samples only at the default rate, so it misreads an index
+resampled to any other rate, which can give wrong alignments: copy an index that
+bwa-mem2 also uses before resampling it (see
+[Indexing the reference](../user-guide/indexing.md#basic-indexing)).
 
 Keep the original and produce a differently-rated copy — copy the whole index
 first, then resample the copy (see the gotcha below on sibling files):
@@ -115,7 +122,8 @@ on disk, +6.7 GB resident) where the disk and RAM budget allows. The cost is pai
 `.bwt.2bit.64`) and in resident memory each time `mem` loads the index; the
 speed-up scales with how resolve-heavy the workload is and how large the
 reference is. Coarsening trades in the other direction — a smaller index and
-lower memory for slightly more CPU per resolve.
+lower memory for slightly more CPU per resolve. The measured cases at `-u 4` are in
+[Running in low memory](../low-memory.md#what-each-step-saves-and-costs).
 
 ## Notes / Gotchas
 
@@ -173,4 +181,5 @@ lower memory for slightly more CPU per resolve.
 [CLI Reference — shm](shm.md) ·
 [Getting Started — Quick start: shared-memory index](../getting-started/quick-shm.md) ·
 [User Guide — Indexing the reference](../user-guide/indexing.md) ·
-[User Guide — Memory budgeting and data-type tuning](../user-guide/memory-and-data-types.md)
+[User Guide — Memory model and data-type tuning](../user-guide/memory-and-data-types.md) ·
+[Running in low memory](../low-memory.md)

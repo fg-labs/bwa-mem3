@@ -120,6 +120,7 @@ parallelism to match available cores.
 
 **See also:**
 [Quick start: shared-memory index](../getting-started/quick-shm.md) ·
+[Running in low memory](../low-memory.md) ·
 [CLI Reference: shm](../cli/shm.md) ·
 [Output format](output-format.md) ·
 [Threading and resource use](../user-guide/threading.md) ·

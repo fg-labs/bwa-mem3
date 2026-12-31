@@ -76,8 +76,9 @@
         '</div>';
 
     // Compute the path prefix to reach the docs root from the current page.
-    // All non-index content lives exactly one directory below the docs root,
-    // so non-root pages need "../" and the index needs "".
+    // Section pages live exactly one directory below the docs root and need
+    // "../". The index and the other root-level pages (low-memory.html) need
+    // "./": an empty href would link such a page to itself, not to the home page.
     var BWA_MEM3_SECTIONS = [
         'getting-started', 'user-guide', 'performance', 'best-practices',
         'cli', 'methylation', 'whats-different', 'developer-guide',
@@ -91,7 +92,7 @@
                 return '../';
             }
         }
-        return '';
+        return './';
     }());
 
     // ── Sidebar brand injection ───────────────────────────────────────────────

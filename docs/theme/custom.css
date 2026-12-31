@@ -198,10 +198,11 @@ h1, h2, h3, h4, h5, h6 {
     cursor: pointer;
 }
 
-/* "Home" is the only top-level *link* (every section is a draft-chapter span),
-   so by default it picks up the light-grey link color and looks out of place
-   next to the blue section headers. Color it blue to match when it is not the
-   current page; the active rule below keeps it white + green bar when it is. */
+/* "Home" and "Running in low memory" are the top-level *links* (every section
+   is a draft-chapter span), so by default they pick up the light-grey link color
+   and look out of place next to the blue section headers. Color them blue to
+   match when not the current page; the active rule below keeps the current one
+   white + green bar. */
 .sidebar .chapter > li.chapter-item > .chapter-link-wrapper > a:not(.active) {
     color: var(--fg-blue) !important;
 }

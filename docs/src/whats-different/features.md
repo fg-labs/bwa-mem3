@@ -885,7 +885,8 @@ It is bound to its index (checkpoint fingerprint and a hash of the whole
 `<idxbase>.pac`); `mem --low-memory` exits with an error naming the command that
 builds it when the file is missing, truncated or stale. An index where a base occurs
 2^32 times or more is refused, which includes the `--meth` seed index of a
-human-scale genome, so `mem --meth --low-memory` is not available there.
+human-scale genome, so `mem --meth --low-memory` is not available there; the refusal
+says what to use instead (see [Running in low memory](../low-memory.md#methylation-runs-on-a-human-scale-genome)).
 
 `BWA3_LOW_MEMORY` follows `BWA3_COMPACT_OCC`'s parsing (first character `1` on,
 `0` leaves the mode off without overriding `--compact-occ` or `BWA3_COMPACT_OCC=1`,

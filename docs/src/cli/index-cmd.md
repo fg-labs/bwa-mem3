@@ -206,7 +206,8 @@ FM-index the build makes that can hold one: `<idxbase>.tsa16` unless `--meth-onl
 and `<idxbase>.meth.tsa16`. An index where a base occurs 2^32 times or more (any
 human-scale `--meth` seed index), or with more than 2^36 rows, cannot have one: the
 build skips it with a `[W::]` line and still succeeds (`mem --low-memory` is then
-refused for that index). If the sidecar step fails for another reason, the index
+refused for that index); the line says
+[what to use instead](mem.md#--low-memory--the-smallest-memory-index-opt-in). If the sidecar step fails for another reason, the index
 itself is intact; the error names the `bwa-mem3 tsa16` command that builds the file
 alone. Since `tsa16` refuses an index staged in shared memory, and staged indexes are
 known by file name, `--low-memory` is refused before anything is written when an
