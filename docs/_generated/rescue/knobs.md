@@ -33,7 +33,7 @@
 | `BWA3_RESCUE_BAND_SINGLE` | `1` | `src/rescue_band.cpp` | aarch64: run a declined hull or an N-free FULL window as one band on the band kernel (0: kswv) |
 | `BWA3_RESCUE_LAZY` | `1` | `src/bwamem_pair.cpp` | lazy score2: band at the ungapped floor, score2 where emit reads it (0: off) |
 | `BWA3_RESCUE_LAZY_INLINE` | `1` | `src/bwamem_pair.cpp` | lazy score2: compute a pending score2 where emit first reads it (0: snapshot the pair and redo it at the end of the chunk) |
-| `BWA3_RESCUE_LAZY_SCALAR` | `8` | `src/bwamem_pair.cpp` | lazy score2, redo path: a flush of fewer pending jobs than this scores each with the scalar kernel instead of one kswv lane group (0: always kswv) |
+| `BWA3_RESCUE_LAZY_SCALAR` | `8` | `src/bwamem_pair.cpp` | lazy score2, redo path: a flush of fewer pending jobs than this scores each on its own instead of as one kswv lane group (0: always kswv) |
 | `BWA3_RESCUE_BAND_P1` | `2` | `src/rescue_band.cpp` | pass-1 banding: 0 none, 1 banded parents only, 2 every eligible 8-bit job |
 | `BWA3_RESCUE_BAND_P1_COST` | `130` | `src/rescue_band.cpp` | band a pass-1 job iff its per-row cells cost less than this % of kswv's |
 | `BWA3_RESCUE_BAND_KERNEL` | `2` | `src/rescue_band.cpp` | banded-DP kernel while BWA3_RESCUE_FSCAN is on: 0 original cell, 1 fused cell, 2 fused cell on two rows per step |

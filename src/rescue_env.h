@@ -133,7 +133,7 @@
  * BWA3_RESCUE_LAZY_INLINE     1     lazy score2: compute a pending score2 where emit first reads it (0:
  *                                   snapshot the pair and redo it at the end of the chunk)
  * BWA3_RESCUE_LAZY_SCALAR     8     lazy score2, redo path: a flush of fewer pending jobs than this
- *                                   scores each with the scalar kernel instead of one kswv lane group
+ *                                   scores each on its own instead of as one kswv lane group
  *                                   (0: always kswv)
  * BWA3_RESCUE_BAND_P1         2     pass-1 banding: 0 none, 1 banded parents only, 2 every
  *                                   eligible 8-bit job
