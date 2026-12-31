@@ -542,16 +542,18 @@ static int tsa16_staged(const char *func, const char *prefix)
 /* index --low-memory's sidecar step for the FM-index at prefix, after a successful build.
  * An index the format cannot hold (tsa_index_ok 1: a base occurring 2^32 times or more,
  * or more than 2^36 rows) is skipped with a warning, rc 0: the build succeeded, and no
- * sidecar can exist for it. Any other failure leaves the index intact, so the error says
+ * sidecar can exist for it; the warning adds what saves memory instead
+ * (FMI_search::wide_low_memory_advice). Any other failure leaves the index intact, so the error says
  * how to build the sidecar alone instead of rebuilding. */
 static int index_tsa16(const char *prefix, int n_threads)
 {
 	const char *why = NULL;
-	const int ok = FMI_search::tsa_index_ok(prefix, &why);
+	std::string advice;
+	const int ok = FMI_search::tsa_index_ok(prefix, &why, &advice);
 	if (ok == 1) {
 		fprintf(stderr, "[W::bwa_index] --low-memory: not writing %s" TSA_FILENAME_SUFFIX ", because %s; "
 		        "`mem --low-memory` is refused for this index (`mem` and `mem --compact-occ` are not "
-		        "affected)\n", prefix, why);
+		        "affected); %s\n", prefix, why, advice.c_str());
 		return 0;
 	}
 	if (ok != 0) {   /* the index just written cannot be read back: not a sidecar problem */
@@ -1310,10 +1312,12 @@ static int tsa16_make(const char *prefix, int n_threads, bool verify, bool write
 	/* Before the multi-GB load: an index the paired counts cannot hold is refused here,
 	 * with the reason (load_index would exit with a mem-oriented message). */
 	const char *why = NULL;
-	const int ok = FMI_search::tsa_index_ok(prefix, &why);
+	std::string advice;
+	const int ok = FMI_search::tsa_index_ok(prefix, &why, &advice);
 	if (ok != 0) {
-		fprintf(stderr, "[E::%s] %s %s: %s\n", __func__, prefix,
-		        ok > 0 ? "cannot have a text-sampled suffix array" : "is not a usable index", why);
+		fprintf(stderr, "[E::%s] %s %s: %s%s%s\n", __func__, prefix,
+		        ok > 0 ? "cannot have a text-sampled suffix array" : "is not a usable index", why,
+		        advice.empty() ? "" : "; ", advice.c_str());
 		fmi_suggest_convert_index(prefix);
 		return 1;
 	}

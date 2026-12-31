@@ -530,18 +530,16 @@ bool fmi_bwt_matches_ann(const char *func, const char *prefix, int64_t ref_seq_l
  * a chosen constant, so it must not be "shored up" with a magic-number or
  * version field: doing so would change the on-disk format and break this
  * branch's byte-identity guarantee against stock indexes for no benefit. */
-int64_t detect_sa_compx(int fd, int64_t file_size, int64_t ref_seq_len, int64_t default_compx)
+int64_t try_detect_sa_compx(int fd, int64_t file_size, int64_t ref_seq_len, int64_t default_compx)
 {
     int64_t candidate = -1;
     if (file_size >= (int64_t)(2 * sizeof(int64_t))) {
-        /* Robustly read the trailing 8-byte candidate tag. A read error or a
-         * short/EOF read here must NOT silently fall back to default_compx: a
-         * genuinely non-default index would then be mis-sized (wrong SA-sample
-         * offsets, no diagnostic) -- the same failure the fstat() guards at
-         * both call sites already prevent. Retry EINTR and treat any other
-         * failure as a fatal load error, mirroring pread_chunk_worker() above.
-         * Only a fully-read candidate that fails the layout test below
-         * legitimately falls back to default_compx. */
+        /* Read the trailing 8-byte candidate tag in full, retrying EINTR. A read
+         * error or a short/EOF read is reported to the caller, never read as
+         * default_compx: a genuinely non-default index would then be mis-sized
+         * (wrong SA-sample offsets, no diagnostic). Only a fully-read candidate
+         * that fails the layout test below legitimately falls back to
+         * default_compx. */
         char   *dst  = (char *)&candidate;
         off_t   off  = (off_t)(file_size - (int64_t)sizeof(int64_t));
         size_t  done = 0;
@@ -550,15 +548,9 @@ int64_t detect_sa_compx(int fd, int64_t file_size, int64_t ref_seq_len, int64_t 
                               off + (off_t)done);
             if (r < 0) {
                 if (errno == EINTR) continue;
-                fprintf(stderr, "ERROR: pread failed reading SA-rate tag "
-                                "during index load: %s\n", strerror(errno));
-                exit(EXIT_FAILURE);
+                return -1;
             }
-            if (r == 0) {
-                fprintf(stderr, "ERROR: unexpected EOF reading SA-rate tag "
-                                "during index load\n");
-                exit(EXIT_FAILURE);
-            }
+            if (r == 0) return -2;
             done += (size_t)r;
         }
     }
@@ -572,6 +564,24 @@ int64_t detect_sa_compx(int fd, int64_t file_size, int64_t ref_seq_len, int64_t 
         return candidate;
     }
     return default_compx;
+}
+
+int64_t detect_sa_compx(int fd, int64_t file_size, int64_t ref_seq_len, int64_t default_compx)
+{
+    /* A failed read of the tag is a fatal load error, as in pread_chunk_worker()
+     * above and the fstat() guards at both call sites: see try_detect_sa_compx. */
+    const int64_t compx = try_detect_sa_compx(fd, file_size, ref_seq_len, default_compx);
+    if (compx == -1) {
+        fprintf(stderr, "ERROR: pread failed reading SA-rate tag "
+                        "during index load: %s\n", strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+    if (compx == -2) {
+        fprintf(stderr, "ERROR: unexpected EOF reading SA-rate tag "
+                        "during index load\n");
+        exit(EXIT_FAILURE);
+    }
+    return compx;
 }
 
 /* Build "<prefix><suffix>" into `out` (sized `outsz`); aborts on overflow.
@@ -2156,7 +2166,8 @@ void FMI_search::load_index(bool load_pac, int n_threads, bool build_seed_jump,
     if (cp_pair && cp_wide) {
         /* tsa16 and index --low-memory refuse such an index before loading (tsa_index_ok) */
         fprintf(stderr, "[E::load_index] --low-memory needs an index where no base occurs 2^32 times "
-                "or more (%s); run without --low-memory (and without BWA3_LOW_MEMORY=1)\n", cp_file_name);
+                "or more (%s); run without --low-memory (and without BWA3_LOW_MEMORY=1); %s\n", cp_file_name,
+                wide_low_memory_advice(file_name, sa_compx).c_str());
         exit(EXIT_FAILURE);
     }
     #if SA_COMPRESSION
@@ -5710,8 +5721,11 @@ int tsa_values_permutation(const uint32_t *val, int64_t n, int nthreads)
     return dup.load() ? 0 : 1;
 }
 
-/* The index's ref_seq_len and raw count[5] from the head of its .bwt.2bit.64. */
-bool tsa_read_cp_header(const char *prefix, int64_t *ref_seq_len, int64_t raw_count[5])
+/* The index's ref_seq_len and raw count[5] from the head of its .bwt.2bit.64. With
+ * sa_compx, also its SA sample-rate shift as a disk load finds it
+ * (try_detect_sa_compx), or -1 when that cannot be read or ref_seq_len is out of
+ * range: the rate only words a message, so it never fails the call. */
+bool tsa_read_cp_header(const char *prefix, int64_t *ref_seq_len, int64_t raw_count[5], int64_t *sa_compx = NULL)
 {
     char path[PATH_MAX];
     if (snprintf(path, sizeof(path), "%s%s", prefix, CP_FILENAME_SUFFIX) >= (int)sizeof(path)) return false;
@@ -5719,6 +5733,12 @@ bool tsa_read_cp_header(const char *prefix, int64_t *ref_seq_len, int64_t raw_co
     if (fd < 0) return false;
     int64_t h[6];
     const bool ok = pread_all(fd, h, sizeof h, 0);
+    if (ok && sa_compx != NULL) {
+        struct stat st;
+        *sa_compx = -1;
+        if (h[0] > 0 && h[0] <= FMI_MAX_REF_SEQ_LEN && fstat(fd, &st) == 0)
+            *sa_compx = std::max<int64_t>(-1, try_detect_sa_compx(fd, (int64_t)st.st_size, h[0], SA_COMPX));
+    }
     close(fd);
     if (!ok) return false;
     *ref_seq_len = h[0];
@@ -5727,16 +5747,30 @@ bool tsa_read_cp_header(const char *prefix, int64_t *ref_seq_len, int64_t raw_co
 }
 }  // namespace
 
+std::string FMI_search::wide_low_memory_advice(const char *prefix, int64_t sa_compx)
+{
+    /* row samples at the text-sampled array's own rate take about as much as it does,
+     * and an index already that sparse gains nothing from the command */
+    const std::string resa = "`bwa-mem3 re-sa -u " + std::to_string(TSA_SHIFT);
+    if (sa_compx >= TSA_SHIFT)
+        return "to save memory instead, use --compact-occ (the index's suffix array is already sampled 1 row in " +
+               std::to_string(1LL << sa_compx) + ", so " + resa + "` would not shrink it)";
+    const std::string if_denser = sa_compx >= 0 ? "" :
+        " (if its suffix array is sampled more densely than 1 row in " + std::to_string(1LL << TSA_SHIFT) + ")";
+    return "to save memory instead, run " + resa + " " + prefix + "` once" + if_denser + " and use --compact-occ";
+}
+
 bool FMI_search::tsa_path(char *out, size_t n, const char *prefix)
 {
     const int w = snprintf(out, n, "%s" TSA_FILENAME_SUFFIX, prefix);
     return w > 0 && (size_t)w < n;
 }
 
-int FMI_search::tsa_index_ok(const char *prefix, const char **why)
+int FMI_search::tsa_index_ok(const char *prefix, const char **why, std::string *advice)
 {
-    int64_t len = 0, raw[5];
-    if (!tsa_read_cp_header(prefix, &len, raw)) {
+    int64_t len = 0, raw[5], sa_compx = -1;
+    if (advice != NULL) advice->clear();
+    if (!tsa_read_cp_header(prefix, &len, raw, &sa_compx)) {
         *why = "its .bwt.2bit.64 cannot be read";
         return -1;
     }
@@ -5751,15 +5785,12 @@ int FMI_search::tsa_index_ok(const char *prefix, const char **why)
         *why = "its .bwt.2bit.64 header is corrupt";
         return -1;
     }
-    if (len > TSA_MAX_ROWS) {
-        *why = "it has more than 2^36 rows";
-        return 1;
-    }
-    if (cp_compact_form(raw).wide) {
-        *why = "a base occurs 2^32 times or more in it (a human-scale --meth seed index is one)";
-        return 1;
-    }
-    return 0;
+    const bool rows = len > TSA_MAX_ROWS;
+    if (!rows && !cp_compact_form(raw).wide) return 0;
+    *why = rows ? "it has more than 2^36 rows"
+                : "a base occurs 2^32 times or more in it (a human-scale --meth seed index is one)";
+    if (advice != NULL) *advice = wide_low_memory_advice(prefix, sa_compx);
+    return 1;
 }
 
 uint64_t FMI_search::tsa_fingerprint(int fd, int64_t file_size, int64_t ref_seq_len)

@@ -26,7 +26,7 @@ This produces four index files alongside `ref.fa`:
 demand. Pass `index --emit-unpacked-ref` if a tool such as bwa-mem2 needs it.)
 
 Indexing hg38 takes a few minutes on a multi-core host (construction is
-multi-threaded and memory-bounded — see [Indexing the reference](../user-guide/indexing.md));
+multi-threaded — see [Indexing the reference](../user-guide/indexing.md));
 the final index is roughly 11 GB on disk. The index is read once per `mem` invocation; for workloads that align many
 samples, load it into shared memory first (see [Quick start: shared-memory index](quick-shm.md)).
 

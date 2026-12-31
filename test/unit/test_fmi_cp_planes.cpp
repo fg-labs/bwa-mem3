@@ -30,6 +30,11 @@
 #include "../cp_file_oracle.h"
 #include "fm_index_writer.h"
 #include "bwa_shm.h"      /* BWA_SHM_CP_LAYOUT_* */
+#include "main.h"         /* bwa_index, main_tsa16 */
+#include "stderr_capture.h"
+#include <getopt.h>        /* optind, optreset */
+#include <fstream>
+#include <sstream>
 #include <fcntl.h>        /* open */
 #include <sys/stat.h>     /* fstat */
 #include <sys/mman.h>     /* mmap: the shm attach */
@@ -945,6 +950,177 @@ TEST_CASE("text-sampled SA: tsa_index_ok reads the index's limits from its heade
     REQUIRE(why != NULL);
     CHECK(std::string(why).find("corrupt") != std::string::npos);
     CHECK(FMI_search::tsa_index_ok(dir.file("none").c_str(), &why) == -1);
+}
+
+namespace {
+
+// Runs `bwa-mem3 <cmd> <args>` in this process (cmd_main is bwa_index or main_tsa16)
+// and returns its status, with what it wrote to stderr in *err. getopt keeps its state
+// across calls, so it is reset first.
+int run_cli(int (*cmd_main)(int, char **), std::vector<std::string> args, std::string *err) {
+    std::vector<char *> argv;
+    for (auto &a : args) argv.push_back(&a[0]);
+    argv.push_back(nullptr);
+#if defined(__GLIBC__)
+    optind = 0;
+#else
+    optreset = 1;
+    optind = 1;
+#endif
+    bwa_tests::StderrCapture cap;
+    const int rc = cmd_main((int)args.size(), argv.data());
+    fflush(stderr);
+    *err = cap.text();
+    return rc;
+}
+
+// Whether `err` tells the user to resample the index at `prefix` to one row in 16.
+bool advises_resample(const std::string &err, const std::string &prefix) {
+    return err.find("`bwa-mem3 re-sa -u 4 " + prefix + "`") != std::string::npos;
+}
+
+// Checks a refusal's advice for the index at `prefix`, whose rate (shift sa_compx) the
+// command could read: --compact-occ, with the resample command only for an index denser
+// than one row in 16, and that index's own rate named otherwise.
+void check_advice(const std::string &err, const std::string &prefix, int sa_compx) {
+    CAPTURE(err);
+    CHECK(err.find("--compact-occ") != std::string::npos);
+    CHECK(advises_resample(err, prefix) == (sa_compx < 4));
+    CHECK((err.find("already sampled 1 row in " + std::to_string(1 << sa_compx)) != std::string::npos) ==
+          (sa_compx >= 4));
+    CHECK(err.find("(if its suffix array") == std::string::npos);   // the unknown-rate wording
+}
+
+}  // namespace
+
+TEST_CASE("text-sampled SA: a refusal for a base occurring 2^32 times or more says what to use instead"
+          * doctest::test_suite("unit/fmi")) {
+    // --low-memory cannot hold an index where a base occurs 2^32 times or more (a
+    // human-scale --meth seed index; forced here on a small one). Every command that
+    // refuses it for that reason names what saves memory there: --compact-occ, over
+    // row samples resampled to one row in 16 with `re-sa -u 4 <the index's prefix>`.
+    // An index already sampled that coarsely is told that resampling would not shrink
+    // it. An index refused for its row count gets the same advice.
+    std::mt19937 rng(20261230);
+    const std::vector<bwa_tests::Contig> contigs = {{"a1", bwa_tests::random_acgt(rng, 2503)},
+                                                    {"a2", bwa_tests::random_acgt(rng, 1301)}};
+    for (const int sa_compx : {3, 4, 5}) {
+        CAPTURE(sa_compx);
+        bwa_tests::TempIndex t(contigs, sa_compx, /*build_seed_jump=*/false);
+        const std::string prefix = t.prefix();
+        ForcedWideLayout wide;
+
+        // mem --low-memory: load_index exits
+        const std::string log = prefix + ".refusal.log";
+        const int status = bwa_tests::run_in_child([&]() {
+            FMI_search f(prefix.c_str());
+            f.set_compact_occ(true);
+            f.set_paired_counts(true);
+            f.load_index(/*load_pac=*/false, /*n_threads=*/1, /*build_seed_jump=*/false);
+        }, log.c_str());
+        CHECK(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+        std::string err;
+        {
+            std::ifstream in(log);
+            std::ostringstream text;
+            text << in.rdbuf();
+            err = text.str();
+        }
+        CHECK(err.find("--low-memory needs an index where no base occurs 2^32 times or more") != std::string::npos);
+        check_advice(err, prefix, sa_compx);
+
+        // shm --low-memory: bwa_shm_compute fails before anything is staged
+        {
+            bwa_shm_layout_t layout;
+            bwa_tests::StderrCapture cap;
+            const int computed = bwa_shm_compute(prefix.c_str(), &layout, /*bns_only=*/false, /*target_sa_compx=*/-1,
+                                                 /*n_threads=*/1, /*compact=*/true, /*low_memory=*/true);
+            err = cap.text();
+            CHECK(computed == -1);
+            if (computed == 0) bwa_shm_layout_free(&layout);
+        }
+        CHECK(err.find("stage it without --low-memory") != std::string::npos);
+        check_advice(err, prefix, sa_compx);
+
+        // tsa16: refused before the index is loaded
+        CHECK(run_cli(main_tsa16, {"tsa16", "-t", "1", prefix}, &err) == 1);
+        CHECK(err.find("cannot have a text-sampled suffix array") != std::string::npos);
+        check_advice(err, prefix, sa_compx);
+    }
+
+    // index --meth --low-memory: the build succeeds, and the warning for each FM-index
+    // names that index's own prefix (the seed index's is <prefix>.meth)
+    {
+        bwa_tests::TempDir dir{"wide_meth"};
+        const std::string &path = dir.path();
+        const std::string fasta = dir.file(path.substr(path.rfind('/') + 1) + ".fa");   // a basename no staged index has
+        dir.write(fasta.substr(fasta.rfind('/') + 1), bwa_tests::fasta_text(contigs));
+        ForcedWideLayout wide;
+        std::string err;
+        REQUIRE(run_cli(bwa_index, {"index", "-t", "1", "--meth", "--low-memory", fasta}, &err) == 0);
+        CHECK(err.find("not writing " + fasta + ".meth.tsa16") != std::string::npos);
+        CHECK(advises_resample(err, fasta + ".meth"));
+        CHECK(advises_resample(err, fasta));
+        CHECK(err.find("(if its suffix array") == std::string::npos);
+        CHECK(err.find("--compact-occ` are not affected") != std::string::npos);
+    }
+
+    // more than 2^36 rows: such an index also has a base 2^32 times or more, so the same
+    // advice applies (a header alone here, read as the default rate)
+    {
+        bwa_tests::TempDir dir{"tsa_rows"};
+        const std::string path = dir.path();
+        const std::string prefix = dir.file(path.substr(path.rfind('/') + 1));
+        const int64_t rows = ((int64_t)1 << 36) + 64;
+        const int64_t header[6] = {rows, 0, 1, 2, 3, rows - 1};
+        FILE *fp = fopen((prefix + ".bwt.2bit.64").c_str(), "wb");
+        REQUIRE(fp != NULL);
+        REQUIRE(fwrite(header, 8, 6, fp) == 6);
+        REQUIRE(fclose(fp) == 0);
+        std::string err;
+        CHECK(run_cli(main_tsa16, {"tsa16", "-t", "1", prefix}, &err) == 1);
+        CHECK(err.find("2^36") != std::string::npos);
+        check_advice(err, prefix, 3);
+    }
+}
+
+TEST_CASE("SA sample rate: a tag that cannot be read is an error, never the default rate"
+          * doctest::test_suite("unit/fmi")) {
+    // detect_sa_compx exits, so a non-default index is never loaded at the wrong rate;
+    // try_detect_sa_compx reports the same two failures to a caller that only words a
+    // message with the rate, which then gives the command with its condition.
+    bwa_tests::TempDir dir{"sa_rate_read"};
+    dir.write("short", "too short to hold what its caller says");
+    const int file = open(dir.file("short").c_str(), O_RDONLY);
+    REQUIRE(file >= 0);
+    int ends[2];
+    REQUIRE(pipe(ends) == 0);
+
+    struct { int fd; int64_t code; const char *message; } const cases[] = {
+        {ends[0], -1, "pread failed reading SA-rate tag"},      // pread cannot seek in a pipe
+        {file, -2, "unexpected EOF reading SA-rate tag"},       // the size given is past the end
+    };
+    for (const auto &c : cases) {
+        CAPTURE(c.message);
+        CHECK(try_detect_sa_compx(c.fd, /*file_size=*/4096, /*ref_seq_len=*/1001, SA_COMPX) == c.code);
+        const std::string log = dir.file("exit.log");
+        const int status = bwa_tests::run_in_child([&]() { detect_sa_compx(c.fd, 4096, 1001, SA_COMPX); }, log.c_str());
+        CHECK(WIFEXITED(status));
+        CHECK(WEXITSTATUS(status) == EXIT_FAILURE);
+        std::ifstream in(log);
+        std::ostringstream text;
+        text << in.rdbuf();
+        CHECK(text.str().find(c.message) != std::string::npos);
+    }
+    close(file);
+    close(ends[0]);
+    close(ends[1]);
+
+    const std::string advice = FMI_search::wide_low_memory_advice("ref.fa.meth", /*sa_compx=*/-1);
+    CHECK(advises_resample(advice, "ref.fa.meth"));
+    CHECK(advice.find("(if its suffix array is sampled more densely than 1 row in 16)") != std::string::npos);
+    CHECK(advice.find("--compact-occ") != std::string::npos);
 }
 
 TEST_CASE("text-sampled SA: the low-memory shm pack, its 64-byte alignment and attach"

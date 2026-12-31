@@ -94,7 +94,7 @@ and [Best Practices: multi-sample workflows](../best-practices/multi-sample.md).
 > independent of `-t`; do this for regression tests, release gating, and any
 > comparison against `bwa`/`bwa-mem2`. See [Aligning → `-K`](aligning.md).
 
-Peak RAM is the resident index (~9.9 GiB for hg38, ~22 GiB under `--meth`) plus a
+Peak RAM is the resident index (~9.9 GiB for hg38, about twice that under `--meth`) plus a
 per-batch working set that scales with the *effective* batch size. The index term
 is fixed with respect to `-t`; the per-batch term is **not**, because the default
 effective batch is `chunk_size × n_threads`. Raising `-t` therefore raises peak
@@ -110,7 +110,8 @@ The per-batch term is what tips memory-constrained or wide-window (e.g. Hi-C) ru
 into OOM, and `bwa-mem3 shm` lets concurrent processes share one physical copy of
 the index. For the full budgeting model, the measured `-K`/`-t` grid and the
 caveats on those numbers, see
-[Memory budgeting and data-type tuning](memory-and-data-types.md).
+[Memory model and data-type tuning](memory-and-data-types.md); for what to set
+under a memory limit, see [Running in low memory](../low-memory.md).
 
 ## IO recommendations
 
@@ -125,7 +126,8 @@ caveats on those numbers, see
 
 **See also:**
 [Aligning short reads (mem)](aligning.md) ·
-[Memory budgeting and data-type tuning](memory-and-data-types.md) ·
+[Memory model and data-type tuning](memory-and-data-types.md) ·
+[Running in low memory](../low-memory.md) ·
 [Memory allocator (mimalloc)](allocator.md) ·
 [Quick start: shared-memory index](../getting-started/quick-shm.md) ·
 [Best Practices: multi-sample workflows](../best-practices/multi-sample.md) ·

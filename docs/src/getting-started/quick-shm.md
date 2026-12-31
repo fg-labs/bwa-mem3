@@ -145,6 +145,7 @@ It provides little benefit when:
 
 **See also:**
 [CLI Reference — shm](../cli/shm.md) ·
+[Running in low memory](../low-memory.md) ·
 [Best Practices — Multi-sample workflows](../best-practices/multi-sample.md) ·
 [Best Practices — Anti-patterns](../best-practices/anti-patterns.md) ·
 [User Guide — Threading and resource use](../user-guide/threading.md)

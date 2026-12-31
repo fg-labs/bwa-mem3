@@ -85,4 +85,5 @@ it only builds and discards the samples, and says so.
 - An index of more than 2^36 rows, or one where a base occurs 2^32 times or more,
   is refused before it is loaded. The `--meth` seed index of a human-scale genome is
   such an index (its A and T counts are above 2^32), so `mem --meth --low-memory` is
-  not available for it.
+  not available for it. The error says
+  [what to use instead](mem.md#--low-memory--the-smallest-memory-index-opt-in).

@@ -1729,7 +1729,7 @@ preset: it leaves the rescue stage, pairing and insert-size estimation all
 enabled and only drops the individual rescue attempts whose k-mer anchor fails
 a vote floor. Hi-C wants those paths off wholesale, which is what `-5SP` does.
 
-See [Hi-C and other wide-insert data](../user-guide/memory-and-data-types.md)
+See [Hi-C and other wide-insert data](../user-guide/memory-and-data-types.md#hi-c-and-other-wide-insert-data)
 for why this matters for memory as well as speed.
 
 ### Filtering
@@ -2432,6 +2432,10 @@ occurs 2^32 times or more in it, which the paired counts cannot hold, so
 `mem --meth --low-memory` is refused there (`index --meth --low-memory` writes
 `<idxbase>.tsa16` for the plain index and says it skips the seed's). Any index
 where one base occurs 2^32 times or more, or with more than 2^36 rows, is refused.
+The refusal (from `mem`, `shm --low-memory`, `tsa16` and `index --low-memory`) says what
+saves memory instead: `--compact-occ`, after `bwa-mem3 re-sa -u 4` on that index unless
+its suffix array is already sampled one row in 16 or coarser. See
+[Methylation runs on a human-scale genome](../low-memory.md#methylation-runs-on-a-human-scale-genome).
 
 `BWA3_LOW_MEMORY=1` selects the same mode (a value starting with `1`), with no change
 to `@PG`; `0` or empty leaves it off, and any other value is reported once with
@@ -2462,7 +2466,8 @@ the index file's 64-byte records: two bit planes of the base codes and 32-bit
 counts per 64 BWT rows, converted while the index loads. This halves the storage
 for the checkpoint records, not the whole index or the process's peak RSS.
 **Off by default.** This is a memory/runtime trade-off, not a universal speedup;
-measure on your workload and host before choosing it.
+measure on your workload and host before choosing it. For when to choose it, see
+[Running in low memory](../low-memory.md).
 
 The design contract is **byte-identical alignment records** for the same reads
 and run settings when both runs use the same suffix-array sampling (under
@@ -2733,6 +2738,7 @@ given a record with a `+` line, is an error rather than a read with no quality
 
 **See also:**
 [User Guide — Aligning short reads](../user-guide/aligning.md) ·
+[Running in low memory](../low-memory.md) ·
 [User Guide — Output: SAM/BAM, headers, tags](../user-guide/output.md) ·
 [CLI Reference — index](index-cmd.md) ·
 [Methylation Reference — Overview](../methylation/overview.md) ·

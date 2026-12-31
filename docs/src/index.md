@@ -9,7 +9,7 @@ support for things you used to need a wrapper script for.
 ## Why bwa-mem3
 
 - **Drop in, go faster.** Same algorithm, same outputs, same flags as
-  bwa-mem2 — but consolidated mapping speedups, a memory-bounded index
+  bwa-mem2 — but consolidated mapping speedups, a multi-threaded index
   builder, batched header ingestion, and a tuned allocator add up to
   measurable wall-clock wins on real workloads.
 - **Methylation in one binary.** A `--meth` flag adds native bisulfite/EM-seq
@@ -55,6 +55,8 @@ cd bwa-mem3 && make
   one-binary `bwameth.py` replacement, in two commands.
 - **[Best Practices](best-practices/build.md)** — The five things that
   actually move the needle for production runs.
+- **[Running in low memory](low-memory.md)** — What to set when a run or an
+  index build must fit a memory limit.
 - **[What's different from bwa-mem2](whats-different/overview.md)** —
   Every fix and feature, with upstream cross-references.
 

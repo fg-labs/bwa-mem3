@@ -38,6 +38,9 @@ Build the methylation index once:
 bwa-mem3 index --meth ref.fa
 ```
 
+On a human genome this build needs a large host, and a `--meth` run holds a larger
+index than a plain one: see [Running in low memory](../low-memory.md).
+
 This builds the normal 4-letter index at the bare prefix **plus** a converted seed index:
 
 | File(s) | Description |

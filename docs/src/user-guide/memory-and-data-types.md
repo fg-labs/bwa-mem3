@@ -1,11 +1,11 @@
-# Memory budgeting and data-type tuning
+# Memory model and data-type tuning
 
 Most short-read alignments run comfortably with default settings. A handful of
 situations push memory hard enough to matter: tight memory caps (containers,
 cgroups, schedulers), very high thread counts, and data types with unusually
 wide insert-size distributions such as Hi-C. This page explains how peak memory
-is built up, how to fit a run inside a fixed cap, and how to align Hi-C and
-similar data without wasting memory.
+is built up and how to align Hi-C and similar data without wasting memory. For
+what to do under a memory limit, see [Running in low memory](../low-memory.md).
 
 ## How peak memory is built up
 
@@ -23,8 +23,9 @@ holds a seed jump table, 358 MB on hg38 (smaller on smaller references;
 `BWA3_BWTSEED_JUMP` sets its depth, see
 [Performance → Seed jump table](../whats-different/performance.md#seed-jump-table-pr-672)):
 its own, built at load, unless its index is attached from a `bwa-mem3 shm` segment
-that holds the table (lever 4 below): then it reads that copy in place on huge
-pages, or copies it into private memory on 4 KB pages.
+that holds the table (see
+[Several samples on one host](../low-memory.md#several-samples-on-one-host)): then it
+reads that copy in place on huge pages, or copies it into private memory on 4 KB pages.
 The measurements below predate that table's depth-12 default on hg38.
 
 The loader packs the SA samples' high parts, one byte each on disk, to one bit
@@ -36,11 +37,11 @@ AWS Graviton4 (aarch64, NEON), across six interleaved runs per build.
 The first value in each pair is the unpacked high-part baseline. These process
 peaks include load-time and alignment allocations, not just the resident index.
 
-The *memory* figures on this page are binary (GiB) even where written "GB" — that is
-the convention the old 15 GB figure used, and the aligner's own profiler reports
-mebibytes. The `.0123` **file sizes** are the exception: those are decimal, so the
-~6.4 GB quoted below is the same 5.99 GiB file, stated the way the rest of the
-documentation states it.
+Units on this page: peak-RSS figures are binary, as the aligner's own profiler
+reports them. The grid below writes GiB; the pac-fetch savings in the next paragraph
+are binary too. Sizes of files and of single index structures are decimal: the
+358 MB seed jump table, the `--meth` index sizes, and the `.0123` sizes (the ~6.4 GB
+quoted below is a 5.99 GiB file).
 
 `mem` reconstructs the reference bases it needs for scoring and extension
 directly from the packed `.pac` on demand (*pac-fetch*), so the unpacked
@@ -61,11 +62,12 @@ larger.
 
 `--meth` loads a **dual index**: the doubled seed FM-index for seeding plus the
 **original** reference's packed `.pac` for scoring/extension. The seed FM-index
-is roughly twice the size of a plain FM-index (its contigs are doubled), so the
-resident index for hg38 is on the order of **22 GB** (seed FM-index ~21 GB +
-original `.pac` ~1 GB), versus ~9.9 GiB for a plain alignment. (The `--meth`
-figure is an estimate from the index sizes; unlike the plain figure above it has
-not been re-measured.)
+is roughly twice the size of a plain FM-index (its contigs are doubled), so on
+hg38 a `--meth` run loads about **22 GB** of index files (seed FM-index ~21 GB +
+original `.pac` ~0.8 GB), where a plain run loads about 11 GB. As for a plain
+index, the loaded size is a little below the file size; for `--meth` it has not
+been measured on its own. Measured whole-run peaks, and how to lower them, are in
+[Running in low memory](../low-memory.md#what-each-step-saves-and-costs).
 
 As with plain alignment, the original reference's bases are pac-fetched from its
 `.pac` — the original unpacked `.0123` (~6.4 GB) is **neither built nor loaded**.
@@ -74,8 +76,8 @@ likewise **neither built nor loaded** — `mem --meth` extends against the origi
 reference, never the seed, so the seed's bases are never read. (Earlier `--meth`
 builds loaded the original `.0123` plus both seed files, costing ~20 GB of extra
 RSS in total.) Under `bwa-mem3 shm --meth` the staged seed segment is likewise
-seed-only, omitting the seed PAC and `.0123`. The per-batch levers below (`-K`,
-`-t`) apply unchanged.
+seed-only, omitting the seed PAC and `.0123`. `-K` and `-t` act on the batch as
+they do for a plain run.
 
 ## Effective batch size: `-K` and the `-t` multiplier
 
@@ -109,23 +111,23 @@ cell:
 
 | effective batch | `-t 16` | `-t 64` |
 |---|---:|---:|
-| 160,000,000 bases | **14.45 GB** — default at `-t 16` | 16.94 GB — `-K 160000000` |
-| 640,000,000 bases | 22.29 GB — `-K 640000000` | **24.27 GB** — default at `-t 64` |
+| 160,000,000 bases | **14.45 GiB** — default at `-t 16` | 16.94 GiB — `-K 160000000` |
+| 640,000,000 bases | 22.29 GiB — `-K 640000000` | **24.27 GiB** — default at `-t 64` |
 
 Read it two ways:
 
-- **Down a column: the batch is what costs memory.** Quadrupling it adds 7.8 GB at
-  `-t 16` and 7.3 GB at `-t 64`.
+- **Down a column: the batch is what costs memory.** Quadrupling it adds 7.8 GiB at
+  `-t 16` and 7.3 GiB at `-t 64`.
 - **Across a row: threads cost little once the batch is pinned.** 48 extra threads
-  add 2.49 GB and 1.98 GB respectively — on the order of 40–50 MB per thread of
+  add 2.49 GiB and 1.98 GiB respectively — on the order of 40–50 MB per thread of
   per-thread scratch.
 
 The bold cells are the defaults, and they sit on the diagonal. That is the whole
 point: with no `-K`, raising `-t` moves you down *and* across at the same time, so
 peak memory tracks the thread count even though only the batch term requires it.
-Along that diagonal peak RSS is **14.45 / 18.44 / 24.27 GB at `-t 16 / 32 / 64`**.
+Along that diagonal peak RSS is **14.45 / 18.44 / 24.27 GiB at `-t 16 / 32 / 64`**.
 Extrapolating the batch term (this part is arithmetic, not measurement) puts
-`-t 128` near 37 GB and `-t 192` near 50 GB — enough to decide a machine type.
+`-t 128` near 37 GiB and `-t 192` near 50 GiB — enough to decide a machine type.
 
 Pinning the batch is close to free: at `-t 64`, `-K 160000000` measured 23.88 s of
 in-process alignment time against the default's 23.98 s, so the ~30 % memory
@@ -140,53 +142,9 @@ is not byte-identical to one without, even though it is stable across `-t`.
 
 ## Fitting a run inside a memory cap
 
-Under a hard cap (a `--memory` cgroup limit, a Slurm `--mem`, a container limit),
-budget like this:
-
-```text
-per-batch budget  ≈  memory cap  −  resident index  −  headroom
-```
-
-For hg38 under a 22 GB cap, that is roughly `22 − 9.9 − a couple ≈ 10 GiB` for
-the per-batch working set. That is more headroom than this page used to claim,
-because the index baseline was overstated — but note from the grid above that the
-**default** batch at `-t 64` alone wants ~14 GB, so a 22 GB cap still needs `-K`.
-The levers, in order of preference:
-
-1. **Lower `-K`.** `-K 1000000` keeps the per-batch working set well under 1 GB
-   for typical short reads and costs little throughput. This is the first thing
-   to try.
-2. **Lower `-t`.** Fewer threads shrink the default batch (since it is
-   `chunk_size × n_threads`) and reduce concurrency-related overhead. Prefer
-   adjusting `-K` first so you keep your cores busy.
-3. **Shrink the index with `--low-memory`.** The resident index itself has a
-   smaller form: [`mem --low-memory`](../cli/mem.md#--low-memory--the-smallest-memory-index-opt-in)
-   holds the FM-index checkpoints in half the space and replaces the index's
-   suffix-array samples with a smaller text-sampled set, after a one-time
-   `bwa-mem3 tsa16 <idxbase>` (or `index --low-memory`). On hg38 the suffix-array
-   samples take 1.8 GB instead of 3.3 GB, on top of the compact checkpoints' saving,
-   for more CPU time than `--compact-occ`: a memory/runtime trade-off to measure on
-   your workload and host. The design contract is byte-identical alignment
-   records at the same suffix-array sampling (`@PG` `CL:` excepted); the retained
-   correctness run covers macOS arm64 (NEON runtime) only, as the linked section's
-   validation scope and limits say.
-4. **Use `bwa-mem3 shm`** if you run several samples on one host: the index is
-   mapped from a shared segment and its pages are shared across processes, so the
-   ~9.9 GiB index is paid once rather than per process. The segment also holds
-   the seed jump table (358 MB on hg38), which an attached process reads in
-   place when the table's part of the segment is on huge pages (when any of it
-   is on 4 KB pages each process copies it into private memory instead of
-   building it). See
-   [Quick start: shared-memory index](../getting-started/quick-shm.md).
-
-> **Tip — a silent OOM looks like a truncated BAM**
->
-> When the kernel OOM-kills `bwa-mem3` (for example, a process exceeding its
-> cgroup limit), it receives `SIGKILL` with no error message. A downstream
-> `samtools` in the same pipe may still exit 0, leaving a **header-only or
-> truncated BAM that masquerades as success**. Always run alignment pipes under
-> `set -o pipefail` and verify the output BAM is non-empty (e.g. a record count
-> or `samtools quickcheck`) before treating a run as complete.
+This section moved: see [Running in low memory](../low-memory.md#fitting-a-hard-memory-cap)
+for the budget formula, what to set for each kind of run, and how an out-of-memory kill
+shows up.
 
 ## Hi-C and other wide-insert data
 
@@ -240,6 +198,7 @@ change output; if every window fits, output excluding `@PG` is unchanged.
 ---
 
 **See also:**
+[Running in low memory](../low-memory.md) ·
 [Threading and resource use](threading.md) ·
 [Aligning short reads (mem)](aligning.md) ·
 [`mem` CLI reference](../cli/mem.md) ·
