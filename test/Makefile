@@ -56,7 +56,7 @@ endif
 #
 #   - Via the parent's `test-binaries` recipe, which passes HTSLIB_static_LIBS /
 #     HTSLIB_static_LDFLAGS as command-line overrides. A command-line
-#     assignment wins over the definitions below, so that path is unchanged.
+#     assignment wins over the definitions in common.mk, so that path is unchanged.
 #   - Standalone (e.g. `cd test && make` from test/run_unit_tests.sh, or a bare
 #     `make` that relinks a stale unit binary after the parent rebuilt
 #     libbwa.a). Here no override is passed, so we pull the same generated
@@ -67,12 +67,8 @@ endif
 # a link line is expanded, not by an -include at parse time: a standalone `make
 # -C test` can rebuild libhts.a, and with it this file, in the libsais-objs
 # sub-make below, after this Makefile was parsed, and the link must take
-# htslib's dependencies from the same build as the archive. The format is the
-# one htslib's own rule writes (`NAME = value`). A missing file (a never-built
-# tree) reads as empty, as the -include did.
-HTSLIB_STATIC_MK      := ../ext/htslib/htslib_static.mk
-HTSLIB_static_LIBS     = $(shell sed -n 's/^HTSLIB_static_LIBS = //p' $(HTSLIB_STATIC_MK) 2>/dev/null)
-HTSLIB_static_LDFLAGS  = $(shell sed -n 's/^HTSLIB_static_LDFLAGS = //p' $(HTSLIB_STATIC_MK) 2>/dev/null)
+# htslib's dependencies from the same build as the archive. common.mk reads it.
+HTSLIB_STATIC_MK := ../ext/htslib/htslib_static.mk
 LIBS    += $(HTSLIB_static_LIBS)
 LDFLAGS += $(HTSLIB_static_LDFLAGS)
 

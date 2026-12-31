@@ -159,6 +159,29 @@ endif
 endif
 # -----------------------------------------------------------------------------
 
+# Append this Makefile's flags to an environment CPPFLAGS, CXXFLAGS, CFLAGS, LDFLAGS
+# or INCLUDES once, however many makes deep the build is. Make re-exports such a
+# variable with the additions below, so without this each recursive make would add
+# them again: flags repeated on the compile lines, and a $(FLAGS_STAMP) that
+# differs between the default goal (built by a recursive make) and a direct one,
+# so that alternating the two recompiles everything. BWA_IN_<var> hands the
+# recursive makes the text this make received and BWA_OUT_<var> what it exports.
+# One that receives exactly BWA_OUT_<var> starts again from BWA_IN_<var>; any other
+# value was set in between (test/Makefile does so) and is kept. Command-line values
+# are untouched. Must come before the first use of these variables. `=`, not
+# `:=`: an environment variable is recursive, and the `+=` lines below rely on it.
+define ENV_FLAGS_ONCE
+ifeq ($$(origin $(1)),environment)
+ifeq ($$(value $(1)),$$(value BWA_OUT_$(1)))
+    $(1) = $$(BWA_IN_$(1))
+else
+    export BWA_IN_$(1) := $$(value $(1))
+endif
+    export BWA_OUT_$(1) = $$($(1))
+endif
+endef
+$(foreach v,CPPFLAGS CXXFLAGS CFLAGS LDFLAGS INCLUDES,$(eval $(call ENV_FLAGS_ONCE,$(v))))
+
 # AddressSanitizer support for catching kswv rowMax / SIMD store overruns
 # in regression tests (e.g. kswv_nrow_zero_test). Opt-in with `make ASAN=1 ...`
 # Forces USE_MIMALLOC off: mimalloc's malloc override interposes before asan
@@ -478,18 +501,14 @@ endif
 # the default install -- gives libhts.a unresolved symbols that fail
 # the bwa-mem3 link step.
 #
-# Mechanism (subtle): on a clean tree, htslib_static.mk doesn't exist
-# at parse time, so `-include` silently skips it. To populate
-# HTSLIB_static_LIBS / HTSLIB_static_LDFLAGS in time for the link
-# recipe we rely on GNU Make's "remade-makefiles" restart loop, which
-# only fires when the include file is itself a target with a non-empty
-# recipe in this Makefile. The rule is declared next to the `$(HTS_BUNDLED_LIB)`
-# recipe further down (where HTS_LIB is in scope and the build-time
-# concerns sit together); the `@:` recipe there is required -- a
-# prereq-only rule does NOT trigger restart.
--include ext/htslib/htslib_static.mk
-LIBS    += $(HTSLIB_static_LIBS)
-LDFLAGS += $(HTSLIB_static_LDFLAGS)
+# The file is written when $(HTS_LIB) is built, usually in this same make run, so
+# common.mk reads it when a recipe is expanded rather than by an -include: the
+# include would need a rule that rebuilds htslib before make starts any goal. Every
+# link recipe with $(LIBS), and $(LINK_STAMP), therefore depends on $(HTS_LIB), and
+# LIBS must stay recursive. The -L flags go in LIBS too, not LDFLAGS: an LDFLAGS from
+# the environment is exported, so make would read the file for every recipe line.
+HTSLIB_STATIC_MK := ext/htslib/htslib_static.mk
+LIBS += $(HTSLIB_static_LDFLAGS) $(HTSLIB_static_LIBS)
 # Non-kernel objects: always compiled once at the baseline ISA and linked into
 # libbwa.a on every build (arm64 and x86 alike).
 OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
@@ -866,11 +885,12 @@ endif
 #     fat objects, archives them with AR, and links both an ordinary consumer
 #     and one with -flto=full -ffat-lto-objects -fuse-ld=lld (clang >= 18 and
 #     ld.lld installed). The probe links the system libraries the real link
-#     uses (-lpthread -lm -lz -ldeflate, OpenMP, htslib's static deps once
-#     htslib is configured), because lld, unlike ld.bfd, has no built-in
-#     search path: a library only ld.bfd would find (e.g. libdeflate built
-#     from source into /usr/local/lib64 on Amazon Linux 2023) would otherwise
-#     fail the real link. When the probe link fails, it is retried with
+#     uses (-lpthread -lm -lz -ldeflate, OpenMP, and htslib's static deps if
+#     htslib is already built; on a first build it is not, but with
+#     HTS_CONFIGURE_FLAGS those are among the four named), because lld, unlike
+#     ld.bfd, has no built-in search path: a library only ld.bfd would find
+#     (e.g. libdeflate built from source into /usr/local/lib64 on Amazon Linux
+#     2023) would otherwise fail the real link. When the probe link fails, it is retried with
 #     ld.bfd's own search directories (SEARCH_DIR in `ld.bfd --verbose`)
 #     passed as -Wl,-L<dir>, which the driver places after every other -L,
 #     so they are searched last, as ld.bfd searches them. If that link
@@ -939,7 +959,7 @@ ifeq ($(BWA_LTO_RESOLVE),1)
             # production compile flags: optimized bitcode can use attributes
             # that an older archive plugin accepts at O0 but rejects at O3.
             BWA_LTO_PROBE_LIBS := -lpthread -lm -lz -ldeflate $(LIBSAIS_OPENMP_LIBS) $(LIBS_EXTRA) \
-                $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),,-lz-ng) $(HTSLIB_static_LIBS)
+                $(if $(filter 1,$(ZLIBNG_USE_VENDORED)),,-lz-ng) $(HTSLIB_static_LDFLAGS) $(HTSLIB_static_LIBS)
             # Prints `ok` if the plain lld link works. Otherwise, lld may only be
             # missing a library that ld.bfd finds on its built-in path, so the
             # link is retried with ld.bfd's search directories (SEARCH_DIR in
@@ -1370,10 +1390,12 @@ endif
 # it, a build that changes only LDFLAGS, LIBS_EXTRA or the like keeps the old binary,
 # as does a multi-tier build after `make arch=avx2`, whose link line does not name the
 # kernel-tier objects.
+# It depends on $(HTS_LIB) because LIBS reads htslib_static.mk, which that build
+# writes. LINK_SIG is exported for this target (and what is built on its behalf) only:
+# exported to all, it would read that file again for every recipe line.
 LINK_STAMP = .build-link
-LINK_SIG = $(KERNEL_TIER_OBJS_LINK)|$(LDFLAGS)|$(LTO_LDFLAGS)|$(LIBSAIS_OBJS)|$(LIBS)|$(MIMALLOC_LDFLAGS)
-export LINK_SIG
-$(LINK_STAMP): FORCE
+$(LINK_STAMP): export LINK_SIG = $(KERNEL_TIER_OBJS_LINK)|$(LDFLAGS)|$(LTO_LDFLAGS)|$(LIBSAIS_OBJS)|$(LIBS)|$(MIMALLOC_LDFLAGS)
+$(LINK_STAMP): FORCE $(HTS_LIB)
 	$(call WRITE_STAMP,LINK_SIG)
 
 # Internal: builds the single binary with the BASELINE_ARCH tier for
@@ -1896,9 +1918,8 @@ SOURCE_ID = src=; unset $$(git rev-parse --local-env-vars 2>/dev/null); \
 # interrupted in between leaves the old stamp, so the next run removes them
 # again rather than recording flags the kept config.mk never applied. It sits in
 # ext/, not ext/htslib, so it never shows as untracked
-# content in the submodule. Being reached from the -include'd htslib_static.mk, it
-# would be remade for real even under -n, so a dry run drops its recipe too
-# (DRY_RUN above), as the CMake stamps below do.
+# content in the submodule. A dry run drops its recipe (DRY_RUN above), as the
+# CMake stamps below do.
 HTS_STAMP = ext/.htslib-source
 HTS_CONFIGURE_FLAGS = --disable-lzma --disable-libcurl --disable-gcs \
                       --disable-s3 --disable-plugins --disable-bz2
@@ -1932,29 +1953,6 @@ endif
 .PHONY: check-htscodecs-fragment
 check-htscodecs-fragment:
 	@$(HTSCODECS_FRAGMENT_CHECK)
-
-# Companion to the `-include ext/htslib/htslib_static.mk` near LIBS:
-# declare the include file as a target with a non-empty recipe so GNU
-# Make's "remade-makefiles" restart loop fires on the first parse,
-# builds $(HTS_LIB) (when bundled, that generates htslib_static.mk as a side effect
-# of the `make libhts.a htslib_static.mk` invocation above), then
-# re-parses this Makefile so HTSLIB_static_LIBS / HTSLIB_static_LDFLAGS
-# resolve in time for the link recipe. `@:` is required -- without a
-# recipe, Make doesn't consider the include file "remade" and skips
-# the restart, leaving the include variables empty at link time.
-# Must be placed after the default goal (myall / all) so it doesn't
-# accidentally become the default goal of `make` with no arguments.
-#
-# Not declared for a goal list of clean and print-* targets only, which link
-# nothing: without the rule the -include just reads the file when it is there.
-# With it, a stale $(HTS_STAMP) after a submodule bump would make `make clean`
-# (or `make print-OBJS`) reconfigure and rebuild htslib first, and a fresh tree
-# would build htslib just to print a variable.
-HTS_STATIC_MK_GOALS := $(filter-out $(FLOOR_EXEMPT_GOALS) print-%,$(MAKECMDGOALS))
-ifneq ($(if $(strip $(MAKECMDGOALS)),$(strip $(HTS_STATIC_MK_GOALS)),default),)
-ext/htslib/htslib_static.mk: $(HTS_LIB)
-	@:
-endif
 
 # libsais: compile the two C sources we use (libsais.c + libsais64.c) as
 # plain .o files. OpenMP enabled via LIBSAIS_OPENMP so libsais64_gsa_omp
@@ -2326,7 +2324,8 @@ profile-clean:
 # BuildKit with "write jobserver: Bad file descriptor" (#121), and -flto=auto does
 # not avoid it. The link stays parallel through -flto=<cores>. See "Link-Time
 # Optimization" in docs/src/developer-guide/building.md.
-lto-build:
+# $(HTS_LIB) is a prerequisite so that this make's jobserver builds it.
+lto-build: $(HTS_LIB)
 	rm -f src/*.o $(BWA_LIB)
 	@CXX_VERSION="$$($(CXX) --version 2>&1 | head -1)"; \
 	  LTO_JOBS=$$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1); \

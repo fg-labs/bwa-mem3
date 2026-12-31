@@ -24,6 +24,12 @@ ZLIBNG_USE_VENDORED ?= 1
 # Makefile.
 COVERAGE_OPT ?= -O0
 
+# htslib's own link dependencies, from the file its build writes (`NAME = value`
+# lines) and each Makefile names in HTSLIB_STATIC_MK. Recursive, so that a link recipe
+# reads the file after htslib is built. A missing file reads as empty.
+HTSLIB_static_LIBS    = $(shell sed -n 's/^HTSLIB_static_LIBS = //p' $(HTSLIB_STATIC_MK) 2>/dev/null)
+HTSLIB_static_LDFLAGS = $(shell sed -n 's/^HTSLIB_static_LDFLAGS = //p' $(HTSLIB_STATIC_MK) 2>/dev/null)
+
 ifneq ($(IS_ARM),)
     # The SSE feature macros bwa-mem3's sources test for, defined on ARM so that they
     # take their sse2neon paths.

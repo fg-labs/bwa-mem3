@@ -82,19 +82,16 @@ compile_line() { # <env assignments...> -- <make args...>
     shift
     # For the link, hold the prebuilt libraries old (-o): under -n -B their
     # recipes would otherwise run, and recipe lines that call $(MAKE) execute
-    # even under -n (the vendored cmake / configure sub-builds). The print-%
-    # calls hold the included ext/htslib/htslib_static.mk old as well: on a
-    # clean tree make would otherwise remake it, and so build htslib, before
-    # printing the variable.
+    # even under -n (the vendored cmake / configure sub-builds).
     local hold=() v w words
     if [[ $KIND == link || $KIND == reader_diff ]]; then
         for v in BWA_LIB HTS_LIB LIBSAIS_OBJS MIMALLOC_LIB ZLIBNG_LIB; do
-            words=$("$MAKE" -s -o ext/htslib/htslib_static.mk "${make_args[@]}" "print-$v" 2> /dev/null) || true
+            words=$("$MAKE" -s "${make_args[@]}" "print-$v" 2> /dev/null) || true
             # These three always name something to hold; empty means the
             # print-% helper or the variable changed, and the dry run would then
             # rebuild (and run the sub-builds of) the libraries.
             if [[ -z $words && $v =~ ^(BWA_LIB|HTS_LIB|LIBSAIS_OBJS)$ ]]; then
-                echo "FAIL: \`make -s -o ext/htslib/htslib_static.mk print-$v\` printed nothing; cannot hold the prebuilt libraries for the link dry run"
+                echo "FAIL: \`make -s print-$v\` printed nothing; cannot hold the prebuilt libraries for the link dry run"
                 exit 1
             fi
             for w in $words; do
@@ -325,7 +322,7 @@ fi
 # A distro compiler can default to x86-64-v3. Enabling SSE4.1 does not
 # disable that baseline's AVX2: verify the actual predefined ISA macros for
 # every tier under an intentionally stronger inherited baseline.
-read -r -a tier_cxx <<< "$("$MAKE" -s -o ext/htslib/htslib_static.mk "${make_args[@]}" print-CXX)"
+read -r -a tier_cxx <<< "$("$MAKE" -s "${make_args[@]}" print-CXX)"
 tier_target=()
 tier_names=(sse41 sse42 avx avx2 avx512bw)
 if [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]]; then
@@ -339,7 +336,7 @@ if [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]]; then
     fi
 fi
 for tier in "${tier_names[@]}"; do
-    read -r -a tier_flags <<< "$("$MAKE" -s -o ext/htslib/htslib_static.mk "${make_args[@]}" "print-KERNEL_FLAGS_$tier")"
+    read -r -a tier_flags <<< "$("$MAKE" -s "${make_args[@]}" "print-KERNEL_FLAGS_$tier")"
     tier_macros=$("${tier_cxx[@]}" "${tier_target[@]}" -march=x86-64-v4 \
         "${tier_flags[@]}" -dM -E -x c++ /dev/null)
     # The avx512bw kernels also get AVX-512VL and DQ, and the dispatcher
@@ -450,7 +447,7 @@ exec "${compiler[@]}" "$@"
 EOF
 chmod +x "$probe_dir/cc"
 export READER_REAL_CC
-if ! compiler_output=$("$MAKE" -s -o ext/htslib/htslib_static.mk "${make_args[@]}" LTO=off print-CC); then
+if ! compiler_output=$("$MAKE" -s "${make_args[@]}" LTO=off print-CC); then
     echo 'FAIL: cannot resolve C compiler for selected MAKE_ARGS' >&2
     exit 1
 fi
@@ -500,7 +497,7 @@ done
         profile_cppflags=
         [[ $profiling == 1 ]] && profile_cppflags=-DSTAGE_PROF=1
         CPPFLAGS="${include_cppflags[*]} -DREADER_FLAGS_PROBE=1 $profile_cppflags" "$MAKE" -s -f "$root/Makefile" "${native_args[@]}" \
-            -o ext/htslib/htslib_static.mk -o ext/zlib-ng/build/libz-ng.a \
+            -o ext/zlib-ng/build/libz-ng.a \
             fr_fastq_diff_test "CC=$probe_dir/cc" \
             CFLAGS=-DREADER_CFLAGS_PROBE=1 \
             VERSION_STRING=reader-flags LTO=off ARM_TUNE= "${native_settings[@]}" "STAGE_PROF=$profiling"

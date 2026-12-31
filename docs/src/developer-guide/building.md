@@ -242,7 +242,11 @@ Objects additionally depend on `.build-flags`, a stamp holding the expanded comp
 and the first line of each compiler's `--version`. It is rewritten only when that text
 changes, so switching flags (`make arch=avx2` after `arch=sse41`, adding `ASAN=1`, changing
 `CXX`) or upgrading a compiler in place rebuilds the objects built with the old ones, while
-editing an unrelated part of the Makefile does not. `libbwa.a` likewise depends on
+editing an unrelated part of the Makefile does not. `CPPFLAGS`, `CXXFLAGS`, `CFLAGS`,
+`LDFLAGS` and `INCLUDES` from the environment get the Makefile's own flags appended once,
+not again in each recursive make, so the default goal and a direct goal such as
+`make kt_for_pool_test` record the same text (on x86, name the baseline tier:
+`make arch=avx2 kt_for_pool_test`) and neither recompiles the other's objects. `libbwa.a` likewise depends on
 `.build-objs`, a stamp holding the list of its members, so adding or removing a source
 rebuilds the archive but no other object. The binary depends on `.build-link`, a stamp
 holding the link flags and the kernel-tier objects, so changing only `LDFLAGS` or
@@ -267,8 +271,9 @@ rebuilds the archive whose submodule moved (htslib through `autoreconf` and `con
 of linking the old one. Without git metadata, or when git fails in the submodule (with a
 warning), the stamp records the version line of the library's header instead, which misses bumps
 between releases. `make -n` never rewrites a stamp, so a dry run neither rebuilds nor reports a
-pending rebuild, and goal lists of clean or `print-*` targets only leave htslib alone. The same
-script checks those stamps.
+pending rebuild. htslib is built only for goals that link against it, alongside the compiles:
+`make libbwa.a` and `make print-<VAR>` do not build it, so ask for `ext/htslib/libhts.a` as well
+when linking `libbwa.a` into something else. The same script checks those stamps.
 
 Packagers can name an installed library's file in `HTS_LIB` or `MIMALLOC_LIB` on the make command
 line. Building `bwa-mem3` then does not build that bundled library, and make never rebuilds or
