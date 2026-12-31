@@ -1527,7 +1527,8 @@ int bwa_shm_compute(const char *prefix, bwa_shm_layout_t *layout, bool bns_only,
          * so a wide index is refused here, before anything is staged */
         if (layout->cp_wide) {
             fprintf(stderr, "[E::%s] --low-memory needs an index where no base occurs 2^32 times or more "
-                    "(%s); stage it without --low-memory\n", __func__, cp_path);
+                    "(%s); stage it without --low-memory; %s\n", __func__, cp_path,
+                    FMI_search::wide_low_memory_advice(prefix, layout->disk_sa_compx).c_str());
             bwa_shm_layout_free(layout);
             return -1;
         }

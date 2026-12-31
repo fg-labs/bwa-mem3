@@ -30,6 +30,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #ifndef _FMI_SEARCH_H
 #define _FMI_SEARCH_H
 
+#include <string>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -293,6 +294,10 @@ typedef struct bsd_first_walk_hint
  * the on-disk format and break this branch's byte-identity guarantee with
  * stock indexes for no benefit. */
 int64_t detect_sa_compx(int fd, int64_t file_size, int64_t ref_seq_len, int64_t default_compx);
+/* detect_sa_compx without its exit on a failed read of the trailing tag, for callers
+ * that only report the rate: -1 on a read error (errno set), -2 on an early end of
+ * file. detect_sa_compx is this plus the exit, so the two cannot disagree on a rate. */
+int64_t try_detect_sa_compx(int fd, int64_t file_size, int64_t ref_seq_len, int64_t default_compx);
 
 /* Structural index checks shared by disk load, staging and re-sa. They compare
  * header lengths and file sizes, not sequence content or provenance: same-length
@@ -463,8 +468,20 @@ class FMI_search: public indexEle
     /* Whether the index at prefix can hold a text-sampled SA, from its .bwt.2bit.64
      * header alone: 0 yes; 1 no, by the format's limits (more than 2^36 rows, or a
      * base occurring 2^32 times or more); -1 the header cannot be read or is corrupt.
-     * *why is set when not 0. tsa16 and `index --low-memory` ask before building. */
-    static int tsa_index_ok(const char *prefix, const char **why);
+     * *why is set when not 0. tsa16 and `index --low-memory` ask before building.
+     * *advice (when given) is wide_low_memory_advice's clause for an index refused by
+     * either limit, and empty otherwise: an index of more than 2^36 rows also has a base
+     * occurring 2^32 times or more, and the same steps apply to it. */
+    static int tsa_index_ok(const char *prefix, const char **why, std::string *advice = NULL);
+    /* What saves memory in place of --low-memory for the index at prefix, which it
+     * refuses for its size (a base occurring 2^32 times or more, as in a human-scale
+     * --meth seed index, or more than 2^36 rows): the compact checkpoints, over row
+     * samples no denser than the text-sampled array's one in 1 << TSA_SHIFT. The clause
+     * names the `re-sa` command that resamples prefix, unless sa_compx (the index's SA
+     * sample-rate shift on disk) says its samples are already that sparse; a negative
+     * sa_compx is a rate that could not be read, which gets the command with that
+     * condition. One wording for `mem`, `shm`, `tsa16` and `index --low-memory`. */
+    static std::string wide_low_memory_advice(const char *prefix, int64_t sa_compx);
     /* The 128-row pairs of an index of ref_seq_len rows (tsa_rank_dir entries;
      * a paired allocation holds 2 records per pair). */
     static int64_t tsa_pairs_for(int64_t ref_seq_len);

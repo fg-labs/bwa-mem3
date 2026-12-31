@@ -169,6 +169,9 @@ static void check_low_memory_wide_refusal() {
         CHECK(computed == -1);
         if (computed == 0) bwa_shm_layout_free(&layout);
         CHECK(err.find("--low-memory needs an index where no base occurs 2^32 times or more") != std::string::npos);
+        // and says what saves memory there instead
+        CHECK(err.find("`bwa-mem3 re-sa -u 4 " + c.prefix + "`") != std::string::npos);
+        CHECK(err.find("--compact-occ") != std::string::npos);
     }
     // The stage, in a child (an assert there must not take this process down): it fails
     // with nothing staged, and the name stays free.

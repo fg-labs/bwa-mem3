@@ -21,7 +21,7 @@
 # BWA3_COMPACT_OCC), and no default run does; BWA3_COMPACT_OCC=0 leaves the
 # default layout, and a malformed value is reported and ignored; only @PG
 # differs (it records the flag). Further legs: --meth (its own seed index
-# through the same compact load), --huge-pages (on a host without a 1 GB pool
+# through the same compact load, then resampled with `re-sa -u 4`), --huge-pages (on a host without a 1 GB pool
 # it falls back to the default allocation; the mapping itself is covered by the
 # unit tests' compact leg), and `index` with BWA3_COMPACT_OCC=1 exported writes
 # the same files (the library never reads the variable).
@@ -169,6 +169,20 @@ for mode in se pe; do
     same "meth-$mode.def" "meth-$mode.flag"
 done
 ok "--meth --compact-occ byte-identical to --meth ($(grep -vc '^@' "$W/meth-pe.def.body") pe records)"
+
+# The seed index resampled to one row in 16 (what a --low-memory refusal suggests for an
+# index it cannot hold) gives the same records. Last use of the --meth index.
+"$BWA_MEM3" re-sa -u 4 "$W/ref.fa.meth" > "$W/resa-meth.log" 2>&1 || {
+    cat "$W/resa-meth.log" >&2
+    fail "re-sa -u 4 on the --meth seed index"
+}
+"$BWA_MEM3" re-sa "$W/ref.fa.meth" 2>&1 | grep -qF 'SA sample rate 1/16' \
+    || fail "the --meth seed index is not sampled 1 row in 16 after re-sa -u 4"
+for mode in se pe; do
+    run "meth-$mode.u4" flag 4 "$mode" --meth
+    same "meth-$mode.def" "meth-$mode.u4"
+done
+ok "--meth --compact-occ on a seed index resampled with re-sa -u 4 byte-identical to --meth"
 
 # `index` never reads BWA3_COMPACT_OCC: the files match a build without it.
 mkdir -p "$W/idx-env"
