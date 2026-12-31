@@ -53,6 +53,8 @@ at runtime via `__builtin_cpu_supports`. Non-kernel TUs compile once at
 `BASELINE_ARCH` (default `avx2` since PR #84). See
 [Single-binary SIMD dispatch (x86)](launcher.md) for the full design.
 
+#### Function alignment
+
 Every x86 build (multi-tier or single-tier) also compiles bwa-mem3's own
 C and C++ sources, and the test objects built with the same flags, with
 `-falign-functions=64` (`CODE_ALIGN_FLAGS`, see [Build knobs](#build-knobs)).
@@ -63,6 +65,23 @@ compiler makes itself (static-initializer, TLS-init and OpenMP reduction
 thunks) keep the default alignment, as do libsais, the vendored libraries
 and every arm64 build. In the default multi-tier binary (Linux x86-64,
 clang 19.1.7, full LTO) the padding costs about 16 KB (+0.6% `.text`).
+
+The hot SIMD kernels' loops are sensitive to their position against 64-byte fetch blocks. At the
+compiler's default 16-byte function alignment that position follows link order, so a commit that
+only grows an unrelated function can move a kernel and change its speed with byte-identical
+instructions. With the flag a function's address still moves when earlier code grows, but only in
+64-byte steps. The flag covers every function, not only the kernel sources, because the hot
+non-kernel functions (seeding, chaining, SAM formatting) shift the same way. It affects code
+placement only: the instructions are unchanged.
+
+- Measured on a Zen 3 host (EPYC 7R13, AVX2 tier, clang 19.1.7, hg38, 5M-pair WGS slice, `-t 16`):
+  a change confined to the seeding code moved the AVX2 mate-rescue kernel from a 64-byte-aligned
+  start to 32 mod 64, and mate rescue took 7% more time (0.6% more whole-run CPU). With the flag on
+  both builds the difference was gone.
+- The flag against no flag, same-host A/B on each x86 tier (Zen 4 AVX-512BW and forced AVX2,
+  Sapphire Rapids AVX-512BW, Zen 3 AVX2; clang 19.1.7, hg38 5M-read WGS runs): whole-run CPU moved
+  by less than 0.4% on Zen 4 and Sapphire Rapids, about the size of the identical-binary A/A. On
+  Zen 3 three runs disagreed (-0.6% to +0.7% paired-end; one `--meth` run +1.5%).
 
 ### Single-tier x86 builds
 
@@ -148,6 +167,31 @@ make lto-build LTO_ARCH=avx2                   # explicit arch
 make lto-clean
 ```
 
+`lto-build` compiles with `-j1`, whatever `-j` it is given, and only its link is parallel (with GCC,
+`-flto=<cores>`). This works around a failure of GCC LTO under Docker BuildKit
+([#121](https://github.com/fg-labs/bwa-mem3/issues/121)), seen on every linux/amd64 build but not on
+linux/arm64:
+
+```text
+make[2]: *** write jobserver: Bad file descriptor.  Stop.
+lto-wrapper: fatal error: make returned 2 exit status
+```
+
+GNU make 4.3 passes its jobserver to sub-makes as a pair of pipe file descriptors named in
+`MAKEFLAGS`. In the chain `make` → `gcc -flto` → `lto-wrapper` → `make`, GCC marks descriptors it does
+not recognise close-on-exec, so the last `make` finds the numbers in `MAKEFLAGS` but the descriptors
+closed. With `-j1` no jobserver is advertised, and `lto-wrapper`'s `make` opens its own for the
+parallelism `-flto=<cores>` asks for. These do not help:
+
+- `-flto=auto`: GCC 12 still tries to use the jobserver.
+- `-flto=<cores>` alone: `lto-wrapper`'s `make` still inherits `MAKEFLAGS`.
+- Clearing `MAKEFLAGS` and giving the inner make its own `-j<cores>`: its new descriptors are closed the
+  same way.
+
+`--jobserver-style=fifo` (GNU make 4.4 and later) would avoid the problem, but Debian Bookworm ships make
+4.3. The serial compile makes the build slower; the link stays parallel. The result is the same as
+without `-j1`. Clang's `-flto=thin` does not use the make jobserver and is not affected.
+
 ### Compute-only profile binary
 
 Used when profiling CPU hotspots without I/O noise. The `-DDISABLE_OUTPUT` flag short-circuits all BAM/SAM write paths and the file-open / header-emit step, so only alignment work contributes to wall time.
@@ -169,7 +213,7 @@ make profile-clean
 | `COVERAGE` | _(unset)_ | Set to enable `--coverage` at `COVERAGE_OPT` for gcov line-level coverage |
 | `COVERAGE_OPT` | `-O0` | Optimization level of a `COVERAGE=1` build. `-O0` maps gcov lines 1:1 to source; CI's coverage job uses `-O1`, which runs the tests faster but reports some inlined lines and small functions under their caller |
 | `LTO` | `auto` | Link-time optimization: `auto`, `thin`, `full` or `off` (see [Link-Time Optimization](#link-time-optimization-lto)) |
-| `CODE_ALIGN_FLAGS` | `-falign-functions=64` on x86, empty on arm64 | Function alignment for bwa-mem3's own C and C++ sources (see [the x86 build](#single-multi-tier-x86-build-default-on-x86)). `make CODE_ALIGN_FLAGS=` builds with the compiler's default alignment; set it on the `make` command line, since a value in the environment is ignored. A command-line `CXXFLAGS` replaces it for the non-kernel C++ sources, as it does their `-O3` |
+| `CODE_ALIGN_FLAGS` | `-falign-functions=64` on x86, empty on arm64 | Function alignment for bwa-mem3's own C and C++ sources (see [Function alignment](#function-alignment)). `make CODE_ALIGN_FLAGS=` builds with the compiler's default alignment; set it on the `make` command line, since a value in the environment is ignored. A command-line `CXXFLAGS` replaces it for the non-kernel C++ sources, as it does their `-O3` |
 | `PGO` | `auto` | Profile-guided optimization from the committed `pgo/<arch>.profdata`: `auto`, `on` or `off` (see [Profile-Guided Optimization](#profile-guided-optimization-pgo)) |
 | `PGO_EXCLUDE` | `src/fm_index_writer.cpp` | C++ sources compiled without the committed profile, each spelled `src/<name>.cpp` (any other entry fails): each one's unsuffixed object and, for a kernel source on x86, its per-tier copies. Empty profiles every other source (on x86, `src/ksw.o` and `src/sam_encode.o` stay unprofiled) |
 | `PGO_WARN` | _(unset)_ | `1` shows clang's per-function warnings for a stale committed profile, silenced by default, including the ones clang hides by default (templates and inline functions on ELF, and functions with no profile at all) |
@@ -183,6 +227,10 @@ make profile-clean
 | `EXTRA_CFLAGS` | _(empty)_ | Appended last to the C flags of the FASTQ reader and of the batched suffix sort (`-g -O3` plus the arch flags), e.g. `EXTRA_CFLAGS=-O0` to debug them; forwarded through the PGO targets and `lto-build` |
 | `CPPFLAGS` | _(environment)_ | Preprocessor flags from the environment, e.g. a packager's `-D_FORTIFY_SOURCE=2`; the Makefile appends its own defines to them. Any `-O` level in an environment `CPPFLAGS` (conda-forge's compiler activation exports `-O2` there) is stripped, so the Makefile's per-target levels win: `-O3` for the aligner, `-O1` under `ASAN`/`MSAN`, and `COVERAGE_OPT` under `COVERAGE=1`. Set the optimization level with `EXTRA_CXXFLAGS` / `EXTRA_CFLAGS` instead. A `-DNDEBUG` in `CPPFLAGS` (conda's has one) is stripped too (the single-token spellings `-DNDEBUG` and `-DNDEBUG=<v>` only), so plain `assert()` calls stay live in packaged builds as in every other build of this repository without an explicit opt-out; to build bwa-mem3's own sources without them on purpose, pass `EXTRA_CXXFLAGS=-DNDEBUG` (plus `EXTRA_CFLAGS=-DNDEBUG` for the C sources), which is not filtered (`xassert()` stays live either way). The opt-out does not reach the bundled htslib, which is configured with the filtered `CPPFLAGS` and so keeps its own asserts; a package that links a system htslib (Bioconda uses conda-forge's) is unaffected. Pass it in the environment, not as `make CPPFLAGS=...`: a command-line value replaces every define the Makefile adds itself (`-DENABLE_PREFETCH`, `-DUSE_MIMALLOC=1`, the sse2neon `-D__SSE*__` shims, `-DCACHE_LINE_BYTES`, ...), and reaches `test/Makefile` unfiltered |
 | `CXX` | `c++` | Compiler. Paired `CC` is auto-derived from `CXX` for libsais and bwa-mem3's own C sources. |
+
+Settings that the top-level `Makefile` and `test/Makefile` share (platform detection, the
+Homebrew prefix lookup, the ARM defaults, the sse2neon defines) are in `common.mk`, which both
+include.
 
 ## Incremental builds and header dependencies
 

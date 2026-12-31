@@ -88,6 +88,7 @@ full_paths=(
     'test/guarded_seq_test_util.h'
     'Makefile'
     'test/Makefile'
+    'common.mk'
     '.github/actions/install-clang-19/*'
     '.github/workflows/ci.yml'
     '.github/scripts/ci-depth.sh'

@@ -11,7 +11,7 @@
 # library on a first build, make deleted the installed htslib and built the
 # bundled htslib and mimalloc.
 #
-# Runs in a scratch tree (the real Makefile, empty sources, stub build tools that
+# Runs in a scratch tree (the real Makefile and common.mk, empty sources, stub build tools that
 # record that they ran), so nothing is compiled and the real tree is not touched.
 #
 # Inputs:
@@ -26,7 +26,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tree="$tmp/tree"
 mkdir -p "$tree/src" "$tree/ext/htslib/htslib" "$tree/ext/mimalloc/include" "$tmp/bin" "$tmp/prefix"
-cp Makefile version.txt "$tree/"
+cp Makefile common.mk version.txt "$tree/"
 for f in src/*.c src/*.cpp; do
     : > "$tree/$f"
 done

@@ -25,14 +25,14 @@ PGO: x86_64-0123456789ab
 | Value | Behaviour |
 |---|---|
 | `auto` (default) | use the committed profile when the toolchain can; otherwise build without it |
-| `on` | use it, and fail at parse time if it cannot be used |
+| `on` | use it, and fail at parse time if it cannot be used (clean-only goals never resolve it) |
 | `off` | build without it |
 
 `PGO=auto` uses the profile only when every one of these holds:
 
 - the goal builds something (clean-only goals resolve to off);
 - not `ASAN=1`, `MSAN=1` or `COVERAGE=1`;
-- neither `CXXFLAGS` (command line or environment, as the compile lines expand it, so a flag named through a variable counts) nor `EXTRA_CXXFLAGS` carries a profile flag of its own, in any spelling: `-fprofile-*`, `-fno-profile-*`, `-fcs-profile-*` or `-fauto-profile` (`pgo-generate`, `pgo-use`, a hand-made PGO or sample-profile build); otherwise the committed profile's `-fprofile-use`, which comes later on the compile line, would override it;
+- neither `CXXFLAGS` (command line or environment, as the compile lines expand it, so a flag named through a variable counts) nor `EXTRA_CXXFLAGS` carries a profile flag of its own, in any spelling: `-fprofile-*`, `-fno-profile-*`, `-fcs-profile-*` or `-fauto-profile` (`pgo-generate`, `pgo-use`, a hand-made PGO or sample-profile build); otherwise the committed profile's `-fprofile-use`, which comes later on the compile line, would override it or clash with a sample profile;
 - not macOS (the profiles are trained and measured on Linux; `PGO=on` still forces them with an LLVM clang, such as Homebrew's, but not with Apple clang);
 - `CXX` is LLVM clang, not GCC or Apple clang (the profiles are clang profiles);
 - there is a committed profile for the target architecture (`$(CXX) -dumpmachine`, which sees a `--target=<triple>` or `-target <triple>` in `CXXFLAGS`, from the command line or the environment, or in `EXTRA_CXXFLAGS`);
@@ -56,7 +56,7 @@ The committed profiles are what make PGO the default for a build from source: a 
 
 ### Profiles that are older than the source
 
-A profile keeps working as the source changes. For every function whose control flow changed since training, clang drops that function's counts (a "hash mismatch") and compiles it as it would without PGO. The rest of the program keeps the benefit. These warnings are silenced in normal builds; `PGO_WARN=1` shows them.
+A profile keeps working as the source changes. For every function whose control flow changed since training, clang drops that function's counts (a "hash mismatch") and compiles it as it would without PGO. The rest of the program keeps the benefit. These warnings are silenced in normal builds; `PGO_WARN=1` shows them for the objects a build recompiles (all of them in a clean build; the flag does not force a rebuild).
 
 `make pgo-check` rebuilds the default binary with the warnings on, lists every function whose profile is stale, and fails when there are more than `PGO_STALE_MAX` (default 0), pointing to [the refresh recipe](#refreshing-the-committed-profiles). It turns on two warnings clang hides by default: the stale profile of a function in a COMDAT (templates and inline functions on ELF), and a function with no profile at all. Only stale functions (of either kind: COMDAT or not) count against the limit. A function that has no profile was added or renamed since training (a hash mismatch can only be reported for a function the profile still names), so pgo-check lists those separately, without failing on them; on x86 the list also holds the unsuffixed kernel objects' functions, which the binary does not link. CI runs it when the release PR is in the merge queue (recognised by its change to `version.txt`), on the commit that will be tagged and before the tag exists, on both profiles (the x86-64 one on the canonical Linux x86-64 row, the aarch64 one on the Linux arm64 row), so a stale profile drops the release PR from the queue. CI skips its jobs on the release PR itself, so run `make pgo-check` before queueing it. The release workflow runs it again on the x86-64 tarball build after the tag exists, where a stale profile would leave the tag without a tarball until a new release; refresh the profiles before the release PR merges.
 

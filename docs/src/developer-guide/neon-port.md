@@ -80,7 +80,7 @@ as it stands, including the committed profiles and their measured effect on Linu
 - `src/simd_compat.h` — sse2neon integration, aligned allocation, `_mm_movemask_epi16`
 - `src/fastmap.cpp` — L2 cache detection, `HTStatus()` platform report (ARM; P/E cores and L2 on macOS)
 - `src/macro.h` — `BATCH_SIZE` and `CACHE_LINE_BYTES` tuning for Apple Silicon
-- `Makefile` — `arm64` target, sse2neon flags, Accelerate linkage, PGO targets
+- `Makefile` and `common.mk` — `arm64` target, sse2neon flags, Accelerate linkage, PGO targets
 
 ---
 

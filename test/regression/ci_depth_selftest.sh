@@ -154,6 +154,10 @@ make_pr sparse_cpp src/bwa_sparse_buf.cpp
 run_depth "$work/sparse_cpp" pull_request
 check "src/bwa_sparse_buf.cpp" "$work/sparse_cpp" full "  src/bwa_sparse_buf.cpp"
 
+make_pr common_mk common.mk
+run_depth "$work/common_mk" pull_request
+check "common.mk" "$work/common_mk" full "  common.mk"
+
 make_pr control src/bwa.cpp
 run_depth "$work/control" pull_request
 check "src/bwa.cpp (not a kernel path)" "$work/control" light \
@@ -401,4 +405,4 @@ if [[ $failures -gt 0 ]]; then
     echo "FAIL: ci_depth_selftest ($failures case(s) failed, listed above; the workflow checks count as one)" >&2
     exit 1
 fi
-echo "PASS: ci_depth_selftest (7 depth cases: submodule bump, with and without ignore = all; both allocator files; a light control; merge_group; a single-parent HEAD. Workflows: job conditions, triggers, release-pr-rows, pgo-check, concurrency groups)"
+echo "PASS: ci_depth_selftest (8 depth cases: submodule bump, with and without ignore = all; both allocator files; common.mk; a light control; merge_group; a single-parent HEAD. Workflows: job conditions, triggers, release-pr-rows, pgo-check, concurrency groups)"
