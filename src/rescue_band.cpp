@@ -267,7 +267,7 @@ struct rb_global_stats {
     std::atomic<uint64_t> cells_req{0}, cells_pad{0}, hull_cells{0}, groups{0}, planned_no{0}, comp_cap{0}, tight{0}, lazy{0};
     std::atomic<uint64_t> p1_band{0}, p1_kswv{0}, p1_guard{0}, p1_cells_pad{0}, p1_wpad{0}, groups512{0};
 #if RB_SINGLE
-    std::atomic<uint64_t> single_dec{0}, single_full{0};
+    std::atomic<uint64_t> single_dec{0}, single_full{0}, linked{0}, linked_qe{0};
 #endif
     ~rb_global_stats()
     {
@@ -278,7 +278,7 @@ struct rb_global_stats {
                         "pass1_banded=%llu pass1_kswv=%llu pass1_guard_fallback=%llu pass1_cells_padded=%llu "
                         "pass1_width_pad=%llu lazy_floor_planned=%llu groups512=%llu"
 #if RB_SINGLE
-                        " single_declined=%llu single_full=%llu"
+                        " single_declined=%llu single_full=%llu linked=%llu linked_qe=%llu"
 #endif
                         "\n",
                 (unsigned long long)parents, (unsigned long long)tight, (unsigned long long)planned_no,
@@ -290,7 +290,8 @@ struct rb_global_stats {
                 (unsigned long long)p1_cells_pad, (unsigned long long)p1_wpad, (unsigned long long)lazy,
                 (unsigned long long)groups512
 #if RB_SINGLE
-                , (unsigned long long)single_dec, (unsigned long long)single_full
+                , (unsigned long long)single_dec, (unsigned long long)single_full, (unsigned long long)linked,
+                (unsigned long long)linked_qe
 #endif
                 );
     }
@@ -901,6 +902,7 @@ void RescueBandBatch::link_windows(const SeqPair *pairs, int nb)
         const int64_t rows = y.rb - x.rb + rb_max_span(sc_, x.len2);
         if (rows >= x.len1) continue;
         x.rows = (int)rows;
+        stats_.linked++;
         rb_band &b = bands_[recs_[regid2parent_[pairs[x.i].regid]].b0];
         b.r1 = b.dhi = x.rows - 1;
         for (size_t j = k + 1; j < wins_.size() && wins_[j].mate == x.mate && wins_[j].rb < x.rb + x.len1; j++) {
@@ -946,6 +948,7 @@ void RescueBandBatch::merge_windows()
         bands_.push_back(b);
         p.keep_at = 0;
         r2buf_.push_back(x.i);
+        stats_.linked_qe++;
     }
 }
 #endif
@@ -986,6 +989,7 @@ void RescueBandBatch::reset()
         g_rb_stats.groups512 += stats_.groups512;
 #if RB_SINGLE
         g_rb_stats.single_dec += stats_.single_dec; g_rb_stats.single_full += stats_.single_full;
+        g_rb_stats.linked += stats_.linked; g_rb_stats.linked_qe += stats_.linked_qe;
 #endif
         stats_ = rescue_band_stats();
     }

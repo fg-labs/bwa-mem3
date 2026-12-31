@@ -226,6 +226,7 @@ struct rescue_band_stats {
     uint64_t groups512 = 0;   // lane groups (either pass) run on the 64-lane AVX-512BW kernel
 #if RB_SINGLE
     uint64_t single_dec = 0, single_full = 0;   // one-band parents: declined hulls, N-free FULL windows
+    uint64_t linked = 0, linked_qe = 0;   // windows link_windows shortened, and those given a second band
 #endif
 };
 

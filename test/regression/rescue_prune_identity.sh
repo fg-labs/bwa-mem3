@@ -32,6 +32,10 @@
 #                           single_full > 0 (single), single_declined > 0 (declined) and
 #                           both 0 (single0); elsewhere the legs run kswv and only the
 #                           output is compared
+#   tandem.fa, -I 400,50,600,200, BWA3_RESCUE_PRUNE_MAX_HITS=1
+#                        -> several overlapping whole windows per mate, whose shared rows
+#                           aarch64 aligns once: its linked (windows shortened) and
+#                           linked_qe (query end recovered by a second band) must be > 0
 #
 # The unit tests pin the filter's decisions against ksw_align2; this pins the
 # plumbing around them, which no unit test reaches: the not-enqueued sentinel
@@ -308,16 +312,42 @@ def conv(recs, f, t):
     return ''.join(out)
 with open('m1.fq', 'w') as f: f.write(conv(r1, 'C', 'T'))
 with open('m2.fq', 'w') as f: f.write(conv(r2, 'G', 'A'))
+
+# A tandem repeat, its unit longer than the chaining bandwidth, so that an anchor in it places at
+# several copies whose rescue windows for one mate overlap. Every other mate lies just past the
+# repeat, where the end of an earlier window cuts it and only a later one holds its best end.
+unit = [rnd.choice('ACGT') for _ in range(120)]
+tan = [rnd.choice('ACGT') for _ in range(3000)]
+for _ in range(12):
+    copy = list(unit)
+    i = rnd.randrange(120)
+    copy[i] = mism(copy[i])
+    tan += copy
+tan = ''.join(tan + [rnd.choice('ACGT') for _ in range(3000)])
+with open('tandem.fa', 'w') as f:
+    f.write('>chrT\n' + tan + '\n')
+del r1[:], r2[:]
+for k in range(200):
+    p = rnd.randint(4190, 4290) if k % 2 else rnd.randint(2800, 4190)
+    mate = list(tan[p+INS-RL:p+INS])
+    i = rnd.randint(3, 10)
+    while i < RL:
+        mate[i] = mism(mate[i])
+        i += rnd.randint(9, 17)
+    pair('t%d' % k, tan[p:p+RL], ''.join(mate))
+with open('t1.fq', 'w') as f: f.write(''.join(r1))
+with open('t2.fq', 'w') as f: f.write(''.join(r2))
 PY
 
-"$BIN" index ref.fa > /dev/null 2>&1 || fail "index nonzero exit"
+for f in ref.fa tandem.fa; do "$BIN" index "$f" > /dev/null 2>&1 || fail "index $f nonzero exit"; done
 
 MEM_OPTS=()       # extra `mem` options for the legs that follow; set per block
 FQS=(r1.fq r2.fq) # the leg's read pair; the --meth legs switch to the bisulfite pair
+REF=ref.fa        # the leg's reference; the tandem legs switch it
 run_leg() {       # $1 = threads, $2 = output stem, rest = env assignments
     local t="$1" stem="$2"
     shift 2
-    env "$@" "$BIN" mem ${MEM_OPTS[@]+"${MEM_OPTS[@]}"} -t "$t" ref.fa "${FQS[@]}" 2> "$stem.err" \
+    env "$@" "$BIN" mem ${MEM_OPTS[@]+"${MEM_OPTS[@]}"} -t "$t" "$REF" "${FQS[@]}" 2> "$stem.err" \
         | grep -v '^@PG' > "$stem.sam" || fail "leg $stem nonzero exit"
     [ "$(grep -cv '^@' "$stem.sam" || true)" -gt 0 ] || fail "leg $stem produced no alignment records"
 }
@@ -416,6 +446,24 @@ case "$floor" in
             || fail "BWA3_RESCUE_BAND_SINGLE=0 still ran jobs as one band (declined $s0d, full $s0f)"
         ;;
 esac
+
+# Overlapping whole windows of one mate (aarch64 aligns their shared rows once, link_windows).
+MEM_OPTS=(-I "400,50,600,200") FQS=(t1.fq t2.fq) REF=tandem.fa
+run_leg 4 tandem_full "${REF_ENV[@]}"
+run_leg 4 tandem BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_PRUNE_MAX_HITS=1
+if ! cmp -s tandem_full.sam tandem.sam; then
+    echo "FAIL: overlapping whole windows of one mate differ from the reference rescue:" >&2
+    diff tandem_full.sam tandem.sam | head -20 >&2 || true
+    exit 1
+fi
+if [ "$floor" = neon ]; then
+    for f in linked linked_qe; do
+        v=$(band_stat tandem.err "$f")
+        tandem_note="${tandem_note:-}; $f=$v"
+        [ "${v:-0}" -gt 0 ] || fail "no overlapping window took the $f path on the tandem fixture"
+    done
+fi
+MEM_OPTS=() FQS=(r1.fq r2.fq) REF=ref.fa
 
 # The x86 filter's wider stages (BWA3_RESCUE_PRUNE_WIDE, src/rescue_prune_x86.h): a bit mask whose
 # default depends on the host (768, the 256-bit stages, everywhere; plus 7 on Intel Sapphire Rapids
@@ -1086,4 +1134,4 @@ p1stats="$(grep '^\[RESCUE_BAND\]' prune.t1.err || true)"
 p1=$(printf '%s\n' "$p1stats" | tr ' ' '\n' | sed -n 's/^pass1_banded=//p')
 [ "${p1:-0}" -gt 0 ] || fail "no banded pass-1 (start recovery) job at the defaults: $p1stats"
 
-echo "PASS: rescue_prune_identity (11-op cell, NEON-form defaults, dedup shortcuts, hull, pruned and banded == reference at -t 1 and -t 4; $dstats$tier_note$k25_note$wide_note$sc_note; $stats; $bstats)"
+echo "PASS: rescue_prune_identity (11-op cell, NEON-form defaults, dedup shortcuts, hull, pruned and banded == reference at -t 1 and -t 4; $dstats$tier_note$k25_note$wide_note$sc_note${tandem_note:-}; $stats; $bstats)"

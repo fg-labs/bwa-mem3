@@ -2341,6 +2341,8 @@ jobs:
           BWA3_RESCUE_BAND_COST=100000000 RB_SCORING=random ./rescue_band_harness eq 70000 39
           RB_SINGLE=1 ./rescue_band_harness eq 30000 40
           BWA3_RESCUE_BAND_COST=1 RB_SINGLE=1 ./rescue_band_harness eq 30000 41
+          RB_LAZY=1 RB_SINGLE=1 ./rescue_band_harness eq 30000 48
+          BWA3_RESCUE_BAND_COST=1 RB_LAZY=1 RB_SINGLE=1 ./rescue_band_harness eq 30000 49
           EOF
           # Without the full kernel sweep, each run keeps its configuration and
           # seed and takes a fifth of its jobs, at least two batches, or three
