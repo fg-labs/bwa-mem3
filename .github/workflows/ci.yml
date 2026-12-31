@@ -2651,6 +2651,13 @@ jobs:
           PIXI_MANIFEST="$GITHUB_WORKSPACE/test/holodeck/pixi.toml" \
           bash test/regression/preset_bwa_parity.sh
 
+      - name: convert-index matches index (generated small references, bwa)
+        # Any bwa 0.7.x writes the same index files, so the apt bwa the chr22
+        # fixture uses will do.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" BWA=bwa \
+          bash test/regression/convert_index.sh
+
       - name: SIMD tier parity (avx2 vs avx512bw, chr22)
         # One binary must emit byte-identical SAM whichever usable kernel tier it
         # dispatches. Scope is avx2/avx512bw: there is no batched kswv kernel
@@ -3788,7 +3795,7 @@ jobs:
       - name: Install dependencies
         uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
         with:
-          packages: zlib1g-dev libdeflate-dev autoconf automake ccache samtools
+          packages: zlib1g-dev libdeflate-dev autoconf automake ccache samtools bwa
           version: 1.0
 
       # gcovr comes from PyPI at a pinned version, not apt: the runner's apt
@@ -3974,6 +3981,14 @@ jobs:
         # This regression forces that path on small references with
         # BWA_INDEX_SA_BLOCK, so its counters land in libbwa.a's .gcda files.
         run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/index_batched_sort.sh
+
+      - name: Run the convert-index regression with coverage
+        # Nothing else runs src/bwa_index_convert.cpp, which needs a bwa index.
+        # The failed-write leg is skipped (CONVERT_INDEX_FSIZE=0): its 4 KiB cap
+        # would also truncate the .gcda files the process writes at exit.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" BWA=bwa CONVERT_INDEX_FSIZE=0 \
+          bash test/regression/convert_index.sh
 
       - name: Run the long rescue window regression
         # mem_matesw_batch_pre routes a rescue window kswv cannot hold

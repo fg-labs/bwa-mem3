@@ -1,0 +1,15 @@
+Usage: bwa-mem3 convert-index [-u INT] [-t INT] [--force] <idxbase>
+
+Write <idxbase>.bwt.2bit.64 from an index built by the original `bwa index`
+(<idxbase>.bwt and <idxbase>.sa), without the FASTA and without rebuilding.
+The .pac, .ann and .amb files are shared by both indexes and are not changed,
+and `bwa` can still use its own index. The result is byte-identical to
+`bwa-mem3 index` over the same packed reference; the whole BWT is checked
+against the .sa and .pac before anything is published.
+
+  -u INT             SA sample rate 1/(1<<INT), in [0,6] [3]
+  -t, --threads INT  worker threads [auto: detected cores, cgroup-aware]
+      --force        replace an existing <idxbase>.bwt.2bit.64
+  -h, --help         print this help message and exit
+
+The write is atomic (temp file + rename).

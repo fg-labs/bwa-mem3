@@ -52,9 +52,12 @@ expect roughly 11 GB total across all four files.
 >   at the same one. See the migration guide for what `--force` removes and
 >   why a new prefix is the safer choice.
 > - **From `bwa` (v1):** a `bwa index` uses a different FM-index format
->   (`.bwt` / `.sa`) and **cannot** be reused — run `bwa-mem3 index --force ref.fa`
->   to rebuild (the FASTA is unchanged; `--force` replaces the `bwa` `.amb`,
->   `.ann` and `.pac`), or build at a new prefix with `-p`.
+>   (`.bwt` / `.sa`), which `mem` cannot read. Convert it with
+>   [`bwa-mem3 convert-index ref.fa`](../cli/convert-index.md), which writes
+>   `ref.fa.bwt.2bit.64` beside the `bwa` files and shares their `.amb`, `.ann`
+>   and `.pac` ([#1049](https://github.com/fg-labs/bwa-mem3/pull/1049)). Or
+>   rebuild from the FASTA with `bwa-mem3 index --force ref.fa` (`--force`
+>   replaces those three files), or at a new prefix with `-p`.
 >
 > See [Coming from bwa or bwa-mem2](../getting-started/migrating.md).
 

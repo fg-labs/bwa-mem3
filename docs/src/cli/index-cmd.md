@@ -241,6 +241,7 @@ A rebuild with `--force` removes an existing `<idxbase>.tsa16` (and, with `--met
 
 **See also:**
 [User Guide — Indexing the reference](../user-guide/indexing.md) ·
+[CLI Reference — convert-index](convert-index.md) ·
 [CLI Reference — mem](mem.md) ·
 [CLI Reference — shm](shm.md) ·
 [CLI Reference — re-sa](re-sa.md) ·

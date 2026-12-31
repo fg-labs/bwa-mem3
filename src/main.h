@@ -41,6 +41,7 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 #include "fastmap.h"
 
 int bwa_index(int argc, char *argv[]);
+int main_convert_index(int argc, char *argv[]);
 int main_resa(int argc, char *argv[]);
 int main_tsa16(int argc, char *argv[]);
 int main_pestat(int argc, char *argv[]);

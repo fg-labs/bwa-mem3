@@ -74,9 +74,10 @@ Bwt2bitLayout fmi_bwt2bit_layout(int64_t ref_seq_len, int sa_compx);
 // `#pragma omp parallel num_threads(T)` which would otherwise nest a fresh
 // team of size T inside the caller's region, regardless of
 // OMP_NESTED / OMP_MAX_ACTIVE_LEVELS. The same holds for
-// write_fm_index_blockbwt. The current call sites (libsais_build_fm_index, after
-// `libsais_gsa_omp` has joined, and build_by_blocks, after blockbwt_build has)
-// satisfy this; future callers must too.
+// write_fm_index_blockbwt and write_fm_index_sampled. The current call sites
+// (libsais_build_fm_index, after `libsais_gsa_omp` has joined; build_by_blocks,
+// after blockbwt_build has; bwa_index_convert, after its checks have) satisfy
+// this; future callers must too.
 void write_fm_index_streaming(const char* out_path,
                               const uint8_t* buf,
                               const void* sa,
@@ -90,6 +91,34 @@ void write_fm_index_streaming(const char* out_path,
 // The same file from a finished blockbwt. Its sa_bit is the SA sample-rate shift.
 void write_fm_index_blockbwt(const char* out_path, const blockbwt_t* b,
                              int64_t* out_sentinel_index, int num_threads);
+
+// A BWT that its owner decodes, for write_fm_index_sampled. base() is a row's
+// base (A=0..T=3, sentinel=4). bases64() gives the bases of rows [row, row+64)
+// at two bits each, the first row's in the top of w[0], or returns false (the
+// sentinel is among them, or they are too near the end) and base() is asked.
+struct BwtRows {
+    virtual uint8_t base(int64_t row) const = 0;
+    virtual bool bases64(int64_t row, uint64_t w[2]) const = 0;
+protected:
+    ~BwtRows() = default;
+};
+
+// A suffix-array value (below 2^39) split into the two fields the file stores,
+// and joined again.
+static inline void fmi_split_sa(int64_t sa, uint8_t* hi, uint32_t* lo) {
+    *hi = (uint8_t)(sa >> 32);
+    *lo = (uint32_t)sa;
+}
+static inline int64_t fmi_join_sa(uint8_t hi, uint32_t lo) { return (int64_t)hi << 32 | lo; }
+
+// The same file from a BWT in another layout (convert-index: a bwa .bwt) whose
+// suffix-array samples are already split as on disk: row r << sa_compx has
+// suffix fmi_join_sa(sa_hi[r], sa_lo[r]). `pac_len`, `count` and the threading
+// contract are write_fm_index_streaming's. The file is published with permission
+// bits `publish_mode`, where the two writers above use 0644 less the umask.
+void write_fm_index_sampled(const char* out_path, const BwtRows& bwt, int64_t pac_len,
+                            const int64_t count[5], const uint8_t* sa_hi, const uint32_t* sa_lo,
+                            int sa_compx, int num_threads, int publish_mode);
 
 // Rewrite an existing .bwt.2bit.64 with a resampled SA sample table, reusing
 // the already-materialised cp_occ block and header of the source index. Unlike

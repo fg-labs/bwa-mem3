@@ -39,6 +39,7 @@
 - [CLI Reference]()
   - [Overview](cli/overview.md)
   - [index](cli/index-cmd.md)
+  - [convert-index](cli/convert-index.md)
   - [mem](cli/mem.md)
   - [shm](cli/shm.md)
   - [re-sa](cli/re-sa.md)

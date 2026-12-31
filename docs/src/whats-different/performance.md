@@ -240,7 +240,9 @@ instead of the sais-lite (Yuta Mori saisxx) library that bwa-mem2 inherited.
 libsais is actively maintained, supports OpenMP-parallel induced sorting, and
 produces a byte-identical FM-index. An index built by `bwa-mem2 index` is read
 without re-indexing; a `bwa` (v1) index uses a different format and must be
-rebuilt with `bwa-mem3 index` (see
+converted with [`bwa-mem3 convert-index`](../cli/convert-index.md)
+([#1049](https://github.com/fg-labs/bwa-mem3/pull/1049)) or rebuilt with
+`bwa-mem3 index` (see
 [Coming from bwa or bwa-mem2](../getting-started/migrating.md)).
 
 For a human reference (GRCh38 + decoys), libsais reduces indexing wall time

@@ -3,23 +3,28 @@
 bwa-mem3's **command line is a drop-in for `bwa mem` (the original BWA) and
 `bwa-mem2`** — same subcommand, same flags, same FASTQ inputs. The one catch is
 the index: a `bwa-mem2` index is reused as-is, but a `bwa` (v1) index must be
-rebuilt once (different format) before that unchanged command line applies.
+converted once (different format) before that unchanged command line applies.
 Three things are worth knowing before you switch.
 
-## 1. Rebuild the index (bwa) — or reuse it (bwa-mem2)
+## 1. Convert the index (bwa) — or reuse it (bwa-mem2)
 
 bwa-mem3 uses the bwa-mem2 index format (`ref.fa.bwt.2bit.64` + `ref.fa.pac`,
 read on demand via *pac-fetch*).
 
 - **Coming from `bwa` (v1):** your `bwa index` files use a **different**
-  FM-index format (`.bwt` / `.sa`) and **cannot be used**. Rebuild once — it
-  leaves your FASTA untouched:
+  FM-index format (`.bwt` / `.sa`), which `mem` cannot read. Convert them once
+  ([#1049](https://github.com/fg-labs/bwa-mem3/pull/1049)):
 
   ```bash
-  bwa-mem3 index --force ref.fa
+  bwa-mem3 convert-index ref.fa
   ```
 
-  The `bwa` index's `.amb`, `.ann` and `.pac` share names with bwa-mem3's, so
+  This writes `ref.fa.bwt.2bit.64` beside the `bwa` files, which stay as they
+  are and stay usable by `bwa`. It needs neither the FASTA nor the memory of a
+  build; see [`convert-index`](../cli/convert-index.md).
+
+  To rebuild from the FASTA instead, run `bwa-mem3 index --force ref.fa`. The
+  `bwa` index's `.amb`, `.ann` and `.pac` share names with bwa-mem3's, so
   `index` stops with `output exists` unless `--force` lets it replace them
   (`.bwt` and `.sa` are left alone). If you still need the `bwa` index, build
   at a new prefix instead (`bwa-mem3 index -p ref-mem3 ref.fa`) and align
@@ -154,7 +159,7 @@ bwa-mem3 mem -t 16 -K 100000000 ref.fa R1.fq.gz R2.fq.gz > mem3.sam
 ## Recommended migration sequence
 
 1. **Install** bwa-mem3 — see [Installation](installation.md).
-2. **Index** (rebuild from `bwa`, or reuse a `bwa-mem2` index — see above).
+2. **Index** (convert from `bwa`, or reuse a `bwa-mem2` index — see above).
 3. **Run the drop-in profile first** — no extra flags — and validate against
    your current pipeline so the only changed variable is the binary.
 4. **Then opt into the recommended profile** (`-m 10 -y 0`) for bwa-mem3's best
