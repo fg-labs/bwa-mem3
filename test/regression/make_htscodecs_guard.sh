@@ -13,7 +13,7 @@
 # from the cause.
 #
 # The check drives the Makefile's standalone entry point for the guard
-# (`make check-htscodecs-fragment`, the same statement the $(HTS_LIB) recipe
+# (`make check-htscodecs-fragment`, the same statement the $(HTS_BUNDLED_LIB) recipe
 # runs before and after its htslib sub-make): it must pass on the healthy
 # tree, fail with the restore hint once the fragment is overwritten the way
 # htslib's recipe overwrites it, and pass again after the fragment is put

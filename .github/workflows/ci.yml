@@ -1930,6 +1930,11 @@ jobs:
         if: matrix.canonical == true
         run: bash test/regression/make_clean_test_binaries.sh
 
+      - name: Makefile leaves installed htslib and mimalloc alone
+        # Self-contained: it runs make in a scratch tree with stub build tools.
+        if: matrix.canonical == true
+        run: bash test/regression/make_external_libs.sh
+
       - name: Makefile LTO mode resolution
         # Drives `make -s print-BWA_LTO_MODE`, including small archive/consumer
         # probes. Stubs cover incompatible tools; this row's real clang-19 +
