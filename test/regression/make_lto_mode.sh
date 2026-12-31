@@ -626,7 +626,8 @@ chmod +x "$stub_dir/reject-ar"
 printf 'int archive_override_entry(void){return 7;}\n' > "$stub_dir/override.cpp"
 "$real_cxx" -c "$stub_dir/override.cpp" -o "$stub_dir/override.o"
 rc=0
-"$MAKE" -s "$stub_dir/override.a" LTO=off CXX="$CXX" CC="$CC" \
+# -o: this build's flags are not the tree's, so it must not rewrite its flag stamp.
+"$MAKE" -s -o .build-flags "$stub_dir/override.a" LTO=off CXX="$CXX" CC="$CC" \
     BWA_LIB="$stub_dir/override.a" OBJS="$stub_dir/override.o" KERNEL_TIER_OBJS= \
     AR="$stub_dir/reject-ar" > "$out_file" 2> "$err_file" || rc=$?
 if ((rc == 0)) || ! grep -qF 'selected archiver invoked' "$err_file"; then

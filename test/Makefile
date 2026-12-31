@@ -426,16 +426,22 @@ print-%:
 # on those knobs only, not on the whole flag text, because this directory is
 # built both by the parent's test-binaries (with its arch flags) and
 # standalone by test/run_unit_tests.sh (without them); a full-text key would
-# rebuild every object between the two.
+# rebuild every object between the two. PARENT_FLAGS is a checksum of the
+# parent's .build-flags, so a library rebuilt with other flags (the arch flags
+# set SIMD_WIDTH8/16, which size test buffers) rebuilds the test objects too. It
+# keys on the text, not the mtime: flags switched and restored with no make here in
+# between rebuild nothing. It follows the library's flags, not those of the objects:
+# a standalone make rebuilds them with this file's defaults (-march=native on x86),
+# and a later test-binaries with the library's flags unchanged keeps them.
 #
 # Written at parse time rather than by a FORCE recipe, so the stamp is a plain
 # file to make: a dry run (`make -n`, which test/regression/make_test_relink.sh
 # relies on) would otherwise assume a FORCE'd stamp was remade and report every
-# object and binary out of date. The value is four make flags (no quotes), and
-# the write goes through a per-process temp file and mv, so concurrent makes
-# cannot leave a torn stamp.
+# object and binary out of date. The value is make flags and a checksum (no
+# quotes), and the write goes through a per-process temp file and mv, so
+# concurrent makes cannot leave a torn stamp.
 TEST_FLAGS_STAMP := .test-build-flags
-TEST_FLAGS_SIG := COVERAGE=$(COVERAGE)|COVERAGE_OPT=$(if $(COVERAGE),$(COVERAGE_OPT))|ASAN=$(strip $(ASAN))|ZLIBNG_USE_VENDORED=$(ZLIBNG_USE_VENDORED)
+TEST_FLAGS_SIG := COVERAGE=$(COVERAGE)|COVERAGE_OPT=$(if $(COVERAGE),$(COVERAGE_OPT))|ASAN=$(strip $(ASAN))|ZLIBNG_USE_VENDORED=$(ZLIBNG_USE_VENDORED)|PARENT_FLAGS=$(shell cksum 2>/dev/null < ../.build-flags)
 ifneq ($(shell cat $(TEST_FLAGS_STAMP) 2>/dev/null),$(TEST_FLAGS_SIG))
     $(shell printf '%s\n' '$(TEST_FLAGS_SIG)' > $(TEST_FLAGS_STAMP).$$$$ && mv $(TEST_FLAGS_STAMP).$$$$ $(TEST_FLAGS_STAMP))
 endif

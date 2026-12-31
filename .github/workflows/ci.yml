@@ -1647,12 +1647,17 @@ jobs:
         # Issue #781; see test/mimalloc_free_before_init_test.c. Runs on every
         # row: the test itself decides whether it applies (Linux with
         # USE_MIMALLOC=1) and prints SKIP otherwise, so the row's USE_MIMALLOC
-        # is passed. It does not depend on .build-flags, so arch= is not needed.
+        # is passed. It depends on .build-flags, so arch= and CXX are passed too, to
+        # keep that stamp at the row's flags: rewriting it made the unit-test
+        # harness recompile every test object without the row's arch flags.
         # CC comes from the job-level env.
         env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
           MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
         run: |
-          make mimalloc_free_before_init_test USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          arch="${MATRIX_ARCH_FLAG:-$MATRIX_BASELINE_ARCH}"
+          make mimalloc_free_before_init_test arch="$arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
           ./mimalloc_free_before_init_test
 
       - name: Verify mimalloc is NOT linked (when disabled)
