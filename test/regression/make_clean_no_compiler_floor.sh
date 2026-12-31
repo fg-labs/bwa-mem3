@@ -8,11 +8,9 @@
 # invokes no compiler and only `rm`s artifacts. Left ungated it FAILs
 # `make clean` on GNU make's default CXX (`g++`, i.e. gcc-13 on Ubuntu 24.04),
 # which is below the floor. That broke both contributor cleanups and any CI
-# step that runs `make clean` before a build with a pinned CXX -- concretely the
-# kswv ASan steps in .github/workflows/proto-neon-kswv.yml, which run
-# `make clean` bare and then `make ... CXX="ccache clang++-19"`: the bare clean
-# tripped the floor and aborted the step under `bash -e` before the pinned build
-# ever ran.
+# step that ran a bare `make clean` before `make ... CXX="ccache clang++-19"`:
+# the clean tripped the floor and aborted the step under `bash -e` before the
+# pinned build ever ran.
 #
 # This asserts the goal-aware gate both ways, so neither half can silently
 # regress: a below-floor compiler must NOT block the clean-only goals, and must

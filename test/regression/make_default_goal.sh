@@ -82,8 +82,22 @@ for arch in "${arch_cases[@]}"; do
     check all "arch=$arch"
 done
 
+# docs-cli runs the binary, so it must build that same goal. With $(EXE) instead,
+# an x86 `make docs-cli` without arch= replaced the multi-tier binary. Read from
+# make's database; print-EXE runs no sub-make, so there is only one.
+for arch in "" "${arch_cases[0]}"; do
+    args=(${arch:+"arch=$arch"})
+    want="$(default_goal_for ${args[@]+"${args[@]}"})"
+    # shellcheck disable=SC2086
+    got="$("$MAKE" $MAKE_ARGS ${args[@]+"${args[@]}"} -pn print-EXE 2> /dev/null | sed -n 's/^docs-cli: *//p')"
+    if [[ "$got" != "$want" ]]; then
+        echo "FAIL: docs-cli with arch='$arch' builds '$got', want the default goal '$want'"
+        fail=1
+    fi
+done
+
 if ((fail != 0)); then
     echo "FAIL: root Makefile default goal does not build the aligner"
     exit 1
 fi
-echo "PASS: default goal builds the aligner for a bare make and every arch= tier"
+echo "PASS: default goal builds the aligner for a bare make and every arch= tier, and docs-cli builds it too"

@@ -132,6 +132,22 @@ if ((checked == 0)); then
 fi
 
 # ---------------------------------------------------------------------------
+# Check 1b: every object, built or not, depends on the flag stamp, so a build
+# with other flags recompiles it. CI relies on that to go from one configuration
+# to the next without `make clean`. src/main.o is in none of the lists. Read from
+# make's database; print-EXE runs no sub-make, so there is only one.
+# ---------------------------------------------------------------------------
+flags_stamp="$(run_make -s print-FLAGS_STAMP)"
+stamped=" $(run_make -pn print-EXE 2> /dev/null \
+    | awk -v stamp="$flags_stamp" '$1 ~ /\.o:$/ && index($0 " ", " " stamp " ") { sub(/:.*/, ""); print }' | tr '\n' ' ') "
+for obj in "${objects[@]}" src/main.o; do
+    if [[ -z "$flags_stamp" || "$stamped" != *" $obj "* ]]; then
+        echo "FAIL: $obj does not depend on the flag stamp '$flags_stamp', so a flag change leaves it stale"
+        fail=1
+    fi
+done
+
+# ---------------------------------------------------------------------------
 # Check 2: wiring — a header change really does recompile a dependent object.
 # ---------------------------------------------------------------------------
 MTIME_REF="$(mktemp)"

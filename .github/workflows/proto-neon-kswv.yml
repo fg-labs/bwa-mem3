@@ -412,7 +412,7 @@ jobs:
   kswv:
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.runs-on }}
-    # Unit-test tier sweep plus two `make clean` ASan rebuilds; ~4-6 min normally.
+    # Unit-test tier sweep plus one ASan rebuild; ~4-6 min normally.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -551,8 +551,8 @@ jobs:
         run: |
           mkdir -p /tmp/ci-out
           ccache --zero-stats >/dev/null
-          make arch="$MAKE_ARCH" CXX="ccache clang++-19" CC="ccache clang-19" test-binaries
-          make arch="$MAKE_ARCH" CXX="ccache clang++-19" CC="ccache clang-19" bwa-mem3
+          make -j"$(nproc)" arch="$MAKE_ARCH" CXX="ccache clang++-19" CC="ccache clang-19" test-binaries
+          make -j"$(nproc)" arch="$MAKE_ARCH" CXX="ccache clang++-19" CC="ccache clang-19" bwa-mem3
           BWA_MEM3=./bwa-mem3 \
           TEST_BIN=./test/bwa_mem3_tests_unit \
           OUT_DIR=/tmp/ci-out \
@@ -577,10 +577,10 @@ jobs:
         # issue 38 / upstream PR 289: all-len1==0 batches used to walk past
         # the rowMax allocation prefix. Rebuild libbwa under asan so the
         # pre-fix write trips heap-buffer-overflow rather than corrupting
-        # silently. `make clean` forces full recompile under instrumentation.
+        # silently. ASAN=1 changes .build-flags, so every object of ours that
+        # this target links is recompiled; the vendored libraries are kept.
         run: |
-          make clean
-          make ASAN=1 arch="$MAKE_ARCH" CXX="ccache clang++-19" CC="ccache clang-19" kswv_nrow_zero_test
+          make -j"$(nproc)" ASAN=1 arch="$MAKE_ARCH" CXX="ccache clang++-19" CC="ccache clang-19" kswv_nrow_zero_test
           ./kswv_nrow_zero_test
           ccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -588,9 +588,8 @@ jobs:
         # issue 146: getScores8/16 prefetch-read pairArray[i+j+PFD] past a
         # caller's minimal roundup(numPairs, SIMD_WIDTH) allocation. Under ASan
         # a tight-allocation caller trips heap-buffer-overflow; the bounded
-        # prefetch runs clean. `make clean` forces full recompile under asan.
+        # prefetch runs clean. Links the ASan libbwa.a the step above built.
         run: |
-          make clean
           make ASAN=1 arch="$MAKE_ARCH" CXX="ccache clang++-19" CC="ccache clang-19" bandedswa_padding_test
           ./bandedswa_padding_test
           ccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
