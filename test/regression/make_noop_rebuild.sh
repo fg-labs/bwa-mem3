@@ -20,10 +20,12 @@
 # -include its htslib_static.mk; a clean build now builds it alongside the compiles,
 # so the first link and .build-link must still carry the dependencies that file lists.
 #
-# Run against a built tree: the first make below brings it up to date. The
-# environment-flags and htslib checks use a scratch copy of the Makefile with empty
-# sources and a stub compiler instead, so they run the x86 and arm64 builds on any
-# host and leave the tree alone.
+# Run against a built tree. An LTO link of bwa-mem3 takes most of a minute, so a
+# tree built with LTO is relinked once, and the link-flag and arch-switch cases run
+# on the built tree only where the build has no LTO. Those cases, the
+# environment-flags and the htslib checks also use a scratch copy of the Makefile
+# with empty sources and a stub compiler, so they run the x86 and arm64 builds on
+# any host and leave the tree alone.
 #
 # Inputs:
 #   MAKE      — make binary (default: make)
@@ -57,6 +59,10 @@ build() { # [make args...]
     count
 }
 
+value() { # <variable>: its value; a NOTE printed while reading the Makefile comes first
+    "$MAKE" ${make_args[@]+"${make_args[@]}"} -s "print-$1" | tail -n 1
+}
+
 expect() { # <label> <links>
     if ((COMPILES != 0)); then
         echo "FAIL: $1 compiled $COMPILES sources, want 0"
@@ -69,56 +75,10 @@ expect() { # <label> <links>
     echo "$1: $COMPILES compiles, $LINKS links"
 }
 
-# The patterns above must match real lines, or every count below is a vacuous 0.
-rm -f src/main.o
-build
-if ((COMPILES < 1 || LINKS < 1)); then
-    echo "FAIL: rebuilding src/main.o showed $COMPILES compiles and $LINKS links — the patterns match nothing"
-    exit 1
-fi
-
-build
-expect "unchanged tree" 0
-# LIBS_EXTRA=-lm also drops arm64 macOS's default -framework Accelerate, until the
-# last build here restores it. The sleeps, here and below, are for GNU Make 3.81
-# (macOS), which compares whole seconds and would take a stamp written in the same
-# second as the last link for an old one.
-sleep 1
-build LIBS_EXTRA=-lm
-expect "changed LIBS_EXTRA" 1
-sleep 1
-ldflags="$("$MAKE" ${make_args[@]+"${make_args[@]}"} -s print-LDFLAGS)"
-build "LDFLAGS=$ldflags -L."
-expect "changed LDFLAGS" 1
-sleep 1
-build
-expect "link flags restored" 1
-
-# The default x86 build links the kernel objects of every tier, an arch= build of
-# the baseline tier the same objects through libbwa.a only, under the same name.
-# Both compile the same objects with the same flags. The stamp's own text is checked
-# too.
-tier_objs="$("$MAKE" ${make_args[@]+"${make_args[@]}"} -s print-KERNEL_TIER_OBJS)"
-if [[ -n "$tier_objs" && " ${MAKE_ARGS:-} " != *" arch="* ]]; then
-    baseline="$("$MAKE" ${make_args[@]+"${make_args[@]}"} -s print-BASELINE_ARCH)"
-    sleep 1
-    build "arch=$baseline"
-    expect "arch=$baseline after the default build" 1
-    sleep 1
-    build
-    expect "default build after arch=$baseline" 1
-    if ! grep -qF -- "$tier_objs" .build-link; then
-        echo "FAIL: .build-link does not record the kernel-tier objects of the default build"
-        fail=1
-    fi
-else
-    echo "SKIP: default build after an arch= build (needs x86 and no arch= in MAKE_ARGS)"
-fi
-
 # Compile flags and compiler version, on one object and a stamp of this script's
 # own so that the rest of the tree stays up to date. The compiler is a wrapper
 # whose --version text can be changed; it also logs how often it is asked for it.
-read -r -a REAL_CXX <<< "$("$MAKE" ${make_args[@]+"${make_args[@]}"} -s print-CXX)"
+read -r -a REAL_CXX <<< "$(value CXX)"
 mkdir "$tmp/bin"
 {
     echo '#!/bin/bash'
@@ -153,8 +113,66 @@ object "one object, unchanged" 0
 object "one object, changed compile flag" 1 EXTRA_CXXFLAGS=-DBWA_NOOP_REBUILD_PROBE
 object "one object, flag restored" 1
 BANNER_SUFFIX=upgraded object "one object, changed compiler version" 1
+
+# That leaves an object the wrapper built. Rebuilding it is the one compile and link
+# every tree gets here. It also shows that the patterns in count() match real
+# lines: if they did not, every count would be a vacuous 0.
 rm -f src/kstring.o
 build
+if ((COMPILES < 1 || LINKS < 1)); then
+    echo "FAIL: rebuilding src/kstring.o showed $COMPILES compiles and $LINKS links — the patterns match nothing"
+    exit 1
+fi
+
+build
+expect "unchanged tree" 0
+
+# Each of these relinks, so they run here only where that is quick; the scratch
+# tree below runs them for every build.
+lto="$(value BWA_LTO_MODE)"
+if [[ -z "$lto" ]]; then
+    echo "FAIL: 'make print-BWA_LTO_MODE' printed nothing"
+    exit 1
+fi
+if [[ "$lto" == off ]]; then
+    # LIBS_EXTRA=-lm also drops arm64 macOS's default -framework Accelerate, until
+    # the last build here restores it. The sleeps, here and below, are for GNU Make
+    # 3.81 (macOS), which compares whole seconds and would take a stamp written in
+    # the same second as the last link for an old one.
+    sleep 1
+    build LIBS_EXTRA=-lm
+    expect "changed LIBS_EXTRA" 1
+    sleep 1
+    ldflags="$(value LDFLAGS)"
+    build "LDFLAGS=$ldflags -L."
+    expect "changed LDFLAGS" 1
+    sleep 1
+    build
+    expect "link flags restored" 1
+else
+    echo "SKIP: link flags on the built tree (BWA_LTO_MODE=$lto; see the scratch tree)"
+fi
+
+# The default x86 build links the kernel objects of every tier, an arch= build of
+# the baseline tier the same objects through libbwa.a only, under the same name.
+# Both compile the same objects with the same flags. The stamp's own text is checked
+# too, whether or not the build has LTO: the last build above was a default one.
+tier_objs="$(value KERNEL_TIER_OBJS)"
+if [[ -n "$tier_objs" && " ${MAKE_ARGS:-} " != *" arch="* ]] && ! grep -qF -- "$tier_objs" .build-link; then
+    echo "FAIL: .build-link does not record the kernel-tier objects of the default build"
+    fail=1
+fi
+if [[ "$lto" == off && -n "$tier_objs" && " ${MAKE_ARGS:-} " != *" arch="* ]]; then
+    baseline="$(value BASELINE_ARCH)"
+    sleep 1
+    build "arch=$baseline"
+    expect "arch=$baseline after the default build" 1
+    sleep 1
+    build
+    expect "default build after arch=$baseline" 1
+else
+    echo "SKIP: default build after an arch= build (needs x86, no LTO and no arch= in MAKE_ARGS)"
+fi
 
 cat > "$tmp/bin/git" << 'STUB'
 #!/bin/sh
@@ -176,7 +194,7 @@ fi
 # the version floor, which ALLOW_UNSUPPORTED_COMPILER=1 turns off.
 probes="$(wc -l < "$VERSION_LOG" | tr -d ' ')"
 want=2
-floor_off="$("$MAKE" ${make_args[@]+"${make_args[@]}"} -s print-ALLOW_UNSUPPORTED_COMPILER)"
+floor_off="$(value ALLOW_UNSUPPORTED_COMPILER)"
 if [[ "$floor_off" == 1 ]] || "${REAL_CXX[@]}" --version | sed -n 1p | grep -q clang; then want=1; fi
 if ((probes != want)); then
     echo "FAIL: 'make print-OBJS' ran the compiler's --version $probes times, want $want"
@@ -275,6 +293,23 @@ for machine in x86_64 aarch64; do
     done
     fixture_build "$machine"
     expect "environment flags, $machine: unchanged tree" 0
+    # Link flags are in no object's stamp: a change relinks and compiles nothing.
+    # One changes at a time, so that neither hides the other.
+    fixture_build "$machine" LIBS_EXTRA=-lprobe
+    expect "link flags, $machine: changed LIBS_EXTRA" 1
+    once "$(grep -E ' src/main\.o .* -o bwa-mem3' "$tmp/log")" -lprobe
+    fixture_build "$machine" LIBS_EXTRA=-lprobe "LDFLAGS=-Lenv -Lprobe"
+    expect "link flags, $machine: changed LDFLAGS" 1
+    once "$(grep -E ' src/main\.o .* -o bwa-mem3' "$tmp/log")" -lprobe -Lprobe
+    fixture_build "$machine"
+    expect "link flags, $machine: restored" 1
+    # As on the built tree above: the two x86 builds write the same file.
+    if [[ $machine == x86_64 ]]; then
+        fixture_build "$machine" arch=avx2
+        expect "scratch tree: arch=avx2 after the default build" 1
+        fixture_build "$machine"
+        expect "scratch tree: default build after arch=avx2" 1
+    fi
     fixture_build "$machine" "${direct[@]}"
     expect "environment flags, $machine: ${direct[*]} after the default build" 0
     if ! grep -q -- ' -o kt_for_pool_test' "$tmp/log"; then
@@ -298,6 +333,17 @@ for machine in x86_64 aarch64; do
     fixture_build "$machine" "${direct[@]}"
     once "$(grep -- ' -o kt_for_pool_test' "$tmp/log")" -lfixture -Lfixture
 done
+
+# A dry run of lto-build passes its sub-make -n (make_c_opt_level.sh checks that);
+# a real one must still build. The sub-make takes its platform from the host.
+case "$(uname -m)" in
+    arm64 | aarch64) fixture_build aarch64 lto-build LTO_ARCH=arm64 ;;
+    *) fixture_build x86_64 lto-build LTO_ARCH=avx2 ;;
+esac
+if [[ ! -e $fx/bwa-mem3.lto ]]; then
+    echo "FAIL: 'make lto-build' built no bwa-mem3.lto in the scratch tree"
+    fail=1
+fi
 
 if ((fail != 0)); then
     echo "FAIL: make_noop_rebuild"
