@@ -393,6 +393,67 @@ TEST_CASE("rescue prune: decisions at other scorings reproduce every consumed ks
     }
 }
 
+// The per-gap charge g (rescue_prune_params::g). A staircase of exact runs on neighbouring diagonals,
+// one 1-base gap between two runs, meets the interval bound with equality: a gap costs exactly
+// (K - 1) a + g + c. So a larger g, or a smaller constant, would drop it at a threshold equal to its
+// score. Deletion steps at -O 6 (g = 2), insertion steps at -O 6,5 (g = 1) and -O 6,4 (g = 0), whose
+// other constants are the default's. Both the wrapper (the SIMD filter where the build has one) and the
+// scalar filter decide each job.
+TEST_CASE("rescue prune: the bound admits an alignment that meets it at every gap-open charge"
+          * doctest::test_suite("unit/pair")) {
+    std::mt19937 rng(77);
+    const auto mat = bwa_tests::default_scoring_matrix();
+    const struct { int o_ins, g; bool ins; } sc[3] = {{6, 2, false}, {5, 1, true}, {4, 0, true}};
+    rescue_prune_scratch ss;
+    int n = 0;
+    for (const auto &c : sc) {
+        CAPTURE(c.o_ins);
+        for (int rep = 0; rep < 150; rep++) {
+            const int runs = 2 + (int)(rng() % 4), len = 12 + (int)(rng() % 14);
+            // `longer` holds the runs with one extra base after each but the last; `other` the runs alone
+            std::vector<uint8_t> longer, other;
+            for (int r = 0; r < runs; r++) {
+                const auto run = random_bases(rng, len);
+                longer.insert(longer.end(), run.begin(), run.end());
+                other.insert(other.end(), run.begin(), run.end());
+                if (r + 1 < runs) longer.push_back((uint8_t)(rng() % 4));
+            }
+            Job jb{random_bases(rng, 60), c.ins ? longer : other, "staircase"};
+            const auto &seg = c.ins ? other : longer;
+            jb.ref.insert(jb.ref.end(), seg.begin(), seg.end());
+            const auto after = random_bases(rng, 60);
+            jb.ref.insert(jb.ref.end(), after.begin(), after.end());
+            const int stair = runs * len - (runs - 1) * ((c.ins ? c.o_ins : 6) + 1);
+
+            rescue_prune_params p = rescue_prune_params::from(1, 4, 6, 1, c.o_ins, 1, stair);
+            REQUIRE(p.valid);
+            REQUIRE(p.g == c.g);
+            const int score = scalar_sw(jb.q, jb.ref.data(), (int)jb.ref.size(), p, mat).score;
+            REQUIRE(score >= stair);
+            p = rescue_prune_params::from(1, 4, 6, 1, c.o_ins, 1, score);
+            Oracle o(jb, p, mat);
+            Tally t;
+            check_against_oracle(kNoGate, o, t);
+            CHECK(t.b2 == 1);
+            int hb, he, shb, she;
+            ss.clear_tables();
+            CHECK(rescue_prune_window(jb.ref.data(), (int)jb.ref.size(), jb.q.data(), (int)jb.q.size(), p, kNoGate, &hb, &he)
+                  == RESCUE_PRUNE_B2);
+            CHECK(rescue_prune_window_scalar(jb.ref.data(), (int)jb.ref.size(), jb.q.data(), (int)jb.q.size(), p, kNoGate,
+                                             ss, &shb, &she) == RESCUE_PRUNE_B2);
+            CHECK(shb == hb);
+            CHECK(she == he);
+            n += score == stair;
+        }
+    }
+    CHECK(n > 100);   // jobs whose best alignment is the staircase itself
+
+    // A threshold a hit-free diagonal's bound would reach lowers g instead.
+    CHECK(rescue_prune_params::defaults(7).g == 2);
+    CHECK(rescue_prune_params::defaults(6).g == 1);
+    CHECK(rescue_prune_params::defaults(5).g == 0);
+}
+
 // K > 5: a scoring whose mismatch and gap costs admit longer K-mers filters with them, up to the
 // caller's k_max. Three scorings in rotation: -B 6 (K = 7), -x intractg (its costs admit K = 10, the
 // cap 8 takes K = 8) and -B 8 under a cap of 6 (K = 6). Each job runs through the ksw_align2 oracle,
@@ -722,8 +783,8 @@ TEST_CASE("rescue prune: the SIMD filter decides exactly as the scalar filters"
     // The SIMD filters take the threshold at run time: every other job at 19, the rest at 5, 10 and 32
     // in rotation (the tail slack ub - minsc - 2 and the mw threshold move with it).
     const int other_minsc[3] = {5, 10, 32};
-    // And the bound weights, every fourth job: -O 8 -E 2 (c = 2, so a single-hit diagonal weighs
-    // a - c < 0), -A 2 -B 8 -O 12 -E 2 (a = 2) and -x intractg (the tail offset 12), at -k 19.
+    // And the bound weights, every fourth job: -O 8 -E 2 (c = 2, g = 4, so a diagonal with up to
+    // 4 hits weighs -c), -A 2 -B 8 -O 12 -E 2 (a = 2) and -x intractg (the tail offset 12), at -k 19.
     const rescue_prune_params weighted[3] = {rescue_prune_params::from(1, 4, 8, 2, 8, 2, kSimdMinsc),
                                              rescue_prune_params::from(2, 8, 12, 2, 12, 2, 2 * kSimdMinsc),
                                              rescue_prune_params::from(1, 9, 16, 1, 16, 1, kSimdMinsc)};
@@ -1179,16 +1240,21 @@ TEST_CASE("rescue_prune_meth_x86_default: 0 only on Zen 5 at the AVX-512BW tier"
 }
 
 // The default hit gate (rescue_prune_max_hits_default): like the cost gate, every value gives the
-// same output, so it is pinned here. 1000 only where the pruned pass-0 parents are banded (banding
-// on with a pass-0 cost gate above 0, and not a --meth run that leaves its pruned windows
-// unbanded); 400 everywhere else. The same on every architecture and tier.
+// same output, so it is pinned here. 1500 on Apple silicon and 1000 elsewhere, only where the pruned pass-0
+// parents are banded (banding on with a pass-0 cost gate above 0, and not a --meth run that leaves
+// its pruned windows unbanded); 400 everywhere else. The same on every tier.
 TEST_CASE("rescue prune: the default hit gate by pass-0 banding and --meth"
           * doctest::test_suite("unit/pair")) {
+#if defined(__aarch64__) && defined(__APPLE__)
+    const int want_banded = 1500;
+#else
+    const int want_banded = 1000;
+#endif
     for (const bool banded : {false, true})
         for (const bool meth : {false, true}) {
             CAPTURE(banded);
             CAPTURE(meth);
-            CHECK(rescue_prune_max_hits_default(banded, meth) == (banded && !meth ? 1000 : kDefaultMaxHits));
+            CHECK(rescue_prune_max_hits_default(banded, meth) == (banded && !meth ? want_banded : kDefaultMaxHits));
         }
 }
 

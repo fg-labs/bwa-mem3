@@ -4,7 +4,7 @@
 | Variable | Default | Read in | Meaning |
 |---|---|---|---|
 | `BWA3_RESCUE_PRUNE` | `1` | `src/bwamem_pair.cpp` | exact K-mer pruning of rescue windows (aarch64 and x86 AVX2 / AVX-512BW builds; scope: rescue-pruning.md); 0 also turns the banded passes off |
-| `BWA3_RESCUE_PRUNE_MAX_HITS` | `auto` | `src/bwamem_pair.cpp` | keep the full window above this many K-mer hits; auto is 1000 where pruned pass-0 parents are banded (banding on, a pass-0 cost gate above 0 and, on x86, each gap type's open plus extend at most 127), unless a --meth run leaves its pruned windows unbanded (EM-seq by default); else 400 |
+| `BWA3_RESCUE_PRUNE_MAX_HITS` | `auto` | `src/bwamem_pair.cpp` | keep the full window above this many K-mer hits; auto is 1500 on Apple silicon and 1000 elsewhere where pruned pass-0 parents are banded (banding on, a pass-0 cost gate above 0 and, on x86, each gap type's open plus extend at most 127), unless a --meth run leaves its pruned windows unbanded (EM-seq by default); else 400 |
 | `BWA3_RESCUE_PRUNE_KMAX` | `auto` | `src/bwamem_pair.cpp` | the longest K-mer the filter may use where the scoring admits it (5 to 8); auto is 8 on aarch64 and the x86 AVX2 / AVX-512BW builds, else 5; --meth included |
 | `BWA3_RESCUE_PRUNE_REL` | `1` | `src/bwamem_pair.cpp` | --meth genomic / neutral scoring: 1 filter TAPS under the exact relation (EM-seq and collapsed scoring match converted copies), 0 converted copies only (TAPS not pruned), 2 or more the relation for every genomic / neutral run |
 | `BWA3_RESCUE_PRUNE_METH_X86` | `auto` | `src/bwamem_pair.cpp` | x86 --meth pruning where the SIMD filter runs, at any -k: 0 none (and so pass 1 banded, BWA3_RESCUE_BAND_METH); 1 runs on converted copies (EM-seq); 2 runs under the relation too (TAPS); auto is 1, except 0 on AMD Zen 5 at the AVX-512BW tier; values above 2 are reported, auto used; aarch64 ignores it |
@@ -31,9 +31,9 @@
 | `BWA3_RESCUE_BAND_R2` | `1` | `src/rescue_band.cpp` | run round 2 banded (0: kswv on the hull) |
 | `BWA3_RESCUE_BAND_TIGHT` | `8` | `src/rescue_band.cpp` | threshold offset of the tight top band (0: off) |
 | `BWA3_RESCUE_BAND_SINGLE` | `1` | `src/rescue_band.cpp` | aarch64: run a declined hull or an N-free FULL window as one band on the band kernel (0: kswv) |
-| `BWA3_RESCUE_LAZY` | `1` | `src/bwamem_pair.cpp` | lazy score2: band at the ungapped floor, score2 where emit reads it (0: off) |
+| `BWA3_RESCUE_LAZY` | `1` | `src/bwamem_pair.cpp` | lazy score2: band at the ungapped floor (no DP where one diagonal reaches it), score2 where emit reads it; aarch64: one-band parents too, with overlapping windows sharing rows (0: all off) |
 | `BWA3_RESCUE_LAZY_INLINE` | `1` | `src/bwamem_pair.cpp` | lazy score2: compute a pending score2 where emit first reads it (0: snapshot the pair and redo it at the end of the chunk) |
-| `BWA3_RESCUE_LAZY_SCALAR` | `8` | `src/bwamem_pair.cpp` | lazy score2, redo path: a flush of fewer pending jobs than this scores each with the scalar kernel instead of one kswv lane group (0: always kswv) |
+| `BWA3_RESCUE_LAZY_SCALAR` | `8` | `src/bwamem_pair.cpp` | lazy score2, redo path: a flush of fewer pending jobs than this scores each on its own instead of as one kswv lane group (0: always kswv) |
 | `BWA3_RESCUE_BAND_P1` | `2` | `src/rescue_band.cpp` | pass-1 banding: 0 none, 1 banded parents only, 2 every eligible 8-bit job |
 | `BWA3_RESCUE_BAND_P1_COST` | `130` | `src/rescue_band.cpp` | band a pass-1 job iff its per-row cells cost less than this % of kswv's |
 | `BWA3_RESCUE_BAND_KERNEL` | `2` | `src/rescue_band.cpp` | banded-DP kernel while BWA3_RESCUE_FSCAN is on: 0 original cell, 1 fused cell, 2 fused cell on two rows per step |

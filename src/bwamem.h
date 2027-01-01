@@ -634,8 +634,8 @@ typedef struct { size_t n, m; mem_alnreg_t *a; int capped_w; } mem_alnreg_v;
 
 /* Lazy rescue score2. A mate-rescue region whose banded pass 0 left score2 pending
  * (RB_SCORE2_PENDING) stores csub = MEM_CSUB_PENDING(regid): <= -2, which no computed csub is
- * (those are -1 or a score). Every csub read that can see such a region goes through mem_csub(),
- * which passes a pending value to mem_csub_note. Once the chunk's emit has begun
+ * (those are -1 or a score). Every csub read that can see such a region goes through mem_csub()
+ * (or mem_max_sub(), which reads it only where sub is below the score), which passes a pending value to mem_csub_note. Once the chunk's emit has begun
  * (mem_pe_lazy_post_begin), that returns the score2, computed on the spot from the staged rescue
  * job; otherwise (BWA3_RESCUE_LAZY_INLINE=0, the fallback) it notes the read and returns -1, and
  * the paired-end emit (mem_sam_pe_batch_post) then redoes the pair once the noted score2 values
@@ -670,6 +670,14 @@ static inline int mem_csub(const mem_alnreg_t *a)
     const int c = a->csub;
     if (c <= -2) return mem_csub_note(c);
     return c;
+}
+/* max(sub, csub). A pending score2 never exceeds the region's own score (it is a row maximum of the
+ * alignment whose maximum is score), so with sub >= score the answer is sub without computing it. */
+static inline int mem_max_sub(const mem_alnreg_t *a)
+{
+    if (a->csub <= -2 && a->sub >= a->score) return a->sub;
+    const int c = mem_csub(a);
+    return a->sub > c ? a->sub : c;
 }
 /* One slot per read in a batch (worker_t::regs), so every byte here is paid per
  * read in every mode: keep it at 32 bytes. Per-mode extras (the --alt-project
@@ -1667,7 +1675,7 @@ void mem_pe_lazy_post_begin(struct mem_pe_lazy_t *lz, const mem_opt_t *opt, mem_
 /* End the lazy chunk mem_pe_lazy_begin began. Under the default inline reads nothing was deferred,
  * so it only disarms. With BWA3_RESCUE_LAZY_INLINE=0 (the snapshot-and-redo fallback) it first
  * computes the noted score2 values on the staged rescue windows, which the chunk's buffers still
- * hold (kswv pass 0, or the scalar ksw_align2 forward pass for a flush of fewer than
+ * hold (kswv pass 0, or one job at a time, mem_pe_lazy_s2_scalar, for a flush of fewer than
  * BWA3_RESCUE_LAZY_SCALAR jobs), then redoes every deferred pair's pairing and emit with them.
  * Call after the chunk's last mem_sam_pe_batch_post, with the chunk's aln (pcnt jobs) and staging
  * buffers still live. */

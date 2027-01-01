@@ -10,7 +10,7 @@
  *    and the index is < 128);
  *  - step 6's bitsets are built after the backward scan from the diagonal-major bnd and cnt with
  *    MOVEMASK (mw = {bnd >= minsc}, hw = mw and {cnt > 0}), instead of per-step bytes transposed
- *    and scattered; NEON's hw test P(d) - P(d - 1) > -c is exactly cnt(d) >= 1;
+ *    and scattered (both read {cnt > 0} from cnt);
  *  - K > 5 (KK): a hit row's K-mer code is built in step 3's block pass from its 5-mer code and
  *    that of row r - 5 (PALIGNR over the current and previous blocks' codes), and the rows whose
  *    K-mer the query holds are selected 8 at a time with an AVX2 gather over the K-mer presence
@@ -451,7 +451,7 @@ static __attribute__((noinline)) bool x86_kadane256(const uint16_t *cnt, int nd,
                                                     int16_t *bnd, uint64_t *mw, uint64_t *hw)
 {
     const int L = ((nd + 127) >> 7) << 3, NT = 16 * L;
-    const __m256i one = _mm256_set1_epi16(1), big = _mm256_set1_epi16(32767), small = _mm256_set1_epi16(-32768);
+    const __m256i one = _mm256_set1_epi16(1), two = _mm256_set1_epi16(2), big = _mm256_set1_epi16(32767), small = _mm256_set1_epi16(-32768);
     const __m256i zero = _mm256_setzero_si256();
     // ymm i: low half segment i's 8 diagonals from t, high half segment 8 + i's; after the
     // transpose ymm k holds diagonal t + k of segments 0..15
@@ -462,7 +462,7 @@ static __attribute__((noinline)) bool x86_kadane256(const uint16_t *cnt, int nd,
             c[i] = _mm256_inserti128_si256(_mm256_castsi128_si256(x86_ld(cnt + i * L + t)), x86_ld(cnt + (8 + i) * L + t), 1);
         x86_transpose8x8_u16_x2(c);
         for (int k = 0; k < 8; k++) {
-            p = _mm256_add_epi16(p, _mm256_sub_epi16(c[k], one));
+            p = _mm256_add_epi16(p, _mm256_sub_epi16(_mm256_subs_epu16(c[k], two), one));
             _mm256_storeu_si256((__m256i *)(TP + (t + k) * 16), p);
             _mm256_storeu_si256((__m256i *)(TM + (t + k) * 16), rm);
             bestl = _mm256_max_epi16(bestl, _mm256_subs_epi16(p, rm));
@@ -481,8 +481,8 @@ static __attribute__((noinline)) bool x86_kadane256(const uint16_t *cnt, int nd,
     for (int s = 1; s < 16; s <<= 1) hs = _mm256_max_epi16(hs, x86_down256(hs, s, small));
     const __m256i Xa = x86_down256(hs, 1, small);
     const __m256i best = _mm256_max_epi16(bestl, _mm256_sub_epi16(h, Mb));
-    if (5 + x86_hmax16(_mm_max_epi16(_mm256_castsi256_si128(best), _mm256_extracti128_si256(best, 1))) < minsc) return true;
-    const __m256i five = _mm256_set1_epi16(5);
+    if (7 + x86_hmax16(_mm_max_epi16(_mm256_castsi256_si128(best), _mm256_extracti128_si256(best, 1))) < minsc) return true;
+    const __m256i vbase = _mm256_set1_epi16(7);
     const __m256i Xl = _mm256_subs_epi16(Xa, CP), Ml = _mm256_sub_epi16(Mb, CP);
     __m256i sx = Xl;
     for (int t = L - 8; t >= 0; t -= 8) {
@@ -490,7 +490,7 @@ static __attribute__((noinline)) bool x86_kadane256(const uint16_t *cnt, int nd,
         for (int k = 7; k >= 0; k--) {
             const int o = (t + k) * 16;
             sx = _mm256_max_epi16(sx, _mm256_loadu_si256((const __m256i *)(TP + o)));
-            bd[k] = _mm256_add_epi16(five, _mm256_sub_epi16(sx, _mm256_min_epi16(Ml, _mm256_loadu_si256((const __m256i *)(TM + o)))));
+            bd[k] = _mm256_add_epi16(vbase, _mm256_sub_epi16(sx, _mm256_min_epi16(Ml, _mm256_loadu_si256((const __m256i *)(TM + o)))));
         }
         x86_transpose8x8_u16_x2(bd);
         for (int i = 0; i < 8; i++) {
@@ -845,14 +845,15 @@ static inline Kind lean_x86_core(const Job &jb, X86Scratch &s, int &hb, int &he,
         }
         const long nh = (long)np + ex;   // hits over all layers
         if (nh > max_hits) return FULL;
-        /* Early B1: every Kadane interval of step 6 is non-empty and sums a cnt - c over its
-         * diagonals (c > 0), so the best is at most a hits - c (hits - 1 at the default weights).
+        /* Early B1: an interval of step 6 sums max(a cnt - g, 0) - c over its diagonals (c > 0), so
+         * one with a diagonal above g is at most a hits - g - c (hits - 3 at the default weights);
+         * with none it is negative, and from() keeps a (K - 1) + g below minsc (rescue_prune.h).
          * When base plus even that misses minsc, B1 is the scalar filter's verdict too (its gate
          * counts the same hits, and its bound is the same sum), so return it here, before the
          * layers and scans. The sum is taken in long, so it holds past the int16 guards below that
          * would otherwise send the job to the scalar filter. Kept to exact matching, where it was
          * measured (under the relation nh counts entries, which is exact as well). */
-        if (!Rel && (Gen ? wt.base + (long)wt.a * nh - wt.c : 4 + nh) < minsc) return B1;
+        if (!Rel && (Gen ? wt.base + (long)wt.a * nh - wt.g - wt.c : 4 + nh) < minsc) return B1;
         // cnt is scanned up to the 8-segment round-up of nd (< nd + 64), or the 16-segment one
         // (< nd + 128) where step 6's Kadane scans run at AVX2 width (XW_KADANE256)
         memset(s.cnt, 0, ((wide_k ? (nd + 127) & ~127 : (nd + 63) & ~63) + 8) * sizeof(uint16_t));
@@ -943,7 +944,8 @@ static inline Kind lean_x86_core(const Job &jb, X86Scratch &s, int &hb, int &he,
     // ---- 6. Kadane bounds as segment-transposed scans, as lean_neon (and its int16 headroom) ----
     const int L = ((nd + 63) >> 6) << 3, NT = 8 * L;
     if (Gen && (long)wt.a * hits + (long)wt.c * (NT + L) > 32000) return FALLBACK;
-    const __m128i vwa = _mm_set1_epi16((short)wt.a), vwc = _mm_set1_epi16((short)wt.c);
+    const __m128i vwa = _mm_set1_epi16((short)wt.a), vwc = _mm_set1_epi16((short)(Gen ? wt.c : 1));
+    const __m128i vwg = _mm_set1_epi16((short)(Gen ? wt.g : 2));
     const __m128i big = _mm_set1_epi16(32767), small = _mm_set1_epi16(-32768), zero = _mm_setzero_si128();
     if (wide_k) {
         x86_wide_note(XW_KADANE256);
@@ -958,8 +960,8 @@ static inline Kind lean_x86_core(const Job &jb, X86Scratch &s, int &hb, int &he,
                 for (int k = 0; k < 8; k++) c[k] = x86_ld(s.cnt + k * L + t);
                 x86_transpose8x8_s16(c);
                 for (int k = 0; k < 8; k++) {
-                    p = Gen ? _mm_add_epi16(p, _mm_sub_epi16(_mm_mullo_epi16(c[k], vwa), vwc))
-                            : _mm_add_epi16(p, _mm_sub_epi16(c[k], one16));
+                    const __m128i w = _mm_subs_epu16(Gen ? _mm_mullo_epi16(c[k], vwa) : c[k], vwg);
+                    p = _mm_add_epi16(p, _mm_sub_epi16(w, vwc));
                     x86_st(TP + (t + k) * 8, p);
                     x86_st(TM + (t + k) * 8, rm);            // segment-local exclusive running min
                     bestl = _mm_max_epi16(bestl, _mm_subs_epi16(p, rm));
@@ -986,13 +988,13 @@ static inline Kind lean_x86_core(const Job &jb, X86Scratch &s, int &hb, int &he,
             Xa = _mm_alignr_epi8(small, hs, 2);
             // max fwd over segment s = max(local best, max P in s - Mb)
             const __m128i best = _mm_max_epi16(bestl, _mm_sub_epi16(h, Mb));
-            if ((Gen ? wt.base : 5) + x86_hmax16(best) < minsc) return B1;
+            if ((Gen ? wt.base : 7) + x86_hmax16(best) < minsc) return B1;
     }
     // Backward: SX, PM and bnd per segment step, with lean_neon's per-segment constants moved out
     // of the loop (exact in int16 while hits <= HIT_CAP, or under Gen the guard above; see
     // lean_neon), bnd transposed back to diagonal order.
     {
-        const __m128i five = _mm_set1_epi16((short)(Gen ? wt.base : 5));
+        const __m128i vbase = _mm_set1_epi16((short)(Gen ? wt.base : 7));
         const int16_t *__restrict TP = s.P + 8, *__restrict TM = s.PM;
         const __m128i Xl = _mm_subs_epi16(Xa, CP), Ml = _mm_sub_epi16(Mb, CP);
         __m128i sx = Xl;
@@ -1001,7 +1003,7 @@ static inline Kind lean_x86_core(const Job &jb, X86Scratch &s, int &hb, int &he,
             for (int k = 7; k >= 0; k--) {
                 const int o = (t + k) * 8;
                 sx = _mm_max_epi16(sx, x86_ld(TP + o));
-                bd[k] = _mm_add_epi16(five, _mm_sub_epi16(sx, _mm_min_epi16(Ml, x86_ld(TM + o))));
+                bd[k] = _mm_add_epi16(vbase, _mm_sub_epi16(sx, _mm_min_epi16(Ml, x86_ld(TM + o))));
             }
             x86_transpose8x8_s16(bd);
             for (int k = 0; k < 8; k++) x86_st(s.bnd + k * L + t, bd[k]);

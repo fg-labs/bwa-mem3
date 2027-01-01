@@ -49,6 +49,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "simd_dispatch.h"
 #include "rescue_prune.h"
 #include "rescue_band.h"
+#include "rescue_score2.h"
 #include "seq_reverse.h"
 #include "rescue_env.h"
 #include "rescue_rb_index.h"
@@ -2464,6 +2465,7 @@ static int mem_pair_decide(const mem_opt_t *opt, const bntseq_t *bns, const uint
 
         // cap at the tandem repeat score
         for (i = 0; i < 2; ++i) {
+            if (q_se[i] <= 0) continue;   // set to 0 below whatever the cap: do not read csub
             const int cap = raw_mapq((int64_t)c[i]->score - mem_csub(c[i]), opt->a);
             q_se[i] = q_se[i] < cap? q_se[i] : cap;
         }
@@ -3066,9 +3068,9 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                                       &pctx);
     /* A rescued region may hold a pending score2 (csub <= -2). Keep the regions as they are now:
      * if the emit below reads one, its records are dropped and the pair is redone from here at
-     * the end of the chunk (mem_pe_lazy_flush), when the value is known. Which regions pairing
-     * and emit read never depends on a csub value (they read csub only for MAPQ and XS), so the
-     * rerun reads the same ones. */
+     * the end of the chunk (mem_pe_lazy_flush), when the value is known. Pairing and emit read
+     * csub only for MAPQ and XS, and a computed csub (above the -1 a pending one reads as) can only
+     * lower a MAPQ, so the rerun reads no region the first emit did not. */
     mem_pe_lazy_pair snap;
     /* With inline reads on (lazy->inl) a pending read is computed where it is read, so the first
      * emit is final and nothing need be kept. */
@@ -3157,11 +3159,17 @@ static void mem_pe_lazy_restore(const SeqPair &sp, const kswr_t &r, uint8_t *ref
     revseq(r.te + 1, ref + sp.idr);
 }
 
-/* score2 of restored staged job sp from ksw_align2's forward pass. Without KSW_XSTART it runs no
- * reverse pass, so it leaves the staged bytes as they are. */
+/* score2 of restored staged job sp: rescue_score2_wave (aarch64), or else ksw_align2's
+ * forward pass, which gives the same value. Without KSW_XSTART it runs no reverse pass, so it
+ * leaves the staged bytes as they are. */
 static int mem_pe_lazy_s2_scalar(const mem_opt_t *opt, const SeqPair &sp, const kswr_t &r, uint8_t *ref,
                                  uint8_t *qer)
 {
+#if defined(__aarch64__)   // not timed on an x86 host, so x86 keeps ksw_align2: same value
+    const int s2 = rescue_score2_wave(qer + sp.idq, sp.len2, ref + sp.idr, sp.len1, opt->a, opt->b, opt->o_del,
+                                      opt->e_del, opt->o_ins, opt->e_ins, sp.h0 & 0xffff, r.score, r.te);
+    if (s2 != RESCUE_SCORE2_NA) return s2;
+#endif
     const kswr_t o = ksw_align2(sp.len2, qer + sp.idq, sp.len1, ref + sp.idr, 5, opt->mat, opt->o_del,
                                 opt->e_del, opt->o_ins, opt->e_ins, sp.h0 & ~KSW_XSTART, 0);
     /* The banded pass 0 already gave this job's score, te and qe; the scalar kernel must agree. */
@@ -3177,8 +3185,8 @@ static int mem_pe_lazy_s2_scalar(const mem_opt_t *opt, const SeqPair &sp, const 
  *
  * A flush holds the pending reads of one round's redone pairs, usually a handful of jobs, and a
  * kswv lane group costs the same whether it holds one job or all its lanes (16 to 64). So a flush
- * below rescue_lazy_scalar_below() jobs runs each through ksw_align2's forward pass instead: the
- * scalar kernel kswv reproduces field for field (score, te, qe, score2, te2) at every scoring lazy
+ * below rescue_lazy_scalar_below() jobs runs each through mem_pe_lazy_s2_scalar instead, which gives
+ * the score2 of ksw_align2, the kernel kswv reproduces field for field (score, te, qe, score2, te2) at every scoring lazy
  * score2 runs at (every gap open, an insertion gap open of 0 included), at about one lane's
  * share of a group's work per job. Without KSW_XSTART it runs no reverse pass and leaves the
  * staged bytes as they are. */
@@ -3221,7 +3229,7 @@ static void mem_pe_lazy_score2(const mem_opt_t *opt, mem_cache *mmc, int tid, co
 }
 
 /* score2 of the 8-bit rescue job regid, for an inline read: the job mem_pe_lazy_score2 scores
- * one at a time (ksw_align2's forward pass on the staged window, restored from pass 1's in-place
+ * one at a time (mem_pe_lazy_s2_scalar on the staged window, restored from pass 1's in-place
  * reversal first), memoized so each regid is scored, and restored, once per chunk. */
 static int mem_pe_lazy_score2_one(mem_pe_lazy_t *lz, int32_t regid)
 {
@@ -3247,14 +3255,8 @@ static int mem_pe_lazy_score2_one(mem_pe_lazy_t *lz, int32_t regid)
         revseq(r.qe + 1, qer + sp.idq);
         revseq(r.te + 1, ref + sp.idr);
     }
-    const mem_opt_t *opt = lz->opt;
-    const kswr_t o = ksw_align2(sp.len2, qer + sp.idq, sp.len1, ref + sp.idr, 5, opt->mat, opt->o_del,
-                                opt->e_del, opt->o_ins, opt->e_ins, sp.h0 & ~KSW_XSTART, 0);
-    /* The banded pass 0 already gave this job's score, te and qe; the scalar kernel must agree. */
-    xassert(o.score == r.score && o.te == r.te && o.qe == r.qe,
-            "lazy score2: ksw_align2 disagrees with the banded result");
-    xassert(o.score2 != MEM_PE_S2_UNKNOWN, "lazy score2: score2 out of range");
-    m = o.score2;
+    m = mem_pe_lazy_s2_scalar(lz->opt, sp, r, ref, qer);
+    xassert(m != MEM_PE_S2_UNKNOWN, "lazy score2: score2 out of range");
     if (t0) {
         t_rescue_prune_stats.lazy_s2++;
         t_rescue_prune_stats.lazy_s2_scalar++;
@@ -3275,7 +3277,7 @@ void mem_pe_lazy_flush(mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *
     lz->done.clear();
     lz->s2.clear();
     /* Each round computes the regids noted since the last one and redoes the pairs; a rerun reads
-     * the same regions as the first emit, so the second round finds nothing new. */
+     * no region the first emit did not, so the second round finds nothing new. */
     for (int round = 0; !lz->q.empty(); ++round) {
         xassert(round < 8, "lazy score2: the pending reads do not settle");
         std::vector<int32_t> &rid = lz->rid;
@@ -3593,6 +3595,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
         /* One-band routing (rescue_band_single_on, NEON only): plain runs only. */
         band.set_single(rescue_band_single_on() && !opt->meth_mode);
 #endif
+        band.set_lazy(lazy_s2);   // for plan() and plan_full()
     }
     const int run_max_hits = run.max_hits;
     const int run_probe_hits = run.probe_hits;
@@ -3828,13 +3831,13 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                  * pruning); mem_sam_pe_batch runs them with the pair's group matrix. */
                 if (kind == RESCUE_PRUNE_B2 && (xtra & KSW_XBYTE) && reuse < 0 && band_parents) {
                     RescueBandBatch &band = matesw_band(mmc, tid);
-                    band.set_lazy(lazy_s2);
                     band.plan(view, pp, (int)(re - rb), l_ms, hb, he, ref, oq.data());
                 }
 #if RB_SINGLE
                 /* One-band routing of an 8-bit FULL window without N (plan_full declines anything else). */
                 if (kind == RESCUE_PRUNE_FULL && (xtra & KSW_XBYTE) && reuse < 0 && band_parents)
-                    matesw_band(mmc, tid).plan_full(pp, (int)(re - rb), l_ms, ref, oq.data());
+                    matesw_band(mmc, tid).plan_full(pp, (int)(re - rb), l_ms, ref, oq.data(), rb,
+                                                    (uint64_t)(uintptr_t)ms << 1 | (uint64_t)is_rev);
 #endif
                 if (g_rescue_prune_stats.on) t_rescue_prune_stats.ns_filter += rescue_now_ns() - tf0;
                 if (g_rescue_prune_stats.on) {
@@ -4283,7 +4286,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 b.meth_hypothesis = meth_won_hyp < 0 ? -1 : (int8_t)((mate_meth_ot ^ (b.rb >= l_pac)) & 1);
                 b.meth_strand_hyp = meth_won_hyp < 0 ? -1 : (int8_t)(mate_meth_ot & 1);
                 b.score = aln.score;
-                /* A pending score2 (a lazy banded parent, RB_SCORE2_PENDING) is computed where
+                /* A pending score2 (a lazy or one-band parent, RB_SCORE2_PENDING) is computed where
                  * emit reads it: mem_csub / mem_pe_lazy_flush. */
                 if (aln.score2 == RB_SCORE2_PENDING) {
                     xassert(index >= 0, "pending rescue score2 on a scalar rescue job");

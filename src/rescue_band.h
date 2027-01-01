@@ -32,6 +32,10 @@
  *    R >= minsc is in the hull, so no b[] anchor is out of zone and score2 is -1). Otherwise round 2
  *    computes every component at minsc (skipping those confined to (te - Z, te) with bound < S) and
  *    is exact unconditionally.
+ *  - The query's pad columns [len2, quanta) score 0, so they decide only row maxima, that is score2.
+ *    On arm64 a lazy parent (set_lazy) has no row maxima and its bands stop at len2; elsewhere the
+ *    NEON pass 0 leaves them out where a lane group allows it and takes their row maxima from the last real
+ *    column (rb_pad_rows in rescue_band.cpp, with the argument).
  *  - score2 is reproduced from the merged row maxima with kswv's own emulation (lagged rising-row
  *    zeroing, kswv.cpp:~932-936, then the b[] scan, kswv_score2_scan_bits_u8 in kswv_score2.h); the result
  *    depends only on rows the rule above keeps exact.
@@ -152,11 +156,13 @@ struct rb_comp { int ub, i0, dlo, dhi, dmaxhit; };
 /* A band job in parent (hull-window) coordinates: rows [r0, r1], diagonals [dlo, dhi] (d = r - j). */
 struct rb_band { int32_t r0, r1, dlo, dhi, ub; };
 
-/* score2 of a banded pass-0 result whose second-best score was left to the caller (a lazy parent,
- * RescueBandBatch::set_lazy): never a value kswv reports (-1 or a score >= minsc). te2 is -1.
- * The caller computes it with ksw_align2's forward pass (mem_pe_lazy_s2_scalar,
- * mem_pe_lazy_score2_one), which must give kswv's score, te, qe and score2. It does at every gap
- * open, o_ins 0 included (test_ksw_open0_lazy_f.cpp), since its lazy-F loops stop on H as stored
+/* score2 of a banded pass-0 result whose second-best score was left to the caller (under
+ * RescueBandBatch::set_lazy: a lazy parent, or a one-band parent, linked windows included): never a
+ * value kswv reports (-1 or a score >= minsc). te2 is -1. The caller computes it where it is read
+ * (mem_pe_lazy_s2_scalar): on aarch64 with rescue_score2_wave (rescue_score2.h), which fills the full
+ * matrix by antidiagonals, without a lazy-F loop, and checks the banded score and te; on x86, and where
+ * that returns RESCUE_SCORE2_NA, with ksw_align2's forward pass, which checks qe too. Both must give
+ * kswv's score2. ksw_align2 does at every gap open, o_ins 0 included (test_ksw_open0_lazy_f.cpp), since its lazy-F loops stop on H as stored
  * before the carried F raises it (#883); before that fix they could stop early at o_ins 0 and miss
  * an insertion across a stripe boundary, so lazy score2 was kept off there (#868) until #887. */
 enum { RB_SCORE2_PENDING = -2 };
@@ -219,9 +225,12 @@ struct rescue_band_stats {
      * over lanes of the group's width minus the lane's own (rb_group_key). */
     uint64_t p1_cells_pad = 0, p1_wpad = 0;
     uint64_t lazy = 0;   // parents whose T1 was raised to the ungapped floor (set_lazy), before any decline
+    uint64_t walked = 0;   // parents settled from the ungapped floor: no band in pass 0, no pass-1 job
     uint64_t groups512 = 0;   // lane groups (either pass) run on the 64-lane AVX-512BW kernel
 #if RB_SINGLE
     uint64_t single_dec = 0, single_full = 0;   // one-band parents: declined hulls, N-free FULL windows
+    uint64_t linked = 0, linked_qe = 0;   // windows link_windows shortened, and those given a second band
+    uint64_t deferred = 0;   // one-band parents whose score2 was left pending
 #endif
 };
 
@@ -257,7 +266,9 @@ public:
      * exceeds minsc runs round 1 at that floor and is final there: every alignment scoring >= S lies
      * in a component at the floor, so S / te / qe are exact, and score2 is reported as
      * RB_SCORE2_PENDING for the caller to compute where it reads it. Needs plan()'s t (the full
-     * window) and q (the oriented mate) and the symmetric scoring (not --meth). */
+     * window) and q (the oriented mate) and the symmetric scoring (not --meth). A parent run as one
+     * band (set_single) has no floor and keeps its band, but its score2 is left pending too when its
+     * score exceeds minsc (or equals it, in a window link_windows shortened), so set this before plan_full() as well. */
     void set_lazy(bool on) { lazy_ = on; }
     /* One-band routing (rescue_band_single_on; set before plan() / plan_full(), kept across reset()):
      * plan() then runs a hull it declines past its hard checks as one band of every hull cell, and
@@ -268,8 +279,12 @@ public:
     /* One band covering the whole window t (len1 rows) against the oriented mate q (len2), for a job
      * the filter left FULL; false (kswv) unless set_single is on, the scoring is the batch's and
      * valid, neither sequence holds an N, the window is at most RB_FULL_MAX_ROWS rows tall and the band
-     * is at most RB_QE_MAX_W diagonals wide. commit() binds it like plan()'s. */
-    bool plan_full(const rescue_prune_params &p, int len1, int len2, const uint8_t *t, const uint8_t *q);
+     * is at most RB_QE_MAX_W diagonals wide. commit() binds it like plan()'s.
+     * rb >= 0 is the window's reference position, and mate then names q: two windows planned since the
+     * last reset() with the same mate have the same q, and the same bases wherever their positions
+     * overlap. With both, run_pass0 may align the rows two windows share only once (link_windows). */
+    bool plan_full(const rescue_prune_params &p, int len1, int len2, const uint8_t *t, const uint8_t *q,
+                   int64_t rb = -1, uint64_t mate = 0);
 #endif
     /* The scoring of this batch's pass-0 and pass-1 band jobs; set before plan() / take_pass1()
      * and kept across reset(). Pass 0 is planned for any scoring the filter admits, which on x86
@@ -294,7 +309,9 @@ public:
     int partition(SeqPair *pairs, int n);
     /* Pass 0 for the banded parents pairs[0, nb): fills aln[regid].{score, te, qe, score2, te2}
      * exactly as kswv phase 0 on the hull would. Parents that need a round 2 which is not banded
-     * run through kswv (phase 0) on the hull. */
+     * run through kswv (phase 0) on the hull. A lazy parent whose floor diagonal is the only one
+     * with a bound reaching the floor runs no DP: its floor segment is the only alignment scoring
+     * that much, so it also fills {tb, qb}, and take_pass1 takes the job without queueing it. */
     void run_pass0(const SeqPair *pairs, int nb, const uint8_t *seqBufRef,
                    const uint8_t *seqBufQer, kswr_t *aln, Ikswv *kswv);
     /* Pass 1 of an 8-bit rescue job. sp is the pair as prepared for kswv phase 1 (reversed
@@ -321,13 +338,18 @@ public:
 
 private:
     rescue_band_stats stats_;
-    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy; };   // the batch's scoring is sc_
+    /* The batch's scoring is sc_. walked: a lazy parent whose floor segment (query columns [qb, qe] on
+     * hull diagonal d) is the result, with no band. defer_s2: a one-band parent planned under
+     * set_lazy, whose score2 is left pending when its score exceeds minsc. */
+    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy, walked, qb, qe, d, defer_s2 = 0;
+        int64_t rb = -1; uint64_t mate = 0; };   // plan_full()'s
     struct job {
         const uint8_t *ref, *qry;
         int32_t len2, quanta, r0, nrows, dlo, w, parent, key, target;
     };
     struct pstate {
         int32_t regid, L, S, te, qe, s2, te2, rbuf, rec, round, lazy;
+        int32_t keep_at, kept;   // keep the row maxima, at keep_[kept], when te >= keep_at > 0 (link_windows)
     };
     /* A queued pass-1 job: the prepared pair, its reversed row count and band [-imax, dmax]. */
     struct p1job {
@@ -339,8 +361,15 @@ private:
     void run_jobs(bool pass1);
     void finish_parent(pstate &p);
 #if RB_SINGLE
-    void push_single(int H, int quanta, int minsc);
+    void push_single(int H, int len2, int minsc);
     bool single_ = false;
+    /* A window planned with its position: parent i of this run_pass0 call, its rows, and how many of
+     * them its own band runs at first (all, unless the next window in wins_ covers the rest). */
+    struct win { uint64_t mate; int64_t rb; int32_t i, len1, len2, rows; };
+    void link_windows(const SeqPair *pairs, int nb);
+    void merge_windows();
+    std::vector<win> wins_;
+    std::vector<uint8_t> keep_;   // row maxima merge_windows() reads
 #endif
     std::vector<int32_t> regid2parent_;
     std::vector<parent_rec> recs_;

@@ -34,6 +34,8 @@
  * end results against kswv; this checks the kernels' intermediate per-row output against each
  * other, which the end results do not always expose.
  *
+ * On NEON it also checks the row maxima of lanes run without their pad columns (check_pads).
+ *
  * On x86, when the process runs at the AVX-512BW tier, it also checks the 64-lane AVX-512BW kernel
  * (rescue_band_avx512.cpp, rb_dp_wave2 at 64 lanes) against the AVX2 one: each 64-lane group, one
  * in four with only its first nl lanes live (the rest empty, as run_jobs leaves a short last
@@ -145,6 +147,10 @@ void build(rb_work &w, const group_cfg &c, std::mt19937 &rng, int mutpct)
     rb_work::fit(w.E, (size_t)(W + 2) * L);
     rb_work::fit(w.R, (size_t)NRp * L);
     rb_work::fit(w.SNAP, (size_t)W * L);
+#if defined(__aarch64__)
+    rb_work::fit(w.LC, (size_t)(NRp + 16) * L);   // kernel 2's last-column rows
+    w.olast = INT_MIN / 2;
+#endif
     fill_soa(w.A.data(), w.REF.data(), L, L, W, NR, c.o, c.quanta, c.len2, rng, mutpct);
     rb_build_ql(w.A.data(), w.QL.data(), Pp);
 }
@@ -174,6 +180,63 @@ void run_form(int form, int kern, rb_work &w, const group_cfg &c, bool early)
     else if (form == 1) run<RB_SC_SYM>(kern, w, c, early);
     else run<RB_SC_GEN>(kern, w, c, early);
 }
+
+#if defined(__aarch64__)
+/* The pad columns' stand-in (rb_pad_rows): on n groups whose band holds every cell, kernel 2 without
+ * the pad columns plus rb_pad_rows must give the best score, its row, the query end and every row
+ * maximum of kernel 2 with them. The lanes with pads share a length and an offset, as run_jobs
+ * requires; one lane in four has another length and offset and no pads, so its row maxima must come
+ * through untouched. Returns the mismatching groups. */
+long check_pads(long n, uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    long bad = 0;
+    for (long t = 0; t < n; t++) {
+        group_cfg c;
+        const int quanta = 16 * (1 + (int)(rng() % 12)), pads = 1 + (int)(rng() % 15), extra = (int)(rng() % 8);
+        c.NR = 1 + (int)(rng() % 500);
+        c.W = c.NR + 200;   // r - j + o <= W - 1 on every row: no lane loses a cell
+        rb_work w, x;
+        for (int l = 0; l < L; l++) {
+            const bool p = l == 0 || rng() % 4;
+            c.quanta[l] = p ? quanta : 16 * (1 + (int)(rng() % 12));
+            c.len2[l] = p ? quanta - pads : c.quanta[l];
+            c.o[l] = c.len2[l] - 1 + (p ? extra : (int)(rng() % 8));
+            x.padm[l] = p ? 0xFF : 0;
+        }
+        const uint32_t s = rng();
+        const int mutpct = (int)(rng() % 30), form = (int)(t % 3);
+        int8_t tbl[16] = {0};
+        for (int i = 0; i < 16; i++) tbl[i] = (int8_t)((int)(rng() % 13) - 8);
+        tbl[0] = (int8_t)(1 + rng() % 6);
+        for (rb_work *k : {&w, &x}) {
+            std::mt19937 r(s);
+            build(*k, c, r, mutpct);
+            set_table(*k, tbl);
+            memset(k->target, 0, sizeof k->target); memset(k->thr, 0, sizeof k->thr);
+            memset(k->kb_chunk, 0, sizeof k->kb_chunk); memset(k->kb_off, 0, sizeof k->kb_off);
+        }
+        w.oe_del = (uint8_t)(2 + rng() % 12); w.e_del = (uint8_t)(1 + rng() % 4);
+        w.oe_ins = form == 1 ? w.oe_del : (uint8_t)(2 + rng() % 12);
+        w.e_ins = form == 1 ? w.e_del : (uint8_t)(1 + rng() % 4);
+        x.oe_del = w.oe_del; x.e_del = w.e_del; x.oe_ins = w.oe_ins; x.e_ins = w.e_ins;
+        run_form(form, 2, w, c, false);
+        for (auto &v : x.A) if (v == RB_QPAD) v = 0xC0;
+        const int P = (c.NR + c.W - 1 + 15) & ~15;
+        rb_build_ql(x.A.data(), x.QL.data(), P);
+        for (int l = 0; l < L; l++) c.quanta[l] = c.len2[l];
+        x.olast = extra;   // o - len2 + 1 of the lanes with pads
+        run_form(form, 2, x, c, false);
+        rb_pad_rows(x.R.data(), x.LC.data() + 16 * L, c.NR, pads, vld1q_u8(x.padm));
+        if (memcmp(w.gmax, x.gmax, L) || memcmp(w.te, x.te, sizeof w.te) || memcmp(w.kb_chunk, x.kb_chunk, L)
+            || memcmp(w.kb_off, x.kb_off, L) || memcmp(w.R.data(), x.R.data(), (size_t)c.NR * L)) {
+            if (bad < 5) fprintf(stderr, "MISMATCH pads group %ld form %d NR=%d quanta=%d pads=%d\n", t, form, c.NR, quanta, pads);
+            bad++;
+        }
+    }
+    return bad;
+}
+#endif
 
 }   // namespace
 
@@ -520,6 +583,11 @@ int main(int argc, char **argv)
     }
     printf("rescue_band_kernel_eq: %ld configs, MISMATCHES=%ld (DFLT %ld, SYM %ld, GEN %ld), query ends compared %ld\n",
            n, bad, per_form[0], per_form[1], per_form[2], qe_lanes);
+#if defined(__aarch64__)
+    const long bad_pads = check_pads(n, (uint32_t)strtoul(argv[2], nullptr, 10) ^ 0x9ad5u);
+    printf("rescue_band_kernel_eq pads: %ld groups, MISMATCHES=%ld\n", n, bad_pads);
+    bad += bad_pads;
+#endif
 #if defined(RB_X86)
     if (have512()) {
         long qe5 = 0, part = 0;

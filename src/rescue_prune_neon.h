@@ -42,16 +42,17 @@ struct Job {
 };
 
 /* The bound's constants for K-mer hits (rescue_prune_params::simd_wt): interval bound
- * base + sum_d (a cnt_d - c), tail max(0, ub - minsc - toff) / e past the last hit diagonal
+ * base + sum_d (max(a cnt_d - g, 0) - c), tail max(0, ub - minsc - toff) / e past the last hit diagonal
  * (toff = o_del - (K - 1) a, e = e_del), and the K-mer length K itself (5, or 6..KMAXN, with exact
- * matching or under the relation). The defaults are the default scoring's: K = 5, 5 + sum (cnt - 1) and ub - minsc - 2. */
+ * matching or under the relation). The defaults are the default scoring's: K = 5,
+ * 7 + sum (max(cnt - 2, 0) - 1) and ub - minsc - 2. */
 struct Wt {
-    int base = 5, a = 1, c = 1, toff = 2, e = 1, K = 5;
-    bool dflt() const { return base == 5 && a == 1 && c == 1 && toff == 2 && e == 1 && K == 5; }
+    int base = 7, a = 1, c = 1, g = 2, toff = 2, e = 1, K = 5;
+    bool dflt() const { return base == 7 && a == 1 && c == 1 && g == 2 && toff == 2 && e == 1 && K == 5; }
     int tail(int ub, int minsc) const { const int n = ub - minsc - toff; return n <= 0 ? 0 : e == 1 ? n : n / e; }
     bool operator==(const Wt &o) const
     {
-        return base == o.base && a == o.a && c == o.c && toff == o.toff && e == o.e && K == o.K;
+        return base == o.base && a == o.a && c == o.c && g == o.g && toff == o.toff && e == o.e && K == o.K;
     }
 };
 
@@ -100,21 +101,23 @@ static inline Kind lean(const Job &jb, Scratch &s, int &hb, int &he, int minsc)
             s.cnt[d]++;
         }
     }
+    const int g = std::min(2, minsc - 5);   // rescue_prune_params::g
+    auto wt = [&](int d) { return std::max((int)s.cnt[d] - g, 0) - 1; };
     int best = -1, f = 0;
     for (int d = 0; d < nd; d++) {
-        f = (int)s.cnt[d] - 1 + (f > 0 ? f : 0);
+        f = wt(d) + (f > 0 ? f : 0);
         s.fwd[d] = (int16_t)f;
         if (f > best) best = f;
     }
-    if (5 + best < minsc) return B1;
+    if (5 + g + best < minsc) return B1;
     int b = 0;
     for (int d = nd - 1; d >= 0; d--) {
-        b = (int)s.cnt[d] - 1 + (b > 0 ? b : 0);
+        b = wt(d) + (b > 0 ? b : 0);
         s.bwd[d] = (int16_t)b;
     }
     int lo = len1, hi = -1;
     for (int d = 0; d < nd;) {
-        auto bnd = [&](int x) { return 5 + s.fwd[x] + s.bwd[x] - ((int)s.cnt[x] - 1); };
+        auto bnd = [&](int x) { return 5 + g + s.fwd[x] + s.bwd[x] - wt(x); };
         if (bnd(d) < minsc) { d++; continue; }
         int ub = 0, i0 = len1, dmax = -1;
         while (d < nd && bnd(d) >= minsc) {
@@ -153,8 +156,8 @@ static inline Kind lean(const Job &jb, Scratch &s, int &hb, int &he, int minsc)
 //     consecutive rows on one diagonal collapse to runs again, minrow by min, and the next layer
 //     is gathered in the same pass. There are no per-hit read-modify-write chains through cnt[]
 //     (lean's cost), and no per-row branches (lean's mispredicts).
-//  6. Kadane as scans: P = prefix sum of cnt-1, PM(d) = min(0, P[0..d-1]), fwd = P - PM, max fwd
-//     < minsc - 5 -> B1; SX(d) = max_{b>=d} P[b]; bnd(d) = 5 + SX(d) - PM(d) (== 5 + fwd + bwd - v).
+//  6. Kadane as scans: P = prefix sum of w = max(cnt-2,0)-1, PM(d) = min(0, P[0..d-1]), fwd = P - PM, max fwd
+//     < minsc - 7 -> B1; SX(d) = max_{b>=d} P[b]; bnd(d) = 7 + SX(d) - PM(d) (== 7 + fwd + bwd - w).
 //     The diagonals are cut into 8 segments (one per lane) and transposed 8x8 in registers, so
 //     each scan step is one vertical op for 8 diagonals; segment carries join them. Exact while
 //     |P| < 32768, guaranteed by hits <= HIT_CAP; above that it returns FALLBACK and the caller
@@ -715,6 +718,7 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
 
     // ---- 3. rows whose 5-mer occurs in the query (hit rows): 16 rows at a time, 5-mer codes and a
     //      presence-bitmap lookup (two 64-byte TBLs) in NEON; left-pack the hit rows and their codes.
+    //      K = 5 gathers the hit bits of four such blocks in one word.
     //      Only hit rows (~1/3 of a window) reach the scalar table loads below. ----
     int np;
     {
@@ -730,32 +734,27 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
         // b + 15 < 65536, so they equal IO + b and IO + b + 8)
         uint16x8_t posA = IO, posB = vaddq_u16(IO, k8);
         const uint16x8_t k16 = vdupq_n_u16(16);
-        // rows b..b+15, of which those with bit set in keep are inside the window
-        auto block = [&](int b, unsigned keep) {
+        // the code bytes of rows b..b+15 (lo, a0), and per row its bit of BW if its 5-mer is present
+        auto lookup = [&](int b, uint8x16_t &lo, uint8x16_t &a0) {
             const uint8_t *buf = s.rbuf + b;
-            const uint8x16_t a0 = vld1q_u8(buf), a1 = vld1q_u8(buf + 1), a2 = vld1q_u8(buf + 2),
+            const uint8x16_t a1 = vld1q_u8(buf + 1), a2 = vld1q_u8(buf + 2),
                              a3 = vld1q_u8(buf + 3), a4 = vld1q_u8(buf + 4);
+            a0 = vld1q_u8(buf);
             // code & 255 = a1 a2 a3 a4 (2 bits each; bases are 0..3, so shift-insert is exact);
             // code >> 8 = a0
-            const uint8x16_t lo = vsliq_n_u8(vsliq_n_u8(vsliq_n_u8(a4, a3, 2), a2, 4), a1, 6);
+            lo = vsliq_n_u8(vsliq_n_u8(vsliq_n_u8(a4, a3, 2), a2, 4), a1, 6);
             const uint8x16_t idx = vsraq_n_u8(vshlq_n_u8(a0, 5), lo, 3);             // code >> 3
             // idx < 64 -> plo; idx >= 64 -> phi (idx - 64 wraps to >= 192 below 64: TBX keeps plo's)
             const uint8x16_t byte = vqtbx4q_u8(vqtbl4q_u8(plo, idx), phi, vsubq_u8(idx, k64));
             const uint8x16_t hit = vtstq_u8(byte, vqtbl1q_u8(P2, vandq_u8(lo, k7)));
-            uint8x16_t m = vandq_u8(hit, BW);
-            m = vpaddq_u8(m, m); m = vpaddq_u8(m, m); m = vpaddq_u8(m, m);
-            const unsigned hr = vgetq_lane_u16(vreinterpretq_u16_u8(m), 0);
-            unsigned m16 = hr & keep;
-            if (KK > 5) {   // AND in the bits of rows r - 1 .. r - (KK - 5): bit 16 + i - j of h32 is row b + i - j
-                const unsigned h32 = hr << 16 | ph;
-                for (int j = 1; j <= KK - 5; j++) m16 &= h32 >> (16 - j);
-                ph = hr;
-            }
+            return vandq_u8(hit, BW);
+        };
+        // left-pack the next block's hit rows: ml, mh = the bits of its low and high 8 rows
+        auto pack = [&](uint8x16_t lo, uint8x16_t a0, unsigned ml, unsigned mh) {
             const uint16x8_t c0 = vreinterpretq_u16_u8(vzip1q_u8(lo, a0));
             const uint16x8_t c1 = vreinterpretq_u16_u8(vzip2q_u8(lo, a0));
             const uint16x8_t pos = posA, pos8 = posB;
             posA = vaddq_u16(posA, k16); posB = vaddq_u16(posB, k16);
-            const unsigned ml = m16 & 0xFF, mh = m16 >> 8;
             const uint8x16_t shl = vld1q_u8(s.shuf[ml]), shh = vld1q_u8(s.shuf[mh]);
             neon_pack_store(rp, pos, shl);
             neon_pack_store(cp, c0, shl);
@@ -764,6 +763,32 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
             neon_pack_store(cp, c1, shh);
             rp += s.pc[mh]; cp += s.pc[mh];
         };
+        // rows b..b+15, of which those with bit set in keep are inside the window
+        auto block = [&](int b, unsigned keep) {
+            uint8x16_t lo, a0, m = lookup(b, lo, a0);
+            m = vpaddq_u8(m, m); m = vpaddq_u8(m, m); m = vpaddq_u8(m, m);
+            const unsigned hr = vgetq_lane_u16(vreinterpretq_u16_u8(m), 0);
+            unsigned m16 = hr & keep;
+            if (KK > 5) {   // AND in the bits of rows r - 1 .. r - (KK - 5): bit 16 + i - j of h32 is row b + i - j
+                const unsigned h32 = hr << 16 | ph;
+                for (int j = 1; j <= KK - 5; j++) m16 &= h32 >> (16 - j);
+                ph = hr;
+            }
+            pack(lo, a0, m16 & 0xFF, m16 >> 8);
+        };
+        // rows b..b+63, all inside the window (K = 5): one tree gathers the four blocks' bits
+        auto block4 = [&](int b) {
+            uint8x16_t l0, l1, l2, l3, h0, h1, h2, h3;
+            const uint8x16_t m0 = lookup(b, l0, h0), m1 = lookup(b + 16, l1, h1),
+                             m2 = lookup(b + 32, l2, h2), m3 = lookup(b + 48, l3, h3);
+            uint8x16_t m = vpaddq_u8(vpaddq_u8(m0, m1), vpaddq_u8(m2, m3));
+            m = vpaddq_u8(m, m);
+            const uint64_t w = vgetq_lane_u64(vreinterpretq_u64_u8(m), 0);   // bit i = row b + i
+            pack(l0, h0, w & 0xFF, (w >> 8) & 0xFF);
+            pack(l1, h1, (w >> 16) & 0xFF, (w >> 24) & 0xFF);
+            pack(l2, h2, (w >> 32) & 0xFF, (w >> 40) & 0xFF);
+            pack(l3, h3, (w >> 48) & 0xFF, w >> 56);
+        };
         // rows 0..3 have no 5-mer; the last block may extend past the window
         const int nfull = len1 >> 4;
         const unsigned tail = (1u << (len1 & 15)) - 1;
@@ -771,7 +796,10 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
             block(0, 0xFFF0u & tail);
         } else {
             block(0, 0xFFF0u);
-            for (int b = 16; b < nfull * 16; b += 16) block(b, 0xFFFFu);
+            int b = 16;
+            if (KK == 5)
+                for (; b + 64 <= nfull * 16; b += 64) block4(b);
+            for (; b < nfull * 16; b += 16) block(b, 0xFFFFu);
             if (tail) block(nfull * 16, tail);
         }
         np = (int)(rp - s.PR);
@@ -883,14 +911,15 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
         // before anything is accumulated.
         const long nh = (long)np + vaddvq_u32(extra);   // hits over all layers
         if (nh > max_hits) return FULL;
-        /* Early B1: every Kadane interval of step 6 is non-empty and sums a cnt - c over its
-         * diagonals (c > 0), so the best is at most a hits - c (hits - 1 at the default weights).
+        /* Early B1: an interval of step 6 sums max(a cnt - g, 0) - c over its diagonals (c > 0), so
+         * one with a diagonal above g is at most a hits - g - c (hits - 3 at the default weights);
+         * with none it is negative, and from() keeps a (K - 1) + g below minsc (rescue_prune.h).
          * When base plus even that misses minsc, B1 is the scalar filter's verdict too (its gate
          * counts the same hits, and its bound is the same sum), so return it here, before the
          * layers and scans. The sum is taken in long, so it holds past the int16 guards below that
          * would otherwise send the job to the scalar filter. Kept to exact matching, where it was
          * measured (under the relation nh counts entries, which is exact as well). */
-        if (!Rel && (Gen ? wt.base + (long)wt.a * nh - wt.c : 4 + nh) < minsc) return B1;
+        if (!Rel && (Gen ? wt.base + (long)wt.a * nh - wt.g - wt.c : 4 + nh) < minsc) return B1;
         // cnt is scanned up to the 8-segment round-up of nd (< nd + 64)
         memset(s.cnt, 0, (((nd + 63) & ~63) + 8) * sizeof(uint16_t));
         // Layer 1 runs, last to first: rows descend, so the last store to minrow[d] is the first
@@ -982,10 +1011,10 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
         }
     }
 
-    // ---- 6. Kadane bounds as scans over the diagonals: P = inclusive prefix sum of cnt - 1,
-    //      PM(d) = min(0, P[0..d-1]), SX(d) = max(P[d..]); bnd(d) = 5 + SX(d) - PM(d)
-    //      (== 5 + fwd + bwd - (cnt - 1)), max fwd = max(P - PM). Exact while |P| < 32768,
-    //      guaranteed by hits <= HIT_CAP. Gen: weights a cnt - c and constant base; P lies in
+    // ---- 6. Kadane bounds as scans over the diagonals: P = inclusive prefix sum of
+    //      w = max(cnt - 2, 0) - 1, PM(d) = min(0, P[0..d-1]), SX(d) = max(P[d..]); bnd(d) =
+    //      7 + SX(d) - PM(d) (== 7 + fwd + bwd - w), max fwd = max(P - PM). Exact while |P| < 32768,
+    //      guaranteed by hits <= HIT_CAP. Gen: weights max(a cnt - g, 0) - c and constant base; P lies in
     //      [-c NT, a hits] (the scan runs over all NT = 8 L diagonals, the pad ones past nd included,
     //      each of which subtracts c too) and a segment-local P in [-c L, a hits], so
     //      a hits + c (NT + L) <= 32000 keeps every value below in int16 (the hoisted backward form's
@@ -997,11 +1026,11 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
     const int L = ((nd + 63) >> 6) << 3, NT = 8 * L;
     if (Gen && (long)wt.a * hits + (long)wt.c * (NT + L) > 32000) return FALLBACK;
     const int16x8_t big = vdupq_n_s16(32767), small = vdupq_n_s16(-32768), zero = vdupq_n_s16(0);
-    const int16x8_t vwc = vdupq_n_s16((int16_t)wt.c);
+    const int16x8_t vwc = vdupq_n_s16((int16_t)(Gen ? wt.c : 1));
+    const uint16x8_t vwg = vdupq_n_u16((uint16_t)(Gen ? wt.g : 2));
     int16x8_t CP, Mb, Xa;   // per segment: P before it; min(0, P before it); max P after it
     {
-        const int16x8_t one = vdupq_n_s16(1);
-        const int16_t wa = (int16_t)wt.a;
+        const uint16_t wa = (uint16_t)wt.a;
         int16x8_t p = zero, rm = big, mx = small, bestl = small;
         int16_t *__restrict TP = s.P + 8, *__restrict TM = s.PM;
         for (int t = 0; t < L; t += 8) {
@@ -1009,7 +1038,9 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
             for (int k = 0; k < 8; k++) c[k] = vreinterpretq_s16_u16(vld1q_u16(s.cnt + k * L + t));
             neon_transpose8x8_s16(c);
             for (int k = 0; k < 8; k++) {
-                p = Gen ? vaddq_s16(p, vsubq_s16(vmulq_n_s16(c[k], wa), vwc)) : vaddq_s16(p, vsubq_s16(c[k], one));
+                uint16x8_t w = vreinterpretq_u16_s16(c[k]);
+                if (Gen) w = vmulq_n_u16(w, wa);
+                p = vaddq_s16(p, vsubq_s16(vreinterpretq_s16_u16(vqsubq_u16(w, vwg)), vwc));
                 vst1q_s16(TP + (t + k) * 8, p);
                 vst1q_s16(TM + (t + k) * 8, rm);            // segment-local exclusive running min
                 bestl = vmaxq_s16(bestl, vqsubq_s16(p, rm));
@@ -1037,17 +1068,15 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
         Xa = vextq_s16(hs, small, 1);
         // max fwd over segment s = max(local best, max P in s - Mb)
         const int16x8_t best = vmaxq_s16(bestl, vsubq_s16(h, Mb));
-        if ((Gen ? wt.base : 5) + vmaxvq_s16(best) < minsc) return B1;
+        if ((Gen ? wt.base : 7) + vmaxvq_s16(best) < minsc) return B1;
     }
     // Backward: SX, PM and bnd per segment step, and the bitsets mw = {bnd >= minsc} and
     // hw = {bnd >= minsc and cnt > 0} as one byte per segment and step (bit k = step k); bnd is
-    // transposed back to diagonal order. cnt > 0 is P(d) - P(d - 1) > -c (their difference is
-    // a cnt - c: -c exactly when cnt = 0, >= a - c otherwise; P before a segment's first diagonal
-    // is the zero guard in front of TP). At c = 1 that is P(d) >= P(d - 1); a test of that form in
-    // general would miss a single-hit diagonal whenever c > a.
+    // transposed back to diagonal order. cnt > 0 is read from cnt: the weights do not tell a
+    // diagonal without a hit from one whose a * cnt is at most g.
     //   The per-segment constants move out of the loop:
     //   SX = max(CP + sx, Xa) = CP + max(sx, Xa - CP), PM = min(Mb, CP + TM) = CP + min(Mb - CP, TM),
-    //   so bnd = 5 + max(sx, Xa - CP) - min(Mb - CP, TM), with sx started at Xa - CP. Exact in
+    //   so bnd = 7 + max(sx, Xa - CP) - min(Mb - CP, TM), with sx started at Xa - CP. Exact in
     //   int16: |P| <= max(nd, hits) and nd < 4200, so Xa - CP and Mb - CP lie in
     //   [-(HIT_CAP + 4200), HIT_CAP + 4200] (Xa = -32768, no later segment, saturates
     //   below every local P >= -L, as the original max with -32768 ignores it); TM = 32767 (no
@@ -1056,29 +1085,33 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
     //   int16 by the guard above.
     uint8_t *mb = (uint8_t *)s.mw, *hbb = (uint8_t *)s.hw;
     {
-        const int16x8_t five = vdupq_n_s16((int16_t)(Gen ? wt.base : 5)), vminsc = vdupq_n_s16((int16_t)minsc);
+        const int16x8_t vbase = vdupq_n_s16((int16_t)(Gen ? wt.base : 7)), vminsc = vdupq_n_s16((int16_t)minsc);
         const int16_t *__restrict TP = s.P + 8, *__restrict TM = s.PM;
         const int sb = L >> 3;   // bitset bytes per segment
+        const uint8x16_t bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040201008040201ull));
         const int16x8_t Xl = vqsubq_s16(Xa, CP), Ml = vsubq_s16(Mb, CP);
         int16x8_t sx = Xl;
         for (int t = L - 8; t >= 0; t -= 8) {
             int16x8_t bd[8];
-            uint16x8_t am = vdupq_n_u16(0), ah = vdupq_n_u16(0);
-            int16x8_t pn = vld1q_s16(TP + (t + 8) * 8 - 8);   // P at diagonal t + 7 (k = 7)
+            uint16x8_t am = vdupq_n_u16(0);
             for (int k = 7; k >= 0; k--) {
                 const int o = (t + k) * 8;
-                const int16x8_t pc = pn;
-                pn = vld1q_s16(TP + o - 8);                          // P at the diagonal before
-                sx = vmaxq_s16(sx, pc);
-                bd[k] = vaddq_s16(five, vsubq_s16(sx, vminq_s16(Ml, vld1q_s16(TM + o))));
+                sx = vmaxq_s16(sx, vld1q_s16(TP + o));
+                bd[k] = vaddq_s16(vbase, vsubq_s16(sx, vminq_s16(Ml, vld1q_s16(TM + o))));
                 const uint16x8_t in = vcgeq_s16(bd[k], vminsc);
                 am = vsliq_n_u16(in, am, 1);                        // (am << 1) | bit k
-                const uint16x8_t hit = Gen ? vcgtq_s16(vaddq_s16(pc, vwc), pn) : vcgeq_s16(pc, pn);
-                ah = vsliq_n_u16(vandq_u16(in, hit), ah, 1);
             }
+            // {cnt > 0}, one byte per segment (bit k = diagonal t + k)
+            uint8x16_t hc[4];
+            for (int k = 0; k < 4; k++) {
+                const uint16x8_t x = vld1q_u16(s.cnt + 2 * k * L + t), y = vld1q_u16(s.cnt + (2 * k + 1) * L + t);
+                hc[k] = vandq_u8(vcombine_u8(vmovn_u16(vtstq_u16(x, x)), vmovn_u16(vtstq_u16(y, y))), bits);
+            }
+            const uint8x16_t hp = vpaddq_u8(vpaddq_u8(hc[0], hc[1]), vpaddq_u8(hc[2], hc[3]));
+            const uint8x8_t m8 = vmovn_u16(am), h8 = vand_u8(m8, vget_low_u8(vpaddq_u8(hp, hp)));
             neon_transpose8x8_s16(bd);
             for (int k = 0; k < 8; k++) vst1q_s16(s.bnd + k * L + t, bd[k]);
-            vst1q_u8(s.MH + (t >> 3) * 16, vcombine_u8(vmovn_u16(am), vmovn_u16(ah)));
+            vst1q_u8(s.MH + (t >> 3) * 16, vcombine_u8(m8, h8));
         }
         // Scatter MH to the bitsets: byte j of segment s is MH row j, lane s (mw) / 8 + s (hw). Eight
         // rows at a time, transposed 8x8 in registers (both halves at once), one 8-byte store per

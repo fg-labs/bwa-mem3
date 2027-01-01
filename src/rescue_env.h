@@ -36,9 +36,9 @@
  * BWA3_RESCUE_PRUNE           1     exact K-mer pruning of rescue windows (aarch64 and x86 AVX2 /
  *                                   AVX-512BW builds; scope: rescue-pruning.md); 0 also turns
  *                                   the banded passes off
- * BWA3_RESCUE_PRUNE_MAX_HITS  auto  keep the full window above this many K-mer hits; auto is 1000
- *                                   where pruned pass-0 parents are banded (banding on, a pass-0
- *                                   cost gate above 0 and, on x86, each gap type's open plus
+ * BWA3_RESCUE_PRUNE_MAX_HITS  auto  keep the full window above this many K-mer hits; auto is 1500
+ *                                   on Apple silicon and 1000 elsewhere where pruned pass-0
+ *                                   parents are banded (banding on, a pass-0 cost gate above 0 and, on x86, each gap type's open plus
  *                                   extend at most 127), unless a --meth run leaves its pruned
  *                                   windows unbanded (EM-seq by default); else 400
  * BWA3_RESCUE_PRUNE_KMAX      auto  the longest K-mer the filter may use where the scoring admits
@@ -129,11 +129,13 @@
  * BWA3_RESCUE_BAND_TIGHT      8     threshold offset of the tight top band (0: off)
  * BWA3_RESCUE_BAND_SINGLE     1     aarch64: run a declined hull or an N-free FULL window as one band
  *                                   on the band kernel (0: kswv)
- * BWA3_RESCUE_LAZY            1     lazy score2: band at the ungapped floor, score2 where emit reads it (0: off)
+ * BWA3_RESCUE_LAZY            1     lazy score2: band at the ungapped floor (no DP where one diagonal
+ *                                   reaches it), score2 where emit reads it; aarch64: one-band
+ *                                   parents too, with overlapping windows sharing rows (0: all off)
  * BWA3_RESCUE_LAZY_INLINE     1     lazy score2: compute a pending score2 where emit first reads it (0:
  *                                   snapshot the pair and redo it at the end of the chunk)
  * BWA3_RESCUE_LAZY_SCALAR     8     lazy score2, redo path: a flush of fewer pending jobs than this
- *                                   scores each with the scalar kernel instead of one kswv lane group
+ *                                   scores each on its own instead of as one kswv lane group
  *                                   (0: always kswv)
  * BWA3_RESCUE_BAND_P1         2     pass-1 banding: 0 none, 1 banded parents only, 2 every
  *                                   eligible 8-bit job

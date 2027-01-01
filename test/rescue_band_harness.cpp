@@ -83,6 +83,7 @@
 #include "bwamem.h"
 #include "matesw_u8.h"
 #include "rescue_env.h"
+#include "rescue_score2.h"
 #include "framework/rescue_prune_test.h"
 #include "simd_dispatch.h"
 #include "seq_reverse.h"
@@ -743,11 +744,110 @@ static rescue_prune_params draw_params(int k_default, DrawInfo &info)
 }
 
 /* ---------------------------------------------------------------------------------------- */
+#if RB_SINGLE
+/* RB_LAZY + RB_SINGLE: overlapping whole windows of one mate, planned with their positions and the mate's
+ * name as production does, so that run_pass0 aligns the rows two windows share once (link_windows,
+ * merge_windows). Half of the mates carry a 1 to 40 base deletion and every third reference is a tandem
+ * repeat (ties between windows). plan_full() is called on every window, not only on those the filter
+ * leaves FULL, which the default hit gate would mostly narrow. Each result is checked field by field
+ * against ksw_align2 on the window, and a pending score2 as production computes it. Returns the
+ * mismatches, or 1 if no window was shortened or none needed a second band. */
+static long run_linked(int mates, uint64_t seed)
+{
+    static const int SC[][6] = {{1, 4, 6, 1, 6, 1}, {1, 4, 6, 1, 5, 2}, {1, 4, 8, 2, 8, 2}, {2, 8, 12, 2, 12, 2}};
+    std::mt19937_64 own(seed);
+    RngScope draw(own);
+    RescueBandBatch &rb = rescue_band_batch();
+    long n = 0, bad = 0, linked = 0, linked_qe = 0, at_minsc = 0;
+    for (const auto &sc : SC) {
+        const int minsc = 19 * sc[0];
+        const rescue_prune_params pp = rescue_prune_params::from(sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], minsc);
+        const rb_scoring bsc = rb_scoring::from(pp);
+        xassert(pp.valid && bsc.valid(), "run_linked: a scoring the bands do not take");
+        int8_t mat[25];
+        bwa_fill_scmat(sc[0], sc[1], mat);
+        rb.set_scoring(bsc);
+        rb.set_lazy(true);
+        rb.set_single(true);
+        long nl = 0, nqe = 0;
+        auto k = make_k(1024, 256 + 16, pp);
+        for (int m0 = 0; m0 < mates; m0 += 64) {
+            const uint64_t l0 = rb.stats().linked, q0 = rb.stats().linked_qe;
+            Batch P;
+            std::vector<std::vector<uint8_t>> refs, qs;
+            for (int m = m0; m < std::min(mates, m0 + 64); m++) {
+                std::vector<uint8_t> g(1400), q;
+                for (auto &x : g) x = (uint8_t)rnd(4);
+                if (m % 3 == 0)
+                    for (size_t i = 300, unit = (size_t)rndr(60, 130); i < 1000; i++) g[i] = g[i - unit];
+                const int len2 = rndr(60, sc[0] == 1 ? 240 : 120), p = rndr(150, 900);
+                const int cut = m % 2 ? rndr(len2 / 4, 3 * len2 / 4) : len2, del = rndr(1, 40);
+                for (int j = 0; j < len2; j++) q.push_back(g[p + j + (j >= cut ? del : 0)]);
+                for (int e = rnd(6); e > 0; e--) q[rnd(len2)] = (uint8_t)rnd(4);
+                int s0 = rndr(std::max(0, p - 500), p), end = 0;
+                for (int w = rndr(2, 4); w > 0; w--) {
+                    const int len1 = std::min(1400 - s0, std::max(end - s0, 0) + rndr(200, 400));
+                    rb.plan_full(pp, len1, len2, g.data() + s0, q.data(), s0, (uint64_t)m);
+                    rb.commit(P.add(g.data() + s0, len1, q.data(), len2, minsc));
+                    refs.emplace_back(g.begin() + s0, g.begin() + s0 + len1);
+                    qs.push_back(q);
+                    end = s0 + len1;
+                    s0 += rndr(0, 250);
+                    if (s0 > 1100) break;
+                }
+            }
+            const int pn = P.n;
+            P.finalize();
+            std::stable_sort(P.sp.begin(), P.sp.begin() + pn,
+                             [](const SeqPair &x, const SeqPair &y) { return x.len1 < y.len1; });
+            const int nbd = rb.partition(P.sp.data(), pn);
+            xassert(nbd == pn, "run_linked: plan_full declined a window");
+            run_batch(k.get(), P, nbd, true);
+            /* before reset(), which clears the counters under BWA3_RESCUE_PRUNE_STATS=1 */
+            nl += (long)(rb.stats().linked - l0);
+            nqe += (long)(rb.stats().linked_qe - q0);
+            rb.reset();
+            for (int i = 0; i < pn; i++) {
+                std::vector<uint8_t> &r = refs[i], &q = qs[i];
+                const kswr_t a = ksw_align2((int)q.size(), q.data(), (int)r.size(), r.data(), 5, mat, sc[2], sc[3], sc[4],
+                                            sc[5], KSW_XSUBO | KSW_XSTART | KSW_XBYTE | minsc, 0);
+                kswr_t b = P.aln[i];
+                n++;
+                bool ok = a.score < minsc ? b.score < minsc
+                                          : a.score == b.score && a.te == b.te && a.qe == b.qe && a.tb == b.tb && a.qb == b.qb;
+                if (ok && a.score >= minsc) {
+                    at_minsc += a.score == minsc && b.score2 == RB_SCORE2_PENDING;
+                    if (b.score2 == RB_SCORE2_PENDING)
+                        b.score2 = rescue_score2_wave(q.data(), (int)q.size(), r.data(), (int)r.size(), sc[0], sc[1],
+                                                      sc[2], sc[3], sc[4], sc[5], minsc, b.score, b.te);
+                    ok = a.score2 == b.score2;
+                }
+                if (!ok && bad++ < 10)
+                    fprintf(stderr, "LINKED MISMATCH window=%d len1=%zu len2=%zu o=%d,%d e=%d,%d truth{s=%d te=%d qe=%d "
+                                    "s2=%d tb=%d qb=%d} got{s=%d te=%d qe=%d s2=%d tb=%d qb=%d}\n", i, r.size(), q.size(),
+                            sc[2], sc[4], sc[3], sc[5], a.score, a.te, a.qe, a.score2, a.tb, a.qb, b.score, b.te, b.qe,
+                            b.score2, b.tb, b.qb);
+            }
+        }
+        if (!nl || !nqe) {
+            fprintf(stderr, "FAIL: no window was shortened, or none took a second band, at -O %d,%d -E %d,%d\n", sc[2],
+                    sc[4], sc[3], sc[5]);
+            bad++;
+        }
+        linked += nl; linked_qe += nqe;
+    }
+    printf("  linked windows: windows=%ld linked=%ld linked_qe=%ld pending_at_minsc=%ld MISMATCHES=%ld\n", n, linked,
+           linked_qe, at_minsc, bad);
+    return bad;
+}
+#endif
+
 static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, int scalar_stride)
 {
     long mism = 0, n = 0, npass = 0, nfull = 0, nb1 = 0, nb2 = 0, nb2_long = 0, nband = 0, scal_mm = 0, te2_diff = 0, npend = 0;
     long npend_ins0 = 0;   // RB_LAZY: score2 left pending at insertion gap open 0
     long nsingle_dec = 0, nsingle_full = 0;   // RB_SINGLE: one-band parents (declined hulls, FULL windows)
+    long nwalked = 0, ndeferred = 0;   // RB_LAZY: parents settled with no band; one-band parents left pending
     long nbatch = 0, nvalid = 0, nbandable = 0, np1able = 0, ntrunc = 0, nk[rescue_prune_scratch_kmax + 1] = {0}, n12_band = 0, nmeth[4] = {0};
     long nview = 0, view_mm = 0, r2 = 0, ccap = 0, nrel_b2 = 0, nrel_view = 0, nmeth_klong_b2 = 0, nrel_klong_view = 0;
     std::unique_ptr<rescue_prune_scratch> sscratch(new rescue_prune_scratch());
@@ -808,8 +908,10 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
 #endif
         }
 #if RB_SINGLE
+        const uint64_t df0 = rescue_band_batch().stats().deferred;
         const uint64_t sd0 = rescue_band_batch().stats().single_dec, sf0 = rescue_band_batch().stats().single_full;
 #endif
+        const uint64_t wk0 = rescue_band_batch().stats().walked;
         nbatch++; nvalid += pp.valid; nbandable += band; np1able += p1_any;
         if (pp.valid) nk[pp.K]++;
         /* This batch's jobs: a mate too long for the 8-bit kernels at this a is cut to a random
@@ -962,7 +1064,9 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
 #if RB_SINGLE
         nsingle_dec += (long)(rescue_band_batch().stats().single_dec - sd0);
         nsingle_full += (long)(rescue_band_batch().stats().single_full - sf0);
+        ndeferred += (long)(rescue_band_batch().stats().deferred - df0);
 #endif
+        nwalked += (long)(rescue_band_batch().stats().walked - wk0);
         rescue_band_batch().reset();
         if (g_draw_trace) printf("VIEWS batch=%ld checked=%ld\n", nbatch - 1, nview - nview0);
         // --- compare ---
@@ -1134,6 +1238,10 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
     /* RB_LAZY outside --meth must have left some parent's score2 pending. */
     const bool vacuous_lazy = g_lazy && g_meth == METH_NONE && !g_16 && npend == 0;
     if (vacuous_lazy) fprintf(stderr, "FAIL: RB_LAZY left no score2 pending\n");
+    /* Nor may the no-DP case of the floor (one diagonal reaching it) go unreached. */
+    const bool vacuous_walked = g_lazy && g_meth == METH_NONE && !g_16 && nwalked == 0;
+    if (g_lazy) printf("  lazy: settled with no band=%ld one-band score2 left pending=%ld\n", nwalked, ndeferred);
+    if (vacuous_walked) fprintf(stderr, "FAIL: RB_LAZY settled no parent from its ungapped floor alone\n");
     /* A requested negative control that found no job to shift tested nothing. */
     const bool control_missed = negative_control && !injected;
     if (control_missed) fprintf(stderr, "FAIL: RB_NEGATIVE_CONTROL found no job to shift\n");
@@ -1145,10 +1253,15 @@ static int run_eq(std::vector<Job> &all_jobs, int k_default, int max_hits_env, i
         if (nsingle_dec == 0) fprintf(stderr, "FAIL: RB_SINGLE routed no declined hull through one band\n");
         if (nsingle_full == 0) fprintf(stderr, "FAIL: RB_SINGLE routed no FULL window through one band\n");
         vacuous_single = nsingle_dec == 0 || nsingle_full == 0;
+        if (g_lazy && g_meth == METH_NONE && !g_16) {
+            if (ndeferred == 0) fprintf(stderr, "FAIL: RB_LAZY with RB_SINGLE left no one-band score2 pending\n");
+            vacuous_single |= ndeferred == 0;
+            mism += run_linked(400, 50);
+        }
     }
 #endif
     return mism || scal_mm || view_mm || vacuous || vacuous16 || vacuous_rel || ceiling_vacuous || p1_guard
-                   || g_admitted_bad || modes_missing || vacuous_signed || vacuous_k || vacuous_meth_k || vacuous_lazy || vacuous_single
+                   || g_admitted_bad || modes_missing || vacuous_signed || vacuous_k || vacuous_meth_k || vacuous_lazy || vacuous_walked || vacuous_single
                    || control_missed
                ? 1 : 0;
 }
