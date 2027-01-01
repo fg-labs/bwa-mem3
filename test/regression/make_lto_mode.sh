@@ -81,9 +81,7 @@ err_file="$stub_dir/err"
 # which is not what this script checks.
 #
 # resolve <make args...>: run `make -s print-BWA_LTO_MODE`; sets rc, and leaves
-# stdout and stderr in $out_file / $err_file. The value is stdout's last line: on
-# a tree whose htslib is not configured yet, the first call also runs htslib's
-# configure, which prints to stdout ahead of it.
+# stdout and stderr in $out_file / $err_file. The value is stdout's last line.
 resolve() {
     rc=0
     "$MAKE" -s print-BWA_LTO_MODE ARM_TUNE= "$@" > "$out_file" 2> "$err_file" || rc=$?
@@ -407,6 +405,17 @@ probe_args=(CXX="$stub_dir/native-clang" CC="$stub_dir/native-clang"
     ARCH_FLAGS= LIBSAIS_OPENMP_CFLAGS=
     AR="$stub_dir/archive")
 expect_mode full "archive and both consumers work" "${probe_args[@]}"
+# The test links must search the directories htslib records for its dependencies, as
+# the real link does.
+probe_libs="$("$MAKE" -s print-BWA_LTO_PROBE_LIBS ARM_TUNE= "${probe_args[@]/#BWA_LTO_PROBE_LIBS=/PROBE_LIBS_UNSET=}" \
+    HTSLIB_static_LDFLAGS=-Lhtslib-deps 2> "$err_file" | tail -n 1)"
+if [[ " $probe_libs " != *" -Lhtslib-deps "* ]]; then
+    echo "FAIL: the LTO test links lack htslib's -L flags: '$probe_libs'" >&2
+    cat "$err_file" >&2
+    fail=1
+else
+    echo "ok: the LTO test links use htslib's -L flags"
+fi
 CHECK_PRODUCTION_FLAGS=1 expect_mode full "probe compiles with production flags" "${probe_args[@]}" \
     'EXTRA_CFLAGS=-DPROBE_c' 'EXTRA_CXXFLAGS=-DPROBE_cpp' ARCH_FLAGS=
 for member in c cpp; do
@@ -582,7 +591,7 @@ else
             # production object can be modified by these synthetic overrides.
             if ! (
                 cd "$collision"
-                "$collision_make" -f "$root/Makefile" -o ext/htslib/htslib_static.mk \
+                "$collision_make" -f "$root/Makefile" \
                     -o .build-flags -o src/main.o -o "$collision/empty.a" \
                     "$goal" "CXX=$collision_cxx" "CC=$collision_cc" \
                     UNAME_M=x86_64 UNAME_S=Linux arch=avx2 ARM_TUNE= \
