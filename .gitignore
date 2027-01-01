@@ -5,6 +5,7 @@
 .build-flags
 .build-objs
 .build-link
+/libbwa.a.flags
 .test-build-flags
 /ext/.htslib-source
 /ext/.htslib-source.tmp
