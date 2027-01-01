@@ -1,5 +1,102 @@
 # Changelog
 
+## [0.20.0](https://github.com/fg-labs/bwa-mem3/compare/v0.19.0...v0.20.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **index:** `mem` and `shm` refuse an existing index with a repeated contig name, or with a contig longer than 2,147,483,647 bases, which upstream stores with a negative length. Correct the FASTA and run `index` again.
+* **shm:** an index staged by v0.19.0 or earlier is not attached (`mem` loads it from disk) and `bwa-mem3 shm -d` no longer removes it. Run the old release's `bwa-mem3 shm -d` before upgrading (it also drops every index upstream bwa has staged), then stage the index again with this release.
+* **mem:** `mem` with paired files of different read counts exits 1 instead of warning and exiting 0, also under `--compat`. bwa and bwa-mem2 warn and exit 0.
+* **fast:** --fast output changes (mate rescue no longer uses the --rescue-kmer=6 band), except under --meth-context cpg, which keeps the band and its old output. Outside cpg, --fast --rescue-skip is now an error; use --fast --rescue-kmer --rescue-skip for the old behaviour. --fast --rescue-band=N likewise needs an explicit --rescue-kmer to band.
+
+### Features
+
+* add `pestat` and `mem --insert-size-file` to pin the insert-size distribution ([#970](https://github.com/fg-labs/bwa-mem3/issues/970)) ([3437bd0](https://github.com/fg-labs/bwa-mem3/commit/3437bd051482e9b39aaac4dd5b474d9985f841a0)), closes [#888](https://github.com/fg-labs/bwa-mem3/issues/888)
+* **build:** build with the committed PGO profile by default ([#1024](https://github.com/fg-labs/bwa-mem3/issues/1024)) ([9745192](https://github.com/fg-labs/bwa-mem3/commit/9745192c9eef1c06d727f594259c5c2ecdf6a024)), closes [#963](https://github.com/fg-labs/bwa-mem3/issues/963)
+* **index:** convert an existing bwa index with convert-index ([#1049](https://github.com/fg-labs/bwa-mem3/issues/1049)) ([22cc0a3](https://github.com/fg-labs/bwa-mem3/commit/22cc0a3c5dae50414fe8225618c89210135b0585)), closes [#1047](https://github.com/fg-labs/bwa-mem3/issues/1047)
+* **mem:** align a --fastq-list of FASTQs with a read group per row ([#1048](https://github.com/fg-labs/bwa-mem3/issues/1048)) ([80c99c2](https://github.com/fg-labs/bwa-mem3/commit/80c99c295b8a635dec76590b21de57a6f5f781dd))
+
+
+### Bug Fixes
+
+* **alt:** flag the last `.alt` name when the file has no final newline ([#1009](https://github.com/fg-labs/bwa-mem3/issues/1009)) ([23d4c12](https://github.com/fg-labs/bwa-mem3/commit/23d4c12a17c10af19d6ba19f4c0d8b77d26e54fb))
+* **bam:** stop wrapping `-C` integer tags of 2^31 and above to int32 ([#1018](https://github.com/fg-labs/bwa-mem3/issues/1018)) ([988a2a0](https://github.com/fg-labs/bwa-mem3/commit/988a2a081ed08fc01cfb1500e8ceec45d5b8226f))
+* **bandedSWA:** charge the full 128 for a `-B 128` mismatch on NEON ([#986](https://github.com/fg-labs/bwa-mem3/issues/986)) ([b8cd1dc](https://github.com/fg-labs/bwa-mem3/commit/b8cd1dcf23b85b5b9a4c8e5590998d47f297d799))
+* **build:** compile the test objects with libbwa.a's arch flags ([#1077](https://github.com/fg-labs/bwa-mem3/issues/1077)) ([2e68307](https://github.com/fg-labs/bwa-mem3/commit/2e683070b8e222360b9ecefb0ace8db04360cf85))
+* **build:** ignore an enclosing repository in `scripts/version.sh` ([#997](https://github.com/fg-labs/bwa-mem3/issues/997)) ([1e2fb9c](https://github.com/fg-labs/bwa-mem3/commit/1e2fb9c5c8e7b4de0c2595fb473d6e3ef20f4ebb))
+* **build:** leave installed htslib and mimalloc alone ([#1069](https://github.com/fg-labs/bwa-mem3/issues/1069)) ([79402d8](https://github.com/fg-labs/bwa-mem3/commit/79402d83e3630d1b4ab238aa9681ccfbe8fc6c71))
+* **build:** quote the macOS dev rpath so checkout paths with spaces link ([#907](https://github.com/fg-labs/bwa-mem3/issues/907)) ([afb4f6e](https://github.com/fg-labs/bwa-mem3/commit/afb4f6eaf4a91a92b2b39e047adbe2dffa5e82af)), closes [#899](https://github.com/fg-labs/bwa-mem3/issues/899)
+* **build:** rebuild `libhts.a` and `libz-ng.a` after a submodule bump ([#999](https://github.com/fg-labs/bwa-mem3/issues/999)) ([c22bce2](https://github.com/fg-labs/bwa-mem3/commit/c22bce2355e7d6def7fbf599250ae8febd0c1950))
+* **build:** rebuild the test objects when the parent's flags change ([#1072](https://github.com/fg-labs/bwa-mem3/issues/1072)) ([9975330](https://github.com/fg-labs/bwa-mem3/commit/9975330261cfdeb1019d987fdc073b16292d3699))
+* **bwamem:** gate extension tiers on the gap costs each kernel holds ([#989](https://github.com/fg-labs/bwa-mem3/issues/989)) ([65515fe](https://github.com/fg-labs/bwa-mem3/commit/65515fecb52b5d9a1ff2b94be5fecb7545d0f8e5))
+* **index:** drop whitespace inside FASTA sequence lines ([#1005](https://github.com/fg-labs/bwa-mem3/issues/1005)) ([417c4cd](https://github.com/fg-labs/bwa-mem3/commit/417c4cd57939222edb51ee9f3f7fc98706bbb347))
+* **index:** keep the old index when a forced rebuild fails ([#979](https://github.com/fg-labs/bwa-mem3/issues/979)) ([c657e43](https://github.com/fg-labs/bwa-mem3/commit/c657e43adfaa5c0621c9d90d072aff6714828360))
+* **index:** name a `> chr1` FASTA record by its first word ([#1036](https://github.com/fg-labs/bwa-mem3/issues/1036)) ([49b2234](https://github.com/fg-labs/bwa-mem3/commit/49b2234f6a97bff90450b31a241ca4ffda801e79))
+* **index:** name convert-index in every command that reads an index ([#1062](https://github.com/fg-labs/bwa-mem3/issues/1062)) ([0536e5c](https://github.com/fg-labs/bwa-mem3/commit/0536e5cfdbd3eae452745ac036cdb58cfa4e87b6))
+* **index:** refuse a contig longer than `INT32_MAX` bases ([#1001](https://github.com/fg-labs/bwa-mem3/issues/1001)) ([ab2b75a](https://github.com/fg-labs/bwa-mem3/commit/ab2b75af6ddc2cbd52300898fc969a8bc827ac5a))
+* **index:** refuse repeated or empty contigs and an inconsistent `.ann` ([#1000](https://github.com/fg-labs/bwa-mem3/issues/1000)) ([44f4347](https://github.com/fg-labs/bwa-mem3/commit/44f4347620158f893a61e2d39bd8ec693d5b83a3))
+* **index:** write a stray `>`, `@` or `+` as `N` in the `--meth` seed ([#1035](https://github.com/fg-labs/bwa-mem3/issues/1035)) ([102239d](https://github.com/fg-labs/bwa-mem3/commit/102239dd138e0067e490b3040b80662cbaade09f))
+* **mem:** drop non-header lines of the `.hdr`/`.dict` sidecar ([#1011](https://github.com/fg-labs/bwa-mem3/issues/1011)) ([7fa55a3](https://github.com/fg-labs/bwa-mem3/commit/7fa55a3530ec508973108761ebf6036c1fa8c341))
+* **mem:** exit 1, not 134, on errors raised while the workers align ([#991](https://github.com/fg-labs/bwa-mem3/issues/991)) ([4dd0932](https://github.com/fg-labs/bwa-mem3/commit/4dd09321f463f1f8e23da973027a241e0871d62b))
+* **mem:** fail when paired files have different read counts ([#983](https://github.com/fg-labs/bwa-mem3/issues/983)) ([62b1c1b](https://github.com/fg-labs/bwa-mem3/commit/62b1c1ba83001d9ceac7d04ece6ff13554cf6f7c))
+* **mem:** fail when the `-H` file cannot be opened ([#1015](https://github.com/fg-labs/bwa-mem3/issues/1015)) ([2b01e76](https://github.com/fg-labs/bwa-mem3/commit/2b01e766ff7c41f58f3a16a5f78b7965217298ef))
+* **mem:** ignore the `@HD` of a `.dict` header sidecar ([#1043](https://github.com/fg-labs/bwa-mem3/issues/1043)) ([f77eff9](https://github.com/fg-labs/bwa-mem3/commit/f77eff923f614f84dba2fe62f072a65802868698))
+* **mem:** make -p tie-breaks on mixed input independent of the batch size ([#1058](https://github.com/fg-labs/bwa-mem3/issues/1058)) ([6198592](https://github.com/fg-labs/bwa-mem3/commit/6198592427777a95204ea2e13cb80e2a9209eb89)), closes [#972](https://github.com/fg-labs/bwa-mem3/issues/972)
+* **mem:** refuse a non-default `-z` under `--compat=bwa-mem2` ([#1007](https://github.com/fg-labs/bwa-mem3/issues/1007)) ([ec350cc](https://github.com/fg-labs/bwa-mem3/commit/ec350cc3e9b1ab859f891b760cf8276b8d963149))
+* **mem:** refuse an -o path that is the reference FASTA or a read file ([#930](https://github.com/fg-labs/bwa-mem3/issues/930)) ([bb8e92b](https://github.com/fg-labs/bwa-mem3/commit/bb8e92bc6c7f6cd8be6fc254d6fe42646f229531)), closes [#875](https://github.com/fg-labs/bwa-mem3/issues/875)
+* **mem:** refuse an empty `ID:` in the `-R` read group line ([#1003](https://github.com/fg-labs/bwa-mem3/issues/1003)) ([5c812e3](https://github.com/fg-labs/bwa-mem3/commit/5c812e35d21a608a105f47eb05c85cfa6324c243))
+* **mem:** strictly parse and bound the remaining numeric mem options ([#984](https://github.com/fg-labs/bwa-mem3/issues/984)) ([75314bc](https://github.com/fg-labs/bwa-mem3/commit/75314bcd05cef49db407fabad6965d36b7be9a80))
+* **mem:** treat `-o -` as stdout for SAM text output ([#1010](https://github.com/fg-labs/bwa-mem3/issues/1010)) ([2ce4f4e](https://github.com/fg-labs/bwa-mem3/commit/2ce4f4e4f24bb0c404fdd32c8a5a504e89803c9f))
+* **mem:** write `*` as the SEQ of an empty read in SAM text ([#1008](https://github.com/fg-labs/bwa-mem3/issues/1008)) ([8c02149](https://github.com/fg-labs/bwa-mem3/commit/8c021492d0f5954bd7ebfa75b1cf2620c26d2125))
+* **meth:** apply the `--chimera-qc` cap to the mate's `MQ:i` and `SA:Z` ([#993](https://github.com/fg-labs/bwa-mem3/issues/993)) ([595981d](https://github.com/fg-labs/bwa-mem3/commit/595981de35c4fa3b818bf9a24ef2d35600ffcff7))
+* **meth:** realign without the seed prune a template left with a live ALT hit ([#1023](https://github.com/fg-labs/bwa-mem3/issues/1023)) ([489c083](https://github.com/fg-labs/bwa-mem3/commit/489c083011b4f7fee8e24ac91412cde496c7cdb6))
+* **meth:** write `XL` and `OA` after `pa`, as SAM text and `--bam` do ([#1055](https://github.com/fg-labs/bwa-mem3/issues/1055)) ([0ece1d3](https://github.com/fg-labs/bwa-mem3/commit/0ece1d3b24e8f0cf4705fdfbd13411408c241073))
+* **meth:** write IUPAC read letters as N in forward-strand SEQ ([#994](https://github.com/fg-labs/bwa-mem3/issues/994)) ([13872ae](https://github.com/fg-labs/bwa-mem3/commit/13872ae077c69ec54e35be5cef4dc525f7e58da1))
+* **output:** leave out a `-C` comment tag the aligner also writes ([#1004](https://github.com/fg-labs/bwa-mem3/issues/1004)) ([878eccd](https://github.com/fg-labs/bwa-mem3/commit/878eccd3fd4b52a48a82a64c6b174a031ea5f86d))
+* **reader:** cut a -p batch between templates so no pair is split ([#971](https://github.com/fg-labs/bwa-mem3/issues/971)) ([675a4f9](https://github.com/fg-labs/bwa-mem3/commit/675a4f9740949bcf26040492a40c7c623071a0c3))
+* **reader:** keep a read whole past a NUL byte under `--legacy-reader` ([#1019](https://github.com/fg-labs/bwa-mem3/issues/1019)) ([4894910](https://github.com/fg-labs/bwa-mem3/commit/489491022d4e9f746938403c8c9478f4a9b9d459))
+* **reader:** refuse SAM, BAM and CRAM read input ([#1059](https://github.com/fg-labs/bwa-mem3/issues/1059)) ([ba7eff1](https://github.com/fg-labs/bwa-mem3/commit/ba7eff1f1f40203f7df989cca05a43fc13503fc2))
+* **reader:** reject a FASTQ record cut before its + line ([#975](https://github.com/fg-labs/bwa-mem3/issues/975)) ([403e6d9](https://github.com/fg-labs/bwa-mem3/commit/403e6d97c35e06e907b6c2c5bd6f70e5f85ac59f))
+* **reader:** stop at a lone record header at end of input, as kseq does ([#973](https://github.com/fg-labs/bwa-mem3/issues/973)) ([2a3c5ac](https://github.com/fg-labs/bwa-mem3/commit/2a3c5ac9a126b10563d87c0f0e913dc3930fbd0d))
+* **shm:** do not attach a staged index to another index of its basename ([#967](https://github.com/fg-labs/bwa-mem3/issues/967)) ([f194949](https://github.com/fg-labs/bwa-mem3/commit/f194949d7d6b5266dd8d63b0a4c55d4345d48e35))
+* **shm:** refuse `shm -u` for another SA rate on a staged index ([#1017](https://github.com/fg-labs/bwa-mem3/issues/1017)) ([7d95c6c](https://github.com/fg-labs/bwa-mem3/commit/7d95c6ca16b114fd7638d1ec4b5192896c582fbd))
+* **shm:** stop sharing upstream bwa's shared-memory names ([#1006](https://github.com/fg-labs/bwa-mem3/issues/1006)) ([8786505](https://github.com/fg-labs/bwa-mem3/commit/87865051d11de1da642d3face9ff0b24e8479ad1))
+* **shm:** warn of a 1 GB stage without its table only once it is made ([#990](https://github.com/fg-labs/bwa-mem3/issues/990)) ([b492aa3](https://github.com/fg-labs/bwa-mem3/commit/b492aa378148845115fcbd5658dcf9656750d3a9))
+
+
+### Performance
+
+* **chain:** rank weight-sorted chains by index in the `--fast` cap ([#1051](https://github.com/fg-labs/bwa-mem3/issues/1051)) ([82f01ab](https://github.com/fg-labs/bwa-mem3/commit/82f01ab96f26a2603a67b9809ca47a3a21cb8e19))
+* **cigar:** certify the ungapped diagonal past the band bound, with an int16-lane excursion scan ([#1037](https://github.com/fg-labs/bwa-mem3/issues/1037)) ([c1be1e5](https://github.com/fg-labs/bwa-mem3/commit/c1be1e5841b1d01500a9dff62f75f929c655a6f8))
+* **fast:** drop --rescue-kmer=6 from --fast so rescue keeps exact pruning ([#1032](https://github.com/fg-labs/bwa-mem3/issues/1032)) ([1adf03b](https://github.com/fg-labs/bwa-mem3/commit/1adf03b41c24668ef2e7e49e487bde726d93b4ba))
+* **fmi:** one popcount per count in the --low-memory 128-row layout ([#966](https://github.com/fg-labs/bwa-mem3/issues/966)) ([b275373](https://github.com/fg-labs/bwa-mem3/commit/b275373b398844d51b5802ee19914849fcf96266)), closes [#879](https://github.com/fg-labs/bwa-mem3/issues/879)
+* **index:** sort the suffixes of a large reference in batches ([#1034](https://github.com/fg-labs/bwa-mem3/issues/1034)) ([ab47d58](https://github.com/fg-labs/bwa-mem3/commit/ab47d589a53df08136fc277a830b305c1754f8d8))
+* **rescue:** cut mate-rescue work without changing output ([#1075](https://github.com/fg-labs/bwa-mem3/issues/1075)) ([0178248](https://github.com/fg-labs/bwa-mem3/commit/0178248f9fa1a23a18ca76f7e9b29622f530d2a4))
+
+
+### Refactoring
+
+* **alt:** parse .alt CIGARs without htslib in the alignment core ([#978](https://github.com/fg-labs/bwa-mem3/issues/978)) ([17a2e54](https://github.com/fg-labs/bwa-mem3/commit/17a2e54030cc43eef068fa3e606eb1cfe6f1abba)), closes [#812](https://github.com/fg-labs/bwa-mem3/issues/812)
+* **bam:** share one tag block between `--bam` and `--meth` ([#998](https://github.com/fg-labs/bwa-mem3/issues/998)) ([f0da0a3](https://github.com/fg-labs/bwa-mem3/commit/f0da0a3e91b016a3ecede4487410f66d7bb0d4e8))
+* delete code behind macros no build defines, and `MATE_SORT` ([#1002](https://github.com/fg-labs/bwa-mem3/issues/1002)) ([0472ad5](https://github.com/fg-labs/bwa-mem3/commit/0472ad5f3e0f4e48a0403f80629a725697a19745))
+* delete dead functions, wrappers and the `.0123` shm stream ([#1016](https://github.com/fg-labs/bwa-mem3/issues/1016)) ([088b0c5](https://github.com/fg-labs/bwa-mem3/commit/088b0c57a0bf2c4f499c6ce55b2bdb1c696cb710))
+* fold the always-on V17 macro and drop unused tprof indices ([#1031](https://github.com/fg-labs/bwa-mem3/issues/1031)) ([73367c0](https://github.com/fg-labs/bwa-mem3/commit/73367c09d0e5ae262f7ada175b71b969d413182b))
+* **mem:** add the --fastq-list manifest parser ([#1044](https://github.com/fg-labs/bwa-mem3/issues/1044)) ([090d1b1](https://github.com/fg-labs/bwa-mem3/commit/090d1b19d95711468b700ab9dd1c3b1012e68d2d))
+* **mem:** carry the read-group ID on the options, not a global ([#1039](https://github.com/fg-labs/bwa-mem3/issues/1039)) ([e2108aa](https://github.com/fg-labs/bwa-mem3/commit/e2108aa930855a9a25fd367b07b292bf482a1ca5))
+* **mem:** drop the 79 dead `out_opened` guards in `main_mem` ([#1061](https://github.com/fg-labs/bwa-mem3/issues/1061)) ([ca20ddf](https://github.com/fg-labs/bwa-mem3/commit/ca20ddf27ded074485d6778df5a07bc868386586))
+* **mem:** read input through per-row streams ([#1041](https://github.com/fg-labs/bwa-mem3/issues/1041)) ([ffc57e4](https://github.com/fg-labs/bwa-mem3/commit/ffc57e4542cbb731c0a8a71329813c6658a692f3))
+
+
+### Documentation
+
+* add a top-level page on running in low memory ([#1068](https://github.com/fg-labs/bwa-mem3/issues/1068)) ([1c64765](https://github.com/fg-labs/bwa-mem3/commit/1c64765d7c1b5bb8aad8a024ab868a9123b2d30d)), closes [#1026](https://github.com/fg-labs/bwa-mem3/issues/1026)
+* **mem:** -I describes per-batch insert-size inference ([#951](https://github.com/fg-labs/bwa-mem3/issues/951)) ([96f9bd6](https://github.com/fg-labs/bwa-mem3/commit/96f9bd664b32ec845f13818e4602bb9a263b0066))
+* **mem:** document that `--compat` mate rescue differs from upstream at `-O x,0` ([#987](https://github.com/fg-labs/bwa-mem3/issues/987)) ([fff3fd5](https://github.com/fg-labs/bwa-mem3/commit/fff3fd5c45adad319def7503a096442ca950a1c5))
+* **meth:** say that `--set-as-failed` clears the proper-pair flag ([#996](https://github.com/fg-labs/bwa-mem3/issues/996)) ([dd892b5](https://github.com/fg-labs/bwa-mem3/commit/dd892b58dc6476df8cb1c209cb1fd16c131c842d))
+* **output:** show the CRAM recipe, mem --bam piped to samtools view -C ([#1021](https://github.com/fg-labs/bwa-mem3/issues/1021)) ([8432446](https://github.com/fg-labs/bwa-mem3/commit/84324464e92b8f67c07ed7cd6d064fd637244a86))
+* **readme:** update performance tables for v0.19.0 ([#937](https://github.com/fg-labs/bwa-mem3/issues/937)) ([f1e0773](https://github.com/fg-labs/bwa-mem3/commit/f1e0773e7a0dbad5a5f0ce0c2f3e8e0d84efb049))
+
 ## [0.19.0](https://github.com/fg-labs/bwa-mem3/compare/v0.18.0...v0.19.0) (2026-12-14)
 
 
