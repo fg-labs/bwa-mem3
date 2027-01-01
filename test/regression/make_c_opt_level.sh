@@ -36,7 +36,8 @@
 #      opt-out (EXTRA_CXXFLAGS=-DNDEBUG / EXTRA_CFLAGS=-DNDEBUG) still reaches
 #      the line, and pgo-generate / pgo-use (EXTRA_CXXFLAGS, their profile
 #      flags following in PGO_SUBMAKE_CXXFLAGS) and lto-build (EXTRA_CFLAGS)
-#      forward it to their sub-makes.
+#      forward it to their sub-makes. A dry run of lto-build passes its sub-make
+#      -n, with a long option given too (GNU Make 3.81 lists that one first).
 #   7. x86 builds (UNAME_M=x86_64) put -falign-functions=64 on the reader's C
 #      line, a C++ TU's and a per-tier kernel TU's, and CODE_ALIGN_FLAGS= (the
 #      documented off switch) removes it; arm64 builds put it on none.
@@ -86,7 +87,7 @@ compile_line() { # <env assignments...> -- <make args...>
     local hold=() v w words
     if [[ $KIND == link || $KIND == reader_diff ]]; then
         for v in BWA_LIB HTS_LIB LIBSAIS_OBJS MIMALLOC_LIB ZLIBNG_LIB; do
-            words=$("$MAKE" -s "${make_args[@]}" "print-$v" 2> /dev/null) || true
+            words=$("$MAKE" -s "${make_args[@]}" "print-$v" 2> /dev/null | tail -n 1) || true
             # These three always name something to hold; empty means the
             # print-% helper or the variable changed, and the dry run would then
             # rebuild (and run the sub-builds of) the libraries.
@@ -299,6 +300,15 @@ if ! grep -qE -- '(^| )EXTRA_CFLAGS=-DNDEBUG( |$)' <<< "$SUB"; then
     echo "  $SUB"
     exit 1
 fi
+# make runs that line even under -n, which submake_args uses.
+for option in -s --no-print-directory; do
+    submake_args lto-build "$option"
+    if [[ $SUBFLAGS != SUBFLAGS=n ]]; then
+        echo "FAIL: lto-build: a dry run with $option does not pass -n to its sub-make, which would build"
+        echo "  $SUBFLAGS"
+        exit 1
+    fi
+done
 # lto-build clears MAKEFLAGS / MAKEOVERRIDES, so a command-line CPPFLAGS reaches
 # its sub-make only through the environment: the filtered value must be
 # exported (kept: -D_FORTIFY_SOURCE=2; stripped: -O2, -DNDEBUG).
@@ -322,7 +332,7 @@ fi
 # A distro compiler can default to x86-64-v3. Enabling SSE4.1 does not
 # disable that baseline's AVX2: verify the actual predefined ISA macros for
 # every tier under an intentionally stronger inherited baseline.
-read -r -a tier_cxx <<< "$("$MAKE" -s "${make_args[@]}" print-CXX)"
+read -r -a tier_cxx <<< "$("$MAKE" -s "${make_args[@]}" print-CXX | tail -n 1)"
 tier_target=()
 tier_names=(sse41 sse42 avx avx2 avx512bw)
 if [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]]; then
@@ -336,7 +346,7 @@ if [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]]; then
     fi
 fi
 for tier in "${tier_names[@]}"; do
-    read -r -a tier_flags <<< "$("$MAKE" -s "${make_args[@]}" "print-KERNEL_FLAGS_$tier")"
+    read -r -a tier_flags <<< "$("$MAKE" -s "${make_args[@]}" "print-KERNEL_FLAGS_$tier" | tail -n 1)"
     tier_macros=$("${tier_cxx[@]}" "${tier_target[@]}" -march=x86-64-v4 \
         "${tier_flags[@]}" -dM -E -x c++ /dev/null)
     # The avx512bw kernels also get AVX-512VL and DQ, and the dispatcher
