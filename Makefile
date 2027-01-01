@@ -1899,7 +1899,10 @@ fi
 # dry run that would let the htslib sub-make clobber htscodecs_bundled.mk with
 # neither guard firing. DRY_RUN detects -n at parse time so the recursion is
 # dropped from the recipe: a dry run then performs no sub-make and no clobber.
-DRY_RUN := $(findstring n,$(firstword -$(MAKEFLAGS)))
+# MFLAGS, unlike MAKEFLAGS, has no command-line variables, whose values can hold
+# a -n... word. GNU Make 3.81 puts long options in front of the short ones, so look
+# at every word.
+DRY_RUN := $(findstring n,$(filter-out --% -I% -O%,$(filter -%,$(MFLAGS))))
 
 # Shell fragment shared by the three source stamps: sets src to the checked-out
 # commit of submodule $(1) or, when it has no git metadata or git fails there (a
@@ -2330,6 +2333,8 @@ profile-clean:
 # BuildKit with "write jobserver: Bad file descriptor" (#121), and -flto=auto does
 # not avoid it. The link stays parallel through -flto=<cores>. See "Link-Time
 # Optimization" in docs/src/developer-guide/building.md.
+# make runs a line with $(MAKE) even under -n, so a dry run hands the inner make -n
+# again (DRY_RUN above); without it `make -n lto-build` would build.
 # $(HTS_LIB) is a prerequisite so that this make's jobserver builds it.
 lto-build: $(HTS_LIB)
 	rm -f src/*.o $(BWA_LIB)
@@ -2337,7 +2342,7 @@ lto-build: $(HTS_LIB)
 	  LTO_JOBS=$$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1); \
 	  case "$$CXX_VERSION" in *clang*) LTO_FLAG=-flto=thin ;; *) LTO_FLAG=-flto=$$LTO_JOBS ;; esac; \
 	  echo "LTO_FLAG=$$LTO_FLAG (cxx: $$CXX_VERSION, arch: $(LTO_ARCH), lto-jobs: $$LTO_JOBS)"; \
-	  MAKEFLAGS= MAKEOVERRIDES= \
+	  MAKEFLAGS=$(if $(DRY_RUN),n) MAKEOVERRIDES= \
 	    $(MAKE) -j1 arch=$(LTO_ARCH) EXE=bwa-mem3.lto BWA_LTO_MODE=off BWA_PGO_MODE=off EXTRA_CXXFLAGS="$(EXTRA_CXXFLAGS) $$LTO_FLAG -fno-semantic-interposition" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" CXX="$(CXX)" all
 	@echo "LTO binary: bwa-mem3.lto (arch=$(LTO_ARCH))"
 	# Drop variant-flagged objects from the shared cache so a subsequent

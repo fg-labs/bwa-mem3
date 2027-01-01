@@ -568,12 +568,13 @@ reviews:
           harness, dataset, repository, or internal service that is NOT a
           publicly citable project. Treat as allowed only names a reader could
           look up: this repository and its own scripts, upstream bwa, bwa-mem2,
-          bwa-meth, Bismark, samtools, htslib, libsais, mimalloc, sse2neon,
-          zlib-ng, dwgsim, holodeck (the public read simulator this repository
-          already pins from Bioconda in test/holodeck/pixi.toml and
-          test/meth/holodeck/pixi.toml), conda,
+          bwa-meth, Bismark, samtools, htslib, htscodecs, libdeflate, libsais,
+          mimalloc, sse2neon, zlib-ng, dwgsim, holodeck (the public read
+          simulator this repository already pins from Bioconda in
+          test/holodeck/pixi.toml and test/meth/holodeck/pixi.toml), conda,
           conda-forge and Bioconda (the public packaging ecosystem the README
           and release workflow already name as bwa-mem3's distribution channel),
+          Homebrew (the public package manager the Makefile looks libraries up in),
           the public compilers and their toolchains (clang / LLVM, GCC, lld)
           that benchmark and build notes cite with a version,
           release-please (the public release-automation project this repository

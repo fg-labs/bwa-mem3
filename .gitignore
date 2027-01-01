@@ -21,12 +21,15 @@ src/version.h
 # negation above.
 /bwa-mem3
 /bwa-mem3.arm64
+/bwa-mem3.lto
+/bwa-mem3.profile
 
 # Standalone test and benchmark binaries (see the `clean` targets in Makefile
 # and test/Makefile). /*_test covers the doctest and regression binaries; the
 # rest do not fit that suffix.
 /*_test
 /fast_reader_selftest
+/fmi_seed_api_smoke
 /fr_fastq_bench
 /rescue_band_harness
 /rescue_band_kernel_eq
@@ -35,6 +38,10 @@ src/version.h
 # doctest suites built by test/Makefile
 /test/bwa_mem3_tests_unit
 /test/bwa_mem3_tests_integration
+
+# standalone test binaries built by test/Makefile
+/test/*_test
+/test/xeonbsw
 
 # fixture tools built by test/Makefile
 /test/mem_synth_ref
