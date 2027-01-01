@@ -769,9 +769,10 @@ static long run_linked(int mates, uint64_t seed)
         rb.set_scoring(bsc);
         rb.set_lazy(true);
         rb.set_single(true);
-        const uint64_t l0 = rb.stats().linked, q0 = rb.stats().linked_qe;
+        long nl = 0, nqe = 0;
         auto k = make_k(1024, 256 + 16, pp);
         for (int m0 = 0; m0 < mates; m0 += 64) {
+            const uint64_t l0 = rb.stats().linked, q0 = rb.stats().linked_qe;
             Batch P;
             std::vector<std::vector<uint8_t>> refs, qs;
             for (int m = m0; m < std::min(mates, m0 + 64); m++) {
@@ -802,6 +803,9 @@ static long run_linked(int mates, uint64_t seed)
             const int nbd = rb.partition(P.sp.data(), pn);
             xassert(nbd == pn, "run_linked: plan_full declined a window");
             run_batch(k.get(), P, nbd, true);
+            /* before reset(), which clears the counters under BWA3_RESCUE_PRUNE_STATS=1 */
+            nl += (long)(rb.stats().linked - l0);
+            nqe += (long)(rb.stats().linked_qe - q0);
             rb.reset();
             for (int i = 0; i < pn; i++) {
                 std::vector<uint8_t> &r = refs[i], &q = qs[i];
@@ -825,13 +829,12 @@ static long run_linked(int mates, uint64_t seed)
                             b.score2, b.tb, b.qb);
             }
         }
-        const long l = (long)(rb.stats().linked - l0), q = (long)(rb.stats().linked_qe - q0);
-        if (!l || !q) {
+        if (!nl || !nqe) {
             fprintf(stderr, "FAIL: no window was shortened, or none took a second band, at -O %d,%d -E %d,%d\n", sc[2],
                     sc[4], sc[3], sc[5]);
             bad++;
         }
-        linked += l; linked_qe += q;
+        linked += nl; linked_qe += nqe;
     }
     printf("  linked windows: windows=%ld linked=%ld linked_qe=%ld pending_at_minsc=%ld MISMATCHES=%ld\n", n, linked,
            linked_qe, at_minsc, bad);
