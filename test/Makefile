@@ -26,17 +26,15 @@ EXE = $(INTEGRATION_EXE) $(LOCAL_EXE) xeonbsw packed_text_test system_test
 # `run_unit_tests.sh` keep working during the framework-scaffolding PR.
 DOCTEST_BINS = bwa_mem3_tests_unit bwa_mem3_tests_integration
 
-UNAME_M := $(shell uname -m)
-UNAME_S := $(shell uname -s)
-IS_ARM  := $(filter $(UNAME_M),arm64 aarch64)
+# Platform detection and the other settings shared with the top-level Makefile.
+# Found from this file's own path, which is the last MAKEFILE_LIST entry only until
+# the first include, so this one must come first.
+include $(dir $(lastword $(MAKEFILE_LIST)))../common.mk
 
 ifneq ($(IS_ARM),)
     CXX ?= clang++
     ifeq ($(UNAME_S),Darwin)
-        # ?= keeps an override, := pins the value so brew runs once; see the
-        # LIBDEFLATE_PREFIX note in the top-level Makefile.
-        LIBOMP_PREFIX ?= $(shell brew --prefix libomp 2>/dev/null)
-        LIBOMP_PREFIX := $(LIBOMP_PREFIX)
+        $(eval $(call SET_BREW_PREFIX,LIBOMP_PREFIX,libomp))
         ifeq ($(strip $(LIBOMP_PREFIX)),)
             $(error libomp not found: install with `brew install libomp`, or set LIBOMP_PREFIX to its install prefix)
         endif
@@ -89,68 +87,40 @@ LDFLAGS += $(HTSLIB_static_LDFLAGS)
 # after -lbwa in $(LIBS), as a static link needs. A ZLIBNG_USE_VENDORED given
 # to the parent's command line reaches this sub-make; a standalone `make -C
 # test` must be given the value libbwa.a was built with.
-ZLIBNG_USE_VENDORED ?= 1
 ifeq ($(ZLIBNG_USE_VENDORED),1)
     LIBS += ../ext/zlib-ng/build/libz-ng.a
 else ifeq ($(UNAME_S),Darwin)
-    ZLIBNG_PREFIX ?= $(shell brew --prefix zlib-ng 2>/dev/null)
-    ZLIBNG_PREFIX := $(ZLIBNG_PREFIX)
+    $(eval $(call SET_BREW_PREFIX,ZLIBNG_PREFIX,zlib-ng))
     LIBS += -L$(ZLIBNG_PREFIX)/lib -lz-ng
 else
     LIBS += -lz-ng
 endif
 ifeq ($(UNAME_S),Darwin)
-    LIBDEFLATE_PREFIX ?= $(shell brew --prefix libdeflate 2>/dev/null)
-    LIBDEFLATE_PREFIX := $(LIBDEFLATE_PREFIX)
+    $(eval $(call SET_BREW_PREFIX,LIBDEFLATE_PREFIX,libdeflate))
     LIBS += -L$(LIBDEFLATE_PREFIX)/lib -ldeflate
 else
     LIBS += -ldeflate
 endif
 
 ifneq ($(IS_ARM),)
-    # Keep the ARM cache-line alignment in lock-step with the top-level Makefile:
-    # CACHE_LINE_BYTES feeds _mm_malloc, so a build overriding
-    # ARM_CACHE_LINE=64 (Neoverse/Graviton) must exercise the same allocation
-    # configuration here as in the shipped libbwa.a objects. Command-line and
-    # environment overrides win over this default; the top-level test-binaries
-    # recipe also forwards it explicitly.
-    ARM_CACHE_LINE ?= 128
-    # Keep the ARM_CACHE_LINE validation in lock-step with the top-level Makefile:
-    # CACHE_LINE_BYTES must be exactly one supported value, or _mm_malloc's
-    # posix_memalign fails. Guard the token count first ($(filter) matches per
-    # word, so "64 128" would slip past a bare membership test; this also rejects
-    # empty), then the value itself with the supported values as the $(filter)
-    # pattern (a user value used as the pattern could carry a `%` wildcard that
-    # matches everything).
-    ifneq ($(words $(ARM_CACHE_LINE)),1)
-        $(error ARM_CACHE_LINE must be a single value, 64 or 128 (got '$(ARM_CACHE_LINE)'))
-    endif
-    ifeq ($(filter 64 128,$(ARM_CACHE_LINE)),)
-        $(error ARM_CACHE_LINE must be 64 or 128 (got '$(ARM_CACHE_LINE)'))
-    endif
-    CPPFLAGS = -DENABLE_PREFETCH -D__SSE__=1 -D__SSE2__=1 -D__SSE3__=1 -D__SSSE3__=1 -D__SSE4_1__=1 -D__SSE4_2__=1 -DAPPLE_SILICON=1 -DCACHE_LINE_BYTES=$(ARM_CACHE_LINE)
+    # CACHE_LINE_BYTES feeds _mm_malloc, so these objects must use the same
+    # ARM_CACHE_LINE as libbwa.a; the test-binaries recipe forwards it.
+    CPPFLAGS = -DENABLE_PREFETCH $(SSE2NEON_FLAGS) -DAPPLE_SILICON=1 -DCACHE_LINE_BYTES=$(ARM_CACHE_LINE)
     # Match the top-level Makefile's ARM_CPU / ARM_TUNE tuning so the test
     # binaries are built with the same -mcpu / -mtune as the shipped objects
-    # (forwarded by the test-binaries recipe). The ARM_TUNE default mirrors the
-    # top-level one for a standalone `make -C test`: neoverse-v2 on Linux, the
-    # compiler default on macOS. As there, the default is dropped, with a note,
-    # if $(CXX) rejects it (the only compiler this Makefile invokes); an explicit
-    # or forwarded ARM_TUNE is passed through unchecked.
-    ifneq ($(UNAME_S),Darwin)
-        ARM_TUNE ?= neoverse-v2
-        ifeq ($(origin ARM_TUNE),file)
-            ARM_TUNE_OK := $(shell $(CXX) -mtune=$(ARM_TUNE) -x c++ -fsyntax-only /dev/null >/dev/null 2>&1 && echo ok)
-            ifeq ($(ARM_TUNE_OK),)
-                $(info NOTE: $(CXX) does not accept -mtune=$(ARM_TUNE); building the tests with the compiler's default tuning.)
-                ARM_TUNE :=
-            endif
+    # (forwarded by the test-binaries recipe). In a standalone `make -C test` the
+    # common.mk default (origin `file`) is dropped, with a note, if $(CXX) rejects
+    # it: unlike in the top-level Makefile, the C compiler is not checked, because
+    # $(CC) builds no object that takes these flags here. An explicit or forwarded
+    # ARM_TUNE is passed through unchecked.
+    ifeq ($(origin ARM_TUNE),file)
+        ARM_TUNE_OK := $(shell $(CXX) -mtune=$(ARM_TUNE) -x c++ -fsyntax-only /dev/null >/dev/null 2>&1 && echo ok)
+        ifeq ($(ARM_TUNE_OK),)
+            $(info NOTE: $(CXX) does not accept -mtune=$(ARM_TUNE); building the tests with the compiler's default tuning.)
+            ARM_TUNE :=
         endif
     endif
-    ifneq ($(ARM_CPU),)
-        CPPFLAGS += -mcpu=$(ARM_CPU)
-    else ifneq ($(ARM_TUNE),)
-        CPPFLAGS += -mtune=$(ARM_TUNE)
-    endif
+    CPPFLAGS += $(ARM_TUNE_FLAGS)
     INCLUDES = -I../src -I../ext/sse2neon -I../ext -I../ext/htslib
 else
     CPPFLAGS = -DENABLE_PREFETCH
@@ -189,7 +159,6 @@ CXXFLAGS += $(EXTRA_CXXFLAGS)
 # $(COVERAGE_OPT): -O0 by default, so gcov line numbers correspond 1:1 with
 # source; the CI `coverage` job sets -O1. Matches the parent Makefile's coverage
 # plumbing (see COVERAGE_OPT there for the -O1 trade-off).
-COVERAGE_OPT ?= -O0
 ifneq ($(COVERAGE),)
     CXXFLAGS += $(COVERAGE_OPT) --coverage
     LDFLAGS  += --coverage
@@ -226,6 +195,7 @@ FRAMEWORK_INCLUDES := $(INCLUDES) -I$(FRAMEWORK_DIR)
 .SUFFIXES: .cpp .o
 
 # Default: build everything.
+.DEFAULT_GOAL := all
 all: framework unit integration tools $(EXE)
 
 # -- Framework static lib ----------------------------------------------------
@@ -408,13 +378,6 @@ system_lib.o: ../src/system.cpp ../src/system.h
 
 $(INTEGRATION_DIR)/%.o: $(INTEGRATION_DIR)/%.cpp
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $< -o $@
-
-# `make -C test print-EXE` etc.: lets test/regression/make_test_relink.sh
-# enumerate the standalone binaries from this file rather than from a copy
-# of the list (same idiom as the parent Makefile's print-%).
-print-%:
-	@echo '$($*)'
-
 
 # Coverage/sanitizer stamp for this directory's objects, rewritten only when its text
 # changes (the parent's .build-flags trick): switching COVERAGE, COVERAGE_OPT or ASAN

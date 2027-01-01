@@ -204,11 +204,11 @@ endif
 # Override with USE_MIMALLOC=0 to build a stock bwa-mem3 without mimalloc.
 USE_MIMALLOC ?= 1
 
-# Detect architecture
-UNAME_M := $(shell uname -m)
-UNAME_S := $(shell uname -s)
-# Treat macOS ("arm64") and Linux ("aarch64") as the same ARM build target.
-IS_ARM := $(filter $(UNAME_M),arm64 aarch64)
+# Platform detection and the other settings test/Makefile shares. Found from this
+# file's own path, so `make -f` finds it from another directory (if the path has no
+# space); that path is the last MAKEFILE_LIST entry only until the first include, so
+# this one must come first.
+include $(dir $(lastword $(MAKEFILE_LIST)))common.mk
 
 # Where mimalloc lives and where its CMake build writes artifacts.
 MIMALLOC_SRC   = ext/mimalloc
@@ -263,8 +263,6 @@ endif
 # ARM/Apple Silicon support
 ifneq ($(IS_ARM),)
     ARCH_FLAGS = -DAPPLE_SILICON=1
-    # sse2neon flags - define SSE feature macros for translation
-    SSE2NEON_FLAGS = -D__SSE__=1 -D__SSE2__=1 -D__SSE3__=1 -D__SSSE3__=1 -D__SSE4_1__=1 -D__SSE4_2__=1
     SSE2NEON_INCLUDES = -Iext/sse2neon
     CPPFLAGS += $(SSE2NEON_FLAGS)
     INCLUDES += $(SSE2NEON_INCLUDES)
@@ -288,44 +286,16 @@ ifneq ($(IS_ARM),)
     # sub-builds under ext/, which never took ARM_CPU either). test/Makefile
     # builds its own CPPFLAGS and gets the same flags from the ARM_CPU and
     # ARM_TUNE values the test-binaries recipe forwards.
-    ifneq ($(UNAME_S),Darwin)
-        ARM_TUNE ?= neoverse-v2
-        ifeq ($(origin ARM_TUNE),file)
-            ARM_TUNE_OK := $(shell $(CC) -mtune=$(ARM_TUNE) -x c -fsyntax-only /dev/null >/dev/null 2>&1 \
-                                && $(CXX) -mtune=$(ARM_TUNE) -x c++ -fsyntax-only /dev/null >/dev/null 2>&1 && echo ok)
-            ifeq ($(ARM_TUNE_OK),)
-                $(info NOTE: $(CC) or $(CXX) does not accept -mtune=$(ARM_TUNE); building with the compiler's default tuning.)
-                ARM_TUNE :=
-            endif
+    # `file`: the default from common.mk, set on Linux only.
+    ifeq ($(origin ARM_TUNE),file)
+        ARM_TUNE_OK := $(shell $(CC) -mtune=$(ARM_TUNE) -x c -fsyntax-only /dev/null >/dev/null 2>&1 \
+                            && $(CXX) -mtune=$(ARM_TUNE) -x c++ -fsyntax-only /dev/null >/dev/null 2>&1 && echo ok)
+        ifeq ($(ARM_TUNE_OK),)
+            $(info NOTE: $(CC) or $(CXX) does not accept -mtune=$(ARM_TUNE); building with the compiler's default tuning.)
+            ARM_TUNE :=
         endif
     endif
-    ifneq ($(ARM_CPU),)
-        CPPFLAGS += -mcpu=$(ARM_CPU)
-    else ifneq ($(ARM_TUNE),)
-        CPPFLAGS += -mtune=$(ARM_TUNE)
-    endif
-    # Cache-line size used as the minimum SIMD allocation alignment. Apple
-    # Silicon uses 128-byte lines; Neoverse/Graviton use 64. Default 128 —
-    # over-aligning on a 64-byte core is harmless. A tuned build overrides it
-    # with ARM_CACHE_LINE=64.
-    ARM_CACHE_LINE ?= 128
-    # Reject unsupported alignments before they reach CACHE_LINE_BYTES. An
-    # invalid value would make _mm_malloc call posix_memalign with a bad
-    # alignment, which returns EINVAL/NULL and is then dereferenced unchecked in
-    # the kswv constructor. CACHE_LINE_BYTES must be exactly one supported value:
-    # guard the token count first ($(filter) matches per word, so a multi-token
-    # value like "64 128" would slip past a bare membership test; this also
-    # rejects empty), then the value itself. The supported values are the
-    # $(filter) PATTERN and the user value is the text, not the reverse: a user
-    # value used as the pattern could carry a `%` wildcard (e.g. ARM_CACHE_LINE=%)
-    # that matches everything and passes the check. Fail at parse time with a
-    # clear message instead of building a broken binary.
-    ifneq ($(words $(ARM_CACHE_LINE)),1)
-        $(error ARM_CACHE_LINE must be a single value, 64 or 128 (got '$(ARM_CACHE_LINE)'))
-    endif
-    ifeq ($(filter 64 128,$(ARM_CACHE_LINE)),)
-        $(error ARM_CACHE_LINE must be 64 or 128 (got '$(ARM_CACHE_LINE)'))
-    endif
+    CPPFLAGS += $(ARM_TUNE_FLAGS)
     CPPFLAGS += -DCACHE_LINE_BYTES=$(ARM_CACHE_LINE)
     # Link Accelerate framework on macOS for potential BLAS/vecLib usage
     ifeq ($(UNAME_S),Darwin)
@@ -410,12 +380,7 @@ endif
 # (mirrors the libomp prefix detection below) so the build works on both Apple
 # Silicon (/opt/homebrew) and Intel (/usr/local) hosts rather than hardcoding one.
 ifeq ($(UNAME_S),Darwin)
-    # Each *_PREFIX below is set in two steps so brew runs once per build: ?= keeps
-    # an environment or command-line override but is recursive, so on its own it
-    # reruns $(shell) at every reference; the := then pins the value, and the
-    # export hands it to the sub-makes, whose own ?= then keeps it.
-    LIBDEFLATE_PREFIX ?= $(shell brew --prefix libdeflate 2>/dev/null)
-    export LIBDEFLATE_PREFIX := $(LIBDEFLATE_PREFIX)
+    $(eval $(call SET_BREW_PREFIX,LIBDEFLATE_PREFIX,libdeflate))
     INCLUDES += -I$(LIBDEFLATE_PREFIX)/include
 endif
 
@@ -430,11 +395,9 @@ endif
 # fleet does NOT depend on a host zlib-ng package. ZLIB_COMPAT=OFF keeps the
 # zng_* names; BUILD_SHARED_LIBS=OFF yields the static archive.
 #
-# ZLIBNG_USE_VENDORED=1 (default) builds and links the vendored copy. Set it to
-# 0 to fall back to a host-installed zlib-ng (Homebrew on macOS, system package
-# on Linux) -- handy for dev hosts that already have it, mirroring how libdeflate
-# is resolved on macOS.
-ZLIBNG_USE_VENDORED ?= 1
+# ZLIBNG_USE_VENDORED=1 (default, set in common.mk) builds and links the vendored
+# copy. 0 falls back to a host-installed zlib-ng -- handy for dev hosts that
+# already have it, mirroring how libdeflate is resolved on macOS.
 
 ZLIBNG_SRC   = ext/zlib-ng
 ZLIBNG_BUILD = $(ZLIBNG_SRC)/build
@@ -455,8 +418,7 @@ ifeq ($(ZLIBNG_USE_VENDORED),1)
     # both paths are needed on the include line.
     INCLUDES += -I$(ZLIBNG_SRC) -I$(ZLIBNG_BUILD)
 else ifeq ($(UNAME_S),Darwin)
-    ZLIBNG_PREFIX ?= $(shell brew --prefix zlib-ng 2>/dev/null)
-    export ZLIBNG_PREFIX := $(ZLIBNG_PREFIX)
+    $(eval $(call SET_BREW_PREFIX,ZLIBNG_PREFIX,zlib-ng))
     INCLUDES += -I$(ZLIBNG_PREFIX)/include
 endif
 
@@ -472,8 +434,7 @@ ifeq ($(UNAME_S),Darwin)
     # libsais recipe actually runs, so `make clean`, `make print-mimalloc-config`,
     # etc. still work on hosts without libomp installed. The check below in
     # the libsais pattern rule produces the actionable hint when needed.
-    LIBOMP_PREFIX ?= $(shell brew --prefix libomp 2>/dev/null)
-    export LIBOMP_PREFIX := $(LIBOMP_PREFIX)
+    $(eval $(call SET_BREW_PREFIX,LIBOMP_PREFIX,libomp))
     LIBSAIS_OPENMP_CFLAGS = -Xpreprocessor -fopenmp -I$(LIBOMP_PREFIX)/include
     LIBSAIS_OPENMP_LIBS   = -L$(LIBOMP_PREFIX)/lib -lomp
 else
@@ -722,26 +683,10 @@ else ifeq ($(arch),avx512bw)
 	# AVX-512BW implies AVX-512F; -mavx512bw alone enables BW+F on gcc/clang
 	# but we list both flags for clarity.
 	#
-	# -mprefer-vector-width=256 (gcc/clang) / -qopt-zmm-usage=low (icpc):
-	# keep AVX-512BW *capabilities* available (32 zmm registers, mask
-	# registers, byte/word lane permutes, gather/scatter) but cap the
-	# auto-vectorizer's preferred SIMD width at 256-bit. Two effects:
-	#   1. AMD Zen 4 (c7a / Genoa) splits 512-bit AVX-512 ops into
-	#      2x 256-bit µops per op. For short-trip-count auto-vec loops
-	#      that's a regression — 2x latency without amortizing the
-	#      reduced iteration count, plus more I-cache pressure. Capping
-	#      at 256-bit keeps the compiler from widening those loops.
-	#   2. Intel Sapphire Rapids (c7i / m7i) has native 512-bit
-	#      execution but pays a ~3-5% AVX-512 frequency downclock under
-	#      sustained heavy use, plus AVX-512↔AVX2 transition penalties
-	#      when non-kernel TUs running 512-bit code call into
-	#      explicitly-256-bit kernel TUs. Capping at 256-bit avoids
-	#      both.
-	# Empirical: c7a wgs-5M shm-warmed -4.4% wall vs avx2 baseline
-	# (vanilla avx512bw was -2.2%, the cap adds another 2% on top).
-	# c7i wgs-5M is a wash either way (-0.7%). The hand-tuned 512-bit
-	# kernel TUs are unaffected — they use intrinsics, not auto-vec.
-	# Canonical mitigation per FFmpeg, libvpx, ISPC docs.
+	# -mprefer-vector-width=256 (gcc/clang) / -qopt-zmm-usage=low (icpc) cap the
+	# auto-vectorizer at 256 bits, which is faster on Zen 4 and no slower on
+	# Sapphire Rapids; the 512-bit kernels use intrinsics and are unaffected. See
+	# docs/src/whats-different/avx512-baseline.md.
 	ifeq ($(CXX), icpc)
 		ARCH_FLAGS=-xCORE-AVX512 -qopt-zmm-usage=low
 	else
@@ -788,48 +733,18 @@ DEFAULT_BUILD_GOAL = myall
 endif
 endif
 
-# State the default goal instead of inheriting "first target of the first rule".
-# `myall` gets a rule only in the two no-`arch=` cases above; with `arch=` set on
-# x86 — what CI's `make arch=avx2 CXX=g++ USE_MIMALLOC=1` does, and what `single:`
-# recurses with — there is no myall rule, so the goal fell through to whatever
-# rule came next. That was `all:` by luck of ordering, and adding any rule above
-# it silently retargeted every bare `make`: the objects-depend-on-$(FLAGS_STAMP)
-# rule below made the default goal `src/fastmap.o`, so the build compiled one
-# object, exited 0, and left no binary at all.
+# State the default goal instead of inheriting "first target of the first rule":
+# with `arch=` set there is no myall rule, so any rule added above `all:` would
+# become the goal of `make arch=...`, which would then build no binary. See
+# "Incremental builds" in docs/src/developer-guide/building.md.
 DEFAULT_BUILD_GOAL ?= all
 .DEFAULT_GOAL := $(DEFAULT_BUILD_GOAL)
 
-# x86: start the functions the compiler emits for bwa-mem3's own C and C++ TUs
-# on a 64-byte boundary (CXXFLAGS, SRC_CFLAGS and the per-tier kernels'
-# BASE_CXXFLAGS, so the test objects built from those flag sets get it too;
-# libsais and the vendored libraries keep their own flags). The exceptions are
-# the few functions the compiler makes itself (static-initializer, TLS-init and
-# OpenMP reduction thunks), which keep the default.
-#
-# The hot SIMD kernels' loops are sensitive to their phase against 64-byte fetch
-# blocks, and at the default 16-byte function alignment that phase follows link
-# order, so a commit that only grows an unrelated function can move a kernel
-# and change its speed with byte-identical instructions. Measured on a Zen 3
-# host (EPYC 7R13, AVX2 tier, clang 19.1.7, hg38, 5M-pair WGS slice, -t 16): a
-# change confined to the seeding code moved the AVX2 mate-rescue kernel from a
-# 64-byte-aligned start to 32 mod 64, and mate rescue took 7% more time (0.6%
-# more whole-run CPU); with this flag on both builds the difference was gone.
-# With the flag a function's address still moves when earlier code grows, but
-# only in 64-byte steps, so its phase within a 64-byte block stays the same.
-# The flag covers every function, not only the kernel TUs, because the hot
-# non-kernel functions (seeding, chaining, SAM formatting) shift with link
-# order the same way. Code placement only: the instructions are unchanged.
-# arm64 keeps the default alignment.
-#
-# The flag against no flag was A/B'd on the same host on each x86 tier (Zen 4
-# AVX-512BW and forced AVX2, Sapphire Rapids AVX-512BW, Zen 3 AVX2; clang
-# 19.1.7, hg38 5M-read WGS runs): whole-run CPU moved by less than 0.4% on Zen
-# 4 and Sapphire Rapids, about the size of the identical-binary A/A, and on Zen
-# 3 three runs disagreed (-0.6% to +0.7% paired-end; one --meth run +1.5%).
-#
-# `make CODE_ALIGN_FLAGS=` builds with the compiler's default alignment. A
-# command-line CXXFLAGS replaces the flag for the non-kernel C++ TUs, as it
-# does their -O3.
+# x86: start each function of bwa-mem3's own C and C++ TUs on a 64-byte boundary, so
+# the speed of a hot loop does not depend on the size of unrelated code. Goes into
+# CXXFLAGS, SRC_CFLAGS and BASE_CXXFLAGS (every function, not only the kernels).
+# Reasons and measurements: "Function alignment" in
+# docs/src/developer-guide/building.md.
 CODE_ALIGN_FLAGS := $(if $(IS_ARM),,-falign-functions=64)
 
 CXXFLAGS+=	-g -O3 -std=gnu++14 -fpermissive $(ARCH_FLAGS) $(CODE_ALIGN_FLAGS) $(ASAN_FLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(EXTRA_CXXFLAGS) #-Wall ##-xSSE2
@@ -900,14 +815,13 @@ endif
 # COVERAGE=1 augments CXXFLAGS/BASE_CXXFLAGS/SRC_CFLAGS/LDFLAGS with --coverage and
 # overrides -O3 with $(COVERAGE_OPT). Not part of any shipped binary.
 #
-# COVERAGE_OPT defaults to -O0, so gcov line numbers correspond 1:1 with source
-# (the usual choice when reading a local report line by line). The CI `coverage`
+# COVERAGE_OPT defaults to -O0 (in common.mk), so gcov line numbers correspond 1:1
+# with source (the usual choice when reading a local report). The CI `coverage`
 # job sets COVERAGE_OPT=-O1, which runs the instrumented tests faster; gcc
 # supports --coverage at any -O level. The cost is attribution detail, not
 # correctness: -O1 inlines static functions called once
 # (-finline-functions-called-once) and merges or drops some lines, so a few
 # lines and small functions are reported under their caller or not at all.
-# test/Makefile reads the same knob.
 #
 # BASE_CXXFLAGS has to be augmented too, not just CXXFLAGS: the per-tier kernel
 # objects ($(KERNEL_TIER_OBJS) — bandedSWA/kswv/ksw/sam_encode at every tier),
@@ -918,7 +832,6 @@ endif
 #
 # -DBWA_GCOV_DUMP makes err_fatal_quick (src/fatal_exit.c) write the counters
 # itself before its _exit, which skips the destructor libgcov writes them from.
-COVERAGE_OPT ?= -O0
 COVERAGE_FLAGS = $(COVERAGE_OPT) --coverage -DBWA_GCOV_DUMP
 ifneq ($(COVERAGE),)
     CXXFLAGS      += $(COVERAGE_FLAGS)
@@ -1101,47 +1014,10 @@ endif
 
 # Profile-guided optimization from the committed profiles (PGO=auto|on|off).
 #
-# pgo/<arch>.profdata holds a clang IR-level profile per target architecture
-# (x86_64, aarch64), trained with scripts/pgo-train.sh on the default
-# multi-tier build of the commit named in pgo/<arch>.meta. With a profile the
-# compiler lays out and inlines hot code by measured counts. Output is
-# unchanged: PGO moves code, it does not change what the code computes.
-#
-# PGO=auto (the default) compiles every C++ TU of the binary, the per-tier
-# kernel TUs included, except those left unprofiled below (PGO_EXCLUDE), with
-# -fprofile-use=pgo/<arch>.profdata only when all of these hold;
-# otherwise it builds without PGO, quietly for the first six (builds that never
-# had PGO) and with a NOTE on stderr for the last two (a clang build a user
-# would expect to get it):
-#   - a goal that builds (clean-only goals resolve to off, like LTO);
-#   - not ASAN=1, MSAN=1 or COVERAGE=1 (instrumented builds);
-#   - neither CXXFLAGS (command line or environment, expanded, so a flag
-#     named through a variable counts) nor EXTRA_CXXFLAGS
-#     carries a profile flag of its own, in any spelling of PGO_OWN_FLAGS
-#     (pgo-generate, pgo-use, or a hand-rolled PGO or AutoFDO build keep their
-#     own: the committed profile's -fprofile-use comes later on the compile
-#     line and would override it, or clash with a sample profile);
-#   - not macOS (the profiles are trained and measured on Linux);
-#   - CXX is not Apple clang, and
-#   - CXX is clang: the profiles are clang profiles, GCC cannot read them;
-#   - the target architecture ($(CXX) -dumpmachine, with the --target or
-#     -target of CXXFLAGS (command line or environment) and EXTRA_CXXFLAGS)
-#     has a committed profile;
-#   - a probe compile with the profile succeeds. A clang older than the one
-#     that wrote the profile cannot read its format; the profiles are written
-#     with the oldest supported clang ($(CLANG_MIN)), so any supported clang
-#     reads them. A newer clang reads them but may match fewer functions (its
-#     IR differs); make pgo-check counts the ones it drops.
-# PGO=on fails at parse time when any of these does not hold, except macOS,
-# which PGO=on allows, and clean-only goals, which never resolve PGO.
-# PGO=off builds without it.
-#
-# A profile older than the source still builds: clang drops the counts of each
-# function whose control flow changed since training (a "hash mismatch") and
-# compiles it without a profile. Those warnings are silenced in normal builds;
-# `make pgo-check` rebuilds with them on and fails when any function's profile
-# is stale (see below). PGO_WARN=1 shows them for the objects a build
-# recompiles (all of them in a clean build; the flag does not force a rebuild).
+# pgo/<arch>.profdata holds a clang IR-level profile per target architecture. The
+# conditions for using it, and what auto and on do when one fails, are listed in
+# docs/src/performance/pgo.md; keep that list in step with the checks below, which
+# set BWA_PGO_WHY (and BWA_PGO_LOUD where PGO=auto prints a NOTE).
 #
 # The top-level make resolves the mode once and exports it (BWA_PGO_MODE, the
 # profile path BWA_PGO_PROFILE and its short id BWA_PGO_ID) to the recursive
@@ -1443,29 +1319,12 @@ src/main.o $(OBJS) $(KERNEL_TIER_OBJS) $(NATIVE_KERNEL_OBJS) $(STANDALONE_TEST_O
 
 all:$(EXE)
 
-# Note: simd_dispatch.cpp is compiled at the regular BASELINE_ARCH like
-# every other non-kernel TU. An earlier draft of this PR compiled it at
-# -march=x86-64 to keep the precheck path SIGILL-safe on too-old hosts,
-# but that broke `g_build_tier` (a `static constexpr` in this TU derived
-# from __AVX2__/__SSE4_1__/etc., which only get defined when the matching
-# -m flag is in scope). With the override, every binary reported its
-# floor as "scalar" and the precheck silently became a no-op.
-#
-# In practice the precheck path is scalar-only — std::call_once,
-# integer comparisons, getenv, snprintf, fputs, exit — with no array
-# loops the compiler could autovectorize. main.cpp's preamble before
-# the precheck (argc check, rdtsc, sleep, argv strcmp scan) is the
-# same shape: scalar branching + libc calls. Even at -mavx2 the
-# compiler doesn't emit AVX2 for any of this, so the precheck actually
-# fires on EVERY host below the build floor — sse42, sse41, scalar,
-# cross-family — not just one tier below. Verified empirically with
-# the BWAMEM3_TESTING_HOST_TIER injection test.
-#
-# The scalar extensions (X86_SCALAR_EXT_FLAGS) are the exception: plain scalar
-# code does get them (andn for x & ~y, shlx for a variable shift, movbe for a
-# byte swap, popcnt), and the precheck is what tests the host for them. So this
-# TU drops all five again (the negation is derived from the list, so the two
-# cannot drift); the vector ISA, and with it g_build_tier, stays.
+# simd_dispatch.cpp holds the host check, so it must run on a CPU below the build's
+# floor, but keep its vector ISA at BASELINE_ARCH: g_build_tier is derived from
+# __AVX2__ and the like, and a lower -march makes the check a silent no-op. It drops
+# only the scalar extensions, which the compiler does use in plain scalar code (the
+# negation is derived from the list, so the two cannot drift). See "Host-floor
+# enforcement" in docs/src/developer-guide/launcher.md.
 ifeq ($(IS_ARM),)
 src/simd_dispatch.o: CXXFLAGS += $(patsubst -m%,-mno-%,$(X86_SCALAR_EXT_FLAGS))
 endif
@@ -1604,7 +1463,7 @@ test-binaries: $(BWA_LIB) $(HTS_BUNDLED_LIB) $(LIBSAIS_OBJS) $(ROWALT_KERNEL_OBJ
 	    ARCH_FLAGS_FROM_PARENT='$(ARCH_FLAGS)' \
 	    ARM_CPU='$(ARM_CPU)' \
 	    ARM_TUNE='$(ARM_TUNE)' \
-	    ARM_CACHE_LINE='$(or $(ARM_CACHE_LINE),128)' \
+	    ARM_CACHE_LINE='$(ARM_CACHE_LINE)' \
 	    HTSLIB_static_LIBS='$(HTSLIB_static_LIBS)' \
 	    HTSLIB_static_LDFLAGS='$(HTSLIB_static_LDFLAGS)'
 
@@ -2462,54 +2321,13 @@ profile-clean:
 # LTO_FLAG is detected at recipe-time (not Makefile-parse time) so a stale
 # or missing $(CXX) doesn't print a "command not found" warning on every
 # `make` invocation that doesn't even target lto-build.
+#
+# Keep the inner make at -j1: with a jobserver, GCC's lto-wrapper fails under Docker
+# BuildKit with "write jobserver: Bad file descriptor" (#121), and -flto=auto does
+# not avoid it. The link stays parallel through -flto=<cores>. See "Link-Time
+# Optimization" in docs/src/developer-guide/building.md.
 lto-build:
 	rm -f src/*.o $(BWA_LIB)
-	# GCC + Docker BuildKit jobserver workaround (fg-labs/bwa-mem3#121).
-	#
-	# Symptom: under BuildKit `make lto-build` dies with
-	#   make[2]: *** write jobserver: Bad file descriptor.  Stop.
-	#   lto-wrapper: fatal error: make returned 2 exit status
-	# linux/arm64 happens to dodge it; linux/amd64 reproduces every time.
-	#
-	# Root cause: GNU make 4.3's jobserver uses a pair of pipe FDs the parent
-	# make advertises in MAKEFLAGS. The chain that breaks under BuildKit is
-	# `make[1]` → `gcc -flto` → `lto-wrapper` → `make[2]`. GCC's hygienic
-	# subprocess infrastructure sets FD_CLOEXEC on inherited file descriptors
-	# it doesn't recognize as compiler-relevant, which closes the jobserver
-	# FDs before lto-wrapper's `make[2]` can see them. `make[2]` reads
-	# MAKEFLAGS, finds the FD numbers, tries to write to them, and dies on
-	# EBADF. This is a known GNU make 4.3 limitation;
-	# `--jobserver-style=fifo` (GNU make 4.4+) would survive the chain by
-	# using a named FIFO instead of FDs, but Debian Bookworm — and therefore
-	# the benchmark suite's Docker base image — ships make 4.3.
-	#
-	# Tried and rejected:
-	#   - `-flto=auto`: still attempts jobserver negotiation on GCC 12.
-	#   - `-flto=N` alone: lto-wrapper still spawns a sub-make that inherits
-	#     MAKEFLAGS via the GCC env.
-	#   - Clearing MAKEFLAGS for the recursive make `+` `-j$N`: the recursive
-	#     make freshly opens its own jobserver FDs in its process, but those
-	#     FDs still get CLOEXEC'd by GCC during the LTO link step, so
-	#     lto-wrapper's make[2] still hits EBADF.
-	#
-	# Fix that works: drive the recursive make with `-j1` so it does NOT
-	# advertise a jobserver in MAKEFLAGS at all. With nothing advertised,
-	# lto-wrapper's make[2] doesn't try to inherit one — it uses the
-	# parallelism level requested by `-flto=$$LTO_JOBS` directly, via its
-	# own freshly-opened FDs scoped to the lto-wrapper process tree. The
-	# inner compile phase goes serial (~5 min cost on a bench-fleet build);
-	# the LTO link phase, which dominates LTO build time, stays parallel.
-	# Acceptable trade-off for a per-SHA one-shot build.
-	#
-	# When BuildKit is not in the picture (local dev, traditional CI) the
-	# -j1 inner compile is the same single-fork-per-recipe-line behavior
-	# `make all -j1` would have produced — no behavioral regression vs.
-	# running `make lto-build` without -j on the outer level. The fix only
-	# changes the parallelism breakdown, not the build product.
-	#
-	# Clang's `-flto=thin` branch is unaffected — ThinLTO uses its own
-	# parallelism, not the GNU make jobserver, and never participated in
-	# the FD inheritance dance.
 	@CXX_VERSION="$$($(CXX) --version 2>&1 | head -1)"; \
 	  LTO_JOBS=$$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1); \
 	  case "$$CXX_VERSION" in *clang*) LTO_FLAG=-flto=thin ;; *) LTO_FLAG=-flto=$$LTO_JOBS ;; esac; \
@@ -2528,13 +2346,6 @@ lto-clean:
 # Print the effective mimalloc setting. Used by CI and humans.
 print-mimalloc-config:
 	@echo "USE_MIMALLOC=$(USE_MIMALLOC)"
-
-# Print any variable's expanded value: `make print-OBJS`. Used by
-# test/regression/make_header_deps.sh to enumerate the objects that must carry
-# generated header dependencies, so that check covers whatever the lists hold
-# today rather than a copy of them.
-print-%:
-	@echo '$($*)'
 
 # Header dependencies, generated by $(DEPFLAGS) on every compile (see its
 # definition above): one .d per object, alongside it, listing the headers that TU

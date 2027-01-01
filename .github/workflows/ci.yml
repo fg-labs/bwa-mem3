@@ -1897,6 +1897,11 @@ jobs:
         if: matrix.canonical == true
         run: MAKE_ARGS="CXX=$CXX" bash test/regression/make_brew_prefix.sh
 
+      - name: Makefile ARM tuning and cache-line settings
+        # Only prints variables, for a simulated arm64 host with stub compilers.
+        if: matrix.canonical == true
+        run: bash test/regression/make_arm_settings.sh
+
       - name: Makefile -O levels (reader C TUs, C++/kernel TUs, CPPFLAGS)
         # Dry-run flag checks plus native differential-reader compilation and
         # execution (profiling off/on); requires the selected compression deps

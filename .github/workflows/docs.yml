@@ -9,6 +9,7 @@ on:
       - 'docs/**'
       - 'src/**'
       - 'Makefile'
+      - 'common.mk'
       - '.github/workflows/docs.yml'
       - '.readthedocs.yaml'
   push:

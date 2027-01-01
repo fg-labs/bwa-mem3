@@ -57,6 +57,7 @@ on:
       - '.github/scripts/kswv-tier-sweep.sh'
       - '.github/actions/install-clang-19/**'
       - 'Makefile'
+      - 'common.mk'
   workflow_dispatch:
 
 # A new push to a pull request's branch cancels that PR's run still in progress.

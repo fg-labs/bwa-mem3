@@ -52,10 +52,12 @@ esac
 
 fail=0
 
+# The goal is the last line: both Makefiles can print parse-time notes above it
+# (e.g. when the compiler rejects the default ARM_TUNE).
 default_goal_for() {
     # MAKE_ARGS is intentionally word-split: it carries zero or more arguments.
     # shellcheck disable=SC2086
-    "$MAKE" $MAKE_ARGS "$@" -s print-.DEFAULT_GOAL
+    "$MAKE" $MAKE_ARGS "$@" -s print-.DEFAULT_GOAL | tail -n 1
 }
 
 check() {
@@ -96,8 +98,20 @@ for arch in "" "${arch_cases[0]}"; do
     fi
 done
 
+# The same for test/Makefile, which includes common.mk above its first rule. Its
+# stamp is written at parse time, so point it away from the real one.
+stamp_dir="$(mktemp -d)"
+trap 'rm -rf "$stamp_dir"' EXIT
+if ! got="$(default_goal_for -C test TEST_FLAGS_STAMP="$stamp_dir/stamp")"; then
+    echo "FAIL: 'make -C test print-.DEFAULT_GOAL' failed — a build error, not a goal finding"
+    fail=1
+elif [[ "$got" != all ]]; then
+    echo "FAIL: default goal for 'make -C test' is '$got', want 'all'"
+    fail=1
+fi
+
 if ((fail != 0)); then
-    echo "FAIL: root Makefile default goal does not build the aligner"
+    echo "FAIL: make_default_goal"
     exit 1
 fi
-echo "PASS: default goal builds the aligner for a bare make and every arch= tier, and docs-cli builds it too"
+echo "PASS: default goal builds the aligner for a bare make and every arch= tier, docs-cli builds it too, and make -C test builds all"

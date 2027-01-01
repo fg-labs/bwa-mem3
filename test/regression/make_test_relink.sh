@@ -116,6 +116,7 @@ done
 fixture="$refdir/in-parent"
 mkdir -p "$fixture/test" "$fixture/ext/zlib-ng/build" "$fixture/ext/libsais/src" "$fixture/ext/htslib"
 cp test/Makefile "$fixture/test/Makefile"
+cp common.mk "$fixture/common.mk"
 ln -s "$root/src" "$fixture/src"
 ln -s "$root/libbwa.a" "$fixture/libbwa.a"
 # ext/htslib links to the real tree except libhts.a, which the fixture's parent

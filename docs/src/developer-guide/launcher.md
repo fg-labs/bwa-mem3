@@ -136,8 +136,20 @@ flag is in scope) — every binary reported its floor as `scalar` and
 the precheck became a no-op. In practice the precheck path is
 scalar-only (`std::call_once`, integer comparisons, `getenv`,
 `snprintf`, `fputs`, `exit`) with no array loops the compiler could
-autovectorize, so it stays SIGILL-safe even when `BASELINE_ARCH=avx2`
-(or higher) for the rest of the binary.
+autovectorize. The same holds for what `main.cpp` runs before it
+(`bwamem3_simd_init()`, the argc check and the argv `strcmp` scan). So the
+check runs on every host below the build floor, not just one tier below
+(tested by injecting a host tier with `BWAMEM3_TESTING_HOST_TIER`, not on
+such a host). Nothing keeps vector instructions out of the code that formats
+the refusal message, though: the compiler may use AVX registers there to copy
+or clear memory, and a host without AVX can then stop with SIGILL instead of
+printing the message.
+
+The scalar extensions (BMI1, BMI2, LZCNT, MOVBE, POPCNT) are the exception:
+plain scalar code does use them (`andn` for `x & ~y`, `shlx` for a variable
+shift, `movbe` for a byte swap, `popcnt`), and the precheck is what tests
+the host for them. `simd_dispatch.cpp` is therefore compiled without all
+five.
 
 ## Per-tier parity validation
 

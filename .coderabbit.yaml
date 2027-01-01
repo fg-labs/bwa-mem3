@@ -496,7 +496,7 @@ reviews:
         add. Prose describing benchmark methodology must not name internal
         harnesses, buckets, hosts, or local filesystem paths — describe the
         requirement, not the tool.
-    - path: "{Makefile,test/Makefile}"
+    - path: "{Makefile,test/Makefile,common.mk}"
       instructions: >-
         Flag: a per-tier compile flag (`-msse4.1`, `-mavx2`, `-mavx512bw`)
         applied to a translation unit that is also compiled for another tier or
