@@ -12,8 +12,8 @@
  * half of the time, else one of SCORINGS (c = 2, a = 2 and 3, large gap opens, split gap costs, and
  * scorings that admit K-mers of 6 to 8), through rescue_prune_params; the scalar reference's tables
  * are cleared in full every 64 jobs, so the wrapper's scalar filter, which resets only the codes the
- * previous query touched, is checked against a clean one. A diagonal with at most g hits
- * weighs as much as one without, so hw must come from cnt. Half of the jobs run twice in a row, the second time from a
+ * previous query touched, is checked against a clean one. A diagonal with a * cnt <= g
+ * weighs as much as one without a hit, so hw must come from cnt. Half of the jobs run twice in a row, the second time from a
  * copy of the bytes in other buffers, which exercises the filter's repeat memo: the repeat must
  * return the same decision and view as the first call, and must not answer the same job at another
  * threshold or scoring. A share of the jobs runs under the --meth relation (set_meth_rel, relx T or

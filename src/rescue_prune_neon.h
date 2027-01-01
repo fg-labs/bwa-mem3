@@ -1073,7 +1073,7 @@ static inline Kind lean_neon_core(const Job &jb, NeonScratch &s, int &hb, int &h
     // Backward: SX, PM and bnd per segment step, and the bitsets mw = {bnd >= minsc} and
     // hw = {bnd >= minsc and cnt > 0} as one byte per segment and step (bit k = step k); bnd is
     // transposed back to diagonal order. cnt > 0 is read from cnt: the weights do not tell a
-    // diagonal without a hit from one with at most g of them.
+    // diagonal without a hit from one whose a * cnt is at most g.
     //   The per-segment constants move out of the loop:
     //   SX = max(CP + sx, Xa) = CP + max(sx, Xa - CP), PM = min(Mb, CP + TM) = CP + min(Mb - CP, TM),
     //   so bnd = 7 + max(sx, Xa - CP) - min(Mb - CP, TM), with sx started at Xa - CP. Exact in
